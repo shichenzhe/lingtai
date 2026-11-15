@@ -76,7 +76,7 @@ transcript 归档语义（M2 起）：`kind="transcript"` 的 capture（SessionE
 
 | 子命令 | 参数 | 说明 |
 |---|---|---|
-| `lingtai serve` | `--config <PATH>`（可选） | 启动 REST/UI/MCP 服务；**此处 --config 是服务端 TOML**（[server]/[storage]/[backup]），缺省内置默认（bind `0.0.0.0:8420`、`./data`） |
+| `lingtai serve` | `--config <PATH>`（可选） | 启动 REST/UI/MCP 服务；**此处 --config 是服务端 TOML**（[server]/[storage]/[backup]/[llm.*]，LLM 段可选、缺省能力关闭），缺省内置默认（bind `0.0.0.0:8420`、`./data`） |
 | `lingtai local` | `--config <PATH>`（可选） | 本地网关：stdio MCP server + `/mcp` http 反代；**此处 --config 是网关客户端配置文件**，缺省 `~/.lingtai/config.toml` |
 | `lingtai save <TEXT>` | `--type <TYPE>`（缺省 episodic）、`--title <TITLE>`、`--scope <SCOPE>`（缺省服务端回填 `personal:default`）、`--tags <TAGS>`（逗号分隔） | 保存一条记忆；成功时最后一行打印新记忆的 ULID id |
 | `lingtai search <QUERY>` | `--type <TYPE>`、`--scope <SCOPE>`、`--limit <N>`（缺省 20）、`--csv`、`--json` | 全文检索；默认表格输出（id/类型/状态/标题或摘要，含 id 列可 grep），`--csv`/`--json` 切换格式（同给时 --json 优先） |
@@ -103,6 +103,17 @@ data_dir = "./data"       # SQLite/tantivy/备份根目录
 strategy = "snapshot"     # M1 仅支持 snapshot
 interval_secs = 300       # 快照间隔
 keep = 24                 # 保留份数
+
+# LLM 能力（M2，整段可选；降级铁则：缺省=能力关闭，不报错——
+# 无 [llm.chat] 时 dream 跳过，无 [llm.embedding] 时向量召回关闭）
+[llm.chat]
+base_url = "http://127.0.0.1:11434/v1"   # OpenAI 兼容根（含 /v1 前缀）
+model = "qwen2.5:14b"
+api_key = "sk-..."                        # 可选；无鉴权服务可省略
+
+[llm.embedding]
+base_url = "http://127.0.0.1:11434/v1"
+model = "bge-m3"
 ```
 
 **客户端配置**（`~/.lingtai/config.toml`，`lingtai config` 命令管理；文件不存在则全默认；`env LINGTAI_URL` 可覆盖 `server_url`）：

@@ -1,4 +1,4 @@
-# lingtai-serve 示例配置（M1 键；全部可缺省，见 ServeConfig::default）
+# lingtai-serve 示例配置（M1 键 + M2 可选 [llm.*]；全部可缺省，见 ServeConfig::default）
 [server]
 bind = "0.0.0.0:8420"
 
@@ -9,3 +9,14 @@ data_dir = "./data"
 strategy = "snapshot"
 interval_secs = 300
 keep = 24
+
+# LLM 能力（M2，整段可选；降级铁则：缺省=能力关闭，不报错）
+# [llm.chat]
+# base_url = "http://127.0.0.1:11434/v1"   # OpenAI 兼容根（含 /v1 前缀，部署方拼好）
+# model = "qwen2.5:14b"
+# api_key = "sk-..."                        # 可选；无鉴权服务可省略
+
+# [llm.embedding]
+# base_url = "http://127.0.0.1:11434/v1"
+# model = "bge-m3"
+# api_key = "sk-..."

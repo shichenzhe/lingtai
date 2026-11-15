@@ -426,3 +426,120 @@ fn serve_config_defaults_and_minimal_toml() {
     assert_eq!(cfg.server.bind, "127.0.0.1:9999");
     assert_eq!(cfg.storage.data_dir, "./data");
 }
+
+#[test]
+fn serve_config_llm_sections_optional_and_parse() {
+    // 降级铁则：无 [llm] 段 → 两能力都关（None），解析不报错
+    let cfg: ServeConfig = toml::from_str("").unwrap();
+    assert_eq!(cfg.llm.chat, None);
+    assert_eq!(cfg.llm.embedding, None);
+
+    // 两段齐备 → 解析出完整配置（api_key 可省）
+    let cfg: ServeConfig = toml::from_str(
+        r#"
+[llm.chat]
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen2.5:14b"
+api_key = "sk-test"
+
+[llm.embedding]
+base_url = "http://127.0.0.1:11435/v1"
+model = "bge-m3"
+"#,
+    )
+    .unwrap();
+    let chat = cfg.llm.chat.expect("llm.chat");
+    assert_eq!(chat.base_url, "http://127.0.0.1:11434/v1");
+    assert_eq!(chat.model, "qwen2.5:14b");
+    assert_eq!(chat.api_key.as_deref(), Some("sk-test"));
+    let emb = cfg.llm.embedding.expect("llm.embedding");
+    assert_eq!(emb.base_url, "http://127.0.0.1:11435/v1");
+    assert_eq!(emb.model, "bge-m3");
+    assert_eq!(emb.api_key, None);
+
+    // 仅一项 → 另一项保持关闭（互不影响）
+    let cfg: ServeConfig = toml::from_str(
+        "[llm.chat]\nbase_url = \"http://x/v1\"\nmodel = \"m\"\n",
+    )
+    .unwrap();
+    assert!(cfg.llm.chat.is_some());
+    assert_eq!(cfg.llm.embedding, None);
+}
+
+/// 捕获 tracing 输出的共享缓冲（MakeWriter）。
+#[derive(Clone)]
+struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for SharedBuf {
+    type Writer = SharedBuf;
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// 以线程局部默认 subscriber 跑一次能力日志，返回捕获到的输出。
+fn capture_llm_log(cfg: &ServeConfig) -> String {
+    let buf = SharedBuf(Default::default());
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    tracing::dispatcher::with_default(&tracing::Dispatch::new(sub), || {
+        lingtai_serve::log_llm_capabilities(cfg);
+    });
+    String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+}
+
+fn llm_cfg(chat: bool, embedding: bool) -> ServeConfig {
+    let mut cfg = ServeConfig::default();
+    if chat {
+        cfg.llm.chat = Some(lingtai_core::llm::ChatCfg {
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            model: "qwen2.5:14b".into(),
+            api_key: None,
+        });
+    }
+    if embedding {
+        cfg.llm.embedding = Some(lingtai_core::llm::EmbedCfg {
+            base_url: "http://127.0.0.1:11435/v1".into(),
+            model: "bge-m3".into(),
+            api_key: None,
+        });
+    }
+    cfg
+}
+
+#[test]
+fn llm_log_path_both_ready() {
+    let out = capture_llm_log(&llm_cfg(true, true));
+    assert!(out.contains("llm.chat ready"), "{out}");
+    assert!(out.contains("llm.embedding ready"), "{out}");
+    assert!(!out.contains("dream 将跳过"), "{out}");
+    assert!(!out.contains("向量召回关闭"), "{out}");
+}
+
+#[test]
+fn llm_log_path_chat_only() {
+    let out = capture_llm_log(&llm_cfg(true, false));
+    assert!(out.contains("llm.chat ready"), "{out}");
+    assert!(out.contains("向量召回关闭：未配置 llm.embedding"), "{out}");
+    assert!(!out.contains("dream 将跳过"), "{out}");
+}
+
+#[test]
+fn llm_log_path_none_configured() {
+    let out = capture_llm_log(&llm_cfg(false, false));
+    assert!(out.contains("dream 将跳过：未配置 llm.chat"), "{out}");
+    assert!(out.contains("向量召回关闭：未配置 llm.embedding"), "{out}");
+    assert!(!out.contains("ready"), "{out}");
+}

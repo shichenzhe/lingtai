@@ -1421,14 +1421,17 @@ dependencies = [
  "anyhow",
  "chrono",
  "jieba-rs",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
  "tantivy",
  "tempfile",
  "thiserror",
+ "tokio",
  "tracing",
  "ulid",
+ "wiremock",
 ]
 
 [[package]]

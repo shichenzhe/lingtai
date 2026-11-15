@@ -1,5 +1,6 @@
 //! lingtai-core 门面：组合底账存储（store）与全文索引（index），
-//! 提供 Markdown 导出、库快照与 scope 索引视图。
+//! 提供 Markdown 导出、库快照与 scope 索引视图；llm 是 OpenAI 兼容
+//! chat/embedding 客户端（M2 起供提炼与向量召回使用）。
 //!
 //! 事实源是 `<data_dir>/lingtai.db`；`<data_dir>/index/` 只是可整建的缓存，
 //! 每次启动都以库为准全量重建；索引目录损坏时清缓存重试，仍失败则降级为
@@ -10,6 +11,7 @@
 
 pub mod export;
 pub mod index;
+pub mod llm;
 pub mod model;
 pub mod store;
 

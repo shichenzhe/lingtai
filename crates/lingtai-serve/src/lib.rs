@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use lingtai_core::Lingtai;
+use lingtai_core::llm::{ChatCfg, EmbedCfg};
 use lingtai_mcp::{DirectBackend, MemServer};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
@@ -24,6 +25,15 @@ pub struct ServeConfig {
     pub server: ServerCfg,
     pub storage: StorageCfg,
     pub backup: BackupCfg,
+    pub llm: LlmCfg,
+}
+
+/// LLM 能力配置（M2 起可选；降级铁则：段缺失=能力关闭，不报错）。
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct LlmCfg {
+    pub chat: Option<ChatCfg>,
+    pub embedding: Option<EmbedCfg>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -102,6 +112,23 @@ pub fn build_router(state: AppState) -> axum::Router {
         .with_state(Arc::new(state))
 }
 
+/// 启动时打印 LLM 能力就绪/缺失（M2）：`info!` 就绪、`warn!` 关闭原因。
+/// 降级铁则：配置缺失=能力关闭，不报错；dream（T4）/向量召回（T5）据此跳过。
+pub fn log_llm_capabilities(cfg: &ServeConfig) {
+    match &cfg.llm.chat {
+        Some(c) => {
+            tracing::info!(model = %c.model, base_url = %c.base_url, "llm.chat ready");
+        }
+        None => tracing::warn!("dream 将跳过：未配置 llm.chat"),
+    }
+    match &cfg.llm.embedding {
+        Some(c) => {
+            tracing::info!(model = %c.model, base_url = %c.base_url, "llm.embedding ready");
+        }
+        None => tracing::warn!("向量召回关闭：未配置 llm.embedding"),
+    }
+}
+
 /// 启动服务：打开数据目录 → 组装 router → `axum::serve`；
 /// 后台 `tokio::spawn` 备份循环。优雅退出省略（M1）。
 pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
@@ -111,6 +138,7 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
             "unknown backup strategy; M1 supports only \"snapshot\""
         );
     }
+    log_llm_capabilities(&cfg);
     let data_dir = PathBuf::from(&cfg.storage.data_dir);
     let lt = Arc::new(
         Lingtai::open(&data_dir)
