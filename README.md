@@ -126,11 +126,15 @@ bash scripts/accept-m1.sh
 人工验收清单：
 
 - [x] `echo '<initialize JSON-RPC>' | lingtai local` stdio 握手成功（2026-11-15 本机实测：返回 `serverInfo.name = "lingtai"`，补发 `notifications/initialized` 后干净退出 0）
-- [ ] 会话结束后 transcripts 表新增一行（**待部署环境验证**：需 Claude Code 实机 SessionStop hook 触发 `/api/capture`，见 `integrations/claude-code/`）
+- [ ] 会话结束后 transcripts 表新增一行（**待部署环境验证**：需 Claude Code 实机 Stop hook（hook 名即 `Stop`，见 `settings.example.json`）触发 `/api/capture`，见 `integrations/claude-code/`）
 - [x] 浏览器 `http://127.0.0.1:18420/` 搜索/详情可用（2026-11-15 本机实测：脚本第 1 段对 UI 首页与详情页断言 200）
 - [ ] Claude Code 新会话注入与 `mem_search`（**待部署环境验证**：按上文接入步骤配置 MCP server 与 SessionStart hook 后实机确认）
 
-脚本与清单本机可测项均通过即 M1 达标；两项部署环境项在接入 Claude Code 后补验。
+脚本 4 段 + 本机清单 2 项通过 = **代码就绪**；spec §10 的 M1 判定标准（两台真实电脑的 Claude Code 注入同一索引 + Cursor 经网关 `mem_search` + transcripts 落库）在剩余 2 个部署环境清单项完成前保持 **OPEN**。
+
+## Known issues (M2)
+
+- Stop hook 每轮对话结束都全量上传 transcripts（长会话累计为 O(n²) 流量）；M2 拟改在 SessionEnd/PreCompact 时机上传，或由服务端按 (session_id, content-hash) 去重。
 
 ## systemd 部署示例（server 侧）
 
