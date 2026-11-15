@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "lingtai": { "command": "lingtai", "args": ["local"], "env": { "LINGTAI_URL": "http://lingtai.internal:8420" } }
+  },
+  "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "bash /path/to/integrations/claude-code/hooks/session-start.sh" }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "bash /path/to/integrations/claude-code/hooks/session-stop.sh" }] }]
+  }
+}

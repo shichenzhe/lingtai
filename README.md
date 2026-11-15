@@ -1,0 +1,136 @@
+# LingTai 灵台
+
+> 灵台清明，万念有序。
+
+LingTai 是面向个人与团队的 Agent 记忆中枢服务：以 SQLite 为唯一事实源沉淀记忆与会话底账（transcripts），经 MCP/REST 统一供 Claude Code、Codex、Cursor 等客户端检索与写入；会话只注入 ≤200 行记忆索引，细节由 Agent 按需深读。
+
+## 架构总览
+
+五层结构：**L0 底账层**为 SQLite（WAL），存 memories / memory_versions / transcripts / events，配快照备份与 Markdown 导出逃生舱；**L1 服务层**是 `lingtai serve`（REST + MCP streamable-http + 只读 Web UI + 备份循环），为唯一写入点，检索基于 tantivy BM25（jieba 中文分词）；**L2 提炼层**（后续里程碑）做会话流水→情景→语义/程序的离线提炼与纠错；**L3 适配层**面向 Claude Code / Codex / Cursor 等，MCP 为主、文件标准兜底（本仓库交付 `lingtai local` 本地网关与 Claude Code 接入物）；**L4 治理层**（后续里程碑）做资产化、所有权与 ACL。索引目录与导出 Markdown 均为可随时重建的视图，损坏即重建。
+
+Workspace 布局（cargo workspace，Rust 1.85 / edition 2024）：
+
+```
+lingtai/
+├── crates/
+│   ├── lingtai-core/   # 纯库：model（类型/状态机/schema）、store（SQLite DAO）、index（tantivy）、export（Markdown 导出）
+│   ├── lingtai-mcp/    # MCP 工具（mem_search / mem_get / mem_add / mem_capture）+ RestBackend / DirectBackend
+│   ├── lingtai-serve/  # axum：REST /api + MCP /mcp + 只读 UI / + 快照备份
+│   └── lingtai-cli/    # 二进制 lingtai：serve | local | save | search | get | index | export
+├── config.example.toml # serve 配置示例
+├── integrations/claude-code/  # Claude Code 接入物（hooks / settings / 记忆规范）
+└── data/               # 运行时数据目录（gitignore）
+```
+
+运行模式：
+
+| 模式 | 命令 | 部署位置 | 职责 |
+|---|---|---|---|
+| 服务模式 | `lingtai serve` | 内网服务器 | REST + MCP(http) + Web UI；唯一写入点；快照备份 |
+| 本地网关 | `lingtai local` | 每台个人电脑 | stdio MCP（Claude Code 等）+ `/mcp` http 反代（默认 `127.0.0.1:8421`），统一转发 serve |
+
+## 快速开始
+
+```bash
+# 1. 构建
+cargo build --release
+# 2. 配置（可选；不生成则用内置默认：bind 0.0.0.0:8420、数据目录 ./data）
+cp config.example.toml config.toml
+# 3. 启动服务
+./target/release/lingtai serve --config config.toml
+# 4. 客户端接入（本机另开终端）：
+#    写 ~/.config/lingtai.toml 指向服务端，或直接用环境变量：
+export LINGTAI_URL=http://127.0.0.1:8420
+./target/release/lingtai save "用户偏好 TOML 配置而非 YAML" --type semantic --title "配置格式偏好" --tags prefs
+./target/release/lingtai search "配置偏好"
+./target/release/lingtai get <ULID>
+```
+
+`lingtai export` 可随时把数据目录导出为 Markdown 树（逃生舱，不走 REST，直接读 `--data-dir`）。
+
+## Claude Code 接入
+
+接入物在 `integrations/claude-code/`：
+
+| 文件 | 用途 |
+|---|---|
+| `settings.example.json` | MCP server + SessionStart/Stop hooks 配置模板 |
+| `hooks/session-start.sh` | 会话启动时注入 `lingtai index` 记忆索引（≤200 行；lingtai 缺失或失败均静默退出 0，绝不阻塞会话） |
+| `hooks/session-stop.sh` | 会话结束时读 stdin JSON 的 `transcript_path` / `session_id`，构造 transcript 载荷 POST `/api/capture` 归档底账 |
+| `CLAUDE-memory.md` | 给 Agent 的记忆使用规范（何时 `mem_search` / `mem_add` / `mem_get`） |
+
+接入步骤：
+
+1. **MCP**：确保 `lingtai` 在 PATH，将 `settings.example.json` 中 `mcpServers.lingtai` 复制进项目 `.claude/settings.json`（或 `~/.claude/settings.json`）；`env.LINGTAI_URL` 指向 serve 地址（示例值 `http://lingtai.internal:8420` 换成你的）。
+2. **Hooks**：把 `hooks` 两处命令中的 `/path/to` 替换为本仓库实际路径（即这两个脚本的真实绝对路径）。可选环境变量：`LINGTAI_USER`（session-start 索引 scope 用，缺省 `default`）、`LINGTAI_URL`（session-stop 上报地址，缺省 `http://127.0.0.1:8420`）。
+3. **记忆规范**：把 `CLAUDE-memory.md` 内容并入项目 `CLAUDE.md`（或 `~/.claude/CLAUDE.md`），让 Agent 遵守先检索、后回答，以及 semantic 类型需两个独立场景验证的铁则。
+
+MCP 工具四件套：`mem_search`（检索）、`mem_get`（按 id 深读）、`mem_add`（写入）、`mem_capture`（会话流水归档）。
+
+## CLI 参考
+
+二进制名 `lingtai`（`crates/lingtai-cli`）。客户端命令（save/search/get/index/local）经 `~/.config/lingtai.toml` 或 `LINGTAI_URL` 定位服务端。
+
+| 子命令 | 参数 | 说明 |
+|---|---|---|
+| `lingtai serve` | `--config <PATH>`（可选） | 启动 REST/UI/MCP 服务；TOML 缺省用内置默认（bind `0.0.0.0:8420`、`./data`） |
+| `lingtai local` | `--config <PATH>`（可选） | 本地网关：stdio MCP server + `/mcp` http 反代；缺省读 `~/.config/lingtai.toml` |
+| `lingtai save <TEXT>` | `--type <TYPE>`（缺省 episodic）、`--title <TITLE>`、`--scope <SCOPE>`（缺省服务端回填 `personal:default`）、`--tags <TAGS>`（逗号分隔） | 保存一条记忆；成功时最后一行打印新记忆的 ULID id |
+| `lingtai search <QUERY>` | `--type <TYPE>`、`--scope <SCOPE>`、`--limit <N>`（缺省 20） | 全文检索，表格输出（id/类型/状态/标题或摘要） |
+| `lingtai get <ID>` | | 按 id 读取单条记忆，打印 JSON |
+| `lingtai index` | `--scope <SCOPE>`（缺省 `personal:default`）、`--max-lines <N>`（缺省 200） | 打印 scope 索引视图（MEMORY.md 列表文本） |
+| `lingtai export` | `--out <DIR>`（缺省 `./export`）、`--data-dir <DIR>`（缺省 `./data`） | 直连数据目录导出 Markdown（不走 REST） |
+
+`--type` 取值：`episodic | semantic | procedural | feedback | user`。
+
+## 配置参考
+
+**serve 配置**（`lingtai serve --config`；全部键可缺省，见 `config.example.toml`）：
+
+```toml
+[server]
+bind = "0.0.0.0:8420"     # 监听地址
+
+[storage]
+data_dir = "./data"       # SQLite/tantivy/备份根目录
+
+[backup]
+strategy = "snapshot"     # M1 仅支持 snapshot
+interval_secs = 300       # 快照间隔
+keep = 24                 # 保留份数
+```
+
+**客户端配置**（`~/.config/lingtai.toml`；文件不存在则全默认）：
+
+```toml
+[client]
+server_url = "http://127.0.0.1:8420"   # 服务端地址；env LINGTAI_URL 可覆盖
+gateway_bind = "127.0.0.1:8421"        # `lingtai local` 的 http 反代监听地址
+```
+
+## M1 验收口径
+
+自动验收：见 `scripts/accept-m1.sh`（Task 10 交付，覆盖 build → serve → save/search/get/index/export → capture 全链路）。人工验收清单随同脚本给出。两项均通过即 M1 达标。
+
+## systemd 部署示例（server 侧）
+
+```ini
+# /etc/systemd/system/lingtai.service
+[Unit]
+Description=LingTai memory hub (lingtai serve)
+After=network.target
+
+[Service]
+User=lingtai
+WorkingDirectory=/srv/lingtai
+ExecStart=/usr/local/bin/lingtai serve --config /etc/lingtai/config.toml
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload && sudo systemctl enable --now lingtai
+```
