@@ -110,7 +110,27 @@ gateway_bind = "127.0.0.1:8421"        # `lingtai local` 的 http 反代监听�
 
 ## M1 验收口径
 
-自动验收：见 `scripts/accept-m1.sh`（Task 10 交付，覆盖 build → serve → save/search/get/index/export → capture 全链路）。人工验收清单随同脚本给出。两项均通过即 M1 达标。
+自动验收（四段全绿输出 `ALL PASS`、退出码 0；失败信息带段落名）：
+
+```bash
+bash scripts/accept-m1.sh
+```
+
+脚本覆盖（固定使用 18420/8421 端口与 mktemp 临时数据目录，不触碰 `./data`）：
+
+1. **双客户端共享**：`serve` 起库 → A 机 `lingtai save` → A/B 机（不同 cwd）`lingtai search`、`lingtai get`、REST `/api/index?scope=` 均命中，Web UI 首页/详情页 200；
+2. **MCP http（serve）**：`/mcp` `initialize` → `notifications/initialized` → `tools/call mem_search` 命中（rmcp 0.6.4 stateful 模式实测协议，需 accept 双类型头与会话 id）；
+3. **本地网关**：`lingtai local` 起 stdio MCP + `127.0.0.1:8421` http 反代，经反代完成同样 MCP 流程命中；
+4. **export + 备份恢复**：`lingtai export` 产出 `personal/hjx/memories/<id>.md`；取最新快照覆盖 `lingtai.db`（先清 WAL/SHM）重启 serve 后 `/api/memories/<id>` 读回验收条目。
+
+人工验收清单：
+
+- [x] `echo '<initialize JSON-RPC>' | lingtai local` stdio 握手成功（2026-11-15 本机实测：返回 `serverInfo.name = "lingtai"`，补发 `notifications/initialized` 后干净退出 0）
+- [ ] 会话结束后 transcripts 表新增一行（**待部署环境验证**：需 Claude Code 实机 SessionStop hook 触发 `/api/capture`，见 `integrations/claude-code/`）
+- [x] 浏览器 `http://127.0.0.1:18420/` 搜索/详情可用（2026-11-15 本机实测：脚本第 1 段对 UI 首页与详情页断言 200）
+- [ ] Claude Code 新会话注入与 `mem_search`（**待部署环境验证**：按上文接入步骤配置 MCP server 与 SessionStart hook 后实机确认）
+
+脚本与清单本机可测项均通过即 M1 达标；两项部署环境项在接入 Claude Code 后补验。
 
 ## systemd 部署示例（server 侧）
 
