@@ -34,6 +34,9 @@ pub enum PushOutcome {
     Uploaded,
     /// 内容与服务端一致 → no-op（防回环：不上传，不推高 modified_at）
     NoChange,
+    /// 服务端条目较新（modified_at > 文件 mtime）→ 本地输：跳过上传仅 warn
+    /// （时间新者胜的 push 侧，R-M2-12 对称保护）
+    SkippedStale,
     /// 映射规则忽略（非 `memories/**.md`）
     SkippedIgnore,
 }
@@ -155,13 +158,25 @@ pub async fn push_file(
     let mtime = file_mtime(&path)?;
     let source = source_of(rel);
 
-    // 内容比对守门：同 source 条目 body 相同 → 双向 no-op 的 push 侧
+    // 内容比对守门 + 时间仲裁（R-M2-12 的 push 侧，与 pull 对称）：
+    // 同 source 条目 body 相同 → 双向 no-op；条目较新（modified_at > 文件
+    // mtime）且内容不同 → 本地输：跳过上传仅 warn（离线期间的旧文件
+    // 绝不覆盖他机已推送的新内容）
     let entries = list_active(client, base, scope).await?;
-    if entries
+    if let Some(m) = entries
         .iter()
-        .any(|m| m.body == body && m.sources.iter().any(|s| s == &source))
+        .find(|m| m.sources.iter().any(|s| s == &source))
     {
-        return Ok(PushOutcome::NoChange);
+        if m.body == body {
+            return Ok(PushOutcome::NoChange);
+        }
+        let entry_t = entry_epoch(m);
+        if entry_t > mtime {
+            tracing::warn!(rel = %rel, id = %m.id,
+                file_mtime = mtime, entry_modified = entry_t,
+                "watch push: server entry newer; skipping upload (local file loses)");
+            return Ok(PushOutcome::SkippedStale);
+        }
     }
 
     let url = base
@@ -238,6 +253,11 @@ pub async fn pull_once(
                         "watch pull: local file newer; keeping local (server entry loses)");
                     rep.kept_local += 1;
                 } else {
+                    // 本地输：覆盖前 warn（"输者 warn"两侧对称——这正是用户
+                    // 本机内容被服务端改写的时刻，不得静默）
+                    tracing::warn!(rel = %rel, id = %m.id,
+                        file_mtime = file_t, entry_modified = entry_t,
+                        "watch pull: server entry newer; overwriting local file (local loses)");
                     write_file(&path, &m.body)?;
                     rep.written += 1;
                 }
@@ -305,8 +325,18 @@ pub(crate) async fn run_daemon_with(
         .watch(dir.as_path(), RecursiveMode::Recursive)
         .with_context(|| format!("watch {}", dir.display()))?;
 
+    let mut pull = tokio::time::interval(Duration::from_secs(pull_secs.max(1)));
+    pull.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     // 初始全量对齐（watcher 注册之后执行：注册前的存量变更由扫描覆盖，
-    // 注册后的新事件由 notify 捕获，两者无缝——否则启动瞬间的写入会丢失）
+    // 注册后的新事件由 notify 捕获，两者无缝——否则启动瞬间的写入会丢失）。
+    // 顺序必须**先 pull 后 push**：pull 自带完整时间仲裁（服务端新 → 写盘本地，
+    // 随后 push 因内容相同 NoChange；本地新 → kept_local，随后 push 扫描恰好
+    // 把本地新内容推上去 = 新者胜）。先 push 会让离线机器的旧文件在 pull
+    // 仲裁之前盲推覆盖服务端较新条目（评审 C1）。
+    if let Err(e) = pull_once(&client, &base, &dir, scope).await {
+        tracing::warn!(error = %e, "watch initial pull failed; retry next cycle");
+    }
     match collect_synced_files(&dir) {
         Ok(rels) => {
             for rel in rels {
@@ -319,12 +349,9 @@ pub(crate) async fn run_daemon_with(
         }
         Err(e) => tracing::warn!(error = %e, "watch initial scan failed"),
     }
-    if let Err(e) = pull_once(&client, &base, &dir, scope).await {
-        tracing::warn!(error = %e, "watch initial pull failed; retry next cycle");
-    }
+    // 初始 pull 已完成：重置 interval，避免首拍立即到期与刚才的 pull 重复
+    pull.reset();
 
-    let mut pull = tokio::time::interval(Duration::from_secs(pull_secs.max(1)));
-    pull.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tracing::info!(dir = %dir.display(), scope = %scope,
         debounce_ms = debounce_ms, pull_secs = pull_secs,
         "lingtai watch started (push on change, pull on interval; ctrl-c to stop)");
@@ -376,6 +403,7 @@ async fn push_notify_event(
         match push_file(client, base, dir, scope, &rel).await {
             Ok(PushOutcome::Uploaded) => {}
             Ok(PushOutcome::NoChange) => {}
+            Ok(PushOutcome::SkippedStale) => {}
             Ok(PushOutcome::SkippedIgnore) => {}
             Err(e) => tracing::warn!(rel = %rel, error = %e, "watch push failed; will retry on next change"),
         }
@@ -633,6 +661,53 @@ mod tests {
         assert_eq!(m.title.as_deref(), Some("no-heading"), "无 # 标题用 stem");
     }
 
+    // ---- push 侧时间仲裁（C1：与 pull 的新者胜对称） ----
+
+    #[tokio::test]
+    async fn push_file_skips_when_server_entry_newer() {
+        // 本地旧（mtime T1）+ 服务端新（modified_at T2 > T1）且内容不同
+        // → SkippedStale：不上传，服务端 body/modified_at 不动
+        let data = tempfile::tempdir().unwrap();
+        let memdir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let base = spawn_serve(Arc::clone(&lt)).await;
+        let client = http();
+
+        write_file(memdir.path(), "memories/stale.md", "本地过时旧内容\n");
+        std::thread::sleep(Duration::from_millis(30));
+        let m = seed_file_memory(&lt, "memories/stale.md", "服务端较新的正文内容");
+
+        let out = push_file(&client, &base, memdir.path(), SCOPE, "memories/stale.md")
+            .await
+            .unwrap();
+        assert_eq!(out, PushOutcome::SkippedStale, "服务端较新时本地输，跳过上传");
+        let m2 = lt.get(&m.id).unwrap().unwrap();
+        assert_eq!(m2.body, "服务端较新的正文内容", "服务端 body 不得被旧内容覆盖");
+        assert_eq!(m2.modified_at, m.modified_at, "不得产生假更新（modified_at 不动）");
+        assert_eq!(lt.versions_of(&m.id).unwrap().len(), 0, "不得留版本快照");
+    }
+
+    #[tokio::test]
+    async fn push_file_uploads_when_local_file_newer_than_entry() {
+        // 反向（新者胜）：条目旧（T1）+ 本地文件新（mtime T3 > T1）内容不同
+        // → 照常 Uploaded
+        let data = tempfile::tempdir().unwrap();
+        let memdir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let base = spawn_serve(Arc::clone(&lt)).await;
+
+        let m = seed_file_memory(&lt, "memories/local-new.md", "服务端过时的旧正文");
+        std::thread::sleep(Duration::from_millis(30));
+        write_file(memdir.path(), "memories/local-new.md", "本地较新的编辑内容\n");
+
+        let out = push_file(&http(), &base, memdir.path(), SCOPE, "memories/local-new.md")
+            .await
+            .unwrap();
+        assert_eq!(out, PushOutcome::Uploaded, "本地较新时应照常上传");
+        let m2 = lt.get(&m.id).unwrap().unwrap();
+        assert_eq!(m2.body, "本地较新的编辑内容\n", "新者（本地）应胜出");
+    }
+
     // ---- pull_once ----
 
     #[tokio::test]
@@ -765,6 +840,57 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        daemon.abort();
+    }
+
+    /// C1 回归（评审复现场景）：机器 B 离线期间 A 已推新内容（条目 T2），
+    /// B 本地是旧文件（mtime T1 < T2）。B 启动 watch 的初始对齐必须
+    /// "时间新者胜"——服务端保持新内容、本地旧文件被 pull 更新，
+    /// 绝不允许旧内容盲推覆盖服务端。
+    #[tokio::test]
+    async fn daemon_initial_alignment_server_newer_wins() {
+        let data = tempfile::tempdir().unwrap();
+        let memdir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let base = spawn_serve(Arc::clone(&lt)).await;
+
+        // 本地旧文件（mtime T1）→ sleep → 服务端较新条目（modified_at T2 > T1）
+        write_file(memdir.path(), "memories/stale.md", "本地旧内容（离线期间的过时版本）\n");
+        std::thread::sleep(Duration::from_millis(30));
+        let m = seed_file_memory(&lt, "memories/stale.md", "服务端新内容（他机已推送）");
+        let server_modified_before = m.modified_at.clone();
+
+        std::fs::create_dir_all(memdir.path().join("memories")).unwrap();
+        let dir_buf = memdir.path().to_path_buf();
+        let base_buf = base.clone();
+        let daemon = tokio::spawn(async move {
+            run_daemon_with(http(), base_buf, &dir_buf, SCOPE, 300, 1).await
+        });
+
+        // deadline 轮询：本地文件应被初始 pull 更新为服务端新内容
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            if read_file(memdir.path(), "memories/stale.md")
+                .contains("服务端新内容")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "初始对齐应把服务端较新内容写回本地旧文件"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // 服务端终态：body 仍为新内容、modified_at 未被旧内容盲推推高
+        let m2 = lt.get(&m.id).unwrap().unwrap();
+        assert_eq!(
+            m2.body, "服务端新内容（他机已推送）",
+            "初始对齐绝不允许本地旧内容覆盖服务端较新条目（C1）"
+        );
+        assert_eq!(
+            m2.modified_at, server_modified_before,
+            "旧内容不得产生假更新（modified_at 不得前进）"
+        );
         daemon.abort();
     }
 

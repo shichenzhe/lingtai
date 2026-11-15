@@ -123,8 +123,8 @@ lingtai watch --dir /path/to/dir --debounce-ms 2000 --pull-secs 30
 - **Claude Code 接入**：把 Claude Code 设置的 `autoMemoryDirectory` 与 `[client] memory_dir` 指向**同一目录**（即该目录下的 `memories/` 子树），Claude Code 写的 auto memory 会被 watch 推到 serve，其他机器 `lingtai watch` 拉回本地同目录，Claude Code 即可直接读到。
 - **类型映射**（收紧规则）：仅 `<dir>/memories/**.md` 同步为 **episodic** 记忆（source=`lt:file:<相对路径>`、tags=`["auto-memory"]`、title=首个 `# ` 标题行或文件名、body=全文原样、status=active、confidence=0.6）；**其余一律忽略**——含根目录 `MEMORY.md`（列表视图，不属同步语料）与其他未知路径。
 - **防回环**（内容比对守门）：两侧内容相同 → 双向 no-op（不写盘、不上传）；内容不同 → 时间新者胜（文件 mtime vs 条目 modified_at），输者仅 warn。不做裸 mtime 推拉——pull 落盘会推高文件 mtime，若无内容比对会与下一轮 push 互相"更新"形成死循环。服务器条目 body 即比较基准，无侧车状态文件。
-- **守护行为**：启动先做一次全量对齐（存量 push + pull，与 watcher 注册无缝衔接）；此后文件变更经 notify 防抖（`--debounce-ms`）触发 push，每 `--pull-secs` 秒 pull 一轮服务端更新。单次 push/pull 失败仅 warn，下一轮重试。
-- **删除不传播**：本地删文件不会删服务端条目（记忆"只翻转不删除"的既有语义；不再需要的条目走审核端点置 archived）。
+- **守护行为**：启动先做一次全量对齐（**先 pull 后 push**——pull 自带时间仲裁，离线机器的旧文件不会在仲裁前盲推覆盖服务端较新内容；本地较新的内容随后由 push 扫描推上去，与 watcher 注册无缝衔接）；此后文件变更经 notify 防抖（`--debounce-ms`）触发 push，每 `--pull-secs` 秒 pull 一轮服务端更新。单次 push/pull 失败仅 warn，下一轮重试。
+- **删除不传播**：本地删文件不会删服务端条目（记忆"只翻转不删除"的既有语义；不再需要的条目走审核端点置 archived）。同理，条目被审核置 archived 后，对应文件的后续编辑不会自动生效（upsert 保持条目 archived 状态、pull 只拉 active——保持人工归档决定，需要恢复走审核端点/回滚）。
 
 ## 配置参考
 
