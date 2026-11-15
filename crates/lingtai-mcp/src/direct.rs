@@ -108,7 +108,8 @@ impl MemoryBackend for DirectBackend {
                 agent: t.agent,
                 content: t.content,
             };
-            tokio::task::spawn_blocking(move || lt.store.append_transcript(&nt)).await??;
+            // 服务端去重（M2-2）：同 (machine, session_id) 重传全量只留最新一行
+            tokio::task::spawn_blocking(move || lt.store.upsert_transcript(&nt)).await??;
         } else {
             let ne = NewEvent {
                 kind: ev.kind,

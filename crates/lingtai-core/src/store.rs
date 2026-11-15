@@ -1,8 +1,9 @@
 //! SQLite 底账 DAO：memories / memory_versions / transcripts / events 四张表。
 //!
-//! 约定：`open` 即迁移（WAL + foreign_keys + `PRAGMA user_version = 1`）；
-//! ID 为小写 ULID；时间戳为 RFC3339 UTC 字符串（固定纳秒 9 位，保证字符串序 = 时间序）；
-//! `update_memory` / `set_status` 在同一事务内先落旧行快照再改写。
+//! 约定：`open` 即迁移（WAL + foreign_keys + `PRAGMA user_version` 逐版本推进，
+//! 当前 = [`SCHEMA_VERSION`]）；ID 为小写 ULID；时间戳为 RFC3339 UTC 字符串
+//! （固定纳秒 9 位，保证字符串序 = 时间序）；`update_memory` / `set_status`
+//! 在同一事务内先落旧行快照再改写。
 
 use std::path::Path;
 
@@ -58,13 +59,32 @@ CREATE TABLE IF NOT EXISTS events (
 const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
                            created_at, modified_at, last_accessed_at";
 
+/// 当前 schema 版本（`PRAGMA user_version`）。
+pub const SCHEMA_VERSION: i64 = 2;
+
+/// v2 迁移（清偿 M1 裁定债 FR-2）：transcripts 按 (machine, session_id) 去重
+/// （重复组保留 id 最大 = 最新一行）并建唯一索引，之后由
+/// [`Store::upsert_transcript`] 保证同会话只留最新全量。可重复执行
+/// （DELETE 空转 + `IF NOT EXISTS`），迁移中途崩溃后重跑无副作用。
+const MIGRATE_V2: &str = "
+BEGIN;
+DELETE FROM transcripts WHERE id NOT IN (
+  SELECT MAX(id) FROM transcripts GROUP BY machine, session_id
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_transcripts_machine_session
+  ON transcripts(machine, session_id);
+COMMIT;
+";
+
 /// SQLite 底账。单连接 + Mutex 串行化访问。
 pub struct Store {
     conn: std::sync::Mutex<rusqlite::Connection>,
 }
 
 impl Store {
-    /// 打开（或创建）底账库：启用 WAL 与外键，执行建表迁移，置 `user_version = 1`。
+    /// 打开（或创建）底账库：启用 WAL 与外键，建表（IF NOT EXISTS）后按
+    /// `user_version` 逐版本迁移（v2：transcripts 会话级去重 + 唯一索引），
+    /// 最后把版本推进到 [`SCHEMA_VERSION`]。
     pub fn open(path: &Path) -> anyhow::Result<Store> {
         let conn = Connection::open(path)
             .with_context(|| format!("open sqlite store at {}", path.display()))?;
@@ -72,9 +92,16 @@ impl Store {
             .context("set journal_mode=WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .context("set foreign_keys=ON")?;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .context("read user_version")?;
         conn.execute_batch(DDL).context("run migrations")?;
-        conn.pragma_update(None, "user_version", 1)
-            .context("set user_version=1")?;
+        if version < 2 {
+            conn.execute_batch(MIGRATE_V2)
+                .context("migrate to v2 (transcripts session dedup + unique index)")?;
+        }
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .context("set user_version")?;
         Ok(Store {
             conn: std::sync::Mutex::new(conn),
         })
@@ -236,6 +263,36 @@ impl Store {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![id, t.machine, t.project, t.session_id, t.agent, t.content, at],
         )?;
+        Ok(TranscriptRecord {
+            id,
+            at,
+            machine: t.machine.clone(),
+            project: t.project.clone(),
+            session_id: t.session_id.clone(),
+            agent: t.agent.clone(),
+            content: t.content.clone(),
+        })
+    }
+
+    /// 按 `(machine, session_id)` 先删后插（同一事务）：同会话多次上传全量
+    /// 只留最新一行，且每次生成新 ULID（不用 `INSERT OR REPLACE`——保持新 id 语义，
+    /// T4 按 sources 中 transcript id 幂等判重，见裁定 R-M2-3）。capture 服务端
+    /// 去重的写入点（防旧版 Stop hook / PreCompact 期间的重复上传）。
+    pub fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
+        let id = new_ulid();
+        let at = now_rfc3339();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM transcripts WHERE machine = ?1 AND session_id = ?2",
+            params![t.machine, t.session_id],
+        )?;
+        tx.execute(
+            "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, t.machine, t.project, t.session_id, t.agent, t.content, at],
+        )?;
+        tx.commit()?;
         Ok(TranscriptRecord {
             id,
             at,
@@ -475,6 +532,111 @@ mod tests {
         assert_eq!(got.content, "[{\"role\":\"user\"}]");
     }
 
+    // ---- M2-2：transcripts 按 (machine, session_id) upsert + 迁移 v2 ----
+
+    fn nt(session_id: &str, content: &str) -> NewTranscript {
+        NewTranscript {
+            machine: "mac1".into(),
+            project: "p".into(),
+            session_id: session_id.into(),
+            agent: "claude-code".into(),
+            content: content.into(),
+        }
+    }
+
+    /// 直查 transcripts 行数（测试断言用）。
+    fn transcript_count(s: &Store) -> i64 {
+        let c = s.conn.lock().unwrap();
+        c.query_row("SELECT COUNT(*) FROM transcripts", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn upsert_same_session_keeps_single_latest_row() {
+        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let t1 = s.upsert_transcript(&nt("s1", "第一次全量")).unwrap();
+        let t2 = s.upsert_transcript(&nt("s1", "第二次全量")).unwrap();
+        assert_eq!(t1.id.len(), 26);
+        assert_eq!(t2.id.len(), 26);
+        assert_ne!(t1.id, t2.id, "重传应生成新 ULID");
+        assert_eq!(transcript_count(&s), 1, "同 (machine, session_id) 只留一行");
+        let got = s.get_transcript(&t2.id).unwrap().unwrap();
+        assert_eq!(got.content, "第二次全量");
+        assert!(s.get_transcript(&t1.id).unwrap().is_none(), "旧行应被删除");
+    }
+
+    #[test]
+    fn upsert_different_sessions_coexist() {
+        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        s.upsert_transcript(&nt("s1", "a")).unwrap();
+        s.upsert_transcript(&nt("s2", "b")).unwrap();
+        assert_eq!(transcript_count(&s), 2, "不同 session 各留一行");
+    }
+
+    #[test]
+    fn migration_v2_dedups_transcripts_and_enforces_unique() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        {
+            // 手工构造 v1 库：同 (mac1, s1) 三行重复 + 同 session 不同 machine + 另一 session
+            let c = Connection::open(f.path()).unwrap();
+            c.execute_batch(DDL).unwrap();
+            let ins = |id: &str, machine: &str, sid: &str| {
+                c.execute(
+                    "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at)
+                     VALUES (?1, ?2, 'p', ?3, 'claude-code', 'c', '2026-11-15T00:00:00.000000000Z')",
+                    params![id, machine, sid],
+                )
+                .unwrap();
+            };
+            ins("01jdz0m8ry4mq2xq5v2y8a9b1a", "mac1", "s1");
+            ins("01jdz0m8ry4mq2xq5v2y8a9b1b", "mac1", "s1");
+            ins("01jdz0m8ry4mq2xq5v2y8a9b1c", "mac1", "s1");
+            ins("01jdz0m8ry4mq2xq5v2y8a9b1d", "mac2", "s1"); // 同 session 不同 machine：非重复
+            ins("01jdz0m8ry4mq2xq5v2y8a9b1e", "mac1", "s2");
+            c.pragma_update(None, "user_version", 1).unwrap();
+        }
+        let s = Store::open(f.path()).unwrap();
+        assert_eq!(transcript_count(&s), 3, "三行重复只留一行，另两行无关行不动");
+        assert!(
+            s.get_transcript("01jdz0m8ry4mq2xq5v2y8a9b1c")
+                .unwrap()
+                .is_some(),
+            "保留 id 最大（最新）的重复行"
+        );
+        assert!(s.get_transcript("01jdz0m8ry4mq2xq5v2y8a9b1a").unwrap().is_none());
+        assert!(
+            s.get_transcript("01jdz0m8ry4mq2xq5v2y8a9b1d")
+                .unwrap()
+                .is_some(),
+            "不同 machine 的同 session 行不是重复"
+        );
+        // 唯一索引生效：绕过 upsert 直接 INSERT 冲突行 → 报错
+        {
+            let c = s.conn.lock().unwrap();
+            let r = c.execute(
+                "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at)
+                 VALUES ('01jdz0zzzzzzzzzzzzzzzzzzzzzz', 'mac1', 'p', 's1', 'a', 'c',
+                         '2026-11-15T00:00:00.000000000Z')",
+                [],
+            );
+            let err = r.expect_err("唯一索引应拒绝 (machine, session_id) 冲突行");
+            assert!(err.to_string().contains("UNIQUE"), "意外错误：{err}");
+        }
+        // 迁移幂等：把版本回拨到 1 再 open（模拟迁移中途崩溃后重跑），DELETE/索引均空转
+        drop(s);
+        Connection::open(f.path())
+            .unwrap()
+            .pragma_update(None, "user_version", 1)
+            .unwrap();
+        let s2 = Store::open(f.path()).unwrap();
+        assert_eq!(transcript_count(&s2), 3, "重跑迁移不得再删任何行");
+        let version: i64 = {
+            let c = s2.conn.lock().unwrap();
+            c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(version, 2);
+    }
+
     #[test]
     fn list_memories_orders_by_modified_desc() {
         let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
@@ -523,7 +685,7 @@ mod tests {
         let user_version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         let journal: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
         let foreign_keys: i64 = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
-        assert_eq!(user_version, 1);
+        assert_eq!(user_version, 2);
         assert_eq!(journal, "wal");
         assert_eq!(foreign_keys, 1);
     }

@@ -185,6 +185,40 @@ async fn capture_transcript_lands_in_table() {
 }
 
 #[tokio::test]
+async fn capture_transcript_upserts_per_session() {
+    // M2-2：同 (machine, session_id) 重传全量 → 服务端 upsert，只留最新一行
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(test_state(dir.path()));
+
+    let body = |session_id: &str, content: &str| {
+        format!(
+            r#"{{"kind":"transcript","payload":{{"machine":"mac-1","project":"lingtai",
+                "session_id":"{session_id}","agent":"claude","content":"{content}"}}}}"#
+        )
+    };
+    for c in ["第一次全量", "第二次全量"] {
+        let resp = post_json(&app, "/api/capture", &body("s-1", c)).await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    }
+    assert_eq!(count(dir.path(), "transcripts"), 1, "同会话重传不得产生第二行");
+
+    // 存活行内容为第二次（且换不同 session 会另起一行）
+    let conn = rusqlite::Connection::open_with_flags(
+        dir.path().join("lingtai.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let content: String = conn
+        .query_row("SELECT content FROM transcripts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(content, "第二次全量");
+
+    let resp = post_json(&app, "/api/capture", &body("s-2", "另一会话")).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(count(dir.path(), "transcripts"), 2);
+}
+
+#[tokio::test]
 async fn index_view_endpoint_caps_lines() {
     let dir = tempfile::tempdir().unwrap();
     let app = build_router(test_state(dir.path()));

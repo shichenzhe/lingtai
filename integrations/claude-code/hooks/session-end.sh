@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LingTai: 会话结束归档 transcripts 底账
+# LingTai: SessionEnd（会话真正结束）归档 transcripts 底账
 command -v lingtai >/dev/null 2>&1 || exit 0
 input=$(cat)
 tp=$(printf '%s' "$input" | sed -n 's/.*"transcript_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')

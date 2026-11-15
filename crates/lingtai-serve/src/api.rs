@@ -2,6 +2,8 @@
 //!
 //! 写路径（add/capture/get）复用 `AppState.mcp.backend`（DirectBackend，
 //! 与 MCP 工具同一行为：默认 scope 回填、校验、spawn_blocking 包裹）；
+//! capture 的 kind="transcript" 分流按 (machine, session_id) upsert——
+//! 同会话重传全量只留最新一行（M2-2 服务端去重），其余 kind 落 events 不变；
 //! search 与 index 需要 limit/max_lines 精确控制，直连 `Lingtai`。
 //!
 //! 错误 → 状态码映射：`CoreError::Invalid`（调用方输入问题）与查询语法错误

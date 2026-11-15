@@ -55,18 +55,20 @@ export LINGTAI_URL=http://127.0.0.1:8420
 
 | 文件 | 用途 |
 |---|---|
-| `settings.example.json` | MCP server + SessionStart/Stop hooks 配置模板 |
+| `settings.example.json` | MCP server + SessionStart/SessionEnd hooks 配置模板 |
 | `hooks/session-start.sh` | 会话启动时注入 `lingtai index` 记忆索引（≤200 行；lingtai 缺失或失败均静默退出 0，绝不阻塞会话） |
-| `hooks/session-stop.sh` | 会话结束时读 stdin JSON 的 `transcript_path` / `session_id`，构造 transcript 载荷 POST `/api/capture` 归档底账 |
+| `hooks/session-end.sh` | 会话真正结束时读 stdin JSON 的 `transcript_path` / `session_id`，构造 transcript 载荷 POST `/api/capture` 归档底账 |
 | `CLAUDE-memory.md` | 给 Agent 的记忆使用规范（何时 `mem_search` / `mem_add` / `mem_get`） |
 
 接入步骤：
 
 1. **MCP**：确保 `lingtai` 在 PATH，将 `settings.example.json` 中 `mcpServers.lingtai` 复制进项目 `.claude/settings.json`（或 `~/.claude/settings.json`）；`env.LINGTAI_URL` 指向 serve 地址（示例值 `http://lingtai.internal:8420` 换成你的）。
-2. **Hooks**：把 `hooks` 两处命令中的 `/path/to` 替换为本仓库实际路径（即这两个脚本的真实绝对路径）。可选环境变量：`LINGTAI_USER`（session-start 索引 scope 用，缺省 `default`）、`LINGTAI_URL`（session-start 的 `lingtai index` 与 session-stop 的上报地址都用它；缺省时 `lingtai index` 改读 `~/.lingtai/config.toml`，session-stop 回落 `http://127.0.0.1:8420`）。
+2. **Hooks**：把 `hooks` 两处命令中的 `/path/to` 替换为本仓库实际路径（即这两个脚本的真实绝对路径）。可选环境变量：`LINGTAI_USER`（session-start 索引 scope 用，缺省 `default`）、`LINGTAI_URL`（session-start 的 `lingtai index` 与 session-end 的上报地址都用它；缺省时 `lingtai index` 改读 `~/.lingtai/config.toml`，session-end 回落 `http://127.0.0.1:8420`）。
 3. **记忆规范**：把 `CLAUDE-memory.md` 内容并入项目 `CLAUDE.md`（或 `~/.claude/CLAUDE.md`），让 Agent 遵守先检索、后回答，以及 semantic 类型需两个独立场景验证的铁则。
 
 MCP 工具四件套（参数 JSON key 统一为 `type`，与 CLI `--type`、REST 查询参数 `?type=` 一致）：`mem_search(query, type?, scope?)`（检索）、`mem_get(id)`（按 id 深读）、`mem_add(type, body, title?, scope?, tags?, sources?)`（写入）、`mem_capture(kind, payload?)`（会话流水归档）。
+
+transcript 归档语义（M2 起）：`kind="transcript"` 的 capture（SessionEnd hook 与 `mem_capture` 同一服务端路径）按 `(machine, session_id)` **upsert**——同一会话重传全量只保留最新一行、行 id 换新 ULID；存量重复行由库迁移 v2 自动去重并加唯一索引兜底。其余 kind 照旧追加 events 表。
 
 ## CLI 参考
 
@@ -131,7 +133,7 @@ bash scripts/accept-m1.sh
 人工验收清单：
 
 - [x] `echo '<initialize JSON-RPC>' | lingtai local` stdio 握手成功（2026-11-15 本机实测：返回 `serverInfo.name = "lingtai"`，补发 `notifications/initialized` 后干净退出 0）
-- [ ] 会话结束后 transcripts 表新增一行（**待部署环境验证**：需 Claude Code 实机 Stop hook（hook 名即 `Stop`，见 `settings.example.json`）触发 `/api/capture`，见 `integrations/claude-code/`）
+- [ ] 会话结束后 transcripts 表新增一行（**待部署环境验证**：需 Claude Code 实机 SessionEnd hook（hook 名即 `SessionEnd`，见 `settings.example.json`）触发 `/api/capture`，见 `integrations/claude-code/`）
 - [x] 浏览器 `http://127.0.0.1:18420/` 搜索/详情可用（2026-11-15 本机实测：脚本第 1 段对 UI 首页与详情页断言 200）
 - [ ] Claude Code 新会话注入与 `mem_search`（**待部署环境验证**：按上文接入步骤配置 MCP server 与 SessionStart hook 后实机确认）
 
@@ -139,7 +141,7 @@ bash scripts/accept-m1.sh
 
 ## Known issues (M2)
 
-- Stop hook 每轮对话结束都全量上传 transcripts（长会话累计为 O(n²) 流量）；M2 拟改在 SessionEnd/PreCompact 时机上传，或由服务端按 (session_id, content-hash) 去重。
+- ~~Stop hook 每轮对话结束都全量上传 transcripts（长会话累计为 O(n²) 流量）~~ 已于 M2-2 解决：hook 换到 `SessionEnd`（会话真正结束才上传一次），且服务端 capture 按 `(machine, session_id)` upsert 去重（库迁移 v2 清存量重复行 + 唯一索引），旧版 Stop hook / PreCompact 期间的重复上传也不再累积行。
 
 ## systemd 部署示例（server 侧）
 

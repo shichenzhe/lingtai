@@ -4,6 +4,6 @@
   },
   "hooks": {
     "SessionStart": [{ "hooks": [{ "type": "command", "command": "bash /path/to/integrations/claude-code/hooks/session-start.sh" }] }],
-    "Stop": [{ "hooks": [{ "type": "command", "command": "bash /path/to/integrations/claude-code/hooks/session-stop.sh" }] }]
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "bash /path/to/integrations/claude-code/hooks/session-end.sh" }] }]
   }
 }
