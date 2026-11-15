@@ -16,19 +16,28 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use axum::Router;
 use lingtai_mcp::{MemServer, RestBackend};
 use rmcp::ServiceExt;
 
-use crate::serve::ClientConfig;
+use crate::config::settings::{self, ClientSettings};
 
 /// 与 serve 端一致的默认 scope。
 pub const DEFAULT_SCOPE: &str = "personal:default";
+
+/// local 子命令入口：解析客户端配置（`LINGTAI_URL` env > settings 文件 > 默认，
+/// 与其它客户端命令同一链）→ 自建 Runtime 运行网关。
+/// `config` 是**网关客户端配置文件**路径，缺省回落顶层客户端 `--config`（main 分发）。
+pub fn run(config: Option<&std::path::Path>) -> Result<()> {
+    let client = settings::resolve_client(config)?;
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(run_gateway(client))
+}
 
 fn client() -> reqwest::Client {
     reqwest::Client::new()
@@ -36,9 +45,9 @@ fn client() -> reqwest::Client {
 
 /// 运行网关：stdio MCP server 与 http 反代并发，任一退出即返回；
 /// 反代 bind 失败（端口被占）仅告警降级为 stdio 单模，不退出进程。
-pub async fn run_gateway(cfg: ClientConfig) -> Result<()> {
-    let base = reqwest::Url::parse(&cfg.client.server_url)
-        .with_context(|| format!("parse server_url {}", cfg.client.server_url))?;
+pub async fn run_gateway(client: ClientSettings) -> Result<()> {
+    let base = reqwest::Url::parse(&client.server_url)
+        .with_context(|| format!("parse server_url {}", client.server_url))?;
     let backend = Arc::new(RestBackend { base });
 
     // stdio MCP server：stdin EOF / 对端关闭 → serve 结束 → 网关退出
@@ -59,11 +68,11 @@ pub async fn run_gateway(cfg: ClientConfig) -> Result<()> {
     // http 反代：先 bind（在 select 之前），失败只是降级而非退出——
     // 典型场景是本机已有另一个 local 实例占住 gateway_bind，此时本进程
     // 作为 stdio MCP server 仍应可用，杀掉整个进程会连带断掉 stdio 会话。
-    let proxy = match tokio::net::TcpListener::bind(&cfg.client.gateway_bind).await {
+    let proxy = match tokio::net::TcpListener::bind(&client.gateway_bind).await {
         Ok(listener) => {
-            tracing::info!(gateway = %cfg.client.gateway_bind, upstream = %cfg.client.server_url,
+            tracing::info!(gateway = %client.gateway_bind, upstream = %client.server_url,
                 "lingtai local gateway: stdio MCP + /mcp reverse proxy");
-            let app = proxy_router(reqwest::Url::parse(&cfg.client.server_url)?);
+            let app = proxy_router(reqwest::Url::parse(&client.server_url)?);
             Some(async move {
                 axum::serve(listener, app)
                     .await
@@ -71,7 +80,7 @@ pub async fn run_gateway(cfg: ClientConfig) -> Result<()> {
             })
         }
         Err(e) => {
-            tracing::warn!(bind = %cfg.client.gateway_bind, error = %e,
+            tracing::warn!(bind = %client.gateway_bind, error = %e,
                 "gateway bind failed (another lingtai local on this machine?); \
                  running in stdio-only mode");
             None
@@ -104,7 +113,11 @@ async fn proxy(State(base): State<reqwest::Url>, req: Request) -> Response {
     forward(base, String::new(), req).await
 }
 
-async fn proxy_rest(State(base): State<reqwest::Url>, Path(rest): Path<String>, req: Request) -> Response {
+async fn proxy_rest(
+    State(base): State<reqwest::Url>,
+    Path(rest): Path<String>,
+    req: Request,
+) -> Response {
     forward(base, rest, req).await
 }
 
@@ -133,7 +146,9 @@ async fn forward(base: reqwest::Url, rest: String, req: Request) -> Response {
     let headers = req.headers().clone();
     let body = match axum::body::to_bytes(req.into_body(), usize::MAX).await {
         Ok(b) => b,
-        Err(e) => return (StatusCode::BAD_REQUEST, format!("read request body: {e}")).into_response(),
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, format!("read request body: {e}")).into_response();
+        }
     };
 
     let path = if rest.is_empty() {
@@ -148,7 +163,7 @@ async fn forward(base: reqwest::Url, rest: String, req: Request) -> Response {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("build upstream url {path:?}: {e}"),
             )
-                .into_response()
+                .into_response();
         }
     };
     if let Some(q) = query {
@@ -168,7 +183,7 @@ async fn forward(base: reqwest::Url, rest: String, req: Request) -> Response {
                 StatusCode::BAD_GATEWAY,
                 format!("upstream {base} unreachable: {e}"),
             )
-                .into_response()
+                .into_response();
         }
     };
 

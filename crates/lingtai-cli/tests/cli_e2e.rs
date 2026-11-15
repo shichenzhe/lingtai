@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use lingtai_core::Lingtai;
-use lingtai_mcp::{AddMemoryRequest, DirectBackend, MemoryBackend, MemServer, RestBackend};
+use lingtai_mcp::{AddMemoryRequest, DirectBackend, MemServer, MemoryBackend, RestBackend};
 use lingtai_serve::{AppState, build_router};
 
 #[track_caller]
@@ -68,6 +68,9 @@ async fn save_then_search_hits_via_real_serve() {
     // get 与 index 走同一后端
     let got = client.get(&dto.id).await.unwrap().expect("get 应命中");
     assert_eq!(got.body, "灵台 M1 端到端冒烟正文");
-    let view = client.index_view(Some("personal:default"), 200).await.unwrap();
+    let view = client
+        .index_view(Some("personal:default"), 200)
+        .await
+        .unwrap();
     assert!(view.contains(&dto.id), "index 视图应含新记忆: {view}");
 }

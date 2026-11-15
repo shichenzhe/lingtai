@@ -1,0 +1,232 @@
+//! clap 命令树。子命令与 flag 名是跨任务契约（hooks、验收脚本依赖），禁止改名。
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+
+#[derive(Debug, Parser)]
+#[command(name = "lingtai", version, about = "LingTai M1 记忆服务 CLI", long_about = None)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+
+    /// 日志级别（tracing 统一写 stderr；stdout 是命令数据通道）
+    #[arg(short, long, global = true, value_enum, default_value = "warn")]
+    pub log_level: LogLevel,
+
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml；save/search/get/index/local/doctor/config 生效）
+    ///
+    /// 注意：serve/local 子命令另带同名 --config 且语义不同——serve 的是服务端 TOML
+    /// （[server]/[storage]/[backup]），local 的是网关客户端配置文件；跟在子命令后的
+    /// --config 以子命令语义为准（遮蔽本全局项），serve 不读客户端配置。
+    #[arg(long, global = true)]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// 启动 REST/UI/MCP 服务（lingtai-serve）
+    Serve {
+        /// serve 配置 TOML（服务端 [server]/[storage]/[backup]；缺省内置默认：bind 0.0.0.0:8420、./data）
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// 本地网关：stdio MCP server + /mcp http 反代
+    Local {
+        /// 网关客户端配置 TOML（[client] section；缺省 ~/.lingtai/config.toml）
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// 保存一条记忆；成功时最后一行打印新记忆的 ULID id
+    Save {
+        /// 记忆正文
+        text: String,
+        /// 记忆类型：episodic|semantic|procedural|feedback|user（缺省 episodic）
+        #[arg(long = "type")]
+        r#type: Option<String>,
+        /// 标题
+        #[arg(long)]
+        title: Option<String>,
+        /// scope（缺省由服务端回填 personal:default）
+        #[arg(long)]
+        scope: Option<String>,
+        /// 逗号分隔标签
+        #[arg(long, value_delimiter = ',')]
+        tags: Vec<String>,
+    },
+    /// 全文检索；默认表格输出（含 id 列），可选 CSV / JSON
+    Search {
+        /// 检索词
+        q: String,
+        /// 按类型过滤
+        #[arg(long = "type")]
+        r#type: Option<String>,
+        /// 按 scope 过滤
+        #[arg(long)]
+        scope: Option<String>,
+        /// 至多返回条数
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// CSV 输出
+        #[arg(long)]
+        csv: bool,
+        /// JSON 输出（与 --csv 同给时优先）
+        #[arg(long)]
+        json: bool,
+    },
+    /// 按 id 读取单条记忆，打印 JSON
+    Get {
+        /// 记忆 ULID
+        id: String,
+    },
+    /// 打印 scope 索引视图（MEMORY.md 列表文本，原文无前后缀）
+    Index {
+        /// scope（缺省 personal:default）
+        #[arg(long)]
+        scope: Option<String>,
+        /// 至多行数
+        #[arg(long, default_value_t = 200)]
+        max_lines: usize,
+    },
+    /// 直连数据目录导出 Markdown（不走 REST）
+    Export {
+        /// 导出目录（缺省 ./export）
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// 数据目录（缺省 ./data）
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 客户端配置管理（写 ~/.lingtai/config.toml 的 [client] section）
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommands,
+    },
+    /// 检测服务端连通性（REST /api/index + MCP /mcp initialize），任一失败退出码 1
+    Doctor,
+}
+
+/// config 子命令（key 不带 section 前缀，固定写 [client] section）
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommands {
+    /// 创建配置文件骨架（已存在则跳过）
+    Init,
+    /// 查看当前配置
+    Show,
+    /// 设置配置项（server_url | gateway_bind）
+    Set { key: String, value: String },
+}
+
+#[derive(Debug, clap::ValueEnum, Clone)]
+pub enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+impl From<LogLevel> for tracing::Level {
+    fn from(level: LogLevel) -> Self {
+        match level {
+            LogLevel::Error => tracing::Level::ERROR,
+            LogLevel::Warn => tracing::Level::WARN,
+            LogLevel::Info => tracing::Level::INFO,
+            LogLevel::Debug => tracing::Level::DEBUG,
+            LogLevel::Trace => tracing::Level::TRACE,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn log_level_defaults_to_warn_and_config_absent() {
+        let cli = Cli::try_parse_from(["lingtai", "doctor"]).unwrap();
+        assert!(matches!(cli.log_level, LogLevel::Warn));
+        assert!(cli.config.is_none());
+    }
+
+    #[test]
+    fn log_level_accepts_value() {
+        let cli = Cli::try_parse_from(["lingtai", "--log-level", "debug", "doctor"]).unwrap();
+        assert!(matches!(cli.log_level, LogLevel::Debug));
+    }
+
+    #[test]
+    fn global_config_flag_parses() {
+        let cli =
+            Cli::try_parse_from(["lingtai", "--config", "/tmp/a.toml", "search", "词"]).unwrap();
+        assert_eq!(cli.config, Some(PathBuf::from("/tmp/a.toml")));
+    }
+
+    #[test]
+    fn subcommand_config_shadows_global() {
+        // serve/local 的 --config 语义不同（服务端/网关配置）：子命令绑定为 sub 路径，
+        // 分发只看子命令绑定。clap 还会把子命令级的值向上回填到 global 槽位
+        // （覆盖 top）——无碍：Local 分发优先用子命令绑定。
+        let cli = Cli::try_parse_from([
+            "lingtai",
+            "--config",
+            "/tmp/top.toml",
+            "local",
+            "--config",
+            "/tmp/sub.toml",
+        ])
+        .unwrap();
+        assert_eq!(cli.config, Some(PathBuf::from("/tmp/sub.toml")));
+        match cli.command {
+            Command::Local { config } => assert_eq!(config, Some(PathBuf::from("/tmp/sub.toml"))),
+            other => panic!("应解析为 Local，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn subcommand_config_binds_to_subcommand() {
+        let cli = Cli::try_parse_from(["lingtai", "serve", "--config", "/srv.toml"]).unwrap();
+        match cli.command {
+            Command::Serve { config } => assert_eq!(config, Some(PathBuf::from("/srv.toml"))),
+            other => panic!("应解析为 Serve，实际 {other:?}"),
+        }
+        // clap 将子命令级 --config 回填到 global 槽位；serve 分发只用子命令绑定，
+        // 顶层客户端语义不受影响（serve 不读客户端配置）。
+        assert_eq!(cli.config, Some(PathBuf::from("/srv.toml")));
+    }
+
+    #[test]
+    fn save_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "lingtai",
+            "save",
+            "正文",
+            "--type",
+            "semantic",
+            "--title",
+            "t",
+            "--scope",
+            "personal:hjx",
+            "--tags",
+            "a,b",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Save {
+                text,
+                r#type,
+                title,
+                scope,
+                tags,
+            } => {
+                assert_eq!(text, "正文");
+                assert_eq!(r#type.as_deref(), Some("semantic"));
+                assert_eq!(title.as_deref(), Some("t"));
+                assert_eq!(scope.as_deref(), Some("personal:hjx"));
+                assert_eq!(tags, vec!["a".to_string(), "b".to_string()]);
+            }
+            other => panic!("应解析为 Save，实际 {other:?}"),
+        }
+    }
+}

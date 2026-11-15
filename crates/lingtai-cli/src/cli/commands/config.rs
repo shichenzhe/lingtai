@@ -1,0 +1,48 @@
+//! config 子命令：管 `[client]` section（key 不带 section 前缀，参照 starter
+//! demo config 命令样式）。`path` 来自顶层 `--config`（缺省 ~/.lingtai/config.toml）。
+
+use std::path::Path;
+
+use anyhow::Result;
+
+use crate::cli::args::ConfigCommands;
+use crate::config::settings::Settings;
+
+pub fn execute(command: ConfigCommands, path: Option<&Path>) -> Result<()> {
+    match command {
+        ConfigCommands::Init => init(path)?,
+        ConfigCommands::Show => {
+            let settings = load(path)?;
+            // 当前 [client] 无敏感字段直接展示；M2 引入 api_key 时套用脱敏
+            println!("{}", settings.display("client"));
+        }
+        ConfigCommands::Set { key, value } => {
+            let mut settings = load(path)?;
+            settings.set("client", &key, &value)?;
+            save(&settings, path)?;
+            println!("已设置 client.{key} = {value}");
+        }
+    }
+    Ok(())
+}
+
+fn load(path: Option<&Path>) -> Result<Settings> {
+    match path {
+        Some(p) => Settings::load_from(p),
+        None => Settings::load(),
+    }
+}
+
+fn save(settings: &Settings, path: Option<&Path>) -> Result<()> {
+    match path {
+        Some(p) => settings.save_to(p),
+        None => settings.save(),
+    }
+}
+
+fn init(path: Option<&Path>) -> Result<()> {
+    match path {
+        Some(p) => Settings::init_at(p),
+        None => Settings::init(),
+    }
+}

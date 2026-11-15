@@ -48,7 +48,10 @@ fn export_works_while_index_lock_held() {
     );
 
     // 导出内容正确（直读 SQLite，不经 REST）
-    let f = out.path().join("personal/hjx/memories").join(format!("{}.md", m.id));
+    let f = out
+        .path()
+        .join("personal/hjx/memories")
+        .join(format!("{}.md", m.id));
     assert!(f.exists(), "导出应包含 {}.md", m.id);
     // 运行中实例的索引目录未被清空
     assert!(dir.path().join("index/meta.json").exists());
@@ -101,7 +104,10 @@ async fn local_stdio_handshake_survives_busy_gateway_port() {
         .expect("等待 initialize 响应超时")
         .expect("读 stdout 失败");
     assert!(n > 0, "stdout 不应 EOF：local 因端口占用退出了整个进程");
-    assert!(line.contains("lingtai"), "initialize 响应应含 serverInfo: {line}");
+    assert!(
+        line.contains("lingtai"),
+        "initialize 响应应含 serverInfo: {line}"
+    );
 
     // 补发 notifications/initialized 完成握手（缺它时 stdin EOF 会被 rmcp
     // 判为会话中断，exit 1——见 README 人工清单第 1 项）
@@ -116,7 +122,10 @@ async fn local_stdio_handshake_survives_busy_gateway_port() {
         .await
         .expect("等待进程退出超时")
         .expect("wait 失败");
-    assert!(status.success(), "stdin EOF 后应干净退出 0，实际 {status:?}");
+    assert!(
+        status.success(),
+        "stdin EOF 后应干净退出 0，实际 {status:?}"
+    );
 
     // 服务端应留有降级告警（仅 stdio 模式运行）
     let stderr = std::fs::read_to_string(&stderr_path).unwrap();
@@ -125,4 +134,3 @@ async fn local_stdio_handshake_survives_busy_gateway_port() {
         "bind 失败应有降级告警，stderr: {stderr}"
     );
 }
-
