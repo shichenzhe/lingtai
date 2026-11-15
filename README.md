@@ -16,7 +16,7 @@ lingtai/
 │   ├── lingtai-core/   # 纯库：model（类型/状态机/schema）、store（SQLite DAO）、index（tantivy）、export（Markdown 导出）
 │   ├── lingtai-mcp/    # MCP 工具（mem_search / mem_get / mem_add / mem_capture）+ RestBackend / DirectBackend
 │   ├── lingtai-serve/  # axum：REST /api + MCP /mcp + 只读 UI / + 快照备份
-│   └── lingtai-cli/    # 二进制 lingtai：serve | local | save | search | get | index | export
+│   └── lingtai-cli/    # 二进制 lingtai：serve | local | save | search | get | index | export | config | doctor
 ├── config.example.toml # serve 配置示例
 ├── integrations/claude-code/  # Claude Code 接入物（hooks / settings / 记忆规范）
 └── data/               # 运行时数据目录（gitignore）
@@ -39,11 +39,12 @@ cp config.example.toml config.toml
 # 3. 启动服务
 ./target/release/lingtai serve --config config.toml
 # 4. 客户端接入（本机另开终端）：
-#    写 ~/.config/lingtai.toml 指向服务端，或直接用环境变量：
+#    `lingtai config set server_url http://127.0.0.1:8420`（写 ~/.lingtai/config.toml），或直接用环境变量：
 export LINGTAI_URL=http://127.0.0.1:8420
 ./target/release/lingtai save "用户偏好 TOML 配置而非 YAML" --type semantic --title "配置格式偏好" --tags prefs
 ./target/release/lingtai search "配置偏好"
 ./target/release/lingtai get <ULID>
+./target/release/lingtai doctor   # 连通性自检（REST + MCP 握手；失败退出码 1）
 ```
 
 `lingtai export` 可随时把数据目录导出为 Markdown 树（逃生舱，不走 REST，直接读 `--data-dir`）。
@@ -62,24 +63,26 @@ export LINGTAI_URL=http://127.0.0.1:8420
 接入步骤：
 
 1. **MCP**：确保 `lingtai` 在 PATH，将 `settings.example.json` 中 `mcpServers.lingtai` 复制进项目 `.claude/settings.json`（或 `~/.claude/settings.json`）；`env.LINGTAI_URL` 指向 serve 地址（示例值 `http://lingtai.internal:8420` 换成你的）。
-2. **Hooks**：把 `hooks` 两处命令中的 `/path/to` 替换为本仓库实际路径（即这两个脚本的真实绝对路径）。可选环境变量：`LINGTAI_USER`（session-start 索引 scope 用，缺省 `default`）、`LINGTAI_URL`（session-stop 上报地址，缺省 `http://127.0.0.1:8420`）。
+2. **Hooks**：把 `hooks` 两处命令中的 `/path/to` 替换为本仓库实际路径（即这两个脚本的真实绝对路径）。可选环境变量：`LINGTAI_USER`（session-start 索引 scope 用，缺省 `default`）、`LINGTAI_URL`（session-start 的 `lingtai index` 与 session-stop 的上报地址都用它；缺省时 `lingtai index` 改读 `~/.lingtai/config.toml`，session-stop 回落 `http://127.0.0.1:8420`）。
 3. **记忆规范**：把 `CLAUDE-memory.md` 内容并入项目 `CLAUDE.md`（或 `~/.claude/CLAUDE.md`），让 Agent 遵守先检索、后回答，以及 semantic 类型需两个独立场景验证的铁则。
 
 MCP 工具四件套：`mem_search`（检索）、`mem_get`（按 id 深读）、`mem_add`（写入）、`mem_capture`（会话流水归档）。
 
 ## CLI 参考
 
-二进制名 `lingtai`（`crates/lingtai-cli`）。客户端命令（save/search/get/index/local）经 `~/.config/lingtai.toml` 或 `LINGTAI_URL` 定位服务端。
+二进制名 `lingtai`（`crates/lingtai-cli`）。客户端命令（save/search/get/index/local/doctor）按 `LINGTAI_URL` 环境变量 > `~/.lingtai/config.toml` > 内置默认的优先级定位服务端。全局选项：`-l/--log-level <error|warn|info|debug|trace>`（缺省 `warn`，日志一律走 stderr）与 `--config <PATH>`（客户端配置文件路径覆盖）。
 
 | 子命令 | 参数 | 说明 |
 |---|---|---|
-| `lingtai serve` | `--config <PATH>`（可选） | 启动 REST/UI/MCP 服务；TOML 缺省用内置默认（bind `0.0.0.0:8420`、`./data`） |
-| `lingtai local` | `--config <PATH>`（可选） | 本地网关：stdio MCP server + `/mcp` http 反代；缺省读 `~/.config/lingtai.toml` |
+| `lingtai serve` | `--config <PATH>`（可选） | 启动 REST/UI/MCP 服务；**此处 --config 是服务端 TOML**（[server]/[storage]/[backup]），缺省内置默认（bind `0.0.0.0:8420`、`./data`） |
+| `lingtai local` | `--config <PATH>`（可选） | 本地网关：stdio MCP server + `/mcp` http 反代；**此处 --config 是网关客户端配置文件**，缺省 `~/.lingtai/config.toml` |
 | `lingtai save <TEXT>` | `--type <TYPE>`（缺省 episodic）、`--title <TITLE>`、`--scope <SCOPE>`（缺省服务端回填 `personal:default`）、`--tags <TAGS>`（逗号分隔） | 保存一条记忆；成功时最后一行打印新记忆的 ULID id |
-| `lingtai search <QUERY>` | `--type <TYPE>`、`--scope <SCOPE>`、`--limit <N>`（缺省 20） | 全文检索，表格输出（id/类型/状态/标题或摘要） |
-| `lingtai get <ID>` | | 按 id 读取单条记忆，打印 JSON |
-| `lingtai index` | `--scope <SCOPE>`（缺省 `personal:default`）、`--max-lines <N>`（缺省 200） | 打印 scope 索引视图（MEMORY.md 列表文本） |
+| `lingtai search <QUERY>` | `--type <TYPE>`、`--scope <SCOPE>`、`--limit <N>`（缺省 20）、`--csv`、`--json` | 全文检索；默认表格输出（id/类型/状态/标题或摘要，含 id 列可 grep），`--csv`/`--json` 切换格式（同给时 --json 优先） |
+| `lingtai get <ID>` | | 按 id 读取单条记忆，打印 JSON；未命中退出码 1 |
+| `lingtai index` | `--scope <SCOPE>`（缺省 `personal:default`）、`--max-lines <N>`（缺省 200） | 打印 scope 索引视图（MEMORY.md 列表文本，原文无前后缀） |
 | `lingtai export` | `--out <DIR>`（缺省 `./export`）、`--data-dir <DIR>`（缺省 `./data`） | 直连数据目录导出 Markdown（不走 REST） |
+| `lingtai config` | `init` / `show` / `set <KEY> <VALUE>` | 客户端配置管理（key：`server_url`、`gateway_bind`，写 `[client]` section） |
+| `lingtai doctor` | | 连通性检测：GET `/api/index` + POST `/mcp` initialize 握手，表格输出 OK/FAIL；任一失败退出码 1 |
 
 `--type` 取值：`episodic | semantic | procedural | feedback | user`。
 
@@ -100,13 +103,15 @@ interval_secs = 300       # 快照间隔
 keep = 24                 # 保留份数
 ```
 
-**客户端配置**（`~/.config/lingtai.toml`；文件不存在则全默认）：
+**客户端配置**（`~/.lingtai/config.toml`，`lingtai config` 命令管理；文件不存在则全默认；`env LINGTAI_URL` 可覆盖 `server_url`）：
 
 ```toml
 [client]
 server_url = "http://127.0.0.1:8420"   # 服务端地址；env LINGTAI_URL 可覆盖
 gateway_bind = "127.0.0.1:8421"        # `lingtai local` 的 http 反代监听地址
 ```
+
+> 迁移说明：M1 早期版本读取 `~/.config/lingtai.toml`（同 `[client]` 格式）。M1 尚未部署、无存量数据；如本机有旧文件，把其中 `[client]` 段拷入 `~/.lingtai/config.toml` 即可（`lingtai local --config <旧文件>` 亦可直接读取）。
 
 ## M1 验收口径
 
