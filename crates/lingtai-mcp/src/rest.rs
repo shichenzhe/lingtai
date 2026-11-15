@@ -32,6 +32,22 @@ async fn read_err(r: reqwest::Response) -> (StatusCode, String) {
     (status, body)
 }
 
+/// path 段百分号编码（仅字母数字与 `-_` 原样保留）。
+/// id 是路径段而非 URL 模板：`?`（截成查询串）、`/` 与 `..`（越出
+/// /api/memories/）、`%`（被二次解码）等必须转义，避免改变请求路径。
+/// 不用 `Url::path_segments_mut`：它对 `.`/`..` 段是静默丢弃而非编码。
+fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 impl RestBackend {
     /// 全文检索（带 limit；trait 版 [`MemoryBackend::search`] 固定 20）。
     /// GET `/api/search?q=&type=&scope=&limit=`。
@@ -100,7 +116,7 @@ impl MemoryBackend for RestBackend {
     async fn get(&self, id: &str) -> Result<Option<MemoryDto>> {
         let url = self
             .base
-            .join(&format!("/api/memories/{id}"))
+            .join(&format!("/api/memories/{}", encode_path_segment(id)))
             .with_context(|| format!("join /api/memories/{id}"))?;
         let resp = client()
             .get(url)

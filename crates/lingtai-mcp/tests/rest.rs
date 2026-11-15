@@ -93,6 +93,31 @@ async fn rest_backend_get_404_is_none() {
 }
 
 #[tokio::test]
+async fn rest_backend_get_percent_encodes_id() {
+    let server = MockServer::start().await;
+    // id 含 `?`：必须作为路径段原样到达（%3F），不得被截成查询串
+    Mock::given(method("GET"))
+        .and(path("/api/memories/a%3Fb"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(dto_json("a?b")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // id 含 `../`：必须整体编码（%2E%2E%2F），不得越出 /api/memories/ 改打 /api/admin
+    Mock::given(method("GET"))
+        .and(path("/api/memories/%2E%2E%2Fadmin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(dto_json("../admin")))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+    };
+    assert_eq!(b.get("a?b").await.unwrap().unwrap().id, "a?b");
+    assert_eq!(b.get("../admin").await.unwrap().unwrap().id, "../admin");
+}
+
+#[tokio::test]
 async fn rest_backend_capture_and_index() {
     let server = MockServer::start().await;
     // POST /api/capture → 204 → Ok(())
