@@ -269,6 +269,31 @@ async fn llm_5xx_advances_but_unreachable_aborts_round() {
 }
 
 #[tokio::test]
+async fn fenced_llm_json_is_ingested_not_dropped() {
+    // vLLM/本地模型常把有效 JSON 包在 markdown 围栏里：必须正常入库，
+    // 而不是 skipped_parse_fail 且水位推进（= 该 transcript 编码永久丢失）
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t = upsert(&lt, "s-1", "会话内容");
+
+    let (_s, chat) = chat_returning(
+        "```json\n[\n  {\"title\":\"围栏输出\",\"body\":\"模型把 JSON 包在围栏里，也要能入库。\",\"tags\":[\"工程\"],\"type\":\"episodic\"}\n]\n```",
+    )
+    .await;
+    let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20)
+        .await
+        .unwrap();
+    assert_eq!(rep.memories_created, 1);
+    assert_eq!(rep.skipped_parse_fail, 0);
+
+    let mems = lt.store.list_memories(None, None, None, 10).unwrap();
+    assert_eq!(mems.len(), 1);
+    assert!(mems[0].body.contains("围栏里"));
+    assert_eq!(mems[0].title.as_deref(), Some("围栏输出"));
+    assert_eq!(watermark(&lt).as_deref(), Some(t.id.as_str()));
+}
+
+#[tokio::test]
 async fn long_content_truncated_to_24k_chars_in_request() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());

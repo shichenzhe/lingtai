@@ -2,7 +2,10 @@
 //!
 //! 一轮流程：读水位 → [`Store::unprocessed_transcripts`] 扫一批 → 逐条
 //! （content 截断 24k chars 后）调 LLM → 解析 JSON 数组 → 幂等判重入库 →
-//! 全部处理完推进水位。失败分类（brief 步骤 5）：
+//! 全部处理完推进水位。core 的全部同步调用（sqlite 底账 + tantivy 索引，
+//! fsync 级延迟）一律经 [`tokio::task::spawn_blocking`] 下阻塞池执行，
+//! 避免阻塞 async 运行时（与 lingtai-mcp direct.rs 同约定）。失败分类
+//! （brief 步骤 5）：
 //! - 单条失败（HTTP 4xx/5xx 响应、JSON 解析失败、条目校验失败）→ 计数跳过，
 //!   **水位仍推进**（坏条不重试）；
 //! - ChatClient 整轮不可达（连接错误，含 DNS）→ 返回 `Err`，**水位不动**，
@@ -64,11 +67,18 @@ pub async fn encode_pass(
     batch: usize,
 ) -> anyhow::Result<EncodeReport> {
     let mut report = EncodeReport::default();
-    let watermark = lt.store.get_dream_state(WATERMARK_KEY)?;
     let limit = u32::try_from(batch.max(1)).unwrap_or(u32::MAX);
-    let transcripts = lt
-        .store
-        .unprocessed_transcripts(watermark.as_deref(), limit)?;
+
+    // 水位读取 + 批扫描（同步 core 调用 → 阻塞池）
+    let (_watermark, transcripts) = {
+        let lt = Arc::clone(&lt);
+        on_blocking_pool(move || {
+            let wm = lt.store.get_dream_state(WATERMARK_KEY)?;
+            let ts = lt.store.unprocessed_transcripts(wm.as_deref(), limit)?;
+            Ok((wm, ts))
+        })
+        .await?
+    };
     report.transcripts_scanned = transcripts.len();
 
     let scope = format!("personal:{default_user}");
@@ -79,7 +89,12 @@ pub async fn encode_pass(
     for t in &transcripts {
         let source = transcript_source(t);
         // 幂等判重（R-M2-3）：该 transcript 已产出过记忆 → 跳过并推进
-        if !lt.store.memories_by_source(&source)?.is_empty() {
+        let dup = {
+            let lt = Arc::clone(&lt);
+            let source = source.clone();
+            on_blocking_pool(move || Ok(!lt.store.memories_by_source(&source)?.is_empty())).await?
+        };
+        if dup {
             tracing::debug!(transcript_id = %t.id, "dream encode: duplicate transcript; skip");
             report.skipped_dup += 1;
             last_processed = Some(t.id.clone());
@@ -111,12 +126,21 @@ pub async fn encode_pass(
 
         match parse_items(&raw, &scope, &source) {
             Ok(items) => {
-                for m in items {
-                    let mem = lt.add(m)?;
-                    report.memories_created += 1;
-                    tracing::debug!(memory_id = %mem.id, transcript_id = %t.id,
-                        "dream encode: episodic memory created");
+                let created = items.len();
+                if created > 0 {
+                    let lt = Arc::clone(&lt);
+                    let t_id = t.id.clone();
+                    on_blocking_pool(move || {
+                        for m in items {
+                            let mem = lt.add(m)?;
+                            tracing::debug!(memory_id = %mem.id, transcript_id = %t_id,
+                                "dream encode: episodic memory created");
+                        }
+                        Ok(())
+                    })
+                    .await?;
                 }
+                report.memories_created += created;
                 last_processed = Some(t.id.clone());
             }
             Err(e) => {
@@ -131,21 +155,41 @@ pub async fn encode_pass(
 
     if report.transcripts_scanned > 0 {
         if let Some(id) = &last_processed {
-            lt.store.set_dream_state(WATERMARK_KEY, id)?;
+            let lt = Arc::clone(&lt);
+            let id = id.clone();
+            on_blocking_pool(move || lt.store.set_dream_state(WATERMARK_KEY, &id)).await?;
         }
-        lt.store.append_event(&NewEvent {
-            kind: "dream.encode".into(),
-            actor: "dream".into(),
-            payload: serde_json::json!({
-                "transcripts_scanned": report.transcripts_scanned,
-                "memories_created": report.memories_created,
-                "skipped_parse_fail": report.skipped_parse_fail,
-                "skipped_llm_error": report.skipped_llm_error,
-                "skipped_dup": report.skipped_dup,
-            }),
-        })?;
+        let lt = Arc::clone(&lt);
+        let payload = serde_json::json!({
+            "transcripts_scanned": report.transcripts_scanned,
+            "memories_created": report.memories_created,
+            "skipped_parse_fail": report.skipped_parse_fail,
+            "skipped_llm_error": report.skipped_llm_error,
+            "skipped_dup": report.skipped_dup,
+        });
+        on_blocking_pool(move || {
+            lt.store.append_event(&NewEvent {
+                kind: "dream.encode".into(),
+                actor: "dream".into(),
+                payload,
+            })
+        })
+        .await?;
     }
     Ok(report)
+}
+
+/// 在阻塞线程池上跑一段同步 core 工作（sqlite/tantivy 均为阻塞调用，
+/// 直接在 async 上下文执行会拖慢同 runtime 的 API 请求；
+/// 参照 lingtai-mcp direct.rs 的包裹约定）。
+async fn on_blocking_pool<T, F>(f: F) -> anyhow::Result<T>
+where
+    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .context("dream blocking task join failed")?
 }
 
 /// transcript 的记忆来源标识：`lt:t:<machine>:<date>:<id>`（date 取 at 的日期部分）。
@@ -154,12 +198,14 @@ fn transcript_source(t: &TranscriptRecord) -> String {
     format!("lt:t:{}:{}:{}", t.machine, date, t.id)
 }
 
-/// 解析 LLM 输出为待入库记忆列表：先按 JSON 数组反序列化，再逐条构造
-/// `NewMemory` 并校验（body 空/越界等构造失败按整条解析失败计）。
-/// 空数组（"没有值得记的内容"）返回空列表。
+/// 解析 LLM 输出为待入库记忆列表：先剥离可选的 markdown 代码围栏
+/// （vLLM/本地模型常把有效 JSON 包在 ```json ... ``` 里，直接解析会
+/// 落入 parse_fail 且水位推进 = 该 transcript 编码永久丢失），再按
+/// JSON 数组反序列化，逐条构造 `NewMemory` 并校验（body 空/越界等构造
+/// 失败按整条解析失败计）。空数组（"没有值得记的内容"）返回空列表。
 fn parse_items(raw: &str, scope: &str, source: &str) -> anyhow::Result<Vec<NewMemory>> {
-    let items: Vec<RawItem> =
-        serde_json::from_str(raw).context("LLM output is not a JSON array of memory items")?;
+    let items: Vec<RawItem> = serde_json::from_str(strip_code_fence(raw))
+        .context("LLM output is not a JSON array of memory items")?;
     let mut out = Vec::with_capacity(items.len());
     for (i, it) in items.into_iter().enumerate() {
         let title = it
@@ -181,6 +227,22 @@ fn parse_items(raw: &str, scope: &str, source: &str) -> anyhow::Result<Vec<NewMe
         out.push(m);
     }
     Ok(out)
+}
+
+/// 剥离可选的整段代码围栏：前导 ``` / ```<lang> 行与尾随 ``` 行
+/// （trim 后判断）。无围栏时原样返回——裸 JSON 与真正的坏输出不受影响。
+fn strip_code_fence(raw: &str) -> &str {
+    let t = raw.trim();
+    let Some(rest) = t.strip_prefix("```") else {
+        return t;
+    };
+    // 前导行可能是语言标注（如 ```json）：整行丢弃；无换行（只有围栏头）→ 空
+    let rest = rest.split_once('\n').map(|(_, body)| body).unwrap_or("");
+    let rest = rest.trim();
+    match rest.strip_suffix("```") {
+        Some(body) => body.trim(),
+        None => rest,
+    }
 }
 
 /// 错误链中是否为 reqwest 连接类失败（连不上/DNS）——整轮不可达的判据。
@@ -225,6 +287,33 @@ mod tests {
         assert!(one[0].tags.is_empty());
         assert_eq!(one[0].type_, MemoryType::Episodic);
         assert_eq!(one[0].sources, vec![source]);
+    }
+
+    #[test]
+    fn parse_items_tolerates_code_fenced_json() {
+        let scope = "personal:hjx";
+        let source = "lt:t:mac-1:2026-11-15:01jd";
+        // ```json 围栏 + 尾随 ```：正常解析入库
+        let fenced =
+            "```json\n[{\"title\":\"选型\",\"body\":\"统一用 pnpm。\",\"tags\":[\"工程\"]}]\n```";
+        let items = parse_items(fenced, scope, source).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title.as_deref(), Some("选型"));
+        // 无语言标注的围栏 + 前后空白
+        assert!(
+            parse_items("  ```\n[]\n```  ", scope, source)
+                .unwrap()
+                .is_empty()
+        );
+        // 缺尾栏（截断输出）：剥前导行后照常解析
+        assert_eq!(
+            parse_items("```json\n[{\"body\":\"内容。\"}]", scope, source)
+                .unwrap()
+                .len(),
+            1
+        );
+        // 只有围栏头无内容 → 仍是解析失败（坏输出分类不变）
+        assert!(parse_items("```json", scope, source).is_err());
     }
 
     #[test]
