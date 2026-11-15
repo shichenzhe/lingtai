@@ -38,7 +38,7 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
         vec!["mem_add", "mem_capture", "mem_get", "mem_search"]
     );
 
-    // 参数名契约：mem_add 的类型参数名为 type（其余工具 type_）
+    // 参数名契约：类型参数的 wire 名一律 `type`（mem_add 与 mem_search 一致，无 `type_`）
     let schema_of = |n: &str| {
         let t = tools.tools.iter().find(|t| t.name == n).unwrap();
         serde_json::to_value(t.input_schema.as_ref()).unwrap()
@@ -52,7 +52,14 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     assert!(add_s["properties"].get("tags").is_some());
     let search_s = schema_of("mem_search");
     assert!(search_s["properties"].get("query").is_some());
-    assert!(search_s["properties"].get("type_").is_some());
+    assert!(
+        search_s["properties"].get("type").is_some(),
+        "mem_search 参数名必须含 type: {search_s}"
+    );
+    assert!(
+        search_s["properties"].get("type_").is_none(),
+        "mem_search 不得残留 type_ 参数: {search_s}"
+    );
     assert!(search_s["properties"].get("scope").is_some());
 
     // mem_add → mem_get → mem_search 往返
@@ -70,6 +77,9 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     assert_ne!(added.is_error, Some(true));
     let added_v = added.structured_content.expect("mem_add 结构化输出");
     assert_eq!(added_v["status"], "pending");
+    // 输出 wire 键同样统一为 type（无 type_）
+    assert_eq!(added_v["type"], "procedural");
+    assert!(added_v.get("type_").is_none());
     let id = added_v["id"].as_str().expect("id").to_string();
 
     let got = client

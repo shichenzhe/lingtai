@@ -40,17 +40,19 @@ async fn save_then_search_hits_via_real_serve() {
     };
 
     // save：POST /api/memories → 201 Dto（scope 缺省回填、status=pending）
-    let dto = client
-        .add(AddMemoryRequest {
-            type_: "episodic".into(),
-            body: "灵台 M1 端到端冒烟正文".into(),
-            title: Some("端到端".into()),
-            scope: None,
-            tags: vec!["e2e".into()],
-            sources: vec![],
-        })
-        .await
-        .unwrap();
+    // 请求体 wire 键统一 `type`（M2 起，不再序列化为 `type_`）
+    let request = AddMemoryRequest {
+        type_: "episodic".into(),
+        body: "灵台 M1 端到端冒烟正文".into(),
+        title: Some("端到端".into()),
+        scope: None,
+        tags: vec!["e2e".into()],
+        sources: vec![],
+    };
+    let req_v = serde_json::to_value(&request).unwrap();
+    assert_eq!(req_v["type"], "episodic");
+    assert!(req_v.get("type_").is_none(), "save 请求体不得残留 type_: {req_v}");
+    let dto = client.add(request).await.unwrap();
     assert_eq!(dto.status, "pending");
     assert_eq!(dto.scope, "personal:default");
 

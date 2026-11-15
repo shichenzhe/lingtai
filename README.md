@@ -66,7 +66,7 @@ export LINGTAI_URL=http://127.0.0.1:8420
 2. **Hooks**：把 `hooks` 两处命令中的 `/path/to` 替换为本仓库实际路径（即这两个脚本的真实绝对路径）。可选环境变量：`LINGTAI_USER`（session-start 索引 scope 用，缺省 `default`）、`LINGTAI_URL`（session-start 的 `lingtai index` 与 session-stop 的上报地址都用它；缺省时 `lingtai index` 改读 `~/.lingtai/config.toml`，session-stop 回落 `http://127.0.0.1:8420`）。
 3. **记忆规范**：把 `CLAUDE-memory.md` 内容并入项目 `CLAUDE.md`（或 `~/.claude/CLAUDE.md`），让 Agent 遵守先检索、后回答，以及 semantic 类型需两个独立场景验证的铁则。
 
-MCP 工具四件套：`mem_search`（检索）、`mem_get`（按 id 深读）、`mem_add`（写入）、`mem_capture`（会话流水归档）。
+MCP 工具四件套（参数 JSON key 统一为 `type`，与 CLI `--type`、REST 查询参数 `?type=` 一致）：`mem_search(query, type?, scope?)`（检索）、`mem_get(id)`（按 id 深读）、`mem_add(type, body, title?, scope?, tags?, sources?)`（写入）、`mem_capture(kind, payload?)`（会话流水归档）。
 
 ## CLI 参考
 

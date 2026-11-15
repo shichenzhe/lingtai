@@ -18,9 +18,11 @@ use rmcp::model::{ErrorData, Implementation, ServerCapabilities, ServerInfo};
 use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
 
 /// 记忆 DTO：`core::Memory` 的纯字符串投影，跨 backend 边界的稳定形状。
+/// wire 键统一 `type`（Rust 字段名保留 `type_`，serde rename）。
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct MemoryDto {
     pub id: String,
+    #[serde(rename = "type")]
     pub type_: String,
     pub scope: String,
     pub title: Option<String>,
@@ -33,9 +35,10 @@ pub struct MemoryDto {
 }
 
 /// 新增记忆请求（`mem_add` 工具与 `MemoryBackend::add` 的入参契约）。
-/// 字段名（含 `type_`）同时是 REST `POST /api/memories` 的 JSON 键，序列化不得改名。
+/// wire 键统一 `type`（REST `POST /api/memories` 的 JSON 键；Rust 字段名保留 `type_`）。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AddMemoryRequest {
+    #[serde(rename = "type")]
     pub type_: String,
     pub body: String,
     #[serde(default)]
@@ -105,7 +108,8 @@ impl MemServer {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct MemSearchParams {
     query: String,
-    #[serde(default)]
+    /// 记忆类型（wire 参数名 `type`，与 mem_add 一致；Rust 字段名保留 `type_`）。
+    #[serde(default, rename = "type")]
     type_: Option<String>,
     #[serde(default)]
     scope: Option<String>,
@@ -118,7 +122,7 @@ struct MemGetParams {
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct MemAddParams {
-    /// 记忆类型（此工具的 JSON 参数名为 `type`，区别于 mem_search 的 `type_`）。
+    /// 记忆类型（wire 参数名 `type`，与 mem_search 一致）。
     #[serde(rename = "type")]
     r#type: String,
     body: String,
@@ -144,7 +148,7 @@ impl MemServer {
     /// 全文检索记忆（BM25 + 中文分词），至多 20 条，可按 type/scope 过滤。
     #[tool(
         name = "mem_search",
-        description = "Full-text search over memories (BM25 + Chinese tokenization). Optional type_ (episodic|semantic|procedural|feedback|user) and scope filters. Returns up to 20 memories."
+        description = "Full-text search over memories (BM25 + Chinese tokenization). Optional type (episodic|semantic|procedural|feedback|user) and scope filters. Returns up to 20 memories."
     )]
     async fn mem_search(
         &self,

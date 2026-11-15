@@ -2,14 +2,14 @@
 //! 契约，锁定 URL/方法/查询参数与 404→None、5xx→Err 的错误约定。
 
 use lingtai_mcp::{AddMemoryRequest, CaptureEvent, MemoryBackend, RestBackend};
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{body_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// 一条完整 MemoryDto JSON（serve 端 to_dto 的投影形状）。
+/// 一条完整 MemoryDto JSON（serve 端 to_dto 的投影形状；wire 键统一 `type`）。
 fn dto_json(id: &str) -> serde_json::Value {
     serde_json::json!({
         "id": id,
-        "type_": "episodic",
+        "type": "episodic",
         "scope": "personal:default",
         "title": "冒烟记忆",
         "body": "灵台 M1 冒烟正文",
@@ -35,9 +35,14 @@ async fn rest_backend_search_and_add() {
         .expect(1)
         .mount(&server)
         .await;
-    // POST /api/memories → 201 + Dto body
+    // POST /api/memories → 201 + Dto body（请求体 wire 键为 `type`——精确 JSON 匹配：
+    // Option 序列化为 null、Vec 为 []，旧实现序列化 `type_` 时此 mock 不命中）
     Mock::given(method("POST"))
         .and(path("/api/memories"))
+        .and(body_json(serde_json::json!({
+            "type": "episodic", "body": "t",
+            "title": null, "scope": null, "tags": [], "sources": []
+        })))
         .respond_with(ResponseTemplate::new(201).set_body_json(dto_json("01JD6WQ0MV7Z2XK5N8YTF3ABCD")))
         .expect(1)
         .mount(&server)

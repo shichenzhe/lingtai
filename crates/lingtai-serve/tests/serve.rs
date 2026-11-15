@@ -72,10 +72,11 @@ async fn api_roundtrip() {
     let app = build_router(test_state(dir.path()));
 
     // 新增：默认 scope 取后端默认（测试态为 personal:hjx），status=pending
+    // （wire 键统一 `type`——M2 起 POST body 不再接受 `type_`）
     let resp = post_json(
         &app,
         "/api/memories",
-        r#"{"type_":"feedback","body":"回答一律用中文"}"#,
+        r#"{"type":"feedback","body":"回答一律用中文"}"#,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
@@ -83,6 +84,8 @@ async fn api_roundtrip() {
         serde_json::from_str(&body_string(resp.into_body()).await).unwrap();
     assert_eq!(dto["status"], "pending");
     assert_eq!(dto["scope"], "personal:hjx");
+    assert_eq!(dto["type"], "feedback");
+    assert!(dto.get("type_").is_none(), "响应 wire 键不得残留 type_");
     let id = dto["id"].as_str().unwrap().to_string();
 
     // 中文检索：hits[0].body 命中
@@ -92,6 +95,20 @@ async fn api_roundtrip() {
     assert_eq!(v["hits"].as_array().unwrap().len(), 1);
     assert!(v["hits"][0]["body"].as_str().unwrap().contains("中文"));
     assert_eq!(v["hits"][0]["id"].as_str().unwrap(), id);
+    assert_eq!(v["hits"][0]["type"], "feedback");
+
+    // 查询参数 type 过滤（wire 名 `type`）：命中 feedback、滤空 episodic
+    let resp = get(&app, "/api/search?q=%E5%9B%9E%E7%AD%94&type=feedback").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp.into_body()).await).unwrap();
+    assert_eq!(v["hits"].as_array().unwrap().len(), 1);
+    let resp = get(&app, "/api/search?q=%E5%9B%9E%E7%AD%94&type=episodic").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp.into_body()).await).unwrap();
+    assert_eq!(v["hits"].as_array().unwrap().len(), 0);
+    // 未知 type 取值 → 400（调用方输入问题）
+    let resp = get(&app, "/api/search?q=%E5%9B%9E%E7%AD%94&type=bogus").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
     // limit 钳制：limit=0 → 1 条
     let resp = get(&app, "/api/search?q=%E5%9B%9E%E7%AD%94&limit=0").await;
@@ -116,8 +133,8 @@ async fn api_roundtrip() {
     let resp = get(&app, "/api/memories/01AAAAAAAAAAAAAAAAAAAAAAAA").await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-    // 校验失败 → 400（未知 type）
-    let resp = post_json(&app, "/api/memories", r#"{"type_":"bogus","body":"正文"}"#).await;
+    // 校验失败 → 400（未知 type；wire 键为 `type`）
+    let resp = post_json(&app, "/api/memories", r#"{"type":"bogus","body":"正文"}"#).await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     // JSON 反序列化失败 → 4xx
     let resp = post_json(&app, "/api/memories", "{ not json").await;
@@ -175,7 +192,7 @@ async fn index_view_endpoint_caps_lines() {
         let resp = post_json(
             &app,
             "/api/memories",
-            &format!(r#"{{"type_":"episodic","title":"第{i}条","body":"索引视图演示内容 {i}"}}"#),
+            &format!(r#"{{"type":"episodic","title":"第{i}条","body":"索引视图演示内容 {i}"}}"#),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::CREATED);
@@ -211,7 +228,7 @@ async fn ui_pages_render_and_escape() {
     let resp = post_json(
         &app,
         "/api/memories",
-        r#"{"type_":"episodic","title":"<img src=x onerror=alert(2)>",
+        r#"{"type":"episodic","title":"<img src=x onerror=alert(2)>",
             "body":"包含 <script>alert(1)</script> 的正文演示"}"#,
     )
     .await;

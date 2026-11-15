@@ -86,7 +86,7 @@ async fn capture_transcript_vs_event() {
 
 #[test]
 fn dto_serde_roundtrip() {
-    // MemoryDto ↔ JSON 字段名：type_ 序列化为 "type_"（保持默认，不重命名）
+    // MemoryDto ↔ JSON 字段名：Rust 字段 type_ 的 wire 键统一为 `type`（serde rename）
     let dto = MemoryDto {
         id: "01jdz0m8ry4mq2xq5v2y8a9b1c".into(),
         type_: "semantic".into(),
@@ -100,14 +100,15 @@ fn dto_serde_roundtrip() {
         modified_at: "2026-11-15T08:00:00Z".into(),
     };
     let v = serde_json::to_value(&dto).unwrap();
-    assert_eq!(v["type_"], "semantic");
+    assert_eq!(v["type"], "semantic");
+    assert!(v.get("type_").is_none(), "wire 键不得残留 type_: {v}");
     assert_eq!(v["modified_at"], "2026-11-15T08:00:00Z");
     let back: MemoryDto = serde_json::from_value(v).unwrap();
     assert_eq!(back, dto);
 
-    // AddMemoryRequest：可选字段缺省（title/scope/tags/sources 均有 default）
+    // AddMemoryRequest：wire 键 `type`；可选字段缺省（title/scope/tags/sources 均有 default）
     let req: AddMemoryRequest = serde_json::from_value(serde_json::json!({
-        "type_": "episodic", "body": "正文内容"
+        "type": "episodic", "body": "正文内容"
     }))
     .unwrap();
     assert_eq!(req.type_, "episodic");
