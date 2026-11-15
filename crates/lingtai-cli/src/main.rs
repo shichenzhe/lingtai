@@ -72,11 +72,9 @@ fn main() -> anyhow::Result<()> {
             let root = cli::commands::serve::export_cmd(out.as_deref(), data_dir.as_deref())?;
             println!("{}", root.display());
         }
-        Command::Gen {
-            target,
-            out,
-            scope,
-        } => cli::commands::r#gen::execute(target, out, scope, cli.config.as_deref())?,
+        Command::Gen { target, out, scope } => {
+            cli::commands::r#gen::execute(target, out, scope, cli.config.as_deref())?
+        }
         Command::Config { command } => {
             cli::commands::config::execute(command, cli.config.as_deref())?
         }
@@ -84,9 +82,7 @@ fn main() -> anyhow::Result<()> {
             let server_url = config::settings::resolve_client(cli.config.as_deref())?.server_url;
             cli::commands::doctor::execute(&server_url)?
         }
-        Command::Embed { batch } => {
-            cli::commands::embed::execute(batch, cli.config.as_deref())?
-        }
+        Command::Embed { batch } => cli::commands::embed::execute(batch, cli.config.as_deref())?,
         Command::Watch {
             dir,
             debounce_ms,

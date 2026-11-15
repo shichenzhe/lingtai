@@ -17,6 +17,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use lingtai_core::index::{MemFilter, SearchHit};
 use lingtai_core::model::{Memory, MemoryStatus, NewMemory};
+use lingtai_core::store::VersionRow;
 use serde::Deserialize;
 
 use crate::AppState;
@@ -26,6 +27,9 @@ use crate::AppState;
 const UI_ACTOR: &str = "human:ui";
 /// 审核队列每段至多列出的条数（与 REST /api/memories 缺省一致）。
 const REVIEW_LIMIT: u32 = 100;
+
+/// `/review` 两段列表：待审核 + 矛盾（conflict 行附最近非编辑 reason）。
+type ReviewLists = (Vec<Memory>, Vec<(Memory, Option<String>)>);
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -196,31 +200,21 @@ fn latest_non_edit_reason(versions: &[(i64, String, Option<String>, String)]) ->
 /// 快照盖到链尾，T7-M1）。
 async fn review(State(st): State<Arc<AppState>>) -> Response {
     let lt = Arc::clone(&st.lt);
-    let res = tokio::task::spawn_blocking(
-        move || -> anyhow::Result<(Vec<Memory>, Vec<(Memory, Option<String>)>)> {
-            // 读路径走 store 列表（同 REST /api/memories 既有路径，不涉索引同步）
-            let pending = lt.store.list_memories(
-                None,
-                Some(&MemoryStatus::Pending),
-                None,
-                REVIEW_LIMIT,
-                0,
-            )?;
-            let conflicts_raw = lt.store.list_memories(
-                None,
-                Some(&MemoryStatus::Conflict),
-                None,
-                REVIEW_LIMIT,
-                0,
-            )?;
-            let mut conflicts = Vec::with_capacity(conflicts_raw.len());
-            for m in conflicts_raw {
-                let reason = latest_non_edit_reason(&lt.versions_of(&m.id)?);
-                conflicts.push((m, reason));
-            }
-            anyhow::Ok((pending, conflicts))
-        },
-    )
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<ReviewLists> {
+        // 读路径走 store 列表（同 REST /api/memories 既有路径，不涉索引同步）
+        let pending =
+            lt.store
+                .list_memories(None, Some(&MemoryStatus::Pending), None, REVIEW_LIMIT, 0)?;
+        let conflicts_raw =
+            lt.store
+                .list_memories(None, Some(&MemoryStatus::Conflict), None, REVIEW_LIMIT, 0)?;
+        let mut conflicts = Vec::with_capacity(conflicts_raw.len());
+        for m in conflicts_raw {
+            let reason = latest_non_edit_reason(&lt.versions_of(&m.id)?);
+            conflicts.push((m, reason));
+        }
+        anyhow::Ok((pending, conflicts))
+    })
     .await;
     let (pending, conflicts) = match res {
         Ok(Ok(x)) => x,
@@ -281,7 +275,7 @@ async fn detail_response(st: &Arc<AppState>, id: &str, error: Option<&str>) -> R
     let lt = Arc::clone(&st.lt);
     let id = id.to_string();
     let res = tokio::task::spawn_blocking(
-        move || -> anyhow::Result<Option<(Memory, Vec<(i64, String, Option<String>, String)>)>> {
+        move || -> anyhow::Result<Option<(Memory, Vec<VersionRow>)>> {
             let Some(m) = lt.get(&id)? else {
                 return Ok(None);
             };
@@ -330,11 +324,7 @@ async fn detail_response(st: &Arc<AppState>, id: &str, error: Option<&str>) -> R
     } else {
         StatusCode::OK
     };
-    (
-        code,
-        Html(page(&format!("{title} · 灵台"), &body)),
-    )
-        .into_response()
+    (code, Html(page(&format!("{title} · 灵台"), &body))).into_response()
 }
 
 /// 既有 404 详情页（M1 行为，POST 不存在 id 同样落到这里）。
@@ -418,8 +408,10 @@ fn versions_table(id: &str, versions: &[(i64, String, Option<String>, String)]) 
         out.push_str("<p class=\"meta\">尚无版本历史。</p>\n");
         return out;
     }
-    out.push_str("<table class=\"fields\">\n\
-<tr><th>version</th><th>actor</th><th>reason</th><th>at</th><th>操作</th></tr>\n");
+    out.push_str(
+        "<table class=\"fields\">\n\
+<tr><th>version</th><th>actor</th><th>reason</th><th>at</th><th>操作</th></tr>\n",
+    );
     for (no, actor, reason, at) in versions {
         out.push_str(&format!(
             "<tr><td>{no}</td><td>{actor}</td><td>{reason}</td><td>{at}</td>\n\
@@ -462,9 +454,7 @@ async fn post_response(
     res: Result<anyhow::Result<PostOutcome>, tokio::task::JoinError>,
 ) -> Response {
     match res {
-        Ok(Ok(PostOutcome::Done)) => {
-            Redirect::to(&format!("/memories/{id}")).into_response()
-        }
+        Ok(Ok(PostOutcome::Done)) => Redirect::to(&format!("/memories/{id}")).into_response(),
         Ok(Ok(PostOutcome::Missing)) => not_found_response(),
         Ok(Ok(PostOutcome::Bad(msg))) => detail_response(st, id, Some(&msg)).await,
         Ok(Err(e)) => crate::api::error_response(e),
@@ -510,7 +500,7 @@ async fn ui_edit(
                     return Ok(PostOutcome::Bad(format!(
                         "confidence 必须是 0 到 1 之间的数字，收到 {:?}",
                         f.confidence
-                    )))
+                    )));
                 }
             }
         };
@@ -653,9 +643,19 @@ mod tests {
     #[test]
     fn latest_non_edit_reason_skips_edit_snapshots() {
         let vs = vec![
-            (1, "human:hjx".into(), Some("edit via UI".into()), "t1".into()),
+            (
+                1,
+                "human:hjx".into(),
+                Some("edit via UI".into()),
+                "t1".into(),
+            ),
             (2, "dream".into(), Some("audit: 矛盾".into()), "t2".into()),
-            (3, "human:ui".into(), Some("edit via UI".into()), "t3".into()),
+            (
+                3,
+                "human:ui".into(),
+                Some("edit via UI".into()),
+                "t3".into(),
+            ),
             (
                 4,
                 "watch".into(),
@@ -671,7 +671,12 @@ mod tests {
 
         // 全部为编辑类 → None（展示层回退“（未记录）”）
         let edits = vec![
-            (1, "human:hjx".into(), Some("edit via PATCH".into()), "t1".into()),
+            (
+                1,
+                "human:hjx".into(),
+                Some("edit via PATCH".into()),
+                "t1".into(),
+            ),
             (
                 2,
                 "watch".into(),
@@ -683,7 +688,12 @@ mod tests {
 
         // None reason 的版本行跳过，继续向前找
         let with_none = vec![
-            (1, "human:ui".into(), Some("ui: 标记矛盾".into()), "t1".into()),
+            (
+                1,
+                "human:ui".into(),
+                Some("ui: 标记矛盾".into()),
+                "t1".into(),
+            ),
             (2, "human:hjx".into(), None, "t2".into()),
         ];
         assert_eq!(
@@ -692,14 +702,12 @@ mod tests {
         );
 
         // rollback 快照含状态语义，不属编辑类
-        let rollback = vec![
-            (
-                1,
-                "human:hjx".into(),
-                Some("rollback to version 2".into()),
-                "t1".into(),
-            ),
-        ];
+        let rollback = vec![(
+            1,
+            "human:hjx".into(),
+            Some("rollback to version 2".into()),
+            "t1".into(),
+        )];
         assert_eq!(
             latest_non_edit_reason(&rollback).as_deref(),
             Some("rollback to version 2")

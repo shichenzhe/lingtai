@@ -262,7 +262,10 @@ mod tests {
 
     #[test]
     fn gen_target_is_required_and_rejects_unknown_value() {
-        assert!(Cli::try_parse_from(["lingtai", "gen"]).is_err(), "target 必填");
+        assert!(
+            Cli::try_parse_from(["lingtai", "gen"]).is_err(),
+            "target 必填"
+        );
         assert!(
             Cli::try_parse_from(["lingtai", "gen", "--target", "bogus"]).is_err(),
             "未知 target 取值应拒绝"
@@ -270,7 +273,8 @@ mod tests {
     }
 
     #[test]
-    fn save_flags_parse() {        let cli = Cli::try_parse_from([
+    fn save_flags_parse() {
+        let cli = Cli::try_parse_from([
             "lingtai",
             "save",
             "正文",
@@ -325,7 +329,11 @@ mod tests {
         // 缺省 debounce 2000ms / pull 30s / dir 可省
         let cli = Cli::try_parse_from(["lingtai", "watch"]).unwrap();
         match cli.command {
-            Command::Watch { dir, debounce_ms, pull_secs } => {
+            Command::Watch {
+                dir,
+                debounce_ms,
+                pull_secs,
+            } => {
                 assert_eq!(dir, None);
                 assert_eq!(debounce_ms, 2000);
                 assert_eq!(pull_secs, 30);
@@ -345,7 +353,11 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Watch { dir, debounce_ms, pull_secs } => {
+            Command::Watch {
+                dir,
+                debounce_ms,
+                pull_secs,
+            } => {
                 assert_eq!(dir, Some(PathBuf::from("/tmp/mem")));
                 assert_eq!(debounce_ms, 300);
                 assert_eq!(pull_secs, 1);

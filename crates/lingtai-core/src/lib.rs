@@ -27,7 +27,7 @@ use anyhow::{Context, Result, anyhow};
 
 use crate::index::{Indexer, MemFilter, SearchHit};
 use crate::model::{Memory, MemoryStatus, NewMemory};
-use crate::store::Store;
+use crate::store::{Store, VersionRow};
 use crate::vector::{Embedder, Reranker, cosine, rrf_fuse};
 
 /// hybrid 检索：BM25 与向量两路各自的召回条数。
@@ -153,7 +153,7 @@ impl Lingtai {
     }
 
     /// 版本链（version_no, actor, reason, at），按 version_no 升序。
-    pub fn versions_of(&self, id: &str) -> Result<Vec<(i64, String, Option<String>, String)>> {
+    pub fn versions_of(&self, id: &str) -> Result<Vec<VersionRow>> {
         self.store.list_versions(id)
     }
 
@@ -265,10 +265,7 @@ impl Lingtai {
 
         // 向量路：候选记忆先过 MemFilter（type/scope + active|pending 可见性）
         let candidates = self.load_candidates(f)?;
-        let by_id: HashMap<&str, &Memory> = candidates
-            .iter()
-            .map(|m| (m.id.as_str(), m))
-            .collect();
+        let by_id: HashMap<&str, &Memory> = candidates.iter().map(|m| (m.id.as_str(), m)).collect();
         let mut scored: Vec<(f32, String)> = self
             .store
             .get_all_vectors()?
@@ -357,9 +354,9 @@ impl Lingtai {
     /// MemFilter → 向量路候选记忆（type/scope 过滤 + active|pending 可见性，
     /// 与 [`Indexer::search`] 的状态语义一致）。
     fn load_candidates(&self, f: &MemFilter) -> Result<Vec<Memory>> {
-        let mems = self
-            .store
-            .list_memories(f.type_.as_ref(), None, f.scope.as_deref(), u32::MAX, 0)?;
+        let mems =
+            self.store
+                .list_memories(f.type_.as_ref(), None, f.scope.as_deref(), u32::MAX, 0)?;
         Ok(mems
             .into_iter()
             .filter(|m| match &f.status {
@@ -418,7 +415,9 @@ impl Lingtai {
     /// scope 内记忆的 MEMORY.md 视图：按 modified 降序，至多 `max_lines` 行。
     pub fn index_view(&self, scope: &str, max_lines: usize) -> Result<String> {
         let limit = u32::try_from(max_lines).unwrap_or(u32::MAX);
-        let mems = self.store.list_memories(None, None, Some(scope), limit, 0)?;
+        let mems = self
+            .store
+            .list_memories(None, None, Some(scope), limit, 0)?;
         let mut out = String::new();
         for m in &mems {
             let date = m.modified_at.split('T').next().unwrap_or("");
@@ -528,13 +527,18 @@ mod tests {
         let lines: Vec<&str> = v.lines().collect();
         assert!(!lines.is_empty());
         assert_eq!(lines.len(), 200); // 截断至 max_lines
-        assert!(lines
-            .iter()
-            .all(|l| l.starts_with("- [") && l.contains("memories/")));
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.starts_with("- [") && l.contains("memories/"))
+        );
         assert!(lines[0].contains("· semantic ·"));
 
         // 不低于条目数时不截断
-        assert_eq!(lt.index_view("personal:hjx", 1000).unwrap().lines().count(), 250);
+        assert_eq!(
+            lt.index_view("personal:hjx", 1000).unwrap().lines().count(),
+            250
+        );
         // 无命中 scope → 空视图
         assert!(lt.index_view("team:none", 10).unwrap().is_empty());
     }
@@ -560,7 +564,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let m = {
             let lt = Lingtai::open(dir.path()).unwrap();
-            lt.add(nm("锁被其他实例持有时 open 必须报错且不得清索引")).unwrap()
+            lt.add(nm("锁被其他实例持有时 open 必须报错且不得清索引"))
+                .unwrap()
         };
         // 持住 tantivy writer 锁，模拟另一实例（如 serve）正运行于同一 data-dir
         let holder = crate::index::Indexer::create(&dir.path().join("index")).unwrap();
@@ -667,7 +672,9 @@ mod tests {
         lt.update(&m.id, &next, "human:hjx", "改写措辞").unwrap();
 
         assert!(
-            lt.search("pnpm", &MemFilter::default(), 10).unwrap().is_empty(),
+            lt.search("pnpm", &MemFilter::default(), 10)
+                .unwrap()
+                .is_empty(),
             "update 后旧文档应被 replace 删除"
         );
         let hits = lt.search("bun", &MemFilter::default(), 10).unwrap();
@@ -711,8 +718,15 @@ mod tests {
             "rollback 前的当前行再快照一条（版本链 +1）"
         );
 
-        assert!(lt.search("bun", &MemFilter::default(), 10).unwrap().is_empty());
-        assert_eq!(lt.search("pnpm", &MemFilter::default(), 10).unwrap().len(), 1);
+        assert!(
+            lt.search("bun", &MemFilter::default(), 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            lt.search("pnpm", &MemFilter::default(), 10).unwrap().len(),
+            1
+        );
 
         // 回滚到不存在的版本 → NotFound
         let err = lt.rollback(&m.id, 99, "human:hjx").unwrap_err();
@@ -795,7 +809,9 @@ mod hybrid_tests {
 
         // 前置（铁证的反面）：查询词与 A 零 BM25 词重叠 → 无 embedder 时 A 不在结果
         assert!(
-            lt.search(QUERY, &MemFilter::default(), 10).unwrap().is_empty(),
+            lt.search(QUERY, &MemFilter::default(), 10)
+                .unwrap()
+                .is_empty(),
             "前置失败：查询与 A 存在 BM25 词重叠，语料需换词"
         );
 
@@ -821,10 +837,18 @@ mod hybrid_tests {
         let dir = tempfile::tempdir().unwrap();
         let lt = Lingtai::open(dir.path()).unwrap();
         let a = lt
-            .add(sem(Some("包管理"), "统一使用 pnpm 安装依赖，禁止混用 npm", "personal:hjx"))
+            .add(sem(
+                Some("包管理"),
+                "统一使用 pnpm 安装依赖，禁止混用 npm",
+                "personal:hjx",
+            ))
             .unwrap();
         let b = lt
-            .add(sem(Some("包管理乙"), "统一使用 pnpm 执行脚本，禁止混用 yarn", "team:eng"))
+            .add(sem(
+                Some("包管理乙"),
+                "统一使用 pnpm 执行脚本，禁止混用 yarn",
+                "team:eng",
+            ))
             .unwrap();
         let _ = b;
 
@@ -846,7 +870,11 @@ mod hybrid_tests {
         let dir = tempfile::tempdir().unwrap();
         let lt = Lingtai::open(dir.path()).unwrap();
         let a = lt
-            .add(sem(None, "统一使用 pgbouncer 缓解连接耗尽的问题", "personal:hjx"))
+            .add(sem(
+                None,
+                "统一使用 pgbouncer 缓解连接耗尽的问题",
+                "personal:hjx",
+            ))
             .unwrap();
         lt.store.upsert_vector(&a.id, 2, &[0.9, 0.1]).unwrap();
 
@@ -882,7 +910,10 @@ mod hybrid_tests {
             ..MemFilter::default()
         };
         let hits = lt.hybrid_search(QUERY, &f, 10).await.unwrap();
-        assert!(!hits.iter().any(|h| h.id == a_id), "向量路须遵守 scope 过滤");
+        assert!(
+            !hits.iter().any(|h| h.id == a_id),
+            "向量路须遵守 scope 过滤"
+        );
 
         // type 过滤：A 是 semantic，filter type=episodic → 不浮现
         let f = MemFilter {
@@ -899,7 +930,10 @@ mod hybrid_tests {
             .hybrid_search(QUERY, &MemFilter::default(), 10)
             .await
             .unwrap();
-        assert!(!hits.iter().any(|h| h.id == a_id), "conflict 不得经向量路浮现");
+        assert!(
+            !hits.iter().any(|h| h.id == a_id),
+            "conflict 不得经向量路浮现"
+        );
     }
 
     #[tokio::test]
@@ -926,9 +960,10 @@ mod hybrid_tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/embeddings"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                json!({"data": [{"index": 0, "embedding": [0.95, 0.1]}]}),
-            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data": [{"index": 0, "embedding": [0.95, 0.1]}]})),
+            )
             .mount(&server)
             .await;
         lt.set_embedder(Some(embedder_for(&server.uri())));
@@ -972,11 +1007,7 @@ mod hybrid_tests {
         let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec![
-                order0[2].as_str(),
-                order0[1].as_str(),
-                order0[0].as_str()
-            ],
+            vec![order0[2].as_str(), order0[1].as_str(), order0[0].as_str()],
             "reranker 应把融合序改写为精排序"
         );
 
@@ -1004,7 +1035,11 @@ mod hybrid_tests {
         let dir = tempfile::tempdir().unwrap();
         let lt = Lingtai::open(dir.path()).unwrap();
         let m = lt
-            .add(sem(Some("嵌入标题"), "嵌入正文内容至少十个字符", "personal:hjx"))
+            .add(sem(
+                Some("嵌入标题"),
+                "嵌入正文内容至少十个字符",
+                "personal:hjx",
+            ))
             .unwrap();
 
         // embedder None → Ok 空转，无向量行
@@ -1019,9 +1054,10 @@ mod hybrid_tests {
                 "model": "test-embed-model",
                 "input": ["嵌入标题\n\n嵌入正文内容至少十个字符"],
             })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                json!({"data": [{"index": 0, "embedding": [0.1, 0.2, 0.3]}]}),
-            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data": [{"index": 0, "embedding": [0.1, 0.2, 0.3]}]})),
+            )
             .expect(1)
             .mount(&server)
             .await;
@@ -1063,14 +1099,21 @@ mod hybrid_tests {
 
         // 无 embedder → 0/0 空转（能力关闭不报错）
         let rep = lt.backfill_embeddings(32).await.unwrap();
-        assert_eq!(rep, BackfillReport { embedded: 0, errors: 0 });
+        assert_eq!(
+            rep,
+            BackfillReport {
+                embedded: 0,
+                errors: 0
+            }
+        );
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/embeddings"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                json!({"data": [{"index": 0, "embedding": [0.1, 0.2]}]}),
-            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data": [{"index": 0, "embedding": [0.1, 0.2]}]})),
+            )
             .mount(&server)
             .await;
         lt.set_embedder(Some(embedder_for(&server.uri())));
@@ -1112,9 +1155,10 @@ mod hybrid_tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/embeddings"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                json!({"data": [{"index": 0, "embedding": [0.95, 0.1]}]}),
-            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data": [{"index": 0, "embedding": [0.95, 0.1]}]})),
+            )
             .mount(&server)
             .await;
         lt.set_embedder(Some(embedder_for(&server.uri())));
@@ -1215,4 +1259,3 @@ mod hybrid_tests {
         assert!(lt.store.get_all_vectors().unwrap().is_empty());
     }
 }
-

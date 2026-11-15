@@ -20,8 +20,7 @@ use crate::store::Store;
 /// 导出全部记忆到 `out` 目录（不存在则创建），返回该根目录。
 pub fn export_all(store: &Store, out: &Path) -> Result<PathBuf> {
     let mems = store.list_memories(None, None, None, u32::MAX, 0)?;
-    std::fs::create_dir_all(out)
-        .with_context(|| format!("create export dir {}", out.display()))?;
+    std::fs::create_dir_all(out).with_context(|| format!("create export dir {}", out.display()))?;
 
     let mut index_lines: Vec<String> = Vec::with_capacity(mems.len());
     for m in &mems {
@@ -34,8 +33,7 @@ pub fn export_all(store: &Store, out: &Path) -> Result<PathBuf> {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create memory dir {}", parent.display()))?;
         }
-        std::fs::write(&path, memory_md(m))
-            .with_context(|| format!("write {}", path.display()))?;
+        std::fs::write(&path, memory_md(m)).with_context(|| format!("write {}", path.display()))?;
         index_lines.push(format!("- {} — {rel}/memories/{}.md", label(m), m.id));
     }
 
@@ -45,8 +43,7 @@ pub fn export_all(store: &Store, out: &Path) -> Result<PathBuf> {
     } else {
         index_lines.join("\n") + "\n"
     };
-    std::fs::write(&index_path, body)
-        .with_context(|| format!("write {}", index_path.display()))?;
+    std::fs::write(&index_path, body).with_context(|| format!("write {}", index_path.display()))?;
     Ok(out.to_path_buf())
 }
 
@@ -99,8 +96,8 @@ fn memory_md(m: &Memory) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::model::{MemoryStatus, MemoryType, NewMemory};
     use crate::Lingtai;
+    use crate::model::{MemoryStatus, MemoryType, NewMemory};
 
     fn nm(body: &str) -> NewMemory {
         NewMemory {
@@ -123,7 +120,13 @@ mod tests {
                 if e.path().is_dir() {
                     walk(base, &e.path(), out);
                 } else {
-                    out.push(e.path().strip_prefix(base).unwrap().to_string_lossy().into_owned());
+                    out.push(
+                        e.path()
+                            .strip_prefix(base)
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
                 }
             }
         }
@@ -151,7 +154,9 @@ mod tests {
         let root = lt.export_md(out.path()).unwrap();
         assert_eq!(root, out.path());
 
-        let f = root.join("personal/hjx/memories").join(format!("{}.md", m.id));
+        let f = root
+            .join("personal/hjx/memories")
+            .join(format!("{}.md", m.id));
         assert!(f.exists());
         let s = std::fs::read_to_string(&f).unwrap();
         assert!(s.contains("type: semantic"));
@@ -159,11 +164,16 @@ mod tests {
         assert!(s.contains("status: active"));
         assert!(s.contains("scope: personal:hjx"));
 
-        assert!(root.join("team/eng/memories").join(format!("{}.md", t.id)).exists());
+        assert!(
+            root.join("team/eng/memories")
+                .join(format!("{}.md", t.id))
+                .exists()
+        );
 
         // M1 导出全部状态：pending 也导出，frontmatter 带 status 供人辨别
         let ps = std::fs::read_to_string(
-            root.join("personal/hjx/memories").join(format!("{}.md", p.id)),
+            root.join("personal/hjx/memories")
+                .join(format!("{}.md", p.id)),
         )
         .unwrap();
         assert!(ps.contains("status: pending"));

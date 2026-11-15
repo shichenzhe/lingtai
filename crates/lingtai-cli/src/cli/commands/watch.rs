@@ -157,7 +157,10 @@ fn entry_epoch(m: &MemoryDto) -> f64 {
 
 /// rel 路径安全（防服务端异常数据越出 --dir：拒绝绝对路径、`..` 段、空值）。
 fn is_safe_rel(rel: &str) -> bool {
-    !rel.is_empty() && !rel.starts_with('/') && !rel.contains('\\') && !rel.split('/').any(|s| s == "..")
+    !rel.is_empty()
+        && !rel.starts_with('/')
+        && !rel.contains('\\')
+        && !rel.split('/').any(|s| s == "..")
 }
 
 /// upsert-by-source 端点响应：`{"id": <ULID>, "created": bool,
@@ -349,9 +352,7 @@ pub(crate) async fn run_daemon_with(
     // watch 根取 canonical 路径：notify（FSEvents/inotify）以 canonical 形式
     // 回报事件路径（macOS 上 /var → /private/var 等 symlink 场景），
     // 非 canonical 的根会导致 strip_prefix 全部落空
-    let dir = dir
-        .canonicalize()
-        .unwrap_or_else(|_| dir.to_path_buf());
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
 
     // notify(debounce) → unbounded channel → select 循环（回调在 notify 线程，
     // sync send 不需要 runtime）
@@ -443,14 +444,20 @@ async fn push_notify_event(
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
         }
-        let Ok(rel) = path.strip_prefix(dir) else { continue };
-        let rel = rel.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
+        let Ok(rel) = path.strip_prefix(dir) else {
+            continue;
+        };
+        let rel = rel
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
         match push_file(client, base, dir, scope, &rel).await {
             Ok(PushOutcome::Uploaded) => {}
             Ok(PushOutcome::NoChange) => {}
             Ok(PushOutcome::SkippedStale) => {}
             Ok(PushOutcome::SkippedIgnore) => {}
-            Err(e) => tracing::warn!(rel = %rel, error = %e, "watch push failed; will retry on next change"),
+            Err(e) => {
+                tracing::warn!(rel = %rel, error = %e, "watch push failed; will retry on next change")
+            }
         }
     }
 }
@@ -531,7 +538,14 @@ pub fn execute(
         base
     );
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(run_daemon_with(client, base, &dir, &scope, debounce_ms, pull_secs))
+    rt.block_on(run_daemon_with(
+        client,
+        base,
+        &dir,
+        &scope,
+        debounce_ms,
+        pull_secs,
+    ))
 }
 
 #[cfg(test)]
@@ -544,7 +558,10 @@ mod tests {
     use std::sync::Arc;
 
     fn http() -> reqwest::Client {
-        reqwest::Client::builder().timeout(HTTP_TIMEOUT).build().unwrap()
+        reqwest::Client::builder()
+            .timeout(HTTP_TIMEOUT)
+            .build()
+            .unwrap()
     }
 
     /// 起真 listener serve（watch 生产路径走 reqwest 真实 HTTP；doctor/gen 同款
@@ -606,20 +623,30 @@ mod tests {
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
         let base = spawn_serve(Arc::clone(&lt)).await;
 
-        write_file(memdir.path(), "memories/x.md", "# 文件标题甲\n\n正文第一段。\n");
+        write_file(
+            memdir.path(),
+            "memories/x.md",
+            "# 文件标题甲\n\n正文第一段。\n",
+        );
         let out = push_file(&http(), &base, memdir.path(), SCOPE, "memories/x.md")
             .await
             .unwrap();
         assert_eq!(out, PushOutcome::Uploaded);
 
-        let ids = lt.store.memories_by_source("lt:file:memories/x.md").unwrap();
+        let ids = lt
+            .store
+            .memories_by_source("lt:file:memories/x.md")
+            .unwrap();
         assert_eq!(ids.len(), 1, "应恰一条条目");
         let m = lt.get(&ids[0]).unwrap().unwrap();
         assert_eq!(m.type_, MemoryType::Episodic);
         assert_eq!(m.status, MemoryStatus::Active);
         assert_eq!(m.scope, SCOPE);
         assert_eq!(m.title.as_deref(), Some("文件标题甲"));
-        assert_eq!(m.body, "# 文件标题甲\n\n正文第一段。\n", "body 应为全文原样");
+        assert_eq!(
+            m.body, "# 文件标题甲\n\n正文第一段。\n",
+            "body 应为全文原样"
+        );
         assert_eq!(m.tags, vec![AUTO_TAG.to_string()]);
     }
 
@@ -656,7 +683,13 @@ mod tests {
                 .unwrap(),
             PushOutcome::Uploaded
         );
-        assert_eq!(lt.store.list_memories(None, None, None, 100, 0).unwrap().len(), 1);
+        assert_eq!(
+            lt.store
+                .list_memories(None, None, None, 100, 0)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -675,7 +708,11 @@ mod tests {
                 .unwrap(),
             PushOutcome::Uploaded
         );
-        let id = lt.store.memories_by_source("lt:file:memories/same.md").unwrap()[0].clone();
+        let id = lt
+            .store
+            .memories_by_source("lt:file:memories/same.md")
+            .unwrap()[0]
+            .clone();
         let before = lt.get(&id).unwrap().unwrap().modified_at;
 
         assert_eq!(
@@ -687,7 +724,11 @@ mod tests {
         );
         let after = lt.get(&id).unwrap().unwrap().modified_at;
         assert_eq!(before, after, "NoChange 不得推高服务端 modified_at");
-        assert_eq!(lt.versions_of(&id).unwrap().len(), 0, "NoChange 不得留版本快照");
+        assert_eq!(
+            lt.versions_of(&id).unwrap().len(),
+            0,
+            "NoChange 不得留版本快照"
+        );
     }
 
     #[tokio::test]
@@ -697,11 +738,25 @@ mod tests {
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
         let base = spawn_serve(Arc::clone(&lt)).await;
 
-        write_file(memdir.path(), "memories/no-heading.md", "没有标题行的正文。\n");
-        push_file(&http(), &base, memdir.path(), SCOPE, "memories/no-heading.md")
-            .await
-            .unwrap();
-        let id = lt.store.memories_by_source("lt:file:memories/no-heading.md").unwrap()[0].clone();
+        write_file(
+            memdir.path(),
+            "memories/no-heading.md",
+            "没有标题行的正文。\n",
+        );
+        push_file(
+            &http(),
+            &base,
+            memdir.path(),
+            SCOPE,
+            "memories/no-heading.md",
+        )
+        .await
+        .unwrap();
+        let id = lt
+            .store
+            .memories_by_source("lt:file:memories/no-heading.md")
+            .unwrap()[0]
+            .clone();
         let m = lt.get(&id).unwrap().unwrap();
         assert_eq!(m.title.as_deref(), Some("no-heading"), "无 # 标题用 stem");
     }
@@ -725,10 +780,20 @@ mod tests {
         let out = push_file(&client, &base, memdir.path(), SCOPE, "memories/stale.md")
             .await
             .unwrap();
-        assert_eq!(out, PushOutcome::SkippedStale, "服务端较新时本地输，跳过上传");
+        assert_eq!(
+            out,
+            PushOutcome::SkippedStale,
+            "服务端较新时本地输，跳过上传"
+        );
         let m2 = lt.get(&m.id).unwrap().unwrap();
-        assert_eq!(m2.body, "服务端较新的正文内容", "服务端 body 不得被旧内容覆盖");
-        assert_eq!(m2.modified_at, m.modified_at, "不得产生假更新（modified_at 不动）");
+        assert_eq!(
+            m2.body, "服务端较新的正文内容",
+            "服务端 body 不得被旧内容覆盖"
+        );
+        assert_eq!(
+            m2.modified_at, m.modified_at,
+            "不得产生假更新（modified_at 不动）"
+        );
         assert_eq!(lt.versions_of(&m.id).unwrap().len(), 0, "不得留版本快照");
     }
 
@@ -743,11 +808,21 @@ mod tests {
 
         let m = seed_file_memory(&lt, "memories/local-new.md", "服务端过时的旧正文");
         std::thread::sleep(Duration::from_millis(30));
-        write_file(memdir.path(), "memories/local-new.md", "本地较新的编辑内容\n");
+        write_file(
+            memdir.path(),
+            "memories/local-new.md",
+            "本地较新的编辑内容\n",
+        );
 
-        let out = push_file(&http(), &base, memdir.path(), SCOPE, "memories/local-new.md")
-            .await
-            .unwrap();
+        let out = push_file(
+            &http(),
+            &base,
+            memdir.path(),
+            SCOPE,
+            "memories/local-new.md",
+        )
+        .await
+        .unwrap();
         assert_eq!(out, PushOutcome::Uploaded, "本地较新时应照常上传");
         let m2 = lt.get(&m.id).unwrap().unwrap();
         assert_eq!(m2.body, "本地较新的编辑内容\n", "新者（本地）应胜出");
@@ -820,13 +895,21 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         let b = seed_file_memory(&lt, "memories/b.md", "服务端较新的 b 正文");
 
-        let rep = pull_once(&http(), &base, memdir.path(), SCOPE).await.unwrap();
+        let rep = pull_once(&http(), &base, memdir.path(), SCOPE)
+            .await
+            .unwrap();
         assert_eq!(rep.entries, 2, "两条 lt:file: 条目");
         assert_eq!(rep.written, 2, "本地缺失与服务端较新均应写盘");
         assert_eq!(rep.skipped_same, 0);
         assert_eq!(rep.kept_local, 0);
-        assert_eq!(read_file(memdir.path(), "memories/a.md"), "服务端较新的 a 正文");
-        assert_eq!(read_file(memdir.path(), "memories/b.md"), "服务端较新的 b 正文");
+        assert_eq!(
+            read_file(memdir.path(), "memories/a.md"),
+            "服务端较新的 a 正文"
+        );
+        assert_eq!(
+            read_file(memdir.path(), "memories/b.md"),
+            "服务端较新的 b 正文"
+        );
         let _ = a;
         let _ = b;
     }
@@ -843,7 +926,9 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         write_file(memdir.path(), "memories/local.md", "本地更新的正文");
 
-        let rep = pull_once(&http(), &base, memdir.path(), SCOPE).await.unwrap();
+        let rep = pull_once(&http(), &base, memdir.path(), SCOPE)
+            .await
+            .unwrap();
         assert_eq!(rep.kept_local, 1, "本地较新应保留本地");
         assert_eq!(rep.written, 0);
         assert_eq!(
@@ -871,7 +956,9 @@ mod tests {
             .modified()
             .unwrap();
 
-        let rep = pull_once(&http(), &base, memdir.path(), SCOPE).await.unwrap();
+        let rep = pull_once(&http(), &base, memdir.path(), SCOPE)
+            .await
+            .unwrap();
         assert_eq!(rep.skipped_same, 1);
         assert_eq!(rep.written, 0);
         assert_eq!(rep.kept_local, 0);
@@ -896,7 +983,9 @@ mod tests {
         seed_file_memory(&lt, "../evil.md", "越界正文不得写盘");
         seed_file_memory(&lt, "/abs.md", "绝对路径不得写盘");
 
-        let rep = pull_once(&http(), &base, memdir.path(), SCOPE).await.unwrap();
+        let rep = pull_once(&http(), &base, memdir.path(), SCOPE)
+            .await
+            .unwrap();
         assert_eq!(rep.entries, 2);
         assert_eq!(rep.written, 0, "非安全 rel 一律跳过");
         assert!(!memdir.path().join("../evil.md").exists());
@@ -920,11 +1009,18 @@ mod tests {
             run_daemon_with(http(), base_buf, &dir_buf, SCOPE, 300, 1).await
         });
 
-        write_file(memdir.path(), "memories/y.md", "# 守护标题\n守护正文内容。\n");
+        write_file(
+            memdir.path(),
+            "memories/y.md",
+            "# 守护标题\n守护正文内容。\n",
+        );
 
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
         loop {
-            let ids = lt.store.memories_by_source("lt:file:memories/y.md").unwrap();
+            let ids = lt
+                .store
+                .memories_by_source("lt:file:memories/y.md")
+                .unwrap();
             if !ids.is_empty() {
                 let m = lt.get(&ids[0]).unwrap().unwrap();
                 assert_eq!(m.body, "# 守护标题\n守护正文内容。\n");
@@ -951,7 +1047,11 @@ mod tests {
         let base = spawn_serve(Arc::clone(&lt)).await;
 
         // 本地旧文件（mtime T1）→ sleep → 服务端较新条目（modified_at T2 > T1）
-        write_file(memdir.path(), "memories/stale.md", "本地旧内容（离线期间的过时版本）\n");
+        write_file(
+            memdir.path(),
+            "memories/stale.md",
+            "本地旧内容（离线期间的过时版本）\n",
+        );
         std::thread::sleep(Duration::from_millis(30));
         let m = seed_file_memory(&lt, "memories/stale.md", "服务端新内容（他机已推送）");
         let server_modified_before = m.modified_at.clone();
@@ -966,9 +1066,7 @@ mod tests {
         // deadline 轮询：本地文件应被初始 pull 更新为服务端新内容
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
         loop {
-            if read_file(memdir.path(), "memories/stale.md")
-                .contains("服务端新内容")
-            {
+            if read_file(memdir.path(), "memories/stale.md").contains("服务端新内容") {
                 break;
             }
             assert!(
@@ -1025,7 +1123,9 @@ mod tests {
             LIST_LIMIT + 1
         );
 
-        let rep = pull_once(&http(), &base, memdir.path(), SCOPE).await.unwrap();
+        let rep = pull_once(&http(), &base, memdir.path(), SCOPE)
+            .await
+            .unwrap();
         assert_eq!(rep.entries, 1, "唯一 lt:file: 条目必须被分页拉到");
         assert_eq!(rep.written, 1, "本地缺失 → 写盘");
         assert_eq!(
@@ -1049,7 +1149,13 @@ mod tests {
 
     #[test]
     fn title_of_prefers_first_heading() {
-        assert_eq!(title_of("前言\n# 首个标题\n## 次级\n正文", "memories/x.md"), "首个标题");
-        assert_eq!(title_of("无标题正文", "memories/no-heading.md"), "no-heading");
+        assert_eq!(
+            title_of("前言\n# 首个标题\n## 次级\n正文", "memories/x.md"),
+            "首个标题"
+        );
+        assert_eq!(
+            title_of("无标题正文", "memories/no-heading.md"),
+            "no-heading"
+        );
     }
 }

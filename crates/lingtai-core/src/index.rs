@@ -134,14 +134,19 @@ impl Indexer {
         builder.add_text_field("scope", STRING);
         builder.add_text_field("status", STRING);
         builder.add_text_field("title", TEXT.set_indexing_options(jieba_indexing.clone()));
-        builder.add_text_field("body", TEXT.set_indexing_options(jieba_indexing).set_stored());
+        builder.add_text_field(
+            "body",
+            TEXT.set_indexing_options(jieba_indexing).set_stored(),
+        );
         builder.build()
     }
 
     /// 以既有 tantivy Index 构建 Indexer：注册 jieba 分词、打开 writer。
     /// 字段句柄以该索引自带 schema 为准解析（打开旧目录时即磁盘上的 schema）。
     fn from_index(index: Index) -> Result<Indexer> {
-        index.tokenizers().register("jieba", JiebaTokenizer::default());
+        index
+            .tokenizers()
+            .register("jieba", JiebaTokenizer::default());
         let opened = index.schema();
         let writer = index.writer(WRITER_HEAP_BYTES)?;
         Ok(Indexer {
@@ -471,7 +476,10 @@ mod tests {
             MemoryStatus::Active,
         );
         ix.add(&mem).unwrap();
-        assert_eq!(ix.search("pnpm", &MemFilter::default(), 10).unwrap().len(), 1);
+        assert_eq!(
+            ix.search("pnpm", &MemFilter::default(), 10).unwrap().len(),
+            1
+        );
 
         // 同 id 新内容 + 新状态：旧文档必须消失，新文档恰好一条（tantivy 无主键去重）
         mem.body = "正文改为 bun 关键词".into();
@@ -479,7 +487,9 @@ mod tests {
         ix.replace(&mem).unwrap();
 
         assert!(
-            ix.search("pnpm", &MemFilter::default(), 10).unwrap().is_empty(),
+            ix.search("pnpm", &MemFilter::default(), 10)
+                .unwrap()
+                .is_empty(),
             "旧文档应被 replace 删除"
         );
         let hits = ix.search("bun", &MemFilter::default(), 10).unwrap();

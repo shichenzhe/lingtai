@@ -231,7 +231,11 @@ async fn capture_transcript_upserts_per_session() {
         let resp = post_json(&app, "/api/capture", &body("s-1", c)).await;
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     }
-    assert_eq!(count(dir.path(), "transcripts"), 1, "同会话重传不得产生第二行");
+    assert_eq!(
+        count(dir.path(), "transcripts"),
+        1,
+        "同会话重传不得产生第二行"
+    );
 
     // 存活行内容为第二次（且换不同 session 会另起一行）
     let conn = rusqlite::Connection::open_with_flags(
@@ -489,20 +493,16 @@ model = "bge-m3"
     assert_eq!(emb.api_key, None);
 
     // 仅一项 → 另一项保持关闭（互不影响）
-    let cfg: ServeConfig = toml::from_str(
-        "[llm.chat]\nbase_url = \"http://x/v1\"\nmodel = \"m\"\n",
-    )
-    .unwrap();
+    let cfg: ServeConfig =
+        toml::from_str("[llm.chat]\nbase_url = \"http://x/v1\"\nmodel = \"m\"\n").unwrap();
     assert!(cfg.llm.chat.is_some());
     assert_eq!(cfg.llm.embedding, None);
 
     // M2-9：[llm.reranker] 独立可选（条件精排语义）；缺省 None，api_key 可省
     let cfg: ServeConfig = toml::from_str("").unwrap();
     assert_eq!(cfg.llm.reranker, None);
-    let cfg: ServeConfig = toml::from_str(
-        "[llm.reranker]\nbase_url = \"http://127.0.0.1:8080\"\n",
-    )
-    .unwrap();
+    let cfg: ServeConfig =
+        toml::from_str("[llm.reranker]\nbase_url = \"http://127.0.0.1:8080\"\n").unwrap();
     let rr = cfg.llm.reranker.expect("llm.reranker");
     assert_eq!(rr.base_url, "http://127.0.0.1:8080");
     assert_eq!(rr.api_key, None);
@@ -689,7 +689,14 @@ async fn patch_updates_fields_and_bumps_versions() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    let resp = req_json(&app, "PATCH", &format!("/api/memories/{id}"), "{ not json", None).await;
+    let resp = req_json(
+        &app,
+        "PATCH",
+        &format!("/api/memories/{id}"),
+        "{ not json",
+        None,
+    )
+    .await;
     assert!(resp.status().is_client_error());
 }
 
@@ -697,7 +704,11 @@ async fn patch_updates_fields_and_bumps_versions() {
 async fn status_endpoint_transitions_and_archived_guard() {
     let dir = tempfile::tempdir().unwrap();
     let app = build_router(test_state(dir.path()));
-    let id1 = add_memory_id(&app, r#"{"type":"episodic","body":"正文包含 alpha 关键词"}"#).await;
+    let id1 = add_memory_id(
+        &app,
+        r#"{"type":"episodic","body":"正文包含 alpha 关键词"}"#,
+    )
+    .await;
     let id2 = add_memory_id(&app, r#"{"type":"episodic","body":"正文包含 beta 关键词"}"#).await;
 
     // pending → active（批准）；archived 前先确认检索可见
@@ -777,7 +788,11 @@ async fn status_endpoint_transitions_and_archived_guard() {
 
     // versions 记录 actor/reason（x-lingtai-actor 传到 versions.actor）
     let vs = versions_of(&app, &id1).await;
-    assert_eq!(vs.as_array().unwrap().len(), 2, "active 一次 + archived 一次");
+    assert_eq!(
+        vs.as_array().unwrap().len(),
+        2,
+        "active 一次 + archived 一次"
+    );
     assert_eq!(vs[0]["actor"], "human:hjx");
     assert_eq!(vs[0]["reason"], "批准");
     assert_eq!(vs[1]["actor"], "human:anonymous");
@@ -888,7 +903,11 @@ async fn rollback_endpoint_restores_and_snapshots_current() {
         Some("human:reviewer"),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::OK, "archived 复活走 rollback（422 的正门）");
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "archived 复活走 rollback（422 的正门）"
+    );
     let dto = json_body(resp).await;
     assert_eq!(dto["status"], "active", "快照整体覆盖：状态随快照还原");
     assert_eq!(dto["body"], "第一版正文内容", "内容随快照还原");
@@ -908,7 +927,14 @@ async fn rollback_endpoint_restores_and_snapshots_current() {
     assert_eq!(json_body(resp).await["hits"].as_array().unwrap().len(), 1);
 
     // 回滚到不存在的版本 → 404；不存在的记忆 → 404；非数字 version_no → 4xx
-    let resp = req_json(&app, "POST", &format!("/api/memories/{id}/rollback/99"), "", None).await;
+    let resp = req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{id}/rollback/99"),
+        "",
+        None,
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     let resp = req_json(
         &app,
@@ -919,8 +945,14 @@ async fn rollback_endpoint_restores_and_snapshots_current() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    let resp = req_json(&app, "POST", &format!("/api/memories/{id}/rollback/notanumber"), "", None)
-        .await;
+    let resp = req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{id}/rollback/notanumber"),
+        "",
+        None,
+    )
+    .await;
     assert!(resp.status().is_client_error());
 }
 
@@ -952,7 +984,10 @@ async fn list_memories_endpoint_filters_and_limit() {
     let v = json_body(resp).await;
     let arr = v.as_array().unwrap();
     assert_eq!(arr.len(), 3);
-    assert!(arr.iter().all(|d| d.get("id").is_some() && d.get("status").is_some()));
+    assert!(
+        arr.iter()
+            .all(|d| d.get("id").is_some() && d.get("status").is_some())
+    );
 
     // 三参过滤可组合
     let resp = get(&app, "/api/memories?type=episodic").await;
@@ -963,11 +998,23 @@ async fn list_memories_endpoint_filters_and_limit() {
     assert_eq!(v[0]["id"], b.as_str());
     let resp = get(&app, "/api/memories?scope=team:eng").await;
     assert_eq!(json_body(resp).await.as_array().unwrap().len(), 1);
-    let resp = get(&app, "/api/memories?type=episodic&status=pending&scope=personal:hjx").await;
+    let resp = get(
+        &app,
+        "/api/memories?type=episodic&status=pending&scope=personal:hjx",
+    )
+    .await;
     let v = json_body(resp).await;
-    let ids: Vec<&str> = v.as_array().unwrap().iter().map(|d| d["id"].as_str().unwrap()).collect();
+    let ids: Vec<&str> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap())
+        .collect();
     assert_eq!(ids.len(), 2);
-    assert!(ids.contains(&a.as_str()) && ids.contains(&c.as_str()), "a/c 均在：{ids:?}");
+    assert!(
+        ids.contains(&a.as_str()) && ids.contains(&c.as_str()),
+        "a/c 均在：{ids:?}"
+    );
     let resp = get(&app, "/api/memories?type=episodic&status=pending").await;
     assert_eq!(json_body(resp).await.as_array().unwrap().len(), 2);
 
@@ -990,7 +1037,14 @@ async fn list_memories_endpoint_rejects_empty_filter_params() {
     // ——与省略参数（不过滤）严格区分，三者语义统一
     let dir = tempfile::tempdir().unwrap();
     let app = build_router(test_state(dir.path()));
-    for q in ["type=", "status=", "scope=", "type=%20", "status=%20", "scope=%20"] {
+    for q in [
+        "type=",
+        "status=",
+        "scope=",
+        "type=%20",
+        "status=%20",
+        "scope=%20",
+    ] {
         let resp = get(&app, &format!("/api/memories?{q}")).await;
         assert_eq!(
             resp.status(),
@@ -1012,25 +1066,39 @@ async fn list_memories_endpoint_offset_pages_deterministically() {
     let mut ids = Vec::new();
     for i in 0..3 {
         ids.push(
-            add_memory_id(&app, &format!("{{\"type\":\"episodic\",\"body\":\"分页演示第{i}条\"}}"))
-                .await,
+            add_memory_id(
+                &app,
+                &format!("{{\"type\":\"episodic\",\"body\":\"分页演示第{i}条\"}}"),
+            )
+            .await,
         );
     }
 
     // 第一页（offset 缺省 = 0）
     let resp = get(&app, "/api/memories?limit=2").await;
-    let page1: Vec<String> = json_body(resp).await
-        .as_array().unwrap().iter()
-        .map(|d| d["id"].as_str().unwrap().to_string()).collect();
+    let page1: Vec<String> = json_body(resp)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap().to_string())
+        .collect();
     assert_eq!(page1.len(), 2);
 
     // 第二页（offset=2）：恰为剩余 1 条，与前页不重叠
     let resp = get(&app, "/api/memories?limit=2&offset=2").await;
-    let page2: Vec<String> = json_body(resp).await
-        .as_array().unwrap().iter()
-        .map(|d| d["id"].as_str().unwrap().to_string()).collect();
+    let page2: Vec<String> = json_body(resp)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap().to_string())
+        .collect();
     assert_eq!(page2.len(), 1);
-    assert!(!page1.contains(&page2[0]), "页间不得重叠：{page1:?} vs {page2:?}");
+    assert!(
+        !page1.contains(&page2[0]),
+        "页间不得重叠：{page1:?} vs {page2:?}"
+    );
     let mut union = page1.clone();
     union.extend(page2);
     assert_eq!(union.len(), 3, "两页合并应覆盖全部 3 条");
@@ -1147,11 +1215,20 @@ async fn ui_approve_flow_prg_and_index_sync() {
     let dir = tempfile::tempdir().unwrap();
     let (lt, app) = ui_state(dir.path());
     let m = lt
-        .add(ui_mem("批准流标题", "批准流正文 piedmont 关键词", MemoryStatus::Pending))
+        .add(ui_mem(
+            "批准流标题",
+            "批准流正文 piedmont 关键词",
+            MemoryStatus::Pending,
+        ))
         .unwrap();
 
     // pending 期检索可见（索引可见性规则：Active 与 Pending）
-    assert_eq!(lt.search("piedmont", &MemFilter::default(), 10).unwrap().len(), 1);
+    assert_eq!(
+        lt.search("piedmont", &MemFilter::default(), 10)
+            .unwrap()
+            .len(),
+        1
+    );
 
     // 表单缺省 actor → human:ui；303 → Location 指向详情（PRG）
     let resp = post_form(
@@ -1162,7 +1239,11 @@ async fn ui_approve_flow_prg_and_index_sync() {
     .await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert_eq!(
-        resp.headers().get(header::LOCATION).unwrap().to_str().unwrap(),
+        resp.headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
         format!("/memories/{}", m.id)
     );
 
@@ -1182,7 +1263,12 @@ async fn ui_approve_flow_prg_and_index_sync() {
     assert!(!page.contains("批准流标题"));
 
     // R-M2-4 门面红利：不重启，Lingtai::search 立即命中
-    assert_eq!(lt.search("piedmont", &MemFilter::default(), 10).unwrap().len(), 1);
+    assert_eq!(
+        lt.search("piedmont", &MemFilter::default(), 10)
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -1190,7 +1276,11 @@ async fn ui_edit_flow_updates_fields_and_bumps_versions() {
     let dir = tempfile::tempdir().unwrap();
     let (lt, app) = ui_state(dir.path());
     let m = lt
-        .add(ui_mem("编辑前标题", "编辑前正文内容", MemoryStatus::Pending))
+        .add(ui_mem(
+            "编辑前标题",
+            "编辑前正文内容",
+            MemoryStatus::Pending,
+        ))
         .unwrap();
 
     let resp = post_form(
@@ -1201,7 +1291,11 @@ async fn ui_edit_flow_updates_fields_and_bumps_versions() {
     .await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert_eq!(
-        resp.headers().get(header::LOCATION).unwrap().to_str().unwrap(),
+        resp.headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
         format!("/memories/{}", m.id)
     );
 
@@ -1228,7 +1322,11 @@ async fn ui_rollback_flow_restores_and_appends() {
     let dir = tempfile::tempdir().unwrap();
     let (lt, app) = ui_state(dir.path());
     let m = lt
-        .add(ui_mem("回滚流标题", "第一版正文内容", MemoryStatus::Pending))
+        .add(ui_mem(
+            "回滚流标题",
+            "第一版正文内容",
+            MemoryStatus::Pending,
+        ))
         .unwrap();
 
     // 编辑两次 → 版本链 2 条
@@ -1255,7 +1353,11 @@ async fn ui_rollback_flow_restores_and_appends() {
     .await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert_eq!(
-        resp.headers().get(header::LOCATION).unwrap().to_str().unwrap(),
+        resp.headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
         format!("/memories/{}", m.id)
     );
 
@@ -1275,7 +1377,11 @@ async fn ui_reject_flow_archived_shows_rollback_hint_only() {
     let dir = tempfile::tempdir().unwrap();
     let (lt, app) = ui_state(dir.path());
     let m = lt
-        .add(ui_mem("驳回流标题", "驳回流正文内容 rejectkw", MemoryStatus::Pending))
+        .add(ui_mem(
+            "驳回流标题",
+            "驳回流正文内容 rejectkw",
+            MemoryStatus::Pending,
+        ))
         .unwrap();
 
     // pending → archived（驳回）
@@ -1287,12 +1393,23 @@ async fn ui_reject_flow_archived_shows_rollback_hint_only() {
     .await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert_eq!(
-        resp.headers().get(header::LOCATION).unwrap().to_str().unwrap(),
+        resp.headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
         format!("/memories/{}", m.id)
     );
-    assert_eq!(lt.get(&m.id).unwrap().unwrap().status, MemoryStatus::Archived);
+    assert_eq!(
+        lt.get(&m.id).unwrap().unwrap().status,
+        MemoryStatus::Archived
+    );
     // R-M2-4 门面红利：UI 翻转 archived 后不重启，search 立即不可见
-    assert!(lt.search("rejectkw", &MemFilter::default(), 10).unwrap().is_empty());
+    assert!(
+        lt.search("rejectkw", &MemFilter::default(), 10)
+            .unwrap()
+            .is_empty()
+    );
 
     // 详情：提示走版本回滚，无任何状态按钮；编辑与回滚入口仍在
     let resp = get(&app, &format!("/memories/{}", m.id)).await;
@@ -1317,8 +1434,13 @@ async fn ui_conflict_flow_shows_reason_and_resolve_button() {
     let m = lt
         .add(ui_mem("裁决流标题", "裁决流正文内容", MemoryStatus::Active))
         .unwrap();
-    lt.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 矛盾依据演示")
-        .unwrap();
+    lt.set_status(
+        &m.id,
+        MemoryStatus::Conflict,
+        "dream",
+        "audit: 矛盾依据演示",
+    )
+    .unwrap();
 
     // 详情：矛盾 reason + 裁决通过按钮，无批准/驳回按钮
     let resp = get(&app, &format!("/memories/{}", m.id)).await;
@@ -1353,7 +1475,11 @@ async fn status_endpoint_default_reason_is_meaningful() {
     // T6-M3：缺省（或空串）reason 不落空串进版本链，改落实义默认
     let dir = tempfile::tempdir().unwrap();
     let app = build_router(test_state(dir.path()));
-    let id = add_memory_id(&app, r#"{"type":"episodic","body":"缺省 reason 的状态翻转"}"#).await;
+    let id = add_memory_id(
+        &app,
+        r#"{"type":"episodic","body":"缺省 reason 的状态翻转"}"#,
+    )
+    .await;
 
     // 不带 reason → 版本链落 "status change via REST"
     let resp = req_json(
@@ -1405,7 +1531,11 @@ async fn conflict_reason_survives_ui_edit() {
     let dir = tempfile::tempdir().unwrap();
     let (lt, app) = ui_state(dir.path());
     let m = lt
-        .add(ui_mem("编辑不冲标题", "标记矛盾后经 UI 编辑的正文", MemoryStatus::Active))
+        .add(ui_mem(
+            "编辑不冲标题",
+            "标记矛盾后经 UI 编辑的正文",
+            MemoryStatus::Active,
+        ))
         .unwrap();
     lt.set_status(
         &m.id,
@@ -1486,14 +1616,27 @@ async fn ui_post_errors_rendered_on_detail_or_404() {
     let dir = tempfile::tempdir().unwrap();
     let (lt, app) = ui_state(dir.path());
     let m = lt
-        .add(ui_mem("错误路径标题", "错误路径正文内容", MemoryStatus::Pending))
+        .add(ui_mem(
+            "错误路径标题",
+            "错误路径正文内容",
+            MemoryStatus::Pending,
+        ))
         .unwrap();
 
     // 不存在 id → 404 详情页（三个 POST 处理器一致）
     for (uri, body) in [
-        ("/ui/memories/01AAAAAAAAAAAAAAAAAAAAAAAA/status", "status=active"),
-        ("/ui/memories/01AAAAAAAAAAAAAAAAAAAAAAAA/edit", "title=x&body=yyy"),
-        ("/ui/memories/01AAAAAAAAAAAAAAAAAAAAAAAA/rollback", "version_no=1"),
+        (
+            "/ui/memories/01AAAAAAAAAAAAAAAAAAAAAAAA/status",
+            "status=active",
+        ),
+        (
+            "/ui/memories/01AAAAAAAAAAAAAAAAAAAAAAAA/edit",
+            "title=x&body=yyy",
+        ),
+        (
+            "/ui/memories/01AAAAAAAAAAAAAAAAAAAAAAAA/rollback",
+            "version_no=1",
+        ),
     ] {
         let resp = post_form(&app, uri, body).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
@@ -1534,11 +1677,24 @@ async fn ui_post_errors_rendered_on_detail_or_404() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let page = page_string(resp).await;
     assert!(page.contains("<p class=\"error\">"));
-    assert!(page.contains("confidence"), "横幅应说明是 confidence 的问题：{page}");
+    assert!(
+        page.contains("confidence"),
+        "横幅应说明是 confidence 的问题：{page}"
+    );
 
     // archived 守卫：UI 不给入口，crafted POST 也被拒并提示回滚
-    post_form(&app, &format!("/ui/memories/{}/status", m.id), "status=active").await;
-    post_form(&app, &format!("/ui/memories/{}/status", m.id), "status=archived").await;
+    post_form(
+        &app,
+        &format!("/ui/memories/{}/status", m.id),
+        "status=active",
+    )
+    .await;
+    post_form(
+        &app,
+        &format!("/ui/memories/{}/status", m.id),
+        "status=archived",
+    )
+    .await;
     let resp = post_form(
         &app,
         &format!("/ui/memories/{}/status", m.id),
@@ -1583,10 +1739,7 @@ fn embedder_for(base: &str) -> Embedder {
 }
 
 /// 建 state 并挂 embedder（返回 lt 供断言）。
-fn state_with_embedder(
-    dir: &Path,
-    embedder: Option<Embedder>,
-) -> (Arc<Lingtai>, axum::Router) {
+fn state_with_embedder(dir: &Path, embedder: Option<Embedder>) -> (Arc<Lingtai>, axum::Router) {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
     lt.set_embedder(embedder);
     let backend = Arc::new(DirectBackend {
@@ -1826,7 +1979,11 @@ async fn rest_search_uses_hybrid_vector_recall() {
     lt.store.upsert_vector(&b.id, 2, &[0.1, 0.99]).unwrap();
 
     // q=连接经常耗尽（URL 编码）
-    let resp = get(&app, "/api/search?q=%E8%BF%9E%E6%8E%A5%E7%BB%8F%E5%B8%B8%E8%80%97%E5%B0%BD").await;
+    let resp = get(
+        &app,
+        "/api/search?q=%E8%BF%9E%E6%8E%A5%E7%BB%8F%E5%B8%B8%E8%80%97%E5%B0%BD",
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let v = json_body(resp).await;
     let ids: Vec<&str> = v["hits"]
@@ -2141,7 +2298,11 @@ async fn upsert_by_source_update_preserves_absent_title_and_replaces_tags() {
         Some("服务端标题"),
         "title 缺省必须保旧值，不得抹空"
     );
-    assert_eq!(m2.tags, vec!["manual".to_string()], "tags 整体替换（非合并）");
+    assert_eq!(
+        m2.tags,
+        vec!["manual".to_string()],
+        "tags 整体替换（非合并）"
+    );
 
     // 显式空串 title 同样保旧（空 title 无信息量，与缺省同权）
     let resp = post_json(
@@ -2198,9 +2359,16 @@ async fn upsert_by_source_bad_payload_is_4xx_and_embed_failure_not_fatal() {
             "type":"episodic","scope":"personal:hjx","tags":["auto-memory"],"mtime":1.0}"#,
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::OK, "嵌入失败不得阻断 upsert 响应");
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "嵌入失败不得阻断 upsert 响应"
+    );
     assert_eq!(json_body(resp).await["created"], true);
-    assert!(lt.store.get_all_vectors().unwrap().is_empty(), "失败路无向量行");
+    assert!(
+        lt.store.get_all_vectors().unwrap().is_empty(),
+        "失败路无向量行"
+    );
 
     // 坏 type / 空 body → 400（handler 校验映射）；缺 source → 422
     // （必填字段缺失是 axum 提取器的反序列化失败，仓库既有 4xx 惯例）

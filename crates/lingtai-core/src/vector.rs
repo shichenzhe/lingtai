@@ -7,7 +7,9 @@
 
 use anyhow::{Context, Result};
 
-use crate::llm::{EmbedCfg, EmbedClient, default_timeout_secs, endpoint, err_detail, http_with_timeout};
+use crate::llm::{
+    EmbedCfg, EmbedClient, default_timeout_secs, endpoint, err_detail, http_with_timeout,
+};
 
 /// 嵌入器薄包装（供门面持有；`Clone` = 快照，reqwest::Client 内部 Arc）。
 #[derive(Clone)]
@@ -50,10 +52,7 @@ impl Reranker {
         if let Some(key) = &self.api_key {
             req = req.bearer_auth(key);
         }
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))?;
+        let resp = req.send().await.with_context(|| format!("POST {url}"))?;
         if !resp.status().is_success() {
             let (status, body) = err_detail(resp).await;
             anyhow::bail!("rerank failed: {status}: body {body}");
@@ -67,7 +66,8 @@ impl Reranker {
             .json()
             .await
             .with_context(|| format!("decode {url} response"))?;
-        let mut ranked: Vec<(usize, f32)> = parsed.into_iter().map(|r| (r.index, r.score)).collect();
+        let mut ranked: Vec<(usize, f32)> =
+            parsed.into_iter().map(|r| (r.index, r.score)).collect();
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         Ok(ranked)
     }

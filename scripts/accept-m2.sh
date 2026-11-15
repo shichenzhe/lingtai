@@ -14,6 +14,8 @@
 # 说明：serve 与 stub 用随机端口（空闲预检 + 冲突换端口重试，避免与固定端口的服务
 #       撞车）；mktemp 数据目录，不触碰 ./data；watch 以固定时长截停（macOS 无 GNU
 #       timeout(1)，脚本内置等价实现：起进程 → 睡 N 秒 → SIGTERM 回收）。
+# §0 工具链门禁（T-C2）：fmt --check 与 clippy -D warnings 先于功能段跑——
+#       风格/静态告警不清零，后面的功能验收没有意义（fails fast，信息带 §0）。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BIN="$PWD/target/debug/lingtai"
@@ -28,6 +30,12 @@ cleanup() { # 杀尽子进程并回收（回收避免 bash 退出时打 Terminat
   rm -rf "$WORK"
 }
 trap cleanup EXIT
+
+echo "== 0) 工具链门禁（fmt --check + clippy -D warnings）=="
+cargo fmt --all -- --check \
+  || { echo "FAIL(0 工具链门禁): cargo fmt 有未格式化块（跑 cargo fmt --all 后重试）"; exit 1; }
+cargo clippy --workspace --all-targets -- -D warnings \
+  || { echo "FAIL(0 工具链门禁): clippy 存在告警（清零后重试）"; exit 1; }
 
 # 随机挑一个空闲 TCP 端口：curl 探测，rc=7（连接被拒）= 无人监听 = 空闲
 free_port() {

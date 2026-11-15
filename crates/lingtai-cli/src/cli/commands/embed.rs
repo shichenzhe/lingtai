@@ -118,9 +118,10 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/embeddings"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                json!({"data": [{"index": 0, "embedding": [0.1, 0.2]}]}),
-            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data": [{"index": 0, "embedding": [0.1, 0.2]}]})),
+            )
             .mount(&server)
             .await;
         lt.set_embedder(Some(
@@ -134,12 +135,24 @@ mod tests {
 
         let base = spawn_serve_with_embedder(Arc::clone(&lt)).await;
         let rep = run(32, &base).await.unwrap();
-        assert_eq!(rep, BackfillReportDto { embedded: 3, errors: 0 });
+        assert_eq!(
+            rep,
+            BackfillReportDto {
+                embedded: 3,
+                errors: 0
+            }
+        );
         assert_eq!(lt.store.get_all_vectors().unwrap().len(), 3);
 
         // 幂等：再跑 → embedded=0；batch 参数传递（query 上可见批语义不破坏）
         let rep2 = run(2, &base).await.unwrap();
-        assert_eq!(rep2, BackfillReportDto { embedded: 0, errors: 0 });
+        assert_eq!(
+            rep2,
+            BackfillReportDto {
+                embedded: 0,
+                errors: 0
+            }
+        );
     }
 
     #[tokio::test]

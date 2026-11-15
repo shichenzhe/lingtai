@@ -10,12 +10,15 @@
 use std::path::Path;
 
 use anyhow::Context as _;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
     TranscriptRecord,
 };
+
+/// 版本链行：`(version_no, actor, reason, at)`（reason 可空）。
+pub type VersionRow = (i64, String, Option<String>, String);
 
 /// 建表 DDL（spec §5.1 原文）。
 const DDL: &str = "
@@ -299,10 +302,7 @@ impl Store {
 
     /// 版本链（version_no, actor, reason, at），按 version_no 升序；
     /// 该记忆尚无快照时返回空（不报 NotFound）。
-    pub fn list_versions(
-        &self,
-        id: &str,
-    ) -> anyhow::Result<Vec<(i64, String, Option<String>, String)>> {
+    pub fn list_versions(&self, id: &str) -> anyhow::Result<Vec<VersionRow>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT version_no, actor, reason, at FROM memory_versions
@@ -317,7 +317,12 @@ impl Store {
     /// 回滚到指定版本：同一事务内先把当前行快照入版本链（version_no 续增，
     /// reason 注明回滚目标），再用该版本快照整体覆盖内容字段（含 status 与
     /// created_at；modified_at 刷新为当前时间）。版本不存在 → NotFound。
-    pub fn rollback_memory(&self, id: &str, version_no: i64, actor: &str) -> anyhow::Result<Memory> {
+    pub fn rollback_memory(
+        &self,
+        id: &str,
+        version_no: i64,
+        actor: &str,
+    ) -> anyhow::Result<Memory> {
         let now = now_rfc3339();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
@@ -369,7 +374,15 @@ impl Store {
         conn.execute(
             "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, t.machine, t.project, t.session_id, t.agent, t.content, at],
+            params![
+                id,
+                t.machine,
+                t.project,
+                t.session_id,
+                t.agent,
+                t.content,
+                at
+            ],
         )?;
         Ok(TranscriptRecord {
             id,
@@ -398,7 +411,15 @@ impl Store {
         tx.execute(
             "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, t.machine, t.project, t.session_id, t.agent, t.content, at],
+            params![
+                id,
+                t.machine,
+                t.project,
+                t.session_id,
+                t.agent,
+                t.content,
+                at
+            ],
         )?;
         tx.commit()?;
         Ok(TranscriptRecord {
@@ -516,7 +537,11 @@ impl Store {
         let mut stmt =
             conn.prepare("SELECT memory_id, dim, vec FROM memory_vectors ORDER BY memory_id ASC")?;
         let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+            ))
         })?;
         let mut out = Vec::new();
         for row in rows {
@@ -576,11 +601,13 @@ impl Store {
     }
 
     /// 最近事件，返回 (id, kind, actor, at)，按 at 降序（id 升序作确定性次序）。
-    pub fn list_recent_events(&self, limit: u32) -> anyhow::Result<Vec<(String, String, String, String)>> {
+    pub fn list_recent_events(
+        &self,
+        limit: u32,
+    ) -> anyhow::Result<Vec<(String, String, String, String)>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, kind, actor, at FROM events ORDER BY at DESC, id ASC LIMIT ?1",
-        )?;
+        let mut stmt = conn
+            .prepare("SELECT id, kind, actor, at FROM events ORDER BY at DESC, id ASC LIMIT ?1")?;
         let rows = stmt.query_map(params![limit], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?;
@@ -626,8 +653,7 @@ fn snapshot_old_version(
     reason: &str,
     now: &str,
 ) -> anyhow::Result<()> {
-    let old = fetch_memory(tx, id)?
-        .ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
+    let old = fetch_memory(tx, id)?.ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
     let version_no: i64 = tx.query_row(
         "SELECT COALESCE(MAX(version_no), 0) + 1 FROM memory_versions WHERE memory_id = ?1",
         params![id],
@@ -636,7 +662,14 @@ fn snapshot_old_version(
     tx.execute(
         "INSERT INTO memory_versions (memory_id, version_no, snapshot, actor, reason, at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![id, version_no, memory_snapshot_json(&old)?, actor, reason, now],
+        params![
+            id,
+            version_no,
+            memory_snapshot_json(&old)?,
+            actor,
+            reason,
+            now
+        ],
     )?;
     Ok(())
 }
@@ -691,9 +724,8 @@ fn row_to_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
         status: MemoryStatus::from_str(&status_s).map_err(|e| from_sql_conv(6, e))?,
         tags: serde_json::from_str(&tags_s)
             .map_err(|e| from_sql_conv(7, CoreError::Invalid(format!("bad tags json: {e}"))))?,
-        sources: serde_json::from_str(&sources_s).map_err(|e| {
-            from_sql_conv(8, CoreError::Invalid(format!("bad sources json: {e}")))
-        })?,
+        sources: serde_json::from_str(&sources_s)
+            .map_err(|e| from_sql_conv(8, CoreError::Invalid(format!("bad sources json: {e}"))))?,
         created_at: r.get(9)?,
         modified_at: r.get(10)?,
         last_accessed_at: r.get(11)?,
@@ -762,7 +794,9 @@ mod tests {
         let m = s.add_memory(&nm("v1")).unwrap();
         let mut upd = nm("v2");
         upd.body = "v2".into();
-        let m2 = s.update_memory(&m.id, &upd, "human:hjx", "修正措辞").unwrap();
+        let m2 = s
+            .update_memory(&m.id, &upd, "human:hjx", "修正措辞")
+            .unwrap();
         assert_eq!(m2.body, "v2");
         let n: i64 = {
             let c = s.conn.lock().unwrap();
@@ -857,14 +891,22 @@ mod tests {
             c.pragma_update(None, "user_version", 1).unwrap();
         }
         let s = Store::open(f.path()).unwrap();
-        assert_eq!(transcript_count(&s), 3, "三行重复只留一行，另两行无关行不动");
+        assert_eq!(
+            transcript_count(&s),
+            3,
+            "三行重复只留一行，另两行无关行不动"
+        );
         assert!(
             s.get_transcript("01jdz0m8ry4mq2xq5v2y8a9b1c")
                 .unwrap()
                 .is_some(),
             "保留 id 最大（最新）的重复行"
         );
-        assert!(s.get_transcript("01jdz0m8ry4mq2xq5v2y8a9b1a").unwrap().is_none());
+        assert!(
+            s.get_transcript("01jdz0m8ry4mq2xq5v2y8a9b1a")
+                .unwrap()
+                .is_none()
+        );
         assert!(
             s.get_transcript("01jdz0m8ry4mq2xq5v2y8a9b1d")
                 .unwrap()
@@ -893,7 +935,8 @@ mod tests {
         assert_eq!(transcript_count(&s2), 3, "重跑迁移不得再删任何行");
         let version: i64 = {
             let c = s2.conn.lock().unwrap();
-            c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
+            c.query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap()
         };
         assert_eq!(version, 4);
     }
@@ -905,9 +948,11 @@ mod tests {
         let f = tempfile::NamedTempFile::new().unwrap();
         let s = Store::open(f.path()).unwrap();
         assert_eq!(s.get_dream_state("encode_watermark").unwrap(), None);
-        s.set_dream_state("encode_watermark", "01jdz0aaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        s.set_dream_state("encode_watermark", "01jdz0aaaaaaaaaaaaaaaaaaaaaa")
+            .unwrap();
         // 覆盖写（UPSERT 语义）
-        s.set_dream_state("encode_watermark", "01jdz0bbbbbbbbbbbbbbbbbbbbbb").unwrap();
+        s.set_dream_state("encode_watermark", "01jdz0bbbbbbbbbbbbbbbbbbbbbb")
+            .unwrap();
         assert_eq!(
             s.get_dream_state("encode_watermark").unwrap().as_deref(),
             Some("01jdz0bbbbbbbbbbbbbbbbbbbbbb")
@@ -927,7 +972,8 @@ mod tests {
         assert_eq!(s2.get_dream_state("k").unwrap().as_deref(), Some("v"));
         let version: i64 = {
             let c = s2.conn.lock().unwrap();
-            c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
+            c.query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap()
         };
         assert_eq!(version, 4, "v2 库重开应一路迁移到当前版本");
     }
@@ -968,7 +1014,11 @@ mod tests {
         assert_eq!(one[0].id, sids[1]);
 
         // 水位 = 最后一条 → 空
-        assert!(s.unprocessed_transcripts(Some(sids[2]), 10).unwrap().is_empty());
+        assert!(
+            s.unprocessed_transcripts(Some(sids[2]), 10)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -987,10 +1037,8 @@ mod tests {
 
         // 完整 source 精确命中（R-M2-3 幂等判重路径）
         assert_eq!(
-            s.memories_by_source(
-                "lt:t:mac-1:2026-11-15:01jdz0aaaaaaaaaaaaaaaaaaaaaa"
-            )
-            .unwrap(),
+            s.memories_by_source("lt:t:mac-1:2026-11-15:01jdz0aaaaaaaaaaaaaaaaaaaaaa")
+                .unwrap(),
             vec![m1.id.clone()]
         );
         // 前缀命中（数组内元素以 prefix 开头）
@@ -999,9 +1047,21 @@ mod tests {
             vec![m1.id.clone()]
         );
         // 前缀不命中：只匹配元素开头，不匹配元素中段/其它行
-        assert!(s.memories_by_source("01jdz0aaaaaaaaaaaaaaaaaaaaaa").unwrap().is_empty());
-        assert!(s.memories_by_source("lt:t:mac-1:2026-11-16").unwrap().is_empty());
-        assert!(s.memories_by_source(&format!("lt:t:mac-1:2026-11-15:{}", m3.id)).unwrap().is_empty());
+        assert!(
+            s.memories_by_source("01jdz0aaaaaaaaaaaaaaaaaaaaaa")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            s.memories_by_source("lt:t:mac-1:2026-11-16")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            s.memories_by_source(&format!("lt:t:mac-1:2026-11-15:{}", m3.id))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1048,7 +1108,9 @@ mod tests {
         let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
         let a = s.add_memory(&nm("first")).unwrap();
         let b = s.add_memory(&nm("second")).unwrap();
-        let list = s.list_memories(None, None, Some("personal:hjx"), 10, 0).unwrap();
+        let list = s
+            .list_memories(None, None, Some("personal:hjx"), 10, 0)
+            .unwrap();
         assert_eq!(list[0].id, b.id); // 新的在前
         assert_eq!(list.len(), 2);
         assert!(list.iter().any(|m| m.id == a.id)); // a 也在列表中
@@ -1092,20 +1154,32 @@ mod tests {
         {
             let s = Store::open(f.path()).unwrap();
             let c = s.conn.lock().unwrap();
-            c.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+            c.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
         }
         let err = match Store::open(f.path()) {
-            Ok(_) => panic!("未来版本库（user_version={}）必须拒绝降级打开", SCHEMA_VERSION + 1),
+            Ok(_) => panic!(
+                "未来版本库（user_version={}）必须拒绝降级打开",
+                SCHEMA_VERSION + 1
+            ),
             Err(e) => e,
         };
         let msg = format!("{err:#}");
         assert!(msg.contains("拒绝降级"), "消息应说明拒绝降级：{msg}");
-        assert!(msg.contains(&format!("{}", SCHEMA_VERSION + 1)), "应含库版本 {}：{msg}", SCHEMA_VERSION + 1);
-        assert!(msg.contains(&format!("{SCHEMA_VERSION}")), "应含程序支持版本 {SCHEMA_VERSION}：{msg}");
+        assert!(
+            msg.contains(&format!("{}", SCHEMA_VERSION + 1)),
+            "应含库版本 {}：{msg}",
+            SCHEMA_VERSION + 1
+        );
+        assert!(
+            msg.contains(&format!("{SCHEMA_VERSION}")),
+            "应含程序支持版本 {SCHEMA_VERSION}：{msg}"
+        );
         // 版本号不得被回写（库保持原样，升级程序回来仍能识别）
         let version: i64 = {
             let c = Connection::open(f.path()).unwrap();
-            c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
+            c.query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap()
         };
         assert_eq!(version, SCHEMA_VERSION + 1, "拒开后不得改写 user_version");
     }
@@ -1115,9 +1189,15 @@ mod tests {
         let f = tempfile::NamedTempFile::new().unwrap();
         let s = Store::open(f.path()).unwrap();
         let c = s.conn.lock().unwrap();
-        let user_version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        let journal: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
-        let foreign_keys: i64 = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+        let user_version: i64 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        let journal: String = c
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        let foreign_keys: i64 = c
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(user_version, 4);
         assert_eq!(journal, "wal");
         assert_eq!(foreign_keys, 1);
@@ -1127,7 +1207,9 @@ mod tests {
     fn set_status_snapshots_and_updates() {
         let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
         let m = s.add_memory(&nm("v1")).unwrap();
-        let m2 = s.set_status(&m.id, MemoryStatus::Active, "human:hjx", "确认无误").unwrap();
+        let m2 = s
+            .set_status(&m.id, MemoryStatus::Active, "human:hjx", "确认无误")
+            .unwrap();
         assert_eq!(m2.status, MemoryStatus::Active);
         assert_eq!(m2.body, "v1"); // 只改状态，内容不动
         assert_eq!(m2.created_at, m.created_at); // created_at 不变
@@ -1151,12 +1233,19 @@ mod tests {
         let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
         assert!(s.get_memory("nope").unwrap().is_none());
         assert!(s.get_transcript("nope").unwrap().is_none());
-        assert!(s.update_memory("nope", &nm("v1"), "human:hjx", "r").is_err());
-        assert!(s.set_status("nope", MemoryStatus::Active, "human:hjx", "r").is_err());
+        assert!(
+            s.update_memory("nope", &nm("v1"), "human:hjx", "r")
+                .is_err()
+        );
+        assert!(
+            s.set_status("nope", MemoryStatus::Active, "human:hjx", "r")
+                .is_err()
+        );
     }
 
     #[test]
-    fn list_memories_filters_and_limits() {        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+    fn list_memories_filters_and_limits() {
+        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
         s.add_memory(&NewMemory {
             type_: MemoryType::Semantic,
             scope: "team:eng".into(),
@@ -1172,12 +1261,20 @@ mod tests {
         s.add_memory(&nm("episodic two")).unwrap();
 
         let sem = s
-            .list_memories(Some(&MemoryType::Semantic), Some(&MemoryStatus::Active), Some("team:eng"), 10, 0)
+            .list_memories(
+                Some(&MemoryType::Semantic),
+                Some(&MemoryStatus::Active),
+                Some("team:eng"),
+                10,
+                0,
+            )
             .unwrap();
         assert_eq!(sem.len(), 1);
         assert_eq!(sem[0].type_, MemoryType::Semantic);
 
-        let pending = s.list_memories(None, Some(&MemoryStatus::Pending), None, 10, 0).unwrap();
+        let pending = s
+            .list_memories(None, Some(&MemoryStatus::Pending), None, 10, 0)
+            .unwrap();
         assert_eq!(pending.len(), 2);
         assert!(pending.iter().all(|m| m.scope == "personal:hjx"));
 
@@ -1259,10 +1356,15 @@ mod tests {
             c.pragma_update(None, "user_version", 3).unwrap();
         }
         let s3 = Store::open(f.path()).unwrap();
-        assert_eq!(s3.get_all_vectors().unwrap().len(), 1, "重跑迁移不得丢向量行");
+        assert_eq!(
+            s3.get_all_vectors().unwrap().len(),
+            1,
+            "重跑迁移不得丢向量行"
+        );
         let version: i64 = {
             let c = s3.conn.lock().unwrap();
-            c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
+            c.query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap()
         };
         assert_eq!(version, 4);
     }

@@ -43,7 +43,9 @@ async fn rest_backend_search_and_add() {
             "type": "episodic", "body": "t",
             "title": null, "scope": null, "tags": [], "sources": []
         })))
-        .respond_with(ResponseTemplate::new(201).set_body_json(dto_json("01JD6WQ0MV7Z2XK5N8YTF3ABCD")))
+        .respond_with(
+            ResponseTemplate::new(201).set_body_json(dto_json("01JD6WQ0MV7Z2XK5N8YTF3ABCD")),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -72,9 +74,10 @@ async fn rest_backend_get_404_is_none() {
     // 404 → Ok(None)
     Mock::given(method("GET"))
         .and(path("/api/memories/01NOPE"))
-        .respond_with(ResponseTemplate::new(404).set_body_json(
-            serde_json::json!({"error": "memory 01NOPE not found"}),
-        ))
+        .respond_with(
+            ResponseTemplate::new(404)
+                .set_body_json(serde_json::json!({"error": "memory 01NOPE not found"})),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -154,5 +157,8 @@ async fn rest_backend_capture_and_index() {
     .await
     .unwrap();
     let view = b.index_view(Some("personal:default"), 200).await.unwrap();
-    assert!(view.contains("memories/01ARZ3NDEKTSV4RRFFQ69G5FAV"), "index 文本原样返回: {view}");
+    assert!(
+        view.contains("memories/01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+        "index 文本原样返回: {view}"
+    );
 }

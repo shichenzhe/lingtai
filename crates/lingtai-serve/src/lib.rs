@@ -194,19 +194,19 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     );
     // 向量召回 / 精排（M2-9）：按配置注入门面。降级铁则：段缺失=能力关闭；
     // 配置非法（如坏 URL）按能力关闭处理（单次 warn，不阻断启动）。
-    match &cfg.llm.embedding {
-        Some(c) => match Embedder::new(c) {
+    // 向量召回 / 精排（M2-9）：按配置注入门面。降级铁则：段缺失=能力关闭；
+    // 配置非法（如坏 URL）按能力关闭处理（单次 warn，不阻断启动）。
+    if let Some(c) = &cfg.llm.embedding {
+        match Embedder::new(c) {
             Ok(e) => lt.set_embedder(Some(e)),
             Err(e) => tracing::warn!(error = %e, "向量召回关闭：llm.embedding 配置无效"),
-        },
-        None => {}
+        }
     }
-    match &cfg.llm.reranker {
-        Some(c) => match Reranker::new(&c.base_url, c.api_key.clone()) {
+    if let Some(c) = &cfg.llm.reranker {
+        match Reranker::new(&c.base_url, c.api_key.clone()) {
             Ok(r) => lt.set_reranker(Some(r)),
             Err(e) => tracing::warn!(error = %e, "精排关闭：llm.reranker 配置无效"),
-        },
-        None => {}
+        }
     }
     let default_scope = "personal:default".to_string();
     let backend = Arc::new(DirectBackend {

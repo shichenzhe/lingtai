@@ -101,7 +101,10 @@ impl ChatClient {
             .no_proxy()
             .build()
             .context("build reqwest client (no_proxy)")?;
-        Ok(Self { http, cfg: self.cfg })
+        Ok(Self {
+            http,
+            cfg: self.cfg,
+        })
     }
 
     /// POST `{base_url}/chat/completions`：
@@ -121,10 +124,7 @@ impl ChatClient {
         if let Some(key) = &self.cfg.api_key {
             req = req.bearer_auth(key);
         }
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))?;
+        let resp = req.send().await.with_context(|| format!("POST {url}"))?;
         if !resp.status().is_success() {
             let (status, body) = err_detail(resp).await;
             bail!("chat completions failed: {status}: body {body}");
@@ -190,10 +190,7 @@ impl EmbedClient {
         if let Some(key) = &self.cfg.api_key {
             req = req.bearer_auth(key);
         }
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))?;
+        let resp = req.send().await.with_context(|| format!("POST {url}"))?;
         if !resp.status().is_success() {
             let (status, body) = err_detail(resp).await;
             bail!("embeddings failed: {status}: body {body}");
@@ -336,7 +333,10 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("429"), "应含状态码：{msg}");
         assert!(msg.contains(&"x".repeat(200)), "应含体前 200 字符：{msg}");
-        assert!(!msg.contains(&"x".repeat(201)), "体应截断到 200 字符：{msg}");
+        assert!(
+            !msg.contains(&"x".repeat(201)),
+            "体应截断到 200 字符：{msg}"
+        );
     }
 
     #[tokio::test]
@@ -408,9 +408,10 @@ mod tests {
         let server3 = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/embeddings"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                json!({"data": [{"index": 0, "embedding": [0.1]}]}),
-            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data": [{"index": 0, "embedding": [0.1]}]})),
+            )
             .mount(&server3)
             .await;
         let err = EmbedClient::new(&embed_cfg(&server3.uri()))
@@ -430,9 +431,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                json!({"choices": []}),
-            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"choices": []})))
             .mount(&server)
             .await;
         let err = ChatClient::new(&chat_cfg(&server.uri()))
@@ -441,10 +440,7 @@ mod tests {
             .await
             .unwrap_err();
         let msg = format!("{err:#}");
-        assert!(
-            msg.contains("empty choices"),
-            "应显式说明空 choices：{msg}"
-        );
+        assert!(msg.contains("empty choices"), "应显式说明空 choices：{msg}");
     }
 
     #[tokio::test]
@@ -464,9 +460,9 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            err.chain()
-                .any(|c| c.downcast_ref::<reqwest::Error>()
-                    .is_some_and(reqwest::Error::is_timeout)),
+            err.chain().any(|c| c
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)),
             "应为超时错误：{err:#}"
         );
     }
@@ -488,9 +484,9 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            err.chain()
-                .any(|c| c.downcast_ref::<reqwest::Error>()
-                    .is_some_and(reqwest::Error::is_timeout)),
+            err.chain().any(|c| c
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)),
             "应为超时错误：{err:#}"
         );
     }

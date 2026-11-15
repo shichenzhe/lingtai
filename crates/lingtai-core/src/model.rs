@@ -23,6 +23,9 @@ impl MemoryType {
         }
     }
 
+    /// 固有方法形态（配对 [`MemoryType::as_str`]）：全仓 17 处调用点免
+    /// trait 引入直接 `MemoryType::from_str`，有意不实现 `FromStr` trait。
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Result<Self, CoreError> {
         match s {
             "episodic" => Ok(MemoryType::Episodic),
@@ -54,13 +57,17 @@ impl MemoryStatus {
         }
     }
 
+    /// 固有方法形态（配对 [`MemoryStatus::as_str`]），同 [`MemoryType::from_str`]。
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Result<Self, CoreError> {
         match s {
             "active" => Ok(MemoryStatus::Active),
             "pending" => Ok(MemoryStatus::Pending),
             "conflict" => Ok(MemoryStatus::Conflict),
             "archived" => Ok(MemoryStatus::Archived),
-            other => Err(CoreError::Invalid(format!("unknown memory status: {other}"))),
+            other => Err(CoreError::Invalid(format!(
+                "unknown memory status: {other}"
+            ))),
         }
     }
 }
@@ -119,7 +126,9 @@ impl NewMemory {
     pub fn validate(&self) -> Result<(), CoreError> {
         let body = self.body.trim();
         if body.is_empty() {
-            return Err(CoreError::Invalid("body must not be empty or whitespace".to_string()));
+            return Err(CoreError::Invalid(
+                "body must not be empty or whitespace".to_string(),
+            ));
         }
         if !Self::is_valid_scope(&self.scope) {
             return Err(CoreError::Invalid(format!(
@@ -202,62 +211,127 @@ mod tests {
 
     #[test]
     fn memory_type_roundtrip() {
-        for t in [MemoryType::Episodic, MemoryType::Semantic, MemoryType::Procedural, MemoryType::Feedback, MemoryType::User] {
+        for t in [
+            MemoryType::Episodic,
+            MemoryType::Semantic,
+            MemoryType::Procedural,
+            MemoryType::Feedback,
+            MemoryType::User,
+        ] {
             assert_eq!(MemoryType::from_str(t.as_str()).unwrap(), t);
         }
     }
 
     #[test]
     fn new_memory_rejects_empty_body() {
-        let m = NewMemory { type_: MemoryType::Episodic, scope: "personal:hjx".into(), title: None,
-            body: "  ".into(), confidence: 0.5, status: MemoryStatus::Pending, tags: vec![], sources: vec![] };
+        let m = NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: None,
+            body: "  ".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Pending,
+            tags: vec![],
+            sources: vec![],
+        };
         assert!(matches!(m.validate(), Err(CoreError::Invalid(_))));
     }
 
     #[test]
     fn new_memory_rejects_bad_scope() {
-        let m = NewMemory { type_: MemoryType::Episodic, scope: "personal".into(), title: None,
-            body: "正文".into(), confidence: 0.5, status: MemoryStatus::Pending, tags: vec![], sources: vec![] };
-        assert!(matches!(m.validate(), Err(CoreError::Invalid(_))));  // scope 必须是 personal:<u> 或 team:<t>，非空
+        let m = NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal".into(),
+            title: None,
+            body: "正文".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Pending,
+            tags: vec![],
+            sources: vec![],
+        };
+        assert!(matches!(m.validate(), Err(CoreError::Invalid(_)))); // scope 必须是 personal:<u> 或 team:<t>，非空
     }
 
     #[test]
     fn confidence_clamped() {
-        let m = NewMemory { type_: MemoryType::Episodic, scope: "personal:hjx".into(), title: None,
-            body: "正文".into(), confidence: 1.7, status: MemoryStatus::Pending, tags: vec![], sources: vec![] };
-        assert!(m.validate().is_err());  // 仅接受 0.0..=1.0
+        let m = NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: None,
+            body: "正文".into(),
+            confidence: 1.7,
+            status: MemoryStatus::Pending,
+            tags: vec![],
+            sources: vec![],
+        };
+        assert!(m.validate().is_err()); // 仅接受 0.0..=1.0
     }
 
     // 以下测试覆盖 Step 3 明确要求、但四个基础测试未触达的行为。
 
     #[test]
     fn memory_status_roundtrip() {
-        for s in [MemoryStatus::Active, MemoryStatus::Pending, MemoryStatus::Conflict, MemoryStatus::Archived] {
+        for s in [
+            MemoryStatus::Active,
+            MemoryStatus::Pending,
+            MemoryStatus::Conflict,
+            MemoryStatus::Archived,
+        ] {
             assert_eq!(MemoryStatus::from_str(s.as_str()).unwrap(), s);
         }
     }
 
     #[test]
     fn from_str_rejects_unknown() {
-        assert!(matches!(MemoryType::from_str("bogus"), Err(CoreError::Invalid(_))));
-        assert!(matches!(MemoryStatus::from_str("bogus"), Err(CoreError::Invalid(_))));
+        assert!(matches!(
+            MemoryType::from_str("bogus"),
+            Err(CoreError::Invalid(_))
+        ));
+        assert!(matches!(
+            MemoryStatus::from_str("bogus"),
+            Err(CoreError::Invalid(_))
+        ));
     }
 
     #[test]
     fn new_memory_accepts_valid() {
-        let m = NewMemory { type_: MemoryType::Episodic, scope: "team:eng".into(), title: Some("标题".into()),
-            body: "正文".into(), confidence: 0.5, status: MemoryStatus::Pending, tags: vec![], sources: vec![] };
+        let m = NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "team:eng".into(),
+            title: Some("标题".into()),
+            body: "正文".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Pending,
+            tags: vec![],
+            sources: vec![],
+        };
         assert!(m.validate().is_ok());
     }
 
     #[test]
     fn semantic_and_procedural_require_longer_body() {
-        let short = NewMemory { type_: MemoryType::Semantic, scope: "personal:hjx".into(), title: None,
-            body: "短文".into(), confidence: 0.5, status: MemoryStatus::Pending, tags: vec![], sources: vec![] };
+        let short = NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: None,
+            body: "短文".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Pending,
+            tags: vec![],
+            sources: vec![],
+        };
         assert!(matches!(short.validate(), Err(CoreError::Invalid(_))));
 
-        let ten = NewMemory { type_: MemoryType::Procedural, scope: "personal:hjx".into(), title: None,
-            body: "一二三四五六七八九十".into(), confidence: 0.5, status: MemoryStatus::Pending, tags: vec![], sources: vec![] };
+        let ten = NewMemory {
+            type_: MemoryType::Procedural,
+            scope: "personal:hjx".into(),
+            title: None,
+            body: "一二三四五六七八九十".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Pending,
+            tags: vec![],
+            sources: vec![],
+        };
         assert!(ten.validate().is_ok());
     }
 

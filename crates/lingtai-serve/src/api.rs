@@ -37,10 +37,7 @@ pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/search", get(search))
         .route("/api/memories", post(add_memory).get(list_memories))
-        .route(
-            "/api/memories/upsert-by-source",
-            post(upsert_by_source),
-        )
+        .route("/api/memories/upsert-by-source", post(upsert_by_source))
         .route("/api/memories/{id}", get(get_memory).patch(patch_memory))
         .route("/api/memories/{id}/status", post(set_status))
         .route("/api/memories/{id}/versions", get(versions))
@@ -63,7 +60,10 @@ pub(crate) fn error_response(e: anyhow::Error) -> Response {
         }
         _ => {
             tracing::error!(error = ?e, "request handler failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_string())
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal error".to_string(),
+            )
         }
     };
     (status, Json(serde_json::json!({ "error": msg }))).into_response()
@@ -251,21 +251,19 @@ async fn set_status(
         .unwrap_or_else(|| "status change via REST".to_string());
     let lt = Arc::clone(&st.lt);
     // 内层 Ok(Err(msg)) = 状态机拒绝（→422）；其余按既有错误映射。
-    let res = tokio::task::spawn_blocking(
-        move || -> anyhow::Result<Result<Memory, String>> {
-            let old = lt
-                .get(&id)?
-                .ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
-            if old.status == MemoryStatus::Archived && target != MemoryStatus::Archived {
-                return Ok(Err(format!(
-                    "illegal transition: memory {id} is archived and cannot become {}; \
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Result<Memory, String>> {
+        let old = lt
+            .get(&id)?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
+        if old.status == MemoryStatus::Archived && target != MemoryStatus::Archived {
+            return Ok(Err(format!(
+                "illegal transition: memory {id} is archived and cannot become {}; \
                      use rollback to a prior version instead",
-                    target.as_str()
-                )));
-            }
-            Ok(Ok(lt.set_status(&id, target, &actor, &reason)?))
-        },
-    )
+                target.as_str()
+            )));
+        }
+        Ok(Ok(lt.set_status(&id, target, &actor, &reason)?))
+    })
     .await;
     match res {
         Ok(Ok(Ok(m))) => (StatusCode::OK, Json(to_dto(&m))).into_response(),
@@ -291,7 +289,8 @@ struct VersionDto {
 async fn versions(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let lt = Arc::clone(&st.lt);
     let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<VersionDto>> {
-        Ok(lt.versions_of(&id)?
+        Ok(lt
+            .versions_of(&id)?
             .into_iter()
             .map(|(version_no, actor, reason, at)| VersionDto {
                 version_no,
@@ -346,7 +345,11 @@ struct ListQuery {
 async fn list_memories(State(st): State<Arc<AppState>>, Query(p): Query<ListQuery>) -> Response {
     // 空串守卫先于枚举解析（type/status 空串本就会被 from_str 拒绝，
     // 此处显式统一三参口径，错误消息直指空参数本身）
-    for (name, v) in [("type", &p.r#type), ("status", &p.status), ("scope", &p.scope)] {
+    for (name, v) in [
+        ("type", &p.r#type),
+        ("status", &p.status),
+        ("scope", &p.scope),
+    ] {
         if v.as_deref().is_some_and(|s| s.trim().is_empty()) {
             return (
                 StatusCode::BAD_REQUEST,

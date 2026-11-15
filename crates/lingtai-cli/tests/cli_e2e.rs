@@ -51,7 +51,10 @@ async fn save_then_search_hits_via_real_serve() {
     };
     let req_v = serde_json::to_value(&request).unwrap();
     assert_eq!(req_v["type"], "episodic");
-    assert!(req_v.get("type_").is_none(), "save 请求体不得残留 type_: {req_v}");
+    assert!(
+        req_v.get("type_").is_none(),
+        "save 请求体不得残留 type_: {req_v}"
+    );
     let dto = client.add(request).await.unwrap();
     assert_eq!(dto.status, "pending");
     assert_eq!(dto.scope, "personal:default");

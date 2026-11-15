@@ -352,7 +352,11 @@ use lingtai_core::vector::Embedder;
 async fn encode_spawns_embedding_for_created_memories() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    upsert(&lt, "s-1", r#"[{"role":"user","content":"定下来部署用 systemd"}]"#);
+    upsert(
+        &lt,
+        "s-1",
+        r#"[{"role":"user","content":"定下来部署用 systemd"}]"#,
+    );
 
     let (_cs, chat) = chat_returning(
         r#"[{"title":"部署方式","body":"服务用 systemd 托管，开机自启。","tags":["运维"],"type":"episodic"}]"#,
@@ -368,11 +372,14 @@ async fn encode_spawns_embedding_for_created_memories() {
         })))
         .mount(&eserver)
         .await;
-    lt.set_embedder(Some(Embedder::new(&EmbedCfg {
-        base_url: eserver.uri(),
-        model: "test-embed-model".into(),
-        api_key: None,
-    }).unwrap()));
+    lt.set_embedder(Some(
+        Embedder::new(&EmbedCfg {
+            base_url: eserver.uri(),
+            model: "test-embed-model".into(),
+            api_key: None,
+        })
+        .unwrap(),
+    ));
 
     let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20)
         .await

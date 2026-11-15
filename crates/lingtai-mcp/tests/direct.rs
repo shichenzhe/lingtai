@@ -136,10 +136,10 @@ fn count(data_dir: &Path, table: &str) -> i64 {
 
 // ---- M2-9：mem_save 后嵌入 + mem_search 切 hybrid（与 REST 同一行为） ----
 
+use lingtai_core::index::MemFilter;
 use lingtai_core::llm::EmbedCfg;
 use lingtai_core::model::{MemoryStatus as St, MemoryType as Ty, NewMemory};
 use lingtai_core::vector::Embedder;
-use lingtai_core::index::MemFilter;
 use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -231,10 +231,11 @@ async fn direct_search_uses_hybrid_vector_recall() {
     }
 
     // 前置：同步 search（纯 BM25）确实不命中 A
-    assert!(lt
-        .search("连接经常耗尽", &MemFilter::default(), 10)
-        .unwrap()
-        .is_empty());
+    assert!(
+        lt.search("连接经常耗尽", &MemFilter::default(), 10)
+            .unwrap()
+            .is_empty()
+    );
 
     let server = MockServer::start().await;
     Mock::given(method("POST"))

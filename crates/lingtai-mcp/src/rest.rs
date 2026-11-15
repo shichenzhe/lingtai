@@ -140,7 +140,10 @@ impl MemoryBackend for RestBackend {
     }
 
     async fn add(&self, req: AddMemoryRequest) -> Result<MemoryDto> {
-        let url = self.base.join("/api/memories").context("join /api/memories")?;
+        let url = self
+            .base
+            .join("/api/memories")
+            .context("join /api/memories")?;
         let resp = client()
             .post(url)
             .json(&req)
@@ -160,7 +163,10 @@ impl MemoryBackend for RestBackend {
     }
 
     async fn capture(&self, ev: CaptureEvent) -> Result<()> {
-        let url = self.base.join("/api/capture").context("join /api/capture")?;
+        let url = self
+            .base
+            .join("/api/capture")
+            .context("join /api/capture")?;
         let resp = client()
             .post(url)
             .json(&ev)

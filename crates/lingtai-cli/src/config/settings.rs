@@ -252,8 +252,7 @@ mod tests {
         let mut s2 = Settings::skeleton();
         s2.set("client", "memory_dir", "/home/u/.claude/memories/proj")
             .unwrap();
-        s2.set("client", "watch_scope", "personal:hjx")
-            .unwrap();
+        s2.set("client", "watch_scope", "personal:hjx").unwrap();
         let text = toml::to_string_pretty(&s2).unwrap();
         let back: Settings = toml::from_str(&text).unwrap();
         assert_eq!(back.client.memory_dir, "/home/u/.claude/memories/proj");
