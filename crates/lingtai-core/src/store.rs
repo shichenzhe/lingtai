@@ -1,0 +1,593 @@
+//! SQLite 底账 DAO：memories / memory_versions / transcripts / events 四张表。
+//!
+//! 约定：`open` 即迁移（WAL + foreign_keys + `PRAGMA user_version = 1`）；
+//! ID 为小写 ULID；时间戳为 RFC3339 UTC 字符串（固定纳秒 9 位，保证字符串序 = 时间序）；
+//! `update_memory` / `set_status` 在同一事务内先落旧行快照再改写。
+
+use std::path::Path;
+
+use anyhow::Context as _;
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::model::{
+    CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
+    TranscriptRecord,
+};
+
+/// 建表 DDL（spec §5.1 原文）。
+const DDL: &str = "
+CREATE TABLE IF NOT EXISTS memories (
+  id          TEXT PRIMARY KEY,
+  type        TEXT NOT NULL,
+  scope       TEXT NOT NULL,
+  title       TEXT,
+  body        TEXT NOT NULL,
+  confidence  REAL NOT NULL DEFAULT 0,
+  status      TEXT NOT NULL,
+  tags        TEXT NOT NULL DEFAULT '[]',
+  sources     TEXT NOT NULL DEFAULT '[]',
+  created_at  TEXT NOT NULL,
+  modified_at TEXT NOT NULL,
+  last_accessed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS memory_versions (
+  id INTEGER PRIMARY KEY,
+  memory_id TEXT NOT NULL REFERENCES memories(id),
+  version_no INTEGER NOT NULL,
+  snapshot TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  reason TEXT,
+  at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS transcripts (
+  id TEXT PRIMARY KEY,
+  machine TEXT, project TEXT, session_id TEXT,
+  agent TEXT,
+  content TEXT NOT NULL,
+  at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+  id TEXT PRIMARY KEY,
+  kind TEXT, actor TEXT,
+  payload TEXT,
+  at TEXT NOT NULL
+);
+";
+
+/// memories 表查询列（顺序与 [`row_to_memory`] 的索引对应）。
+const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
+                           created_at, modified_at, last_accessed_at";
+
+/// SQLite 底账。单连接 + Mutex 串行化访问。
+pub struct Store {
+    conn: std::sync::Mutex<rusqlite::Connection>,
+}
+
+impl Store {
+    /// 打开（或创建）底账库：启用 WAL 与外键，执行建表迁移，置 `user_version = 1`。
+    pub fn open(path: &Path) -> anyhow::Result<Store> {
+        let conn = Connection::open(path)
+            .with_context(|| format!("open sqlite store at {}", path.display()))?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .context("set journal_mode=WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .context("set foreign_keys=ON")?;
+        conn.execute_batch(DDL).context("run migrations")?;
+        conn.pragma_update(None, "user_version", 1)
+            .context("set user_version=1")?;
+        Ok(Store {
+            conn: std::sync::Mutex::new(conn),
+        })
+    }
+
+    /// 新增记忆（先校验），生成 ULID id 与 created_at/modified_at；last_accessed_at 置 NULL。
+    pub fn add_memory(&self, m: &NewMemory) -> anyhow::Result<Memory> {
+        m.validate()?;
+        let id = new_ulid();
+        let now = now_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO memories (id, type, scope, title, body, confidence, status, tags, \
+             sources, created_at, modified_at, last_accessed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL)",
+            params![
+                id,
+                m.type_.as_str(),
+                m.scope,
+                m.title,
+                m.body,
+                m.confidence,
+                m.status.as_str(),
+                serde_json::to_string(&m.tags)?,
+                serde_json::to_string(&m.sources)?,
+                now,
+                now
+            ],
+        )?;
+        drop(conn);
+        Ok(Memory {
+            id,
+            type_: m.type_.clone(),
+            scope: m.scope.clone(),
+            title: m.title.clone(),
+            body: m.body.clone(),
+            confidence: m.confidence,
+            status: m.status.clone(),
+            tags: m.tags.clone(),
+            sources: m.sources.clone(),
+            created_at: now.clone(),
+            modified_at: now,
+            last_accessed_at: None,
+        })
+    }
+
+    /// 按 id 读取记忆；命中时顺带刷新 last_accessed_at（返回值含刷新后的时间）。
+    pub fn get_memory(&self, id: &str) -> anyhow::Result<Option<Memory>> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE memories SET last_accessed_at = ?1 WHERE id = ?2",
+            params![now_rfc3339(), id],
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        conn.query_row(
+            &format!("SELECT {MEMORY_COLS} FROM memories WHERE id = ?1"),
+            params![id],
+            row_to_memory,
+        )
+        .map(Some)
+        .map_err(Into::into)
+    }
+
+    /// 整体更新：同一事务内先把旧行快照写入 memory_versions（version_no 递增），再改写全部内容字段。
+    pub fn update_memory(
+        &self,
+        id: &str,
+        m: &NewMemory,
+        actor: &str,
+        reason: &str,
+    ) -> anyhow::Result<Memory> {
+        m.validate()?;
+        let now = now_rfc3339();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        snapshot_old_version(&tx, id, actor, reason, &now)?;
+        tx.execute(
+            "UPDATE memories SET type = ?1, scope = ?2, title = ?3, body = ?4, confidence = ?5, \
+             status = ?6, tags = ?7, sources = ?8, modified_at = ?9 WHERE id = ?10",
+            params![
+                m.type_.as_str(),
+                m.scope,
+                m.title,
+                m.body,
+                m.confidence,
+                m.status.as_str(),
+                serde_json::to_string(&m.tags)?,
+                serde_json::to_string(&m.sources)?,
+                now,
+                id
+            ],
+        )?;
+        let updated =
+            fetch_memory(&tx, id)?.ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// 仅改状态：同样先落旧行快照，再改 status 与 modified_at。
+    pub fn set_status(
+        &self,
+        id: &str,
+        status: MemoryStatus,
+        actor: &str,
+        reason: &str,
+    ) -> anyhow::Result<Memory> {
+        let now = now_rfc3339();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        snapshot_old_version(&tx, id, actor, reason, &now)?;
+        tx.execute(
+            "UPDATE memories SET status = ?1, modified_at = ?2 WHERE id = ?3",
+            params![status.as_str(), now, id],
+        )?;
+        let updated =
+            fetch_memory(&tx, id)?.ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// 列表查询（裁定 R2）：`ORDER BY modified_at DESC, id ASC`，limit 用 SQL LIMIT；
+    /// 三个过滤参数为 None 时不参与过滤。
+    pub fn list_memories(
+        &self,
+        type_: Option<&MemoryType>,
+        status: Option<&MemoryStatus>,
+        scope: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_COLS} FROM memories
+             WHERE (?1 IS NULL OR type = ?1)
+               AND (?2 IS NULL OR status = ?2)
+               AND (?3 IS NULL OR scope = ?3)
+             ORDER BY modified_at DESC, id ASC LIMIT ?4"
+        ))?;
+        let rows = stmt.query_map(
+            params![
+                type_.map(|t| t.as_str()),
+                status.map(|s| s.as_str()),
+                scope,
+                limit
+            ],
+            row_to_memory,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 追加转录记录，生成 ULID id 与 at。
+    pub fn append_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
+        let id = new_ulid();
+        let at = now_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, t.machine, t.project, t.session_id, t.agent, t.content, at],
+        )?;
+        Ok(TranscriptRecord {
+            id,
+            at,
+            machine: t.machine.clone(),
+            project: t.project.clone(),
+            session_id: t.session_id.clone(),
+            agent: t.agent.clone(),
+            content: t.content.clone(),
+        })
+    }
+
+    /// 按 id 读取转录记录。
+    pub fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, machine, project, session_id, agent, content, at
+             FROM transcripts WHERE id = ?1",
+            params![id],
+            row_to_transcript,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// 追加事件（payload 序列化为 JSON 字符串），返回生成的 ULID id。
+    pub fn append_event(&self, e: &NewEvent) -> anyhow::Result<String> {
+        let id = new_ulid();
+        let at = now_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO events (id, kind, actor, payload, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, e.kind, e.actor, e.payload.to_string(), at],
+        )?;
+        Ok(id)
+    }
+
+    /// 最近事件，返回 (id, kind, actor, at)，按 at 降序（id 升序作确定性次序）。
+    pub fn list_recent_events(&self, limit: u32) -> anyhow::Result<Vec<(String, String, String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, actor, at FROM events ORDER BY at DESC, id ASC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 用 `VACUUM INTO` 导出独立快照；目标已存在时先删除，父目录缺失时先创建。
+    pub fn snapshot_to(&self, dst: &Path) -> anyhow::Result<()> {
+        if dst.exists() {
+            std::fs::remove_file(dst)
+                .with_context(|| format!("remove existing snapshot {}", dst.display()))?;
+        }
+        if let Some(parent) = dst.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("create snapshot dir {}", parent.display()))?;
+            }
+        }
+        let dst_s = dst.to_string_lossy().into_owned();
+        let conn = self.conn.lock().unwrap();
+        conn.execute("VACUUM INTO ?1", params![dst_s])
+            .context("VACUUM INTO snapshot")?;
+        Ok(())
+    }
+}
+
+/// 事务内读取指定记忆行；不存在返回 None。
+fn fetch_memory(conn: &Connection, id: &str) -> anyhow::Result<Option<Memory>> {
+    conn.query_row(
+        &format!("SELECT {MEMORY_COLS} FROM memories WHERE id = ?1"),
+        params![id],
+        row_to_memory,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// 事务内把记忆旧行整体 JSON 快照写入 memory_versions（version_no = 既有最大 + 1）。
+fn snapshot_old_version(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    actor: &str,
+    reason: &str,
+    now: &str,
+) -> anyhow::Result<()> {
+    let old = fetch_memory(tx, id)?
+        .ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
+    let version_no: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(version_no), 0) + 1 FROM memory_versions WHERE memory_id = ?1",
+        params![id],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO memory_versions (memory_id, version_no, snapshot, actor, reason, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![id, version_no, memory_snapshot_json(&old)?, actor, reason, now],
+    )?;
+    Ok(())
+}
+
+/// 旧行整体 JSON 快照（Memory 无 serde derive，手工构造）。
+fn memory_snapshot_json(m: &Memory) -> anyhow::Result<String> {
+    Ok(serde_json::json!({
+        "id": m.id,
+        "type": m.type_.as_str(),
+        "scope": m.scope,
+        "title": m.title,
+        "body": m.body,
+        "confidence": m.confidence,
+        "status": m.status.as_str(),
+        "tags": m.tags,
+        "sources": m.sources,
+        "created_at": m.created_at,
+        "modified_at": m.modified_at,
+        "last_accessed_at": m.last_accessed_at,
+    })
+    .to_string())
+}
+
+/// 行 → Memory（tags/sources 列为 JSON 字符串；type/status 坏值映射为 CoreError::Invalid）。
+fn row_to_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
+    let type_s: String = r.get(1)?;
+    let status_s: String = r.get(6)?;
+    let tags_s: String = r.get(7)?;
+    let sources_s: String = r.get(8)?;
+    Ok(Memory {
+        id: r.get(0)?,
+        type_: MemoryType::from_str(&type_s).map_err(|e| from_sql_conv(1, e))?,
+        scope: r.get(2)?,
+        title: r.get(3)?,
+        body: r.get(4)?,
+        confidence: r.get(5)?,
+        status: MemoryStatus::from_str(&status_s).map_err(|e| from_sql_conv(6, e))?,
+        tags: serde_json::from_str(&tags_s)
+            .map_err(|e| from_sql_conv(7, CoreError::Invalid(format!("bad tags json: {e}"))))?,
+        sources: serde_json::from_str(&sources_s).map_err(|e| {
+            from_sql_conv(8, CoreError::Invalid(format!("bad sources json: {e}")))
+        })?,
+        created_at: r.get(9)?,
+        modified_at: r.get(10)?,
+        last_accessed_at: r.get(11)?,
+    })
+}
+
+/// 行 → TranscriptRecord。
+fn row_to_transcript(r: &rusqlite::Row<'_>) -> rusqlite::Result<TranscriptRecord> {
+    Ok(TranscriptRecord {
+        id: r.get(0)?,
+        machine: r.get(1)?,
+        project: r.get(2)?,
+        session_id: r.get(3)?,
+        agent: r.get(4)?,
+        content: r.get(5)?,
+        at: r.get(6)?,
+    })
+}
+
+/// 把 CoreError 包成 rusqlite 行转换失败错误。
+fn from_sql_conv(idx: usize, e: CoreError) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e))
+}
+
+/// 小写 ULID。
+fn new_ulid() -> String {
+    ulid::Ulid::new().to_string().to_lowercase()
+}
+
+/// RFC3339 UTC 时间戳（固定 9 位纳秒：字符串定长，字典序即时间序）。
+fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::*;
+
+    fn nm(body: &str) -> NewMemory {
+        NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some("t".into()),
+            body: body.into(),
+            confidence: 0.6,
+            status: MemoryStatus::Pending,
+            tags: vec!["proj".into()],
+            sources: vec![],
+        }
+    }
+
+    #[test]
+    fn roundtrip_memory() {
+        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let m = s.add_memory(&nm("会话中敲定 X 方案")).unwrap();
+        assert_eq!(m.id.len(), 26); // ULID
+        let got = s.get_memory(&m.id).unwrap().unwrap();
+        assert_eq!(got.body, "会话中敲定 X 方案");
+        assert!(got.last_accessed_at.is_some());
+    }
+
+    #[test]
+    fn update_writes_version_snapshot() {
+        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let m = s.add_memory(&nm("v1")).unwrap();
+        let mut upd = nm("v2");
+        upd.body = "v2".into();
+        let m2 = s.update_memory(&m.id, &upd, "human:hjx", "修正措辞").unwrap();
+        assert_eq!(m2.body, "v2");
+        let n: i64 = {
+            let c = s.conn.lock().unwrap();
+            c.query_row(
+                "SELECT count(*) FROM memory_versions WHERE memory_id=?1",
+                [&m.id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn transcript_append_and_get() {
+        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let t = s
+            .append_transcript(&NewTranscript {
+                machine: "mac1".into(),
+                project: "p".into(),
+                session_id: "s1".into(),
+                agent: "claude-code".into(),
+                content: "[{\"role\":\"user\"}]".into(),
+            })
+            .unwrap();
+        assert_eq!(t.id.len(), 26);
+        let got = s.get_transcript(&t.id).unwrap().unwrap();
+        assert_eq!(got.content, "[{\"role\":\"user\"}]");
+    }
+
+    #[test]
+    fn list_memories_orders_by_modified_desc() {
+        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let a = s.add_memory(&nm("first")).unwrap();
+        let b = s.add_memory(&nm("second")).unwrap();
+        let list = s.list_memories(None, None, Some("personal:hjx"), 10).unwrap();
+        assert_eq!(list[0].id, b.id); // 新的在前
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().any(|m| m.id == a.id)); // a 也在列表中
+    }
+
+    #[test]
+    fn snapshot_restores() {
+        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        s.add_memory(&nm("one")).unwrap();
+        s.add_memory(&nm("two")).unwrap();
+        let snap = tempfile::NamedTempFile::new().unwrap();
+        s.snapshot_to(snap.path()).unwrap();
+        let s2 = Store::open(snap.path()).unwrap();
+        assert_eq!(s2.list_memories(None, None, None, 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn events_append_and_list() {
+        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let id = s
+            .append_event(&NewEvent {
+                kind: "hook".into(),
+                actor: "claude-code".into(),
+                payload: serde_json::json!({"x": 1}),
+            })
+            .unwrap();
+        assert_eq!(id.len(), 26);
+        let evs = s.list_recent_events(5).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].1, "hook");
+    }
+
+    // 以下测试覆盖 Step 3 明确要求、但六个基础测试未触达的行为。
+
+    #[test]
+    fn open_sets_pragmas_and_user_version() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let s = Store::open(f.path()).unwrap();
+        let c = s.conn.lock().unwrap();
+        let user_version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let journal: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        let foreign_keys: i64 = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+        assert_eq!(user_version, 1);
+        assert_eq!(journal, "wal");
+        assert_eq!(foreign_keys, 1);
+    }
+
+    #[test]
+    fn set_status_snapshots_and_updates() {
+        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let m = s.add_memory(&nm("v1")).unwrap();
+        let m2 = s.set_status(&m.id, MemoryStatus::Active, "human:hjx", "确认无误").unwrap();
+        assert_eq!(m2.status, MemoryStatus::Active);
+        assert_eq!(m2.body, "v1"); // 只改状态，内容不动
+        assert_eq!(m2.created_at, m.created_at); // created_at 不变
+        assert!(m2.modified_at >= m.modified_at); // modified_at 刷新
+        let (n, snap): (i64, String) = {
+            let c = s.conn.lock().unwrap();
+            c.query_row(
+                "SELECT count(*), (SELECT snapshot FROM memory_versions WHERE memory_id = ?1 LIMIT 1) \
+                 FROM memory_versions WHERE memory_id = ?1",
+                [&m.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(n, 1);
+        assert!(snap.contains("\"body\":\"v1\"")); // 快照是旧行整体 JSON
+    }
+
+    #[test]
+    fn missing_entities_return_none_or_err() {
+        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        assert!(s.get_memory("nope").unwrap().is_none());
+        assert!(s.get_transcript("nope").unwrap().is_none());
+        assert!(s.update_memory("nope", &nm("v1"), "human:hjx", "r").is_err());
+        assert!(s.set_status("nope", MemoryStatus::Active, "human:hjx", "r").is_err());
+    }
+
+    #[test]
+    fn list_memories_filters_and_limits() {
+        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        s.add_memory(&NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "team:eng".into(),
+            title: None,
+            body: "语义记忆正文至少十个字符".into(),
+            confidence: 0.9,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .unwrap();
+        s.add_memory(&nm("episodic one")).unwrap();
+        s.add_memory(&nm("episodic two")).unwrap();
+
+        let sem = s
+            .list_memories(Some(&MemoryType::Semantic), Some(&MemoryStatus::Active), Some("team:eng"), 10)
+            .unwrap();
+        assert_eq!(sem.len(), 1);
+        assert_eq!(sem[0].type_, MemoryType::Semantic);
+
+        let pending = s.list_memories(None, Some(&MemoryStatus::Pending), None, 10).unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(pending.iter().all(|m| m.scope == "personal:hjx"));
+
+        let limited = s.list_memories(None, None, None, 1).unwrap(); // SQL LIMIT 生效
+        assert_eq!(limited.len(), 1);
+    }
+}

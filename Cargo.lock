@@ -1327,11 +1327,13 @@ name = "lingtai-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "jieba-rs",
  "rusqlite",
  "serde",
  "serde_json",
  "tantivy",
+ "tempfile",
  "thiserror",
  "tracing",
  "ulid",
