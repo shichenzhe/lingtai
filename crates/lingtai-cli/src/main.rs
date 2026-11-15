@@ -84,6 +84,9 @@ fn main() -> anyhow::Result<()> {
             let server_url = config::settings::resolve_client(cli.config.as_deref())?.server_url;
             cli::commands::doctor::execute(&server_url)?
         }
+        Command::Embed { batch } => {
+            cli::commands::embed::execute(batch, cli.config.as_deref())?
+        }
     }
     Ok(())
 }

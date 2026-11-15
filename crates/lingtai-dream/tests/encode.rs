@@ -316,3 +316,53 @@ async fn long_content_truncated_to_24k_chars_in_request() {
     );
     assert!(user.chars().all(|c| c == '字'));
 }
+
+// ---- M2-9：encode_pass 每条 add 后 spawn 嵌入（批处理不串行等嵌入） ----
+
+use lingtai_core::llm::EmbedCfg;
+use lingtai_core::vector::Embedder;
+
+#[tokio::test]
+async fn encode_spawns_embedding_for_created_memories() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    upsert(&lt, "s-1", r#"[{"role":"user","content":"定下来部署用 systemd"}]"#);
+
+    let (_cs, chat) = chat_returning(
+        r#"[{"title":"部署方式","body":"服务用 systemd 托管，开机自启。","tags":["运维"],"type":"episodic"}]"#,
+    )
+    .await;
+
+    // 假 embeddings：任意单条输入 → 单条二维向量（spawn 的嵌入任务逐条调用）
+    let eserver = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"index": 0, "embedding": [0.1, 0.2]}]
+        })))
+        .mount(&eserver)
+        .await;
+    lt.set_embedder(Some(Embedder::new(&EmbedCfg {
+        base_url: eserver.uri(),
+        model: "test-embed-model".into(),
+        api_key: None,
+    }).unwrap()));
+
+    let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20)
+        .await
+        .unwrap();
+    assert_eq!(rep.memories_created, 1);
+
+    // spawn 是 fire-and-forget：轮询等待向量落库（deadline 5s，避免 flaky）
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if lt.store.get_all_vectors().unwrap().len() == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "spawn 的嵌入任务未在期限内落库"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

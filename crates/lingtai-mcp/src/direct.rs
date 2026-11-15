@@ -1,7 +1,10 @@
 //! `DirectBackend`：serve 端直连 lingtai-core 的 [`MemoryBackend`] 实现。
 //!
-//! core 的全部调用（sqlite 底账 + tantivy 索引）都是同步阻塞的，
-//! 一律经 `tokio::task::spawn_blocking` 包裹，避免阻塞 async 运行时。
+//! core 的同步调用（sqlite 底账 + tantivy 索引）一律经
+//! `tokio::task::spawn_blocking` 包裹，避免阻塞 async 运行时；
+//! `search` 走 `Lingtai::hybrid_search`（M2-9：向量召回 + RRF + 条件
+//! rerank；未配置 embedder 时门面内部等价 BM25，wire 不变）、
+//! `add` 成功后内联 await 嵌入（M2-9 R-M2-7：嵌入失败仅 warn，绝不阻断）。
 
 use std::sync::Arc;
 
@@ -59,9 +62,9 @@ impl MemoryBackend for DirectBackend {
             status: None,
             scope,
         };
-        let query = query.to_string();
-        let lt = Arc::clone(&self.lt);
-        let hits = tokio::task::spawn_blocking(move || lt.search(&query, &filter, 20)).await??;
+        // M2-9：mem_search 切 hybrid（向量召回 + RRF + 条件 rerank；未配置
+        // embedder 时等价 BM25）。门面内部的同步短调用按 brief 约定内联。
+        let hits = self.lt.hybrid_search(query, &filter, 20).await?;
         // 命中后逐 id 经 get 回填 Dto（顺带刷新 last_accessed_at）
         let mut out = Vec::with_capacity(hits.len());
         for hit in hits {
@@ -92,6 +95,13 @@ impl MemoryBackend for DirectBackend {
         };
         let lt = Arc::clone(&self.lt);
         let m = tokio::task::spawn_blocking(move || lt.add(new)).await??;
+        // R-M2-7 落点：add 成功后内联 await 嵌入（REST save 与 MCP mem_add
+        // 同经此处，单点覆盖）；失败仅 warn——save 永不因嵌入失败而失败
+        // （缺向量行由 `lingtai embed` backfill 补齐）。
+        if let Err(e) = self.lt.embed_memory(&m.id).await {
+            tracing::warn!(memory_id = %m.id, error = %e,
+                "embed after add failed; vector row missing until next backfill");
+        }
         Ok(to_dto(&m))
     }
 

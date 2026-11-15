@@ -13,6 +13,8 @@
 //!
 //! 幂等判重（裁定 R-M2-3）：入库前查 sources 含 `lt:t:<machine>:<date>:<id>`
 //! 的既有条目（[`Store::memories_by_source`]），命中 → `skipped_dup`。
+//! 每条新建记忆后台 `tokio::spawn` 嵌入（M2-9 R-M2-7：不串行等嵌入；
+//! 失败仅 warn，缺行由 `lingtai embed` backfill 补齐）。
 
 use std::sync::Arc;
 
@@ -68,6 +70,9 @@ pub async fn encode_pass(
 ) -> anyhow::Result<EncodeReport> {
     let mut report = EncodeReport::default();
     let limit = u32::try_from(batch.max(1)).unwrap_or(u32::MAX);
+    // 异步嵌入任务的 spawn 句柄（M2-9 R-M2-7：每条 add 后 spawn 嵌入，
+    // 批处理不串行等嵌入；在阻塞池线程里用显式 Handle spawn）
+    let rt = tokio::runtime::Handle::current();
 
     // 水位读取 + 批扫描（同步 core 调用 → 阻塞池）
     let (_watermark, transcripts) = {
@@ -130,9 +135,21 @@ pub async fn encode_pass(
                 if created > 0 {
                     let lt = Arc::clone(&lt);
                     let t_id = t.id.clone();
+                    let rt = rt.clone();
                     on_blocking_pool(move || {
                         for m in items {
                             let mem = lt.add(m)?;
+                            // R-M2-7：spawn 后台嵌入（fire-and-forget）——
+                            // embedder 未配置时空转；失败仅 warn，缺行由
+                            // `lingtai embed` backfill 补齐
+                            let lt_e = Arc::clone(&lt);
+                            let mid = mem.id.clone();
+                            rt.spawn(async move {
+                                if let Err(e) = lt_e.embed_memory(&mid).await {
+                                    tracing::warn!(memory_id = %mid, error = %e,
+                                        "dream encode: spawned embed failed; backfill will cover");
+                                }
+                            });
                             tracing::debug!(memory_id = %mem.id, transcript_id = %t_id,
                                 "dream encode: episodic memory created");
                         }

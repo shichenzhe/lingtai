@@ -14,7 +14,7 @@ pub struct Cli {
     #[arg(short, long, global = true, value_enum, default_value = "warn")]
     pub log_level: LogLevel,
 
-    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml；save/search/get/index/gen/local/doctor/config 生效）
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml；save/search/get/index/gen/embed/local/doctor/config 生效）
     ///
     /// 注意：serve/local 子命令另带同名 --config 且语义不同——serve 的是服务端 TOML
     /// （[server]/[storage]/[backup]），local 的是网关客户端配置文件；跟在子命令后的
@@ -116,6 +116,12 @@ pub enum Command {
     },
     /// 检测服务端连通性（REST /api/index + MCP /mcp initialize），任一失败退出码 1
     Doctor,
+    /// 向量嵌入回填（REST 调 POST /api/admin/embed-backfill；服务端持有 embedder）
+    Embed {
+        /// 每批嵌入的记忆条数
+        #[arg(long, default_value_t = 32)]
+        batch: usize,
+    },
 }
 
 /// config 子命令（key 不带 section 前缀，固定写 [client] section）
@@ -252,8 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn save_flags_parse() {
-        let cli = Cli::try_parse_from([
+    fn save_flags_parse() {        let cli = Cli::try_parse_from([
             "lingtai",
             "save",
             "正文",
@@ -283,5 +288,23 @@ mod tests {
             }
             other => panic!("应解析为 Save，实际 {other:?}"),
         }
+    }
+
+    #[test]
+    fn embed_flags_parse() {
+        // 缺省 batch=32
+        let cli = Cli::try_parse_from(["lingtai", "embed"]).unwrap();
+        match cli.command {
+            Command::Embed { batch } => assert_eq!(batch, 32),
+            other => panic!("应解析为 Embed，实际 {other:?}"),
+        }
+        // 显式 --batch
+        let cli = Cli::try_parse_from(["lingtai", "embed", "--batch", "8"]).unwrap();
+        match cli.command {
+            Command::Embed { batch } => assert_eq!(batch, 8),
+            other => panic!("应解析为 Embed，实际 {other:?}"),
+        }
+        // 缺 batch 值 → 解析失败
+        assert!(Cli::try_parse_from(["lingtai", "embed", "--batch"]).is_err());
     }
 }

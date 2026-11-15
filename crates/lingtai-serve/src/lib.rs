@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use lingtai_core::Lingtai;
-use lingtai_core::llm::{ChatCfg, EmbedCfg};
+use lingtai_core::llm::{ChatCfg, EmbedCfg, RerankerCfg};
+use lingtai_core::vector::{Embedder, Reranker};
 use lingtai_mcp::{DirectBackend, MemServer};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
@@ -36,6 +37,8 @@ pub struct ServeConfig {
 pub struct LlmCfg {
     pub chat: Option<ChatCfg>,
     pub embedding: Option<EmbedCfg>,
+    /// 精排（M2-9，TEI `/rerank` 形状）；仅配置该段时启用。
+    pub reranker: Option<RerankerCfg>,
 }
 
 /// dream 离线固化配置（`[dream]`，M2-4 起可选）。编码级接
@@ -151,7 +154,7 @@ pub fn build_router(state: AppState) -> axum::Router {
 }
 
 /// 启动时打印 LLM 能力就绪/缺失（M2）：`info!` 就绪、`warn!` 关闭原因。
-/// 降级铁则：配置缺失=能力关闭，不报错；dream（T4）/向量召回（T5）据此跳过。
+/// 降级铁则：配置缺失=能力关闭，不报错；dream（T4）/向量召回（T9）据此跳过。
 pub fn log_llm_capabilities(cfg: &ServeConfig) {
     match &cfg.llm.chat {
         Some(c) => {
@@ -164,6 +167,12 @@ pub fn log_llm_capabilities(cfg: &ServeConfig) {
             tracing::info!(model = %c.model, base_url = %c.base_url, "llm.embedding ready");
         }
         None => tracing::warn!("向量召回关闭：未配置 llm.embedding"),
+    }
+    match &cfg.llm.reranker {
+        Some(c) => {
+            tracing::info!(base_url = %c.base_url, "llm.reranker ready (TEI /rerank)");
+        }
+        None => tracing::warn!("精排关闭：未配置 llm.reranker（可选能力，不影响检索）"),
     }
 }
 
@@ -183,6 +192,22 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
         Lingtai::open(&data_dir)
             .with_context(|| format!("open lingtai data dir {}", data_dir.display()))?,
     );
+    // 向量召回 / 精排（M2-9）：按配置注入门面。降级铁则：段缺失=能力关闭；
+    // 配置非法（如坏 URL）按能力关闭处理（单次 warn，不阻断启动）。
+    match &cfg.llm.embedding {
+        Some(c) => match Embedder::new(c) {
+            Ok(e) => lt.set_embedder(Some(e)),
+            Err(e) => tracing::warn!(error = %e, "向量召回关闭：llm.embedding 配置无效"),
+        },
+        None => {}
+    }
+    match &cfg.llm.reranker {
+        Some(c) => match Reranker::new(&c.base_url, c.api_key.clone()) {
+            Ok(r) => lt.set_reranker(Some(r)),
+            Err(e) => tracing::warn!(error = %e, "精排关闭：llm.reranker 配置无效"),
+        },
+        None => {}
+    }
     let default_scope = "personal:default".to_string();
     let backend = Arc::new(DirectBackend {
         lt: Arc::clone(&lt),

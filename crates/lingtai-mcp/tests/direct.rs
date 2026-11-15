@@ -133,3 +133,130 @@ fn count(data_dir: &Path, table: &str) -> i64 {
     conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
         .unwrap()
 }
+
+// ---- M2-9：mem_save 后嵌入 + mem_search 切 hybrid（与 REST 同一行为） ----
+
+use lingtai_core::llm::EmbedCfg;
+use lingtai_core::model::{MemoryStatus as St, MemoryType as Ty, NewMemory};
+use lingtai_core::vector::Embedder;
+use lingtai_core::index::MemFilter;
+use wiremock::matchers::{body_json, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn embedder_for(base: &str) -> Embedder {
+    Embedder::new(&EmbedCfg {
+        base_url: base.to_string(),
+        model: "test-embed-model".to_string(),
+        api_key: None,
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn direct_add_embeds_after_add() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .and(body_json(serde_json::json!({
+            "model": "test-embed-model",
+            "input": ["新增正文：统一使用 pnpm 管理依赖"],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"index": 0, "embedding": [0.3, 0.4]}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    lt.set_embedder(Some(embedder_for(&server.uri())));
+
+    let b = DirectBackend {
+        lt,
+        default_scope: "personal:hjx".into(),
+    };
+    let dto = b
+        .add(AddMemoryRequest {
+            type_: "episodic".into(),
+            body: "新增正文：统一使用 pnpm 管理依赖".into(),
+            title: None,
+            scope: Some("personal:hjx".into()),
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(dto.status, "pending");
+    let vecs = b.lt.store.get_all_vectors().unwrap();
+    assert_eq!(vecs.len(), 1, "mem_save 后应内联完成嵌入");
+    assert_eq!(vecs[0].0, dto.id);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn direct_search_uses_hybrid_vector_recall() {
+    // 语义近邻场景（与 core/REST 同款）：查询与 A 零 BM25 重叠，
+    // mem_search 切 hybrid 后应经向量路召回 A
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let a = lt
+        .add(NewMemory {
+            type_: Ty::Semantic,
+            scope: "personal:hjx".into(),
+            title: None,
+            body: "数据库连接池要用 pgbouncer".into(),
+            confidence: 0.9,
+            status: St::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .unwrap();
+    lt.add(NewMemory {
+        type_: Ty::Semantic,
+        scope: "personal:hjx".into(),
+        title: None,
+        body: "前端构建用 vite 构建".into(),
+        confidence: 0.9,
+        status: St::Active,
+        tags: vec![],
+        sources: vec![],
+    })
+    .unwrap();
+    lt.store.upsert_vector(&a.id, 2, &[0.99, 0.1]).unwrap();
+    // B 向量与查询嵌入近正交
+    {
+        let mems = lt.store.list_memories(None, None, None, 10).unwrap();
+        let b = mems.iter().find(|m| m.id != a.id).unwrap();
+        lt.store.upsert_vector(&b.id, 2, &[0.1, 0.99]).unwrap();
+    }
+
+    // 前置：同步 search（纯 BM25）确实不命中 A
+    assert!(lt
+        .search("连接经常耗尽", &MemFilter::default(), 10)
+        .unwrap()
+        .is_empty());
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .and(body_json(serde_json::json!({
+            "model": "test-embed-model",
+            "input": ["连接经常耗尽"],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"index": 0, "embedding": [0.95, 0.15]}]
+        })))
+        .mount(&server)
+        .await;
+    lt.set_embedder(Some(embedder_for(&server.uri())));
+
+    let b = DirectBackend {
+        lt,
+        default_scope: "personal:hjx".into(),
+    };
+    let found = b.search("连接经常耗尽", None, None).await.unwrap();
+    assert!(
+        found.iter().any(|x| x.id == a.id),
+        "mem_search 走 hybrid：与 REST 一致经向量路召回 A"
+    );
+}

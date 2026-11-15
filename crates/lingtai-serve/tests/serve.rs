@@ -10,11 +10,15 @@ use axum::extract::Request;
 use axum::http::{StatusCode, header};
 use lingtai_core::Lingtai;
 use lingtai_core::index::MemFilter;
+use lingtai_core::llm::EmbedCfg;
 use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+use lingtai_core::vector::Embedder;
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_serve::backup::backup_loop;
 use lingtai_serve::{AppState, ServeConfig, build_router};
 use tower::ServiceExt;
+use wiremock::matchers::{body_json, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn test_state(dir: &Path) -> AppState {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
@@ -490,6 +494,19 @@ model = "bge-m3"
     )
     .unwrap();
     assert!(cfg.llm.chat.is_some());
+    assert_eq!(cfg.llm.embedding, None);
+
+    // M2-9：[llm.reranker] 独立可选（条件精排语义）；缺省 None，api_key 可省
+    let cfg: ServeConfig = toml::from_str("").unwrap();
+    assert_eq!(cfg.llm.reranker, None);
+    let cfg: ServeConfig = toml::from_str(
+        "[llm.reranker]\nbase_url = \"http://127.0.0.1:8080\"\n",
+    )
+    .unwrap();
+    let rr = cfg.llm.reranker.expect("llm.reranker");
+    assert_eq!(rr.base_url, "http://127.0.0.1:8080");
+    assert_eq!(rr.api_key, None);
+    // 只有 reranker、无 embedding：互不影响（向量召回关、精排开都是合法态）
     assert_eq!(cfg.llm.embedding, None);
 }
 
@@ -1402,4 +1419,249 @@ async fn ui_post_errors_rendered_on_detail_or_404() {
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert!(page_string(resp).await.contains("<p class=\"error\">"));
+}
+
+// ---- M2-9：save 后内联嵌入（R-M2-7）、search 切 hybrid、backfill 端点 ----
+
+fn embedder_for(base: &str) -> Embedder {
+    Embedder::new(&EmbedCfg {
+        base_url: base.to_string(),
+        model: "test-embed-model".to_string(),
+        api_key: None,
+    })
+    .unwrap()
+}
+
+/// 建 state 并挂 embedder（返回 lt 供断言）。
+fn state_with_embedder(
+    dir: &Path,
+    embedder: Option<Embedder>,
+) -> (Arc<Lingtai>, axum::Router) {
+    let lt = Arc::new(Lingtai::open(dir).unwrap());
+    lt.set_embedder(embedder);
+    let backend = Arc::new(DirectBackend {
+        lt: lt.clone(),
+        default_scope: "personal:hjx".into(),
+    });
+    let app = build_router(AppState {
+        lt: lt.clone(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:hjx".into(),
+        },
+    });
+    (lt, app)
+}
+
+#[tokio::test]
+async fn rest_save_embeds_inline_and_survives_embed_failure() {
+    // 成功路：wiremock 假 embeddings 精确匹配保存文本 → 201 响应后向量行已存在
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .and(body_json(serde_json::json!({
+            "model": "test-embed-model",
+            "input": ["连接池正文：使用 pgbouncer 托管"],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"index": 0, "embedding": [0.5, 0.5]}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (lt, app) = state_with_embedder(dir.path(), Some(embedder_for(&server.uri())));
+    let resp = post_json(
+        &app,
+        "/api/memories",
+        r#"{"type":"episodic","body":"连接池正文：使用 pgbouncer 托管"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let vecs = lt.store.get_all_vectors().unwrap();
+    assert_eq!(vecs.len(), 1, "save 响应后向量行应已落库（内联 await）");
+    assert_eq!(vecs[0].1, 2);
+    server.verify().await;
+
+    // 失败路：embeddings 500 → save 仍成功 + 无向量行（永不因嵌入失败而失败）
+    let dir2 = tempfile::tempdir().unwrap();
+    let server500 = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("embed boom"))
+        .mount(&server500)
+        .await;
+    let (lt2, app2) = state_with_embedder(dir2.path(), Some(embedder_for(&server500.uri())));
+    let resp = post_json(
+        &app2,
+        "/api/memories",
+        r#"{"type":"episodic","body":"另一条正文内容"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED, "嵌入失败不得阻断 save");
+    assert!(lt2.store.get_all_vectors().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn patch_body_change_reembeds_vector() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    // add：旧正文嵌入
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .and(body_json(serde_json::json!({
+            "model": "test-embed-model",
+            "input": ["第一版正文：使用 pgbouncer"],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"index": 0, "embedding": [0.1, 0.2]}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // PATCH：新正文重新嵌入（覆盖同一向量行）
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .and(body_json(serde_json::json!({
+            "model": "test-embed-model",
+            "input": ["第二版正文：改用 pgcat"],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"index": 0, "embedding": [0.9, 0.1]}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (lt, app) = state_with_embedder(dir.path(), Some(embedder_for(&server.uri())));
+    let resp = post_json(
+        &app,
+        "/api/memories",
+        r#"{"type":"episodic","body":"第一版正文：使用 pgbouncer"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let id = json_body(resp).await["id"].as_str().unwrap().to_string();
+
+    let resp = req_json(
+        &app,
+        "PATCH",
+        &format!("/api/memories/{id}"),
+        r#"{"body":"第二版正文：改用 pgcat"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let vecs = lt.store.get_all_vectors().unwrap();
+    assert_eq!(vecs.len(), 1, "重嵌覆盖同一行，不得新增");
+    assert_eq!(vecs[0].2, vec![0.9, 0.1], "向量应为新正文的嵌入");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn rest_search_uses_hybrid_vector_recall() {
+    // 与 core 同款语义近邻场景，经 REST /api/search 验证 hybrid 接线：
+    // 查询与 A 零 BM25 词重叠，仅向量路可召回
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .and(body_json(serde_json::json!({
+            "model": "test-embed-model",
+            "input": ["连接经常耗尽"],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"index": 0, "embedding": [0.95, 0.15]}]
+        })))
+        .mount(&server)
+        .await;
+    let (lt, app) = state_with_embedder(dir.path(), Some(embedder_for(&server.uri())));
+
+    let a = lt
+        .add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: None,
+            body: "数据库连接池要用 pgbouncer".into(),
+            confidence: 0.9,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .unwrap();
+    let b = lt
+        .add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: None,
+            body: "前端构建用 vite 构建".into(),
+            confidence: 0.9,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .unwrap();
+    lt.store.upsert_vector(&a.id, 2, &[0.99, 0.1]).unwrap();
+    lt.store.upsert_vector(&b.id, 2, &[0.1, 0.99]).unwrap();
+
+    // q=连接经常耗尽（URL 编码）
+    let resp = get(&app, "/api/search?q=%E8%BF%9E%E6%8E%A5%E7%BB%8F%E5%B8%B8%E8%80%97%E5%B0%BD").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    let ids: Vec<&str> = v["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["id"].as_str().unwrap())
+        .collect();
+    assert!(
+        ids.contains(&a.id.as_str()),
+        "REST search 走 hybrid：A 应经向量路命中：{ids:?}"
+    );
+    // wire 形状不变：hits 为 Dto 数组（含 body/type）
+    assert!(v["hits"][0]["body"].is_string());
+    assert!(v["hits"][0]["type"].is_string());
+}
+
+#[tokio::test]
+async fn embed_backfill_endpoint_reports_and_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"index": 0, "embedding": [0.1, 0.2]}]
+        })))
+        .mount(&server)
+        .await;
+    let (lt, app) = state_with_embedder(dir.path(), Some(embedder_for(&server.uri())));
+    for i in 0..3 {
+        lt.add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some(format!("回填端点标题{i}")),
+            body: format!("回填端点正文编号 {i}，各不相同"),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .unwrap();
+    }
+
+    // 缺省 batch=32 → 200 {"embedded":3,"errors":0}
+    let resp = post_json(&app, "/api/admin/embed-backfill", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["embedded"], 3);
+    assert_eq!(v["errors"], 0);
+    assert_eq!(lt.store.get_all_vectors().unwrap().len(), 3);
+
+    // 幂等：再跑 → embedded=0；?batch=2 参数可用；坏 batch → 4xx
+    let resp = post_json(&app, "/api/admin/embed-backfill?batch=2", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["embedded"], 0);
+    let resp = post_json(&app, "/api/admin/embed-backfill?batch=abc", "").await;
+    assert!(resp.status().is_client_error());
 }

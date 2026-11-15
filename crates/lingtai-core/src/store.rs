@@ -1,5 +1,6 @@
 //! SQLite 底账 DAO：memories / memory_versions / transcripts / events 四张表
-//! + dream_state 水位键值表（v3，M2-4 dream 离线固化用）。
+//! + dream_state 水位键值表（v3，M2-4 dream 离线固化用）
+//! + memory_vectors 向量缓存表（v4，M2-9 向量召回用）。
 //!
 //! 约定：`open` 即迁移（WAL + foreign_keys + `PRAGMA user_version` 逐版本推进，
 //! 当前 = [`SCHEMA_VERSION`]）；ID 为小写 ULID；时间戳为 RFC3339 UTC 字符串
@@ -61,7 +62,7 @@ const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tag
                            created_at, modified_at, last_accessed_at";
 
 /// 当前 schema 版本（`PRAGMA user_version`）。
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// v2 迁移（清偿 M1 裁定债 FR-2）：transcripts 按 (machine, session_id) 去重
 /// （重复组保留 id 最大 = 最新一行）并建唯一索引，之后由
@@ -85,6 +86,17 @@ CREATE TABLE IF NOT EXISTS dream_state (
 );
 ";
 
+/// v4 迁移（M2-9）：向量缓存表（memory_id → dim + f32 小端 BLOB）。
+/// 向量与全文索引同为可重建缓存：删表重开后由 backfill 补齐。
+/// `IF NOT EXISTS` 幂等。
+const MIGRATE_V4: &str = "
+CREATE TABLE IF NOT EXISTS memory_vectors (
+  memory_id TEXT PRIMARY KEY REFERENCES memories(id),
+  dim INTEGER NOT NULL,
+  vec  BLOB NOT NULL
+);
+";
+
 /// SQLite 底账。单连接 + Mutex 串行化访问。
 pub struct Store {
     conn: std::sync::Mutex<rusqlite::Connection>,
@@ -93,7 +105,8 @@ pub struct Store {
 impl Store {
     /// 打开（或创建）底账库：启用 WAL 与外键，建表（IF NOT EXISTS）后按
     /// `user_version` 逐版本迁移（v2：transcripts 会话级去重 + 唯一索引；
-    /// v3：dream_state 键值水位表），最后把版本推进到 [`SCHEMA_VERSION`]。
+    /// v3：dream_state 键值水位表；v4：memory_vectors 向量缓存表），
+    /// 最后把版本推进到 [`SCHEMA_VERSION`]。
     pub fn open(path: &Path) -> anyhow::Result<Store> {
         let conn = Connection::open(path)
             .with_context(|| format!("open sqlite store at {}", path.display()))?;
@@ -112,6 +125,10 @@ impl Store {
         if version < 3 {
             conn.execute_batch(MIGRATE_V3)
                 .context("migrate to v3 (dream_state kv)")?;
+        }
+        if version < 4 {
+            conn.execute_batch(MIGRATE_V4)
+                .context("migrate to v4 (memory_vectors)")?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
             .context("set user_version")?;
@@ -454,6 +471,66 @@ impl Store {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    // ---- M2-9：向量缓存 DAO（memory_vectors，v4） ----
+
+    /// 向量行 UPSERT（`INSERT OR REPLACE`：同 memory_id 整行覆盖）。
+    /// BLOB = f32 小端字节序列；dim 与 vec 长度不符直接拒绝（防写坏行）。
+    pub fn upsert_vector(&self, memory_id: &str, dim: usize, vec: &[f32]) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            dim == vec.len(),
+            "vector dim {dim} != vec len {} for memory {memory_id}",
+            vec.len()
+        );
+        let mut blob = Vec::with_capacity(dim * 4);
+        for f in vec {
+            blob.extend_from_slice(&f.to_le_bytes());
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO memory_vectors (memory_id, dim, vec) VALUES (?1, ?2, ?3)",
+            params![memory_id, dim, blob],
+        )?;
+        Ok(())
+    }
+
+    /// 全部向量行 `(memory_id, dim, vec)`，按 memory_id 升序（确定性）。
+    /// BLOB 长度与 dim 不符的坏行跳过（向量是可重建缓存，不阻断检索）。
+    pub fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT memory_id, dim, vec FROM memory_vectors ORDER BY memory_id ASC")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, dim, blob) = row?;
+            let dim = usize::try_from(dim).unwrap_or(usize::MAX);
+            if blob.len() != dim.saturating_mul(4) {
+                continue; // 坏行：跳过，不阻断
+            }
+            let vec = blob
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            out.push((id, dim, vec));
+        }
+        Ok(out)
+    }
+
+    /// 无向量行的记忆 id（按 id 升序、至多 `limit` 条）——backfill 的扫描入口。
+    pub fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT m.id FROM memories m
+             LEFT JOIN memory_vectors mv ON mv.memory_id = m.id
+             WHERE mv.memory_id IS NULL
+             ORDER BY m.id ASC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// sources 数组中存在以 `prefix` 开头元素的记忆 id 列表（按 id 升序）。
@@ -804,7 +881,7 @@ mod tests {
             let c = s2.conn.lock().unwrap();
             c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
         };
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
     }
 
     // ---- M2-4：dream_state kv（迁移 v3）+ 水位扫描 + sources 前缀判重 ----
@@ -838,7 +915,7 @@ mod tests {
             let c = s2.conn.lock().unwrap();
             c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
         };
-        assert_eq!(version, 3, "v2 库重开应迁移到 v3");
+        assert_eq!(version, 4, "v2 库重开应一路迁移到当前版本");
     }
 
     #[test]
@@ -1000,7 +1077,7 @@ mod tests {
         let user_version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         let journal: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
         let foreign_keys: i64 = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
-        assert_eq!(user_version, 3);
+        assert_eq!(user_version, 4);
         assert_eq!(journal, "wal");
         assert_eq!(foreign_keys, 1);
     }
@@ -1038,8 +1115,7 @@ mod tests {
     }
 
     #[test]
-    fn list_memories_filters_and_limits() {
-        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+    fn list_memories_filters_and_limits() {        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
         s.add_memory(&NewMemory {
             type_: MemoryType::Semantic,
             scope: "team:eng".into(),
@@ -1066,5 +1142,87 @@ mod tests {
 
         let limited = s.list_memories(None, None, None, 1).unwrap(); // SQL LIMIT 生效
         assert_eq!(limited.len(), 1);
+    }
+
+    // ---- M2-9：memory_vectors（迁移 v4）+ 向量 DAO ----
+
+    #[test]
+    fn vectors_roundtrip_upsert_and_missing_scan() {
+        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let m1 = s.add_memory(&nm("连接池记忆正文")).unwrap();
+        let m2 = s.add_memory(&nm("构建工具记忆正文")).unwrap();
+        let m3 = s.add_memory(&nm("无向量记忆正文")).unwrap();
+
+        // 初始：全部缺向量（按 id 升序）
+        let missing = s.memories_without_vector(10).unwrap();
+        assert_eq!(missing.len(), 3);
+        let mut sorted = missing.clone();
+        sorted.sort();
+        assert_eq!(missing, sorted, "缺向量扫描按 id 升序");
+
+        s.upsert_vector(&m1.id, 2, &[0.99, 0.1]).unwrap();
+        s.upsert_vector(&m2.id, 2, &[0.1, 0.99]).unwrap();
+
+        let all = s.get_all_vectors().unwrap();
+        assert_eq!(all.len(), 2);
+        // BLOB 按 f32 小端字节解码回原值
+        for (id, dim, v) in &all {
+            assert_eq!(*dim, 2);
+            if id == &m1.id {
+                assert_eq!(v, &vec![0.99, 0.1]);
+            } else {
+                assert_eq!(id, &m2.id);
+                assert_eq!(v, &vec![0.1, 0.99]);
+            }
+        }
+
+        // upsert 覆盖（INSERT OR REPLACE 语义）：同 memory_id 换维度/换值
+        s.upsert_vector(&m1.id, 3, &[0.0, 0.5, 1.0]).unwrap();
+        let all = s.get_all_vectors().unwrap();
+        assert_eq!(all.len(), 2, "覆盖不得新增行");
+        let (_, dim, v) = all.iter().find(|(id, ..)| id == &m1.id).unwrap();
+        assert_eq!(*dim, 3);
+        assert_eq!(v, &vec![0.0, 0.5, 1.0]);
+
+        // dim 与 vec 长度不符 → 拒绝（防写坏行）
+        assert!(s.upsert_vector(&m3.id, 2, &[0.1]).is_err());
+
+        // 缺向量扫描只剩 m3；limit=0 → 空
+        assert_eq!(s.memories_without_vector(10).unwrap(), vec![m3.id.clone()]);
+        assert!(s.memories_without_vector(0).unwrap().is_empty());
+        let _ = m3;
+    }
+
+    #[test]
+    fn migration_v4_creates_memory_vectors_and_bumps_version() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        {
+            let s = Store::open(f.path()).unwrap();
+            let m = s.add_memory(&nm("迁移前的记忆正文")).unwrap();
+            s.upsert_vector(&m.id, 1, &[0.5]).unwrap();
+        }
+        // 模拟 v3 旧库：删表 + 版本回拨 → 重开迁移建回 memory_vectors 并推进版本
+        {
+            let c = Connection::open(f.path()).unwrap();
+            c.execute_batch("DROP TABLE memory_vectors;").unwrap();
+            c.pragma_update(None, "user_version", 3).unwrap();
+        }
+        let s2 = Store::open(f.path()).unwrap();
+        let m = s2.list_memories(None, None, None, 1).unwrap().remove(0);
+        s2.upsert_vector(&m.id, 2, &[0.1, 0.2]).unwrap();
+        assert_eq!(s2.get_all_vectors().unwrap().len(), 1);
+        // 迁移幂等：表已存在时 IF NOT EXISTS 空转，已有数据不动
+        drop(s2);
+        {
+            let c = Connection::open(f.path()).unwrap();
+            c.pragma_update(None, "user_version", 3).unwrap();
+        }
+        let s3 = Store::open(f.path()).unwrap();
+        assert_eq!(s3.get_all_vectors().unwrap().len(), 1, "重跑迁移不得丢向量行");
+        let version: i64 = {
+            let c = s3.conn.lock().unwrap();
+            c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(version, 4);
     }
 }

@@ -6,17 +6,17 @@ LingTai 是面向个人与团队的 Agent 记忆中枢服务：以 SQLite 为唯
 
 ## 架构总览
 
-五层结构：**L0 底账层**为 SQLite（WAL），存 memories / memory_versions / transcripts / events，配快照备份与 Markdown 导出逃生舱；**L1 服务层**是 `lingtai serve`（REST + MCP streamable-http + 只读 Web UI + 备份循环），为唯一写入点，检索基于 tantivy BM25（jieba 中文分词）；**L2 提炼层**（后续里程碑）做会话流水→情景→语义/程序的离线提炼与纠错；**L3 适配层**面向 Claude Code / Codex / Cursor 等，MCP 为主、文件标准兜底（本仓库交付 `lingtai local` 本地网关与 Claude Code 接入物）；**L4 治理层**（后续里程碑）做资产化、所有权与 ACL。索引目录与导出 Markdown 均为可随时重建的视图，损坏即重建。
+五层结构：**L0 底账层**为 SQLite（WAL），存 memories / memory_versions / transcripts / events / memory_vectors（向量缓存，v4），配快照备份与 Markdown 导出逃生舱；**L1 服务层**是 `lingtai serve`（REST + MCP streamable-http + 只读 Web UI + 备份循环），为唯一写入点，检索基于 tantivy BM25（jieba 中文分词），配置 `[llm.embedding]` 后升级为混合检索（BM25 + 向量余弦 + RRF 融合 + 条件精排，M2-9）；**L2 提炼层**（后续里程碑）做会话流水→情景→语义/程序的离线提炼与纠错；**L3 适配层**面向 Claude Code / Codex / Cursor 等，MCP 为主、文件标准兜底（本仓库交付 `lingtai local` 本地网关与 Claude Code 接入物）；**L4 治理层**（后续里程碑）做资产化、所有权与 ACL。索引目录与导出 Markdown 均为可随时重建的视图，损坏即重建。
 
 Workspace 布局（cargo workspace，Rust 1.85 / edition 2024）：
 
 ```
 lingtai/
 ├── crates/
-│   ├── lingtai-core/   # 纯库：model（类型/状态机/schema）、store（SQLite DAO）、index（tantivy）、export（Markdown 导出）
+│   ├── lingtai-core/   # 纯库：model（类型/状态机/schema）、store（SQLite DAO）、index（tantivy）、export（Markdown 导出）、llm（chat/embedding 客户端）、vector（向量召回：余弦/RRF/reranker）
 │   ├── lingtai-mcp/    # MCP 工具（mem_search / mem_get / mem_add / mem_capture）+ RestBackend / DirectBackend
 │   ├── lingtai-serve/  # axum：REST /api + MCP /mcp + 只读 UI / + 快照备份
-│   └── lingtai-cli/    # 二进制 lingtai：serve | local | save | search | get | index | export | gen | config | doctor
+│   └── lingtai-cli/    # 二进制 lingtai：serve | local | save | search | get | index | export | gen | embed | config | doctor
 ├── config.example.toml # serve 配置示例
 ├── integrations/claude-code/  # Claude Code 接入物（hooks / settings / 记忆规范）
 └── data/               # 运行时数据目录（gitignore）
@@ -86,6 +86,7 @@ transcript 归档语义（M2 起）：`kind="transcript"` 的 capture（SessionE
 | `lingtai gen` | `--target <agents-md\|cursor-rules>`（必填）、`--out <PATH>`、`--scope <SCOPE>` | 从 active 记忆生成 Agent 规则文件（走 REST，见下节） |
 | `lingtai config` | `init` / `show` / `set <KEY> <VALUE>` | 客户端配置管理（key：`server_url`、`gateway_bind`，写 `[client]` section） |
 | `lingtai doctor` | | 连通性检测：GET `/api/index` + POST `/mcp` initialize 握手，表格输出 OK/FAIL；任一失败退出码 1 |
+| `lingtai embed` | `--batch <N>`（缺省 32）、`--config <PATH>`（全局） | 向量嵌入回填：REST 调 `POST /api/admin/embed-backfill`（服务端持有 embedder，CLI 保持远程消费方），stdout 一行摘要 |
 
 `--type` 取值：`episodic | semantic | procedural | feedback | user`。
 
@@ -123,7 +124,8 @@ interval_secs = 300       # 快照间隔
 keep = 24                 # 保留份数
 
 # LLM 能力（M2，整段可选；降级铁则：缺省=能力关闭，不报错——
-# 无 [llm.chat] 时 dream 跳过，无 [llm.embedding] 时向量召回关闭）
+# 无 [llm.chat] 时 dream 跳过，无 [llm.embedding] 时向量召回关闭，
+# 无 [llm.reranker] 时不精排）
 [llm.chat]
 base_url = "http://127.0.0.1:11434/v1"   # OpenAI 兼容根（含 /v1 前缀）
 model = "qwen2.5:14b"
@@ -132,6 +134,10 @@ api_key = "sk-..."                        # 可选；无鉴权服务可省略
 [llm.embedding]
 base_url = "http://127.0.0.1:11434/v1"
 model = "bge-m3"
+
+[llm.reranker]                            # 可选精排（M2-9）
+base_url = "http://127.0.0.1:8080"        # TEI 形状服务根（POST {base}/rerank）
+api_key = "sk-..."                        # 可选
 
 [dream]
 schedule_secs = 3600      # dream 调度间隔（秒）
@@ -157,6 +163,28 @@ gateway_bind = "127.0.0.1:8421"        # `lingtai local` 的 http 反代监听�
 2. **纠错级**（`audit_pass`，编码后同轮）：随机抽 `audit_sample` 条 active episodic 记忆（`ORDER BY RANDOM()`，无水位、每轮独立抽查），从 sources 的首个 `lt:t:<machine>:<date>:<id>` 指针取 transcript 原文（截断 24k chars）交 LLM 裁决：`contradictory` → 置 `conflict`（`set_status`，actor=`dream`，reason 前缀 `audit: `，旧行自动快照进 memory_versions，**只标记不删除**）；`consistent` / `unverifiable` 不动；transcript 缺失（指针悬空或无 `lt:t:` 来源）→ `skipped_no_transcript`。单条失败计数跳过，ChatClient 不可达整轮失败（无状态，下轮重新独立抽样）。
 
 两级各落一条 `dream.encode` / `dream.audit` 事件（actor=`dream`，报告字段入 payload）；`audit_sample = 0` 关闭纠错级。
+
+## 混合检索与向量召回（M2-9）
+
+配置 `[llm.embedding]` 后，REST `/api/search` 与 MCP `mem_search` 从纯 BM25 升级为**混合检索**（同步 BM25 语义保留在门面 `Lingtai::search`，M1 契约不动；wire 不变，仅排序变优）：
+
+1. **两路召回**：BM25 top30 与向量余弦 top30。向量路先按 MemFilter 过滤候选记忆（type/scope 过滤 + active/pending 可见性——conflict/archived 不得经向量路浮现），再对查询嵌入算余弦。
+2. **RRF 融合**：两路 id 列表按 `1/(60+rank)` 求和、降序（k=60）。
+3. **条件精排**：仅配置 `[llm.reranker]` 时，把融合序前 20 条送 TEI 形状的 `/rerank`（`{query, texts}` → `[{index, score}]`）改写顺序；rerank 失败仅 warn、保持融合序。非 TEI 形状的内网 rerank 服务暂不支持——不配置该段即不精排（defer，不阻塞）。
+4. **降级铁则**：未配置 `[llm.embedding]` → 等价纯 BM25；查询嵌入失败 → warn 后纯 BM25；任何检索失败不因向量路而放大。
+
+**嵌入时机**：REST `POST /api/memories` 与 MCP `mem_add` 在 add 成功后内联 await 重嵌（失败仅 warn——save 永不因嵌入失败而失败）；`PATCH` 改 title/body 后同样内联重新嵌入（覆盖向量行）；dream 编码级每条记忆 add 后 `tokio::spawn` 后台嵌入（批处理不串行等嵌入）。嵌入文本 = `title + 空行 + body`。
+
+**回填**：历史记忆与嵌入失败漏掉的行用 `lingtai embed` 补齐（幂等，可重复执行）：
+
+```bash
+lingtai embed                # 全库缺向量行分批（32/批）嵌入
+lingtai embed --batch 8
+```
+
+向量与索引同为**可重建缓存**：向量行存在 SQLite `memory_vectors` 表（库迁移 v4，`INSERT OR REPLACE` 覆盖式 upsert），删表后 `lingtai embed` 即可全量重建。
+
+**规模说明与优化位**：向量路目前每次查询全量载入 `memory_vectors`（`get_all_vectors`，纯内存余弦），适合个人/小团队量级（万级记忆 × 千维向量在秒级内）；后续优化位——SQLite 向量扩展（sqlite-vec / FAISS 索引 / ANN）替换全量扫描，接口不变（`Store::get_all_vectors` 单点收口）。Web UI 搜索页（`/`）暂保留同步 BM25（后续切 hybrid）。
 
 ## M1 验收口径
 

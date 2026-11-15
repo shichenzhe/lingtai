@@ -29,14 +29,27 @@ pub struct EmbedCfg {
     pub api_key: Option<String>,
 }
 
+/// reranker 配置（`[llm.reranker]`，TEI `/rerank` 形状：只有服务根地址与
+/// 可选鉴权，无 model 概念）。仅配置该段时启用精排（M2-9 条件语义）。
+#[derive(serde::Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct RerankerCfg {
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
 /// 生产默认总超时（LLM 长响应）。
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
 
-fn http_with_timeout(secs: u64) -> Result<reqwest::Client> {
+pub(crate) fn http_with_timeout(secs: u64) -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(secs))
         .build()
         .context("build reqwest client")
+}
+
+pub(crate) const fn default_timeout_secs() -> u64 {
+    DEFAULT_TIMEOUT_SECS
 }
 
 /// 响应体截断到前 200 字符（按字符边界，不切碎 UTF-8）。
@@ -48,7 +61,7 @@ fn truncate_chars(s: &str, n: usize) -> &str {
 }
 
 /// 失败响应 → `(状态码, 体前 200 字符)`。
-async fn err_detail(r: reqwest::Response) -> (reqwest::StatusCode, String) {
+pub(crate) async fn err_detail(r: reqwest::Response) -> (reqwest::StatusCode, String) {
     let status = r.status();
     let body = r.text().await.unwrap_or_default();
     (status, truncate_chars(&body, 200).to_string())
@@ -142,7 +155,9 @@ impl ChatClient {
     }
 }
 
-/// OpenAI 兼容 embedding 客户端。
+/// OpenAI 兼容 embedding 客户端（`Clone` 供门面快照：RwLock 读锁内克隆后
+/// 立即放锁，避免跨 await 持锁；reqwest::Client 内部是 Arc，克隆廉价）。
+#[derive(Clone)]
 pub struct EmbedClient {
     http: reqwest::Client,
     cfg: EmbedCfg,
@@ -212,7 +227,7 @@ impl EmbedClient {
 }
 
 /// `{base}/<path>` 拼接：容忍 base_url 末尾多余 `/`；path 段由调用方拼写。
-fn endpoint(base: &str, path: &str) -> String {
+pub(crate) fn endpoint(base: &str, path: &str) -> String {
     format!("{}/{}", base.trim_end_matches('/'), path)
 }
 

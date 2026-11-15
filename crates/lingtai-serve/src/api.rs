@@ -1,11 +1,14 @@
 //! REST API（前缀 `/api`）：search / memories get+add+list+patch / 审核
-//! （status 翻转 / versions / rollback）/ capture / index。
+//! （status 翻转 / versions / rollback）/ capture / index / embed-backfill。
 //!
 //! 写路径（add/capture/get）复用 `AppState.mcp.backend`（DirectBackend，
-//! 与 MCP 工具同一行为：默认 scope 回填、校验、spawn_blocking 包裹）；
+//! 与 MCP 工具同一行为：默认 scope 回填、校验、spawn_blocking 包裹；
+//! add 成功后内联嵌入，M2-9 R-M2-7）；
 //! capture 的 kind="transcript" 分流按 (machine, session_id) upsert——
 //! 同会话重传全量只留最新一行（M2-2 服务端去重），其余 kind 落 events 不变；
-//! search 与 index 需要 limit/max_lines 精确控制，直连 `Lingtai`；
+//! search 走 `Lingtai::hybrid_search`（M2-9：向量召回 + RRF + 条件 rerank；
+//! 未配置 embedder 时等价 BM25，wire 不变），index 需要 limit/max_lines
+//! 精确控制，直连 `Lingtai`；
 //! 审核/版本端点（PATCH/status/rollback/versions/list）走 `Lingtai` 门面
 //! （M2-6：状态变更同步索引，R-M2-4），actor 取 `x-lingtai-actor` 头
 //! （缺省 "human:anonymous"）。
@@ -39,6 +42,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/memories/{id}/rollback/{version_no}", post(rollback))
         .route("/api/capture", post(capture))
         .route("/api/index", get(index_view))
+        .route("/api/admin/embed-backfill", post(embed_backfill))
 }
 
 /// anyhow 错误 → (状态码, JSON body)。UI 复用同一映射。
@@ -85,9 +89,16 @@ async fn search(State(st): State<Arc<AppState>>, Query(p): Query<SearchQuery>) -
     let limit = p.limit.unwrap_or(20).max(1); // 缺省 20，钳 ≥1
     let lt = Arc::clone(&st.lt);
     let q = p.q.clone();
+    // 混合检索（M2-9）：向量召回 + RRF 融合 + 条件 rerank；未配置 embedder
+    // 时门面内部等价纯 BM25——wire 不变，仅排序变优。内部的同步 store/index
+    // 调用为短调用（brief 约定内联）；查询语法错误仍映射 400。
+    let hits = match lt.hybrid_search(&q, &filter, limit).await {
+        Ok(h) => h,
+        Err(e) => return error_response(e),
+    };
+    // 命中后逐 id 回填 Dto（同 DirectBackend 回填模式，顺带刷新 last_accessed_at；
+    // sqlite 写为 fsync 级延迟 → 阻塞池）
     let res = tokio::task::spawn_blocking(move || {
-        let hits = lt.search(&q, &filter, limit)?;
-        // 命中后逐 id 回填 Dto（同 DirectBackend 回填模式，顺带刷新 last_accessed_at）
         let mut dtos = Vec::with_capacity(hits.len());
         for h in &hits {
             if let Some(m) = lt.get(&h.id)? {
@@ -168,26 +179,37 @@ async fn patch_memory(
     };
     let actor = actor_of(&headers);
     let lt = Arc::clone(&st.lt);
-    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<MemoryDto> {
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<(MemoryDto, bool)> {
         let old = lt
             .get(&id)?
             .ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
         let merged = NewMemory {
             type_: type_.unwrap_or_else(|| old.type_.clone()),
             scope: old.scope.clone(),
-            title: req.title.or_else(|| old.title.clone()),
-            body: req.body.unwrap_or_else(|| old.body.clone()),
+            title: req.title.clone().or_else(|| old.title.clone()),
+            body: req.body.clone().unwrap_or_else(|| old.body.clone()),
             confidence: req.confidence.unwrap_or(old.confidence),
             status: old.status.clone(),
-            tags: req.tags.unwrap_or_else(|| old.tags.clone()),
+            tags: req.tags.clone().unwrap_or_else(|| old.tags.clone()),
             sources: old.sources.clone(),
         };
+        // 嵌入文本 = title+\n\n+body：两者任一变化都需要重嵌（覆盖向量行）
+        let reembed = merged.body != old.body || merged.title != old.title;
         let updated = lt.update(&id, &merged, &actor, "edit via PATCH")?;
-        Ok(to_dto(&updated))
+        Ok((to_dto(&updated), reembed))
     })
     .await;
     match res {
-        Ok(Ok(dto)) => (StatusCode::OK, Json(dto)).into_response(),
+        Ok(Ok((dto, reembed))) => {
+            // R-M2-7 落点：改 body/title 后内联重新嵌入；失败仅 warn 不阻断响应
+            if reembed {
+                if let Err(e) = st.lt.embed_memory(&dto.id).await {
+                    tracing::warn!(memory_id = %dto.id, error = %e,
+                        "re-embed after PATCH failed; vector stale until next backfill");
+                }
+            }
+            (StatusCode::OK, Json(dto)).into_response()
+        }
         Ok(Err(e)) => error_response(e),
         Err(e) => error_response(join_error(e)),
     }
@@ -335,6 +357,36 @@ async fn list_memories(State(st): State<Arc<AppState>>, Query(p): Query<ListQuer
 async fn capture(State(st): State<Arc<AppState>>, Json(ev): Json<CaptureEvent>) -> Response {
     match st.mcp.backend.capture(ev).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+// ---- M2-9：向量回填端点（服务端持有 embedder；CLI `lingtai embed` 消费） ----
+
+/// backfill 缺省批量（与 CLI `lingtai embed --batch` 缺省一致）。
+const BACKFILL_DEFAULT_BATCH: usize = 32;
+
+/// POST /api/admin/embed-backfill[?batch=N]：补齐缺失向量（幂等），
+/// 响应 `{"embedded": n, "errors": m}`。未配置 `[llm.embedding]` 时 0/0。
+#[derive(Deserialize)]
+struct BackfillQuery {
+    batch: Option<usize>,
+}
+
+async fn embed_backfill(
+    State(st): State<Arc<AppState>>,
+    Query(p): Query<BackfillQuery>,
+) -> Response {
+    let batch = p.batch.unwrap_or(BACKFILL_DEFAULT_BATCH).max(1);
+    match st.lt.backfill_embeddings(batch).await {
+        Ok(rep) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "embedded": rep.embedded,
+                "errors": rep.errors,
+            })),
+        )
+            .into_response(),
         Err(e) => error_response(e),
     }
 }
