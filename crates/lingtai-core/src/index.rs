@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use anyhow::{Context, Result, anyhow};
 use jieba_rs::Jieba;
 use tantivy::collector::TopDocs;
-use tantivy::query::{BooleanQuery, Occur, Query, QueryParser, TermQuery};
+use tantivy::query::{BooleanQuery, Occur, Query, QueryParser, QueryParserError, TermQuery};
 use tantivy::schema::{Field, IndexRecordOption, STRING, Schema, TEXT, TextFieldIndexing, Value};
 use tantivy::snippet::SnippetGenerator;
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
@@ -263,6 +263,13 @@ impl Indexer {
             .lock()
             .map_err(|_| anyhow!("index writer mutex poisoned"))
     }
+}
+
+/// 错误链中是否为用户查询语法错误（tantivy `QueryParserError`；`search` 里
+/// `parse_query` 的 `?` 直接以该类型为根，不转 `TantivyError`）。
+/// 供 API 层把非法 `q`（如孤立的 `"`、裸 `AND`）映射为 400 而非 500。
+pub fn is_query_syntax_error(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<QueryParserError>())
 }
 
 #[cfg(test)]

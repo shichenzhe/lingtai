@@ -4,6 +4,9 @@
 //! 事实源是 `<data_dir>/lingtai.db`；`<data_dir>/index/` 只是可整建的缓存，
 //! 每次启动都以库为准全量重建；索引目录损坏时清缓存重试，仍失败则降级为
 //! 内存空索引（检索降级，底账与导出逃生舱不受影响）。
+//! 索引锁被另一进程持有（`TantivyError::LockFailure`）不算损坏：那是同一
+//! data-dir 上已有实例在运行，open 直接报错，绝不触碰目录（也不降级，否则
+//! 会绕过文件锁造成双写）。
 
 pub mod export;
 pub mod index;
@@ -12,7 +15,7 @@ pub mod store;
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 
 use crate::index::{Indexer, MemFilter, SearchHit};
 use crate::model::{Memory, NewMemory};
@@ -29,6 +32,7 @@ impl Lingtai {
     /// 打开（或创建）实例：建数据目录 → 开底账 → 开索引并以库为准重建。
     /// 索引目录只是缓存：打开失败时告警、清空重试一次；仍失败则降级为内存空索引
     /// （检索无命中但不报错），底账与逃生舱（get/export_md/snapshot）不受影响。
+    /// 例外：索引锁被占（另一实例在跑）是运行冲突而非损坏，直接报错且不动目录。
     pub fn open(data_dir: &Path) -> Result<Lingtai> {
         std::fs::create_dir_all(data_dir)
             .with_context(|| format!("create data dir {}", data_dir.display()))?;
@@ -39,12 +43,30 @@ impl Lingtai {
         let index = match Self::open_index_dir(&index_dir, &mems) {
             Ok(index) => index,
             Err(first) => {
+                if is_index_lock_held(&first) {
+                    return Err(anyhow!(
+                        "another lingtai instance appears to be running on data dir {} \
+                         (tantivy index lock at {} is held); stop it before opening \
+                         this data dir again",
+                        data_dir.display(),
+                        index_dir.display(),
+                    ));
+                }
                 tracing::warn!(error = %first, index_dir = %index_dir.display(),
                     "index open/rebuild failed; index dir is only a cache — wiping it and retrying once");
                 let _ = std::fs::remove_dir_all(&index_dir);
                 match Self::open_index_dir(&index_dir, &mems) {
                     Ok(index) => index,
                     Err(second) => {
+                        if is_index_lock_held(&second) {
+                            return Err(anyhow!(
+                                "another lingtai instance appears to be running on data dir {} \
+                                 (tantivy index lock at {} is held); stop it before opening \
+                                 this data dir again",
+                                data_dir.display(),
+                                index_dir.display(),
+                            ));
+                        }
                         tracing::warn!(error = %second, index_dir = %index_dir.display(),
                             "index still unusable after retry; continuing with in-RAM empty index                              (search returns no hits; get/export/snapshot unaffected)");
                         Indexer::create_in_ram()?
@@ -119,6 +141,18 @@ impl Lingtai {
         index.rebuild(mems)?;
         Ok(index)
     }
+}
+
+/// 错误链中是否为 tantivy 索引锁被占（`TantivyError::LockFailure`，
+/// 0.24 的 writer 以 fs4 文件锁实现，锁忙时即此变体）。
+/// 该错误意味着另一进程正持有本 data-dir 的索引，不是缓存损坏。
+fn is_index_lock_held(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<tantivy::TantivyError>(),
+            Some(tantivy::TantivyError::LockFailure(..))
+        )
+    })
 }
 
 #[cfg(test)]
@@ -211,6 +245,37 @@ mod tests {
         // 快照自包含：可直接作为新库打开并读出记忆
         let s2 = crate::store::Store::open(&p).unwrap();
         assert_eq!(s2.list_memories(None, None, None, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn open_errs_without_wiping_when_index_lock_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = {
+            let lt = Lingtai::open(dir.path()).unwrap();
+            lt.add(nm("锁被其他实例持有时 open 必须报错且不得清索引")).unwrap()
+        };
+        // 持住 tantivy writer 锁，模拟另一实例（如 serve）正运行于同一 data-dir
+        let holder = crate::index::Indexer::create(&dir.path().join("index")).unwrap();
+        let meta_before = std::fs::read(dir.path().join("index/meta.json")).unwrap();
+
+        let err = match Lingtai::open(dir.path()) {
+            Ok(_) => panic!("索引锁被占时应报错，而不是清缓存重试后静默成功"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().to_lowercase().contains("another"),
+            "错误应说明另一实例占用数据目录: {err:#}"
+        );
+
+        // 未发生清缓存：index 目录与 meta.json 原样保留（不得拆运行中实例的索引）
+        let meta_after = std::fs::read(dir.path().join("index/meta.json"))
+            .expect("failed open 不得删除 index 目录");
+        assert_eq!(meta_before, meta_after);
+
+        // 锁释放后可正常打开，既有数据完好
+        drop(holder);
+        let lt = Lingtai::open(dir.path()).unwrap();
+        assert!(lt.get(&m.id).unwrap().is_some());
     }
 
     #[test]
