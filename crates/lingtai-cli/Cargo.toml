@@ -13,10 +13,17 @@ path = "src/main.rs"
 clap.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+axum.workspace = true
+rmcp.workspace = true
+toml = "0.8"
 lingtai-serve.workspace = true
 lingtai-mcp.workspace = true
 lingtai-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -15,7 +15,9 @@ lingtai-core.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 schemars.workspace = true
+reqwest.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 rusqlite.workspace = true
+wiremock = "0.6"

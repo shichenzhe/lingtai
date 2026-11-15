@@ -1,15 +1,17 @@
 //! lingtai-mcp：`MemoryBackend` 后端契约 + MCP 工具服务器（rmcp）。
 //!
 //! - [`MemoryBackend`] 是跨边界记忆契约：`DirectBackend`（direct.rs）直连 lingtai-core；
-//!   Task 8 的 `RestBackend` 将基于同一 trait 走 HTTP。
+//!   `RestBackend`（rest.rs）基于同一 trait 走 lingtai-serve 的 HTTP API。
 //! - [`MemServer`] 用 rmcp 把四个固定工具（`mem_search`/`mem_get`/`mem_add`/`mem_capture`）
 //!   暴露为 MCP 工具；工具名与参数名是跨任务契约，禁止变更。
 //! - 工具错误一律返回 `Err`（JSON-RPC error），不允许 panic；输入反序列化失败由
 //!   rmcp 层转 `invalid_params`。
 
 pub mod direct;
+pub mod rest;
 
 pub use direct::DirectBackend;
+pub use rest::RestBackend;
 
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{ErrorData, Implementation, ServerCapabilities, ServerInfo};
@@ -31,7 +33,8 @@ pub struct MemoryDto {
 }
 
 /// 新增记忆请求（`mem_add` 工具与 `MemoryBackend::add` 的入参契约）。
-#[derive(Debug, Clone, serde::Deserialize)]
+/// 字段名（含 `type_`）同时是 REST `POST /api/memories` 的 JSON 键，序列化不得改名。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AddMemoryRequest {
     pub type_: String,
     pub body: String,
@@ -46,7 +49,7 @@ pub struct AddMemoryRequest {
 }
 
 /// 采集事件（`mem_capture` 工具与 `MemoryBackend::capture` 的入参契约）。
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CaptureEvent {
     pub kind: String,
     #[serde(default)]

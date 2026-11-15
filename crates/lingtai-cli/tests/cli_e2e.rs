@@ -1,0 +1,73 @@
+//! CLI e2e（TDD Step 1）：bind 127.0.0.1:0 起真实 serve（build_router + axum::serve
+//! 自组，run() 不支持随机端口回报），然后走 CLI 的 client 逻辑函数
+//! （`RestBackend`——save/search/get/index 抽出的可测 HTTP 层）断言 save→search 命中。
+
+use std::sync::Arc;
+
+use lingtai_core::Lingtai;
+use lingtai_mcp::{AddMemoryRequest, DirectBackend, MemoryBackend, MemServer, RestBackend};
+use lingtai_serve::{AppState, build_router};
+
+#[track_caller]
+fn test_state(dir: &std::path::Path) -> AppState {
+    let lt = Arc::new(Lingtai::open(dir).unwrap());
+    let backend = Arc::new(DirectBackend {
+        lt: lt.clone(),
+        default_scope: "personal:default".into(),
+    });
+    AppState {
+        lt,
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:default".into(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn save_then_search_hits_via_real_serve() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(test_state(dir.path()));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = RestBackend {
+        base: reqwest::Url::parse(&format!("http://{addr}")).unwrap(),
+    };
+
+    // save：POST /api/memories → 201 Dto（scope 缺省回填、status=pending）
+    let dto = client
+        .add(AddMemoryRequest {
+            type_: "episodic".into(),
+            body: "灵台 M1 端到端冒烟正文".into(),
+            title: Some("端到端".into()),
+            scope: None,
+            tags: vec!["e2e".into()],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(dto.status, "pending");
+    assert_eq!(dto.scope, "personal:default");
+
+    // search：GET /api/search?q=...&limit=... → 命中刚 save 的那条
+    let hits = client
+        .search_with_limit("端到端 冒烟", None, None, 20)
+        .await
+        .unwrap();
+    assert!(
+        hits.iter().any(|h| h.id == dto.id),
+        "save 后 search 应命中 {}: {hits:?}",
+        dto.id
+    );
+
+    // get 与 index 走同一后端
+    let got = client.get(&dto.id).await.unwrap().expect("get 应命中");
+    assert_eq!(got.body, "灵台 M1 端到端冒烟正文");
+    let view = client.index_view(Some("personal:default"), 200).await.unwrap();
+    assert!(view.contains(&dto.id), "index 视图应含新记忆: {view}");
+}

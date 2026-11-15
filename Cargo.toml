@@ -18,7 +18,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = "1.2"
 clap = { version = "4", features = ["derive"] }
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
 ulid = "1"
 tempfile = "3"
 chrono = { version = "0.4", features = ["serde"] }
@@ -27,7 +27,7 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 async-trait = "0.1"
-rmcp = { version = "0.6", features = ["server", "client", "transport-child-process", "transport-streamable-http-server"] }
+rmcp = { version = "0.6", features = ["server", "client", "transport-child-process", "transport-io", "transport-streamable-http-server"] }
 lingtai-core = { path = "crates/lingtai-core" }
 lingtai-mcp = { path = "crates/lingtai-mcp" }
 lingtai-serve = { path = "crates/lingtai-serve" }
