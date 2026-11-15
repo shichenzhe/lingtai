@@ -9,6 +9,8 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{StatusCode, header};
 use lingtai_core::Lingtai;
+use lingtai_core::index::MemFilter;
+use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_serve::backup::backup_loop;
 use lingtai_serve::{AppState, ServeConfig, build_router};
@@ -963,4 +965,441 @@ async fn list_memories_endpoint_filters_and_limit() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let resp = get(&app, "/api/memories?status=bogus").await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+// ---- M2-7：UI 审核队列 / 编辑 / 状态 / 版本回滚（零 JS 纯 form，PRG） ----
+
+/// 建AppState 并保留 `Arc<Lingtai>`（测试内直查门面，验证索引同步）。
+fn ui_state(dir: &Path) -> (Arc<Lingtai>, axum::Router) {
+    let lt = Arc::new(Lingtai::open(dir).unwrap());
+    let backend = Arc::new(DirectBackend {
+        lt: lt.clone(),
+        default_scope: "personal:hjx".into(),
+    });
+    let app = build_router(AppState {
+        lt: lt.clone(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:hjx".into(),
+        },
+    });
+    (lt, app)
+}
+
+fn ui_mem(title: &str, body: &str, status: MemoryStatus) -> NewMemory {
+    NewMemory {
+        type_: MemoryType::Episodic,
+        scope: "personal:hjx".into(),
+        title: Some(title.into()),
+        body: body.into(),
+        confidence: 0.8,
+        status,
+        tags: vec!["t".into()],
+        sources: vec!["src-a".into(), "src-b".into()],
+    }
+}
+
+async fn post_form(app: &axum::Router, uri: &str, body: &str) -> axum::http::Response<Body> {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn page_string(resp: axum::http::Response<Body>) -> String {
+    body_string(resp.into_body()).await
+}
+
+#[tokio::test]
+async fn review_page_lists_pending_and_conflict_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lt, app) = ui_state(dir.path());
+    let pend = lt
+        .add(ui_mem("待审条目标题", "待审正文甲", MemoryStatus::Pending))
+        .unwrap();
+    let conf = lt
+        .add(ui_mem("矛盾条目标题", "矛盾正文乙", MemoryStatus::Active))
+        .unwrap();
+    lt.set_status(
+        &conf.id,
+        MemoryStatus::Conflict,
+        "dream",
+        "audit: 与 01TEST 矛盾：两处说法不一致",
+    )
+    .unwrap();
+    lt.add(ui_mem("活跃条目标题", "活跃正文丙", MemoryStatus::Active))
+        .unwrap();
+
+    let resp = get(&app, "/review").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = page_string(resp).await;
+    // 前两者标题在、active 不在
+    assert!(page.contains("待审条目标题"));
+    assert!(page.contains("矛盾条目标题"));
+    assert!(!page.contains("活跃条目标题"));
+    // conflict 行附矛盾 reason
+    assert!(page.contains("矛盾原因：audit: 与 01TEST 矛盾：两处说法不一致"));
+    // 每行：标题链接、type、时间、来源数
+    assert!(page.contains(&format!("href=\"/memories/{}\"", pend.id)));
+    assert!(page.contains(&format!("href=\"/memories/{}\"", conf.id)));
+    assert!(page.contains("episodic"));
+    assert!(page.contains(&pend.modified_at));
+    assert!(page.contains("来源 2"));
+    // 两段各自的标题；顶部导航含 /review 链接
+    assert!(page.contains("待审核（pending）"));
+    assert!(page.contains("矛盾待裁决（conflict）"));
+    assert!(page.contains("<a href=\"/review\">审核队列</a>"));
+
+    // 空库：两段各自的空态文案，且无列表项
+    let dir2 = tempfile::tempdir().unwrap();
+    let (_lt2, app2) = ui_state(dir2.path());
+    let resp = get(&app2, "/review").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = page_string(resp).await;
+    assert!(page.contains("暂无待审核记忆。"));
+    assert!(page.contains("暂无矛盾记忆。"));
+    assert!(!page.contains("<li>"));
+}
+
+#[tokio::test]
+async fn ui_approve_flow_prg_and_index_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lt, app) = ui_state(dir.path());
+    let m = lt
+        .add(ui_mem("批准流标题", "批准流正文 piedmont 关键词", MemoryStatus::Pending))
+        .unwrap();
+
+    // pending 期检索可见（索引可见性规则：Active 与 Pending）
+    assert_eq!(lt.search("piedmont", &MemFilter::default(), 10).unwrap().len(), 1);
+
+    // 表单缺省 actor → human:ui；303 → Location 指向详情（PRG）
+    let resp = post_form(
+        &app,
+        &format!("/ui/memories/{}/status", m.id),
+        "status=active",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        resp.headers().get(header::LOCATION).unwrap().to_str().unwrap(),
+        format!("/memories/{}", m.id)
+    );
+
+    // GET 详情显示 active + active 对应的状态按钮；版本历史记 human:ui
+    let resp = get(&app, &format!("/memories/{}", m.id)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = page_string(resp).await;
+    assert!(page.contains("当前状态：active"));
+    assert!(page.contains("标记矛盾（conflict）"));
+    assert!(page.contains("归档（archived）"));
+    assert!(page.contains("human:ui"));
+    assert!(page.contains("ui: 批准"));
+
+    // /review 中该条消失
+    let resp = get(&app, "/review").await;
+    let page = page_string(resp).await;
+    assert!(!page.contains("批准流标题"));
+
+    // R-M2-4 门面红利：不重启，Lingtai::search 立即命中
+    assert_eq!(lt.search("piedmont", &MemFilter::default(), 10).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn ui_edit_flow_updates_fields_and_bumps_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lt, app) = ui_state(dir.path());
+    let m = lt
+        .add(ui_mem("编辑前标题", "编辑前正文内容", MemoryStatus::Pending))
+        .unwrap();
+
+    let resp = post_form(
+        &app,
+        &format!("/ui/memories/{}/edit", m.id),
+        "title=编辑后标题&body=编辑后的新正文内容&tags=alpha,%20beta&confidence=0.9&actor=human:tester",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        resp.headers().get(header::LOCATION).unwrap().to_str().unwrap(),
+        format!("/memories/{}", m.id)
+    );
+
+    let resp = get(&app, &format!("/memories/{}", m.id)).await;
+    let page = page_string(resp).await;
+    // 新值呈现（表格外，编辑表单也回填新值）
+    assert!(page.contains("编辑后标题"));
+    assert!(page.contains("编辑后的新正文内容"));
+    assert!(page.contains("alpha, beta"));
+    assert!(page.contains("value=\"编辑后标题\""));
+    assert!(!page.contains("编辑前标题"));
+    // 版本历史 +1，记录 actor 与 reason
+    assert_eq!(page.matches("回滚到此版").count(), 1);
+    assert!(page.contains("human:tester"));
+    assert!(page.contains("edit via UI"));
+    // 状态不经编辑（仍是 pending，状态按钮为批准/驳回）
+    assert!(page.contains("当前状态：pending"));
+    assert!(page.contains("批准（active）"));
+    assert!(page.contains("驳回（archived）"));
+}
+
+#[tokio::test]
+async fn ui_rollback_flow_restores_and_appends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lt, app) = ui_state(dir.path());
+    let m = lt
+        .add(ui_mem("回滚流标题", "第一版正文内容", MemoryStatus::Pending))
+        .unwrap();
+
+    // 编辑两次 → 版本链 2 条
+    for body in ["第二版正文内容", "第三版正文内容"] {
+        let resp = post_form(
+            &app,
+            &format!("/ui/memories/{}/edit", m.id),
+            &format!("title=回滚流标题&body={body}"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    }
+    let resp = get(&app, &format!("/memories/{}", m.id)).await;
+    let page = page_string(resp).await;
+    assert_eq!(page.matches("回滚到此版").count(), 2);
+    assert!(page.contains("第三版正文内容"));
+
+    // 回滚 v1 → body 复原、版本链再 +1（rollback 前当前行再快照）
+    let resp = post_form(
+        &app,
+        &format!("/ui/memories/{}/rollback", m.id),
+        "version_no=1&actor=human:reviewer",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        resp.headers().get(header::LOCATION).unwrap().to_str().unwrap(),
+        format!("/memories/{}", m.id)
+    );
+
+    let resp = get(&app, &format!("/memories/{}", m.id)).await;
+    let page = page_string(resp).await;
+    assert!(page.contains("第一版正文内容"));
+    assert!(!page.contains("第三版正文内容"));
+    assert_eq!(page.matches("回滚到此版").count(), 3);
+    assert!(page.contains("human:reviewer"));
+    assert!(page.contains("rollback to version 1"));
+    // 底账也复原
+    assert_eq!(lt.get(&m.id).unwrap().unwrap().body, "第一版正文内容");
+}
+
+#[tokio::test]
+async fn ui_reject_flow_archived_shows_rollback_hint_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lt, app) = ui_state(dir.path());
+    let m = lt
+        .add(ui_mem("驳回流标题", "驳回流正文内容 rejectkw", MemoryStatus::Pending))
+        .unwrap();
+
+    // pending → archived（驳回）
+    let resp = post_form(
+        &app,
+        &format!("/ui/memories/{}/status", m.id),
+        "status=archived",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        resp.headers().get(header::LOCATION).unwrap().to_str().unwrap(),
+        format!("/memories/{}", m.id)
+    );
+    assert_eq!(lt.get(&m.id).unwrap().unwrap().status, MemoryStatus::Archived);
+    // R-M2-4 门面红利：UI 翻转 archived 后不重启，search 立即不可见
+    assert!(lt.search("rejectkw", &MemFilter::default(), 10).unwrap().is_empty());
+
+    // 详情：提示走版本回滚，无任何状态按钮；编辑与回滚入口仍在
+    let resp = get(&app, &format!("/memories/{}", m.id)).await;
+    let page = page_string(resp).await;
+    assert!(page.contains("当前状态：archived"));
+    assert!(page.contains("回滚"));
+    assert!(!page.contains(&format!("action=\"/ui/memories/{}/status\"", m.id)));
+    assert!(page.contains(&format!("action=\"/ui/memories/{}/edit\"", m.id)));
+    assert!(page.contains(&format!("action=\"/ui/memories/{}/rollback\"", m.id)));
+
+    // /review 待审段回到空态
+    let resp = get(&app, "/review").await;
+    let page = page_string(resp).await;
+    assert!(page.contains("暂无待审核记忆。"));
+    assert!(!page.contains("驳回流标题"));
+}
+
+#[tokio::test]
+async fn ui_conflict_flow_shows_reason_and_resolve_button() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lt, app) = ui_state(dir.path());
+    let m = lt
+        .add(ui_mem("裁决流标题", "裁决流正文内容", MemoryStatus::Active))
+        .unwrap();
+    lt.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 矛盾依据演示")
+        .unwrap();
+
+    // 详情：矛盾 reason + 裁决通过按钮，无批准/驳回按钮
+    let resp = get(&app, &format!("/memories/{}", m.id)).await;
+    let page = page_string(resp).await;
+    assert!(page.contains("当前状态：conflict"));
+    assert!(page.contains("矛盾原因：audit: 矛盾依据演示"));
+    assert!(page.contains("裁决通过（active）"));
+    assert!(!page.contains("批准（active）"));
+    assert!(!page.contains("驳回（archived）"));
+
+    // 裁决通过 → active
+    let resp = post_form(
+        &app,
+        &format!("/ui/memories/{}/status", m.id),
+        "status=active",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(lt.get(&m.id).unwrap().unwrap().status, MemoryStatus::Active);
+    let resp = get(&app, &format!("/memories/{}", m.id)).await;
+    let page = page_string(resp).await;
+    assert!(page.contains("ui: 裁决通过"));
+    // /review 矛盾段空态
+    let resp = get(&app, "/review").await;
+    let page = page_string(resp).await;
+    assert!(page.contains("暂无矛盾记忆。"));
+    assert!(!page.contains("裁决流标题"));
+}
+
+#[tokio::test]
+async fn ui_xss_escaped_in_review_and_detail() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lt, app) = ui_state(dir.path());
+    let pend = lt
+        .add(ui_mem(
+            "<script>alert(3)</script>标题",
+            "含关键词的正文",
+            MemoryStatus::Pending,
+        ))
+        .unwrap();
+    let conf = lt
+        .add(ui_mem("矛盾XSS标题", "矛盾正文", MemoryStatus::Active))
+        .unwrap();
+    lt.set_status(
+        &conf.id,
+        MemoryStatus::Conflict,
+        "dream",
+        "audit: <script>alert(4)</script> 与他条矛盾",
+    )
+    .unwrap();
+
+    // /review：标题与 reason 两处均转义，原始 <script> 不出现在响应字节
+    let resp = get(&app, "/review").await;
+    let page = page_string(resp).await;
+    assert!(!page.contains("<script>"), "未转义 script 不得出现");
+    assert!(page.contains("&lt;script&gt;alert(3)&lt;/script&gt;标题"));
+    assert!(page.contains("矛盾原因：audit: &lt;script&gt;alert(4)&lt;/script&gt; 与他条矛盾"));
+
+    // 详情：编辑表单回填值、conflict reason、版本表 reason 全部转义
+    let resp = get(&app, &format!("/memories/{}", pend.id)).await;
+    let page = page_string(resp).await;
+    assert!(!page.contains("<script>"));
+    assert!(page.contains("value=\"&lt;script&gt;alert(3)&lt;/script&gt;标题\""));
+    let resp = get(&app, &format!("/memories/{}", conf.id)).await;
+    let page = page_string(resp).await;
+    assert!(!page.contains("<script>"));
+    assert!(page.contains("&lt;script&gt;alert(4)&lt;/script&gt;"));
+}
+
+#[tokio::test]
+async fn ui_post_errors_rendered_on_detail_or_404() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lt, app) = ui_state(dir.path());
+    let m = lt
+        .add(ui_mem("错误路径标题", "错误路径正文内容", MemoryStatus::Pending))
+        .unwrap();
+
+    // 不存在 id → 404 详情页（三个 POST 处理器一致）
+    for (uri, body) in [
+        ("/ui/memories/01AAAAAAAAAAAAAAAAAAAAAAAA/status", "status=active"),
+        ("/ui/memories/01AAAAAAAAAAAAAAAAAAAAAAAA/edit", "title=x&body=yyy"),
+        ("/ui/memories/01AAAAAAAAAAAAAAAAAAAAAAAA/rollback", "version_no=1"),
+    ] {
+        let resp = post_form(&app, uri, body).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+        let page = page_string(resp).await;
+        assert!(page.contains("未找到该记忆"), "{uri}");
+    }
+
+    // 空白正文编辑 → 400 + 错误横幅，旧内容仍在页面上
+    let resp = post_form(
+        &app,
+        &format!("/ui/memories/{}/edit", m.id),
+        "title=新标题&body=%20%20",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let page = page_string(resp).await;
+    assert!(page.contains("<p class=\"error\">"));
+    assert!(page.contains("错误路径正文内容"), "错误页应仍显示当前内容");
+    assert!(page.contains("当前状态：pending"));
+
+    // 未知 status 值 → 400 横幅
+    let resp = post_form(
+        &app,
+        &format!("/ui/memories/{}/status", m.id),
+        "status=bogus",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(page_string(resp).await.contains("<p class=\"error\">"));
+
+    // confidence 非数字 → 400 横幅
+    let resp = post_form(
+        &app,
+        &format!("/ui/memories/{}/edit", m.id),
+        "title=x&body=合法正文内容&confidence=abc",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let page = page_string(resp).await;
+    assert!(page.contains("<p class=\"error\">"));
+    assert!(page.contains("confidence"), "横幅应说明是 confidence 的问题：{page}");
+
+    // archived 守卫：UI 不给入口，crafted POST 也被拒并提示回滚
+    post_form(&app, &format!("/ui/memories/{}/status", m.id), "status=active").await;
+    post_form(&app, &format!("/ui/memories/{}/status", m.id), "status=archived").await;
+    let resp = post_form(
+        &app,
+        &format!("/ui/memories/{}/status", m.id),
+        "status=active",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let page = page_string(resp).await;
+    assert!(page.contains("<p class=\"error\">"));
+    assert!(page.contains("回滚"), "守卫文案应提示走版本回滚：{page}");
+
+    // 回滚到不存在的版本 → 400 横幅（消息含版本号）；非数字 version_no → 400 横幅
+    let resp = post_form(
+        &app,
+        &format!("/ui/memories/{}/rollback", m.id),
+        "version_no=99",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let page = page_string(resp).await;
+    assert!(page.contains("<p class=\"error\">"));
+    assert!(page.contains("99"));
+    let resp = post_form(
+        &app,
+        &format!("/ui/memories/{}/rollback", m.id),
+        "version_no=abc",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(page_string(resp).await.contains("<p class=\"error\">"));
 }

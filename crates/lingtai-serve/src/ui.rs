@@ -1,4 +1,7 @@
-//! 只读 UI：搜索页 `/` 与记忆详情页 `/memories/{id}`。
+//! UI：搜索页 `/`、审核队列 `/review`、记忆详情页 `/memories/{id}`
+//! （M2 起详情页含编辑表单、状态操作、版本历史回滚——零 JS 纯 form，
+//! POST 成功后 303 回详情（PRG 模式）；写路径一律走 `Lingtai` 门面，
+//! Ruling R-M2-5：索引同步与 archived 守卫不旁路）。
 //!
 //! 零外部 JS/CDN，样式内嵌 `<style>`。XSS 规则（控制器补充）：
 //! 所有动态文本先经 [`html_escape`]；snippet（tantivy `to_html()` 产物，
@@ -8,20 +11,30 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Form, Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
 use lingtai_core::index::{MemFilter, SearchHit};
-use lingtai_core::model::Memory;
+use lingtai_core::model::{Memory, MemoryStatus, NewMemory};
 use serde::Deserialize;
 
 use crate::AppState;
 
+/// UI 表单缺省 actor（hidden `actor` 字段缺省值，与 REST 的
+/// `x-lingtai-actor` 缺省 "human:anonymous" 区分场景）。
+const UI_ACTOR: &str = "human:ui";
+/// 审核队列每段至多列出的条数（与 REST /api/memories 缺省一致）。
+const REVIEW_LIMIT: u32 = 100;
+
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(home))
+        .route("/review", get(review))
         .route("/memories/{id}", get(detail))
+        .route("/ui/memories/{id}/edit", post(ui_edit))
+        .route("/ui/memories/{id}/status", post(ui_set_status))
+        .route("/ui/memories/{id}/rollback", post(ui_rollback))
 }
 
 /// HTML 转义：`& < > " '` 五个字符，其余原样。
@@ -50,8 +63,16 @@ pub fn snippet_to_html(s: &str) -> String {
 const STYLE: &str = r#"<style>
 :root { color-scheme: light dark; }
 body { font: 15px/1.6 system-ui, "PingFang SC", sans-serif; margin: 2rem auto; max-width: 46rem; padding: 0 1rem; }
+nav.top { font-size: .85rem; margin-bottom: 1.5rem; }
+nav.top a { margin-inline-end: .75rem; }
 form { display: flex; gap: .5rem; margin: 1rem 0 1.5rem; }
 input[name=q] { flex: 1; padding: .45rem .6rem; }
+form.edit { display: grid; gap: .6rem; align-items: start; }
+form.edit label { display: grid; gap: .25rem; }
+form.edit input, form.edit textarea { font: inherit; padding: .45rem .6rem; box-sizing: border-box; width: 100%; max-width: 32rem; }
+form.inline { display: inline-flex; margin: 0; }
+p.error { border: 1px solid color-mix(in srgb, currentColor 35%, transparent); padding: .6rem .8rem; }
+h2 { margin-top: 2rem; }
 .hits { list-style: none; padding: 0; }
 .hits li { border-block-end: 1px solid color-mix(in srgb, currentColor 15%, transparent); padding: .8rem 0; }
 .hits a.title { font-weight: 600; text-decoration: none; }
@@ -67,7 +88,8 @@ fn page(title: &str, body: &str) -> String {
     format!(
         "<!doctype html>\n<html lang=\"zh\">\n<head>\n<meta charset=\"utf-8\">\n\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-<title>{}</title>{STYLE}\n</head>\n<body>\n{}\n</body>\n</html>\n",
+<title>{}</title>{STYLE}\n</head>\n<body>\n\
+<nav class=\"top\"><a href=\"/\">搜索</a><a href=\"/review\">审核队列</a></nav>\n{}\n</body>\n</html>\n",
         html_escape(title),
         body
     )
@@ -145,25 +167,118 @@ fn excerpt(body: &str) -> String {
     first_line.chars().take(60).collect()
 }
 
-async fn detail(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+// ---- M2-7：审核队列 ----
+
+/// `GET /review`：pending 与 conflict 两段列表（conflict 行附矛盾 reason，
+/// 取版本链最近一条的 reason——audit 标记 / 状态翻转时落在版本链上）。
+async fn review(State(st): State<Arc<AppState>>) -> Response {
     let lt = Arc::clone(&st.lt);
-    let m = match tokio::task::spawn_blocking(move || lt.get(&id)).await {
-        Ok(Ok(Some(m))) => m,
-        Ok(Ok(None)) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Html(page(
-                    "未找到 · 灵台",
-                    "<h1>未找到该记忆</h1>\n<p><a href=\"/\">← 返回搜索</a></p>",
-                )),
+    let res = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<(Vec<Memory>, Vec<(Memory, Option<String>)>)> {
+            // 读路径走 store 列表（同 REST /api/memories 既有路径，不涉索引同步）
+            let pending = lt.store.list_memories(
+                None,
+                Some(&MemoryStatus::Pending),
+                None,
+                REVIEW_LIMIT,
+            )?;
+            let conflicts_raw = lt.store.list_memories(
+                None,
+                Some(&MemoryStatus::Conflict),
+                None,
+                REVIEW_LIMIT,
+            )?;
+            let mut conflicts = Vec::with_capacity(conflicts_raw.len());
+            for m in conflicts_raw {
+                let reason = lt
+                    .versions_of(&m.id)?
+                    .last()
+                    .and_then(|(_, _, r, _)| r.clone());
+                conflicts.push((m, reason));
+            }
+            anyhow::Ok((pending, conflicts))
+        },
+    )
+    .await;
+    let (pending, conflicts) = match res {
+        Ok(Ok(x)) => x,
+        Ok(Err(e)) => return crate::api::error_response(e),
+        Err(e) => return crate::api::error_response(anyhow::Error::new(e)),
+    };
+    let pending_rows: Vec<(Memory, Option<String>)> =
+        pending.into_iter().map(|m| (m, None)).collect();
+    let body = format!(
+        "<h1>审核队列</h1>\n\
+<h2>待审核（pending）</h2>\n{}\n\
+<h2>矛盾待裁决（conflict）</h2>\n{}",
+        render_queue(&pending_rows, "暂无待审核记忆。", false),
+        render_queue(&conflicts, "暂无矛盾记忆。", true),
+    );
+    Html(page("审核队列 · 灵台", &body)).into_response()
+}
+
+/// 审核队列一段：每行标题链接、type、时间、来源数；`with_reason` 时附矛盾 reason。
+fn render_queue(rows: &[(Memory, Option<String>)], empty_msg: &str, with_reason: bool) -> String {
+    if rows.is_empty() {
+        return format!("<p class=\"meta\">{empty_msg}</p>\n");
+    }
+    let mut out = String::from("<ul class=\"hits\">\n");
+    for (m, reason) in rows {
+        let title = m.title.clone().unwrap_or_else(|| excerpt(&m.body));
+        let reason_line = if with_reason {
+            format!(
+                "<span class=\"meta\">矛盾原因：{}</span>\n",
+                html_escape(reason.as_deref().unwrap_or("（未记录）"))
             )
-                .into_response();
-        }
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "<li>\n<a class=\"title\" href=\"/memories/{id}\">{title}</a>\n\
+<span class=\"meta\">{type_} · {at} · 来源 {n}</span>\n{reason_line}</li>\n",
+            id = html_escape(&m.id),
+            title = html_escape(&title),
+            type_ = html_escape(m.type_.as_str()),
+            at = html_escape(&m.modified_at),
+            n = m.sources.len(),
+        ));
+    }
+    out.push_str("</ul>\n");
+    out
+}
+
+// ---- 详情页（M1 只读字段 + M2 编辑 / 状态操作 / 版本历史） ----
+
+async fn detail(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    detail_response(&st, &id, None).await
+}
+
+/// 详情页渲染（GET 与 POST 错误路径共用）。`error` 非空时页首给错误横幅、
+/// 状态码 400；记忆不存在 → 既有 404 页。
+async fn detail_response(st: &Arc<AppState>, id: &str, error: Option<&str>) -> Response {
+    let lt = Arc::clone(&st.lt);
+    let id = id.to_string();
+    let res = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<Option<(Memory, Vec<(i64, String, Option<String>, String)>)>> {
+            let Some(m) = lt.get(&id)? else {
+                return Ok(None);
+            };
+            Ok(Some((m, lt.versions_of(&id)?)))
+        },
+    )
+    .await;
+    let (m, versions) = match res {
+        Ok(Ok(Some(x))) => x,
+        Ok(Ok(None)) => return not_found_response(),
         Ok(Err(e)) => return crate::api::error_response(e),
         Err(e) => return crate::api::error_response(anyhow::Error::new(e)),
     };
 
     let title = m.title.clone().unwrap_or_else(|| excerpt(&m.body));
+    let banner = match error {
+        Some(msg) => format!("<p class=\"error\">操作失败：{}</p>\n", html_escape(msg)),
+        None => String::new(),
+    };
     let row = |k: &str, v: String| format!("<tr><th>{k}</th><td>{v}</td></tr>\n");
     let mut table = String::from("<table class=\"fields\">\n");
     table.push_str(&row("id", html_escape(&m.id)));
@@ -178,13 +293,312 @@ async fn detail(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Resp
     table.push_str(&row("modified_at", html_escape(&m.modified_at)));
     table.push_str("</table>\n");
 
+    let latest_reason = versions.last().and_then(|(_, _, r, _)| r.clone());
     let body = format!(
-        "<h1>{}</h1>\n{table}<h2>正文</h2>\n<pre class=\"body\">{}</pre>\n\
+        "{banner}<h1>{}</h1>\n{table}<h2>正文</h2>\n<pre class=\"body\">{}</pre>\n{}{}{}\
 <p><a href=\"/\">← 返回搜索</a></p>\n",
         html_escape(&title),
-        html_escape(&m.body)
+        html_escape(&m.body),
+        edit_form(&m),
+        status_section(&m, latest_reason.as_deref()),
+        versions_table(&m.id, &versions),
     );
-    Html(page(&format!("{title} · 灵台"), &body)).into_response()
+    let code = if error.is_some() {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::OK
+    };
+    (
+        code,
+        Html(page(&format!("{title} · 灵台"), &body)),
+    )
+        .into_response()
+}
+
+/// 既有 404 详情页（M1 行为，POST 不存在 id 同样落到这里）。
+fn not_found_response() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Html(page(
+            "未找到 · 灵台",
+            "<h1>未找到该记忆</h1>\n<p><a href=\"/\">← 返回搜索</a></p>",
+        )),
+    )
+        .into_response()
+}
+
+/// 编辑表单：title/body/tags（逗号分隔）/confidence（数字输入）。
+/// 未列出的字段（type/scope/status/sources）由处理器保留旧值。
+fn edit_form(m: &Memory) -> String {
+    format!(
+        "<h2>编辑</h2>\n\
+<form class=\"edit\" method=\"post\" action=\"/ui/memories/{id}/edit\">\n\
+<input type=\"hidden\" name=\"actor\" value=\"{UI_ACTOR}\">\n\
+<label>标题<input type=\"text\" name=\"title\" value=\"{title}\"></label>\n\
+<label>正文<textarea name=\"body\" rows=\"6\">{body}</textarea></label>\n\
+<label>标签（逗号分隔）<input type=\"text\" name=\"tags\" value=\"{tags}\"></label>\n\
+<label>置信度（0–1）<input type=\"number\" name=\"confidence\" min=\"0\" max=\"1\" step=\"0.01\" value=\"{conf}\"></label>\n\
+<button type=\"submit\">保存编辑</button>\n</form>\n",
+        id = html_escape(&m.id),
+        title = html_escape(m.title.as_deref().unwrap_or("")),
+        body = html_escape(&m.body),
+        tags = html_escape(&m.tags.join(", ")),
+        conf = m.confidence,
+    )
+}
+
+/// 状态操作（按当前状态条件渲染；archived 不给翻转入口——错误记忆永不删除，
+/// 复活走版本回滚，后端守卫另有兜底）。
+fn status_section(m: &Memory, latest_reason: Option<&str>) -> String {
+    let action = |status: &str, label: &str| {
+        format!(
+            "<form class=\"inline\" method=\"post\" action=\"/ui/memories/{id}/status\">\n\
+<input type=\"hidden\" name=\"actor\" value=\"{UI_ACTOR}\">\n\
+<input type=\"hidden\" name=\"status\" value=\"{status}\">\n\
+<button type=\"submit\">{label}</button>\n</form>\n",
+            id = html_escape(&m.id),
+        )
+    };
+    let mut out = format!("<h2>状态</h2>\n<p class=\"meta\">当前状态：{}</p>\n", m.status.as_str());
+    match m.status {
+        MemoryStatus::Pending => {
+            out.push_str(&action("active", "批准（active）"));
+            out.push_str(&action("archived", "驳回（archived）"));
+        }
+        MemoryStatus::Conflict => {
+            out.push_str(&format!(
+                "<p class=\"meta\">矛盾原因：{}</p>\n",
+                html_escape(latest_reason.unwrap_or("（未记录）"))
+            ));
+            out.push_str(&action("active", "裁决通过（active）"));
+        }
+        MemoryStatus::Active => {
+            out.push_str(&action("conflict", "标记矛盾（conflict）"));
+            out.push_str(&action("archived", "归档（archived）"));
+        }
+        MemoryStatus::Archived => out.push_str(
+            "<p class=\"meta\">已归档记忆不再提供状态操作；如需恢复请从下方版本历史回滚。</p>\n",
+        ),
+    }
+    out
+}
+
+/// 版本历史表：version_no/actor/reason/at，每行带回滚表单。
+fn versions_table(id: &str, versions: &[(i64, String, Option<String>, String)]) -> String {
+    let mut out = String::from("<h2>版本历史</h2>\n");
+    if versions.is_empty() {
+        out.push_str("<p class=\"meta\">尚无版本历史。</p>\n");
+        return out;
+    }
+    out.push_str("<table class=\"fields\">\n\
+<tr><th>version</th><th>actor</th><th>reason</th><th>at</th><th>操作</th></tr>\n");
+    for (no, actor, reason, at) in versions {
+        out.push_str(&format!(
+            "<tr><td>{no}</td><td>{actor}</td><td>{reason}</td><td>{at}</td>\n\
+<td><form class=\"inline\" method=\"post\" action=\"/ui/memories/{id}/rollback\">\n\
+<input type=\"hidden\" name=\"actor\" value=\"{UI_ACTOR}\">\n\
+<input type=\"hidden\" name=\"version_no\" value=\"{no}\">\n\
+<button type=\"submit\">回滚到此版</button>\n</form></td></tr>\n",
+            actor = html_escape(actor),
+            reason = html_escape(reason.as_deref().unwrap_or("")),
+            at = html_escape(at),
+            id = html_escape(id),
+        ));
+    }
+    out.push_str("</table>\n");
+    out
+}
+
+// ---- 三个 POST 处理器：表单 → 门面 → 303 回详情（PRG） ----
+
+/// POST 统一结果：成功（303）/ 记忆不存在（404 详情页）/ 业务拒绝（400 + 横幅）。
+enum PostOutcome {
+    Done,
+    Missing,
+    Bad(String),
+}
+
+/// UI 表单 actor：空串视为缺省 `human:ui`。
+fn ui_actor(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        UI_ACTOR.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+async fn post_response(
+    st: &Arc<AppState>,
+    id: &str,
+    res: Result<anyhow::Result<PostOutcome>, tokio::task::JoinError>,
+) -> Response {
+    match res {
+        Ok(Ok(PostOutcome::Done)) => {
+            Redirect::to(&format!("/memories/{id}")).into_response()
+        }
+        Ok(Ok(PostOutcome::Missing)) => not_found_response(),
+        Ok(Ok(PostOutcome::Bad(msg))) => detail_response(st, id, Some(&msg)).await,
+        Ok(Err(e)) => crate::api::error_response(e),
+        Err(e) => crate::api::error_response(anyhow::Error::new(e)),
+    }
+}
+
+#[derive(Deserialize)]
+struct EditForm {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    tags: String,
+    #[serde(default)]
+    confidence: String,
+    #[serde(default)]
+    actor: String,
+}
+
+/// POST /ui/memories/{id}/edit：编辑 title/body/tags/confidence，
+/// 其余字段（type/scope/status/sources）保留旧值；版本链 +1。
+async fn ui_edit(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Form(f): Form<EditForm>,
+) -> Response {
+    let actor = ui_actor(&f.actor);
+    let lt = Arc::clone(&st.lt);
+    let job_id = id.clone();
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<PostOutcome> {
+        let Some(old) = lt.get(&job_id)? else {
+            return Ok(PostOutcome::Missing);
+        };
+        // confidence 留空 = 保留旧值（表单常态预填；crafted POST 可省）
+        let confidence = if f.confidence.trim().is_empty() {
+            old.confidence
+        } else {
+            match f.confidence.trim().parse::<f64>() {
+                Ok(c) => c,
+                Err(_) => {
+                    return Ok(PostOutcome::Bad(format!(
+                        "confidence 必须是 0 到 1 之间的数字，收到 {:?}",
+                        f.confidence
+                    )))
+                }
+            }
+        };
+        let title = f.title.trim();
+        let next = NewMemory {
+            type_: old.type_.clone(),
+            scope: old.scope.clone(),
+            title: if title.is_empty() {
+                None
+            } else {
+                Some(title.to_string())
+            },
+            body: f.body,
+            confidence,
+            status: old.status.clone(),
+            tags: f
+                .tags
+                .split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .collect(),
+            sources: old.sources.clone(),
+        };
+        match lt.update(&job_id, &next, &actor, "edit via UI") {
+            Ok(_) => Ok(PostOutcome::Done),
+            Err(e) => Ok(PostOutcome::Bad(e.to_string())),
+        }
+    })
+    .await;
+    post_response(&st, &id, res).await
+}
+
+#[derive(Deserialize)]
+struct StatusForm {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    actor: String,
+}
+
+/// POST /ui/memories/{id}/status（hidden `status`）：状态翻转。
+/// UI 不给 archived 翻转入口，此处守卫与 REST 端点一致（复活走 rollback）。
+async fn ui_set_status(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Form(f): Form<StatusForm>,
+) -> Response {
+    let actor = ui_actor(&f.actor);
+    let lt = Arc::clone(&st.lt);
+    let job_id = id.clone();
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<PostOutcome> {
+        let Some(old) = lt.get(&job_id)? else {
+            return Ok(PostOutcome::Missing);
+        };
+        let target = match MemoryStatus::from_str(&f.status) {
+            Ok(t) => t,
+            Err(e) => return Ok(PostOutcome::Bad(e.to_string())),
+        };
+        if old.status == MemoryStatus::Archived && target != MemoryStatus::Archived {
+            return Ok(PostOutcome::Bad(
+                "已归档记忆不能翻转状态；如需恢复请从版本历史回滚".to_string(),
+            ));
+        }
+        let reason = match (&old.status, &target) {
+            (MemoryStatus::Pending, MemoryStatus::Active) => "ui: 批准",
+            (MemoryStatus::Pending, MemoryStatus::Archived) => "ui: 驳回",
+            (MemoryStatus::Conflict, MemoryStatus::Active) => "ui: 裁决通过",
+            (MemoryStatus::Active, MemoryStatus::Conflict) => "ui: 标记矛盾",
+            (MemoryStatus::Active, MemoryStatus::Archived) => "ui: 归档",
+            _ => "ui: 状态变更",
+        };
+        match lt.set_status(&job_id, target, &actor, reason) {
+            Ok(_) => Ok(PostOutcome::Done),
+            Err(e) => Ok(PostOutcome::Bad(e.to_string())),
+        }
+    })
+    .await;
+    post_response(&st, &id, res).await
+}
+
+#[derive(Deserialize)]
+struct RollbackForm {
+    #[serde(default)]
+    version_no: String,
+    #[serde(default)]
+    actor: String,
+}
+
+/// POST /ui/memories/{id}/rollback（hidden `version_no`）：快照整体覆盖，
+/// 当前行先再快照（版本链 +1）；archived 复活的正门。
+async fn ui_rollback(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Form(f): Form<RollbackForm>,
+) -> Response {
+    let actor = ui_actor(&f.actor);
+    let lt = Arc::clone(&st.lt);
+    let job_id = id.clone();
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<PostOutcome> {
+        if lt.get(&job_id)?.is_none() {
+            return Ok(PostOutcome::Missing);
+        }
+        let Ok(version_no) = f.version_no.trim().parse::<i64>() else {
+            return Ok(PostOutcome::Bad(format!(
+                "version_no 必须是整数，收到 {:?}",
+                f.version_no
+            )));
+        };
+        match lt.rollback(&job_id, version_no, &actor) {
+            Ok(_) => Ok(PostOutcome::Done),
+            Err(e) => Ok(PostOutcome::Bad(e.to_string())),
+        }
+    })
+    .await;
+    post_response(&st, &id, res).await
 }
 
 #[cfg(test)]
