@@ -81,11 +81,13 @@ pub async fn serve_cmd(config: Option<&Path>) -> Result<()> {
     lingtai_serve::run(cfg).await
 }
 
-/// export 子命令：直连 `data_dir` 开 `Lingtai` 后 `export_md(out)`，返回导出根目录。
+/// export 子命令：直连 `data_dir` 只开底账库（`Store`）后 `export_all(out)`，
+/// 返回导出根目录。导出只需要 SQLite 底账——绝不开 `Lingtai` 门面：门面会开
+/// tantivy 索引，与运行中的 serve 抢 writer 锁（此前还会触发误清索引，见 F1）。
 pub fn export_cmd(out: Option<&Path>, data_dir: Option<&Path>) -> Result<PathBuf> {
     let data_dir = data_dir.unwrap_or_else(|| Path::new("./data"));
     let out = out.unwrap_or_else(|| Path::new("./export"));
-    let lt = lingtai_core::Lingtai::open(data_dir)
+    let store = lingtai_core::store::Store::open(&data_dir.join("lingtai.db"))
         .with_context(|| format!("open lingtai data dir {}", data_dir.display()))?;
-    lt.export_md(out)
+    lingtai_core::export::export_all(&store, out)
 }

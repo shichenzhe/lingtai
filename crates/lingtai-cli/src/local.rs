@@ -1,4 +1,9 @@
-//! 本地网关（`lingtai local`）：同进程双监听，任一退出则整体退出（`tokio::select!`）。
+//! 本地网关（`lingtai local`）：同进程双监听——stdio MCP server 与 http 反代
+//! 并发运行，任一退出则整体退出（`tokio::select!`）。
+//!
+//! 例外：http 反代 **bind 失败**（典型：本机已有一个 local 实例占着
+//! `gateway_bind`）不致命——告警后降级为仅 stdio 模式继续服务；stdio 退出
+//! 仍结束进程。
 //!
 //! - **stdio MCP server**：`MemServer` 挂 `RestBackend`，经 rmcp 的
 //!   `transport::io::stdio()`（`transport-io` feature）对外服务——本进程 stdout
@@ -29,7 +34,8 @@ fn client() -> reqwest::Client {
     reqwest::Client::new()
 }
 
-/// 运行网关：stdio MCP server 与 http 反代并发，任一退出即返回。
+/// 运行网关：stdio MCP server 与 http 反代并发，任一退出即返回；
+/// 反代 bind 失败（端口被占）仅告警降级为 stdio 单模，不退出进程。
 pub async fn run_gateway(cfg: ClientConfig) -> Result<()> {
     let base = reqwest::Url::parse(&cfg.client.server_url)
         .with_context(|| format!("parse server_url {}", cfg.client.server_url))?;
@@ -50,31 +56,40 @@ pub async fn run_gateway(cfg: ClientConfig) -> Result<()> {
         }
     };
 
-    // http 反代
-    let http_proxy = {
-        let app = proxy_router(reqwest::Url::parse(&cfg.client.server_url)?);
-        let bind = cfg.client.gateway_bind.clone();
-        async move {
-            let listener = tokio::net::TcpListener::bind(&bind)
-                .await
-                .with_context(|| format!("bind {bind}"))?;
-            tracing::info!(gateway = %bind, upstream = %cfg.client.server_url,
+    // http 反代：先 bind（在 select 之前），失败只是降级而非退出——
+    // 典型场景是本机已有另一个 local 实例占住 gateway_bind，此时本进程
+    // 作为 stdio MCP server 仍应可用，杀掉整个进程会连带断掉 stdio 会话。
+    let proxy = match tokio::net::TcpListener::bind(&cfg.client.gateway_bind).await {
+        Ok(listener) => {
+            tracing::info!(gateway = %cfg.client.gateway_bind, upstream = %cfg.client.server_url,
                 "lingtai local gateway: stdio MCP + /mcp reverse proxy");
-            axum::serve(listener, app)
-                .await
-                .context("gateway http serve")
+            let app = proxy_router(reqwest::Url::parse(&cfg.client.server_url)?);
+            Some(async move {
+                axum::serve(listener, app)
+                    .await
+                    .context("gateway http serve")
+            })
+        }
+        Err(e) => {
+            tracing::warn!(bind = %cfg.client.gateway_bind, error = %e,
+                "gateway bind failed (another lingtai local on this machine?); \
+                 running in stdio-only mode");
+            None
         }
     };
 
-    tokio::select! {
-        res = stdio_mcp => {
-            tracing::info!("stdio MCP server exited; gateway shutting down");
-            res
-        }
-        res = http_proxy => {
-            tracing::info!("gateway http exited; gateway shutting down");
-            res
-        }
+    match proxy {
+        Some(http_proxy) => tokio::select! {
+            res = stdio_mcp => {
+                tracing::info!("stdio MCP server exited; gateway shutting down");
+                res
+            }
+            res = http_proxy => {
+                tracing::info!("gateway http exited; gateway shutting down");
+                res
+            }
+        },
+        None => stdio_mcp.await,
     }
 }
 
