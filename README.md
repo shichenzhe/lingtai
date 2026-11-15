@@ -114,6 +114,11 @@ api_key = "sk-..."                        # 可选；无鉴权服务可省略
 [llm.embedding]
 base_url = "http://127.0.0.1:11434/v1"
 model = "bge-m3"
+
+[dream]
+schedule_secs = 3600      # dream 调度间隔（秒）
+default_user = "default"  # 编码产出记忆的 scope 用户（personal:<user>）
+audit_sample = 20         # 纠错级每轮随机抽查条数（0 = 关闭纠错级）
 ```
 
 **客户端配置**（`~/.lingtai/config.toml`，`lingtai config` 命令管理；文件不存在则全默认；`env LINGTAI_URL` 可覆盖 `server_url`）：
@@ -125,6 +130,15 @@ gateway_bind = "127.0.0.1:8421"        # `lingtai local` 的 http 反代监听�
 ```
 
 > 迁移说明：M1 早期版本读取 `~/.config/lingtai.toml`（同 `[client]` 格式）。M1 尚未部署、无存量数据；如本机有旧文件，把其中 `[client]` 段拷入 `~/.lingtai/config.toml` 即可（`lingtai local --config <旧文件>` 亦可直接读取）。
+
+## dream 离线固化（M2）
+
+`lingtai serve` 内置 dream 调度器（`[dream]` 配置，整段可缺省；未配置 `[llm.chat]` 时启动单次 warn 后跳过，绝不刷屏），每 `schedule_secs` 秒一轮，两级同轮先后执行：
+
+1. **编码级**（`encode_pass`）：以 `dream_state.encode_watermark` 水位扫描未处理的 transcripts，逐条（content 截断 24k chars）交 LLM 提炼为 episodic 记忆（pending、scope=`personal:<default_user>`），按 sources 中的 transcript 指针幂等判重（裁定 R-M2-3）。单条 LLM/解析失败计数跳过且水位推进（坏条不重试）；ChatClient 不可达整轮失败、水位不动、下轮重试同一批。
+2. **纠错级**（`audit_pass`，编码后同轮）：随机抽 `audit_sample` 条 active episodic 记忆（`ORDER BY RANDOM()`，无水位、每轮独立抽查），从 sources 的首个 `lt:t:<machine>:<date>:<id>` 指针取 transcript 原文（截断 24k chars）交 LLM 裁决：`contradictory` → 置 `conflict`（`set_status`，actor=`dream`，reason 前缀 `audit: `，旧行自动快照进 memory_versions，**只标记不删除**）；`consistent` / `unverifiable` 不动；transcript 缺失（指针悬空或无 `lt:t:` 来源）→ `skipped_no_transcript`。单条失败计数跳过，ChatClient 不可达整轮失败（无状态，下轮重新独立抽样）。
+
+两级各落一条 `dream.encode` / `dream.audit` 事件（actor=`dream`，报告字段入 payload）；`audit_sample = 0` 关闭纠错级。
 
 ## M1 验收口径
 

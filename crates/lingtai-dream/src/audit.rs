@@ -1,0 +1,314 @@
+//! 纠错级（audit pass，brief M2-5）：active episodic 记忆对照 transcripts
+//! 底账的随机抽查。
+//!
+//! 一轮流程：[`Store::random_active_episodic`] 抽 `sample` 条（**无水位**：
+//! 每轮独立抽查，同一条可重复命中）→ 逐条从 sources 解析第一个
+//! `lt:t:<machine>:<date>:<id>` 指针取 transcript 原文（缺失 →
+//! skipped_no_transcript）→ LLM 裁决 → contradictory 时
+//! `set_status(id, Conflict, actor="dream", reason="audit: <依据>")`（旧行
+//! 自动快照进 memory_versions；**只置 conflict 不删除**），consistent /
+//! unverifiable 不动（三种 verdict 均计入 checked）。失败分类与编码级
+//! （encode.rs）一致：单条 LLM 失败（HTTP 4xx/5xx、JSON 解析失败）→ 计数
+//! 跳过；ChatClient 不可达（连接错误）→ 整轮 `Err`（无状态，下轮重新
+//! 独立抽样）。core 同步调用一律经 spawn_blocking 阻塞池执行（沿用
+//! encode.rs 的 [`on_blocking_pool`] 约定）。
+
+use std::sync::Arc;
+
+use anyhow::Context as _;
+use lingtai_core::Lingtai;
+use lingtai_core::llm::ChatClient;
+use lingtai_core::model::{Memory, MemoryStatus, NewEvent};
+
+use crate::encode::{is_unreachable, on_blocking_pool, strip_code_fence, truncate_chars};
+
+/// 纠错级 system prompt（逐字常量，brief M2-5 指定，勿改动措辞）。
+pub const AUDIT_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆审计员。给你一条从会话流水提炼出的记忆和该流水的原文，判断记忆陈述是否与流水事实矛盾。
+verdict 取值：consistent（流水支持该记忆）/ contradictory（流水显示记忆陈述有误）/ unverifiable（流水中找不到依据）。
+输出：仅一个 JSON 对象 {\"verdict\": \"...\", \"reason\": \"一句话依据\"}，无其他文字。";
+
+/// 送 LLM 前的 transcript content 截断上限（chars，按字符边界，与编码级同额）。
+const MAX_TRANSCRIPT_CHARS: usize = 24_000;
+
+/// 纠错级单次裁决的 max_tokens（一个 verdict 对象 + 一句依据，远小于编码级）。
+const AUDIT_MAX_TOKENS: u32 = 1024;
+
+/// conflict 时 [`Store::set_status`] 的 reason 前缀（人工排查可 grep 的落款）。
+const REASON_PREFIX: &str = "audit: ";
+
+/// 纠错级一轮报告。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AuditReport {
+    pub checked: usize,
+    pub conflicts: usize,
+    pub skipped_no_transcript: usize,
+    pub skipped_parse_fail: usize,
+    pub errors: usize,
+}
+
+/// 单轮纠错：随机抽查 active episodic → 逐条对照 transcript 原文裁决 →
+/// contradictory 置 conflict。返回 `Err` 仅当整轮不可达（连接错误）或底账
+/// 读写失败——**无状态**（不设水位，Err 后下一轮重新独立抽样）。
+pub async fn audit_pass(
+    lt: Arc<Lingtai>,
+    chat: &ChatClient,
+    sample: usize,
+) -> anyhow::Result<AuditReport> {
+    let mut report = AuditReport::default();
+    if sample == 0 {
+        return Ok(report);
+    }
+    let limit = u32::try_from(sample).unwrap_or(u32::MAX);
+
+    // 随机抽样（同步 core 调用 → 阻塞池）
+    let memories = {
+        let lt = Arc::clone(&lt);
+        on_blocking_pool(move || lt.store.random_active_episodic(limit)).await?
+    };
+    let sampled = memories.len();
+    if sampled == 0 {
+        return Ok(report);
+    }
+
+    for m in &memories {
+        // sources 里的首个 transcript 指针 → 原文；指针缺失/查无此行 → 跳过
+        let transcript = match transcript_id_of(m) {
+            Some(id) => {
+                let lt = Arc::clone(&lt);
+                on_blocking_pool(move || lt.store.get_transcript(&id)).await?
+            }
+            None => None,
+        };
+        let Some(t) = transcript else {
+            tracing::debug!(memory_id = %m.id, "dream audit: no transcript behind sources; skip");
+            report.skipped_no_transcript += 1;
+            continue;
+        };
+
+        let user = serde_json::json!({
+            "memory": { "title": m.title, "body": m.body },
+            "transcript_content": truncate_chars(&t.content, MAX_TRANSCRIPT_CHARS),
+        });
+        let raw = match chat
+            .complete(AUDIT_SYSTEM_PROMPT, &user.to_string(), AUDIT_MAX_TOKENS)
+            .await
+        {
+            Ok(raw) => raw,
+            Err(e) => {
+                if is_unreachable(&e) {
+                    // 整轮不可达：Err 返回，调度层 warn 后下轮重新独立抽样
+                    anyhow::bail!(
+                        "dream audit round aborted at memory {}: chat unreachable: {e:#}",
+                        m.id
+                    );
+                }
+                // HTTP 4xx/5xx 等该条失败：计数跳过
+                tracing::warn!(memory_id = %m.id, error = %e,
+                    "dream audit: chat call failed; skip memory");
+                report.errors += 1;
+                continue;
+            }
+        };
+
+        match parse_verdict(&raw) {
+            Ok(Verdict {
+                kind: VerdictKind::Contradictory,
+                reason,
+            }) => {
+                let reason = format!("{REASON_PREFIX}{reason}");
+                let lt = Arc::clone(&lt);
+                let id = m.id.clone();
+                on_blocking_pool(move || {
+                    lt.store
+                        .set_status(&id, MemoryStatus::Conflict, "dream", &reason)?;
+                    tracing::debug!(memory_id = %id, "dream audit: contradictory; marked conflict");
+                    Ok(())
+                })
+                .await?;
+                report.checked += 1;
+                report.conflicts += 1;
+            }
+            Ok(_) => report.checked += 1, // consistent/unverifiable：不动
+            Err(e) => {
+                tracing::warn!(memory_id = %m.id, error = %e,
+                    "dream audit: LLM verdict not parseable; skip memory");
+                report.skipped_parse_fail += 1;
+            }
+        }
+    }
+
+    // 审计事件（与 dream.encode 同款：有实际抽样的轮次才落，空转/抽零不落）
+    let payload = serde_json::json!({
+        "checked": report.checked,
+        "conflicts": report.conflicts,
+        "skipped_no_transcript": report.skipped_no_transcript,
+        "skipped_parse_fail": report.skipped_parse_fail,
+        "errors": report.errors,
+    });
+    let lt = Arc::clone(&lt);
+    on_blocking_pool(move || {
+        lt.store.append_event(&NewEvent {
+            kind: "dream.audit".into(),
+            actor: "dream".into(),
+            payload,
+        })
+    })
+    .await?;
+    Ok(report)
+}
+
+/// LLM 裁决输出的形状（reason 缺省容忍为空串）。
+#[derive(serde::Deserialize)]
+struct RawVerdict {
+    verdict: String,
+    #[serde(default)]
+    reason: String,
+}
+
+/// verdict 取值（brief 指定三种，其余按解析失败计）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerdictKind {
+    Consistent,
+    Contradictory,
+    Unverifiable,
+}
+
+/// 解析后的裁决。
+#[derive(Debug)]
+struct Verdict {
+    kind: VerdictKind,
+    reason: String,
+}
+
+/// 从 sources 解析首个 `lt:t:<machine>:<date>:<id>` 指针的 transcript id
+/// （最后一个 `:` 之后的段，rsplit 对机器名/日期含 `:` 也稳）。无此类来源
+/// 或 id 段为空（畸形指针）→ None → skipped_no_transcript。
+fn transcript_id_of(m: &Memory) -> Option<String> {
+    m.sources
+        .iter()
+        .find(|s| s.starts_with("lt:t:"))
+        .and_then(|s| s.rsplit(':').next())
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
+/// 解析裁决 JSON：先剥离可选围栏（复用编码级 [`strip_code_fence`]），
+/// 再校验 verdict 取值；坏 JSON / 未知 verdict 均为解析失败
+/// （skipped_parse_fail，不误伤记忆也不误报 conflict）。
+fn parse_verdict(raw: &str) -> anyhow::Result<Verdict> {
+    let v: RawVerdict = serde_json::from_str(strip_code_fence(raw))
+        .context("LLM output is not a verdict JSON object")?;
+    let kind = match v.verdict.as_str() {
+        "consistent" => VerdictKind::Consistent,
+        "contradictory" => VerdictKind::Contradictory,
+        "unverifiable" => VerdictKind::Unverifiable,
+        other => anyhow::bail!("unknown verdict: {other:?}"),
+    };
+    Ok(Verdict {
+        kind,
+        reason: v.reason,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lingtai_core::model::{MemoryType, TranscriptRecord};
+
+    fn mem_with_sources(sources: &[&str]) -> Memory {
+        Memory {
+            id: "01jdz0aaaaaaaaaaaaaaaaaaaaaa".into(),
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some("t".into()),
+            body: "正文".into(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: sources.iter().map(|s| s.to_string()).collect(),
+            created_at: "2026-11-15T00:00:00.000000000Z".into(),
+            modified_at: "2026-11-15T00:00:00.000000000Z".into(),
+            last_accessed_at: None,
+        }
+    }
+
+    #[test]
+    fn system_prompt_constant_locked() {
+        // 常量逐字在位（brief 全文）；关键措辞抽样锁定
+        assert!(AUDIT_SYSTEM_PROMPT.starts_with("你是 LingTai 灵台的记忆审计员"));
+        assert!(AUDIT_SYSTEM_PROMPT.contains("consistent（流水支持该记忆）"));
+        assert!(AUDIT_SYSTEM_PROMPT.contains("contradictory（流水显示记忆陈述有误）"));
+        assert!(AUDIT_SYSTEM_PROMPT.contains("unverifiable（流水中找不到依据）"));
+        assert!(AUDIT_SYSTEM_PROMPT.contains("仅一个 JSON 对象"));
+        assert!(AUDIT_SYSTEM_PROMPT.contains(r#"{"verdict": "...", "reason": "一句话依据"}"#));
+    }
+
+    #[test]
+    fn transcript_id_takes_first_lt_t_pointer_last_segment() {
+        let m = mem_with_sources(&[
+            "lt:file:notes/x.md",
+            "lt:t:mac-1:2026-11-15:01jdz0aaaaaaaaaaaaaaaaaaaaaa",
+            "lt:t:mac-2:2026-11-16:01jdz0bbbbbbbbbbbbbbbbbbbbbb",
+        ]);
+        assert_eq!(
+            transcript_id_of(&m).as_deref(),
+            Some("01jdz0aaaaaaaaaaaaaaaaaaaaaa"),
+            "取首个 lt:t: 指针的 id 段"
+        );
+        // 无 lt:t: 指针 → None
+        assert_eq!(transcript_id_of(&mem_with_sources(&["lt:file:x.md"])), None);
+        assert_eq!(transcript_id_of(&mem_with_sources(&[])), None);
+        // 畸形指针（id 段为空）→ None
+        assert_eq!(transcript_id_of(&mem_with_sources(&["lt:t:"])), None);
+    }
+
+    #[test]
+    fn parse_verdict_accepts_bare_fenced_and_defaulted_reason() {
+        let v = parse_verdict(r#"{"verdict":"contradictory","reason":"流水显示用 npm"}"#).unwrap();
+        assert_eq!(v.kind, VerdictKind::Contradictory);
+        assert_eq!(v.reason, "流水显示用 npm");
+        // ```json 围栏 + 尾随 ```：正常解析
+        let fenced =
+            parse_verdict("```json\n{\"verdict\":\"consistent\",\"reason\":\"ok\"}\n```").unwrap();
+        assert_eq!(fenced.kind, VerdictKind::Consistent);
+        // 无语言标注围栏 + 前后空白 + reason 缺省（容忍为空串）
+        let bare = parse_verdict("  ```\n{\"verdict\":\"unverifiable\"}\n```  ").unwrap();
+        assert_eq!(bare.kind, VerdictKind::Unverifiable);
+        assert_eq!(bare.reason, "");
+    }
+
+    #[test]
+    fn parse_verdict_rejects_bad_json_and_unknown_verdict() {
+        let e = parse_verdict("not json").unwrap_err();
+        assert!(e.to_string().contains("not a verdict JSON object"), "{e:#}");
+        let e = parse_verdict(r#"{"verdict":"bogus"}"#).unwrap_err();
+        assert!(e.to_string().contains("unknown verdict"), "{e:#}");
+        // 编码级输出形状（JSON 数组）在纠错级是坏输出
+        assert!(parse_verdict(r#"[{"body":"..."}]"#).is_err());
+        // verdict 非字符串（类型错）同样解析失败
+        assert!(parse_verdict(r#"{"verdict":1}"#).is_err());
+    }
+
+    #[test]
+    fn transcript_record_shape_unused_guard() {
+        // 保持 TranscriptRecord 构造可用性说明：audit 不直接消费 TranscriptRecord
+        // 的 machine/date 段（只取末段 id），此测试锁死该理解不漂移。
+        let t = TranscriptRecord {
+            id: "01jdz0cccccccccccccccccccccc".into(),
+            at: "2026-11-15T08:00:00.000000000Z".into(),
+            machine: "mac-1".into(),
+            project: "p".into(),
+            session_id: "s".into(),
+            agent: "claude-code".into(),
+            content: "c".into(),
+        };
+        let mut m = mem_with_sources(&[]);
+        m.sources = vec![format!(
+            "lt:t:{}:{}:{}",
+            t.machine,
+            t.at.split('T').next().unwrap_or(""),
+            t.id
+        )];
+        assert_eq!(transcript_id_of(&m).as_deref(), Some(t.id.as_str()));
+    }
+}

@@ -38,8 +38,9 @@ pub struct LlmCfg {
     pub embedding: Option<EmbedCfg>,
 }
 
-/// dream 离线固化配置（`[dream]`，M2-4 起可选）。本任务接
-/// `schedule_secs`/`default_user`；`audit_sample` 预留给审计抽样（后续任务）。
+/// dream 离线固化配置（`[dream]`，M2-4 起可选）。编码级接
+/// `schedule_secs`/`default_user`；纠错级（M2-5）接 `audit_sample`
+/// （每轮 encode 后同轮随机抽查的 active episodic 条数，0 = 关闭）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default)]
 pub struct DreamCfg {
@@ -47,7 +48,7 @@ pub struct DreamCfg {
     pub schedule_secs: u64,
     /// 无归属 transcript 编码出的记忆的默认 scope 用户（`personal:<user>`）。
     pub default_user: String,
-    /// 审计抽样数（预留）。
+    /// 纠错级每轮随机抽查条数（无水位，每轮独立抽样；0 = 关闭纠错级）。
     pub audit_sample: usize,
 }
 

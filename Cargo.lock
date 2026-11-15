@@ -1441,6 +1441,7 @@ dependencies = [
  "anyhow",
  "lingtai-core",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

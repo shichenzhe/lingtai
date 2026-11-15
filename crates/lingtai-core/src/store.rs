@@ -348,6 +348,27 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// 随机抽取 `n` 条 active 的 episodic 记忆（`ORDER BY RANDOM() LIMIT n`）。
+    /// M2-5 纠错级（dream audit）的抽查入口：无水位语义，每轮独立抽样
+    /// （同一条可被连续多轮命中；置 conflict 后自然退出抽样池）。
+    pub fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_COLS} FROM memories
+             WHERE type = ?1 AND status = ?2
+             ORDER BY RANDOM() LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(
+            params![
+                MemoryType::Episodic.as_str(),
+                MemoryStatus::Active.as_str(),
+                n
+            ],
+            row_to_memory,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// 读取 dream 水位/状态键（v3 `dream_state` 表）。
     pub fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
         let conn = self.conn.lock().unwrap();
@@ -811,6 +832,45 @@ mod tests {
         assert!(s.memories_by_source("01jdz0aaaaaaaaaaaaaaaaaaaaaa").unwrap().is_empty());
         assert!(s.memories_by_source("lt:t:mac-1:2026-11-16").unwrap().is_empty());
         assert!(s.memories_by_source(&format!("lt:t:mac-1:2026-11-15:{}", m3.id)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn random_active_episodic_filters_type_status_and_limit() {
+        // M2-5 纠错级抽查入口：只抽 active episodic，LIMIT 生效，0 → 空
+        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let mut a1 = nm("active episodic 甲");
+        a1.status = MemoryStatus::Active;
+        let a1 = s.add_memory(&a1).unwrap();
+        let mut a2 = nm("active episodic 乙");
+        a2.status = MemoryStatus::Active;
+        let a2 = s.add_memory(&a2).unwrap();
+        let _pending = s
+            .add_memory(&nm("pending episodic（默认状态，不可抽中）"))
+            .unwrap();
+        let mut conflict = nm("conflict episodic");
+        conflict.status = MemoryStatus::Conflict;
+        s.add_memory(&conflict).unwrap();
+        let mut sem = nm("active semantic 语义记忆至少十个字符");
+        sem.type_ = MemoryType::Semantic;
+        sem.status = MemoryStatus::Active;
+        s.add_memory(&sem).unwrap();
+
+        assert!(s.random_active_episodic(0).unwrap().is_empty(), "n=0 → 空");
+        let one = s.random_active_episodic(1).unwrap();
+        assert_eq!(one.len(), 1, "LIMIT n 生效");
+        let eligible = [a1.id.clone(), a2.id.clone()];
+        assert!(eligible.contains(&one[0].id));
+        let all = s.random_active_episodic(10).unwrap();
+        assert_eq!(
+            all.len(),
+            2,
+            "只抽 active episodic（pending/conflict/semantic 排除）"
+        );
+        assert!(
+            all.iter()
+                .all(|m| m.type_ == MemoryType::Episodic && m.status == MemoryStatus::Active)
+        );
+        assert!(all.iter().any(|m| m.id == a1.id) && all.iter().any(|m| m.id == a2.id));
     }
 
     #[test]

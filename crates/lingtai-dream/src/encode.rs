@@ -181,8 +181,8 @@ pub async fn encode_pass(
 
 /// 在阻塞线程池上跑一段同步 core 工作（sqlite/tantivy 均为阻塞调用，
 /// 直接在 async 上下文执行会拖慢同 runtime 的 API 请求；
-/// 参照 lingtai-mcp direct.rs 的包裹约定）。
-async fn on_blocking_pool<T, F>(f: F) -> anyhow::Result<T>
+/// 参照 lingtai-mcp direct.rs 的包裹约定）。crate 内共享（audit.rs 复用）。
+pub(crate) async fn on_blocking_pool<T, F>(f: F) -> anyhow::Result<T>
 where
     F: FnOnce() -> anyhow::Result<T> + Send + 'static,
     T: Send + 'static,
@@ -231,7 +231,8 @@ fn parse_items(raw: &str, scope: &str, source: &str) -> anyhow::Result<Vec<NewMe
 
 /// 剥离可选的整段代码围栏：前导 ``` / ```<lang> 行与尾随 ``` 行
 /// （trim 后判断）。无围栏时原样返回——裸 JSON 与真正的坏输出不受影响。
-fn strip_code_fence(raw: &str) -> &str {
+/// crate 内共享（audit.rs 的 verdict JSON 同样容忍围栏，brief M2-5）。
+pub fn strip_code_fence(raw: &str) -> &str {
     let t = raw.trim();
     let Some(rest) = t.strip_prefix("```") else {
         return t;
@@ -247,8 +248,8 @@ fn strip_code_fence(raw: &str) -> &str {
 
 /// 错误链中是否为 reqwest 连接类失败（连不上/DNS）——整轮不可达的判据。
 /// HTTP 4xx/5xx 由 [`ChatClient::complete`] 以文本 bail，不含 reqwest::Error，
-/// 天然落入"单条失败推进"分支。
-fn is_unreachable(e: &anyhow::Error) -> bool {
+/// 天然落入"单条失败推进"分支。crate 内共享（audit.rs 复用同一分类）。
+pub(crate) fn is_unreachable(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         c.downcast_ref::<reqwest::Error>()
             .is_some_and(reqwest::Error::is_connect)
@@ -256,7 +257,8 @@ fn is_unreachable(e: &anyhow::Error) -> bool {
 }
 
 /// 截断到前 `n` 个字符（按字符边界，不切碎 UTF-8；与 core::llm 同语义）。
-fn truncate_chars(s: &str, n: usize) -> &str {
+/// crate 内共享（audit.rs 的 transcript_content 同额截断）。
+pub(crate) fn truncate_chars(s: &str, n: usize) -> &str {
     match s.char_indices().nth(n) {
         Some((i, _)) => &s[..i],
         None => s,

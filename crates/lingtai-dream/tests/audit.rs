@@ -1,0 +1,376 @@
+//! 纠错级（audit_pass）行为测试（brief M2-5 七场景）：wiremock 假 chat 与
+//! tempdir 库，覆盖 contradictory 置 conflict（versions 快照 + reason 前缀）、
+//! consistent/unverifiable 不动、transcript 缺失跳过、围栏 verdict 解析、
+//! 坏 JSON / HTTP 5xx 计数跳过 vs 整轮不可达 Err、sample=0 空报告，
+//! 以及请求形状（prompt 逐字、user JSON、24k 截断）与 dream.audit 事件。
+
+use std::sync::Arc;
+
+use lingtai_core::Lingtai;
+use lingtai_core::llm::{ChatCfg, ChatClient};
+use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory, NewTranscript};
+use lingtai_dream::audit::AUDIT_SYSTEM_PROMPT;
+use lingtai_dream::{AuditReport, audit_pass};
+use serde_json::json;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// 假 chat：对 `/chat/completions` 恒回 `assistant_content`（200）。
+/// 不设 expect 次数：sample=0 / 无 active episodic 轮次不会触达 LLM，
+/// drop 校验不得因此报错。
+async fn chat_returning(assistant_content: &str) -> (MockServer, ChatClient) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant", "content": assistant_content}}]
+        })))
+        .mount(&server)
+        .await;
+    let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
+    (server, chat)
+}
+
+fn chat_cfg(base: &str) -> ChatCfg {
+    ChatCfg {
+        base_url: base.to_string(),
+        model: "test-chat-model".to_string(),
+        api_key: None,
+    }
+}
+
+/// 整轮不可达路径：端口 1 属特权端口且在临时端口范围之外，直连必拒绝。
+/// `with_no_proxy` 直连避免系统代理把"连接被拒"改写成 HTTP 502。
+fn dead_chat() -> ChatClient {
+    ChatClient::new(&chat_cfg("http://127.0.0.1:1/v1"))
+        .unwrap()
+        .with_no_proxy()
+        .unwrap()
+}
+
+fn upsert_transcript(lt: &Lingtai, content: &str) -> lingtai_core::model::TranscriptRecord {
+    lt.store
+        .upsert_transcript(&NewTranscript {
+            machine: "mac-1".into(),
+            project: "lingtai".into(),
+            session_id: "s-1".into(),
+            agent: "claude-code".into(),
+            content: content.into(),
+        })
+        .unwrap()
+}
+
+/// 一条 active episodic 记忆，sources 指向给定 transcript（`lt:t:<machine>:<date>:<id>`）。
+fn active_memory(
+    lt: &Lingtai,
+    title: &str,
+    body: &str,
+    transcript: Option<&lingtai_core::model::TranscriptRecord>,
+) -> lingtai_core::model::Memory {
+    let sources = transcript
+        .map(|t| {
+            let date = t.at.split('T').next().unwrap_or("");
+            format!("lt:t:{}:{}:{}", t.machine, date, t.id)
+        })
+        .unwrap_or_else(|| "lt:t:mac-1:2026-11-15:01jdz0doesnotexist000000".into());
+    lt.add(NewMemory {
+        type_: MemoryType::Episodic,
+        scope: "personal:hjx".into(),
+        title: Some(title.into()),
+        body: body.into(),
+        confidence: 0.8,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![sources],
+    })
+    .unwrap()
+}
+
+/// 直查 memory_versions（version_no, actor, reason）：audit 置 conflict 时的
+/// 快照/actor/reason 断言用（store 无版本读取 API，测试以独立连接只读直查；
+/// WAL 模式允许与 Lingtai 实例并发读，路径按 open 约定 `<data_dir>/lingtai.db`）。
+fn versions_of(data_dir: &std::path::Path, memory_id: &str) -> Vec<(i64, String, String)> {
+    let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT version_no, actor, reason FROM memory_versions
+             WHERE memory_id = ?1 ORDER BY version_no ASC",
+        )
+        .unwrap();
+    stmt.query_map([memory_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn contradictory_flips_to_conflict_with_version_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t = upsert_transcript(
+        &lt,
+        r#"[{"role":"user","content":"我们敲定用 npm 管依赖"}]"#,
+    );
+    let m = active_memory(&lt, "选型 pnpm", "本仓库统一用 pnpm 管理依赖。", Some(&t));
+
+    let (server, chat) = chat_returning(
+        r#"{"verdict":"contradictory","reason":"流水显示实际敲定的是 npm 而非 pnpm"}"#,
+    )
+    .await;
+
+    let rep = audit_pass(Arc::clone(&lt), &chat, 5).await.unwrap();
+    assert_eq!(
+        rep,
+        AuditReport {
+            checked: 1,
+            conflicts: 1,
+            skipped_no_transcript: 0,
+            skipped_parse_fail: 0,
+            errors: 0,
+        }
+    );
+
+    // 记忆置 conflict（不删除），versions 落 1 条快照：actor="dream"、reason 前缀 "audit: "
+    let got = lt.store.get_memory(&m.id).unwrap().unwrap();
+    assert_eq!(
+        got.status,
+        MemoryStatus::Conflict,
+        "矛盾记忆只置 conflict 不删除"
+    );
+    assert_eq!(got.body, m.body, "正文不动（仅状态位）");
+    let versions = versions_of(dir.path(), &m.id);
+    assert_eq!(versions.len(), 1, "versions 应 +1");
+    assert_eq!(versions[0].0, 1);
+    assert_eq!(versions[0].1, "dream");
+    assert_eq!(
+        versions[0].2, "audit: 流水显示实际敲定的是 npm 而非 pnpm",
+        "reason 前缀 \"audit: \" + LLM 依据"
+    );
+
+    // dream.audit 事件落库（actor="dream"，报告字段入 payload）
+    let events = lt.store.list_recent_events(5).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|(_, kind, actor, _)| kind == "dream.audit" && actor == "dream")
+    );
+
+    // 请求形状：system=AUDIT_SYSTEM_PROMPT（逐字）；user=JSON {memory:{title,body}, transcript_content}
+    let reqs = server.received_requests().await.expect("captured requests");
+    assert_eq!(reqs.len(), 1);
+    let body: serde_json::Value = reqs[0].body_json().expect("json body");
+    assert_eq!(body["messages"][0]["role"], "system");
+    assert_eq!(
+        body["messages"][0]["content"].as_str(),
+        Some(AUDIT_SYSTEM_PROMPT)
+    );
+    let user: serde_json::Value =
+        serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(user["memory"]["title"], json!("选型 pnpm"));
+    assert_eq!(
+        user["memory"]["body"],
+        json!("本仓库统一用 pnpm 管理依赖。")
+    );
+    assert_eq!(
+        user["transcript_content"],
+        json!(r#"[{"role":"user","content":"我们敲定用 npm 管依赖"}]"#)
+    );
+}
+
+#[tokio::test]
+async fn consistent_and_unverifiable_leave_memory_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t = upsert_transcript(&lt, "会话内容：统一用 pnpm");
+    let m = active_memory(&lt, "选型", "本仓库统一用 pnpm 管理依赖。", Some(&t));
+
+    // consistent：不动
+    let (_s, chat) = chat_returning(r#"{"verdict":"consistent","reason":"流水支持"}"#).await;
+    let rep = audit_pass(Arc::clone(&lt), &chat, 5).await.unwrap();
+    assert_eq!(rep.checked, 1);
+    assert_eq!(rep.conflicts, 0);
+    let got = lt.store.get_memory(&m.id).unwrap().unwrap();
+    assert_eq!(got.status, MemoryStatus::Active);
+    assert!(
+        versions_of(dir.path(), &m.id).is_empty(),
+        "consistent 不落版本快照"
+    );
+
+    // unverifiable（换一轮独立抽查，记忆仍 active 可再命中）：同样不动
+    let (_s2, chat2) = chat_returning(r#"{"verdict":"unverifiable","reason":"找不到依据"}"#).await;
+    let rep2 = audit_pass(Arc::clone(&lt), &chat2, 5).await.unwrap();
+    assert_eq!(rep2.checked, 1);
+    assert_eq!(rep2.conflicts, 0);
+    let got2 = lt.store.get_memory(&m.id).unwrap().unwrap();
+    assert_eq!(got2.status, MemoryStatus::Active);
+    assert!(versions_of(dir.path(), &m.id).is_empty());
+}
+
+#[tokio::test]
+async fn missing_transcript_counts_skipped_no_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // sources 指向不存在的 transcript id
+    let dangling = active_memory(&lt, "悬空", "来源指向已被覆盖删除的 transcript。", None);
+    // sources 完全没有 lt:t: 指针（无从对照）
+    let no_pointer = lt
+        .add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some("无指针".into()),
+            body: "手工录入、无 transcript 来源的记忆。".into(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec!["lt:file:notes/x.md".into()],
+        })
+        .unwrap();
+
+    let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
+    let rep = audit_pass(Arc::clone(&lt), &chat, 10).await.unwrap();
+    assert_eq!(
+        rep,
+        AuditReport {
+            checked: 0,
+            conflicts: 0,
+            skipped_no_transcript: 2,
+            skipped_parse_fail: 0,
+            errors: 0,
+        }
+    );
+    // 不触达 LLM，两条均不动
+    assert!(server.received_requests().await.unwrap().is_empty());
+    for id in [&dangling.id, &no_pointer.id] {
+        let got = lt.store.get_memory(id).unwrap().unwrap();
+        assert_eq!(got.status, MemoryStatus::Active);
+        assert!(versions_of(dir.path(), id).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn fenced_verdict_json_is_parsed_not_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t = upsert_transcript(&lt, "会话内容");
+    let m = active_memory(
+        &lt,
+        "围栏",
+        "模型把 verdict JSON 包在围栏里也要能解析。",
+        Some(&t),
+    );
+
+    let (_s, chat) = chat_returning(
+        "```json\n{\"verdict\":\"contradictory\",\"reason\":\"流水与记忆陈述相反\"}\n```",
+    )
+    .await;
+    let rep = audit_pass(Arc::clone(&lt), &chat, 5).await.unwrap();
+    assert_eq!(rep.checked, 1);
+    assert_eq!(rep.conflicts, 1, "围栏包裹的 verdict 正常解析并生效");
+    assert_eq!(rep.skipped_parse_fail, 0);
+    let got = lt.store.get_memory(&m.id).unwrap().unwrap();
+    assert_eq!(got.status, MemoryStatus::Conflict);
+    assert_eq!(
+        versions_of(dir.path(), &m.id)[0].2,
+        "audit: 流水与记忆陈述相反"
+    );
+}
+
+#[tokio::test]
+async fn bad_json_counts_parse_fail_and_memory_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t = upsert_transcript(&lt, "会话内容");
+    let m = active_memory(&lt, "坏输出", "LLM 输出坏 JSON 时该条跳过。", Some(&t));
+
+    let (_s, chat) = chat_returning("这不是 JSON 对象（坏输出演示）").await;
+    let rep = audit_pass(Arc::clone(&lt), &chat, 5).await.unwrap();
+    assert_eq!(rep.skipped_parse_fail, 1);
+    assert_eq!(rep.checked, 0);
+    let got = lt.store.get_memory(&m.id).unwrap().unwrap();
+    assert_eq!(got.status, MemoryStatus::Active);
+    assert!(versions_of(dir.path(), &m.id).is_empty());
+}
+
+#[tokio::test]
+async fn llm_5xx_counts_error_but_unreachable_errs_round() {
+    // HTTP 5xx：该条失败（errors 计数），记忆不动
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t = upsert_transcript(&lt, "第一条内容");
+    let m = active_memory(&lt, "五佰", "上游 5xx 时该条跳过不计入 checked。", Some(&t));
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("upstream boom"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
+    let rep = audit_pass(Arc::clone(&lt), &chat, 5).await.unwrap();
+    assert_eq!(rep.errors, 1);
+    assert_eq!(rep.checked, 0);
+    assert_eq!(
+        lt.store.get_memory(&m.id).unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
+
+    // ChatClient 整轮不可达（连接被拒）→ Err
+    let dead = dead_chat();
+    let err = audit_pass(Arc::clone(&lt), &dead, 5).await.unwrap_err();
+    assert!(
+        err.to_string().contains(&m.id),
+        "整轮失败错误应携带中断处的记忆 id：{err:#}"
+    );
+}
+
+#[tokio::test]
+async fn sample_zero_returns_empty_report_without_llm_or_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t = upsert_transcript(&lt, "会话内容");
+    active_memory(&lt, "抽零", "sample=0 时不得抽样也不得调用 LLM。", Some(&t));
+
+    let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
+    let rep = audit_pass(Arc::clone(&lt), &chat, 0).await.unwrap();
+    assert_eq!(rep, AuditReport::default(), "sample=0 → 全零报告");
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(
+        !lt.store
+            .list_recent_events(5)
+            .unwrap()
+            .iter()
+            .any(|(_, kind, _, _)| kind == "dream.audit"),
+        "空转轮不落 dream.audit 事件"
+    );
+}
+
+#[tokio::test]
+async fn long_transcript_truncated_to_24k_chars_in_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let content = "字".repeat(30_000);
+    let t = upsert_transcript(&lt, &content);
+    active_memory(
+        &lt,
+        "长文",
+        "超长 transcript 送审前截断到 24k chars。",
+        Some(&t),
+    );
+
+    let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"ok"}"#).await;
+    let rep = audit_pass(Arc::clone(&lt), &chat, 5).await.unwrap();
+    assert_eq!(rep.checked, 1);
+
+    let reqs = server.received_requests().await.expect("captured requests");
+    let body: serde_json::Value = reqs[0].body_json().expect("json body");
+    let user: serde_json::Value =
+        serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+    let content = user["transcript_content"].as_str().unwrap();
+    assert_eq!(
+        content.chars().count(),
+        24_000,
+        "transcript_content 截断到 24_000 chars"
+    );
+    assert!(content.chars().all(|c| c == '字'));
+}

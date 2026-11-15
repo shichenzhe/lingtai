@@ -136,3 +136,72 @@ async fn dream_scheduler_without_chat_skips_and_writes_nothing() {
     );
     task.abort();
 }
+
+#[tokio::test]
+async fn dream_scheduler_runs_audit_after_encode_same_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let t_id = upsert_transcript(&state.lt); // 编码级有活干（LLM 回 verdict JSON → parse_fail，不产新记忆）
+
+    // 一条 active episodic，sources 指向该 transcript → 纠错级样本
+    let m = state
+        .lt
+        .add(lingtai_core::model::NewMemory {
+            type_: lingtai_core::model::MemoryType::Episodic,
+            scope: "personal:default".into(),
+            title: Some("选型".into()),
+            body: "统一用 pnpm 管理依赖。".into(),
+            confidence: 0.8,
+            status: lingtai_core::model::MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![format!("lt:t:mac-1:2026-11-15:{t_id}")],
+        })
+        .unwrap();
+
+    // 同一 mock 服务：encode 收到 verdict JSON → parse_fail（水位照推）；
+    // audit 收到 contradictory → 置 conflict（证明 encode 后同轮跑了 audit）
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant",
+                "content": "{\"verdict\":\"contradictory\",\"reason\":\"流水显示用 npm\"}"}}]
+        })))
+        .mount(&server)
+        .await;
+
+    let mut cfg = ServeConfig::default();
+    cfg.dream.schedule_secs = 1;
+    cfg.dream.audit_sample = 5;
+    cfg.llm.chat = Some(ChatCfg {
+        base_url: server.uri(),
+        model: "test-chat-model".into(),
+        api_key: None,
+    });
+
+    let task = spawn_dream_scheduler(state.clone(), &cfg);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = state.lt.store.get_memory(&m.id).unwrap().unwrap().status;
+        if status == lingtai_core::model::MemoryStatus::Conflict {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "10s 内纠错级应把矛盾记忆置 conflict（encode 后同轮执行 audit）"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // dream.audit 事件随轮落库
+    assert!(
+        state
+            .lt
+            .store
+            .list_recent_events(10)
+            .unwrap()
+            .iter()
+            .any(|(_, kind, actor, _)| kind == "dream.audit" && actor == "dream"),
+        "调度轮应落 dream.audit 事件"
+    );
+    task.abort();
+}
