@@ -1560,6 +1560,76 @@ async fn patch_body_change_reembeds_vector() {
 }
 
 #[tokio::test]
+async fn ui_edit_and_rollback_reembed_vectors() {
+    // 终审 Important-1 补齐：UI 编辑/回滚改写 title/body 后内联重嵌
+    // （与 REST PATCH 对称，向量行不再停留在旧文本）；嵌入失败不阻断 303
+    // 由 embedder 未配置的既有 UI 流测试隐式覆盖（embed_memory 空转），
+    // 此处锁定成功路的向量覆盖。
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    // 编辑后文本（title 表单保持不变）
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .and(body_json(serde_json::json!({
+            "model": "test-embed-model",
+            "input": ["固定标题\n\nUI编辑后的正文内容"],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"index": 0, "embedding": [0.7, 0.3]}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 回滚到 v1（原始 body 复原）后的文本
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .and(body_json(serde_json::json!({
+            "model": "test-embed-model",
+            "input": ["固定标题\n\nUI原始正文内容"],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"index": 0, "embedding": [0.9, 0.1]}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (lt, app) = state_with_embedder(dir.path(), Some(embedder_for(&server.uri())));
+    let m = lt
+        .add(ui_mem("固定标题", "UI原始正文内容", MemoryStatus::Active))
+        .unwrap();
+    assert!(
+        lt.store.get_all_vectors().unwrap().is_empty(),
+        "lt.add 直连不嵌入（起点为空）"
+    );
+
+    // UI 编辑改 body → 303 且向量行已是编辑后文本的嵌入
+    let resp = post_form(
+        &app,
+        &format!("/ui/memories/{}/edit", m.id),
+        "title=固定标题&body=UI编辑后的正文内容",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let vecs = lt.store.get_all_vectors().unwrap();
+    assert_eq!(vecs.len(), 1, "UI 编辑后应已内联重嵌（终审 Important-1）");
+    assert_eq!(vecs[0].2, vec![0.7, 0.3], "向量应为编辑后文本的嵌入");
+
+    // UI 回滚到 v1 → 303 且向量行被回滚后文本重嵌覆盖（不新增行）
+    let resp = post_form(
+        &app,
+        &format!("/ui/memories/{}/rollback", m.id),
+        "version_no=1",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let vecs = lt.store.get_all_vectors().unwrap();
+    assert_eq!(vecs.len(), 1, "重嵌覆盖同一向量行，不得新增");
+    assert_eq!(vecs[0].2, vec![0.9, 0.1], "向量应为回滚后文本的嵌入");
+    server.verify().await;
+}
+
+#[tokio::test]
 async fn rest_search_uses_hybrid_vector_recall() {
     // 与 core 同款语义近邻场景，经 REST /api/search 验证 hybrid 接线：
     // 查询与 A 零 BM25 词重叠，仅向量路可召回
@@ -1668,6 +1738,30 @@ async fn embed_backfill_endpoint_reports_and_idempotent() {
 
 // ---- M2-10：POST /api/memories/upsert-by-source（watch 跨机同步的哑 upsert）----
 
+/// 当前 epoch + 余量（保证新于测试运行时刻新建条目的 modified_at）。
+fn fresh_mtime() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+        + 100.0
+}
+
+/// 播种一条带 `lt:file:` source 的 active 条目（模拟他机已推送）。
+fn upsert_seed(lt: &Lingtai, source: &str, body: &str) -> lingtai_core::model::Memory {
+    lt.add(NewMemory {
+        type_: MemoryType::Episodic,
+        scope: "personal:hjx".into(),
+        title: Some("服务端标题".into()),
+        body: body.into(),
+        confidence: 0.6,
+        status: MemoryStatus::Active,
+        tags: vec!["auto-memory".into()],
+        sources: vec![source.into()],
+    })
+    .unwrap()
+}
+
 #[tokio::test]
 async fn upsert_by_source_creates_then_updates_with_reembed() {
     let dir = tempfile::tempdir().unwrap();
@@ -1730,11 +1824,15 @@ async fn upsert_by_source_creates_then_updates_with_reembed() {
     assert_eq!(vecs[0].2, vec![0.1, 0.2]);
 
     // 同 source 改 body → update：created=false + id 不变 + modified_at 前进 + 重嵌
+    // （mtime 必须新于条目 modified_at——R-M2-15 起服务端对陈旧 mtime 拒更新）
     let resp = post_json(
         &app,
         "/api/memories/upsert-by-source",
-        r#"{"source":"lt:file:memories/x.md","title":"文件标题","body":"第二版文件正文",
-            "type":"episodic","scope":"personal:hjx","tags":["auto-memory"],"mtime":1763000005.0}"#,
+        &format!(
+            r#"{{"source":"lt:file:memories/x.md","title":"文件标题","body":"第二版文件正文",
+                "type":"episodic","scope":"personal:hjx","tags":["auto-memory"],"mtime":{}}}"#,
+            fresh_mtime()
+        ),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1754,6 +1852,112 @@ async fn upsert_by_source_creates_then_updates_with_reembed() {
     assert_eq!(vecs2.len(), 1, "重嵌覆盖同一向量行，不得新增");
     assert_eq!(vecs2[0].2, vec![0.9, 0.1]);
     server.verify().await;
+}
+
+#[tokio::test]
+async fn upsert_by_source_rejects_stale_push_when_entry_newer() {
+    // R-M2-15 服务端 mtime 终审仲裁（终审 Important-2）：条目 modified_at 新于
+    // 请求 mtime 且内容不同 → 拒更新（skipped_stale=true）——客户端列表窗口
+    // （LIST_LIMIT 截断）之外的盲推不再覆盖服务端较新内容
+    let dir = tempfile::tempdir().unwrap();
+    let (lt, app) = state_with_embedder(dir.path(), None);
+    let m = upsert_seed(&lt, "lt:file:memories/stale.md", "服务端较新的正文");
+
+    // mtime=1.0（远早于条目 modified_at）且 body 不同 → 陈旧推送
+    let resp = post_json(
+        &app,
+        "/api/memories/upsert-by-source",
+        r#"{"source":"lt:file:memories/stale.md","title":"旧标题","body":"离线机器的过时正文",
+            "type":"episodic","scope":"personal:hjx","tags":["auto-memory"],"mtime":1.0}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["id"], m.id.as_str());
+    assert_eq!(v["created"], false);
+    assert_eq!(v["skipped_stale"], true, "陈旧推送必须显式拒更新：{v}");
+
+    let m2 = lt.get(&m.id).unwrap().unwrap();
+    assert_eq!(m2.body, "服务端较新的正文", "服务端 body 不得被旧内容覆盖");
+    assert_eq!(m2.title.as_deref(), Some("服务端标题"), "title 同样不动");
+    assert_eq!(m2.modified_at, m.modified_at, "拒更新不得 bump modified_at");
+    assert_eq!(
+        lt.versions_of(&m.id).unwrap().len(),
+        0,
+        "拒更新不得留版本快照"
+    );
+}
+
+#[tokio::test]
+async fn upsert_by_source_updates_when_push_fresher() {
+    // 仲裁放行路：请求 mtime 新于条目 modified_at → 照常 update（既有行为不变）
+    let dir = tempfile::tempdir().unwrap();
+    let (lt, app) = state_with_embedder(dir.path(), None);
+    let m = upsert_seed(&lt, "lt:file:memories/fresh.md", "服务端过时正文");
+
+    let resp = post_json(
+        &app,
+        "/api/memories/upsert-by-source",
+        &format!(
+            r#"{{"source":"lt:file:memories/fresh.md","title":"新标题","body":"本地较新的正文",
+                "type":"episodic","scope":"personal:hjx","tags":["auto-memory"],"mtime":{}}}"#,
+            fresh_mtime()
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["id"], m.id.as_str());
+    assert_eq!(v["created"], false);
+    assert_eq!(v["skipped_stale"], false, "新鲜推送照常更新：{v}");
+
+    let m2 = lt.get(&m.id).unwrap().unwrap();
+    assert_eq!(m2.body, "本地较新的正文", "新者（推送）胜出");
+    assert_eq!(m2.title.as_deref(), Some("新标题"));
+    assert!(m2.modified_at > m.modified_at, "正常更新 modified_at 前进");
+    assert_eq!(lt.versions_of(&m.id).unwrap().len(), 1, "update 留版本快照");
+}
+
+#[tokio::test]
+async fn upsert_by_source_same_body_is_noop_without_bump() {
+    // 内容相同 → no-op（内容比对守门优先于时间仲裁：即便 mtime 更新，
+    // 同内容也绝不产生假更新 / 不 bump modified_at / 不留版本）
+    let dir = tempfile::tempdir().unwrap();
+    let (lt, app) = state_with_embedder(dir.path(), None);
+    let m = upsert_seed(&lt, "lt:file:memories/same.md", "两侧一致正文");
+
+    let resp = post_json(
+        &app,
+        "/api/memories/upsert-by-source",
+        &format!(
+            r#"{{"source":"lt:file:memories/same.md","title":"两侧一致正文","body":"两侧一致正文",
+                "type":"episodic","scope":"personal:hjx","tags":["auto-memory"],"mtime":{}}}"#,
+            fresh_mtime()
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["id"], m.id.as_str());
+    assert_eq!(v["created"], false);
+    assert_eq!(v["skipped_stale"], false, "同内容是 no-op 而非拒更新：{v}");
+
+    let m2 = lt.get(&m.id).unwrap().unwrap();
+    assert_eq!(m2.body, "两侧一致正文");
+    assert_eq!(
+        m2.title.as_deref(),
+        Some("服务端标题"),
+        "no-op 整体不动（title 亦然）"
+    );
+    assert_eq!(
+        m2.modified_at, m.modified_at,
+        "同内容不得 bump modified_at（防回环）"
+    );
+    assert_eq!(
+        lt.versions_of(&m.id).unwrap().len(),
+        0,
+        "同内容不得留版本快照"
+    );
 }
 
 #[tokio::test]

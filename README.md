@@ -123,6 +123,7 @@ lingtai watch --dir /path/to/dir --debounce-ms 2000 --pull-secs 30
 - **Claude Code 接入**：把 Claude Code 设置的 `autoMemoryDirectory` 与 `[client] memory_dir` 指向**同一目录**（即该目录下的 `memories/` 子树），Claude Code 写的 auto memory 会被 watch 推到 serve，其他机器 `lingtai watch` 拉回本地同目录，Claude Code 即可直接读到。
 - **类型映射**（收紧规则）：仅 `<dir>/memories/**.md` 同步为 **episodic** 记忆（source=`lt:file:<相对路径>`、tags=`["auto-memory"]`、title=首个 `# ` 标题行或文件名、body=全文原样、status=active、confidence=0.6）；**其余一律忽略**——含根目录 `MEMORY.md`（列表视图，不属同步语料）与其他未知路径。
 - **防回环**（内容比对守门）：两侧内容相同 → 双向 no-op（不写盘、不上传）；内容不同 → 时间新者胜（文件 mtime vs 条目 modified_at），输者仅 warn。不做裸 mtime 推拉——pull 落盘会推高文件 mtime，若无内容比对会与下一轮 push 互相"更新"形成死循环。服务器条目 body 即比较基准，无侧车状态文件。
+- **服务端终审仲裁**（R-M2-15）：push 落库前服务端以请求 `mtime` 与条目 `modified_at` 做最终仲裁——条目较新且内容不同 → 拒更新（响应 `skipped_stale: true`，watch 据此 warn「服务端较新已保留」：本地文件不动，等服务端内容经下一轮 pull 落盘）；内容相同 → no-op（不 bump `modified_at`、不留版本）。客户端 pull 列表窗口（前 200 条截断）之外的条目会被盲推，由此兜底——旧内容绝不覆盖服务端较新条目。
 - **守护行为**：启动先做一次全量对齐（**先 pull 后 push**——pull 自带时间仲裁，离线机器的旧文件不会在仲裁前盲推覆盖服务端较新内容；本地较新的内容随后由 push 扫描推上去，与 watcher 注册无缝衔接）；此后文件变更经 notify 防抖（`--debounce-ms`）触发 push，每 `--pull-secs` 秒 pull 一轮服务端更新。单次 push/pull 失败仅 warn，下一轮重试。
 - **删除不传播**：本地删文件不会删服务端条目（记忆"只翻转不删除"的既有语义；不再需要的条目走审核端点置 archived）。同理，条目被审核置 archived 后，对应文件的后续编辑不会自动生效（upsert 保持条目 archived 状态、pull 只拉 active——保持人工归档决定，需要恢复走审核端点/回滚）。
 
@@ -194,7 +195,7 @@ watch_scope = "personal:default"       # `lingtai watch` 同步的 scope
 3. **条件精排**：仅配置 `[llm.reranker]` 时，把融合序前 20 条送 TEI 形状的 `/rerank`（`{query, texts}` → `[{index, score}]`）改写顺序；rerank 失败仅 warn、保持融合序。非 TEI 形状的内网 rerank 服务暂不支持——不配置该段即不精排（defer，不阻塞）。
 4. **降级铁则**：未配置 `[llm.embedding]` → 等价纯 BM25；查询嵌入失败 → warn 后纯 BM25；任何检索失败不因向量路而放大。
 
-**嵌入时机**：REST `POST /api/memories` 与 MCP `mem_add` 在 add 成功后内联 await 重嵌（失败仅 warn——save 永不因嵌入失败而失败）；`PATCH` 改 title/body 后同样内联重新嵌入（覆盖向量行）；`POST /api/memories/upsert-by-source`（watch 同步的哑 upsert）在 add/update 后同样内联嵌入；dream 编码级每条记忆 add 后 `tokio::spawn` 后台嵌入（批处理不串行等嵌入）。嵌入文本 = `title + 空行 + body`。
+**嵌入时机**：REST `POST /api/memories` 与 MCP `mem_add` 在 add 成功后内联 await 重嵌（失败仅 warn——save 永不因嵌入失败而失败）；`PATCH` 改 title/body 后同样内联重新嵌入（覆盖向量行）；Web UI 编辑（`/ui/memories/{id}/edit`）与版本回滚（`/ui/memories/{id}/rollback`）在写成功后同样内联重嵌（失败仅 warn，不阻断 303 重定向）；`POST /api/memories/upsert-by-source`（watch 同步，服务端 mtime 仲裁）在 add/update 后同样内联嵌入（同内容 no-op 与陈旧拒更新两分支内容未变、不重嵌）；dream 编码级每条记忆 add 后 `tokio::spawn` 后台嵌入（批处理不串行等嵌入）。嵌入文本 = `title + 空行 + body`。
 
 **回填**：历史记忆与嵌入失败漏掉的行用 `lingtai embed` 补齐（幂等，可重复执行）：
 

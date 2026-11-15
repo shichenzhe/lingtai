@@ -6,6 +6,9 @@
 //! 时间新者胜（文件 mtime vs 条目 modified_at），输者仅 warn。绝不做裸
 //! mtime→mtime 的推拉（pull 落盘会推高文件 mtime → 下轮 push"更新" →
 //! 服务器 modified_at 再涨 → 死循环）。
+//! push 另有服务端终审仲裁（R-M2-15）：列表窗口之外的条目客户端查不到而
+//! 盲推时，服务端以请求 mtime 拒掉陈旧推送（`skipped_stale=true`）——本地
+//! warn 后不动文件，等服务端内容经 pull 落盘。
 //!
 //! 类型映射（Ruling R-M2-11，收紧）：仅 `memories/**.md` → episodic；
 //! **其余一律忽略**（含根 MEMORY.md 与未知路径，debug 日志说明）。
@@ -35,7 +38,8 @@ pub enum PushOutcome {
     /// 内容与服务端一致 → no-op（防回环：不上传，不推高 modified_at）
     NoChange,
     /// 服务端条目较新（modified_at > 文件 mtime）→ 本地输：跳过上传仅 warn
-    /// （时间新者胜的 push 侧，R-M2-12 对称保护）
+    /// （时间新者胜的 push 侧，R-M2-12 对称保护；R-M2-15 起服务端终审仲裁
+    /// 判负时——skipped_stale=true——同样落此结果：不改本地文件等 pull 落盘）
     SkippedStale,
     /// 映射规则忽略（非 `memories/**.md`）
     SkippedIgnore,
@@ -130,16 +134,20 @@ fn is_safe_rel(rel: &str) -> bool {
     !rel.is_empty() && !rel.starts_with('/') && !rel.contains('\\') && !rel.split('/').any(|s| s == "..")
 }
 
-/// upsert-by-source 端点响应：`{"id": <ULID>, "created": bool}`。
+/// upsert-by-source 端点响应：`{"id": <ULID>, "created": bool,
+/// "skipped_stale": bool}`（R-M2-15 新增字段，旧服务端缺省 false——向后兼容）。
 #[derive(Debug, Deserialize)]
 struct UpsertResponse {
     id: String,
     created: bool,
+    #[serde(default)]
+    skipped_stale: bool,
 }
 
-/// 同步单个文件到服务端（哑 upsert；时间仲裁不在本函数——服务端只认内容）。
-/// 内容比对守门（R-M2-12）：先查同 source 的服务端条目，body 相同 →
-/// NoChange 不上传（pull 落盘推高的 mtime 不会在本侧变成一次假"更新"）。
+/// 同步单个文件到服务端。客户端先行内容比对 + 时间仲裁（R-M2-12），服务端
+/// 以请求 mtime 做终审仲裁（R-M2-15，兜底客户端列表窗口截断导致的盲推）：
+/// 响应 `skipped_stale=true` 时本地输——warn 后不改本地文件，等服务端内容
+/// 经下一轮 pull 落盘。
 pub async fn push_file(
     client: &reqwest::Client,
     base: &reqwest::Url,
@@ -205,6 +213,14 @@ pub async fn push_file(
         .json()
         .await
         .context("decode /api/memories/upsert-by-source response")?;
+    // R-M2-15 服务端终审仲裁：skipped_stale=true = 服务端条目较新（mtime 新于
+    // 本文件）已保留 → 本地输，仅 warn；不改本地文件（push 绝不反向写盘），
+    // 等服务端内容经下一轮 pull 落盘
+    if upsert.skipped_stale {
+        tracing::warn!(rel = %rel, id = %upsert.id,
+            "watch push: 服务端较新已保留（skipped_stale）；本地文件不动，等下一轮 pull 落盘");
+        return Ok(PushOutcome::SkippedStale);
+    }
     tracing::info!(rel = %rel, id = %upsert.id, created = upsert.created, "watch push: uploaded");
     Ok(PushOutcome::Uploaded)
 }
@@ -706,6 +722,57 @@ mod tests {
         assert_eq!(out, PushOutcome::Uploaded, "本地较新时应照常上传");
         let m2 = lt.get(&m.id).unwrap().unwrap();
         assert_eq!(m2.body, "本地较新的编辑内容\n", "新者（本地）应胜出");
+    }
+
+    #[tokio::test]
+    async fn push_file_server_side_stale_guard_warns_and_keeps_server() {
+        // R-M2-15 服务端终审仲裁的客户端行为：条目不在客户端列表窗口内
+        // （此处以不同 scope 模拟 LIST_LIMIT 截断后的盲推——客户端查不到
+        // 既有条目而无条件 POST）→ 服务端 skipped_stale=true 拒更新 →
+        // 客户端 warn「服务端较新已保留」并返回 SkippedStale：本地文件
+        // 不动（绝不反向写盘），等服务端内容经下一轮 pull 落盘
+        let data = tempfile::tempdir().unwrap();
+        let memdir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let base = spawn_serve(Arc::clone(&lt)).await;
+        let client = http();
+
+        // 本地旧文件（mtime T1）→ sleep → 服务端较新条目（modified_at T2 > T1，
+        // scope 与客户端查询不同 → 客户端 scoped 列表看不到，触发盲推路径）
+        write_file(memdir.path(), "memories/hidden.md", "本地过时的旧正文\n");
+        std::thread::sleep(Duration::from_millis(30));
+        lt.add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:other".into(),
+            title: Some("他机新标题".into()),
+            body: "他机已推送的新正文".into(),
+            confidence: 0.6,
+            status: MemoryStatus::Active,
+            tags: vec![AUTO_TAG.into()],
+            sources: vec![source_of("memories/hidden.md")],
+        })
+        .unwrap();
+
+        let out = push_file(&client, &base, memdir.path(), SCOPE, "memories/hidden.md")
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            PushOutcome::SkippedStale,
+            "服务端 skipped_stale=true 应映射为 SkippedStale（warn 后跳过）"
+        );
+        // 本地文件不动：push 绝不反向写盘，等服务端内容经 pull 落盘
+        assert_eq!(
+            read_file(memdir.path(), "memories/hidden.md"),
+            "本地过时的旧正文\n"
+        );
+        // 服务端条目保持他机的新内容（未被盲推的旧内容覆盖）
+        let ids = lt
+            .store
+            .memories_by_source("lt:file:memories/hidden.md")
+            .unwrap();
+        let m = lt.get(&ids[0]).unwrap().unwrap();
+        assert_eq!(m.body, "他机已推送的新正文");
     }
 
     // ---- pull_once ----

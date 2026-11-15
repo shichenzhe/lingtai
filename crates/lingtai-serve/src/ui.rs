@@ -513,6 +513,15 @@ async fn ui_edit(
         }
     })
     .await;
+    // 写成功后内联重嵌（终审 Important-1 补齐：与 REST PATCH 同款，嵌入文本
+    // = title+\n\n+body，编辑改写后向量行不再停留在旧文本）；失败仅 warn——
+    // 绝不阻断 303 重定向（embedder 未配置时空转）
+    if matches!(&res, Ok(Ok(PostOutcome::Done))) {
+        if let Err(e) = st.lt.embed_memory(&id).await {
+            tracing::warn!(memory_id = %id, error = %e,
+                "re-embed after UI edit failed; vector stale until next backfill");
+        }
+    }
     post_response(&st, &id, res).await
 }
 
@@ -598,6 +607,14 @@ async fn ui_rollback(
         }
     })
     .await;
+    // 回滚整体覆盖 title/body → 同样内联重嵌（终审 Important-1 补齐，与
+    // REST PATCH/UI 编辑同款）；失败仅 warn 不阻断 303
+    if matches!(&res, Ok(Ok(PostOutcome::Done))) {
+        if let Err(e) = st.lt.embed_memory(&id).await {
+            tracing::warn!(memory_id = %id, error = %e,
+                "re-embed after UI rollback failed; vector stale until next backfill");
+        }
+    }
     post_response(&st, &id, res).await
 }
 
