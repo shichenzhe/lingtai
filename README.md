@@ -16,7 +16,7 @@ lingtai/
 │   ├── lingtai-core/   # 纯库：model（类型/状态机/schema）、store（SQLite DAO）、index（tantivy）、export（Markdown 导出）
 │   ├── lingtai-mcp/    # MCP 工具（mem_search / mem_get / mem_add / mem_capture）+ RestBackend / DirectBackend
 │   ├── lingtai-serve/  # axum：REST /api + MCP /mcp + 只读 UI / + 快照备份
-│   └── lingtai-cli/    # 二进制 lingtai：serve | local | save | search | get | index | export | config | doctor
+│   └── lingtai-cli/    # 二进制 lingtai：serve | local | save | search | get | index | export | gen | config | doctor
 ├── config.example.toml # serve 配置示例
 ├── integrations/claude-code/  # Claude Code 接入物（hooks / settings / 记忆规范）
 └── data/               # 运行时数据目录（gitignore）
@@ -72,7 +72,7 @@ transcript 归档语义（M2 起）：`kind="transcript"` 的 capture（SessionE
 
 ## CLI 参考
 
-二进制名 `lingtai`（`crates/lingtai-cli`）。客户端命令（save/search/get/index/local/doctor）按 `LINGTAI_URL` 环境变量 > `~/.lingtai/config.toml` > 内置默认的优先级定位服务端。全局选项：`-l/--log-level <error|warn|info|debug|trace>`（缺省 `warn`，日志一律走 stderr）与 `--config <PATH>`（客户端配置文件路径覆盖）。
+二进制名 `lingtai`（`crates/lingtai-cli`）。客户端命令（save/search/get/index/gen/local/doctor）按 `LINGTAI_URL` 环境变量 > `~/.lingtai/config.toml` > 内置默认的优先级定位服务端。全局选项：`-l/--log-level <error|warn|info|debug|trace>`（缺省 `warn`，日志一律走 stderr）与 `--config <PATH>`（客户端配置文件路径覆盖）。
 
 | 子命令 | 参数 | 说明 |
 |---|---|---|
@@ -83,10 +83,28 @@ transcript 归档语义（M2 起）：`kind="transcript"` 的 capture（SessionE
 | `lingtai get <ID>` | | 按 id 读取单条记忆，打印 JSON；未命中退出码 1 |
 | `lingtai index` | `--scope <SCOPE>`（缺省 `personal:default`）、`--max-lines <N>`（缺省 200） | 打印 scope 索引视图（MEMORY.md 列表文本，原文无前后缀） |
 | `lingtai export` | `--out <DIR>`（缺省 `./export`）、`--data-dir <DIR>`（缺省 `./data`） | 直连数据目录导出 Markdown（不走 REST） |
+| `lingtai gen` | `--target <agents-md\|cursor-rules>`（必填）、`--out <PATH>`、`--scope <SCOPE>` | 从 active 记忆生成 Agent 规则文件（走 REST，见下节） |
 | `lingtai config` | `init` / `show` / `set <KEY> <VALUE>` | 客户端配置管理（key：`server_url`、`gateway_bind`，写 `[client]` section） |
 | `lingtai doctor` | | 连通性检测：GET `/api/index` + POST `/mcp` initialize 握手，表格输出 OK/FAIL；任一失败退出码 1 |
 
 `--type` 取值：`episodic | semantic | procedural | feedback | user`。
+
+### `lingtai gen`：Agent 规则文件生成（M2）
+
+把 serve 里 **active** 的 semantic（规则）与 procedural（流程）记忆渲染成 Agent 可直接消费的规则文件。gen 是纯 REST 消费方（`GET /api/memories?type=&status=active&scope=&limit=200`，semantic 与 procedural 各拉一次，limit 固定 200），不直连数据目录：
+
+```bash
+export LINGTAI_URL=http://127.0.0.1:8420
+lingtai gen --target agents-md                 # 写 ./AGENTS.md
+lingtai gen --target agents-md --scope team:eng --out docs/AGENTS.md
+lingtai gen --target cursor-rules              # 写 ./.cursor/rules/lingtai-<id>.md
+```
+
+- `--target agents-md`：单文件，头部 `# LingTai Agent Memories` + 元信息行（scope 或 `all scopes`、条目数），正文分 `## 规则（semantic）` / `## 流程（procedural）` 两节（空节写「（无）」）；每条 `### <标题>` + 正文 + 尾行 `> 来源: <id>`（可回查底账）。
+- `--target cursor-rules`：每条一文件 `<out>/lingtai-<id>.md`（id 为 ULID，文件名安全），frontmatter 仅 `description` 一键（无 paths/triggers），stdout 汇总打印全部生成路径与总数。
+- `--scope` 省略时跨全部 scope（该查询参数整个不传）；pending/conflict/archived 记忆一律不参与生成。
+- 0 条 active 记忆：agents-md 仍写文件（两节均「（无）」）；cursor-rules 打印 0 条、不创建输出目录。
+- 无标题的条目以正文前 30 字作展示标题（与 search 表格同口径）。
 
 ## 配置参考
 

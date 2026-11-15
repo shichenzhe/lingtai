@@ -2,7 +2,7 @@
 //! 占用 stdout，且 save/search/get/index 的 stdout 是数据通道）+ 同步命令分发。
 //! 异步命令各自建 tokio Runtime（参照 shu-rust-cli-starter 的同步 main）。
 //!
-//! 客户端命令（save/search/get/index/local/doctor）的服务端定位统一走
+//! 客户端命令（save/search/get/index/gen/local/doctor）的服务端定位统一走
 //! `config::settings::resolve_client`（`LINGTAI_URL` env > settings 文件 > 默认）。
 //!
 //! 子命令与 flag 名是跨任务契约（hooks、验收脚本依赖），禁止改名。
@@ -72,6 +72,11 @@ fn main() -> anyhow::Result<()> {
             let root = cli::commands::serve::export_cmd(out.as_deref(), data_dir.as_deref())?;
             println!("{}", root.display());
         }
+        Command::Gen {
+            target,
+            out,
+            scope,
+        } => cli::commands::r#gen::execute(target, out, scope, cli.config.as_deref())?,
         Command::Config { command } => {
             cli::commands::config::execute(command, cli.config.as_deref())?
         }

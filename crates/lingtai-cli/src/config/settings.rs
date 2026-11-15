@@ -1,7 +1,7 @@
 //! 客户端配置（`~/.lingtai/config.toml`）：参照 shu-rust-cli-starter 的
 //! config/settings.rs（load/load_from/save/init/set/display/skeleton + 0600 权限）。
 //!
-//! 服务端定位的解析优先级（save/search/get/index/local/doctor 共用同一函数
+//! 服务端定位的解析优先级（save/search/get/index/gen/local/doctor 共用同一函数
 //! [`resolve_client`]）：`LINGTAI_URL` env > 配置文件 > 内置默认。
 
 use anyhow::{Context, Result};

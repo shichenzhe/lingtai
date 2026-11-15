@@ -14,7 +14,7 @@ pub struct Cli {
     #[arg(short, long, global = true, value_enum, default_value = "warn")]
     pub log_level: LogLevel,
 
-    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml；save/search/get/index/local/doctor/config 生效）
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml；save/search/get/index/gen/local/doctor/config 生效）
     ///
     /// 注意：serve/local 子命令另带同名 --config 且语义不同——serve 的是服务端 TOML
     /// （[server]/[storage]/[backup]），local 的是网关客户端配置文件；跟在子命令后的
@@ -97,6 +97,18 @@ pub enum Command {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
+    /// 从 active 记忆生成 Agent 规则文件（AGENTS.md / Cursor rules；REST 拉取）
+    Gen {
+        /// 生成目标：agents-md | cursor-rules
+        #[arg(long, value_enum)]
+        target: GenTarget,
+        /// 输出路径（agents-md 是文件，缺省 ./AGENTS.md；cursor-rules 是目录，缺省 ./.cursor/rules）
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// scope 过滤（缺省跨全部 scope）
+        #[arg(long)]
+        scope: Option<String>,
+    },
     /// 客户端配置管理（写 ~/.lingtai/config.toml 的 [client] section）
     Config {
         #[command(subcommand)]
@@ -124,6 +136,17 @@ pub enum LogLevel {
     Info,
     Debug,
     Trace,
+}
+
+/// gen 子命令的生成目标（flag 值是对外契约，见 commands/gen.rs）。
+#[derive(Debug, clap::ValueEnum, Clone)]
+pub enum GenTarget {
+    /// 单文件 AGENTS.md（规则/流程两分节）
+    #[value(name = "agents-md")]
+    AgentsMd,
+    /// Cursor rules 目录（每条 active 记忆一文件 lingtai-<id>.md）
+    #[value(name = "cursor-rules")]
+    CursorRules,
 }
 
 impl From<LogLevel> for tracing::Level {
@@ -194,6 +217,38 @@ mod tests {
         // clap 将子命令级 --config 回填到 global 槽位；serve 分发只用子命令绑定，
         // 顶层客户端语义不受影响（serve 不读客户端配置）。
         assert_eq!(cli.config, Some(PathBuf::from("/srv.toml")));
+    }
+
+    #[test]
+    fn gen_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "lingtai",
+            "gen",
+            "--target",
+            "cursor-rules",
+            "--out",
+            "/tmp/rules",
+            "--scope",
+            "team:eng",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Gen { target, out, scope } => {
+                assert!(matches!(target, GenTarget::CursorRules));
+                assert_eq!(out, Some(PathBuf::from("/tmp/rules")));
+                assert_eq!(scope.as_deref(), Some("team:eng"));
+            }
+            other => panic!("应解析为 Gen，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gen_target_is_required_and_rejects_unknown_value() {
+        assert!(Cli::try_parse_from(["lingtai", "gen"]).is_err(), "target 必填");
+        assert!(
+            Cli::try_parse_from(["lingtai", "gen", "--target", "bogus"]).is_err(),
+            "未知 target 取值应拒绝"
+        );
     }
 
     #[test]

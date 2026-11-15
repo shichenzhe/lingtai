@@ -1,0 +1,527 @@
+//! gen 子命令：从 serve 的 active 记忆渲染 Agent 规则文件
+//! （`AGENTS.md` / Cursor rules）。gen 是 CLI 远程消费方——**只走 REST**
+//! （T6 的列表端点 `GET /api/memories`），绝不直连 Store。
+//!
+//! - 数据获取：semantic 与 procedural 各一次请求（端点单 type），均
+//!   `status=active`、`limit=200`；`--scope` 省略时**整个 query 参数不传**
+//!   （端点对空串参数报 400——绝不传空串；CLI 侧把空白 scope 归一为省略）。
+//! - agents-md：单文件，`## 规则（semantic）` / `## 流程（procedural）`
+//!   两分节，空节写「（无）」；0 条仍写文件。
+//! - cursor-rules：每条一文件 `<out>/lingtai-<id>.md`（frontmatter 仅
+//!   `description` 一键，无 paths 无 triggers）；0 条不建目录。
+//! - 服务端定位与 doctor 同链：`resolve_client`（`LINGTAI_URL` env >
+//!   `~/.lingtai/config.toml` > 默认）+ 两次请求共享一个超时 Client。
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use lingtai_mcp::MemoryDto;
+
+use crate::cli::args::GenTarget;
+use crate::config::settings::resolve_client;
+
+/// agents-md 缺省输出文件（cwd 下）。
+pub const DEFAULT_AGENTS_MD: &str = "AGENTS.md";
+/// cursor-rules 缺省输出目录（cwd 下）。
+pub const DEFAULT_CURSOR_RULES_DIR: &str = ".cursor/rules";
+/// 列表拉取上限（对外契约：与端点缺省 100 不同，gen 固定 200）。
+const LIST_LIMIT: usize = 200;
+/// 两次列表请求共用的整体超时（doctor 同款共享超时 Client 模式；
+/// limit=200 的响应体大于 doctor 的探活请求，放宽到 10s）。
+const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// gen 子命令入口：解析服务端地址后走 [`run`]。
+pub fn execute(
+    target: GenTarget,
+    out: Option<PathBuf>,
+    scope: Option<String>,
+    settings_path: Option<&Path>,
+) -> Result<()> {
+    let client = resolve_client(settings_path)?;
+    let base = reqwest::Url::parse(&client.server_url)
+        .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", client.server_url))?;
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(run(target, out, scope.as_deref(), &base))
+}
+
+/// 拉取 + 渲染 + 落盘 + stdout 汇总（execute 与测试共用；`base` 指向 serve 根）。
+pub(crate) async fn run(
+    target: GenTarget,
+    out: Option<PathBuf>,
+    scope: Option<&str>,
+    base: &reqwest::Url,
+) -> Result<()> {
+    // 空白 scope 视为省略（跨全部 scope）——绝不把空串发给端点（400 语义）
+    let scope = scope.map(str::trim).filter(|s| !s.is_empty());
+    let http = reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .build()
+        .context("构造 HTTP 客户端失败")?;
+    let semantic = fetch_active(&http, base, "semantic", scope).await?;
+    let procedural = fetch_active(&http, base, "procedural", scope).await?;
+    let total = semantic.len() + procedural.len();
+
+    match target {
+        GenTarget::AgentsMd => {
+            let path = out.unwrap_or_else(|| PathBuf::from(DEFAULT_AGENTS_MD));
+            std::fs::write(&path, render_agents_md(&semantic, &procedural, scope))
+                .with_context(|| format!("写 {} 失败", path.display()))?;
+            println!("已生成 {}（{} 条 active 记忆）", path.display(), total);
+        }
+        GenTarget::CursorRules => {
+            let dir = out.unwrap_or_else(|| PathBuf::from(DEFAULT_CURSOR_RULES_DIR));
+            let paths = write_cursor_rules(&semantic, &procedural, &dir)?;
+            for p in &paths {
+                println!("{}", p.display());
+            }
+            println!(
+                "共生成 {} 个规则文件（scope: {}）",
+                paths.len(),
+                scope.unwrap_or("all scopes")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `GET /api/memories?type=<t>&status=active[&scope=<s>]&limit=200` → Dto 列表。
+/// scope 为 None 时整个参数不传（空串参数是端点的 400 语义）。
+async fn fetch_active(
+    http: &reqwest::Client,
+    base: &reqwest::Url,
+    type_: &str,
+    scope: Option<&str>,
+) -> Result<Vec<MemoryDto>> {
+    let mut url = base.join("/api/memories").context("join /api/memories")?;
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("type", type_);
+        q.append_pair("status", "active");
+        if let Some(s) = scope {
+            q.append_pair("scope", s);
+        }
+        q.append_pair("limit", &LIST_LIMIT.to_string());
+    }
+    let resp = http
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("GET /api/memories（type={type_}&status=active）"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        bail!("GET /api/memories failed (type={type_}, status=active): {status}: {body}");
+    }
+    resp.json::<Vec<MemoryDto>>()
+        .await
+        .with_context(|| format!("decode /api/memories response (type={type_})"))
+}
+
+/// agents-md 全文：头部 + 元信息行 + 规则/流程两分节（空节写「（无）」）。
+pub(crate) fn render_agents_md(
+    semantic: &[MemoryDto],
+    procedural: &[MemoryDto],
+    scope: Option<&str>,
+) -> String {
+    let mut md = String::new();
+    md.push_str("# LingTai Agent Memories\n");
+    md.push_str(&format!(
+        "> scope: {} ｜ 共 {} 条\n",
+        scope.unwrap_or("all scopes"),
+        semantic.len() + procedural.len()
+    ));
+    md.push_str(&section("## 规则（semantic）", semantic));
+    md.push_str(&section("## 流程（procedural）", procedural));
+    md
+}
+
+/// 单分节：标题行 + 各条目（或空节占位「（无）」）；条目间空行分隔。
+fn section(heading: &str, mems: &[MemoryDto]) -> String {
+    let mut s = format!("\n{heading}\n");
+    if mems.is_empty() {
+        s.push_str("\n（无）\n");
+    } else {
+        for m in mems {
+            s.push_str(&format!(
+                "\n### {}\n\n{}\n\n> 来源: {}\n",
+                display_title(m),
+                m.body.trim(),
+                m.id
+            ));
+        }
+    }
+    s
+}
+
+/// 每条一文件 `<dir>/lingtai-<id>.md`，返回生成路径（顺序同入参）。
+/// 0 条时不创建目录（--out 目录仅在有条目时创建）。
+pub(crate) fn write_cursor_rules(
+    semantic: &[MemoryDto],
+    procedural: &[MemoryDto],
+    dir: &Path,
+) -> Result<Vec<PathBuf>> {
+    let mems: Vec<&MemoryDto> = semantic.iter().chain(procedural.iter()).collect();
+    if mems.is_empty() {
+        return Ok(Vec::new());
+    }
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("创建规则目录 {} 失败", dir.display()))?;
+    let mut paths = Vec::with_capacity(mems.len());
+    for m in mems {
+        // id 是 ULID（Crockford base32），文件名安全；此处仅防御性拒绝
+        // 路径分隔符与相对段（gen 消费 REST，服务端异常数据不得越出 --out 目录）
+        if m.id.is_empty() || m.id.contains(['/', '\\']) || m.id.contains("..") {
+            bail!("非法记忆 id（不能作文件名）: {:?}", m.id);
+        }
+        let path = dir.join(format!("lingtai-{}.md", m.id));
+        std::fs::write(&path, render_cursor_rule(m))
+            .with_context(|| format!("写 {} 失败", path.display()))?;
+        paths.push(path);
+    }
+    Ok(paths)
+}
+
+/// 单条 cursor rule 文件：frontmatter（仅 `description` 一键）+ 空行 +
+/// 标题行 + 正文。description 用 JSON 双引号串（YAML 兼容），title 里的
+/// 冒号/引号/换行不会裂出第二个键。
+pub(crate) fn render_cursor_rule(m: &MemoryDto) -> String {
+    let title = display_title(m);
+    let description = serde_json::to_string(&title).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "---\ndescription: {description}\n---\n\n# {title}\n\n{}\n",
+        m.body.trim()
+    )
+}
+
+/// 展示标题：非空 title 优先，否则 body 前 30 字（超长加省略号，
+/// 与 search 表格的 title_or_body 同口径）。
+fn display_title(m: &MemoryDto) -> String {
+    match m.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => t.to_string(),
+        None => {
+            let body = m.body.trim();
+            let mut s: String = body.chars().take(30).collect();
+            if body.chars().count() > 30 {
+                s.push('…');
+            }
+            s
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lingtai_core::model::Memory;
+    use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+    use lingtai_core::Lingtai;
+    use lingtai_mcp::{DirectBackend, MemServer};
+    use lingtai_serve::{AppState, build_router};
+    use std::sync::Arc;
+
+    /// 播种一条记忆（title/body/scope/type/status 精确可控）。
+    fn mem(
+        type_: MemoryType,
+        scope: &str,
+        title: &str,
+        body: &str,
+        status: MemoryStatus,
+    ) -> NewMemory {
+        NewMemory {
+            type_,
+            scope: scope.into(),
+            title: Some(title.into()),
+            body: body.into(),
+            confidence: 0.9,
+            status,
+            tags: vec![],
+            sources: vec![],
+        }
+    }
+
+    /// 起假 serve：in-process `build_router`（tempdir 数据目录）于 127.0.0.1:0
+    /// 随机端口——gen 生产路径走 reqwest 真实 HTTP，tower oneshot 无法承载
+    /// （同 doctor 测试的先例：走真实 HTTP 的一律起真 listener）。记忆播种经
+    /// 共享的 `Lingtai` 门面（ui_state 同款），active/pending 精确可控。
+    async fn spawn_serve(lt: Arc<Lingtai>) -> reqwest::Url {
+        let backend = Arc::new(DirectBackend {
+            lt: Arc::clone(&lt),
+            default_scope: "personal:default".into(),
+        });
+        let app = build_router(AppState {
+            lt,
+            mcp: MemServer {
+                backend,
+                default_scope: "personal:default".into(),
+            },
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        reqwest::Url::parse(&format!("http://{addr}")).unwrap()
+    }
+
+    /// 播种固定语料：semantic active ×2（team + personal，验证省略 --scope
+    /// 时跨全部 scope）+ procedural active ×1 + pending semantic/procedural
+    /// 各 1（不得混入）。semantic/procedural body ≥10 字（模型校验）。
+    #[allow(clippy::type_complexity)]
+    fn seed(
+        lt: &Lingtai,
+    ) -> (Memory, Memory, Memory, Memory, Memory) {
+        let s_team = lt
+            .add(mem(
+                MemoryType::Semantic,
+                "team:eng",
+                "包管理器统一用 pnpm",
+                "依赖安装与脚本执行统一使用 pnpm，禁止 npm/yarn 混用。",
+                MemoryStatus::Active,
+            ))
+            .unwrap();
+        let s_personal = lt
+            .add(mem(
+                MemoryType::Semantic,
+                "personal:hjx",
+                "个人回答语言偏好",
+                "回答一律使用中文，代码注释也用中文书写。",
+                MemoryStatus::Active,
+            ))
+            .unwrap();
+        let p_team = lt
+            .add(mem(
+                MemoryType::Procedural,
+                "team:eng",
+                "发布前回归流程",
+                "发布前先跑全量测试，全部通过后打 tag，最后执行发布脚本。",
+                MemoryStatus::Active,
+            ))
+            .unwrap();
+        let s_pending = lt
+            .add(mem(
+                MemoryType::Semantic,
+                "team:eng",
+                "待审的语义记忆标题",
+                "这条还在 pending 审核，绝不能混进任何生成产物。",
+                MemoryStatus::Pending,
+            ))
+            .unwrap();
+        let p_pending = lt
+            .add(mem(
+                MemoryType::Procedural,
+                "team:eng",
+                "待审的流程记忆标题",
+                "pending 的 procedural 同样不得混入生成产物里来。",
+                MemoryStatus::Pending,
+            ))
+            .unwrap();
+        (s_team, s_personal, p_team, s_pending, p_pending)
+    }
+
+    #[tokio::test]
+    async fn agents_md_renders_active_sections_and_excludes_pending() {
+        let data = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let (s_team, s_personal, p_team, s_pending, p_pending) = seed(&lt);
+        let base = spawn_serve(lt).await;
+
+        let out = data.path().join("AGENTS.md");
+        run(GenTarget::AgentsMd, Some(out.clone()), None, &base)
+            .await
+            .unwrap();
+
+        let md = std::fs::read_to_string(&out).unwrap();
+        // 头部 + 元信息行（省略 scope → all scopes、条目数 = 3 条 active）
+        assert!(md.contains("# LingTai Agent Memories"), "{md}");
+        assert!(md.contains("all scopes"), "{md}");
+        assert!(md.contains("3"), "元信息行应含条目数 3：{md}");
+        // 两个分节标题
+        assert!(md.contains("## 规则（semantic）"), "{md}");
+        assert!(md.contains("## 流程（procedural）"), "{md}");
+        // 3 个条目标题（跨 scope：team 与 personal 的 active 均含）
+        for t in [
+            "包管理器统一用 pnpm",
+            "个人回答语言偏好",
+            "发布前回归流程",
+        ] {
+            assert!(md.contains(&format!("### {t}")), "缺条目标题 {t}：\n{md}");
+        }
+        // 3 个来源 id 尾行
+        for id in [s_team.id.as_str(), s_personal.id.as_str(), p_team.id.as_str()] {
+            assert!(
+                md.contains(&format!("> 来源: {id}")),
+                "缺来源行 {id}：\n{md}"
+            );
+        }
+        // 正文也在
+        assert!(md.contains("禁止 npm/yarn 混用"), "{md}");
+        // pending 语义/程序与各自 id 均不得出现
+        assert!(!md.contains("待审的语义记忆标题"), "pending 不得混入：\n{md}");
+        assert!(!md.contains("待审的流程记忆标题"), "pending 不得混入：\n{md}");
+        assert!(!md.contains(&s_pending.id), "pending id 不得出现：\n{md}");
+        assert!(!md.contains(&p_pending.id), "pending id 不得出现：\n{md}");
+    }
+
+    #[tokio::test]
+    async fn cursor_rules_writes_one_file_per_active_memory() {
+        let data = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let (s_team, s_personal, p_team, _s_pending, p_pending) = seed(&lt);
+        let base = spawn_serve(lt).await;
+
+        let rules = data.path().join(".cursor/rules");
+        run(GenTarget::CursorRules, Some(rules.clone()), None, &base)
+            .await
+            .unwrap();
+
+        // 3 条 active 各一文件，文件名 lingtai-<id>.md
+        let mut files = 0;
+        for m in [&s_team, &s_personal, &p_team] {
+            let f = rules.join(format!("lingtai-{}.md", m.id));
+            let content = std::fs::read_to_string(&f).unwrap();
+            assert!(content.starts_with("---\n"), "应以 frontmatter 开头：{content}");
+            assert!(
+                content.contains("description:"),
+                "frontmatter 缺 description：{content}"
+            );
+            assert!(
+                !content.contains("paths"),
+                "frontmatter 不得含 paths：{content}"
+            );
+            assert!(
+                !content.contains("triggers"),
+                "frontmatter 不得含 triggers：{content}"
+            );
+            assert!(
+                content.contains(m.title.as_ref().unwrap().as_str()),
+                "缺标题：{content}"
+            );
+            assert!(content.contains(m.body.trim()), "缺正文：{content}");
+            files += 1;
+        }
+        assert_eq!(files, 3);
+        // pending 不产文件；目录内恰 3 个文件
+        assert!(!rules.join(format!("lingtai-{}.md", p_pending.id)).exists());
+        assert_eq!(std::fs::read_dir(&rules).unwrap().count(), 3);
+    }
+
+    #[tokio::test]
+    async fn scope_filter_limits_to_team_scope_only() {
+        let data = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let (s_team, s_personal, _p_team, _s_pending, _p_pending) = seed(&lt);
+        let base = spawn_serve(lt).await;
+
+        let out = data.path().join("team-AGENTS.md");
+        run(
+            GenTarget::AgentsMd,
+            Some(out.clone()),
+            Some("team:eng"),
+            &base,
+        )
+        .await
+        .unwrap();
+
+        let md = std::fs::read_to_string(&out).unwrap();
+        assert!(md.contains("team:eng"), "元信息行应写 scope：{md}");
+        assert!(md.contains("### 包管理器统一用 pnpm"), "{md}");
+        assert!(
+            md.contains(&format!("> 来源: {}", s_team.id)),
+            "team 条目应带来源行：\n{md}"
+        );
+        assert!(
+            !md.contains("个人回答语言偏好"),
+            "scope 外的 personal 条目不得混入：\n{md}"
+        );
+        assert!(!md.contains(&s_personal.id), "{md}");
+        assert!(!md.contains("待审"), "pending 仍不得混入：\n{md}");
+    }
+
+    #[tokio::test]
+    async fn empty_store_agents_md_placeholders_and_no_cursor_dir() {
+        let data = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let base = spawn_serve(lt).await;
+
+        // agents-md：0 条仍写文件，两节均「（无）」
+        let agents = data.path().join("AGENTS.md");
+        run(GenTarget::AgentsMd, Some(agents.clone()), None, &base)
+            .await
+            .unwrap();
+        let md = std::fs::read_to_string(&agents).unwrap();
+        assert!(md.contains("## 规则（semantic）"), "{md}");
+        assert!(md.contains("## 流程（procedural）"), "{md}");
+        assert_eq!(md.matches("（无）").count(), 2, "两空节各写一处（无）：{md}");
+        assert!(!md.contains("### "), "0 条不得有条目标题：{md}");
+
+        // cursor-rules：0 条不建目录
+        let rules = data.path().join("rules");
+        run(GenTarget::CursorRules, Some(rules.clone()), None, &base)
+            .await
+            .unwrap();
+        assert!(!rules.exists(), "0 条时不得创建 --out 目录");
+    }
+
+    // ---- 纯渲染单测（不经 HTTP） ----
+
+    fn dto(id: &str, title: Option<&str>, body: &str) -> MemoryDto {
+        MemoryDto {
+            id: id.into(),
+            type_: "semantic".into(),
+            scope: "team:eng".into(),
+            title: title.map(str::to_string),
+            body: body.into(),
+            confidence: 0.9,
+            status: "active".into(),
+            tags: vec![],
+            sources: vec![],
+            modified_at: "2026-11-15T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn agents_md_renders_title_fallback_when_no_title() {
+        let m = dto(
+            "01AAAAAAAAAAAAAAAAAAAAAAAA",
+            None,
+            "没有标题的长正文，前 30 字作为展示标题使用。",
+        );
+        let md = render_agents_md(&[m], &[], None);
+        assert!(
+            md.contains("### 没有标题的长正文，前 30 字作为展示标题使用。"),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn cursor_rule_frontmatter_escapes_yaml_specials() {
+        // title 含冒号/引号：description 必须是带引号的标量（冒号裸写会产生第二个 YAML 键）
+        let m = dto(
+            "01BBBBBBBBBBBBBBBBBBBBBBBB",
+            Some("标题: 带\"引号\"与#井号"),
+            "正文内容超过十个字符。",
+        );
+        let rule = render_cursor_rule(&m);
+        assert!(
+            rule.starts_with("---\ndescription: \""),
+            "description 应为双引号标量：{rule}"
+        );
+        assert!(
+            rule.contains("---\n\n# "),
+            "frontmatter 后应有空行 + 标题行：{rule}"
+        );
+        assert!(!rule.contains("paths"), "{rule}");
+        assert!(!rule.contains("triggers"), "{rule}");
+    }
+
+    #[test]
+    fn write_cursor_rules_rejects_unsafe_ids() {
+        let bad = dto("../etc/passwd", Some("t"), "正文内容超过十个字符。");
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            write_cursor_rules(&[bad], &[], dir.path()).is_err(),
+            "含路径段的 id 必须被拒（防越出 --out 目录）"
+        );
+    }
+}
