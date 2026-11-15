@@ -204,12 +204,14 @@ async fn review(State(st): State<Arc<AppState>>) -> Response {
                 Some(&MemoryStatus::Pending),
                 None,
                 REVIEW_LIMIT,
+                0,
             )?;
             let conflicts_raw = lt.store.list_memories(
                 None,
                 Some(&MemoryStatus::Conflict),
                 None,
                 REVIEW_LIMIT,
+                0,
             )?;
             let mut conflicts = Vec::with_capacity(conflicts_raw.len());
             for m in conflicts_raw {

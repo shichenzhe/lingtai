@@ -225,7 +225,7 @@ async fn direct_search_uses_hybrid_vector_recall() {
     lt.store.upsert_vector(&a.id, 2, &[0.99, 0.1]).unwrap();
     // B 向量与查询嵌入近正交
     {
-        let mems = lt.store.list_memories(None, None, None, 10).unwrap();
+        let mems = lt.store.list_memories(None, None, None, 10, 0).unwrap();
         let b = mems.iter().find(|m| m.id != a.id).unwrap();
         lt.store.upsert_vector(&b.id, 2, &[0.1, 0.99]).unwrap();
     }

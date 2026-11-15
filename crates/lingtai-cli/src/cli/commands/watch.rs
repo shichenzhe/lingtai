@@ -1,7 +1,8 @@
 //! watch 子命令（M2-10）：auto memory 目录跨机双向同步。
 //!
 //! CLI 是远程消费方——只走 REST（push：`POST /api/memories/upsert-by-source`；
-//! pull：`GET /api/memories`），绝不直连 Store。防回环铁则（Ruling R-M2-12）：
+//! pull：`GET /api/memories`，`limit=200&offset=` 分页拉全量），绝不直连
+//! Store。防回环铁则（Ruling R-M2-12）：
 //! **内容比对守门**——两侧内容相同 → 双向 no-op（不写盘、不上传）；内容不同 →
 //! 时间新者胜（文件 mtime vs 条目 modified_at），输者仅 warn。绝不做裸
 //! mtime→mtime 的推拉（pull 落盘会推高文件 mtime → 下轮 push"更新" →
@@ -86,12 +87,15 @@ fn title_of(body: &str, rel: &str) -> String {
         .unwrap_or_else(|| rel.to_string())
 }
 
-/// `GET /api/memories?status=active&scope=&limit=`（type 不传——过滤只看
-/// sources 前缀）→ Dto 列表。
+/// `GET /api/memories?status=active&scope=&limit=200&offset=<N>`（type 不传
+/// ——过滤只看 sources 前缀）→ Dto 列表单页。offset 供 pull 分页翻页
+/// （T-B5/T10-M2）；push 侧固定第 0 页（列表窗口外盲推由服务端 R-M2-15
+/// 终审仲裁兜底）。
 async fn list_active(
     client: &reqwest::Client,
     base: &reqwest::Url,
     scope: &str,
+    offset: usize,
 ) -> Result<Vec<MemoryDto>> {
     let mut url = base.join("/api/memories").context("join /api/memories")?;
     {
@@ -99,6 +103,7 @@ async fn list_active(
         q.append_pair("status", "active");
         q.append_pair("scope", scope);
         q.append_pair("limit", &LIST_LIMIT.to_string());
+        q.append_pair("offset", &offset.to_string());
     }
     let resp = client
         .get(url)
@@ -111,6 +116,27 @@ async fn list_active(
         anyhow::bail!("GET /api/memories failed (status=active): {status}: {body}");
     }
     resp.json().await.context("decode /api/memories response")
+}
+
+/// 拉全量条目：`limit=200&offset=` 逐页拉到**短页**（T-B5/T10-M2——
+/// 单页截断会漏同步第 201 条以后的 `lt:file:` 条目）。整数倍满页时
+/// 多拉一次空页收尾，正确性不受影响。
+async fn list_all_active(
+    client: &reqwest::Client,
+    base: &reqwest::Url,
+    scope: &str,
+) -> Result<Vec<MemoryDto>> {
+    let mut entries = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let page = list_active(client, base, scope, offset).await?;
+        let full_page = page.len() >= LIST_LIMIT;
+        offset += page.len();
+        entries.extend(page);
+        if !full_page {
+            return Ok(entries);
+        }
+    }
 }
 
 /// 条目 sources 中首个 `lt:file:` 元素 → 相对路径（无则 None）。
@@ -169,8 +195,9 @@ pub async fn push_file(
     // 内容比对守门 + 时间仲裁（R-M2-12 的 push 侧，与 pull 对称）：
     // 同 source 条目 body 相同 → 双向 no-op；条目较新（modified_at > 文件
     // mtime）且内容不同 → 本地输：跳过上传仅 warn（离线期间的旧文件
-    // 绝不覆盖他机已推送的新内容）
-    let entries = list_active(client, base, scope).await?;
+    // 绝不覆盖他机已推送的新内容）。单页列表（第 0 页）：窗口外条目由
+    // 服务端 R-M2-15 终审仲裁兜底
+    let entries = list_active(client, base, scope, 0).await?;
     if let Some(m) = entries
         .iter()
         .find(|m| m.sources.iter().any(|s| s == &source))
@@ -227,13 +254,15 @@ pub async fn push_file(
 
 /// 从服务端拉取一轮：逐条内容比对守门 + 时间新者胜（文件 mtime vs 条目
 /// modified_at），输者 warn；本地缺失视为旧直接写盘（含 create_dir_all）。
+/// 列表分页拉全量（T-B5）：`limit=200&offset=` 循环到短页，第 201 条以后
+/// 的 `lt:file:` 条目不再漏同步。
 pub async fn pull_once(
     client: &reqwest::Client,
     base: &reqwest::Url,
     dir: &Path,
     scope: &str,
 ) -> Result<PullReport> {
-    let entries = list_active(client, base, scope).await?;
+    let entries = list_all_active(client, base, scope).await?;
     let mut rep = PullReport::default();
     for m in &entries {
         let Some(rel) = rel_of_entry(m) else { continue };
@@ -627,7 +656,7 @@ mod tests {
                 .unwrap(),
             PushOutcome::Uploaded
         );
-        assert_eq!(lt.store.list_memories(None, None, None, 100).unwrap().len(), 1);
+        assert_eq!(lt.store.list_memories(None, None, None, 100, 0).unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -959,6 +988,51 @@ mod tests {
             "旧内容不得产生假更新（modified_at 不得前进）"
         );
         daemon.abort();
+    }
+
+    #[tokio::test]
+    async fn pull_paginates_beyond_first_page() {
+        // T-B5（T10-M2）：pull 用 offset 分页拉全量——首页 200 条之后的
+        // `lt:file:` 条目也必须拉到（此前单页截断会漏同步）。
+        // 列表按 modified_at DESC：先插目标条目再垫 200 条填充，使其恰好
+        // 落在第二页第 201 位。
+        let data = tempfile::tempdir().unwrap();
+        let memdir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let base = spawn_serve(Arc::clone(&lt)).await;
+
+        let target = seed_file_memory(&lt, "memories/far.md", "第二页的目标条目正文");
+        let mut filler = NewMemory {
+            type_: MemoryType::Episodic,
+            scope: SCOPE.into(),
+            title: None,
+            body: String::new(),
+            confidence: 0.5,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        };
+        for i in 0..LIST_LIMIT {
+            filler.body = format!("同 scope 填充条目 #{i}（无 lt:file 来源，不参与同步）");
+            // 直插 store（列表端点纯 SQL，不走索引/嵌入——200 条播种提速）
+            lt.store.add_memory(&filler).unwrap();
+        }
+        assert_eq!(
+            lt.store
+                .list_memories(None, Some(&MemoryStatus::Active), Some(SCOPE), u32::MAX, 0)
+                .unwrap()
+                .len(),
+            LIST_LIMIT + 1
+        );
+
+        let rep = pull_once(&http(), &base, memdir.path(), SCOPE).await.unwrap();
+        assert_eq!(rep.entries, 1, "唯一 lt:file: 条目必须被分页拉到");
+        assert_eq!(rep.written, 1, "本地缺失 → 写盘");
+        assert_eq!(
+            read_file(memdir.path(), "memories/far.md"),
+            "第二页的目标条目正文"
+        );
+        let _ = target;
     }
 
     // ---- 纯函数 ----

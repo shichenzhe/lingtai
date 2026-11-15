@@ -326,18 +326,39 @@ async fn rollback(
     }
 }
 
-/// GET /api/memories?type=&status=&scope=&limit=：审核列表（Ruling R-M2-1，
-/// T8 gen 消费；不按检索可见性过滤——archived/conflict 也要能列出），
-/// 按 modified_at DESC；limit 默认 100、钳制 ≥1。
+/// GET /api/memories?type=&status=&scope=&limit=&offset=：审核列表
+/// （Ruling R-M2-1，T8 gen 消费；不按检索可见性过滤——archived/conflict
+/// 也要能列出），按 modified_at DESC, id ASC（确定性）；limit 默认 100、
+/// 钳制 ≥1；offset 可选（缺省 0，T-B1 分页窗口——与 limit 组合翻页）。
+///
+/// 空串参数语义统一（R-FU-2 严格式，T-B1）：`type`/`status`/`scope`
+/// 出现但为空串（或纯空白）一律 400——过滤参数只有"省略 = 不过滤"一种
+/// 免过滤形态，与未知枚举值同列调用方输入错误。
 #[derive(Deserialize)]
 struct ListQuery {
     r#type: Option<String>,
     status: Option<String>,
     scope: Option<String>,
     limit: Option<usize>,
+    offset: Option<usize>,
 }
 
 async fn list_memories(State(st): State<Arc<AppState>>, Query(p): Query<ListQuery>) -> Response {
+    // 空串守卫先于枚举解析（type/status 空串本就会被 from_str 拒绝，
+    // 此处显式统一三参口径，错误消息直指空参数本身）
+    for (name, v) in [("type", &p.r#type), ("status", &p.status), ("scope", &p.scope)] {
+        if v.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "parameter `{name}` must not be empty; omit it to disable the filter"
+                    )
+                })),
+            )
+                .into_response();
+        }
+    }
     let type_ = match p.r#type.as_deref().map(MemoryType::from_str).transpose() {
         Ok(t) => t,
         Err(e) => return error_response(anyhow::Error::new(e)),
@@ -347,6 +368,7 @@ async fn list_memories(State(st): State<Arc<AppState>>, Query(p): Query<ListQuer
         Err(e) => return error_response(anyhow::Error::new(e)),
     };
     let limit = u32::try_from(p.limit.unwrap_or(100).max(1)).unwrap_or(u32::MAX);
+    let offset = u32::try_from(p.offset.unwrap_or(0)).unwrap_or(u32::MAX);
     let lt = Arc::clone(&st.lt);
     let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<MemoryDto>> {
         let mems = lt.store.list_memories(
@@ -354,6 +376,7 @@ async fn list_memories(State(st): State<Arc<AppState>>, Query(p): Query<ListQuer
             status.as_ref(),
             p.scope.as_deref(),
             limit,
+            offset,
         )?;
         Ok(mems.iter().map(to_dto).collect())
     })
@@ -376,8 +399,10 @@ async fn capture(State(st): State<Arc<AppState>>, Json(ev): Json<CaptureEvent>) 
 
 /// POST /api/memories/upsert-by-source：按 source 幂等落一条记忆
 /// （`lingtai watch` push 的服务端落点）。
-/// - sources 含该 source → 门面 `update`（保旧 status/confidence，sources 并入，
-///   旧行快照入版本链）——但先过两道守卫（R-M2-15 服务端 mtime 终审仲裁，
+/// - sources 含该 source → 门面 `update`（保旧 status/confidence；title
+///   缺省或空串同样保旧——T-B2，不得抹空；sources 并入；**tags 整体替换**
+///   （请求给什么就是什么，缺省 = []）；旧行快照入版本链）——但先过两道
+///   守卫（R-M2-15 服务端 mtime 终审仲裁，
 ///   终审 Important-2：客户端列表窗口（LIST_LIMIT 截断）之外的条目会被盲推，
 ///   时间仲裁收归服务端权威，旧内容绝不覆盖较新条目）：
 ///   - body 与条目相同 → **no-op**（不 update、不 bump modified_at、不留版本）；
@@ -465,7 +490,14 @@ async fn upsert_by_source(
                 let merged = NewMemory {
                     type_,
                     scope,
-                    title: req.title.clone(),
+                    // title 缺省（或空串）保旧值（T-B2 终审 Minor）：update
+                    // 不得抹空既有标题——与 PATCH 的 or_else 保旧同款；
+                    // tags 是**整体替换**语义（请求给什么就是什么，缺省 = []）
+                    title: req
+                        .title
+                        .clone()
+                        .filter(|t| !t.trim().is_empty())
+                        .or_else(|| old.title.clone()),
                     body: req.body.clone(),
                     confidence: old.confidence,
                     status: old.status.clone(),

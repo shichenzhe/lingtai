@@ -19,7 +19,7 @@ use crate::store::Store;
 
 /// 导出全部记忆到 `out` 目录（不存在则创建），返回该根目录。
 pub fn export_all(store: &Store, out: &Path) -> Result<PathBuf> {
-    let mems = store.list_memories(None, None, None, u32::MAX)?;
+    let mems = store.list_memories(None, None, None, u32::MAX, 0)?;
     std::fs::create_dir_all(out)
         .with_context(|| format!("create export dir {}", out.display()))?;
 

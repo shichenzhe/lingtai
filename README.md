@@ -93,7 +93,7 @@ transcript 归档语义（M2 起）：`kind="transcript"` 的 capture（SessionE
 
 ### `lingtai gen`：Agent 规则文件生成（M2）
 
-把 serve 里 **active** 的 semantic（规则）与 procedural（流程）记忆渲染成 Agent 可直接消费的规则文件。gen 是纯 REST 消费方（`GET /api/memories?type=&status=active&scope=&limit=200`，semantic 与 procedural 各拉一次，limit 固定 200），不直连数据目录：
+把 serve 里 **active** 的 semantic（规则）与 procedural（流程）记忆渲染成 Agent 可直接消费的规则文件。gen 是纯 REST 消费方（`GET /api/memories?type=&status=active&scope=&limit=200`，semantic 与 procedural 各拉一次，limit 固定 200；任一列表命中 200 条上限时 stderr 提示「结果可能截断」），不直连数据目录：
 
 ```bash
 export LINGTAI_URL=http://127.0.0.1:8420
@@ -103,14 +103,14 @@ lingtai gen --target cursor-rules              # 写 ./.cursor/rules/lingtai-<id
 ```
 
 - `--target agents-md`：单文件，头部 `# LingTai Agent Memories` + 元信息行（scope 或 `all scopes`、条目数），正文分 `## 规则（semantic）` / `## 流程（procedural）` 两节（空节写「（无）」）；每条 `### <标题>` + 正文 + 尾行 `> 来源: <id>`（可回查底账）。
-- `--target cursor-rules`：每条一文件 `<out>/lingtai-<id>.md`（id 为 ULID，文件名安全），frontmatter 仅 `description` 一键（无 paths/triggers），stdout 汇总打印全部生成路径与总数。
+- `--target cursor-rules`：每条一文件 `<out>/lingtai-<id>.md`（id 为 ULID，文件名安全），frontmatter 仅 `description` 一键（无 paths/triggers），stdout 汇总打印全部生成路径与总数；生成前先清理 `<out>` 内旧的 `lingtai-*.md`（只清本工具命名空间——重生成不留幽灵规则，用户自己的其他文件不动；0 条重生成同样清理且不新建目录）。
 - `--scope` 省略时跨全部 scope（该查询参数整个不传）；pending/conflict/archived 记忆一律不参与生成。
 - 0 条 active 记忆：agents-md 仍写文件（两节均「（无）」）；cursor-rules 打印 0 条、不创建输出目录。
 - 无标题的条目以正文前 30 字作展示标题（与 search 表格同口径）。
 
 ### `lingtai watch`：auto memory 跨机同步（M2-10）
 
-把本机 auto memory 目录与 serve 双向同步，多台机器共享同一份文件记忆。watch 是纯 REST 消费方（push：`POST /api/memories/upsert-by-source`；pull：`GET /api/memories?status=active&scope=`），不直连数据目录：
+把本机 auto memory 目录与 serve 双向同步，多台机器共享同一份文件记忆。watch 是纯 REST 消费方（push：`POST /api/memories/upsert-by-source`；pull：`GET /api/memories?status=active&scope=`，`limit=200&offset=` 分页循环到短页拉全量），不直连数据目录：
 
 ```bash
 # 一次性配置：同步目录指向 Claude Code 的 autoMemoryDirectory 同一目录
@@ -121,9 +121,9 @@ lingtai watch --dir /path/to/dir --debounce-ms 2000 --pull-secs 30
 ```
 
 - **Claude Code 接入**：把 Claude Code 设置的 `autoMemoryDirectory` 与 `[client] memory_dir` 指向**同一目录**（即该目录下的 `memories/` 子树），Claude Code 写的 auto memory 会被 watch 推到 serve，其他机器 `lingtai watch` 拉回本地同目录，Claude Code 即可直接读到。
-- **类型映射**（收紧规则）：仅 `<dir>/memories/**.md` 同步为 **episodic** 记忆（source=`lt:file:<相对路径>`、tags=`["auto-memory"]`、title=首个 `# ` 标题行或文件名、body=全文原样、status=active、confidence=0.6）；**其余一律忽略**——含根目录 `MEMORY.md`（列表视图，不属同步语料）与其他未知路径。
+- **类型映射**（收紧规则）：仅 `<dir>/memories/**.md` 同步为 **episodic** 记忆（source=`lt:file:<相对路径>`、tags=`["auto-memory"]`、title=首个 `# ` 标题行或文件名、body=全文原样、status=active、confidence=0.6）；**其余一律忽略**——含根目录 `MEMORY.md`（列表视图，不属同步语料）与其他未知路径。upsert 更新既有条目时：title 缺省（或空串）**保旧值**（不抹空）；tags 为**整体替换**语义（非合并——请求给什么就是什么，缺省即空数组）。
 - **防回环**（内容比对守门）：两侧内容相同 → 双向 no-op（不写盘、不上传）；内容不同 → 时间新者胜（文件 mtime vs 条目 modified_at），输者仅 warn。不做裸 mtime 推拉——pull 落盘会推高文件 mtime，若无内容比对会与下一轮 push 互相"更新"形成死循环。服务器条目 body 即比较基准，无侧车状态文件。
-- **服务端终审仲裁**（R-M2-15）：push 落库前服务端以请求 `mtime` 与条目 `modified_at` 做最终仲裁——条目较新且内容不同 → 拒更新（响应 `skipped_stale: true`，watch 据此 warn「服务端较新已保留」：本地文件不动，等服务端内容经下一轮 pull 落盘）；内容相同 → no-op（不 bump `modified_at`、不留版本）。客户端 pull 列表窗口（前 200 条截断）之外的条目会被盲推，由此兜底——旧内容绝不覆盖服务端较新条目。
+- **服务端终审仲裁**（R-M2-15）：push 落库前服务端以请求 `mtime` 与条目 `modified_at` 做最终仲裁——条目较新且内容不同 → 拒更新（响应 `skipped_stale: true`，watch 据此 warn「服务端较新已保留」：本地文件不动，等服务端内容经下一轮 pull 落盘）；内容相同 → no-op（不 bump `modified_at`、不留版本）。push 前的列表比对只看第一页（200 条），窗口之外的条目会被盲推，由此兜底——旧内容绝不覆盖服务端较新条目（pull 侧已分页拉全量，不受窗口截断影响）。
 - **守护行为**：启动先做一次全量对齐（**先 pull 后 push**——pull 自带时间仲裁，离线机器的旧文件不会在仲裁前盲推覆盖服务端较新内容；本地较新的内容随后由 push 扫描推上去，与 watcher 注册无缝衔接）；此后文件变更经 notify 防抖（`--debounce-ms`）触发 push，每 `--pull-secs` 秒 pull 一轮服务端更新。单次 push/pull 失败仅 warn，下一轮重试。
 - **删除不传播**：本地删文件不会删服务端条目（记忆"只翻转不删除"的既有语义；不再需要的条目走审核端点置 archived）。同理，条目被审核置 archived 后，对应文件的后续编辑不会自动生效（upsert 保持条目 archived 状态、pull 只拉 active——保持人工归档决定，需要恢复走审核端点/回滚）。
 

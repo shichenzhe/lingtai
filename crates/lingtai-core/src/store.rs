@@ -117,6 +117,16 @@ impl Store {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .context("read user_version")?;
+        // 前向降级守卫（T2-M1）：版本更高的库由更新版本的 LingTai 创建，
+        // 旧程序既不认识其结构也不该跑旧迁移——明确报错拒绝降级打开
+        // （两个版本号都写进消息；绝不静默回写 user_version）
+        if version > SCHEMA_VERSION {
+            anyhow::bail!(
+                "库由更新版本的 LingTai 创建（user_version={version}），\
+                 当前程序仅支持 schema v{SCHEMA_VERSION}，拒绝降级打开；\
+                 请升级程序后再打开该库"
+            );
+        }
         conn.execute_batch(DDL).context("run migrations")?;
         if version < 2 {
             conn.execute_batch(MIGRATE_V2)
@@ -254,7 +264,9 @@ impl Store {
         Ok(updated)
     }
 
-    /// 列表查询（裁定 R2）：`ORDER BY modified_at DESC, id ASC`，limit 用 SQL LIMIT；
+    /// 列表查询（裁定 R2）：`ORDER BY modified_at DESC, id ASC`（确定性
+    /// ——id 作并列次序键），limit 用 SQL LIMIT、offset 用 SQL OFFSET
+    /// （分页窗口，T-B1 为 gen/watch 拉全量铺路；offset 缺省语义 = 0）；
     /// 三个过滤参数为 None 时不参与过滤。
     pub fn list_memories(
         &self,
@@ -262,6 +274,7 @@ impl Store {
         status: Option<&MemoryStatus>,
         scope: Option<&str>,
         limit: u32,
+        offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
@@ -269,14 +282,15 @@ impl Store {
              WHERE (?1 IS NULL OR type = ?1)
                AND (?2 IS NULL OR status = ?2)
                AND (?3 IS NULL OR scope = ?3)
-             ORDER BY modified_at DESC, id ASC LIMIT ?4"
+             ORDER BY modified_at DESC, id ASC LIMIT ?4 OFFSET ?5"
         ))?;
         let rows = stmt.query_map(
             params![
                 type_.map(|t| t.as_str()),
                 status.map(|s| s.as_str()),
                 scope,
-                limit
+                limit,
+                offset
             ],
             row_to_memory,
         )?;
@@ -1034,7 +1048,7 @@ mod tests {
         let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
         let a = s.add_memory(&nm("first")).unwrap();
         let b = s.add_memory(&nm("second")).unwrap();
-        let list = s.list_memories(None, None, Some("personal:hjx"), 10).unwrap();
+        let list = s.list_memories(None, None, Some("personal:hjx"), 10, 0).unwrap();
         assert_eq!(list[0].id, b.id); // 新的在前
         assert_eq!(list.len(), 2);
         assert!(list.iter().any(|m| m.id == a.id)); // a 也在列表中
@@ -1048,7 +1062,7 @@ mod tests {
         let snap = tempfile::NamedTempFile::new().unwrap();
         s.snapshot_to(snap.path()).unwrap();
         let s2 = Store::open(snap.path()).unwrap();
-        assert_eq!(s2.list_memories(None, None, None, 10).unwrap().len(), 2);
+        assert_eq!(s2.list_memories(None, None, None, 10, 0).unwrap().len(), 2);
     }
 
     #[test]
@@ -1068,6 +1082,33 @@ mod tests {
     }
 
     // 以下测试覆盖 Step 3 明确要求、但六个基础测试未触达的行为。
+
+    #[test]
+    fn open_rejects_future_schema_version() {
+        // T-B3（T2-M1）前向降级守卫：user_version > SCHEMA_VERSION 的库由
+        // 更新版本的 LingTai 创建——拒绝降级打开（明确报错含两个版本号），
+        // 绝不静默跑旧迁移/回写版本号
+        let f = tempfile::NamedTempFile::new().unwrap();
+        {
+            let s = Store::open(f.path()).unwrap();
+            let c = s.conn.lock().unwrap();
+            c.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+        }
+        let err = match Store::open(f.path()) {
+            Ok(_) => panic!("未来版本库（user_version={}）必须拒绝降级打开", SCHEMA_VERSION + 1),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("拒绝降级"), "消息应说明拒绝降级：{msg}");
+        assert!(msg.contains(&format!("{}", SCHEMA_VERSION + 1)), "应含库版本 {}：{msg}", SCHEMA_VERSION + 1);
+        assert!(msg.contains(&format!("{SCHEMA_VERSION}")), "应含程序支持版本 {SCHEMA_VERSION}：{msg}");
+        // 版本号不得被回写（库保持原样，升级程序回来仍能识别）
+        let version: i64 = {
+            let c = Connection::open(f.path()).unwrap();
+            c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(version, SCHEMA_VERSION + 1, "拒开后不得改写 user_version");
+    }
 
     #[test]
     fn open_sets_pragmas_and_user_version() {
@@ -1131,16 +1172,16 @@ mod tests {
         s.add_memory(&nm("episodic two")).unwrap();
 
         let sem = s
-            .list_memories(Some(&MemoryType::Semantic), Some(&MemoryStatus::Active), Some("team:eng"), 10)
+            .list_memories(Some(&MemoryType::Semantic), Some(&MemoryStatus::Active), Some("team:eng"), 10, 0)
             .unwrap();
         assert_eq!(sem.len(), 1);
         assert_eq!(sem[0].type_, MemoryType::Semantic);
 
-        let pending = s.list_memories(None, Some(&MemoryStatus::Pending), None, 10).unwrap();
+        let pending = s.list_memories(None, Some(&MemoryStatus::Pending), None, 10, 0).unwrap();
         assert_eq!(pending.len(), 2);
         assert!(pending.iter().all(|m| m.scope == "personal:hjx"));
 
-        let limited = s.list_memories(None, None, None, 1).unwrap(); // SQL LIMIT 生效
+        let limited = s.list_memories(None, None, None, 1, 0).unwrap(); // SQL LIMIT 生效
         assert_eq!(limited.len(), 1);
     }
 
@@ -1208,7 +1249,7 @@ mod tests {
             c.pragma_update(None, "user_version", 3).unwrap();
         }
         let s2 = Store::open(f.path()).unwrap();
-        let m = s2.list_memories(None, None, None, 1).unwrap().remove(0);
+        let m = s2.list_memories(None, None, None, 1, 0).unwrap().remove(0);
         s2.upsert_vector(&m.id, 2, &[0.1, 0.2]).unwrap();
         assert_eq!(s2.get_all_vectors().unwrap().len(), 1);
         // 迁移幂等：表已存在时 IF NOT EXISTS 空转，已有数据不动

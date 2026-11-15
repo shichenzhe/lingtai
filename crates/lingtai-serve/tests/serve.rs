@@ -984,6 +984,63 @@ async fn list_memories_endpoint_filters_and_limit() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
+#[tokio::test]
+async fn list_memories_endpoint_rejects_empty_filter_params() {
+    // R-FU-2 严格式：type/status/scope 出现但为空串（或纯空白）一律 400
+    // ——与省略参数（不过滤）严格区分，三者语义统一
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(test_state(dir.path()));
+    for q in ["type=", "status=", "scope=", "type=%20", "status=%20", "scope=%20"] {
+        let resp = get(&app, &format!("/api/memories?{q}")).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "空串参数 {q:?} 必须统一 400"
+        );
+    }
+    // 对照：省略参数 → 200 全量（不过滤语义不受影响）
+    let resp = get(&app, "/api/memories").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn list_memories_endpoint_offset_pages_deterministically() {
+    // 可选 offset（缺省 0，向后兼容）：与 limit 组合做分页窗口，
+    // 页间接缝无重叠无遗漏；offset 超界 → 空集
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(test_state(dir.path()));
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        ids.push(
+            add_memory_id(&app, &format!("{{\"type\":\"episodic\",\"body\":\"分页演示第{i}条\"}}"))
+                .await,
+        );
+    }
+
+    // 第一页（offset 缺省 = 0）
+    let resp = get(&app, "/api/memories?limit=2").await;
+    let page1: Vec<String> = json_body(resp).await
+        .as_array().unwrap().iter()
+        .map(|d| d["id"].as_str().unwrap().to_string()).collect();
+    assert_eq!(page1.len(), 2);
+
+    // 第二页（offset=2）：恰为剩余 1 条，与前页不重叠
+    let resp = get(&app, "/api/memories?limit=2&offset=2").await;
+    let page2: Vec<String> = json_body(resp).await
+        .as_array().unwrap().iter()
+        .map(|d| d["id"].as_str().unwrap().to_string()).collect();
+    assert_eq!(page2.len(), 1);
+    assert!(!page1.contains(&page2[0]), "页间不得重叠：{page1:?} vs {page2:?}");
+    let mut union = page1.clone();
+    union.extend(page2);
+    assert_eq!(union.len(), 3, "两页合并应覆盖全部 3 条");
+
+    // offset 超界 → 空集（200）
+    let resp = get(&app, "/api/memories?limit=2&offset=99").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await.as_array().unwrap().len(), 0);
+}
+
 // ---- M2-7：UI 审核队列 / 编辑 / 状态 / 版本回滚（零 JS 纯 form，PRG） ----
 
 /// 建AppState 并保留 `Arc<Lingtai>`（测试内直查门面，验证索引同步）。
@@ -2051,6 +2108,75 @@ async fn upsert_by_source_same_body_is_noop_without_bump() {
         0,
         "同内容不得留版本快照"
     );
+}
+
+#[tokio::test]
+async fn upsert_by_source_update_preserves_absent_title_and_replaces_tags() {
+    // T-B2（终审 Minor）：update 分支 title 缺省（或空串）保旧值——
+    // 请求不带 title 不得把既有条目的 title 抹成 None；tags 为**整体替换**
+    // 语义（非合并）：请求给什么就是什么，缺省为空数组
+    let dir = tempfile::tempdir().unwrap();
+    let (lt, app) = state_with_embedder(dir.path(), None);
+    let m = upsert_seed(&lt, "lt:file:memories/title.md", "第一版正文");
+    assert_eq!(m.title.as_deref(), Some("服务端标题"));
+
+    // 不带 title 字段（缺省 None）→ 保旧 title
+    let resp = post_json(
+        &app,
+        "/api/memories/upsert-by-source",
+        &format!(
+            r#"{{"source":"lt:file:memories/title.md","body":"第二版正文（title 缺省）",
+                "type":"episodic","scope":"personal:hjx","tags":["manual"],"mtime":{}}}"#,
+            fresh_mtime()
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["created"], false);
+
+    let m2 = lt.get(&m.id).unwrap().unwrap();
+    assert_eq!(m2.body, "第二版正文（title 缺省）");
+    assert_eq!(
+        m2.title.as_deref(),
+        Some("服务端标题"),
+        "title 缺省必须保旧值，不得抹空"
+    );
+    assert_eq!(m2.tags, vec!["manual".to_string()], "tags 整体替换（非合并）");
+
+    // 显式空串 title 同样保旧（空 title 无信息量，与缺省同权）
+    let resp = post_json(
+        &app,
+        "/api/memories/upsert-by-source",
+        &format!(
+            r#"{{"source":"lt:file:memories/title.md","title":"","body":"第三版正文（title 空串）",
+                "type":"episodic","scope":"personal:hjx","tags":["auto-memory"],"mtime":{}}}"#,
+            fresh_mtime()
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let m3 = lt.get(&m.id).unwrap().unwrap();
+    assert_eq!(
+        m3.title.as_deref(),
+        Some("服务端标题"),
+        "空串 title 同样保旧值"
+    );
+    assert_eq!(m3.tags, vec!["auto-memory".to_string()], "tags 再整替回来");
+
+    // 对照：带非空 title → 正常换新
+    let resp = post_json(
+        &app,
+        "/api/memories/upsert-by-source",
+        &format!(
+            r#"{{"source":"lt:file:memories/title.md","title":"文件新标题","body":"第四版正文（title 换新）",
+                "type":"episodic","scope":"personal:hjx","tags":["auto-memory"],"mtime":{}}}"#,
+            fresh_mtime()
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let m4 = lt.get(&m.id).unwrap().unwrap();
+    assert_eq!(m4.title.as_deref(), Some("文件新标题"));
 }
 
 #[tokio::test]

@@ -66,7 +66,7 @@ impl Lingtai {
         std::fs::create_dir_all(data_dir)
             .with_context(|| format!("create data dir {}", data_dir.display()))?;
         let store = Store::open(&data_dir.join("lingtai.db"))?;
-        let mems = store.list_memories(None, None, None, u32::MAX)?;
+        let mems = store.list_memories(None, None, None, u32::MAX, 0)?;
         let index_dir = data_dir.join("index");
 
         let index = match Self::open_index_dir(&index_dir, &mems) {
@@ -359,7 +359,7 @@ impl Lingtai {
     fn load_candidates(&self, f: &MemFilter) -> Result<Vec<Memory>> {
         let mems = self
             .store
-            .list_memories(f.type_.as_ref(), None, f.scope.as_deref(), u32::MAX)?;
+            .list_memories(f.type_.as_ref(), None, f.scope.as_deref(), u32::MAX, 0)?;
         Ok(mems
             .into_iter()
             .filter(|m| match &f.status {
@@ -418,7 +418,7 @@ impl Lingtai {
     /// scope 内记忆的 MEMORY.md 视图：按 modified 降序，至多 `max_lines` 行。
     pub fn index_view(&self, scope: &str, max_lines: usize) -> Result<String> {
         let limit = u32::try_from(max_lines).unwrap_or(u32::MAX);
-        let mems = self.store.list_memories(None, None, Some(scope), limit)?;
+        let mems = self.store.list_memories(None, None, Some(scope), limit, 0)?;
         let mut out = String::new();
         for m in &mems {
             let date = m.modified_at.split('T').next().unwrap_or("");
@@ -552,7 +552,7 @@ mod tests {
         assert!(meta.is_file() && meta.len() > 0);
         // 快照自包含：可直接作为新库打开并读出记忆
         let s2 = crate::store::Store::open(&p).unwrap();
-        assert_eq!(s2.list_memories(None, None, None, 10).unwrap().len(), 1);
+        assert_eq!(s2.list_memories(None, None, None, 10, 0).unwrap().len(), 1);
     }
 
     #[test]

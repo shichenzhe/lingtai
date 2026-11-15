@@ -105,6 +105,7 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
             Some(&MemoryStatus::Pending),
             Some("personal:hjx"),
             10,
+            0,
         )
         .unwrap();
     assert_eq!(mems.len(), 2);
@@ -191,7 +192,7 @@ async fn encode_is_idempotent_by_transcript_source() {
     );
     let n = lt
         .store
-        .list_memories(None, None, None, u32::MAX)
+        .list_memories(None, None, None, u32::MAX, 0)
         .unwrap()
         .len();
     assert_eq!(n, 1, "重跑不得新建重复条目");
@@ -222,7 +223,7 @@ async fn bad_json_counts_parse_fail_and_advances() {
     );
     assert!(
         lt.store
-            .list_memories(None, None, None, 10)
+            .list_memories(None, None, None, 10, 0)
             .unwrap()
             .is_empty()
     );
@@ -286,7 +287,7 @@ async fn fenced_llm_json_is_ingested_not_dropped() {
     assert_eq!(rep.memories_created, 1);
     assert_eq!(rep.skipped_parse_fail, 0);
 
-    let mems = lt.store.list_memories(None, None, None, 10).unwrap();
+    let mems = lt.store.list_memories(None, None, None, 10, 0).unwrap();
     assert_eq!(mems.len(), 1);
     assert!(mems[0].body.contains("围栏里"));
     assert_eq!(mems[0].title.as_deref(), Some("围栏输出"));
@@ -312,7 +313,7 @@ async fn chitchat_wrapped_llm_json_is_ingested_not_dropped() {
     assert_eq!(rep.memories_created, 1);
     assert_eq!(rep.skipped_parse_fail, 0);
 
-    let mems = lt.store.list_memories(None, None, None, 10).unwrap();
+    let mems = lt.store.list_memories(None, None, None, 10, 0).unwrap();
     assert_eq!(mems.len(), 1);
     assert_eq!(mems[0].title.as_deref(), Some("闲聊包裹"));
     assert_eq!(watermark(&lt).as_deref(), Some(t.id.as_str()));

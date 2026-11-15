@@ -45,9 +45,29 @@ pub fn execute(
     rt.block_on(run(target, out, scope.as_deref(), &base))
 }
 
+/// T-B4（T8-M1）：语义/流程两类列表是否命中 LIST_LIMIT 上限 → 截断警告
+/// 文案（未命中返回 None）。纯函数，run() 与测试共用；命中即提示——
+/// 服务端条目多于上限时本轮未全量拉取，产物可能不完整。
+fn truncation_warning(semantic_len: usize, procedural_len: usize) -> Option<String> {
+    let hit: Vec<&str> = [
+        ("semantic", semantic_len),
+        ("procedural", procedural_len),
+    ]
+    .into_iter()
+    .filter(|(_, n)| *n >= LIST_LIMIT)
+    .map(|(kind, _)| kind)
+    .collect();
+    if hit.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "警告：{} 列表命中 {LIST_LIMIT} 条拉取上限，结果可能截断（服务端条目多于上限时未全量拉取）",
+        hit.join(" 与 ")
+    ))
+}
+
 /// 拉取 + 渲染 + 落盘 + stdout 汇总（execute 与测试共用；`base` 指向 serve 根）。
-pub(crate) async fn run(
-    target: GenTarget,
+pub(crate) async fn run(    target: GenTarget,
     out: Option<PathBuf>,
     scope: Option<&str>,
     base: &reqwest::Url,
@@ -61,6 +81,10 @@ pub(crate) async fn run(
     let semantic = fetch_active(&http, base, "semantic", scope).await?;
     let procedural = fetch_active(&http, base, "procedural", scope).await?;
     let total = semantic.len() + procedural.len();
+    // T-B4：命中 LIST_LIMIT → stderr 提示可能截断（不阻断生成）
+    if let Some(w) = truncation_warning(semantic.len(), procedural.len()) {
+        eprintln!("{w}");
+    }
 
     match target {
         GenTarget::AgentsMd => {
@@ -156,11 +180,30 @@ fn section(heading: &str, mems: &[MemoryDto]) -> String {
 
 /// 每条一文件 `<dir>/lingtai-<id>.md`，返回生成路径（顺序同入参）。
 /// 0 条时不创建目录（--out 目录仅在有条目时创建）。
+///
+/// 生成前先清理**本工具命名空间**的旧产物（`lingtai-*.md`，T-B6b/T8-M3）：
+/// 上轮生成、本轮已不在服务端的规则文件必须清掉——重生成不得留"幽灵规则"。
+/// 只清 `lingtai-` 前缀的 `.md`：--out 目录属用户，其他文件一律不动。
 pub(crate) fn write_cursor_rules(
     semantic: &[MemoryDto],
     procedural: &[MemoryDto],
     dir: &Path,
 ) -> Result<Vec<PathBuf>> {
+    if dir.is_dir() {
+        for entry in std::fs::read_dir(dir)
+            .with_context(|| format!("扫描规则目录 {} 失败", dir.display()))?
+        {
+            let path = entry?.path();
+            let stale = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("lingtai-") && n.ends_with(".md"));
+            if stale {
+                std::fs::remove_file(&path)
+                    .with_context(|| format!("清理旧规则文件 {} 失败", path.display()))?;
+            }
+        }
+    }
     let mems: Vec<&MemoryDto> = semantic.iter().chain(procedural.iter()).collect();
     if mems.is_empty() {
         return Ok(Vec::new());
@@ -196,8 +239,10 @@ pub(crate) fn render_cursor_rule(m: &MemoryDto) -> String {
 
 /// 展示标题：非空 title 优先，否则 body 前 30 字（超长加省略号，
 /// 与 search 表格的 title_or_body 同口径）。
+/// 换行/连续空白一律归一为单空格（T-B6a，T8-M2）：标题要进 `### `/`# `
+/// 层级行——原始换行会把后续行"提升"出标题层级，伪造正文结构（注入）。
 fn display_title(m: &MemoryDto) -> String {
-    match m.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+    let raw = match m.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         Some(t) => t.to_string(),
         None => {
             let body = m.body.trim();
@@ -207,7 +252,8 @@ fn display_title(m: &MemoryDto) -> String {
             }
             s
         }
-    }
+    };
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -523,5 +569,98 @@ mod tests {
             write_cursor_rules(&[bad], &[], dir.path()).is_err(),
             "含路径段的 id 必须被拒（防越出 --out 目录）"
         );
+    }
+
+    // ---- T-B4：limit=200 截断提示 ----
+
+    #[test]
+    fn truncation_warning_fires_only_at_limit() {
+        // 未命中上限 → 无警告
+        assert!(truncation_warning(0, 0).is_none());
+        assert!(truncation_warning(199, 3).is_none());
+        assert!(truncation_warning(42, 199).is_none());
+        // 命中 == LIST_LIMIT → 警告（指明哪个 type + 上限值）
+        for (sem, proc, expect_sem, expect_proc) in
+            [(200, 3, true, false), (3, 200, false, true), (200, 200, true, true)]
+        {
+            let w = truncation_warning(sem, proc)
+                .unwrap_or_else(|| panic!("sem={sem} proc={proc} 命中上限必须有警告"));
+            assert!(w.contains("截断"), "警告应说明可能截断：{w}");
+            assert!(w.contains(&format!("{LIST_LIMIT}")), "警告应含上限值：{w}");
+            assert_eq!(w.contains("semantic"), expect_sem, "semantic 命中标注：{w}");
+            assert_eq!(w.contains("procedural"), expect_proc, "procedural 命中标注：{w}");
+        }
+    }
+
+    // ---- T-B6a：标题换行归一（`###` 层级防注入） ----
+
+    #[test]
+    fn titles_with_newlines_normalized_to_single_spaces() {
+        // title 含换行：脱离 `### `/`# ` 层级注入（伪造标题行/正文行）必须被
+        // 归一为空格——agents-md 与 cursor-rules 两条渲染路径同口径
+        let m = dto(
+            "01CCCCCCCCCCCCCCCCCCCCCCCC",
+            Some("标题第一行\n标题第二行\r\n标题第三行"),
+            "正文内容超过十个字符。",
+        );
+        let md = render_agents_md(std::slice::from_ref(&m), &[], None);
+        assert!(md.contains("### 标题第一行 标题第二行 标题第三行"), "{md}");
+        assert!(!md.contains("标题第一行\n"), "标题行内不得残留换行：{md}");
+
+        let rule = render_cursor_rule(&m);
+        assert!(rule.contains("# 标题第一行 标题第二行 标题第三行"), "{rule}");
+        // frontmatter description 是 JSON 串（换行转义），标题行本体不得带换行
+        let title_line = rule.lines().find(|l| l.starts_with("# ")).unwrap();
+        assert_eq!(title_line, "# 标题第一行 标题第二行 标题第三行");
+
+        // fallback 分支（无 title，body 前 30 字）同样归一——截断窗口内的
+        // 换行/连续空白也不得进标题行
+        let m2 = dto(
+            "01DDDDDDDDDDDDDDDDDDDDDDDD",
+            None,
+            "首行标题\n\n次行内容也算进前三十个字符里了呀",
+        );
+        let md2 = render_agents_md(&[m2], &[], None);
+        assert!(md2.contains("### 首行标题 次行内容也算进前三十个字符里了呀"), "{md2}");
+        assert!(!md2.contains("### 首行标题\n"), "{md2}");
+    }
+
+    // ---- T-B6b：cursor-rules 生成前清理本工具命名空间旧文件 ----
+
+    #[test]
+    fn cursor_rules_cleans_stale_lingtai_files_but_keeps_others() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path()).unwrap();
+        // 上一轮生成的旧规则（id 已不在服务端）+ 用户自置文件
+        std::fs::write(dir.path().join("lingtai-01OLDDDDDDDDDDDDDDDDDDDDDD.md"), "旧规则").unwrap();
+        std::fs::write(dir.path().join("lingtai-01EXPIREDDDDDDDDDDDDDDDDD.md"), "另一条旧规则").unwrap();
+        std::fs::write(dir.path().join("user-rule.md"), "用户自己的规则文件").unwrap();
+        std::fs::write(dir.path().join("lingtai-notes.txt"), "非 .md 的同前缀文件").unwrap();
+
+        let m = dto("01EEEEEEEEEEEEEEEEEEEEEEEE", Some("现行规则"), "现行规则的正文内容。");
+        let paths = write_cursor_rules(&[m], &[], dir.path()).unwrap();
+
+        // 旧 lingtai-*.md 已清；用户文件与非 .md 同前缀文件不动
+        assert!(!dir.path().join("lingtai-01OLDDDDDDDDDDDDDDDDDDDDDD.md").exists(), "旧规则文件必须清理");
+        assert!(!dir.path().join("lingtai-01EXPIREDDDDDDDDDDDDDDDDD.md").exists(), "旧规则文件必须清理");
+        assert!(dir.path().join("user-rule.md").exists(), "非本工具命名空间文件不得动");
+        assert!(dir.path().join("lingtai-notes.txt").exists(), "非 .md 的同前缀文件不得动");
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].ends_with("lingtai-01EEEEEEEEEEEEEEEEEEEEEEEE.md"));
+    }
+
+    #[test]
+    fn cursor_rules_cleans_stale_files_even_when_zero_memories() {
+        // 0 条 active 重生成：旧 lingtai-*.md 也必须清掉（不得留幽灵规则）；
+        // 不新建目录、不动用户文件
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path()).unwrap();
+        std::fs::write(dir.path().join("lingtai-01GONEGONEGONEGONEGONEGON.md"), "幽灵规则").unwrap();
+        std::fs::write(dir.path().join("keep.md"), "用户文件").unwrap();
+
+        let paths = write_cursor_rules(&[], &[], dir.path()).unwrap();
+        assert!(paths.is_empty());
+        assert!(!dir.path().join("lingtai-01GONEGONEGONEGONEGONEGON.md").exists(), "0 条重生成也必须清幽灵规则");
+        assert!(dir.path().join("keep.md").exists());
     }
 }
