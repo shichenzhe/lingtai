@@ -1343,12 +1343,17 @@ dependencies = [
 name = "lingtai-mcp"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "lingtai-core",
  "rmcp",
+ "rusqlite",
+ "schemars",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

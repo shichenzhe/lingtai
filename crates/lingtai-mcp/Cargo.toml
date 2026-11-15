@@ -12,3 +12,10 @@ serde_json.workspace = true
 rmcp.workspace = true
 thiserror.workspace = true
 lingtai-core.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+schemars.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+rusqlite.workspace = true
