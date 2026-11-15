@@ -1,0 +1,11 @@
+# lingtai-serve 示例配置（M1 键；全部可缺省，见 ServeConfig::default）
+[server]
+bind = "0.0.0.0:8420"
+
+[storage]
+data_dir = "./data"
+
+[backup]
+strategy = "snapshot"
+interval_secs = 300
+keep = 24

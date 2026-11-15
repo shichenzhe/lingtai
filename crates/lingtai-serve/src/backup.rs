@@ -1,0 +1,108 @@
+//! 快照备份循环：周期性 `Lingtai::snapshot()` 落 `<data_dir>/backups/`，
+//! 成功后按文件名（时间戳字典序 = 时间序）清理超出 `keep` 的旧快照；
+//! 失败 `tracing::error!` 后继续下一轮，不终止循环。
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use lingtai_core::Lingtai;
+
+/// 备份主循环。`interval_secs` 钳 ≥1（避免 0 退化成热循环）；
+/// 每轮先快照再等待（启动即产生首份快照）。
+pub async fn backup_loop(lt: Arc<Lingtai>, interval_secs: u64, keep: usize) {
+    let interval = Duration::from_secs(interval_secs.max(1));
+    loop {
+        let snap = {
+            let lt = Arc::clone(&lt);
+            tokio::task::spawn_blocking(move || lt.snapshot()).await
+        };
+        match snap {
+            Ok(Ok(path)) => {
+                tracing::info!(snapshot = %path.display(), "backup snapshot written");
+                prune(&path, keep);
+            }
+            Ok(Err(e)) => {
+                tracing::error!(error = %e, "backup snapshot failed; retry next interval")
+            }
+            Err(e) => tracing::error!(error = %e, "backup task join failed"),
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
+/// 删除 backups 目录中超出 `keep` 的最旧快照（文件名排序即时间排序）。
+/// 单个删除失败仅告警，不影响其余清理。
+fn prune(latest: &Path, keep: usize) {
+    let Some(dir) = latest.parent() else { return };
+    let mut names: Vec<String> = match std::fs::read_dir(dir) {
+        Ok(rd) => rd
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with("lingtai-") && n.ends_with(".db"))
+            .collect(),
+        Err(e) => {
+            tracing::warn!(dir = %dir.display(), error = %e, "backup prune: read dir failed");
+            return;
+        }
+    };
+    names.sort_unstable();
+    let excess = names.len().saturating_sub(keep);
+    if excess == 0 {
+        return;
+    }
+    for name in &names[..excess] {
+        if let Err(e) = std::fs::remove_file(dir.join(name)) {
+            tracing::warn!(snapshot = name, error = %e, "backup prune: remove old snapshot failed");
+        }
+    }
+    tracing::info!(removed = excess, keep, "backup pruned old snapshots");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_keeps_newest_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = dir.path().join("backups");
+        std::fs::create_dir_all(&b).unwrap();
+        for n in [
+            "lingtai-20260101T000000.db",
+            "lingtai-20260102T000000.db",
+            "lingtai-20260103T000000.db",
+            "junk.db",
+            "lingtai-notes.txt",
+        ] {
+            std::fs::write(b.join(n), b"x").unwrap();
+        }
+        prune(&b.join("lingtai-20260103T000000.db"), 2);
+        let mut left: Vec<String> = std::fs::read_dir(&b)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        left.sort_unstable();
+        // 只保留最新 2 个快照；无关文件不动
+        assert_eq!(
+            left,
+            vec![
+                "junk.db".to_string(),
+                "lingtai-20260102T000000.db".to_string(),
+                "lingtai-20260103T000000.db".to_string(),
+                "lingtai-notes.txt".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn prune_noop_when_within_keep() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = dir.path().join("backups");
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("lingtai-20260101T000000.db"), b"x").unwrap();
+        prune(&b.join("lingtai-20260101T000000.db"), 24);
+        assert!(b.join("lingtai-20260101T000000.db").exists());
+    }
+}

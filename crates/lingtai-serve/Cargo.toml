@@ -15,4 +15,10 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
-ulid.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tempfile.workspace = true
+rusqlite.workspace = true
+toml = "0.8"
+tracing-subscriber.workspace = true

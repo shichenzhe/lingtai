@@ -1,0 +1,149 @@
+//! lingtai-serve：axum REST（`/api`）+ 只读 UI（`/`、`/memories/{id}`）
+//! + MCP streamable-http 挂载（`/mcp`，rmcp `StreamableHttpService`）
+//! + 快照备份循环。
+//!
+//! 日志初始化（tracing_subscriber）在 CLI 侧完成，本 crate 只发事件不 init。
+
+pub mod api;
+pub mod backup;
+pub mod ui;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Context;
+use lingtai_core::Lingtai;
+use lingtai_mcp::{DirectBackend, MemServer};
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+
+/// 服务配置（TOML 反序列化；全部字段可缺省，见 [`ServeConfig::default`]）。
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct ServeConfig {
+    pub server: ServerCfg,
+    pub storage: StorageCfg,
+    pub backup: BackupCfg,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct ServerCfg {
+    pub bind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct StorageCfg {
+    pub data_dir: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct BackupCfg {
+    /// M1 仅支持 `"snapshot"`。
+    pub strategy: String,
+    pub interval_secs: u64,
+    pub keep: usize,
+}
+
+impl Default for ServerCfg {
+    fn default() -> Self {
+        Self {
+            bind: "0.0.0.0:8420".into(),
+        }
+    }
+}
+
+impl Default for StorageCfg {
+    fn default() -> Self {
+        Self {
+            data_dir: "./data".into(),
+        }
+    }
+}
+
+impl Default for BackupCfg {
+    fn default() -> Self {
+        Self {
+            strategy: "snapshot".into(),
+            interval_secs: 300,
+            keep: 24,
+        }
+    }
+}
+
+/// 组装态：core 门面 + MCP 工具服务器（DirectBackend 直连）。
+pub struct AppState {
+    pub lt: Arc<Lingtai>,
+    pub mcp: MemServer,
+}
+
+/// 组装完整 router：REST + UI + `/mcp`（streamable http）。
+pub fn build_router(state: AppState) -> axum::Router {
+    // MCP：每会话一个 MemServer 实例（backend 共享同一 Arc）
+    let mcp = {
+        let backend = Arc::clone(&state.mcp.backend);
+        let default_scope = state.mcp.default_scope.clone();
+        StreamableHttpService::new(
+            move || {
+                Ok(MemServer {
+                    backend: Arc::clone(&backend),
+                    default_scope: default_scope.clone(),
+                })
+            },
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default(),
+        )
+    };
+    api::router()
+        .merge(ui::router())
+        .route_service("/mcp", mcp)
+        .with_state(Arc::new(state))
+}
+
+/// 启动服务：打开数据目录 → 组装 router → `axum::serve`；
+/// 后台 `tokio::spawn` 备份循环。优雅退出省略（M1）。
+pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
+    if cfg.backup.strategy != "snapshot" {
+        tracing::warn!(
+            strategy = %cfg.backup.strategy,
+            "unknown backup strategy; M1 supports only \"snapshot\""
+        );
+    }
+    let data_dir = PathBuf::from(&cfg.storage.data_dir);
+    let lt = Arc::new(
+        Lingtai::open(&data_dir)
+            .with_context(|| format!("open lingtai data dir {}", data_dir.display()))?,
+    );
+    let default_scope = "personal:default".to_string();
+    let backend = Arc::new(DirectBackend {
+        lt: Arc::clone(&lt),
+        default_scope: default_scope.clone(),
+    });
+    let state = AppState {
+        lt,
+        mcp: MemServer {
+            backend,
+            default_scope,
+        },
+    };
+    let lt_for_backup = Arc::clone(&state.lt);
+    let app = build_router(state);
+
+    let listener = tokio::net::TcpListener::bind(&cfg.server.bind)
+        .await
+        .with_context(|| format!("bind {}", cfg.server.bind))?;
+    tracing::info!(
+        addr = %cfg.server.bind,
+        data_dir = %cfg.storage.data_dir,
+        "lingtai-serve listening (REST /api, UI /, MCP /mcp)"
+    );
+    tokio::spawn(backup::backup_loop(
+        lt_for_backup,
+        cfg.backup.interval_secs,
+        cfg.backup.keep,
+    ));
+    axum::serve(listener, app).await.context("axum serve")?;
+    Ok(())
+}
