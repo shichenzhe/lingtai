@@ -4,8 +4,9 @@
 //! 与 MCP 工具同一行为：默认 scope 回填、校验、spawn_blocking 包裹）；
 //! search 与 index 需要 limit/max_lines 精确控制，直连 `Lingtai`。
 //!
-//! 错误 → 状态码映射：`CoreError::Invalid`（调用方输入问题）→ 400，
-//! `CoreError::NotFound` → 404，其余 → 500；JSON 反序列化失败由 axum 提取器给 4xx。
+//! 错误 → 状态码映射：`CoreError::Invalid`（调用方输入问题）与查询语法错误
+//! → 400，`CoreError::NotFound` → 404，其余 → 500（body 通用文案，细节只进
+//! 日志）；JSON 反序列化失败由 axum 提取器给 4xx。
 
 use std::sync::Arc;
 
@@ -31,11 +32,20 @@ pub fn router() -> Router<Arc<AppState>> {
 }
 
 /// anyhow 错误 → (状态码, JSON body)。UI 复用同一映射。
+/// - `CoreError::Invalid`（调用方输入问题）→ 400，`NotFound` → 404；
+/// - tantivy 查询语法错误（用户 q 非法，如 `"` 或裸 `AND`）→ 400；
+/// - 其余 → 500：body 只给通用文案（细节记入服务端日志，不向客户端外泄）。
 pub(crate) fn error_response(e: anyhow::Error) -> Response {
     let (status, msg) = match e.downcast_ref::<CoreError>() {
         Some(CoreError::Invalid(m)) => (StatusCode::BAD_REQUEST, m.clone()),
         Some(CoreError::NotFound(m)) => (StatusCode::NOT_FOUND, m.clone()),
-        _ => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        _ if lingtai_core::index::is_query_syntax_error(&e) => {
+            (StatusCode::BAD_REQUEST, format!("invalid query: {e}"))
+        }
+        _ => {
+            tracing::error!(error = ?e, "request handler failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_string())
+        }
     };
     (status, Json(serde_json::json!({ "error": msg }))).into_response()
 }

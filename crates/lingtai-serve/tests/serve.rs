@@ -98,6 +98,15 @@ async fn api_roundtrip() {
     let v: serde_json::Value = serde_json::from_str(&body_string(resp.into_body()).await).unwrap();
     assert_eq!(v["hits"].as_array().unwrap().len(), 1);
 
+    // 查询语法错误（q 为孤立的 `"`）是调用方输入问题 → 400，不是 500
+    let resp = get(&app, "/api/search?q=%22").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp.into_body()).await).unwrap();
+    assert!(v["error"].is_string(), "400 body 应为 {{error}}: {v}");
+    // 裸 AND 同属语法错误 → 400
+    let resp = get(&app, "/api/search?q=AND").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
     // 按 id 读取 / 未命中 404
     let resp = get(&app, &format!("/api/memories/{id}")).await;
     assert_eq!(resp.status(), StatusCode::OK);

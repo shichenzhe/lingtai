@@ -34,6 +34,8 @@ pub async fn backup_loop(lt: Arc<Lingtai>, interval_secs: u64, keep: usize) {
 /// 删除 backups 目录中超出 `keep` 的最旧快照（文件名排序即时间排序）。
 /// 单个删除失败仅告警，不影响其余清理。
 fn prune(latest: &Path, keep: usize) {
+    // keep=0 会连最新快照一起删光，失去全部恢复点；钳制 ≥1，至少保留最新一份。
+    let keep = keep.max(1);
     let Some(dir) = latest.parent() else { return };
     let mut names: Vec<String> = match std::fs::read_dir(dir) {
         Ok(rd) => rd
@@ -104,5 +106,22 @@ mod tests {
         std::fs::write(b.join("lingtai-20260101T000000.db"), b"x").unwrap();
         prune(&b.join("lingtai-20260101T000000.db"), 24);
         assert!(b.join("lingtai-20260101T000000.db").exists());
+    }
+
+    #[test]
+    fn prune_keep_zero_still_keeps_latest() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = dir.path().join("backups");
+        std::fs::create_dir_all(&b).unwrap();
+        for n in ["lingtai-20260101T000000.db", "lingtai-20260102T000000.db"] {
+            std::fs::write(b.join(n), b"x").unwrap();
+        }
+        // keep=0 不得删光快照：钳为 1，至少保留最新一份
+        prune(&b.join("lingtai-20260102T000000.db"), 0);
+        assert!(!b.join("lingtai-20260101T000000.db").exists());
+        assert!(
+            b.join("lingtai-20260102T000000.db").exists(),
+            "keep=0 也不得删掉最新快照"
+        );
     }
 }
