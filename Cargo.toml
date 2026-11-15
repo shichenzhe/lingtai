@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["crates/lingtai-core", "crates/lingtai-mcp", "crates/lingtai-serve", "crates/lingtai-cli"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+version = "0.1.0"
+license = "Proprietary"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tantivy = "0.24"
+jieba-rs = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", features = ["json"] }
+ulid = "1"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+async-trait = "0.1"
+rmcp = { version = "0.6", features = ["server", "client", "transport-child-process", "transport-streamable-http-server"] }
+lingtai-core = { path = "crates/lingtai-core" }
+lingtai-mcp = { path = "crates/lingtai-mcp" }
+lingtai-serve = { path = "crates/lingtai-serve" }
