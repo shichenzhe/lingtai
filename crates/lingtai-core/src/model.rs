@@ -199,6 +199,10 @@ pub enum CoreError {
     NotFound(String),
     #[error("invalid: {0}")]
     Invalid(String),
+    /// 状态机拒绝（T-C4/T6-M1）：archived 行的条件更新守卫在 store 层单事务
+    /// 内原子判负——get→act 之间被并发归档的过期写由此拒绝（复活走 rollback）。
+    #[error("illegal transition: {0}")]
+    IllegalTransition(String),
     #[error("database error: {0}")]
     Db(#[from] rusqlite::Error),
     #[error("io error: {0}")]

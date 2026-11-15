@@ -211,6 +211,13 @@ impl Store {
     }
 
     /// 整体更新：同一事务内先把旧行快照写入 memory_versions（version_no 递增），再改写全部内容字段。
+    ///
+    /// TOCTOU 收口（T-C4，T6-M1）：archived 守卫下沉进 UPDATE 的 WHERE 原子
+    /// 判定——行已归档而本次写会把状态带离 archived（调用方在 get 后被并发
+    /// 归档的过期合并值）时拒绝；被拒写连同其版本快照随事务回滚，归档行
+    /// 不被复活（复活的唯一正门是 [`Store::rollback_memory`]）。携带的
+    /// status 与行一致（archived→archived）则照常放行，watch upsert 对已
+    /// 归档文件条目的更新依赖此语义。
     pub fn update_memory(
         &self,
         id: &str,
@@ -223,9 +230,10 @@ impl Store {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         snapshot_old_version(&tx, id, actor, reason, &now)?;
-        tx.execute(
+        let n = tx.execute(
             "UPDATE memories SET type = ?1, scope = ?2, title = ?3, body = ?4, confidence = ?5, \
-             status = ?6, tags = ?7, sources = ?8, modified_at = ?9 WHERE id = ?10",
+             status = ?6, tags = ?7, sources = ?8, modified_at = ?9 \
+             WHERE id = ?10 AND NOT (status = 'archived' AND ?6 != 'archived')",
             params![
                 m.type_.as_str(),
                 m.scope,
@@ -239,6 +247,13 @@ impl Store {
                 id
             ],
         )?;
+        if n == 0 {
+            // 行存在性已由 snapshot_old_version 先行判定（缺失 → NotFound），
+            // 到这里 0 行命中只可能是守卫拦下
+            return Err(
+                CoreError::IllegalTransition(illegal_archived_msg(id, m.status.as_str())).into(),
+            );
+        }
         let updated =
             fetch_memory(&tx, id)?.ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
         tx.commit()?;
@@ -246,6 +261,9 @@ impl Store {
     }
 
     /// 仅改状态：同样先落旧行快照，再改 status 与 modified_at。
+    ///
+    /// archived 守卫同 [`Store::update_memory`] 下沉 WHERE（T-C4）：简化状态机
+    /// "仅 archived→其他一律拒绝"在写点原子判定（复活走 rollback）。
     pub fn set_status(
         &self,
         id: &str,
@@ -257,10 +275,16 @@ impl Store {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         snapshot_old_version(&tx, id, actor, reason, &now)?;
-        tx.execute(
-            "UPDATE memories SET status = ?1, modified_at = ?2 WHERE id = ?3",
+        let n = tx.execute(
+            "UPDATE memories SET status = ?1, modified_at = ?2 \
+             WHERE id = ?3 AND NOT (status = 'archived' AND ?1 != 'archived')",
             params![status.as_str(), now, id],
         )?;
+        if n == 0 {
+            return Err(
+                CoreError::IllegalTransition(illegal_archived_msg(id, status.as_str())).into(),
+            );
+        }
         let updated =
             fetch_memory(&tx, id)?.ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
         tx.commit()?;
@@ -643,6 +667,14 @@ fn fetch_memory(conn: &Connection, id: &str) -> anyhow::Result<Option<Memory>> {
     )
     .optional()
     .map_err(Into::into)
+}
+
+/// archived 守卫拒写消息（api 422 body 与既有 handler 文案同形，T-C4）。
+fn illegal_archived_msg(id: &str, target: &str) -> String {
+    format!(
+        "memory {id} is archived and cannot become {target}; \
+         use rollback to a prior version instead"
+    )
 }
 
 /// 事务内把记忆旧行整体 JSON 快照写入 memory_versions（version_no = 既有最大 + 1）。
@@ -1278,6 +1310,80 @@ mod tests {
             s.set_status("nope", MemoryStatus::Active, "human:hjx", "r")
                 .is_err()
         );
+    }
+
+    /// T-C4（T6-M1 TOCTOU 收口）：archived 守卫下沉 store 层单事务条件更新。
+    /// 不变式"不得把 archived 行改写为非 archived 状态"在 UPDATE 的 WHERE
+    /// 里原子判定——调用方 get→act 之间被并发归档的过期合并写不再复活行，
+    /// 且被拒写连同其版本快照一并回滚。
+    #[test]
+    fn update_and_set_status_guard_archived_atomically() {
+        let s = tmp_store();
+        let m = s.add_memory(&nm("v1")).unwrap();
+        s.set_status(&m.id, MemoryStatus::Archived, "human:hjx", "归档")
+            .unwrap();
+
+        // 稳态保持：整体更新携带的 status 与行一致（archived→archived）放行
+        // （watch upsert 对已归档文件条目的更新依赖此语义）
+        let mut same = nm("v2-archived");
+        same.status = MemoryStatus::Archived;
+        let m2 = s
+            .update_memory(&m.id, &same, "human:hjx", "归档后改正文")
+            .unwrap();
+        assert_eq!(m2.status, MemoryStatus::Archived);
+        assert_eq!(m2.body, "v2-archived");
+
+        // 竞态本体：调用方在归档前 get 的过期合并值（status=pending）整体写
+        // 回 → 条件更新原子拒绝，行保持 archived，版本链不为被拒写 +1
+        let stale = nm("v3-stale-pending");
+        let versions_before = s.list_versions(&m.id).unwrap().len();
+        let err = s
+            .update_memory(&m.id, &stale, "human:hjx", "edit via PATCH")
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<CoreError>(),
+                Some(CoreError::IllegalTransition(_))
+            ),
+            "过期合并写应被 IllegalTransition 拒绝（得 {err}）"
+        );
+        let got = s.get_memory(&m.id).unwrap().unwrap();
+        assert_eq!(got.status, MemoryStatus::Archived, "被拒写不得复活归档行");
+        assert_eq!(got.body, "v2-archived", "被拒写不得改动正文");
+        assert_eq!(
+            s.list_versions(&m.id).unwrap().len(),
+            versions_before,
+            "被拒写的版本快照随事务回滚"
+        );
+
+        // set_status 同守卫：archived→active 拒；archived→archived 幂等放行
+        let err = s
+            .set_status(&m.id, MemoryStatus::Active, "human:hjx", "复活未遂")
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<CoreError>(),
+            Some(CoreError::IllegalTransition(_))
+        ));
+        assert_eq!(
+            s.get_memory(&m.id).unwrap().unwrap().status,
+            MemoryStatus::Archived
+        );
+        s.set_status(&m.id, MemoryStatus::Archived, "human:hjx", "幂等归档")
+            .unwrap();
+
+        // 缺 id 的错误种类保持 NotFound（api 层 404 语义的根）
+        assert!(matches!(
+            s.update_memory("nope", &nm("x"), "human:hjx", "r")
+                .unwrap_err()
+                .downcast_ref::<CoreError>(),
+            Some(CoreError::NotFound(_))
+        ));
+        assert!(matches!(
+            s.set_status("nope", MemoryStatus::Active, "human:hjx", "r")
+                .unwrap_err()
+                .downcast_ref::<CoreError>(),
+            Some(CoreError::NotFound(_))
+        ));
     }
 
     #[test]

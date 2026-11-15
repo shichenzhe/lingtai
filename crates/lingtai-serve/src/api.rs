@@ -55,6 +55,8 @@ pub(crate) fn error_response(e: anyhow::Error) -> Response {
     let (status, msg) = match e.downcast_ref::<CoreError>() {
         Some(CoreError::Invalid(m)) => (StatusCode::BAD_REQUEST, m.clone()),
         Some(CoreError::NotFound(m)) => (StatusCode::NOT_FOUND, m.clone()),
+        // 状态机拒绝（archived 守卫，T-C4）：store 层原子判负的过期/非法写
+        Some(CoreError::IllegalTransition(m)) => (StatusCode::UNPROCESSABLE_ENTITY, m.clone()),
         _ if lingtai_core::index::is_query_syntax_error(&e) => {
             (StatusCode::BAD_REQUEST, format!("invalid query: {e}"))
         }
@@ -158,6 +160,9 @@ fn actor_of(headers: &HeaderMap) -> String {
 /// PATCH /api/memories/{id}：部分更新——body 中出现的字段更新
 /// （title/body/tags/confidence/type），未出现的字段保留旧值（scope/status/
 /// sources 不经 PATCH）；版本链 +1，actor 取 x-lingtai-actor。
+/// merged 携带 get 时刻的 status：get→act 之间被并发归档时，store 层
+/// archived 守卫原子拒写 → 422（T-C4，T6-M1 TOCTOU 收口）；稳态下编辑
+/// 已归档条目（status 原样携带 archived）不受影响。
 #[derive(Deserialize)]
 struct PatchMemoryRequest {
     #[serde(default, rename = "type")]
@@ -225,7 +230,9 @@ async fn patch_memory(
 /// 信息量的空串）。非法转换 422——
 /// 简化状态机：仅 archived→其他一律拒绝（复活走 rollback），其余转换均合法
 /// （pending→active=批准、→archived=驳回、active→conflict=标记矛盾、
-/// conflict→active=裁决通过 等）。
+/// conflict→active=裁决通过 等）。archived 守卫由 store 层单事务条件更新
+/// 原子判定（T-C4，T6-M1：get→act 竞态不再复活归档行），拒绝经
+/// CoreError::IllegalTransition → 422；缺 id → NotFound → 404。
 #[derive(Deserialize)]
 struct SetStatusRequest {
     status: String,
@@ -250,28 +257,10 @@ async fn set_status(
         .filter(|r| !r.trim().is_empty())
         .unwrap_or_else(|| "status change via REST".to_string());
     let lt = Arc::clone(&st.lt);
-    // 内层 Ok(Err(msg)) = 状态机拒绝（→422）；其余按既有错误映射。
-    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Result<Memory, String>> {
-        let old = lt
-            .get(&id)?
-            .ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
-        if old.status == MemoryStatus::Archived && target != MemoryStatus::Archived {
-            return Ok(Err(format!(
-                "illegal transition: memory {id} is archived and cannot become {}; \
-                     use rollback to a prior version instead",
-                target.as_str()
-            )));
-        }
-        Ok(Ok(lt.set_status(&id, target, &actor, &reason)?))
-    })
-    .await;
+    let res =
+        tokio::task::spawn_blocking(move || lt.set_status(&id, target, &actor, &reason)).await;
     match res {
-        Ok(Ok(Ok(m))) => (StatusCode::OK, Json(to_dto(&m))).into_response(),
-        Ok(Ok(Err(msg))) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({ "error": msg })),
-        )
-            .into_response(),
+        Ok(Ok(m)) => (StatusCode::OK, Json(to_dto(&m))).into_response(),
         Ok(Err(e)) => error_response(e),
         Err(e) => error_response(join_error(e)),
     }

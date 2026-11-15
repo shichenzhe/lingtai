@@ -2457,3 +2457,122 @@ async fn data_dir_guard_cleans_up_after_tantivy_pools() {
         "DataDir drop 后数据目录应整体清除（含 index/ 与边车）"
     );
 }
+
+/// T-C4（T6-M1 TOCTOU 收口）：archived 守卫下沉 store 层单事务条件更新后，
+/// REST/UI 的 get→act 竞态写被原子拒绝——archived 行不被过期合并值复活，
+/// 422（守卫拒）/404（缺 id）语义一致；稳态下编辑已归档条目（status 原样
+/// 携带）不受影响。
+#[tokio::test]
+async fn patch_and_status_guard_archived_atomically() {
+    let dir = DataDir::new();
+    // 需要 lt 与 app 同源（竞态复现要在门面层用过期合并值直写）
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let backend = Arc::new(DirectBackend {
+        lt: lt.clone(),
+        default_scope: "personal:hjx".into(),
+    });
+    let app = build_router(AppState {
+        lt: lt.clone(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:hjx".into(),
+        },
+    });
+
+    let resp = post_json(
+        &app,
+        "/api/memories",
+        r#"{"type":"episodic","body":"archived 守卫正文"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let id = json_body(resp).await["id"].as_str().unwrap().to_string();
+
+    // 竞态本体：handler 的 get（active 旧行）→ 并发归档 → 过期合并值写回。
+    // store 层条件更新必须原子拒绝，行保持 archived 且版本链不为被拒写 +1
+    let old = lt.get(&id).unwrap().unwrap();
+    let resp = req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{id}/status"),
+        r#"{"status":"archived"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let merged = NewMemory {
+        type_: old.type_.clone(),
+        scope: old.scope.clone(),
+        title: old.title.clone(),
+        body: "竞态试图写入的新正文".into(),
+        confidence: old.confidence,
+        status: old.status.clone(), // 过期：get 时还是 pending
+        tags: old.tags.clone(),
+        sources: old.sources.clone(),
+    };
+    let versions_before = lt.versions_of(&id).unwrap().len();
+    let err = lt
+        .update(&id, &merged, "human:hjx", "edit via PATCH")
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("archived"),
+        "过期合并写应被拒（得 {err}）"
+    );
+    let after = lt.get(&id).unwrap().unwrap();
+    assert_eq!(after.status, MemoryStatus::Archived, "归档行不得被复活");
+    assert_eq!(after.body, "archived 守卫正文", "被拒写不得改动正文");
+    assert_eq!(
+        lt.versions_of(&id).unwrap().len(),
+        versions_before,
+        "被拒写的版本快照随事务回滚"
+    );
+
+    // REST 语义一致：archived→active 状态翻转 422（body 带 error 与提示）
+    let resp = req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{id}/status"),
+        r#"{"status":"active"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let err_body = json_body(resp).await;
+    assert!(err_body["error"].as_str().unwrap().contains("rollback"));
+
+    // 稳态：PATCH 编辑已归档条目（fresh get，status 原样携带）照常 200
+    let resp = req_json(
+        &app,
+        "PATCH",
+        &format!("/api/memories/{id}"),
+        r#"{"body":"归档后的合法内容编辑"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        lt.get(&id).unwrap().unwrap().status,
+        MemoryStatus::Archived,
+        "编辑不得顺带改状态"
+    );
+
+    // 缺 id 语义保持：PATCH 与 status 一致 404
+    let resp = req_json(
+        &app,
+        "PATCH",
+        "/api/memories/01aaaaaaaaaaaaaaaaaaaaaaaa",
+        r#"{"body":"x"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let resp = req_json(
+        &app,
+        "POST",
+        "/api/memories/01aaaaaaaaaaaaaaaaaaaaaaaa/status",
+        r#"{"status":"active"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}

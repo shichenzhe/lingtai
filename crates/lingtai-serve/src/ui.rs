@@ -438,6 +438,19 @@ enum PostOutcome {
     Bad(String),
 }
 
+/// UI 写路径的错误文案：store 层 archived 守卫（T-C4）的拒绝给既有中文
+/// 提示，其余错误原样展示。
+fn illegal_transition_msg_or(e: &anyhow::Error) -> String {
+    if matches!(
+        e.downcast_ref::<lingtai_core::model::CoreError>(),
+        Some(lingtai_core::model::CoreError::IllegalTransition(_))
+    ) {
+        "已归档记忆不能翻转状态；如需恢复请从版本历史回滚".to_string()
+    } else {
+        e.to_string()
+    }
+}
+
 /// UI 表单 actor：空串视为缺省 `human:ui`。
 fn ui_actor(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -527,7 +540,7 @@ async fn ui_edit(
         };
         match lt.update(&job_id, &next, &actor, "edit via UI") {
             Ok(_) => Ok(PostOutcome::Done),
-            Err(e) => Ok(PostOutcome::Bad(e.to_string())),
+            Err(e) => Ok(PostOutcome::Bad(illegal_transition_msg_or(&e))),
         }
     })
     .await;
@@ -552,7 +565,9 @@ struct StatusForm {
 }
 
 /// POST /ui/memories/{id}/status（hidden `status`）：状态翻转。
-/// UI 不给 archived 翻转入口，此处守卫与 REST 端点一致（复活走 rollback）。
+/// UI 不给 archived 翻转入口；archived 守卫由 store 层单事务条件更新原子
+/// 判定（T-C4，与 REST 端点同源：get→act 竞态不复活归档行），拒绝映射为
+/// 既有中文提示（复活走 rollback）。
 async fn ui_set_status(
     State(st): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -569,11 +584,6 @@ async fn ui_set_status(
             Ok(t) => t,
             Err(e) => return Ok(PostOutcome::Bad(e.to_string())),
         };
-        if old.status == MemoryStatus::Archived && target != MemoryStatus::Archived {
-            return Ok(PostOutcome::Bad(
-                "已归档记忆不能翻转状态；如需恢复请从版本历史回滚".to_string(),
-            ));
-        }
         let reason = match (&old.status, &target) {
             (MemoryStatus::Pending, MemoryStatus::Active) => "ui: 批准",
             (MemoryStatus::Pending, MemoryStatus::Archived) => "ui: 驳回",
@@ -584,7 +594,7 @@ async fn ui_set_status(
         };
         match lt.set_status(&job_id, target, &actor, reason) {
             Ok(_) => Ok(PostOutcome::Done),
-            Err(e) => Ok(PostOutcome::Bad(e.to_string())),
+            Err(e) => Ok(PostOutcome::Bad(illegal_transition_msg_or(&e))),
         }
     })
     .await;
