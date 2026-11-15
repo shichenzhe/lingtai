@@ -276,6 +276,30 @@ async fn fenced_verdict_json_is_parsed_not_skipped() {
 }
 
 #[tokio::test]
+async fn chitchat_wrapped_verdict_json_is_parsed() {
+    // T4-M1 递延：verdict 围栏前后夹闲聊文本 → 切片提取后正常解析生效
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t = upsert_transcript(&lt, "会话内容");
+    let m = active_memory(&lt, "闲聊", "裁决 JSON 前后有闲聊也要能解析。", Some(&t));
+
+    let (_s, chat) = chat_returning(
+        "裁决如下：\n```json\n{\"verdict\":\"contradictory\",\"reason\":\"流水与记忆陈述相反\"}\n```\n请参考原文。",
+    )
+    .await;
+    let rep = audit_pass(Arc::clone(&lt), &chat, 5).await.unwrap();
+    assert_eq!(rep.checked, 1);
+    assert_eq!(rep.conflicts, 1, "闲聊包裹的 verdict 正常解析并生效");
+    assert_eq!(rep.skipped_parse_fail, 0);
+    let got = lt.store.get_memory(&m.id).unwrap().unwrap();
+    assert_eq!(got.status, MemoryStatus::Conflict);
+    assert_eq!(
+        versions_of(dir.path(), &m.id)[0].2,
+        "audit: 流水与记忆陈述相反"
+    );
+}
+
+#[tokio::test]
 async fn bad_json_counts_parse_fail_and_memory_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());

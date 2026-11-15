@@ -1292,6 +1292,99 @@ async fn ui_conflict_flow_shows_reason_and_resolve_button() {
 }
 
 #[tokio::test]
+async fn status_endpoint_default_reason_is_meaningful() {
+    // T6-M3：缺省（或空串）reason 不落空串进版本链，改落实义默认
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(test_state(dir.path()));
+    let id = add_memory_id(&app, r#"{"type":"episodic","body":"缺省 reason 的状态翻转"}"#).await;
+
+    // 不带 reason → 版本链落 "status change via REST"
+    let resp = req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{id}/status"),
+        r#"{"status":"active"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let vs = versions_of(&app, &id).await;
+    let last = vs.as_array().unwrap().last().unwrap();
+    assert_eq!(last["reason"], "status change via REST");
+
+    // 显式 reason 原样透传
+    let resp = req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{id}/status"),
+        r#"{"status":"conflict","reason":"复核发现矛盾"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let vs = versions_of(&app, &id).await;
+    let last = vs.as_array().unwrap().last().unwrap();
+    assert_eq!(last["reason"], "复核发现矛盾");
+
+    // 空串 reason 视同缺省
+    let resp = req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{id}/status"),
+        r#"{"status":"active","reason":""}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let vs = versions_of(&app, &id).await;
+    let last = vs.as_array().unwrap().last().unwrap();
+    assert_eq!(last["reason"], "status change via REST");
+}
+
+#[tokio::test]
+async fn conflict_reason_survives_ui_edit() {
+    // T7-M1：conflict 期间经 UI 编辑 → 版本链尾部是 "edit via UI" 快照，
+    // 矛盾原因展示须向前找最近非编辑 reason，不被编辑理由冲掉
+    let dir = tempfile::tempdir().unwrap();
+    let (lt, app) = ui_state(dir.path());
+    let m = lt
+        .add(ui_mem("编辑不冲标题", "标记矛盾后经 UI 编辑的正文", MemoryStatus::Active))
+        .unwrap();
+    lt.set_status(
+        &m.id,
+        MemoryStatus::Conflict,
+        "dream",
+        "audit: 编辑不得冲掉这条依据",
+    )
+    .unwrap();
+
+    // 矛盾期间经 UI 编辑正文（版本链追加 "edit via UI" 快照）
+    let resp = post_form(
+        &app,
+        &format!("/ui/memories/{}/edit", m.id),
+        "title=编辑不冲标题&body=矛盾期间被人工改写的正文内容&confidence=0.8",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+    // /review：矛盾原因仍显示 audit 依据
+    let resp = get(&app, "/review").await;
+    let page = page_string(resp).await;
+    assert!(
+        page.contains("矛盾原因：audit: 编辑不得冲掉这条依据"),
+        "review 应显示翻转 reason 而非编辑 reason：{page}"
+    );
+    assert!(!page.contains("矛盾原因：edit via UI"));
+
+    // 详情页状态段同样显示翻转 reason
+    let resp = get(&app, &format!("/memories/{}", m.id)).await;
+    let page = page_string(resp).await;
+    assert!(page.contains("矛盾原因：audit: 编辑不得冲掉这条依据"));
+    // 版本历史表仍如实展示 "edit via UI"（数据不丢，仅矛盾原因展示不误导）
+    assert!(page.contains("edit via UI"));
+}
+
+#[tokio::test]
 async fn ui_xss_escaped_in_review_and_detail() {
     let dir = tempfile::tempdir().unwrap();
     let (lt, app) = ui_state(dir.path());

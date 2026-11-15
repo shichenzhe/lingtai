@@ -194,9 +194,9 @@ fn transcript_id_of(m: &Memory) -> Option<String> {
         .map(str::to_string)
 }
 
-/// 解析裁决 JSON：先剥离可选围栏（复用编码级 [`strip_code_fence`]），
-/// 再校验 verdict 取值；坏 JSON / 未知 verdict 均为解析失败
-/// （skipped_parse_fail，不误伤记忆也不误报 conflict）。
+/// 解析裁决 JSON：先提取 JSON 载荷切片（复用编码级 [`strip_code_fence`]，
+/// 容忍围栏与前后闲聊文本），再校验 verdict 取值；坏 JSON / 未知 verdict
+/// 均为解析失败（skipped_parse_fail，不误伤记忆也不误报 conflict）。
 fn parse_verdict(raw: &str) -> anyhow::Result<Verdict> {
     let v: RawVerdict = serde_json::from_str(strip_code_fence(raw))
         .context("LLM output is not a verdict JSON object")?;
@@ -277,6 +277,20 @@ mod tests {
         let bare = parse_verdict("  ```\n{\"verdict\":\"unverifiable\"}\n```  ").unwrap();
         assert_eq!(bare.kind, VerdictKind::Unverifiable);
         assert_eq!(bare.reason, "");
+    }
+
+    #[test]
+    fn parse_verdict_tolerates_chitchat_around_fenced_object() {
+        // T4-M1 递延（encode/audit 共用提取法）：verdict JSON 前后夹闲聊
+        // 文本 + 围栏 → 首 { 到末 } 切片提取后正常解析
+        let chatty = "分析完成，裁决如下：\n```json\n{\"verdict\":\"contradictory\",\"reason\":\"流水与记忆相反\"}\n```\n如需复核请查看原文。";
+        let v = parse_verdict(chatty).unwrap();
+        assert_eq!(v.kind, VerdictKind::Contradictory);
+        assert_eq!(v.reason, "流水与记忆相反");
+
+        // 无围栏、纯前后闲聊
+        let bare = "结论：{\"verdict\":\"consistent\"} 完毕。";
+        assert_eq!(parse_verdict(bare).unwrap().kind, VerdictKind::Consistent);
     }
 
     #[test]

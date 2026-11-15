@@ -145,13 +145,11 @@ impl ChatClient {
             .json()
             .await
             .with_context(|| format!("decode {url} response"))?;
-        Ok(parsed
-            .choices
-            .into_iter()
-            .next()
-            .with_context(|| format!("{url} response has no choices"))?
-            .message
-            .content)
+        // 空 choices 显式报错（T3-M2）：服务端 200 但零选择是畸形响应
+        let Some(first) = parsed.choices.into_iter().next() else {
+            bail!("{url} response has empty choices array");
+        };
+        Ok(first.message.content)
     }
 }
 
@@ -215,6 +213,12 @@ impl EmbedClient {
             .with_context(|| format!("decode {url} response"))?;
         let mut data = parsed.data;
         data.sort_by_key(|d| d.index);
+        // index 唯一性/范围校验（T3-M1）：按 index 归位的前提是 index 与
+        // 输入位置一一对应——重复 index 会顶掉真位错位归位，越界同理，均拒
+        let n = texts.len();
+        if data.iter().any(|d| d.index >= n) || data.windows(2).any(|w| w[0].index == w[1].index) {
+            bail!("{url} returned duplicate or out-of-range embedding indices");
+        }
         if data.len() != texts.len() {
             bail!(
                 "{url} returned {} embeddings for {} inputs",
@@ -352,6 +356,95 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("400"), "应含状态码：{msg}");
         assert!(msg.contains("empty input"), "应含错误体：{msg}");
+    }
+
+    #[tokio::test]
+    async fn embed_rejects_duplicate_and_out_of_range_indices() {
+        // T3-M1 递延：index 唯一性/范围校验——重复 index 数量恰好对上也会
+        // 错位归位（两个 index=0 顶掉真正的 index=1），越界同理，均须拒绝
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    {"index": 0, "embedding": [0.1, 0.2]},
+                    {"index": 0, "embedding": [0.9, 0.8]},
+                ]
+            })))
+            .mount(&server)
+            .await;
+        let err = EmbedClient::new(&embed_cfg(&server.uri()))
+            .unwrap()
+            .embed(&["甲文本", "乙文本"])
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("duplicate or out-of-range embedding indices"),
+            "重复 index 应显式拒绝：{err:#}"
+        );
+
+        // 越界 index：2 输入却回 index=5
+        let server2 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    {"index": 0, "embedding": [0.1]},
+                    {"index": 5, "embedding": [0.9]},
+                ]
+            })))
+            .mount(&server2)
+            .await;
+        assert!(
+            EmbedClient::new(&embed_cfg(&server2.uri()))
+                .unwrap()
+                .embed(&["甲文本", "乙文本"])
+                .await
+                .is_err(),
+            "越界 index 必须拒绝"
+        );
+
+        // count mismatch 分支（T3-M2 递延补测）：2 输入只回 1 条
+        let server3 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"data": [{"index": 0, "embedding": [0.1]}]}),
+            ))
+            .mount(&server3)
+            .await;
+        let err = EmbedClient::new(&embed_cfg(&server3.uri()))
+            .unwrap()
+            .embed(&["甲文本", "乙文本"])
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("returned 1 embeddings for 2 inputs"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_empty_choices_is_explicit_error() {
+        // T3-M2 递延：服务端 200 但 choices 为空数组 → 显式报错
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"choices": []}),
+            ))
+            .mount(&server)
+            .await;
+        let err = ChatClient::new(&chat_cfg(&server.uri()))
+            .unwrap()
+            .complete("s", "u", 8)
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("empty choices"),
+            "应显式说明空 choices：{msg}"
+        );
     }
 
     #[tokio::test]

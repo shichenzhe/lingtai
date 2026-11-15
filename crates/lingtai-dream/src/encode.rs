@@ -215,9 +215,10 @@ fn transcript_source(t: &TranscriptRecord) -> String {
     format!("lt:t:{}:{}:{}", t.machine, date, t.id)
 }
 
-/// 解析 LLM 输出为待入库记忆列表：先剥离可选的 markdown 代码围栏
-/// （vLLM/本地模型常把有效 JSON 包在 ```json ... ``` 里，直接解析会
-/// 落入 parse_fail 且水位推进 = 该 transcript 编码永久丢失），再按
+/// 解析 LLM 输出为待入库记忆列表：先提取 JSON 载荷切片（[`strip_code_fence`]：
+/// 容忍 markdown 围栏与前后闲聊文本——vLLM/本地模型常把有效 JSON 包在
+/// ```json ... ``` 里甚至夹闲聊，直接解析会落入 parse_fail 且水位推进 =
+/// 该 transcript 编码永久丢失），再按
 /// JSON 数组反序列化，逐条构造 `NewMemory` 并校验（body 空/越界等构造
 /// 失败按整条解析失败计）。空数组（"没有值得记的内容"）返回空列表。
 fn parse_items(raw: &str, scope: &str, source: &str) -> anyhow::Result<Vec<NewMemory>> {
@@ -246,20 +247,19 @@ fn parse_items(raw: &str, scope: &str, source: &str) -> anyhow::Result<Vec<NewMe
     Ok(out)
 }
 
-/// 剥离可选的整段代码围栏：前导 ``` / ```<lang> 行与尾随 ``` 行
-/// （trim 后判断）。无围栏时原样返回——裸 JSON 与真正的坏输出不受影响。
-/// crate 内共享（audit.rs 的 verdict JSON 同样容忍围栏，brief M2-5）。
+/// 从 LLM 原始输出中提取 JSON 载荷：取首个 `[`/`{` 到末个 `]`/`}` 的
+/// 切片（含定界符）。这是对"只剥围栏"的升级（T4-M1 递延根治）：vLLM/
+/// 本地模型常在围栏或 JSON 前后夹闲聊文本（"好的，以下是……"），首尾
+/// 定界符切片同时容忍围栏与闲聊——围栏内纯 JSON 的既有场景结果不变。
+/// 找不到成对定界符时原样返回（交给上层按坏输出分类，行为与旧版一致）。
+/// crate 内共享（audit.rs 的 verdict JSON 同样容忍，brief M2-5）。
 pub fn strip_code_fence(raw: &str) -> &str {
     let t = raw.trim();
-    let Some(rest) = t.strip_prefix("```") else {
-        return t;
-    };
-    // 前导行可能是语言标注（如 ```json）：整行丢弃；无换行（只有围栏头）→ 空
-    let rest = rest.split_once('\n').map(|(_, body)| body).unwrap_or("");
-    let rest = rest.trim();
-    match rest.strip_suffix("```") {
-        Some(body) => body.trim(),
-        None => rest,
+    let start = t.find(['[', '{']);
+    let end = t.rfind([']', '}']);
+    match (start, end) {
+        (Some(s), Some(e)) if s < e => &t[s..=e],
+        _ => t,
     }
 }
 
@@ -333,6 +333,25 @@ mod tests {
         );
         // 只有围栏头无内容 → 仍是解析失败（坏输出分类不变）
         assert!(parse_items("```json", scope, source).is_err());
+    }
+
+    #[test]
+    fn parse_items_tolerates_chitchat_around_json() {
+        // T4-M1 递延：围栏/JSON 前后夹闲聊文本（vLLM/本地模型常见）——
+        // 首 [ 到末 ] 切片提取后仍能入库，而不是 parse_fail + 水位推进
+        let scope = "personal:hjx";
+        let source = "lt:t:mac-1:2026-11-15:01jd";
+        let chatty = "好的，以下是提炼出的记忆：\n```json\n[{\"title\":\"闲聊\",\"body\":\"围栏前后有闲聊文本也要能入库。\"}]\n```\n希望对你有帮助。";
+        let items = parse_items(chatty, scope, source).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title.as_deref(), Some("闲聊"));
+
+        // 无围栏、纯前后闲聊同样提取
+        let chatty2 = "提炼结果如下：[{\"body\":\"裸 JSON 前后带闲聊文本。\"}] 以上。";
+        assert_eq!(parse_items(chatty2, scope, source).unwrap().len(), 1);
+
+        // 纯闲聊无任何 JSON 定界符 → 仍是解析失败（坏输出分类不变）
+        assert!(parse_items("这段输出里没有任何 JSON 载荷", scope, source).is_err());
     }
 
     #[test]

@@ -220,7 +220,9 @@ async fn patch_memory(
     }
 }
 
-/// POST /api/memories/{id}/status：{status, reason?}。非法转换 422——
+/// POST /api/memories/{id}/status：{status, reason?}。reason 缺省（或
+/// 空串）时落实义默认 "status change via REST"（T6-M3：版本链不落无
+/// 信息量的空串）。非法转换 422——
 /// 简化状态机：仅 archived→其他一律拒绝（复活走 rollback），其余转换均合法
 /// （pending→active=批准、→archived=驳回、active→conflict=标记矛盾、
 /// conflict→active=裁决通过 等）。
@@ -242,7 +244,11 @@ async fn set_status(
         Err(e) => return error_response(anyhow::Error::new(e)),
     };
     let actor = actor_of(&headers);
-    let reason = req.reason.unwrap_or_default();
+    // 缺省/空串 reason → 实义默认（T6-M3）
+    let reason = req
+        .reason
+        .filter(|r| !r.trim().is_empty())
+        .unwrap_or_else(|| "status change via REST".to_string());
     let lt = Arc::clone(&st.lt);
     // 内层 Ok(Err(msg)) = 状态机拒绝（→422）；其余按既有错误映射。
     let res = tokio::task::spawn_blocking(

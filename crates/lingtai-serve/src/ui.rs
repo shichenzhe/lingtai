@@ -169,8 +169,31 @@ fn excerpt(body: &str) -> String {
 
 // ---- M2-7：审核队列 ----
 
+/// 版本链 reason 是否为内容编辑类快照（不携带状态语义）。前缀集合按
+/// 全仓 `Lingtai::update` 调用点的实际 reason 文案实读确定：UI/REST 编辑
+/// （"edit via UI"/"edit via PATCH"）与 watch 文件同步 upsert
+/// （"watch upsert (file mtime …)"）。状态翻转（"ui: …"/"audit: …"）
+/// 与 rollback 快照（"rollback to version N"，其快照本身含状态语义）不在此列。
+fn is_edit_reason(reason: &str) -> bool {
+    reason.starts_with("edit") || reason.starts_with("watch upsert")
+}
+
+/// 版本链（升序）中最近一条非编辑 reason（T7-M1）：矛盾原因只由状态翻转
+/// 产生，但 conflict 期间的编辑/文件同步会追加快照把翻转 reason 盖到链尾——
+/// 展示时向前跳过编辑类快照取最近的状态类 reason；全为编辑类（或链上无非
+/// 编辑 reason）→ None，展示层回退"（未记录）"。
+fn latest_non_edit_reason(versions: &[(i64, String, Option<String>, String)]) -> Option<String> {
+    versions
+        .iter()
+        .rev()
+        .filter_map(|(_, _, r, _)| r.as_deref())
+        .find(|r| !is_edit_reason(r))
+        .map(str::to_string)
+}
+
 /// `GET /review`：pending 与 conflict 两段列表（conflict 行附矛盾 reason，
-/// 取版本链最近一条的 reason——audit 标记 / 状态翻转时落在版本链上）。
+/// 取版本链最近一条非编辑 reason——翻转 reason 会被 conflict 期间的编辑
+/// 快照盖到链尾，T7-M1）。
 async fn review(State(st): State<Arc<AppState>>) -> Response {
     let lt = Arc::clone(&st.lt);
     let res = tokio::task::spawn_blocking(
@@ -190,10 +213,7 @@ async fn review(State(st): State<Arc<AppState>>) -> Response {
             )?;
             let mut conflicts = Vec::with_capacity(conflicts_raw.len());
             for m in conflicts_raw {
-                let reason = lt
-                    .versions_of(&m.id)?
-                    .last()
-                    .and_then(|(_, _, r, _)| r.clone());
+                let reason = latest_non_edit_reason(&lt.versions_of(&m.id)?);
                 conflicts.push((m, reason));
             }
             anyhow::Ok((pending, conflicts))
@@ -293,14 +313,14 @@ async fn detail_response(st: &Arc<AppState>, id: &str, error: Option<&str>) -> R
     table.push_str(&row("modified_at", html_escape(&m.modified_at)));
     table.push_str("</table>\n");
 
-    let latest_reason = versions.last().and_then(|(_, _, r, _)| r.clone());
+    let conflict_reason = latest_non_edit_reason(&versions);
     let body = format!(
         "{banner}<h1>{}</h1>\n{table}<h2>正文</h2>\n<pre class=\"body\">{}</pre>\n{}{}{}\
 <p><a href=\"/\">← 返回搜索</a></p>\n",
         html_escape(&title),
         html_escape(&m.body),
         edit_form(&m),
-        status_section(&m, latest_reason.as_deref()),
+        status_section(&m, conflict_reason.as_deref()),
         versions_table(&m.id, &versions),
     );
     let code = if error.is_some() {
@@ -348,8 +368,9 @@ fn edit_form(m: &Memory) -> String {
 }
 
 /// 状态操作（按当前状态条件渲染；archived 不给翻转入口——错误记忆永不删除，
-/// 复活走版本回滚，后端守卫另有兜底）。
-fn status_section(m: &Memory, latest_reason: Option<&str>) -> String {
+/// 复活走版本回滚，后端守卫另有兜底）。`conflict_reason` 为版本链最近一条
+/// 非编辑 reason（矛盾原因展示，T7-M1）。
+fn status_section(m: &Memory, conflict_reason: Option<&str>) -> String {
     let action = |status: &str, label: &str| {
         format!(
             "<form class=\"inline\" method=\"post\" action=\"/ui/memories/{id}/status\">\n\
@@ -357,9 +378,14 @@ fn status_section(m: &Memory, latest_reason: Option<&str>) -> String {
 <input type=\"hidden\" name=\"status\" value=\"{status}\">\n\
 <button type=\"submit\">{label}</button>\n</form>\n",
             id = html_escape(&m.id),
+            status = html_escape(status),
+            label = html_escape(label),
         )
     };
-    let mut out = format!("<h2>状态</h2>\n<p class=\"meta\">当前状态：{}</p>\n", m.status.as_str());
+    let mut out = format!(
+        "<h2>状态</h2>\n<p class=\"meta\">当前状态：{}</p>\n",
+        html_escape(m.status.as_str())
+    );
     match m.status {
         MemoryStatus::Pending => {
             out.push_str(&action("active", "批准（active）"));
@@ -368,7 +394,7 @@ fn status_section(m: &Memory, latest_reason: Option<&str>) -> String {
         MemoryStatus::Conflict => {
             out.push_str(&format!(
                 "<p class=\"meta\">矛盾原因：{}</p>\n",
-                html_escape(latest_reason.unwrap_or("（未记录）"))
+                html_escape(conflict_reason.unwrap_or("（未记录）"))
             ));
             out.push_str(&action("active", "裁决通过（active）"));
         }
@@ -621,6 +647,62 @@ async fn ui_rollback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latest_non_edit_reason_skips_edit_snapshots() {
+        let vs = vec![
+            (1, "human:hjx".into(), Some("edit via UI".into()), "t1".into()),
+            (2, "dream".into(), Some("audit: 矛盾".into()), "t2".into()),
+            (3, "human:ui".into(), Some("edit via UI".into()), "t3".into()),
+            (
+                4,
+                "watch".into(),
+                Some("watch upsert (file mtime 123)".into()),
+                "t4".into(),
+            ),
+        ];
+        assert_eq!(
+            latest_non_edit_reason(&vs).as_deref(),
+            Some("audit: 矛盾"),
+            "编辑/文件同步快照跳过，取最近状态类 reason"
+        );
+
+        // 全部为编辑类 → None（展示层回退“（未记录）”）
+        let edits = vec![
+            (1, "human:hjx".into(), Some("edit via PATCH".into()), "t1".into()),
+            (
+                2,
+                "watch".into(),
+                Some("watch upsert (file mtime 9)".into()),
+                "t2".into(),
+            ),
+        ];
+        assert_eq!(latest_non_edit_reason(&edits), None);
+
+        // None reason 的版本行跳过，继续向前找
+        let with_none = vec![
+            (1, "human:ui".into(), Some("ui: 标记矛盾".into()), "t1".into()),
+            (2, "human:hjx".into(), None, "t2".into()),
+        ];
+        assert_eq!(
+            latest_non_edit_reason(&with_none).as_deref(),
+            Some("ui: 标记矛盾")
+        );
+
+        // rollback 快照含状态语义，不属编辑类
+        let rollback = vec![
+            (
+                1,
+                "human:hjx".into(),
+                Some("rollback to version 2".into()),
+                "t1".into(),
+            ),
+        ];
+        assert_eq!(
+            latest_non_edit_reason(&rollback).as_deref(),
+            Some("rollback to version 2")
+        );
+    }
 
     #[test]
     fn html_escape_covers_five_chars() {

@@ -252,14 +252,14 @@ impl Lingtai {
 
         // BM25 路（查询语法错误原样上抛 → API 层 400 语义不变）
         let bm25 = self.index.search(q, f, HYBRID_RECALL)?;
-        // 查询嵌入：失败 warn 降级为纯 BM25（top30 截到 limit）
+        // 查询嵌入：失败 warn 降级为纯 BM25——委托同步 search 尊重全量
+        // limit（T9-M2：不得复用下面按 HYBRID_RECALL 截断的 bm25 结果，
+        // 否则 limit>30 时两个"纯 BM25"降级模式行为分叉）
         let qvec = match embedder.0.embed(&[q]).await {
             Ok(v) => v.into_iter().next().unwrap_or_default(),
             Err(e) => {
                 tracing::warn!(error = %e, "query embedding failed; hybrid search degrades to BM25");
-                let mut hits = bm25;
-                hits.truncate(limit);
-                return Ok(hits);
+                return self.search(q, f, limit);
             }
         };
 
@@ -306,8 +306,12 @@ impl Lingtai {
                     .collect();
                 match rr.rerank(q, &texts).await {
                     Ok(pairs) => {
+                        // 重复 index 去重（T9-M1）：服务端畸形返回同一 index
+                        // 多次时只收首个，防 reordered 出现重复 id 挤掉尾部候选
+                        let mut seen = std::collections::HashSet::new();
                         let mut reordered: Vec<String> = pairs
                             .iter()
+                            .filter(|(i, _)| seen.insert(*i))
                             .filter_map(|(i, _)| top.get(*i).cloned())
                             .collect();
                         // 服务端漏项/越界 index 防御：漏掉的 top 项按融合序补尾
@@ -1080,6 +1084,108 @@ mod hybrid_tests {
         let rep2 = lt.backfill_embeddings(32).await.unwrap();
         assert_eq!(rep2.embedded, 0);
         assert_eq!(rep2.errors, 0);
+    }
+
+    #[tokio::test]
+    async fn rerank_duplicate_indices_deduped_no_repeated_hits() {
+        // T9-M1：rerank 服务端畸形返回重复 index（如 [(0,0.9),(0,0.5),(1,0.3)]）
+        // → reordered 收同一 id 两次，补尾循环只补缺失不去重 → 结果重复 +
+        // truncate 后净丢尾部候选。修复后：同一 index 只收一次，候选全保留。
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let mems: Vec<Memory> = (0..3)
+            .map(|i| {
+                lt.add(sem(
+                    Some(&format!("去重标题{i}")),
+                    &format!("rerank 关键词去重正文编号 {i}，内容互不相同"),
+                    "personal:hjx",
+                ))
+                .unwrap()
+            })
+            .collect();
+        for (i, m) in mems.iter().enumerate() {
+            lt.store
+                .upsert_vector(&m.id, 2, &[0.9 - i as f32 * 0.1, 0.1])
+                .unwrap();
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"data": [{"index": 0, "embedding": [0.95, 0.1]}]}),
+            ))
+            .mount(&server)
+            .await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        let order0: Vec<String> = lt
+            .hybrid_search("rerank", &MemFilter::default(), 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        assert_eq!(order0.len(), 3);
+
+        // rerank mock：畸形返回重复 index 0 两次
+        Mock::given(method("POST"))
+            .and(path("/rerank"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"index": 0, "score": 0.9},
+                {"index": 0, "score": 0.5},
+                {"index": 1, "score": 0.3},
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        lt.set_reranker(Some(Reranker::new(&server.uri(), None).unwrap()));
+
+        let hits = lt
+            .hybrid_search("rerank", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        let mut uniq = ids.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), ids.len(), "结果不得出现重复 id：{ids:?}");
+        assert_eq!(ids.len(), 3, "3 条候选全部保留（不净丢尾部）：{ids:?}");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn query_embed_failure_degrade_keeps_full_limit_beyond_recall() {
+        // T9-M2：查询嵌入失败降级为纯 BM25 时须与 embedder-None 路径一致，
+        // 尊重全量 limit——不得复用按 HYBRID_RECALL=30 截断的 bm25 结果。
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        // 40 条均命中「降级」的记忆：BM25 命中数 > 30（HYBRID_RECALL）
+        for i in 0..40 {
+            lt.add(sem(
+                Some(&format!("降级标题{i:02}")),
+                &format!("降级正文包含回填关键词，编号 {i:02} 各不相同"),
+                "personal:hjx",
+            ))
+            .unwrap();
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("embed boom"))
+            .mount(&server)
+            .await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        let hits = lt
+            .hybrid_search("降级", &MemFilter::default(), 50)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.len(),
+            40,
+            "嵌入失败降级路径须尊重全量 limit（不得封顶 30）"
+        );
     }
 
     #[tokio::test]

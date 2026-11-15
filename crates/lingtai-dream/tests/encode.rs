@@ -294,6 +294,31 @@ async fn fenced_llm_json_is_ingested_not_dropped() {
 }
 
 #[tokio::test]
+async fn chitchat_wrapped_llm_json_is_ingested_not_dropped() {
+    // T4-M1 递延：围栏前后夹闲聊文本（"好的，以下是……/希望有帮助"）——
+    // 首 [ 到末 ] 切片提取后仍入库，而不是 skipped_parse_fail + 水位推进
+    //（= 该 transcript 编码永久丢失）
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t = upsert(&lt, "s-1", "会话内容");
+
+    let (_s, chat) = chat_returning(
+        "好的，以下是提炼出的记忆：\n```json\n[{\"title\":\"闲聊包裹\",\"body\":\"JSON 前后有闲聊文本也要能入库。\",\"tags\":[\"工程\"],\"type\":\"episodic\"}]\n```\n希望对你有帮助。",
+    )
+    .await;
+    let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20)
+        .await
+        .unwrap();
+    assert_eq!(rep.memories_created, 1);
+    assert_eq!(rep.skipped_parse_fail, 0);
+
+    let mems = lt.store.list_memories(None, None, None, 10).unwrap();
+    assert_eq!(mems.len(), 1);
+    assert_eq!(mems[0].title.as_deref(), Some("闲聊包裹"));
+    assert_eq!(watermark(&lt).as_deref(), Some(t.id.as_str()));
+}
+
+#[tokio::test]
 async fn long_content_truncated_to_24k_chars_in_request() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
