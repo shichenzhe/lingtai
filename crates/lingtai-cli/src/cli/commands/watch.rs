@@ -557,6 +557,42 @@ mod tests {
     use lingtai_serve::{AppState, build_router};
     use std::sync::Arc;
 
+    /// 测试目录守卫（T-C3 TMPDIR 泄漏修复）：本模块的 serve 任务持有
+    /// `Arc<Lingtai>` 常驻、daemon 对 memdir 的写也是 abort 后异步收尾，
+    /// TempDir 的一次性 remove_dir_all 撞上在途写就静默失败（实测 macOS
+    /// ENOTEMPTY，整目录漏进 TMPDIR）。drop 改为小步重试清理（与
+    /// lingtai-serve 集成测试同款；tantivy 自家测试同样等待池线程收尾）。
+    struct DataDir {
+        inner: Option<tempfile::TempDir>,
+    }
+
+    impl DataDir {
+        fn new() -> DataDir {
+            DataDir {
+                inner: Some(tempfile::tempdir().unwrap()),
+            }
+        }
+
+        fn path(&self) -> &std::path::Path {
+            self.inner.as_ref().unwrap().path()
+        }
+    }
+
+    impl Drop for DataDir {
+        fn drop(&mut self) {
+            let p = self.inner.take().unwrap().keep();
+            for attempt in 0..40 {
+                match std::fs::remove_dir_all(&p) {
+                    Ok(()) => return,
+                    Err(e) if attempt == 39 => {
+                        eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(25)),
+                }
+            }
+        }
+    }
+
     fn http() -> reqwest::Client {
         reqwest::Client::builder()
             .timeout(HTTP_TIMEOUT)
@@ -618,8 +654,8 @@ mod tests {
 
     #[tokio::test]
     async fn push_file_uploads_memories_md_with_title_and_body() {
-        let data = tempfile::tempdir().unwrap();
-        let memdir = tempfile::tempdir().unwrap();
+        let data = DataDir::new();
+        let memdir = DataDir::new();
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
         let base = spawn_serve(Arc::clone(&lt)).await;
 
@@ -652,8 +688,8 @@ mod tests {
 
     #[tokio::test]
     async fn push_file_ignores_root_memory_md_and_other_paths() {
-        let data = tempfile::tempdir().unwrap();
-        let memdir = tempfile::tempdir().unwrap();
+        let data = DataDir::new();
+        let memdir = DataDir::new();
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
         let base = spawn_serve(Arc::clone(&lt)).await;
         let client = http();
@@ -695,8 +731,8 @@ mod tests {
     #[tokio::test]
     async fn push_file_nochange_when_content_identical() {
         // 防回环 push 侧：两侧内容相同 → 不上传，服务端 modified_at 不动
-        let data = tempfile::tempdir().unwrap();
-        let memdir = tempfile::tempdir().unwrap();
+        let data = DataDir::new();
+        let memdir = DataDir::new();
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
         let base = spawn_serve(Arc::clone(&lt)).await;
         let client = http();
@@ -733,8 +769,8 @@ mod tests {
 
     #[tokio::test]
     async fn push_file_title_falls_back_to_stem() {
-        let data = tempfile::tempdir().unwrap();
-        let memdir = tempfile::tempdir().unwrap();
+        let data = DataDir::new();
+        let memdir = DataDir::new();
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
         let base = spawn_serve(Arc::clone(&lt)).await;
 
@@ -767,8 +803,8 @@ mod tests {
     async fn push_file_skips_when_server_entry_newer() {
         // 本地旧（mtime T1）+ 服务端新（modified_at T2 > T1）且内容不同
         // → SkippedStale：不上传，服务端 body/modified_at 不动
-        let data = tempfile::tempdir().unwrap();
-        let memdir = tempfile::tempdir().unwrap();
+        let data = DataDir::new();
+        let memdir = DataDir::new();
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
         let base = spawn_serve(Arc::clone(&lt)).await;
         let client = http();
@@ -801,8 +837,8 @@ mod tests {
     async fn push_file_uploads_when_local_file_newer_than_entry() {
         // 反向（新者胜）：条目旧（T1）+ 本地文件新（mtime T3 > T1）内容不同
         // → 照常 Uploaded
-        let data = tempfile::tempdir().unwrap();
-        let memdir = tempfile::tempdir().unwrap();
+        let data = DataDir::new();
+        let memdir = DataDir::new();
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
         let base = spawn_serve(Arc::clone(&lt)).await;
 
@@ -835,8 +871,8 @@ mod tests {
         // 既有条目而无条件 POST）→ 服务端 skipped_stale=true 拒更新 →
         // 客户端 warn「服务端较新已保留」并返回 SkippedStale：本地文件
         // 不动（绝不反向写盘），等服务端内容经下一轮 pull 落盘
-        let data = tempfile::tempdir().unwrap();
-        let memdir = tempfile::tempdir().unwrap();
+        let data = DataDir::new();
+        let memdir = DataDir::new();
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
         let base = spawn_serve(Arc::clone(&lt)).await;
         let client = http();
@@ -883,8 +919,8 @@ mod tests {
 
     #[tokio::test]
     async fn pull_writes_when_server_newer_and_local_missing() {
-        let data = tempfile::tempdir().unwrap();
-        let memdir = tempfile::tempdir().unwrap();
+        let data = DataDir::new();
+        let memdir = DataDir::new();
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
         let base = spawn_serve(Arc::clone(&lt)).await;
 
@@ -916,8 +952,8 @@ mod tests {
 
     #[tokio::test]
     async fn pull_keeps_local_when_file_newer() {
-        let data = tempfile::tempdir().unwrap();
-        let memdir = tempfile::tempdir().unwrap();
+        let data = DataDir::new();
+        let memdir = DataDir::new();
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
         let base = spawn_serve(Arc::clone(&lt)).await;
 
@@ -941,8 +977,8 @@ mod tests {
     #[tokio::test]
     async fn pull_skips_identical_without_touching_mtime() {
         // 防回环铁证：内容相同 → skipped_same 且文件 mtime 不变
-        let data = tempfile::tempdir().unwrap();
-        let memdir = tempfile::tempdir().unwrap();
+        let data = DataDir::new();
+        let memdir = DataDir::new();
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
         let base = spawn_serve(Arc::clone(&lt)).await;
 
@@ -975,8 +1011,8 @@ mod tests {
     #[tokio::test]
     async fn pull_rejects_unsafe_rel_from_server() {
         // 服务端异常数据（sources 带 ../ 或绝对路径）不得越出 --dir
-        let data = tempfile::tempdir().unwrap();
-        let memdir = tempfile::tempdir().unwrap();
+        let data = DataDir::new();
+        let memdir = DataDir::new();
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
         let base = spawn_serve(Arc::clone(&lt)).await;
 
@@ -996,8 +1032,8 @@ mod tests {
 
     #[tokio::test]
     async fn daemon_smoke_pushes_new_file_to_serve() {
-        let data = tempfile::tempdir().unwrap();
-        let memdir = tempfile::tempdir().unwrap();
+        let data = DataDir::new();
+        let memdir = DataDir::new();
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
         let base = spawn_serve(Arc::clone(&lt)).await;
 
@@ -1041,8 +1077,8 @@ mod tests {
     /// 绝不允许旧内容盲推覆盖服务端。
     #[tokio::test]
     async fn daemon_initial_alignment_server_newer_wins() {
-        let data = tempfile::tempdir().unwrap();
-        let memdir = tempfile::tempdir().unwrap();
+        let data = DataDir::new();
+        let memdir = DataDir::new();
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
         let base = spawn_serve(Arc::clone(&lt)).await;
 
@@ -1094,8 +1130,8 @@ mod tests {
         // `lt:file:` 条目也必须拉到（此前单页截断会漏同步）。
         // 列表按 modified_at DESC：先插目标条目再垫 200 条填充，使其恰好
         // 落在第二页第 201 位。
-        let data = tempfile::tempdir().unwrap();
-        let memdir = tempfile::tempdir().unwrap();
+        let data = DataDir::new();
+        let memdir = DataDir::new();
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
         let base = spawn_serve(Arc::clone(&lt)).await;
 

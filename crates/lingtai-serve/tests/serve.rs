@@ -20,6 +20,42 @@ use tower::ServiceExt;
 use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+/// 测试数据目录守卫（T-C3 TMPDIR 泄漏修复）：Lingtai drop 后 tantivy 的
+/// segment-updater/merge 线程池是**异步**关闭的，收尾任务可能仍在 `index/`
+/// 里写/删文件；TempDir 的一次性 remove_dir_all 撞上会静默失败（实测
+/// macOS 并行整跑稳定复现 ENOTEMPTY，整目录每次漏一个到 TMPDIR）。drop
+/// 改为小步重试清理（tantivy 自家测试同样靠等待池线程收尾）。
+struct DataDir {
+    inner: Option<tempfile::TempDir>,
+}
+
+impl DataDir {
+    fn new() -> DataDir {
+        DataDir {
+            inner: Some(tempfile::tempdir().unwrap()),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.inner.as_ref().unwrap().path()
+    }
+}
+
+impl Drop for DataDir {
+    fn drop(&mut self) {
+        let p = self.inner.take().unwrap().keep();
+        for attempt in 0..40 {
+            match std::fs::remove_dir_all(&p) {
+                Ok(()) => return,
+                Err(e) if attempt == 39 => {
+                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(25)),
+            }
+        }
+    }
+}
+
 fn test_state(dir: &Path) -> AppState {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
     let backend = Arc::new(DirectBackend {
@@ -99,7 +135,7 @@ fn count(data_dir: &Path, table: &str) -> i64 {
 
 #[tokio::test]
 async fn api_roundtrip() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let app = build_router(test_state(dir.path()));
 
     // 新增：默认 scope 取后端默认（测试态为 personal:hjx），status=pending
@@ -174,7 +210,7 @@ async fn api_roundtrip() {
 
 #[tokio::test]
 async fn capture_transcript_lands_in_table() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let app = build_router(test_state(dir.path()));
 
     let (t0, e0) = (
@@ -218,7 +254,7 @@ async fn capture_transcript_lands_in_table() {
 #[tokio::test]
 async fn capture_transcript_upserts_per_session() {
     // M2-2：同 (machine, session_id) 重传全量 → 服务端 upsert，只留最新一行
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let app = build_router(test_state(dir.path()));
 
     let body = |session_id: &str, content: &str| {
@@ -255,7 +291,7 @@ async fn capture_transcript_upserts_per_session() {
 
 #[tokio::test]
 async fn index_view_endpoint_caps_lines() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let app = build_router(test_state(dir.path()));
     for i in 0..8 {
         let resp = post_json(
@@ -290,7 +326,7 @@ async fn index_view_endpoint_caps_lines() {
 
 #[tokio::test]
 async fn ui_pages_render_and_escape() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let app = build_router(test_state(dir.path()));
 
     // 预置一条含 <script> 的记忆（title 也带恶意标签）
@@ -340,7 +376,7 @@ async fn ui_pages_render_and_escape() {
 
 #[tokio::test]
 async fn backup_loop_keeps_most_recent() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let task = tokio::spawn(backup_loop(lt, 1, 2)); // 1s 间隔，只保留 2 份
 
@@ -380,7 +416,7 @@ async fn backup_loop_keeps_most_recent() {
 
 #[tokio::test]
 async fn mcp_http_mount_initialize_and_delete() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let app = build_router(test_state(dir.path()));
 
     // 无会话 POST initialize → 建会话 + SSE 返回 initialize 结果
@@ -605,7 +641,7 @@ async fn versions_of(app: &axum::Router, id: &str) -> serde_json::Value {
 
 #[tokio::test]
 async fn patch_updates_fields_and_bumps_versions() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let app = build_router(test_state(dir.path()));
     let id = add_memory_id(
         &app,
@@ -702,7 +738,7 @@ async fn patch_updates_fields_and_bumps_versions() {
 
 #[tokio::test]
 async fn status_endpoint_transitions_and_archived_guard() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let app = build_router(test_state(dir.path()));
     let id1 = add_memory_id(
         &app,
@@ -829,7 +865,7 @@ async fn status_endpoint_transitions_and_archived_guard() {
 
 #[tokio::test]
 async fn versions_endpoint_shape_and_empty() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let app = build_router(test_state(dir.path()));
     let id = add_memory_id(&app, r#"{"type":"episodic","body":"版本端点形状演示"}"#).await;
 
@@ -861,7 +897,7 @@ async fn versions_endpoint_shape_and_empty() {
 
 #[tokio::test]
 async fn rollback_endpoint_restores_and_snapshots_current() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let app = build_router(test_state(dir.path()));
     let id = add_memory_id(&app, r#"{"type":"episodic","body":"第一版正文内容"}"#).await;
 
@@ -958,7 +994,7 @@ async fn rollback_endpoint_restores_and_snapshots_current() {
 
 #[tokio::test]
 async fn list_memories_endpoint_filters_and_limit() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let app = build_router(test_state(dir.path()));
     let a = add_memory_id(&app, r#"{"type":"episodic","body":"列表过滤演示甲"}"#).await;
     let b = add_memory_id(
@@ -1035,7 +1071,7 @@ async fn list_memories_endpoint_filters_and_limit() {
 async fn list_memories_endpoint_rejects_empty_filter_params() {
     // R-FU-2 严格式：type/status/scope 出现但为空串（或纯空白）一律 400
     // ——与省略参数（不过滤）严格区分，三者语义统一
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let app = build_router(test_state(dir.path()));
     for q in [
         "type=",
@@ -1061,7 +1097,7 @@ async fn list_memories_endpoint_rejects_empty_filter_params() {
 async fn list_memories_endpoint_offset_pages_deterministically() {
     // 可选 offset（缺省 0，向后兼容）：与 limit 组合做分页窗口，
     // 页间接缝无重叠无遗漏；offset 超界 → 空集
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let app = build_router(test_state(dir.path()));
     let mut ids = Vec::new();
     for i in 0..3 {
@@ -1161,7 +1197,7 @@ async fn page_string(resp: axum::http::Response<Body>) -> String {
 
 #[tokio::test]
 async fn review_page_lists_pending_and_conflict_only() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let (lt, app) = ui_state(dir.path());
     let pend = lt
         .add(ui_mem("待审条目标题", "待审正文甲", MemoryStatus::Pending))
@@ -1200,7 +1236,7 @@ async fn review_page_lists_pending_and_conflict_only() {
     assert!(page.contains("<a href=\"/review\">审核队列</a>"));
 
     // 空库：两段各自的空态文案，且无列表项
-    let dir2 = tempfile::tempdir().unwrap();
+    let dir2 = DataDir::new();
     let (_lt2, app2) = ui_state(dir2.path());
     let resp = get(&app2, "/review").await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1212,7 +1248,7 @@ async fn review_page_lists_pending_and_conflict_only() {
 
 #[tokio::test]
 async fn ui_approve_flow_prg_and_index_sync() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let (lt, app) = ui_state(dir.path());
     let m = lt
         .add(ui_mem(
@@ -1273,7 +1309,7 @@ async fn ui_approve_flow_prg_and_index_sync() {
 
 #[tokio::test]
 async fn ui_edit_flow_updates_fields_and_bumps_versions() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let (lt, app) = ui_state(dir.path());
     let m = lt
         .add(ui_mem(
@@ -1319,7 +1355,7 @@ async fn ui_edit_flow_updates_fields_and_bumps_versions() {
 
 #[tokio::test]
 async fn ui_rollback_flow_restores_and_appends() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let (lt, app) = ui_state(dir.path());
     let m = lt
         .add(ui_mem(
@@ -1374,7 +1410,7 @@ async fn ui_rollback_flow_restores_and_appends() {
 
 #[tokio::test]
 async fn ui_reject_flow_archived_shows_rollback_hint_only() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let (lt, app) = ui_state(dir.path());
     let m = lt
         .add(ui_mem(
@@ -1429,7 +1465,7 @@ async fn ui_reject_flow_archived_shows_rollback_hint_only() {
 
 #[tokio::test]
 async fn ui_conflict_flow_shows_reason_and_resolve_button() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let (lt, app) = ui_state(dir.path());
     let m = lt
         .add(ui_mem("裁决流标题", "裁决流正文内容", MemoryStatus::Active))
@@ -1473,7 +1509,7 @@ async fn ui_conflict_flow_shows_reason_and_resolve_button() {
 #[tokio::test]
 async fn status_endpoint_default_reason_is_meaningful() {
     // T6-M3：缺省（或空串）reason 不落空串进版本链，改落实义默认
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let app = build_router(test_state(dir.path()));
     let id = add_memory_id(
         &app,
@@ -1528,7 +1564,7 @@ async fn status_endpoint_default_reason_is_meaningful() {
 async fn conflict_reason_survives_ui_edit() {
     // T7-M1：conflict 期间经 UI 编辑 → 版本链尾部是 "edit via UI" 快照，
     // 矛盾原因展示须向前找最近非编辑 reason，不被编辑理由冲掉
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let (lt, app) = ui_state(dir.path());
     let m = lt
         .add(ui_mem(
@@ -1573,7 +1609,7 @@ async fn conflict_reason_survives_ui_edit() {
 
 #[tokio::test]
 async fn ui_xss_escaped_in_review_and_detail() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let (lt, app) = ui_state(dir.path());
     let pend = lt
         .add(ui_mem(
@@ -1613,7 +1649,7 @@ async fn ui_xss_escaped_in_review_and_detail() {
 
 #[tokio::test]
 async fn ui_post_errors_rendered_on_detail_or_404() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let (lt, app) = ui_state(dir.path());
     let m = lt
         .add(ui_mem(
@@ -1759,7 +1795,7 @@ fn state_with_embedder(dir: &Path, embedder: Option<Embedder>) -> (Arc<Lingtai>,
 #[tokio::test]
 async fn rest_save_embeds_inline_and_survives_embed_failure() {
     // 成功路：wiremock 假 embeddings 精确匹配保存文本 → 201 响应后向量行已存在
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/embeddings"))
@@ -1787,7 +1823,7 @@ async fn rest_save_embeds_inline_and_survives_embed_failure() {
     server.verify().await;
 
     // 失败路：embeddings 500 → save 仍成功 + 无向量行（永不因嵌入失败而失败）
-    let dir2 = tempfile::tempdir().unwrap();
+    let dir2 = DataDir::new();
     let server500 = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/embeddings"))
@@ -1807,7 +1843,7 @@ async fn rest_save_embeds_inline_and_survives_embed_failure() {
 
 #[tokio::test]
 async fn patch_body_change_reembeds_vector() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let server = MockServer::start().await;
     // add：旧正文嵌入
     Mock::given(method("POST"))
@@ -1868,7 +1904,7 @@ async fn ui_edit_and_rollback_reembed_vectors() {
     // （与 REST PATCH 对称，向量行不再停留在旧文本）；嵌入失败不阻断 303
     // 由 embedder 未配置的既有 UI 流测试隐式覆盖（embed_memory 空转），
     // 此处锁定成功路的向量覆盖。
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let server = MockServer::start().await;
     // 编辑后文本（title 表单保持不变）
     Mock::given(method("POST"))
@@ -1936,7 +1972,7 @@ async fn ui_edit_and_rollback_reembed_vectors() {
 async fn rest_search_uses_hybrid_vector_recall() {
     // 与 core 同款语义近邻场景，经 REST /api/search 验证 hybrid 接线：
     // 查询与 A 零 BM25 词重叠，仅向量路可召回
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/embeddings"))
@@ -2003,7 +2039,7 @@ async fn rest_search_uses_hybrid_vector_recall() {
 
 #[tokio::test]
 async fn embed_backfill_endpoint_reports_and_idempotent() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/embeddings"))
@@ -2071,7 +2107,7 @@ fn upsert_seed(lt: &Lingtai, source: &str, body: &str) -> lingtai_core::model::M
 
 #[tokio::test]
 async fn upsert_by_source_creates_then_updates_with_reembed() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let server = MockServer::start().await;
     // add 路径嵌入：文本 = title + 空行 + body
     Mock::given(method("POST"))
@@ -2166,7 +2202,7 @@ async fn upsert_by_source_rejects_stale_push_when_entry_newer() {
     // R-M2-15 服务端 mtime 终审仲裁（终审 Important-2）：条目 modified_at 新于
     // 请求 mtime 且内容不同 → 拒更新（skipped_stale=true）——客户端列表窗口
     // （LIST_LIMIT 截断）之外的盲推不再覆盖服务端较新内容
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let (lt, app) = state_with_embedder(dir.path(), None);
     let m = upsert_seed(&lt, "lt:file:memories/stale.md", "服务端较新的正文");
 
@@ -2198,7 +2234,7 @@ async fn upsert_by_source_rejects_stale_push_when_entry_newer() {
 #[tokio::test]
 async fn upsert_by_source_updates_when_push_fresher() {
     // 仲裁放行路：请求 mtime 新于条目 modified_at → 照常 update（既有行为不变）
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let (lt, app) = state_with_embedder(dir.path(), None);
     let m = upsert_seed(&lt, "lt:file:memories/fresh.md", "服务端过时正文");
 
@@ -2229,7 +2265,7 @@ async fn upsert_by_source_updates_when_push_fresher() {
 async fn upsert_by_source_same_body_is_noop_without_bump() {
     // 内容相同 → no-op（内容比对守门优先于时间仲裁：即便 mtime 更新，
     // 同内容也绝不产生假更新 / 不 bump modified_at / 不留版本）
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let (lt, app) = state_with_embedder(dir.path(), None);
     let m = upsert_seed(&lt, "lt:file:memories/same.md", "两侧一致正文");
 
@@ -2272,7 +2308,7 @@ async fn upsert_by_source_update_preserves_absent_title_and_replaces_tags() {
     // T-B2（终审 Minor）：update 分支 title 缺省（或空串）保旧值——
     // 请求不带 title 不得把既有条目的 title 抹成 None；tags 为**整体替换**
     // 语义（非合并）：请求给什么就是什么，缺省为空数组
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let (lt, app) = state_with_embedder(dir.path(), None);
     let m = upsert_seed(&lt, "lt:file:memories/title.md", "第一版正文");
     assert_eq!(m.title.as_deref(), Some("服务端标题"));
@@ -2342,7 +2378,7 @@ async fn upsert_by_source_update_preserves_absent_title_and_replaces_tags() {
 
 #[tokio::test]
 async fn upsert_by_source_bad_payload_is_4xx_and_embed_failure_not_fatal() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     // embeddings 500 → upsert 仍成功（嵌入失败仅 warn，不阻断响应）
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -2389,4 +2425,35 @@ async fn upsert_by_source_bad_payload_is_4xx_and_embed_failure_not_fatal() {
         let resp = post_json(&app, "/api/memories/upsert-by-source", body).await;
         assert_eq!(resp.status(), expect, "body: {body}");
     }
+}
+
+/// T-C3 残留断言：连续提交 + 索引读（原泄漏复现形态——tantivy 池线程异步
+/// 收尾把 TempDir 的一次性清理挤掉）后，DataDir 守卫 drop 应把数据目录
+/// （lingtai.db + index/ + WAL 边车）整体清干净，不往 TMPDIR 漏目录。
+#[tokio::test]
+async fn data_dir_guard_cleans_up_after_tantivy_pools() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+    for i in 0..8 {
+        let resp = post_json(
+            &app,
+            "/api/memories",
+            &format!(r#"{{"type":"episodic","title":"第{i}条","body":"清理断言内容 {i}"}}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+    let resp = get(&app, "/api/index?scope=personal:hjx&max_lines=5").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = get(&app, "/api/search?q=%E6%B8%85%E7%90%86").await; // q=清理
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let p = dir.path().to_path_buf();
+    assert!(p.join("lingtai.db").exists(), "前置：数据目录在位");
+    drop(app);
+    drop(dir);
+    assert!(
+        !p.exists(),
+        "DataDir drop 后数据目录应整体清除（含 index/ 与边车）"
+    );
 }

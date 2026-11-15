@@ -765,6 +765,29 @@ mod tests {
     use super::*;
     use crate::model::*;
 
+    /// 测试库宿主（T-C3 TMPDIR 泄漏修复）：`Store::open(NamedTempFile::new()
+    /// .path())` 的内联临时值在语句末尾——连接还开着——就把主库文件 unlink，
+    /// SQLite 关连接时收不回 `-wal`/`-shm` 边车，每跑一次测试就往 TMPDIR 漏
+    /// 两个文件。改由宿主结构体持有目录：字段按声明序 drop，先关 Store 连接、
+    /// 再由 TempDir 递归清掉库文件与边车（[`tmp_store_drop_leaves_no_residue`]）。
+    struct TmpStore {
+        store: Store,
+        _dir: tempfile::TempDir,
+    }
+
+    impl std::ops::Deref for TmpStore {
+        type Target = Store;
+        fn deref(&self) -> &Store {
+            &self.store
+        }
+    }
+
+    fn tmp_store() -> TmpStore {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("lingtai.db")).unwrap();
+        TmpStore { store, _dir: dir }
+    }
+
     fn nm(body: &str) -> NewMemory {
         NewMemory {
             type_: MemoryType::Episodic,
@@ -779,8 +802,22 @@ mod tests {
     }
 
     #[test]
+    fn tmp_store_drop_leaves_no_residue() {
+        let s = tmp_store();
+        s.add_memory(&nm("残留断言")).unwrap();
+        let dir = s._dir.path().to_path_buf();
+        let db = dir.join("lingtai.db");
+        assert!(db.exists(), "前置：库与边车在目录内");
+        drop(s);
+        assert!(
+            !dir.exists(),
+            "TmpStore drop 应连带清除库文件与 -wal/-shm 边车（内联 NamedTempFile 路径会漏边车对）"
+        );
+    }
+
+    #[test]
     fn roundtrip_memory() {
-        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let s = tmp_store();
         let m = s.add_memory(&nm("会话中敲定 X 方案")).unwrap();
         assert_eq!(m.id.len(), 26); // ULID
         let got = s.get_memory(&m.id).unwrap().unwrap();
@@ -790,7 +827,7 @@ mod tests {
 
     #[test]
     fn update_writes_version_snapshot() {
-        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let s = tmp_store();
         let m = s.add_memory(&nm("v1")).unwrap();
         let mut upd = nm("v2");
         upd.body = "v2".into();
@@ -812,7 +849,7 @@ mod tests {
 
     #[test]
     fn transcript_append_and_get() {
-        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let s = tmp_store();
         let t = s
             .append_transcript(&NewTranscript {
                 machine: "mac1".into(),
@@ -848,7 +885,7 @@ mod tests {
 
     #[test]
     fn upsert_same_session_keeps_single_latest_row() {
-        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let s = tmp_store();
         let t1 = s.upsert_transcript(&nt("s1", "第一次全量")).unwrap();
         let t2 = s.upsert_transcript(&nt("s1", "第二次全量")).unwrap();
         assert_eq!(t1.id.len(), 26);
@@ -862,7 +899,7 @@ mod tests {
 
     #[test]
     fn upsert_different_sessions_coexist() {
-        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let s = tmp_store();
         s.upsert_transcript(&nt("s1", "a")).unwrap();
         s.upsert_transcript(&nt("s2", "b")).unwrap();
         assert_eq!(transcript_count(&s), 2, "不同 session 各留一行");
@@ -980,7 +1017,7 @@ mod tests {
 
     #[test]
     fn unprocessed_transcripts_scans_by_ulid_order() {
-        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let s = tmp_store();
         // ULID 同毫秒内不保证字典序，插入间隔 2ms 确保时间戳递增
         let mut ids = Vec::new();
         for i in 0..3 {
@@ -1023,7 +1060,7 @@ mod tests {
 
     #[test]
     fn memories_by_source_matches_prefix_elements() {
-        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let s = tmp_store();
         let mut m1 = nm("带来源的会话记忆");
         m1.sources = vec![
             "lt:t:mac-1:2026-11-15:01jdz0aaaaaaaaaaaaaaaaaaaaaa".into(),
@@ -1067,7 +1104,7 @@ mod tests {
     #[test]
     fn random_active_episodic_filters_type_status_and_limit() {
         // M2-5 纠错级抽查入口：只抽 active episodic，LIMIT 生效，0 → 空
-        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let s = tmp_store();
         let mut a1 = nm("active episodic 甲");
         a1.status = MemoryStatus::Active;
         let a1 = s.add_memory(&a1).unwrap();
@@ -1105,7 +1142,7 @@ mod tests {
 
     #[test]
     fn list_memories_orders_by_modified_desc() {
-        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let s = tmp_store();
         let a = s.add_memory(&nm("first")).unwrap();
         let b = s.add_memory(&nm("second")).unwrap();
         let list = s
@@ -1118,7 +1155,7 @@ mod tests {
 
     #[test]
     fn snapshot_restores() {
-        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let s = tmp_store();
         s.add_memory(&nm("one")).unwrap();
         s.add_memory(&nm("two")).unwrap();
         let snap = tempfile::NamedTempFile::new().unwrap();
@@ -1129,7 +1166,7 @@ mod tests {
 
     #[test]
     fn events_append_and_list() {
-        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let s = tmp_store();
         let id = s
             .append_event(&NewEvent {
                 kind: "hook".into(),
@@ -1205,7 +1242,7 @@ mod tests {
 
     #[test]
     fn set_status_snapshots_and_updates() {
-        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let s = tmp_store();
         let m = s.add_memory(&nm("v1")).unwrap();
         let m2 = s
             .set_status(&m.id, MemoryStatus::Active, "human:hjx", "确认无误")
@@ -1230,7 +1267,7 @@ mod tests {
 
     #[test]
     fn missing_entities_return_none_or_err() {
-        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let s = tmp_store();
         assert!(s.get_memory("nope").unwrap().is_none());
         assert!(s.get_transcript("nope").unwrap().is_none());
         assert!(
@@ -1245,7 +1282,7 @@ mod tests {
 
     #[test]
     fn list_memories_filters_and_limits() {
-        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let s = tmp_store();
         s.add_memory(&NewMemory {
             type_: MemoryType::Semantic,
             scope: "team:eng".into(),
@@ -1286,7 +1323,7 @@ mod tests {
 
     #[test]
     fn vectors_roundtrip_upsert_and_missing_scan() {
-        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let s = tmp_store();
         let m1 = s.add_memory(&nm("连接池记忆正文")).unwrap();
         let m2 = s.add_memory(&nm("构建工具记忆正文")).unwrap();
         let m3 = s.add_memory(&nm("无向量记忆正文")).unwrap();
