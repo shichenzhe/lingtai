@@ -16,7 +16,7 @@ lingtai/
 │   ├── lingtai-core/   # 纯库：model（类型/状态机/schema）、store（SQLite DAO）、index（tantivy）、export（Markdown 导出）、llm（chat/embedding 客户端）、vector（向量召回：余弦/RRF/reranker）
 │   ├── lingtai-mcp/    # MCP 工具（mem_search / mem_get / mem_add / mem_capture）+ RestBackend / DirectBackend
 │   ├── lingtai-serve/  # axum：REST /api + MCP /mcp + 只读 UI / + 快照备份
-│   └── lingtai-cli/    # 二进制 lingtai：serve | local | save | search | get | index | export | gen | embed | config | doctor
+│   └── lingtai-cli/    # 二进制 lingtai：serve | local | save | search | get | index | export | gen | embed | watch | config | doctor
 ├── config.example.toml # serve 配置示例
 ├── integrations/claude-code/  # Claude Code 接入物（hooks / settings / 记忆规范）
 └── data/               # 运行时数据目录（gitignore）
@@ -72,7 +72,7 @@ transcript 归档语义（M2 起）：`kind="transcript"` 的 capture（SessionE
 
 ## CLI 参考
 
-二进制名 `lingtai`（`crates/lingtai-cli`）。客户端命令（save/search/get/index/gen/local/doctor）按 `LINGTAI_URL` 环境变量 > `~/.lingtai/config.toml` > 内置默认的优先级定位服务端。全局选项：`-l/--log-level <error|warn|info|debug|trace>`（缺省 `warn`，日志一律走 stderr）与 `--config <PATH>`（客户端配置文件路径覆盖）。
+二进制名 `lingtai`（`crates/lingtai-cli`）。客户端命令（save/search/get/index/gen/embed/watch/local/doctor）按 `LINGTAI_URL` 环境变量 > `~/.lingtai/config.toml` > 内置默认的优先级定位服务端。全局选项：`-l/--log-level <error|warn|info|debug|trace>`（缺省 `warn`，日志一律走 stderr）与 `--config <PATH>`（客户端配置文件路径覆盖）。
 
 | 子命令 | 参数 | 说明 |
 |---|---|---|
@@ -84,9 +84,10 @@ transcript 归档语义（M2 起）：`kind="transcript"` 的 capture（SessionE
 | `lingtai index` | `--scope <SCOPE>`（缺省 `personal:default`）、`--max-lines <N>`（缺省 200） | 打印 scope 索引视图（MEMORY.md 列表文本，原文无前后缀） |
 | `lingtai export` | `--out <DIR>`（缺省 `./export`）、`--data-dir <DIR>`（缺省 `./data`） | 直连数据目录导出 Markdown（不走 REST） |
 | `lingtai gen` | `--target <agents-md\|cursor-rules>`（必填）、`--out <PATH>`、`--scope <SCOPE>` | 从 active 记忆生成 Agent 规则文件（走 REST，见下节） |
-| `lingtai config` | `init` / `show` / `set <KEY> <VALUE>` | 客户端配置管理（key：`server_url`、`gateway_bind`，写 `[client]` section） |
+| `lingtai config` | `init` / `show` / `set <KEY> <VALUE>` | 客户端配置管理（key：`server_url`、`gateway_bind`、`memory_dir`、`watch_scope`，写 `[client]` section） |
 | `lingtai doctor` | | 连通性检测：GET `/api/index` + POST `/mcp` initialize 握手，表格输出 OK/FAIL；任一失败退出码 1 |
 | `lingtai embed` | `--batch <N>`（缺省 32）、`--config <PATH>`（全局） | 向量嵌入回填：REST 调 `POST /api/admin/embed-backfill`（服务端持有 embedder，CLI 保持远程消费方），stdout 一行摘要 |
+| `lingtai watch` | `--dir <PATH>`（缺省 `[client] memory_dir`）、`--debounce-ms <N>`（缺省 2000）、`--pull-secs <N>`（缺省 30） | auto memory 目录跨机双向同步（走 REST，见下节） |
 
 `--type` 取值：`episodic | semantic | procedural | feedback | user`。
 
@@ -106,6 +107,24 @@ lingtai gen --target cursor-rules              # 写 ./.cursor/rules/lingtai-<id
 - `--scope` 省略时跨全部 scope（该查询参数整个不传）；pending/conflict/archived 记忆一律不参与生成。
 - 0 条 active 记忆：agents-md 仍写文件（两节均「（无）」）；cursor-rules 打印 0 条、不创建输出目录。
 - 无标题的条目以正文前 30 字作展示标题（与 search 表格同口径）。
+
+### `lingtai watch`：auto memory 跨机同步（M2-10）
+
+把本机 auto memory 目录与 serve 双向同步，多台机器共享同一份文件记忆。watch 是纯 REST 消费方（push：`POST /api/memories/upsert-by-source`；pull：`GET /api/memories?status=active&scope=`），不直连数据目录：
+
+```bash
+# 一次性配置：同步目录指向 Claude Code 的 autoMemoryDirectory 同一目录
+lingtai config set memory_dir ~/.claude/memories/<project-dir>
+lingtai config set watch_scope personal:hjx     # 可选，缺省 personal:default
+lingtai watch                                    # 前台常驻；ctrl-c 优雅退出
+lingtai watch --dir /path/to/dir --debounce-ms 2000 --pull-secs 30
+```
+
+- **Claude Code 接入**：把 Claude Code 设置的 `autoMemoryDirectory` 与 `[client] memory_dir` 指向**同一目录**（即该目录下的 `memories/` 子树），Claude Code 写的 auto memory 会被 watch 推到 serve，其他机器 `lingtai watch` 拉回本地同目录，Claude Code 即可直接读到。
+- **类型映射**（收紧规则）：仅 `<dir>/memories/**.md` 同步为 **episodic** 记忆（source=`lt:file:<相对路径>`、tags=`["auto-memory"]`、title=首个 `# ` 标题行或文件名、body=全文原样、status=active、confidence=0.6）；**其余一律忽略**——含根目录 `MEMORY.md`（列表视图，不属同步语料）与其他未知路径。
+- **防回环**（内容比对守门）：两侧内容相同 → 双向 no-op（不写盘、不上传）；内容不同 → 时间新者胜（文件 mtime vs 条目 modified_at），输者仅 warn。不做裸 mtime 推拉——pull 落盘会推高文件 mtime，若无内容比对会与下一轮 push 互相"更新"形成死循环。服务器条目 body 即比较基准，无侧车状态文件。
+- **守护行为**：启动先做一次全量对齐（存量 push + pull，与 watcher 注册无缝衔接）；此后文件变更经 notify 防抖（`--debounce-ms`）触发 push，每 `--pull-secs` 秒 pull 一轮服务端更新。单次 push/pull 失败仅 warn，下一轮重试。
+- **删除不传播**：本地删文件不会删服务端条目（记忆"只翻转不删除"的既有语义；不再需要的条目走审核端点置 archived）。
 
 ## 配置参考
 
@@ -151,6 +170,8 @@ audit_sample = 20         # 纠错级每轮随机抽查条数（0 = 关闭纠错
 [client]
 server_url = "http://127.0.0.1:8420"   # 服务端地址；env LINGTAI_URL 可覆盖
 gateway_bind = "127.0.0.1:8421"        # `lingtai local` 的 http 反代监听地址
+memory_dir = ""                        # `lingtai watch` 的同步根目录（空 = 未启用；与 Claude Code autoMemoryDirectory 同目录）
+watch_scope = "personal:default"       # `lingtai watch` 同步的 scope
 ```
 
 > 迁移说明：M1 早期版本读取 `~/.config/lingtai.toml`（同 `[client]` 格式）。M1 尚未部署、无存量数据；如本机有旧文件，把其中 `[client]` 段拷入 `~/.lingtai/config.toml` 即可（`lingtai local --config <旧文件>` 亦可直接读取）。
@@ -173,7 +194,7 @@ gateway_bind = "127.0.0.1:8421"        # `lingtai local` 的 http 反代监听�
 3. **条件精排**：仅配置 `[llm.reranker]` 时，把融合序前 20 条送 TEI 形状的 `/rerank`（`{query, texts}` → `[{index, score}]`）改写顺序；rerank 失败仅 warn、保持融合序。非 TEI 形状的内网 rerank 服务暂不支持——不配置该段即不精排（defer，不阻塞）。
 4. **降级铁则**：未配置 `[llm.embedding]` → 等价纯 BM25；查询嵌入失败 → warn 后纯 BM25；任何检索失败不因向量路而放大。
 
-**嵌入时机**：REST `POST /api/memories` 与 MCP `mem_add` 在 add 成功后内联 await 重嵌（失败仅 warn——save 永不因嵌入失败而失败）；`PATCH` 改 title/body 后同样内联重新嵌入（覆盖向量行）；dream 编码级每条记忆 add 后 `tokio::spawn` 后台嵌入（批处理不串行等嵌入）。嵌入文本 = `title + 空行 + body`。
+**嵌入时机**：REST `POST /api/memories` 与 MCP `mem_add` 在 add 成功后内联 await 重嵌（失败仅 warn——save 永不因嵌入失败而失败）；`PATCH` 改 title/body 后同样内联重新嵌入（覆盖向量行）；`POST /api/memories/upsert-by-source`（watch 同步的哑 upsert）在 add/update 后同样内联嵌入；dream 编码级每条记忆 add 后 `tokio::spawn` 后台嵌入（批处理不串行等嵌入）。嵌入文本 = `title + 空行 + body`。
 
 **回填**：历史记忆与嵌入失败漏掉的行用 `lingtai embed` 补齐（幂等，可重复执行）：
 

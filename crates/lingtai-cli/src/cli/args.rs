@@ -122,6 +122,18 @@ pub enum Command {
         #[arg(long, default_value_t = 32)]
         batch: usize,
     },
+    /// auto memory 目录跨机双向同步（push 文件变更 / pull 服务端更新）
+    Watch {
+        /// 同步目录（缺省取 [client] memory_dir；两者皆空报错）
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// 文件变更 push 的防抖毫秒数
+        #[arg(long, default_value_t = 2000)]
+        debounce_ms: u64,
+        /// pull 服务端的间隔秒数
+        #[arg(long, default_value_t = 30)]
+        pull_secs: u64,
+    },
 }
 
 /// config 子命令（key 不带 section 前缀，固定写 [client] section）
@@ -306,5 +318,41 @@ mod tests {
         }
         // 缺 batch 值 → 解析失败
         assert!(Cli::try_parse_from(["lingtai", "embed", "--batch"]).is_err());
+    }
+
+    #[test]
+    fn watch_flags_parse() {
+        // 缺省 debounce 2000ms / pull 30s / dir 可省
+        let cli = Cli::try_parse_from(["lingtai", "watch"]).unwrap();
+        match cli.command {
+            Command::Watch { dir, debounce_ms, pull_secs } => {
+                assert_eq!(dir, None);
+                assert_eq!(debounce_ms, 2000);
+                assert_eq!(pull_secs, 30);
+            }
+            other => panic!("应解析为 Watch，实际 {other:?}"),
+        }
+        // 显式 flag
+        let cli = Cli::try_parse_from([
+            "lingtai",
+            "watch",
+            "--dir",
+            "/tmp/mem",
+            "--debounce-ms",
+            "300",
+            "--pull-secs",
+            "1",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Watch { dir, debounce_ms, pull_secs } => {
+                assert_eq!(dir, Some(PathBuf::from("/tmp/mem")));
+                assert_eq!(debounce_ms, 300);
+                assert_eq!(pull_secs, 1);
+            }
+            other => panic!("应解析为 Watch，实际 {other:?}"),
+        }
+        // 负数/非数字毫秒 → 解析失败
+        assert!(Cli::try_parse_from(["lingtai", "watch", "--debounce-ms", "abc"]).is_err());
     }
 }

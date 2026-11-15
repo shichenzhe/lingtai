@@ -87,6 +87,11 @@ fn main() -> anyhow::Result<()> {
         Command::Embed { batch } => {
             cli::commands::embed::execute(batch, cli.config.as_deref())?
         }
+        Command::Watch {
+            dir,
+            debounce_ms,
+            pull_secs,
+        } => cli::commands::watch::execute(dir, debounce_ms, pull_secs, cli.config.as_deref())?,
     }
     Ok(())
 }

@@ -1,5 +1,6 @@
 //! REST API（前缀 `/api`）：search / memories get+add+list+patch / 审核
-//! （status 翻转 / versions / rollback）/ capture / index / embed-backfill。
+//! （status 翻转 / versions / rollback）/ capture / index / embed-backfill /
+//! upsert-by-source（M2-10 watch 同步的哑 upsert）。
 //!
 //! 写路径（add/capture/get）复用 `AppState.mcp.backend`（DirectBackend，
 //! 与 MCP 工具同一行为：默认 scope 回填、校验、spawn_blocking 包裹；
@@ -36,6 +37,10 @@ pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/search", get(search))
         .route("/api/memories", post(add_memory).get(list_memories))
+        .route(
+            "/api/memories/upsert-by-source",
+            post(upsert_by_source),
+        )
         .route("/api/memories/{id}", get(get_memory).patch(patch_memory))
         .route("/api/memories/{id}/status", post(set_status))
         .route("/api/memories/{id}/versions", get(versions))
@@ -358,6 +363,115 @@ async fn capture(State(st): State<Arc<AppState>>, Json(ev): Json<CaptureEvent>) 
     match st.mcp.backend.capture(ev).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => error_response(e),
+    }
+}
+
+// ---- M2-10：watch 跨机同步的哑 upsert 端点 ----
+
+/// POST /api/memories/upsert-by-source：按 source 幂等落一条记忆
+/// （`lingtai watch` push 的服务端落点）。**哑 upsert**（内网信任客户端，
+/// R-M2-2/R-M2-12：时间仲裁在客户端，本端不比对 mtime）：
+/// - sources 含该 source → 门面 `update`（保旧 status/confidence，sources 并入，
+///   旧行快照入版本链）；
+/// - 否则 → 门面 `add`（status=Active、confidence=0.6、sources=[该 source]）。
+/// 两条路径成功后内联 `embed_memory`（失败仅 warn 不阻断响应，R-M2-7 同款）；
+/// actor 固定 "watch"。`mtime` 仅透传进版本链 reason 供溯源。
+#[derive(Deserialize)]
+struct UpsertBySourceRequest {
+    source: String,
+    #[serde(default)]
+    title: Option<String>,
+    body: String,
+    /// 缺省 episodic（watch 映射规则 R-M2-11 下客户端恒发 episodic）
+    #[serde(default, rename = "type")]
+    type_: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    mtime: f64,
+}
+
+async fn upsert_by_source(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<UpsertBySourceRequest>,
+) -> Response {
+    let type_ = match MemoryType::from_str(req.type_.as_deref().unwrap_or("episodic")) {
+        Ok(t) => t,
+        Err(e) => return error_response(anyhow::Error::new(e)),
+    };
+    let scope = req
+        .scope
+        .clone()
+        .unwrap_or_else(|| st.mcp.default_scope.clone());
+    let lt = Arc::clone(&st.lt);
+    let res = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<(lingtai_core::model::Memory, bool)> {
+            // 判存：前缀扫描后逐条核对 sources **精确含**该 source
+            // （memories_by_source 是前缀匹配，`lt:file:a.md` 会误中 `lt:file:a.md2`）
+            let existing = lt
+                .store
+                .memories_by_source(&req.source)?
+                .into_iter()
+                .filter_map(|id| lt.get(&id).ok().flatten())
+                .find(|m| m.sources.iter().any(|s| s == &req.source));
+            match existing {
+                Some(old) => {
+                    let mut sources = old.sources.clone();
+                    if !sources.contains(&req.source) {
+                        sources.push(req.source.clone());
+                    }
+                    let merged = NewMemory {
+                        type_,
+                        scope,
+                        title: req.title.clone(),
+                        body: req.body.clone(),
+                        confidence: old.confidence,
+                        status: old.status.clone(),
+                        tags: req.tags.clone(),
+                        sources,
+                    };
+                    let updated = lt.update(
+                        &old.id,
+                        &merged,
+                        "watch",
+                        &format!("watch upsert (file mtime {})", req.mtime),
+                    )?;
+                    Ok((updated, false))
+                }
+                None => {
+                    let m = lt.add(NewMemory {
+                        type_,
+                        scope,
+                        title: req.title.clone(),
+                        body: req.body.clone(),
+                        confidence: 0.6,
+                        status: MemoryStatus::Active,
+                        tags: req.tags.clone(),
+                        sources: vec![req.source.clone()],
+                    })?;
+                    Ok((m, true))
+                }
+            }
+        },
+    )
+    .await;
+    match res {
+        Ok(Ok((m, created))) => {
+            // R-M2-7 落点（与 PATCH/direct add 同款）：内联 await 重嵌；
+            // 失败仅 warn——upsert 永不因嵌入失败而失败
+            if let Err(e) = st.lt.embed_memory(&m.id).await {
+                tracing::warn!(memory_id = %m.id, error = %e,
+                    "embed after upsert-by-source failed; vector stale until next backfill");
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "id": m.id, "created": created })),
+            )
+                .into_response()
+        }
+        Ok(Err(e)) => error_response(e),
+        Err(e) => error_response(join_error(e)),
     }
 }
 

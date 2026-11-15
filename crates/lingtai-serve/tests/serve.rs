@@ -1665,3 +1665,137 @@ async fn embed_backfill_endpoint_reports_and_idempotent() {
     let resp = post_json(&app, "/api/admin/embed-backfill?batch=abc", "").await;
     assert!(resp.status().is_client_error());
 }
+
+// ---- M2-10：POST /api/memories/upsert-by-source（watch 跨机同步的哑 upsert）----
+
+#[tokio::test]
+async fn upsert_by_source_creates_then_updates_with_reembed() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    // add 路径嵌入：文本 = title + 空行 + body
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .and(body_json(serde_json::json!({
+            "model": "test-embed-model",
+            "input": ["文件标题\n\n第一版文件正文"],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"index": 0, "embedding": [0.1, 0.2]}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // update 路径重嵌（覆盖同一向量行）
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .and(body_json(serde_json::json!({
+            "model": "test-embed-model",
+            "input": ["文件标题\n\n第二版文件正文"],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"index": 0, "embedding": [0.9, 0.1]}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (lt, app) = state_with_embedder(dir.path(), Some(embedder_for(&server.uri())));
+
+    // 新 source → created=true + 条目字段逐项断言
+    let resp = post_json(
+        &app,
+        "/api/memories/upsert-by-source",
+        r#"{"source":"lt:file:memories/x.md","title":"文件标题","body":"第一版文件正文",
+            "type":"episodic","scope":"personal:hjx","tags":["auto-memory"],"mtime":1763000000.0}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["created"], true, "新 source 应 created=true：{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    assert!(!id.is_empty());
+
+    let m = lt.get(&id).unwrap().expect("条目应已落库");
+    assert_eq!(m.type_, MemoryType::Episodic);
+    assert_eq!(m.scope, "personal:hjx");
+    assert_eq!(m.status, MemoryStatus::Active, "watch add 直接 active");
+    assert_eq!(m.confidence, 0.6);
+    assert_eq!(m.tags, vec!["auto-memory".to_string()]);
+    assert!(m.sources.contains(&"lt:file:memories/x.md".to_string()));
+    assert_eq!(m.title.as_deref(), Some("文件标题"));
+    assert_eq!(m.body, "第一版文件正文");
+    // add 路径已嵌入（wiremock expect(1) + 向量行存在双重证明）
+    let vecs = lt.store.get_all_vectors().unwrap();
+    assert_eq!(vecs.len(), 1, "upsert 响应后向量行应已落库（内联嵌入）");
+    assert_eq!(vecs[0].1, 2);
+    assert_eq!(vecs[0].2, vec![0.1, 0.2]);
+
+    // 同 source 改 body → update：created=false + id 不变 + modified_at 前进 + 重嵌
+    let resp = post_json(
+        &app,
+        "/api/memories/upsert-by-source",
+        r#"{"source":"lt:file:memories/x.md","title":"文件标题","body":"第二版文件正文",
+            "type":"episodic","scope":"personal:hjx","tags":["auto-memory"],"mtime":1763000005.0}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["created"], false, "同 source 再 POST 应走 update：{v}");
+    assert_eq!(v["id"].as_str().unwrap(), id, "update 不得换 id");
+
+    let m2 = lt.get(&id).unwrap().unwrap();
+    assert_eq!(m2.body, "第二版文件正文");
+    assert!(m2.modified_at > m.modified_at, "modified_at 必须前进");
+    // 版本链留痕：update 走门面（旧行快照），actor=watch
+    let vs = lt.versions_of(&id).unwrap();
+    assert_eq!(vs.len(), 1, "update 前的旧行应快照一条");
+    assert_eq!(vs[0].1, "watch");
+    // 向量被重嵌（覆盖同一行，值为新文本的嵌入）
+    let vecs2 = lt.store.get_all_vectors().unwrap();
+    assert_eq!(vecs2.len(), 1, "重嵌覆盖同一向量行，不得新增");
+    assert_eq!(vecs2[0].2, vec![0.9, 0.1]);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn upsert_by_source_bad_payload_is_4xx_and_embed_failure_not_fatal() {
+    let dir = tempfile::tempdir().unwrap();
+    // embeddings 500 → upsert 仍成功（嵌入失败仅 warn，不阻断响应）
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("embed boom"))
+        .mount(&server)
+        .await;
+    let (lt, app) = state_with_embedder(dir.path(), Some(embedder_for(&server.uri())));
+
+    let resp = post_json(
+        &app,
+        "/api/memories/upsert-by-source",
+        r#"{"source":"lt:file:memories/y.md","title":"t","body":"嵌入失败不阻断的正文",
+            "type":"episodic","scope":"personal:hjx","tags":["auto-memory"],"mtime":1.0}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "嵌入失败不得阻断 upsert 响应");
+    assert_eq!(json_body(resp).await["created"], true);
+    assert!(lt.store.get_all_vectors().unwrap().is_empty(), "失败路无向量行");
+
+    // 坏 type / 空 body → 400（handler 校验映射）；缺 source → 422
+    // （必填字段缺失是 axum 提取器的反序列化失败，仓库既有 4xx 惯例）
+    for (body, expect) in [
+        (
+            r#"{"source":"s","title":"t","body":"正文","type":"bogus","scope":"personal:hjx","mtime":1.0}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            r#"{"source":"s","title":"t","body":"  ","type":"episodic","scope":"personal:hjx","mtime":1.0}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            r#"{"title":"t","body":"缺 source 的正文","type":"episodic","scope":"personal:hjx","mtime":1.0}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let resp = post_json(&app, "/api/memories/upsert-by-source", body).await;
+        assert_eq!(resp.status(), expect, "body: {body}");
+    }
+}

@@ -28,6 +28,13 @@ pub struct ClientSettings {
     /// `lingtai local` 的 http 反代监听地址
     #[serde(default = "default_gateway_bind")]
     pub gateway_bind: String,
+    /// `lingtai watch` 的 auto memory 同步根目录（空 = 未启用；
+    /// 与 Claude Code 的 autoMemoryDirectory 指向同一目录）
+    #[serde(default)]
+    pub memory_dir: String,
+    /// `lingtai watch` 同步的 scope
+    #[serde(default = "default_watch_scope")]
+    pub watch_scope: String,
 }
 
 impl Default for ClientSettings {
@@ -35,6 +42,8 @@ impl Default for ClientSettings {
         Self {
             server_url: default_server_url(),
             gateway_bind: default_gateway_bind(),
+            memory_dir: String::new(),
+            watch_scope: default_watch_scope(),
         }
     }
 }
@@ -45,6 +54,10 @@ fn default_server_url() -> String {
 
 fn default_gateway_bind() -> String {
     "127.0.0.1:8421".to_string()
+}
+
+fn default_watch_scope() -> String {
+    "personal:default".to_string()
 }
 
 impl Settings {
@@ -130,8 +143,10 @@ impl Settings {
         match (section, key) {
             ("client", "server_url") => self.client.server_url = value.to_string(),
             ("client", "gateway_bind") => self.client.gateway_bind = value.to_string(),
+            ("client", "memory_dir") => self.client.memory_dir = value.to_string(),
+            ("client", "watch_scope") => self.client.watch_scope = value.to_string(),
             _ => anyhow::bail!(
-                "未知配置项: {}.{}, 可选: server_url, gateway_bind",
+                "未知配置项: {}.{}, 可选: server_url, gateway_bind, memory_dir, watch_scope",
                 section,
                 key
             ),
@@ -144,8 +159,15 @@ impl Settings {
     pub fn display(&self, section: &str) -> String {
         match section {
             "client" => format!(
-                "[client]\n  server_url = {}\n  gateway_bind = {}",
-                self.client.server_url, self.client.gateway_bind
+                "[client]\n  server_url = {}\n  gateway_bind = {}\n  memory_dir = {}\n  watch_scope = {}",
+                self.client.server_url,
+                self.client.gateway_bind,
+                if self.client.memory_dir.is_empty() {
+                    "(未设置)"
+                } else {
+                    &self.client.memory_dir
+                },
+                self.client.watch_scope
             ),
             _ => format!("[{}]\n  (未知 section)", section),
         }
@@ -214,6 +236,28 @@ mod tests {
         // 未知 key / 未知 section 均报错并给出可选列表
         assert!(s.set("client", "nope", "x").is_err());
         assert!(s.set("demo", "server_url", "x").is_err());
+    }
+
+    #[test]
+    fn watch_fields_default_off_and_optional() {
+        // 缺省：memory_dir 空（= 未启用）、watch_scope personal:default
+        let c = ClientSettings::default();
+        assert_eq!(c.memory_dir, "");
+        assert_eq!(c.watch_scope, "personal:default");
+        // 旧式配置文件（无这两键）可解析，字段级 default 兜底
+        let s: Settings = toml::from_str("[client]\nserver_url = \"http://x:1\"\n").unwrap();
+        assert_eq!(s.client.memory_dir, "");
+        assert_eq!(s.client.watch_scope, "personal:default");
+        // set + roundtrip
+        let mut s2 = Settings::skeleton();
+        s2.set("client", "memory_dir", "/home/u/.claude/memories/proj")
+            .unwrap();
+        s2.set("client", "watch_scope", "personal:hjx")
+            .unwrap();
+        let text = toml::to_string_pretty(&s2).unwrap();
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(back.client.memory_dir, "/home/u/.claude/memories/proj");
+        assert_eq!(back.client.watch_scope, "personal:hjx");
     }
 
     #[test]

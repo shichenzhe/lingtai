@@ -1,0 +1,788 @@
+//! watch 子命令（M2-10）：auto memory 目录跨机双向同步。
+//!
+//! CLI 是远程消费方——只走 REST（push：`POST /api/memories/upsert-by-source`；
+//! pull：`GET /api/memories`），绝不直连 Store。防回环铁则（Ruling R-M2-12）：
+//! **内容比对守门**——两侧内容相同 → 双向 no-op（不写盘、不上传）；内容不同 →
+//! 时间新者胜（文件 mtime vs 条目 modified_at），输者仅 warn。绝不做裸
+//! mtime→mtime 的推拉（pull 落盘会推高文件 mtime → 下轮 push"更新" →
+//! 服务器 modified_at 再涨 → 死循环）。
+//!
+//! 类型映射（Ruling R-M2-11，收紧）：仅 `memories/**.md` → episodic；
+//! **其余一律忽略**（含根 MEMORY.md 与未知路径，debug 日志说明）。
+//! 删除不传播（README 注明）。
+
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use lingtai_mcp::MemoryDto;
+use serde::Deserialize;
+
+/// push/pull 单请求整体超时。
+const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// pull 列表拉取上限（与 gen 的 LIST_LIMIT 同口径）。
+const LIST_LIMIT: usize = 200;
+/// watch push 固定 tag。
+const AUTO_TAG: &str = "auto-memory";
+/// watch 条目的 source 前缀（`lt:file:<相对路径>`）。
+const SOURCE_PREFIX: &str = "lt:file:";
+
+/// push_file 的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushOutcome {
+    /// 已上传（POST upsert-by-source 成功）
+    Uploaded,
+    /// 内容与服务端一致 → no-op（防回环：不上传，不推高 modified_at）
+    NoChange,
+    /// 映射规则忽略（非 `memories/**.md`）
+    SkippedIgnore,
+}
+
+/// pull_once 的报告。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PullReport {
+    /// 服务端较新（或本地缺失）→ 写盘条数
+    pub written: usize,
+    /// 两侧内容相同 → no-op（文件 mtime 不变，防回环铁证）
+    pub skipped_same: usize,
+    /// 本地较新 → 保留本地（warn），不写盘
+    pub kept_local: usize,
+    /// 列表中 `lt:file:` 来源条目总数
+    pub entries: usize,
+}
+
+/// `rel` 是否属于同步映射（仅 `memories/**.md`；R-M2-11）。
+fn is_synced_rel(rel: &str) -> bool {
+    let rel = rel.trim_start_matches("./");
+    rel.starts_with("memories/") && rel.ends_with(".md")
+}
+
+/// rel → source（`lt:file:<rel>`，统一 `/` 分隔）。
+fn source_of(rel: &str) -> String {
+    format!("{SOURCE_PREFIX}{}", rel.trim_start_matches("./"))
+}
+
+/// 文件首个 `# ` 标题行（去 `# ` 前缀）；无则 rel 的 stem。
+fn title_of(body: &str, rel: &str) -> String {
+    if let Some(line) = body
+        .lines()
+        .find(|l| l.trim_start().starts_with("# ") || l.trim() == "#")
+    {
+        let t = line.trim_start().trim_start_matches('#').trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    Path::new(rel)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| rel.to_string())
+}
+
+/// `GET /api/memories?status=active&scope=&limit=`（type 不传——过滤只看
+/// sources 前缀）→ Dto 列表。
+async fn list_active(
+    client: &reqwest::Client,
+    base: &reqwest::Url,
+    scope: &str,
+) -> Result<Vec<MemoryDto>> {
+    let mut url = base.join("/api/memories").context("join /api/memories")?;
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("status", "active");
+        q.append_pair("scope", scope);
+        q.append_pair("limit", &LIST_LIMIT.to_string());
+    }
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .context("GET /api/memories（status=active）")?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!("GET /api/memories failed (status=active): {status}: {body}");
+    }
+    resp.json().await.context("decode /api/memories response")
+}
+
+/// 条目 sources 中首个 `lt:file:` 元素 → 相对路径（无则 None）。
+fn rel_of_entry(m: &MemoryDto) -> Option<String> {
+    m.sources
+        .iter()
+        .find(|s| s.starts_with(SOURCE_PREFIX))
+        .and_then(|s| s.strip_prefix(SOURCE_PREFIX))
+        .map(str::to_string)
+}
+
+/// 服务端条目 modified_at（RFC3339）→ epoch 秒；解析失败按 0（视为最旧）。
+fn entry_epoch(m: &MemoryDto) -> f64 {
+    chrono::DateTime::parse_from_rfc3339(&m.modified_at)
+        .map(|t| t.timestamp() as f64 + t.timestamp_subsec_nanos() as f64 / 1e9)
+        .unwrap_or(0.0)
+}
+
+/// rel 路径安全（防服务端异常数据越出 --dir：拒绝绝对路径、`..` 段、空值）。
+fn is_safe_rel(rel: &str) -> bool {
+    !rel.is_empty() && !rel.starts_with('/') && !rel.contains('\\') && !rel.split('/').any(|s| s == "..")
+}
+
+/// upsert-by-source 端点响应：`{"id": <ULID>, "created": bool}`。
+#[derive(Debug, Deserialize)]
+struct UpsertResponse {
+    id: String,
+    created: bool,
+}
+
+/// 同步单个文件到服务端（哑 upsert；时间仲裁不在本函数——服务端只认内容）。
+/// 内容比对守门（R-M2-12）：先查同 source 的服务端条目，body 相同 →
+/// NoChange 不上传（pull 落盘推高的 mtime 不会在本侧变成一次假"更新"）。
+pub async fn push_file(
+    client: &reqwest::Client,
+    base: &reqwest::Url,
+    dir: &Path,
+    scope: &str,
+    rel: &str,
+) -> Result<PushOutcome> {
+    // 映射规则（R-M2-11）：仅 memories/**.md；其余（含根 MEMORY.md）一律忽略
+    if !is_synced_rel(rel) {
+        tracing::debug!(rel = %rel, "watch push: ignored (only memories/**.md sync, R-M2-11)");
+        return Ok(PushOutcome::SkippedIgnore);
+    }
+    let path = dir.join(rel);
+    let body = std::fs::read_to_string(&path)
+        .with_context(|| format!("读取同步文件 {}", path.display()))?;
+    let mtime = file_mtime(&path)?;
+    let source = source_of(rel);
+
+    // 内容比对守门：同 source 条目 body 相同 → 双向 no-op 的 push 侧
+    let entries = list_active(client, base, scope).await?;
+    if entries
+        .iter()
+        .any(|m| m.body == body && m.sources.iter().any(|s| s == &source))
+    {
+        return Ok(PushOutcome::NoChange);
+    }
+
+    let url = base
+        .join("/api/memories/upsert-by-source")
+        .context("join /api/memories/upsert-by-source")?;
+    let resp = client
+        .post(url)
+        .json(&serde_json::json!({
+            "source": source,
+            "title": title_of(&body, rel),
+            "body": body,
+            "type": "episodic",
+            "scope": scope,
+            "tags": [AUTO_TAG],
+            "mtime": mtime,
+        }))
+        .send()
+        .await
+        .context("POST /api/memories/upsert-by-source")?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        bail!("POST /api/memories/upsert-by-source failed: {status}: {body}");
+    }
+    let upsert: UpsertResponse = resp
+        .json()
+        .await
+        .context("decode /api/memories/upsert-by-source response")?;
+    tracing::info!(rel = %rel, id = %upsert.id, created = upsert.created, "watch push: uploaded");
+    Ok(PushOutcome::Uploaded)
+}
+
+/// 从服务端拉取一轮：逐条内容比对守门 + 时间新者胜（文件 mtime vs 条目
+/// modified_at），输者 warn；本地缺失视为旧直接写盘（含 create_dir_all）。
+pub async fn pull_once(
+    client: &reqwest::Client,
+    base: &reqwest::Url,
+    dir: &Path,
+    scope: &str,
+) -> Result<PullReport> {
+    let entries = list_active(client, base, scope).await?;
+    let mut rep = PullReport::default();
+    for m in &entries {
+        let Some(rel) = rel_of_entry(m) else { continue };
+        rep.entries += 1;
+        // 服务端数据不得越出同步目录（gen 的防御同款）
+        if !is_safe_rel(&rel) {
+            tracing::warn!(rel = %rel, id = %m.id, "watch pull: unsafe rel in sources; skipped");
+            continue;
+        }
+        let path = dir.join(&rel);
+        // 本地读取：NotFound = 尚未同步（视为旧）；其他读错误（权限等）
+        // 不得误判成缺失而覆盖本地——warn 跳过，下一轮重试
+        let local = match std::fs::read_to_string(&path) {
+            Ok(s) => Some(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                tracing::warn!(rel = %rel, id = %m.id, error = %e,
+                    "watch pull: read local file failed; skip entry");
+                continue;
+            }
+        };
+        match local {
+            Some(local) if local == m.body => {
+                // 防回环铁则：内容相同绝不写盘（文件 mtime 保持不变）
+                rep.skipped_same += 1;
+            }
+            Some(_) => {
+                let file_t = file_mtime(&path)?;
+                let entry_t = entry_epoch(m);
+                if file_t > entry_t {
+                    tracing::warn!(rel = %rel, id = %m.id,
+                        file_mtime = file_t, entry_modified = entry_t,
+                        "watch pull: local file newer; keeping local (server entry loses)");
+                    rep.kept_local += 1;
+                } else {
+                    write_file(&path, &m.body)?;
+                    rep.written += 1;
+                }
+            }
+            None => {
+                // 本地不存在（含尚未同步的新机器）→ 视为旧，写盘
+                write_file(&path, &m.body)?;
+                rep.written += 1;
+            }
+        }
+    }
+    Ok(rep)
+}
+
+/// 常驻守护：notify(debounce) 触发 push + interval(pull_secs) 调 pull_once
+/// + ctrl-c 优雅退出。服务端定位走统一链（`LINGTAI_URL` env > 配置 > 默认）。
+///
+/// CLI `execute` 因已持有解析好的 client 配置而直接走 [`run_daemon_with`]；
+/// 本签名是 M2-10 brief 的对外接口形状，保留给独立调用方使用。
+#[allow(dead_code)]
+pub async fn run_daemon(dir: &Path, scope: &str, debounce_ms: u64, pull_secs: u64) -> Result<()> {
+    let c = crate::config::settings::resolve_client(None)?;
+    let base = reqwest::Url::parse(&c.server_url)
+        .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", c.server_url))?;
+    let client = reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .build()
+        .context("构造 HTTP 客户端失败")?;
+    run_daemon_with(client, base, dir, scope, debounce_ms, pull_secs).await
+}
+
+/// [`run_daemon`] 的可注入变体（client/base 由调用方给出；execute 与测试共用）。
+pub(crate) async fn run_daemon_with(
+    client: reqwest::Client,
+    base: reqwest::Url,
+    dir: &Path,
+    scope: &str,
+    debounce_ms: u64,
+    pull_secs: u64,
+) -> Result<()> {
+    use notify::RecursiveMode;
+    use notify_debouncer_full::{DebounceEventResult, new_debouncer};
+
+    // watch 根取 canonical 路径：notify（FSEvents/inotify）以 canonical 形式
+    // 回报事件路径（macOS 上 /var → /private/var 等 symlink 场景），
+    // 非 canonical 的根会导致 strip_prefix 全部落空
+    let dir = dir
+        .canonicalize()
+        .unwrap_or_else(|_| dir.to_path_buf());
+
+    // notify(debounce) → unbounded channel → select 循环（回调在 notify 线程，
+    // sync send 不需要 runtime）
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut debouncer = new_debouncer(
+        Duration::from_millis(debounce_ms.max(1)),
+        None,
+        move |events: DebounceEventResult| {
+            if let Ok(events) = events {
+                let _ = tx.send(events);
+            }
+        },
+    )
+    .context("init file watcher (notify)")?;
+    debouncer
+        .watch(dir.as_path(), RecursiveMode::Recursive)
+        .with_context(|| format!("watch {}", dir.display()))?;
+
+    // 初始全量对齐（watcher 注册之后执行：注册前的存量变更由扫描覆盖，
+    // 注册后的新事件由 notify 捕获，两者无缝——否则启动瞬间的写入会丢失）
+    match collect_synced_files(&dir) {
+        Ok(rels) => {
+            for rel in rels {
+                match push_file(&client, &base, &dir, scope, &rel).await {
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(rel = %rel, error = %e,
+                        "watch initial push failed; will retry on next change"),
+                }
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "watch initial scan failed"),
+    }
+    if let Err(e) = pull_once(&client, &base, &dir, scope).await {
+        tracing::warn!(error = %e, "watch initial pull failed; retry next cycle");
+    }
+
+    let mut pull = tokio::time::interval(Duration::from_secs(pull_secs.max(1)));
+    pull.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tracing::info!(dir = %dir.display(), scope = %scope,
+        debounce_ms = debounce_ms, pull_secs = pull_secs,
+        "lingtai watch started (push on change, pull on interval; ctrl-c to stop)");
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                tracing::info!("lingtai watch: ctrl-c received; exiting");
+                break;
+            }
+            _ = pull.tick() => {
+                match pull_once(&client, &base, &dir, scope).await {
+                    Ok(rep) if rep.written + rep.kept_local + rep.skipped_same > 0 => {
+                        tracing::info!(?rep, "watch pull cycle");
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e, "watch pull failed; retry next cycle"),
+                }
+            }
+            Some(events) = rx.recv() => {
+                for ev in events {
+                    push_notify_event(&client, &base, &dir, scope, &ev.event).await;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// notify 事件 → 逐路径 push（删除不传播：Remove 事件跳过；映射规则在
+/// push_file 内返回 SkippedIgnore）。
+async fn push_notify_event(
+    client: &reqwest::Client,
+    base: &reqwest::Url,
+    dir: &Path,
+    scope: &str,
+    ev: &notify::Event,
+) {
+    use notify::EventKind;
+    if matches!(ev.kind, EventKind::Remove(_)) {
+        return; // 删除不传播（README 注明）
+    }
+    for path in &ev.paths {
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(dir) else { continue };
+        let rel = rel.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
+        match push_file(client, base, dir, scope, &rel).await {
+            Ok(PushOutcome::Uploaded) => {}
+            Ok(PushOutcome::NoChange) => {}
+            Ok(PushOutcome::SkippedIgnore) => {}
+            Err(e) => tracing::warn!(rel = %rel, error = %e, "watch push failed; will retry on next change"),
+        }
+    }
+}
+
+/// 递归收集 dir 下所有同步映射内的 .md 相对路径（初始对齐扫描；
+/// is_synced_rel 之外的路径不进列表）。
+fn collect_synced_files(dir: &Path) -> Result<Vec<String>> {
+    fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> anyhow::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                walk(&path, out)?;
+            } else if path.extension().is_some_and(|e| e == "md") {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut paths = Vec::new();
+    walk(dir, &mut paths)?;
+    Ok(paths
+        .into_iter()
+        .filter_map(|p| {
+            let rel = p.strip_prefix(dir).ok()?.to_string_lossy().into_owned();
+            let rel = rel.replace(std::path::MAIN_SEPARATOR, "/");
+            is_synced_rel(&rel).then_some(rel)
+        })
+        .collect())
+}
+
+/// 文件 mtime → epoch 秒。
+fn file_mtime(path: &Path) -> Result<f64> {
+    let t = std::fs::metadata(path)
+        .with_context(|| format!("stat {}", path.display()))?
+        .modified()
+        .with_context(|| format!("mtime of {}", path.display()))?;
+    Ok(t.duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64())
+}
+
+/// 写文件（建父目录；rel 已过 is_safe_rel 校验）。
+fn write_file(path: &Path, body: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("创建目录 {}", parent.display()))?;
+    }
+    std::fs::write(path, body).with_context(|| format!("写 {}", path.display()))
+}
+
+/// watch 子命令入口：解析服务端地址与目录后进 [`run_daemon_with`]。
+/// 目录解析：`--dir` > settings `[client] memory_dir`；两者皆空 → 报错退出。
+pub fn execute(
+    dir: Option<std::path::PathBuf>,
+    debounce_ms: u64,
+    pull_secs: u64,
+    settings_path: Option<&Path>,
+) -> Result<()> {
+    let c = crate::config::settings::resolve_client(settings_path)?;
+    let dir = match dir {
+        Some(d) => d,
+        None if !c.memory_dir.trim().is_empty() => std::path::PathBuf::from(&c.memory_dir),
+        None => bail!(
+            "未指定同步目录：--dir <path> 或先配置 `lingtai config set memory_dir <path>` \
+             （[client] memory_dir，建议与 Claude Code 的 autoMemoryDirectory 指向同一目录）"
+        ),
+    };
+    let scope = c.watch_scope.clone();
+    let base = reqwest::Url::parse(&c.server_url)
+        .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", c.server_url))?;
+    let client = reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .build()
+        .context("构造 HTTP 客户端失败")?;
+    println!(
+        "watch：{} ↔ {}（scope {scope}；push 防抖 {debounce_ms}ms，pull 间隔 {pull_secs}s；ctrl-c 退出）",
+        dir.display(),
+        base
+    );
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(run_daemon_with(client, base, &dir, &scope, debounce_ms, pull_secs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lingtai_core::Lingtai;
+    use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+    use lingtai_mcp::{DirectBackend, MemServer};
+    use lingtai_serve::{AppState, build_router};
+    use std::sync::Arc;
+
+    fn http() -> reqwest::Client {
+        reqwest::Client::builder().timeout(HTTP_TIMEOUT).build().unwrap()
+    }
+
+    /// 起真 listener serve（watch 生产路径走 reqwest 真实 HTTP；doctor/gen 同款
+    /// 先例）于 127.0.0.1:0，返回根地址。
+    async fn spawn_serve(lt: Arc<Lingtai>) -> reqwest::Url {
+        let backend = Arc::new(DirectBackend {
+            lt: Arc::clone(&lt),
+            default_scope: "personal:default".into(),
+        });
+        let app = build_router(AppState {
+            lt,
+            mcp: MemServer {
+                backend,
+                default_scope: "personal:default".into(),
+            },
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        reqwest::Url::parse(&format!("http://{addr}")).unwrap()
+    }
+
+    /// 播种一条 active 文件记忆（sources 指定 rel）。
+    fn seed_file_memory(lt: &Lingtai, rel: &str, body: &str) -> lingtai_core::model::Memory {
+        lt.add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some("播种标题".into()),
+            body: body.into(),
+            confidence: 0.6,
+            status: MemoryStatus::Active,
+            tags: vec![AUTO_TAG.into()],
+            sources: vec![source_of(rel)],
+        })
+        .unwrap()
+    }
+
+    /// 写文件（建父目录）。
+    fn write_file(dir: &Path, rel: &str, body: &str) {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    fn read_file(dir: &Path, rel: &str) -> String {
+        std::fs::read_to_string(dir.join(rel)).unwrap()
+    }
+
+    const SCOPE: &str = "personal:hjx";
+
+    // ---- push_file ----
+
+    #[tokio::test]
+    async fn push_file_uploads_memories_md_with_title_and_body() {
+        let data = tempfile::tempdir().unwrap();
+        let memdir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let base = spawn_serve(Arc::clone(&lt)).await;
+
+        write_file(memdir.path(), "memories/x.md", "# 文件标题甲\n\n正文第一段。\n");
+        let out = push_file(&http(), &base, memdir.path(), SCOPE, "memories/x.md")
+            .await
+            .unwrap();
+        assert_eq!(out, PushOutcome::Uploaded);
+
+        let ids = lt.store.memories_by_source("lt:file:memories/x.md").unwrap();
+        assert_eq!(ids.len(), 1, "应恰一条条目");
+        let m = lt.get(&ids[0]).unwrap().unwrap();
+        assert_eq!(m.type_, MemoryType::Episodic);
+        assert_eq!(m.status, MemoryStatus::Active);
+        assert_eq!(m.scope, SCOPE);
+        assert_eq!(m.title.as_deref(), Some("文件标题甲"));
+        assert_eq!(m.body, "# 文件标题甲\n\n正文第一段。\n", "body 应为全文原样");
+        assert_eq!(m.tags, vec![AUTO_TAG.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn push_file_ignores_root_memory_md_and_other_paths() {
+        let data = tempfile::tempdir().unwrap();
+        let memdir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let base = spawn_serve(Arc::clone(&lt)).await;
+        let client = http();
+
+        write_file(memdir.path(), "MEMORY.md", "# 根索引\n内容\n");
+        write_file(memdir.path(), "notes/y.md", "# 笔记\n内容\n");
+        write_file(memdir.path(), "memories/keep.md", "# 保留\n有效内容\n");
+
+        assert_eq!(
+            push_file(&client, &base, memdir.path(), SCOPE, "MEMORY.md")
+                .await
+                .unwrap(),
+            PushOutcome::SkippedIgnore,
+            "根 MEMORY.md 必须忽略（R-M2-11）"
+        );
+        assert_eq!(
+            push_file(&client, &base, memdir.path(), SCOPE, "notes/y.md")
+                .await
+                .unwrap(),
+            PushOutcome::SkippedIgnore,
+            "非 memories/ 前缀必须忽略（R-M2-11）"
+        );
+        // 忽略即无请求生效：库里只有第 3 个合法路径的条目
+        assert_eq!(
+            push_file(&client, &base, memdir.path(), SCOPE, "memories/keep.md")
+                .await
+                .unwrap(),
+            PushOutcome::Uploaded
+        );
+        assert_eq!(lt.store.list_memories(None, None, None, 100).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn push_file_nochange_when_content_identical() {
+        // 防回环 push 侧：两侧内容相同 → 不上传，服务端 modified_at 不动
+        let data = tempfile::tempdir().unwrap();
+        let memdir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let base = spawn_serve(Arc::clone(&lt)).await;
+        let client = http();
+
+        write_file(memdir.path(), "memories/same.md", "# 同文\n内容一致\n");
+        assert_eq!(
+            push_file(&client, &base, memdir.path(), SCOPE, "memories/same.md")
+                .await
+                .unwrap(),
+            PushOutcome::Uploaded
+        );
+        let id = lt.store.memories_by_source("lt:file:memories/same.md").unwrap()[0].clone();
+        let before = lt.get(&id).unwrap().unwrap().modified_at;
+
+        assert_eq!(
+            push_file(&client, &base, memdir.path(), SCOPE, "memories/same.md")
+                .await
+                .unwrap(),
+            PushOutcome::NoChange,
+            "内容相同必须 no-op（R-M2-12）"
+        );
+        let after = lt.get(&id).unwrap().unwrap().modified_at;
+        assert_eq!(before, after, "NoChange 不得推高服务端 modified_at");
+        assert_eq!(lt.versions_of(&id).unwrap().len(), 0, "NoChange 不得留版本快照");
+    }
+
+    #[tokio::test]
+    async fn push_file_title_falls_back_to_stem() {
+        let data = tempfile::tempdir().unwrap();
+        let memdir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let base = spawn_serve(Arc::clone(&lt)).await;
+
+        write_file(memdir.path(), "memories/no-heading.md", "没有标题行的正文。\n");
+        push_file(&http(), &base, memdir.path(), SCOPE, "memories/no-heading.md")
+            .await
+            .unwrap();
+        let id = lt.store.memories_by_source("lt:file:memories/no-heading.md").unwrap()[0].clone();
+        let m = lt.get(&id).unwrap().unwrap();
+        assert_eq!(m.title.as_deref(), Some("no-heading"), "无 # 标题用 stem");
+    }
+
+    // ---- pull_once ----
+
+    #[tokio::test]
+    async fn pull_writes_when_server_newer_and_local_missing() {
+        let data = tempfile::tempdir().unwrap();
+        let memdir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let base = spawn_serve(Arc::clone(&lt)).await;
+
+        // 本地不存在 → 视为旧 → 写盘（含 create_dir_all：memories/ 目录尚不存在）
+        let a = seed_file_memory(&lt, "memories/a.md", "服务端较新的 a 正文");
+        // 本地旧：文件 mtime T1 < 条目 modified_at T2
+        write_file(memdir.path(), "memories/b.md", "本地旧 b 正文");
+        std::thread::sleep(Duration::from_millis(20));
+        let b = seed_file_memory(&lt, "memories/b.md", "服务端较新的 b 正文");
+
+        let rep = pull_once(&http(), &base, memdir.path(), SCOPE).await.unwrap();
+        assert_eq!(rep.entries, 2, "两条 lt:file: 条目");
+        assert_eq!(rep.written, 2, "本地缺失与服务端较新均应写盘");
+        assert_eq!(rep.skipped_same, 0);
+        assert_eq!(rep.kept_local, 0);
+        assert_eq!(read_file(memdir.path(), "memories/a.md"), "服务端较新的 a 正文");
+        assert_eq!(read_file(memdir.path(), "memories/b.md"), "服务端较新的 b 正文");
+        let _ = a;
+        let _ = b;
+    }
+
+    #[tokio::test]
+    async fn pull_keeps_local_when_file_newer() {
+        let data = tempfile::tempdir().unwrap();
+        let memdir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let base = spawn_serve(Arc::clone(&lt)).await;
+
+        // 条目 T2 → sleep → 本地文件 mtime T3 > T2 且内容不同 → 本地胜
+        seed_file_memory(&lt, "memories/local.md", "服务端旧正文");
+        std::thread::sleep(Duration::from_millis(20));
+        write_file(memdir.path(), "memories/local.md", "本地更新的正文");
+
+        let rep = pull_once(&http(), &base, memdir.path(), SCOPE).await.unwrap();
+        assert_eq!(rep.kept_local, 1, "本地较新应保留本地");
+        assert_eq!(rep.written, 0);
+        assert_eq!(
+            read_file(memdir.path(), "memories/local.md"),
+            "本地更新的正文",
+            "kept_local 不得写盘"
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_skips_identical_without_touching_mtime() {
+        // 防回环铁证：内容相同 → skipped_same 且文件 mtime 不变
+        let data = tempfile::tempdir().unwrap();
+        let memdir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let base = spawn_serve(Arc::clone(&lt)).await;
+
+        seed_file_memory(&lt, "memories/same.md", "两侧一致的正文内容");
+        // sleep 保证文件 mtime 晚于条目 modified_at——即便时间"更新"，
+        // 内容相同也必须 no-op（内容比对优先于时间）
+        std::thread::sleep(Duration::from_millis(20));
+        write_file(memdir.path(), "memories/same.md", "两侧一致的正文内容");
+        let mtime_before = std::fs::metadata(memdir.path().join("memories/same.md"))
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        let rep = pull_once(&http(), &base, memdir.path(), SCOPE).await.unwrap();
+        assert_eq!(rep.skipped_same, 1);
+        assert_eq!(rep.written, 0);
+        assert_eq!(rep.kept_local, 0);
+        let mtime_after = std::fs::metadata(memdir.path().join("memories/same.md"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(
+            mtime_before, mtime_after,
+            "内容相同绝不写盘——文件 mtime 必须不变（R-M2-12 铁则）"
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_rejects_unsafe_rel_from_server() {
+        // 服务端异常数据（sources 带 ../ 或绝对路径）不得越出 --dir
+        let data = tempfile::tempdir().unwrap();
+        let memdir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let base = spawn_serve(Arc::clone(&lt)).await;
+
+        seed_file_memory(&lt, "../evil.md", "越界正文不得写盘");
+        seed_file_memory(&lt, "/abs.md", "绝对路径不得写盘");
+
+        let rep = pull_once(&http(), &base, memdir.path(), SCOPE).await.unwrap();
+        assert_eq!(rep.entries, 2);
+        assert_eq!(rep.written, 0, "非安全 rel 一律跳过");
+        assert!(!memdir.path().join("../evil.md").exists());
+        assert!(!memdir.path().join("memories").exists(), "不得建任何目录");
+    }
+
+    // ---- daemon 冒烟 ----
+
+    #[tokio::test]
+    async fn daemon_smoke_pushes_new_file_to_serve() {
+        let data = tempfile::tempdir().unwrap();
+        let memdir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let base = spawn_serve(Arc::clone(&lt)).await;
+
+        // 建 memories/ 目录本身也要先于 watcher 存在（notify 递归监听 dir 根）
+        std::fs::create_dir_all(memdir.path().join("memories")).unwrap();
+        let dir_buf = memdir.path().to_path_buf();
+        let base_buf = base.clone();
+        let daemon = tokio::spawn(async move {
+            run_daemon_with(http(), base_buf, &dir_buf, SCOPE, 300, 1).await
+        });
+
+        write_file(memdir.path(), "memories/y.md", "# 守护标题\n守护正文内容。\n");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let ids = lt.store.memories_by_source("lt:file:memories/y.md").unwrap();
+            if !ids.is_empty() {
+                let m = lt.get(&ids[0]).unwrap().unwrap();
+                assert_eq!(m.body, "# 守护标题\n守护正文内容。\n");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "daemon 应在 deadline 内把新文件推到服务端"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        daemon.abort();
+    }
+
+    // ---- 纯函数 ----
+
+    #[test]
+    fn is_synced_rel_only_memories_md() {
+        assert!(is_synced_rel("memories/x.md"));
+        assert!(is_synced_rel("memories/sub/deep/y.md"));
+        assert!(!is_synced_rel("MEMORY.md"), "根 MEMORY.md 忽略（R-M2-11）");
+        assert!(!is_synced_rel("memories/x.txt"));
+        assert!(!is_synced_rel("notes/x.md"));
+        assert!(!is_synced_rel("memories/"), "目录本身不同步");
+    }
+
+    #[test]
+    fn title_of_prefers_first_heading() {
+        assert_eq!(title_of("前言\n# 首个标题\n## 次级\n正文", "memories/x.md"), "首个标题");
+        assert_eq!(title_of("无标题正文", "memories/no-heading.md"), "no-heading");
+    }
+}
