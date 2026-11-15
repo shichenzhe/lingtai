@@ -6,11 +6,29 @@
 //!    Accept 头；响应体 grep "lingtai" 判 serverInfo）→ OK/FAIL；
 //! 4. `format_table` 三列输出（检查项/结果/详情）；任一 FAIL → Err（退出码 1）。
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
 use crate::output::formatter::format_table;
+
+/// doctor 单项请求的整体超时：TCP 可 accept 但永不响应的「黑洞」地址
+/// （挂死的 serve / 经慢代理的黑洞端口）必须在此时限内判 FAIL，不得挂起。
+const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// doctor 专用 HTTP 客户端（两项检测共用）：整体超时（连接→响应体读完）。
+fn http_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder().timeout(HTTP_TIMEOUT).build()?)
+}
+
+/// 超时错误的补充提示（对齐 starter doctor 的 is_timeout 分支）。
+fn timeout_hint(e: &reqwest::Error) -> &'static str {
+    if e.is_timeout() {
+        "（请求超时）"
+    } else {
+        ""
+    }
+}
 
 /// 执行 doctor：跑两项检测、打印表格；任一失败返回 Err（main 退出码 1）。
 pub fn execute(server_url: &str) -> Result<()> {
@@ -43,10 +61,20 @@ pub(crate) fn run(server_url: &str, rt: &tokio::runtime::Runtime) -> (String, bo
 /// REST 可达性：GET /api/index?max_lines=1（真实 HTTP），报耗时。
 fn check_rest(base: &str, rt: &tokio::runtime::Runtime) -> Check {
     let url = format!("{base}/api/index?max_lines=1");
+    let client = match http_client() {
+        Ok(c) => c,
+        Err(e) => {
+            return Check::new(
+                "REST /api/index",
+                false,
+                format!("构造 HTTP 客户端失败: {e}"),
+            );
+        }
+    };
     let started = Instant::now();
     let outcome = rt.block_on(async {
-        match reqwest::get(&url).await {
-            Err(e) => Err(format!("{e}")),
+        match client.get(&url).send().await {
+            Err(e) => Err(format!("{e}{}", timeout_hint(&e))),
             Ok(resp) => {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
@@ -80,20 +108,30 @@ fn check_mcp(base: &str, rt: &tokio::runtime::Runtime) -> Check {
             "clientInfo": {"name": "lingtai-doctor", "version": "0"}
         }
     });
+    let client = match http_client() {
+        Ok(c) => c,
+        Err(e) => {
+            return Check::new(
+                "MCP /mcp initialize",
+                false,
+                format!("握手失败: 构造 HTTP 客户端失败: {e}"),
+            );
+        }
+    };
     let outcome = rt.block_on(async {
         // .json() 自动置 content-type: application/json；accept 必须双类型
-        let resp = reqwest::Client::new()
+        let resp = client
             .post(&url)
             .header("accept", "application/json, text/event-stream")
             .json(&body)
             .send()
             .await;
         match resp {
-            Err(e) => Err(format!("{e}")),
+            Err(e) => Err(format!("{e}{}", timeout_hint(&e))),
             Ok(resp) => {
                 let status = resp.status();
                 match resp.text().await {
-                    Err(e) => Err(format!("读取响应体失败: {e}")),
+                    Err(e) => Err(format!("读取响应体失败: {e}{}", timeout_hint(&e))),
                     Ok(text) if status.is_success() && text.contains("lingtai") => {
                         Ok("握手成功".to_string())
                     }
@@ -195,5 +233,39 @@ mod tests {
         assert!(table.contains("FAIL"));
         // 任一 FAIL → execute 返回 Err（main 以退出码 1 结束）
         assert!(execute(&base).is_err());
+    }
+
+    /// TCP 可 accept 但永不读写的「黑洞」地址（挂死的 serve / 经慢代理的黑洞
+    /// 端口）：无超时保护的 doctor 会在此永久挂起。doctor 必须在秒级判 FAIL。
+    #[tokio::test]
+    async fn black_hole_server_times_out_as_fail() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // accept 并持有连接（不读不写），连接保持建立但永无响应
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                match listener.accept().await {
+                    Ok((s, _)) => held.push(s),
+                    Err(_) => return,
+                }
+            }
+        });
+        let base = format!("http://{addr}");
+
+        // run 内部自建 Runtime block_on，不能在异步上下文直接调 → spawn_blocking；
+        // 外层 timeout 兜底断言「不挂起」（两项检查各 5s 超时 + 余量）
+        let (table, failed) = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio::task::spawn_blocking(move || {
+                run(&base, &tokio::runtime::Runtime::new().unwrap())
+            }),
+        )
+        .await
+        .expect("doctor 不应挂起：黑洞地址必须因超时而失败")
+        .expect("spawn_blocking join 失败");
+        assert!(failed);
+        assert_eq!(table.matches("FAIL").count(), 2, "两项均应 FAIL：\n{table}");
+        assert!(table.contains("请求超时"), "失败详情应注明超时：\n{table}");
     }
 }
