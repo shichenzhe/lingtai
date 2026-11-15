@@ -110,32 +110,38 @@ impl Indexer {
     pub fn create(dir: &Path) -> Result<Indexer> {
         std::fs::create_dir_all(dir).with_context(|| format!("create index dir {:?}", dir))?;
 
-        let jieba_indexing = TextFieldIndexing::default()
-            .set_tokenizer("jieba")
-            .set_index_option(IndexRecordOption::WithFreqsAndPositions);
-        let mut builder = Schema::builder();
-        let id_field = builder.add_text_field("id", STRING.set_stored());
-        let type_field = builder.add_text_field("type", STRING);
-        let scope_field = builder.add_text_field("scope", STRING);
-        let status_field = builder.add_text_field("status", STRING);
-        let title_field =
-            builder.add_text_field("title", TEXT.set_indexing_options(jieba_indexing.clone()));
-        let body_field = builder.add_text_field(
-            "body",
-            TEXT.set_indexing_options(jieba_indexing).set_stored(),
-        );
-        let schema = builder.build();
-
-        let index = match Index::create_in_dir(dir, schema) {
+        let index = match Index::create_in_dir(dir, Self::schema()) {
             Ok(index) => index,
             Err(tantivy::TantivyError::IndexAlreadyExists) => Index::open_in_dir(dir)?,
             Err(e) => return Err(e.into()),
         };
-        index
-            .tokenizers()
-            .register("jieba", JiebaTokenizer::default());
+        Self::from_index(index)
+    }
 
-        // 打开已存在的索引时以磁盘 schema 为准解析字段句柄。
+    /// 空的内存索引（门面 `open` 的降级模式）：检索永不报错、无命中，写入仅进内存。
+    pub fn create_in_ram() -> Result<Indexer> {
+        Self::from_index(Index::create_in_ram(Self::schema()))
+    }
+
+    /// jieba 全文 schema：id/type/scope/status 精确项，title/body 全文（含位置索引）。
+    fn schema() -> Schema {
+        let jieba_indexing = TextFieldIndexing::default()
+            .set_tokenizer("jieba")
+            .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+        let mut builder = Schema::builder();
+        builder.add_text_field("id", STRING.set_stored());
+        builder.add_text_field("type", STRING);
+        builder.add_text_field("scope", STRING);
+        builder.add_text_field("status", STRING);
+        builder.add_text_field("title", TEXT.set_indexing_options(jieba_indexing.clone()));
+        builder.add_text_field("body", TEXT.set_indexing_options(jieba_indexing).set_stored());
+        builder.build()
+    }
+
+    /// 以既有 tantivy Index 构建 Indexer：注册 jieba 分词、打开 writer。
+    /// 字段句柄以该索引自带 schema 为准解析（打开旧目录时即磁盘上的 schema）。
+    fn from_index(index: Index) -> Result<Indexer> {
+        index.tokenizers().register("jieba", JiebaTokenizer::default());
         let opened = index.schema();
         let writer = index.writer(WRITER_HEAP_BYTES)?;
         Ok(Indexer {

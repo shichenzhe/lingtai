@@ -2,7 +2,8 @@
 //! 提供 Markdown 导出、库快照与 scope 索引视图。
 //!
 //! 事实源是 `<data_dir>/lingtai.db`；`<data_dir>/index/` 只是可整建的缓存，
-//! 每次启动都以库为准全量重建。
+//! 每次启动都以库为准全量重建；索引目录损坏时清缓存重试，仍失败则降级为
+//! 内存空索引（检索降级，底账与导出逃生舱不受影响）。
 
 pub mod export;
 pub mod index;
@@ -25,17 +26,37 @@ pub struct Lingtai {
 }
 
 impl Lingtai {
-    /// 打开（或创建）实例：建数据目录 → 开底账 → 开索引 → 以库为准重建索引。
+    /// 打开（或创建）实例：建数据目录 → 开底账 → 开索引并以库为准重建。
+    /// 索引目录只是缓存：打开失败时告警、清空重试一次；仍失败则降级为内存空索引
+    /// （检索无命中但不报错），底账与逃生舱（get/export_md/snapshot）不受影响。
     pub fn open(data_dir: &Path) -> Result<Lingtai> {
         std::fs::create_dir_all(data_dir)
             .with_context(|| format!("create data dir {}", data_dir.display()))?;
-        let lt = Lingtai {
-            store: Store::open(&data_dir.join("lingtai.db"))?,
-            index: Indexer::create(&data_dir.join("index"))?,
-            data_dir: data_dir.to_path_buf(),
+        let store = Store::open(&data_dir.join("lingtai.db"))?;
+        let mems = store.list_memories(None, None, None, u32::MAX)?;
+        let index_dir = data_dir.join("index");
+
+        let index = match Self::open_index_dir(&index_dir, &mems) {
+            Ok(index) => index,
+            Err(first) => {
+                tracing::warn!(error = %first, index_dir = %index_dir.display(),
+                    "index open/rebuild failed; index dir is only a cache — wiping it and retrying once");
+                let _ = std::fs::remove_dir_all(&index_dir);
+                match Self::open_index_dir(&index_dir, &mems) {
+                    Ok(index) => index,
+                    Err(second) => {
+                        tracing::warn!(error = %second, index_dir = %index_dir.display(),
+                            "index still unusable after retry; continuing with in-RAM empty index                              (search returns no hits; get/export/snapshot unaffected)");
+                        Indexer::create_in_ram()?
+                    }
+                }
+            }
         };
-        lt.rebuild_index()?;
-        Ok(lt)
+        Ok(Lingtai {
+            store,
+            index,
+            data_dir: data_dir.to_path_buf(),
+        })
     }
 
     /// 新增记忆：先落底账（事实源），再进索引；索引失败仅记 warn，不阻断写入。
@@ -92,11 +113,11 @@ impl Lingtai {
         Ok(out)
     }
 
-    /// 以底账库为准全量重建索引（open 时调用，保证索引与库一致）。
-    fn rebuild_index(&self) -> Result<()> {
-        let mems = self.store.list_memories(None, None, None, u32::MAX)?;
-        self.index.rebuild(&mems)?;
-        Ok(())
+    /// 建目录索引并按底账全量重建；供 `open` 的两次尝试复用。
+    fn open_index_dir(dir: &Path, mems: &[Memory]) -> Result<Indexer> {
+        let index = Indexer::create(dir)?;
+        index.rebuild(mems)?;
+        Ok(index)
     }
 }
 
@@ -191,4 +212,48 @@ mod tests {
         let s2 = crate::store::Store::open(&p).unwrap();
         assert_eq!(s2.list_memories(None, None, None, 10).unwrap().len(), 1);
     }
+
+    #[test]
+    fn open_recovers_after_wiping_broken_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = {
+            let lt = Lingtai::open(dir.path()).unwrap();
+            lt.add(nm("坏索引时导出逃生舱必须仍然可用")).unwrap()
+        };
+        // 往 index/ 写垃圾：lingtai.db 完好，open 应清缓存重试恢复而非硬失败
+        let index_dir = dir.path().join("index");
+        std::fs::write(index_dir.join("meta.json"), b"{ broken json").unwrap();
+        std::fs::write(index_dir.join("junk.bin"), b"\x00\x01garbage").unwrap();
+
+        let lt = Lingtai::open(dir.path()).unwrap();
+        assert!(lt.get(&m.id).unwrap().is_some());
+        let out = tempfile::tempdir().unwrap();
+        let root = lt.export_md(out.path()).unwrap(); // 逃生舱不受影响
+        assert!(root.join("INDEX.md").exists());
+        let hits = lt.search("逃生舱", &MemFilter::default(), 10).unwrap();
+        assert_eq!(hits.len(), 1); // 清空重建后检索恢复
+    }
+
+    #[test]
+    fn open_degrades_to_in_ram_index_when_unrecoverable() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = {
+            let lt = Lingtai::open(dir.path()).unwrap();
+            lt.add(nm("索引不可恢复时也要能导出这条记忆")).unwrap()
+        };
+        // 把 index 路径做成普通文件：清空重试也无法建目录 → 降级为内存空索引
+        let index_dir = dir.path().join("index");
+        std::fs::remove_dir_all(&index_dir).unwrap();
+        std::fs::write(&index_dir, b"not a directory").unwrap();
+
+        let lt = Lingtai::open(dir.path()).unwrap(); // 库完好时不硬失败
+        assert!(lt.get(&m.id).unwrap().is_some());
+        let out = tempfile::tempdir().unwrap();
+        let root = lt.export_md(out.path()).unwrap(); // 逃生舱不受影响
+        assert!(root.join("INDEX.md").exists());
+        // 检索降级：Ok 且空结果（不 panic、不 Err）
+        let hits = lt.search("导出", &MemFilter::default(), 10).unwrap();
+        assert!(hits.is_empty());
+    }
 }
+
