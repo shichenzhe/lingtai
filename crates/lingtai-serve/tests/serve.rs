@@ -55,6 +55,31 @@ async fn post_json(app: &axum::Router, uri: &str, body: &str) -> axum::http::Res
         .unwrap()
 }
 
+/// 任意 method 的 JSON 请求（PATCH/POST 复用），可带 x-lingtai-actor 头。
+async fn req_json(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: &str,
+    actor: Option<&str>,
+) -> axum::http::Response<Body> {
+    let mut b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(a) = actor {
+        b = b.header("x-lingtai-actor", a);
+    }
+    app.clone()
+        .oneshot(b.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
+    serde_json::from_str(&body_string(resp.into_body()).await).unwrap()
+}
+
 /// 只读直查底账库行数，断言 capture 落表（同 lingtai-mcp 测试的模式）。
 fn count(data_dir: &Path, table: &str) -> i64 {
     let conn = rusqlite::Connection::open_with_flags(
@@ -542,4 +567,400 @@ fn llm_log_path_none_configured() {
     assert!(out.contains("dream 将跳过：未配置 llm.chat"), "{out}");
     assert!(out.contains("向量召回关闭：未配置 llm.embedding"), "{out}");
     assert!(!out.contains("ready"), "{out}");
+}
+
+// ---- M2-6：审核/版本端点（PATCH / status / versions / rollback / 列表） ----
+
+/// 建一条记忆返回 id（走 REST add：status=pending、scope=personal:hjx）。
+async fn add_memory_id(app: &axum::Router, body: &str) -> String {
+    let resp = post_json(app, "/api/memories", body).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    json_body(resp).await["id"].as_str().unwrap().to_string()
+}
+
+async fn versions_of(app: &axum::Router, id: &str) -> serde_json::Value {
+    let resp = get(app, &format!("/api/memories/{id}/versions")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    json_body(resp).await
+}
+
+#[tokio::test]
+async fn patch_updates_fields_and_bumps_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(test_state(dir.path()));
+    let id = add_memory_id(
+        &app,
+        r#"{"type":"episodic","title":"原标题","body":"原正文","tags":["a"]}"#,
+    )
+    .await;
+
+    // PATCH：出现的字段更新，未出现的保留旧值；actor 取 x-lingtai-actor
+    let resp = req_json(
+        &app,
+        "PATCH",
+        &format!("/api/memories/{id}"),
+        r#"{"title":"新标题","body":"改写后的正文内容超过十字","tags":["x","y"],
+            "confidence":0.9,"type":"semantic"}"#,
+        Some("human:hjx"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let patched = json_body(resp).await;
+    assert_eq!(patched["id"], id.as_str());
+    assert_eq!(patched["title"], "新标题");
+    assert_eq!(patched["body"], "改写后的正文内容超过十字");
+    assert_eq!(patched["type"], "semantic");
+    assert_eq!(patched["confidence"], 0.9);
+    assert_eq!(patched["tags"], serde_json::json!(["x", "y"]));
+    assert_eq!(patched["scope"], "personal:hjx", "未出现的字段保留旧值");
+    assert_eq!(patched["status"], "pending", "状态不经 PATCH");
+
+    // versions：+1（PATCH 前旧行快照），形状 {version_no, actor, reason, at}
+    let vs = versions_of(&app, &id).await;
+    let arr = vs.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["version_no"], 1);
+    assert_eq!(arr[0]["actor"], "human:hjx");
+    assert_eq!(arr[0]["reason"], "edit via PATCH");
+    assert!(arr[0]["at"].as_str().is_some());
+
+    // 部分更新：只给 body，其余保留；缺省 actor → human:anonymous
+    let resp = req_json(
+        &app,
+        "PATCH",
+        &format!("/api/memories/{id}"),
+        r#"{"body":"再次改写后的正文也超过十字"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let patched2 = json_body(resp).await;
+    assert_eq!(patched2["body"], "再次改写后的正文也超过十字");
+    assert_eq!(patched2["title"], "新标题", "未出现的 title 保留");
+    let vs = versions_of(&app, &id).await;
+    assert_eq!(vs.as_array().unwrap().len(), 2);
+    assert_eq!(vs[1]["actor"], "human:anonymous");
+
+    // 校验失败 → 400（semantic 短正文）；未知 type → 400；
+    // 不存在的 id → 404；坏 JSON → 4xx
+    let resp = req_json(
+        &app,
+        "PATCH",
+        &format!("/api/memories/{id}"),
+        r#"{"type":"semantic","body":"短"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let resp = req_json(
+        &app,
+        "PATCH",
+        &format!("/api/memories/{id}"),
+        r#"{"type":"bogus"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let resp = req_json(
+        &app,
+        "PATCH",
+        "/api/memories/01AAAAAAAAAAAAAAAAAAAAAAAA",
+        r#"{"body":"任何正文"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let resp = req_json(&app, "PATCH", &format!("/api/memories/{id}"), "{ not json", None).await;
+    assert!(resp.status().is_client_error());
+}
+
+#[tokio::test]
+async fn status_endpoint_transitions_and_archived_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(test_state(dir.path()));
+    let id1 = add_memory_id(&app, r#"{"type":"episodic","body":"正文包含 alpha 关键词"}"#).await;
+    let id2 = add_memory_id(&app, r#"{"type":"episodic","body":"正文包含 beta 关键词"}"#).await;
+
+    // pending → active（批准）；archived 前先确认检索可见
+    let resp = req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{id1}/status"),
+        r#"{"status":"active","reason":"批准"}"#,
+        Some("human:hjx"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["status"], "active");
+    let resp = get(&app, "/api/search?q=alpha").await;
+    assert_eq!(json_body(resp).await["hits"].as_array().unwrap().len(), 1);
+
+    // active → archived：合法；archived 后经索引同步即时不可见（R-M2-4 端到端）
+    let resp = req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{id1}/status"),
+        r#"{"status":"archived"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["status"], "archived");
+    let resp = get(&app, "/api/search?q=alpha").await;
+    assert!(
+        json_body(resp).await["hits"].as_array().unwrap().is_empty(),
+        "archived 后不重启即时不可见"
+    );
+
+    // archived → 其他一律 422（提示走 rollback），body {"error"}
+    for target in ["active", "pending", "conflict"] {
+        let resp = req_json(
+            &app,
+            "POST",
+            &format!("/api/memories/{id1}/status"),
+            &format!(r#"{{"status":"{target}"}}"#),
+            None,
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "archived→{target} 应 422"
+        );
+        let v = json_body(resp).await;
+        assert!(
+            v["error"].as_str().unwrap().contains("rollback"),
+            "422 body 应提示走 rollback：{v}"
+        );
+    }
+
+    // conflict → active（裁决通过）：合法
+    let resp = req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{id2}/status"),
+        r#"{"status":"conflict"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["status"], "conflict");
+    let resp = req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{id2}/status"),
+        r#"{"status":"active"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["status"], "active");
+
+    // versions 记录 actor/reason（x-lingtai-actor 传到 versions.actor）
+    let vs = versions_of(&app, &id1).await;
+    assert_eq!(vs.as_array().unwrap().len(), 2, "active 一次 + archived 一次");
+    assert_eq!(vs[0]["actor"], "human:hjx");
+    assert_eq!(vs[0]["reason"], "批准");
+    assert_eq!(vs[1]["actor"], "human:anonymous");
+
+    // 未知 status 值 → 400；不存在 id → 404；坏 JSON → 4xx
+    let resp = req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{id1}/status"),
+        r#"{"status":"bogus"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let resp = req_json(
+        &app,
+        "POST",
+        "/api/memories/01AAAAAAAAAAAAAAAAAAAAAAAA/status",
+        r#"{"status":"active"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let resp = req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{id1}/status"),
+        "{ not json",
+        None,
+    )
+    .await;
+    assert!(resp.status().is_client_error());
+}
+
+#[tokio::test]
+async fn versions_endpoint_shape_and_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(test_state(dir.path()));
+    let id = add_memory_id(&app, r#"{"type":"episodic","body":"版本端点形状演示"}"#).await;
+
+    // 无变更 → 空数组（版本链尚未产生）
+    let vs = versions_of(&app, &id).await;
+    assert_eq!(vs.as_array().unwrap().len(), 0);
+
+    // 一次 status 翻转 → 单条，四个键齐全
+    let resp = req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{id}/status"),
+        r#"{"status":"active"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let vs = versions_of(&app, &id).await;
+    assert_eq!(vs.as_array().unwrap().len(), 1);
+    for key in ["version_no", "actor", "reason", "at"] {
+        assert!(vs[0].get(key).is_some(), "版本条目缺键 {key}: {vs}");
+    }
+
+    // 未知 id → 200 空数组（无版本即无记录，不报 404）
+    let resp = get(&app, "/api/memories/01AAAAAAAAAAAAAAAAAAAAAAAA/versions").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await.as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn rollback_endpoint_restores_and_snapshots_current() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(test_state(dir.path()));
+    let id = add_memory_id(&app, r#"{"type":"episodic","body":"第一版正文内容"}"#).await;
+
+    // v1 = pending 行；→ active；PATCH 改 body → v2 = (active, 第一版)
+    req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{id}/status"),
+        r#"{"status":"active"}"#,
+        Some("human:hjx"),
+    )
+    .await;
+    let resp = req_json(
+        &app,
+        "PATCH",
+        &format!("/api/memories/{id}"),
+        r#"{"body":"第二版正文内容"}"#,
+        Some("human:editor"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(versions_of(&app, &id).await.as_array().unwrap().len(), 2);
+
+    // → archived（v3 = (active, 第二版)），随后 rollback/2 复活：active + 第一版内容
+    let resp = req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{id}/status"),
+        r#"{"status":"archived"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{id}/rollback/2"),
+        "",
+        Some("human:reviewer"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "archived 复活走 rollback（422 的正门）");
+    let dto = json_body(resp).await;
+    assert_eq!(dto["status"], "active", "快照整体覆盖：状态随快照还原");
+    assert_eq!(dto["body"], "第一版正文内容", "内容随快照还原");
+
+    // versions 再快照当前（archived 行）：链 +1，actor/reason 记录回滚动作
+    let vs = versions_of(&app, &id).await;
+    let arr = vs.as_array().unwrap();
+    assert_eq!(arr.len(), 4);
+    assert_eq!(vs[3]["actor"], "human:reviewer");
+    assert!(
+        vs[3]["reason"].as_str().unwrap().contains("rollback"),
+        "reason 应说明回滚：{vs}"
+    );
+
+    // 检索可见性随回滚恢复（R-M2-4 端到端：archived 0 命中 → 回滚后命中）
+    let resp = get(&app, "/api/search?q=%E7%AC%AC%E4%B8%80%E7%89%88").await; // q=第一版
+    assert_eq!(json_body(resp).await["hits"].as_array().unwrap().len(), 1);
+
+    // 回滚到不存在的版本 → 404；不存在的记忆 → 404；非数字 version_no → 4xx
+    let resp = req_json(&app, "POST", &format!("/api/memories/{id}/rollback/99"), "", None).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let resp = req_json(
+        &app,
+        "POST",
+        "/api/memories/01AAAAAAAAAAAAAAAAAAAAAAAA/rollback/1",
+        "",
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let resp = req_json(&app, "POST", &format!("/api/memories/{id}/rollback/notanumber"), "", None)
+        .await;
+    assert!(resp.status().is_client_error());
+}
+
+#[tokio::test]
+async fn list_memories_endpoint_filters_and_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(test_state(dir.path()));
+    let a = add_memory_id(&app, r#"{"type":"episodic","body":"列表过滤演示甲"}"#).await;
+    let b = add_memory_id(
+        &app,
+        r#"{"type":"semantic","body":"列表过滤演示乙超过十字","scope":"team:eng"}"#,
+    )
+    .await;
+    let c = add_memory_id(&app, r#"{"type":"episodic","body":"列表过滤演示丙"}"#).await;
+    // b 批准为 active（区分 status 过滤）
+    let resp = req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{b}/status"),
+        r#"{"status":"active"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 全量（含 pending/active；审核端点不按可见性过滤），形状为 Dto 数组
+    let resp = get(&app, "/api/memories").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    let arr = v.as_array().unwrap();
+    assert_eq!(arr.len(), 3);
+    assert!(arr.iter().all(|d| d.get("id").is_some() && d.get("status").is_some()));
+
+    // 三参过滤可组合
+    let resp = get(&app, "/api/memories?type=episodic").await;
+    assert_eq!(json_body(resp).await.as_array().unwrap().len(), 2);
+    let resp = get(&app, "/api/memories?status=active").await;
+    let v = json_body(resp).await;
+    assert_eq!(v.as_array().unwrap().len(), 1);
+    assert_eq!(v[0]["id"], b.as_str());
+    let resp = get(&app, "/api/memories?scope=team:eng").await;
+    assert_eq!(json_body(resp).await.as_array().unwrap().len(), 1);
+    let resp = get(&app, "/api/memories?type=episodic&status=pending&scope=personal:hjx").await;
+    let v = json_body(resp).await;
+    let ids: Vec<&str> = v.as_array().unwrap().iter().map(|d| d["id"].as_str().unwrap()).collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&a.as_str()) && ids.contains(&c.as_str()), "a/c 均在：{ids:?}");
+    let resp = get(&app, "/api/memories?type=episodic&status=pending").await;
+    assert_eq!(json_body(resp).await.as_array().unwrap().len(), 2);
+
+    // limit：默认 100；显式生效；0 钳制 ≥1
+    let resp = get(&app, "/api/memories?limit=2").await;
+    assert_eq!(json_body(resp).await.as_array().unwrap().len(), 2);
+    let resp = get(&app, "/api/memories?limit=0").await;
+    assert_eq!(json_body(resp).await.as_array().unwrap().len(), 1);
+
+    // 未知 type/status 取值 → 400
+    let resp = get(&app, "/api/memories?type=bogus").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let resp = get(&app, "/api/memories?status=bogus").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }

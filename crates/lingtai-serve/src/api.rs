@@ -1,24 +1,29 @@
-//! REST API（前缀 `/api`）：search / memories get+add / capture / index。
+//! REST API（前缀 `/api`）：search / memories get+add+list+patch / 审核
+//! （status 翻转 / versions / rollback）/ capture / index。
 //!
 //! 写路径（add/capture/get）复用 `AppState.mcp.backend`（DirectBackend，
 //! 与 MCP 工具同一行为：默认 scope 回填、校验、spawn_blocking 包裹）；
 //! capture 的 kind="transcript" 分流按 (machine, session_id) upsert——
 //! 同会话重传全量只留最新一行（M2-2 服务端去重），其余 kind 落 events 不变；
-//! search 与 index 需要 limit/max_lines 精确控制，直连 `Lingtai`。
+//! search 与 index 需要 limit/max_lines 精确控制，直连 `Lingtai`；
+//! 审核/版本端点（PATCH/status/rollback/versions/list）走 `Lingtai` 门面
+//! （M2-6：状态变更同步索引，R-M2-4），actor 取 `x-lingtai-actor` 头
+//! （缺省 "human:anonymous"）。
 //!
 //! 错误 → 状态码映射：`CoreError::Invalid`（调用方输入问题）与查询语法错误
-//! → 400，`CoreError::NotFound` → 404，其余 → 500（body 通用文案，细节只进
-//! 日志）；JSON 反序列化失败由 axum 提取器给 4xx。
+//! → 400，`CoreError::NotFound` → 404，状态机非法转换（archived→其他）
+//! → 422，其余 → 500（body 通用文案，细节只进日志）；
+//! JSON 反序列化失败由 axum 提取器给 4xx。
 
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use lingtai_core::index::MemFilter;
-use lingtai_core::model::{CoreError, Memory, MemoryType};
+use lingtai_core::model::{CoreError, Memory, MemoryStatus, MemoryType, NewMemory};
 use lingtai_mcp::{AddMemoryRequest, CaptureEvent, MemoryDto};
 use serde::Deserialize;
 
@@ -27,8 +32,11 @@ use crate::AppState;
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/search", get(search))
-        .route("/api/memories", post(add_memory))
-        .route("/api/memories/{id}", get(get_memory))
+        .route("/api/memories", post(add_memory).get(list_memories))
+        .route("/api/memories/{id}", get(get_memory).patch(patch_memory))
+        .route("/api/memories/{id}/status", post(set_status))
+        .route("/api/memories/{id}/versions", get(versions))
+        .route("/api/memories/{id}/rollback/{version_no}", post(rollback))
         .route("/api/capture", post(capture))
         .route("/api/index", get(index_view))
 }
@@ -117,6 +125,210 @@ async fn add_memory(
     match st.mcp.backend.add(req).await {
         Ok(dto) => (StatusCode::CREATED, Json(dto)).into_response(),
         Err(e) => error_response(e),
+    }
+}
+
+// ---- M2-6：审核/版本端点（走门面：store 写成功后同步索引，R-M2-4） ----
+
+/// `x-lingtai-actor` 头 → actor；缺省 "human:anonymous"。
+fn actor_of(headers: &HeaderMap) -> String {
+    headers
+        .get("x-lingtai-actor")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| "human:anonymous".into())
+}
+
+/// PATCH /api/memories/{id}：部分更新——body 中出现的字段更新
+/// （title/body/tags/confidence/type），未出现的字段保留旧值（scope/status/
+/// sources 不经 PATCH）；版本链 +1，actor 取 x-lingtai-actor。
+#[derive(Deserialize)]
+struct PatchMemoryRequest {
+    #[serde(default, rename = "type")]
+    type_: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    confidence: Option<f64>,
+}
+
+async fn patch_memory(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<PatchMemoryRequest>,
+) -> Response {
+    let type_ = match req.type_.as_deref().map(MemoryType::from_str).transpose() {
+        Ok(t) => t,
+        Err(e) => return error_response(anyhow::Error::new(e)),
+    };
+    let actor = actor_of(&headers);
+    let lt = Arc::clone(&st.lt);
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<MemoryDto> {
+        let old = lt
+            .get(&id)?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
+        let merged = NewMemory {
+            type_: type_.unwrap_or_else(|| old.type_.clone()),
+            scope: old.scope.clone(),
+            title: req.title.or_else(|| old.title.clone()),
+            body: req.body.unwrap_or_else(|| old.body.clone()),
+            confidence: req.confidence.unwrap_or(old.confidence),
+            status: old.status.clone(),
+            tags: req.tags.unwrap_or_else(|| old.tags.clone()),
+            sources: old.sources.clone(),
+        };
+        let updated = lt.update(&id, &merged, &actor, "edit via PATCH")?;
+        Ok(to_dto(&updated))
+    })
+    .await;
+    match res {
+        Ok(Ok(dto)) => (StatusCode::OK, Json(dto)).into_response(),
+        Ok(Err(e)) => error_response(e),
+        Err(e) => error_response(join_error(e)),
+    }
+}
+
+/// POST /api/memories/{id}/status：{status, reason?}。非法转换 422——
+/// 简化状态机：仅 archived→其他一律拒绝（复活走 rollback），其余转换均合法
+/// （pending→active=批准、→archived=驳回、active→conflict=标记矛盾、
+/// conflict→active=裁决通过 等）。
+#[derive(Deserialize)]
+struct SetStatusRequest {
+    status: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn set_status(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<SetStatusRequest>,
+) -> Response {
+    let target = match MemoryStatus::from_str(&req.status) {
+        Ok(s) => s,
+        Err(e) => return error_response(anyhow::Error::new(e)),
+    };
+    let actor = actor_of(&headers);
+    let reason = req.reason.unwrap_or_default();
+    let lt = Arc::clone(&st.lt);
+    // 内层 Ok(Err(msg)) = 状态机拒绝（→422）；其余按既有错误映射。
+    let res = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<Result<Memory, String>> {
+            let old = lt
+                .get(&id)?
+                .ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
+            if old.status == MemoryStatus::Archived && target != MemoryStatus::Archived {
+                return Ok(Err(format!(
+                    "illegal transition: memory {id} is archived and cannot become {}; \
+                     use rollback to a prior version instead",
+                    target.as_str()
+                )));
+            }
+            Ok(Ok(lt.set_status(&id, target, &actor, &reason)?))
+        },
+    )
+    .await;
+    match res {
+        Ok(Ok(Ok(m))) => (StatusCode::OK, Json(to_dto(&m))).into_response(),
+        Ok(Ok(Err(msg))) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Ok(Err(e)) => error_response(e),
+        Err(e) => error_response(join_error(e)),
+    }
+}
+
+/// GET /api/memories/{id}/versions：[{version_no, actor, reason, at}] 升序。
+#[derive(serde::Serialize)]
+struct VersionDto {
+    version_no: i64,
+    actor: String,
+    reason: Option<String>,
+    at: String,
+}
+
+async fn versions(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let lt = Arc::clone(&st.lt);
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<VersionDto>> {
+        Ok(lt.versions_of(&id)?
+            .into_iter()
+            .map(|(version_no, actor, reason, at)| VersionDto {
+                version_no,
+                actor,
+                reason,
+                at,
+            })
+            .collect())
+    })
+    .await;
+    match res {
+        Ok(Ok(vs)) => (StatusCode::OK, Json(vs)).into_response(),
+        Ok(Err(e)) => error_response(e),
+        Err(e) => error_response(join_error(e)),
+    }
+}
+
+/// POST /api/memories/{id}/rollback/{version_no}：快照整体覆盖（含状态——
+/// archived 的复活正门），当前行先再快照（版本链 +1）。
+async fn rollback(
+    State(st): State<Arc<AppState>>,
+    Path((id, version_no)): Path<(String, i64)>,
+    headers: HeaderMap,
+) -> Response {
+    let actor = actor_of(&headers);
+    let lt = Arc::clone(&st.lt);
+    let res = tokio::task::spawn_blocking(move || lt.rollback(&id, version_no, &actor)).await;
+    match res {
+        Ok(Ok(m)) => (StatusCode::OK, Json(to_dto(&m))).into_response(),
+        Ok(Err(e)) => error_response(e),
+        Err(e) => error_response(join_error(e)),
+    }
+}
+
+/// GET /api/memories?type=&status=&scope=&limit=：审核列表（Ruling R-M2-1，
+/// T8 gen 消费；不按检索可见性过滤——archived/conflict 也要能列出），
+/// 按 modified_at DESC；limit 默认 100、钳制 ≥1。
+#[derive(Deserialize)]
+struct ListQuery {
+    r#type: Option<String>,
+    status: Option<String>,
+    scope: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn list_memories(State(st): State<Arc<AppState>>, Query(p): Query<ListQuery>) -> Response {
+    let type_ = match p.r#type.as_deref().map(MemoryType::from_str).transpose() {
+        Ok(t) => t,
+        Err(e) => return error_response(anyhow::Error::new(e)),
+    };
+    let status = match p.status.as_deref().map(MemoryStatus::from_str).transpose() {
+        Ok(s) => s,
+        Err(e) => return error_response(anyhow::Error::new(e)),
+    };
+    let limit = u32::try_from(p.limit.unwrap_or(100).max(1)).unwrap_or(u32::MAX);
+    let lt = Arc::clone(&st.lt);
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<MemoryDto>> {
+        let mems = lt.store.list_memories(
+            type_.as_ref(),
+            status.as_ref(),
+            p.scope.as_deref(),
+            limit,
+        )?;
+        Ok(mems.iter().map(to_dto).collect())
+    })
+    .await;
+    match res {
+        Ok(Ok(dtos)) => (StatusCode::OK, Json(dtos)).into_response(),
+        Ok(Err(e)) => error_response(e),
+        Err(e) => error_response(join_error(e)),
     }
 }
 

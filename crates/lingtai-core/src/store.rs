@@ -266,6 +266,70 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// 版本链（version_no, actor, reason, at），按 version_no 升序；
+    /// 该记忆尚无快照时返回空（不报 NotFound）。
+    pub fn list_versions(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Vec<(i64, String, Option<String>, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT version_no, actor, reason, at FROM memory_versions
+             WHERE memory_id = ?1 ORDER BY version_no ASC",
+        )?;
+        let rows = stmt.query_map(params![id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 回滚到指定版本：同一事务内先把当前行快照入版本链（version_no 续增，
+    /// reason 注明回滚目标），再用该版本快照整体覆盖内容字段（含 status 与
+    /// created_at；modified_at 刷新为当前时间）。版本不存在 → NotFound。
+    pub fn rollback_memory(&self, id: &str, version_no: i64, actor: &str) -> anyhow::Result<Memory> {
+        let now = now_rfc3339();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let snap: String = tx
+            .query_row(
+                "SELECT snapshot FROM memory_versions WHERE memory_id = ?1 AND version_no = ?2",
+                params![id, version_no],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {id} version {version_no}")))?;
+        snapshot_old_version(
+            &tx,
+            id,
+            actor,
+            &format!("rollback to version {version_no}"),
+            &now,
+        )?;
+        let s: SnapshotRow = serde_json::from_str(&snap)
+            .with_context(|| format!("parse version snapshot of memory {id} v{version_no}"))?;
+        tx.execute(
+            "UPDATE memories SET type = ?1, scope = ?2, title = ?3, body = ?4, confidence = ?5, \
+             status = ?6, tags = ?7, sources = ?8, created_at = ?9, modified_at = ?10 WHERE id = ?11",
+            params![
+                MemoryType::from_str(&s.r#type)?.as_str(),
+                s.scope,
+                s.title,
+                s.body,
+                s.confidence,
+                MemoryStatus::from_str(&s.status)?.as_str(),
+                serde_json::to_string(&s.tags)?,
+                serde_json::to_string(&s.sources)?,
+                s.created_at,
+                now,
+                id
+            ],
+        )?;
+        let updated =
+            fetch_memory(&tx, id)?.ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
     /// 追加转录记录，生成 ULID id 与 at。
     pub fn append_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
         let id = new_ulid();
@@ -503,6 +567,21 @@ fn memory_snapshot_json(m: &Memory) -> anyhow::Result<String> {
         "last_accessed_at": m.last_accessed_at,
     })
     .to_string())
+}
+
+/// [`memory_snapshot_json`] 产物的读取形状（rollback 解析用；id/modified_at/
+/// last_accessed_at 不参与覆盖，不在此列）。
+#[derive(serde::Deserialize)]
+struct SnapshotRow {
+    r#type: String,
+    scope: String,
+    title: Option<String>,
+    body: String,
+    confidence: f64,
+    status: String,
+    tags: Vec<String>,
+    sources: Vec<String>,
+    created_at: String,
 }
 
 /// 行 → Memory（tags/sources 列为 JSON 字符串；type/status 坏值映射为 CoreError::Invalid）。

@@ -33,7 +33,8 @@ const MAX_TRANSCRIPT_CHARS: usize = 24_000;
 /// 纠错级单次裁决的 max_tokens（一个 verdict 对象 + 一句依据，远小于编码级）。
 const AUDIT_MAX_TOKENS: u32 = 1024;
 
-/// conflict 时 [`Store::set_status`] 的 reason 前缀（人工排查可 grep 的落款）。
+/// conflict 时 [`Lingtai::set_status`]（门面，含索引同步）的 reason 前缀
+/// （人工排查可 grep 的落款）。
 const REASON_PREFIX: &str = "audit: ";
 
 /// 纠错级一轮报告。
@@ -119,8 +120,9 @@ pub async fn audit_pass(
                 let lt = Arc::clone(&lt);
                 let id = m.id.clone();
                 on_blocking_pool(move || {
-                    lt.store
-                        .set_status(&id, MemoryStatus::Conflict, "dream", &reason)?;
+                    // 门面 set_status（R-M2-4）：store 落定后同步索引，
+                    // conflict 即时对检索不可见（不得再走 lt.store 直调）
+                    lt.set_status(&id, MemoryStatus::Conflict, "dream", &reason)?;
                     tracing::debug!(memory_id = %id, "dream audit: contradictory; marked conflict");
                     Ok(())
                 })

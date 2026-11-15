@@ -192,16 +192,24 @@ async fn dream_scheduler_runs_audit_after_encode_same_tick() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    // dream.audit 事件随轮落库
-    assert!(
-        state
+    // dream.audit 事件随轮落库（conflict 翻转与事件落库之间有毫秒级间隙：轮询等待）
+    let ev_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let landed = state
             .lt
             .store
             .list_recent_events(10)
             .unwrap()
             .iter()
-            .any(|(_, kind, actor, _)| kind == "dream.audit" && actor == "dream"),
-        "调度轮应落 dream.audit 事件"
-    );
+            .any(|(_, kind, actor, _)| kind == "dream.audit" && actor == "dream");
+        if landed {
+            break;
+        }
+        assert!(
+            Instant::now() < ev_deadline,
+            "10s 内调度轮应落 dream.audit 事件"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     task.abort();
 }

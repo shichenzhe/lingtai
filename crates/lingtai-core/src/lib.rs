@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 
 use crate::index::{Indexer, MemFilter, SearchHit};
-use crate::model::{Memory, NewMemory};
+use crate::model::{Memory, MemoryStatus, NewMemory};
 use crate::store::Store;
 
 /// 核心门面。
@@ -91,6 +91,49 @@ impl Lingtai {
                 "index add failed; index dir is a cache and will be rebuilt on next open");
         }
         Ok(mem)
+    }
+
+    /// 编辑记忆：store 整体更新（旧行快照入版本链）成功后同步索引。
+    /// 索引失败仅记 warn 不回滚（R-M2-4：索引是可重建缓存，下次 open 全量重建）。
+    pub fn update(&self, id: &str, m: &NewMemory, actor: &str, reason: &str) -> Result<Memory> {
+        let mem = self.store.update_memory(id, m, actor, reason)?;
+        self.sync_index(&mem);
+        Ok(mem)
+    }
+
+    /// 翻转状态（错误记忆永不删除，只翻转）：store 落定后同步索引，
+    /// conflict/archived 即时对检索不可见（R-M2-4）。
+    pub fn set_status(
+        &self,
+        id: &str,
+        status: MemoryStatus,
+        actor: &str,
+        reason: &str,
+    ) -> Result<Memory> {
+        let mem = self.store.set_status(id, status, actor, reason)?;
+        self.sync_index(&mem);
+        Ok(mem)
+    }
+
+    /// 回滚到指定版本：store 用快照整体覆盖（当前行先再快照，版本链 +1）
+    /// 成功后同步索引，检索命中即时还原为快照内容。
+    pub fn rollback(&self, id: &str, version_no: i64, actor: &str) -> Result<Memory> {
+        let mem = self.store.rollback_memory(id, version_no, actor)?;
+        self.sync_index(&mem);
+        Ok(mem)
+    }
+
+    /// 版本链（version_no, actor, reason, at），按 version_no 升序。
+    pub fn versions_of(&self, id: &str) -> Result<Vec<(i64, String, Option<String>, String)>> {
+        self.store.list_versions(id)
+    }
+
+    /// 索引单条同步：replace 失败仅告警（缓存可重建），不影响底账事实。
+    fn sync_index(&self, mem: &Memory) {
+        if let Err(e) = self.index.replace(mem) {
+            tracing::warn!(memory_id = %mem.id, error = %e,
+                "index replace failed; index dir is a cache and will be rebuilt on next open");
+        }
     }
 
     /// 按 id 读取记忆（命中时顺带刷新 last_accessed_at）。
@@ -321,6 +364,96 @@ mod tests {
         // 检索降级：Ok 且空结果（不 panic、不 Err）
         let hits = lt.search("导出", &MemFilter::default(), 10).unwrap();
         assert!(hits.is_empty());
+    }
+
+    // ---- M2-6：门面状态变更同步索引（Ruling R-M2-4）+ 版本链 ----
+
+    #[test]
+    fn set_status_updates_search_immediately() {
+        // R-M2-4 必须测试：add → set_status(Conflict) → 不重启直接 search →
+        // 0 命中（旧语义下陈旧索引文档会继续命中）；再翻回 Active → 命中恢复。
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let m = lt.add(nm("统一使用 pnpm 安装依赖")).unwrap();
+
+        let hits = |lt: &Lingtai| lt.search("pnpm", &MemFilter::default(), 10).unwrap();
+        assert_eq!(hits(&lt).len(), 1);
+
+        lt.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 测试矛盾")
+            .unwrap();
+        assert!(
+            hits(&lt).is_empty(),
+            "置 conflict 后不重启，旧索引文档不得继续命中（R-M2-4）"
+        );
+
+        let back = lt
+            .set_status(&m.id, MemoryStatus::Active, "human:hjx", "复核恢复")
+            .unwrap();
+        assert_eq!(back.status, MemoryStatus::Active);
+        assert_eq!(hits(&lt).len(), 1, "翻回 active 后命中恢复");
+    }
+
+    #[test]
+    fn update_replaces_index_doc_without_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let m = lt.add(nm("旧关键词 pnpm 的正文内容")).unwrap();
+
+        let mut next = nm("新关键词 bun 的正文内容");
+        next.tags = vec!["fe".into(), "pkg".into()];
+        lt.update(&m.id, &next, "human:hjx", "改写措辞").unwrap();
+
+        assert!(
+            lt.search("pnpm", &MemFilter::default(), 10).unwrap().is_empty(),
+            "update 后旧文档应被 replace 删除"
+        );
+        let hits = lt.search("bun", &MemFilter::default(), 10).unwrap();
+        assert_eq!(hits.len(), 1, "新文档恰好一条（不得重复）");
+        assert_eq!(hits[0].id, m.id);
+
+        // 底账侧同样落定
+        let got = lt.get(&m.id).unwrap().unwrap();
+        assert_eq!(got.body, "新关键词 bun 的正文内容");
+        assert_eq!(got.tags, vec!["fe".to_string(), "pkg".to_string()]);
+    }
+
+    #[test]
+    fn versions_of_ascending_and_rollback_restores() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let m = lt.add(nm("第一版正文：使用 pnpm")).unwrap();
+
+        let v2 = nm("第二版正文：改用 bun");
+        lt.update(&m.id, &v2, "human:hjx", "改写").unwrap();
+        lt.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 矛盾")
+            .unwrap();
+
+        // versions_of：version_no 升序，actor/reason 原样；未知 id → 空
+        let vs = lt.versions_of(&m.id).unwrap();
+        let nos: Vec<i64> = vs.iter().map(|(n, ..)| *n).collect();
+        assert_eq!(nos, vec![1, 2]);
+        assert_eq!(vs[0].1, "human:hjx");
+        assert_eq!(vs[0].2.as_deref(), Some("改写"));
+        assert_eq!(vs[1].1, "dream");
+        assert!(vs.iter().all(|(_, _, _, at)| !at.is_empty()));
+        assert!(lt.versions_of("nope").unwrap().is_empty());
+
+        // rollback 到 v1：内容与状态整体还原（active）、版本链 +1、搜索命中还原内容
+        let restored = lt.rollback(&m.id, 1, "human:hjx").unwrap();
+        assert_eq!(restored.body, "第一版正文：使用 pnpm");
+        assert_eq!(restored.status, MemoryStatus::Active);
+        assert_eq!(
+            lt.versions_of(&m.id).unwrap().len(),
+            3,
+            "rollback 前的当前行再快照一条（版本链 +1）"
+        );
+
+        assert!(lt.search("bun", &MemFilter::default(), 10).unwrap().is_empty());
+        assert_eq!(lt.search("pnpm", &MemFilter::default(), 10).unwrap().len(), 1);
+
+        // 回滚到不存在的版本 → NotFound
+        let err = lt.rollback(&m.id, 99, "human:hjx").unwrap_err();
+        assert!(err.to_string().contains("99"), "{err:#}");
     }
 }
 

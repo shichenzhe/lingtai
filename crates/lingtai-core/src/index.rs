@@ -177,6 +177,17 @@ impl Indexer {
         Ok(())
     }
 
+    /// 单条更新：tantivy 无主键去重，必须先按 id 精确删除旧文档再重新写入
+    /// （同一 commit 内按操作序执行：delete 作用于既有段，不影响紧随的 add）。
+    /// 供门面在 store 写成功后同步索引（R-M2-4），保证状态/内容变更即时可见。
+    pub fn replace(&self, m: &Memory) -> Result<()> {
+        let mut writer = self.lock_writer()?;
+        writer.delete_term(Term::from_field_text(self.id_field, &m.id));
+        writer.add_document(self.doc_for(m))?;
+        writer.commit()?;
+        Ok(())
+    }
+
     /// BM25 检索：`q` 经 jieba 分词后查询 title（×2 权重）与 body，
     /// 与 filter 相交（type/scope 精确 term；status 仅 Active 与 Pending 可见：
     /// 显式给定时用之，否则 must 为 active OR pending），返回前 `limit` 条。
@@ -444,6 +455,35 @@ mod tests {
         ix.rebuild(&mems).unwrap();
         let hits = ix.search("记忆", &MemFilter::default(), 10).unwrap();
         assert_eq!(hits.len(), 1); // 同数据 rebuild 两次，结果不重复
+        assert_eq!(hits[0].id, "01");
+    }
+
+    // ---- M2-6：单条 replace（delete 后 add，供门面状态变更同步索引） ----
+
+    #[test]
+    fn replace_deletes_old_doc_before_add() {
+        let dir = tempfile::tempdir().unwrap();
+        let ix = Indexer::create(dir.path()).unwrap();
+        let mut mem = m(
+            "01",
+            "正文包含 pnpm 关键词",
+            MemoryType::Semantic,
+            MemoryStatus::Active,
+        );
+        ix.add(&mem).unwrap();
+        assert_eq!(ix.search("pnpm", &MemFilter::default(), 10).unwrap().len(), 1);
+
+        // 同 id 新内容 + 新状态：旧文档必须消失，新文档恰好一条（tantivy 无主键去重）
+        mem.body = "正文改为 bun 关键词".into();
+        mem.status = MemoryStatus::Pending;
+        ix.replace(&mem).unwrap();
+
+        assert!(
+            ix.search("pnpm", &MemFilter::default(), 10).unwrap().is_empty(),
+            "旧文档应被 replace 删除"
+        );
+        let hits = ix.search("bun", &MemFilter::default(), 10).unwrap();
+        assert_eq!(hits.len(), 1, "新文档恰好一条（不得重复）");
         assert_eq!(hits[0].id, "01");
     }
 }
