@@ -110,7 +110,9 @@ impl Indexer {
     pub fn create(dir: &Path) -> Result<Indexer> {
         std::fs::create_dir_all(dir).with_context(|| format!("create index dir {:?}", dir))?;
 
-        let jieba_indexing = TextFieldIndexing::default().set_tokenizer("jieba");
+        let jieba_indexing = TextFieldIndexing::default()
+            .set_tokenizer("jieba")
+            .set_index_option(IndexRecordOption::WithFreqsAndPositions);
         let mut builder = Schema::builder();
         let id_field = builder.add_text_field("id", STRING.set_stored());
         let type_field = builder.add_text_field("type", STRING);
