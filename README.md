@@ -231,6 +231,31 @@ bash scripts/accept-m1.sh
 
 脚本 4 段 + 本机清单 2 项通过 = **代码就绪**；spec §10 的 M1 判定标准（两台真实电脑的 Claude Code 注入同一索引 + Cursor 经网关 `mem_search` + transcripts 落库）在剩余 2 个部署环境清单项完成前保持 **OPEN**。
 
+## M2 验收口径
+
+自动验收（四段全绿输出 `ALL PASS`、退出码 0；失败信息带段落名；serve 与假 LLM stub 均用随机端口（空闲预检 + 冲突换端口重试），mktemp 数据目录，不触碰 `./data`）：
+
+```bash
+bash scripts/accept-m2.sh
+```
+
+四段与 spec §10 M2 验收四条的映射（**「四类工具同库读写」**由 MCP/REST/UI/gen 四类消费方共同覆盖：MCP 走 `accept-m1.sh` 的 `mem_search` 同库命中，REST 为本脚本第 1/2 段的 curl 读写，UI 为第 2 段的表单裁决，gen 为第 3 段的 CLI 只读消费）：
+
+| spec §10 M2 验收条 | 脚本段 | 关键断言 |
+|---|---|---|
+| T+1 管道：会话底账上传后离线提炼为记忆 | 1) T+1 管道 | python3 假 LLM stub（R-M2-13，固定回执的 `/chat/completions`）+ `[dream] schedule_secs=1` → `POST /api/capture` 归档一条 transcript → ≥2 轮调度后 `GET /api/memories?type=episodic&status=pending` 含 stub 固定标题，且 sources 带 `lt:t:<machine>:<date>:<id>` 指针 |
+| 审核闭环：pending/conflict 的人工裁决 | 2) 审核闭环 | `POST /api/memories/{id}/status` 批准 → `/review` 不再含其 id；同端点造 conflict → `/review` 矛盾段含 → `POST /ui/memories/{id}/status`（表单 status=active）裁决 → 详情页显示 active |
+| 四类工具同库读写（MCP/REST/UI/gen） | 1–3 段联合（见上注） | 第 3 段收口：CLI `save` 语义规则 + REST 批准后 `lingtai gen --target agents-md` 从同一库产出，文件含该条标题与 `> 来源: <id>`（gen 只收 active 的 semantic/procedural，第 2 段的 episodic 梦稿按设计不入规则文件） |
+| watch 跨机同步：auto memory 双向同步 | 4) watch 同步 | tempdir A 预写 `memories/x.md` → `lingtai watch` 初始对齐 push（服务端出现 `lt:file:memories/x.md` 的 active 条目）→ B 机 watch 初始对齐 pull → 两侧文件逐字节一致（R-M2-14：只靠初始对齐，不依赖 notify 事件；watch 以固定时长截停） |
+
+人工验收清单：
+
+- [ ] 两台真机 watch 对同步步步验证（**待部署环境验证**）：A/B 两台机器各自 `lingtai watch` 指向同一 serve 与 scope；A 机在 auto memory 目录新增/修改 `memories/*.md` → B 机在一个 pull 周期（缺省 30s）内出现同内容文件；反向亦然。同时复核两条边界：本地删除不传播到对端（README 上文「删除不传播」）；一端离线期间的旧文件在恢复后不得覆盖对端已推送的新内容（时间新者胜）。
+- [ ] reranker 形状探测结果回填（**待内网探测**）：内网 rerank 服务形状 = ______。当前已实现 TEI `/rerank` 形状（`{query, texts}` → `[{index, score}]`）；其他形状（Cohere/Jina 式 `{documents, query}` 等）**defer**——探测为非 TEI 形状时不配置 `[llm.reranker]` 即不精排，不阻塞 M2 验收。
+- [ ] 内网 vLLM / Embedding 真实配置示例（**待部署环境回填**）：`[llm.chat]`（vLLM OpenAI 兼容端点，如 `base_url = "http://<内网地址>:8000/v1"` + `model = "<部署模型名>"`）与 `[llm.embedding]`（同款形状）在真机连通后的实测值回填：______。配置生效判据：serve 启动日志出现 `llm.chat ready` / `llm.embedding ready`，dream 调度器启动并在有 transcripts 后产出 pending 记忆。
+
+脚本 4 段全绿 = **代码就绪**；spec §10 的 M2 判定标准在上述 3 个部署环境清单项完成前保持 **OPEN**。
+
 ## Known issues (M2)
 
 - ~~Stop hook 每轮对话结束都全量上传 transcripts（长会话累计为 O(n²) 流量）~~ 已于 M2-2 解决：hook 换到 `SessionEnd`（会话真正结束才上传一次），且服务端 capture 按 `(machine, session_id)` upsert 去重（库迁移 v2 清存量重复行 + 唯一索引），旧版 Stop hook / PreCompact 期间的重复上传也不再累积行。
