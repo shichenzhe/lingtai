@@ -1,0 +1,70 @@
+//! dream 调度器（M2-4）：周期触发编码级 [`lingtai_dream::encode_pass`]。
+//!
+//! 降级铁则：未配置 `llm.chat`（或配置非法）→ 起一次 warn 后调度器直接
+//! 返回（进程生命周期内配置不变，不进入循环，绝不刷屏）。轮失败
+//! （ChatClient 整轮不可达）→ warn，水位不动，下一 tick 重试同一批。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use lingtai_core::llm::ChatClient;
+
+use crate::{AppState, ServeConfig};
+
+/// 每 tick 的编码批量（水位扫描 limit）。
+pub const ENCODE_BATCH: usize = 20;
+
+/// 启动 dream 调度循环（`tokio::spawn`，返回句柄便于测试 abort）。
+/// `schedule_secs` 钳 ≥1；首个 tick 立即触发（interval 语义），之后每
+/// `schedule_secs` 一轮。无 `llm.chat` 时不 spawn 编码循环。
+pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task::JoinHandle<()> {
+    let lt = Arc::clone(&state.lt);
+    let default_user = cfg.dream.default_user.clone();
+    let schedule_secs = cfg.dream.schedule_secs.max(1);
+    // 配置在进程生命周期内不变：客户端建一次复用；建不出来按"能力关闭"处理
+    let chat: Option<Arc<ChatClient>> = cfg.llm.chat.as_ref().and_then(|c| {
+        match ChatClient::new(c) {
+            Ok(client) => Some(Arc::new(client)),
+            Err(e) => {
+                tracing::warn!(error = %e, "dream 关闭：llm.chat 配置无效（单次提示，不进入循环）");
+                None
+            }
+        }
+    });
+    tokio::spawn(async move {
+        let Some(chat) = chat else {
+            tracing::warn!(
+                schedule_secs,
+                "dream encode 跳过：未配置 llm.chat（单次提示；配置后重启生效）"
+            );
+            return;
+        };
+        tracing::info!(
+            schedule_secs,
+            default_user = %default_user,
+            "dream scheduler started"
+        );
+        let mut ticker = tokio::time::interval(Duration::from_secs(schedule_secs));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip); // 慢轮不补跑
+        loop {
+            ticker.tick().await;
+            match lingtai_dream::encode_pass(Arc::clone(&lt), &chat, &default_user, ENCODE_BATCH)
+                .await
+            {
+                Ok(rep) if rep.transcripts_scanned > 0 => tracing::info!(
+                    transcripts_scanned = rep.transcripts_scanned,
+                    memories_created = rep.memories_created,
+                    skipped_parse_fail = rep.skipped_parse_fail,
+                    skipped_llm_error = rep.skipped_llm_error,
+                    skipped_dup = rep.skipped_dup,
+                    "dream encode pass done"
+                ),
+                Ok(_) => {} // 水位之后无新 transcript：安静
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "dream encode pass failed; watermark unchanged; retry next tick"
+                ),
+            }
+        }
+    })
+}

@@ -6,6 +6,7 @@
 
 pub mod api;
 pub mod backup;
+pub mod dream_sched;
 pub mod ui;
 
 use std::path::PathBuf;
@@ -26,6 +27,7 @@ pub struct ServeConfig {
     pub storage: StorageCfg,
     pub backup: BackupCfg,
     pub llm: LlmCfg,
+    pub dream: DreamCfg,
 }
 
 /// LLM 能力配置（M2 起可选；降级铁则：段缺失=能力关闭，不报错）。
@@ -34,6 +36,19 @@ pub struct ServeConfig {
 pub struct LlmCfg {
     pub chat: Option<ChatCfg>,
     pub embedding: Option<EmbedCfg>,
+}
+
+/// dream 离线固化配置（`[dream]`，M2-4 起可选）。本任务接
+/// `schedule_secs`/`default_user`；`audit_sample` 预留给审计抽样（后续任务）。
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct DreamCfg {
+    /// 调度间隔（秒）；钳 ≥1。
+    pub schedule_secs: u64,
+    /// 无归属 transcript 编码出的记忆的默认 scope 用户（`personal:<user>`）。
+    pub default_user: String,
+    /// 审计抽样数（预留）。
+    pub audit_sample: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -83,10 +98,32 @@ impl Default for BackupCfg {
     }
 }
 
+impl Default for DreamCfg {
+    fn default() -> Self {
+        Self {
+            schedule_secs: 3600,
+            default_user: "default".into(),
+            audit_sample: 20,
+        }
+    }
+}
+
 /// 组装态：core 门面 + MCP 工具服务器（DirectBackend 直连）。
 pub struct AppState {
     pub lt: Arc<Lingtai>,
     pub mcp: MemServer,
+}
+
+impl Clone for AppState {
+    fn clone(&self) -> Self {
+        Self {
+            lt: Arc::clone(&self.lt),
+            mcp: MemServer {
+                backend: Arc::clone(&self.mcp.backend),
+                default_scope: self.mcp.default_scope.clone(),
+            },
+        }
+    }
 }
 
 /// 组装完整 router：REST + UI + `/mcp`（streamable http）。
@@ -130,7 +167,8 @@ pub fn log_llm_capabilities(cfg: &ServeConfig) {
 }
 
 /// 启动服务：打开数据目录 → 组装 router → `axum::serve`；
-/// 后台 `tokio::spawn` 备份循环。优雅退出省略（M1）。
+/// 后台 `tokio::spawn` 备份循环与 dream 调度器（未配置 llm.chat 时
+/// dream 单次 warn 后跳过）。优雅退出省略（M1）。
 pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     if cfg.backup.strategy != "snapshot" {
         tracing::warn!(
@@ -157,6 +195,7 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
         },
     };
     let lt_for_backup = Arc::clone(&state.lt);
+    dream_sched::spawn_dream_scheduler(state.clone(), &cfg);
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(&cfg.server.bind)

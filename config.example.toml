@@ -20,3 +20,10 @@ keep = 24
 # base_url = "http://127.0.0.1:11434/v1"
 # model = "bge-m3"
 # api_key = "sk-..."
+
+# dream 离线固化（M2，整段可选）：周期把 transcripts 编码为 episodic 记忆；
+# 未配置 [llm.chat] 时 dream 自动跳过（启动单次 warn，不刷屏）
+# [dream]
+# schedule_secs = 3600      # 编码级调度间隔（秒）
+# default_user = "default"  # 编码产出的默认 scope 用户（personal:<user>）
+# audit_sample = 20         # 审计抽样数（预留）

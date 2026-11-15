@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/lingtai-core", "crates/lingtai-mcp", "crates/lingtai-serve", "crates/lingtai-cli"]
+members = ["crates/lingtai-core", "crates/lingtai-mcp", "crates/lingtai-serve", "crates/lingtai-cli", "crates/lingtai-dream"]
 
 [workspace.package]
 edition = "2024"
@@ -31,5 +31,6 @@ csv = "1.4"
 async-trait = "0.1"
 rmcp = { version = "0.6", features = ["server", "client", "transport-child-process", "transport-io", "transport-streamable-http-server"] }
 lingtai-core = { path = "crates/lingtai-core" }
+lingtai-dream = { path = "crates/lingtai-dream" }
 lingtai-mcp = { path = "crates/lingtai-mcp" }
 lingtai-serve = { path = "crates/lingtai-serve" }

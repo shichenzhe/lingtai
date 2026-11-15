@@ -1,0 +1,138 @@
+//! dream 调度器与 `[dream]` 配置测试（M2-4）：schedule_secs=1 + 假 chat
+//! → tick 后 dream_state 水位落库；无 llm.chat → 单次跳过、不写水位。
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lingtai_core::Lingtai;
+use lingtai_core::llm::ChatCfg;
+use lingtai_core::model::NewTranscript;
+use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_serve::AppState;
+use lingtai_serve::ServeConfig;
+use lingtai_serve::dream_sched::spawn_dream_scheduler;
+use serde_json::json;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn test_state(dir: &std::path::Path) -> AppState {
+    let lt = Arc::new(Lingtai::open(dir).unwrap());
+    let backend = Arc::new(DirectBackend {
+        lt: lt.clone(),
+        default_scope: "personal:default".into(),
+    });
+    AppState {
+        lt,
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:default".into(),
+        },
+    }
+}
+
+fn upsert_transcript(lt: &Lingtai) -> String {
+    lt.store
+        .upsert_transcript(&NewTranscript {
+            machine: "mac-1".into(),
+            project: "lingtai".into(),
+            session_id: "s-1".into(),
+            agent: "claude-code".into(),
+            content: "会话流水演示".into(),
+        })
+        .unwrap()
+        .id
+}
+
+#[test]
+fn dream_config_defaults_and_parse() {
+    // 无 [dream] 段 → 默认 3600 / "default" / 20
+    let cfg: ServeConfig = toml::from_str("").unwrap();
+    assert_eq!(cfg.dream.schedule_secs, 3600);
+    assert_eq!(cfg.dream.default_user, "default");
+    assert_eq!(cfg.dream.audit_sample, 20);
+
+    // 部分键：缺省项取默认
+    let cfg: ServeConfig =
+        toml::from_str("[dream]\nschedule_secs = 5\ndefault_user = \"hjx\"\n").unwrap();
+    assert_eq!(cfg.dream.schedule_secs, 5);
+    assert_eq!(cfg.dream.default_user, "hjx");
+    assert_eq!(cfg.dream.audit_sample, 20);
+}
+
+#[tokio::test]
+async fn dream_scheduler_tick_writes_watermark() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let t_id = upsert_transcript(&state.lt);
+
+    // 假 chat：LLM 说“没有值得记的” → 本轮 0 条记忆但水位应推进
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant", "content": "[]"}}]
+        })))
+        .mount(&server)
+        .await;
+
+    let mut cfg = ServeConfig::default();
+    cfg.dream.schedule_secs = 1;
+    cfg.llm.chat = Some(ChatCfg {
+        base_url: server.uri(),
+        model: "test-chat-model".into(),
+        api_key: None,
+    });
+
+    let task = spawn_dream_scheduler(state.clone(), &cfg);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if state
+            .lt
+            .store
+            .get_dream_state("encode_watermark")
+            .unwrap()
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "10s 内 dream_state 应被写入（tick=1s）"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        state
+            .lt
+            .store
+            .get_dream_state("encode_watermark")
+            .unwrap()
+            .as_deref(),
+        Some(t_id.as_str()),
+        "水位应推进到唯一 transcript 的 id"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn dream_scheduler_without_chat_skips_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let _ = upsert_transcript(&state.lt); // 有待编码内容，但无 chat → 必须安静跳过
+
+    let mut cfg = ServeConfig::default();
+    cfg.dream.schedule_secs = 1; // 无 chat：调度器单次 warn 后不再进入循环（不刷屏）
+    let task = spawn_dream_scheduler(state.clone(), &cfg);
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        state
+            .lt
+            .store
+            .get_dream_state("encode_watermark")
+            .unwrap()
+            .is_none(),
+        "无 llm.chat 时不得写 dream_state"
+    );
+    task.abort();
+}

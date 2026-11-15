@@ -1,4 +1,5 @@
-//! SQLite 底账 DAO：memories / memory_versions / transcripts / events 四张表。
+//! SQLite 底账 DAO：memories / memory_versions / transcripts / events 四张表
+//! + dream_state 水位键值表（v3，M2-4 dream 离线固化用）。
 //!
 //! 约定：`open` 即迁移（WAL + foreign_keys + `PRAGMA user_version` 逐版本推进，
 //! 当前 = [`SCHEMA_VERSION`]）；ID 为小写 ULID；时间戳为 RFC3339 UTC 字符串
@@ -60,7 +61,7 @@ const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tag
                            created_at, modified_at, last_accessed_at";
 
 /// 当前 schema 版本（`PRAGMA user_version`）。
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// v2 迁移（清偿 M1 裁定债 FR-2）：transcripts 按 (machine, session_id) 去重
 /// （重复组保留 id 最大 = 最新一行）并建唯一索引，之后由
@@ -76,6 +77,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_transcripts_machine_session
 COMMIT;
 ";
 
+/// v3 迁移（M2-4）：dream 离线固化的键值水位表。`IF NOT EXISTS` 幂等。
+const MIGRATE_V3: &str = "
+CREATE TABLE IF NOT EXISTS dream_state (
+  key   TEXT PRIMARY KEY,
+  value TEXT
+);
+";
+
 /// SQLite 底账。单连接 + Mutex 串行化访问。
 pub struct Store {
     conn: std::sync::Mutex<rusqlite::Connection>,
@@ -83,8 +92,8 @@ pub struct Store {
 
 impl Store {
     /// 打开（或创建）底账库：启用 WAL 与外键，建表（IF NOT EXISTS）后按
-    /// `user_version` 逐版本迁移（v2：transcripts 会话级去重 + 唯一索引），
-    /// 最后把版本推进到 [`SCHEMA_VERSION`]。
+    /// `user_version` 逐版本迁移（v2：transcripts 会话级去重 + 唯一索引；
+    /// v3：dream_state 键值水位表），最后把版本推进到 [`SCHEMA_VERSION`]。
     pub fn open(path: &Path) -> anyhow::Result<Store> {
         let conn = Connection::open(path)
             .with_context(|| format!("open sqlite store at {}", path.display()))?;
@@ -99,6 +108,10 @@ impl Store {
         if version < 2 {
             conn.execute_batch(MIGRATE_V2)
                 .context("migrate to v2 (transcripts session dedup + unique index)")?;
+        }
+        if version < 3 {
+            conn.execute_batch(MIGRATE_V3)
+                .context("migrate to v3 (dream_state kv)")?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
             .context("set user_version")?;
@@ -315,6 +328,63 @@ impl Store {
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    /// 水位之后未处理的转录，按 id（ULID 字典序 = 时间序）升序、至多 `limit` 条。
+    /// `after_id` 为 None 时从头扫。M2-4 编码级（dream）的扫描入口。
+    pub fn unprocessed_transcripts(
+        &self,
+        after_id: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, machine, project, session_id, agent, content, at
+             FROM transcripts
+             WHERE (?1 IS NULL OR id > ?1)
+             ORDER BY id ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![after_id, limit], row_to_transcript)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 读取 dream 水位/状态键（v3 `dream_state` 表）。
+    pub fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT value FROM dream_state WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// 写 dream 水位/状态键（UPSERT：同 key 覆盖）。
+    pub fn set_dream_state(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO dream_state (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// sources 数组中存在以 `prefix` 开头元素的记忆 id 列表（按 id 升序）。
+    /// M2-4 幂等判重（裁定 R-M2-3）：以完整 source
+    /// `lt:t:<machine>:<date>:<transcript id>` 作 prefix 查是否已编码过。
+    /// 用 `json_each` 展开数组 + `substr` 前缀比较（无 LIKE 通配语义，
+    /// `_`/`%` 等机器名特殊字符不受影响）。
+    pub fn memories_by_source(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT m.id FROM memories m, json_each(m.sources) je
+             WHERE substr(je.value, 1, length(?1)) = ?1
+             ORDER BY m.id ASC",
+        )?;
+        let rows = stmt.query_map(params![prefix], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// 追加事件（payload 序列化为 JSON 字符串），返回生成的 ULID id。
@@ -634,7 +704,113 @@ mod tests {
             let c = s2.conn.lock().unwrap();
             c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
         };
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
+    }
+
+    // ---- M2-4：dream_state kv（迁移 v3）+ 水位扫描 + sources 前缀判重 ----
+
+    #[test]
+    fn dream_state_roundtrip_and_migration_v3() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let s = Store::open(f.path()).unwrap();
+        assert_eq!(s.get_dream_state("encode_watermark").unwrap(), None);
+        s.set_dream_state("encode_watermark", "01jdz0aaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        // 覆盖写（UPSERT 语义）
+        s.set_dream_state("encode_watermark", "01jdz0bbbbbbbbbbbbbbbbbbbbbb").unwrap();
+        assert_eq!(
+            s.get_dream_state("encode_watermark").unwrap().as_deref(),
+            Some("01jdz0bbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert_eq!(s.get_dream_state("other_key").unwrap(), None);
+
+        // 模拟 v2 旧库：删表 + 版本回拨 → 重开迁移建回 dream_state 并推进到 v3
+        drop(s);
+        {
+            let c = Connection::open(f.path()).unwrap();
+            c.execute_batch("DROP TABLE dream_state;").unwrap();
+            c.pragma_update(None, "user_version", 2).unwrap();
+        }
+        let s2 = Store::open(f.path()).unwrap();
+        assert_eq!(s2.get_dream_state("encode_watermark").unwrap(), None);
+        s2.set_dream_state("k", "v").unwrap();
+        assert_eq!(s2.get_dream_state("k").unwrap().as_deref(), Some("v"));
+        let version: i64 = {
+            let c = s2.conn.lock().unwrap();
+            c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(version, 3, "v2 库重开应迁移到 v3");
+    }
+
+    #[test]
+    fn unprocessed_transcripts_scans_by_ulid_order() {
+        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        // ULID 同毫秒内不保证字典序，插入间隔 2ms 确保时间戳递增
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            ids.push(
+                s.upsert_transcript(&nt(&format!("s{i}"), "内容"))
+                    .unwrap()
+                    .id,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let sids: Vec<&str> = ids.iter().map(String::as_str).collect();
+
+        // 无水位：全量，按 id 升序
+        let all = s.unprocessed_transcripts(None, 10).unwrap();
+        assert_eq!(
+            all.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            sids,
+            "ULID 字典序 = 时间序"
+        );
+
+        // 水位 = 第一条 → 剩余两条
+        let rest = s.unprocessed_transcripts(Some(sids[0]), 10).unwrap();
+        assert_eq!(
+            rest.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            &sids[1..]
+        );
+
+        // limit 生效
+        let one = s.unprocessed_transcripts(Some(sids[0]), 1).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].id, sids[1]);
+
+        // 水位 = 最后一条 → 空
+        assert!(s.unprocessed_transcripts(Some(sids[2]), 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn memories_by_source_matches_prefix_elements() {
+        let s = Store::open(tempfile::NamedTempFile::new().unwrap().path()).unwrap();
+        let mut m1 = nm("带来源的会话记忆");
+        m1.sources = vec![
+            "lt:t:mac-1:2026-11-15:01jdz0aaaaaaaaaaaaaaaaaaaaaa".into(),
+            "other:source".into(),
+        ];
+        let m1 = s.add_memory(&m1).unwrap();
+        let mut m2 = nm("无关来源记忆");
+        m2.sources = vec!["lt:file:notes/x.md".into()];
+        s.add_memory(&m2).unwrap();
+        let m3 = s.add_memory(&nm("无来源记忆")).unwrap();
+
+        // 完整 source 精确命中（R-M2-3 幂等判重路径）
+        assert_eq!(
+            s.memories_by_source(
+                "lt:t:mac-1:2026-11-15:01jdz0aaaaaaaaaaaaaaaaaaaaaa"
+            )
+            .unwrap(),
+            vec![m1.id.clone()]
+        );
+        // 前缀命中（数组内元素以 prefix 开头）
+        assert_eq!(
+            s.memories_by_source("lt:t:mac-1:2026-11-15").unwrap(),
+            vec![m1.id.clone()]
+        );
+        // 前缀不命中：只匹配元素开头，不匹配元素中段/其它行
+        assert!(s.memories_by_source("01jdz0aaaaaaaaaaaaaaaaaaaaaa").unwrap().is_empty());
+        assert!(s.memories_by_source("lt:t:mac-1:2026-11-16").unwrap().is_empty());
+        assert!(s.memories_by_source(&format!("lt:t:mac-1:2026-11-15:{}", m3.id)).unwrap().is_empty());
     }
 
     #[test]
@@ -685,7 +861,7 @@ mod tests {
         let user_version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         let journal: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
         let foreign_keys: i64 = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
-        assert_eq!(user_version, 2);
+        assert_eq!(user_version, 3);
         assert_eq!(journal, "wal");
         assert_eq!(foreign_keys, 1);
     }

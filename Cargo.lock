@@ -1435,6 +1435,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lingtai-dream"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "lingtai-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "wiremock",
+]
+
+[[package]]
 name = "lingtai-mcp"
 version = "0.1.0"
 dependencies = [
@@ -1460,6 +1475,7 @@ dependencies = [
  "anyhow",
  "axum",
  "lingtai-core",
+ "lingtai-dream",
  "lingtai-mcp",
  "rmcp",
  "rusqlite",
@@ -1471,6 +1487,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "wiremock",
 ]
 
 [[package]]

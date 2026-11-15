@@ -78,6 +78,19 @@ impl ChatClient {
         })
     }
 
+    /// 本客户端禁用一切代理（测试钩子；生产默认不受影响）。模拟"连接被拒"
+    /// 的整轮不可达测试需要直连：带系统代理的环境（如 clash）会把目标
+    /// 端口不可达改写成 HTTP 502，混淆失败分类。不与 [`Self::with_timeout_secs`]
+    /// 组合使用（将重置回默认超时）。
+    pub fn with_no_proxy(self) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+            .no_proxy()
+            .build()
+            .context("build reqwest client (no_proxy)")?;
+        Ok(Self { http, cfg: self.cfg })
+    }
+
     /// POST `{base_url}/chat/completions`：
     /// body `{model, messages:[{role:"system"},{role:"user"}], max_tokens,
     /// temperature:0.2}`，取 `choices[0].message.content`。
