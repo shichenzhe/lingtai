@@ -232,6 +232,10 @@ async fn ui_pages_render_and_escape() {
     assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert!(page.contains("&lt;img src=x onerror=alert(2)&gt;"));
     assert!(!page.contains("<script>"));
+    assert!(
+        !page.contains("<img src=x"),
+        "h1 里的未转义 title 标签不得出现"
+    );
     assert!(page.contains("<pre")); // body 以 <pre> 呈现
 
     // 详情 404

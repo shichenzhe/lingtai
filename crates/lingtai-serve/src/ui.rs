@@ -179,8 +179,9 @@ async fn detail(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Resp
     table.push_str("</table>\n");
 
     let body = format!(
-        "<h1>{title}</h1>\n{table}<h2>正文</h2>\n<pre class=\"body\">{}</pre>\n\
+        "<h1>{}</h1>\n{table}<h2>正文</h2>\n<pre class=\"body\">{}</pre>\n\
 <p><a href=\"/\">← 返回搜索</a></p>\n",
+        html_escape(&title),
         html_escape(&m.body)
     );
     Html(page(&format!("{title} · 灵台"), &body)).into_response()
