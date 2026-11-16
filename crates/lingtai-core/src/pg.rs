@@ -257,6 +257,37 @@ async fn migrate(pool: &PgPool, dims: usize) -> anyhow::Result<()> {
             .await
             .with_context(|| format!("commit migration v{version}"))?;
     }
+    // M4-A1 向量表自愈（M3 终审 Minor-1）：`schema_migrations` 已记 v4/v5 但
+    // `memory_vectors` 缺失（README「换模型重建向量表」路径 DROP 表后重启）
+    // → info 日志 + 按当前 dims 补建空表与 HNSW 索引（原样重放 v4/v5 的
+    // 幂等 DDL），随后的 `lingtai embed` 回填直接走通。只补表缺失：vector
+    // 扩展缺失仍在上文 connect 预检处明确报错（R-M3-3 口径不变）。
+    if current >= 4 {
+        let present: Option<String> = sqlx::query("SELECT to_regclass('memory_vectors')::text")
+            .fetch_one(pool)
+            .await
+            .context("check memory_vectors presence")?
+            .try_get(0)
+            .context("check memory_vectors presence")?;
+        if present.is_none() {
+            tracing::info!(
+                dims,
+                "memory_vectors 表缺失（schema_migrations 已记 v4+）：\
+                 自愈补建空向量表，lingtai embed 可全量回填（M4-A1）"
+            );
+            for (_, stmts) in migration_steps(dims)
+                .into_iter()
+                .filter(|(v, _)| (4..=5).contains(v))
+            {
+                for stmt in &stmts {
+                    sqlx::query(stmt)
+                        .execute(pool)
+                        .await
+                        .context("self-heal recreate memory_vectors")?;
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2087,6 +2118,70 @@ mod dual_tests {
             def.contains("vector_cosine_ops"),
             "HNSW 索引应为余弦算子类：{def}"
         );
+    }
+
+    /// M4-A1（M3 终审 Minor-1）向量表自愈：`schema_migrations` 已记 v4/v5
+    /// 但 `memory_vectors` 被 DROP（README「换模型重建向量表」路径）→
+    /// 重连须 info 日志 + 按当前 dims 补建空表与 HNSW 索引——`lingtai embed`
+    /// 的回填写入随后直接走通（旧代码把 relation does not exist 留给 embed）。
+    #[tokio::test]
+    async fn pg_self_heals_dropped_memory_vectors() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，向量表自愈用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let s = PgStore::connect(&dsn, 2).await.unwrap();
+        s.truncate_for_test().await.expect("truncate PG 测试表");
+        let recorded: i64 = sqlx::query("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
+            .fetch_one(&s.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert_eq!(
+            recorded, SCHEMA_VERSION,
+            "前置：版本账已记 v{SCHEMA_VERSION}"
+        );
+        // 换模型重建路径第一步：DROP 向量表（HNSW 索引随表消亡，版本账不动）
+        sqlx::query("DROP TABLE memory_vectors")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        drop(s);
+
+        // 重连：表缺失但已记账 → 自愈补建空表（而非把缺失留给首次向量读写）
+        let s2 = PgStore::connect(&dsn, 2).await.unwrap();
+        let m = s2.add_memory(&nm("自愈后回填的记忆")).await.unwrap();
+        s2.upsert_vector(&m.id, 2, &[0.7, 0.7]).await.unwrap();
+        assert_eq!(s2.get_all_vectors().await.unwrap().len(), 1);
+        assert!(
+            s2.memories_without_vector(10).await.unwrap().is_empty(),
+            "回填后缺向量扫描清零"
+        );
+        // HNSW 索引同批补建（v5 原句幂等重放）
+        let n: i64 = sqlx::query(
+            "SELECT count(*) FROM pg_indexes i
+             JOIN pg_class c ON c.relname = i.indexname
+             JOIN pg_am a ON a.oid = c.relam
+             WHERE i.tablename = 'memory_vectors' AND a.amname = 'hnsw'",
+        )
+        .fetch_one(&s2.pool)
+        .await
+        .unwrap()
+        .try_get(0)
+        .unwrap();
+        assert!(n >= 1, "自愈应连带补建 HNSW 索引");
+        // 自愈不动版本账（schema_migrations 保持已记状态，无新增行）
+        let versions: Vec<i64> =
+            sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
+                .fetch_all(&s2.pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.try_get::<i64, _>(0).unwrap())
+                .collect();
+        assert_eq!(versions, vec![1, 2, 3, 4, 5], "自愈不得改写版本账");
     }
 
     /// R-M3-3：无 vector 扩展的库 connect → 明确报错（不静默降级）。

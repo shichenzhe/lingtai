@@ -36,8 +36,12 @@ cleanup() { # 杀尽子进程并回收，再清 PG 独立库与临时目录（�
   kill ${SRV_A:-} ${SRV_B:-} 2>/dev/null || true
   wait ${SRV_A:-} ${SRV_B:-} 2>/dev/null || true
   if [ -n "$PG_DB" ]; then
-    psql "$PG_DSN" -c "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null 2>&1 \
-      || echo "（警告：清理 PG 库 $PG_DB 失败，请手工 DROP）" >&2
+    # M4-A3（M3 终审 Info-4）：trap 清库 best-effort、失败不 FAIL（主收尾
+    # 路径已 ON_ERROR_STOP 硬失败兜底），但须带出一行 stderr 提示（含 psql
+    # 失败原因，不再静默留残库无信号）
+    psql "$PG_DSN" -c "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" \
+      >/dev/null 2>"$WORK/psql-drop.log" \
+      || echo "（警告：清理 PG 库 $PG_DB 失败（$(tail -1 "$WORK/psql-drop.log" 2>/dev/null)），请手工 DROP）" >&2
   fi
   rm -rf "$WORK"
 }
@@ -223,6 +227,7 @@ start_serve "$WORK/serve-sqlite.toml.in" serve-sqlite "storage=sqlite vectors=sq
 SRV_A=$LAST_SRV
 URL_A=$LAST_URL
 run_core_chain "$URL_A" "A sqlite 后端"
+sleep 2 # 备份循环启动即产首份快照；显式等待首拍落盘（与段 B 对称，M3 终审 Minor-2）
 SNAP_A=$(find "$WORK/data-sqlite/backups" -name 'lingtai-*.db' 2>/dev/null | head -1 || true)
 [ -n "$SNAP_A" ] \
   || { echo "FAIL(A sqlite 后端): backups/ 无 lingtai-*.db 快照"; exit 1; }

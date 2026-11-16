@@ -318,6 +318,18 @@ impl SqliteStore {
         }
         if version < 5 {
             migrate_v5(&conn, dims).context("migrate to v5 (sqlite-vec vec0 mem_vec)")?;
+        } else if !table_exists(&conn, "mem_vec")? {
+            // M4-A1 向量表自愈（M3 终审 Minor-1）：`user_version=5` 已记账但
+            // mem_vec 缺失（README「换模型重建向量表」路径 DROP 表后重启）
+            // → info 日志 + 按当前 open dims 补建**空表**（复用 migrate_v5 的
+            // 幂等建表），随后的 `lingtai embed` 回填直接走通。只补表缺失：
+            // sqlite-vec 扩展缺失仍在上文注册/探针处明确报错（R-M3-3 不变）。
+            tracing::info!(
+                dims,
+                "mem_vec 表缺失（user_version=5 已记账）：自愈补建空向量表，\
+                 lingtai embed 可全量回填（M4-A1）"
+            );
+            migrate_v5(&conn, dims).context("self-heal recreate mem_vec (vec0)")?;
         }
         let dims = resolve_vec_dims(&conn, dims)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -2061,6 +2073,63 @@ mod tests {
             s5.upsert_vector(&m5.id, 1024, &big).is_err(),
             "与表内维度不符的写入必须报错"
         );
+    }
+
+    /// M4-A1（M3 终审 Minor-1）向量表自愈：README「换模型重建向量表」路径
+    /// 是 `user_version=5` 已记账但 `mem_vec` 被 DROP → 重开须 info 日志 +
+    /// 按当前 open dims 补建**空表**（而非把 no such table 留给 embed 的
+    /// 回填写入）；原记忆回到缺向量扫描，`lingtai embed` 直接可回填。
+    #[test]
+    fn open_self_heals_dropped_mem_vec() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lingtai.db");
+        let m_id = {
+            let s = SqliteStore::open_with_dims(&db, 2).unwrap();
+            let m = s.add_memory(&nm("自愈前已有记忆")).unwrap();
+            s.upsert_vector(&m.id, 2, &[0.6, 0.8]).unwrap();
+            drop(s);
+            m.id
+        };
+        // 换模型重建路径第一步：DROP 向量表（版本账不动——「表缺失但
+        // 版本已记账」即自愈判定条件）
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch("DROP TABLE mem_vec").unwrap();
+            let v: i64 = c
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, 5, "前置：user_version 已记账 v5");
+        }
+        // 换模型 = 换 dims 重开：自愈应按新 dims（3）补建空表，向量 DAO
+        // 随即可用（旧代码在此之后的首次向量读写报 no such table）
+        let s2 = SqliteStore::open_with_dims(&db, 3).unwrap();
+        assert_eq!(
+            s2.get_all_vectors().unwrap().len(),
+            0,
+            "补建的是空表（向量是可重建缓存，由 embed 回填）"
+        );
+        assert_eq!(
+            s2.memories_without_vector(10).unwrap(),
+            vec![m_id.clone()],
+            "原记忆应回到缺向量扫描（embed 回填入口）"
+        );
+        // embed 回填写入路径直接走通，且表按新 dims 建
+        s2.upsert_vector(&m_id, 3, &[0.1, 0.2, 0.3]).unwrap();
+        assert_eq!(s2.get_all_vectors().unwrap().len(), 1);
+        {
+            let c = s2.inner.conn.lock().unwrap();
+            let ddl: String = c
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE name='mem_vec'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                ddl.contains("float[3]"),
+                "自愈表应按 open dims（3）建：{ddl}"
+            );
+        }
     }
 
     // ---- M3-1：trait 对象收口烟囱（收口成立的证据，非新行为断言） ----

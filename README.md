@@ -211,7 +211,7 @@ lingtai embed                # 全库缺向量行分批（32/批）嵌入
 lingtai embed --batch 8
 ```
 
-向量与索引同为**可重建缓存**：向量行存在 SQLite `mem_vec` 表（库迁移 v5 起为 sqlite-vec `vec0` 虚拟表，维度在开库时固定、默认 1024 = bge-m3 口径），删表后 `lingtai embed` 即可全量重建。
+向量与索引同为**可重建缓存**：向量行存在 SQLite `mem_vec` 表（库迁移 v5 起为 sqlite-vec `vec0` 虚拟表，维度在开库时固定、默认 1024 = bge-m3 口径），删表后重开库即自愈补建空表（M4-A1：表缺失但版本已记账 → info 日志 + 按当前 dims 补建），`lingtai embed` 即可全量重建。
 
 **向量引擎（M3-3）**：混合检索的向量路由 `StoreBackend::knn` 下推——SQLite 侧 sqlite-vec（`vec0` 虚拟表余弦 KNN），PG 侧 pgvector（`<=>` 余弦距离 + HNSW 索引）；两后端良定义向量上的序与分值一致。`get_all_vectors` 保留（backfill 判重与工具路径）。Web UI 搜索页（`/`）暂保留同步 BM25（后续切 hybrid）。
 
@@ -286,7 +286,7 @@ bash scripts/accept-m3.sh
 - [ ] 真 PG 服务器部署（**待部署环境验证**）：安装 PostgreSQL 15+ → 建库与专用角色（角色需 CREATEDB 或由 DBA 预建库）→ 拷贝 `config.server.example.toml` 改 dsn → `lingtai serve --config` 启动 → 确认启动日志出现 `storage=postgres vectors=pgvector`（需 `-l info`）。
 - [ ] pgvector 扩展安装（R-M3-3 前提）：Debian/Ubuntu `apt install postgresql-16-pgvector`，或直接用 `pgvector/pgvector:pg16` 镜像；连接角色有 `CREATE EXTENSION` 权限或 DBA 预建 `CREATE EXTENSION vector`——服务端缺失时 serve 启动明确报错，不降级。
 - [ ] pg_dump 前提（快照逃生舱）：部署机 PATH 有 pg_dump 且版本不低于服务端大版本（`apt install postgresql-client`；macOS `brew install libpq` 后把 `/opt/homebrew/opt/libpq/bin` 加入 PATH，或设 `PG_DUMP_BIN` 指路）。缺失仅快照不可用：启动单次 warn + 备份循环逐轮跳过，读写检索不受影响。
-- [ ] HNSW/dims 换模型重建向量表：换不同维度的嵌入模型时——先停 serve → PG 侧 `DROP TABLE memory_vectors`（HNSW 索引随表消亡）、sqlite 侧删 `mem_vec` → `[llm.embedding] dims` 改为新模型输出维度 → 重启 serve（按新 dims 建表）→ `lingtai embed` 全量回填（幂等）。维度在开库时固定，查询向量不符明确报错（R-M3-6）。
+- [ ] HNSW/dims 换模型重建向量表：换不同维度的嵌入模型时——先停 serve → PG 侧 `DROP TABLE memory_vectors`（HNSW 索引随表消亡）、sqlite 侧删 `mem_vec` → `[llm.embedding] dims` 改为新模型输出维度 → 重启 serve（M4-A1 自愈：检测到表缺失但版本已记账 → info 日志 + 按新 dims 补建空表与 HNSW 索引）→ `lingtai embed` 全量回填（幂等）。维度在开库时固定，查询向量不符明确报错（R-M3-6）。
 - [ ] `lingtai embed` 回填实测：重建向量表后执行 `lingtai embed`，确认缺向量行补齐、混合检索恢复向量路召回。
 
 脚本 A 段全绿 +（env 设时）B/C 段全绿 = **代码就绪**；真 PG 服务器部署清单项在完成前保持 **OPEN**。
@@ -344,4 +344,4 @@ max_pool = 8
 - `backend = "postgres"` 而 dsn 缺失/连不上（或 backend 拼错）→ 启动**明确报错退出**，绝不静默回退 sqlite（连错库比报错更糟，R-M3-1）。
 - 启动能力日志一行：`storage=postgres vectors=pgvector`（sqlite 侧为 `storage=sqlite vectors=sqlite-vec`）——后端在用哪个引擎看这行日志；注意日志缺省 `warn` 级，该行需 `lingtai serve -l info`（或 `--log-level info`）启动才可见。`lingtai doctor` 不探测后端（连通性检查保持 M2 形态不动，避免扩 wire 面）。
 - 快照产物按后端命名：sqlite `backups/lingtai-*.db`（`VACUUM INTO`）、postgres `backups/lingtai-*.dump`（`pg_dump -Fc`）；备份轮转对两种后缀统一计数（sqlite→pg 迁移期同目录共存也不漏删）。
-- `[llm.embedding] dims`（可选，缺省 1024 = bge-m3 口径）传给两后端建/校验向量表（R-M3-6）：维度在开库时固定，查询向量与库内不符明确报错；**须与嵌入模型实际输出一致**，否则嵌入写入被拒。切维度需重建向量缓存（sqlite 删 `mem_vec` 重建 / PG 重建库后 `lingtai embed` 回填）。
+- `[llm.embedding] dims`（可选，缺省 1024 = bge-m3 口径）传给两后端建/校验向量表（R-M3-6）：维度在开库时固定，查询向量与库内不符明确报错；**须与嵌入模型实际输出一致**，否则嵌入写入被拒。切维度需重建向量缓存（M4-A1 自愈：sqlite 删 `mem_vec` / PG `DROP TABLE memory_vectors` 后重启即按新 dims 补建空表，`lingtai embed` 回填）。

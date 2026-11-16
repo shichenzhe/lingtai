@@ -383,7 +383,12 @@ async fn backup_loop_keeps_most_recent() {
     let backups = dir.path().join("backups");
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut seen: std::collections::HashSet<String> = Default::default();
-    while seen.len() < 3 && Instant::now() < deadline {
+    // M4-A2（M3 终审 Info-2，flaky 修）：确定性收敛条件 = 已观察到 ≥3 个
+    // 快照名 **且** 盘上文件数已回落到 ≤keep（第 3 份快照的 prune 已完成）。
+    // 旧写法见名即 abort，会撞进「第 3 快照已落盘、prune 未跑」的窗口，
+    // 把 3 份超 keep 文件留给终态断言。改在 prune 完成后的稳定段（下一份
+    // 快照最早也要 1s 后才写）abort，终态断言不再依赖竞态时序。
+    loop {
         if let Ok(rd) = std::fs::read_dir(&backups) {
             for e in rd.flatten() {
                 if let Some(n) = e.file_name().to_str() {
@@ -393,6 +398,25 @@ async fn backup_loop_keeps_most_recent() {
                 }
             }
         }
+        let on_disk = std::fs::read_dir(&backups)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| {
+                        e.file_name()
+                            .to_str()
+                            .is_some_and(|n| n.starts_with("lingtai-") && n.ends_with(".db"))
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        if seen.len() >= 3 && on_disk <= 2 {
+            break; // prune 已完成：此刻起 1s 内不会有新快照落盘
+        }
+        assert!(
+            Instant::now() < deadline,
+            "30s 内应观察到 ≥3 个快照且 prune 收敛到 ≤keep，\
+             实际 seen={seen:?} on_disk={on_disk}"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     task.abort();
