@@ -14,6 +14,10 @@
 //! 快照（R-M3-5）：`snapshot_to` = `pg_dump -Fc` 子进程（二进制读
 //! `PG_DUMP_BIN` env，缺省 `pg_dump`；缺失时返回 Err——降级铁则口径，
 //! serve 侧表现为启动 warn"快照不可用"、备份循环跳过）。
+//!
+//! 凭据卫生（评审修复轮 1）：DSN 密码不进 argv（ps 全员可见）也不进
+//! 错误链/日志——子进程密码经 `PGPASSWORD` env 传递，错误消息经
+//! [`redact_dsn`] 脱敏（保留 host/port/dbname 定位信息）。
 
 use std::path::Path;
 
@@ -145,7 +149,9 @@ impl PgStore {
             .max_connections(4)
             .connect(dsn)
             .await
-            .with_context(|| format!("connect postgres store at {dsn}"))?;
+            // Important-2（评审）：错误链只含脱敏 DSN——密码不随 anyhow 链
+            // 进日志/告警（redact 保留 scheme/user/host/port/dbname 定位信息）
+            .with_context(|| format!("connect postgres store at {}", redact_dsn(dsn)))?;
         // R-M3-3 extension 预检：预建则空转；服务端缺 pgvector → 明确报错。
         sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
             .execute(&pool)
@@ -211,11 +217,17 @@ async fn migrate(pool: &PgPool, dims: usize) -> anyhow::Result<()> {
                 .await
                 .with_context(|| format!("apply migration v{version}"))?;
         }
-        sqlx::query("INSERT INTO schema_migrations (version) VALUES ($1)")
-            .bind(version)
-            .execute(&mut *tx)
-            .await
-            .with_context(|| format!("record migration v{version}"))?;
+        // Minor-1（评审）：并发首次 connect 同跑迁移时，记账行已被对方提交
+        // → 裸 INSERT 撞 PK 假失败；ON CONFLICT 空转（DDL 均幂等），双方都
+        // 平静收敛到同一版本
+        sqlx::query(
+            "INSERT INTO schema_migrations (version) VALUES ($1) \
+             ON CONFLICT (version) DO NOTHING",
+        )
+        .bind(version)
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("record migration v{version}"))?;
         tx.commit()
             .await
             .with_context(|| format!("commit migration v{version}"))?;
@@ -732,6 +744,10 @@ impl StoreBackend for PgStore {
     /// 先删除，父目录缺失时先创建。二进制读 `PG_DUMP_BIN` env（缺省
     /// `pg_dump`）——缺失/失败返回 Err（错误带 stderr），降级铁则由调用方
     /// 收口（serve 启动 warn"快照不可用"、备份循环跳过）。
+    ///
+    /// Important-1（评审）：argv 不含密码——DSN 剥密码后作连接参数，密码
+    /// 经 `PGPASSWORD` env 递给子进程（argv 对 ps 全员可见，env 只对本机
+    /// 同 uid 进程可见）。
     async fn snapshot_to(&self, dst: &Path) -> anyhow::Result<()> {
         if dst.exists() {
             std::fs::remove_file(dst)
@@ -744,16 +760,17 @@ impl StoreBackend for PgStore {
             }
         }
         let bin = std::env::var("PG_DUMP_BIN").unwrap_or_else(|_| "pg_dump".to_string());
-        let out = tokio::process::Command::new(&bin)
-            .arg("--format=custom")
+        let mut cmd = tokio::process::Command::new(&bin);
+        cmd.arg("--format=custom")
             .arg("--file")
             .arg(dst)
-            .arg(&self.dsn)
-            .output()
-            .await
-            .with_context(|| {
-                format!("spawn {bin}（PG 快照不可用；可安装 pg 客户端或设 PG_DUMP_BIN 指路）")
-            })?;
+            .arg(strip_dsn_password(&self.dsn));
+        if let Some(password) = dsn_password(&self.dsn) {
+            cmd.env("PGPASSWORD", password);
+        }
+        let out = cmd.output().await.with_context(|| {
+            format!("spawn {bin}（PG 快照不可用；可安装 pg 客户端或设 PG_DUMP_BIN 指路）")
+        })?;
         if !out.status.success() {
             anyhow::bail!(
                 "pg_dump 失败（退出码 {:?}）：{}",
@@ -895,6 +912,99 @@ fn vec_to_pg_text(vec: &[f32]) -> String {
 fn parse_vec_text(s: &str) -> Option<Vec<f32>> {
     let t = s.trim().strip_prefix('[')?.strip_suffix(']')?;
     t.split(',').map(|p| p.trim().parse::<f32>().ok()).collect()
+}
+
+// ---- DSN 凭据处理（评审修复轮 1：密码不进 argv / 错误链） ----
+
+/// URL 形 DSN → `(scheme://user, 密码原文, @host:port/db?query 尾部)`；
+/// 非 URL 形 / 无 userinfo / userinfo 无密码或空密码（`user:@` 等价于
+/// 无密码，不视为凭据）→ None。
+fn url_credentials(dsn: &str) -> Option<(String, &str, String)> {
+    let scheme_end = dsn.find("://")?;
+    let after = &dsn[scheme_end + 3..];
+    let auth_len = after.find(['/', '?']).unwrap_or(after.len());
+    let authority = &after[..auth_len];
+    let at = authority.rfind('@')?;
+    let (user, password) = authority[..at].split_once(':')?;
+    if password.is_empty() {
+        return None;
+    }
+    Some((
+        format!("{}://{user}", &dsn[..scheme_end]),
+        password,
+        after[at + 1..].to_string(),
+    ))
+}
+
+/// DSN 中的密码（URL 形取 userinfo 并 percent-decode——sqlx 按 url 语义
+/// 解码后连库，PGPASSWORD 也须是解码后的字面密码；keyword 形取首个
+/// `password=` token 的值）。取不到 → None（凭据由 PGPASSWORD/.pgpass 等
+/// 外部承载，不注入子进程 env）。
+fn dsn_password(dsn: &str) -> Option<String> {
+    if let Some((_, password, _)) = url_credentials(dsn) {
+        return Some(percent_decode(password));
+    }
+    let rest = dsn.split("password=").nth(1)?;
+    let value = rest
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches('\'');
+    (!value.is_empty()).then_some(value.to_string())
+}
+
+/// 剥去 DSN 密码（子进程 argv 用）：URL 形 `user:pass@` → `user@`；
+/// keyword 形删除 `password=` token；无密码 / 不含凭据 → 原样返回。
+/// query 尾部（sslmode 等）原样保留。
+fn strip_dsn_password(dsn: &str) -> String {
+    if let Some((head, _, tail)) = url_credentials(dsn) {
+        return format!("{head}@{tail}");
+    }
+    if dsn.find("://").is_some() {
+        return dsn.to_string(); // URL 形但无 userinfo 密码：无物可剥
+    }
+    dsn.split_whitespace()
+        .filter(|token| !token.starts_with("password="))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 错误/日志用 DSN 脱敏：保留 scheme/user/host/port/dbname 定位信息，密码
+/// 置换 `***`（keyword 形自 `password=` 起截断——保证含空格的引号值也不
+/// 留残片）。
+fn redact_dsn(dsn: &str) -> String {
+    if let Some((head, _, tail)) = url_credentials(dsn) {
+        return format!("{head}:***@{tail}");
+    }
+    match dsn.find("password=") {
+        Some(idx) => format!("{}password=***", &dsn[..idx]),
+        None => dsn.to_string(),
+    }
+}
+
+/// URL 百分号解码（%XX；非法序列原样保留）。
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 // ---- M3-2：双后端参数化契约测试（同一断言集，sqlite + pg 都绿是本任务核心交付） ----
@@ -1802,5 +1912,142 @@ mod dual_tests {
             mems.iter().any(|m| m.body == "快照恢复记忆甲"),
             "恢复内容应原样：{mems:?}"
         );
+    }
+
+    // ---- 评审修复轮 1：DSN 凭据不泄漏 ----
+
+    /// Important-1：pg_dump 子进程 argv 不得含密码字面量（ps 全员可见渠道，
+    /// 评审已实证抓取）——密码只经 PGPASSWORD env 传递。PG_DUMP_BIN 指向
+    /// 捕获脚本实采子进程 argv+env 后断言（不真跑 pg_dump）。
+    #[tokio::test]
+    async fn pg_snapshot_dump_argv_hides_password() {
+        let Some((s, _g)) = pg_only().await else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，快照 argv 用例跳过");
+            return;
+        };
+        // 合成带独特密码假值的 DSN（仅用于 snapshot_to 的 argv 拼装；
+        // pool 字段复用已连句柄，DSN 本身不发起连接）
+        let fake = PgStore {
+            pool: s.pool.clone(),
+            dsn: "postgres://lingtai:hunter2-secret@127.0.0.1:15432/lingtai_test".to_string(),
+            dims: 2,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let argv_path = dir.path().join("capture.argv");
+        let env_path = dir.path().join("capture.env");
+        let script = dir.path().join("pg-dump-capture.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nenv > '{}'\nexit 0\n",
+                argv_path.display(),
+                env_path.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // env 改动（unsafe：edition 2024 set_var/remove_var 需 unsafe）先还原
+        // 再断言，panic 也不污染后续用例；PG_GUARD 已保证期间无并行读家
+        let prev = std::env::var("PG_DUMP_BIN").ok();
+        unsafe { std::env::set_var("PG_DUMP_BIN", &script) };
+        let dst = dir.path().join("snap.dump");
+        let result = fake.snapshot_to(&dst).await;
+        match prev {
+            Some(v) => unsafe { std::env::set_var("PG_DUMP_BIN", v) },
+            None => unsafe { std::env::remove_var("PG_DUMP_BIN") },
+        }
+        result.unwrap();
+
+        let argv = std::fs::read_to_string(&argv_path).unwrap();
+        let envs = std::fs::read_to_string(&env_path).unwrap();
+        assert!(
+            !argv.contains("hunter2-secret"),
+            "argv（ps 可见）不得含密码字面量：{argv}"
+        );
+        assert!(
+            !argv.contains("postgres://lingtai:"),
+            "argv 不得回退为完整 DSN：{argv}"
+        );
+        assert!(
+            argv.contains("127.0.0.1") && argv.contains("lingtai_test"),
+            "argv 应保留非敏感连接定位（host/库名）：{argv}"
+        );
+        let pgpassword = envs
+            .lines()
+            .find(|l| l.starts_with("PGPASSWORD="))
+            .unwrap_or_else(|| panic!("密码应经 PGPASSWORD env 传递给 pg_dump：\n{envs}"));
+        assert!(
+            pgpassword.contains("hunter2-secret"),
+            "PGPASSWORD 应承载原密码"
+        );
+    }
+
+    /// Important-2：connect 失败的错误链不含 DSN 密码（redact 脱敏，保留
+    /// host/port/db 定位信息）。对 RFC 2606 保留域（DNS 快速 NXDOMAIN，
+    /// 不依赖测试库与网络端口）实测。
+    #[tokio::test]
+    async fn pg_connect_error_redacts_password() {
+        let err = match PgStore::connect(
+            "postgres://lingtai:hunter2-secret@lingtai-nx.invalid:5432/lingtai_test",
+            2,
+        )
+        .await
+        {
+            Ok(_) => panic!(".invalid 域应解析失败"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            !msg.contains("hunter2-secret"),
+            "错误链不得含密码字面量：{msg}"
+        );
+        assert!(msg.contains("***"), "脱敏占位应保留：{msg}");
+        assert!(
+            msg.contains("lingtai-nx.invalid") && msg.contains("lingtai_test"),
+            "应保留 host/库名等定位信息：{msg}"
+        );
+    }
+
+    /// DSN 凭据三函数的纯函数矩阵（URL/keyword/无密码/编码各形态）。
+    #[test]
+    fn dsn_credential_helpers_matrix() {
+        // URL 形：密码 percent-decode，剥后 argv 形保 user@ 与 query 尾
+        let dsn = "postgres://lingtai:p%40ss@h.example:5432/lingtai_test?sslmode=require";
+        assert_eq!(dsn_password(dsn).as_deref(), Some("p@ss"));
+        assert_eq!(
+            strip_dsn_password(dsn),
+            "postgres://lingtai@h.example:5432/lingtai_test?sslmode=require"
+        );
+        assert_eq!(
+            redact_dsn(dsn),
+            "postgres://lingtai:***@h.example:5432/lingtai_test?sslmode=require"
+        );
+        // URL 形无密码 / 无 userinfo：三函数均恒等（无物可泄）
+        for dsn in [
+            "postgres://lingtai@h.example:5432/lingtai_test",
+            "postgres://h.example:5432/lingtai_test",
+            "postgres://lingtai:@h.example/lingtai_test",
+        ] {
+            assert_eq!(dsn_password(dsn), None);
+            assert_eq!(strip_dsn_password(dsn), dsn);
+            assert_eq!(redact_dsn(dsn), dsn);
+        }
+        // keyword 形：取 token、剥 token、redact 截断（含空格引号值不留残片）
+        let kw = "host=h.example port=5432 dbname=lingtai_test password=sekrit application_name=x";
+        assert_eq!(dsn_password(kw).as_deref(), Some("sekrit"));
+        assert_eq!(
+            strip_dsn_password(kw),
+            "host=h.example port=5432 dbname=lingtai_test application_name=x"
+        );
+        assert_eq!(
+            redact_dsn("host=h password='a b c' dbname=d"),
+            "host=h password=***"
+        );
+        // 非 DSN 形（如纯 dbname）：恒等透传
+        assert_eq!(dsn_password("lingtai_test"), None);
+        assert_eq!(strip_dsn_password("lingtai_test"), "lingtai_test");
+        assert_eq!(redact_dsn("lingtai_test"), "lingtai_test");
     }
 }
