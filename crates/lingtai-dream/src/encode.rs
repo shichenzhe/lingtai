@@ -248,6 +248,16 @@ pub(crate) fn truncate_chars(s: &str, n: usize) -> &str {
     }
 }
 
+/// 检索/嵌入文本形状：`title + 空行 + body`（无标题即 body）——与门面
+/// [`Lingtai::embed_memory`] 的嵌入文本同形状（其内部为私有 fn，crate 内
+/// 镜像实现）。crate 内共享（upgrade/merge 的 BM25 退化检索共用）。
+pub(crate) fn search_text(m: &lingtai_core::model::Memory) -> String {
+    match m.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("{t}\n\n{}", m.body),
+        None => m.body.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

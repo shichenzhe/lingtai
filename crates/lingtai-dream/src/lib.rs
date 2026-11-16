@@ -1,5 +1,6 @@
 //! lingtai-dream：离线固化（dream）——编码 transcripts 为 episodic 记忆、
-//! 对照底账纠错，并把跨场景重复的 episodic 升格提议为 semantic。
+//! 对照底账纠错、把跨场景重复的 episodic 升格提议为 semantic，并把语义
+//! 等价的重复记忆对提议归并（人工裁决）。
 //!
 //! 编码级（encode pass）由水位（`dream_state` 表 `encode_watermark` 键）驱动：
 //! 扫描水位之后的 transcripts，逐条交 LLM 提炼为 episodic 记忆（pending，
@@ -10,13 +11,20 @@
 //! 每轮取最近 active episodic 窗口聚类，跨 ≥2 session 的相似簇交 LLM 裁决，
 //! 通过则产出 pending semantic 提议（confidence 0.6，**永不自动生效**）；
 //! 人工批准（置 active）后由下一轮开头的幂等对账归档原件
-//! （`upgraded to <semantic_id>`，裁定 R-M5-1）。调度（周期触发）在
-//! lingtai-serve 的 dream_sched。
+//! （`upgraded to <semantic_id>`，裁定 R-M5-1）。归并级（merge pass，M5-T3）
+//! 无水位、每轮取最近 active 记忆窗口按 (type, scope) 分组找 knn(3) 近邻
+//! 对（无向量退化 BM25 交叉近似），等价对的后入者置 conflict
+//! （`merge candidate: ~<早者id>`，裁定 R-M5-2：零新实体，复用 conflict
+//! 流，dream 绝不自动归档，人工经 `/review` 终审）；近邻但不等价只计数
+//! 并在 `dream.merge` 事件记对。调度（周期触发）在 lingtai-serve 的
+//! dream_sched。
 
 pub mod audit;
 pub mod encode;
+pub mod merge;
 pub mod upgrade;
 
 pub use audit::{AUDIT_SYSTEM_PROMPT, AuditReport, audit_pass};
 pub use encode::{ENCODE_SYSTEM_PROMPT, EncodeReport, encode_pass};
+pub use merge::{MERGE_SYSTEM_PROMPT, MergeReport, merge_pass};
 pub use upgrade::{UPGRADE_SYSTEM_PROMPT, UpgradeReport, upgrade_pass};

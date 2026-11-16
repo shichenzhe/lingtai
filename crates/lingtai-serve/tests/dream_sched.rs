@@ -52,12 +52,13 @@ async fn upsert_transcript(lt: &Lingtai) -> String {
 
 #[test]
 fn dream_config_defaults_and_parse() {
-    // 无 [dream] 段 → 默认 3600 / "default" / 20 / 2000
+    // 无 [dream] 段 → 默认 3600 / "default" / 20 / 2000 / 1000
     let cfg: ServeConfig = toml::from_str("").unwrap();
     assert_eq!(cfg.dream.schedule_secs, 3600);
     assert_eq!(cfg.dream.default_user, "default");
     assert_eq!(cfg.dream.audit_sample, 20);
     assert_eq!(cfg.dream.upgrade_scan, 2000);
+    assert_eq!(cfg.dream.merge_scan, 1000);
 
     // 部分键：缺省项取默认
     let cfg: ServeConfig =
@@ -66,10 +67,15 @@ fn dream_config_defaults_and_parse() {
     assert_eq!(cfg.dream.default_user, "hjx");
     assert_eq!(cfg.dream.audit_sample, 20);
     assert_eq!(cfg.dream.upgrade_scan, 2000);
+    assert_eq!(cfg.dream.merge_scan, 1000);
 
     // 升级级键（M5-T2）
     let cfg: ServeConfig = toml::from_str("[dream]\nupgrade_scan = 100\n").unwrap();
     assert_eq!(cfg.dream.upgrade_scan, 100);
+
+    // 归并级键（M5-T3）
+    let cfg: ServeConfig = toml::from_str("[dream]\nmerge_scan = 7\n").unwrap();
+    assert_eq!(cfg.dream.merge_scan, 7);
 }
 
 #[tokio::test]
@@ -389,6 +395,119 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
         assert!(
             Instant::now() < ev_deadline,
             "10s 内调度轮应落 dream.upgrade 事件"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    task.abort();
+}
+
+/// M5-T3：调度器同轮跑归并级——upgrade 后 merge_scan 窗口取近邻对
+/// （2 维向量 knn 路径），LLM equivalent=true → 后入者置 conflict
+/// （reason 指向早者），dream.merge 事件随轮落。记忆无 `lt:t:` 指针 →
+/// 升级级视其不合格（不产提议），归并级不受影响。
+#[tokio::test]
+async fn dream_scheduler_runs_merge_after_upgrade() {
+    use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state_with_dims(dir.path(), 2);
+    let lt = &state.lt;
+
+    // 同 scope 同 type 的近向量相似对（无 lt:t: 指针：升级级不参与，
+    // 归并级照常）；2ms 间隔保证 created_at/ULID 严格递增
+    let mut mems = Vec::new();
+    for (i, body) in [
+        "数据库连接池耗尽用 pgbouncer 缓解的记录甲",
+        "数据库连接耗尽部署 pgbouncer 缓解的记录乙",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let m = lt
+            .add(NewMemory {
+                type_: MemoryType::Episodic,
+                scope: "personal:default".into(),
+                title: Some("连接池治理".into()),
+                body: (*body).into(),
+                confidence: 0.8,
+                status: MemoryStatus::Active,
+                tags: vec![],
+                sources: vec!["lt:file:notes/x.md".into()],
+            })
+            .await
+            .unwrap();
+        let vec = if i == 0 { [0.99, 0.1] } else { [0.98, 0.12] };
+        lt.store.upsert_vector(&m.id, 2, &vec).await.unwrap();
+        mems.push(m);
+    }
+
+    // 假 chat：无 transcripts（encode 空转）、audit 关闭（sample=0）、
+    // upgrade 窗口内成员无 lt:t: 指针（不触 LLM）；merge 收到
+    // equivalent=true → 置位
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant",
+                "content": "{\"equivalent\":true,\"reason\":\"两条陈述的是同一条经验\"}"}}]
+        })))
+        .mount(&server)
+        .await;
+
+    let mut cfg = ServeConfig::default();
+    cfg.dream.schedule_secs = 1;
+    cfg.dream.audit_sample = 0;
+    cfg.llm.chat = Some(ChatCfg {
+        base_url: server.uri(),
+        model: "test-chat-model".into(),
+        api_key: None,
+    });
+
+    let task = spawn_dream_scheduler(state.clone(), &cfg);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = lt
+            .store
+            .get_memory(&mems[1].id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status;
+        if status == MemoryStatus::Conflict {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "10s 内归并级应把后入者置 conflict（upgrade 后同轮执行 merge）"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // 先入者保持 active（dream 绝不自动归档）
+    assert_eq!(
+        lt.store
+            .get_memory(&mems[0].id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Active
+    );
+    // dream.merge 事件随轮落库（置位与事件落库之间有毫秒级间隙：轮询等待）
+    let ev_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let landed = lt
+            .store
+            .list_recent_events(10)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(_, kind, actor, _)| kind == "dream.merge" && actor == "dream");
+        if landed {
+            break;
+        }
+        assert!(
+            Instant::now() < ev_deadline,
+            "10s 内调度轮应落 dream.merge 事件"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

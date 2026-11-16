@@ -1,0 +1,638 @@
+//! 归并级（merge_pass）行为测试（brief M5-T3）：wiremock 假 chat 与
+//! tempdir 库，覆盖等价对 → 后入者 conflict（reason 指向早者 + 版本链
+//! 快照 = /review 冲突段可见的输入）、非等价近邻 → near_miss 记事件不动
+//! 状态、archived/conflict 不参与、异 scope/异 type 不成对、幂等重跑、
+//! 失败分类（坏 JSON / HTTP 5xx / 宕机）、scan=0、无向量 BM25 退化
+//! （含坏查询文本成员单点孤立，T2 fix Important-1 回归）、请求形状与
+//! dream.merge 事件 payload。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use lingtai_core::Lingtai;
+use lingtai_core::llm::{ChatCfg, ChatClient};
+use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
+use lingtai_dream::MergeReport;
+use lingtai_dream::merge::MERGE_SYSTEM_PROMPT;
+use lingtai_dream::merge_pass;
+use serde_json::json;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const EQUIVALENT_TRUE: &str = r#"{"equivalent":true,"reason":"两条陈述的是同一条连接池治理经验"}"#;
+
+/// 假 chat：对 `/chat/completions` 恒回 `assistant_content`（200）。
+/// 不设 expect 次数：空窗/不成对轮次不会触达 LLM，drop 校验不得因此报错。
+async fn chat_returning(assistant_content: &str) -> (MockServer, ChatClient) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant", "content": assistant_content}}]
+        })))
+        .mount(&server)
+        .await;
+    let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
+    (server, chat)
+}
+
+fn chat_cfg(base: &str) -> ChatCfg {
+    ChatCfg {
+        base_url: base.to_string(),
+        model: "test-chat-model".to_string(),
+        api_key: None,
+    }
+}
+
+/// 整轮不可达路径：端口 1 属特权端口且在临时端口范围之外，直连必拒绝。
+/// `with_no_proxy` 直连避免系统代理把"连接被拒"改写成 HTTP 502。
+fn dead_chat() -> ChatClient {
+    ChatClient::new(&chat_cfg("http://127.0.0.1:1/v1"))
+        .unwrap()
+        .with_no_proxy()
+        .unwrap()
+}
+
+/// 一条 active 记忆（手工来源指针——归并不要求 transcript 指针）。
+async fn add_active(
+    lt: &Lingtai,
+    type_: MemoryType,
+    scope: &str,
+    title: &str,
+    body: &str,
+) -> Memory {
+    lt.add(NewMemory {
+        type_,
+        scope: scope.into(),
+        title: Some(title.into()),
+        body: body.into(),
+        confidence: 0.8,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec!["lt:file:notes/x.md".into()],
+    })
+    .await
+    .unwrap()
+}
+
+/// 播种同 scope 同 type 的近向量对（2 维近向量 → knn 路径互为近邻）；
+/// 2ms 间隔保证 created_at/ULID 严格递增（先入者 = 返回元组前者）。
+async fn seed_near_pair(lt: &Lingtai) -> (Memory, Memory) {
+    let m1 = add_active(
+        lt,
+        MemoryType::Episodic,
+        "personal:hjx",
+        "连接池治理甲",
+        "数据库连接池耗尽，用 pgbouncer 做中间件后缓解。",
+    )
+    .await;
+    std::thread::sleep(Duration::from_millis(2));
+    let m2 = add_active(
+        lt,
+        MemoryType::Episodic,
+        "personal:hjx",
+        "连接池治理乙",
+        "数据库连接经常耗尽，部署 pgbouncer 中间件缓解。",
+    )
+    .await;
+    lt.store
+        .upsert_vector(&m1.id, 2, &[0.99, 0.1])
+        .await
+        .unwrap();
+    lt.store
+        .upsert_vector(&m2.id, 2, &[0.98, 0.12])
+        .await
+        .unwrap();
+    (m1, m2)
+}
+
+/// 直查 memory_versions（version_no, actor, reason）：置 conflict 时的
+/// 快照/actor/reason 断言用（同 audit/upgrade 测试：独立连接只读直查，
+/// WAL 允许并发读，路径按 open 约定 `<data_dir>/lingtai.db`）。
+fn versions_of(data_dir: &std::path::Path, memory_id: &str) -> Vec<(i64, String, String)> {
+    let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT version_no, actor, reason FROM memory_versions
+             WHERE memory_id = ?1 ORDER BY version_no ASC",
+        )
+        .unwrap();
+    stmt.query_map([memory_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+}
+
+/// 直查 events 表最近一条 dream.merge 的 payload（list_recent_events 不
+/// 回 payload，测试以独立连接只读直查）。
+fn dream_merge_payload(data_dir: &std::path::Path) -> Option<serde_json::Value> {
+    let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();
+    let payload: String = conn
+        .query_row(
+            "SELECT payload FROM events WHERE kind = 'dream.merge'
+             ORDER BY at DESC, id ASC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok()?;
+    serde_json::from_str(&payload).ok()
+}
+
+/// dream.merge 事件是否已落库（kind/actor 口径，同 upgrade 测试）。
+async fn merge_event_landed(lt: &Lingtai) -> bool {
+    lt.store
+        .list_recent_events(10)
+        .await
+        .unwrap()
+        .iter()
+        .any(|(_, kind, actor, _)| kind == "dream.merge" && actor == "dream")
+}
+
+#[tokio::test]
+async fn equivalent_pair_flags_later_member_for_review() {
+    let dir = tempfile::tempdir().unwrap();
+    // dims=2：直接挂二维近向量走 knn(3) 路径（R-M3-6：vec0 维度 open 固定）
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let (m1, m2) = seed_near_pair(&lt).await; // m1 先入、m2 后入
+
+    let (server, chat) = chat_returning(EQUIVALENT_TRUE).await;
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(
+        rep,
+        MergeReport {
+            pairs_scanned: 1,
+            conflicts_flagged: 1,
+            near_misses: 0,
+            skipped_llm_error: 0,
+            skipped_parse_fail: 0,
+        }
+    );
+
+    // 后入者置 conflict + 版本链快照（actor=dream、reason 指向早者）——
+    // 这两样正是 UI /review 冲突段渲染的输入（conflict 状态 + 最近非编辑
+    // reason），与纠错级 conflict 同机制
+    let later = lt.store.get_memory(&m2.id).await.unwrap().unwrap();
+    assert_eq!(later.status, MemoryStatus::Conflict, "后入者置 conflict");
+    let versions = versions_of(dir.path(), &m2.id);
+    assert_eq!(versions.len(), 1, "置位落 1 条快照（可回滚）");
+    assert_eq!(versions[0].1, "dream");
+    assert_eq!(
+        versions[0].2,
+        format!("merge candidate: ~{}", m1.id),
+        "reason = merge candidate: ~<早者id>"
+    );
+    // 先入者不动（dream 绝不自动归档，裁决权在人）
+    assert_eq!(
+        lt.store.get_memory(&m1.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
+    assert!(
+        versions_of(dir.path(), &m1.id).is_empty(),
+        "早者不得被动状态"
+    );
+
+    // 请求形状：system=MERGE_SYSTEM_PROMPT（逐字）；user=JSON
+    // {a:{title,body}(先入者), b:{title,body}(后入者)}
+    let reqs = server.received_requests().await.expect("captured requests");
+    assert_eq!(reqs.len(), 1);
+    let body: serde_json::Value = reqs[0].body_json().expect("json body");
+    assert_eq!(body["messages"][0]["role"], "system");
+    assert_eq!(
+        body["messages"][0]["content"].as_str(),
+        Some(MERGE_SYSTEM_PROMPT)
+    );
+    let user: serde_json::Value =
+        serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        user["a"]["body"].as_str().unwrap(),
+        "数据库连接池耗尽，用 pgbouncer 做中间件后缓解。"
+    );
+    assert_eq!(
+        user["b"]["body"].as_str().unwrap(),
+        "数据库连接经常耗尽，部署 pgbouncer 中间件缓解。"
+    );
+
+    // dream.merge 事件落库（actor=dream，payload 带报告字段）
+    assert!(merge_event_landed(&lt).await);
+    let payload = dream_merge_payload(dir.path()).expect("dream.merge payload");
+    assert_eq!(payload["pairs_scanned"], 1);
+    assert_eq!(payload["conflicts_flagged"], 1);
+    assert_eq!(payload["near_misses"], 0);
+
+    // 幂等重跑：后入者已 conflict → 不在 active 窗口，早者独居一组无对可
+    // 配；全零报告、不落事件、不重复置位
+    let (_s2, chat2) = chat_returning(EQUIVALENT_TRUE).await;
+    let rep2 = merge_pass(Arc::clone(&lt), &chat2, 50).await.unwrap();
+    assert_eq!(rep2, MergeReport::default(), "同对重跑不得重复置位");
+    assert_eq!(versions_of(dir.path(), &m2.id).len(), 1, "重跑不得再落快照");
+}
+
+#[tokio::test]
+async fn near_miss_records_pair_in_event_without_touching() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let (m1, m2) = seed_near_pair(&lt).await;
+
+    // 近邻但 LLM 判不等价 → near_miss：不动状态、不落快照
+    let (server, chat) =
+        chat_returning(r#"{"equivalent":false,"reason":"细节互补，各有价值"}"#).await;
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(
+        rep,
+        MergeReport {
+            pairs_scanned: 1,
+            conflicts_flagged: 0,
+            near_misses: 1,
+            skipped_llm_error: 0,
+            skipped_parse_fail: 0,
+        }
+    );
+    for m in [&m1, &m2] {
+        assert_eq!(
+            lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+            MemoryStatus::Active,
+            "near_miss 不得动状态"
+        );
+        assert!(versions_of(dir.path(), &m.id).is_empty());
+    }
+
+    // 事件 payload 记对（a=早者、b=晚者、附 LLM 依据，供人工翻）
+    let payload = dream_merge_payload(dir.path()).expect("dream.merge payload");
+    assert_eq!(payload["near_misses"], 1);
+    let pairs = payload["near_miss_pairs"].as_array().expect("pairs array");
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs[0]["a"].as_str().unwrap(), m1.id);
+    assert_eq!(pairs[0]["b"].as_str().unwrap(), m2.id);
+    assert_eq!(pairs[0]["reason"].as_str().unwrap(), "细节互补，各有价值");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn conflict_and_archived_members_do_not_participate() {
+    // conflict/audit 已置位（非 active）的记忆不参与窗口：即使向量最近也
+    // 不进对——knn 的 KnnFilter（statuses=[active]，R-M4-1）与窗口状态
+    // 过滤双保险
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let (m1, m2) = seed_near_pair(&lt).await;
+
+    // 冲突成员（audit 置位口径）与归档成员，向量都比 m1/m2 更近
+    let conflict = add_active(
+        &lt,
+        MemoryType::Episodic,
+        "personal:hjx",
+        "被审计置冲突",
+        "与流水矛盾而被人审计置为冲突状态的相似记忆。",
+    )
+    .await;
+    std::thread::sleep(Duration::from_millis(2));
+    let archived = add_active(
+        &lt,
+        MemoryType::Episodic,
+        "personal:hjx",
+        "已被归档",
+        "已被人归档退出使用的另一条相似记忆正文。",
+    )
+    .await;
+    lt.store
+        .upsert_vector(&conflict.id, 2, &[0.995, 0.1])
+        .await
+        .unwrap();
+    lt.store
+        .upsert_vector(&archived.id, 2, &[0.994, 0.1])
+        .await
+        .unwrap();
+    lt.set_status(
+        &conflict.id,
+        MemoryStatus::Conflict,
+        "tester",
+        "audit: 测试置冲突",
+    )
+    .await
+    .unwrap();
+    lt.set_status(
+        &archived.id,
+        MemoryStatus::Archived,
+        "tester",
+        "manual: 测试归档",
+    )
+    .await
+    .unwrap();
+
+    let (server, chat) = chat_returning(EQUIVALENT_TRUE).await;
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(rep.pairs_scanned, 1, "只有 active 的 m1/m2 成对");
+    assert_eq!(rep.conflicts_flagged, 1);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+    // 置位的恰是 active 对的后入者（reason 指向早者），非 conflict/archived 者
+    assert_eq!(
+        lt.store.get_memory(&m2.id).await.unwrap().unwrap().status,
+        MemoryStatus::Conflict
+    );
+    assert_eq!(
+        versions_of(dir.path(), &m2.id)[0].2,
+        format!("merge candidate: ~{}", m1.id)
+    );
+    assert_eq!(
+        lt.store.get_memory(&m1.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
+
+    // conflict/archived 成员原状不动（各自的置位快照恰 1 条，无 dream 追加）
+    assert_eq!(
+        lt.store
+            .get_memory(&conflict.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Conflict
+    );
+    assert_eq!(
+        versions_of(dir.path(), &conflict.id).len(),
+        1,
+        "既有 conflict 不得被追加快照"
+    );
+    assert_eq!(
+        lt.store
+            .get_memory(&archived.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Archived
+    );
+    assert_eq!(versions_of(dir.path(), &archived.id).len(), 1);
+}
+
+#[tokio::test]
+async fn different_scope_or_type_never_pairs() {
+    // 同 scope 同 type 才可能等价：异 scope / 异 type 的相似记忆不成对、
+    // 不触达 LLM
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let a = add_active(
+        &lt,
+        MemoryType::Episodic,
+        "personal:hjx",
+        "连接池治理",
+        "数据库连接池耗尽，用 pgbouncer 做中间件后缓解。",
+    )
+    .await;
+    std::thread::sleep(Duration::from_millis(2));
+    let other_scope = add_active(
+        &lt,
+        MemoryType::Episodic,
+        "personal:other",
+        "连接池治理",
+        "数据库连接经常耗尽，部署 pgbouncer 中间件缓解。",
+    )
+    .await;
+    std::thread::sleep(Duration::from_millis(2));
+    let other_type = add_active(
+        &lt,
+        MemoryType::Semantic,
+        "personal:hjx",
+        "连接池规则",
+        "数据库连接耗尽时应当部署 pgbouncer 连接池中间件缓解。",
+    )
+    .await;
+    for (m, v) in [
+        (&a, [0.99, 0.1]),
+        (&other_scope, [0.98, 0.12]),
+        (&other_type, [0.985, 0.11]),
+    ] {
+        lt.store.upsert_vector(&m.id, 2, &v).await.unwrap();
+    }
+
+    let (server, chat) = chat_returning(EQUIVALENT_TRUE).await;
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(rep, MergeReport::default(), "异 scope/异 type 不成对");
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "不成对不得触达 LLM"
+    );
+}
+
+#[tokio::test]
+async fn bad_json_5xx_classified_dead_chat_errs_round() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let (m1, m2) = seed_near_pair(&lt).await;
+
+    // 坏 JSON：该对 skipped_parse_fail，记忆不动
+    let (_s, chat) = chat_returning("这不是 JSON 对象（坏输出演示）").await;
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(rep.pairs_scanned, 1);
+    assert_eq!(rep.skipped_parse_fail, 1);
+    assert_eq!(rep.conflicts_flagged, 0);
+
+    // HTTP 5xx：该对 skipped_llm_error
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("upstream boom"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(rep.skipped_llm_error, 1);
+    assert_eq!(rep.conflicts_flagged, 0);
+
+    // ChatClient 整轮不可达（连接被拒）→ Err（错误携带对成员 id）
+    let dead = dead_chat();
+    let err = merge_pass(Arc::clone(&lt), &dead, 50).await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains(&m1.id) && msg.contains(&m2.id),
+        "整轮失败错误应携带对成员 id：{msg}"
+    );
+    for m in [&m1, &m2] {
+        assert_eq!(
+            lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+            MemoryStatus::Active,
+            "失败分类下记忆不动"
+        );
+    }
+}
+
+#[tokio::test]
+async fn scan_zero_returns_all_zero_report_without_side_effects() {
+    // scan=0 = 归并级整体关闭：全零报告、不触 LLM、不落事件
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let (m1, m2) = seed_near_pair(&lt).await;
+
+    let (server, chat) = chat_returning(EQUIVALENT_TRUE).await;
+    let rep = merge_pass(Arc::clone(&lt), &chat, 0).await.unwrap();
+    assert_eq!(rep, MergeReport::default(), "scan=0 → 全零报告");
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(
+        !merge_event_landed(&lt).await,
+        "空转轮不落 dream.merge 事件"
+    );
+    for m in [&m1, &m2] {
+        assert_eq!(
+            lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+            MemoryStatus::Active,
+            "scan=0 不得动状态"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bm25_fallback_pairs_without_vectors() {
+    // 无向量行（未配置 embedding 的常态）→ BM25 交叉检索近似：相似对
+    // 成对进 LLM，等价 → 后入者置 conflict
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let m1 = add_active(
+        &lt,
+        MemoryType::Episodic,
+        "personal:hjx",
+        "连接池治理",
+        "数据库连接池耗尽时用 pgbouncer 做连接池中间件缓解",
+    )
+    .await;
+    std::thread::sleep(Duration::from_millis(2)); // 窗口序与 created_at 序确定
+    let m2 = add_active(
+        &lt,
+        MemoryType::Episodic,
+        "personal:hjx",
+        "连接池治理",
+        "数据库连接经常耗尽部署 pgbouncer 连接池中间件缓解",
+    )
+    .await;
+
+    let (server, chat) = chat_returning(EQUIVALENT_TRUE).await;
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(
+        rep,
+        MergeReport {
+            pairs_scanned: 1,
+            conflicts_flagged: 1,
+            near_misses: 0,
+            skipped_llm_error: 0,
+            skipped_parse_fail: 0,
+        },
+        "BM25 退化路径：相似对成对并置位"
+    );
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        1,
+        "恰一对送裁"
+    );
+    assert_eq!(
+        lt.store.get_memory(&m2.id).await.unwrap().unwrap().status,
+        MemoryStatus::Conflict,
+        "后入者置 conflict"
+    );
+    assert_eq!(
+        lt.store.get_memory(&m1.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
+}
+
+/// 捕获 tracing 输出的共享缓冲（MakeWriter，同 upgrade/serve 测试模式）。
+#[derive(Clone)]
+struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for SharedBuf {
+    type Writer = SharedBuf;
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// T2 fix Important-1 同模式回归：BM25 退化路径把 title+\n\n+body 直接喂
+/// QueryParser（严格解析）——正文含 `error:` 前缀（未知字段）或不成对
+/// 引号时该成员 search 报 Err。修复语义：坏文本成员单点孤立（warn + 不
+/// 进任何对），其余成员照常成对进 LLM，整轮 Ok——坏文本常驻最近窗口
+/// （无水位）也不得让归并级每 tick 持续失败。
+#[tokio::test]
+async fn bm25_fallback_skips_member_with_unparseable_query_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+
+    // 坏文本成员：`error:connection` 被解析为未知字段 error（另带一只
+    // 不成对引号双保险）；文本与正常对无词项重叠 → 后者检索不会命中它，
+    // 断言可确定。正常相似对 a/b 同 scope 同 type 走退化路径成对。
+    let bad = add_active(
+        &lt,
+        MemoryType::Episodic,
+        "personal:hjx",
+        "报错记录",
+        "error:connection refused 他说\"尽快修复",
+    )
+    .await;
+    std::thread::sleep(Duration::from_millis(2));
+    let a = add_active(
+        &lt,
+        MemoryType::Episodic,
+        "personal:hjx",
+        "连接池治理",
+        "数据库连接池耗尽时用 pgbouncer 做连接池中间件缓解",
+    )
+    .await;
+    std::thread::sleep(Duration::from_millis(2));
+    let b = add_active(
+        &lt,
+        MemoryType::Episodic,
+        "personal:hjx",
+        "连接池治理",
+        "数据库连接经常耗尽部署 pgbouncer 连接池中间件缓解",
+    )
+    .await;
+
+    // warn 捕获：线程局部默认 subscriber（#[tokio::test] 单线程 runtime，
+    // poll 与断言同线程，await 期间的事件照进缓冲）
+    let buf = SharedBuf(Default::default());
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(sub);
+
+    let (_s, chat) = chat_returning(EQUIVALENT_TRUE).await;
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50)
+        .await
+        .expect("坏查询文本成员必须单点跳过，整轮 Ok（T2 fix Important-1）");
+    drop(_guard);
+
+    // 正常相似对照常成对进 LLM；坏文本成员不参与任何对
+    assert_eq!(rep.pairs_scanned, 1);
+    assert_eq!(rep.conflicts_flagged, 1);
+    assert_eq!(
+        lt.store.get_memory(&bad.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active,
+        "坏文本成员不得被置位"
+    );
+    let flagged = versions_of(dir.path(), &b.id);
+    assert_eq!(flagged.len(), 1);
+    assert_eq!(flagged[0].2, format!("merge candidate: ~{}", a.id));
+
+    // warn 可见：含成员 id 与"孤立"处置说明
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains(&bad.id) && log.contains("isolated"),
+        "应有坏成员孤立 warn（含 id）：{log}"
+    );
+
+    // 重跑幂等：坏文本常驻窗口，第二轮仍 Ok（b 已 conflict 退出窗口，
+    // a/bad 无词项重叠不成对 → 全零）
+    let (_s2, chat2) = chat_returning(EQUIVALENT_TRUE).await;
+    let rep2 = merge_pass(Arc::clone(&lt), &chat2, 50).await.unwrap();
+    assert_eq!(rep2, MergeReport::default());
+}

@@ -42,7 +42,7 @@ use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewEvent, NewMemory}
 use lingtai_core::vector::cosine;
 
 use crate::audit::transcript_id_of;
-use crate::encode::{is_unreachable, strip_code_fence};
+use crate::encode::{is_unreachable, search_text, strip_code_fence};
 
 /// 升级级 system prompt（中文常量；输出形状 brief M5-T2 指定，勿改动措辞）。
 pub const UPGRADE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆升格器。给你一组来自不同会话的相似 episodic 记忆，判断它们是否在不同场景重复印证了同一条可长期复用的规则性经验。
@@ -368,15 +368,6 @@ async fn cluster_candidates(
     }
     clusters.retain(|c| c.len() >= 2);
     Ok(clusters)
-}
-
-/// 检索查询文本：`title + 空行 + body`（无标题即 body）——与门面
-/// [`Lingtai::embed_memory`] 的嵌入文本同形状（私有 fn，此处镜像实现）。
-fn search_text(m: &Memory) -> String {
-    match m.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        Some(t) => format!("{t}\n\n{}", m.body),
-        None => m.body.clone(),
-    }
 }
 
 /// 簇是否跨 ≥2 个不同 session（场景独立性）：取每成员首个 `lt:t:` 指针
