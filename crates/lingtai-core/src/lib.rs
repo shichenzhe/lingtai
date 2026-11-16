@@ -2020,9 +2020,6 @@ mod hybrid_tests {
             )
             .await
         }
-        async fn append_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
-            crate::backend::StoreBackend::append_transcript(self.inner.as_ref(), t).await
-        }
         async fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
             crate::backend::StoreBackend::upsert_transcript(self.inner.as_ref(), t).await
         }

@@ -559,26 +559,6 @@ impl StoreBackend for PgStore {
         Ok(updated)
     }
 
-    /// 追加转录记录，生成 ULID id 与 at（大文本直接 TEXT，TOAST 自动）。
-    async fn append_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
-        let row = sqlx::query(
-            "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
-             RETURNING id, machine, project, session_id, agent, content, at",
-        )
-        .bind(new_ulid())
-        .bind(&t.machine)
-        .bind(&t.project)
-        .bind(&t.session_id)
-        .bind(&t.agent)
-        .bind(&t.content)
-        .bind(Utc::now())
-        .fetch_one(&self.pool)
-        .await
-        .context("insert transcript")?;
-        row_to_transcript(&row)
-    }
-
     /// 按 `(machine, session_id)` 先删后插（同一事务）：同会话只留最新一行，
     /// 每次生成新 ULID。
     async fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
@@ -1405,11 +1385,11 @@ mod dual_tests {
     }
 
     #[tokio::test]
-    async fn transcript_append_and_get() {
+    async fn transcript_upsert_and_get() {
         let h = harness().await;
         for (name, b) in &h.cases {
             let t = b
-                .append_transcript(&nt("s0", "[{\"role\":\"user\"}]"))
+                .upsert_transcript(&nt("s0", "[{\"role\":\"user\"}]"))
                 .await
                 .unwrap();
             assert_eq!(t.id.len(), 26, "[{name}]");

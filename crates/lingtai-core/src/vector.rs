@@ -74,6 +74,11 @@ impl Reranker {
 }
 
 /// 余弦相似度：长度不等或零向量 → 0.0（不 panic、不 NaN）。
+/// M3-3 起检索 KNN 由后端引擎下推（pgvector / sqlite-vec），本函数不再
+/// 参与检索路径；现存两个用途：dream 升级级聚类的批内两两余弦
+/// （M5-T2 生产路径，见 `lingtai-dream` upgrade），以及跨后端分值一致性
+/// 断言的手算基准（见 pg.rs 测试），与 `StoreBackend::knn` 的零范数守卫
+/// 同语义。
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;

@@ -110,9 +110,6 @@ pub trait StoreBackend: Send + Sync {
         actor: &str,
     ) -> anyhow::Result<Memory>;
 
-    /// 追加转录记录，生成 ULID id 与 at。
-    async fn append_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord>;
-
     /// 按 `(machine, session_id)` 先删后插（同一事务）：同会话多次上传全量
     /// 只留最新一行，且每次生成新 ULID。
     async fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord>;
@@ -147,6 +144,10 @@ pub trait StoreBackend: Send + Sync {
     async fn upsert_vector(&self, memory_id: &str, dim: usize, vec: &[f32]) -> anyhow::Result<()>;
 
     /// 全部向量行 `(memory_id, dim, vec)`，按 memory_id 升序；坏行跳过。
+    /// 生产检索走 [`Self::knn`] 引擎下推、backfill 扫描走
+    /// [`Self::memories_without_vector`]；本方法的现存调用方是 dream
+    /// 升级级聚类批量取窗口成员向量（M5-T2）与跨后端一致性断言的
+    /// 直读检查。
     async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>>;
 
     /// KNN 余弦近邻（M3-3，R-M4-1 扩 filter）：`query_vec` 对库内向量取
@@ -156,8 +157,8 @@ pub trait StoreBackend: Send + Sync {
     /// 见 [`KnnFilter`]：返回结果是**过滤后**的 top-k（PG SQL 下推 /
     /// SQLite over-fetch 扩窗，双轨见 R-M4-1）。
     /// 查询维度与库内固定维度不符 → 明确报错（R-M3-6）；零向量（余弦
-    /// 无定义）score 记 0.0（与 [`crate::vector::cosine`] 的零范数守卫
-    /// 同语义）。
+    /// 无定义）score 记 0.0（与 vector 模块余弦的零范数守卫同语义，
+    /// 见 `vector::cosine` 测试 oracle）。
     async fn knn(
         &self,
         query_vec: &[f32],
@@ -175,6 +176,8 @@ pub trait StoreBackend: Send + Sync {
     async fn append_event(&self, e: &NewEvent) -> anyhow::Result<String>;
 
     /// 最近事件，返回 (id, kind, actor, at)，按 at 降序（id 升序作确定性次序）。
+    /// **events 审计读取口**：生产路径只写（[`Self::append_event`]），UI/API
+    /// 暂未消费；dream/serve 集成测试以本方法断言事件副作用。
     async fn list_recent_events(
         &self,
         limit: u32,

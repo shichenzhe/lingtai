@@ -346,24 +346,9 @@ pub async fn pull_once(
     Ok(rep)
 }
 
-/// 常驻守护：notify(debounce) 触发 push + interval(pull_secs) 调 pull_once
-/// + ctrl-c 优雅退出。服务端定位走统一链（`LINGTAI_URL` env > 配置 > 默认）。
-///
-/// CLI `execute` 因已持有解析好的 client 配置而直接走 [`run_daemon_with`]；
-/// 本签名是 M2-10 brief 的对外接口形状，保留给独立调用方使用。
-#[allow(dead_code)]
-pub async fn run_daemon(dir: &Path, scope: &str, debounce_ms: u64, pull_secs: u64) -> Result<()> {
-    let c = crate::config::settings::resolve_client(None)?;
-    let base = reqwest::Url::parse(&c.server_url)
-        .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", c.server_url))?;
-    let client = reqwest::Client::builder()
-        .timeout(HTTP_TIMEOUT)
-        .build()
-        .context("构造 HTTP 客户端失败")?;
-    run_daemon_with(client, base, dir, scope, debounce_ms, pull_secs).await
-}
-
-/// [`run_daemon`] 的可注入变体（client/base 由调用方给出；execute 与测试共用）。
+/// 常驻守护的可注入变体：notify(debounce) 触发 push + interval(pull_secs)
+/// 调 pull_once + ctrl-c 优雅退出；client/base 由调用方给出（CLI `execute`
+/// 与测试共用，服务端定位统一链 `LINGTAI_URL` env > 配置 > 默认）。
 pub(crate) async fn run_daemon_with(
     client: reqwest::Client,
     base: reqwest::Url,

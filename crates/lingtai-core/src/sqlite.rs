@@ -598,35 +598,6 @@ impl SqliteStore {
         Ok(updated)
     }
 
-    /// 追加转录记录，生成 ULID id 与 at。
-    pub(crate) fn append_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
-        let id = new_ulid();
-        let at = now_rfc3339();
-        let conn = self.inner.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                id,
-                t.machine,
-                t.project,
-                t.session_id,
-                t.agent,
-                t.content,
-                at
-            ],
-        )?;
-        Ok(TranscriptRecord {
-            id,
-            at,
-            machine: t.machine.clone(),
-            project: t.project.clone(),
-            session_id: t.session_id.clone(),
-            agent: t.agent.clone(),
-            content: t.content.clone(),
-        })
-    }
-
     /// 按 `(machine, session_id)` 先删后插（同一事务）：同会话多次上传全量
     /// 只留最新一行，且每次生成新 ULID（不用 `INSERT OR REPLACE`——保持新 id 语义，
     /// T4 按 sources 中 transcript id 幂等判重，见裁定 R-M2-3）。capture 服务端
@@ -1100,12 +1071,6 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.rollback_memory(&id, version_no, &actor)).await
     }
 
-    async fn append_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
-        let store = self.clone();
-        let t = t.clone();
-        on_blocking_pool(move || store.append_transcript(&t)).await
-    }
-
     async fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
         let store = self.clone();
         let t = t.clone();
@@ -1470,10 +1435,10 @@ mod tests {
     }
 
     #[test]
-    fn transcript_append_and_get() {
+    fn transcript_upsert_and_get() {
         let s = tmp_store();
         let t = s
-            .append_transcript(&NewTranscript {
+            .upsert_transcript(&NewTranscript {
                 machine: "mac1".into(),
                 project: "p".into(),
                 session_id: "s1".into(),

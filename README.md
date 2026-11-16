@@ -6,16 +6,17 @@ LingTai 是面向个人与团队的 Agent 记忆中枢服务：以可插拔存�
 
 ## 架构总览
 
-五层结构：**L0 底账层**为可插拔存储后端（M3 起 `StoreBackend` 契约：**缺省 SQLite**（WAL）单机零配置；团队部署可切 **PostgreSQL**（pgvector），部署模板见 `config.server.example.toml`），存 memories / memory_versions / transcripts / events / 向量缓存（sqlite 侧 `mem_vec`（sqlite-vec vec0 虚拟表）、PG 侧 `memory_vectors`（pgvector HNSW）），配快照备份（sqlite `.db` / PG `.dump`）与 Markdown 导出逃生舱（sqlite 专属，R-M3-10）；**L1 服务层**是 `lingtai serve`（REST + MCP streamable-http + 只读 Web UI + 备份循环），为唯一写入点，检索基于 tantivy BM25（jieba 中文分词），配置 `[llm.embedding]` 后升级为混合检索（BM25 + 向量余弦 + RRF 融合 + 条件精排，M2-9）；**L2 提炼层**（后续里程碑）做会话流水→情景→语义/程序的离线提炼与纠错；**L3 适配层**面向 Claude Code / Codex / Cursor 等，MCP 为主、文件标准兜底（本仓库交付 `lingtai local` 本地网关与 Claude Code 接入物）；**L4 治理层**（后续里程碑）做资产化、所有权与 ACL。索引目录与导出 Markdown 均为可随时重建的视图，损坏即重建。
+五层结构：**L0 底账层**为可插拔存储后端（M3 起 `StoreBackend` 契约：**缺省 SQLite**（WAL）单机零配置；团队部署可切 **PostgreSQL**（pgvector），部署模板见 `config.server.example.toml`），存 memories / memory_versions / transcripts / events / 向量缓存（sqlite 侧 `mem_vec`（sqlite-vec vec0 虚拟表）、PG 侧 `memory_vectors`（pgvector HNSW）），配快照备份（sqlite `.db` / PG `.dump`）与 Markdown 导出逃生舱（sqlite 专属，R-M3-10）；**L1 服务层**是 `lingtai serve`（REST + MCP streamable-http + Web UI + 备份循环），为唯一写入点，检索基于 tantivy BM25（jieba 中文分词），配置 `[llm.embedding]` 后升级为混合检索（BM25 + 向量余弦 + RRF 融合 + 条件精排，M2-9）；**L2 提炼层**（M2 起 `lingtai-dream`）做会话流水→情景的编码与矛盾审计（语义/程序级升级为远期）；**L3 适配层**面向 Claude Code / Codex / Cursor 等，MCP 为主、文件标准兜底（本仓库交付 `lingtai local` 本地网关与 Claude Code 接入物）；**L4 治理层**（后续里程碑）做资产化、所有权与 ACL。索引目录与导出 Markdown 均为可随时重建的视图，损坏即重建。
 
 Workspace 布局（cargo workspace，Rust 1.85 / edition 2024）：
 
 ```
 lingtai/
 ├── crates/
-│   ├── lingtai-core/   # 纯库：model（类型/状态机/schema）、store（SQLite DAO）、index（tantivy）、export（Markdown 导出）、llm（chat/embedding 客户端）、vector（向量召回：余弦/RRF/reranker）
+│   ├── lingtai-core/   # 纯库：model（类型/状态机）、backend（StoreBackend 契约）、sqlite / pg（双后端实现）、index（tantivy）、export（Markdown 导出）、llm（chat/embedding/reranker 客户端）、vector（Embedder/Reranker 注入与 RRF 融合）、reasons（reason 常量）
+│   ├── lingtai-dream/  # L2 离线提炼：encode（transcripts→episodic）+ audit（矛盾审计）
 │   ├── lingtai-mcp/    # MCP 工具（mem_search / mem_get / mem_add / mem_capture）+ RestBackend / DirectBackend
-│   ├── lingtai-serve/  # axum：REST /api + MCP /mcp + 只读 UI / + 快照备份
+│   ├── lingtai-serve/  # axum：REST /api + MCP /mcp + Web UI（搜索/审核队列/详情编辑与回滚）+ 快照备份
 │   └── lingtai-cli/    # 二进制 lingtai：serve | local | save | search | get | index | export | gen | embed | watch | config | doctor
 ├── config.example.toml # serve 配置示例
 ├── integrations/claude-code/  # Claude Code 接入物（hooks / settings / 记忆规范）
@@ -189,8 +190,6 @@ memory_dir = ""                        # `lingtai watch` 的同步根目录（�
 watch_scope = "personal:default"       # `lingtai watch` 同步的 scope
 ```
 
-> 迁移说明：M1 早期版本读取 `~/.config/lingtai.toml`（同 `[client]` 格式）。M1 尚未部署、无存量数据；如本机有旧文件，把其中 `[client]` 段拷入 `~/.lingtai/config.toml` 即可（`lingtai local --config <旧文件>` 亦可直接读取）。
-
 ## dream 离线固化（M2/M5）
 
 `lingtai serve` 内置 dream 调度器（`[dream]` 配置，整段可缺省；未配置 `[llm.chat]` 时启动单次 warn 后跳过，绝不刷屏），每 `schedule_secs` 秒一轮，四级同轮先后执行：
@@ -224,7 +223,7 @@ lingtai embed --batch 8
 
 向量与索引同为**可重建缓存**：向量行存在 SQLite `mem_vec` 表（库迁移 v5 起为 sqlite-vec `vec0` 虚拟表，维度在开库时固定、默认 1024 = bge-m3 口径），删表后重开库即自愈补建空表（M4-A1：表缺失但版本已记账 → info 日志 + 按当前 dims 补建），`lingtai embed` 即可全量重建。
 
-**向量引擎（M3-3；M4 起 KNN pre-filter 下推，R-M4-1）**：混合检索的向量路由 `StoreBackend::knn`（带 `KnnFilter`）下推——SQLite 侧 sqlite-vec（`vec0` 虚拟表余弦 KNN，over-fetch 扩窗后窗内过滤），PG 侧 pgvector（`<=>` 余弦距离 + HNSW 索引 + 迭代扫描，过滤下推进 SQL）；两后端良定义向量上的序与分值一致。`get_all_vectors` 保留（backfill 判重与工具路径）。
+**向量引擎（M3-3；M4 起 KNN pre-filter 下推，R-M4-1）**：混合检索的向量路由 `StoreBackend::knn`（带 `KnnFilter`）下推——SQLite 侧 sqlite-vec（`vec0` 虚拟表余弦 KNN，over-fetch 扩窗后窗内过滤），PG 侧 pgvector（`<=>` 余弦距离 + HNSW 索引 + 迭代扫描，过滤下推进 SQL）；两后端良定义向量上的序与分值一致。
 
 **存储后端上报（M4-B3 / R-M4-2）**：serve 给所有 `/api/*` 响应统一注入只读头 `x-lingtai-storage: sqlite|postgres`（中间件一层，只增不改、向后兼容——既有客户端与验收脚本 grep 断言不受影响；UI 页与 `/mcp` 不带）；`lingtai doctor` 探测该头并在表格后输出一行后端显示，头缺失（M4 前旧版服务端）显示"未知"、不构成 FAIL。
 
@@ -328,10 +327,6 @@ stub 按 system prompt 分派四种固定回执（编码器/审计员/升格器/
 - [ ] **对账归档的回滚方式**（待部署环境验证）：升级后发现规则有误或原件仍需独立存在时——**先把升级 semantic 移出 active**（驳回 archived 或标 conflict），再从被归档原件的详情页"版本历史"回滚到 `upgraded to <id>` 落款之前的版本（UI `回滚到此版` 或 REST `POST /api/memories/{id}/rollback/{version_no}`——rollback 是 archived 复活的唯一正门）。顺序不能反：semantic 仍 active 时先回滚原件，下一轮对账会按幂等语义再次归档它。
 
 脚本 4 段全绿 = **代码就绪**；真 LLM 环境下的三段人工流清单项在完成前保持 **OPEN**。
-
-## Known issues (M2)
-
-- ~~Stop hook 每轮对话结束都全量上传 transcripts（长会话累计为 O(n²) 流量）~~ 已于 M2-2 解决：hook 换到 `SessionEnd`（会话真正结束才上传一次），且服务端 capture 按 `(machine, session_id)` upsert 去重（库迁移 v2 清存量重复行 + 唯一索引），旧版 Stop hook / PreCompact 期间的重复上传也不再累积行。
 
 ## systemd 部署示例（server 侧）
 
