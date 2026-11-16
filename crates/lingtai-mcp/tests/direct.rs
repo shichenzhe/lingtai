@@ -148,6 +148,7 @@ fn embedder_for(base: &str) -> Embedder {
         base_url: base.to_string(),
         model: "test-embed-model".to_string(),
         api_key: None,
+        dims: None,
     })
     .unwrap()
 }

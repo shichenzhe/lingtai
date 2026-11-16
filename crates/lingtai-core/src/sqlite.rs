@@ -274,7 +274,8 @@ impl SqliteStore {
     }
 
     /// 同 [`SqliteStore::open`]，但显式指定向量维度（R-M3-6：vec0 表按
-    /// 此建；配置接线在 M3-4）。既有 vec0 表的维度优先于本参数。
+    /// 此建；M3-4 起由 serve 的 `[llm.embedding] dims` 接线，缺省
+    /// [`DEFAULT_DIMS`]）。既有 vec0 表的维度优先于本参数。
     pub fn open_with_dims(path: &Path, dims: usize) -> anyhow::Result<SqliteStore> {
         // 先注册扩展再开连接（auto extension 只对之后打开的连接生效）
         register_sqlite_vec()?;
@@ -289,10 +290,6 @@ impl SqliteStore {
         let _: String = conn
             .query_row("SELECT vec_version()", [], |r| r.get(0))
             .context("sqlite-vec 扩展不可用（R-M3-3）：vec_version 探针失败")?;
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .context("set journal_mode=WAL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")
-            .context("set foreign_keys=ON")?;
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .context("read user_version")?;

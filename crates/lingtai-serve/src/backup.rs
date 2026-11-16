@@ -36,7 +36,9 @@ fn prune(latest: &Path, keep: usize) {
         Ok(rd) => rd
             .flatten()
             .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|n| n.starts_with("lingtai-") && n.ends_with(".db"))
+            // M3-4（T2 Minor-2）：sqlite 产物 .db 与 pg 的 pg_dump 产物 .dump
+            // 都是快照，统一轮转（sqlite→pg 迁移期同一目录两种产物共存）
+            .filter(|n| n.starts_with("lingtai-") && (n.ends_with(".db") || n.ends_with(".dump")))
             .collect(),
         Err(e) => {
             tracing::warn!(dir = %dir.display(), error = %e, "backup prune: read dir failed");
@@ -118,5 +120,36 @@ mod tests {
             b.join("lingtai-20260102T000000.db").exists(),
             "keep=0 也不得删掉最新快照"
         );
+    }
+
+    /// M3-4（T2 Minor-2）：pg 后端的 pg_dump 产物（.dump）与 sqlite 产物
+    /// （.db）在同一 backups 目录统一轮转（按文件名时间序，keep 计数合并）。
+    #[test]
+    fn prune_rotates_both_db_and_dump_suffixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = dir.path().join("backups");
+        std::fs::create_dir_all(&b).unwrap();
+        for n in [
+            "lingtai-20260101T000000.db",
+            "lingtai-20260102T000000.dump",
+            "lingtai-20260103T000000.db",
+            "lingtai-notes.txt",
+        ] {
+            std::fs::write(b.join(n), b"x").unwrap();
+        }
+        prune(&b.join("lingtai-20260103T000000.db"), 1);
+        assert!(
+            !b.join("lingtai-20260101T000000.db").exists(),
+            "旧 .db 快照应被轮转"
+        );
+        assert!(
+            !b.join("lingtai-20260102T000000.dump").exists(),
+            "旧 .dump 快照应被轮转"
+        );
+        assert!(
+            b.join("lingtai-20260103T000000.db").exists(),
+            "最新快照保留"
+        );
+        assert!(b.join("lingtai-notes.txt").exists(), "无关文件不动");
     }
 }

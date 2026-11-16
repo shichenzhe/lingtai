@@ -63,25 +63,52 @@ pub struct Lingtai {
 }
 
 impl Lingtai {
-    /// 打开（或创建）实例：建数据目录 → 开底账（M3-1：内部造
-    /// [`SqliteStore`]，签名保留；后端配置注入是 T4 的事）→ 开索引并以库
-    /// 为准重建（启动路径为一次性同步 IO，与既有行为一致）。
-    /// 索引目录只是缓存：打开失败时告警、清空重试一次；仍失败则降级为内存空索引
-    /// （检索无命中但不报错），底账与逃生舱（get/export_md/snapshot）不受影响。
-    /// 例外：索引锁被占（另一实例在跑）是运行冲突而非损坏，直接报错且不动目录。
+    /// 打开（或创建）实例：建数据目录 → 开底账（缺省 sqlite——后端注入
+    /// 走 [`Lingtai::open_with_backend`]，M3-4：serve 按 `[storage] backend`
+    /// 选择）→ 开索引并以库为准重建（启动路径为一次性同步 IO，与既有行为
+    /// 一致）。索引目录只是缓存：打开失败时告警、清空重试一次；仍失败则
+    /// 降级为内存空索引（检索无命中但不报错），底账与逃生舱
+    /// （get/export_md/snapshot）不受影响。例外：索引锁被占（另一实例在跑）
+    /// 是运行冲突而非损坏，直接报错且不动目录。
     pub fn open(data_dir: &Path) -> Result<Lingtai> {
         Self::open_with_dims(data_dir, crate::sqlite::DEFAULT_DIMS)
     }
 
     /// 打开（或创建）实例，显式指定向量维度（R-M3-6：sqlite-vec vec0 表
     /// 按 dims 建，缺省 [`crate::sqlite::DEFAULT_DIMS`] = 1024 = bge-m3
-    /// 口径；`[llm.embedding] dims` 配置接线在 M3-4）。其余语义同
+    /// 口径；M3-4 起由 serve 的 `[llm.embedding] dims` 接线）。其余语义同
     /// [`Lingtai::open`]。
     pub fn open_with_dims(data_dir: &Path, dims: usize) -> Result<Lingtai> {
         std::fs::create_dir_all(data_dir)
             .with_context(|| format!("create data dir {}", data_dir.display()))?;
         let store = SqliteStore::open_with_dims(&data_dir.join("lingtai.db"), dims)?;
         let mems = store.list_memories(None, None, None, u32::MAX, 0)?;
+        Self::assemble(data_dir, Arc::new(store), mems)
+    }
+
+    /// 打开（或创建）实例，注入已建好的存储后端（M3-4：serve 工厂按
+    /// `[storage]` 配置造 `PgStore` / `SqliteStore` 后由此挂上门面）。
+    /// PG 等后端数据面全走 async trait，故本构造是 async；`data_dir`
+    /// 仍承载 tantivy 索引缓存与快照产物目录（backend=postgres 时不含
+    /// 库文件本身）。索引语义同 [`Lingtai::open`]。
+    pub async fn open_with_backend(
+        data_dir: &Path,
+        store: Arc<dyn StoreBackend>,
+    ) -> Result<Lingtai> {
+        std::fs::create_dir_all(data_dir)
+            .with_context(|| format!("create data dir {}", data_dir.display()))?;
+        let mems = store.list_memories(None, None, None, u32::MAX, 0).await?;
+        Self::assemble(data_dir, store, mems)
+    }
+
+    /// 组装：以库为源重建索引（损坏清缓存重试一次 / 仍败降内存空索引 /
+    /// 锁被占直报错），挂 embedder/reranker 空槽。两个开门面路径
+    /// （sqlite 同步 / 后端注入 async）共用。
+    fn assemble(
+        data_dir: &Path,
+        store: Arc<dyn StoreBackend>,
+        mems: Vec<Memory>,
+    ) -> Result<Lingtai> {
         let index_dir = data_dir.join("index");
 
         let index = match Self::open_index_dir(&index_dir, &mems) {
@@ -119,7 +146,7 @@ impl Lingtai {
             }
         };
         Ok(Lingtai {
-            store: Arc::new(store),
+            store,
             index,
             data_dir: data_dir.to_path_buf(),
             embedder: RwLock::new(None),
@@ -435,12 +462,18 @@ impl Lingtai {
         export::export_all(self.store.as_ref(), out).await
     }
 
-    /// 库快照：`<data_dir>/backups/lingtai-<yyyyMMddTHHmmss>.db`。
+    /// 库快照：`<data_dir>/backups/lingtai-<yyyyMMddTHHmmss><后端后缀>`
+    /// （sqlite `.db` / pg 的 pg_dump 产物 `.dump`——后缀按后端取，T2
+    /// Minor-2 收编；备份 prune 对两种后缀统一轮转）。
     pub async fn snapshot(&self) -> Result<PathBuf> {
         let dir = self.data_dir.join("backups");
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("create backups dir {}", dir.display()))?;
-        let name = format!("lingtai-{}.db", chrono::Utc::now().format("%Y%m%dT%H%M%S"));
+        let name = format!(
+            "lingtai-{}{}",
+            chrono::Utc::now().format("%Y%m%dT%H%M%S"),
+            self.store.snapshot_suffix()
+        );
         let dst = dir.join(name);
         self.store.snapshot_to(&dst).await?;
         Ok(dst)
@@ -499,6 +532,8 @@ fn is_index_lock_held(e: &anyhow::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use crate::index::MemFilter;
     use crate::model::{MemoryStatus, MemoryType, NewMemory};
 
@@ -600,6 +635,26 @@ mod tests {
         // 快照自包含：可直接作为新库打开并读出记忆
         let s2 = crate::sqlite::SqliteStore::open(&p).unwrap();
         assert_eq!(s2.list_memories(None, None, None, 10, 0).unwrap().len(), 1);
+    }
+
+    /// M3-4 后端注入构造：sqlite 经 `Arc<dyn StoreBackend>` 注入与
+    /// `open_with_dims` 等价；快照后缀取后端默认（`.db`，T2 Minor-2）。
+    #[tokio::test]
+    async fn open_with_backend_accepts_dynamic_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            crate::sqlite::SqliteStore::open_with_dims(&dir.path().join("lingtai.db"), 2).unwrap();
+        let lt = Lingtai::open_with_backend(dir.path(), Arc::new(store))
+            .await
+            .unwrap();
+        let m = lt.add(nm("注入后端同样可写可读")).await.unwrap();
+        assert!(lt.get(&m.id).await.unwrap().is_some());
+        let p = lt.snapshot().await.unwrap();
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("lingtai-") && name.ends_with(".db"),
+            "sqlite 后端快照应保持 .db：{name}"
+        );
     }
 
     #[tokio::test]
@@ -816,6 +871,7 @@ mod hybrid_tests {
             base_url: base.to_string(),
             model: "test-embed-model".to_string(),
             api_key: None,
+            dims: None,
         })
         .unwrap()
     }

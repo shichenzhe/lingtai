@@ -153,16 +153,25 @@ pub struct PgStore {
 }
 
 impl PgStore {
-    /// 连接 + 迁移到最新版本：vector 扩展预检（缺失 → 明确报错，R-M3-3）
-    /// → `schema_migrations` 逐版推进（前向降级守卫与 SQLite 同语义：
-    /// 未来版本的库拒绝降级连接，绝不回写版本号）。
+    /// 连接 + 迁移（池上限缺省 4，测试路径）；serve 侧按
+    /// `[storage.postgres] max_pool` 走 [`PgStore::connect_with_pool`]。
     pub async fn connect(dsn: &str, dims: usize) -> anyhow::Result<PgStore> {
+        Self::connect_with_pool(dsn, dims, 4).await
+    }
+
+    /// 同 [`PgStore::connect`]，但显式指定连接池上限（M3-4：serve 的
+    /// `[storage.postgres] max_pool` 接线；钳 ≥1——0 连接池无法服务任何查询）。
+    pub async fn connect_with_pool(
+        dsn: &str,
+        dims: usize,
+        max_pool: u32,
+    ) -> anyhow::Result<PgStore> {
         anyhow::ensure!(
             (1..=16000).contains(&dims),
             "pg vector dims {dims} 越界（pgvector 支持 1..=16000，R-M3-6）"
         );
         let pool = PgPoolOptions::new()
-            .max_connections(4)
+            .max_connections(max_pool.max(1))
             .connect(dsn)
             .await
             // Important-2（评审）：错误链只含脱敏 DSN——密码不随 anyhow 链
@@ -836,6 +845,12 @@ impl StoreBackend for PgStore {
         }
         Ok(())
     }
+
+    /// pg_dump 自定义格式（-Fc）产物 → `.dump`（T2 Minor-2：门面 snapshot
+    /// 命名与备份 prune 按此后缀）。
+    fn snapshot_suffix(&self) -> &'static str {
+        ".dump"
+    }
 }
 
 /// 事务内把记忆旧行整体 JSON 快照写入 memory_versions（version_no = 既有
@@ -992,26 +1007,52 @@ fn url_credentials(dsn: &str) -> Option<(String, &str, String)> {
     ))
 }
 
+/// keyword 形 DSN 的 token 切分：单引号内的空白不切——`password='a b c'`
+/// 是一个 token（T2-Minor 修复：此前按空白硬切，引号值残片会漏进 pg_dump
+/// argv 并把密码碎片暴露给 ps）。只处理 libpq 单引号字面量这一常用子集
+/// （不做转义/双引号全语法）。
+fn keyword_tokens(dsn: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    for ch in dsn.chars() {
+        match ch {
+            '\'' => {
+                in_quote = !in_quote;
+                cur.push(ch);
+            }
+            c if c.is_whitespace() && !in_quote => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
 /// DSN 中的密码（URL 形取 userinfo 并 percent-decode——sqlx 按 url 语义
-/// 解码后连库，PGPASSWORD 也须是解码后的字面密码；keyword 形取首个
-/// `password=` token 的值）。取不到 → None（凭据由 PGPASSWORD/.pgpass 等
-/// 外部承载，不注入子进程 env）。
+/// 解码后连库，PGPASSWORD 也须是解码后的字面密码；keyword 形取
+/// `password=` token 的值，去包裹单引号）。取不到 → None（凭据由
+/// PGPASSWORD/.pgpass 等外部承载，不注入子进程 env）。
 fn dsn_password(dsn: &str) -> Option<String> {
     if let Some((_, password, _)) = url_credentials(dsn) {
         return Some(percent_decode(password));
     }
-    let rest = dsn.split("password=").nth(1)?;
-    let value = rest
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim_matches('\'');
-    (!value.is_empty()).then_some(value.to_string())
+    let token = keyword_tokens(dsn)
+        .into_iter()
+        .find(|t| t.starts_with("password="))?;
+    let value = token["password=".len()..].trim_matches('\'');
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 /// 剥去 DSN 密码（子进程 argv 用）：URL 形 `user:pass@` → `user@`；
-/// keyword 形删除 `password=` token；无密码 / 不含凭据 → 原样返回。
-/// query 尾部（sslmode 等）原样保留。
+/// keyword 形整 token 删除（引号值内的空格随 token 一并走，不留残片）；
+/// 无密码 / 不含凭据 → 原样返回。query 尾部（sslmode 等）原样保留。
 fn strip_dsn_password(dsn: &str) -> String {
     if let Some((head, _, tail)) = url_credentials(dsn) {
         return format!("{head}@{tail}");
@@ -1019,7 +1060,8 @@ fn strip_dsn_password(dsn: &str) -> String {
     if dsn.find("://").is_some() {
         return dsn.to_string(); // URL 形但无 userinfo 密码：无物可剥
     }
-    dsn.split_whitespace()
+    keyword_tokens(dsn)
+        .into_iter()
         .filter(|token| !token.starts_with("password="))
         .collect::<Vec<_>>()
         .join(" ")
@@ -2166,6 +2208,40 @@ mod dual_tests {
         );
     }
 
+    /// M3-4：门面注入 PG 后端——`Lingtai::snapshot` 产物名按后端取
+    /// `.dump` 后缀（T2 Minor-2），落 `data_dir/backups/`（pg_dump 缺失 →
+    /// skip-warn，两态皆合法）。
+    #[tokio::test]
+    async fn pg_facade_snapshot_names_dump_suffix() {
+        let Some((s, _g)) = pg_only().await else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，门面快照用例跳过");
+            return;
+        };
+        if !tool_runs(&dump_bin()) {
+            eprintln!(
+                "skip-warn [pg]: pg_dump（{}）不可用，门面快照用例跳过",
+                dump_bin()
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let lt = crate::Lingtai::open_with_backend(dir.path(), Arc::new(s))
+            .await
+            .unwrap();
+        let p = lt.snapshot().await.unwrap();
+        assert!(
+            p.starts_with(dir.path().join("backups")),
+            "快照应落 data_dir/backups：{}",
+            p.display()
+        );
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("lingtai-") && name.ends_with(".dump"),
+            "PG 后端快照应为 .dump 产物：{name}"
+        );
+        assert!(std::fs::metadata(&p).unwrap().len() > 0, "快照应落盘非空");
+    }
+
     // ---- 评审修复轮 1：DSN 凭据不泄漏 ----
 
     /// Important-1：pg_dump 子进程 argv 不得含密码字面量（ps 全员可见渠道，
@@ -2296,6 +2372,19 @@ mod dual_tests {
         assert_eq!(
             redact_dsn("host=h password='a b c' dbname=d"),
             "host=h password=***"
+        );
+        // T2-Minor（M3-4 收编）：keyword 形引号含空格密码——token 按引号
+        // 整体切分：strip 不在 argv 留残片、dsn_password 取到全值
+        let kwq =
+            "host=h.example port=5432 dbname=lingtai_test password='a b c' application_name=x";
+        assert_eq!(dsn_password(kwq).as_deref(), Some("a b c"));
+        assert_eq!(
+            strip_dsn_password(kwq),
+            "host=h.example port=5432 dbname=lingtai_test application_name=x"
+        );
+        assert_eq!(
+            redact_dsn(kwq),
+            "host=h.example port=5432 dbname=lingtai_test password=***"
         );
         // 非 DSN 形（如纯 dbname）：恒等透传
         assert_eq!(dsn_password("lingtai_test"), None);

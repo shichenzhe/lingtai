@@ -1,0 +1,57 @@
+# lingtai-serve PG 团队部署模板（M3-4）。使用：拷贝为 config.toml，替换
+# dsn 占位（含密码/库名）后 `lingtai serve --config config.toml`。
+#
+# 部署前提一（R-M3-3）：PG 服务端已装 pgvector 扩展，连接角色有权
+#   CREATE EXTENSION 或由 DBA 预建（`CREATE EXTENSION vector;`）——缺失时
+#   serve 启动即明确报错，不降级。
+# 部署前提二（快照）：部署机 PATH 有 pg_dump（Debian/Ubuntu：
+#   apt install postgresql-client；macOS：brew install libpq 并把
+#   /opt/homebrew/opt/libpq/bin 加入 PATH，或设 PG_DUMP_BIN 指路）。缺失时
+#   serve 启动 warn"快照不可用"、备份循环逐轮跳过——检索/读写不受影响。
+#
+# 启动后能力日志（一行）：`storage=postgres vectors=pgvector`。
+# backend=postgres 而 dsn 缺失/连不上 → 启动明确报错退出，绝不静默回退 sqlite。
+[server]
+bind = "0.0.0.0:8420"
+
+[storage]
+backend = "postgres"
+data_dir = "./data"        # 库在 PG；data_dir 仍承载 tantivy 索引缓存与快照目录
+
+[storage.postgres]
+dsn = "postgresql://lingtai:CHANGE_ME@db.example.internal:5432/lingtai"
+max_pool = 8               # 可选：连接池上限（缺省 8）
+
+[backup]
+strategy = "snapshot"      # PG 侧快照 = pg_dump -Fc 产物（backups/lingtai-*.dump）
+interval_secs = 300
+keep = 24
+
+# ---- 以下可选段与 config.example.toml 的注释示例一致，按需放开 ----
+
+# LLM 能力（整段可选；降级铁则：缺省=能力关闭，不报错）
+# [llm.chat]
+# base_url = "http://127.0.0.1:11434/v1"   # OpenAI 兼容根（含 /v1 前缀，部署方拼好）
+# model = "qwen2.5:14b"
+# api_key = "sk-..."                        # 可选；无鉴权服务可省略
+
+# [llm.embedding]
+# base_url = "http://127.0.0.1:11434/v1"
+# model = "bge-m3"
+# api_key = "sk-..."
+# dims = 1024                               # 可选（R-M3-6）：向量维度，缺省 1024
+#                                           # （bge-m3 口径）——须与模型实际输出一致
+
+# [llm.reranker]                            # 可选精排（M2-9；不配置即不精排）
+# base_url = "http://127.0.0.1:8080"        # TEI 形状服务根：POST {base}/rerank
+# api_key = "sk-..."                        # 可选
+# 注意：仅支持 TEI /rerank 形状（body {query, texts} → [{index, score}]）；
+# 非 TEI 形状的内网 rerank 服务暂不支持（defer）——不配置本段即不精排，不阻塞。
+
+# dream 离线固化（整段可选）：周期把 transcripts 编码为 episodic 记忆，
+# 并随机抽查既有记忆对照底账纠错；未配置 [llm.chat] 时 dream 自动跳过
+# （启动单次 warn，不刷屏）
+# [dream]
+# schedule_secs = 3600      # dream 调度间隔（秒）
+# default_user = "default"  # 编码产出的默认 scope 用户（personal:<user>）
+# audit_sample = 20         # 纠错级每轮随机抽查的 active episodic 条数（0 = 关闭）

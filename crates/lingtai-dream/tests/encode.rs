@@ -398,6 +398,7 @@ async fn encode_spawns_embedding_for_created_memories() {
             base_url: eserver.uri(),
             model: "test-embed-model".into(),
             api_key: None,
+            dims: None,
         })
         .unwrap(),
     ));

@@ -27,6 +27,11 @@ pub struct EmbedCfg {
     pub model: String,
     #[serde(default)]
     pub api_key: Option<String>,
+    /// 向量维度（M3-4 新可选键，R-M3-6）：传给两后端建/校验向量表；
+    /// 缺省 None → 后端缺省 1024（bge-m3 口径）。须与嵌入模型实际输出
+    /// 一致，否则嵌入写入被维度守卫拒绝。
+    #[serde(default)]
+    pub dims: Option<usize>,
 }
 
 /// reranker 配置（`[llm.reranker]`，TEI `/rerank` 形状：只有服务根地址与
@@ -252,6 +257,7 @@ mod tests {
             base_url: base.to_string(),
             model: "test-embed-model".to_string(),
             api_key: None,
+            dims: None,
         }
     }
 

@@ -131,6 +131,7 @@ mod tests {
                 base_url: server.uri(),
                 model: "test-embed-model".into(),
                 api_key: None,
+                dims: None,
             })
             .unwrap(),
         ));

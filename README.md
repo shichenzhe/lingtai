@@ -136,7 +136,12 @@ lingtai watch --dir /path/to/dir --debounce-ms 2000 --pull-secs 30
 bind = "0.0.0.0:8420"     # 监听地址
 
 [storage]
-data_dir = "./data"       # SQLite/tantivy/备份根目录
+backend = "sqlite"        # 存储后端（M3-4）：sqlite（缺省）| postgres（团队部署）
+data_dir = "./data"       # sqlite 库/tantivy 索引/快照目录（postgres 时仍承载索引与快照）
+
+# [storage.postgres]                          # 仅 backend = "postgres" 时消费
+# dsn = "postgresql://user:pass@host:5432/lingtai"  # 必填：缺失或连不上启动即报错，不回退 sqlite
+# max_pool = 8                                # 可选：连接池上限（缺省 8）
 
 [backup]
 strategy = "snapshot"     # M1 仅支持 snapshot
@@ -154,6 +159,8 @@ api_key = "sk-..."                        # 可选；无鉴权服务可省略
 [llm.embedding]
 base_url = "http://127.0.0.1:11434/v1"
 model = "bge-m3"
+dims = 1024                               # 可选（R-M3-6，M3-4）：向量维度，缺省
+                                          # 1024（bge-m3 口径）——须与模型输出一致
 
 [llm.reranker]                            # 可选精排（M2-9）
 base_url = "http://127.0.0.1:8080"        # TEI 形状服务根（POST {base}/rerank）
@@ -190,7 +197,7 @@ watch_scope = "personal:default"       # `lingtai watch` 同步的 scope
 
 配置 `[llm.embedding]` 后，REST `/api/search` 与 MCP `mem_search` 从纯 BM25 升级为**混合检索**（同步 BM25 语义保留在门面 `Lingtai::search`，M1 契约不动；wire 不变，仅排序变优）：
 
-1. **两路召回**：BM25 top30 与向量余弦 top30。向量路先按 MemFilter 过滤候选记忆（type/scope 过滤 + active/pending 可见性——conflict/archived 不得经向量路浮现），再对查询嵌入算余弦。
+1. **两路召回**：BM25 top30 与向量余弦 top30。向量路先按 MemFilter 过滤候选记忆（type/scope 过滤 + active/pending 可见性——conflict/archived 不得经向量路浮现），再对查询嵌入算余弦。knn 固有边界（M3-3 起，两引擎同有、非回归）：候选多于 30 条且 top-30 槽被过滤项占用时，向量路对过滤后集合可能**少召回**——KNN 在过滤前取 top-30，被过滤掉的槽位不回补。
 2. **RRF 融合**：两路 id 列表按 `1/(60+rank)` 求和、降序（k=60）。
 3. **条件精排**：仅配置 `[llm.reranker]` 时，把融合序前 20 条送 TEI 形状的 `/rerank`（`{query, texts}` → `[{index, score}]`）改写顺序；rerank 失败仅 warn、保持融合序。非 TEI 形状的内网 rerank 服务暂不支持——不配置该段即不精排（defer，不阻塞）。
 4. **降级铁则**：未配置 `[llm.embedding]` → 等价纯 BM25；查询嵌入失败 → warn 后纯 BM25；任何检索失败不因向量路而放大。
@@ -283,3 +290,31 @@ WantedBy=multi-user.target
 ```bash
 sudo systemctl daemon-reload && sudo systemctl enable --now lingtai
 ```
+
+## PostgreSQL 团队部署（M3-4）
+
+单机缺省 SQLite（零配置，M1 行为不动）；团队多机共享一套记忆库时切 PG 后端：
+
+```toml
+[storage]
+backend = "postgres"
+data_dir = "./data"      # 索引缓存（tantivy）与快照目录仍落部署机本地盘
+
+[storage.postgres]
+dsn = "postgresql://user:pass@host:5432/lingtai"
+max_pool = 8
+```
+
+完整模板见 `config.server.example.toml`（含 `[llm.*]`/`[dream]` 注释段，拷贝改 dsn 即用）。
+
+**部署前提**：
+
+1. **pgvector 扩展**（R-M3-3）：PG 服务端安装 pgvector，连接角色有权 `CREATE EXTENSION`（或由 DBA 预建）。缺失时 serve 启动即明确报错，不降级。
+2. **pg_dump**（快照）：部署机 PATH 有 pg_dump（`apt install postgresql-client` / `brew install libpq` 后把 `/opt/homebrew/opt/libpq/bin` 加入 PATH，或设 `PG_DUMP_BIN` 指路）。缺失时启动 warn「快照不可用」、备份循环逐轮跳过——检索/读写不受影响。
+
+**行为口径**：
+
+- `backend = "postgres"` 而 dsn 缺失/连不上（或 backend 拼错）→ 启动**明确报错退出**，绝不静默回退 sqlite（连错库比报错更糟，R-M3-1）。
+- 启动能力日志一行：`storage=postgres vectors=pgvector`（sqlite 侧为 `storage=sqlite vectors=sqlite-vec`）——后端在用哪个引擎看这行日志。`lingtai doctor` 不探测后端（连通性检查保持 M2 形态不动，避免扩 wire 面）。
+- 快照产物按后端命名：sqlite `backups/lingtai-*.db`（`VACUUM INTO`）、postgres `backups/lingtai-*.dump`（`pg_dump -Fc`）；备份轮转对两种后缀统一计数（sqlite→pg 迁移期同目录共存也不漏删）。
+- `[llm.embedding] dims`（可选，缺省 1024 = bge-m3 口径）传给两后端建/校验向量表（R-M3-6）：维度在开库时固定，查询向量与库内不符明确报错；**须与嵌入模型实际输出一致**，否则嵌入写入被拒。切维度需重建向量缓存（sqlite 删 `mem_vec` 重建 / PG 重建库后 `lingtai embed` 回填）。

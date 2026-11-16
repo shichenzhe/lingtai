@@ -15,6 +15,8 @@ use std::sync::Arc;
 use anyhow::Context;
 use lingtai_core::Lingtai;
 use lingtai_core::llm::{ChatCfg, EmbedCfg, RerankerCfg};
+use lingtai_core::pg::PgStore;
+use lingtai_core::sqlite::DEFAULT_DIMS;
 use lingtai_core::vector::{Embedder, Reranker};
 use lingtai_mcp::{DirectBackend, MemServer};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -64,7 +66,23 @@ pub struct ServerCfg {
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default)]
 pub struct StorageCfg {
+    /// 存储后端（M3-4，R-M3-1）：`"sqlite"`（缺省，单机零配置）|
+    /// `"postgres"`（团队部署）。未知取值启动报错，不回退缺省。
+    pub backend: String,
     pub data_dir: String,
+    /// PG 参数（仅 `backend = "postgres"` 时消费）。
+    pub postgres: PostgresCfg,
+}
+
+/// PG 部署参数（`[storage.postgres]`，M3-4；模板见 config.server.example.toml）。
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct PostgresCfg {
+    /// PG 连接 DSN；`backend = "postgres"` 必填——缺失或连不上启动即
+    /// 明确报错退出（R-M3-1：不静默回退 sqlite）。
+    pub dsn: Option<String>,
+    /// 连接池上限（可选，钳 ≥1）。
+    pub max_pool: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -87,7 +105,18 @@ impl Default for ServerCfg {
 impl Default for StorageCfg {
     fn default() -> Self {
         Self {
+            backend: "sqlite".into(),
             data_dir: "./data".into(),
+            postgres: PostgresCfg::default(),
+        }
+    }
+}
+
+impl Default for PostgresCfg {
+    fn default() -> Self {
+        Self {
+            dsn: None,
+            max_pool: 8,
         }
     }
 }
@@ -176,9 +205,119 @@ pub fn log_llm_capabilities(cfg: &ServeConfig) {
     }
 }
 
-/// 启动服务：打开数据目录 → 组装 router → `axum::serve`；
-/// 后台 `tokio::spawn` 备份循环与 dream 调度器（未配置 llm.chat 时
-/// dream 单次 warn 后跳过）。优雅退出省略（M1）。
+/// 存储后端种类（M3-4 工厂分流结果；启动能力日志与测试共用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageKind {
+    Sqlite,
+    Postgres,
+}
+
+impl StorageKind {
+    /// 从 `[storage] backend` 解析；未知取值明确报错（拼写错误不得静默
+    /// 落回 sqlite——连错库比报错更糟）。
+    fn parse(s: &str) -> anyhow::Result<Self> {
+        match s {
+            "sqlite" => Ok(Self::Sqlite),
+            "postgres" => Ok(Self::Postgres),
+            other => anyhow::bail!(
+                "未知 storage.backend = \"{other}\"（可选 \"sqlite\" | \"postgres\"）"
+            ),
+        }
+    }
+
+    /// 向量引擎名（启动能力日志一行用）。
+    fn vectors(self) -> &'static str {
+        match self {
+            Self::Sqlite => "sqlite-vec",
+            Self::Postgres => "pgvector",
+        }
+    }
+}
+
+/// 向量维度（R-M3-6）：`[llm.embedding] dims` 可选，缺省 1024
+/// （bge-m3 口径）。传给两后端建/校验向量表；须与嵌入模型输出一致。
+fn embedding_dims(cfg: &ServeConfig) -> usize {
+    cfg.llm
+        .embedding
+        .as_ref()
+        .and_then(|c| c.dims)
+        .unwrap_or(DEFAULT_DIMS)
+}
+
+/// M3-4 存储工厂：按 `[storage]` 配置开 `Lingtai`——缺省 sqlite（单机
+/// 零配置，M1 行为不动）；`backend = "postgres"` 时连 PG 并开门面
+/// （dsn 缺失或连不上 → 明确报错退出，R-M3-1：不静默回退 sqlite）；
+/// 未知 backend 取值同样报错。
+pub async fn open_lingtai(cfg: &ServeConfig) -> anyhow::Result<(Arc<Lingtai>, StorageKind)> {
+    let dims = embedding_dims(cfg);
+    let data_dir = PathBuf::from(&cfg.storage.data_dir);
+    let kind = StorageKind::parse(&cfg.storage.backend)?;
+    let lt = match kind {
+        StorageKind::Sqlite => Lingtai::open_with_dims(&data_dir, dims)
+            .with_context(|| format!("open lingtai sqlite data dir {}", data_dir.display()))?,
+        StorageKind::Postgres => {
+            let pg = &cfg.storage.postgres;
+            let dsn = pg.dsn.as_deref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "storage.backend = \"postgres\" 但 [storage.postgres] dsn 未配置\
+                     （R-M3-1：明确报错退出，不回退 sqlite）"
+                )
+            })?;
+            let store = PgStore::connect_with_pool(dsn, dims, pg.max_pool).await?;
+            Lingtai::open_with_backend(&data_dir, Arc::new(store))
+                .await
+                .with_context(|| {
+                    format!(
+                        "open lingtai on postgres store (data dir {})",
+                        data_dir.display()
+                    )
+                })?
+        }
+    };
+    Ok((Arc::new(lt), kind))
+}
+
+/// 启动存储能力日志（M3-4）：一行 `storage=<backend> vectors=<引擎>`；
+/// postgres 时顺带探 pg_dump 可用性（缺失单次 warn"快照不可用"——
+/// 备份循环此后逐轮跳过并记 error，快照产物依赖 pg_dump）。
+pub fn log_storage_capabilities(kind: StorageKind) {
+    tracing::info!("{}", storage_capability_line(kind));
+    if let StorageKind::Postgres = kind {
+        if !pg_dump_available() {
+            tracing::warn!(
+                "快照不可用：pg_dump 不在 PATH（可安装 postgresql 客户端或设 PG_DUMP_BIN 指路；\
+                 备份循环将逐轮跳过）"
+            );
+        }
+    }
+}
+
+/// 能力日志行（内容单测锁定）。
+fn storage_capability_line(kind: StorageKind) -> String {
+    format!(
+        "storage={} vectors={}",
+        match kind {
+            StorageKind::Sqlite => "sqlite",
+            StorageKind::Postgres => "postgres",
+        },
+        kind.vectors()
+    )
+}
+
+/// pg_dump 可用性探测：`--version` 可跑即视为可用（与 pg.rs `snapshot_to`
+/// 的 `PG_DUMP_BIN` 口径一致）。
+fn pg_dump_available() -> bool {
+    let bin = std::env::var("PG_DUMP_BIN").unwrap_or_else(|_| "pg_dump".to_string());
+    std::process::Command::new(bin)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// 启动服务：按 `[storage]` 工厂开门面（缺省 sqlite / postgres 显式，
+/// M3-4）→ 组装 router → `axum::serve`；后台 `tokio::spawn` 备份循环与
+/// dream 调度器（未配置 llm.chat 时 dream 单次 warn 后跳过）。
+/// 优雅退出省略（M1）。
 pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     if cfg.backup.strategy != "snapshot" {
         tracing::warn!(
@@ -187,13 +326,8 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
         );
     }
     log_llm_capabilities(&cfg);
-    let data_dir = PathBuf::from(&cfg.storage.data_dir);
-    let lt = Arc::new(
-        Lingtai::open(&data_dir)
-            .with_context(|| format!("open lingtai data dir {}", data_dir.display()))?,
-    );
-    // 向量召回 / 精排（M2-9）：按配置注入门面。降级铁则：段缺失=能力关闭；
-    // 配置非法（如坏 URL）按能力关闭处理（单次 warn，不阻断启动）。
+    let (lt, kind) = open_lingtai(&cfg).await?;
+    log_storage_capabilities(kind);
     // 向量召回 / 精排（M2-9）：按配置注入门面。降级铁则：段缺失=能力关闭；
     // 配置非法（如坏 URL）按能力关闭处理（单次 warn，不阻断启动）。
     if let Some(c) = &cfg.llm.embedding {
@@ -239,4 +373,269 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     ));
     axum::serve(listener, app).await.context("axum serve")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lingtai_core::llm::EmbedCfg;
+    use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+
+    fn cfg_with_data_dir(dir: &std::path::Path) -> ServeConfig {
+        let mut cfg = ServeConfig::default();
+        cfg.storage.data_dir = dir.display().to_string();
+        cfg
+    }
+
+    fn parse_cfg(toml: &str) -> ServeConfig {
+        toml::from_str(toml).unwrap()
+    }
+
+    // ---- 配置面：backend 三态 + [storage.postgres] + [llm.embedding] dims ----
+
+    /// 三态其一：缺省 sqlite（R-M3-1）——不写 backend 键时 sqlite，M1 零配置
+    /// 行为与生效键集都不动。
+    #[test]
+    fn config_backend_defaults_to_sqlite() {
+        assert_eq!(ServeConfig::default().storage.backend, "sqlite");
+        let cfg = parse_cfg("[storage]\ndata_dir = \"/tmp/x\"\n");
+        assert_eq!(cfg.storage.backend, "sqlite");
+        assert_eq!(cfg.storage.postgres, PostgresCfg::default());
+        assert_eq!(cfg.storage.data_dir, "/tmp/x");
+    }
+
+    /// 三态其二：postgres + dsn（+ max_pool）完整解析。
+    #[test]
+    fn config_backend_postgres_parses() {
+        let cfg = parse_cfg(
+            "[storage]\nbackend = \"postgres\"\ndata_dir = \"./data\"\n\
+             [storage.postgres]\ndsn = \"postgresql://u:p@h:5432/lingtai\"\nmax_pool = 3\n",
+        );
+        assert_eq!(cfg.storage.backend, "postgres");
+        assert_eq!(
+            cfg.storage.postgres.dsn.as_deref(),
+            Some("postgresql://u:p@h:5432/lingtai")
+        );
+        assert_eq!(cfg.storage.postgres.max_pool, 3);
+    }
+
+    /// `[llm.embedding] dims`（R-M3-6）：可选，缺省 None（工厂取后端缺省）。
+    #[test]
+    fn config_embedding_dims_optional() {
+        let cfg = parse_cfg(
+            "[llm.embedding]\nbase_url = \"http://127.0.0.1:11434/v1\"\nmodel = \"bge-m3\"\n",
+        );
+        assert_eq!(cfg.llm.embedding.as_ref().unwrap().dims, None);
+        let cfg = parse_cfg(
+            "[llm.embedding]\nbase_url = \"http://127.0.0.1:11434/v1\"\n\
+             model = \"bge-m3\"\ndims = 768\n",
+        );
+        assert_eq!(cfg.llm.embedding.as_ref().unwrap().dims, Some(768));
+    }
+
+    // ---- 冻结契约：config.example.toml 零生效键 ----
+
+    /// 递归收集生效键（dotted path；数组元素带 [] 下标）。
+    fn effective_keys(v: &toml::Value, prefix: &str, out: &mut Vec<String>) {
+        match v {
+            toml::Value::Table(t) => {
+                for (k, val) in t {
+                    let path = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{prefix}.{k}")
+                    };
+                    effective_keys(val, &path, out);
+                }
+            }
+            toml::Value::Array(a) => {
+                for item in a {
+                    effective_keys(item, &format!("{prefix}[]"), out);
+                }
+            }
+            _ => out.push(prefix.to_string()),
+        }
+    }
+
+    /// R-M3-1 两半的后一半：accept-m1.sh 以 sed 消费 config.example.toml
+    /// 起 serve，任何新增**生效**键都会弄破冻结验收——本回归锁定 example
+    /// 的生效键集与 M1/M2 完全一致（M3 的 backend/dsn/dims 只能以注释示例）。
+    #[test]
+    fn example_config_effective_keys_frozen() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.example.toml");
+        let raw = std::fs::read_to_string(path).unwrap();
+        let val: toml::Value = toml::from_str(&raw).unwrap();
+        let mut keys = Vec::new();
+        effective_keys(&val, "", &mut keys);
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                "backup.interval_secs",
+                "backup.keep",
+                "backup.strategy",
+                "server.bind",
+                "storage.data_dir",
+            ],
+            "config.example.toml 生效键集必须冻结（新增键请进 config.server.example.toml\
+             或以注释示例）"
+        );
+        // 反序列化到 ServeConfig 也走通：缺省 backend=sqlite（M1 行为不变）
+        let cfg: ServeConfig = toml::from_str(&raw).unwrap();
+        assert_eq!(cfg.storage.backend, "sqlite");
+    }
+
+    /// PG 部署模板（M3-4 交付物）：占位 dsn 可解析，backend/max_pool 就位。
+    #[test]
+    fn server_example_template_parses() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config.server.example.toml"
+        );
+        let raw = std::fs::read_to_string(path).unwrap();
+        let cfg: ServeConfig = toml::from_str(&raw).unwrap();
+        assert_eq!(cfg.storage.backend, "postgres");
+        assert!(cfg.storage.postgres.dsn.is_some(), "模板应带 dsn 占位");
+        assert!(cfg.storage.postgres.max_pool >= 1);
+    }
+
+    // ---- 工厂：backend 分流与报错文案（R-M3-1：明确报错，不静默回退） ----
+
+    /// 三态其三：backend=postgres 而 dsn 缺失 → 明确报错（不碰 PG 即可断言）。
+    #[tokio::test]
+    async fn factory_postgres_without_dsn_errors_clearly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = cfg_with_data_dir(dir.path());
+        cfg.storage.backend = "postgres".into();
+        cfg.storage.postgres.dsn = None;
+        let err = match open_lingtai(&cfg).await {
+            Ok(_) => panic!("backend=postgres 无 dsn 必须报错，不得回退 sqlite"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("dsn"), "报错应指明缺 dsn：{msg}");
+        assert!(msg.contains("postgres"), "{msg}");
+        assert!(msg.contains("回退"), "报错应注明不回退：{msg}");
+    }
+
+    /// 未知 backend 取值：明确报错（拼写错误不得静默落到 sqlite）。
+    #[tokio::test]
+    async fn factory_unknown_backend_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = cfg_with_data_dir(dir.path());
+        cfg.storage.backend = "mysql".into();
+        let err = match open_lingtai(&cfg).await {
+            Ok(_) => panic!("未知 backend 必须报错"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("mysql"), "报错应回显取值：{msg}");
+        assert!(msg.contains("sqlite") && msg.contains("postgres"), "{msg}");
+    }
+
+    /// 缺省 sqlite 走通全路径（M1 行为不动）：开库 + 快照 .db + dims 透传
+    /// （缺省 1024：维度不符的查询向量被 R-M3-6 守卫明确拒绝）。
+    #[tokio::test]
+    async fn factory_sqlite_default_opens_and_wires_dims() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_with_data_dir(dir.path());
+        let (lt, kind) = open_lingtai(&cfg).await.unwrap();
+        assert_eq!(kind, StorageKind::Sqlite);
+        let err = lt.store.knn(&[0.1, 0.2, 0.3], 1).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("dims"),
+            "缺省 dims=1024 应透传到后端（R-M3-6）：{err:#}"
+        );
+        let snap = lt.snapshot().await.unwrap();
+        assert!(
+            snap.file_name().unwrap().to_string_lossy().ends_with(".db"),
+            "sqlite 快照应保持 .db"
+        );
+    }
+
+    /// PG 工厂集成（挂 LINGTAI_TEST_PG_DSN，未设 skip-warn）：自建独立临时库
+    /// ——lingtai-core 的 PG 用例共享 lingtai_test 且以**进程内**锁串行，
+    /// 跨 crate 测试进程无法共享该锁，独立库杜绝互踩。
+    #[tokio::test]
+    async fn factory_pg_backend_integration_env_gated() {
+        let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，PG 工厂集成用例跳过");
+            return;
+        };
+        let admin = sqlx::PgPool::connect(&dsn).await.unwrap();
+        let db = format!("lingtai_test_serve_{}", std::process::id());
+        sqlx::query(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        sqlx::query(&format!("CREATE DATABASE {db}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let isolated = dsn
+            .rsplit_once('/')
+            .map(|(prefix, _)| format!("{prefix}/{db}"))
+            .expect("LINGTAI_TEST_PG_DSN 非 URL 形");
+
+        let mut cfg = ServeConfig::default();
+        cfg.storage.backend = "postgres".into();
+        cfg.storage.postgres.dsn = Some(isolated);
+        cfg.storage.postgres.max_pool = 2;
+        cfg.llm.embedding = Some(EmbedCfg {
+            base_url: "http://127.0.0.1:9/v1".into(),
+            model: "test-embed".into(),
+            api_key: None,
+            dims: Some(2),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        cfg.storage.data_dir = dir.path().display().to_string();
+
+        let (lt, kind) = open_lingtai(&cfg)
+            .await
+            .expect("backend=postgres + dsn 应连上（独立临时库）");
+        assert_eq!(kind, StorageKind::Postgres);
+
+        // dims 经工厂透传（R-M3-6）：[llm.embedding] dims=2 → 维度不符报错
+        let err = lt.store.knn(&[0.1, 0.2, 0.3], 1).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("dims"),
+            "dims=2 应透传到 PG 后端：{err:#}"
+        );
+
+        // 数据面通：add → get（独立库，写不入共享测试库）
+        let m = lt
+            .add(NewMemory {
+                type_: MemoryType::Semantic,
+                scope: "personal:hjx".into(),
+                title: Some("工厂集成".into()),
+                body: "PG 工厂集成测试正文".into(),
+                confidence: 0.8,
+                status: MemoryStatus::Active,
+                tags: vec![],
+                sources: vec![],
+            })
+            .await
+            .unwrap();
+        assert!(lt.get(&m.id).await.unwrap().is_some());
+
+        drop(lt);
+        sqlx::query(&format!("DROP DATABASE {db} WITH (FORCE)"))
+            .execute(&admin)
+            .await
+            .unwrap();
+    }
+
+    // ---- 启动能力日志（M3-4） ----
+
+    #[test]
+    fn storage_capability_line_matches_backend() {
+        assert_eq!(
+            storage_capability_line(StorageKind::Sqlite),
+            "storage=sqlite vectors=sqlite-vec"
+        );
+        assert_eq!(
+            storage_capability_line(StorageKind::Postgres),
+            "storage=postgres vectors=pgvector"
+        );
+    }
 }

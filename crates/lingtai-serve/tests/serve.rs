@@ -594,6 +594,7 @@ fn llm_cfg(chat: bool, embedding: bool) -> ServeConfig {
             base_url: "http://127.0.0.1:11435/v1".into(),
             model: "bge-m3".into(),
             api_key: None,
+            dims: None,
         });
     }
     cfg
@@ -1789,6 +1790,7 @@ fn embedder_for(base: &str) -> Embedder {
         base_url: base.to_string(),
         model: "test-embed-model".to_string(),
         api_key: None,
+        dims: None,
     })
     .unwrap()
 }

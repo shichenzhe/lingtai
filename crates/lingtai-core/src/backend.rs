@@ -134,4 +134,12 @@ pub trait StoreBackend: Send + Sync {
     /// 导出独立快照到 `dst`（SQLite 为 `VACUUM INTO` 产物；PG 侧为
     /// pg_dump 产物，T2）；目标已存在时先删除，父目录缺失时先创建。
     async fn snapshot_to(&self, dst: &Path) -> anyhow::Result<()>;
+
+    /// 快照产物文件后缀（含点；M3-4 / T2 Minor-2）：门面
+    /// [`crate::Lingtai::snapshot`] 的命名与备份 prune 的过滤按后端取
+    /// （sqlite `.db`、pg 的 pg_dump 自定义格式 `.dump`）。同步默认方法，
+    /// 后端按自身快照产物形态覆盖。
+    fn snapshot_suffix(&self) -> &'static str {
+        ".db"
+    }
 }
