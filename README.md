@@ -6,7 +6,7 @@ LingTai 是面向个人与团队的 Agent 记忆中枢服务：以 SQLite 为唯
 
 ## 架构总览
 
-五层结构：**L0 底账层**为 SQLite（WAL），存 memories / memory_versions / transcripts / events / memory_vectors（向量缓存，v4），配快照备份与 Markdown 导出逃生舱；**L1 服务层**是 `lingtai serve`（REST + MCP streamable-http + 只读 Web UI + 备份循环），为唯一写入点，检索基于 tantivy BM25（jieba 中文分词），配置 `[llm.embedding]` 后升级为混合检索（BM25 + 向量余弦 + RRF 融合 + 条件精排，M2-9）；**L2 提炼层**（后续里程碑）做会话流水→情景→语义/程序的离线提炼与纠错；**L3 适配层**面向 Claude Code / Codex / Cursor 等，MCP 为主、文件标准兜底（本仓库交付 `lingtai local` 本地网关与 Claude Code 接入物）；**L4 治理层**（后续里程碑）做资产化、所有权与 ACL。索引目录与导出 Markdown 均为可随时重建的视图，损坏即重建。
+五层结构：**L0 底账层**为 SQLite（WAL），存 memories / memory_versions / transcripts / events / mem_vec（向量缓存，v5 起为 sqlite-vec vec0 虚拟表），配快照备份与 Markdown 导出逃生舱；**L1 服务层**是 `lingtai serve`（REST + MCP streamable-http + 只读 Web UI + 备份循环），为唯一写入点，检索基于 tantivy BM25（jieba 中文分词），配置 `[llm.embedding]` 后升级为混合检索（BM25 + 向量余弦 + RRF 融合 + 条件精排，M2-9）；**L2 提炼层**（后续里程碑）做会话流水→情景→语义/程序的离线提炼与纠错；**L3 适配层**面向 Claude Code / Codex / Cursor 等，MCP 为主、文件标准兜底（本仓库交付 `lingtai local` 本地网关与 Claude Code 接入物）；**L4 治理层**（后续里程碑）做资产化、所有权与 ACL。索引目录与导出 Markdown 均为可随时重建的视图，损坏即重建。
 
 Workspace 布局（cargo workspace，Rust 1.85 / edition 2024）：
 
@@ -204,9 +204,9 @@ lingtai embed                # 全库缺向量行分批（32/批）嵌入
 lingtai embed --batch 8
 ```
 
-向量与索引同为**可重建缓存**：向量行存在 SQLite `memory_vectors` 表（库迁移 v4，`INSERT OR REPLACE` 覆盖式 upsert），删表后 `lingtai embed` 即可全量重建。
+向量与索引同为**可重建缓存**：向量行存在 SQLite `mem_vec` 表（库迁移 v5 起为 sqlite-vec `vec0` 虚拟表，维度在开库时固定、默认 1024 = bge-m3 口径），删表后 `lingtai embed` 即可全量重建。
 
-**规模说明与优化位**：向量路目前每次查询全量载入 `memory_vectors`（`get_all_vectors`，纯内存余弦），适合个人/小团队量级（万级记忆 × 千维向量在秒级内）；后续优化位——SQLite 向量扩展（sqlite-vec / FAISS 索引 / ANN）替换全量扫描，接口不变（`StoreBackend::get_all_vectors` 单点收口）。Web UI 搜索页（`/`）暂保留同步 BM25（后续切 hybrid）。
+**向量引擎（M3-3）**：混合检索的向量路由 `StoreBackend::knn` 下推——SQLite 侧 sqlite-vec（`vec0` 虚拟表余弦 KNN），PG 侧 pgvector（`<=>` 余弦距离 + HNSW 索引）；两后端良定义向量上的序与分值一致。`get_all_vectors` 保留（backfill 判重与工具路径）。Web UI 搜索页（`/`）暂保留同步 BM25（后续切 hybrid）。
 
 ## M1 验收口径
 

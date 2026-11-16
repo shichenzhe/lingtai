@@ -108,6 +108,14 @@ pub trait StoreBackend: Send + Sync {
     /// 全部向量行 `(memory_id, dim, vec)`，按 memory_id 升序；坏行跳过。
     async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>>;
 
+    /// KNN 余弦近邻（M3-3）：`query_vec` 对库内向量取 top-k，返回
+    /// `(memory_id, cosine_score)` 按 score 降序（同分 id 升序，确定性）。
+    /// 由各后端原生向量引擎下推（PG：pgvector `<=>` + HNSW；SQLite：
+    /// sqlite-vec vec0 虚拟表），替代内存全量余弦。查询维度与库内固定
+    /// 维度不符 → 明确报错（R-M3-6）；零向量（余弦无定义）score 记 0.0
+    /// （与 [`crate::vector::cosine`] 的零范数守卫同语义）。
+    async fn knn(&self, query_vec: &[f32], k: usize) -> anyhow::Result<Vec<(String, f32)>>;
+
     /// 无向量行的记忆 id（按 id 升序、至多 `limit` 条）——backfill 的扫描入口。
     async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>>;
 

@@ -101,7 +101,8 @@ mod tests {
     #[tokio::test]
     async fn embed_backfills_via_real_serve_and_is_idempotent() {
         let data = tempfile::tempdir().unwrap();
-        let lt = Arc::new(lingtai_core::Lingtai::open(data.path()).unwrap());
+        // dims=2：嵌入 mock 为 2 维（R-M3-6：vec0 表维度 open 时固定）
+        let lt = Arc::new(lingtai_core::Lingtai::open_with_dims(data.path(), 2).unwrap());
         for i in 0..3 {
             lt.add(NewMemory {
                 type_: MemoryType::Episodic,

@@ -370,7 +370,8 @@ use lingtai_core::vector::Embedder;
 #[tokio::test]
 async fn encode_spawns_embedding_for_created_memories() {
     let dir = tempfile::tempdir().unwrap();
-    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // dims=2：嵌入 mock 为 2 维（R-M3-6：vec0 表维度 open 时固定）
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
     upsert(
         &lt,
         "s-1",

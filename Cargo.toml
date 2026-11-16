@@ -12,6 +12,7 @@ license = "Proprietary"
 tokio = { version = "1", features = ["full"] }
 axum = "0.8"
 rusqlite = { version = "0.32", features = ["bundled"] }
+sqlite-vec = "0.1.9"
 tantivy = "0.24"
 jieba-rs = "0.7"
 serde = { version = "1", features = ["derive"] }

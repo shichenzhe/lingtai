@@ -3,10 +3,11 @@
 //! 不用 `query!` 宏，编译期不连库）。
 //!
 //! 迁移双轨：`schema_migrations(version BIGINT PRIMARY KEY)` 逐版推进，
-//! v1..v4 与 SQLite `user_version` 链语义等价（v1 基础表——tags/sources 用
+//! v1..v5 与 SQLite `user_version` 链语义等价（v1 基础表——tags/sources 用
 //! JSONB、ULID TEXT 主键、时间列 timestamptz；v2 transcripts 按
 //! (machine, session_id) 去重 + 唯一索引；v3 dream_state；v4 memory_vectors
-//! ——pgvector 形态一次到位，`embedding vector(<dims>)`，HNSW 索引 T3 建）。
+//! ——pgvector 形态一次到位，`embedding vector(<dims>)`；v5 HNSW 余弦
+//! 索引 `vector_cosine_ops`，KNN `ORDER BY embedding <=> $1 LIMIT k` 吃序）。
 //!
 //! 时间映射：PG timestamptz ↔ [`Memory`] 的 RFC3339 字符串（读出统一
 //! 格式化为固定 9 位纳秒形式，与 SQLite 同形，字典序 = 时间序）。
@@ -35,8 +36,8 @@ use crate::model::{
 use crate::sqlite::{SnapshotRow, illegal_archived_msg, memory_snapshot_json, new_ulid};
 
 /// 当前 schema 版本（`schema_migrations` 最大已应用版本，与 SQLite
-/// [`crate::sqlite::SCHEMA_VERSION`] 同步 = 4）。
-pub const SCHEMA_VERSION: i64 = 4;
+/// [`crate::sqlite::SCHEMA_VERSION`] 同步 = 5）。
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// memories 表查询列（与 [`row_to_memory`] 的列名对应）。
 const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
@@ -101,8 +102,7 @@ const MIGRATE_V3: &[&str] = &["CREATE TABLE IF NOT EXISTS dream_state (
     )"];
 
 /// v4（M2-9，pgvector 形态一次到位）：`embedding vector(<dims>)`——维度由
-/// connect 固定（R-M3-6），插入不符维度 PG 直接拒绝；HNSW 索引 T3 建，
-/// 本版只建列。
+/// connect 固定（R-M3-6），插入不符维度 PG 直接拒绝。
 fn migrate_v4_sql(dims: usize) -> String {
     format!(
         "CREATE TABLE IF NOT EXISTS memory_vectors (
@@ -111,6 +111,21 @@ fn migrate_v4_sql(dims: usize) -> String {
       embedding vector({dims}) NOT NULL
     )"
     )
+}
+
+/// v5（M3-3）：KNN 余弦近邻的 HNSW 索引（vector_cosine_ops）——
+/// `ORDER BY embedding <=> $1 LIMIT k` 由索引吃序。pgvector hnsw 索引
+/// 上限 2000 维：超界不建索引（KNN 顺序扫描仍可用），避免 connect 的
+/// 合法维度域（1..=16000）在迁移链中途炸库；`IF NOT EXISTS` 幂等。
+fn migrate_v5_sqls(dims: usize) -> Vec<String> {
+    if dims > 2000 {
+        return Vec::new();
+    }
+    vec![
+        "CREATE INDEX IF NOT EXISTS idx_memory_vectors_embedding_hnsw
+      ON memory_vectors USING hnsw (embedding vector_cosine_ops)"
+            .to_string(),
+    ]
 }
 
 /// 迁移步列表：`(版本, 语句集)`，按序逐版套用；每版一个事务
@@ -122,6 +137,7 @@ fn migration_steps(dims: usize) -> Vec<(i64, Vec<String>)> {
         (2, collect(MIGRATE_V2)),
         (3, collect(MIGRATE_V3)),
         (4, vec![migrate_v4_sql(dims)]),
+        (5, migrate_v5_sqls(dims)),
     ]
 }
 
@@ -682,6 +698,46 @@ impl StoreBackend for PgStore {
             .collect()
     }
 
+    /// KNN 余弦近邻（M3-3）：`ORDER BY embedding <=> $1 LIMIT k` 下推
+    /// （HNSW 索引吃序；`<=>` = 余弦距离，score = 1 - distance）。零向量
+    /// 距离为 NaN（pgvector 口径）→ score 记 0.0（与内存版 cosine 零范数
+    /// 守卫同语义）；实测 pgvector 0.8.7 的 HNSW 索引扫描会丢弃 NaN 距离
+    /// 行（顺序扫描则返回、排末位）——良定义向量的序与值不受影响，零向
+    /// 量行的取舍差异记入任务报告。随后按 (score desc, id asc) 重排，
+    /// 保证与 SQLite 后端在良定义结果上逐条一致。
+    async fn knn(&self, query_vec: &[f32], k: usize) -> anyhow::Result<Vec<(String, f32)>> {
+        anyhow::ensure!(
+            query_vec.len() == self.dims,
+            "query vector dim {} != configured dims {} (R-M3-6: dims fixed at connect)",
+            query_vec.len(),
+            self.dims
+        );
+        let rows = sqlx::query(
+            "SELECT memory_id, 1 - (embedding <=> $1::text::vector) AS score
+             FROM memory_vectors
+             ORDER BY embedding <=> $1::text::vector
+             LIMIT $2",
+        )
+        .bind(vec_to_pg_text(query_vec))
+        .bind(k as i64)
+        .fetch_all(&self.pool)
+        .await
+        .context("knn query")?;
+        let mut out: Vec<(String, f32)> = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let id: String = r.try_get(0).context("knn decode memory_id")?;
+            let score: f64 = r.try_get(1).context("knn decode score")?;
+            let score = if score.is_nan() { 0.0 } else { score };
+            out.push((id, score as f32));
+        }
+        out.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        Ok(out)
+    }
+
     /// sources 数组中存在以 `prefix` 开头元素的记忆 id（按 id 升序）。
     /// jsonb_array_elements_text 展开 + starts_with 前缀比较（无 LIKE
     /// 通配语义，与 SQLite 版 substr 比较同口径）。
@@ -1030,7 +1086,8 @@ mod dual_tests {
 
     async fn harness() -> Harness {
         let dir = tempfile::tempdir().unwrap();
-        let sqlite = SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
+        // dims=2 与 PG 侧 connect(dsn, 2) 对齐（KNN 双后端同维度断言）
+        let sqlite = SqliteStore::open_with_dims(&dir.path().join("lingtai.db"), 2).unwrap();
         let mut cases = vec![("sqlite", Arc::new(sqlite) as Arc<dyn StoreBackend>)];
         let mut guard = None;
         match std::env::var("LINGTAI_TEST_PG_DSN") {
@@ -1696,6 +1753,123 @@ mod dual_tests {
         }
     }
 
+    // ---- M3-T3：KNN 双后端参数化（同一断言集，sqlite-vec / pgvector 都绿） ----
+
+    /// 已知向量集（近/远/正交/零，dim=2）+ 查询向量 [0.95, 0.15]：
+    /// top-k 序与余弦值双后端一致（容差 1e-5）。零向量（余弦无定义）
+    /// 与正交向量同记 0.0 分；同分尾部不比引擎原生序，断言集合相等。
+    #[tokio::test]
+    async fn knn_topk_order_and_scores_across_backends() {
+        let h = harness().await;
+        let query = [0.95f32, 0.15];
+        for (name, b) in &h.cases {
+            // 空库：空结果（不报错）
+            assert!(
+                b.knn(&query, 4).await.unwrap().is_empty(),
+                "[{name}] 空库 KNN 应为空"
+            );
+
+            let near = b.add_memory(&nm("近邻：连接池正文")).await.unwrap();
+            let far = b.add_memory(&nm("远邻：前端构建正文")).await.unwrap();
+            let orth = b.add_memory(&nm("正交：饮食记录正文")).await.unwrap();
+            let zero = b.add_memory(&nm("零向量：空转正文")).await.unwrap();
+            let near_vec = [0.99f32, 0.1];
+            let far_vec = [0.1f32, 0.99];
+            let orth_vec = [-0.15f32, 0.95]; // 与查询点积 = 0 → 余弦 0
+            b.upsert_vector(&near.id, 2, &near_vec).await.unwrap();
+            b.upsert_vector(&far.id, 2, &far_vec).await.unwrap();
+            b.upsert_vector(&orth.id, 2, &orth_vec).await.unwrap();
+            b.upsert_vector(&zero.id, 2, &[0.0, 0.0]).await.unwrap();
+
+            // 期望分值（与内存版 cosine 同式计算；零向量 → 0.0 守卫）
+            let expect_near = crate::vector::cosine(&query, &near_vec);
+            let expect_far = crate::vector::cosine(&query, &far_vec);
+            assert!(expect_near > 0.99 && expect_far > 0.2 && expect_far < 0.3);
+
+            let top = b.knn(&query, 4).await.unwrap();
+            // 零向量行（余弦无定义）的返回是引擎语义分叉点：sqlite-vec
+            // 返回该行（NULL 距离 → 0.0 分）；pgvector 的 HNSW 索引扫描
+            // 丢弃 NaN 距离行（实测 pgvector 0.8.7，顺序扫描则返回）。
+            // 良定义部分（近/远/正交）双后端序与值必须逐条一致。
+            assert!(
+                top.len() == 3 || top.len() == 4,
+                "[{name}] k=4 返回 {:#?}",
+                top
+            );
+            let ids: Vec<&str> = top.iter().map(|(id, _)| id.as_str()).collect();
+            assert_eq!(ids[0], near.id, "[{name}] 最近邻应排首位");
+            assert_eq!(ids[1], far.id, "[{name}] 次近邻应排第二");
+            // 尾部（正交 ≈0 分 + 可能的零向量 0.0 分）：同为 ≈0 分集合，
+            // 断言集合与分值而非次序（引擎对零向量行的取舍不同）
+            let tail: std::collections::HashSet<&str> = ids[2..].iter().copied().collect();
+            let mut expect_tail = vec![orth.id.as_str()];
+            if top.len() == 4 {
+                expect_tail.push(zero.id.as_str());
+            }
+            assert_eq!(
+                tail,
+                expect_tail.into_iter().collect(),
+                "[{name}] 尾部应为正交（+ sqlite 含零向量行）"
+            );
+            for (id, score) in &top {
+                let expect = if id == &near.id {
+                    expect_near
+                } else if id == &far.id {
+                    expect_far
+                } else {
+                    0.0 // 正交 ≈ 0、零向量 → 0.0（容差内一致）
+                };
+                assert!(
+                    (score - expect).abs() <= 1e-5,
+                    "[{name}] {id} score {score} 偏离期望 {expect}"
+                );
+            }
+
+            // k=2：只取两近邻（严格正分，无同分边界，双后端逐条一致）
+            let top2 = b.knn(&query, 2).await.unwrap();
+            let ids2: Vec<&str> = top2.iter().map(|(id, _)| id.as_str()).collect();
+            assert_eq!(
+                ids2,
+                vec![near.id.as_str(), far.id.as_str()],
+                "[{name}] k=2"
+            );
+        }
+    }
+
+    /// 零查询向量（余弦无定义）：pgvector 返回 NaN 距离、sqlite-vec 返回
+    /// NULL 距离——knn 统一映射为 0.0 分，双后端同语义。
+    #[tokio::test]
+    async fn knn_zero_query_vector_maps_to_zero_scores() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let m1 = b.add_memory(&nm("零查询命中一")).await.unwrap();
+            let m2 = b.add_memory(&nm("零查询命中二")).await.unwrap();
+            b.upsert_vector(&m1.id, 2, &[0.99, 0.1]).await.unwrap();
+            b.upsert_vector(&m2.id, 2, &[0.1, 0.99]).await.unwrap();
+            let top = b.knn(&[0.0, 0.0], 2).await.unwrap();
+            assert_eq!(top.len(), 2, "[{name}] 零查询不丢行");
+            for (id, score) in &top {
+                assert!(
+                    score.abs() <= 1e-5,
+                    "[{name}] {id} 零查询应记 0.0 分，得 {score}"
+                );
+            }
+        }
+    }
+
+    /// R-M3-6：查询向量维度与库内固定维度不符 → 明确报错（两后端同口径）。
+    #[tokio::test]
+    async fn knn_rejects_dim_mismatch() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let err = b.knn(&[0.1, 0.2, 0.3], 1).await.unwrap_err();
+            assert!(
+                format!("{err:#}").contains("dims"),
+                "[{name}] R-M3-6 维度不符应明确报错：{err:#}"
+            );
+        }
+    }
+
     // ---- 快照（trait 契约：产物存在非空；恢复语义各后端独测） ----
 
     #[tokio::test]
@@ -1753,7 +1927,7 @@ mod dual_tests {
                 .iter()
                 .map(|r| r.try_get::<i64, _>(0).unwrap())
                 .collect();
-        assert_eq!(versions, vec![1, 2, 3, 4], "逐版记账");
+        assert_eq!(versions, vec![1, 2, 3, 4, 5], "逐版记账（v5 = HNSW 索引）");
         let m = s.add_memory(&nm("全链迁移后的首条记忆")).await.unwrap();
         s.upsert_vector(&m.id, 2, &[0.99, 0.1]).await.unwrap();
 
@@ -1832,6 +2006,84 @@ mod dual_tests {
         assert!(
             format!("{err:#}").contains("dims"),
             "R-M3-6 维度不符应明确报错：{err:#}"
+        );
+    }
+
+    /// M3-T3 v5：connect 建 HNSW 余弦索引（vector_cosine_ops；pgvector
+    /// hnsw 索引上限 2000 维，超界跳过建索引、KNN 走顺序扫描——本用例
+    /// dims=2 在界内，必须建出）。
+    #[tokio::test]
+    async fn pg_hnsw_index_created_at_connect() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，HNSW 用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let s = PgStore::connect(&dsn, 2).await.unwrap();
+        let n: i64 = sqlx::query(
+            "SELECT count(*) FROM pg_indexes i
+             JOIN pg_class c ON c.relname = i.indexname
+             JOIN pg_am a ON a.oid = c.relam
+             WHERE i.tablename = 'memory_vectors' AND a.amname = 'hnsw'",
+        )
+        .fetch_one(&s.pool)
+        .await
+        .unwrap()
+        .try_get(0)
+        .unwrap();
+        assert!(n >= 1, "connect 应在 memory_vectors 上建 HNSW 索引");
+        let def: String = sqlx::query(
+            "SELECT indexdef FROM pg_indexes
+             WHERE tablename = 'memory_vectors' AND indexdef LIKE '%hnsw%'",
+        )
+        .fetch_one(&s.pool)
+        .await
+        .unwrap()
+        .try_get(0)
+        .unwrap();
+        assert!(
+            def.contains("vector_cosine_ops"),
+            "HNSW 索引应为余弦算子类：{def}"
+        );
+    }
+
+    /// R-M3-3：无 vector 扩展的库 connect → 明确报错（不静默降级）。
+    /// 容器 lingtai_noext scratch 库 + 无权角色 lingtai_ro 实测
+    /// （pgvector/pgvector 镜像内扩展文件常在，`lingtai` 超管能自行
+    /// CREATE EXTENSION——真"不可用"场景须以无 CREATE 权限角色复现：
+    /// `CREATE EXTENSION` → permission denied → connect 的 R-M3-3 报错）。
+    #[tokio::test]
+    async fn pg_connect_fails_without_vector_extension() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，扩展缺失用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        // 库名段 → lingtai_noext；凭据 → lingtai_ro（R-M3-7 测试环境预备：
+        // 仅 CONNECT 权限角色，CREATE EXTENSION 必被服务端拒绝）
+        let (base, creds_ok) = match dsn.rfind('/') {
+            Some(i) => (
+                format!("{}/lingtai_noext", &dsn[..i]),
+                dsn.contains("lingtai:lingtai@"),
+            ),
+            None => panic!("LINGTAI_TEST_PG_DSN 非预期 URL 形：{dsn}"),
+        };
+        if !creds_ok {
+            eprintln!(
+                "skip-warn: LINGTAI_TEST_PG_DSN 凭据非 lingtai:lingtai，\
+                       无权角色派生不出，扩展缺失用例跳过"
+            );
+            return;
+        }
+        let noext = base.replacen("lingtai:lingtai@", "lingtai_ro:lingtai_ro@", 1);
+        let err = match PgStore::connect(&noext, 2).await {
+            Ok(_) => panic!("无 vector 扩展（无权角色）的库必须 connect 报错"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("R-M3-3") && msg.contains("vector"),
+            "扩展缺失应明确报错（R-M3-3）：{msg}"
         );
     }
 

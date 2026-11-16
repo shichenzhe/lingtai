@@ -155,7 +155,8 @@ fn embedder_for(base: &str) -> Embedder {
 #[tokio::test]
 async fn direct_add_embeds_after_add() {
     let dir = tempfile::tempdir().unwrap();
-    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // dims=2：嵌入 mock 为 2 维（R-M3-6：vec0 表维度 open 时固定）
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/embeddings"))
@@ -198,7 +199,8 @@ async fn direct_search_uses_hybrid_vector_recall() {
     // 语义近邻场景（与 core/REST 同款）：查询与 A 零 BM25 重叠，
     // mem_search 切 hybrid 后应经向量路召回 A
     let dir = tempfile::tempdir().unwrap();
-    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // dims=2：种子向量与查询嵌入 mock 均为 2 维（R-M3-6）
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
     let a = lt
         .add(NewMemory {
             type_: Ty::Semantic,

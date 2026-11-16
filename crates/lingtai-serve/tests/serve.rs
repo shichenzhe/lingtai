@@ -1793,9 +1793,10 @@ fn embedder_for(base: &str) -> Embedder {
     .unwrap()
 }
 
-/// 建 state 并挂 embedder（返回 lt 供断言）。
+/// 建 state 并挂 embedder（返回 lt 供断言）。dims=2：全部嵌入 mock 与
+/// 手工种子向量均为 2 维（R-M3-6：vec0 表维度 open 时固定）。
 fn state_with_embedder(dir: &Path, embedder: Option<Embedder>) -> (Arc<Lingtai>, axum::Router) {
-    let lt = Arc::new(Lingtai::open(dir).unwrap());
+    let lt = Arc::new(Lingtai::open_with_dims(dir, 2).unwrap());
     lt.set_embedder(embedder);
     let backend = Arc::new(DirectBackend {
         lt: lt.clone(),

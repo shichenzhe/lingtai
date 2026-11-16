@@ -1,7 +1,8 @@
 //! SQLite 底账 DAO（[`StoreBackend`] 的内置缺省实现）：memories /
 //! memory_versions / transcripts / events 四张表 + dream_state 水位键值表
-//! （v3，M2-4 dream 离线固化用）+ memory_vectors 向量缓存表（v4，M2-9
-//! 向量召回用）。
+//! （v3，M2-4 dream 离线固化用）+ mem_vec 向量缓存（v5，M3-3 起为
+//! sqlite-vec vec0 虚拟表，余弦 KNN 由扩展下推；v4 时代的 memory_vectors
+//! BLOB 表在 v5 迁移中无损搬入后删除）。
 //!
 //! 约定：`open` 即迁移（WAL + foreign_keys + `PRAGMA user_version` 逐版本
 //! 推进，当前 = [`SCHEMA_VERSION`]）；ID 为小写 ULID；时间戳为 RFC3339 UTC
@@ -70,7 +71,12 @@ const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tag
                            created_at, modified_at, last_accessed_at";
 
 /// 当前 schema 版本（`PRAGMA user_version`）。
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
+
+/// 缺省向量维度（R-M3-6：bge-m3 口径 1024）。sqlite-vec vec0 表按
+/// open 时的 dims 建（[`SqliteStore::open_with_dims`]）；既有表的维度
+/// 是事实源——以不同 dims 重开旧库时采用表内维度，读/回填路径不炸。
+pub const DEFAULT_DIMS: usize = 1024;
 
 /// v2 迁移（清偿 M1 裁定债 FR-2）：transcripts 按 (machine, session_id) 去重
 /// （重复组保留 id 最大 = 最新一行）并建唯一索引，之后由
@@ -96,7 +102,8 @@ CREATE TABLE IF NOT EXISTS dream_state (
 
 /// v4 迁移（M2-9）：向量缓存表（memory_id → dim + f32 小端 BLOB）。
 /// 向量与全文索引同为可重建缓存：删表重开后由 backfill 补齐。
-/// `IF NOT EXISTS` 幂等。
+/// `IF NOT EXISTS` 幂等。（v5 迁移把行搬进 sqlite-vec vec0 表后删本表；
+/// 保留此步以维持 v0 库的完整迁移链。）
 const MIGRATE_V4: &str = "
 CREATE TABLE IF NOT EXISTS memory_vectors (
   memory_id TEXT PRIMARY KEY REFERENCES memories(id),
@@ -115,6 +122,132 @@ pub struct SqliteStore {
 
 struct StoreInner {
     conn: std::sync::Mutex<rusqlite::Connection>,
+    /// 向量维度（R-M3-6）：open 时固定为 vec0 表实际维度（既有表优先于
+    /// open 参数），upsert/knn 的维度校验以此为准。
+    dims: usize,
+}
+
+/// 进程级一次性注册 sqlite-vec 自动扩展（crate 官方加载方式：静态链接
+/// C 扩展 + `sqlite3_auto_extension`，之后本进程打开的每个连接都装载
+/// vec0 模块）。R-M3-3：注册失败或探针失败 → open 明确报错，不静默
+/// 降内存余弦。
+static SQLITE_VEC_ONCE: std::sync::Once = std::sync::Once::new();
+static SQLITE_VEC_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn register_sqlite_vec() -> anyhow::Result<()> {
+    SQLITE_VEC_ONCE.call_once(|| {
+        // 与 sqlite-vec crate 自带 rusqlite 测试同一加载形态
+        #[allow(clippy::missing_transmute_annotations)]
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_auto_extension(Some(std::mem::transmute(
+                sqlite_vec::sqlite3_vec_init as *const (),
+            )))
+        };
+        SQLITE_VEC_OK.store(
+            rc == rusqlite::ffi::SQLITE_OK,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    });
+    anyhow::ensure!(
+        SQLITE_VEC_OK.load(std::sync::atomic::Ordering::Relaxed),
+        "sqlite-vec 扩展注册失败（R-M3-3）：向量引擎不可用，拒绝打开库"
+    );
+    Ok(())
+}
+
+/// v5 迁移（M3-3）：向量缓存从 memory_vectors BLOB 表迁 sqlite-vec vec0
+/// 虚拟表（`memory_id TEXT PRIMARY KEY, embedding float[dims]
+/// distance_metric=cosine`，dims 取 [`resolve_vec_dims`] 事实源优先级）。
+/// 维度匹配行无损搬入（NOT EXISTS 守卫：崩溃重跑只补缺失行——vec0 不
+/// 支持 INSERT OR REPLACE/UPSERT）；维度不符行被弃（向量是可重建缓存，
+/// embed 回填兜底）；迁移后删旧表（preflight 裁定）。单事务，可安全重跑。
+fn migrate_v5(conn: &Connection, open_dims: usize) -> anyhow::Result<()> {
+    let dims = resolve_vec_dims(conn, open_dims)?;
+    let legacy_exists = table_exists(conn, "memory_vectors")?;
+    conn.execute_batch("BEGIN")?;
+    let inner = || -> anyhow::Result<()> {
+        conn.execute_batch(&format!(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS mem_vec USING vec0(\
+             memory_id TEXT PRIMARY KEY, embedding float[{dims}] distance_metric=cosine)"
+        ))
+        .context("create mem_vec (vec0)")?;
+        if legacy_exists {
+            conn.execute(
+                &format!(
+                    "INSERT INTO mem_vec (memory_id, embedding)
+                     SELECT mv.memory_id, mv.vec FROM memory_vectors mv
+                     WHERE mv.dim = {dims} AND length(mv.vec) = {bytes}
+                       AND NOT EXISTS (
+                         SELECT 1 FROM mem_vec v WHERE v.memory_id = mv.memory_id
+                       )",
+                    bytes = dims * 4,
+                ),
+                [],
+            )
+            .context("copy legacy vectors into mem_vec")?;
+            conn.execute_batch("DROP TABLE IF EXISTS memory_vectors")
+                .context("drop legacy memory_vectors")?;
+        }
+        Ok(())
+    };
+    match inner() {
+        Ok(()) => conn.execute_batch("COMMIT").context("commit v5 migration"),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+/// 表是否存在于 sqlite_master。
+fn table_exists(conn: &Connection, name: &str) -> anyhow::Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![name],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+/// 向量维度事实源解析：既有 mem_vec 表（DDL 的 `float[N]`）优先——以
+/// 不同 dims 重开旧库时采用表内维度，读/回填路径不因缺省 dims 楔死；
+/// 无表但有旧 memory_vectors 行 → 行多数维度（并列取大者，异维行被弃）；
+/// 两者皆无 → open dims（建新表）。
+fn resolve_vec_dims(conn: &Connection, open_dims: usize) -> anyhow::Result<usize> {
+    let ddl: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'mem_vec'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(ddl) = ddl {
+        let dims = parse_vec0_dims(&ddl)
+            .with_context(|| format!("mem_vec DDL 无法解析向量维度：{ddl}"))?;
+        return Ok(dims);
+    }
+    if table_exists(conn, "memory_vectors")? {
+        let mode: Option<i64> = conn
+            .query_row(
+                "SELECT dim FROM memory_vectors
+                 GROUP BY dim ORDER BY count(*) DESC, dim DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(dim) = mode {
+            return usize::try_from(dim).context("legacy vector dim 越界");
+        }
+    }
+    Ok(open_dims)
+}
+
+/// 从 vec0 建表 DDL 里解析 `float[N]` 的 N。
+fn parse_vec0_dims(ddl: &str) -> Option<usize> {
+    let start = ddl.find("float[")? + "float[".len();
+    let rest = &ddl[start..];
+    let end = rest.find(']')?;
+    rest[..end].parse().ok()
 }
 
 /// 在阻塞线程池上跑一段同步 sqlite 工作（rusqlite 为阻塞调用，直接在
@@ -133,11 +266,29 @@ where
 impl SqliteStore {
     /// 打开（或创建）底账库：启用 WAL 与外键，建表（IF NOT EXISTS）后按
     /// `user_version` 逐版本迁移（v2：transcripts 会话级去重 + 唯一索引；
-    /// v3：dream_state 键值水位表；v4：memory_vectors 向量缓存表），
-    /// 最后把版本推进到 [`SCHEMA_VERSION`]。
+    /// v3：dream_state 键值水位表；v4：memory_vectors 向量缓存表；v5：
+    /// 向量迁 sqlite-vec vec0 虚拟表），最后把版本推进到
+    /// [`SCHEMA_VERSION`]。dims 取 [`DEFAULT_DIMS`]（1024）。
     pub fn open(path: &Path) -> anyhow::Result<SqliteStore> {
+        Self::open_with_dims(path, DEFAULT_DIMS)
+    }
+
+    /// 同 [`SqliteStore::open`]，但显式指定向量维度（R-M3-6：vec0 表按
+    /// 此建；配置接线在 M3-4）。既有 vec0 表的维度优先于本参数。
+    pub fn open_with_dims(path: &Path, dims: usize) -> anyhow::Result<SqliteStore> {
+        // 先注册扩展再开连接（auto extension 只对之后打开的连接生效）
+        register_sqlite_vec()?;
         let conn = Connection::open(path)
             .with_context(|| format!("open sqlite store at {}", path.display()))?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .context("set journal_mode=WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .context("set foreign_keys=ON")?;
+        // sqlite-vec 探针（R-M3-3）：静态注册后仍以 vec_version() 实证
+        // vec0 模块在位——失败即明确报错，不静默降内存余弦
+        let _: String = conn
+            .query_row("SELECT vec_version()", [], |r| r.get(0))
+            .context("sqlite-vec 扩展不可用（R-M3-3）：vec_version 探针失败")?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .context("set journal_mode=WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")
@@ -168,11 +319,16 @@ impl SqliteStore {
             conn.execute_batch(MIGRATE_V4)
                 .context("migrate to v4 (memory_vectors)")?;
         }
+        if version < 5 {
+            migrate_v5(&conn, dims).context("migrate to v5 (sqlite-vec vec0 mem_vec)")?;
+        }
+        let dims = resolve_vec_dims(&conn, dims)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
             .context("set user_version")?;
         Ok(SqliteStore {
             inner: Arc::new(StoreInner {
                 conn: std::sync::Mutex::new(conn),
+                dims,
             }),
         })
     }
@@ -559,10 +715,13 @@ impl SqliteStore {
         Ok(())
     }
 
-    // ---- M2-9：向量缓存 DAO（memory_vectors，v4） ----
+    // ---- M2-9→M3-3：向量缓存 DAO（v5 起落 sqlite-vec vec0 表 mem_vec） ----
 
-    /// 向量行 UPSERT（`INSERT OR REPLACE`：同 memory_id 整行覆盖）。
-    /// BLOB = f32 小端字节序列；dim 与 vec 长度不符直接拒绝（防写坏行）。
+    /// 向量行 UPSERT（同 memory_id 同维度整行覆盖）。dim 与 vec 长度不符
+    /// 拒绝（防写坏行）；dim 与库内固定维度不符明确报错（R-M3-6，与 PG
+    /// 同口径）。vec0 不支持 INSERT OR REPLACE / ON CONFLICT → UPDATE
+    /// 命中 0 行再 INSERT（单连接 Mutex 串行，无竞态窗口）。BLOB = f32
+    /// 小端字节序列（vec0 原生编码）。
     pub(crate) fn upsert_vector(
         &self,
         memory_id: &str,
@@ -574,43 +733,54 @@ impl SqliteStore {
             "vector dim {dim} != vec len {} for memory {memory_id}",
             vec.len()
         );
+        anyhow::ensure!(
+            dim == self.inner.dims,
+            "vector dim {dim} != store dims {} (R-M3-6: dims fixed at open) \
+             for memory {memory_id}",
+            self.inner.dims
+        );
         let mut blob = Vec::with_capacity(dim * 4);
         for f in vec {
             blob.extend_from_slice(&f.to_le_bytes());
         }
         let conn = self.inner.conn.lock().unwrap();
-        conn.execute(
-            "INSERT OR REPLACE INTO memory_vectors (memory_id, dim, vec) VALUES (?1, ?2, ?3)",
-            params![memory_id, dim, blob],
-        )?;
+        let updated = conn
+            .execute(
+                "UPDATE mem_vec SET embedding = ?2 WHERE memory_id = ?1",
+                params![memory_id, blob],
+            )
+            .context("update vector row")?;
+        if updated == 0 {
+            conn.execute(
+                "INSERT INTO mem_vec (memory_id, embedding) VALUES (?1, ?2)",
+                params![memory_id, blob],
+            )
+            .context("insert vector row")?;
+        }
         Ok(())
     }
 
     /// 全部向量行 `(memory_id, dim, vec)`，按 memory_id 升序（确定性）。
-    /// BLOB 长度与 dim 不符的坏行跳过（向量是可重建缓存，不阻断检索）。
+    /// vec0 的 embedding 列读出为 f32 小端 BLOB；长度非 4 倍数的坏行跳过
+    /// （向量是可重建缓存，不阻断检索）。
     pub(crate) fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {
         let conn = self.inner.conn.lock().unwrap();
         let mut stmt =
-            conn.prepare("SELECT memory_id, dim, vec FROM memory_vectors ORDER BY memory_id ASC")?;
+            conn.prepare("SELECT memory_id, embedding FROM mem_vec ORDER BY memory_id ASC")?;
         let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, Vec<u8>>(2)?,
-            ))
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, dim, blob) = row?;
-            let dim = usize::try_from(dim).unwrap_or(usize::MAX);
-            if blob.len() != dim.saturating_mul(4) {
+            let (id, blob) = row?;
+            if blob.is_empty() || blob.len() % 4 != 0 {
                 continue; // 坏行：跳过，不阻断
             }
-            let vec = blob
+            let vec: Vec<f32> = blob
                 .chunks_exact(4)
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
-            out.push((id, dim, vec));
+            out.push((id, vec.len(), vec));
         }
         Ok(out)
     }
@@ -620,12 +790,57 @@ impl SqliteStore {
         let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT m.id FROM memories m
-             LEFT JOIN memory_vectors mv ON mv.memory_id = m.id
+             LEFT JOIN mem_vec mv ON mv.memory_id = m.id
              WHERE mv.memory_id IS NULL
              ORDER BY m.id ASC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// KNN 余弦近邻（M3-3）：vec0 `WHERE embedding MATCH ? AND k = ?`
+    /// 下推（KNN 查询原生按距离升序返回）。查询向量以 f32 小端 BLOB
+    /// 绑定（与存储同编码，无文本精度环节）；distance_metric=cosine →
+    /// distance = 余弦距离，score = 1 - distance。零向量距离为 NULL
+    /// （sqlite-vec 口径）→ score 记 0.0（与内存版 cosine 零范数守卫同
+    /// 语义）；随后按 (score desc, id asc) 重排——引擎原生序对 NULL 行
+    /// 的落点与 PG 的 NaN 排序不同，重排后双后端逐条一致。
+    pub(crate) fn knn(&self, query_vec: &[f32], k: usize) -> anyhow::Result<Vec<(String, f32)>> {
+        anyhow::ensure!(
+            query_vec.len() == self.inner.dims,
+            "query vector dim {} != store dims {} (R-M3-6: dims fixed at open)",
+            query_vec.len(),
+            self.inner.dims
+        );
+        let mut blob = Vec::with_capacity(query_vec.len() * 4);
+        for f in query_vec {
+            blob.extend_from_slice(&f.to_le_bytes());
+        }
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT memory_id, distance FROM mem_vec WHERE embedding MATCH ?1 AND k = ?2")
+            .context("prepare knn")?;
+        let rows = stmt
+            .query_map(params![blob, k as i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?))
+            })
+            .context("run knn")?;
+        let mut out: Vec<(String, f32)> = Vec::new();
+        for row in rows {
+            let (id, dist) = row?;
+            let score = match dist {
+                Some(d) => 1.0 - d,
+                None => 0.0, // 零向量：余弦无定义 → 0.0 分
+            };
+            let score = if score.is_nan() { 0.0 } else { score } as f32;
+            out.push((id, score));
+        }
+        out.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        Ok(out)
     }
 
     /// sources 数组中存在以 `prefix` 开头元素的记忆 id 列表（按 id 升序）。
@@ -836,6 +1051,12 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.get_all_vectors()).await
     }
 
+    async fn knn(&self, query_vec: &[f32], k: usize) -> anyhow::Result<Vec<(String, f32)>> {
+        let store = self.clone();
+        let query_vec = query_vec.to_vec();
+        on_blocking_pool(move || store.knn(&query_vec, k)).await
+    }
+
     async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {
         let store = self.clone();
         on_blocking_pool(move || store.memories_without_vector(limit)).await
@@ -1028,7 +1249,8 @@ mod tests {
 
     fn tmp_store() -> TmpStore {
         let dir = tempfile::tempdir().unwrap();
-        let store = SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
+        // dims=2：向量用例的最小维度（R-M3-6：dims 在 open 固定）
+        let store = SqliteStore::open_with_dims(&dir.path().join("lingtai.db"), 2).unwrap();
         TmpStore { store, _dir: dir }
     }
 
@@ -1219,7 +1441,7 @@ mod tests {
             c.query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap()
         };
-        assert_eq!(version, 4);
+        assert_eq!(version, SCHEMA_VERSION);
     }
 
     // ---- M2-4：dream_state kv（迁移 v3）+ 水位扫描 + sources 前缀判重 ----
@@ -1256,7 +1478,7 @@ mod tests {
             c.query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap()
         };
-        assert_eq!(version, 4, "v2 库重开应一路迁移到当前版本");
+        assert_eq!(version, SCHEMA_VERSION, "v2 库重开应一路迁移到当前版本");
     }
 
     #[test]
@@ -1479,7 +1701,7 @@ mod tests {
         let foreign_keys: i64 = c
             .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(user_version, 4);
+        assert_eq!(user_version, SCHEMA_VERSION);
         assert_eq!(journal, "wal");
         assert_eq!(foreign_keys, 1);
     }
@@ -1637,7 +1859,7 @@ mod tests {
         assert_eq!(limited.len(), 1);
     }
 
-    // ---- M2-9：memory_vectors（迁移 v4）+ 向量 DAO ----
+    // ---- M2-9→M3-3：向量缓存 DAO（v5 起落 sqlite-vec vec0 表） ----
 
     #[test]
     fn vectors_roundtrip_upsert_and_missing_scan() {
@@ -1658,7 +1880,7 @@ mod tests {
 
         let all = s.get_all_vectors().unwrap();
         assert_eq!(all.len(), 2);
-        // BLOB 按 f32 小端字节解码回原值
+        // vec0 读回 = f32 小端 BLOB 解码原值
         for (id, dim, v) in &all {
             assert_eq!(*dim, 2);
             if id == &m1.id {
@@ -1669,16 +1891,26 @@ mod tests {
             }
         }
 
-        // upsert 覆盖（INSERT OR REPLACE 语义）：同 memory_id 换维度/换值
-        s.upsert_vector(&m1.id, 3, &[0.0, 0.5, 1.0]).unwrap();
+        // upsert 覆盖（同 memory_id 同维度整行覆盖；vec0 不支持
+        // INSERT OR REPLACE → UPDATE 命中 0 行再 INSERT，Mutex 串行无竞态）
+        s.upsert_vector(&m1.id, 2, &[0.0, 0.5]).unwrap();
         let all = s.get_all_vectors().unwrap();
         assert_eq!(all.len(), 2, "覆盖不得新增行");
         let (_, dim, v) = all.iter().find(|(id, ..)| id == &m1.id).unwrap();
-        assert_eq!(*dim, 3);
-        assert_eq!(v, &vec![0.0, 0.5, 1.0]);
+        assert_eq!(*dim, 2);
+        assert_eq!(v, &vec![0.0, 0.5]);
 
         // dim 与 vec 长度不符 → 拒绝（防写坏行）
         assert!(s.upsert_vector(&m3.id, 2, &[0.1]).is_err());
+
+        // R-M3-6（M3-3 起 SQLite 与 PG 同口径）：dim 与库内固定维度不符
+        // → 明确报错（v4 时代"同 id 换维度整行覆盖"是单文件实现细节，
+        // vec0 表维度固定后不再允许）
+        let err = s.upsert_vector(&m3.id, 3, &[0.0, 0.5, 1.0]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("dims"),
+            "R-M3-6 维度不符应明确报错：{err:#}"
+        );
 
         // 缺向量扫描只剩 m3；limit=0 → 空
         assert_eq!(s.memories_without_vector(10).unwrap(), vec![m3.id.clone()]);
@@ -1686,42 +1918,152 @@ mod tests {
         let _ = m3;
     }
 
+    /// M3-3 v5 迁移：memory_vectors BLOB 行 → sqlite-vec vec0 表数据无损；
+    /// 维度不符行被弃（embed 回填兜底）；旧表删除；版本推进；幂等重开。
+    /// 末段验证既有表维度优先：缺省 dims（1024）打开旧库采用表内维度，
+    /// 读/回填路径不因缺省 dims 楔死（T4 配置接线前的升级兼容）。
     #[test]
-    fn migration_v4_creates_memory_vectors_and_bumps_version() {
+    fn migration_v5_moves_blobs_to_vec0_lossless_and_idempotent() {
         let f = tempfile::NamedTempFile::new().unwrap();
-        {
-            let s = SqliteStore::open(f.path()).unwrap();
-            let m = s.add_memory(&nm("迁移前的记忆正文")).unwrap();
-            s.upsert_vector(&m.id, 1, &[0.5]).unwrap();
-        }
-        // 模拟 v3 旧库：删表 + 版本回拨 → 重开迁移建回 memory_vectors 并推进版本
-        {
-            let c = Connection::open(f.path()).unwrap();
-            c.execute_batch("DROP TABLE memory_vectors;").unwrap();
-            c.pragma_update(None, "user_version", 3).unwrap();
-        }
-        let s2 = SqliteStore::open(f.path()).unwrap();
-        let m = s2.list_memories(None, None, None, 1, 0).unwrap().remove(0);
-        s2.upsert_vector(&m.id, 2, &[0.1, 0.2]).unwrap();
-        assert_eq!(s2.get_all_vectors().unwrap().len(), 1);
-        // 迁移幂等：表已存在时 IF NOT EXISTS 空转，已有数据不动
-        drop(s2);
-        {
-            let c = Connection::open(f.path()).unwrap();
-            c.pragma_update(None, "user_version", 3).unwrap();
-        }
-        let s3 = SqliteStore::open(f.path()).unwrap();
-        assert_eq!(
-            s3.get_all_vectors().unwrap().len(),
-            1,
-            "重跑迁移不得丢向量行"
-        );
-        let version: i64 = {
-            let c = s3.inner.conn.lock().unwrap();
-            c.query_row("PRAGMA user_version", [], |r| r.get(0))
-                .unwrap()
+        let mk_blob = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        // 构造 v4 旧库形：mem_vec 不存在、memory_vectors 存在（dim2 x2 + 混入 dim3 一行）
+        let (m1_id, m2_id, m3_id) = {
+            let s = SqliteStore::open_with_dims(f.path(), 2).unwrap();
+            let m1 = s.add_memory(&nm("迁移无损：连接池正文")).unwrap();
+            let m2 = s.add_memory(&nm("迁移无损：构建正文")).unwrap();
+            let m3 = s.add_memory(&nm("维度不符被弃：正文")).unwrap();
+            (m1.id, m2.id, m3.id)
         };
-        assert_eq!(version, 4);
+        {
+            let c = Connection::open(f.path()).unwrap();
+            c.execute_batch("DROP TABLE mem_vec;").unwrap();
+            c.execute_batch(
+                "CREATE TABLE memory_vectors (
+                   memory_id TEXT PRIMARY KEY REFERENCES memories(id),
+                   dim INTEGER NOT NULL,
+                   vec BLOB NOT NULL
+                 );",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO memory_vectors VALUES (?1, 2, ?2)",
+                params![m1_id, mk_blob(&[0.99, 0.1])],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO memory_vectors VALUES (?1, 2, ?2)",
+                params![m2_id, mk_blob(&[0.1, 0.99])],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO memory_vectors VALUES (?1, 3, ?2)",
+                params![m3_id, mk_blob(&[0.1, 0.2, 0.3])],
+            )
+            .unwrap();
+            c.pragma_update(None, "user_version", 4).unwrap();
+        }
+
+        let s2 = SqliteStore::open_with_dims(f.path(), 2).unwrap();
+        // 数据无损：dim=2 两行进 vec0，值逐位相等
+        let all = s2.get_all_vectors().unwrap();
+        assert_eq!(all.len(), 2, "维度匹配的两行无损迁入");
+        for (id, dim, v) in &all {
+            assert_eq!(*dim, 2);
+            if id == &m1_id {
+                assert_eq!(v, &vec![0.99, 0.1]);
+            } else {
+                assert_eq!(id, &m2_id);
+                assert_eq!(v, &vec![0.1, 0.99]);
+            }
+        }
+        // 维度不符行被弃（vec0 表固定维度装不下）→ 该记忆回到缺向量扫描，
+        // 由 embed 回填兜底（向量缓存教义）
+        assert_eq!(
+            s2.memories_without_vector(10).unwrap(),
+            vec![m3_id.clone()],
+            "维度不符行被弃后应出现在回填扫描"
+        );
+        {
+            let c = s2.inner.conn.lock().unwrap();
+            let legacy: i64 = c
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='memory_vectors'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                legacy, 0,
+                "旧 memory_vectors 表应被删除（取迁移后删表裁定）"
+            );
+            let version: i64 = c
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, 5, "v5 迁移后版本推进");
+            let ddl: String = c
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE name='mem_vec'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                ddl.contains("float[2]") && ddl.contains("distance_metric=cosine"),
+                "vec0 表形态：{ddl}"
+            );
+        }
+
+        // 幂等（崩溃重跑两形态）：
+        // a) 旧表已删、版本回拨 → 重跑空转，数据不重不丢
+        drop(s2);
+        Connection::open(f.path())
+            .unwrap()
+            .pragma_update(None, "user_version", 4)
+            .unwrap();
+        let s3 = SqliteStore::open_with_dims(f.path(), 2).unwrap();
+        assert_eq!(s3.get_all_vectors().unwrap().len(), 2, "重跑不得重复/丢失");
+        // b) 迁移中途崩溃：部分行已搬、旧表还在、版本未推进 → NOT EXISTS
+        //    守卫只补缺失行，旧表随后删除
+        drop(s3);
+        {
+            let c = Connection::open(f.path()).unwrap();
+            c.pragma_update(None, "user_version", 4).unwrap();
+            c.execute_batch(
+                "CREATE TABLE memory_vectors (
+                   memory_id TEXT PRIMARY KEY REFERENCES memories(id),
+                   dim INTEGER NOT NULL,
+                   vec BLOB NOT NULL
+                 );",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO memory_vectors VALUES (?1, 2, ?2)",
+                params![m3_id, mk_blob(&[0.4, 0.6])],
+            )
+            .unwrap();
+        }
+        let s4 = SqliteStore::open_with_dims(f.path(), 2).unwrap();
+        let all = s4.get_all_vectors().unwrap();
+        assert_eq!(all.len(), 3, "只补缺失行，已迁行不重复");
+        assert!(
+            all.iter()
+                .any(|(id, _, v)| id == &m3_id && v == &vec![0.4, 0.6])
+        );
+
+        // 既有表维度优先：缺省 dims（1024）打开同一库 → 采用表内维度 2，
+        // 读路径与回填写入照常（升级库不被缺省 dims 楔死）
+        drop(s4);
+        let s5 = SqliteStore::open(f.path()).unwrap();
+        assert_eq!(s5.get_all_vectors().unwrap().len(), 3);
+        let m5 = s5.add_memory(&nm("缺省打开后的新记忆")).unwrap();
+        s5.upsert_vector(&m5.id, 2, &[0.5, 0.5]).unwrap();
+        assert_eq!(s5.get_all_vectors().unwrap().len(), 4);
+        // 表内维度 2 已是事实源：1024 维写入仍明确报错（R-M3-6）
+        let big = vec![0.1f32; 1024];
+        assert!(
+            s5.upsert_vector(&m5.id, 1024, &big).is_err(),
+            "与表内维度不符的写入必须报错"
+        );
     }
 
     // ---- M3-1：trait 对象收口烟囱（收口成立的证据，非新行为断言） ----

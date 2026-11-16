@@ -6,7 +6,7 @@
 //!
 //! 事实源是 `<data_dir>/lingtai.db`（M3 起数据面经 [`backend::StoreBackend`]
 //! async trait 收口，门面持 `Arc<dyn StoreBackend>`，SQLite 为内置缺省
-//! 实现）；`<data_dir>/index/` 与库内的 memory_vectors 向量行均为可整建的
+//! 实现）；`<data_dir>/index/` 与库内的 mem_vec 向量行（sqlite-vec vec0）均为可整建的
 //! 缓存（索引每次启动全量重建，向量经 `lingtai embed` /
 //! `backfill_embeddings` 补齐）；索引目录损坏时清缓存重试，仍失败则降级为
 //! 内存空索引（检索降级，底账与导出逃生舱不受影响）。
@@ -33,7 +33,7 @@ use crate::backend::{StoreBackend, VersionRow};
 use crate::index::{Indexer, MemFilter, SearchHit};
 use crate::model::{Memory, MemoryStatus, NewMemory};
 use crate::sqlite::SqliteStore;
-use crate::vector::{Embedder, Reranker, cosine, rrf_fuse};
+use crate::vector::{Embedder, Reranker, rrf_fuse};
 
 /// hybrid 检索：BM25 与向量两路各自的召回条数。
 const HYBRID_RECALL: usize = 30;
@@ -70,9 +70,17 @@ impl Lingtai {
     /// （检索无命中但不报错），底账与逃生舱（get/export_md/snapshot）不受影响。
     /// 例外：索引锁被占（另一实例在跑）是运行冲突而非损坏，直接报错且不动目录。
     pub fn open(data_dir: &Path) -> Result<Lingtai> {
+        Self::open_with_dims(data_dir, crate::sqlite::DEFAULT_DIMS)
+    }
+
+    /// 打开（或创建）实例，显式指定向量维度（R-M3-6：sqlite-vec vec0 表
+    /// 按 dims 建，缺省 [`crate::sqlite::DEFAULT_DIMS`] = 1024 = bge-m3
+    /// 口径；`[llm.embedding] dims` 配置接线在 M3-4）。其余语义同
+    /// [`Lingtai::open`]。
+    pub fn open_with_dims(data_dir: &Path, dims: usize) -> Result<Lingtai> {
         std::fs::create_dir_all(data_dir)
             .with_context(|| format!("create data dir {}", data_dir.display()))?;
-        let store = SqliteStore::open(&data_dir.join("lingtai.db"))?;
+        let store = SqliteStore::open_with_dims(&data_dir.join("lingtai.db"), dims)?;
         let mems = store.list_memories(None, None, None, u32::MAX, 0)?;
         let index_dir = data_dir.join("index");
 
@@ -235,16 +243,17 @@ impl Lingtai {
     }
 
     /// 混合检索（M2-9 新查询面；同步 [`Self::search`] 为 M1 契约原样保留）：
-    /// BM25 top30 与向量余弦 top30（先按 MemFilter 过滤记忆）→
+    /// BM25 top30 与向量余弦 top30（候选记忆先按 MemFilter 过滤，向量得分
+    /// M3-3 起经 [`StoreBackend::knn`] 由后端引擎下推）→
     /// [`vector::rrf_fuse`](k=60) → reranker 有则对前 20 条精排 → limit 截断。
     /// - embedder 为 `None` → 纯 BM25（与同步 search 等价）；
     /// - 查询嵌入失败 → warn，降级为纯 BM25；
+    /// - 查询向量维度与库内固定维度不符 → 明确报错（R-M3-6，不静默降级）；
     /// - rerank 失败 → warn，保持融合序；
     /// - conflict/archived 对任何查询不可见（与 Indexer 语义一致）。
     ///
     /// 其中的同步 index 调用为短调用，直接内联（brief M2-9 约定；store 调用
-    /// 经 async trait 走阻塞池）；[`StoreBackend::get_all_vectors`] 全量载入
-    /// 的规模说明见 README。
+    /// 经 async trait 走阻塞池）。
     pub async fn hybrid_search(
         &self,
         q: &str,
@@ -278,15 +287,20 @@ impl Lingtai {
             }
         };
 
-        // 向量路：候选记忆先过 MemFilter（type/scope + active|pending 可见性）
+        // 向量路（M3-3 切换）：候选记忆先过 MemFilter（type/scope +
+        // active|pending 可见性），向量召回经 [`StoreBackend::knn`] 由
+        // 后端原生引擎下推取 top-30（sqlite-vec / pgvector），再收口到
+        // 候选集——过滤语义与切换前一致，只有向量得分来源从内存余弦
+        // 换为引擎 KNN；查询向量维度与库内不符 → 明确报错（R-M3-6，
+        // 不静默降级）
         let candidates = self.load_candidates(f).await?;
         let by_id: HashMap<&str, &Memory> = candidates.iter().map(|m| (m.id.as_str(), m)).collect();
         let mut scored: Vec<(f32, String)> = self
             .store
-            .get_all_vectors()
+            .knn(&qvec, HYBRID_RECALL)
             .await?
             .into_iter()
-            .filter_map(|(id, _dim, v)| by_id.get(id.as_str()).map(|_| (cosine(&qvec, &v), id)))
+            .filter_map(|(id, score)| by_id.get(id.as_str()).map(|_| (score, id)))
             .collect();
         // 分数降序；同分按 id 升序（确定性）
         scored.sort_by(|a, b| {
@@ -847,7 +861,7 @@ mod hybrid_tests {
     #[tokio::test]
     async fn hybrid_finds_semantic_neighbor_without_bm25_overlap() {
         let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open(dir.path()).unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
         let (a_id, _b_id) = seed_semantic_neighbors(&lt).await;
 
         // 前置（铁证的反面）：查询词与 A 零 BM25 词重叠 → 无 embedder 时 A 不在结果
@@ -913,7 +927,7 @@ mod hybrid_tests {
     #[tokio::test]
     async fn query_embed_failure_degrades_to_pure_bm25() {
         let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open(dir.path()).unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
         let a = lt
             .add(sem(
                 None,
@@ -945,7 +959,7 @@ mod hybrid_tests {
     #[tokio::test]
     async fn vector_path_respects_mem_filter() {
         let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open(dir.path()).unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
         let (a_id, _b_id) = seed_semantic_neighbors(&lt).await;
         let server = query_embedding_server().await;
         lt.set_embedder(Some(embedder_for(&server.uri())));
@@ -986,7 +1000,7 @@ mod hybrid_tests {
     #[tokio::test]
     async fn rerank_rewrites_fused_order_and_failure_keeps_it() {
         let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open(dir.path()).unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
         // 3 条 BM25 均命中「rerank」的记忆 + 各自向量（两路均有候选）
         let mut mems: Vec<Memory> = Vec::with_capacity(3);
         for i in 0..3 {
@@ -1083,7 +1097,7 @@ mod hybrid_tests {
     #[tokio::test]
     async fn embed_memory_upserts_text_shape_and_degrades() {
         let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open(dir.path()).unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 3).unwrap();
         let m = lt
             .add(sem(
                 Some("嵌入标题"),
@@ -1138,7 +1152,7 @@ mod hybrid_tests {
     #[tokio::test]
     async fn backfill_embeds_missing_in_batches_and_idempotent() {
         let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open(dir.path()).unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
         for i in 0..3 {
             lt.add(sem(
                 Some(&format!("回填标题{i}")),
@@ -1187,7 +1201,7 @@ mod hybrid_tests {
         // → reordered 收同一 id 两次，补尾循环只补缺失不去重 → 结果重复 +
         // truncate 后净丢尾部候选。修复后：同一 index 只收一次，候选全保留。
         let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open(dir.path()).unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
         let mut mems: Vec<Memory> = Vec::with_capacity(3);
         for i in 0..3 {
             mems.push(
