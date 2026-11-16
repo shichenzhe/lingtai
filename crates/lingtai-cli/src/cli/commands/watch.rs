@@ -623,7 +623,7 @@ mod tests {
     }
 
     /// 播种一条 active 文件记忆（sources 指定 rel）。
-    fn seed_file_memory(lt: &Lingtai, rel: &str, body: &str) -> lingtai_core::model::Memory {
+    async fn seed_file_memory(lt: &Lingtai, rel: &str, body: &str) -> lingtai_core::model::Memory {
         lt.add(NewMemory {
             type_: MemoryType::Episodic,
             scope: "personal:hjx".into(),
@@ -634,6 +634,7 @@ mod tests {
             tags: vec![AUTO_TAG.into()],
             sources: vec![source_of(rel)],
         })
+        .await
         .unwrap()
     }
 
@@ -672,9 +673,10 @@ mod tests {
         let ids = lt
             .store
             .memories_by_source("lt:file:memories/x.md")
+            .await
             .unwrap();
         assert_eq!(ids.len(), 1, "应恰一条条目");
-        let m = lt.get(&ids[0]).unwrap().unwrap();
+        let m = lt.get(&ids[0]).await.unwrap().unwrap();
         assert_eq!(m.type_, MemoryType::Episodic);
         assert_eq!(m.status, MemoryStatus::Active);
         assert_eq!(m.scope, SCOPE);
@@ -722,6 +724,7 @@ mod tests {
         assert_eq!(
             lt.store
                 .list_memories(None, None, None, 100, 0)
+                .await
                 .unwrap()
                 .len(),
             1
@@ -747,9 +750,10 @@ mod tests {
         let id = lt
             .store
             .memories_by_source("lt:file:memories/same.md")
+            .await
             .unwrap()[0]
             .clone();
-        let before = lt.get(&id).unwrap().unwrap().modified_at;
+        let before = lt.get(&id).await.unwrap().unwrap().modified_at;
 
         assert_eq!(
             push_file(&client, &base, memdir.path(), SCOPE, "memories/same.md")
@@ -758,10 +762,10 @@ mod tests {
             PushOutcome::NoChange,
             "内容相同必须 no-op（R-M2-12）"
         );
-        let after = lt.get(&id).unwrap().unwrap().modified_at;
+        let after = lt.get(&id).await.unwrap().unwrap().modified_at;
         assert_eq!(before, after, "NoChange 不得推高服务端 modified_at");
         assert_eq!(
-            lt.versions_of(&id).unwrap().len(),
+            lt.versions_of(&id).await.unwrap().len(),
             0,
             "NoChange 不得留版本快照"
         );
@@ -791,9 +795,10 @@ mod tests {
         let id = lt
             .store
             .memories_by_source("lt:file:memories/no-heading.md")
+            .await
             .unwrap()[0]
             .clone();
-        let m = lt.get(&id).unwrap().unwrap();
+        let m = lt.get(&id).await.unwrap().unwrap();
         assert_eq!(m.title.as_deref(), Some("no-heading"), "无 # 标题用 stem");
     }
 
@@ -811,7 +816,7 @@ mod tests {
 
         write_file(memdir.path(), "memories/stale.md", "本地过时旧内容\n");
         std::thread::sleep(Duration::from_millis(30));
-        let m = seed_file_memory(&lt, "memories/stale.md", "服务端较新的正文内容");
+        let m = seed_file_memory(&lt, "memories/stale.md", "服务端较新的正文内容").await;
 
         let out = push_file(&client, &base, memdir.path(), SCOPE, "memories/stale.md")
             .await
@@ -821,7 +826,7 @@ mod tests {
             PushOutcome::SkippedStale,
             "服务端较新时本地输，跳过上传"
         );
-        let m2 = lt.get(&m.id).unwrap().unwrap();
+        let m2 = lt.get(&m.id).await.unwrap().unwrap();
         assert_eq!(
             m2.body, "服务端较新的正文内容",
             "服务端 body 不得被旧内容覆盖"
@@ -830,7 +835,11 @@ mod tests {
             m2.modified_at, m.modified_at,
             "不得产生假更新（modified_at 不动）"
         );
-        assert_eq!(lt.versions_of(&m.id).unwrap().len(), 0, "不得留版本快照");
+        assert_eq!(
+            lt.versions_of(&m.id).await.unwrap().len(),
+            0,
+            "不得留版本快照"
+        );
     }
 
     #[tokio::test]
@@ -842,7 +851,7 @@ mod tests {
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
         let base = spawn_serve(Arc::clone(&lt)).await;
 
-        let m = seed_file_memory(&lt, "memories/local-new.md", "服务端过时的旧正文");
+        let m = seed_file_memory(&lt, "memories/local-new.md", "服务端过时的旧正文").await;
         std::thread::sleep(Duration::from_millis(30));
         write_file(
             memdir.path(),
@@ -860,7 +869,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out, PushOutcome::Uploaded, "本地较新时应照常上传");
-        let m2 = lt.get(&m.id).unwrap().unwrap();
+        let m2 = lt.get(&m.id).await.unwrap().unwrap();
         assert_eq!(m2.body, "本地较新的编辑内容\n", "新者（本地）应胜出");
     }
 
@@ -891,6 +900,7 @@ mod tests {
             tags: vec![AUTO_TAG.into()],
             sources: vec![source_of("memories/hidden.md")],
         })
+        .await
         .unwrap();
 
         let out = push_file(&client, &base, memdir.path(), SCOPE, "memories/hidden.md")
@@ -910,8 +920,9 @@ mod tests {
         let ids = lt
             .store
             .memories_by_source("lt:file:memories/hidden.md")
+            .await
             .unwrap();
-        let m = lt.get(&ids[0]).unwrap().unwrap();
+        let m = lt.get(&ids[0]).await.unwrap().unwrap();
         assert_eq!(m.body, "他机已推送的新正文");
     }
 
@@ -925,11 +936,11 @@ mod tests {
         let base = spawn_serve(Arc::clone(&lt)).await;
 
         // 本地不存在 → 视为旧 → 写盘（含 create_dir_all：memories/ 目录尚不存在）
-        let a = seed_file_memory(&lt, "memories/a.md", "服务端较新的 a 正文");
+        let a = seed_file_memory(&lt, "memories/a.md", "服务端较新的 a 正文").await;
         // 本地旧：文件 mtime T1 < 条目 modified_at T2
         write_file(memdir.path(), "memories/b.md", "本地旧 b 正文");
         std::thread::sleep(Duration::from_millis(20));
-        let b = seed_file_memory(&lt, "memories/b.md", "服务端较新的 b 正文");
+        let b = seed_file_memory(&lt, "memories/b.md", "服务端较新的 b 正文").await;
 
         let rep = pull_once(&http(), &base, memdir.path(), SCOPE)
             .await
@@ -958,7 +969,7 @@ mod tests {
         let base = spawn_serve(Arc::clone(&lt)).await;
 
         // 条目 T2 → sleep → 本地文件 mtime T3 > T2 且内容不同 → 本地胜
-        seed_file_memory(&lt, "memories/local.md", "服务端旧正文");
+        seed_file_memory(&lt, "memories/local.md", "服务端旧正文").await;
         std::thread::sleep(Duration::from_millis(20));
         write_file(memdir.path(), "memories/local.md", "本地更新的正文");
 
@@ -982,7 +993,7 @@ mod tests {
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
         let base = spawn_serve(Arc::clone(&lt)).await;
 
-        seed_file_memory(&lt, "memories/same.md", "两侧一致的正文内容");
+        seed_file_memory(&lt, "memories/same.md", "两侧一致的正文内容").await;
         // sleep 保证文件 mtime 晚于条目 modified_at——即便时间"更新"，
         // 内容相同也必须 no-op（内容比对优先于时间）
         std::thread::sleep(Duration::from_millis(20));
@@ -1016,8 +1027,8 @@ mod tests {
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
         let base = spawn_serve(Arc::clone(&lt)).await;
 
-        seed_file_memory(&lt, "../evil.md", "越界正文不得写盘");
-        seed_file_memory(&lt, "/abs.md", "绝对路径不得写盘");
+        seed_file_memory(&lt, "../evil.md", "越界正文不得写盘").await;
+        seed_file_memory(&lt, "/abs.md", "绝对路径不得写盘").await;
 
         let rep = pull_once(&http(), &base, memdir.path(), SCOPE)
             .await
@@ -1056,9 +1067,10 @@ mod tests {
             let ids = lt
                 .store
                 .memories_by_source("lt:file:memories/y.md")
+                .await
                 .unwrap();
             if !ids.is_empty() {
-                let m = lt.get(&ids[0]).unwrap().unwrap();
+                let m = lt.get(&ids[0]).await.unwrap().unwrap();
                 assert_eq!(m.body, "# 守护标题\n守护正文内容。\n");
                 break;
             }
@@ -1089,7 +1101,7 @@ mod tests {
             "本地旧内容（离线期间的过时版本）\n",
         );
         std::thread::sleep(Duration::from_millis(30));
-        let m = seed_file_memory(&lt, "memories/stale.md", "服务端新内容（他机已推送）");
+        let m = seed_file_memory(&lt, "memories/stale.md", "服务端新内容（他机已推送）").await;
         let server_modified_before = m.modified_at.clone();
 
         std::fs::create_dir_all(memdir.path().join("memories")).unwrap();
@@ -1112,7 +1124,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         // 服务端终态：body 仍为新内容、modified_at 未被旧内容盲推推高
-        let m2 = lt.get(&m.id).unwrap().unwrap();
+        let m2 = lt.get(&m.id).await.unwrap().unwrap();
         assert_eq!(
             m2.body, "服务端新内容（他机已推送）",
             "初始对齐绝不允许本地旧内容覆盖服务端较新条目（C1）"
@@ -1135,7 +1147,7 @@ mod tests {
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
         let base = spawn_serve(Arc::clone(&lt)).await;
 
-        let target = seed_file_memory(&lt, "memories/far.md", "第二页的目标条目正文");
+        let target = seed_file_memory(&lt, "memories/far.md", "第二页的目标条目正文").await;
         let mut filler = NewMemory {
             type_: MemoryType::Episodic,
             scope: SCOPE.into(),
@@ -1149,11 +1161,12 @@ mod tests {
         for i in 0..LIST_LIMIT {
             filler.body = format!("同 scope 填充条目 #{i}（无 lt:file 来源，不参与同步）");
             // 直插 store（列表端点纯 SQL，不走索引/嵌入——200 条播种提速）
-            lt.store.add_memory(&filler).unwrap();
+            lt.store.add_memory(&filler).await.unwrap();
         }
         assert_eq!(
             lt.store
                 .list_memories(None, Some(&MemoryStatus::Active), Some(SCOPE), u32::MAX, 0)
+                .await
                 .unwrap()
                 .len(),
             LIST_LIMIT + 1

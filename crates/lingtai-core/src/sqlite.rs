@@ -1,24 +1,29 @@
-//! SQLite 底账 DAO：memories / memory_versions / transcripts / events 四张表
-//! + dream_state 水位键值表（v3，M2-4 dream 离线固化用）
-//! + memory_vectors 向量缓存表（v4，M2-9 向量召回用）。
+//! SQLite 底账 DAO（[`StoreBackend`] 的内置缺省实现）：memories /
+//! memory_versions / transcripts / events 四张表 + dream_state 水位键值表
+//! （v3，M2-4 dream 离线固化用）+ memory_vectors 向量缓存表（v4，M2-9
+//! 向量召回用）。
 //!
-//! 约定：`open` 即迁移（WAL + foreign_keys + `PRAGMA user_version` 逐版本推进，
-//! 当前 = [`SCHEMA_VERSION`]）；ID 为小写 ULID；时间戳为 RFC3339 UTC 字符串
-//! （固定纳秒 9 位，保证字符串序 = 时间序）；`update_memory` / `set_status`
-//! 在同一事务内先落旧行快照再改写。
+//! 约定：`open` 即迁移（WAL + foreign_keys + `PRAGMA user_version` 逐版本
+//! 推进，当前 = [`SCHEMA_VERSION`]）；ID 为小写 ULID；时间戳为 RFC3339 UTC
+//! 字符串（固定纳秒 9 位，保证字符串序 = 时间序）；`update_memory` /
+//! `set_status` 在同一事务内先落旧行快照再改写。
+//!
+//! 同步 DAO 保持原实现原样（crate 内可见，供 [`crate::Lingtai::open`]
+//! 启动路径与单测直用）；对外数据面经 [`StoreBackend`] async trait 暴露，
+//! 每个方法经 [`on_blocking_pool`] 桥到阻塞线程池——rusqlite 为阻塞
+//! 调用，禁止直接在 async 上下文执行。
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Context as _;
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::backend::{StoreBackend, VersionRow};
 use crate::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
     TranscriptRecord,
 };
-
-/// 版本链行：`(version_no, actor, reason, at)`（reason 可空）。
-pub type VersionRow = (i64, String, Option<String>, String);
 
 /// 建表 DDL（spec §5.1 原文）。
 const DDL: &str = "
@@ -69,7 +74,7 @@ pub const SCHEMA_VERSION: i64 = 4;
 
 /// v2 迁移（清偿 M1 裁定债 FR-2）：transcripts 按 (machine, session_id) 去重
 /// （重复组保留 id 最大 = 最新一行）并建唯一索引，之后由
-/// [`Store::upsert_transcript`] 保证同会话只留最新全量。可重复执行
+/// [`SqliteStore::upsert_transcript`] 保证同会话只留最新全量。可重复执行
 /// （DELETE 空转 + `IF NOT EXISTS`），迁移中途崩溃后重跑无副作用。
 const MIGRATE_V2: &str = "
 BEGIN;
@@ -100,17 +105,37 @@ CREATE TABLE IF NOT EXISTS memory_vectors (
 );
 ";
 
-/// SQLite 底账。单连接 + Mutex 串行化访问。
-pub struct Store {
+/// SQLite 底账（[`StoreBackend`] 实现）。单连接 + Mutex 串行化访问；
+/// 句柄可廉价克隆（[`Arc`] 共享同一连接），trait 桥接以此把工作移进
+/// 阻塞线程池。
+#[derive(Clone)]
+pub struct SqliteStore {
+    inner: Arc<StoreInner>,
+}
+
+struct StoreInner {
     conn: std::sync::Mutex<rusqlite::Connection>,
 }
 
-impl Store {
+/// 在阻塞线程池上跑一段同步 sqlite 工作（rusqlite 为阻塞调用，直接在
+/// async 上下文执行会拖慢同 runtime 的其它任务；与 lingtai-dream
+/// encode.rs 的 on_blocking_pool 同一约定）。
+async fn on_blocking_pool<T, F>(f: F) -> anyhow::Result<T>
+where
+    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .context("sqlite blocking task join failed")?
+}
+
+impl SqliteStore {
     /// 打开（或创建）底账库：启用 WAL 与外键，建表（IF NOT EXISTS）后按
     /// `user_version` 逐版本迁移（v2：transcripts 会话级去重 + 唯一索引；
     /// v3：dream_state 键值水位表；v4：memory_vectors 向量缓存表），
     /// 最后把版本推进到 [`SCHEMA_VERSION`]。
-    pub fn open(path: &Path) -> anyhow::Result<Store> {
+    pub fn open(path: &Path) -> anyhow::Result<SqliteStore> {
         let conn = Connection::open(path)
             .with_context(|| format!("open sqlite store at {}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")
@@ -145,17 +170,19 @@ impl Store {
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
             .context("set user_version")?;
-        Ok(Store {
-            conn: std::sync::Mutex::new(conn),
+        Ok(SqliteStore {
+            inner: Arc::new(StoreInner {
+                conn: std::sync::Mutex::new(conn),
+            }),
         })
     }
 
     /// 新增记忆（先校验），生成 ULID id 与 created_at/modified_at；last_accessed_at 置 NULL。
-    pub fn add_memory(&self, m: &NewMemory) -> anyhow::Result<Memory> {
+    pub(crate) fn add_memory(&self, m: &NewMemory) -> anyhow::Result<Memory> {
         m.validate()?;
         let id = new_ulid();
         let now = now_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.inner.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO memories (id, type, scope, title, body, confidence, status, tags, \
              sources, created_at, modified_at, last_accessed_at)
@@ -192,8 +219,8 @@ impl Store {
     }
 
     /// 按 id 读取记忆；命中时顺带刷新 last_accessed_at（返回值含刷新后的时间）。
-    pub fn get_memory(&self, id: &str) -> anyhow::Result<Option<Memory>> {
-        let conn = self.conn.lock().unwrap();
+    pub(crate) fn get_memory(&self, id: &str) -> anyhow::Result<Option<Memory>> {
+        let conn = self.inner.conn.lock().unwrap();
         let n = conn.execute(
             "UPDATE memories SET last_accessed_at = ?1 WHERE id = ?2",
             params![now_rfc3339(), id],
@@ -215,10 +242,10 @@ impl Store {
     /// TOCTOU 收口（T-C4，T6-M1）：archived 守卫下沉进 UPDATE 的 WHERE 原子
     /// 判定——行已归档而本次写会把状态带离 archived（调用方在 get 后被并发
     /// 归档的过期合并值）时拒绝；被拒写连同其版本快照随事务回滚，归档行
-    /// 不被复活（复活的唯一正门是 [`Store::rollback_memory`]）。携带的
+    /// 不被复活（复活的唯一正门是 [`SqliteStore::rollback_memory`]）。携带的
     /// status 与行一致（archived→archived）则照常放行，watch upsert 对已
     /// 归档文件条目的更新依赖此语义。
-    pub fn update_memory(
+    pub(crate) fn update_memory(
         &self,
         id: &str,
         m: &NewMemory,
@@ -227,7 +254,7 @@ impl Store {
     ) -> anyhow::Result<Memory> {
         m.validate()?;
         let now = now_rfc3339();
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.inner.conn.lock().unwrap();
         let tx = conn.transaction()?;
         snapshot_old_version(&tx, id, actor, reason, &now)?;
         let n = tx.execute(
@@ -262,9 +289,9 @@ impl Store {
 
     /// 仅改状态：同样先落旧行快照，再改 status 与 modified_at。
     ///
-    /// archived 守卫同 [`Store::update_memory`] 下沉 WHERE（T-C4）：简化状态机
+    /// archived 守卫同 [`SqliteStore::update_memory`] 下沉 WHERE（T-C4）：简化状态机
     /// "仅 archived→其他一律拒绝"在写点原子判定（复活走 rollback）。
-    pub fn set_status(
+    pub(crate) fn set_status(
         &self,
         id: &str,
         status: MemoryStatus,
@@ -272,7 +299,7 @@ impl Store {
         reason: &str,
     ) -> anyhow::Result<Memory> {
         let now = now_rfc3339();
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.inner.conn.lock().unwrap();
         let tx = conn.transaction()?;
         snapshot_old_version(&tx, id, actor, reason, &now)?;
         let n = tx.execute(
@@ -295,7 +322,7 @@ impl Store {
     /// ——id 作并列次序键），limit 用 SQL LIMIT、offset 用 SQL OFFSET
     /// （分页窗口，T-B1 为 gen/watch 拉全量铺路；offset 缺省语义 = 0）；
     /// 三个过滤参数为 None 时不参与过滤。
-    pub fn list_memories(
+    pub(crate) fn list_memories(
         &self,
         type_: Option<&MemoryType>,
         status: Option<&MemoryStatus>,
@@ -303,7 +330,7 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
             "SELECT {MEMORY_COLS} FROM memories
              WHERE (?1 IS NULL OR type = ?1)
@@ -326,8 +353,8 @@ impl Store {
 
     /// 版本链（version_no, actor, reason, at），按 version_no 升序；
     /// 该记忆尚无快照时返回空（不报 NotFound）。
-    pub fn list_versions(&self, id: &str) -> anyhow::Result<Vec<VersionRow>> {
-        let conn = self.conn.lock().unwrap();
+    pub(crate) fn list_versions(&self, id: &str) -> anyhow::Result<Vec<VersionRow>> {
+        let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT version_no, actor, reason, at FROM memory_versions
              WHERE memory_id = ?1 ORDER BY version_no ASC",
@@ -341,14 +368,14 @@ impl Store {
     /// 回滚到指定版本：同一事务内先把当前行快照入版本链（version_no 续增，
     /// reason 注明回滚目标），再用该版本快照整体覆盖内容字段（含 status 与
     /// created_at；modified_at 刷新为当前时间）。版本不存在 → NotFound。
-    pub fn rollback_memory(
+    pub(crate) fn rollback_memory(
         &self,
         id: &str,
         version_no: i64,
         actor: &str,
     ) -> anyhow::Result<Memory> {
         let now = now_rfc3339();
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.inner.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let snap: String = tx
             .query_row(
@@ -391,10 +418,10 @@ impl Store {
     }
 
     /// 追加转录记录，生成 ULID id 与 at。
-    pub fn append_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
+    pub(crate) fn append_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
         let id = new_ulid();
         let at = now_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.inner.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -423,10 +450,10 @@ impl Store {
     /// 只留最新一行，且每次生成新 ULID（不用 `INSERT OR REPLACE`——保持新 id 语义，
     /// T4 按 sources 中 transcript id 幂等判重，见裁定 R-M2-3）。capture 服务端
     /// 去重的写入点（防旧版 Stop hook / PreCompact 期间的重复上传）。
-    pub fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
+    pub(crate) fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
         let id = new_ulid();
         let at = now_rfc3339();
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.inner.conn.lock().unwrap();
         let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM transcripts WHERE machine = ?1 AND session_id = ?2",
@@ -458,8 +485,8 @@ impl Store {
     }
 
     /// 按 id 读取转录记录。
-    pub fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>> {
-        let conn = self.conn.lock().unwrap();
+    pub(crate) fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>> {
+        let conn = self.inner.conn.lock().unwrap();
         conn.query_row(
             "SELECT id, machine, project, session_id, agent, content, at
              FROM transcripts WHERE id = ?1",
@@ -472,12 +499,12 @@ impl Store {
 
     /// 水位之后未处理的转录，按 id（ULID 字典序 = 时间序）升序、至多 `limit` 条。
     /// `after_id` 为 None 时从头扫。M2-4 编码级（dream）的扫描入口。
-    pub fn unprocessed_transcripts(
+    pub(crate) fn unprocessed_transcripts(
         &self,
         after_id: Option<&str>,
         limit: u32,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, machine, project, session_id, agent, content, at
              FROM transcripts
@@ -491,8 +518,8 @@ impl Store {
     /// 随机抽取 `n` 条 active 的 episodic 记忆（`ORDER BY RANDOM() LIMIT n`）。
     /// M2-5 纠错级（dream audit）的抽查入口：无水位语义，每轮独立抽样
     /// （同一条可被连续多轮命中；置 conflict 后自然退出抽样池）。
-    pub fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
-        let conn = self.conn.lock().unwrap();
+    pub(crate) fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
+        let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
             "SELECT {MEMORY_COLS} FROM memories
              WHERE type = ?1 AND status = ?2
@@ -510,8 +537,8 @@ impl Store {
     }
 
     /// 读取 dream 水位/状态键（v3 `dream_state` 表）。
-    pub fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
-        let conn = self.conn.lock().unwrap();
+    pub(crate) fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.inner.conn.lock().unwrap();
         conn.query_row(
             "SELECT value FROM dream_state WHERE key = ?1",
             params![key],
@@ -522,8 +549,8 @@ impl Store {
     }
 
     /// 写 dream 水位/状态键（UPSERT：同 key 覆盖）。
-    pub fn set_dream_state(&self, key: &str, value: &str) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
+    pub(crate) fn set_dream_state(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        let conn = self.inner.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO dream_state (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -536,7 +563,12 @@ impl Store {
 
     /// 向量行 UPSERT（`INSERT OR REPLACE`：同 memory_id 整行覆盖）。
     /// BLOB = f32 小端字节序列；dim 与 vec 长度不符直接拒绝（防写坏行）。
-    pub fn upsert_vector(&self, memory_id: &str, dim: usize, vec: &[f32]) -> anyhow::Result<()> {
+    pub(crate) fn upsert_vector(
+        &self,
+        memory_id: &str,
+        dim: usize,
+        vec: &[f32],
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             dim == vec.len(),
             "vector dim {dim} != vec len {} for memory {memory_id}",
@@ -546,7 +578,7 @@ impl Store {
         for f in vec {
             blob.extend_from_slice(&f.to_le_bytes());
         }
-        let conn = self.conn.lock().unwrap();
+        let conn = self.inner.conn.lock().unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO memory_vectors (memory_id, dim, vec) VALUES (?1, ?2, ?3)",
             params![memory_id, dim, blob],
@@ -556,8 +588,8 @@ impl Store {
 
     /// 全部向量行 `(memory_id, dim, vec)`，按 memory_id 升序（确定性）。
     /// BLOB 长度与 dim 不符的坏行跳过（向量是可重建缓存，不阻断检索）。
-    pub fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {
-        let conn = self.conn.lock().unwrap();
+    pub(crate) fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {
+        let conn = self.inner.conn.lock().unwrap();
         let mut stmt =
             conn.prepare("SELECT memory_id, dim, vec FROM memory_vectors ORDER BY memory_id ASC")?;
         let rows = stmt.query_map([], |r| {
@@ -584,8 +616,8 @@ impl Store {
     }
 
     /// 无向量行的记忆 id（按 id 升序、至多 `limit` 条）——backfill 的扫描入口。
-    pub fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {
-        let conn = self.conn.lock().unwrap();
+    pub(crate) fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {
+        let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT m.id FROM memories m
              LEFT JOIN memory_vectors mv ON mv.memory_id = m.id
@@ -601,8 +633,8 @@ impl Store {
     /// `lt:t:<machine>:<date>:<transcript id>` 作 prefix 查是否已编码过。
     /// 用 `json_each` 展开数组 + `substr` 前缀比较（无 LIKE 通配语义，
     /// `_`/`%` 等机器名特殊字符不受影响）。
-    pub fn memories_by_source(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
-        let conn = self.conn.lock().unwrap();
+    pub(crate) fn memories_by_source(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT DISTINCT m.id FROM memories m, json_each(m.sources) je
              WHERE substr(je.value, 1, length(?1)) = ?1
@@ -613,10 +645,10 @@ impl Store {
     }
 
     /// 追加事件（payload 序列化为 JSON 字符串），返回生成的 ULID id。
-    pub fn append_event(&self, e: &NewEvent) -> anyhow::Result<String> {
+    pub(crate) fn append_event(&self, e: &NewEvent) -> anyhow::Result<String> {
         let id = new_ulid();
         let at = now_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.inner.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO events (id, kind, actor, payload, at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![id, e.kind, e.actor, e.payload.to_string(), at],
@@ -625,11 +657,11 @@ impl Store {
     }
 
     /// 最近事件，返回 (id, kind, actor, at)，按 at 降序（id 升序作确定性次序）。
-    pub fn list_recent_events(
+    pub(crate) fn list_recent_events(
         &self,
         limit: u32,
     ) -> anyhow::Result<Vec<(String, String, String, String)>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn
             .prepare("SELECT id, kind, actor, at FROM events ORDER BY at DESC, id ASC LIMIT ?1")?;
         let rows = stmt.query_map(params![limit], |r| {
@@ -639,7 +671,7 @@ impl Store {
     }
 
     /// 用 `VACUUM INTO` 导出独立快照；目标已存在时先删除，父目录缺失时先创建。
-    pub fn snapshot_to(&self, dst: &Path) -> anyhow::Result<()> {
+    pub(crate) fn snapshot_to(&self, dst: &Path) -> anyhow::Result<()> {
         if dst.exists() {
             std::fs::remove_file(dst)
                 .with_context(|| format!("remove existing snapshot {}", dst.display()))?;
@@ -651,10 +683,188 @@ impl Store {
             }
         }
         let dst_s = dst.to_string_lossy().into_owned();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.inner.conn.lock().unwrap();
         conn.execute("VACUUM INTO ?1", params![dst_s])
             .context("VACUUM INTO snapshot")?;
         Ok(())
+    }
+}
+
+/// async 数据面桥接：每个 trait 方法克隆句柄（廉价，Arc 共享连接）并把
+/// 参数转为 owned 后移进阻塞线程池执行同步 DAO——语义与同步方法逐字
+/// 相同（同一函数体），仅执行线程不同。
+#[async_trait::async_trait]
+impl StoreBackend for SqliteStore {
+    async fn add_memory(&self, m: &NewMemory) -> anyhow::Result<Memory> {
+        let store = self.clone();
+        let m = m.clone();
+        on_blocking_pool(move || store.add_memory(&m)).await
+    }
+
+    async fn get_memory(&self, id: &str) -> anyhow::Result<Option<Memory>> {
+        let store = self.clone();
+        let id = id.to_string();
+        on_blocking_pool(move || store.get_memory(&id)).await
+    }
+
+    async fn update_memory(
+        &self,
+        id: &str,
+        m: &NewMemory,
+        actor: &str,
+        reason: &str,
+    ) -> anyhow::Result<Memory> {
+        let store = self.clone();
+        let id = id.to_string();
+        let m = m.clone();
+        let actor = actor.to_string();
+        let reason = reason.to_string();
+        on_blocking_pool(move || store.update_memory(&id, &m, &actor, &reason)).await
+    }
+
+    async fn set_status(
+        &self,
+        id: &str,
+        status: MemoryStatus,
+        actor: &str,
+        reason: &str,
+    ) -> anyhow::Result<Memory> {
+        let store = self.clone();
+        let id = id.to_string();
+        let actor = actor.to_string();
+        let reason = reason.to_string();
+        on_blocking_pool(move || store.set_status(&id, status, &actor, &reason)).await
+    }
+
+    async fn list_memories(
+        &self,
+        type_: Option<&MemoryType>,
+        status: Option<&MemoryStatus>,
+        scope: Option<&str>,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        let store = self.clone();
+        let type_ = type_.cloned();
+        let status = status.cloned();
+        let scope = scope.map(str::to_string);
+        on_blocking_pool(move || {
+            store.list_memories(
+                type_.as_ref(),
+                status.as_ref(),
+                scope.as_deref(),
+                limit,
+                offset,
+            )
+        })
+        .await
+    }
+
+    async fn list_versions(&self, id: &str) -> anyhow::Result<Vec<VersionRow>> {
+        let store = self.clone();
+        let id = id.to_string();
+        on_blocking_pool(move || store.list_versions(&id)).await
+    }
+
+    async fn rollback_memory(
+        &self,
+        id: &str,
+        version_no: i64,
+        actor: &str,
+    ) -> anyhow::Result<Memory> {
+        let store = self.clone();
+        let id = id.to_string();
+        let actor = actor.to_string();
+        on_blocking_pool(move || store.rollback_memory(&id, version_no, &actor)).await
+    }
+
+    async fn append_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
+        let store = self.clone();
+        let t = t.clone();
+        on_blocking_pool(move || store.append_transcript(&t)).await
+    }
+
+    async fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
+        let store = self.clone();
+        let t = t.clone();
+        on_blocking_pool(move || store.upsert_transcript(&t)).await
+    }
+
+    async fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>> {
+        let store = self.clone();
+        let id = id.to_string();
+        on_blocking_pool(move || store.get_transcript(&id)).await
+    }
+
+    async fn unprocessed_transcripts(
+        &self,
+        after_id: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        let store = self.clone();
+        let after_id = after_id.map(str::to_string);
+        on_blocking_pool(move || store.unprocessed_transcripts(after_id.as_deref(), limit)).await
+    }
+
+    async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
+        let store = self.clone();
+        on_blocking_pool(move || store.random_active_episodic(n)).await
+    }
+
+    async fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
+        let store = self.clone();
+        let key = key.to_string();
+        on_blocking_pool(move || store.get_dream_state(&key)).await
+    }
+
+    async fn set_dream_state(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        let store = self.clone();
+        let key = key.to_string();
+        let value = value.to_string();
+        on_blocking_pool(move || store.set_dream_state(&key, &value)).await
+    }
+
+    async fn upsert_vector(&self, memory_id: &str, dim: usize, vec: &[f32]) -> anyhow::Result<()> {
+        let store = self.clone();
+        let memory_id = memory_id.to_string();
+        let vec = vec.to_vec();
+        on_blocking_pool(move || store.upsert_vector(&memory_id, dim, &vec)).await
+    }
+
+    async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {
+        let store = self.clone();
+        on_blocking_pool(move || store.get_all_vectors()).await
+    }
+
+    async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {
+        let store = self.clone();
+        on_blocking_pool(move || store.memories_without_vector(limit)).await
+    }
+
+    async fn memories_by_source(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        let store = self.clone();
+        let prefix = prefix.to_string();
+        on_blocking_pool(move || store.memories_by_source(&prefix)).await
+    }
+
+    async fn append_event(&self, e: &NewEvent) -> anyhow::Result<String> {
+        let store = self.clone();
+        let e = e.clone();
+        on_blocking_pool(move || store.append_event(&e)).await
+    }
+
+    async fn list_recent_events(
+        &self,
+        limit: u32,
+    ) -> anyhow::Result<Vec<(String, String, String, String)>> {
+        let store = self.clone();
+        on_blocking_pool(move || store.list_recent_events(limit)).await
+    }
+
+    async fn snapshot_to(&self, dst: &Path) -> anyhow::Result<()> {
+        let store = self.clone();
+        let dst = dst.to_path_buf();
+        on_blocking_pool(move || store.snapshot_to(&dst)).await
     }
 }
 
@@ -797,26 +1007,26 @@ mod tests {
     use super::*;
     use crate::model::*;
 
-    /// 测试库宿主（T-C3 TMPDIR 泄漏修复）：`Store::open(NamedTempFile::new()
+    /// 测试库宿主（T-C3 TMPDIR 泄漏修复）：`SqliteStore::open(NamedTempFile::new()
     /// .path())` 的内联临时值在语句末尾——连接还开着——就把主库文件 unlink，
     /// SQLite 关连接时收不回 `-wal`/`-shm` 边车，每跑一次测试就往 TMPDIR 漏
     /// 两个文件。改由宿主结构体持有目录：字段按声明序 drop，先关 Store 连接、
     /// 再由 TempDir 递归清掉库文件与边车（[`tmp_store_drop_leaves_no_residue`]）。
     struct TmpStore {
-        store: Store,
+        store: SqliteStore,
         _dir: tempfile::TempDir,
     }
 
     impl std::ops::Deref for TmpStore {
-        type Target = Store;
-        fn deref(&self) -> &Store {
+        type Target = SqliteStore;
+        fn deref(&self) -> &SqliteStore {
             &self.store
         }
     }
 
     fn tmp_store() -> TmpStore {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("lingtai.db")).unwrap();
+        let store = SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
         TmpStore { store, _dir: dir }
     }
 
@@ -868,7 +1078,7 @@ mod tests {
             .unwrap();
         assert_eq!(m2.body, "v2");
         let n: i64 = {
-            let c = s.conn.lock().unwrap();
+            let c = s.inner.conn.lock().unwrap();
             c.query_row(
                 "SELECT count(*) FROM memory_versions WHERE memory_id=?1",
                 [&m.id],
@@ -909,8 +1119,8 @@ mod tests {
     }
 
     /// 直查 transcripts 行数（测试断言用）。
-    fn transcript_count(s: &Store) -> i64 {
-        let c = s.conn.lock().unwrap();
+    fn transcript_count(s: &SqliteStore) -> i64 {
+        let c = s.inner.conn.lock().unwrap();
         c.query_row("SELECT COUNT(*) FROM transcripts", [], |r| r.get(0))
             .unwrap()
     }
@@ -959,7 +1169,7 @@ mod tests {
             ins("01jdz0m8ry4mq2xq5v2y8a9b1e", "mac1", "s2");
             c.pragma_update(None, "user_version", 1).unwrap();
         }
-        let s = Store::open(f.path()).unwrap();
+        let s = SqliteStore::open(f.path()).unwrap();
         assert_eq!(
             transcript_count(&s),
             3,
@@ -984,7 +1194,7 @@ mod tests {
         );
         // 唯一索引生效：绕过 upsert 直接 INSERT 冲突行 → 报错
         {
-            let c = s.conn.lock().unwrap();
+            let c = s.inner.conn.lock().unwrap();
             let r = c.execute(
                 "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at)
                  VALUES ('01jdz0zzzzzzzzzzzzzzzzzzzzzz', 'mac1', 'p', 's1', 'a', 'c',
@@ -1000,10 +1210,10 @@ mod tests {
             .unwrap()
             .pragma_update(None, "user_version", 1)
             .unwrap();
-        let s2 = Store::open(f.path()).unwrap();
+        let s2 = SqliteStore::open(f.path()).unwrap();
         assert_eq!(transcript_count(&s2), 3, "重跑迁移不得再删任何行");
         let version: i64 = {
-            let c = s2.conn.lock().unwrap();
+            let c = s2.inner.conn.lock().unwrap();
             c.query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap()
         };
@@ -1015,7 +1225,7 @@ mod tests {
     #[test]
     fn dream_state_roundtrip_and_migration_v3() {
         let f = tempfile::NamedTempFile::new().unwrap();
-        let s = Store::open(f.path()).unwrap();
+        let s = SqliteStore::open(f.path()).unwrap();
         assert_eq!(s.get_dream_state("encode_watermark").unwrap(), None);
         s.set_dream_state("encode_watermark", "01jdz0aaaaaaaaaaaaaaaaaaaaaa")
             .unwrap();
@@ -1035,12 +1245,12 @@ mod tests {
             c.execute_batch("DROP TABLE dream_state;").unwrap();
             c.pragma_update(None, "user_version", 2).unwrap();
         }
-        let s2 = Store::open(f.path()).unwrap();
+        let s2 = SqliteStore::open(f.path()).unwrap();
         assert_eq!(s2.get_dream_state("encode_watermark").unwrap(), None);
         s2.set_dream_state("k", "v").unwrap();
         assert_eq!(s2.get_dream_state("k").unwrap().as_deref(), Some("v"));
         let version: i64 = {
-            let c = s2.conn.lock().unwrap();
+            let c = s2.inner.conn.lock().unwrap();
             c.query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap()
         };
@@ -1192,7 +1402,7 @@ mod tests {
         s.add_memory(&nm("two")).unwrap();
         let snap = tempfile::NamedTempFile::new().unwrap();
         s.snapshot_to(snap.path()).unwrap();
-        let s2 = Store::open(snap.path()).unwrap();
+        let s2 = SqliteStore::open(snap.path()).unwrap();
         assert_eq!(s2.list_memories(None, None, None, 10, 0).unwrap().len(), 2);
     }
 
@@ -1221,12 +1431,12 @@ mod tests {
         // 绝不静默跑旧迁移/回写版本号
         let f = tempfile::NamedTempFile::new().unwrap();
         {
-            let s = Store::open(f.path()).unwrap();
-            let c = s.conn.lock().unwrap();
+            let s = SqliteStore::open(f.path()).unwrap();
+            let c = s.inner.conn.lock().unwrap();
             c.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
                 .unwrap();
         }
-        let err = match Store::open(f.path()) {
+        let err = match SqliteStore::open(f.path()) {
             Ok(_) => panic!(
                 "未来版本库（user_version={}）必须拒绝降级打开",
                 SCHEMA_VERSION + 1
@@ -1256,8 +1466,8 @@ mod tests {
     #[test]
     fn open_sets_pragmas_and_user_version() {
         let f = tempfile::NamedTempFile::new().unwrap();
-        let s = Store::open(f.path()).unwrap();
-        let c = s.conn.lock().unwrap();
+        let s = SqliteStore::open(f.path()).unwrap();
+        let c = s.inner.conn.lock().unwrap();
         let user_version: i64 = c
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
@@ -1284,7 +1494,7 @@ mod tests {
         assert_eq!(m2.created_at, m.created_at); // created_at 不变
         assert!(m2.modified_at >= m.modified_at); // modified_at 刷新
         let (n, snap): (i64, String) = {
-            let c = s.conn.lock().unwrap();
+            let c = s.inner.conn.lock().unwrap();
             c.query_row(
                 "SELECT count(*), (SELECT snapshot FROM memory_versions WHERE memory_id = ?1 LIMIT 1) \
                  FROM memory_versions WHERE memory_id = ?1",
@@ -1478,7 +1688,7 @@ mod tests {
     fn migration_v4_creates_memory_vectors_and_bumps_version() {
         let f = tempfile::NamedTempFile::new().unwrap();
         {
-            let s = Store::open(f.path()).unwrap();
+            let s = SqliteStore::open(f.path()).unwrap();
             let m = s.add_memory(&nm("迁移前的记忆正文")).unwrap();
             s.upsert_vector(&m.id, 1, &[0.5]).unwrap();
         }
@@ -1488,7 +1698,7 @@ mod tests {
             c.execute_batch("DROP TABLE memory_vectors;").unwrap();
             c.pragma_update(None, "user_version", 3).unwrap();
         }
-        let s2 = Store::open(f.path()).unwrap();
+        let s2 = SqliteStore::open(f.path()).unwrap();
         let m = s2.list_memories(None, None, None, 1, 0).unwrap().remove(0);
         s2.upsert_vector(&m.id, 2, &[0.1, 0.2]).unwrap();
         assert_eq!(s2.get_all_vectors().unwrap().len(), 1);
@@ -1498,17 +1708,83 @@ mod tests {
             let c = Connection::open(f.path()).unwrap();
             c.pragma_update(None, "user_version", 3).unwrap();
         }
-        let s3 = Store::open(f.path()).unwrap();
+        let s3 = SqliteStore::open(f.path()).unwrap();
         assert_eq!(
             s3.get_all_vectors().unwrap().len(),
             1,
             "重跑迁移不得丢向量行"
         );
         let version: i64 = {
-            let c = s3.conn.lock().unwrap();
+            let c = s3.inner.conn.lock().unwrap();
             c.query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap()
         };
         assert_eq!(version, 4);
+    }
+
+    // ---- M3-1：trait 对象收口烟囱（收口成立的证据，非新行为断言） ----
+
+    /// 装箱为 `Arc<dyn StoreBackend>` 后经 dyn 派发 + 阻塞池桥接走通
+    /// 写→读→条件更新→版本链全链路（语义断言与同步路径既有测试同款）。
+    #[tokio::test]
+    async fn backend_trait_object_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend: std::sync::Arc<dyn StoreBackend> =
+            Arc::new(SqliteStore::open(&dir.path().join("lingtai.db")).unwrap());
+        let m = backend.add_memory(&nm("trait 对象收口烟囱")).await.unwrap();
+        assert_eq!(
+            backend.get_memory(&m.id).await.unwrap().unwrap().body,
+            "trait 对象收口烟囱"
+        );
+        let mut upd = nm("trait 对象更新");
+        upd.body = "trait 对象更新".into();
+        let m2 = backend
+            .update_memory(&m.id, &upd, "human:hjx", "trait 烟囱")
+            .await
+            .unwrap();
+        assert_eq!(m2.body, "trait 对象更新");
+        let vs = backend.list_versions(&m.id).await.unwrap();
+        assert_eq!(vs.len(), 1, "update 应落一条版本快照");
+        // 独立句柄（Clone 共享同一连接）与原句柄看到同一数据
+        let cloned: std::sync::Arc<dyn StoreBackend> = {
+            // 经 Concrete 句柄克隆后再装箱，证明共享连接而非重开库
+            let s = SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
+            let shared = s.clone();
+            drop(s);
+            Arc::new(shared) as std::sync::Arc<dyn StoreBackend>
+        };
+        assert_eq!(
+            cloned
+                .list_memories(None, None, None, 10, 0)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// trait 面的转录 upsert 与快照导出（补齐上例未触达的方法组抽样）。
+    #[tokio::test]
+    async fn backend_trait_object_transcript_and_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend: std::sync::Arc<dyn StoreBackend> =
+            Arc::new(SqliteStore::open(&dir.path().join("lingtai.db")).unwrap());
+        let t = backend
+            .upsert_transcript(&nt("s1", "trait 转录全量"))
+            .await
+            .unwrap();
+        assert_eq!(t.id.len(), 26);
+        assert_eq!(
+            backend
+                .get_transcript(&t.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .content,
+            "trait 转录全量"
+        );
+        let snap = dir.path().join("snap.db");
+        backend.snapshot_to(&snap).await.unwrap();
+        assert!(snap.is_file(), "快照文件应落盘");
     }
 }

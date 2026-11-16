@@ -206,7 +206,7 @@ lingtai embed --batch 8
 
 向量与索引同为**可重建缓存**：向量行存在 SQLite `memory_vectors` 表（库迁移 v4，`INSERT OR REPLACE` 覆盖式 upsert），删表后 `lingtai embed` 即可全量重建。
 
-**规模说明与优化位**：向量路目前每次查询全量载入 `memory_vectors`（`get_all_vectors`，纯内存余弦），适合个人/小团队量级（万级记忆 × 千维向量在秒级内）；后续优化位——SQLite 向量扩展（sqlite-vec / FAISS 索引 / ANN）替换全量扫描，接口不变（`Store::get_all_vectors` 单点收口）。Web UI 搜索页（`/`）暂保留同步 BM25（后续切 hybrid）。
+**规模说明与优化位**：向量路目前每次查询全量载入 `memory_vectors`（`get_all_vectors`，纯内存余弦），适合个人/小团队量级（万级记忆 × 千维向量在秒级内）；后续优化位——SQLite 向量扩展（sqlite-vec / FAISS 索引 / ANN）替换全量扫描，接口不变（`StoreBackend::get_all_vectors` 单点收口）。Web UI 搜索页（`/`）暂保留同步 BM25（后续切 hybrid）。
 
 ## M1 验收口径
 

@@ -1,33 +1,36 @@
-//! lingtai-core 门面：组合底账存储（store）与全文索引（index），
-//! 提供 Markdown 导出、库快照与 scope 索引视图；llm 是 OpenAI 兼容
-//! chat/embedding 客户端（M2 起供提炼与向量召回使用）；vector 是向量
-//! 召回部件（Embedder/Reranker + 余弦/RRF 纯函数，M2-9）。
+//! lingtai-core 门面：组合存储后端（backend trait + sqlite 缺省实现）与
+//! 全文索引（index），提供 Markdown 导出、库快照与 scope 索引视图；llm 是
+//! OpenAI 兼容 chat/embedding 客户端（M2 起供提炼与向量召回使用）；vector
+//! 是向量召回部件（Embedder/Reranker + 余弦/RRF 纯函数，M2-9）。
 //!
-//! 事实源是 `<data_dir>/lingtai.db`；`<data_dir>/index/` 与库内的
-//! memory_vectors 向量行均为可整建的缓存（索引每次启动全量重建，
-//! 向量经 `lingtai embed` / `backfill_embeddings` 补齐）；索引目录损坏时
-//! 清缓存重试，仍失败则降级为内存空索引（检索降级，底账与导出逃生舱
-//! 不受影响）。
+//! 事实源是 `<data_dir>/lingtai.db`（M3 起数据面经 [`backend::StoreBackend`]
+//! async trait 收口，门面持 `Arc<dyn StoreBackend>`，SQLite 为内置缺省
+//! 实现）；`<data_dir>/index/` 与库内的 memory_vectors 向量行均为可整建的
+//! 缓存（索引每次启动全量重建，向量经 `lingtai embed` /
+//! `backfill_embeddings` 补齐）；索引目录损坏时清缓存重试，仍失败则降级为
+//! 内存空索引（检索降级，底账与导出逃生舱不受影响）。
 //! 索引锁被另一进程持有（`TantivyError::LockFailure`）不算损坏：那是同一
 //! data-dir 上已有实例在运行，open 直接报错，绝不触碰目录（也不降级，否则
 //! 会绕过文件锁造成双写）。
 
+pub mod backend;
 pub mod export;
 pub mod index;
 pub mod llm;
 pub mod model;
-pub mod store;
+pub mod sqlite;
 pub mod vector;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, anyhow};
 
+use crate::backend::{StoreBackend, VersionRow};
 use crate::index::{Indexer, MemFilter, SearchHit};
 use crate::model::{Memory, MemoryStatus, NewMemory};
-use crate::store::{Store, VersionRow};
+use crate::sqlite::SqliteStore;
 use crate::vector::{Embedder, Reranker, cosine, rrf_fuse};
 
 /// hybrid 检索：BM25 与向量两路各自的召回条数。
@@ -47,7 +50,7 @@ pub struct BackfillReport {
 
 /// 核心门面。
 pub struct Lingtai {
-    pub store: Store,
+    pub store: Arc<dyn StoreBackend>,
     pub index: Indexer,
     data_dir: PathBuf,
     /// 嵌入器（None = 向量召回关闭）。Lingtai 常被 Arc 共享，运行期由
@@ -58,14 +61,16 @@ pub struct Lingtai {
 }
 
 impl Lingtai {
-    /// 打开（或创建）实例：建数据目录 → 开底账 → 开索引并以库为准重建。
+    /// 打开（或创建）实例：建数据目录 → 开底账（M3-1：内部造
+    /// [`SqliteStore`]，签名保留；后端配置注入是 T4 的事）→ 开索引并以库
+    /// 为准重建（启动路径为一次性同步 IO，与既有行为一致）。
     /// 索引目录只是缓存：打开失败时告警、清空重试一次；仍失败则降级为内存空索引
     /// （检索无命中但不报错），底账与逃生舱（get/export_md/snapshot）不受影响。
     /// 例外：索引锁被占（另一实例在跑）是运行冲突而非损坏，直接报错且不动目录。
     pub fn open(data_dir: &Path) -> Result<Lingtai> {
         std::fs::create_dir_all(data_dir)
             .with_context(|| format!("create data dir {}", data_dir.display()))?;
-        let store = Store::open(&data_dir.join("lingtai.db"))?;
+        let store = SqliteStore::open(&data_dir.join("lingtai.db"))?;
         let mems = store.list_memories(None, None, None, u32::MAX, 0)?;
         let index_dir = data_dir.join("index");
 
@@ -104,7 +109,7 @@ impl Lingtai {
             }
         };
         Ok(Lingtai {
-            store,
+            store: Arc::new(store),
             index,
             data_dir: data_dir.to_path_buf(),
             embedder: RwLock::new(None),
@@ -113,8 +118,8 @@ impl Lingtai {
     }
 
     /// 新增记忆：先落底账（事实源），再进索引；索引失败仅记 warn，不阻断写入。
-    pub fn add(&self, m: NewMemory) -> Result<Memory> {
-        let mem = self.store.add_memory(&m)?;
+    pub async fn add(&self, m: NewMemory) -> Result<Memory> {
+        let mem = self.store.add_memory(&m).await?;
         if let Err(e) = self.index.add(&mem) {
             tracing::warn!(memory_id = %mem.id, error = %e,
                 "index add failed; index dir is a cache and will be rebuilt on next open");
@@ -124,37 +129,43 @@ impl Lingtai {
 
     /// 编辑记忆：store 整体更新（旧行快照入版本链）成功后同步索引。
     /// 索引失败仅记 warn 不回滚（R-M2-4：索引是可重建缓存，下次 open 全量重建）。
-    pub fn update(&self, id: &str, m: &NewMemory, actor: &str, reason: &str) -> Result<Memory> {
-        let mem = self.store.update_memory(id, m, actor, reason)?;
+    pub async fn update(
+        &self,
+        id: &str,
+        m: &NewMemory,
+        actor: &str,
+        reason: &str,
+    ) -> Result<Memory> {
+        let mem = self.store.update_memory(id, m, actor, reason).await?;
         self.sync_index(&mem);
         Ok(mem)
     }
 
     /// 翻转状态（错误记忆永不删除，只翻转）：store 落定后同步索引，
     /// conflict/archived 即时对检索不可见（R-M2-4）。
-    pub fn set_status(
+    pub async fn set_status(
         &self,
         id: &str,
         status: MemoryStatus,
         actor: &str,
         reason: &str,
     ) -> Result<Memory> {
-        let mem = self.store.set_status(id, status, actor, reason)?;
+        let mem = self.store.set_status(id, status, actor, reason).await?;
         self.sync_index(&mem);
         Ok(mem)
     }
 
     /// 回滚到指定版本：store 用快照整体覆盖（当前行先再快照，版本链 +1）
     /// 成功后同步索引，检索命中即时还原为快照内容。
-    pub fn rollback(&self, id: &str, version_no: i64, actor: &str) -> Result<Memory> {
-        let mem = self.store.rollback_memory(id, version_no, actor)?;
+    pub async fn rollback(&self, id: &str, version_no: i64, actor: &str) -> Result<Memory> {
+        let mem = self.store.rollback_memory(id, version_no, actor).await?;
         self.sync_index(&mem);
         Ok(mem)
     }
 
     /// 版本链（version_no, actor, reason, at），按 version_no 升序。
-    pub fn versions_of(&self, id: &str) -> Result<Vec<VersionRow>> {
-        self.store.list_versions(id)
+    pub async fn versions_of(&self, id: &str) -> Result<Vec<VersionRow>> {
+        self.store.list_versions(id).await
     }
 
     /// 索引单条同步：replace 失败仅告警（缓存可重建），不影响底账事实。
@@ -166,8 +177,8 @@ impl Lingtai {
     }
 
     /// 按 id 读取记忆（命中时顺带刷新 last_accessed_at）。
-    pub fn get(&self, id: &str) -> Result<Option<Memory>> {
-        self.store.get_memory(id)
+    pub async fn get(&self, id: &str) -> Result<Option<Memory>> {
+        self.store.get_memory(id).await
     }
 
     /// BM25 检索。入口把 limit 钳制为 ≥1（Indexer::search 在 limit=0 时会 panic）。
@@ -196,7 +207,7 @@ impl Lingtai {
         }
     }
 
-    /// 取 title+\n\n+body 嵌入并 [`Store::upsert_vector`]。embedder 为
+    /// 取 title+\n\n+body 嵌入并 [`StoreBackend::upsert_vector`]。embedder 为
     /// `None` 时 `Ok(())` 空转；LLM 失败返回 `Err`（调用方 warn 降级，
     /// 不阻断主路径——save 永不因嵌入失败而失败）。
     pub async fn embed_memory(&self, id: &str) -> anyhow::Result<()> {
@@ -206,7 +217,8 @@ impl Lingtai {
         };
         let m = self
             .store
-            .get_memory(id)?
+            .get_memory(id)
+            .await?
             .ok_or_else(|| anyhow!("memory {id} not found for embedding"))?;
         let text = Self::embed_text(&m);
         let vec = embedder
@@ -216,7 +228,7 @@ impl Lingtai {
             .into_iter()
             .next()
             .ok_or_else(|| anyhow!("embeddings response empty for memory {id}"))?;
-        self.store.upsert_vector(id, vec.len(), &vec)?;
+        self.store.upsert_vector(id, vec.len(), &vec).await?;
         Ok(())
     }
 
@@ -228,8 +240,9 @@ impl Lingtai {
     /// - rerank 失败 → warn，保持融合序；
     /// - conflict/archived 对任何查询不可见（与 Indexer 语义一致）。
     ///
-    /// 其中的同步 store/index 调用均为短调用，直接内联（brief M2-9 约定）；
-    /// [`Store::get_all_vectors`] 全量载入的规模说明见 README。
+    /// 其中的同步 index 调用为短调用，直接内联（brief M2-9 约定；store 调用
+    /// 经 async trait 走阻塞池）；[`StoreBackend::get_all_vectors`] 全量载入
+    /// 的规模说明见 README。
     pub async fn hybrid_search(
         &self,
         q: &str,
@@ -264,11 +277,12 @@ impl Lingtai {
         };
 
         // 向量路：候选记忆先过 MemFilter（type/scope + active|pending 可见性）
-        let candidates = self.load_candidates(f)?;
+        let candidates = self.load_candidates(f).await?;
         let by_id: HashMap<&str, &Memory> = candidates.iter().map(|m| (m.id.as_str(), m)).collect();
         let mut scored: Vec<(f32, String)> = self
             .store
-            .get_all_vectors()?
+            .get_all_vectors()
+            .await?
             .into_iter()
             .filter_map(|(id, _dim, v)| by_id.get(id.as_str()).map(|_| (cosine(&qvec, &v), id)))
             .collect();
@@ -353,10 +367,11 @@ impl Lingtai {
 
     /// MemFilter → 向量路候选记忆（type/scope 过滤 + active|pending 可见性，
     /// 与 [`Indexer::search`] 的状态语义一致）。
-    fn load_candidates(&self, f: &MemFilter) -> Result<Vec<Memory>> {
-        let mems =
-            self.store
-                .list_memories(f.type_.as_ref(), None, f.scope.as_deref(), u32::MAX, 0)?;
+    async fn load_candidates(&self, f: &MemFilter) -> Result<Vec<Memory>> {
+        let mems = self
+            .store
+            .list_memories(f.type_.as_ref(), None, f.scope.as_deref(), u32::MAX, 0)
+            .await?;
         Ok(mems
             .into_iter()
             .filter(|m| match &f.status {
@@ -380,7 +395,10 @@ impl Lingtai {
         let batch = batch.max(1);
         // 全量 id 扫描（与 get_all_vectors 同规模量级，README 注明上限）；
         // 逐批嵌入，避免失败行反复占住 SQL LIMIT 窗口
-        let missing = self.store.memories_without_vector(i64::MAX as usize)?;
+        let missing = self
+            .store
+            .memories_without_vector(i64::MAX as usize)
+            .await?;
         for chunk in missing.chunks(batch) {
             for id in chunk {
                 match self.embed_memory(id).await {
@@ -397,27 +415,28 @@ impl Lingtai {
     }
 
     /// 导出 Markdown 文件树（逃生舱），返回导出根目录。
-    pub fn export_md(&self, out: &Path) -> Result<PathBuf> {
-        export::export_all(&self.store, out)
+    pub async fn export_md(&self, out: &Path) -> Result<PathBuf> {
+        export::export_all(self.store.as_ref(), out).await
     }
 
     /// 库快照：`<data_dir>/backups/lingtai-<yyyyMMddTHHmmss>.db`。
-    pub fn snapshot(&self) -> Result<PathBuf> {
+    pub async fn snapshot(&self) -> Result<PathBuf> {
         let dir = self.data_dir.join("backups");
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("create backups dir {}", dir.display()))?;
         let name = format!("lingtai-{}.db", chrono::Utc::now().format("%Y%m%dT%H%M%S"));
         let dst = dir.join(name);
-        self.store.snapshot_to(&dst)?;
+        self.store.snapshot_to(&dst).await?;
         Ok(dst)
     }
 
     /// scope 内记忆的 MEMORY.md 视图：按 modified 降序，至多 `max_lines` 行。
-    pub fn index_view(&self, scope: &str, max_lines: usize) -> Result<String> {
+    pub async fn index_view(&self, scope: &str, max_lines: usize) -> Result<String> {
         let limit = u32::try_from(max_lines).unwrap_or(u32::MAX);
         let mems = self
             .store
-            .list_memories(None, None, Some(scope), limit, 0)?;
+            .list_memories(None, None, Some(scope), limit, 0)
+            .await?;
         let mut out = String::new();
         for m in &mems {
             let date = m.modified_at.split('T').next().unwrap_or("");
@@ -482,12 +501,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn facade_roundtrip() {
+    #[tokio::test]
+    async fn facade_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let lt = Lingtai::open(dir.path()).unwrap();
-        let m = lt.add(nm("统一使用 pnpm 安装依赖")).unwrap();
-        assert_eq!(lt.get(&m.id).unwrap().map(|g| g.id), Some(m.id.clone()));
+        let m = lt.add(nm("统一使用 pnpm 安装依赖")).await.unwrap();
+        assert_eq!(
+            lt.get(&m.id).await.unwrap().map(|g| g.id),
+            Some(m.id.clone())
+        );
 
         let hits = lt.search("pnpm 依赖", &MemFilter::default(), 10).unwrap();
         assert!(hits.iter().any(|h| h.id == m.id));
@@ -501,12 +523,12 @@ mod tests {
         assert!(clamped.len() <= 1);
     }
 
-    #[test]
-    fn reopen_rebuilds_index_from_store() {
+    #[tokio::test]
+    async fn reopen_rebuilds_index_from_store() {
         let dir = tempfile::tempdir().unwrap();
         {
             let lt = Lingtai::open(dir.path()).unwrap();
-            lt.add(nm("重建索引后仍能检索到这条记忆")).unwrap();
+            lt.add(nm("重建索引后仍能检索到这条记忆")).await.unwrap();
         }
         // 索引目录只是缓存：清空后重开，启动时以库为准重建
         std::fs::remove_dir_all(dir.path().join("index")).unwrap();
@@ -515,15 +537,16 @@ mod tests {
         assert_eq!(hits.len(), 1);
     }
 
-    #[test]
-    fn index_view_capped() {
+    #[tokio::test]
+    async fn index_view_capped() {
         let dir = tempfile::tempdir().unwrap();
         let lt = Lingtai::open(dir.path()).unwrap();
         for i in 0..250 {
             lt.add(nm(&format!("索引视图压测条目 {:04}：内容各异", i)))
+                .await
                 .unwrap();
         }
-        let v = lt.index_view("personal:hjx", 200).unwrap();
+        let v = lt.index_view("personal:hjx", 200).await.unwrap();
         let lines: Vec<&str> = v.lines().collect();
         assert!(!lines.is_empty());
         assert_eq!(lines.len(), 200); // 截断至 max_lines
@@ -536,35 +559,40 @@ mod tests {
 
         // 不低于条目数时不截断
         assert_eq!(
-            lt.index_view("personal:hjx", 1000).unwrap().lines().count(),
+            lt.index_view("personal:hjx", 1000)
+                .await
+                .unwrap()
+                .lines()
+                .count(),
             250
         );
         // 无命中 scope → 空视图
-        assert!(lt.index_view("team:none", 10).unwrap().is_empty());
+        assert!(lt.index_view("team:none", 10).await.unwrap().is_empty());
     }
 
-    #[test]
-    fn snapshot_file_created() {
+    #[tokio::test]
+    async fn snapshot_file_created() {
         let dir = tempfile::tempdir().unwrap();
         let lt = Lingtai::open(dir.path()).unwrap();
-        lt.add(nm("快照文件应包含这条记忆")).unwrap();
-        let p = lt.snapshot().unwrap();
+        lt.add(nm("快照文件应包含这条记忆")).await.unwrap();
+        let p = lt.snapshot().await.unwrap();
         assert!(p.starts_with(dir.path().join("backups")));
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.starts_with("lingtai-") && name.ends_with(".db"));
         let meta = std::fs::metadata(&p).unwrap();
         assert!(meta.is_file() && meta.len() > 0);
         // 快照自包含：可直接作为新库打开并读出记忆
-        let s2 = crate::store::Store::open(&p).unwrap();
+        let s2 = crate::sqlite::SqliteStore::open(&p).unwrap();
         assert_eq!(s2.list_memories(None, None, None, 10, 0).unwrap().len(), 1);
     }
 
-    #[test]
-    fn open_errs_without_wiping_when_index_lock_held() {
+    #[tokio::test]
+    async fn open_errs_without_wiping_when_index_lock_held() {
         let dir = tempfile::tempdir().unwrap();
         let m = {
             let lt = Lingtai::open(dir.path()).unwrap();
             lt.add(nm("锁被其他实例持有时 open 必须报错且不得清索引"))
+                .await
                 .unwrap()
         };
         // 持住 tantivy writer 锁，模拟另一实例（如 serve）正运行于同一 data-dir
@@ -588,15 +616,15 @@ mod tests {
         // 锁释放后可正常打开，既有数据完好
         drop(holder);
         let lt = Lingtai::open(dir.path()).unwrap();
-        assert!(lt.get(&m.id).unwrap().is_some());
+        assert!(lt.get(&m.id).await.unwrap().is_some());
     }
 
-    #[test]
-    fn open_recovers_after_wiping_broken_index() {
+    #[tokio::test]
+    async fn open_recovers_after_wiping_broken_index() {
         let dir = tempfile::tempdir().unwrap();
         let m = {
             let lt = Lingtai::open(dir.path()).unwrap();
-            lt.add(nm("坏索引时导出逃生舱必须仍然可用")).unwrap()
+            lt.add(nm("坏索引时导出逃生舱必须仍然可用")).await.unwrap()
         };
         // 往 index/ 写垃圾：lingtai.db 完好，open 应清缓存重试恢复而非硬失败
         let index_dir = dir.path().join("index");
@@ -604,20 +632,22 @@ mod tests {
         std::fs::write(index_dir.join("junk.bin"), b"\x00\x01garbage").unwrap();
 
         let lt = Lingtai::open(dir.path()).unwrap();
-        assert!(lt.get(&m.id).unwrap().is_some());
+        assert!(lt.get(&m.id).await.unwrap().is_some());
         let out = tempfile::tempdir().unwrap();
-        let root = lt.export_md(out.path()).unwrap(); // 逃生舱不受影响
+        let root = lt.export_md(out.path()).await.unwrap(); // 逃生舱不受影响
         assert!(root.join("INDEX.md").exists());
         let hits = lt.search("逃生舱", &MemFilter::default(), 10).unwrap();
         assert_eq!(hits.len(), 1); // 清空重建后检索恢复
     }
 
-    #[test]
-    fn open_degrades_to_in_ram_index_when_unrecoverable() {
+    #[tokio::test]
+    async fn open_degrades_to_in_ram_index_when_unrecoverable() {
         let dir = tempfile::tempdir().unwrap();
         let m = {
             let lt = Lingtai::open(dir.path()).unwrap();
-            lt.add(nm("索引不可恢复时也要能导出这条记忆")).unwrap()
+            lt.add(nm("索引不可恢复时也要能导出这条记忆"))
+                .await
+                .unwrap()
         };
         // 把 index 路径做成普通文件：清空重试也无法建目录 → 降级为内存空索引
         let index_dir = dir.path().join("index");
@@ -625,9 +655,9 @@ mod tests {
         std::fs::write(&index_dir, b"not a directory").unwrap();
 
         let lt = Lingtai::open(dir.path()).unwrap(); // 库完好时不硬失败
-        assert!(lt.get(&m.id).unwrap().is_some());
+        assert!(lt.get(&m.id).await.unwrap().is_some());
         let out = tempfile::tempdir().unwrap();
-        let root = lt.export_md(out.path()).unwrap(); // 逃生舱不受影响
+        let root = lt.export_md(out.path()).await.unwrap(); // 逃生舱不受影响
         assert!(root.join("INDEX.md").exists());
         // 检索降级：Ok 且空结果（不 panic、不 Err）
         let hits = lt.search("导出", &MemFilter::default(), 10).unwrap();
@@ -636,18 +666,19 @@ mod tests {
 
     // ---- M2-6：门面状态变更同步索引（Ruling R-M2-4）+ 版本链 ----
 
-    #[test]
-    fn set_status_updates_search_immediately() {
+    #[tokio::test]
+    async fn set_status_updates_search_immediately() {
         // R-M2-4 必须测试：add → set_status(Conflict) → 不重启直接 search →
         // 0 命中（旧语义下陈旧索引文档会继续命中）；再翻回 Active → 命中恢复。
         let dir = tempfile::tempdir().unwrap();
         let lt = Lingtai::open(dir.path()).unwrap();
-        let m = lt.add(nm("统一使用 pnpm 安装依赖")).unwrap();
+        let m = lt.add(nm("统一使用 pnpm 安装依赖")).await.unwrap();
 
         let hits = |lt: &Lingtai| lt.search("pnpm", &MemFilter::default(), 10).unwrap();
         assert_eq!(hits(&lt).len(), 1);
 
         lt.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 测试矛盾")
+            .await
             .unwrap();
         assert!(
             hits(&lt).is_empty(),
@@ -656,20 +687,23 @@ mod tests {
 
         let back = lt
             .set_status(&m.id, MemoryStatus::Active, "human:hjx", "复核恢复")
+            .await
             .unwrap();
         assert_eq!(back.status, MemoryStatus::Active);
         assert_eq!(hits(&lt).len(), 1, "翻回 active 后命中恢复");
     }
 
-    #[test]
-    fn update_replaces_index_doc_without_duplicate() {
+    #[tokio::test]
+    async fn update_replaces_index_doc_without_duplicate() {
         let dir = tempfile::tempdir().unwrap();
         let lt = Lingtai::open(dir.path()).unwrap();
-        let m = lt.add(nm("旧关键词 pnpm 的正文内容")).unwrap();
+        let m = lt.add(nm("旧关键词 pnpm 的正文内容")).await.unwrap();
 
         let mut next = nm("新关键词 bun 的正文内容");
         next.tags = vec!["fe".into(), "pkg".into()];
-        lt.update(&m.id, &next, "human:hjx", "改写措辞").unwrap();
+        lt.update(&m.id, &next, "human:hjx", "改写措辞")
+            .await
+            .unwrap();
 
         assert!(
             lt.search("pnpm", &MemFilter::default(), 10)
@@ -682,38 +716,39 @@ mod tests {
         assert_eq!(hits[0].id, m.id);
 
         // 底账侧同样落定
-        let got = lt.get(&m.id).unwrap().unwrap();
+        let got = lt.get(&m.id).await.unwrap().unwrap();
         assert_eq!(got.body, "新关键词 bun 的正文内容");
         assert_eq!(got.tags, vec!["fe".to_string(), "pkg".to_string()]);
     }
 
-    #[test]
-    fn versions_of_ascending_and_rollback_restores() {
+    #[tokio::test]
+    async fn versions_of_ascending_and_rollback_restores() {
         let dir = tempfile::tempdir().unwrap();
         let lt = Lingtai::open(dir.path()).unwrap();
-        let m = lt.add(nm("第一版正文：使用 pnpm")).unwrap();
+        let m = lt.add(nm("第一版正文：使用 pnpm")).await.unwrap();
 
         let v2 = nm("第二版正文：改用 bun");
-        lt.update(&m.id, &v2, "human:hjx", "改写").unwrap();
+        lt.update(&m.id, &v2, "human:hjx", "改写").await.unwrap();
         lt.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 矛盾")
+            .await
             .unwrap();
 
         // versions_of：version_no 升序，actor/reason 原样；未知 id → 空
-        let vs = lt.versions_of(&m.id).unwrap();
+        let vs = lt.versions_of(&m.id).await.unwrap();
         let nos: Vec<i64> = vs.iter().map(|(n, ..)| *n).collect();
         assert_eq!(nos, vec![1, 2]);
         assert_eq!(vs[0].1, "human:hjx");
         assert_eq!(vs[0].2.as_deref(), Some("改写"));
         assert_eq!(vs[1].1, "dream");
         assert!(vs.iter().all(|(_, _, _, at)| !at.is_empty()));
-        assert!(lt.versions_of("nope").unwrap().is_empty());
+        assert!(lt.versions_of("nope").await.unwrap().is_empty());
 
         // rollback 到 v1：内容与状态整体还原（active）、版本链 +1、搜索命中还原内容
-        let restored = lt.rollback(&m.id, 1, "human:hjx").unwrap();
+        let restored = lt.rollback(&m.id, 1, "human:hjx").await.unwrap();
         assert_eq!(restored.body, "第一版正文：使用 pnpm");
         assert_eq!(restored.status, MemoryStatus::Active);
         assert_eq!(
-            lt.versions_of(&m.id).unwrap().len(),
+            lt.versions_of(&m.id).await.unwrap().len(),
             3,
             "rollback 前的当前行再快照一条（版本链 +1）"
         );
@@ -729,7 +764,7 @@ mod tests {
         );
 
         // 回滚到不存在的版本 → NotFound
-        let err = lt.rollback(&m.id, 99, "human:hjx").unwrap_err();
+        let err = lt.rollback(&m.id, 99, "human:hjx").await.unwrap_err();
         assert!(err.to_string().contains("99"), "{err:#}");
     }
 }
@@ -776,11 +811,17 @@ mod hybrid_tests {
     const A_BODY: &str = "数据库连接池要用 pgbouncer";
     const B_BODY: &str = "前端构建用 vite 构建";
 
-    fn seed_semantic_neighbors(lt: &Lingtai) -> (String, String) {
-        let a = lt.add(sem(None, A_BODY, "personal:hjx")).unwrap();
-        let b = lt.add(sem(None, B_BODY, "personal:hjx")).unwrap();
-        lt.store.upsert_vector(&a.id, 2, &[0.99, 0.1]).unwrap();
-        lt.store.upsert_vector(&b.id, 2, &[0.1, 0.99]).unwrap();
+    async fn seed_semantic_neighbors(lt: &Lingtai) -> (String, String) {
+        let a = lt.add(sem(None, A_BODY, "personal:hjx")).await.unwrap();
+        let b = lt.add(sem(None, B_BODY, "personal:hjx")).await.unwrap();
+        lt.store
+            .upsert_vector(&a.id, 2, &[0.99, 0.1])
+            .await
+            .unwrap();
+        lt.store
+            .upsert_vector(&b.id, 2, &[0.1, 0.99])
+            .await
+            .unwrap();
         (a.id, b.id)
     }
 
@@ -805,7 +846,7 @@ mod hybrid_tests {
     async fn hybrid_finds_semantic_neighbor_without_bm25_overlap() {
         let dir = tempfile::tempdir().unwrap();
         let lt = Lingtai::open(dir.path()).unwrap();
-        let (a_id, _b_id) = seed_semantic_neighbors(&lt);
+        let (a_id, _b_id) = seed_semantic_neighbors(&lt).await;
 
         // 前置（铁证的反面）：查询词与 A 零 BM25 词重叠 → 无 embedder 时 A 不在结果
         assert!(
@@ -842,6 +883,7 @@ mod hybrid_tests {
                 "统一使用 pnpm 安装依赖，禁止混用 npm",
                 "personal:hjx",
             ))
+            .await
             .unwrap();
         let b = lt
             .add(sem(
@@ -849,6 +891,7 @@ mod hybrid_tests {
                 "统一使用 pnpm 执行脚本，禁止混用 yarn",
                 "team:eng",
             ))
+            .await
             .unwrap();
         let _ = b;
 
@@ -875,8 +918,9 @@ mod hybrid_tests {
                 "统一使用 pgbouncer 缓解连接耗尽的问题",
                 "personal:hjx",
             ))
+            .await
             .unwrap();
-        lt.store.upsert_vector(&a.id, 2, &[0.9, 0.1]).unwrap();
+        lt.store.upsert_vector(&a.id, 2, &[0.9, 0.1]).await.unwrap();
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -900,7 +944,7 @@ mod hybrid_tests {
     async fn vector_path_respects_mem_filter() {
         let dir = tempfile::tempdir().unwrap();
         let lt = Lingtai::open(dir.path()).unwrap();
-        let (a_id, _b_id) = seed_semantic_neighbors(&lt);
+        let (a_id, _b_id) = seed_semantic_neighbors(&lt).await;
         let server = query_embedding_server().await;
         lt.set_embedder(Some(embedder_for(&server.uri())));
 
@@ -925,6 +969,7 @@ mod hybrid_tests {
 
         // conflict 状态：A 置 conflict 后对任何查询不可见（向量路同样遵守）
         lt.set_status(&a_id, MemoryStatus::Conflict, "dream", "audit: 矛盾")
+            .await
             .unwrap();
         let hits = lt
             .hybrid_search(QUERY, &MemFilter::default(), 10)
@@ -941,19 +986,22 @@ mod hybrid_tests {
         let dir = tempfile::tempdir().unwrap();
         let lt = Lingtai::open(dir.path()).unwrap();
         // 3 条 BM25 均命中「rerank」的记忆 + 各自向量（两路均有候选）
-        let mems: Vec<Memory> = (0..3)
-            .map(|i| {
+        let mut mems: Vec<Memory> = Vec::with_capacity(3);
+        for i in 0..3 {
+            mems.push(
                 lt.add(sem(
                     Some(&format!("排序标题{i}")),
                     &format!("rerank 关键词正文编号 {i}，内容各不相同"),
                     "personal:hjx",
                 ))
-                .unwrap()
-            })
-            .collect();
+                .await
+                .unwrap(),
+            );
+        }
         for (i, m) in mems.iter().enumerate() {
             lt.store
                 .upsert_vector(&m.id, 2, &[0.9 - i as f32 * 0.1, 0.1])
+                .await
                 .unwrap();
         }
 
@@ -979,14 +1027,14 @@ mod hybrid_tests {
         assert_eq!(order0.len(), 3);
 
         // rerank mock：请求体 = {query, texts=[order0 的 title\n\nbody 顺序]}，反序返回
-        let text_of = |id: &str| -> String {
-            let m = lt.get(id).unwrap().unwrap();
-            match &m.title {
+        let mut texts0: Vec<String> = Vec::with_capacity(order0.len());
+        for id in &order0 {
+            let m = lt.get(id).await.unwrap().unwrap();
+            texts0.push(match &m.title {
                 Some(t) => format!("{t}\n\n{}", m.body),
                 None => m.body,
-            }
-        };
-        let texts0: Vec<String> = order0.iter().map(|id| text_of(id)).collect();
+            });
+        }
         Mock::given(method("POST"))
             .and(path("/rerank"))
             .and(body_json(json!({"query": "rerank", "texts": texts0})))
@@ -1040,11 +1088,12 @@ mod hybrid_tests {
                 "嵌入正文内容至少十个字符",
                 "personal:hjx",
             ))
+            .await
             .unwrap();
 
         // embedder None → Ok 空转，无向量行
         lt.embed_memory(&m.id).await.unwrap();
-        assert!(lt.store.get_all_vectors().unwrap().is_empty());
+        assert!(lt.store.get_all_vectors().await.unwrap().is_empty());
 
         // 正常：请求体 = title + "\n\n" + body；向量行按返回维度落库
         let server = MockServer::start().await;
@@ -1063,7 +1112,7 @@ mod hybrid_tests {
             .await;
         lt.set_embedder(Some(embedder_for(&server.uri())));
         lt.embed_memory(&m.id).await.unwrap();
-        let all = lt.store.get_all_vectors().unwrap();
+        let all = lt.store.get_all_vectors().await.unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].0, m.id);
         assert_eq!(all[0].1, 3);
@@ -1094,6 +1143,7 @@ mod hybrid_tests {
                 &format!("回填正文内容编号 {i}，各不相同"),
                 "personal:hjx",
             ))
+            .await
             .unwrap();
         }
 
@@ -1121,7 +1171,7 @@ mod hybrid_tests {
         let rep = lt.backfill_embeddings(2).await.unwrap(); // batch=2 → 分两批
         assert_eq!(rep.embedded, 3);
         assert_eq!(rep.errors, 0);
-        assert_eq!(lt.store.get_all_vectors().unwrap().len(), 3);
+        assert_eq!(lt.store.get_all_vectors().await.unwrap().len(), 3);
 
         // 幂等：再跑 → embedded=0
         let rep2 = lt.backfill_embeddings(32).await.unwrap();
@@ -1136,19 +1186,22 @@ mod hybrid_tests {
         // truncate 后净丢尾部候选。修复后：同一 index 只收一次，候选全保留。
         let dir = tempfile::tempdir().unwrap();
         let lt = Lingtai::open(dir.path()).unwrap();
-        let mems: Vec<Memory> = (0..3)
-            .map(|i| {
+        let mut mems: Vec<Memory> = Vec::with_capacity(3);
+        for i in 0..3 {
+            mems.push(
                 lt.add(sem(
                     Some(&format!("去重标题{i}")),
                     &format!("rerank 关键词去重正文编号 {i}，内容互不相同"),
                     "personal:hjx",
                 ))
-                .unwrap()
-            })
-            .collect();
+                .await
+                .unwrap(),
+            );
+        }
         for (i, m) in mems.iter().enumerate() {
             lt.store
                 .upsert_vector(&m.id, 2, &[0.9 - i as f32 * 0.1, 0.1])
+                .await
                 .unwrap();
         }
 
@@ -1211,6 +1264,7 @@ mod hybrid_tests {
                 &format!("降级正文包含回填关键词，编号 {i:02} 各不相同"),
                 "personal:hjx",
             ))
+            .await
             .unwrap();
         }
         let server = MockServer::start().await;
@@ -1242,6 +1296,7 @@ mod hybrid_tests {
                 &format!("失败回填正文编号 {i}，各不相同"),
                 "personal:hjx",
             ))
+            .await
             .unwrap();
         }
         let server = MockServer::start().await;
@@ -1256,6 +1311,6 @@ mod hybrid_tests {
         let rep = lt.backfill_embeddings(2).await.unwrap();
         assert_eq!(rep.embedded, 0);
         assert_eq!(rep.errors, 3);
-        assert!(lt.store.get_all_vectors().unwrap().is_empty());
+        assert!(lt.store.get_all_vectors().await.unwrap().is_empty());
     }
 }

@@ -1,10 +1,10 @@
 //! `DirectBackend`：serve 端直连 lingtai-core 的 [`MemoryBackend`] 实现。
 //!
-//! core 的同步调用（sqlite 底账 + tantivy 索引）一律经
-//! `tokio::task::spawn_blocking` 包裹，避免阻塞 async 运行时；
-//! `search` 走 `Lingtai::hybrid_search`（M2-9：向量召回 + RRF + 条件
-//! rerank；未配置 embedder 时门面内部等价 BM25，wire 不变）、
-//! `add` 成功后内联 await 嵌入（M2-9 R-M2-7：嵌入失败仅 warn，绝不阻断）。
+//! M3-1 起 core 的 store 数据面经 async trait（阻塞池桥接在 SQLite 实现
+//! 内部），本层直接 await；`search` 走 `Lingtai::hybrid_search`
+//! （M2-9：向量召回 + RRF + 条件 rerank；未配置 embedder 时门面内部等价
+//! BM25，wire 不变）、`add` 成功后内联 await 嵌入（M2-9 R-M2-7：嵌入失败
+//! 仅 warn，绝不阻断）。
 
 use std::sync::Arc;
 
@@ -76,9 +76,7 @@ impl MemoryBackend for DirectBackend {
     }
 
     async fn get(&self, id: &str) -> Result<Option<MemoryDto>> {
-        let id = id.to_string();
-        let lt = Arc::clone(&self.lt);
-        let m = tokio::task::spawn_blocking(move || lt.get(&id)).await??;
+        let m = self.lt.get(id).await?;
         Ok(m.as_ref().map(to_dto))
     }
 
@@ -93,8 +91,7 @@ impl MemoryBackend for DirectBackend {
             tags: req.tags,
             sources: req.sources,
         };
-        let lt = Arc::clone(&self.lt);
-        let m = tokio::task::spawn_blocking(move || lt.add(new)).await??;
+        let m = self.lt.add(new).await?;
         // R-M2-7 落点：add 成功后内联 await 嵌入（REST save 与 MCP mem_add
         // 同经此处，单点覆盖）；失败仅 warn——save 永不因嵌入失败而失败
         // （缺向量行由 `lingtai embed` backfill 补齐）。
@@ -106,7 +103,6 @@ impl MemoryBackend for DirectBackend {
     }
 
     async fn capture(&self, ev: CaptureEvent) -> Result<()> {
-        let lt = Arc::clone(&self.lt);
         if ev.kind == "transcript" {
             let t: TranscriptPayload = serde_json::from_value(ev.payload).map_err(|e| {
                 CoreError::Invalid(format!("transcript payload missing/invalid fields: {e}"))
@@ -119,14 +115,14 @@ impl MemoryBackend for DirectBackend {
                 content: t.content,
             };
             // 服务端去重（M2-2）：同 (machine, session_id) 重传全量只留最新一行
-            tokio::task::spawn_blocking(move || lt.store.upsert_transcript(&nt)).await??;
+            self.lt.store.upsert_transcript(&nt).await?;
         } else {
             let ne = NewEvent {
                 kind: ev.kind,
                 actor: "agent".into(),
                 payload: ev.payload,
             };
-            tokio::task::spawn_blocking(move || lt.store.append_event(&ne)).await??;
+            self.lt.store.append_event(&ne).await?;
         }
         Ok(())
     }

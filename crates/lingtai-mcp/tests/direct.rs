@@ -58,7 +58,7 @@ async fn capture_transcript_vs_event() {
     assert_eq!(count(dir.path(), "transcripts"), t0 + 1);
     assert_eq!(count(dir.path(), "events"), e0);
     // 经 lt.store 验证：最近事件里没有 transcript 混入
-    assert!(lt.store.list_recent_events(10).unwrap().is_empty());
+    assert!(lt.store.list_recent_events(10).await.unwrap().is_empty());
 
     // kind="hook" → events 表 +1（actor=agent），transcripts 不变
     b.capture(CaptureEvent {
@@ -67,7 +67,7 @@ async fn capture_transcript_vs_event() {
     })
     .await
     .unwrap();
-    let events = lt.store.list_recent_events(10).unwrap();
+    let events = lt.store.list_recent_events(10).await.unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].1, "hook");
     assert_eq!(events[0].2, "agent");
@@ -187,7 +187,7 @@ async fn direct_add_embeds_after_add() {
         .await
         .unwrap();
     assert_eq!(dto.status, "pending");
-    let vecs = b.lt.store.get_all_vectors().unwrap();
+    let vecs = b.lt.store.get_all_vectors().await.unwrap();
     assert_eq!(vecs.len(), 1, "mem_save 后应内联完成嵌入");
     assert_eq!(vecs[0].0, dto.id);
     server.verify().await;
@@ -210,6 +210,7 @@ async fn direct_search_uses_hybrid_vector_recall() {
             tags: vec![],
             sources: vec![],
         })
+        .await
         .unwrap();
     lt.add(NewMemory {
         type_: Ty::Semantic,
@@ -221,13 +222,24 @@ async fn direct_search_uses_hybrid_vector_recall() {
         tags: vec![],
         sources: vec![],
     })
+    .await
     .unwrap();
-    lt.store.upsert_vector(&a.id, 2, &[0.99, 0.1]).unwrap();
+    lt.store
+        .upsert_vector(&a.id, 2, &[0.99, 0.1])
+        .await
+        .unwrap();
     // B 向量与查询嵌入近正交
     {
-        let mems = lt.store.list_memories(None, None, None, 10, 0).unwrap();
+        let mems = lt
+            .store
+            .list_memories(None, None, None, 10, 0)
+            .await
+            .unwrap();
         let b = mems.iter().find(|m| m.id != a.id).unwrap();
-        lt.store.upsert_vector(&b.id, 2, &[0.1, 0.99]).unwrap();
+        lt.store
+            .upsert_vector(&b.id, 2, &[0.1, 0.99])
+            .await
+            .unwrap();
     }
 
     // 前置：同步 search（纯 BM25）确实不命中 A

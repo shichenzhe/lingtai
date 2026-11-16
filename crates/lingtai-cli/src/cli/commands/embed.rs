@@ -113,6 +113,7 @@ mod tests {
                 tags: vec![],
                 sources: vec![],
             })
+            .await
             .unwrap();
         }
         let server = MockServer::start().await;
@@ -142,7 +143,7 @@ mod tests {
                 errors: 0
             }
         );
-        assert_eq!(lt.store.get_all_vectors().unwrap().len(), 3);
+        assert_eq!(lt.store.get_all_vectors().await.unwrap().len(), 3);
 
         // 幂等：再跑 → embedded=0；batch 参数传递（query 上可见批语义不破坏）
         let rep2 = run(2, &base).await.unwrap();

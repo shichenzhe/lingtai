@@ -1201,9 +1201,11 @@ async fn review_page_lists_pending_and_conflict_only() {
     let (lt, app) = ui_state(dir.path());
     let pend = lt
         .add(ui_mem("待审条目标题", "待审正文甲", MemoryStatus::Pending))
+        .await
         .unwrap();
     let conf = lt
         .add(ui_mem("矛盾条目标题", "矛盾正文乙", MemoryStatus::Active))
+        .await
         .unwrap();
     lt.set_status(
         &conf.id,
@@ -1211,8 +1213,10 @@ async fn review_page_lists_pending_and_conflict_only() {
         "dream",
         "audit: 与 01TEST 矛盾：两处说法不一致",
     )
+    .await
     .unwrap();
     lt.add(ui_mem("活跃条目标题", "活跃正文丙", MemoryStatus::Active))
+        .await
         .unwrap();
 
     let resp = get(&app, "/review").await;
@@ -1256,6 +1260,7 @@ async fn ui_approve_flow_prg_and_index_sync() {
             "批准流正文 piedmont 关键词",
             MemoryStatus::Pending,
         ))
+        .await
         .unwrap();
 
     // pending 期检索可见（索引可见性规则：Active 与 Pending）
@@ -1317,6 +1322,7 @@ async fn ui_edit_flow_updates_fields_and_bumps_versions() {
             "编辑前正文内容",
             MemoryStatus::Pending,
         ))
+        .await
         .unwrap();
 
     let resp = post_form(
@@ -1363,6 +1369,7 @@ async fn ui_rollback_flow_restores_and_appends() {
             "第一版正文内容",
             MemoryStatus::Pending,
         ))
+        .await
         .unwrap();
 
     // 编辑两次 → 版本链 2 条
@@ -1405,7 +1412,7 @@ async fn ui_rollback_flow_restores_and_appends() {
     assert!(page.contains("human:reviewer"));
     assert!(page.contains("rollback to version 1"));
     // 底账也复原
-    assert_eq!(lt.get(&m.id).unwrap().unwrap().body, "第一版正文内容");
+    assert_eq!(lt.get(&m.id).await.unwrap().unwrap().body, "第一版正文内容");
 }
 
 #[tokio::test]
@@ -1418,6 +1425,7 @@ async fn ui_reject_flow_archived_shows_rollback_hint_only() {
             "驳回流正文内容 rejectkw",
             MemoryStatus::Pending,
         ))
+        .await
         .unwrap();
 
     // pending → archived（驳回）
@@ -1437,7 +1445,7 @@ async fn ui_reject_flow_archived_shows_rollback_hint_only() {
         format!("/memories/{}", m.id)
     );
     assert_eq!(
-        lt.get(&m.id).unwrap().unwrap().status,
+        lt.get(&m.id).await.unwrap().unwrap().status,
         MemoryStatus::Archived
     );
     // R-M2-4 门面红利：UI 翻转 archived 后不重启，search 立即不可见
@@ -1469,6 +1477,7 @@ async fn ui_conflict_flow_shows_reason_and_resolve_button() {
     let (lt, app) = ui_state(dir.path());
     let m = lt
         .add(ui_mem("裁决流标题", "裁决流正文内容", MemoryStatus::Active))
+        .await
         .unwrap();
     lt.set_status(
         &m.id,
@@ -1476,6 +1485,7 @@ async fn ui_conflict_flow_shows_reason_and_resolve_button() {
         "dream",
         "audit: 矛盾依据演示",
     )
+    .await
     .unwrap();
 
     // 详情：矛盾 reason + 裁决通过按钮，无批准/驳回按钮
@@ -1495,7 +1505,10 @@ async fn ui_conflict_flow_shows_reason_and_resolve_button() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    assert_eq!(lt.get(&m.id).unwrap().unwrap().status, MemoryStatus::Active);
+    assert_eq!(
+        lt.get(&m.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
     let resp = get(&app, &format!("/memories/{}", m.id)).await;
     let page = page_string(resp).await;
     assert!(page.contains("ui: 裁决通过"));
@@ -1572,6 +1585,7 @@ async fn conflict_reason_survives_ui_edit() {
             "标记矛盾后经 UI 编辑的正文",
             MemoryStatus::Active,
         ))
+        .await
         .unwrap();
     lt.set_status(
         &m.id,
@@ -1579,6 +1593,7 @@ async fn conflict_reason_survives_ui_edit() {
         "dream",
         "audit: 编辑不得冲掉这条依据",
     )
+    .await
     .unwrap();
 
     // 矛盾期间经 UI 编辑正文（版本链追加 "edit via UI" 快照）
@@ -1617,9 +1632,11 @@ async fn ui_xss_escaped_in_review_and_detail() {
             "含关键词的正文",
             MemoryStatus::Pending,
         ))
+        .await
         .unwrap();
     let conf = lt
         .add(ui_mem("矛盾XSS标题", "矛盾正文", MemoryStatus::Active))
+        .await
         .unwrap();
     lt.set_status(
         &conf.id,
@@ -1627,6 +1644,7 @@ async fn ui_xss_escaped_in_review_and_detail() {
         "dream",
         "audit: <script>alert(4)</script> 与他条矛盾",
     )
+    .await
     .unwrap();
 
     // /review：标题与 reason 两处均转义，原始 <script> 不出现在响应字节
@@ -1657,6 +1675,7 @@ async fn ui_post_errors_rendered_on_detail_or_404() {
             "错误路径正文内容",
             MemoryStatus::Pending,
         ))
+        .await
         .unwrap();
 
     // 不存在 id → 404 详情页（三个 POST 处理器一致）
@@ -1817,7 +1836,7 @@ async fn rest_save_embeds_inline_and_survives_embed_failure() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
-    let vecs = lt.store.get_all_vectors().unwrap();
+    let vecs = lt.store.get_all_vectors().await.unwrap();
     assert_eq!(vecs.len(), 1, "save 响应后向量行应已落库（内联 await）");
     assert_eq!(vecs[0].1, 2);
     server.verify().await;
@@ -1838,7 +1857,7 @@ async fn rest_save_embeds_inline_and_survives_embed_failure() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::CREATED, "嵌入失败不得阻断 save");
-    assert!(lt2.store.get_all_vectors().unwrap().is_empty());
+    assert!(lt2.store.get_all_vectors().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1892,7 +1911,7 @@ async fn patch_body_change_reembeds_vector() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
 
-    let vecs = lt.store.get_all_vectors().unwrap();
+    let vecs = lt.store.get_all_vectors().await.unwrap();
     assert_eq!(vecs.len(), 1, "重嵌覆盖同一行，不得新增");
     assert_eq!(vecs[0].2, vec![0.9, 0.1], "向量应为新正文的嵌入");
     server.verify().await;
@@ -1936,9 +1955,10 @@ async fn ui_edit_and_rollback_reembed_vectors() {
     let (lt, app) = state_with_embedder(dir.path(), Some(embedder_for(&server.uri())));
     let m = lt
         .add(ui_mem("固定标题", "UI原始正文内容", MemoryStatus::Active))
+        .await
         .unwrap();
     assert!(
-        lt.store.get_all_vectors().unwrap().is_empty(),
+        lt.store.get_all_vectors().await.unwrap().is_empty(),
         "lt.add 直连不嵌入（起点为空）"
     );
 
@@ -1950,7 +1970,7 @@ async fn ui_edit_and_rollback_reembed_vectors() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    let vecs = lt.store.get_all_vectors().unwrap();
+    let vecs = lt.store.get_all_vectors().await.unwrap();
     assert_eq!(vecs.len(), 1, "UI 编辑后应已内联重嵌（终审 Important-1）");
     assert_eq!(vecs[0].2, vec![0.7, 0.3], "向量应为编辑后文本的嵌入");
 
@@ -1962,7 +1982,7 @@ async fn ui_edit_and_rollback_reembed_vectors() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    let vecs = lt.store.get_all_vectors().unwrap();
+    let vecs = lt.store.get_all_vectors().await.unwrap();
     assert_eq!(vecs.len(), 1, "重嵌覆盖同一向量行，不得新增");
     assert_eq!(vecs[0].2, vec![0.9, 0.1], "向量应为回滚后文本的嵌入");
     server.verify().await;
@@ -1998,6 +2018,7 @@ async fn rest_search_uses_hybrid_vector_recall() {
             tags: vec![],
             sources: vec![],
         })
+        .await
         .unwrap();
     let b = lt
         .add(NewMemory {
@@ -2010,9 +2031,16 @@ async fn rest_search_uses_hybrid_vector_recall() {
             tags: vec![],
             sources: vec![],
         })
+        .await
         .unwrap();
-    lt.store.upsert_vector(&a.id, 2, &[0.99, 0.1]).unwrap();
-    lt.store.upsert_vector(&b.id, 2, &[0.1, 0.99]).unwrap();
+    lt.store
+        .upsert_vector(&a.id, 2, &[0.99, 0.1])
+        .await
+        .unwrap();
+    lt.store
+        .upsert_vector(&b.id, 2, &[0.1, 0.99])
+        .await
+        .unwrap();
 
     // q=连接经常耗尽（URL 编码）
     let resp = get(
@@ -2060,6 +2088,7 @@ async fn embed_backfill_endpoint_reports_and_idempotent() {
             tags: vec![],
             sources: vec![],
         })
+        .await
         .unwrap();
     }
 
@@ -2069,7 +2098,7 @@ async fn embed_backfill_endpoint_reports_and_idempotent() {
     let v = json_body(resp).await;
     assert_eq!(v["embedded"], 3);
     assert_eq!(v["errors"], 0);
-    assert_eq!(lt.store.get_all_vectors().unwrap().len(), 3);
+    assert_eq!(lt.store.get_all_vectors().await.unwrap().len(), 3);
 
     // 幂等：再跑 → embedded=0；?batch=2 参数可用；坏 batch → 4xx
     let resp = post_json(&app, "/api/admin/embed-backfill?batch=2", "").await;
@@ -2091,7 +2120,7 @@ fn fresh_mtime() -> f64 {
 }
 
 /// 播种一条带 `lt:file:` source 的 active 条目（模拟他机已推送）。
-fn upsert_seed(lt: &Lingtai, source: &str, body: &str) -> lingtai_core::model::Memory {
+async fn upsert_seed(lt: &Lingtai, source: &str, body: &str) -> lingtai_core::model::Memory {
     lt.add(NewMemory {
         type_: MemoryType::Episodic,
         scope: "personal:hjx".into(),
@@ -2102,6 +2131,7 @@ fn upsert_seed(lt: &Lingtai, source: &str, body: &str) -> lingtai_core::model::M
         tags: vec!["auto-memory".into()],
         sources: vec![source.into()],
     })
+    .await
     .unwrap()
 }
 
@@ -2151,7 +2181,7 @@ async fn upsert_by_source_creates_then_updates_with_reembed() {
     let id = v["id"].as_str().unwrap().to_string();
     assert!(!id.is_empty());
 
-    let m = lt.get(&id).unwrap().expect("条目应已落库");
+    let m = lt.get(&id).await.unwrap().expect("条目应已落库");
     assert_eq!(m.type_, MemoryType::Episodic);
     assert_eq!(m.scope, "personal:hjx");
     assert_eq!(m.status, MemoryStatus::Active, "watch add 直接 active");
@@ -2161,7 +2191,7 @@ async fn upsert_by_source_creates_then_updates_with_reembed() {
     assert_eq!(m.title.as_deref(), Some("文件标题"));
     assert_eq!(m.body, "第一版文件正文");
     // add 路径已嵌入（wiremock expect(1) + 向量行存在双重证明）
-    let vecs = lt.store.get_all_vectors().unwrap();
+    let vecs = lt.store.get_all_vectors().await.unwrap();
     assert_eq!(vecs.len(), 1, "upsert 响应后向量行应已落库（内联嵌入）");
     assert_eq!(vecs[0].1, 2);
     assert_eq!(vecs[0].2, vec![0.1, 0.2]);
@@ -2183,15 +2213,15 @@ async fn upsert_by_source_creates_then_updates_with_reembed() {
     assert_eq!(v["created"], false, "同 source 再 POST 应走 update：{v}");
     assert_eq!(v["id"].as_str().unwrap(), id, "update 不得换 id");
 
-    let m2 = lt.get(&id).unwrap().unwrap();
+    let m2 = lt.get(&id).await.unwrap().unwrap();
     assert_eq!(m2.body, "第二版文件正文");
     assert!(m2.modified_at > m.modified_at, "modified_at 必须前进");
     // 版本链留痕：update 走门面（旧行快照），actor=watch
-    let vs = lt.versions_of(&id).unwrap();
+    let vs = lt.versions_of(&id).await.unwrap();
     assert_eq!(vs.len(), 1, "update 前的旧行应快照一条");
     assert_eq!(vs[0].1, "watch");
     // 向量被重嵌（覆盖同一行，值为新文本的嵌入）
-    let vecs2 = lt.store.get_all_vectors().unwrap();
+    let vecs2 = lt.store.get_all_vectors().await.unwrap();
     assert_eq!(vecs2.len(), 1, "重嵌覆盖同一向量行，不得新增");
     assert_eq!(vecs2[0].2, vec![0.9, 0.1]);
     server.verify().await;
@@ -2204,7 +2234,7 @@ async fn upsert_by_source_rejects_stale_push_when_entry_newer() {
     // （LIST_LIMIT 截断）之外的盲推不再覆盖服务端较新内容
     let dir = DataDir::new();
     let (lt, app) = state_with_embedder(dir.path(), None);
-    let m = upsert_seed(&lt, "lt:file:memories/stale.md", "服务端较新的正文");
+    let m = upsert_seed(&lt, "lt:file:memories/stale.md", "服务端较新的正文").await;
 
     // mtime=1.0（远早于条目 modified_at）且 body 不同 → 陈旧推送
     let resp = post_json(
@@ -2220,12 +2250,12 @@ async fn upsert_by_source_rejects_stale_push_when_entry_newer() {
     assert_eq!(v["created"], false);
     assert_eq!(v["skipped_stale"], true, "陈旧推送必须显式拒更新：{v}");
 
-    let m2 = lt.get(&m.id).unwrap().unwrap();
+    let m2 = lt.get(&m.id).await.unwrap().unwrap();
     assert_eq!(m2.body, "服务端较新的正文", "服务端 body 不得被旧内容覆盖");
     assert_eq!(m2.title.as_deref(), Some("服务端标题"), "title 同样不动");
     assert_eq!(m2.modified_at, m.modified_at, "拒更新不得 bump modified_at");
     assert_eq!(
-        lt.versions_of(&m.id).unwrap().len(),
+        lt.versions_of(&m.id).await.unwrap().len(),
         0,
         "拒更新不得留版本快照"
     );
@@ -2236,7 +2266,7 @@ async fn upsert_by_source_updates_when_push_fresher() {
     // 仲裁放行路：请求 mtime 新于条目 modified_at → 照常 update（既有行为不变）
     let dir = DataDir::new();
     let (lt, app) = state_with_embedder(dir.path(), None);
-    let m = upsert_seed(&lt, "lt:file:memories/fresh.md", "服务端过时正文");
+    let m = upsert_seed(&lt, "lt:file:memories/fresh.md", "服务端过时正文").await;
 
     let resp = post_json(
         &app,
@@ -2254,11 +2284,15 @@ async fn upsert_by_source_updates_when_push_fresher() {
     assert_eq!(v["created"], false);
     assert_eq!(v["skipped_stale"], false, "新鲜推送照常更新：{v}");
 
-    let m2 = lt.get(&m.id).unwrap().unwrap();
+    let m2 = lt.get(&m.id).await.unwrap().unwrap();
     assert_eq!(m2.body, "本地较新的正文", "新者（推送）胜出");
     assert_eq!(m2.title.as_deref(), Some("新标题"));
     assert!(m2.modified_at > m.modified_at, "正常更新 modified_at 前进");
-    assert_eq!(lt.versions_of(&m.id).unwrap().len(), 1, "update 留版本快照");
+    assert_eq!(
+        lt.versions_of(&m.id).await.unwrap().len(),
+        1,
+        "update 留版本快照"
+    );
 }
 
 #[tokio::test]
@@ -2267,7 +2301,7 @@ async fn upsert_by_source_same_body_is_noop_without_bump() {
     // 同内容也绝不产生假更新 / 不 bump modified_at / 不留版本）
     let dir = DataDir::new();
     let (lt, app) = state_with_embedder(dir.path(), None);
-    let m = upsert_seed(&lt, "lt:file:memories/same.md", "两侧一致正文");
+    let m = upsert_seed(&lt, "lt:file:memories/same.md", "两侧一致正文").await;
 
     let resp = post_json(
         &app,
@@ -2285,7 +2319,7 @@ async fn upsert_by_source_same_body_is_noop_without_bump() {
     assert_eq!(v["created"], false);
     assert_eq!(v["skipped_stale"], false, "同内容是 no-op 而非拒更新：{v}");
 
-    let m2 = lt.get(&m.id).unwrap().unwrap();
+    let m2 = lt.get(&m.id).await.unwrap().unwrap();
     assert_eq!(m2.body, "两侧一致正文");
     assert_eq!(
         m2.title.as_deref(),
@@ -2297,7 +2331,7 @@ async fn upsert_by_source_same_body_is_noop_without_bump() {
         "同内容不得 bump modified_at（防回环）"
     );
     assert_eq!(
-        lt.versions_of(&m.id).unwrap().len(),
+        lt.versions_of(&m.id).await.unwrap().len(),
         0,
         "同内容不得留版本快照"
     );
@@ -2310,7 +2344,7 @@ async fn upsert_by_source_update_preserves_absent_title_and_replaces_tags() {
     // 语义（非合并）：请求给什么就是什么，缺省为空数组
     let dir = DataDir::new();
     let (lt, app) = state_with_embedder(dir.path(), None);
-    let m = upsert_seed(&lt, "lt:file:memories/title.md", "第一版正文");
+    let m = upsert_seed(&lt, "lt:file:memories/title.md", "第一版正文").await;
     assert_eq!(m.title.as_deref(), Some("服务端标题"));
 
     // 不带 title 字段（缺省 None）→ 保旧 title
@@ -2327,7 +2361,7 @@ async fn upsert_by_source_update_preserves_absent_title_and_replaces_tags() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(json_body(resp).await["created"], false);
 
-    let m2 = lt.get(&m.id).unwrap().unwrap();
+    let m2 = lt.get(&m.id).await.unwrap().unwrap();
     assert_eq!(m2.body, "第二版正文（title 缺省）");
     assert_eq!(
         m2.title.as_deref(),
@@ -2352,7 +2386,7 @@ async fn upsert_by_source_update_preserves_absent_title_and_replaces_tags() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let m3 = lt.get(&m.id).unwrap().unwrap();
+    let m3 = lt.get(&m.id).await.unwrap().unwrap();
     assert_eq!(
         m3.title.as_deref(),
         Some("服务端标题"),
@@ -2372,7 +2406,7 @@ async fn upsert_by_source_update_preserves_absent_title_and_replaces_tags() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let m4 = lt.get(&m.id).unwrap().unwrap();
+    let m4 = lt.get(&m.id).await.unwrap().unwrap();
     assert_eq!(m4.title.as_deref(), Some("文件新标题"));
 }
 
@@ -2402,7 +2436,7 @@ async fn upsert_by_source_bad_payload_is_4xx_and_embed_failure_not_fatal() {
     );
     assert_eq!(json_body(resp).await["created"], true);
     assert!(
-        lt.store.get_all_vectors().unwrap().is_empty(),
+        lt.store.get_all_vectors().await.unwrap().is_empty(),
         "失败路无向量行"
     );
 
@@ -2490,7 +2524,7 @@ async fn patch_and_status_guard_archived_atomically() {
 
     // 竞态本体：handler 的 get（active 旧行）→ 并发归档 → 过期合并值写回。
     // store 层条件更新必须原子拒绝，行保持 archived 且版本链不为被拒写 +1
-    let old = lt.get(&id).unwrap().unwrap();
+    let old = lt.get(&id).await.unwrap().unwrap();
     let resp = req_json(
         &app,
         "POST",
@@ -2510,19 +2544,20 @@ async fn patch_and_status_guard_archived_atomically() {
         tags: old.tags.clone(),
         sources: old.sources.clone(),
     };
-    let versions_before = lt.versions_of(&id).unwrap().len();
+    let versions_before = lt.versions_of(&id).await.unwrap().len();
     let err = lt
         .update(&id, &merged, "human:hjx", "edit via PATCH")
+        .await
         .unwrap_err();
     assert!(
         err.to_string().contains("archived"),
         "过期合并写应被拒（得 {err}）"
     );
-    let after = lt.get(&id).unwrap().unwrap();
+    let after = lt.get(&id).await.unwrap().unwrap();
     assert_eq!(after.status, MemoryStatus::Archived, "归档行不得被复活");
     assert_eq!(after.body, "archived 守卫正文", "被拒写不得改动正文");
     assert_eq!(
-        lt.versions_of(&id).unwrap().len(),
+        lt.versions_of(&id).await.unwrap().len(),
         versions_before,
         "被拒写的版本快照随事务回滚"
     );
@@ -2551,7 +2586,7 @@ async fn patch_and_status_guard_archived_atomically() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
-        lt.get(&id).unwrap().unwrap().status,
+        lt.get(&id).await.unwrap().unwrap().status,
         MemoryStatus::Archived,
         "编辑不得顺带改状态"
     );

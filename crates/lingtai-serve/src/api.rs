@@ -3,8 +3,8 @@
 //! upsert-by-source（M2-10 watch 同步；R-M2-15 服务端 mtime 终审仲裁）。
 //!
 //! 写路径（add/capture/get）复用 `AppState.mcp.backend`（DirectBackend，
-//! 与 MCP 工具同一行为：默认 scope 回填、校验、spawn_blocking 包裹；
-//! add 成功后内联嵌入，M2-9 R-M2-7）；
+//! 与 MCP 工具同一行为：默认 scope 回填、校验；add 成功后内联嵌入，
+//! M2-9 R-M2-7）；
 //! capture 的 kind="transcript" 分流按 (machine, session_id) upsert——
 //! 同会话重传全量只留最新一行（M2-2 服务端去重），其余 kind 落 events 不变；
 //! search 走 `Lingtai::hybrid_search`（M2-9：向量召回 + RRF + 条件 rerank；
@@ -13,6 +13,8 @@
 //! 审核/版本端点（PATCH/status/rollback/versions/list）走 `Lingtai` 门面
 //! （M2-6：状态变更同步索引，R-M2-4），actor 取 `x-lingtai-actor` 头
 //! （缺省 "human:anonymous"）。
+//! M3-1 起 store 数据面经 async trait（阻塞池桥接在 SQLite 实现内部），
+//! 处理器直接 await。
 //!
 //! 错误 → 状态码映射：`CoreError::Invalid`（调用方输入问题）与查询语法错误
 //! → 400，`CoreError::NotFound` → 404，状态机非法转换（archived→其他）
@@ -71,10 +73,6 @@ pub(crate) fn error_response(e: anyhow::Error) -> Response {
     (status, Json(serde_json::json!({ "error": msg }))).into_response()
 }
 
-fn join_error(e: tokio::task::JoinError) -> anyhow::Error {
-    anyhow::Error::new(e)
-}
-
 #[derive(Deserialize)]
 struct SearchQuery {
     q: String,
@@ -97,28 +95,25 @@ async fn search(State(st): State<Arc<AppState>>, Query(p): Query<SearchQuery>) -
     let lt = Arc::clone(&st.lt);
     let q = p.q.clone();
     // 混合检索（M2-9）：向量召回 + RRF 融合 + 条件 rerank；未配置 embedder
-    // 时门面内部等价纯 BM25——wire 不变，仅排序变优。内部的同步 store/index
-    // 调用为短调用（brief 约定内联）；查询语法错误仍映射 400。
+    // 时门面内部等价纯 BM25——wire 不变，仅排序变优。查询语法错误仍映射 400。
     let hits = match lt.hybrid_search(&q, &filter, limit).await {
         Ok(h) => h,
         Err(e) => return error_response(e),
     };
-    // 命中后逐 id 回填 Dto（同 DirectBackend 回填模式，顺带刷新 last_accessed_at；
-    // sqlite 写为 fsync 级延迟 → 阻塞池）
-    let res = tokio::task::spawn_blocking(move || {
+    // 命中后逐 id 回填 Dto（同 DirectBackend 回填模式，顺带刷新 last_accessed_at）
+    let res: anyhow::Result<Vec<MemoryDto>> = async {
         let mut dtos = Vec::with_capacity(hits.len());
         for h in &hits {
-            if let Some(m) = lt.get(&h.id)? {
+            if let Some(m) = lt.get(&h.id).await? {
                 dtos.push(to_dto(&m));
             }
         }
-        anyhow::Ok(dtos)
-    })
+        Ok(dtos)
+    }
     .await;
     match res {
-        Ok(Ok(hits)) => (StatusCode::OK, Json(serde_json::json!({ "hits": hits }))).into_response(),
-        Ok(Err(e)) => error_response(e),
-        Err(e) => error_response(join_error(e)),
+        Ok(hits) => (StatusCode::OK, Json(serde_json::json!({ "hits": hits }))).into_response(),
+        Err(e) => error_response(e),
     }
 }
 
@@ -189,9 +184,10 @@ async fn patch_memory(
     };
     let actor = actor_of(&headers);
     let lt = Arc::clone(&st.lt);
-    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<(MemoryDto, bool)> {
+    let res: anyhow::Result<(MemoryDto, bool)> = async {
         let old = lt
-            .get(&id)?
+            .get(&id)
+            .await?
             .ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
         let merged = NewMemory {
             type_: type_.unwrap_or_else(|| old.type_.clone()),
@@ -205,12 +201,12 @@ async fn patch_memory(
         };
         // 嵌入文本 = title+\n\n+body：两者任一变化都需要重嵌（覆盖向量行）
         let reembed = merged.body != old.body || merged.title != old.title;
-        let updated = lt.update(&id, &merged, &actor, "edit via PATCH")?;
+        let updated = lt.update(&id, &merged, &actor, "edit via PATCH").await?;
         Ok((to_dto(&updated), reembed))
-    })
+    }
     .await;
     match res {
-        Ok(Ok((dto, reembed))) => {
+        Ok((dto, reembed)) => {
             // R-M2-7 落点：改 body/title 后内联重新嵌入；失败仅 warn 不阻断响应
             if reembed {
                 if let Err(e) = st.lt.embed_memory(&dto.id).await {
@@ -220,8 +216,7 @@ async fn patch_memory(
             }
             (StatusCode::OK, Json(dto)).into_response()
         }
-        Ok(Err(e)) => error_response(e),
-        Err(e) => error_response(join_error(e)),
+        Err(e) => error_response(e),
     }
 }
 
@@ -257,12 +252,10 @@ async fn set_status(
         .filter(|r| !r.trim().is_empty())
         .unwrap_or_else(|| "status change via REST".to_string());
     let lt = Arc::clone(&st.lt);
-    let res =
-        tokio::task::spawn_blocking(move || lt.set_status(&id, target, &actor, &reason)).await;
+    let res = lt.set_status(&id, target, &actor, &reason).await;
     match res {
-        Ok(Ok(m)) => (StatusCode::OK, Json(to_dto(&m))).into_response(),
-        Ok(Err(e)) => error_response(e),
-        Err(e) => error_response(join_error(e)),
+        Ok(m) => (StatusCode::OK, Json(to_dto(&m))).into_response(),
+        Err(e) => error_response(e),
     }
 }
 
@@ -277,9 +270,10 @@ struct VersionDto {
 
 async fn versions(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let lt = Arc::clone(&st.lt);
-    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<VersionDto>> {
+    let res: anyhow::Result<Vec<VersionDto>> = async {
         Ok(lt
-            .versions_of(&id)?
+            .versions_of(&id)
+            .await?
             .into_iter()
             .map(|(version_no, actor, reason, at)| VersionDto {
                 version_no,
@@ -288,12 +282,11 @@ async fn versions(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Re
                 at,
             })
             .collect())
-    })
+    }
     .await;
     match res {
-        Ok(Ok(vs)) => (StatusCode::OK, Json(vs)).into_response(),
-        Ok(Err(e)) => error_response(e),
-        Err(e) => error_response(join_error(e)),
+        Ok(vs) => (StatusCode::OK, Json(vs)).into_response(),
+        Err(e) => error_response(e),
     }
 }
 
@@ -306,11 +299,10 @@ async fn rollback(
 ) -> Response {
     let actor = actor_of(&headers);
     let lt = Arc::clone(&st.lt);
-    let res = tokio::task::spawn_blocking(move || lt.rollback(&id, version_no, &actor)).await;
+    let res = lt.rollback(&id, version_no, &actor).await;
     match res {
-        Ok(Ok(m)) => (StatusCode::OK, Json(to_dto(&m))).into_response(),
-        Ok(Err(e)) => error_response(e),
-        Err(e) => error_response(join_error(e)),
+        Ok(m) => (StatusCode::OK, Json(to_dto(&m))).into_response(),
+        Err(e) => error_response(e),
     }
 }
 
@@ -362,21 +354,23 @@ async fn list_memories(State(st): State<Arc<AppState>>, Query(p): Query<ListQuer
     let limit = u32::try_from(p.limit.unwrap_or(100).max(1)).unwrap_or(u32::MAX);
     let offset = u32::try_from(p.offset.unwrap_or(0)).unwrap_or(u32::MAX);
     let lt = Arc::clone(&st.lt);
-    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<MemoryDto>> {
-        let mems = lt.store.list_memories(
-            type_.as_ref(),
-            status.as_ref(),
-            p.scope.as_deref(),
-            limit,
-            offset,
-        )?;
+    let res: anyhow::Result<Vec<MemoryDto>> = async {
+        let mems = lt
+            .store
+            .list_memories(
+                type_.as_ref(),
+                status.as_ref(),
+                p.scope.as_deref(),
+                limit,
+                offset,
+            )
+            .await?;
         Ok(mems.iter().map(to_dto).collect())
-    })
+    }
     .await;
     match res {
-        Ok(Ok(dtos)) => (StatusCode::OK, Json(dtos)).into_response(),
-        Ok(Err(e)) => error_response(e),
-        Err(e) => error_response(join_error(e)),
+        Ok(dtos) => (StatusCode::OK, Json(dtos)).into_response(),
+        Err(e) => error_response(e),
     }
 }
 
@@ -454,15 +448,22 @@ async fn upsert_by_source(
         .clone()
         .unwrap_or_else(|| st.mcp.default_scope.clone());
     let lt = Arc::clone(&st.lt);
-    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<UpsertAction> {
+    let res: anyhow::Result<UpsertAction> = async {
         // 判存：前缀扫描后逐条核对 sources **精确含**该 source
         // （memories_by_source 是前缀匹配，`lt:file:a.md` 会误中 `lt:file:a.md2`）
-        let existing = lt
-            .store
-            .memories_by_source(&req.source)?
-            .into_iter()
-            .filter_map(|id| lt.get(&id).ok().flatten())
-            .find(|m| m.sources.iter().any(|s| s == &req.source));
+        let existing = {
+            let ids = lt.store.memories_by_source(&req.source).await?;
+            let mut found = None;
+            for id in ids {
+                if let Some(m) = lt.get(&id).await.ok().flatten() {
+                    if m.sources.iter().any(|s| s == &req.source) {
+                        found = Some(m);
+                        break;
+                    }
+                }
+            }
+            found
+        };
         match existing {
             Some(old) => {
                 // R-M2-15 两道守卫（顺序：内容比对优先于时间仲裁）
@@ -496,32 +497,36 @@ async fn upsert_by_source(
                     tags: req.tags.clone(),
                     sources,
                 };
-                let updated = lt.update(
-                    &old.id,
-                    &merged,
-                    "watch",
-                    &format!("watch upsert (file mtime {})", req.mtime),
-                )?;
+                let updated = lt
+                    .update(
+                        &old.id,
+                        &merged,
+                        "watch",
+                        &format!("watch upsert (file mtime {})", req.mtime),
+                    )
+                    .await?;
                 Ok(UpsertAction::Updated(updated))
             }
             None => {
-                let m = lt.add(NewMemory {
-                    type_,
-                    scope,
-                    title: req.title.clone(),
-                    body: req.body.clone(),
-                    confidence: 0.6,
-                    status: MemoryStatus::Active,
-                    tags: req.tags.clone(),
-                    sources: vec![req.source.clone()],
-                })?;
+                let m = lt
+                    .add(NewMemory {
+                        type_,
+                        scope,
+                        title: req.title.clone(),
+                        body: req.body.clone(),
+                        confidence: 0.6,
+                        status: MemoryStatus::Active,
+                        tags: req.tags.clone(),
+                        sources: vec![req.source.clone()],
+                    })
+                    .await?;
                 Ok(UpsertAction::Created(m))
             }
         }
-    })
+    }
     .await;
     match res {
-        Ok(Ok(action)) => {
+        Ok(action) => {
             let (m, created, skipped_stale, embed) = match action {
                 UpsertAction::Created(m) => (m, true, false, true),
                 UpsertAction::Updated(m) => (m, false, false, true),
@@ -547,8 +552,7 @@ async fn upsert_by_source(
             )
                 .into_response()
         }
-        Ok(Err(e)) => error_response(e),
-        Err(e) => error_response(join_error(e)),
+        Err(e) => error_response(e),
     }
 }
 
@@ -592,16 +596,14 @@ async fn index_view(State(st): State<Arc<AppState>>, Query(p): Query<IndexQuery>
     let scope = p.scope.unwrap_or_else(|| "personal:default".into());
     let max_lines = p.max_lines.unwrap_or(200).max(1);
     let lt = Arc::clone(&st.lt);
-    let res = tokio::task::spawn_blocking(move || lt.index_view(&scope, max_lines)).await;
-    match res {
-        Ok(Ok(md)) => (
+    match lt.index_view(&scope, max_lines).await {
+        Ok(md) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/markdown")],
             md,
         )
             .into_response(),
-        Ok(Err(e)) => error_response(e),
-        Err(e) => error_response(join_error(e)),
+        Err(e) => error_response(e),
     }
 }
 

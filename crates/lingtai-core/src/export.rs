@@ -14,12 +14,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use crate::backend::StoreBackend;
 use crate::model::Memory;
-use crate::store::Store;
 
 /// 导出全部记忆到 `out` 目录（不存在则创建），返回该根目录。
-pub fn export_all(store: &Store, out: &Path) -> Result<PathBuf> {
-    let mems = store.list_memories(None, None, None, u32::MAX, 0)?;
+pub async fn export_all(store: &dyn StoreBackend, out: &Path) -> Result<PathBuf> {
+    let mems = store.list_memories(None, None, None, u32::MAX, 0).await?;
     std::fs::create_dir_all(out).with_context(|| format!("create export dir {}", out.display()))?;
 
     let mut index_lines: Vec<String> = Vec::with_capacity(mems.len());
@@ -136,22 +136,22 @@ mod tests {
         v
     }
 
-    #[test]
-    fn export_produces_tree() {
+    #[tokio::test]
+    async fn export_produces_tree() {
         let dir = tempfile::tempdir().unwrap();
         let lt = Lingtai::open(dir.path()).unwrap();
-        let m = lt.add(nm("统一使用 pnpm 安装依赖")).unwrap();
+        let m = lt.add(nm("统一使用 pnpm 安装依赖")).await.unwrap();
 
         let mut team = nm("团队约定走 trunk-based 的开发流程");
         team.scope = "team:eng".into();
-        let t = lt.add(team).unwrap();
+        let t = lt.add(team).await.unwrap();
 
         let mut pending = nm("待人工确认的冲突记忆，内容样例足够长");
         pending.status = MemoryStatus::Pending;
-        let p = lt.add(pending).unwrap();
+        let p = lt.add(pending).await.unwrap();
 
         let out = tempfile::tempdir().unwrap();
-        let root = lt.export_md(out.path()).unwrap();
+        let root = lt.export_md(out.path()).await.unwrap();
         assert_eq!(root, out.path());
 
         let f = root
@@ -184,7 +184,7 @@ mod tests {
 
         // 树稳定：同库重复导出 → 相同文件集合
         let before = list_rel_files(&root);
-        lt.export_md(&root).unwrap();
+        lt.export_md(&root).await.unwrap();
         let after = list_rel_files(&root);
         assert_eq!(before, after);
         assert!(before.len() >= 4); // 3 条记忆 + INDEX.md

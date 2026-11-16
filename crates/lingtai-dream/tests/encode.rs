@@ -47,7 +47,11 @@ fn dead_chat() -> ChatClient {
         .unwrap()
 }
 
-fn upsert(lt: &Lingtai, session: &str, content: &str) -> lingtai_core::model::TranscriptRecord {
+async fn upsert(
+    lt: &Lingtai,
+    session: &str,
+    content: &str,
+) -> lingtai_core::model::TranscriptRecord {
     lt.store
         .upsert_transcript(&NewTranscript {
             machine: "mac-1".into(),
@@ -56,6 +60,7 @@ fn upsert(lt: &Lingtai, session: &str, content: &str) -> lingtai_core::model::Tr
             agent: "claude-code".into(),
             content: content.into(),
         })
+        .await
         .unwrap()
 }
 
@@ -64,15 +69,15 @@ fn date_of(t: &lingtai_core::model::TranscriptRecord) -> String {
     t.at.split('T').next().unwrap_or("").to_string()
 }
 
-fn watermark(lt: &Lingtai) -> Option<String> {
-    lt.store.get_dream_state("encode_watermark").unwrap()
+async fn watermark(lt: &Lingtai) -> Option<String> {
+    lt.store.get_dream_state("encode_watermark").await.unwrap()
 }
 
 #[tokio::test]
 async fn encode_creates_episodic_memories_and_advances_watermark() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let t = upsert(&lt, "s-1", r#"[{"role":"user","content":"定下来用 pnpm"}]"#);
+    let t = upsert(&lt, "s-1", r#"[{"role":"user","content":"定下来用 pnpm"}]"#).await;
     let date = date_of(&t);
 
     let (server, chat) = chat_returning(
@@ -107,6 +112,7 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
             10,
             0,
         )
+        .await
         .unwrap();
     assert_eq!(mems.len(), 2);
     let expect_source = format!("lt:t:mac-1:{}:{}", date, t.id);
@@ -118,10 +124,10 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
     assert!(mems.iter().any(|m| m.body.contains("锁冲突")));
 
     // 水位推进到最后一条 transcript id
-    assert_eq!(watermark(&lt).as_deref(), Some(t.id.as_str()));
+    assert_eq!(watermark(&lt).await.as_deref(), Some(t.id.as_str()));
 
     // 审计事件落库（actor="dream"，报告字段可查）
-    let events = lt.store.list_recent_events(5).unwrap();
+    let events = lt.store.list_recent_events(5).await.unwrap();
     assert!(
         events
             .iter()
@@ -160,7 +166,7 @@ async fn encode_is_idempotent_by_transcript_source() {
     // R-M2-3：同 transcript（重置水位模拟重跑）→ skipped_dup，不新建
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let t = upsert(&lt, "s-1", "会话内容：敲定部署用 systemd");
+    let t = upsert(&lt, "s-1", "会话内容：敲定部署用 systemd").await;
 
     let (_s, chat) = chat_returning(
         r#"[{"title":"部署方式","body":"服务用 systemd 托管。","tags":["运维"],"type":"episodic"}]"#,
@@ -172,7 +178,10 @@ async fn encode_is_idempotent_by_transcript_source() {
     assert_eq!(rep.memories_created, 1);
 
     // 重置水位 → 同 transcript 重扫：dup 判重生效
-    lt.store.set_dream_state("encode_watermark", "0").unwrap();
+    lt.store
+        .set_dream_state("encode_watermark", "0")
+        .await
+        .unwrap();
     let (_s2, chat2) = chat_returning(
         r#"[{"title":"部署方式","body":"服务用 systemd 托管。","tags":["运维"],"type":"episodic"}]"#,
     )
@@ -193,11 +202,12 @@ async fn encode_is_idempotent_by_transcript_source() {
     let n = lt
         .store
         .list_memories(None, None, None, u32::MAX, 0)
+        .await
         .unwrap()
         .len();
     assert_eq!(n, 1, "重跑不得新建重复条目");
     assert_eq!(
-        watermark(&lt).as_deref(),
+        watermark(&lt).await.as_deref(),
         Some(t.id.as_str()),
         "dup 也推进水位"
     );
@@ -207,7 +217,7 @@ async fn encode_is_idempotent_by_transcript_source() {
 async fn bad_json_counts_parse_fail_and_advances() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let t = upsert(&lt, "s-1", "内容");
+    let t = upsert(&lt, "s-1", "内容").await;
 
     let (_s, chat) = chat_returning("这不是 JSON 数组（坏输出演示）").await;
     let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20)
@@ -217,13 +227,14 @@ async fn bad_json_counts_parse_fail_and_advances() {
     assert_eq!(rep.skipped_parse_fail, 1);
     assert_eq!(rep.memories_created, 0);
     assert_eq!(
-        watermark(&lt).as_deref(),
+        watermark(&lt).await.as_deref(),
         Some(t.id.as_str()),
         "坏 JSON 也推进水位（不重试坏条）"
     );
     assert!(
         lt.store
             .list_memories(None, None, None, 10, 0)
+            .await
             .unwrap()
             .is_empty()
     );
@@ -233,7 +244,7 @@ async fn bad_json_counts_parse_fail_and_advances() {
 async fn llm_5xx_advances_but_unreachable_aborts_round() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let t = upsert(&lt, "s-1", "第一条内容");
+    let t = upsert(&lt, "s-1", "第一条内容").await;
 
     // HTTP 5xx：该条失败（skipped_llm_error），水位仍推进
     let server = MockServer::start().await;
@@ -249,11 +260,11 @@ async fn llm_5xx_advances_but_unreachable_aborts_round() {
         .unwrap();
     assert_eq!(rep.skipped_llm_error, 1);
     assert_eq!(rep.memories_created, 0);
-    assert_eq!(watermark(&lt).as_deref(), Some(t.id.as_str()));
+    assert_eq!(watermark(&lt).await.as_deref(), Some(t.id.as_str()));
 
     // 第二条：ChatClient 整轮不可达（连接被拒）→ Err 且水位不动
     std::thread::sleep(Duration::from_millis(2)); // 确保 ULID 时间戳递增
-    let t2 = upsert(&lt, "s-2", "第二条内容");
+    let t2 = upsert(&lt, "s-2", "第二条内容").await;
     let dead = dead_chat();
     let err = encode_pass(Arc::clone(&lt), &dead, "hjx", 20)
         .await
@@ -263,7 +274,7 @@ async fn llm_5xx_advances_but_unreachable_aborts_round() {
         "整轮失败错误应携带中断处的 transcript id：{err:#}"
     );
     assert_eq!(
-        watermark(&lt).as_deref(),
+        watermark(&lt).await.as_deref(),
         Some(t.id.as_str()),
         "不可达整轮失败：水位不得推进，下轮重试"
     );
@@ -275,7 +286,7 @@ async fn fenced_llm_json_is_ingested_not_dropped() {
     // 而不是 skipped_parse_fail 且水位推进（= 该 transcript 编码永久丢失）
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let t = upsert(&lt, "s-1", "会话内容");
+    let t = upsert(&lt, "s-1", "会话内容").await;
 
     let (_s, chat) = chat_returning(
         "```json\n[\n  {\"title\":\"围栏输出\",\"body\":\"模型把 JSON 包在围栏里，也要能入库。\",\"tags\":[\"工程\"],\"type\":\"episodic\"}\n]\n```",
@@ -287,11 +298,15 @@ async fn fenced_llm_json_is_ingested_not_dropped() {
     assert_eq!(rep.memories_created, 1);
     assert_eq!(rep.skipped_parse_fail, 0);
 
-    let mems = lt.store.list_memories(None, None, None, 10, 0).unwrap();
+    let mems = lt
+        .store
+        .list_memories(None, None, None, 10, 0)
+        .await
+        .unwrap();
     assert_eq!(mems.len(), 1);
     assert!(mems[0].body.contains("围栏里"));
     assert_eq!(mems[0].title.as_deref(), Some("围栏输出"));
-    assert_eq!(watermark(&lt).as_deref(), Some(t.id.as_str()));
+    assert_eq!(watermark(&lt).await.as_deref(), Some(t.id.as_str()));
 }
 
 #[tokio::test]
@@ -301,7 +316,7 @@ async fn chitchat_wrapped_llm_json_is_ingested_not_dropped() {
     //（= 该 transcript 编码永久丢失）
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let t = upsert(&lt, "s-1", "会话内容");
+    let t = upsert(&lt, "s-1", "会话内容").await;
 
     let (_s, chat) = chat_returning(
         "好的，以下是提炼出的记忆：\n```json\n[{\"title\":\"闲聊包裹\",\"body\":\"JSON 前后有闲聊文本也要能入库。\",\"tags\":[\"工程\"],\"type\":\"episodic\"}]\n```\n希望对你有帮助。",
@@ -313,10 +328,14 @@ async fn chitchat_wrapped_llm_json_is_ingested_not_dropped() {
     assert_eq!(rep.memories_created, 1);
     assert_eq!(rep.skipped_parse_fail, 0);
 
-    let mems = lt.store.list_memories(None, None, None, 10, 0).unwrap();
+    let mems = lt
+        .store
+        .list_memories(None, None, None, 10, 0)
+        .await
+        .unwrap();
     assert_eq!(mems.len(), 1);
     assert_eq!(mems[0].title.as_deref(), Some("闲聊包裹"));
-    assert_eq!(watermark(&lt).as_deref(), Some(t.id.as_str()));
+    assert_eq!(watermark(&lt).await.as_deref(), Some(t.id.as_str()));
 }
 
 #[tokio::test]
@@ -324,7 +343,7 @@ async fn long_content_truncated_to_24k_chars_in_request() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let content = "字".repeat(30_000);
-    upsert(&lt, "s-1", &content);
+    upsert(&lt, "s-1", &content).await;
 
     let (server, chat) = chat_returning("[]").await;
     let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20)
@@ -356,7 +375,8 @@ async fn encode_spawns_embedding_for_created_memories() {
         &lt,
         "s-1",
         r#"[{"role":"user","content":"定下来部署用 systemd"}]"#,
-    );
+    )
+    .await;
 
     let (_cs, chat) = chat_returning(
         r#"[{"title":"部署方式","body":"服务用 systemd 托管，开机自启。","tags":["运维"],"type":"episodic"}]"#,
@@ -389,7 +409,7 @@ async fn encode_spawns_embedding_for_created_memories() {
     // spawn 是 fire-and-forget：轮询等待向量落库（deadline 5s，避免 flaky）
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        if lt.store.get_all_vectors().unwrap().len() == 1 {
+        if lt.store.get_all_vectors().await.unwrap().len() == 1 {
             break;
         }
         assert!(

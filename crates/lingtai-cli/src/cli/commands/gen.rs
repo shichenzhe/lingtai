@@ -311,7 +311,7 @@ mod tests {
     /// 时跨全部 scope）+ procedural active ×1 + pending semantic/procedural
     /// 各 1（不得混入）。semantic/procedural body ≥10 字（模型校验）。
     #[allow(clippy::type_complexity)]
-    fn seed(lt: &Lingtai) -> (Memory, Memory, Memory, Memory, Memory) {
+    async fn seed(lt: &Lingtai) -> (Memory, Memory, Memory, Memory, Memory) {
         let s_team = lt
             .add(mem(
                 MemoryType::Semantic,
@@ -320,6 +320,7 @@ mod tests {
                 "依赖安装与脚本执行统一使用 pnpm，禁止 npm/yarn 混用。",
                 MemoryStatus::Active,
             ))
+            .await
             .unwrap();
         let s_personal = lt
             .add(mem(
@@ -329,6 +330,7 @@ mod tests {
                 "回答一律使用中文，代码注释也用中文书写。",
                 MemoryStatus::Active,
             ))
+            .await
             .unwrap();
         let p_team = lt
             .add(mem(
@@ -338,6 +340,7 @@ mod tests {
                 "发布前先跑全量测试，全部通过后打 tag，最后执行发布脚本。",
                 MemoryStatus::Active,
             ))
+            .await
             .unwrap();
         let s_pending = lt
             .add(mem(
@@ -347,6 +350,7 @@ mod tests {
                 "这条还在 pending 审核，绝不能混进任何生成产物。",
                 MemoryStatus::Pending,
             ))
+            .await
             .unwrap();
         let p_pending = lt
             .add(mem(
@@ -356,6 +360,7 @@ mod tests {
                 "pending 的 procedural 同样不得混入生成产物里来。",
                 MemoryStatus::Pending,
             ))
+            .await
             .unwrap();
         (s_team, s_personal, p_team, s_pending, p_pending)
     }
@@ -364,7 +369,7 @@ mod tests {
     async fn agents_md_renders_active_sections_and_excludes_pending() {
         let data = tempfile::tempdir().unwrap();
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
-        let (s_team, s_personal, p_team, s_pending, p_pending) = seed(&lt);
+        let (s_team, s_personal, p_team, s_pending, p_pending) = seed(&lt).await;
         let base = spawn_serve(lt).await;
 
         let out = data.path().join("AGENTS.md");
@@ -415,7 +420,7 @@ mod tests {
     async fn cursor_rules_writes_one_file_per_active_memory() {
         let data = tempfile::tempdir().unwrap();
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
-        let (s_team, s_personal, p_team, _s_pending, p_pending) = seed(&lt);
+        let (s_team, s_personal, p_team, _s_pending, p_pending) = seed(&lt).await;
         let base = spawn_serve(lt).await;
 
         let rules = data.path().join(".cursor/rules");
@@ -461,7 +466,7 @@ mod tests {
     async fn scope_filter_limits_to_team_scope_only() {
         let data = tempfile::tempdir().unwrap();
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
-        let (s_team, s_personal, _p_team, _s_pending, _p_pending) = seed(&lt);
+        let (s_team, s_personal, _p_team, _s_pending, _p_pending) = seed(&lt).await;
         let base = spawn_serve(lt).await;
 
         let out = data.path().join("team-AGENTS.md");

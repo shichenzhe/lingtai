@@ -1,10 +1,9 @@
 //! 编码级（encode pass，brief M2-4）：水位驱动的 transcripts → episodic 提炼。
 //!
-//! 一轮流程：读水位 → [`Store::unprocessed_transcripts`] 扫一批 → 逐条
-//! （content 截断 24k chars 后）调 LLM → 解析 JSON 数组 → 幂等判重入库 →
-//! 全部处理完推进水位。core 的全部同步调用（sqlite 底账 + tantivy 索引，
-//! fsync 级延迟）一律经 [`tokio::task::spawn_blocking`] 下阻塞池执行，
-//! 避免阻塞 async 运行时（与 lingtai-mcp direct.rs 同约定）。失败分类
+//! 一轮流程：读水位 → [`Lingtai::store`] 的 `unprocessed_transcripts` 扫一批
+//! → 逐条（content 截断 24k chars 后）调 LLM → 解析 JSON 数组 → 幂等判重
+//! 入库 → 全部处理完推进水位。M3-1 起 store 数据面经 async trait
+//! （`StoreBackend`）调用，阻塞池桥接在 SQLite 实现内部。失败分类
 //! （brief 步骤 5）：
 //! - 单条失败（HTTP 4xx/5xx 响应、JSON 解析失败、条目校验失败）→ 计数跳过，
 //!   **水位仍推进**（坏条不重试）；
@@ -12,7 +11,7 @@
 //!   调度层 warn 后下一轮重试同一批。
 //!
 //! 幂等判重（裁定 R-M2-3）：入库前查 sources 含 `lt:t:<machine>:<date>:<id>`
-//! 的既有条目（[`Store::memories_by_source`]），命中 → `skipped_dup`。
+//! 的既有条目（store 的 `memories_by_source`），命中 → `skipped_dup`。
 //! 每条新建记忆后台 `tokio::spawn` 嵌入（M2-9 R-M2-7：不串行等嵌入；
 //! 失败仅 warn，缺行由 `lingtai embed` backfill 补齐）。
 
@@ -71,18 +70,15 @@ pub async fn encode_pass(
     let mut report = EncodeReport::default();
     let limit = u32::try_from(batch.max(1)).unwrap_or(u32::MAX);
     // 异步嵌入任务的 spawn 句柄（M2-9 R-M2-7：每条 add 后 spawn 嵌入，
-    // 批处理不串行等嵌入；在阻塞池线程里用显式 Handle spawn）
+    // 批处理不串行等嵌入；显式 Handle spawn 与本函数解耦）
     let rt = tokio::runtime::Handle::current();
 
-    // 水位读取 + 批扫描（同步 core 调用 → 阻塞池）
-    let (_watermark, transcripts) = {
-        let lt = Arc::clone(&lt);
-        on_blocking_pool(move || {
-            let wm = lt.store.get_dream_state(WATERMARK_KEY)?;
-            let ts = lt.store.unprocessed_transcripts(wm.as_deref(), limit)?;
-            Ok((wm, ts))
-        })
-        .await?
+    // 水位读取 + 批扫描（M3-1 起 store 经 async trait，阻塞池在实现内部）
+    let transcripts = {
+        let wm = lt.store.get_dream_state(WATERMARK_KEY).await?;
+        lt.store
+            .unprocessed_transcripts(wm.as_deref(), limit)
+            .await?
     };
     report.transcripts_scanned = transcripts.len();
 
@@ -94,11 +90,7 @@ pub async fn encode_pass(
     for t in &transcripts {
         let source = transcript_source(t);
         // 幂等判重（R-M2-3）：该 transcript 已产出过记忆 → 跳过并推进
-        let dup = {
-            let lt = Arc::clone(&lt);
-            let source = source.clone();
-            on_blocking_pool(move || Ok(!lt.store.memories_by_source(&source)?.is_empty())).await?
-        };
+        let dup = !lt.store.memories_by_source(&source).await?.is_empty();
         if dup {
             tracing::debug!(transcript_id = %t.id, "dream encode: duplicate transcript; skip");
             report.skipped_dup += 1;
@@ -132,30 +124,21 @@ pub async fn encode_pass(
         match parse_items(&raw, &scope, &source) {
             Ok(items) => {
                 let created = items.len();
-                if created > 0 {
-                    let lt = Arc::clone(&lt);
-                    let t_id = t.id.clone();
-                    let rt = rt.clone();
-                    on_blocking_pool(move || {
-                        for m in items {
-                            let mem = lt.add(m)?;
-                            // R-M2-7：spawn 后台嵌入（fire-and-forget）——
-                            // embedder 未配置时空转；失败仅 warn，缺行由
-                            // `lingtai embed` backfill 补齐
-                            let lt_e = Arc::clone(&lt);
-                            let mid = mem.id.clone();
-                            rt.spawn(async move {
-                                if let Err(e) = lt_e.embed_memory(&mid).await {
-                                    tracing::warn!(memory_id = %mid, error = %e,
-                                        "dream encode: spawned embed failed; backfill will cover");
-                                }
-                            });
-                            tracing::debug!(memory_id = %mem.id, transcript_id = %t_id,
-                                "dream encode: episodic memory created");
+                for m in items {
+                    let mem = lt.add(m).await?;
+                    // R-M2-7：spawn 后台嵌入（fire-and-forget）——
+                    // embedder 未配置时空转；失败仅 warn，缺行由
+                    // `lingtai embed` backfill 补齐
+                    let lt_e = Arc::clone(&lt);
+                    let mid = mem.id.clone();
+                    rt.spawn(async move {
+                        if let Err(e) = lt_e.embed_memory(&mid).await {
+                            tracing::warn!(memory_id = %mid, error = %e,
+                                "dream encode: spawned embed failed; backfill will cover");
                         }
-                        Ok(())
-                    })
-                    .await?;
+                    });
+                    tracing::debug!(memory_id = %mem.id, transcript_id = %t.id,
+                        "dream encode: episodic memory created");
                 }
                 report.memories_created += created;
                 last_processed = Some(t.id.clone());
@@ -172,11 +155,8 @@ pub async fn encode_pass(
 
     if report.transcripts_scanned > 0 {
         if let Some(id) = &last_processed {
-            let lt = Arc::clone(&lt);
-            let id = id.clone();
-            on_blocking_pool(move || lt.store.set_dream_state(WATERMARK_KEY, &id)).await?;
+            lt.store.set_dream_state(WATERMARK_KEY, id).await?;
         }
-        let lt = Arc::clone(&lt);
         let payload = serde_json::json!({
             "transcripts_scanned": report.transcripts_scanned,
             "memories_created": report.memories_created,
@@ -184,29 +164,15 @@ pub async fn encode_pass(
             "skipped_llm_error": report.skipped_llm_error,
             "skipped_dup": report.skipped_dup,
         });
-        on_blocking_pool(move || {
-            lt.store.append_event(&NewEvent {
+        lt.store
+            .append_event(&NewEvent {
                 kind: "dream.encode".into(),
                 actor: "dream".into(),
                 payload,
             })
-        })
-        .await?;
+            .await?;
     }
     Ok(report)
-}
-
-/// 在阻塞线程池上跑一段同步 core 工作（sqlite/tantivy 均为阻塞调用，
-/// 直接在 async 上下文执行会拖慢同 runtime 的 API 请求；
-/// 参照 lingtai-mcp direct.rs 的包裹约定）。crate 内共享（audit.rs 复用）。
-pub(crate) async fn on_blocking_pool<T, F>(f: F) -> anyhow::Result<T>
-where
-    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
-    T: Send + 'static,
-{
-    tokio::task::spawn_blocking(f)
-        .await
-        .context("dream blocking task join failed")?
 }
 
 /// transcript 的记忆来源标识：`lt:t:<machine>:<date>:<id>`（date 取 at 的日期部分）。

@@ -26,12 +26,12 @@ fn nm(body: &str) -> NewMemory {
 /// 旧实现经门面开索引 → 与运行中的 serve 抢 tantivy writer 锁 → 被误判为
 /// “缓存损坏”而清空 index/（拆掉 serve 的索引）；锁错误改为硬失败后，旧实现
 /// 则直接 export 失败。两种行为都不对：锁被占时 export 必须照常产出。
-#[test]
-fn export_works_while_index_lock_held() {
+#[tokio::test]
+async fn export_works_while_index_lock_held() {
     let dir = tempfile::tempdir().unwrap();
     // 模拟 serve：打开 Lingtai 并保持存活（持有 tantivy writer 锁）
     let lt = Lingtai::open(dir.path()).unwrap();
-    let m = lt.add(nm("export 不得触碰运行中实例的索引")).unwrap();
+    let m = lt.add(nm("export 不得触碰运行中实例的索引")).await.unwrap();
 
     let out = tempfile::tempdir().unwrap();
     let st = std::process::Command::new(env!("CARGO_BIN_EXE_lingtai"))

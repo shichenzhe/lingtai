@@ -1,7 +1,7 @@
 //! 纠错级（audit pass，brief M2-5）：active episodic 记忆对照 transcripts
 //! 底账的随机抽查。
 //!
-//! 一轮流程：[`Store::random_active_episodic`] 抽 `sample` 条（**无水位**：
+//! 一轮流程：store 的 `random_active_episodic` 抽 `sample` 条（**无水位**：
 //! 每轮独立抽查，同一条可重复命中）→ 逐条从 sources 解析第一个
 //! `lt:t:<machine>:<date>:<id>` 指针取 transcript 原文（缺失 →
 //! skipped_no_transcript）→ LLM 裁决 → contradictory 时
@@ -10,8 +10,8 @@
 //! unverifiable 不动（三种 verdict 均计入 checked）。失败分类与编码级
 //! （encode.rs）一致：单条 LLM 失败（HTTP 4xx/5xx、JSON 解析失败）→ 计数
 //! 跳过；ChatClient 不可达（连接错误）→ 整轮 `Err`（无状态，下轮重新
-//! 独立抽样）。core 同步调用一律经 spawn_blocking 阻塞池执行（沿用
-//! encode.rs 的 [`on_blocking_pool`] 约定）。
+//! 独立抽样）。M3-1 起 store 数据面经 async trait 调用（阻塞池桥接在
+//! SQLite 实现内部）。
 
 use std::sync::Arc;
 
@@ -20,7 +20,7 @@ use lingtai_core::Lingtai;
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{Memory, MemoryStatus, NewEvent};
 
-use crate::encode::{is_unreachable, on_blocking_pool, strip_code_fence, truncate_chars};
+use crate::encode::{is_unreachable, strip_code_fence, truncate_chars};
 
 /// 纠错级 system prompt（逐字常量，brief M2-5 指定，勿改动措辞）。
 pub const AUDIT_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆审计员。给你一条从会话流水提炼出的记忆和该流水的原文，判断记忆陈述是否与流水事实矛盾。
@@ -61,11 +61,8 @@ pub async fn audit_pass(
     }
     let limit = u32::try_from(sample).unwrap_or(u32::MAX);
 
-    // 随机抽样（同步 core 调用 → 阻塞池）
-    let memories = {
-        let lt = Arc::clone(&lt);
-        on_blocking_pool(move || lt.store.random_active_episodic(limit)).await?
-    };
+    // 随机抽样（M3-1：store 经 async trait，阻塞池在实现内部）
+    let memories = lt.store.random_active_episodic(limit).await?;
     let sampled = memories.len();
     if sampled == 0 {
         return Ok(report);
@@ -74,10 +71,7 @@ pub async fn audit_pass(
     for m in &memories {
         // sources 里的首个 transcript 指针 → 原文；指针缺失/查无此行 → 跳过
         let transcript = match transcript_id_of(m) {
-            Some(id) => {
-                let lt = Arc::clone(&lt);
-                on_blocking_pool(move || lt.store.get_transcript(&id)).await?
-            }
+            Some(id) => lt.store.get_transcript(&id).await?,
             None => None,
         };
         let Some(t) = transcript else {
@@ -117,16 +111,11 @@ pub async fn audit_pass(
                 reason,
             }) => {
                 let reason = format!("{REASON_PREFIX}{reason}");
-                let lt = Arc::clone(&lt);
-                let id = m.id.clone();
-                on_blocking_pool(move || {
-                    // 门面 set_status（R-M2-4）：store 落定后同步索引，
-                    // conflict 即时对检索不可见（不得再走 lt.store 直调）
-                    lt.set_status(&id, MemoryStatus::Conflict, "dream", &reason)?;
-                    tracing::debug!(memory_id = %id, "dream audit: contradictory; marked conflict");
-                    Ok(())
-                })
-                .await?;
+                // 门面 set_status（R-M2-4）：store 落定后同步索引，
+                // conflict 即时对检索不可见（不得再走 lt.store 直调）
+                lt.set_status(&m.id, MemoryStatus::Conflict, "dream", &reason)
+                    .await?;
+                tracing::debug!(memory_id = %m.id, "dream audit: contradictory; marked conflict");
                 report.checked += 1;
                 report.conflicts += 1;
             }
@@ -147,15 +136,13 @@ pub async fn audit_pass(
         "skipped_parse_fail": report.skipped_parse_fail,
         "errors": report.errors,
     });
-    let lt = Arc::clone(&lt);
-    on_blocking_pool(move || {
-        lt.store.append_event(&NewEvent {
+    lt.store
+        .append_event(&NewEvent {
             kind: "dream.audit".into(),
             actor: "dream".into(),
             payload,
         })
-    })
-    .await?;
+        .await?;
     Ok(report)
 }
 

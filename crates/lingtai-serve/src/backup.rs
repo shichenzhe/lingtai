@@ -13,19 +13,14 @@ use lingtai_core::Lingtai;
 pub async fn backup_loop(lt: Arc<Lingtai>, interval_secs: u64, keep: usize) {
     let interval = Duration::from_secs(interval_secs.max(1));
     loop {
-        let snap = {
-            let lt = Arc::clone(&lt);
-            tokio::task::spawn_blocking(move || lt.snapshot()).await
-        };
-        match snap {
-            Ok(Ok(path)) => {
+        match lt.snapshot().await {
+            Ok(path) => {
                 tracing::info!(snapshot = %path.display(), "backup snapshot written");
                 prune(&path, keep);
             }
-            Ok(Err(e)) => {
+            Err(e) => {
                 tracing::error!(error = %e, "backup snapshot failed; retry next interval")
             }
-            Err(e) => tracing::error!(error = %e, "backup task join failed"),
         }
         tokio::time::sleep(interval).await;
     }

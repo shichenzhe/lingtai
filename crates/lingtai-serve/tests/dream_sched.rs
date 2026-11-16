@@ -30,7 +30,7 @@ fn test_state(dir: &std::path::Path) -> AppState {
     }
 }
 
-fn upsert_transcript(lt: &Lingtai) -> String {
+async fn upsert_transcript(lt: &Lingtai) -> String {
     lt.store
         .upsert_transcript(&NewTranscript {
             machine: "mac-1".into(),
@@ -39,6 +39,7 @@ fn upsert_transcript(lt: &Lingtai) -> String {
             agent: "claude-code".into(),
             content: "会话流水演示".into(),
         })
+        .await
         .unwrap()
         .id
 }
@@ -63,7 +64,7 @@ fn dream_config_defaults_and_parse() {
 async fn dream_scheduler_tick_writes_watermark() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path());
-    let t_id = upsert_transcript(&state.lt);
+    let t_id = upsert_transcript(&state.lt).await;
 
     // 假 chat：LLM 说“没有值得记的” → 本轮 0 条记忆但水位应推进
     let server = MockServer::start().await;
@@ -90,6 +91,7 @@ async fn dream_scheduler_tick_writes_watermark() {
             .lt
             .store
             .get_dream_state("encode_watermark")
+            .await
             .unwrap()
             .is_some()
         {
@@ -106,6 +108,7 @@ async fn dream_scheduler_tick_writes_watermark() {
             .lt
             .store
             .get_dream_state("encode_watermark")
+            .await
             .unwrap()
             .as_deref(),
         Some(t_id.as_str()),
@@ -118,7 +121,7 @@ async fn dream_scheduler_tick_writes_watermark() {
 async fn dream_scheduler_without_chat_skips_and_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path());
-    let _ = upsert_transcript(&state.lt); // 有待编码内容，但无 chat → 必须安静跳过
+    let _ = upsert_transcript(&state.lt).await; // 有待编码内容，但无 chat → 必须安静跳过
 
     let mut cfg = ServeConfig::default();
     cfg.dream.schedule_secs = 1; // 无 chat：调度器单次 warn 后不再进入循环（不刷屏）
@@ -130,6 +133,7 @@ async fn dream_scheduler_without_chat_skips_and_writes_nothing() {
             .lt
             .store
             .get_dream_state("encode_watermark")
+            .await
             .unwrap()
             .is_none(),
         "无 llm.chat 时不得写 dream_state"
@@ -141,7 +145,7 @@ async fn dream_scheduler_without_chat_skips_and_writes_nothing() {
 async fn dream_scheduler_runs_audit_after_encode_same_tick() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path());
-    let t_id = upsert_transcript(&state.lt); // 编码级有活干（LLM 回 verdict JSON → parse_fail，不产新记忆）
+    let t_id = upsert_transcript(&state.lt).await; // 编码级有活干（LLM 回 verdict JSON → parse_fail，不产新记忆）
 
     // 一条 active episodic，sources 指向该 transcript → 纠错级样本
     let m = state
@@ -156,6 +160,7 @@ async fn dream_scheduler_runs_audit_after_encode_same_tick() {
             tags: vec![],
             sources: vec![format!("lt:t:mac-1:2026-11-15:{t_id}")],
         })
+        .await
         .unwrap();
 
     // 同一 mock 服务：encode 收到 verdict JSON → parse_fail（水位照推）；
@@ -182,7 +187,14 @@ async fn dream_scheduler_runs_audit_after_encode_same_tick() {
     let task = spawn_dream_scheduler(state.clone(), &cfg);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let status = state.lt.store.get_memory(&m.id).unwrap().unwrap().status;
+        let status = state
+            .lt
+            .store
+            .get_memory(&m.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status;
         if status == lingtai_core::model::MemoryStatus::Conflict {
             break;
         }
@@ -199,6 +211,7 @@ async fn dream_scheduler_runs_audit_after_encode_same_tick() {
             .lt
             .store
             .list_recent_events(10)
+            .await
             .unwrap()
             .iter()
             .any(|(_, kind, actor, _)| kind == "dream.audit" && actor == "dream");

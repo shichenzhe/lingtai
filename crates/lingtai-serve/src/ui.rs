@@ -15,9 +15,9 @@ use axum::extract::{Form, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
+use lingtai_core::backend::VersionRow;
 use lingtai_core::index::{MemFilter, SearchHit};
 use lingtai_core::model::{Memory, MemoryStatus, NewMemory};
-use lingtai_core::store::VersionRow;
 use serde::Deserialize;
 
 use crate::AppState;
@@ -128,20 +128,14 @@ async fn home(State(st): State<Arc<AppState>>, Query(p): Query<HomeQuery>) -> Re
 
 /// 检索 + 逐 id 回填完整记忆（同 DirectBackend 回填模式），返回 (记忆, snippet)。
 async fn search_rows(st: &AppState, q: &str) -> anyhow::Result<Vec<(Memory, SearchHit)>> {
-    let lt = Arc::clone(&st.lt);
-    let q = q.to_string();
-    let hits = tokio::task::spawn_blocking(move || {
-        let hits = lt.search(&q, &MemFilter::default(), 20)?;
-        let mut rows = Vec::with_capacity(hits.len());
-        for h in &hits {
-            if let Some(m) = lt.get(&h.id)? {
-                rows.push((m, h.clone()));
-            }
+    let hits = st.lt.search(q, &MemFilter::default(), 20)?;
+    let mut rows = Vec::with_capacity(hits.len());
+    for h in &hits {
+        if let Some(m) = st.lt.get(&h.id).await? {
+            rows.push((m, h.clone()));
         }
-        anyhow::Ok(rows)
-    })
-    .await??;
-    Ok(hits)
+    }
+    Ok(rows)
 }
 
 fn render_hits(rows: &[(Memory, SearchHit)]) -> String {
@@ -200,26 +194,27 @@ fn latest_non_edit_reason(versions: &[(i64, String, Option<String>, String)]) ->
 /// 快照盖到链尾，T7-M1）。
 async fn review(State(st): State<Arc<AppState>>) -> Response {
     let lt = Arc::clone(&st.lt);
-    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<ReviewLists> {
+    let res: anyhow::Result<ReviewLists> = async {
         // 读路径走 store 列表（同 REST /api/memories 既有路径，不涉索引同步）
-        let pending =
-            lt.store
-                .list_memories(None, Some(&MemoryStatus::Pending), None, REVIEW_LIMIT, 0)?;
-        let conflicts_raw =
-            lt.store
-                .list_memories(None, Some(&MemoryStatus::Conflict), None, REVIEW_LIMIT, 0)?;
+        let pending = lt
+            .store
+            .list_memories(None, Some(&MemoryStatus::Pending), None, REVIEW_LIMIT, 0)
+            .await?;
+        let conflicts_raw = lt
+            .store
+            .list_memories(None, Some(&MemoryStatus::Conflict), None, REVIEW_LIMIT, 0)
+            .await?;
         let mut conflicts = Vec::with_capacity(conflicts_raw.len());
         for m in conflicts_raw {
-            let reason = latest_non_edit_reason(&lt.versions_of(&m.id)?);
+            let reason = latest_non_edit_reason(&lt.versions_of(&m.id).await?);
             conflicts.push((m, reason));
         }
-        anyhow::Ok((pending, conflicts))
-    })
+        Ok((pending, conflicts))
+    }
     .await;
     let (pending, conflicts) = match res {
-        Ok(Ok(x)) => x,
-        Ok(Err(e)) => return crate::api::error_response(e),
-        Err(e) => return crate::api::error_response(anyhow::Error::new(e)),
+        Ok(x) => x,
+        Err(e) => return crate::api::error_response(e),
     };
     let pending_rows: Vec<(Memory, Option<String>)> =
         pending.into_iter().map(|m| (m, None)).collect();
@@ -274,20 +269,17 @@ async fn detail(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Resp
 async fn detail_response(st: &Arc<AppState>, id: &str, error: Option<&str>) -> Response {
     let lt = Arc::clone(&st.lt);
     let id = id.to_string();
-    let res = tokio::task::spawn_blocking(
-        move || -> anyhow::Result<Option<(Memory, Vec<VersionRow>)>> {
-            let Some(m) = lt.get(&id)? else {
-                return Ok(None);
-            };
-            Ok(Some((m, lt.versions_of(&id)?)))
-        },
-    )
+    let res: anyhow::Result<Option<(Memory, Vec<VersionRow>)>> = async {
+        let Some(m) = lt.get(&id).await? else {
+            return Ok(None);
+        };
+        Ok(Some((m, lt.versions_of(&id).await?)))
+    }
     .await;
     let (m, versions) = match res {
-        Ok(Ok(Some(x))) => x,
-        Ok(Ok(None)) => return not_found_response(),
-        Ok(Err(e)) => return crate::api::error_response(e),
-        Err(e) => return crate::api::error_response(anyhow::Error::new(e)),
+        Ok(Some(x)) => x,
+        Ok(None) => return not_found_response(),
+        Err(e) => return crate::api::error_response(e),
     };
 
     let title = m.title.clone().unwrap_or_else(|| excerpt(&m.body));
@@ -461,17 +453,12 @@ fn ui_actor(raw: &str) -> String {
     }
 }
 
-async fn post_response(
-    st: &Arc<AppState>,
-    id: &str,
-    res: Result<anyhow::Result<PostOutcome>, tokio::task::JoinError>,
-) -> Response {
+async fn post_response(st: &Arc<AppState>, id: &str, res: anyhow::Result<PostOutcome>) -> Response {
     match res {
-        Ok(Ok(PostOutcome::Done)) => Redirect::to(&format!("/memories/{id}")).into_response(),
-        Ok(Ok(PostOutcome::Missing)) => not_found_response(),
-        Ok(Ok(PostOutcome::Bad(msg))) => detail_response(st, id, Some(&msg)).await,
-        Ok(Err(e)) => crate::api::error_response(e),
-        Err(e) => crate::api::error_response(anyhow::Error::new(e)),
+        Ok(PostOutcome::Done) => Redirect::to(&format!("/memories/{id}")).into_response(),
+        Ok(PostOutcome::Missing) => not_found_response(),
+        Ok(PostOutcome::Bad(msg)) => detail_response(st, id, Some(&msg)).await,
+        Err(e) => crate::api::error_response(e),
     }
 }
 
@@ -499,8 +486,8 @@ async fn ui_edit(
     let actor = ui_actor(&f.actor);
     let lt = Arc::clone(&st.lt);
     let job_id = id.clone();
-    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<PostOutcome> {
-        let Some(old) = lt.get(&job_id)? else {
+    let res: anyhow::Result<PostOutcome> = async {
+        let Some(old) = lt.get(&job_id).await? else {
             return Ok(PostOutcome::Missing);
         };
         // confidence 留空 = 保留旧值（表单常态预填；crafted POST 可省）
@@ -538,16 +525,16 @@ async fn ui_edit(
                 .collect(),
             sources: old.sources.clone(),
         };
-        match lt.update(&job_id, &next, &actor, "edit via UI") {
+        match lt.update(&job_id, &next, &actor, "edit via UI").await {
             Ok(_) => Ok(PostOutcome::Done),
             Err(e) => Ok(PostOutcome::Bad(illegal_transition_msg_or(&e))),
         }
-    })
+    }
     .await;
     // 写成功后内联重嵌（终审 Important-1 补齐：与 REST PATCH 同款，嵌入文本
     // = title+\n\n+body，编辑改写后向量行不再停留在旧文本）；失败仅 warn——
     // 绝不阻断 303 重定向（embedder 未配置时空转）
-    if matches!(&res, Ok(Ok(PostOutcome::Done))) {
+    if matches!(&res, Ok(PostOutcome::Done)) {
         if let Err(e) = st.lt.embed_memory(&id).await {
             tracing::warn!(memory_id = %id, error = %e,
                 "re-embed after UI edit failed; vector stale until next backfill");
@@ -576,8 +563,8 @@ async fn ui_set_status(
     let actor = ui_actor(&f.actor);
     let lt = Arc::clone(&st.lt);
     let job_id = id.clone();
-    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<PostOutcome> {
-        let Some(old) = lt.get(&job_id)? else {
+    let res: anyhow::Result<PostOutcome> = async {
+        let Some(old) = lt.get(&job_id).await? else {
             return Ok(PostOutcome::Missing);
         };
         let target = match MemoryStatus::from_str(&f.status) {
@@ -592,11 +579,11 @@ async fn ui_set_status(
             (MemoryStatus::Active, MemoryStatus::Archived) => "ui: 归档",
             _ => "ui: 状态变更",
         };
-        match lt.set_status(&job_id, target, &actor, reason) {
+        match lt.set_status(&job_id, target, &actor, reason).await {
             Ok(_) => Ok(PostOutcome::Done),
             Err(e) => Ok(PostOutcome::Bad(illegal_transition_msg_or(&e))),
         }
-    })
+    }
     .await;
     post_response(&st, &id, res).await
 }
@@ -619,8 +606,8 @@ async fn ui_rollback(
     let actor = ui_actor(&f.actor);
     let lt = Arc::clone(&st.lt);
     let job_id = id.clone();
-    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<PostOutcome> {
-        if lt.get(&job_id)?.is_none() {
+    let res: anyhow::Result<PostOutcome> = async {
+        if lt.get(&job_id).await?.is_none() {
             return Ok(PostOutcome::Missing);
         }
         let Ok(version_no) = f.version_no.trim().parse::<i64>() else {
@@ -629,15 +616,15 @@ async fn ui_rollback(
                 f.version_no
             )));
         };
-        match lt.rollback(&job_id, version_no, &actor) {
+        match lt.rollback(&job_id, version_no, &actor).await {
             Ok(_) => Ok(PostOutcome::Done),
             Err(e) => Ok(PostOutcome::Bad(e.to_string())),
         }
-    })
+    }
     .await;
     // 回滚整体覆盖 title/body → 同样内联重嵌（终审 Important-1 补齐，与
     // REST PATCH/UI 编辑同款）；失败仅 warn 不阻断 303
-    if matches!(&res, Ok(Ok(PostOutcome::Done))) {
+    if matches!(&res, Ok(PostOutcome::Done)) {
         if let Err(e) = st.lt.embed_memory(&id).await {
             tracing::warn!(memory_id = %id, error = %e,
                 "re-embed after UI rollback failed; vector stale until next backfill");
