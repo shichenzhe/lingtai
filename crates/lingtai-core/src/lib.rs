@@ -314,17 +314,19 @@ impl Lingtai {
             }
         };
 
-        // 向量路（M3-3 切换）：候选记忆先过 MemFilter（type/scope +
-        // active|pending 可见性），向量召回经 [`StoreBackend::knn`] 由
-        // 后端原生引擎下推取 top-30（sqlite-vec / pgvector），再收口到
-        // 候选集——过滤语义与切换前一致，只有向量得分来源从内存余弦
-        // 换为引擎 KNN；查询向量维度与库内不符 → 明确报错（R-M3-6，
-        // 不静默降级）
+        // 向量路（M3-3 切换，R-M4-1 起 pre-filter 下推）：MemFilter 归一为
+        // KnnFilter（type/scope + active|pending 可见集）随 knn 下推到后端
+        // 引擎——PG 侧 SQL JOIN memories 过滤（pgvector 0.8 迭代扫描），
+        // sqlite-vec 侧 over-fetch 扩窗后窗内过滤；knn 返回的已是**过滤后**
+        // 的 top-30，被过滤项不再占用槽位（修复"过滤项占满 top-30 窗口时
+        // 窗口外合格项丢失"）。by_id 交集保留作防御网（向量行悬空/索引与
+        // 底账瞬时不一致时不浮现）；查询向量维度与库内不符 → 明确报错
+        // （R-M3-6，不静默降级）
         let candidates = self.load_candidates(f).await?;
         let by_id: HashMap<&str, &Memory> = candidates.iter().map(|m| (m.id.as_str(), m)).collect();
         let mut scored: Vec<(f32, String)> = self
             .store
-            .knn(&qvec, HYBRID_RECALL)
+            .knn(&qvec, HYBRID_RECALL, &f.knn_filter())
             .await?
             .into_iter()
             .filter_map(|(id, score)| by_id.get(id.as_str()).map(|_| (score, id)))
@@ -1050,6 +1052,54 @@ mod hybrid_tests {
         assert!(
             !hits.iter().any(|h| h.id == a_id),
             "conflict 不得经向量路浮现"
+        );
+    }
+
+    /// R-M4-1（hybrid 层验收，sqlite 后端）：被过滤项占满向量路 top-30
+    /// 窗口时，窗口外的合格项仍须经向量路召回。35 条 scope=team:eng 的
+    /// 近邻填充项 + 1 条 scope=personal:hjx 的远邻合格项（查询向量贴近
+    /// 填充、远离合格）；MemFilter scope=personal:hjx 下 BM25 路零命中
+    /// （填充项被 scope 过滤、合格项与查询零词重叠）→ 命中只能来自
+    /// 向量路的 pre-filter 召回（knn 过滤后取 top-30，而非过滤前）。
+    #[tokio::test]
+    async fn hybrid_vector_path_recalls_beyond_filtered_top30() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let server = query_embedding_server().await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        for i in 0..35 {
+            let m = lt
+                .add(sem(
+                    None,
+                    &format!("前端构建填充正文编号 {i:02}，内容互不相同"),
+                    "team:eng",
+                ))
+                .await
+                .unwrap();
+            lt.store
+                .upsert_vector(&m.id, 2, &[0.9, 0.2 + i as f32 * 0.001])
+                .await
+                .unwrap();
+        }
+        let qualified = lt.add(sem(None, A_BODY, "personal:hjx")).await.unwrap();
+        lt.store
+            .upsert_vector(&qualified.id, 2, &[0.1, 0.99])
+            .await
+            .unwrap();
+
+        let f = MemFilter {
+            scope: Some("personal:hjx".into()),
+            ..MemFilter::default()
+        };
+        // 前置：BM25 路（scope 过滤后）对查询零命中——命中只能来自向量路
+        assert!(
+            lt.search(QUERY, &f, 10).unwrap().is_empty(),
+            "前置失败：BM25 路应零命中（语料需换词）"
+        );
+        let hits = lt.hybrid_search(QUERY, &f, 10).await.unwrap();
+        assert!(
+            hits.iter().any(|h| h.id == qualified.id),
+            "过滤项占满 top-30 窗口时窗口外合格项必须召回（R-M4-1）：{hits:?}"
         );
     }
 

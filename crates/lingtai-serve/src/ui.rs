@@ -127,8 +127,11 @@ async fn home(State(st): State<Arc<AppState>>, Query(p): Query<HomeQuery>) -> Re
 }
 
 /// 检索 + 逐 id 回填完整记忆（同 DirectBackend 回填模式），返回 (记忆, snippet)。
+/// M4-B1 起走 `hybrid_search`（与 REST /api/search、MCP mem_search 同一
+/// 检索面）：向量召回 + RRF 融合 + 条件 rerank；未配置 embedder 时门面
+/// 内部等价纯 BM25（M1 行为），零 JS 与页面形态不变。
 async fn search_rows(st: &AppState, q: &str) -> anyhow::Result<Vec<(Memory, SearchHit)>> {
-    let hits = st.lt.search(q, &MemFilter::default(), 20)?;
+    let hits = st.lt.hybrid_search(q, &MemFilter::default(), 20).await?;
     let mut rows = Vec::with_capacity(hits.len());
     for h in &hits {
         if let Some(m) = st.lt.get(&h.id).await? {

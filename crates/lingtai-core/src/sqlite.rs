@@ -807,48 +807,103 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// KNN 余弦近邻（M3-3）：vec0 `WHERE embedding MATCH ? AND k = ?`
-    /// 下推（KNN 查询原生按距离升序返回）。查询向量以 f32 小端 BLOB
-    /// 绑定（与存储同编码，无文本精度环节）；distance_metric=cosine →
-    /// distance = 余弦距离，score = 1 - distance。零向量距离为 NULL
-    /// （sqlite-vec 口径）→ score 记 0.0（与内存版 cosine 零范数守卫同
-    /// 语义）；随后按 (score desc, id asc) 重排——引擎原生序对 NULL 行
-    /// 的落点与 PG 的 NaN 排序不同，重排后双后端逐条一致。
-    pub(crate) fn knn(&self, query_vec: &[f32], k: usize) -> anyhow::Result<Vec<(String, f32)>> {
+    /// KNN 余弦近邻（M3-3；R-M4-1 扩 filter）：vec0 `WHERE embedding
+    /// MATCH ? AND k = ?` 下推（KNN 查询原生按距离升序返回）。查询向量以
+    /// f32 小端 BLOB 绑定（与存储同编码，无文本精度环节）；
+    /// distance_metric=cosine → distance = 余弦距离，score = 1 - distance。
+    /// 零向量距离为 NULL（sqlite-vec 口径）→ score 记 0.0（与内存版
+    /// cosine 零范数守卫同语义）；随后按 (score desc, id asc) 重排——引擎
+    /// 原生序对 NULL 行的落点与 PG 的 NaN 排序不同，重排后双后端逐条一致。
+    ///
+    /// pre-filter（R-M4-1 sqlite 轨）：over-fetch 迭代扩窗 k→3k→9k——
+    /// 每轮取窗口内原始近邻（按距离序），逐 id 经 memories 行判定
+    /// [`KnnFilter`]；窗内合格数不足 k 且窗口未到 9k 上限即 3 倍扩窗
+    /// 重取（窗口返回行数 < 窗口大小说明库内向量已取尽，也停）。
+    /// 9k 窗内仍不足即真不足。返回**过滤后**的 top-k。
+    pub(crate) fn knn(
+        &self,
+        query_vec: &[f32],
+        k: usize,
+        filter: &crate::backend::KnnFilter,
+    ) -> anyhow::Result<Vec<(String, f32)>> {
         anyhow::ensure!(
             query_vec.len() == self.inner.dims,
             "query vector dim {} != store dims {} (R-M3-6: dims fixed at open)",
             query_vec.len(),
             self.inner.dims
         );
+        if k == 0 || filter.statuses.is_empty() {
+            return Ok(Vec::new()); // 空状态集 = 无可见行（conflict/archived 归一）
+        }
         let mut blob = Vec::with_capacity(query_vec.len() * 4);
         for f in query_vec {
             blob.extend_from_slice(&f.to_le_bytes());
         }
         let conn = self.inner.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT memory_id, distance FROM mem_vec WHERE embedding MATCH ?1 AND k = ?2")
-            .context("prepare knn")?;
-        let rows = stmt
-            .query_map(params![blob, k as i64], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?))
-            })
-            .context("run knn")?;
+        // 过滤项判定：memories 行按 id 命中 type/scope/status（可选参数
+        // 绑 NULL 短路对应条件，SQL 形状固定）；status IN 恒两槽——单状态
+        // 集重复绑同一值（statuses 已保证非空）
+        let status2 = filter
+            .statuses
+            .get(1)
+            .unwrap_or(&filter.statuses[0])
+            .as_str();
+        let mut stmt_check = conn
+            .prepare_cached(
+                "SELECT 1 FROM memories
+                 WHERE id = ?1
+                   AND (?2 IS NULL OR type = ?2)
+                   AND (?3 IS NULL OR scope = ?3)
+                   AND status IN (?4, ?5)",
+            )
+            .context("prepare knn filter check")?;
         let mut out: Vec<(String, f32)> = Vec::new();
-        for row in rows {
-            let (id, dist) = row?;
-            let score = match dist {
-                Some(d) => 1.0 - d,
-                None => 0.0, // 零向量：余弦无定义 → 0.0 分
-            };
-            let score = if score.is_nan() { 0.0 } else { score } as f32;
-            out.push((id, score));
+        let mut window = k;
+        let cap = 9usize.saturating_mul(k); // R-M4-1：k→3k→9k 上限
+        loop {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT memory_id, distance FROM mem_vec WHERE embedding MATCH ?1 AND k = ?2",
+                )
+                .context("prepare knn")?;
+            let rows = stmt
+                .query_map(params![blob, window as i64], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?))
+                })
+                .context("run knn")?;
+            let mut raw = 0usize; // 窗口内原始行数（过滤前）
+            out.clear();
+            for row in rows {
+                let (id, dist) = row?;
+                raw += 1;
+                if stmt_check.exists(params![
+                    id,
+                    filter.type_.as_ref().map(|t| t.as_str()),
+                    filter.scope.as_deref(),
+                    filter.statuses[0].as_str(),
+                    status2,
+                ])? {
+                    let score = match dist {
+                        Some(d) => 1.0 - d,
+                        None => 0.0, // 零向量：余弦无定义 → 0.0 分
+                    };
+                    let score = if score.is_nan() { 0.0 } else { score } as f32;
+                    out.push((id, score));
+                }
+            }
+            drop(stmt);
+            // 合格数已够 / 库内向量取尽 / 到 9k 上限 → 停；否则 3 倍扩窗
+            if out.len() >= k || raw < window || window >= cap {
+                break;
+            }
+            window = window.saturating_mul(3);
         }
         out.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.0.cmp(&b.0))
         });
+        out.truncate(k);
         Ok(out)
     }
 
@@ -1060,10 +1115,16 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.get_all_vectors()).await
     }
 
-    async fn knn(&self, query_vec: &[f32], k: usize) -> anyhow::Result<Vec<(String, f32)>> {
+    async fn knn(
+        &self,
+        query_vec: &[f32],
+        k: usize,
+        filter: &crate::backend::KnnFilter,
+    ) -> anyhow::Result<Vec<(String, f32)>> {
         let store = self.clone();
         let query_vec = query_vec.to_vec();
-        on_blocking_pool(move || store.knn(&query_vec, k)).await
+        let filter = filter.clone();
+        on_blocking_pool(move || store.knn(&query_vec, k, &filter)).await
     }
 
     async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {

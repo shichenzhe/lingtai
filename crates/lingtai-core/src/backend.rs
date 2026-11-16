@@ -17,6 +17,36 @@ use crate::model::{
 /// 版本链行：`(version_no, actor, reason, at)`（reason 可空）。
 pub type VersionRow = (i64, String, Option<String>, String);
 
+/// KNN pre-filter（R-M4-1）：[`crate::index::MemFilter`] 的引擎侧归一形态
+/// ——type/scope 原样 + 可见状态集（`MemFilter::knn_filter` 归一：显式
+/// active/pending → 单状态；未指定 → {active, pending}；conflict/archived
+/// → 空集，KNN 不可见，与检索可见性同口径）。
+///
+/// 语义契约：`knn` 带 filter 返回的是**过滤后**的 top-k——被过滤项不再
+/// 占用 k 个槽位（R-M4-1 修的就是"过滤项占满 top-k 窗口时窗口外合格项
+/// 丢失"）。两后端各自取最优解：PG 把过滤下推进 KNN SQL（JOIN memories，
+/// pgvector 0.8 迭代扫描语义）；SQLite 侧 sqlite-vec over-fetch 迭代扩窗
+/// （k→3k→9k 上限，窗内过滤后仍不足即真不足）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KnnFilter {
+    pub type_: Option<MemoryType>,
+    pub scope: Option<String>,
+    /// 可见状态集；空集 = 无可见行（conflict/archived 归一结果）。
+    pub statuses: Vec<MemoryStatus>,
+}
+
+impl KnnFilter {
+    /// 检索缺省可见性（active|pending，type/scope 不过滤）——与
+    /// `MemFilter::default()` 的可见语义一致；直调 knn 的测试/工具路径用。
+    pub fn visible() -> Self {
+        Self {
+            type_: None,
+            scope: None,
+            statuses: vec![MemoryStatus::Active, MemoryStatus::Pending],
+        }
+    }
+}
+
 /// 存储后端（M3：SQLite 内置缺省 / PG 团队部署约定）。
 ///
 /// 语义约定随方法逐字保留自 SQLite 版：ID 小写 ULID；时间戳 RFC3339 UTC
@@ -108,13 +138,21 @@ pub trait StoreBackend: Send + Sync {
     /// 全部向量行 `(memory_id, dim, vec)`，按 memory_id 升序；坏行跳过。
     async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>>;
 
-    /// KNN 余弦近邻（M3-3）：`query_vec` 对库内向量取 top-k，返回
-    /// `(memory_id, cosine_score)` 按 score 降序（同分 id 升序，确定性）。
-    /// 由各后端原生向量引擎下推（PG：pgvector `<=>` + HNSW；SQLite：
-    /// sqlite-vec vec0 虚拟表），替代内存全量余弦。查询维度与库内固定
-    /// 维度不符 → 明确报错（R-M3-6）；零向量（余弦无定义）score 记 0.0
-    /// （与 [`crate::vector::cosine`] 的零范数守卫同语义）。
-    async fn knn(&self, query_vec: &[f32], k: usize) -> anyhow::Result<Vec<(String, f32)>>;
+    /// KNN 余弦近邻（M3-3，R-M4-1 扩 filter）：`query_vec` 对库内向量取
+    /// top-k，返回 `(memory_id, cosine_score)` 按 score 降序（同分 id 升序，
+    /// 确定性）。由各后端原生向量引擎下推（PG：pgvector `<=>` + HNSW；
+    /// SQLite：sqlite-vec vec0 虚拟表），替代内存全量余弦。`filter` 语义
+    /// 见 [`KnnFilter`]：返回结果是**过滤后**的 top-k（PG SQL 下推 /
+    /// SQLite over-fetch 扩窗，双轨见 R-M4-1）。
+    /// 查询维度与库内固定维度不符 → 明确报错（R-M3-6）；零向量（余弦
+    /// 无定义）score 记 0.0（与 [`crate::vector::cosine`] 的零范数守卫
+    /// 同语义）。
+    async fn knn(
+        &self,
+        query_vec: &[f32],
+        k: usize,
+        filter: &KnnFilter,
+    ) -> anyhow::Result<Vec<(String, f32)>>;
 
     /// 无向量行的记忆 id（按 id 升序、至多 `limit` 条）——backfill 的扫描入口。
     async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>>;
@@ -141,5 +179,12 @@ pub trait StoreBackend: Send + Sync {
     /// 后端按自身快照产物形态覆盖。
     fn snapshot_suffix(&self) -> &'static str {
         ".db"
+    }
+
+    /// 存储后端标识（M4-B3 / R-M4-2）：serve 的 `/api/*` 只读响应头
+    /// `x-lingtai-storage` 取此值（`"sqlite"` | `"postgres"`），doctor
+    /// 后端探测显示同源。同步默认方法；非缺省后端覆盖。
+    fn backend_name(&self) -> &'static str {
+        "sqlite"
     }
 }

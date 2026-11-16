@@ -92,6 +92,26 @@ pub struct MemFilter {
     pub scope: Option<String>,
 }
 
+impl MemFilter {
+    /// MemFilter → KNN pre-filter（R-M4-1）：status 归一为可见状态集——
+    /// 显式 active/pending → 单状态；未指定 → {active, pending}；
+    /// conflict/archived → 空集（对任何检索不可见，与 [`Indexer::search`]
+    /// 的状态规则同口径，归一在门面 hybrid_search 的 early-return 之后
+    /// 属双保险）。type/scope 原样透传。
+    pub fn knn_filter(&self) -> crate::backend::KnnFilter {
+        let statuses = match &self.status {
+            Some(s @ (MemoryStatus::Active | MemoryStatus::Pending)) => vec![s.clone()],
+            Some(_) => Vec::new(),
+            None => vec![MemoryStatus::Active, MemoryStatus::Pending],
+        };
+        crate::backend::KnnFilter {
+            type_: self.type_.clone(),
+            scope: self.scope.clone(),
+            statuses,
+        }
+    }
+}
+
 /// tantivy 全文索引器（BM25 + jieba 中文分词）。
 pub struct Indexer {
     index: Index,

@@ -161,10 +161,11 @@ impl Clone for AppState {
 
 /// 组装完整 router：REST + UI + `/mcp`（streamable http）。
 pub fn build_router(state: AppState) -> axum::Router {
+    let st = Arc::new(state);
     // MCP：每会话一个 MemServer 实例（backend 共享同一 Arc）
     let mcp = {
-        let backend = Arc::clone(&state.mcp.backend);
-        let default_scope = state.mcp.default_scope.clone();
+        let backend = Arc::clone(&st.mcp.backend);
+        let default_scope = st.mcp.default_scope.clone();
         StreamableHttpService::new(
             move || {
                 Ok(MemServer {
@@ -177,9 +178,16 @@ pub fn build_router(state: AppState) -> axum::Router {
         )
     };
     api::router()
+        // M4-B3（R-M4-2）：/api/* 统一注入只读响应头 x-lingtai-storage
+        // （sqlite|postgres，doctor 后端探测）；只挂 api 子路由——UI 与
+        // /mcp 不带，只增不改向后兼容
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&st),
+            api::storage_header_mw,
+        ))
         .merge(ui::router())
         .route_service("/mcp", mcp)
-        .with_state(Arc::new(state))
+        .with_state(st)
 }
 
 /// 启动时打印 LLM 能力就绪/缺失（M2）：`info!` 就绪、`warn!` 关闭原因。
@@ -541,7 +549,15 @@ mod tests {
         let cfg = cfg_with_data_dir(dir.path());
         let (lt, kind) = open_lingtai(&cfg).await.unwrap();
         assert_eq!(kind, StorageKind::Sqlite);
-        let err = lt.store.knn(&[0.1, 0.2, 0.3], 1).await.unwrap_err();
+        let err = lt
+            .store
+            .knn(
+                &[0.1, 0.2, 0.3],
+                1,
+                &lingtai_core::backend::KnnFilter::visible(),
+            )
+            .await
+            .unwrap_err();
         assert!(
             format!("{err:#}").contains("dims"),
             "缺省 dims=1024 应透传到后端（R-M3-6）：{err:#}"
@@ -595,8 +611,50 @@ mod tests {
             .expect("backend=postgres + dsn 应连上（独立临时库）");
         assert_eq!(kind, StorageKind::Postgres);
 
+        // M4-B3：PG 后端经 /api/* 中间件上报 x-lingtai-storage: postgres
+        // （oneshot 直驱 build_router，与 sqlite 侧集成测试同一断言口径）
+        {
+            use tower::ServiceExt;
+            let backend = Arc::new(DirectBackend {
+                lt: Arc::clone(&lt),
+                default_scope: "personal:default".into(),
+            });
+            let app = build_router(AppState {
+                lt: Arc::clone(&lt),
+                mcp: MemServer {
+                    backend,
+                    default_scope: "personal:default".into(),
+                },
+            });
+            let resp = app
+                .oneshot(
+                    axum::extract::Request::builder()
+                        .uri("/api/index?max_lines=1")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            assert_eq!(
+                resp.headers()
+                    .get("x-lingtai-storage")
+                    .and_then(|v| v.to_str().ok()),
+                Some("postgres"),
+                "PG 后端应上报 x-lingtai-storage: postgres"
+            );
+        }
+
         // dims 经工厂透传（R-M3-6）：[llm.embedding] dims=2 → 维度不符报错
-        let err = lt.store.knn(&[0.1, 0.2, 0.3], 1).await.unwrap_err();
+        let err = lt
+            .store
+            .knn(
+                &[0.1, 0.2, 0.3],
+                1,
+                &lingtai_core::backend::KnnFilter::visible(),
+            )
+            .await
+            .unwrap_err();
         assert!(
             format!("{err:#}").contains("dims"),
             "dims=2 应透传到 PG 后端：{err:#}"

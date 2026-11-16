@@ -1,10 +1,12 @@
 //! doctor 子命令：服务端连通性检测（真实 HTTP，非 in-process oneshot）。
 //!
 //! 1. server_url 由调用方按统一链解析（`LINGTAI_URL` env > settings > 默认）；
-//! 2. GET `{url}/api/index?max_lines=1` → OK/FAIL + 耗时；
+//! 2. GET `{url}/api/index?max_lines=1` → OK/FAIL + 耗时（M4-B3 起顺带探测
+//!    `x-lingtai-storage` 响应头，输出加一行后端显示）；
 //! 3. POST `{url}/mcp` initialize（JSON-RPC 报文与 accept-m1.sh 一致，双
 //!    Accept 头；响应体 grep "lingtai" 判 serverInfo）→ OK/FAIL；
-//! 4. `format_table` 三列输出（检查项/结果/详情）；任一 FAIL → Err（退出码 1）。
+//! 4. `format_table` 三列输出（检查项/结果/详情）+ 后端显示一行；任一
+//!    FAIL → Err（退出码 1）。
 
 use std::time::{Duration, Instant};
 
@@ -42,8 +44,12 @@ pub fn execute(server_url: &str) -> Result<()> {
 }
 
 /// 执行两项检测并渲染表格；返回 (表格文本, 是否有失败)。execute 与测试共用。
+/// M4-B3 起表格后附一行后端显示（探测 `x-lingtai-storage` 头，见
+/// [`storage_line`]——显示项不是检查项，不参与 FAIL 判定）。
 pub(crate) fn run(server_url: &str, rt: &tokio::runtime::Runtime) -> (String, bool) {
-    let checks = [check_rest(server_url, rt), check_mcp(server_url, rt)];
+    let rest = check_rest(server_url, rt);
+    let storage = rest.storage.clone();
+    let checks = [rest, check_mcp(server_url, rt)];
     let rows: Vec<Vec<String>> = checks
         .iter()
         .map(|c| {
@@ -55,10 +61,23 @@ pub(crate) fn run(server_url: &str, rt: &tokio::runtime::Runtime) -> (String, bo
         })
         .collect();
     let failed = checks.iter().any(|c| !c.ok);
-    (format_table(&["检查项", "结果", "详情"], &rows), failed)
+    let out = format!(
+        "{}\n{}",
+        format_table(&["检查项", "结果", "详情"], &rows),
+        storage_line(storage.as_deref())
+    );
+    (out, failed)
 }
 
-/// REST 可达性：GET /api/index?max_lines=1（真实 HTTP），报耗时。
+/// 后端显示行（M4-B3）：REST 探测到的 `x-lingtai-storage` 头 →
+/// `存储后端: sqlite|postgres`；头缺失（M4 前旧版服务端）→ "未知"——
+/// 向后兼容：旧服务端不因新头缺失而 FAIL。
+fn storage_line(v: Option<&str>) -> String {
+    format!("存储后端: {}", v.unwrap_or("未知（服务端未上报）"))
+}
+
+/// REST 可达性：GET /api/index?max_lines=1（真实 HTTP），报耗时；顺带探测
+/// `x-lingtai-storage` 响应头（M4-B3，serve 的 /api/* 中间件统一注入）。
 fn check_rest(base: &str, rt: &tokio::runtime::Runtime) -> Check {
     let url = format!("{base}/api/index?max_lines=1");
     let client = match http_client() {
@@ -77,9 +96,14 @@ fn check_rest(base: &str, rt: &tokio::runtime::Runtime) -> Check {
             Err(e) => Err(format!("{e}{}", timeout_hint(&e))),
             Ok(resp) => {
                 let status = resp.status();
+                let storage = resp
+                    .headers()
+                    .get("x-lingtai-storage")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
                 let body = resp.text().await.unwrap_or_default();
                 if status.is_success() {
-                    Ok("读取正常".to_string())
+                    Ok(storage.unwrap_or_default())
                 } else {
                     Err(format!("HTTP {status}: {}", truncate(&body)))
                 }
@@ -88,7 +112,12 @@ fn check_rest(base: &str, rt: &tokio::runtime::Runtime) -> Check {
     });
     let elapsed = started.elapsed().as_millis();
     match outcome {
-        Ok(_) => Check::new("REST /api/index", true, format!("{elapsed}ms 内响应")),
+        Ok(storage) => Check::new("REST /api/index", true, format!("{elapsed}ms 内响应"))
+            .with_storage(if storage.is_empty() {
+                None
+            } else {
+                Some(storage)
+            }),
         Err(e) => Check::new("REST /api/index", false, format!("无法访问: {e}")),
     }
 }
@@ -159,16 +188,29 @@ fn truncate(s: &str) -> String {
     out
 }
 
-/// 单项检测结果
+/// 单项检测结果；`storage` 为 REST 探测到的后端标识（M4-B3，可空——
+/// 旧版服务端无 `x-lingtai-storage` 头）。
 struct Check {
     name: &'static str,
     ok: bool,
     detail: String,
+    storage: Option<String>,
 }
 
 impl Check {
     fn new(name: &'static str, ok: bool, detail: String) -> Self {
-        Self { name, ok, detail }
+        Self {
+            name,
+            ok,
+            detail,
+            storage: None,
+        }
+    }
+
+    /// 附后端标识（builder 形态：REST 检查项专属）。
+    fn with_storage(mut self, storage: Option<String>) -> Self {
+        self.storage = storage;
+        self
     }
 }
 
@@ -218,6 +260,53 @@ mod tests {
         assert!(table.contains("MCP /mcp initialize"));
         assert_eq!(table.matches("OK").count(), 2, "两项均应 OK：\n{table}");
         assert!(!table.contains("FAIL"));
+    }
+
+    /// M4-B3：探测 `x-lingtai-storage` 头 → 输出加一行后端显示（真实
+    /// serve = sqlite 后端）；显示行不是检查项——不影响 OK 计数。
+    #[test]
+    fn storage_backend_line_reported_for_real_serve() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = rt();
+        let base = rt.block_on(spawn_serve(dir.path()));
+        let (out, failed) = run(&base, &rt);
+        assert!(!failed);
+        assert!(
+            out.contains("存储后端: sqlite"),
+            "应显示后端（x-lingtai-storage 头）：\n{out}"
+        );
+    }
+
+    /// M4-B3 向后兼容：M4 前的旧版服务端无 `x-lingtai-storage` 头——
+    /// 两项连通性检查照常 OK，后端行显示"未知"，不构成 FAIL。
+    #[test]
+    fn legacy_server_without_header_shows_unknown_backend() {
+        let rt = rt();
+        let base = rt.block_on(async {
+            // 最小假服务：/api/index 200 无新头；/mcp initialize 应答含
+            // lingtai 的 SSE 形状（doctor 两项检查可过、头缺失）
+            let app = axum::Router::new()
+                .route("/api/index", axum::routing::get(|| async { "index" }))
+                .route(
+                    "/mcp",
+                    axum::routing::post(|| async {
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            "data: {\"serverInfo\":{\"name\":\"lingtai\"}}\n\n",
+                        )
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            format!("http://{addr}")
+        });
+        let (out, failed) = run(&base, &rt);
+        assert!(!failed, "旧版服务端不得因缺头而 FAIL：\n{out}");
+        assert!(out.contains("存储后端: 未知"), "头缺失应显示未知：\n{out}");
+        assert_eq!(out.matches("OK").count(), 2, "连通性两项照常 OK：\n{out}");
     }
 
     #[test]

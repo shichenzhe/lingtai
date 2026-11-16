@@ -2015,6 +2015,127 @@ async fn ui_edit_and_rollback_reembed_vectors() {
     server.verify().await;
 }
 
+/// M4-B1：UI 搜索页（零 JS 不变）切 hybrid——M2-T9 锚场景在 UI 路径成立：
+/// 查询与 A 零 BM25 词重叠，仅向量路可召回；GET / 的 HTML 应含 A。
+/// 未配置 embedder 时等价 BM25 由 core 层 embedder_none_hybrid_equals_bm25
+/// 锚定（hybrid_search 内部降级），UI 只需证明向量路接通。
+#[tokio::test]
+async fn ui_search_uses_hybrid_vector_recall() {
+    let dir = DataDir::new();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .and(body_json(serde_json::json!({
+            "model": "test-embed-model",
+            "input": ["连接经常耗尽"],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"index": 0, "embedding": [0.95, 0.15]}]
+        })))
+        .mount(&server)
+        .await;
+    let (lt, app) = state_with_embedder(dir.path(), Some(embedder_for(&server.uri())));
+
+    let a = lt
+        .add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: None,
+            body: "数据库连接池要用 pgbouncer".into(),
+            confidence: 0.9,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    let b = lt
+        .add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: None,
+            body: "前端构建用 vite 构建".into(),
+            confidence: 0.9,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    let _ = b;
+    lt.store
+        .upsert_vector(&a.id, 2, &[0.99, 0.1])
+        .await
+        .unwrap();
+    lt.store
+        .upsert_vector(&b.id, 2, &[0.1, 0.99])
+        .await
+        .unwrap();
+
+    // 前置（铁证的反面）：同步 BM25 对该查询零命中 → 命中只能来自向量路
+    assert!(
+        lt.search("连接经常耗尽", &MemFilter::default(), 10)
+            .unwrap()
+            .is_empty(),
+        "前置失败：查询与 A 存在 BM25 词重叠，语料需换词"
+    );
+
+    // 搜索页 q=连接经常耗尽（URL 编码）：命中列表应含 A（向量路召回）
+    let resp = get(
+        &app,
+        "/?q=%E8%BF%9E%E6%8E%A5%E7%BB%8F%E5%B8%B8%E8%80%97%E5%B0%BD",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_string(resp.into_body()).await;
+    assert!(
+        page.contains("数据库连接池要用 pgbouncer"),
+        "UI 搜索页应经向量路召回 A（hybrid 接线）：{page}"
+    );
+    assert!(page.contains(&format!("href=\"/memories/{}\"", a.id)));
+}
+
+// ---- M4-B3：/api/* 只读响应头 x-lingtai-storage（R-M4-2，doctor 后端探测） ----
+
+/// `/api/*` 响应统一携带 `x-lingtai-storage: sqlite|postgres`（中间件一层，
+/// 向后兼容 wire——既有 grep 断言不受影响）；UI 页与 /mcp 不加（只标 REST）。
+#[tokio::test]
+async fn api_routes_carry_storage_header() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+
+    // REST 路由：所有 /api/* 响应带头
+    for uri in ["/api/search?q=x", "/api/memories", "/api/index?max_lines=1"] {
+        let resp = get(&app, uri).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        assert_eq!(
+            resp.headers()
+                .get("x-lingtai-storage")
+                .and_then(|v| v.to_str().ok()),
+            Some("sqlite"),
+            "{uri} 应携带 x-lingtai-storage: sqlite"
+        );
+    }
+    // 404 的 /api 路由同样带头（中间件不挑状态码）
+    let resp = get(&app, "/api/memories/01NOPE").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        resp.headers()
+            .get("x-lingtai-storage")
+            .and_then(|v| v.to_str().ok()),
+        Some("sqlite"),
+        "错误响应同样携带后端头"
+    );
+
+    // UI 页与 MCP 挂载不带头（探测面只标 /api/*）
+    let resp = get(&app, "/").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers().get("x-lingtai-storage").is_none(),
+        "UI 页不加头"
+    );
+}
+
 #[tokio::test]
 async fn rest_search_uses_hybrid_vector_recall() {
     // 与 core 同款语义近邻场景，经 REST /api/search 验证 hybrid 接线：

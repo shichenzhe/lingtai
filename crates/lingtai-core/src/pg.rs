@@ -28,7 +28,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::types::Json;
 use sqlx::{PgPool, Row};
 
-use crate::backend::{StoreBackend, VersionRow};
+use crate::backend::{KnnFilter, StoreBackend, VersionRow};
 use crate::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
     TranscriptRecord,
@@ -738,31 +738,79 @@ impl StoreBackend for PgStore {
             .collect()
     }
 
-    /// KNN 余弦近邻（M3-3）：`ORDER BY embedding <=> $1 LIMIT k` 下推
-    /// （HNSW 索引吃序；`<=>` = 余弦距离，score = 1 - distance）。零向量
-    /// 距离为 NaN（pgvector 口径）→ score 记 0.0（与内存版 cosine 零范数
-    /// 守卫同语义）；实测 pgvector 0.8.7 的 HNSW 索引扫描会丢弃 NaN 距离
-    /// 行（顺序扫描则返回、排末位）——良定义向量的序与值不受影响，零向
-    /// 量行的取舍差异记入任务报告。随后按 (score desc, id asc) 重排，
-    /// 保证与 SQLite 后端在良定义结果上逐条一致。
-    async fn knn(&self, query_vec: &[f32], k: usize) -> anyhow::Result<Vec<(String, f32)>> {
+    /// KNN 余弦近邻（M3-3；R-M4-1 扩 filter）：`ORDER BY embedding <=> $1
+    /// LIMIT k` 下推（HNSW 索引吃序；`<=>` = 余弦距离，score =
+    /// 1 - distance）。零向量距离为 NaN（pgvector 口径）→ score 记 0.0
+    /// （与内存版 cosine 零范数守卫同语义）；实测 pgvector 0.8.7 的 HNSW
+    /// 索引扫描会丢弃 NaN 距离行（顺序扫描则返回、排末位）——良定义向量
+    /// 的序与值不受影响，零向量行的取舍差异记入任务报告。随后按
+    /// (score desc, id asc) 重排，保证与 SQLite 后端在良定义结果上逐条一致。
+    ///
+    /// pre-filter（R-M4-1 PG 轨）：type/scope/status 过滤下推进 KNN SQL
+    /// （JOIN memories WHERE …）+ 事务内 `SET LOCAL hnsw.iterative_scan =
+    /// strict_order`（pgvector 0.8 迭代扫描语义）——带过滤的 LIMIT 查询
+    /// 由索引持续补给候选直至取满 k 条合格行，被过滤项不占用 k 个槽位
+    /// （否则 HNSW 单轮候选集按 ef_search 截断，过滤后可能不足 k 甚至
+    /// 清零）。返回**过滤后**的 top-k。
+    async fn knn(
+        &self,
+        query_vec: &[f32],
+        k: usize,
+        filter: &KnnFilter,
+    ) -> anyhow::Result<Vec<(String, f32)>> {
         anyhow::ensure!(
             query_vec.len() == self.dims,
             "query vector dim {} != configured dims {} (R-M3-6: dims fixed at connect)",
             query_vec.len(),
             self.dims
         );
-        let rows = sqlx::query(
-            "SELECT memory_id, 1 - (embedding <=> $1::text::vector) AS score
-             FROM memory_vectors
-             ORDER BY embedding <=> $1::text::vector
-             LIMIT $2",
-        )
-        .bind(vec_to_pg_text(query_vec))
-        .bind(k as i64)
-        .fetch_all(&self.pool)
-        .await
-        .context("knn query")?;
+        if k == 0 || filter.statuses.is_empty() {
+            return Ok(Vec::new()); // 空状态集 = 无可见行（conflict/archived 归一）
+        }
+        // 动态 WHERE：$1 = 查询向量（text→vector），$2 = 状态集（text[]，
+        // statuses 已保证非空），type/scope 按出现占位，LIMIT 收尾占位
+        let mut sql = String::from(
+            "SELECT v.memory_id, 1 - (v.embedding <=> $1::text::vector) AS score
+             FROM memory_vectors v
+             JOIN memories m ON m.id = v.memory_id
+             WHERE m.status = ANY($2::text[])",
+        );
+        let mut idx = 3;
+        if filter.type_.is_some() {
+            sql.push_str(&format!(" AND m.type = ${idx}"));
+            idx += 1;
+        }
+        if filter.scope.is_some() {
+            sql.push_str(&format!(" AND m.scope = ${idx}"));
+            idx += 1;
+        }
+        sql.push_str(&format!(
+            " ORDER BY v.embedding <=> $1::text::vector LIMIT ${idx}"
+        ));
+        let mut q = sqlx::query(&sql).bind(vec_to_pg_text(query_vec)).bind(
+            filter
+                .statuses
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>(),
+        );
+        if let Some(t) = &filter.type_ {
+            q = q.bind(t.as_str());
+        }
+        if let Some(s) = &filter.scope {
+            q = q.bind(s.clone());
+        }
+        q = q.bind(k as i64);
+        // 同一事务内 SET LOCAL：迭代扫描只作用于本查询，提交即还原
+        // （池化连接不残留会话级 GUC；占位符形态在扩展 .so 尚未加载的
+        // 连接上同样合法——custom GUC 占位值在真参数注册时生效）
+        let mut tx = self.pool.begin().await.context("knn tx begin")?;
+        sqlx::query("SET LOCAL hnsw.iterative_scan = strict_order")
+            .execute(&mut *tx)
+            .await
+            .context("set hnsw.iterative_scan")?;
+        let rows = q.fetch_all(&mut *tx).await.context("knn query")?;
+        tx.commit().await.context("knn tx commit")?;
         let mut out: Vec<(String, f32)> = Vec::with_capacity(rows.len());
         for r in &rows {
             let id: String = r.try_get(0).context("knn decode memory_id")?;
@@ -881,6 +929,11 @@ impl StoreBackend for PgStore {
     /// 命名与备份 prune 按此后缀）。
     fn snapshot_suffix(&self) -> &'static str {
         ".dump"
+    }
+
+    /// PG 后端标识（M4-B3）：`x-lingtai-storage: postgres`。
+    fn backend_name(&self) -> &'static str {
+        "postgres"
     }
 }
 
@@ -1838,7 +1891,10 @@ mod dual_tests {
         for (name, b) in &h.cases {
             // 空库：空结果（不报错）
             assert!(
-                b.knn(&query, 4).await.unwrap().is_empty(),
+                b.knn(&query, 4, &KnnFilter::visible())
+                    .await
+                    .unwrap()
+                    .is_empty(),
                 "[{name}] 空库 KNN 应为空"
             );
 
@@ -1859,7 +1915,7 @@ mod dual_tests {
             let expect_far = crate::vector::cosine(&query, &far_vec);
             assert!(expect_near > 0.99 && expect_far > 0.2 && expect_far < 0.3);
 
-            let top = b.knn(&query, 4).await.unwrap();
+            let top = b.knn(&query, 4, &KnnFilter::visible()).await.unwrap();
             // 零向量行（余弦无定义）的返回是引擎语义分叉点：sqlite-vec
             // 返回该行（NULL 距离 → 0.0 分）；pgvector 的 HNSW 索引扫描
             // 丢弃 NaN 距离行（实测 pgvector 0.8.7，顺序扫描则返回）。
@@ -1899,7 +1955,7 @@ mod dual_tests {
             }
 
             // k=2：只取两近邻（严格正分，无同分边界，双后端逐条一致）
-            let top2 = b.knn(&query, 2).await.unwrap();
+            let top2 = b.knn(&query, 2, &KnnFilter::visible()).await.unwrap();
             let ids2: Vec<&str> = top2.iter().map(|(id, _)| id.as_str()).collect();
             assert_eq!(
                 ids2,
@@ -1919,7 +1975,7 @@ mod dual_tests {
             let m2 = b.add_memory(&nm("零查询命中二")).await.unwrap();
             b.upsert_vector(&m1.id, 2, &[0.99, 0.1]).await.unwrap();
             b.upsert_vector(&m2.id, 2, &[0.1, 0.99]).await.unwrap();
-            let top = b.knn(&[0.0, 0.0], 2).await.unwrap();
+            let top = b.knn(&[0.0, 0.0], 2, &KnnFilter::visible()).await.unwrap();
             assert_eq!(top.len(), 2, "[{name}] 零查询不丢行");
             for (id, score) in &top {
                 assert!(
@@ -1935,10 +1991,81 @@ mod dual_tests {
     async fn knn_rejects_dim_mismatch() {
         let h = harness().await;
         for (name, b) in &h.cases {
-            let err = b.knn(&[0.1, 0.2, 0.3], 1).await.unwrap_err();
+            let err = b
+                .knn(&[0.1, 0.2, 0.3], 1, &KnnFilter::visible())
+                .await
+                .unwrap_err();
             assert!(
                 format!("{err:#}").contains("dims"),
                 "[{name}] R-M3-6 维度不符应明确报错：{err:#}"
+            );
+        }
+    }
+
+    /// R-M4-1 验收（knn 层，双后端同一断言集）：被过滤项占满 top-k 槽时，
+    /// 两后端都能召回窗口外的合格项。35 条 scope=team:eng 的 pending 填充
+    /// 项向量全部贴近查询、1 条 scope=personal:hjx 的 active 合格项向量远
+    /// ——k=30 时无 pre-filter 的 top-30 槽全被填充项占用、过滤后清零；
+    /// pre-filter 后（PG SQL 下推 / sqlite-vec over-fetch 扩窗）合格项
+    /// 必须召回。附带 status 维度（35 条 pending 对 statuses=[active] 不可
+    /// 见）与常规召回不受影响的对照。
+    #[tokio::test]
+    async fn knn_prefilter_recalls_qualified_beyond_filtered_topk() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let query = [0.95f32, 0.15];
+            // 35 条填充项：scope=team:eng、pending、向量贴近查询
+            for i in 0..35 {
+                let mut filler = nm(&format!("填充正文编号{i:02}：连接池与前端构建"));
+                filler.scope = "team:eng".into();
+                let m = b.add_memory(&filler).await.unwrap();
+                b.upsert_vector(&m.id, 2, &[0.9, 0.2 + i as f32 * 0.001])
+                    .await
+                    .unwrap();
+            }
+            // 唯一合格项：scope=personal:hjx、active、向量远
+            let mut qual = nm("合格正文：饮食与运动记录");
+            qual.status = MemoryStatus::Active;
+            qual.scope = "personal:hjx".into();
+            let qualified = b.add_memory(&qual).await.unwrap();
+            b.upsert_vector(&qualified.id, 2, &[0.1, 0.99])
+                .await
+                .unwrap();
+
+            // scope 过滤（缺省可见集 active|pending）：合格项必须召回
+            let f = KnnFilter {
+                scope: Some("personal:hjx".into()),
+                ..KnnFilter::visible()
+            };
+            let hits = b.knn(&query, 30, &f).await.unwrap();
+            assert_eq!(
+                hits.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+                vec![qualified.id.as_str()],
+                "[{name}] 过滤项占满 top-30 时窗口外合格项必须召回（R-M4-1）"
+            );
+
+            // status 维度：35 条 pending 填充项对 statuses=[active] 不可见
+            let f = KnnFilter {
+                statuses: vec![MemoryStatus::Active],
+                ..KnnFilter::visible()
+            };
+            let hits = b.knn(&query, 30, &f).await.unwrap();
+            assert_eq!(hits.len(), 1, "[{name}] pending 填充项不得经 KNN 浮现");
+            assert_eq!(hits[0].0, qualified.id, "[{name}]");
+
+            // 对照：过滤与目标集一致（scope=team:eng）→ top-30 照常取满
+            let f = KnnFilter {
+                scope: Some("team:eng".into()),
+                ..KnnFilter::visible()
+            };
+            let hits = b.knn(&query, 30, &f).await.unwrap();
+            assert_eq!(hits.len(), 30, "[{name}] 目标集充足时 top-k 不缺");
+
+            // 空状态集（conflict/archived 归一）→ 无行
+            let f = KnnFilter::default();
+            assert!(
+                b.knn(&query, 30, &f).await.unwrap().is_empty(),
+                "[{name}] 空状态集应零召回"
             );
         }
     }

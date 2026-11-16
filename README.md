@@ -85,7 +85,7 @@ transcript 归档语义（M2 起）：`kind="transcript"` 的 capture（SessionE
 | `lingtai export` | `--out <DIR>`（缺省 `./export`）、`--data-dir <DIR>`（缺省 `./data`） | 直连数据目录导出 Markdown（不走 REST）；sqlite 专属——缺 `lingtai.db` 报错退出，PG 逃生舱 = pg_dump（R-M3-10） |
 | `lingtai gen` | `--target <agents-md\|cursor-rules>`（必填）、`--out <PATH>`、`--scope <SCOPE>` | 从 active 记忆生成 Agent 规则文件（走 REST，见下节） |
 | `lingtai config` | `init` / `show` / `set <KEY> <VALUE>` | 客户端配置管理（key：`server_url`、`gateway_bind`、`memory_dir`、`watch_scope`，写 `[client]` section） |
-| `lingtai doctor` | | 连通性检测：GET `/api/index` + POST `/mcp` initialize 握手，表格输出 OK/FAIL；任一失败退出码 1 |
+| `lingtai doctor` | | 连通性检测：GET `/api/index` + POST `/mcp` initialize 握手，表格输出 OK/FAIL + 后端显示一行（`x-lingtai-storage` 头，M4）；任一检查失败退出码 1 |
 | `lingtai embed` | `--batch <N>`（缺省 32）、`--config <PATH>`（全局） | 向量嵌入回填：REST 调 `POST /api/admin/embed-backfill`（服务端持有 embedder，CLI 保持远程消费方），stdout 一行摘要 |
 | `lingtai watch` | `--dir <PATH>`（缺省 `[client] memory_dir`）、`--debounce-ms <N>`（缺省 2000）、`--pull-secs <N>`（缺省 30） | auto memory 目录跨机双向同步（走 REST，见下节） |
 
@@ -195,9 +195,9 @@ watch_scope = "personal:default"       # `lingtai watch` 同步的 scope
 
 ## 混合检索与向量召回（M2-9）
 
-配置 `[llm.embedding]` 后，REST `/api/search` 与 MCP `mem_search` 从纯 BM25 升级为**混合检索**（同步 BM25 语义保留在门面 `Lingtai::search`，M1 契约不动；wire 不变，仅排序变优）：
+配置 `[llm.embedding]` 后，REST `/api/search`、MCP `mem_search` 与 Web UI 搜索页（`/`，M4 起同切）从纯 BM25 升级为**混合检索**（同步 BM25 语义保留在门面 `Lingtai::search`，M1 契约不动；wire 不变，仅排序变优；未配置 embedding 时 UI 行为等价 BM25）：
 
-1. **两路召回**：BM25 top30 与向量余弦 top30。向量路先按 MemFilter 过滤候选记忆（type/scope 过滤 + active/pending 可见性——conflict/archived 不得经向量路浮现），再对查询嵌入算余弦。knn 固有边界（M3-3 起，两引擎同有、非回归）：候选多于 30 条且 top-30 槽被过滤项占用时，向量路对过滤后集合可能**少召回**——KNN 在过滤前取 top-30，被过滤掉的槽位不回补。
+1. **两路召回**：BM25 top30 与向量余弦 top30。向量路对候选记忆按 MemFilter 过滤（type/scope 过滤 + active/pending 可见性——conflict/archived 不得经向量路浮现）。KNN pre-filter（M4 起，R-M4-1 双轨）：被过滤项占满 top-30 槽时窗口外的合格项照常召回——PG 侧把过滤下推进 KNN SQL（JOIN memories + 事务内 `SET LOCAL hnsw.iterative_scan = strict_order`，pgvector 0.8 迭代扫描语义），sqlite-vec 侧 over-fetch 迭代扩窗（k→3k→9k 上限，窗内过滤后仍不足即真不足）。旧的"过滤项占满 top-30 少召回"边界已修。
 2. **RRF 融合**：两路 id 列表按 `1/(60+rank)` 求和、降序（k=60）。
 3. **条件精排**：仅配置 `[llm.reranker]` 时，把融合序前 20 条送 TEI 形状的 `/rerank`（`{query, texts}` → `[{index, score}]`）改写顺序；rerank 失败仅 warn、保持融合序。非 TEI 形状的内网 rerank 服务暂不支持——不配置该段即不精排（defer，不阻塞）。
 4. **降级铁则**：未配置 `[llm.embedding]` → 等价纯 BM25；查询嵌入失败 → warn 后纯 BM25；任何检索失败不因向量路而放大。
@@ -213,7 +213,9 @@ lingtai embed --batch 8
 
 向量与索引同为**可重建缓存**：向量行存在 SQLite `mem_vec` 表（库迁移 v5 起为 sqlite-vec `vec0` 虚拟表，维度在开库时固定、默认 1024 = bge-m3 口径），删表后重开库即自愈补建空表（M4-A1：表缺失但版本已记账 → info 日志 + 按当前 dims 补建），`lingtai embed` 即可全量重建。
 
-**向量引擎（M3-3）**：混合检索的向量路由 `StoreBackend::knn` 下推——SQLite 侧 sqlite-vec（`vec0` 虚拟表余弦 KNN），PG 侧 pgvector（`<=>` 余弦距离 + HNSW 索引）；两后端良定义向量上的序与分值一致。`get_all_vectors` 保留（backfill 判重与工具路径）。Web UI 搜索页（`/`）暂保留同步 BM25（后续切 hybrid）。
+**向量引擎（M3-3；M4 起 KNN pre-filter 下推，R-M4-1）**：混合检索的向量路由 `StoreBackend::knn`（带 `KnnFilter`）下推——SQLite 侧 sqlite-vec（`vec0` 虚拟表余弦 KNN，over-fetch 扩窗后窗内过滤），PG 侧 pgvector（`<=>` 余弦距离 + HNSW 索引 + 迭代扫描，过滤下推进 SQL）；两后端良定义向量上的序与分值一致。`get_all_vectors` 保留（backfill 判重与工具路径）。
+
+**存储后端上报（M4-B3 / R-M4-2）**：serve 给所有 `/api/*` 响应统一注入只读头 `x-lingtai-storage: sqlite|postgres`（中间件一层，只增不改、向后兼容——既有客户端与验收脚本 grep 断言不受影响；UI 页与 `/mcp` 不带）；`lingtai doctor` 探测该头并在表格后输出一行后端显示，头缺失（M4 前旧版服务端）显示"未知"、不构成 FAIL。
 
 ## M1 验收口径
 
@@ -342,6 +344,6 @@ max_pool = 8
 **行为口径**：
 
 - `backend = "postgres"` 而 dsn 缺失/连不上（或 backend 拼错）→ 启动**明确报错退出**，绝不静默回退 sqlite（连错库比报错更糟，R-M3-1）。
-- 启动能力日志一行：`storage=postgres vectors=pgvector`（sqlite 侧为 `storage=sqlite vectors=sqlite-vec`）——后端在用哪个引擎看这行日志；注意日志缺省 `warn` 级，该行需 `lingtai serve -l info`（或 `--log-level info`）启动才可见。`lingtai doctor` 不探测后端（连通性检查保持 M2 形态不动，避免扩 wire 面）。
+- 启动能力日志一行：`storage=postgres vectors=pgvector`（sqlite 侧为 `storage=sqlite vectors=sqlite-vec`）——后端在用哪个引擎看这行日志；注意日志缺省 `warn` 级，该行需 `lingtai serve -l info`（或 `--log-level info`）启动才可见。`lingtai doctor` 亦可探测后端（M4 起：`/api/*` 响应头 `x-lingtai-storage` → 输出一行后端显示，只读头向后兼容，见"混合检索与向量召回"节）。
 - 快照产物按后端命名：sqlite `backups/lingtai-*.db`（`VACUUM INTO`）、postgres `backups/lingtai-*.dump`（`pg_dump -Fc`）；备份轮转对两种后缀统一计数（sqlite→pg 迁移期同目录共存也不漏删）。
 - `[llm.embedding] dims`（可选，缺省 1024 = bge-m3 口径）传给两后端建/校验向量表（R-M3-6）：维度在开库时固定，查询向量与库内不符明确报错；**须与嵌入模型实际输出一致**，否则嵌入写入被拒。切维度需重建向量缓存（M4-A1 自愈：sqlite 删 `mem_vec` / PG `DROP TABLE memory_vectors` 后重启即按新 dims 补建空表，`lingtai embed` 回填）。

@@ -23,8 +23,9 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -34,6 +35,9 @@ use lingtai_mcp::{AddMemoryRequest, CaptureEvent, MemoryDto};
 use serde::Deserialize;
 
 use crate::AppState;
+
+/// `/api/*` 响应头名（M4-B3 / R-M4-2）：`x-lingtai-storage: sqlite|postgres`。
+pub(crate) const STORAGE_HEADER: &str = "x-lingtai-storage";
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -47,6 +51,24 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/capture", post(capture))
         .route("/api/index", get(index_view))
         .route("/api/admin/embed-backfill", post(embed_backfill))
+}
+
+/// M4-B3 中间件本体（挂在 [`crate::build_router`] 的 api 子路由上）：
+/// `/api/*` 响应统一注入只读头 `x-lingtai-storage`（值取 store 的后端
+/// 标识，doctor 后端探测同源）。只增不改、无状态、不挑状态码——错误
+/// 响应同样携带；向后兼容 wire（R-M4-2 唯一例外）。
+pub(crate) async fn storage_header_mw(
+    State(st): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let mut resp = next.run(req).await;
+    // from_static 不失败；值域 {"sqlite","postgres"} 均为合法 ASCII 静态串
+    resp.headers_mut().insert(
+        HeaderName::from_static(STORAGE_HEADER),
+        HeaderValue::from_static(st.lt.store.backend_name()),
+    );
+    resp
 }
 
 /// anyhow 错误 → (状态码, JSON body)。UI 复用同一映射。
