@@ -547,3 +547,105 @@ async fn scan_zero_returns_all_zero_report_without_side_effects() {
         assert!(versions_of(dir.path(), &m.id).is_empty());
     }
 }
+
+/// 捕获 tracing 输出的共享缓冲（MakeWriter，同 serve.rs 测试模式）。
+#[derive(Clone)]
+struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for SharedBuf {
+    type Writer = SharedBuf;
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Important-1（fix round 1）：BM25 退化路径把 title+\n\n+body 直接喂
+/// QueryParser（严格解析）——正文含 `error:` 前缀（未知字段）或不成对
+/// 引号时该成员 search 报 Err。修复语义：坏文本成员单点孤立（warn + 不
+/// 进交叉对），其余成员照常聚类进 LLM，整轮 Ok——坏文本常驻最近窗口
+/// （无水位）也不得让升级级每 tick 持续失败。
+#[tokio::test]
+async fn bm25_fallback_skips_member_with_unparseable_query_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let t1 = upsert_transcript(&lt, "s-1", "会话一").await;
+    std::thread::sleep(Duration::from_millis(2));
+    let t2 = upsert_transcript(&lt, "s-2", "会话二").await;
+    std::thread::sleep(Duration::from_millis(2));
+    let t3 = upsert_transcript(&lt, "s-3", "会话三").await;
+
+    // 坏文本成员：`error:connection` 被解析为未知字段 error（另带一只
+    // 不成对引号双保险）；正常相似对 a/b（跨 session）走退化路径聚类
+    let bad = active_episodic(
+        &lt,
+        "报错记录",
+        "error:connection refused 排查过的常见报错，他说\"尽快修复",
+        &t3,
+    )
+    .await;
+    let a = active_episodic(
+        &lt,
+        "连接池治理",
+        "数据库连接池耗尽时用 pgbouncer 做连接池中间件缓解",
+        &t1,
+    )
+    .await;
+    std::thread::sleep(Duration::from_millis(2)); // 窗口序确定（modified DESC）
+    let b = active_episodic(
+        &lt,
+        "连接池治理",
+        "数据库连接经常耗尽部署 pgbouncer 连接池中间件缓解",
+        &t2,
+    )
+    .await;
+
+    // warn 捕获：线程局部默认 subscriber（#[tokio::test] 单线程 runtime，
+    // poll 与断言同线程，await 期间的事件照进缓冲）
+    let buf = SharedBuf(Default::default());
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(sub);
+
+    let (_s, chat) = chat_returning(UPGRADE_TRUE).await;
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50)
+        .await
+        .expect("坏查询文本成员必须单点跳过，整轮 Ok（Important-1）");
+    drop(_guard);
+
+    // 正常相似对照常聚类进 LLM；坏文本成员不参与
+    assert_eq!(rep.clusters_scanned, 1);
+    assert_eq!(rep.proposals_created, 1);
+    let pending = semantics_of(&lt, MemoryStatus::Pending).await;
+    assert_eq!(pending.len(), 1);
+    let mut sources = pending[0].sources.clone();
+    sources.sort();
+    let mut expect = vec![format!("lt:e:{}", a.id), format!("lt:e:{}", b.id)];
+    expect.sort();
+    assert_eq!(sources, expect, "坏文本成员不得进提议 sources");
+    assert!(!sources.contains(&format!("lt:e:{}", bad.id)));
+
+    // warn 可见：含成员 id 与"孤立"处置说明
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains(&bad.id) && log.contains("isolated"),
+        "应有坏成员孤立 warn（含 id）：{log}"
+    );
+
+    // 重跑幂等：坏文本常驻窗口，第二轮仍 Ok 且不再产出（a/b 已被引用）
+    let (_s2, chat2) = chat_returning(UPGRADE_TRUE).await;
+    let rep2 = upgrade_pass(Arc::clone(&lt), &chat2, 50).await.unwrap();
+    assert_eq!(rep2.clusters_scanned, 0);
+    assert_eq!(rep2.skipped_dup, 2);
+}

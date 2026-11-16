@@ -266,6 +266,8 @@ async fn reconcile_archived(lt: &Lingtai) -> anyhow::Result<usize> {
 ///   active episodic，命中过滤回窗口成员、去掉自身后取前
 ///   [`BM25_MUTUAL_TOP`]，**互为** top-N 且分 > [`BM25_MUTUAL_MIN_SCORE`]
 ///   才连边（tantivy 序即分值降序，过滤后截前 N 保持 top-N 语义）。
+///   查询语法解析失败的成员（正文含 `error:` 前缀/不成对引号等）按
+///   孤立点单点跳过（warn），不上抛整轮。
 ///
 /// 返回 ≥2 成员的连通簇（单成员无可印证对象，直接丢弃）；簇间按最早
 /// 成员的窗口序、簇内按窗口序，结果确定。
@@ -315,8 +317,23 @@ async fn cluster_candidates(
         };
         let mut tops: Vec<Vec<(usize, f32)>> = Vec::with_capacity(n);
         for m in candidates {
-            // 检索量取全窗：先过滤回批内再截前 N，窗口外命中不占 top-N 槽
-            let hits = lt.search(&search_text(m), &filter, n)?;
+            // 检索量取全窗：先过滤回批内再截前 N，窗口外命中不占 top-N 槽。
+            // 单成员查询 Err（QueryParser 严格解析：正文含 `error:` 前缀 →
+            // 未知字段 FieldDoesNotExist、不成对 `"` 等）→ 该成员按孤立点
+            // 处理（空 top → 不进交叉对、独簇被丢弃），**不上抛整轮**——
+            // 坏文本常驻最近窗口（无水位），上抛会让升级级每 tick 持续
+            // 失败、提议全停（fix Important-1：单点跳过，非连接/底账错误
+            // 不整轮 Err）。
+            let hits = match lt.search(&search_text(m), &filter, n) {
+                Ok(hits) => hits,
+                Err(e) => {
+                    tracing::warn!(memory_id = %m.id, error = %e,
+                        "dream upgrade: bm25 fallback search failed on member text; \
+                         treating member as isolated for this round");
+                    tops.push(Vec::new());
+                    continue;
+                }
+            };
             let mut top: Vec<(usize, f32)> = hits
                 .into_iter()
                 .filter(|h| h.id != m.id)
