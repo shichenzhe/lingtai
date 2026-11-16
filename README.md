@@ -110,7 +110,7 @@ lingtai gen --target cursor-rules              # 写 ./.cursor/rules/lingtai-<id
 
 ### `lingtai watch`：auto memory 跨机同步（M2-10）
 
-把本机 auto memory 目录与 serve 双向同步，多台机器共享同一份文件记忆。watch 是纯 REST 消费方（push：`POST /api/memories/upsert-by-source`；pull：`GET /api/memories?status=active&scope=`，`limit=200&offset=` 分页循环到短页拉全量），不直连数据目录：
+把本机 auto memory 目录与 serve 双向同步，多台机器共享同一份文件记忆。watch 是纯 REST 消费方（push：`POST /api/memories/upsert-by-source`；pull：`GET /api/memories?status=active&scope=`，`limit=200&offset=` 分页循环到短页拉全量；服务端分页异常（忽略 offset 同页重复，或单 scope 活跃条目病态庞大恒满页）时同页重复或拉满 32 轮即 **warn 留痕并停止翻页**——不重试、不补拉，须人工排查服务端，M4-A4），不直连数据目录：
 
 ```bash
 # 一次性配置：同步目录指向 Claude Code 的 autoMemoryDirectory 同一目录
@@ -338,7 +338,7 @@ max_pool = 8
 
 **部署前提**：
 
-1. **pgvector 扩展**（R-M3-3）：PG 服务端安装 pgvector，连接角色有权 `CREATE EXTENSION`（或由 DBA 预建）。缺失时 serve 启动即明确报错，不降级。
+1. **pgvector 扩展 ≥0.8**（R-M3-3；下限 M4 起）：PG 服务端安装 pgvector **不低于 0.8**（KNN pre-filter 的过滤下推依赖 `hnsw.iterative_scan` 迭代扫描，R-M4-1；更老版本不报错，但带过滤的 top-k 召回边界回退——被过滤项占满窗口时窗口外合格项可能丢失）。连接角色有权 `CREATE EXTENSION`（或由 DBA 预建）。扩展整体缺失时 serve 启动即明确报错，不降级。
 2. **pg_dump**（快照）：部署机 PATH 有 pg_dump（`apt install postgresql-client` / `brew install libpq` 后把 `/opt/homebrew/opt/libpq/bin` 加入 PATH，或设 `PG_DUMP_BIN` 指路）。缺失时启动 warn「快照不可用」、备份循环逐轮跳过——检索/读写不受影响。
 
 **行为口径**：

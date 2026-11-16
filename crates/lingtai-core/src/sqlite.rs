@@ -1157,6 +1157,11 @@ impl StoreBackend for SqliteStore {
         let dst = dst.to_path_buf();
         on_blocking_pool(move || store.snapshot_to(&dst)).await
     }
+
+    /// sqlite 后端标识（M4-B3；M4-C 起为编译期强制覆盖——trait 无默认）。
+    fn backend_name(&self) -> &'static str {
+        "sqlite"
+    }
 }
 
 /// 事务内读取指定记忆行；不存在返回 None。
@@ -2177,6 +2182,17 @@ mod tests {
         // embed 回填写入路径直接走通，且表按新 dims 建
         s2.upsert_vector(&m_id, 3, &[0.1, 0.2, 0.3]).unwrap();
         assert_eq!(s2.get_all_vectors().unwrap().len(), 1);
+        // heal→knn e2e（M4-C，A 批递延 Minor-1）：自愈表不止可写——回填后
+        // KNN 即在自愈的 vec0 表上命中，完整还原「DROP → 重开 → embed →
+        // 检索恢复向量路」的换模型重建链路（与 PG 侧同款断言）
+        let hits = s2
+            .knn(&[0.1, 0.2, 0.3], 1, &crate::backend::KnnFilter::visible())
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            vec![m_id.as_str()],
+            "自愈补建的 vec0 表上 KNN 应命中回填向量（heal→embed→knn e2e）"
+        );
         {
             let c = s2.inner.conn.lock().unwrap();
             let ddl: String = c
@@ -2191,6 +2207,64 @@ mod tests {
                 "自愈表应按 open dims（3）建：{ddl}"
             );
         }
+    }
+
+    /// M4-C（B 批递延）R-M4-1 sqlite 轨 9k 终止分支：k=1 时扩窗序列为
+    /// 1→3→9（cap = 9k = 9）——数十条**全被过滤**的近邻把 9 窗填满时，
+    /// 扩窗必须停在 9k 上限返回（窗内过滤后仍不足即真不足），不得越过
+    /// 上限继续扩窗（无上限即潜在全库扫描）。对照：过滤项只占 2 个近邻
+    /// 时 k=1 照常扩窗召回窗口外的合格项（终止分支不吞正常召回）。
+    #[test]
+    fn knn_9k_window_terminates_when_all_filtered() {
+        let s = tmp_store();
+        let query = [0.95f32, 0.15];
+
+        // 40 条全滤行：scope=team:eng（对 personal:hjx 过滤不可见），向量
+        // 全部贴近查询——占据距离序前 40 位
+        for i in 0..40 {
+            let mut filler = nm(&format!("全滤填充正文编号{i:02}：连接池主题"));
+            filler.scope = "team:eng".into();
+            let m = s.add_memory(&filler).unwrap();
+            s.upsert_vector(&m.id, 2, &[0.9, 0.2 + i as f32 * 0.001])
+                .unwrap();
+        }
+        // 唯一合格项：scope=personal:hjx、active，向量远（距离序约第 41 位）
+        let mut qual = nm("合格正文：饮食与运动记录");
+        qual.status = MemoryStatus::Active;
+        let qualified = s.add_memory(&qual).unwrap();
+        s.upsert_vector(&qualified.id, 2, &[0.1, 0.99]).unwrap();
+
+        let f = crate::backend::KnnFilter {
+            scope: Some("personal:hjx".into()),
+            ..crate::backend::KnnFilter::visible()
+        };
+        // k=1：1→3→9 三轮扩窗内全为过滤项 → 停在 9k 上限返回空集
+        let hits = s.knn(&query, 1, &f).unwrap();
+        assert!(
+            hits.is_empty(),
+            "9k 窗内全被过滤即真不足：应终止返回空集，实际 {hits:?}"
+        );
+
+        // 对照（独立库）：过滤项只占 2 个近邻、合格项在第 3 位——k=1 扩窗
+        // 1→3 即召回窗口外合格项（终止分支不吞正常扩窗召回）
+        let s2 = tmp_store();
+        for i in 0..2 {
+            let mut filler = nm(&format!("对照填充正文{i}"));
+            filler.scope = "team:eng".into();
+            let m = s2.add_memory(&filler).unwrap();
+            s2.upsert_vector(&m.id, 2, &[0.9, 0.2 + i as f32 * 0.001])
+                .unwrap();
+        }
+        let mut qual = nm("对照合格正文：深夜运维记录");
+        qual.status = MemoryStatus::Active;
+        let qualified = s2.add_memory(&qual).unwrap();
+        s2.upsert_vector(&qualified.id, 2, &[0.1, 0.99]).unwrap();
+        let hits = s2.knn(&query, 1, &f).unwrap();
+        assert_eq!(
+            hits.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            vec![qualified.id.as_str()],
+            "窗外合格项应经扩窗召回（对照：正常扩窗不受 9k 终止影响）"
+        );
     }
 
     // ---- M3-1：trait 对象收口烟囱（收口成立的证据，非新行为断言） ----

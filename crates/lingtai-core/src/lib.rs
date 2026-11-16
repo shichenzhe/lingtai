@@ -20,6 +20,7 @@ pub mod index;
 pub mod llm;
 pub mod model;
 pub mod pg;
+pub mod reasons;
 pub mod sqlite;
 pub mod vector;
 

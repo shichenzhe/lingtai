@@ -1,0 +1,77 @@
+//! 版本链 reason 常量与编辑类判定（M4-C2，M2-FU 递延清偿）。
+//!
+//! `Lingtai::update` / `set_status` 调用点的 reason 字面量收口于本模块：
+//! serve 的 UI 与 REST 写路径从这儿取常量；"该 reason 是否编辑类快照"
+//! 的判定（[`is_edit_reason`]）也以本模块的前缀集为唯一事实源——新增
+//! 编辑类写入路径只需在此登记常量并沿用前缀，UI 的矛盾原因展示
+//! （跳过编辑快照，T7-M1）不再依赖逐处"知会清单"。
+//!
+//! 非编辑类 reason（状态翻转 `ui: …` / `audit: …`、缺省
+//! `status change via REST`、rollback 快照 `rollback to version N`）
+//! 不在本模块收口：它们不参与编辑类判定，各写路径就地字面量即可。
+
+/// 编辑类 reason 的公共前缀（`edit …` 家族）。
+const EDIT_PREFIX: &str = "edit";
+
+/// UI 编辑表单（`POST /ui/memories/{id}/edit`）落版本链的 reason。
+pub const EDIT_VIA_UI: &str = "edit via UI";
+
+/// REST PATCH（`PATCH /api/memories/{id}`）落版本链的 reason。
+pub const EDIT_VIA_PATCH: &str = "edit via PATCH";
+
+/// watch 文件同步 upsert（`POST /api/memories/upsert-by-source` 的 update
+/// 分支）落版本链的 reason 前缀：`watch upsert (file mtime <mtime>)`。
+pub const WATCH_UPSERT_PREFIX: &str = "watch upsert";
+
+/// watch 文件同步 upsert 的完整 reason（mtime 透传溯源，R-M2-15）。
+pub fn watch_upsert(mtime: f64) -> String {
+    format!("{WATCH_UPSERT_PREFIX} (file mtime {mtime})")
+}
+
+/// 版本链 reason 是否为**内容编辑类**快照（不携带状态语义）——UI 审核
+/// 展示用（矛盾原因向前跳过编辑快照，T7-M1）。前缀集即本模块登记的
+/// 编辑类 reason 全集：`EDIT_VIA_UI` / `EDIT_VIA_PATCH`（`edit` 前缀）
+/// 与 `watch_upsert(…)`；状态翻转与 rollback 快照不在此列。
+pub fn is_edit_reason(reason: &str) -> bool {
+    reason.starts_with(EDIT_PREFIX) || reason.starts_with(WATCH_UPSERT_PREFIX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 常量与历史库内既有字面量逐字一致（收口不得改值——存量版本链可读）。
+    #[test]
+    fn constants_match_wire_literals() {
+        assert_eq!(EDIT_VIA_UI, "edit via UI");
+        assert_eq!(EDIT_VIA_PATCH, "edit via PATCH");
+        assert_eq!(WATCH_UPSERT_PREFIX, "watch upsert");
+        assert_eq!(
+            watch_upsert(1763000000.5),
+            "watch upsert (file mtime 1763000000.5)"
+        );
+    }
+
+    /// 判定：编辑类前缀全真；状态翻转 / audit / rollback / 缺省 / 空串全假。
+    #[test]
+    fn is_edit_reason_prefix_set() {
+        for r in [
+            EDIT_VIA_UI,
+            EDIT_VIA_PATCH,
+            &watch_upsert(123.0),
+            "watch upsert (file mtime 9)",
+        ] {
+            assert!(is_edit_reason(r), "{r:?} 应判编辑类");
+        }
+        for r in [
+            "ui: 批准",
+            "audit: 矛盾",
+            "rollback to version 2",
+            "status change via REST",
+            "批准",
+            "",
+        ] {
+            assert!(!is_edit_reason(r), "{r:?} 应判非编辑类");
+        }
+    }
+}

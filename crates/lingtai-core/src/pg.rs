@@ -262,6 +262,9 @@ async fn migrate(pool: &PgPool, dims: usize) -> anyhow::Result<()> {
     // → info 日志 + 按当前 dims 补建空表与 HNSW 索引（原样重放 v4/v5 的
     // 幂等 DDL），随后的 `lingtai embed` 回填直接走通。只补表缺失：vector
     // 扩展缺失仍在上文 connect 预检处明确报错（R-M3-3 口径不变）。
+    // M4-C（A 批递延 Minor-2）：补建 v4/v5 语句收进**单事务**——若 CREATE
+    // TABLE 与 CREATE INDEX 之间被打断，下次 connect 的 presence 探测见表
+    // 即跳过自愈，HNSW 将永不补建（正常迁移路径有版本账逐版兜底，无此问题）。
     if current >= 4 {
         let present: Option<String> = sqlx::query("SELECT to_regclass('memory_vectors')::text")
             .fetch_one(pool)
@@ -275,17 +278,24 @@ async fn migrate(pool: &PgPool, dims: usize) -> anyhow::Result<()> {
                 "memory_vectors 表缺失（schema_migrations 已记 v4+）：\
                  自愈补建空向量表，lingtai embed 可全量回填（M4-A1）"
             );
-            for (_, stmts) in migration_steps(dims)
+            let mut tx = pool
+                .begin()
+                .await
+                .context("begin tx for self-heal recreate memory_vectors")?;
+            for (version, stmts) in migration_steps(dims)
                 .into_iter()
                 .filter(|(v, _)| (4..=5).contains(v))
             {
                 for stmt in &stmts {
                     sqlx::query(stmt)
-                        .execute(pool)
+                        .execute(&mut *tx)
                         .await
-                        .context("self-heal recreate memory_vectors")?;
+                        .with_context(|| format!("self-heal recreate memory_vectors v{version}"))?;
                 }
             }
+            tx.commit()
+                .await
+                .context("commit self-heal recreate memory_vectors")?;
         }
     }
     Ok(())
@@ -2285,6 +2295,15 @@ mod dual_tests {
         assert!(
             s2.memories_without_vector(10).await.unwrap().is_empty(),
             "回填后缺向量扫描清零"
+        );
+        // heal→knn e2e（M4-C，A 批递延 Minor-1）：自愈表不止可写——回填后
+        // KNN 即在自愈表上命中（含 HNSW 补建索引路径），完整还原
+        // 「DROP → 重启 → embed → 检索恢复向量路」的换模型重建链路
+        let hits = s2.knn(&[0.7, 0.7], 1, &KnnFilter::visible()).await.unwrap();
+        assert_eq!(
+            hits.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            vec![m.id.as_str()],
+            "自愈补建的表上 KNN 应命中回填向量（heal→embed→knn e2e）"
         );
         // HNSW 索引同批补建（v5 原句幂等重放）
         let n: i64 = sqlx::query(

@@ -325,7 +325,9 @@ fn pg_dump_available() -> bool {
 /// 启动服务：按 `[storage]` 工厂开门面（缺省 sqlite / postgres 显式，
 /// M3-4）→ 组装 router → `axum::serve`；后台 `tokio::spawn` 备份循环与
 /// dream 调度器（未配置 llm.chat 时 dream 单次 warn 后跳过）。
-/// 优雅退出省略（M1）。
+/// 优雅退出（M4-C1）：SIGINT/SIGTERM → 停止接入新请求、在途请求排空
+/// （`SHUTDOWN_DRAIN_SECS` 超时后放弃等待强退——runtime 收尾切断连接）；
+/// 排空完成或超时后 `run` 返回，进程以退出码 0 结束。
 pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     if cfg.backup.strategy != "snapshot" {
         tracing::warn!(
@@ -374,13 +376,81 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
         data_dir = %cfg.storage.data_dir,
         "lingtai-serve listening (REST /api, UI /, MCP /mcp)"
     );
+    // 启动提示（M4-C1）：优雅退出语义一行（-l info 起可见）
+    tracing::info!(
+        drain_secs = SHUTDOWN_DRAIN_SECS,
+        "graceful shutdown armed: SIGINT/SIGTERM 停止接入新请求，在途请求排空（超时强退）"
+    );
     tokio::spawn(backup::backup_loop(
         lt_for_backup,
         cfg.backup.interval_secs,
         cfg.backup.keep,
     ));
-    axum::serve(listener, app).await.context("axum serve")?;
+    // 优雅退出接线（M4-C1）：信号经 watch 广播给两方——axum 的
+    // graceful shutdown 触发器（停 accept、排空在途）与 run() 自己的
+    // 排空窗口计时。**超时只罩信号后的排空段**，不罩正常服务期（首版
+    // 误把 timeout 套在整个 serve future 上：无信号也会在 10s 处被当
+    // 排空超时强退——验收脚本段 C 的 serve 活不到断言就死，已修）。
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+    let shutdown_seen = shutdown_rx.clone();
+    // axum 的 WithGracefulShutdown 是 IntoFuture：先转 Future 再 pin，
+    // 才能在 select 与排空超时两处以 &mut 复用同一 future
+    let mut server = std::pin::pin!(
+        axum::serve(listener, app)
+            .with_graceful_shutdown(flag_when(shutdown_rx))
+            .into_future()
+    );
+    let drained = tokio::select! {
+        // serve 自行结束（未收信号：listener 报错等罕见路径）
+        res = &mut server => Some(res),
+        // 信号到达 → 排空窗口开始
+        _ = flag_when(shutdown_seen) => None,
+    };
+    match drained {
+        Some(res) => res.context("axum serve")?,
+        None => {
+            let drain = std::time::Duration::from_secs(SHUTDOWN_DRAIN_SECS);
+            match tokio::time::timeout(drain, &mut server).await {
+                Ok(res) => res.context("axum serve")?,
+                Err(_) => tracing::warn!(
+                    drain_secs = SHUTDOWN_DRAIN_SECS,
+                    "graceful shutdown 超时：在途请求未排空，强制退出（连接被切断）"
+                ),
+            }
+        }
+    }
+    tracing::info!("lingtai-serve stopped");
     Ok(())
+}
+
+/// 优雅退出窗口（M4-C1）：SIGINT/SIGTERM 后在途请求的排空时限——超时即
+/// 放弃等待（在途连接被 runtime 收尾切断），防单条悬挂请求拖死停机。
+const SHUTDOWN_DRAIN_SECS: u64 = 10;
+
+/// watch 置位（true）即 resolve；供 graceful-shutdown 触发器与排空计时
+/// 两方共享同一信号事件（各持一个 clone）。
+async fn flag_when(mut rx: tokio::sync::watch::Receiver<bool>) {
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+/// SIGINT/SIGTERM 任一到达即 resolve（到达后停止 accept，在途请求继续
+/// 服务至完成）；记一条到达日志。
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut sigint = signal(SignalKind::interrupt()).expect("install SIGINT handler");
+    let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+    tokio::select! {
+        _ = sigint.recv() => tracing::info!("received SIGINT, draining in-flight requests"),
+        _ = sigterm.recv() => tracing::info!("received SIGTERM, draining in-flight requests"),
+    }
 }
 
 #[cfg(test)]

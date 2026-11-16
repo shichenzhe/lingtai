@@ -223,7 +223,9 @@ async fn patch_memory(
         };
         // 嵌入文本 = title+\n\n+body：两者任一变化都需要重嵌（覆盖向量行）
         let reembed = merged.body != old.body || merged.title != old.title;
-        let updated = lt.update(&id, &merged, &actor, "edit via PATCH").await?;
+        let updated = lt
+            .update(&id, &merged, &actor, lingtai_core::reasons::EDIT_VIA_PATCH)
+            .await?;
         Ok((to_dto(&updated), reembed))
     }
     .await;
@@ -524,7 +526,7 @@ async fn upsert_by_source(
                         &old.id,
                         &merged,
                         "watch",
-                        &format!("watch upsert (file mtime {})", req.mtime),
+                        &lingtai_core::reasons::watch_upsert(req.mtime),
                     )
                     .await?;
                 Ok(UpsertAction::Updated(updated))

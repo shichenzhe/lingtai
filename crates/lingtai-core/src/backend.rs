@@ -183,8 +183,8 @@ pub trait StoreBackend: Send + Sync {
 
     /// 存储后端标识（M4-B3 / R-M4-2）：serve 的 `/api/*` 只读响应头
     /// `x-lingtai-storage` 取此值（`"sqlite"` | `"postgres"`），doctor
-    /// 后端探测显示同源。同步默认方法；非缺省后端覆盖。
-    fn backend_name(&self) -> &'static str {
-        "sqlite"
-    }
+    /// 后端探测显示同源。**无默认实现**（M4-C，B 批递延）：新增后端漏报
+    /// 在编译期即失败，不再有"忘覆盖而静默报 sqlite"的窗口（与
+    /// [`StoreBackend::snapshot_suffix`] 的默认方法先例有意相左）。
+    fn backend_name(&self) -> &'static str;
 }

@@ -170,14 +170,12 @@ fn excerpt(body: &str) -> String {
 
 // ---- M2-7：审核队列 ----
 
-/// 版本链 reason 是否为内容编辑类快照（不携带状态语义）。前缀集合按
-/// 全仓 `Lingtai::update` 调用点的实际 reason 文案实读确定：UI/REST 编辑
-/// （"edit via UI"/"edit via PATCH"）与 watch 文件同步 upsert
-/// （"watch upsert (file mtime …)"）。状态翻转（"ui: …"/"audit: …"）
-/// 与 rollback 快照（"rollback to version N"，其快照本身含状态语义）不在此列。
-fn is_edit_reason(reason: &str) -> bool {
-    reason.starts_with("edit") || reason.starts_with("watch upsert")
-}
+/// 版本链 reason 是否为内容编辑类快照（不携带状态语义）：判定与前缀集
+/// 收口在 core（`lingtai_core::reasons`，M4-C2）——UI 编辑（`EDIT_VIA_UI`）、
+/// REST PATCH（`EDIT_VIA_PATCH`）与 watch 文件同步 upsert
+/// （`watch_upsert(…)`）在彼处登记；状态翻转（`ui: …`/`audit: …`）与
+/// rollback 快照（含状态语义）不属编辑类。
+use lingtai_core::reasons::is_edit_reason;
 
 /// 版本链（升序）中最近一条非编辑 reason（T7-M1）：矛盾原因只由状态翻转
 /// 产生，但 conflict 期间的编辑/文件同步会追加快照把翻转 reason 盖到链尾——
@@ -528,7 +526,10 @@ async fn ui_edit(
                 .collect(),
             sources: old.sources.clone(),
         };
-        match lt.update(&job_id, &next, &actor, "edit via UI").await {
+        match lt
+            .update(&job_id, &next, &actor, lingtai_core::reasons::EDIT_VIA_UI)
+            .await
+        {
             Ok(_) => Ok(PostOutcome::Done),
             Err(e) => Ok(PostOutcome::Bad(illegal_transition_msg_or(&e))),
         }

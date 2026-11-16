@@ -129,7 +129,9 @@ async fn list_active(
 /// 服务端）：① 同页重复——服务端原样吐回同一页时，本页首条 id 与上页
 /// 相同即 warn 停止（不 extend 重复项）；② 轮数封顶——每页互异且恒满页
 /// （如随机序服务端）时判重不触发，拉满 [`MAX_PULL_PAGES`] 轮即 warn
-/// 停止。两态的剩余条目留待下一轮 pull 补齐。
+/// 停止。两态均 warn 留痕后**停止翻页**（不重试、不补拉——服务端分页
+/// 行为异常须人工排查，M4-C 措辞修正：旧说法"下轮补齐"不成立，稳定
+/// 排序下封顶截断的尾部条目每轮都拉不到）。
 async fn list_all_active(
     client: &reqwest::Client,
     base: &reqwest::Url,
