@@ -4,8 +4,10 @@
 //! 纯状态翻转，批准后的联动归档收敛在此幂等对账，不走端点魔法）：
 //!
 //! 1. **对账**：扫 active 且 sources 含 `lt:e:` 指针的 semantic，逐指针取
-//!    原件——仍 active 则 `set_status(Archived, "dream", "upgraded to
-//!    <semantic_id>")`（门面调用，索引同步 R-M2-4；旧行快照进版本链，可
+//!    原件——仍 active 且 `type==episodic`（M6-A4 守卫：`lt:e:` 误指或
+//!    类型被改的非 episodic 目标 warn 跳过不归档）则
+//!    `set_status(Archived, "dream", "upgraded to <semantic_id>")`
+//!    （门面调用，索引同步 R-M2-4；旧行快照进版本链，可
 //!    回滚）。pending 的 semantic（未批准）与已 archived/conflict 的原件
 //!    不动——对账幂等，重入零副作用。
 //! 2. **窗口**：[`StoreBackend::recent_active_episodic`]（无水位，每轮取
@@ -62,6 +64,29 @@ const UPGRADE_MAX_TOKENS: u32 = 1024;
 const PROPOSAL_CONFIDENCE: f64 = 0.6;
 /// 对账归档 reason 前缀：`upgraded to <semantic_id>`（人工排查可 grep）。
 const ARCHIVE_REASON_PREFIX: &str = "upgraded to ";
+/// dream_state 升级级 false 簇的记忆键前缀（M6-A3）：`ug:<簇成员 id 排序
+/// 哈希>` → 值 = 剩余抑制轮数。LLM 判 false 的簇在成员集不变的后续
+/// [`UPGRADE_FALSE_SUPPRESS_ROUNDS`] 轮内不重送（每轮递减，衰减到期重判
+/// 一次并重新记账）；簇成员集变化（新增/归档）自然形成新键照常送裁。
+const UPGRADE_FALSE_PREFIX: &str = "ug:";
+/// false 簇的抑制轮数（N=10：模型/语料可能演进，衰减后允许重判一次）。
+const UPGRADE_FALSE_SUPPRESS_ROUNDS: u64 = 10;
+
+/// 升级级 false 簇的 dream_state 记忆键：成员 id 排序后以 `\n` 定界做
+/// FNV-1a 64 哈希——跨进程/跨编译版本稳定（不依赖 std 哈希算法的不确定
+/// 性），定界符防 id 拼接歧义。
+pub fn upgrade_false_key(member_ids: &[&str]) -> String {
+    let mut ids = member_ids.to_vec();
+    ids.sort_unstable();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for id in ids {
+        for b in id.bytes().chain(std::iter::once(b'\n')) {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    format!("{UPGRADE_FALSE_PREFIX}{h:016x}")
+}
 
 /// 升级级一轮报告。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -140,6 +165,21 @@ pub async fn upgrade_pass(
                 "dream upgrade: cluster within a single scene; not eligible");
             continue;
         }
+        // M6-A3 false 簇衰减记忆化：成员集不变的簇在剩余抑制轮数内整簇
+        // 剔除（不重送、不进计数、不落事件，每轮计数递减）；成员集变化
+        // （新增/归档）自然形成新键照常送裁
+        let ug_key = upgrade_false_key(&cluster.iter().map(|m| m.id.as_str()).collect::<Vec<_>>());
+        if let Some(v) = lt.store.get_dream_state(&ug_key).await? {
+            let remaining = v.trim().parse::<u64>().unwrap_or(0);
+            if remaining > 0 {
+                lt.store
+                    .set_dream_state(&ug_key, &(remaining - 1).to_string())
+                    .await?;
+                tracing::debug!(key = %ug_key, remaining,
+                    "dream upgrade: cluster memoized as upgrade=false; suppress this round");
+                continue;
+            }
+        }
         report.clusters_scanned += 1;
 
         // 5. LLM 裁决（成员 title/body 足够判定等价；记忆正文有长度下限
@@ -187,7 +227,12 @@ pub async fn upgrade_pass(
                 report.proposals_created += 1;
             }
             // upgrade=false：LLM 判定不升格，本簇到此为止（已计入 scanned）
-            Ok(None) => {}
+            // + 衰减记忆化（M6-A3）：成员集不变则 N 轮内不重送
+            Ok(None) => {
+                lt.store
+                    .set_dream_state(&ug_key, &UPGRADE_FALSE_SUPPRESS_ROUNDS.to_string())
+                    .await?;
+            }
             Err(e) => {
                 tracing::warn!(error = %e,
                     "dream upgrade: LLM verdict not parseable or proposal invalid; skip cluster");
@@ -218,20 +263,21 @@ pub async fn upgrade_pass(
 }
 
 /// 批准对账（R-M5-1，幂等）：扫 active 且 sources 含 `lt:e:` 指针的
-/// semantic，指针原件仍 active 则归档（reason `upgraded to <semantic_id>`，
-/// 旧行自动快照进 memory_versions，可回滚）。pending semantic（未批准）
-/// 不触发归档——升级永不自动生效，批准是唯一入口；原件已
-/// archived/conflict/pending 或指针悬空 → 不动。全量拉一遍建 id→status
-/// 视图（个人规模；免去逐指针 get_memory 的 N 次往返与其
-/// last_accessed_at 刷新副作用）。
+/// semantic，指针原件仍 active 且 `type==episodic`（M6-A4：`lt:e:` 误指/
+/// 类型被改的非 episodic 目标 warn 跳过——对账归档只针对 episodic 原件）
+/// 则归档（reason `upgraded to <semantic_id>`，旧行自动快照进
+/// memory_versions，可回滚）。pending semantic（未批准）不触发归档——
+/// 升级永不自动生效，批准是唯一入口；原件已 archived/conflict/pending
+/// 或指针悬空 → 不动。全量拉一遍建 id→(status, type) 视图（个人规模；
+/// 免去逐指针 get_memory 的 N 次往返与其 last_accessed_at 刷新副作用）。
 async fn reconcile_archived(lt: &Lingtai) -> anyhow::Result<usize> {
     let all = lt
         .store
         .list_memories(None, None, None, u32::MAX, 0)
         .await?;
-    let mut status_by_id: HashMap<String, MemoryStatus> = all
+    let mut status_by_id: HashMap<String, (MemoryStatus, MemoryType)> = all
         .iter()
-        .map(|m| (m.id.clone(), m.status.clone()))
+        .map(|m| (m.id.clone(), (m.status.clone(), m.type_.clone())))
         .collect();
     let mut archived = 0usize;
     for sem in &all {
@@ -242,14 +288,27 @@ async fn reconcile_archived(lt: &Lingtai) -> anyhow::Result<usize> {
             let Some(id) = src.strip_prefix("lt:e:").filter(|s| !s.is_empty()) else {
                 continue;
             };
-            if status_by_id.get(id) != Some(&MemoryStatus::Active) {
-                // 原件非 active（已归档/conflict/pending）或悬空指针：幂等不动
+            let Some((status, type_)) = status_by_id.get(id) else {
+                continue; // 指针悬空：幂等不动
+            };
+            if status != &MemoryStatus::Active {
+                // 原件非 active（已归档/conflict/pending）：幂等不动
+                continue;
+            }
+            if type_ != &MemoryType::Episodic {
+                // M6-A4 type 守卫：lt:e: 误指 semantic 等非 episodic 目标
+                // （或原件类型被改）→ warn 跳过不归档（归档语义只属
+                // episodic 原件；归档一条 semantic 会丢失可独立复用规则）
+                tracing::warn!(memory_id = %id, semantic_id = %sem.id,
+                    type = %type_.as_str(),
+                    "dream upgrade reconcile: lt:e: pointer target is not episodic; \
+                     skip archiving");
                 continue;
             }
             let reason = format!("{ARCHIVE_REASON_PREFIX}{}", sem.id);
             lt.set_status(id, MemoryStatus::Archived, "dream", &reason)
                 .await?;
-            status_by_id.insert(id.to_string(), MemoryStatus::Archived);
+            status_by_id.insert(id.to_string(), (MemoryStatus::Archived, type_.clone()));
             tracing::debug!(memory_id = %id, semantic_id = %sem.id,
                 "dream upgrade reconcile: episodic original archived");
             archived += 1;
@@ -577,5 +636,17 @@ mod tests {
         assert_eq!(uf.find(2), 1);
         assert_eq!(uf.find(1), 1);
         assert_eq!(uf.find(0), 0);
+    }
+
+    #[test]
+    fn upgrade_false_key_is_member_set_hash() {
+        // 成员集决定键：与传入序无关（内部排序）、增删成员即换键
+        let k1 = upgrade_false_key(&["01b", "01a"]);
+        assert_eq!(upgrade_false_key(&["01a", "01b"]), k1);
+        assert!(k1.starts_with("ug:"));
+        assert_ne!(upgrade_false_key(&["01a", "01b", "01c"]), k1);
+        assert_ne!(upgrade_false_key(&["01a"]), k1);
+        // 同一成员集跨调用稳定（FNV-1a 定参，不随进程/编译版本漂移）
+        assert_eq!(upgrade_false_key(&["01a", "01b"]), k1);
     }
 }

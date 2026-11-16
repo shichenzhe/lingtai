@@ -649,3 +649,188 @@ async fn bm25_fallback_skips_member_with_unparseable_query_text() {
     assert_eq!(rep2.clusters_scanned, 0);
     assert_eq!(rep2.skipped_dup, 2);
 }
+
+/// M6-A3（upgrade=false 簇衰减重送）：LLM 判 false 的簇落 dream_state
+/// `ug:<簇成员 id 排序哈希>` 键（值=剩余抑制轮数，N=10）；成员集不变的
+/// 后续轮次整簇剔除不重送（每轮计数递减），衰减到期重判一次并重新记账；
+/// 簇成员集变化（新增）自然形成新键照常送裁。
+#[tokio::test]
+async fn upgrade_false_cluster_suppressed_until_decay_or_membership_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let (m1, m2) = seed_cross_scene_pair(&lt).await;
+
+    // 第一轮：判 false → ug: 键落库（剩余抑制轮数 10）
+    let (_s, chat) = chat_returning(r#"{"upgrade":false}"#).await;
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(rep.clusters_scanned, 1);
+    assert_eq!(rep.proposals_created, 0);
+    let ug_key = lingtai_dream::upgrade::upgrade_false_key(&[&m1.id, &m2.id]);
+    assert_eq!(
+        lt.store.get_dream_state(&ug_key).await.unwrap().as_deref(),
+        Some("10"),
+        "false 簇落 ug: 键，值 = 剩余抑制轮数"
+    );
+
+    // 第二轮：成员集不变 → 整簇剔除（不重送、不进计数、不落事件），计数递减
+    let rep2 = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(rep2, UpgradeReport::default(), "记忆化的 false 簇不得重送");
+    assert_eq!(
+        lt.store.get_dream_state(&ug_key).await.unwrap().as_deref(),
+        Some("9"),
+        "抑制一轮计数递减"
+    );
+
+    // 快进衰减：手工置 1 → 再抑制一轮归 0；归零后下一轮重判（衰减到期）
+    lt.store.set_dream_state(&ug_key, "1").await.unwrap();
+    let rep3 = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(rep3, UpgradeReport::default());
+    assert_eq!(
+        lt.store.get_dream_state(&ug_key).await.unwrap().as_deref(),
+        Some("0")
+    );
+    let rep4 = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(rep4.clusters_scanned, 1, "衰减到期 → 重判一次");
+    assert_eq!(
+        lt.store.get_dream_state(&ug_key).await.unwrap().as_deref(),
+        Some("10"),
+        "重判仍 false → 重新记账 10 轮"
+    );
+
+    // 簇成员集变化（新增跨场景近邻）→ 新键 → 照常送裁
+    let t3 = upsert_transcript(&lt, "s-3", "会话三内容").await;
+    let m3 = active_episodic(
+        &lt,
+        "连接池治理丙",
+        "数据库连接也常耗尽，上 pgbouncer 中间件后好转。",
+        &t3,
+    )
+    .await;
+    lt.store
+        .upsert_vector(&m3.id, 2, &[0.97, 0.14])
+        .await
+        .unwrap();
+    let rep5 = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(rep5.clusters_scanned, 1, "成员集变化 → 新键照常送裁");
+    let new_key = lingtai_dream::upgrade::upgrade_false_key(&[&m1.id, &m2.id, &m3.id]);
+    assert_ne!(new_key, ug_key, "三成员簇是不同的键");
+    assert_eq!(
+        lt.store.get_dream_state(&new_key).await.unwrap().as_deref(),
+        Some("10")
+    );
+}
+
+/// M6-A4（对账 type 守卫）：批准对账归档原件前校验指针目标 `type==episodic`；
+/// `lt:e:` 误指 semantic（或类型被改）→ warn 跳过不归档，episodic 原件
+/// 照常归档。
+#[tokio::test]
+async fn reconciliation_skips_non_episodic_pointer_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+
+    // 指针目标一真一假：active episodic（合法原件）与 active semantic
+    // （lt:e: 误指/类型被改的非法目标）
+    let episodic = lt
+        .add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some("合法原件".into()),
+            body: "被批准 semantic 正确引用的 episodic 原件正文。".into(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    let mispointed = lt
+        .add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: Some("误指目标".into()),
+            body: "本是一条 semantic，却被 lt:e: 指针误指为原件。".into(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    let sem = lt
+        .add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: Some("已批准规则".into()),
+            body: "已被人工批准生效的语义规则正文。".into(),
+            confidence: 0.6,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![
+                format!("lt:e:{}", episodic.id),
+                format!("lt:e:{}", mispointed.id),
+            ],
+        })
+        .await
+        .unwrap();
+
+    // warn 捕获：线程局部默认 subscriber（#[tokio::test] 单线程 runtime）
+    let buf = SharedBuf(Default::default());
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(sub);
+
+    let (_s, chat) = chat_returning(UPGRADE_TRUE).await;
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    drop(_guard);
+
+    // 只有 episodic 原件归档；semantic 目标 warn 跳过不动
+    assert_eq!(
+        rep,
+        UpgradeReport {
+            clusters_scanned: 0,
+            proposals_created: 0,
+            reconciled_archived: 1,
+            skipped_dup: 0,
+            skipped_llm_error: 0,
+            skipped_parse_fail: 0,
+        },
+        "非 episodic 指针目标不进 reconciled_archived"
+    );
+    assert_eq!(
+        lt.store
+            .get_memory(&episodic.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Archived,
+        "episodic 原件照常归档"
+    );
+    assert_eq!(
+        versions_of(dir.path(), &episodic.id)[0].2,
+        format!("upgraded to {}", sem.id)
+    );
+    assert_eq!(
+        lt.store
+            .get_memory(&mispointed.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Active,
+        "非 episodic 目标不得被归档"
+    );
+    assert!(
+        versions_of(dir.path(), &mispointed.id).is_empty(),
+        "非 episodic 目标不得落快照"
+    );
+
+    // warn 可见：含被跳过目标 id 与"非 episodic"处置说明
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains(&mispointed.id) && log.contains("not episodic"),
+        "应有非 episodic 目标跳过 warn（含 id）：{log}"
+    );
+}

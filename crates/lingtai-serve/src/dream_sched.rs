@@ -6,6 +6,10 @@
 //! 水位、每轮取最近 `upgrade_scan` 条 active episodic 窗口；merge 无
 //! 水位、每轮取最近 `merge_scan` 条 active 记忆窗口）。
 //!
+//! 稳态安静（M6）：merge 的 near_miss 对（`nm:`）与被否决对（`mj:`）、
+//! upgrade 的 false 簇（`ug:`）均记忆化进 dream_state——成员未变的轮次
+//! 整对/整簇剔除，全零报告不落事件、不出 info 日志，零重送 LLM。
+//!
 //! 降级铁则：未配置 `llm.chat`（或配置非法）→ 起一次 warn 后调度器直接
 //! 返回（进程生命周期内配置不变，不进入循环，绝不刷屏）。轮失败
 //! （ChatClient 整轮不可达）→ warn，encode 水位不动，下一 tick 重试同一批；

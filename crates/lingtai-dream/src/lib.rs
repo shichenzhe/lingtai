@@ -11,13 +11,16 @@
 //! 每轮取最近 active episodic 窗口聚类，跨 ≥2 session 的相似簇交 LLM 裁决，
 //! 通过则产出 pending semantic 提议（confidence 0.6，**永不自动生效**）；
 //! 人工批准（置 active）后由下一轮开头的幂等对账归档原件
-//! （`upgraded to <semantic_id>`，裁定 R-M5-1）。归并级（merge pass，M5-T3）
+//! （`upgraded to <semantic_id>`，裁定 R-M5-1；非 episodic 指针目标 warn
+//! 跳过不归档，M6-A4）。LLM 判 false 的簇记忆化（dream_state `ug:` 键）
+//! ——成员集不变则 10 轮内不重送（M6-A3）。归并级（merge pass，M5-T3）
 //! 无水位、每轮取最近 active 记忆窗口按 (type, scope) 分组找 knn(3) 近邻
 //! 对（无向量退化 BM25 交叉近似），等价对的后入者置 conflict
 //! （`merge candidate: ~<早者id>`，裁定 R-M5-2：零新实体，复用 conflict
 //! 流，dream 绝不自动归档，人工经 `/review` 终审）；近邻但不等价只计数
-//! 并在 `dream.merge` 事件记对。调度（周期触发）在 lingtai-serve 的
-//! dream_sched。
+//! 并在 `dream.merge` 事件记对（M6-A1 起记忆化：dream_state `nm:`/`mj:`
+//! 键，成员被编辑才重判，稳态零重送零事件；被否决对解锁语义见 merge 模块
+//! 文档，M6-A2）。调度（周期触发）在 lingtai-serve 的 dream_sched。
 
 pub mod audit;
 pub mod encode;

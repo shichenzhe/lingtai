@@ -16,13 +16,19 @@
 //!    ——BM25 分值随语料漂移，等价与否由 LLM 兜底裁决）。查询语法解析
 //!    失败的成员（正文含 `word:` 前缀/不成对引号等）按孤立点单点跳过
 //!    （warn），不上抛整轮（T2 fix Important-1 同模式）。
-//!    近邻对集随后过**人工否决滤除**（[`filter_rejected`]，fix
-//!    Important-1）：后入者版本链中已存在 `merge candidate: ~<该早者id>`
-//!    快照的对 = 该对曾提议且人工已否决（翻回 active）→ 整对剔除，
-//!    不送 LLM、不计数、不落事件——幂等机制的另一半（否则人工否决
-//!    刷 modified_at 把被否决者浮回窗口顶，同一内容每轮重送重判，
-//!    人工无限复读，终审语义失效）。早者不同（历史 reason 指向别的
-//!    id）= 新对，照常送裁。
+//!    近邻对集随后过两道记忆化滤除（送 LLM 前，被剔除的对不计数不落
+//!    事件——稳态零重送、零事件堆积）：
+//!    - **人工否决滤除**（[`filter_rejected`]，fix Important-1 + M6-A2）：
+//!      后入者版本链中已存在 `merge candidate: ~<该早者id>` 快照的对 =
+//!      该对曾提议且人工已否决（翻回 active）。否决状态记忆进 dream_state
+//!      （`mj:` 键，值 = `<否决代数>:<成员 modified_at 水位>`）；成员未再
+//!      编辑 → 整对剔除；任一成员**后来被编辑**（水位推进且代数未变）→
+//!      解锁重判——被否决不是永久抑制（R-M6-3），但否决翻转自身不构成
+//!      编辑、再次否决推进代数照旧抑制（重提议环不得复活）。
+//!    - **近而未等价滤除**（[`filter_near_missed`]，M6-A1）：上轮 LLM 判
+//!      `equivalent=false` 的对记忆进 dream_state（`nm:` 键，值 = 成员
+//!      modified_at 水位）；任一成员被编辑（水位推进）即过期重判，否则
+//!      整对剔除——事件仅在"新对/过期对"时落。
 //! 3. **LLM 裁决** `{"equivalent": bool, "reason": "..."}` 逐对进行：
 //!    - **equivalent=true**：后入者（created_at 较晚；并列取 id 大者，
 //!      结果确定）`set_status(Conflict, "dream", "merge candidate: ~<早者id>")`
@@ -31,8 +37,8 @@
 //!      同一成员在本轮多个等价对中只置位一次（避免重复版本快照），
 //!      后续对幂等跳过。
 //!    - **equivalent=false**（近邻但不等价）：near_miss——只计数 +
-//!      `dream.merge` 事件 payload 记对（早者/晚者 id + LLM 依据），
-//!      不动状态，供人工翻。
+//!      `dream.merge` 事件 payload 记对（早者/晚者 id + LLM 依据）+
+//!      `nm:` 记忆化，不动状态，供人工翻。
 //!
 //! 失败分类沿编码级（encode.rs）：单对失败（HTTP 4xx/5xx、JSON 解析
 //! 失败）→ 计数跳过；ChatClient 不可达（连接错误）→ 整轮 `Err`
@@ -63,6 +69,52 @@ const MERGE_MAX_TOKENS: u32 = 1024;
 /// 等价对置 conflict 的 reason 前缀（裁定 R-M5-2）：`merge candidate: ~<早者id>`
 /// ——`~` 即"近似于"，早者 id 是建议保留件；前缀即人工可 grep 的幂等落款。
 const MERGE_REASON_PREFIX: &str = "merge candidate: ~";
+
+/// dream_state 近而未等价对的记忆键（M6-A1）：`nm:<早者id>:<晚者id>` →
+/// 值 = 裁决时的成员 modified_at 水位（见 [`pair_watermark`]）。任一成员
+/// 后来被编辑（水位推进）即过期重判——稳态零重送 LLM、零事件堆积。
+pub fn near_miss_key(earlier: &str, later: &str) -> String {
+    format!("nm:{earlier}:{later}")
+}
+
+/// dream_state 被否决对的记忆键（M6-A2）：`mj:<早者id>:<晚者id>` → 值 =
+/// `<否决代数>:<成员 modified_at 水位>`。否决代数 = 后入者版本链中该对的
+/// `merge candidate` 落款条数（每被否决一次 +1）；任一成员后来被编辑
+/// （水位推进）且代数未变 → 解锁重判；代数推进（新一次否决）→ 刷新
+/// 记忆照旧抑制——否决翻转自身刷新的 modified_at 不构成解锁。
+pub fn rejected_key(earlier: &str, later: &str) -> String {
+    format!("mj:{earlier}:{later}")
+}
+
+/// 对成员 modified_at 水位：取较晚者。store 全路径（add/update/set_status/
+/// rollback）统一走 RFC3339 纳秒定长格式（`now_rfc3339` 口径），字符串
+/// 字典序即时间序——任一成员被写（编辑/翻状态都刷 modified_at）水位即
+/// 严格推进，"内容变了才重判"（R-M6-1）。
+fn pair_watermark(earlier: &Memory, later: &Memory) -> String {
+    std::cmp::max(&earlier.modified_at, &later.modified_at).clone()
+}
+
+/// 后入者版本链中该对（指向该早者）的 `merge candidate` 落款条数——
+/// 即该对累计被 dream 提议且被人工否决的次数。
+fn marker_count(chain: &[lingtai_core::backend::VersionRow], earlier_id: &str) -> u64 {
+    chain
+        .iter()
+        .filter(|(_, _, reason, _)| {
+            reason
+                .as_deref()
+                .and_then(|r| r.strip_prefix(MERGE_REASON_PREFIX))
+                == Some(earlier_id)
+        })
+        .count() as u64
+}
+
+/// 解析 `mj:` 记忆值 `<否决代数>:<水位>`（代数在前、首个 `:` 分隔——
+/// RFC3339 里的 `:` 不影响）。畸形值（手工改动/历史格式）按 None 处，
+/// 调用方退化为"首次检测"（刷新记忆并抑制，保守不重提）。
+fn parse_rejected_memo(v: &str) -> Option<(u64, String)> {
+    let (n, wm) = v.split_once(':')?;
+    Some((n.trim().parse().ok()?, wm.to_string()))
+}
 
 /// 归并级一轮报告。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -115,9 +167,11 @@ pub async fn merge_pass(
         .await?;
 
     // 2. 同 scope 同 type 分组 → knn(3)/BM25 近邻对（去重、序确定）→
-    //    人工否决过的同对剔除（fix Important-1：不送 LLM、不计数）
+    //    人工否决过的同对剔除（fix Important-1 + M6-A2 解锁语义）→
+    //    近而未等价对剔除（M6-A1 记忆化）——两道滤除均"不送 LLM、不计数"
     let pairs = neighbor_pairs(&lt, &window).await?;
     let pairs = filter_rejected(&lt, pairs).await?;
+    let pairs = filter_near_missed(&lt, pairs).await?;
 
     // 3. 逐对 LLM 裁决
     let mut near_miss_pairs: Vec<serde_json::Value> = Vec::new();
@@ -172,13 +226,20 @@ pub async fn merge_pass(
                 report.conflicts_flagged += 1;
             }
             Ok(v) => {
-                // 近邻但不等价：不动状态，事件 payload 记对供人工翻
+                // 近邻但不等价：不动状态，事件 payload 记对供人工翻；记忆化
+                // 水位（M6-A1）——成员未再编辑的后续轮次整对剔除不重送
                 report.near_misses += 1;
                 near_miss_pairs.push(serde_json::json!({
                     "a": earlier.id,
                     "b": later.id,
                     "reason": v.reason,
                 }));
+                lt.store
+                    .set_dream_state(
+                        &near_miss_key(&earlier.id, &later.id),
+                        &pair_watermark(earlier, later),
+                    )
+                    .await?;
             }
             Err(e) => {
                 tracing::warn!(error = %e,
@@ -313,49 +374,101 @@ async fn neighbor_pairs(lt: &Lingtai, window: &[Memory]) -> anyhow::Result<Vec<(
     Ok(pairs)
 }
 
-/// 人工否决过的同对不重提（fix Important-1）：等价对置位后人工经
-/// `/review` 把后入者翻回 active（"误判"裁决）时，`set_status` 刷新
-/// modified_at → 被否决者浮回 `modified_at DESC` 窗口顶，而其文本/
+/// 人工否决过的同对不重提（fix Important-1；M6-A2 补解锁语义）：等价对
+/// 置位后人工经 `/review` 把后入者翻回 active（"误判"裁决）时，`set_status`
+/// 刷新 modified_at → 被否决者浮回 `modified_at DESC` 窗口顶，而其文本/
 /// 向量未变 → 同一近邻对每轮重现、同一内容反复送 LLM 重判等价、反复
 /// 置 conflict——人工无限复读，终审语义失效。
 ///
 /// 链式读法落 brief 幂等条目：后入者版本链（[`Lingtai::versions_of`]，
 /// 与 UI 回滚同源）中已存在 reason == `merge candidate: ~<早者id>` 的
 /// 快照 = **该对**曾提议且此后被人工翻回（仍在 active 窗口 = 否决而非
-/// 采纳）→ 整对从候选集剔除：不送 LLM、不进任何 [`MergeReport`] 计数
-/// （五字段冻结）、不落事件，warn 一行含对双方 id。早者不同（历史
-/// reason 指向别的 id）= 新对，照常送裁。每后入者一条版本链一次取全，
-/// 对内查集合。
+/// 采纳）→ 抑制重提：不送 LLM、不进任何 [`MergeReport`] 计数（五字段
+/// 冻结）、不落事件，warn 一行含对双方 id。早者不同（历史 reason 指向
+/// 别的 id）= 新对，照常送裁。每后入者一条版本链一次取全，对内查集合。
+///
+/// **解锁语义（M6-A2，R-M6-3）**：否决状态记忆进 dream_state `mj:` 键
+/// （值 = `<否决代数>:<成员 modified_at 水位>`，代数 = 版本链中该对的
+/// 落款条数）。任一成员**后来被编辑**（水位推过记忆）且代数未变 →
+/// 解锁重判——修复"later 编辑不解锁"的字面语义（被否决不是永久抑制）；
+/// 代数推进（解锁重判后又被置位又被否决）→ 刷新记忆照旧抑制——否决
+/// 翻转自身刷新的 modified_at 不构成解锁，重提议环不得复活。
 async fn filter_rejected(
     lt: &Lingtai,
     pairs: Vec<(Memory, Memory)>,
 ) -> anyhow::Result<Vec<(Memory, Memory)>> {
-    // 后入者 id → 该后入者已被提议过的早者 id 集（历史 reason 前缀剥出）
-    let mut rejected_by: HashMap<String, HashSet<String>> = HashMap::new();
+    // 后入者 id → 版本链（落款检测 + 代数计数，一次取全）
+    let mut chains: HashMap<String, Vec<lingtai_core::backend::VersionRow>> = HashMap::new();
     for (_, later) in &pairs {
-        if rejected_by.contains_key(&later.id) {
-            continue;
+        if !chains.contains_key(&later.id) {
+            chains.insert(later.id.clone(), lt.versions_of(&later.id).await?);
         }
-        let mut earlier_ids = HashSet::new();
-        for (_, _, reason, _) in lt.versions_of(&later.id).await? {
-            if let Some(id) = reason
-                .as_deref()
-                .and_then(|r| r.strip_prefix(MERGE_REASON_PREFIX))
-            {
-                earlier_ids.insert(id.to_string());
-            }
-        }
-        rejected_by.insert(later.id.clone(), earlier_ids);
     }
     let mut out = Vec::with_capacity(pairs.len());
     for (earlier, later) in pairs {
-        if rejected_by
-            .get(&later.id)
-            .is_some_and(|ids| ids.contains(&earlier.id))
+        let Some(chain) = chains.get(&later.id) else {
+            out.push((earlier, later));
+            continue;
+        };
+        // 该对（指向该早者）的否决代数：≥1 即曾提议且被否决
+        let markers = marker_count(chain, &earlier.id);
+        if markers == 0 {
+            out.push((earlier, later));
+            continue;
+        }
+        // 记忆化：<代数, 水位>。新鲜（代数未变且水位未推进）→ 直接抑制
+        // 不写库；否则刷新记忆，代数未变而水位推进 = 成员被编辑 → 解锁
+        let key = rejected_key(&earlier.id, &later.id);
+        let watermark = pair_watermark(&earlier, &later);
+        let stored = lt
+            .store
+            .get_dream_state(&key)
+            .await?
+            .and_then(|v| parse_rejected_memo(&v));
+        if stored
+            .as_ref()
+            .is_some_and(|(c, w)| *c == markers && w >= &watermark)
         {
             tracing::warn!(earlier = %earlier.id, later = %later.id,
                 "dream merge: pair already proposed and human-rejected; skip re-proposal");
             continue;
+        }
+        lt.store
+            .set_dream_state(&key, &format!("{markers}:{watermark}"))
+            .await?;
+        if stored.is_some_and(|(c, _)| c == markers) {
+            // 代数未变而水位推过记忆：成员被编辑（编辑刷 modified_at）→
+            // 解锁重判；否决翻转自身已随代数检测排除在外
+            tracing::debug!(earlier = %earlier.id, later = %later.id,
+                "dream merge: rejected pair unlocked by member edit; re-judge");
+            out.push((earlier, later));
+        } else {
+            // 首次检测或新一次否决（代数推进）：记忆刷新，照旧抑制
+            tracing::warn!(earlier = %earlier.id, later = %later.id,
+                "dream merge: pair already proposed and human-rejected; skip re-proposal");
+        }
+    }
+    Ok(out)
+}
+
+/// 近而未等价对的记忆化滤除（M6-A1）：上轮 LLM 判 `equivalent=false` 的对
+/// 已落 dream_state `nm:` 键（值 = 裁决时的成员 modified_at 水位）；成员
+/// 未再编辑（水位未推进）→ 整对剔除——不送 LLM、不进计数、不落事件，
+/// 稳态零重送零堆积。任一成员被编辑（水位推过记忆）即过期，照常送裁
+/// 重判。失败对（llm_error/parse_fail）不落记忆，下轮自然重试。
+async fn filter_near_missed(
+    lt: &Lingtai,
+    pairs: Vec<(Memory, Memory)>,
+) -> anyhow::Result<Vec<(Memory, Memory)>> {
+    let mut out = Vec::with_capacity(pairs.len());
+    for (earlier, later) in pairs {
+        let key = near_miss_key(&earlier.id, &later.id);
+        if let Some(recorded) = lt.store.get_dream_state(&key).await? {
+            if recorded >= pair_watermark(&earlier, &later) {
+                tracing::debug!(earlier = %earlier.id, later = %later.id,
+                    "dream merge: near-miss pair memoized (members unmodified); skip");
+                continue;
+            }
         }
         out.push((earlier, later));
     }
@@ -488,5 +601,57 @@ mod tests {
         // 去重键恒为无序 (min_id, max_id)
         let (_, key) = ordered_pair(&b, &a);
         assert_eq!(key, ("01a".into(), "01b".into()));
+    }
+
+    #[test]
+    fn dream_state_keys_and_watermark_formats() {
+        // nm:/mj: 键 = 前缀 + 早者 + 晚者（与事件 payload 的 a/b 同序口径）
+        assert_eq!(near_miss_key("01a", "01b"), "nm:01a:01b");
+        assert_eq!(rejected_key("01a", "01b"), "mj:01a:01b");
+        // 水位 = 成员 modified_at 较晚者（RFC3339 定长字典序即时间序）
+        let a = mem("01a", "2026-11-15T00:00:00.000000000Z");
+        let mut b = mem("01b", "2026-11-14T00:00:00.000000000Z");
+        b.modified_at = "2026-11-17T00:00:00.000000000Z".into();
+        assert_eq!(pair_watermark(&a, &b), "2026-11-17T00:00:00.000000000Z");
+        assert_eq!(pair_watermark(&b, &a), "2026-11-17T00:00:00.000000000Z");
+    }
+
+    #[test]
+    fn rejected_memo_parse_and_marker_count() {
+        // 代数在前、首个 `:` 分隔（RFC3339 里的 `:` 不影响解析）
+        assert_eq!(
+            parse_rejected_memo("2:2026-11-16T23:38:54.225599000Z"),
+            Some((2, "2026-11-16T23:38:54.225599000Z".to_string()))
+        );
+        assert_eq!(parse_rejected_memo("1:none"), Some((1, "none".to_string())));
+        // 畸形值（无分隔/代数非数字）→ None（调用方按首次检测保守抑制）
+        assert_eq!(parse_rejected_memo("2026-11-16T23:38:54Z"), None);
+        assert_eq!(parse_rejected_memo("x:wm"), None);
+
+        // 代数 = 链中指向该早者的落款条数（VersionRow = version_no/actor/reason/at）
+        let chain: Vec<lingtai_core::backend::VersionRow> = vec![
+            (
+                1,
+                "dream".into(),
+                Some("merge candidate: ~01a".into()),
+                "t1".into(),
+            ),
+            (2, "human".into(), Some("误判".into()), "t2".into()),
+            (
+                3,
+                "dream".into(),
+                Some("merge candidate: ~01a".into()),
+                "t3".into(),
+            ),
+            (
+                4,
+                "dream".into(),
+                Some("merge candidate: ~01z".into()),
+                "t4".into(),
+            ),
+        ];
+        assert_eq!(marker_count(&chain, "01a"), 2, "同对两次落款 = 两代否决");
+        assert_eq!(marker_count(&chain, "01z"), 1, "指向别的早者不计入本对");
+        assert_eq!(marker_count(&chain, "01b"), 0, "无落款 = 未曾提议");
     }
 }

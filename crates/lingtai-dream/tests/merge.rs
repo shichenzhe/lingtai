@@ -535,6 +535,229 @@ async fn bm25_fallback_pairs_without_vectors() {
     );
 }
 
+/// M6-A1（near_miss 记忆化）：近邻但判不等价的对落 dream_state `nm:<早者>:<晚者>`
+/// 键（值=成员 modified_at 水位）；对未变的后续轮次整对剔除——不重送 LLM
+/// （pairs_scanned=0）、不落新事件（零堆积）；任一成员被编辑（modified_at
+/// 推进）→ 过期重判并刷新水位。
+#[tokio::test]
+async fn near_miss_pair_is_memoized_until_member_edited() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let (m1, m2) = seed_near_pair(&lt).await;
+
+    // 第一轮：判不等价 → near_miss 计数 + 事件落库 + nm: 键落库
+    let (_s, chat) = chat_returning(r#"{"equivalent":false,"reason":"细节互补"}"#).await;
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(rep.near_misses, 1);
+    assert_eq!(dream_merge_event_count(dir.path()), 1);
+    let nm_key = lingtai_dream::merge::near_miss_key(&m1.id, &m2.id);
+    let m2_now = lt.store.get_memory(&m2.id).await.unwrap().unwrap();
+    assert_eq!(
+        lt.store.get_dream_state(&nm_key).await.unwrap().as_deref(),
+        Some(m2_now.modified_at.as_str()),
+        "nm: 值 = 裁决时成员 modified_at 水位（两成员未动 → 取较晚者）"
+    );
+
+    // 第二轮（稳态）：成员未变 → 整对剔除，不重送、零事件堆积
+    let rep2 = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(rep2, MergeReport::default(), "记忆化的近邻对不得重送重判");
+    assert_eq!(dream_merge_event_count(dir.path()), 1, "稳态零事件堆积");
+    for m in [&m1, &m2] {
+        assert_eq!(
+            lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+            MemoryStatus::Active,
+            "稳态轮不得动状态"
+        );
+    }
+
+    // 编辑早者（update 刷 modified_at）→ 水位推进 → 过期重判
+    std::thread::sleep(Duration::from_millis(2));
+    let edited = lt
+        .update(
+            &m1.id,
+            &NewMemory {
+                type_: MemoryType::Episodic,
+                scope: "personal:hjx".into(),
+                title: Some("连接池治理甲（改）".into()),
+                body: m1.body.clone(),
+                confidence: 0.8,
+                status: MemoryStatus::Active,
+                tags: vec![],
+                sources: vec!["lt:file:notes/x.md".into()],
+            },
+            "human",
+            "补充细节后重新评估",
+        )
+        .await
+        .unwrap();
+    let rep3 = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(
+        rep3,
+        MergeReport {
+            pairs_scanned: 1,
+            conflicts_flagged: 0,
+            near_misses: 1,
+            skipped_llm_error: 0,
+            skipped_parse_fail: 0,
+        },
+        "成员被编辑 → 过期重判（新对/过期对才落事件）"
+    );
+    assert_eq!(dream_merge_event_count(dir.path()), 2);
+    // 水位刷新为编辑后的新 modified_at（早者较晚 → 水位 = 早者新值）
+    assert_eq!(
+        lt.store.get_dream_state(&nm_key).await.unwrap().as_deref(),
+        Some(edited.modified_at.as_str()),
+        "重判后 nm: 水位刷新"
+    );
+}
+
+/// M6-A2（被否决对解锁语义）：人工否决的对落 dream_state `mj:<早者>:<晚者>`
+/// 键（值=否决时刻）抑制重提；任一成员**后来被编辑**（modified_at 推过
+/// 否决时刻）→ 解锁重判——修复"later 编辑不解锁"的字面语义；而否决自身
+/// （conflict→active 翻转，同样刷 modified_at）不得解锁，重提议环不得复活。
+#[tokio::test]
+async fn rejected_pair_unlocks_on_member_edit_but_not_on_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let (m1, m2) = seed_near_pair(&lt).await;
+
+    // 第一轮：等价 → 后入者置 conflict
+    let (_s, chat) = chat_returning(EQUIVALENT_TRUE).await;
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(rep.conflicts_flagged, 1);
+
+    // 人工否决：翻回 active（modified_at 刷为否决时刻）
+    lt.set_status(&m2.id, MemoryStatus::Active, "human", "误判：两条各有价值")
+        .await
+        .unwrap();
+    let m2_rejected = lt.store.get_memory(&m2.id).await.unwrap().unwrap();
+
+    // 第二轮：否决记忆化（mj: 键）→ 整对剔除（不重送、不进计数、不落事件）
+    let rep2 = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(rep2, MergeReport::default(), "否决对不得重提");
+    let mj_key = lingtai_dream::merge::rejected_key(&m1.id, &m2.id);
+    assert_eq!(
+        lt.store.get_dream_state(&mj_key).await.unwrap().as_deref(),
+        Some(format!("1:{}", m2_rejected.modified_at).as_str()),
+        "mj: 值 = <否决代数>:<成员 modified_at 水位>（首次否决 → 1:否决时刻）"
+    );
+    assert_eq!(
+        lt.store.get_memory(&m2.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active,
+        "否决后保持 active"
+    );
+    assert_eq!(versions_of(dir.path(), &m2.id).len(), 2, "不得追加版本快照");
+
+    // 编辑早者（update 刷 modified_at 推过否决时刻）→ 解锁重判 → 再次置位
+    std::thread::sleep(Duration::from_millis(2));
+    lt.update(
+        &m1.id,
+        &NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some("连接池治理甲（改）".into()),
+            body: m1.body.clone(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec!["lt:file:notes/x.md".into()],
+        },
+        "human",
+        "编辑后内容可能变化，重判",
+    )
+    .await
+    .unwrap();
+    let rep3 = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(
+        rep3,
+        MergeReport {
+            pairs_scanned: 1,
+            conflicts_flagged: 1,
+            near_misses: 0,
+            skipped_llm_error: 0,
+            skipped_parse_fail: 0,
+        },
+        "成员被编辑 → 解锁重判（永久抑制语义修复）"
+    );
+    assert_eq!(
+        lt.store.get_memory(&m2.id).await.unwrap().unwrap().status,
+        MemoryStatus::Conflict,
+        "解锁重判后等价 → 再次置位"
+    );
+
+    // 再次人工否决 → 再跑：否决自身不构成"编辑"，不得解锁（重提议环不复活）
+    lt.set_status(&m2.id, MemoryStatus::Active, "human", "再次误判")
+        .await
+        .unwrap();
+    let rep4 = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(rep4, MergeReport::default(), "新一次否决照旧抑制");
+    assert_eq!(
+        lt.store.get_memory(&m2.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
+    // 版本链 = 置位 + 否决 + 置位 + 否决（4 条），两轮抑制轮不追加
+    assert_eq!(versions_of(dir.path(), &m2.id).len(), 4);
+}
+
+/// 对照：被否决对解锁重判后若 LLM 判不等价 → 落入 near_miss 记忆化
+/// （nm:/mj: 两套并存互不覆盖），后续轮次照旧安静。
+#[tokio::test]
+async fn unlocked_rejected_pair_memoizes_as_near_miss_when_false() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let (m1, m2) = seed_near_pair(&lt).await;
+
+    // 置位 → 否决 → 编辑解锁 → 判不等价
+    let (_s1, chat_true) = chat_returning(EQUIVALENT_TRUE).await;
+    merge_pass(Arc::clone(&lt), &chat_true, 50).await.unwrap();
+    lt.set_status(&m2.id, MemoryStatus::Active, "human", "误判")
+        .await
+        .unwrap();
+    let (_s2, chat_false) = chat_returning(r#"{"equivalent":false,"reason":"互补"}"#).await;
+    let rep2 = merge_pass(Arc::clone(&lt), &chat_false, 50).await.unwrap();
+    assert_eq!(
+        rep2,
+        MergeReport::default(),
+        "否决记忆未过期（无编辑）→ 仍抑制"
+    );
+
+    std::thread::sleep(Duration::from_millis(2));
+    lt.update(
+        &m2.id,
+        &NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some("连接池治理乙（改）".into()),
+            body: m2.body.clone(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec!["lt:file:notes/x.md".into()],
+        },
+        "human",
+        "编辑解锁",
+    )
+    .await
+    .unwrap();
+    let rep3 = merge_pass(Arc::clone(&lt), &chat_false, 50).await.unwrap();
+    assert_eq!(rep3.near_misses, 1, "解锁后判不等价 → near_miss");
+    assert!(
+        lt.store
+            .get_dream_state(&lingtai_dream::merge::near_miss_key(&m1.id, &m2.id))
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // 后续轮次：nm: 新鲜 → 安静（两套记忆并存，同一对不再触达 LLM）
+    let rep4 = merge_pass(Arc::clone(&lt), &chat_false, 50).await.unwrap();
+    assert_eq!(rep4, MergeReport::default());
+    assert_eq!(
+        lt.store.get_memory(&m2.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
+}
+
 /// 捕获 tracing 输出的共享缓冲（MakeWriter，同 upgrade/serve 测试模式）。
 #[derive(Clone)]
 struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
