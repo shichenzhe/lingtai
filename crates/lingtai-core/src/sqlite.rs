@@ -880,7 +880,8 @@ fn fetch_memory(conn: &Connection, id: &str) -> anyhow::Result<Option<Memory>> {
 }
 
 /// archived 守卫拒写消息（api 422 body 与既有 handler 文案同形，T-C4）。
-fn illegal_archived_msg(id: &str, target: &str) -> String {
+/// pub(crate)：pg.rs 复用同一文案，保证跨后端 422 形状一致。
+pub(crate) fn illegal_archived_msg(id: &str, target: &str) -> String {
     format!(
         "memory {id} is archived and cannot become {target}; \
          use rollback to a prior version instead"
@@ -917,7 +918,8 @@ fn snapshot_old_version(
 }
 
 /// 旧行整体 JSON 快照（Memory 无 serde derive，手工构造）。
-fn memory_snapshot_json(m: &Memory) -> anyhow::Result<String> {
+/// pub(crate)：pg.rs 复用——版本快照 JSON 形状跨后端逐字一致。
+pub(crate) fn memory_snapshot_json(m: &Memory) -> anyhow::Result<String> {
     Ok(serde_json::json!({
         "id": m.id,
         "type": m.type_.as_str(),
@@ -936,18 +938,18 @@ fn memory_snapshot_json(m: &Memory) -> anyhow::Result<String> {
 }
 
 /// [`memory_snapshot_json`] 产物的读取形状（rollback 解析用；id/modified_at/
-/// last_accessed_at 不参与覆盖，不在此列）。
+/// last_accessed_at 不参与覆盖，不在此列）。pub(crate)：pg.rs 复用同形解析。
 #[derive(serde::Deserialize)]
-struct SnapshotRow {
-    r#type: String,
-    scope: String,
-    title: Option<String>,
-    body: String,
-    confidence: f64,
-    status: String,
-    tags: Vec<String>,
-    sources: Vec<String>,
-    created_at: String,
+pub(crate) struct SnapshotRow {
+    pub(crate) r#type: String,
+    pub(crate) scope: String,
+    pub(crate) title: Option<String>,
+    pub(crate) body: String,
+    pub(crate) confidence: f64,
+    pub(crate) status: String,
+    pub(crate) tags: Vec<String>,
+    pub(crate) sources: Vec<String>,
+    pub(crate) created_at: String,
 }
 
 /// 行 → Memory（tags/sources 列为 JSON 字符串；type/status 坏值映射为 CoreError::Invalid）。
@@ -992,8 +994,8 @@ fn from_sql_conv(idx: usize, e: CoreError) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e))
 }
 
-/// 小写 ULID。
-fn new_ulid() -> String {
+/// 小写 ULID。pub(crate)：pg.rs 复用同一 id 生成口径。
+pub(crate) fn new_ulid() -> String {
     ulid::Ulid::new().to_string().to_lowercase()
 }
 

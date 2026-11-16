@@ -1,0 +1,1806 @@
+//! PG 底账 DAO（[`StoreBackend`] 的团队部署实现，M3-2）：sqlx 非宏查询
+//! （只走 `sqlx::query()`/`query_scalar()` 运行时 API + 手工 row 映射，
+//! 不用 `query!` 宏，编译期不连库）。
+//!
+//! 迁移双轨：`schema_migrations(version BIGINT PRIMARY KEY)` 逐版推进，
+//! v1..v4 与 SQLite `user_version` 链语义等价（v1 基础表——tags/sources 用
+//! JSONB、ULID TEXT 主键、时间列 timestamptz；v2 transcripts 按
+//! (machine, session_id) 去重 + 唯一索引；v3 dream_state；v4 memory_vectors
+//! ——pgvector 形态一次到位，`embedding vector(<dims>)`，HNSW 索引 T3 建）。
+//!
+//! 时间映射：PG timestamptz ↔ [`Memory`] 的 RFC3339 字符串（读出统一
+//! 格式化为固定 9 位纳秒形式，与 SQLite 同形，字典序 = 时间序）。
+//!
+//! 快照（R-M3-5）：`snapshot_to` = `pg_dump -Fc` 子进程（二进制读
+//! `PG_DUMP_BIN` env，缺省 `pg_dump`；缺失时返回 Err——降级铁则口径，
+//! serve 侧表现为启动 warn"快照不可用"、备份循环跳过）。
+
+use std::path::Path;
+
+use anyhow::Context as _;
+use chrono::{DateTime, Utc};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::types::Json;
+use sqlx::{PgPool, Row};
+
+use crate::backend::{StoreBackend, VersionRow};
+use crate::model::{
+    CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
+    TranscriptRecord,
+};
+use crate::sqlite::{SnapshotRow, illegal_archived_msg, memory_snapshot_json, new_ulid};
+
+/// 当前 schema 版本（`schema_migrations` 最大已应用版本，与 SQLite
+/// [`crate::sqlite::SCHEMA_VERSION`] 同步 = 4）。
+pub const SCHEMA_VERSION: i64 = 4;
+
+/// memories 表查询列（与 [`row_to_memory`] 的列名对应）。
+const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
+                           created_at, modified_at, last_accessed_at";
+
+/// v1 基础表（spec §5.1 的 PG 形态）：tags/sources 用 JSONB、ULID TEXT 主键、
+/// 时间列 timestamptz；memory_versions.id 为内部 BIGSERIAL（不参与语义）。
+/// 每条一个语句（sqlx 预编译协议单语句），幂等（IF NOT EXISTS）。
+const MIGRATE_V1: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS memories (
+      id          TEXT PRIMARY KEY,
+      type        TEXT NOT NULL,
+      scope       TEXT NOT NULL,
+      title       TEXT,
+      body        TEXT NOT NULL,
+      confidence  DOUBLE PRECISION NOT NULL DEFAULT 0,
+      status      TEXT NOT NULL,
+      tags        JSONB NOT NULL DEFAULT '[]'::jsonb,
+      sources     JSONB NOT NULL DEFAULT '[]'::jsonb,
+      created_at  TIMESTAMPTZ NOT NULL,
+      modified_at TIMESTAMPTZ NOT NULL,
+      last_accessed_at TIMESTAMPTZ
+    )",
+    "CREATE TABLE IF NOT EXISTS memory_versions (
+      id BIGSERIAL PRIMARY KEY,
+      memory_id TEXT NOT NULL REFERENCES memories(id),
+      version_no BIGINT NOT NULL,
+      snapshot TEXT NOT NULL,
+      actor TEXT NOT NULL,
+      reason TEXT,
+      at TIMESTAMPTZ NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS transcripts (
+      id TEXT PRIMARY KEY,
+      machine TEXT, project TEXT, session_id TEXT,
+      agent TEXT,
+      content TEXT NOT NULL,
+      at TIMESTAMPTZ NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS events (
+      id TEXT PRIMARY KEY,
+      kind TEXT, actor TEXT,
+      payload JSONB,
+      at TIMESTAMPTZ NOT NULL
+    )",
+];
+
+/// v2（清偿 M1 FR-2，与 SQLite MIGRATE_V2 语义等价）：transcripts 按
+/// (machine, session_id) 去重（保留 id 最大 = 最新一行）+ 唯一索引。
+const MIGRATE_V2: &[&str] = &[
+    "DELETE FROM transcripts WHERE id NOT IN (
+      SELECT MAX(id) FROM transcripts GROUP BY machine, session_id
+    )",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_transcripts_machine_session
+      ON transcripts(machine, session_id)",
+];
+
+/// v3（M2-4）：dream 离线固化的键值水位表。
+const MIGRATE_V3: &[&str] = &["CREATE TABLE IF NOT EXISTS dream_state (
+      key   TEXT PRIMARY KEY,
+      value TEXT
+    )"];
+
+/// v4（M2-9，pgvector 形态一次到位）：`embedding vector(<dims>)`——维度由
+/// connect 固定（R-M3-6），插入不符维度 PG 直接拒绝；HNSW 索引 T3 建，
+/// 本版只建列。
+fn migrate_v4_sql(dims: usize) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS memory_vectors (
+      memory_id TEXT PRIMARY KEY REFERENCES memories(id),
+      dim BIGINT NOT NULL,
+      embedding vector({dims}) NOT NULL
+    )"
+    )
+}
+
+/// 迁移步列表：`(版本, 语句集)`，按序逐版套用；每版一个事务
+/// （DDL + INSERT INTO schema_migrations 同事务，中途崩溃可安全重跑）。
+fn migration_steps(dims: usize) -> Vec<(i64, Vec<String>)> {
+    let collect = |stmts: &[&str]| stmts.iter().map(|s| (*s).to_string()).collect();
+    vec![
+        (1, collect(MIGRATE_V1)),
+        (2, collect(MIGRATE_V2)),
+        (3, collect(MIGRATE_V3)),
+        (4, vec![migrate_v4_sql(dims)]),
+    ]
+}
+
+/// PG 底账（[`StoreBackend`] 实现）。`connect` 即迁移（extension 预检 +
+/// schema_migrations 逐版推进）；PgPool 天然 Clone/共享，连接由池管理。
+#[derive(Clone)]
+pub struct PgStore {
+    pool: PgPool,
+    /// 原始 DSN（pg_dump 快照用）。
+    dsn: String,
+    /// 向量维度（R-M3-6：connect 固定，v4 建表透传，upsert 校验）。
+    dims: usize,
+}
+
+impl PgStore {
+    /// 连接 + 迁移到最新版本：vector 扩展预检（缺失 → 明确报错，R-M3-3）
+    /// → `schema_migrations` 逐版推进（前向降级守卫与 SQLite 同语义：
+    /// 未来版本的库拒绝降级连接，绝不回写版本号）。
+    pub async fn connect(dsn: &str, dims: usize) -> anyhow::Result<PgStore> {
+        anyhow::ensure!(
+            (1..=16000).contains(&dims),
+            "pg vector dims {dims} 越界（pgvector 支持 1..=16000，R-M3-6）"
+        );
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(dsn)
+            .await
+            .with_context(|| format!("connect postgres store at {dsn}"))?;
+        // R-M3-3 extension 预检：预建则空转；服务端缺 pgvector → 明确报错。
+        sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
+            .execute(&pool)
+            .await
+            .context(
+                "vector 扩展不可用（R-M3-3）：请在 PG 服务端安装 pgvector，\
+                 并对该库授予 CREATE EXTENSION 权限或由 DBA 预建",
+            )?;
+        migrate(&pool, dims).await?;
+        Ok(PgStore {
+            pool,
+            dsn: dsn.to_string(),
+            dims,
+        })
+    }
+
+    /// 测试置零（R-M3-7）：清全部数据表，RESTART IDENTITY CASCADE。
+    #[cfg(test)]
+    pub(crate) async fn truncate_for_test(&self) -> anyhow::Result<()> {
+        sqlx::query(
+            "TRUNCATE memories, memory_versions, transcripts, events, dream_state, \
+             memory_vectors RESTART IDENTITY CASCADE",
+        )
+        .execute(&self.pool)
+        .await
+        .context("truncate PG test tables")?;
+        Ok(())
+    }
+}
+
+/// 逐版推进 schema_migrations：每版单事务（DDL + 版本记账），已应用跳过。
+async fn migrate(pool: &PgPool, dims: usize) -> anyhow::Result<()> {
+    sqlx::query("CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY)")
+        .execute(pool)
+        .await
+        .context("create schema_migrations")?;
+    let current: i64 = sqlx::query("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
+        .fetch_one(pool)
+        .await
+        .context("read schema_migrations max version")?
+        .try_get(0)
+        .context("read schema_migrations max version")?;
+    // 前向降级守卫（与 SQLite user_version 守卫同语义）：版本更高的库由更新
+    // 版本的 LingTai 创建，拒绝降级连接且绝不回写版本号
+    if current > SCHEMA_VERSION {
+        anyhow::bail!(
+            "库由更新版本的 LingTai 创建（schema_migrations 最大版本={current}），\
+             当前程序仅支持 schema v{SCHEMA_VERSION}，拒绝降级连接；\
+             请升级程序后再连接该库"
+        );
+    }
+    for (version, stmts) in migration_steps(dims) {
+        if current >= version {
+            continue;
+        }
+        let mut tx = pool
+            .begin()
+            .await
+            .with_context(|| format!("begin tx for migration v{version}"))?;
+        for stmt in &stmts {
+            sqlx::query(stmt)
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("apply migration v{version}"))?;
+        }
+        sqlx::query("INSERT INTO schema_migrations (version) VALUES ($1)")
+            .bind(version)
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("record migration v{version}"))?;
+        tx.commit()
+            .await
+            .with_context(|| format!("commit migration v{version}"))?;
+    }
+    Ok(())
+}
+
+#[async_trait::async_trait]
+impl StoreBackend for PgStore {
+    /// 新增记忆（先校验）：id/时间戳经 RETURNING 以库内归一值返回
+    /// （timestamptz 微秒精度 → RFC3339 9 位定长，两后端字符串同形）。
+    async fn add_memory(&self, m: &NewMemory) -> anyhow::Result<Memory> {
+        m.validate()?;
+        let now = Utc::now();
+        let row = sqlx::query(&format!(
+            "INSERT INTO memories (id, type, scope, title, body, confidence, status, tags, \
+             sources, created_at, modified_at, last_accessed_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL)
+             RETURNING {MEMORY_COLS}"
+        ))
+        .bind(new_ulid())
+        .bind(m.type_.as_str())
+        .bind(&m.scope)
+        .bind(&m.title)
+        .bind(&m.body)
+        .bind(m.confidence)
+        .bind(m.status.as_str())
+        .bind(Json(m.tags.clone()))
+        .bind(Json(m.sources.clone()))
+        .bind(now)
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await
+        .context("insert memory")?;
+        row_to_memory(&row)
+    }
+
+    /// 按 id 读取；命中时顺带刷新 last_accessed_at（UPDATE ... RETURNING
+    /// 一步原子完成，返回值含刷新后的时间）。
+    async fn get_memory(&self, id: &str) -> anyhow::Result<Option<Memory>> {
+        let row = sqlx::query(&format!(
+            "UPDATE memories SET last_accessed_at = $1 WHERE id = $2 RETURNING {MEMORY_COLS}"
+        ))
+        .bind(Utc::now())
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("touch and fetch memory")?;
+        row.map(|r| row_to_memory(&r)).transpose()
+    }
+
+    /// 整体更新：同一事务内先 [`snapshot_old_version`]，再条件更新
+    /// （archived 守卫下沉 WHERE 原子判定，零行受影响 → IllegalTransition，
+    /// 事务随早退回滚——被拒写的版本快照一并撤销）。
+    async fn update_memory(
+        &self,
+        id: &str,
+        m: &NewMemory,
+        actor: &str,
+        reason: &str,
+    ) -> anyhow::Result<Memory> {
+        m.validate()?;
+        let now = Utc::now();
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("begin tx for update_memory")?;
+        snapshot_old_version(&mut tx, id, actor, reason, now).await?;
+        let row = sqlx::query(&format!(
+            "UPDATE memories SET type = $1, scope = $2, title = $3, body = $4, \
+             confidence = $5, status = $6, tags = $7, sources = $8, modified_at = $9 \
+             WHERE id = $10 AND NOT (status = 'archived' AND $6::text != 'archived') \
+             RETURNING {MEMORY_COLS}"
+        ))
+        .bind(m.type_.as_str())
+        .bind(&m.scope)
+        .bind(&m.title)
+        .bind(&m.body)
+        .bind(m.confidence)
+        .bind(m.status.as_str())
+        .bind(Json(m.tags.clone()))
+        .bind(Json(m.sources.clone()))
+        .bind(now)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("guarded update memory")?;
+        let updated = match row {
+            // 行存在性已由 snapshot_old_version 先行判定（缺失 → NotFound），
+            // 到这里 0 行命中只可能是守卫拦下
+            Some(row) => row_to_memory(&row)?,
+            None => {
+                return Err(CoreError::IllegalTransition(illegal_archived_msg(
+                    id,
+                    m.status.as_str(),
+                ))
+                .into());
+            }
+        };
+        tx.commit().await.context("commit update_memory")?;
+        Ok(updated)
+    }
+
+    /// 仅改状态：同 [`StoreBackend::update_memory`] 的快照 + archived 守卫
+    /// 下沉 WHERE（T-C4）。
+    async fn set_status(
+        &self,
+        id: &str,
+        status: MemoryStatus,
+        actor: &str,
+        reason: &str,
+    ) -> anyhow::Result<Memory> {
+        let now = Utc::now();
+        let mut tx = self.pool.begin().await.context("begin tx for set_status")?;
+        snapshot_old_version(&mut tx, id, actor, reason, now).await?;
+        let row = sqlx::query(&format!(
+            "UPDATE memories SET status = $1, modified_at = $2 \
+             WHERE id = $3 AND NOT (status = 'archived' AND $1::text != 'archived') \
+             RETURNING {MEMORY_COLS}"
+        ))
+        .bind(status.as_str())
+        .bind(now)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("guarded set memory status")?;
+        let updated = match row {
+            Some(row) => row_to_memory(&row)?,
+            None => {
+                return Err(CoreError::IllegalTransition(illegal_archived_msg(
+                    id,
+                    status.as_str(),
+                ))
+                .into());
+            }
+        };
+        tx.commit().await.context("commit set_status")?;
+        Ok(updated)
+    }
+
+    /// 列表查询：`ORDER BY modified_at DESC, id ASC`（timestamptz 排序），
+    /// limit/offset 走 SQL 分页窗口；过滤参数 None 时不参与过滤。
+    async fn list_memories(
+        &self,
+        type_: Option<&MemoryType>,
+        status: Option<&MemoryStatus>,
+        scope: Option<&str>,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        let rows = sqlx::query(&format!(
+            "SELECT {MEMORY_COLS} FROM memories
+             WHERE ($1::text IS NULL OR type = $1::text)
+               AND ($2::text IS NULL OR status = $2::text)
+               AND ($3::text IS NULL OR scope = $3::text)
+             ORDER BY modified_at DESC, id ASC LIMIT $4 OFFSET $5"
+        ))
+        .bind(type_.map(|t| t.as_str().to_string()))
+        .bind(status.map(|s| s.as_str().to_string()))
+        .bind(scope.map(str::to_string))
+        .bind(limit as i64)
+        .bind(offset as i64)
+        .fetch_all(&self.pool)
+        .await
+        .context("list memories")?;
+        rows.iter().map(row_to_memory).collect()
+    }
+
+    /// 版本链（version_no, actor, reason, at），按 version_no 升序。
+    async fn list_versions(&self, id: &str) -> anyhow::Result<Vec<VersionRow>> {
+        let rows = sqlx::query(
+            "SELECT version_no, actor, reason, at FROM memory_versions
+             WHERE memory_id = $1 ORDER BY version_no ASC",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await
+        .context("list versions")?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    r.try_get::<i64, _>(0).context("decode version_no")?,
+                    r.try_get::<String, _>(1).context("decode actor")?,
+                    r.try_get::<Option<String>, _>(2).context("decode reason")?,
+                    ts_str(&r.try_get::<DateTime<Utc>, _>(3).context("decode at")?),
+                ))
+            })
+            .collect()
+    }
+
+    /// 回滚到指定版本：先读目标快照（缺失 → NotFound），再快照当前行，
+    /// 最后用快照整体覆盖（含 status 与 created_at，时间戳解析回写）。
+    async fn rollback_memory(
+        &self,
+        id: &str,
+        version_no: i64,
+        actor: &str,
+    ) -> anyhow::Result<Memory> {
+        let now = Utc::now();
+        let mut tx = self.pool.begin().await.context("begin tx for rollback")?;
+        let snap = sqlx::query(
+            "SELECT snapshot FROM memory_versions WHERE memory_id = $1 AND version_no = $2",
+        )
+        .bind(id)
+        .bind(version_no)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("fetch version snapshot")?
+        .map(|r| r.try_get::<String, _>(0))
+        .transpose()
+        .context("decode version snapshot")?;
+        let snap =
+            snap.ok_or_else(|| CoreError::NotFound(format!("memory {id} version {version_no}")))?;
+        snapshot_old_version(
+            &mut tx,
+            id,
+            actor,
+            &format!("rollback to version {version_no}"),
+            now,
+        )
+        .await?;
+        let s: SnapshotRow = serde_json::from_str(&snap)
+            .with_context(|| format!("parse version snapshot of memory {id} v{version_no}"))?;
+        let created_at = DateTime::parse_from_rfc3339(&s.created_at)
+            .with_context(|| format!("parse created_at of memory {id} v{version_no} snapshot"))?
+            .with_timezone(&Utc);
+        let row = sqlx::query(&format!(
+            "UPDATE memories SET type = $1, scope = $2, title = $3, body = $4, \
+             confidence = $5, status = $6, tags = $7, sources = $8, created_at = $9, \
+             modified_at = $10 WHERE id = $11 RETURNING {MEMORY_COLS}"
+        ))
+        .bind(MemoryType::from_str(&s.r#type)?.as_str())
+        .bind(&s.scope)
+        .bind(&s.title)
+        .bind(&s.body)
+        .bind(s.confidence)
+        .bind(MemoryStatus::from_str(&s.status)?.as_str())
+        .bind(Json(s.tags))
+        .bind(Json(s.sources))
+        .bind(created_at)
+        .bind(now)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .context("rollback overwrite memory")?;
+        let updated = row_to_memory(&row)?;
+        tx.commit().await.context("commit rollback")?;
+        Ok(updated)
+    }
+
+    /// 追加转录记录，生成 ULID id 与 at（大文本直接 TEXT，TOAST 自动）。
+    async fn append_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
+        let row = sqlx::query(
+            "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             RETURNING id, machine, project, session_id, agent, content, at",
+        )
+        .bind(new_ulid())
+        .bind(&t.machine)
+        .bind(&t.project)
+        .bind(&t.session_id)
+        .bind(&t.agent)
+        .bind(&t.content)
+        .bind(Utc::now())
+        .fetch_one(&self.pool)
+        .await
+        .context("insert transcript")?;
+        row_to_transcript(&row)
+    }
+
+    /// 按 `(machine, session_id)` 先删后插（同一事务）：同会话只留最新一行，
+    /// 每次生成新 ULID。
+    async fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("begin tx for upsert_transcript")?;
+        sqlx::query("DELETE FROM transcripts WHERE machine = $1 AND session_id = $2")
+            .bind(&t.machine)
+            .bind(&t.session_id)
+            .execute(&mut *tx)
+            .await
+            .context("dedup transcripts by session")?;
+        let row = sqlx::query(
+            "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             RETURNING id, machine, project, session_id, agent, content, at",
+        )
+        .bind(new_ulid())
+        .bind(&t.machine)
+        .bind(&t.project)
+        .bind(&t.session_id)
+        .bind(&t.agent)
+        .bind(&t.content)
+        .bind(Utc::now())
+        .fetch_one(&mut *tx)
+        .await
+        .context("insert transcript")?;
+        let rec = row_to_transcript(&row)?;
+        tx.commit().await.context("commit upsert_transcript")?;
+        Ok(rec)
+    }
+
+    /// 按 id 读取转录记录。
+    async fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>> {
+        let row = sqlx::query(
+            "SELECT id, machine, project, session_id, agent, content, at
+             FROM transcripts WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("fetch transcript")?;
+        row.map(|r| row_to_transcript(&r)).transpose()
+    }
+
+    /// 水位之后未处理的转录，按 id 升序、至多 `limit` 条。
+    async fn unprocessed_transcripts(
+        &self,
+        after_id: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, machine, project, session_id, agent, content, at
+             FROM transcripts
+             WHERE ($1::text IS NULL OR id > $1::text)
+             ORDER BY id ASC LIMIT $2",
+        )
+        .bind(after_id.map(str::to_string))
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .context("list unprocessed transcripts")?;
+        rows.iter().map(row_to_transcript).collect()
+    }
+
+    /// 随机抽取 `n` 条 active 的 episodic 记忆（`ORDER BY RANDOM() LIMIT n`）。
+    async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
+        let rows = sqlx::query(&format!(
+            "SELECT {MEMORY_COLS} FROM memories
+             WHERE type = $1 AND status = $2
+             ORDER BY RANDOM() LIMIT $3"
+        ))
+        .bind(MemoryType::Episodic.as_str())
+        .bind(MemoryStatus::Active.as_str())
+        .bind(n as i64)
+        .fetch_all(&self.pool)
+        .await
+        .context("random active episodic")?;
+        rows.iter().map(row_to_memory).collect()
+    }
+
+    /// 读取 dream 水位/状态键。
+    async fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
+        let value = sqlx::query("SELECT value FROM dream_state WHERE key = $1")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await
+            .context("get dream state")?
+            .map(|r| r.try_get::<Option<String>, _>(0))
+            .transpose()
+            .context("decode dream state value")?;
+        Ok(value.flatten())
+    }
+
+    /// 写 dream 水位/状态键（UPSERT：同 key 覆盖）。
+    async fn set_dream_state(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO dream_state (key, value) VALUES ($1, $2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&self.pool)
+        .await
+        .context("set dream state")?;
+        Ok(())
+    }
+
+    /// 向量行 UPSERT（同 memory_id 整行覆盖）。dim 与 vec 长度不符拒绝
+    /// （与 SQLite 同口径）；dim 与 connect 固定 dims 不符明确报错
+    /// （R-M3-6，建表 typmod 亦兜底）。vector 以 pgvector 文本形经
+    /// `$3::text::vector` 绑定，免 pgvector-sqlx 特性依赖。
+    async fn upsert_vector(&self, memory_id: &str, dim: usize, vec: &[f32]) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            dim == vec.len(),
+            "vector dim {dim} != vec len {} for memory {memory_id}",
+            vec.len()
+        );
+        anyhow::ensure!(
+            dim == self.dims,
+            "vector dim {dim} != configured dims {} (R-M3-6: dims fixed at connect) \
+             for memory {memory_id}",
+            self.dims
+        );
+        sqlx::query(
+            "INSERT INTO memory_vectors (memory_id, dim, embedding)
+             VALUES ($1, $2, $3::text::vector)
+             ON CONFLICT (memory_id) DO UPDATE SET dim = excluded.dim, embedding = excluded.embedding",
+        )
+        .bind(memory_id)
+        .bind(dim as i64)
+        .bind(vec_to_pg_text(vec))
+        .execute(&self.pool)
+        .await
+        .context("upsert vector")?;
+        Ok(())
+    }
+
+    /// 全部向量行 `(memory_id, dim, vec)`，按 memory_id 升序；坏行（文本
+    /// 解析失败或长度与 dim 不符）跳过——向量是可重建缓存，不阻断检索。
+    async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {
+        let rows = sqlx::query(
+            "SELECT memory_id, dim, embedding::text FROM memory_vectors
+             ORDER BY memory_id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("get all vectors")?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let id: String = r.try_get(0).context("decode memory_id")?;
+            let dim: i64 = r.try_get(1).context("decode dim")?;
+            let text: String = r.try_get(2).context("decode embedding text")?;
+            let Some(vec) = parse_vec_text(&text) else {
+                continue; // 坏行：跳过，不阻断
+            };
+            if vec.len() != dim as usize {
+                continue;
+            }
+            out.push((id, dim as usize, vec));
+        }
+        Ok(out)
+    }
+
+    /// 无向量行的记忆 id（按 id 升序、至多 `limit` 条）。
+    async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT m.id FROM memories m
+             LEFT JOIN memory_vectors mv ON mv.memory_id = m.id
+             WHERE mv.memory_id IS NULL
+             ORDER BY m.id ASC LIMIT $1",
+        )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .context("memories without vector")?;
+        rows.iter()
+            .map(|r| r.try_get::<String, _>(0).context("decode id"))
+            .collect()
+    }
+
+    /// sources 数组中存在以 `prefix` 开头元素的记忆 id（按 id 升序）。
+    /// jsonb_array_elements_text 展开 + starts_with 前缀比较（无 LIKE
+    /// 通配语义，与 SQLite 版 substr 比较同口径）。
+    async fn memories_by_source(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT m.id FROM memories m, jsonb_array_elements_text(m.sources) AS je(val)
+             WHERE starts_with(je.val, $1::text)
+             ORDER BY m.id ASC",
+        )
+        .bind(prefix)
+        .fetch_all(&self.pool)
+        .await
+        .context("memories by source")?;
+        rows.iter()
+            .map(|r| r.try_get::<String, _>(0).context("decode id"))
+            .collect()
+    }
+
+    /// 追加事件（payload 以 JSONB 落库），返回生成的 ULID id。
+    async fn append_event(&self, e: &NewEvent) -> anyhow::Result<String> {
+        let id = new_ulid();
+        sqlx::query(
+            "INSERT INTO events (id, kind, actor, payload, at) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(&id)
+        .bind(&e.kind)
+        .bind(&e.actor)
+        .bind(Json(e.payload.clone()))
+        .bind(Utc::now())
+        .execute(&self.pool)
+        .await
+        .context("insert event")?;
+        Ok(id)
+    }
+
+    /// 最近事件 (id, kind, actor, at)，按 at 降序（id 升序作确定性次序）。
+    async fn list_recent_events(
+        &self,
+        limit: u32,
+    ) -> anyhow::Result<Vec<(String, String, String, String)>> {
+        let rows =
+            sqlx::query("SELECT id, kind, actor, at FROM events ORDER BY at DESC, id ASC LIMIT $1")
+                .bind(limit as i64)
+                .fetch_all(&self.pool)
+                .await
+                .context("list recent events")?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    r.try_get::<String, _>(0).context("decode id")?,
+                    r.try_get::<String, _>(1).context("decode kind")?,
+                    r.try_get::<String, _>(2).context("decode actor")?,
+                    ts_str(&r.try_get::<DateTime<Utc>, _>(3).context("decode at")?),
+                ))
+            })
+            .collect()
+    }
+
+    /// 导出独立快照（R-M3-5）：`pg_dump -Fc` 子进程落 `dst`；目标已存在时
+    /// 先删除，父目录缺失时先创建。二进制读 `PG_DUMP_BIN` env（缺省
+    /// `pg_dump`）——缺失/失败返回 Err（错误带 stderr），降级铁则由调用方
+    /// 收口（serve 启动 warn"快照不可用"、备份循环跳过）。
+    async fn snapshot_to(&self, dst: &Path) -> anyhow::Result<()> {
+        if dst.exists() {
+            std::fs::remove_file(dst)
+                .with_context(|| format!("remove existing snapshot {}", dst.display()))?;
+        }
+        if let Some(parent) = dst.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("create snapshot dir {}", parent.display()))?;
+            }
+        }
+        let bin = std::env::var("PG_DUMP_BIN").unwrap_or_else(|_| "pg_dump".to_string());
+        let out = tokio::process::Command::new(&bin)
+            .arg("--format=custom")
+            .arg("--file")
+            .arg(dst)
+            .arg(&self.dsn)
+            .output()
+            .await
+            .with_context(|| {
+                format!("spawn {bin}（PG 快照不可用；可安装 pg 客户端或设 PG_DUMP_BIN 指路）")
+            })?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "pg_dump 失败（退出码 {:?}）：{}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        Ok(())
+    }
+}
+
+/// 事务内把记忆旧行整体 JSON 快照写入 memory_versions（version_no = 既有
+/// 最大 + 1）。行读取带 `FOR UPDATE`：写方在 memory 行上串行化，杜绝
+/// 池化连接下 version_no 的并发双发（SQLite 版由单连接互斥天然保证）。
+async fn snapshot_old_version(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: &str,
+    actor: &str,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    let row = sqlx::query(&format!(
+        "SELECT {MEMORY_COLS} FROM memories WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .context("lock and fetch memory for snapshot")?;
+    let old = row
+        .map(|r| row_to_memory(&r))
+        .transpose()?
+        .ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
+    let version_no: i64 = sqlx::query(
+        "SELECT COALESCE(MAX(version_no), 0) + 1 FROM memory_versions WHERE memory_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await
+    .context("next version_no")?
+    .try_get(0)
+    .context("next version_no")?;
+    sqlx::query(
+        "INSERT INTO memory_versions (memory_id, version_no, snapshot, actor, reason, at)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(id)
+    .bind(version_no)
+    .bind(memory_snapshot_json(&old)?)
+    .bind(actor)
+    .bind(reason)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .context("insert version snapshot")?;
+    Ok(())
+}
+
+/// 行 → Memory（tags/sources 为 JSONB；type/status 坏值 → CoreError::Invalid，
+/// 时间列 timestamptz → RFC3339 9 位定长字符串）。
+fn row_to_memory(r: &sqlx::postgres::PgRow) -> anyhow::Result<Memory> {
+    let type_s: String = r.try_get("type").context("decode memories.type")?;
+    let status_s: String = r.try_get("status").context("decode memories.status")?;
+    let tags: Vec<String> = r
+        .try_get::<Json<Vec<String>>, _>("tags")
+        .map_err(|e| CoreError::Invalid(format!("bad tags json: {e}")))?
+        .0;
+    let sources: Vec<String> = r
+        .try_get::<Json<Vec<String>>, _>("sources")
+        .map_err(|e| CoreError::Invalid(format!("bad sources json: {e}")))?
+        .0;
+    Ok(Memory {
+        id: r.try_get("id").context("decode memories.id")?,
+        type_: MemoryType::from_str(&type_s)?,
+        scope: r.try_get("scope").context("decode memories.scope")?,
+        title: r
+            .try_get::<Option<String>, _>("title")
+            .context("decode memories.title")?,
+        body: r.try_get("body").context("decode memories.body")?,
+        confidence: r
+            .try_get("confidence")
+            .context("decode memories.confidence")?,
+        status: MemoryStatus::from_str(&status_s)?,
+        tags,
+        sources,
+        created_at: ts_str(
+            &r.try_get::<DateTime<Utc>, _>("created_at")
+                .context("decode memories.created_at")?,
+        ),
+        modified_at: ts_str(
+            &r.try_get::<DateTime<Utc>, _>("modified_at")
+                .context("decode memories.modified_at")?,
+        ),
+        last_accessed_at: r
+            .try_get::<Option<DateTime<Utc>>, _>("last_accessed_at")
+            .context("decode memories.last_accessed_at")?
+            .map(|dt| ts_str(&dt)),
+    })
+}
+
+/// 行 → TranscriptRecord。
+fn row_to_transcript(r: &sqlx::postgres::PgRow) -> anyhow::Result<TranscriptRecord> {
+    Ok(TranscriptRecord {
+        id: r.try_get("id").context("decode transcripts.id")?,
+        at: ts_str(
+            &r.try_get::<DateTime<Utc>, _>("at")
+                .context("decode transcripts.at")?,
+        ),
+        machine: r.try_get("machine").context("decode transcripts.machine")?,
+        project: r.try_get("project").context("decode transcripts.project")?,
+        session_id: r
+            .try_get("session_id")
+            .context("decode transcripts.session_id")?,
+        agent: r.try_get("agent").context("decode transcripts.agent")?,
+        content: r.try_get("content").context("decode transcripts.content")?,
+    })
+}
+
+/// timestamptz → RFC3339 UTC 字符串（固定 9 位纳秒形式：PG 微秒精度补零，
+/// 与 SQLite 侧同形——字符串定长，字典序 = 时间序）。
+fn ts_str(dt: &DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
+/// f32 切片 → pgvector 文本形 `'[0.1,0.2]'`。
+fn vec_to_pg_text(vec: &[f32]) -> String {
+    let mut s = String::with_capacity(vec.len() * 8 + 2);
+    s.push('[');
+    for (i, f) in vec.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&f.to_string());
+    }
+    s.push(']');
+    s
+}
+
+/// pgvector 文本形 → f32 切片（坏文本返回 None，调用方跳行）。
+fn parse_vec_text(s: &str) -> Option<Vec<f32>> {
+    let t = s.trim().strip_prefix('[')?.strip_suffix(']')?;
+    t.split(',').map(|p| p.trim().parse::<f32>().ok()).collect()
+}
+
+// ---- M3-2：双后端参数化契约测试（同一断言集，sqlite + pg 都绿是本任务核心交付） ----
+
+#[cfg(test)]
+mod dual_tests {
+    use super::*;
+    use crate::sqlite::SqliteStore;
+    use std::sync::Arc;
+
+    /// PG 用例串行锁（R-M3-7 单测试库）：tokio Mutex 跨 await 持有，
+    /// 所有触达 lingtai_test 的测试先取锁再 TRUNCATE，杜绝并行互踩。
+    static PG_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// 双后端用例集：sqlite 恒在（临时目录隔离，可并行）；pg 仅当
+    /// `LINGTAI_TEST_PG_DSN` 已设（未设 → skip-warn，默认路径零依赖 PG）。
+    /// 宿主结构持有 TempDir 与串行锁守卫，活到测试结束。
+    struct Harness {
+        cases: Vec<(&'static str, Arc<dyn StoreBackend>)>,
+        _pg_guard: Option<tokio::sync::MutexGuard<'static, ()>>,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn harness() -> Harness {
+        let dir = tempfile::tempdir().unwrap();
+        let sqlite = SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
+        let mut cases = vec![("sqlite", Arc::new(sqlite) as Arc<dyn StoreBackend>)];
+        let mut guard = None;
+        match std::env::var("LINGTAI_TEST_PG_DSN") {
+            Ok(dsn) => {
+                let g = PG_GUARD.lock().await;
+                let pg = PgStore::connect(&dsn, 2)
+                    .await
+                    .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
+                pg.truncate_for_test().await.expect("truncate PG 测试表");
+                cases.push(("pg", Arc::new(pg) as Arc<dyn StoreBackend>));
+                guard = Some(g);
+            }
+            Err(_) => {
+                eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，双后端用例仅跑 sqlite");
+            }
+        }
+        Harness {
+            cases,
+            _pg_guard: guard,
+            _dir: dir,
+        }
+    }
+
+    /// PG 独有用例的 setup：同上，但只返回 PG store + 串行锁守卫。
+    async fn pg_only() -> Option<(PgStore, tokio::sync::MutexGuard<'static, ()>)> {
+        let dsn = std::env::var("LINGTAI_TEST_PG_DSN").ok()?;
+        let g = PG_GUARD.lock().await;
+        let store = PgStore::connect(&dsn, 2)
+            .await
+            .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
+        store.truncate_for_test().await.expect("truncate PG 测试表");
+        Some((store, g))
+    }
+
+    fn nm(body: &str) -> NewMemory {
+        NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some("t".into()),
+            body: body.into(),
+            confidence: 0.6,
+            status: MemoryStatus::Pending,
+            tags: vec!["proj".into()],
+            sources: vec![],
+        }
+    }
+
+    fn nt(session_id: &str, content: &str) -> NewTranscript {
+        NewTranscript {
+            machine: "mac1".into(),
+            project: "p".into(),
+            session_id: session_id.into(),
+            agent: "claude-code".into(),
+            content: content.into(),
+        }
+    }
+
+    /// 快照/恢复工具可用性（缺省 PATH，可经 PG_DUMP_BIN/PG_RESTORE_BIN 覆盖）。
+    fn dump_bin() -> String {
+        std::env::var("PG_DUMP_BIN").unwrap_or_else(|_| "pg_dump".into())
+    }
+
+    fn tool_runs(bin: &str) -> bool {
+        std::process::Command::new(bin)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    // ---- 基础读写（断言集移植自 sqlite.rs 单测，经 trait 面） ----
+
+    #[tokio::test]
+    async fn roundtrip_memory() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let m = b.add_memory(&nm("会话中敲定 X 方案")).await.unwrap();
+            assert_eq!(m.id.len(), 26, "[{name}] ULID");
+            let got = b.get_memory(&m.id).await.unwrap().unwrap();
+            assert_eq!(got.body, "会话中敲定 X 方案", "[{name}]");
+            assert!(
+                got.last_accessed_at.is_some(),
+                "[{name}] get 应刷新 last_accessed_at"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn update_writes_version_snapshot() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let m = b.add_memory(&nm("v1")).await.unwrap();
+            let mut upd = nm("v2");
+            upd.body = "v2".into();
+            let m2 = b
+                .update_memory(&m.id, &upd, "human:hjx", "修正措辞")
+                .await
+                .unwrap();
+            assert_eq!(m2.body, "v2", "[{name}]");
+            assert_eq!(
+                b.list_versions(&m.id).await.unwrap().len(),
+                1,
+                "[{name}] update 应落一条版本快照"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn transcript_append_and_get() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let t = b
+                .append_transcript(&nt("s0", "[{\"role\":\"user\"}]"))
+                .await
+                .unwrap();
+            assert_eq!(t.id.len(), 26, "[{name}]");
+            let got = b.get_transcript(&t.id).await.unwrap().unwrap();
+            assert_eq!(got.content, "[{\"role\":\"user\"}]", "[{name}]");
+        }
+    }
+
+    // ---- transcripts 会话级 upsert ----
+
+    #[tokio::test]
+    async fn upsert_same_session_keeps_single_latest_row() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let t1 = b.upsert_transcript(&nt("s1", "第一次全量")).await.unwrap();
+            let t2 = b.upsert_transcript(&nt("s1", "第二次全量")).await.unwrap();
+            assert_eq!(t1.id.len(), 26, "[{name}]");
+            assert_ne!(t1.id, t2.id, "[{name}] 重传应生成新 ULID");
+            let count = b
+                .unprocessed_transcripts(None, u32::MAX)
+                .await
+                .unwrap()
+                .len();
+            assert_eq!(count, 1, "[{name}] 同 (machine, session_id) 只留一行");
+            let got = b.get_transcript(&t2.id).await.unwrap().unwrap();
+            assert_eq!(got.content, "第二次全量", "[{name}]");
+            assert!(
+                b.get_transcript(&t1.id).await.unwrap().is_none(),
+                "[{name}] 旧行应被删除"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn upsert_different_sessions_coexist() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            b.upsert_transcript(&nt("s1", "a")).await.unwrap();
+            b.upsert_transcript(&nt("s2", "b")).await.unwrap();
+            let count = b
+                .unprocessed_transcripts(None, u32::MAX)
+                .await
+                .unwrap()
+                .len();
+            assert_eq!(count, 2, "[{name}] 不同 session 各留一行");
+        }
+    }
+
+    #[tokio::test]
+    async fn unprocessed_transcripts_scans_by_ulid_order() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            // ULID 同毫秒内不保证字典序，插入间隔 2ms 确保时间戳递增
+            let mut ids = Vec::new();
+            for i in 0..3 {
+                ids.push(
+                    b.upsert_transcript(&nt(&format!("s{i}"), "内容"))
+                        .await
+                        .unwrap()
+                        .id,
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let sids: Vec<&str> = ids.iter().map(String::as_str).collect();
+
+            let all = b.unprocessed_transcripts(None, 10).await.unwrap();
+            assert_eq!(
+                all.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+                sids,
+                "[{name}] ULID 字典序 = 时间序"
+            );
+
+            let rest = b.unprocessed_transcripts(Some(sids[0]), 10).await.unwrap();
+            assert_eq!(
+                rest.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+                &sids[1..],
+                "[{name}] 水位 = 第一条 → 剩余两条"
+            );
+
+            let one = b.unprocessed_transcripts(Some(sids[0]), 1).await.unwrap();
+            assert_eq!(one.len(), 1, "[{name}] limit 生效");
+            assert_eq!(one[0].id, sids[1], "[{name}]");
+
+            assert!(
+                b.unprocessed_transcripts(Some(sids[2]), 10)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 水位 = 最后一条 → 空"
+            );
+        }
+    }
+
+    // ---- sources 前缀判重 / 抽样 / 列表 ----
+
+    #[tokio::test]
+    async fn memories_by_source_matches_prefix_elements() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let mut m1 = nm("带来源的会话记忆");
+            m1.sources = vec![
+                "lt:t:mac-1:2026-11-15:01jdz0aaaaaaaaaaaaaaaaaaaaaa".into(),
+                "other:source".into(),
+            ];
+            let m1 = b.add_memory(&m1).await.unwrap();
+            let mut m2 = nm("无关来源记忆");
+            m2.sources = vec!["lt:file:notes/x.md".into()];
+            b.add_memory(&m2).await.unwrap();
+            let m3 = b.add_memory(&nm("无来源记忆")).await.unwrap();
+
+            assert_eq!(
+                b.memories_by_source("lt:t:mac-1:2026-11-15:01jdz0aaaaaaaaaaaaaaaaaaaaaa")
+                    .await
+                    .unwrap(),
+                vec![m1.id.clone()],
+                "[{name}] 完整 source 精确命中"
+            );
+            assert_eq!(
+                b.memories_by_source("lt:t:mac-1:2026-11-15").await.unwrap(),
+                vec![m1.id.clone()],
+                "[{name}] 前缀命中"
+            );
+            assert!(
+                b.memories_by_source("01jdz0aaaaaaaaaaaaaaaaaaaaaa")
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 不匹配元素中段"
+            );
+            assert!(
+                b.memories_by_source("lt:t:mac-1:2026-11-16")
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 不匹配其它日期"
+            );
+            assert!(
+                b.memories_by_source(&format!("lt:t:mac-1:2026-11-15:{}", m3.id))
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 拼接 id 不构成命中"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn random_active_episodic_filters_type_status_and_limit() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let mut a1 = nm("active episodic 甲");
+            a1.status = MemoryStatus::Active;
+            let a1 = b.add_memory(&a1).await.unwrap();
+            let mut a2 = nm("active episodic 乙");
+            a2.status = MemoryStatus::Active;
+            let a2 = b.add_memory(&a2).await.unwrap();
+            b.add_memory(&nm("pending episodic（默认状态，不可抽中）"))
+                .await
+                .unwrap();
+            let mut conflict = nm("conflict episodic");
+            conflict.status = MemoryStatus::Conflict;
+            b.add_memory(&conflict).await.unwrap();
+            let mut sem = nm("active semantic 语义记忆至少十个字符");
+            sem.type_ = MemoryType::Semantic;
+            sem.status = MemoryStatus::Active;
+            b.add_memory(&sem).await.unwrap();
+
+            assert!(
+                b.random_active_episodic(0).await.unwrap().is_empty(),
+                "[{name}] n=0 → 空"
+            );
+            let one = b.random_active_episodic(1).await.unwrap();
+            assert_eq!(one.len(), 1, "[{name}] LIMIT n 生效");
+            let eligible = [a1.id.clone(), a2.id.clone()];
+            assert!(eligible.contains(&one[0].id), "[{name}]");
+            let all = b.random_active_episodic(10).await.unwrap();
+            assert_eq!(
+                all.len(),
+                2,
+                "[{name}] 只抽 active episodic（pending/conflict/semantic 排除）"
+            );
+            assert!(
+                all.iter()
+                    .all(|m| m.type_ == MemoryType::Episodic && m.status == MemoryStatus::Active),
+                "[{name}]"
+            );
+            assert!(
+                all.iter().any(|m| m.id == a1.id) && all.iter().any(|m| m.id == a2.id),
+                "[{name}]"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_memories_orders_by_modified_desc() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let a = b.add_memory(&nm("first")).await.unwrap();
+            let b2 = b.add_memory(&nm("second")).await.unwrap();
+            let list = b
+                .list_memories(None, None, Some("personal:hjx"), 10, 0)
+                .await
+                .unwrap();
+            assert_eq!(list[0].id, b2.id, "[{name}] 新的在前");
+            assert_eq!(list.len(), 2, "[{name}]");
+            assert!(list.iter().any(|m| m.id == a.id), "[{name}]");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_memories_filters_and_limits() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            b.add_memory(&NewMemory {
+                type_: MemoryType::Semantic,
+                scope: "team:eng".into(),
+                title: None,
+                body: "语义记忆正文至少十个字符".into(),
+                confidence: 0.9,
+                status: MemoryStatus::Active,
+                tags: vec![],
+                sources: vec![],
+            })
+            .await
+            .unwrap();
+            b.add_memory(&nm("episodic one")).await.unwrap();
+            b.add_memory(&nm("episodic two")).await.unwrap();
+
+            let sem = b
+                .list_memories(
+                    Some(&MemoryType::Semantic),
+                    Some(&MemoryStatus::Active),
+                    Some("team:eng"),
+                    10,
+                    0,
+                )
+                .await
+                .unwrap();
+            assert_eq!(sem.len(), 1, "[{name}]");
+            assert_eq!(sem[0].type_, MemoryType::Semantic, "[{name}]");
+
+            let pending = b
+                .list_memories(None, Some(&MemoryStatus::Pending), None, 10, 0)
+                .await
+                .unwrap();
+            assert_eq!(pending.len(), 2, "[{name}]");
+            assert!(
+                pending.iter().all(|m| m.scope == "personal:hjx"),
+                "[{name}]"
+            );
+
+            let limited = b.list_memories(None, None, None, 1, 0).await.unwrap();
+            assert_eq!(limited.len(), 1, "[{name}] SQL LIMIT 生效");
+        }
+    }
+
+    // ---- 事件 ----
+
+    #[tokio::test]
+    async fn events_append_and_list() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let id = b
+                .append_event(&NewEvent {
+                    kind: "hook".into(),
+                    actor: "claude-code".into(),
+                    payload: serde_json::json!({"x": 1}),
+                })
+                .await
+                .unwrap();
+            assert_eq!(id.len(), 26, "[{name}]");
+            let evs = b.list_recent_events(5).await.unwrap();
+            assert_eq!(evs.len(), 1, "[{name}]");
+            assert_eq!(evs[0].1, "hook", "[{name}]");
+        }
+    }
+
+    // ---- 版本链 / 状态机 / 守卫 ----
+
+    #[tokio::test]
+    async fn set_status_snapshots_and_updates() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let m = b.add_memory(&nm("v1")).await.unwrap();
+            let m2 = b
+                .set_status(&m.id, MemoryStatus::Active, "human:hjx", "确认无误")
+                .await
+                .unwrap();
+            assert_eq!(m2.status, MemoryStatus::Active, "[{name}]");
+            assert_eq!(m2.body, "v1", "[{name}] 只改状态，内容不动");
+            assert_eq!(m2.created_at, m.created_at, "[{name}] created_at 不变");
+            assert!(m2.modified_at >= m.modified_at, "[{name}] modified_at 刷新");
+            assert_eq!(
+                b.list_versions(&m.id).await.unwrap().len(),
+                1,
+                "[{name}] set_status 应落一条版本快照"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_entities_return_none_or_err() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            assert!(b.get_memory("nope").await.unwrap().is_none(), "[{name}]");
+            assert!(
+                b.get_transcript("nope").await.unwrap().is_none(),
+                "[{name}]"
+            );
+            assert!(
+                b.update_memory("nope", &nm("v1"), "human:hjx", "r")
+                    .await
+                    .is_err(),
+                "[{name}]"
+            );
+            assert!(
+                b.set_status("nope", MemoryStatus::Active, "human:hjx", "r")
+                    .await
+                    .is_err(),
+                "[{name}]"
+            );
+        }
+    }
+
+    /// T-C4（T6-M1 TOCTOU 收口）：archived 守卫在写点原子判定，被拒写连同
+    /// 版本快照一并回滚；缺 id 的错误种类保持 NotFound。
+    #[tokio::test]
+    async fn update_and_set_status_guard_archived_atomically() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let m = b.add_memory(&nm("v1")).await.unwrap();
+            b.set_status(&m.id, MemoryStatus::Archived, "human:hjx", "归档")
+                .await
+                .unwrap();
+
+            // 稳态保持：整体更新携带的 status 与行一致（archived→archived）放行
+            let mut same = nm("v2-archived");
+            same.status = MemoryStatus::Archived;
+            let m2 = b
+                .update_memory(&m.id, &same, "human:hjx", "归档后改正文")
+                .await
+                .unwrap();
+            assert_eq!(m2.status, MemoryStatus::Archived, "[{name}]");
+            assert_eq!(m2.body, "v2-archived", "[{name}]");
+
+            // 竞态本体：归档前 get 的过期合并值整体写回 → 原子拒绝，快照回滚
+            let stale = nm("v3-stale-pending");
+            let versions_before = b.list_versions(&m.id).await.unwrap().len();
+            let err = b
+                .update_memory(&m.id, &stale, "human:hjx", "edit via PATCH")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_ref::<CoreError>(),
+                    Some(CoreError::IllegalTransition(_))
+                ),
+                "[{name}] 过期合并写应被 IllegalTransition 拒绝（得 {err}）"
+            );
+            let got = b.get_memory(&m.id).await.unwrap().unwrap();
+            assert_eq!(
+                got.status,
+                MemoryStatus::Archived,
+                "[{name}] 被拒写不得复活归档行"
+            );
+            assert_eq!(got.body, "v2-archived", "[{name}] 被拒写不得改动正文");
+            assert_eq!(
+                b.list_versions(&m.id).await.unwrap().len(),
+                versions_before,
+                "[{name}] 被拒写的版本快照随事务回滚"
+            );
+
+            // set_status 同守卫：archived→active 拒；archived→archived 幂等放行
+            let err = b
+                .set_status(&m.id, MemoryStatus::Active, "human:hjx", "复活未遂")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_ref::<CoreError>(),
+                    Some(CoreError::IllegalTransition(_))
+                ),
+                "[{name}]"
+            );
+            assert_eq!(
+                b.get_memory(&m.id).await.unwrap().unwrap().status,
+                MemoryStatus::Archived,
+                "[{name}]"
+            );
+            b.set_status(&m.id, MemoryStatus::Archived, "human:hjx", "幂等归档")
+                .await
+                .unwrap();
+
+            // 缺 id 的错误种类保持 NotFound（api 层 404 语义的根）
+            assert!(
+                matches!(
+                    b.update_memory("nope", &nm("x"), "human:hjx", "r")
+                        .await
+                        .unwrap_err()
+                        .downcast_ref::<CoreError>(),
+                    Some(CoreError::NotFound(_))
+                ),
+                "[{name}]"
+            );
+            assert!(
+                matches!(
+                    b.set_status("nope", MemoryStatus::Active, "human:hjx", "r")
+                        .await
+                        .unwrap_err()
+                        .downcast_ref::<CoreError>(),
+                    Some(CoreError::NotFound(_))
+                ),
+                "[{name}]"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn versions_and_rollback_restores() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let m = b.add_memory(&nm("第一版正文：使用 pnpm")).await.unwrap();
+            let v2 = nm("第二版正文：改用 bun");
+            b.update_memory(&m.id, &v2, "human:hjx", "改写")
+                .await
+                .unwrap();
+            b.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 矛盾")
+                .await
+                .unwrap();
+
+            // 版本链升序 + actor/reason 原样；未知 id → 空
+            let vs = b.list_versions(&m.id).await.unwrap();
+            let nos: Vec<i64> = vs.iter().map(|(n, ..)| *n).collect();
+            assert_eq!(nos, vec![1, 2], "[{name}]");
+            assert_eq!(vs[0].1, "human:hjx", "[{name}]");
+            assert_eq!(vs[0].2.as_deref(), Some("改写"), "[{name}]");
+            assert_eq!(vs[1].1, "dream", "[{name}]");
+            assert!(vs.iter().all(|(_, _, _, at)| !at.is_empty()), "[{name}]");
+            assert!(
+                b.list_versions("nope").await.unwrap().is_empty(),
+                "[{name}]"
+            );
+
+            // rollback 到 v1：内容与状态整体还原、版本链 +1
+            let restored = b.rollback_memory(&m.id, 1, "human:hjx").await.unwrap();
+            assert_eq!(restored.body, "第一版正文：使用 pnpm", "[{name}]");
+            assert_eq!(
+                restored.status,
+                MemoryStatus::Pending,
+                "[{name}] 快照含原状态"
+            );
+            assert_eq!(
+                b.list_versions(&m.id).await.unwrap().len(),
+                3,
+                "[{name}] rollback 前的当前行再快照一条"
+            );
+
+            // 回滚到不存在的版本 → NotFound（含版本号）
+            let err = b.rollback_memory(&m.id, 99, "human:hjx").await.unwrap_err();
+            assert!(err.to_string().contains("99"), "[{name}] {err:#}");
+        }
+    }
+
+    // ---- dream_state / 向量 ----
+
+    #[tokio::test]
+    async fn dream_state_roundtrip() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            assert_eq!(
+                b.get_dream_state("encode_watermark").await.unwrap(),
+                None,
+                "[{name}]"
+            );
+            b.set_dream_state("encode_watermark", "01jdz0aaaaaaaaaaaaaaaaaaaaaa")
+                .await
+                .unwrap();
+            b.set_dream_state("encode_watermark", "01jdz0bbbbbbbbbbbbbbbbbbbbbb")
+                .await
+                .unwrap();
+            assert_eq!(
+                b.get_dream_state("encode_watermark")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("01jdz0bbbbbbbbbbbbbbbbbbbbbb"),
+                "[{name}] UPSERT 覆盖语义"
+            );
+            assert_eq!(
+                b.get_dream_state("other_key").await.unwrap(),
+                None,
+                "[{name}]"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn vectors_roundtrip_upsert_and_missing_scan() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let m1 = b.add_memory(&nm("连接池记忆正文")).await.unwrap();
+            let m2 = b.add_memory(&nm("构建工具记忆正文")).await.unwrap();
+            let m3 = b.add_memory(&nm("无向量记忆正文")).await.unwrap();
+
+            // 初始：全部缺向量（按 id 升序）
+            let missing = b.memories_without_vector(10).await.unwrap();
+            assert_eq!(missing.len(), 3, "[{name}]");
+            let mut sorted = missing.clone();
+            sorted.sort();
+            assert_eq!(missing, sorted, "[{name}] 缺向量扫描按 id 升序");
+
+            b.upsert_vector(&m1.id, 2, &[0.99, 0.1]).await.unwrap();
+            b.upsert_vector(&m2.id, 2, &[0.1, 0.99]).await.unwrap();
+
+            let all = b.get_all_vectors().await.unwrap();
+            assert_eq!(all.len(), 2, "[{name}]");
+            for (id, dim, v) in &all {
+                assert_eq!(*dim, 2, "[{name}]");
+                if id == &m1.id {
+                    assert_eq!(v, &vec![0.99, 0.1], "[{name}]");
+                } else {
+                    assert_eq!(id, &m2.id, "[{name}]");
+                    assert_eq!(v, &vec![0.1, 0.99], "[{name}]");
+                }
+            }
+
+            // upsert 覆盖（同 memory_id 整行覆盖）：同维度换值
+            b.upsert_vector(&m1.id, 2, &[0.0, 0.5]).await.unwrap();
+            let all = b.get_all_vectors().await.unwrap();
+            assert_eq!(all.len(), 2, "[{name}] 覆盖不得新增行");
+            let (_, dim, v) = all.iter().find(|(id, ..)| id == &m1.id).unwrap();
+            assert_eq!(*dim, 2, "[{name}]");
+            assert_eq!(v, &vec![0.0, 0.5], "[{name}]");
+
+            // dim 与 vec 长度不符 → 拒绝（防写坏行）
+            assert!(
+                b.upsert_vector(&m3.id, 2, &[0.1]).await.is_err(),
+                "[{name}] dim != vec.len 应拒绝"
+            );
+
+            // 缺向量扫描只剩 m3；limit=0 → 空
+            assert_eq!(
+                b.memories_without_vector(10).await.unwrap(),
+                vec![m3.id.clone()],
+                "[{name}]"
+            );
+            assert!(
+                b.memories_without_vector(0).await.unwrap().is_empty(),
+                "[{name}]"
+            );
+        }
+    }
+
+    // ---- 快照（trait 契约：产物存在非空；恢复语义各后端独测） ----
+
+    #[tokio::test]
+    async fn snapshot_file_exists_nonempty() {
+        let h = harness().await;
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("snap.out");
+        for (name, b) in &h.cases {
+            if *name == "pg" && !tool_runs(&dump_bin()) {
+                eprintln!(
+                    "skip-warn [pg]: pg_dump（{}）不可用，快照断言跳过；\
+                     可 brew install libpq 并把 bin 加入 PATH 或设 PG_DUMP_BIN",
+                    dump_bin()
+                );
+                continue;
+            }
+            b.add_memory(&nm("快照非空断言正文")).await.unwrap();
+            b.snapshot_to(&dst).await.unwrap();
+            let meta = std::fs::metadata(&dst).unwrap();
+            assert!(meta.is_file() && meta.len() > 0, "[{name}] 快照应落盘非空");
+        }
+    }
+
+    // ---- PG 独有：迁移双轨 / 维度 / pg_dump 恢复 ----
+
+    /// schema_migrations 双轨等价：空库（drop schema 模拟）connect 建全链
+    /// v1..v4 并逐版记账；重连幂等（版本不重跑、数据不动）。
+    #[tokio::test]
+    async fn pg_migrates_fresh_schema_and_reconnect_idempotent() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，PG 迁移用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        {
+            let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
+            sqlx::query("DROP SCHEMA public CASCADE")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("CREATE SCHEMA public")
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+        }
+        let s = PgStore::connect(&dsn, 2)
+            .await
+            .expect("空库 connect 应建全链 v1..v4");
+        let versions: Vec<i64> =
+            sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
+                .fetch_all(&s.pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.try_get::<i64, _>(0).unwrap())
+                .collect();
+        assert_eq!(versions, vec![1, 2, 3, 4], "逐版记账");
+        let m = s.add_memory(&nm("全链迁移后的首条记忆")).await.unwrap();
+        s.upsert_vector(&m.id, 2, &[0.99, 0.1]).await.unwrap();
+
+        // 重连幂等：IF NOT EXISTS 空转，数据不动
+        drop(s);
+        let s2 = PgStore::connect(&dsn, 2).await.unwrap();
+        assert_eq!(
+            s2.list_memories(None, None, None, 10, 0)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "重连不得丢数据"
+        );
+        assert_eq!(s2.get_all_vectors().await.unwrap().len(), 1);
+    }
+
+    /// 前向降级守卫：schema_migrations 出现未来版本 → 拒绝连接（含两个
+    /// 版本号），且绝不回写版本号。
+    #[tokio::test]
+    async fn pg_rejects_future_schema_version() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，降级守卫用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let s = PgStore::connect(&dsn, 2).await.unwrap();
+        sqlx::query("INSERT INTO schema_migrations (version) VALUES ($1)")
+            .bind(SCHEMA_VERSION + 1)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        let err = match PgStore::connect(&dsn, 2).await {
+            Ok(_) => panic!("未来版本必须拒绝降级连接"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        let max: i64 = sqlx::query("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
+            .fetch_one(&s.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert_eq!(max, SCHEMA_VERSION + 1, "拒开后不得改写 schema_migrations");
+        sqlx::query("DELETE FROM schema_migrations WHERE version = $1")
+            .bind(SCHEMA_VERSION + 1)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        assert!(msg.contains("拒绝降级"), "消息应说明拒绝降级：{msg}");
+        assert!(
+            msg.contains(&format!("{}", SCHEMA_VERSION + 1)),
+            "应含库版本 {}：{msg}",
+            SCHEMA_VERSION + 1
+        );
+        assert!(
+            msg.contains(&format!("{SCHEMA_VERSION}")),
+            "应含程序支持版本 {SCHEMA_VERSION}：{msg}"
+        );
+    }
+
+    /// R-M3-6：dims 在 connect 固定——upsert 携不同维度 → 明确报错
+    /// （SQLite 版 dim 逐行可变是单文件实现细节，PG 侧由建表 typmod 收口）。
+    #[tokio::test]
+    async fn pg_upsert_vector_rejects_dim_mismatch() {
+        let Some((s, _g)) = pg_only().await else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，维度用例跳过");
+            return;
+        };
+        let m = s.add_memory(&nm("维度不符拒绝写入的记忆")).await.unwrap();
+        s.upsert_vector(&m.id, 2, &[0.5, 0.5]).await.unwrap();
+        let err = s
+            .upsert_vector(&m.id, 3, &[0.0, 0.5, 1.0])
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("dims"),
+            "R-M3-6 维度不符应明确报错：{err:#}"
+        );
+    }
+
+    /// R-M3-5：pg_dump -Fc 产物非空；pg_restore 进 lingtai_test_restore
+    /// 后读回快照前行（pg_dump/pg_restore 缺失 → skip-warn，两态皆合法）。
+    #[tokio::test]
+    async fn pg_snapshot_dump_and_restore() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，快照用例跳过");
+            return;
+        };
+        let dump = dump_bin();
+        let restore = std::env::var("PG_RESTORE_BIN").unwrap_or_else(|_| "pg_restore".into());
+        if !tool_runs(&dump) || !tool_runs(&restore) {
+            eprintln!(
+                "skip-warn: {dump}/{restore} 不可用（本机未装 client 工具），\
+                 快照恢复用例跳过"
+            );
+            return;
+        }
+        let _g = PG_GUARD.lock().await;
+        let store = PgStore::connect(&dsn, 2).await.unwrap();
+        store.truncate_for_test().await.unwrap();
+        store.add_memory(&nm("快照恢复记忆甲")).await.unwrap();
+        store.add_memory(&nm("快照恢复记忆乙")).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dump_path = dir.path().join("lingtai-test.dump");
+        store.snapshot_to(&dump_path).await.unwrap();
+        assert!(
+            dump_path.is_file() && std::fs::metadata(&dump_path).unwrap().len() > 0,
+            "dump 产物应落盘非空"
+        );
+
+        // scratch 库清零（重建 public + vector 扩展）后 pg_restore 读回
+        let restore_dsn = std::env::var("LINGTAI_TEST_PG_RESTORE_DSN").unwrap_or_else(|_| {
+            dsn.rsplit_once('/')
+                .map(|(prefix, _)| format!("{prefix}/lingtai_test_restore"))
+                .unwrap_or_else(|| dsn.clone())
+        });
+        {
+            let pool = sqlx::PgPool::connect(&restore_dsn)
+                .await
+                .expect("lingtai_test_restore 库应已预建");
+            sqlx::query("DROP SCHEMA public CASCADE")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("CREATE SCHEMA public")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+        }
+        // 不用 --exit-on-error：client/server 版本错配时会话 SET 可被忽略
+        // （如 PG18 客户端对 PG16 服务端的 transaction_timeout），是否真
+        // 恢复成功以读回断言为准；非"ignored"类失败硬拒。
+        let out = tokio::process::Command::new(&restore)
+            .arg("--dbname")
+            .arg(&restore_dsn)
+            .arg("--no-owner")
+            .arg("--no-privileges")
+            .arg(&dump_path)
+            .output()
+            .await
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() && !stderr.contains("errors ignored on restore") {
+            panic!("pg_restore 失败：{stderr}");
+        }
+        let s2 = PgStore::connect(&restore_dsn, 2).await.unwrap();
+        let mems = s2.list_memories(None, None, None, 10, 0).await.unwrap();
+        assert_eq!(mems.len(), 2, "恢复库应读回快照前的两条记忆");
+        assert!(
+            mems.iter().any(|m| m.body == "快照恢复记忆甲"),
+            "恢复内容应原样：{mems:?}"
+        );
+    }
+}

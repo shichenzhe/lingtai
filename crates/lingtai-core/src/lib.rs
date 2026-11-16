@@ -1,7 +1,8 @@
-//! lingtai-core 门面：组合存储后端（backend trait + sqlite 缺省实现）与
-//! 全文索引（index），提供 Markdown 导出、库快照与 scope 索引视图；llm 是
-//! OpenAI 兼容 chat/embedding 客户端（M2 起供提炼与向量召回使用）；vector
-//! 是向量召回部件（Embedder/Reranker + 余弦/RRF 纯函数，M2-9）。
+//! lingtai-core 门面：组合存储后端（backend trait + sqlite 缺省实现 +
+//! pg 团队部署实现，M3-2）与全文索引（index），提供 Markdown 导出、库快照
+//! 与 scope 索引视图；llm 是 OpenAI 兼容 chat/embedding 客户端（M2 起供
+//! 提炼与向量召回使用）；vector 是向量召回部件（Embedder/Reranker + 余弦/
+//! RRF 纯函数，M2-9）。
 //!
 //! 事实源是 `<data_dir>/lingtai.db`（M3 起数据面经 [`backend::StoreBackend`]
 //! async trait 收口，门面持 `Arc<dyn StoreBackend>`，SQLite 为内置缺省
@@ -18,6 +19,7 @@ pub mod export;
 pub mod index;
 pub mod llm;
 pub mod model;
+pub mod pg;
 pub mod sqlite;
 pub mod vector;
 

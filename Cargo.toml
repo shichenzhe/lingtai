@@ -31,6 +31,7 @@ csv = "1.4"
 notify = "8"
 notify-debouncer-full = "0.5"
 async-trait = "0.1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "json"] }
 rmcp = { version = "0.6", features = ["server", "client", "transport-child-process", "transport-io", "transport-streamable-http-server"] }
 lingtai-core = { path = "crates/lingtai-core" }
 lingtai-dream = { path = "crates/lingtai-dream" }

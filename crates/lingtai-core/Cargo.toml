@@ -19,6 +19,7 @@ tracing.workspace = true
 reqwest.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
+sqlx.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
