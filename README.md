@@ -198,7 +198,7 @@ watch_scope = "personal:default"       # `lingtai watch` 同步的 scope
 1. **编码级**（`encode_pass`）：以 `dream_state.encode_watermark` 水位扫描未处理的 transcripts，逐条（content 截断 24k chars）交 LLM 提炼为 episodic 记忆（pending、scope=`personal:<default_user>`），按 sources 中的 transcript 指针幂等判重（裁定 R-M2-3）。单条 LLM/解析失败计数跳过且水位推进（坏条不重试）；ChatClient 不可达整轮失败、水位不动、下轮重试同一批。
 2. **纠错级**（`audit_pass`，编码后同轮）：随机抽 `audit_sample` 条 active episodic 记忆（`ORDER BY RANDOM()`，无水位、每轮独立抽查），从 sources 的首个 `lt:t:<machine>:<date>:<id>` 指针取 transcript 原文（截断 24k chars）交 LLM 裁决：`contradictory` → 置 `conflict`（`set_status`，actor=`dream`，reason 前缀 `audit: `，旧行自动快照进 memory_versions，**只标记不删除**）；`consistent` / `unverifiable` 不动；transcript 缺失（指针悬空或无 `lt:t:` 来源）→ `skipped_no_transcript`。单条失败计数跳过，ChatClient 不可达整轮失败（无状态，下轮重新独立抽样）。
 3. **升级级**（`upgrade_pass`，M5，纠错后同轮）：每轮开头先做**批准对账**（裁定 R-M5-1：REST 批准端点保持纯状态翻转）——扫 active 且 sources 含 `lt:e:` 指针的 semantic，指针原件仍 active 则归档（`set_status(Archived)`，actor=`dream`，reason `upgraded to <semantic_id>`，版本链快照可回滚；幂等）。随后取最近 `upgrade_scan` 条 active episodic 窗口（无水位）：无 `lt:t:` 指针者不参与；`lt:e:<id>` 已被引用者跳过（`skipped_dup`，重跑幂等）；聚类（裁定 R-M5-4，实现取简——窗口成员全部有向量行则两两余弦 > 0.80 连通，否则整批退化 BM25 交叉检索近似：互为批内 top-5 且分超低阈才连边，等价由 LLM 兜底）；簇须跨 ≥2 个不同 session 的 transcript 指针（场景独立性，同会话重复不升格）；合格簇交 LLM 裁决，`upgrade=true` → 产出 **pending** semantic 提议（confidence 0.6、scope=簇成员多数 scope、sources=全部成员 `lt:e:<id>`）。**升级永不自动生效**：人工批准（置 active）后由下一轮对账归档原件——指针语义、幂等、可回滚。单簇失败（HTTP 4xx/5xx、坏 JSON/校验失败）计数跳过，ChatClient 不可达整轮失败（无状态，下轮重扫窗口）；`upgrade_scan = 0` 关闭升级级（含对账）。
-4. **归并级**（`merge_pass`，M5，升级后同轮）：取最近 `merge_scan` 条 active 记忆窗口（无水位、全类型全 scope；conflict/archived/pending 不参与）按（同 type、同 scope）分组，组内取近邻对——有向量行的成员走既有 KNN（k=3，type/scope/active 过滤随查询下推，R-M4-1），无向量行退化 BM25 交叉检索近似（实现取简，等价由 LLM 兜底）；去重对集逐对交 LLM 裁决 `{"equivalent": bool, "reason": "..."}`。`equivalent=true` → **后入者**（created_at 较晚）置 `conflict`（actor=`dream`，reason `merge candidate: ~<早者id>`，版本链快照可回滚）——裁定 R-M5-2：零新实体，复用 conflict 流，人工经 `/review` 冲突段终审，**dream 绝不自动归档**；被置位者下一轮自动退出 active 窗口，同对不会重复置位（幂等）。`equivalent=false`（近邻但不等价）→ near_miss：只计数并在 `dream.merge` 事件 payload 记对（早者/晚者 id + 依据），供人工翻。单对失败计数跳过，ChatClient 不可达整轮失败（无状态，下轮重扫窗口）；`merge_scan = 0` 关闭归并级。
+4. **归并级**（`merge_pass`，M5，升级后同轮）：取最近 `merge_scan` 条 active 记忆窗口（无水位、全类型全 scope；conflict/archived/pending 不参与）按（同 type、同 scope）分组，组内取近邻对——有向量行的成员走既有 KNN（k=3，type/scope/active 过滤随查询下推，R-M4-1），无向量行退化 BM25 交叉检索近似（实现取简，等价由 LLM 兜底）；去重对集逐对交 LLM 裁决 `{"equivalent": bool, "reason": "..."}`。`equivalent=true` → **后入者**（created_at 较晚）置 `conflict`（actor=`dream`，reason `merge candidate: ~<早者id>`，版本链快照可回滚）——裁定 R-M5-2：零新实体，复用 conflict 流，人工经 `/review` 冲突段终审，**dream 绝不自动归档**；被置位者下一轮自动退出 active 窗口，同对不会重复置位（幂等）。`equivalent=false`（近邻但不等价）→ near_miss：只计数并在 `dream.merge` 事件 payload 记对（早者/晚者 id + 依据），供人工翻。幂等机制两半：其一是状态过滤——被置位者下一轮自动退出 active 窗口，同对不会重复置位；其二是**人工否决不重提**——人工经 `/review` 把后入者翻回 active（误判裁决）后，`set_status` 刷新 modified_at 会把被否决者浮回窗口顶而文本未变，若无查重同一内容每轮重送重判、人工无限复读；归并级在近邻对集送 LLM 前按后入者版本链查重：链中已存在 `merge candidate: ~<该早者id>` 快照的对 = 曾提议且被否决，整对剔除（不送 LLM、不进报告计数、不落事件）；早者不同（历史 reason 指向别的 id）= 新对，照常送裁。单对失败计数跳过，ChatClient 不可达整轮失败（无状态，下轮重扫窗口）；`merge_scan = 0` 关闭归并级。
 
 四级各落一条 `dream.encode` / `dream.audit` / `dream.upgrade` / `dream.merge` 事件（actor=`dream`，报告字段入 payload；归并级 near_miss 对随 payload 落）；`audit_sample = 0` 关闭纠错级、`upgrade_scan = 0` 关闭升级级、`merge_scan = 0` 关闭归并级。
 
@@ -303,6 +303,31 @@ bash scripts/accept-m3.sh
 - [ ] `lingtai embed` 回填实测：重建向量表后执行 `lingtai embed`，确认缺向量行补齐、混合检索恢复向量路召回。
 
 脚本 A 段全绿 +（env 设时）B/C 段全绿 = **代码就绪**；真 PG 服务器部署清单项在完成前保持 **OPEN**。
+
+## M5 验收口径（检索加权与 dream 升级/归并）
+
+自动验收四段（全绿输出 `ALL PASS`、退出码 0；任一失败立即退出且信息带段落名；serve 与假 LLM stub 均用随机端口（空闲预检 + 冲突换端口重试）+ mktemp 数据目录，不触碰 `./data`；裁定 R-M5-8：sqlite 单后端即可——双后端等价已由 accept-m3 锁定，不设 PG 段）：
+
+```bash
+bash scripts/accept-m5.sh
+```
+
+stub 按 system prompt 分派四种固定回执（编码器/审计员/升格器/归并器；归并器按两条正文是否均含 `m5merge` 锚点判等价——脚本里只有归并链造的等价对含该锚点，其余近邻对一律判不等价）；`[search]` 三键与 `[dream]` `upgrade_scan`/`merge_scan` 全部吃缺省值（温和加权 0.2/0.2/τ30、升级窗口 2000、归并窗口 1000）——验收的就是缺省行为；`audit_sample = 0`（纠错级不掺和本脚本）。
+
+| 脚本段 | 覆盖 | 关键断言 |
+|---|---|---|
+| 1) 加权检索 | M5-T1：同分平手被 recency 信号重排 | 两条等长同构正文（仅甲/乙一字差）的语义记忆 BM25 精确平手；批准后只 get 触后入者（单条读取顺带刷新 `last_accessed_at`），先入者从未访问（NULL = 无 recency 信号）→ `/api/search` 缺省温和权重下刚访问者反超排前；启动日志含 `search weighting enabled`（缺省温和启用在位） |
+| 2) 升级链 | M5-T2：跨场景 episodic → 语义升格全链 | 两个不同 session 各归档一条 transcript（同机跨场景）→ encode 产出两条 pending episodic（`lt:t:` 指针）→ 批准 → 升级级聚类（BM25 互近邻退化路径）+ LLM 判 upgrade → pending semantic（confidence 0.6、sources=成员 `lt:e:` 指针）→ REST 批准（纯状态翻转，R-M5-1）→ **下一轮对账归档两原件**（版本链 reason `upgraded to <semantic_id>`）→ `lingtai gen` 产物含新规则标题与来源 id |
+| 3) 归并链 | M5-T3：等价对 → conflict → 人工终审 | 两条近同义语料批准后 → 归并级把**后入者**置 conflict（reason `merge candidate: ~<早者id>`，R-M5-2 零新实体；早者保留 active）→ `/review` 矛盾段可见 id 与 reason → UI 表单 `POST /ui/memories/{id}/status`（status=archived，PRG 303）采纳归并（保留早者）→ 详情页显示 archived |
+| 4) 幂等重跑 | 两级重扫零新建 | 记录全库 `(id,status)` 快照 → dream 再空转 ≥3 轮（无新 transcript、升级窗口无 active episodic、剩余近邻对全为 near_miss）→ 快照逐位不变（零新建、零新置位） |
+
+人工验收清单（真 LLM / 真实数据下的三段人工流）：
+
+- [ ] **升级提议的批准流**（待部署环境验证）：dream 产出 pending semantic 后——`/review` 待审段（或 `GET /api/memories?type=semantic&status=pending`）看到提议，按 sources 里的 `lt:e:<id>` 成员指针逐条读原 episodic 正文，人工确认是否"跨场景重复印证同一条规则"→ 认可则批准（active），下一轮 dream 对账自动归档全部原件、`lingtai gen` 开始收录该规则；不认可则驳回（archived），原件不动——升级永不自动生效，批准是唯一生效入口。
+- [ ] **归并 conflict 的裁决流**（待部署环境验证）：`/review` 矛盾段看到 reason `merge candidate: ~<早者id>` → 打开早者与后入者两条对比 → 确属重复：把后入者归档（详情页表单或 REST `status=archived`，采纳"保留早者"建议）；误判：翻回 active——此后该对不再重提（版本链查重，见上文 dream 节归并级的幂等说明）；也可先 PATCH 把双方信息合并到保留件再归档另一条。
+- [ ] **对账归档的回滚方式**（待部署环境验证）：升级后发现规则有误或原件仍需独立存在时——**先把升级 semantic 移出 active**（驳回 archived 或标 conflict），再从被归档原件的详情页"版本历史"回滚到 `upgraded to <id>` 落款之前的版本（UI `回滚到此版` 或 REST `POST /api/memories/{id}/rollback/{version_no}`——rollback 是 archived 复活的唯一正门）。顺序不能反：semantic 仍 active 时先回滚原件，下一轮对账会按幂等语义再次归档它。
+
+脚本 4 段全绿 = **代码就绪**；真 LLM 环境下的三段人工流清单项在完成前保持 **OPEN**。
 
 ## Known issues (M2)
 
