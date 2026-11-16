@@ -121,6 +121,69 @@ pub fn rrf_fuse(a: &[String], b: &[String], k: u32) -> Vec<(String, f32)> {
     out
 }
 
+// ---- M5-T1：检索 recency/confidence 加权 ----
+
+/// 检索加权配置（M5-T1，`[search]` 三键的核心侧形态；serve 启动注入，
+/// 门面缺省 = 全 0 关闭——未注入时检索行为与 M2-9 完全一致）。
+///
+/// 因子式 `score * (1 + recency_boost + w_c·confidence)` 只改相对序，
+/// 不改变召回集；任一键 ≤0 = 对应因子关闭（"0=关"）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SearchWeights {
+    /// recency 加权强度 w_r。
+    pub recency_weight: f64,
+    /// confidence 加权强度 w_c。
+    pub confidence_weight: f64,
+    /// recency 时间常数 τ（天）。
+    pub recency_tau_days: f64,
+}
+
+impl Default for SearchWeights {
+    fn default() -> Self {
+        Self {
+            recency_weight: 0.0,
+            confidence_weight: 0.0,
+            recency_tau_days: 0.0,
+        }
+    }
+}
+
+impl SearchWeights {
+    /// recency 因子是否生效：w_r>0 且 τ>0（任一 ≤0 即该因子关闭）。
+    pub fn recency_enabled(&self) -> bool {
+        self.recency_weight > 0.0 && self.recency_tau_days > 0.0
+    }
+
+    /// confidence 因子是否生效（w_c>0）。
+    pub fn confidence_enabled(&self) -> bool {
+        self.confidence_weight > 0.0
+    }
+
+    /// 全部因子关闭：调用方按旧行为短路（零额外元数据加载）。
+    pub fn all_disabled(&self) -> bool {
+        !self.recency_enabled() && !self.confidence_enabled()
+    }
+}
+
+/// recency 加权（纯函数）：`w_r * exp(-days_ago / τ)`（指数时间衰减）。
+/// - `days_ago ≤ 0`（刚访问，或时钟偏移出的未来值）按 0 天计
+///   （防 exp 正向放大）；
+/// - `w_r ≤ 0` 或 `τ ≤ 0` → 0.0（键 0=关；τ=0 兼作除零守卫）。
+pub fn recency_boost(last_accessed_days_ago: f64, w_r: f64, tau: f64) -> f64 {
+    if w_r <= 0.0 || tau <= 0.0 {
+        return 0.0;
+    }
+    let days = last_accessed_days_ago.max(0.0);
+    w_r * (-days / tau).exp()
+}
+
+/// 加权融合分（纯函数）：`rrf * (1.0 + boost + w_c * confidence)`。
+/// 乘性因子对 RRF 分与纯 BM25 分同构（BM25 纯路径同样适用，保持一致）；
+/// boost 由 [`recency_boost`] 算得，w_c 入参（0 = confidence 因子关）。
+pub fn weighted_score(rrf: f32, confidence: f32, boost: f32, w_c: f32) -> f32 {
+    rrf * (1.0 + boost + w_c * confidence)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,6 +252,92 @@ mod tests {
 
         // 两路皆空 → 空
         assert!(rrf_fuse(&[], &[], 60).is_empty());
+    }
+
+    // ---- M5-T1 纯函数：recency_boost / weighted_score ----
+
+    #[test]
+    fn recency_boost_hand_computed_and_guards() {
+        // 手算：w_r * exp(-days/τ)
+        approx(recency_boost(0.0, 0.2, 30.0) as f32, 0.2); // 刚访问 → w_r
+        approx(
+            recency_boost(30.0, 0.2, 30.0) as f32,
+            0.2 * (-1.0f64).exp() as f32,
+        );
+        approx(
+            recency_boost(60.0, 0.2, 30.0) as f32,
+            0.2 * (-2.0f64).exp() as f32,
+        );
+        // 单调衰减
+        assert!(recency_boost(0.0, 0.2, 30.0) > recency_boost(30.0, 0.2, 30.0));
+        assert!(recency_boost(30.0, 0.2, 30.0) > recency_boost(60.0, 0.2, 30.0));
+
+        // 关闭语义（键 0=关）：w_r ≤ 0 → 恒 0；τ ≤ 0 → 恒 0（τ=0 除零守卫）
+        assert_eq!(recency_boost(10.0, 0.0, 30.0), 0.0);
+        assert_eq!(recency_boost(10.0, 0.2, 0.0), 0.0);
+        assert_eq!(recency_boost(10.0, 0.2, -3.0), 0.0);
+        // 未来时间戳（时钟偏移）按 0 天计，不得 exp 正放大
+        approx(recency_boost(-5.0, 0.2, 30.0) as f32, 0.2);
+    }
+
+    #[test]
+    fn weighted_score_formula_and_zero_rrf() {
+        // rrf * (1 + boost + w_c * confidence)
+        approx(weighted_score(1.0, 0.5, 0.2, 0.2), 1.3);
+        approx(
+            weighted_score(1.0 / 61.0, 0.9, 0.2, 0.2),
+            (1.0 / 61.0) * (1.0 + 0.2 + 0.2 * 0.9),
+        );
+        // w_c = 0 → confidence 不参与
+        approx(weighted_score(1.0, 1.0, 0.3, 0.0), 1.3);
+        // boost = 0（未访问/关闭）→ 只剩 confidence 因子
+        approx(weighted_score(1.0, 0.5, 0.0, 0.2), 1.1);
+        // rrf = 0 → 0（乘性因子不无中生有）
+        assert_eq!(weighted_score(0.0, 1.0, 0.5, 0.2), 0.0);
+    }
+
+    #[test]
+    fn search_weights_default_off_and_per_key_gates() {
+        // 门面缺省 = 全 0 关闭（未注入时检索行为与 M2-9 完全一致）
+        let w = SearchWeights::default();
+        assert_eq!(
+            (w.recency_weight, w.confidence_weight, w.recency_tau_days),
+            (0.0, 0.0, 0.0)
+        );
+        assert!(w.all_disabled());
+        // 单键关闭：w_r>0 但 τ=0 → recency 关；w_r=0 → recency 关
+        assert!(
+            !SearchWeights {
+                recency_weight: 0.2,
+                confidence_weight: 0.0,
+                recency_tau_days: 0.0
+            }
+            .recency_enabled()
+        );
+        assert!(
+            !SearchWeights {
+                recency_weight: 0.0,
+                confidence_weight: 0.0,
+                recency_tau_days: 30.0
+            }
+            .recency_enabled()
+        );
+        // 全开
+        let on = SearchWeights {
+            recency_weight: 0.2,
+            confidence_weight: 0.2,
+            recency_tau_days: 30.0,
+        };
+        assert!(on.recency_enabled() && on.confidence_enabled() && !on.all_disabled());
+        // w_c=0 但 recency 开 → 非全关（仍需加载元数据算 boost）
+        assert!(
+            !SearchWeights {
+                recency_weight: 0.2,
+                confidence_weight: 0.0,
+                recency_tau_days: 30.0
+            }
+            .all_disabled()
+        );
     }
 
     // ---- Reranker（TEI /rerank 形状） ----

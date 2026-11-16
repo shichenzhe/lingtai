@@ -170,6 +170,11 @@ api_key = "sk-..."                        # 可选
 schedule_secs = 3600      # dream 调度间隔（秒）
 default_user = "default"  # 编码产出记忆的 scope 用户（personal:<user>）
 audit_sample = 20         # 纠错级每轮随机抽查条数（0 = 关闭纠错级）
+
+[search]                  # 检索加权（M5-T1；缺省即温和启用，整段可省）
+recency_weight = 0.2      # recency 加权强度 w_r（0 = 关 recency 因子）
+confidence_weight = 0.2   # confidence 加权强度 w_c（0 = 关 confidence 因子）
+recency_tau_days = 30     # recency 时间常数 τ，天（0 = 关 recency 因子）
 ```
 
 **客户端配置**（`~/.lingtai/config.toml`，`lingtai config` 命令管理；文件不存在则全默认；`env LINGTAI_URL` 可覆盖 `server_url`）：
@@ -199,8 +204,10 @@ watch_scope = "personal:default"       # `lingtai watch` 同步的 scope
 
 1. **两路召回**：BM25 top30 与向量余弦 top30。向量路对候选记忆按 MemFilter 过滤（type/scope 过滤 + active/pending 可见性——conflict/archived 不得经向量路浮现）。KNN pre-filter（M4 起，R-M4-1 双轨）：被过滤项占满 top-30 槽时窗口外的合格项照常召回——PG 侧把过滤下推进 KNN SQL（JOIN memories + 事务内 `SET LOCAL hnsw.iterative_scan = strict_order`，pgvector 0.8 迭代扫描语义），sqlite-vec 侧 over-fetch 迭代扩窗（k→3k→9k 上限，窗内过滤后仍不足即真不足）。旧的"过滤项占满 top-30 少召回"边界已修。
 2. **RRF 融合**：两路 id 列表按 `1/(60+rank)` 求和、降序（k=60）。
-3. **条件精排**：仅配置 `[llm.reranker]` 时，把融合序前 20 条送 TEI 形状的 `/rerank`（`{query, texts}` → `[{index, score}]`）改写顺序；rerank 失败仅 warn、保持融合序。非 TEI 形状的内网 rerank 服务暂不支持——不配置该段即不精排（defer，不阻塞）。
-4. **降级铁则**：未配置 `[llm.embedding]` → 等价纯 BM25；查询嵌入失败 → warn 后纯 BM25；任何检索失败不因向量路而放大。
+3. **recency/confidence 加权（M5-T1，缺省温和启用 0.2/0.2/τ30，R-M5-3）**：融合分（及纯 BM25 降级路径分）乘 `1 + w_r·exp(-距上次访问天数/τ) + w_c·confidence` 后**稳定重排**——只改相对序，不改召回集与 wire（`[search]` 三键见配置段；任一键 0 = 对应因子关闭，负值钳 0）。从未访问（`last_accessed_at` 为 NULL）无 recency 信号、不加成；精排窗取**加权后**的前 20 条。全 0 时序与分值与 M2-9 完全一致（core 门面缺省即全 0，serve 注入配置值）。锚测试语义：M2-T9 名次敏感断言按 spec §12.2-3 授权更新（本任务实测锚断言均为成员断言，零改动全绿）。
+4. **条件精排**：仅配置 `[llm.reranker]` 时，把（加权后的）融合序前 20 条送 TEI 形状的 `/rerank`（`{query, texts}` → `[{index, score}]`）改写顺序；rerank 失败仅 warn、保持加权序。非 TEI 形状的内网 rerank 服务暂不支持——不配置该段即不精排（defer，不阻塞）。
+5. **降级铁则**：未配置 `[llm.embedding]` → 等价纯 BM25（**同样加权**，一致性）；查询嵌入失败 → warn 后纯 BM25（同样加权）；任何检索失败不因向量路而放大。
+6. **命中回写（M5-T1）**：hybrid 命中 id 经 `StoreBackend::touch_accessed` **异步批量回写** `last_accessed_at`（`UPDATE ... WHERE id IN`，sqlite/PG 等价；收口在 `hybrid_search` 内部——REST `/api/search`、MCP `mem_search`、UI 搜索共用一处，不重复回写）；回写失败仅 warn、绝不阻塞或失败检索响应。`get` 单条读取的顺带刷新（M1 既有语义）保留，两写同值幂等。`lingtai local` 直连路径（不经 serve）不注入权重，保持 M1 行为。
 
 **嵌入时机**：REST `POST /api/memories` 与 MCP `mem_add` 在 add 成功后内联 await 重嵌（失败仅 warn——save 永不因嵌入失败而失败）；`PATCH` 改 title/body 后同样内联重新嵌入（覆盖向量行）；Web UI 编辑（`/ui/memories/{id}/edit`）与版本回滚（`/ui/memories/{id}/rollback`）在写成功后同样内联重嵌（失败仅 warn，不阻断 303 重定向）；`POST /api/memories/upsert-by-source`（watch 同步，服务端 mtime 仲裁）在 add/update 后同样内联嵌入（同内容 no-op 与陈旧拒更新两分支内容未变、不重嵌）；dream 编码级每条记忆 add 后 `tokio::spawn` 后台嵌入（批处理不串行等嵌入）。嵌入文本 = `title + 空行 + body`。
 

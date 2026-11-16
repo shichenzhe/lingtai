@@ -61,6 +61,11 @@ pub trait StoreBackend: Send + Sync {
     /// 按 id 读取记忆；命中时顺带刷新 last_accessed_at（返回值含刷新后的时间）。
     async fn get_memory(&self, id: &str) -> anyhow::Result<Option<Memory>>;
 
+    /// 批量回写 `last_accessed_at = now`（M5-T1：检索命中路径的异步回写，
+    /// `UPDATE ... WHERE id IN`；单条读取的刷新仍由 [`StoreBackend::get_memory`]
+    /// 承担，两写同值幂等）。空切片空转；未命中 id 静默忽略（不构成错误）。
+    async fn touch_accessed(&self, ids: &[String]) -> anyhow::Result<()>;
+
     /// 整体更新：同一事务内先把旧行快照写入 memory_versions（version_no 递增），
     /// 再改写全部内容字段；archived 守卫下沉 UPDATE 的 WHERE 原子判定。
     async fn update_memory(

@@ -46,3 +46,12 @@ keep = 24
 # schedule_secs = 3600      # dream 调度间隔（秒）
 # default_user = "default"  # 编码产出的默认 scope 用户（personal:<user>）
 # audit_sample = 20         # 纠错级每轮随机抽查的 active episodic 条数（0 = 关闭）
+
+# 检索加权（M5，整段可选；缺省即温和启用 0.2/0.2/τ30）：hybrid 融合分
+# （及纯 BM25 降级路径分）乘 1 + w_r·exp(-距上次访问天数/τ) + w_c·confidence
+# 后重排——只改相对序，不改召回集与 wire。任一键 0 = 对应因子关闭；
+# recency 信号取 last_accessed_at（检索命中异步回写 + get 单条刷新同源）。
+# [search]
+# recency_weight = 0.2      # recency 加权强度 w_r（0 = 关 recency 因子）
+# confidence_weight = 0.2   # confidence 加权强度 w_c（0 = 关 confidence 因子）
+# recency_tau_days = 30     # recency 时间常数 τ，天（0 = 关 recency 因子）

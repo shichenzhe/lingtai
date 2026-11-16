@@ -402,6 +402,22 @@ impl SqliteStore {
         .map_err(Into::into)
     }
 
+    /// 批量回写 last_accessed_at = now（M5-T1 检索命中路径的异步回写）。
+    /// 空切片空转（不构造 `IN ()`）；未命中 id 静默（幂等，不构成错误）。
+    pub(crate) fn touch_accessed(&self, ids: &[String]) -> anyhow::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let sql = format!("UPDATE memories SET last_accessed_at = ? WHERE id IN ({placeholders})");
+        let mut vals: Vec<String> = Vec::with_capacity(ids.len() + 1);
+        vals.push(now_rfc3339());
+        vals.extend(ids.iter().cloned());
+        let conn = self.inner.conn.lock().unwrap();
+        conn.execute(&sql, rusqlite::params_from_iter(vals))?;
+        Ok(())
+    }
+
     /// 整体更新：同一事务内先把旧行快照写入 memory_versions（version_no 递增），再改写全部内容字段。
     ///
     /// TOCTOU 收口（T-C4，T6-M1）：archived 守卫下沉进 UPDATE 的 WHERE 原子
@@ -986,6 +1002,12 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.get_memory(&id)).await
     }
 
+    async fn touch_accessed(&self, ids: &[String]) -> anyhow::Result<()> {
+        let store = self.clone();
+        let ids = ids.to_vec();
+        on_blocking_pool(move || store.touch_accessed(&ids)).await
+    }
+
     async fn update_memory(
         &self,
         id: &str,
@@ -1364,6 +1386,39 @@ mod tests {
         let got = s.get_memory(&m.id).unwrap().unwrap();
         assert_eq!(got.body, "会话中敲定 X 方案");
         assert!(got.last_accessed_at.is_some());
+    }
+
+    /// M5-T1：批量回写命中时间——只动传入 id、空切片空转、未知 id 静默。
+    /// 经 list_memories 读回（不经 get，避免其自带单条刷新污染观察）。
+    #[test]
+    fn touch_accessed_sets_only_requested_ids() {
+        let s = tmp_store();
+        let m1 = s.add_memory(&nm("回写甲")).unwrap();
+        let m2 = s.add_memory(&nm("回写乙")).unwrap();
+        let m3 = s.add_memory(&nm("不回写丙")).unwrap();
+
+        // 空切片 → Ok 空转（IN () 空列表不得构造非法 SQL）
+        s.touch_accessed(&[]).unwrap();
+        let mems = s.list_memories(None, None, None, 10, 0).unwrap();
+        assert!(mems.iter().all(|m| m.last_accessed_at.is_none()));
+
+        // 命中两条（含一条未知 id）：仅 m1/m2 落 last_accessed_at，未知 id 静默
+        s.touch_accessed(&[m1.id.clone(), "01NOPE".into(), m2.id.clone()])
+            .unwrap();
+        let mems = s.list_memories(None, None, None, 10, 0).unwrap();
+        let accessed_of = |id: &str| {
+            mems.iter()
+                .find(|m| m.id == id)
+                .unwrap()
+                .last_accessed_at
+                .clone()
+        };
+        let (t1, t2) = (accessed_of(&m1.id), accessed_of(&m2.id));
+        assert!(t1.is_some() && t2.is_some(), "传入 id 应回写");
+        assert!(accessed_of(&m3.id).is_none(), "未传入 id 不得回写");
+        // RFC3339 可解析（与 get 的单条刷新同形）
+        assert!(chrono::DateTime::parse_from_rfc3339(&t1.unwrap()).is_ok());
+        assert!(chrono::DateTime::parse_from_rfc3339(&t2.unwrap()).is_ok());
     }
 
     #[test]

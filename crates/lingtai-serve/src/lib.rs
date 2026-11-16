@@ -31,6 +31,7 @@ pub struct ServeConfig {
     pub backup: BackupCfg,
     pub llm: LlmCfg,
     pub dream: DreamCfg,
+    pub search: SearchCfg,
 }
 
 /// LLM 能力配置（M2 起可选；降级铁则：段缺失=能力关闭，不报错）。
@@ -92,6 +93,44 @@ pub struct BackupCfg {
     pub strategy: String,
     pub interval_secs: u64,
     pub keep: usize,
+}
+
+/// 检索加权配置（`[search]`，M5-T1 起可选；**缺省温和启用** 0.2/0.2/τ30，
+/// R-M5-3）：hybrid 融合分（及纯 BM25 降级路径分）乘
+/// `1 + w_r·exp(-days_ago/τ) + w_c·confidence` 后重排——只改相对序，
+/// 不改召回集与 wire。任一键 ≤0 = 对应因子关闭（"0=关"；负值钳 0）；
+/// recency 信号取 last_accessed_at（命中异步回写 + get 单条刷新同源）。
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct SearchCfg {
+    /// recency 加权强度 w_r（0 = 关 recency 因子）。
+    pub recency_weight: f64,
+    /// confidence 加权强度 w_c（0 = 关 confidence 因子）。
+    pub confidence_weight: f64,
+    /// recency 时间常数 τ，天（0 = 关 recency 因子；w_r>0 且 τ>0 才生效）。
+    pub recency_tau_days: f64,
+}
+
+impl Default for SearchCfg {
+    fn default() -> Self {
+        Self {
+            recency_weight: 0.2,
+            confidence_weight: 0.2,
+            recency_tau_days: 30.0,
+        }
+    }
+}
+
+impl SearchCfg {
+    /// 核心侧注入形态（负值钳 0——负 w_c 会把低置信排前，属配置错误，
+    /// 按 0 关闭处理）。
+    pub fn weights(&self) -> lingtai_core::vector::SearchWeights {
+        lingtai_core::vector::SearchWeights {
+            recency_weight: self.recency_weight.max(0.0),
+            confidence_weight: self.confidence_weight.max(0.0),
+            recency_tau_days: self.recency_tau_days.max(0.0),
+        }
+    }
 }
 
 impl Default for ServerCfg {
@@ -352,6 +391,20 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
             Err(e) => tracing::warn!(error = %e, "精排关闭：llm.reranker 配置无效"),
         }
     }
+    // 检索加权（M5-T1）：无条件注入（缺省即温和启用 0.2/0.2/τ30，R-M5-3；
+    // [search] 全 0 = 关闭——能力日志一行说明当前因子）
+    let weights = cfg.search.weights();
+    lt.set_search_weights(weights);
+    if weights.all_disabled() {
+        tracing::warn!("[search] 加权全 0：recency/confidence 因子关闭（原始 RRF/BM25 序）");
+    } else {
+        tracing::info!(
+            recency_weight = weights.recency_weight,
+            confidence_weight = weights.confidence_weight,
+            recency_tau_days = weights.recency_tau_days,
+            "search weighting enabled (M5-T1)"
+        );
+    }
     let default_scope = "personal:default".to_string();
     let backend = Arc::new(DirectBackend {
         lt: Arc::clone(&lt),
@@ -509,6 +562,43 @@ mod tests {
              model = \"bge-m3\"\ndims = 768\n",
         );
         assert_eq!(cfg.llm.embedding.as_ref().unwrap().dims, Some(768));
+    }
+
+    // ---- M5-T1：[search] 检索加权配置 ----
+
+    /// 缺省温和启用（R-M5-3：0.2/0.2/τ30）；段缺失 = 缺省（与显式全键等价）；
+    /// 显式覆盖生效；负值钳 0（键 0 = 对应因子关）。
+    #[test]
+    fn config_search_defaults_mild_and_overridable() {
+        assert_eq!(
+            ServeConfig::default().search,
+            SearchCfg {
+                recency_weight: 0.2,
+                confidence_weight: 0.2,
+                recency_tau_days: 30.0,
+            },
+            "缺省 = 温和启用（R-M5-3）"
+        );
+        // 段缺失 → 缺省（serde(default)，与既有段语义一致）
+        let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
+        assert_eq!(cfg.search, ServeConfig::default().search);
+        // 部分键覆盖：未给键取缺省
+        let cfg = parse_cfg("[search]\nrecency_weight = 0.5\n");
+        assert_eq!(cfg.search.recency_weight, 0.5);
+        assert_eq!(cfg.search.confidence_weight, 0.2);
+        assert_eq!(cfg.search.recency_tau_days, 30.0);
+        // 全键显式 0 = 全关
+        let cfg = parse_cfg(
+            "[search]\nrecency_weight = 0.0\nconfidence_weight = 0.0\nrecency_tau_days = 0.0\n",
+        );
+        assert!(cfg.search.weights().all_disabled());
+        // 负值钳 0（w_c 负值会把低置信排到前面，属配置错误 → 当 0 关闭）
+        let cfg = parse_cfg("[search]\nconfidence_weight = -0.3\nrecency_tau_days = -1\n");
+        assert_eq!(cfg.search.weights().confidence_weight, 0.0);
+        assert_eq!(cfg.search.weights().recency_tau_days, 0.0);
+        assert!(!cfg.search.weights().recency_enabled());
+        // 注入形态直查：缺省权重可算 recency（w_r>0 且 τ>0）
+        assert!(ServeConfig::default().search.weights().recency_enabled());
     }
 
     // ---- 冻结契约：config.example.toml 零生效键 ----

@@ -34,7 +34,7 @@ use crate::backend::{StoreBackend, VersionRow};
 use crate::index::{Indexer, MemFilter, SearchHit};
 use crate::model::{Memory, MemoryStatus, NewMemory};
 use crate::sqlite::SqliteStore;
-use crate::vector::{Embedder, Reranker, rrf_fuse};
+use crate::vector::{Embedder, Reranker, SearchWeights, recency_boost, rrf_fuse, weighted_score};
 
 /// hybrid 检索：BM25 与向量两路各自的召回条数。
 const HYBRID_RECALL: usize = 30;
@@ -61,6 +61,9 @@ pub struct Lingtai {
     embedder: RwLock<Option<Embedder>>,
     /// 精排器（None = 不精排，条件启用：仅 [llm.reranker] 配置时注入）。
     reranker: RwLock<Option<Reranker>>,
+    /// 检索加权（M5-T1）：缺省全 0 = 关闭（行为与 M2-9 完全一致）；
+    /// serve 启动按 `[search]` 注入（缺省温和启用 0.2/0.2/τ30，R-M5-3）。
+    search_weights: RwLock<SearchWeights>,
 }
 
 impl Lingtai {
@@ -152,6 +155,7 @@ impl Lingtai {
             data_dir: data_dir.to_path_buf(),
             embedder: RwLock::new(None),
             reranker: RwLock::new(None),
+            search_weights: RwLock::new(SearchWeights::default()),
         })
     }
 
@@ -237,6 +241,12 @@ impl Lingtai {
         *self.reranker.write().unwrap() = r;
     }
 
+    /// 注入检索加权（M5-T1；缺省 [`SearchWeights::default`] = 全 0 关闭）。
+    /// serve 启动按 `[search]` 注入；任一因子 ≤0 即该因子关（"0=关"）。
+    pub fn set_search_weights(&self, w: SearchWeights) {
+        *self.search_weights.write().unwrap() = w;
+    }
+
     /// 记忆的嵌入文本：title + 空行 + body（无标题即 body）。
     fn embed_text(m: &Memory) -> String {
         match m.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -273,12 +283,16 @@ impl Lingtai {
     /// 混合检索（M2-9 新查询面；同步 [`Self::search`] 为 M1 契约原样保留）：
     /// BM25 top30 与向量余弦 top30（候选记忆先按 MemFilter 过滤，向量得分
     /// M3-3 起经 [`StoreBackend::knn`] 由后端引擎下推）→
-    /// [`vector::rrf_fuse`](k=60) → reranker 有则对前 20 条精排 → limit 截断。
-    /// - embedder 为 `None` → 纯 BM25（与同步 search 等价）；
-    /// - 查询嵌入失败 → warn，降级为纯 BM25；
+    /// [`vector::rrf_fuse`](k=60) → M5-T1 recency/confidence 加权重排 →
+    /// reranker 有则对加权后的前 20 条精排 → limit 截断 → 命中 id 异步回写
+    /// last_accessed_at（失败仅 warn 不阻断）。
+    /// - embedder 为 `None` → 纯 BM25（与同步 search 等价，但**同样加权**——
+    ///   一致性，M5-T1）；
+    /// - 查询嵌入失败 → warn，降级为纯 BM25（同样加权）；
     /// - 查询向量维度与库内固定维度不符 → 明确报错（R-M3-6，不静默降级）；
-    /// - rerank 失败 → warn，保持融合序；
-    /// - conflict/archived 对任何查询不可见（与 Indexer 语义一致）。
+    /// - rerank 失败 → warn，保持加权序；
+    /// - conflict/archived 对任何查询不可见（与 Indexer 语义一致）；
+    /// - 加权全 0（门面缺省）→ 序与分值与 M2-9 完全一致（零额外开销）。
     ///
     /// 其中的同步 index 调用为短调用，直接内联（brief M2-9 约定；store 调用
     /// 经 async trait 走阻塞池）。
@@ -291,8 +305,10 @@ impl Lingtai {
         let limit = limit.max(1);
         let reranker = self.reranker.read().unwrap().clone();
         let Some(embedder) = self.embedder.read().unwrap().clone() else {
-            // 向量召回关闭：等价纯 BM25（M1 行为，wire 不变）
-            return self.search(q, f, limit);
+            // 向量召回关闭：等价纯 BM25 + 同样加权（M5-T1 一致性）
+            let hits = self.reweight_hits(self.search(q, f, limit)?, f).await;
+            self.touch_hits_async(&hits);
+            return Ok(hits);
         };
         // conflict/archived 显式过滤 → 同步语义即空结果，无需嵌入查询
         if matches!(
@@ -311,7 +327,9 @@ impl Lingtai {
             Ok(v) => v.into_iter().next().unwrap_or_default(),
             Err(e) => {
                 tracing::warn!(error = %e, "query embedding failed; hybrid search degrades to BM25");
-                return self.search(q, f, limit);
+                let hits = self.reweight_hits(self.search(q, f, limit)?, f).await;
+                self.touch_hits_async(&hits);
+                return Ok(hits);
             }
         };
 
@@ -340,13 +358,25 @@ impl Lingtai {
         });
         scored.truncate(HYBRID_RECALL);
 
-        // RRF 融合
+        // RRF 融合 → M5-T1 recency/confidence 加权重排（rerank 之前——
+        // 精排窗取**加权后**的前 RERANK_TOP 条）。乘性因子
+        // `rrf * (1 + w_r·exp(-days/τ) + w_c·conf)`：从未访问（无
+        // last_accessed_at）→ recency 无信号不加成；全 0 → 原序原分。
         let bm25_ids: Vec<String> = bm25.iter().map(|h| h.id.clone()).collect();
         let vec_ids: Vec<String> = scored.iter().map(|(_, id)| id.clone()).collect();
-        let fused = rrf_fuse(&bm25_ids, &vec_ids, RRF_K);
-        let fused_score: HashMap<&str, f32> =
-            fused.iter().map(|(id, s)| (id.as_str(), *s)).collect();
-        let mut order: Vec<String> = fused.iter().map(|(id, _)| id.clone()).collect();
+        let mut entries = rrf_fuse(&bm25_ids, &vec_ids, RRF_K);
+        let weights = *self.search_weights.read().unwrap();
+        if !weights.all_disabled() {
+            let now = chrono::Utc::now();
+            for (id, score) in &mut entries {
+                *score = Self::weighted_of(by_id.get(id.as_str()).copied(), *score, &weights, now);
+            }
+            // 降序稳定重排：平手保持融合序（a 路 BM25 在前）
+            entries.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        }
+        let score_by_id: HashMap<String, f32> =
+            entries.iter().map(|(id, s)| (id.clone(), *s)).collect();
+        let mut order: Vec<String> = entries.into_iter().map(|(id, _)| id).collect();
 
         // 条件精排：仅注入 reranker 时对前 RERANK_TOP 条改写顺序
         if let Some(rr) = reranker {
@@ -388,13 +418,13 @@ impl Lingtai {
         }
         order.truncate(limit);
 
-        // 组装 SearchHit：score 取 RRF 融合分；snippet 优先 BM25 高亮，
+        // 组装 SearchHit：score 取（加权后的）融合分；snippet 优先 BM25 高亮，
         // 纯向量命中的条目取正文前 100 字作纯文本摘要
         let bm25_by_id: HashMap<&str, &SearchHit> =
             bm25.iter().map(|h| (h.id.as_str(), h)).collect();
         let mut hits = Vec::with_capacity(order.len());
         for id in &order {
-            let score = fused_score.get(id.as_str()).copied().unwrap_or(0.0);
+            let score = score_by_id.get(id.as_str()).copied().unwrap_or(0.0);
             let snippet = match bm25_by_id.get(id.as_str()) {
                 Some(h) => h.snippet.clone(),
                 None => by_id
@@ -408,7 +438,100 @@ impl Lingtai {
                 snippet,
             });
         }
+        // M5-T1：命中 id 异步回写 last_accessed_at（收口点——REST search /
+        // MCP mem_search / UI 均经 hybrid_search，回写只此一处；失败仅
+        // warn，见 [`Self::touch_hits_async`]）
+        self.touch_hits_async(&hits);
         Ok(hits)
+    }
+
+    /// 单条加权：`base * (1 + recency_boost + w_c·conf)`（M5-T1）。
+    /// 记忆不在候选集（索引与底账瞬时不一致的防御路径）→ 原分返回；
+    /// 从未访问（`last_accessed_at` 为 NULL 或不可解析）→ recency 按
+    /// 衰减到底处理（boost=0，无信号不加成）。
+    fn weighted_of(
+        m: Option<&Memory>,
+        base: f32,
+        w: &SearchWeights,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> f32 {
+        let Some(m) = m else {
+            return base;
+        };
+        let boost = if w.recency_enabled() {
+            let days_ago = m
+                .last_accessed_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| {
+                    (now - t.with_timezone(&chrono::Utc)).num_milliseconds() as f64 / 86_400_000.0
+                })
+                .unwrap_or(f64::INFINITY);
+            recency_boost(days_ago, w.recency_weight, w.recency_tau_days)
+        } else {
+            0.0
+        };
+        weighted_score(
+            base,
+            m.confidence as f32,
+            boost as f32,
+            w.confidence_weight as f32,
+        )
+    }
+
+    /// 纯 BM25 路径的加权重排（M5-T1 一致性）：按 MemFilter 拉候选元数据
+    /// （confidence / last_accessed_at）乘因子后稳定降序。全 0 或空命中 →
+    /// 原样返回（零额外开销）；元数据加载失败 → warn 降级为不加权
+    /// （检索绝不因加权元数据缺失而失败——降级铁则）。
+    async fn reweight_hits(&self, mut hits: Vec<SearchHit>, f: &MemFilter) -> Vec<SearchHit> {
+        let weights = *self.search_weights.read().unwrap();
+        if weights.all_disabled() || hits.is_empty() {
+            return hits;
+        }
+        match self.load_candidates(f).await {
+            Ok(candidates) => {
+                let by_id: HashMap<&str, &Memory> =
+                    candidates.iter().map(|m| (m.id.as_str(), m)).collect();
+                let now = chrono::Utc::now();
+                for h in &mut hits {
+                    h.score = Self::weighted_of(
+                        by_id.get(h.id.as_str()).copied(),
+                        h.score,
+                        &weights,
+                        now,
+                    );
+                }
+                // 降序稳定重排：平手保持 BM25 序
+                hits.sort_by(|a, b| {
+                    b.score
+                        .partial_cmp(&a.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                hits
+            }
+            Err(e) => {
+                tracing::warn!(error = %e,
+                    "weighted ranking metadata unavailable; keeping BM25 order");
+                hits
+            }
+        }
+    }
+
+    /// 命中 id 异步回写 last_accessed_at（M5-T1，fire-and-forget）：克隆
+    /// store Arc 丢给后台任务，[`StoreBackend::touch_accessed`] 失败仅 warn
+    /// ——回写永不上抛、永不阻塞检索响应。空命中空转。
+    fn touch_hits_async(&self, hits: &[SearchHit]) {
+        if hits.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
+        let store = Arc::clone(&self.store);
+        tokio::spawn(async move {
+            if let Err(e) = store.touch_accessed(&ids).await {
+                tracing::warn!(error = %e,
+                    "touch_accessed failed; last_accessed_at stays stale (search unaffected)");
+            }
+        });
     }
 
     /// MemFilter → 向量路候选记忆（type/scope 过滤 + active|pending 可见性，
@@ -848,9 +971,12 @@ mod tests {
 #[cfg(test)]
 mod hybrid_tests {
     use super::{BackfillReport, Lingtai};
+    use crate::backend::VersionRow;
     use crate::index::MemFilter;
     use crate::llm::EmbedCfg;
-    use crate::model::{Memory, MemoryStatus, MemoryType, NewMemory};
+    use crate::model::{
+        Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript, TranscriptRecord,
+    };
     use crate::vector::{Embedder, Reranker};
     use serde_json::json;
     use wiremock::matchers::{body_json, method, path};
@@ -1435,5 +1561,541 @@ mod hybrid_tests {
         assert_eq!(rep.embedded, 0);
         assert_eq!(rep.errors, 3);
         assert!(lt.store.get_all_vectors().await.unwrap().is_empty());
+    }
+
+    // ---- M5-T1：检索 recency/confidence 加权 + 命中回写 ----
+
+    fn approx_f32(a: f32, b: f32) {
+        assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+    }
+
+    /// 同 RRF 分平手语料（hybrid 融合路）：A 仅 BM25 路 rank1（正文含查询
+    /// 短语、无向量行 → 向量路不可见），B 仅向量路 rank1（零 BM25 词重叠、
+    /// 向量近查询）→ 各 1/61 精确平手，融合序 a 路（BM25）在前。conf 双参。
+    ///
+    /// 查询嵌入走进程内假 embeddings 端点（非 wiremock）：wiremock 在本机
+    /// 高并发测试负载下存在同请求重复投递的计数竞态（环境态系统代理 +
+    /// 连接churn，实测 reqs 翻倍，M5-T1 排查记录），本用例只需"有一个
+    /// 可用的 /embeddings 应答"，确定性端点足够且零竞态面。
+    async fn tie_seed_fused(
+        conf_a: f64,
+        conf_b: f64,
+    ) -> (Lingtai, tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let mut ma = sem(None, "连接经常耗尽的问题排查汇总", "personal:hjx");
+        ma.confidence = conf_a;
+        let mut mb = sem(None, B_BODY, "personal:hjx");
+        mb.confidence = conf_b;
+        let a = lt.add(ma).await.unwrap();
+        let b = lt.add(mb).await.unwrap();
+        lt.store
+            .upsert_vector(&b.id, 2, &[0.99, 0.1])
+            .await
+            .unwrap();
+        let base = spawn_fake_embeddings([0.95, 0.15]);
+        lt.set_embedder(Some(embedder_for(&base)));
+        (lt, dir, a.id, b.id)
+    }
+
+    /// 进程内假 embeddings 端点：任意 POST 恒答固定二维向量
+    /// （`Connection: close`，逐连接应答；监听线程随测试进程结束）。
+    fn spawn_fake_embeddings(vec2: [f32; 2]) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let body = format!(
+                "{{\"data\":[{{\"index\":0,\"embedding\":[{},{}]}}]}}",
+                vec2[0], vec2[1]
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\
+                 content-length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            // 至多应答 8 个连接即收工（单测试内嵌入调用 ≤2 次，冗余上限）
+            for conn in listener.incoming().take(8) {
+                let Ok(mut conn) = conn else { return };
+                let _ = conn.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                // 最简读取：读到 headers 末尾且正文长度齐备即认为请求完整
+                let mut buf = [0u8; 8192];
+                let mut got = Vec::new();
+                loop {
+                    match conn.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => got.extend_from_slice(&buf[..n]),
+                        Err(_) => break,
+                    }
+                    if let Some(hdr_end) = find_header_end(&got) {
+                        let cl = content_length_of(&got[..hdr_end]).unwrap_or(0);
+                        if got.len() >= hdr_end + cl {
+                            break;
+                        }
+                    }
+                    if got.len() > 65_536 {
+                        break;
+                    }
+                }
+                let _ = conn.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    fn find_header_end(raw: &[u8]) -> Option<usize> {
+        raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+    }
+
+    fn content_length_of(headers: &[u8]) -> Option<usize> {
+        let s = String::from_utf8_lossy(headers).to_lowercase();
+        s.lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse().ok())
+    }
+
+    /// 同分 BM25 平手语料（无 embedder 的纯 BM25 路）：两正文等长同构、
+    /// 对查询「连接 耗尽」词频一致 → BM25 分精确相等，平手序 = 写入序
+    /// （A 先）。conf 双参（confidence 因子可造差）。
+    async fn bm25_tie_seed(conf: f64) -> (Lingtai, tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let mut ma = sem(None, "连接耗尽排查记录甲篇", "personal:hjx");
+        ma.confidence = conf;
+        let mut mb = sem(None, "连接耗尽排查记录乙篇", "personal:hjx");
+        mb.confidence = conf;
+        let a = lt.add(ma).await.unwrap();
+        let b = lt.add(mb).await.unwrap();
+        (lt, dir, a.id, b.id)
+    }
+
+    /// 读 last_accessed_at 不经 get（get 自带单条刷新，会污染观察）。
+    async fn accessed_map(lt: &Lingtai, ids: &[String]) -> Vec<bool> {
+        let mems = lt
+            .store
+            .list_memories(None, None, None, u32::MAX, 0)
+            .await
+            .unwrap();
+        ids.iter()
+            .map(|id| {
+                mems.iter()
+                    .find(|m| &m.id == id)
+                    .unwrap()
+                    .last_accessed_at
+                    .is_some()
+            })
+            .collect()
+    }
+
+    /// 权重全 0（门面缺省与显式注入两态）→ hybrid 与同步 search 的 id 序
+    /// **逐位一致**、分值原样（等价旧行为，M2-9 语义零漂移）。在无
+    /// embedder 的纯 BM25 路断言（两态同源同序，断言不依赖平手次序内部）。
+    #[tokio::test]
+    async fn weights_off_keeps_raw_order_and_scores() {
+        let (lt, _dir, _a_id, _b_id) = bm25_tie_seed(0.9).await;
+        let sync = lt.search("连接 耗尽", &MemFilter::default(), 10).unwrap();
+        assert_eq!(sync.len(), 2);
+        let sync_scores: Vec<f32> = sync.iter().map(|h| h.score).collect();
+        let hybrid = lt
+            .hybrid_search("连接 耗尽", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        // 门面缺省（未注入）→ 逐位一致
+        assert_eq!(
+            hybrid.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            sync.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            "缺省（全 0）：hybrid 序 = 纯 BM25 序（旧行为）"
+        );
+        for (h, s) in hybrid.iter().zip(sync_scores.iter()) {
+            approx_f32(h.score, *s);
+        }
+
+        // 显式全 0（τ=30 但 w_r=0、w_c=0）→ 同样逐位一致
+        let (lt, _dir, _a, _b) = bm25_tie_seed(0.9).await;
+        lt.set_search_weights(crate::vector::SearchWeights {
+            recency_weight: 0.0,
+            confidence_weight: 0.0,
+            recency_tau_days: 30.0,
+        });
+        let sync = lt.search("连接 耗尽", &MemFilter::default(), 10).unwrap();
+        let hybrid = lt
+            .hybrid_search("连接 耗尽", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            hybrid.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            sync.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            "显式全 0：hybrid 序 = 纯 BM25 序（旧行为）"
+        );
+        for (h, s) in hybrid.iter().zip(sync.iter().map(|h| h.score)) {
+            approx_f32(h.score, s);
+        }
+
+        // 融合路（同 RRF 分精确平手）缺省权重下：序 = 融合序（BM25 路
+        // 在前）、分值 = 原始 RRF 分（1/61，不加因子）
+        let (lt, _dir, a_id, b_id) = tie_seed_fused(0.9, 0.9).await;
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec![a_id.as_str(), b_id.as_str()],
+            "缺省（全 0）：同分平手按融合序（BM25 路在前）"
+        );
+        approx_f32(hits[0].score, 1.0 / 61.0);
+        approx_f32(hits[1].score, 1.0 / 61.0);
+    }
+
+    #[tokio::test]
+    async fn hybrid_recency_boost_ranks_recently_accessed_first_on_equal_rrf() {
+        // 同 RRF 分（各路各一条 rank1，精确平手）：B 被 get 刷新
+        // last_accessed_at、A 从未访问 → 温和缺省权重（0.2/0.2/30）下 B
+        // 反超；分值 = rrf * (1 + w_r·exp(0/τ) + w_c·conf)。
+        let (lt, _dir, a_id, b_id) = tie_seed_fused(0.9, 0.9).await;
+        lt.set_search_weights(crate::vector::SearchWeights {
+            recency_weight: 0.2,
+            confidence_weight: 0.2,
+            recency_tau_days: 30.0,
+        });
+        // 只触 B：get 单条刷新 last_accessed_at（A 保持 NULL → 无 recency 信号）
+        let _ = lt.get(&b_id).await.unwrap();
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec![b_id.as_str(), a_id.as_str()],
+            "同 RRF 分下，最近访问过的 B 应排到从未访问的 A 前"
+        );
+        approx_f32(hits[0].score, (1.0 / 61.0) * (1.0 + 0.2 + 0.2 * 0.9));
+        approx_f32(hits[1].score, (1.0 / 61.0) * (1.0 + 0.2 * 0.9));
+    }
+
+    #[tokio::test]
+    async fn hybrid_tau_zero_disables_recency_factor_only() {
+        // 单键关闭（τ=0 → recency 因子关；w_r>0 仍关）：conf 同 0.9 →
+        // 因子全同乘（1+0.18），精确平手不被打破，融合序保持。
+        let (lt, _dir, a_id, b_id) = tie_seed_fused(0.9, 0.9).await;
+        lt.set_search_weights(crate::vector::SearchWeights {
+            recency_weight: 0.2, // w_r>0 但 τ=0：recency 仍关（键 0=关）
+            confidence_weight: 0.2,
+            recency_tau_days: 0.0,
+        });
+        let _ = lt.get(&b_id).await.unwrap();
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec![a_id.as_str(), b_id.as_str()],
+            "τ=0 → recency 因子关闭，精确平手保持融合序"
+        );
+        approx_f32(hits[0].score, (1.0 / 61.0) * (1.0 + 0.2 * 0.9));
+        approx_f32(hits[1].score, (1.0 / 61.0) * (1.0 + 0.2 * 0.9));
+    }
+
+    #[tokio::test]
+    async fn hybrid_confidence_weight_ranks_high_confidence_first_on_equal_rrf() {
+        // confidence 加权：A（BM25 路）conf 0.1、B（向量路）conf 1.0，
+        // 均未访问 → 同 RRF 分精确平手被 w_c 因子打破，B 前
+        // （全 0 时不参与的对照见 weights_off 用例的融合路段）。
+        let (lt, _dir, a_id, b_id) = tie_seed_fused(0.1, 1.0).await;
+        lt.set_search_weights(crate::vector::SearchWeights {
+            recency_weight: 0.2,
+            confidence_weight: 0.2,
+            recency_tau_days: 30.0,
+        });
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec![b_id.as_str(), a_id.as_str()],
+            "同 RRF 分下，高 confidence 应排前"
+        );
+        approx_f32(hits[0].score, (1.0 / 61.0) * (1.0 + 0.2 * 1.0));
+        approx_f32(hits[1].score, (1.0 / 61.0) * (1.0 + 0.2 * 0.1));
+    }
+
+    #[tokio::test]
+    async fn bm25_pure_path_weighted_consistently() {
+        // 无 embedder 的纯 BM25 路（embedder None / 嵌入失败降级）同样加权
+        // （一致性）：BM25 精确平手（等长同构正文、同词频）下——
+        // ① recency：B 被 get 刷新、A 未访问 → B 反超；
+        // ② confidence：conf 甲 0.1 / 乙 1.0 → 乙反超；
+        // ③ 全 0 → 平手保持写入序（A 先，等价旧行为）。
+        let (lt, _dir, _a_id, b_id) = bm25_tie_seed(0.9).await;
+        lt.set_search_weights(crate::vector::SearchWeights {
+            recency_weight: 0.2,
+            confidence_weight: 0.2,
+            recency_tau_days: 30.0,
+        });
+        let _ = lt.get(&b_id).await.unwrap();
+        let hits = lt
+            .hybrid_search("连接 耗尽", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].id, b_id, "BM25 纯路径：最近访问的 B 反超");
+
+        let (lt, _dir, _a_id, b_id) = bm25_tie_seed_diff_conf().await;
+        lt.set_search_weights(crate::vector::SearchWeights {
+            recency_weight: 0.2,
+            confidence_weight: 0.2,
+            recency_tau_days: 30.0,
+        });
+        let hits = lt
+            .hybrid_search("连接 耗尽", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(hits[0].id, b_id, "BM25 纯路径：高 confidence 反超");
+
+        let (lt, _dir, _a_id, _b_id) = bm25_tie_seed(0.9).await;
+        let sync = lt.search("连接 耗尽", &MemFilter::default(), 10).unwrap();
+        let hybrid = lt
+            .hybrid_search("连接 耗尽", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            hybrid.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            sync.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            "权重全 0：hybrid 序 = 纯 BM25 序（旧行为；平手次序随索引段合并\
+             时序而定，断言只锚定两态一致，不锚定具体次序）"
+        );
+    }
+
+    /// BM25 平手语料（conf 甲 0.1 / 乙 1.0）。
+    async fn bm25_tie_seed_diff_conf() -> (Lingtai, tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let mut ma = sem(None, "连接耗尽排查记录甲篇", "personal:hjx");
+        ma.confidence = 0.1;
+        let mut mb = sem(None, "连接耗尽排查记录乙篇", "personal:hjx");
+        mb.confidence = 1.0;
+        let a = lt.add(ma).await.unwrap();
+        let b = lt.add(mb).await.unwrap();
+        (lt, dir, a.id, b.id)
+    }
+
+    #[tokio::test]
+    async fn hybrid_search_touches_hit_last_accessed_asynchronously() {
+        // 命中 id 异步回写 last_accessed_at（fire-and-forget）；未命中 id
+        // 不回写。轮询等待 spawned UPDATE 落库（经 list_memories 读，
+        // 不经 get 以免其自带刷新干扰观察）。
+        let (lt, _dir, a_id, b_id) = bm25_tie_seed(0.9).await;
+        let outsider = lt
+            .add(sem(None, "完全无关的正文内容一条", "personal:hjx"))
+            .await
+            .unwrap();
+        let hits = lt
+            .hybrid_search("连接 耗尽", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+
+        let ids = vec![a_id.clone(), b_id.clone(), outsider.id.clone()];
+        let mut seen = None;
+        for _ in 0..100 {
+            let m = accessed_map(&lt, &ids).await;
+            if m[..2] == [true, true] {
+                seen = Some(m);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let seen = seen.expect("2s 内回写应落库（异步不阻塞但最终生效）");
+        assert!(!seen[2], "未命中 id 不得回写");
+    }
+
+    #[tokio::test]
+    async fn touch_accessed_failure_warns_but_search_succeeds() {
+        // 回写失败仅 warn：TouchFailBackend（touch_accessed 恒 Err，其余
+        // 委托 sqlite）下 hybrid 照常返回命中——检索永不因回写失败而失败。
+        let dir = tempfile::tempdir().unwrap();
+        let inner =
+            crate::sqlite::SqliteStore::open_with_dims(&dir.path().join("lingtai.db"), 2).unwrap();
+        let lt = Lingtai::open_with_backend(
+            dir.path(),
+            std::sync::Arc::new(TouchFail {
+                inner: std::sync::Arc::new(inner),
+            }),
+        )
+        .await
+        .unwrap();
+        let mut m = sem(None, "连接耗尽排查记录甲篇", "personal:hjx");
+        m.confidence = 0.9;
+        lt.add(m).await.unwrap();
+        lt.set_search_weights(crate::vector::SearchWeights {
+            recency_weight: 0.2,
+            confidence_weight: 0.2,
+            recency_tau_days: 30.0,
+        });
+
+        // 加权路径照常（元数据加载成功）；回写失败不影响结果
+        let hits = lt
+            .hybrid_search("连接 耗尽", &MemFilter::default(), 10)
+            .await
+            .expect("回写失败不得阻断检索");
+        assert_eq!(hits.len(), 1);
+        // 给 spawned 失败回写一个跑到的机会（仅验证不 panic / 不影响结果）
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let hits2 = lt
+            .hybrid_search("连接 耗尽", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(hits2.len(), 1);
+    }
+
+    /// 委托包装：touch_accessed 恒 Err，其余全量转发 sqlite 后端
+    /// （失败注入专用，M5-T1 回写降级铁则测试）。
+    struct TouchFail {
+        inner: std::sync::Arc<crate::sqlite::SqliteStore>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::backend::StoreBackend for TouchFail {
+        async fn add_memory(&self, m: &NewMemory) -> anyhow::Result<Memory> {
+            crate::backend::StoreBackend::add_memory(self.inner.as_ref(), m).await
+        }
+        async fn get_memory(&self, id: &str) -> anyhow::Result<Option<Memory>> {
+            crate::backend::StoreBackend::get_memory(self.inner.as_ref(), id).await
+        }
+        async fn update_memory(
+            &self,
+            id: &str,
+            m: &NewMemory,
+            actor: &str,
+            reason: &str,
+        ) -> anyhow::Result<Memory> {
+            crate::backend::StoreBackend::update_memory(self.inner.as_ref(), id, m, actor, reason)
+                .await
+        }
+        async fn set_status(
+            &self,
+            id: &str,
+            status: MemoryStatus,
+            actor: &str,
+            reason: &str,
+        ) -> anyhow::Result<Memory> {
+            crate::backend::StoreBackend::set_status(self.inner.as_ref(), id, status, actor, reason)
+                .await
+        }
+        async fn list_memories(
+            &self,
+            type_: Option<&MemoryType>,
+            status: Option<&MemoryStatus>,
+            scope: Option<&str>,
+            limit: u32,
+            offset: u32,
+        ) -> anyhow::Result<Vec<Memory>> {
+            crate::backend::StoreBackend::list_memories(
+                self.inner.as_ref(),
+                type_,
+                status,
+                scope,
+                limit,
+                offset,
+            )
+            .await
+        }
+        async fn list_versions(&self, id: &str) -> anyhow::Result<Vec<VersionRow>> {
+            crate::backend::StoreBackend::list_versions(self.inner.as_ref(), id).await
+        }
+        async fn rollback_memory(
+            &self,
+            id: &str,
+            version_no: i64,
+            actor: &str,
+        ) -> anyhow::Result<Memory> {
+            crate::backend::StoreBackend::rollback_memory(
+                self.inner.as_ref(),
+                id,
+                version_no,
+                actor,
+            )
+            .await
+        }
+        async fn append_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
+            crate::backend::StoreBackend::append_transcript(self.inner.as_ref(), t).await
+        }
+        async fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
+            crate::backend::StoreBackend::upsert_transcript(self.inner.as_ref(), t).await
+        }
+        async fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>> {
+            crate::backend::StoreBackend::get_transcript(self.inner.as_ref(), id).await
+        }
+        async fn unprocessed_transcripts(
+            &self,
+            after_id: Option<&str>,
+            limit: u32,
+        ) -> anyhow::Result<Vec<TranscriptRecord>> {
+            crate::backend::StoreBackend::unprocessed_transcripts(
+                self.inner.as_ref(),
+                after_id,
+                limit,
+            )
+            .await
+        }
+        async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
+            crate::backend::StoreBackend::random_active_episodic(self.inner.as_ref(), n).await
+        }
+        async fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
+            crate::backend::StoreBackend::get_dream_state(self.inner.as_ref(), key).await
+        }
+        async fn set_dream_state(&self, key: &str, value: &str) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::set_dream_state(self.inner.as_ref(), key, value).await
+        }
+        async fn upsert_vector(
+            &self,
+            memory_id: &str,
+            dim: usize,
+            vec: &[f32],
+        ) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::upsert_vector(self.inner.as_ref(), memory_id, dim, vec)
+                .await
+        }
+        async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {
+            crate::backend::StoreBackend::get_all_vectors(self.inner.as_ref()).await
+        }
+        async fn knn(
+            &self,
+            query_vec: &[f32],
+            k: usize,
+            filter: &crate::backend::KnnFilter,
+        ) -> anyhow::Result<Vec<(String, f32)>> {
+            crate::backend::StoreBackend::knn(self.inner.as_ref(), query_vec, k, filter).await
+        }
+        async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {
+            crate::backend::StoreBackend::memories_without_vector(self.inner.as_ref(), limit).await
+        }
+        async fn memories_by_source(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+            crate::backend::StoreBackend::memories_by_source(self.inner.as_ref(), prefix).await
+        }
+        async fn append_event(&self, e: &NewEvent) -> anyhow::Result<String> {
+            crate::backend::StoreBackend::append_event(self.inner.as_ref(), e).await
+        }
+        async fn list_recent_events(
+            &self,
+            limit: u32,
+        ) -> anyhow::Result<Vec<(String, String, String, String)>> {
+            crate::backend::StoreBackend::list_recent_events(self.inner.as_ref(), limit).await
+        }
+        async fn snapshot_to(&self, dst: &std::path::Path) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::snapshot_to(self.inner.as_ref(), dst).await
+        }
+        fn snapshot_suffix(&self) -> &'static str {
+            crate::backend::StoreBackend::snapshot_suffix(self.inner.as_ref())
+        }
+        fn backend_name(&self) -> &'static str {
+            crate::backend::StoreBackend::backend_name(self.inner.as_ref())
+        }
+        async fn touch_accessed(&self, _ids: &[String]) -> anyhow::Result<()> {
+            anyhow::bail!("touch boom (injected failure)")
+        }
     }
 }

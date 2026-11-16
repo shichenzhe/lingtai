@@ -345,6 +345,20 @@ impl StoreBackend for PgStore {
         row.map(|r| row_to_memory(&r)).transpose()
     }
 
+    /// 批量回写 last_accessed_at = now（M5-T1 检索命中路径的异步回写；
+    /// 与 sqlite 侧 `IN (...)` 语义等价）。空切片空转；未命中 id 静默。
+    async fn touch_accessed(&self, ids: &[String]) -> anyhow::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        sqlx::query("UPDATE memories SET last_accessed_at = now() WHERE id = ANY($1)")
+            .bind(ids.to_vec())
+            .execute(&self.pool)
+            .await
+            .context("touch accessed")?;
+        Ok(())
+    }
+
     /// 整体更新：同一事务内先 [`snapshot_old_version`]，再条件更新
     /// （archived 守卫下沉 WHERE 原子判定，零行受影响 → IllegalTransition，
     /// 事务随早退回滚——被拒写的版本快照一并撤销）。
@@ -1307,6 +1321,49 @@ mod dual_tests {
                 got.last_accessed_at.is_some(),
                 "[{name}] get 应刷新 last_accessed_at"
             );
+        }
+    }
+
+    /// M5-T1：批量回写命中时间双后端等价——只动传入 id、空切片空转、
+    /// 未知 id 静默；时间戳 RFC3339 可解析且贴 now（1 天窗内）。
+    /// 经 list_memories 读回（不经 get，避免其自带单条刷新污染观察）。
+    #[tokio::test]
+    async fn touch_accessed_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let m1 = b.add_memory(&nm("回写甲")).await.unwrap();
+            let m2 = b.add_memory(&nm("回写乙")).await.unwrap();
+            let m3 = b.add_memory(&nm("不回写丙")).await.unwrap();
+
+            // 空切片 → Ok 空转
+            b.touch_accessed(&[]).await.unwrap();
+            let mems = b.list_memories(None, None, None, 10, 0).await.unwrap();
+            assert!(
+                mems.iter().all(|m| m.last_accessed_at.is_none()),
+                "[{name}] 空切片不得回写任何行"
+            );
+
+            // 命中两条（含一条未知 id）：仅 m1/m2 落 last_accessed_at
+            b.touch_accessed(&[m1.id.clone(), "01NOPE".into(), m2.id.clone()])
+                .await
+                .unwrap();
+            let mems = b.list_memories(None, None, None, 10, 0).await.unwrap();
+            let accessed_of = |id: &str| {
+                mems.iter()
+                    .find(|m| m.id == id)
+                    .unwrap()
+                    .last_accessed_at
+                    .clone()
+            };
+            assert!(accessed_of(&m3.id).is_none(), "[{name}] 未传入 id 不得回写");
+            for id in [&m1.id, &m2.id] {
+                let t = accessed_of(id)
+                    .unwrap_or_else(|| panic!("[{name}] 传入 id {id} 应回写 last_accessed_at"));
+                let t = chrono::DateTime::parse_from_rfc3339(&t)
+                    .unwrap_or_else(|e| panic!("[{name}] 非 RFC3339：{t}（{e}）"));
+                let delta = (Utc::now() - t.with_timezone(&Utc)).num_seconds().abs();
+                assert!(delta < 86_400, "[{name}] 回写时间应贴 now（得 {delta}s）");
+            }
         }
     }
 
