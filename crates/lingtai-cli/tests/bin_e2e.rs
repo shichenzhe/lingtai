@@ -57,6 +57,42 @@ async fn export_works_while_index_lock_held() {
     assert!(dir.path().join("index/meta.json").exists());
 }
 
+/// T4-M1 回归：数据目录没有 `lingtai.db` 时（如 PG 后端的 data_dir，或任意
+/// 未初始化目录）`lingtai export` 必须**报错退出**——不得静默新建空库导出
+/// 空树（R-M3-10：`lingtai export` 是 sqlite 专属，PG 逃生舱 = pg_dump 快照）。
+#[test]
+fn export_fails_fast_on_missing_sqlite_db() {
+    let dir = tempfile::tempdir().unwrap(); // 空数据目录：无 lingtai.db
+    let out = tempfile::tempdir().unwrap();
+    let out_path = out.path().join("export"); // 尚不存在的导出目录
+    let st = std::process::Command::new(env!("CARGO_BIN_EXE_lingtai"))
+        .args(["export", "--data-dir"])
+        .arg(dir.path())
+        .args(["--out"])
+        .arg(&out_path)
+        .output()
+        .expect("spawn lingtai export");
+    let stderr = String::from_utf8_lossy(&st.stderr);
+    assert!(
+        !st.status.success(),
+        "缺 lingtai.db 应报错退出而非导出空树；stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("不是 sqlite 后端库或未初始化"),
+        "报错应指明目录形态：{stderr}"
+    );
+    assert!(
+        stderr.contains("pg_dump"),
+        "报错应指引 PG 逃生舱 pg_dump：{stderr}"
+    );
+    // 零残留：不得静默新建 lingtai.db，也不得创建导出目录
+    assert!(
+        !dir.path().join("lingtai.db").exists(),
+        "export 不得静默新建空 lingtai.db"
+    );
+    assert!(!out_path.exists(), "报错退出不得留下导出目录");
+}
+
 /// F2 回归：gateway_bind 端口被占（本机已有另一 local 实例）时，
 /// `lingtai local` 不得整体退出——stdio MCP server 应照常完成 initialize
 /// 握手；stdio 结束（stdin EOF）时进程仍以 0 退出。

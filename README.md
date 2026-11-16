@@ -2,11 +2,11 @@
 
 > 灵台清明，万念有序。
 
-LingTai 是面向个人与团队的 Agent 记忆中枢服务：以 SQLite 为唯一事实源沉淀记忆与会话底账（transcripts），经 MCP/REST 统一供 Claude Code、Codex、Cursor 等客户端检索与写入；会话只注入 ≤200 行记忆索引，细节由 Agent 按需深读。
+LingTai 是面向个人与团队的 Agent 记忆中枢服务：以可插拔存储后端（**缺省 SQLite** 单机零配置；团队部署可切 PostgreSQL + pgvector，M3 起）为唯一事实源沉淀记忆与会话底账（transcripts），经 MCP/REST 统一供 Claude Code、Codex、Cursor 等客户端检索与写入；会话只注入 ≤200 行记忆索引，细节由 Agent 按需深读。
 
 ## 架构总览
 
-五层结构：**L0 底账层**为 SQLite（WAL），存 memories / memory_versions / transcripts / events / mem_vec（向量缓存，v5 起为 sqlite-vec vec0 虚拟表），配快照备份与 Markdown 导出逃生舱；**L1 服务层**是 `lingtai serve`（REST + MCP streamable-http + 只读 Web UI + 备份循环），为唯一写入点，检索基于 tantivy BM25（jieba 中文分词），配置 `[llm.embedding]` 后升级为混合检索（BM25 + 向量余弦 + RRF 融合 + 条件精排，M2-9）；**L2 提炼层**（后续里程碑）做会话流水→情景→语义/程序的离线提炼与纠错；**L3 适配层**面向 Claude Code / Codex / Cursor 等，MCP 为主、文件标准兜底（本仓库交付 `lingtai local` 本地网关与 Claude Code 接入物）；**L4 治理层**（后续里程碑）做资产化、所有权与 ACL。索引目录与导出 Markdown 均为可随时重建的视图，损坏即重建。
+五层结构：**L0 底账层**为可插拔存储后端（M3 起 `StoreBackend` 契约：**缺省 SQLite**（WAL）单机零配置；团队部署可切 **PostgreSQL**（pgvector），部署模板见 `config.server.example.toml`），存 memories / memory_versions / transcripts / events / 向量缓存（sqlite 侧 `mem_vec`（sqlite-vec vec0 虚拟表）、PG 侧 `memory_vectors`（pgvector HNSW）），配快照备份（sqlite `.db` / PG `.dump`）与 Markdown 导出逃生舱（sqlite 专属，R-M3-10）；**L1 服务层**是 `lingtai serve`（REST + MCP streamable-http + 只读 Web UI + 备份循环），为唯一写入点，检索基于 tantivy BM25（jieba 中文分词），配置 `[llm.embedding]` 后升级为混合检索（BM25 + 向量余弦 + RRF 融合 + 条件精排，M2-9）；**L2 提炼层**（后续里程碑）做会话流水→情景→语义/程序的离线提炼与纠错；**L3 适配层**面向 Claude Code / Codex / Cursor 等，MCP 为主、文件标准兜底（本仓库交付 `lingtai local` 本地网关与 Claude Code 接入物）；**L4 治理层**（后续里程碑）做资产化、所有权与 ACL。索引目录与导出 Markdown 均为可随时重建的视图，损坏即重建。
 
 Workspace 布局（cargo workspace，Rust 1.85 / edition 2024）：
 
@@ -47,7 +47,7 @@ export LINGTAI_URL=http://127.0.0.1:8420
 ./target/release/lingtai doctor   # 连通性自检（REST + MCP 握手；失败退出码 1）
 ```
 
-`lingtai export` 可随时把数据目录导出为 Markdown 树（逃生舱，不走 REST，直接读 `--data-dir`）。
+`lingtai export` 可随时把数据目录导出为 Markdown 树（逃生舱，不走 REST，直接读 `--data-dir`）。sqlite 专属（R-M3-10）：数据目录须已有 `lingtai.db`，缺失时**报错退出**（不静默新建空库导出空树）；PG 后端的逃生舱 = pg_dump 快照。
 
 ## Claude Code 接入
 
@@ -82,7 +82,7 @@ transcript 归档语义（M2 起）：`kind="transcript"` 的 capture（SessionE
 | `lingtai search <QUERY>` | `--type <TYPE>`、`--scope <SCOPE>`、`--limit <N>`（缺省 20）、`--csv`、`--json` | 全文检索；默认表格输出（id/类型/状态/标题或摘要，含 id 列可 grep），`--csv`/`--json` 切换格式（同给时 --json 优先） |
 | `lingtai get <ID>` | | 按 id 读取单条记忆，打印 JSON；未命中退出码 1 |
 | `lingtai index` | `--scope <SCOPE>`（缺省 `personal:default`）、`--max-lines <N>`（缺省 200） | 打印 scope 索引视图（MEMORY.md 列表文本，原文无前后缀） |
-| `lingtai export` | `--out <DIR>`（缺省 `./export`）、`--data-dir <DIR>`（缺省 `./data`） | 直连数据目录导出 Markdown（不走 REST） |
+| `lingtai export` | `--out <DIR>`（缺省 `./export`）、`--data-dir <DIR>`（缺省 `./data`） | 直连数据目录导出 Markdown（不走 REST）；sqlite 专属——缺 `lingtai.db` 报错退出，PG 逃生舱 = pg_dump（R-M3-10） |
 | `lingtai gen` | `--target <agents-md\|cursor-rules>`（必填）、`--out <PATH>`、`--scope <SCOPE>` | 从 active 记忆生成 Agent 规则文件（走 REST，见下节） |
 | `lingtai config` | `init` / `show` / `set <KEY> <VALUE>` | 客户端配置管理（key：`server_url`、`gateway_bind`、`memory_dir`、`watch_scope`，写 `[client]` section） |
 | `lingtai doctor` | | 连通性检测：GET `/api/index` + POST `/mcp` initialize 握手，表格输出 OK/FAIL；任一失败退出码 1 |
@@ -264,6 +264,33 @@ bash scripts/accept-m2.sh
 
 脚本 4 段全绿 = **代码就绪**；spec §10 的 M2 判定标准在上述 3 个部署环境清单项完成前保持 **OPEN**。
 
+## M3 验收口径（双后端存储抽象）
+
+自动验收三段（全绿输出 `ALL PASS`、退出码 0；失败信息带段落名；serve 随机端口 + mktemp 数据目录，PG 段自建 `lingtai_accept_<pid>` 独立库并自清——库/进程/临时目录零残留）：
+
+```bash
+# PG 段可选：挂 LINGTAI_ACCEPT_PG_DSN（独立于 cargo 测试的 LINGTAI_TEST_PG_DSN，
+# 验收自建独立库，不碰共享测试库）；未设只 SKIP 不 FAIL（R-M3-4）
+export LINGTAI_ACCEPT_PG_DSN='postgres://lingtai:lingtai@127.0.0.1:15432/lingtai_test'
+bash scripts/accept-m3.sh
+```
+
+| 脚本段 | 覆盖 | 关键断言 |
+|---|---|---|
+| A) sqlite 后端（永远跑） | 存储抽象不回归：显式 `backend = "sqlite"` 下核心链原样成立 | 启动能力日志 `storage=sqlite vectors=sqlite-vec`；save→search 命中→PATCH 编辑→status 批准→gen AGENTS.md 含条目（标题 + `> 来源: <id>`）→快照 `backups/lingtai-*.db` 存在 |
+| B) PG 后端（env 门控） | StoreBackend 的 PG 实现走同一 wire（R-M3-4/7） | 脚本自建 `lingtai_accept_<pid>` 库 + `CREATE EXTENSION vector`，`backend = "postgres"` 起 serve（能力日志 `storage=postgres vectors=pgvector`）→ **与段 A 完全相同的断言序列** → 快照产物 `backups/lingtai-*.dump` 非空（pg_dump 缺失仅此断言 SKIP 提示，同时核对启动日志的「快照不可用」warn）；收尾 `DROP DATABASE ... WITH (FORCE)` |
+| C) 两后端等价抽检 | 同输入序列两库行为一致 | 3 条不同 type 记忆各自 status 流转（semantic 批准 / procedural 批准→矛盾→裁决 / feedback 批准→归档）+ 一次 PATCH 编辑，分别打两库 → `GET /api/memories/{id}` 响应逐字段一致（id/时间戳除外——两库各自生成 ULID 与写入时刻，且 PG 微秒/SQLite 纳秒精度差）；scope 列表归一化后集合一致 |
+
+人工验收清单（真 PG 服务器部署项；本机容器路径已由脚本 B/C 段覆盖）：
+
+- [ ] 真 PG 服务器部署（**待部署环境验证**）：安装 PostgreSQL 15+ → 建库与专用角色（角色需 CREATEDB 或由 DBA 预建库）→ 拷贝 `config.server.example.toml` 改 dsn → `lingtai serve --config` 启动 → 确认启动日志出现 `storage=postgres vectors=pgvector`（需 `-l info`）。
+- [ ] pgvector 扩展安装（R-M3-3 前提）：Debian/Ubuntu `apt install postgresql-16-pgvector`，或直接用 `pgvector/pgvector:pg16` 镜像；连接角色有 `CREATE EXTENSION` 权限或 DBA 预建 `CREATE EXTENSION vector`——服务端缺失时 serve 启动明确报错，不降级。
+- [ ] pg_dump 前提（快照逃生舱）：部署机 PATH 有 pg_dump 且版本不低于服务端大版本（`apt install postgresql-client`；macOS `brew install libpq` 后把 `/opt/homebrew/opt/libpq/bin` 加入 PATH，或设 `PG_DUMP_BIN` 指路）。缺失仅快照不可用：启动单次 warn + 备份循环逐轮跳过，读写检索不受影响。
+- [ ] HNSW/dims 换模型重建向量表：换不同维度的嵌入模型时——先停 serve → PG 侧 `DROP TABLE memory_vectors`（HNSW 索引随表消亡）、sqlite 侧删 `mem_vec` → `[llm.embedding] dims` 改为新模型输出维度 → 重启 serve（按新 dims 建表）→ `lingtai embed` 全量回填（幂等）。维度在开库时固定，查询向量不符明确报错（R-M3-6）。
+- [ ] `lingtai embed` 回填实测：重建向量表后执行 `lingtai embed`，确认缺向量行补齐、混合检索恢复向量路召回。
+
+脚本 A 段全绿 +（env 设时）B/C 段全绿 = **代码就绪**；真 PG 服务器部署清单项在完成前保持 **OPEN**。
+
 ## Known issues (M2)
 
 - ~~Stop hook 每轮对话结束都全量上传 transcripts（长会话累计为 O(n²) 流量）~~ 已于 M2-2 解决：hook 换到 `SessionEnd`（会话真正结束才上传一次），且服务端 capture 按 `(machine, session_id)` upsert 去重（库迁移 v2 清存量重复行 + 唯一索引），旧版 Stop hook / PreCompact 期间的重复上传也不再累积行。
@@ -315,6 +342,6 @@ max_pool = 8
 **行为口径**：
 
 - `backend = "postgres"` 而 dsn 缺失/连不上（或 backend 拼错）→ 启动**明确报错退出**，绝不静默回退 sqlite（连错库比报错更糟，R-M3-1）。
-- 启动能力日志一行：`storage=postgres vectors=pgvector`（sqlite 侧为 `storage=sqlite vectors=sqlite-vec`）——后端在用哪个引擎看这行日志。`lingtai doctor` 不探测后端（连通性检查保持 M2 形态不动，避免扩 wire 面）。
+- 启动能力日志一行：`storage=postgres vectors=pgvector`（sqlite 侧为 `storage=sqlite vectors=sqlite-vec`）——后端在用哪个引擎看这行日志；注意日志缺省 `warn` 级，该行需 `lingtai serve -l info`（或 `--log-level info`）启动才可见。`lingtai doctor` 不探测后端（连通性检查保持 M2 形态不动，避免扩 wire 面）。
 - 快照产物按后端命名：sqlite `backups/lingtai-*.db`（`VACUUM INTO`）、postgres `backups/lingtai-*.dump`（`pg_dump -Fc`）；备份轮转对两种后缀统一计数（sqlite→pg 迁移期同目录共存也不漏删）。
 - `[llm.embedding] dims`（可选，缺省 1024 = bge-m3 口径）传给两后端建/校验向量表（R-M3-6）：维度在开库时固定，查询向量与库内不符明确报错；**须与嵌入模型实际输出一致**，否则嵌入写入被拒。切维度需重建向量缓存（sqlite 删 `mem_vec` 重建 / PG 重建库后 `lingtai embed` 回填）。

@@ -69,7 +69,7 @@ fn main() -> anyhow::Result<()> {
             cli::commands::index::execute(scope, max_lines, cli.config.as_deref())?
         }
         Command::Export { out, data_dir } => {
-            let root = cli::commands::serve::export_cmd(out.as_deref(), data_dir.as_deref())?;
+            let root = cli::commands::export::export_cmd(out.as_deref(), data_dir.as_deref())?;
             println!("{}", root.display());
         }
         Command::Gen { target, out, scope } => {

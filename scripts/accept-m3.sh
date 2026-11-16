@@ -1,0 +1,356 @@
+#!/usr/bin/env bash
+# LingTai M3 验收：存储抽象双后端（Task 5；Ruling R-M3-4/7/10）。
+# 三段全绿输出 ALL PASS、退出码 0；任一失败立即退出且信息带段落名。
+#   A) sqlite 后端（永远跑）   显式 backend="sqlite" 起 serve → 核心链抽测：
+#                             save→search 命中→PATCH 编辑→status 批准→
+#                             gen 产 AGENTS.md 含条目→快照 lingtai-*.db 存在
+#   B) PG 后端（挂 LINGTAI_ACCEPT_PG_DSN） 脚本自建 lingtai_accept_<pid> 独立库
+#                             （CREATE EXTENSION vector；收尾 WITH (FORCE) DROP，
+#                             零残留），backend="postgres" 起 serve → 与段 A
+#                             完全相同的断言序列 → 快照产物 lingtai-*.dump 非空。
+#                             env 未设 → SKIP(PG) 不 FAIL（R-M3-4：内网开发机未必
+#                             有 PG）；pg_dump 不在 PATH → 仅段 B 快照断言 SKIP 提示
+#                             （改断言启动日志有"快照不可用"warn）
+#   C) 两后端等价抽检          同输入序列（3 条不同 type 记忆各自 status 流转 +
+#                             一次 PATCH 编辑）分别打两库 → GET /api/memories/{id}
+#                             响应逐字段 diff 一致（id 与时间戳字段除外——两库各自
+#                             生成 ULID/写入时刻，且 PG 微秒/SQLite 纳秒精度差，
+#                             T3 已记录）；另比对 scope 列表归一化集合
+# 说明：serve 用随机端口（空闲预检 + 冲突换端口重试，沿 accept-m2）；mktemp 数据
+#       目录，不触碰 ./data；PG 段用独立 env（与 cargo 测试的 LINGTAI_TEST_PG_DSN
+#       区分——验收自建自清独立库，不碰共享测试库）。
+# §0 工具链门禁（T-C2，沿 accept-m2）：fmt --check 与 clippy -D warnings 先于
+#       功能段跑——风格/静态告警不清零，后面的功能验收没有意义（fails fast）。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+BIN="$PWD/target/debug/lingtai"
+WORK=$(mktemp -d)
+mkdir -p "$WORK/data-sqlite" "$WORK/data-pg"
+
+PG_DSN="${LINGTAI_ACCEPT_PG_DSN:-}"
+PG_DB=""
+
+SRV_A=""
+SRV_B=""
+cleanup() { # 杀尽子进程并回收，再清 PG 独立库与临时目录（全收，零残留）
+  kill ${SRV_A:-} ${SRV_B:-} 2>/dev/null || true
+  wait ${SRV_A:-} ${SRV_B:-} 2>/dev/null || true
+  if [ -n "$PG_DB" ]; then
+    psql "$PG_DSN" -c "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null 2>&1 \
+      || echo "（警告：清理 PG 库 $PG_DB 失败，请手工 DROP）" >&2
+  fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+echo "== 0) 工具链门禁（fmt --check + clippy -D warnings）=="
+cargo fmt --all -- --check \
+  || { echo "FAIL(0 工具链门禁): cargo fmt 有未格式化块（跑 cargo fmt --all 后重试）"; exit 1; }
+cargo clippy --workspace --all-targets -- -D warnings \
+  || { echo "FAIL(0 工具链门禁): clippy 存在告警（清零后重试）"; exit 1; }
+
+# 随机挑一个空闲 TCP 端口：curl 探测，rc=7（连接被拒）= 无人监听 = 空闲
+free_port() {
+  local p rc
+  for _ in $(seq 20); do
+    p=$((RANDOM % 20000 + 25000))
+    set +e
+    curl -s -o /dev/null --connect-timeout 1 --max-time 2 "http://127.0.0.1:$p/"
+    rc=$?
+    set -e
+    if [ "$rc" -eq 7 ]; then echo "$p"; return 0; fi
+  done
+  return 1
+}
+
+# 就绪等待：GET 探活拿到任意 HTTP 响应即就绪（100×0.2s=20s，PG 段含建库迁移余量）
+wait_http() { # $1=URL $2=日志文件（超时时打印尾部）
+  local i
+  for i in $(seq 100); do
+    curl -s -o /dev/null --connect-timeout 1 "$1" && return 0
+    sleep 0.2
+  done
+  echo "（$1 二十秒内未就绪；日志尾部：）" >&2
+  tail -5 "$2" >&2 2>/dev/null || true
+  return 1
+}
+
+cargo build -q -p lingtai-cli
+
+# ---- 前置探测 ----
+# pg_dump 可用性（与 pg.rs snapshot_to 的 PG_DUMP_BIN 口径一致）：缺失只影响
+# 段 B 快照断言（SKIP 提示），不影响起库与核心链。
+PG_DUMP_OK=0
+if command -v "${PG_DUMP_BIN:-pg_dump}" >/dev/null 2>&1; then PG_DUMP_OK=1; fi
+if [ "$PG_DUMP_OK" = 0 ]; then
+  echo "（提示：pg_dump 不在 PATH——段 B 快照断言将 SKIP（快照产物依赖 pg_dump））"
+fi
+if [ -n "$PG_DSN" ]; then
+  command -v psql >/dev/null 2>&1 \
+    || { echo "FAIL(准备): LINGTAI_ACCEPT_PG_DSN 已设但缺 psql（段 B 自建/自清独立库依赖）"; exit 1; }
+  command -v python3 >/dev/null 2>&1 \
+    || { echo "FAIL(准备): LINGTAI_ACCEPT_PG_DSN 已设但缺 python3（段 C 逐字段 diff 依赖）"; exit 1; }
+  case "$PG_DSN" in
+    *"://"*) ;;
+    *) echo "FAIL(准备): LINGTAI_ACCEPT_PG_DSN 需 URL 形 DSN（postgres://user:pass@host:port/db）"; exit 1 ;;
+  esac
+  echo "（PG 段启用：独立库 + 段 C 等价抽检）"
+else
+  echo "SKIP(PG): LINGTAI_ACCEPT_PG_DSN 未设——段 B 与段 C 跳过，仅段 A（sqlite）验收（R-M3-4：不 FAIL）"
+fi
+
+# 随机端口起 serve（冲突换端口，至多 3 次）；成功置 LAST_SRV/LAST_URL/LAST_LOG。
+# serve 以 -l info 起：能力日志行（M3-4）在此级别才可见，就绪后断言其内容，
+# 确认段 B 打的真是 PG（防配置写错静默落回 sqlite 之外的库型）。
+# $1=配置模板（__PORT__ 占位） $2=配置/日志名 $3=能力日志期望行
+start_serve() {
+  local tmpl=$1 name=$2 cap=$3 attempt log port
+  for attempt in 1 2 3; do
+    port=$(free_port) || { echo "FAIL(准备): 20 次随机端口均被占用"; exit 1; }
+    sed "s|__PORT__|$port|" "$tmpl" > "$WORK/$name.toml"
+    log="$WORK/$name$attempt.log"
+    "$BIN" -l info serve --config "$WORK/$name.toml" >"$log" 2>&1 & LAST_SRV=$!
+    if wait_http "http://127.0.0.1:$port/api/index" "$log"; then
+      grep -q "$cap" "$log" \
+        || { echo "FAIL(准备): $name 能力日志缺『${cap}』（后端配置起错？）"; tail -5 "$log" >&2; exit 1; }
+      LAST_URL="http://127.0.0.1:$port"
+      LAST_LOG="$log"
+      return 0
+    fi
+    echo "（serve 第 $attempt 次未就绪（端口 $port 疑似冲突），换端口重试）" >&2
+    kill "$LAST_SRV" 2>/dev/null || true
+    wait "$LAST_SRV" 2>/dev/null || true
+    LAST_SRV=""
+  done
+  echo "FAIL(准备): $name 3 次尝试均未就绪"; exit 1
+}
+
+# ---- 核心链抽测（段 A/B 共用同一断言序列）----
+# $1=URL $2=段落名（日志/产物前缀）
+run_core_chain() {
+  local url=$1 seg=$2 id resp
+  id=$(LINGTAI_URL=$url "$BIN" save \
+    "M3 验收核心链语义规则：双后端走同一条断言链，正文带检索锚点 m3core。" \
+    --type semantic --title "M3验收-核心链规则" --scope personal:accept \
+    2>"$WORK/save-$seg.log" | awk '{print $NF}') \
+    || { echo "FAIL($seg): save 语义规则失败"; tail -5 "$WORK/save-$seg.log" >&2; exit 1; }
+  [ -n "$id" ] || { echo "FAIL($seg): save 未返回 ULID"; exit 1; }
+  curl -s "$url/api/search?q=m3core" | grep -q "$id" \
+    || { echo "FAIL($seg): search 未命中 save 条目（锚点 m3core）"; exit 1; }
+  resp=$(curl -sf -X PATCH "$url/api/memories/$id" -H 'content-type: application/json' \
+    -d '{"body":"M3 验收核心链语义规则（编辑后）：PATCH 改写正文，仍带锚点 m3core。"}') \
+    || { echo "FAIL($seg): PATCH 编辑失败"; exit 1; }
+  printf '%s' "$resp" | grep -q "编辑后" \
+    || { echo "FAIL($seg): PATCH 响应缺编辑后正文"; exit 1; }
+  curl -sf -o /dev/null -X POST "$url/api/memories/$id/status" \
+    -H 'content-type: application/json' -d '{"status":"active"}' \
+    || { echo "FAIL($seg): status 批准（pending→active）失败"; exit 1; }
+  LINGTAI_URL=$url "$BIN" gen --target agents-md --out "$WORK/AGENTS-$seg.md" \
+    >"$WORK/gen-$seg.log" 2>&1 \
+    || { echo "FAIL($seg): gen 失败"; tail -5 "$WORK/gen-$seg.log" >&2; exit 1; }
+  grep -q "M3验收-核心链规则" "$WORK/AGENTS-$seg.md" \
+    || { echo "FAIL($seg): AGENTS.md 缺核心链条目标题"; exit 1; }
+  grep -q "来源: $id" "$WORK/AGENTS-$seg.md" \
+    || { echo "FAIL($seg): AGENTS.md 缺来源 id（${id}）"; exit 1; }
+}
+
+# ---- 段 C 等价序列的小工具（REST、固定输入；$1=URL …）----
+rest_add() { # $2=type $3=title $4=body → stdout=新条目 ULID
+  curl -sf -X POST "$1/api/memories" -H 'content-type: application/json' \
+    -d "{\"type\":\"$2\",\"title\":\"$3\",\"body\":\"$4\",\"scope\":\"personal:accept\",\"tags\":[\"m3-eq\"]}" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])'
+}
+rest_patch_body() { # $2=id $3=新正文
+  curl -sf -o /dev/null -X PATCH "$1/api/memories/$2" -H 'content-type: application/json' \
+    -d "{\"body\":\"$3\"}"
+}
+rest_status() { # $2=id $3=目标状态
+  curl -sf -o /dev/null -X POST "$1/api/memories/$2/status" \
+    -H 'content-type: application/json' -d "{\"status\":\"$3\"}"
+}
+
+# 同输入序列：3 条不同 type 的记忆各自走不同 status 流转（条目 1 另加 PATCH 编辑），
+# 终态 GET /api/memories/{id} 响应原样落盘。$1=URL $2=输出前缀
+run_eq_sequence() {
+  local url=$1 pfx=$2 id
+  # 条目 1 semantic：save → PATCH 编辑 → pending→active
+  id=$(rest_add "$url" semantic "M3等价-规则一" "语义规则正文一：锚点 eqone。") \
+    || { echo "FAIL(C 等价抽检): 条目 1 save 失败（${url}）"; exit 1; }
+  rest_patch_body "$url" "$id" "语义规则正文一（编辑后）：锚点 eqone。" \
+    || { echo "FAIL(C 等价抽检): 条目 1 PATCH 失败"; exit 1; }
+  rest_status "$url" "$id" active \
+    || { echo "FAIL(C 等价抽检): 条目 1 批准失败"; exit 1; }
+  curl -sf "$url/api/memories/$id" > "$pfx-1.json" \
+    || { echo "FAIL(C 等价抽检): 条目 1 GET 失败"; exit 1; }
+  # 条目 2 procedural：pending→active→conflict→active（多步流转）
+  id=$(rest_add "$url" procedural "M3等价-流程二" "流程正文二：锚点 eqtwo。") \
+    || { echo "FAIL(C 等价抽检): 条目 2 save 失败（${url}）"; exit 1; }
+  rest_status "$url" "$id" active \
+    || { echo "FAIL(C 等价抽检): 条目 2 批准失败"; exit 1; }
+  rest_status "$url" "$id" conflict \
+    || { echo "FAIL(C 等价抽检): 条目 2 标记 conflict 失败"; exit 1; }
+  rest_status "$url" "$id" active \
+    || { echo "FAIL(C 等价抽检): 条目 2 conflict 裁决失败"; exit 1; }
+  curl -sf "$url/api/memories/$id" > "$pfx-2.json" \
+    || { echo "FAIL(C 等价抽检): 条目 2 GET 失败"; exit 1; }
+  # 条目 3 feedback：pending→active→archived（终态归档）
+  id=$(rest_add "$url" feedback "M3等价-反馈三" "反馈正文三：锚点 eqthree。") \
+    || { echo "FAIL(C 等价抽检): 条目 3 save 失败（${url}）"; exit 1; }
+  rest_status "$url" "$id" active \
+    || { echo "FAIL(C 等价抽检): 条目 3 批准失败"; exit 1; }
+  rest_status "$url" "$id" archived \
+    || { echo "FAIL(C 等价抽检): 条目 3 归档失败"; exit 1; }
+  curl -sf "$url/api/memories/$id" > "$pfx-3.json" \
+    || { echo "FAIL(C 等价抽检): 条目 3 GET 失败"; exit 1; }
+}
+
+# ============ 段 A：sqlite 后端（永远跑）============
+echo "== A) sqlite 后端核心链（backend = \"sqlite\"）=="
+cat > "$WORK/serve-sqlite.toml.in" <<EOF
+[server]
+bind = "127.0.0.1:__PORT__"
+
+[storage]
+backend = "sqlite"
+data_dir = "$WORK/data-sqlite"
+
+[backup]
+strategy = "snapshot"
+interval_secs = 2
+keep = 5
+EOF
+start_serve "$WORK/serve-sqlite.toml.in" serve-sqlite "storage=sqlite vectors=sqlite-vec"
+SRV_A=$LAST_SRV
+URL_A=$LAST_URL
+run_core_chain "$URL_A" "A sqlite 后端"
+SNAP_A=$(find "$WORK/data-sqlite/backups" -name 'lingtai-*.db' 2>/dev/null | head -1 || true)
+[ -n "$SNAP_A" ] \
+  || { echo "FAIL(A sqlite 后端): backups/ 无 lingtai-*.db 快照"; exit 1; }
+
+# ============ 段 B：PG 后端（挂 LINGTAI_ACCEPT_PG_DSN，未设 SKIP）============
+if [ -z "$PG_DSN" ]; then
+  echo "== B) PG 后端核心链 =="
+  echo "SKIP(PG): LINGTAI_ACCEPT_PG_DSN 未设，段 B 跳过（R-M3-4：不 FAIL）"
+else
+  PG_DB="lingtai_accept_$$"
+  APP_DSN="${PG_DSN%/*}/$PG_DB"
+  echo "== B) PG 后端核心链（backend = \"postgres\"，独立库 ${PG_DB}）=="
+  # 自建独立库（同 pid 重跑先清残留）+ pgvector 扩展（R-M3-3 部署前提；
+  # serve 连接侧的 CREATE EXTENSION IF NOT EXISTS 为双保险）。
+  # stderr 落文件：DROP IF EXISTS 的良性 NOTICE 不刷屏，失败时才回显。
+  PGCONNECT_TIMEOUT=10 psql "$PG_DSN" -v ON_ERROR_STOP=1 \
+      -c "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" -c "CREATE DATABASE $PG_DB" \
+      >/dev/null 2>"$WORK/psql-create.log" \
+    || { echo "FAIL(B PG 后端): 自建独立库 ${PG_DB} 失败（DSN 角色 CREATEDB 权限？）"; cat "$WORK/psql-create.log" >&2; exit 1; }
+  PGCONNECT_TIMEOUT=10 psql "$APP_DSN" -v ON_ERROR_STOP=1 \
+      -c "CREATE EXTENSION IF NOT EXISTS vector" >/dev/null 2>"$WORK/psql-ext.log" \
+    || { echo "FAIL(B PG 后端): CREATE EXTENSION vector 失败（服务端缺 pgvector？R-M3-3）"; cat "$WORK/psql-ext.log" >&2; exit 1; }
+
+  cat > "$WORK/serve-pg.toml.in" <<EOF
+[server]
+bind = "127.0.0.1:__PORT__"
+
+[storage]
+backend = "postgres"
+data_dir = "$WORK/data-pg"
+
+[storage.postgres]
+dsn = "$APP_DSN"
+
+[backup]
+strategy = "snapshot"
+interval_secs = 2
+keep = 5
+EOF
+  start_serve "$WORK/serve-pg.toml.in" serve-pg "storage=postgres vectors=pgvector"
+  SRV_B=$LAST_SRV
+  URL_B=$LAST_URL
+  run_core_chain "$URL_B" "B PG 后端" # 与段 A 完全相同的断言序列
+  sleep 2 # 备份循环启动即产首份快照；稍等确保 pg_dump 落盘
+  if [ "$PG_DUMP_OK" = 1 ]; then
+    SNAP_B=$(find "$WORK/data-pg/backups" -name 'lingtai-*.dump' 2>/dev/null | sort | tail -1 || true)
+    if [ -z "$SNAP_B" ]; then
+      echo "FAIL(B PG 后端): backups/ 无 lingtai-*.dump 快照"; tail -5 "$LAST_LOG" >&2; exit 1
+    fi
+    [ -s "$SNAP_B" ] \
+      || { echo "FAIL(B PG 后端): 快照产物为空文件（${SNAP_B}）"; exit 1; }
+    echo "  快照产物非空：$(basename "$SNAP_B")"
+  else
+    # pg_dump 缺失：快照断言 SKIP，但启动日志应有对应的"快照不可用"warn（M3-4）
+    grep -q "快照不可用" "$LAST_LOG" \
+      || { echo "FAIL(B PG 后端): pg_dump 缺失时启动日志应有『快照不可用』warn"; tail -5 "$LAST_LOG" >&2; exit 1; }
+    echo "SKIP(B PG 快照): pg_dump 不在 PATH——快照断言跳过（已核对启动 warn）"
+  fi
+fi
+
+# ============ 段 C：两后端等价抽检（依赖 A/B 两库同时在线）============
+echo "== C) 两后端等价抽检（同输入序列 → REST 响应逐字段一致）=="
+if [ -z "$PG_DSN" ]; then
+  echo "SKIP(C 等价抽检): LINGTAI_ACCEPT_PG_DSN 未设（需两后端同时在线），段 C 跳过"
+else
+  # 逐字段 diff：剔除 id/modified_at（两库各自生成 ULID 与写入时刻，且 PG 微秒/
+  # SQLite 纳秒精度差——T3 已记录；其余字段须完全一致）
+  cat > "$WORK/eqdiff.py" <<'PY'
+import json, sys
+
+DROP = ("id", "modified_at")
+
+def norm(path):
+    with open(path, encoding="utf-8") as f:
+        d = json.load(f)
+    for k in DROP:
+        d.pop(k, None)
+    return d
+
+a, b, label = norm(sys.argv[1]), norm(sys.argv[2]), sys.argv[3]
+if a != b:
+    for k in sorted(set(a) | set(b)):
+        if a.get(k) != b.get(k):
+            print(f"  字段 {k} 不一致：sqlite={a.get(k)!r} postgres={b.get(k)!r}")
+    sys.exit(1)
+print(f"  第 {label} 条：逐字段一致（{', '.join(sorted(a))}）")
+PY
+  cat > "$WORK/eqdiff-list.py" <<'PY'
+import json, sys
+
+DROP = ("id", "modified_at")
+
+def norm_set(path):
+    with open(path, encoding="utf-8") as f:
+        items = json.load(f)
+    out = []
+    for d in items:
+        for k in DROP:
+            d.pop(k, None)
+        out.append(json.dumps(d, ensure_ascii=False, sort_keys=True))
+    return sorted(out)
+
+a, b = norm_set(sys.argv[1]), norm_set(sys.argv[2])
+if a != b:
+    print("  sqlite 侧独有：", *[f"\n    {x}" for x in a if x not in b])
+    print("  postgres 侧独有：", *[f"\n    {x}" for x in b if x not in a])
+    sys.exit(1)
+print(f"  scope 列表：{len(a)} 条，两后端归一化集合一致")
+PY
+  run_eq_sequence "$URL_A" "$WORK/eq-a"
+  run_eq_sequence "$URL_B" "$WORK/eq-b"
+  for i in 1 2 3; do
+    python3 "$WORK/eqdiff.py" "$WORK/eq-a-$i.json" "$WORK/eq-b-$i.json" "$i" \
+      || { echo "FAIL(C 等价抽检): 第 $i 条记忆两后端 REST 响应不一致"; exit 1; }
+  done
+  curl -s "$URL_A/api/memories?scope=personal:accept&limit=100" > "$WORK/eq-a-list.json"
+  curl -s "$URL_B/api/memories?scope=personal:accept&limit=100" > "$WORK/eq-b-list.json"
+  python3 "$WORK/eqdiff-list.py" "$WORK/eq-a-list.json" "$WORK/eq-b-list.json" \
+    || { echo "FAIL(C 等价抽检): scope 列表两后端归一化集合不一致"; exit 1; }
+
+  # ---- 收尾：PG 独立库自清（trap 兜底失败路径）----
+  echo "== 收尾) 清理 PG 独立库 $PG_DB =="
+  kill "$SRV_B" 2>/dev/null || true
+  wait "$SRV_B" 2>/dev/null || true
+  SRV_B=""
+  psql "$PG_DSN" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null \
+    || { echo "FAIL(收尾): DROP DATABASE $PG_DB 失败（残留库需手工清理）"; exit 1; }
+  PG_DB=""
+fi
+
+echo "ALL PASS"
