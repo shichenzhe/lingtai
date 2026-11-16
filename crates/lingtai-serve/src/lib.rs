@@ -46,7 +46,9 @@ pub struct LlmCfg {
 
 /// dream 离线固化配置（`[dream]`，M2-4 起可选）。编码级接
 /// `schedule_secs`/`default_user`；纠错级（M2-5）接 `audit_sample`
-/// （每轮 encode 后同轮随机抽查的 active episodic 条数，0 = 关闭）。
+/// （每轮 encode 后同轮随机抽查的 active episodic 条数，0 = 关闭）；
+/// 升级级（M5-T2）接 `upgrade_scan`（每轮同轮扫描的最近 active
+/// episodic 窗口条数，0 = 关闭升级级含批准对账）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default)]
 pub struct DreamCfg {
@@ -56,6 +58,9 @@ pub struct DreamCfg {
     pub default_user: String,
     /// 纠错级每轮随机抽查条数（无水位，每轮独立抽样；0 = 关闭纠错级）。
     pub audit_sample: usize,
+    /// 升级级每轮扫描的最近 active episodic 窗口条数（无水位；0 = 关闭
+    /// 升级级，含批准对账）。
+    pub upgrade_scan: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -176,6 +181,7 @@ impl Default for DreamCfg {
             schedule_secs: 3600,
             default_user: "default".into(),
             audit_sample: 20,
+            upgrade_scan: 2000,
         }
     }
 }

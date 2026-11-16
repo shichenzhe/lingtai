@@ -1,14 +1,22 @@
-//! lingtai-dream：离线固化（dream）——编码 transcripts 为 episodic 记忆并纠错。
+//! lingtai-dream：离线固化（dream）——编码 transcripts 为 episodic 记忆、
+//! 对照底账纠错，并把跨场景重复的 episodic 升格提议为 semantic。
 //!
 //! 编码级（encode pass）由水位（`dream_state` 表 `encode_watermark` 键）驱动：
 //! 扫描水位之后的 transcripts，逐条交 LLM 提炼为 episodic 记忆（pending，
 //! 待人工/后续分级确认），幂等判重按 sources 中的 transcript id（裁定 R-M2-3）。
 //! 纠错级（audit pass，M2-5）无水位、每轮独立随机抽查 active episodic 记忆，
 //! 对照 sources 指针所指 transcript 原文交 LLM 裁决，矛盾的记忆只置
-//! conflict（versions 快照）不删除。调度（周期触发）在 lingtai-serve 的 dream_sched。
+//! conflict（versions 快照）不删除。升级级（upgrade pass，M5-T2）无水位、
+//! 每轮取最近 active episodic 窗口聚类，跨 ≥2 session 的相似簇交 LLM 裁决，
+//! 通过则产出 pending semantic 提议（confidence 0.6，**永不自动生效**）；
+//! 人工批准（置 active）后由下一轮开头的幂等对账归档原件
+//! （`upgraded to <semantic_id>`，裁定 R-M5-1）。调度（周期触发）在
+//! lingtai-serve 的 dream_sched。
 
 pub mod audit;
 pub mod encode;
+pub mod upgrade;
 
 pub use audit::{AUDIT_SYSTEM_PROMPT, AuditReport, audit_pass};
 pub use encode::{ENCODE_SYSTEM_PROMPT, EncodeReport, encode_pass};
+pub use upgrade::{UPGRADE_SYSTEM_PROMPT, UpgradeReport, upgrade_pass};

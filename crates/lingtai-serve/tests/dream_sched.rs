@@ -16,7 +16,13 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn test_state(dir: &std::path::Path) -> AppState {
-    let lt = Arc::new(Lingtai::open(dir).unwrap());
+    test_state_with_dims(dir, lingtai_core::sqlite::DEFAULT_DIMS)
+}
+
+/// dims 参数化（升级级用例挂 2 维向量，走余弦聚类路径，R-M3-6：vec0 表
+/// 维度 open 时固定）。
+fn test_state_with_dims(dir: &std::path::Path, dims: usize) -> AppState {
+    let lt = Arc::new(Lingtai::open_with_dims(dir, dims).unwrap());
     let backend = Arc::new(DirectBackend {
         lt: lt.clone(),
         default_scope: "personal:default".into(),
@@ -46,11 +52,12 @@ async fn upsert_transcript(lt: &Lingtai) -> String {
 
 #[test]
 fn dream_config_defaults_and_parse() {
-    // 无 [dream] 段 → 默认 3600 / "default" / 20
+    // 无 [dream] 段 → 默认 3600 / "default" / 20 / 2000
     let cfg: ServeConfig = toml::from_str("").unwrap();
     assert_eq!(cfg.dream.schedule_secs, 3600);
     assert_eq!(cfg.dream.default_user, "default");
     assert_eq!(cfg.dream.audit_sample, 20);
+    assert_eq!(cfg.dream.upgrade_scan, 2000);
 
     // 部分键：缺省项取默认
     let cfg: ServeConfig =
@@ -58,6 +65,11 @@ fn dream_config_defaults_and_parse() {
     assert_eq!(cfg.dream.schedule_secs, 5);
     assert_eq!(cfg.dream.default_user, "hjx");
     assert_eq!(cfg.dream.audit_sample, 20);
+    assert_eq!(cfg.dream.upgrade_scan, 2000);
+
+    // 升级级键（M5-T2）
+    let cfg: ServeConfig = toml::from_str("[dream]\nupgrade_scan = 100\n").unwrap();
+    assert_eq!(cfg.dream.upgrade_scan, 100);
 }
 
 #[tokio::test]
@@ -221,6 +233,162 @@ async fn dream_scheduler_runs_audit_after_encode_same_tick() {
         assert!(
             Instant::now() < ev_deadline,
             "10s 内调度轮应落 dream.audit 事件"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    task.abort();
+}
+
+/// M5-T2：调度器同轮跑升级级——audit 后 upgrade_scan 窗口聚类（2 维向量
+/// 余弦路径），跨 session 相似簇 → LLM upgrade=true → pending semantic
+/// 提议落库，dream.upgrade 事件随轮落。
+#[tokio::test]
+async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
+    use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state_with_dims(dir.path(), 2);
+    let lt = &state.lt;
+
+    // 两个不同 session 的 transcript（upsert 按 (machine, session) 去重）
+    let mut t_ids = Vec::new();
+    for (session, content) in [("s-1", "会话一"), ("s-2", "会话二")] {
+        t_ids.push(
+            lt.store
+                .upsert_transcript(&NewTranscript {
+                    machine: "mac-1".into(),
+                    project: "lingtai".into(),
+                    session_id: session.into(),
+                    agent: "claude-code".into(),
+                    content: content.into(),
+                })
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    // 跨场景相似对（近向量）+ 无关第三条（远向量，独簇不升格）
+    let mut mems = Vec::new();
+    for (i, (ti, body)) in t_ids
+        .iter()
+        .zip([
+            "数据库连接池耗尽用 pgbouncer 缓解的记录甲",
+            "数据库连接耗尽部署 pgbouncer 缓解的记录乙",
+        ])
+        .enumerate()
+    {
+        let m = lt
+            .add(NewMemory {
+                type_: MemoryType::Episodic,
+                scope: "personal:default".into(),
+                title: Some("连接池治理".into()),
+                body: body.into(),
+                confidence: 0.8,
+                status: MemoryStatus::Active,
+                tags: vec![],
+                sources: vec![format!("lt:t:mac-1:2026-11-16:{ti}")],
+            })
+            .await
+            .unwrap();
+        let vec = if i == 0 { [0.99, 0.1] } else { [0.98, 0.12] };
+        lt.store.upsert_vector(&m.id, 2, &vec).await.unwrap();
+        mems.push(m);
+    }
+    let unrelated = lt
+        .add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:default".into(),
+            title: Some("前端构建".into()),
+            body: "前端构建改用 vite 冷启动明显变快的单次记录。".into(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![format!("lt:t:mac-1:2026-11-16:{}", t_ids[0])],
+        })
+        .await
+        .unwrap();
+    lt.store
+        .upsert_vector(&unrelated.id, 2, &[0.1, 0.99])
+        .await
+        .unwrap();
+
+    // 假 chat：encode 消费 transcripts 会先撞上非数组回执（parse_fail、
+    // 水位照推，无新记忆）；audit 关闭（sample=0）；upgrade 收到
+    // upgrade=true → 提议
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant",
+                "content": "{\"upgrade\":true,\"title\":\"连接池规则\",\"body\":\"数据库连接耗尽时部署 pgbouncer 连接池中间件缓解。\",\"tags\":[\"运维\"]}"}}]
+        })))
+        .mount(&server)
+        .await;
+
+    let mut cfg = ServeConfig::default();
+    cfg.dream.schedule_secs = 1;
+    cfg.dream.audit_sample = 0;
+    cfg.llm.chat = Some(ChatCfg {
+        base_url: server.uri(),
+        model: "test-chat-model".into(),
+        api_key: None,
+    });
+
+    let task = spawn_dream_scheduler(state.clone(), &cfg);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let pending = lt
+            .store
+            .list_memories(
+                Some(&MemoryType::Semantic),
+                Some(&MemoryStatus::Pending),
+                None,
+                10,
+                0,
+            )
+            .await
+            .unwrap();
+        if let Some(sem) = pending.first() {
+            assert_eq!(sem.confidence, 0.6);
+            let mut sources = sem.sources.clone();
+            sources.sort();
+            let mut expect = vec![
+                format!("lt:e:{}", mems[0].id),
+                format!("lt:e:{}", mems[1].id),
+            ];
+            expect.sort();
+            assert_eq!(sources, expect, "提议 sources = 全部成员 lt:e: 指针");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "10s 内升级级应产出 pending semantic 提议"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // 提议未批准：原件保持 active（升级永不自动生效）
+    for m in &mems {
+        assert_eq!(
+            lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+            MemoryStatus::Active
+        );
+    }
+    // dream.upgrade 事件随轮落库（提议与事件落库之间有毫秒级间隙：轮询等待）
+    let ev_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let landed = lt
+            .store
+            .list_recent_events(10)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(_, kind, actor, _)| kind == "dream.upgrade" && actor == "dream");
+        if landed {
+            break;
+        }
+        assert!(
+            Instant::now() < ev_deadline,
+            "10s 内调度轮应落 dream.upgrade 事件"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

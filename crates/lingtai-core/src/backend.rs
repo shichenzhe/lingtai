@@ -131,6 +131,12 @@ pub trait StoreBackend: Send + Sync {
     /// 随机抽取 `n` 条 active 的 episodic 记忆（`ORDER BY RANDOM() LIMIT n`）。
     async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>>;
 
+    /// 最近修改的 `limit` 条 active episodic 记忆（`ORDER BY modified_at
+    /// DESC, id ASC`，与 `list_memories` 同确定性排序）——升级级（dream
+    /// upgrade，M5-T2）的扫描窗口：无水位、每轮取最近窗口，无指针/已被
+    /// semantic 引用的成员由调用方滤除。
+    async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>>;
+
     /// 读取 dream 水位/状态键。
     async fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>>;
 

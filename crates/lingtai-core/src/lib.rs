@@ -2044,6 +2044,9 @@ mod hybrid_tests {
         async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
             crate::backend::StoreBackend::random_active_episodic(self.inner.as_ref(), n).await
         }
+        async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {
+            crate::backend::StoreBackend::recent_active_episodic(self.inner.as_ref(), limit).await
+        }
         async fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
             crate::backend::StoreBackend::get_dream_state(self.inner.as_ref(), key).await
         }

@@ -1,0 +1,549 @@
+//! 升级级（upgrade_pass）行为测试（brief M5-T2）：wiremock 假 chat 与
+//! tempdir 库，覆盖跨场景相似簇 → pending semantic 提议（sources 正确）、
+//! 同 session 场景独立性、幂等重跑 skipped_dup、批准对账归档 + reason +
+//! 幂等、无向量 BM25 退化聚类（R-M5-4）、无指针不参与、upgrade=false、
+//! 坏 JSON/HTTP 5xx/宕机分类、scan=0 全零，以及请求形状与 dream.upgrade 事件。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use lingtai_core::Lingtai;
+use lingtai_core::llm::{ChatCfg, ChatClient};
+use lingtai_core::model::{
+    Memory, MemoryStatus, MemoryType, NewMemory, NewTranscript, TranscriptRecord,
+};
+use lingtai_dream::UpgradeReport;
+use lingtai_dream::upgrade::UPGRADE_SYSTEM_PROMPT;
+use lingtai_dream::upgrade_pass;
+use serde_json::json;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const UPGRADE_TRUE: &str = "{\"upgrade\":true,\"title\":\"连接池规则\",\"body\":\"数据库连接耗尽时部署 pgbouncer 连接池中间件缓解。\",\"tags\":[\"运维\"]}";
+
+/// 假 chat：对 `/chat/completions` 恒回 `assistant_content`（200）。
+/// 不设 expect 次数：空窗/不合格轮次不会触达 LLM，drop 校验不得因此报错。
+async fn chat_returning(assistant_content: &str) -> (MockServer, ChatClient) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant", "content": assistant_content}}]
+        })))
+        .mount(&server)
+        .await;
+    let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
+    (server, chat)
+}
+
+fn chat_cfg(base: &str) -> ChatCfg {
+    ChatCfg {
+        base_url: base.to_string(),
+        model: "test-chat-model".to_string(),
+        api_key: None,
+    }
+}
+
+/// 整轮不可达路径：端口 1 属特权端口且在临时端口范围之外，直连必拒绝。
+/// `with_no_proxy` 直连避免系统代理把"连接被拒"改写成 HTTP 502。
+fn dead_chat() -> ChatClient {
+    ChatClient::new(&chat_cfg("http://127.0.0.1:1/v1"))
+        .unwrap()
+        .with_no_proxy()
+        .unwrap()
+}
+
+async fn upsert_transcript(lt: &Lingtai, session: &str, content: &str) -> TranscriptRecord {
+    lt.store
+        .upsert_transcript(&NewTranscript {
+            machine: "mac-1".into(),
+            project: "lingtai".into(),
+            session_id: session.into(),
+            agent: "claude-code".into(),
+            content: content.into(),
+        })
+        .await
+        .unwrap()
+}
+
+/// 一条 active episodic 记忆，sources 指向给定 transcript（`lt:t:<machine>:<date>:<id>`）。
+async fn active_episodic(
+    lt: &Lingtai,
+    title: &str,
+    body: &str,
+    transcript: &TranscriptRecord,
+) -> Memory {
+    let date = transcript.at.split('T').next().unwrap_or("");
+    lt.add(NewMemory {
+        type_: MemoryType::Episodic,
+        scope: "personal:hjx".into(),
+        title: Some(title.into()),
+        body: body.into(),
+        confidence: 0.8,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![format!(
+            "lt:t:{}:{}:{}",
+            transcript.machine, date, transcript.id
+        )],
+    })
+    .await
+    .unwrap()
+}
+
+/// 直查 memory_versions（version_no, actor, reason）：对账归档时的快照/
+/// actor/reason 断言用（同 audit 测试：独立连接只读直查，WAL 允许并发读）。
+fn versions_of(data_dir: &std::path::Path, memory_id: &str) -> Vec<(i64, String, String)> {
+    let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT version_no, actor, reason FROM memory_versions
+             WHERE memory_id = ?1 ORDER BY version_no ASC",
+        )
+        .unwrap();
+    stmt.query_map([memory_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+}
+
+async fn semantics_of(lt: &Lingtai, status: MemoryStatus) -> Vec<Memory> {
+    lt.store
+        .list_memories(Some(&MemoryType::Semantic), Some(&status), None, 100, 0)
+        .await
+        .unwrap()
+}
+
+async fn upgrade_event_landed(lt: &Lingtai) -> bool {
+    lt.store
+        .list_recent_events(10)
+        .await
+        .unwrap()
+        .iter()
+        .any(|(_, kind, actor, _)| kind == "dream.upgrade" && actor == "dream")
+}
+
+/// 跨场景相似对（近向量）播种：两个不同 session 的 transcript + 指向各自
+/// 的 active episodic（2 维近向量 → 余弦 > 0.80 连通）。
+async fn seed_cross_scene_pair(lt: &Lingtai) -> (Memory, Memory) {
+    let t1 = upsert_transcript(lt, "s-1", "会话一内容").await;
+    std::thread::sleep(Duration::from_millis(2)); // ULID 时间戳递增
+    let t2 = upsert_transcript(lt, "s-2", "会话二内容").await;
+    let m1 = active_episodic(
+        lt,
+        "连接池治理甲",
+        "数据库连接池耗尽，用 pgbouncer 做中间件后缓解。",
+        &t1,
+    )
+    .await;
+    let m2 = active_episodic(
+        lt,
+        "连接池治理乙",
+        "数据库连接经常耗尽，部署 pgbouncer 中间件缓解。",
+        &t2,
+    )
+    .await;
+    lt.store
+        .upsert_vector(&m1.id, 2, &[0.99, 0.1])
+        .await
+        .unwrap();
+    lt.store
+        .upsert_vector(&m2.id, 2, &[0.98, 0.12])
+        .await
+        .unwrap();
+    (m1, m2)
+}
+
+#[tokio::test]
+async fn upgrade_creates_pending_semantic_then_rerun_skips_dup() {
+    let dir = tempfile::tempdir().unwrap();
+    // dims=2：直接挂二维近向量走余弦聚类路径（R-M3-6：vec0 维度 open 固定）
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let (m1, m2) = seed_cross_scene_pair(&lt).await;
+
+    let (server, chat) = chat_returning(UPGRADE_TRUE).await;
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(
+        rep,
+        UpgradeReport {
+            clusters_scanned: 1,
+            proposals_created: 1,
+            reconciled_archived: 0,
+            skipped_dup: 0,
+            skipped_llm_error: 0,
+            skipped_parse_fail: 0,
+        }
+    );
+
+    // 提议：pending semantic / confidence 0.6 / scope=成员 scope / sources=成员 lt:e: 指针
+    let pending = semantics_of(&lt, MemoryStatus::Pending).await;
+    assert_eq!(pending.len(), 1);
+    let sem = &pending[0];
+    assert_eq!(sem.type_, MemoryType::Semantic);
+    assert_eq!(sem.confidence, 0.6);
+    assert_eq!(sem.scope, "personal:hjx");
+    assert_eq!(sem.title.as_deref(), Some("连接池规则"));
+    assert_eq!(sem.tags, vec!["运维".to_string()]);
+    let mut sources = sem.sources.clone();
+    sources.sort();
+    let mut expect = vec![format!("lt:e:{}", m1.id), format!("lt:e:{}", m2.id)];
+    expect.sort();
+    assert_eq!(sources, expect, "sources = 全部成员的 lt:e: 指针");
+
+    // 升级永不自动生效：提议 pending，原件保持 active（未批准不对账）
+    for m in [&m1, &m2] {
+        assert_eq!(
+            lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+            MemoryStatus::Active
+        );
+        assert!(
+            versions_of(dir.path(), &m.id).is_empty(),
+            "未批准不得动原件"
+        );
+    }
+
+    // 请求形状：system=UPGRADE_SYSTEM_PROMPT（逐字）；user=JSON {memories:[{title,body}×2]}
+    let reqs = server.received_requests().await.expect("captured requests");
+    assert_eq!(reqs.len(), 1);
+    let body: serde_json::Value = reqs[0].body_json().expect("json body");
+    assert_eq!(body["messages"][0]["role"], "system");
+    assert_eq!(
+        body["messages"][0]["content"].as_str(),
+        Some(UPGRADE_SYSTEM_PROMPT)
+    );
+    let user: serde_json::Value =
+        serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+    let members = user["memories"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    let bodies: Vec<&str> = members
+        .iter()
+        .map(|m| m["body"].as_str().unwrap())
+        .collect();
+    assert!(bodies.contains(&"数据库连接池耗尽，用 pgbouncer 做中间件后缓解。"));
+    assert!(bodies.contains(&"数据库连接经常耗尽，部署 pgbouncer 中间件缓解。"));
+
+    // dream.upgrade 事件落库（actor="dream"）
+    assert!(upgrade_event_landed(&lt).await);
+
+    // 幂等重跑：成员已被（pending semantic 的）sources 引用 → skipped_dup
+    let (_s2, chat2) = chat_returning(UPGRADE_TRUE).await;
+    let rep2 = upgrade_pass(Arc::clone(&lt), &chat2, 50).await.unwrap();
+    assert_eq!(
+        rep2,
+        UpgradeReport {
+            clusters_scanned: 0,
+            proposals_created: 0,
+            reconciled_archived: 0,
+            skipped_dup: 2,
+            skipped_llm_error: 0,
+            skipped_parse_fail: 0,
+        }
+    );
+    assert_eq!(
+        semantics_of(&lt, MemoryStatus::Pending).await.len(),
+        1,
+        "重跑不得重复提议"
+    );
+}
+
+#[tokio::test]
+async fn same_session_pair_is_not_upgraded() {
+    // 场景独立性：同一 transcript（同 session；store 按 (machine, session)
+    // 去重，同 session 单行）产出的两条相似 episodic → 簇不跨场景，不送
+    // LLM、不产出
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let t1 = upsert_transcript(&lt, "s-1", "同会话流水").await;
+    let m1 = active_episodic(&lt, "同会话甲", "数据库连接耗尽的排查记录甲。", &t1).await;
+    let m2 = active_episodic(&lt, "同会话乙", "数据库连接耗尽的排查记录乙。", &t1).await;
+    lt.store
+        .upsert_vector(&m1.id, 2, &[0.99, 0.1])
+        .await
+        .unwrap();
+    lt.store
+        .upsert_vector(&m2.id, 2, &[0.98, 0.12])
+        .await
+        .unwrap();
+
+    let (server, chat) = chat_returning(UPGRADE_TRUE).await;
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(rep, UpgradeReport::default(), "同场景簇不计入任何桶");
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "不跨场景不得触达 LLM"
+    );
+    assert!(
+        semantics_of(&lt, MemoryStatus::Pending).await.is_empty(),
+        "同 session 不得升级"
+    );
+}
+
+#[tokio::test]
+async fn reconciliation_archives_originals_after_approval_and_is_idempotent() {
+    // R-M5-1：semantic 手动置 active（批准）→ 下一轮开头对账归档原件
+    //（reason "upgraded to <semantic_id>"，版本链快照可回滚）；pending
+    // semantic 不触发；重跑幂等
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let t1 = upsert_transcript(&lt, "s-1", "会话一").await;
+    std::thread::sleep(Duration::from_millis(2));
+    let t2 = upsert_transcript(&lt, "s-2", "会话二").await;
+    let m1 = active_episodic(&lt, "已升格甲", "被批准 semantic 引用的原件甲。", &t1).await;
+    let m2 = active_episodic(&lt, "已升格乙", "被批准 semantic 引用的原件乙。", &t2).await;
+    let m3 = active_episodic(&lt, "待批准引用", "被 pending semantic 引用的原件。", &t1).await;
+
+    // 已批准（active）与未批准（pending）两个 semantic 提议
+    let sem_active = lt
+        .add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: Some("已批准规则".into()),
+            body: "已被人工批准生效的语义规则正文。".into(),
+            confidence: 0.6,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![format!("lt:e:{}", m1.id), format!("lt:e:{}", m2.id)],
+        })
+        .await
+        .unwrap();
+    lt.add(NewMemory {
+        type_: MemoryType::Semantic,
+        scope: "personal:hjx".into(),
+        title: Some("待批准规则".into()),
+        body: "尚未批准的语义规则提议正文。".into(),
+        confidence: 0.6,
+        status: MemoryStatus::Pending,
+        tags: vec![],
+        sources: vec![format!("lt:e:{}", m3.id)],
+    })
+    .await
+    .unwrap();
+
+    let (server, chat) = chat_returning(UPGRADE_TRUE).await;
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(rep.reconciled_archived, 2, "active semantic 的两件原件归档");
+    assert_eq!(
+        rep.clusters_scanned, 0,
+        "归档后窗口内无合格簇（m3 被 dup 滤除）"
+    );
+    assert_eq!(rep.skipped_dup, 1, "pending semantic 引用的 m3 幂等滤除");
+    assert_eq!(rep.proposals_created, 0);
+
+    // 原件：archived + 版本快照 actor="dream"、reason 指向 semantic
+    for m in [&m1, &m2] {
+        let got = lt.store.get_memory(&m.id).await.unwrap().unwrap();
+        assert_eq!(got.status, MemoryStatus::Archived, "批准后原件归档");
+        let versions = versions_of(dir.path(), &m.id);
+        assert_eq!(versions.len(), 1, "归档落 1 条快照（可回滚）");
+        assert_eq!(versions[0].1, "dream");
+        assert_eq!(
+            versions[0].2,
+            format!("upgraded to {}", sem_active.id),
+            "reason = upgraded to <semantic_id>"
+        );
+    }
+    // pending semantic 的原件不动（升级永不自动生效，批准是唯一入口）
+    assert_eq!(
+        lt.store.get_memory(&m3.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "对账轮无簇可扫，不得触达 LLM"
+    );
+    assert!(upgrade_event_landed(&lt).await);
+
+    // 幂等重跑：原件已 archived（也不在 active 窗口）→ 对账零动作
+    let (_s2, chat2) = chat_returning(UPGRADE_TRUE).await;
+    let rep2 = upgrade_pass(Arc::clone(&lt), &chat2, 50).await.unwrap();
+    assert_eq!(rep2.reconciled_archived, 0, "对账幂等");
+    assert_eq!(rep2.skipped_dup, 1, "m3 仍被 pending semantic 引用");
+}
+
+#[tokio::test]
+async fn bm25_fallback_clusters_without_vectors() {
+    // R-M5-4：批内无任何向量行（未配置 embedding 的常态）→ 退化 BM25 交叉
+    // 检索近似——互为 top-5 且分超阈值的相似对连边成簇；不相似第三条独簇
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let t1 = upsert_transcript(&lt, "s-1", "会话一").await;
+    std::thread::sleep(Duration::from_millis(2));
+    let t2 = upsert_transcript(&lt, "s-2", "会话二").await;
+    let a = active_episodic(
+        &lt,
+        "连接池治理",
+        "数据库连接池耗尽时用 pgbouncer 做连接池中间件缓解",
+        &t1,
+    )
+    .await;
+    std::thread::sleep(Duration::from_millis(2)); // 窗口序确定（modified DESC）
+    let b = active_episodic(
+        &lt,
+        "连接池治理",
+        "数据库连接经常耗尽部署 pgbouncer 连接池中间件缓解",
+        &t2,
+    )
+    .await;
+    let _c = active_episodic(&lt, "前端构建", "前端构建换到 vite 之后冷启动明显变快", &t1).await;
+
+    let (_s, chat) = chat_returning(UPGRADE_TRUE).await;
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(
+        rep.clusters_scanned, 1,
+        "BM25 退化路径：相似对成簇（C 独簇不计）"
+    );
+    assert_eq!(rep.proposals_created, 1);
+
+    let pending = semantics_of(&lt, MemoryStatus::Pending).await;
+    assert_eq!(pending.len(), 1);
+    let mut sources = pending[0].sources.clone();
+    sources.sort();
+    let mut expect = vec![format!("lt:e:{}", a.id), format!("lt:e:{}", b.id)];
+    expect.sort();
+    assert_eq!(sources, expect, "提议只收相似对成员（不相似者不进簇）");
+}
+
+#[tokio::test]
+async fn no_pointer_episodic_not_eligible() {
+    // 无 lt:t: 指针的 episodic 不参与升级（场景归属无从判定）
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let t1 = upsert_transcript(&lt, "s-1", "会话一").await;
+    let with_pointer = active_episodic(
+        &lt,
+        "有指针",
+        "数据库连接耗尽用 pgbouncer 缓解的记录。",
+        &t1,
+    )
+    .await;
+    let no_pointer = lt
+        .add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some("无指针".into()),
+            body: "手工录入、无 transcript 来源的相似记忆。".into(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec!["lt:file:notes/x.md".into()],
+        })
+        .await
+        .unwrap();
+    let _ = with_pointer;
+    lt.store
+        .upsert_vector(&no_pointer.id, 2, &[0.99, 0.1])
+        .await
+        .unwrap();
+
+    let (server, chat) = chat_returning(UPGRADE_TRUE).await;
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(
+        rep,
+        UpgradeReport::default(),
+        "无指针者不参与：窗口内仅 1 名候选，不成簇不计数"
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(semantics_of(&lt, MemoryStatus::Pending).await.is_empty());
+}
+
+#[tokio::test]
+async fn upgrade_false_creates_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let (m1, m2) = seed_cross_scene_pair(&lt).await;
+
+    let (_s, chat) = chat_returning(r#"{"upgrade":false}"#).await;
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(rep.clusters_scanned, 1);
+    assert_eq!(rep.proposals_created, 0);
+    assert!(semantics_of(&lt, MemoryStatus::Pending).await.is_empty());
+    for m in [&m1, &m2] {
+        assert_eq!(
+            lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+            MemoryStatus::Active
+        );
+    }
+}
+
+#[tokio::test]
+async fn bad_json_5xx_classified_dead_chat_errs_round() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let (m1, m2) = seed_cross_scene_pair(&lt).await;
+
+    // 坏 JSON：该簇 skipped_parse_fail，记忆不动
+    let (_s, chat) = chat_returning("这不是 JSON 对象（坏输出演示）").await;
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(rep.clusters_scanned, 1);
+    assert_eq!(rep.skipped_parse_fail, 1);
+    assert_eq!(rep.proposals_created, 0);
+
+    // HTTP 5xx：该簇 skipped_llm_error
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("upstream boom"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(rep.skipped_llm_error, 1);
+    assert_eq!(rep.proposals_created, 0);
+    assert!(semantics_of(&lt, MemoryStatus::Pending).await.is_empty());
+
+    // ChatClient 整轮不可达（连接被拒）→ Err（错误携带簇成员 id）
+    let dead = dead_chat();
+    let err = upgrade_pass(Arc::clone(&lt), &dead, 50).await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains(&m1.id) && msg.contains(&m2.id),
+        "整轮失败错误应携带簇成员 id：{msg}"
+    );
+    assert!(semantics_of(&lt, MemoryStatus::Pending).await.is_empty());
+    for m in [&m1, &m2] {
+        assert_eq!(
+            lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+            MemoryStatus::Active,
+            "失败分类下原件不动"
+        );
+    }
+}
+
+#[tokio::test]
+async fn scan_zero_returns_all_zero_report_without_side_effects() {
+    // scan=0 = 升级级整体关闭（含对账）：全零报告、不归档、不落事件、不触 LLM
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let (m1, m2) = seed_cross_scene_pair(&lt).await;
+    // 已批准 semantic（正常轮会对账归档 m1/m2）——scan=0 下不得动作
+    lt.add(NewMemory {
+        type_: MemoryType::Semantic,
+        scope: "personal:hjx".into(),
+        title: Some("已批准规则".into()),
+        body: "已被人工批准生效的语义规则正文。".into(),
+        confidence: 0.6,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![format!("lt:e:{}", m1.id), format!("lt:e:{}", m2.id)],
+    })
+    .await
+    .unwrap();
+
+    let (server, chat) = chat_returning(UPGRADE_TRUE).await;
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 0).await.unwrap();
+    assert_eq!(rep, UpgradeReport::default(), "scan=0 → 全零报告");
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(
+        !upgrade_event_landed(&lt).await,
+        "空转轮不落 dream.upgrade 事件"
+    );
+    for m in [&m1, &m2] {
+        assert_eq!(
+            lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+            MemoryStatus::Active,
+            "scan=0 关闭升级级含对账，原件不得归档"
+        );
+        assert!(versions_of(dir.path(), &m.id).is_empty());
+    }
+}

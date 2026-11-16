@@ -1,11 +1,13 @@
-//! dream 调度器（M2-4/M2-5）：周期触发编码级 [`lingtai_dream::encode_pass`]
-//! 与纠错级 [`lingtai_dream::audit_pass`]（encode 后同轮执行，audit 无水位、
-//! 每轮独立抽查 `audit_sample` 条）。
+//! dream 调度器（M2-4/M2-5/M5-T2）：周期触发编码级
+//! [`lingtai_dream::encode_pass`]、纠错级 [`lingtai_dream::audit_pass`] 与
+//! 升级级 [`lingtai_dream::upgrade_pass`]（encode → audit → upgrade 同轮
+//! 先后执行；audit 无水位、每轮独立抽查 `audit_sample` 条；upgrade 无
+//! 水位、每轮取最近 `upgrade_scan` 条 active episodic 窗口）。
 //!
 //! 降级铁则：未配置 `llm.chat`（或配置非法）→ 起一次 warn 后调度器直接
 //! 返回（进程生命周期内配置不变，不进入循环，绝不刷屏）。轮失败
 //! （ChatClient 整轮不可达）→ warn，encode 水位不动，下一 tick 重试同一批；
-//! audit 无状态，下轮重新独立抽样。
+//! audit/upgrade 无状态，下轮重新独立抽样/重扫窗口。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,11 +21,12 @@ pub const ENCODE_BATCH: usize = 20;
 
 /// 启动 dream 调度循环（`tokio::spawn`，返回句柄便于测试 abort）。
 /// `schedule_secs` 钳 ≥1；首个 tick 立即触发（interval 语义），之后每
-/// `schedule_secs` 一轮（encode → audit 同轮）。无 `llm.chat` 时不 spawn。
+/// `schedule_secs` 一轮（encode → audit → upgrade 同轮）。无 `llm.chat` 时不 spawn。
 pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task::JoinHandle<()> {
     let lt = Arc::clone(&state.lt);
     let default_user = cfg.dream.default_user.clone();
     let audit_sample = cfg.dream.audit_sample;
+    let upgrade_scan = cfg.dream.upgrade_scan;
     let schedule_secs = cfg.dream.schedule_secs.max(1);
     // 配置在进程生命周期内不变：客户端建一次复用；建不出来按"能力关闭"处理
     let chat: Option<Arc<ChatClient>> = cfg.llm.chat.as_ref().and_then(|c| {
@@ -47,6 +50,7 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
             schedule_secs,
             default_user = %default_user,
             audit_sample,
+            upgrade_scan,
             "dream scheduler started"
         );
         let mut ticker = tokio::time::interval(Duration::from_secs(schedule_secs));
@@ -87,6 +91,24 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                     "dream audit pass failed; stateless — resample next tick"
                 ),
             }
+            // 升级级：纠错后同轮（对账 → 窗口聚类 → 提议；upgrade_scan=0 时
+            // upgrade_pass 直接全零返回）
+            match lingtai_dream::upgrade_pass(Arc::clone(&lt), &chat, upgrade_scan).await {
+                Ok(rep) if upgrade_touched(rep) => tracing::info!(
+                    clusters_scanned = rep.clusters_scanned,
+                    proposals_created = rep.proposals_created,
+                    reconciled_archived = rep.reconciled_archived,
+                    skipped_dup = rep.skipped_dup,
+                    skipped_llm_error = rep.skipped_llm_error,
+                    skipped_parse_fail = rep.skipped_parse_fail,
+                    "dream upgrade pass done"
+                ),
+                Ok(_) => {} // 窗口无可升格簇（或 upgrade_scan=0）：安静
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "dream upgrade pass failed; stateless — rescan next tick"
+                ),
+            }
         }
     })
 }
@@ -94,4 +116,15 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
 /// 纠错级本轮是否实际抽到过样本（任一计数桶非零；conflicts ⊆ checked 不单列）。
 fn sample_touched(rep: lingtai_dream::AuditReport) -> bool {
     rep.checked > 0 || rep.skipped_no_transcript > 0 || rep.skipped_parse_fail > 0 || rep.errors > 0
+}
+
+/// 升级级本轮是否实际做过事（任一计数桶非零：扫过簇/产过提议/对账归档过/
+/// 跳过过 dup 或坏簇）。
+fn upgrade_touched(rep: lingtai_dream::UpgradeReport) -> bool {
+    rep.clusters_scanned > 0
+        || rep.proposals_created > 0
+        || rep.reconciled_archived > 0
+        || rep.skipped_dup > 0
+        || rep.skipped_llm_error > 0
+        || rep.skipped_parse_fail > 0
 }

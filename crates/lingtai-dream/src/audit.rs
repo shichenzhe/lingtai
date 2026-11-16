@@ -172,7 +172,8 @@ struct Verdict {
 /// 从 sources 解析首个 `lt:t:<machine>:<date>:<id>` 指针的 transcript id
 /// （最后一个 `:` 之后的段，rsplit 对机器名/日期含 `:` 也稳）。无此类来源
 /// 或 id 段为空（畸形指针）→ None → skipped_no_transcript。
-fn transcript_id_of(m: &Memory) -> Option<String> {
+/// crate 内共享（upgrade.rs 的跨场景判定复用同一指针解析）。
+pub(crate) fn transcript_id_of(m: &Memory) -> Option<String> {
     m.sources
         .iter()
         .find(|s| s.starts_with("lt:t:"))

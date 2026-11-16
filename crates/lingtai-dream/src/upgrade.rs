@@ -1,0 +1,573 @@
+//! 升级级（upgrade pass，brief M5-T2）：跨场景 episodic → semantic 提议。
+//!
+//! 一轮流程（每轮开头先做**批准对账**，裁定 R-M5-1：REST 批准端点保持
+//! 纯状态翻转，批准后的联动归档收敛在此幂等对账，不走端点魔法）：
+//!
+//! 1. **对账**：扫 active 且 sources 含 `lt:e:` 指针的 semantic，逐指针取
+//!    原件——仍 active 则 `set_status(Archived, "dream", "upgraded to
+//!    <semantic_id>")`（门面调用，索引同步 R-M2-4；旧行快照进版本链，可
+//!    回滚）。pending 的 semantic（未批准）与已 archived/conflict 的原件
+//!    不动——对账幂等，重入零副作用。
+//! 2. **窗口**：[`StoreBackend::recent_active_episodic`]（无水位，每轮取
+//!    最近 `scan` 条）；无 `lt:t:` 指针的 episodic 不参与升级（场景归属
+//!    无从判定）；`lt:e:<id>` 已被任一记忆 sources 引用者 skipped_dup
+//!    （提议 pending 未批准期间的重跑幂等；批准后原件被对账归档、自然
+//!    退出窗口，同样不重复提议）。
+//! 3. **聚类**（R-M5-4，实现取简）：窗口成员**全部**有向量行 → 两两余弦
+//!    超过 0.80 阈值即连边成连通簇（O(n²) 成对比较，n ≤ scan 窗口，后台
+//!    轮次可接受）；任一缺向量（如未配置 embedding）→ 整批退化 BM25 交叉
+//!    检索近似（互为批内 top-5 且分超低阈才连边——BM25 分值随语料漂移，
+//!    阈值只作粗筛，等价与否由 LLM 兜底裁决）。
+//! 4. **跨场景资格**：簇须跨 ≥2 个不同 session 的 transcript 指针（取每
+//!    成员首个 `lt:t:` 指针解析 session；同 session 的相似簇是单场景
+//!    重复，不升格——场景独立性）。
+//! 5. **LLM 裁决** → upgrade=true：产出 pending semantic（confidence
+//!    0.6、scope=簇成员多数 scope、sources=全部成员 `lt:e:<id>`）。
+//!    **升级永不自动生效**：一律 pending，人工批准（置 active）后由下一
+//!    轮对账归档原件——指针语义、幂等、可回滚。
+//!
+//! 失败分类沿编码级（encode.rs）：单簇失败（HTTP 4xx/5xx、JSON 解析/
+//! 校验失败）→ 计数跳过；ChatClient 不可达（连接错误）→ 整轮 `Err`
+//! （无水位，下轮重扫最近窗口）；`scan=0` → 全零报告（升级级整体关闭，
+//! 含对账，与 `audit_sample=0` 同语义）。
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use anyhow::Context as _;
+use lingtai_core::Lingtai;
+use lingtai_core::index::MemFilter;
+use lingtai_core::llm::ChatClient;
+use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewEvent, NewMemory};
+use lingtai_core::vector::cosine;
+
+use crate::audit::transcript_id_of;
+use crate::encode::{is_unreachable, strip_code_fence};
+
+/// 升级级 system prompt（中文常量；输出形状 brief M5-T2 指定，勿改动措辞）。
+pub const UPGRADE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆升格器。给你一组来自不同会话的相似 episodic 记忆，判断它们是否在不同场景重复印证了同一条可长期复用的规则性经验。
+只有跨场景重复出现才值得升格为 semantic：upgrade 取 true，并给出剥离单次场景的规则陈述；只在单一场景出现过时 upgrade 取 false。
+输出：仅一个 JSON 对象 {\"upgrade\": true, \"title\": \"简短标题(<=20字)\", \"body\": \"一两句规则陈述，剥离单次场景\", \"tags\": [\"主题\"]}，无其他文字。";
+
+/// 向量聚类相似边判据：余弦严格大于该阈值才连边（R-M5-4）。
+const COSINE_THRESHOLD: f32 = 0.80;
+/// BM25 退化路径（无向量）的互近邻参数：互为批内 top-N 且分超低阈才连边。
+/// 阈值刻意取低——BM25 分值随语料规模/分词漂移，此处只作粗筛，等价与
+/// 否由 LLM 兜底裁决（R-M5-4）。
+const BM25_MUTUAL_TOP: usize = 5;
+const BM25_MUTUAL_MIN_SCORE: f32 = 0.5;
+/// 升级级单簇裁决的 max_tokens（一个裁决对象 + 标题/正文/标签，与纠错级同额）。
+const UPGRADE_MAX_TOKENS: u32 = 1024;
+/// 升级提议的固定 confidence（brief 指定 0.6：人工批准前的一档置信）。
+const PROPOSAL_CONFIDENCE: f64 = 0.6;
+/// 对账归档 reason 前缀：`upgraded to <semantic_id>`（人工排查可 grep）。
+const ARCHIVE_REASON_PREFIX: &str = "upgraded to ";
+
+/// 升级级一轮报告。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UpgradeReport {
+    /// 送 LLM 裁决的合格簇数（≥2 成员且跨 ≥2 session；单成员/同场景簇
+    /// 不构成升级候选，不计入）。
+    pub clusters_scanned: usize,
+    pub proposals_created: usize,
+    pub reconciled_archived: usize,
+    pub skipped_dup: usize,
+    pub skipped_llm_error: usize,
+    pub skipped_parse_fail: usize,
+}
+
+/// LLM 裁决输出的形状（title/tags 可缺省；body 缺省容忍为空串——
+/// upgrade=true 且 body 空/过短会落入校验失败，按解析失败计）。
+#[derive(serde::Deserialize)]
+struct RawProposal {
+    upgrade: bool,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+/// 单轮升级：对账 → 窗口聚类 → 跨场景资格 → LLM 裁决 → pending semantic
+/// 提议。返回 `Err` 仅当整轮不可达（连接错误）或底账读写失败——**无
+/// 水位**（Err 后下一轮重扫最近窗口）。`scan=0` → 全零报告（升级级关闭，
+/// 不对账、不落事件）。
+pub async fn upgrade_pass(
+    lt: Arc<Lingtai>,
+    chat: &ChatClient,
+    scan: usize,
+) -> anyhow::Result<UpgradeReport> {
+    let mut report = UpgradeReport::default();
+    if scan == 0 {
+        return Ok(report);
+    }
+
+    // 1. 批准对账（R-M5-1）：每轮开头幂等归档已批准 semantic 的原件
+    report.reconciled_archived = reconcile_archived(&lt).await?;
+
+    // 2. 窗口 + 参与资格滤除（无 lt:t: 指针不参与；已被 lt:e: 引用者 dup）
+    let limit = u32::try_from(scan).unwrap_or(u32::MAX);
+    let window = lt.store.recent_active_episodic(limit).await?;
+    let mut candidates: Vec<Memory> = Vec::with_capacity(window.len());
+    for m in &window {
+        if transcript_id_of(m).is_none() {
+            tracing::debug!(memory_id = %m.id,
+                "dream upgrade: no transcript pointer behind sources; not eligible");
+            continue;
+        }
+        let ptr = format!("lt:e:{}", m.id);
+        if !lt.store.memories_by_source(&ptr).await?.is_empty() {
+            tracing::debug!(memory_id = %m.id,
+                "dream upgrade: already referenced by a memory's sources; skip");
+            report.skipped_dup += 1;
+            continue;
+        }
+        candidates.push(m.clone());
+    }
+
+    // 3. 聚类（R-M5-4：向量余弦连通 / BM25 互近邻退化）
+    let clusters = cluster_candidates(&lt, &candidates).await?;
+
+    // 提议 semantic 的后台嵌入句柄（同 encode 级 R-M2-7：add 后 spawn，
+    // 批处理不串行等嵌入；失败仅 warn，缺行由 `lingtai embed` backfill 补齐）
+    let rt = tokio::runtime::Handle::current();
+
+    for cluster in &clusters {
+        // 4. 跨场景资格：≥2 个不同 session 的 transcript 指针
+        if !cross_scene(&lt, cluster).await? {
+            tracing::debug!(members = ?cluster.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+                "dream upgrade: cluster within a single scene; not eligible");
+            continue;
+        }
+        report.clusters_scanned += 1;
+
+        // 5. LLM 裁决（成员 title/body 足够判定等价；记忆正文有长度下限
+        // 无上限，本层不截断——与 transcripts 的 24k 截断不同源）
+        let user = serde_json::json!({
+            "memories": cluster
+                .iter()
+                .map(|m| serde_json::json!({"title": m.title, "body": m.body}))
+                .collect::<Vec<_>>(),
+        });
+        let raw = match chat
+            .complete(UPGRADE_SYSTEM_PROMPT, &user.to_string(), UPGRADE_MAX_TOKENS)
+            .await
+        {
+            Ok(raw) => raw,
+            Err(e) => {
+                if is_unreachable(&e) {
+                    // 整轮不可达：Err 返回，调度层 warn 后下轮重扫窗口
+                    anyhow::bail!(
+                        "dream upgrade round aborted at cluster {:?}: chat unreachable: {e:#}",
+                        cluster.iter().map(|m| m.id.clone()).collect::<Vec<_>>()
+                    );
+                }
+                // HTTP 4xx/5xx 等该簇失败：计数跳过
+                tracing::warn!(error = %e, "dream upgrade: chat call failed; skip cluster");
+                report.skipped_llm_error += 1;
+                continue;
+            }
+        };
+
+        match build_proposal(cluster, &raw) {
+            Ok(Some(m)) => {
+                let mem = lt.add(m).await?;
+                let lt_e = Arc::clone(&lt);
+                let mid = mem.id.clone();
+                rt.spawn(async move {
+                    if let Err(e) = lt_e.embed_memory(&mid).await {
+                        tracing::warn!(memory_id = %mid, error = %e,
+                            "dream upgrade: spawned embed failed; backfill will cover");
+                    }
+                });
+                tracing::debug!(semantic_id = %mem.id,
+                    members = ?cluster.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+                    "dream upgrade: pending semantic proposal created");
+                report.proposals_created += 1;
+            }
+            // upgrade=false：LLM 判定不升格，本簇到此为止（已计入 scanned）
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(error = %e,
+                    "dream upgrade: LLM verdict not parseable or proposal invalid; skip cluster");
+                report.skipped_parse_fail += 1;
+            }
+        }
+    }
+
+    // 事件（空转轮不落；对账有动作的轮次照落）
+    if report != UpgradeReport::default() {
+        let payload = serde_json::json!({
+            "clusters_scanned": report.clusters_scanned,
+            "proposals_created": report.proposals_created,
+            "reconciled_archived": report.reconciled_archived,
+            "skipped_dup": report.skipped_dup,
+            "skipped_llm_error": report.skipped_llm_error,
+            "skipped_parse_fail": report.skipped_parse_fail,
+        });
+        lt.store
+            .append_event(&NewEvent {
+                kind: "dream.upgrade".into(),
+                actor: "dream".into(),
+                payload,
+            })
+            .await?;
+    }
+    Ok(report)
+}
+
+/// 批准对账（R-M5-1，幂等）：扫 active 且 sources 含 `lt:e:` 指针的
+/// semantic，指针原件仍 active 则归档（reason `upgraded to <semantic_id>`，
+/// 旧行自动快照进 memory_versions，可回滚）。pending semantic（未批准）
+/// 不触发归档——升级永不自动生效，批准是唯一入口；原件已
+/// archived/conflict/pending 或指针悬空 → 不动。全量拉一遍建 id→status
+/// 视图（个人规模；免去逐指针 get_memory 的 N 次往返与其
+/// last_accessed_at 刷新副作用）。
+async fn reconcile_archived(lt: &Lingtai) -> anyhow::Result<usize> {
+    let all = lt
+        .store
+        .list_memories(None, None, None, u32::MAX, 0)
+        .await?;
+    let mut status_by_id: HashMap<String, MemoryStatus> = all
+        .iter()
+        .map(|m| (m.id.clone(), m.status.clone()))
+        .collect();
+    let mut archived = 0usize;
+    for sem in &all {
+        if sem.type_ != MemoryType::Semantic || sem.status != MemoryStatus::Active {
+            continue;
+        }
+        for src in &sem.sources {
+            let Some(id) = src.strip_prefix("lt:e:").filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if status_by_id.get(id) != Some(&MemoryStatus::Active) {
+                // 原件非 active（已归档/conflict/pending）或悬空指针：幂等不动
+                continue;
+            }
+            let reason = format!("{ARCHIVE_REASON_PREFIX}{}", sem.id);
+            lt.set_status(id, MemoryStatus::Archived, "dream", &reason)
+                .await?;
+            status_by_id.insert(id.to_string(), MemoryStatus::Archived);
+            tracing::debug!(memory_id = %id, semantic_id = %sem.id,
+                "dream upgrade reconcile: episodic original archived");
+            archived += 1;
+        }
+    }
+    Ok(archived)
+}
+
+/// 窗口聚类（R-M5-4，实现取简）：
+/// - **向量路径**：窗口成员全部有向量行 → 两两余弦 > [`COSINE_THRESHOLD`]
+///   连通簇（O(n²) 成对比较，n = scan 窗口上限，后台轮次可接受；不做
+///   混合聚类——任一缺向量即整批退化）；
+/// - **BM25 退化路径**：每成员以 `title + 空行 + body` 为查询检索
+///   active episodic，命中过滤回窗口成员、去掉自身后取前
+///   [`BM25_MUTUAL_TOP`]，**互为** top-N 且分 > [`BM25_MUTUAL_MIN_SCORE`]
+///   才连边（tantivy 序即分值降序，过滤后截前 N 保持 top-N 语义）。
+///
+/// 返回 ≥2 成员的连通簇（单成员无可印证对象，直接丢弃）；簇间按最早
+/// 成员的窗口序、簇内按窗口序，结果确定。
+async fn cluster_candidates(
+    lt: &Lingtai,
+    candidates: &[Memory],
+) -> anyhow::Result<Vec<Vec<Memory>>> {
+    let n = candidates.len();
+    if n < 2 {
+        return Ok(Vec::new());
+    }
+
+    let mut uf = UnionFind::new(n);
+    let vectors = lt.store.get_all_vectors().await?;
+    let vec_by_id: HashMap<&str, &[f32]> = vectors
+        .iter()
+        .map(|(id, _, v)| (id.as_str(), v.as_slice()))
+        .collect();
+
+    if candidates
+        .iter()
+        .all(|m| vec_by_id.contains_key(m.id.as_str()))
+    {
+        // 向量路径：全批有向量 → 余弦连通
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let (a, b) = (
+                    vec_by_id[candidates[i].id.as_str()],
+                    vec_by_id[candidates[j].id.as_str()],
+                );
+                if cosine(a, b) > COSINE_THRESHOLD {
+                    uf.union(i, j);
+                }
+            }
+        }
+    } else {
+        // BM25 退化：互为批内 top-N 且分超低阈才连边
+        let index_of: HashMap<&str, usize> = candidates
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.id.as_str(), i))
+            .collect();
+        let filter = MemFilter {
+            type_: Some(MemoryType::Episodic),
+            status: Some(MemoryStatus::Active),
+            scope: None,
+        };
+        let mut tops: Vec<Vec<(usize, f32)>> = Vec::with_capacity(n);
+        for m in candidates {
+            // 检索量取全窗：先过滤回批内再截前 N，窗口外命中不占 top-N 槽
+            let hits = lt.search(&search_text(m), &filter, n)?;
+            let mut top: Vec<(usize, f32)> = hits
+                .into_iter()
+                .filter(|h| h.id != m.id)
+                .filter_map(|h| index_of.get(h.id.as_str()).map(|&j| (j, h.score)))
+                .take(BM25_MUTUAL_TOP)
+                .collect();
+            top.retain(|&(_, s)| s > BM25_MUTUAL_MIN_SCORE);
+            tops.push(top);
+        }
+        // 互近邻：i 的 top 里有 j 且 j 的 top 里有 i（top 已按分值降序）
+        for (i, top) in tops.iter().enumerate() {
+            for &(j, _) in top {
+                if i < j && tops[j].iter().any(|&(k, _)| k == i) {
+                    uf.union(i, j);
+                }
+            }
+        }
+    }
+
+    // 连通分量收集：union 恒把大根挂小根 → 根 = 簇内最早成员，升序扫即得
+    // 确定的簇间/簇内窗口序
+    let mut clusters: Vec<Vec<Memory>> = Vec::new();
+    let mut cluster_of_root: HashMap<usize, usize> = HashMap::new();
+    for (i, m) in candidates.iter().enumerate() {
+        let r = uf.find(i);
+        if r == i {
+            cluster_of_root.insert(i, clusters.len());
+            clusters.push(Vec::new());
+        }
+        let ci = cluster_of_root[&r];
+        clusters[ci].push(m.clone());
+    }
+    clusters.retain(|c| c.len() >= 2);
+    Ok(clusters)
+}
+
+/// 检索查询文本：`title + 空行 + body`（无标题即 body）——与门面
+/// [`Lingtai::embed_memory`] 的嵌入文本同形状（私有 fn，此处镜像实现）。
+fn search_text(m: &Memory) -> String {
+    match m.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("{t}\n\n{}", m.body),
+        None => m.body.clone(),
+    }
+}
+
+/// 簇是否跨 ≥2 个不同 session（场景独立性）：取每成员首个 `lt:t:` 指针
+/// 解析 transcript 的 session_id（encode 产物每条恰一个指针，实现取简
+/// 不聚合多指针）。指针悬空视作该成员无场景证据。
+async fn cross_scene(lt: &Lingtai, cluster: &[Memory]) -> anyhow::Result<bool> {
+    let mut sessions: HashSet<String> = HashSet::new();
+    for m in cluster {
+        let Some(id) = transcript_id_of(m) else {
+            continue;
+        };
+        if let Some(t) = lt.store.get_transcript(&id).await? {
+            sessions.insert(t.session_id);
+        }
+    }
+    Ok(sessions.len() >= 2)
+}
+
+/// 解析 LLM 裁决并构造提议：`upgrade=false` → `Ok(None)`（本簇不升格）；
+/// 坏 JSON / `upgrade=true` 但校验失败（semantic body ≥10 字等，与编码级
+/// "条目校验失败按解析失败计"同口径）→ `Err`（skipped_parse_fail）。
+fn build_proposal(cluster: &[Memory], raw: &str) -> anyhow::Result<Option<NewMemory>> {
+    let p: RawProposal = serde_json::from_str(strip_code_fence(raw))
+        .context("LLM output is not an upgrade verdict JSON object")?;
+    if !p.upgrade {
+        return Ok(None);
+    }
+    let m = NewMemory {
+        type_: MemoryType::Semantic,
+        scope: majority_scope(cluster),
+        title: p
+            .title
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        body: p.body.trim().to_string(),
+        confidence: PROPOSAL_CONFIDENCE,
+        status: MemoryStatus::Pending,
+        tags: p.tags,
+        sources: cluster.iter().map(|m| format!("lt:e:{}", m.id)).collect(),
+    };
+    m.validate()
+        .context("LLM upgrade proposal failed validation")?;
+    Ok(Some(m))
+}
+
+/// 簇成员多数 scope（并列取窗口序先出现者——窗口排序确定，结果确定；
+/// encode 产物同批同 scope，多数即原 scope）。
+fn majority_scope(cluster: &[Memory]) -> String {
+    // (scope → (count, first_idx))
+    let mut counts: HashMap<&str, (usize, usize)> = HashMap::new();
+    for (i, m) in cluster.iter().enumerate() {
+        counts.entry(m.scope.as_str()).or_insert((0, i)).0 += 1;
+    }
+    counts
+        .into_iter()
+        // count 大者胜；并列 first_idx 小者胜（窗口序先出现）
+        .max_by(|a, b| a.1.0.cmp(&b.1.0).then_with(|| b.1.1.cmp(&a.1.1)))
+        .map(|(s, _)| s.to_string())
+        .expect("cluster has at least one member")
+}
+
+/// 极简并查集（union 恒把大根挂小根 → 根 = 连通分量最小索引，簇序确定）。
+struct UnionFind {
+    parent: Vec<usize>,
+}
+
+impl UnionFind {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            // 路径减半：足够（窗口 ≤ scan，无需按秩）
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra == rb {
+            return;
+        }
+        if ra < rb {
+            self.parent[rb] = ra;
+        } else {
+            self.parent[ra] = rb;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem(scope: &str, id: &str) -> Memory {
+        Memory {
+            id: id.into(),
+            type_: MemoryType::Episodic,
+            scope: scope.into(),
+            title: Some("t".into()),
+            body: "正文内容".into(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec!["lt:t:mac-1:2026-11-15:01jdz0aaaaaaaaaaaaaaaaaaaaaa".into()],
+            created_at: "2026-11-15T00:00:00.000000000Z".into(),
+            modified_at: "2026-11-15T00:00:00.000000000Z".into(),
+            last_accessed_at: None,
+        }
+    }
+
+    #[test]
+    fn system_prompt_constant_locked() {
+        // 常量关键措辞抽样锁定（输出形状 brief 指定）
+        assert!(UPGRADE_SYSTEM_PROMPT.starts_with("你是 LingTai 灵台的记忆升格器"));
+        assert!(UPGRADE_SYSTEM_PROMPT.contains("仅一个 JSON 对象"));
+        assert!(UPGRADE_SYSTEM_PROMPT.contains(r#""upgrade": true"#));
+        assert!(UPGRADE_SYSTEM_PROMPT.contains("剥离单次场景"));
+        assert!(UPGRADE_SYSTEM_PROMPT.contains(r#""tags": ["主题"]"#));
+    }
+
+    #[test]
+    fn build_proposal_accepts_true_and_constructs_sources() {
+        let cluster = vec![mem("personal:hjx", "01a"), mem("personal:hjx", "01b")];
+        let m = build_proposal(
+            &cluster,
+            r#"{"upgrade":true,"title":"连接池规则","body":"数据库连接耗尽时部署 pgbouncer 缓解。","tags":["运维"]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(m.type_, MemoryType::Semantic);
+        assert_eq!(m.status, MemoryStatus::Pending);
+        assert_eq!(m.confidence, 0.6);
+        assert_eq!(m.scope, "personal:hjx");
+        assert_eq!(m.title.as_deref(), Some("连接池规则"));
+        assert_eq!(
+            m.sources,
+            vec!["lt:e:01a".to_string(), "lt:e:01b".to_string()]
+        );
+        assert!(m.validate().is_ok());
+
+        // 围栏 + 前后闲聊（复用编码级提取法）同样解析
+        let fenced = build_proposal(
+            &cluster,
+            "结论：\n```json\n{\"upgrade\":true,\"body\":\"规则正文足够十个字符以上。\"}\n```\n完毕。",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(fenced.title, None);
+        assert!(fenced.tags.is_empty());
+
+        // upgrade=false → Ok(None)
+        assert!(
+            build_proposal(&cluster, r#"{"upgrade":false}"#)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn build_proposal_rejects_bad_json_and_short_body() {
+        let cluster = vec![mem("personal:hjx", "01a"), mem("personal:hjx", "01b")];
+        let e = build_proposal(&cluster, "not json").unwrap_err();
+        assert!(
+            e.to_string().contains("not an upgrade verdict JSON object"),
+            "{e:#}"
+        );
+        // upgrade=true 但 body 过短（semantic ≥10 字校验）→ 解析失败计
+        let e = build_proposal(&cluster, r#"{"upgrade":true,"body":"太短"}"#).unwrap_err();
+        assert!(e.to_string().contains("validation"), "{e:#}");
+        // 缺 upgrade 键（畸形输出）→ 解析失败
+        assert!(build_proposal(&cluster, r#"{"title":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn majority_scope_takes_majority_then_first_seen() {
+        let cluster = vec![
+            mem("personal:hjx", "01a"),
+            mem("team:eng", "01b"),
+            mem("personal:hjx", "01c"),
+        ];
+        assert_eq!(majority_scope(&cluster), "personal:hjx");
+
+        // 并列（2:2）→ 窗口序先出现者
+        let tie = vec![
+            mem("team:eng", "01a"),
+            mem("personal:hjx", "01b"),
+            mem("team:eng", "01c"),
+            mem("personal:hjx", "01d"),
+        ];
+        assert_eq!(majority_scope(&tie), "team:eng");
+    }
+
+    #[test]
+    fn union_find_roots_at_smallest_index() {
+        let mut uf = UnionFind::new(5);
+        uf.union(3, 4);
+        uf.union(0, 3);
+        uf.union(1, 2);
+        assert_eq!(uf.find(4), 0, "大根挂小根 → 根 = 分量最小索引");
+        assert_eq!(uf.find(3), 0);
+        assert_eq!(uf.find(2), 1);
+        assert_eq!(uf.find(1), 1);
+        assert_eq!(uf.find(0), 0);
+    }
+}

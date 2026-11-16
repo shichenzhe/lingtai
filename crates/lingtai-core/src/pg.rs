@@ -662,6 +662,23 @@ impl StoreBackend for PgStore {
         rows.iter().map(row_to_memory).collect()
     }
 
+    /// 最近修改的 `limit` 条 active episodic 记忆（`ORDER BY modified_at
+    /// DESC, id ASC`，与 SQLite 版同口径）。M5-T2 升级级扫描窗口。
+    async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {
+        let rows = sqlx::query(&format!(
+            "SELECT {MEMORY_COLS} FROM memories
+             WHERE type = $1 AND status = $2
+             ORDER BY modified_at DESC, id ASC LIMIT $3"
+        ))
+        .bind(MemoryType::Episodic.as_str())
+        .bind(MemoryStatus::Active.as_str())
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .context("recent active episodic")?;
+        rows.iter().map(row_to_memory).collect()
+    }
+
     /// 读取 dream 水位/状态键。
     async fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
         let value = sqlx::query("SELECT value FROM dream_state WHERE key = $1")
@@ -1582,6 +1599,46 @@ mod dual_tests {
             assert!(
                 all.iter().any(|m| m.id == a1.id) && all.iter().any(|m| m.id == a2.id),
                 "[{name}]"
+            );
+        }
+    }
+
+    /// M5-T2：升级级扫描窗口双后端等价——只收 active episodic、
+    /// modified_at DESC（最近优先）、LIMIT 生效、0 → 空。
+    #[tokio::test]
+    async fn recent_active_episodic_orders_and_limits() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let mut a1 = nm("升级窗口甲");
+            a1.status = MemoryStatus::Active;
+            let a1 = b.add_memory(&a1).await.unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2)); // modified_at 严格递增
+            let mut a2 = nm("升级窗口乙");
+            a2.status = MemoryStatus::Active;
+            let a2 = b.add_memory(&a2).await.unwrap();
+            b.add_memory(&nm("pending episodic（默认状态，不进窗口）"))
+                .await
+                .unwrap();
+            let mut conflict = nm("conflict episodic");
+            conflict.status = MemoryStatus::Conflict;
+            b.add_memory(&conflict).await.unwrap();
+            let mut sem = nm("active semantic 语义记忆至少十个字符");
+            sem.type_ = MemoryType::Semantic;
+            sem.status = MemoryStatus::Active;
+            b.add_memory(&sem).await.unwrap();
+
+            assert!(
+                b.recent_active_episodic(0).await.unwrap().is_empty(),
+                "[{name}] limit=0 → 空"
+            );
+            let one = b.recent_active_episodic(1).await.unwrap();
+            assert_eq!(one.len(), 1, "[{name}] LIMIT 生效");
+            assert_eq!(one[0].id, a2.id, "[{name}] 最近修改者在前");
+            let all = b.recent_active_episodic(10).await.unwrap();
+            assert_eq!(
+                all.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+                vec![a2.id.as_str(), a1.id.as_str()],
+                "[{name}] 只收 active episodic，modified_at DESC"
             );
         }
     }

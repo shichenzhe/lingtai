@@ -717,6 +717,27 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// 最近修改的 `limit` 条 active episodic 记忆（`ORDER BY modified_at
+    /// DESC, id ASC`，与 list_memories 同确定性排序）。M5-T2 升级级
+    /// （dream upgrade）的扫描窗口：无水位、每轮取最近窗口。
+    pub(crate) fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_COLS} FROM memories
+             WHERE type = ?1 AND status = ?2
+             ORDER BY modified_at DESC, id ASC LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(
+            params![
+                MemoryType::Episodic.as_str(),
+                MemoryStatus::Active.as_str(),
+                limit
+            ],
+            row_to_memory,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// 读取 dream 水位/状态键（v3 `dream_state` 表）。
     pub(crate) fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
         let conn = self.inner.conn.lock().unwrap();
@@ -1110,6 +1131,11 @@ impl StoreBackend for SqliteStore {
     async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
         let store = self.clone();
         on_blocking_pool(move || store.random_active_episodic(n)).await
+    }
+
+    async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {
+        let store = self.clone();
+        on_blocking_pool(move || store.recent_active_episodic(limit)).await
     }
 
     async fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
@@ -1734,6 +1760,43 @@ mod tests {
                 .all(|m| m.type_ == MemoryType::Episodic && m.status == MemoryStatus::Active)
         );
         assert!(all.iter().any(|m| m.id == a1.id) && all.iter().any(|m| m.id == a2.id));
+    }
+
+    #[test]
+    fn recent_active_episodic_orders_by_modified_desc_and_limits() {
+        // M5-T2 升级级扫描窗口：只收 active episodic，modified_at DESC（最近
+        // 优先）+ id ASC 确定性排序，LIMIT 生效，0 → 空
+        let s = tmp_store();
+        let mut a1 = nm("升级窗口甲");
+        a1.status = MemoryStatus::Active;
+        let a1 = s.add_memory(&a1).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2)); // 确保 modified_at 严格递增
+        let mut a2 = nm("升级窗口乙");
+        a2.status = MemoryStatus::Active;
+        let a2 = s.add_memory(&a2).unwrap();
+        s.add_memory(&nm("pending episodic（默认状态，不进窗口）"))
+            .unwrap();
+        let mut conflict = nm("conflict episodic");
+        conflict.status = MemoryStatus::Conflict;
+        s.add_memory(&conflict).unwrap();
+        let mut sem = nm("active semantic 语义记忆至少十个字符");
+        sem.type_ = MemoryType::Semantic;
+        sem.status = MemoryStatus::Active;
+        s.add_memory(&sem).unwrap();
+
+        assert!(
+            s.recent_active_episodic(0).unwrap().is_empty(),
+            "limit=0 → 空"
+        );
+        let one = s.recent_active_episodic(1).unwrap();
+        assert_eq!(one.len(), 1, "LIMIT 生效");
+        assert_eq!(one[0].id, a2.id, "最近修改者在前");
+        let all = s.recent_active_episodic(10).unwrap();
+        assert_eq!(
+            all.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec![a2.id.as_str(), a1.id.as_str()],
+            "只收 active episodic（pending/conflict/semantic 排除），modified_at DESC"
+        );
     }
 
     #[test]
