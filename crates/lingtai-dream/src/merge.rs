@@ -5,9 +5,8 @@
 //! 1. **窗口**：最近 `scan` 条 active 记忆（`list_memories`，全类型全
 //!    scope——归并不限于 episodic，semantic 等批准后类型同样可重复）。
 //!    conflict/audit 已置位者（conflict/archived/pending）非 active 天然
-//!    不参与——状态过滤同时就是幂等机制：被本级置 conflict 的成员下一轮
-//!    自动退出窗口，**同对不会重复置位**（reason 前缀 `merge candidate`
-//!    是人工可 grep 的落款标记）。
+//!    不参与——状态过滤是幂等机制的一半：被本级置 conflict 的成员下一轮
+//!    自动退出窗口，悬挂期间同对不会重复置位。
 //! 2. **分组 + 近邻对**：同 scope 同 type 才可能等价，组内取近邻——有
 //!    向量行的成员走既有 [`StoreBackend::knn`]（k=3，brief 指定；带
 //!    `KnnFilter` 下推本组 type/scope + active，R-M4-1 pre-filter），
@@ -17,6 +16,13 @@
 //!    ——BM25 分值随语料漂移，等价与否由 LLM 兜底裁决）。查询语法解析
 //!    失败的成员（正文含 `word:` 前缀/不成对引号等）按孤立点单点跳过
 //!    （warn），不上抛整轮（T2 fix Important-1 同模式）。
+//!    近邻对集随后过**人工否决滤除**（[`filter_rejected`]，fix
+//!    Important-1）：后入者版本链中已存在 `merge candidate: ~<该早者id>`
+//!    快照的对 = 该对曾提议且人工已否决（翻回 active）→ 整对剔除，
+//!    不送 LLM、不计数、不落事件——幂等机制的另一半（否则人工否决
+//!    刷 modified_at 把被否决者浮回窗口顶，同一内容每轮重送重判，
+//!    人工无限复读，终审语义失效）。早者不同（历史 reason 指向别的
+//!    id）= 新对，照常送裁。
 //! 3. **LLM 裁决** `{"equivalent": bool, "reason": "..."}` 逐对进行：
 //!    - **equivalent=true**：后入者（created_at 较晚；并列取 id 大者，
 //!      结果确定）`set_status(Conflict, "dream", "merge candidate: ~<早者id>")`
@@ -101,15 +107,17 @@ pub async fn merge_pass(
     }
 
     // 1. 窗口：最近 scan 条 active 记忆（conflict/audit 置位者非 active，
-    //    天然不参与——同时构成"同对不重复置位"的幂等机制）
+    //    天然不参与——状态过滤是幂等机制的一半，另一半见 filter_rejected）
     let limit = u32::try_from(scan).unwrap_or(u32::MAX);
     let window = lt
         .store
         .list_memories(None, Some(&MemoryStatus::Active), None, limit, 0)
         .await?;
 
-    // 2. 同 scope 同 type 分组 → knn(3)/BM25 近邻对（去重、序确定）
+    // 2. 同 scope 同 type 分组 → knn(3)/BM25 近邻对（去重、序确定）→
+    //    人工否决过的同对剔除（fix Important-1：不送 LLM、不计数）
     let pairs = neighbor_pairs(&lt, &window).await?;
+    let pairs = filter_rejected(&lt, pairs).await?;
 
     // 3. 逐对 LLM 裁决
     let mut near_miss_pairs: Vec<serde_json::Value> = Vec::new();
@@ -303,6 +311,55 @@ async fn neighbor_pairs(lt: &Lingtai, window: &[Memory]) -> anyhow::Result<Vec<(
     }
     pairs.sort_by(|a, b| (&a.0.id, &a.1.id).cmp(&(&b.0.id, &b.1.id)));
     Ok(pairs)
+}
+
+/// 人工否决过的同对不重提（fix Important-1）：等价对置位后人工经
+/// `/review` 把后入者翻回 active（"误判"裁决）时，`set_status` 刷新
+/// modified_at → 被否决者浮回 `modified_at DESC` 窗口顶，而其文本/
+/// 向量未变 → 同一近邻对每轮重现、同一内容反复送 LLM 重判等价、反复
+/// 置 conflict——人工无限复读，终审语义失效。
+///
+/// 链式读法落 brief 幂等条目：后入者版本链（[`Lingtai::versions_of`]，
+/// 与 UI 回滚同源）中已存在 reason == `merge candidate: ~<早者id>` 的
+/// 快照 = **该对**曾提议且此后被人工翻回（仍在 active 窗口 = 否决而非
+/// 采纳）→ 整对从候选集剔除：不送 LLM、不进任何 [`MergeReport`] 计数
+/// （五字段冻结）、不落事件，warn 一行含对双方 id。早者不同（历史
+/// reason 指向别的 id）= 新对，照常送裁。每后入者一条版本链一次取全，
+/// 对内查集合。
+async fn filter_rejected(
+    lt: &Lingtai,
+    pairs: Vec<(Memory, Memory)>,
+) -> anyhow::Result<Vec<(Memory, Memory)>> {
+    // 后入者 id → 该后入者已被提议过的早者 id 集（历史 reason 前缀剥出）
+    let mut rejected_by: HashMap<String, HashSet<String>> = HashMap::new();
+    for (_, later) in &pairs {
+        if rejected_by.contains_key(&later.id) {
+            continue;
+        }
+        let mut earlier_ids = HashSet::new();
+        for (_, _, reason, _) in lt.versions_of(&later.id).await? {
+            if let Some(id) = reason
+                .as_deref()
+                .and_then(|r| r.strip_prefix(MERGE_REASON_PREFIX))
+            {
+                earlier_ids.insert(id.to_string());
+            }
+        }
+        rejected_by.insert(later.id.clone(), earlier_ids);
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for (earlier, later) in pairs {
+        if rejected_by
+            .get(&later.id)
+            .is_some_and(|ids| ids.contains(&earlier.id))
+        {
+            tracing::warn!(earlier = %earlier.id, later = %later.id,
+                "dream merge: pair already proposed and human-rejected; skip re-proposal");
+            continue;
+        }
+        out.push((earlier, later));
+    }
+    Ok(out)
 }
 
 /// 对内定先后：created_at 较晚者为后入者（等价时的置 conflict 侧）；

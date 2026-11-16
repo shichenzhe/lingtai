@@ -636,3 +636,128 @@ async fn bm25_fallback_skips_member_with_unparseable_query_text() {
     let rep2 = merge_pass(Arc::clone(&lt), &chat2, 50).await.unwrap();
     assert_eq!(rep2, MergeReport::default());
 }
+
+/// dream.merge 事件累计条数（直查 events 表）。
+fn dream_merge_event_count(data_dir: &std::path::Path) -> i64 {
+    let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();
+    conn.query_row(
+        "SELECT COUNT(*) FROM events WHERE kind = 'dream.merge'",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// fix Important-1（人工否决后的重提议环）：等价对置 conflict → 人工经
+/// /review 把后入者翻回 active（"误判"裁决）→ set_status 刷 modified_at
+/// 使其浮回窗口顶、文本/向量未变——若无滤除，同对每轮重送 LLM 重判
+/// 等价再置 conflict，人工无限复读。修复语义：后入者版本链中已存在
+/// `merge candidate: ~<该早者id>` 快照 = 同对人工已否决 → 整对剔除
+/// （不送 LLM、不进任何计数、不落事件）；无此历史的新对照常置位。
+#[tokio::test]
+async fn human_rejected_pair_is_not_reproposed() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let (m1, m2) = seed_near_pair(&lt).await;
+
+    // 第一轮：等价 → 后入者置 conflict，dream.merge 事件 ×1、LLM ×1
+    let (server, chat) = chat_returning(EQUIVALENT_TRUE).await;
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(rep.conflicts_flagged, 1);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(dream_merge_event_count(dir.path()), 1);
+
+    // 人工否决：把后入者翻回 active（版本链落 human 快照；modified_at
+    // 被刷新 → 浮到 modified_at DESC 窗口顶）
+    lt.set_status(&m2.id, MemoryStatus::Active, "human", "误判：两条各有价值")
+        .await
+        .unwrap();
+    assert_eq!(
+        lt.store.get_memory(&m2.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
+
+    // 再跑同轮内容：被否决对整对剔除——不送 LLM（调用数不增）、全零
+    // 报告（不进任何计数）、不落新事件、不重新置位、不追加版本快照
+    let rep2 = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(rep2, MergeReport::default(), "否决对不得进任何计数");
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        1,
+        "不得再触 LLM（重提议环必须斩断在送裁之前）"
+    );
+    assert_eq!(
+        lt.store.get_memory(&m2.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active,
+        "人工否决后必须保持 active"
+    );
+    assert_eq!(dream_merge_event_count(dir.path()), 1, "不得落新事件");
+    // m2 版本链仍 = 置位快照 + 人工翻回快照（各 1 条，无 dream 追加）
+    let versions = versions_of(dir.path(), &m2.id);
+    assert_eq!(versions.len(), 2, "不得追加版本快照");
+    assert_eq!(versions[0].2, format!("merge candidate: ~{}", m1.id));
+    assert_eq!(versions[1].1, "human");
+    assert_eq!(
+        lt.store.get_memory(&m1.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active,
+        "早者全程不动"
+    );
+
+    // 对照组：无历史 merge candidate 快照的新对（不同 scope = 独立分组）
+    // 照常送裁、照常置位——否决滤除按 (早者, 后入者) 精确匹配，不误伤
+    let m3 = add_active(
+        &lt,
+        MemoryType::Episodic,
+        "personal:ctl",
+        "构建提速甲",
+        "前端构建太慢，换 esbuild 后明显提速。",
+    )
+    .await;
+    std::thread::sleep(Duration::from_millis(2));
+    let m4 = add_active(
+        &lt,
+        MemoryType::Episodic,
+        "personal:ctl",
+        "构建提速乙",
+        "前端构建很慢，迁移到 esbuild 后提速明显。",
+    )
+    .await;
+    lt.store
+        .upsert_vector(&m3.id, 2, &[0.9, 0.4])
+        .await
+        .unwrap();
+    lt.store
+        .upsert_vector(&m4.id, 2, &[0.89, 0.42])
+        .await
+        .unwrap();
+    let rep3 = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    assert_eq!(
+        rep3,
+        MergeReport {
+            pairs_scanned: 1,
+            conflicts_flagged: 1,
+            near_misses: 0,
+            skipped_llm_error: 0,
+            skipped_parse_fail: 0,
+        },
+        "新对（无否决历史）照常置位"
+    );
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        2,
+        "对照组恰一次新 LLM 调用"
+    );
+    assert_eq!(
+        lt.store.get_memory(&m4.id).await.unwrap().unwrap().status,
+        MemoryStatus::Conflict
+    );
+    assert_eq!(
+        versions_of(dir.path(), &m4.id)[0].2,
+        format!("merge candidate: ~{}", m3.id)
+    );
+    // 被否决的 m2 仍保持 active（对照组置位不波及）
+    assert_eq!(
+        lt.store.get_memory(&m2.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
+}
