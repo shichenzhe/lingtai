@@ -1,20 +1,34 @@
-//! Token 鉴权中间件 + `/login` 提示页（M8-T1，裁定 R-M8-1/2/3）。
+//! Token 鉴权中间件 + `/login` 提示页（M8-T1，裁定 R-M8-1/2/3；M9-T1
+//! 升级为多用户身份层，R-M9-1/2）。
 //!
-//! - **覆盖面**：挂在 [`crate::build_router_with_auth`] 最外层——`/api/*`、
+//! - **覆盖面**：挂在 [`crate::build_router_with_auth`] /
+//!   [`crate::build_router_with_identities`] 最外层——`/api/*`、
 //!   UI 全路由与 `/mcp`（`route_service` 挂载，layer 在其后加即覆盖）全走
 //!   本中间件；开启态唯一公开端点是 `/login` 提示页（零数据）。
 //! - **三通道并列**（R-M8-2）：`Authorization: Bearer <t>` ==
 //!   `X-Lingtai-Token: <t>` == cookie `lingtai_auth=<t>`，任一命中即过；
-//!   三通道**都算完**才出结论（`|` 非 `||`，不短路——时序不泄露命中的
-//!   是哪个通道）。比较恒时（手写 XOR fold，不引依赖）。
+//!   三通道**都算完**才出结论（无优先级短路——时序不泄露命中的是哪个
+//!   通道）。比较恒时（手写 XOR fold，不引依赖；M9 起对全身份表逐枚
+//!   比较，不提前退出）。
+//! - **多用户身份**（M9-T1，R-M9-1）：token→user 在配置层（`[auth]
+//!   tokens` + `[auth] admins`；`[server] auth_token` 为单用户超管
+//!   "default" 快捷方式，两源合并）。校验通过即把
+//!   [`AuthContext{user, is_super}`](AuthContext) 注入 request
+//!   extensions（T2/T3 消费——scope ACL 判定与 actor 审计的输入）；
+//!   单 token 模式同样注入（user "default"，恒超管——现状行为零漂移）。
 //! - **通道与协议面**（R-M8-3）：/mcp streamable-http 客户端走 header
 //!   （Bearer/X-Lingtai-Token，cookie 不适用）；cookie 是 UI 专属。
 //! - **UI login 流**：GET 无凭证 → 302 `/login`；任意页 GET 带有效
 //!   `?token=<t>` → Set-Cookie（HttpOnly/SameSite=Lax/Path=/）+ 302 回
-//!   原路径（token 参数剥离，其余查询参数保留）；POST 无凭证 → 401
+//!   原路径（token 参数剥离，其余查询参数保留；cookie 值 = 命中的那枚
+//!   token——多用户下身份随 cookie 走）；POST 无凭证 → 401
 //!   （POST 不做换 cookie——表单/JSON body 不会被 302 重放）。
+//! - **403 语义**（M9-T1 定义，T3 落矩阵执行）：已认证但身份不具所需
+//!   角色 → [`forbidden`]（仅多用户模式可达——单 token 恒超管无 403 面）。
 //! - **关闭态**：中间件不挂（[`crate::build_router`] 直通），与 M1 起的
 //!   现状逐字节一致。
+
+use std::collections::HashMap;
 
 use axum::Json;
 use axum::extract::{Request, State};
@@ -25,15 +39,104 @@ use axum::response::{Html, IntoResponse, Response};
 /// UI 登录 cookie 名（HttpOnly，浏览器侧不可读）。
 pub(crate) const AUTH_COOKIE: &str = "lingtai_auth";
 
+/// 单 token 快捷方式（`[server] auth_token`）映射的固定用户名
+/// （R-M9-2）：持该 token 即超管 "default"。
+pub const SUPER_USER: &str = "default";
+
+/// 请求身份（M9-T1）：中间件校验通过后注入 request extensions，
+/// T2/T3 消费（scope ACL 判定 / actor 审计的输入）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthContext {
+    /// token 解析出的用户名（`[auth] tokens` 的值；单 token 快捷方式为
+    /// [`SUPER_USER`]）。
+    pub user: String,
+    /// 超管（`[auth] admins` 列表含该用户；单 token 快捷方式恒 true）——
+    /// T2/T3 起超管旁路一切 scope ACL。
+    pub is_super: bool,
+}
+
+/// token 身份表（中间件状态，M9-T1）：token → username 定序表 + 超管
+/// 用户名列表。构造即校验（token 沿 M8 字符集白名单且非空、username
+/// 非空——配置错误不得静默）；空表 = deny-all（空 token 兜底沿 M8）。
+#[derive(Debug, Clone)]
+pub struct AuthIdentities {
+    /// (token, username)，按 token 字典序定型（比较序不随构造漂移）。
+    entries: Vec<(String, String)>,
+    /// 超管用户名列表（is_super 判定）。
+    admins: Vec<String>,
+}
+
+impl AuthIdentities {
+    /// 单 token 快捷形态（M8 兼容）：`[server] auth_token` → 超管
+    /// [`SUPER_USER`]。空串入参 = 空表 deny-all（`run()` 侧启动已对空串
+    /// 明确报错；此处防御位沿 M8 `usable` 语义，绝不因空串放行）。
+    pub fn single_super(token: String) -> Self {
+        if token.is_empty() {
+            return Self {
+                entries: Vec::new(),
+                admins: Vec::new(),
+            };
+        }
+        Self {
+            entries: vec![(token, SUPER_USER.to_string())],
+            admins: vec![SUPER_USER.to_string()],
+        }
+    }
+
+    /// 多用户形态（`[auth] tokens` + `admins`，R-M9-1/2）：逐枚校验
+    /// token（非空 + M8 白名单字符集）与 username（非空）。
+    pub fn multi(tokens: HashMap<String, String>, admins: Vec<String>) -> anyhow::Result<Self> {
+        for (t, u) in &tokens {
+            anyhow::ensure!(
+                !t.is_empty(),
+                "[auth] tokens 存在空串 token：请改用 openssl rand -hex 32 生成的非空 token"
+            );
+            anyhow::ensure!(
+                crate::valid_auth_token_charset(t),
+                "[auth] tokens 的 token 含非法字符（允许：ASCII 字母数字与 -._~+/=）：\
+                 分号会截断 cookie 值致登录静默失败，空格/控制字符/非 ASCII\
+                 无法构造 Set-Cookie 头。请改用 openssl rand -hex 32 生成的 token"
+            );
+            anyhow::ensure!(
+                !u.is_empty(),
+                "[auth] tokens 存在空 username：每枚 token 须映射非空用户名"
+            );
+        }
+        let mut entries: Vec<(String, String)> = tokens.into_iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(Self { entries, admins })
+    }
+
+    /// 呈递 token → 身份：**全表比较完**才出结论（M8 恒时纪律的多 token
+    /// 推广——不提前退出，比较次数只随表长变化，不泄露命中的是哪枚
+    /// token）。空表恒 None（deny-all）。
+    pub(crate) fn resolve(&self, presented: &str) -> Option<AuthContext> {
+        let mut matched: Option<&str> = None;
+        for (token, user) in &self.entries {
+            // 比较恒先算（命中后继续比完余表——`hit` 变量不短路）
+            let hit = constant_time_eq(presented.as_bytes(), token.as_bytes());
+            if hit && matched.is_none() {
+                matched = Some(user.as_str());
+            }
+        }
+        matched.map(|user| AuthContext {
+            user: user.to_string(),
+            is_super: self.admins.iter().any(|a| a == user),
+        })
+    }
+}
+
 /// 登录提示页标题。
 const LOGIN_TITLE: &str = "登录 · 灵台";
 
 /// `/login` 提示页正文（静态无数据：鉴权开启、?token= 用法、程序化通道；
-/// token 正确来源 = serve 配置 `[server] auth_token`，页面不回显任何配置）。
+/// token 正确来源 = serve 配置 `[server] auth_token` 或 `[auth] tokens`
+/// 表的键，页面不回显任何配置）。
 const LOGIN_BODY: &str = "\
 <h1>登录 · 灵台</h1>\n\
 <p>本服务已开启 Token 鉴权。token 由部署管理员配置（serve 配置文件 \
-<code>[server]</code> 段的 <code>auth_token</code> 值），请向管理员获取。</p>\n\
+<code>[server]</code> 段的 <code>auth_token</code>，或 <code>[auth]</code> 段 \
+<code>tokens</code> 表中属于你的那枚），请向管理员获取。</p>\n\
 <h2>浏览器（Web UI）</h2>\n\
 <p>在任意页面地址后追加 <code>?token=&lt;token&gt;</code> 访问（如 \
 <code>/?token=&lt;token&gt;</code>）：验证通过即换取登录 cookie（HttpOnly）\
@@ -50,36 +153,47 @@ pub(crate) async fn login_page() -> Response {
     Html(crate::ui::page(LOGIN_TITLE, LOGIN_BODY)).into_response()
 }
 
-/// 鉴权中间件本体（`from_fn_with_state` 挂载，state = 配置的 token）。
+/// 鉴权中间件本体（`from_fn_with_state` 挂载，state = token 身份表）。
 ///
-/// 判定顺序：GET `?token=` 换 cookie 优先（命中即 302+Set-Cookie 返回）；
-/// 随后三通道并列恒时比较；未通过按面分流——`/api/*`、`/mcp` 与一切
-/// 非 GET → 401，UI GET → 302 `/login`（GET `/login` 本身放行）。
-pub(crate) async fn auth_mw(State(expected): State<String>, req: Request, next: Next) -> Response {
-    // 空配置 token 的防御纵深：任何凭证（含空缺省 ""）都不得匹配空期望
-    // （run() 侧启动已对空串明确报错；此处兜底，绝不因空串放行）
-    let usable = !expected.is_empty();
+/// 判定顺序：GET `?token=` 换 cookie 优先（命中身份表即 302+Set-Cookie，
+/// cookie 值 = 命中的那枚 token）；随后三通道并列恒时比较（每通道对全表
+/// 逐枚比较，三通道全部算完才取首个命中——Bearer > X-Lingtai-Token >
+/// cookie，无优先级短路）；通过即注入 [`AuthContext`] 进 request
+/// extensions 再放行。未通过按面分流——`/api/*`、`/mcp` 与一切非 GET →
+/// 401，UI GET → 302 `/login`（GET `/login` 本身放行）。
+pub(crate) async fn auth_mw(
+    State(ids): State<AuthIdentities>,
+    req: Request,
+    next: Next,
+) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 
-    // ?token= 换 cookie（仅 GET）：有效 → 302 回原路径 + Set-Cookie
+    // ?token= 换 cookie（仅 GET）：命中身份表 → 302 回原路径 + Set-Cookie
     if method == Method::GET {
         if let Some(query) = req.uri().query() {
             let split = split_token_query(query);
             if let Some(t) = split.token.as_deref() {
-                if usable & constant_time_eq(t.as_bytes(), expected.as_bytes()) {
-                    return exchange_response(&path, split.rest.as_deref(), &expected);
+                if ids.resolve(t).is_some() {
+                    return exchange_response(&path, split.rest.as_deref(), t);
                 }
             }
         }
     }
 
-    // 三通道并列（R-M8-2）：`|` 非 `||`——三个比较全部执行，无优先级短路
-    let headers = req.headers();
-    let hit = constant_time_eq(bearer_token(headers).as_bytes(), expected.as_bytes())
-        | constant_time_eq(x_lingtai_token(headers).as_bytes(), expected.as_bytes())
-        | constant_time_eq(cookie_token(headers).as_bytes(), expected.as_bytes());
-    if usable & hit {
+    // 三通道并列（R-M8-2）：三组解析全部执行（绑定量无短路），之后按
+    // Bearer > X-Lingtai-Token > cookie 取首个命中身份注入 extensions
+    let (bearer_hit, x_hit, cookie_hit) = {
+        let headers = req.headers();
+        (
+            ids.resolve(bearer_token(headers)),
+            ids.resolve(x_lingtai_token(headers)),
+            ids.resolve(cookie_token(headers)),
+        )
+    };
+    if let Some(ctx) = bearer_hit.or(x_hit).or(cookie_hit) {
+        let mut req = req;
+        req.extensions_mut().insert(ctx);
         return next.run(req).await;
     }
 
@@ -92,6 +206,20 @@ pub(crate) async fn auth_mw(State(expected): State<String>, req: Request, next: 
         return unauthorized_response();
     }
     found_redirect("/login")
+}
+
+/// 403 越权响应（M9-T1 定义语义，T3 落矩阵执行）：已认证但身份对该
+/// scope 不具所需角色。仅多用户模式可达——单 token 模式恒超管，无 403
+/// 面。响应体与 401 同形（REST JSON 错误面）：
+/// `{"error": "forbidden for scope <scope> as <role-needed>"}`。
+pub fn forbidden(scope: &str, role_needed: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({
+            "error": format!("forbidden for scope {scope} as {role_needed}")
+        })),
+    )
+        .into_response()
 }
 
 // ---- 恒时比较（R-M8-2：手写 XOR fold，不引 subtle 等依赖） ----
@@ -345,4 +473,172 @@ mod tests {
     }
 
     const TOKEN: &str = "sekret-token-m8";
+
+    // ---- M9-T1：token→user 解析矩阵 ----
+
+    fn m9_ids() -> AuthIdentities {
+        AuthIdentities::multi(
+            [
+                ("tok-alice", "alice"),
+                ("tok-bob", "bob"),
+                ("tok-root", "root"),
+            ]
+            .into_iter()
+            .map(|(t, u)| (t.to_string(), u.to_string()))
+            .collect(),
+            vec!["root".to_string()],
+        )
+        .unwrap()
+    }
+
+    /// 多 token 各自解析出用户；admins 列表标记超管；未知/空/前缀 → None。
+    #[test]
+    fn identities_resolve_user_and_super_flag() {
+        let ids = m9_ids();
+        // 普通 token → 对应用户，非超管
+        assert_eq!(
+            ids.resolve("tok-alice"),
+            Some(AuthContext {
+                user: "alice".into(),
+                is_super: false
+            })
+        );
+        assert_eq!(
+            ids.resolve("tok-bob"),
+            Some(AuthContext {
+                user: "bob".into(),
+                is_super: false
+            })
+        );
+        // admins 列表用户 → 超管
+        assert_eq!(
+            ids.resolve("tok-root"),
+            Some(AuthContext {
+                user: "root".into(),
+                is_super: true
+            })
+        );
+        // 未配置 token / 空串 / 前缀截断 / 末位追加 → None
+        assert_eq!(ids.resolve("tok-carol"), None);
+        assert_eq!(ids.resolve(""), None);
+        assert_eq!(ids.resolve("tok-alic"), None);
+        assert_eq!(ids.resolve("tok-aliceX"), None);
+    }
+
+    /// 单 token 快捷方式（[server] auth_token，R-M9-2）：映射超管
+    /// "default"；空串入参 = 空表 deny-all（run() 侧启动已报错，防御位）。
+    #[test]
+    fn single_super_maps_default_and_empty_denies_all() {
+        let ids = AuthIdentities::single_super("tok-m8".into());
+        assert_eq!(
+            ids.resolve("tok-m8"),
+            Some(AuthContext {
+                user: "default".into(),
+                is_super: true
+            })
+        );
+        assert_eq!(ids.resolve("tok-m9"), None);
+        // 空串兜底（M8 `usable` 语义延续：绝不因空串放行）
+        let ids = AuthIdentities::single_super(String::new());
+        assert_eq!(ids.resolve(""), None);
+        assert_eq!(ids.resolve("x"), None);
+    }
+
+    // ---- M9-T1：中间件注入探针（AuthContext 进 request extensions） ----
+
+    use axum::extract::Extension;
+    use tower::ServiceExt as _;
+
+    /// 探针 handler：回显 extensions 里的 AuthContext（T3 起真实 handler
+    /// 以同一提取方式消费身份）。
+    async fn identity_probe(Extension(ctx): Extension<AuthContext>) -> Response {
+        Json(serde_json::json!({ "user": ctx.user, "is_super": ctx.is_super })).into_response()
+    }
+
+    /// 挂鉴权中间件的探针 router（UI GET 语义面：无凭证 302 /login）。
+    fn probe_router(ids: AuthIdentities) -> axum::Router {
+        axum::Router::new()
+            .route("/probe", axum::routing::get(identity_probe))
+            .layer(axum::middleware::from_fn_with_state(ids, auth_mw))
+    }
+
+    /// GET /probe + 单头 → (status, 回显 JSON)。
+    async fn probe(ids: &AuthIdentities, k: &str, v: String) -> (StatusCode, serde_json::Value) {
+        let resp = probe_router(ids.clone())
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/probe")
+                    .header(k, v)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    /// 三通道逐 token 注入对应身份（user/is_super 断言）。
+    #[tokio::test]
+    async fn middleware_injects_auth_context_per_identity() {
+        let ids = m9_ids();
+        // Bearer：alice 非超管 / root 超管
+        let (st, v) = probe(&ids, "authorization", "Bearer tok-alice".into()).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v, serde_json::json!({"user": "alice", "is_super": false}));
+        let (st, v) = probe(&ids, "authorization", "Bearer tok-root".into()).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v, serde_json::json!({"user": "root", "is_super": true}));
+        // X-Lingtai-Token 通道
+        let (st, v) = probe(&ids, "x-lingtai-token", "tok-bob".into()).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v, serde_json::json!({"user": "bob", "is_super": false}));
+        // cookie 通道（UI 身份随 cookie 里的 token 走）
+        let (st, v) = probe(&ids, "cookie", "lingtai_auth=tok-root".into()).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v, serde_json::json!({"user": "root", "is_super": true}));
+
+        // 错 token：探针不可达（UI GET 语义 → 302 /login，未注入身份）
+        let resp = probe_router(m9_ids())
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/probe")
+                    .header("authorization", "Bearer tok-alif")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FOUND);
+    }
+
+    /// 单 token 模式注入 user "default" + is_super true（超管快捷方式）。
+    #[tokio::test]
+    async fn middleware_single_token_mode_injects_default_super() {
+        let ids = AuthIdentities::single_super(TOKEN.into());
+        let (st, v) = probe(&ids, "authorization", format!("Bearer {TOKEN}")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v, serde_json::json!({"user": "default", "is_super": true}));
+    }
+
+    // ---- M9-T1：403 语义（响应体形状；矩阵执行在 T3） ----
+
+    #[tokio::test]
+    async fn forbidden_response_shape() {
+        let resp = forbidden("personal:bob", "writer");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"error": "forbidden for scope personal:bob as writer"})
+        );
+    }
 }

@@ -141,6 +141,13 @@ bind = "0.0.0.0:8420"     # 监听地址
 # auth_token = "<长随机串>" # Token 鉴权（M8）：缺省不写 = 关闭（现状兼容）；
 #                           # 写入非空值 = 全端点鉴权（见"安全：Token 鉴权"节）
 
+# [auth]                    # 多用户 token 身份（M9，整段可选；与 auth_token
+#                           # 两源并存，同 token 冲突启动报错）：
+# admins = ["alice"]        #   超管用户名列表
+# [auth.tokens]             #   token → username（每用户一枚独立 token；
+# tok-alice = "<长随机串>"   #   见"安全：Token 鉴权"节的多用户小节）
+# tok-bob = "<另一枚长随机串>"
+
 [storage]
 backend = "sqlite"        # 存储后端（M3-4）：sqlite（缺省）| postgres（团队部署）
 data_dir = "./data"       # sqlite 库/tantivy 索引/快照目录（postgres 时仍承载索引与快照）
@@ -463,9 +470,9 @@ max_pool = 8
 - 快照产物按后端命名：sqlite `backups/lingtai-*.db`（`VACUUM INTO`）、postgres `backups/lingtai-*.dump`（`pg_dump -Fc`）；备份轮转对两种后缀统一计数（sqlite→pg 迁移期同目录共存也不漏删）。两后端同走"临时名 + rename"原子写（M6-B2）：强退至多留 `.tmp` 残留（启动清扫，恢复只认正式名）。
 - `[llm.embedding] dims`（可选，缺省 1024 = bge-m3 口径）传给两后端建/校验向量表（R-M3-6）：维度在开库时固定，查询向量与库内不符明确报错；**须与嵌入模型实际输出一致**，否则嵌入写入被拒。切维度需重建向量缓存（M4-A1 自愈：sqlite 删 `mem_vec` / PG `DROP TABLE memory_vectors` 后重启即按新 dims 补建空表，`lingtai embed` 回填）。
 
-## 安全：Token 鉴权（M8）
+## 安全：Token 鉴权（M8；M9 起多用户身份）
 
-> **单 token 全权边界**：当前鉴权为单共享 token 模型——持有 token 即获得读写与审核裁决的全部权限，无多用户身份与细粒度授权（按 scope 授权/裁决权分离规划于 L4 治理层）。跨部门共享前请先落地 L4。另：token 若含 `+`，经 `?token=` 交换时需 URL 编码为 `%2B`（header/cookie 通道不受影响；推荐 `openssl rand -hex 32` 生成的 token 天然无此问题）。
+> **单 token vs 多用户**：`[server] auth_token` 为单共享 token 模型——持有 token 即获得读写与审核裁决的全部权限（服务端将其映射为超管用户 "default"）；需要按用户区分身份、限制写面/裁决权时，改用下方「多用户 token 身份（M9）」配置。另：token 若含 `+`，经 `?token=` 交换时需 URL 编码为 `%2B`（header/cookie 通道不受影响；推荐 `openssl rand -hex 32` 生成的 token 天然无此问题）。
 
 LingTai 面向内网部署：**默认零鉴权**（内网信任期零迁移成本，M1 起现状行为不变）；跨网段暴露或不可信网络可达前，先开 Token 鉴权：
 
@@ -494,3 +501,22 @@ auth_token = "<长随机串>"   # 缺省不写 = 鉴权关闭；空串启动明�
   - `?token=` 会留在**浏览器历史**中——这是零 JS 换 cookie 的取舍，一次换取后即转入 HttpOnly cookie（JS 不可读）。缓解：初次分发后轮换 token，或使用方清除该历史条目；「token 生成」与「轮换」成本都极低（改配置重启）。
 - **内网 → 跨网段演进路径**：①内网信任期零鉴权（现状，零迁移成本）→ ②内网开 token（本机制，token 走明文 HTTP 但网络面可信）→ ③跨网段/不可信网络可达时，前置 TLS 反代（链路加密）+ token（身份鉴别）+ 反代访问日志脱敏（防 `?token=` 落盘）三层叠加。①→②只改 serve 配置一行；②→③只加反代、不动 LingTai 配置——鉴权语义与客户端注入链两步均零改动。
 - **客户端注入**（M8）：凭证优先级 `LINGTAI_TOKEN` 环境变量 > `~/.lingtai/config.toml` 的 `[client] auth_token` > 不发送（未配置对鉴权关闭的服务端零影响）。CLI 全命令（save/search/get/index/gen/embed/watch/doctor）经统一收口注入 `Authorization: Bearer` + `X-Lingtai-Token` 双头；`lingtai local` 网关的 stdio 侧同链注入，http 反代为无凭证转发请求补 `X-Lingtai-Token`（下游自带凭证头则原样透传）；hooks 三脚本走 CLI 自动注入（session-end 直连 curl 显式带 `X-Lingtai-Token`）。`lingtai export` 本地直连数据目录、不经 REST，与 token 无关。`lingtai doctor` 附鉴权探测行：401+无 token 提示配置链 / 401+有 token 提示凭证被拒 / 2xx 报实际开关态。
+
+### 多用户 token 身份（M9）
+
+单 token 之外，可为每个成员配一枚独立 token——服务端把呈递 token 解析为用户身份（`AuthContext{user, is_super}`），后续按用户做 scope 授权与操作审计（L4 治理）：
+
+```toml
+[auth]
+admins = ["alice"]              # 超管用户名列表（旁路一切 scope 限制）
+
+[auth.tokens]                   # token → username，每用户一枚
+tok-alice = "change-me-openssl-rand-hex-32"   # （admins 列表内的用户 = 超管）
+tok-bob = "change-me-another-hex-32"          # （不在列表 = 普通用户）
+```
+
+- **两源合并**（R-M9-2）：`[server] auth_token` 与 `[auth] tokens` 可并存——前者恒映射**超管**用户 "default"（单 token 模式 = 一枚全权 token 的现状语义）；同一 token 两处重复配置 → **启动明确报错**。两源皆空 = 鉴权关闭（现状零漂移）。
+- **校验**：`[auth] tokens` 的键沿用 M8 token 字符集白名单（ASCII 字母数字与 `-._~+/=`，`openssl rand -hex 32` 天然合规）且须非空；username 须非空——违反任一启动即报错（配置错误不得静默）。
+- **生效方式**（R-M9-1）：凭据属部署层——改 serve 配置文件后**重启生效**，v1 不做数据库管理面；增删用户/轮换 token 与单 token 模式同一操作口径（改配置重启）。
+- **超管**：`admins` 列表用户与单 token 的 "default" 恒为超管（`is_super`）；普通 token 用户默认策略为 `personal:<user>` 仅本人可写、`team:*` 只读（细粒度 scope ACL 与 403 越权响应 `{"error":"forbidden for scope <s> as <role>"}` 在 M9 后续任务落地——本节先配身份）。
+- **客户端不变**：三通道（Bearer / `X-Lingtai-Token` / cookie）与 `?token=` 登录流照旧——每枚 token 对应一个用户，cookie 换取的是持有人自己的 token；`LINGTAI_TOKEN` env 注入链零改动（每成员各配各的 token）。

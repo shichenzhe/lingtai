@@ -2,7 +2,9 @@
 //! + MCP streamable-http 挂载（`/mcp`，rmcp `StreamableHttpService`）
 //! + 快照备份循环
 //! + Token 鉴权中间件（M8：`[server] auth_token` 配置时全端点鉴权，
-//!   缺省关闭零旁路，见 [`auth`]）。
+//!   缺省关闭零旁路，见 [`auth`]；M9-T1 起升级多用户身份层——`[auth]
+//!   tokens`/`admins` 两源合并，通过即注入 [`auth::AuthContext`],
+//!   403 语义见 [`auth::forbidden`]）。
 //!
 //! 日志初始化（tracing_subscriber）在 CLI 侧完成，本 crate 只发事件不 init。
 
@@ -12,6 +14,7 @@ pub mod backup;
 pub mod dream_sched;
 pub mod ui;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -30,11 +33,25 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 #[serde(default)]
 pub struct ServeConfig {
     pub server: ServerCfg,
+    pub auth: AuthCfg,
     pub storage: StorageCfg,
     pub backup: BackupCfg,
     pub llm: LlmCfg,
     pub dream: DreamCfg,
     pub search: SearchCfg,
+}
+
+/// 多用户 token 身份配置（`[auth]` 段，M9-T1，整段可选；R-M9-1：凭据
+/// 属部署层，配置文件管理、重启生效——v1 不做 DB 管理 UI）。
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct AuthCfg {
+    /// token → 用户名（命中 token 即该用户；与 `[server] auth_token`
+    /// 两源合并，同 token 冲突启动报错——见 [`effective_auth_identities`]）。
+    pub tokens: HashMap<String, String>,
+    /// 超管用户名列表（`is_super` = 用户名在列表中；单 token 快捷方式
+    /// 的 "default" 恒超管，无需列出）。
+    pub admins: Vec<String>,
 }
 
 /// LLM 能力配置（M2 起可选；降级铁则：段缺失=能力关闭，不报错）。
@@ -234,7 +251,8 @@ pub fn build_router(state: AppState) -> axum::Router {
     build_router_with_auth(state, None)
 }
 
-/// 组装带 Token 鉴权的完整 router（M8-T1）。
+/// 组装带 Token 鉴权的完整 router（M8-T1；M9-T1 起内部走身份表——单
+/// token 映射超管 "default"，外部语义与 M8 逐字节一致）。
 ///
 /// - `auth_token = None`：**不挂鉴权中间件**——与 M1 起的现状逐字节一致
 ///   （零旁路开销；`/login` 路由也不存在）；
@@ -243,6 +261,20 @@ pub fn build_router(state: AppState) -> axum::Router {
 ///   鉴权再进既有 `/api/*` storage 头层/处理器/UI/`/mcp` 的
 ///   `route_service` 挂载——`route_service` 先注册后加 layer 即被覆盖）。
 pub fn build_router_with_auth(state: AppState, auth_token: Option<String>) -> axum::Router {
+    build_router_with_identities(state, auth_token.map(auth::AuthIdentities::single_super))
+}
+
+/// 组装带多用户 token 身份的完整 router（M9-T1）。
+///
+/// - `identities = None`：**不挂鉴权中间件**——与 [`build_router`] 同一
+///   现状直通（`/login` 路由不存在）；
+/// - `Some(身份表)`：`/login` 提示页入路由 + 鉴权中间件最外层挂载，
+///   校验通过即注入 [`auth::AuthContext`]（user/is_super）进 request
+///   extensions——T2/T3 的 scope ACL 判定与 actor 审计消费。
+pub fn build_router_with_identities(
+    state: AppState,
+    identities: Option<auth::AuthIdentities>,
+) -> axum::Router {
     let st = Arc::new(state);
     // MCP：每会话一个 MemServer 实例（backend 共享同一 Arc）
     let mcp = {
@@ -269,10 +301,10 @@ pub fn build_router_with_auth(state: AppState, auth_token: Option<String>) -> ax
         ))
         .merge(ui::router())
         .route_service("/mcp", mcp);
-    match auth_token {
-        Some(token) => router
+    match identities {
+        Some(ids) => router
             .route("/login", axum::routing::get(auth::login_page))
-            .layer(axum::middleware::from_fn_with_state(token, auth::auth_mw)),
+            .layer(axum::middleware::from_fn_with_state(ids, auth::auth_mw)),
         None => router,
     }
     .with_state(st)
@@ -335,10 +367,51 @@ fn effective_auth_token(cfg: &ServeConfig) -> anyhow::Result<Option<String>> {
 /// token 字符集白名单（M8-T3）：ASCII 字母数字 + `-._~+/=`（URL/Cookie
 /// 安全子集——`openssl rand -hex 32` / base64url 天然在列）。分号（cookie
 /// 值定界符）、空格/控制字符/非 ASCII（HeaderValue 非法）、逗号/引号等
-/// 一概拒绝，校验前移到启动（配置错误不得静默）。
+/// 一概拒绝，校验前移到启动（配置错误不得静默）。M9-T1 起 `[auth]
+/// tokens` 的键沿用同一白名单（见 [`auth::AuthIdentities::multi`]）。
 fn valid_auth_token_charset(t: &str) -> bool {
     t.chars()
         .all(|c| c.is_ascii_alphanumeric() || "-._~+/=".contains(c))
+}
+
+/// M9-T1 身份表解析（`run()` 启动消费）：`[server] auth_token`（单用户
+/// 超管 [`auth::SUPER_USER`] 快捷方式，R-M9-2）与 `[auth] tokens`
+/// （token→username）两源合并——
+/// - 同 token 两源重复 → **启动明确报错**（R-M9-2 冲突）；
+/// - `[auth] tokens` 逐枚校验（非空 + M8 白名单字符集；username 非空
+///   ——配置错误不得静默）；
+/// - 两源皆空 → `None`（鉴权关闭，现状兼容）；admins 单独配置不启鉴权
+///   （无 token 可解析身份）；
+/// - 开启态能力日志一行 `auth enabled (token auth)`（多 token 模式带
+///   tokens/admins 计数；单 token 路径由 [`effective_auth_token`] 打）。
+fn effective_auth_identities(cfg: &ServeConfig) -> anyhow::Result<Option<auth::AuthIdentities>> {
+    // M8 半边原样复用：空串/字符集校验与单 token 能力日志行
+    let single = effective_auth_token(cfg)?;
+    let mut tokens = cfg.auth.tokens.clone();
+    if let Some(t) = single.as_deref() {
+        anyhow::ensure!(
+            !tokens.contains_key(t),
+            "server.auth_token 与 [auth] tokens 配置了相同 token：同一 token\
+             不得两源重复（R-M9-2 冲突启动报错——移除其一，或给该用户换独立 token）"
+        );
+        tokens.insert(t.to_string(), auth::SUPER_USER.to_string());
+    }
+    if tokens.is_empty() {
+        return Ok(None);
+    }
+    let mut admins = cfg.auth.admins.clone();
+    if single.is_some() && !admins.iter().any(|u| u == auth::SUPER_USER) {
+        admins.push(auth::SUPER_USER.to_string());
+    }
+    let ids = auth::AuthIdentities::multi(tokens, admins)?;
+    if single.is_none() {
+        tracing::info!(
+            tokens = cfg.auth.tokens.len(),
+            admins = cfg.auth.admins.len(),
+            "auth enabled (token auth)"
+        );
+    }
+    Ok(Some(ids))
 }
 
 /// 存储后端种类（M3-4 工厂分流结果；启动能力日志与测试共用）。
@@ -469,9 +542,10 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     log_llm_capabilities(&cfg);
     let (lt, kind) = open_lingtai(&cfg).await?;
     log_storage_capabilities(kind);
-    // Token 鉴权（M8-T1）：开 → 能力日志一行（info）；关 → 不打（现状
-    // 兼容）；空串 = 配置错误，明确报错退出（"配了却等于没配"是最糟状态）
-    let auth_token = effective_auth_token(&cfg)?;
+    // Token 鉴权（M8-T1 / M9-T1）：开 → 能力日志一行（info）；关 → 不打
+    // （现状兼容）；空串 = 配置错误，明确报错退出（"配了却等于没配"是
+    // 最糟状态）；多用户两源同 token 冲突同样启动报错
+    let identities = effective_auth_identities(&cfg)?;
     // 向量召回 / 精排（M2-9）：按配置注入门面。降级铁则：段缺失=能力关闭；
     // 配置非法（如坏 URL）按能力关闭处理（单次 warn，不阻断启动）。
     if let Some(c) = &cfg.llm.embedding {
@@ -514,7 +588,7 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     };
     let lt_for_backup = Arc::clone(&state.lt);
     dream_sched::spawn_dream_scheduler(state.clone(), &cfg);
-    let app = build_router_with_auth(state, auth_token);
+    let app = build_router_with_identities(state, identities);
 
     let listener = tokio::net::TcpListener::bind(&cfg.server.bind)
         .await
@@ -1036,5 +1110,124 @@ mod tests {
             storage_capability_line(StorageKind::Postgres),
             "storage=postgres vectors=pgvector"
         );
+    }
+
+    // ---- M9-T1：[auth] 段配置面 + 两源合并（R-M9-1/2） ----
+
+    use std::collections::HashMap;
+
+    /// 段缺失 = 空 tokens/admins（鉴权关，现状兼容）；[auth.tokens] 表 +
+    /// admins 列表完整解析。
+    #[test]
+    fn config_auth_section_defaults_and_parses() {
+        assert_eq!(ServeConfig::default().auth, AuthCfg::default());
+        let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
+        assert_eq!(cfg.auth, AuthCfg::default());
+        let cfg = parse_cfg(
+            "[auth]\nadmins = [\"root\"]\n\
+             [auth.tokens]\ntok-alice = \"alice\"\ntok-bob = \"bob\"\n",
+        );
+        assert_eq!(cfg.auth.admins, vec!["root".to_string()]);
+        assert_eq!(
+            cfg.auth.tokens.get("tok-alice").map(String::as_str),
+            Some("alice")
+        );
+        assert_eq!(
+            cfg.auth.tokens.get("tok-bob").map(String::as_str),
+            Some("bob")
+        );
+    }
+
+    /// 三态：两源皆空 → None（关）；单 token → 超管 default；多 token →
+    /// admins 决定超管；两源并存（无冲突）合并。
+    #[test]
+    fn effective_auth_identities_modes() {
+        // 关：两源皆空
+        assert!(
+            effective_auth_identities(&ServeConfig::default())
+                .unwrap()
+                .is_none()
+        );
+        // admins 单独配置不启鉴权（无 token 可解析）
+        let mut cfg = ServeConfig::default();
+        cfg.auth.admins = vec!["root".into()];
+        assert!(effective_auth_identities(&cfg).unwrap().is_none());
+
+        // 单 token（M8 快捷方式，R-M9-2）→ 超管 "default"
+        let mut cfg = ServeConfig::default();
+        cfg.server.auth_token = Some("tok-m8".into());
+        let ids = effective_auth_identities(&cfg).unwrap().unwrap();
+        assert_eq!(
+            ids.resolve("tok-m8"),
+            Some(auth::AuthContext {
+                user: "default".into(),
+                is_super: true
+            })
+        );
+
+        // 多 token：admins 列表用户超管，其余普通
+        let mut cfg = ServeConfig::default();
+        cfg.auth.tokens = HashMap::from([
+            ("t1".to_string(), "alice".to_string()),
+            ("t2".to_string(), "root".to_string()),
+        ]);
+        cfg.auth.admins = vec!["root".to_string()];
+        let ids = effective_auth_identities(&cfg).unwrap().unwrap();
+        assert_eq!(ids.resolve("t1").unwrap().user, "alice");
+        assert!(!ids.resolve("t1").unwrap().is_super);
+        assert!(ids.resolve("t2").unwrap().is_super);
+        assert!(ids.resolve("nope").is_none());
+
+        // 并存（无冲突）：auth_token 映射 default + tokens 各自用户同表
+        cfg.server.auth_token = Some("tok-m8".into());
+        let ids = effective_auth_identities(&cfg).unwrap().unwrap();
+        assert_eq!(
+            ids.resolve("tok-m8"),
+            Some(auth::AuthContext {
+                user: "default".into(),
+                is_super: true
+            })
+        );
+        assert_eq!(ids.resolve("t1").unwrap().user, "alice");
+    }
+
+    /// 冲突（同 token 两源重复）与 [auth] tokens 校验（字符集/空串/空
+    /// username）启动明确报错；M8 auth_token 空串语义保持。
+    #[test]
+    fn effective_auth_identities_conflict_and_validation_errors() {
+        // 冲突：auth_token 与 [auth] tokens 同 token（R-M9-2）
+        let mut cfg = ServeConfig::default();
+        cfg.server.auth_token = Some("dup-tok".into());
+        cfg.auth.tokens = HashMap::from([("dup-tok".to_string(), "alice".to_string())]);
+        let msg = format!("{:#}", effective_auth_identities(&cfg).unwrap_err());
+        assert!(msg.contains("冲突"), "{msg}");
+        assert!(
+            msg.contains("auth_token") && msg.contains("[auth]"),
+            "报错应指明两源：{msg}"
+        );
+
+        // [auth] tokens 坏字符集（沿 M8 白名单 + 指引文案）
+        let mut cfg = ServeConfig::default();
+        cfg.auth.tokens = HashMap::from([("tok;bad".to_string(), "alice".to_string())]);
+        let msg = format!("{:#}", effective_auth_identities(&cfg).unwrap_err());
+        assert!(msg.contains("非法字符"), "{msg}");
+        assert!(msg.contains("[auth]"), "{msg}");
+
+        // [auth] tokens 空 token 键
+        cfg.auth.tokens = HashMap::from([(String::new(), "alice".to_string())]);
+        let msg = format!("{:#}", effective_auth_identities(&cfg).unwrap_err());
+        assert!(msg.contains("空串"), "{msg}");
+
+        // [auth] tokens 空 username 值
+        cfg.auth.tokens = HashMap::from([("tok-ok".to_string(), String::new())]);
+        let msg = format!("{:#}", effective_auth_identities(&cfg).unwrap_err());
+        assert!(msg.contains("username"), "{msg}");
+
+        // M8 语义保持：auth_token 空串明确报错（先于合并）
+        let mut cfg = ServeConfig::default();
+        cfg.server.auth_token = Some(String::new());
+        let msg = format!("{:#}", effective_auth_identities(&cfg).unwrap_err());
+        assert!(msg.contains("auth_token"), "{msg}");
+        assert!(msg.contains("空串"), "{msg}");
     }
 }
