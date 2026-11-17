@@ -344,16 +344,38 @@ async fn matrix_writer_writes_pass_adjudication_forbidden() {
     .await;
     let app = build_router_with_identities(state, Some(multi_ids()));
 
-    // 写面通（add 无 scope → default_scope=team:x 回填后判）
+    // 写面通。add 无 scope → 按 R-M9-T3-a 落**本人 personal:bob**（owner
+    // 默认 admin 判过——并非服务器缺省 team:x 回填；T3 评审 Minor 2 修正
+    // 失实注释，并以 dto.scope 断言锁定实际落点）
     let resp = req(
         &app,
         "POST",
         "/api/memories",
         &auth_json(TOK_BOB),
-        r#"{"type":"semantic","body":"writer 合法写入"}"#,
+        r#"{"type":"semantic","body":"writer 合法写入（本人库）"}"#,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
+    let dto: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(
+        dto["scope"], "personal:bob",
+        "无 scope 落本人库（R-M9-T3-a，非 default_scope=team:x 回填）"
+    );
+
+    // writer 对 team scope 的**正向 add**（显式 scope=team:x → 显式 writer
+    // 行判过 → 201；T3 评审 Minor 2 补正面用例——此前正向覆盖仅由 PATCH
+    // 200 间接承担）
+    let resp = req(
+        &app,
+        "POST",
+        "/api/memories",
+        &auth_json(TOK_BOB),
+        r#"{"type":"semantic","body":"writer 显式 team 写入","scope":"team:x"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let dto: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(dto["scope"], "team:x", "显式 scope 原样落库（判定同源）");
 
     let resp = req(
         &app,
@@ -981,4 +1003,68 @@ async fn missing_memory_keeps_404_and_empty_versions() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(body_string(resp).await, "[]");
+}
+
+// ---- M9-T4：直挂 /mcp 收敛为超管专用（T3 评审 Important 1 最小硬化）----
+
+/// streamable-http initialize 的协议形状请求体（与 accept-m8/auth.rs 同形）。
+const MCP_INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
+
+/// 多用户模式：直挂 `/mcp` 非 superadmin 一律 403（rmcp 会话层不逐请求
+/// 携带身份、工具层不判角——T3 评审实测普通 token 可跨 scope 越权，最小
+/// 硬化在中间件层收口：合法 MCP 消费走 `lingtai local` 网关/REST 全矩阵
+/// 路径，直挂面=超管专用）；superadmin initialize 照旧 200 建会话；坏
+/// token 仍 401（token 门在最外层，先于 403 语义）。
+#[tokio::test]
+async fn mcp_direct_mount_rejects_non_super_in_multi_user_mode() {
+    let dir = DataDir::new();
+    let state = seeded_state(dir.path()).await;
+    let app = build_router_with_identities(state, Some(multi_ids()));
+
+    let mcp_headers = |tok: &str| {
+        vec![
+            ("authorization", format!("Bearer {tok}")),
+            ("content-type", "application/json".to_string()),
+            ("accept", "application/json, text/event-stream".to_string()),
+        ]
+    };
+
+    // bob（普通 token）initialize → 403
+    let resp = req(&app, "POST", "/mcp", &mcp_headers(TOK_BOB), MCP_INIT).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "多用户模式非超管不得直挂 /mcp"
+    );
+
+    // root（超管）initialize → 200（会话可建）
+    let resp = req(&app, "POST", "/mcp", &mcp_headers(TOK_ROOT), MCP_INIT).await;
+    assert_eq!(resp.status(), StatusCode::OK, "超管直挂 /mcp 照旧通");
+
+    // 坏 token → 401（token 门仍在，403 只对已认证非超管出）
+    let resp = req(&app, "POST", "/mcp", &mcp_headers("tok-unknown"), MCP_INIT).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// 单 token 模式：恒超管 "default"——直挂 /mcp initialize 照旧 200
+/// （兼容铁则：单 token 部署不受硬化影响，行为零漂移）。
+#[tokio::test]
+async fn mcp_direct_mount_single_token_mode_unchanged() {
+    let dir = DataDir::new();
+    let state = seeded_state(dir.path()).await;
+    let app = build_router_with_auth(state, Some("tok-m8".into()));
+
+    let resp = req(
+        &app,
+        "POST",
+        "/mcp",
+        &[
+            ("authorization", "Bearer tok-m8".to_string()),
+            ("content-type", "application/json".to_string()),
+            ("accept", "application/json, text/event-stream".to_string()),
+        ],
+        MCP_INIT,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "单 token 恒超管，直挂照旧通");
 }

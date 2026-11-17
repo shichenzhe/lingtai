@@ -29,6 +29,9 @@
 //!   （POST 不做换 cookie——表单/JSON body 不会被 302 重放）。
 //! - **403 语义**（M9-T1 定义，T3 落矩阵执行）：已认证但身份不具所需
 //!   角色 → [`forbidden`]（仅多用户模式可达——单 token 恒超管无 403 面）。
+//!   M9-T4 起直挂 `/mcp` 收敛为超管专用（T3 评审 Important 1 最小硬化）：
+//!   多用户模式非超管对 `/mcp` 一律 403（rmcp 会话层不逐请求判角）；
+//!   单 token 恒超管照旧全通（零漂移）。
 //! - **关闭态**：中间件不挂（[`crate::build_router`] 直通），与 M1 起的
 //!   现状逐字节一致。
 
@@ -200,8 +203,9 @@ pub(crate) async fn login_page() -> Response {
 /// cookie 值 = 命中的那枚 token）；随后三通道并列恒时比较（每通道对全表
 /// 逐枚比较，三通道全部算完才取首个命中——Bearer > X-Lingtai-Token >
 /// cookie，无优先级短路）；通过即注入 [`AuthContext`] 进 request
-/// extensions 再放行。未通过按面分流——`/api/*`、`/mcp` 与一切非 GET →
-/// 401，UI GET → 302 `/login`（GET `/login` 本身放行）。
+/// extensions 再放行——唯一例外：`/mcp` 且身份非超管直接 403（M9-T4
+/// 直挂面=超管专用，见模块文档）。未通过按面分流——`/api/*`、`/mcp`
+/// 与一切非 GET → 401，UI GET → 302 `/login`（GET `/login` 本身放行）。
 pub(crate) async fn auth_mw(
     State(ids): State<AuthIdentities>,
     req: Request,
@@ -233,6 +237,14 @@ pub(crate) async fn auth_mw(
         )
     };
     if let Some(ctx) = bearer_hit.or(x_hit).or(cookie_hit) {
+        // 直挂 /mcp 收敛为超管专用（M9-T4，T3 评审 Important 1 最小硬化）：
+        // rmcp 会话层不逐请求携带身份、工具层不判 scope 角色（实测普通
+        // token 可跨 scope 越权）——多用户模式非超管在此 403。单 token
+        // 恒超管、无鉴关态中间件不挂，两模式均不受影响（零漂移）；合法
+        // MCP 消费走 `lingtai local` 网关 / CLI 直连 REST（全矩阵路径）。
+        if path == "/mcp" && !ctx.is_super {
+            return forbidden("mcp", "admin");
+        }
         let mut req = req;
         req.extensions_mut().insert(ctx);
         return next.run(req).await;

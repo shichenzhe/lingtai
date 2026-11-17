@@ -510,9 +510,9 @@ auth_token = "<长随机串>"   # 缺省不写 = 鉴权关闭；空串启动明�
 [auth]
 admins = ["alice"]              # 超管用户名列表（旁路一切 scope 限制）
 
-[auth.tokens]                   # token → username，每用户一枚
-tok-alice = "change-me-openssl-rand-hex-32"   # （admins 列表内的用户 = 超管）
-tok-bob = "change-me-another-hex-32"          # （不在列表 = 普通用户）
+[auth.tokens]                   # 键 = token（openssl rand -hex 32 生成），值 = username
+"9f2c1d40…（alice 的那枚）" = "alice"   # 值在 admins 列表内 → 超管
+"3b7e8a55…（bob 的那枚）"   = "bob"     # 不在列表 → 普通用户（按下方 ACL 判权限）
 ```
 
 - **两源合并**（R-M9-2）：`[server] auth_token` 与 `[auth] tokens` 可并存——前者恒映射**超管**用户 "default"（单 token 模式 = 一枚全权 token 的现状语义）；同一 token 两处重复配置 → **启动明确报错**。两源皆空 = 鉴权关闭（现状零漂移）。
@@ -544,18 +544,19 @@ tok-bob = "change-me-another-hex-32"          # （不在列表 = 普通用户�
 | `POST /api/memories` · `PATCH` · upsert-by-source · UI 编辑表单 | writer | body scope / 条目所在 scope（upsert 迁库时新旧 scope 都须 writer——防以同 source "接走"他人库条目） |
 | `POST /api/memories/{id}/status` · rollback · UI 裁决/回滚表单（`/review` 按钮） | admin | 条目所在 scope |
 | `POST /api/capture` · `POST /api/admin/embed-backfill` | writer | **本人 `personal:<user>`**（无 scope 参数的系统级写：owner 默认 admin 即全员可采集/回填，显式降权行可封禁受损 token） |
-| `GET /api/memories`（无 scope）· `GET /api/search`（无 scope）· `GET /api/stats` · UI `/`、`/review`、`/stats` | 已认证（reader 全局门） | 无精确 scope 不做按行过滤（太贵）——已认证即通，404/403 语义不适用 |
+| `GET /api/memories`（无 scope）· `GET /api/search`（无 scope）· `GET /api/stats` · UI `/`、`/review`、`/stats` | 已认证（reader 全局门） | 无精确 scope 不做按行过滤（太贵）——已认证即通且**返回全文**（含他人 personal 库，见下方如实口径） |
 | `/api/acl` 三操作 · UI `/acl` | 超管 | —（`is_super`，v1 简化裁定） |
 
-三条执行口径（README 定稿裁定）：
+执行口径（README 定稿裁定）：
 
-- **无 scope 参数的落点**：有身份 → 本人 `personal:<user>`（"无 scope = 本人的库"——`lingtai save`、`lingtai index`、doctor 免配 `--scope` 即落本人库；单 token 身份恰为 `default`、无鉴权态沿用服务器缺省 `personal:default`，两者行为零漂移）；跨库读（上表末行）不做按行过滤，任何已认证用户可列表/检索/看统计——**内网口径**，逐行过滤留后续版本。
+- **无 scope 参数的落点**：有身份 → 本人 `personal:<user>`（"无 scope = 本人的库"——`lingtai save`、`lingtai index`、doctor 免配 `--scope` 即落本人库；单 token 身份恰为 `default`、无鉴权态沿用服务器缺省 `personal:default`，两者行为零漂移）。
+- **跨库列表/检索的全文暴露（如实口径）**：无 `scope=` 参数的 `GET /api/memories` 与 `GET /api/search`、以及 `GET /api/stats`，对**任何已认证用户开放且返回全文**——列表与检索命中均回填完整条目（含 body 全文，即他人 `personal:` 库的内容也全文可见），**不是** snippet 级脱敏。这是 v1 内网口径（行级可见性过滤需下推到存储/索引层，成本高），按 scope 收敛留后续版本；不可信/部门间需内容隔离的部署，先见下方「演进：跨部门/跨网段前检查单」第 4 条。
 - **403 语义**：`{"error":"forbidden for scope <s> as <role>"}`（REST）/ HTML 403 页（UI）；仅多用户模式可达（单 token 恒超管、无鉴权信任态放行——现状零漂移）。
-- **actor 审计**（R-M9-5）：有身份模式 versions/events 一律记 `human:<user>`（真实身份以 token 解析为准，**不可伪造**——`x-lingtai-actor` 头与 UI 表单 `actor` 字段在该模式下被忽略）；无鉴权部署头/表单仍生效（M8 前行为兼容）。单 token 模式身份为 `default` → `human:default`。
+- **actor 审计**（R-M9-5）：有身份模式 versions/events 一律记 `human:<user>`（真实身份以 token 解析为准，**不可伪造**——`x-lingtai-actor` 头与 UI 表单 `actor` 字段在该模式下被忽略）；无鉴权部署头/表单仍生效（M8 前行为兼容）。单 token 模式身份为 `default` → `human:default`——**从 M8 升级的单 token 用户注意**：versions/events 的 actor 不再取 `x-lingtai-actor` 头（审计改以 token 为准，属计划内语义变化，非漂移）。
 
-**MCP 面**（v1 已知边界）：`lingtai local` 网关与 CLI 直连 REST 的 MCP 工具走 `/api/*`——矩阵全量生效；serve 直挂的 `/mcp`（streamable-http）过 token 门（401），但 rmcp 会话层不携带逐请求身份，scope 矩阵不逐工具判定——多用户部署请把 MCP 消费收敛到 `lingtai local` 网关（stdio→REST 注入凭证），或为 `/mcp` 配置受信成员专用 token。
+**MCP 面**（M9-T4 收口）：`lingtai local` 网关与 CLI 直连 REST 的 MCP 工具走 `/api/*`——矩阵全量生效；serve 直挂的 `/mcp`（streamable-http）**多用户模式下仅超管可用**——rmcp 会话层不携带逐请求身份、工具层不逐条判 scope 角色（曾实测普通 token 可经直挂越权读写任意 scope），M9-T4 起鉴权中间件对非超管直挂 `/mcp` 一律 403。普通成员的 MCP 消费请走 `lingtai local` 网关（stdio→REST 注入凭证）或 CLI 直连 REST；单 token 模式（恒超管）与无鉴权关态直挂不受影响。
 
-**默认策略**（无 ACL 行时；显式行覆盖默认）：
+**默认策略**（无 ACL 行时；显式行覆盖默认）。判定优先级（R-M9-6）：**超管旁路 > 显式 ACL 行 > `personal:` 前缀默认 > 其余前缀默认**——`global:x` 等任意非 `personal:` 前缀的 scope 同 `team:*` 口径（不做 deny-by-default：那会造出谁都无权初始化的 namespace 死区）：
 
 - `personal:<user>` → **私有**：仅本人 admin，其余已认证用户无任何权限；
 - `team:*`（及其余非 `personal:` 前缀的共享 scope）→ 已认证用户 reader（可读不可写）；
@@ -575,6 +576,8 @@ curl -X DELETE -H "Authorization: Bearer <超管token>" \
 
 Web UI `/acl` 页（顶部导航「ACL」链接，仅超管可见）：现有授权列表 + 逐行删除 + 新增/更新表单（303 PRG、零 JS，XSS 转义沿用）。非超管访问管理面 → 403（`{"error":"forbidden for scope acl as admin"}`）；无鉴权模式下管理面同既有端点开放（内网信任态）。
 
+**开鉴权/调整权限前先审计**：对已运行实例开启多用户鉴权、或调整 `admins`/ACL 前，先 `GET /api/acl` 过一遍全量授权行——确认没有意外授权（他人遗留的 writer/admin 行、拼错的 scope）。PUT 覆盖/DELETE 均幂等，可安全清理；无鉴权模式下该端点同样可读（信任态），升级前审计不留窗口。
+
 **配方示例**：
 
 ```text
@@ -586,3 +589,12 @@ PUT /api/acl/team:eng  {"user":"bob",  "role":"writer"}   # 写入 + 编辑
 ```
 
 注意：ACL 的 `user` 须匹配身份配置里的 username（白名单同口径校验）；为不存在于 `[auth] tokens` 的用户名落行是惰性行（无 token 解析到它，不生效）。执行面（上表矩阵）自 M9-T3 起全端点生效：越权操作得 403（`{"error":"forbidden for scope <s> as <role>"}`；UI 面为同判 HTML 403 页），无鉴权/单 token 部署不受影响（信任态放行 / 恒超管——行为零漂移）。
+
+**演进：跨部门/跨网段前检查单**（内网单团队 → 多部门共享、或不可信网络可达前逐项过）：
+
+1. **开多用户 token 身份**：`[auth] tokens` + `admins` 逐人配 token——弃用共享单 token（或至少认知：单 token = 持有者全员超管）；
+2. **审计存量授权**：`GET /api/acl` 过全量行（见上方「开鉴权前先审计」），清掉遗留/拼错的行；
+3. **按最小权限落 ACL**：默认策略已是最小（personal 私有、team 只读），写/裁决逐人显式授权（见上方配方示例）——不给"顺手 admin"；
+4. **认知跨库全文暴露口径**：无 scope 的列表/检索对已认证用户返回**全文**（含他人 personal 库）——部门间需内容隔离时此面不满足，先收敛客户端消费方式（一律带 `scope=` 的路径）或等后续版本的按行过滤；
+5. **收敛 MCP 消费**：普通成员走 `lingtai local` 网关 / CLI 直连 REST（矩阵全量生效）；直挂 `/mcp` 多用户模式仅超管（M9-T4）。hooks/watch 等自动化链路配专用非超管 token——capture/embed 走本人 `personal:<user>` 的 writer 门，token 疑似泄漏时落显式降权行即可封禁；
+6. **跨网段再加传输层**：TLS 反代 + 反代访问日志脱敏（`?token=` 落盘面），见上方 M8「内网 → 跨网段演进路径」。

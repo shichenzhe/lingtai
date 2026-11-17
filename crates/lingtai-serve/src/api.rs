@@ -148,6 +148,26 @@ fn system_write_denied(guard: &ScopeGuard) -> Option<crate::auth::Denial> {
         .and_then(|u| guard.denied(&format!("personal:{u}"), Role::Writer))
 }
 
+/// 按条目 scope 授权的预取三分支（set_status/rollback/versions 共用；
+/// M9-T4，T3 评审 Minor 1：fail-open → **fail-closed**）：
+/// - `Ok(Some)` → 按条目 scope 判所需角色（[`ScopeGuard::denied`]）；
+/// - `Ok(None)` → 放行：缺 id 的 404 / versions 200 `[]` 语义在原路径
+///   保持（越权 ≠ 不存在）；
+/// - `Err` → **透传错误**（调用方 [`error_response`] 出 500）——权限执行
+///   面不得因存储读失败跳过检查（对照 PATCH/get/UI 的既有 fail-closed
+///   口径；利用窗口原为"同一 store 两次调用间瞬时故障恢复"，现收口）。
+fn prefetch_denied(
+    quiet: anyhow::Result<Option<Memory>>,
+    guard: &ScopeGuard,
+    needed: Role,
+) -> anyhow::Result<Option<crate::auth::Denial>> {
+    match quiet {
+        Ok(Some(m)) => Ok(guard.denied(&m.scope, needed)),
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 #[derive(Deserialize)]
 struct SearchQuery {
     q: String,
@@ -404,12 +424,12 @@ async fn set_status(
     // 裁决 = admin（M9-T3）：按条目 scope 判；缺 id 不在此处 404——
     // 保持既有路径（store NotFound → 404）。预取走 `get_memory_quiet`
     //（无副作用读——set_status 不触 last_accessed_at 是检索加权的既有
-    // 不变量，不得为授权探查破坏）；不存在/读失败走原路径（现状保持）。
+    // 不变量，不得为授权探查破坏）；三分支 fail-closed（M9-T4，Minor 1）。
     let lt = Arc::clone(&st.lt);
-    if let Ok(Some(m)) = lt.store.get_memory_quiet(&id).await {
-        if let Some(d) = guard.denied(&m.scope, Role::Admin) {
-            return d.rest();
-        }
+    match prefetch_denied(lt.store.get_memory_quiet(&id).await, &guard, Role::Admin) {
+        Ok(Some(d)) => return d.rest(),
+        Ok(None) => {}
+        Err(e) => return error_response(e),
     }
     let res = lt.set_status(&id, target, &actor, &reason).await;
     match res {
@@ -439,11 +459,12 @@ async fn versions(
         Err(resp) => return resp,
     };
     let lt = Arc::clone(&st.lt);
-    // 预取走无副作用读（同 set_status：versions 调用不得触 recency 刷新）
-    if let Ok(Some(m)) = lt.store.get_memory_quiet(&id).await {
-        if let Some(d) = guard.denied(&m.scope, Role::Reader) {
-            return d.rest();
-        }
+    // 预取走无副作用读（同 set_status：versions 调用不得触 recency 刷新）；
+    // 三分支 fail-closed（M9-T4，Minor 1）
+    match prefetch_denied(lt.store.get_memory_quiet(&id).await, &guard, Role::Reader) {
+        Ok(Some(d)) => return d.rest(),
+        Ok(None) => {}
+        Err(e) => return error_response(e),
     }
     let res: anyhow::Result<Vec<VersionDto>> = async {
         Ok(lt
@@ -481,11 +502,11 @@ async fn rollback(
     let actor = guard.actor().unwrap_or_else(|| actor_of(&headers));
     let lt = Arc::clone(&st.lt);
     // 缺 id 走原路径（store NotFound → 404 现状保持）；在场才判 403；
-    // 预取走无副作用读（同 set_status）
-    if let Ok(Some(m)) = lt.store.get_memory_quiet(&id).await {
-        if let Some(d) = guard.denied(&m.scope, Role::Admin) {
-            return d.rest();
-        }
+    // 预取走无副作用读（同 set_status）；三分支 fail-closed（M9-T4，Minor 1）
+    match prefetch_denied(lt.store.get_memory_quiet(&id).await, &guard, Role::Admin) {
+        Ok(Some(d)) => return d.rest(),
+        Ok(None) => {}
+        Err(e) => return error_response(e),
     }
     let res = lt.rollback(&id, version_no, &actor).await;
     match res {
@@ -1118,5 +1139,75 @@ fn to_dto(m: &Memory) -> MemoryDto {
         tags: m.tags.clone(),
         sources: m.sources.clone(),
         modified_at: m.modified_at.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 构造仅 scope 不同的最小 Memory（预取判定只消费 scope）。
+    fn mem_in(scope: &str) -> Memory {
+        Memory {
+            id: "01TEST".into(),
+            type_: MemoryType::Semantic,
+            scope: scope.into(),
+            title: None,
+            body: "x".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+            created_at: "2026-01-01T00:00:00Z".into(),
+            modified_at: "2026-01-01T00:00:00Z".into(),
+            last_accessed_at: None,
+        }
+    }
+
+    /// 预取三分支（T3 评审 Minor 1：fail-open → fail-closed）：
+    /// Ok(Some) 按条目 scope 判定；Ok(None) 放行（缺 id 走原 404/200 []
+    /// 语义）；**Err → Err（500）**——权限执行面不得因存储读失败跳过检查。
+    #[tokio::test]
+    async fn prefetch_denied_three_branches_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        // bob（非超管，无 ACL 行）：personal:alice 默认 None、team:x 默认 reader
+        let guard = ScopeGuard::for_identity(
+            &lt,
+            Some(AuthContext {
+                user: "bob".into(),
+                is_super: false,
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Ok(Some) + 权限不足 → Some(Denial)（越权面照判）
+        let d = prefetch_denied(Ok(Some(mem_in("personal:alice"))), &guard, Role::Reader)
+            .unwrap()
+            .expect("bob 对 personal:alice 无行应拒");
+        assert_eq!(d.scope, "personal:alice");
+
+        // Ok(Some) + 权限足够（team:x 默认 reader）→ None（放行）
+        assert!(
+            prefetch_denied(Ok(Some(mem_in("team:x"))), &guard, Role::Reader)
+                .unwrap()
+                .is_none()
+        );
+
+        // Ok(None)（缺 id）→ None 放行（404/200 [] 语义在原路径保持）
+        assert!(
+            prefetch_denied(Ok(None), &guard, Role::Admin)
+                .unwrap()
+                .is_none()
+        );
+
+        // Err → Err：fail-closed（fail-open 时此处会 Ok(None) 跳过检查）
+        let res = prefetch_denied(
+            Err(anyhow::anyhow!("store read failed")),
+            &guard,
+            Role::Admin,
+        );
+        assert!(res.is_err(), "预取读失败必须 fail-closed（Err → 500）");
     }
 }
