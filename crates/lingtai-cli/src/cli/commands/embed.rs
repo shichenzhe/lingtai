@@ -2,8 +2,9 @@
 //! `POST /api/admin/embed-backfill`（服务端持有 embedder，Ruling R-M2-9），
 //! stdout 一行摘要（数据通道；日志走 stderr）。
 //!
-//! 服务端定位与 doctor/gen 同链：`resolve_client`
-//! （`LINGTAI_URL` env > `~/.lingtai/config.toml` > 默认）。
+//! 服务端定位与凭证同 doctor/gen 链：`resolve_client`
+//! （`LINGTAI_URL` / `LINGTAI_TOKEN` env > `~/.lingtai/config.toml` >
+//! 默认/不发送；M8-T2 鉴权头随请求注入）。
 
 use std::path::Path;
 use std::time::Duration;
@@ -29,8 +30,9 @@ pub fn execute(batch: usize, settings_path: Option<&Path>) -> Result<()> {
     let client = resolve_client(settings_path)?;
     let base = reqwest::Url::parse(&client.server_url)
         .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", client.server_url))?;
+    let auth = client.effective_auth_token().map(str::to_string);
     let rt = tokio::runtime::Runtime::new()?;
-    let rep = rt.block_on(run(batch, &base))?;
+    let rep = rt.block_on(run(batch, &base, auth.as_deref()))?;
     println!(
         "嵌入回填完成：新增 {} 条向量，失败 {} 条",
         rep.embedded, rep.errors
@@ -38,14 +40,20 @@ pub fn execute(batch: usize, settings_path: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// POST `/api/admin/embed-backfill?batch=`（execute 与测试共用；`base` 为 serve 根）。
-pub(crate) async fn run(batch: usize, base: &reqwest::Url) -> Result<BackfillReportDto> {
+/// POST `/api/admin/embed-backfill?batch=`（execute 与测试共用；`base` 为
+/// serve 根；`auth` 为可选鉴权 token——M8-T2 经 default_headers 注入）。
+pub(crate) async fn run(
+    batch: usize,
+    base: &reqwest::Url,
+    auth: Option<&str>,
+) -> Result<BackfillReportDto> {
     let mut url = base
         .join("/api/admin/embed-backfill")
         .context("join /api/admin/embed-backfill")?;
     url.set_query(Some(&format!("batch={}", batch.max(1))));
     let http = reqwest::Client::builder()
         .timeout(HTTP_TIMEOUT)
+        .default_headers(lingtai_mcp::auth_headers(auth))
         .build()
         .context("构造 HTTP 客户端失败")?;
     let resp = http
@@ -137,7 +145,7 @@ mod tests {
         ));
 
         let base = spawn_serve_with_embedder(Arc::clone(&lt)).await;
-        let rep = run(32, &base).await.unwrap();
+        let rep = run(32, &base, None).await.unwrap();
         assert_eq!(
             rep,
             BackfillReportDto {
@@ -148,7 +156,7 @@ mod tests {
         assert_eq!(lt.store.get_all_vectors().await.unwrap().len(), 3);
 
         // 幂等：再跑 → embedded=0；batch 参数传递（query 上可见批语义不破坏）
-        let rep2 = run(2, &base).await.unwrap();
+        let rep2 = run(2, &base, None).await.unwrap();
         assert_eq!(
             rep2,
             BackfillReportDto {
@@ -166,6 +174,6 @@ mod tests {
             l.local_addr().unwrap().port()
         };
         let base = reqwest::Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
-        assert!(run(32, &base).await.is_err());
+        assert!(run(32, &base, None).await.is_err());
     }
 }

@@ -11,6 +11,8 @@
 //! - **http 反代**：axum `/mcp` 与 `/mcp/{*rest}` 收到请求后以同 method/
 //!   headers（完整透传，含 `mcp-session-id`）/body/query 转发上游 serve 的
 //!   `/mcp[...]`，响应状态/headers/body 原样回写（SSE 以流转发，不缓冲）。
+//!   M8-T2：配置了 `[client] auth_token` 时为无凭证转发请求补
+//!   `X-Lingtai-Token`（自带凭证头的请求原样透传不覆盖）。
 //!   reqwest 手写，不引 tower-http。
 
 use std::sync::Arc;
@@ -45,10 +47,18 @@ fn client() -> reqwest::Client {
 
 /// 运行网关：stdio MCP server 与 http 反代并发，任一退出即返回；
 /// 反代 bind 失败（端口被占）仅告警降级为 stdio 单模，不退出进程。
+///
+/// M8-T2：`[client] auth_token`（`LINGTAI_TOKEN` env 优先，resolve 链内）
+/// 两路生效——stdio 侧 `RestBackend` 直接携带；反代侧为转发请求补凭证头
+/// （见 [`forward`]）。网关自身的 stdio 面不鉴权（本机信任），凭证只对上游。
 pub async fn run_gateway(client: ClientSettings) -> Result<()> {
     let base = reqwest::Url::parse(&client.server_url)
         .with_context(|| format!("parse server_url {}", client.server_url))?;
-    let backend = Arc::new(RestBackend { base });
+    let auth = client.effective_auth_token().map(str::to_string);
+    let backend = Arc::new(RestBackend {
+        base: base.clone(),
+        auth_token: auth.clone(),
+    });
 
     // stdio MCP server：stdin EOF / 对端关闭 → serve 结束 → 网关退出
     let stdio_mcp = {
@@ -72,7 +82,7 @@ pub async fn run_gateway(client: ClientSettings) -> Result<()> {
         Ok(listener) => {
             tracing::info!(gateway = %client.gateway_bind, upstream = %client.server_url,
                 "lingtai local gateway: stdio MCP + /mcp reverse proxy");
-            let app = proxy_router(reqwest::Url::parse(&client.server_url)?);
+            let app = proxy_router(base, auth);
             Some(async move {
                 axum::serve(listener, app)
                     .await
@@ -102,23 +112,26 @@ pub async fn run_gateway(client: ClientSettings) -> Result<()> {
     }
 }
 
-fn proxy_router(base: reqwest::Url) -> Router {
+/// 反代 state：上游根地址 + 网关凭证（M8-T2，`[client] auth_token`）。
+type ProxyState = (reqwest::Url, Option<String>);
+
+fn proxy_router(base: reqwest::Url, auth: Option<String>) -> Router {
     Router::new()
         .route("/mcp", any(proxy))
         .route("/mcp/{*rest}", any(proxy_rest))
-        .with_state(base)
+        .with_state((base, auth))
 }
 
-async fn proxy(State(base): State<reqwest::Url>, req: Request) -> Response {
-    forward(base, String::new(), req).await
+async fn proxy(State(state): State<ProxyState>, req: Request) -> Response {
+    forward(state.0, state.1, String::new(), req).await
 }
 
 async fn proxy_rest(
-    State(base): State<reqwest::Url>,
+    State(state): State<ProxyState>,
     Path(rest): Path<String>,
     req: Request,
 ) -> Response {
-    forward(base, rest, req).await
+    forward(state.0, state.1, rest, req).await
 }
 
 /// 请求侧跳过逐跳/长度头（reqwest/hyper 自行重算）；其余头原样透传。
@@ -138,9 +151,21 @@ fn is_response_hop_header(name: &axum::http::HeaderName) -> bool {
     )
 }
 
+/// `X-Lingtai-Token` 头名（反代注入通道，与 serve 三通道之一对应）。
+const X_LINGTAI_TOKEN: axum::http::HeaderName =
+    axum::http::HeaderName::from_static("x-lingtai-token");
+
+/// 请求是否自带任一鉴权头（authorization / x-lingtai-token）——
+/// 自带凭证的下游客户端优先，网关不覆盖。
+fn has_own_auth(headers: &axum::http::HeaderMap) -> bool {
+    headers.contains_key(header::AUTHORIZATION) || headers.contains_key(&X_LINGTAI_TOKEN)
+}
+
 /// 一次转发：同 method/headers/body/query 打到上游 `/mcp[/rest]`，
 /// 响应状态/headers/body（流式）原样回写。
-async fn forward(base: reqwest::Url, rest: String, req: Request) -> Response {
+/// M8-T2：网关配置了 `[client] auth_token` 且请求未自带凭证头时，
+/// 为上游请求补 `X-Lingtai-Token`（stdio 侧本机信任不鉴权，凭证只对上游）。
+async fn forward(base: reqwest::Url, auth: Option<String>, rest: String, req: Request) -> Response {
     let method = req.method().clone();
     let query = req.uri().query().map(str::to_string);
     let headers = req.headers().clone();
@@ -176,6 +201,12 @@ async fn forward(base: reqwest::Url, rest: String, req: Request) -> Response {
             fwd = fwd.header(name, value);
         }
     }
+    // M8-T2：上游鉴权注入（缺省无凭证 = 原样透传，鉴权关闭态零变化）
+    if !has_own_auth(&headers) {
+        if let Some(t) = auth.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            fwd = fwd.header(&X_LINGTAI_TOKEN, t);
+        }
+    }
     let resp = match fwd.body(body).send().await {
         Ok(r) => r,
         Err(e) => {
@@ -200,5 +231,97 @@ async fn forward(base: reqwest::Url, rest: String, req: Request) -> Response {
             format!("build proxied response: {e}"),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lingtai_core::Lingtai;
+    use lingtai_mcp::{DirectBackend, MemServer};
+    use lingtai_serve::{AppState, build_router_with_auth};
+    use std::sync::Arc;
+
+    /// 反代测试共用 token。
+    const TOK: &str = "tok-gw-m8";
+
+    /// 起鉴权开启的上游 serve（真 listener；/mcp 无凭证 → 401）。
+    async fn spawn_authed_upstream() -> reqwest::Url {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        let backend = Arc::new(DirectBackend {
+            lt: Arc::clone(&lt),
+            default_scope: "personal:default".into(),
+        });
+        let app = build_router_with_auth(
+            AppState {
+                lt,
+                mcp: MemServer {
+                    backend,
+                    default_scope: "personal:default".into(),
+                },
+            },
+            Some(TOK.into()),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        reqwest::Url::parse(&format!("http://{addr}")).unwrap()
+    }
+
+    /// 起反代网关（真 listener），返回网关根地址。
+    async fn spawn_proxy(upstream: reqwest::Url, token: Option<String>) -> String {
+        let app = proxy_router(upstream, token);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    /// 网关配了 [client] auth_token → 转发请求注入凭证，上游不再 401
+    /// （后续 4xx 来自 MCP 层而非鉴权层——GET /mcp 无会话本就非 200）。
+    #[tokio::test]
+    async fn proxy_injects_gateway_token_into_upstream() {
+        let upstream = spawn_authed_upstream().await;
+        let gw = spawn_proxy(upstream, Some(TOK.into())).await;
+        let resp = reqwest::get(format!("{gw}/mcp")).await.unwrap();
+        assert_ne!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "网关注入 token 后上游不得 401"
+        );
+        assert_ne!(resp.status(), StatusCode::BAD_GATEWAY, "上游应可达");
+    }
+
+    /// 网关未配 token、请求也不带凭证 → 上游 401 原样透传（两态之一）。
+    #[tokio::test]
+    async fn proxy_without_token_passes_upstream_401_through() {
+        let upstream = spawn_authed_upstream().await;
+        let gw = spawn_proxy(upstream, None).await;
+        let resp = reqwest::get(format!("{gw}/mcp")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// 网关未配 token 但请求自带凭证头 → 原样透传（不覆盖、不剥除），
+    /// 凭证有效即通过上游鉴权。
+    #[tokio::test]
+    async fn proxy_keeps_client_own_credentials() {
+        let upstream = spawn_authed_upstream().await;
+        let gw = spawn_proxy(upstream, None).await;
+        let resp = reqwest::Client::new()
+            .get(format!("{gw}/mcp"))
+            .header("x-lingtai-token", TOK)
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "客户端自带有效凭证应透传通过"
+        );
     }
 }

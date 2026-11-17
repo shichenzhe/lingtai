@@ -1,6 +1,13 @@
 {
   "mcpServers": {
-    "lingtai": { "command": "lingtai", "args": ["local"], "env": { "LINGTAI_URL": "http://lingtai.internal:8420" } }
+    "lingtai": {
+      "command": "lingtai",
+      "args": ["local"],
+      "env": {
+        "LINGTAI_URL": "http://lingtai.internal:8420",
+        "_comment_LINGTAI_TOKEN": "serve 开启 [server] auth_token 时在此增加 \"LINGTAI_TOKEN\": \"<token>\"（env 优先于 ~/.lingtai/config.toml 的 [client] auth_token；不配置 = 不发送。此注释键请勿保留）"
+      }
+    }
   },
   "hooks": {
     "SessionStart": [{ "hooks": [{ "type": "command", "command": "bash /path/to/integrations/claude-code/hooks/session-start.sh" }] }],

@@ -539,8 +539,11 @@ pub fn execute(
     let scope = c.watch_scope.clone();
     let base = reqwest::Url::parse(&c.server_url)
         .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", c.server_url))?;
+    // M8-T2：[client] auth_token（LINGTAI_TOKEN env 优先）经 default_headers
+    // 注入 push/pull 全部请求；未配置 = 不发送（鉴权关闭态现状兼容）
     let client = reqwest::Client::builder()
         .timeout(HTTP_TIMEOUT)
+        .default_headers(lingtai_mcp::auth_headers(c.effective_auth_token()))
         .build()
         .context("构造 HTTP 客户端失败")?;
     println!(
@@ -565,7 +568,7 @@ mod tests {
     use lingtai_core::Lingtai;
     use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
     use lingtai_mcp::{DirectBackend, MemServer};
-    use lingtai_serve::{AppState, build_router};
+    use lingtai_serve::{AppState, build_router, build_router_with_auth};
     use std::sync::Arc;
 
     /// 测试目录守卫（T-C3 TMPDIR 泄漏修复）：本模块的 serve 任务持有
@@ -697,6 +700,64 @@ mod tests {
             "body 应为全文原样"
         );
         assert_eq!(m.tags, vec![AUTO_TAG.to_string()]);
+    }
+
+    /// M8-T2：watch 的 HTTP 客户端按 `[client] auth_token` 注入凭证
+    /// （execute 侧 default_headers）——鉴权开启的 serve 带凭证通过，
+    /// 无凭证客户端 401 → Err。
+    #[tokio::test]
+    async fn push_carries_auth_token_against_authed_serve() {
+        const TOK: &str = "tok-watch-m8";
+        let data = DataDir::new();
+        let memdir = DataDir::new();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let backend = Arc::new(DirectBackend {
+            lt: Arc::clone(&lt),
+            default_scope: SCOPE.into(),
+        });
+        let app = build_router_with_auth(
+            AppState {
+                lt,
+                mcp: MemServer {
+                    backend,
+                    default_scope: SCOPE.into(),
+                },
+            },
+            Some(TOK.into()),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = reqwest::Url::parse(&format!("http://{addr}")).unwrap();
+
+        // 与 execute 同款构造：timeout + default_headers(auth_headers(token))
+        let authed = reqwest::Client::builder()
+            .timeout(HTTP_TIMEOUT)
+            .default_headers(lingtai_mcp::auth_headers(Some(TOK)))
+            .build()
+            .unwrap();
+        write_file(
+            memdir.path(),
+            "memories/auth.md",
+            "# 鉴权同步\n\n带 token 的推送正文。\n",
+        );
+        assert_eq!(
+            push_file(&authed, &base, memdir.path(), SCOPE, "memories/auth.md")
+                .await
+                .unwrap(),
+            PushOutcome::Uploaded,
+            "带 token 应照常上传"
+        );
+        // 无凭证客户端 → 401 → Err
+        write_file(
+            memdir.path(),
+            "memories/bare.md",
+            "# 裸推\n\n无凭证推送正文。\n",
+        );
+        let err = push_file(&http(), &base, memdir.path(), SCOPE, "memories/bare.md").await;
+        assert!(err.is_err(), "无凭证 push 必须失败（401）");
     }
 
     #[tokio::test]

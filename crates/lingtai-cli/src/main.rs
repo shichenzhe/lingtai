@@ -79,8 +79,10 @@ fn main() -> anyhow::Result<()> {
             cli::commands::config::execute(command, cli.config.as_deref())?
         }
         Command::Doctor => {
-            let server_url = config::settings::resolve_client(cli.config.as_deref())?.server_url;
-            cli::commands::doctor::execute(&server_url)?
+            // M8-T2：server_url 与鉴权 token 同链解析（LINGTAI_URL/LINGTAI_TOKEN
+            // env > settings > 默认/不发送），doctor 两项检测都带凭证
+            let c = config::settings::resolve_client(cli.config.as_deref())?;
+            cli::commands::doctor::execute(&c.server_url, c.effective_auth_token())?
         }
         Command::Embed { batch } => cli::commands::embed::execute(batch, cli.config.as_deref())?,
         Command::Watch {

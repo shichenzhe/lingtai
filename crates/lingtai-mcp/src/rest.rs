@@ -3,6 +3,9 @@
 //! CLI（save/search/get/index）与 local 网关共用这一层：所有 URL 只在本模块拼接
 //! （`base` 是 serve 根地址）。错误约定：`get` 的 404 → `Ok(None)`；
 //! 其余非 2xx（含 5xx）→ `Err`，消息携带上游状态码与响应体。
+//!
+//! M8-T2 起：`auth_token` 配置时经 [`auth_headers`]（本 crate 客户端鉴权头
+//! 统一收口）随每次调用注入。
 
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
@@ -12,6 +15,9 @@ use crate::{AddMemoryRequest, CaptureEvent, MemoryBackend, MemoryDto};
 /// REST 后端：`base` 指向 lingtai-serve 根（如 `http://127.0.0.1:8420`）。
 pub struct RestBackend {
     pub base: reqwest::Url,
+    /// serve 鉴权 token（M8-T2）：`None`/空 = 不注入（鉴权关闭态零变化）；
+    /// 配置后每次调用都带 [`auth_headers`] 双凭证头。
+    pub auth_token: Option<String>,
 }
 
 /// `/api/search` 的响应形状（serve 端固定 `{"hits": [...]}`）。
@@ -20,9 +26,45 @@ struct SearchResponse {
     hits: Vec<MemoryDto>,
 }
 
-/// 每次调用新建短生命周期客户端（M1 CLI 用量下无须连接池配置）。
-fn client() -> reqwest::Client {
-    reqwest::Client::new()
+/// 客户端鉴权头统一收口（M8-T2，CLI 各命令共用）：token 非空（trim 后）→
+/// `Authorization: Bearer <t>` + `X-Lingtai-Token: <t>` 双头——serve 三通道
+/// 任一命中即过，双头等价同值；`None`/空白 → 空 HeaderMap（不发送任何
+/// 凭证头，鉴权关闭态与 M1 起现状逐字节一致）。token 含 HTTP 头非法字符
+/// （非 ASCII/控制字符）→ 跳过注入并 warn：错误面由服务端 401 呈现，
+/// 不在客户端静默吞掉。
+pub fn auth_headers(token: Option<&str>) -> reqwest::header::HeaderMap {
+    let mut hs = reqwest::header::HeaderMap::new();
+    let Some(t) = token.map(str::trim).filter(|t| !t.is_empty()) else {
+        return hs;
+    };
+    let pairs = [
+        (reqwest::header::AUTHORIZATION, format!("Bearer {t}")),
+        (
+            reqwest::header::HeaderName::from_static("x-lingtai-token"),
+            t.to_string(),
+        ),
+    ];
+    for (name, value) in pairs {
+        match reqwest::header::HeaderValue::from_str(&value) {
+            Ok(v) => {
+                hs.insert(name, v);
+            }
+            Err(_) => tracing::warn!(
+                "auth token 含 HTTP 头非法字符，{} 注入被跳过（服务端将回 401）",
+                name.as_str()
+            ),
+        }
+    }
+    hs
+}
+
+/// 每次调用新建短生命周期客户端（M1 CLI 用量下无须连接池配置）；
+/// token 配置时经 `default_headers` 统一注入（M8-T2）。
+fn client_for(token: Option<&str>) -> reqwest::Client {
+    reqwest::Client::builder()
+        .default_headers(auth_headers(token))
+        .build()
+        .expect("reqwest client build")
 }
 
 /// 失败响应读出 (状态码, 响应体)，供错误消息透出上游细节。
@@ -49,6 +91,10 @@ fn encode_path_segment(s: &str) -> String {
 }
 
 impl RestBackend {
+    fn http(&self) -> reqwest::Client {
+        client_for(self.auth_token.as_deref())
+    }
+
     /// 全文检索（带 limit；trait 版 [`MemoryBackend::search`] 固定 20）。
     /// GET `/api/search?q=&type=&scope=&limit=`。
     pub async fn search_with_limit(
@@ -70,7 +116,12 @@ impl RestBackend {
             }
             q.append_pair("limit", &limit.max(1).to_string());
         }
-        let resp = client().get(url).send().await.context("GET /api/search")?;
+        let resp = self
+            .http()
+            .get(url)
+            .send()
+            .await
+            .context("GET /api/search")?;
         if !resp.status().is_success() {
             let (status, body) = read_err(resp).await;
             bail!("GET /api/search failed: {status}: {body}");
@@ -92,7 +143,12 @@ impl RestBackend {
             }
             q.append_pair("max_lines", &max_lines.max(1).to_string());
         }
-        let resp = client().get(url).send().await.context("GET /api/index")?;
+        let resp = self
+            .http()
+            .get(url)
+            .send()
+            .await
+            .context("GET /api/index")?;
         if !resp.status().is_success() {
             let (status, body) = read_err(resp).await;
             bail!("GET /api/index failed: {status}: {body}");
@@ -118,7 +174,8 @@ impl MemoryBackend for RestBackend {
             .base
             .join(&format!("/api/memories/{}", encode_path_segment(id)))
             .with_context(|| format!("join /api/memories/{id}"))?;
-        let resp = client()
+        let resp = self
+            .http()
             .get(url)
             .send()
             .await
@@ -144,7 +201,8 @@ impl MemoryBackend for RestBackend {
             .base
             .join("/api/memories")
             .context("join /api/memories")?;
-        let resp = client()
+        let resp = self
+            .http()
             .post(url)
             .json(&req)
             .send()
@@ -167,7 +225,8 @@ impl MemoryBackend for RestBackend {
             .base
             .join("/api/capture")
             .context("join /api/capture")?;
-        let resp = client()
+        let resp = self
+            .http()
             .post(url)
             .json(&ev)
             .send()

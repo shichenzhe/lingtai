@@ -13,7 +13,8 @@ pub fn execute(command: ConfigCommands, path: Option<&Path>) -> Result<()> {
         ConfigCommands::Init => init(path)?,
         ConfigCommands::Show => {
             let settings = load(path)?;
-            // 当前 [client] 无敏感字段直接展示；M2 引入 api_key 时套用脱敏
+            // [client] 含敏感凭据 auth_token（M8-T2）：display 侧已脱敏
+            // （尾 4 位可见），config show 可安全展示/贴日志
             println!("{}", settings.display("client"));
         }
         ConfigCommands::Set { key, value } => {

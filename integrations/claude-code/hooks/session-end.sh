@@ -9,6 +9,11 @@ project=$(basename "${PWD}")
 payload=$(jq -n --arg m "$(hostname -s)" --arg p "$project" --arg s "${sid:-unknown}" \
   --arg a "claude-code" --rawfile c "$tp" \
   '{kind:"transcript", payload:{machine:$m, project:$p, session_id:$s, agent:$a, content:$c}}')
+# M8 鉴权：本脚本直连 curl（不经 CLI），须显式带凭证——serve 开启
+# [server] auth_token 时导出 LINGTAI_TOKEN 即自动携带；缺省/为空则不注入
+# （服务端鉴权关闭态无害）
+auth_headers=()
+[ -n "${LINGTAI_TOKEN:-}" ] && auth_headers=(-H "X-Lingtai-Token: ${LINGTAI_TOKEN}")
 curl -s -m 5 -X POST "${LINGTAI_URL:-http://127.0.0.1:8420}/api/capture" \
-  -H 'content-type: application/json' -d "$payload" >/dev/null || true
+  -H 'content-type: application/json' "${auth_headers[@]}" -d "$payload" >/dev/null || true
 exit 0

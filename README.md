@@ -65,7 +65,7 @@ export LINGTAI_URL=http://127.0.0.1:8420
 接入步骤：
 
 1. **MCP**：确保 `lingtai` 在 PATH，将 `settings.example.json` 中 `mcpServers.lingtai` 复制进项目 `.claude/settings.json`（或 `~/.claude/settings.json`）；`env.LINGTAI_URL` 指向 serve 地址（示例值 `http://lingtai.internal:8420` 换成你的）。
-2. **Hooks**：把 `hooks` 三处命令中的 `/path/to` 替换为本仓库实际路径（即这三个脚本的真实绝对路径）。可选环境变量：`LINGTAI_USER`（session-start / precompact 索引 scope 用，缺省 `default`）、`LINGTAI_URL`（session-start 与 precompact 的 `lingtai index` 及 session-end 的上报地址都用它；缺省时 `lingtai index` 改读 `~/.lingtai/config.toml`，session-end 回落 `http://127.0.0.1:8420`）。
+2. **Hooks**：把 `hooks` 三处命令中的 `/path/to` 替换为本仓库实际路径（即这三个脚本的真实绝对路径）。可选环境变量：`LINGTAI_USER`（session-start / precompact 索引 scope 用，缺省 `default`）、`LINGTAI_URL`（session-start 与 precompact 的 `lingtai index` 及 session-end 的上报地址都用它；缺省时 `lingtai index` 改读 `~/.lingtai/config.toml`，session-end 回落 `http://127.0.0.1:8420`）、`LINGTAI_TOKEN`（M8：serve 开启鉴权时的凭证——session-start / precompact 经 CLI 自动注入，session-end 直连 curl 显式携带；缺省不发送）。
 3. **记忆规范**：把 `CLAUDE-memory.md` 内容并入项目 `CLAUDE.md`（或 `~/.claude/CLAUDE.md`），让 Agent 遵守先检索、后回答，以及 semantic 类型需两个独立场景验证的铁则。
 
 MCP 工具四件套（参数 JSON key 统一为 `type`，与 CLI `--type`、REST 查询参数 `?type=` 一致）：`mem_search(query, type?, scope?)`（检索）、`mem_get(id)`（按 id 深读）、`mem_add(type, body, title?, scope?, tags?, sources?)`（写入）、`mem_capture(kind, payload?)`（会话流水归档）。
@@ -76,7 +76,7 @@ PreCompact 输出契约（M7 起，2026-11 实查 code.claude.com/docs/en/hooks 
 
 ## CLI 参考
 
-二进制名 `lingtai`（`crates/lingtai-cli`）。客户端命令（save/search/get/index/gen/embed/watch/local/doctor）按 `LINGTAI_URL` 环境变量 > `~/.lingtai/config.toml` > 内置默认的优先级定位服务端。全局选项：`-l/--log-level <error|warn|info|debug|trace>`（缺省 `warn`，日志一律走 stderr）与 `--config <PATH>`（客户端配置文件路径覆盖）。
+二进制名 `lingtai`（`crates/lingtai-cli`）。客户端命令（save/search/get/index/gen/embed/watch/local/doctor）按 `LINGTAI_URL` 环境变量 > `~/.lingtai/config.toml` > 内置默认的优先级定位服务端；鉴权凭证同链（M8）：`LINGTAI_TOKEN` 环境变量 > `[client] auth_token` > 不发送（服务端鉴权关闭时无须配置）。全局选项：`-l/--log-level <error|warn|info|debug|trace>`（缺省 `warn`，日志一律走 stderr）与 `--config <PATH>`（客户端配置文件路径覆盖）。
 
 | 子命令 | 参数 | 说明 |
 |---|---|---|
@@ -88,8 +88,8 @@ PreCompact 输出契约（M7 起，2026-11 实查 code.claude.com/docs/en/hooks 
 | `lingtai index` | `--scope <SCOPE>`（缺省 `personal:default`）、`--max-lines <N>`（缺省 200） | 打印 scope 索引视图（MEMORY.md 列表文本，原文无前后缀） |
 | `lingtai export` | `--out <DIR>`（缺省 `./export`）、`--data-dir <DIR>`（缺省 `./data`） | 直连数据目录导出 Markdown（不走 REST）；sqlite 专属——缺 `lingtai.db` 报错退出，PG 逃生舱 = pg_dump（R-M3-10） |
 | `lingtai gen` | `--target <agents-md\|cursor-rules>`（必填）、`--out <PATH>`、`--scope <SCOPE>` | 从 active 记忆生成 Agent 规则文件（走 REST，见下节） |
-| `lingtai config` | `init` / `show` / `set <KEY> <VALUE>` | 客户端配置管理（key：`server_url`、`gateway_bind`、`memory_dir`、`watch_scope`，写 `[client]` section） |
-| `lingtai doctor` | | 连通性检测：GET `/api/index` + POST `/mcp` initialize 握手，表格输出 OK/FAIL + 后端显示一行（`x-lingtai-storage` 头，M4）；任一检查失败退出码 1 |
+| `lingtai config` | `init` / `show` / `set <KEY> <VALUE>` | 客户端配置管理（key：`server_url`、`gateway_bind`、`memory_dir`、`watch_scope`、`auth_token`，写 `[client]` section；`auth_token` 在 show 输出中脱敏为尾 4 位） |
+| `lingtai doctor` | | 连通性检测：GET `/api/index` + POST `/mcp` initialize 握手（均携带已配置 token），表格输出 OK/FAIL + 后端显示一行（`x-lingtai-storage` 头，M4）+ 鉴权探测一行（M8：401 时提示配置 `LINGTAI_TOKEN`/`[client] auth_token` 或 token 被拒）；任一检查失败退出码 1 |
 | `lingtai embed` | `--batch <N>`（缺省 32）、`--config <PATH>`（全局） | 向量嵌入回填：REST 调 `POST /api/admin/embed-backfill`（服务端持有 embedder，CLI 保持远程消费方），stdout 一行摘要 |
 | `lingtai watch` | `--dir <PATH>`（缺省 `[client] memory_dir`）、`--debounce-ms <N>`（缺省 2000）、`--pull-secs <N>`（缺省 30） | auto memory 目录跨机双向同步（走 REST，见下节） |
 
@@ -191,7 +191,7 @@ recency_tau_days = 30     # recency 时间常数 τ，天（0 = 关 recency 因�
 
 **快照与停机（运维口径）**：快照两步原子写（M6-B2）——先落 `<正式名>.tmp` 再 rename，强退/断电至多留下 `.tmp` 残留（启动时自动清扫；恢复与轮转只认正式名 `lingtai-*.{db,dump}`）。serve 优雅退出：首个 SIGINT/SIGTERM 停止接入新请求、在途请求排空（10s 超时强退，退出码 0）；**排空期内第二个信号 → warn 一句并立即退出**（M6-B3，退出码 0——等不及排空时再敲一次即可）。
 
-**客户端配置**（`~/.lingtai/config.toml`，`lingtai config` 命令管理；文件不存在则全默认；`env LINGTAI_URL` 可覆盖 `server_url`）：
+**客户端配置**（`~/.lingtai/config.toml`，`lingtai config` 命令管理；文件不存在则全默认；`env LINGTAI_URL` 可覆盖 `server_url`、`env LINGTAI_TOKEN` 可覆盖 `auth_token`）：
 
 ```toml
 [client]
@@ -199,6 +199,8 @@ server_url = "http://127.0.0.1:8420"   # 服务端地址；env LINGTAI_URL 可�
 gateway_bind = "127.0.0.1:8421"        # `lingtai local` 的 http 反代监听地址
 memory_dir = ""                        # `lingtai watch` 的同步根目录（空 = 未启用；与 Claude Code autoMemoryDirectory 同目录）
 watch_scope = "personal:default"       # `lingtai watch` 同步的 scope
+# auth_token = "<serve 的 auth_token>" # 鉴权凭证（M8）：env LINGTAI_TOKEN 优先；空/缺省 = 不发送
+                                       # （服务端鉴权关闭时无须配置；config show 展示为尾 4 位脱敏）
 ```
 
 ## dream 离线固化（M2/M5/M7）
@@ -441,4 +443,4 @@ auth_token = "<长随机串>"   # 缺省不写 = 鉴权关闭；空串启动明�
 - **token 生成**：`openssl rand -hex 32`（或等长随机 hex/base64url）。避免 URL/Cookie 非安全字符（空格、分号、非 ASCII）——含非法字符时登录 cookie 无法下发（启动后 warn）。
 - **轮换**：token 只存于 serve 配置，改配置重启即生效；cookie 持有者随旧 token 失效被重新引导到 `/login`。
 - **传输注意**：token 明文 HTTP 仅限可信内网；跨网段请置于 TLS 反代（nginx/caddy 等）之后（`?token=` 与 Bearer 头均不构成链路加密）。`?token=` 会短暂出现在服务端访问日志/浏览器历史中——这是零 JS 换 cookie 的取舍，一次换取后即转入 HttpOnly cookie。
-- **客户端注入**（M8 后续任务）：CLI / `lingtai local` 网关 / Claude Code hooks 将支持 `LINGTAI_TOKEN` 环境变量与 `[client] auth_token` 配置注入。
+- **客户端注入**（M8）：凭证优先级 `LINGTAI_TOKEN` 环境变量 > `~/.lingtai/config.toml` 的 `[client] auth_token` > 不发送（未配置对鉴权关闭的服务端零影响）。CLI 全命令（save/search/get/index/gen/embed/watch/doctor）经统一收口注入 `Authorization: Bearer` + `X-Lingtai-Token` 双头；`lingtai local` 网关的 stdio 侧同链注入，http 反代为无凭证转发请求补 `X-Lingtai-Token`（下游自带凭证头则原样透传）；hooks 三脚本走 CLI 自动注入（session-end 直连 curl 显式带 `X-Lingtai-Token`）。`lingtai export` 本地直连数据目录、不经 REST，与 token 无关。

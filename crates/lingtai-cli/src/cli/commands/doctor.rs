@@ -1,16 +1,18 @@
 //! doctor 子命令：服务端连通性检测（真实 HTTP，非 in-process oneshot）。
 //!
-//! 1. server_url 由调用方按统一链解析（`LINGTAI_URL` env > settings > 默认）；
+//! 1. server_url 与鉴权 token 由调用方按统一链解析（`LINGTAI_URL` /
+//!    `LINGTAI_TOKEN` env > settings > 默认/不发送，M8-T2）；
 //! 2. GET `{url}/api/index?max_lines=1` → OK/FAIL + 耗时（M4-B3 起顺带探测
 //!    `x-lingtai-storage` 响应头，输出加一行后端显示）；
 //! 3. POST `{url}/mcp` initialize（JSON-RPC 报文与 accept-m1.sh 一致，双
 //!    Accept 头；响应体 grep "lingtai" 判 serverInfo）→ OK/FAIL；
-//! 4. `format_table` 三列输出（检查项/结果/详情）+ 后端显示一行；任一
-//!    FAIL → Err（退出码 1）。
+//! 4. `format_table` 三列输出（检查项/结果/详情）+ 后端显示一行 + 鉴权
+//!    探测一行（M8-T2，见 [`auth_line`]）；任一 FAIL → Err（退出码 1）。
 
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use axum::http::StatusCode;
 
 use crate::output::formatter::format_table;
 
@@ -18,9 +20,13 @@ use crate::output::formatter::format_table;
 /// （挂死的 serve / 经慢代理的黑洞端口）必须在此时限内判 FAIL，不得挂起。
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// doctor 专用 HTTP 客户端（两项检测共用）：整体超时（连接→响应体读完）。
-fn http_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder().timeout(HTTP_TIMEOUT).build()?)
+/// doctor 专用 HTTP 客户端（两项检测共用）：整体超时（连接→响应体读完）
+/// + 鉴权头注入（M8-T2：token 配置时两项检测都带凭证）。
+fn http_client(auth: Option<&str>) -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .default_headers(lingtai_mcp::auth_headers(auth))
+        .build()?)
 }
 
 /// 超时错误的补充提示（对齐 starter doctor 的 is_timeout 分支）。
@@ -33,9 +39,10 @@ fn timeout_hint(e: &reqwest::Error) -> &'static str {
 }
 
 /// 执行 doctor：跑两项检测、打印表格；任一失败返回 Err（main 退出码 1）。
-pub fn execute(server_url: &str) -> Result<()> {
+/// `auth_token` 为可选凭证（M8-T2，随两项检测注入）。
+pub fn execute(server_url: &str, auth_token: Option<&str>) -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
-    let (table, failed) = run(server_url, &rt);
+    let (table, failed) = run(server_url, auth_token, &rt);
     println!("{table}");
     if failed {
         anyhow::bail!("连通性检测存在失败项（server_url={server_url}）");
@@ -45,11 +52,17 @@ pub fn execute(server_url: &str) -> Result<()> {
 
 /// 执行两项检测并渲染表格；返回 (表格文本, 是否有失败)。execute 与测试共用。
 /// M4-B3 起表格后附一行后端显示（探测 `x-lingtai-storage` 头，见
-/// [`storage_line`]——显示项不是检查项，不参与 FAIL 判定）。
-pub(crate) fn run(server_url: &str, rt: &tokio::runtime::Runtime) -> (String, bool) {
-    let rest = check_rest(server_url, rt);
+/// [`storage_line`]）；M8-T2 起再附一行鉴权探测（见 [`auth_line`]）——
+/// 两个显示项都不是检查项，不参与 FAIL 判定。
+pub(crate) fn run(
+    server_url: &str,
+    auth: Option<&str>,
+    rt: &tokio::runtime::Runtime,
+) -> (String, bool) {
+    let rest = check_rest(server_url, auth, rt);
     let storage = rest.storage.clone();
-    let checks = [rest, check_mcp(server_url, rt)];
+    let rest_status = rest.status;
+    let checks = [rest, check_mcp(server_url, auth, rt)];
     let rows: Vec<Vec<String>> = checks
         .iter()
         .map(|c| {
@@ -62,9 +75,10 @@ pub(crate) fn run(server_url: &str, rt: &tokio::runtime::Runtime) -> (String, bo
         .collect();
     let failed = checks.iter().any(|c| !c.ok);
     let out = format!(
-        "{}\n{}",
+        "{}\n{}\n{}",
         format_table(&["检查项", "结果", "详情"], &rows),
-        storage_line(storage.as_deref())
+        storage_line(storage.as_deref()),
+        auth_line(rest_status, auth)
     );
     (out, failed)
 }
@@ -76,11 +90,41 @@ fn storage_line(v: Option<&str>) -> String {
     format!("存储后端: {}", v.unwrap_or("未知（服务端未上报）"))
 }
 
+/// 鉴权探测行（M8-T2）：由 REST 检测拿到的 HTTP 状态 + 本机 token 配置推断——
+/// - 401 = 服务端鉴权开启：无 token → 提示配置链（LINGTAI_TOKEN /
+///   `[client] auth_token`）；带 token → token 被拒（错误或已轮换）；
+/// - 2xx 无 token = 鉴权关闭（开启态无凭证必 401，2xx 即证明关闭）；
+/// - 2xx 带 token = 凭证已携带（服务端开启或关闭均可通过）；
+/// - 无响应（不可达/超时）→ 未知（两项检测已按各自详情 FAIL）。
+fn auth_line(rest_status: Option<StatusCode>, token: Option<&str>) -> String {
+    let has_token = token.map(str::trim).filter(|t| !t.is_empty()).is_some();
+    let desc = match rest_status {
+        Some(s) if s == StatusCode::UNAUTHORIZED => {
+            if has_token {
+                "服务端鉴权开启，但所配 token 被拒（token 错误或已轮换）"
+            } else {
+                "服务端鉴权开启，本机未配置 token——设置 LINGTAI_TOKEN 环境变量 \
+                 或 ~/.lingtai/config.toml 的 [client] auth_token"
+            }
+        }
+        Some(s) if s.is_success() => {
+            if has_token {
+                "已携带 token（服务端鉴权开启或关闭均可通过）"
+            } else {
+                "关闭（服务端未要求凭证）"
+            }
+        }
+        _ => "未知（REST 探测未获得响应）",
+    };
+    format!("鉴权: {desc}")
+}
+
 /// REST 可达性：GET /api/index?max_lines=1（真实 HTTP），报耗时；顺带探测
 /// `x-lingtai-storage` 响应头（M4-B3，serve 的 /api/* 中间件统一注入）。
-fn check_rest(base: &str, rt: &tokio::runtime::Runtime) -> Check {
+/// `auth` 随请求注入（M8-T2）；HTTP 状态记录进 Check.status 供鉴权探测行。
+fn check_rest(base: &str, auth: Option<&str>, rt: &tokio::runtime::Runtime) -> Check {
     let url = format!("{base}/api/index?max_lines=1");
-    let client = match http_client() {
+    let client = match http_client(auth) {
         Ok(c) => c,
         Err(e) => {
             return Check::new(
@@ -91,9 +135,11 @@ fn check_rest(base: &str, rt: &tokio::runtime::Runtime) -> Check {
         }
     };
     let started = Instant::now();
+    // 探测结果三态：2xx（附 storage 头）/ 非 2xx（附详情，含 401）/
+    // 连接失败（含超时提示）——状态码单列供鉴权探测行消费
     let outcome = rt.block_on(async {
         match client.get(&url).send().await {
-            Err(e) => Err(format!("{e}{}", timeout_hint(&e))),
+            Err(e) => RestProbe::Unreachable(format!("{e}{}", timeout_hint(&e))),
             Ok(resp) => {
                 let status = resp.status();
                 let storage = resp
@@ -103,29 +149,42 @@ fn check_rest(base: &str, rt: &tokio::runtime::Runtime) -> Check {
                     .map(str::to_string);
                 let body = resp.text().await.unwrap_or_default();
                 if status.is_success() {
-                    Ok(storage.unwrap_or_default())
+                    RestProbe::Ok(status, storage)
                 } else {
-                    Err(format!("HTTP {status}: {}", truncate(&body)))
+                    RestProbe::Bad(status, format!("HTTP {status}: {}", truncate(&body)))
                 }
             }
         }
     });
     let elapsed = started.elapsed().as_millis();
     match outcome {
-        Ok(storage) => Check::new("REST /api/index", true, format!("{elapsed}ms 内响应"))
-            .with_storage(if storage.is_empty() {
-                None
-            } else {
-                Some(storage)
-            }),
-        Err(e) => Check::new("REST /api/index", false, format!("无法访问: {e}")),
+        RestProbe::Ok(status, storage) => {
+            Check::new("REST /api/index", true, format!("{elapsed}ms 内响应"))
+                .with_storage(storage)
+                .with_status(status)
+        }
+        RestProbe::Bad(status, e) => {
+            Check::new("REST /api/index", false, format!("无法访问: {e}")).with_status(status)
+        }
+        RestProbe::Unreachable(e) => Check::new("REST /api/index", false, format!("无法访问: {e}")),
     }
+}
+
+/// REST 探测结果（check_rest 内部三态）。
+enum RestProbe {
+    /// 2xx：附 `x-lingtai-storage` 头值（可空）
+    Ok(StatusCode, Option<String>),
+    /// 非 2xx（含 401 鉴权拒绝）：附失败详情
+    Bad(StatusCode, String),
+    /// 连接失败/超时（无 HTTP 状态可言）
+    Unreachable(String),
 }
 
 /// MCP 握手：POST /mcp initialize。报文与 scripts/accept-m1.sh 一致；rmcp
 /// streamable-http 要求同时接受 JSON 与 SSE（双 Accept 头，否则 406）；
 /// 响应体（SSE 事件）里应含 serverInfo 的 "lingtai"。
-fn check_mcp(base: &str, rt: &tokio::runtime::Runtime) -> Check {
+/// `auth` 随请求注入（M8-T2）。
+fn check_mcp(base: &str, auth: Option<&str>, rt: &tokio::runtime::Runtime) -> Check {
     let url = format!("{base}/mcp");
     let body = serde_json::json!({
         "jsonrpc": "2.0",
@@ -137,7 +196,7 @@ fn check_mcp(base: &str, rt: &tokio::runtime::Runtime) -> Check {
             "clientInfo": {"name": "lingtai-doctor", "version": "0"}
         }
     });
-    let client = match http_client() {
+    let client = match http_client(auth) {
         Ok(c) => c,
         Err(e) => {
             return Check::new(
@@ -189,12 +248,14 @@ fn truncate(s: &str) -> String {
 }
 
 /// 单项检测结果；`storage` 为 REST 探测到的后端标识（M4-B3，可空——
-/// 旧版服务端无 `x-lingtai-storage` 头）。
+/// 旧版服务端无 `x-lingtai-storage` 头）；`status` 为拿到的 HTTP 状态
+/// （M8-T2 鉴权探测行消费，连接失败 → None）。
 struct Check {
     name: &'static str,
     ok: bool,
     detail: String,
     storage: Option<String>,
+    status: Option<StatusCode>,
 }
 
 impl Check {
@@ -204,12 +265,19 @@ impl Check {
             ok,
             detail,
             storage: None,
+            status: None,
         }
     }
 
     /// 附后端标识（builder 形态：REST 检查项专属）。
     fn with_storage(mut self, storage: Option<String>) -> Self {
         self.storage = storage;
+        self
+    }
+
+    /// 附 HTTP 状态（builder 形态：REST 检查项专属）。
+    fn with_status(mut self, status: StatusCode) -> Self {
+        self.status = Some(status);
         self
     }
 }
@@ -219,8 +287,11 @@ mod tests {
     use super::*;
     use lingtai_core::Lingtai;
     use lingtai_mcp::{DirectBackend, MemServer};
-    use lingtai_serve::{AppState, build_router};
+    use lingtai_serve::{AppState, build_router, build_router_with_auth};
     use std::sync::Arc;
+
+    /// doctor 鉴权测试共用 token。
+    const TOK: &str = "tok-doctor-m8";
 
     fn rt() -> tokio::runtime::Runtime {
         tokio::runtime::Runtime::new().unwrap()
@@ -254,7 +325,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rt = rt();
         let base = rt.block_on(spawn_serve(dir.path()));
-        let (table, failed) = run(&base, &rt);
+        let (table, failed) = run(&base, None, &rt);
         assert!(!failed, "真实 serve 应全部通过：\n{table}");
         assert!(table.contains("REST /api/index"));
         assert!(table.contains("MCP /mcp initialize"));
@@ -269,7 +340,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rt = rt();
         let base = rt.block_on(spawn_serve(dir.path()));
-        let (out, failed) = run(&base, &rt);
+        let (out, failed) = run(&base, None, &rt);
         assert!(!failed);
         assert!(
             out.contains("存储后端: sqlite"),
@@ -303,7 +374,7 @@ mod tests {
             });
             format!("http://{addr}")
         });
-        let (out, failed) = run(&base, &rt);
+        let (out, failed) = run(&base, None, &rt);
         assert!(!failed, "旧版服务端不得因缺头而 FAIL：\n{out}");
         assert!(out.contains("存储后端: 未知"), "头缺失应显示未知：\n{out}");
         assert_eq!(out.matches("OK").count(), 2, "连通性两项照常 OK：\n{out}");
@@ -317,11 +388,11 @@ mod tests {
             l.local_addr().unwrap().port()
         };
         let base = format!("http://127.0.0.1:{port}");
-        let (table, failed) = run(&base, &rt());
+        let (table, failed) = run(&base, None, &rt());
         assert!(failed);
         assert!(table.contains("FAIL"));
         // 任一 FAIL → execute 返回 Err（main 以退出码 1 结束）
-        assert!(execute(&base).is_err());
+        assert!(execute(&base, None).is_err());
     }
 
     /// TCP 可 accept 但永不读写的「黑洞」地址（挂死的 serve / 经慢代理的黑洞
@@ -347,7 +418,7 @@ mod tests {
         let (table, failed) = tokio::time::timeout(
             std::time::Duration::from_secs(15),
             tokio::task::spawn_blocking(move || {
-                run(&base, &tokio::runtime::Runtime::new().unwrap())
+                run(&base, None, &tokio::runtime::Runtime::new().unwrap())
             }),
         )
         .await
@@ -356,5 +427,94 @@ mod tests {
         assert!(failed);
         assert_eq!(table.matches("FAIL").count(), 2, "两项均应 FAIL：\n{table}");
         assert!(table.contains("请求超时"), "失败详情应注明超时：\n{table}");
+    }
+
+    // ---- M8-T2：鉴权探测行三态 ----
+
+    /// 同 spawn_serve 但鉴权开启（`auth_token = TOK`）。
+    async fn spawn_serve_auth(dir: &std::path::Path) -> String {
+        let lt = Arc::new(Lingtai::open(dir).unwrap());
+        let backend = Arc::new(DirectBackend {
+            lt: Arc::clone(&lt),
+            default_scope: "personal:default".into(),
+        });
+        let app = build_router_with_auth(
+            AppState {
+                lt,
+                mcp: MemServer {
+                    backend,
+                    default_scope: "personal:default".into(),
+                },
+            },
+            Some(TOK.into()),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    /// 鉴权开 + 无 token：两项 401 FAIL，鉴权行提示配置 LINGTAI_TOKEN /
+    /// [client] auth_token。
+    #[test]
+    fn auth_on_without_token_fails_with_config_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = rt();
+        let base = rt.block_on(spawn_serve_auth(dir.path()));
+        let (out, failed) = run(&base, None, &rt);
+        assert!(failed, "鉴权开而无 token 必须 FAIL：\n{out}");
+        assert!(out.contains("401"), "详情应含 401：\n{out}");
+        assert!(
+            out.contains("服务端鉴权开启"),
+            "鉴权行应说明服务端鉴权开启：\n{out}"
+        );
+        assert!(
+            out.contains("LINGTAI_TOKEN"),
+            "鉴权行应提示 LINGTAI_TOKEN：\n{out}"
+        );
+        assert!(
+            out.contains("auth_token"),
+            "鉴权行应提示 [client] auth_token：\n{out}"
+        );
+        // execute 同样报错（main 以退出码 1 结束）
+        assert!(execute(&base, None).is_err());
+    }
+
+    /// 鉴权开 + 带 token：两项 OK（凭证随两项检测注入）。
+    #[test]
+    fn auth_on_with_token_all_checks_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = rt();
+        let base = rt.block_on(spawn_serve_auth(dir.path()));
+        let (out, failed) = run(&base, Some(TOK), &rt);
+        assert!(!failed, "带正确 token 应全部通过：\n{out}");
+        assert_eq!(out.matches("OK").count(), 2, "两项均应 OK：\n{out}");
+        assert!(
+            out.contains("鉴权: 已携带"),
+            "鉴权行应说明凭证已携带：\n{out}"
+        );
+    }
+
+    /// 鉴权关：带不带 token 都全过（两态 200）；无 token 时鉴权行明确"关闭"。
+    #[test]
+    fn auth_off_both_with_and_without_token_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = rt();
+        let base = rt.block_on(spawn_serve(dir.path()));
+        let (out_none, failed_none) = run(&base, None, &rt);
+        assert!(!failed_none, "鉴权关 + 无 token 不得 FAIL：\n{out_none}");
+        assert!(
+            out_none.contains("鉴权: 关闭"),
+            "无 token 探测 200 = 鉴权关闭：\n{out_none}"
+        );
+        let (out_tok, failed_tok) = run(&base, Some(TOK), &rt);
+        assert!(!failed_tok, "鉴权关 + 带 token 不得 FAIL：\n{out_tok}");
+        assert_eq!(
+            out_tok.matches("OK").count(),
+            2,
+            "带 token 两项照常 OK：\n{out_tok}"
+        );
     }
 }

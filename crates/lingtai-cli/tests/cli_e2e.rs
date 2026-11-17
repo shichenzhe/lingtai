@@ -37,6 +37,7 @@ async fn save_then_search_hits_via_real_serve() {
 
     let client = RestBackend {
         base: reqwest::Url::parse(&format!("http://{addr}")).unwrap(),
+        auth_token: None,
     };
 
     // save：POST /api/memories → 201 Dto（scope 缺省回填、status=pending）

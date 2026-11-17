@@ -41,8 +41,9 @@ pub fn execute(
     let client = resolve_client(settings_path)?;
     let base = reqwest::Url::parse(&client.server_url)
         .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", client.server_url))?;
+    let auth = client.effective_auth_token().map(str::to_string);
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(run(target, out, scope.as_deref(), &base))
+    rt.block_on(run(target, out, scope.as_deref(), &base, auth.as_deref()))
 }
 
 /// T-B4（T8-M1）：语义/流程两类列表是否命中 LIST_LIMIT 上限 → 截断警告
@@ -63,17 +64,20 @@ fn truncation_warning(semantic_len: usize, procedural_len: usize) -> Option<Stri
     ))
 }
 
-/// 拉取 + 渲染 + 落盘 + stdout 汇总（execute 与测试共用；`base` 指向 serve 根）。
+/// 拉取 + 渲染 + 落盘 + stdout 汇总（execute 与测试共用；`base` 指向 serve 根；
+/// `auth` 为可选鉴权 token——M8-T2 经 default_headers 注入全部请求）。
 pub(crate) async fn run(
     target: GenTarget,
     out: Option<PathBuf>,
     scope: Option<&str>,
     base: &reqwest::Url,
+    auth: Option<&str>,
 ) -> Result<()> {
     // 空白 scope 视为省略（跨全部 scope）——绝不把空串发给端点（400 语义）
     let scope = scope.map(str::trim).filter(|s| !s.is_empty());
     let http = reqwest::Client::builder()
         .timeout(HTTP_TIMEOUT)
+        .default_headers(lingtai_mcp::auth_headers(auth))
         .build()
         .context("构造 HTTP 客户端失败")?;
     let semantic = fetch_active(&http, base, "semantic", scope).await?;
@@ -373,7 +377,7 @@ mod tests {
         let base = spawn_serve(lt).await;
 
         let out = data.path().join("AGENTS.md");
-        run(GenTarget::AgentsMd, Some(out.clone()), None, &base)
+        run(GenTarget::AgentsMd, Some(out.clone()), None, &base, None)
             .await
             .unwrap();
 
@@ -424,9 +428,15 @@ mod tests {
         let base = spawn_serve(lt).await;
 
         let rules = data.path().join(".cursor/rules");
-        run(GenTarget::CursorRules, Some(rules.clone()), None, &base)
-            .await
-            .unwrap();
+        run(
+            GenTarget::CursorRules,
+            Some(rules.clone()),
+            None,
+            &base,
+            None,
+        )
+        .await
+        .unwrap();
 
         // 3 条 active 各一文件，文件名 lingtai-<id>.md
         let mut files = 0;
@@ -475,6 +485,7 @@ mod tests {
             Some(out.clone()),
             Some("team:eng"),
             &base,
+            None,
         )
         .await
         .unwrap();
@@ -502,7 +513,7 @@ mod tests {
 
         // agents-md：0 条仍写文件，两节均「（无）」
         let agents = data.path().join("AGENTS.md");
-        run(GenTarget::AgentsMd, Some(agents.clone()), None, &base)
+        run(GenTarget::AgentsMd, Some(agents.clone()), None, &base, None)
             .await
             .unwrap();
         let md = std::fs::read_to_string(&agents).unwrap();
@@ -517,9 +528,15 @@ mod tests {
 
         // cursor-rules：0 条不建目录
         let rules = data.path().join("rules");
-        run(GenTarget::CursorRules, Some(rules.clone()), None, &base)
-            .await
-            .unwrap();
+        run(
+            GenTarget::CursorRules,
+            Some(rules.clone()),
+            None,
+            &base,
+            None,
+        )
+        .await
+        .unwrap();
         assert!(!rules.exists(), "0 条时不得创建 --out 目录");
     }
 

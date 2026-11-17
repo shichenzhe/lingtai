@@ -9,3 +9,7 @@ pub mod local;
 pub mod memories;
 pub mod serve;
 pub mod watch;
+
+// M8-T2：客户端全链 token 注入 e2e（跨命令收敛，测试专用）
+#[cfg(test)]
+mod auth_tests;

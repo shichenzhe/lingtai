@@ -1,8 +1,10 @@
 //! 客户端配置（`~/.lingtai/config.toml`）：参照 shu-rust-cli-starter 的
 //! config/settings.rs（load/load_from/save/init/set/display/skeleton + 0600 权限）。
 //!
-//! 服务端定位的解析优先级（save/search/get/index/gen/local/doctor 共用同一函数
-//! [`resolve_client`]）：`LINGTAI_URL` env > 配置文件 > 内置默认。
+//! 服务端定位与鉴权凭证的解析优先级（save/search/get/index/gen/embed/watch/
+//! local/doctor 共用同一函数 [`resolve_client`]）：`LINGTAI_URL` /
+//! `LINGTAI_TOKEN` env > 配置文件（`server_url` / `auth_token`）> 内置默认 /
+//! 不发送（M8-T2）。
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -11,6 +13,10 @@ use std::path::{Path, PathBuf};
 
 /// 覆盖 server_url 的环境变量名（验收脚本与 hooks 依赖）。
 pub const ENV_SERVER_URL: &str = "LINGTAI_URL";
+
+/// 覆盖 auth_token 的环境变量名（M8-T2：hooks / CI 注入凭证的通道；
+/// 优先级 `LINGTAI_TOKEN` env > `[client] auth_token` > 不发送）。
+pub const ENV_AUTH_TOKEN: &str = "LINGTAI_TOKEN";
 
 /// 应用配置（`~/.lingtai/config.toml`）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -35,6 +41,10 @@ pub struct ClientSettings {
     /// `lingtai watch` 同步的 scope
     #[serde(default = "default_watch_scope")]
     pub watch_scope: String,
+    /// serve 鉴权 token（M8-T2）：空 = 未配置（不发送——鉴权关闭态现状
+    /// 兼容）；生效优先级 `LINGTAI_TOKEN` env > 本键（见 [`resolve_client`]）
+    #[serde(default)]
+    pub auth_token: String,
 }
 
 impl Default for ClientSettings {
@@ -44,7 +54,16 @@ impl Default for ClientSettings {
             gateway_bind: default_gateway_bind(),
             memory_dir: String::new(),
             watch_scope: default_watch_scope(),
+            auth_token: String::new(),
         }
+    }
+}
+
+impl ClientSettings {
+    /// 生效的鉴权 token（M8-T2）：trim 后非空才算配置；`None` = 不发送。
+    pub fn effective_auth_token(&self) -> Option<&str> {
+        let t = self.auth_token.trim();
+        (!t.is_empty()).then_some(t)
     }
 }
 
@@ -145,8 +164,9 @@ impl Settings {
             ("client", "gateway_bind") => self.client.gateway_bind = value.to_string(),
             ("client", "memory_dir") => self.client.memory_dir = value.to_string(),
             ("client", "watch_scope") => self.client.watch_scope = value.to_string(),
+            ("client", "auth_token") => self.client.auth_token = value.to_string(),
             _ => anyhow::bail!(
-                "未知配置项: {}.{}, 可选: server_url, gateway_bind, memory_dir, watch_scope",
+                "未知配置项: {}.{}, 可选: server_url, gateway_bind, memory_dir, watch_scope, auth_token",
                 section,
                 key
             ),
@@ -154,12 +174,12 @@ impl Settings {
         Ok(())
     }
 
-    /// 显示指定 section 的配置。当前 `[client]` 无敏感字段直接展示；
-    /// M2 引入 api_key 等凭据后需在此套用脱敏（参照 starter 的 mask：保留尾 4 位）。
+    /// 显示指定 section 的配置。`auth_token` 是敏感凭据（M8-T2 起），
+    /// 展示走 [`mask_secret`] 脱敏（尾 4 位可见，便于核对而非泄露）。
     pub fn display(&self, section: &str) -> String {
         match section {
             "client" => format!(
-                "[client]\n  server_url = {}\n  gateway_bind = {}\n  memory_dir = {}\n  watch_scope = {}",
+                "[client]\n  server_url = {}\n  gateway_bind = {}\n  memory_dir = {}\n  watch_scope = {}\n  auth_token = {}",
                 self.client.server_url,
                 self.client.gateway_bind,
                 if self.client.memory_dir.is_empty() {
@@ -167,7 +187,12 @@ impl Settings {
                 } else {
                     &self.client.memory_dir
                 },
-                self.client.watch_scope
+                self.client.watch_scope,
+                if self.client.auth_token.trim().is_empty() {
+                    "(未设置)".to_string()
+                } else {
+                    mask_secret(&self.client.auth_token)
+                },
             ),
             _ => format!("[{}]\n  (未知 section)", section),
         }
@@ -179,18 +204,32 @@ impl Settings {
     }
 }
 
-/// 客户端命令（save/search/get/index/local/doctor）共用的服务端定位入口：
+/// 敏感值脱敏（M8-T2，[client] auth_token）：尾 4 位保留（核对用），
+/// 其余打码；长度 ≤4 全打码（短值尾 4 位即全值，不得露明文）。
+fn mask_secret(v: &str) -> String {
+    let chars: Vec<char> = v.trim().chars().collect();
+    if chars.len() > 4 {
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("****{tail}")
+    } else {
+        "*".repeat(chars.len())
+    }
+}
+
+/// 客户端命令（save/search/get/index/gen/local/doctor）共用的服务端定位入口：
 /// `path` 缺省读 `~/.lingtai/config.toml`，文件不存在 → 全默认（配置可选），
-/// 最后套用 `LINGTAI_URL` env 覆盖 server_url。
+/// 最后套用 env 覆盖（`LINGTAI_URL` → server_url、`LINGTAI_TOKEN` → auth_token）。
 pub fn resolve_client(path: Option<&Path>) -> Result<ClientSettings> {
     let env_url = std::env::var(ENV_SERVER_URL).ok();
-    resolve_client_with_env(path, env_url.as_deref())
+    let env_token = std::env::var(ENV_AUTH_TOKEN).ok();
+    resolve_client_with_env(path, env_url.as_deref(), env_token.as_deref())
 }
 
 /// 同 [`resolve_client`]，但 env 显式传入（供其复用与单测，避免测试改全局 env）。
 pub(crate) fn resolve_client_with_env(
     path: Option<&Path>,
     env_url: Option<&str>,
+    env_token: Option<&str>,
 ) -> Result<ClientSettings> {
     let path = match path {
         Some(p) => p.to_path_buf(),
@@ -201,13 +240,22 @@ pub(crate) fn resolve_client_with_env(
     } else {
         Settings::skeleton()
     };
-    Ok(apply_env(settings.client, env_url))
+    Ok(apply_env(settings.client, env_url, env_token))
 }
 
-/// 覆盖链最后一环：非空（trim 后）`LINGTAI_URL` 覆盖 server_url。
-fn apply_env(mut client: ClientSettings, env_url: Option<&str>) -> ClientSettings {
+/// 覆盖链最后一环（M8-T2 起双键）：非空（trim 后）env 覆盖——
+/// `LINGTAI_URL` → server_url、`LINGTAI_TOKEN` → auth_token（凭证优先级
+/// env > 配置文件 > 无）。空白 env 视同未设置，不冲掉文件值。
+fn apply_env(
+    mut client: ClientSettings,
+    env_url: Option<&str>,
+    env_token: Option<&str>,
+) -> ClientSettings {
     if let Some(u) = env_url.map(str::trim).filter(|u| !u.is_empty()) {
         client.server_url = u.to_string();
+    }
+    if let Some(t) = env_token.map(str::trim).filter(|t| !t.is_empty()) {
+        client.auth_token = t.to_string();
     }
     client
 }
@@ -314,20 +362,86 @@ mod tests {
         s.save_to(&path).unwrap();
 
         // 文件存在、无 env → 文件值
-        let c = resolve_client_with_env(Some(&path), None).unwrap();
+        let c = resolve_client_with_env(Some(&path), None, None).unwrap();
         assert_eq!(c.server_url, "http://from-file:8420");
         // env 覆盖文件（trim 后非空才生效）
-        let c = resolve_client_with_env(Some(&path), Some("http://from-env:9")).unwrap();
+        let c = resolve_client_with_env(Some(&path), Some("http://from-env:9"), None).unwrap();
         assert_eq!(c.server_url, "http://from-env:9");
-        let c = resolve_client_with_env(Some(&path), Some("  ")).unwrap();
+        let c = resolve_client_with_env(Some(&path), Some("  "), None).unwrap();
         assert_eq!(c.server_url, "http://from-file:8420");
         // 文件不存在 → 全默认（配置文件是可选的），env 仍生效
         let missing = dir.path().join("nope.toml");
-        let c = resolve_client_with_env(Some(&missing), None).unwrap();
+        let c = resolve_client_with_env(Some(&missing), None, None).unwrap();
         assert_eq!(c.server_url, "http://127.0.0.1:8420");
         assert_eq!(c.gateway_bind, "127.0.0.1:8421");
-        let c = resolve_client_with_env(Some(&missing), Some("http://from-env:9")).unwrap();
+        let c = resolve_client_with_env(Some(&missing), Some("http://from-env:9"), None).unwrap();
         assert_eq!(c.server_url, "http://from-env:9");
+    }
+
+    // ---- M8-T2：[client] auth_token + LINGTAI_TOKEN env 优先链 ----
+
+    #[test]
+    fn auth_token_set_roundtrip_and_display_masked() {
+        let mut s = Settings::skeleton();
+        assert_eq!(s.client.auth_token, "", "缺省空 = 不发送");
+        s.set("client", "auth_token", "tok-m8-secret-1234").unwrap();
+        assert_eq!(s.client.auth_token, "tok-m8-secret-1234");
+        assert_eq!(
+            s.client.effective_auth_token(),
+            Some("tok-m8-secret-1234"),
+            "trim 后非空才算配置"
+        );
+        // roundtrip 保值
+        let text = toml::to_string_pretty(&s).unwrap();
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(back.client.auth_token, "tok-m8-secret-1234");
+        // 旧式配置文件（无该键）可解析，缺省空
+        let old: Settings = toml::from_str("[client]\nserver_url = \"http://x:1\"\n").unwrap();
+        assert_eq!(old.client.auth_token, "");
+        // 空白值 = 未配置（effective None）
+        let mut blank = Settings::skeleton();
+        blank.set("client", "auth_token", "   ").unwrap();
+        assert_eq!(blank.client.effective_auth_token(), None);
+        // 未知 key 列表应含 auth_token
+        assert!(blank.set("client", "nope", "x").is_err());
+
+        // config show 脱敏：尾 4 位可见、明文全串不得出现
+        let out = s.display("client");
+        assert!(out.contains("auth_token"), "应展示 auth_token 项：{out}");
+        assert!(out.contains("1234"), "尾 4 位可见便于核对：{out}");
+        assert!(
+            !out.contains("tok-m8-secret"),
+            "明文 token 不得出现在 config show：{out}"
+        );
+        // 未配置时显示占位而非 ****
+        let plain = Settings::skeleton().display("client");
+        assert!(plain.contains("auth_token = (未设置)"), "{plain}");
+    }
+
+    #[test]
+    fn auth_token_env_overrides_file_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut s = Settings::skeleton();
+        s.set("client", "auth_token", "from-file-tok").unwrap();
+        s.save_to(&path).unwrap();
+
+        // 文件值
+        let c = resolve_client_with_env(Some(&path), None, None).unwrap();
+        assert_eq!(c.effective_auth_token(), Some("from-file-tok"));
+        // LINGTAI_TOKEN env > [client] auth_token
+        let c = resolve_client_with_env(Some(&path), None, Some("from-env-tok")).unwrap();
+        assert_eq!(c.effective_auth_token(), Some("from-env-tok"));
+        // env 空白不覆盖文件值
+        let c = resolve_client_with_env(Some(&path), None, Some("  ")).unwrap();
+        assert_eq!(c.effective_auth_token(), Some("from-file-tok"));
+        // 文件不存在 + env 有 → env
+        let missing = dir.path().join("nope.toml");
+        let c = resolve_client_with_env(Some(&missing), None, Some("env-only")).unwrap();
+        assert_eq!(c.effective_auth_token(), Some("env-only"));
+        // 都无 → None（不发送——鉴权关闭态无害）
+        let c = resolve_client_with_env(Some(&missing), None, None).unwrap();
+        assert_eq!(c.effective_auth_token(), None);
     }
 
     #[test]

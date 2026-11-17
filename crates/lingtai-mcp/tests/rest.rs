@@ -2,7 +2,7 @@
 //! 契约，锁定 URL/方法/查询参数与 404→None、5xx→Err 的错误约定。
 
 use lingtai_mcp::{AddMemoryRequest, CaptureEvent, MemoryBackend, RestBackend};
-use wiremock::matchers::{body_json, method, path, query_param};
+use wiremock::matchers::{self, body_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// 一条完整 MemoryDto JSON（serve 端 to_dto 的投影形状；wire 键统一 `type`）。
@@ -52,6 +52,7 @@ async fn rest_backend_search_and_add() {
 
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
     };
     assert_eq!(b.search("x", None, None).await.unwrap().len(), 1);
     let dto = b
@@ -91,6 +92,7 @@ async fn rest_backend_get_404_is_none() {
 
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
     };
     assert!(b.get("01NOPE").await.unwrap().is_none());
     let err = b.get("01BOOM").await.unwrap_err();
@@ -120,6 +122,7 @@ async fn rest_backend_get_percent_encodes_id() {
 
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
     };
     assert_eq!(b.get("a?b").await.unwrap().unwrap().id, "a?b");
     assert_eq!(b.get("../admin").await.unwrap().unwrap().id, "../admin");
@@ -149,6 +152,7 @@ async fn rest_backend_capture_and_index() {
 
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
     };
     b.capture(CaptureEvent {
         kind: "hook".into(),
@@ -160,5 +164,71 @@ async fn rest_backend_capture_and_index() {
     assert!(
         view.contains("memories/01ARZ3NDEKTSV4RRFFQ69G5FAV"),
         "index 文本原样返回: {view}"
+    );
+}
+
+// ---- M8-T2：鉴权 token 注入（Bearer / X-Lingtai-Token 双头） ----
+
+#[tokio::test]
+async fn rest_backend_injects_bearer_and_x_lingtai_token_headers() {
+    let server = MockServer::start().await;
+    // mock 仅在双鉴权头齐备时命中：缺任一 → 不匹配（wiremock 未匹配请求
+    // 不会得到 200），据此锁定"token 配置 → 每次调用都带凭证"
+    Mock::given(method("GET"))
+        .and(path("/api/index"))
+        .and(query_param("max_lines", "1"))
+        .and(self::matchers::header("authorization", "Bearer tok-m8"))
+        .and(self::matchers::header("x-lingtai-token", "tok-m8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("- 索引\n"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/memories"))
+        .and(self::matchers::header("authorization", "Bearer tok-m8"))
+        .and(self::matchers::header("x-lingtai-token", "tok-m8"))
+        .respond_with(
+            ResponseTemplate::new(201).set_body_json(dto_json("01AUTHAUTHAUTHAUTHAUTH01")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: Some("tok-m8".into()),
+    };
+    let view = b.index_view(None, 1).await.unwrap();
+    assert!(!view.is_empty());
+    let dto = b
+        .add(AddMemoryRequest {
+            type_: "episodic".into(),
+            body: "t".into(),
+            title: None,
+            scope: None,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(dto.id, "01AUTHAUTHAUTHAUTHAUTH01");
+}
+
+#[test]
+fn auth_headers_empty_when_no_token_and_never_leak_plaintext_in_default() {
+    // 无 token → 空 HeaderMap（鉴权关闭态零变化：不发送任何凭证头）
+    assert!(lingtai_mcp::auth_headers(None).is_empty());
+    assert!(lingtai_mcp::auth_headers(Some("")).is_empty());
+    assert!(lingtai_mcp::auth_headers(Some("   ")).is_empty());
+    // 有 token → 双头（Bearer + X-Lingtai-Token 同值）
+    let hs = lingtai_mcp::auth_headers(Some("tok-m8"));
+    assert_eq!(hs.len(), 2);
+    assert_eq!(
+        hs.get("authorization").unwrap().to_str().unwrap(),
+        "Bearer tok-m8"
+    );
+    assert_eq!(
+        hs.get("x-lingtai-token").unwrap().to_str().unwrap(),
+        "tok-m8"
     );
 }
