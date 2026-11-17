@@ -42,6 +42,11 @@ const HYBRID_RECALL: usize = 30;
 const RRF_K: u32 = 60;
 /// reranker 精排窗口（融合序前 N 条送精排）。
 const RERANK_TOP: usize = 20;
+/// 纯 BM25 加权路径的候选窗上限（M6-B1 钳制）：窗口取
+/// `min(max(limit, HYBRID_RECALL), 本上限)`——既拉足候选供加权可见
+/// limit 页之外的条目，又防超大 limit 触发全表扫描与全量元数据加载。
+/// 钳制独立于权重（门面缺省全 0 同样生效）。
+const BM25_WEIGHT_WINDOW_CAP: usize = 200;
 
 /// backfill 报告（[`Lingtai::backfill_embeddings`] 的产物，
 /// REST `POST /api/admin/embed-backfill` 原样透出）。
@@ -114,6 +119,9 @@ impl Lingtai {
         mems: Vec<Memory>,
     ) -> Result<Lingtai> {
         let index_dir = data_dir.join("index");
+        // M6-B2：清扫上一进程强退可能留下的快照 .tmp 残留（rename 原子性
+        // 保证正式名不受影响，残留只占空间；失败仅 warn 不阻断启动）
+        sweep_snapshot_tmp(data_dir);
 
         let index = match Self::open_index_dir(&index_dir, &mems) {
             Ok(index) => index,
@@ -292,7 +300,9 @@ impl Lingtai {
     /// - 查询向量维度与库内固定维度不符 → 明确报错（R-M3-6，不静默降级）；
     /// - rerank 失败 → warn，保持加权序；
     /// - conflict/archived 对任何查询不可见（与 Indexer 语义一致）；
-    /// - 加权全 0（门面缺省）→ 序与分值与 M2-9 完全一致（零额外开销）。
+    /// - 加权全 0（门面缺省）→ 序与分值与 M2-9 完全一致（零额外开销；
+    ///   纯 BM25 降级路的候选窗自 M6-B1 起钳 BM25_WEIGHT_WINDOW_CAP，
+    ///   limit 超上限时返回条数随窗——正常查询面 limit ≤ 上限不受影响）。
     ///
     /// 其中的同步 index 调用为短调用，直接内联（brief M2-9 约定；store 调用
     /// 经 async trait 走阻塞池）。
@@ -305,10 +315,9 @@ impl Lingtai {
         let limit = limit.max(1);
         let reranker = self.reranker.read().unwrap().clone();
         let Some(embedder) = self.embedder.read().unwrap().clone() else {
-            // 向量召回关闭：等价纯 BM25 + 同样加权（M5-T1 一致性）
-            let hits = self.reweight_hits(self.search(q, f, limit)?, f).await;
-            self.touch_hits_async(&hits);
-            return Ok(hits);
+            // 向量召回关闭：等价纯 BM25 + 同样加权（M5-T1 一致性；候选窗
+            // 对称 + 钳制 M6-B1，两降级态共用同一实现）
+            return self.pure_bm25_weighted(q, f, limit).await;
         };
         // conflict/archived 显式过滤 → 同步语义即空结果，无需嵌入查询
         if matches!(
@@ -320,16 +329,14 @@ impl Lingtai {
 
         // BM25 路（查询语法错误原样上抛 → API 层 400 语义不变）
         let bm25 = self.index.search(q, f, HYBRID_RECALL)?;
-        // 查询嵌入：失败 warn 降级为纯 BM25——委托同步 search 尊重全量
-        // limit（T9-M2：不得复用下面按 HYBRID_RECALL 截断的 bm25 结果，
-        // 否则 limit>30 时两个"纯 BM25"降级模式行为分叉）
+        // 查询嵌入：失败 warn 降级为纯 BM25——两降级态共用同一加权实现
+        // （T9-M2：embedder-None 与嵌入失败行为一致；全量 limit 由候选窗
+        // 钳 BM25_WEIGHT_WINDOW_CAP 承载，M6-B1）
         let qvec = match embedder.0.embed(&[q]).await {
             Ok(v) => v.into_iter().next().unwrap_or_default(),
             Err(e) => {
                 tracing::warn!(error = %e, "query embedding failed; hybrid search degrades to BM25");
-                let hits = self.reweight_hits(self.search(q, f, limit)?, f).await;
-                self.touch_hits_async(&hits);
-                return Ok(hits);
+                return self.pure_bm25_weighted(q, f, limit).await;
             }
         };
 
@@ -441,6 +448,27 @@ impl Lingtai {
         // M5-T1：命中 id 异步回写 last_accessed_at（收口点——REST search /
         // MCP mem_search / UI 均经 hybrid_search，回写只此一处；失败仅
         // warn，见 [`Self::touch_hits_async`]）
+        self.touch_hits_async(&hits);
+        Ok(hits)
+    }
+
+    /// 纯 BM25 加权路径（M6-B1 候选窗对称）：embedder 缺失与查询嵌入
+    /// 失败两态共用（T9-M2 两态行为一致）——拉足候选窗
+    /// `min(max(limit, HYBRID_RECALL), BM25_WEIGHT_WINDOW_CAP)` 再
+    /// [`Self::reweight_hits`] 加权、截断回 `limit`。此前直接对"已按
+    /// limit 截断的页"加权：加权后本应上位的窗外候选永不可见（页内自嗨
+    /// 重排）；窗不窄于融合路两路召回（[`HYBRID_RECALL`]）即与 hybrid
+    /// 加权口径对称，上限钳制防全表。全 0 权重 reweight 恒等 → 窗内序
+    /// 即 BM25 序、截断后与旧行为一致（limit ≤ 上限时逐位不变）。
+    async fn pure_bm25_weighted(
+        &self,
+        q: &str,
+        f: &MemFilter,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        let window = BM25_WEIGHT_WINDOW_CAP.min(limit.max(HYBRID_RECALL));
+        let mut hits = self.reweight_hits(self.search(q, f, window)?, f).await;
+        hits.truncate(limit);
         self.touch_hits_async(&hits);
         Ok(hits)
     }
@@ -644,6 +672,39 @@ fn excerpt_plain(body: &str) -> String {
     s
 }
 
+/// 快照临时名（M6-B2 原子写，R-M6-2）：正式名 + `.tmp`。两步落盘（写
+/// 临时名 → rename 到正式名）的中间产物——强退/断电至多留下 .tmp 残留
+/// （下一轮快照覆盖 + 启动清扫 [`sweep_snapshot_tmp`] 回收），正式名
+/// 要么完整要么不存在，恢复侧与备份 prune 只认正式名
+/// （`lingtai-*.{db,dump}`）。两后端（sqlite `VACUUM INTO` / pg
+/// `pg_dump -Fc`）同法。
+pub(crate) fn snapshot_tmp_path(dst: &Path) -> PathBuf {
+    let mut s = dst.as_os_str().to_os_string();
+    s.push(".tmp");
+    PathBuf::from(s)
+}
+
+/// 启动清扫 backups 目录的快照 `.tmp` 残留（M6-B2）。目录缺失/清扫
+/// 失败仅 warn，绝不阻断打开。
+fn sweep_snapshot_tmp(data_dir: &Path) {
+    let dir = data_dir.join("backups");
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("lingtai-") && name.ends_with(".tmp") {
+            match std::fs::remove_file(e.path()) {
+                Ok(()) => tracing::warn!(tmp = %name,
+                    "removed stale snapshot tmp leftover at startup"),
+                Err(err) => tracing::warn!(tmp = %name, error = %err,
+                    "could not remove stale snapshot tmp leftover at startup"),
+            }
+        }
+    }
+}
+
 /// 错误链中是否为 tantivy 索引锁被占（`TantivyError::LockFailure`，
 /// 0.24 的 writer 以 fs4 文件锁实现，锁忙时即此变体）。
 /// 该错误意味着另一进程正持有本 data-dir 的索引，不是缓存损坏。
@@ -761,6 +822,31 @@ mod tests {
         // 快照自包含：可直接作为新库打开并读出记忆
         let s2 = crate::sqlite::SqliteStore::open(&p).unwrap();
         assert_eq!(s2.list_memories(None, None, None, 10, 0).unwrap().len(), 1);
+    }
+
+    /// M6-B2：启动清扫 backups 目录的快照 `.tmp` 残留（上一进程强退的
+    /// 半成品）——正式名快照与无关文件不动。
+    #[test]
+    fn startup_sweeps_stale_snapshot_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = dir.path().join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        std::fs::write(backups.join("lingtai-20260101T000000.db.tmp"), b"half").unwrap();
+        std::fs::write(backups.join("lingtai-20260102T000000.db"), b"full").unwrap();
+        std::fs::write(backups.join("notes.txt.tmp"), b"unrelated").unwrap();
+        let _lt = Lingtai::open(dir.path()).unwrap();
+        assert!(
+            !backups.join("lingtai-20260101T000000.db.tmp").exists(),
+            "启动应清扫 lingtai-*.tmp 残留"
+        );
+        assert!(
+            backups.join("lingtai-20260102T000000.db").exists(),
+            "正式名快照不动"
+        );
+        assert!(
+            backups.join("notes.txt.tmp").exists(),
+            "非 lingtai- 前缀的 .tmp 不属快照残留，不动"
+        );
     }
 
     /// M3-4 后端注入构造：sqlite 经 `Arc<dyn StoreBackend>` 注入与
@@ -1656,8 +1742,10 @@ mod hybrid_tests {
     }
 
     /// 同分 BM25 平手语料（无 embedder 的纯 BM25 路）：两正文等长同构、
-    /// 对查询「连接 耗尽」词频一致 → BM25 分精确相等，平手序 = 写入序
-    /// （A 先）。conf 双参（confidence 因子可造差）。
+    /// 对查询「连接 耗尽」词频一致 → BM25 分精确相等。平手次序随索引段
+    /// 合并时序而定、**非写入序**（M6-B6 清理过期口径：断言只锚定两态
+    /// 一致/被加权翻序，不锚定平手的具体次序）。conf 双参（confidence
+    /// 因子可造差）。
     async fn bm25_tie_seed(conf: f64) -> (Lingtai, tempfile::TempDir, String, String) {
         let dir = tempfile::tempdir().unwrap();
         let lt = Lingtai::open(dir.path()).unwrap();
@@ -1869,6 +1957,168 @@ mod hybrid_tests {
         );
     }
 
+    /// M6-B1 候选窗对称：A 的 BM25 分严格高于 B（词频 3:1、等长正文），
+    /// 但 conf 0.1 vs 1.0——w_c=5 时 B 的因子足以反超。limit=1 下旧实现
+    /// 只对"页内第 1 名"（A）加权（窗外 B 永不可见）；新实现先拉足窗
+    /// （≥ HYBRID_RECALL）再加权截断 → B 上位。全 0 对照：行为与旧一致。
+    #[tokio::test]
+    async fn pure_bm25_window_lifts_out_of_page_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let mut ma = sem(
+            None,
+            "连接耗尽连接耗尽连接耗尽占位占位占位占位占位占位占位占位占位占位占位占位占位占位占位",
+            "personal:hjx",
+        );
+        ma.confidence = 0.1;
+        let mut mb = sem(
+            None,
+            "连接耗尽占位占位占位占位占位占位占位占位占位占位占位占位占位占位占位占位占位占位占位占位占位",
+            "personal:hjx",
+        );
+        mb.confidence = 1.0;
+        let a = lt.add(ma).await.unwrap();
+        let b = lt.add(mb).await.unwrap();
+
+        // 语料前提：原始 BM25 严格 A > B（非平手——旧实现的缺陷窗口可复现）
+        let sync: Vec<String> = lt
+            .search("连接", &MemFilter::default(), 10)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        assert_eq!(sync, vec![a.id.clone(), b.id.clone()], "BM25 严格 A > B");
+
+        // 全 0（门面缺省）：limit=1 → A（与旧行为一致，窗内恒等）
+        let hits = lt
+            .hybrid_search("连接", &MemFilter::default(), 1)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, a.id, "全 0：limit=1 给 BM25 第 1 名 A");
+
+        // w_c=5：加权比 B/A = 6.0/1.5 = 4 > BM25 分比（~1.6）→ 窗外候选
+        // B 经加权上位，limit=1 给 B（旧实现此处给 A）
+        lt.set_search_weights(crate::vector::SearchWeights {
+            recency_weight: 0.0,
+            confidence_weight: 5.0,
+            recency_tau_days: 30.0,
+        });
+        let hits = lt
+            .hybrid_search("连接", &MemFilter::default(), 1)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, b.id, "加权后窗外候选 B 应反超入选");
+        let hits = lt
+            .hybrid_search("连接", &MemFilter::default(), 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec![b.id.as_str(), a.id.as_str()],
+            "limit=2：加权序 [B, A]"
+        );
+    }
+
+    /// M6-B1 钳制：命中数超候选窗上限时按窗返回（超大 limit 不全表拉取
+    /// 元数据重排）；钳制独立于权重（本用例即门面缺省全 0）。对照：同步
+    /// search 是 M1 契约，不钳、全量返回。
+    #[tokio::test]
+    async fn bm25_weight_window_clamped_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        for i in 0..(super::BM25_WEIGHT_WINDOW_CAP + 50) {
+            lt.add(sem(
+                Some(&format!("钳制语料{i:04}")),
+                &format!("钳制命中正文编号 {i:04}，内容互异"),
+                "personal:hjx",
+            ))
+            .await
+            .unwrap();
+        }
+        let sync = lt
+            .search("钳制", &MemFilter::default(), u32::MAX as usize)
+            .unwrap();
+        assert_eq!(
+            sync.len(),
+            super::BM25_WEIGHT_WINDOW_CAP + 50,
+            "同步 search（M1 契约）不钳制"
+        );
+        let hybrid = lt
+            .hybrid_search("钳制", &MemFilter::default(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            hybrid.len(),
+            super::BM25_WEIGHT_WINDOW_CAP,
+            "纯 BM25 降级路候选窗钳上限（防全表）"
+        );
+    }
+
+    /// M6-B1 失败注入：reweight 的元数据加载（list_memories）Err → warn
+    /// 降级为不加权（序 = 原始 BM25 序，不 panic 不报错）；touch_accessed
+    /// 恒 Err（TouchFail 包装）下回写亦仅 warn。对照组先证明同权重元数据
+    /// 可用时会翻序，失败注入后序回到 BM25 原序。
+    #[tokio::test]
+    async fn reweight_metadata_failure_keeps_bm25_order_no_panic() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let inner =
+            crate::sqlite::SqliteStore::open_with_dims(&dir.path().join("lingtai.db"), 2).unwrap();
+        let inject = std::sync::Arc::new(TouchFail {
+            inner: std::sync::Arc::new(inner),
+            fail_list: AtomicBool::new(false),
+        });
+        let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
+            .await
+            .unwrap();
+        // 同分平手语料（等长同构正文）+ 温和权重 + 只触 B：B 有 recency 信号
+        let mut ma = sem(None, "连接耗尽排查记录甲篇", "personal:hjx");
+        ma.confidence = 0.9;
+        let mut mb = sem(None, "连接耗尽排查记录乙篇", "personal:hjx");
+        mb.confidence = 0.9;
+        let a = lt.add(ma).await.unwrap();
+        let b = lt.add(mb).await.unwrap();
+        lt.set_search_weights(crate::vector::SearchWeights {
+            recency_weight: 0.2,
+            confidence_weight: 0.2,
+            recency_tau_days: 30.0,
+        });
+        let _ = lt.get(&b.id).await.unwrap();
+
+        // 对照：元数据可用 → 加权翻序，刚访问的 B 排前
+        let weighted = lt
+            .hybrid_search("连接 耗尽", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(weighted[0].id, b.id, "对照组：加权应把 B 排前");
+
+        // 注入：list_memories 恒 Err → reweight 降级为不加权，序 = 原始
+        // BM25 序（与同步 search 两态一致），检索 Ok 不 panic
+        inject.fail_list.store(true, Ordering::Relaxed);
+        let degraded = lt
+            .hybrid_search("连接 耗尽", &MemFilter::default(), 10)
+            .await
+            .expect("元数据加载失败不得让检索失败");
+        let sync = lt.search("连接 耗尽", &MemFilter::default(), 10).unwrap();
+        assert_eq!(
+            degraded.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            sync.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            "降级序 = 原始 BM25 序（不加权）"
+        );
+        assert!(degraded.iter().any(|h| h.id == a.id));
+
+        // 回写失败（touch 恒 Err）跑到的机会：再查一次仍 Ok、不 panic
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let again = lt
+            .hybrid_search("连接 耗尽", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(again.len(), 2);
+    }
+
     /// BM25 平手语料（conf 甲 0.1 / 乙 1.0）。
     async fn bm25_tie_seed_diff_conf() -> (Lingtai, tempfile::TempDir, String, String) {
         let dir = tempfile::tempdir().unwrap();
@@ -1923,6 +2173,7 @@ mod hybrid_tests {
             dir.path(),
             std::sync::Arc::new(TouchFail {
                 inner: std::sync::Arc::new(inner),
+                fail_list: std::sync::atomic::AtomicBool::new(false),
             }),
         )
         .await
@@ -1951,10 +2202,13 @@ mod hybrid_tests {
         assert_eq!(hits2.len(), 1);
     }
 
-    /// 委托包装：touch_accessed 恒 Err，其余全量转发 sqlite 后端
-    /// （失败注入专用，M5-T1 回写降级铁则测试）。
+    /// 委托包装（失败注入专用）：touch_accessed 恒 Err（M5-T1 回写降级
+    /// 铁则测试）；list_memories 受 `fail_list` 开关控制（M6-B1 reweight
+    /// 元数据降级测试——开关闭合后恒 Err，闭合前正常以供 open 装配与
+    /// 对照组）。其余全量转发 sqlite 后端。
     struct TouchFail {
         inner: std::sync::Arc<crate::sqlite::SqliteStore>,
+        fail_list: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -1993,6 +2247,9 @@ mod hybrid_tests {
             limit: u32,
             offset: u32,
         ) -> anyhow::Result<Vec<Memory>> {
+            if self.fail_list.load(std::sync::atomic::Ordering::Relaxed) {
+                anyhow::bail!("list_memories injected failure (reweight metadata path)");
+            }
             crate::backend::StoreBackend::list_memories(
                 self.inner.as_ref(),
                 type_,

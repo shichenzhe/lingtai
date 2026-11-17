@@ -758,6 +758,104 @@ async fn unlocked_rejected_pair_memoizes_as_near_miss_when_false() {
     );
 }
 
+/// M6-B（A2 递延 Minor）：解锁轮的 `mj:` 记忆刷新延迟到 LLM 裁决落点——
+/// 预写会被该轮瞬时失败（HTTP 5xx → skipped_llm_error）吞掉一次编辑解锁
+/// （记忆已"新鲜"，下轮直接抑制，重判要等下一次成员写入）。修复后：
+/// 失败轮 `mj:` 原样，下轮照常重判；`Ok(false)` 落点连同 `nm:` 一起刷新。
+#[tokio::test]
+async fn rejected_pair_unlock_survives_transient_llm_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let (m1, m2) = seed_near_pair(&lt).await;
+    let mj_key = lingtai_dream::merge::rejected_key(&m1.id, &m2.id);
+
+    // 置位 → 人工否决 → 首次检测落 `mj:`（1:否决时刻水位）
+    let (_s1, chat_true) = chat_returning(EQUIVALENT_TRUE).await;
+    merge_pass(Arc::clone(&lt), &chat_true, 50).await.unwrap();
+    lt.set_status(&m2.id, MemoryStatus::Active, "human", "误判")
+        .await
+        .unwrap();
+    let rep2 = merge_pass(Arc::clone(&lt), &chat_true, 50).await.unwrap();
+    assert_eq!(rep2, MergeReport::default(), "否决对首轮即抑制");
+    let memo_at_rejection = lt.store.get_dream_state(&mj_key).await.unwrap().unwrap();
+    assert!(memo_at_rejection.starts_with("1:"), "首次检测应落 1:<水位>");
+
+    // 成员编辑 → 解锁待重判；该轮 LLM 恒 5xx（瞬时失败，非不可达）
+    std::thread::sleep(Duration::from_millis(2));
+    lt.update(
+        &m1.id,
+        &NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some("连接池治理甲（改）".into()),
+            body: m1.body.clone(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec!["lt:file:notes/x.md".into()],
+        },
+        "human",
+        "编辑后内容可能变化，重判",
+    )
+    .await
+    .unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("upstream boom"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let chat_500 = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
+    let rep3 = merge_pass(Arc::clone(&lt), &chat_500, 50).await.unwrap();
+    assert_eq!(rep3.skipped_llm_error, 1, "解锁对已送裁（未被吞）");
+    assert_eq!(
+        lt.store.get_dream_state(&mj_key).await.unwrap().as_deref(),
+        Some(memo_at_rejection.as_str()),
+        "失败轮 mj: 不得预写刷新——否则下轮被'新鲜'抑制，编辑解锁被吞"
+    );
+
+    // 下轮 LLM 恢复 → 编辑解锁未被吞，照常重判；判不等价 → 落点刷新
+    let (_s2, chat_false) = chat_returning(r#"{"equivalent":false,"reason":"互补"}"#).await;
+    let rep4 = merge_pass(Arc::clone(&lt), &chat_false, 50).await.unwrap();
+    assert_eq!(
+        rep4,
+        MergeReport {
+            pairs_scanned: 1,
+            conflicts_flagged: 0,
+            near_misses: 1,
+            skipped_llm_error: 0,
+            skipped_parse_fail: 0,
+        },
+        "瞬时失败不吞编辑解锁：下轮照常重判"
+    );
+    let wm = pair_watermark_of(&lt, &m1, &m2).await;
+    assert_eq!(
+        lt.store.get_dream_state(&mj_key).await.unwrap().as_deref(),
+        Some(format!("1:{wm}").as_str()),
+        "Ok(false) 裁决落点应刷新 mj:（代数未变、水位推进至编辑后）"
+    );
+    assert!(
+        lt.store
+            .get_dream_state(&lingtai_dream::merge::near_miss_key(&m1.id, &m2.id))
+            .await
+            .unwrap()
+            .is_some(),
+        "落点同时落 nm:"
+    );
+
+    // 稳态：两套记忆新鲜 → 安静
+    let rep5 = merge_pass(Arc::clone(&lt), &chat_false, 50).await.unwrap();
+    assert_eq!(rep5, MergeReport::default());
+}
+
+/// 成员当前 modified_at 较晚者（`pair_watermark` 同口径，测试侧观察用）。
+async fn pair_watermark_of(lt: &Lingtai, m1: &Memory, m2: &Memory) -> String {
+    let a = lt.store.get_memory(&m1.id).await.unwrap().unwrap();
+    let b = lt.store.get_memory(&m2.id).await.unwrap().unwrap();
+    std::cmp::max(&a.modified_at, &b.modified_at).clone()
+}
+
 /// 捕获 tracing 输出的共享缓冲（MakeWriter，同 upgrade/serve 测试模式）。
 #[derive(Clone)]
 struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);

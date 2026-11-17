@@ -905,30 +905,30 @@ impl StoreBackend for PgStore {
             .collect()
     }
 
-    /// 导出独立快照（R-M3-5）：`pg_dump -Fc` 子进程落 `dst`；目标已存在时
-    /// 先删除，父目录缺失时先创建。二进制读 `PG_DUMP_BIN` env（缺省
-    /// `pg_dump`）——缺失/失败返回 Err（错误带 stderr），降级铁则由调用方
-    /// 收口（serve 启动 warn"快照不可用"、备份循环跳过）。
+    /// 导出独立快照（R-M3-5；M6-B2 原子写，R-M6-2：临时名 + rename 两步）：
+    /// `pg_dump -Fc` 先落 `<dst>.tmp` 再 rename 到 `dst`——强退/断电至多
+    /// 留下 .tmp 残留（下一轮快照覆盖 + 启动清扫），正式名要么完整要么
+    /// 不存在，恢复侧只认正式名。父目录缺失时先创建。二进制读
+    /// `PG_DUMP_BIN` env（缺省 `pg_dump`）——缺失/失败返回 Err（错误带
+    /// stderr），降级铁则由调用方收口（serve 启动 warn"快照不可用"、
+    /// 备份循环跳过）。
     ///
     /// Important-1（评审）：argv 不含密码——DSN 剥密码后作连接参数，密码
     /// 经 `PGPASSWORD` env 递给子进程（argv 对 ps 全员可见，env 只对本机
     /// 同 uid 进程可见）。
     async fn snapshot_to(&self, dst: &Path) -> anyhow::Result<()> {
-        if dst.exists() {
-            std::fs::remove_file(dst)
-                .with_context(|| format!("remove existing snapshot {}", dst.display()))?;
-        }
         if let Some(parent) = dst.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("create snapshot dir {}", parent.display()))?;
             }
         }
+        let tmp = crate::snapshot_tmp_path(dst);
         let bin = std::env::var("PG_DUMP_BIN").unwrap_or_else(|_| "pg_dump".to_string());
         let mut cmd = tokio::process::Command::new(&bin);
         cmd.arg("--format=custom")
             .arg("--file")
-            .arg(dst)
+            .arg(&tmp)
             .arg(strip_dsn_password(&self.dsn));
         if let Some(password) = dsn_password(&self.dsn) {
             cmd.env("PGPASSWORD", password);
@@ -943,6 +943,8 @@ impl StoreBackend for PgStore {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+        std::fs::rename(&tmp, dst)
+            .with_context(|| format!("rename snapshot {} -> {}", tmp.display(), dst.display()))?;
         Ok(())
     }
 
@@ -1112,21 +1114,24 @@ fn url_credentials(dsn: &str) -> Option<(String, &str, String)> {
     ))
 }
 
-/// keyword 形 DSN 的 token 切分：单引号内的空白不切——`password='a b c'`
-/// 是一个 token（T2-Minor 修复：此前按空白硬切，引号值残片会漏进 pg_dump
-/// argv 并把密码碎片暴露给 ps）。只处理 libpq 单引号字面量这一常用子集
-/// （不做转义/双引号全语法）。
+/// keyword 形 DSN 的 token 切分：引号（单/双）内的空白不切——
+/// `password='a b c'` 与 `password="a b c"` 都是一个 token（T2-Minor
+/// 修复单引号残片漏进 pg_dump argv；M6-B4 补齐双引号边界——libpq 两种
+/// 引号包裹等价，只认单引号会把双引号值按空白切碎，密码碎片照样暴露
+/// 给 ps）。外层引号包裹期间另一引号是字面量（`'a "b" c'` 不切换状态）；
+/// 仍只处理无转义的字面量子集（不做 libpq 双引号反斜杠转义全语法）。
 fn keyword_tokens(dsn: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
-    let mut in_quote = false;
+    let mut quote: Option<char> = None; // 当前包裹引号（' 或 "）
     for ch in dsn.chars() {
         match ch {
-            '\'' => {
-                in_quote = !in_quote;
+            '\'' | '"' if quote.is_none() || quote == Some(ch) => {
+                // 开引号 / 匹配的闭引号（保留在 token 内，取值侧统一剥）
+                quote = if quote == Some(ch) { None } else { Some(ch) };
                 cur.push(ch);
             }
-            c if c.is_whitespace() && !in_quote => {
+            c if c.is_whitespace() && quote.is_none() => {
                 if !cur.is_empty() {
                     tokens.push(std::mem::take(&mut cur));
                 }
@@ -1142,7 +1147,7 @@ fn keyword_tokens(dsn: &str) -> Vec<String> {
 
 /// DSN 中的密码（URL 形取 userinfo 并 percent-decode——sqlx 按 url 语义
 /// 解码后连库，PGPASSWORD 也须是解码后的字面密码；keyword 形取
-/// `password=` token 的值，去包裹单引号）。取不到 → None（凭据由
+/// `password=` token 的值，去包裹的单/双引号）。取不到 → None（凭据由
 /// PGPASSWORD/.pgpass 等外部承载，不注入子进程 env）。
 fn dsn_password(dsn: &str) -> Option<String> {
     if let Some((_, password, _)) = url_credentials(dsn) {
@@ -1151,13 +1156,14 @@ fn dsn_password(dsn: &str) -> Option<String> {
     let token = keyword_tokens(dsn)
         .into_iter()
         .find(|t| t.starts_with("password="))?;
-    let value = token["password=".len()..].trim_matches('\'');
+    let value = token["password=".len()..].trim_matches(['\'', '"']);
     (!value.is_empty()).then(|| value.to_string())
 }
 
 /// 剥去 DSN 密码（子进程 argv 用）：URL 形 `user:pass@` → `user@`；
-/// keyword 形整 token 删除（引号值内的空格随 token 一并走，不留残片）；
-/// 无密码 / 不含凭据 → 原样返回。query 尾部（sslmode 等）原样保留。
+/// keyword 形整 token 删除（单/双引号值内的空格随 token 一并走，不留
+/// 残片）；无密码 / 不含凭据 → 原样返回。query 尾部（sslmode 等）原样
+/// 保留。
 fn strip_dsn_password(dsn: &str) -> String {
     if let Some((head, _, tail)) = url_credentials(dsn) {
         return format!("{head}@{tail}");
@@ -2521,15 +2527,18 @@ mod dual_tests {
         // 不用 --exit-on-error：client/server 版本错配时会话 SET 可被忽略
         // （如 PG18 客户端对 PG16 服务端的 transaction_timeout），是否真
         // 恢复成功以读回断言为准；非"ignored"类失败硬拒。
-        let out = tokio::process::Command::new(&restore)
-            .arg("--dbname")
-            .arg(&restore_dsn)
+        // M6-B5：argv 口径对齐生产 snapshot_to——不传完整 DSN（密码走
+        // PGPASSWORD env），测试子进程的 argv 同样不得对 ps 泄露凭据。
+        let mut cmd = tokio::process::Command::new(&restore);
+        cmd.arg("--dbname")
+            .arg(strip_dsn_password(&restore_dsn))
             .arg("--no-owner")
             .arg("--no-privileges")
-            .arg(&dump_path)
-            .output()
-            .await
-            .unwrap();
+            .arg(&dump_path);
+        if let Some(password) = dsn_password(&restore_dsn) {
+            cmd.env("PGPASSWORD", password);
+        }
+        let out = cmd.output().await.unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         if !out.status.success() && !stderr.contains("errors ignored on restore") {
             panic!("pg_restore 失败：{stderr}");
@@ -2602,7 +2611,10 @@ mod dual_tests {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nenv > '{}'\nexit 0\n",
+                // 捕获 argv/env 后按第 3 参（--file 临时名）落一个非空产物，
+                // 供 M6-B2 原子写的 rename 步骤消费
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nenv > '{}'\n\
+                 printf 'PGDUMP' > \"$3\"\nexit 0\n",
                 argv_path.display(),
                 env_path.display()
             ),
@@ -2644,6 +2656,36 @@ mod dual_tests {
         assert!(
             pgpassword.contains("hunter2-secret"),
             "PGPASSWORD 应承载原密码"
+        );
+    }
+
+    /// M6-B2（R-M6-2）：pg_dump 失败（PG_DUMP_BIN 指向恒败脚本）→ 正式名
+    /// **不存在**——半成品只可能以 `<正式名>.tmp` 形态残留（下一轮快照
+    /// 覆盖 + 启动清扫），恢复侧只认正式名即天然安全。
+    #[tokio::test]
+    async fn pg_snapshot_failure_leaves_no_official_file() {
+        let Some((s, _g)) = pg_only().await else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，pg 快照失败原子性用例跳过");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("pg-dump-fail.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prev = std::env::var("PG_DUMP_BIN").ok();
+        unsafe { std::env::set_var("PG_DUMP_BIN", &script) };
+        let dst = dir.path().join("snap.dump");
+        let result = s.snapshot_to(&dst).await;
+        match prev {
+            Some(v) => unsafe { std::env::set_var("PG_DUMP_BIN", v) },
+            None => unsafe { std::env::remove_var("PG_DUMP_BIN") },
+        }
+        assert!(result.is_err(), "恒败 pg_dump 应报错");
+        assert!(
+            !dst.exists(),
+            "失败时正式名不得存在（原子性：半成品只在 .tmp）"
         );
     }
 
@@ -2720,6 +2762,30 @@ mod dual_tests {
         assert_eq!(
             redact_dsn(kwq),
             "host=h.example port=5432 dbname=lingtai_test password=***"
+        );
+        // M6-B4（双引号边界）：libpq 双引号包裹值与单引号同权——整体切分
+        // （strip 零残片）、取值去双引号包裹；外层单引号内的双引号是字面量
+        let kwq2 =
+            "host=h.example port=5432 dbname=lingtai_test password=\"a b c\" application_name=x";
+        assert_eq!(dsn_password(kwq2).as_deref(), Some("a b c"));
+        assert_eq!(
+            strip_dsn_password(kwq2),
+            "host=h.example port=5432 dbname=lingtai_test application_name=x",
+            "双引号值不得按空白切碎留 argv 残片"
+        );
+        assert_eq!(
+            redact_dsn(kwq2),
+            "host=h.example port=5432 dbname=lingtai_test password=***"
+        );
+        let nested = "host=h.example password='a \"b\" c' dbname=lingtai_test";
+        assert_eq!(
+            dsn_password(nested).as_deref(),
+            Some("a \"b\" c"),
+            "外层单引号包裹期间双引号是字面量（不切换状态）"
+        );
+        assert_eq!(
+            strip_dsn_password(nested),
+            "host=h.example dbname=lingtai_test"
         );
         // 非 DSN 形（如纯 dbname）：恒等透传
         assert_eq!(dsn_password("lingtai_test"), None);

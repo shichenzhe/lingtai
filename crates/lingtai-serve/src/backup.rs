@@ -152,4 +152,33 @@ mod tests {
         );
         assert!(b.join("lingtai-notes.txt").exists(), "无关文件不动");
     }
+
+    /// M6-B2：原子写的 `.tmp` 中间产物不属正式快照——prune 不计数
+    /// （不挤占 keep 名额）、不删除（残留由启动清扫回收）。
+    #[test]
+    fn prune_ignores_tmp_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = dir.path().join("backups");
+        std::fs::create_dir_all(&b).unwrap();
+        for n in [
+            "lingtai-20260101T000000.db",
+            "lingtai-20260101T000000.db.tmp",
+            "lingtai-20260102T000000.db",
+        ] {
+            std::fs::write(b.join(n), b"x").unwrap();
+        }
+        prune(&b.join("lingtai-20260102T000000.db"), 1);
+        assert!(
+            b.join("lingtai-20260102T000000.db").exists(),
+            "最新正式名保留"
+        );
+        assert!(
+            !b.join("lingtai-20260101T000000.db").exists(),
+            "keep=1：最旧正式名轮转"
+        );
+        assert!(
+            b.join("lingtai-20260101T000000.db.tmp").exists(),
+            ".tmp 不属正式快照：不计数不删除（启动清扫负责）"
+        );
+    }
 }

@@ -957,22 +957,32 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// 用 `VACUUM INTO` 导出独立快照；目标已存在时先删除，父目录缺失时先创建。
+    /// 用 `VACUUM INTO` 导出独立快照（M6-B2 原子写，R-M6-2：临时名 +
+    /// rename 两步）：先落 `<dst>.tmp` 再 rename 到 `dst`——强退/断电至多
+    /// 留下 .tmp 残留（下一轮快照覆盖 + 启动清扫），正式名要么完整要么
+    /// 不存在，恢复侧只认正式名。临时名已存在时先删除（`VACUUM INTO`
+    /// 拒绝覆盖已存在文件）；父目录缺失时先创建；rename 同目录内原子
+    /// 替换既有正式名。
     pub(crate) fn snapshot_to(&self, dst: &Path) -> anyhow::Result<()> {
-        if dst.exists() {
-            std::fs::remove_file(dst)
-                .with_context(|| format!("remove existing snapshot {}", dst.display()))?;
-        }
         if let Some(parent) = dst.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("create snapshot dir {}", parent.display()))?;
             }
         }
-        let dst_s = dst.to_string_lossy().into_owned();
-        let conn = self.inner.conn.lock().unwrap();
-        conn.execute("VACUUM INTO ?1", params![dst_s])
-            .context("VACUUM INTO snapshot")?;
+        let tmp = crate::snapshot_tmp_path(dst);
+        if tmp.exists() {
+            std::fs::remove_file(&tmp)
+                .with_context(|| format!("remove existing snapshot tmp {}", tmp.display()))?;
+        }
+        let tmp_s = tmp.to_string_lossy().into_owned();
+        {
+            let conn = self.inner.conn.lock().unwrap();
+            conn.execute("VACUUM INTO ?1", params![tmp_s])
+                .context("VACUUM INTO snapshot")?;
+        }
+        std::fs::rename(&tmp, dst)
+            .with_context(|| format!("rename snapshot {} -> {}", tmp.display(), dst.display()))?;
         Ok(())
     }
 }
@@ -1786,6 +1796,36 @@ mod tests {
         s.snapshot_to(snap.path()).unwrap();
         let s2 = SqliteStore::open(snap.path()).unwrap();
         assert_eq!(s2.list_memories(None, None, None, 10, 0).unwrap().len(), 2);
+    }
+
+    /// M6-B2（R-M6-2）：成功路径不留 .tmp——两步落盘（临时名 + rename）
+    /// 后正式名完整、临时名消失。
+    #[test]
+    fn snapshot_leaves_no_tmp_leftover() {
+        let s = tmp_store();
+        s.add_memory(&nm("原子快照")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("lingtai-20260101T000000.db");
+        s.snapshot_to(&dst).unwrap();
+        assert!(dst.is_file(), "正式名应完整落盘");
+        assert!(
+            !crate::snapshot_tmp_path(&dst).exists(),
+            "rename 后不得残留 .tmp"
+        );
+    }
+
+    /// M6-B2（R-M6-2）：写临时名阶段失败（临时路径被占为目录 →
+    /// `VACUUM INTO` 拒绝）→ 正式名**不存在**——半成品只可能以 .tmp 形态
+    /// 残留，恢复侧只认正式名即天然安全。
+    #[test]
+    fn snapshot_failure_leaves_no_official_file() {
+        let s = tmp_store();
+        s.add_memory(&nm("失败快照")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("lingtai-20260101T000000.db");
+        std::fs::create_dir_all(crate::snapshot_tmp_path(&dst)).unwrap(); // 占住临时名
+        assert!(s.snapshot_to(&dst).is_err(), "VACUUM INTO 目标被占应报错");
+        assert!(!dst.exists(), "失败时正式名不得存在（原子性）");
     }
 
     #[test]

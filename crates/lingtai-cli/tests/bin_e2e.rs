@@ -4,7 +4,9 @@
 //! - F1a：serve 存活（持 tantivy 索引锁）时 `lingtai export` 仍可用且不触碰索引；
 //! - F2：gateway_bind 端口被占时 `lingtai local` 不退出，stdio MCP 握手照常完成；
 //! - M4-C1：serve 收 SIGTERM 后优雅退出——在途慢请求（半发送头）被排空
-//!   服务完成为 200，进程退出码 0。
+//!   服务完成为 200，进程退出码 0；
+//! - M6-B3：排空期内第二个 SIGINT/SIGTERM → warn 一句 + 立即退出（真进程
+//!   双信号，退出码 0）。
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -302,5 +304,120 @@ async fn serve_sigterm_graceful_shutdown_drains_inflight_request() {
     assert!(
         log.contains("graceful shutdown armed"),
         "启动日志应有优雅退出提示行：{log}"
+    );
+}
+
+/// M6-B3 回归：真进程双信号。半发送请求头持住排空窗口（请求不完成 →
+/// 排空不结束）→ SIGINT（首击：开始排空，进程存活）→ SIGTERM（第二击：
+/// warn 一句 + **立即**退出，远早于 10s 排空超时），退出码 0（与排空
+/// 超时强退同口径）。首击/二击用不同信号种类，覆盖两个已注册流。
+#[tokio::test]
+async fn serve_second_signal_exits_immediately_during_drain() {
+    use tokio::io::AsyncWriteExt;
+
+    // 空闲端口（bind :0 取号后释放，racy 窗口对本测试可接受）
+    let port = {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let data_dir = tempfile::tempdir().unwrap();
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg = cfg_dir.path().join("serve.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[server]\nbind = \"127.0.0.1:{port}\"\n\n[storage]\ndata_dir = \"{}\"\n\n\
+             [backup]\nstrategy = \"snapshot\"\ninterval_secs = 3600\nkeep = 2\n",
+            data_dir.path().display()
+        ),
+    )
+    .unwrap();
+    let stderr_path = cfg_dir.path().join("serve.log");
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_lingtai"))
+        .args(["-l", "info", "serve", "--config"])
+        .arg(&cfg)
+        .stderr(std::fs::File::create(&stderr_path).unwrap())
+        .spawn()
+        .expect("spawn lingtai serve");
+
+    // 就绪探测（/api/index 200）
+    let mut ready = false;
+    for _ in 0..100 {
+        if let Ok(Ok(r)) = tokio::time::timeout(Duration::from_secs(2), async {
+            reqwest::get(format!("http://127.0.0.1:{port}/api/index")).await
+        })
+        .await
+        {
+            if r.status().as_u16() == 200 {
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(ready, "serve 20s 内未就绪；日志：{}", {
+        std::fs::read_to_string(&stderr_path).unwrap_or_default()
+    });
+
+    // 在途慢请求：只发一半请求头（无终止空行）→ 请求不完整、排空不结束
+    let mut slow = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect slow request");
+    slow.write_all(
+        format!(
+            "GET /api/index?scope=personal:default&max_lines=1 HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\nConnection: close\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+
+    // 首击 SIGINT：开始排空——300ms 后进程必须仍在（在途请求未完成）
+    let kill = std::process::Command::new("kill")
+        .arg("-INT")
+        .arg(child.id().expect("child pid").to_string())
+        .status()
+        .expect("kill -INT");
+    assert!(kill.success(), "kill -INT 应成功发出");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "首击后仍在排空（在途请求未完成），进程不得退出；日志：{}",
+        { std::fs::read_to_string(&stderr_path).unwrap_or_default() }
+    );
+
+    // 第二击 SIGTERM：立即退出（若机制缺失，进程要等满 10s 排空超时——
+    // 5s 上限即可判别），退出码 0
+    let kill = std::process::Command::new("kill")
+        .arg("-TERM")
+        .arg(child.id().expect("child pid").to_string())
+        .status()
+        .expect("kill -TERM");
+    assert!(kill.success(), "kill -TERM 应成功发出");
+    let started = std::time::Instant::now();
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("第二信号后 5s 内未退出（仍要等满 10s 排空超时？）")
+        .expect("wait 失败");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "第二信号应立即退出，实际等了 {:?}",
+        started.elapsed()
+    );
+    assert!(
+        status.success(),
+        "第二信号立即退出应为退出码 0（与排空超时强退同口径），实际 {status:?}"
+    );
+
+    // 日志：首击排空行 + 第二击 warn 行
+    let log = std::fs::read_to_string(&stderr_path).unwrap();
+    assert!(
+        log.contains("received SIGINT, draining"),
+        "首击应有排空日志：{log}"
+    );
+    assert!(
+        log.contains("second SIGINT/SIGTERM during drain"),
+        "第二击应有立即退出 warn：{log}"
     );
 }

@@ -24,7 +24,13 @@
 //!      （`mj:` 键，值 = `<否决代数>:<成员 modified_at 水位>`）；成员未再
 //!      编辑 → 整对剔除；任一成员**后来被编辑**（水位推进且代数未变）→
 //!      解锁重判——被否决不是永久抑制（R-M6-3），但否决翻转自身不构成
-//!      编辑、再次否决推进代数照旧抑制（重提议环不得复活）。
+//!      编辑、再次否决推进代数照旧抑制（重提议环不得复活）。`mj:` 的
+//!      解锁分支不预写记忆，刷新延迟到 LLM 裁决落点（M6-B：`Ok(false)`
+//!      连同 `nm:` 刷新、`Ok(true)` 由代数推进自愈、失败不写——瞬时
+//!      失败不得吞掉编辑解锁）。**<1 tick 吸收边界**：否决后、下一次
+//!      merge 检测前落在窗口内的成员编辑会被首次检测按当时水位一次性
+//!      吸收（保守抑制到下一次成员写入——一次性、可由再编辑恢复，
+//!      不漏判也不误判）。
 //!    - **近而未等价滤除**（[`filter_near_missed`]，M6-A1）：上轮 LLM 判
 //!      `equivalent=false` 的对记忆进 dream_state（`nm:` 键，值 = 成员
 //!      modified_at 水位）；任一成员被编辑（水位推进）即过期重判，否则
@@ -170,7 +176,7 @@ pub async fn merge_pass(
     //    人工否决过的同对剔除（fix Important-1 + M6-A2 解锁语义）→
     //    近而未等价对剔除（M6-A1 记忆化）——两道滤除均"不送 LLM、不计数"
     let pairs = neighbor_pairs(&lt, &window).await?;
-    let pairs = filter_rejected(&lt, pairs).await?;
+    let (pairs, rejected_markers) = filter_rejected(&lt, pairs).await?;
     let pairs = filter_near_missed(&lt, pairs).await?;
 
     // 3. 逐对 LLM 裁决
@@ -240,6 +246,18 @@ pub async fn merge_pass(
                         &pair_watermark(earlier, later),
                     )
                     .await?;
+                // mj: 记忆刷新延迟到裁决落点（M6-B，A2 递延）：解锁重判的
+                // 原否决对在此连同 nm: 一起刷新——预写会被该轮 LLM 瞬时
+                // 失败吞掉一次编辑解锁；Ok(true) 由代数推进自愈、失败不写
+                if let Some(&markers) = rejected_markers.get(&rejected_key(&earlier.id, &later.id))
+                {
+                    lt.store
+                        .set_dream_state(
+                            &rejected_key(&earlier.id, &later.id),
+                            &format!("{markers}:{}", pair_watermark(earlier, later)),
+                        )
+                        .await?;
+                }
             }
             Err(e) => {
                 tracing::warn!(error = %e,
@@ -393,10 +411,17 @@ async fn neighbor_pairs(lt: &Lingtai, window: &[Memory]) -> anyhow::Result<Vec<(
 /// 解锁重判——修复"later 编辑不解锁"的字面语义（被否决不是永久抑制）；
 /// 代数推进（解锁重判后又被置位又被否决）→ 刷新记忆照旧抑制——否决
 /// 翻转自身刷新的 modified_at 不构成解锁，重提议环不得复活。
+///
+/// **记忆刷新时机（M6-B，A2 递延 Minor）**：解锁分支**不预写** `mj:`
+/// ——刷新延迟到 LLM 裁决落点（`Ok(false)` 连同 `nm:` 一起刷新；
+/// `Ok(true)` 由代数推进自愈；失败/不可达不写）。预写会把"解锁"提前
+/// 记为"已重判"，该轮 LLM 瞬时失败（5xx/坏 JSON/整轮 Err）即吞掉本次
+/// 编辑解锁——下轮记忆新鲜直接抑制，重判机会要等到下一次成员写入。
+/// 返回值随附"被解锁重判的原否决对 → 否决代数"表，供裁决落点刷新用。
 async fn filter_rejected(
     lt: &Lingtai,
     pairs: Vec<(Memory, Memory)>,
-) -> anyhow::Result<Vec<(Memory, Memory)>> {
+) -> anyhow::Result<(Vec<(Memory, Memory)>, HashMap<String, u64>)> {
     // 后入者 id → 版本链（落款检测 + 代数计数，一次取全）
     let mut chains: HashMap<String, Vec<lingtai_core::backend::VersionRow>> = HashMap::new();
     for (_, later) in &pairs {
@@ -405,6 +430,8 @@ async fn filter_rejected(
         }
     }
     let mut out = Vec::with_capacity(pairs.len());
+    // 解锁重判的原否决对（mj: 键 → 否决代数）——裁决落点刷新 mj: 用
+    let mut unlocked_rejected: HashMap<String, u64> = HashMap::new();
     for (earlier, later) in pairs {
         let Some(chain) = chains.get(&later.id) else {
             out.push((earlier, later));
@@ -417,7 +444,7 @@ async fn filter_rejected(
             continue;
         }
         // 记忆化：<代数, 水位>。新鲜（代数未变且水位未推进）→ 直接抑制
-        // 不写库；否则刷新记忆，代数未变而水位推进 = 成员被编辑 → 解锁
+        // 不写库
         let key = rejected_key(&earlier.id, &later.id);
         let watermark = pair_watermark(&earlier, &later);
         let stored = lt
@@ -433,22 +460,25 @@ async fn filter_rejected(
                 "dream merge: pair already proposed and human-rejected; skip re-proposal");
             continue;
         }
-        lt.store
-            .set_dream_state(&key, &format!("{markers}:{watermark}"))
-            .await?;
         if stored.is_some_and(|(c, _)| c == markers) {
             // 代数未变而水位推过记忆：成员被编辑（编辑刷 modified_at）→
-            // 解锁重判；否决翻转自身已随代数检测排除在外
+            // 解锁重判；**不预写 mj:**（刷新延迟到裁决落点，瞬时失败不得
+            // 吞掉本次编辑解锁——M6-B；否决翻转自身已随代数检测排除在外）
             tracing::debug!(earlier = %earlier.id, later = %later.id,
                 "dream merge: rejected pair unlocked by member edit; re-judge");
+            unlocked_rejected.insert(key, markers);
             out.push((earlier, later));
         } else {
-            // 首次检测或新一次否决（代数推进）：记忆刷新，照旧抑制
+            // 首次检测或新一次否决（代数推进）：版本链/否决均已是 durable
+            // 库态、无待落点裁决——立即刷新记忆，照旧抑制
+            lt.store
+                .set_dream_state(&key, &format!("{markers}:{watermark}"))
+                .await?;
             tracing::warn!(earlier = %earlier.id, later = %later.id,
                 "dream merge: pair already proposed and human-rejected; skip re-proposal");
         }
     }
-    Ok(out)
+    Ok((out, unlocked_rejected))
 }
 
 /// 近而未等价对的记忆化滤除（M6-A1）：上轮 LLM 判 `equivalent=false` 的对

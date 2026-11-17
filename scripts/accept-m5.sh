@@ -436,6 +436,7 @@ if [ "$SNAP1" != "$SNAP2" ]; then
   diff <(printf '%s\n' "$SNAP1") <(printf '%s\n' "$SNAP2") || true
   exit 1
 fi
-echo "  $(printf '%s\n' "$SNAP1" | wc -l | tr -d ' ') 条记忆经数轮重扫逐位不变（零新建）✓"
+# 计数非空行（SNAP1 空串时显示 0 而非误报 1——纯展示边界，M6-B6 修正）
+echo "  $(printf '%s' "$SNAP1" | grep -c . || true) 条记忆经数轮重扫逐位不变（零新建）✓"
 
 echo "ALL PASS"

@@ -184,7 +184,9 @@ pub trait StoreBackend: Send + Sync {
     ) -> anyhow::Result<Vec<(String, String, String, String)>>;
 
     /// 导出独立快照到 `dst`（SQLite 为 `VACUUM INTO` 产物；PG 侧为
-    /// pg_dump 产物，T2）；目标已存在时先删除，父目录缺失时先创建。
+    /// pg_dump 产物，T2）。M6-B2 起两步原子写：先落 `<dst>.tmp` 再
+    /// rename 到 `dst`（强退至多留 .tmp 残留，正式名要么完整要么不
+    /// 存在——恢复侧只认正式名）；父目录缺失时先创建。
     async fn snapshot_to(&self, dst: &Path) -> anyhow::Result<()>;
 
     /// 快照产物文件后缀（含点；M3-4 / T2 Minor-2）：门面

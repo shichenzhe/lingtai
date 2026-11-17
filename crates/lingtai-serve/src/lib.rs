@@ -377,7 +377,9 @@ fn pg_dump_available() -> bool {
 /// dream 调度器（未配置 llm.chat 时 dream 单次 warn 后跳过）。
 /// 优雅退出（M4-C1）：SIGINT/SIGTERM → 停止接入新请求、在途请求排空
 /// （`SHUTDOWN_DRAIN_SECS` 超时后放弃等待强退——runtime 收尾切断连接）；
-/// 排空完成或超时后 `run` 返回，进程以退出码 0 结束。
+/// 排空完成或超时后 `run` 返回，进程以退出码 0 结束。排空期内第二个
+/// SIGINT/SIGTERM → warn + 立即退出（M6-B3，见 [`shutdown_sequence`]
+/// ——冻结验收脚本只发一次信号，不受影响）。
 pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     if cfg.backup.strategy != "snapshot" {
         tracing::warn!(
@@ -443,23 +445,22 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     // 启动提示（M4-C1）：优雅退出语义一行（-l info 起可见）
     tracing::info!(
         drain_secs = SHUTDOWN_DRAIN_SECS,
-        "graceful shutdown armed: SIGINT/SIGTERM 停止接入新请求，在途请求排空（超时强退）"
+        "graceful shutdown armed: SIGINT/SIGTERM 停止接入新请求，在途请求排空（超时强退）；\
+         排空期内第二信号立即退出"
     );
     tokio::spawn(backup::backup_loop(
         lt_for_backup,
         cfg.backup.interval_secs,
         cfg.backup.keep,
     ));
-    // 优雅退出接线（M4-C1）：信号经 watch 广播给两方——axum 的
+    // 优雅退出接线（M4-C1 + M6-B3）：信号经 watch 广播给两方——axum 的
     // graceful shutdown 触发器（停 accept、排空在途）与 run() 自己的
     // 排空窗口计时。**超时只罩信号后的排空段**，不罩正常服务期（首版
     // 误把 timeout 套在整个 serve future 上：无信号也会在 10s 处被当
     // 排空超时强退——验收脚本段 C 的 serve 活不到断言就死，已修）。
+    // 排空期内第二个信号 → warn 一句 + 立即退出（M6-B3）。
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    tokio::spawn(async move {
-        shutdown_signal().await;
-        let _ = shutdown_tx.send(true);
-    });
+    tokio::spawn(shutdown_sequence(shutdown_tx));
     let shutdown_seen = shutdown_rx.clone();
     // axum 的 WithGracefulShutdown 是 IntoFuture：先转 Future 再 pin，
     // 才能在 select 与排空超时两处以 &mut 复用同一 future
@@ -505,9 +506,13 @@ async fn flag_when(mut rx: tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-/// SIGINT/SIGTERM 任一到达即 resolve（到达后停止 accept，在途请求继续
-/// 服务至完成）；记一条到达日志。
-async fn shutdown_signal() {
+/// 信号两段接线（M4-C1 + M6-B3）：首个 SIGINT/SIGTERM → watch 置位
+/// （axum 停 accept + run() 开始排空计时，在途请求继续服务至完成）；
+/// **排空期内第二个** SIGINT/SIGTERM → warn 一句 + 立即退出——第二击
+/// = 操作者不愿再等排空。退出码 0（与排空超时强退同口径，"停止"语义
+/// 统一，systemd/脚本的成功判定不受影响）。同一对已注册信号流贯穿
+/// 两段等待，无重装丢号窗口。
+async fn shutdown_sequence(shutdown_tx: tokio::sync::watch::Sender<bool>) {
     use tokio::signal::unix::{SignalKind, signal};
     let mut sigint = signal(SignalKind::interrupt()).expect("install SIGINT handler");
     let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
@@ -515,6 +520,15 @@ async fn shutdown_signal() {
         _ = sigint.recv() => tracing::info!("received SIGINT, draining in-flight requests"),
         _ = sigterm.recv() => tracing::info!("received SIGTERM, draining in-flight requests"),
     }
+    let _ = shutdown_tx.send(true);
+    tokio::select! {
+        _ = sigint.recv() => {}
+        _ = sigterm.recv() => {}
+    }
+    tracing::warn!(
+        "second SIGINT/SIGTERM during drain; exiting immediately (in-flight connections cut)"
+    );
+    std::process::exit(0);
 }
 
 #[cfg(test)]
