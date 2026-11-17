@@ -373,14 +373,42 @@ bash scripts/accept-m7.sh
 
 脚本 3 段全绿 = **代码就绪**；真 Claude Code PreCompact 实机清单项在完成前保持 **OPEN**。
 
+## M8 验收口径（Token 鉴权 + 衰减扫描水位）
+
+三项能力概述（细节见上文各节）：**Token 鉴权**（"安全：Token 鉴权"节）——`[server] auth_token` 缺省关闭（现状逐字节一致）；开启后全端点无豁免（REST `/api/*`、MCP `/mcp`、Web UI），三通道并列（Bearer / X-Lingtai-Token / cookie），UI 走 `?token=` 换 HttpOnly cookie 的零 JS 登录流。**客户端注入链**（"客户端注入"bullet）——`LINGTAI_TOKEN` env > `[client] auth_token` > 不发送，CLI 全命令统一收口双头注入，doctor 附鉴权探测行。**衰减扫描水位**（"dream 离线固化"节第 5 条）——`stale_memories` 每轮钳 500 + `dream_state.decay_cursor` ULID 游标推进（窗口扫尽回卷开新纪元），大窗口分批消化不滞留重扫。
+
+自动验收四段（全绿输出 `ALL PASS`、退出码 0；任一失败立即退出且信息带段落名；serve 随机端口（空闲预检 + 冲突换端口重试）+ mktemp 数据目录，不触碰 `./data`；sqlite 单后端即可——双后端等价已由 accept-m3 锁定，不设 PG 段；CLI 一律 `--config` 沙箱配置 + `LINGTAI_URL=` 置空，隔离宿主机 env 与 `~/.lingtai/config.toml`）：
+
+```bash
+bash scripts/accept-m8.sh
+```
+
+| 脚本段 | 覆盖 | 关键断言 |
+|---|---|---|
+| 1) 兼容 | auth_token 缺省 = 现状零漂移 | m1 式核心链（CLI save/search/get + `/api/index` + UI 两页 200）+ 关态 `/login` 404（新增路由本身不得出现）+ 启动日志无 `auth enabled` 行 + doctor 报"鉴权: 关闭" |
+| 2) 拒绝面 | 鉴权开无凭证 fail-closed | `/api` GET 401（含 `WWW-Authenticate: Bearer`）+ `/api` POST 401 + `POST /mcp` 401 + UI GET 302→`/login`（引导响应不下发 cookie）+ UI POST 401（POST 永不 302 换 cookie）；启动日志 `auth enabled (token auth)` 行在位 |
+| 3) 通过面 | 交换流 + 三通道 + CLI 注入链 | `?token=` 交换：302 回原路径（token 剥离、其余参数保留、无尾随 `?`）+ Set-Cookie 精确属性串（`lingtai_auth=<t>; HttpOnly; SameSite=Lax; Path=/`）；cookie 通道 UI 200 + Bearer/X-Lingtai-Token 双头 REST 200；UI 表单裁决 303（cookie 通道 POST）；CLI `LINGTAI_TOKEN` save/search/gen/doctor 全过（gen 产物含 title 与来源 id）；空 env（=不发送）save 被 401 拒；doctor 两态（带 token"已携带" / 无 token"开启但未配置"） |
+| 4) 衰减水位 | 600 条两轮分批消化 | REST 造 600 条 → `sqlite3` 白盒批量批准 + created_at 回拨 91d（>soft 90 只软降、<hard 180 永不硬提议）→ `dream.decay` 事件首条 `soft_decayed:500`、次条 `soft_decayed:100`（每轮钳 500 + 游标推进后恰剩 100 = 水位分批推进的直接证据；无钳制则会落一条 600）→ 600 条全部 active 且 confidence ≤0.45 |
+
+人工验收清单（真浏览器实机项；curl 侧已由脚本段 2/3 覆盖）：
+
+- [ ] **真浏览器登录会话**（待部署环境验证）：浏览器访问任意页 → 302 `/login` 提示页 → 地址栏补 `?token=<t>` → 回跳原页且本会话内不再被引导（HttpOnly cookie 生效，页面 JS 读不到 cookie 值）；关闭浏览器重开后会话 cookie 失效、重新走 `/login`。
+- [ ] **错 token/半截 token 浏览器表现**（待部署环境验证）：错值 `?token=` 停在 `/login`（不下发 cookie、不回跳原页），无凭证深链 POST（如详情页表单）得 401 错误页而非 302 重放。
+
+脚本 4 段全绿 = **代码就绪**；真浏览器清单项在完成前保持 **OPEN**。
+
 ## 验收残留清理（人工执行）
 
-验收脚本（accept-m1/m2/m3/m5/m7）一律 `mktemp -d` + trap 自清，正常路径零残留；但人工验收/评审冒烟常以 `mktemp -d /tmp/lingtai-<特征>.XXXX` 落盘，中断即残留。`scripts/cleanup-tmp.sh` 列出 TMPDIR 与 `/tmp` 中的 `lingtai-*` 残留目录（默认 **dry-run 只列出不删除**），确认后加 `--yes` 才真删：
+验收脚本（accept-m1/m2/m3/m5/m7/m8）一律 `mktemp -d` + trap 自清，正常路径零残留；但人工验收/评审冒烟常以 `mktemp -d /tmp/lingtai-<特征>.XXXX` 落盘，中断即残留。`scripts/cleanup-tmp.sh` 列出 TMPDIR 与 `/tmp` 中的 `lingtai-*` 残留目录（符号链接不追；默认 **dry-run 只列出、且仅列 mtime ≥24h 前的**——进行中的冒烟目录有龄保护不动）：
 
 ```console
-$ scripts/cleanup-tmp.sh          # dry-run：列出大小 + 路径
-$ scripts/cleanup-tmp.sh --yes    # 确认后删除
+$ scripts/cleanup-tmp.sh                        # dry-run：列出（仅 24h 前的）
+$ scripts/cleanup-tmp.sh --any-age              # dry-run：不限龄列出
+$ scripts/cleanup-tmp.sh --yes --count N        # 全量删：删前回显清单，实扫数 ≠ N 整批拒删
+$ scripts/cleanup-tmp.sh --yes <path>...        # 只删所列路径（须为扫描根内 lingtai-* 真目录）
 ```
+
+M8-T4 硬化语义（T3 评审 P2-1/P2-2/P3 清偿）：**不存在盲删通道**——`--yes` 必须二选一：全量配 `--count N` 计数锁（防 dry-run 与删除之间清单漂移；不符即零删除退出），或显式列路径（任一路径不是扫描根内的 `lingtai-*` 真目录、或龄不足 24h 且未加 `--any-age`，即整批拒删，fail-closed）。退出码：0 成功 / 1 拒删 / 2 用法错误。
 
 **人工执行**，不在任何自动流程（验收脚本/CI）中调用——删除是不可逆操作，由人过目列表后再决定。
 
@@ -435,7 +463,7 @@ max_pool = 8
 - 快照产物按后端命名：sqlite `backups/lingtai-*.db`（`VACUUM INTO`）、postgres `backups/lingtai-*.dump`（`pg_dump -Fc`）；备份轮转对两种后缀统一计数（sqlite→pg 迁移期同目录共存也不漏删）。两后端同走"临时名 + rename"原子写（M6-B2）：强退至多留 `.tmp` 残留（启动清扫，恢复只认正式名）。
 - `[llm.embedding] dims`（可选，缺省 1024 = bge-m3 口径）传给两后端建/校验向量表（R-M3-6）：维度在开库时固定，查询向量与库内不符明确报错；**须与嵌入模型实际输出一致**，否则嵌入写入被拒。切维度需重建向量缓存（M4-A1 自愈：sqlite 删 `mem_vec` / PG `DROP TABLE memory_vectors` 后重启即按新 dims 补建空表，`lingtai embed` 回填）。
 
-## 安全：Token 鉴权（M8，初稿）
+## 安全：Token 鉴权（M8）
 
 LingTai 面向内网部署：**默认零鉴权**（内网信任期零迁移成本，M1 起现状行为不变）；跨网段暴露或不可信网络可达前，先开 Token 鉴权：
 
@@ -445,13 +473,22 @@ bind = "0.0.0.0:8420"
 auth_token = "<长随机串>"   # 缺省不写 = 鉴权关闭；空串启动明确报错（配置错误不得静默）
 ```
 
-- **覆盖面**：开启后除 `/login` 提示页（公开、零数据）外**无任何端点豁免**——REST `/api/*`、MCP `/mcp`、Web UI 全部要求 token。启动日志出现 `auth enabled (token auth)` 一行（info 级）；关闭态不打该行、行为与既往逐字节一致。
+- **覆盖面**：开启后除 `/login` 提示页（公开、零数据）外**无任何端点豁免**——REST `/api/*`、MCP `/mcp`、Web UI 全部要求 token。启动日志出现 `auth enabled (token auth)` 一行（info 级）；关闭态不打该行、行为与既往逐字节一致（`/login` 路由本身也不存在）。
 - **凭证通道**（三通道并列，任一命中即过；服务端恒时比较，时序不泄露命中通道）：
   - `Authorization: Bearer <token>`——REST / MCP 客户端（推荐）；
   - `X-Lingtai-Token: <token>`——REST / MCP 客户端（不便设 Authorization 头时的等价通道）；
   - cookie `lingtai_auth`——UI 专属（HttpOnly + SameSite=Lax；MCP 协议面不走 cookie）。
+  - `?token=` 查询参数**仅是浏览器 UI 的换 cookie 流**（见下），不是 API 凭证通道——程序化客户端请一律走 header（误用 query token 的 API 请求得到 302+Set-Cookie 而非数据，fail-closed）。
 - **UI 登录流**（零 JS）：浏览器首次访问任意页被 302 到 `/login`（静态提示页，说明用法与 token 来源=serve 配置）；在任意页地址后带 `?token=<token>` 访问 → 验证通过即 Set-Cookie 并 302 回原页面（token 参数剥离、其余查询参数保留），本会话免带。POST 永不换 cookie（表单/JSON body 不会被 302 重放）——无凭证 POST 一律 401。
 - **token 生成**：`openssl rand -hex 32`（或等长随机 hex/base64url）。字符集限 ASCII 字母数字与 `-._~+/=`（M8-T3）：分号会截断 cookie 值致登录静默失败、空格/控制字符/非 ASCII 无法构造 Set-Cookie 头——含非法字符时**启动即明确报错**（配置错误不得静默，文案指引自助修复）。
-- **轮换**：token 只存于 serve 配置，改配置重启即生效；cookie 持有者随旧 token 失效被重新引导到 `/login`。
-- **传输注意**：token 明文 HTTP 仅限可信内网；跨网段请置于 TLS 反代（nginx/caddy 等）之后（`?token=` 与 Bearer 头均不构成链路加密）。`?token=` 会短暂出现在服务端访问日志/浏览器历史中——这是零 JS 换 cookie 的取舍，一次换取后即转入 HttpOnly cookie。
-- **客户端注入**（M8）：凭证优先级 `LINGTAI_TOKEN` 环境变量 > `~/.lingtai/config.toml` 的 `[client] auth_token` > 不发送（未配置对鉴权关闭的服务端零影响）。CLI 全命令（save/search/get/index/gen/embed/watch/doctor）经统一收口注入 `Authorization: Bearer` + `X-Lingtai-Token` 双头；`lingtai local` 网关的 stdio 侧同链注入，http 反代为无凭证转发请求补 `X-Lingtai-Token`（下游自带凭证头则原样透传）；hooks 三脚本走 CLI 自动注入（session-end 直连 curl 显式带 `X-Lingtai-Token`）。`lingtai export` 本地直连数据目录、不经 REST，与 token 无关。
+- **token 存储**（凭证落点最小化）：
+  - 客户端优先 `LINGTAI_TOKEN` 环境变量（不落盘；`lingtai config show` 对配置文件值展示为尾 4 位脱敏）；
+  - 写入配置文件时（serve 的 `--config` / 客户端 `~/.lingtai/config.toml`）收紧为 `0600`（`chmod 600 <config>`——token 即凭证，文件权限按秘密对待）；
+  - 避免用 `lingtai config set auth_token <值>` 直接敲在命令行——完整 token 会进 shell 历史（`~/.zsh_history` 等）与进程列表；请用编辑器直改文件，或从受控密钥文件读入环境变量（`LINGTAI_TOKEN=$(cat /path/secret)`）。
+- **轮换**：token 只存于 serve 配置，改配置重启即生效；cookie 持有者随旧 token 失效被重新引导到 `/login`。轮换时机参考：初次向团队成员分发后（消除分发通道残留）、任何疑似泄漏后、以及下方 `?token=` 浏览器历史暴露的缓解。
+- **传输注意**：
+  - token 明文 HTTP 仅限可信内网；跨网段请置于 TLS 反代（nginx/caddy 等）之后（`?token=` 与 Bearer 头均不构成链路加密）。TLS 反代场景建议由反代对下行 cookie 补 `Secure` 属性（覆写/追加）——本服务 cookie 缺省不带 `Secure` 是内网 http 兼容取舍（带上后内网 http 部署的浏览器会拒发 cookie）。
+  - **本仓 `lingtai-serve` 自身无访问日志中间件**（不落任何请求 URL/查询串到磁盘），`?token=` 的服务端暴露面在**前置反代的访问日志**——部署反代时请对其访问日志脱敏 query string（如 nginx `map $request_uri` 重写 log 格式 / caddy 关闭或裁剪 access log），或限制日志读取面。
+  - `?token=` 会留在**浏览器历史**中——这是零 JS 换 cookie 的取舍，一次换取后即转入 HttpOnly cookie（JS 不可读）。缓解：初次分发后轮换 token，或使用方清除该历史条目；「token 生成」与「轮换」成本都极低（改配置重启）。
+- **内网 → 跨网段演进路径**：①内网信任期零鉴权（现状，零迁移成本）→ ②内网开 token（本机制，token 走明文 HTTP 但网络面可信）→ ③跨网段/不可信网络可达时，前置 TLS 反代（链路加密）+ token（身份鉴别）+ 反代访问日志脱敏（防 `?token=` 落盘）三层叠加。①→②只改 serve 配置一行；②→③只加反代、不动 LingTai 配置——鉴权语义与客户端注入链两步均零改动。
+- **客户端注入**（M8）：凭证优先级 `LINGTAI_TOKEN` 环境变量 > `~/.lingtai/config.toml` 的 `[client] auth_token` > 不发送（未配置对鉴权关闭的服务端零影响）。CLI 全命令（save/search/get/index/gen/embed/watch/doctor）经统一收口注入 `Authorization: Bearer` + `X-Lingtai-Token` 双头；`lingtai local` 网关的 stdio 侧同链注入，http 反代为无凭证转发请求补 `X-Lingtai-Token`（下游自带凭证头则原样透传）；hooks 三脚本走 CLI 自动注入（session-end 直连 curl 显式带 `X-Lingtai-Token`）。`lingtai export` 本地直连数据目录、不经 REST，与 token 无关。`lingtai doctor` 附鉴权探测行：401+无 token 提示配置链 / 401+有 token 提示凭证被拒 / 2xx 报实际开关态。
