@@ -419,6 +419,18 @@ impl SqliteStore {
         .map_err(Into::into)
     }
 
+    /// 按 id 原样读取（不触 last_accessed_at——M9-T3 授权探查专用无副作用读）。
+    pub(crate) fn get_memory_quiet(&self, id: &str) -> anyhow::Result<Option<Memory>> {
+        let conn = self.inner.conn.lock().unwrap();
+        conn.query_row(
+            &format!("SELECT {MEMORY_COLS} FROM memories WHERE id = ?1"),
+            params![id],
+            row_to_memory,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     /// 批量回写 last_accessed_at = now（M5-T1 检索命中路径的异步回写）。
     /// 空切片空转（不构造 `IN ()`）；未命中 id 静默（幂等，不构成错误）。
     pub(crate) fn touch_accessed(&self, ids: &[String]) -> anyhow::Result<()> {
@@ -1170,6 +1182,12 @@ impl StoreBackend for SqliteStore {
         let store = self.clone();
         let id = id.to_string();
         on_blocking_pool(move || store.get_memory(&id)).await
+    }
+
+    async fn get_memory_quiet(&self, id: &str) -> anyhow::Result<Option<Memory>> {
+        let store = self.clone();
+        let id = id.to_string();
+        on_blocking_pool(move || store.get_memory_quiet(&id)).await
     }
 
     async fn touch_accessed(&self, ids: &[String]) -> anyhow::Result<()> {
@@ -2529,6 +2547,49 @@ mod tests {
                 .downcast_ref::<CoreError>(),
             Some(CoreError::NotFound(_))
         ));
+    }
+
+    /// `get_memory_quiet` 不触 `last_accessed_at`（M9-T3：授权探查专用
+    /// 无副作用读——REST set_status/rollback/versions 的 scope 预取不得
+    /// 污染 recency 信号；对照 `get_memory` 命中即刷新）。
+    #[test]
+    fn get_memory_quiet_does_not_touch_last_accessed() {
+        let s = tmp_store();
+        let m = s.add_memory(&nm("quiet read probe")).unwrap();
+        // 白盒回拨一个早时间（NULL 与早值两态都验证：新行 last_accessed_at
+        // 置 NULL，quiet 读后应保持 NULL）
+        assert!(
+            m.last_accessed_at.is_none(),
+            "新行 last_accessed_at 应为 NULL"
+        );
+        let q = s.get_memory_quiet(&m.id).unwrap().unwrap();
+        assert!(
+            q.last_accessed_at.is_none(),
+            "quiet 读不得置 last_accessed_at"
+        );
+        // 置早值后 quiet 读原样带回
+        {
+            let c = s.inner.conn.lock().unwrap();
+            c.execute(
+                "UPDATE memories SET last_accessed_at = '2020-01-01T00:00:00.000000000Z'",
+                [],
+            )
+            .unwrap();
+        }
+        let q = s.get_memory_quiet(&m.id).unwrap().unwrap();
+        assert_eq!(
+            q.last_accessed_at.as_deref(),
+            Some("2020-01-01T00:00:00.000000000Z"),
+            "quiet 读原样带回早值"
+        );
+        // 对照：get_memory 命中即刷新（既有语义）
+        let touched = s.get_memory(&m.id).unwrap().unwrap();
+        assert!(
+            touched.last_accessed_at.as_deref().unwrap_or("") > "2020-01-01",
+            "get_memory 刷新 last_accessed_at"
+        );
+        // 未知 id：quiet 同 get 语义 None
+        assert!(s.get_memory_quiet("nope").unwrap().is_none());
     }
 
     #[test]

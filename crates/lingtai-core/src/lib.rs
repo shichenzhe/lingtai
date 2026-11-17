@@ -2219,6 +2219,9 @@ mod hybrid_tests {
         async fn get_memory(&self, id: &str) -> anyhow::Result<Option<Memory>> {
             crate::backend::StoreBackend::get_memory(self.inner.as_ref(), id).await
         }
+        async fn get_memory_quiet(&self, id: &str) -> anyhow::Result<Option<Memory>> {
+            crate::backend::StoreBackend::get_memory_quiet(self.inner.as_ref(), id).await
+        }
         async fn update_memory(
             &self,
             id: &str,

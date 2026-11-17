@@ -6,6 +6,11 @@
 //! 事件尾部；数据组装复用 [`crate::api::stats_view`]）；
 //! M9-T2 起治理页 `/acl`（超管可视：scope ACL 列表 + 增删改表单，
 //! 303 PRG、零 JS；顶部导航对超管附 `/acl` 链接，见 [`nav_acl_link`]）。
+//! M9-T3 起执行面：读页走已认证全局门（跨库搜索/队列/统计，同 REST
+//! 口径——README 治理节）；详情页读 = reader、编辑表单 = writer、状态
+//! 翻转/回滚 = admin，全部按条目 scope 精确判（403 HTML 页
+//! [`ui_forbidden`]）；actor 审计有身份模式记 `human:<user>`（表单
+//! actor 字段仅无鉴权模式生效，R-M9-5）。
 //!
 //! 零外部 JS/CDN，样式内嵌 `<style>`。XSS 规则（控制器补充）：
 //! 所有动态文本先经 [`html_escape`]；snippet（tantivy `to_html()` 产物，
@@ -19,13 +24,13 @@ use axum::extract::{Extension, Form, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use lingtai_core::backend::VersionRow;
+use lingtai_core::backend::{Role, VersionRow};
 use lingtai_core::index::{MemFilter, SearchHit};
 use lingtai_core::model::{Memory, MemoryStatus, NewMemory};
 use serde::Deserialize;
 
 use crate::AppState;
-use crate::auth::AuthContext;
+use crate::auth::{AuthContext, Denial, ScopeGuard};
 
 /// UI 表单缺省 actor（hidden `actor` 字段缺省值，与 REST 的
 /// `x-lingtai-actor` 缺省 "human:anonymous" 区分场景）。
@@ -55,6 +60,36 @@ pub fn router() -> Router<Arc<AppState>> {
 /// （非超管不见入口，直达 `/acl` 由页内权限门 403）。
 pub(crate) fn nav_acl_link(auth: Option<&AuthContext>) -> bool {
     auth.map(|c| c.is_super).unwrap_or(true)
+}
+
+/// 构造 UI 请求授权门（同 [`crate::api::guard_of`]，M9-T3）。
+async fn guard_of(
+    st: &Arc<AppState>,
+    auth: Option<Extension<AuthContext>>,
+) -> Result<ScopeGuard, Response> {
+    ScopeGuard::for_identity(&st.lt, auth.map(|e| e.0))
+        .await
+        .map_err(crate::api::error_response)
+}
+
+/// UI 面 403 页（与 REST 的 JSON 403 同判不同皮）：越权事实回显
+/// scope 与所需角色，所有动态文本经 [`html_escape`]。
+fn ui_forbidden(d: &Denial) -> Response {
+    let needed = d.needed.as_str();
+    (
+        StatusCode::FORBIDDEN,
+        Html(page(
+            "无权限 · 灵台",
+            &format!(
+                "<h1>403 · 需要 {needed} 权限</h1>\n\
+                 <p>scope <code>{}</code> 的该操作需要 <code>{needed}</code> 及以上角色\
+                 （当前身份不足；角色由 scope ACL 或默认策略决定）。</p>\n\
+                 <p><a href=\"/\">← 返回搜索</a></p>",
+                html_escape(&d.scope)
+            ),
+        )),
+    )
+        .into_response()
 }
 
 /// HTML 转义：`& < > " '` 五个字符，其余原样。
@@ -386,20 +421,29 @@ fn render_stats(v: &crate::api::StatsView) -> String {
 
 async fn detail(
     State(st): State<Arc<AppState>>,
-    Path(id): Path<String>,
     auth: Option<Extension<AuthContext>>,
+    Path(id): Path<String>,
 ) -> Response {
-    detail_response(&st, &id, None, nav_acl_link(auth.as_deref())).await
+    let acl_link = nav_acl_link(auth.as_deref());
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let guard = Some(guard);
+    detail_response(&st, &id, None, acl_link, guard.as_ref()).await
 }
 
 /// 详情页渲染（GET 与 POST 错误路径共用）。`error` 非空时页首给错误横幅、
 /// 状态码 400；记忆不存在 → 既有 404 页。`acl_link` 为顶部导航标志
-/// （[`nav_acl_link`]）。
+/// （[`nav_acl_link`]）。`guard`（M9-T3）：条目在场时按其 scope 判
+/// reader——越权给 [`ui_forbidden`]；POST 路径各自先判写权限，此处为
+/// 共享渲染的兜底复检（快照已取，零额外 IO）；`None` 跳过（无鉴权态）。
 async fn detail_response(
     st: &Arc<AppState>,
     id: &str,
     error: Option<&str>,
     acl_link: bool,
+    guard: Option<&ScopeGuard>,
 ) -> Response {
     let lt = Arc::clone(&st.lt);
     let id = id.to_string();
@@ -415,6 +459,11 @@ async fn detail_response(
         Ok(None) => return not_found_response(acl_link),
         Err(e) => return crate::api::error_response(e),
     };
+    if let Some(g) = guard {
+        if let Some(d) = g.denied(&m.scope, Role::Reader) {
+            return ui_forbidden(&d);
+        }
+    }
 
     let title = m.title.clone().unwrap_or_else(|| excerpt(&m.body));
     let banner = match error {
@@ -562,11 +611,14 @@ fn versions_table(id: &str, versions: &[(i64, String, Option<String>, String)]) 
 
 // ---- 三个 POST 处理器：表单 → 门面 → 303 回详情（PRG） ----
 
-/// POST 统一结果：成功（303）/ 记忆不存在（404 详情页）/ 业务拒绝（400 + 横幅）。
+/// POST 统一结果：成功（303）/ 记忆不存在（404 详情页）/ 业务拒绝（400 +
+/// 横幅）/ 越权（403 HTML 页，M9-T3）。
 enum PostOutcome {
     Done,
     Missing,
     Bad(String),
+    /// scope ACL 越权（M9-T3）：越权事实回显 403 页。
+    Denied(Denial),
 }
 
 /// UI 写路径的错误文案：store 层 archived 守卫（T-C4）的拒绝给既有中文
@@ -582,7 +634,9 @@ fn illegal_transition_msg_or(e: &anyhow::Error) -> String {
     }
 }
 
-/// UI 表单 actor：空串视为缺省 `human:ui`。
+/// UI 表单 actor：空串视为缺省 `human:ui`。M9-T3（R-M9-5）：仅**无鉴权
+/// 模式**消费（显示名）；有身份模式 actor 以 token 解析为准
+///（[`ScopeGuard::actor`] → `human:<user>`），表单字段被忽略——防伪造。
 fn ui_actor(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -597,11 +651,13 @@ async fn post_response(
     id: &str,
     res: anyhow::Result<PostOutcome>,
     acl_link: bool,
+    guard: Option<&ScopeGuard>,
 ) -> Response {
     match res {
         Ok(PostOutcome::Done) => Redirect::to(&format!("/memories/{id}")).into_response(),
         Ok(PostOutcome::Missing) => not_found_response(acl_link),
-        Ok(PostOutcome::Bad(msg)) => detail_response(st, id, Some(&msg), acl_link).await,
+        Ok(PostOutcome::Bad(msg)) => detail_response(st, id, Some(&msg), acl_link, guard).await,
+        Ok(PostOutcome::Denied(d)) => ui_forbidden(&d),
         Err(e) => crate::api::error_response(e),
     }
 }
@@ -622,19 +678,28 @@ struct EditForm {
 
 /// POST /ui/memories/{id}/edit：编辑 title/body/tags/confidence，
 /// 其余字段（type/scope/status/sources）保留旧值；版本链 +1。
+/// M9-T3：写 = writer，按条目 scope 精确判（403 HTML 页）。
 async fn ui_edit(
     State(st): State<Arc<AppState>>,
     Path(id): Path<String>,
     auth: Option<Extension<AuthContext>>,
     Form(f): Form<EditForm>,
 ) -> Response {
-    let actor = ui_actor(&f.actor);
+    let acl_link = nav_acl_link(auth.as_deref());
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let actor = guard.actor().unwrap_or_else(|| ui_actor(&f.actor));
     let lt = Arc::clone(&st.lt);
     let job_id = id.clone();
     let res: anyhow::Result<PostOutcome> = async {
         let Some(old) = lt.get(&job_id).await? else {
             return Ok(PostOutcome::Missing);
         };
+        if let Some(d) = guard.denied(&old.scope, Role::Writer) {
+            return Ok(PostOutcome::Denied(d));
+        }
         // confidence 留空 = 保留旧值（表单常态预填；crafted POST 可省）
         let confidence = if f.confidence.trim().is_empty() {
             old.confidence
@@ -688,7 +753,7 @@ async fn ui_edit(
                 "re-embed after UI edit failed; vector stale until next backfill");
         }
     }
-    post_response(&st, &id, res, nav_acl_link(auth.as_deref())).await
+    post_response(&st, &id, res, acl_link, Some(&guard)).await
 }
 
 #[derive(Deserialize)]
@@ -702,20 +767,29 @@ struct StatusForm {
 /// POST /ui/memories/{id}/status（hidden `status`）：状态翻转。
 /// UI 不给 archived 翻转入口；archived 守卫由 store 层单事务条件更新原子
 /// 判定（T-C4，与 REST 端点同源：get→act 竞态不复活归档行），拒绝映射为
-/// 既有中文提示（复活走 rollback）。
+/// 既有中文提示（复活走 rollback）。M9-T3：裁决 = admin，按条目 scope
+/// 精确判（/review 裁决按钮的落点）。
 async fn ui_set_status(
     State(st): State<Arc<AppState>>,
     Path(id): Path<String>,
     auth: Option<Extension<AuthContext>>,
     Form(f): Form<StatusForm>,
 ) -> Response {
-    let actor = ui_actor(&f.actor);
+    let acl_link = nav_acl_link(auth.as_deref());
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let actor = guard.actor().unwrap_or_else(|| ui_actor(&f.actor));
     let lt = Arc::clone(&st.lt);
     let job_id = id.clone();
     let res: anyhow::Result<PostOutcome> = async {
         let Some(old) = lt.get(&job_id).await? else {
             return Ok(PostOutcome::Missing);
         };
+        if let Some(d) = guard.denied(&old.scope, Role::Admin) {
+            return Ok(PostOutcome::Denied(d));
+        }
         let target = match MemoryStatus::from_str(&f.status) {
             Ok(t) => t,
             Err(e) => return Ok(PostOutcome::Bad(e.to_string())),
@@ -734,7 +808,7 @@ async fn ui_set_status(
         }
     }
     .await;
-    post_response(&st, &id, res, nav_acl_link(auth.as_deref())).await
+    post_response(&st, &id, res, acl_link, Some(&guard)).await
 }
 
 #[derive(Deserialize)]
@@ -746,19 +820,28 @@ struct RollbackForm {
 }
 
 /// POST /ui/memories/{id}/rollback（hidden `version_no`）：快照整体覆盖，
-/// 当前行先再快照（版本链 +1）；archived 复活的正门。
+/// 当前行先再快照（版本链 +1）；archived 复活的正门。M9-T3：裁决级 =
+/// admin，按条目 scope 精确判。
 async fn ui_rollback(
     State(st): State<Arc<AppState>>,
     Path(id): Path<String>,
     auth: Option<Extension<AuthContext>>,
     Form(f): Form<RollbackForm>,
 ) -> Response {
-    let actor = ui_actor(&f.actor);
+    let acl_link = nav_acl_link(auth.as_deref());
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let actor = guard.actor().unwrap_or_else(|| ui_actor(&f.actor));
     let lt = Arc::clone(&st.lt);
     let job_id = id.clone();
     let res: anyhow::Result<PostOutcome> = async {
-        if lt.get(&job_id).await?.is_none() {
+        let Some(old) = lt.get(&job_id).await? else {
             return Ok(PostOutcome::Missing);
+        };
+        if let Some(d) = guard.denied(&old.scope, Role::Admin) {
+            return Ok(PostOutcome::Denied(d));
         }
         let Ok(version_no) = f.version_no.trim().parse::<i64>() else {
             return Ok(PostOutcome::Bad(format!(
@@ -780,7 +863,7 @@ async fn ui_rollback(
                 "re-embed after UI rollback failed; vector stale until next backfill");
         }
     }
-    post_response(&st, &id, res, nav_acl_link(auth.as_deref())).await
+    post_response(&st, &id, res, acl_link, Some(&guard)).await
 }
 
 // ---- M9-T2：/acl 治理页（超管可视；列表 + 增删改表单；零 JS；303 PRG） ----

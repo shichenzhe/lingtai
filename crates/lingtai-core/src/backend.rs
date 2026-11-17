@@ -145,6 +145,12 @@ pub trait StoreBackend: Send + Sync {
     /// 按 id 读取记忆；命中时顺带刷新 last_accessed_at（返回值含刷新后的时间）。
     async fn get_memory(&self, id: &str) -> anyhow::Result<Option<Memory>>;
 
+    /// 按 id 原样读取（**不触** `last_accessed_at` 刷新——无副作用）：
+    /// M9-T3 起授权检查等"只为拿 scope/判存在"的只读探查走本口
+    /// （REST set_status/rollback/versions 的预取不得污染 recency 信号——
+    /// `set_status 不触 last_accessed_at` 是检索加权的既有不变量）。
+    async fn get_memory_quiet(&self, id: &str) -> anyhow::Result<Option<Memory>>;
+
     /// 批量回写 `last_accessed_at = now`（M5-T1：检索命中路径的异步回写，
     /// `UPDATE ... WHERE id IN`；单条读取的刷新仍由 [`StoreBackend::get_memory`]
     /// 承担，两写同值幂等）。空切片空转；未命中 id 静默忽略（不构成错误）。

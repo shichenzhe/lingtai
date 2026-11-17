@@ -1,0 +1,984 @@
+//! M9-T3 ACL 执行面集成测试（oneshot 驱动真实 router；tempdir 作 data_dir）。
+//!
+//! 矩阵逐格：alice(reader@team:x) 读通写 403；bob(writer@team:x) 写通
+//! 裁决 403；carol(admin@team:x) 全通；eve（无行）走默认策略（team reader /
+//! personal 私有）；root 超管旁路。actor 贯穿（R-M9-5）：有身份模式
+//! versions/events 记 `human:<user>`（x-lingtai-actor 头与 UI 表单字段被
+//! 忽略——防伪造）；无鉴权模式头/表单/固定 actor 照旧（M8 前行为兼容）。
+//! 单 token 模式恒超管全通（兼容铁则）。
+//!
+//! 分工：tests/serve.rs（无鉴权全量行为）与 tests/acl.rs（ACL 管理面）零
+//! 改动；本文件只锁多用户执行面增量。
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use lingtai_core::Lingtai;
+use lingtai_core::backend::Role;
+use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_serve::auth::AuthIdentities;
+use lingtai_serve::{AppState, build_router, build_router_with_auth, build_router_with_identities};
+use tower::ServiceExt;
+
+const TOK_ALICE: &str = "tok-t3-alice";
+const TOK_BOB: &str = "tok-t3-bob";
+const TOK_CAROL: &str = "tok-t3-carol";
+const TOK_EVE: &str = "tok-t3-eve";
+const TOK_ROOT: &str = "tok-t3-root";
+
+/// 测试数据目录守卫（同 tests/acl.rs：tantivy 收尾线程异步，小步重试清理）。
+struct DataDir {
+    inner: Option<tempfile::TempDir>,
+}
+
+impl DataDir {
+    fn new() -> DataDir {
+        DataDir {
+            inner: Some(tempfile::tempdir().unwrap()),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.inner.as_ref().unwrap().path()
+    }
+}
+
+impl Drop for DataDir {
+    fn drop(&mut self) {
+        let p = self.inner.take().unwrap().keep();
+        for attempt in 0..40 {
+            match std::fs::remove_dir_all(&p) {
+                Ok(()) => return,
+                Err(e) if attempt == 39 => {
+                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            }
+        }
+    }
+}
+
+/// 起服态：先落 team:x 三角色 ACL 行（alice=reader / bob=writer /
+/// carol=admin），再组装 AppState（default_scope = team:x——无 scope 请求
+/// 的写落点，与生产缺省 personal:default 同一回填机制）。
+async fn seeded_state(dir: &Path) -> AppState {
+    let lt = Arc::new(Lingtai::open(dir).unwrap());
+    lt.store
+        .set_acl("team:x", "alice", Role::Reader)
+        .await
+        .unwrap();
+    lt.store
+        .set_acl("team:x", "bob", Role::Writer)
+        .await
+        .unwrap();
+    lt.store
+        .set_acl("team:x", "carol", Role::Admin)
+        .await
+        .unwrap();
+    let backend = Arc::new(DirectBackend {
+        lt: lt.clone(),
+        default_scope: "team:x".into(),
+    });
+    AppState {
+        lt,
+        mcp: MemServer {
+            backend,
+            default_scope: "team:x".into(),
+        },
+    }
+}
+
+/// 直落一条记忆（绕过 HTTP 造数），返回 id。
+async fn seed_mem(lt: &Lingtai, scope: &str, body: &str, status: MemoryStatus) -> String {
+    let m = lt
+        .add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: scope.into(),
+            title: Some("矩阵测试条目".into()),
+            body: body.into(),
+            confidence: 0.8,
+            status,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    m.id
+}
+
+/// 五用户身份表：alice/bob/carol/eve 普通，root 在 admins（超管）。
+fn multi_ids() -> AuthIdentities {
+    AuthIdentities::multi(
+        HashMap::from([
+            (TOK_ALICE.to_string(), "alice".to_string()),
+            (TOK_BOB.to_string(), "bob".to_string()),
+            (TOK_CAROL.to_string(), "carol".to_string()),
+            (TOK_EVE.to_string(), "eve".to_string()),
+            (TOK_ROOT.to_string(), "root".to_string()),
+        ]),
+        vec!["root".to_string()],
+    )
+    .unwrap()
+}
+
+async fn req(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, String)],
+    body: &str,
+) -> axum::http::Response<Body> {
+    let mut b = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        b = b.header(*k, v.as_str());
+    }
+    app.clone()
+        .oneshot(b.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn body_string(resp: axum::http::Response<Body>) -> String {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+/// Bearer + JSON content-type 双头。
+fn auth_json(tok: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("authorization", format!("Bearer {tok}")),
+        ("content-type", "application/json".to_string()),
+    ]
+}
+
+/// Bearer 单头（GET 用）。
+fn auth(tok: &str) -> Vec<(&'static str, String)> {
+    vec![("authorization", format!("Bearer {tok}"))]
+}
+
+/// UI cookie 通道 + 表单 content-type。
+fn cookie_form(tok: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("cookie", format!("lingtai_auth={tok}")),
+        (
+            "content-type",
+            "application/x-www-form-urlencoded".to_string(),
+        ),
+    ]
+}
+
+/// versions 尾条 actor（断言审计串）。
+async fn last_actor(app: &axum::Router, tok: &str, id: &str) -> String {
+    let resp = req(
+        app,
+        "GET",
+        &format!("/api/memories/{id}/versions"),
+        &auth(tok),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    v.as_array().unwrap().last().unwrap()["actor"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+// ---- 矩阵：reader（alice@team:x）读通、写/裁决 403 ----
+
+#[tokio::test]
+async fn matrix_reader_reads_pass_writes_forbidden() {
+    let dir = DataDir::new();
+    let state = seeded_state(dir.path()).await;
+    let team_id = seed_mem(
+        &state.lt,
+        "team:x",
+        "anchor-team-x reader 矩阵正文",
+        MemoryStatus::Active,
+    )
+    .await;
+    let app = build_router_with_identities(state, Some(multi_ids()));
+
+    // 读面全通（按 scope 精确判 + 跨库全局门）
+    let reads: Vec<(&str, String)> = vec![
+        ("GET", "/api/memories?scope=team:x".into()),
+        ("GET", "/api/search?q=anchor&scope=team:x".into()),
+        ("GET", "/api/index?scope=team:x".into()),
+        ("GET", format!("/api/memories/{team_id}")),
+        ("GET", format!("/api/memories/{team_id}/versions")),
+        ("GET", format!("/memories/{team_id}")),
+        ("GET", "/api/stats".into()),
+        ("GET", "/api/memories".into()), // 无 scope 列表：reader 全局门
+        ("GET", "/api/search?q=anchor".into()), // 无 scope 检索：同上
+        ("GET", "/review".into()),       // UI 读页
+        ("GET", "/stats".into()),
+    ];
+    for (method, uri) in &reads {
+        let resp = req(&app, method, uri, &auth(TOK_ALICE), "").await;
+        assert_eq!(resp.status(), StatusCode::OK, "reader 应可读 {uri}");
+    }
+
+    // 写面 403（所需角色逐一落 forbidden 体）
+    let resp = req(
+        &app,
+        "POST",
+        "/api/memories",
+        &auth_json(TOK_ALICE),
+        r#"{"type":"semantic","body":"reader 越权写入","scope":"team:x"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(
+        body_string(resp)
+            .await
+            .contains("forbidden for scope team:x as writer"),
+        "add 403 体应指明 scope 与所需角色"
+    );
+
+    let resp = req(
+        &app,
+        "PATCH",
+        &format!("/api/memories/{team_id}"),
+        &auth_json(TOK_ALICE),
+        r#"{"title":"越权编辑"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/api/memories/{team_id}/status"),
+        &auth_json(TOK_ALICE),
+        r#"{"status":"archived"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(
+        body_string(resp).await.contains("as admin"),
+        "status 翻转 = admin"
+    );
+
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/api/memories/{team_id}/rollback/1"),
+        &auth_json(TOK_ALICE),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // upsert-by-source（watch push 落点）→ writer 403
+    let resp = req(
+        &app,
+        "POST",
+        "/api/memories/upsert-by-source",
+        &auth_json(TOK_ALICE),
+        r#"{"source":"lt:file:a.md","body":"越权 watch 推送","scope":"team:x","mtime":1}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // UI 编辑表单 → writer 403（HTML 面）
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/ui/memories/{team_id}/edit"),
+        &cookie_form(TOK_ALICE),
+        "title=越权&body=x&tags=&confidence=",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(body_string(resp).await.contains("403"));
+
+    // reader 的 scope 外默认（personal:alice 本人 admin）：capture/embed
+    // 系统级写以 personal:<user> 判 → owner 默认 admin 即通（裁定见 README）
+    let resp = req(
+        &app,
+        "POST",
+        "/api/capture",
+        &auth_json(TOK_ALICE),
+        r#"{"kind":"note","payload":{"k":"v"}}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // 无 scope 落点裁定（M9-T3）：有身份 → 本人 personal:<user>——reader
+    // 免配 --scope 即可写自己的库 / 看自己的索引（非 team:x，不受降权行影响）
+    let resp = req(
+        &app,
+        "POST",
+        "/api/memories",
+        &auth_json(TOK_ALICE),
+        r#"{"type":"semantic","body":"reader 写自己的默认库"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let dto: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(dto["scope"], "personal:alice", "无 scope 落本人库");
+    let resp = req(&app, "GET", "/api/index", &auth(TOK_ALICE), "").await;
+    assert_eq!(resp.status(), StatusCode::OK, "无 scope 索引 = 本人库视图");
+}
+
+// ---- 矩阵：writer（bob@team:x）写通、裁决 403 ----
+
+#[tokio::test]
+async fn matrix_writer_writes_pass_adjudication_forbidden() {
+    let dir = DataDir::new();
+    let state = seeded_state(dir.path()).await;
+    let team_id = seed_mem(
+        &state.lt,
+        "team:x",
+        "anchor-team-x writer 矩阵正文",
+        MemoryStatus::Active,
+    )
+    .await;
+    let app = build_router_with_identities(state, Some(multi_ids()));
+
+    // 写面通（add 无 scope → default_scope=team:x 回填后判）
+    let resp = req(
+        &app,
+        "POST",
+        "/api/memories",
+        &auth_json(TOK_BOB),
+        r#"{"type":"semantic","body":"writer 合法写入"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let resp = req(
+        &app,
+        "PATCH",
+        &format!("/api/memories/{team_id}"),
+        &auth_json(TOK_BOB),
+        r#"{"title":"writer 合法编辑"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(last_actor(&app, TOK_BOB, &team_id).await, "human:bob");
+
+    let resp = req(
+        &app,
+        "POST",
+        "/api/memories/upsert-by-source",
+        &auth_json(TOK_BOB),
+        r#"{"source":"lt:file:b.md","body":"writer 合法 watch 推送","mtime":1}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // embed 回填（系统级写，personal:bob writer 门）→ 通
+    let resp = req(
+        &app,
+        "POST",
+        "/api/admin/embed-backfill?batch=1",
+        &auth_json(TOK_BOB),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // UI 编辑（cookie 通道）→ 303 PRG + actor=human:bob（表单字段被忽略）
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/ui/memories/{team_id}/edit"),
+        &cookie_form(TOK_BOB),
+        "title=writer+UI+编辑&body=writer+通过+UI+表单编辑的新正文&tags=&confidence=&actor=human:ui",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(last_actor(&app, TOK_BOB, &team_id).await, "human:bob");
+
+    // 裁决面 403
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/api/memories/{team_id}/status"),
+        &auth_json(TOK_BOB),
+        r#"{"status":"archived"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/api/memories/{team_id}/rollback/1"),
+        &auth_json(TOK_BOB),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/ui/memories/{team_id}/status"),
+        &cookie_form(TOK_BOB),
+        "status=archived&actor=human:ui",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // ACL 管理面非超管 403（T2 已落，矩阵复检一格）
+    let resp = req(&app, "GET", "/api/acl", &auth(TOK_BOB), "").await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+// ---- 矩阵：admin（carol@team:x）全通 ----
+
+#[tokio::test]
+async fn matrix_admin_team_scope_full_power() {
+    let dir = DataDir::new();
+    let state = seeded_state(dir.path()).await;
+    let team_id = seed_mem(
+        &state.lt,
+        "team:x",
+        "anchor-team-x admin 矩阵正文",
+        MemoryStatus::Pending,
+    )
+    .await;
+    let app = build_router_with_identities(state, Some(multi_ids()));
+
+    // 读 + 写 + 裁决 + 回滚全通
+    assert_eq!(
+        req(
+            &app,
+            "GET",
+            &format!("/api/memories/{team_id}"),
+            &auth(TOK_CAROL),
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let resp = req(
+        &app,
+        "PATCH",
+        &format!("/api/memories/{team_id}"),
+        &auth_json(TOK_CAROL),
+        r#"{"title":"admin 合法编辑"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/api/memories/{team_id}/status"),
+        &auth_json(TOK_CAROL),
+        r#"{"status":"active"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/api/memories/{team_id}/rollback/1"),
+        &auth_json(TOK_CAROL),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(last_actor(&app, TOK_CAROL, &team_id).await, "human:carol");
+
+    // 本人 personal scope 默认 admin：写通
+    let resp = req(
+        &app,
+        "POST",
+        "/api/memories",
+        &auth_json(TOK_CAROL),
+        r#"{"type":"semantic","body":"carol 个人库写入","scope":"personal:carol"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+}
+
+// ---- 默认策略：无 ACL 行（eve）team=reader；personal 私有跨用户 403 ----
+
+#[tokio::test]
+async fn personal_scope_private_and_team_default_reader() {
+    let dir = DataDir::new();
+    let state = seeded_state(dir.path()).await;
+    let alice_id = seed_mem(
+        &state.lt,
+        "personal:alice",
+        "alice 私有库正文 anchor-personal",
+        MemoryStatus::Active,
+    )
+    .await;
+    let app = build_router_with_identities(state, Some(multi_ids()));
+
+    // bob（writer@team:x，对 personal:alice 无行）→ 默认 None：读/写/列表/索引全 403
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/api/memories/{alice_id}"),
+        &auth(TOK_BOB),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(
+        body_string(resp)
+            .await
+            .contains("forbidden for scope personal:alice as reader"),
+        "单条读按 scope 精确判"
+    );
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/api/memories/{alice_id}/versions"),
+        &auth(TOK_BOB),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = req(
+        &app,
+        "PATCH",
+        &format!("/api/memories/{alice_id}"),
+        &auth_json(TOK_BOB),
+        r#"{"title":"窃取编辑"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = req(
+        &app,
+        "GET",
+        "/api/memories?scope=personal:alice",
+        &auth(TOK_BOB),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = req(
+        &app,
+        "GET",
+        "/api/index?scope=personal:alice",
+        &auth(TOK_BOB),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/memories/{alice_id}"),
+        &auth(TOK_BOB),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "UI 详情页同样 403");
+
+    // 本人 alice（reader@team:x 行不影响 personal:alice 默认 owner admin）→ 通
+    assert_eq!(
+        req(
+            &app,
+            "GET",
+            &format!("/api/memories/{alice_id}"),
+            &auth(TOK_ALICE),
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    // 超管 root 旁路 → 通
+    assert_eq!(
+        req(
+            &app,
+            "GET",
+            &format!("/api/memories/{alice_id}"),
+            &auth(TOK_ROOT),
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    // eve（无任何行）team:x → 默认 reader：读通写 403；跨库全局门通
+    assert_eq!(
+        req(
+            &app,
+            "GET",
+            "/api/memories?scope=team:x",
+            &auth(TOK_EVE),
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        req(&app, "GET", "/api/memories", &auth(TOK_EVE), "")
+            .await
+            .status(),
+        StatusCode::OK,
+        "无 scope 参数列表 = reader 全局门（已认证即通）"
+    );
+    let resp = req(
+        &app,
+        "POST",
+        "/api/memories",
+        &auth_json(TOK_EVE),
+        r#"{"type":"semantic","body":"eve 默认策略下越权写入","scope":"team:x"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+// ---- upsert 跨库搬移守卫：目标 scope 有 writer 也不得动他库条目 ----
+
+#[tokio::test]
+async fn upsert_cannot_cross_move_foreign_scope_memory() {
+    let dir = DataDir::new();
+    let state = seeded_state(dir.path()).await;
+    // alice 私有库一条带 source 的记忆
+    let m = state
+        .lt
+        .add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:alice".into(),
+            title: None,
+            body: "alice 原始正文".into(),
+            confidence: 0.6,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec!["lt:file:steal.md".into()],
+        })
+        .await
+        .unwrap();
+    let app = build_router_with_identities(state, Some(multi_ids()));
+
+    // bob（writer@team:x）以同 source 推送并试图把 scope 改成 team:x：
+    // 目标 scope 判过、旧 scope（personal:alice）无 writer → 403
+    let resp = req(
+        &app,
+        "POST",
+        "/api/memories/upsert-by-source",
+        &auth_json(TOK_BOB),
+        r#"{"source":"lt:file:steal.md","body":"篡改后的正文","scope":"team:x","mtime":9999999999}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    // 条目原样（未被搬移/改写）
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/api/memories/{}", m.id),
+        &auth(TOK_ROOT),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(v["scope"], "personal:alice");
+    assert_eq!(v["body"], "alice 原始正文");
+
+    // 超管（全 scope admin）同请求 → 通（搬移合法发生）
+    let resp = req(
+        &app,
+        "POST",
+        "/api/memories/upsert-by-source",
+        &auth_json(TOK_ROOT),
+        r#"{"source":"lt:file:steal.md","body":"管理员接管后的正文","scope":"team:x","mtime":9999999999}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/api/memories/{}", m.id),
+        &auth(TOK_ROOT),
+        "",
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(v["scope"], "team:x");
+}
+
+// ---- actor 贯穿（R-M9-5）：头/表单被忽略；无鉴权模式照旧 ----
+
+#[tokio::test]
+async fn actor_identity_wins_and_header_ignored_in_multi_user_mode() {
+    let dir = DataDir::new();
+    let state = seeded_state(dir.path()).await;
+    let team_id = seed_mem(
+        &state.lt,
+        "team:x",
+        "anchor-team-x actor 审计正文",
+        MemoryStatus::Active,
+    )
+    .await;
+    let lt = Arc::clone(&state.lt);
+    let app = build_router_with_identities(state, Some(multi_ids()));
+
+    // 多用户模式：x-lingtai-actor 头被忽略（防伪造），versions 记 token 身份
+    let resp = req(
+        &app,
+        "PATCH",
+        &format!("/api/memories/{team_id}"),
+        &[
+            ("authorization", format!("Bearer {TOK_BOB}")),
+            ("content-type", "application/json".to_string()),
+            ("x-lingtai-actor", "human:mallory".to_string()),
+        ],
+        r#"{"title":"bob 编辑"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        last_actor(&app, TOK_BOB, &team_id).await,
+        "human:bob",
+        "有身份模式 actor 以 token 解析为准"
+    );
+
+    // capture 事件 actor 同口径（events 记 human:bob）——底账只读直查
+    let resp = req(
+        &app,
+        "POST",
+        "/api/capture",
+        &auth_json(TOK_BOB),
+        r#"{"kind":"t3-actor-note","payload":{"n":1}}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let events = lt.store.list_recent_events(5).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|(_id, kind, actor, _at)| kind == "t3-actor-note" && actor == "human:bob"),
+        "capture 事件 actor 应记 human:bob（得 {:?}）",
+        events
+            .iter()
+            .map(|(_, k, a, _)| (k.as_str(), a.as_str()))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn actor_header_still_effective_in_no_auth_mode() {
+    let dir = DataDir::new();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let m = lt
+        .add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: Some("无鉴权 actor 兼容".into()),
+            body: "无鉴权模式 x-lingtai-actor 兼容正文".into(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec!["lt:file:noauth.md".into()],
+        })
+        .await
+        .unwrap();
+    let backend = Arc::new(DirectBackend {
+        lt: lt.clone(),
+        default_scope: "personal:hjx".into(),
+    });
+    let app = build_router(AppState {
+        lt,
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:hjx".into(),
+        },
+    });
+
+    // 带头 → 头生效；无头 → 既有缺省 human:anonymous；upsert → watch；
+    // capture 事件 → agent（M8 前行为逐项保持）
+    let resp = req(
+        &app,
+        "PATCH",
+        &format!("/api/memories/{}", m.id),
+        &[
+            ("content-type", "application/json".to_string()),
+            ("x-lingtai-actor", "human:hdr".to_string()),
+        ],
+        r#"{"title":"带头编辑"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/api/memories/{}/versions", m.id),
+        &[],
+        "",
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(
+        v.as_array().unwrap().last().unwrap()["actor"],
+        "human:hdr",
+        "无鉴权模式 x-lingtai-actor 头仍生效"
+    );
+
+    let resp = req(
+        &app,
+        "PATCH",
+        &format!("/api/memories/{}", m.id),
+        &[("content-type", "application/json".to_string())],
+        r#"{"title":"无头编辑"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/api/memories/{}/versions", m.id),
+        &[],
+        "",
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(
+        v.as_array().unwrap().last().unwrap()["actor"],
+        "human:anonymous"
+    );
+
+    let resp = req(
+        &app,
+        "POST",
+        "/api/memories/upsert-by-source",
+        &[("content-type", "application/json".to_string())],
+        r#"{"source":"lt:file:noauth.md","body":"无鉴权 watch 推送（更新路径）","scope":"personal:hjx","mtime":9999999999}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let up: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(
+        up["created"], false,
+        "应走 update 分支（source 已挂在 m 上）"
+    );
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/api/memories/{}/versions", m.id),
+        &[],
+        "",
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(
+        v.as_array().unwrap().last().unwrap()["actor"],
+        "watch",
+        "无鉴权模式 upsert actor 固定 watch 保持"
+    );
+
+    let resp = req(
+        &app,
+        "POST",
+        "/api/capture",
+        &[("content-type", "application/json".to_string())],
+        r#"{"kind":"t3-noauth-note","payload":{}}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+}
+
+// ---- 兼容铁则：单 token 模式恒超管全通 ----
+
+#[tokio::test]
+async fn single_token_mode_super_admin_passes_all() {
+    let dir = DataDir::new();
+    let state = seeded_state(dir.path()).await;
+    let team_id = seed_mem(
+        &state.lt,
+        "team:x",
+        "anchor-team-x 单 token 兼容正文",
+        MemoryStatus::Pending,
+    )
+    .await;
+    let app = build_router_with_auth(state, Some("tok-m8".into()));
+    let hdrs = auth_json("tok-m8");
+
+    assert_eq!(
+        req(
+            &app,
+            "GET",
+            "/api/memories?scope=team:x",
+            &auth("tok-m8"),
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let resp = req(
+        &app,
+        "POST",
+        "/api/memories",
+        &hdrs,
+        r#"{"type":"semantic","body":"单 token 写入","scope":"team:x"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/api/memories/{team_id}/status"),
+        &hdrs,
+        r#"{"status":"active"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/api/memories/{team_id}/rollback/1"),
+        &hdrs,
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        last_actor(&app, "tok-m8", &team_id).await,
+        "human:default",
+        "单 token 身份 = default 超管（R-M9-5 有身份模式）"
+    );
+}
+
+// ---- 404 语义保持：缺 id 仍 404 / versions 仍 200 []（不被 403 吞） ----
+
+#[tokio::test]
+async fn missing_memory_keeps_404_and_empty_versions() {
+    let dir = DataDir::new();
+    let state = seeded_state(dir.path()).await;
+    let app = build_router_with_identities(state, Some(multi_ids()));
+    let missing = "01ABCDEFGHJKMNPQRSTVWXYZ01";
+
+    assert_eq!(
+        req(
+            &app,
+            "GET",
+            &format!("/api/memories/{missing}"),
+            &auth(TOK_BOB),
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/api/memories/{missing}/versions"),
+        &auth(TOK_BOB),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_string(resp).await, "[]");
+}

@@ -10,7 +10,7 @@
 pub mod direct;
 pub mod rest;
 
-pub use direct::DirectBackend;
+pub use direct::{DirectBackend, capture_event};
 pub use rest::{RestBackend, auth_headers};
 
 use rmcp::handler::server::wrapper::Parameters;

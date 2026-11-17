@@ -360,6 +360,17 @@ impl StoreBackend for PgStore {
         row.map(|r| row_to_memory(&r)).transpose()
     }
 
+    /// 按 id 原样读取（不触 last_accessed_at——M9-T3 授权探查专用无副作用读；
+    /// 与 sqlite 侧 `get_memory_quiet` 等价）。
+    async fn get_memory_quiet(&self, id: &str) -> anyhow::Result<Option<Memory>> {
+        let row = sqlx::query(&format!("SELECT {MEMORY_COLS} FROM memories WHERE id = $1"))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .context("fetch memory (quiet)")?;
+        row.map(|r| row_to_memory(&r)).transpose()
+    }
+
     /// 批量回写 last_accessed_at = now（M5-T1 检索命中路径的异步回写；
     /// 与 sqlite 侧 `IN (...)` 语义等价）。空切片空转；未命中 id 静默。
     async fn touch_accessed(&self, ids: &[String]) -> anyhow::Result<()> {
@@ -753,9 +764,13 @@ impl StoreBackend for PgStore {
     }
 
     /// 全部 ACL 行，按 `(scope, user)` 升序（M9-T2，与 SQLite 同形）。
+    /// M9-T3（T2 递延补齐）：`COLLATE "C"`——PG 缺省排序随库 locale 走
+    /// （中文 scope 在 ICU/libc 排序下与 SQLite BINARY 序不一致），
+    /// 显式 C 序使两后端对同一行集给同一顺序（list wire 双后端等价）。
     async fn list_acl(&self) -> anyhow::Result<Vec<AclRow>> {
         let rows = sqlx::query(
-            "SELECT scope, \"user\", role FROM scope_acl ORDER BY scope ASC, \"user\" ASC",
+            "SELECT scope, \"user\", role FROM scope_acl \
+             ORDER BY scope COLLATE \"C\" ASC, \"user\" COLLATE \"C\" ASC",
         )
         .fetch_all(&self.pool)
         .await

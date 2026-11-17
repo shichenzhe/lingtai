@@ -48,6 +48,38 @@ struct TranscriptPayload {
     content: String,
 }
 
+/// capture 本体（M9-T3 起 actor 参数化）：REST `/api/capture`（有身份模式
+/// 记 `human:<user>`，无鉴权态沿用 "agent"）与 [`DirectBackend::capture`]
+/// （MCP mem_capture，actor 固定 "agent"）共用同一分流与校验——行为零漂移。
+///
+/// - `kind="transcript"` → payload 须含 machine/project/session_id/agent/
+///   content，按 (machine, session_id) upsert（M2-2 服务端去重）；
+/// - 其余 kind → 落 events，actor 取入参。
+pub async fn capture_event(lt: &Lingtai, ev: CaptureEvent, actor: &str) -> Result<()> {
+    if ev.kind == "transcript" {
+        let t: TranscriptPayload = serde_json::from_value(ev.payload).map_err(|e| {
+            CoreError::Invalid(format!("transcript payload missing/invalid fields: {e}"))
+        })?;
+        let nt = NewTranscript {
+            machine: t.machine,
+            project: t.project,
+            session_id: t.session_id,
+            agent: t.agent,
+            content: t.content,
+        };
+        // 服务端去重（M2-2）：同 (machine, session_id) 重传全量只留最新一行
+        lt.store.upsert_transcript(&nt).await?;
+    } else {
+        let ne = NewEvent {
+            kind: ev.kind,
+            actor: actor.to_string(),
+            payload: ev.payload,
+        };
+        lt.store.append_event(&ne).await?;
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl MemoryBackend for DirectBackend {
     async fn search(
@@ -103,27 +135,7 @@ impl MemoryBackend for DirectBackend {
     }
 
     async fn capture(&self, ev: CaptureEvent) -> Result<()> {
-        if ev.kind == "transcript" {
-            let t: TranscriptPayload = serde_json::from_value(ev.payload).map_err(|e| {
-                CoreError::Invalid(format!("transcript payload missing/invalid fields: {e}"))
-            })?;
-            let nt = NewTranscript {
-                machine: t.machine,
-                project: t.project,
-                session_id: t.session_id,
-                agent: t.agent,
-                content: t.content,
-            };
-            // 服务端去重（M2-2）：同 (machine, session_id) 重传全量只留最新一行
-            self.lt.store.upsert_transcript(&nt).await?;
-        } else {
-            let ne = NewEvent {
-                kind: ev.kind,
-                actor: "agent".into(),
-                payload: ev.payload,
-            };
-            self.lt.store.append_event(&ne).await?;
-        }
-        Ok(())
+        // MCP mem_capture 面（/mcp 直连）：actor 沿 "agent"（M1 起现状）。
+        capture_event(&self.lt, ev, "agent").await
     }
 }

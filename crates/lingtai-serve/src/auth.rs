@@ -17,7 +17,9 @@
 //!   extensions（T2/T3 消费——scope ACL 判定与 actor 审计的输入）；
 //!   单 token 模式同样注入（user "default"，恒超管——现状行为零漂移）。
 //!   M9-T2 起：username/admins 走白名单（[`valid_username`]），
-//!   [`role_for`] 按 R-M9-3 矩阵判 scope 角色（T3 执行面消费）。
+//!   [`role_for`] 按 R-M9-3 矩阵判 scope 角色（T3 执行面消费）；M9-T3 起
+//!   [`ScopeGuard`] 以"每请求一次 ACL 快照"逐 handler 判定（403 =
+//!   [`Denial`]），actor 审计走 [`ScopeGuard::actor`]（`human:<user>`）。
 //! - **通道与协议面**（R-M8-3）：/mcp streamable-http 客户端走 header
 //!   （Bearer/X-Lingtai-Token，cookie 不适用）；cookie 是 UI 专属。
 //! - **UI login 流**：GET 无凭证 → 302 `/login`；任意页 GET 带有效
@@ -307,6 +309,102 @@ pub fn acl_management_denied(auth: Option<&AuthContext>) -> Option<Response> {
         None => None,
         Some(ctx) if ctx.is_super => None,
         Some(_) => Some(forbidden("acl", "admin")),
+    }
+}
+
+/// 越权事实（M9-T3）：scope + 所需角色——REST 面 [`Denial::rest`] JSON 403，
+/// UI 面由 ui.rs 以同源数据组 HTML 403 页（同判不同皮）。
+pub struct Denial {
+    /// 被拒的目标 scope（403 体/页回显）。
+    pub scope: String,
+    /// 该操作所需的最低角色。
+    pub needed: lingtai_core::backend::Role,
+}
+
+impl Denial {
+    /// REST 403 响应（`{"error": "forbidden for scope <s> as <role>"}`）。
+    pub fn rest(&self) -> Response {
+        forbidden(&self.scope, self.needed.as_str())
+    }
+}
+
+/// 单请求授权门（M9-T3 执行面核心件）：构造时取**一次** ACL 快照，请求内
+/// 逐 scope 判定复用同一快照（T2 concern 5——upsert 等多 scope 检查不重复
+/// 拉表）；超管跳过快照（[`role_for`] 恒 admin，省一次 IO——单 token 兼容
+/// 态零额外开销）。
+///
+/// 判定语义全部委托 [`role_for`]（R-M9-3 矩阵）；无鉴权模式（无身份注入，
+/// `identities = None`）恒放行——M1 起现状零漂移。actor 审计（R-M9-5）：
+/// [`ScopeGuard::actor`] 有身份返回 `human:<user>`，无鉴权态返回 None 由
+/// 调用方回退既有来源（`x-lingtai-actor` 头 / UI 表单字段 / 固定 actor）。
+pub struct ScopeGuard {
+    auth: Option<AuthContext>,
+    acl: Vec<lingtai_core::backend::AclRow>,
+}
+
+impl ScopeGuard {
+    /// 无鉴权信任态（无身份注入）：一切 [`ScopeGuard::denied`] 判定放行。
+    pub fn trusted() -> Self {
+        Self {
+            auth: None,
+            acl: Vec::new(),
+        }
+    }
+
+    /// 从请求身份构造：`auth = None`（无鉴权）→ 信任态；超管 → 空快照
+    /// （恒旁路）；普通用户 → 取 ACL 快照一次。
+    pub async fn for_identity(
+        lt: &lingtai_core::Lingtai,
+        auth: Option<AuthContext>,
+    ) -> anyhow::Result<Self> {
+        match auth {
+            None => Ok(Self::trusted()),
+            Some(ctx) if ctx.is_super => Ok(Self {
+                auth: Some(ctx),
+                acl: Vec::new(),
+            }),
+            Some(ctx) => Ok(Self {
+                acl: lingtai_core::backend::StoreBackend::list_acl(&*lt.store).await?,
+                auth: Some(ctx),
+            }),
+        }
+    }
+
+    /// 判定：角色不足 → [`Denial`]（Some）；足够或无鉴权态 → None。
+    /// 所需角色按 [`lingtai_core::backend::Role`] 偏序（None < Reader <
+    /// Writer < Admin）以 `>=` 比较。
+    pub fn denied(&self, scope: &str, needed: lingtai_core::backend::Role) -> Option<Denial> {
+        let ctx = self.auth.as_ref()?;
+        if role_for(ctx, scope, &self.acl) >= needed {
+            None
+        } else {
+            Some(Denial {
+                scope: scope.to_string(),
+                needed,
+            })
+        }
+    }
+
+    /// 审计 actor（R-M9-5）：有身份 → `human:<user>`（真实身份以 token
+    /// 解析为准——`x-lingtai-actor` 头/UI 表单字段在身份模式下不可用，
+    /// 防伪造）；无鉴权态 → None（调用方回退既有显示名来源）。
+    pub fn actor(&self) -> Option<String> {
+        self.auth.as_ref().map(|c| format!("human:{}", c.user))
+    }
+
+    /// 身份用户名（无鉴权态 None）——capture/embed-backfill 等无 scope 参数
+    /// 的系统级写以 `personal:<user>` 为门（裁定见 README 治理节）。
+    pub fn user(&self) -> Option<&str> {
+        self.auth.as_ref().map(|c| c.user.as_str())
+    }
+
+    /// 无 scope 参数请求的生效落点（M9-T3 裁定）：有身份 → 本人
+    /// `personal:<user>`（"无 scope = 本人的库"——save/upsert/index 免配
+    /// `--scope` 即落本人库；单 token 身份恰为 "default" → personal:default，
+    /// 行为不变）；无鉴权态 → None（调用方沿用服务器缺省
+    /// `personal:default`/配置值——现状零漂移）。
+    pub fn personal_default(&self) -> Option<String> {
+        self.auth.as_ref().map(|c| format!("personal:{}", c.user))
     }
 }
 

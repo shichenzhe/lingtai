@@ -533,7 +533,27 @@ tok-bob = "change-me-another-hex-32"          # （不在列表 = 普通用户�
 | （无权限） | 对该 scope 无任何操作（含读） |
 | reader | 读 / 全文与向量检索 / `lingtai gen` / `/api/index` 索引视图 |
 | writer | reader + 写入 / 编辑 / watch 推拉 / transcripts 上传 / embed 回填 |
-| admin | writer + 审核裁决（approve/reject/conflict）/ 回滚 / （规划）该 scope 的 ACL 管理 |
+| admin | writer + 审核裁决（approve/reject/conflict）/ 回滚；ACL 管理另仅限超管（v1 简化裁定，scope-admin 管 ACL 留 L4 完整版） |
+
+**角色矩阵**（M9-T3 起全端点执行；判定 scope 的取法逐路由注明）：
+
+| 路由 | 所需角色 | 判定 scope |
+|---|---|---|
+| `GET /api/memories?scope=` / `GET /api/search?scope=` / `GET /api/index?scope=` | reader | 查询参数 scope（缺省落点见下） |
+| `GET /api/memories/{id}` · `/versions` · UI 详情页 | reader | 条目所在 scope（不存在仍 404 / 200 `[]`——越权 ≠ 不存在） |
+| `POST /api/memories` · `PATCH` · upsert-by-source · UI 编辑表单 | writer | body scope / 条目所在 scope（upsert 迁库时新旧 scope 都须 writer——防以同 source "接走"他人库条目） |
+| `POST /api/memories/{id}/status` · rollback · UI 裁决/回滚表单（`/review` 按钮） | admin | 条目所在 scope |
+| `POST /api/capture` · `POST /api/admin/embed-backfill` | writer | **本人 `personal:<user>`**（无 scope 参数的系统级写：owner 默认 admin 即全员可采集/回填，显式降权行可封禁受损 token） |
+| `GET /api/memories`（无 scope）· `GET /api/search`（无 scope）· `GET /api/stats` · UI `/`、`/review`、`/stats` | 已认证（reader 全局门） | 无精确 scope 不做按行过滤（太贵）——已认证即通，404/403 语义不适用 |
+| `/api/acl` 三操作 · UI `/acl` | 超管 | —（`is_super`，v1 简化裁定） |
+
+三条执行口径（README 定稿裁定）：
+
+- **无 scope 参数的落点**：有身份 → 本人 `personal:<user>`（"无 scope = 本人的库"——`lingtai save`、`lingtai index`、doctor 免配 `--scope` 即落本人库；单 token 身份恰为 `default`、无鉴权态沿用服务器缺省 `personal:default`，两者行为零漂移）；跨库读（上表末行）不做按行过滤，任何已认证用户可列表/检索/看统计——**内网口径**，逐行过滤留后续版本。
+- **403 语义**：`{"error":"forbidden for scope <s> as <role>"}`（REST）/ HTML 403 页（UI）；仅多用户模式可达（单 token 恒超管、无鉴权信任态放行——现状零漂移）。
+- **actor 审计**（R-M9-5）：有身份模式 versions/events 一律记 `human:<user>`（真实身份以 token 解析为准，**不可伪造**——`x-lingtai-actor` 头与 UI 表单 `actor` 字段在该模式下被忽略）；无鉴权部署头/表单仍生效（M8 前行为兼容）。单 token 模式身份为 `default` → `human:default`。
+
+**MCP 面**（v1 已知边界）：`lingtai local` 网关与 CLI 直连 REST 的 MCP 工具走 `/api/*`——矩阵全量生效；serve 直挂的 `/mcp`（streamable-http）过 token 门（401），但 rmcp 会话层不携带逐请求身份，scope 矩阵不逐工具判定——多用户部署请把 MCP 消费收敛到 `lingtai local` 网关（stdio→REST 注入凭证），或为 `/mcp` 配置受信成员专用 token。
 
 **默认策略**（无 ACL 行时；显式行覆盖默认）：
 
@@ -565,4 +585,4 @@ PUT /api/acl/team:eng  {"user":"bob",  "role":"writer"}   # 写入 + 编辑
 # personal:<user> 不落行 → 默认仅本人 admin（私有），无需逐人配置
 ```
 
-注意：ACL 的 `user` 须匹配身份配置里的 username（白名单同口径校验）；为不存在于 `[auth] tokens` 的用户名落行是惰性行（无 token 解析到它，不生效）。角色矩阵的**执行面**（REST 全 handler / MCP / UI 表单按 scope 与矩阵检查、403 越权响应）在 M9 后续任务落地——本节先交付存储 + 管理面 + 判定函数。
+注意：ACL 的 `user` 须匹配身份配置里的 username（白名单同口径校验）；为不存在于 `[auth] tokens` 的用户名落行是惰性行（无 token 解析到它，不生效）。执行面（上表矩阵）自 M9-T3 起全端点生效：越权操作得 403（`{"error":"forbidden for scope <s> as <role>"}`；UI 面为同判 HTML 403 页），无鉴权/单 token 部署不受影响（信任态放行 / 恒超管——行为零漂移）。
