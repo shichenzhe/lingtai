@@ -1,0 +1,543 @@
+//! M8-T1 鉴权中间件 + UI login 流集成测试（oneshot 驱动真实 router，
+//! 与 tests/serve.rs 同一断言口径；tempdir 作 data_dir）。
+//!
+//! 计划矩阵：鉴权关 = 现状全通（零旁路开销，/login 路由不存在）；
+//! 开 = ①无凭证 /api/* 与 /mcp 401、UI GET 302→/login、UI POST 401
+//! ②Bearer / X-Lingtai-Token / cookie 三通道各自通过
+//! ③?token= 换 cookie 流（Set-Cookie 属性断言 + 回跳）
+//! ④错 token 401/302 不换 cookie ⑤恒时比较（等长错串/不等长错串均拒）。
+
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{StatusCode, header};
+use lingtai_core::Lingtai;
+use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_serve::{AppState, build_router, build_router_with_auth};
+use tower::ServiceExt;
+
+/// 测试期望 token（15 字符——⑤等长错串只改末位）。
+const TOKEN: &str = "sekret-token-m8";
+/// 与 TOKEN 等长的错串（恒时比较：等长不短路、不放过）。
+const WRONG_SAME_LEN: &str = "sekret-token-m9";
+/// 不等长错串（长度差折叠进比较累加器，同样拒绝）。
+const WRONG_SHORT: &str = "sekret";
+
+/// 测试数据目录守卫（同 tests/serve.rs：tantivy 收尾线程异步，小步重试清理）。
+struct DataDir {
+    inner: Option<tempfile::TempDir>,
+}
+
+impl DataDir {
+    fn new() -> DataDir {
+        DataDir {
+            inner: Some(tempfile::tempdir().unwrap()),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.inner.as_ref().unwrap().path()
+    }
+}
+
+impl Drop for DataDir {
+    fn drop(&mut self) {
+        let p = self.inner.take().unwrap().keep();
+        for attempt in 0..40 {
+            match std::fs::remove_dir_all(&p) {
+                Ok(()) => return,
+                Err(e) if attempt == 39 => {
+                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            }
+        }
+    }
+}
+
+fn test_state(dir: &Path) -> AppState {
+    let lt = Arc::new(Lingtai::open(dir).unwrap());
+    let backend = Arc::new(DirectBackend {
+        lt: lt.clone(),
+        default_scope: "personal:hjx".into(),
+    });
+    AppState {
+        lt,
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:hjx".into(),
+        },
+    }
+}
+
+/// 任意 method + 头 + body 的请求。
+async fn req(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> axum::http::Response<Body> {
+    let mut b = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    app.clone()
+        .oneshot(b.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn body_string(body: Body) -> String {
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+/// 鉴权开 + 预置一条 active 记忆（详情页/表单路径用），返回 (router, id)。
+async fn authed_app_with_memory(dir: &Path) -> (axum::Router, String) {
+    let state = test_state(dir);
+    let m = state
+        .lt
+        .add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: Some("m8 鉴权测试".into()),
+            body: "m8 auth middleware test body".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    (build_router_with_auth(state, Some(TOKEN.to_string())), m.id)
+}
+
+// ---- 鉴权关：现状逐行为零漂移（含 /login 路由不存在） ----
+
+#[tokio::test]
+async fn auth_off_state_current_behavior_untouched() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+
+    // 全端点无凭证直通（现状=鉴权关，中间件未挂）
+    assert_eq!(
+        req(&app, "GET", "/", &[], "").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        req(&app, "GET", "/api/index?max_lines=1", &[], "")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    // /login 路由关态不存在（404）——新增端点本身也是行为变化，关态不得出现
+    assert_eq!(
+        req(&app, "GET", "/login", &[], "").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    // POST 无凭证不再是 401（空 body 4xx 属既有提取器行为，但绝非鉴权拒绝）
+    let resp = req(
+        &app,
+        "POST",
+        "/api/memories",
+        &[("content-type", "application/json")],
+        "",
+    )
+    .await;
+    assert!(
+        resp.status().is_client_error() && resp.status() != StatusCode::UNAUTHORIZED,
+        "关态 POST 不受鉴权影响，实际 {}",
+        resp.status()
+    );
+}
+
+// ---- ① 开态无凭证：401 / 302 矩阵 ----
+
+#[tokio::test]
+async fn auth_on_unauthenticated_rejected() {
+    let dir = DataDir::new();
+    let app = build_router_with_auth(test_state(dir.path()), Some(TOKEN.to_string()));
+
+    // /api/*：GET 与 POST 一律 401，带 WWW-Authenticate: Bearer
+    for method in ["GET", "POST"] {
+        let resp = req(&app, method, "/api/index", &[], "").await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{method} /api/*");
+        assert_eq!(
+            resp.headers()
+                .get(header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer"),
+            "{method} /api/* 401 应带 WWW-Authenticate"
+        );
+    }
+
+    // /mcp 401（协议形状的 initialize POST 在中间件层即被拒）
+    let resp = req(
+        &app,
+        "POST",
+        "/mcp",
+        &[
+            ("content-type", "application/json"),
+            ("accept", "application/json, text/event-stream"),
+        ],
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // UI GET 无凭证 → 302 /login，且引导响应不下发 cookie
+    for uri in ["/", "/review", "/stats"] {
+        let resp = req(&app, "GET", uri, &[], "").await;
+        assert_eq!(resp.status(), StatusCode::FOUND, "{uri}");
+        assert_eq!(
+            resp.headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/login"),
+            "{uri} 应 302 到 /login"
+        );
+        assert!(
+            resp.headers().get(header::SET_COOKIE).is_none(),
+            "{uri} 引导 302 不得下发 cookie"
+        );
+    }
+
+    // UI POST 无凭证 → 401
+    assert_eq!(
+        req(
+            &app,
+            "POST",
+            "/ui/memories/01TEST/edit",
+            &[("content-type", "application/x-www-form-urlencoded")],
+            "body=x"
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // /login 提示页公开（零数据）：200 且含 ?token= 用法说明
+    let resp = req(&app, "GET", "/login", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp.into_body()).await;
+    assert!(body.contains("?token="), "提示页应含 ?token= 用法：{body}");
+}
+
+// ---- ② 三通道各自通过（R-M8-2：并列无短路） ----
+
+#[tokio::test]
+async fn auth_on_three_channels_pass() {
+    let dir = DataDir::new();
+    let (app, id) = authed_app_with_memory(dir.path()).await;
+
+    // Bearer（scheme 大小写不敏感）；通过后既有 /api 响应头不丢（层序：auth 外层）
+    let resp = req(
+        &app,
+        "GET",
+        "/api/index",
+        &[("authorization", &format!("Bearer {TOKEN}"))],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-lingtai-storage")
+            .and_then(|v| v.to_str().ok()),
+        Some("sqlite"),
+        "鉴权通过后 x-lingtai-storage 头应照常在位"
+    );
+    assert_eq!(
+        req(
+            &app,
+            "GET",
+            "/api/index",
+            &[("authorization", &format!("bearer {TOKEN}"))],
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::OK,
+        "Bearer scheme 大小写不敏感"
+    );
+
+    // X-Lingtai-Token
+    assert_eq!(
+        req(&app, "GET", "/api/index", &[("x-lingtai-token", TOKEN)], "")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // cookie（UI 通道）：独立/混在其他 cookie 中都命中
+    assert_eq!(
+        req(
+            &app,
+            "GET",
+            "/",
+            &[("cookie", &format!("lingtai_auth={TOKEN}"))],
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        req(
+            &app,
+            "GET",
+            "/",
+            &[("cookie", &format!("a=1; lingtai_auth={TOKEN}; b=2"))],
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    // /mcp 经 Bearer 过中间件：initialize 200 + 会话 id（协议面不因鉴权受损）
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
+    let resp = req(
+        &app,
+        "POST",
+        "/mcp",
+        &[
+            ("authorization", &format!("Bearer {TOKEN}")),
+            ("content-type", "application/json"),
+            ("accept", "application/json, text/event-stream"),
+        ],
+        init,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers().get("mcp-session-id").is_some(),
+        "带 Bearer 的 MCP initialize 应正常建会话"
+    );
+
+    // UI POST 带 cookie → 不再 401（active→conflict 合法翻转，303 PRG）
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/ui/memories/{id}/status"),
+        &[
+            ("cookie", &format!("lingtai_auth={TOKEN}")),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        "status=conflict&actor=human:ui",
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::SEE_OTHER,
+        "cookie 通道 UI POST 应通过"
+    );
+}
+
+// ---- ③ ?token= 换 cookie 流（Set-Cookie 属性 + 回跳） ----
+
+#[tokio::test]
+async fn auth_on_token_query_exchange() {
+    let dir = DataDir::new();
+    let (app, id) = authed_app_with_memory(dir.path()).await;
+
+    // 详情页带有效 ?token= → 302 回原路径（token 剥离）+ Set-Cookie 全属性
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/memories/{id}?token={TOKEN}"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(
+        resp.headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("/memories/{id}").as_str()),
+        "回跳应剥离 token 参数"
+    );
+    assert_eq!(
+        resp.headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("lingtai_auth={TOKEN}; HttpOnly; SameSite=Lax; Path=/").as_str()),
+        "Set-Cookie 应含 HttpOnly/SameSite=Lax/Path=/ 全属性"
+    );
+
+    // 换得的 cookie 能过鉴权（首页 200）
+    assert_eq!(
+        req(
+            &app,
+            "GET",
+            "/",
+            &[("cookie", &format!("lingtai_auth={TOKEN}"))],
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    // 其他查询参数保留、token 剥离（token 在首）
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/?token={TOKEN}&q=%E7%81%B5"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(
+        resp.headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/?q=%E7%81%B5")
+    );
+
+    // token-only 查询串：回跳无尾随 ?
+    let resp = req(&app, "GET", &format!("/review?token={TOKEN}"), &[], "").await;
+    assert_eq!(
+        resp.headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/review")
+    );
+
+    // /login 带有效 token → cookie + 回首页（已登录不再停在提示页）
+    let resp = req(&app, "GET", &format!("/login?token={TOKEN}"), &[], "").await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(
+        resp.headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/")
+    );
+    assert!(resp.headers().get(header::SET_COOKIE).is_some());
+
+    // POST 不走 ?token= 换 cookie（表单/JSON body 不会被 302 重放）→ 401
+    assert_eq!(
+        req(
+            &app,
+            "POST",
+            &format!("/ui/memories/{id}/status?token={TOKEN}"),
+            &[("content-type", "application/x-www-form-urlencoded")],
+            "status=conflict"
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+// ---- ④⑤ 错 token：等长/不等长都拒，不换 cookie ----
+
+#[tokio::test]
+async fn auth_on_wrong_token_rejected() {
+    let dir = DataDir::new();
+    let (app, _id) = authed_app_with_memory(dir.path()).await;
+
+    // ⑤ 等长错串（恒时比较不放过）与不等长错串：三通道各自 401
+    for wrong in [WRONG_SAME_LEN, WRONG_SHORT, &format!("{TOKEN}x")] {
+        assert_eq!(
+            req(
+                &app,
+                "GET",
+                "/api/index",
+                &[("authorization", &format!("Bearer {wrong}"))],
+                ""
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED,
+            "Bearer 错串 {wrong:?} 应 401"
+        );
+        assert_eq!(
+            req(&app, "GET", "/api/index", &[("x-lingtai-token", wrong)], "")
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "X-Lingtai-Token 错串 {wrong:?} 应 401"
+        );
+    }
+
+    // cookie 错：UI GET → 302 /login 且不下发 cookie（不换 cookie）
+    let resp = req(
+        &app,
+        "GET",
+        "/",
+        &[("cookie", &format!("lingtai_auth={WRONG_SAME_LEN}"))],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(
+        resp.headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/login")
+    );
+    assert!(
+        resp.headers().get(header::SET_COOKIE).is_none(),
+        "错 cookie 不得下发新 cookie"
+    );
+
+    // ?token= 错 → 同未认证（UI GET 302 /login，不换 cookie）
+    let resp = req(&app, "GET", &format!("/?token={WRONG_SAME_LEN}"), &[], "").await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(
+        resp.headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/login")
+    );
+    assert!(resp.headers().get(header::SET_COOKIE).is_none());
+
+    // POST Bearer 错 → 401
+    assert_eq!(
+        req(
+            &app,
+            "POST",
+            "/api/memories",
+            &[
+                ("authorization", &format!("Bearer {WRONG_SHORT}")),
+                ("content-type", "application/json"),
+            ],
+            r#"{"type":"feedback","body":"x"}"#
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+// ---- 空配置 token：中间件兜底永不匹配（run() 侧启动已对空串报错） ----
+
+#[tokio::test]
+async fn auth_on_empty_configured_token_denies_all() {
+    let dir = DataDir::new();
+    let app = build_router_with_auth(test_state(dir.path()), Some(String::new()));
+
+    assert_eq!(
+        req(&app, "GET", "/api/index", &[], "").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    // 空 Bearer（"Bearer "）也不得匹配空期望（否则"配了空串"变成全放行）
+    assert_eq!(
+        req(
+            &app,
+            "GET",
+            "/api/index",
+            &[("authorization", "Bearer ")],
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}

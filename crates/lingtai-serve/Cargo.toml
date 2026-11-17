@@ -17,6 +17,8 @@ serde_json.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
+# 查询串拆解（?token= 换 cookie 流；axum 传递依赖已在树内，零新增代码）
+form_urlencoded = "1.2"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

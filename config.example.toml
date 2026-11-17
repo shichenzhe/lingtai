@@ -3,6 +3,13 @@
 # 任何生效键都会弄破冻结验收；新能力只以注释示例（如 M3 的 [storage] backend）。
 [server]
 bind = "0.0.0.0:8420"
+# Token 鉴权（M8，整键可选——冻结契约：本文件零新增生效键，只注释示例）：
+# 缺省不写 = 鉴权关闭（内网信任期，现状行为）；写入非空值 = 全端点
+# （REST /api、MCP /mcp、Web UI）要求 token——REST/MCP 客户端带
+# Authorization: Bearer <t> 或 X-Lingtai-Token: <t> 头；浏览器在任意页
+# 地址后加 ?token=<t> 访问一次即换 HttpOnly cookie。生成建议
+# openssl rand -hex 32；空串启动报错（配置错误不得静默）。详见 README 安全节。
+# auth_token = "change-me-openssl-rand-hex-32"
 
 [storage]
 data_dir = "./data"

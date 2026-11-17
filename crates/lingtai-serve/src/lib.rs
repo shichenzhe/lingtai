@@ -1,10 +1,13 @@
 //! lingtai-serve：axum REST（`/api`）+ 只读 UI（`/`、`/memories/{id}`）
 //! + MCP streamable-http 挂载（`/mcp`，rmcp `StreamableHttpService`）
-//! + 快照备份循环。
+//! + 快照备份循环
+//! + Token 鉴权中间件（M8：`[server] auth_token` 配置时全端点鉴权，
+//!   缺省关闭零旁路，见 [`auth`]）。
 //!
 //! 日志初始化（tracing_subscriber）在 CLI 侧完成，本 crate 只发事件不 init。
 
 pub mod api;
+pub mod auth;
 pub mod backup;
 pub mod dream_sched;
 pub mod ui;
@@ -79,6 +82,10 @@ pub struct DreamCfg {
 #[serde(default)]
 pub struct ServerCfg {
     pub bind: String,
+    /// Token 鉴权（M8，R-M8-1）：缺省 `None` = 关闭（内网信任期零迁移
+    /// 成本，现状兼容）；`Some(非空)` = 全端点鉴权（REST `/api/*`、MCP
+    /// `/mcp`、UI——见 [`crate::auth`]）。空串视为配置错误（启动报错）。
+    pub auth_token: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -154,6 +161,7 @@ impl Default for ServerCfg {
     fn default() -> Self {
         Self {
             bind: "0.0.0.0:8420".into(),
+            auth_token: None,
         }
     }
 }
@@ -220,7 +228,21 @@ impl Clone for AppState {
 }
 
 /// 组装完整 router：REST + UI + `/mcp`（streamable http）。
+///
+/// 鉴权关闭便捷入口（现状=M1 行为）：见 [`build_router_with_auth`]。
 pub fn build_router(state: AppState) -> axum::Router {
+    build_router_with_auth(state, None)
+}
+
+/// 组装带 Token 鉴权的完整 router（M8-T1）。
+///
+/// - `auth_token = None`：**不挂鉴权中间件**——与 M1 起的现状逐字节一致
+///   （零旁路开销；`/login` 路由也不存在）；
+/// - `Some(token)`：`/login` 提示页（公开、零数据）入路由 + 鉴权中间件
+///   挂在最外层（layer 在所有路由注册**之后**添加=最外层，请求先进
+///   鉴权再进既有 `/api/*` storage 头层/处理器/UI/`/mcp` 的
+///   `route_service` 挂载——`route_service` 先注册后加 layer 即被覆盖）。
+pub fn build_router_with_auth(state: AppState, auth_token: Option<String>) -> axum::Router {
     let st = Arc::new(state);
     // MCP：每会话一个 MemServer 实例（backend 共享同一 Arc）
     let mcp = {
@@ -237,7 +259,7 @@ pub fn build_router(state: AppState) -> axum::Router {
             StreamableHttpServerConfig::default(),
         )
     };
-    api::router()
+    let router = api::router()
         // M4-B3（R-M4-2）：/api/* 统一注入只读响应头 x-lingtai-storage
         // （sqlite|postgres，doctor 后端探测）；只挂 api 子路由——UI 与
         // /mcp 不带，只增不改向后兼容
@@ -246,8 +268,14 @@ pub fn build_router(state: AppState) -> axum::Router {
             api::storage_header_mw,
         ))
         .merge(ui::router())
-        .route_service("/mcp", mcp)
-        .with_state(st)
+        .route_service("/mcp", mcp);
+    match auth_token {
+        Some(token) => router
+            .route("/login", axum::routing::get(auth::login_page))
+            .layer(axum::middleware::from_fn_with_state(token, auth::auth_mw)),
+        None => router,
+    }
+    .with_state(st)
 }
 
 /// 启动时打印 LLM 能力就绪/缺失（M2）：`info!` 就绪、`warn!` 关闭原因。
@@ -272,6 +300,25 @@ pub fn log_llm_capabilities(cfg: &ServeConfig) {
             tracing::info!(base_url = %c.base_url, "llm.reranker ready (TEI /rerank)");
         }
         None => tracing::warn!("精排关闭：未配置 llm.reranker（可选能力，不影响检索）"),
+    }
+}
+
+/// 鉴权 token 生效值（M8-T1，`run()` 启动消费）：
+/// - `None` → `None`（关闭，不打日志——现状兼容）；
+/// - `Some(非空)` → `Some(token)` + `info!` 一行 `"auth enabled (token auth)"`；
+/// - `Some("")` → 明确报错（空串=配了却等于没配的最糟状态，不得静默
+///   当关闭或当开启处理——中间件侧另有空串永不匹配的兜底）。
+fn effective_auth_token(cfg: &ServeConfig) -> anyhow::Result<Option<String>> {
+    match cfg.server.auth_token.as_deref() {
+        None => Ok(None),
+        Some("") => anyhow::bail!(
+            "server.auth_token 为空串：开启鉴权请配置非空 token\
+             （openssl rand -hex 32），或整键删除回到关闭态"
+        ),
+        Some(t) => {
+            tracing::info!("auth enabled (token auth)");
+            Ok(Some(t.to_string()))
+        }
     }
 }
 
@@ -403,6 +450,9 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     log_llm_capabilities(&cfg);
     let (lt, kind) = open_lingtai(&cfg).await?;
     log_storage_capabilities(kind);
+    // Token 鉴权（M8-T1）：开 → 能力日志一行（info）；关 → 不打（现状
+    // 兼容）；空串 = 配置错误，明确报错退出（"配了却等于没配"是最糟状态）
+    let auth_token = effective_auth_token(&cfg)?;
     // 向量召回 / 精排（M2-9）：按配置注入门面。降级铁则：段缺失=能力关闭；
     // 配置非法（如坏 URL）按能力关闭处理（单次 warn，不阻断启动）。
     if let Some(c) = &cfg.llm.embedding {
@@ -445,7 +495,7 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     };
     let lt_for_backup = Arc::clone(&state.lt);
     dream_sched::spawn_dream_scheduler(state.clone(), &cfg);
-    let app = build_router(state);
+    let app = build_router_with_auth(state, auth_token);
 
     let listener = tokio::net::TcpListener::bind(&cfg.server.bind)
         .await
@@ -600,6 +650,36 @@ mod tests {
              model = \"bge-m3\"\ndims = 768\n",
         );
         assert_eq!(cfg.llm.embedding.as_ref().unwrap().dims, Some(768));
+    }
+
+    // ---- M8-T1：[server] auth_token 配置面 + 生效值校验 ----
+
+    /// auth_token 可选：缺省/段缺失 = None（鉴权关闭，现状兼容）；显式给值生效。
+    #[test]
+    fn config_auth_token_optional() {
+        assert_eq!(ServeConfig::default().server.auth_token, None);
+        let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
+        assert_eq!(cfg.server.auth_token, None);
+        let cfg = parse_cfg("[server]\nauth_token = \"tok-m8\"\n");
+        assert_eq!(cfg.server.auth_token.as_deref(), Some("tok-m8"));
+        assert_eq!(cfg.server.bind, "0.0.0.0:8420", "未给键取缺省");
+    }
+
+    /// 生效值三态：None 放行、非空通过、空串明确报错（文案指引自助修复）。
+    #[test]
+    fn effective_auth_token_validation() {
+        let mut cfg = ServeConfig::default();
+        assert_eq!(effective_auth_token(&cfg).unwrap(), None);
+        cfg.server.auth_token = Some("tok-m8".into());
+        assert_eq!(
+            effective_auth_token(&cfg).unwrap().as_deref(),
+            Some("tok-m8")
+        );
+        cfg.server.auth_token = Some(String::new());
+        let err = effective_auth_token(&cfg).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("auth_token"), "{msg}");
+        assert!(msg.contains("空串"), "{msg}");
     }
 
     // ---- M5-T1：[search] 检索加权配置 ----

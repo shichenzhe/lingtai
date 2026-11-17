@@ -91,7 +91,8 @@ table.fields th { width: 8rem; }
 pre.body { white-space: pre-wrap; background: color-mix(in srgb, currentColor 6%, transparent); padding: .8rem; }
 </style>"#;
 
-fn page(title: &str, body: &str) -> String {
+/// 页面骨架（UI 各页与 auth 的 `/login` 提示页共用：统一 `<style>` 与导航）。
+pub(crate) fn page(title: &str, body: &str) -> String {
     format!(
         "<!doctype html>\n<html lang=\"zh\">\n<head>\n<meta charset=\"utf-8\">\n\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\

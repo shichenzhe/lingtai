@@ -138,6 +138,8 @@ lingtai watch --dir /path/to/dir --debounce-ms 2000 --pull-secs 30
 ```toml
 [server]
 bind = "0.0.0.0:8420"     # 监听地址
+# auth_token = "<长随机串>" # Token 鉴权（M8）：缺省不写 = 关闭（现状兼容）；
+#                           # 写入非空值 = 全端点鉴权（见"安全：Token 鉴权"节）
 
 [storage]
 backend = "sqlite"        # 存储后端（M3-4）：sqlite（缺省）| postgres（团队部署）
@@ -419,3 +421,24 @@ max_pool = 8
 - 启动能力日志一行：`storage=postgres vectors=pgvector`（sqlite 侧为 `storage=sqlite vectors=sqlite-vec`）——后端在用哪个引擎看这行日志；注意日志缺省 `warn` 级，该行需 `lingtai serve -l info`（或 `--log-level info`）启动才可见。`lingtai doctor` 亦可探测后端（M4 起：`/api/*` 响应头 `x-lingtai-storage` → 输出一行后端显示，只读头向后兼容，见"混合检索与向量召回"节）。
 - 快照产物按后端命名：sqlite `backups/lingtai-*.db`（`VACUUM INTO`）、postgres `backups/lingtai-*.dump`（`pg_dump -Fc`）；备份轮转对两种后缀统一计数（sqlite→pg 迁移期同目录共存也不漏删）。两后端同走"临时名 + rename"原子写（M6-B2）：强退至多留 `.tmp` 残留（启动清扫，恢复只认正式名）。
 - `[llm.embedding] dims`（可选，缺省 1024 = bge-m3 口径）传给两后端建/校验向量表（R-M3-6）：维度在开库时固定，查询向量与库内不符明确报错；**须与嵌入模型实际输出一致**，否则嵌入写入被拒。切维度需重建向量缓存（M4-A1 自愈：sqlite 删 `mem_vec` / PG `DROP TABLE memory_vectors` 后重启即按新 dims 补建空表，`lingtai embed` 回填）。
+
+## 安全：Token 鉴权（M8，初稿）
+
+LingTai 面向内网部署：**默认零鉴权**（内网信任期零迁移成本，M1 起现状行为不变）；跨网段暴露或不可信网络可达前，先开 Token 鉴权：
+
+```toml
+[server]
+bind = "0.0.0.0:8420"
+auth_token = "<长随机串>"   # 缺省不写 = 鉴权关闭；空串启动明确报错（配置错误不得静默）
+```
+
+- **覆盖面**：开启后除 `/login` 提示页（公开、零数据）外**无任何端点豁免**——REST `/api/*`、MCP `/mcp`、Web UI 全部要求 token。启动日志出现 `auth enabled (token auth)` 一行（info 级）；关闭态不打该行、行为与既往逐字节一致。
+- **凭证通道**（三通道并列，任一命中即过；服务端恒时比较，时序不泄露命中通道）：
+  - `Authorization: Bearer <token>`——REST / MCP 客户端（推荐）；
+  - `X-Lingtai-Token: <token>`——REST / MCP 客户端（不便设 Authorization 头时的等价通道）；
+  - cookie `lingtai_auth`——UI 专属（HttpOnly + SameSite=Lax；MCP 协议面不走 cookie）。
+- **UI 登录流**（零 JS）：浏览器首次访问任意页被 302 到 `/login`（静态提示页，说明用法与 token 来源=serve 配置）；在任意页地址后带 `?token=<token>` 访问 → 验证通过即 Set-Cookie 并 302 回原页面（token 参数剥离、其余查询参数保留），本会话免带。POST 永不换 cookie（表单/JSON body 不会被 302 重放）——无凭证 POST 一律 401。
+- **token 生成**：`openssl rand -hex 32`（或等长随机 hex/base64url）。避免 URL/Cookie 非安全字符（空格、分号、非 ASCII）——含非法字符时登录 cookie 无法下发（启动后 warn）。
+- **轮换**：token 只存于 serve 配置，改配置重启即生效；cookie 持有者随旧 token 失效被重新引导到 `/login`。
+- **传输注意**：token 明文 HTTP 仅限可信内网；跨网段请置于 TLS 反代（nginx/caddy 等）之后（`?token=` 与 Bearer 头均不构成链路加密）。`?token=` 会短暂出现在服务端访问日志/浏览器历史中——这是零 JS 换 cookie 的取舍，一次换取后即转入 HttpOnly cookie。
+- **客户端注入**（M8 后续任务）：CLI / `lingtai local` 网关 / Claude Code hooks 将支持 `LINGTAI_TOKEN` 环境变量与 `[client] auth_token` 配置注入。
