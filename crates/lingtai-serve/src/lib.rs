@@ -303,11 +303,15 @@ pub fn log_llm_capabilities(cfg: &ServeConfig) {
     }
 }
 
-/// 鉴权 token 生效值（M8-T1，`run()` 启动消费）：
+/// 鉴权 token 生效值（M8-T1，`run()` 启动消费；M8-T3 起加字符集校验）：
 /// - `None` → `None`（关闭，不打日志——现状兼容）；
-/// - `Some(非空)` → `Some(token)` + `info!` 一行 `"auth enabled (token auth)"`；
+/// - `Some(非空)` → 字符集校验（见 [`valid_auth_token_charset`]）→
+///   `Some(token)` + `info!` 一行 `"auth enabled (token auth)"`；
 /// - `Some("")` → 明确报错（空串=配了却等于没配的最糟状态，不得静默
-///   当关闭或当开启处理——中间件侧另有空串永不匹配的兜底）。
+///   当关闭或当开启处理——中间件侧另有空串永不匹配的兜底）；
+/// - `Some(含非法字符)` → 明确报错（T1 评审 Minor 1：分号会让 cookie 值
+///   首处分号截断 → 登录静默失败；空格/控制字符/非 ASCII 走 Set-Cookie
+///   构造 warn——配置错误不得静默，铁则）。
 fn effective_auth_token(cfg: &ServeConfig) -> anyhow::Result<Option<String>> {
     match cfg.server.auth_token.as_deref() {
         None => Ok(None),
@@ -316,10 +320,25 @@ fn effective_auth_token(cfg: &ServeConfig) -> anyhow::Result<Option<String>> {
              （openssl rand -hex 32），或整键删除回到关闭态"
         ),
         Some(t) => {
+            anyhow::ensure!(
+                valid_auth_token_charset(t),
+                "server.auth_token 含非法字符（允许：ASCII 字母数字与 -._~+/=）：\
+                 分号会截断 cookie 值致登录静默失败，空格/控制字符/非 ASCII\
+                 无法构造 Set-Cookie 头。请改用 openssl rand -hex 32 生成的 token"
+            );
             tracing::info!("auth enabled (token auth)");
             Ok(Some(t.to_string()))
         }
     }
+}
+
+/// token 字符集白名单（M8-T3）：ASCII 字母数字 + `-._~+/=`（URL/Cookie
+/// 安全子集——`openssl rand -hex 32` / base64url 天然在列）。分号（cookie
+/// 值定界符）、空格/控制字符/非 ASCII（HeaderValue 非法）、逗号/引号等
+/// 一概拒绝，校验前移到启动（配置错误不得静默）。
+fn valid_auth_token_charset(t: &str) -> bool {
+    t.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-._~+/=".contains(c))
 }
 
 /// 存储后端种类（M3-4 工厂分流结果；启动能力日志与测试共用）。
@@ -680,6 +699,50 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("auth_token"), "{msg}");
         assert!(msg.contains("空串"), "{msg}");
+    }
+
+    /// 字符集校验（M8-T3，T1 评审 Minor 1）：分号/空格/逗号/引号/反斜杠/
+    /// 控制字符/非 ASCII 一律启动明确报错（文案指引用 openssl 生成）；
+    /// hex / base64url 天然在白名单内通过。
+    #[test]
+    fn effective_auth_token_rejects_unsafe_charset_at_startup() {
+        // 合法：hex、base64（含 +/=）、base64url、点划线波浪线
+        for ok in [
+            "09afAF0182fedcba9876abcdef0123456789abcdef0123456789abcdef012345",
+            "tok-m8",
+            "abcDEF012._~+/=-",
+        ] {
+            let mut cfg = ServeConfig::default();
+            cfg.server.auth_token = Some(ok.into());
+            assert_eq!(
+                effective_auth_token(&cfg).unwrap().as_deref(),
+                Some(ok),
+                "{ok} 应通过字符集校验"
+            );
+        }
+        // 非法：分号（cookie 截断 → 登录静默失败）、空格/制表、控制字符、
+        // 非 ASCII、逗号/引号/反斜杠/冒号等白名单外可见字符
+        for bad in [
+            "tok;injected",
+            "tok with space",
+            "tok\twith\ttab",
+            "tok\u{7}bell",
+            "token-中文",
+            "a,b",
+            "\"quoted\"",
+            "back\\slash",
+            "host:port",
+        ] {
+            let mut cfg = ServeConfig::default();
+            cfg.server.auth_token = Some(bad.into());
+            let err = effective_auth_token(&cfg).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("非法字符"), "{bad}: {msg}");
+            assert!(
+                msg.contains("openssl rand -hex 32"),
+                "{bad}: 文案须指引自助修复：{msg}"
+            );
+        }
     }
 
     // ---- M5-T1：[search] 检索加权配置 ----

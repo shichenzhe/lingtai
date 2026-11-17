@@ -709,13 +709,16 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// 衰减级（dream decay，M7）扫描窗口：三衰减型 + active + 距上次访问
-    /// 超龄（NULL last_accessed 回落 created_at——COALESCE 同语义）。cutoff
+    /// 衰减级（dream decay，M7）扫描窗口（M8-T3 起带 ULID 游标，R-M8-4）：
+    /// 三衰减型 + active + 距上次访问超龄（NULL last_accessed 回落
+    /// created_at——COALESCE 同语义）+ id > after（None 从头扫）。cutoff
     /// 与库内时间戳同形（RFC3339 定长纳秒串），字典序 = 时间序。
-    /// user/feedback 在 SQL 层即排除（铁则：永不衰减）。
+    /// user/feedback 在 SQL 层即排除（铁则：永不衰减）。排序 id ASC
+    /// （ULID 字典序 = 时间序——游标分页键，跨轮分页稳定）。
     pub(crate) fn stale_memories(
         &self,
         older_than_days: u64,
+        after: Option<&str>,
         limit: u32,
     ) -> anyhow::Result<Vec<Memory>> {
         let cutoff = (chrono::Utc::now() - chrono::TimeDelta::days(older_than_days as i64))
@@ -727,9 +730,10 @@ impl SqliteStore {
                AND status = 'active'
                AND ((last_accessed_at IS NOT NULL AND last_accessed_at < ?1)
                     OR (last_accessed_at IS NULL AND created_at < ?1))
-             ORDER BY COALESCE(last_accessed_at, created_at) ASC, id ASC LIMIT ?2"
+               AND (?2 IS NULL OR id > ?2)
+             ORDER BY id ASC LIMIT ?3"
         ))?;
-        let rows = stmt.query_map(params![cutoff, limit], row_to_memory)?;
+        let rows = stmt.query_map(params![cutoff, after, limit], row_to_memory)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -1221,10 +1225,13 @@ impl StoreBackend for SqliteStore {
     async fn stale_memories(
         &self,
         older_than_days: u64,
+        after: Option<&str>,
         limit: u32,
     ) -> anyhow::Result<Vec<Memory>> {
         let store = self.clone();
-        on_blocking_pool(move || store.stale_memories(older_than_days, limit)).await
+        let after = after.map(str::to_string);
+        on_blocking_pool(move || store.stale_memories(older_than_days, after.as_deref(), limit))
+            .await
     }
 
     async fn adjust_confidence(&self, id: &str, new_v: f64) -> anyhow::Result<Memory> {
@@ -1918,8 +1925,8 @@ mod tests {
     }
 
     /// M7 衰减级窗口：三型 + active + 超龄（last_accessed 优先、NULL 回落
-    /// created_at）；user/feedback/pending/conflict/fresh 排除；最陈旧在前
-    /// （COALESCE ASC）；LIMIT 生效。
+    /// created_at）；user/feedback/pending/conflict/fresh 排除；id ASC
+    /// （M8-T3 游标分页键）；LIMIT 与 after 游标生效。
     #[test]
     fn stale_memories_filters_types_statuses_age_and_orders() {
         let s = tmp_store();
@@ -1984,26 +1991,48 @@ mod tests {
         s.set_status(&old_conflict.id, MemoryStatus::Conflict, "t", "seed")
             .unwrap();
 
-        assert!(s.stale_memories(90, 0).unwrap().is_empty(), "limit=0 → 空");
-        let one = s.stale_memories(90, 1).unwrap();
-        assert_eq!(one.len(), 1);
-        assert_eq!(one[0].id, older_sem.id, "LIMIT 生效（最陈旧在前）");
-        let all = s.stale_memories(90, 100).unwrap();
+        assert!(
+            s.stale_memories(90, None, 0).unwrap().is_empty(),
+            "limit=0 → 空"
+        );
+        let one = s.stale_memories(90, None, 1).unwrap();
+        assert_eq!(one.len(), 1, "LIMIT 生效");
+        let all = s.stale_memories(90, None, 100).unwrap();
+        // id ASC（ULID 字典序 = 时间序——M8-T3 游标分页键）
+        let mut window_ids = vec![
+            older_sem.id.as_str(),
+            old_epis.id.as_str(),
+            old_proc.id.as_str(),
+        ];
+        window_ids.sort_unstable();
         assert_eq!(
             all.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-            vec![
-                older_sem.id.as_str(),
-                old_epis.id.as_str(),
-                old_proc.id.as_str()
-            ],
-            "三型 + active + 超龄才进窗口；COALESCE(last_accessed, created) ASC 排序"
+            window_ids,
+            "三型 + active + 超龄才进窗口；id ASC 排序（游标分页键）"
+        );
+        assert_eq!(
+            one[0].id, window_ids[0],
+            "limit=1 取 id 升序首位（M8-T3 起按游标序而非陈旧度）"
+        );
+        // 游标分页（M8-T3）：after 之后扫，窗口按 id 推进
+        let page2 = s.stale_memories(90, Some(window_ids[0]), 100).unwrap();
+        assert_eq!(
+            page2.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            &window_ids[1..],
+            "after 游标之后 → 剩余两条"
         );
         assert!(
-            s.stale_memories(400, 100).unwrap().is_empty(),
+            s.stale_memories(90, Some(window_ids[2]), 100)
+                .unwrap()
+                .is_empty(),
+            "游标越过窗口末条 → 空（扫尽）"
+        );
+        assert!(
+            s.stale_memories(400, None, 100).unwrap().is_empty(),
             "无超 400 天者 → 空（窗口按龄过滤）"
         );
         // 排除项显式对照（铁则两型 + 非 active 两条 + 新记忆）
-        let all = s.stale_memories(90, 100).unwrap();
+        let all = s.stale_memories(90, None, 100).unwrap();
         let ids: Vec<&str> = all.iter().map(|m| m.id.as_str()).collect();
         for excluded in [
             &old_user.id,

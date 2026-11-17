@@ -659,12 +659,15 @@ impl StoreBackend for PgStore {
         rows.iter().map(row_to_memory).collect()
     }
 
-    /// 衰减级（dream decay，M7）扫描窗口：三衰减型 + active + 距上次访问
-    /// 超龄（NULL last_accessed 回落 created_at；timestamptz 原生比较）。
-    /// user/feedback 在 SQL 层即排除（铁则：永不衰减）。
+    /// 衰减级（dream decay，M7）扫描窗口（M8-T3 起带 ULID 游标，R-M8-4）：
+    /// 三衰减型 + active + 距上次访问超龄（NULL last_accessed 回落
+    /// created_at；timestamptz 原生比较）+ id > after（None 从头扫）。
+    /// user/feedback 在 SQL 层即排除（铁则：永不衰减）。排序 id ASC
+    /// （ULID 字典序 = 时间序——游标分页键，跨轮分页稳定）。
     async fn stale_memories(
         &self,
         older_than_days: u64,
+        after: Option<&str>,
         limit: u32,
     ) -> anyhow::Result<Vec<Memory>> {
         let cutoff = Utc::now() - chrono::TimeDelta::days(older_than_days as i64);
@@ -674,10 +677,12 @@ impl StoreBackend for PgStore {
                AND status = 'active'
                AND ((last_accessed_at IS NOT NULL AND last_accessed_at < $2)
                     OR (last_accessed_at IS NULL AND created_at < $2))
-             ORDER BY COALESCE(last_accessed_at, created_at) ASC, id ASC LIMIT $3"
+               AND ($3::text IS NULL OR id > $3::text)
+             ORDER BY id ASC LIMIT $4"
         ))
         .bind(vec!["episodic", "semantic", "procedural"])
         .bind(cutoff)
+        .bind(after.map(str::to_string))
         .bind(limit as i64)
         .fetch_all(&self.pool)
         .await
@@ -1799,8 +1804,8 @@ mod dual_tests {
     }
 
     /// M7 衰减级窗口双后端等价：三型 + active + 超龄（last_accessed 优先、
-    /// NULL 回落 created_at）才进窗口；user/feedback 排除；COALESCE ASC
-    /// 排序；LIMIT 生效。
+    /// NULL 回落 created_at）才进窗口；user/feedback 排除；id ASC（M8-T3
+    /// 游标分页键）；LIMIT 与 after 游标生效。
     #[tokio::test]
     async fn stale_memories_filters_types_statuses_age_and_orders() {
         let h = harness().await;
@@ -1827,24 +1832,46 @@ mod dual_tests {
             backdate(b, h._dir.path(), &old_user.id, 100, None).await;
 
             assert!(
-                b.stale_memories(90, 0).await.unwrap().is_empty(),
+                b.stale_memories(90, None, 0).await.unwrap().is_empty(),
                 "[{name}] limit=0 → 空"
             );
-            let one = b.stale_memories(90, 1).await.unwrap();
+            let one = b.stale_memories(90, None, 1).await.unwrap();
             assert_eq!(one.len(), 1, "[{name}] LIMIT 生效");
-            assert_eq!(one[0].id, older_sem.id, "[{name}] 最陈旧在前");
-            let all = b.stale_memories(90, 100).await.unwrap();
+            let all = b.stale_memories(90, None, 100).await.unwrap();
+            let mut window_ids = vec![
+                older_sem.id.as_str(),
+                old_epis.id.as_str(),
+                old_proc.id.as_str(),
+            ];
+            window_ids.sort_unstable();
             assert_eq!(
                 all.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-                vec![
-                    older_sem.id.as_str(),
-                    old_epis.id.as_str(),
-                    old_proc.id.as_str()
-                ],
-                "[{name}] 三型 + active + 超龄进窗口（user 排除），COALESCE ASC"
+                window_ids,
+                "[{name}] 三型 + active + 超龄进窗口（user 排除），id ASC"
+            );
+            assert_eq!(
+                one[0].id, window_ids[0],
+                "[{name}] limit=1 取 id 升序首位（M8-T3 游标序）"
+            );
+            assert_eq!(
+                b.stale_memories(90, Some(window_ids[0]), 100)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|m| m.id.as_str())
+                    .collect::<Vec<_>>(),
+                &window_ids[1..],
+                "[{name}] after 游标之后 → 剩余两条"
             );
             assert!(
-                b.stale_memories(400, 100).await.unwrap().is_empty(),
+                b.stale_memories(90, Some(window_ids[2]), 100)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 游标越过窗口末条 → 空（扫尽）"
+            );
+            assert!(
+                b.stale_memories(400, None, 100).await.unwrap().is_empty(),
                 "[{name}] 无超 400 天者 → 空"
             );
         }

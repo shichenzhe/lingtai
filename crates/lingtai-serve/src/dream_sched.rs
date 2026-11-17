@@ -5,8 +5,9 @@
 //! （encode → audit → upgrade → merge → decay 同轮先后执行；audit 无
 //! 水位、每轮独立抽查 `audit_sample` 条；upgrade 无水位、每轮取最近
 //! `upgrade_scan` 条 active episodic 窗口；merge 无水位、每轮取最近
-//! `merge_scan` 条 active 记忆窗口；decay 纯规则无 LLM、每轮扫
-//! `decay_soft_days`/`decay_hard_days` 超龄窗口）。
+//! `merge_scan` 条 active 记忆窗口；decay 纯规则无 LLM、按 dream_state
+//! `decay_cursor` 水位每轮钳 500 条扫超龄窗口（批满推进、扫尽回卷，
+//! M8-T3 R-M8-4））。
 //!
 //! 稳态安静（M6）：merge 的 near_miss 对（`nm:`）与被否决对（`mj:`）、
 //! upgrade 的 false 簇（`ug:`）均记忆化进 dream_state——成员未变的轮次
@@ -18,7 +19,8 @@
 //! 无 chat 且衰减级两参全 0 时调度器才起一次 warn 后直接返回（进程生命
 //! 周期内配置不变，不进入循环，绝不刷屏）。轮失败（ChatClient 整轮
 //! 不可达）→ warn，encode 水位不动，下一 tick 重试同一批；
-//! audit/upgrade/merge/decay 无状态，下轮重新独立抽样/重扫窗口。
+//! audit/upgrade/merge 无状态，下轮重新独立抽样/重扫窗口；decay 游标
+//! （decay_cursor）同 encode 口径不动，重试同批。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -170,7 +172,7 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                 Ok(_) => {} // 无超龄记忆 / 地板短路稳态 / 两参全 0：安静
                 Err(e) => tracing::warn!(
                     error = %e,
-                    "dream decay pass failed; stateless — rescan next tick"
+                    "dream decay pass failed; cursor unchanged; retry same batch next tick"
                 ),
             }
         }

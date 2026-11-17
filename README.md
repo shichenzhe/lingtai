@@ -373,6 +373,17 @@ bash scripts/accept-m7.sh
 
 脚本 3 段全绿 = **代码就绪**；真 Claude Code PreCompact 实机清单项在完成前保持 **OPEN**。
 
+## 验收残留清理（人工执行）
+
+验收脚本（accept-m1/m2/m3/m5/m7）一律 `mktemp -d` + trap 自清，正常路径零残留；但人工验收/评审冒烟常以 `mktemp -d /tmp/lingtai-<特征>.XXXX` 落盘，中断即残留。`scripts/cleanup-tmp.sh` 列出 TMPDIR 与 `/tmp` 中的 `lingtai-*` 残留目录（默认 **dry-run 只列出不删除**），确认后加 `--yes` 才真删：
+
+```console
+$ scripts/cleanup-tmp.sh          # dry-run：列出大小 + 路径
+$ scripts/cleanup-tmp.sh --yes    # 确认后删除
+```
+
+**人工执行**，不在任何自动流程（验收脚本/CI）中调用——删除是不可逆操作，由人过目列表后再决定。
+
 ## systemd 部署示例（server 侧）
 
 ```ini
@@ -440,7 +451,7 @@ auth_token = "<长随机串>"   # 缺省不写 = 鉴权关闭；空串启动明�
   - `X-Lingtai-Token: <token>`——REST / MCP 客户端（不便设 Authorization 头时的等价通道）；
   - cookie `lingtai_auth`——UI 专属（HttpOnly + SameSite=Lax；MCP 协议面不走 cookie）。
 - **UI 登录流**（零 JS）：浏览器首次访问任意页被 302 到 `/login`（静态提示页，说明用法与 token 来源=serve 配置）；在任意页地址后带 `?token=<token>` 访问 → 验证通过即 Set-Cookie 并 302 回原页面（token 参数剥离、其余查询参数保留），本会话免带。POST 永不换 cookie（表单/JSON body 不会被 302 重放）——无凭证 POST 一律 401。
-- **token 生成**：`openssl rand -hex 32`（或等长随机 hex/base64url）。避免 URL/Cookie 非安全字符（空格、分号、非 ASCII）——含非法字符时登录 cookie 无法下发（启动后 warn）。
+- **token 生成**：`openssl rand -hex 32`（或等长随机 hex/base64url）。字符集限 ASCII 字母数字与 `-._~+/=`（M8-T3）：分号会截断 cookie 值致登录静默失败、空格/控制字符/非 ASCII 无法构造 Set-Cookie 头——含非法字符时**启动即明确报错**（配置错误不得静默，文案指引自助修复）。
 - **轮换**：token 只存于 serve 配置，改配置重启即生效；cookie 持有者随旧 token 失效被重新引导到 `/login`。
 - **传输注意**：token 明文 HTTP 仅限可信内网；跨网段请置于 TLS 反代（nginx/caddy 等）之后（`?token=` 与 Bearer 头均不构成链路加密）。`?token=` 会短暂出现在服务端访问日志/浏览器历史中——这是零 JS 换 cookie 的取舍，一次换取后即转入 HttpOnly cookie。
 - **客户端注入**（M8）：凭证优先级 `LINGTAI_TOKEN` 环境变量 > `~/.lingtai/config.toml` 的 `[client] auth_token` > 不发送（未配置对鉴权关闭的服务端零影响）。CLI 全命令（save/search/get/index/gen/embed/watch/doctor）经统一收口注入 `Authorization: Bearer` + `X-Lingtai-Token` 双头；`lingtai local` 网关的 stdio 侧同链注入，http 反代为无凭证转发请求补 `X-Lingtai-Token`（下游自带凭证头则原样透传）；hooks 三脚本走 CLI 自动注入（session-end 直连 curl 显式带 `X-Lingtai-Token`）。`lingtai export` 本地直连数据目录、不经 REST，与 token 无关。

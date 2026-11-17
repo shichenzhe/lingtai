@@ -6,12 +6,17 @@
 //! 一轮流程（软硬同轮串行，逐条判定）：
 //!
 //! 1. **窗口**：[`StoreBackend::stale_memories`]（取启用各级阈值的较小者
-//!    ——两参全 0 整级关闭，全零报告不落事件）。窗口在 SQL 层即限定
-//!    type ∈ {episodic, semantic, procedural} 且 status = active：
+//!    ——两参全 0 整级关闭，全零报告不落事件）**带 `decay_cursor` 水位
+//!    游标、每轮钳 500 条**（M8-T3，R-M8-4——大窗口分批消化，已否决/
+//!    地板条目随水位推进不再每轮重扫，R-M7-5 滞留自然解决）。窗口在
+//!    SQL 层即限定 type ∈ {episodic, semantic, procedural} 且
+//!    status = active，按 id（ULID 字典序 = 时间序）升序分页：
 //!    **user/feedback 型永不衰减**（铁则）；conflict/pending/archived
 //!    非 active 天然不参与（pending 是编码级产出、未经人工批准的新记忆，
 //!    不衰减）。判龄口径：`last_accessed_at` 距今天数，NULL 回落
-//!    `created_at`。
+//!    `created_at`。批满（== 500）→ 游标推进到本批末条 id；批不满
+//!    （窗口扫尽）→ 游标回卷到头（空串），下轮从头开新纪元——每个
+//!    纪元内每条至多软降一次，回卷后进入下一轮 ×0.9（逐Epoch 退场）。
 //! 2. **软衰减**：unaccessed > `soft_days` 且 confidence > 0.1 →
 //!    confidence ×0.9（地板 0.1：乘后不足地板取地板；已地板短路不再降，
 //!    计 `skipped_floor`）。写回走 store 专用 [`StoreBackend::
@@ -28,11 +33,11 @@
 //!    置位后非 active 自动退出窗口不重置；人工否决（翻回 active）后版本
 //!    链前缀判重——整条跳过（不重提、不再软降、不进任何计数）。
 //!
-//! 失败语义：底账读写失败 → 整轮 `Err`（无状态，下轮重扫窗口）；无 LLM
-//! 依赖，无"不可达"分类。事件 `dream.decay`（payload = 报告三字段）仅在
-//! 有实际动作（soft_decayed/hard_proposed 非零）时落——地板短路纯计数的
-//! 稳态轮不落事件（M6 稳态安静教义：常驻窗口的地板条不得让每 tick 落
-//! 事件）。
+//! 失败语义：底账读写失败 → 整轮 `Err`，**游标不动**（与 encode 水位同
+//! 口径，下轮重扫同批重试）；无 LLM 依赖，无"不可达"分类。事件
+//! `dream.decay`（payload = 报告三字段）仅在有过实际动作
+//! （soft_decayed/hard_proposed 非零）时落——地板短路纯计数的稳态轮不落
+//! 事件（M6 稳态安静教义：常驻窗口的地板条不得让每 tick 落事件）。
 
 use std::sync::Arc;
 
@@ -43,6 +48,13 @@ use lingtai_core::model::{Memory, MemoryStatus, NewEvent};
 /// `decay candidate: <n>d unaccessed, confidence <0.2`——前缀即人工可
 /// grep 的幂等落款，重提议判重按前缀扫版本链。
 const DECAY_REASON_PREFIX: &str = "decay candidate: ";
+/// dream_state 表中的衰减级游标键（M8-T3，R-M8-4——与 encode 水位
+/// `encode_watermark` 同模式）。值为窗口内已扫至的记忆 id（ULID）；
+/// 空串 = 从头扫（初始态/回卷后）。
+pub const DECAY_CURSOR_KEY: &str = "decay_cursor";
+/// 每轮扫描钳制（R-M8-4）：窗口再大每 tick 也只消化一批（500 条）——
+/// 分批推进游标，已否决/地板条目随水位推进不再每轮重扫。
+const DECAY_BATCH: u32 = 500;
 /// 软衰减乘子（spec §12.3-1 逐字：×0.9）。
 const DECAY_FACTOR: f64 = 0.9;
 /// confidence 地板（spec §12.3-1 逐字：地板 0.1，已地板不再降）。
@@ -62,9 +74,11 @@ pub struct DecayReport {
     pub skipped_floor: usize,
 }
 
-/// 单轮衰减：窗口扫描 → 逐条软降 + 硬提议（软硬同轮串行）。返回 `Err`
-/// 仅当底账读写失败——无状态（下轮重扫窗口）。`soft_days=0` 跳过软级、
-/// `hard_days=0` 跳过硬级、两参全 0 整级关闭（全零报告，不落事件）。
+/// 单轮衰减：水位扫描（钳 [`DECAY_BATCH`]）→ 逐条软降 + 硬提议（软硬
+/// 同轮串行）→ 推进/回卷游标。返回 `Err` 仅当底账读写失败——游标不动
+/// （下轮重扫同批，与 encode 水位同口径）。`soft_days=0` 跳过软级、
+/// `hard_days=0` 跳过硬级、两参全 0 整级关闭（全零报告，不落事件、不动
+/// 游标）。
 pub async fn decay_pass(
     lt: Arc<Lingtai>,
     soft_days: u64,
@@ -81,7 +95,13 @@ pub async fn decay_pass(
         (0, h) => h,
         _ => unreachable!("两参全 0 已提前返回"),
     };
-    let window = lt.store.stale_memories(older_than, u32::MAX).await?;
+    // 水位游标（M8-T3，R-M8-4）：空串/缺省 = 从头扫
+    let cursor_raw = lt.store.get_dream_state(DECAY_CURSOR_KEY).await?;
+    let after = cursor_raw.as_deref().filter(|c| !c.is_empty());
+    let window = lt
+        .store
+        .stale_memories(older_than, after, DECAY_BATCH)
+        .await?;
     let now = chrono::Utc::now();
 
     for m in &window {
@@ -144,6 +164,21 @@ pub async fn decay_pass(
                 "dream decay: hard proposal flagged for review");
             report.hard_proposed += 1;
         }
+    }
+
+    // 水位推进（M8-T3，R-M8-4）：批满 → 游标推到本批末条 id；批不满
+    // （窗口扫尽）→ 回卷到头（空串），下轮从头开新纪元。值有变化才写
+    // （稳态空窗不产生每 tick 写 churn）。中途任何写失败已提前 bail——
+    // 游标停在批前，下轮重扫同批（重试语义与 encode 水位一致）。
+    let new_cursor = if window.len() < DECAY_BATCH as usize {
+        ""
+    } else {
+        window.last().expect("批满必非空").id.as_str()
+    };
+    if new_cursor != after.unwrap_or("") {
+        lt.store
+            .set_dream_state(DECAY_CURSOR_KEY, new_cursor)
+            .await?;
     }
 
     // 事件仅在有实际动作时落（地板短路纯计数不构成动作——常驻窗口的
@@ -226,8 +261,10 @@ mod tests {
 
     #[test]
     fn decay_constants_locked() {
-        // spec §12.3-1 逐字常量抽样锁定
+        // spec §12.3-1 逐字常量抽样锁定 + R-M8-4 水位口径
         assert_eq!(DECAY_REASON_PREFIX, "decay candidate: ");
+        assert_eq!(DECAY_CURSOR_KEY, "decay_cursor");
+        assert_eq!(DECAY_BATCH, 500);
         assert!((DECAY_FACTOR - 0.9).abs() < f64::EPSILON);
         assert!((CONFIDENCE_FLOOR - 0.1).abs() < f64::EPSILON);
         assert!((HARD_CONFIDENCE_THRESHOLD - 0.2).abs() < f64::EPSILON);

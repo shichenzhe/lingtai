@@ -21,8 +21,10 @@
 //! 流，dream 绝不自动归档，人工经 `/review` 终审）；近邻但不等价只计数
 //! 并在 `dream.merge` 事件记对（M6-A1 起记忆化：dream_state `nm:`/`mj:`
 //! 键，成员被编辑才重判，稳态零重送零事件；被否决对解锁语义见 merge 模块
-//! 文档，M6-A2）。衰减级（decay pass，M7）**纯规则无 LLM**、无水位：窗口
-//! 扫描三衰减型（user/feedback 永不衰减铁则）的 active 记忆，软级
+//! 文档，M6-A2）。衰减级（decay pass，M7）**纯规则无 LLM**、按 dream_state
+//! `decay_cursor` 水位游标分批（每轮钳 500，批满推进/扫尽回卷，M8-T3
+//! R-M8-4）：窗口扫描三衰减型（user/feedback 永不衰减铁则）的 active
+//! 记忆，软级
 //! confidence ×0.9（地板 0.1，直写不进版本链，裁定 R-M7-1），硬级
 //! confidence <0.2 且超硬窗口 → conflict 提议（`decay candidate:` 前缀
 //! 判重幂等，R-M7-2；**硬提议永不自动归档**）。调度（周期触发）在
@@ -35,7 +37,7 @@ pub mod merge;
 pub mod upgrade;
 
 pub use audit::{AUDIT_SYSTEM_PROMPT, AuditReport, audit_pass};
-pub use decay::{DecayReport, decay_pass};
+pub use decay::{DECAY_CURSOR_KEY, DecayReport, decay_pass};
 pub use encode::{ENCODE_SYSTEM_PROMPT, EncodeReport, encode_pass};
 pub use merge::{MERGE_SYSTEM_PROMPT, MergeReport, merge_pass};
 pub use upgrade::{UPGRADE_SYSTEM_PROMPT, UpgradeReport, upgrade_pass};

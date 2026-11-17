@@ -2304,11 +2304,13 @@ mod hybrid_tests {
         async fn stale_memories(
             &self,
             older_than_days: u64,
+            after: Option<&str>,
             limit: u32,
         ) -> anyhow::Result<Vec<Memory>> {
             crate::backend::StoreBackend::stale_memories(
                 self.inner.as_ref(),
                 older_than_days,
+                after,
                 limit,
             )
             .await

@@ -4,13 +4,14 @@
 //! 格式（`decay candidate: <n>d unaccessed, confidence <0.2`）与幂等
 //! （conflict 退出窗口 + 前缀判重）、软级关闭/整级关闭、conflict/
 //! pending/archived 不参与、检索加权联动（confidence 变小 → 因子变小）。
+//! M8-T3 起加水位游标（R-M8-4）：每轮钳 500 分批消化、游标推进/扫尽
+//! 回卷、已否决条目随水位推进不再重扫（R-M7-5）。
 
 use std::sync::Arc;
 
 use lingtai_core::Lingtai;
 use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
-use lingtai_dream::DecayReport;
-use lingtai_dream::decay_pass;
+use lingtai_dream::{DECAY_CURSOR_KEY, DecayReport, decay_pass};
 
 /// 回拨一条记忆的时间戳（独立连接直写；WAL 允许与 store 连接并存）：
 /// created_at 回拨 `created_days_ago` 天；`accessed_days_ago` 为 None 置
@@ -103,6 +104,58 @@ fn dream_decay_payload(data_dir: &std::path::Path) -> Option<serde_json::Value> 
 
 fn approx(a: f64, b: f64) {
     assert!((a - b).abs() < 1e-9, "{a} vs {b}");
+}
+
+/// 批量回拨（单连接单事务，600 条级批扫测试用）：created_at 回拨
+/// `created_days_ago` 天；`accessed_days_ago` 为 None 置 NULL。
+fn backdate_all(
+    dir: &std::path::Path,
+    ids: &[String],
+    created_days_ago: u64,
+    accessed_days_ago: Option<u64>,
+) {
+    let ts = |d: u64| {
+        (chrono::Utc::now() - chrono::TimeDelta::days(d as i64))
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+    };
+    let mut conn = rusqlite::Connection::open(dir.join("lingtai.db")).unwrap();
+    let tx = conn.transaction().unwrap();
+    {
+        let mut stmt = tx
+            .prepare("UPDATE memories SET created_at = ?1, last_accessed_at = ?2 WHERE id = ?3")
+            .unwrap();
+        for id in ids {
+            stmt.execute(rusqlite::params![
+                ts(created_days_ago),
+                accessed_days_ago.map(ts),
+                id
+            ])
+            .unwrap();
+        }
+    }
+    tx.commit().unwrap();
+}
+
+/// 衰减级游标现值（dream_state `decay_cursor`；缺省 = 空串 = 从头扫）。
+async fn cursor_of(lt: &Lingtai) -> String {
+    lt.store
+        .get_dream_state(DECAY_CURSOR_KEY)
+        .await
+        .unwrap()
+        .unwrap_or_default()
+}
+
+/// 直读全库 `(id, status, confidence)`（id 升序）——大批量断言一次取回
+/// （逐条经 list_memories 拉 600 行 × 600 次过慢）。
+fn all_rows(dir: &std::path::Path) -> Vec<(String, String, f64)> {
+    let conn = rusqlite::Connection::open(dir.join("lingtai.db")).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT id, status, confidence FROM memories ORDER BY id ASC")
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
 }
 
 /// 软降数值链（spec §12.3-1）：0.5 →×0.9→ 0.45 →×0.9→ 0.405；
@@ -385,4 +438,152 @@ async fn non_active_statuses_do_not_participate() {
         approx(mem_by_id(&lt, &m.id).await.confidence, 0.05);
     }
     assert_eq!(dream_decay_count(dir.path()), 0);
+}
+
+/// 水位游标（M8-T3，R-M8-4）：600 条超龄窗口——轮 1 钳 500 软降 +
+/// 游标推进到首页末条；轮 2 消化余 100、窗口扫尽回卷到头（空串）；
+/// 回卷后重跑 = 开新纪元从头再扫（前 500 条二度 ×0.9），幂等不破：
+/// (id, status) 全集不变（600 条全 active、id 无一增减）。
+#[tokio::test]
+async fn cursor_clamps_batch_advances_and_wraps_after_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+
+    let mut ids = Vec::with_capacity(600);
+    for i in 0..600 {
+        let m = add_active(
+            &lt,
+            MemoryType::Episodic,
+            &format!("水位批扫第 {i} 条正文"),
+            0.5,
+        )
+        .await;
+        ids.push(m.id);
+    }
+    backdate_all(dir.path(), &ids, 100, None);
+    ids.sort(); // 窗口按 id（ULID 字典序）分页——断言口径同序
+
+    // 轮 1：钳 500——id 升序前 500 条软降、后 100 条原样；游标推进到首页末条
+    let rep1 = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    assert_eq!(rep1.soft_decayed, 500, "每轮钳 500（R-M8-4）");
+    assert_eq!(rep1.hard_proposed, 0);
+    assert_eq!(cursor_of(&lt).await, ids[499], "游标推进到本批末条 id");
+    {
+        let rows = all_rows(dir.path());
+        approx(rows[499].2, 0.45);
+        approx(rows[500].2, 0.5);
+    }
+
+    // 轮 2：余 100 条消化 → 全库 0.45；窗口扫尽 → 游标回卷到头（空串）
+    let rep2 = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    assert_eq!(rep2.soft_decayed, 100, "600 条两轮消化殆尽");
+    assert_eq!(cursor_of(&lt).await, "", "窗口扫尽回卷到头");
+    for (_, _, c) in all_rows(dir.path()) {
+        approx(c, 0.45);
+    }
+
+    // 回卷后重跑（新纪元）：(id, status) 全集不变——decay 重跑幂等不破；
+    // 前 500 条二度软降 0.45→0.405，后 100 条本纪元未轮到、原样 0.45
+    let before: Vec<(String, String)> = all_rows(dir.path())
+        .into_iter()
+        .map(|(id, st, _)| (id, st))
+        .collect();
+    let rep3 = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    assert_eq!(rep3.soft_decayed, 500, "回卷即从头开新纪元");
+    let after_rows = all_rows(dir.path());
+    assert_eq!(
+        after_rows
+            .iter()
+            .map(|(id, st, _)| (id.clone(), st.clone()))
+            .collect::<Vec<_>>(),
+        before,
+        "decay 重跑 (id, status) 不变"
+    );
+    approx(after_rows[499].2, 0.405);
+    approx(after_rows[500].2, 0.45);
+    assert_eq!(cursor_of(&lt).await, ids[499], "批满再推进游标");
+}
+
+/// 已否决条目随水位推进不再重扫（R-M7-5 滞留的自然解决）：600 条常批 +
+/// 1 条"曾硬提议被人工否决"（版本链带 `decay candidate:` 前缀、翻回
+/// active、confidence 0.15 原样）。否决条只在所在页被扫到时整条跳过
+/// （soft_decayed 少 1、不落任何写/快照）；水位推进即翻篇，回卷开新
+/// 纪元再相遇仍整条跳过——confidence/版本链数全程恒定。
+#[tokio::test]
+async fn rejected_candidate_skipped_in_its_page_and_stays_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+
+    let mut ids = Vec::with_capacity(600);
+    for i in 0..600 {
+        let m = add_active(
+            &lt,
+            MemoryType::Episodic,
+            &format!("否决跳过批第 {i} 条正文"),
+            0.5,
+        )
+        .await;
+        ids.push(m.id);
+    }
+    let rejected = add_active(&lt, MemoryType::Episodic, "被否决的衰减候选正文", 0.15).await;
+    backdate_all(dir.path(), &ids, 100, None);
+    backdate_all(dir.path(), std::slice::from_ref(&rejected.id), 250, None);
+    // 人造"曾硬提议且被人工否决"：conflict 落款（版本链前缀）→ 翻回 active
+    lt.set_status(
+        &rejected.id,
+        MemoryStatus::Conflict,
+        "dream",
+        "decay candidate: 250d unaccessed, confidence <0.2",
+    )
+    .await
+    .unwrap();
+    lt.set_status(
+        &rejected.id,
+        MemoryStatus::Active,
+        "human:hjx",
+        "误判：保留该记忆",
+    )
+    .await
+    .unwrap();
+
+    let mut all = ids.clone();
+    all.push(rejected.id.clone());
+    all.sort();
+    let in_first_page = all.iter().position(|x| x == &rejected.id).unwrap() < 500;
+    let versions_before = versions_of(dir.path(), &rejected.id).len();
+    assert_eq!(versions_before, 2, "人造否决态：提议 + 否决两条快照");
+
+    // 纪元一轮 1：首页 500 条（否决条在其中则软降计数少 1）
+    let rep1 = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    assert_eq!(
+        rep1.soft_decayed,
+        500 - in_first_page as usize,
+        "否决条整条跳过、不进任何计数"
+    );
+    assert_eq!(rep1.hard_proposed, 0, "前缀判重：不重提");
+    assert_eq!(cursor_of(&lt).await, all[499]);
+
+    // 轮 2：余 101 条（否决条在其中则软降计数少 1）→ 扫尽回卷
+    let rep2 = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    assert_eq!(rep2.soft_decayed, 101 - (!in_first_page) as usize);
+    assert_eq!(cursor_of(&lt).await, "");
+    // 600 条常批全部 0.45；否决条 0.15 原样
+    for (id, _, c) in all_rows(dir.path()) {
+        approx(c, if id == rejected.id { 0.15 } else { 0.45 });
+    }
+
+    // 纪元二（回卷后再遇）：仍整条跳过——confidence 原样、版本链不再增长
+    let rep3 = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    assert_eq!(rep3.soft_decayed, 500 - in_first_page as usize);
+    assert_eq!(
+        versions_of(dir.path(), &rejected.id).len(),
+        versions_before,
+        "否决条不得追加任何快照"
+    );
+    let rejected_conf = all_rows(dir.path())
+        .into_iter()
+        .find(|(id, _, _)| *id == rejected.id)
+        .unwrap()
+        .2;
+    approx(rejected_conf, 0.15);
 }

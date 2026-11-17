@@ -95,26 +95,30 @@ fn storage_line(v: Option<&str>) -> String {
 ///   `[client] auth_token`）；带 token → token 被拒（错误或已轮换）；
 /// - 2xx 无 token = 鉴权关闭（开启态无凭证必 401，2xx 即证明关闭）；
 /// - 2xx 带 token = 凭证已携带（服务端开启或关闭均可通过）；
+/// - 其他有响应状态（404/500/302 等，M8-T3 措辞修正）→ 如实显示状态码
+///   （非 401/2xx 无法判定鉴权态，但"有响应"是事实，不得写成未获得响应）；
 /// - 无响应（不可达/超时）→ 未知（两项检测已按各自详情 FAIL）。
 fn auth_line(rest_status: Option<StatusCode>, token: Option<&str>) -> String {
     let has_token = token.map(str::trim).filter(|t| !t.is_empty()).is_some();
     let desc = match rest_status {
-        Some(s) if s == StatusCode::UNAUTHORIZED => {
-            if has_token {
-                "服务端鉴权开启，但所配 token 被拒（token 错误或已轮换）"
-            } else {
-                "服务端鉴权开启，本机未配置 token——设置 LINGTAI_TOKEN 环境变量 \
+        Some(s) if s == StatusCode::UNAUTHORIZED => if has_token {
+            "服务端鉴权开启，但所配 token 被拒（token 错误或已轮换）"
+        } else {
+            "服务端鉴权开启，本机未配置 token——设置 LINGTAI_TOKEN 环境变量 \
                  或 ~/.lingtai/config.toml 的 [client] auth_token"
-            }
         }
-        Some(s) if s.is_success() => {
-            if has_token {
-                "已携带 token（服务端鉴权开启或关闭均可通过）"
-            } else {
-                "关闭（服务端未要求凭证）"
-            }
+        .to_string(),
+        Some(s) if s.is_success() => if has_token {
+            "已携带 token（服务端鉴权开启或关闭均可通过）"
+        } else {
+            "关闭（服务端未要求凭证）"
         }
-        _ => "未知（REST 探测未获得响应）",
+        .to_string(),
+        Some(s) => format!(
+            "未知（REST 探测返回 HTTP {s}——非 401/2xx，无法判定鉴权状态；\
+             详情行见该状态的实际响应）"
+        ),
+        None => "未知（REST 探测未获得响应）".to_string(),
     };
     format!("鉴权: {desc}")
 }
@@ -516,5 +520,35 @@ mod tests {
             2,
             "带 token 两项照常 OK：\n{out_tok}"
         );
+    }
+
+    /// 非常规状态码（M8-T3 措辞修正，T2 评审 Minor 1）：404/500/302 等
+    /// **有响应**状态——鉴权行如实显示状态码，不得谎称"未获得响应"；
+    /// 真正的无响应（None）才保留原措辞。
+    #[test]
+    fn auth_line_reports_nonstandard_status_codes_truthfully() {
+        for code in [
+            StatusCode::NOT_FOUND,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::FOUND, // 302：UI 鉴权开态对 GET 的重定向
+            StatusCode::BAD_GATEWAY,
+        ] {
+            let line = auth_line(Some(code), None);
+            assert!(
+                line.contains(&code.as_str().to_string()),
+                "{code} 应如实显示状态码：{line}"
+            );
+            assert!(
+                line.contains("无法判定鉴权状态"),
+                "{code} 应说明无法判定：{line}"
+            );
+            assert!(
+                !line.contains("未获得响应"),
+                "{code} 有响应，不得谎称未获得响应：{line}"
+            );
+        }
+        // 真正的无响应（连接失败/超时）保持原措辞
+        let none = auth_line(None, None);
+        assert!(none.contains("未获得响应"), "无响应态保持原措辞：{none}");
     }
 }

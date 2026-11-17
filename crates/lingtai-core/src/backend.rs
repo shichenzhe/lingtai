@@ -147,15 +147,19 @@ pub trait StoreBackend: Send + Sync {
     /// semantic 引用的成员由调用方滤除。
     async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>>;
 
-    /// 衰减级（dream decay，M7）扫描窗口：type ∈ {episodic, semantic,
-    /// procedural} 且 status = active 且"距上次访问"超 `older_than_days` 天
-    /// （`last_accessed_at < cutoff`；NULL 回落 `created_at` 同式），至多
-    /// `limit` 条。**user/feedback 型永不衰减**（铁则）——窗口在 SQL 层即
-    /// 排除；conflict/pending/archived 非 active 天然不参与。排序
-    /// `COALESCE(last_accessed_at, created_at) ASC, id ASC`（最陈旧优先，
-    /// 确定性）。
-    async fn stale_memories(&self, older_than_days: u64, limit: u32)
-    -> anyhow::Result<Vec<Memory>>;
+    /// 衰减级（dream decay，M7）扫描窗口（M8-T3 起带 ULID 游标，R-M8-4）：
+    /// type ∈ {episodic, semantic, procedural} 且 status = active 且"距上次
+    /// 访问"超 `older_than_days` 天（`last_accessed_at < cutoff`；NULL 回落
+    /// `created_at` 同式）且 id > `after`，至多 `limit` 条。**user/feedback
+    /// 型永不衰减**（铁则）——窗口在 SQL 层即排除；conflict/pending/
+    /// archived 非 active 天然不参与。排序 `id ASC`（ULID 字典序 = 时间序
+    /// ——游标分页键，保证跨轮分页稳定；`after` 为 None 时从头扫）。
+    async fn stale_memories(
+        &self,
+        older_than_days: u64,
+        after: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<Memory>>;
 
     /// confidence 直写（裁定 R-M7-1）：衰减级高频数值微调的专用写点——
     /// **不走版本链快照、不刷 modified_at**（进版本链会淹没人工编辑史；
