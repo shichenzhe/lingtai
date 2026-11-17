@@ -56,20 +56,23 @@ export LINGTAI_URL=http://127.0.0.1:8420
 
 | 文件 | 用途 |
 |---|---|
-| `settings.example.json` | MCP server + SessionStart/SessionEnd hooks 配置模板 |
+| `settings.example.json` | MCP server + SessionStart/SessionEnd/PreCompact hooks 配置模板 |
 | `hooks/session-start.sh` | 会话启动时注入 `lingtai index` 记忆索引（≤200 行；lingtai 缺失或失败均静默退出 0，绝不阻塞会话） |
 | `hooks/session-end.sh` | 会话真正结束时读 stdin JSON 的 `transcript_path` / `session_id`，构造 transcript 载荷 POST `/api/capture` 归档底账 |
+| `hooks/precompact.sh` | 上下文压缩（`/compact` 手动与自动压缩）前把记忆索引作为压缩摘要指令注入（≤10000 字符；lingtai 缺失或失败均静默退出 0，绝不阻塞压缩） |
 | `CLAUDE-memory.md` | 给 Agent 的记忆使用规范（何时 `mem_search` / `mem_add` / `mem_get`） |
 
 接入步骤：
 
 1. **MCP**：确保 `lingtai` 在 PATH，将 `settings.example.json` 中 `mcpServers.lingtai` 复制进项目 `.claude/settings.json`（或 `~/.claude/settings.json`）；`env.LINGTAI_URL` 指向 serve 地址（示例值 `http://lingtai.internal:8420` 换成你的）。
-2. **Hooks**：把 `hooks` 两处命令中的 `/path/to` 替换为本仓库实际路径（即这两个脚本的真实绝对路径）。可选环境变量：`LINGTAI_USER`（session-start 索引 scope 用，缺省 `default`）、`LINGTAI_URL`（session-start 的 `lingtai index` 与 session-end 的上报地址都用它；缺省时 `lingtai index` 改读 `~/.lingtai/config.toml`，session-end 回落 `http://127.0.0.1:8420`）。
+2. **Hooks**：把 `hooks` 三处命令中的 `/path/to` 替换为本仓库实际路径（即这三个脚本的真实绝对路径）。可选环境变量：`LINGTAI_USER`（session-start / precompact 索引 scope 用，缺省 `default`）、`LINGTAI_URL`（session-start 与 precompact 的 `lingtai index` 及 session-end 的上报地址都用它；缺省时 `lingtai index` 改读 `~/.lingtai/config.toml`，session-end 回落 `http://127.0.0.1:8420`）。
 3. **记忆规范**：把 `CLAUDE-memory.md` 内容并入项目 `CLAUDE.md`（或 `~/.claude/CLAUDE.md`），让 Agent 遵守先检索、后回答，以及 semantic 类型需两个独立场景验证的铁则。
 
 MCP 工具四件套（参数 JSON key 统一为 `type`，与 CLI `--type`、REST 查询参数 `?type=` 一致）：`mem_search(query, type?, scope?)`（检索）、`mem_get(id)`（按 id 深读）、`mem_add(type, body, title?, scope?, tags?, sources?)`（写入）、`mem_capture(kind, payload?)`（会话流水归档）。
 
 transcript 归档语义（M2 起）：`kind="transcript"` 的 capture（SessionEnd hook 与 `mem_capture` 同一服务端路径）按 `(machine, session_id)` **upsert**——同一会话重传全量只保留最新一行、行 id 换新 ULID；存量重复行由库迁移 v2 自动去重并加唯一索引兜底。其余 kind 照旧追加 events 表。
+
+PreCompact 输出契约（M7 起，2026-11 实查 code.claude.com/docs/en/hooks § PreCompact）：PreCompact **不支持** `hookSpecificOutput.additionalContext`（该字段官方仅文档化于 SessionStart/UserPromptSubmit/Pre/PostToolUse/Stop 等事件）；受支持的注入通道是 exit 0 且不阻塞时 stdout **纯文本**整体作为压缩摘要（compaction summary）的 instructions（每 hook ≤10000 字符，超出截断）。故 `precompact.sh` 沿 session-start 的纯文本 stdout 形态、不走 JSON——stdout 一旦以 `{` 开头会被按 JSON 输出解析，字段尽数丢弃且不再进入压缩指令，等于注入失效。索引为空时不输出任何内容。
 
 ## CLI 参考
 

@@ -2,3 +2,4 @@
 - 涉及既往工作/偏好/教训的问题，先用 MCP 工具 `mem_search` 检索，再回答。
 - 用户说"记住这条 / 以后都这样"时，调用 `mem_add`（type 按 episodic=单次事件、procedural=固定流程、semantic=已验证规律 选择；未经两个独立场景验证不得标 semantic）。
 - 新会话注入的【LingTai 记忆索引】只是目录，细节用 `mem_get` 深读。
+- 上下文压缩（/compact 或自动压缩）前会再次注入该索引并指示压缩摘要保留记忆线索——压缩后若发现线索丢失，以 `mem_search` 找回而非臆造。

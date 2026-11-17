@@ -4,6 +4,7 @@
   },
   "hooks": {
     "SessionStart": [{ "hooks": [{ "type": "command", "command": "bash /path/to/integrations/claude-code/hooks/session-start.sh" }] }],
-    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "bash /path/to/integrations/claude-code/hooks/session-end.sh" }] }]
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "bash /path/to/integrations/claude-code/hooks/session-end.sh" }] }],
+    "PreCompact": [{ "matcher": "manual|auto", "hooks": [{ "type": "command", "command": "bash /path/to/integrations/claude-code/hooks/precompact.sh" }] }]
   }
 }
