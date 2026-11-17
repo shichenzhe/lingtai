@@ -11,7 +11,7 @@ use axum::http::{StatusCode, header};
 use lingtai_core::Lingtai;
 use lingtai_core::index::MemFilter;
 use lingtai_core::llm::EmbedCfg;
-use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+use lingtai_core::model::{MemoryStatus, MemoryType, NewEvent, NewMemory};
 use lingtai_core::vector::Embedder;
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_serve::backup::backup_loop;
@@ -2109,8 +2109,13 @@ async fn api_routes_carry_storage_header() {
     let dir = DataDir::new();
     let app = build_router(test_state(dir.path()));
 
-    // REST 路由：所有 /api/* 响应带头
-    for uri in ["/api/search?q=x", "/api/memories", "/api/index?max_lines=1"] {
+    // REST 路由：所有 /api/* 响应带头（M7 起含只读统计端点）
+    for uri in [
+        "/api/search?q=x",
+        "/api/memories",
+        "/api/index?max_lines=1",
+        "/api/stats",
+    ] {
         let resp = get(&app, uri).await;
         assert_eq!(resp.status(), StatusCode::OK, "{uri}");
         assert_eq!(
@@ -2763,4 +2768,258 @@ async fn patch_and_status_guard_archived_atomically() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+// ---- M7-T2：GET /api/stats + UI /stats（只读统计面，零 JS） ----
+
+/// 统计端点全形状：混合数据的计数与分布、dream 段从 events 回放
+/// （R-M7-3：最新 payload；未落事件的级 null）、events_tail 截 20（最新
+/// 在前、每项只 kind/actor/at 三键）。
+#[tokio::test]
+async fn stats_endpoint_counts_dream_replay_and_tail() {
+    let dir = DataDir::new();
+    // dims=2：向量行便宜落（state_with_embedder(None) 不挂嵌入器）
+    let (lt, app) = state_with_embedder(dir.path(), None);
+
+    // 混合记忆：六条跨五型四态（REST add 落 pending，其余走门面直种）
+    let resp = post_json(
+        &app,
+        "/api/memories",
+        r#"{"type":"episodic","body":"统计演示甲"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let pending_id = json_body(resp).await["id"].as_str().unwrap().to_string();
+
+    let mem = |type_: MemoryType, status: MemoryStatus, body: &str| NewMemory {
+        type_,
+        scope: "personal:hjx".into(),
+        title: None,
+        body: body.into(),
+        confidence: 0.6,
+        status,
+        tags: vec![],
+        sources: vec![],
+    };
+    let a = lt
+        .add(mem(
+            MemoryType::Episodic,
+            MemoryStatus::Active,
+            "统计演示乙",
+        ))
+        .await
+        .unwrap();
+    let _s = lt
+        .add(mem(
+            MemoryType::Semantic,
+            MemoryStatus::Active,
+            "统计演示丙：semantic 正文超过十个字符",
+        ))
+        .await
+        .unwrap();
+    let p = lt
+        .add(mem(
+            MemoryType::Procedural,
+            MemoryStatus::Active,
+            "统计演示丁：procedural 正文超过十个字符",
+        ))
+        .await
+        .unwrap();
+    lt.set_status(&p.id, MemoryStatus::Conflict, "dream", "audit: 统计")
+        .await
+        .unwrap();
+    let f = lt
+        .add(mem(
+            MemoryType::Feedback,
+            MemoryStatus::Active,
+            "统计演示戊",
+        ))
+        .await
+        .unwrap();
+    lt.set_status(&f.id, MemoryStatus::Archived, "human:t", "ui: 归档")
+        .await
+        .unwrap();
+    let _u = lt
+        .add(mem(MemoryType::User, MemoryStatus::Active, "统计演示己"))
+        .await
+        .unwrap();
+
+    // transcripts：两会话各一行（同会话重传 upsert 去重）
+    let transcript_body = |session: &str, content: &str| {
+        format!(
+            r#"{{"kind":"transcript","payload":{{"machine":"mac-1","project":"lingtai",
+                "session_id":"{session}","agent":"claude","content":"{content}"}}}}"#
+        )
+    };
+    for (sess, content) in [
+        ("st-1", "第一次全量"),
+        ("st-2", "另一会话"),
+        ("st-1", "第二次全量"),
+    ] {
+        let resp = post_json(&app, "/api/capture", &transcript_body(sess, content)).await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    }
+
+    // 向量行 ×2
+    lt.store
+        .upsert_vector(&pending_id, 2, &[0.1, 0.2])
+        .await
+        .unwrap();
+    lt.store.upsert_vector(&a.id, 2, &[0.3, 0.4]).await.unwrap();
+
+    // dream 事件回放语料：encode 两条（最新生效）、decay 一条、其余三级无
+    let dream_ev = |kind: &str, payload: serde_json::Value| NewEvent {
+        kind: kind.into(),
+        actor: "dream".into(),
+        payload,
+    };
+    lt.store
+        .append_event(&dream_ev(
+            "dream.encode",
+            serde_json::json!({"memories_created": 1}),
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    lt.store
+        .append_event(&dream_ev(
+            "dream.encode",
+            serde_json::json!({"memories_created": 2, "transcripts_scanned": 1}),
+        ))
+        .await
+        .unwrap();
+    lt.store
+        .append_event(&dream_ev(
+            "dream.decay",
+            serde_json::json!({"soft_decayed": 1, "hard_proposed": 0, "skipped_floor": 2}),
+        ))
+        .await
+        .unwrap();
+
+    // events_tail 截断语料：25 条探针事件（晚于全部 dream 事件）
+    for i in 0..25 {
+        lt.store
+            .append_event(&NewEvent {
+                kind: format!("probe:{i:02}"),
+                actor: "probe".into(),
+                payload: serde_json::json!({"i": i}),
+            })
+            .await
+            .unwrap();
+    }
+
+    let resp = get(&app, "/api/stats").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-lingtai-storage")
+            .and_then(|v| v.to_str().ok()),
+        Some("sqlite"),
+        "统计端点属 /api/*，带头（M4-B3）"
+    );
+    let v = json_body(resp).await;
+    assert_eq!(v["memories"]["total"], 6);
+    assert_eq!(
+        v["memories"]["by_type"],
+        serde_json::json!({"episodic": 2, "feedback": 1, "procedural": 1, "semantic": 1, "user": 1})
+    );
+    assert_eq!(
+        v["memories"]["by_status"],
+        serde_json::json!({"active": 3, "archived": 1, "conflict": 1, "pending": 1})
+    );
+    assert_eq!(v["transcripts"], 2);
+    assert_eq!(v["vectors"], 2);
+    // dream 段：最新 payload 生效；未落事件的级 null
+    assert_eq!(
+        v["dream"]["encode"],
+        serde_json::json!({"memories_created": 2, "transcripts_scanned": 1})
+    );
+    assert_eq!(
+        v["dream"]["decay"],
+        serde_json::json!({"soft_decayed": 1, "hard_proposed": 0, "skipped_floor": 2})
+    );
+    assert!(v["dream"]["audit"].is_null());
+    assert!(v["dream"]["upgrade"].is_null());
+    assert!(v["dream"]["merge"].is_null());
+    // events_tail：截 20、最新在前、每项只 kind/actor/at 三键
+    let tail = v["events_tail"].as_array().unwrap();
+    assert_eq!(tail.len(), 20, "events_tail 截 20");
+    assert_eq!(tail[0]["kind"], "probe:24", "最新在前");
+    assert_eq!(tail[0]["actor"], "probe");
+    assert!(tail[0]["at"].as_str().is_some());
+    for e in tail {
+        assert_eq!(
+            e.as_object().unwrap().len(),
+            3,
+            "events_tail 每项只 kind/actor/at 三键"
+        );
+    }
+}
+
+/// UI /stats 零 JS 统计页：导航链接、计数与 dream 报告可见、所有动态文本
+/// 经 html_escape（负向断言：未转义 script/img 不得出现）；空库态五级全
+/// 显示无记录。
+#[tokio::test]
+async fn stats_ui_page_renders_and_escapes() {
+    let dir = DataDir::new();
+    let (lt, app) = state_with_embedder(dir.path(), None);
+
+    lt.add(NewMemory {
+        type_: MemoryType::Episodic,
+        scope: "personal:hjx".into(),
+        title: None,
+        body: "统计页演示正文".into(),
+        confidence: 0.6,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+    })
+    .await
+    .unwrap();
+    // 恶意载荷：dream 报告值带标签；事件 actor 带标签（均为页面动态文本）
+    lt.store
+        .append_event(&NewEvent {
+            kind: "dream.decay".into(),
+            actor: "dream".into(),
+            payload: serde_json::json!({"soft_decayed": 1, "note": "<img src=x onerror=alert(2)>"}),
+        })
+        .await
+        .unwrap();
+    lt.store
+        .append_event(&NewEvent {
+            kind: "hook".into(),
+            actor: "<script>alert(1)</script>".into(),
+            payload: serde_json::json!({}),
+        })
+        .await
+        .unwrap();
+
+    let resp = get(&app, "/stats").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = page_string(resp).await;
+    // 顶部导航含统计链接（全站导航，M7-T2）
+    assert!(page.contains("<a href=\"/stats\">统计</a>"));
+    // 计数与分布可见
+    assert!(page.contains("记忆"));
+    assert!(page.contains("episodic"));
+    assert!(page.contains("active"));
+    // dream 段：有报告的级展示报告 JSON；未落事件的级显示无记录
+    assert!(page.contains("soft_decayed"));
+    assert!(page.contains("（无记录）"));
+    // 最近事件段：kind/actor/at 可见（actor 为恶意标签 → 转义形态出现）
+    assert!(page.contains("hook"));
+    // 转义负向断言：动态文本经 html_escape，未转义标签不得出现
+    assert!(page.contains("&lt;img src=x onerror=alert(2)&gt;"));
+    assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!page.contains("<script>"), "未转义 script 不得出现");
+    assert!(!page.contains("<img src=x"), "未转义 img 标签不得出现");
+
+    // 空库态：dream 五级全无记录、最近事件空
+    let dir2 = DataDir::new();
+    let (_lt2, app2) = state_with_embedder(dir2.path(), None);
+    let resp = get(&app2, "/stats").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = page_string(resp).await;
+    assert!(page.matches("（无记录）").count() >= 5, "五级各显示无记录");
+    assert!(page.contains("（无事件）"));
 }

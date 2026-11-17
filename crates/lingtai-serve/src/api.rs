@@ -29,6 +29,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use lingtai_core::Lingtai;
 use lingtai_core::index::MemFilter;
 use lingtai_core::model::{CoreError, Memory, MemoryStatus, MemoryType, NewMemory};
 use lingtai_mcp::{AddMemoryRequest, CaptureEvent, MemoryDto};
@@ -51,6 +52,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/capture", post(capture))
         .route("/api/index", get(index_view))
         .route("/api/admin/embed-backfill", post(embed_backfill))
+        // M7-T2：只读统计端点（wire 唯一授权扩展，M1 契约不动）
+        .route("/api/stats", get(stats))
 }
 
 /// M4-B3 中间件本体（挂在 [`crate::build_router`] 的 api 子路由上）：
@@ -627,6 +630,96 @@ async fn index_view(State(st): State<Arc<AppState>>, Query(p): Query<IndexQuery>
             md,
         )
             .into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+// ---- M7-T2：只读统计端点 GET /api/stats（wire 唯一授权扩展，M1 契约不动） ----
+
+/// `events_tail` 条数（计划 JSON 定 20）。
+const EVENTS_TAIL: u32 = 20;
+
+/// dream 五级的 events kind（R-M7-3：dream 段从 events 表回放——单一
+/// 事实源，不另存状态）。响应键取 kind 去 `dream.` 前缀
+/// （encode / audit / upgrade / merge / decay）。
+const DREAM_EVENT_KINDS: [&str; 5] = [
+    "dream.encode",
+    "dream.audit",
+    "dream.upgrade",
+    "dream.merge",
+    "dream.decay",
+];
+
+/// 统计视图（`GET /api/stats` 与 UI `/stats` 共用一次读侧组装，只读不写）。
+/// `dream` 固定五级序（级名 = kind 前缀剥离）；`tail` 为
+/// `(id, kind, actor, at)` 最新在前（UI 侧不渲染 id）。
+pub(crate) struct StatsView {
+    pub counts: lingtai_core::backend::StatsCounts,
+    pub dream: Vec<(&'static str, Option<serde_json::Value>)>,
+    pub tail: Vec<(String, String, String, String)>,
+}
+
+/// 一次组装统计视图：`stats_counts` 单查询聚合 + dream 五级最新 payload
+/// 回放 + 最近 20 条事件。
+pub(crate) async fn stats_view(lt: &Lingtai) -> anyhow::Result<StatsView> {
+    let counts = lt.store.stats_counts().await?;
+    let kinds: Vec<String> = DREAM_EVENT_KINDS.iter().map(|s| s.to_string()).collect();
+    let payloads = lt.store.latest_event_payloads(&kinds).await?;
+    let dream = DREAM_EVENT_KINDS
+        .iter()
+        .zip(payloads)
+        .map(|(kind, (_, payload))| (&kind["dream.".len()..], payload))
+        .collect();
+    let tail = lt.store.list_recent_events(EVENTS_TAIL).await?;
+    Ok(StatsView {
+        counts,
+        dream,
+        tail,
+    })
+}
+
+/// GET /api/stats：只读统计——memories 总数与 by_type/by_status 分布、
+/// transcripts / vectors 计数、dream 五级最新报告（events 回放，该级从未
+/// 落事件 → null）、events_tail 最近 20 条 `{kind, actor, at}`（最新在前）。
+async fn stats(State(st): State<Arc<AppState>>) -> Response {
+    match stats_view(&st.lt).await {
+        Ok(v) => {
+            let dist = |pairs: &[(String, u64)]| -> serde_json::Value {
+                serde_json::Value::Object(serde_json::Map::from_iter(
+                    pairs.iter().map(|(k, n)| (k.clone(), serde_json::json!(n))),
+                ))
+            };
+            let dream = serde_json::Value::Object(serde_json::Map::from_iter(v.dream.iter().map(
+                |(level, payload)| {
+                    (
+                        (*level).to_string(),
+                        payload.clone().unwrap_or(serde_json::Value::Null),
+                    )
+                },
+            )));
+            let tail: Vec<serde_json::Value> = v
+                .tail
+                .iter()
+                .map(|(_id, kind, actor, at)| {
+                    serde_json::json!({"kind": kind, "actor": actor, "at": at})
+                })
+                .collect();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "memories": {
+                        "total": v.counts.memories_total,
+                        "by_type": dist(&v.counts.memories_by_type),
+                        "by_status": dist(&v.counts.memories_by_status),
+                    },
+                    "transcripts": v.counts.transcripts,
+                    "vectors": v.counts.vectors,
+                    "dream": dream,
+                    "events_tail": tail,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => error_response(e),
     }
 }

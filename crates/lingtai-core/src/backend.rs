@@ -47,6 +47,19 @@ impl KnnFilter {
     }
 }
 
+/// `/api/stats` 的计数聚合（M7-T2）：单条聚合查询（GROUP BY/COUNT 下推，
+/// 不逐行拉回 Rust 计数）的读侧产物。`memories_by_type` / `by_status`
+/// 只含**在场取值**（GROUP BY 语义，零计数取值不出现），按 key 升序
+/// （Rust 侧归一，两后端同形）——双后端参数化等价测试直接比整个结构。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatsCounts {
+    pub memories_total: u64,
+    pub memories_by_type: Vec<(String, u64)>,
+    pub memories_by_status: Vec<(String, u64)>,
+    pub transcripts: u64,
+    pub vectors: u64,
+}
+
 /// 存储后端（M3：SQLite 内置缺省 / PG 团队部署约定）。
 ///
 /// 语义约定随方法逐字保留自 SQLite 版：ID 小写 ULID；时间戳 RFC3339 UTC
@@ -195,12 +208,31 @@ pub trait StoreBackend: Send + Sync {
     async fn append_event(&self, e: &NewEvent) -> anyhow::Result<String>;
 
     /// 最近事件，返回 (id, kind, actor, at)，按 at 降序（id 升序作确定性次序）。
-    /// **events 审计读取口**：生产路径只写（[`Self::append_event`]），UI/API
-    /// 暂未消费；dream/serve 集成测试以本方法断言事件副作用。
+    /// **events 审计读取口**：生产写入走 [`Self::append_event`]；M7-T2 起
+    /// `/api/stats` 与 UI `/stats` 以本方法取 `events_tail`（dream 段报告
+    /// 另走 [`Self::latest_event_payloads`]）；dream/serve 集成测试以本方法
+    /// 断言事件副作用。
     async fn list_recent_events(
         &self,
         limit: u32,
     ) -> anyhow::Result<Vec<(String, String, String, String)>>;
+
+    /// `/api/stats` 的计数聚合（M7-T2，只读）：memories 总数 / by_type /
+    /// by_status 分布、transcripts 行数、向量行数——**单条聚合语句**，各
+    /// 后端取原生写法（SQLite `json_group_object` 动态 pivot / PG
+    /// `jsonb_object_agg`；分布键序在 Rust 侧归一为 key 升序，两后端
+    /// 等价，见 [`StatsCounts`]）。
+    async fn stats_counts(&self) -> anyhow::Result<StatsCounts>;
+
+    /// `/api/stats` 的 dream 段回放（M7-T2，R-M7-3：events 表是单一事实
+    /// 源，不另存状态）：`kinds` 中每个 kind 各取**最新一条**事件的
+    /// payload（次序同 [`Self::list_recent_events`]：`at DESC, id ASC`），
+    /// 返回 `(kind, Option<payload>)` 按 `kinds` 输入序；该 kind 从未落过
+    /// 事件（或 payload 为 NULL）→ `None`。未请求的 kind 不出现。
+    async fn latest_event_payloads(
+        &self,
+        kinds: &[String],
+    ) -> anyhow::Result<Vec<(String, Option<serde_json::Value>)>>;
 
     /// 导出独立快照到 `dst`（SQLite 为 `VACUUM INTO` 产物；PG 侧为
     /// pg_dump 产物，T2）。M6-B2 起两步原子写：先落 `<dst>.tmp` 再

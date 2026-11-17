@@ -28,7 +28,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::types::Json;
 use sqlx::{PgPool, Row};
 
-use crate::backend::{KnnFilter, StoreBackend, VersionRow};
+use crate::backend::{KnnFilter, StatsCounts, StoreBackend, VersionRow};
 use crate::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
     TranscriptRecord,
@@ -951,6 +951,88 @@ impl StoreBackend for PgStore {
             .collect()
     }
 
+    /// `/api/stats` 计数聚合（M7-T2）：**单条语句**——标量子查询收拢三个
+    /// COUNT 与两个 `jsonb_object_agg` pivot（分布 = GROUP BY 后聚成
+    /// JSONB，空表聚合为 NULL，COALESCE 回 `'{}'`；`::text` 后与 SQLite
+    /// 侧 `json_group_object` 产物走同一 Rust 解析归一，双后端等价）。
+    async fn stats_counts(&self) -> anyhow::Result<StatsCounts> {
+        let row = sqlx::query(
+            "SELECT
+               (SELECT COUNT(*) FROM memories)::BIGINT,
+               COALESCE((SELECT jsonb_object_agg(k, n)
+                         FROM (SELECT type AS k, COUNT(*)::BIGINT AS n
+                               FROM memories GROUP BY type) t), '{}'::jsonb)::text,
+               COALESCE((SELECT jsonb_object_agg(k, n)
+                         FROM (SELECT status AS k, COUNT(*)::BIGINT AS n
+                               FROM memories GROUP BY status) t), '{}'::jsonb)::text,
+               (SELECT COUNT(*) FROM transcripts)::BIGINT,
+               (SELECT COUNT(*) FROM memory_vectors)::BIGINT",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .context("stats counts")?;
+        let counts = |idx: usize, what: &str| -> anyhow::Result<u64> {
+            let n: i64 = row.try_get(idx).with_context(|| format!("decode {what}"))?;
+            u64::try_from(n).with_context(|| format!("{what} overflow"))
+        };
+        let dist = |idx: usize, what: &str| -> anyhow::Result<Vec<(String, u64)>> {
+            let json: String = row
+                .try_get(idx)
+                .with_context(|| format!("decode {what} distribution json"))?;
+            let map: std::collections::BTreeMap<String, u64> = serde_json::from_str(&json)
+                .with_context(|| format!("decode {what} distribution json"))?;
+            Ok(map.into_iter().collect())
+        };
+        Ok(StatsCounts {
+            memories_total: counts(0, "memories count")?,
+            memories_by_type: dist(1, "memories by_type")?,
+            memories_by_status: dist(2, "memories by_status")?,
+            transcripts: counts(3, "transcripts count")?,
+            vectors: counts(4, "vectors count")?,
+        })
+    }
+
+    /// `/api/stats` 的 dream 段回放（M7-T2）：`DISTINCT ON (kind)` 一条
+    /// 语句取每个请求 kind 的最新 payload（次序 `kind, at DESC, id ASC`
+    /// 同 `list_recent_events` 的确定性口径），按输入序组装。
+    async fn latest_event_payloads(
+        &self,
+        kinds: &[String],
+    ) -> anyhow::Result<Vec<(String, Option<serde_json::Value>)>> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT ON (kind) kind, payload::text FROM events
+             WHERE kind = ANY($1)
+             ORDER BY kind, at DESC, id ASC",
+        )
+        .bind(kinds)
+        .fetch_all(&self.pool)
+        .await
+        .context("latest event payloads")?;
+        let by_kind: std::collections::HashMap<String, Option<String>> = rows
+            .iter()
+            .map(|r| {
+                Ok((
+                    r.try_get::<String, _>(0).context("decode kind")?,
+                    r.try_get::<Option<String>, _>(1)
+                        .context("decode payload")?,
+                ))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        kinds
+            .iter()
+            .map(|kind| {
+                let payload = match by_kind.get(kind) {
+                    Some(Some(text)) => Some(
+                        serde_json::from_str(text)
+                            .with_context(|| format!("decode event payload for kind {kind}"))?,
+                    ),
+                    _ => None,
+                };
+                Ok((kind.clone(), payload))
+            })
+            .collect()
+    }
+
     /// 导出独立快照（R-M3-5；M6-B2 原子写，R-M6-2：临时名 + rename 两步）：
     /// `pg_dump -Fc` 先落 `<dst>.tmp` 再 rename 到 `dst`——强退/断电至多
     /// 留下 .tmp 残留（下一轮快照覆盖 + 启动清扫），正式名要么完整要么
@@ -1802,6 +1884,152 @@ mod dual_tests {
             );
             let err = b.adjust_confidence("01NOPE", 0.5).await.unwrap_err();
             assert!(err.to_string().contains("01NOPE"), "[{name}] {err}");
+        }
+    }
+
+    /// M7-T2：`stats_counts` 单查询聚合双后端等价——空库全零；混合数据
+    /// （四型四态记忆 / 会话去重后的 transcripts / 向量行）下结构与分布
+    /// 逐字段一致（分布只含在场取值、key 升序——同一断言集跑两后端即
+    /// 等价证明）。
+    #[tokio::test]
+    async fn stats_counts_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            // 空库：全零、分布空
+            assert_eq!(
+                b.stats_counts().await.unwrap(),
+                crate::backend::StatsCounts::default(),
+                "[{name}] 空库应全零"
+            );
+
+            // 混合数据：四型各一，状态流转出 pending/active/conflict/archived
+            let m1 = b
+                .add_memory(&nm("统计甲（pending episodic）"))
+                .await
+                .unwrap();
+            let mut sem = nm("统计乙：semantic 正文超过十个字符");
+            sem.type_ = MemoryType::Semantic;
+            sem.status = MemoryStatus::Active;
+            let m2 = b.add_memory(&sem).await.unwrap();
+            let mut proc = nm("统计丙：procedural 正文超过十个字符");
+            proc.type_ = MemoryType::Procedural;
+            proc.status = MemoryStatus::Active;
+            let m3 = b.add_memory(&proc).await.unwrap();
+            b.set_status(&m3.id, MemoryStatus::Conflict, "dream", "audit: 统计")
+                .await
+                .unwrap();
+            let mut fb = nm("统计丁（feedback）");
+            fb.type_ = MemoryType::Feedback;
+            fb.status = MemoryStatus::Active;
+            let m4 = b.add_memory(&fb).await.unwrap();
+            b.set_status(&m4.id, MemoryStatus::Archived, "human:t", "ui: 归档")
+                .await
+                .unwrap();
+
+            // transcripts：两个 session 各一行（同 session 重传 upsert 去重）
+            b.upsert_transcript(&nt("st-1", "第一次全量"))
+                .await
+                .unwrap();
+            b.upsert_transcript(&nt("st-2", "另一会话")).await.unwrap();
+            b.upsert_transcript(&nt("st-1", "第二次全量"))
+                .await
+                .unwrap();
+
+            // 向量行 ×2（harness dims=2）
+            b.upsert_vector(&m1.id, 2, &[0.1, 0.2]).await.unwrap();
+            b.upsert_vector(&m2.id, 2, &[0.3, 0.4]).await.unwrap();
+
+            assert_eq!(
+                b.stats_counts().await.unwrap(),
+                crate::backend::StatsCounts {
+                    memories_total: 4,
+                    memories_by_type: vec![
+                        ("episodic".into(), 1),
+                        ("feedback".into(), 1),
+                        ("procedural".into(), 1),
+                        ("semantic".into(), 1),
+                    ],
+                    memories_by_status: vec![
+                        ("active".into(), 1),
+                        ("archived".into(), 1),
+                        ("conflict".into(), 1),
+                        ("pending".into(), 1),
+                    ],
+                    transcripts: 2,
+                    vectors: 2,
+                },
+                "[{name}] 计数与分布（key 升序、只含在场取值）"
+            );
+        }
+    }
+
+    /// M7-T2：`latest_event_payloads` dream 段回放双后端等价——同 kind 多条
+    /// 取最新（次序同 `list_recent_events`：at DESC, id ASC）；未落过的
+    /// kind → None；未请求的 kind 不出现；结果按输入序。
+    #[tokio::test]
+    async fn latest_event_payloads_latest_per_kind() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            b.append_event(&NewEvent {
+                kind: "dream.encode".into(),
+                actor: "dream".into(),
+                payload: serde_json::json!({"memories_created": 1}),
+            })
+            .await
+            .unwrap();
+            // 隔 2ms 保证 at 严格递增（期望不依赖平手次序）
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            b.append_event(&NewEvent {
+                kind: "dream.encode".into(),
+                actor: "dream".into(),
+                payload: serde_json::json!({"memories_created": 2, "transcripts_scanned": 1}),
+            })
+            .await
+            .unwrap();
+            b.append_event(&NewEvent {
+                kind: "dream.decay".into(),
+                actor: "dream".into(),
+                payload: serde_json::json!({"soft_decayed": 3, "hard_proposed": 0, "skipped_floor": 0}),
+            })
+            .await
+            .unwrap();
+            b.append_event(&NewEvent {
+                kind: "hook".into(),
+                actor: "claude-code".into(),
+                payload: serde_json::json!({"x": 1}),
+            })
+            .await
+            .unwrap();
+
+            let kinds = vec![
+                "dream.encode".to_string(),
+                "dream.audit".to_string(),
+                "dream.decay".to_string(),
+            ];
+            let out = b.latest_event_payloads(&kinds).await.unwrap();
+            assert_eq!(
+                out.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+                vec!["dream.encode", "dream.audit", "dream.decay"],
+                "[{name}] 结果按输入序"
+            );
+            assert_eq!(
+                out[0].1,
+                Some(serde_json::json!({"memories_created": 2, "transcripts_scanned": 1})),
+                "[{name}] 同 kind 多条取最新"
+            );
+            assert_eq!(out[1].1, None, "[{name}] 未落过的 kind → None");
+            assert_eq!(
+                out[2].1,
+                Some(
+                    serde_json::json!({"soft_decayed": 3, "hard_proposed": 0, "skipped_floor": 0})
+                ),
+                "[{name}]"
+            );
+            // 未请求的 kind（hook）不出现
+            assert!(
+                out.iter().all(|(k, _)| k != "hook"),
+                "[{name}] 未请求的 kind 不得混入"
+            );
         }
     }
 

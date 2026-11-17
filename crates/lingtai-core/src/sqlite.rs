@@ -20,7 +20,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::backend::{StoreBackend, VersionRow};
+use crate::backend::{StatsCounts, StoreBackend, VersionRow};
 use crate::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
     TranscriptRecord,
@@ -1004,6 +1004,64 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// `/api/stats` 计数聚合（M7-T2）：**单条语句**——标量子查询收拢三个
+    /// COUNT 与两个 `json_group_object` 动态 pivot（分布 = GROUP BY 后
+    /// 聚成 JSON 对象；空表聚合为 NULL，COALESCE 回 `'{}'`）。分布键序
+    /// 由 [`count_pairs`] 在 Rust 侧归一为 key 升序。
+    pub(crate) fn stats_counts(&self) -> anyhow::Result<StatsCounts> {
+        let conn = self.inner.conn.lock().unwrap();
+        let (total, by_type, by_status, transcripts, vectors): (i64, String, String, i64, i64) =
+            conn.query_row(
+                "SELECT
+               (SELECT COUNT(*) FROM memories),
+               (SELECT COALESCE(json_group_object(k, n), '{}')
+                FROM (SELECT type AS k, COUNT(*) AS n FROM memories GROUP BY type)),
+               (SELECT COALESCE(json_group_object(k, n), '{}')
+                FROM (SELECT status AS k, COUNT(*) AS n FROM memories GROUP BY status)),
+               (SELECT COUNT(*) FROM transcripts),
+               (SELECT COUNT(*) FROM mem_vec)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+        Ok(StatsCounts {
+            memories_total: u64::try_from(total).context("memories count overflow")?,
+            memories_by_type: count_pairs(&by_type)?,
+            memories_by_status: count_pairs(&by_status)?,
+            transcripts: u64::try_from(transcripts).context("transcripts count overflow")?,
+            vectors: u64::try_from(vectors).context("vectors count overflow")?,
+        })
+    }
+
+    /// `/api/stats` 的 dream 段回放（M7-T2）：逐 kind 取最新一条 payload
+    /// （`at DESC, id ASC` 同 [`Self::list_recent_events`] 的确定性次序；
+    /// kind 集由调用方给定且恒小，逐条 LIMIT 1 即原生且线性）。
+    pub(crate) fn latest_event_payloads(
+        &self,
+        kinds: &[String],
+    ) -> anyhow::Result<Vec<(String, Option<serde_json::Value>)>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut out = Vec::with_capacity(kinds.len());
+        for kind in kinds {
+            let payload: Option<String> = conn
+                .query_row(
+                    "SELECT payload FROM events WHERE kind = ?1
+                     ORDER BY at DESC, id ASC LIMIT 1",
+                    params![kind],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let v = match payload {
+                Some(s) => Some(
+                    serde_json::from_str(&s)
+                        .with_context(|| format!("decode event payload for kind {kind}"))?,
+                ),
+                None => None,
+            };
+            out.push((kind.clone(), v));
+        }
+        Ok(out)
+    }
+
     /// 用 `VACUUM INTO` 导出独立快照（M6-B2 原子写，R-M6-2：临时名 +
     /// rename 两步）：先落 `<dst>.tmp` 再 rename 到 `dst`——强退/断电至多
     /// 留下 .tmp 残留（下一轮快照覆盖 + 启动清扫），正式名要么完整要么
@@ -1237,6 +1295,20 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.list_recent_events(limit)).await
     }
 
+    async fn stats_counts(&self) -> anyhow::Result<StatsCounts> {
+        let store = self.clone();
+        on_blocking_pool(move || store.stats_counts()).await
+    }
+
+    async fn latest_event_payloads(
+        &self,
+        kinds: &[String],
+    ) -> anyhow::Result<Vec<(String, Option<serde_json::Value>)>> {
+        let store = self.clone();
+        let kinds = kinds.to_vec();
+        on_blocking_pool(move || store.latest_event_payloads(&kinds)).await
+    }
+
     async fn snapshot_to(&self, dst: &Path) -> anyhow::Result<()> {
         let store = self.clone();
         let dst = dst.to_path_buf();
@@ -1258,6 +1330,15 @@ fn fetch_memory(conn: &Connection, id: &str) -> anyhow::Result<Option<Memory>> {
     )
     .optional()
     .map_err(Into::into)
+}
+
+/// 计数分布 JSON 对象（`{k: n}`，[`SqliteStore::stats_counts`] 的 pivot
+/// 产物）→ `(k, n)` 序列，key 升序（BTreeMap 归一——与 PG 侧
+/// `jsonb_object_agg` 产物同路解析，双后端等价）。
+fn count_pairs(json: &str) -> anyhow::Result<Vec<(String, u64)>> {
+    let map: std::collections::BTreeMap<String, u64> =
+        serde_json::from_str(json).context("decode stats distribution json")?;
+    Ok(map.into_iter().collect())
 }
 
 /// archived 守卫拒写消息（api 422 body 与既有 handler 文案同形，T-C4）。

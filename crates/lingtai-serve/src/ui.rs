@@ -1,7 +1,9 @@
 //! UI：搜索页 `/`、审核队列 `/review`、记忆详情页 `/memories/{id}`
 //! （M2 起详情页含编辑表单、状态操作、版本历史回滚——零 JS 纯 form，
 //! POST 成功后 303 回详情（PRG 模式）；写路径一律走 `Lingtai` 门面，
-//! Ruling R-M2-5：索引同步与 archived 守卫不旁路）。
+//! Ruling R-M2-5：索引同步与 archived 守卫不旁路）；
+//! M7 起统计页 `/stats`（只读：计数分布 + dream 五级最新报告 + 最近
+//! 事件尾部；数据组装复用 [`crate::api::stats_view`]）。
 //!
 //! 零外部 JS/CDN，样式内嵌 `<style>`。XSS 规则（控制器补充）：
 //! 所有动态文本先经 [`html_escape`]；snippet（tantivy `to_html()` 产物，
@@ -35,6 +37,7 @@ pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(home))
         .route("/review", get(review))
+        .route("/stats", get(stats))
         .route("/memories/{id}", get(detail))
         .route("/ui/memories/{id}/edit", post(ui_edit))
         .route("/ui/memories/{id}/status", post(ui_set_status))
@@ -93,7 +96,7 @@ fn page(title: &str, body: &str) -> String {
         "<!doctype html>\n<html lang=\"zh\">\n<head>\n<meta charset=\"utf-8\">\n\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
 <title>{}</title>{STYLE}\n</head>\n<body>\n\
-<nav class=\"top\"><a href=\"/\">搜索</a><a href=\"/review\">审核队列</a></nav>\n{}\n</body>\n</html>\n",
+<nav class=\"top\"><a href=\"/\">搜索</a><a href=\"/review\">审核队列</a><a href=\"/stats\">统计</a></nav>\n{}\n</body>\n</html>\n",
         html_escape(title),
         body
     )
@@ -256,6 +259,82 @@ fn render_queue(rows: &[(Memory, Option<String>)], empty_msg: &str, with_reason:
         ));
     }
     out.push_str("</ul>\n");
+    out
+}
+
+// ---- M7-T2：统计页 /stats（只读，零 JS；数据组装同 GET /api/stats） ----
+
+/// `GET /stats`：计数分布 + dream 五级最新报告（events 回放）+ 最近事件
+/// 尾部。所有动态文本（分布键、报告 JSON、kind/actor/at）经
+/// [`html_escape`]。
+async fn stats(State(st): State<Arc<AppState>>) -> Response {
+    let view = match crate::api::stats_view(&st.lt).await {
+        Ok(v) => v,
+        Err(e) => return crate::api::error_response(e),
+    };
+    Html(page("统计 · 灵台", &render_stats(&view))).into_response()
+}
+
+/// 计数分布一段：`(k, n)` 行表（k 作 th、n 作 td）。
+fn render_dist(out: &mut String, heading: &str, pairs: &[(String, u64)]) {
+    out.push_str(&format!("<h2>{heading}</h2>\n"));
+    if pairs.is_empty() {
+        out.push_str("<p class=\"meta\">暂无。</p>\n");
+        return;
+    }
+    out.push_str("<table class=\"fields\">\n");
+    for (k, n) in pairs {
+        out.push_str(&format!(
+            "<tr><th>{}</th><td>{n}</td></tr>\n",
+            html_escape(k)
+        ));
+    }
+    out.push_str("</table>\n");
+}
+
+fn render_stats(v: &crate::api::StatsView) -> String {
+    let c = &v.counts;
+    let mut out = String::from("<h1>统计</h1>\n");
+    out.push_str("<h2>总览</h2>\n<table class=\"fields\">\n");
+    out.push_str(&format!(
+        "<tr><th>记忆</th><td>{}</td></tr>\n\
+         <tr><th>transcripts</th><td>{}</td></tr>\n\
+         <tr><th>向量行</th><td>{}</td></tr>\n</table>\n",
+        c.memories_total, c.transcripts, c.vectors,
+    ));
+    render_dist(&mut out, "记忆 · 按类型", &c.memories_by_type);
+    render_dist(&mut out, "记忆 · 按状态", &c.memories_by_status);
+
+    out.push_str("<h2>dream · 最近报告</h2>\n");
+    for (level, payload) in &v.dream {
+        out.push_str(&format!("<h3>{}</h3>\n", html_escape(level)));
+        match payload {
+            Some(p) => {
+                let pretty = serde_json::to_string_pretty(p).unwrap_or_else(|_| p.to_string());
+                out.push_str(&format!(
+                    "<pre class=\"body\">{}</pre>\n",
+                    html_escape(&pretty)
+                ));
+            }
+            None => out.push_str("<p class=\"meta\">（无记录）</p>\n"),
+        }
+    }
+
+    out.push_str("<h2>最近事件</h2>\n");
+    if v.tail.is_empty() {
+        out.push_str("<p class=\"meta\">（无事件）</p>\n");
+    } else {
+        out.push_str("<table class=\"fields\">\n<tr><th>kind</th><th>actor</th><th>at</th></tr>\n");
+        for (_id, kind, actor, at) in &v.tail {
+            out.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+                html_escape(kind),
+                html_escape(actor),
+                html_escape(at),
+            ));
+        }
+        out.push_str("</table>\n");
+    }
     out
 }
 

@@ -16,7 +16,7 @@ lingtai/
 │   ├── lingtai-core/   # 纯库：model（类型/状态机）、backend（StoreBackend 契约）、sqlite / pg（双后端实现）、index（tantivy）、export（Markdown 导出）、llm（chat/embedding/reranker 客户端）、vector（Embedder/Reranker 注入与 RRF 融合）、reasons（reason 常量）
 │   ├── lingtai-dream/  # L2 离线提炼：encode（transcripts→episodic）+ audit（矛盾审计）
 │   ├── lingtai-mcp/    # MCP 工具（mem_search / mem_get / mem_add / mem_capture）+ RestBackend / DirectBackend
-│   ├── lingtai-serve/  # axum：REST /api + MCP /mcp + Web UI（搜索/审核队列/详情编辑与回滚）+ 快照备份
+│   ├── lingtai-serve/  # axum：REST /api + MCP /mcp + Web UI（搜索/审核队列/详情编辑与回滚/统计页）+ 快照备份
 │   └── lingtai-cli/    # 二进制 lingtai：serve | local | save | search | get | index | export | gen | embed | watch | config | doctor
 ├── config.example.toml # serve 配置示例
 ├── integrations/claude-code/  # Claude Code 接入物（hooks / settings / 记忆规范）
@@ -233,6 +233,13 @@ lingtai embed --batch 8
 **向量引擎（M3-3；M4 起 KNN pre-filter 下推，R-M4-1）**：混合检索的向量路由 `StoreBackend::knn`（带 `KnnFilter`）下推——SQLite 侧 sqlite-vec（`vec0` 虚拟表余弦 KNN，over-fetch 扩窗后窗内过滤），PG 侧 pgvector（`<=>` 余弦距离 + HNSW 索引 + 迭代扫描，过滤下推进 SQL）；两后端良定义向量上的序与分值一致。
 
 **存储后端上报（M4-B3 / R-M4-2）**：serve 给所有 `/api/*` 响应统一注入只读头 `x-lingtai-storage: sqlite|postgres`（中间件一层，只增不改、向后兼容——既有客户端与验收脚本 grep 断言不受影响；UI 页与 `/mcp` 不带）；`lingtai doctor` 探测该头并在表格后输出一行后端显示，头缺失（M4 前旧版服务端）显示"未知"、不构成 FAIL。
+
+## 运营统计（M7）
+
+serve 提供只读统计面（运维/验收用，零配置零 JS）：
+
+- **`GET /api/stats`**（M7 起 wire 唯一新增端点，只读、携带 `x-lingtai-storage` 头）：`memories` 总数与 `by_type`/`by_status` 分布（单条聚合查询，SQLite `json_group_object` / PG `jsonb_object_agg` 各取原生写法，双后端等价）、`transcripts` / `vectors` 行数、`dream` 五级（encode/audit/upgrade/merge/decay）各自**最新一条**报告 payload（裁定 R-M7-3：从 events 表回放，单一事实源，不另存状态；该级从未落事件 → `null`）、`events_tail` 最近 20 条事件 `{kind, actor, at}`（最新在前）。
+- **UI `/stats`**（顶部导航"统计"）：同一数据的零 JS 页面——计数分布表、dream 五级最新报告（pretty JSON）、最近事件表；所有动态文本经 `html_escape`。
 
 ## M1 验收口径
 

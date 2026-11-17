@@ -2357,6 +2357,15 @@ mod hybrid_tests {
         ) -> anyhow::Result<Vec<(String, String, String, String)>> {
             crate::backend::StoreBackend::list_recent_events(self.inner.as_ref(), limit).await
         }
+        async fn stats_counts(&self) -> anyhow::Result<crate::backend::StatsCounts> {
+            crate::backend::StoreBackend::stats_counts(self.inner.as_ref()).await
+        }
+        async fn latest_event_payloads(
+            &self,
+            kinds: &[String],
+        ) -> anyhow::Result<Vec<(String, Option<serde_json::Value>)>> {
+            crate::backend::StoreBackend::latest_event_payloads(self.inner.as_ref(), kinds).await
+        }
         async fn snapshot_to(&self, dst: &std::path::Path) -> anyhow::Result<()> {
             crate::backend::StoreBackend::snapshot_to(self.inner.as_ref(), dst).await
         }
