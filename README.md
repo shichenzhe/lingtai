@@ -345,6 +345,30 @@ stub 按 system prompt 分派四种固定回执（编码器/审计员/升格器/
 
 脚本 4 段全绿 = **代码就绪**；真 LLM 环境下的三段人工流清单项在完成前保持 **OPEN**。
 
+## M7 验收口径（生命周期 + 运营 + 压缩注入）
+
+三项能力概述（细节见上文各节）：**衰减级**（dream 第五级，"dream 离线固化"节第 5 条）——纯规则无 LLM 的两级退场：unaccessed > `decay_soft_days`（缺省 90）→ confidence ×0.9（地板 0.1，`adjust_confidence` 直写不进版本链，R-M7-1）；confidence < 0.2 且 unaccessed > `decay_hard_days`（缺省 180）→ conflict 硬提议人工终审（reason `decay candidate: <n>d unaccessed, confidence <0.2`，前缀判重幂等 R-M7-2，永不自动归档）；**user/feedback 型永不衰减**（SQL 层铁则）；单键 0 关该级、两参全 0 关整级（配置见"配置参考" `[dream]` 两键）。**运营统计**（"运营统计（M7）"节）——`GET /api/stats`（wire 唯一新增只读端点）+ UI `/stats` 零 JS 页：计数分布、dream 五级最新报告（events 回放，R-M7-3）、最近 20 条事件。**PreCompact 注入**（"Claude Code 接入"节契约段）——压缩前把记忆索引以**纯文本 stdout** 注入压缩摘要指令（R-M7-7：PreCompact 不支持 `additionalContext`，`{` 开头即被按 JSON 解析丢弃）；注入量双保险（`--max-lines 120` + 9500 字符自截，指令行在前），铁则静默 exit 0 绝不阻塞压缩（R-M7-4）。
+
+自动验收三段（全绿输出 `ALL PASS`、退出码 0；任一失败立即退出且信息带段落名；serve 随机端口 + mktemp 数据目录，不触碰 `./data`；sqlite 单后端即可——双后端等价已由 accept-m3 锁定，不设 PG 段；无 LLM stub——衰减级纯规则，无 `[llm.chat]` 时调度器每 tick 只跑 decay）：
+
+```bash
+bash scripts/accept-m7.sh
+```
+
+| 脚本段 | 覆盖 | 关键断言 |
+|---|---|---|
+| 1) 衰减级 | M7-T1 两级语义 + 铁则 + 幂等 | REST 造三条超龄数据（`sqlite3` 直改时间戳回拨——WAL 库外部短写）。老低置信 episodic（conf 0.15、回拨 320d>180）→ 同轮软降 0.135 且 <0.2 → conflict（版本链 reason 正则 `decay candidate: <n>d unaccessed, confidence <0.2`）；老中置信 semantic（conf 0.5、回拨 91d：>90 且 <180）→ confidence 数值下降（0.1≤c≤0.45）但**永不硬提议**（两级窗口区分度）；老 user 型（回拨 320d）→ 铁则不动（conf 恒 0.5）。断言后 GET 单条刷 `last_accessed_at` 定格 → dream 稳态零动作，(id,status) 全集快照经数轮重扫逐位不变（confidence 允许继续软降、不进快照） |
+| 2) stats | M7-T2 端点全形状 + UI | 混合数据（六条四态五型 + 1 条 transcript + 25 条 probe 事件）→ `GET /api/stats` 顶层恰五键 / `memories` 恰三键 / `by_type`·`by_status` 与 `total` 及彼此计数一致 / `transcripts`=1·`vectors`=0 / `dream` 恰五级（四级 null + decay 非 null 恰三键）/ `events_tail` 恰 20 条截断、每项恰 `{kind,actor,at}`、最新在前 → UI `/stats` 200 含导航链接 |
+| 3) precompact | M7-T3 纯文本契约（R-M7-7）+ 铁则 | 样例 stdin 喂 `precompact.sh`：有索引态 stdout 含两句指令行与 `memories/` 索引条目、无 `additionalContext` 字样、无 `{` 开头行；PATH 无 lingtai → 静默 exit 0 零输出；scope 索引为空 → 零输出；可执行位在位 |
+
+人工验收清单（真 Claude Code 实机验证项；本机路径已由脚本段 3 的 stub 态覆盖）：
+
+- [ ] **手动压缩注入**（待部署环境验证）：按"Claude Code 接入"节配好 `PreCompact` hook（`matcher: "manual|auto"`）后，会话中积累若干记忆 → 执行 `/compact` → 展开压缩摘要，确认摘要**保留了记忆线索的引用**（来自注入的两句指令 + 索引条目），且压缩后 `mem_search` / `mem_get` 能按线索找回细节。
+- [ ] **自动压缩注入**（待部署环境验证）：长会话触发自动压缩（context 上限）同款注入生效（与手动压缩同一 hook、同 matcher）。
+- [ ] **超限截断实机**（待部署环境验证）：记忆量大（索引超 9500 字符）时确认注入仍以指令行开头、索引被自截并带截断标记——压缩摘要不因超长注入而错乱。
+
+脚本 3 段全绿 = **代码就绪**；真 Claude Code PreCompact 实机清单项在完成前保持 **OPEN**。
+
 ## systemd 部署示例（server 侧）
 
 ```ini
