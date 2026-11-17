@@ -11,11 +11,82 @@
 use std::path::Path;
 
 use crate::model::{
-    Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript, TranscriptRecord,
+    CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
+    TranscriptRecord,
 };
 
 /// 版本链行：`(version_no, actor, reason, at)`（reason 可空）。
 pub type VersionRow = (i64, String, Option<String>, String);
+
+/// scope ACL 角色（M9-T2，裁定 R-M9-3）：`None < Reader < Writer < Admin`
+/// （派生序即权限序——T3 执行面以 `role >= 所需` 判定）。`None` 仅作为
+/// serve 侧 `role_for` 的"无任何权限"返回值出现，**不可存储**
+/// （scope_acl 的 CHECK 约束只收 reader|writer|admin，
+/// [`StoreBackend::set_acl`] 拒绝）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Role {
+    /// 无任何权限（personal scope 非本人且无显式行）。
+    None,
+    /// 读 / 检索 / gen / index。
+    Reader,
+    /// reader + 写入 / 编辑 / embed 回填。
+    Writer,
+    /// writer + 审核裁决 / 回滚 / ACL 管理。
+    Admin,
+}
+
+impl Role {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Role::None => "none",
+            Role::Reader => "reader",
+            Role::Writer => "writer",
+            Role::Admin => "admin",
+        }
+    }
+
+    /// 固有方法形态（配对 [`Role::as_str`]，同
+    /// [`crate::model::MemoryType::from_str`]）：有意不实现 `FromStr` trait。
+    /// "none" 不可解析（不可存储——无权限不是可赋角色）。
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Result<Self, CoreError> {
+        match s {
+            "reader" => Ok(Role::Reader),
+            "writer" => Ok(Role::Writer),
+            "admin" => Ok(Role::Admin),
+            other => Err(CoreError::Invalid(format!(
+                "unknown acl role: {other} (allowed: reader | writer | admin)"
+            ))),
+        }
+    }
+}
+
+/// scope_acl 行（M9-T2）：`(scope, user)` 主键 + 角色。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclRow {
+    pub scope: String,
+    pub user: String,
+    pub role: Role,
+}
+
+/// ACL 写入入参校验（两后端共用，保证等价口径）：scope/user 非空白、
+/// role 可存储（reader|writer|admin——[`Role::None`] 不可入库）。
+pub(crate) fn ensure_acl_input(scope: &str, user: &str, role: Role) -> Result<(), CoreError> {
+    if scope.trim().is_empty() {
+        return Err(CoreError::Invalid(
+            "acl scope must not be empty".to_string(),
+        ));
+    }
+    if user.trim().is_empty() {
+        return Err(CoreError::Invalid("acl user must not be empty".to_string()));
+    }
+    if role == Role::None {
+        return Err(CoreError::Invalid(
+            "acl role `none` is not storable (allowed: reader | writer | admin)".to_string(),
+        ));
+    }
+    Ok(())
+}
 
 /// KNN pre-filter（R-M4-1）：[`crate::index::MemFilter`] 的引擎侧归一形态
 /// ——type/scope 原样 + 可见状态集（`MemFilter::knn_filter` 归一：显式
@@ -237,6 +308,20 @@ pub trait StoreBackend: Send + Sync {
         &self,
         kinds: &[String],
     ) -> anyhow::Result<Vec<(String, Option<serde_json::Value>)>>;
+
+    /// scope ACL 全量列表（M9-T2，只读），按 `(scope, user)` 升序——两后端
+    /// 同形（确定性排序，`GET /api/acl` 与 UI `/acl` 列表、serve 侧
+    /// `role_for` 判定的消费方都吃稳定序）。空表 = 无 ACL 数据（单 token
+    /// 兼容态：表空且超管全权，现状零漂移）。
+    async fn list_acl(&self) -> anyhow::Result<Vec<AclRow>>;
+
+    /// ACL 行 UPSERT（M9-T2）：同 `(scope, user)` 覆盖 role；入参校验见
+    /// [`crate::backend::Role`]（空 scope/user、`Role::None` → Invalid）。
+    async fn set_acl(&self, scope: &str, user: &str, role: Role) -> anyhow::Result<()>;
+
+    /// 删 ACL 行（M9-T2）：行不存在 → `Ok(())` 空转（幂等——REST/UI 的
+    /// DELETE 语义同 204 不区分存在性）。
+    async fn delete_acl(&self, scope: &str, user: &str) -> anyhow::Result<()>;
 
     /// 导出独立快照到 `dst`（SQLite 为 `VACUUM INTO` 产物；PG 侧为
     /// pg_dump 产物，T2）。M6-B2 起两步原子写：先落 `<dst>.tmp` 再

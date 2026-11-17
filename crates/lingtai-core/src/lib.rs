@@ -2324,6 +2324,20 @@ mod hybrid_tests {
         async fn set_dream_state(&self, key: &str, value: &str) -> anyhow::Result<()> {
             crate::backend::StoreBackend::set_dream_state(self.inner.as_ref(), key, value).await
         }
+        async fn list_acl(&self) -> anyhow::Result<Vec<crate::backend::AclRow>> {
+            crate::backend::StoreBackend::list_acl(self.inner.as_ref()).await
+        }
+        async fn set_acl(
+            &self,
+            scope: &str,
+            user: &str,
+            role: crate::backend::Role,
+        ) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::set_acl(self.inner.as_ref(), scope, user, role).await
+        }
+        async fn delete_acl(&self, scope: &str, user: &str) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::delete_acl(self.inner.as_ref(), scope, user).await
+        }
         async fn upsert_vector(
             &self,
             memory_id: &str,

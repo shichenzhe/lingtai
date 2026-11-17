@@ -3,11 +3,13 @@
 //! 不用 `query!` 宏，编译期不连库）。
 //!
 //! 迁移双轨：`schema_migrations(version BIGINT PRIMARY KEY)` 逐版推进，
-//! v1..v5 与 SQLite `user_version` 链语义等价（v1 基础表——tags/sources 用
+//! v1..v6 与 SQLite `user_version` 链语义等价（v1 基础表——tags/sources 用
 //! JSONB、ULID TEXT 主键、时间列 timestamptz；v2 transcripts 按
 //! (machine, session_id) 去重 + 唯一索引；v3 dream_state；v4 memory_vectors
 //! ——pgvector 形态一次到位，`embedding vector(<dims>)`；v5 HNSW 余弦
-//! 索引 `vector_cosine_ops`，KNN `ORDER BY embedding <=> $1 LIMIT k` 吃序）。
+//! 索引 `vector_cosine_ops`，KNN `ORDER BY embedding <=> $1 LIMIT k` 吃序；
+//! v6 scope_acl 权限表——`(scope, "user")` 主键 + role CHECK 约束，`user`
+//! 为 PG 保留字故列名带引号）。
 //!
 //! 时间映射：PG timestamptz ↔ [`Memory`] 的 RFC3339 字符串（读出统一
 //! 格式化为固定 9 位纳秒形式，与 SQLite 同形，字典序 = 时间序）。
@@ -28,7 +30,9 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::types::Json;
 use sqlx::{PgPool, Row};
 
-use crate::backend::{KnnFilter, StatsCounts, StoreBackend, VersionRow};
+use crate::backend::{
+    AclRow, KnnFilter, Role, StatsCounts, StoreBackend, VersionRow, ensure_acl_input,
+};
 use crate::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
     TranscriptRecord,
@@ -36,8 +40,8 @@ use crate::model::{
 use crate::sqlite::{SnapshotRow, illegal_archived_msg, memory_snapshot_json, new_ulid};
 
 /// 当前 schema 版本（`schema_migrations` 最大已应用版本，与 SQLite
-/// [`crate::sqlite::SCHEMA_VERSION`] 同步 = 5）。
-pub const SCHEMA_VERSION: i64 = 5;
+/// [`crate::sqlite::SCHEMA_VERSION`] 同步 = 6）。
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// memories 表查询列（与 [`row_to_memory`] 的列名对应）。
 const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
@@ -128,6 +132,16 @@ fn migrate_v5_sqls(dims: usize) -> Vec<String> {
     ]
 }
 
+/// v6（M9-T2）：scope ACL 权限表——`(scope, "user")` 主键 + 角色 CHECK
+/// 约束（与 SQLite MIGRATE_V6 同形；`user` 为 PG 保留字，列名带引号）。
+/// `IF NOT EXISTS` 幂等。
+const MIGRATE_V6: &str = "CREATE TABLE IF NOT EXISTS scope_acl (
+      scope TEXT NOT NULL,
+      \"user\" TEXT NOT NULL,
+      role TEXT NOT NULL CHECK (role IN ('reader','writer','admin')),
+      PRIMARY KEY (scope, \"user\")
+    )";
+
 /// 迁移步列表：`(版本, 语句集)`，按序逐版套用；每版一个事务
 /// （DDL + INSERT INTO schema_migrations 同事务，中途崩溃可安全重跑）。
 fn migration_steps(dims: usize) -> Vec<(i64, Vec<String>)> {
@@ -138,6 +152,7 @@ fn migration_steps(dims: usize) -> Vec<(i64, Vec<String>)> {
         (3, collect(MIGRATE_V3)),
         (4, vec![migrate_v4_sql(dims)]),
         (5, migrate_v5_sqls(dims)),
+        (6, vec![MIGRATE_V6.to_string()]),
     ]
 }
 
@@ -198,7 +213,7 @@ impl PgStore {
     pub(crate) async fn truncate_for_test(&self) -> anyhow::Result<()> {
         sqlx::query(
             "TRUNCATE memories, memory_versions, transcripts, events, dream_state, \
-             memory_vectors RESTART IDENTITY CASCADE",
+             memory_vectors, scope_acl RESTART IDENTITY CASCADE",
         )
         .execute(&self.pool)
         .await
@@ -734,6 +749,55 @@ impl StoreBackend for PgStore {
         .execute(&self.pool)
         .await
         .context("set dream state")?;
+        Ok(())
+    }
+
+    /// 全部 ACL 行，按 `(scope, user)` 升序（M9-T2，与 SQLite 同形）。
+    async fn list_acl(&self) -> anyhow::Result<Vec<AclRow>> {
+        let rows = sqlx::query(
+            "SELECT scope, \"user\", role FROM scope_acl ORDER BY scope ASC, \"user\" ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("list acl")?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let scope: String = r.try_get(0).context("decode acl scope")?;
+            let user: String = r.try_get(1).context("decode acl user")?;
+            let role: String = r.try_get(2).context("decode acl role")?;
+            // CHECK 约束保证取值合法；此处失败即库被绕过直写——明确报错
+            let role = Role::from_str(&role)
+                .map_err(|e| anyhow::anyhow!("scope_acl 行 ({scope},{user}) 角色非法：{e}"))?;
+            out.push(AclRow { scope, user, role });
+        }
+        Ok(out)
+    }
+
+    /// ACL 行 UPSERT（M9-T2）：同 `(scope, user)` 覆盖 role；入参校验
+    /// （空 scope/user、`Role::None` → Invalid）与 SQLite 同口径。
+    async fn set_acl(&self, scope: &str, user: &str, role: Role) -> anyhow::Result<()> {
+        ensure_acl_input(scope, user, role).map_err(anyhow::Error::new)?;
+        sqlx::query(
+            "INSERT INTO scope_acl (scope, \"user\", role) VALUES ($1, $2, $3)
+             ON CONFLICT (scope, \"user\") DO UPDATE SET role = excluded.role",
+        )
+        .bind(scope)
+        .bind(user)
+        .bind(role.as_str())
+        .execute(&self.pool)
+        .await
+        .context("set acl")?;
+        Ok(())
+    }
+
+    /// 删 ACL 行（M9-T2）；行不存在 → Ok 空转（幂等，与 SQLite 同口径）。
+    async fn delete_acl(&self, scope: &str, user: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM scope_acl WHERE scope = $1 AND \"user\" = $2")
+            .bind(scope)
+            .bind(user)
+            .execute(&self.pool)
+            .await
+            .context("delete acl")?;
         Ok(())
     }
 
@@ -2363,6 +2427,70 @@ mod dual_tests {
         }
     }
 
+    // ---- M9-T2：scope_acl 双后端等价（迁移 v6 + DAO） ----
+
+    /// ACL DAO 双后端等价：list 空 → set → UPSERT 覆盖 → list (scope,user)
+    /// 升序 → delete 幂等（缺行 Ok）→ 非法入参 Invalid。
+    #[tokio::test]
+    async fn acl_roundtrip_equivalent_across_backends() {
+        let h = harness().await;
+        use crate::backend::{AclRow, Role};
+        for (name, b) in &h.cases {
+            assert!(
+                b.list_acl().await.unwrap().is_empty(),
+                "[{name}] 初始应无 ACL 行"
+            );
+            b.set_acl("team:eng", "alice", Role::Reader).await.unwrap();
+            b.set_acl("team:eng", "bob", Role::Writer).await.unwrap();
+            b.set_acl("personal:hjx", "carol", Role::Admin)
+                .await
+                .unwrap();
+            // UPSERT：同 (scope,user) 覆盖 role
+            b.set_acl("team:eng", "alice", Role::Admin).await.unwrap();
+            assert_eq!(
+                b.list_acl().await.unwrap(),
+                vec![
+                    AclRow {
+                        scope: "personal:hjx".into(),
+                        user: "carol".into(),
+                        role: Role::Admin,
+                    },
+                    AclRow {
+                        scope: "team:eng".into(),
+                        user: "alice".into(),
+                        role: Role::Admin,
+                    },
+                    AclRow {
+                        scope: "team:eng".into(),
+                        user: "bob".into(),
+                        role: Role::Writer,
+                    },
+                ],
+                "[{name}] list 按 (scope, user) 升序"
+            );
+
+            // delete 幂等：缺行 Ok 空转
+            b.delete_acl("team:eng", "alice").await.unwrap();
+            b.delete_acl("team:eng", "alice").await.unwrap();
+            let rest = b.list_acl().await.unwrap();
+            assert_eq!(rest.len(), 2, "[{name}]");
+            assert!(!rest.iter().any(|r| r.user == "alice"), "[{name}]");
+
+            // 非法入参：空 scope/user、Role::None → Invalid（与 sqlite 同口径）
+            for (scope, user, role) in [
+                ("", "alice", Role::Reader),
+                ("team:eng", "", Role::Reader),
+                ("team:eng", "bob", Role::None),
+            ] {
+                let err = b.set_acl(scope, user, role).await.unwrap_err();
+                assert!(
+                    matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+                    "[{name}] set_acl({scope:?},{user:?},{role:?}) 应 Invalid：{err:#}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn vectors_roundtrip_upsert_and_missing_scan() {
         let h = harness().await;
@@ -2659,7 +2787,7 @@ mod dual_tests {
         }
         let s = PgStore::connect(&dsn, 2)
             .await
-            .expect("空库 connect 应建全链 v1..v4");
+            .expect("空库 connect 应建全链 v1..v6");
         let versions: Vec<i64> =
             sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&s.pool)
@@ -2668,9 +2796,16 @@ mod dual_tests {
                 .iter()
                 .map(|r| r.try_get::<i64, _>(0).unwrap())
                 .collect();
-        assert_eq!(versions, vec![1, 2, 3, 4, 5], "逐版记账（v5 = HNSW 索引）");
+        assert_eq!(
+            versions,
+            vec![1, 2, 3, 4, 5, 6],
+            "逐版记账（v6 = scope_acl）"
+        );
         let m = s.add_memory(&nm("全链迁移后的首条记忆")).await.unwrap();
         s.upsert_vector(&m.id, 2, &[0.99, 0.1]).await.unwrap();
+        s.set_acl("team:eng", "alice", crate::backend::Role::Reader)
+            .await
+            .unwrap();
 
         // 重连幂等：IF NOT EXISTS 空转，数据不动
         drop(s);
@@ -2684,6 +2819,18 @@ mod dual_tests {
             "重连不得丢数据"
         );
         assert_eq!(s2.get_all_vectors().await.unwrap().len(), 1);
+        assert_eq!(s2.list_acl().await.unwrap().len(), 1, "重连不得丢 ACL 行");
+
+        // CHECK 约束（库级兜底）：绕过 DAO 直插越权 role → 报错
+        let chk =
+            sqlx::query("INSERT INTO scope_acl (scope, \"user\", role) VALUES ('x','y','owner')")
+                .execute(&s2.pool)
+                .await;
+        let err = chk.expect_err("CHECK 约束应拒绝非法 role");
+        assert!(
+            err.to_string().contains("check"),
+            "PG CHECK 约束应拒绝：{err}"
+        );
     }
 
     /// 前向降级守卫：schema_migrations 出现未来版本 → 拒绝连接（含两个
@@ -2858,7 +3005,11 @@ mod dual_tests {
                 .iter()
                 .map(|r| r.try_get::<i64, _>(0).unwrap())
                 .collect();
-        assert_eq!(versions, vec![1, 2, 3, 4, 5], "自愈不得改写版本账");
+        assert_eq!(
+            versions,
+            (1..=SCHEMA_VERSION).collect::<Vec<_>>(),
+            "自愈不得改写版本账"
+        );
     }
 
     /// R-M3-3：无 vector 扩展的库 connect → 明确报错（不静默降级）。

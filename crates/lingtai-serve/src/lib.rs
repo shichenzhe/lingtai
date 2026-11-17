@@ -378,13 +378,28 @@ fn valid_auth_token_charset(t: &str) -> bool {
 /// 超管 [`auth::SUPER_USER`] 快捷方式，R-M9-2）与 `[auth] tokens`
 /// （token→username）两源合并——
 /// - 同 token 两源重复 → **启动明确报错**（R-M9-2 冲突）；
-/// - `[auth] tokens` 逐枚校验（非空 + M8 白名单字符集；username 非空
-///   ——配置错误不得静默）；
+/// - `[auth] tokens` 逐枚校验（非空 + M8 白名单字符集；username 走
+///   [`auth::valid_username`] 白名单——M9-T2 carried MUST）；admins
+///   条目同口径校验（**无条件**——鉴权关时 admins 是惰性配置，同样
+///   报错：配置错误不得静默）；
+/// - **"default" 保留名**（M9-T2 carried MUST）：auth_token 存在时
+///   `[auth] tokens` 另有 username "default" → 启动报错（两枚 token 各
+///   映射一个 "default" = 身份歧义，指引改名）；无 auth_token 时显式
+///   default 用户合法（普通用户，超管与否看 admins）；
 /// - 两源皆空 → `None`（鉴权关闭，现状兼容）；admins 单独配置不启鉴权
 ///   （无 token 可解析身份）；
 /// - 开启态能力日志一行 `auth enabled (token auth)`（多 token 模式带
 ///   tokens/admins 计数；单 token 路径由 [`effective_auth_token`] 打）。
 fn effective_auth_identities(cfg: &ServeConfig) -> anyhow::Result<Option<auth::AuthIdentities>> {
+    // admins 无条件校验（含鉴权关的惰性配置态）
+    for a in &cfg.auth.admins {
+        anyhow::ensure!(
+            auth::valid_username(a),
+            "[auth] admins 条目 {a:?} 非法：username 白名单 ^[a-z0-9][a-z0-9_-]{{0,31}}$\
+             （小写字母/数字开头，可含连字符与下划线，至多 32 字符；禁冒号/空格/\
+             大写/非 ASCII）"
+        );
+    }
     // M8 半边原样复用：空串/字符集校验与单 token 能力日志行
     let single = effective_auth_token(cfg)?;
     let mut tokens = cfg.auth.tokens.clone();
@@ -394,6 +409,16 @@ fn effective_auth_identities(cfg: &ServeConfig) -> anyhow::Result<Option<auth::A
             "server.auth_token 与 [auth] tokens 配置了相同 token：同一 token\
              不得两源重复（R-M9-2 冲突启动报错——移除其一，或给该用户换独立 token）"
         );
+        // "default" 保留名：单 token 快捷方式已占用该 username——显式
+        // 再配一个 default 用户 = 两枚 token 各映射一个 "default"
+        //（身份歧义：快捷方式的 default 恒超管，显式用户会静默分享超管名）
+        if let Some((tok, _)) = tokens.iter().find(|(_, u)| *u == auth::SUPER_USER) {
+            anyhow::bail!(
+                "[auth] tokens 的 token {tok:?} 映射 username \"default\"，与 \
+                 [server] auth_token 并存：\"default\" 是单 token 超管保留名（R-M9-2），\
+                 请给该用户改名（如 \"owner\"）或移除其一"
+            );
+        }
         tokens.insert(t.to_string(), auth::SUPER_USER.to_string());
     }
     if tokens.is_empty() {
@@ -1229,5 +1254,83 @@ mod tests {
         let msg = format!("{:#}", effective_auth_identities(&cfg).unwrap_err());
         assert!(msg.contains("auth_token"), "{msg}");
         assert!(msg.contains("空串"), "{msg}");
+    }
+
+    // ---- M9-T2 carried MUST：username/admins 白名单 + "default" 保留名 ----
+
+    /// username 白名单 ^[a-z0-9][a-z0-9_-]{0,31}$：冒号/空格/大写/非 ASCII/
+    /// 超长/前置连字符启动明确报错（T3 的 personal:<user> 解析与
+    /// human:<user> 审计消费前收口）；admins 列表同口径——鉴权关（无
+    /// token）时 admins 为惰性配置，同样校验（配置错误不得静默）。
+    #[test]
+    fn effective_auth_identities_username_whitelist() {
+        // [auth] tokens 的 username 值逐个校验
+        for bad in ["Alice", "a:b", "a b", "中文", "-abc", &"x".repeat(33)] {
+            let mut cfg = ServeConfig::default();
+            cfg.auth.tokens = HashMap::from([("tok-ok".to_string(), bad.to_string())]);
+            let msg = format!("{:#}", effective_auth_identities(&cfg).unwrap_err());
+            assert!(msg.contains("[auth]"), "{bad}: {msg}");
+            assert!(msg.contains("username"), "{bad}: {msg}");
+            assert!(msg.contains("白名单"), "{bad}: 文案应给白名单形状：{msg}");
+        }
+
+        // admins 非法：有 token（鉴权开）与无 token（惰性 admins）两态都报错
+        for with_tokens in [true, false] {
+            let mut cfg = ServeConfig::default();
+            cfg.auth.admins = vec!["Bad Name".into()];
+            if with_tokens {
+                cfg.auth.tokens = HashMap::from([("t1".to_string(), "alice".to_string())]);
+            }
+            let msg = format!("{:#}", effective_auth_identities(&cfg).unwrap_err());
+            assert!(msg.contains("admins"), "with_tokens={with_tokens}: {msg}");
+            assert!(msg.contains("白名单"), "{msg}");
+        }
+
+        // 合法 username 全通过（含连字符/下划线/数字开头/32 字符满长）
+        let mut cfg = ServeConfig::default();
+        cfg.auth.tokens = HashMap::from([
+            ("t1".to_string(), "alice".to_string()),
+            ("t2".to_string(), "0ops-dev_2".to_string()),
+            ("t3".to_string(), "x".repeat(32)),
+        ]);
+        cfg.auth.admins = vec!["alice".to_string()];
+        let ids = effective_auth_identities(&cfg).unwrap().unwrap();
+        assert_eq!(ids.resolve("t1").unwrap().user, "alice");
+        assert!(ids.resolve("t1").unwrap().is_super);
+        assert_eq!(ids.resolve("t2").unwrap().user, "0ops-dev_2");
+
+        // 单 token 快捷方式的 "default" 天然合规（M8 兼容路径不受白名单影响）
+        let mut cfg = ServeConfig::default();
+        cfg.server.auth_token = Some("tok-m8".into());
+        assert!(effective_auth_identities(&cfg).unwrap().is_some());
+    }
+
+    /// "default" 保留名（R-M9-2 收口）：auth_token 存在时 [auth] tokens 另有
+    /// username "default" → 启动明确报错并指引改名（两枚 token 各映射一个
+    /// "default" = 身份歧义：单 token 快捷方式的 default 恒超管，显式
+    /// default 用户会静默分享超管名）。无 auth_token 时显式 default 用户
+    /// 合法（普通用户，超管与否看 admins）。
+    #[test]
+    fn effective_auth_identities_reserved_default_username() {
+        let mut cfg = ServeConfig::default();
+        cfg.server.auth_token = Some("tok-m8".into());
+        cfg.auth.tokens = HashMap::from([("tok-x".to_string(), "default".to_string())]);
+        let msg = format!("{:#}", effective_auth_identities(&cfg).unwrap_err());
+        assert!(msg.contains("default"), "{msg}");
+        assert!(msg.contains("保留"), "{msg}");
+        assert!(
+            msg.contains("改名") || msg.contains("移除"),
+            "文案应指引自助修复：{msg}"
+        );
+
+        // 反例：无 auth_token，[auth] tokens 显式 default 用户合法
+        let mut cfg = ServeConfig::default();
+        cfg.auth.tokens = HashMap::from([("tok-x".to_string(), "default".to_string())]);
+        let ids = effective_auth_identities(&cfg).unwrap().unwrap();
+        assert_eq!(ids.resolve("tok-x").unwrap().user, "default");
+        assert!(
+            !ids.resolve("tok-x").unwrap().is_super,
+            "显式 default 用户不在 admins → 非超管"
+        );
     }
 }

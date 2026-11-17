@@ -516,7 +516,53 @@ tok-bob = "change-me-another-hex-32"          # （不在列表 = 普通用户�
 ```
 
 - **两源合并**（R-M9-2）：`[server] auth_token` 与 `[auth] tokens` 可并存——前者恒映射**超管**用户 "default"（单 token 模式 = 一枚全权 token 的现状语义）；同一 token 两处重复配置 → **启动明确报错**。两源皆空 = 鉴权关闭（现状零漂移）。
-- **校验**：`[auth] tokens` 的键沿用 M8 token 字符集白名单（ASCII 字母数字与 `-._~+/=`，`openssl rand -hex 32` 天然合规）且须非空；username 须非空——违反任一启动即报错（配置错误不得静默）。
+- **校验**：`[auth] tokens` 的键沿用 M8 token 字符集白名单（ASCII 字母数字与 `-._~+/=`，`openssl rand -hex 32` 天然合规）且须非空；**username 与 `admins` 条目走 username 白名单** `^[a-z0-9][a-z0-9_-]{0,31}$`（小写字母/数字开头，可含连字符与下划线，至多 32 字符——禁冒号/空格/大写/非 ASCII；冒号是 scope 定界符 `personal:<user>` 的注入面），违反任一启动即报错（配置错误不得静默；`admins` 为惰性配置时同样校验）。
+- **"default" 保留名**：`auth_token` 存在时 `[auth] tokens` 不得再配 username "default"（两枚 token 各映射一个 "default" = 身份歧义）——启动报错并指引改名；无 `auth_token` 时显式 "default" 用户合法（普通用户，超管与否看 admins）。
 - **生效方式**（R-M9-1）：凭据属部署层——改 serve 配置文件后**重启生效**，v1 不做数据库管理面；增删用户/轮换 token 与单 token 模式同一操作口径（改配置重启）。
-- **超管**：`admins` 列表用户与单 token 的 "default" 恒为超管（`is_super`）；普通 token 用户默认策略为 `personal:<user>` 仅本人可写、`team:*` 只读（细粒度 scope ACL 与 403 越权响应 `{"error":"forbidden for scope <s> as <role>"}` 在 M9 后续任务落地——本节先配身份）。
+- **超管**：`admins` 列表用户与单 token 的 "default" 恒为超管（`is_super`），全 scope admin；普通 token 用户按下方「scope ACL 与权限模型」的默认策略 + ACL 行判定。
 - **客户端不变**：三通道（Bearer / `X-Lingtai-Token` / cookie）与 `?token=` 登录流照旧——每枚 token 对应一个用户，cookie 换取的是持有人自己的 token；`LINGTAI_TOKEN` env 注入链零改动（每成员各配各的 token）。
+
+### scope ACL 与权限模型（M9）
+
+身份之上按 **scope**（记忆的归属域：`personal:<user>` 个人库、`team:<name>` 团队库）做角色授权。ACL 行存库（迁移 v6，SQLite/PG 双后端同形）：`scope_acl(scope, user, role)`，主键 `(scope, user)`——同一用户在同一 scope 只有一个角色，重复保存即覆盖；`role` 限定 `reader|writer|admin`（库级 CHECK 约束兜底）。
+
+**权限模型**（角色由低到高，高层包含低层全部能力）：
+
+| 角色 | 能力 |
+|---|---|
+| （无权限） | 对该 scope 无任何操作（含读） |
+| reader | 读 / 全文与向量检索 / `lingtai gen` / `/api/index` 索引视图 |
+| writer | reader + 写入 / 编辑 / watch 推拉 / transcripts 上传 / embed 回填 |
+| admin | writer + 审核裁决（approve/reject/conflict）/ 回滚 / （规划）该 scope 的 ACL 管理 |
+
+**默认策略**（无 ACL 行时；显式行覆盖默认）：
+
+- `personal:<user>` → **私有**：仅本人 admin，其余已认证用户无任何权限；
+- `team:*`（及其余非 `personal:` 前缀的共享 scope）→ 已认证用户 reader（可读不可写）；
+- 超管（`admins` 列表 / 单 token 的 "default"）→ 全 scope admin（显式行也不降权）；
+- **单 token 或无鉴权部署 + 无 ACL 行 = 现状全权**（超管旁路一切 scope 限制，行为零漂移）。
+
+**管理面**（M9-T2 起可用；**仅超管**可管——v1 简化裁定，scope-admin 管理 ACL 留 L4 完整版）：
+
+```console
+# REST（Bearer/X-Lingtai-Token 头 + 超管身份）
+curl -H "Authorization: Bearer <超管token>" http://127.0.0.1:8420/api/acl            # 列表
+curl -X PUT -H "Authorization: Bearer <超管token>" -H "Content-Type: application/json" \
+     -d '{"user":"bob","role":"writer"}' http://127.0.0.1:8420/api/acl/team:eng      # 新增/覆盖
+curl -X DELETE -H "Authorization: Bearer <超管token>" \
+     "http://127.0.0.1:8420/api/acl/team:eng?user=bob"                               # 删除（幂等）
+```
+
+Web UI `/acl` 页（顶部导航「ACL」链接，仅超管可见）：现有授权列表 + 逐行删除 + 新增/更新表单（303 PRG、零 JS，XSS 转义沿用）。非超管访问管理面 → 403（`{"error":"forbidden for scope acl as admin"}`）；无鉴权模式下管理面同既有端点开放（内网信任态）。
+
+**配方示例**：
+
+```text
+# 场景：团队 eng 库全员可读、两名工程师可写、一人可裁决；个人库各自私有
+PUT /api/acl/team:eng  {"user":"alice","role":"admin"}    # 裁决 + 回滚
+PUT /api/acl/team:eng  {"user":"bob",  "role":"writer"}   # 写入 + 编辑
+# 其余成员不落行 → 默认 reader（可读不可写）
+# personal:<user> 不落行 → 默认仅本人 admin（私有），无需逐人配置
+```
+
+注意：ACL 的 `user` 须匹配身份配置里的 username（白名单同口径校验）；为不存在于 `[auth] tokens` 的用户名落行是惰性行（无 token 解析到它，不生效）。角色矩阵的**执行面**（REST 全 handler / MCP / UI 表单按 scope 与矩阵检查、403 越权响应）在 M9 后续任务落地——本节先交付存储 + 管理面 + 判定函数。

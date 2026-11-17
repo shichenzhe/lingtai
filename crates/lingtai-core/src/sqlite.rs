@@ -2,7 +2,8 @@
 //! memory_versions / transcripts / events 四张表 + dream_state 水位键值表
 //! （v3，M2-4 dream 离线固化用）+ mem_vec 向量缓存（v5，M3-3 起为
 //! sqlite-vec vec0 虚拟表，余弦 KNN 由扩展下推；v4 时代的 memory_vectors
-//! BLOB 表在 v5 迁移中无损搬入后删除）。
+//! BLOB 表在 v5 迁移中无损搬入后删除）+ scope_acl 权限表（v6，M9-T2
+//! 治理：`(scope, user)` 主键 + reader/writer/admin 角色）。
 //!
 //! 约定：`open` 即迁移（WAL + foreign_keys + `PRAGMA user_version` 逐版本
 //! 推进，当前 = [`SCHEMA_VERSION`]）；ID 为小写 ULID；时间戳为 RFC3339 UTC
@@ -20,7 +21,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::backend::{StatsCounts, StoreBackend, VersionRow};
+use crate::backend::{AclRow, Role, StatsCounts, StoreBackend, VersionRow, ensure_acl_input};
 use crate::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
     TranscriptRecord,
@@ -71,7 +72,7 @@ const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tag
                            created_at, modified_at, last_accessed_at";
 
 /// 当前 schema 版本（`PRAGMA user_version`）。
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// 缺省向量维度（R-M3-6：bge-m3 口径 1024）。sqlite-vec vec0 表按
 /// open 时的 dims 建（[`SqliteStore::open_with_dims`]）；既有表的维度
@@ -109,6 +110,18 @@ CREATE TABLE IF NOT EXISTS memory_vectors (
   memory_id TEXT PRIMARY KEY REFERENCES memories(id),
   dim INTEGER NOT NULL,
   vec  BLOB NOT NULL
+);
+";
+
+/// v6 迁移（M9-T2）：scope ACL 权限表——`(scope, user)` 主键 + 角色
+/// CHECK 约束（reader|writer|admin，库级兜住 DAO 之外的直写）。`user` 是
+/// PG 保留字，列名带引号书写（两后端 DDL 同形）。`IF NOT EXISTS` 幂等。
+const MIGRATE_V6: &str = "
+CREATE TABLE IF NOT EXISTS scope_acl (
+  scope TEXT NOT NULL,
+  \"user\" TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('reader','writer','admin')),
+  PRIMARY KEY (scope, \"user\")
 );
 ";
 
@@ -267,8 +280,8 @@ impl SqliteStore {
     /// 打开（或创建）底账库：启用 WAL 与外键，建表（IF NOT EXISTS）后按
     /// `user_version` 逐版本迁移（v2：transcripts 会话级去重 + 唯一索引；
     /// v3：dream_state 键值水位表；v4：memory_vectors 向量缓存表；v5：
-    /// 向量迁 sqlite-vec vec0 虚拟表），最后把版本推进到
-    /// [`SCHEMA_VERSION`]。dims 取 [`DEFAULT_DIMS`]（1024）。
+    /// 向量迁 sqlite-vec vec0 虚拟表；v6：scope_acl 权限表），最后把版本
+    /// 推进到 [`SCHEMA_VERSION`]。dims 取 [`DEFAULT_DIMS`]（1024）。
     pub fn open(path: &Path) -> anyhow::Result<SqliteStore> {
         Self::open_with_dims(path, DEFAULT_DIMS)
     }
@@ -330,6 +343,10 @@ impl SqliteStore {
                  lingtai embed 可全量回填（M4-A1）"
             );
             migrate_v5(&conn, dims).context("self-heal recreate mem_vec (vec0)")?;
+        }
+        if version < 6 {
+            conn.execute_batch(MIGRATE_V6)
+                .context("migrate to v6 (scope_acl)")?;
         }
         let dims = resolve_vec_dims(&conn, dims)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -779,6 +796,48 @@ impl SqliteStore {
             "INSERT INTO dream_state (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
+        )?;
+        Ok(())
+    }
+
+    // ---- M9-T2：scope_acl DAO（v6 表；与 PG 实现等价，双后端参数化测试） ----
+
+    /// 全部 ACL 行，按 `(scope, user)` 升序（确定性，与 PG 同形）。
+    pub(crate) fn list_acl(&self) -> anyhow::Result<Vec<AclRow>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT scope, \"user\", role FROM scope_acl ORDER BY scope ASC, \"user\" ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let role: String = r.get(2)?;
+            Ok(AclRow {
+                scope: r.get(0)?,
+                user: r.get(1)?,
+                role: Role::from_str(&role).map_err(|e| from_sql_conv(2, e))?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// ACL 行 UPSERT：同 `(scope, user)` 覆盖 role；入参校验
+    /// （空 scope/user、`Role::None` → Invalid）先行。
+    pub(crate) fn set_acl(&self, scope: &str, user: &str, role: Role) -> anyhow::Result<()> {
+        ensure_acl_input(scope, user, role).map_err(anyhow::Error::new)?;
+        let conn = self.inner.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO scope_acl (scope, \"user\", role) VALUES (?1, ?2, ?3)
+             ON CONFLICT(scope, \"user\") DO UPDATE SET role = excluded.role",
+            params![scope, user, role.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// 删 ACL 行；行不存在 → Ok 空转（幂等）。
+    pub(crate) fn delete_acl(&self, scope: &str, user: &str) -> anyhow::Result<()> {
+        let conn = self.inner.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM scope_acl WHERE scope = ?1 AND \"user\" = ?2",
+            params![scope, user],
         )?;
         Ok(())
     }
@@ -1251,6 +1310,25 @@ impl StoreBackend for SqliteStore {
         let key = key.to_string();
         let value = value.to_string();
         on_blocking_pool(move || store.set_dream_state(&key, &value)).await
+    }
+
+    async fn list_acl(&self) -> anyhow::Result<Vec<AclRow>> {
+        let store = self.clone();
+        on_blocking_pool(move || store.list_acl()).await
+    }
+
+    async fn set_acl(&self, scope: &str, user: &str, role: Role) -> anyhow::Result<()> {
+        let store = self.clone();
+        let scope = scope.to_string();
+        let user = user.to_string();
+        on_blocking_pool(move || store.set_acl(&scope, &user, role)).await
+    }
+
+    async fn delete_acl(&self, scope: &str, user: &str) -> anyhow::Result<()> {
+        let store = self.clone();
+        let scope = scope.to_string();
+        let user = user.to_string();
+        on_blocking_pool(move || store.delete_acl(&scope, &user)).await
     }
 
     async fn upsert_vector(&self, memory_id: &str, dim: usize, vec: &[f32]) -> anyhow::Result<()> {
@@ -1760,6 +1838,118 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(version, SCHEMA_VERSION, "v2 库重开应一路迁移到当前版本");
+    }
+
+    // ---- M9-T2：scope_acl（迁移 v6 + DAO + CHECK 约束） ----
+
+    /// v6 迁移 + DAO 全链：open 建 scope_acl；set UPSERT 覆盖；list 按
+    /// (scope, user) 升序确定性返回；delete 幂等（缺行 Ok 空转）；非法入参
+    /// （空 scope/user、不可存储 Role::None）明确报错；v5 库重开迁移补表。
+    #[test]
+    fn acl_roundtrip_and_migration_v6() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let s = SqliteStore::open(f.path()).unwrap();
+        // 迁移建表 + 版本记账
+        {
+            let c = s.inner.conn.lock().unwrap();
+            let n: i64 = c
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='scope_acl'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "open 应建 scope_acl 表（迁移 v6）");
+        }
+        assert!(s.list_acl().unwrap().is_empty());
+
+        s.set_acl("team:eng", "alice", crate::backend::Role::Reader)
+            .unwrap();
+        s.set_acl("team:eng", "bob", crate::backend::Role::Writer)
+            .unwrap();
+        s.set_acl("personal:hjx", "carol", crate::backend::Role::Admin)
+            .unwrap();
+        // UPSERT：同 (scope,user) 覆盖 role
+        s.set_acl("team:eng", "alice", crate::backend::Role::Admin)
+            .unwrap();
+        assert_eq!(
+            s.list_acl().unwrap(),
+            vec![
+                crate::backend::AclRow {
+                    scope: "personal:hjx".into(),
+                    user: "carol".into(),
+                    role: crate::backend::Role::Admin,
+                },
+                crate::backend::AclRow {
+                    scope: "team:eng".into(),
+                    user: "alice".into(),
+                    role: crate::backend::Role::Admin,
+                },
+                crate::backend::AclRow {
+                    scope: "team:eng".into(),
+                    user: "bob".into(),
+                    role: crate::backend::Role::Writer,
+                },
+            ],
+            "list 按 (scope, user) 升序，UPSERT 覆盖后 alice=Admin"
+        );
+
+        // delete 幂等：缺行 Ok 空转
+        s.delete_acl("team:eng", "alice").unwrap();
+        s.delete_acl("team:eng", "alice").unwrap();
+        let rest = s.list_acl().unwrap();
+        assert_eq!(rest.len(), 2);
+        assert!(!rest.iter().any(|r| r.user == "alice"));
+
+        // 非法入参：空 scope / 空 user / Role::None（不可存储）
+        for (scope, user, role) in [
+            ("", "alice", crate::backend::Role::Reader),
+            ("  ", "alice", crate::backend::Role::Reader),
+            ("team:eng", "", crate::backend::Role::Reader),
+            ("team:eng", "bob", crate::backend::Role::None),
+        ] {
+            let err = s.set_acl(scope, user, role).unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_ref::<crate::model::CoreError>(),
+                    Some(crate::model::CoreError::Invalid(_))
+                ),
+                "set_acl({scope:?},{user:?},{role:?}) 应 Invalid：{err:#}"
+            );
+        }
+
+        // CHECK 约束（库级兜底）：绕过 DAO 直插越权 role → 报错
+        {
+            let c = s.inner.conn.lock().unwrap();
+            let r = c.execute(
+                "INSERT INTO scope_acl (scope, \"user\", role) VALUES ('x','y','owner')",
+                [],
+            );
+            let err = r.expect_err("CHECK 约束应拒绝非法 role");
+            assert!(err.to_string().contains("CHECK"), "意外错误：{err}");
+        }
+
+        // v5 旧库迁移链：删表 + 版本回拨 → 重开补建空表并推进到当前版本
+        drop(s);
+        {
+            let c = Connection::open(f.path()).unwrap();
+            c.execute_batch("DROP TABLE scope_acl;").unwrap();
+            c.pragma_update(None, "user_version", 5).unwrap();
+        }
+        let s2 = SqliteStore::open(f.path()).unwrap();
+        assert!(
+            s2.list_acl().unwrap().is_empty(),
+            "补建为空表（v6 无数据搬运）"
+        );
+        s2.set_acl("team:ops", "dave", crate::backend::Role::Reader)
+            .unwrap();
+        assert_eq!(s2.list_acl().unwrap().len(), 1);
+        let version: i64 = {
+            let c = s2.inner.conn.lock().unwrap();
+            c.query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(version, SCHEMA_VERSION, "v5 库重开应迁移到 v6");
     }
 
     #[test]
@@ -2520,7 +2710,7 @@ mod tests {
             let version: i64 = c
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(version, 5, "v5 迁移后版本推进");
+            assert_eq!(version, SCHEMA_VERSION, "迁移链一路推进到当前版本");
             let ddl: String = c
                 .query_row(
                     "SELECT sql FROM sqlite_master WHERE name='mem_vec'",
@@ -2610,7 +2800,10 @@ mod tests {
             let v: i64 = c
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(v, 5, "前置：user_version 已记账 v5");
+            assert_eq!(
+                v, SCHEMA_VERSION,
+                "前置：user_version 已记账（v5+，自愈判定条件）"
+            );
         }
         // 换模型 = 换 dims 重开：自愈应按新 dims（3）补建空表，向量 DAO
         // 随即可用（旧代码在此之后的首次向量读写报 no such table）

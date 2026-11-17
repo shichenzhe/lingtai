@@ -15,6 +15,8 @@
 //! （缺省 "human:anonymous"）。
 //! M3-1 起 store 数据面经 async trait（阻塞池桥接在 SQLite 实现内部），
 //! 处理器直接 await。
+//! M9-T2 起：`/api/acl` 管理端点（GET 列表 / PUT 落行 / DELETE 删行，
+//! 仅超管——见 [`crate::auth::acl_management_denied`]；执行面矩阵在 T3）。
 //!
 //! 错误 → 状态码映射：`CoreError::Invalid`（调用方输入问题）与查询语法错误
 //! → 400，`CoreError::NotFound` → 404，状态机非法转换（archived→其他）
@@ -23,6 +25,7 @@
 
 use std::sync::Arc;
 
+use axum::Extension;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
@@ -30,12 +33,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use lingtai_core::Lingtai;
+use lingtai_core::backend::Role;
 use lingtai_core::index::MemFilter;
 use lingtai_core::model::{CoreError, Memory, MemoryStatus, MemoryType, NewMemory};
 use lingtai_mcp::{AddMemoryRequest, CaptureEvent, MemoryDto};
 use serde::Deserialize;
 
 use crate::AppState;
+use crate::auth::{AuthContext, acl_management_denied};
 
 /// `/api/*` 响应头名（M4-B3 / R-M4-2）：`x-lingtai-storage: sqlite|postgres`。
 pub(crate) const STORAGE_HEADER: &str = "x-lingtai-storage";
@@ -54,6 +59,12 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/admin/embed-backfill", post(embed_backfill))
         // M7-T2：只读统计端点（wire 唯一授权扩展，M1 契约不动）
         .route("/api/stats", get(stats))
+        // M9-T2：scope ACL 管理端点（仅超管，v1 简化裁定）
+        .route("/api/acl", get(acl_list))
+        .route(
+            "/api/acl/{scope}",
+            axum::routing::put(acl_put).delete(acl_delete),
+        )
 }
 
 /// M4-B3 中间件本体（挂在 [`crate::build_router`] 的 api 子路由上）：
@@ -720,6 +731,136 @@ async fn stats(State(st): State<Arc<AppState>>) -> Response {
             )
                 .into_response()
         }
+        Err(e) => error_response(e),
+    }
+}
+
+// ---- M9-T2：scope ACL 管理端点（仅超管，v1 简化裁定；T3 起矩阵执行） ----
+
+/// ACL 行 wire 形态（字段序 scope/user/role，与 UI 表格同源）。
+#[derive(serde::Serialize)]
+struct AclDto {
+    scope: String,
+    user: String,
+    role: &'static str,
+}
+
+/// GET /api/acl：全量 ACL 行（`(scope, user)` 升序）。
+async fn acl_list(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    if let Some(denied) = acl_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    match st.lt.store.list_acl().await {
+        Ok(rows) => {
+            let dtos: Vec<AclDto> = rows
+                .iter()
+                .map(|r| AclDto {
+                    scope: r.scope.clone(),
+                    user: r.user.clone(),
+                    role: r.role.as_str(),
+                })
+                .collect();
+            (StatusCode::OK, Json(dtos)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// ACL 写入入参归一校验（REST PUT 与 UI set 表单共用）：trim + 非空 +
+/// username 白名单 + role 解析；用户可读错误消息（REST 400 体 / UI 横幅
+/// 同源）。
+pub(crate) fn acl_set_validate(
+    scope: &str,
+    user: &str,
+    role: &str,
+) -> Result<(String, String, Role), String> {
+    let scope = scope.trim().to_string();
+    let user = user.trim().to_string();
+    if scope.is_empty() {
+        return Err("acl scope 不能为空".to_string());
+    }
+    if user.is_empty() {
+        return Err("acl user 不能为空".to_string());
+    }
+    if !crate::auth::valid_username(&user) {
+        return Err(format!(
+            "acl user {user:?} 非法：须匹配白名单 ^[a-z0-9][a-z0-9_-]{{0,31}}$\
+             （与 [auth] tokens 的 username 同口径）"
+        ));
+    }
+    let role = Role::from_str(role.trim()).map_err(|e| e.to_string())?;
+    Ok((scope, user, role))
+}
+
+/// PUT /api/acl/{scope}：body `{user, role}`——同 `(scope, user)` UPSERT
+/// 覆盖（校验见 [`acl_set_validate`]）。
+#[derive(Deserialize)]
+struct PutAclRequest {
+    user: String,
+    role: String,
+}
+
+async fn acl_put(
+    State(st): State<Arc<AppState>>,
+    Path(scope): Path<String>,
+    auth: Option<Extension<AuthContext>>,
+    Json(req): Json<PutAclRequest>,
+) -> Response {
+    if let Some(denied) = acl_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let (scope, user, role) = match acl_set_validate(&scope, &req.user, &req.role) {
+        Ok(v) => v,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
+    match st.lt.store.set_acl(&scope, &user, role).await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(AclDto {
+                scope,
+                user,
+                role: role.as_str(),
+            }),
+        )
+            .into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// DELETE /api/acl/{scope}?user=：删行；行不存在同 204（幂等）。
+#[derive(Deserialize)]
+struct AclDeleteQuery {
+    user: String,
+}
+
+async fn acl_delete(
+    State(st): State<Arc<AppState>>,
+    Path(scope): Path<String>,
+    auth: Option<Extension<AuthContext>>,
+    Query(q): Query<AclDeleteQuery>,
+) -> Response {
+    if let Some(denied) = acl_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let user = q.user.trim().to_string();
+    if user.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "acl user must not be empty" })),
+        )
+            .into_response();
+    }
+    match st.lt.store.delete_acl(&scope, &user).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => error_response(e),
     }
 }

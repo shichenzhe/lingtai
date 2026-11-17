@@ -16,6 +16,8 @@
 //!   [`AuthContext{user, is_super}`](AuthContext) 注入 request
 //!   extensions（T2/T3 消费——scope ACL 判定与 actor 审计的输入）；
 //!   单 token 模式同样注入（user "default"，恒超管——现状行为零漂移）。
+//!   M9-T2 起：username/admins 走白名单（[`valid_username`]），
+//!   [`role_for`] 按 R-M9-3 矩阵判 scope 角色（T3 执行面消费）。
 //! - **通道与协议面**（R-M8-3）：/mcp streamable-http 客户端走 header
 //!   （Bearer/X-Lingtai-Token，cookie 不适用）；cookie 是 UI 专属。
 //! - **UI login 流**：GET 无凭证 → 302 `/login`；任意页 GET 带有效
@@ -56,14 +58,50 @@ pub struct AuthContext {
 }
 
 /// token 身份表（中间件状态，M9-T1）：token → username 定序表 + 超管
-/// 用户名列表。构造即校验（token 沿 M8 字符集白名单且非空、username
-/// 非空——配置错误不得静默）；空表 = deny-all（空 token 兜底沿 M8）。
+/// 用户名列表。构造即校验（token 沿 M8 字符集白名单且非空、username 走
+/// [`valid_username`] 白名单——配置错误不得静默）；空表 = deny-all
+/// （空 token 兜底沿 M8）。
 #[derive(Debug, Clone)]
 pub struct AuthIdentities {
     /// (token, username)，按 token 字典序定型（比较序不随构造漂移）。
     entries: Vec<(String, String)>,
     /// 超管用户名列表（is_super 判定）。
     admins: Vec<String>,
+}
+
+/// username 白名单（M9-T2 carried MUST）：`^[a-z0-9][a-z0-9_-]{0,31}$`
+/// ——小写字母/数字开头，可含连字符与下划线，至多 32 字符。禁冒号
+/// （scope 定界符 `personal:<user>` 的注入面）、空格/控制字符、大写、
+/// 非 ASCII、点（token 白名单允许点，username 不允许——身份名与凭证
+/// 字符集刻意分离）。T3 的 `personal:<user>` scope 解析与 `human:<user>`
+/// 审计消费前在此收口。
+pub(crate) fn valid_username(u: &str) -> bool {
+    let mut chars = u.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit() => {}
+        _ => return false,
+    }
+    let mut len = 1usize;
+    for c in chars {
+        if !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_') {
+            return false;
+        }
+        len += 1;
+        if len > 32 {
+            return false;
+        }
+    }
+    true
+}
+
+/// username 白名单违反的错误文案（tokens 值与 admins 条目共用）。
+fn invalid_username_msg(what: &str, u: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "[auth] {what} 的 username {u:?} 非法：须匹配白名单 ^[a-z0-9][a-z0-9_-]{{0,31}}$\
+         （小写字母/数字开头，可含连字符与下划线，至多 32 字符；\
+         禁冒号/空格/大写/非 ASCII——冒号是 scope 定界符，混入会破坏\
+         personal:<user> 解析）。请改为合规用户名（如 first-last）"
+    )
 }
 
 impl AuthIdentities {
@@ -84,7 +122,8 @@ impl AuthIdentities {
     }
 
     /// 多用户形态（`[auth] tokens` + `admins`，R-M9-1/2）：逐枚校验
-    /// token（非空 + M8 白名单字符集）与 username（非空）。
+    /// token（非空 + M8 白名单字符集）、username（[`valid_username`]
+    /// 白名单）与 admins 条目（同 username 白名单）。
     pub fn multi(tokens: HashMap<String, String>, admins: Vec<String>) -> anyhow::Result<Self> {
         for (t, u) in &tokens {
             anyhow::ensure!(
@@ -97,10 +136,10 @@ impl AuthIdentities {
                  分号会截断 cookie 值致登录静默失败，空格/控制字符/非 ASCII\
                  无法构造 Set-Cookie 头。请改用 openssl rand -hex 32 生成的 token"
             );
-            anyhow::ensure!(
-                !u.is_empty(),
-                "[auth] tokens 存在空 username：每枚 token 须映射非空用户名"
-            );
+            anyhow::ensure!(valid_username(u), "{}", invalid_username_msg("tokens", u));
+        }
+        for a in &admins {
+            anyhow::ensure!(valid_username(a), "{}", invalid_username_msg("admins", a));
         }
         let mut entries: Vec<(String, String)> = tokens.into_iter().collect();
         entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -220,6 +259,55 @@ pub fn forbidden(scope: &str, role_needed: &str) -> Response {
         })),
     )
         .into_response()
+}
+
+/// scope 角色判定（M9-T2 核心件，R-M9-3 全矩阵；T3 执行面全 handler 消费）：
+///
+/// 1. **超管旁路**：`is_super` 恒 [`lingtai_core::backend::Role::Admin`]（任何 scope、任何 ACL
+///    数据——显式行也不降权）；
+/// 2. **显式行覆盖默认**：`(scope, auth.user)` 精确命中的 ACL 行直接生效
+///    （提权/降权/跨 personal 分享皆可）；
+/// 3. **无行默认**：`personal:<user>` → 仅本人 [`lingtai_core::backend::Role::Admin`]，其余用户
+///    [`lingtai_core::backend::Role::None`]（私有）；`team:*` 及其余非 personal 前缀的共享 scope →
+///    已认证 [`lingtai_core::backend::Role::Reader`]。
+///
+/// 纯函数（无 IO）：调用方先取 ACL 快照
+/// （[`lingtai_core::backend::StoreBackend::list_acl`]）再判定；
+/// 单 token 兼容态恒走 1（表空 + 超管全权 = 现状零漂移）。
+///
+/// 放置裁定：本 crate 而非 lingtai-core——判定输入 [`AuthContext`] 是
+/// serve 的身份层产物（core 无身份概念），消费方（T3 的 api.rs/ui.rs
+/// handler）全部在 serve；core 侧只持 [`lingtai_core::backend::Role`]/[`lingtai_core::backend::AclRow`] 数据形态。
+pub fn role_for(
+    auth: &AuthContext,
+    scope: &str,
+    acl: &[lingtai_core::backend::AclRow],
+) -> lingtai_core::backend::Role {
+    use lingtai_core::backend::Role;
+    if auth.is_super {
+        return Role::Admin;
+    }
+    if let Some(row) = acl.iter().find(|r| r.scope == scope && r.user == auth.user) {
+        return row.role;
+    }
+    match scope.strip_prefix("personal:") {
+        // personal scope 无行默认私有：仅本人 admin，其余无任何权限
+        Some(user) if user == auth.user => Role::Admin,
+        Some(_) => Role::None,
+        // team:* 及其余共享 scope：已认证 reader（显式行可提权/降权）
+        None => Role::Reader,
+    }
+}
+
+/// ACL 管理权限门（M9-T2 裁定：v1 简化——**仅超管**可管 ACL；scope-admin
+/// 管 ACL 留 L4 完整版，README 注明）。无鉴权模式（无身份注入）= 信任态
+/// 放行（与既有端点同口径）；鉴权模式非超管 → 403（[`forbidden`] 形状）。
+pub fn acl_management_denied(auth: Option<&AuthContext>) -> Option<Response> {
+    match auth {
+        None => None,
+        Some(ctx) if ctx.is_super => None,
+        Some(_) => Some(forbidden("acl", "admin")),
+    }
 }
 
 // ---- 恒时比较（R-M8-2：手写 XOR fold，不引 subtle 等依赖） ----
@@ -640,5 +728,174 @@ mod tests {
             v,
             serde_json::json!({"error": "forbidden for scope personal:bob as writer"})
         );
+    }
+
+    // ---- M9-T2：username 白名单 + role_for 全矩阵（R-M9-3） ----
+
+    use lingtai_core::backend::{AclRow, Role};
+
+    /// 白名单 ^[a-z0-9][a-z0-9_-]{0,31}$：小写字母数字开头，可含连字符/
+    /// 下划线，至多 32 字符——冒号/空格/大写/非 ASCII/前置连字符一律拒绝。
+    #[test]
+    fn valid_username_whitelist_matrix() {
+        for ok in [
+            "a",
+            "alice",
+            "0ops",
+            "ab-c",
+            "a_b",
+            "a0-_",
+            "user1",
+            "d",
+            &"x".repeat(32),
+        ] {
+            assert!(valid_username(ok), "{ok:?} 应通过白名单");
+        }
+        for bad in [
+            "",              // 空
+            "Alice",         // 大写
+            "A1",            // 大写开头
+            "-abc",          // 连字符开头
+            "_abc",          // 下划线开头
+            "a:b",           // 冒号（scope 定界符——注入面）
+            "a b",           // 空格
+            "a\tb",          // 控制字符
+            "a.b",           // 点（token 白名单允许，username 不允许）
+            "中文",          // 非 ASCII
+            "a-中",          // 混入非 ASCII
+            &"x".repeat(33), // 超长
+        ] {
+            assert!(!valid_username(bad), "{bad:?} 应被白名单拒绝");
+        }
+    }
+
+    fn ctx(user: &str, is_super: bool) -> AuthContext {
+        AuthContext {
+            user: user.into(),
+            is_super,
+        }
+    }
+
+    fn row(scope: &str, user: &str, role: Role) -> AclRow {
+        AclRow {
+            scope: scope.into(),
+            user: user.into(),
+            role,
+        }
+    }
+
+    /// role_for 全矩阵（R-M9-3）：超管恒 admin（显式行也不降权）；
+    /// 显式行覆盖默认；无行默认——personal:<user> 仅本人 admin 其余
+    /// None；team:*（及其余非 personal 前缀共享 scope）已认证 reader。
+    #[test]
+    fn role_for_full_matrix() {
+        let empty: Vec<AclRow> = vec![];
+
+        // 超管旁路：任何 scope、任何 ACL 数据恒 admin
+        for scope in ["personal:alice", "personal:bob", "team:eng", "global:x"] {
+            assert_eq!(
+                role_for(&ctx("root", true), scope, &empty),
+                Role::Admin,
+                "超管对 {scope} 恒 admin（无行）"
+            );
+        }
+        assert_eq!(
+            role_for(
+                &ctx("root", true),
+                "personal:root",
+                &[row("personal:root", "root", Role::Reader)]
+            ),
+            Role::Admin,
+            "超管旁路显式行（不被降权）"
+        );
+
+        // personal 无行：仅本人 admin，其余 None（私有）
+        assert_eq!(
+            role_for(&ctx("alice", false), "personal:alice", &empty),
+            Role::Admin
+        );
+        assert_eq!(
+            role_for(&ctx("bob", false), "personal:alice", &empty),
+            Role::None,
+            "他人 personal scope 无行 → 无任何权限"
+        );
+
+        // team 无行：已认证 reader
+        assert_eq!(
+            role_for(&ctx("bob", false), "team:eng", &empty),
+            Role::Reader
+        );
+        // 非 personal 前缀的其余共享 scope 同 team 口径（已认证 reader）
+        assert_eq!(
+            role_for(&ctx("bob", false), "global:x", &empty),
+            Role::Reader
+        );
+
+        // 显式行覆盖默认（三向）：提权 / 降权 / 跨 personal 授权
+        assert_eq!(
+            role_for(
+                &ctx("bob", false),
+                "team:eng",
+                &[row("team:eng", "bob", Role::Writer)]
+            ),
+            Role::Writer,
+            "team 提权 writer"
+        );
+        assert_eq!(
+            role_for(
+                &ctx("bob", false),
+                "team:eng",
+                &[row("team:eng", "bob", Role::Admin)]
+            ),
+            Role::Admin,
+            "team 提权 admin"
+        );
+        assert_eq!(
+            role_for(
+                &ctx("alice", false),
+                "personal:alice",
+                &[row("personal:alice", "alice", Role::Reader)]
+            ),
+            Role::Reader,
+            "显式行可降权本人（覆盖 personal 默认 admin）"
+        );
+        assert_eq!(
+            role_for(
+                &ctx("bob", false),
+                "personal:alice",
+                &[row("personal:alice", "bob", Role::Reader)]
+            ),
+            Role::Reader,
+            "personal scope 可显式分享（默认 None 被行覆盖）"
+        );
+
+        // 行只对 (scope, user) 精确命中生效：他人行/他 scope 行不影响
+        assert_eq!(
+            role_for(
+                &ctx("bob", false),
+                "team:eng",
+                &[
+                    row("team:ops", "bob", Role::Admin),
+                    row("team:eng", "alice", Role::Admin),
+                ]
+            ),
+            Role::Reader,
+            "非本 (scope,user) 的行不参与判定"
+        );
+
+        // 角色序（T3 执行面以 >= 判定）：None < Reader < Writer < Admin
+        assert!(Role::None < Role::Reader);
+        assert!(Role::Reader < Role::Writer);
+        assert!(Role::Writer < Role::Admin);
+    }
+
+    /// 单 token 快捷方式的 "default" 用户（R-M9-2）：personal:default 本人
+    /// admin、其余 personal 无权——但该模式恒超管，实际走旁路。
+    #[test]
+    fn role_for_single_token_default_user() {
+        let ids = AuthIdentities::single_super(TOKEN.into());
+        let ctx = ids.resolve(TOKEN).unwrap();
+        assert!(ctx.is_super);
+        assert_eq!(role_for(&ctx, "personal:default", &[]), Role::Admin);
     }
 }

@@ -3,7 +3,9 @@
 //! POST 成功后 303 回详情（PRG 模式）；写路径一律走 `Lingtai` 门面，
 //! Ruling R-M2-5：索引同步与 archived 守卫不旁路）；
 //! M7 起统计页 `/stats`（只读：计数分布 + dream 五级最新报告 + 最近
-//! 事件尾部；数据组装复用 [`crate::api::stats_view`]）。
+//! 事件尾部；数据组装复用 [`crate::api::stats_view`]）；
+//! M9-T2 起治理页 `/acl`（超管可视：scope ACL 列表 + 增删改表单，
+//! 303 PRG、零 JS；顶部导航对超管附 `/acl` 链接，见 [`nav_acl_link`]）。
 //!
 //! 零外部 JS/CDN，样式内嵌 `<style>`。XSS 规则（控制器补充）：
 //! 所有动态文本先经 [`html_escape`]；snippet（tantivy `to_html()` 产物，
@@ -13,7 +15,7 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Form, Path, Query, State};
+use axum::extract::{Extension, Form, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -23,6 +25,7 @@ use lingtai_core::model::{Memory, MemoryStatus, NewMemory};
 use serde::Deserialize;
 
 use crate::AppState;
+use crate::auth::AuthContext;
 
 /// UI 表单缺省 actor（hidden `actor` 字段缺省值，与 REST 的
 /// `x-lingtai-actor` 缺省 "human:anonymous" 区分场景）。
@@ -38,10 +41,20 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/", get(home))
         .route("/review", get(review))
         .route("/stats", get(stats))
+        .route("/acl", get(acl_page))
         .route("/memories/{id}", get(detail))
         .route("/ui/memories/{id}/edit", post(ui_edit))
         .route("/ui/memories/{id}/status", post(ui_set_status))
         .route("/ui/memories/{id}/rollback", post(ui_rollback))
+        .route("/ui/acl/set", post(ui_acl_set))
+        .route("/ui/acl/delete", post(ui_acl_delete))
+}
+
+/// 顶部导航是否附 `/acl` 治理链接（M9-T2）：无鉴权模式（无身份注入）
+/// 恒显示——内网信任态，与 ACL 管理端点同口径开放；鉴权模式仅超管
+/// （非超管不见入口，直达 `/acl` 由页内权限门 403）。
+pub(crate) fn nav_acl_link(auth: Option<&AuthContext>) -> bool {
+    auth.map(|c| c.is_super).unwrap_or(true)
 }
 
 /// HTML 转义：`& < > " '` 五个字符，其余原样。
@@ -91,13 +104,24 @@ table.fields th { width: 8rem; }
 pre.body { white-space: pre-wrap; background: color-mix(in srgb, currentColor 6%, transparent); padding: .8rem; }
 </style>"#;
 
-/// 页面骨架（UI 各页与 auth 的 `/login` 提示页共用：统一 `<style>` 与导航）。
+/// 页面骨架（无 `/acl` 导航链接的形态：`/login` 等无身份页使用）。
 pub(crate) fn page(title: &str, body: &str) -> String {
+    page_with_acl(title, body, false)
+}
+
+/// 页面骨架（完整形态）：`acl_link` 时顶部导航附 `/acl` 治理链接
+/// （取值见 [`nav_acl_link`]——超管或无鉴权信任态）。
+pub(crate) fn page_with_acl(title: &str, body: &str, acl_link: bool) -> String {
+    let acl_nav = if acl_link {
+        "<a href=\"/acl\">ACL</a>"
+    } else {
+        ""
+    };
     format!(
         "<!doctype html>\n<html lang=\"zh\">\n<head>\n<meta charset=\"utf-8\">\n\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
 <title>{}</title>{STYLE}\n</head>\n<body>\n\
-<nav class=\"top\"><a href=\"/\">搜索</a><a href=\"/review\">审核队列</a><a href=\"/stats\">统计</a></nav>\n{}\n</body>\n</html>\n",
+<nav class=\"top\"><a href=\"/\">搜索</a><a href=\"/review\">审核队列</a><a href=\"/stats\">统计</a>{acl_nav}</nav>\n{}\n</body>\n</html>\n",
         html_escape(title),
         body
     )
@@ -108,7 +132,11 @@ struct HomeQuery {
     q: Option<String>,
 }
 
-async fn home(State(st): State<Arc<AppState>>, Query(p): Query<HomeQuery>) -> Response {
+async fn home(
+    State(st): State<Arc<AppState>>,
+    Query(p): Query<HomeQuery>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
     let q = p.q.unwrap_or_default();
     let results = if q.trim().is_empty() {
         String::new()
@@ -127,7 +155,12 @@ async fn home(State(st): State<Arc<AppState>>, Query(p): Query<HomeQuery>) -> Re
         html_escape(&q),
         results
     );
-    Html(page("灵台 · 记忆", &body)).into_response()
+    Html(page_with_acl(
+        "灵台 · 记忆",
+        &body,
+        nav_acl_link(auth.as_deref()),
+    ))
+    .into_response()
 }
 
 /// 检索 + 逐 id 回填完整记忆（同 DirectBackend 回填模式），返回 (记忆, snippet)。
@@ -197,7 +230,7 @@ fn latest_non_edit_reason(versions: &[(i64, String, Option<String>, String)]) ->
 /// `GET /review`：pending 与 conflict 两段列表（conflict 行附矛盾 reason，
 /// 取版本链最近一条非编辑 reason——翻转 reason 会被 conflict 期间的编辑
 /// 快照盖到链尾，T7-M1）。
-async fn review(State(st): State<Arc<AppState>>) -> Response {
+async fn review(State(st): State<Arc<AppState>>, auth: Option<Extension<AuthContext>>) -> Response {
     let lt = Arc::clone(&st.lt);
     let res: anyhow::Result<ReviewLists> = async {
         // 读路径走 store 列表（同 REST /api/memories 既有路径，不涉索引同步）
@@ -230,7 +263,12 @@ async fn review(State(st): State<Arc<AppState>>) -> Response {
         render_queue(&pending_rows, "暂无待审核记忆。", false),
         render_queue(&conflicts, "暂无矛盾记忆。", true),
     );
-    Html(page("审核队列 · 灵台", &body)).into_response()
+    Html(page_with_acl(
+        "审核队列 · 灵台",
+        &body,
+        nav_acl_link(auth.as_deref()),
+    ))
+    .into_response()
 }
 
 /// 审核队列一段：每行标题链接、type、时间、来源数；`with_reason` 时附矛盾 reason。
@@ -268,12 +306,17 @@ fn render_queue(rows: &[(Memory, Option<String>)], empty_msg: &str, with_reason:
 /// `GET /stats`：计数分布 + dream 五级最新报告（events 回放）+ 最近事件
 /// 尾部。所有动态文本（分布键、报告 JSON、kind/actor/at）经
 /// [`html_escape`]。
-async fn stats(State(st): State<Arc<AppState>>) -> Response {
+async fn stats(State(st): State<Arc<AppState>>, auth: Option<Extension<AuthContext>>) -> Response {
     let view = match crate::api::stats_view(&st.lt).await {
         Ok(v) => v,
         Err(e) => return crate::api::error_response(e),
     };
-    Html(page("统计 · 灵台", &render_stats(&view))).into_response()
+    Html(page_with_acl(
+        "统计 · 灵台",
+        &render_stats(&view),
+        nav_acl_link(auth.as_deref()),
+    ))
+    .into_response()
 }
 
 /// 计数分布一段：`(k, n)` 行表（k 作 th、n 作 td）。
@@ -341,13 +384,23 @@ fn render_stats(v: &crate::api::StatsView) -> String {
 
 // ---- 详情页（M1 只读字段 + M2 编辑 / 状态操作 / 版本历史） ----
 
-async fn detail(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    detail_response(&st, &id, None).await
+async fn detail(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    detail_response(&st, &id, None, nav_acl_link(auth.as_deref())).await
 }
 
 /// 详情页渲染（GET 与 POST 错误路径共用）。`error` 非空时页首给错误横幅、
-/// 状态码 400；记忆不存在 → 既有 404 页。
-async fn detail_response(st: &Arc<AppState>, id: &str, error: Option<&str>) -> Response {
+/// 状态码 400；记忆不存在 → 既有 404 页。`acl_link` 为顶部导航标志
+/// （[`nav_acl_link`]）。
+async fn detail_response(
+    st: &Arc<AppState>,
+    id: &str,
+    error: Option<&str>,
+    acl_link: bool,
+) -> Response {
     let lt = Arc::clone(&st.lt);
     let id = id.to_string();
     let res: anyhow::Result<Option<(Memory, Vec<VersionRow>)>> = async {
@@ -359,7 +412,7 @@ async fn detail_response(st: &Arc<AppState>, id: &str, error: Option<&str>) -> R
     .await;
     let (m, versions) = match res {
         Ok(Some(x)) => x,
-        Ok(None) => return not_found_response(),
+        Ok(None) => return not_found_response(acl_link),
         Err(e) => return crate::api::error_response(e),
     };
 
@@ -397,16 +450,21 @@ async fn detail_response(st: &Arc<AppState>, id: &str, error: Option<&str>) -> R
     } else {
         StatusCode::OK
     };
-    (code, Html(page(&format!("{title} · 灵台"), &body))).into_response()
+    (
+        code,
+        Html(page_with_acl(&format!("{title} · 灵台"), &body, acl_link)),
+    )
+        .into_response()
 }
 
 /// 既有 404 详情页（M1 行为，POST 不存在 id 同样落到这里）。
-fn not_found_response() -> Response {
+fn not_found_response(acl_link: bool) -> Response {
     (
         StatusCode::NOT_FOUND,
-        Html(page(
+        Html(page_with_acl(
             "未找到 · 灵台",
             "<h1>未找到该记忆</h1>\n<p><a href=\"/\">← 返回搜索</a></p>",
+            acl_link,
         )),
     )
         .into_response()
@@ -534,11 +592,16 @@ fn ui_actor(raw: &str) -> String {
     }
 }
 
-async fn post_response(st: &Arc<AppState>, id: &str, res: anyhow::Result<PostOutcome>) -> Response {
+async fn post_response(
+    st: &Arc<AppState>,
+    id: &str,
+    res: anyhow::Result<PostOutcome>,
+    acl_link: bool,
+) -> Response {
     match res {
         Ok(PostOutcome::Done) => Redirect::to(&format!("/memories/{id}")).into_response(),
-        Ok(PostOutcome::Missing) => not_found_response(),
-        Ok(PostOutcome::Bad(msg)) => detail_response(st, id, Some(&msg)).await,
+        Ok(PostOutcome::Missing) => not_found_response(acl_link),
+        Ok(PostOutcome::Bad(msg)) => detail_response(st, id, Some(&msg), acl_link).await,
         Err(e) => crate::api::error_response(e),
     }
 }
@@ -562,6 +625,7 @@ struct EditForm {
 async fn ui_edit(
     State(st): State<Arc<AppState>>,
     Path(id): Path<String>,
+    auth: Option<Extension<AuthContext>>,
     Form(f): Form<EditForm>,
 ) -> Response {
     let actor = ui_actor(&f.actor);
@@ -624,7 +688,7 @@ async fn ui_edit(
                 "re-embed after UI edit failed; vector stale until next backfill");
         }
     }
-    post_response(&st, &id, res).await
+    post_response(&st, &id, res, nav_acl_link(auth.as_deref())).await
 }
 
 #[derive(Deserialize)]
@@ -642,6 +706,7 @@ struct StatusForm {
 async fn ui_set_status(
     State(st): State<Arc<AppState>>,
     Path(id): Path<String>,
+    auth: Option<Extension<AuthContext>>,
     Form(f): Form<StatusForm>,
 ) -> Response {
     let actor = ui_actor(&f.actor);
@@ -669,7 +734,7 @@ async fn ui_set_status(
         }
     }
     .await;
-    post_response(&st, &id, res).await
+    post_response(&st, &id, res, nav_acl_link(auth.as_deref())).await
 }
 
 #[derive(Deserialize)]
@@ -685,6 +750,7 @@ struct RollbackForm {
 async fn ui_rollback(
     State(st): State<Arc<AppState>>,
     Path(id): Path<String>,
+    auth: Option<Extension<AuthContext>>,
     Form(f): Form<RollbackForm>,
 ) -> Response {
     let actor = ui_actor(&f.actor);
@@ -714,7 +780,155 @@ async fn ui_rollback(
                 "re-embed after UI rollback failed; vector stale until next backfill");
         }
     }
-    post_response(&st, &id, res).await
+    post_response(&st, &id, res, nav_acl_link(auth.as_deref())).await
+}
+
+// ---- M9-T2：/acl 治理页（超管可视；列表 + 增删改表单；零 JS；303 PRG） ----
+
+/// GET /acl：ACL 列表 + 增改/删除表单。权限门同 REST（仅超管；无鉴权
+/// 信任态放行），非超管 403 页（导航不给出入口，直达者同样拦下）。
+async fn acl_page(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    if crate::auth::acl_management_denied(auth.as_deref()).is_some() {
+        return acl_forbidden_response();
+    }
+    acl_page_response(&st, auth.as_deref(), None).await
+}
+
+/// 403 页（UI 面的 ACL 管理拒绝；与 REST 的 JSON 403 同判不同皮）。
+fn acl_forbidden_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Html(page(
+            "无权限 · 灵台",
+            "<h1>403 · 需要 ACL 管理权限</h1>\n             <p>scope ACL 管理仅限超管（<code>[auth] admins</code> 列表用户，\n             或单 token 模式持 token 者）。</p>\n             <p><a href=\"/\">← 返回搜索</a></p>",
+        )),
+    )
+        .into_response()
+}
+
+/// /acl 页渲染（GET 与 POST 校验失败横幅共用）：现有授权表（逐行删除
+/// 表单）+ 新增/更新表单（scope/user/role）。所有动态文本经
+/// [`html_escape`]（负向断言见 tests/acl.rs）。
+async fn acl_page_response(
+    st: &Arc<AppState>,
+    auth: Option<&AuthContext>,
+    error: Option<&str>,
+) -> Response {
+    let rows = match st.lt.store.list_acl().await {
+        Ok(r) => r,
+        Err(e) => return crate::api::error_response(e),
+    };
+    let banner = match error {
+        Some(msg) => format!("<p class=\"error\">操作失败：{}</p>\n", html_escape(msg)),
+        None => String::new(),
+    };
+    let mut table = String::from(
+        "<h2>现有授权</h2>\n<table class=\"fields\">\n\
+         <tr><th>scope</th><th>user</th><th>role</th><th>操作</th></tr>\n",
+    );
+    if rows.is_empty() {
+        table = String::from(
+            "<h2>现有授权</h2>\n<p class=\"meta\">暂无 ACL 行——全部 scope 走默认策略。</p>\n",
+        );
+    }
+    for r in &rows {
+        table.push_str(&format!(
+            "<tr><td>{scope}</td><td>{user}</td><td>{role}</td>\n\
+             <td><form class=\"inline\" method=\"post\" action=\"/ui/acl/delete\">\n\
+             <input type=\"hidden\" name=\"scope\" value=\"{scope}\">\n\
+             <input type=\"hidden\" name=\"user\" value=\"{user}\">\n\
+             <button type=\"submit\">删除</button>\n</form></td></tr>\n",
+            scope = html_escape(&r.scope),
+            user = html_escape(&r.user),
+            role = html_escape(r.role.as_str()),
+        ));
+    }
+    if !rows.is_empty() {
+        table.push_str("</table>\n");
+    }
+    let form = "<h2>新增 / 更新授权</h2>\n\
+<form class=\"edit\" method=\"post\" action=\"/ui/acl/set\">\n\
+<label>scope（如 team:eng / personal:alice）<input type=\"text\" name=\"scope\" required></label>\n\
+<label>user（白名单 [a-z0-9][a-z0-9_-]{0,31}）<input type=\"text\" name=\"user\" required></label>\n\
+<label>role<select name=\"role\">\n\
+<option value=\"reader\">reader（读 / 检索 / gen / index）</option>\n\
+<option value=\"writer\">writer（reader + 写入 / 编辑 / embed）</option>\n\
+<option value=\"admin\">admin（writer + 裁决 / 回滚）</option>\n\
+</select></label>\n\
+<button type=\"submit\">保存</button>\n</form>\n\
+<p class=\"meta\">同 (scope, user) 再次保存即覆盖角色。默认策略（无行时）：\n\
+personal:&lt;user&gt; 仅本人 admin，其余用户无权限；team:* 及其余共享 scope\n\
+已认证 reader；超管恒 admin。显式行覆盖默认。</p>\n";
+    let body = format!("{banner}<h1>scope ACL</h1>\n{table}{form}");
+    let code = if error.is_some() {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::OK
+    };
+    (
+        code,
+        Html(page_with_acl("scope ACL · 灵台", &body, nav_acl_link(auth))),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct AclSetForm {
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    role: String,
+}
+
+/// POST /ui/acl/set：新增/更新一行（PRG——成功 303 回 /acl，校验失败
+/// 400 + 横幅重渲染）。校验与 REST PUT 同口径（[`crate::api::acl_set_validate`]）。
+async fn ui_acl_set(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Form(f): Form<AclSetForm>,
+) -> Response {
+    if crate::auth::acl_management_denied(auth.as_deref()).is_some() {
+        return acl_forbidden_response();
+    }
+    match crate::api::acl_set_validate(&f.scope, &f.user, &f.role) {
+        Ok((scope, user, role)) => match st.lt.store.set_acl(&scope, &user, role).await {
+            Ok(()) => Redirect::to("/acl").into_response(),
+            Err(e) => crate::api::error_response(e),
+        },
+        Err(msg) => acl_page_response(&st, auth.as_deref(), Some(&msg)).await,
+    }
+}
+
+#[derive(Deserialize)]
+struct AclDeleteForm {
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    user: String,
+}
+
+/// POST /ui/acl/delete：删一行（幂等——缺行同 303）；PRG 回 /acl。
+async fn ui_acl_delete(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Form(f): Form<AclDeleteForm>,
+) -> Response {
+    if crate::auth::acl_management_denied(auth.as_deref()).is_some() {
+        return acl_forbidden_response();
+    }
+    let (scope, user) = (f.scope.trim().to_string(), f.user.trim().to_string());
+    if scope.is_empty() || user.is_empty() {
+        return acl_page_response(&st, auth.as_deref(), Some("scope 与 user 均不能为空")).await;
+    }
+    match st.lt.store.delete_acl(&scope, &user).await {
+        Ok(()) => Redirect::to("/acl").into_response(),
+        Err(e) => crate::api::error_response(e),
+    }
 }
 
 #[cfg(test)]
