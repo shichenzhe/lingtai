@@ -1068,3 +1068,234 @@ async fn mcp_direct_mount_single_token_mode_unchanged() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK, "单 token 恒超管，直挂照旧通");
 }
+
+// ---- M10-TA1/TA2：跨库行级过滤（列表 SQL 谓词 / 检索融合后内存谓词） ----
+
+/// 跨库可见性语料：alice 私有×2（其一显式分享 bob reader）、bob 本人×1、
+/// carol 私有×1、team:x×1、team:ops×1——全部含检索锚点「甲锚」。
+async fn seed_visibility(state: &AppState) -> Vec<(String, String)> {
+    let mut seeded = Vec::new();
+    for (i, scope) in [
+        "personal:alice",
+        "personal:alice",
+        "personal:bob",
+        "personal:carol",
+        "team:x",
+        "team:ops",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let m = state
+            .lt
+            .add(NewMemory {
+                type_: MemoryType::Semantic,
+                scope: scope.into(),
+                title: Some(format!("甲锚跨库过滤条目{i:02}")),
+                body: format!("甲锚跨库过滤正文编号{i:02}，内容互异"),
+                confidence: 0.8,
+                status: MemoryStatus::Active,
+                tags: vec![],
+                sources: vec![],
+            })
+            .await
+            .unwrap();
+        seeded.push((m.id, scope.to_string()));
+    }
+    state
+        .lt
+        .store
+        .set_acl("personal:alice", "bob", Role::Reader)
+        .await
+        .unwrap();
+    seeded
+}
+
+/// 列表端点：无 scope 跨库列表按行级可见谓词过滤（R-M10-1：SQL 下推、
+/// 分页窗口在过滤后行集上取）；显式 ACL 行覆盖 personal 默认（alice 分享
+/// bob 的行可见、carol 私有不可见）；超管与无鉴权全可见（零漂移）。
+#[tokio::test]
+async fn m10_cross_library_list_row_filtered() {
+    let dir = DataDir::new();
+    let state = seeded_state(dir.path()).await;
+    let seeded = seed_visibility(&state).await;
+    let id_of = |scope: &str| -> Vec<String> {
+        seeded
+            .iter()
+            .filter(|(_, s)| s == scope)
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    let app = build_router_with_identities(state.clone(), Some(multi_ids()));
+
+    // bob：可见 = alice×2（显式行）+ 本人 + team×2 = 5；carol 不可见
+    let resp = req(&app, "GET", "/api/memories?limit=100", &auth(TOK_BOB), "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let got: Vec<String> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(got.len(), 5, "bob 可见行数（carol 过滤）：{got:?}");
+    for scope in ["personal:alice", "personal:bob", "team:x", "team:ops"] {
+        for id in id_of(scope) {
+            assert!(got.contains(&id), "bob 应见 {scope} 的 {id}");
+        }
+    }
+    for id in id_of("personal:carol") {
+        assert!(!got.contains(&id), "carol 私有对 bob 不可见");
+        // 全文不外泄（body 不在响应里出现）
+        assert!(!body.contains(&id));
+    }
+
+    // 分页精确：limit=2 的连续窗口拼回全量（窗口在过滤后行集上取）
+    let mut paged: Vec<String> = Vec::new();
+    for off in [0, 2, 4, 6] {
+        let resp = req(
+            &app,
+            "GET",
+            &format!("/api/memories?limit=2&offset={off}"),
+            &auth(TOK_BOB),
+            "",
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        paged.extend(
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().to_string()),
+        );
+    }
+    assert_eq!(paged.len(), 5);
+    let mut got_sorted = got.clone();
+    let mut paged_sorted = paged.clone();
+    got_sorted.sort();
+    paged_sorted.sort();
+    assert_eq!(got_sorted, paged_sorted, "分页 = 过滤后行集的连续切片");
+
+    // alice 视角：bob 的 personal 不可见（可见 = 本人×2 + team×2 = 4）
+    let resp = req(&app, "GET", "/api/memories?limit=100", &auth(TOK_ALICE), "").await;
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let got: Vec<String> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(got.len(), 4, "alice 可见行数");
+    for id in id_of("personal:bob") {
+        assert!(!got.contains(&id), "bob 的 personal 对 alice 不可见");
+    }
+
+    // 超管 root：全量 6 行（谓词=全可见）
+    let resp = req(&app, "GET", "/api/memories?limit=100", &auth(TOK_ROOT), "").await;
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 6, "超管全可见");
+
+    // 无鉴权（关态）：全量 6 行（现状零漂移）
+    let dir2 = DataDir::new();
+    let state2 = seeded_state(dir2.path()).await;
+    let seeded2 = seed_visibility(&state2).await;
+    let app2 = build_router(state2);
+    let resp = req(&app2, "GET", "/api/memories?limit=100", &[], "").await;
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(
+        v.as_array().unwrap().len(),
+        seeded2.len(),
+        "无鉴权全可见（现状零漂移）"
+    );
+
+    // UI 审核队列同口径（M10-TA1）：造 pending 后 bob 只见自己可见的
+    //（复用同一 state——把 carol 的一条置 pending）
+    let carol_id = id_of("personal:carol")[0].clone();
+    state
+        .lt
+        .set_status(&carol_id, MemoryStatus::Pending, "test", "m10")
+        .await
+        .unwrap();
+    let bob_own = state
+        .lt
+        .add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:bob".into(),
+            title: Some("甲锚 bob 待审".into()),
+            body: "甲锚 bob 待审正文".into(),
+            confidence: 0.8,
+            status: MemoryStatus::Pending,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap()
+        .id;
+    let resp = req(&app, "GET", "/review", &cookie_form(TOK_BOB), "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_string(resp).await;
+    assert!(page.contains(&bob_own), "/review 应含 bob 本人 pending");
+    assert!(
+        !page.contains(&carol_id),
+        "/review 不得泄露 carol 的 pending 条目"
+    );
+}
+
+/// 检索端点：无 scope 跨库检索按同一可见谓词过滤（R-M10-1：融合后内存
+/// 版，与列表 SQL 版语义一致）；带 scope= 的 403 面照旧；超管/无鉴权
+/// 零漂移；UI `/` 搜索同口径。
+#[tokio::test]
+async fn m10_cross_library_search_row_filtered() {
+    let dir = DataDir::new();
+    let state = seeded_state(dir.path()).await;
+    let seeded = seed_visibility(&state).await;
+    let id_of = |scope: &str| -> Vec<String> {
+        seeded
+            .iter()
+            .filter(|(_, s)| s == scope)
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    let app = build_router_with_identities(state, Some(multi_ids()));
+
+    // bob：命中 = 可见行集（carol 不可见，alice 的两条经显式行可见）
+    let resp = req(&app, "GET", "/api/search?q=甲锚", &auth(TOK_BOB), "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let got: Vec<String> = v["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(got.len(), 5, "bob 检索命中 = 可见行集：{got:?}");
+    for id in id_of("personal:carol") {
+        assert!(!got.contains(&id), "carol 私有不得经检索浮现");
+    }
+
+    // 带 scope= 的精确 403 面照旧（M9 矩阵不动）
+    let resp = req(
+        &app,
+        "GET",
+        "/api/search?q=甲锚&scope=personal:carol",
+        &auth(TOK_BOB),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 超管：全量命中
+    let resp = req(&app, "GET", "/api/search?q=甲锚", &auth(TOK_ROOT), "").await;
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(v["hits"].as_array().unwrap().len(), 6, "超管全可见");
+
+    // UI `/` 搜索（cookie 通道）同口径：页面回显可见标题，不泄露 carol
+    let resp = req(&app, "GET", "/?q=甲锚", &cookie_form(TOK_BOB), "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_string(resp).await;
+    assert!(page.contains("甲锚跨库过滤条目"), "UI 搜索应回显可见命中");
+    for id in id_of("personal:carol") {
+        assert!(!page.contains(&id), "UI 搜索不得泄露 carol 条目链接");
+    }
+}

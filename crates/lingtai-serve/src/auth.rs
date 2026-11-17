@@ -418,6 +418,23 @@ impl ScopeGuard {
     pub fn personal_default(&self) -> Option<String> {
         self.auth.as_ref().map(|c| format!("personal:{}", c.user))
     }
+
+    /// 行级可见性视图（M10-TA，R-M10-1）：**普通用户** → 其 user + 本请求
+    /// 已取的 ACL 快照（复用同一份——不重复拉表）；**超管 → None**
+    /// （谓词=全可见，与 [`role_for`] 的超管旁路同口径）；**无鉴权态 →
+    /// None**（现状零漂移）。消费方：跨库列表的 SQL 谓词版
+    /// （`list_memories_visible`）与跨库检索的融合后内存谓词版
+    /// （`hybrid_search_visible`）——两版语义一致（core 双后端参数化测试）。
+    pub fn scope_view(&self) -> Option<lingtai_core::backend::ScopeView> {
+        let ctx = self.auth.as_ref()?;
+        if ctx.is_super {
+            return None;
+        }
+        Some(lingtai_core::backend::ScopeView::new(
+            ctx.user.clone(),
+            self.acl.clone(),
+        ))
+    }
 }
 
 // ---- 恒时比较（R-M8-2：手写 XOR fold，不引 subtle 等依赖） ----

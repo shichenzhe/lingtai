@@ -31,7 +31,7 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Row};
 
 use crate::backend::{
-    AclRow, KnnFilter, Role, StatsCounts, StoreBackend, VersionRow, ensure_acl_input,
+    AclRow, KnnFilter, Role, ScopeView, StatsCounts, StoreBackend, VersionRow, ensure_acl_input,
 };
 use crate::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
@@ -220,6 +220,61 @@ impl PgStore {
         .context("truncate PG test tables")?;
         Ok(())
     }
+
+    /// 列表实现（trait 两入口共用）：可见性谓词（Some 时）拼进 WHERE——
+    /// `$6` = username（ACL 子查询）、`$7` = `personal:<username>`（本人库
+    /// 判主）；`personal:%` 为固定字面量（无通配符注入面，preflight A1），
+    /// 全程参数化；分页窗口在过滤后的行集上取（分页精确，R-M10-1）。
+    async fn list_memories_inner(
+        &self,
+        type_: Option<&MemoryType>,
+        status: Option<&MemoryStatus>,
+        scope: Option<&str>,
+        view: Option<&ScopeView>,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        let vis = view.is_some().then_some(
+            " AND (scope NOT LIKE 'personal:%' OR scope = $7::text \
+               OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = $6::text))",
+        );
+        let rows = match view {
+            Some(v) => sqlx::query(&format!(
+                "SELECT {MEMORY_COLS} FROM memories
+                     WHERE ($1::text IS NULL OR type = $1::text)
+                       AND ($2::text IS NULL OR status = $2::text)
+                       AND ($3::text IS NULL OR scope = $3::text){}
+                     ORDER BY modified_at DESC, id ASC LIMIT $4 OFFSET $5",
+                vis.unwrap_or("")
+            ))
+            .bind(type_.map(|t| t.as_str().to_string()))
+            .bind(status.map(|s| s.as_str().to_string()))
+            .bind(scope.map(str::to_string))
+            .bind(limit as i64)
+            .bind(offset as i64)
+            .bind(v.user.clone())
+            .bind(format!("personal:{}", v.user))
+            .fetch_all(&self.pool)
+            .await
+            .context("list memories (visible)")?,
+            None => sqlx::query(&format!(
+                "SELECT {MEMORY_COLS} FROM memories
+                     WHERE ($1::text IS NULL OR type = $1::text)
+                       AND ($2::text IS NULL OR status = $2::text)
+                       AND ($3::text IS NULL OR scope = $3::text)
+                     ORDER BY modified_at DESC, id ASC LIMIT $4 OFFSET $5"
+            ))
+            .bind(type_.map(|t| t.as_str().to_string()))
+            .bind(status.map(|s| s.as_str().to_string()))
+            .bind(scope.map(str::to_string))
+            .bind(limit as i64)
+            .bind(offset as i64)
+            .fetch_all(&self.pool)
+            .await
+            .context("list memories")?,
+        };
+        rows.iter().map(row_to_memory).collect()
+    }
 }
 
 /// 逐版推进 schema_migrations：每版单事务（DDL + 版本记账），已应用跳过。
@@ -311,6 +366,29 @@ async fn migrate(pool: &PgPool, dims: usize) -> anyhow::Result<()> {
             tx.commit()
                 .await
                 .context("commit self-heal recreate memory_vectors")?;
+        }
+    }
+    // M10-TA4：scope_acl 自愈（照抄 M4-A1 向量表自愈先例）：
+    // `schema_migrations` 已记 v6 但 `scope_acl` 缺失（DROP 后重启）→
+    // info 日志 + 补建**空表**（MIGRATE_V6 幂等 DDL——单语句原子，无须
+    // 事务包裹）。数据丢失不恢复（空表重建——教义同向量表），ACL DAO
+    // 随即可用，行按需重配。
+    if current >= 6 {
+        let present: Option<String> = sqlx::query("SELECT to_regclass('scope_acl')::text")
+            .fetch_one(pool)
+            .await
+            .context("check scope_acl presence")?
+            .try_get(0)
+            .context("check scope_acl presence")?;
+        if present.is_none() {
+            tracing::info!(
+                "scope_acl 表缺失（schema_migrations 已记 v6）：自愈补建空 ACL 表，\
+                 既有授权行不恢复、按需重配（M10-TA4）"
+            );
+            sqlx::query(MIGRATE_V6)
+                .execute(pool)
+                .await
+                .context("self-heal recreate scope_acl")?;
         }
     }
     Ok(())
@@ -485,22 +563,24 @@ impl StoreBackend for PgStore {
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
-        let rows = sqlx::query(&format!(
-            "SELECT {MEMORY_COLS} FROM memories
-             WHERE ($1::text IS NULL OR type = $1::text)
-               AND ($2::text IS NULL OR status = $2::text)
-               AND ($3::text IS NULL OR scope = $3::text)
-             ORDER BY modified_at DESC, id ASC LIMIT $4 OFFSET $5"
-        ))
-        .bind(type_.map(|t| t.as_str().to_string()))
-        .bind(status.map(|s| s.as_str().to_string()))
-        .bind(scope.map(str::to_string))
-        .bind(limit as i64)
-        .bind(offset as i64)
-        .fetch_all(&self.pool)
-        .await
-        .context("list memories")?;
-        rows.iter().map(row_to_memory).collect()
+        self.list_memories_inner(type_, status, scope, None, limit, offset)
+            .await
+    }
+
+    /// 行级可见列表（M10-TA1，与 SQLite 侧同谓词同语义）：可见性谓词
+    /// 下推进 WHERE（`$6` 参数化；`personal:%` 固定字面量——无注入面），
+    /// 分页窗口在过滤后行集上取（分页精确，R-M10-1）。
+    async fn list_memories_visible(
+        &self,
+        type_: Option<&MemoryType>,
+        status: Option<&MemoryStatus>,
+        scope: Option<&str>,
+        view: &ScopeView,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        self.list_memories_inner(type_, status, scope, Some(view), limit, offset)
+            .await
     }
 
     /// 版本链（version_no, actor, reason, at），按 version_no 升序。
@@ -2506,6 +2586,107 @@ mod dual_tests {
         }
     }
 
+    // ---- M10-TA1：行级可见列表（SQL 谓词，双后端等价） ----
+
+    /// 行级可见列表双后端等价（R-M10-1）：谓词 `(非 personal) ∪
+    /// (personal:<me>) ∪ (显式 ACL 行)`；LIMIT/OFFSET 分页窗口在**过滤后**
+    /// 的行集上取（分页精确）；SQL 谓词与 [`crate::backend::ScopeView`]
+    /// 的内存版逐行一致；scope 参数与谓词正交组合。
+    #[tokio::test]
+    async fn list_memories_visible_equivalent_across_backends() {
+        let h = harness().await;
+        use crate::backend::ScopeView;
+        for (name, b) in &h.cases {
+            // alice 把自己的库显式分享给 bob（行覆盖 personal 默认私有）
+            b.set_acl("personal:alice", "bob", Role::Reader)
+                .await
+                .unwrap();
+            let scopes = [
+                "personal:alice",
+                "personal:alice",
+                "personal:bob",
+                "personal:carol",
+                "team:x",
+                "team:ops",
+            ];
+            for (i, sc) in scopes.iter().enumerate() {
+                let mut m = nm(&format!("可见谓词正文编号{i:02}：跨库过滤锚点"));
+                m.scope = (*sc).to_string();
+                b.add_memory(&m).await.unwrap();
+            }
+
+            // bob 视角：可见 = alice×2（显式行）+ 本人 + team + global = 5 行；
+            // carol 的 personal 无行 → 不可见
+            let view = ScopeView::new("bob", b.list_acl().await.unwrap());
+            let all = b
+                .list_memories_visible(None, None, None, &view, 100, 0)
+                .await
+                .unwrap();
+            let got: Vec<&str> = all.iter().map(|m| m.scope.as_str()).collect();
+            assert_eq!(got.len(), 5, "[{name}] 可见行数（carol 过滤）");
+            for s in ["personal:alice", "personal:bob", "team:x", "team:ops"] {
+                assert!(got.contains(&s), "[{name}] 应含 {s}");
+            }
+            assert!(
+                !got.contains(&"personal:carol"),
+                "[{name}] 无行他人 personal 不可见"
+            );
+
+            // 分页精确：limit/offset 窗口在过滤后的行集上取（三页拼回全量）
+            let mut paged: Vec<String> = Vec::new();
+            for off in [0u32, 2, 4, 6] {
+                let page = b
+                    .list_memories_visible(None, None, None, &view, 2, off)
+                    .await
+                    .unwrap();
+                assert!(page.len() <= 2, "[{name}] 页宽不超 limit");
+                paged.extend(page.into_iter().map(|m| m.id));
+            }
+            let full: Vec<String> = all.iter().map(|m| m.id.clone()).collect();
+            assert_eq!(paged, full, "[{name}] 分页窗口 = 过滤后行集的连续切片");
+
+            // SQL 谓词 vs 内存版逐行一致（R-M10-1 语义统一）
+            let everything = b.list_memories(None, None, None, 100, 0).await.unwrap();
+            assert_eq!(everything.len(), 6, "[{name}] 全量（无过滤）");
+            for m in &everything {
+                assert_eq!(
+                    all.iter().any(|v| v.id == m.id),
+                    view.is_visible(&m.scope),
+                    "[{name}] SQL 谓词与内存版对 scope {} 应一致",
+                    m.scope
+                );
+            }
+
+            // scope 参数与谓词正交组合（team 精确 + bob 可见）
+            let team = b
+                .list_memories_visible(None, None, Some("team:x"), &view, 10, 0)
+                .await
+                .unwrap();
+            assert_eq!(team.len(), 1, "[{name}] scope+谓词组合");
+
+            // alice 视角（无 bob 行）：bob 的 personal 不可见，可见 = 本人×2
+            // + team + global = 4 行
+            let alice_view = ScopeView::new("alice", b.list_acl().await.unwrap());
+            let a_all = b
+                .list_memories_visible(None, None, None, &alice_view, 100, 0)
+                .await
+                .unwrap();
+            assert_eq!(a_all.len(), 4, "[{name}] alice 视角可见行数");
+            assert!(
+                !a_all.iter().any(|m| m.scope == "personal:bob"),
+                "[{name}] bob 的 personal 对 alice 不可见"
+            );
+
+            // 状态过滤与谓词组合（nm 缺省 Pending；Active 集合下仅 team/global
+            // 的 Active 播种……此处用 Pending 全量核对：6 行全 Pending）
+            let pending = b
+                .list_memories_visible(None, Some(&MemoryStatus::Pending), None, &view, 100, 0)
+                .await
+                .unwrap();
+            assert_eq!(pending.len(), 5, "[{name}] 状态+可见谓词组合");
+        }
+    }
+
     #[tokio::test]
     async fn vectors_roundtrip_upsert_and_missing_scan() {
         let h = harness().await;
@@ -3012,6 +3193,66 @@ mod dual_tests {
         .unwrap();
         assert!(n >= 1, "自愈应连带补建 HNSW 索引");
         // 自愈不动版本账（schema_migrations 保持已记状态，无新增行）
+        let versions: Vec<i64> =
+            sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
+                .fetch_all(&s2.pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.try_get::<i64, _>(0).unwrap())
+                .collect();
+        assert_eq!(
+            versions,
+            (1..=SCHEMA_VERSION).collect::<Vec<_>>(),
+            "自愈不得改写版本账"
+        );
+    }
+
+    /// M10-TA4：scope_acl 自愈——`schema_migrations` 已记 v6 但表被 DROP
+    /// → 重连须 info 日志 + 补建**空表**（数据丢失不恢复——同向量表教义，
+    /// R-M10-4）；ACL DAO 随即可用；自愈不动版本账。
+    #[tokio::test]
+    async fn pg_self_heals_dropped_scope_acl() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，scope_acl 自愈用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let s = PgStore::connect(&dsn, 2).await.unwrap();
+        s.truncate_for_test().await.expect("truncate PG 测试表");
+        s.set_acl("team:eng", "alice", crate::backend::Role::Reader)
+            .await
+            .unwrap();
+        assert_eq!(s.list_acl().await.unwrap().len(), 1, "前置：行已落");
+        let recorded: i64 = sqlx::query("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
+            .fetch_one(&s.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert_eq!(
+            recorded, SCHEMA_VERSION,
+            "前置：版本账已记 v{SCHEMA_VERSION}"
+        );
+        // DROP 表（版本账不动——「表缺失但版本已记账」即自愈判定条件）
+        sqlx::query("DROP TABLE scope_acl")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        drop(s);
+
+        // 重连：表缺失但已记账 → 自愈补建空表（而非把 relation does not
+        // exist 留给首次 ACL 读写）
+        let s2 = PgStore::connect(&dsn, 2).await.unwrap();
+        assert!(
+            s2.list_acl().await.unwrap().is_empty(),
+            "自愈补建的是空表（行不恢复——教义同向量表）"
+        );
+        s2.set_acl("team:eng", "bob", crate::backend::Role::Writer)
+            .await
+            .unwrap();
+        assert_eq!(s2.list_acl().await.unwrap().len(), 1, "ACL DAO 随即可用");
+        // 自愈不动版本账
         let versions: Vec<i64> =
             sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&s2.pool)

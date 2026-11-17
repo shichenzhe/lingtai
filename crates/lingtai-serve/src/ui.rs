@@ -24,6 +24,7 @@ use axum::extract::{Extension, Form, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
+use lingtai_core::Lingtai;
 use lingtai_core::backend::{Role, VersionRow};
 use lingtai_core::index::{MemFilter, SearchHit};
 use lingtai_core::model::{Memory, MemoryStatus, NewMemory};
@@ -176,7 +177,13 @@ async fn home(
     let results = if q.trim().is_empty() {
         String::new()
     } else {
-        match search_rows(&st, &q).await {
+        // M10-TA2：UI 跨库检索与 REST /api/search 同口径——普通用户走
+        // 行级可见版（融合后内存谓词）；超管/无鉴权走原路径（零漂移）
+        let guard = match guard_of(&st, auth.clone()).await {
+            Ok(g) => g,
+            Err(resp) => return resp,
+        };
+        match search_rows(&st, &q, guard.scope_view().as_ref()).await {
             Ok(rows) if rows.is_empty() => "<p class=\"meta\">无命中。</p>".to_string(),
             Ok(rows) => render_hits(&rows),
             Err(e) => return crate::api::error_response(e),
@@ -201,9 +208,21 @@ async fn home(
 /// 检索 + 逐 id 回填完整记忆（同 DirectBackend 回填模式），返回 (记忆, snippet)。
 /// M4-B1 起走 `hybrid_search`（与 REST /api/search、MCP mem_search 同一
 /// 检索面）：向量召回 + RRF 融合 + 条件 rerank；未配置 embedder 时门面
-/// 内部等价纯 BM25（M1 行为），零 JS 与页面形态不变。
-async fn search_rows(st: &AppState, q: &str) -> anyhow::Result<Vec<(Memory, SearchHit)>> {
-    let hits = st.lt.hybrid_search(q, &MemFilter::default(), 20).await?;
+/// 内部等价纯 BM25（M1 行为），零 JS 与页面形态不变。M10-TA2 起 `view`
+/// 在场时走 `hybrid_search_visible`（跨库行级可见谓词，与 REST 同口径）。
+async fn search_rows(
+    st: &AppState,
+    q: &str,
+    view: Option<&lingtai_core::backend::ScopeView>,
+) -> anyhow::Result<Vec<(Memory, SearchHit)>> {
+    let hits = match view {
+        Some(v) => {
+            st.lt
+                .hybrid_search_visible(q, &MemFilter::default(), v, 20)
+                .await?
+        }
+        None => st.lt.hybrid_search(q, &MemFilter::default(), 20).await?,
+    };
     let mut rows = Vec::with_capacity(hits.len());
     for h in &hits {
         if let Some(m) = st.lt.get(&h.id).await? {
@@ -266,17 +285,19 @@ fn latest_non_edit_reason(versions: &[(i64, String, Option<String>, String)]) ->
 /// 取版本链最近一条非编辑 reason——翻转 reason 会被 conflict 期间的编辑
 /// 快照盖到链尾，T7-M1）。
 async fn review(State(st): State<Arc<AppState>>, auth: Option<Extension<AuthContext>>) -> Response {
+    let guard = match guard_of(&st, auth.clone()).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    // M10-TA1：审核队列同为跨库列表——普通用户叠加行级可见谓词（SQL 下推，
+    // 与 GET /api/memories 同口径；超管/无鉴权照旧全量）
+    let scope_view = guard.scope_view();
+    let view = scope_view.as_ref();
     let lt = Arc::clone(&st.lt);
     let res: anyhow::Result<ReviewLists> = async {
         // 读路径走 store 列表（同 REST /api/memories 既有路径，不涉索引同步）
-        let pending = lt
-            .store
-            .list_memories(None, Some(&MemoryStatus::Pending), None, REVIEW_LIMIT, 0)
-            .await?;
-        let conflicts_raw = lt
-            .store
-            .list_memories(None, Some(&MemoryStatus::Conflict), None, REVIEW_LIMIT, 0)
-            .await?;
+        let pending = review_slice(&lt, MemoryStatus::Pending, view).await?;
+        let conflicts_raw = review_slice(&lt, MemoryStatus::Conflict, view).await?;
         let mut conflicts = Vec::with_capacity(conflicts_raw.len());
         for m in conflicts_raw {
             let reason = latest_non_edit_reason(&lt.versions_of(&m.id).await?);
@@ -304,6 +325,27 @@ async fn review(State(st): State<Arc<AppState>>, auth: Option<Extension<AuthCont
         nav_acl_link(auth.as_deref()),
     ))
     .into_response()
+}
+
+/// 审核队列一段的取数（M10-TA1）：可见视图在场走行级可见列表，否则
+/// 原全量路径（超管/无鉴权零漂移）。
+async fn review_slice(
+    lt: &Arc<Lingtai>,
+    status: MemoryStatus,
+    view: Option<&lingtai_core::backend::ScopeView>,
+) -> anyhow::Result<Vec<Memory>> {
+    match view {
+        Some(v) => {
+            lt.store
+                .list_memories_visible(None, Some(&status), None, v, REVIEW_LIMIT, 0)
+                .await
+        }
+        None => {
+            lt.store
+                .list_memories(None, Some(&status), None, REVIEW_LIMIT, 0)
+                .await
+        }
+    }
 }
 
 /// 审核队列一段：每行标题链接、type、时间、来源数；`with_reason` 时附矛盾 reason。

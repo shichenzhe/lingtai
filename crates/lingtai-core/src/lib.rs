@@ -30,7 +30,7 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, anyhow};
 
-use crate::backend::{StoreBackend, VersionRow};
+use crate::backend::{ScopeView, StoreBackend, VersionRow};
 use crate::index::{Indexer, MemFilter, SearchHit};
 use crate::model::{Memory, MemoryStatus, NewMemory};
 use crate::sqlite::SqliteStore;
@@ -312,12 +312,47 @@ impl Lingtai {
         f: &MemFilter,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
+        self.hybrid_search_inner(q, f, None, limit).await
+    }
+
+    /// 行级可见混合检索（M10-TA2，R-M10-1）：跨库检索的行过滤面——语义同
+    /// [`Self::hybrid_search`]，外加融合后的内存可见谓词（[`ScopeView`]
+    /// ——与列表端点的 SQL 谓词同语义）。管线：两路 over-fetch
+    /// `max(HYBRID_RECALL, 3×limit)`（BM25 与 knn 同倍率）→ RRF 融合 →
+    /// M5-T1 加权 → **行过滤** → rerank → 截断 `limit`（过滤后不足即真
+    /// 不足——与 KNN 扩窗同教义）。候选元数据加载失败 → `Err`（fail-closed：
+    /// 无法判定可见性时不得放行未过滤结果）。超管/无鉴权调用方走
+    /// [`Self::hybrid_search`]（不构造视图，行为零漂移）。
+    pub async fn hybrid_search_visible(
+        &self,
+        q: &str,
+        f: &MemFilter,
+        view: &ScopeView,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        self.hybrid_search_inner(q, f, Some(view), limit).await
+    }
+
+    async fn hybrid_search_inner(
+        &self,
+        q: &str,
+        f: &MemFilter,
+        view: Option<&ScopeView>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
         let limit = limit.max(1);
+        // 两路召回条数（M10-TA2 over-fetch）：行过滤在场时取
+        // `max(HYBRID_RECALL, 3×limit)`——为融合后的过滤预留候选（倍率
+        // 与纯 BM25 降级路的候选窗对称）；无过滤维持 HYBRID_RECALL 原值。
+        let recall = match view {
+            Some(_) => HYBRID_RECALL.max(limit.saturating_mul(3)),
+            None => HYBRID_RECALL,
+        };
         let reranker = self.reranker.read().unwrap().clone();
         let Some(embedder) = self.embedder.read().unwrap().clone() else {
             // 向量召回关闭：等价纯 BM25 + 同样加权（M5-T1 一致性；候选窗
             // 对称 + 钳制 M6-B1，两降级态共用同一实现）
-            return self.pure_bm25_weighted(q, f, limit).await;
+            return self.pure_bm25_weighted(q, f, view, limit).await;
         };
         // conflict/archived 显式过滤 → 同步语义即空结果，无需嵌入查询
         if matches!(
@@ -328,7 +363,7 @@ impl Lingtai {
         }
 
         // BM25 路（查询语法错误原样上抛 → API 层 400 语义不变）
-        let bm25 = self.index.search(q, f, HYBRID_RECALL)?;
+        let bm25 = self.index.search(q, f, recall)?;
         // 查询嵌入：失败 warn 降级为纯 BM25——两降级态共用同一加权实现
         // （T9-M2：embedder-None 与嵌入失败行为一致；全量 limit 由候选窗
         // 钳 BM25_WEIGHT_WINDOW_CAP 承载，M6-B1）
@@ -336,7 +371,7 @@ impl Lingtai {
             Ok(v) => v.into_iter().next().unwrap_or_default(),
             Err(e) => {
                 tracing::warn!(error = %e, "query embedding failed; hybrid search degrades to BM25");
-                return self.pure_bm25_weighted(q, f, limit).await;
+                return self.pure_bm25_weighted(q, f, view, limit).await;
             }
         };
 
@@ -344,7 +379,7 @@ impl Lingtai {
         // KnnFilter（type/scope + active|pending 可见集）随 knn 下推到后端
         // 引擎——PG 侧 SQL JOIN memories 过滤（pgvector 0.8 迭代扫描），
         // sqlite-vec 侧 over-fetch 扩窗后窗内过滤；knn 返回的已是**过滤后**
-        // 的 top-30，被过滤项不再占用槽位（修复"过滤项占满 top-30 窗口时
+        // 的 top-k，被过滤项不再占用槽位（修复"过滤项占满 top-30 窗口时
         // 窗口外合格项丢失"）。by_id 交集保留作防御网（向量行悬空/索引与
         // 底账瞬时不一致时不浮现）；查询向量维度与库内不符 → 明确报错
         // （R-M3-6，不静默降级）
@@ -352,7 +387,7 @@ impl Lingtai {
         let by_id: HashMap<&str, &Memory> = candidates.iter().map(|m| (m.id.as_str(), m)).collect();
         let mut scored: Vec<(f32, String)> = self
             .store
-            .knn(&qvec, HYBRID_RECALL, &f.knn_filter())
+            .knn(&qvec, recall, &f.knn_filter())
             .await?
             .into_iter()
             .filter_map(|(id, score)| by_id.get(id.as_str()).map(|_| (score, id)))
@@ -363,7 +398,7 @@ impl Lingtai {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.1.cmp(&b.1))
         });
-        scored.truncate(HYBRID_RECALL);
+        scored.truncate(recall);
 
         // RRF 融合 → M5-T1 recency/confidence 加权重排（rerank 之前——
         // 精排窗取**加权后**的前 RERANK_TOP 条）。乘性因子
@@ -384,6 +419,18 @@ impl Lingtai {
         let score_by_id: HashMap<String, f32> =
             entries.iter().map(|(id, s)| (id.clone(), *s)).collect();
         let mut order: Vec<String> = entries.into_iter().map(|(id, _)| id).collect();
+
+        // 行过滤（M10-TA2，R-M10-1：融合 → 行过滤 → 截断）：内存可见谓词
+        // （与列表端点 SQL 版同语义）在 rerank 窗口之前生效——精排与截断
+        // 都只作用于可见条目。候选缺项（索引与底账瞬时漂移的防御路径）
+        // 按不可见处理（fail-closed——scope 无法判定的行不得外泄）。
+        if let Some(view) = view {
+            order.retain(|id| {
+                by_id
+                    .get(id.as_str())
+                    .is_some_and(|m| view.is_visible(&m.scope))
+            });
+        }
 
         // 条件精排：仅注入 reranker 时对前 RERANK_TOP 条改写顺序
         if let Some(rr) = reranker {
@@ -454,7 +501,10 @@ impl Lingtai {
 
     /// 纯 BM25 加权路径（M6-B1 候选窗对称）：embedder 缺失与查询嵌入
     /// 失败两态共用（T9-M2 两态行为一致）——拉足候选窗
-    /// `min(max(limit, HYBRID_RECALL), BM25_WEIGHT_WINDOW_CAP)` 再
+    /// `min(BM25_WEIGHT_WINDOW_CAP, max(limit, HYBRID_RECALL) × mult)`
+    /// （mult：行过滤在场时 3×——M10-TA2 over-fetch 与融合路同倍率；
+    /// CAP 钳制防全表）→ **行过滤**（可见谓词的内存版；scope 判定需
+    /// 候选元数据，加载失败 → `Err` fail-closed）→
     /// [`Self::reweight_hits`] 加权、截断回 `limit`。此前直接对"已按
     /// limit 截断的页"加权：加权后本应上位的窗外候选永不可见（页内自嗨
     /// 重排）；窗不窄于融合路两路召回（[`HYBRID_RECALL`]）即与 hybrid
@@ -464,10 +514,28 @@ impl Lingtai {
         &self,
         q: &str,
         f: &MemFilter,
+        view: Option<&ScopeView>,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
-        let window = BM25_WEIGHT_WINDOW_CAP.min(limit.max(HYBRID_RECALL));
-        let mut hits = self.reweight_hits(self.search(q, f, window)?, f).await;
+        let mult = if view.is_some() { 3 } else { 1 };
+        let window = BM25_WEIGHT_WINDOW_CAP.min(limit.max(HYBRID_RECALL).saturating_mul(mult));
+        let mut hits = self.search(q, f, window)?;
+        // 行过滤先于加权与截断（M10-TA2）：scope 判定需候选元数据——
+        // 加载失败即检索失败（fail-closed，不得放行未过滤结果）
+        if let Some(view) = view {
+            let candidates = self.load_candidates(f).await?;
+            let scope_of: HashMap<&str, &str> = candidates
+                .iter()
+                .map(|m| (m.id.as_str(), m.scope.as_str()))
+                .collect();
+            hits.retain(|h| {
+                scope_of
+                    .get(h.id.as_str())
+                    .copied()
+                    .is_some_and(|s| view.is_visible(s))
+            });
+        }
+        let mut hits = self.reweight_hits(hits, f).await;
         hits.truncate(limit);
         self.touch_hits_async(&hits);
         Ok(hits)
@@ -2202,6 +2270,192 @@ mod hybrid_tests {
         assert_eq!(hits2.len(), 1);
     }
 
+    // ---- M10-TA2：行级可见检索（融合后内存谓词，R-M10-1 与 SQL 版同语义） ----
+
+    use crate::backend::{AclRow as ViewAclRow, Role as ViewRole, ScopeView};
+
+    /// 播种跨库可见性语料：alice 私有×2（其一显式分享给 bob）、bob 本人×1、
+    /// carol 私有×1、team×1、global×1——全部含查询锚点「甲锚」。
+    async fn seed_visibility_corpus(lt: &Lingtai) {
+        for (i, scope) in [
+            "personal:alice",
+            "personal:alice",
+            "personal:bob",
+            "personal:carol",
+            "team:eng",
+            "team:ops",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            lt.add(sem(
+                None,
+                &format!("甲锚跨库过滤正文编号{i:02}，内容互异"),
+                scope,
+            ))
+            .await
+            .unwrap();
+        }
+        lt.store
+            .set_acl("personal:alice", "bob", ViewRole::Reader)
+            .await
+            .unwrap();
+    }
+
+    fn bob_view(acl: Vec<ViewAclRow>) -> ScopeView {
+        ScopeView::new("bob", acl)
+    }
+
+    /// 纯 BM25 路（embedder None）：bob 视角检索只见 (非 personal) ∪
+    /// (personal:bob) ∪ (显式行)——alice 分享的两条可见、carol 不可见；
+    /// 截断 limit 在过滤后的行集上取（limit=2 恰 2 条且全可见）。
+    #[tokio::test]
+    async fn hybrid_visible_pure_bm25_filters_by_scope_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        seed_visibility_corpus(&lt).await;
+        let view = bob_view(lt.store.list_acl().await.unwrap());
+
+        let hits = lt
+            .hybrid_search_visible("甲锚", &MemFilter::default(), &view, 20)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 5, "可见 = alice×2(行) + bob + team + global");
+        let mut scopes: Vec<String> = Vec::new();
+        for h in &hits {
+            let m = lt.get(&h.id).await.unwrap().unwrap();
+            assert!(view.is_visible(&m.scope), "不得外泄不可见行");
+            scopes.push(m.scope);
+        }
+        assert!(
+            !scopes.iter().any(|s| s == "personal:carol"),
+            "carol 私有不可见"
+        );
+
+        // 截断在过滤后生效
+        let hits2 = lt
+            .hybrid_search_visible("甲锚", &MemFilter::default(), &view, 2)
+            .await
+            .unwrap();
+        assert_eq!(hits2.len(), 2, "limit 在过滤后的行集上截断");
+
+        // 对照：无视图原路径（超管/无鉴权面）不过滤
+        let raw = lt
+            .hybrid_search("甲锚", &MemFilter::default(), 20)
+            .await
+            .unwrap();
+        assert_eq!(raw.len(), 6, "hybrid_search 原路径行为零漂移");
+    }
+
+    /// over-fetch（M10-TA2）：25 条不可见（carol）+ 5 条可见（bob）全命中
+    /// ——limit=10 时候选窗 = min(200, max(30, 3×10)) = 30 ≥ 30 条全部入窗
+    /// → 过滤后 5 条全数返回（若窗口只按 limit 截断再过滤，可见条目会被
+    /// 不可见条目挤出窗口）。
+    #[tokio::test]
+    async fn hybrid_visible_overfetches_then_filters_before_truncate() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        for i in 0..25 {
+            lt.add(sem(
+                None,
+                &format!("乙锚不可见填充编号{i:02}，内容互异"),
+                "personal:carol",
+            ))
+            .await
+            .unwrap();
+        }
+        let mut visible_ids = Vec::new();
+        for i in 0..5 {
+            let m = lt
+                .add(sem(
+                    None,
+                    &format!("乙锚可见正文编号{i:02}，内容互异"),
+                    "personal:bob",
+                ))
+                .await
+                .unwrap();
+            visible_ids.push(m.id);
+        }
+        let view = ScopeView::new("bob", Vec::new());
+
+        let hits = lt
+            .hybrid_search_visible("乙锚", &MemFilter::default(), &view, 10)
+            .await
+            .unwrap();
+        let got: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(hits.len(), 5, "过滤后 5 条可见全数返回（over-fetch 承载）");
+        for id in &visible_ids {
+            assert!(got.contains(&id.as_str()), "可见条目 {id} 不得被挤出窗口");
+        }
+    }
+
+    /// 融合路（embedder 在场）：行过滤在融合/加权之后、rerank 与截断之前
+    /// 生效——向量路与 BM25 路的贡献都按可见谓词收口（alice 条目经向量路
+    /// 召回亦不得对 bob 浮现）。
+    #[tokio::test]
+    async fn hybrid_visible_fused_path_filters_vector_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        // alice 条目：零 BM25 词重叠 + 向量近查询（只能经向量路浮现）
+        let alice_only = lt.add(sem(None, A_BODY, "personal:alice")).await.unwrap();
+        lt.store
+            .upsert_vector(&alice_only.id, 2, &[0.99, 0.1])
+            .await
+            .unwrap();
+        // bob 条目：BM25 命中（无向量行）
+        let bob_bm25 = lt
+            .add(sem(
+                None,
+                "连接经常耗尽的排查记录（bob 本人）",
+                "personal:bob",
+            ))
+            .await
+            .unwrap();
+        let server = query_embedding_server().await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        // 前置：无视图时 alice 条目经向量路进入结果（融合路工作正常）
+        let raw = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert!(
+            raw.iter().any(|h| h.id == alice_only.id),
+            "前置失败：向量路未把 alice 条目带入（语料需复查）"
+        );
+
+        // bob 视角：向量路召回的 alice 条目被行过滤收口；bob 的 BM25 命中保留
+        let view = ScopeView::new("bob", Vec::new());
+        let hits = lt
+            .hybrid_search_visible(QUERY, &MemFilter::default(), &view, 10)
+            .await
+            .unwrap();
+        assert!(
+            !hits.iter().any(|h| h.id == alice_only.id),
+            "向量路召回的他人 personal 条目不得浮现"
+        );
+        assert!(
+            hits.iter().any(|h| h.id == bob_bm25.id),
+            "本人的 BM25 命中不受过滤影响"
+        );
+
+        // 显式行授权后：同一 alice 条目对 bob 可见（行覆盖默认——内存版
+        // 与 SQL 版同语义的检索面镜像）
+        lt.store
+            .set_acl("personal:alice", "bob", ViewRole::Reader)
+            .await
+            .unwrap();
+        let view = ScopeView::new("bob", lt.store.list_acl().await.unwrap());
+        let hits = lt
+            .hybrid_search_visible(QUERY, &MemFilter::default(), &view, 10)
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.id == alice_only.id),
+            "显式 ACL 行授权的条目应可见"
+        );
+    }
+
     /// 委托包装（失败注入专用）：touch_accessed 恒 Err（M5-T1 回写降级
     /// 铁则测试）；list_memories 受 `fail_list` 开关控制（M6-B1 reweight
     /// 元数据降级测试——开关闭合后恒 Err，闭合前正常以供 open 装配与
@@ -2258,6 +2512,29 @@ mod hybrid_tests {
                 type_,
                 status,
                 scope,
+                limit,
+                offset,
+            )
+            .await
+        }
+        async fn list_memories_visible(
+            &self,
+            type_: Option<&MemoryType>,
+            status: Option<&MemoryStatus>,
+            scope: Option<&str>,
+            view: &crate::backend::ScopeView,
+            limit: u32,
+            offset: u32,
+        ) -> anyhow::Result<Vec<Memory>> {
+            if self.fail_list.load(std::sync::atomic::Ordering::Relaxed) {
+                anyhow::bail!("list_memories injected failure (reweight metadata path)");
+            }
+            crate::backend::StoreBackend::list_memories_visible(
+                self.inner.as_ref(),
+                type_,
+                status,
+                scope,
+                view,
                 limit,
                 offset,
             )

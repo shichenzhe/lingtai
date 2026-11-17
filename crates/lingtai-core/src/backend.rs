@@ -69,6 +69,56 @@ pub struct AclRow {
     pub role: Role,
 }
 
+/// 行级可见性视图（M10-TA，R-M10-1）：某用户对记忆行的可见性上下文。
+///
+/// 可见谓词统一为 **(非 personal scope) ∪ (personal:\<me\>) ∪ (显式 ACL 行)**
+/// （显式行覆盖 personal 默认私有——R-M9-6 行>默认；行角色必 ≥ reader，
+/// 故行存在即可见）。两个消费面同一语义：
+/// - **SQL 版**（[`StoreBackend::list_memories_visible`]，列表端点）：
+///   谓词下推进 WHERE（`scope NOT LIKE 'personal:%' OR scope = :me OR
+///   scope IN (SELECT scope FROM scope_acl WHERE "user" = :me)`），
+///   分页窗口在过滤后的行集上取（分页精确）；ACL 判定走库内子查询。
+/// - **内存版**（检索融合后的行过滤，[`crate::Lingtai::hybrid_search_visible`]）：
+///   以构造时携带的 ACL 快照逐条判定（与 SQL 子查询同语义——双后端
+///   参数化等价测试锁定）。
+///
+/// 超管与无鉴权模式**不构造本视图**（调用方视图取值返回 None 走全可见
+/// 原路径——单 token/无鉴权行为零漂移）。
+#[derive(Debug, Clone)]
+pub struct ScopeView {
+    /// 视角用户（`[auth] tokens` 解析出的 username；`personal:<me>` 判主）。
+    pub user: String,
+    /// ACL 快照（内存谓词的行授权输入；SQL 版不消费——走库内子查询）。
+    acl: Vec<AclRow>,
+}
+
+impl ScopeView {
+    /// 以用户名 + ACL 快照构造（快照由调用方每请求取一次——serve 侧
+    /// `ScopeGuard` 的复用模式）。
+    pub fn new(user: impl Into<String>, acl: Vec<AclRow>) -> Self {
+        Self {
+            user: user.into(),
+            acl,
+        }
+    }
+
+    /// 内存可见谓词（与 SQL 版语义一致）：非 `personal:` 前缀 → 可见；
+    /// `personal:<me>` → 可见；其余 personal → 仅显式 ACL 行（任意可
+    /// 存储角色 ≥ reader）可见。
+    pub fn is_visible(&self, scope: &str) -> bool {
+        match scope.strip_prefix("personal:") {
+            None => true,
+            Some(user) => {
+                user == self.user
+                    || self
+                        .acl
+                        .iter()
+                        .any(|r| r.scope == scope && r.user == self.user)
+            }
+        }
+    }
+}
+
 /// ACL 写入入参校验（两后端共用，保证等价口径）：scope/user 非空白、
 /// role 可存储（reader|writer|admin——[`Role::None`] 不可入库）。
 pub(crate) fn ensure_acl_input(scope: &str, user: &str, role: Role) -> Result<(), CoreError> {
@@ -183,6 +233,22 @@ pub trait StoreBackend: Send + Sync {
         type_: Option<&MemoryType>,
         status: Option<&MemoryStatus>,
         scope: Option<&str>,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<Memory>>;
+
+    /// 行级可见列表（M10-TA1，R-M10-1）：语义同 [`Self::list_memories`]
+    /// 加可见性谓词（见 [`ScopeView`]——`(scope NOT LIKE 'personal:%')
+    /// OR (scope = personal:<me>) OR (显式 ACL 行)`）下推进 SQL WHERE，
+    /// **LIMIT/OFFSET 分页窗口在谓词过滤后的行集上取**（分页精确——
+    /// R-M10-1 列表过滤在 SQL 谓词的裁定落点）。调用方对超管/无鉴权
+    /// 走 [`Self::list_memories`]（全可见，不构造视图）。
+    async fn list_memories_visible(
+        &self,
+        type_: Option<&MemoryType>,
+        status: Option<&MemoryStatus>,
+        scope: Option<&str>,
+        view: &ScopeView,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>>;
@@ -349,4 +415,54 @@ pub trait StoreBackend: Send + Sync {
     /// 在编译期即失败，不再有"忘覆盖而静默报 sqlite"的窗口（与
     /// [`StoreBackend::snapshot_suffix`] 的默认方法先例有意相左）。
     fn backend_name(&self) -> &'static str;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(scope: &str, user: &str, role: Role) -> AclRow {
+        AclRow {
+            scope: scope.into(),
+            user: user.into(),
+            role,
+        }
+    }
+
+    /// 内存可见谓词全矩阵（M10-TA，R-M10-1）：(非 personal) ∪
+    /// (personal:<me>) ∪ (显式行)；SQL 版一致性由双后端参数化测试锁定。
+    #[test]
+    fn scope_view_is_visible_matrix() {
+        let view = ScopeView::new(
+            "bob",
+            vec![
+                row("personal:alice", "bob", Role::Reader),
+                row("team:eng", "carol", Role::Writer),
+            ],
+        );
+        // 非 personal 前缀（team/global/裸名/近似前缀）→ 可见
+        for scope in ["team:eng", "global:x", "anything", "personality:x"] {
+            assert!(view.is_visible(scope), "{scope} 非 personal 前缀应可见");
+        }
+        // 本人 personal → 可见；他人 personal 无行 → 不可见
+        assert!(view.is_visible("personal:bob"));
+        assert!(
+            !view.is_visible("personal:carol"),
+            "无行他人 personal 不可见"
+        );
+        // 显式行覆盖默认（personal 可分享，R-M9-6 行>默认）：
+        // (personal:alice, bob) 命中 → 可见
+        assert!(
+            view.is_visible("personal:alice"),
+            "显式行覆盖 personal 默认私有"
+        );
+        // 行只对 (scope, user) 精确命中生效：他人行不授权我
+        let others_row = ScopeView::new("bob", vec![row("personal:carol", "alice", Role::Admin)]);
+        assert!(!others_row.is_visible("personal:carol"), "他人行不授权我");
+        // 前缀边界：personal: 后为空 ≠ personal:bob
+        assert!(
+            !view.is_visible("personal:"),
+            "空 user 的 personal 不等于 personal:bob"
+        );
+    }
 }

@@ -21,7 +21,10 @@
 //! ——每请求一次 ACL 快照；无鉴权模式恒放行 = M1 起现状零漂移）。矩阵：
 //! 读（get/versions/按 scope 的列表/检索/索引）= reader；写（add/PATCH/
 //! upsert-by-source）= writer；裁决（status/rollback）= admin；无 scope
-//! 参数的跨库列表/检索与 stats = 已认证全局门（README 治理节注明口径）；
+//! 参数的跨库列表/检索自 M10-TA 起走**行级可见谓词**（普通用户：
+//! `(非 personal) ∪ (personal:<me>) ∪ (显式行)`——列表 SQL 下推 / 检索
+//! 融合后内存版，两版语义一致；超管/无鉴权零漂移）；stats 仍为已认证
+//! 全局门（聚合口径，README 治理节注明）；
 //! capture/embed-backfill（无 scope 的系统级写）= 本人 `personal:<user>`
 //! 的 writer。actor 审计（R-M9-5）：有身份模式 versions/events 记
 //! `human:<user>`，`x-lingtai-actor` 头仅在无鉴权模式生效。
@@ -128,10 +131,13 @@ async fn guard_of(
         .map_err(error_response)
 }
 
-/// 无 scope 参数操作的全局门口径（M9-T3 裁定，README 治理节）：跨库
-/// 列表/检索/stats 不做按行过滤（太贵）——已认证（中间件 401 门）即通；
+/// 无 scope 参数操作的门口径（M9-T3 裁定 → M10-TA 收口）：跨库检索/
+/// stats 不做按行判定的面以"已认证"为门（stats 为聚合口径，README 治理节
+/// 注明）——但无 `scope=` 的列表/检索自 M10-TA 起叠加**行级可见谓词**
+/// （[`ScopeGuard::scope_view`]：普通用户过滤、超管/无鉴权全可见）。
 /// 带 `scope=` 参数时一律按该 scope 精确判 reader。本函数即"该请求是否
-/// 带精确 scope"的检查点：`Some(scope)` 才判，`None` 放行。
+/// 带精确 scope"的检查点：`Some(scope)` 才判，`None` 放行（行过滤在
+/// 数据面收口，不在此处）。
 fn require_scope_reader(guard: &ScopeGuard, scope: Option<&str>) -> Option<crate::auth::Denial> {
     // scope 空串已在各 handler 的 400 守卫先行拒绝；此处只处理 Some(非空)
     scope.and_then(|s| guard.denied(s, Role::Reader))
@@ -185,8 +191,8 @@ async fn search(
         Ok(g) => g,
         Err(resp) => return resp,
     };
-    // 带 scope= → 该 scope 精确判 reader；无 scope → 跨库检索全局门
-    // （已认证即通，M9-T3 裁定——README 治理节）
+    // 带 scope= → 该 scope 精确判 reader；无 scope → 跨库检索叠加行级
+    // 可见谓词（M10-TA2，见下方 hybrid_search_visible 分流）
     if let Some(d) = require_scope_reader(&guard, p.scope.as_deref()) {
         return d.rest();
     }
@@ -204,7 +210,14 @@ async fn search(
     let q = p.q.clone();
     // 混合检索（M2-9）：向量召回 + RRF 融合 + 条件 rerank；未配置 embedder
     // 时门面内部等价纯 BM25——wire 不变，仅排序变优。查询语法错误仍映射 400。
-    let hits = match lt.hybrid_search(&q, &filter, limit).await {
+    // M10-TA2（R-M10-1）：普通用户的无 scope 跨库检索走行级可见版（两路
+    // over-fetch 3× → 融合 → 内存谓词（与列表 SQL 版同语义）→ 截断）；
+    // 超管/无鉴权走原路径（零漂移）。
+    let hits = match guard.scope_view() {
+        Some(v) => lt.hybrid_search_visible(&q, &filter, &v, limit).await,
+        None => lt.hybrid_search(&q, &filter, limit).await,
+    };
+    let hits = match hits {
         Ok(h) => h,
         Err(e) => return error_response(e),
     };
@@ -561,7 +574,7 @@ async fn list_memories(
         }
     }
     // M9-T3：带 scope= 按该 scope 精确判 reader；无 scope 跨库列表 =
-    // 已认证全局门（README 治理节口径）
+    // 已认证门 + 行级可见谓词（M10-TA1，见下方 list_memories_visible 分流）
     if let Some(d) = require_scope_reader(&guard, p.scope.as_deref()) {
         return d.rest();
     }
@@ -576,17 +589,37 @@ async fn list_memories(
     let limit = u32::try_from(p.limit.unwrap_or(100).max(1)).unwrap_or(u32::MAX);
     let offset = u32::try_from(p.offset.unwrap_or(0)).unwrap_or(u32::MAX);
     let lt = Arc::clone(&st.lt);
+    // M10-TA1（R-M10-1）：跨库列表的行级可见谓词——普通用户下推 SQL
+    // （LIMIT/OFFSET 分页窗口在过滤后的行集上取，分页精确）；超管/无鉴权
+    // `scope_view()` → None 走原路径（谓词=全可见，行为零漂移）。显式 ACL
+    // 行覆盖 personal 默认私有（R-M9-6 行>默认——谓词 IN 子句即覆盖路径）。
+    let view = guard.scope_view();
     let res: anyhow::Result<Vec<MemoryDto>> = async {
-        let mems = lt
-            .store
-            .list_memories(
-                type_.as_ref(),
-                status.as_ref(),
-                p.scope.as_deref(),
-                limit,
-                offset,
-            )
-            .await?;
+        let mems = match &view {
+            Some(v) => {
+                lt.store
+                    .list_memories_visible(
+                        type_.as_ref(),
+                        status.as_ref(),
+                        p.scope.as_deref(),
+                        v,
+                        limit,
+                        offset,
+                    )
+                    .await?
+            }
+            None => {
+                lt.store
+                    .list_memories(
+                        type_.as_ref(),
+                        status.as_ref(),
+                        p.scope.as_deref(),
+                        limit,
+                        offset,
+                    )
+                    .await?
+            }
+        };
         Ok(mems.iter().map(to_dto).collect())
     }
     .await;

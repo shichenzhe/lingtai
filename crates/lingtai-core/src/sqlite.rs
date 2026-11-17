@@ -21,7 +21,9 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::backend::{AclRow, Role, StatsCounts, StoreBackend, VersionRow, ensure_acl_input};
+use crate::backend::{
+    AclRow, Role, ScopeView, StatsCounts, StoreBackend, VersionRow, ensure_acl_input,
+};
 use crate::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
     TranscriptRecord,
@@ -347,6 +349,18 @@ impl SqliteStore {
         if version < 6 {
             conn.execute_batch(MIGRATE_V6)
                 .context("migrate to v6 (scope_acl)")?;
+        } else if !table_exists(&conn, "scope_acl")? {
+            // M10-TA4：scope_acl 自愈（照抄 M4-A1 向量表自愈先例）：
+            // `user_version=6` 已记账但表缺失（DROP 后重启——权限表被误删
+            // 或手工清理）→ info 日志 + 补建**空表**（MIGRATE_V6 幂等 DDL）。
+            // 数据丢失不恢复（空表重建——教义同向量表：表是结构，行是数据）；
+            // ACL DAO 随即可用，行按需重配。
+            tracing::info!(
+                "scope_acl 表缺失（user_version=6 已记账）：自愈补建空 ACL 表，\
+                 既有授权行不恢复、按需重配（M10-TA4）"
+            );
+            conn.execute_batch(MIGRATE_V6)
+                .context("self-heal recreate scope_acl")?;
         }
         let dims = resolve_vec_dims(&conn, dims)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -540,25 +554,79 @@ impl SqliteStore {
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
-        let conn = self.inner.conn.lock().unwrap();
-        let mut stmt = conn.prepare(&format!(
+        self.list_memories_inner(type_, status, scope, None, limit, offset)
+    }
+
+    /// 行级可见列表（M10-TA1）：语义同 [`SqliteStore::list_memories`] 加
+    /// [`ScopeView`] 可见性谓词下推进 WHERE（分页窗口在过滤后行集上取）。
+    pub(crate) fn list_memories_visible(
+        &self,
+        type_: Option<&MemoryType>,
+        status: Option<&MemoryStatus>,
+        scope: Option<&str>,
+        view: &ScopeView,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        self.list_memories_inner(type_, status, scope, Some(view), limit, offset)
+    }
+
+    /// 列表实现（两入口共用）：可见性谓词（Some 时）拼进 WHERE——
+    /// `?6` = username（ACL 子查询）、`?7` = `personal:<username>`（本人
+    /// 库判主）；`personal:%` 为固定字面量（无通配符注入面，preflight A1），
+    /// 全程参数化。
+    fn list_memories_inner(
+        &self,
+        type_: Option<&MemoryType>,
+        status: Option<&MemoryStatus>,
+        scope: Option<&str>,
+        view: Option<&ScopeView>,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        let vis = view.is_some().then_some(
+            " AND (scope NOT LIKE 'personal:%' OR scope = ?7 \
+               OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = ?6))",
+        );
+        let sql = format!(
             "SELECT {MEMORY_COLS} FROM memories
              WHERE (?1 IS NULL OR type = ?1)
                AND (?2 IS NULL OR status = ?2)
-               AND (?3 IS NULL OR scope = ?3)
-             ORDER BY modified_at DESC, id ASC LIMIT ?4 OFFSET ?5"
-        ))?;
-        let rows = stmt.query_map(
-            params![
-                type_.map(|t| t.as_str()),
-                status.map(|s| s.as_str()),
-                scope,
-                limit,
-                offset
-            ],
-            row_to_memory,
-        )?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+               AND (?3 IS NULL OR scope = ?3){}
+             ORDER BY modified_at DESC, id ASC LIMIT ?4 OFFSET ?5",
+            vis.unwrap_or("")
+        );
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = match view {
+            Some(v) => stmt
+                .query_map(
+                    params![
+                        type_.map(|t| t.as_str()),
+                        status.map(|s| s.as_str()),
+                        scope,
+                        limit,
+                        offset,
+                        v.user,
+                        format!("personal:{}", v.user),
+                    ],
+                    row_to_memory,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            None => stmt
+                .query_map(
+                    params![
+                        type_.map(|t| t.as_str()),
+                        status.map(|s| s.as_str()),
+                        scope,
+                        limit,
+                        offset
+                    ],
+                    row_to_memory,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        };
+        Ok(rows)
     }
 
     /// 版本链（version_no, actor, reason, at），按 version_no 升序；
@@ -1242,6 +1310,33 @@ impl StoreBackend for SqliteStore {
                 type_.as_ref(),
                 status.as_ref(),
                 scope.as_deref(),
+                limit,
+                offset,
+            )
+        })
+        .await
+    }
+
+    async fn list_memories_visible(
+        &self,
+        type_: Option<&MemoryType>,
+        status: Option<&MemoryStatus>,
+        scope: Option<&str>,
+        view: &ScopeView,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        let store = self.clone();
+        let type_ = type_.cloned();
+        let status = status.cloned();
+        let scope = scope.map(str::to_string);
+        let view = view.clone();
+        on_blocking_pool(move || {
+            store.list_memories_visible(
+                type_.as_ref(),
+                status.as_ref(),
+                scope.as_deref(),
+                &view,
                 limit,
                 offset,
             )
@@ -2907,6 +3002,43 @@ mod tests {
                 "自愈表应按 open dims（3）建：{ddl}"
             );
         }
+    }
+
+    /// M10-TA4：scope_acl 自愈——`user_version=6` 已记账但表被 DROP →
+    /// 重开须 info 日志 + 补建**空表**（数据丢失不恢复——同向量表教义，
+    /// R-M10-4）；ACL DAO 随即可用；重开幂等。
+    #[test]
+    fn open_self_heals_dropped_scope_acl() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lingtai.db");
+        {
+            let s = SqliteStore::open_with_dims(&db, 2).unwrap();
+            s.set_acl("team:eng", "alice", Role::Reader).unwrap();
+            assert_eq!(s.list_acl().unwrap().len(), 1, "前置：行已落");
+            drop(s);
+        }
+        // DROP 表（版本账不动——「表缺失但版本已记账」即自愈判定条件）
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch("DROP TABLE scope_acl").unwrap();
+            let v: i64 = c
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, SCHEMA_VERSION, "前置：user_version 已记账（v6）");
+        }
+        // 重开：表缺失但已记账 → 自愈补建空表（而非把 no such table 留给
+        // 首次 ACL 读写）
+        let s2 = SqliteStore::open_with_dims(&db, 2).unwrap();
+        assert!(
+            s2.list_acl().unwrap().is_empty(),
+            "自愈补建的是空表（行不恢复——教义同向量表）"
+        );
+        s2.set_acl("team:eng", "bob", Role::Writer).unwrap();
+        assert_eq!(s2.list_acl().unwrap().len(), 1, "ACL DAO 随即可用");
+        // 幂等：再开一次不报错、不丢已补建的行
+        drop(s2);
+        let s3 = SqliteStore::open_with_dims(&db, 2).unwrap();
+        assert_eq!(s3.list_acl().unwrap().len(), 1, "重开幂等（行保留）");
     }
 
     /// M4-C（B 批递延）R-M4-1 sqlite 轨 9k 终止分支：k=1 时扩窗序列为
