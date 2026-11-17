@@ -659,6 +659,52 @@ impl StoreBackend for PgStore {
         rows.iter().map(row_to_memory).collect()
     }
 
+    /// 衰减级（dream decay，M7）扫描窗口：三衰减型 + active + 距上次访问
+    /// 超龄（NULL last_accessed 回落 created_at；timestamptz 原生比较）。
+    /// user/feedback 在 SQL 层即排除（铁则：永不衰减）。
+    async fn stale_memories(
+        &self,
+        older_than_days: u64,
+        limit: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        let cutoff = Utc::now() - chrono::TimeDelta::days(older_than_days as i64);
+        let rows = sqlx::query(&format!(
+            "SELECT {MEMORY_COLS} FROM memories
+             WHERE type = ANY($1)
+               AND status = 'active'
+               AND ((last_accessed_at IS NOT NULL AND last_accessed_at < $2)
+                    OR (last_accessed_at IS NULL AND created_at < $2))
+             ORDER BY COALESCE(last_accessed_at, created_at) ASC, id ASC LIMIT $3"
+        ))
+        .bind(vec!["episodic", "semantic", "procedural"])
+        .bind(cutoff)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .context("stale memories")?;
+        rows.iter().map(row_to_memory).collect()
+    }
+
+    /// confidence 直写（R-M7-1）：不落版本链快照、不刷 modified_at——
+    /// 衰减级专用，值域 [0.0, 1.0]，未知 id → NotFound。
+    async fn adjust_confidence(&self, id: &str, new_v: f64) -> anyhow::Result<Memory> {
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&new_v),
+            "confidence must be within [0.0, 1.0], got {new_v}"
+        );
+        let row = sqlx::query(&format!(
+            "UPDATE memories SET confidence = $1 WHERE id = $2 RETURNING {MEMORY_COLS}"
+        ))
+        .bind(new_v)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("adjust confidence")?;
+        row.map(|r| row_to_memory(&r))
+            .transpose()?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {id}")).into())
+    }
+
     /// 读取 dream 水位/状态键。
     async fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
         let value = sqlx::query("SELECT value FROM dream_state WHERE key = $1")
@@ -1626,6 +1672,136 @@ mod dual_tests {
                 vec![a2.id.as_str(), a1.id.as_str()],
                 "[{name}] 只收 active episodic，modified_at DESC"
             );
+        }
+    }
+
+    /// 跨后端回拨一条记忆的时间戳：sqlite 案直写 RFC3339 字符串（与库内
+    /// 同形），pg 案以第二连接绑 timestamptz。
+    async fn backdate(
+        b: &Arc<dyn StoreBackend>,
+        dir: &std::path::Path,
+        id: &str,
+        created_days_ago: i64,
+        accessed_days_ago: Option<i64>,
+    ) {
+        let created = Utc::now() - chrono::TimeDelta::days(created_days_ago);
+        let accessed = accessed_days_ago.map(|d| Utc::now() - chrono::TimeDelta::days(d));
+        match b.backend_name() {
+            "sqlite" => {
+                let conn = rusqlite::Connection::open(dir.join("lingtai.db")).unwrap();
+                conn.execute(
+                    "UPDATE memories SET created_at = ?1, last_accessed_at = ?2 WHERE id = ?3",
+                    rusqlite::params![
+                        created.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+                        accessed.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)),
+                        id
+                    ],
+                )
+                .unwrap();
+            }
+            "postgres" => {
+                let dsn = std::env::var("LINGTAI_TEST_PG_DSN").unwrap();
+                let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
+                sqlx::query(
+                    "UPDATE memories SET created_at = $1, last_accessed_at = $2 WHERE id = $3",
+                )
+                .bind(created)
+                .bind(accessed)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            other => panic!("unknown backend {other}"),
+        }
+    }
+
+    /// M7 衰减级窗口双后端等价：三型 + active + 超龄（last_accessed 优先、
+    /// NULL 回落 created_at）才进窗口；user/feedback 排除；COALESCE ASC
+    /// 排序；LIMIT 生效。
+    #[tokio::test]
+    async fn stale_memories_filters_types_statuses_age_and_orders() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let mut old_epis = nm("未访问超龄 episodic");
+            old_epis.status = MemoryStatus::Active;
+            let old_epis = b.add_memory(&old_epis).await.unwrap();
+            let mut older_sem = nm("访问超龄更久的 semantic 正文够长");
+            older_sem.type_ = MemoryType::Semantic;
+            older_sem.status = MemoryStatus::Active;
+            let older_sem = b.add_memory(&older_sem).await.unwrap();
+            let mut old_proc = nm("超龄 procedural 正文同样够长");
+            old_proc.type_ = MemoryType::Procedural;
+            old_proc.status = MemoryStatus::Active;
+            let old_proc = b.add_memory(&old_proc).await.unwrap();
+            let mut old_user = nm("超龄 user 永不衰减的铁则正文");
+            old_user.type_ = MemoryType::User;
+            old_user.status = MemoryStatus::Active;
+            let old_user = b.add_memory(&old_user).await.unwrap();
+
+            backdate(b, h._dir.path(), &old_epis.id, 100, None).await;
+            backdate(b, h._dir.path(), &older_sem.id, 150, Some(120)).await;
+            backdate(b, h._dir.path(), &old_proc.id, 100, None).await;
+            backdate(b, h._dir.path(), &old_user.id, 100, None).await;
+
+            assert!(
+                b.stale_memories(90, 0).await.unwrap().is_empty(),
+                "[{name}] limit=0 → 空"
+            );
+            let one = b.stale_memories(90, 1).await.unwrap();
+            assert_eq!(one.len(), 1, "[{name}] LIMIT 生效");
+            assert_eq!(one[0].id, older_sem.id, "[{name}] 最陈旧在前");
+            let all = b.stale_memories(90, 100).await.unwrap();
+            assert_eq!(
+                all.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+                vec![
+                    older_sem.id.as_str(),
+                    old_epis.id.as_str(),
+                    old_proc.id.as_str()
+                ],
+                "[{name}] 三型 + active + 超龄进窗口（user 排除），COALESCE ASC"
+            );
+            assert!(
+                b.stale_memories(400, 100).await.unwrap().is_empty(),
+                "[{name}] 无超 400 天者 → 空"
+            );
+        }
+    }
+
+    /// R-M7-1 confidence 直写双后端等价：值更新、不落版本链快照、不刷
+    /// modified_at；未知 id → NotFound。
+    #[tokio::test]
+    async fn adjust_confidence_direct_writes_without_snapshot() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let mut m = nm("置信微调正文");
+            m.status = MemoryStatus::Active;
+            let m = b.add_memory(&m).await.unwrap();
+            let modified_before = b
+                .list_memories(None, None, None, 10, 0)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|x| x.id == m.id)
+                .unwrap()
+                .modified_at;
+
+            let updated = b.adjust_confidence(&m.id, 0.42).await.unwrap();
+            assert_eq!(updated.confidence, 0.42, "[{name}]");
+            assert_eq!(
+                updated.modified_at, modified_before,
+                "[{name}] 不得刷 modified_at"
+            );
+            assert!(
+                b.list_versions(&m.id).await.unwrap().is_empty(),
+                "[{name}] 直写不进版本链（R-M7-1）"
+            );
+            assert!(
+                b.adjust_confidence(&m.id, 1.5).await.is_err(),
+                "[{name}] 越界值拒绝"
+            );
+            let err = b.adjust_confidence("01NOPE", 0.5).await.unwrap_err();
+            assert!(err.to_string().contains("01NOPE"), "[{name}] {err}");
         }
     }
 

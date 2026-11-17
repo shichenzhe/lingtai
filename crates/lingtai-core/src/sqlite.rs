@@ -709,6 +709,53 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// 衰减级（dream decay，M7）扫描窗口：三衰减型 + active + 距上次访问
+    /// 超龄（NULL last_accessed 回落 created_at——COALESCE 同语义）。cutoff
+    /// 与库内时间戳同形（RFC3339 定长纳秒串），字典序 = 时间序。
+    /// user/feedback 在 SQL 层即排除（铁则：永不衰减）。
+    pub(crate) fn stale_memories(
+        &self,
+        older_than_days: u64,
+        limit: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        let cutoff = (chrono::Utc::now() - chrono::TimeDelta::days(older_than_days as i64))
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_COLS} FROM memories
+             WHERE type IN ('episodic', 'semantic', 'procedural')
+               AND status = 'active'
+               AND ((last_accessed_at IS NOT NULL AND last_accessed_at < ?1)
+                    OR (last_accessed_at IS NULL AND created_at < ?1))
+             ORDER BY COALESCE(last_accessed_at, created_at) ASC, id ASC LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![cutoff, limit], row_to_memory)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// confidence 直写（R-M7-1）：不落版本链快照、不刷 modified_at——
+    /// 衰减级专用，值域 [0.0, 1.0]，未知 id → NotFound。
+    pub(crate) fn adjust_confidence(&self, id: &str, new_v: f64) -> anyhow::Result<Memory> {
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&new_v),
+            "confidence must be within [0.0, 1.0], got {new_v}"
+        );
+        let conn = self.inner.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE memories SET confidence = ?1 WHERE id = ?2",
+            params![new_v, id],
+        )?;
+        if n == 0 {
+            return Err(CoreError::NotFound(format!("memory {id}")).into());
+        }
+        conn.query_row(
+            &format!("SELECT {MEMORY_COLS} FROM memories WHERE id = ?1"),
+            params![id],
+            row_to_memory,
+        )
+        .map_err(Into::into)
+    }
+
     /// 读取 dream 水位/状态键（v3 `dream_state` 表）。
     pub(crate) fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
         let conn = self.inner.conn.lock().unwrap();
@@ -1111,6 +1158,21 @@ impl StoreBackend for SqliteStore {
     async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {
         let store = self.clone();
         on_blocking_pool(move || store.recent_active_episodic(limit)).await
+    }
+
+    async fn stale_memories(
+        &self,
+        older_than_days: u64,
+        limit: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        let store = self.clone();
+        on_blocking_pool(move || store.stale_memories(older_than_days, limit)).await
+    }
+
+    async fn adjust_confidence(&self, id: &str, new_v: f64) -> anyhow::Result<Memory> {
+        let store = self.clone();
+        let id = id.to_string();
+        on_blocking_pool(move || store.adjust_confidence(&id, new_v)).await
     }
 
     async fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
@@ -1772,6 +1834,157 @@ mod tests {
             vec![a2.id.as_str(), a1.id.as_str()],
             "只收 active episodic（pending/conflict/semantic 排除），modified_at DESC"
         );
+    }
+
+    /// M7 衰减级窗口：三型 + active + 超龄（last_accessed 优先、NULL 回落
+    /// created_at）；user/feedback/pending/conflict/fresh 排除；最陈旧在前
+    /// （COALESCE ASC）；LIMIT 生效。
+    #[test]
+    fn stale_memories_filters_types_statuses_age_and_orders() {
+        let s = tmp_store();
+        let mut old_epis = nm("未访问超龄 episodic（created 回落判龄）");
+        old_epis.status = MemoryStatus::Active;
+        let old_epis = s.add_memory(&old_epis).unwrap();
+        let mut older_sem = nm("访问超龄更久的 semantic 正文够长");
+        older_sem.type_ = MemoryType::Semantic;
+        older_sem.status = MemoryStatus::Active;
+        let older_sem = s.add_memory(&older_sem).unwrap();
+        let mut old_proc = nm("超龄 procedural 正文同样够长");
+        old_proc.type_ = MemoryType::Procedural;
+        old_proc.status = MemoryStatus::Active;
+        let old_proc = s.add_memory(&old_proc).unwrap();
+        let mut old_user = nm("超龄 user（铁则：永不衰减）");
+        old_user.type_ = MemoryType::User;
+        old_user.status = MemoryStatus::Active;
+        let old_user = s.add_memory(&old_user).unwrap();
+        let mut old_fb = nm("超龄 feedback（铁则：永不衰减）");
+        old_fb.type_ = MemoryType::Feedback;
+        old_fb.status = MemoryStatus::Active;
+        let old_fb = s.add_memory(&old_fb).unwrap();
+        let mut old_pending = nm("超龄 pending（非 active 不进窗口）");
+        old_pending.status = MemoryStatus::Active;
+        let old_pending = s.add_memory(&old_pending).unwrap();
+        let mut old_conflict = nm("超龄 conflict（非 active 不进窗口）");
+        old_conflict.status = MemoryStatus::Active;
+        let old_conflict = s.add_memory(&old_conflict).unwrap();
+        let fresh = s.add_memory(&nm("新记忆不进窗口")).unwrap();
+
+        // 回拨（模块内直写连接）：episodic/proc/user/fb/pending/conflict
+        // created_at 100 天前且 last_accessed NULL；semantic last_accessed
+        // 120 天前（更陈旧，应排首）；fresh 不动；pending/conflict 再翻状态
+        let ts = |d: i64| {
+            (chrono::Utc::now() - chrono::TimeDelta::days(d))
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+        };
+        {
+            let conn = s.inner.conn.lock().unwrap();
+            for id in [
+                &old_epis.id,
+                &old_proc.id,
+                &old_user.id,
+                &old_fb.id,
+                &old_pending.id,
+                &old_conflict.id,
+            ] {
+                conn.execute(
+                    "UPDATE memories SET created_at = ?1, last_accessed_at = NULL WHERE id = ?2",
+                    params![ts(100), id],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "UPDATE memories SET created_at = ?2, last_accessed_at = ?1 WHERE id = ?3",
+                params![ts(120), ts(150), older_sem.id],
+            )
+            .unwrap();
+        }
+        s.set_status(&old_pending.id, MemoryStatus::Pending, "t", "seed")
+            .unwrap();
+        s.set_status(&old_conflict.id, MemoryStatus::Conflict, "t", "seed")
+            .unwrap();
+
+        assert!(s.stale_memories(90, 0).unwrap().is_empty(), "limit=0 → 空");
+        let one = s.stale_memories(90, 1).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].id, older_sem.id, "LIMIT 生效（最陈旧在前）");
+        let all = s.stale_memories(90, 100).unwrap();
+        assert_eq!(
+            all.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec![
+                older_sem.id.as_str(),
+                old_epis.id.as_str(),
+                old_proc.id.as_str()
+            ],
+            "三型 + active + 超龄才进窗口；COALESCE(last_accessed, created) ASC 排序"
+        );
+        assert!(
+            s.stale_memories(400, 100).unwrap().is_empty(),
+            "无超 400 天者 → 空（窗口按龄过滤）"
+        );
+        // 排除项显式对照（铁则两型 + 非 active 两条 + 新记忆）
+        let all = s.stale_memories(90, 100).unwrap();
+        let ids: Vec<&str> = all.iter().map(|m| m.id.as_str()).collect();
+        for excluded in [
+            &old_user.id,
+            &old_fb.id,
+            &old_pending.id,
+            &old_conflict.id,
+            &fresh.id,
+        ] {
+            assert!(
+                !ids.contains(&excluded.as_str()),
+                "{excluded} 不得进衰减窗口"
+            );
+        }
+    }
+
+    /// R-M7-1 confidence 直写：不落版本链快照、不刷 modified_at；值域校验；
+    /// 未知 id → NotFound。
+    #[test]
+    fn adjust_confidence_direct_writes_without_snapshot() {
+        let s = tmp_store();
+        let mut m = nm("置信微调正文");
+        m.status = MemoryStatus::Active;
+        let m = s.add_memory(&m).unwrap();
+        let modified_before = s
+            .list_memories(None, None, None, 10, 0)
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == m.id)
+            .unwrap()
+            .modified_at;
+
+        let updated = s.adjust_confidence(&m.id, 0.42).unwrap();
+        assert_eq!(updated.confidence, 0.42);
+        assert_eq!(updated.modified_at, modified_before, "不得刷 modified_at");
+        assert!(
+            s.list_versions(&m.id).unwrap().is_empty(),
+            "直写不进版本链（R-M7-1）"
+        );
+
+        // 读回一致；再写一次幂等覆盖
+        let got = s
+            .list_memories(None, None, None, 10, 0)
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == m.id)
+            .unwrap();
+        assert_eq!(got.confidence, 0.42);
+        s.adjust_confidence(&m.id, 0.1).unwrap();
+        assert_eq!(
+            s.list_memories(None, None, None, 10, 0)
+                .unwrap()
+                .into_iter()
+                .find(|x| x.id == m.id)
+                .unwrap()
+                .confidence,
+            0.1
+        );
+
+        // 值域与存在性
+        assert!(s.adjust_confidence(&m.id, 1.5).is_err(), "越界值拒绝");
+        let err = s.adjust_confidence("01NOPE", 0.5).unwrap_err();
+        assert!(err.to_string().contains("01NOPE"), "{err}");
     }
 
     #[test]

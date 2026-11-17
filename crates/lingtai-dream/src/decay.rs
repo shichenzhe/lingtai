@@ -1,0 +1,235 @@
+//! 衰减级（decay pass，spec §12.3-1，M7）：dream 第五级——**纯规则无
+//! LLM**。长期无人访问的记忆逐级退场：先软降 confidence（可逆、无破坏，
+//! confidence 降低联动检索加权自然降权——M5-T1 公式零改动），衰退到底
+//! 再提议人工裁决（铁则：**硬提议（conflict）永不自动归档**）。
+//!
+//! 一轮流程（软硬同轮串行，逐条判定）：
+//!
+//! 1. **窗口**：[`StoreBackend::stale_memories`]（取启用各级阈值的较小者
+//!    ——两参全 0 整级关闭，全零报告不落事件）。窗口在 SQL 层即限定
+//!    type ∈ {episodic, semantic, procedural} 且 status = active：
+//!    **user/feedback 型永不衰减**（铁则）；conflict/pending/archived
+//!    非 active 天然不参与（pending 是编码级产出、未经人工批准的新记忆，
+//!    不衰减）。判龄口径：`last_accessed_at` 距今天数，NULL 回落
+//!    `created_at`。
+//! 2. **软衰减**：unaccessed > `soft_days` 且 confidence > 0.1 →
+//!    confidence ×0.9（地板 0.1：乘后不足地板取地板；已地板短路不再降，
+//!    计 `skipped_floor`）。写回走 store 专用 [`StoreBackend::
+//!    adjust_confidence`] 直写（裁定 R-M7-1）：**不走版本链快照、不刷
+//!    modified_at**——高频数值微调进版本链会淹没人工编辑史，刷
+//!    modified_at 会把记忆浮回归并/升级窗口并解锁 `nm:`/`mj:` 记忆化
+//!    水位，制造无谓 LLM 重判；审计由 `dream.decay` 事件聚合承担。
+//!    confidence 不在 tantivy 索引 schema，无需索引同步。
+//! 3. **硬提议**：confidence（软级同轮先行，判据取 ×0.9 后的落点值）
+//!    < 0.2 且 unaccessed > `hard_days` → 置 conflict（门面
+//!    [`Lingtai::set_status`]，actor=`dream`，reason=`decay candidate:
+//!    <n>d unaccessed, confidence <0.2`，旧行快照进版本链，UI `/review`
+//!    冲突段即见）。**幂等两半**（R-M7-2，与 merge candidate 同模式）：
+//!    置位后非 active 自动退出窗口不重置；人工否决（翻回 active）后版本
+//!    链前缀判重——整条跳过（不重提、不再软降、不进任何计数）。
+//!
+//! 失败语义：底账读写失败 → 整轮 `Err`（无状态，下轮重扫窗口）；无 LLM
+//! 依赖，无"不可达"分类。事件 `dream.decay`（payload = 报告三字段）仅在
+//! 有实际动作（soft_decayed/hard_proposed 非零）时落——地板短路纯计数的
+//! 稳态轮不落事件（M6 稳态安静教义：常驻窗口的地板条不得让每 tick 落
+//! 事件）。
+
+use std::sync::Arc;
+
+use lingtai_core::Lingtai;
+use lingtai_core::model::{Memory, MemoryStatus, NewEvent};
+
+/// 硬提议 conflict 的 reason 前缀（R-M7-2，与 merge candidate 同模式）：
+/// `decay candidate: <n>d unaccessed, confidence <0.2`——前缀即人工可
+/// grep 的幂等落款，重提议判重按前缀扫版本链。
+const DECAY_REASON_PREFIX: &str = "decay candidate: ";
+/// 软衰减乘子（spec §12.3-1 逐字：×0.9）。
+const DECAY_FACTOR: f64 = 0.9;
+/// confidence 地板（spec §12.3-1 逐字：地板 0.1，已地板不再降）。
+const CONFIDENCE_FLOOR: f64 = 0.1;
+/// 硬提议的 confidence 阈值（< 0.2 且超硬窗口 → conflict 提议）。
+const HARD_CONFIDENCE_THRESHOLD: f64 = 0.2;
+
+/// 衰减级一轮报告。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DecayReport {
+    /// 软降（×0.9、地板钳制）写回的条数。
+    pub soft_decayed: usize,
+    /// 置为 conflict（decay candidate）的条数。
+    pub hard_proposed: usize,
+    /// 软级窗口内已地板短路（confidence ≤ 0.1 不再降）的条数——纯计数，
+    /// 不构成事件落库条件（稳态安静）。
+    pub skipped_floor: usize,
+}
+
+/// 单轮衰减：窗口扫描 → 逐条软降 + 硬提议（软硬同轮串行）。返回 `Err`
+/// 仅当底账读写失败——无状态（下轮重扫窗口）。`soft_days=0` 跳过软级、
+/// `hard_days=0` 跳过硬级、两参全 0 整级关闭（全零报告，不落事件）。
+pub async fn decay_pass(
+    lt: Arc<Lingtai>,
+    soft_days: u64,
+    hard_days: u64,
+) -> anyhow::Result<DecayReport> {
+    let mut report = DecayReport::default();
+    if soft_days == 0 && hard_days == 0 {
+        return Ok(report); // 整级关闭
+    }
+    // 窗口取启用各级阈值的较小者：两级都开时软级（通常更小）覆盖硬级候选
+    let older_than = match (soft_days, hard_days) {
+        (s, h) if s > 0 && h > 0 => s.min(h),
+        (s, 0) => s,
+        (0, h) => h,
+        _ => unreachable!("两参全 0 已提前返回"),
+    };
+    let window = lt.store.stale_memories(older_than, u32::MAX).await?;
+    let now = chrono::Utc::now();
+
+    for m in &window {
+        let Some(days) = unaccessed_days(m, now) else {
+            continue; // 时间戳不可解析（防御路径，store 生成值恒为 RFC3339）
+        };
+
+        // 软级预演：本条若衰减，confidence 落点是多少（地板钳制；已地板 →
+        // None 即短路）。只算不写——硬级判据要取 ×0.9 后的值，而幂等判重
+        // 必须发生在任何写之前。
+        let soft_eligible = soft_days > 0 && days > soft_days as f64;
+        let target = if soft_eligible && m.confidence > CONFIDENCE_FLOOR {
+            Some((m.confidence * DECAY_FACTOR).max(CONFIDENCE_FLOOR))
+        } else {
+            None
+        };
+
+        // 硬级候选（spec §12.3-1：confidence < 0.2 且未访问 > hard_days；
+        // 判据取软级先行后的落点值 = 预演值）
+        let post_confidence = target.unwrap_or(m.confidence);
+        let hard_candidate =
+            hard_days > 0 && days > hard_days as f64 && post_confidence < HARD_CONFIDENCE_THRESHOLD;
+
+        // 幂等前半（R-M7-2 前缀判重）：版本链已有 decay candidate: 落款 =
+        // 曾硬提议且被人工否决（翻回 active）→ 整条跳过——不重提、不再
+        // 软降（人工已裁决"保留"，不再逐年压低其 confidence）、不进任何
+        // 计数。另一半幂等由状态过滤承担：conflict 置位后自动退出 active
+        // 窗口。人工把 confidence 调回 ≥0.2 后硬级判据自然不再命中，软级
+        // 随之恢复（无需另设解锁水位）。
+        if hard_candidate && already_proposed(&lt, &m.id).await? {
+            tracing::warn!(memory_id = %m.id,
+                "dream decay: decay candidate already proposed and human-rejected; skip");
+            continue;
+        }
+
+        // 软级落点：直写（R-M7-1——不进版本链、不刷 modified_at、无索引
+        // 同步：confidence 不在 tantivy schema）
+        match target {
+            Some(v) => {
+                lt.store.adjust_confidence(&m.id, v).await?;
+                tracing::debug!(memory_id = %m.id, from = m.confidence, to = v,
+                    "dream decay: soft confidence decay");
+                report.soft_decayed += 1;
+            }
+            // 地板短路：已地板不再降，仅计数（稳态轮不因此落事件）
+            None if soft_eligible => report.skipped_floor += 1,
+            None => {}
+        }
+
+        // 硬级落点：门面 set_status（含索引同步，conflict 即时对检索不可见；
+        // 旧行快照进版本链，/review 冲突段终审——dream 绝不自动归档）
+        if hard_candidate {
+            let reason = format!(
+                "{DECAY_REASON_PREFIX}{}d unaccessed, confidence <0.2",
+                days.floor() as u64
+            );
+            lt.set_status(&m.id, MemoryStatus::Conflict, "dream", &reason)
+                .await?;
+            tracing::debug!(memory_id = %m.id, days = days.floor() as u64,
+                "dream decay: hard proposal flagged for review");
+            report.hard_proposed += 1;
+        }
+    }
+
+    // 事件仅在有实际动作时落（地板短路纯计数不构成动作——常驻窗口的
+    // 地板条不得让每 tick 落事件，M6 稳态安静教义）
+    if report.soft_decayed > 0 || report.hard_proposed > 0 {
+        let payload = serde_json::json!({
+            "soft_decayed": report.soft_decayed,
+            "hard_proposed": report.hard_proposed,
+            "skipped_floor": report.skipped_floor,
+        });
+        lt.store
+            .append_event(&NewEvent {
+                kind: "dream.decay".into(),
+                actor: "dream".into(),
+                payload,
+            })
+            .await?;
+    }
+    Ok(report)
+}
+
+/// 距上次访问的天数（小数）：`last_accessed_at` 为 NULL 回落 `created_at`；
+/// 不可解析 → None（调用方跳过——store 全路径生成的 RFC3339 定长串恒可
+/// 解析，纯防御）。
+fn unaccessed_days(m: &Memory, now: chrono::DateTime<chrono::Utc>) -> Option<f64> {
+    let ts = m.last_accessed_at.as_deref().unwrap_or(&m.created_at);
+    let t = chrono::DateTime::parse_from_rfc3339(ts).ok()?;
+    Some((now - t.with_timezone(&chrono::Utc)).num_milliseconds() as f64 / 86_400_000.0)
+}
+
+/// 版本链中已有 `decay candidate:` 落款 = 该记忆曾硬提议且被人工否决。
+async fn already_proposed(lt: &Lingtai, id: &str) -> anyhow::Result<bool> {
+    Ok(lt.versions_of(id).await?.iter().any(|(_, _, reason, _)| {
+        reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with(DECAY_REASON_PREFIX))
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lingtai_core::model::MemoryType;
+
+    fn mem(id: &str, created_at: &str, last_accessed_at: Option<&str>) -> Memory {
+        Memory {
+            id: id.into(),
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some("t".into()),
+            body: "正文".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+            created_at: created_at.into(),
+            modified_at: created_at.into(),
+            last_accessed_at: last_accessed_at.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn unaccessed_days_prefers_last_accessed_and_falls_back_to_created() {
+        let now = chrono::Utc::now();
+        // last_accessed 优先：created 更老也不影响判龄
+        let m = mem(
+            "01a",
+            "2000-01-01T00:00:00.000000000Z",
+            Some("2026-11-10T00:00:00.000000000Z"),
+        );
+        let days = unaccessed_days(&m, now).unwrap();
+        assert!((days - 7.0).abs() < 1.0, "判龄取 last_accessed：{days}");
+        // NULL 回落 created_at
+        let m = mem("01b", "2026-11-10T00:00:00.000000000Z", None);
+        let days = unaccessed_days(&m, now).unwrap();
+        assert!((days - 7.0).abs() < 1.0, "NULL 回落 created_at：{days}");
+        // 不可解析 → None（防御路径）
+        assert!(unaccessed_days(&mem("01c", "not-a-ts", None), now).is_none());
+    }
+
+    #[test]
+    fn decay_constants_locked() {
+        // spec §12.3-1 逐字常量抽样锁定
+        assert_eq!(DECAY_REASON_PREFIX, "decay candidate: ");
+        assert!((DECAY_FACTOR - 0.9).abs() < f64::EPSILON);
+        assert!((CONFIDENCE_FLOOR - 0.1).abs() < f64::EPSILON);
+        assert!((HARD_CONFIDENCE_THRESHOLD - 0.2).abs() < f64::EPSILON);
+    }
+}

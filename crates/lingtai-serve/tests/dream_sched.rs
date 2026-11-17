@@ -52,13 +52,15 @@ async fn upsert_transcript(lt: &Lingtai) -> String {
 
 #[test]
 fn dream_config_defaults_and_parse() {
-    // 无 [dream] 段 → 默认 3600 / "default" / 20 / 2000 / 1000
+    // 无 [dream] 段 → 默认 3600 / "default" / 20 / 2000 / 1000 / 90 / 180
     let cfg: ServeConfig = toml::from_str("").unwrap();
     assert_eq!(cfg.dream.schedule_secs, 3600);
     assert_eq!(cfg.dream.default_user, "default");
     assert_eq!(cfg.dream.audit_sample, 20);
     assert_eq!(cfg.dream.upgrade_scan, 2000);
     assert_eq!(cfg.dream.merge_scan, 1000);
+    assert_eq!(cfg.dream.decay_soft_days, 90);
+    assert_eq!(cfg.dream.decay_hard_days, 180);
 
     // 部分键：缺省项取默认
     let cfg: ServeConfig =
@@ -68,6 +70,8 @@ fn dream_config_defaults_and_parse() {
     assert_eq!(cfg.dream.audit_sample, 20);
     assert_eq!(cfg.dream.upgrade_scan, 2000);
     assert_eq!(cfg.dream.merge_scan, 1000);
+    assert_eq!(cfg.dream.decay_soft_days, 90);
+    assert_eq!(cfg.dream.decay_hard_days, 180);
 
     // 升级级键（M5-T2）
     let cfg: ServeConfig = toml::from_str("[dream]\nupgrade_scan = 100\n").unwrap();
@@ -76,6 +80,17 @@ fn dream_config_defaults_and_parse() {
     // 归并级键（M5-T3）
     let cfg: ServeConfig = toml::from_str("[dream]\nmerge_scan = 7\n").unwrap();
     assert_eq!(cfg.dream.merge_scan, 7);
+
+    // 衰减级键（M7）：单键 0 = 关该级；两参全 0 = 整级关闭
+    let cfg: ServeConfig = toml::from_str("[dream]\ndecay_soft_days = 30\n").unwrap();
+    assert_eq!(cfg.dream.decay_soft_days, 30);
+    assert_eq!(cfg.dream.decay_hard_days, 180);
+    let cfg: ServeConfig =
+        toml::from_str("[dream]\ndecay_soft_days = 0\ndecay_hard_days = 0\n").unwrap();
+    assert_eq!(
+        (cfg.dream.decay_soft_days, cfg.dream.decay_hard_days),
+        (0, 0)
+    );
 }
 
 #[tokio::test]
@@ -511,5 +526,79 @@ async fn dream_scheduler_runs_merge_after_upgrade() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    task.abort();
+}
+
+/// M7：衰减级无 LLM 依赖——未配置 llm.chat 时调度器不再整体退出，衰减级
+/// 照常逐轮执行（软降 confidence），LLM 四级保持跳过（无水位写入）。
+#[tokio::test]
+async fn dream_scheduler_runs_decay_without_chat() {
+    use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let lt = &state.lt;
+
+    // 一条超龄未访问的 active episodic（独立连接回拨 created_at 100 天前）
+    let m = lt
+        .add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:default".into(),
+            title: Some("无 chat 衰减".into()),
+            body: "未配置 llm.chat 也要衰减的正文。".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    {
+        let ts = (chrono::Utc::now() - chrono::TimeDelta::days(100))
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+        conn.execute(
+            "UPDATE memories SET created_at = ?1, last_accessed_at = NULL WHERE id = ?2",
+            rusqlite::params![ts, m.id],
+        )
+        .unwrap();
+    }
+
+    // 无 llm.chat + 缺省 decay（90/180）→ 衰减级照跑
+    let mut cfg = ServeConfig::default();
+    cfg.dream.schedule_secs = 1;
+    let task = spawn_dream_scheduler(state.clone(), &cfg);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let conf = lt
+            .store
+            .list_memories(None, None, None, 10, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == m.id)
+            .unwrap()
+            .confidence;
+        if conf < 0.5 {
+            break; // 0.5 → 0.45：衰减级已在本轮跑过
+        }
+        assert!(
+            Instant::now() < deadline,
+            "10s 内无 chat 配置下衰减级应软降 confidence（当前 {conf}）"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // LLM 四级仍跳过：无水位写入（有 transcript 也不编码）
+    let _ = upsert_transcript(lt).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        lt.store
+            .get_dream_state("encode_watermark")
+            .await
+            .unwrap()
+            .is_none(),
+        "无 llm.chat 时 LLM 四级必须保持跳过"
+    );
     task.abort();
 }

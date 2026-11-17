@@ -2301,6 +2301,21 @@ mod hybrid_tests {
         async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {
             crate::backend::StoreBackend::recent_active_episodic(self.inner.as_ref(), limit).await
         }
+        async fn stale_memories(
+            &self,
+            older_than_days: u64,
+            limit: u32,
+        ) -> anyhow::Result<Vec<Memory>> {
+            crate::backend::StoreBackend::stale_memories(
+                self.inner.as_ref(),
+                older_than_days,
+                limit,
+            )
+            .await
+        }
+        async fn adjust_confidence(&self, id: &str, new_v: f64) -> anyhow::Result<Memory> {
+            crate::backend::StoreBackend::adjust_confidence(self.inner.as_ref(), id, new_v).await
+        }
         async fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
             crate::backend::StoreBackend::get_dream_state(self.inner.as_ref(), key).await
         }

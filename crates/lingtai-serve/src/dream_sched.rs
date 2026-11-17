@@ -1,19 +1,24 @@
-//! dream 调度器（M2-4/M2-5/M5-T2/M5-T3）：周期触发编码级
+//! dream 调度器（M2-4/M2-5/M5-T2/M5-T3/M7）：周期触发编码级
 //! [`lingtai_dream::encode_pass`]、纠错级 [`lingtai_dream::audit_pass`]、
-//! 升级级 [`lingtai_dream::upgrade_pass`] 与归并级
-//! [`lingtai_dream::merge_pass`]（encode → audit → upgrade → merge 同轮
-//! 先后执行；audit 无水位、每轮独立抽查 `audit_sample` 条；upgrade 无
-//! 水位、每轮取最近 `upgrade_scan` 条 active episodic 窗口；merge 无
-//! 水位、每轮取最近 `merge_scan` 条 active 记忆窗口）。
+//! 升级级 [`lingtai_dream::upgrade_pass`]、归并级
+//! [`lingtai_dream::merge_pass`] 与衰减级 [`lingtai_dream::decay_pass`]
+//! （encode → audit → upgrade → merge → decay 同轮先后执行；audit 无
+//! 水位、每轮独立抽查 `audit_sample` 条；upgrade 无水位、每轮取最近
+//! `upgrade_scan` 条 active episodic 窗口；merge 无水位、每轮取最近
+//! `merge_scan` 条 active 记忆窗口；decay 纯规则无 LLM、每轮扫
+//! `decay_soft_days`/`decay_hard_days` 超龄窗口）。
 //!
 //! 稳态安静（M6）：merge 的 near_miss 对（`nm:`）与被否决对（`mj:`）、
 //! upgrade 的 false 簇（`ug:`）均记忆化进 dream_state——成员未变的轮次
-//! 整对/整簇剔除，全零报告不落事件、不出 info 日志，零重送 LLM。
+//! 整对/整簇剔除，全零报告不落事件、不出 info 日志，零重送 LLM。衰减级
+//! 同口径：地板短路纯计数与被否决硬提议跳过的稳态轮不落事件。
 //!
-//! 降级铁则：未配置 `llm.chat`（或配置非法）→ 起一次 warn 后调度器直接
-//! 返回（进程生命周期内配置不变，不进入循环，绝不刷屏）。轮失败
-//! （ChatClient 整轮不可达）→ warn，encode 水位不动，下一 tick 重试同一批；
-//! audit/upgrade/merge 无状态，下轮重新独立抽样/重扫窗口。
+//! 降级铁则：未配置 `llm.chat`（或配置非法）→ LLM 四级（encode/audit/
+//! upgrade/merge）跳过；**衰减级无 LLM 依赖、照常运行**（M7）——仅当
+//! 无 chat 且衰减级两参全 0 时调度器才起一次 warn 后直接返回（进程生命
+//! 周期内配置不变，不进入循环，绝不刷屏）。轮失败（ChatClient 整轮
+//! 不可达）→ warn，encode 水位不动，下一 tick 重试同一批；
+//! audit/upgrade/merge/decay 无状态，下轮重新独立抽样/重扫窗口。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,14 +32,16 @@ pub const ENCODE_BATCH: usize = 20;
 
 /// 启动 dream 调度循环（`tokio::spawn`，返回句柄便于测试 abort）。
 /// `schedule_secs` 钳 ≥1；首个 tick 立即触发（interval 语义），之后每
-/// `schedule_secs` 一轮（encode → audit → upgrade → merge 同轮）。无
-/// `llm.chat` 时不 spawn。
+/// `schedule_secs` 一轮（encode → audit → upgrade → merge → decay 同轮）。
+/// 无 `llm.chat` 时只跑衰减级（两级全 0 则整体不 spawn——单次 warn）。
 pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task::JoinHandle<()> {
     let lt = Arc::clone(&state.lt);
     let default_user = cfg.dream.default_user.clone();
     let audit_sample = cfg.dream.audit_sample;
     let upgrade_scan = cfg.dream.upgrade_scan;
     let merge_scan = cfg.dream.merge_scan;
+    let decay_soft_days = cfg.dream.decay_soft_days;
+    let decay_hard_days = cfg.dream.decay_hard_days;
     let schedule_secs = cfg.dream.schedule_secs.max(1);
     // 配置在进程生命周期内不变：客户端建一次复用；建不出来按"能力关闭"处理
     let chat: Option<Arc<ChatClient>> = cfg.llm.chat.as_ref().and_then(|c| {
@@ -47,12 +54,23 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
         }
     });
     tokio::spawn(async move {
-        let Some(chat) = chat else {
-            tracing::warn!(
-                schedule_secs,
-                "dream encode 跳过：未配置 llm.chat（单次提示；配置后重启生效）"
-            );
-            return;
+        let chat = match chat {
+            Some(chat) => Some(chat),
+            None => {
+                if decay_soft_days == 0 && decay_hard_days == 0 {
+                    tracing::warn!(
+                        schedule_secs,
+                        "dream 跳过：未配置 llm.chat 且衰减级关闭（单次提示；配置后重启生效）"
+                    );
+                    return;
+                }
+                tracing::warn!(
+                    schedule_secs,
+                    "dream LLM 四级跳过：未配置 llm.chat；衰减级无 LLM 依赖、照常运行\
+                     （单次提示；配置后重启生效）"
+                );
+                None
+            }
         };
         tracing::info!(
             schedule_secs,
@@ -60,79 +78,99 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
             audit_sample,
             upgrade_scan,
             merge_scan,
+            decay_soft_days,
+            decay_hard_days,
             "dream scheduler started"
         );
         let mut ticker = tokio::time::interval(Duration::from_secs(schedule_secs));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip); // 慢轮不补跑
         loop {
             ticker.tick().await;
-            match lingtai_dream::encode_pass(Arc::clone(&lt), &chat, &default_user, ENCODE_BATCH)
-                .await
+            if let Some(chat) = chat.as_ref() {
+                match lingtai_dream::encode_pass(Arc::clone(&lt), chat, &default_user, ENCODE_BATCH)
+                    .await
+                {
+                    Ok(rep) if rep.transcripts_scanned > 0 => tracing::info!(
+                        transcripts_scanned = rep.transcripts_scanned,
+                        memories_created = rep.memories_created,
+                        skipped_parse_fail = rep.skipped_parse_fail,
+                        skipped_llm_error = rep.skipped_llm_error,
+                        skipped_dup = rep.skipped_dup,
+                        "dream encode pass done"
+                    ),
+                    Ok(_) => {} // 水位之后无新 transcript：安静
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "dream encode pass failed; watermark unchanged; retry next tick"
+                    ),
+                }
+                // 纠错级：编码后同轮抽查（audit_sample=0 时 audit_pass 直接空转返回）
+                match lingtai_dream::audit_pass(Arc::clone(&lt), chat, audit_sample).await {
+                    // conflicts ⊆ checked：各桶之和 > 0 ⟺ 本轮实际抽到过样本
+                    Ok(rep) if sample_touched(rep) => tracing::info!(
+                        checked = rep.checked,
+                        conflicts = rep.conflicts,
+                        skipped_no_transcript = rep.skipped_no_transcript,
+                        skipped_parse_fail = rep.skipped_parse_fail,
+                        errors = rep.errors,
+                        "dream audit pass done"
+                    ),
+                    Ok(_) => {} // 抽不到 active episodic 样本（或 audit_sample=0）：安静
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "dream audit pass failed; stateless — resample next tick"
+                    ),
+                }
+                // 升级级：纠错后同轮（对账 → 窗口聚类 → 提议；upgrade_scan=0 时
+                // upgrade_pass 直接全零返回）
+                match lingtai_dream::upgrade_pass(Arc::clone(&lt), chat, upgrade_scan).await {
+                    Ok(rep) if upgrade_touched(rep) => tracing::info!(
+                        clusters_scanned = rep.clusters_scanned,
+                        proposals_created = rep.proposals_created,
+                        reconciled_archived = rep.reconciled_archived,
+                        skipped_dup = rep.skipped_dup,
+                        skipped_llm_error = rep.skipped_llm_error,
+                        skipped_parse_fail = rep.skipped_parse_fail,
+                        "dream upgrade pass done"
+                    ),
+                    Ok(_) => {} // 窗口无可升格簇（或 upgrade_scan=0）：安静
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "dream upgrade pass failed; stateless — rescan next tick"
+                    ),
+                }
+                // 归并级：升级后同轮（近邻对 → LLM 等价裁决 → 后入者置 conflict
+                // 待人工终审；merge_scan=0 时 merge_pass 直接全零返回）
+                match lingtai_dream::merge_pass(Arc::clone(&lt), chat, merge_scan).await {
+                    Ok(rep) if merge_touched(rep) => tracing::info!(
+                        pairs_scanned = rep.pairs_scanned,
+                        conflicts_flagged = rep.conflicts_flagged,
+                        near_misses = rep.near_misses,
+                        skipped_llm_error = rep.skipped_llm_error,
+                        skipped_parse_fail = rep.skipped_parse_fail,
+                        "dream merge pass done"
+                    ),
+                    Ok(_) => {} // 窗口无近邻对（或 merge_scan=0）：安静
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "dream merge pass failed; stateless — rescan next tick"
+                    ),
+                }
+            }
+            // 衰减级：merge 后同轮收尾（纯规则无 LLM——未配置 chat 也照跑，
+            // 与 LLM 四级的跳过逻辑区分；两参全 0 时 decay_pass 直接全零返回）
+            match lingtai_dream::decay_pass(Arc::clone(&lt), decay_soft_days, decay_hard_days).await
             {
-                Ok(rep) if rep.transcripts_scanned > 0 => tracing::info!(
-                    transcripts_scanned = rep.transcripts_scanned,
-                    memories_created = rep.memories_created,
-                    skipped_parse_fail = rep.skipped_parse_fail,
-                    skipped_llm_error = rep.skipped_llm_error,
-                    skipped_dup = rep.skipped_dup,
-                    "dream encode pass done"
+                Ok(rep) if decay_touched(rep) => tracing::info!(
+                    soft_decayed = rep.soft_decayed,
+                    hard_proposed = rep.hard_proposed,
+                    skipped_floor = rep.skipped_floor,
+                    "dream decay pass done"
                 ),
-                Ok(_) => {} // 水位之后无新 transcript：安静
+                Ok(_) => {} // 无超龄记忆 / 地板短路稳态 / 两参全 0：安静
                 Err(e) => tracing::warn!(
                     error = %e,
-                    "dream encode pass failed; watermark unchanged; retry next tick"
-                ),
-            }
-            // 纠错级：编码后同轮抽查（audit_sample=0 时 audit_pass 直接空转返回）
-            match lingtai_dream::audit_pass(Arc::clone(&lt), &chat, audit_sample).await {
-                // conflicts ⊆ checked：各桶之和 > 0 ⟺ 本轮实际抽到过样本
-                Ok(rep) if sample_touched(rep) => tracing::info!(
-                    checked = rep.checked,
-                    conflicts = rep.conflicts,
-                    skipped_no_transcript = rep.skipped_no_transcript,
-                    skipped_parse_fail = rep.skipped_parse_fail,
-                    errors = rep.errors,
-                    "dream audit pass done"
-                ),
-                Ok(_) => {} // 抽不到 active episodic 样本（或 audit_sample=0）：安静
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    "dream audit pass failed; stateless — resample next tick"
-                ),
-            }
-            // 升级级：纠错后同轮（对账 → 窗口聚类 → 提议；upgrade_scan=0 时
-            // upgrade_pass 直接全零返回）
-            match lingtai_dream::upgrade_pass(Arc::clone(&lt), &chat, upgrade_scan).await {
-                Ok(rep) if upgrade_touched(rep) => tracing::info!(
-                    clusters_scanned = rep.clusters_scanned,
-                    proposals_created = rep.proposals_created,
-                    reconciled_archived = rep.reconciled_archived,
-                    skipped_dup = rep.skipped_dup,
-                    skipped_llm_error = rep.skipped_llm_error,
-                    skipped_parse_fail = rep.skipped_parse_fail,
-                    "dream upgrade pass done"
-                ),
-                Ok(_) => {} // 窗口无可升格簇（或 upgrade_scan=0）：安静
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    "dream upgrade pass failed; stateless — rescan next tick"
-                ),
-            }
-            // 归并级：升级后同轮（近邻对 → LLM 等价裁决 → 后入者置 conflict
-            // 待人工终审；merge_scan=0 时 merge_pass 直接全零返回）
-            match lingtai_dream::merge_pass(Arc::clone(&lt), &chat, merge_scan).await {
-                Ok(rep) if merge_touched(rep) => tracing::info!(
-                    pairs_scanned = rep.pairs_scanned,
-                    conflicts_flagged = rep.conflicts_flagged,
-                    near_misses = rep.near_misses,
-                    skipped_llm_error = rep.skipped_llm_error,
-                    skipped_parse_fail = rep.skipped_parse_fail,
-                    "dream merge pass done"
-                ),
-                Ok(_) => {} // 窗口无近邻对（或 merge_scan=0）：安静
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    "dream merge pass failed; stateless — rescan next tick"
+                    "dream decay pass failed; stateless — rescan next tick"
                 ),
             }
         }
@@ -163,4 +201,10 @@ fn merge_touched(rep: lingtai_dream::MergeReport) -> bool {
         || rep.near_misses > 0
         || rep.skipped_llm_error > 0
         || rep.skipped_parse_fail > 0
+}
+
+/// 衰减级本轮是否实际做过事：有软降或硬提议才算（skipped_floor 纯计数
+/// 不算——常驻窗口的地板条不得让每 tick 出 info 日志/落事件，稳态安静）。
+fn decay_touched(rep: lingtai_dream::DecayReport) -> bool {
+    rep.soft_decayed > 0 || rep.hard_proposed > 0
 }

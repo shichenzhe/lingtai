@@ -40,8 +40,8 @@ keep = 24
 # 非 TEI 形状的内网 rerank 服务暂不支持（defer）——不配置本段即不精排，不阻塞。
 
 # dream 离线固化（M2，整段可选）：周期把 transcripts 编码为 episodic 记忆，
-# 并随机抽查既有记忆对照底账纠错；未配置 [llm.chat] 时 dream 自动跳过
-# （启动单次 warn，不刷屏）
+# 并随机抽查既有记忆对照底账纠错；未配置 [llm.chat] 时 LLM 四级自动跳过
+# （启动单次 warn，不刷屏）——衰减级纯规则无 LLM，照常运行
 # [dream]
 # schedule_secs = 3600      # dream 调度间隔（秒）
 # default_user = "default"  # 编码产出的默认 scope 用户（personal:<user>）
@@ -50,6 +50,12 @@ keep = 24
 #                           # （M5；0 = 关闭升级级含批准对账）
 # merge_scan = 1000         # 归并级每轮扫描的最近 active 记忆窗口条数
 #                           # （M5；等价对后入者置 conflict 待人工终审；0 = 关闭）
+# decay_soft_days = 90      # 衰减级软降阈值（天，M7）：unaccessed 超此天数 →
+#                           # confidence ×0.9（地板 0.1；user/feedback 永不衰减；
+#                           # 0 = 关软级）
+# decay_hard_days = 180     # 衰减级硬提议阈值（天，M7）：unaccessed 超此天数且
+#                           # confidence <0.2 → conflict 提议人工裁决（永不自动
+#                           # 归档；两参全 0 = 整级关闭）
 
 # 检索加权（M5，整段可选；缺省即温和启用 0.2/0.2/τ30）：hybrid 融合分
 # （及纯 BM25 降级路径分）乘 1 + w_r·exp(-距上次访问天数/τ) + w_c·confidence

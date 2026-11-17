@@ -50,7 +50,9 @@ pub struct LlmCfg {
 /// 升级级（M5-T2）接 `upgrade_scan`（每轮同轮扫描的最近 active
 /// episodic 窗口条数，0 = 关闭升级级含批准对账）；归并级（M5-T3）接
 /// `merge_scan`（每轮同轮扫描的最近 active 记忆窗口条数，0 = 关闭
-/// 归并级）。
+/// 归并级）；衰减级（M7）接 `decay_soft_days`/`decay_hard_days`（软降/
+/// 硬提议的未访问天数阈值，单键 0 = 关该级，两参全 0 = 整级关闭——
+/// 衰减级纯规则无 LLM，未配置 `llm.chat` 时也照常运行）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default)]
 pub struct DreamCfg {
@@ -65,6 +67,12 @@ pub struct DreamCfg {
     pub upgrade_scan: usize,
     /// 归并级每轮扫描的最近 active 记忆窗口条数（无水位；0 = 关闭归并级）。
     pub merge_scan: usize,
+    /// 衰减级软降阈值（天）：unaccessed 超此天数 → confidence ×0.9
+    /// （地板 0.1；user/feedback 永不衰减）。0 = 关闭软级。
+    pub decay_soft_days: u64,
+    /// 衰减级硬提议阈值（天）：unaccessed 超此天数且 confidence <0.2 →
+    /// 置 conflict 提议人工裁决（永不自动归档）。0 = 关闭硬级。
+    pub decay_hard_days: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -187,6 +195,8 @@ impl Default for DreamCfg {
             audit_sample: 20,
             upgrade_scan: 2000,
             merge_scan: 1000,
+            decay_soft_days: 90,
+            decay_hard_days: 180,
         }
     }
 }
@@ -247,7 +257,9 @@ pub fn log_llm_capabilities(cfg: &ServeConfig) {
         Some(c) => {
             tracing::info!(model = %c.model, base_url = %c.base_url, "llm.chat ready");
         }
-        None => tracing::warn!("dream 将跳过：未配置 llm.chat"),
+        None => {
+            tracing::warn!("dream LLM 四级将跳过：未配置 llm.chat（衰减级无 LLM 依赖，照常运行）")
+        }
     }
     match &cfg.llm.embedding {
         Some(c) => {
@@ -374,7 +386,8 @@ fn pg_dump_available() -> bool {
 
 /// 启动服务：按 `[storage]` 工厂开门面（缺省 sqlite / postgres 显式，
 /// M3-4）→ 组装 router → `axum::serve`；后台 `tokio::spawn` 备份循环与
-/// dream 调度器（未配置 llm.chat 时 dream 单次 warn 后跳过）。
+/// dream 调度器（未配置 llm.chat 时 LLM 四级单次 warn 后跳过、衰减级
+/// 照常运行）。
 /// 优雅退出（M4-C1）：SIGINT/SIGTERM → 停止接入新请求、在途请求排空
 /// （`SHUTDOWN_DRAIN_SECS` 超时后放弃等待强退——runtime 收尾切断连接）；
 /// 排空完成或超时后 `run` 返回，进程以退出码 0 结束。排空期内第二个
