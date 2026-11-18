@@ -43,6 +43,7 @@ fn spawn_authed_serve(rt: &tokio::runtime::Runtime, data: &Path) -> String {
         let app = build_router_with_auth(
             AppState {
                 lt,
+                governance: lingtai_serve::governance::GovernanceGate::default(),
                 mcp: MemServer {
                     backend,
                     default_scope: "personal:default".into(),

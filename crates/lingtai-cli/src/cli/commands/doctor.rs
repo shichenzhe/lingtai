@@ -311,6 +311,7 @@ mod tests {
         });
         let app = build_router(AppState {
             lt,
+            governance: lingtai_serve::governance::GovernanceGate::default(),
             mcp: MemServer {
                 backend,
                 default_scope: "personal:default".into(),
@@ -445,6 +446,7 @@ mod tests {
         let app = build_router_with_auth(
             AppState {
                 lt,
+                governance: lingtai_serve::governance::GovernanceGate::default(),
                 mcp: MemServer {
                     backend,
                     default_scope: "personal:default".into(),

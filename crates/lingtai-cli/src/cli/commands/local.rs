@@ -168,6 +168,7 @@ mod tests {
         std::mem::forget(dir); // 测试进程内保活数据目录
         let app = build_router(AppState {
             lt: Arc::clone(&lt),
+            governance: lingtai_serve::governance::GovernanceGate::default(),
             mcp: MemServer {
                 backend: Arc::new(DirectBackend {
                     lt,
@@ -218,6 +219,7 @@ mod tests {
         let app = build_router_with_identities(
             AppState {
                 lt,
+                governance: lingtai_serve::governance::GovernanceGate::default(),
                 mcp: MemServer {
                     backend,
                     default_scope: "personal:default".into(),
@@ -403,6 +405,7 @@ mod tests {
         let app = build_router_with_auth(
             AppState {
                 lt: Arc::clone(&lt),
+                governance: lingtai_serve::governance::GovernanceGate::default(),
                 mcp: MemServer {
                     backend: Arc::new(DirectBackend {
                         lt,

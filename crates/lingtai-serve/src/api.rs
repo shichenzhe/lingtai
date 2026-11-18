@@ -901,6 +901,18 @@ async fn upsert_by_source(
                 Ok(UpsertAction::Updated(updated))
             }
             None => {
+                // 写入门禁（M12，spec §12.8-3 / R-M12-2）：命中
+                // `[governance] require_approval` 的新写入落 pending 进人工
+                // 审核（watch push 是唯一现状直落 active 的写入面——本分支
+                // 即门禁的功能落点）；未命中保持现状 active。update 分支与
+                // PATCH 同属"编辑既有"（版本链可回滚），不设门。REST save /
+                // MCP mem_add 经 DirectBackend 恒落 pending（M1 审核队列
+                // 语义），门禁对那两面天然满足。
+                let status = if st.governance.requires_approval(&scope) {
+                    MemoryStatus::Pending
+                } else {
+                    MemoryStatus::Active
+                };
                 let m = lt
                     .add(NewMemory {
                         type_,
@@ -908,7 +920,7 @@ async fn upsert_by_source(
                         title: req.title.clone(),
                         body: req.body.clone(),
                         confidence: 0.6,
-                        status: MemoryStatus::Active,
+                        status,
                         tags: req.tags.clone(),
                         sources: vec![req.source.clone()],
                     })
@@ -941,6 +953,9 @@ async fn upsert_by_source(
                     "id": m.id,
                     "created": created,
                     "skipped_stale": skipped_stale,
+                    // M12：落点状态如实透出（门禁命中的新写入 = pending）——
+                    // 只增键，watch 客户端按既有三键消费不受影响
+                    "status": m.status.as_str(),
                 })),
             )
                 .into_response()

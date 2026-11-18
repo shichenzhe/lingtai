@@ -12,6 +12,7 @@ pub mod api;
 pub mod auth;
 pub mod backup;
 pub mod dream_sched;
+pub mod governance;
 pub mod ui;
 
 use std::collections::HashMap;
@@ -39,6 +40,8 @@ pub struct ServeConfig {
     pub llm: LlmCfg,
     pub dream: DreamCfg,
     pub search: SearchCfg,
+    /// 写入门禁（M12，spec §12.8-3；整段可缺省 = 空列表 = 现状直通）。
+    pub governance: governance::GovernanceCfg,
 }
 
 /// 多用户 token 身份配置（`[auth]` 段，M9-T1，整段可选；R-M9-1：凭据
@@ -251,10 +254,13 @@ impl Default for DreamCfg {
     }
 }
 
-/// 组装态：core 门面 + MCP 工具服务器（DirectBackend 直连）。
+/// 组装态：core 门面 + MCP 工具服务器（DirectBackend 直连）+ 写入门禁
+/// （M12：`[governance] require_approval` 编译后的匹配器；缺省空门 =
+/// 恒 false 直通，见 [`governance`]）。
 pub struct AppState {
     pub lt: Arc<Lingtai>,
     pub mcp: MemServer,
+    pub governance: governance::GovernanceGate,
 }
 
 impl Clone for AppState {
@@ -265,6 +271,7 @@ impl Clone for AppState {
                 backend: Arc::clone(&self.mcp.backend),
                 default_scope: self.mcp.default_scope.clone(),
             },
+            governance: self.governance.clone(),
         }
     }
 }
@@ -596,6 +603,15 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     // （现状兼容）；空串 = 配置错误，明确报错退出（"配了却等于没配"是
     // 最糟状态）；多用户两源同 token 冲突同样启动报错
     let identities = effective_auth_identities(&cfg)?;
+    // 写入门禁（M12，spec §12.8-3）：条目解析失败的配置错误启动明确报错；
+    // 空门 = 现状直通（零漂移），不开日志
+    let governance = governance::GovernanceGate::build(&cfg.governance)?;
+    if !cfg.governance.require_approval.is_empty() {
+        tracing::info!(
+            patterns = ?cfg.governance.require_approval,
+            "governance require_approval enabled: gated new writes land pending for review"
+        );
+    }
     // 向量召回 / 精排（M2-9）：按配置注入门面。降级铁则：段缺失=能力关闭；
     // 配置非法（如坏 URL）按能力关闭处理（单次 warn，不阻断启动）。
     if let Some(c) = &cfg.llm.embedding {
@@ -634,6 +650,7 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     });
     let state = AppState {
         lt,
+        governance,
         mcp: MemServer {
             backend,
             default_scope,
@@ -1126,6 +1143,7 @@ mod tests {
             });
             let app = build_router(AppState {
                 lt: Arc::clone(&lt),
+                governance: governance::GovernanceGate::default(),
                 mcp: MemServer {
                     backend,
                     default_scope: "personal:default".into(),

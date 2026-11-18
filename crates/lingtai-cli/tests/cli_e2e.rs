@@ -17,6 +17,7 @@ fn test_state(dir: &std::path::Path) -> AppState {
     });
     AppState {
         lt,
+        governance: lingtai_serve::governance::GovernanceGate::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),

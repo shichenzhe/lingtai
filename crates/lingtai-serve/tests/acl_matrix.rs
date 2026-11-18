@@ -86,6 +86,7 @@ async fn seeded_state(dir: &Path) -> AppState {
     });
     AppState {
         lt,
+        governance: lingtai_serve::governance::GovernanceGate::default(),
         mcp: MemServer {
             backend,
             default_scope: "team:x".into(),
@@ -812,6 +813,7 @@ async fn actor_header_still_effective_in_no_auth_mode() {
     });
     let app = build_router(AppState {
         lt,
+        governance: lingtai_serve::governance::GovernanceGate::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),

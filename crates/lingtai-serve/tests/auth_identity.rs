@@ -66,6 +66,7 @@ fn test_state(dir: &Path) -> AppState {
     });
     AppState {
         lt,
+        governance: lingtai_serve::governance::GovernanceGate::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),

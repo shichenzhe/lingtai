@@ -64,6 +64,7 @@ fn test_state(dir: &Path) -> AppState {
     });
     AppState {
         lt,
+        governance: lingtai_serve::governance::GovernanceGate::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),
@@ -1186,6 +1187,7 @@ fn ui_state(dir: &Path) -> (Arc<Lingtai>, axum::Router) {
     });
     let app = build_router(AppState {
         lt: lt.clone(),
+        governance: lingtai_serve::governance::GovernanceGate::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),
@@ -1835,6 +1837,7 @@ fn state_with_embedder(dir: &Path, embedder: Option<Embedder>) -> (Arc<Lingtai>,
     });
     let app = build_router(AppState {
         lt: lt.clone(),
+        governance: lingtai_serve::governance::GovernanceGate::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),
@@ -2665,6 +2668,7 @@ async fn patch_and_status_guard_archived_atomically() {
     });
     let app = build_router(AppState {
         lt: lt.clone(),
+        governance: lingtai_serve::governance::GovernanceGate::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),
