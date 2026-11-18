@@ -1,0 +1,444 @@
+# LingTai（灵台）当前实现方案 — design.md
+
+> **本文档定位**：M1→M13 十三个里程碑落地后的**实现现状全景**（截至 2026-11-19，main @ 1956270）。历史演进与逐项裁决见 `docs/superpowers/specs/2026-11-15-agent-memory-hub-design.md`（权威 spec，含 §12.1–12.9 各里程碑修订）与 `.superpowers/sdd/*/progress.md`（SDD 账本）；本文档回答"系统现在长什么样、怎么部署怎么用、哪些边界是冻结的"。
+>
+> **快速数字**：4 个 crate + 1 个集成目录；7 张核心表 + 向量表（migrations v1..v7）；REST 18 API 路由 + 10 UI 路由 + MCP 4 工具；CLI 15 个子命令；dream 6 个 pass；554 个测试 / 7 个验收脚本全绿。
+
+---
+
+## 1. 项目定位与设计原则
+
+LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨电脑、跨 Agent 共享上下文/记忆/经验，团队内部按 scope 共享。Agent 经 MCP 接入读写；人经 Web UI（零 JS）与 REST 审核治理；LLM 全部走**自部署**端点（vLLM/OpenAI 兼容 chat、Embedding、TEI 形状 Reranker 分别独立配置），零外部 SaaS 依赖。
+
+设计原则（推导自痛点，见 spec §2）：
+
+1. **底账可审计**——记忆全部落库可追溯，版本链可回滚，一切动作进 events 审计流。
+2. **机器写入不直接生效**——Agent/LLM 产出一律 pending，人批准后才 active（防投毒是一等公民，后续以 require_approval 把门禁扩到直通面）。
+3. **逃生舱**——Markdown 导出 + 纯 SQLite 单文件，任何时候数据不属于系统。
+4. **降级铁则**——LLM 未配置 = 能力关闭不报错；检索在无向量态退化为纯 BM25；L0 摘要在端点不可用时 gen 照常出其余段。
+5. **双后端等价**——同一套行为语义在 SQLite 与 PostgreSQL 上逐测试等价（含检索、过滤、迁移）。
+
+## 2. 总体架构
+
+### 2.1 Workspace 拓扑
+
+```
+lingtai/
+├── crates/
+│   ├── lingtai-core     # 存储抽象 + 领域内核（无 axum/tokio 依赖面）
+│   │   ├── backend.rs   #   StoreBackend async trait（21+ 方法）+ TimeRange/ScopeSel/Role 等
+│   │   ├── sqlite.rs    #   rusqlite + on_blocking_pool；PRAGMA user_version 迁移账
+│   │   ├── pg.rs        #   sqlx（无宏）；schema_migrations 迁移账；pgvector HNSW
+│   │   ├── lib.rs       #   Lingtai 门面：hybrid_search/加权/explain/行级过滤谓词
+│   │   ├── vector.rs    #   rrf_fuse(a,b,k)/cosine/recency_boost/weighted_score 纯函数
+│   │   ├── redact.rs    #   16+ 敏感模式正则库 redact_text(&str) -> (String, usize)
+│   │   ├── index.rs     #   tantivy BM25 索引（不存 confidence）
+│   │   ├── model.rs     #   Memory/MemoryType/MemoryStatus/Transcript/Event + validate
+│   │   └── export.rs    #   Markdown 逃生舱导出
+│   ├── lingtai-mcp      # MCP 双传输：DirectBackend(stdio) / RestBackend(http)
+│   │                    #   工具面仅 4 个：mem_search/mem_get/mem_add/mem_capture（wire 冻结）
+│   ├── lingtai-serve    # axum：REST + /mcp streamable-http + 零 JS UI + auth +
+│   │                    #   备份调度 + dream_sched（六 pass 编排）+ governance + l0
+│   ├── lingtai-dream    # 六 pass：encode/audit/upgrade/merge/profile/decay
+│   │                    #   （lt:e:/lt:profile:/nm:/mj:/pf: 系指针与水位键）
+│   └── lingtai-cli      # lingtai 二进制（15 子命令）
+├── integrations/claude-code/   # hooks：session-start / session-end / precompact
+├── scripts/                    # accept-m1..m9 验收脚本（7 个）+ cleanup-tmp.sh
+├── config.example.toml         # 单机示例（冻结：零生效键）
+└── config.server.example.toml  # PG 团队部署模板
+```
+
+### 2.2 运行模式与端口
+
+| 模式 | 命令 | 存储 | 说明 |
+|---|---|---|---|
+| 单机 serve | `lingtai serve` | 缺省 SQLite（`data_dir`） | 全功能本机跑 |
+| 团队 serve | `lingtai serve --config server.toml` | `[storage] backend="postgres"` | pgvector + pg_dump 备份 |
+| 本地网关 | `lingtai local` | 纯 REST 客户端 | **8421** 挂 streamable-http MCP（RestBackend 同 stdio 面），Claude Code 本机接入点；不做存储 |
+| 双机同步 | `lingtai watch` | 本地 SQLite ↔ serve | 定时 pull+push 对账同步 |
+
+serve 缺省端口 **8420**；local 网关 **8421**。watch 的 `interval_secs` 客户端配置。
+
+### 2.3 技术选型（为什么）
+
+- **rusqlite + sqlite-vec 0.1.9**：单机零配置；vec0 虚表（MATCH/k 语法、无 OR REPLACE、不能 ORDER BY distance、零向量须 NULL——这些限制都已内化到实现）。
+- **sqlx + pgvector（pg16, HNSW, `<=>` 余弦）**：团队规模 + SQL 下推过滤（scope/ACL/时间全部推进 WHERE）。
+- **tantivy 保留做 BM25**：即使全 PG 部署，词法索引仍是 tantavity（中文友好、进程内、不依赖 PG 全文插件）；查询侧**空格分块**规避 QueryParser 短语语义（整句自然语言会零命中——M11 eval 实测教训）。
+- **axum + 零 JS UI**：审核页不需要前端构建链；html_escape 全覆盖。
+- **tokio 全异步**；rusqlite 经 `on_blocking_pool` 隔离。
+
+## 3. 数据模型
+
+### 3.1 七张核心表（SQLite DDL 权威形态，PG 同形）
+
+```sql
+memories (
+  id TEXT PRIMARY KEY,            -- ULID
+  type TEXT NOT NULL,             -- episodic | semantic | procedural | user | feedback
+  scope TEXT NOT NULL,            -- personal:<user> | team:<name> | project:<name> ...
+  title TEXT, body TEXT NOT NULL,
+  confidence REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL,           -- pending | active | conflict | archived
+  tags TEXT NOT NULL DEFAULT '[]',    -- JSON 数组
+  sources TEXT NOT NULL DEFAULT '[]', -- JSON 数组（溯源指针，dream 写 lt: 系指针）
+  created_at TEXT NOT NULL,       -- RFC3339 纳秒定宽 Z（字典序=时间序）
+  modified_at TEXT NOT NULL,      -- 审核/编辑/set_status 均刷新
+  last_accessed_at TEXT           -- 检索命中 touch_accessed 刷新（recency 因子输入）
+);
+memory_versions (                 -- 版本链（编辑/审核/回滚全留快照）
+  id INTEGER PRIMARY KEY, memory_id REFERENCES memories(id),
+  version_no INTEGER NOT NULL, snapshot TEXT NOT NULL,  -- JSON 全量快照
+  actor TEXT NOT NULL,            -- human:<user> | dream | sync:<machine> ...
+  reason TEXT, at TEXT NOT NULL
+);
+transcripts (                     -- Agent 会话原文（dream encode 的原料）
+  id TEXT PRIMARY KEY, machine TEXT, project TEXT, session_id TEXT,
+  agent TEXT, content TEXT NOT NULL, at TEXT NOT NULL
+  -- 唯一索引 (machine, session_id)：同会话重捕获 = DELETE+INSERT 整体替换
+  -- 无 scope 列：L0 摘要因此是全局口径
+);
+events (                          -- 审计流（append-only）
+  id TEXT PRIMARY KEY, kind TEXT, actor TEXT, payload TEXT, at TEXT NOT NULL
+);
+scope_acl (                       -- v6，M9：显式 ACL 行
+  scope TEXT NOT NULL, "user" TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('reader','writer','admin')),
+  PRIMARY KEY (scope, "user")
+);
+dream_state (                     -- v3：KV 水位/memo 表（sqlite TEXT kv / pg 同形）
+  key TEXT PRIMARY KEY, value TEXT NOT NULL
+  -- 已用键：encode 游标、audit 抽样游标、nm:/mj: 归并记忆、
+  --          generation:watermark、decay_cursor、pf:<user> 画像输入水位
+);
+gen_cache (                       -- v7，M13：服务端生成物缓存（当前仅 L0）
+  cache_key TEXT PRIMARY KEY,     -- 服务端常量派生（如 "l0:s=8:l=15"），无用户输入面
+  payload TEXT NOT NULL,          -- 已脱敏已钳行的摘要 JSON
+  fingerprint TEXT NOT NULL,      -- FNV-1a 64：所选 N 行 (id,content) 哈希 + N
+  updated_at TEXT NOT NULL
+);
+```
+
+向量存储（不在核心七表内）：SQLite 侧 `mem_vec` vec0 虚表（v5 迁移建，维度=open 时锁定的 DEFAULT_DIMS=1024，bge-m3 口径）；PG 侧 `memory_vectors`（v4）+ HNSW 索引。
+
+### 3.2 迁移账 v1..v7
+
+| 版本 | 内容 |
+|---|---|
+| v1 | 四张核心表（memories/memory_versions/transcripts/events） |
+| v2 | transcripts 按 (machine, session_id) 去重 + 唯一索引（清偿 M1 裁定债） |
+| v3 | dream_state 水位表 |
+| v4 | PG memory_vectors + pgvector 扩展/索引 |
+| v5 | SQLite mem_vec vec0 虚表 |
+| v6 | scope_acl |
+| v7 | gen_cache |
+
+SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手写迁移）。**自愈教义**：connect/open 时版本账 ≥N 而表缺失 → info 日志 + 补建**空表**（幂等；数据不恢复——v6 scope_acl、v7 gen_cache 适用；README 与 spec 均注明）。
+
+### 3.3 记忆状态机与生命周期
+
+```
+            ┌────────── human 批准（/review 或 POST status）──────────┐
+新建写入 ──> pending ────────────────────────────────────────────────> active
+              ^  ^                                                   │
+              │  │                                                   ├─ dream audit/merge 等价对 ──> conflict（人工终审）
+              │  │ dream encode/upgrade/profile 产出一律 pending      │ ├─ decay 硬提议（180d 且 conf<0.2）──> conflict
+              │  └── require_approval 命中的直通写入                  │ └─ 人工归档 ──> archived
+              └──────────────────────── 版本链 rollback 可回任意快照 ──┘
+```
+
+- **机器写入永不直接 active**（REST save、MCP mem_add、dream 全部 pass 的产出均 pending）——唯一例外见 §8 require_approval 的语义说明。
+- 每次编辑（PATCH）、状态翻转（status）、回滚（rollback）都追加 memory_versions 快照；actor 记录身份（`human:<user>` / `dream` / `sync:<machine>`）。
+- user/feedback 型永不参与 decay（画像原料的稳定性保证）。
+
+## 4. Scope 与访问控制
+
+### 4.1 scope 命名空间
+
+- `personal:<user>`：**私有默认**——仅本人（及超管）可见可写；显式 ACL 行可开放。
+- `team:<name>`：**认证读者默认**——任何已认证用户可读；写需 writer/admin。
+- 其它（`project:<x>` 等）：同 team 语义。
+- 超管（admins 列表 / auth_token 的 "default"）旁路一切 scope ACL。
+
+### 4.2 行级过滤谓词（跨库读收口，M10）
+
+列表/检索在 SQL 层注入（SQLite LIKE / PG 等价）：
+
+```sql
+(scope NOT LIKE 'personal:%'
+ OR scope = :me
+ OR scope IN (SELECT scope FROM scope_acl WHERE "user" = :me))
+```
+
+要点：超管跳过；无鉴权模式跳过（=现状全可见）；**显式 ACL 行覆盖 personal 默认**（IN 子句即覆盖路径）；SQLite 的 LIKE 对 ASCII 默认大小写不敏感——因此用 `substr(scope,1,:n)=:p` 字节精确比较规避陷阱。hybrid 检索两路（BM25/knn）over-fetch 后在融合前用同语义内存谓词过滤。
+
+### 4.3 scope 前缀语法（M11）
+
+`?scope=team:eng*` 尾星 = 前缀递归（命中 `team:eng`、`team:engops`...）；无尾星 = 精确等值。空星/纯星 → 400。REST 列表/检索、MCP `mem_search` 的 scope 参数同语法（值内语法，不动 wire）。
+
+### 4.4 ACL 管理
+
+`/api/acl`（GET 列表 / PUT·DELETE `/api/acl/{scope}`）**仅超管**（v1 简化裁定）。UI `/acl` 页同权。
+
+## 5. 认证（三形态，逐级增强，向后兼容）
+
+| 形态 | 配置 | 身份 |
+|---|---|---|
+| 无鉴权（缺省） | 不写 auth 键 | 全开放（内网信任期；x-lingtai-actor 头仅作显示名） |
+| 单 token | `[server] auth_token = "..."` | 恒映射超管 **"default"** |
+| 多用户 | `[auth] tokens` map + `admins = [...]` | token→username；admins 内为超管，其余普通用户 |
+
+- **三通道**：`Authorization: Bearer <t>` / `X-Lingtai-Token: <t>` 头；浏览器任意页 `?token=<t>` 一次即换 **HttpOnly SameSite=Lax** cookie。
+- token 比较走**常量时间**（XOR fold）；同 token 双源配置启动报错；空串 auth_token 启动报错（配置错误不得静默）。
+- username 白名单 `^[a-z0-9][a-z0-9_-]{0,31}$`；token 白名单 `[A-Za-z0-9-._~+/=]`。
+- **401（未认证）/ 403（已认证无权）** 语义严格区分。
+- 凭据属部署层：改配置重启生效（不做热加载）。
+- **/mcp 直连**：多用户模式下**仅超管**（普通用户直连 /mcp 会以超管身份绕过 ACL——M9 裁定封死，403）；普通用户 Agent 走 local 网关（8421，持该用户 token 的 REST 身份）或 REST。
+
+## 6. 检索子系统（hybrid）
+
+### 6.1 流水线（`Lingtai::hybrid_search`）
+
+```
+query ──┬─> tantivy BM25（空格分块查询）──候选 ids──┐
+        │                                           ├─ 融合前过滤：行级 ACL 谓词（内存版）
+        └─> 向量 knn（pgvector HNSW <=> SQL 下推     │   + scope（精确/前缀）+ 时间区间
+            / sqlite-vec MATCH k 逐候选）──候选────┘   （pgvector 侧 WHERE 全下推）
+                          ↓
+              RRF 融合：score = 1/(k+rank_bm25) + 1/(k+rank_vec)，k 可配缺省 60
+                          ↓
+              加权：final = rrf × (1 + w_r·exp(-Δdays/τ) + w_c·confidence)
+                    Δdays 基于 last_accessed_at（检索命中 touch 刷新）
+                          ↓
+              （可选）TEI 形状 Reranker 精排：POST {base}/rerank {query,texts}→[{index,score}]
+                          ↓
+              截断 limit 返回
+```
+
+- **over-fetch CAP** = `min(200, max(30, 3×limit))`：scope/时间过滤在途时两路扩窗，过滤在融合前做，截断语义与 M10 教义一致（极端同分挤占下界内项仍可能被截——窗口式过滤的固有边界，有专测实证扩窗有效性）。
+- 降级：无 `[llm.embedding]` → 纯 BM25；无 reranker → 不精排；向量维度须与模型一致（`dims` 缺省 1024）。
+- **explain**：`/api/search?explain=1` 每条命中附 `{bm25_rank?, vec_rank?, rrf, recency_boost?, confidence_w, final}`（降级路缺哪路字段就缺失；恒等式 final=rrf×(1+boost+w_c×conf) 测试锁定）。REST-only 可选参数。
+
+### 6.2 参数与校准缺省（M12 eval 矩阵落定）
+
+`[search]`：`recency_weight=0.1`、`confidence_weight=0.0`、`recency_tau_days=30`、`rrf_k=60`。
+
+校准结论（synth-zh-100 / seed 42 实测，README 调优指南有全表）：
+- 权重全关（0/0）是 eval 全局最优，但冻结的 accept-m5 §1 断言"缺省 recency 加权在位"→ 取冻结兼容域内最优 **0.1/0**（R-M12-5）。
+- **w_c 是实测有害因子**：0.1 即压词法 recall@5 至 ~0.84。
+- **k×权重交互**：k=600 + 0.2/0.2 时 R@5 塌到 ~0.41；单独 k=1/600 在权重全关下无影响。改参数用 eval 同 seed A/B（`LINGTAI_EVAL_EXTRA_TOML` 注入 `[search]` 段）。
+
+### 6.3 时间过滤（M13）
+
+- `GET /api/memories` 与 `GET /api/search` 可选 `since` / `until`：RFC3339 **必须带时区**，非法/无时区 → 400；**闭区间**；作用列 **created_at**（记忆形成时间——modified_at 受审核/touch 干扰，非业务时间）。
+- 时区归一：入参归一到 UTC 定宽串再参数化绑定（全程参数化，无注入面）；+08:00 与 Z 同时刻同结果（双后端实测）。
+- 亚 µs 边缘：PG timestamptz 编码截断到 µs，SQLite ns 字典序精确 → since 侧 PG 绑定层**向上取整到下一 µs**，两后端、两路（knn/BM25）同判（M13-TaskA-R1；代价是亚 µs 滑窗内行被一致排除，契约文档注明）。
+- MCP `mem_search` **不加**时间参数（wire 冻结，沿 explain 的 REST-only 先例）。
+
+## 7. Dream 离线固化管道（六 pass，`lingtai-dream`）
+
+调度（`dream_sched`，`[dream] schedule_secs = 3600` 缺省）同轮顺序：
+
+```
+encode → audit → upgrade → merge → profile → decay
+```
+
+无 `[llm.chat]` 时 LLM 级自动跳过（启动单次 warn 不刷屏）；decay 纯规则照常。**redact 默认开**（`[dream] redact = true`，M11）：LLM 输入侧 + 产出 body 双重过滤，报告计 redacted 数；false=直通（有测试两态）。
+
+| pass | 干什么 | 幂等/水位手法 |
+|---|---|---|
+| **encode** | transcripts → LLM 编码为 **pending episodic** 记忆（个人 scope `personal:<default_user>`；输入超长按字符截断 24k） | transcripts 游标；同会话重捕获（DELETE+INSERT）天然去重 |
+| **audit** | 每轮随机抽查 `audit_sample=20` 条 active episodic 对照底账纠错（ hallucination 防线） | 抽样游标 |
+| **upgrade**（M5） | episodic → semantic 提炼：LLM 判可泛化 → 产 pending semantic + `lt:e:<源id>` 指针入 sources；批准后**对账归档**原 episodic（type-guard：仅 episodic 被归档，防误伤） | `lt:e:` 指针；对账扫描只认 semantic 型 + lt:e: 前缀（`lt:profile:` 不入扫描——M12 隔离裁定） |
+| **merge**（M5） | 等价对检测 → **后入者置 conflict** 待人工终审（永不自动合并删除） | `nm:`/`mj:` memoization + `generation:watermark` 双因素防"修改后复活"（水印代际变了就重检） |
+| **profile**（M12，第六级） | 聚合 `personal:<default_user>` 的 **user/feedback 型 active** 记忆（排除画像件自身防自引用）→ LLM 中文归纳 → `lt:profile:<default_user>` 单键 upsert 的 **pending user 型画像**（内容不变 no-op；同 id 版本链可回滚；事件 `dream.profile`） | `pf:<user>` 输入水位（max modified_at——set_status 刷 modified_at 故状态翻转也推进水位）；memo 仅在归纳落定后写（失败轮重试） |
+| **decay**（M7） | 软衰减：`decay_soft_days=90` 未访问 → confidence ×0.9（地板 0.1）；硬提议：`decay_hard_days=180` 且 confidence<0.2 → conflict 提议人工裁决（**永不自动归档**）；user/feedback 型豁免 | `decay_cursor` 水位；事件 payload 附 soft_decayed/hard_proposed 明细列表（各截断 100+溢出计数） |
+
+- `/api/stats` 的 dream 段恒五键（encode/audit/upgrade/merge/decay——accept-m7 冻结断言锁定）；`dream.profile` 经 events_tail 可见（R-M12-8）。
+- `[dream] profile = false` 跳过画像级（缺省 true）；`audit_sample/upgrade_scan/merge_scan` 为 0 时对应级关闭。
+
+## 8. 写入路径与治理
+
+### 8.1 写入面全景（谁能写、落什么状态）
+
+| 入口 | 落点 |
+|---|---|
+| REST `POST /api/memories`（save） | 恒 **pending**（M1 审核契约；accept-m5 锁定） |
+| MCP `mem_add`（直连 / 网关） | 恒 **pending**（同上，direct.rs 硬编码） |
+| dream encode/upgrade/profile 产出 | 恒 **pending**（系统提议进审核队列） |
+| REST `POST /api/memories/upsert-by-source` **新 source 分支** | **唯一可直落 active 的写入面**（watch 同步的 mtime 仲裁语义所需）——被 require_approval 门禁收口（见下） |
+| 同端点 update 分支 / `PATCH`（编辑既有） | 保持旧状态（编辑走版本链可回滚，不设门——R-M12-2） |
+| `POST /{id}/status` / rollback | 人工裁决动作本身 |
+| UI 表单 | 全部是编辑/裁决/回滚（无新建表单） |
+| `POST /api/capture` / MCP `mem_capture` | transcripts/事件（非记忆写入） |
+
+### 8.2 require_approval 写入门禁（M12）
+
+```toml
+[governance]
+require_approval = ["team:*"]   # scope 前缀列表；缺省空 = 现状直通（零漂移）
+```
+
+- 前缀语义与检索尾星一致（`team:*` 命中 `team:eng`）；空串/纯星条目**启动报错**。
+- 命中的**新写入**（功能落点 = upsert-by-source 新 source / watch push）落 **pending** 进人工审核——防投毒：团队 scope 的同步写入不再免审。
+- **超管同受门**（治理开关不分身份）；REST save/MCP mem_add 本就恒 pending（门禁对它们是语义冗余，README 讲清"门禁面向直通面"）。
+- watch 命中门禁：push 落 pending，pull 只拉 active → 批准前暂不同步（治理预期行为，README 注明）。
+- 旁路矩阵（13 入口逐一验证）：无旁路、无过度——全库生产代码唯一 `MemoryStatus::Active` 新建点就是被门的 upsert 分支；dream 系统写入不经 REST、不受用户门禁波及，用户也无路径借 dream 绕过。
+
+### 8.3 审计
+
+events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦截等全量记录（kind/actor/payload/at）；`/api/stats` 与 UI `/stats`、`/review` 消费。
+
+## 9. L0 会话摘要层（M13）
+
+未经审核的**最近会话滚动摘要**——gen 输出的最底层上下文（与 L1+ 审核层明确区分）：
+
+- `GET /api/l0`（已认证全局门，reader+；`[gen] l0=false` → 404）：返回 `{summary, sessions, generated_at, cached}`。
+- 输入：transcripts 最近 `l0_sessions=8`（缺省）个会话——(machine, session_id) 去重、at 降序；**全局口径**（transcripts 无 scope 维度，README 如实注明）；不足 N 返回现有全部。
+- 管道：输入 redact → 中文 system prompt（常量）→ LLM ≤ `l0_lines=15` 行 → 产出再 redact + 行数钳制。
+- 缓存（gen_cache 表）：指纹 = 所选 N 行 (id,content) 的 FNV-1a 哈希 + N（同会话重捕获变指纹触发重算；at 不参与——免疫时钟扰动）；命中直接回放不触 LLM。
+- LLM 失败端点**如实 503**（chat 未配置/上游错/空产出三路）；gen 侧降级省段不阻塞。
+- cache_key 服务端常量派生（`l0:s=8:l=15`），query 参数注入全忽略，POST 405。
+
+## 10. 生成物（`lingtai gen`）
+
+- **agents-md**（缺省 `AGENTS.md`）：元信息 + `## 最近会话摘要（L0·未经审核）` 段（L0 可用时）+ 语义/流程记忆清单（拉 `/api/memories?type=semantic|procedural&scope=`）。零 transcripts 时输出与 M13 前逐字节一致。
+- **cursor-rules**：每条 active 记忆一个 `.cursor/rules/` 文件（不含 L0，连请求都不发）。
+- 拉取有 LIST_LIMIT 上限，命中出 stderr 截断警告（不阻塞）。
+
+## 11. 服务接口全景
+
+### 11.1 REST（18 路由，role 矩阵在 api.rs）
+
+| 路由 | 方法 | 权限 |
+|---|---|---|
+| `/api/search` | GET | 已认证（?q/&limit/&offset/&scope=（含尾星）/&status/&since/&until/&explain=1） |
+| `/api/memories` | GET/POST | list（全过滤参数）· save（恒 pending） |
+| `/api/memories/upsert-by-source` | POST | writer+（mtime 仲裁，响应含 skipped_stale；新 source 受门禁） |
+| `/api/memories/{id}` | GET/PATCH | 读 · 编辑（版本链） |
+| `/api/memories/{id}/status` | POST | admin+（审核裁决） |
+| `/api/memories/{id}/versions` | GET | 读 |
+| `/api/memories/{id}/rollback/{version_no}` | POST | admin+ |
+| `/api/capture` | POST | writer+（transcripts/事件） |
+| `/api/index` | GET | 读（索引视图） |
+| `/api/admin/embed-backfill` | POST | 超管（向量回填） |
+| `/api/stats` | GET | 已认证 |
+| `/api/l0` | GET | 已认证（[gen] l0=false → 404） |
+| `/api/acl`、`/api/acl/{scope}` | GET / PUT·DELETE | **仅超管** |
+| `/mcp` | POST | streamable-http MCP（多用户模式仅超管直连） |
+
+### 11.2 MCP 工具（4 个，wire 冻结）
+
+`mem_search`（scope 支持尾星前缀值语法；无时间参数）、`mem_get`、`mem_add`（恒 pending）、`mem_capture`。stdio（DirectBackend 直连存储）与 http（RestBackend→REST，被 REST 全部治理语义覆盖）双传输同工具面。
+
+### 11.3 Web UI（零 JS，html_escape 全覆盖）
+
+`/`（home）、`/review`（审核队列）、`/stats`、`/acl`、`/memories/{id}`（详情）+ 5 个 POST（edit/status/rollback/acl-set/acl-delete）+ `/login`。
+
+### 11.4 CLI（15 子命令）
+
+`serve` · `local`（8421 网关） · `save` · `search` · `get` · `index` · `export` · `gen` · `config` · `doctor` · `embed`（向量回填，--batch 缺省 32） · `watch` · `eval` · `init` · `show`。全局 `--config`。客户端配置 `~/.config/lingtai.toml`（server_url + token）。
+
+## 12. 同步（watch）与 Claude Code 集成
+
+- **watch**：定时 pull（`/api/memories?status=active`，分页）+ push（upsert-by-source，mtime 仲裁：服务器较新 → `skipped_stale` 跳过）；**初始对齐 pull-then-push**（M2 Critical 修复：防旧本地覆盖新服务器）。命中 require_approval 时 push 落 pending（§8.2）。
+- **hooks**（`integrations/claude-code/`）：
+  - `session-start.sh`：拉 gen（agents-md）注入会话起点。
+  - `session-end.sh`：上报 transcripts（SessionEnd → capture）。
+  - `precompact.sh`：明文 stdout 输出压缩前上下文提示（**Claude Code PreCompact 契约**：不支持 additionalContext；`{` 开头输出会被 JSON 解析无回退——故恒明文）；自截断 120 行 / 9500 字符（10k 限制内）。
+
+## 13. 检索质量评测（`lingtai eval`）
+
+- 自起**临时 serve**（tempdir + 随机端口 + 子进程，退出全清）跑确定性数据集 `synth-zh-100`（seed 固定）：词法簇（共享关键词）+ 改写簇（同义表述、词法零重叠），跨 scope 播种。
+- 指标：recall@k（--k 1,5,20）与 MRR，**分列词法/改写子集**——改写子集差值 = 混合增益；纯 BM25 态改写子集 recall≈0 是框架自检。
+- `--embedding-url/--embedding-model` 注入临时嵌入端点；`LINGTAI_EVAL_EXTRA_TOML` 注入任意配置段（A/B 权重/rrf_k 的官方途径）；`--json` 机读。
+- 这是 M12 校准与后续调参的实证基座（全量实测表在 README「检索质量评测」节）。
+
+## 14. 存储与运维
+
+- **备份**：`[backup] strategy="snapshot" interval_secs=300 keep=24`——SQLite 文件快照滚动保留；PG 走 `pg_dump -Fc`（密码经 **PGPASSWORD env** 不进 argv；pg_dump 路径可经 PG_DUMP_BIN 覆盖；缺失启动 warn"快照不可用"）。
+- **DSN 安全**：日志/错误链全程 `redact_dsn`（连接错误链也脱敏）；`strip_dsn_password` 用于展示。
+- **doctor**：`lingtai doctor` 探测 serve 健康（连通/索引/鉴权三态行；黑洞地址 5s 超时判 FAIL 不挂起；测试看门狗 30s）。
+- **export**：Markdown 逃生舱（按 scope/status 导出）。
+- **cleanup-tmp.sh**：残留清理（dry-run 缺省；`--yes <path>` + `--count N` 锁 + 24h 年龄保护——M8 事故后加固）。
+- **测试环境**（开发机）：colima + `pgvector/pgvector:pg16` 容器 `lingtai-pg-test` @127.0.0.1:15432；`LINGTAI_TEST_PG_DSN` / `LINGTAI_ACCEPT_PG_DSN`；PATH 前置 `/opt/homebrew/opt/libpq/bin`；docker.io 被墙走 docker.m.daocloud.io 镜像。
+
+## 15. 安全面
+
+### 15.1 redact 模式库（redact.rs，16+ 模式）
+
+连接串（postgres/mysql/redis 等 user:pass@）、api_key 赋值族（含 password=）、Bearer、JWT（eyJ...）、`sk-`、`AIza[0-9A-Za-z_-]{35}`、`AKIA...`、`gh*`/`glpat`、`xox[abprse]`（Slack）、**无 scheme 凭据对** `user:pass@host`、**截断 PEM 块**（BEGIN 无 END；行长守卫 {1,4096}——超长行只吃前 4096）。命中替换 `[REDACTED:<kind>]` 并计数。
+
+**已知漏检面（README 声明）**：泛化赋值键、低熵 token、拆分变形、IPv6 userinfo（`root:secret@[::1]:5432` 不命中）；保守误吃面：`mailto:`、Windows 路径 `C:\Users\foo@bar.com`。静态正则的边界如实文档化，不做虚假承诺。
+
+### 15.2 其它
+
+- 密钥不进日志/argv（pg_dump、DSN 见 §14）；LLM api_key 仅进客户端构造。
+- L0/dream 的 LLM 输入侧 redact 是全局口径下的唯一防线（L0 元数据 machine/session_id/agent 不滤——与 dream 同口径，非凭据类）。
+- UI html_escape 全覆盖；SQL 全程参数化绑定（含时间过滤边界归一串）。
+
+## 16. 配置参考（全部节/键/缺省；example 冻结=零生效键只注释）
+
+| 节.键 | 缺省 | 说明 |
+|---|---|---|
+| `server.bind` | `0.0.0.0:8420` | 监听 |
+| `server.auth_token` | 无 | 单 token 超管（可选） |
+| `auth.admins` | 无 | 超管用户名列表 |
+| `auth.tokens.<token>` | 无 | token→username |
+| `storage.data_dir` | `./data` | SQLite 目录/索引/快照 |
+| `storage.backend` | `sqlite` | `postgres` 时须 `[storage.postgres] dsn`（缺失/连不上启动报错**不回退**）+ `max_pool=8` |
+| `backup.strategy/interval_secs/keep` | `snapshot/300/24` | 快照滚动 |
+| `llm.chat.base_url/model/api_key` | 无=能力关 | OpenAI 兼容（含 /v1 前缀部署方拼好） |
+| `llm.embedding.base_url/model/api_key/dims` | 无=纯 BM25 | dims 缺省 1024 |
+| `llm.reranker.base_url/api_key` | 无=不精排 | 仅 TEI /rerank 形状 |
+| `dream.schedule_secs` | 3600 | 调度间隔 |
+| `dream.default_user` | `default` | 编码/画像的个人 scope 用户 |
+| `dream.audit_sample` | 20 | 0=关 |
+| `dream.upgrade_scan` | 2000 | 0=关（含批准对账） |
+| `dream.merge_scan` | 1000 | 0=关 |
+| `dream.decay_soft_days` | 90 | ×0.9 地板 0.1；0=关软级 |
+| `dream.decay_hard_days` | 180 | 且 conf<0.2 → conflict 提议；两参全 0=整级关 |
+| `dream.redact` | true | LLM 管道双重过滤开关 |
+| `dream.profile` | true | 画像级开关 |
+| `governance.require_approval` | `[]`=直通 | scope 前缀门禁列表 |
+| `gen.l0` | true | L0 端点开关（false→404） |
+| `gen.l0_sessions` | 8 | 输入窗口 |
+| `gen.l0_lines` | 15 | 产出行数上限 |
+| `search.recency_weight` | 0.1 | w_r |
+| `search.confidence_weight` | 0.0 | w_c（实测有害因子） |
+| `search.recency_tau_days` | 30 | τ |
+| `search.rrf_k` | 60 | RRF 常数（0 钳 1） |
+
+服务端缺省 sqlite；**团队部署模板 `config.server.example.toml`**（PG + pgvector 前提：服务端装扩展，缺失启动报错；部署机 PATH 有 pg_dump，缺失 warn）。
+
+## 17. 冻结契约与兼容铁则（动任何东西前必读）
+
+1. **`scripts/accept-m1.sh` 永冻结**（用户契约）；accept-m2..m9 **房冻**——修改须控制器显式授权并记 SDD 账本（R-M10-5 先例唯一例外）。
+2. **`config.example.toml` 零生效键**：只许注释（`example_config_effective_keys_frozen` 测试锁定）；sed 目标串 `8420` / `./data` / `interval_secs = 300` 不可触碰。
+3. **MCP wire 稳定**：4 工具签名/参数形状不变（新能力走 REST-only 可选参数——explain、since/until 先例——或 scope 值内语法）。
+4. **M1 行为契约**（accept-m1 锁定）：工具语义、save 返回 ULID（stdout 末行）、审核缺省等。
+5. **兼容铁则**：单 token / 无鉴权 + 缺省配置 = 既有行为**零漂移**（全部既有测试 + 七脚本不改照绿是每批门槛）。
+6. `/api/stats` dream 段恒五键（accept-m7 冻结断言）。
+
+## 18. 测试与验收体系
+
+- **554 测试 / 30 suites**（含 PG 真库参数化等价：`LINGTAI_TEST_PG_DSN` 指向 colima 容器）；关键性质：双后端逐测试等价、恒等式锁定（explain/recall）、行为级断言（wiremock 请求体/计数、库行级、版本链行数、逐字节输出比对）。
+- **7 个验收脚本**（`scripts/accept-m1..m9.sh`，m3 挂 `LINGTAI_ACCEPT_PG_DSN`）端到端锁行为。
+- **SDD 流程**（superpowers:subagent-driven-development）：每任务实现者→审查者→修复回合（≤5）→整分支 opus 终审；裁决链（R-XX-N）全部记 `.superpowers/sdd/<plan>/progress.md`——本文档任何条目的"为什么"都在那里。
+- 流程备忘：全量测试跨进程共享 PG 测试库会互 truncate 制造假失败——全量应排队执行。
+
+## 19. 部署形态与手动验收清单
+
+**形态 A 单机**：`lingtai serve`（sqlite）+ Claude Code hooks 指本机；`lingtai local` 8421 网关可选。
+**形态 B 团队**：服务器 PG + pgvector，`config.server.example.toml` 模板；成员配 `~/.config/lingtai.toml`（server_url+token）+ watch 同步；管理员用 UI 审核/ACL。
+
+**待人工验收**（需真实环境，README 有完整清单）：双机 watch 同步；Claude Code 全链路（SessionEnd→transcripts→dream→review→gen + PreCompact 三项）；真实 PG 服务器部署（含 pg_dump 备份恢复演练）；多用户三角色走查；内网 vLLM/Embedding/Reranker 实探（含非 TEI 形状 reranker 的形状探测）。
+
+## 20. 已知边界与远期路线
+
+**已知边界**（均有测试或文档锁定，改动需过对应门槛）：over-fetch 截断语义（§6.1）；redact 漏检面（§15.1）；L0 全局口径与"未经审核"定位（§9）；亚 µs 时间滑窗（§6.3）；PG 不可表示的"sqlite 亚 µs 行 × 亚 µs 下界"组合；reranker 仅 TEI 形状；transcripts 无 scope 维度。
+
+**远期候选**（按终审排序）：知识图谱记忆（Cognee 式实体关系）、多模态记忆、`lingtai import`（存量记忆批量导入）、skill/resource 统一上下文包、MCP 会话层每工具身份、stats UI 下钻、gen --all-scopes。
+
+---
+
+*维护约定：本文档随里程碑滚动更新（每个 M 完成时同步）；与 spec/README 冲突时以 spec 权威条款为准。生成于 M13 收尾（2026-11-19），对应 main@1956270。*
