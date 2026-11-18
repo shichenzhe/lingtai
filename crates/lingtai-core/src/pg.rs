@@ -236,6 +236,8 @@ impl PgStore {
     /// 前缀；与 SQLite 版同式同口径）。PG 扩展协议要求占位稠密（引用 $N
     /// 即须供 ≥N 个绑定值）：SQL 恒引用 $1..$9，未用槽以 `$n IS NULL`
     /// 中性子句占位（绑 NULL 恒真），绑定序恒按编号推。
+    /// 8 参（含 self）见 trait 面 `list_memories_ranged` 的 allow 注记。
+    #[allow(clippy::too_many_arguments)]
     async fn list_memories_inner(
         &self,
         type_: Option<&MemoryType>,

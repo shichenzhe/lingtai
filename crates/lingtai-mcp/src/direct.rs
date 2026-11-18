@@ -93,6 +93,9 @@ impl MemoryBackend for DirectBackend {
             type_,
             status: None,
             scope,
+            // MCP wire 冻结（M13，沿 explain 的 REST-only 先例）：
+            // mem_search 不加时间参数，恒 None
+            time: None,
         };
         // M2-9：mem_search 切 hybrid（向量召回 + RRF + 条件 rerank；未配置
         // embedder 时等价 BM25）。门面内部的同步短调用按 brief 约定内联。

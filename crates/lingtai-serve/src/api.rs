@@ -252,6 +252,7 @@ async fn search(
         type_,
         status: None,
         scope: p.scope.clone(),
+        time: None, // M13 接线在即（本占位随 REST 面任务步替换）
     };
     let limit = p.limit.unwrap_or(20).max(1); // 缺省 20，钳 ≥1
     let lt = Arc::clone(&st.lt);

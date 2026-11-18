@@ -378,14 +378,18 @@ impl Lingtai {
         explain: bool,
     ) -> Result<Vec<SearchHit>> {
         let limit = limit.max(1);
-        // 两路召回条数（M10-TA2 over-fetch + M10-B CAP）：行过滤在场时取
+        // 融合前过滤在场标记（M13）：行级 ACL（M10-TA2）或时间区间
+        // （spec §12.9-1）任一在场即 over-fetch——两路召回条数取
         // `min(BM25_WEIGHT_WINDOW_CAP, max(HYBRID_RECALL, 3×limit))`——为
-        // 融合后的过滤预留候选（倍率与纯 BM25 降级路的候选窗对称），CAP
-        // 钳制沿 M6-B1 教义（超大 limit 不触发无界召回/全量元数据加载，
-        // 两路 recall 与纯 BM25 路同口径）；无过滤维持 HYBRID_RECALL 原值。
-        let recall = match view {
-            Some(_) => BM25_WEIGHT_WINDOW_CAP.min(HYBRID_RECALL.max(limit.saturating_mul(3))),
-            None => HYBRID_RECALL,
+        // 过滤预留候选（倍率与纯 BM25 降级路的候选窗对称），CAP 钳制沿
+        // M6-B1 教义（超大 limit 不触发无界召回/全量元数据加载，两路
+        // recall 与纯 BM25 路同口径）；无过滤维持 HYBRID_RECALL 原值。
+        let time = f.time.as_ref().filter(|t| !t.is_empty());
+        let prefilter = view.is_some() || time.is_some();
+        let recall = if prefilter {
+            BM25_WEIGHT_WINDOW_CAP.min(HYBRID_RECALL.max(limit.saturating_mul(3)))
+        } else {
+            HYBRID_RECALL
         };
         let reranker = self.reranker.read().unwrap().clone();
         let Some(embedder) = self.embedder.read().unwrap().clone() else {
@@ -402,12 +406,13 @@ impl Lingtai {
         }
 
         // BM25 路（查询语法错误原样上抛 → API 层 400 语义不变）
-        let bm25 = self.index.search(q, f, recall)?;
-        // 分路排名快照（1 起；explain 分解用，无请求时零成本）
-        let bm25_rank: HashMap<&str, u32> = if explain {
+        let mut bm25 = self.index.search(q, f, recall)?;
+        // 分路排名快照（1 起；explain 分解用，无请求时零成本）。键持
+        // String（M13：随后的融合前时间过滤需 &mut bm25，借用不得跨越）
+        let bm25_rank: HashMap<String, u32> = if explain {
             bm25.iter()
                 .enumerate()
-                .map(|(i, h)| (h.id.as_str(), (i + 1) as u32))
+                .map(|(i, h)| (h.id.clone(), (i + 1) as u32))
                 .collect()
         } else {
             HashMap::new()
@@ -428,14 +433,30 @@ impl Lingtai {
         // 引擎——PG 侧 SQL JOIN memories 过滤（pgvector 0.8 迭代扫描），
         // sqlite-vec 侧 over-fetch 扩窗后窗内过滤；knn 返回的已是**过滤后**
         // 的 top-k，被过滤项不再占用槽位（修复"过滤项占满 top-30 窗口时
-        // 窗口外合格项丢失"）。by_id 交集保留作防御网（向量行悬空/索引与
-        // 底账瞬时不一致时不浮现）；查询向量维度与库内不符 → 明确报错
-        // （R-M3-6，不静默降级）
+        // 窗口外合格项丢失"）。M13（spec §12.9-1）：created_at 闭区间随
+        // [`StoreBackend::knn_ranged`] 同下推（PG BETWEEN 下推 / sqlite
+        // 逐候选判定）。by_id 交集保留作防御网（向量行悬空/索引与底账瞬时
+        // 不一致时不浮现）；查询向量维度与库内不符 → 明确报错（R-M3-6，
+        // 不静默降级）
         let candidates = self.load_candidates(f).await?;
         let by_id: HashMap<&str, &Memory> = candidates.iter().map(|m| (m.id.as_str(), m)).collect();
+        // M13：BM25 路时间过滤（**融合前**）——tantivy schema 无 created_at
+        // 字段，按候选元数据逐条判（M10 候选过滤模式：over-fetch 窗口内
+        // 过滤，窗口外合格项由 3× 扩窗承载）；候选缺项按不合格处理
+        // （fail-closed，与行级 ACL 同口径——created_at 无法判定的行不得
+        // 外泄）。bm25_rank 快照在过滤前取（explain 的 BM25 路真排名语义
+        // 不变，被滤条目不出现）。
+        if let Some(range) = time {
+            bm25.retain(|h| {
+                by_id
+                    .get(h.id.as_str())
+                    .copied()
+                    .is_some_and(|m| range.contains_created(&m.created_at))
+            });
+        }
         let mut scored: Vec<(f32, String)> = self
             .store
-            .knn(&qvec, recall, &f.knn_filter())
+            .knn_ranged(&qvec, recall, &f.knn_filter(), time)
             .await?
             .into_iter()
             .filter_map(|(id, score)| by_id.get(id.as_str()).map(|_| (score, id)))
@@ -584,14 +605,15 @@ impl Lingtai {
     /// 纯 BM25 加权路径（M6-B1 候选窗对称）：embedder 缺失与查询嵌入
     /// 失败两态共用（T9-M2 两态行为一致）——拉足候选窗
     /// `min(BM25_WEIGHT_WINDOW_CAP, max(limit, HYBRID_RECALL) × mult)`
-    /// （mult：行过滤在场时 3×——M10-TA2 over-fetch 与融合路同倍率；
-    /// CAP 钳制防全表）→ **行过滤**（可见谓词的内存版；scope 判定需
-    /// 候选元数据，加载失败 → `Err` fail-closed）→
-    /// [`Self::reweight_hits`] 加权、截断回 `limit`。此前直接对"已按
-    /// limit 截断的页"加权：加权后本应上位的窗外候选永不可见（页内自嗨
-    /// 重排）；窗不窄于融合路两路召回（[`HYBRID_RECALL`]）即与 hybrid
-    /// 加权口径对称，上限钳制防全表。全 0 权重 reweight 恒等 → 窗内序
-    /// 即 BM25 序、截断后与旧行为一致（limit ≤ 上限时逐位不变）。
+    /// （mult：行级 ACL 或时间区间任一在场时 3×——M10-TA2 over-fetch
+    /// 与融合路同倍率，M13 沿用；CAP 钳制防全表）→ **融合前过滤**
+    /// （行级可见谓词的内存版 + created_at 时间区间（M13，tantivy 无该
+    /// 字段——候选元数据逐条判）；两者都需候选元数据，加载失败 → `Err`
+    /// fail-closed）→ [`Self::reweight_hits`] 加权、截断回 `limit`。此前
+    /// 直接对"已按 limit 截断的页"加权：加权后本应上位的窗外候选永不可见
+    /// （页内自嗨重排）；窗不窄于融合路两路召回（[`HYBRID_RECALL`]）即与
+    /// hybrid 加权口径对称，上限钳制防全表。全 0 权重 reweight 恒等 → 窗内
+    /// 序即 BM25 序、截断后与旧行为一致（limit ≤ 上限时逐位不变）。
     /// explain 分解（M11）：rrf = 原始 BM25 分、bm25_rank 取行过滤前
     /// 的窗口序（被滤条目不出现，A3）。
     async fn pure_bm25_weighted(
@@ -602,7 +624,14 @@ impl Lingtai {
         limit: usize,
         explain: bool,
     ) -> Result<Vec<SearchHit>> {
-        let mult = if view.is_some() { 3 } else { 1 };
+        // 融合前过滤在场（M13）：行级 ACL 或时间区间任一在场即 3× 倍率
+        // （M10-TA2 over-fetch 与融合路同倍率，CAP 钳制防全表）
+        let time = f.time.as_ref().filter(|t| !t.is_empty());
+        let mult = if view.is_some() || time.is_some() {
+            3
+        } else {
+            1
+        };
         let window = BM25_WEIGHT_WINDOW_CAP.min(limit.max(HYBRID_RECALL).saturating_mul(mult));
         let mut hits = self.search(q, f, window)?;
         // 行过滤前快照（explain 用）：BM25 路真排名（1 起）与原始分
@@ -614,20 +643,29 @@ impl Lingtai {
         } else {
             HashMap::new()
         };
-        // 行过滤先于加权与截断（M10-TA2）：scope 判定需候选元数据——
-        // 加载失败即检索失败（fail-closed，不得放行未过滤结果）
-        if let Some(view) = view {
+        // 融合前过滤先于加权与截断（M10-TA2 行级 / M13 时间——两者都需
+        // 候选元数据：加载失败即检索失败（fail-closed，不得放行未过滤
+        // 结果）；候选缺项按不合格处理）
+        if view.is_some() || time.is_some() {
             let candidates = self.load_candidates(f).await?;
-            let scope_of: HashMap<&str, &str> = candidates
-                .iter()
-                .map(|m| (m.id.as_str(), m.scope.as_str()))
-                .collect();
-            hits.retain(|h| {
-                scope_of
-                    .get(h.id.as_str())
-                    .copied()
-                    .is_some_and(|s| view.is_visible(s))
-            });
+            let by_id: HashMap<&str, &Memory> =
+                candidates.iter().map(|m| (m.id.as_str(), m)).collect();
+            if let Some(view) = view {
+                hits.retain(|h| {
+                    by_id
+                        .get(h.id.as_str())
+                        .copied()
+                        .is_some_and(|m| view.is_visible(&m.scope))
+                });
+            }
+            if let Some(range) = time {
+                hits.retain(|h| {
+                    by_id
+                        .get(h.id.as_str())
+                        .copied()
+                        .is_some_and(|m| range.contains_created(&m.created_at))
+                });
+            }
         }
         let mut hits = self.reweight_hits(hits, f, &pure_ctx, explain).await;
         hits.truncate(limit);
@@ -3000,6 +3038,206 @@ mod hybrid_tests {
             );
         }
         server.verify().await;
+    }
+
+    // ---- M13（spec §12.9-1）：hybrid 两路融合前的时间过滤 ----
+
+    /// 纯 BM25 降级路（无 embedder）：界外条目不浮现、闭区间两端恰好
+    /// 命中、+08:00 与 Z 同时刻同结果、与行级 ACL 组合 AND、无 time 零漂移。
+    #[tokio::test]
+    async fn hybrid_time_filter_pure_bm25_path() {
+        use crate::backend::{ScopeView, TimeRange};
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        // 三条同锚词（「时间锚」）记忆，created_at 严格递增（插入序）
+        let early = lt
+            .add(sem(None, "时间锚 晚间复盘早于此的正文甲", "team:eng"))
+            .await
+            .unwrap();
+        let mid = lt
+            .add(sem(None, "时间锚 午间标记界中正文乙乙", "personal:alice"))
+            .await
+            .unwrap();
+        let late = lt
+            .add(sem(None, "时间锚 清晨记录界内正文丙丙", "team:eng"))
+            .await
+            .unwrap();
+        assert!(early.created_at < mid.created_at && mid.created_at < late.created_at);
+
+        let ids_of = |hits: &[crate::index::SearchHit]| -> Vec<String> {
+            hits.iter().map(|h| h.id.clone()).collect()
+        };
+
+        // since = mid.created_at：闭下界恰好命中乙（甲界外）
+        let r = TimeRange::parse_opt(Some(mid.created_at.as_str()), None)
+            .unwrap()
+            .unwrap();
+        let f = MemFilter {
+            time: Some(r),
+            ..MemFilter::default()
+        };
+        let got = ids_of(&lt.hybrid_search("时间锚", &f, 10).await.unwrap());
+        assert!(!got.contains(&early.id), "界外不浮现：{got:?}");
+        assert!(got.contains(&mid.id), "闭下界恰好命中");
+        assert!(got.contains(&late.id));
+
+        // until = mid.created_at：闭上界恰好命中乙（丙界外）
+        let r = TimeRange::parse_opt(None, Some(mid.created_at.as_str()))
+            .unwrap()
+            .unwrap();
+        let f = MemFilter {
+            time: Some(r),
+            ..MemFilter::default()
+        };
+        let got = ids_of(&lt.hybrid_search("时间锚", &f, 10).await.unwrap());
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got.contains(&early.id) && got.contains(&mid.id));
+
+        // 跨时区等价：mid 时刻的 +08:00 表达 → 同结果集
+        let cst = chrono::DateTime::parse_from_rfc3339(&mid.created_at)
+            .unwrap()
+            .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        assert!(cst.ends_with("+08:00"), "前置：+08:00 形态");
+        let r_cst = TimeRange::parse_opt(Some(cst.as_str()), None)
+            .unwrap()
+            .unwrap();
+        let f_cst = MemFilter {
+            time: Some(r_cst),
+            ..MemFilter::default()
+        };
+        let got_cst = ids_of(&lt.hybrid_search("时间锚", &f_cst, 10).await.unwrap());
+        let f_z = MemFilter {
+            time: TimeRange::parse_opt(Some(mid.created_at.as_str()), None).unwrap(),
+            ..MemFilter::default()
+        };
+        let got_z = ids_of(&lt.hybrid_search("时间锚", &f_z, 10).await.unwrap());
+        assert_eq!(got_cst, got_z, "+08:00 与 Z 同时刻同结果集");
+
+        // 行级 ACL（bob 视角）+ since：乙(personal:alice) 不可见
+        let view = ScopeView::new("bob", Vec::new());
+        let f = MemFilter {
+            time: TimeRange::parse_opt(Some(mid.created_at.as_str()), None).unwrap(),
+            ..MemFilter::default()
+        };
+        let got = ids_of(
+            &lt.hybrid_search_visible("时间锚", &f, &view, 10)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(got, vec![late.id.clone()], "行级 ACL + 时间 AND：{got:?}");
+
+        // 无 time 零漂移：三条全回
+        let got = ids_of(
+            &lt.hybrid_search("时间锚", &MemFilter::default(), 10)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(got.len(), 3, "{got:?}");
+    }
+
+    /// 向量路：BM25 零命中语料下命中只能来自向量召回——时间谓词经
+    /// knn 下推（sqlite over-fetch / PG SQL 同语义），界外近邻不浮现、
+    /// 界内远邻召回；until 早于一切 → 空；无 time 零漂移（近邻照常浮现）。
+    #[tokio::test]
+    async fn hybrid_time_filter_vector_path() {
+        use crate::backend::TimeRange;
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        // 语料与 QUERY 零词重叠（BM25 路零命中），向量贴近/远离查询
+        let early = lt
+            .add(sem(None, "白昼巡检填充手册补遗两页", "personal:hjx"))
+            .await
+            .unwrap();
+        lt.store
+            .upsert_vector(&early.id, 2, &[0.9, 0.2])
+            .await
+            .unwrap();
+        let qualified = lt
+            .add(sem(None, "深夜运维值班手册附录三章", "personal:hjx"))
+            .await
+            .unwrap();
+        lt.store
+            .upsert_vector(&qualified.id, 2, &[0.1, 0.99])
+            .await
+            .unwrap();
+        let server = query_embedding_server().await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        // 前置：BM25 路对查询零命中
+        assert!(
+            lt.search(QUERY, &MemFilter::default(), 10)
+                .unwrap()
+                .is_empty(),
+            "前置失败：语料需与查询零词重叠"
+        );
+
+        // since = 合格项 created_at：界外近邻（更早）被剔，命中只剩合格项
+        let f = MemFilter {
+            time: TimeRange::parse_opt(Some(qualified.created_at.as_str()), None).unwrap(),
+            ..MemFilter::default()
+        };
+        let hits = lt.hybrid_search(QUERY, &f, 10).await.unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec![qualified.id.as_str()],
+            "向量路时间过滤后只剩界内合格项"
+        );
+
+        // until 早于一切行 → 空
+        let before_all = (chrono::DateTime::parse_from_rfc3339(&early.created_at).unwrap()
+            - chrono::TimeDelta::seconds(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let f = MemFilter {
+            time: TimeRange::parse_opt(None, Some(before_all.as_str())).unwrap(),
+            ..MemFilter::default()
+        };
+        let hits = lt.hybrid_search(QUERY, &f, 10).await.unwrap();
+        assert!(hits.is_empty(), "全行界外应空：{hits:?}");
+
+        // 无 time 零漂移：近邻（更贴查询向量）照常经向量路浮现
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert_eq!(hits[0].id, early.id, "无区间时近邻在前（原语义）");
+    }
+
+    /// BM25 路 over-fetch（M13 沿 M10 形状）：60 条同分界外填充 + 1 条
+    /// 界内合格（BM25 序第 61 位）——limit=30 时窗口须从 30 扩到
+    /// min(200, 3×30)=90 才能召回界内项（同分并列按文档序 = 插入序，
+    /// 合格项稳定垫底）。
+    #[tokio::test]
+    async fn hybrid_time_filter_overfetches_bm25_window() {
+        use crate::backend::TimeRange;
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        for i in 0..60 {
+            lt.add(sem(
+                None,
+                &format!("时间扩窗同构正文锚点{i:02}"),
+                "team:eng",
+            ))
+            .await
+            .unwrap();
+        }
+        let qualified = lt
+            .add(sem(None, "时间扩窗同构正文锚点合格", "team:eng"))
+            .await
+            .unwrap();
+
+        let f = MemFilter {
+            time: TimeRange::parse_opt(Some(qualified.created_at.as_str()), None).unwrap(),
+            ..MemFilter::default()
+        };
+        let hits = lt.hybrid_search("时间 扩窗", &f, 30).await.unwrap();
+        assert!(
+            hits.iter().any(|h| h.id == qualified.id),
+            "3× 扩窗后第 61 位界内项可见：{} 条命中",
+            hits.len()
+        );
+        assert_eq!(hits.len(), 1, "界外填充全被剔：{hits:?}");
     }
 
     /// 委托包装（失败注入专用）：touch_accessed 恒 Err（M5-T1 回写降级

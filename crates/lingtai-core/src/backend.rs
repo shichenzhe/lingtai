@@ -424,6 +424,9 @@ pub trait StoreBackend: Send + Sync {
     /// 取（分页精确）。`view`/`range` 为 None 时对应谓词不参与——两参均
     /// None 时与 [`Self::list_memories`] 同语义（零漂移）。既有两口为签名
     /// 兼容保留（REST 列表端点 M13 起走本口）。
+    /// 8 参（含 self）为既有过滤栈 + view + range 全参数化的诚实形态，
+    /// 聚参 struct 反而模糊调用点（allow 有意）。
+    #[allow(clippy::too_many_arguments)]
     async fn list_memories_ranged(
         &self,
         type_: Option<&MemoryType>,

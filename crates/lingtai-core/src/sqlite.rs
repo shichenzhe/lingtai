@@ -596,7 +596,9 @@ impl SqliteStore {
     /// （定宽纳秒 + Z）字典序比较 = 时间序，界值由 [`TimeRange`] 归一成
     /// 同形态后传入（+08:00 与 Z 同时刻同谓词）；与既有过滤栈 AND 组合，
     /// 分页窗口在全部谓词过滤后的行集上取（分页精确，R-M10-1 同裁定）。
-    /// range = None 时该谓词不参与（零漂移）。
+    /// range = None 时该谓词不参与（零漂移）。8 参（含 self）见 trait 面
+    /// 同名方法的 allow 注记。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn list_memories_ranged(
         &self,
         type_: Option<&MemoryType>,
@@ -1419,16 +1421,21 @@ impl StoreBackend for SqliteStore {
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
-        StoreBackend::list_memories_ranged(
-            self,
-            type_,
-            status,
-            scope,
-            Some(view),
-            None,
-            limit,
-            offset,
-        )
+        let store = self.clone();
+        let type_ = type_.cloned();
+        let status = status.cloned();
+        let scope = scope.map(str::to_string);
+        let view = view.clone();
+        on_blocking_pool(move || {
+            store.list_memories_visible(
+                type_.as_ref(),
+                status.as_ref(),
+                scope.as_deref(),
+                &view,
+                limit,
+                offset,
+            )
+        })
         .await
     }
 
@@ -1583,7 +1590,10 @@ impl StoreBackend for SqliteStore {
         k: usize,
         filter: &crate::backend::KnnFilter,
     ) -> anyhow::Result<Vec<(String, f32)>> {
-        StoreBackend::knn_ranged(self, query_vec, k, filter, None).await
+        let store = self.clone();
+        let query_vec = query_vec.to_vec();
+        let filter = filter.clone();
+        on_blocking_pool(move || store.knn(&query_vec, k, &filter)).await
     }
 
     /// 带时间区间的 KNN（M13，trait 面）：created_at 闭区间并入逐候选

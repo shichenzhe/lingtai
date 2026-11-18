@@ -412,6 +412,7 @@ async fn cluster_candidates(
             type_: Some(MemoryType::Episodic),
             status: Some(MemoryStatus::Active),
             scope: None,
+            time: None,
         };
         let mut tops: Vec<Vec<(usize, f32)>> = Vec::with_capacity(n);
         for m in candidates {

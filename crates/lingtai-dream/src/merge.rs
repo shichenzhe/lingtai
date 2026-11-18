@@ -382,6 +382,7 @@ async fn neighbor_pairs(lt: &Lingtai, window: &[Memory]) -> anyhow::Result<Vec<(
             type_: Some(type_),
             status: Some(MemoryStatus::Active),
             scope: Some(scope.clone()),
+            time: None,
         };
 
         for m in members {

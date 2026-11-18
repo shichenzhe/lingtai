@@ -116,15 +116,23 @@ pub struct HitExplain {
     pub final_score: f32,
 }
 
-/// 检索过滤条件；`Default` 为全 None（type/status/scope 均不过滤）。
+/// 检索过滤条件；`Default` 为全 None（type/status/scope/time 均不过滤）。
 /// M11（R-M11-2）：`scope` 可携带尾星前缀语法（`team:eng*`）——BM25 路
 /// 经 [`ScopeSel`] 归一为前缀匹配（RegexQuery），与列表 SQL/knn 同语义；
 /// 纯星（空前缀）→ [`Indexer::search`] 返回 `CoreError::Invalid`（→400）。
+/// M13（spec §12.9-1）：`time` 为 created_at 闭区间（[`TimeRange`] 归一
+/// 形态）——tantivy schema 无 created_at 字段，**本索引不消费**（消费在
+/// 门面 hybrid 两路融合前的候选过滤与 knn 下推，[`crate::Lingtai`]）；
+/// 同步 [`crate::Lingtai::search`]（M1 契约）同样不消费（时间过滤只在
+/// hybrid 面，REST-only 参数语义）。None = 无时间谓词。
 #[derive(Debug, Clone, Default)]
 pub struct MemFilter {
     pub type_: Option<MemoryType>,
     pub status: Option<MemoryStatus>,
     pub scope: Option<String>,
+    /// created_at 闭区间（M13，R-M13-1）：Some 自带至少一界（空区间由
+    /// [`TimeRange::parse_opt`] 折叠为 None）。
+    pub time: Option<crate::backend::TimeRange>,
 }
 
 impl MemFilter {
