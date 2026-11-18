@@ -164,7 +164,8 @@ fn parse_suite(suite: &str) -> Result<usize> {
     Ok(n)
 }
 
-/// k 列表归一：去重升序，各钳 1..=100。
+/// k 列表归一：去重升序，越界值（1..=100 外）**滤除**（非钳制——越界 k
+/// 丢弃不折边界），全滤空则报错。
 fn normalize_ks(ks: Vec<usize>) -> Result<Vec<usize>> {
     if ks.is_empty() {
         bail!("--k 至少给一个值");
@@ -905,29 +906,75 @@ mod tests {
     #[test]
     fn serve_toml_extra_env_escape_hatch() {
         use std::path::Path;
-        // env 改动（unsafe：edition 2024 set_var/remove_var 需 unsafe）先还原
-        // 再断言，panic 也不污染后续用例；本用例独占该 env 键（其余 eval
-        // 测试不读它，cargo 并行下无第二读者）
-        let prev = std::env::var("LINGTAI_EVAL_EXTRA_TOML").ok();
-        let restore = |v: Option<String>| match v {
-            Some(s) => unsafe { std::env::set_var("LINGTAI_EVAL_EXTRA_TOML", s) },
-            None => unsafe { std::env::remove_var("LINGTAI_EVAL_EXTRA_TOML") },
-        };
+        // env 卫生（M12 文档批）：守卫捕获进入时的值，Drop 兜底还原——
+        // 断言失败（panic 展开）同样不污染进程 env；本用例独占该 env 键
+        // （其余 eval 测试不读它，cargo 并行下无第二读者）
+        let _guard = EnvRestore::new("LINGTAI_EVAL_EXTRA_TOML");
         unsafe { std::env::set_var("LINGTAI_EVAL_EXTRA_TOML", "[search]\nrecency_weight = 0\n") };
         let s = serve_toml(Path::new("/tmp/d"), 2, None);
-        restore(None);
         assert!(
             s.contains("[search]\nrecency_weight = 0"),
             "env 段原样追加：{s}"
         );
         // 未设 → 不追加
+        unsafe { std::env::remove_var("LINGTAI_EVAL_EXTRA_TOML") };
         let bare = serve_toml(Path::new("/tmp/d"), 3, None);
         assert_eq!(bare.matches("[search]").count(), 0);
         // 纯空白 → 不追加
         unsafe { std::env::set_var("LINGTAI_EVAL_EXTRA_TOML", "   ") };
         let blank = serve_toml(Path::new("/tmp/d"), 4, None);
-        restore(prev);
         assert_eq!(blank.matches("[search]").count(), 0, "纯空白不追加");
+    }
+
+    /// 守卫的 panic 语义（M12）：用例中途断言炸掉（catch_unwind 模拟），
+    /// Drop 仍把 env 还原到进入时的值——此前手工 restore 在 panic 路径
+    /// 会丢先前值，污染同进程后续用例。
+    #[test]
+    fn env_restore_guard_survives_panic() {
+        let prev = std::env::var("LINGTAI_EVAL_EXTRA_TOML").ok();
+        unsafe { std::env::set_var("LINGTAI_EVAL_EXTRA_TOML", "outside-value") };
+        let boomed = std::panic::catch_unwind(|| {
+            let _g = EnvRestore::new("LINGTAI_EVAL_EXTRA_TOML");
+            unsafe { std::env::set_var("LINGTAI_EVAL_EXTRA_TOML", "in-test") };
+            panic!("模拟断言失败");
+        });
+        assert!(boomed.is_err(), "内部应已 panic");
+        assert_eq!(
+            std::env::var("LINGTAI_EVAL_EXTRA_TOML").ok().as_deref(),
+            Some("outside-value"),
+            "panic 展开后 env 应还原到守卫捕获值"
+        );
+        // 还原进程进入本用例前的原值
+        match prev {
+            Some(s) => unsafe { std::env::set_var("LINGTAI_EVAL_EXTRA_TOML", s) },
+            None => unsafe { std::env::remove_var("LINGTAI_EVAL_EXTRA_TOML") },
+        }
+    }
+
+    /// env 键的 panic 安全还原守卫：`new` 捕获当前值，Drop 时恢复。
+    /// （edition 2024 的 set_var/remove_var 需 unsafe——测试进程内独占键
+    /// 上使用，见各用例注释。）
+    struct EnvRestore {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl EnvRestore {
+        fn new(key: &'static str) -> Self {
+            Self {
+                key,
+                prev: std::env::var(key).ok(),
+            }
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match self.prev.clone() {
+                Some(s) => unsafe { std::env::set_var(self.key, s) },
+                None => unsafe { std::env::remove_var(self.key) },
+            }
+        }
     }
 
     #[test]

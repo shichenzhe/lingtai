@@ -82,11 +82,18 @@ keep = 24
 #                           # 产出 body；命中计报告 redacted；false = 直通；
 #                           # 缺省 true——安全默认）
 
-# 检索加权（M5，整段可选；缺省即温和启用 0.2/0.2/τ30）：hybrid 融合分
-# （及纯 BM25 降级路径分）乘 1 + w_r·exp(-距上次访问天数/τ) + w_c·confidence
-# 后重排——只改相对序，不改召回集与 wire。任一键 0 = 对应因子关闭；
-# recency 信号取 last_accessed_at（检索命中异步回写 + get 单条刷新同源）。
+# 检索参数（M5 加权 + M12 rrf_k；整段可省——冻结契约：本文件零新增生效键，
+# 只注释示例）。M12 校准落定缺省 = 0.1/0/τ30 + rrf_k 60（eval 全局最优
+# 0/0 与冻结 accept-m5 §1「缺省加权在位」验收冲突，冻结兼容域内取最优；
+# w_c 是实测有害因子（0.1 即压词法 R@5 至 0.839），R-M5-3 的 0.2/0.2
+# 温和缺省退役——实测表见 README「检索质量评测」节的调优指南）。
 # [search]
-# recency_weight = 0.2      # recency 加权强度 w_r（0 = 关 recency 因子）
-# confidence_weight = 0.2   # confidence 加权强度 w_c（0 = 关 confidence 因子）
-# recency_tau_days = 30     # recency 时间常数 τ，天（0 = 关 recency 因子）
+# recency_weight = 0.1      # recency 加权强度 w_r（0 = 关 recency 因子）
+# confidence_weight = 0.0   # confidence 加权强度 w_c（0 = 关 confidence 因子）
+# recency_tau_days = 30     # recency 时间常数 τ，天（0 = 关 recency 因子；单独开
+#                           #   recency_weight 即得可用 τ，无需同时配）
+# rrf_k = 60                # RRF 融合常数 k（缺省 60 = 业界常用；两路按
+#                           #   1/(k+rank) 求和，k 越大位次差越平缓；与
+#                           #   非零加权组合时杠杆放大（k=600+0.2/0.2 实测
+#                           #   R@5 塌到 0.412）；0 钳 1；改值用 eval 同
+#                           #   seed A/B——LINGTAI_EVAL_EXTRA_TOML 注入本段）

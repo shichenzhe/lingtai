@@ -39,7 +39,9 @@ use crate::vector::{Embedder, Reranker, SearchWeights, recency_boost, rrf_fuse};
 
 /// hybrid 检索：BM25 与向量两路各自的召回条数。
 const HYBRID_RECALL: usize = 30;
-/// RRF 融合常数（业界常用 60；越大两路 rank 差异对分数影响越平缓）。
+/// RRF 融合常数缺省值（业界常用 60；越大两路 rank 差异对分数影响越
+/// 平缓）。M12 起经 `[search] rrf_k` 可配（serve 启动注入
+/// [`Lingtai::set_rrf_k`] 覆盖；eval 借此扫参校准）。
 const RRF_K: u32 = 60;
 /// reranker 精排窗口（融合序前 N 条送精排）。
 const RERANK_TOP: usize = 20;
@@ -70,8 +72,12 @@ pub struct Lingtai {
     /// 精排器（None = 不精排，条件启用：仅 [llm.reranker] 配置时注入）。
     reranker: RwLock<Option<Reranker>>,
     /// 检索加权（M5-T1）：缺省全 0 = 关闭（行为与 M2-9 完全一致）；
-    /// serve 启动按 `[search]` 注入（缺省温和启用 0.2/0.2/τ30，R-M5-3）。
+    /// serve 启动按 `[search]` 注入（M12 校准落定 serve 缺省 0.1/0/τ30，
+    /// spec §12.8-1——eval 矩阵见 README 调优指南）。
     search_weights: RwLock<SearchWeights>,
+    /// RRF 融合常数 k（M12，`[search] rrf_k`）：缺省 [`RRF_K`] = 60；
+    /// serve 启动注入覆盖（eval 扫参通路）。0 钳 1。
+    rrf_k: RwLock<u32>,
 }
 
 impl Lingtai {
@@ -167,6 +173,7 @@ impl Lingtai {
             embedder: RwLock::new(None),
             reranker: RwLock::new(None),
             search_weights: RwLock::new(SearchWeights::default()),
+            rrf_k: RwLock::new(RRF_K),
         })
     }
 
@@ -258,6 +265,13 @@ impl Lingtai {
         *self.search_weights.write().unwrap() = w;
     }
 
+    /// 注入 RRF 融合常数 k（M12，`[search] rrf_k`；缺省 [`RRF_K`] = 60）。
+    /// 0 钳 1（rank 从 1 起，k=0 属退化配置——除零虽不可达，位次差
+    /// 敏感度也已失真到不可读，按最小有效值处理）。
+    pub fn set_rrf_k(&self, k: u32) {
+        *self.rrf_k.write().unwrap() = k.max(1);
+    }
+
     /// 记忆的嵌入文本：title + 空行 + body（无标题即 body）。
     fn embed_text(m: &Memory) -> String {
         match m.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -294,7 +308,8 @@ impl Lingtai {
     /// 混合检索（M2-9 新查询面；同步 [`Self::search`] 为 M1 契约原样保留）：
     /// BM25 top30 与向量余弦 top30（候选记忆先按 MemFilter 过滤，向量得分
     /// M3-3 起经 [`StoreBackend::knn`] 由后端引擎下推）→
-    /// [`vector::rrf_fuse`](k=60) → M5-T1 recency/confidence 加权重排 →
+    /// [`vector::rrf_fuse`]（k 缺省 [`RRF_K`]=60，`[search] rrf_k` 可注入，
+    /// M12）→ M5-T1 recency/confidence 加权重排 →
     /// reranker 有则对加权后的前 20 条精排 → limit 截断 → 命中 id 异步回写
     /// last_accessed_at（失败仅 warn 不阻断）。
     /// - embedder 为 `None` → 纯 BM25（与同步 search 等价，但**同样加权**——
@@ -449,7 +464,8 @@ impl Lingtai {
         // last_accessed_at）→ recency 无信号不加成；全 0 → 原序原分。
         let bm25_ids: Vec<String> = bm25.iter().map(|h| h.id.clone()).collect();
         let vec_ids: Vec<String> = scored.iter().map(|(_, id)| id.clone()).collect();
-        let mut entries = rrf_fuse(&bm25_ids, &vec_ids, RRF_K);
+        let rrf_k = *self.rrf_k.read().unwrap();
+        let mut entries = rrf_fuse(&bm25_ids, &vec_ids, rrf_k);
         // RRF 快照（加权前；explain 分解用）
         let rrf_by_id: HashMap<String, f32> = if explain {
             entries.iter().map(|(id, s)| (id.clone(), *s)).collect()
@@ -1346,6 +1362,53 @@ mod hybrid_tests {
         assert_eq!(reqs.len(), 1);
     }
 
+    /// RRF 融合常数 k 注入（M12，`[search] rrf_k` 贯通）：缺省 [`RRF_K`]=60，
+    /// `set_rrf_k` 改写融合分值（语料 BM25 零命中 → a 路空，纯向量路
+    /// rank1/rank2 → 1/(k+1) / 1/(k+2)，手算锚定）；0 钳 1（退化配置守卫）。
+    #[tokio::test]
+    async fn rrf_k_injection_changes_fused_scores() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let (a_id, b_id) = seed_semantic_neighbors(&lt).await;
+        let server = query_embedding_server().await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        let find = |hits: &Vec<crate::index::SearchHit>, id: &str| {
+            hits.iter().find(|h| h.id == id).unwrap().score
+        };
+        approx_f32(find(&hits, &a_id), 1.0 / 61.0); // 缺省 k=60
+        approx_f32(find(&hits, &b_id), 1.0 / 62.0);
+
+        lt.set_rrf_k(600);
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        approx_f32(find(&hits, &a_id), 1.0 / 601.0);
+        approx_f32(find(&hits, &b_id), 1.0 / 602.0);
+
+        lt.set_rrf_k(1);
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        approx_f32(find(&hits, &a_id), 1.0 / 2.0);
+        approx_f32(find(&hits, &b_id), 1.0 / 3.0);
+
+        // 0 钳 1：与 k=1 等价（rank 从 1 起，k=0 虽无除零但属退化配置）
+        lt.set_rrf_k(0);
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        approx_f32(find(&hits, &a_id), 1.0 / 2.0);
+        approx_f32(find(&hits, &b_id), 1.0 / 3.0);
+    }
+
     #[tokio::test]
     async fn embedder_none_hybrid_equals_bm25() {
         let dir = tempfile::tempdir().unwrap();
@@ -2025,7 +2088,8 @@ mod hybrid_tests {
     #[tokio::test]
     async fn hybrid_recency_boost_ranks_recently_accessed_first_on_equal_rrf() {
         // 同 RRF 分（各路各一条 rank1，精确平手）：B 被 get 刷新
-        // last_accessed_at、A 从未访问 → 温和缺省权重（0.2/0.2/30）下 B
+        // last_accessed_at、A 从未访问 → 显式注入权重（0.2/0.2/30；
+        // M12 起 serve 缺省全关，本用例直注入验行为）下 B
         // 反超；分值 = rrf * (1 + w_r·exp(0/τ) + w_c·conf)。
         let (lt, _dir, a_id, b_id) = tie_seed_fused(0.9, 0.9).await;
         lt.set_search_weights(crate::vector::SearchWeights {

@@ -193,10 +193,19 @@ decay_hard_days = 180     # 衰减级硬提议阈值（天，M7）：unaccessed 
 redact = true             # M11：LLM 四级管道敏感信息双重过滤（输入侧 + 产出
                            # body；命中计报告 redacted；false = 直通；缺省 true）
 
-[search]                  # 检索加权（M5-T1；缺省即温和启用，整段可省）
-recency_weight = 0.2      # recency 加权强度 w_r（0 = 关 recency 因子）
-confidence_weight = 0.2   # confidence 加权强度 w_c（0 = 关 confidence 因子）
-recency_tau_days = 30     # recency 时间常数 τ，天（0 = 关 recency 因子）
+[search]                  # 检索参数（M5-T1 加权 + M12 rrf_k；整段可省）
+recency_weight = 0.1      # recency 加权强度 w_r（0 = 关 recency 因子）。M12 校准
+                           # 落定缺省 0.1——eval 全局最优 0/0 与冻结 accept-m5 §1
+                           # （验收缺省加权在位）冲突，冻结兼容域内取最优；
+                           # w_c 是实测有害因子故缺省 0（实测表见「检索质量
+                           # 评测」节），需要时显式给键即开
+confidence_weight = 0.0   # confidence 加权强度 w_c（0 = 关 confidence 因子）
+recency_tau_days = 30     # recency 时间常数 τ，天（0 = 关 recency 因子；单独开
+                           # recency_weight 即得可用 τ，无需同时配）
+rrf_k = 60                # RRF 融合常数 k（M12 新键；缺省 60 = 业界常用。
+                           # 两路按 1/(k+rank) 求和；k 越大位次差越平缓——与
+                           # 非零加权组合时杠杆放大，k=600+0.2/0.2 实测 R@5
+                           # 塌到 0.412。0 钳 1；改值用 eval 同 seed A/B）
 ```
 
 **快照与停机（运维口径）**：快照两步原子写（M6-B2）——先落 `<正式名>.tmp` 再 rename，强退/断电至多留下 `.tmp` 残留（启动时自动清扫；恢复与轮转只认正式名 `lingtai-*.{db,dump}`）。serve 优雅退出：首个 SIGINT/SIGTERM 停止接入新请求、在途请求排空（10s 超时强退，退出码 0）；**排空期内第二个信号 → warn 一句并立即退出**（M6-B3，退出码 0——等不及排空时再敲一次即可）。
@@ -223,7 +232,16 @@ watch_scope = "personal:default"       # `lingtai watch` 同步的 scope
 4. **归并级**（`merge_pass`，M5，升级后同轮）：取最近 `merge_scan` 条 active 记忆窗口（无水位、全类型全 scope；conflict/archived/pending 不参与）按（同 type、同 scope）分组，组内取近邻对——有向量行的成员走既有 KNN（k=3，type/scope/active 过滤随查询下推，R-M4-1），无向量行退化 BM25 交叉检索近似（实现取简，等价由 LLM 兜底）；去重对集在送 LLM 前过两道 dream_state 记忆化滤除（M6 起，被剔除的对不计数不落事件）：其一是**近而未等价滤除**（`nm:<早者>:<晚者>` 键）——上轮判 `equivalent=false` 的对成员未再编辑（modified_at 水位未推进）即整对剔除，事件仅在新对/过期对时落；其二是**人工否决滤除**（`mj:<早者>:<晚者>` 键，值=`<否决代数>:<水位>`）——后入者版本链中已存在 `merge candidate: ~<该早者id>` 快照的对 = 曾提议且被否决，成员未再编辑则整对剔除；任一成员**后来被编辑**（水位推进且代数未变）→ 解锁重判（M6 修复"later 编辑不解锁"），否决翻转自身不构成编辑、再次否决刷新代数照旧抑制；解锁分支的 `mj:` 记忆刷新延迟到 LLM 裁决落点（M6 起：判不等价时连同 `nm:` 一起刷新、判等价由代数推进自愈、瞬时失败不写——失败不得吞掉编辑解锁）。**边界**：否决后 <1 个 merge 检测间隔内落在窗口内的成员编辑会被首次检测一次性吸收（按当时水位抑制到下一次成员写入——保守、可由再编辑恢复）。滤除后的对集逐对交 LLM 裁决 `{"equivalent": bool, "reason": "..."}`。`equivalent=true` → **后入者**（created_at 较晚）置 `conflict`（actor=`dream`，reason `merge candidate: ~<早者id>`，版本链快照可回滚）——裁定 R-M5-2：零新实体，复用 conflict 流，人工经 `/review` 冲突段终审，**dream 绝不自动归档**；被置位者下一轮自动退出 active 窗口，同对不会重复置位（幂等）。`equivalent=false`（近邻但不等价）→ near_miss：只计数、在 `dream.merge` 事件 payload 记对（早者/晚者 id + 依据）并记忆化，不动状态，供人工翻。单对失败计数跳过，ChatClient 不可达整轮失败（无状态，下轮重扫窗口）；`merge_scan = 0` 关闭归并级。
 5. **衰减级**（`decay_pass`，M7，归并后同轮收尾）：**纯规则无 LLM**——长期无人访问的记忆逐级退场。窗口（`stale_memories`）扫 type ∈ {episodic, semantic, procedural} 且 active 且距上次访问超龄（`last_accessed_at` 判龄、NULL 回落 `created_at`；**user/feedback 型永不衰减**铁则在 SQL 层即排除；pending/conflict/archived 非 active 天然不参与）。逐条软硬同轮串行：**软衰减**——unaccessed > `decay_soft_days` 且 confidence > 0.1 → confidence ×0.9（地板 0.1 钳制，已地板短路仅计 `skipped_floor`）；写回走 store 专用 `adjust_confidence` 直写（裁定 R-M7-1：**不进版本链快照、不刷 modified_at**——高频数值微调进版本链会淹没人工编辑史，刷 modified_at 会把记忆浮回归并/升级窗口并解锁记忆化水位；confidence 不在 tantivy 索引 schema，无需索引同步；审计由 `dream.decay` 事件聚合承担）。衰减可逆无破坏，confidence 降低经 M5-T1 检索加权公式自然降权（零改动联动）。**硬提议**——confidence（取软级先行 ×0.9 后的落点值）< 0.2 且 unaccessed > `decay_hard_days` → 置 `conflict`（actor=`dream`，reason `decay candidate: <n>d unaccessed, confidence <0.2`，版本链快照可回滚，`/review` 冲突段终审；**铁则：硬提议永不自动归档**）。幂等两半（R-M7-2，与 merge candidate 同模式）：conflict 置位后自动退出 active 窗口不重置；人工否决（翻回 active）后按版本链 `decay candidate:` 前缀判重——整条跳过（不重提、不再软降、不进计数；人工把 confidence 调回 ≥0.2 后判据自然不再命中）。底账读写失败整轮 Err（无状态，下轮重扫窗口）；`decay_soft_days = 0` 关软级、`decay_hard_days = 0` 关硬级、两参全 0 关闭整级（缺省 90/180）。事件 payload（M10-B）恒含三计数键（`soft_decayed` / `hard_proposed` / `skipped_floor`）+ 两侧明细键：`soft_decayed_ids` / `hard_proposed_ids` 的 memory_id 截断列表**常态附带**（各保序前 100 条，裁定 R-M10-4；不再仅在溢出时附——R-M10-5，常规轮次同样可审计到条），真溢出时另附 `_omitted` 溢出计数——可定位到条又不让 payload 无界膨胀；`/api/stats` dream 段对 payload 原样透传。
 
-**敏感信息过滤（M11，`[dream] redact`，缺省 true）**：dream 的 LLM 四级管道（编码/纠错/升级/归并；衰减级纯规则无 LLM 不接）做**双重脱敏**——①**输入侧**：送 LLM 的文本（transcript content、记忆 title/body）先过 core 共享正则库 `redact_text`（`crates/lingtai-core/src/redact.rs`：api key 前缀族 / AKIA / ghp_ / glpat- / xoxb- / JWT / Bearer / password 赋值 / 带凭证连接串 / 私钥块——命中替换为 `[REDACTED:<类>]` 标记），顺带保护 LLM 服务日志；顺序**先脱敏后截断**（24k 窗口不被脱敏标记挤占失真）；②**产出侧**：encode/upgrade 产出的 memory body 入库前再过一遍（LLM 回显/补全的凭据由第二道网兜住）。命中计数入各级报告与事件 payload 的 `redacted` 字段。`redact = false` 直通（测试/调试用）。`mem_add` / watch 等人工手动写入**不过滤**（用户自决）。
+**敏感信息过滤（M11，`[dream] redact`，缺省 true）**：dream 的 LLM 四级管道（编码/纠错/升级/归并；衰减级纯规则无 LLM 不接）做**双重脱敏**——①**输入侧**：送 LLM 的文本（transcript content、记忆 title/body）先过 core 共享正则库 `redact_text`（`crates/lingtai-core/src/redact.rs`：api key 前缀族 / AKIA / Google `AIza` 35 位 / ghp_ / glpat- / xoxb- 及 xoxe- / JWT / Bearer / password 赋值 / 带凭证连接串 / 无 scheme 凭据对 `user:pass@host` / 私钥块（含截断半截）——命中替换为 `[REDACTED:<类>]` 标记），顺带保护 LLM 服务日志；顺序**先脱敏后截断**（24k 窗口不被脱敏标记挤占失真）；②**产出侧**：encode/upgrade 产出的 memory title/body 入库前再过一遍（LLM 回显/补全的凭据由第二道网兜住）。命中计数入各级报告与事件 payload 的 `redacted` 字段。`redact = false` 直通（测试/调试用）。`mem_add` / watch 等人工手动写入**不过滤**（用户自决）。
+
+**已知漏检面（M12，spec §12.8-2 声明段）**：`redact_text` 是**固定静态正则族**，以下形态在其能力边界之外，如实声明（过滤策略的取舍：宁可漏检不可误伤正文——过度激进的模糊规则会把正常工程文本打烂）：
+
+- **泛化赋值键**：只认 `password/passwd/pwd` 三键名——`secret`、`token`、`api_key`、`access_key` 等其它键名的赋值不命中（前缀族规则只兜 `sk-`/`AKIA`/`AIza` 等已知形状）；
+- **低熵 token**：无已知前缀、长度不足阈值或字符集混合的随机串（如裸 base64/hex 密钥、`openssl rand -hex` 直贴）不命中——静态正则无法区分密钥与正常哈希/编码文本；
+- **拆分/变形**：凭据被空格、换行、转义或编码（base64/URL-encode）打散后不命中；
+- **保守误吃面**（过度脱敏方向，非漏检但同属边界）：无 scheme 凭据对规则会把 `mailto:john@example.com` 这类单冒号 URI 当作 `user:pass@host` 误替换（安全性优先，方向可控）。
+
+升级建议：对上述面的强需求走部署层（如 dream 前置的自定义过滤器/网关审计），core 规则族保持零配置零误伤的基线。
 
 五级各落一条 `dream.encode` / `dream.audit` / `dream.upgrade` / `dream.merge` / `dream.decay` 事件（actor=`dream`，报告字段入 payload；归并级 near_miss 对随 payload 落——仅新对/过期对，记忆化滤除后的稳态轮不落；衰减级仅在有实际动作——软降或硬提议非零——时落，地板短路纯计数的稳态轮不落）；`audit_sample = 0` 关闭纠错级、`upgrade_scan = 0` 关闭升级级、`merge_scan = 0` 关闭归并级、`decay_soft_days`/`decay_hard_days` 单键 0 关该级（两参全 0 关闭衰减级）。
 
@@ -232,8 +250,8 @@ watch_scope = "personal:default"       # `lingtai watch` 同步的 scope
 配置 `[llm.embedding]` 后，REST `/api/search`、MCP `mem_search` 与 Web UI 搜索页（`/`，M4 起同切）从纯 BM25 升级为**混合检索**（同步 BM25 语义保留在门面 `Lingtai::search`，M1 契约不动；wire 不变，仅排序变优；未配置 embedding 时 UI 行为等价 BM25）：
 
 1. **两路召回**：BM25 top30 与向量余弦 top30。向量路对候选记忆按 MemFilter 过滤（type/scope 过滤 + active/pending 可见性——conflict/archived 不得经向量路浮现）。KNN pre-filter（M4 起，R-M4-1 双轨）：被过滤项占满 top-30 槽时窗口外的合格项照常召回——PG 侧把过滤下推进 KNN SQL（JOIN memories + 事务内 `SET LOCAL hnsw.iterative_scan = strict_order`，pgvector 0.8 迭代扫描语义），sqlite-vec 侧 over-fetch 迭代扩窗（k→3k→9k 上限，窗内过滤后仍不足即真不足）。旧的"过滤项占满 top-30 少召回"边界已修。
-2. **RRF 融合**：两路 id 列表按 `1/(60+rank)` 求和、降序（k=60）。
-3. **recency/confidence 加权（M5-T1，缺省温和启用 0.2/0.2/τ30，R-M5-3）**：融合分（及纯 BM25 降级路径分）乘 `1 + w_r·exp(-距上次访问天数/τ) + w_c·confidence` 后**稳定重排**——只改相对序，不改召回集与 wire（`[search]` 三键见配置段；任一键 0 = 对应因子关闭，负值钳 0）。从未访问（`last_accessed_at` 为 NULL）无 recency 信号、不加成；精排窗取**加权后**的前 20 条。全 0 时序与分值与 M2-9 完全一致（core 门面缺省即全 0，serve 注入配置值）。锚测试语义：M2-T9 名次敏感断言按 spec §12.2-3 授权更新（本任务实测锚断言均为成员断言，零改动全绿）。
+2. **RRF 融合**：两路 id 列表按 `1/(k+rank)` 求和、降序——k 缺省 60（业界常用），M12 起 `[search] rrf_k` 可配（`1..∞`；0 钳 1；eval 矩阵显示权重全关下 k ∈ {1,60,600} 读数持平，60 保留）。k 越大两路位次差越平缓——**注意与加权的交互**：k 拉大意味着 RRF 分数带被压缩，非零权重的重排杠杆相对放大（实测 0.2/0.2 + k=600 时 R@5 塌到 0.412，见调优指南表）。
+3. **recency/confidence 加权（M5-T1，M12 校准后缺省 0.1/0/τ30）**：融合分（及纯 BM25 降级路径分）乘 `1 + w_r·exp(-距上次访问天数/τ) + w_c·confidence` 后**稳定重排**——只改相对序，不改召回集与 wire（`[search]` 四键见配置段；任一键 0 = 对应因子关闭，负值钳 0）。从未访问（`last_accessed_at` 为 NULL）无 recency 信号、不加成；精排窗取**加权后**的前 20 条。全 0 时序与分值与 M2-9 完全一致（core 门面缺省即全 0）。M12 落定说明：eval 矩阵的全局最优是 0/0，但与**冻结 accept-m5 §1**冲突（该段验收「缺省 recency 加权在位」——启动日志 `search weighting enabled` + 同分平手下刚访问者反超，w_r=0 即 FAIL）；冻结兼容域内取最优 0.1/0（w_c 是实测有害因子：0.1 即压词法 R@5 至 0.844；w_r=0.1 近乎无害），R-M5-3 的 0.2/0.2 温和缺省退役——实测表见「检索质量评测」节调优指南。锚测试语义：M2-T9 名次敏感断言按 spec §12.2-3 授权更新（本任务实测锚断言均为成员断言，零改动全绿）。
 4. **条件精排**：仅配置 `[llm.reranker]` 时，把（加权后的）融合序前 20 条送 TEI 形状的 `/rerank`（`{query, texts}` → `[{index, score}]`）改写顺序；rerank 失败仅 warn、保持加权序。非 TEI 形状的内网 rerank 服务暂不支持——不配置该段即不精排（defer，不阻塞）。
 5. **降级铁则**：未配置 `[llm.embedding]` → 等价纯 BM25（**同样加权**，一致性）；查询嵌入失败 → warn 后纯 BM25（同样加权）；任何检索失败不因向量路而放大。
 6. **命中回写（M5-T1）**：hybrid 命中 id 经 `StoreBackend::touch_accessed` **异步批量回写** `last_accessed_at`（`UPDATE ... WHERE id IN`，sqlite/PG 等价；收口在 `hybrid_search` 内部——REST `/api/search`、MCP `mem_search`、UI 搜索共用一处，不重复回写）；回写失败仅 warn、绝不阻塞或失败检索响应。`get` 单条读取的顺带刷新（M1 既有语义）保留，两写同值幂等。`lingtai local` 直连路径（不经 serve）不注入权重，保持 M1 行为。
@@ -270,6 +288,7 @@ lingtai eval --embedding-url http://127.0.0.1:11434/v1 --embedding-model bge-m3 
 **数据集（`synth-zh-<N>`，N = 查询数，10..=1000，查询配比词法:改写 = 3:2）**：
 
 - **词法簇**：每簇 3 条记忆共享一个**独占关键词**（如「灰度发布」）+ 各自独立填充内容，gold = 簇成员集；查询 = 关键词（及自然语变体）——考的是 BM25 本职的关键词命中与排序。
+- **phrase/分块机制（tantivy QueryParser 的真实行为）**：单个无空格 chunk 内的多 token 查询会生成 **phrase 查询**（token 序列相邻匹配，非 OR）——整块自然语（如「关于X的记录」）会因虚词不在语料而零命中；空格切开的多个 chunk 才是 OR 组合（真实用户输入形态，eval 的词法变体查询即按此带空格构造）。调参读数异常时先想起这条：查询措辞的分块方式本身就会改变命中面。
 - **改写簇**：中文同义模板对，查询与 gold 正文**词法零重叠**（如查询「数据库连接池耗尽」vs 正文「后台链接经常不够用，排队严重」）；gold = 该簇 2 条记忆——词法检索对它们**天然不可见**。
 - 跨 scope 播种（`team:eng` / `personal:eval` / `team:qa` / `personal:beta` 四槽轮转）；评测收尾顺带断言一次 `team:*` 前缀检索（命中全部落 team 子树，报告的 `scope-prefix sanity` 位）。
 
@@ -291,17 +310,36 @@ eval 的价值在于**同 seed、同数据、只变一个配置维度**的 A/B �
 
    对比两份 JSON 的 `subsets`：`lexical` 应基本持平（词法路径无回归），`paraphrase` 的 recall@k / MRR 差值即混合增益。若改写子集仍为 0，先看 `vectors` 是否为 0（嵌入端点未生效），再看部署日志的 `llm.embedding ready`。
 
-2. **检索加权（`[search]` 的 w_r / w_c / τ）开 / 关**：eval 临时 serve 的 `[search]` 走缺省温和值（0.2/0.2/τ30），语料经异质化（confidence 0.4..0.9 + 部分记忆带 recency 访问信号）；CLI flag 面保持精简，加权 A/B 经环境变量 `LINGTAI_EVAL_EXTRA_TOML` 把改写过的配置段原样注入临时 serve：
+2. **检索加权（`[search]` 的 w_r / w_c / τ）与 rrf_k**：eval 临时 serve 的 `[search]` 走缺省值（M12 校准落定 = 0.1/0/τ30 + k60），语料经异质化（confidence 0.4..0.9 + 部分记忆带 recency 访问信号）；CLI flag 面保持精简，加权 / rrf_k A/B 经环境变量 `LINGTAI_EVAL_EXTRA_TOML` 把改写过的配置段原样注入临时 serve：
 
    ```bash
-   # 基线（缺省加权 0.2/0.2/τ30）
-   lingtai eval --suite synth-zh-100 --seed 42 --json > /tmp/w-on.json
-   # 关全部加权因子
-   LINGTAI_EVAL_EXTRA_TOML=$'[search]\nrecency_weight = 0\nconfidence_weight = 0\nrecency_tau_days = 0\n' \
-     lingtai eval --suite synth-zh-100 --seed 42 --json > /tmp/w-off.json
+   # 基线（缺省：加权全关）
+   lingtai eval --suite synth-zh-100 --seed 42 --json > /tmp/w-off.json
+   # 开加权（或 rrf_k）
+   LINGTAI_EVAL_EXTRA_TOML=$'[search]\nrecency_weight = 0.1\nconfidence_weight = 0.1\n' \
+     lingtai eval --suite synth-zh-100 --seed 42 --json > /tmp/w-on.json
+   # 扫 rrf_k
+   LINGTAI_EVAL_EXTRA_TOML=$'[search]\nrrf_k = 600\n' \
+     lingtai eval --suite synth-zh-100 --seed 42 --json > /tmp/k600.json
    ```
 
-   判读口径：recall@k 对加权**不敏感是正常的**（加权只重排不扩召回，R-M5-3），要看的是 MRR 与小 k 档（R@5）的相对变化。注意读数面：纯 BM25 态下词法查询只命中 gold（语料按关键词干净构造），加权在词法子集上读不出差异；有可读信号的形态是**混合检索态的改写子集**（向量路召回带噪声竞争者，加权重排生效）——例（本机实测，synth-zh-25 假嵌入端点）：加权开 paraphrase MRR 0.800 vs 关 1.000，两态 recall 均 1.000。若改写子集 MRR 在加权开时反降，说明 w_r / w_c 压过了向量相似度本征序，回调（如 0.2 → 0.1，同一 env 变量注入再测）。坏 TOML 表现为临时 serve 启动失败（就绪超时，错误信息带 serve.log 尾部）。
+   **M12 默认值校准实测表**（synth-zh-100 / seed 42 / 假嵌入端点混合态——模板对近邻向量，同端点可按 eval.rs 的 PARA_TEMPLATES 复刻；改写子集 = 加权读数面）。落定：**w_r=0.1 / w_c=0 / τ=30（惯性）/ rrf_k=60**。
+
+   | w_r | w_c | k | 词法 R@5 | 词法 MRR | 改写 R@5 | 改写 MRR | 全量 MRR |
+   |-----|-----|-----|---------|----------|----------|----------|----------|
+   | 0 | 0 | 60 | **1.000** | **1.000** | **1.000** | 0.946 | **0.978** |
+   | 0.1 | 0 | 60 | 0.933 | 0.942 | **1.000** | **0.967** | 0.952 |
+   | 0.1 | 0.1 | 60 | 0.844 | 0.881 | **1.000** | 0.946 | 0.907 |
+   | 0 | 0.1 | 60 | 0.839 | 0.868 | **1.000** | 0.929 | 0.892 |
+   | 0.2 | 0.2 | 60 | 0.811 | 0.863 | **1.000** | 0.865 | 0.864 |
+   | 0 | 0 | 1 | **1.000** | **1.000** | **1.000** | 0.950 | 0.980 |
+   | 0 | 0 | 600 | **1.000** | **1.000** | **1.000** | 0.942 | 0.977 |
+   | 0.2 | 0.2 | 1 | 0.906 | 0.825 | **1.000** | 0.975 | 0.885 |
+   | 0.2 | 0.2 | 600 | 0.489 | 0.791 | 0.412 | 0.397 | 0.634 |
+
+   取舍要点：① eval 全局最优是 0/0（每项指标最佳），但**冻结 accept-m5 §1** 验收「缺省 recency 加权在位」（启动日志 + 同分平手重排，w_r=0 即 FAIL）——冻结兼容域内取最优 **0.1/0**；② 伤害主要来自 w_c（confidence 因子把 RRF 共识序打散：0.1 即压词法 R@5 至 0.839），w_r=0.1 近乎无害（词法 R@5 −0.067，改写 MRR +0.021 在 seed 噪声内）；③ 权重全关下 k ∈ {1,60,600} 读数持平（±0.008），60 保留；④ **k × 权重交互**是 M11 终审所见「k=600 recall 塌陷」的真因——k 拉大压缩 RRF 分数带，权重杠杆相对放大（0.2/0.2 + k=600 改写 R@5 塌到 0.412）：调 k 时权重必须同屏看。
+
+   判读口径：recall@k 对加权**不敏感是正常的**（加权只重排不扩召回，R-M5-3），要看的是 MRR 与小 k 档（R@5）的相对变化；纯 BM25 态下词法查询只命中 gold（语料按关键词干净构造），加权读数面是**混合检索态**。若改写子集 MRR 在加权开时反降，说明 w_r / w_c 压过了向量相似度本征序，回调（同一 env 变量注入再测）。坏 TOML 表现为临时 serve 启动失败（就绪超时，错误信息带 serve.log 尾部）。
 
    通用法：**一次只动一个参数，同 seed 跑两轮，diff `--json` 输出**——这就是 eval 校准全部检索魔法数字的工作流。
 
@@ -397,7 +435,7 @@ bash scripts/accept-m3.sh
 bash scripts/accept-m5.sh
 ```
 
-stub 按 system prompt 分派四种固定回执（编码器/审计员/升格器/归并器；归并器按两条正文是否均含 `m5merge` 锚点判等价——脚本里只有归并链造的等价对含该锚点，其余近邻对一律判不等价）；`[search]` 三键与 `[dream]` `upgrade_scan`/`merge_scan` 全部吃缺省值（温和加权 0.2/0.2/τ30、升级窗口 2000、归并窗口 1000）——验收的就是缺省行为；`audit_sample = 0`（纠错级不掺和本脚本）。
+stub 按 system prompt 分派四种固定回执（编码器/审计员/升格器/归并器；归并器按两条正文是否均含 `m5merge` 锚点判等价——脚本里只有归并链造的等价对含该锚点，其余近邻对一律判不等价）；`[search]` 三键与 `[dream]` `upgrade_scan`/`merge_scan` 全部吃缺省值（M12 校准后缺省加权 0.1/0/τ30——recency 因子在位（§1 的重排与日志断言依赖它）、confidence 因子退役；升级窗口 2000、归并窗口 1000）——验收的就是缺省行为；`audit_sample = 0`（纠错级不掺和本脚本）。
 
 | 脚本段 | 覆盖 | 关键断言 |
 |---|---|---|

@@ -142,11 +142,18 @@ pub struct BackupCfg {
     pub keep: usize,
 }
 
-/// 检索加权配置（`[search]`，M5-T1 起可选；**缺省温和启用** 0.2/0.2/τ30，
-/// R-M5-3）：hybrid 融合分（及纯 BM25 降级路径分）乘
-/// `1 + w_r·exp(-days_ago/τ) + w_c·confidence` 后重排——只改相对序，
-/// 不改召回集与 wire。任一键 ≤0 = 对应因子关闭（"0=关"；负值钳 0）；
-/// recency 信号取 last_accessed_at（命中异步回写 + get 单条刷新同源）。
+/// 检索加权配置（`[search]`，M5-T1 起可选；**M12 校准落定缺省
+/// 0.1/0/τ30**，spec §12.8-1：eval 矩阵（synth-zh-100 混合态，实测表
+/// 见 README 调优指南）显示 w_c 是有害因子——任何含非零 w_c 的组合
+/// 都压低词法 R@5/MRR；w_r 单开 0.1 近乎无害。eval 全局最优 0/0 与
+/// **冻结 accept-m5 §1 冲突**（该段断言「缺省 recency 加权在位」：
+/// 启动日志 + 同分平手重排，w_r=0 即 FAIL）——冻结兼容域内取最优，
+/// R-M5-3 的 0.2/0.2 温和缺省退役）：hybrid 融合分（及纯 BM25 降级
+/// 路径分）乘 `1 + w_r·exp(-days_ago/τ) + w_c·confidence` 后重排
+/// ——只改相对序，不改召回集与 wire。任一键 ≤0 = 对应因子关闭
+/// （"0=关"；负值钳 0）；recency 信号取 last_accessed_at（命中异步
+/// 回写 + get 单条刷新同源）。τ 缺省 30：单独开 recency_weight
+/// 即得可用时间常数，无需同时配 τ。
 #[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
 #[serde(default)]
 pub struct SearchCfg {
@@ -156,14 +163,20 @@ pub struct SearchCfg {
     pub confidence_weight: f64,
     /// recency 时间常数 τ，天（0 = 关 recency 因子；w_r>0 且 τ>0 才生效）。
     pub recency_tau_days: f64,
+    /// RRF 融合常数 k（M12，spec §12.8-1）：两路 id 按 `1/(k+rank)` 求和
+    /// 融合——k 越大位次差越平缓。缺省 60（业界常用；eval 矩阵校准后
+    /// 保留——权重全关下 k ∈ {1,60,600} 读数持平，60 无损）；0 钳 1
+    /// （[`SearchCfg::rrf_k`]）；负值/非整数 TOML 解析即拒。
+    pub rrf_k: u32,
 }
 
 impl Default for SearchCfg {
     fn default() -> Self {
         Self {
-            recency_weight: 0.2,
-            confidence_weight: 0.2,
+            recency_weight: 0.1,
+            confidence_weight: 0.0,
             recency_tau_days: 30.0,
+            rrf_k: 60,
         }
     }
 }
@@ -177,6 +190,11 @@ impl SearchCfg {
             confidence_weight: self.confidence_weight.max(0.0),
             recency_tau_days: self.recency_tau_days.max(0.0),
         }
+    }
+
+    /// RRF 融合常数注入形态（0 钳 1——rank 从 1 起，k=0 属退化配置）。
+    pub fn rrf_k(&self) -> u32 {
+        self.rrf_k.max(1)
     }
 }
 
@@ -592,10 +610,12 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
             Err(e) => tracing::warn!(error = %e, "精排关闭：llm.reranker 配置无效"),
         }
     }
-    // 检索加权（M5-T1）：无条件注入（缺省即温和启用 0.2/0.2/τ30，R-M5-3；
-    // [search] 全 0 = 关闭——能力日志一行说明当前因子）
+    // 检索加权（M5-T1）：无条件注入（M12 校准落定缺省 0.1/0/τ30，
+    // spec §12.8-1——[search] 显式给键即改；全 0 时能力日志一行说明）
     let weights = cfg.search.weights();
     lt.set_search_weights(weights);
+    // RRF 融合常数（M12，[search] rrf_k）：缺省 60，注入覆盖（eval 扫参通路）
+    lt.set_rrf_k(cfg.search.rrf_k());
     if weights.all_disabled() {
         tracing::warn!("[search] 加权全 0：recency/confidence 因子关闭（原始 RRF/BM25 序）");
     } else {
@@ -603,6 +623,7 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
             recency_weight = weights.recency_weight,
             confidence_weight = weights.confidence_weight,
             recency_tau_days = weights.recency_tau_days,
+            rrf_k = cfg.search.rrf_k(),
             "search weighting enabled (M5-T1)"
         );
     }
@@ -853,18 +874,24 @@ mod tests {
 
     // ---- M5-T1：[search] 检索加权配置 ----
 
-    /// 缺省温和启用（R-M5-3：0.2/0.2/τ30）；段缺失 = 缺省（与显式全键等价）；
-    /// 显式覆盖生效；负值钳 0（键 0 = 对应因子关）。
+    /// 缺省 = 校准落定 0.1/0/τ30（M12，spec §12.8-1 矩阵 + 冻结验收的
+    /// 联合约束：eval 最优 0/0 与冻结 accept-m5 §1 冲突——该段断言
+    /// 「缺省 recency 加权在位」（启动日志 `search weighting enabled` +
+    /// 同分平手下刚访问者反超，w_r=0 即 FAIL）；冻结兼容组合里 (0.1, 0)
+    /// 逐指标占优——w_c 是实测有害因子（0.1 即压词法 R@5 至 0.844），
+    /// w_r=0.1 仅 −0.067 且改写 MRR +0.021。R-M5-3 的 0.2/0.2 温和
+    /// 缺省退役；实测表见 README 调优指南。
     #[test]
     fn config_search_defaults_mild_and_overridable() {
         assert_eq!(
             ServeConfig::default().search,
             SearchCfg {
-                recency_weight: 0.2,
-                confidence_weight: 0.2,
+                recency_weight: 0.1,
+                confidence_weight: 0.0,
                 recency_tau_days: 30.0,
+                rrf_k: 60,
             },
-            "缺省 = 温和启用（R-M5-3）"
+            "缺省 = 0.1/0/τ30（M12 校准落定：冻结兼容域内最优）"
         );
         // 段缺失 → 缺省（serde(default)，与既有段语义一致）
         let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
@@ -872,7 +899,7 @@ mod tests {
         // 部分键覆盖：未给键取缺省
         let cfg = parse_cfg("[search]\nrecency_weight = 0.5\n");
         assert_eq!(cfg.search.recency_weight, 0.5);
-        assert_eq!(cfg.search.confidence_weight, 0.2);
+        assert_eq!(cfg.search.confidence_weight, 0.0);
         assert_eq!(cfg.search.recency_tau_days, 30.0);
         // 全键显式 0 = 全关
         let cfg = parse_cfg(
@@ -884,8 +911,39 @@ mod tests {
         assert_eq!(cfg.search.weights().confidence_weight, 0.0);
         assert_eq!(cfg.search.weights().recency_tau_days, 0.0);
         assert!(!cfg.search.weights().recency_enabled());
-        // 注入形态直查：缺省权重可算 recency（w_r>0 且 τ>0）
+        // 注入形态直查：缺省 recency 因子在位（w_r>0 且 τ>0——冻结
+        // accept-m5 §1 的「缺省加权在位」语义）、confidence 因子关；
+        // 显式给键仍可全开（能力保留）
         assert!(ServeConfig::default().search.weights().recency_enabled());
+        assert!(!ServeConfig::default().search.weights().confidence_enabled());
+        let on = parse_cfg("[search]\nrecency_weight = 0.2\nconfidence_weight = 0.2\n");
+        assert!(on.search.weights().recency_enabled());
+        assert!(on.search.weights().confidence_enabled());
+    }
+
+    /// RRF 融合常数 `[search] rrf_k`（M12，spec §12.8-1）：缺省 60；显式
+    /// 覆盖生效（eval 经 `LINGTAI_EVAL_EXTRA_TOML` 扫参的通路）；0 钳 1
+    /// （rank 从 1 起，k=0 属退化配置）；负值由 TOML→u32 反序列化直接
+    /// 拒绝（启动明确报错，不静默回退）。
+    #[test]
+    fn config_search_rrf_k_default_overridable_clamped() {
+        assert_eq!(
+            ServeConfig::default().search.rrf_k,
+            60,
+            "缺省 = 业界常用 60（与 M2-9 既有行为一致）"
+        );
+        // 段缺失 → 缺省（serde(default)）
+        let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
+        assert_eq!(cfg.search.rrf_k(), 60);
+        // 显式覆盖
+        let cfg = parse_cfg("[search]\nrrf_k = 600\n");
+        assert_eq!(cfg.search.rrf_k(), 600);
+        // 0 钳 1
+        let cfg = parse_cfg("[search]\nrrf_k = 0\n");
+        assert_eq!(cfg.search.rrf_k(), 1);
+        // 负值 / 非整数：反序列化拒绝（配置错误明确报错）
+        assert!(toml::from_str::<ServeConfig>("[search]\nrrf_k = -5\n").is_err());
+        assert!(toml::from_str::<ServeConfig>("[search]\nrrf_k = 1.5\n").is_err());
     }
 
     // ---- 冻结契约：config.example.toml 零生效键 ----

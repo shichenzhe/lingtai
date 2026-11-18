@@ -259,6 +259,32 @@ mod tests {
         assert!(rrf_fuse(&[], &[], 60).is_empty());
     }
 
+    #[test]
+    fn rrf_fuse_k_flips_order_between_deep_overlap_and_single_top_rank() {
+        // M12 校准动因的纯函数面：k 控制秩差敏感度。x 仅 a 路 rank1
+        // （1/(k+1)）；y 两路都 rank5（2/(k+5)）——k 小时顶级位次占优
+        // （k=1：0.5 > 2/6），k 大时秩差抹平、重叠深度占优（k=600：
+        // 1/601 < 2/605）→ 同输入两 k 下 x/y 相对序翻转。
+        let a: Vec<String> = ["x", "d1", "d2", "d3", "y"].map(Into::into).to_vec();
+        let b: Vec<String> = ["e1", "e2", "e3", "e4", "y"].map(Into::into).to_vec();
+        let pos =
+            |fused: &[(String, f32)], id: &str| fused.iter().position(|(i, _)| i == id).unwrap();
+
+        let k1 = rrf_fuse(&a, &b, 1);
+        assert!(
+            pos(&k1, "x") < pos(&k1, "y"),
+            "k=1：单路顶级位次（1/2）压过两路深处重叠（2/6）：{:?}",
+            k1
+        );
+
+        let k600 = rrf_fuse(&a, &b, 600);
+        assert!(
+            pos(&k600, "y") < pos(&k600, "x"),
+            "k=600：秩差抹平，两路重叠深度（2/605）反超单路顶级位次（1/601）：{:?}",
+            k600
+        );
+    }
+
     // ---- M5-T1 纯函数：recency_boost / weighted_score ----
 
     #[test]
