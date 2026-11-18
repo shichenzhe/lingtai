@@ -3,13 +3,14 @@
 //! 不用 `query!` 宏，编译期不连库）。
 //!
 //! 迁移双轨：`schema_migrations(version BIGINT PRIMARY KEY)` 逐版推进，
-//! v1..v6 与 SQLite `user_version` 链语义等价（v1 基础表——tags/sources 用
+//! v1..v7 与 SQLite `user_version` 链语义等价（v1 基础表——tags/sources 用
 //! JSONB、ULID TEXT 主键、时间列 timestamptz；v2 transcripts 按
 //! (machine, session_id) 去重 + 唯一索引；v3 dream_state；v4 memory_vectors
 //! ——pgvector 形态一次到位，`embedding vector(<dims>)`；v5 HNSW 余弦
 //! 索引 `vector_cosine_ops`，KNN `ORDER BY embedding <=> $1 LIMIT k` 吃序；
 //! v6 scope_acl 权限表——`(scope, "user")` 主键 + role CHECK 约束，`user`
-//! 为 PG 保留字故列名带引号）。
+//! 为 PG 保留字故列名带引号；v7 gen_cache 生成物缓存表——L0 会话摘要的
+//! 指纹缓存，列全 TEXT 与 SQLite 同形）。
 //!
 //! 时间映射：PG timestamptz ↔ [`Memory`] 的 RFC3339 字符串（读出统一
 //! 格式化为固定 9 位纳秒形式，与 SQLite 同形，字典序 = 时间序）。
@@ -31,8 +32,8 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Row};
 
 use crate::backend::{
-    AclRow, KnnFilter, Role, ScopeSel, ScopeView, StatsCounts, StoreBackend, TimeRange, VersionRow,
-    ensure_acl_input,
+    AclRow, GenCacheRow, KnnFilter, Role, ScopeSel, ScopeView, StatsCounts, StoreBackend,
+    TimeRange, VersionRow, ensure_acl_input,
 };
 use crate::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
@@ -41,8 +42,8 @@ use crate::model::{
 use crate::sqlite::{SnapshotRow, illegal_archived_msg, memory_snapshot_json, new_ulid};
 
 /// 当前 schema 版本（`schema_migrations` 最大已应用版本，与 SQLite
-/// [`crate::sqlite::SCHEMA_VERSION`] 同步 = 6）。
-pub const SCHEMA_VERSION: i64 = 6;
+/// [`crate::sqlite::SCHEMA_VERSION`] 同步 = 7）。
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// memories 表查询列（与 [`row_to_memory`] 的列名对应）。
 const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
@@ -143,6 +144,17 @@ const MIGRATE_V6: &str = "CREATE TABLE IF NOT EXISTS scope_acl (
       PRIMARY KEY (scope, \"user\")
     )";
 
+/// v7（M13-TB，spec §12.9-2）：服务端生成物缓存表（L0 会话摘要的指纹
+/// 缓存）——与 SQLite MIGRATE_V7 同形（updated_at 两后端同为 RFC3339
+/// TEXT，字符串由实现侧生成，不用 timestamptz：行形状跨后端一致）。
+/// `IF NOT EXISTS` 幂等。
+const MIGRATE_V7: &str = "CREATE TABLE IF NOT EXISTS gen_cache (
+      cache_key   TEXT PRIMARY KEY,
+      payload     TEXT NOT NULL,
+      fingerprint TEXT NOT NULL,
+      updated_at  TEXT NOT NULL
+    )";
+
 /// 迁移步列表：`(版本, 语句集)`，按序逐版套用；每版一个事务
 /// （DDL + INSERT INTO schema_migrations 同事务，中途崩溃可安全重跑）。
 fn migration_steps(dims: usize) -> Vec<(i64, Vec<String>)> {
@@ -154,6 +166,7 @@ fn migration_steps(dims: usize) -> Vec<(i64, Vec<String>)> {
         (4, vec![migrate_v4_sql(dims)]),
         (5, migrate_v5_sqls(dims)),
         (6, vec![MIGRATE_V6.to_string()]),
+        (7, vec![MIGRATE_V7.to_string()]),
     ]
 }
 
@@ -214,7 +227,7 @@ impl PgStore {
     pub(crate) async fn truncate_for_test(&self) -> anyhow::Result<()> {
         sqlx::query(
             "TRUNCATE memories, memory_versions, transcripts, events, dream_state, \
-             memory_vectors, scope_acl RESTART IDENTITY CASCADE",
+             memory_vectors, scope_acl, gen_cache RESTART IDENTITY CASCADE",
         )
         .execute(&self.pool)
         .await
@@ -429,6 +442,28 @@ async fn migrate(pool: &PgPool, dims: usize) -> anyhow::Result<()> {
                 .execute(pool)
                 .await
                 .context("self-heal recreate scope_acl")?;
+        }
+    }
+    // M13-TB：gen_cache 自愈（M10-TA4 教义）：`schema_migrations` 已记 v7
+    // 但 `gen_cache` 缺失（DROP 后重启）→ info 日志 + 补建**空表**。行是
+    // 缓存数据、丢失不恢复——下一请求指纹未命中即重算补齐（缓存语义，
+    // 比 scope_acl 更轻：重算即自愈，无任何按需重配）。
+    if current >= 7 {
+        let present: Option<String> = sqlx::query("SELECT to_regclass('gen_cache')::text")
+            .fetch_one(pool)
+            .await
+            .context("check gen_cache presence")?
+            .try_get(0)
+            .context("check gen_cache presence")?;
+        if present.is_none() {
+            tracing::info!(
+                "gen_cache 表缺失（schema_migrations 已记 v7）：自愈补建空缓存表，\
+                 既有缓存行不恢复（纯缓存——下一请求重算补齐，M13-TB）"
+            );
+            sqlx::query(MIGRATE_V7)
+                .execute(pool)
+                .await
+                .context("self-heal recreate gen_cache")?;
         }
     }
     Ok(())
@@ -897,6 +932,82 @@ impl StoreBackend for PgStore {
         .execute(&self.pool)
         .await
         .context("set dream state")?;
+        Ok(())
+    }
+
+    // ---- M13-TB：L0 输入窗口 + gen_cache DAO（v7 表；与 SQLite 等价） ----
+
+    /// L0 会话摘要输入窗口：`DISTINCT ON (machine, session_id)` 组内取
+    /// `at`（同分 id）最大行，外层 `at DESC, id DESC` 定序取前 `limit` 条
+    /// ——与 SQLite 的 GROUP BY + MAX 裸列实现同一语义。
+    async fn recent_session_transcripts(
+        &self,
+        limit: u32,
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, machine, project, session_id, agent, content, at FROM (
+               SELECT DISTINCT ON (machine, session_id)
+                 id, machine, project, session_id, agent, content, at
+               FROM transcripts
+               ORDER BY machine, session_id, at DESC, id DESC
+             ) recent
+             ORDER BY at DESC, id DESC LIMIT $1",
+        )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .context("recent session transcripts")?;
+        rows.iter().map(row_to_transcript).collect()
+    }
+
+    /// 读 `gen_cache` 行（缺行 None）。
+    async fn get_gen_cache(&self, cache_key: &str) -> anyhow::Result<Option<GenCacheRow>> {
+        let row = sqlx::query(
+            "SELECT payload, fingerprint, updated_at FROM gen_cache WHERE cache_key = $1",
+        )
+        .bind(cache_key)
+        .fetch_optional(&self.pool)
+        .await
+        .context("get gen cache")?;
+        row.map(|r| {
+            Ok(GenCacheRow {
+                payload: r
+                    .try_get::<String, _>(0)
+                    .context("decode gen cache payload")?,
+                fingerprint: r
+                    .try_get::<String, _>(1)
+                    .context("decode gen cache fingerprint")?,
+                updated_at: r
+                    .try_get::<String, _>(2)
+                    .context("decode gen cache updated_at")?,
+            })
+        })
+        .transpose()
+    }
+
+    /// `gen_cache` 行 UPSERT（同 key 整行覆盖；`updated_at` 在 Rust 侧生成
+    /// RFC3339 定长纳秒串写入 TEXT 列——与 SQLite 实现同形）。
+    async fn set_gen_cache(
+        &self,
+        cache_key: &str,
+        payload: &str,
+        fingerprint: &str,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO gen_cache (cache_key, payload, fingerprint, updated_at)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT(cache_key) DO UPDATE SET
+               payload = excluded.payload,
+               fingerprint = excluded.fingerprint,
+               updated_at = excluded.updated_at",
+        )
+        .bind(cache_key)
+        .bind(payload)
+        .bind(fingerprint)
+        .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+        .execute(&self.pool)
+        .await
+        .context("set gen cache")?;
         Ok(())
     }
 
@@ -2705,6 +2816,92 @@ mod dual_tests {
         }
     }
 
+    // ---- M13-TB：L0 输入窗口 + gen_cache DAO（双后端等价，迁移 v7） ----
+
+    /// L0 输入窗口双后端等价：`(machine, session_id)` 去重语义（跨 machine
+    /// 的同 session_id 是两个会话）、`at` 降序（最新在前）、limit 截断、
+    /// 零 transcripts 空集。at 由 upsert 生成，插入间隔 2ms 保序。
+    #[tokio::test]
+    async fn recent_session_transcripts_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            assert!(
+                b.recent_session_transcripts(10).await.unwrap().is_empty(),
+                "[{name}] 零 transcripts 应空集"
+            );
+            let mut recs = Vec::new();
+            for (machine, session) in [
+                ("mac-1", "s-a"),
+                ("mac-2", "s-a"),
+                ("mac-1", "s-b"),
+                ("mac-1", "s-c"),
+            ] {
+                let mut t = nt(session, "内容占位");
+                t.machine = machine.into();
+                recs.push(b.upsert_transcript(&t).await.unwrap());
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+            // 全量：at 降序（最新在前），跨 machine 同 session_id 计两会话
+            let all = b.recent_session_transcripts(10).await.unwrap();
+            let ids: Vec<&str> = all.iter().map(|t| t.id.as_str()).collect();
+            assert_eq!(ids.len(), 4, "[{name}] 四个 (machine, session) 组");
+            assert_eq!(ids[0], recs[3].id, "[{name}] 最新在前");
+            assert_eq!(ids[3], recs[0].id, "[{name}] 最旧在后");
+            // at 序与返回序一致（降序）
+            let ats: Vec<&str> = all.iter().map(|t| t.at.as_str()).collect();
+            let mut sorted = ats.clone();
+            sorted.sort_unstable();
+            sorted.reverse();
+            assert_eq!(ats, sorted, "[{name}] 返回序 = at 降序");
+            // limit 截断：前 2 = 最新两会话
+            let top2 = b.recent_session_transcripts(2).await.unwrap();
+            assert_eq!(
+                top2.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+                &ids[..2],
+                "[{name}] limit 取最新前 N"
+            );
+        }
+    }
+
+    /// gen_cache DAO 双后端等价：缺行 None → set → get 整行 → 同 key
+    /// UPSERT 覆盖 → updated_at RFC3339 可解析。
+    #[tokio::test]
+    async fn gen_cache_roundtrip_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            assert!(
+                b.get_gen_cache("l0:s=8:l=15").await.unwrap().is_none(),
+                "[{name}] 缺行应 None"
+            );
+            b.set_gen_cache("l0:s=8:l=15", r#"{"summary":"摘要"}"#, "fp-1")
+                .await
+                .unwrap();
+            let row = b.get_gen_cache("l0:s=8:l=15").await.unwrap().unwrap();
+            assert_eq!(
+                row.payload, r#"{"summary":"摘要"}"#,
+                "[{name}] payload 原样"
+            );
+            assert_eq!(row.fingerprint, "fp-1", "[{name}] fingerprint");
+            chrono::DateTime::parse_from_rfc3339(&row.updated_at)
+                .unwrap_or_else(|e| panic!("[{name}] updated_at 应 RFC3339：{e}"));
+            // 同 key UPSERT 覆盖（整行）
+            b.set_gen_cache("l0:s=8:l=15", r#"{"summary":"新摘要"}"#, "fp-2")
+                .await
+                .unwrap();
+            let row = b.get_gen_cache("l0:s=8:l=15").await.unwrap().unwrap();
+            assert_eq!(
+                row.payload, r#"{"summary":"新摘要"}"#,
+                "[{name}] 覆盖 payload"
+            );
+            assert_eq!(row.fingerprint, "fp-2", "[{name}] 覆盖 fingerprint");
+            // 其它 key 互不干扰
+            assert!(
+                b.get_gen_cache("l0:s=8:l=30").await.unwrap().is_none(),
+                "[{name}] key 精确匹配"
+            );
+        }
+    }
+
     // ---- M10-TA1：行级可见列表（SQL 谓词，双后端等价） ----
 
     /// 行级可见列表双后端等价（R-M10-1）：谓词 `(非 personal) ∪
@@ -3691,7 +3888,7 @@ mod dual_tests {
         }
         let s = PgStore::connect(&dsn, 2)
             .await
-            .expect("空库 connect 应建全链 v1..v6");
+            .expect("空库 connect 应建全链 v1..v7");
         let versions: Vec<i64> =
             sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&s.pool)
@@ -3702,8 +3899,8 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6],
-            "逐版记账（v6 = scope_acl）"
+            vec![1, 2, 3, 4, 5, 6, 7],
+            "逐版记账（v7 = gen_cache）"
         );
         let m = s.add_memory(&nm("全链迁移后的首条记忆")).await.unwrap();
         s.upsert_vector(&m.id, 2, &[0.99, 0.1]).await.unwrap();
@@ -4029,6 +4226,50 @@ mod dual_tests {
             versions,
             (1..=SCHEMA_VERSION).collect::<Vec<_>>(),
             "自愈不得改写版本账"
+        );
+    }
+
+    /// M13-TB：gen_cache 自愈（M10-TA4 教义）——`schema_migrations` 已记
+    /// v7 但表被 DROP → 重连补建**空表**（缓存行不恢复——下一请求指纹
+    /// 未命中即重算补齐）；DAO 随即可用；版本账不动。
+    #[tokio::test]
+    async fn pg_self_heals_dropped_gen_cache() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，gen_cache 自愈用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let s = PgStore::connect(&dsn, 2).await.unwrap();
+        s.truncate_for_test().await.expect("truncate PG 测试表");
+        s.set_gen_cache("l0:s=8:l=15", r#"{"summary":"旧"}"#, "fp-old")
+            .await
+            .unwrap();
+        assert!(
+            s.get_gen_cache("l0:s=8:l=15").await.unwrap().is_some(),
+            "前置：缓存行已落"
+        );
+        sqlx::query("DROP TABLE gen_cache")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        drop(s);
+
+        let s2 = PgStore::connect(&dsn, 2).await.unwrap();
+        assert!(
+            s2.get_gen_cache("l0:s=8:l=15").await.unwrap().is_none(),
+            "自愈补建的是空表（缓存行不恢复）"
+        );
+        s2.set_gen_cache("l0:s=8:l=15", r#"{"summary":"新"}"#, "fp-new")
+            .await
+            .unwrap();
+        assert_eq!(
+            s2.get_gen_cache("l0:s=8:l=15")
+                .await
+                .unwrap()
+                .unwrap()
+                .fingerprint,
+            "fp-new",
+            "缓存 DAO 随即可用（重算即自愈）"
         );
     }
 

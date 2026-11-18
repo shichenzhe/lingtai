@@ -22,8 +22,8 @@ use anyhow::Context as _;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::backend::{
-    AclRow, Role, ScopeSel, ScopeView, StatsCounts, StoreBackend, TimeRange, VersionRow,
-    ensure_acl_input,
+    AclRow, GenCacheRow, Role, ScopeSel, ScopeView, StatsCounts, StoreBackend, TimeRange,
+    VersionRow, ensure_acl_input,
 };
 use crate::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
@@ -75,7 +75,7 @@ const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tag
                            created_at, modified_at, last_accessed_at";
 
 /// 当前 schema 版本（`PRAGMA user_version`）。
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// 缺省向量维度（R-M3-6：bge-m3 口径 1024）。sqlite-vec vec0 表按
 /// open 时的 dims 建（[`SqliteStore::open_with_dims`]）；既有表的维度
@@ -125,6 +125,20 @@ CREATE TABLE IF NOT EXISTS scope_acl (
   \"user\" TEXT NOT NULL,
   role TEXT NOT NULL CHECK (role IN ('reader','writer','admin')),
   PRIMARY KEY (scope, \"user\")
+);
+";
+
+/// v7 迁移（M13-TB，spec §12.9-2）：服务端生成物缓存表——L0 会话摘要
+/// `/api/l0` 的指纹缓存（payload = 响应载荷 JSON，fingerprint = 输入指纹，
+/// 命中直接返回不触 LLM）。纯缓存语义：表缺失自愈重建空表、行丢失由
+/// 下一请求重算补齐（M10 scope_acl 自愈同教义——表是结构，行是数据）。
+/// `IF NOT EXISTS` 幂等。
+const MIGRATE_V7: &str = "
+CREATE TABLE IF NOT EXISTS gen_cache (
+  cache_key   TEXT PRIMARY KEY,
+  payload     TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
 );
 ";
 
@@ -283,8 +297,9 @@ impl SqliteStore {
     /// 打开（或创建）底账库：启用 WAL 与外键，建表（IF NOT EXISTS）后按
     /// `user_version` 逐版本迁移（v2：transcripts 会话级去重 + 唯一索引；
     /// v3：dream_state 键值水位表；v4：memory_vectors 向量缓存表；v5：
-    /// 向量迁 sqlite-vec vec0 虚拟表；v6：scope_acl 权限表），最后把版本
-    /// 推进到 [`SCHEMA_VERSION`]。dims 取 [`DEFAULT_DIMS`]（1024）。
+    /// 向量迁 sqlite-vec vec0 虚拟表；v6：scope_acl 权限表；v7：gen_cache
+    /// 生成物缓存表），最后把版本推进到 [`SCHEMA_VERSION`]。dims 取
+    /// [`DEFAULT_DIMS`]（1024）。
     pub fn open(path: &Path) -> anyhow::Result<SqliteStore> {
         Self::open_with_dims(path, DEFAULT_DIMS)
     }
@@ -362,6 +377,21 @@ impl SqliteStore {
             );
             conn.execute_batch(MIGRATE_V6)
                 .context("self-heal recreate scope_acl")?;
+        }
+        if version < 7 {
+            conn.execute_batch(MIGRATE_V7)
+                .context("migrate to v7 (gen_cache)")?;
+        } else if !table_exists(&conn, "gen_cache")? {
+            // M13-TB：gen_cache 自愈（M10-TA4 教义）：`user_version=7` 已记账
+            // 但表缺失（DROP 后重启）→ info 日志 + 补建**空表**。行是缓存
+            // 数据、丢失不恢复——下一请求指纹未命中即重算补齐（缓存语义，
+            // 比 scope_acl 更轻：重算即自愈，无任何按需重配）。
+            tracing::info!(
+                "gen_cache 表缺失（user_version=7 已记账）：自愈补建空缓存表，\
+                 既有缓存行不恢复（纯缓存——下一请求重算补齐，M13-TB）"
+            );
+            conn.execute_batch(MIGRATE_V7)
+                .context("self-heal recreate gen_cache")?;
         }
         let dims = resolve_vec_dims(&conn, dims)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -923,6 +953,65 @@ impl SqliteStore {
             "INSERT INTO dream_state (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
+        )?;
+        Ok(())
+    }
+
+    // ---- M13-TB：L0 输入窗口 + gen_cache DAO（v7 表；与 PG 实现等价） ----
+
+    /// L0 会话摘要输入窗口：按 `(machine, session_id)` 去重（组内取 `at`
+    /// 最大行——SQLite 聚合查询裸列保证：MAX() 在场时裸列取自命中 MAX 的
+    /// 那一行）、`at` 降序（同分 id 降序）取前 `limit` 条。
+    pub(crate) fn recent_session_transcripts(
+        &self,
+        limit: u32,
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, machine, project, session_id, agent, content, MAX(at) AS at
+             FROM transcripts
+             GROUP BY machine, session_id
+             ORDER BY at DESC, id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], row_to_transcript)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 读 `gen_cache` 行（缺行 None）。
+    pub(crate) fn get_gen_cache(&self, cache_key: &str) -> anyhow::Result<Option<GenCacheRow>> {
+        let conn = self.inner.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT payload, fingerprint, updated_at FROM gen_cache WHERE cache_key = ?1",
+            params![cache_key],
+            |r| {
+                Ok(GenCacheRow {
+                    payload: r.get(0)?,
+                    fingerprint: r.get(1)?,
+                    updated_at: r.get(2)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// `gen_cache` 行 UPSERT（同 key 整行覆盖；`updated_at` 写当前
+    /// RFC3339 定长纳秒串，与 PG 实现同形）。
+    pub(crate) fn set_gen_cache(
+        &self,
+        cache_key: &str,
+        payload: &str,
+        fingerprint: &str,
+    ) -> anyhow::Result<()> {
+        let conn = self.inner.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO gen_cache (cache_key, payload, fingerprint, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(cache_key) DO UPDATE SET
+               payload = excluded.payload,
+               fingerprint = excluded.fingerprint,
+               updated_at = excluded.updated_at",
+            params![cache_key, payload, fingerprint, now_rfc3339()],
         )?;
         Ok(())
     }
@@ -1551,6 +1640,35 @@ impl StoreBackend for SqliteStore {
         let key = key.to_string();
         let value = value.to_string();
         on_blocking_pool(move || store.set_dream_state(&key, &value)).await
+    }
+
+    /// L0 输入窗口（M13-TB，trait 面）：同步实现
+    /// [`SqliteStore::recent_session_transcripts`] 的语义契约。
+    async fn recent_session_transcripts(
+        &self,
+        limit: u32,
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        let store = self.clone();
+        on_blocking_pool(move || store.recent_session_transcripts(limit)).await
+    }
+
+    async fn get_gen_cache(&self, cache_key: &str) -> anyhow::Result<Option<GenCacheRow>> {
+        let store = self.clone();
+        let cache_key = cache_key.to_string();
+        on_blocking_pool(move || store.get_gen_cache(&cache_key)).await
+    }
+
+    async fn set_gen_cache(
+        &self,
+        cache_key: &str,
+        payload: &str,
+        fingerprint: &str,
+    ) -> anyhow::Result<()> {
+        let store = self.clone();
+        let cache_key = cache_key.to_string();
+        let payload = payload.to_string();
+        let fingerprint = fingerprint.to_string();
+        on_blocking_pool(move || store.set_gen_cache(&cache_key, &payload, &fingerprint)).await
     }
 
     async fn list_acl(&self) -> anyhow::Result<Vec<AclRow>> {
@@ -2208,6 +2326,87 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(version, SCHEMA_VERSION, "v5 库重开应迁移到 v6");
+    }
+
+    /// M13-TB：gen_cache 迁移 v7 + 自愈 + 幂等重放——v6 库重开推进到 v7、
+    /// DAO 可用；`user_version=7` 已记账但表被 DROP → 重开补建**空表**
+    /// （缓存行不恢复，下一请求重算补齐）；再重开幂等（数据不动）。
+    #[test]
+    fn gen_cache_migration_v7_self_heal_and_idempotent_replay() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        // v6 旧库（open 已推进到当前版本——回拨制造"v6 库重开"前置态）
+        {
+            let s = SqliteStore::open(f.path()).unwrap();
+            let c = s.inner.conn.lock().unwrap();
+            c.pragma_update(None, "user_version", 6).unwrap();
+        }
+        let s2 = SqliteStore::open(f.path()).unwrap();
+        s2.set_gen_cache("l0:s=8:l=15", r#"{"summary":"摘要"}"#, "fp-1")
+            .unwrap();
+        assert_eq!(
+            s2.get_gen_cache("l0:s=8:l=15")
+                .unwrap()
+                .unwrap()
+                .fingerprint,
+            "fp-1",
+            "迁移后 DAO 可用"
+        );
+        let version: i64 = {
+            let c = s2.inner.conn.lock().unwrap();
+            c.query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(version, SCHEMA_VERSION, "v6 库重开应迁移到 v7");
+
+        // 自愈：版本账已记 v7 但表被 DROP → 重开补建空表（行不恢复）
+        drop(s2);
+        {
+            let s = SqliteStore::open(f.path()).unwrap();
+            let c = s.inner.conn.lock().unwrap();
+            c.execute_batch("DROP TABLE gen_cache;").unwrap();
+        }
+        let s3 = SqliteStore::open(f.path()).unwrap();
+        assert!(
+            s3.get_gen_cache("l0:s=8:l=15").unwrap().is_none(),
+            "自愈补建的是空表（缓存行不恢复）"
+        );
+        s3.set_gen_cache("l0:s=8:l=15", r#"{"summary":"重算"}"#, "fp-2")
+            .unwrap();
+
+        // 幂等重放：再重开无副作用、数据不动
+        drop(s3);
+        let s4 = SqliteStore::open(f.path()).unwrap();
+        assert_eq!(
+            s4.get_gen_cache("l0:s=8:l=15")
+                .unwrap()
+                .unwrap()
+                .fingerprint,
+            "fp-2",
+            "重开不得丢缓存行"
+        );
+    }
+
+    /// M13-TB：L0 输入窗口（sqlite 侧）——at 降序、limit 截断、零库空集
+    /// （跨 machine 与 PG 的等价断言见 pg.rs 参数化用例）。
+    #[test]
+    fn recent_session_transcripts_orders_and_limits() {
+        let s = tmp_store();
+        assert!(s.recent_session_transcripts(10).unwrap().is_empty());
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            ids.push(
+                s.upsert_transcript(&nt(&format!("s{i}"), "内容"))
+                    .unwrap()
+                    .id,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let all = s.recent_session_transcripts(10).unwrap();
+        let got: Vec<&str> = all.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(got, [ids[2].as_str(), ids[1].as_str(), ids[0].as_str()]);
+        let top1 = s.recent_session_transcripts(1).unwrap();
+        assert_eq!(top1.len(), 1);
+        assert_eq!(top1[0].id, ids[2], "limit 取最新前 N");
     }
 
     #[test]

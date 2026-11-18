@@ -372,6 +372,17 @@ pub struct StatsCounts {
     pub vectors: u64,
 }
 
+/// `gen_cache` 行（M13-TB，v7 表）：服务端生成物缓存（当前唯一消费方是
+/// L0 会话摘要 `/api/l0`）。`payload` 为调用方自定义的 JSON 载荷字符串，
+/// `fingerprint` 为输入指纹（缓存命中判据），`updated_at` 为 RFC3339 写入
+/// 时间（审计参考，不参与命中判定）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenCacheRow {
+    pub payload: String,
+    pub fingerprint: String,
+    pub updated_at: String,
+}
+
 /// 存储后端（M3：SQLite 内置缺省 / PG 团队部署约定）。
 ///
 /// 语义约定随方法逐字保留自 SQLite 版：ID 小写 ULID；时间戳 RFC3339 UTC
@@ -531,6 +542,26 @@ pub trait StoreBackend: Send + Sync {
 
     /// 写 dream 水位/状态键（UPSERT：同 key 覆盖）。
     async fn set_dream_state(&self, key: &str, value: &str) -> anyhow::Result<()>;
+
+    /// L0 会话摘要的输入窗口（M13-TB，spec §12.9-2）：按 `(machine,
+    /// session_id)` 去重后 `at` 降序（同分 id 降序定序）取前 `limit` 条
+    /// 完整转录行。去重在 SQL 内显式做（GROUP BY / DISTINCT ON）——语义
+    /// 不依赖 v2 唯一索引的存量前提；两后端对同一行集给同一顺序。
+    async fn recent_session_transcripts(&self, limit: u32)
+    -> anyhow::Result<Vec<TranscriptRecord>>;
+
+    /// 读 `gen_cache` 行（v7 表，M13-TB）：按 `cache_key` 精确读；缺行 =
+    /// `None`（缓存未命中）。行是纯缓存（表缺失/行丢失由调用方重算兜底）。
+    async fn get_gen_cache(&self, cache_key: &str) -> anyhow::Result<Option<GenCacheRow>>;
+
+    /// `gen_cache` 行 UPSERT（同 `cache_key` 整行覆盖；`updated_at` 由实现
+    /// 侧写为当前 RFC3339 UTC 时间——两后端同形定长纳秒串）。
+    async fn set_gen_cache(
+        &self,
+        cache_key: &str,
+        payload: &str,
+        fingerprint: &str,
+    ) -> anyhow::Result<()>;
 
     /// 向量行 UPSERT（同 memory_id 整行覆盖）；dim 与 vec 长度不符直接拒绝。
     async fn upsert_vector(&self, memory_id: &str, dim: usize, vec: &[f32]) -> anyhow::Result<()>;

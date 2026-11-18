@@ -3499,6 +3499,33 @@ mod hybrid_tests {
         async fn set_dream_state(&self, key: &str, value: &str) -> anyhow::Result<()> {
             crate::backend::StoreBackend::set_dream_state(self.inner.as_ref(), key, value).await
         }
+        async fn recent_session_transcripts(
+            &self,
+            limit: u32,
+        ) -> anyhow::Result<Vec<TranscriptRecord>> {
+            crate::backend::StoreBackend::recent_session_transcripts(self.inner.as_ref(), limit)
+                .await
+        }
+        async fn get_gen_cache(
+            &self,
+            cache_key: &str,
+        ) -> anyhow::Result<Option<crate::backend::GenCacheRow>> {
+            crate::backend::StoreBackend::get_gen_cache(self.inner.as_ref(), cache_key).await
+        }
+        async fn set_gen_cache(
+            &self,
+            cache_key: &str,
+            payload: &str,
+            fingerprint: &str,
+        ) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::set_gen_cache(
+                self.inner.as_ref(),
+                cache_key,
+                payload,
+                fingerprint,
+            )
+            .await
+        }
         async fn list_acl(&self) -> anyhow::Result<Vec<crate::backend::AclRow>> {
             crate::backend::StoreBackend::list_acl(self.inner.as_ref()).await
         }
