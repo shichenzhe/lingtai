@@ -911,7 +911,8 @@ mod tests {
         // LINGTAI_EVAL_EXTRA_TOML（serve_toml 只读此键）——R2 教训：
         // libtest 默认并行下同键双写是竞态，守卫 panic 语义用例
         // （env_restore_guard_survives_panic）因此改用独立探针键，
-        // 后续新增用例不得再写本键
+        // 后续新增用例对本键写与敏感读（读值参与断言）均不得
+        // ——要读先接管守卫或改用探针键
         let _guard = EnvRestore::new("LINGTAI_EVAL_EXTRA_TOML");
         unsafe { std::env::set_var("LINGTAI_EVAL_EXTRA_TOML", "[search]\nrecency_weight = 0\n") };
         let s = serve_toml(Path::new("/tmp/d"), 2, None);

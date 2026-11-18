@@ -538,7 +538,7 @@ async fn dream_scheduler_runs_merge_after_upgrade() {
 }
 
 /// M7：衰减级无 LLM 依赖——未配置 llm.chat 时调度器不再整体退出，衰减级
-/// 照常逐轮执行（软降 confidence），LLM 四级保持跳过（无水位写入）。
+/// 照常逐轮执行（软降 confidence），LLM 五级保持跳过（无水位写入）。
 #[tokio::test]
 async fn dream_scheduler_runs_decay_without_chat() {
     use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
@@ -597,7 +597,7 @@ async fn dream_scheduler_runs_decay_without_chat() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    // LLM 四级仍跳过：无水位写入（有 transcript 也不编码）
+    // LLM 五级仍跳过：无水位写入（有 transcript 也不编码）
     let _ = upsert_transcript(lt).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
@@ -606,7 +606,7 @@ async fn dream_scheduler_runs_decay_without_chat() {
             .await
             .unwrap()
             .is_none(),
-        "无 llm.chat 时 LLM 四级必须保持跳过"
+        "无 llm.chat 时 LLM 五级必须保持跳过"
     );
     task.abort();
 }

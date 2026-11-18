@@ -131,6 +131,7 @@ lingtai watch --dir /path/to/dir --debounce-ms 2000 --pull-secs 30
 - **服务端终审仲裁**（R-M2-15）：push 落库前服务端以请求 `mtime` 与条目 `modified_at` 做最终仲裁——条目较新且内容不同 → 拒更新（响应 `skipped_stale: true`，watch 据此 warn「服务端较新已保留」：本地文件不动，等服务端内容经下一轮 pull 落盘）；内容相同 → no-op（不 bump `modified_at`、不留版本）。push 前的列表比对只看第一页（200 条），窗口之外的条目会被盲推，由此兜底——旧内容绝不覆盖服务端较新条目（pull 侧已分页拉全量，不受窗口截断影响）。
 - **守护行为**：启动先做一次全量对齐（**先 pull 后 push**——pull 自带时间仲裁，离线机器的旧文件不会在仲裁前盲推覆盖服务端较新内容；本地较新的内容随后由 push 扫描推上去，与 watcher 注册无缝衔接）；此后文件变更经 notify 防抖（`--debounce-ms`）触发 push，每 `--pull-secs` 秒 pull 一轮服务端更新。单次 push/pull 失败仅 warn，下一轮重试。
 - **删除不传播**：本地删文件不会删服务端条目（记忆"只翻转不删除"的既有语义；不再需要的条目走审核端点置 archived）。同理，条目被审核置 archived 后，对应文件的后续编辑不会自动生效（upsert 保持条目 archived 状态、pull 只拉 active——保持人工归档决定，需要恢复走审核端点/回滚）。
+- **写入门禁交互（M12）**：服务端配 `[governance] require_approval` 命中 `watch_scope` 时，watch push 的新条目落 `pending` 待审（响应 `status` 键如实反映）——此时 pull 拉不到该条（pull 只拉 active），文件侧与服务端暂时不一致属预期，`/review` 批准后下一轮 pull 落盘对齐。
 
 ## 配置参考
 
@@ -182,7 +183,9 @@ api_key = "sk-..."                        # 可选
 
 [dream]
 schedule_secs = 3600      # dream 调度间隔（秒）
-default_user = "default"  # 编码产出记忆的 scope 用户（personal:<user>）
+default_user = "default"  # 编码产出记忆的 scope 用户（personal:<user>）；M12 画像级
+                           # 同用此键——聚合 personal:<default_user> 的 user/feedback
+                           # 记忆并落 lt:profile:<default_user> 画像（缺省 "default"）
 audit_sample = 20         # 纠错级每轮随机抽查条数（0 = 关闭纠错级）
 upgrade_scan = 2000       # 升级级每轮扫描的最近 active episodic 窗口（0 = 关闭升级级）
 merge_scan = 1000         # 归并级每轮扫描的最近 active 记忆窗口（0 = 关闭归并级）
@@ -190,8 +193,11 @@ decay_soft_days = 90      # 衰减级软降阈值（天，M7）：unaccessed 超
                            # confidence ×0.9（地板 0.1；user/feedback 永不衰减；0 = 关软级）
 decay_hard_days = 180     # 衰减级硬提议阈值（天，M7）：unaccessed 超此天数且
                            # confidence <0.2 → conflict 提议人工裁决（两参全 0 = 整级关闭）
-redact = true             # M11：LLM 四级管道敏感信息双重过滤（输入侧 + 产出
+redact = true             # M11：LLM 五级管道敏感信息双重过滤（输入侧 + 产出
                            # body；命中计报告 redacted；false = 直通；缺省 true）
+profile = true            # M12：画像级开关（归并后同轮归纳 personal:<default_user>
+                           # 画像 → lt:profile:<user> pending upsert；false = 跳过；
+                           # 缺省 true）
 
 [search]                  # 检索参数（M5-T1 加权 + M12 rrf_k；整段可省）
 recency_weight = 0.1      # recency 加权强度 w_r（0 = 关 recency 因子）。M12 校准
@@ -206,6 +212,16 @@ rrf_k = 60                # RRF 融合常数 k（M12 新键；缺省 60 = 业界
                            # 两路按 1/(k+rank) 求和；k 越大位次差越平缓——与
                            # 非零加权组合时杠杆放大，k=600+0.2/0.2 实测 R@5
                            # 塌到 0.412。0 钳 1；改值用 eval 同 seed A/B）
+
+# [governance]             # 写入门禁（M12，整段可选；缺省空列表 = 现状直通）
+# require_approval = ["team:*"]  # 命中列表的**新写入**落 pending 进人工审核
+                           # （前缀语义与检索 scope 尾星一致：team:* 命中
+                           # team:eng；无尾星按精确等值）。功能落点 = watch push
+                           # （upsert-by-source 新 source，现状唯一直落 active
+                           # 的写入面）；REST save / MCP mem_add 恒 pending
+                           # （M1 审核队列语义，早于本门禁）；PATCH 与 upsert
+                           # 的 update 分支是编辑既有，不设门；超管同受门。
+                           # 详见「安全」节的写入门禁小节
 ```
 
 **快照与停机（运维口径）**：快照两步原子写（M6-B2）——先落 `<正式名>.tmp` 再 rename，强退/断电至多留下 `.tmp` 残留（启动时自动清扫；恢复与轮转只认正式名 `lingtai-*.{db,dump}`）。serve 优雅退出：首个 SIGINT/SIGTERM 停止接入新请求、在途请求排空（10s 超时强退，退出码 0）；**排空期内第二个信号 → warn 一句并立即退出**（M6-B3，退出码 0——等不及排空时再敲一次即可）。
@@ -222,17 +238,18 @@ watch_scope = "personal:default"       # `lingtai watch` 同步的 scope
                                        # （服务端鉴权关闭时无须配置；config show 展示为尾 4 位脱敏）
 ```
 
-## dream 离线固化（M2/M5/M7）
+## dream 离线固化（M2/M5/M7/M12）
 
-`lingtai serve` 内置 dream 调度器（`[dream]` 配置，整段可缺省；未配置 `[llm.chat]` 时 LLM 四级启动单次 warn 后跳过、绝不刷屏——**衰减级纯规则无 LLM 依赖，无 chat 也照常运行**），每 `schedule_secs` 秒一轮，五级同轮先后执行：
+`lingtai serve` 内置 dream 调度器（`[dream]` 配置，整段可缺省；未配置 `[llm.chat]` 时 LLM 五级启动单次 warn 后跳过、绝不刷屏——**衰减级纯规则无 LLM 依赖，无 chat 也照常运行**），每 `schedule_secs` 秒一轮，六级同轮先后执行：
 
 1. **编码级**（`encode_pass`）：以 `dream_state.encode_watermark` 水位扫描未处理的 transcripts，逐条（content 截断 24k chars）交 LLM 提炼为 episodic 记忆（pending、scope=`personal:<default_user>`），按 sources 中的 transcript 指针幂等判重（裁定 R-M2-3）。单条 LLM/解析失败计数跳过且水位推进（坏条不重试）；ChatClient 不可达整轮失败、水位不动、下轮重试同一批。
 2. **纠错级**（`audit_pass`，编码后同轮）：随机抽 `audit_sample` 条 active episodic 记忆（`ORDER BY RANDOM()`，无水位、每轮独立抽查），从 sources 的首个 `lt:t:<machine>:<date>:<id>` 指针取 transcript 原文（截断 24k chars）交 LLM 裁决：`contradictory` → 置 `conflict`（`set_status`，actor=`dream`，reason 前缀 `audit: `，旧行自动快照进 memory_versions，**只标记不删除**）；`consistent` / `unverifiable` 不动；transcript 缺失（指针悬空或无 `lt:t:` 来源）→ `skipped_no_transcript`。单条失败计数跳过，ChatClient 不可达整轮失败（无状态，下轮重新独立抽样）。
 3. **升级级**（`upgrade_pass`，M5，纠错后同轮）：每轮开头先做**批准对账**（裁定 R-M5-1：REST 批准端点保持纯状态翻转）——扫 active 且 sources 含 `lt:e:` 指针的 semantic，指针原件仍 active 且 `type==episodic`（M6 起守卫：`lt:e:` 误指或类型被改的非 episodic 目标 warn 跳过不归档）则归档（`set_status(Archived)`，actor=`dream`，reason `upgraded to <semantic_id>`，版本链快照可回滚；幂等）。随后取最近 `upgrade_scan` 条 active episodic 窗口（无水位）：无 `lt:t:` 指针者不参与；`lt:e:<id>` 已被引用者跳过（`skipped_dup`，重跑幂等）；聚类（裁定 R-M5-4，实现取简——窗口成员全部有向量行则两两余弦 > 0.80 连通，否则整批退化 BM25 交叉检索近似：互为批内 top-5 且分超低阈才连边，等价由 LLM 兜底）；簇须跨 ≥2 个不同 session 的 transcript 指针（场景独立性，同会话重复不升格）；合格簇交 LLM 裁决，`upgrade=true` → 产出 **pending** semantic 提议（confidence 0.6、scope=簇成员多数 scope、sources=全部成员 `lt:e:<id>`）。**升级永不自动生效**：人工批准（置 active）后由下一轮对账归档原件——指针语义、幂等、可回滚。`upgrade=false` 的簇记忆化进 dream_state（`ug:<簇成员 id 排序哈希>` 键，M6 起）：成员集不变则 10 轮内不重送（每轮递减、衰减到期重判一次），簇成员变化（新增/归档）自然形成新键照常送裁——稳态零重送 LLM、零事件堆积。单簇失败（HTTP 4xx/5xx、坏 JSON/校验失败）计数跳过，ChatClient 不可达整轮失败（无状态，下轮重扫窗口）；`upgrade_scan = 0` 关闭升级级（含对账）。
 4. **归并级**（`merge_pass`，M5，升级后同轮）：取最近 `merge_scan` 条 active 记忆窗口（无水位、全类型全 scope；conflict/archived/pending 不参与）按（同 type、同 scope）分组，组内取近邻对——有向量行的成员走既有 KNN（k=3，type/scope/active 过滤随查询下推，R-M4-1），无向量行退化 BM25 交叉检索近似（实现取简，等价由 LLM 兜底）；去重对集在送 LLM 前过两道 dream_state 记忆化滤除（M6 起，被剔除的对不计数不落事件）：其一是**近而未等价滤除**（`nm:<早者>:<晚者>` 键）——上轮判 `equivalent=false` 的对成员未再编辑（modified_at 水位未推进）即整对剔除，事件仅在新对/过期对时落；其二是**人工否决滤除**（`mj:<早者>:<晚者>` 键，值=`<否决代数>:<水位>`）——后入者版本链中已存在 `merge candidate: ~<该早者id>` 快照的对 = 曾提议且被否决，成员未再编辑则整对剔除；任一成员**后来被编辑**（水位推进且代数未变）→ 解锁重判（M6 修复"later 编辑不解锁"），否决翻转自身不构成编辑、再次否决刷新代数照旧抑制；解锁分支的 `mj:` 记忆刷新延迟到 LLM 裁决落点（M6 起：判不等价时连同 `nm:` 一起刷新、判等价由代数推进自愈、瞬时失败不写——失败不得吞掉编辑解锁）。**边界**：否决后 <1 个 merge 检测间隔内落在窗口内的成员编辑会被首次检测一次性吸收（按当时水位抑制到下一次成员写入——保守、可由再编辑恢复）。滤除后的对集逐对交 LLM 裁决 `{"equivalent": bool, "reason": "..."}`。`equivalent=true` → **后入者**（created_at 较晚）置 `conflict`（actor=`dream`，reason `merge candidate: ~<早者id>`，版本链快照可回滚）——裁定 R-M5-2：零新实体，复用 conflict 流，人工经 `/review` 冲突段终审，**dream 绝不自动归档**；被置位者下一轮自动退出 active 窗口，同对不会重复置位（幂等）。`equivalent=false`（近邻但不等价）→ near_miss：只计数、在 `dream.merge` 事件 payload 记对（早者/晚者 id + 依据）并记忆化，不动状态，供人工翻。单对失败计数跳过，ChatClient 不可达整轮失败（无状态，下轮重扫窗口）；`merge_scan = 0` 关闭归并级。
-5. **衰减级**（`decay_pass`，M7，归并后同轮收尾）：**纯规则无 LLM**——长期无人访问的记忆逐级退场。窗口（`stale_memories`）扫 type ∈ {episodic, semantic, procedural} 且 active 且距上次访问超龄（`last_accessed_at` 判龄、NULL 回落 `created_at`；**user/feedback 型永不衰减**铁则在 SQL 层即排除；pending/conflict/archived 非 active 天然不参与）。逐条软硬同轮串行：**软衰减**——unaccessed > `decay_soft_days` 且 confidence > 0.1 → confidence ×0.9（地板 0.1 钳制，已地板短路仅计 `skipped_floor`）；写回走 store 专用 `adjust_confidence` 直写（裁定 R-M7-1：**不进版本链快照、不刷 modified_at**——高频数值微调进版本链会淹没人工编辑史，刷 modified_at 会把记忆浮回归并/升级窗口并解锁记忆化水位；confidence 不在 tantivy 索引 schema，无需索引同步；审计由 `dream.decay` 事件聚合承担）。衰减可逆无破坏，confidence 降低经 M5-T1 检索加权公式自然降权（零改动联动）。**硬提议**——confidence（取软级先行 ×0.9 后的落点值）< 0.2 且 unaccessed > `decay_hard_days` → 置 `conflict`（actor=`dream`，reason `decay candidate: <n>d unaccessed, confidence <0.2`，版本链快照可回滚，`/review` 冲突段终审；**铁则：硬提议永不自动归档**）。幂等两半（R-M7-2，与 merge candidate 同模式）：conflict 置位后自动退出 active 窗口不重置；人工否决（翻回 active）后按版本链 `decay candidate:` 前缀判重——整条跳过（不重提、不再软降、不进计数；人工把 confidence 调回 ≥0.2 后判据自然不再命中）。底账读写失败整轮 Err（无状态，下轮重扫窗口）；`decay_soft_days = 0` 关软级、`decay_hard_days = 0` 关硬级、两参全 0 关闭整级（缺省 90/180）。事件 payload（M10-B）恒含三计数键（`soft_decayed` / `hard_proposed` / `skipped_floor`）+ 两侧明细键：`soft_decayed_ids` / `hard_proposed_ids` 的 memory_id 截断列表**常态附带**（各保序前 100 条，裁定 R-M10-4；不再仅在溢出时附——R-M10-5，常规轮次同样可审计到条），真溢出时另附 `_omitted` 溢出计数——可定位到条又不让 payload 无界膨胀；`/api/stats` dream 段对 payload 原样透传。
+5. **画像级**（`profile_pass`，M12，归并后同轮，`[dream] profile = true` 缺省开）：聚合 `personal:<default_user>` 的 **user/feedback 型 active 记忆**（**排除既有画像件本身**——sources 含 `lt:profile:` 键者是派生物而非素材，纳入会让画像自我引用漂移；排除后本级的写入/批准翻转也不扰动输入水位）→ title/body 先过 M11 脱敏、序列化截断 24k chars 后交 LLM 归纳（system 常量要求只输出 `{"profile": "...", "tags": [...]}`）→ 以 `lt:profile:<default_user>` 为 source **单键 upsert** 一条 **pending user 型画像记忆**（confidence 0.6；提议恒 pending，R-M12-3）。幂等三层：①**内容不变不更新**——归纳文本与既有画像 (title, body, tags) 一致则 no-op（不 update、不刷 modified_at、不留版本快照）；②**存在则同 id 版本链更新**——内容变化时 `update`（旧行快照入 memory_versions，actor=`dream`，reason `dream profile distillation` 可 grep），已批准画像被改写后重新进审核队列，批准后旧画像版本链可回滚；③**输入水位稳态安静**（M6 同款）——dream_state `pf:<user>` 键记输入集（排除画像件的 user/feedback 行，任意状态）最大 modified_at，水位未动的轮次整级跳过（零重送 LLM、零事件）；memo 只在归纳落定后写——LLM 失败轮（宕机整轮 Err / HTTP 4xx/5xx 与坏 JSON 计数跳过）不落 memo，下轮重试同输入。画像件的 `lt:profile:` 指针族与升级级 `lt:e:` 对账扫描无交叉（对账只认 semantic 型 + `lt:e:` 前缀源）。写后 spawn 后台嵌入（同编码/升格级）。
+6. **衰减级**（`decay_pass`，M7，画像后同轮收尾）：**纯规则无 LLM**——长期无人访问的记忆逐级退场。窗口（`stale_memories`）扫 type ∈ {episodic, semantic, procedural} 且 active 且距上次访问超龄（`last_accessed_at` 判龄、NULL 回落 `created_at`；**user/feedback 型永不衰减**铁则在 SQL 层即排除；pending/conflict/archived 非 active 天然不参与）。逐条软硬同轮串行：**软衰减**——unaccessed > `decay_soft_days` 且 confidence > 0.1 → confidence ×0.9（地板 0.1 钳制，已地板短路仅计 `skipped_floor`）；写回走 store 专用 `adjust_confidence` 直写（裁定 R-M7-1：**不进版本链快照、不刷 modified_at**——高频数值微调进版本链会淹没人工编辑史，刷 modified_at 会把记忆浮回归并/升级窗口并解锁记忆化水位；confidence 不在 tantivy 索引 schema，无需索引同步；审计由 `dream.decay` 事件聚合承担）。衰减可逆无破坏，confidence 降低经 M5-T1 检索加权公式自然降权（零改动联动）。**硬提议**——confidence（取软级先行 ×0.9 后的落点值）< 0.2 且 unaccessed > `decay_hard_days` → 置 `conflict`（actor=`dream`，reason `decay candidate: <n>d unaccessed, confidence <0.2`，版本链快照可回滚，`/review` 冲突段终审；**铁则：硬提议永不自动归档**）。幂等两半（R-M7-2，与 merge candidate 同模式）：conflict 置位后自动退出 active 窗口不重置；人工否决（翻回 active）后按版本链 `decay candidate:` 前缀判重——整条跳过（不重提、不再软降、不进计数；人工把 confidence 调回 ≥0.2 后判据自然不再命中）。底账读写失败整轮 Err（无状态，下轮重扫窗口）；`decay_soft_days = 0` 关软级、`decay_hard_days = 0` 关硬级、两参全 0 关闭整级（缺省 90/180）。事件 payload（M10-B）恒含三计数键（`soft_decayed` / `hard_proposed` / `skipped_floor`）+ 两侧明细键：`soft_decayed_ids` / `hard_proposed_ids` 的 memory_id 截断列表**常态附带**（各保序前 100 条，裁定 R-M10-4；不再仅在溢出时附——R-M10-5，常规轮次同样可审计到条），真溢出时另附 `_omitted` 溢出计数——可定位到条又不让 payload 无界膨胀；`/api/stats` dream 段对 payload 原样透传。
 
-**敏感信息过滤（M11，`[dream] redact`，缺省 true）**：dream 的 LLM 四级管道（编码/纠错/升级/归并；衰减级纯规则无 LLM 不接）做**双重脱敏**——①**输入侧**：送 LLM 的文本（transcript content、记忆 title/body）先过 core 共享正则库 `redact_text`（`crates/lingtai-core/src/redact.rs`：api key 前缀族 / AKIA / Google `AIza` 35 位 / ghp_ / glpat- / xoxb- 及 xoxe- / JWT / Bearer / password 赋值 / 带凭证连接串 / 无 scheme 凭据对 `user:pass@host` / 私钥块（含截断半截）——命中替换为 `[REDACTED:<类>]` 标记），顺带保护 LLM 服务日志；顺序**先脱敏后截断**（24k 窗口不被脱敏标记挤占失真）；②**产出侧**：encode/upgrade 产出的 memory title/body 入库前再过一遍（LLM 回显/补全的凭据由第二道网兜住）。命中计数入各级报告与事件 payload 的 `redacted` 字段。`redact = false` 直通（测试/调试用）。`mem_add` / watch 等人工手动写入**不过滤**（用户自决）。
+**敏感信息过滤（M11，`[dream] redact`，缺省 true）**：dream 的 LLM 五级管道（编码/纠错/升级/归并/画像；衰减级纯规则无 LLM 不接）做**双重脱敏**——①**输入侧**：送 LLM 的文本（transcript content、记忆 title/body）先过 core 共享正则库 `redact_text`（`crates/lingtai-core/src/redact.rs`：api key 前缀族 / AKIA / Google `AIza` 35 位 / ghp_ / glpat- / xoxb- 及 xoxe- / JWT / Bearer / password 赋值 / 带凭证连接串 / 无 scheme 凭据对 `user:pass@host` / 私钥块（含截断半截）——命中替换为 `[REDACTED:<类>]` 标记），顺带保护 LLM 服务日志；顺序**先脱敏后截断**（24k 窗口不被脱敏标记挤占失真）；②**产出侧**：encode/upgrade 产出的 memory title/body 与 profile 产出的画像 body 入库前再过一遍（LLM 回显/补全的凭据由第二道网兜住）。命中计数入各级报告与事件 payload 的 `redacted` 字段。`redact = false` 直通（测试/调试用）。`mem_add` / watch 等人工手动写入**不过滤**（用户自决）。
 
 **已知漏检面（M12，spec §12.8-2 声明段）**：`redact_text` 是**固定静态正则族**，以下形态在其能力边界之外，如实声明（过滤策略的取舍：宁可漏检不可误伤正文——过度激进的模糊规则会把正常工程文本打烂）：
 
@@ -244,7 +261,7 @@ watch_scope = "personal:default"       # `lingtai watch` 同步的 scope
 
 升级建议：对上述面的强需求走部署层（如 dream 前置的自定义过滤器/网关审计），core 规则族保持零配置零误伤的基线。
 
-五级各落一条 `dream.encode` / `dream.audit` / `dream.upgrade` / `dream.merge` / `dream.decay` 事件（actor=`dream`，报告字段入 payload；归并级 near_miss 对随 payload 落——仅新对/过期对，记忆化滤除后的稳态轮不落；衰减级仅在有实际动作——软降或硬提议非零——时落，地板短路纯计数的稳态轮不落）；`audit_sample = 0` 关闭纠错级、`upgrade_scan = 0` 关闭升级级、`merge_scan = 0` 关闭归并级、`decay_soft_days`/`decay_hard_days` 单键 0 关该级（两参全 0 关闭衰减级）。
+六级各落一条 `dream.encode` / `dream.audit` / `dream.upgrade` / `dream.merge` / `dream.profile` / `dream.decay` 事件（actor=`dream`，报告字段入 payload；归并级 near_miss 对随 payload 落——仅新对/过期对，记忆化滤除后的稳态轮不落；衰减级仅在有实际动作——软降或硬提议非零——时落，地板短路纯计数的稳态轮不落；画像级全零报告的稳态轮不落）；`audit_sample = 0` 关闭纠错级、`upgrade_scan = 0` 关闭升级级、`merge_scan = 0` 关闭归并级、`profile = false` 关闭画像级（M12，缺省开）、`decay_soft_days`/`decay_hard_days` 单键 0 关该级（两参全 0 关闭衰减级）。**运营面注**：`/api/stats` 的 `dream` 段保持五级键集（encode/audit/upgrade/merge/decay——accept-m7 冻结断言），画像级最新报告不进该段、经 `events_tail` 与 events 表回放可见。
 
 ## 混合检索与向量召回（M2-9）
 
@@ -349,7 +366,7 @@ eval 的价值在于**同 seed、同数据、只变一个配置维度**的 A/B �
 
 serve 提供只读统计面（运维/验收用，零配置零 JS）：
 
-- **`GET /api/stats`**（M7 起 wire 唯一新增端点，只读、携带 `x-lingtai-storage` 头）：`memories` 总数与 `by_type`/`by_status` 分布（单条聚合查询，SQLite `json_group_object` / PG `jsonb_object_agg` 各取原生写法，双后端等价）、`transcripts` / `vectors` 行数、`dream` 五级（encode/audit/upgrade/merge/decay）各自**最新一条**报告 payload（裁定 R-M7-3：从 events 表回放，单一事实源，不另存状态；该级从未落事件 → `null`）、`events_tail` 最近 20 条事件 `{kind, actor, at}`（最新在前）。
+- **`GET /api/stats`**（M7 起 wire 唯一新增端点，只读、携带 `x-lingtai-storage` 头）：`memories` 总数与 `by_type`/`by_status` 分布（单条聚合查询，SQLite `json_group_object` / PG `jsonb_object_agg` 各取原生写法，双后端等价）、`transcripts` / `vectors` 行数、`dream` 五级（encode/audit/upgrade/merge/decay——键集为 accept-m7 冻结断言；M12 画像级不进本段，其 `dream.profile` 事件经 `events_tail` 与 events 表回放可见）各自**最新一条**报告 payload（裁定 R-M7-3：从 events 表回放，单一事实源，不另存状态；该级从未落事件 → `null`）、`events_tail` 最近 20 条事件 `{kind, actor, at}`（最新在前）。
 - **UI `/stats`**（顶部导航"统计"）：同一数据的零 JS 页面——计数分布表、dream 五级最新报告（pretty JSON）、最近事件表；所有动态文本经 `html_escape`。
 
 ## M1 验收口径
@@ -567,7 +584,7 @@ max_pool = 8
 - 快照产物按后端命名：sqlite `backups/lingtai-*.db`（`VACUUM INTO`）、postgres `backups/lingtai-*.dump`（`pg_dump -Fc`）；备份轮转对两种后缀统一计数（sqlite→pg 迁移期同目录共存也不漏删）。两后端同走"临时名 + rename"原子写（M6-B2）：强退至多留 `.tmp` 残留（启动清扫，恢复只认正式名）。
 - `[llm.embedding] dims`（可选，缺省 1024 = bge-m3 口径）传给两后端建/校验向量表（R-M3-6）：维度在开库时固定，查询向量与库内不符明确报错；**须与嵌入模型实际输出一致**，否则嵌入写入被拒。切维度需重建向量缓存（M4-A1 自愈：sqlite 删 `mem_vec` / PG `DROP TABLE memory_vectors` 后重启即按新 dims 补建空表，`lingtai embed` 回填）。
 
-## 安全：Token 鉴权（M8；M9 起多用户身份）
+## 安全：Token 鉴权（M8；M9 起多用户身份；M12 起写入门禁）
 
 > **单 token vs 多用户**：`[server] auth_token` 为单共享 token 模型——持有 token 即获得读写与审核裁决的全部权限（服务端将其映射为超管用户 "default"）；需要按用户区分身份、限制写面/裁决权时，改用下方「多用户 token 身份（M9）」配置。另：token 若含 `+`，经 `?token=` 交换时需 URL 编码为 `%2B`（header/cookie 通道不受影响；推荐 `openssl rand -hex 32` 生成的 token 天然无此问题）。
 
@@ -696,3 +713,20 @@ PUT /api/acl/team:eng  {"user":"bob",  "role":"writer"}   # 写入 + 编辑
 4. **认知跨库可见口径（M10 起）**：无 scope 的列表/检索已按行级可见谓词收口（personal 私有、team 可见、显式行分享）；`/api/stats` 仍为聚合全局门（计数与报告，无逐行正文）——需要彻底隔离统计面时再收敛该端点；
 5. **收敛 MCP 消费**：普通成员走 `lingtai local` 网关 / CLI 直连 REST（矩阵全量生效）；直挂 `/mcp` 多用户模式仅超管（M9-T4）。hooks/watch 等自动化链路配专用非超管 token——capture/embed 走本人 `personal:<user>` 的 writer 门，token 疑似泄漏时落显式降权行即可封禁；
 6. **跨网段再加传输层**：TLS 反代 + 反代访问日志脱敏（`?token=` 落盘面），见上方 M8「内网 → 跨网段演进路径」。
+
+### 写入门禁 require_approval（M12）
+
+身份与 ACL 之外的一道**内容治理开关**（`[governance] require_approval`，spec §12.8-3——防投毒模式的轻量实现）：配置一组 scope 模式（前缀匹配语义与 M11 检索尾星一致——`team:*` 命中 `team:eng` 与 `team:engops`；无尾星条目按精确等值；**缺省空列表 = 现状直通，零漂移**），命中列表的**新写入**落 `pending` 进人工审核队列，照常走 `/review` 批准流。
+
+```toml
+[governance]
+require_approval = ["team:*"]   # 团队库的新写入一律待审；personal:* 不受影响
+```
+
+- **收口面（R-M12-2：服务端写路径收口）**：功能落点是 `POST /api/memories/upsert-by-source` 的**新 source 分支**——watch push 的服务端落点，也是唯一现状直落 `active` 的写入面（`lingtai watch` 只走该端点上行，服务端收口自然覆盖；响应含 `status` 键如实反映落点状态，只增不改 wire）。命中 → `pending`；未命中 → `active`（现状）。
+- **REST save 与 MCP `mem_add` 恒 pending**（M1 起的审核队列语义，早于本门禁）——命中与否都进人工审核，门禁对这两面天然满足、零行为变化。
+- **编辑既有不设门**：`PATCH /api/memories/{id}` 与 upsert 的 update 分支（同 source 内容变化）是编辑既有条目——版本链可回滚，**新写入才是投毒面**（裁决 R-M12-2）。
+- **UI 无新建表单**（只有编辑/裁决/回滚，均为编辑面）。
+- **超管同受门**：门禁在身份/ACL 判定之后的写路径上，不区分角色（治理开关不分身份）。
+- **配置错误启动报错**：空串条目与纯星 `*`（空前缀匹配一切，与空列表语义冲突）启动即拒。
+- 与 dream 的关系：dream 画像级写 `lt:profile:` 画像走门面直写（恒 pending，本就在审核队列），不经 REST 写路径——门禁与其无交集。

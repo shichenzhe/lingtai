@@ -200,7 +200,7 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                 }
             }
             // 衰减级：merge 后同轮收尾（纯规则无 LLM——未配置 chat 也照跑，
-            // 与 LLM 四级的跳过逻辑区分；两参全 0 时 decay_pass 直接全零返回）
+            // 与 LLM 五级的跳过逻辑区分；两参全 0 时 decay_pass 直接全零返回）
             match lingtai_dream::decay_pass(Arc::clone(&lt), decay_soft_days, decay_hard_days).await
             {
                 Ok(rep) if decay_touched(rep) => tracing::info!(

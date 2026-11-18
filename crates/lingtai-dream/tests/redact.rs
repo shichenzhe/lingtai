@@ -1,4 +1,4 @@
-//! M11 Task A（R-M11-1）：dream 四级 LLM 管道的敏感信息双重过滤测试。
+//! M11 Task A（R-M11-1）：dream 五级 LLM 管道的敏感信息双重过滤测试。
 //!
 //! - **输入侧**：送 LLM 的 user 内容（transcript content / 记忆 title+body）
 //!   含凭据时替换为 `[REDACTED:<类>]`，凭据原文不进请求体；

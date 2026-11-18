@@ -62,7 +62,7 @@ keep = 24
 # 非 TEI 形状的内网 rerank 服务暂不支持（defer）——不配置本段即不精排，不阻塞。
 
 # dream 离线固化（M2，整段可选）：周期把 transcripts 编码为 episodic 记忆，
-# 并随机抽查既有记忆对照底账纠错；未配置 [llm.chat] 时 LLM 四级自动跳过
+# 并随机抽查既有记忆对照底账纠错；未配置 [llm.chat] 时 LLM 五级自动跳过
 # （启动单次 warn，不刷屏）——衰减级纯规则无 LLM，照常运行
 # [dream]
 # schedule_secs = 3600      # dream 调度间隔（秒）
@@ -78,9 +78,25 @@ keep = 24
 # decay_hard_days = 180     # 衰减级硬提议阈值（天，M7）：unaccessed 超此天数且
 #                           # confidence <0.2 → conflict 提议人工裁决（永不自动
 #                           # 归档；两参全 0 = 整级关闭）
-# redact = true             # M11：LLM 四级管道敏感信息双重过滤（输入侧 +
+# redact = true             # M11：LLM 管道敏感信息双重过滤（输入侧 +
 #                           # 产出 body；命中计报告 redacted；false = 直通；
 #                           # 缺省 true——安全默认）
+# profile = true            # M12：画像级开关（第六级，归并后同轮）——聚合
+#                           # personal:<default_user> 的 user/feedback 型 active
+#                           # 记忆 → LLM 归纳 → lt:profile:<default_user> 单键
+#                           # upsert 的 pending user 型画像（进审核队列；内容
+#                           # 未变不更新）。false = 跳过；缺省 true。
+
+# 写入门禁（M12，spec §12.8-3；整段可选——冻结契约：本文件零新增生效键，
+# 只注释示例）。缺省空列表 = 现状直通（所有写入保持各自路径的既有落点，
+# 零漂移）；配置后命中列表的**新写入**落 pending 进人工审核（防投毒的
+# 轻量实现）。前缀语义与检索 scope 尾星一致（team:* 命中 team:eng）；
+# 功能落点 = watch push（upsert-by-source 新 source，唯一直落 active 的
+# 写入面）；REST save / MCP mem_add 恒 pending（M1 审核队列语义）；
+# PATCH 等编辑既有不设门；超管同受门。详见 README「安全」节的写入门禁
+# 小节。
+# [governance]
+# require_approval = ["team:*"]
 
 # 检索参数（M5 加权 + M12 rrf_k；整段可省——冻结契约：本文件零新增生效键，
 # 只注释示例）。M12 校准落定缺省 = 0.1/0/τ30 + rrf_k 60（eval 全局最优

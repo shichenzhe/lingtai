@@ -7,7 +7,7 @@
 //! password 赋值 / 带凭证连接串 / 无 scheme 凭据对 user:pass@host /
 //! 私钥块（完整 + 截断半截）。
 //!
-//! 消费方（lingtai-dream 四级 LLM 管道，R-M11-1）：
+//! 消费方（lingtai-dream 五级 LLM 管道，R-M11-1）：
 //! - **输入侧**：transcript content / 记忆 title+body 送 LLM 前脱敏
 //!   （顺带保护 LLM 服务日志）；顺序上**先脱敏后截断**（preflight A1：
 //!   脱敏标记不吃 24k 窗口预算——先截断后脱敏会让替换标记占用窗口，
