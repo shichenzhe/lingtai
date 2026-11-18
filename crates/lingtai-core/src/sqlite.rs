@@ -22,7 +22,8 @@ use anyhow::Context as _;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::backend::{
-    AclRow, Role, ScopeSel, ScopeView, StatsCounts, StoreBackend, VersionRow, ensure_acl_input,
+    AclRow, Role, ScopeSel, ScopeView, StatsCounts, StoreBackend, TimeRange, VersionRow,
+    ensure_acl_input,
 };
 use crate::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
@@ -554,7 +555,7 @@ impl SqliteStore {
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
-        self.list_memories_inner(type_, status, scope, None, limit, offset)
+        self.list_memories_ranged(type_, status, scope, None, None, limit, offset)
     }
 
     /// 行级可见列表（M10-TA1）：语义同 [`SqliteStore::list_memories`] 加
@@ -568,32 +569,41 @@ impl SqliteStore {
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
-        self.list_memories_inner(type_, status, scope, Some(view), limit, offset)
+        self.list_memories_ranged(type_, status, scope, Some(view), None, limit, offset)
     }
 
-    /// 列表实现（两入口共用）：可见性谓词（Some 时）拼进 WHERE——
-    /// `?6` = username（ACL 子查询）、`?7` = `personal:<username>`（本人
-    /// 库判主）；personal 前缀匹配用 `substr(scope, 1, 9) <> 'personal:'`
-    /// 等值比较（M10-B，A 递延必修）：SQLite 的 LIKE 对 ASCII 大小写不
-    /// 敏感，`NOT LIKE 'personal:%'` 会把 `Personal:alice` 等混合大小写
-    /// scope 误判为私有过度收口（PG 的 LIKE 大小写敏感、内存版
-    /// `strip_prefix` 逐字节——三面口径不一）；substr 等值在两后端同为
-    /// 逐字节精确比较，双后端语料测试锁定。全程参数化，无注入面
-    /// （preflight A1）。
+    /// 列表实现（全入口共用：`list_memories` / `list_memories_visible` /
+    /// trait `list_memories_ranged`）。
+    ///
+    /// 可见性谓词（view = Some 时）拼进 WHERE——`?6` = username（ACL 子
+    /// 查询）、`?7` = `personal:<username>`（本人库判主）；personal 前缀
+    /// 匹配用 `substr(scope, 1, 9) <> 'personal:'` 等值比较（M10-B，A 递延
+    /// 必修）：SQLite 的 LIKE 对 ASCII 大小写不敏感，`NOT LIKE 'personal:%'`
+    /// 会把 `Personal:alice` 等混合大小写 scope 误判为私有过度收口；substr
+    /// 等值在两后端同为逐字节精确比较，双后端语料测试锁定。全程参数化，
+    /// 无注入面（preflight A1）。
     ///
     /// M11（R-M11-2）：scope 可携带尾星前缀语法（`team:eng*`）——前缀分支
     /// 走 `substr(scope, 1, ?8) = ?9`（?8 = 前缀字符窗宽、?9 = 前缀；
     /// substr 取字符窗、等值按 BINARY 逐字节，与 [`ScopeSel::matches`]
     /// 同口径）；纯星（空前缀）经 [`ScopeSel::parse`] 拒绝（Invalid）。
-    /// SQL 恒引用 ?1..?9（rusqlite 参数数 = 最大占位序号，逐变体伸缩会
-    /// 错配）：无Vis/无前缀的槽以 `?n IS NULL` 中性子句占位（绑 NULL
-    /// 恒真，规划器可消解）。
-    fn list_memories_inner(
+    /// SQL 恒引用 ?1..?11（rusqlite 参数数 = 最大占位序号，逐变体伸缩会
+    /// 错配）：无Vis/无前缀/无时间界的槽以 `?n IS NULL` 中性子句占位
+    /// （绑 NULL 恒真，规划器可消解）。
+    ///
+    /// M13（spec §12.9-1）：`created_at` 闭区间（[`TimeRange`]，R-M13-1）
+    /// 下推进 WHERE（`?10`/`?11`，中性占位同款）——TEXT 列按库内规范形态
+    /// （定宽纳秒 + Z）字典序比较 = 时间序，界值由 [`TimeRange`] 归一成
+    /// 同形态后传入（+08:00 与 Z 同时刻同谓词）；与既有过滤栈 AND 组合，
+    /// 分页窗口在全部谓词过滤后的行集上取（分页精确，R-M10-1 同裁定）。
+    /// range = None 时该谓词不参与（零漂移）。
+    pub(crate) fn list_memories_ranged(
         &self,
         type_: Option<&MemoryType>,
         status: Option<&MemoryStatus>,
         scope: Option<&str>,
         view: Option<&ScopeView>,
+        range: Option<&TimeRange>,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
@@ -615,15 +625,20 @@ impl SqliteStore {
             ),
             None => (" AND (?6 IS NULL AND ?7 IS NULL)", None, None),
         };
+        // 时间片段恒引用 ?10/?11（M13）：中性占位同款（绑 NULL 恒真，
+        // 无区间时 SQL 形状不变——谓词可被规划器消解）
+        let time_frag = " AND (?10 IS NULL OR created_at >= ?10) \
+                        AND (?11 IS NULL OR created_at <= ?11)";
         let sql = format!(
             "SELECT {MEMORY_COLS} FROM memories
              WHERE (?1 IS NULL OR type = ?1)
                AND (?2 IS NULL OR status = ?2)
-               AND {scope_frag}{vis_frag}
+               AND {scope_frag}{vis_frag}{time_frag}
              ORDER BY modified_at DESC, id ASC LIMIT ?4 OFFSET ?5"
         );
-        // 参数恒 ?1..?9 逐序绑定：前缀分支 ?3 绑 NULL（`?3 IS NULL` 短路
-        // 成真，条件落到 substr 前缀等值）；精确分支 ?8/?9 绑 NULL
+        // 参数恒 ?1..?11 逐序绑定：前缀分支 ?3 绑 NULL（`?3 IS NULL` 短路
+        // 成真，条件落到 substr 前缀等值）；精确分支 ?8/?9 绑 NULL；
+        // 时间界绑归一形态串（None 绑 NULL 恒真）
         let type_v = type_.map(|t| t.as_str());
         let status_v = status.map(|s| s.as_str());
         let scope_v: Option<String> = match &sel {
@@ -633,6 +648,10 @@ impl SqliteStore {
         let (win, prefix_v): (Option<i64>, Option<String>) = match &sel {
             Some(ScopeSel::Prefix(p)) => (Some(ScopeSel::prefix_window_chars(p)), Some(p.clone())),
             _ => (None, None),
+        };
+        let (since_v, until_v) = match range {
+            Some(r) => (r.since.clone(), r.until.clone()),
+            None => (None, None),
         };
         let params: Vec<&dyn rusqlite::ToSql> = vec![
             &type_v,
@@ -644,6 +663,8 @@ impl SqliteStore {
             &personal_v,
             &win,
             &prefix_v,
+            &since_v,
+            &until_v,
         ];
         let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(&sql)?;
@@ -1048,6 +1069,20 @@ impl SqliteStore {
         k: usize,
         filter: &crate::backend::KnnFilter,
     ) -> anyhow::Result<Vec<(String, f32)>> {
+        self.knn_ranged(query_vec, k, filter, None)
+    }
+
+    /// 带时间区间的 KNN（M13，spec §12.9-1）：`created_at` 闭区间并入
+    /// 逐候选行判定（与 type/scope/status 同一 `stmt_check`，AND 语义）——
+    /// 界外近邻不占 top-k 槽位，扩窗形状（k→3k→9k）与 R-M4-1/M10 同
+    /// 教义。range = None 时与 [`SqliteStore::knn`] 逐字节同语义（零漂移）。
+    pub(crate) fn knn_ranged(
+        &self,
+        query_vec: &[f32],
+        k: usize,
+        filter: &crate::backend::KnnFilter,
+        range: Option<&TimeRange>,
+    ) -> anyhow::Result<Vec<(String, f32)>> {
         anyhow::ensure!(
             query_vec.len() == self.inner.dims,
             "query vector dim {} != store dims {} (R-M3-6: dims fixed at open)",
@@ -1062,12 +1097,14 @@ impl SqliteStore {
             blob.extend_from_slice(&f.to_le_bytes());
         }
         let conn = self.inner.conn.lock().unwrap();
-        // 过滤项判定：memories 行按 id 命中 type/scope/status（可选参数
-        // 绑 NULL 短路对应条件，SQL 形状固定）；status IN 恒两槽——单状态
-        // 集重复绑同一值（statuses 已保证非空）。
+        // 过滤项判定：memories 行按 id 命中 type/scope/status/时间区间
+        // （可选参数绑 NULL 短路对应条件，SQL 形状固定）；status IN 恒两槽
+        // ——单状态集重复绑同一值（statuses 已保证非空）。
         // M11（R-M11-2）：scope 可带尾星前缀——前缀分支换
         // `substr(scope, 1, ?6) = ?7`（字符窗 + BINARY 等值，与列表 SQL
         // 同口径），?3 恒 NULL 短路。纯星经 ScopeSel::parse 拒绝。
+        // M13：时间区间走 `?8`/`?9`（前缀分支）或 `?6`/`?7`（精确分支，
+        // 该两槽在精确分支本就空闲）——中性占位同款，None 绑 NULL 恒真。
         let status2 = filter
             .statuses
             .get(1)
@@ -1083,19 +1120,27 @@ impl SqliteStore {
             _ => (0, String::new()),
         };
         let is_prefix = matches!(&sel, Some(ScopeSel::Prefix(_)));
+        let (since_v, until_v) = match range {
+            Some(r) => (r.since.clone(), r.until.clone()),
+            None => (None, None),
+        };
         let mut stmt_check = conn
             .prepare_cached(if is_prefix {
                 "SELECT 1 FROM memories
                  WHERE id = ?1
                    AND (?2 IS NULL OR type = ?2)
                    AND (?3 IS NULL AND substr(scope, 1, ?6) = ?7)
-                   AND status IN (?4, ?5)"
+                   AND status IN (?4, ?5)
+                   AND (?8 IS NULL OR created_at >= ?8)
+                   AND (?9 IS NULL OR created_at <= ?9)"
             } else {
                 "SELECT 1 FROM memories
                  WHERE id = ?1
                    AND (?2 IS NULL OR type = ?2)
                    AND (?3 IS NULL OR scope = ?3)
-                   AND status IN (?4, ?5)"
+                   AND status IN (?4, ?5)
+                   AND (?6 IS NULL OR created_at >= ?6)
+                   AND (?7 IS NULL OR created_at <= ?7)"
             })
             .context("prepare knn filter check")?;
         let mut out: Vec<(String, f32)> = Vec::new();
@@ -1126,6 +1171,8 @@ impl SqliteStore {
                         status2,
                         win,
                         prefix_owned,
+                        since_v,
+                        until_v,
                     ])?
                 } else {
                     stmt_check.exists(params![
@@ -1134,6 +1181,8 @@ impl SqliteStore {
                         scope_exact,
                         filter.statuses[0].as_str(),
                         status2,
+                        since_v,
+                        until_v,
                     ])?
                 };
                 if pass {
@@ -1357,20 +1406,8 @@ impl StoreBackend for SqliteStore {
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
-        let store = self.clone();
-        let type_ = type_.cloned();
-        let status = status.cloned();
-        let scope = scope.map(str::to_string);
-        on_blocking_pool(move || {
-            store.list_memories(
-                type_.as_ref(),
-                status.as_ref(),
-                scope.as_deref(),
-                limit,
-                offset,
-            )
-        })
-        .await
+        StoreBackend::list_memories_ranged(self, type_, status, scope, None, None, limit, offset)
+            .await
     }
 
     async fn list_memories_visible(
@@ -1382,17 +1419,45 @@ impl StoreBackend for SqliteStore {
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
+        StoreBackend::list_memories_ranged(
+            self,
+            type_,
+            status,
+            scope,
+            Some(view),
+            None,
+            limit,
+            offset,
+        )
+        .await
+    }
+
+    /// 时间区间列表（M13，trait 面）：既有过滤栈与 created_at 闭区间的
+    /// AND 组合下推进 WHERE（同步实现 [`SqliteStore::list_memories_ranged`]
+    /// 的语义契约）；view/range 为 None 时对应谓词不参与。
+    async fn list_memories_ranged(
+        &self,
+        type_: Option<&MemoryType>,
+        status: Option<&MemoryStatus>,
+        scope: Option<&str>,
+        view: Option<&ScopeView>,
+        range: Option<&TimeRange>,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
         let store = self.clone();
         let type_ = type_.cloned();
         let status = status.cloned();
         let scope = scope.map(str::to_string);
-        let view = view.clone();
+        let view = view.cloned();
+        let range = range.cloned();
         on_blocking_pool(move || {
-            store.list_memories_visible(
+            store.list_memories_ranged(
                 type_.as_ref(),
                 status.as_ref(),
                 scope.as_deref(),
-                &view,
+                view.as_ref(),
+                range.as_ref(),
                 limit,
                 offset,
             )
@@ -1518,10 +1583,24 @@ impl StoreBackend for SqliteStore {
         k: usize,
         filter: &crate::backend::KnnFilter,
     ) -> anyhow::Result<Vec<(String, f32)>> {
+        StoreBackend::knn_ranged(self, query_vec, k, filter, None).await
+    }
+
+    /// 带时间区间的 KNN（M13，trait 面）：created_at 闭区间并入逐候选
+    /// 行判定（同步实现 [`SqliteStore::knn_ranged`] 的语义契约）；
+    /// range = None 时与 [`StoreBackend::knn`] 同语义。
+    async fn knn_ranged(
+        &self,
+        query_vec: &[f32],
+        k: usize,
+        filter: &crate::backend::KnnFilter,
+        range: Option<&TimeRange>,
+    ) -> anyhow::Result<Vec<(String, f32)>> {
         let store = self.clone();
         let query_vec = query_vec.to_vec();
         let filter = filter.clone();
-        on_blocking_pool(move || store.knn(&query_vec, k, &filter)).await
+        let range = range.cloned();
+        on_blocking_pool(move || store.knn_ranged(&query_vec, k, &filter, range.as_ref())).await
     }
 
     async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {
@@ -3316,6 +3395,218 @@ mod tests {
             statuses: vec![MemoryStatus::Active],
         };
         assert!(s.knn(&query, 3, &f).is_err());
+    }
+
+    // ---- M13（spec §12.9-1）：created_at 时间区间（列表下推 + knn 候选过滤） ----
+
+    /// 时间语料播种：按插入序落 5 条——甲(team:eng:be/active)、乙(team:ops/
+    /// active)、丙(personal:alice/active)、丁(personal:bob/active)、戊
+    /// (team:eng:be/pending)——返回 (tag, id, created_at) 按插入序；插入序 =
+    /// created_at 严格升序作前置断言（now_rfc3339 纳秒分辨率 + 逐条 SQL
+    /// 往返隔开）。
+    fn seed_times(s: &SqliteStore) -> Vec<(&'static str, String, String)> {
+        let plan = [
+            ("a", "team:eng:be", MemoryStatus::Active),
+            ("b", "team:ops", MemoryStatus::Active),
+            ("c", "personal:alice", MemoryStatus::Active),
+            ("d", "personal:bob", MemoryStatus::Active),
+            ("e", "team:eng:be", MemoryStatus::Pending),
+        ];
+        let mut out = Vec::new();
+        for (tag, sc, st) in plan {
+            let mut m = nm(&format!("时间列表正文{tag}"));
+            m.scope = sc.into();
+            m.status = st;
+            let mem = s.add_memory(&m).unwrap();
+            out.push((tag, mem.id, mem.created_at));
+        }
+        for w in out.windows(2) {
+            assert!(w[0].2 < w[1].2, "前置：插入序 = created_at 严格升序");
+        }
+        out
+    }
+
+    /// 闭区间边界（since/until = created_at 恰好命中）+ 跨时区等价
+    /// （+08:00 与 Z 同时刻同结果集）+ 分页在时间过滤下精确（LIMIT/OFFSET
+    /// 在谓词过滤后的行集上取，R-M10-1 同裁定）。
+    #[test]
+    fn list_time_range_closed_boundaries_pagination_and_tz_equivalence() {
+        let s = tmp_store();
+        let seed = seed_times(&s);
+        let created_of =
+            |tag: &str| -> String { seed.iter().find(|(t, _, _)| *t == tag).unwrap().2.clone() };
+        let tags_of = |ms: &[Memory]| -> Vec<&str> {
+            let mut v: Vec<&str> = ms
+                .iter()
+                .map(|m| seed.iter().find(|(_, id, _)| *id == m.id).unwrap().0)
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        let list = |r: &crate::backend::TimeRange, limit: u32, offset: u32| {
+            s.list_memories_ranged(None, None, None, None, Some(r), limit, offset)
+                .unwrap()
+        };
+
+        // since = b的 created_at：闭区间下界恰好命中b（a更早被剔）
+        let r = TimeRange::parse_opt(Some(created_of("b").as_str()), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tags_of(&list(&r, 100, 0)), vec!["b", "c", "d", "e"]);
+
+        // until = b的 created_at：闭区间上界恰好命中b（之后全被剔）
+        let r_until = TimeRange::parse_opt(None, Some(created_of("b").as_str()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(tags_of(&list(&r_until, 100, 0)), vec!["a", "b"]);
+
+        // 双界夹bc
+        let r_both = TimeRange::parse_opt(
+            Some(created_of("b").as_str()),
+            Some(created_of("c").as_str()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tags_of(&list(&r_both, 100, 0)), vec!["b", "c"]);
+
+        // 跨时区等价：b时刻改写成 +08:00 表达 → 同一结果集
+        let cst_str = chrono::DateTime::parse_from_rfc3339(&created_of("b"))
+            .unwrap()
+            .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        assert!(cst_str.ends_with("+08:00"), "前置：已换算 +08:00 形态");
+        let r_cst = TimeRange::parse_opt(Some(cst_str.as_str()), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tags_of(&list(&r_cst, 100, 0)),
+            tags_of(&list(&r, 100, 0)),
+            "+08:00 与 Z 同时刻命中同一行集"
+        );
+
+        // 分页精确：since=b 的行集按 modified_at DESC = [e,d,c,b]，
+        // limit=2 offset=1 → [d,c]（tags_of 按字节序归一为 [c,d]）
+        let page = list(&r, 2, 1);
+        let tags = tags_of(&page);
+        assert_eq!(tags, vec!["c", "d"], "时间过滤后的分页窗口");
+
+        // None 区间 = 原语义零漂移（全量 5 条）
+        let got = s
+            .list_memories_ranged(None, None, None, None, None, 100, 0)
+            .unwrap();
+        assert_eq!(got.len(), 5);
+    }
+
+    /// 时间区间与 scope 前缀 / status / 行级 ACL 的 AND 组合（与 M11/M10
+    /// 过滤栈正交叠加）。
+    #[test]
+    fn list_time_range_combines_scope_status_and_acl() {
+        let s = tmp_store();
+        let seed = seed_times(&s);
+        let created_of =
+            |tag: &str| -> String { seed.iter().find(|(t, _, _)| *t == tag).unwrap().2.clone() };
+        let tags_of = |ms: &[Memory]| -> Vec<&str> {
+            let mut v: Vec<&str> = ms
+                .iter()
+                .map(|m| seed.iter().find(|(_, id, _)| *id == m.id).unwrap().0)
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        let r = TimeRange::parse_opt(Some(created_of("b").as_str()), None)
+            .unwrap()
+            .unwrap();
+
+        // scope 前缀 + since：team:eng* 子树内 ≥b → 只剩e（a在界外）
+        let got = s
+            .list_memories_ranged(None, None, Some("team:eng*"), None, Some(&r), 100, 0)
+            .unwrap();
+        assert_eq!(tags_of(&got), vec!["e"]);
+
+        // + status=Active：e是 pending → 空
+        let got = s
+            .list_memories_ranged(
+                None,
+                Some(&MemoryStatus::Active),
+                Some("team:eng*"),
+                None,
+                Some(&r),
+                100,
+                0,
+            )
+            .unwrap();
+        assert!(got.is_empty());
+
+        // status=Pending + since：只e
+        let got = s
+            .list_memories_ranged(
+                None,
+                Some(&MemoryStatus::Pending),
+                None,
+                None,
+                Some(&r),
+                100,
+                0,
+            )
+            .unwrap();
+        assert_eq!(tags_of(&got), vec!["e"]);
+
+        // 行级 ACL（bob 视角，无显式行）+ since：c(personal:alice)不可见
+        let view = ScopeView::new("bob", vec![]);
+        let got = s
+            .list_memories_ranged(None, None, None, Some(&view), Some(&r), 100, 0)
+            .unwrap();
+        assert_eq!(tags_of(&got), vec!["b", "d", "e"]);
+    }
+
+    /// knn 时间过滤：近邻填充项早于 since（界外）、合格项晚于 since 且向量
+    /// 更远——k=1 扩窗内填充被时间谓词剔、合格项召回（over-fetch 形状与
+    /// R-M4-1/M10 同教义）；until 早于一切行 → 空；无区间零漂移。
+    #[test]
+    fn knn_time_range_filters_candidates() {
+        let s = tmp_store();
+        let mut earliest = String::new();
+        for i in 0..2 {
+            let mut m = nm(&format!("knn 时间填充正文{i}"));
+            m.status = MemoryStatus::Active;
+            let mem = s.add_memory(&m).unwrap();
+            if i == 0 {
+                earliest = mem.created_at.clone();
+            }
+            s.upsert_vector(&mem.id, 2, &[0.9, 0.2]).unwrap();
+        }
+        let mut qual = nm("knn 时间合格正文：深夜运维");
+        qual.status = MemoryStatus::Active;
+        let qualified = s.add_memory(&qual).unwrap();
+        s.upsert_vector(&qualified.id, 2, &[0.1, 0.99]).unwrap();
+
+        let query = [0.9f32, 0.2];
+        let f = crate::backend::KnnFilter::visible();
+        // since = 合格项 created_at：填充项（更早）被剔，k=1 扩窗后召回合格项
+        let r = TimeRange::parse_opt(Some(qualified.created_at.as_str()), None)
+            .unwrap()
+            .unwrap();
+        let hits = s.knn_ranged(&query, 1, &f, Some(&r)).unwrap();
+        assert_eq!(
+            hits.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            vec![qualified.id.as_str()],
+            "时间谓词剔填充、召回界内合格项"
+        );
+
+        // until = 最早行前 1 秒 → 空集
+        let before_all = (chrono::DateTime::parse_from_rfc3339(&earliest).unwrap()
+            - chrono::TimeDelta::seconds(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let r = TimeRange::parse_opt(None, Some(before_all.as_str()))
+            .unwrap()
+            .unwrap();
+        let hits = s.knn_ranged(&query, 3, &f, Some(&r)).unwrap();
+        assert!(hits.is_empty(), "全行界外应空：{hits:?}");
+
+        // 无区间零漂移：knn 原语义（填充占前二，合格项不入 top-2）
+        let hits = s.knn(&query, 2, &f).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(!hits.iter().any(|(id, _)| *id == qualified.id));
     }
 
     // ---- M3-1：trait 对象收口烟囱（收口成立的证据，非新行为断言） ----

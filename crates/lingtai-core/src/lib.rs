@@ -3086,6 +3086,33 @@ mod hybrid_tests {
             )
             .await
         }
+        // M13：trait 扩口（编译期强制补齐）——转发即可，时间语义由内层
+        // sqlite 后端承担（本 mock 只注入 touch/list 两类失败）
+        async fn list_memories_ranged(
+            &self,
+            type_: Option<&MemoryType>,
+            status: Option<&MemoryStatus>,
+            scope: Option<&str>,
+            view: Option<&crate::backend::ScopeView>,
+            range: Option<&crate::backend::TimeRange>,
+            limit: u32,
+            offset: u32,
+        ) -> anyhow::Result<Vec<Memory>> {
+            if self.fail_list.load(std::sync::atomic::Ordering::Relaxed) {
+                anyhow::bail!("list_memories injected failure (reweight metadata path)");
+            }
+            crate::backend::StoreBackend::list_memories_ranged(
+                self.inner.as_ref(),
+                type_,
+                status,
+                scope,
+                view,
+                range,
+                limit,
+                offset,
+            )
+            .await
+        }
         async fn list_versions(&self, id: &str) -> anyhow::Result<Vec<VersionRow>> {
             crate::backend::StoreBackend::list_versions(self.inner.as_ref(), id).await
         }
@@ -3183,6 +3210,23 @@ mod hybrid_tests {
             filter: &crate::backend::KnnFilter,
         ) -> anyhow::Result<Vec<(String, f32)>> {
             crate::backend::StoreBackend::knn(self.inner.as_ref(), query_vec, k, filter).await
+        }
+        // M13：trait 扩口（编译期强制补齐）——转发即可
+        async fn knn_ranged(
+            &self,
+            query_vec: &[f32],
+            k: usize,
+            filter: &crate::backend::KnnFilter,
+            range: Option<&crate::backend::TimeRange>,
+        ) -> anyhow::Result<Vec<(String, f32)>> {
+            crate::backend::StoreBackend::knn_ranged(
+                self.inner.as_ref(),
+                query_vec,
+                k,
+                filter,
+                range,
+            )
+            .await
         }
         async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {
             crate::backend::StoreBackend::memories_without_vector(self.inner.as_ref(), limit).await

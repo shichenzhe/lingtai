@@ -31,7 +31,7 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Row};
 
 use crate::backend::{
-    AclRow, KnnFilter, Role, ScopeSel, ScopeView, StatsCounts, StoreBackend, VersionRow,
+    AclRow, KnnFilter, Role, ScopeSel, ScopeView, StatsCounts, StoreBackend, TimeRange, VersionRow,
     ensure_acl_input,
 };
 use crate::model::{
@@ -242,6 +242,7 @@ impl PgStore {
         status: Option<&MemoryStatus>,
         scope: Option<&str>,
         view: Option<&ScopeView>,
+        range: Option<&TimeRange>,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
@@ -267,14 +268,20 @@ impl PgStore {
             ),
             None => (" AND ($8::text IS NULL AND $9::text IS NULL)", None, None),
         };
+        // M13（spec §12.9-1）：时间片段恒引用 $10/$11——TIMESTAMPTZ 列绑
+        // `DateTime<Utc>` **原生时刻比较**（归一见 [`TimeRange`]：+08:00
+        // 与 Z 同一时刻同谓词）；中性占位绑 NULL 恒真（无区间时谓词不参与）
+        let time_frag = " AND ($10::timestamptz IS NULL OR created_at >= $10::timestamptz) \
+                        AND ($11::timestamptz IS NULL OR created_at <= $11::timestamptz)";
         let sql = format!(
             "SELECT {MEMORY_COLS} FROM memories
                      WHERE ($1::text IS NULL OR type = $1::text)
-                       AND ($2::text IS NULL OR status = $2::text){scope_frag}{vis_frag}
+                       AND ($2::text IS NULL OR status = $2::text){scope_frag}{vis_frag}{time_frag}
                      ORDER BY modified_at DESC, id ASC LIMIT $4 OFFSET $5"
         );
-        // 绑定序 = 占位编号序（恒九值）：前缀分支 $3 绑 NULL（`$3 IS NULL`
-        // 短路成真，条件落到 substr 前缀等值）；精确分支 $6/$7 绑 NULL
+        // 绑定序 = 占位编号序（恒十一值）：前缀分支 $3 绑 NULL（`$3 IS NULL`
+        // 短路成真，条件落到 substr 前缀等值）；精确分支 $6/$7 绑 NULL；
+        // 时间界绑归一时刻（None 绑 NULL 恒真）
         let type_v = type_.map(|t| t.as_str().to_string());
         let status_v = status.map(|s| s.as_str().to_string());
         let scope_v: Option<String> = match &sel {
@@ -284,6 +291,10 @@ impl PgStore {
         let (win, prefix_v): (Option<i64>, Option<String>) = match &sel {
             Some(ScopeSel::Prefix(p)) => (Some(ScopeSel::prefix_window_chars(p)), Some(p.clone())),
             _ => (None, None),
+        };
+        let (since_v, until_v) = match range {
+            Some(r) => (r.since_dt(), r.until_dt()),
+            None => (None, None),
         };
         let rows = sqlx::query(&sql)
             .bind(type_v)
@@ -295,6 +306,8 @@ impl PgStore {
             .bind(prefix_v)
             .bind(user_v)
             .bind(personal_v)
+            .bind(since_v)
+            .bind(until_v)
             .fetch_all(&self.pool)
             .await
             .context("list memories")?;
@@ -588,7 +601,7 @@ impl StoreBackend for PgStore {
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
-        self.list_memories_inner(type_, status, scope, None, limit, offset)
+        self.list_memories_ranged(type_, status, scope, None, None, limit, offset)
             .await
     }
 
@@ -604,7 +617,24 @@ impl StoreBackend for PgStore {
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
-        self.list_memories_inner(type_, status, scope, Some(view), limit, offset)
+        self.list_memories_ranged(type_, status, scope, Some(view), None, limit, offset)
+            .await
+    }
+
+    /// 时间区间列表（M13，trait 面）：既有过滤栈与 created_at 闭区间的
+    /// AND 组合下推进 WHERE（TIMESTAMPTZ 绑 `DateTime<Utc>` 原生时刻
+    /// 比较——+08:00 与 Z 同一时刻同谓词，归一见 [`TimeRange`]）。
+    async fn list_memories_ranged(
+        &self,
+        type_: Option<&MemoryType>,
+        status: Option<&MemoryStatus>,
+        scope: Option<&str>,
+        view: Option<&ScopeView>,
+        range: Option<&TimeRange>,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        self.list_memories_inner(type_, status, scope, view, range, limit, offset)
             .await
     }
 
@@ -1014,6 +1044,19 @@ impl StoreBackend for PgStore {
         k: usize,
         filter: &KnnFilter,
     ) -> anyhow::Result<Vec<(String, f32)>> {
+        self.knn_ranged(query_vec, k, filter, None).await
+    }
+
+    /// 带时间区间的 KNN（M13，trait 面）：区间下推进 KNN SQL（timestamptz
+    /// 原生比较，迭代扫描语义不变）；range = None 时与 [`Self::knn`] 同
+    /// 语义。
+    async fn knn_ranged(
+        &self,
+        query_vec: &[f32],
+        k: usize,
+        filter: &KnnFilter,
+        range: Option<&TimeRange>,
+    ) -> anyhow::Result<Vec<(String, f32)>> {
         anyhow::ensure!(
             query_vec.len() == self.dims,
             "query vector dim {} != configured dims {} (R-M3-6: dims fixed at connect)",
@@ -1053,6 +1096,32 @@ impl StoreBackend for PgStore {
                 idx += 1;
             }
         }
+        // M13（spec §12.9-1）：created_at 闭区间下推（timestamptz 原生时刻
+        // 比较；双界在场收成单句 BETWEEN——闭区间语义 = >= 下界 AND <= 上界，
+        // 迭代扫描补给语义不变：被时间谓词滤掉的行不占 k 槽位）
+        let (since_v, until_v) = match range {
+            Some(r) => (r.since_dt(), r.until_dt()),
+            None => (None, None),
+        };
+        match (&since_v, &until_v) {
+            (Some(_), Some(_)) => {
+                sql.push_str(&format!(
+                    " AND m.created_at BETWEEN ${} AND ${}",
+                    idx,
+                    idx + 1
+                ));
+                idx += 2;
+            }
+            (Some(_), None) => {
+                sql.push_str(&format!(" AND m.created_at >= ${idx}"));
+                idx += 1;
+            }
+            (None, Some(_)) => {
+                sql.push_str(&format!(" AND m.created_at <= ${idx}"));
+                idx += 1;
+            }
+            (None, None) => {}
+        }
         sql.push_str(&format!(
             " ORDER BY v.embedding <=> $1::text::vector LIMIT ${idx}"
         ));
@@ -1072,6 +1141,12 @@ impl StoreBackend for PgStore {
                 q = q.bind(ScopeSel::prefix_window_chars(p)).bind(p.clone());
             }
             None => {}
+        }
+        if since_v.is_some() {
+            q = q.bind(since_v);
+        }
+        if until_v.is_some() {
+            q = q.bind(until_v);
         }
         q = q.bind(k as i64);
         // 同一事务内 SET LOCAL：迭代扫描只作用于本查询，提交即还原
@@ -2862,6 +2937,336 @@ mod dual_tests {
             assert!(
                 matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
                 "[{name}] knn 纯星应 Invalid：{err:#}"
+            );
+        }
+    }
+
+    // ---- M13（spec §12.9-1）：created_at 时间区间（双后端，trait 面） ----
+
+    /// 时间语料播种（双后端同序）：按插入序落 5 条——a(team:eng:be/
+    /// active)、b(team:ops/active)、c(personal:alice/active)、d
+    /// (personal:bob/active)、e(team:eng:be/pending)；行间 sleep 2ms
+    /// （PG µs 精度下确定性分隔），返回 (tag, id, created_at) 按插入序，
+    /// 插入序 = created_at 严格升序作前置断言。
+    async fn seed_time_corpus(b: &Arc<dyn StoreBackend>) -> Vec<(char, String, String)> {
+        let plan = [
+            ('a', "team:eng:be", MemoryStatus::Active),
+            ('b', "team:ops", MemoryStatus::Active),
+            ('c', "personal:alice", MemoryStatus::Active),
+            ('d', "personal:bob", MemoryStatus::Active),
+            ('e', "team:eng:be", MemoryStatus::Pending),
+        ];
+        let mut out = Vec::new();
+        for (tag, sc, st) in plan {
+            let mut m = nm(&format!("时间等价正文{tag}"));
+            m.scope = sc.to_string();
+            m.status = st;
+            let mem = b.add_memory(&m).await.unwrap();
+            out.push((tag, mem.id, mem.created_at));
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        for w in out.windows(2) {
+            assert!(w[0].2 < w[1].2, "前置：插入序 = created_at 严格升序");
+        }
+        out
+    }
+
+    /// 双后端各按自身行取界（序数边界）：闭区间两端恰好命中、+08:00 与
+    /// Z 同时刻同结果集、分页精确、与 scope 前缀/status/行级 ACL 的 AND
+    /// 组合。严格同数据同参数的跨后端等价由
+    /// [`time_range_strict_same_data_same_params`] 锁定。
+    #[tokio::test]
+    async fn time_range_closed_boundaries_combinations_across_backends() {
+        use crate::backend::{ScopeView, TimeRange};
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let seed = seed_time_corpus(b).await;
+            let created_of = |tag: char| -> String {
+                seed.iter().find(|(t, _, _)| *t == tag).unwrap().2.clone()
+            };
+            let tags_of = |ms: &[Memory]| -> Vec<char> {
+                let mut v: Vec<char> = ms
+                    .iter()
+                    .map(|m| seed.iter().find(|(_, id, _)| *id == m.id).unwrap().0)
+                    .collect();
+                v.sort_unstable();
+                v
+            };
+
+            // since = b 的 created_at：闭下界恰好命中 b（a 更早被剔）
+            let r = TimeRange::parse_opt(Some(created_of('b').as_str()), None)
+                .unwrap()
+                .unwrap();
+            let got = b
+                .list_memories_ranged(None, None, None, None, Some(&r), 100, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                tags_of(&got),
+                vec!['b', 'c', 'd', 'e'],
+                "[{name}] since 闭下界恰好命中"
+            );
+
+            // until = b 的 created_at：闭上界恰好命中 b
+            let r_until = TimeRange::parse_opt(None, Some(created_of('b').as_str()))
+                .unwrap()
+                .unwrap();
+            let got = b
+                .list_memories_ranged(None, None, None, None, Some(&r_until), 100, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                tags_of(&got),
+                vec!['a', 'b'],
+                "[{name}] until 闭上界恰好命中"
+            );
+
+            // 跨时区等价：b 时刻的 +08:00 表达 → 同一结果集
+            let cst = chrono::DateTime::parse_from_rfc3339(&created_of('b'))
+                .unwrap()
+                .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+            assert!(cst.ends_with("+08:00"), "[{name}] 前置：+08:00 形态");
+            let r_cst = TimeRange::parse_opt(Some(cst.as_str()), None)
+                .unwrap()
+                .unwrap();
+            let got_cst = b
+                .list_memories_ranged(None, None, None, None, Some(&r_cst), 100, 0)
+                .await
+                .unwrap();
+            let got_z = b
+                .list_memories_ranged(None, None, None, None, Some(&r), 100, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                tags_of(&got_cst),
+                tags_of(&got_z),
+                "[{name}] +08:00 与 Z 同时刻同结果集"
+            );
+
+            // 分页精确：since=b 行集按 modified_at DESC = [e,d,c,b]，
+            // limit=2 offset=1 → {c,d}
+            let got = b
+                .list_memories_ranged(None, None, None, None, Some(&r), 2, 1)
+                .await
+                .unwrap();
+            assert_eq!(
+                tags_of(&got),
+                vec!['c', 'd'],
+                "[{name}] 时间过滤下的分页窗口"
+            );
+
+            // 组合：scope 前缀 + since（team:eng* 子树内 ≥b 只剩 e）
+            let got = b
+                .list_memories_ranged(None, None, Some("team:eng*"), None, Some(&r), 100, 0)
+                .await
+                .unwrap();
+            assert_eq!(tags_of(&got), vec!['e'], "[{name}] 前缀 + 时间 AND");
+            // 组合：+ status=Active → e 是 pending → 空
+            let got = b
+                .list_memories_ranged(
+                    None,
+                    Some(&MemoryStatus::Active),
+                    Some("team:eng*"),
+                    None,
+                    Some(&r),
+                    100,
+                    0,
+                )
+                .await
+                .unwrap();
+            assert!(got.is_empty(), "[{name}] 前缀 + Active + 时间 AND");
+            // 组合：行级 ACL（bob 视角）+ since → c(personal:alice) 不可见
+            let view = ScopeView::new("bob", b.list_acl().await.unwrap());
+            let got = b
+                .list_memories_ranged(None, None, None, Some(&view), Some(&r), 100, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                tags_of(&got),
+                vec!['b', 'd', 'e'],
+                "[{name}] 行级 ACL + 时间 AND"
+            );
+        }
+    }
+
+    /// **同数据同参数同结果集**（双后端等价的严格形态）：两库各播 4 行
+    /// 后把 created_at/modified_at 钉到**同一定值序列**（直接 SQL，
+    /// µs 对齐形态——PG TIMESTAMPTZ 精度；sqlite 读回同串），同一
+    /// TimeRange 参数下断言**逐位相同**的结果序列（含 +08:00 形态参数
+    /// 与 Z 形态参数同结果）。
+    #[tokio::test]
+    async fn time_range_strict_same_data_same_params() {
+        use crate::backend::TimeRange;
+        // 定值序列（µs 对齐；modified_at 同值 → 结果序由 id ASC 次序键定）
+        let pins = [
+            ('a', "2026-11-10T00:00:00.000000000Z"),
+            ('b', "2026-11-11T12:00:00.000000000Z"),
+            ('c', "2026-11-12T00:00:00.000000000Z"),
+            ('d', "2026-11-13T00:00:00.000000000Z"),
+        ];
+
+        // sqlite：自建库（in-module 私有字段直访钉值）
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let s = SqliteStore::open_with_dims(&dir.path().join("l.db"), 2).unwrap();
+            let mut ids: Vec<(char, String)> = Vec::new();
+            for (tag, _) in pins {
+                let mut m = nm(&format!("严格等价正文{tag}"));
+                m.status = MemoryStatus::Active;
+                let mem = s.add_memory(&m).unwrap();
+                ids.push((tag, mem.id));
+            }
+            // 钉值走旁路连接（SqliteStore.inner 对 pg 模块私有；WAL 态
+            // 多连接并发写合法，store 空闲无锁竞争）
+            {
+                let conn = rusqlite::Connection::open(dir.path().join("l.db")).unwrap();
+                for (tag, ts) in pins.iter() {
+                    let id = &ids.iter().find(|(t, _)| t == tag).unwrap().1;
+                    conn.execute(
+                        "UPDATE memories SET created_at = ?1, modified_at = ?1 WHERE id = ?2",
+                        rusqlite::params![ts, id],
+                    )
+                    .unwrap();
+                }
+            }
+            let b = std::sync::Arc::new(s) as std::sync::Arc<dyn StoreBackend>;
+            // since=b until=c（闭区间）→ {b,c}，序 = id ASC = 插入序
+            let r = TimeRange::parse_opt(
+                Some("2026-11-11T12:00:00.000000000Z"),
+                Some("2026-11-12T00:00:00.000000000Z"),
+            )
+            .unwrap()
+            .unwrap();
+            let got = b
+                .list_memories_ranged(None, None, None, None, Some(&r), 10, 0)
+                .await
+                .unwrap();
+            let seq: Vec<String> = got.iter().map(|m| m.id.clone()).collect();
+            // 序 = modified_at DESC（钉值 c 晚于 b → c 在前）
+            let expect: Vec<String> = ['c', 'b']
+                .iter()
+                .map(|t| ids.iter().find(|(g, _)| g == t).unwrap().1.clone())
+                .collect();
+            assert_eq!(seq, expect, "[sqlite] 闭区间 {{b..=c}} 逐位一致");
+            // 读回钉值无损（sqlite 串形态原样；got[0] = c，DESC 序首位）
+            assert_eq!(got[0].created_at, "2026-11-12T00:00:00.000000000Z");
+        }
+
+        // pg：pg_only（未设 DSN → 本用例跳过 PG 侧，sqlite 侧已断言）
+        if let Some((pg, _g)) = pg_only().await {
+            let mut ids: Vec<(char, String)> = Vec::new();
+            for (tag, _) in pins {
+                let mut m = nm(&format!("严格等价正文{tag}"));
+                m.status = MemoryStatus::Active;
+                let mem = pg.add_memory(&m).await.unwrap();
+                ids.push((tag, mem.id));
+            }
+            for (tag, ts) in pins.iter() {
+                let id = &ids.iter().find(|(t, _)| t == tag).unwrap().1;
+                sqlx::query(
+                    "UPDATE memories SET created_at = $1::timestamptz, modified_at = $1::timestamptz WHERE id = $2",
+                )
+                    .bind(ts)
+                    .bind(id)
+                    .execute(&pg.pool)
+                    .await
+                    .unwrap();
+            }
+            let b = std::sync::Arc::new(pg) as std::sync::Arc<dyn StoreBackend>;
+            // 同参数（Z 形态）
+            let r = TimeRange::parse_opt(
+                Some("2026-11-11T12:00:00.000000000Z"),
+                Some("2026-11-12T00:00:00.000000000Z"),
+            )
+            .unwrap()
+            .unwrap();
+            let got = b
+                .list_memories_ranged(None, None, None, None, Some(&r), 10, 0)
+                .await
+                .unwrap();
+            let seq: Vec<String> = got.iter().map(|m| m.id.clone()).collect();
+            // 序 = modified_at DESC（钉值 c 晚于 b → c 在前；与 sqlite 同序）
+            let expect: Vec<String> = ['c', 'b']
+                .iter()
+                .map(|t| ids.iter().find(|(g, _)| g == t).unwrap().1.clone())
+                .collect();
+            assert_eq!(seq, expect, "[pg] 闭区间 {{b..=c}} 逐位一致");
+            // 同参数（+08:00 形态，b+8h=20:00+08:00）→ 同结果
+            let r_cst = TimeRange::parse_opt(
+                Some("2026-11-11T20:00:00.000000000+08:00"),
+                Some("2026-11-12T08:00:00.000000000+08:00"),
+            )
+            .unwrap()
+            .unwrap();
+            let got_cst = b
+                .list_memories_ranged(None, None, None, None, Some(&r_cst), 10, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                got_cst.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+                seq,
+                "[pg] +08:00 与 Z 同时刻同结果集"
+            );
+            // 读回钉值（PG µs 精度 → 定宽纳秒串同值，µs 对齐无损；c 在 DESC 首）
+            assert_eq!(got[0].created_at, "2026-11-12T00:00:00.000000000Z");
+        }
+    }
+
+    /// knn 时间过滤（双后端）：近邻填充早于 since、合格项晚于 since 且
+    /// 向量更远——k=1 扩窗召回合格项（PG SQL 下推 BETWEEN 形 / sqlite
+    /// 逐候选判定同语义）；until 早于一切 → 空；无区间零漂移。
+    #[tokio::test]
+    async fn time_range_knn_filters_across_backends() {
+        use crate::backend::{KnnFilter, TimeRange};
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let mut earliest = String::new();
+            for i in 0..2 {
+                let mut m = nm(&format!("knn 时间填充正文{i}"));
+                m.status = MemoryStatus::Active;
+                let mem = b.add_memory(&m).await.unwrap();
+                if i == 0 {
+                    earliest = mem.created_at.clone();
+                }
+                b.upsert_vector(&mem.id, 2, &[0.9, 0.2]).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            let mut qual = nm("knn 时间合格正文：深夜运维");
+            qual.status = MemoryStatus::Active;
+            let qualified = b.add_memory(&qual).await.unwrap();
+            b.upsert_vector(&qualified.id, 2, &[0.1, 0.99])
+                .await
+                .unwrap();
+
+            let f = KnnFilter::visible();
+            // since = 合格项 created_at：填充（更早）被剔，k=1 召回合格项
+            let r = TimeRange::parse_opt(Some(qualified.created_at.as_str()), None)
+                .unwrap()
+                .unwrap();
+            let hits = b.knn_ranged(&[0.9f32, 0.2], 1, &f, Some(&r)).await.unwrap();
+            assert_eq!(
+                hits.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+                vec![qualified.id.as_str()],
+                "[{name}] 时间谓词剔填充、召回界内合格项"
+            );
+
+            // until = 最早行前 1 秒 → 空
+            let before_all = (chrono::DateTime::parse_from_rfc3339(&earliest).unwrap()
+                - chrono::TimeDelta::seconds(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+            let r = TimeRange::parse_opt(None, Some(before_all.as_str()))
+                .unwrap()
+                .unwrap();
+            let hits = b.knn_ranged(&[0.9f32, 0.2], 3, &f, Some(&r)).await.unwrap();
+            assert!(hits.is_empty(), "[{name}] 全行界外应空：{hits:?}");
+
+            // 无区间零漂移：填充占前二，合格项不入 top-2
+            let hits = b.knn(&[0.9f32, 0.2], 2, &f).await.unwrap();
+            assert_eq!(hits.len(), 2, "[{name}]");
+            assert!(
+                !hits.iter().any(|(id, _)| *id == qualified.id),
+                "[{name}] 无区间保持原语义"
             );
         }
     }

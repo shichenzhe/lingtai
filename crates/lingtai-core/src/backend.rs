@@ -199,6 +199,103 @@ impl ScopeSel {
     }
 }
 
+/// created_at 时间区间（M13，spec §12.9-1）：`GET /api/memories` 与
+/// `GET /api/search` 可选 `since`/`until` 查询参数的归一形态——**闭区间**、
+/// 作用 `created_at`（记忆形成时间；R-M13-1：不用受审核/touch 干扰的
+/// modified_at）。
+///
+/// 语义契约（两后端等价的根基）：
+/// - **解析**：RFC3339 **必须带时区**（`Z` 或 `±hh:mm`；无时区/垃圾串 →
+///   [`CoreError::Invalid`] → REST 400），先归一成 UTC 定宽形态
+///   `YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`（纳秒恒 9 位 + `Z`——与两后端写
+///   created_at 的 `now_rfc3339` / `ts_str` 同款 chrono `SecondsFormat::Nanos`
+///   形态），故 `+08:00` 与 `Z` 表达的同一时刻归一为同一字符串（跨时区
+///   等价由测试锁定）。
+/// - **比较**：定宽同形态字符串的字典序 = 时间序（M12 终审对 modified_at
+///   同款核实；库内 created_at 恒为该形态——SQLite 写入恒走 `now_rfc3339`，
+///   PG 读回经 `ts_str`，rollback 只回放行快照同源形态）。SQLite TEXT
+///   列按字符串比较下推；PG TIMESTAMPTZ 列绑 [`Self::since_dt`] /
+///   [`Self::until_dt`] 的 `DateTime<Utc>` 原生时刻比较（归一字符串解析
+///   回 DateTime，自产物解析必成）。
+/// - **空区间**：两界均缺 → [`Self::parse_opt`] 折叠为 `None`（调用方
+///   过滤分支整体不进场，无参数零漂移）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TimeRange {
+    /// 下界（含）：归一 UTC 定宽形态；None = 不设下限。
+    pub since: Option<String>,
+    /// 上界（含）：归一 UTC 定宽形态；None = 不设上限。
+    pub until: Option<String>,
+}
+
+impl TimeRange {
+    /// 解析 `since`/`until` 查询参数（None = 省略）：任一在场即解析并
+    /// 归一；均省略 → `Ok(None)`（无过滤）。空串/纯空白、非法 RFC3339、
+    /// 缺时区 → `Invalid`（REST 400；空参数严格式与 R-FU-2 同口径）。
+    pub fn parse_opt(since: Option<&str>, until: Option<&str>) -> Result<Option<Self>, CoreError> {
+        if since.is_none() && until.is_none() {
+            return Ok(None);
+        }
+        let since = since.map(|s| normalize_bound("since", s)).transpose()?;
+        let until = until.map(|s| normalize_bound("until", s)).transpose()?;
+        Ok(Some(Self { since, until }))
+    }
+
+    /// 两界均缺（恒真区间）——防御性判定用（[`Self::parse_opt`] 的 None
+    /// 折叠已使 `Some` 自带至少一界，此口供独立构造的区间兜底）。
+    pub fn is_empty(&self) -> bool {
+        self.since.is_none() && self.until.is_none()
+    }
+
+    /// 内存闭区间判定（与两后端 SQL 下推同语义）：库内规范形态的
+    /// created_at 定宽字典序比较。候选缺项/非规范形态按字符串序如实
+    /// 比较——与 SQLite 列比较口径一致（fail-closed 由调用方缺项剔除
+    /// 承担，本口只判值）。
+    pub fn contains_created(&self, created_at: &str) -> bool {
+        if let Some(s) = &self.since {
+            if created_at < s.as_str() {
+                return false;
+            }
+        }
+        if let Some(u) = &self.until {
+            if created_at > u.as_str() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// PG 绑定形态（TIMESTAMPTZ 时刻比较）：下界归一串解析回
+    /// `DateTime<Utc>`——自产物（chrono Nanos 定宽 + Z）解析必成。
+    pub fn since_dt(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.since.as_deref().map(bound_dt)
+    }
+
+    /// PG 绑定形态：上界（语义同 [`Self::since_dt`]）。
+    pub fn until_dt(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.until.as_deref().map(bound_dt)
+    }
+}
+
+/// 单界归一：RFC3339（带时区）→ UTC 定宽形态；否则 `Invalid`。
+fn normalize_bound(field: &str, raw: &str) -> Result<String, CoreError> {
+    let t = chrono::DateTime::parse_from_rfc3339(raw).map_err(|e| {
+        CoreError::Invalid(format!(
+            "parameter `{field}` must be RFC3339 with a timezone offset \
+             (e.g. 2026-11-18T00:00:00Z or 2026-11-18T08:00:00+08:00): {e}"
+        ))
+    })?;
+    Ok(t.with_timezone(&chrono::Utc)
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+}
+
+/// 归一串 → `DateTime<Utc>`（PG 绑定用；自产物解析必成，expect 防未来
+/// 形态漂移——炸在测试而非静默错序）。
+fn bound_dt(s: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .expect("self-produced canonical RFC3339 bound")
+        .with_timezone(&chrono::Utc)
+}
+
 /// KNN pre-filter（R-M4-1）：[`crate::index::MemFilter`] 的引擎侧归一形态
 /// ——type/scope 原样 + 可见状态集（`MemFilter::knn_filter` 归一：显式
 /// active/pending → 单状态；未指定 → {active, pending}；conflict/archived
@@ -319,6 +416,25 @@ pub trait StoreBackend: Send + Sync {
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>>;
 
+    /// 时间区间列表（M13，spec §12.9-1，R-M13-1）：既有过滤栈（type/
+    /// status/scope 前缀/view 行级 ACL）与 `created_at` **闭区间**
+    /// （[`TimeRange`]，归一 UTC 定宽形态）的 AND 组合——时间谓词同下推
+    /// 进 SQL WHERE（SQLite TEXT 字典序 = 时间序；PG TIMESTAMPTZ 绑
+    /// `DateTime<Utc>` 原生时刻比较），分页窗口在全部谓词过滤后的行集上
+    /// 取（分页精确）。`view`/`range` 为 None 时对应谓词不参与——两参均
+    /// None 时与 [`Self::list_memories`] 同语义（零漂移）。既有两口为签名
+    /// 兼容保留（REST 列表端点 M13 起走本口）。
+    async fn list_memories_ranged(
+        &self,
+        type_: Option<&MemoryType>,
+        status: Option<&MemoryStatus>,
+        scope: Option<&str>,
+        view: Option<&ScopeView>,
+        range: Option<&TimeRange>,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<Memory>>;
+
     /// 版本链（version_no, actor, reason, at），按 version_no 升序；
     /// 该记忆尚无快照时返回空（不报 NotFound）。
     async fn list_versions(&self, id: &str) -> anyhow::Result<Vec<VersionRow>>;
@@ -409,6 +525,21 @@ pub trait StoreBackend: Send + Sync {
         query_vec: &[f32],
         k: usize,
         filter: &KnnFilter,
+    ) -> anyhow::Result<Vec<(String, f32)>>;
+
+    /// 带时间区间的 KNN（M13，spec §12.9-1）：`created_at` 闭区间
+    /// （[`TimeRange`]）并入 pre-filter——返回**过滤后**的 top-k（界外
+    /// 近邻不占槽位）。PG 轨把区间下推进 KNN SQL（`m.created_at
+    /// BETWEEN`/`>=`/`<=`，timestamptz 原生比较，迭代扫描语义不变）；
+    /// sqlite-vec 轨并入逐候选行判定（over-fetch 扩窗形状与 R-M4-1 同
+    /// 教义）。`range = None` 时与 [`Self::knn`] 同语义（零漂移）；
+    /// [`KnnFilter`] 本体不动（既有签名兼容）。
+    async fn knn_ranged(
+        &self,
+        query_vec: &[f32],
+        k: usize,
+        filter: &KnnFilter,
+        range: Option<&TimeRange>,
     ) -> anyhow::Result<Vec<(String, f32)>>;
 
     /// 无向量行的记忆 id（按 id 升序、至多 `limit` 条）——backfill 的扫描入口。
@@ -575,5 +706,108 @@ mod tests {
             !view.is_visible("personal:"),
             "空 user 的 personal 不等于 personal:bob"
         );
+    }
+
+    // ---- M13（spec §12.9-1，R-M13-1）：created_at 时间区间 ----
+
+    /// 解析与归一：`+08:00` 与 `Z` 的同一时刻归一为同一字符串（跨时区
+    /// 等价的语义源）；无时区/垃圾串/空串 → Invalid（REST 400 语义源）；
+    /// 两界均缺 → None（调用方零漂移）。
+    #[test]
+    fn time_range_parse_normalizes_and_validates() {
+        // Z 形与 +08:00 形同一时刻 → 同一归一串（定宽 UTC 形态）
+        let z = TimeRange::parse_opt(Some("2026-11-18T00:00:00Z"), None)
+            .unwrap()
+            .unwrap();
+        let cst = TimeRange::parse_opt(Some("2026-11-18T08:00:00+08:00"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(z, cst, "+08:00 与 Z 同一时刻须归一为同一区间");
+        assert_eq!(
+            z.since.as_deref(),
+            Some("2026-11-18T00:00:00.000000000Z"),
+            "归一到纳秒 9 位定宽 + Z（字典序 = 时间序的根基）"
+        );
+        // 小数位宽度归一：不足 9 位补零
+        let frac = TimeRange::parse_opt(Some("2026-11-18T00:00:00.5Z"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            frac.since.as_deref(),
+            Some("2026-11-18T00:00:00.500000000Z")
+        );
+        // 负偏移换算：-05:00 的 19:00 = 次日 00:00Z
+        let neg = TimeRange::parse_opt(Some("2026-11-18T19:00:00-05:00"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(neg.since.as_deref(), Some("2026-11-19T00:00:00.000000000Z"));
+        // until 单独在场；两界均在
+        let both = TimeRange::parse_opt(Some("2026-11-18T00:00:00Z"), Some("2026-11-19T00:00:00Z"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            both.until.as_deref(),
+            Some("2026-11-19T00:00:00.000000000Z")
+        );
+
+        // 均缺 → None；空串/纯空白/无时区/垃圾/非法月 → Invalid
+        assert!(TimeRange::parse_opt(None, None).unwrap().is_none());
+        for bad in [
+            "",
+            "  ",
+            "2026-11-18T00:00:00",
+            "2026-11-18",
+            "garbage",
+            "2026-13-01T00:00:00Z",
+        ] {
+            let err = TimeRange::parse_opt(Some(bad), None).unwrap_err();
+            assert!(
+                matches!(err, CoreError::Invalid(_)),
+                "{bad:?} 应为 Invalid：{err:?}"
+            );
+        }
+        // until 侧同口径
+        let err = TimeRange::parse_opt(None, Some("nope")).unwrap_err();
+        assert!(matches!(err, CoreError::Invalid(_)), "{err:?}");
+    }
+
+    /// contains_created：闭区间（两端 = 界值恰好命中）、界外剔除；
+    /// DateTime 绑定形态（PG 用）与字符串界同一时刻。
+    #[test]
+    fn time_range_contains_closed_interval() {
+        // 上界用 +08:00 形态（12:00+08:00 = 04:00Z）：同区间跨时区表达
+        let r = TimeRange::parse_opt(
+            Some("2026-11-18T00:00:00Z"),
+            Some("2026-11-18T12:00:00+08:00"),
+        )
+        .unwrap()
+        .unwrap();
+        // 闭区间：两端恰好命中
+        assert!(r.contains_created("2026-11-18T00:00:00.000000000Z"));
+        assert!(r.contains_created("2026-11-18T04:00:00.000000000Z"));
+        assert!(r.contains_created("2026-11-18T02:30:00.123456789Z"));
+        assert!(!r.contains_created("2026-11-17T23:59:59.999999999Z"));
+        assert!(!r.contains_created("2026-11-18T04:00:00.000000001Z"));
+        // 空区间恒真（防御形态；parse_opt 折叠后 Some 自带至少一界）
+        assert!(TimeRange::default().contains_created("1970-01-01T00:00:00.000000000Z"));
+        // PG 绑定形态：归一串 ↔ DateTime 同一时刻
+        assert_eq!(
+            r.since_dt()
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            "2026-11-18T00:00:00.000000000Z"
+        );
+        assert_eq!(
+            r.until_dt()
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            "2026-11-18T04:00:00.000000000Z"
+        );
+        // 单界形态：另一界不设限
+        let only_since = TimeRange::parse_opt(Some("2026-11-18T00:00:00Z"), None)
+            .unwrap()
+            .unwrap();
+        assert!(only_since.contains_created("2999-01-01T00:00:00.000000000Z"));
+        assert!(only_since.until_dt().is_none());
     }
 }
