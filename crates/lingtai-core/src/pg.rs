@@ -3215,6 +3215,128 @@ mod dual_tests {
         }
     }
 
+    /// R1（亚 µs 下界跨后端一致，fix 回合）：钉一行在整 µs（两后端同值
+    /// 同向量），since = 行 + 789ns——sqlx 对 `DateTime` 的 floor 编码曾使
+    /// PG 的 SQL 路误含该行（sqlite 字典序正确排除，PG 内部 knn（含）与
+    /// BM25 retain（不含）也互不一致）；`since_dt` 的 µs 向上取整后列表
+    /// 与 knn、两后端同判排除。对照组：since = 行原值（µs 对齐闭区间恰好
+    /// 命中）、until = 行 - 789ns（floor 收紧上界与字典序同向，同排除）。
+    async fn sub_us_checks(b: &Arc<dyn StoreBackend>, row_id: &str, name: &str) {
+        use crate::backend::{KnnFilter, TimeRange};
+        const PIN: &str = "2026-11-18T00:00:00.000000000Z";
+        const SINCE_ABOVE: &str = "2026-11-18T00:00:00.000000789Z";
+        const UNTIL_BELOW: &str = "2026-11-17T23:59:59.999999211Z";
+
+        // 列表：since = 行 + 789ns → 空（R1 修复的分歧点）
+        let r = TimeRange::parse_opt(Some(SINCE_ABOVE), None)
+            .unwrap()
+            .unwrap();
+        let got = b
+            .list_memories_ranged(None, None, None, None, Some(&r), 10, 0)
+            .await
+            .unwrap();
+        assert!(got.is_empty(), "[{name}] since=行+789ns 应排除：{got:?}");
+
+        // +08:00 形态同判（归一同串 → 同一绑定值）
+        let r = TimeRange::parse_opt(Some("2026-11-18T08:00:00.000000789+08:00"), None)
+            .unwrap()
+            .unwrap();
+        let got = b
+            .list_memories_ranged(None, None, None, None, Some(&r), 10, 0)
+            .await
+            .unwrap();
+        assert!(got.is_empty(), "[{name}] +08:00 形态同判排除");
+
+        // 对照：since = 行原值（µs 对齐）→ 闭区间恰好命中
+        let r = TimeRange::parse_opt(Some(PIN), None).unwrap().unwrap();
+        let got = b
+            .list_memories_ranged(None, None, None, None, Some(&r), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 1, "[{name}] µs 对齐闭下界恰好命中");
+        assert_eq!(got[0].id, row_id);
+
+        // knn：since = 行 + 789ns → 空（SQL 下推路与列表同判）
+        let f = KnnFilter::visible();
+        let r = TimeRange::parse_opt(Some(SINCE_ABOVE), None)
+            .unwrap()
+            .unwrap();
+        let hits = b
+            .knn_ranged(&[0.1f32, 0.99], 1, &f, Some(&r))
+            .await
+            .unwrap();
+        assert!(hits.is_empty(), "[{name}] knn 同判排除：{hits:?}");
+        // 对照：since = 行原值 → 召回
+        let r = TimeRange::parse_opt(Some(PIN), None).unwrap().unwrap();
+        let hits = b
+            .knn_ranged(&[0.1f32, 0.99], 1, &f, Some(&r))
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            vec![row_id],
+            "[{name}] µs 对齐闭下界 knn 命中"
+        );
+
+        // until = 行 - 789ns → 空（floor 收紧上界与字典序同向，
+        // 两后端本就一致——不取整的对照组）
+        let r = TimeRange::parse_opt(None, Some(UNTIL_BELOW))
+            .unwrap()
+            .unwrap();
+        let got = b
+            .list_memories_ranged(None, None, None, None, Some(&r), 10, 0)
+            .await
+            .unwrap();
+        assert!(got.is_empty(), "[{name}] until=行-789ns 同判排除");
+    }
+
+    #[tokio::test]
+    async fn time_range_sub_microsecond_since_consistent_across_backends() {
+        // sqlite：自建库 + 旁路连接钉整 µs + 向量
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let s = SqliteStore::open_with_dims(&dir.path().join("l.db"), 2).unwrap();
+            let mut m = nm("亚微秒等价正文甲");
+            m.status = MemoryStatus::Active;
+            let row = s.add_memory(&m).unwrap();
+            let conn = rusqlite::Connection::open(dir.path().join("l.db")).unwrap();
+            conn.execute(
+                "UPDATE memories SET created_at = ?1, modified_at = ?1 WHERE id = ?2",
+                rusqlite::params!["2026-11-18T00:00:00.000000000Z", row.id],
+            )
+            .unwrap();
+            drop(conn);
+            s.upsert_vector(&row.id, 2, &[0.1, 0.99]).unwrap();
+            sub_us_checks(
+                &(std::sync::Arc::new(s) as Arc<dyn StoreBackend>),
+                &row.id,
+                "sqlite",
+            )
+            .await;
+        }
+        // pg：pg_only + 同钉值同向量
+        if let Some((pg, _g)) = pg_only().await {
+            let mut m = nm("亚微秒等价正文甲");
+            m.status = MemoryStatus::Active;
+            let row = pg.add_memory(&m).await.unwrap();
+            sqlx::query(
+                "UPDATE memories SET created_at = $1::timestamptz, modified_at = $1::timestamptz WHERE id = $2",
+            )
+            .bind("2026-11-18T00:00:00.000000000Z")
+            .bind(&row.id)
+            .execute(&pg.pool)
+            .await
+            .unwrap();
+            pg.upsert_vector(&row.id, 2, &[0.1, 0.99]).await.unwrap();
+            sub_us_checks(
+                &(std::sync::Arc::new(pg) as Arc<dyn StoreBackend>),
+                &row.id,
+                "pg",
+            )
+            .await;
+        }
+    }
+
     /// knn 时间过滤（双后端）：近邻填充早于 since、合格项晚于 since 且
     /// 向量更远——k=1 扩窗召回合格项（PG SQL 下推 BETWEEN 形 / sqlite
     /// 逐候选判定同语义）；until 早于一切 → 空；无区间零漂移。

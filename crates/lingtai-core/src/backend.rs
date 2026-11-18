@@ -217,6 +217,12 @@ impl ScopeSel {
 ///   列按字符串比较下推；PG TIMESTAMPTZ 列绑 [`Self::since_dt`] /
 ///   [`Self::until_dt`] 的 `DateTime<Utc>` 原生时刻比较（归一字符串解析
 ///   回 DateTime，自产物解析必成）。
+/// - **亚 µs 语义**（R1）：PG TIMESTAMPTZ 只有 µs 分辨率（sqlx 编码向下
+///   截整）。**下界的 PG 绑定值（[`Self::since_dt`]）亚 µs 分量向上取整
+///   到下一 µs**——floor 会放松下界造成双后端/PG 两路分歧，ceil 使对
+///   µs 对齐行（PG created_at 恒 µs 对齐）与 ns 精确比较逐 case 同判，
+///   一致排除界下 sub-µs 滑窗内的行；归一串与上界绑定保留 ns 精度
+///   （floor 对上界是收紧，与字典序同向，本就一致）。
 /// - **空区间**：两界均缺 → [`Self::parse_opt`] 折叠为 `None`（调用方
 ///   过滤分支整体不进场，无参数零漂移）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -265,18 +271,30 @@ impl TimeRange {
     }
 
     /// PG 绑定形态（TIMESTAMPTZ 时刻比较）：下界归一串解析回
-    /// `DateTime<Utc>`——自产物（chrono Nanos 定宽 + Z）解析必成。
+    /// `DateTime<Utc>`，**亚 µs 分量向上取整到下一 µs**（R1）——PG
+    /// TIMESTAMPTZ 只有 µs 分辨率且 sqlx 编码向下截整：floor 会**放松**
+    /// 下界（界下同 µs 滑窗内的 µs 对齐行被 PG SQL 路误含，而 SQLite
+    /// 字典序与融合前 retain 路正确排除——双后端、PG 内部两路互不一致）；
+    /// ceil 把下界收到 µs 格点上，对 µs 对齐行（PG 侧 created_at 恒为
+    /// µs 对齐）与 ns 精确比较**逐 case 同判**，两后端、两路一致地排除
+    /// 界下 sub-µs 滑窗内的行。µs 对齐入参不受影响（取整幂等）。
     pub fn since_dt(&self) -> Option<chrono::DateTime<chrono::Utc>> {
-        self.since.as_deref().map(bound_dt)
+        self.since
+            .as_deref()
+            .map(|s| ceil_to_microsecond(bound_dt(s)))
     }
 
-    /// PG 绑定形态：上界（语义同 [`Self::since_dt`]）。
+    /// PG 绑定形态：上界（**不取整**——floor 对上界是收紧，与 SQLite
+    /// 字典序同向排除，两后端本就一致；ns 精度保留）。
     pub fn until_dt(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         self.until.as_deref().map(bound_dt)
     }
 }
 
-/// 单界归一：RFC3339（带时区）→ UTC 定宽形态；否则 `Invalid`。
+/// 单界归一：RFC3339（带时区）→ UTC 定宽形态（ns 精度保留）；否则
+/// `Invalid`。亚 µs 分量的处置不在本层（见 [`TimeRange::since_dt`] 的
+/// 绑定层取整——归一层保持 ns 精确使「since = 行 created_at 原串」的
+/// 闭区间惯例在 sqlite 亚 µs 行上仍然成立）。
 fn normalize_bound(field: &str, raw: &str) -> Result<String, CoreError> {
     let t = chrono::DateTime::parse_from_rfc3339(raw).map_err(|e| {
         CoreError::Invalid(format!(
@@ -294,6 +312,16 @@ fn bound_dt(s: &str) -> chrono::DateTime<chrono::Utc> {
     chrono::DateTime::parse_from_rfc3339(s)
         .expect("self-produced canonical RFC3339 bound")
         .with_timezone(&chrono::Utc)
+}
+
+/// 亚 µs 分量向上取整到下一 µs（R1，PG 下界绑定专用；µs 对齐幂等）。
+fn ceil_to_microsecond(t: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
+    let sub_us = t.timestamp_subsec_nanos() % 1_000;
+    if sub_us == 0 {
+        t
+    } else {
+        t + chrono::TimeDelta::nanoseconds(i64::from(1_000 - sub_us))
+    }
 }
 
 /// KNN pre-filter（R-M4-1）：[`crate::index::MemFilter`] 的引擎侧归一形态
@@ -812,5 +840,75 @@ mod tests {
             .unwrap();
         assert!(only_since.contains_created("2999-01-01T00:00:00.000000000Z"));
         assert!(only_since.until_dt().is_none());
+    }
+
+    /// R1（亚 µs 下界跨后端分歧）：PG TIMESTAMPTZ 只有 µs 分辨率且 sqlx
+    /// 编码向下截整——floor 会**放松**下界（界下同 µs 滑窗内的 µs 对齐行
+    /// 被 PG SQL 路误含，sqlite 字典序与融合前 retain 路则正确排除）。
+    /// 修法：下界的 **PG 绑定值**（`since_dt`）亚 µs 分量向上取整到下一
+    /// µs——归一串保持 ns 精确（「since = 行 created_at 原串」的闭区间
+    /// 惯例在 sqlite 亚 µs 行上仍成立）；until 绑定不取整（floor 收紧
+    /// 上界，与字典序同向，本就一致）。
+    #[test]
+    fn time_range_since_dt_ceil_to_microsecond() {
+        // 归一串保留 ns 精度（两侧均是）
+        let r = TimeRange::parse_opt(
+            Some("2026-11-18T00:00:00.000000789Z"),
+            Some("2026-11-18T00:00:00.000000789Z"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            r.since.as_deref(),
+            Some("2026-11-18T00:00:00.000000789Z"),
+            "归一层不取整（ns 精确）"
+        );
+        assert_eq!(r.until.as_deref(), Some("2026-11-18T00:00:00.000000789Z"));
+        // PG 绑定：since_dt ceil 到下一 µs；until_dt 原样
+        assert_eq!(
+            r.since_dt()
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            "2026-11-18T00:00:00.000001000Z",
+            "since 绑定亚 µs 向上取整"
+        );
+        assert_eq!(
+            r.until_dt()
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            "2026-11-18T00:00:00.000000789Z",
+            "until 绑定不取整"
+        );
+        // 进位跨秒：999999789ns → 下一秒整
+        let r = TimeRange::parse_opt(Some("2026-11-18T00:00:00.999999789Z"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            r.since_dt()
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            "2026-11-18T00:00:01.000000000Z",
+            "跨秒进位"
+        );
+        // µs 对齐入参幂等（500ms = 500000000ns，sub-µs 分量 0）
+        let r = TimeRange::parse_opt(Some("2026-11-18T00:00:00.5Z"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            r.since_dt()
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            "2026-11-18T00:00:00.500000000Z"
+        );
+        // 内存判定保持 ns 精确闭区间：µs 对齐行被 since=row+789ns 排除
+        //（sqlite 字典序同判——双后端在该边缘一致的根基），row+1µs 含入
+        let r = TimeRange::parse_opt(Some("2026-11-18T00:00:00.000000789Z"), None)
+            .unwrap()
+            .unwrap();
+        assert!(!r.contains_created("2026-11-18T00:00:00.000000000Z"));
+        assert!(r.contains_created("2026-11-18T00:00:00.000001000Z"));
+        // 亚 µs 行本体仍被 since=自身原串含入（闭区间惯例保留——sqlite 专属
+        // 精度面；PG 侧此类行不存在〔TIMESTAMPTZ 恒 µs 对齐〕）
+        assert!(r.contains_created("2026-11-18T00:00:00.000000789Z"));
     }
 }

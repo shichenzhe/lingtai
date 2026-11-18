@@ -3240,6 +3240,90 @@ mod hybrid_tests {
         assert_eq!(hits.len(), 1, "界外填充全被剔：{hits:?}");
     }
 
+    /// R1（亚 µs 下界两路同判，fix 回合）：since = 行 created_at + 789ns
+    /// 时 BM25 融合前 retain 与向量路 knn 下推一致排除（µs 对齐对照界
+    /// 含入）——sqlite 单后端下面内两路同串同判；PG 侧由
+    /// `time_range_sub_microsecond_since_consistent_across_backends`
+    /// 锁定。
+    #[tokio::test]
+    async fn hybrid_sub_microsecond_since_same_judgment_both_paths() {
+        use crate::backend::TimeRange;
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let fmt_ns = |t: chrono::DateTime<chrono::FixedOffset>| {
+            t.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+        };
+
+        // BM25 路（无 embedder）：行 created_at 为 C（任意 ns），界取
+        // C+789ns（排除——归一串 ns 精确 > C）与 C 的 µs 下取整（含入——
+        // µs 对齐界不受 ceil 影响，闭下界判 C ≥ floorµs(C)）
+        let m = lt
+            .add(sem(None, "亚微秒双路正文甲锚，内容互异", "personal:hjx"))
+            .await
+            .unwrap();
+        let c = chrono::DateTime::parse_from_rfc3339(&m.created_at).unwrap();
+        let above = fmt_ns(c + chrono::TimeDelta::nanoseconds(789));
+        let floor_us = fmt_ns(
+            c - chrono::TimeDelta::nanoseconds(i64::from(c.timestamp_subsec_nanos() % 1_000)),
+        );
+        let f_above = MemFilter {
+            time: TimeRange::parse_opt(Some(above.as_str()), None).unwrap(),
+            ..MemFilter::default()
+        };
+        let hits = lt.hybrid_search("甲锚", &f_above, 10).await.unwrap();
+        assert!(
+            !hits.iter().any(|h| h.id == m.id),
+            "BM25 路：since=C+789ns 排除：{hits:?}"
+        );
+        let f_floor = MemFilter {
+            time: TimeRange::parse_opt(Some(floor_us.as_str()), None).unwrap(),
+            ..MemFilter::default()
+        };
+        let hits = lt.hybrid_search("甲锚", &f_floor, 10).await.unwrap();
+        assert_eq!(hits.len(), 1, "µs 对齐界（C 下取整）含入：{hits:?}");
+        assert_eq!(hits[0].id, m.id);
+
+        // 向量路（BM25 零命中语料 + embedder）：knn 下推同判
+        let qualified = lt
+            .add(sem(None, "白昼巡检亚微秒手册补遗两页", "personal:hjx"))
+            .await
+            .unwrap();
+        lt.store
+            .upsert_vector(&qualified.id, 2, &[0.1, 0.99])
+            .await
+            .unwrap();
+        let server = query_embedding_server().await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        // 前置：两行与 QUERY 零词重叠（命中只能来自向量路）
+        assert!(
+            lt.search(QUERY, &MemFilter::default(), 10)
+                .unwrap()
+                .is_empty(),
+            "前置失败：语料需与查询零词重叠"
+        );
+        let q = chrono::DateTime::parse_from_rfc3339(&qualified.created_at).unwrap();
+        let above_q = fmt_ns(q + chrono::TimeDelta::nanoseconds(789));
+        let floor_q = fmt_ns(
+            q - chrono::TimeDelta::nanoseconds(i64::from(q.timestamp_subsec_nanos() % 1_000)),
+        );
+        let f_above = MemFilter {
+            time: TimeRange::parse_opt(Some(above_q.as_str()), None).unwrap(),
+            ..MemFilter::default()
+        };
+        let hits = lt.hybrid_search(QUERY, &f_above, 10).await.unwrap();
+        assert!(hits.is_empty(), "向量路：since=行+789ns 同判排除：{hits:?}");
+        let f_floor = MemFilter {
+            time: TimeRange::parse_opt(Some(floor_q.as_str()), None).unwrap(),
+            ..MemFilter::default()
+        };
+        let hits = lt.hybrid_search(QUERY, &f_floor, 10).await.unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec![qualified.id.as_str()],
+            "µs 对齐界（行 µs 下取整）向量路含入"
+        );
+    }
+
     /// 委托包装（失败注入专用）：touch_accessed 恒 Err（M5-T1 回写降级
     /// 铁则测试）；list_memories 受 `fail_list` 开关控制（M6-B1 reweight
     /// 元数据降级测试——开关闭合后恒 Err，闭合前正常以供 open 装配与
