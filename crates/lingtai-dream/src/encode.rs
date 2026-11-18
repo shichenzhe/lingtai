@@ -48,7 +48,7 @@ pub struct EncodeReport {
     pub skipped_llm_error: usize,
     pub skipped_dup: usize,
     /// 敏感信息脱敏命中数（M11，R-M11-1）：LLM 输入侧（transcript
-    /// content）+ 产出侧（memory body）两道网的总和；`redact = false`
+    /// content）+ 产出侧（memory title/body）两道网的总和；`redact = false`
     /// 时恒 0（直通）。
     pub redacted: usize,
 }
@@ -67,7 +67,7 @@ struct RawItem {
 /// 单轮编码：水位扫描 → 逐条 LLM 提炼 → 幂等判重入库 → 推进水位。
 /// 返回 `Err` 仅当整轮不可达（连接错误）或底账读写失败——水位不动。
 /// `redact`（M11，R-M11-1）：true = LLM 输入侧（content，**先脱敏后截断**
-/// ——preflight A1：脱敏标记不吃 24k 窗口预算）与产出侧（memory body）
+/// ——preflight A1：脱敏标记不吃 24k 窗口预算）与产出侧（memory title/body）
 /// 双重过滤，命中计入报告；false = 直通。
 pub async fn encode_pass(
     lt: Arc<Lingtai>,
@@ -143,11 +143,17 @@ pub async fn encode_pass(
                 let created = items.len();
                 for mut m in items {
                     // 产出侧脱敏（M11 双重过滤第二道网）：LLM 回显/补全的
-                    // 凭据（截断边界半截 token 等）入库前再过一遍
+                    // 凭据（截断边界半截 token 等）入库前再过一遍——
+                    // title 与 body 两道（B 批①：标题同样可能回显凭据）
                     if redact {
                         let (body, n) = redact_text(&m.body);
                         m.body = body;
                         report.redacted += n;
+                        if let Some(t) = m.title.as_deref() {
+                            let (title, n) = redact_text(t);
+                            m.title = Some(title);
+                            report.redacted += n;
+                        }
                     }
                     let mem = lt.add(m).await?;
                     // R-M2-7：spawn 后台嵌入（fire-and-forget）——

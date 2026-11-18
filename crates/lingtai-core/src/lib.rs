@@ -1243,13 +1243,14 @@ mod tests {
 mod hybrid_tests {
     use super::{BackfillReport, Lingtai};
     use crate::backend::VersionRow;
-    use crate::index::MemFilter;
+    use crate::index::{HitExplain, MemFilter};
     use crate::llm::EmbedCfg;
     use crate::model::{
         Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript, TranscriptRecord,
     };
     use crate::vector::{Embedder, Reranker};
     use serde_json::json;
+    use std::collections::HashMap;
     use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -2821,6 +2822,119 @@ mod hybrid_tests {
             plain.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
             hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>()
         );
+    }
+
+    /// B 批⑥：rerank + explain 组合——**rerank 只改序不改分**。精排在场的
+    /// explain 分解反映精排前的融合层（bm25_rank/vec_rank/rrf/因子），
+    /// reranker 反序改写命中顺序后：恒等式 `final = rrf×(1+boost?+cw)`
+    /// 仍锁定、final == score（分值不吃精排）、各路 rank 与无精排版
+    /// 逐条一致（M11 Task A 裁定 3 的测试锚定）。
+    #[tokio::test]
+    async fn explain_identity_survives_rerank_reordering() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        // 3 条 BM25 均命中「连接 耗尽」的记忆 + 各自向量（两路均有候选）
+        let mut mems: Vec<Memory> = Vec::with_capacity(3);
+        for i in 0..3 {
+            mems.push(
+                lt.add(sem(
+                    Some(&format!("排重标题{i}")),
+                    &format!("连接耗尽场景记录编号 {i}，内容各不相同"),
+                    "personal:hjx",
+                ))
+                .await
+                .unwrap(),
+            );
+        }
+        for (i, m) in mems.iter().enumerate() {
+            lt.store
+                .upsert_vector(&m.id, 2, &[0.9 - i as f32 * 0.1, 0.15])
+                .await
+                .unwrap();
+            // 预触 recency（两轮检索的 last_accessed_at 信号一致——排除
+            // touch 回写对第二轮的因子扰动，锚定"只改序"本身）
+            let _ = lt.get(&m.id).await.unwrap();
+        }
+        let base = spawn_fake_embeddings([0.95, 0.15]);
+        lt.set_embedder(Some(embedder_for(&base)));
+        lt.set_search_weights(crate::vector::SearchWeights {
+            recency_weight: 0.2,
+            confidence_weight: 0.2,
+            recency_tau_days: 30.0,
+        });
+
+        // 第一轮（无 reranker）：融合序 + 每条 explain 快照
+        let hits0 = lt
+            .hybrid_search_explain("连接 耗尽", &MemFilter::default(), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(hits0.len(), 3);
+        let order0: Vec<String> = hits0.iter().map(|h| h.id.clone()).collect();
+        let exp0: HashMap<String, HitExplain> = hits0
+            .iter()
+            .map(|h| (h.id.clone(), h.explain.clone().unwrap()))
+            .collect();
+
+        // rerank mock：按请求 texts（融合序）反序返回
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rerank"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"index": 2, "score": 0.9},
+                {"index": 1, "score": 0.5},
+                {"index": 0, "score": 0.1},
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        lt.set_reranker(Some(Reranker::new(&server.uri(), None).unwrap()));
+
+        let hits = lt
+            .hybrid_search_explain("连接 耗尽", &MemFilter::default(), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 3);
+
+        // 序被精排反序改写
+        let order: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(
+            order,
+            vec![order0[2].as_str(), order0[1].as_str(), order0[0].as_str(),],
+            "reranker 应把融合序改写为精排序"
+        );
+
+        // 分不改：每条的 score 与无精排版一致（1e-5 容差——两轮间隔的
+        // recency 时间衰减在 f32 精度下远小于该容差）
+        for h in &hits {
+            let e = h.explain.as_ref().unwrap();
+            let e0 = exp0.get(&h.id).expect("两轮命中集一致");
+            assert!(
+                (h.score - e0.final_score).abs() < 1e-5,
+                "rerank 不得改分：{} vs {}",
+                h.score,
+                e0.final_score
+            );
+            // 恒等式在精排在场时仍锁定（final == score 同锚）
+            let rhs = e.rrf * (1.0 + e.recency_boost.unwrap_or(0.0) + e.confidence_w);
+            assert!(
+                (e.final_score - rhs).abs() < 1e-5,
+                "恒等式破坏（rerank 在场）：{e:?}"
+            );
+            assert!((e.final_score - h.score).abs() < 1e-6);
+            // 分解各字段与无精排版逐条一致（rank/rrf/因子都是精排前量）
+            assert_eq!(e.bm25_rank, e0.bm25_rank, "bm25_rank 不吃精排");
+            assert_eq!(e.vec_rank, e0.vec_rank, "vec_rank 不吃精排");
+            assert!(
+                (e.rrf - e0.rrf).abs() < 1e-6,
+                "rrf 不吃精排：{e:?} vs {e0:?}"
+            );
+            assert_eq!(e.recency_boost.is_some(), e0.recency_boost.is_some());
+            assert!(
+                (e.confidence_w - e0.confidence_w).abs() < 1e-6,
+                "confidence_w 不吃精排"
+            );
+        }
+        server.verify().await;
     }
 
     /// 委托包装（失败注入专用）：touch_accessed 恒 Err（M5-T1 回写降级

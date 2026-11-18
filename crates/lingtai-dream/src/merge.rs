@@ -134,8 +134,9 @@ pub struct MergeReport {
     pub near_misses: usize,
     pub skipped_llm_error: usize,
     pub skipped_parse_fail: usize,
-    /// 敏感信息脱敏命中数（M11，R-M11-1）：归并级只有 LLM 输入侧
-    /// （对成员 title/body——裁决输出不产 memory body）。
+    /// 敏感信息脱敏命中数（M11，R-M11-1）：LLM 输入侧（对成员
+    /// title/body）与产出侧（near_miss 事件 payload 的 reason 字符串，
+    /// B 批②）的总和——裁决输出不产 memory body。
     pub redacted: usize,
 }
 
@@ -158,8 +159,8 @@ struct Verdict {
 /// 置 conflict（人工终审）。返回 `Err` 仅当整轮不可达（连接错误）或底账
 /// 读写失败——**无水位**（Err 后下一轮重扫最近窗口）。`scan=0` → 全零
 /// 报告（归并级整体关闭，不落事件）。`redact`（M11，R-M11-1）：true =
-/// 送 LLM 的对成员 title/body 先脱敏（裁决输出不产 body，无产出侧）；
-/// false = 直通。
+/// 送 LLM 的对成员 title/body 先脱敏；near_miss 事件 payload 的 reason
+/// 字符串同过滤（B 批②；裁决输出不产 body）；false = 直通。
 pub async fn merge_pass(
     lt: Arc<Lingtai>,
     chat: &ChatClient,
@@ -259,12 +260,20 @@ pub async fn merge_pass(
             }
             Ok(v) => {
                 // 近邻但不等价：不动状态，事件 payload 记对供人工翻；记忆化
-                // 水位（M6-A1）——成员未再编辑的后续轮次整对剔除不重送
+                // 水位（M6-A1）——成员未再编辑的后续轮次整对剔除不重送。
+                // reason 字符串脱敏（B 批②）：LLM 依据可能回显凭据，
+                // 落事件 payload 前过滤（关态直通零计数）
                 report.near_misses += 1;
+                let (reason, n) = if redact {
+                    redact_text(&v.reason)
+                } else {
+                    (v.reason, 0)
+                };
+                report.redacted += n;
                 near_miss_pairs.push(serde_json::json!({
                     "a": earlier.id,
                     "b": later.id,
-                    "reason": v.reason,
+                    "reason": reason,
                 }));
                 lt.store
                     .set_dream_state(

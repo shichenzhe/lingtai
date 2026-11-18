@@ -134,6 +134,28 @@ pub enum Command {
         #[arg(long, default_value_t = 30)]
         pull_secs: u64,
     },
+    /// 检索质量评测（M11：自起临时 serve，seeded 数据集，recall@k / MRR）
+    Eval {
+        /// 评测集：synth-zh-<查询数>（如 synth-zh-100；10..=1000）
+        #[arg(long, default_value = "synth-zh-100")]
+        suite: String,
+        /// 逗号分隔的 k 列表（recall@k 逐 k 分列）
+        #[arg(long, value_delimiter = ',', default_value = "5,20")]
+        k: Vec<usize>,
+        /// 嵌入端点（OpenAI 兼容根，含 /v1；与 --embedding-model 成对给出
+        /// = 混合检索态评测，缺省纯 BM25 态）
+        #[arg(long)]
+        embedding_url: Option<String>,
+        /// 嵌入模型名（与 --embedding-url 成对给出）
+        #[arg(long)]
+        embedding_model: Option<String>,
+        /// JSON 输出（缺省表格）
+        #[arg(long)]
+        json: bool,
+        /// 数据集种子（同 seed 同数据，R-M11-5 确定性）
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
 }
 
 /// config 子命令（key 不带 section 前缀，固定写 [client] section）
@@ -366,5 +388,64 @@ mod tests {
         }
         // 负数/非数字毫秒 → 解析失败
         assert!(Cli::try_parse_from(["lingtai", "watch", "--debounce-ms", "abc"]).is_err());
+    }
+
+    #[test]
+    fn eval_flags_parse() {
+        // 缺省：suite synth-zh-100 / k 5,20 / seed 42 / 纯 BM25 态
+        let cli = Cli::try_parse_from(["lingtai", "eval"]).unwrap();
+        match cli.command {
+            Command::Eval {
+                suite,
+                k,
+                embedding_url,
+                embedding_model,
+                json,
+                seed,
+            } => {
+                assert_eq!(suite, "synth-zh-100");
+                assert_eq!(k, vec![5, 20]);
+                assert_eq!(embedding_url, None);
+                assert_eq!(embedding_model, None);
+                assert!(!json);
+                assert_eq!(seed, 42);
+            }
+            other => panic!("应解析为 Eval，实际 {other:?}"),
+        }
+        // 显式全参（embedding 成对）
+        let cli = Cli::try_parse_from([
+            "lingtai",
+            "eval",
+            "--suite",
+            "synth-zh-10",
+            "--k",
+            "5,10,20",
+            "--embedding-url",
+            "http://127.0.0.1:9999/v1",
+            "--embedding-model",
+            "bge-m3",
+            "--json",
+            "--seed",
+            "7",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Eval {
+                suite,
+                k,
+                embedding_url,
+                embedding_model,
+                json,
+                seed,
+            } => {
+                assert_eq!(suite, "synth-zh-10");
+                assert_eq!(k, vec![5, 10, 20]);
+                assert_eq!(embedding_url.as_deref(), Some("http://127.0.0.1:9999/v1"));
+                assert_eq!(embedding_model.as_deref(), Some("bge-m3"));
+                assert!(json);
+                assert_eq!(seed, 7);
+            }
+            other => panic!("应解析为 Eval，实际 {other:?}"),
+        }
     }
 }

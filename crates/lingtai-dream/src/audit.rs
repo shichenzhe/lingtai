@@ -46,8 +46,9 @@ pub struct AuditReport {
     pub skipped_no_transcript: usize,
     pub skipped_parse_fail: usize,
     pub errors: usize,
-    /// 敏感信息脱敏命中数（M11，R-M11-1）：纠错级只有 LLM 输入侧
-    /// （记忆 title/body + transcript content——裁决输出不产 memory body）。
+    /// 敏感信息脱敏命中数（M11，R-M11-1）：LLM 输入侧（记忆 title/body +
+    /// transcript content）与产出侧（conflict 落款 reason 字符串，B 批②）
+    /// 的总和——裁决输出不产 memory body。
     pub redacted: usize,
 }
 
@@ -55,7 +56,8 @@ pub struct AuditReport {
 /// contradictory 置 conflict。返回 `Err` 仅当整轮不可达（连接错误）或底账
 /// 读写失败——**无状态**（不设水位，Err 后下一轮重新独立抽样）。
 /// `redact`（M11，R-M11-1）：true = 送 LLM 的记忆 title/body 与 transcript
-/// content 先脱敏（**先脱敏后截断**，A1 裁定同编码级），命中计入报告；
+/// content 先脱敏（**先脱敏后截断**，A1 裁定同编码级），conflict 落款的
+/// reason 字符串同过滤（B 批②——LLM 依据可能回显凭据），命中计入报告；
 /// false = 直通。
 pub async fn audit_pass(
     lt: Arc<Lingtai>,
@@ -146,6 +148,14 @@ pub async fn audit_pass(
                 kind: VerdictKind::Contradictory,
                 reason,
             }) => {
+                // 产出侧 reason 字符串脱敏（B 批②）：LLM 依据可能回显凭据，
+                // 落版本链前过滤（关态直通零计数）
+                let (reason, n) = if redact {
+                    redact_text(&reason)
+                } else {
+                    (reason, 0)
+                };
+                report.redacted += n;
                 let reason = format!("{REASON_PREFIX}{reason}");
                 // 门面 set_status（R-M2-4）：store 落定后同步索引，
                 // conflict 即时对检索不可见（不得再走 lt.store 直调）

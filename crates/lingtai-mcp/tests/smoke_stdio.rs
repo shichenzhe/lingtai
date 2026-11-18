@@ -176,3 +176,93 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     server_handle.await??;
     Ok(())
 }
+
+// ---- M11（R-M11-2）：mem_search scope 尾星前缀——MCP wire 端到端 ----
+
+/// B 批⑤：mem_search 的 `scope` 参数原样透传（工具层不剥星）——
+/// `team:eng*` 经 DirectBackend → hybrid → BM25/knn 三面前缀语义只回
+/// team:eng 子树（兄弟/他人 scope 不含）；纯星 `*` → 工具错误
+/// （CoreError::Invalid → JSON-RPC invalid_params，不允许 panic）。
+#[tokio::test]
+async fn mem_search_scope_prefix_passthrough_over_wire() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let lt = Arc::new(Lingtai::open(dir.path())?);
+    let backend = Arc::new(DirectBackend {
+        lt,
+        default_scope: "personal:hjx".into(),
+    });
+    let server = MemServer::new(backend, "personal:hjx");
+
+    // 跨 scope 语料（共享锚点「级联」；经 mem_add 的请求形状直落）
+    let mut scopes_by_id = Vec::new();
+    for (i, scope) in ["team:eng", "team:eng:be", "team:ops", "personal:hjx"]
+        .into_iter()
+        .enumerate()
+    {
+        let req: lingtai_mcp::AddMemoryRequest = serde_json::from_value(serde_json::json!({
+            "type": "semantic",
+            "title": format!("级联前缀条目{i}"),
+            "body": format!("级联前缀正文编号{i}，内容互异"),
+            "scope": scope,
+        }))?;
+        let dto = server.backend.add(req).await?;
+        scopes_by_id.push((dto.id, scope.to_string()));
+    }
+
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server_handle = tokio::spawn(async move {
+        server.serve(server_transport).await?.waiting().await?;
+        anyhow::Ok(())
+    });
+    let client = ().serve(client_transport).await?;
+
+    // scope="team:eng*"：只回 team:eng 子树（2 条）
+    let found = client
+        .call_tool(CallToolRequestParam {
+            name: "mem_search".into(),
+            arguments: args(serde_json::json!({
+                "query": "级联",
+                "scope": "team:eng*"
+            })),
+        })
+        .await?;
+    assert!(!found.is_error.unwrap_or(false));
+    let v = found.structured_content.expect("mem_search 结构化输出");
+    let hits = v.as_array().expect("hits 数组");
+    assert_eq!(hits.len(), 2, "前缀只收口子树：{hits:?}");
+    for h in hits {
+        let scope = h["scope"].as_str().unwrap();
+        assert!(scope.starts_with("team:eng"), "子树外命中：{scope}");
+    }
+    let hit_ids: Vec<&str> = hits.iter().map(|h| h["id"].as_str().unwrap()).collect();
+    for (id, scope) in &scopes_by_id {
+        assert_eq!(
+            hit_ids.contains(&id.as_str()),
+            scope.starts_with("team:eng"),
+            "{scope} 前缀语义"
+        );
+    }
+
+    // 无 scope 对照：全部 4 条（透传不吞参数）
+    let found = client
+        .call_tool(CallToolRequestParam {
+            name: "mem_search".into(),
+            arguments: args(serde_json::json!({"query": "级联"})),
+        })
+        .await?;
+    let v = found.structured_content.expect("mem_search 结构化输出");
+    assert_eq!(v.as_array().unwrap().len(), 4);
+
+    // 纯星 `*` → 工具错误（invalid_params，不是 panic / 空结果）
+    let bad = client
+        .call_tool(CallToolRequestParam {
+            name: "mem_search".into(),
+            arguments: args(serde_json::json!({"query": "级联", "scope": "*"})),
+        })
+        .await;
+    assert!(bad.is_err(), "纯星应回工具错误：{bad:?}");
+
+    client.cancel().await?;
+    server_handle.await??;
+    Ok(())
+}

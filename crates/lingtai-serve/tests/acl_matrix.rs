@@ -1299,3 +1299,131 @@ async fn m10_cross_library_search_row_filtered() {
         assert!(!page.contains(&id), "UI 搜索不得泄露 carol 条目链接");
     }
 }
+
+// ---- M11（R-M11-2）：scope 尾星前缀——REST reader 门的专属面 ----
+
+/// B 批④：`personal:alice*` 的 reader 门按**星剥离后的基 scope**
+/// （personal:alice）判：bob 对该 scope 无 ACL 行 → 403——即使行级
+/// 谓词本可放行更深层显式授权行（`personal:alice:deep` 有 bob reader
+/// 行），门与谓词两层中取严（M11 前缀语义：前缀只扩候选集，门口径
+/// 不放松）。对照：alice 本人前缀检索 200 命中子树。
+#[tokio::test]
+async fn m11_prefix_search_gate_personal_star_403_without_base_row() {
+    let dir = DataDir::new();
+    let state = seeded_state(dir.path()).await;
+    // 语料：personal:alice 两条 + personal:alice:deep 一条（深层显式授权
+    // bob reader——行级谓词可放行）+ bob 本人一条（对照）
+    let mut alice_ids = Vec::new();
+    for (i, scope) in [
+        "personal:alice",
+        "personal:alice",
+        "personal:alice:deep",
+        "personal:bob",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let m = state
+            .lt
+            .add(NewMemory {
+                type_: MemoryType::Semantic,
+                scope: scope.into(),
+                title: Some(format!("乙锚前缀门条目{i:02}")),
+                body: format!("乙锚前缀门正文编号{i:02}，内容互异"),
+                confidence: 0.8,
+                status: MemoryStatus::Active,
+                tags: vec![],
+                sources: vec![],
+            })
+            .await
+            .unwrap();
+        if scope.starts_with("personal:alice") {
+            alice_ids.push(m.id);
+        }
+    }
+    // 深层显式授权行（bob reader @ personal:alice:deep）；基 scope
+    // personal:alice 无行
+    state
+        .lt
+        .store
+        .set_acl("personal:alice:deep", "bob", Role::Reader)
+        .await
+        .unwrap();
+    let app = build_router_with_identities(state, Some(multi_ids()));
+
+    // bob：`personal:alice*` → 403（基 scope 无行；深层授权行救不了门口径）
+    let resp = req(
+        &app,
+        "GET",
+        "/api/search?q=%E4%B9%99%E9%94%9A&scope=personal%3Aalice%2A",
+        &auth(TOK_BOB),
+        "",
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "前缀检索的门按星剥离后基 scope 判：bob 无行应 403"
+    );
+    // 列表端点同门口径
+    let resp = req(
+        &app,
+        "GET",
+        "/api/memories?scope=personal%3Aalice%2A",
+        &auth(TOK_BOB),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "列表同门 403");
+
+    // 无星精确对照：personal:alice 同样 403（非前缀引入的回归）
+    let resp = req(
+        &app,
+        "GET",
+        "/api/search?q=%E4%B9%99%E9%94%9A&scope=personal%3Aalice",
+        &auth(TOK_BOB),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // alice 本人：前缀门 200（owner）；命中 = personal:alice 精确两条——
+    // personal:alice:deep 对 alice 也非本人段（`personal:<me>` 判主按整段
+    // 等值）且无她的 ACL 行 → 行级谓词滤除（门与谓词两层正交的再次体现）
+    let resp = req(
+        &app,
+        "GET",
+        "/api/search?q=%E4%B9%99%E9%94%9A&scope=personal%3Aalice%2A",
+        &auth(TOK_ALICE),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let got: Vec<String> = v["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["id"].as_str().unwrap().to_string())
+        .collect();
+    let alice_exact: Vec<&String> = alice_ids.iter().take(2).collect();
+    assert_eq!(
+        got.len(),
+        2,
+        "owner 前缀命中（深层段非本人，谓词滤除）：{got:?}"
+    );
+    for id in &alice_exact {
+        assert!(got.contains(id), "alice 本人条目 {id} 应命中");
+    }
+
+    // bob 自己的前缀照常 200（本人 personal 库 owner）
+    let resp = req(
+        &app,
+        "GET",
+        "/api/search?q=%E4%B9%99%E9%94%9A&scope=personal%3Abob%2A",
+        &auth(TOK_BOB),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}

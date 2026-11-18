@@ -1,0 +1,940 @@
+//! `lingtai eval` 子命令（M11 Task B，R-M11-4/5）：检索质量评测框架。
+//!
+//! 自起临时 serve（tempdir + 随机端口 + 子进程 spawn + 结束全清——accept
+//! 脚本模式移植进 Rust；不污染真实库，CI 无 PG 走 sqlite 态），seeded
+//! 确定性数据集（R-M11-5：同 seed 同数据，gold 由生成器构造）经 REST
+//! 播种后逐查询打分，输出 recall@k / MRR——**词法子集与改写子集分列**：
+//! 纯 BM25 态改写子集 recall ≈ 0 是设计性自检（R-M11-4：混合增益的
+//! 零点），配置 `--embedding-*` 后改写子集的差值即混合增益。
+//!
+//! 数据集（`synth-zh-<N>`，N = 查询数，10..=1000）：
+//! - **词法簇**：每簇 3 条成员共享一个**独占关键词**（+ 各自独立填充
+//!   内容），gold = 簇成员 id 集；查询 = 关键词本身（词法命中路径，
+//!   词法子集 recall 应高位）。
+//! - **改写簇**：中文同义模板对（查询表述 vs 正文表述，**词法零重叠**——
+//!   如「数据库连接池耗尽」vs「后台链接经常不够用，排队严重」），
+//!   gold = 该簇 2 条成员；纯 BM25 下不可见（零点），向量召回下应
+//!   浮现（增益）。
+//! - **跨 scope 播种**（personal/team 四槽轮转）；评测收尾另做一次
+//!   `team:*` 前缀检索的顺带断言（命中全部落 team 子树，R-M11-2 面）。
+//!
+//! stdout 是数据通道（表格 / JSON）；serve 日志落 tempdir 的 serve.log。
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use lingtai_mcp::{AddMemoryRequest, MemoryBackend, RestBackend};
+
+use crate::output::formatter::format_table;
+
+/// 跨 scope 播种槽（personal/team 混合，成员全局四槽轮转——保证每簇
+/// 至少各落一个 team / personal scope，前缀顺带断言有料）。
+const SCOPES: [&str; 4] = ["team:eng", "personal:eval", "team:qa", "personal:beta"];
+
+/// 词法簇独占关键词池（≥ suite 上限 1000 所需簇数；耗尽后带序号后缀保唯一）。
+const LEX_TOPICS: &[&str] = &[
+    "灰度发布",
+    "连接池预热",
+    "缓存击穿",
+    "消息堆积",
+    "索引失效",
+    "死锁排查",
+    "内存泄漏",
+    "证书轮换",
+    "接口限流",
+    "服务熔断",
+    "幂等去重",
+    "背压控制",
+    "热更新",
+    "滚动升级",
+    "数据迁移",
+    "分库分表",
+    "慢查询治理",
+    "日志脱敏",
+    "告警风暴",
+    "容量规划",
+    "混沌演练",
+    "故障复盘",
+    "链路追踪",
+    "依赖隔离",
+    "端口占用",
+    "句柄泄漏",
+    "僵尸进程",
+    "时钟漂移",
+    "字符编码",
+    "时区换算",
+    "重试风暴",
+    "降级策略",
+    "金丝雀发布",
+    "流量染色",
+    "影子库",
+    "读写分离",
+    "冷热分层",
+    "归档清理",
+    "抽样审计",
+    "指纹去重",
+];
+
+/// 改写簇模板对（查询表述, 正文表述）——**词法零重叠**（逐对人工核对：
+/// 查询侧 token 不出现在正文侧 / 填充句 / 备注编号任何一个；模板耗尽后
+/// 查询侧带〔序号〕后缀保唯一，序号数字与正文里的两位补零编号不成
+/// token 级相等）。
+const PARA_TEMPLATES: &[(&str, &str)] = &[
+    ("数据库连接池耗尽", "后台链接经常不够用，排队严重"),
+    ("服务内存泄漏", "进程占用只增不减，最终被系统杀掉"),
+    ("接口响应超时", "请求半天没有返回，前端一直转圈"),
+    ("磁盘空间告警", "机器存储快满了，得腾出历史文件"),
+    ("证书即将过期", "加密凭证再过几天就失效，尽快更换"),
+    ("消息堆积", "队列里的任务越积越多，消费跟不上生产"),
+    ("主从延迟", "副本跟随落后，读到的是旧数据"),
+    ("索引失效", "查询没走上快路径，全表扫描很慢"),
+    ("死锁", "两个事务互相等对方放手，谁也动不了"),
+    ("缓存击穿", "热点键过期瞬间大量请求直接打到源头"),
+    ("限流误伤", "正常调用也被挡在门外，配额给得太紧"),
+    ("发版故障", "新的构建有问题，得切回旧的那个"),
+    ("配置漂移", "各处参数不一致，实际值偏离基线"),
+    ("日志刷屏", "输出太多调试内容，把关键线索淹没了"),
+    ("权限误配", "有人看到了不该看的菜单，授权范围给大了"),
+    ("重复触发", "同一个活跑了两遍，结果出现双份"),
+    ("时区错乱", "时间戳换算差了八小时，报表对不上"),
+    ("字段缺失", "上游少传一个必要值，下游解析直接失败"),
+    ("慢查询拖垮大盘", "个别语句扫描行数巨大，整体因此变得迟缓"),
+    ("心跳丢失", "节点之间联系中断，误判对方下线"),
+    ("带宽打满", "出口流量到达上限，传输变得极慢"),
+    ("重试产生重复记录", "失败后再补一次，又多出一条新数据"),
+    ("热点数据压垮缓存", "个别键被访问得特别频繁，单点压力集中"),
+    ("构建太慢", "编译一次要等很久，改一行等半天"),
+];
+
+/// 改写簇成员的独立填充句池（共享词刻意取工程俗语；与全部模板的查询
+/// 侧零 token 交——改写簇 gold 的 BM25 不可见性由生成器构造保证）。
+const FILLERS: &[&str] = &[
+    "上线前要检查依赖版本",
+    "变更需要双人复核",
+    "压测报告要归档留存",
+    "回滚预案必须提前演练",
+    "值班表每周轮换一次",
+    "环境变量集中管理",
+    "巡检脚本定时执行",
+    "知识文档同步更新",
+    "例会同步进展情况",
+    "工单流转要有凭据",
+];
+
+/// eval 子命令入口：解析 suite / 校验参数 → 自建 tokio Runtime 跑
+/// [`run_eval`] → 表格 / JSON 输出（stdout 数据通道）。
+pub fn execute(
+    suite: String,
+    ks: Vec<usize>,
+    embedding_url: Option<String>,
+    embedding_model: Option<String>,
+    json: bool,
+    seed: u64,
+) -> Result<()> {
+    let n = parse_suite(&suite)?;
+    let embedding = match (&embedding_url, &embedding_model) {
+        (Some(u), Some(m)) => Some((u.as_str(), m.as_str())),
+        (None, None) => None,
+        _ => bail!("--embedding-url 与 --embedding-model 必须成对给出（或都不给 = 纯 BM25 态）"),
+    };
+    let ks = normalize_ks(ks)?;
+    let rt = tokio::runtime::Runtime::new()?;
+    let report = rt.block_on(run_eval(&suite, n, &ks, embedding, seed))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_table(&report);
+    }
+    Ok(())
+}
+
+/// `synth-zh-<N>` 解析：N = 查询数，10..=1000（下限保证两子集均有簇，
+/// 上限防误输巨值跑爆）。
+fn parse_suite(suite: &str) -> Result<usize> {
+    let n: usize = suite
+        .strip_prefix("synth-zh-")
+        .and_then(|s| s.parse().ok())
+        .with_context(|| {
+            format!("未知 suite {suite:?}（当前支持 synth-zh-<查询数>，如 synth-zh-100）")
+        })?;
+    if !(10..=1000).contains(&n) {
+        bail!("suite 查询数须在 10..=1000：{suite:?}");
+    }
+    Ok(n)
+}
+
+/// k 列表归一：去重升序，各钳 1..=100。
+fn normalize_ks(ks: Vec<usize>) -> Result<Vec<usize>> {
+    if ks.is_empty() {
+        bail!("--k 至少给一个值");
+    }
+    let mut ks = ks;
+    ks.retain(|&k| (1..=100).contains(&k));
+    ks.sort_unstable();
+    ks.dedup();
+    if ks.is_empty() {
+        bail!("--k 的取值须在 1..=100");
+    }
+    Ok(ks)
+}
+
+// ---- 确定性数据集生成（R-M11-5） ----
+
+/// SplitMix64：跨平台/跨版本的确定性 PRNG（无 rand 依赖；同 seed 同序列）。
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_add(0x9e37_79b9_7f4a_7c15))
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// `[0, n)` 均匀取整（模偏置对填充句选取无感知意义）。
+    fn below(&mut self, n: usize) -> usize {
+        (self.next_u64() % n as u64) as usize
+    }
+}
+
+/// 子集种类：词法（关键词共享）/ 改写（同义零重叠）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaseKind {
+    Lexical,
+    Paraphrase,
+}
+
+/// 待播种记忆（gold 关系经 `gold` 的下标保持）。
+struct MemSeed {
+    type_: &'static str,
+    title: Option<String>,
+    body: String,
+}
+
+/// 一条评测查询（gold = 语料下标集；R-M11-5：由生成器构造，非人工标注）。
+struct CaseSeed {
+    query: String,
+    kind: CaseKind,
+    gold: Vec<usize>,
+}
+
+/// 数据集：语料 + 查询（同 `(n, seed)` 逐字节确定）。
+struct Dataset {
+    memories: Vec<MemSeed>,
+    cases: Vec<CaseSeed>,
+}
+
+/// n 项按每桶至多 `per` 个分桶（桶大小和恰为 n，各桶 1..=per）。
+fn split_sizes(n: usize, per: usize) -> Vec<usize> {
+    let mut sizes = vec![per; n / per];
+    if n % per > 0 {
+        sizes.push(n % per);
+    }
+    sizes
+}
+
+/// 词法簇 c 的独占关键词（池耗尽后带序号后缀保唯一）。
+fn lex_topic(c: usize) -> String {
+    match LEX_TOPICS.get(c) {
+        Some(t) => (*t).to_string(),
+        None => format!("{}·{}", LEX_TOPICS[c % LEX_TOPICS.len()], c),
+    }
+}
+
+/// 改写簇 c 的查询表述（模板耗尽后带〔序号〕后缀保唯一）。
+fn para_query(c: usize) -> String {
+    match PARA_TEMPLATES.get(c) {
+        Some((q, _)) => (*q).to_string(),
+        None => format!("{}〔{}〕", PARA_TEMPLATES[c % PARA_TEMPLATES.len()].0, c),
+    }
+}
+
+/// 生成数据集：词法簇（3 成员 × 2 查询）+ 改写簇（2 成员 × 2 查询），
+/// 查询配比 3:2（n_lex = n − 2n/5）；scope 在播种时按下标四槽轮转。
+fn gen_dataset(n: usize, seed: u64) -> Dataset {
+    let n_par = n * 2 / 5;
+    let n_lex = n - n_par;
+    let mut rng = Rng::new(seed);
+    let mut memories: Vec<MemSeed> = Vec::new();
+    let mut cases: Vec<CaseSeed> = Vec::new();
+
+    // 词法簇：3 成员共享独占关键词 + 独立填充句；查询 = 关键词（及
+    // 「关于…的记录」变体）
+    for (c, qn) in split_sizes(n_lex, 2).into_iter().enumerate() {
+        let topic = lex_topic(c);
+        let mut members = Vec::with_capacity(3);
+        for m in 0..3 {
+            let filler = FILLERS[rng.below(FILLERS.len())];
+            memories.push(MemSeed {
+                type_: "semantic",
+                title: Some(format!("{topic}手记{m:02}")),
+                body: format!("{topic}的实践记录编号{m:02}：{filler}。"),
+            });
+            members.push(memories.len() - 1);
+        }
+        for qi in 0..qn {
+            // qi=1 变体带空格分块：tantivy QueryParser 对**单个 chunk** 的多
+            // token 生成 phrase 查询（「关于X的记录」整块 phrase 会因「关于」
+            // 不在任何语料而成零命中）；空格切成 OR 分块后是真实用户输入形态
+            let query = if qi == 0 {
+                topic.clone()
+            } else {
+                format!("关于 {topic} 的记录")
+            };
+            cases.push(CaseSeed {
+                query,
+                kind: CaseKind::Lexical,
+                gold: members.clone(),
+            });
+        }
+    }
+
+    // 改写簇：2 成员 = 模板正文表述 + 独立填充句；查询 = 模板查询表述
+    // （及「遇到…」变体）——与 gold 正文词法零重叠（纯 BM25 零点）
+    for (c, qn) in split_sizes(n_par, 2).into_iter().enumerate() {
+        let (_, doc) = PARA_TEMPLATES[c % PARA_TEMPLATES.len()];
+        let qtpl = para_query(c);
+        let mut members = Vec::with_capacity(2);
+        for m in 0..2 {
+            let filler = FILLERS[rng.below(FILLERS.len())];
+            memories.push(MemSeed {
+                type_: "episodic",
+                title: None,
+                body: format!("{doc}。{filler}。备注{m:02}。"),
+            });
+            members.push(memories.len() - 1);
+        }
+        for qi in 0..qn {
+            let query = if qi == 0 {
+                qtpl.clone()
+            } else {
+                format!("遇到{qtpl}")
+            };
+            cases.push(CaseSeed {
+                query,
+                kind: CaseKind::Paraphrase,
+                gold: members.clone(),
+            });
+        }
+    }
+    Dataset { memories, cases }
+}
+
+// ---- 指标（recall@k / MRR，两子集分列） ----
+
+/// 单 k 的 recall 值（JSON 形状 {"k": 5, "recall": 1.0}）。
+#[derive(Debug, Clone, serde::Serialize)]
+struct KRecall {
+    k: usize,
+    recall: f64,
+}
+
+/// 一个子集的指标。
+#[derive(Debug, Clone, serde::Serialize)]
+struct SubsetMetrics {
+    n: usize,
+    recall_by_k: Vec<KRecall>,
+    mrr: f64,
+}
+
+/// 打完分的单条查询（ranked 为检索返回序的 id 列表）。
+struct ScoredCase {
+    kind: CaseKind,
+    gold: Vec<String>,
+    ranked: Vec<String>,
+}
+
+/// 子集指标：recall@k = |gold ∩ top-k| / |gold| 的均值；MRR = 首个 gold
+/// 命中名次倒数的均值（缺席计 0）。
+fn subset_metrics(cases: &[ScoredCase], ks: &[usize]) -> SubsetMetrics {
+    let n = cases.len();
+    let recall_by_k = ks
+        .iter()
+        .map(|&k| {
+            let sum: f64 = cases
+                .iter()
+                .map(|c| {
+                    let hit = c
+                        .ranked
+                        .iter()
+                        .take(k)
+                        .filter(|id| c.gold.contains(id))
+                        .count();
+                    hit as f64 / c.gold.len() as f64
+                })
+                .sum();
+            KRecall {
+                k,
+                recall: if n > 0 { sum / n as f64 } else { 0.0 },
+            }
+        })
+        .collect();
+    let mrr_sum: f64 = cases
+        .iter()
+        .map(|c| {
+            c.ranked
+                .iter()
+                .position(|id| c.gold.contains(id))
+                .map(|p| 1.0 / (p + 1) as f64)
+                .unwrap_or(0.0)
+        })
+        .sum();
+    SubsetMetrics {
+        n,
+        recall_by_k,
+        mrr: if n > 0 { mrr_sum / n as f64 } else { 0.0 },
+    }
+}
+
+/// 评测报告（JSON 输出形状；`mode` = "bm25" | "embedding"，`vectors` =
+/// 播种后库里向量行数——embedding 态下为 0 说明嵌入端点未生效，读数
+/// 无混合增益意义）。
+#[derive(Debug, serde::Serialize)]
+struct EvalReport {
+    suite: String,
+    seed: u64,
+    mode: String,
+    queries: usize,
+    corpus: usize,
+    vectors: u64,
+    k: Vec<usize>,
+    subsets: Subsets,
+    scope_prefix_ok: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct Subsets {
+    lexical: SubsetMetrics,
+    paraphrase: SubsetMetrics,
+    all: SubsetMetrics,
+}
+
+// ---- 临时 serve（accept 脚本模式移植：tempdir + 随机端口 + 全清） ----
+
+/// 空闲端口取号（bind :0 → 取号 → 释放；racy 窗口对单进程评测可接受）。
+fn free_port() -> Result<u16> {
+    let l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    Ok(l.local_addr()?.port())
+}
+
+/// TOML 字符串字面量转义（路径含反斜杠/引号时保形）。
+fn toml_str(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// 临时 serve 配置（sqlite 态；`--embedding-*` 成对给出时注入
+/// `[llm.embedding]`——dims 缺省 1024（bge-m3 口径）；dream 无 chat
+/// 天然不跑，备份/调度间隔放大到不干扰评测）。**调优逃生舱**：环境变量
+/// `LINGTAI_EVAL_EXTRA_TOML` 非空时原样追加进临时配置（如注入改写过的
+/// `[search]` 加权段做开/关 A/B——CLI flag 面按 plan 冻结，配置实验走
+/// env；坏 TOML 由 serve 启动失败暴露，就绪超时错误带日志尾部）。
+fn serve_toml(data_dir: &std::path::Path, port: u16, embedding: Option<(&str, &str)>) -> String {
+    let mut s = format!(
+        "[server]\nbind = \"127.0.0.1:{port}\"\n\n[storage]\nbackend = \"sqlite\"\ndata_dir = {}\n\n\
+         [backup]\nstrategy = \"snapshot\"\ninterval_secs = 86400\nkeep = 2\n",
+        toml_str(&data_dir.display().to_string())
+    );
+    if let Some((url, model)) = embedding {
+        s.push_str(&format!(
+            "\n[llm.embedding]\nbase_url = {}\nmodel = {}\n",
+            toml_str(url),
+            toml_str(model)
+        ));
+    }
+    if let Ok(extra) = std::env::var("LINGTAI_EVAL_EXTRA_TOML") {
+        if !extra.trim().is_empty() {
+            s.push_str(&format!("\n{extra}\n"));
+        }
+    }
+    s
+}
+
+/// 优雅关停子进程：SIGTERM → 限时等待（serve 优雅退出码 0）；超时兜底
+/// SIGKILL + reap（`kill_on_drop` 已设，panic/早退路径同样零残留）。
+async fn shutdown_child(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+    }
+    if tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+}
+
+/// serve.log 尾部（失败诊断用）。
+fn log_tail(path: &std::path::Path) -> String {
+    let raw = std::fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = raw.lines().collect();
+    let start = lines.len().saturating_sub(8);
+    lines[start..].join("\n")
+}
+
+/// 就绪探测：`/api/index` 200（60s 上限）。
+async fn wait_ready(backend: &RestBackend) -> Result<()> {
+    for _ in 0..120 {
+        if backend.index_view(None, 1).await.is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    bail!("临时 serve 60s 内未就绪")
+}
+
+/// 评测本体（serve 已就绪）：播种 → 逐查询打分 → 指标 + 顺带断言。
+async fn eval_body(
+    backend: &RestBackend,
+    dataset: &Dataset,
+    ks: &[usize],
+    mode: &str,
+) -> Result<EvalReport> {
+    // 播种（scope 四槽轮转；add 内联嵌入——embedding 态下向量即时就位）
+    let mut ids: Vec<String> = Vec::with_capacity(dataset.memories.len());
+    for (i, m) in dataset.memories.iter().enumerate() {
+        let dto = backend
+            .add(AddMemoryRequest {
+                type_: m.type_.to_string(),
+                body: m.body.clone(),
+                title: m.title.clone(),
+                scope: Some(SCOPES[i % SCOPES.len()].to_string()),
+                tags: vec![],
+                sources: vec![],
+            })
+            .await
+            .context("播种失败（POST /api/memories）")?;
+        ids.push(dto.id);
+    }
+
+    // 语料异质化（调参信号）：REST add 的 confidence 恒 0.5、无访问历史
+    // ——全同置信 + 零 recency 下加权因子是数学 no-op，`[search]` 开/关
+    // 的 A/B 读不出差异。按槽位确定性打散：confidence 0.4..0.9（PATCH），
+    // 每第 3 条触发一次读取（get 刷 last_accessed_at = recency 信号）。
+    for (i, id) in ids.iter().enumerate() {
+        patch_confidence(backend, id, 0.4 + (i % 6) as f64 * 0.1).await?;
+        if i % 3 == 0 {
+            backend
+                .get(id)
+                .await
+                .with_context(|| format!("触发读取失败（id {id}）"))?;
+        }
+    }
+
+    // 逐查询打分（limit = max k；返回序即排名）
+    let max_k = *ks.last().unwrap();
+    let mut scored: Vec<ScoredCase> = Vec::with_capacity(dataset.cases.len());
+    for c in &dataset.cases {
+        let hits = backend
+            .search_with_limit(&c.query, None, None, max_k)
+            .await
+            .with_context(|| format!("检索失败（query {:?}）", c.query))?;
+        scored.push(ScoredCase {
+            kind: c.kind,
+            gold: c.gold.iter().map(|&i| ids[i].clone()).collect(),
+            ranked: hits.into_iter().map(|h| h.id).collect(),
+        });
+    }
+
+    // 顺带断言（R-M11-2 面）：任一词法查询 + `team:*` 前缀 → 命中全部
+    // 落 team 子树且非空（语料四槽轮转保证 team 槽有成员）
+    let scope_prefix_ok = match dataset.cases.iter().find(|c| c.kind == CaseKind::Lexical) {
+        Some(c) => match backend
+            .search_with_limit(&c.query, None, Some("team:*"), 20)
+            .await
+        {
+            Ok(hits) => !hits.is_empty() && hits.iter().all(|h| h.scope.starts_with("team:")),
+            Err(_) => false,
+        },
+        None => true,
+    };
+
+    // 向量行数（embedding 态读数有效性的旁证）
+    let vectors = fetch_vectors(backend).await;
+
+    // 两子集分列 + 全量（R-M11-4：改写子集 = 混合增益的度量面）
+    let to_owned = |v: Vec<&ScoredCase>| -> Vec<ScoredCase> {
+        v.into_iter()
+            .map(|c| ScoredCase {
+                kind: c.kind,
+                gold: c.gold.clone(),
+                ranked: c.ranked.clone(),
+            })
+            .collect()
+    };
+    let lexical = to_owned(
+        scored
+            .iter()
+            .filter(|c| c.kind == CaseKind::Lexical)
+            .collect(),
+    );
+    let paraphrase = to_owned(
+        scored
+            .iter()
+            .filter(|c| c.kind == CaseKind::Paraphrase)
+            .collect(),
+    );
+    let all = to_owned(scored.iter().collect());
+
+    Ok(EvalReport {
+        suite: String::new(), // 调用方回填
+        seed: 0,
+        mode: mode.to_string(),
+        queries: dataset.cases.len(),
+        corpus: dataset.memories.len(),
+        vectors,
+        k: ks.to_vec(),
+        subsets: Subsets {
+            lexical: subset_metrics(&lexical, ks),
+            paraphrase: subset_metrics(&paraphrase, ks),
+            all: subset_metrics(&all, ks),
+        },
+        scope_prefix_ok,
+    })
+}
+
+/// `PATCH /api/memories/{id}`：仅改 confidence（语料异质化——标题/正文
+/// 不动，不触发重嵌）。
+async fn patch_confidence(backend: &RestBackend, id: &str, confidence: f64) -> Result<()> {
+    let url = backend
+        .base
+        .join(&format!("/api/memories/{id}"))
+        .with_context(|| format!("join /api/memories/{id}"))?;
+    let resp = reqwest::Client::new()
+        .patch(url)
+        .json(&serde_json::json!({ "confidence": confidence }))
+        .send()
+        .await
+        .with_context(|| format!("PATCH /api/memories/{id}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("PATCH /api/memories/{id} failed: {status}: {body}");
+    }
+    Ok(())
+}
+
+/// `GET /api/stats` 的 vectors 计数（无鉴权临时 serve 直读；失败计 0）。
+async fn fetch_vectors(backend: &RestBackend) -> u64 {
+    let Ok(url) = backend.base.join("/api/stats") else {
+        return 0;
+    };
+    match reqwest::get(url).await {
+        Ok(resp) if resp.status().is_success() => resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| v["vectors"].as_u64())
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// 全流程：起临时 serve → 评测 → 全清（含失败路径；tempdir 随 work drop）。
+async fn run_eval(
+    suite: &str,
+    n: usize,
+    ks: &[usize],
+    embedding: Option<(&str, &str)>,
+    seed: u64,
+) -> Result<EvalReport> {
+    let dataset = gen_dataset(n, seed);
+    let work = tempfile::tempdir()?;
+    let port = free_port()?;
+    let cfg_path = work.path().join("eval-serve.toml");
+    let log_path = work.path().join("serve.log");
+    std::fs::write(
+        &cfg_path,
+        serve_toml(&work.path().join("data"), port, embedding),
+    )?;
+
+    let bin: PathBuf = std::env::current_exe().context("定位 lingtai 二进制")?;
+    let mut child = tokio::process::Command::new(&bin)
+        .args(["serve", "--config"])
+        .arg(&cfg_path)
+        .stderr(std::fs::File::create(&log_path)?)
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("spawn 临时 serve（{} serve --config …）", bin.display()))?;
+
+    let base =
+        reqwest::Url::parse(&format!("http://127.0.0.1:{port}")).context("拼临时 serve 基地址")?;
+    let backend = RestBackend {
+        base,
+        auth_token: None,
+    };
+    if let Err(e) = wait_ready(&backend).await {
+        shutdown_child(&mut child).await;
+        bail!(
+            "临时 serve 未就绪：{e:#}\nserve.log 尾部：\n{}",
+            log_tail(&log_path)
+        );
+    }
+    let mode = match embedding {
+        Some((_, m)) => format!("embedding({m})"),
+        None => "bm25".to_string(),
+    };
+    let res = eval_body(&backend, &dataset, ks, &mode).await;
+    shutdown_child(&mut child).await;
+    let mut report = res?;
+    report.suite = suite.to_string();
+    report.seed = seed;
+    Ok(report)
+}
+
+// ---- 表格输出 ----
+
+fn print_table(report: &EvalReport) {
+    println!(
+        "suite {} | seed {} | mode {} | queries {} | corpus {} | vectors {}",
+        report.suite, report.seed, report.mode, report.queries, report.corpus, report.vectors
+    );
+    if report.vectors == 0 && report.mode != "bm25" {
+        println!(
+            "# 注意：embedding 态但向量行数为 0——嵌入端点可能未生效，改写子集读数无混合增益意义"
+        );
+    }
+    let kcols: Vec<String> = report.k.iter().map(|k| format!("R@{k}")).collect();
+    let mut headers: Vec<&str> = vec!["SUBSET", "N"];
+    headers.extend(kcols.iter().map(String::as_str));
+    headers.push("MRR");
+    let row_of = |name: &str, m: &SubsetMetrics| -> Vec<String> {
+        let mut r = vec![name.to_string(), m.n.to_string()];
+        for kr in &m.recall_by_k {
+            r.push(format!("{:.3}", kr.recall));
+        }
+        r.push(format!("{:.3}", m.mrr));
+        r
+    };
+    let rows = vec![
+        row_of("lexical", &report.subsets.lexical),
+        row_of("paraphrase", &report.subsets.paraphrase),
+        row_of("all", &report.subsets.all),
+    ];
+    println!("{}", format_table(&headers, &rows));
+    println!(
+        "scope-prefix sanity: {}",
+        if report.scope_prefix_ok { "OK" } else { "FAIL" }
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suite_parsing_bounds_and_errors() {
+        assert_eq!(parse_suite("synth-zh-10").unwrap(), 10);
+        assert_eq!(parse_suite("synth-zh-100").unwrap(), 100);
+        assert!(parse_suite("synth-zh-9").is_err(), "下界 10");
+        assert!(parse_suite("synth-zh-1001").is_err(), "上界 1000");
+        assert!(parse_suite("synth-en-10").is_err());
+        assert!(parse_suite("bogus").is_err());
+    }
+
+    #[test]
+    fn ks_normalized_dedup_sorted_and_clamped() {
+        assert_eq!(normalize_ks(vec![20, 5, 5]).unwrap(), vec![5, 20]);
+        assert_eq!(normalize_ks(vec![5]).unwrap(), vec![5]);
+        assert!(normalize_ks(vec![]).is_err());
+        assert!(normalize_ks(vec![0, 101]).is_err(), "越界值全滤后为空");
+    }
+
+    #[test]
+    fn split_sizes_sum_exact() {
+        assert_eq!(split_sizes(6, 2), vec![2, 2, 2]);
+        assert_eq!(split_sizes(7, 2), vec![2, 2, 2, 1]);
+        assert_eq!(split_sizes(1, 2), vec![1]);
+        assert!(split_sizes(0, 2).is_empty());
+    }
+
+    #[test]
+    fn dataset_deterministic_same_seed_and_differs_across_seeds() {
+        let a = gen_dataset(10, 7);
+        let b = gen_dataset(10, 7);
+        let queries: Vec<_> = a.cases.iter().map(|c| c.query.clone()).collect();
+        let bodies: Vec<_> = a.memories.iter().map(|m| m.body.clone()).collect();
+        assert_eq!(
+            b.cases.iter().map(|c| c.query.clone()).collect::<Vec<_>>(),
+            queries,
+            "同 seed 同查询"
+        );
+        assert_eq!(
+            b.memories
+                .iter()
+                .map(|m| m.body.clone())
+                .collect::<Vec<_>>(),
+            bodies,
+            "同 seed 同语料"
+        );
+        assert_eq!(
+            b.cases.iter().map(|c| c.gold.clone()).collect::<Vec<_>>(),
+            a.cases.iter().map(|c| c.gold.clone()).collect::<Vec<_>>(),
+            "同 seed 同 gold"
+        );
+        let c = gen_dataset(10, 8);
+        let bodies_c: Vec<_> = c.memories.iter().map(|m| m.body.clone()).collect();
+        assert_ne!(bodies, bodies_c, "异 seed 填充句应不同（确定性 ≠ 常量）");
+    }
+
+    #[test]
+    fn dataset_shape_and_mix_for_suite_10() {
+        let d = gen_dataset(10, 42);
+        assert_eq!(d.cases.len(), 10);
+        // 3:2 配比：词法 6（3 簇 × 2 查询）、改写 4（2 簇 × 2 查询）
+        assert_eq!(
+            d.cases
+                .iter()
+                .filter(|c| c.kind == CaseKind::Lexical)
+                .count(),
+            6
+        );
+        assert_eq!(
+            d.cases
+                .iter()
+                .filter(|c| c.kind == CaseKind::Paraphrase)
+                .count(),
+            4
+        );
+        // 语料：词法 3 簇 × 3 + 改写 2 簇 × 2 = 13
+        assert_eq!(d.memories.len(), 13);
+        // gold：词法 3 成员、改写 2 成员；gold 下标在界内
+        for c in &d.cases {
+            let expect = match c.kind {
+                CaseKind::Lexical => 3,
+                CaseKind::Paraphrase => 2,
+            };
+            assert_eq!(c.gold.len(), expect, "{:?}", c.query);
+            assert!(c.gold.iter().all(|&i| i < d.memories.len()));
+        }
+        // 词法簇：查询词出现在全部 gold 正文（词法命中构造）
+        for c in d.cases.iter().filter(|c| c.kind == CaseKind::Lexical) {
+            let kw = lex_kw_of(&c.query);
+            for &g in &c.gold {
+                assert!(d.memories[g].body.contains(&kw), "gold 须含关键词");
+            }
+        }
+        // 改写簇：查询与 gold 正文零字符级关键词重叠的抽样铁证（模板对）
+        for c in d.cases.iter().filter(|c| c.kind == CaseKind::Paraphrase) {
+            let q = strip_para_query(&c.query);
+            for &g in &c.gold {
+                let doc = &d.memories[g].body;
+                let tpl = PARA_TEMPLATES
+                    .iter()
+                    .find(|(qt, _)| *qt == q)
+                    .expect("suite=10 走原模板");
+                assert!(!doc.contains(tpl.0), "正文不得含查询表述原文");
+            }
+        }
+    }
+
+    /// 词法查询取关键词（qi=0 即本体；qi=1 「关于 X 的记录」剥壳）。
+    fn lex_kw_of(q: &str) -> String {
+        let parts: Vec<&str> = q.split_whitespace().collect();
+        if parts.len() == 3 && parts[0] == "关于" && parts[2] == "的记录" {
+            parts[1].to_string()
+        } else {
+            q.to_string()
+        }
+    }
+
+    /// 改写查询剥「遇到」前缀 / 〔序号〕后缀（suite=10 无后缀）。
+    fn strip_para_query(q: &str) -> String {
+        let base = q.strip_prefix("遇到").unwrap_or(q);
+        match base.find('〔') {
+            Some(i) => base[..i].to_string(),
+            None => base.to_string(),
+        }
+    }
+
+    #[test]
+    fn metrics_math_exact() {
+        let mk = |kind: CaseKind, gold: &[&str], ranked: &[&str]| ScoredCase {
+            kind,
+            gold: gold.iter().map(|s| s.to_string()).collect(),
+            ranked: ranked.iter().map(|s| s.to_string()).collect(),
+        };
+        let cases = vec![
+            // gold 3 中 2 于 top5（2/3）；首个 gold 名次 2 → 1/2
+            mk(
+                CaseKind::Lexical,
+                &["a", "b", "c"],
+                &["x", "a", "y", "b", "z"],
+            ),
+            // gold 全缺席 → recall 0 / MRR 0
+            mk(CaseKind::Lexical, &["a"], &["x", "y"]),
+        ];
+        let m = subset_metrics(&cases, &[5, 1]);
+        assert_eq!(m.n, 2);
+        let r5 = m.recall_by_k.iter().find(|r| r.k == 5).unwrap();
+        assert!((r5.recall - (2.0 / 3.0 + 0.0) / 2.0).abs() < 1e-9);
+        let r1 = m.recall_by_k.iter().find(|r| r.k == 1).unwrap();
+        assert!((r1.recall - 0.0).abs() < 1e-9, "top1 无 gold");
+        assert!((m.mrr - (0.5 + 0.0) / 2.0).abs() < 1e-9);
+        // 空子集不 panic，读数 0
+        let empty = subset_metrics(&[], &[5]);
+        assert_eq!(empty.n, 0);
+        assert_eq!(empty.mrr, 0.0);
+    }
+
+    #[test]
+    fn serve_toml_shape_with_and_without_embedding() {
+        use std::path::Path;
+        let bare = serve_toml(Path::new("/tmp/x y/data"), 18420, None);
+        assert!(bare.contains("bind = \"127.0.0.1:18420\""));
+        assert!(bare.contains("backend = \"sqlite\""));
+        assert!(!bare.contains("[llm.embedding]"), "缺省纯 BM25 态");
+        let emb = serve_toml(
+            Path::new("/tmp/d"),
+            1,
+            Some(("http://127.0.0.1:9999/v1", "bge-m3")),
+        );
+        assert!(emb.contains("[llm.embedding]"));
+        assert!(emb.contains("base_url = \"http://127.0.0.1:9999/v1\""));
+        assert!(emb.contains("model = \"bge-m3\""));
+    }
+
+    #[test]
+    fn serve_toml_extra_env_escape_hatch() {
+        use std::path::Path;
+        // env 改动（unsafe：edition 2024 set_var/remove_var 需 unsafe）先还原
+        // 再断言，panic 也不污染后续用例；本用例独占该 env 键（其余 eval
+        // 测试不读它，cargo 并行下无第二读者）
+        let prev = std::env::var("LINGTAI_EVAL_EXTRA_TOML").ok();
+        let restore = |v: Option<String>| match v {
+            Some(s) => unsafe { std::env::set_var("LINGTAI_EVAL_EXTRA_TOML", s) },
+            None => unsafe { std::env::remove_var("LINGTAI_EVAL_EXTRA_TOML") },
+        };
+        unsafe { std::env::set_var("LINGTAI_EVAL_EXTRA_TOML", "[search]\nrecency_weight = 0\n") };
+        let s = serve_toml(Path::new("/tmp/d"), 2, None);
+        restore(None);
+        assert!(
+            s.contains("[search]\nrecency_weight = 0"),
+            "env 段原样追加：{s}"
+        );
+        // 未设 → 不追加
+        let bare = serve_toml(Path::new("/tmp/d"), 3, None);
+        assert_eq!(bare.matches("[search]").count(), 0);
+        // 纯空白 → 不追加
+        unsafe { std::env::set_var("LINGTAI_EVAL_EXTRA_TOML", "   ") };
+        let blank = serve_toml(Path::new("/tmp/d"), 4, None);
+        restore(prev);
+        assert_eq!(blank.matches("[search]").count(), 0, "纯空白不追加");
+    }
+
+    #[test]
+    fn para_templates_are_unique() {
+        let qs: std::collections::HashSet<&str> = PARA_TEMPLATES.iter().map(|(q, _)| *q).collect();
+        assert_eq!(qs.len(), PARA_TEMPLATES.len(), "模板查询侧须唯一");
+        let lex: std::collections::HashSet<&str> = LEX_TOPICS.iter().copied().collect();
+        assert_eq!(lex.len(), LEX_TOPICS.len(), "词法关键词须唯一");
+    }
+}

@@ -17,7 +17,7 @@ lingtai/
 │   ├── lingtai-dream/  # L2 离线提炼：encode（transcripts→episodic）+ audit（矛盾审计）
 │   ├── lingtai-mcp/    # MCP 工具（mem_search / mem_get / mem_add / mem_capture）+ RestBackend / DirectBackend
 │   ├── lingtai-serve/  # axum：REST /api + MCP /mcp + Web UI（搜索/审核队列/详情编辑与回滚/统计页）+ 快照备份
-│   └── lingtai-cli/    # 二进制 lingtai：serve | local | save | search | get | index | export | gen | embed | watch | config | doctor
+│   └── lingtai-cli/    # 二进制 lingtai：serve | local | save | search | get | index | export | gen | embed | watch | config | doctor | eval
 ├── config.example.toml # serve 配置示例
 ├── integrations/claude-code/  # Claude Code 接入物（hooks / settings / 记忆规范）
 └── data/               # 运行时数据目录（gitignore）
@@ -92,6 +92,7 @@ PreCompact 输出契约（M7 起，2026-11 实查 code.claude.com/docs/en/hooks 
 | `lingtai doctor` | | 连通性检测：GET `/api/index` + POST `/mcp` initialize 握手（均携带已配置 token），表格输出 OK/FAIL + 后端显示一行（`x-lingtai-storage` 头，M4）+ 鉴权探测一行（M8：401 时提示配置 `LINGTAI_TOKEN`/`[client] auth_token` 或 token 被拒）；任一检查失败退出码 1 |
 | `lingtai embed` | `--batch <N>`（缺省 32）、`--config <PATH>`（全局） | 向量嵌入回填：REST 调 `POST /api/admin/embed-backfill`（服务端持有 embedder，CLI 保持远程消费方），stdout 一行摘要 |
 | `lingtai watch` | `--dir <PATH>`（缺省 `[client] memory_dir`）、`--debounce-ms <N>`（缺省 2000）、`--pull-secs <N>`（缺省 30） | auto memory 目录跨机双向同步（走 REST，见下节） |
+| `lingtai eval` | `--suite <NAME>`（缺省 `synth-zh-100`）、`--k <LIST>`（逗号分隔，缺省 `5,20`）、`--embedding-url <URL>` + `--embedding-model <M>`（成对可选）、`--json`、`--seed <N>`（缺省 42）；env `LINGTAI_EVAL_EXTRA_TOML`（可选，追加进临时 serve 配置——调优 A/B 用） | 检索质量评测：自起临时 serve（tempdir + 随机端口 + 结束全清，sqlite 态，不碰真实库），seeded 确定性数据集（词法簇 + 改写簇，跨 scope 播种），输出 recall@k / MRR 两子集分列表格或 JSON（见「检索质量评测」节） |
 
 `--type` 取值：`episodic | semantic | procedural | feedback | user`。
 
@@ -250,11 +251,60 @@ lingtai embed --batch 8
 
 **向量引擎（M3-3；M4 起 KNN pre-filter 下推，R-M4-1）**：混合检索的向量路由 `StoreBackend::knn`（带 `KnnFilter`）下推——SQLite 侧 sqlite-vec（`vec0` 虚拟表余弦 KNN，over-fetch 扩窗后窗内过滤），PG 侧 pgvector（`<=>` 余弦距离 + HNSW 索引 + 迭代扫描，过滤下推进 SQL）；两后端良定义向量上的序与分值一致。
 
-**scope 前缀递归检索（M11，R-M11-2）**：`scope` 参数支持尾星语法 `team:eng*` = **前缀匹配**（命中 `team:eng` 及其全部子树；`team:eng:*` 则只命中带冒号分隔的子层）。生效面：REST `/api/search` 与 `/api/memories` 列表、MCP `mem_search`（scope 参数透传同语法）、UI 搜索；实现三面同语义——SQL 列表侧 `substr(scope, 1, :n) = :p`（双后端逐字节精确比较，不用 LIKE——避 SQLite LIKE 大小写陷阱，M10-B 教训）、BM25 索引侧前缀 term 匹配、knn 候选侧 SQL 同式下推。纯星 `*`（空前缀 = 匹配一切）→ 400。**前缀只扩候选集**：行级 ACL 过滤不受影响（M10 的可见谓词照逐行判，两层正交——`personal:*` 检索对普通用户仍只见本人的库 + 显式授权行）。
+**scope 前缀递归检索（M11，R-M11-2）**：`scope` 参数支持尾星语法 `team:eng*` = **前缀匹配**（逐字符 `starts_with`，无分隔符感知——`team:eng*` 同样命中 `team:engops` 这类无冒号的更长 scope；要**按段**过滤子树请用 `team:eng:*`，只命中 `team:eng:be` 等带冒号分隔的子层，不误吞 `team:engops`）。生效面：REST `/api/search` 与 `/api/memories` 列表、MCP `mem_search`（scope 参数透传同语法）、UI 搜索；实现三面同语义——SQL 列表侧 `substr(scope, 1, :n) = :p`（双后端逐字节精确比较，不用 LIKE——避 SQLite LIKE 大小写陷阱，M10-B 教训）、BM25 索引侧前缀 term 匹配、knn 候选侧 SQL 同式下推。纯星 `*`（空前缀 = 匹配一切）→ 400。**前缀只扩候选集**：行级 ACL 过滤不受影响（M10 的可见谓词照逐行判，两层正交——`personal:*` 检索对普通用户仍只见本人的库 + 显式授权行；带 `scope=` 请求的 reader 门按**星剥离后的基 scope** 判：`personal:alice*` 对无 ACL 行的 bob 是 403，即使更深层有显式授权行——门与谓词两层中取严）。
 
 **检索可解释（M11，R-M11-3）**：`GET /api/search?explain=1`（或 `true`）时每条命中附 `explain` 对象——分路贡献分解 `{bm25_rank, vec_rank, rrf, recency_boost, confidence_w, final}`（恒等式 `final = rrf × (1 + recency_boost? + confidence_w)` 与 M5-T1 加权公式一致，测试锁定）。降级路字段缺失形态如实呈现：无 embedder（纯 BM25 路降级）→ `vec_rank` 缺失；从未访问 / recency 因子关 → `recency_boost` 缺失；被 over-fetch/行级过滤滤掉的条目不出现。**REST-only 可选参数**：MCP wire 零变化；无参数时响应形状零变化（不带 explain 键）。
 
 **存储后端上报（M4-B3 / R-M4-2）**：serve 给所有 `/api/*` 响应统一注入只读头 `x-lingtai-storage: sqlite|postgres`（中间件一层，只增不改、向后兼容——既有客户端与验收脚本 grep 断言不受影响；UI 页与 `/mcp` 不带）；`lingtai doctor` 探测该头并在表格后输出一行后端显示，头缺失（M4 前旧版服务端）显示"未知"、不构成 FAIL。
+
+## 检索质量评测：`lingtai eval`（M11）
+
+`lingtai eval` 是检索质量的**可复现评测框架**：自起一套临时 serve（tempdir 数据目录 + 随机端口 + 子进程 spawn，评测结束 SIGTERM 优雅退出、临时目录全清——不触碰真实库与 `~/.lingtai` 配置；CI 无 PG 也照跑，临时 serve 固定 sqlite 态），用 **seeded 确定性数据集**（同 seed 同数据，gold 由生成器构造而非人工标注）经 REST 播种后逐查询打分，输出 **recall@k 与 MRR，词法 / 改写两子集分列**。
+
+```bash
+lingtai eval                                    # synth-zh-100，k=5,20，纯 BM25 态，表格输出
+lingtai eval --suite synth-zh-10 --k 5 --json --seed 7
+lingtai eval --embedding-url http://127.0.0.1:11434/v1 --embedding-model bge-m3   # 混合检索态
+```
+
+**数据集（`synth-zh-<N>`，N = 查询数，10..=1000，查询配比词法:改写 = 3:2）**：
+
+- **词法簇**：每簇 3 条记忆共享一个**独占关键词**（如「灰度发布」）+ 各自独立填充内容，gold = 簇成员集；查询 = 关键词（及自然语变体）——考的是 BM25 本职的关键词命中与排序。
+- **改写簇**：中文同义模板对，查询与 gold 正文**词法零重叠**（如查询「数据库连接池耗尽」vs 正文「后台链接经常不够用，排队严重」）；gold = 该簇 2 条记忆——词法检索对它们**天然不可见**。
+- 跨 scope 播种（`team:eng` / `personal:eval` / `team:qa` / `personal:beta` 四槽轮转）；评测收尾顺带断言一次 `team:*` 前缀检索（命中全部落 team 子树，报告的 `scope-prefix sanity` 位）。
+
+**两子集的设计含义（R-M11-4）**：纯 BM25 态下**改写子集 recall ≈ 0 是设计使然**——它是"混合增益的零点"：同一 seed 跑两轮（无 `--embedding-*` vs 有），改写子集 recall 的差值就是**向量召回带来的净增益**；词法子集则验证关键词路径没有被混合融合（RRF、加权、精排）拖坏。框架自检已进 cargo 测试（`tests/eval_selfcheck.rs`：suite=10 纯 BM25 态，词法 recall ≥ 0.9 + 改写 ≤ 0.1 + 同 seed 指标逐字节复现）。
+
+**输出**：表格（缺省）或 `--json`（报告含 `suite/seed/mode/queries/corpus/vectors/k/subsets.{lexical,paraphrase,all}/scope_prefix_ok`）。`mode = embedding(<model>)` 时若 `vectors = 0`，说明嵌入端点未真正生效（add 内联嵌入失败），改写子集读数没有增益意义——表格模式会给出提示行。
+
+**调优指南：用 eval 对比配置效果**
+
+eval 的价值在于**同 seed、同数据、只变一个配置维度**的 A/B 对比。两个典型用法：
+
+1. **embedding 有 / 无（混合检索值不值得开）**：
+
+   ```bash
+   lingtai eval --suite synth-zh-100 --seed 42 --json > /tmp/bm25.json
+   lingtai eval --suite synth-zh-100 --seed 42 --json \
+     --embedding-url http://127.0.0.1:11434/v1 --embedding-model bge-m3 > /tmp/hybrid.json
+   ```
+
+   对比两份 JSON 的 `subsets`：`lexical` 应基本持平（词法路径无回归），`paraphrase` 的 recall@k / MRR 差值即混合增益。若改写子集仍为 0，先看 `vectors` 是否为 0（嵌入端点未生效），再看部署日志的 `llm.embedding ready`。
+
+2. **检索加权（`[search]` 的 w_r / w_c / τ）开 / 关**：eval 临时 serve 的 `[search]` 走缺省温和值（0.2/0.2/τ30），语料经异质化（confidence 0.4..0.9 + 部分记忆带 recency 访问信号）；CLI flag 面保持精简，加权 A/B 经环境变量 `LINGTAI_EVAL_EXTRA_TOML` 把改写过的配置段原样注入临时 serve：
+
+   ```bash
+   # 基线（缺省加权 0.2/0.2/τ30）
+   lingtai eval --suite synth-zh-100 --seed 42 --json > /tmp/w-on.json
+   # 关全部加权因子
+   LINGTAI_EVAL_EXTRA_TOML=$'[search]\nrecency_weight = 0\nconfidence_weight = 0\nrecency_tau_days = 0\n' \
+     lingtai eval --suite synth-zh-100 --seed 42 --json > /tmp/w-off.json
+   ```
+
+   判读口径：recall@k 对加权**不敏感是正常的**（加权只重排不扩召回，R-M5-3），要看的是 MRR 与小 k 档（R@5）的相对变化。注意读数面：纯 BM25 态下词法查询只命中 gold（语料按关键词干净构造），加权在词法子集上读不出差异；有可读信号的形态是**混合检索态的改写子集**（向量路召回带噪声竞争者，加权重排生效）——例（本机实测，synth-zh-25 假嵌入端点）：加权开 paraphrase MRR 0.800 vs 关 1.000，两态 recall 均 1.000。若改写子集 MRR 在加权开时反降，说明 w_r / w_c 压过了向量相似度本征序，回调（如 0.2 → 0.1，同一 env 变量注入再测）。坏 TOML 表现为临时 serve 启动失败（就绪超时，错误信息带 serve.log 尾部）。
+
+   通用法：**一次只动一个参数，同 seed 跑两轮，diff `--json` 输出**——这就是 eval 校准全部检索魔法数字的工作流。
+
 
 ## 运营统计（M7）
 

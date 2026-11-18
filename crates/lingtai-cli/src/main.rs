@@ -90,6 +90,14 @@ fn main() -> anyhow::Result<()> {
             debounce_ms,
             pull_secs,
         } => cli::commands::watch::execute(dir, debounce_ms, pull_secs, cli.config.as_deref())?,
+        Command::Eval {
+            suite,
+            k,
+            embedding_url,
+            embedding_model,
+            json,
+            seed,
+        } => cli::commands::eval::execute(suite, k, embedding_url, embedding_model, json, seed)?,
     }
     Ok(())
 }

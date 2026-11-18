@@ -101,7 +101,7 @@ pub struct UpgradeReport {
     pub skipped_llm_error: usize,
     pub skipped_parse_fail: usize,
     /// 敏感信息脱敏命中数（M11，R-M11-1）：LLM 输入侧（簇成员
-    /// title/body）+ 产出侧（提议 body）。
+    /// title/body）+ 产出侧（提议 title/body）。
     pub redacted: usize,
 }
 
@@ -122,7 +122,7 @@ struct RawProposal {
 /// 提议。返回 `Err` 仅当整轮不可达（连接错误）或底账读写失败——**无
 /// 水位**（Err 后下一轮重扫最近窗口）。`scan=0` → 全零报告（升级级关闭，
 /// 不对账、不落事件）。`redact`（M11，R-M11-1）：true = 送 LLM 的簇成员
-/// title/body 与产出的提议 body 双重过滤；false = 直通。
+/// title/body 与产出的提议 title/body 双重过滤；false = 直通。
 pub async fn upgrade_pass(
     lt: Arc<Lingtai>,
     chat: &ChatClient,
@@ -238,11 +238,17 @@ pub async fn upgrade_pass(
 
         match build_proposal(cluster, &raw) {
             Ok(Some(mut m)) => {
-                // 产出侧脱敏（M11 双重过滤第二道网）：提议 body 入库前再过一遍
+                // 产出侧脱敏（M11 双重过滤第二道网）：提议 title/body 入库前
+                // 再过一遍（B 批①：标题同样可能回显凭据）
                 if redact {
                     let (body, n) = redact_text(&m.body);
                     m.body = body;
                     report.redacted += n;
+                    if let Some(t) = m.title.as_deref() {
+                        let (title, n) = redact_text(t);
+                        m.title = Some(title);
+                        report.redacted += n;
+                    }
                 }
                 let mem = lt.add(m).await?;
                 let lt_e = Arc::clone(&lt);

@@ -319,3 +319,197 @@ async fn merge_redacts_pair_input() {
     assert!(body.contains("[REDACTED:conn_string]"));
     assert!(body.contains("[REDACTED:password]"));
 }
+
+// ---- B 批收编：产出侧补漏（①title / ②reason 字符串） ----
+
+/// B①：encode 产出侧 title 过滤——LLM 在标题里回显凭据时，入库标题
+/// 替换为标记，报告计数包含 title 命中。
+#[tokio::test]
+async fn encode_redacts_output_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    upsert_transcript(&lt, "s1", "讨论了生产环境的部署方式，需要记住结论。").await;
+    let (_server, chat) = chat_returning(
+        r#"[{"title":"密钥 sk-abcdefghijklmnop1234 已记录","body":"生产凭据管理方式确定，集中存放并定期轮换。"}]"#,
+    )
+    .await;
+
+    let rep = lingtai_dream::encode_pass(Arc::clone(&lt), &chat, "hjx", 20, true)
+        .await
+        .unwrap();
+    assert_eq!(rep.memories_created, 1);
+    assert!(rep.redacted >= 1, "title 命中计入报告：{rep:?}");
+    let mems = lt
+        .store
+        .list_memories(None, None, None, u32::MAX, 0)
+        .await
+        .unwrap();
+    assert_eq!(mems.len(), 1);
+    let title = mems[0].title.as_deref().expect("title 在场");
+    assert!(
+        title.contains("[REDACTED:api_key]"),
+        "产出 title 须脱敏：{title}"
+    );
+    assert!(!title.contains("sk-abcdefghijklmnop1234"));
+    assert!(
+        !mems[0].body.contains("sk-abcdefghijklmnop1234"),
+        "body 无凭据不受影响：{}",
+        mems[0].body
+    );
+}
+
+/// B①：upgrade 产出侧 title 过滤——提议标题回显凭据时入库前替换。
+#[tokio::test]
+async fn upgrade_redacts_proposal_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    for (i, s) in ["s1", "s2"].iter().enumerate() {
+        let t = NewTranscript {
+            machine: "mac1".into(),
+            project: "p".into(),
+            session_id: (*s).into(),
+            agent: "claude-code".into(),
+            content: "内容".into(),
+        };
+        let tr = lt.store.upsert_transcript(&t).await.unwrap();
+        let m = lingtai_core::model::NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some(format!("连接池经验{i}")),
+            body: format!("数据库连接池要预热，编号{i} 各不同，正文长度足够。"),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![format!("lt:t:mac1:2026-11-18:{}", tr.id)],
+        };
+        let mem = lt.add(m).await.unwrap();
+        lt.store
+            .upsert_vector(&mem.id, 2, &[0.99, 0.1])
+            .await
+            .unwrap();
+    }
+    let (_server, chat) = chat_returning(
+        r#"{"upgrade":true,"title":"轮换密钥 xoxb-1234567890abcdefABCDEF 的事","body":"连接池配置统一由平台侧管理，变更需要走审批流程。"}"#,
+    )
+    .await;
+
+    let rep = lingtai_dream::upgrade_pass(Arc::clone(&lt), &chat, 10, true)
+        .await
+        .unwrap();
+    assert_eq!(rep.proposals_created, 1, "{rep:?}");
+    assert!(rep.redacted >= 1, "title 命中计入报告：{rep:?}");
+    let all = lt
+        .store
+        .list_memories(None, None, None, u32::MAX, 0)
+        .await
+        .unwrap();
+    let semantic: Vec<_> = all
+        .iter()
+        .filter(|m| m.type_ == MemoryType::Semantic)
+        .collect();
+    assert_eq!(semantic.len(), 1);
+    let title = semantic[0].title.as_deref().expect("提议 title 在场");
+    assert!(
+        title.contains("[REDACTED:slack_token]"),
+        "提议 title 须脱敏：{title}"
+    );
+    assert!(!title.contains("xoxb-1234567890abcdefABCDEF"));
+}
+
+/// B②：audit 的 conflict 落款 reason 过滤——LLM 依据回显凭据时，版本链
+/// reason 替换为标记，报告计数包含 reason 命中；关态直通对照。
+#[tokio::test]
+async fn audit_redacts_conflict_reason_in_version_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t = NewTranscript {
+        machine: "mac1".into(),
+        project: "p".into(),
+        session_id: "s1".into(),
+        agent: "claude-code".into(),
+        content: "流水内容：部署完成，配置无误。".into(),
+    };
+    let tr = lt.store.upsert_transcript(&t).await.unwrap();
+    let m = lingtai_core::model::NewMemory {
+        type_: MemoryType::Episodic,
+        scope: "personal:hjx".into(),
+        title: Some("部署结论".into()),
+        body: "部署采用蓝绿方式完成，结论与流水一致，正文足够长。".into(),
+        confidence: 0.8,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![format!("lt:t:mac1:2026-11-18:{}", tr.id)],
+    };
+    let mem = lt.add(m).await.unwrap();
+    let (_server, chat) = chat_returning(
+        r#"{"verdict":"contradictory","reason":"流水显示用的是 gh=piece，且 token ghp_16C7e42F292c6912E7710c838347Ae178B4a 已泄露"}"#,
+    )
+    .await;
+
+    let rep = lingtai_dream::audit_pass(Arc::clone(&lt), &chat, 10, true)
+        .await
+        .unwrap();
+    assert_eq!(rep.conflicts, 1, "{rep:?}");
+    assert!(rep.redacted >= 1, "reason 命中计入报告：{rep:?}");
+    let chain = lt.versions_of(&mem.id).await.unwrap();
+    let reason = chain
+        .iter()
+        .filter_map(|(_, _, r, _)| r.as_deref())
+        .next_back()
+        .expect("conflict 落款 reason 在场");
+    assert!(
+        reason.contains("[REDACTED:github_token]"),
+        "落款 reason 须脱敏：{reason}"
+    );
+    assert!(!reason.contains("ghp_16C7e42F292c6912E7710c838347Ae178B4a"));
+    assert!(reason.starts_with("audit: "), "前缀落款保持：{reason}");
+}
+
+/// B②：merge 的 near_miss reason 过滤——LLM 依据回显凭据时，dream.merge
+/// 事件 payload 的 near_miss_pairs[].reason 替换为标记。
+#[tokio::test]
+async fn merge_redacts_near_miss_reason_in_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    for i in 0..2 {
+        let m = lingtai_core::model::NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some(format!("相邻经验{i}")),
+            body: format!("缓存策略讨论记录编号{i}，细节各有侧重，正文足够长。"),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        };
+        let mem = lt.add(m).await.unwrap();
+        lt.store
+            .upsert_vector(&mem.id, 2, &[0.99, 0.1])
+            .await
+            .unwrap();
+    }
+    let (_server, chat) = chat_returning(
+        r#"{"equivalent":false,"reason":"细节互补；不过 sk-abcdefghijklmnop1234 出现在其中一条"}"#,
+    )
+    .await;
+
+    let rep = lingtai_dream::merge_pass(Arc::clone(&lt), &chat, 10, true)
+        .await
+        .unwrap();
+    assert_eq!(rep.near_misses, 1, "{rep:?}");
+    assert!(rep.redacted >= 1, "reason 命中计入报告：{rep:?}");
+    let payloads = lt
+        .store
+        .latest_event_payloads(&["dream.merge".to_string()])
+        .await
+        .unwrap();
+    let payload = payloads[0].1.as_ref().expect("dream.merge 事件在场");
+    let reason = payload["near_miss_pairs"][0]["reason"]
+        .as_str()
+        .expect("near_miss reason 在场");
+    assert!(
+        reason.contains("[REDACTED:api_key]"),
+        "事件 reason 须脱敏：{reason}"
+    );
+    assert!(!reason.contains("sk-abcdefghijklmnop1234"));
+}
