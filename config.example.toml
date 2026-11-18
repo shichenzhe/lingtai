@@ -98,6 +98,18 @@ keep = 24
 # [governance]
 # require_approval = ["team:*"]
 
+# 生成物配置（M13，整段可选——冻结契约：本文件零新增生效键，只注释示例；
+# L0 会话摘要层，完整说明见 README「lingtai gen」节）。GET /api/l0 对
+# transcripts 最近 N 个会话做 LLM 中文摘要供 gen（agents-md）头部段消费
+# ——未经审核的滚动层，全局口径；依赖 [llm.chat]，结果按输入指纹缓存
+# （gen_cache 表，命中不触 LLM）。
+# [gen]
+# l0 = true                 # 端点开关（false = GET /api/l0 404；缺省 true）
+# l0_sessions = 8           # 输入窗口：最近会话数 N（缺省 8；不足 N 返回
+#                           # 现有全部）
+# l0_lines = 15             # 产出行数上限（缺省 15；system prompt 约束 +
+#                           # 服务端行数钳制）
+
 # 检索参数（M5 加权 + M12 rrf_k；整段可省——冻结契约：本文件零新增生效键，
 # 只注释示例）。M12 校准落定缺省 = 0.1/0/τ30 + rrf_k 60（eval 全局最优
 # 0/0 与冻结 accept-m5 §1「缺省加权在位」验收冲突，冻结兼容域内取最优；

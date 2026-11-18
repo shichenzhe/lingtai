@@ -108,6 +108,7 @@ lingtai gen --target cursor-rules              # 写 ./.cursor/rules/lingtai-<id
 ```
 
 - `--target agents-md`：单文件，头部 `# LingTai Agent Memories` + 元信息行（scope 或 `all scopes`、条目数），正文分 `## 规则（semantic）` / `## 流程（procedural）` 两节（空节写「（无）」）；每条 `### <标题>` + 正文 + 尾行 `> 来源: <id>`（可回查底账）。
+- **L0 段（M13）**：agents-md 头部（元信息行后、规则节前）含 `## 最近会话摘要（L0·未经审核）` 段——服务端 `GET /api/l0` 对 transcripts 最近 N 个会话（`[gen] l0_sessions`，缺省 8）做 LLM 中文摘要（≤ `[gen] l0_lines` 行，缺省 15），**未经人工审核**（与 active 记忆的审核队列不同层——滚动层，标注在标题里如实声明）；**全局口径**：transcripts 无 scope 维度，L0 摘要覆盖全部会话（不按 `--scope` 过滤）。请求成功且摘要非空才含该段；`[gen] l0 = false`（端点 404）、LLM 失败（503）、网络错 → stderr 一行提示 + **降级省段，不阻塞其余段**；零 transcripts 的空摘要同样无该段（空库输出与 M13 前逐字节一致）。服务端按输入指纹（所选会话行的 `(id, content)` 哈希 + 行数）缓存于 `gen_cache` 表——指纹命中直接回放不触 LLM，同会话重捕获即变指纹重算；`gen_cache` 表若被 DROP，重启自愈补建**空表**（缓存行不恢复——纯缓存，下一请求重算补齐；M10 自愈教义：表是结构，行是数据）。cursor-rules 目标**不含** L0 段。
 - `--target cursor-rules`：每条一文件 `<out>/lingtai-<id>.md`（id 为 ULID，文件名安全），frontmatter 仅 `description` 一键（无 paths/triggers），stdout 汇总打印全部生成路径与总数；生成前先清理 `<out>` 内旧的 `lingtai-*.md`（只清本工具命名空间——重生成不留幽灵规则，用户自己的其他文件不动；0 条重生成同样清理且不新建目录）。
 - `--scope` 省略时跨全部 scope（该查询参数整个不传）——多用户模式下经 M10 行级可见谓词自动收口为**该 token 可读**的 scope（他人 personal 库不参与生成，语义更安全）；pending/conflict/archived 记忆一律不参与生成。
 - 0 条 active 记忆：agents-md 仍写文件（两节均「（无）」）；cursor-rules 打印 0 条、不创建输出目录。
@@ -222,6 +223,17 @@ rrf_k = 60                # RRF 融合常数 k（M12 新键；缺省 60 = 业界
                            # （M1 审核队列语义，早于本门禁）；PATCH 与 upsert
                            # 的 update 分支是编辑既有，不设门；超管同受门。
                            # 详见「安全」节的写入门禁小节
+
+# 生成物配置（M13，整段可选——L0 会话摘要层；缺省 = l0 开 / 8 会话 /
+# 15 行）。GET /api/l0 对 transcripts 最近 N 个会话做 LLM 中文摘要供
+# `lingtai gen`（agents-md）头部段消费——未经审核的滚动层，全局口径
+# （不按 scope）；结果按输入指纹缓存（gen_cache 表，命中不触 LLM）。
+# 依赖 [llm.chat]：未配置时有 transcripts 即 503（gen 降级省段）。
+# [gen]
+# l0 = true                 # 端点开关（false = GET /api/l0 404——配置性
+#                           # 关停 = 能力不存在；gen 侧降级省段不阻塞）
+# l0_sessions = 8           # 输入窗口：最近会话数 N（不足 N 返回现有全部）
+# l0_lines = 15             # 产出行数上限（system prompt 约束 + 服务端钳制）
 ```
 
 **快照与停机（运维口径）**：快照两步原子写（M6-B2）——先落 `<正式名>.tmp` 再 rename，强退/断电至多留下 `.tmp` 残留（启动时自动清扫；恢复与轮转只认正式名 `lingtai-*.{db,dump}`）。serve 优雅退出：首个 SIGINT/SIGTERM 停止接入新请求、在途请求排空（10s 超时强退，退出码 0）；**排空期内第二个信号 → warn 一句并立即退出**（M6-B3，退出码 0——等不及排空时再敲一次即可）。
@@ -662,6 +674,7 @@ admins = ["alice"]              # 超管用户名列表（旁路一切 scope 限
 | `POST /api/capture` · `POST /api/admin/embed-backfill` | writer | **本人 `personal:<user>`**（无 scope 参数的系统级写：owner 默认 admin 即全员可采集/回填，显式降权行可封禁受损 token） |
 | `GET /api/memories`（无 scope）· `GET /api/search`（无 scope）· UI `/`（搜索）、`/review` | 已认证 + **行级可见谓词**（M10） | `(非 personal) ∪ (personal:<me>) ∪ (显式 ACL 行)`——personal 私有、team 可见（列表 SQL 下推 / 检索融合后内存过滤，两版语义一致；分页在过滤后行集上取） |
 | `GET /api/stats` · UI `/stats` | 已认证（reader 全局门） | 聚合口径（计数分布 + dream 报告 + 事件尾），无逐行内容——不做按行过滤 |
+| `GET /api/l0` | 已认证（reader 全局门） | L0 会话摘要（M13）——**服务端全局口径**：transcripts 无 scope 维度、无逐行判定（内网信任口径，与 stats 同款）；`[gen] l0 = false` 时端点 404 |
 | `/api/acl` 三操作 · UI `/acl` | 超管 | —（`is_super`，v1 简化裁定） |
 
 执行口径（README 定稿裁定）：
