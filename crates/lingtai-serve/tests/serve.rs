@@ -2936,7 +2936,7 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
     );
     assert_eq!(
         v["dream"]["decay"],
-        serde_json::json!({"soft_decayed": 1, "hard_proposed": 0, "skipped_floor": 2})
+        serde_json::json!({"soft_decayed": 1, "hard_proposed": 0, "skipped_floor": 2}),
     );
     assert!(v["dream"]["audit"].is_null());
     assert!(v["dream"]["upgrade"].is_null());

@@ -20,7 +20,8 @@
 #                  硬化）；actor 审计 bob 编辑 → versions 尾条 human:bob。
 #   4) 无鉴权模式  不配任何 token 起服：x-lingtai-actor 头仍生效（PATCH →
 #                  versions 尾条记头值）+ ACL 面开放口径（GET /api/acl
-#                  200，信任态不设防）——M8 前行为兼容。
+#                  200，信任态不设防）+ 直挂 /mcp initialize 200（无鉴权
+#                  不挂鉴权中间件，M8 前行为；M10-B 补断言锁定）——兼容。
 # 说明：serve 随机端口（空闲预检 + 冲突换端口重试，沿 accept-m2/m5/m7/m8），
 #       mktemp 数据目录，不触碰 ./data；CLI 一律 --config 沙箱客户端配置
 #       且 LINGTAI_URL= 置空（免受宿主机 env 与 ~/.lingtai/config.toml 影响）；
@@ -336,7 +337,13 @@ LAST_ACTOR=$(curl -sf "$URL/api/memories/$ID3/versions" \
 # ACL 面开放口径：无鉴权（信任态）GET /api/acl 200（不设防——README 口径断言）
 C=$(code_of "$URL/api/acl")
 [ "$C" = "200" ] || { echo "FAIL(4 无鉴权): GET /api/acl 应开放 200（得 $C）"; exit 1; }
+# 直挂 /mcp initialize：无鉴权不挂鉴权中间件 → 200（M10-B 终审实证行为
+# 锁定——与段 3 多 token 模式的 bob 403 / alice 200 对照成全矩阵）
+C=$(code_of -X POST "$URL/mcp" \
+  -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+  -d "$MCP_INIT")
+[ "$C" = "200" ] || { echo "FAIL(4 无鉴权): POST /mcp 应 200（得 $C）"; exit 1; }
 stop_serve
-echo "  无鉴权全通：actor 头生效 + ACL 面开放 200 ✓"
+echo "  无鉴权全通：actor 头生效 + ACL 面开放 200 + /mcp 200 ✓"
 
 echo "ALL PASS"

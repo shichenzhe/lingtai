@@ -139,7 +139,11 @@ async fn guard_of(
 /// 带精确 scope"的检查点：`Some(scope)` 才判，`None` 放行（行过滤在
 /// 数据面收口，不在此处）。
 fn require_scope_reader(guard: &ScopeGuard, scope: Option<&str>) -> Option<crate::auth::Denial> {
-    // scope 空串已在各 handler 的 400 守卫先行拒绝；此处只处理 Some(非空)
+    // scope 空串的到达面只有 list（R-FU-2 严格式 400 先行拒绝，空串/纯
+    // 白名单 400）；search / index 无该守卫——Some("") 原样进入本函数的
+    // 精确判：普通用户对空串无 ACL 行 → 403，超管/无鉴权放行后按空串
+    // 字面过滤（无行命中，检索空结果 / 索引视图 0 行）。此处不做空串
+    // 特判（现状行为即上述语义，注释如实记录）。
     scope.and_then(|s| guard.denied(s, Role::Reader))
 }
 

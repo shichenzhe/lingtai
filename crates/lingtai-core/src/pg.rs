@@ -223,8 +223,12 @@ impl PgStore {
 
     /// 列表实现（trait 两入口共用）：可见性谓词（Some 时）拼进 WHERE——
     /// `$6` = username（ACL 子查询）、`$7` = `personal:<username>`（本人库
-    /// 判主）；`personal:%` 为固定字面量（无通配符注入面，preflight A1），
-    /// 全程参数化；分页窗口在过滤后的行集上取（分页精确，R-M10-1）。
+    /// 判主）；personal 前缀匹配用 `substr(scope, 1, 9) <> 'personal:'`
+    /// 等值比较（M10-B，与 SQLite 版同式）：PG 的 LIKE 虽大小写敏感，
+    /// 统一 substr 等值使两后端谓词文本逐字对齐（逐字节精确比较——与
+    /// 内存版 `strip_prefix` 同口径，双后端语料测试锁定）；全程参数化，
+    /// 无注入面（preflight A1）；分页窗口在过滤后的行集上取（分页精确，
+    /// R-M10-1）。
     async fn list_memories_inner(
         &self,
         type_: Option<&MemoryType>,
@@ -235,7 +239,7 @@ impl PgStore {
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
         let vis = view.is_some().then_some(
-            " AND (scope NOT LIKE 'personal:%' OR scope = $7::text \
+            " AND (substr(scope, 1, 9) <> 'personal:' OR scope = $7::text \
                OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = $6::text))",
         );
         let rows = match view {
@@ -3071,6 +3075,62 @@ mod dual_tests {
             msg.contains(&format!("{SCHEMA_VERSION}")),
             "应含程序支持版本 {SCHEMA_VERSION}：{msg}"
         );
+    }
+
+    /// 混合大小写 scope 两态（M10-B，A 递延必修）：模型门只放行小写
+    /// `personal:`/`team:` 前缀，库内混合大小写行只能来自门外直写（历史
+    /// 数据/旁路 SQL）——语料经直 UPDATE 种入。substr 等值谓词（PG 本就
+    /// 逐字节）下 `Personal:alice` ≠ personal 前缀 → 对无行用户可见
+    /// （非私有）；`personal:alice` 小写态照旧收口（本人/显式行外不可见）。
+    /// 与 sqlite.rs 白盒版 + 内存版 `ScopeView` 三面同判。
+    #[tokio::test]
+    async fn pg_list_memories_visible_mixed_case_scope_is_not_personal() {
+        let Some((s, _g)) = pg_only().await else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，混合大小写用例跳过");
+            return;
+        };
+        let mut lower = nm("大小写两态锚点：小写正门写入");
+        lower.scope = "personal:alice".into();
+        let lower = s.add_memory(&lower).await.unwrap();
+        let mut mixed = nm("大小写两态锚点：混合大小写门外直写");
+        mixed.scope = "team:x".into();
+        let mixed = s.add_memory(&mixed).await.unwrap();
+        sqlx::query("UPDATE memories SET scope = 'Personal:alice' WHERE id = $1")
+            .bind(&mixed.id)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+
+        let view = crate::backend::ScopeView::new("bob", Vec::new());
+        let vis = s
+            .list_memories_visible(None, None, None, &view, 10, 0)
+            .await
+            .unwrap();
+        let got: Vec<&str> = vis.iter().map(|m| m.scope.as_str()).collect();
+        assert!(
+            got.contains(&"Personal:alice"),
+            "混合大小写 scope 非 personal 前缀应可见（got {got:?}）"
+        );
+        assert!(
+            !got.contains(&"personal:alice"),
+            "小写 personal:alice 无行不可见"
+        );
+        // SQL 谓词 vs 内存版逐行一致
+        for m in &s.list_memories(None, None, None, 10, 0).await.unwrap() {
+            assert_eq!(
+                vis.iter().any(|v| v.id == m.id),
+                view.is_visible(&m.scope),
+                "SQL 谓词与内存版对 scope {} 应一致",
+                m.scope
+            );
+        }
+        // 对照：小写态本人可见（alice 视角，无 ACL 行）
+        let alice = crate::backend::ScopeView::new("alice", Vec::new());
+        let a_vis = s
+            .list_memories_visible(None, None, None, &alice, 10, 0)
+            .await
+            .unwrap();
+        assert!(a_vis.iter().any(|m| m.id == lower.id), "本人 personal 可见");
     }
 
     /// R-M3-6：dims 在 connect 固定——upsert 携不同维度 → 明确报错

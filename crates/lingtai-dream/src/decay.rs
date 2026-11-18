@@ -35,7 +35,9 @@
 //!
 //! 失败语义：底账读写失败 → 整轮 `Err`，**游标不动**（与 encode 水位同
 //! 口径，下轮重扫同批重试）；无 LLM 依赖，无"不可达"分类。事件
-//! `dream.decay`（payload = 报告三字段）仅在有过实际动作
+//! `dream.decay`（payload = 报告三计数；超截断上限的大批量轮次另附
+//! memory_id 明细可选键——各截断 100 条 + 溢出计数，M10-B；常规轮次
+//! 保持 M7 锁定的三键形状）仅在有过实际动作
 //! （soft_decayed/hard_proposed 非零）时落——地板短路纯计数的稳态轮不落
 //! 事件（M6 稳态安静教义：常驻窗口的地板条不得让每 tick 落事件）。
 
@@ -61,6 +63,11 @@ const DECAY_FACTOR: f64 = 0.9;
 const CONFIDENCE_FLOOR: f64 = 0.1;
 /// 硬提议的 confidence 阈值（< 0.2 且超硬窗口 → conflict 提议）。
 const HARD_CONFIDENCE_THRESHOLD: f64 = 0.2;
+/// dream.decay 事件 payload 的明细列表截断（M10-B，裁定 R-M10-4）：
+/// soft/hard 的 memory_id 明细为**可选键**——仅当该侧动作数超本上限
+/// （真发生截断）时附带（截断列表 + 溢出计数）；常规轮次保持三键
+/// 形状（M7 wire 口径，accept-m7 段 2 恰三键断言冻结锁定）。
+const DECAY_DETAIL_CAP: usize = 100;
 
 /// 衰减级一轮报告。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -85,6 +92,10 @@ pub async fn decay_pass(
     hard_days: u64,
 ) -> anyhow::Result<DecayReport> {
     let mut report = DecayReport::default();
+    // 审计明细（M10-B）：软降/硬提议的 memory_id 逐条收集，事件 payload
+    // 附明细列表（各截断 [`DECAY_DETAIL_CAP`]，见 [`decay_payload`]）。
+    let mut soft_ids: Vec<String> = Vec::new();
+    let mut hard_ids: Vec<String> = Vec::new();
     if soft_days == 0 && hard_days == 0 {
         return Ok(report); // 整级关闭
     }
@@ -145,6 +156,7 @@ pub async fn decay_pass(
                 tracing::debug!(memory_id = %m.id, from = m.confidence, to = v,
                     "dream decay: soft confidence decay");
                 report.soft_decayed += 1;
+                soft_ids.push(m.id.clone());
             }
             // 地板短路：已地板不再降，仅计数（稳态轮不因此落事件）
             None if soft_eligible => report.skipped_floor += 1,
@@ -163,6 +175,7 @@ pub async fn decay_pass(
             tracing::debug!(memory_id = %m.id, days = days.floor() as u64,
                 "dream decay: hard proposal flagged for review");
             report.hard_proposed += 1;
+            hard_ids.push(m.id.clone());
         }
     }
 
@@ -184,11 +197,7 @@ pub async fn decay_pass(
     // 事件仅在有实际动作时落（地板短路纯计数不构成动作——常驻窗口的
     // 地板条不得让每 tick 落事件，M6 稳态安静教义）
     if report.soft_decayed > 0 || report.hard_proposed > 0 {
-        let payload = serde_json::json!({
-            "soft_decayed": report.soft_decayed,
-            "hard_proposed": report.hard_proposed,
-            "skipped_floor": report.skipped_floor,
-        });
+        let payload = decay_payload(&report, &soft_ids, &hard_ids);
         lt.store
             .append_event(&NewEvent {
                 kind: "dream.decay".into(),
@@ -198,6 +207,49 @@ pub async fn decay_pass(
             .await?;
     }
     Ok(report)
+}
+
+/// dream.decay 事件 payload 组装（M10-B 审计明细）：报告三计数恒在
+/// （M7 wire 口径——accept-m7 段 2 锁定 `dream.decay` 恰三键，冻结件
+/// 不可动）。soft/hard 的 memory_id 明细为**可选键**：仅当该侧动作数超
+/// [`DECAY_DETAIL_CAP`]（真发生截断的大批量轮次）时附带——截断列表
+/// （保序前 100 条）+ `_omitted` 溢出计数（R-M10-4）。常规轮次保持
+/// 三键形状零漂移（旧消费方无感）；`/api/stats` dream 段对 payload
+/// 原样透传，新键随透传不破形状。
+fn decay_payload(
+    report: &DecayReport,
+    soft_ids: &[String],
+    hard_ids: &[String],
+) -> serde_json::Value {
+    /// 明细侧视图：前 [`DECAY_DETAIL_CAP`] 条 + 溢出计数。
+    fn detail_of(ids: &[String]) -> (Vec<&str>, usize) {
+        (
+            ids.iter()
+                .take(DECAY_DETAIL_CAP)
+                .map(String::as_str)
+                .collect(),
+            ids.len().saturating_sub(DECAY_DETAIL_CAP),
+        )
+    }
+    let mut payload = serde_json::json!({
+        "soft_decayed": report.soft_decayed,
+        "hard_proposed": report.hard_proposed,
+        "skipped_floor": report.skipped_floor,
+    });
+    let obj = payload.as_object_mut().expect("json! 恒产对象");
+    for (ids, list_key, omitted_key) in [
+        (soft_ids, "soft_decayed_ids", "soft_decayed_ids_omitted"),
+        (hard_ids, "hard_proposed_ids", "hard_proposed_ids_omitted"),
+    ] {
+        // 可选键：仅截断真发生时附带（常规轮次三键形状 = M7 验收锁定的
+        // wire 口径，不得漂移）
+        if ids.len() > DECAY_DETAIL_CAP {
+            let (listed, omitted) = detail_of(ids);
+            obj.insert(list_key.into(), serde_json::json!(listed));
+            obj.insert(omitted_key.into(), serde_json::json!(omitted));
+        }
+    }
+    payload
 }
 
 /// 距上次访问的天数（小数）：`last_accessed_at` 为 NULL 回落 `created_at`；
@@ -243,16 +295,18 @@ mod tests {
     #[test]
     fn unaccessed_days_prefers_last_accessed_and_falls_back_to_created() {
         let now = chrono::Utc::now();
+        // fixture 从 now 相对计算（now-7d）：硬编码日历日会让 <1.0 天容差
+        // 断言随时间腐烂（M10-B 必修教训）
+        let week_ago = {
+            let t = now - chrono::TimeDelta::days(7);
+            t.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+        };
         // last_accessed 优先：created 更老也不影响判龄
-        let m = mem(
-            "01a",
-            "2000-01-01T00:00:00.000000000Z",
-            Some("2026-11-10T00:00:00.000000000Z"),
-        );
+        let m = mem("01a", "2000-01-01T00:00:00.000000000Z", Some(&week_ago));
         let days = unaccessed_days(&m, now).unwrap();
         assert!((days - 7.0).abs() < 1.0, "判龄取 last_accessed：{days}");
         // NULL 回落 created_at
-        let m = mem("01b", "2026-11-10T00:00:00.000000000Z", None);
+        let m = mem("01b", &week_ago, None);
         let days = unaccessed_days(&m, now).unwrap();
         assert!((days - 7.0).abs() < 1.0, "NULL 回落 created_at：{days}");
         // 不可解析 → None（防御路径）
@@ -268,5 +322,45 @@ mod tests {
         assert!((DECAY_FACTOR - 0.9).abs() < f64::EPSILON);
         assert!((CONFIDENCE_FLOOR - 0.1).abs() < f64::EPSILON);
         assert!((HARD_CONFIDENCE_THRESHOLD - 0.2).abs() < f64::EPSILON);
+        assert_eq!(DECAY_DETAIL_CAP, 100, "R-M10-4：明细截断 100 条");
+    }
+
+    /// payload 组装（M10-B 审计明细）：常规轮次恰三键（M7 wire 口径）；
+    /// 超 [`DECAY_DETAIL_CAP`] 的大批量轮次另附截断列表 + 溢出计数
+    /// （两侧独立判定：可只附一侧）。
+    #[test]
+    fn decay_payload_detail_keys_optional_and_truncated_on_overflow() {
+        let report = DecayReport {
+            soft_decayed: 2,
+            hard_proposed: 1,
+            skipped_floor: 3,
+        };
+        // 常规轮次（两侧都未超上限）：恰三键，无明细——旧消费方零感
+        let p = decay_payload(
+            &report,
+            &["01a".to_string(), "01b".to_string()],
+            &["01c".to_string()],
+        );
+        assert_eq!(
+            p,
+            serde_json::json!({"soft_decayed": 2, "hard_proposed": 1, "skipped_floor": 3}),
+            "常规轮次 payload 恰三键（accept-m7 段 2 锁定的 M7 wire 口径）"
+        );
+
+        // 截断：soft 侧 120 条 → 附 soft 明细（恰 100 条保序 + 溢出 20）；
+        // hard 侧未超 → 不附（可选键两侧独立）
+        let many: Vec<String> = (0..120).map(|i| format!("id{i:03}")).collect();
+        let p = decay_payload(&DecayReport::default(), &many, &[]);
+        let listed = p["soft_decayed_ids"].as_array().unwrap();
+        assert_eq!(listed.len(), DECAY_DETAIL_CAP);
+        assert_eq!(listed[0], "id000");
+        assert_eq!(listed[99], "id099");
+        assert_eq!(p["soft_decayed_ids_omitted"], 20);
+        assert!(p.get("hard_proposed_ids").is_none(), "未超上限侧不附明细");
+        assert!(p.get("hard_proposed_ids_omitted").is_none());
+        // 恰好等于上限（100 条全录无溢出）也不附——仅真截断时携带
+        let exact: Vec<String> = (0..100).map(|i| format!("id{i:03}")).collect();
+        let p = decay_payload(&report, &exact, &[]);
+        assert!(p.get("soft_decayed_ids").is_none(), "恰等上限无截断不附");
     }
 }

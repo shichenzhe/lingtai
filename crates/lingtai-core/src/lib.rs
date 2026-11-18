@@ -45,7 +45,9 @@ const RERANK_TOP: usize = 20;
 /// 纯 BM25 加权路径的候选窗上限（M6-B1 钳制）：窗口取
 /// `min(max(limit, HYBRID_RECALL), 本上限)`——既拉足候选供加权可见
 /// limit 页之外的条目，又防超大 limit 触发全表扫描与全量元数据加载。
-/// 钳制独立于权重（门面缺省全 0 同样生效）。
+/// 钳制独立于权重（门面缺省全 0 同样生效）。M10-B 起融合路（embedder
+/// 在场）的两路 over-fetch recall 同以本上限钳——两路 recall 与纯 BM25
+/// 降级路候选窗同口径。
 const BM25_WEIGHT_WINDOW_CAP: usize = 200;
 
 /// backfill 报告（[`Lingtai::backfill_embeddings`] 的产物，
@@ -318,11 +320,14 @@ impl Lingtai {
     /// 行级可见混合检索（M10-TA2，R-M10-1）：跨库检索的行过滤面——语义同
     /// [`Self::hybrid_search`]，外加融合后的内存可见谓词（[`ScopeView`]
     /// ——与列表端点的 SQL 谓词同语义）。管线：两路 over-fetch
-    /// `max(HYBRID_RECALL, 3×limit)`（BM25 与 knn 同倍率）→ RRF 融合 →
-    /// M5-T1 加权 → **行过滤** → rerank → 截断 `limit`（过滤后不足即真
-    /// 不足——与 KNN 扩窗同教义）。候选元数据加载失败 → `Err`（fail-closed：
-    /// 无法判定可见性时不得放行未过滤结果）。超管/无鉴权调用方走
-    /// [`Self::hybrid_search`]（不构造视图，行为零漂移）。
+    /// `min(BM25_WEIGHT_WINDOW_CAP, max(HYBRID_RECALL, 3×limit))`（BM25 与
+    /// knn 同倍率，CAP 钳制沿 M6-B1 教义——M10-B 两路 recall 与纯 BM25
+    /// 降级路同口径）→ RRF 融合 → M5-T1 加权 → **行过滤** → rerank →
+    /// 截断 `limit`（过滤后不足即真不足——与 KNN 扩窗同教义；limit 超
+    /// CAP 时返回条数随窗，正常查询面 limit ≤ CAP 不受影响）。候选元数据
+    /// 加载失败 → `Err`（fail-closed：无法判定可见性时不得放行未过滤
+    /// 结果）。超管/无鉴权调用方走 [`Self::hybrid_search`]（不构造视图，
+    /// 行为零漂移）。
     pub async fn hybrid_search_visible(
         &self,
         q: &str,
@@ -341,11 +346,13 @@ impl Lingtai {
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
         let limit = limit.max(1);
-        // 两路召回条数（M10-TA2 over-fetch）：行过滤在场时取
-        // `max(HYBRID_RECALL, 3×limit)`——为融合后的过滤预留候选（倍率
-        // 与纯 BM25 降级路的候选窗对称）；无过滤维持 HYBRID_RECALL 原值。
+        // 两路召回条数（M10-TA2 over-fetch + M10-B CAP）：行过滤在场时取
+        // `min(BM25_WEIGHT_WINDOW_CAP, max(HYBRID_RECALL, 3×limit))`——为
+        // 融合后的过滤预留候选（倍率与纯 BM25 降级路的候选窗对称），CAP
+        // 钳制沿 M6-B1 教义（超大 limit 不触发无界召回/全量元数据加载，
+        // 两路 recall 与纯 BM25 路同口径）；无过滤维持 HYBRID_RECALL 原值。
         let recall = match view {
-            Some(_) => HYBRID_RECALL.max(limit.saturating_mul(3)),
+            Some(_) => BM25_WEIGHT_WINDOW_CAP.min(HYBRID_RECALL.max(limit.saturating_mul(3))),
             None => HYBRID_RECALL,
         };
         let reranker = self.reranker.read().unwrap().clone();
@@ -2387,6 +2394,39 @@ mod hybrid_tests {
         for id in &visible_ids {
             assert!(got.contains(&id.as_str()), "可见条目 {id} 不得被挤出窗口");
         }
+    }
+
+    /// 融合路 recall CAP（M10-B，沿 M6-B1 纯 BM25 路教义）：行过滤在场时
+    /// 两路 over-fetch 取 `min(CAP=200, max(30, 3×limit))`——超大 limit
+    /// 不触发无界召回。250 条全可见（bob 本人）命中同一锚：limit=1000 时
+    /// 候选窗钳 200、返回条数随窗；正常查询面 limit ≤ CAP 不受影响
+    /// （上一测试 limit=10 时窗 max(30, 3×10)=30 ≥ 30 条语料全承载）。
+    #[tokio::test]
+    async fn hybrid_visible_fused_recall_capped_at_window_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        for i in 0..250 {
+            lt.add(sem(
+                None,
+                &format!("连接经常耗尽的CAP钳制正文编号{i:03}，内容互异"),
+                "personal:bob",
+            ))
+            .await
+            .unwrap();
+        }
+        let server = query_embedding_server().await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        let view = ScopeView::new("bob", Vec::new());
+        let hits = lt
+            .hybrid_search_visible(QUERY, &MemFilter::default(), &view, 1000)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.len(),
+            crate::BM25_WEIGHT_WINDOW_CAP,
+            "超大 limit 的融合路召回窗须钳 CAP（得 {}）",
+            hits.len()
+        );
     }
 
     /// 融合路（embedder 在场）：行过滤在融合/加权之后、rerank 与截断之前

@@ -219,12 +219,53 @@ async fn soft_decay_multiplies_confidence_with_floor_short_circuit() {
         "衰减后 weighted_score 应变小：{after} vs {before}"
     );
 
-    // 事件落库（payload = 报告三字段）
+    // 事件落库（payload = 报告三计数，M10-B：常规轮次恰三键——明细为
+    // 可选键，仅超截断上限的大批量轮次附带，见
+    // decay_payload_detail_truncated_at_100_with_overflow_count）
     assert_eq!(dream_decay_count(dir.path()), 2);
     let payload = dream_decay_payload(dir.path()).unwrap();
-    assert_eq!(payload["soft_decayed"], 3);
-    assert_eq!(payload["hard_proposed"], 0);
-    assert_eq!(payload["skipped_floor"], 1);
+    assert_eq!(
+        payload,
+        serde_json::json!({"soft_decayed": 3, "hard_proposed": 0, "skipped_floor": 1}),
+        "常规轮次 payload 恰三键（accept-m7 段 2 锁定的 M7 wire 口径）"
+    );
+}
+
+/// 大批量轮次的明细截断（M10-B，R-M10-4）：120 条软降 → payload 明细
+/// 列表恰 100 条（保序）+ 溢出计数 20；计数键不受截断影响（120 全计）。
+#[tokio::test]
+async fn decay_payload_detail_truncated_at_100_with_overflow_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let mut ids = Vec::new();
+    for i in 0..120 {
+        let m = add_active(
+            &lt,
+            MemoryType::Episodic,
+            &format!("大批量截断正文{i:03}"),
+            0.5,
+        )
+        .await;
+        ids.push(m.id);
+    }
+    backdate_all(dir.path(), &ids, 100, None);
+
+    let rep = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    assert_eq!(rep.soft_decayed, 120, "计数不受明细截断影响");
+    let payload = dream_decay_payload(dir.path()).unwrap();
+    assert_eq!(payload["soft_decayed"], 120);
+    let listed = payload["soft_decayed_ids"].as_array().unwrap();
+    assert_eq!(listed.len(), 100, "明细列表截断 100（R-M10-4）");
+    assert_eq!(
+        payload["soft_decayed_ids_omitted"], 20,
+        "溢出计数 = 120-100"
+    );
+    // 保序：列出的 100 条 = 窗口扫描序（id 升序）的前 100 条
+    let mut sorted = ids.clone();
+    sorted.sort();
+    for (i, id) in sorted.iter().take(100).enumerate() {
+        assert_eq!(listed[i], serde_json::json!(id), "明细第 {i} 条应保序");
+    }
 }
 
 /// 铁则：user/feedback 型永不衰减（spec §12.3-1）——超龄 400 天也原样
@@ -300,6 +341,12 @@ async fn hard_proposal_conflict_reason_and_idempotency() {
     assert_eq!(
         versions[0].2, "decay candidate: 250d unaccessed, confidence <0.2",
         "reason = decay candidate: <n>d unaccessed, confidence <0.2"
+    );
+    // payload 常规轮次恰三键（M10-B：软硬同轮的小批量不附明细可选键）
+    let payload = dream_decay_payload(dir.path()).unwrap();
+    assert_eq!(
+        payload,
+        serde_json::json!({"soft_decayed": 1, "hard_proposed": 1, "skipped_floor": 0})
     );
 
     // 幂等其一：conflict 置位 → 非 active 退出窗口，重跑全零、不重复置位

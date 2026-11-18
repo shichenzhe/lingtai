@@ -18,10 +18,13 @@ bind = "0.0.0.0:8420"
 # 重启生效（R-M9-1）。
 # [auth]
 # admins = ["alice"]          # 超管用户名列表（旁路一切 scope ACL）
-# [auth.tokens]               # token → username（每用户一枚，
-# tok-alice = "change-me-1"   #   openssl rand -hex 32 生成，字符集同
-# tok-bob = "change-me-2"     #   auth_token 白名单）；非超管用户默认
-#                             #   personal:<user> 仅本人可写、team:* 只读
+# [auth.tokens]               # 键 = token、值 = username（token 每用户
+# change-me-alice = "alice"   #   一枚：openssl rand -hex 32 生成，字符集
+# change-me-bob = "bob"       #   同 auth_token 白名单 [A-Za-z0-9-]；username
+#                             #   走 ^[a-z0-9][a-z0-9_-]{0,31}$ 白名单）。
+#                             #   超管对应：admins 含 alice → 键 change-me-
+#                             #   alice 即超管凭据；bob 为普通用户（默认
+#                             #   personal:<user> 仅本人可写、team:* 只读）
 
 [storage]
 data_dir = "./data"

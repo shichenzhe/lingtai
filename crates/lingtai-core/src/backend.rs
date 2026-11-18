@@ -75,8 +75,11 @@ pub struct AclRow {
 /// （显式行覆盖 personal 默认私有——R-M9-6 行>默认；行角色必 ≥ reader，
 /// 故行存在即可见）。两个消费面同一语义：
 /// - **SQL 版**（[`StoreBackend::list_memories_visible`]，列表端点）：
-///   谓词下推进 WHERE（`scope NOT LIKE 'personal:%' OR scope = :me OR
-///   scope IN (SELECT scope FROM scope_acl WHERE "user" = :me)`），
+///   谓词下推进 WHERE（`substr(scope, 1, 9) <> 'personal:' OR
+///   scope = :me OR scope IN (SELECT scope FROM scope_acl WHERE
+///   "user" = :me)`——前缀匹配取 substr 等值而非 LIKE：SQLite LIKE 对
+///   ASCII 大小写不敏感会把 `Personal:alice` 误判私有，substr 等值两后端
+///   同为逐字节精确比较，与内存版 `strip_prefix` 同口径，M10-B），
 ///   分页窗口在过滤后的行集上取（分页精确）；ACL 判定走库内子查询。
 /// - **内存版**（检索融合后的行过滤，[`crate::Lingtai::hybrid_search_visible`]）：
 ///   以构造时携带的 ACL 快照逐条判定（与 SQL 子查询同语义——双后端
@@ -238,7 +241,7 @@ pub trait StoreBackend: Send + Sync {
     ) -> anyhow::Result<Vec<Memory>>;
 
     /// 行级可见列表（M10-TA1，R-M10-1）：语义同 [`Self::list_memories`]
-    /// 加可见性谓词（见 [`ScopeView`]——`(scope NOT LIKE 'personal:%')
+    /// 加可见性谓词（见 [`ScopeView`]——`(substr(scope, 1, 9) <> 'personal:')
     /// OR (scope = personal:<me>) OR (显式 ACL 行)`）下推进 SQL WHERE，
     /// **LIMIT/OFFSET 分页窗口在谓词过滤后的行集上取**（分页精确——
     /// R-M10-1 列表过滤在 SQL 谓词的裁定落点）。调用方对超管/无鉴权
