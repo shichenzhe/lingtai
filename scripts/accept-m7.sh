@@ -24,9 +24,11 @@
 #                    memories 恰三键、by_type/by_status 计数与 total 及彼此
 #                    一致、transcripts/vectors 计数、dream 恰五级——encode/
 #                    audit/upgrade/merge 恒 null（无 chat 未落）+ decay 非
-#                    null 且恰三键（段 1 动作落库）、events_tail 恰 20 条截
-#                    断、每项恰 {kind,actor,at} 三键、最新在前）→ UI /stats
-#                    200 含顶部导航链接与计数。
+#                    null 且至少含报告三键、明细键存在时形状正确（段 1
+#                    动作落库；R-M10-5 明细常态附带后断言透明修订——原
+#                    "恰三键"为 controller 门禁惯例冻结件）、events_tail 恰
+#                    20 条截断、每项恰 {kind,actor,at} 三键、最新在前）→
+#                    UI /stats 200 含顶部导航链接与计数。
 #   3) precompact    样例 stdin 喂 precompact.sh（R-M7-7 契约换轨后断言**纯
 #                    文本**：stdout 含索引条目与两句指令行、无
 #                    additionalContext 字样、不以 { 开头——JSON 形态即注入
@@ -288,7 +290,8 @@ done
 
 # 全形状断言：顶层恰五键；memories 恰三键且 total/by_type/by_status 计数
 # 一致；transcripts=1 / vectors=0（无 embedder）；dream 恰五级——四级 null
-# （无 chat 从未落事件）+ decay 非 null 恰三键（段 1 动作落库）；events_tail
+# （无 chat 从未落事件）+ decay 非 null 且至少含报告三键、可选明细键存在
+# 时形状正确（段 1 动作落库；R-M10-5 明细常态附带的透明修订）；events_tail
 # 恰 20（25+ 条事件截断）、每项恰 {kind,actor,at}、最新在前（首项 probe）。
 curl -sf "$URL/api/stats" -o "$WORK/stats.json" \
   || { echo "FAIL(2 stats): GET /api/stats 非 200"; exit 1; }
@@ -320,8 +323,16 @@ if set(dr) != {"encode", "audit", "upgrade", "merge", "decay"}:
 for lvl in ("encode", "audit", "upgrade", "merge"):
     if dr[lvl] is not None:
         die(f"dream.{lvl} 应 null——无 chat 从未落事件（得 {dr[lvl]}）")
-if not isinstance(dr["decay"], dict) or set(dr["decay"]) != {"soft_decayed", "hard_proposed", "skipped_floor"}:
-    die(f"dream.decay 应为段 1 落库报告且恰三键（得 {dr['decay']}）")
+if not isinstance(dr["decay"], dict) or not {"soft_decayed", "hard_proposed", "skipped_floor"} <= set(dr["decay"]):
+    die(f"dream.decay 应为段 1 落库报告且含报告三键（得 {dr['decay']}）")
+for k in ("soft_decayed_ids", "hard_proposed_ids"):
+    if k in dr["decay"]:
+        v = dr["decay"][k]
+        if not isinstance(v, list) or len(v) > 100 or not all(isinstance(x, str) for x in v):
+            die(f"dream.decay.{k} 形状不符（应截断 100 的 memory_id 列表；得 {v!r}）")
+    om = dr["decay"].get(f"{k}_omitted")
+    if om is not None and (not isinstance(om, int) or isinstance(om, bool) or om < 0):
+        die(f"dream.decay.{k}_omitted 形状不符（应非负溢出计数；得 {om!r}）")
 tail = d["events_tail"]
 if len(tail) != 20:
     die(f"events_tail 应恰 20（25+ 条事件截断；得 {len(tail)}）")

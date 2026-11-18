@@ -219,15 +219,23 @@ async fn soft_decay_multiplies_confidence_with_floor_short_circuit() {
         "衰减后 weighted_score 应变小：{after} vs {before}"
     );
 
-    // 事件落库（payload = 报告三计数，M10-B：常规轮次恰三键——明细为
-    // 可选键，仅超截断上限的大批量轮次附带，见
+    // 事件落库（payload = 报告三计数 + 两侧明细列表**常态附带**，R-M10-5
+    // ——列表恒在、保序 = 窗口扫描序 id 升序；无溢出不附 _omitted，见
     // decay_payload_detail_truncated_at_100_with_overflow_count）
     assert_eq!(dream_decay_count(dir.path()), 2);
     let payload = dream_decay_payload(dir.path()).unwrap();
+    let mut soft_expected = vec![m.id.clone(), sem.id.clone(), proc.id.clone()];
+    soft_expected.sort();
     assert_eq!(
         payload,
-        serde_json::json!({"soft_decayed": 3, "hard_proposed": 0, "skipped_floor": 1}),
-        "常规轮次 payload 恰三键（accept-m7 段 2 锁定的 M7 wire 口径）"
+        serde_json::json!({
+            "soft_decayed": 3,
+            "hard_proposed": 0,
+            "skipped_floor": 1,
+            "soft_decayed_ids": soft_expected,
+            "hard_proposed_ids": [],
+        }),
+        "常规轮次 payload = 三计数 + 两侧明细常态附带（R-M10-5）"
     );
 }
 
@@ -342,11 +350,18 @@ async fn hard_proposal_conflict_reason_and_idempotency() {
         versions[0].2, "decay candidate: 250d unaccessed, confidence <0.2",
         "reason = decay candidate: <n>d unaccessed, confidence <0.2"
     );
-    // payload 常规轮次恰三键（M10-B：软硬同轮的小批量不附明细可选键）
+    // payload 常规轮次三计数 + 两侧明细常态附带（R-M10-5：软硬同轮两侧
+    // 列表各一条、同一 id）
     let payload = dream_decay_payload(dir.path()).unwrap();
     assert_eq!(
         payload,
-        serde_json::json!({"soft_decayed": 1, "hard_proposed": 1, "skipped_floor": 0})
+        serde_json::json!({
+            "soft_decayed": 1,
+            "hard_proposed": 1,
+            "skipped_floor": 0,
+            "soft_decayed_ids": [m.id.clone()],
+            "hard_proposed_ids": [m.id.clone()],
+        })
     );
 
     // 幂等其一：conflict 置位 → 非 active 退出窗口，重跑全零、不重复置位

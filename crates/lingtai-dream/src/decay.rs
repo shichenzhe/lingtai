@@ -35,9 +35,9 @@
 //!
 //! 失败语义：底账读写失败 → 整轮 `Err`，**游标不动**（与 encode 水位同
 //! 口径，下轮重扫同批重试）；无 LLM 依赖，无"不可达"分类。事件
-//! `dream.decay`（payload = 报告三计数；超截断上限的大批量轮次另附
-//! memory_id 明细可选键——各截断 100 条 + 溢出计数，M10-B；常规轮次
-//! 保持 M7 锁定的三键形状）仅在有过实际动作
+//! `dream.decay`（payload = 报告三计数 + memory_id 明细列表**常态附带**
+//! ——各截断 100 条 + 溢出计数，M10-B；"仅溢出时附"的门已按 R-M10-5
+//! 撤除，常规轮次同样可审计到条）仅在有过实际动作
 //! （soft_decayed/hard_proposed 非零）时落——地板短路纯计数的稳态轮不落
 //! 事件（M6 稳态安静教义：常驻窗口的地板条不得让每 tick 落事件）。
 
@@ -64,9 +64,9 @@ const CONFIDENCE_FLOOR: f64 = 0.1;
 /// 硬提议的 confidence 阈值（< 0.2 且超硬窗口 → conflict 提议）。
 const HARD_CONFIDENCE_THRESHOLD: f64 = 0.2;
 /// dream.decay 事件 payload 的明细列表截断（M10-B，裁定 R-M10-4）：
-/// soft/hard 的 memory_id 明细为**可选键**——仅当该侧动作数超本上限
-/// （真发生截断）时附带（截断列表 + 溢出计数）；常规轮次保持三键
-/// 形状（M7 wire 口径，accept-m7 段 2 恰三键断言冻结锁定）。
+/// soft/hard 的 memory_id 明细列表**常态附带**（R-M10-5——不再仅在
+/// 溢出时附，常规轮次同样可审计到条）：各截断保序前 100 条，真溢出时
+/// 另附 `_omitted` 溢出计数键（无溢出不附）。
 const DECAY_DETAIL_CAP: usize = 100;
 
 /// 衰减级一轮报告。
@@ -210,12 +210,11 @@ pub async fn decay_pass(
 }
 
 /// dream.decay 事件 payload 组装（M10-B 审计明细）：报告三计数恒在
-/// （M7 wire 口径——accept-m7 段 2 锁定 `dream.decay` 恰三键，冻结件
-/// 不可动）。soft/hard 的 memory_id 明细为**可选键**：仅当该侧动作数超
-/// [`DECAY_DETAIL_CAP`]（真发生截断的大批量轮次）时附带——截断列表
-/// （保序前 100 条）+ `_omitted` 溢出计数（R-M10-4）。常规轮次保持
-/// 三键形状零漂移（旧消费方无感）；`/api/stats` dream 段对 payload
-/// 原样透传，新键随透传不破形状。
+/// （M7 wire 口径的计数键不动）；soft/hard 的 memory_id 明细列表**常态
+/// 附带**（R-M10-5 撤除"仅溢出时附"门——accept-m7 段 2 原"恰三键"
+/// 断言属验收惯例冻结件，已授权透明修订）：各截断保序前
+/// [`DECAY_DETAIL_CAP`] 条，真溢出时另附 `_omitted` 溢出计数键
+/// （R-M10-4，无溢出不附）。`/api/stats` dream 段对 payload 原样透传。
 fn decay_payload(
     report: &DecayReport,
     soft_ids: &[String],
@@ -241,11 +240,11 @@ fn decay_payload(
         (soft_ids, "soft_decayed_ids", "soft_decayed_ids_omitted"),
         (hard_ids, "hard_proposed_ids", "hard_proposed_ids_omitted"),
     ] {
-        // 可选键：仅截断真发生时附带（常规轮次三键形状 = M7 验收锁定的
-        // wire 口径，不得漂移）
-        if ids.len() > DECAY_DETAIL_CAP {
-            let (listed, omitted) = detail_of(ids);
-            obj.insert(list_key.into(), serde_json::json!(listed));
+        // 常态附带（R-M10-5）：列表键恒在（空侧为 []，形状对消费方稳定）；
+        // `_omitted` 溢出计数仅真溢出时标注
+        let (listed, omitted) = detail_of(ids);
+        obj.insert(list_key.into(), serde_json::json!(listed));
+        if omitted > 0 {
             obj.insert(omitted_key.into(), serde_json::json!(omitted));
         }
     }
@@ -325,17 +324,18 @@ mod tests {
         assert_eq!(DECAY_DETAIL_CAP, 100, "R-M10-4：明细截断 100 条");
     }
 
-    /// payload 组装（M10-B 审计明细）：常规轮次恰三键（M7 wire 口径）；
-    /// 超 [`DECAY_DETAIL_CAP`] 的大批量轮次另附截断列表 + 溢出计数
-    /// （两侧独立判定：可只附一侧）。
+    /// payload 组装（M10-B 审计明细，R-M10-5 常态附带）：常规轮次即五键
+    /// ——三计数 + 两侧明细列表（保序全录，空侧为 []）；仅真溢出时另附
+    /// [`DECAY_DETAIL_CAP`] 截断 + `_omitted` 溢出计数（两侧独立）。
     #[test]
-    fn decay_payload_detail_keys_optional_and_truncated_on_overflow() {
+    fn decay_payload_detail_keys_always_attached_and_truncated_on_overflow() {
         let report = DecayReport {
             soft_decayed: 2,
             hard_proposed: 1,
             skipped_floor: 3,
         };
-        // 常规轮次（两侧都未超上限）：恰三键，无明细——旧消费方零感
+        // 常规轮次（两侧均未超上限）：明细列表常态附带（R-M10-5——不再
+        // 仅溢出时附），无溢出不附 _omitted
         let p = decay_payload(
             &report,
             &["01a".to_string(), "01b".to_string()],
@@ -343,12 +343,18 @@ mod tests {
         );
         assert_eq!(
             p,
-            serde_json::json!({"soft_decayed": 2, "hard_proposed": 1, "skipped_floor": 3}),
-            "常规轮次 payload 恰三键（accept-m7 段 2 锁定的 M7 wire 口径）"
+            serde_json::json!({
+                "soft_decayed": 2,
+                "hard_proposed": 1,
+                "skipped_floor": 3,
+                "soft_decayed_ids": ["01a", "01b"],
+                "hard_proposed_ids": ["01c"],
+            }),
+            "常规轮次 payload = 三计数 + 两侧明细常态附带（R-M10-5）"
         );
 
-        // 截断：soft 侧 120 条 → 附 soft 明细（恰 100 条保序 + 溢出 20）；
-        // hard 侧未超 → 不附（可选键两侧独立）
+        // 截断：soft 侧 120 条 → 列表恰 100 条（保序）+ 溢出 20；
+        // hard 侧空 → 空列表照附（形状稳定），无溢出不标注（两侧独立）
         let many: Vec<String> = (0..120).map(|i| format!("id{i:03}")).collect();
         let p = decay_payload(&DecayReport::default(), &many, &[]);
         let listed = p["soft_decayed_ids"].as_array().unwrap();
@@ -356,11 +362,23 @@ mod tests {
         assert_eq!(listed[0], "id000");
         assert_eq!(listed[99], "id099");
         assert_eq!(p["soft_decayed_ids_omitted"], 20);
-        assert!(p.get("hard_proposed_ids").is_none(), "未超上限侧不附明细");
-        assert!(p.get("hard_proposed_ids_omitted").is_none());
-        // 恰好等于上限（100 条全录无溢出）也不附——仅真截断时携带
+        assert_eq!(
+            p["hard_proposed_ids"],
+            serde_json::json!([]),
+            "空侧列表常态附带（[]）"
+        );
+        assert!(p.get("hard_proposed_ids_omitted").is_none(), "无溢出不标注");
+        // 恰好等于上限（100 条全录无溢出）也不附 _omitted——仅真溢出时携带
         let exact: Vec<String> = (0..100).map(|i| format!("id{i:03}")).collect();
         let p = decay_payload(&report, &exact, &[]);
-        assert!(p.get("soft_decayed_ids").is_none(), "恰等上限无截断不附");
+        assert_eq!(
+            p["soft_decayed_ids"].as_array().unwrap().len(),
+            DECAY_DETAIL_CAP,
+            "恰等上限全录"
+        );
+        assert!(
+            p.get("soft_decayed_ids_omitted").is_none(),
+            "恰等上限无溢出不标注"
+        );
     }
 }
