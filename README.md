@@ -291,6 +291,8 @@ lingtai embed --batch 8
 
 **检索可解释（M11，R-M11-3）**：`GET /api/search?explain=1`（或 `true`）时每条命中附 `explain` 对象——分路贡献分解 `{bm25_rank, vec_rank, rrf, recency_boost, confidence_w, final}`（恒等式 `final = rrf × (1 + recency_boost? + confidence_w)` 与 M5-T1 加权公式一致，测试锁定）。降级路字段缺失形态如实呈现：无 embedder（纯 BM25 路降级）→ `vec_rank` 缺失；从未访问 / recency 因子关 → `recency_boost` 缺失；被 over-fetch/行级过滤滤掉的条目不出现。**REST-only 可选参数**：MCP wire 零变化；无参数时响应形状零变化（不带 explain 键）。
 
+**时间区间过滤（M13，spec §12.9-1）**：`GET /api/memories` 与 `GET /api/search` 增可选查询参数 `since` / `until`——RFC3339 **必须带时区**（`2026-11-18T00:00:00Z` 或 `2026-11-18T08:00:00+08:00` 均可，同一时刻等价），**闭区间**（两端取等恰好命中），作用 `created_at`（记忆形成时间；不取受审核/touch 干扰的 modified_at）。非法格式 / 无时区 / 空串 → 400。与既有过滤栈（scope 前缀 / status / 行级 ACL）AND 组合；列表侧时间谓词下推 SQL（分页窗口在全部谓词过滤后的行集上取，分页精确），检索侧两路候选**融合前**过滤——pgvector 侧 SQL 下推 `created_at BETWEEN`，sqlite-vec 与 tantivy 侧按 M10 over-fetch 形状（窗口 3×、CAP 200）后过滤。**REST-only 可选参数**（沿 explain 先例）：MCP `mem_search` 不加时间参数；无参数行为零漂移。双后端语义等价的根基：SQLite 侧 created_at 为定宽 UTC 纳秒串（字典序 = 时间序），入参先归一成同形态再比；PG 侧 TIMESTAMPTZ 原生时刻比较——`+08:00` 与 `Z` 表达的同一时刻命中同一行（双后端参数化测试锁定）。
+
 **存储后端上报（M4-B3 / R-M4-2）**：serve 给所有 `/api/*` 响应统一注入只读头 `x-lingtai-storage: sqlite|postgres`（中间件一层，只增不改、向后兼容——既有客户端与验收脚本 grep 断言不受影响；UI 页与 `/mcp` 不带）；`lingtai doctor` 探测该头并在表格后输出一行后端显示，头缺失（M4 前旧版服务端）显示"未知"、不构成 FAIL。
 
 ## 检索质量评测：`lingtai eval`（M11）

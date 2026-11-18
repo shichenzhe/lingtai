@@ -1429,3 +1429,132 @@ async fn m11_prefix_search_gate_personal_star_403_without_base_row() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
 }
+
+// ---- M13（spec §12.9-1）：since/until 时间区间——行级 ACL 正交组合 ----
+
+/// 跨库列表（无 scope）+ since：时间谓词与行级可见谓词 AND——按插入序
+/// 播 personal:alice → team:x → personal:bob 三行（created_at 严格递增），
+/// since 取全行最早值（区间=全集）后各身份命中集纯由行级谓词决定：
+/// bob 见 {team:x, personal:bob}（alice 私库不可见）；alice 见
+/// {personal:alice, team:x}（bob 私库不可见）；eve（无行）只见非
+/// personal；root 超管旁路全见。
+#[tokio::test]
+async fn m13_time_filter_ands_with_row_level_acl() {
+    let dir = DataDir::new();
+    let state = seeded_state(dir.path()).await;
+    let mut ids: Vec<(&str, String)> = Vec::new();
+    for (tag, scope) in [
+        ("a", "personal:alice"),
+        ("b", "team:x"),
+        ("c", "personal:bob"),
+    ] {
+        let m = state
+            .lt
+            .add(NewMemory {
+                type_: MemoryType::Semantic,
+                scope: scope.into(),
+                title: Some("丙锚时间条目".into()),
+                body: format!("丙锚时间正文{tag}，内容互异以稳定词法"),
+                confidence: 0.8,
+                status: MemoryStatus::Active,
+                tags: vec![],
+                sources: vec![],
+            })
+            .await
+            .unwrap();
+        ids.push((tag, m.id));
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    // since 取 a 的 created_at（闭下界 = 全集）——URL 编码（: 与 + 需转义）
+    let all = state
+        .lt
+        .store
+        .list_memories(None, None, None, 10, 0)
+        .await
+        .unwrap();
+    let since = urlencode_rfc3339(&all.iter().find(|m| m.id == ids[0].1).unwrap().created_at);
+    let app = build_router_with_identities(state, Some(multi_ids()));
+
+    let tag_of = |id: &str| ids.iter().find(|(_, i)| i == id).unwrap().0;
+
+    // 时间全集（since = a 的 created_at，闭下界恰好含 a）∩ 各身份行级可见
+    for (tok, expect, why) in [
+        (TOK_BOB, vec!["b", "c"], "bob：时间 ∩ 行级 ACL"),
+        (TOK_ALICE, vec!["a", "b"], "alice：时间 ∩ 行级 ACL"),
+        (TOK_EVE, vec!["b"], "eve：默认策略下只见非 personal"),
+    ] {
+        let resp = req(
+            &app,
+            "GET",
+            &format!("/api/memories?since={since}"),
+            &auth(tok),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        let mut tags: Vec<&str> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| tag_of(m["id"].as_str().unwrap()))
+            .collect();
+        tags.sort_unstable();
+        assert_eq!(tags, expect, "{why}（{tok}）");
+    }
+
+    // root 超管旁路：全见
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/api/memories?since={since}"),
+        &auth(TOK_ROOT),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 3, "root 超管全见");
+
+    // since 收口到 b（team:x 的 created_at）：a 界外剔除（三身份同）；
+    // c 晚于 b 在界内，但对 alice/eve 不可见——bob 剩 {b,c}、alice/eve 剩 {b}
+    let since_b = urlencode_rfc3339(&all.iter().find(|m| m.id == ids[1].1).unwrap().created_at);
+    for (tok, expect) in [
+        (TOK_BOB, vec!["b", "c"]),
+        (TOK_ALICE, vec!["b"]),
+        (TOK_EVE, vec!["b"]),
+    ] {
+        let resp = req(
+            &app,
+            "GET",
+            &format!("/api/memories?since={since_b}"),
+            &auth(tok),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        let mut tags: Vec<&str> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| tag_of(m["id"].as_str().unwrap()))
+            .collect();
+        tags.sort_unstable();
+        assert_eq!(tags, expect, "{tok}：since 收口后只剩界内可见行");
+    }
+}
+
+/// RFC3339 串的查询串百分号编码（`:`/`+`/`Z` 等保留字转义）。
+fn urlencode_rfc3339(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}

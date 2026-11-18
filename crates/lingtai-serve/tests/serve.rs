@@ -3136,3 +3136,253 @@ async fn api_search_explain_param_shape_and_identity() {
             .all(|h| h.get("explain").is_some())
     );
 }
+
+// ---- M13 Task A：since/until 时间区间过滤（REST 面） ----
+
+/// 时间语料播种：按插入序 5 行（行间 5ms 确定性分隔）——a(team:eng/active)、
+/// b(team:eng:be/active)、c(team:ops/active)、d(personal:hjx/active)、
+/// e(team:eng:fe/pending)，正文全带锚点「时间REST锚」；返回 tag→(id)。
+async fn seed_time_rows(lt: &Arc<Lingtai>) -> Vec<(char, String)> {
+    let plan = [
+        ('a', "team:eng", MemoryStatus::Active),
+        ('b', "team:eng:be", MemoryStatus::Active),
+        ('c', "team:ops", MemoryStatus::Active),
+        ('d', "personal:hjx", MemoryStatus::Active),
+        ('e', "team:eng:fe", MemoryStatus::Pending),
+    ];
+    let mut out = Vec::new();
+    for (tag, sc, st) in plan {
+        let m = lt
+            .add(NewMemory {
+                type_: MemoryType::Semantic,
+                scope: sc.to_string(),
+                title: Some(format!("时间标题{tag}")),
+                body: format!("时间REST锚 正文{tag}，内容互异以稳定词法得分"),
+                confidence: 0.9,
+                status: st,
+                tags: vec![],
+                sources: vec![],
+            })
+            .await
+            .unwrap();
+        out.push((tag, m.id));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    out
+}
+
+/// GET /api/memories 的 since/until：闭区间两端恰好命中、+08:00 与 Z 同
+/// 时刻同结果集、非法/无时区/空串 400、与 scope 前缀 + status 组合 AND、
+/// 分页在时间过滤下精确、无参数零漂移。
+#[tokio::test]
+async fn api_memories_since_until_time_filter() {
+    let dir = DataDir::new();
+    let st = test_state(dir.path());
+    let seed = seed_time_rows(&st.lt).await;
+    let lt = st.lt.clone();
+    let app = build_router(st);
+
+    // 无参数零漂移：全量 5 行（wire 不带 created_at——Dto 只有 modified_at，
+    // 时间界从 store 侧取）
+    let resp = get(&app, "/api/memories?limit=100").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    let arr = body.as_array().unwrap();
+    assert_eq!(arr.len(), 5, "无参数零漂移：全量 5 行");
+    let all = lt
+        .store
+        .list_memories(None, None, None, 100, 0)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 5);
+    let created_of = |tag: char| -> String {
+        let id = &seed.iter().find(|(t, _)| *t == tag).unwrap().1;
+        all.iter().find(|m| m.id == *id).unwrap().created_at.clone()
+    };
+    let ids_of = |body: serde_json::Value| -> Vec<char> {
+        let mut v: Vec<char> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                let id = m["id"].as_str().unwrap();
+                seed.iter().find(|(_, i)| i == id).unwrap().0
+            })
+            .collect();
+        v.sort_unstable();
+        v
+    };
+
+    // since = b 的 created_at（URL 编码后的 RFC3339 串）：闭下界恰好命中 b
+    let since_b = urlencode(&created_of('b'));
+    let resp = get(&app, &format!("/api/memories?since={since_b}")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(ids_of(json_body(resp).await), vec!['b', 'c', 'd', 'e']);
+
+    // until = b 的 created_at：闭上界恰好命中 b
+    let until_b = urlencode(&created_of('b'));
+    let resp = get(&app, &format!("/api/memories?until={until_b}")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(ids_of(json_body(resp).await), vec!['a', 'b']);
+
+    // 跨时区等价：b 时刻改写 +08:00 表达 → 同结果集
+    let cst = chrono::DateTime::parse_from_rfc3339(&created_of('b'))
+        .unwrap()
+        .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    assert!(cst.ends_with("+08:00"), "前置：+08:00 形态");
+    let resp = get(&app, &format!("/api/memories?since={}", urlencode(&cst))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(ids_of(json_body(resp).await), vec!['b', 'c', 'd', 'e']);
+
+    // 组合：scope 前缀 + since（team:eng* 子树 ≥b：b + e；e 是 pending）
+    let resp = get(
+        &app,
+        &format!("/api/memories?scope=team%3Aeng%2A&since={since_b}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(ids_of(json_body(resp).await), vec!['b', 'e']);
+    // 再叠 status=active → 只 b
+    let resp = get(
+        &app,
+        &format!("/api/memories?scope=team%3Aeng%2A&status=active&since={since_b}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(ids_of(json_body(resp).await), vec!['b']);
+
+    // 分页精确：since=a 全集按 modified_at DESC = [e,d,c,b,a]，
+    // limit=2 offset=1 → {c,d}
+    let since_a = urlencode(&created_of('a'));
+    let resp = get(
+        &app,
+        &format!("/api/memories?since={since_a}&limit=2&offset=1"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(ids_of(json_body(resp).await), vec!['c', 'd']);
+
+    // 400：无时区 / 垃圾串 / 空串（since 与 until 同口径）
+    for bad in ["2026-11-18T00%3A00%3A00", "garbage", "2026-11-18", ""] {
+        let resp = get(&app, &format!("/api/memories?since={bad}")).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "since={bad:?}");
+        let resp = get(&app, &format!("/api/memories?until={bad}")).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "until={bad:?}");
+    }
+    // 空串（出现但空白）按 R-FU-2 严格式 400
+    let resp = get(&app, "/api/memories?since=%20%20").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+/// GET /api/search 的 since/until：命中集按时间收口（无 embedder 纯 BM25
+/// 降级路同语义）、与 scope 前缀组合 AND、explain=1 形状不受影响、
+/// 非法值 400。
+#[tokio::test]
+async fn api_search_since_until_time_filter() {
+    let dir = DataDir::new();
+    let st = test_state(dir.path());
+    let seed = seed_time_rows(&st.lt).await;
+    let lt = st.lt.clone();
+    let app = build_router(st);
+
+    let resp = get(
+        &app,
+        "/api/search?q=%E6%97%B6%E9%97%B4REST%E9%94%9A&limit=100",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    let arr = body["hits"].as_array().unwrap();
+    assert_eq!(arr.len(), 5, "无参数零漂移：全量 5 命中");
+    let all = lt
+        .store
+        .list_memories(None, None, None, 100, 0)
+        .await
+        .unwrap();
+    let created_of = |tag: char| -> String {
+        let id = &seed.iter().find(|(t, _)| *t == tag).unwrap().1;
+        all.iter().find(|m| m.id == *id).unwrap().created_at.clone()
+    };
+    let tags_of = |body: serde_json::Value| -> Vec<char> {
+        let mut v: Vec<char> = body["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                let id = m["id"].as_str().unwrap();
+                seed.iter().find(|(_, i)| i == id).unwrap().0
+            })
+            .collect();
+        v.sort_unstable();
+        v
+    };
+
+    // since = b：界外 a 不命中
+    let since_b = urlencode(&created_of('b'));
+    let resp = get(
+        &app,
+        &format!("/api/search?q=%E6%97%B6%E9%97%B4REST%E9%94%9A&since={since_b}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(tags_of(json_body(resp).await), vec!['b', 'c', 'd', 'e']);
+
+    // until = b：闭上界恰好命中
+    let resp = get(
+        &app,
+        &format!("/api/search?q=%E6%97%B6%E9%97%B4REST%E9%94%9A&until={since_b}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(tags_of(json_body(resp).await), vec!['a', 'b']);
+
+    // 组合：scope 前缀 + since
+    let resp = get(
+        &app,
+        &format!(
+            "/api/search?q=%E6%97%B6%E9%97%B4REST%E9%94%9A&scope=team%3Aeng%2A&since={since_b}"
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(tags_of(json_body(resp).await), vec!['b', 'e']);
+
+    // explain=1 与 since 组合：explain 形状不受影响（过滤发生在融合前，
+    // 恒等式照常成立）
+    let resp = get(
+        &app,
+        &format!("/api/search?q=%E6%97%B6%E9%97%B4REST%E9%94%9A&since={since_b}&explain=1"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    for h in body["hits"].as_array().unwrap() {
+        let e = h["explain"].as_object().expect("explain=1 每条附分解");
+        assert!(e["bm25_rank"].as_u64().is_some());
+        assert!(e.get("vec_rank").is_none(), "无 embedder → 缺失");
+        let rrf = e["rrf"].as_f64().unwrap();
+        let final_v = e["final"].as_f64().unwrap();
+        assert!((final_v - rrf).abs() < 1e-5);
+    }
+
+    // 400：无时区 / 垃圾（search 端点同口径）
+    let resp = get(&app, "/api/search?q=x&since=2026-11-18T00%3A00%3A00").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let resp = get(&app, "/api/search?q=x&until=garbage").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+/// 百分号编码（RFC3339 里的 : + 字符进查询串）。
+fn urlencode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}

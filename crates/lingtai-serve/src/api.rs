@@ -44,7 +44,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use lingtai_core::Lingtai;
-use lingtai_core::backend::{Role, ScopeSel};
+use lingtai_core::backend::{Role, ScopeSel, TimeRange};
 use lingtai_core::index::MemFilter;
 use lingtai_core::model::{CoreError, Memory, MemoryStatus, MemoryType, NewMemory};
 use lingtai_mcp::{AddMemoryRequest, CaptureEvent, MemoryDto, capture_event};
@@ -188,6 +188,11 @@ struct SearchQuery {
     /// M11（R-M11-3）：`?explain=1`（或 `true`）附每条命中的分路贡献分解
     /// （REST-only 可选参——MCP wire 零变化；无参数响应形状零变化）。
     explain: Option<String>,
+    /// M13（spec §12.9-1，R-M13-1）：`since`/`until` 可选时间区间
+    /// （RFC3339 **带时区**，闭区间，作用 created_at）——REST-only（MCP
+    /// wire 冻结，沿 explain 先例）；非法/无时区 → 400（[`TimeRange`]）。
+    since: Option<String>,
+    until: Option<String>,
 }
 
 /// `?explain=` 取值归一：缺省 = false；`1`/`true`（大小写不敏感）= true；
@@ -248,11 +253,30 @@ async fn search(
         Ok(t) => t,
         Err(e) => return error_response(anyhow::Error::new(e)),
     };
+    // M13：since/until 时间区间解析（REST-only）——非法/无时区/空串 →
+    // CoreError::Invalid → 400（空串守卫与 type/status/scope 同口径）
+    for (name, v) in [("since", &p.since), ("until", &p.until)] {
+        if v.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "parameter `{name}` must not be empty; omit it to disable the filter"
+                    )
+                })),
+            )
+                .into_response();
+        }
+    }
+    let time = match TimeRange::parse_opt(p.since.as_deref(), p.until.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return error_response(anyhow::Error::new(e)),
+    };
     let filter = MemFilter {
         type_,
         status: None,
         scope: p.scope.clone(),
-        time: None, // M13 接线在即（本占位随 REST 面任务步替换）
+        time,
     };
     let limit = p.limit.unwrap_or(20).max(1); // 缺省 20，钳 ≥1
     let lt = Arc::clone(&st.lt);
@@ -608,14 +632,17 @@ async fn rollback(
     }
 }
 
-/// GET /api/memories?type=&status=&scope=&limit=&offset=：审核列表
-/// （Ruling R-M2-1，T8 gen 消费；不按检索可见性过滤——archived/conflict
-/// 也要能列出），按 modified_at DESC, id ASC（确定性）；limit 默认 100、
-/// 钳制 ≥1；offset 可选（缺省 0，T-B1 分页窗口——与 limit 组合翻页）。
+/// GET /api/memories?type=&status=&scope=&since=&until=&limit=&offset=：
+/// 审核列表（Ruling R-M2-1，T8 gen 消费；不按检索可见性过滤——archived/
+/// conflict 也要能列出），按 modified_at DESC, id ASC（确定性）；limit
+/// 默认 100、钳制 ≥1；offset 可选（缺省 0，T-B1 分页窗口——与 limit 组合
+/// 翻页）。M13（spec §12.9-1，R-M13-1）：可选 `since`/`until`
+/// （RFC3339 **带时区**、闭区间、作用 created_at）与既有过滤栈 AND——
+/// SQL 下推、分页窗口在全部谓词过滤后的行集上取。
 ///
-/// 空串参数语义统一（R-FU-2 严格式，T-B1）：`type`/`status`/`scope`
-/// 出现但为空串（或纯空白）一律 400——过滤参数只有"省略 = 不过滤"一种
-/// 免过滤形态，与未知枚举值同列调用方输入错误。
+/// 空串参数语义统一（R-FU-2 严格式，T-B1）：`type`/`status`/`scope`/
+/// `since`/`until` 出现但为空串（或纯空白）一律 400——过滤参数只有
+/// "省略 = 不过滤"一种免过滤形态，与未知枚举值同列调用方输入错误。
 #[derive(Deserialize)]
 struct ListQuery {
     r#type: Option<String>,
@@ -623,6 +650,8 @@ struct ListQuery {
     scope: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
+    since: Option<String>,
+    until: Option<String>,
 }
 
 async fn list_memories(
@@ -635,11 +664,13 @@ async fn list_memories(
         Err(resp) => return resp,
     };
     // 空串守卫先于枚举解析（type/status 空串本就会被 from_str 拒绝，
-    // 此处显式统一三参口径，错误消息直指空参数本身）
+    // 此处显式统一五参口径，错误消息直指空参数本身）
     for (name, v) in [
         ("type", &p.r#type),
         ("status", &p.status),
         ("scope", &p.scope),
+        ("since", &p.since),
+        ("until", &p.until),
     ] {
         if v.as_deref().is_some_and(|s| s.trim().is_empty()) {
             return (
@@ -677,40 +708,35 @@ async fn list_memories(
         Ok(s) => s,
         Err(e) => return error_response(anyhow::Error::new(e)),
     };
+    // M13：since/until 时间区间（闭区间、created_at）——非法/无时区 →
+    // Invalid → 400；None/None 折叠为 None（无谓词零漂移）
+    let range = match TimeRange::parse_opt(p.since.as_deref(), p.until.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return error_response(anyhow::Error::new(e)),
+    };
     let limit = u32::try_from(p.limit.unwrap_or(100).max(1)).unwrap_or(u32::MAX);
     let offset = u32::try_from(p.offset.unwrap_or(0)).unwrap_or(u32::MAX);
     let lt = Arc::clone(&st.lt);
-    // M10-TA1（R-M10-1）：跨库列表的行级可见谓词——普通用户下推 SQL
-    // （LIMIT/OFFSET 分页窗口在过滤后的行集上取，分页精确）；超管/无鉴权
-    // `scope_view()` → None 走原路径（谓词=全可见，行为零漂移）。显式 ACL
-    // 行覆盖 personal 默认私有（R-M9-6 行>默认——谓词 IN 子句即覆盖路径）。
+    // M10-TA1（R-M10-1）+ M13（spec §12.9-1）：跨库列表的行级可见谓词与
+    // created_at 时间区间同走 [`StoreBackend::list_memories_ranged`]（全部
+    // 谓词 AND 下推进 SQL——LIMIT/OFFSET 分页窗口在过滤后的行集上取，
+    // 分页精确）；超管/无鉴权 `scope_view()` → None 走全可见（谓词=全可见，
+    // 行为零漂移）。显式 ACL 行覆盖 personal 默认私有（R-M9-6 行>默认
+    // ——谓词 IN 子句即覆盖路径）。
     let view = guard.scope_view();
     let res: anyhow::Result<Vec<MemoryDto>> = async {
-        let mems = match &view {
-            Some(v) => {
-                lt.store
-                    .list_memories_visible(
-                        type_.as_ref(),
-                        status.as_ref(),
-                        p.scope.as_deref(),
-                        v,
-                        limit,
-                        offset,
-                    )
-                    .await?
-            }
-            None => {
-                lt.store
-                    .list_memories(
-                        type_.as_ref(),
-                        status.as_ref(),
-                        p.scope.as_deref(),
-                        limit,
-                        offset,
-                    )
-                    .await?
-            }
-        };
+        let mems = lt
+            .store
+            .list_memories_ranged(
+                type_.as_ref(),
+                status.as_ref(),
+                p.scope.as_deref(),
+                view.as_ref(),
+                range.as_ref(),
+                limit,
+                offset,
+            )
+            .await?;
         Ok(mems.iter().map(to_dto).collect())
     }
     .await;
