@@ -907,8 +907,11 @@ mod tests {
     fn serve_toml_extra_env_escape_hatch() {
         use std::path::Path;
         // env 卫生（M12 文档批）：守卫捕获进入时的值，Drop 兜底还原——
-        // 断言失败（panic 展开）同样不污染进程 env；本用例独占该 env 键
-        // （其余 eval 测试不读它，cargo 并行下无第二读者）
+        // 断言失败（panic 展开）同样不污染进程 env。本用例独占
+        // LINGTAI_EVAL_EXTRA_TOML（serve_toml 只读此键）——R2 教训：
+        // libtest 默认并行下同键双写是竞态，守卫 panic 语义用例
+        // （env_restore_guard_survives_panic）因此改用独立探针键，
+        // 后续新增用例不得再写本键
         let _guard = EnvRestore::new("LINGTAI_EVAL_EXTRA_TOML");
         unsafe { std::env::set_var("LINGTAI_EVAL_EXTRA_TOML", "[search]\nrecency_weight = 0\n") };
         let s = serve_toml(Path::new("/tmp/d"), 2, None);
@@ -928,26 +931,30 @@ mod tests {
 
     /// 守卫的 panic 语义（M12）：用例中途断言炸掉（catch_unwind 模拟），
     /// Drop 仍把 env 还原到进入时的值——此前手工 restore 在 panic 路径
-    /// 会丢先前值，污染同进程后续用例。
+    /// 会丢先前值，污染同进程后续用例。**键无关**（测的是 EnvRestore
+    /// 守卫本身，非 escape_hatch 语义）——R2 起：用独立探针键，不碰
+    /// LINGTAI_EVAL_EXTRA_TOML（libtest 默认并行下同键双写竞态，
+    /// 复审实测并行 20/20 败、串行 2/2 过）。
     #[test]
     fn env_restore_guard_survives_panic() {
-        let prev = std::env::var("LINGTAI_EVAL_EXTRA_TOML").ok();
-        unsafe { std::env::set_var("LINGTAI_EVAL_EXTRA_TOML", "outside-value") };
+        const KEY: &str = "LINGTAI_TEST_ENV_RESTORE_PROBE";
+        let prev = std::env::var(KEY).ok();
+        unsafe { std::env::set_var(KEY, "outside-value") };
         let boomed = std::panic::catch_unwind(|| {
-            let _g = EnvRestore::new("LINGTAI_EVAL_EXTRA_TOML");
-            unsafe { std::env::set_var("LINGTAI_EVAL_EXTRA_TOML", "in-test") };
+            let _g = EnvRestore::new(KEY);
+            unsafe { std::env::set_var(KEY, "in-test") };
             panic!("模拟断言失败");
         });
         assert!(boomed.is_err(), "内部应已 panic");
         assert_eq!(
-            std::env::var("LINGTAI_EVAL_EXTRA_TOML").ok().as_deref(),
+            std::env::var(KEY).ok().as_deref(),
             Some("outside-value"),
             "panic 展开后 env 应还原到守卫捕获值"
         );
         // 还原进程进入本用例前的原值
         match prev {
-            Some(s) => unsafe { std::env::set_var("LINGTAI_EVAL_EXTRA_TOML", s) },
-            None => unsafe { std::env::remove_var("LINGTAI_EVAL_EXTRA_TOML") },
+            Some(s) => unsafe { std::env::set_var(KEY, s) },
+            None => unsafe { std::env::remove_var(KEY) },
         }
     }
 
