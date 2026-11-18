@@ -78,6 +78,9 @@ keep = 24
 # decay_hard_days = 180     # 衰减级硬提议阈值（天，M7）：unaccessed 超此天数且
 #                           # confidence <0.2 → conflict 提议人工裁决（永不自动
 #                           # 归档；两参全 0 = 整级关闭）
+# redact = true             # M11：LLM 四级管道敏感信息双重过滤（输入侧 +
+#                           # 产出 body；命中计报告 redacted；false = 直通；
+#                           # 缺省 true——安全默认）
 
 # 检索加权（M5，整段可选；缺省即温和启用 0.2/0.2/τ30）：hybrid 融合分
 # （及纯 BM25 降级路径分）乘 1 + w_r·exp(-距上次访问天数/τ) + w_c·confidence

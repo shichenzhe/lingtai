@@ -31,7 +31,8 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Row};
 
 use crate::backend::{
-    AclRow, KnnFilter, Role, ScopeView, StatsCounts, StoreBackend, VersionRow, ensure_acl_input,
+    AclRow, KnnFilter, Role, ScopeSel, ScopeView, StatsCounts, StoreBackend, VersionRow,
+    ensure_acl_input,
 };
 use crate::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
@@ -229,6 +230,12 @@ impl PgStore {
     /// 内存版 `strip_prefix` 同口径，双后端语料测试锁定）；全程参数化，
     /// 无注入面（preflight A1）；分页窗口在过滤后的行集上取（分页精确，
     /// R-M10-1）。
+    ///
+    /// M11（R-M11-2）：scope 可携带尾星前缀（`team:eng*`）——前缀分支
+    /// `substr(scope, 1, $6::int) = $7::text`（$6 = 前缀字符窗宽、$7 =
+    /// 前缀；与 SQLite 版同式同口径）。PG 扩展协议要求占位稠密（引用 $N
+    /// 即须供 ≥N 个绑定值）：SQL 恒引用 $1..$9，未用槽以 `$n IS NULL`
+    /// 中性子句占位（绑 NULL 恒真），绑定序恒按编号推。
     async fn list_memories_inner(
         &self,
         type_: Option<&MemoryType>,
@@ -238,45 +245,59 @@ impl PgStore {
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
-        let vis = view.is_some().then_some(
-            " AND (substr(scope, 1, 9) <> 'personal:' OR scope = $7::text \
-               OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = $6::text))",
-        );
-        let rows = match view {
-            Some(v) => sqlx::query(&format!(
-                "SELECT {MEMORY_COLS} FROM memories
-                     WHERE ($1::text IS NULL OR type = $1::text)
-                       AND ($2::text IS NULL OR status = $2::text)
-                       AND ($3::text IS NULL OR scope = $3::text){}
-                     ORDER BY modified_at DESC, id ASC LIMIT $4 OFFSET $5",
-                vis.unwrap_or("")
-            ))
-            .bind(type_.map(|t| t.as_str().to_string()))
-            .bind(status.map(|s| s.as_str().to_string()))
-            .bind(scope.map(str::to_string))
-            .bind(limit as i64)
-            .bind(offset as i64)
-            .bind(v.user.clone())
-            .bind(format!("personal:{}", v.user))
-            .fetch_all(&self.pool)
-            .await
-            .context("list memories (visible)")?,
-            None => sqlx::query(&format!(
-                "SELECT {MEMORY_COLS} FROM memories
-                     WHERE ($1::text IS NULL OR type = $1::text)
-                       AND ($2::text IS NULL OR status = $2::text)
-                       AND ($3::text IS NULL OR scope = $3::text)
-                     ORDER BY modified_at DESC, id ASC LIMIT $4 OFFSET $5"
-            ))
-            .bind(type_.map(|t| t.as_str().to_string()))
-            .bind(status.map(|s| s.as_str().to_string()))
-            .bind(scope.map(str::to_string))
-            .bind(limit as i64)
-            .bind(offset as i64)
-            .fetch_all(&self.pool)
-            .await
-            .context("list memories")?,
+        let sel = ScopeSel::parse_opt(scope)?;
+        // scope 片段恒引用 $3；前缀分支另占 $6（窗宽）$7（前缀），
+        // 精确分支以 NULL 中性占位（恒真）
+        let scope_frag = match &sel {
+            Some(ScopeSel::Prefix(_)) => {
+                " AND ($3::text IS NULL AND substr(scope, 1, $6::int) = $7::text)"
+            }
+            _ => {
+                " AND ($3::text IS NULL OR scope = $3::text) \
+                  AND ($6::int IS NULL AND $7::text IS NULL)"
+            }
         };
+        // 可见性片段恒引用 $8（user）/ $9（personal:<me>）；无视图中性占位
+        let (vis_frag, user_v, personal_v) = match view {
+            Some(v) => (
+                " AND (substr(scope, 1, 9) <> 'personal:' OR scope = $9::text \
+                   OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = $8::text))",
+                Some(v.user.clone()),
+                Some(format!("personal:{}", v.user)),
+            ),
+            None => (" AND ($8::text IS NULL AND $9::text IS NULL)", None, None),
+        };
+        let sql = format!(
+            "SELECT {MEMORY_COLS} FROM memories
+                     WHERE ($1::text IS NULL OR type = $1::text)
+                       AND ($2::text IS NULL OR status = $2::text){scope_frag}{vis_frag}
+                     ORDER BY modified_at DESC, id ASC LIMIT $4 OFFSET $5"
+        );
+        // 绑定序 = 占位编号序（恒九值）：前缀分支 $3 绑 NULL（`$3 IS NULL`
+        // 短路成真，条件落到 substr 前缀等值）；精确分支 $6/$7 绑 NULL
+        let type_v = type_.map(|t| t.as_str().to_string());
+        let status_v = status.map(|s| s.as_str().to_string());
+        let scope_v: Option<String> = match &sel {
+            Some(ScopeSel::Exact(s)) => Some(s.clone()),
+            _ => None,
+        };
+        let (win, prefix_v): (Option<i64>, Option<String>) = match &sel {
+            Some(ScopeSel::Prefix(p)) => (Some(ScopeSel::prefix_window_chars(p)), Some(p.clone())),
+            _ => (None, None),
+        };
+        let rows = sqlx::query(&sql)
+            .bind(type_v)
+            .bind(status_v)
+            .bind(scope_v)
+            .bind(limit as i64)
+            .bind(offset as i64)
+            .bind(win)
+            .bind(prefix_v)
+            .bind(user_v)
+            .bind(personal_v)
+            .fetch_all(&self.pool)
+            .await
+            .context("list memories")?;
         rows.iter().map(row_to_memory).collect()
     }
 }
@@ -1002,6 +1023,10 @@ impl StoreBackend for PgStore {
         if k == 0 || filter.statuses.is_empty() {
             return Ok(Vec::new()); // 空状态集 = 无可见行（conflict/archived 归一）
         }
+        // M11（R-M11-2）：scope 可带尾星前缀——前缀分支换
+        // `substr(m.scope, 1, $n) = $n+1`（字符窗 + 等值，与列表 SQL/SQLite
+        // 版同口径）；纯星经 ScopeSel::parse 拒绝（Invalid 上抛）。
+        let sel = ScopeSel::parse_opt(filter.scope.as_deref())?;
         // 动态 WHERE：$1 = 查询向量（text→vector），$2 = 状态集（text[]，
         // statuses 已保证非空），type/scope 按出现占位，LIMIT 收尾占位
         let mut sql = String::from(
@@ -1015,9 +1040,18 @@ impl StoreBackend for PgStore {
             sql.push_str(&format!(" AND m.type = ${idx}"));
             idx += 1;
         }
-        if filter.scope.is_some() {
-            sql.push_str(&format!(" AND m.scope = ${idx}"));
-            idx += 1;
+        let scope_is_prefix = matches!(&sel, Some(ScopeSel::Prefix(_)));
+        if sel.is_some() {
+            if scope_is_prefix {
+                sql.push_str(&format!(
+                    " AND substr(m.scope, 1, ${idx}::int) = ${}",
+                    idx + 1
+                ));
+                idx += 2;
+            } else {
+                sql.push_str(&format!(" AND m.scope = ${idx}"));
+                idx += 1;
+            }
         }
         sql.push_str(&format!(
             " ORDER BY v.embedding <=> $1::text::vector LIMIT ${idx}"
@@ -1032,8 +1066,12 @@ impl StoreBackend for PgStore {
         if let Some(t) = &filter.type_ {
             q = q.bind(t.as_str());
         }
-        if let Some(s) = &filter.scope {
-            q = q.bind(s.clone());
+        match &sel {
+            Some(ScopeSel::Exact(s)) => q = q.bind(s.clone()),
+            Some(ScopeSel::Prefix(p)) => {
+                q = q.bind(ScopeSel::prefix_window_chars(p)).bind(p.clone());
+            }
+            None => {}
         }
         q = q.bind(k as i64);
         // 同一事务内 SET LOCAL：迭代扫描只作用于本查询，提交即还原
@@ -2688,6 +2726,143 @@ mod dual_tests {
                 .await
                 .unwrap();
             assert_eq!(pending.len(), 5, "[{name}] 状态+可见谓词组合");
+        }
+    }
+
+    // ---- M11（R-M11-2）：scope 尾星前缀——列表/可见列表/knn 三面双后端等价 ----
+
+    /// 前缀语料：team:eng 父+两子+兄弟 + personal:alice/bob + 向量（近邻
+    /// 贴近查询的项在 team:ops、其余远查询）。scope 的模型校验字符集
+    /// 收 ASCII（`NewMemory::validate`），字节窗=字符窗恒等；中文前缀的
+    /// 字符窗语义由 [`crate::backend::ScopeSel::prefix_window_chars`]
+    /// 单元测试锁定。
+    async fn seed_prefix_corpus(b: &Arc<dyn StoreBackend>) {
+        let scopes = [
+            "team:eng",
+            "team:eng:be",
+            "team:eng:fe",
+            "team:ops",
+            "personal:alice",
+            "personal:bob",
+        ];
+        for (i, sc) in scopes.iter().enumerate() {
+            let mut m = nm(&format!("前缀等价正文编号{i:02}：跨后端锚点"));
+            m.scope = (*sc).to_string();
+            m.status = MemoryStatus::Active;
+            let mem = b.add_memory(&m).await.unwrap();
+            // team:ops 贴查询（会被前缀滤掉）、其余远查询（合格）
+            let v: [f32; 2] = if *sc == "team:ops" {
+                [0.9, 0.2]
+            } else {
+                [0.1, 0.99]
+            };
+            b.upsert_vector(&mem.id, 2, &v).await.unwrap();
+        }
+    }
+
+    /// 双后端等价：`team:eng*` 列表命中父+子树；可见列表 + `personal:*`
+    /// 前缀扩候选 + 行级逐行照判（bob 只见本人）；中文前缀 `团队:工程*`
+    /// 命中子树（substr 字符窗语义）；knn 前缀滤近邻填充、召回子树合格；
+    /// 纯星 Invalid。
+    #[tokio::test]
+    async fn scope_prefix_equivalent_across_backends() {
+        let h = harness().await;
+        use crate::backend::{KnnFilter, ScopeView};
+        for (name, b) in &h.cases {
+            seed_prefix_corpus(b).await;
+
+            // 列表前缀：team:eng* = 父 + 两子（兄弟/中文/其他不命中）
+            let got = b
+                .list_memories(None, None, Some("team:eng*"), 100, 0)
+                .await
+                .unwrap();
+            let mut scopes: Vec<&str> = got.iter().map(|m| m.scope.as_str()).collect();
+            scopes.sort_unstable();
+            assert_eq!(
+                scopes,
+                vec!["team:eng", "team:eng:be", "team:eng:fe"],
+                "[{name}] 列表前缀命中子树"
+            );
+
+            // 中文多字节前缀：scope 字符集校验收 ASCII，此处验证非法 scope
+            // 造不进去（前缀路径不另开字符集口子）——多字节窗口语义由
+            // ScopeSel::prefix_window_chars 单测锁定，不再在此重复。
+            let mut bad = nm("非法 scope 正文");
+            bad.scope = "团队:工程".to_string();
+            let err = b.add_memory(&bad).await.unwrap_err();
+            assert!(
+                matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+                "[{name}] 非 ASCII scope 应 Invalid：{err:#}"
+            );
+
+            // 精确（无星）零漂移
+            let got = b
+                .list_memories(None, None, Some("team:eng"), 100, 0)
+                .await
+                .unwrap();
+            assert_eq!(got.len(), 1, "[{name}] 无星精确等值");
+
+            // 可见列表 + 前缀组合（preflight A2）：bob 视角 `personal:*`
+            // ——前缀扩候选到 alice+bob，行级照判只见本人
+            let view = ScopeView::new("bob", b.list_acl().await.unwrap());
+            let got = b
+                .list_memories_visible(None, None, Some("personal:*"), &view, 100, 0)
+                .await
+                .unwrap();
+            let scopes: Vec<&str> = got.iter().map(|m| m.scope.as_str()).collect();
+            assert_eq!(scopes, vec!["personal:bob"], "[{name}] 前缀+行级ACL组合");
+
+            // knn 前缀：查询贴 team:ops（被滤），前缀 team:eng* 召回
+            // team:eng 三条（合格子树）
+            let f = KnnFilter {
+                type_: None,
+                scope: Some("team:eng*".into()),
+                statuses: vec![MemoryStatus::Active],
+            };
+            let hits = b.knn(&[0.9f32, 0.2], 5, &f).await.unwrap();
+            let mut scopes: Vec<String> = Vec::new();
+            for (id, _) in &hits {
+                if let Some(m) = b.get_memory_quiet(id).await.unwrap() {
+                    scopes.push(m.scope.clone());
+                }
+            }
+            scopes.sort();
+            scopes.dedup();
+            assert_eq!(
+                scopes,
+                vec![
+                    "team:eng".to_string(),
+                    "team:eng:be".to_string(),
+                    "team:eng:fe".to_string()
+                ],
+                "[{name}] knn 前缀候选同语义"
+            );
+
+            // 纯星 → Invalid（两后端同 400 语义）
+            let err = b
+                .list_memories(None, None, Some("*"), 10, 0)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+                "[{name}] 纯星应 Invalid：{err:#}"
+            );
+            let err = b
+                .knn(
+                    &[0.9f32, 0.2],
+                    3,
+                    &KnnFilter {
+                        type_: None,
+                        scope: Some("*".into()),
+                        statuses: vec![MemoryStatus::Active],
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+                "[{name}] knn 纯星应 Invalid：{err:#}"
+            );
         }
     }
 

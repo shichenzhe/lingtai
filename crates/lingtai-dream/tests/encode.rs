@@ -88,7 +88,7 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
     )
     .await;
 
-    let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20)
+    let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20, false)
         .await
         .unwrap();
     assert_eq!(
@@ -99,6 +99,7 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
             skipped_parse_fail: 0,
             skipped_llm_error: 0,
             skipped_dup: 0,
+            redacted: 0,
         }
     );
 
@@ -154,7 +155,7 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
 
     // 再跑一轮：水位之后无新 transcript → scanned=0（无 LLM 调用）
     let (_server2, chat2) = chat_returning("[]").await;
-    let rep2 = encode_pass(Arc::clone(&lt), &chat2, "hjx", 20)
+    let rep2 = encode_pass(Arc::clone(&lt), &chat2, "hjx", 20, false)
         .await
         .unwrap();
     assert_eq!(rep2.transcripts_scanned, 0);
@@ -172,7 +173,7 @@ async fn encode_is_idempotent_by_transcript_source() {
         r#"[{"title":"部署方式","body":"服务用 systemd 托管。","tags":["运维"],"type":"episodic"}]"#,
     )
     .await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20)
+    let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20, false)
         .await
         .unwrap();
     assert_eq!(rep.memories_created, 1);
@@ -186,7 +187,7 @@ async fn encode_is_idempotent_by_transcript_source() {
         r#"[{"title":"部署方式","body":"服务用 systemd 托管。","tags":["运维"],"type":"episodic"}]"#,
     )
     .await;
-    let rep2 = encode_pass(Arc::clone(&lt), &chat2, "hjx", 20)
+    let rep2 = encode_pass(Arc::clone(&lt), &chat2, "hjx", 20, false)
         .await
         .unwrap();
     assert_eq!(
@@ -197,6 +198,7 @@ async fn encode_is_idempotent_by_transcript_source() {
             skipped_parse_fail: 0,
             skipped_llm_error: 0,
             skipped_dup: 1,
+            redacted: 0,
         }
     );
     let n = lt
@@ -220,7 +222,7 @@ async fn bad_json_counts_parse_fail_and_advances() {
     let t = upsert(&lt, "s-1", "内容").await;
 
     let (_s, chat) = chat_returning("这不是 JSON 数组（坏输出演示）").await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20)
+    let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20, false)
         .await
         .unwrap();
     assert_eq!(rep.transcripts_scanned, 1);
@@ -255,7 +257,7 @@ async fn llm_5xx_advances_but_unreachable_aborts_round() {
         .mount(&server)
         .await;
     let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
-    let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20)
+    let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20, false)
         .await
         .unwrap();
     assert_eq!(rep.skipped_llm_error, 1);
@@ -266,7 +268,7 @@ async fn llm_5xx_advances_but_unreachable_aborts_round() {
     std::thread::sleep(Duration::from_millis(2)); // 确保 ULID 时间戳递增
     let t2 = upsert(&lt, "s-2", "第二条内容").await;
     let dead = dead_chat();
-    let err = encode_pass(Arc::clone(&lt), &dead, "hjx", 20)
+    let err = encode_pass(Arc::clone(&lt), &dead, "hjx", 20, false)
         .await
         .unwrap_err();
     assert!(
@@ -292,7 +294,7 @@ async fn fenced_llm_json_is_ingested_not_dropped() {
         "```json\n[\n  {\"title\":\"围栏输出\",\"body\":\"模型把 JSON 包在围栏里，也要能入库。\",\"tags\":[\"工程\"],\"type\":\"episodic\"}\n]\n```",
     )
     .await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20)
+    let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20, false)
         .await
         .unwrap();
     assert_eq!(rep.memories_created, 1);
@@ -322,7 +324,7 @@ async fn chitchat_wrapped_llm_json_is_ingested_not_dropped() {
         "好的，以下是提炼出的记忆：\n```json\n[{\"title\":\"闲聊包裹\",\"body\":\"JSON 前后有闲聊文本也要能入库。\",\"tags\":[\"工程\"],\"type\":\"episodic\"}]\n```\n希望对你有帮助。",
     )
     .await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20)
+    let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20, false)
         .await
         .unwrap();
     assert_eq!(rep.memories_created, 1);
@@ -346,7 +348,7 @@ async fn long_content_truncated_to_24k_chars_in_request() {
     upsert(&lt, "s-1", &content).await;
 
     let (server, chat) = chat_returning("[]").await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20)
+    let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20, false)
         .await
         .unwrap();
     assert_eq!(rep.transcripts_scanned, 1);
@@ -403,7 +405,7 @@ async fn encode_spawns_embedding_for_created_memories() {
         .unwrap(),
     ));
 
-    let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20)
+    let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20, false)
         .await
         .unwrap();
     assert_eq!(rep.memories_created, 1);

@@ -60,6 +60,7 @@ use lingtai_core::backend::KnnFilter;
 use lingtai_core::index::MemFilter;
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{Memory, MemoryStatus, NewEvent};
+use lingtai_core::redact::redact_text;
 
 use crate::encode::{is_unreachable, search_text, strip_code_fence};
 
@@ -133,6 +134,9 @@ pub struct MergeReport {
     pub near_misses: usize,
     pub skipped_llm_error: usize,
     pub skipped_parse_fail: usize,
+    /// 敏感信息脱敏命中数（M11，R-M11-1）：归并级只有 LLM 输入侧
+    /// （对成员 title/body——裁决输出不产 memory body）。
+    pub redacted: usize,
 }
 
 /// LLM 裁决输出的形状（reason 缺省容忍为空串）。
@@ -153,11 +157,14 @@ struct Verdict {
 /// 单轮归并：窗口分组 → knn/BM25 近邻对 → 逐对 LLM 裁决 → 等价对后入者
 /// 置 conflict（人工终审）。返回 `Err` 仅当整轮不可达（连接错误）或底账
 /// 读写失败——**无水位**（Err 后下一轮重扫最近窗口）。`scan=0` → 全零
-/// 报告（归并级整体关闭，不落事件）。
+/// 报告（归并级整体关闭，不落事件）。`redact`（M11，R-M11-1）：true =
+/// 送 LLM 的对成员 title/body 先脱敏（裁决输出不产 body，无产出侧）；
+/// false = 直通。
 pub async fn merge_pass(
     lt: Arc<Lingtai>,
     chat: &ChatClient,
     scan: usize,
+    redact: bool,
 ) -> anyhow::Result<MergeReport> {
     let mut report = MergeReport::default();
     if scan == 0 {
@@ -186,10 +193,29 @@ pub async fn merge_pass(
     let mut flagged: HashSet<String> = HashSet::new();
     for (earlier, later) in &pairs {
         report.pairs_scanned += 1;
-        // 成员 title/body 足够判定等价；a=先入者、b=后入者（序仅影响呈现）
+        // 成员 title/body 足够判定等价；a=先入者、b=后入者（序仅影响呈现）。
+        // 输入侧脱敏（M11）：对成员 title/body 送 LLM 前过滤（title 保持
+        // Option 形态——None 序列化为 null，与既有请求体一致）
+        let red_one = |m: &Memory| -> (Option<String>, String, usize) {
+            if !redact {
+                return (m.title.clone(), m.body.clone(), 0);
+            }
+            let mut n = 0usize;
+            let title = m.title.as_deref().map(|t| {
+                let (out, c) = redact_text(t);
+                n += c;
+                out
+            });
+            let (body, c) = redact_text(&m.body);
+            n += c;
+            (title, body, n)
+        };
+        let (a_title, a_body, n_a) = red_one(earlier);
+        let (b_title, b_body, n_b) = red_one(later);
+        report.redacted += n_a + n_b;
         let user = serde_json::json!({
-            "a": {"title": earlier.title, "body": earlier.body},
-            "b": {"title": later.title, "body": later.body},
+            "a": {"title": a_title, "body": a_body},
+            "b": {"title": b_title, "body": b_body},
         });
         let raw = match chat
             .complete(MERGE_SYSTEM_PROMPT, &user.to_string(), MERGE_MAX_TOKENS)
@@ -275,6 +301,7 @@ pub async fn merge_pass(
             "near_misses": report.near_misses,
             "skipped_llm_error": report.skipped_llm_error,
             "skipped_parse_fail": report.skipped_parse_fail,
+            "redacted": report.redacted,
             "near_miss_pairs": near_miss_pairs,
         });
         lt.store

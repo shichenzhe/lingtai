@@ -1684,6 +1684,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "jieba-rs",
+ "regex",
  "reqwest",
  "rusqlite",
  "serde",

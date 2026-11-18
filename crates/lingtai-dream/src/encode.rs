@@ -21,6 +21,7 @@ use anyhow::Context as _;
 use lingtai_core::Lingtai;
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{MemoryStatus, MemoryType, NewEvent, NewMemory, TranscriptRecord};
+use lingtai_core::redact::redact_text;
 
 /// 编码级 system prompt（逐字常量，brief M2-4 指定，勿改动措辞）。
 pub const ENCODE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆编码器。从一段编码 Agent 的会话流水（JSONL）中提炼值得长期记住的隐性经验。
@@ -46,6 +47,10 @@ pub struct EncodeReport {
     pub skipped_parse_fail: usize,
     pub skipped_llm_error: usize,
     pub skipped_dup: usize,
+    /// 敏感信息脱敏命中数（M11，R-M11-1）：LLM 输入侧（transcript
+    /// content）+ 产出侧（memory body）两道网的总和；`redact = false`
+    /// 时恒 0（直通）。
+    pub redacted: usize,
 }
 
 /// LLM 单条输出的元素形状（title/tags 可缺省；wire 里的 "type" 键
@@ -61,11 +66,15 @@ struct RawItem {
 
 /// 单轮编码：水位扫描 → 逐条 LLM 提炼 → 幂等判重入库 → 推进水位。
 /// 返回 `Err` 仅当整轮不可达（连接错误）或底账读写失败——水位不动。
+/// `redact`（M11，R-M11-1）：true = LLM 输入侧（content，**先脱敏后截断**
+/// ——preflight A1：脱敏标记不吃 24k 窗口预算）与产出侧（memory body）
+/// 双重过滤，命中计入报告；false = 直通。
 pub async fn encode_pass(
     lt: Arc<Lingtai>,
     chat: &ChatClient,
     default_user: &str,
     batch: usize,
+    redact: bool,
 ) -> anyhow::Result<EncodeReport> {
     let mut report = EncodeReport::default();
     let limit = u32::try_from(batch.max(1)).unwrap_or(u32::MAX);
@@ -98,7 +107,15 @@ pub async fn encode_pass(
             continue;
         }
 
-        let content = truncate_chars(&t.content, MAX_CONTENT_CHARS);
+        // 输入侧脱敏（M11）：先 redact 后截断（A1 裁定——脱敏标记不吃
+        // 24k 窗口预算：先截断后脱敏会让替换标记占窗、可见内容失真）
+        let (content_red, n_red) = if redact {
+            redact_text(&t.content)
+        } else {
+            (t.content.clone(), 0)
+        };
+        report.redacted += n_red;
+        let content = truncate_chars(&content_red, MAX_CONTENT_CHARS);
         let raw = match chat
             .complete(ENCODE_SYSTEM_PROMPT, content, ENCODE_MAX_TOKENS)
             .await
@@ -124,7 +141,14 @@ pub async fn encode_pass(
         match parse_items(&raw, &scope, &source) {
             Ok(items) => {
                 let created = items.len();
-                for m in items {
+                for mut m in items {
+                    // 产出侧脱敏（M11 双重过滤第二道网）：LLM 回显/补全的
+                    // 凭据（截断边界半截 token 等）入库前再过一遍
+                    if redact {
+                        let (body, n) = redact_text(&m.body);
+                        m.body = body;
+                        report.redacted += n;
+                    }
                     let mem = lt.add(m).await?;
                     // R-M2-7：spawn 后台嵌入（fire-and-forget）——
                     // embedder 未配置时空转；失败仅 warn，缺行由
@@ -163,6 +187,7 @@ pub async fn encode_pass(
             "skipped_parse_fail": report.skipped_parse_fail,
             "skipped_llm_error": report.skipped_llm_error,
             "skipped_dup": report.skipped_dup,
+            "redacted": report.redacted,
         });
         lt.store
             .append_event(&NewEvent {

@@ -9,7 +9,9 @@ use std::sync::Mutex;
 use anyhow::{Context, Result, anyhow};
 use jieba_rs::Jieba;
 use tantivy::collector::TopDocs;
-use tantivy::query::{BooleanQuery, Occur, Query, QueryParser, QueryParserError, TermQuery};
+use tantivy::query::{
+    BooleanQuery, Occur, Query, QueryParser, QueryParserError, RegexQuery, TermQuery,
+};
 use tantivy::schema::{Field, IndexRecordOption, STRING, Schema, TEXT, TextFieldIndexing, Value};
 use tantivy::snippet::SnippetGenerator;
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
@@ -82,9 +84,42 @@ pub struct SearchHit {
     pub id: String,
     pub score: f32,
     pub snippet: String,
+    /// 分路贡献分解（M11，R-M11-3：`/api/search?explain=1` 时填充；
+    /// 缺省 `None` = wire 不带该字段——现有消费者零破坏）。
+    pub explain: Option<HitExplain>,
+}
+
+/// 单条命中的检索可解释分解（spec §12.7-4）：BM25/向量两路各路排名、
+/// RRF 融合分、M5-T1 加权因子与最终分。恒等式
+/// `final = rrf × (1 + recency_boost? + confidence_w)`（`recency_boost`
+/// 缺失即 0——从未访问/因子关闭时字段不出现，与加权公式一致）。
+/// 降级路字段缺失形态（R-M11-3）：无 embedder（纯 BM25 路）→ `vec_rank`
+/// 缺失；从未访问 → `recency_boost` 缺失；被 over-fetch/行过滤滤掉的
+/// 条目不出现（explain 只在最终返回集上组装）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct HitExplain {
+    /// BM25 路排名（1 起；该条目不在 BM25 召回窗 → None）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bm25_rank: Option<u32>,
+    /// 向量路排名（1 起；无 embedder/不在向量召回窗 → None）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vec_rank: Option<u32>,
+    /// RRF 融合分（纯 BM25 降级路 = 原始 BM25 分）。
+    pub rrf: f32,
+    /// recency 加成 `w_r·exp(-days/τ)`（因子关/从未访问 → None）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recency_boost: Option<f32>,
+    /// confidence 加权贡献 `w_c·conf`（权重关 → 0；恒在场）。
+    pub confidence_w: f32,
+    /// 最终分（= 命中的 score）。
+    #[serde(rename = "final")]
+    pub final_score: f32,
 }
 
 /// 检索过滤条件；`Default` 为全 None（type/status/scope 均不过滤）。
+/// M11（R-M11-2）：`scope` 可携带尾星前缀语法（`team:eng*`）——BM25 路
+/// 经 [`ScopeSel`] 归一为前缀匹配（RegexQuery），与列表 SQL/knn 同语义；
+/// 纯星（空前缀）→ [`Indexer::search`] 返回 `CoreError::Invalid`（→400）。
 #[derive(Debug, Clone, Default)]
 pub struct MemFilter {
     pub type_: Option<MemoryType>,
@@ -214,9 +249,13 @@ impl Indexer {
     }
 
     /// BM25 检索：`q` 经 jieba 分词后查询 title（×2 权重）与 body，
-    /// 与 filter 相交（type/scope 精确 term；status 仅 Active 与 Pending 可见：
+    /// 与 filter 相交（type/scope 精确 term；scope 带尾星时换前缀匹配
+    /// （M11，R-M11-2：RegexQuery 整 term 匹配 `前缀.*`——与列表 SQL 的
+    /// substr 逐字节前缀同语义）；status 仅 Active 与 Pending 可见：
     /// 显式给定时用之，否则 must 为 active OR pending），返回前 `limit` 条。
     pub fn search(&self, q: &str, f: &MemFilter, limit: usize) -> Result<Vec<SearchHit>> {
+        // scope 前缀归一（M11）：纯星（空前缀）在此拒绝（Invalid → REST 400）
+        let scope_sel = crate::backend::ScopeSel::parse_opt(f.scope.as_deref())?;
         // status 规则：conflict/archived 对任何查询不可见（显式过滤也返回空）。
         let status_query: Box<dyn Query> = match &f.status {
             Some(s @ (MemoryStatus::Active | MemoryStatus::Pending)) => {
@@ -247,11 +286,17 @@ impl Indexer {
                 Box::new(self.term_query(self.type_field, type_.as_str())),
             ));
         }
-        if let Some(scope) = &f.scope {
-            clauses.push((
-                Occur::Must,
-                Box::new(self.term_query(self.scope_field, scope)),
-            ));
+        if let Some(sel) = &scope_sel {
+            let scope_query: Box<dyn Query> = match sel {
+                crate::backend::ScopeSel::Exact(s) => {
+                    Box::new(self.term_query(self.scope_field, s))
+                }
+                crate::backend::ScopeSel::Prefix(p) => Box::new(RegexQuery::from_pattern(
+                    &scope_prefix_pattern(p),
+                    self.scope_field,
+                )?),
+            };
+            clauses.push((Occur::Must, scope_query));
         }
         clauses.push((Occur::Must, status_query));
         let query = BooleanQuery::new(clauses);
@@ -271,7 +316,12 @@ impl Indexer {
                 .unwrap_or_default()
                 .to_string();
             let snippet = snippet_gen.snippet_from_doc(&doc).to_html();
-            hits.push(SearchHit { id, score, snippet });
+            hits.push(SearchHit {
+                id,
+                score,
+                snippet,
+                explain: None,
+            });
         }
         Ok(hits)
     }
@@ -306,6 +356,24 @@ impl Indexer {
 /// 供 API 层把非法 `q`（如孤立的 `"`、裸 `AND`）映射为 400 而非 500。
 pub fn is_query_syntax_error(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.is::<QueryParserError>())
+}
+
+/// scope 前缀 → tantivy RegexQuery 的整 term 匹配模式（M11，R-M11-2）：
+/// 前缀逐字符转义（`:._-` 等 regex 元字符按字面量）+ `.*` 吃掉余下任意
+/// 字节——term 整体匹配 = 逐字节前缀语义，与列表 SQL 的 substr 版同口径
+/// （大小写敏感，无 LIKE 通配解释）。
+fn scope_prefix_pattern(prefix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + 2);
+    for c in prefix.chars() {
+        if c.is_ascii_alphanumeric() || !c.is_ascii() {
+            out.push(c);
+        } else {
+            out.push('\\');
+            out.push(c);
+        }
+    }
+    out.push_str(".*");
+    out
 }
 
 #[cfg(test)]
@@ -481,6 +549,79 @@ mod tests {
         let hits = ix.search("记忆", &MemFilter::default(), 10).unwrap();
         assert_eq!(hits.len(), 1); // 同数据 rebuild 两次，结果不重复
         assert_eq!(hits[0].id, "01");
+    }
+
+    // ---- M11（R-M11-2）：scope 尾星前缀检索 ----
+
+    /// 跨 scope 语料：team:eng（父）、team:eng:be（子）、team:ops（兄弟）、
+    /// personal:hjx、global——全部命中同一查询锚点词。
+    #[test]
+    fn scope_prefix_hits_subtree_and_rejects_pure_star() {
+        let scopes = [
+            "team:eng",
+            "team:eng:be",
+            "team:eng:fe",
+            "team:ops",
+            "personal:hjx",
+            "global",
+        ];
+        let mems: Vec<Memory> = scopes
+            .iter()
+            .enumerate()
+            .map(|(i, sc)| {
+                let mut mem = m(
+                    &format!("p{i}"),
+                    &format!("前缀锚点正文编号{i}，内容互异"),
+                    MemoryType::Semantic,
+                    MemoryStatus::Active,
+                );
+                mem.scope = (*sc).into();
+                mem
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let ix = Indexer::create(dir.path()).unwrap();
+        ix.rebuild(&mems).unwrap();
+
+        // 前缀 `team:eng*`：命中父 + 全部子树，兄弟/global 不命中
+        let f = MemFilter {
+            scope: Some("team:eng*".into()),
+            ..MemFilter::default()
+        };
+        let hits = ix.search("前缀 锚点", &f, 10).unwrap();
+        let mut got: Vec<&str> = mems
+            .iter()
+            .filter(|mem| hits.iter().any(|h| h.id == mem.id))
+            .map(|mem| mem.scope.as_str())
+            .collect();
+        got.sort_unstable();
+        assert_eq!(got, vec!["team:eng", "team:eng:be", "team:eng:fe"]);
+
+        // 精确（无星）行为零漂移：只命中 team:eng 本身
+        let f = MemFilter {
+            scope: Some("team:eng".into()),
+            ..MemFilter::default()
+        };
+        let hits = ix.search("前缀 锚点", &f, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+
+        // 纯星（空前缀）→ Invalid（REST 400 语义源）
+        let f = MemFilter {
+            scope: Some("*".into()),
+            ..MemFilter::default()
+        };
+        let err = ix.search("前缀", &f, 10).unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::model::CoreError>().is_some(),
+            "纯星应为 CoreError（Invalid）：{err:#}"
+        );
+
+        // 大小写逐字节（非 LIKE 宽容）：`Team:*` 不命中 team:*
+        let f = MemFilter {
+            scope: Some("Team:*".into()),
+            ..MemFilter::default()
+        };
+        assert!(ix.search("前缀 锚点", &f, 10).unwrap().is_empty());
     }
 
     // ---- M2-6：单条 replace（delete 后 add，供门面状态变更同步索引） ----

@@ -17,6 +17,7 @@ chrono.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
+regex.workspace = true
 reqwest.workspace = true
 async-trait.workspace = true
 tokio.workspace = true

@@ -156,7 +156,7 @@ async fn equivalent_pair_flags_later_member_for_review() {
     let (m1, m2) = seed_near_pair(&lt).await; // m1 先入、m2 后入
 
     let (server, chat) = chat_returning(EQUIVALENT_TRUE).await;
-    let rep = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
     assert_eq!(
         rep,
         MergeReport {
@@ -165,6 +165,7 @@ async fn equivalent_pair_flags_later_member_for_review() {
             near_misses: 0,
             skipped_llm_error: 0,
             skipped_parse_fail: 0,
+            redacted: 0,
         }
     );
 
@@ -222,7 +223,9 @@ async fn equivalent_pair_flags_later_member_for_review() {
     // 幂等重跑：后入者已 conflict → 不在 active 窗口，早者独居一组无对可
     // 配；全零报告、不落事件、不重复置位
     let (_s2, chat2) = chat_returning(EQUIVALENT_TRUE).await;
-    let rep2 = merge_pass(Arc::clone(&lt), &chat2, 50).await.unwrap();
+    let rep2 = merge_pass(Arc::clone(&lt), &chat2, 50, false)
+        .await
+        .unwrap();
     assert_eq!(rep2, MergeReport::default(), "同对重跑不得重复置位");
     assert_eq!(versions_of(dir.path(), &m2.id).len(), 1, "重跑不得再落快照");
 }
@@ -236,7 +239,7 @@ async fn near_miss_records_pair_in_event_without_touching() {
     // 近邻但 LLM 判不等价 → near_miss：不动状态、不落快照
     let (server, chat) =
         chat_returning(r#"{"equivalent":false,"reason":"细节互补，各有价值"}"#).await;
-    let rep = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
     assert_eq!(
         rep,
         MergeReport {
@@ -245,6 +248,7 @@ async fn near_miss_records_pair_in_event_without_touching() {
             near_misses: 1,
             skipped_llm_error: 0,
             skipped_parse_fail: 0,
+            redacted: 0,
         }
     );
     for m in [&m1, &m2] {
@@ -320,7 +324,7 @@ async fn conflict_and_archived_members_do_not_participate() {
     .unwrap();
 
     let (server, chat) = chat_returning(EQUIVALENT_TRUE).await;
-    let rep = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
     assert_eq!(rep.pairs_scanned, 1, "只有 active 的 m1/m2 成对");
     assert_eq!(rep.conflicts_flagged, 1);
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
@@ -407,7 +411,7 @@ async fn different_scope_or_type_never_pairs() {
     }
 
     let (server, chat) = chat_returning(EQUIVALENT_TRUE).await;
-    let rep = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
     assert_eq!(rep, MergeReport::default(), "异 scope/异 type 不成对");
     assert!(
         server.received_requests().await.unwrap().is_empty(),
@@ -423,7 +427,7 @@ async fn bad_json_5xx_classified_dead_chat_errs_round() {
 
     // 坏 JSON：该对 skipped_parse_fail，记忆不动
     let (_s, chat) = chat_returning("这不是 JSON 对象（坏输出演示）").await;
-    let rep = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
     assert_eq!(rep.pairs_scanned, 1);
     assert_eq!(rep.skipped_parse_fail, 1);
     assert_eq!(rep.conflicts_flagged, 0);
@@ -437,13 +441,15 @@ async fn bad_json_5xx_classified_dead_chat_errs_round() {
         .mount(&server)
         .await;
     let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
-    let rep = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
     assert_eq!(rep.skipped_llm_error, 1);
     assert_eq!(rep.conflicts_flagged, 0);
 
     // ChatClient 整轮不可达（连接被拒）→ Err（错误携带对成员 id）
     let dead = dead_chat();
-    let err = merge_pass(Arc::clone(&lt), &dead, 50).await.unwrap_err();
+    let err = merge_pass(Arc::clone(&lt), &dead, 50, false)
+        .await
+        .unwrap_err();
     let msg = format!("{err:#}");
     assert!(
         msg.contains(&m1.id) && msg.contains(&m2.id),
@@ -466,7 +472,7 @@ async fn scan_zero_returns_all_zero_report_without_side_effects() {
     let (m1, m2) = seed_near_pair(&lt).await;
 
     let (server, chat) = chat_returning(EQUIVALENT_TRUE).await;
-    let rep = merge_pass(Arc::clone(&lt), &chat, 0).await.unwrap();
+    let rep = merge_pass(Arc::clone(&lt), &chat, 0, false).await.unwrap();
     assert_eq!(rep, MergeReport::default(), "scan=0 → 全零报告");
     assert!(server.received_requests().await.unwrap().is_empty());
     assert!(
@@ -507,7 +513,7 @@ async fn bm25_fallback_pairs_without_vectors() {
     .await;
 
     let (server, chat) = chat_returning(EQUIVALENT_TRUE).await;
-    let rep = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
     assert_eq!(
         rep,
         MergeReport {
@@ -516,6 +522,7 @@ async fn bm25_fallback_pairs_without_vectors() {
             near_misses: 0,
             skipped_llm_error: 0,
             skipped_parse_fail: 0,
+            redacted: 0,
         },
         "BM25 退化路径：相似对成对并置位"
     );
@@ -547,7 +554,7 @@ async fn near_miss_pair_is_memoized_until_member_edited() {
 
     // 第一轮：判不等价 → near_miss 计数 + 事件落库 + nm: 键落库
     let (_s, chat) = chat_returning(r#"{"equivalent":false,"reason":"细节互补"}"#).await;
-    let rep = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
     assert_eq!(rep.near_misses, 1);
     assert_eq!(dream_merge_event_count(dir.path()), 1);
     let nm_key = lingtai_dream::merge::near_miss_key(&m1.id, &m2.id);
@@ -559,7 +566,7 @@ async fn near_miss_pair_is_memoized_until_member_edited() {
     );
 
     // 第二轮（稳态）：成员未变 → 整对剔除，不重送、零事件堆积
-    let rep2 = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep2 = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
     assert_eq!(rep2, MergeReport::default(), "记忆化的近邻对不得重送重判");
     assert_eq!(dream_merge_event_count(dir.path()), 1, "稳态零事件堆积");
     for m in [&m1, &m2] {
@@ -590,7 +597,7 @@ async fn near_miss_pair_is_memoized_until_member_edited() {
         )
         .await
         .unwrap();
-    let rep3 = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep3 = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
     assert_eq!(
         rep3,
         MergeReport {
@@ -599,6 +606,7 @@ async fn near_miss_pair_is_memoized_until_member_edited() {
             near_misses: 1,
             skipped_llm_error: 0,
             skipped_parse_fail: 0,
+            redacted: 0,
         },
         "成员被编辑 → 过期重判（新对/过期对才落事件）"
     );
@@ -623,7 +631,7 @@ async fn rejected_pair_unlocks_on_member_edit_but_not_on_rejection() {
 
     // 第一轮：等价 → 后入者置 conflict
     let (_s, chat) = chat_returning(EQUIVALENT_TRUE).await;
-    let rep = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
     assert_eq!(rep.conflicts_flagged, 1);
 
     // 人工否决：翻回 active（modified_at 刷为否决时刻）
@@ -633,7 +641,7 @@ async fn rejected_pair_unlocks_on_member_edit_but_not_on_rejection() {
     let m2_rejected = lt.store.get_memory(&m2.id).await.unwrap().unwrap();
 
     // 第二轮：否决记忆化（mj: 键）→ 整对剔除（不重送、不进计数、不落事件）
-    let rep2 = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep2 = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
     assert_eq!(rep2, MergeReport::default(), "否决对不得重提");
     let mj_key = lingtai_dream::merge::rejected_key(&m1.id, &m2.id);
     assert_eq!(
@@ -667,7 +675,7 @@ async fn rejected_pair_unlocks_on_member_edit_but_not_on_rejection() {
     )
     .await
     .unwrap();
-    let rep3 = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep3 = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
     assert_eq!(
         rep3,
         MergeReport {
@@ -676,6 +684,7 @@ async fn rejected_pair_unlocks_on_member_edit_but_not_on_rejection() {
             near_misses: 0,
             skipped_llm_error: 0,
             skipped_parse_fail: 0,
+            redacted: 0,
         },
         "成员被编辑 → 解锁重判（永久抑制语义修复）"
     );
@@ -689,7 +698,7 @@ async fn rejected_pair_unlocks_on_member_edit_but_not_on_rejection() {
     lt.set_status(&m2.id, MemoryStatus::Active, "human", "再次误判")
         .await
         .unwrap();
-    let rep4 = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep4 = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
     assert_eq!(rep4, MergeReport::default(), "新一次否决照旧抑制");
     assert_eq!(
         lt.store.get_memory(&m2.id).await.unwrap().unwrap().status,
@@ -709,12 +718,16 @@ async fn unlocked_rejected_pair_memoizes_as_near_miss_when_false() {
 
     // 置位 → 否决 → 编辑解锁 → 判不等价
     let (_s1, chat_true) = chat_returning(EQUIVALENT_TRUE).await;
-    merge_pass(Arc::clone(&lt), &chat_true, 50).await.unwrap();
+    merge_pass(Arc::clone(&lt), &chat_true, 50, false)
+        .await
+        .unwrap();
     lt.set_status(&m2.id, MemoryStatus::Active, "human", "误判")
         .await
         .unwrap();
     let (_s2, chat_false) = chat_returning(r#"{"equivalent":false,"reason":"互补"}"#).await;
-    let rep2 = merge_pass(Arc::clone(&lt), &chat_false, 50).await.unwrap();
+    let rep2 = merge_pass(Arc::clone(&lt), &chat_false, 50, false)
+        .await
+        .unwrap();
     assert_eq!(
         rep2,
         MergeReport::default(),
@@ -739,7 +752,9 @@ async fn unlocked_rejected_pair_memoizes_as_near_miss_when_false() {
     )
     .await
     .unwrap();
-    let rep3 = merge_pass(Arc::clone(&lt), &chat_false, 50).await.unwrap();
+    let rep3 = merge_pass(Arc::clone(&lt), &chat_false, 50, false)
+        .await
+        .unwrap();
     assert_eq!(rep3.near_misses, 1, "解锁后判不等价 → near_miss");
     assert!(
         lt.store
@@ -750,7 +765,9 @@ async fn unlocked_rejected_pair_memoizes_as_near_miss_when_false() {
     );
 
     // 后续轮次：nm: 新鲜 → 安静（两套记忆并存，同一对不再触达 LLM）
-    let rep4 = merge_pass(Arc::clone(&lt), &chat_false, 50).await.unwrap();
+    let rep4 = merge_pass(Arc::clone(&lt), &chat_false, 50, false)
+        .await
+        .unwrap();
     assert_eq!(rep4, MergeReport::default());
     assert_eq!(
         lt.store.get_memory(&m2.id).await.unwrap().unwrap().status,
@@ -771,11 +788,15 @@ async fn rejected_pair_unlock_survives_transient_llm_failure() {
 
     // 置位 → 人工否决 → 首次检测落 `mj:`（1:否决时刻水位）
     let (_s1, chat_true) = chat_returning(EQUIVALENT_TRUE).await;
-    merge_pass(Arc::clone(&lt), &chat_true, 50).await.unwrap();
+    merge_pass(Arc::clone(&lt), &chat_true, 50, false)
+        .await
+        .unwrap();
     lt.set_status(&m2.id, MemoryStatus::Active, "human", "误判")
         .await
         .unwrap();
-    let rep2 = merge_pass(Arc::clone(&lt), &chat_true, 50).await.unwrap();
+    let rep2 = merge_pass(Arc::clone(&lt), &chat_true, 50, false)
+        .await
+        .unwrap();
     assert_eq!(rep2, MergeReport::default(), "否决对首轮即抑制");
     let memo_at_rejection = lt.store.get_dream_state(&mj_key).await.unwrap().unwrap();
     assert!(memo_at_rejection.starts_with("1:"), "首次检测应落 1:<水位>");
@@ -807,7 +828,9 @@ async fn rejected_pair_unlock_survives_transient_llm_failure() {
         .mount(&server)
         .await;
     let chat_500 = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
-    let rep3 = merge_pass(Arc::clone(&lt), &chat_500, 50).await.unwrap();
+    let rep3 = merge_pass(Arc::clone(&lt), &chat_500, 50, false)
+        .await
+        .unwrap();
     assert_eq!(rep3.skipped_llm_error, 1, "解锁对已送裁（未被吞）");
     assert_eq!(
         lt.store.get_dream_state(&mj_key).await.unwrap().as_deref(),
@@ -817,7 +840,9 @@ async fn rejected_pair_unlock_survives_transient_llm_failure() {
 
     // 下轮 LLM 恢复 → 编辑解锁未被吞，照常重判；判不等价 → 落点刷新
     let (_s2, chat_false) = chat_returning(r#"{"equivalent":false,"reason":"互补"}"#).await;
-    let rep4 = merge_pass(Arc::clone(&lt), &chat_false, 50).await.unwrap();
+    let rep4 = merge_pass(Arc::clone(&lt), &chat_false, 50, false)
+        .await
+        .unwrap();
     assert_eq!(
         rep4,
         MergeReport {
@@ -826,6 +851,7 @@ async fn rejected_pair_unlock_survives_transient_llm_failure() {
             near_misses: 1,
             skipped_llm_error: 0,
             skipped_parse_fail: 0,
+            redacted: 0,
         },
         "瞬时失败不吞编辑解锁：下轮照常重判"
     );
@@ -845,7 +871,9 @@ async fn rejected_pair_unlock_survives_transient_llm_failure() {
     );
 
     // 稳态：两套记忆新鲜 → 安静
-    let rep5 = merge_pass(Arc::clone(&lt), &chat_false, 50).await.unwrap();
+    let rep5 = merge_pass(Arc::clone(&lt), &chat_false, 50, false)
+        .await
+        .unwrap();
     assert_eq!(rep5, MergeReport::default());
 }
 
@@ -927,7 +955,7 @@ async fn bm25_fallback_skips_member_with_unparseable_query_text() {
     let _guard = tracing::subscriber::set_default(sub);
 
     let (_s, chat) = chat_returning(EQUIVALENT_TRUE).await;
-    let rep = merge_pass(Arc::clone(&lt), &chat, 50)
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50, false)
         .await
         .expect("坏查询文本成员必须单点跳过，整轮 Ok（T2 fix Important-1）");
     drop(_guard);
@@ -954,7 +982,9 @@ async fn bm25_fallback_skips_member_with_unparseable_query_text() {
     // 重跑幂等：坏文本常驻窗口，第二轮仍 Ok（b 已 conflict 退出窗口，
     // a/bad 无词项重叠不成对 → 全零）
     let (_s2, chat2) = chat_returning(EQUIVALENT_TRUE).await;
-    let rep2 = merge_pass(Arc::clone(&lt), &chat2, 50).await.unwrap();
+    let rep2 = merge_pass(Arc::clone(&lt), &chat2, 50, false)
+        .await
+        .unwrap();
     assert_eq!(rep2, MergeReport::default());
 }
 
@@ -983,7 +1013,7 @@ async fn human_rejected_pair_is_not_reproposed() {
 
     // 第一轮：等价 → 后入者置 conflict，dream.merge 事件 ×1、LLM ×1
     let (server, chat) = chat_returning(EQUIVALENT_TRUE).await;
-    let rep = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
     assert_eq!(rep.conflicts_flagged, 1);
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
     assert_eq!(dream_merge_event_count(dir.path()), 1);
@@ -1000,7 +1030,7 @@ async fn human_rejected_pair_is_not_reproposed() {
 
     // 再跑同轮内容：被否决对整对剔除——不送 LLM（调用数不增）、全零
     // 报告（不进任何计数）、不落新事件、不重新置位、不追加版本快照
-    let rep2 = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep2 = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
     assert_eq!(rep2, MergeReport::default(), "否决对不得进任何计数");
     assert_eq!(
         server.received_requests().await.unwrap().len(),
@@ -1051,7 +1081,7 @@ async fn human_rejected_pair_is_not_reproposed() {
         .upsert_vector(&m4.id, 2, &[0.89, 0.42])
         .await
         .unwrap();
-    let rep3 = merge_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep3 = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
     assert_eq!(
         rep3,
         MergeReport {
@@ -1060,6 +1090,7 @@ async fn human_rejected_pair_is_not_reproposed() {
             near_misses: 0,
             skipped_llm_error: 0,
             skipped_parse_fail: 0,
+            redacted: 0,
         },
         "新对（无否决历史）照常置位"
     );

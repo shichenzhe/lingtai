@@ -73,6 +73,8 @@ pub struct LlmCfg {
 /// 归并级）；衰减级（M7）接 `decay_soft_days`/`decay_hard_days`（软降/
 /// 硬提议的未访问天数阈值，单键 0 = 关该级，两参全 0 = 整级关闭——
 /// 衰减级纯规则无 LLM，未配置 `llm.chat` 时也照常运行）。
+/// M11 起接 `redact`（四级 LLM 管道敏感信息双重过滤，R-M11-1：输入侧
+/// +产出 body；decay 无 LLM 不接；false = 直通）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default)]
 pub struct DreamCfg {
@@ -93,6 +95,10 @@ pub struct DreamCfg {
     /// 衰减级硬提议阈值（天）：unaccessed 超此天数且 confidence <0.2 →
     /// 置 conflict 提议人工裁决（永不自动归档）。0 = 关闭硬级。
     pub decay_hard_days: u64,
+    /// LLM 四级管道敏感信息脱敏（M11，R-M11-1）：true = 送 LLM 的
+    /// transcript/记忆文本与产出的 memory body 双重过滤（命中计报告
+    /// `redacted`）；false = 直通。**缺省 true**（安全默认）。
+    pub redact: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -222,6 +228,7 @@ impl Default for DreamCfg {
             merge_scan: 1000,
             decay_soft_days: 90,
             decay_hard_days: 180,
+            redact: true,
         }
     }
 }

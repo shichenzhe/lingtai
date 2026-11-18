@@ -141,6 +141,64 @@ pub(crate) fn ensure_acl_input(scope: &str, user: &str, role: Role) -> Result<()
     Ok(())
 }
 
+/// scope 选择语义（M11，R-M11-2）：`?scope=team:eng*` 尾星语法 = **前缀
+/// 递归匹配**（命中 `team:eng` 及其全部子树 scope）；无尾星 = 既有精确
+/// 等值。三处消费面同一语义（由本类型归一）：
+/// - 列表 SQL（两后端 `substr(scope, 1, :n) = :p`——substr 取**字符**窗、
+///   等值按 BINARY 逐字节，与 Rust `str::starts_with` 同口径；不用 LIKE：
+///   SQLite LIKE 对 ASCII 大小写不敏感会误命中 `Team:Eng`——M10-B 教训）；
+/// - BM25 索引（tantivy RegexQuery：前缀转义 + `.*`，整 term 匹配）；
+/// - knn 候选（两后端 SQL 同式下推）。
+///
+/// 纯星 `*`（空前缀）匹配一切 = 越权面，[`ScopeSel::parse`] 拒绝
+/// （`CoreError::Invalid` → REST/MCP 400）。前缀只扩候选集：行级 ACL
+/// 谓词（[`ScopeView`]）照逐行判（preflight A2，两层正交）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeSel {
+    /// 精确等值（既有语义，无尾星）。
+    Exact(String),
+    /// 前缀匹配（尾星剥离后的前缀，非空）。
+    Prefix(String),
+}
+
+impl ScopeSel {
+    /// 解析 scope 参数串：尾星 → [`ScopeSel::Prefix`]（星前为空 →
+    /// `Invalid`——纯星/空前缀 400，R-M11-2）；否则 → [`ScopeSel::Exact`]。
+    /// 星只认尾位：`te*am` 中的星按字面字符参与精确等值（scope 字符集
+    /// 实际不含星，等价于无命中，不构成第三种语义）。
+    pub fn parse(raw: &str) -> Result<Self, CoreError> {
+        match raw.strip_suffix('*') {
+            None => Ok(Self::Exact(raw.to_string())),
+            Some("") => Err(CoreError::Invalid(
+                "scope `*` (empty prefix) would match every scope; \
+                 omit the parameter instead"
+                    .to_string(),
+            )),
+            Some(prefix) => Ok(Self::Prefix(prefix.to_string())),
+        }
+    }
+
+    /// `Option<&str>` 便捷形态（None = 不过滤）。
+    pub fn parse_opt(raw: Option<&str>) -> Result<Option<Self>, CoreError> {
+        raw.map(Self::parse).transpose()
+    }
+
+    /// SQL 侧 substr 的窗宽（**字符数**：两后端 substr 对 text 均按字符
+    /// 取窗，随后等值比较按字节——先取 N 个字符再逐字节比较前缀等价于
+    /// `str::starts_with`，对任意 UTF-8 前缀成立）。
+    pub fn prefix_window_chars(prefix: &str) -> i64 {
+        prefix.chars().count() as i64
+    }
+
+    /// 内存判定（与 SQL/索引版同语义；测试与防御路径用）。
+    pub fn matches(&self, scope: &str) -> bool {
+        match self {
+            Self::Exact(s) => s == scope,
+            Self::Prefix(p) => scope.starts_with(p.as_str()),
+        }
+    }
+}
+
 /// KNN pre-filter（R-M4-1）：[`crate::index::MemFilter`] 的引擎侧归一形态
 /// ——type/scope 原样 + 可见状态集（`MemFilter::knn_filter` 归一：显式
 /// active/pending → 单状态；未指定 → {active, pending}；conflict/archived
@@ -151,9 +209,14 @@ pub(crate) fn ensure_acl_input(scope: &str, user: &str, role: Role) -> Result<()
 /// 丢失"）。两后端各自取最优解：PG 把过滤下推进 KNN SQL（JOIN memories，
 /// pgvector 0.8 迭代扫描语义）；SQLite 侧 sqlite-vec over-fetch 迭代扩窗
 /// （k→3k→9k 上限，窗内过滤后仍不足即真不足）。
+///
+/// M11 起持 [`ScopeSel`]：`scope` 字段可携带尾星前缀语法（`team:eng*`），
+/// 由各后端 knn 下推同语义（R-M11-2）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KnnFilter {
     pub type_: Option<MemoryType>,
+    /// 原样透传的 scope 串——可携带尾星（`team:eng*` = 前缀匹配），
+    /// 语义由 [`ScopeSel::parse`] 归一（R-M11-2）。
     pub scope: Option<String>,
     /// 可见状态集；空集 = 无可见行（conflict/archived 归一结果）。
     pub statuses: Vec<MemoryStatus>,
@@ -423,6 +486,51 @@ pub trait StoreBackend: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M11（R-M11-2）：尾星 → 前缀；纯星/空前缀 → Invalid；无星 → 精确。
+    /// matches 与三面（SQL substr / 索引 / knn）同语义（双后端参数化
+    /// 测试在 pg.rs 锁定 SQL 面）。
+    #[test]
+    fn scope_sel_parse_and_matches() {
+        assert_eq!(
+            ScopeSel::parse("team:eng").unwrap(),
+            ScopeSel::Exact("team:eng".into())
+        );
+        assert_eq!(
+            ScopeSel::parse("team:eng*").unwrap(),
+            ScopeSel::Prefix("team:eng".into())
+        );
+        // 纯星（空前缀）→ Invalid（匹配一切 = 越权面，400）；空串无尾星
+        // → Exact("")（REST 的空参数 400 由端点既有守卫承担，语义源不重叠）
+        let err = ScopeSel::parse("*").unwrap_err();
+        assert!(matches!(err, CoreError::Invalid(_)), "{err:?}");
+        assert_eq!(ScopeSel::parse("").unwrap(), ScopeSel::Exact("".into()));
+        // None 直通
+        assert_eq!(ScopeSel::parse_opt(None).unwrap(), None);
+
+        // matches：前缀命中子树；逐字符前缀（无分隔符感知）——
+        // `team:engops` 同样以 `team:eng` 起头，命中是 substr 语义的本义
+        // （SQL substr 版同口径；需要按段过滤时用 `team:eng:*`）
+        let p = ScopeSel::parse("team:eng*").unwrap();
+        assert!(p.matches("team:eng"));
+        assert!(p.matches("team:eng:be"));
+        assert!(p.matches("team:engops"));
+        assert!(!p.matches("team:ops"));
+        let seg = ScopeSel::parse("team:eng:*").unwrap();
+        assert!(!seg.matches("team:eng"), "带冒号前缀不含裸父名");
+        assert!(seg.matches("team:eng:be"));
+        let e = ScopeSel::parse("team:eng").unwrap();
+        assert!(e.matches("team:eng"));
+        assert!(!e.matches("team:eng:be"));
+
+        // 逐字节（非 LIKE 大小写宽容）：大小写不同不命中
+        let mixed = ScopeSel::parse("Team:Eng*").unwrap();
+        assert!(!mixed.matches("team:eng"), "前缀比较须逐字节");
+
+        // 字符窗宽（SQL substr 参数）：多字节前缀按字符数
+        assert_eq!(ScopeSel::prefix_window_chars("team:eng"), 8);
+        assert_eq!(ScopeSel::prefix_window_chars("团队:工程"), 5);
+    }
 
     fn row(scope: &str, user: &str, role: Role) -> AclRow {
         AclRow {

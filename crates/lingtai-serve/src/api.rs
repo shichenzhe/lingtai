@@ -44,7 +44,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use lingtai_core::Lingtai;
-use lingtai_core::backend::Role;
+use lingtai_core::backend::{Role, ScopeSel};
 use lingtai_core::index::MemFilter;
 use lingtai_core::model::{CoreError, Memory, MemoryStatus, MemoryType, NewMemory};
 use lingtai_mcp::{AddMemoryRequest, CaptureEvent, MemoryDto, capture_event};
@@ -185,6 +185,23 @@ struct SearchQuery {
     r#type: Option<String>,
     scope: Option<String>,
     limit: Option<usize>,
+    /// M11（R-M11-3）：`?explain=1`（或 `true`）附每条命中的分路贡献分解
+    /// （REST-only 可选参——MCP wire 零变化；无参数响应形状零变化）。
+    explain: Option<String>,
+}
+
+/// `?explain=` 取值归一：缺省 = false；`1`/`true`（大小写不敏感）= true；
+/// 其余取值 → `None`（调用方出 400——显式拒绝而非静默忽略，调用方拼错
+/// 能立即发现）。
+fn explain_enabled(v: Option<&str>) -> Option<bool> {
+    match v {
+        None => Some(false),
+        Some("1") | Some("true") => Some(true),
+        Some(other) => match other.to_ascii_lowercase().as_str() {
+            "1" | "true" => Some(true),
+            _ => None,
+        },
+    }
 }
 
 async fn search(
@@ -196,11 +213,37 @@ async fn search(
         Ok(g) => g,
         Err(resp) => return resp,
     };
-    // 带 scope= → 该 scope 精确判 reader；无 scope → 跨库检索叠加行级
-    // 可见谓词（M10-TA2，见下方 hybrid_search_visible 分流）
-    if let Some(d) = require_scope_reader(&guard, p.scope.as_deref()) {
+    // scope 语法归一（M11，R-M11-2）：尾星 = 前缀递归；纯星（空前缀）
+    // 400。MemFilter 透传原串（含星）——索引/SQL/knn 三面同语义解析。
+    let scope_sel = match p.scope.as_deref().map(ScopeSel::parse) {
+        Some(Ok(sel)) => Some(sel),
+        Some(Err(e)) => return error_response(anyhow::Error::new(e)),
+        None => None,
+    };
+    // 带 scope= → 基 scope（星剥离后）精确判 reader；无 scope → 跨库检索
+    // 叠加行级可见谓词（M10-TA2，见下方 hybrid_search_visible 分流）
+    let scope_base = scope_sel.as_ref().map(|sel| match sel {
+        ScopeSel::Exact(s) => s.clone(),
+        ScopeSel::Prefix(pfx) => pfx.clone(),
+    });
+    if let Some(d) = require_scope_reader(&guard, scope_base.as_deref()) {
         return d.rest();
     }
+    let explain = match explain_enabled(p.explain.as_deref()) {
+        Some(v) => v,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "parameter `explain` accepts `1` or `true`; got {:?}",
+                        p.explain.as_deref().unwrap_or_default()
+                    )
+                })),
+            )
+                .into_response();
+        }
+    };
     let type_ = match p.r#type.as_deref().map(MemoryType::from_str).transpose() {
         Ok(t) => t,
         Err(e) => return error_response(anyhow::Error::new(e)),
@@ -217,21 +260,52 @@ async fn search(
     // 时门面内部等价纯 BM25——wire 不变，仅排序变优。查询语法错误仍映射 400。
     // M10-TA2（R-M10-1）：普通用户的无 scope 跨库检索走行级可见版（两路
     // over-fetch 3× → 融合 → 内存谓词（与列表 SQL 版同语义）→ 截断）；
-    // 超管/无鉴权走原路径（零漂移）。
-    let hits = match guard.scope_view() {
-        Some(v) => lt.hybrid_search_visible(&q, &filter, &v, limit).await,
-        None => lt.hybrid_search(&q, &filter, limit).await,
+    // 超管/无鉴权走原路径（零漂移）。M11（R-M11-3）：explain=1 走可解释
+    // 口（同管线附分解；MCP wire 不动）。
+    let hits = if explain {
+        lt.hybrid_search_explain(&q, &filter, guard.scope_view().as_ref(), limit)
+            .await
+    } else {
+        match guard.scope_view() {
+            Some(v) => lt.hybrid_search_visible(&q, &filter, &v, limit).await,
+            None => lt.hybrid_search(&q, &filter, limit).await,
+        }
     };
     let hits = match hits {
         Ok(h) => h,
         Err(e) => return error_response(e),
     };
-    // 命中后逐 id 回填 Dto（同 DirectBackend 回填模式，顺带刷新 last_accessed_at）
-    let res: anyhow::Result<Vec<MemoryDto>> = async {
+    if !explain {
+        // 无 explain 参数：响应形状零变化（R-M11-3）——与既有路径逐字节
+        // 同构（Dto 直接序列化，不经 Value 转手）
+        let res: anyhow::Result<Vec<MemoryDto>> = async {
+            let mut dtos = Vec::with_capacity(hits.len());
+            for h in &hits {
+                if let Some(m) = lt.get(&h.id).await? {
+                    dtos.push(to_dto(&m));
+                }
+            }
+            Ok(dtos)
+        }
+        .await;
+        return match res {
+            Ok(hits) => (StatusCode::OK, Json(serde_json::json!({ "hits": hits }))).into_response(),
+            Err(e) => error_response(e),
+        };
+    }
+    // explain=1：命中后逐 id 回填 Dto 并并入 explain 对象
+    // （MCP wire 不动——REST-only 扩展）
+    let res: anyhow::Result<Vec<serde_json::Value>> = async {
         let mut dtos = Vec::with_capacity(hits.len());
         for h in &hits {
             if let Some(m) = lt.get(&h.id).await? {
-                dtos.push(to_dto(&m));
+                let mut v = serde_json::to_value(to_dto(&m))?;
+                if let Some(e) = &h.explain {
+                    v.as_object_mut()
+                        .unwrap()
+                        .insert("explain".into(), serde_json::to_value(e)?);
+                }
+                dtos.push(v);
             }
         }
         Ok(dtos)
@@ -579,8 +653,19 @@ async fn list_memories(
         }
     }
     // M9-T3：带 scope= 按该 scope 精确判 reader；无 scope 跨库列表 =
-    // 已认证门 + 行级可见谓词（M10-TA1，见下方 list_memories_visible 分流）
-    if let Some(d) = require_scope_reader(&guard, p.scope.as_deref()) {
+    // 已认证门 + 行级可见谓词（M10-TA1，见下方 list_memories_visible 分流）。
+    // M11（R-M11-2）：scope 可带尾星前缀——纯星 400；reader 门按星剥离
+    // 后的基 scope 判（前缀只扩候选，行级谓词照逐行判，两层正交）。
+    let scope_sel = match p.scope.as_deref().map(ScopeSel::parse) {
+        Some(Ok(sel)) => Some(sel),
+        Some(Err(e)) => return error_response(anyhow::Error::new(e)),
+        None => None,
+    };
+    let scope_base = scope_sel.as_ref().map(|sel| match sel {
+        ScopeSel::Exact(s) => s.clone(),
+        ScopeSel::Prefix(pfx) => pfx.clone(),
+    });
+    if let Some(d) = require_scope_reader(&guard, scope_base.as_deref()) {
         return d.rest();
     }
     let type_ = match p.r#type.as_deref().map(MemoryType::from_str).transpose() {

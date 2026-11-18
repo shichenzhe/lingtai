@@ -162,7 +162,9 @@ async fn upgrade_creates_pending_semantic_then_rerun_skips_dup() {
     let (m1, m2) = seed_cross_scene_pair(&lt).await;
 
     let (server, chat) = chat_returning(UPGRADE_TRUE).await;
-    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
     assert_eq!(
         rep,
         UpgradeReport {
@@ -172,6 +174,7 @@ async fn upgrade_creates_pending_semantic_then_rerun_skips_dup() {
             skipped_dup: 0,
             skipped_llm_error: 0,
             skipped_parse_fail: 0,
+            redacted: 0,
         }
     );
 
@@ -227,7 +230,9 @@ async fn upgrade_creates_pending_semantic_then_rerun_skips_dup() {
 
     // 幂等重跑：成员已被（pending semantic 的）sources 引用 → skipped_dup
     let (_s2, chat2) = chat_returning(UPGRADE_TRUE).await;
-    let rep2 = upgrade_pass(Arc::clone(&lt), &chat2, 50).await.unwrap();
+    let rep2 = upgrade_pass(Arc::clone(&lt), &chat2, 50, false)
+        .await
+        .unwrap();
     assert_eq!(
         rep2,
         UpgradeReport {
@@ -237,6 +242,7 @@ async fn upgrade_creates_pending_semantic_then_rerun_skips_dup() {
             skipped_dup: 2,
             skipped_llm_error: 0,
             skipped_parse_fail: 0,
+            redacted: 0,
         }
     );
     assert_eq!(
@@ -266,7 +272,9 @@ async fn same_session_pair_is_not_upgraded() {
         .unwrap();
 
     let (server, chat) = chat_returning(UPGRADE_TRUE).await;
-    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
     assert_eq!(rep, UpgradeReport::default(), "同场景簇不计入任何桶");
     assert!(
         server.received_requests().await.unwrap().is_empty(),
@@ -320,7 +328,9 @@ async fn reconciliation_archives_originals_after_approval_and_is_idempotent() {
     .unwrap();
 
     let (server, chat) = chat_returning(UPGRADE_TRUE).await;
-    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
     assert_eq!(rep.reconciled_archived, 2, "active semantic 的两件原件归档");
     assert_eq!(
         rep.clusters_scanned, 0,
@@ -355,7 +365,9 @@ async fn reconciliation_archives_originals_after_approval_and_is_idempotent() {
 
     // 幂等重跑：原件已 archived（也不在 active 窗口）→ 对账零动作
     let (_s2, chat2) = chat_returning(UPGRADE_TRUE).await;
-    let rep2 = upgrade_pass(Arc::clone(&lt), &chat2, 50).await.unwrap();
+    let rep2 = upgrade_pass(Arc::clone(&lt), &chat2, 50, false)
+        .await
+        .unwrap();
     assert_eq!(rep2.reconciled_archived, 0, "对账幂等");
     assert_eq!(rep2.skipped_dup, 1, "m3 仍被 pending semantic 引用");
 }
@@ -387,7 +399,9 @@ async fn bm25_fallback_clusters_without_vectors() {
     let _c = active_episodic(&lt, "前端构建", "前端构建换到 vite 之后冷启动明显变快", &t1).await;
 
     let (_s, chat) = chat_returning(UPGRADE_TRUE).await;
-    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
     assert_eq!(
         rep.clusters_scanned, 1,
         "BM25 退化路径：相似对成簇（C 独簇不计）"
@@ -436,7 +450,9 @@ async fn no_pointer_episodic_not_eligible() {
         .unwrap();
 
     let (server, chat) = chat_returning(UPGRADE_TRUE).await;
-    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
     assert_eq!(
         rep,
         UpgradeReport::default(),
@@ -453,7 +469,9 @@ async fn upgrade_false_creates_nothing() {
     let (m1, m2) = seed_cross_scene_pair(&lt).await;
 
     let (_s, chat) = chat_returning(r#"{"upgrade":false}"#).await;
-    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
     assert_eq!(rep.clusters_scanned, 1);
     assert_eq!(rep.proposals_created, 0);
     assert!(semantics_of(&lt, MemoryStatus::Pending).await.is_empty());
@@ -473,7 +491,9 @@ async fn bad_json_5xx_classified_dead_chat_errs_round() {
 
     // 坏 JSON：该簇 skipped_parse_fail，记忆不动
     let (_s, chat) = chat_returning("这不是 JSON 对象（坏输出演示）").await;
-    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
     assert_eq!(rep.clusters_scanned, 1);
     assert_eq!(rep.skipped_parse_fail, 1);
     assert_eq!(rep.proposals_created, 0);
@@ -487,14 +507,18 @@ async fn bad_json_5xx_classified_dead_chat_errs_round() {
         .mount(&server)
         .await;
     let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
-    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
     assert_eq!(rep.skipped_llm_error, 1);
     assert_eq!(rep.proposals_created, 0);
     assert!(semantics_of(&lt, MemoryStatus::Pending).await.is_empty());
 
     // ChatClient 整轮不可达（连接被拒）→ Err（错误携带簇成员 id）
     let dead = dead_chat();
-    let err = upgrade_pass(Arc::clone(&lt), &dead, 50).await.unwrap_err();
+    let err = upgrade_pass(Arc::clone(&lt), &dead, 50, false)
+        .await
+        .unwrap_err();
     let msg = format!("{err:#}");
     assert!(
         msg.contains(&m1.id) && msg.contains(&m2.id),
@@ -531,7 +555,9 @@ async fn scan_zero_returns_all_zero_report_without_side_effects() {
     .unwrap();
 
     let (server, chat) = chat_returning(UPGRADE_TRUE).await;
-    let rep = upgrade_pass(Arc::clone(&lt), &chat, 0).await.unwrap();
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 0, false)
+        .await
+        .unwrap();
     assert_eq!(rep, UpgradeReport::default(), "scan=0 → 全零报告");
     assert!(server.received_requests().await.unwrap().is_empty());
     assert!(
@@ -619,7 +645,7 @@ async fn bm25_fallback_skips_member_with_unparseable_query_text() {
     let _guard = tracing::subscriber::set_default(sub);
 
     let (_s, chat) = chat_returning(UPGRADE_TRUE).await;
-    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50)
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
         .await
         .expect("坏查询文本成员必须单点跳过，整轮 Ok（Important-1）");
     drop(_guard);
@@ -645,7 +671,9 @@ async fn bm25_fallback_skips_member_with_unparseable_query_text() {
 
     // 重跑幂等：坏文本常驻窗口，第二轮仍 Ok 且不再产出（a/b 已被引用）
     let (_s2, chat2) = chat_returning(UPGRADE_TRUE).await;
-    let rep2 = upgrade_pass(Arc::clone(&lt), &chat2, 50).await.unwrap();
+    let rep2 = upgrade_pass(Arc::clone(&lt), &chat2, 50, false)
+        .await
+        .unwrap();
     assert_eq!(rep2.clusters_scanned, 0);
     assert_eq!(rep2.skipped_dup, 2);
 }
@@ -662,7 +690,9 @@ async fn upgrade_false_cluster_suppressed_until_decay_or_membership_change() {
 
     // 第一轮：判 false → ug: 键落库（剩余抑制轮数 10）
     let (_s, chat) = chat_returning(r#"{"upgrade":false}"#).await;
-    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
     assert_eq!(rep.clusters_scanned, 1);
     assert_eq!(rep.proposals_created, 0);
     let ug_key = lingtai_dream::upgrade::upgrade_false_key(&[&m1.id, &m2.id]);
@@ -673,7 +703,9 @@ async fn upgrade_false_cluster_suppressed_until_decay_or_membership_change() {
     );
 
     // 第二轮：成员集不变 → 整簇剔除（不重送、不进计数、不落事件），计数递减
-    let rep2 = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep2 = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
     assert_eq!(rep2, UpgradeReport::default(), "记忆化的 false 簇不得重送");
     assert_eq!(
         lt.store.get_dream_state(&ug_key).await.unwrap().as_deref(),
@@ -683,13 +715,17 @@ async fn upgrade_false_cluster_suppressed_until_decay_or_membership_change() {
 
     // 快进衰减：手工置 1 → 再抑制一轮归 0；归零后下一轮重判（衰减到期）
     lt.store.set_dream_state(&ug_key, "1").await.unwrap();
-    let rep3 = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep3 = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
     assert_eq!(rep3, UpgradeReport::default());
     assert_eq!(
         lt.store.get_dream_state(&ug_key).await.unwrap().as_deref(),
         Some("0")
     );
-    let rep4 = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep4 = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
     assert_eq!(rep4.clusters_scanned, 1, "衰减到期 → 重判一次");
     assert_eq!(
         lt.store.get_dream_state(&ug_key).await.unwrap().as_deref(),
@@ -710,7 +746,9 @@ async fn upgrade_false_cluster_suppressed_until_decay_or_membership_change() {
         .upsert_vector(&m3.id, 2, &[0.97, 0.14])
         .await
         .unwrap();
-    let rep5 = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep5 = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
     assert_eq!(rep5.clusters_scanned, 1, "成员集变化 → 新键照常送裁");
     let new_key = lingtai_dream::upgrade::upgrade_false_key(&[&m1.id, &m2.id, &m3.id]);
     assert_ne!(new_key, ug_key, "三成员簇是不同的键");
@@ -782,7 +820,9 @@ async fn reconciliation_skips_non_episodic_pointer_targets() {
     let _guard = tracing::subscriber::set_default(sub);
 
     let (_s, chat) = chat_returning(UPGRADE_TRUE).await;
-    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50).await.unwrap();
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
     drop(_guard);
 
     // 只有 episodic 原件归档；semantic 目标 warn 跳过不动
@@ -795,6 +835,7 @@ async fn reconciliation_skips_non_episodic_pointer_targets() {
             skipped_dup: 0,
             skipped_llm_error: 0,
             skipped_parse_fail: 0,
+            redacted: 0,
         },
         "非 episodic 指针目标不进 reconciled_archived"
     );

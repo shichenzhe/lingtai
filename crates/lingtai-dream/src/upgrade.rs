@@ -41,6 +41,7 @@ use lingtai_core::Lingtai;
 use lingtai_core::index::MemFilter;
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewEvent, NewMemory};
+use lingtai_core::redact::redact_text;
 use lingtai_core::vector::cosine;
 
 use crate::audit::transcript_id_of;
@@ -99,6 +100,9 @@ pub struct UpgradeReport {
     pub skipped_dup: usize,
     pub skipped_llm_error: usize,
     pub skipped_parse_fail: usize,
+    /// 敏感信息脱敏命中数（M11，R-M11-1）：LLM 输入侧（簇成员
+    /// title/body）+ 产出侧（提议 body）。
+    pub redacted: usize,
 }
 
 /// LLM 裁决输出的形状（title/tags 可缺省；body 缺省容忍为空串——
@@ -117,11 +121,13 @@ struct RawProposal {
 /// 单轮升级：对账 → 窗口聚类 → 跨场景资格 → LLM 裁决 → pending semantic
 /// 提议。返回 `Err` 仅当整轮不可达（连接错误）或底账读写失败——**无
 /// 水位**（Err 后下一轮重扫最近窗口）。`scan=0` → 全零报告（升级级关闭，
-/// 不对账、不落事件）。
+/// 不对账、不落事件）。`redact`（M11，R-M11-1）：true = 送 LLM 的簇成员
+/// title/body 与产出的提议 body 双重过滤；false = 直通。
 pub async fn upgrade_pass(
     lt: Arc<Lingtai>,
     chat: &ChatClient,
     scan: usize,
+    redact: bool,
 ) -> anyhow::Result<UpgradeReport> {
     let mut report = UpgradeReport::default();
     if scan == 0 {
@@ -183,13 +189,33 @@ pub async fn upgrade_pass(
         report.clusters_scanned += 1;
 
         // 5. LLM 裁决（成员 title/body 足够判定等价；记忆正文有长度下限
-        // 无上限，本层不截断——与 transcripts 的 24k 截断不同源）
-        let user = serde_json::json!({
-            "memories": cluster
-                .iter()
-                .map(|m| serde_json::json!({"title": m.title, "body": m.body}))
-                .collect::<Vec<_>>(),
-        });
+        // 无上限，本层不截断——与 transcripts 的 24k 截断不同源）。
+        // 输入侧脱敏（M11）：成员 title/body 送 LLM 前过滤
+        let mut red_n = 0usize;
+        let members_json: Vec<serde_json::Value> = cluster
+            .iter()
+            .map(|m| {
+                let title = if redact {
+                    m.title.as_deref().map(|t| {
+                        let (out, n) = redact_text(t);
+                        red_n += n;
+                        out
+                    })
+                } else {
+                    m.title.clone()
+                };
+                let body = if redact {
+                    let (b, n) = redact_text(&m.body);
+                    red_n += n;
+                    b
+                } else {
+                    m.body.clone()
+                };
+                serde_json::json!({"title": title, "body": body})
+            })
+            .collect();
+        report.redacted += red_n;
+        let user = serde_json::json!({ "memories": members_json });
         let raw = match chat
             .complete(UPGRADE_SYSTEM_PROMPT, &user.to_string(), UPGRADE_MAX_TOKENS)
             .await
@@ -211,7 +237,13 @@ pub async fn upgrade_pass(
         };
 
         match build_proposal(cluster, &raw) {
-            Ok(Some(m)) => {
+            Ok(Some(mut m)) => {
+                // 产出侧脱敏（M11 双重过滤第二道网）：提议 body 入库前再过一遍
+                if redact {
+                    let (body, n) = redact_text(&m.body);
+                    m.body = body;
+                    report.redacted += n;
+                }
                 let mem = lt.add(m).await?;
                 let lt_e = Arc::clone(&lt);
                 let mid = mem.id.clone();
@@ -250,6 +282,7 @@ pub async fn upgrade_pass(
             "skipped_dup": report.skipped_dup,
             "skipped_llm_error": report.skipped_llm_error,
             "skipped_parse_fail": report.skipped_parse_fail,
+            "redacted": report.redacted,
         });
         lt.store
             .append_event(&NewEvent {

@@ -19,6 +19,7 @@ use anyhow::Context as _;
 use lingtai_core::Lingtai;
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{Memory, MemoryStatus, NewEvent};
+use lingtai_core::redact::redact_text;
 
 use crate::encode::{is_unreachable, strip_code_fence, truncate_chars};
 
@@ -45,15 +46,22 @@ pub struct AuditReport {
     pub skipped_no_transcript: usize,
     pub skipped_parse_fail: usize,
     pub errors: usize,
+    /// 敏感信息脱敏命中数（M11，R-M11-1）：纠错级只有 LLM 输入侧
+    /// （记忆 title/body + transcript content——裁决输出不产 memory body）。
+    pub redacted: usize,
 }
 
 /// 单轮纠错：随机抽查 active episodic → 逐条对照 transcript 原文裁决 →
 /// contradictory 置 conflict。返回 `Err` 仅当整轮不可达（连接错误）或底账
 /// 读写失败——**无状态**（不设水位，Err 后下一轮重新独立抽样）。
+/// `redact`（M11，R-M11-1）：true = 送 LLM 的记忆 title/body 与 transcript
+/// content 先脱敏（**先脱敏后截断**，A1 裁定同编码级），命中计入报告；
+/// false = 直通。
 pub async fn audit_pass(
     lt: Arc<Lingtai>,
     chat: &ChatClient,
     sample: usize,
+    redact: bool,
 ) -> anyhow::Result<AuditReport> {
     let mut report = AuditReport::default();
     if sample == 0 {
@@ -80,9 +88,37 @@ pub async fn audit_pass(
             continue;
         };
 
+        // 输入侧脱敏（M11）：title/body + transcript content 送 LLM 前过滤；
+        // content 同编码级口径——先脱敏后截断（A1）。title 保持 Option 形态
+        // （None 序列化为 null，与既有请求体一致）。
+        let mut red_n = 0usize;
+        let title = if redact {
+            m.title.as_deref().map(|t| {
+                let (out, n) = redact_text(t);
+                red_n += n;
+                out
+            })
+        } else {
+            m.title.clone()
+        };
+        let body = if redact {
+            let (b, n) = redact_text(&m.body);
+            red_n += n;
+            b
+        } else {
+            m.body.clone()
+        };
+        let content = if redact {
+            let (c, n) = redact_text(&t.content);
+            red_n += n;
+            truncate_chars(&c, MAX_TRANSCRIPT_CHARS).to_string()
+        } else {
+            truncate_chars(&t.content, MAX_TRANSCRIPT_CHARS).to_string()
+        };
+        report.redacted += red_n;
         let user = serde_json::json!({
-            "memory": { "title": m.title, "body": m.body },
-            "transcript_content": truncate_chars(&t.content, MAX_TRANSCRIPT_CHARS),
+            "memory": { "title": title, "body": body },
+            "transcript_content": content,
         });
         let raw = match chat
             .complete(AUDIT_SYSTEM_PROMPT, &user.to_string(), AUDIT_MAX_TOKENS)
@@ -135,6 +171,7 @@ pub async fn audit_pass(
         "skipped_no_transcript": report.skipped_no_transcript,
         "skipped_parse_fail": report.skipped_parse_fail,
         "errors": report.errors,
+        "redacted": report.redacted,
     });
     lt.store
         .append_event(&NewEvent {

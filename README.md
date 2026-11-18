@@ -189,6 +189,8 @@ decay_soft_days = 90      # 衰减级软降阈值（天，M7）：unaccessed 超
                            # confidence ×0.9（地板 0.1；user/feedback 永不衰减；0 = 关软级）
 decay_hard_days = 180     # 衰减级硬提议阈值（天，M7）：unaccessed 超此天数且
                            # confidence <0.2 → conflict 提议人工裁决（两参全 0 = 整级关闭）
+redact = true             # M11：LLM 四级管道敏感信息双重过滤（输入侧 + 产出
+                           # body；命中计报告 redacted；false = 直通；缺省 true）
 
 [search]                  # 检索加权（M5-T1；缺省即温和启用，整段可省）
 recency_weight = 0.2      # recency 加权强度 w_r（0 = 关 recency 因子）
@@ -220,6 +222,8 @@ watch_scope = "personal:default"       # `lingtai watch` 同步的 scope
 4. **归并级**（`merge_pass`，M5，升级后同轮）：取最近 `merge_scan` 条 active 记忆窗口（无水位、全类型全 scope；conflict/archived/pending 不参与）按（同 type、同 scope）分组，组内取近邻对——有向量行的成员走既有 KNN（k=3，type/scope/active 过滤随查询下推，R-M4-1），无向量行退化 BM25 交叉检索近似（实现取简，等价由 LLM 兜底）；去重对集在送 LLM 前过两道 dream_state 记忆化滤除（M6 起，被剔除的对不计数不落事件）：其一是**近而未等价滤除**（`nm:<早者>:<晚者>` 键）——上轮判 `equivalent=false` 的对成员未再编辑（modified_at 水位未推进）即整对剔除，事件仅在新对/过期对时落；其二是**人工否决滤除**（`mj:<早者>:<晚者>` 键，值=`<否决代数>:<水位>`）——后入者版本链中已存在 `merge candidate: ~<该早者id>` 快照的对 = 曾提议且被否决，成员未再编辑则整对剔除；任一成员**后来被编辑**（水位推进且代数未变）→ 解锁重判（M6 修复"later 编辑不解锁"），否决翻转自身不构成编辑、再次否决刷新代数照旧抑制；解锁分支的 `mj:` 记忆刷新延迟到 LLM 裁决落点（M6 起：判不等价时连同 `nm:` 一起刷新、判等价由代数推进自愈、瞬时失败不写——失败不得吞掉编辑解锁）。**边界**：否决后 <1 个 merge 检测间隔内落在窗口内的成员编辑会被首次检测一次性吸收（按当时水位抑制到下一次成员写入——保守、可由再编辑恢复）。滤除后的对集逐对交 LLM 裁决 `{"equivalent": bool, "reason": "..."}`。`equivalent=true` → **后入者**（created_at 较晚）置 `conflict`（actor=`dream`，reason `merge candidate: ~<早者id>`，版本链快照可回滚）——裁定 R-M5-2：零新实体，复用 conflict 流，人工经 `/review` 冲突段终审，**dream 绝不自动归档**；被置位者下一轮自动退出 active 窗口，同对不会重复置位（幂等）。`equivalent=false`（近邻但不等价）→ near_miss：只计数、在 `dream.merge` 事件 payload 记对（早者/晚者 id + 依据）并记忆化，不动状态，供人工翻。单对失败计数跳过，ChatClient 不可达整轮失败（无状态，下轮重扫窗口）；`merge_scan = 0` 关闭归并级。
 5. **衰减级**（`decay_pass`，M7，归并后同轮收尾）：**纯规则无 LLM**——长期无人访问的记忆逐级退场。窗口（`stale_memories`）扫 type ∈ {episodic, semantic, procedural} 且 active 且距上次访问超龄（`last_accessed_at` 判龄、NULL 回落 `created_at`；**user/feedback 型永不衰减**铁则在 SQL 层即排除；pending/conflict/archived 非 active 天然不参与）。逐条软硬同轮串行：**软衰减**——unaccessed > `decay_soft_days` 且 confidence > 0.1 → confidence ×0.9（地板 0.1 钳制，已地板短路仅计 `skipped_floor`）；写回走 store 专用 `adjust_confidence` 直写（裁定 R-M7-1：**不进版本链快照、不刷 modified_at**——高频数值微调进版本链会淹没人工编辑史，刷 modified_at 会把记忆浮回归并/升级窗口并解锁记忆化水位；confidence 不在 tantivy 索引 schema，无需索引同步；审计由 `dream.decay` 事件聚合承担）。衰减可逆无破坏，confidence 降低经 M5-T1 检索加权公式自然降权（零改动联动）。**硬提议**——confidence（取软级先行 ×0.9 后的落点值）< 0.2 且 unaccessed > `decay_hard_days` → 置 `conflict`（actor=`dream`，reason `decay candidate: <n>d unaccessed, confidence <0.2`，版本链快照可回滚，`/review` 冲突段终审；**铁则：硬提议永不自动归档**）。幂等两半（R-M7-2，与 merge candidate 同模式）：conflict 置位后自动退出 active 窗口不重置；人工否决（翻回 active）后按版本链 `decay candidate:` 前缀判重——整条跳过（不重提、不再软降、不进计数；人工把 confidence 调回 ≥0.2 后判据自然不再命中）。底账读写失败整轮 Err（无状态，下轮重扫窗口）；`decay_soft_days = 0` 关软级、`decay_hard_days = 0` 关硬级、两参全 0 关闭整级（缺省 90/180）。事件 payload（M10-B）恒含三计数键（`soft_decayed` / `hard_proposed` / `skipped_floor`）+ 两侧明细键：`soft_decayed_ids` / `hard_proposed_ids` 的 memory_id 截断列表**常态附带**（各保序前 100 条，裁定 R-M10-4；不再仅在溢出时附——R-M10-5，常规轮次同样可审计到条），真溢出时另附 `_omitted` 溢出计数——可定位到条又不让 payload 无界膨胀；`/api/stats` dream 段对 payload 原样透传。
 
+**敏感信息过滤（M11，`[dream] redact`，缺省 true）**：dream 的 LLM 四级管道（编码/纠错/升级/归并；衰减级纯规则无 LLM 不接）做**双重脱敏**——①**输入侧**：送 LLM 的文本（transcript content、记忆 title/body）先过 core 共享正则库 `redact_text`（`crates/lingtai-core/src/redact.rs`：api key 前缀族 / AKIA / ghp_ / glpat- / xoxb- / JWT / Bearer / password 赋值 / 带凭证连接串 / 私钥块——命中替换为 `[REDACTED:<类>]` 标记），顺带保护 LLM 服务日志；顺序**先脱敏后截断**（24k 窗口不被脱敏标记挤占失真）；②**产出侧**：encode/upgrade 产出的 memory body 入库前再过一遍（LLM 回显/补全的凭据由第二道网兜住）。命中计数入各级报告与事件 payload 的 `redacted` 字段。`redact = false` 直通（测试/调试用）。`mem_add` / watch 等人工手动写入**不过滤**（用户自决）。
+
 五级各落一条 `dream.encode` / `dream.audit` / `dream.upgrade` / `dream.merge` / `dream.decay` 事件（actor=`dream`，报告字段入 payload；归并级 near_miss 对随 payload 落——仅新对/过期对，记忆化滤除后的稳态轮不落；衰减级仅在有实际动作——软降或硬提议非零——时落，地板短路纯计数的稳态轮不落）；`audit_sample = 0` 关闭纠错级、`upgrade_scan = 0` 关闭升级级、`merge_scan = 0` 关闭归并级、`decay_soft_days`/`decay_hard_days` 单键 0 关该级（两参全 0 关闭衰减级）。
 
 ## 混合检索与向量召回（M2-9）
@@ -245,6 +249,10 @@ lingtai embed --batch 8
 向量与索引同为**可重建缓存**：向量行存在 SQLite `mem_vec` 表（库迁移 v5 起为 sqlite-vec `vec0` 虚拟表，维度在开库时固定、默认 1024 = bge-m3 口径），删表后重开库即自愈补建空表（M4-A1：表缺失但版本已记账 → info 日志 + 按当前 dims 补建），`lingtai embed` 即可全量重建。
 
 **向量引擎（M3-3；M4 起 KNN pre-filter 下推，R-M4-1）**：混合检索的向量路由 `StoreBackend::knn`（带 `KnnFilter`）下推——SQLite 侧 sqlite-vec（`vec0` 虚拟表余弦 KNN，over-fetch 扩窗后窗内过滤），PG 侧 pgvector（`<=>` 余弦距离 + HNSW 索引 + 迭代扫描，过滤下推进 SQL）；两后端良定义向量上的序与分值一致。
+
+**scope 前缀递归检索（M11，R-M11-2）**：`scope` 参数支持尾星语法 `team:eng*` = **前缀匹配**（命中 `team:eng` 及其全部子树；`team:eng:*` 则只命中带冒号分隔的子层）。生效面：REST `/api/search` 与 `/api/memories` 列表、MCP `mem_search`（scope 参数透传同语法）、UI 搜索；实现三面同语义——SQL 列表侧 `substr(scope, 1, :n) = :p`（双后端逐字节精确比较，不用 LIKE——避 SQLite LIKE 大小写陷阱，M10-B 教训）、BM25 索引侧前缀 term 匹配、knn 候选侧 SQL 同式下推。纯星 `*`（空前缀 = 匹配一切）→ 400。**前缀只扩候选集**：行级 ACL 过滤不受影响（M10 的可见谓词照逐行判，两层正交——`personal:*` 检索对普通用户仍只见本人的库 + 显式授权行）。
+
+**检索可解释（M11，R-M11-3）**：`GET /api/search?explain=1`（或 `true`）时每条命中附 `explain` 对象——分路贡献分解 `{bm25_rank, vec_rank, rrf, recency_boost, confidence_w, final}`（恒等式 `final = rrf × (1 + recency_boost? + confidence_w)` 与 M5-T1 加权公式一致，测试锁定）。降级路字段缺失形态如实呈现：无 embedder（纯 BM25 路降级）→ `vec_rank` 缺失；从未访问 / recency 因子关 → `recency_boost` 缺失；被 over-fetch/行级过滤滤掉的条目不出现。**REST-only 可选参数**：MCP wire 零变化；无参数时响应形状零变化（不带 explain 键）。
 
 **存储后端上报（M4-B3 / R-M4-2）**：serve 给所有 `/api/*` 响应统一注入只读头 `x-lingtai-storage: sqlite|postgres`（中间件一层，只增不改、向后兼容——既有客户端与验收脚本 grep 断言不受影响；UI 页与 `/mcp` 不带）；`lingtai doctor` 探测该头并在表格后输出一行后端显示，头缺失（M4 前旧版服务端）显示"未知"、不构成 FAIL。
 

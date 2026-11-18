@@ -44,6 +44,7 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
     let merge_scan = cfg.dream.merge_scan;
     let decay_soft_days = cfg.dream.decay_soft_days;
     let decay_hard_days = cfg.dream.decay_hard_days;
+    let redact = cfg.dream.redact;
     let schedule_secs = cfg.dream.schedule_secs.max(1);
     // 配置在进程生命周期内不变：客户端建一次复用；建不出来按"能力关闭"处理
     let chat: Option<Arc<ChatClient>> = cfg.llm.chat.as_ref().and_then(|c| {
@@ -82,6 +83,7 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
             merge_scan,
             decay_soft_days,
             decay_hard_days,
+            redact,
             "dream scheduler started"
         );
         let mut ticker = tokio::time::interval(Duration::from_secs(schedule_secs));
@@ -89,8 +91,14 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
         loop {
             ticker.tick().await;
             if let Some(chat) = chat.as_ref() {
-                match lingtai_dream::encode_pass(Arc::clone(&lt), chat, &default_user, ENCODE_BATCH)
-                    .await
+                match lingtai_dream::encode_pass(
+                    Arc::clone(&lt),
+                    chat,
+                    &default_user,
+                    ENCODE_BATCH,
+                    redact,
+                )
+                .await
                 {
                     Ok(rep) if rep.transcripts_scanned > 0 => tracing::info!(
                         transcripts_scanned = rep.transcripts_scanned,
@@ -107,7 +115,7 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                     ),
                 }
                 // 纠错级：编码后同轮抽查（audit_sample=0 时 audit_pass 直接空转返回）
-                match lingtai_dream::audit_pass(Arc::clone(&lt), chat, audit_sample).await {
+                match lingtai_dream::audit_pass(Arc::clone(&lt), chat, audit_sample, redact).await {
                     // conflicts ⊆ checked：各桶之和 > 0 ⟺ 本轮实际抽到过样本
                     Ok(rep) if sample_touched(rep) => tracing::info!(
                         checked = rep.checked,
@@ -125,7 +133,8 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                 }
                 // 升级级：纠错后同轮（对账 → 窗口聚类 → 提议；upgrade_scan=0 时
                 // upgrade_pass 直接全零返回）
-                match lingtai_dream::upgrade_pass(Arc::clone(&lt), chat, upgrade_scan).await {
+                match lingtai_dream::upgrade_pass(Arc::clone(&lt), chat, upgrade_scan, redact).await
+                {
                     Ok(rep) if upgrade_touched(rep) => tracing::info!(
                         clusters_scanned = rep.clusters_scanned,
                         proposals_created = rep.proposals_created,
@@ -143,7 +152,7 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                 }
                 // 归并级：升级后同轮（近邻对 → LLM 等价裁决 → 后入者置 conflict
                 // 待人工终审；merge_scan=0 时 merge_pass 直接全零返回）
-                match lingtai_dream::merge_pass(Arc::clone(&lt), chat, merge_scan).await {
+                match lingtai_dream::merge_pass(Arc::clone(&lt), chat, merge_scan, redact).await {
                     Ok(rep) if merge_touched(rep) => tracing::info!(
                         pairs_scanned = rep.pairs_scanned,
                         conflicts_flagged = rep.conflicts_flagged,

@@ -3023,3 +3023,112 @@ async fn stats_ui_page_renders_and_escapes() {
     assert!(page.matches("（无记录）").count() >= 5, "五级各显示无记录");
     assert!(page.contains("（无事件）"));
 }
+
+// ---- M11 Task A：scope 尾星前缀检索 + explain 可解释（REST 面） ----
+
+/// 播种跨 scope 语料（全命中锚点「explain锚」）。
+async fn seed_m11_corpus(lt: &Arc<Lingtai>) {
+    for (i, sc) in ["team:eng", "team:eng:be", "team:ops", "personal:hjx"]
+        .into_iter()
+        .enumerate()
+    {
+        lt.add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: sc.to_string(),
+            title: Some(format!("前缀标题{i}")),
+            body: format!("explain锚 前缀正文编号{i}，内容互异"),
+            confidence: 0.9,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    }
+}
+
+/// `?scope=team:eng*` 命中子树（team:eng + team:eng:be，兄弟不命中）；
+/// 纯星 400（search 与 list 两端点同语义）。
+#[tokio::test]
+async fn api_search_scope_prefix_and_pure_star_400() {
+    let dir = DataDir::new();
+    let st = test_state(dir.path());
+    seed_m11_corpus(&st.lt).await;
+    let app = build_router(st);
+
+    let resp = get(&app, "/api/search?q=explain%E9%94%9A&scope=team%3Aeng%2A").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    let hits = body["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    let scopes: Vec<&str> = hits.iter().map(|h| h["scope"].as_str().unwrap()).collect();
+    assert!(scopes.contains(&"team:eng"));
+    assert!(scopes.contains(&"team:eng:be"));
+    assert!(!scopes.contains(&"team:ops"));
+
+    // 纯星：search 400
+    let resp = get(&app, "/api/search?q=x&scope=%2A").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    // 纯星：list 400
+    let resp = get(&app, "/api/memories?scope=%2A").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // list 前缀：SQL 面同语义（无鉴权模式全可见）
+    let resp = get(&app, "/api/memories?scope=team%3Aeng%2A").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    let arr = body.as_array().unwrap();
+    assert_eq!(arr.len(), 2, "{arr:?}");
+}
+
+/// `?explain=1`：每条命中附 explain 分解（恒等式 + 降级路字段缺失形态）；
+/// 无参数响应形状零变化（无 explain 键）；非法取值 400。
+#[tokio::test]
+async fn api_search_explain_param_shape_and_identity() {
+    let dir = DataDir::new();
+    let st = test_state(dir.path());
+    seed_m11_corpus(&st.lt).await;
+    let app = build_router(st);
+
+    // explain=1：无 embedder（纯 BM25 降级路）→ vec_rank 缺失、bm25_rank
+    // 在场、恒等式成立；权重缺省全 0（facade 未注入）→ final = rrf、
+    // recency_boost 缺失、confidence_w = 0
+    let resp = get(&app, "/api/search?q=explain%E9%94%9A&explain=1").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    let hits = body["hits"].as_array().unwrap();
+    assert!(!hits.is_empty());
+    for h in hits {
+        let e = h["explain"].as_object().expect("explain=1 每条附分解");
+        assert!(e.get("vec_rank").is_none(), "无 embedder → vec_rank 缺失");
+        assert!(e["bm25_rank"].as_u64().is_some());
+        assert!(e.get("recency_boost").is_none(), "权重关 → 缺失");
+        assert_eq!(e["confidence_w"].as_f64().unwrap_or(-1.0), 0.0);
+        let rrf = e["rrf"].as_f64().unwrap();
+        let final_v = e["final"].as_f64().unwrap();
+        assert!((final_v - rrf).abs() < 1e-5, "final = rrf（权重关）：{e:?}");
+    }
+
+    // 无参数：响应形状零变化（无 explain 键）
+    let resp = get(&app, "/api/search?q=explain%E9%94%9A").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    for h in body["hits"].as_array().unwrap() {
+        assert!(h.get("explain").is_none(), "无参数不带 explain 键");
+    }
+
+    // 非法取值 400
+    let resp = get(&app, "/api/search?q=x&explain=yes").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    // true 取值合法
+    let resp = get(&app, "/api/search?q=explain%E9%94%9A&explain=true").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert!(
+        body["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| h.get("explain").is_some())
+    );
+}

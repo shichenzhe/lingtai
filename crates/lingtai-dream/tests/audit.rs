@@ -121,7 +121,7 @@ async fn contradictory_flips_to_conflict_with_version_snapshot() {
     )
     .await;
 
-    let rep = audit_pass(Arc::clone(&lt), &chat, 5).await.unwrap();
+    let rep = audit_pass(Arc::clone(&lt), &chat, 5, false).await.unwrap();
     assert_eq!(
         rep,
         AuditReport {
@@ -130,6 +130,7 @@ async fn contradictory_flips_to_conflict_with_version_snapshot() {
             skipped_no_transcript: 0,
             skipped_parse_fail: 0,
             errors: 0,
+            redacted: 0,
         }
     );
 
@@ -189,7 +190,7 @@ async fn consistent_and_unverifiable_leave_memory_untouched() {
 
     // consistent：不动
     let (_s, chat) = chat_returning(r#"{"verdict":"consistent","reason":"流水支持"}"#).await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, 5).await.unwrap();
+    let rep = audit_pass(Arc::clone(&lt), &chat, 5, false).await.unwrap();
     assert_eq!(rep.checked, 1);
     assert_eq!(rep.conflicts, 0);
     let got = lt.store.get_memory(&m.id).await.unwrap().unwrap();
@@ -201,7 +202,7 @@ async fn consistent_and_unverifiable_leave_memory_untouched() {
 
     // unverifiable（换一轮独立抽查，记忆仍 active 可再命中）：同样不动
     let (_s2, chat2) = chat_returning(r#"{"verdict":"unverifiable","reason":"找不到依据"}"#).await;
-    let rep2 = audit_pass(Arc::clone(&lt), &chat2, 5).await.unwrap();
+    let rep2 = audit_pass(Arc::clone(&lt), &chat2, 5, false).await.unwrap();
     assert_eq!(rep2.checked, 1);
     assert_eq!(rep2.conflicts, 0);
     let got2 = lt.store.get_memory(&m.id).await.unwrap().unwrap();
@@ -231,7 +232,7 @@ async fn missing_transcript_counts_skipped_no_transcript() {
         .unwrap();
 
     let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, 10).await.unwrap();
+    let rep = audit_pass(Arc::clone(&lt), &chat, 10, false).await.unwrap();
     assert_eq!(
         rep,
         AuditReport {
@@ -240,6 +241,7 @@ async fn missing_transcript_counts_skipped_no_transcript() {
             skipped_no_transcript: 2,
             skipped_parse_fail: 0,
             errors: 0,
+            redacted: 0,
         }
     );
     // 不触达 LLM，两条均不动
@@ -268,7 +270,7 @@ async fn fenced_verdict_json_is_parsed_not_skipped() {
         "```json\n{\"verdict\":\"contradictory\",\"reason\":\"流水与记忆陈述相反\"}\n```",
     )
     .await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, 5).await.unwrap();
+    let rep = audit_pass(Arc::clone(&lt), &chat, 5, false).await.unwrap();
     assert_eq!(rep.checked, 1);
     assert_eq!(rep.conflicts, 1, "围栏包裹的 verdict 正常解析并生效");
     assert_eq!(rep.skipped_parse_fail, 0);
@@ -292,7 +294,7 @@ async fn chitchat_wrapped_verdict_json_is_parsed() {
         "裁决如下：\n```json\n{\"verdict\":\"contradictory\",\"reason\":\"流水与记忆陈述相反\"}\n```\n请参考原文。",
     )
     .await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, 5).await.unwrap();
+    let rep = audit_pass(Arc::clone(&lt), &chat, 5, false).await.unwrap();
     assert_eq!(rep.checked, 1);
     assert_eq!(rep.conflicts, 1, "闲聊包裹的 verdict 正常解析并生效");
     assert_eq!(rep.skipped_parse_fail, 0);
@@ -312,7 +314,7 @@ async fn bad_json_counts_parse_fail_and_memory_untouched() {
     let m = active_memory(&lt, "坏输出", "LLM 输出坏 JSON 时该条跳过。", Some(&t)).await;
 
     let (_s, chat) = chat_returning("这不是 JSON 对象（坏输出演示）").await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, 5).await.unwrap();
+    let rep = audit_pass(Arc::clone(&lt), &chat, 5, false).await.unwrap();
     assert_eq!(rep.skipped_parse_fail, 1);
     assert_eq!(rep.checked, 0);
     let got = lt.store.get_memory(&m.id).await.unwrap().unwrap();
@@ -336,7 +338,7 @@ async fn llm_5xx_counts_error_but_unreachable_errs_round() {
         .mount(&server)
         .await;
     let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
-    let rep = audit_pass(Arc::clone(&lt), &chat, 5).await.unwrap();
+    let rep = audit_pass(Arc::clone(&lt), &chat, 5, false).await.unwrap();
     assert_eq!(rep.errors, 1);
     assert_eq!(rep.checked, 0);
     assert_eq!(
@@ -346,7 +348,9 @@ async fn llm_5xx_counts_error_but_unreachable_errs_round() {
 
     // ChatClient 整轮不可达（连接被拒）→ Err
     let dead = dead_chat();
-    let err = audit_pass(Arc::clone(&lt), &dead, 5).await.unwrap_err();
+    let err = audit_pass(Arc::clone(&lt), &dead, 5, false)
+        .await
+        .unwrap_err();
     assert!(
         err.to_string().contains(&m.id),
         "整轮失败错误应携带中断处的记忆 id：{err:#}"
@@ -361,7 +365,7 @@ async fn sample_zero_returns_empty_report_without_llm_or_event() {
     active_memory(&lt, "抽零", "sample=0 时不得抽样也不得调用 LLM。", Some(&t)).await;
 
     let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, 0).await.unwrap();
+    let rep = audit_pass(Arc::clone(&lt), &chat, 0, false).await.unwrap();
     assert_eq!(rep, AuditReport::default(), "sample=0 → 全零报告");
     assert!(server.received_requests().await.unwrap().is_empty());
     assert!(
@@ -390,7 +394,7 @@ async fn long_transcript_truncated_to_24k_chars_in_request() {
     .await;
 
     let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"ok"}"#).await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, 5).await.unwrap();
+    let rep = audit_pass(Arc::clone(&lt), &chat, 5, false).await.unwrap();
     assert_eq!(rep.checked, 1);
 
     let reqs = server.received_requests().await.expect("captured requests");

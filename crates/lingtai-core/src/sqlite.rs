@@ -22,7 +22,7 @@ use anyhow::Context as _;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::backend::{
-    AclRow, Role, ScopeView, StatsCounts, StoreBackend, VersionRow, ensure_acl_input,
+    AclRow, Role, ScopeSel, ScopeView, StatsCounts, StoreBackend, VersionRow, ensure_acl_input,
 };
 use crate::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
@@ -580,6 +580,14 @@ impl SqliteStore {
     /// `strip_prefix` 逐字节——三面口径不一）；substr 等值在两后端同为
     /// 逐字节精确比较，双后端语料测试锁定。全程参数化，无注入面
     /// （preflight A1）。
+    ///
+    /// M11（R-M11-2）：scope 可携带尾星前缀语法（`team:eng*`）——前缀分支
+    /// 走 `substr(scope, 1, ?8) = ?9`（?8 = 前缀字符窗宽、?9 = 前缀；
+    /// substr 取字符窗、等值按 BINARY 逐字节，与 [`ScopeSel::matches`]
+    /// 同口径）；纯星（空前缀）经 [`ScopeSel::parse`] 拒绝（Invalid）。
+    /// SQL 恒引用 ?1..?9（rusqlite 参数数 = 最大占位序号，逐变体伸缩会
+    /// 错配）：无Vis/无前缀的槽以 `?n IS NULL` 中性子句占位（绑 NULL
+    /// 恒真，规划器可消解）。
     fn list_memories_inner(
         &self,
         type_: Option<&MemoryType>,
@@ -589,48 +597,59 @@ impl SqliteStore {
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
-        let vis = view.is_some().then_some(
-            " AND (substr(scope, 1, 9) <> 'personal:' OR scope = ?7 \
-               OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = ?6))",
-        );
+        let sel = ScopeSel::parse_opt(scope)?;
+        // scope 片段恒引用 ?3；前缀分支另占 ?8（窗宽）?9（前缀），
+        // 精确分支以 `?8 IS NULL AND ?9 IS NULL` 占位（绑 NULL 恒真）
+        let scope_frag = match &sel {
+            Some(ScopeSel::Prefix(_)) => "(?3 IS NULL AND substr(scope, 1, ?8) = ?9)",
+            _ => "(?3 IS NULL OR scope = ?3) AND (?8 IS NULL AND ?9 IS NULL)",
+        };
+        // 可见性片段恒引用 ?6（user）/ ?7（personal:<me>）；无视图时
+        // 中性占位（绑 NULL 恒真）
+        let (vis_frag, user_v, personal_v) = match view {
+            Some(v) => (
+                " AND (substr(scope, 1, 9) <> 'personal:' OR scope = ?7 \
+                   OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = ?6))",
+                Some(v.user.clone()),
+                Some(format!("personal:{}", v.user)),
+            ),
+            None => (" AND (?6 IS NULL AND ?7 IS NULL)", None, None),
+        };
         let sql = format!(
             "SELECT {MEMORY_COLS} FROM memories
              WHERE (?1 IS NULL OR type = ?1)
                AND (?2 IS NULL OR status = ?2)
-               AND (?3 IS NULL OR scope = ?3){}
-             ORDER BY modified_at DESC, id ASC LIMIT ?4 OFFSET ?5",
-            vis.unwrap_or("")
+               AND {scope_frag}{vis_frag}
+             ORDER BY modified_at DESC, id ASC LIMIT ?4 OFFSET ?5"
         );
+        // 参数恒 ?1..?9 逐序绑定：前缀分支 ?3 绑 NULL（`?3 IS NULL` 短路
+        // 成真，条件落到 substr 前缀等值）；精确分支 ?8/?9 绑 NULL
+        let type_v = type_.map(|t| t.as_str());
+        let status_v = status.map(|s| s.as_str());
+        let scope_v: Option<String> = match &sel {
+            Some(ScopeSel::Exact(s)) => Some(s.clone()),
+            _ => None,
+        };
+        let (win, prefix_v): (Option<i64>, Option<String>) = match &sel {
+            Some(ScopeSel::Prefix(p)) => (Some(ScopeSel::prefix_window_chars(p)), Some(p.clone())),
+            _ => (None, None),
+        };
+        let params: Vec<&dyn rusqlite::ToSql> = vec![
+            &type_v,
+            &status_v,
+            &scope_v,
+            &limit,
+            &offset,
+            &user_v,
+            &personal_v,
+            &win,
+            &prefix_v,
+        ];
         let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(&sql)?;
-        let rows = match view {
-            Some(v) => stmt
-                .query_map(
-                    params![
-                        type_.map(|t| t.as_str()),
-                        status.map(|s| s.as_str()),
-                        scope,
-                        limit,
-                        offset,
-                        v.user,
-                        format!("personal:{}", v.user),
-                    ],
-                    row_to_memory,
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?,
-            None => stmt
-                .query_map(
-                    params![
-                        type_.map(|t| t.as_str()),
-                        status.map(|s| s.as_str()),
-                        scope,
-                        limit,
-                        offset
-                    ],
-                    row_to_memory,
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?,
-        };
+        let rows = stmt
+            .query_map(params.as_slice(), row_to_memory)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -1045,20 +1064,39 @@ impl SqliteStore {
         let conn = self.inner.conn.lock().unwrap();
         // 过滤项判定：memories 行按 id 命中 type/scope/status（可选参数
         // 绑 NULL 短路对应条件，SQL 形状固定）；status IN 恒两槽——单状态
-        // 集重复绑同一值（statuses 已保证非空）
+        // 集重复绑同一值（statuses 已保证非空）。
+        // M11（R-M11-2）：scope 可带尾星前缀——前缀分支换
+        // `substr(scope, 1, ?6) = ?7`（字符窗 + BINARY 等值，与列表 SQL
+        // 同口径），?3 恒 NULL 短路。纯星经 ScopeSel::parse 拒绝。
         let status2 = filter
             .statuses
             .get(1)
             .unwrap_or(&filter.statuses[0])
             .as_str();
+        let sel = ScopeSel::parse_opt(filter.scope.as_deref())?;
+        let scope_exact: Option<&str> = match &sel {
+            Some(ScopeSel::Exact(s)) => Some(s.as_str()),
+            _ => None,
+        };
+        let (win, prefix_owned) = match &sel {
+            Some(ScopeSel::Prefix(p)) => (ScopeSel::prefix_window_chars(p), p.clone()),
+            _ => (0, String::new()),
+        };
+        let is_prefix = matches!(&sel, Some(ScopeSel::Prefix(_)));
         let mut stmt_check = conn
-            .prepare_cached(
+            .prepare_cached(if is_prefix {
+                "SELECT 1 FROM memories
+                 WHERE id = ?1
+                   AND (?2 IS NULL OR type = ?2)
+                   AND (?3 IS NULL AND substr(scope, 1, ?6) = ?7)
+                   AND status IN (?4, ?5)"
+            } else {
                 "SELECT 1 FROM memories
                  WHERE id = ?1
                    AND (?2 IS NULL OR type = ?2)
                    AND (?3 IS NULL OR scope = ?3)
-                   AND status IN (?4, ?5)",
-            )
+                   AND status IN (?4, ?5)"
+            })
             .context("prepare knn filter check")?;
         let mut out: Vec<(String, f32)> = Vec::new();
         let mut window = k;
@@ -1079,13 +1117,26 @@ impl SqliteStore {
             for row in rows {
                 let (id, dist) = row?;
                 raw += 1;
-                if stmt_check.exists(params![
-                    id,
-                    filter.type_.as_ref().map(|t| t.as_str()),
-                    filter.scope.as_deref(),
-                    filter.statuses[0].as_str(),
-                    status2,
-                ])? {
+                let pass = if is_prefix {
+                    stmt_check.exists(params![
+                        id,
+                        filter.type_.as_ref().map(|t| t.as_str()),
+                        scope_exact,
+                        filter.statuses[0].as_str(),
+                        status2,
+                        win,
+                        prefix_owned,
+                    ])?
+                } else {
+                    stmt_check.exists(params![
+                        id,
+                        filter.type_.as_ref().map(|t| t.as_str()),
+                        scope_exact,
+                        filter.statuses[0].as_str(),
+                        status2,
+                    ])?
+                };
+                if pass {
                     let score = match dist {
                         Some(d) => 1.0 - d,
                         None => 0.0, // 零向量：余弦无定义 → 0.0 分
@@ -3158,6 +3209,113 @@ mod tests {
             vec![qualified.id.as_str()],
             "窗外合格项应经扩窗召回（对照：正常扩窗不受 9k 终止影响）"
         );
+    }
+
+    // ---- M11（R-M11-2）：scope 尾星前缀——列表/可见列表/knn 候选三面 ----
+
+    /// 前缀语料播种：team:eng 父 + 两子 + team:ops 兄弟 + personal:alice +
+    /// personal:bob（bob 视角用），返回 body→scope 对照表。
+    fn seed_scopes(s: &SqliteStore) -> Vec<(&'static str, String)> {
+        let plan = [
+            ("父", "team:eng"),
+            ("子后端", "team:eng:be"),
+            ("子前端", "team:eng:fe"),
+            ("兄弟", "team:ops"),
+            ("他人", "personal:alice"),
+            ("本人", "personal:bob"),
+        ];
+        plan.iter()
+            .map(|(tag, sc)| {
+                let mut m = nm(&format!("前缀列表正文{tag}"));
+                m.scope = (*sc).into();
+                m.status = MemoryStatus::Active;
+                let mem = s.add_memory(&m).unwrap();
+                ((*tag), mem.id)
+            })
+            .collect()
+    }
+
+    /// 列表前缀：`team:eng*` 命中父+子树、兄弟不命中；纯星 Invalid；
+    /// 可见列表（行级 ACL 与前缀正交组合，preflight A2）：前缀扩候选、
+    /// 逐行照判——bob 视角 `personal:*` 只见 personal:bob（alice 不可见）。
+    #[test]
+    fn list_scope_prefix_and_visible_combination() {
+        let s = tmp_store();
+        seed_scopes(&s);
+
+        let ids_of = |ms: Vec<Memory>| -> usize { ms.len() };
+
+        // 前缀：父 + 两子 = 3
+        let got = s
+            .list_memories(None, None, Some("team:eng*"), 100, 0)
+            .unwrap();
+        assert_eq!(ids_of(got), 3, "team:eng* = 父 + 子树");
+        // 精确（无星）行为零漂移
+        let got = s
+            .list_memories(None, None, Some("team:eng"), 100, 0)
+            .unwrap();
+        assert_eq!(ids_of(got), 1);
+        // 纯星 → Invalid
+        let err = s.list_memories(None, None, Some("*"), 100, 0).unwrap_err();
+        assert!(
+            err.downcast_ref::<CoreError>().is_some(),
+            "纯星应为 CoreError：{err:#}"
+        );
+
+        // 可见列表 + 前缀组合：bob 视角 `personal:*`——前缀扩候选到两条
+        // personal，行级谓词逐行照判 → 只见 personal:bob
+        let view = ScopeView::new("bob", vec![]);
+        let got = s
+            .list_memories_visible(None, None, Some("personal:*"), &view, 100, 0)
+            .unwrap();
+        let scopes: Vec<&str> = got.iter().map(|m| m.scope.as_str()).collect();
+        assert_eq!(scopes, vec!["personal:bob"], "前缀扩候选 + ACL 逐行照判");
+
+        // bob 视角 `team:eng*`：非 personal 全可见（行级不收口）
+        let got = s
+            .list_memories_visible(None, None, Some("team:eng*"), &view, 100, 0)
+            .unwrap();
+        assert_eq!(ids_of(got), 3);
+    }
+
+    /// knn 候选前缀：近邻填充项在 team:ops、合格项在 team:eng:be（查询
+    /// 贴近填充）——scope 前缀 `team:eng*` 下填充被滤、子树合格项召回。
+    #[test]
+    fn knn_scope_prefix_filters_candidates() {
+        let s = tmp_store();
+        for i in 0..2 {
+            let mut filler = nm(&format!("knn 前缀填充正文{i}"));
+            filler.scope = "team:ops".into();
+            filler.status = MemoryStatus::Active;
+            let m = s.add_memory(&filler).unwrap();
+            s.upsert_vector(&m.id, 2, &[0.9, 0.2]).unwrap();
+        }
+        let mut qual = nm("knn 前缀合格正文：深夜运维");
+        qual.scope = "team:eng:be".into();
+        qual.status = MemoryStatus::Active;
+        let qualified = s.add_memory(&qual).unwrap();
+        s.upsert_vector(&qualified.id, 2, &[0.1, 0.99]).unwrap();
+
+        let query = [0.9f32, 0.2];
+        let f = crate::backend::KnnFilter {
+            type_: None,
+            scope: Some("team:eng*".into()),
+            statuses: vec![MemoryStatus::Active],
+        };
+        let hits = s.knn(&query, 3, &f).unwrap();
+        assert_eq!(
+            hits.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            vec![qualified.id.as_str()],
+            "前缀滤掉 team:ops 填充、召回 team:eng:be 合格项"
+        );
+
+        // 纯星 → Invalid（knn 面同 400 语义）
+        let f = crate::backend::KnnFilter {
+            type_: None,
+            scope: Some("*".into()),
+            statuses: vec![MemoryStatus::Active],
+        };
+        assert!(s.knn(&query, 3, &f).is_err());
     }
 
     // ---- M3-1：trait 对象收口烟囱（收口成立的证据，非新行为断言） ----

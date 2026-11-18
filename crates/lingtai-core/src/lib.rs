@@ -21,6 +21,7 @@ pub mod llm;
 pub mod model;
 pub mod pg;
 pub mod reasons;
+pub mod redact;
 pub mod sqlite;
 pub mod vector;
 
@@ -31,10 +32,10 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result, anyhow};
 
 use crate::backend::{ScopeView, StoreBackend, VersionRow};
-use crate::index::{Indexer, MemFilter, SearchHit};
+use crate::index::{HitExplain, Indexer, MemFilter, SearchHit};
 use crate::model::{Memory, MemoryStatus, NewMemory};
 use crate::sqlite::SqliteStore;
-use crate::vector::{Embedder, Reranker, SearchWeights, recency_boost, rrf_fuse, weighted_score};
+use crate::vector::{Embedder, Reranker, SearchWeights, recency_boost, rrf_fuse};
 
 /// hybrid 检索：BM25 与向量两路各自的召回条数。
 const HYBRID_RECALL: usize = 30;
@@ -314,7 +315,21 @@ impl Lingtai {
         f: &MemFilter,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
-        self.hybrid_search_inner(q, f, None, limit).await
+        self.hybrid_search_inner(q, f, None, limit, false).await
+    }
+
+    /// 可解释混合检索（M11，R-M11-3）：语义同 [`Self::hybrid_search`]，
+    /// 每条命中附 [`HitExplain`] 分路贡献分解（REST `/api/search?explain=1`
+    /// 的后端；MCP wire 零变化——DirectBackend 不走本口）。`view` 语义同
+    /// [`Self::hybrid_search_visible`]（`None` = 全可见原路径）。
+    pub async fn hybrid_search_explain(
+        &self,
+        q: &str,
+        f: &MemFilter,
+        view: Option<&ScopeView>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        self.hybrid_search_inner(q, f, view, limit, true).await
     }
 
     /// 行级可见混合检索（M10-TA2，R-M10-1）：跨库检索的行过滤面——语义同
@@ -335,7 +350,8 @@ impl Lingtai {
         view: &ScopeView,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
-        self.hybrid_search_inner(q, f, Some(view), limit).await
+        self.hybrid_search_inner(q, f, Some(view), limit, false)
+            .await
     }
 
     async fn hybrid_search_inner(
@@ -344,6 +360,7 @@ impl Lingtai {
         f: &MemFilter,
         view: Option<&ScopeView>,
         limit: usize,
+        explain: bool,
     ) -> Result<Vec<SearchHit>> {
         let limit = limit.max(1);
         // 两路召回条数（M10-TA2 over-fetch + M10-B CAP）：行过滤在场时取
@@ -359,7 +376,7 @@ impl Lingtai {
         let Some(embedder) = self.embedder.read().unwrap().clone() else {
             // 向量召回关闭：等价纯 BM25 + 同样加权（M5-T1 一致性；候选窗
             // 对称 + 钳制 M6-B1，两降级态共用同一实现）
-            return self.pure_bm25_weighted(q, f, view, limit).await;
+            return self.pure_bm25_weighted(q, f, view, limit, explain).await;
         };
         // conflict/archived 显式过滤 → 同步语义即空结果，无需嵌入查询
         if matches!(
@@ -371,6 +388,15 @@ impl Lingtai {
 
         // BM25 路（查询语法错误原样上抛 → API 层 400 语义不变）
         let bm25 = self.index.search(q, f, recall)?;
+        // 分路排名快照（1 起；explain 分解用，无请求时零成本）
+        let bm25_rank: HashMap<&str, u32> = if explain {
+            bm25.iter()
+                .enumerate()
+                .map(|(i, h)| (h.id.as_str(), (i + 1) as u32))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         // 查询嵌入：失败 warn 降级为纯 BM25——两降级态共用同一加权实现
         // （T9-M2：embedder-None 与嵌入失败行为一致；全量 limit 由候选窗
         // 钳 BM25_WEIGHT_WINDOW_CAP 承载，M6-B1）
@@ -378,7 +404,7 @@ impl Lingtai {
             Ok(v) => v.into_iter().next().unwrap_or_default(),
             Err(e) => {
                 tracing::warn!(error = %e, "query embedding failed; hybrid search degrades to BM25");
-                return self.pure_bm25_weighted(q, f, view, limit).await;
+                return self.pure_bm25_weighted(q, f, view, limit, explain).await;
             }
         };
 
@@ -406,6 +432,16 @@ impl Lingtai {
                 .then_with(|| a.1.cmp(&b.1))
         });
         scored.truncate(recall);
+        // 向量路排名快照（1 起；explain 分解用）
+        let vec_rank: HashMap<String, u32> = if explain {
+            scored
+                .iter()
+                .enumerate()
+                .map(|(i, (_, id))| (id.clone(), (i + 1) as u32))
+                .collect()
+        } else {
+            HashMap::new()
+        };
 
         // RRF 融合 → M5-T1 recency/confidence 加权重排（rerank 之前——
         // 精排窗取**加权后**的前 RERANK_TOP 条）。乘性因子
@@ -414,11 +450,23 @@ impl Lingtai {
         let bm25_ids: Vec<String> = bm25.iter().map(|h| h.id.clone()).collect();
         let vec_ids: Vec<String> = scored.iter().map(|(_, id)| id.clone()).collect();
         let mut entries = rrf_fuse(&bm25_ids, &vec_ids, RRF_K);
+        // RRF 快照（加权前；explain 分解用）
+        let rrf_by_id: HashMap<String, f32> = if explain {
+            entries.iter().map(|(id, s)| (id.clone(), *s)).collect()
+        } else {
+            HashMap::new()
+        };
         let weights = *self.search_weights.read().unwrap();
+        // 加权因子分解快照（id → (recency_boost?, confidence_w)）
+        let mut explain_parts: HashMap<String, (Option<f32>, f32)> = HashMap::new();
         if !weights.all_disabled() {
             let now = chrono::Utc::now();
             for (id, score) in &mut entries {
-                *score = Self::weighted_of(by_id.get(id.as_str()).copied(), *score, &weights, now);
+                let (b, cw) = Self::weight_parts(by_id.get(id.as_str()).copied(), &weights, now);
+                if explain {
+                    explain_parts.insert(id.clone(), (b, cw));
+                }
+                *score *= 1.0 + b.unwrap_or(0.0) + cw;
             }
             // 降序稳定重排：平手保持融合序（a 路 BM25 在前）
             entries.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -480,7 +528,9 @@ impl Lingtai {
         order.truncate(limit);
 
         // 组装 SearchHit：score 取（加权后的）融合分；snippet 优先 BM25 高亮，
-        // 纯向量命中的条目取正文前 100 字作纯文本摘要
+        // 纯向量命中的条目取正文前 100 字作纯文本摘要；explain 请求时附
+        // 分路贡献分解（M11，R-M11-3——恒等式 final = rrf×(1+boost?+cw)，
+        // 权重关/候选缺项时因子按缺失/0 形态如实呈现）
         let bm25_by_id: HashMap<&str, &SearchHit> =
             bm25.iter().map(|h| (h.id.as_str(), h)).collect();
         let mut hits = Vec::with_capacity(order.len());
@@ -493,10 +543,19 @@ impl Lingtai {
                     .map(|m| excerpt_plain(&m.body))
                     .unwrap_or_default(),
             };
+            let explanation = explain.then(|| HitExplain {
+                bm25_rank: bm25_rank.get(id.as_str()).copied(),
+                vec_rank: vec_rank.get(id).copied(),
+                rrf: rrf_by_id.get(id).copied().unwrap_or(0.0),
+                recency_boost: explain_parts.get(id).and_then(|(b, _)| *b),
+                confidence_w: explain_parts.get(id).map(|(_, cw)| *cw).unwrap_or(0.0),
+                final_score: score,
+            });
             hits.push(SearchHit {
                 id: id.clone(),
                 score,
                 snippet,
+                explain: explanation,
             });
         }
         // M5-T1：命中 id 异步回写 last_accessed_at（收口点——REST search /
@@ -517,16 +576,28 @@ impl Lingtai {
     /// 重排）；窗不窄于融合路两路召回（[`HYBRID_RECALL`]）即与 hybrid
     /// 加权口径对称，上限钳制防全表。全 0 权重 reweight 恒等 → 窗内序
     /// 即 BM25 序、截断后与旧行为一致（limit ≤ 上限时逐位不变）。
+    /// explain 分解（M11）：rrf = 原始 BM25 分、bm25_rank 取行过滤前
+    /// 的窗口序（被滤条目不出现，A3）。
     async fn pure_bm25_weighted(
         &self,
         q: &str,
         f: &MemFilter,
         view: Option<&ScopeView>,
         limit: usize,
+        explain: bool,
     ) -> Result<Vec<SearchHit>> {
         let mult = if view.is_some() { 3 } else { 1 };
         let window = BM25_WEIGHT_WINDOW_CAP.min(limit.max(HYBRID_RECALL).saturating_mul(mult));
         let mut hits = self.search(q, f, window)?;
+        // 行过滤前快照（explain 用）：BM25 路真排名（1 起）与原始分
+        let pure_ctx: HashMap<String, (u32, f32)> = if explain {
+            hits.iter()
+                .enumerate()
+                .map(|(i, h)| (h.id.clone(), ((i + 1) as u32, h.score)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         // 行过滤先于加权与截断（M10-TA2）：scope 判定需候选元数据——
         // 加载失败即检索失败（fail-closed，不得放行未过滤结果）
         if let Some(view) = view {
@@ -542,53 +613,83 @@ impl Lingtai {
                     .is_some_and(|s| view.is_visible(s))
             });
         }
-        let mut hits = self.reweight_hits(hits, f).await;
+        let mut hits = self.reweight_hits(hits, f, &pure_ctx, explain).await;
         hits.truncate(limit);
         self.touch_hits_async(&hits);
         Ok(hits)
     }
 
-    /// 单条加权：`base * (1 + recency_boost + w_c·conf)`（M5-T1）。
-    /// 记忆不在候选集（索引与底账瞬时不一致的防御路径）→ 原分返回；
-    /// 从未访问（`last_accessed_at` 为 NULL 或不可解析）→ recency 按
-    /// 衰减到底处理（boost=0，无信号不加成）。
-    fn weighted_of(
+    /// 单条加权因子分解（M5-T1 公式 `base * (1 + recency_boost + w_c·conf)`
+    /// 的部件形态，M11 起供 explain 与两路加权共用）：
+    /// - 记忆不在候选集（索引与底账瞬时不一致的防御路径）→ `(None, 0)`
+    ///   （final = base，因子按缺失/0 呈现）；
+    /// - 从未访问（`last_accessed_at` NULL/不可解析）或 recency 因子关
+    ///   （w_r≤0 或 τ≤0）→ `None`（无信号不加成，与 [`vector::recency_boost`]
+    ///   对 INFINITY 天的 0.0 结果数值等价——恒等式两侧一致）；
+    /// - confidence 贡献 `w_c·conf`（w_c=0 → 0，恒在场）。
+    fn weight_parts(
         m: Option<&Memory>,
-        base: f32,
         w: &SearchWeights,
         now: chrono::DateTime<chrono::Utc>,
-    ) -> f32 {
+    ) -> (Option<f32>, f32) {
         let Some(m) = m else {
-            return base;
+            return (None, 0.0);
         };
         let boost = if w.recency_enabled() {
-            let days_ago = m
-                .last_accessed_at
+            m.last_accessed_at
                 .as_deref()
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .map(|t| {
-                    (now - t.with_timezone(&chrono::Utc)).num_milliseconds() as f64 / 86_400_000.0
+                    let days_ago = (now - t.with_timezone(&chrono::Utc)).num_milliseconds() as f64
+                        / 86_400_000.0;
+                    recency_boost(days_ago, w.recency_weight, w.recency_tau_days) as f32
                 })
-                .unwrap_or(f64::INFINITY);
-            recency_boost(days_ago, w.recency_weight, w.recency_tau_days)
         } else {
-            0.0
+            None
         };
-        weighted_score(
-            base,
-            m.confidence as f32,
-            boost as f32,
-            w.confidence_weight as f32,
-        )
+        let cw = w.confidence_weight as f32 * m.confidence as f32;
+        (boost, cw)
     }
 
     /// 纯 BM25 路径的加权重排（M5-T1 一致性）：按 MemFilter 拉候选元数据
     /// （confidence / last_accessed_at）乘因子后稳定降序。全 0 或空命中 →
-    /// 原样返回（零额外开销）；元数据加载失败 → warn 降级为不加权
-    /// （检索绝不因加权元数据缺失而失败——降级铁则）。
-    async fn reweight_hits(&self, mut hits: Vec<SearchHit>, f: &MemFilter) -> Vec<SearchHit> {
+    /// 原样返回（零额外开销；explain 请求时仍附分解——rrf=原分、因子
+    /// 缺失/0）；元数据加载失败 → warn 降级为不加权（检索绝不因加权
+    /// 元数据缺失而失败——降级铁则）。`pure_ctx` 为行过滤前的
+    /// (bm25_rank, 原始分) 快照（M11 explain：排名反映 BM25 路真实序，
+    /// 被滤条目不出现）。
+    async fn reweight_hits(
+        &self,
+        mut hits: Vec<SearchHit>,
+        f: &MemFilter,
+        pure_ctx: &HashMap<String, (u32, f32)>,
+        explain: bool,
+    ) -> Vec<SearchHit> {
         let weights = *self.search_weights.read().unwrap();
-        if weights.all_disabled() || hits.is_empty() {
+        if hits.is_empty() {
+            return hits;
+        }
+        let attach = |h: &mut SearchHit, rank: u32, rrf: f32, b: Option<f32>, cw: f32| {
+            if !explain {
+                return;
+            }
+            h.explain = Some(HitExplain {
+                bm25_rank: Some(rank),
+                vec_rank: None,
+                rrf,
+                recency_boost: b,
+                confidence_w: cw,
+                final_score: h.score,
+            });
+        };
+        if weights.all_disabled() {
+            for (i, h) in hits.iter_mut().enumerate() {
+                let (rank, rrf) = pure_ctx
+                    .get(&h.id)
+                    .copied()
+                    .unwrap_or(((i + 1) as u32, h.score));
+                attach(h, rank, rrf, None, 0.0);
+            }
             return hits;
         }
         match self.load_candidates(f).await {
@@ -596,13 +697,15 @@ impl Lingtai {
                 let by_id: HashMap<&str, &Memory> =
                     candidates.iter().map(|m| (m.id.as_str(), m)).collect();
                 let now = chrono::Utc::now();
-                for h in &mut hits {
-                    h.score = Self::weighted_of(
-                        by_id.get(h.id.as_str()).copied(),
-                        h.score,
-                        &weights,
-                        now,
-                    );
+                for (i, h) in hits.iter_mut().enumerate() {
+                    let (b, cw) =
+                        Self::weight_parts(by_id.get(h.id.as_str()).copied(), &weights, now);
+                    let (rank, rrf) = pure_ctx
+                        .get(&h.id)
+                        .copied()
+                        .unwrap_or(((i + 1) as u32, h.score));
+                    h.score = rrf * (1.0 + b.unwrap_or(0.0) + cw);
+                    attach(h, rank, rrf, b, cw);
                 }
                 // 降序稳定重排：平手保持 BM25 序
                 hits.sort_by(|a, b| {
@@ -615,6 +718,13 @@ impl Lingtai {
             Err(e) => {
                 tracing::warn!(error = %e,
                     "weighted ranking metadata unavailable; keeping BM25 order");
+                for (i, h) in hits.iter_mut().enumerate() {
+                    let (rank, rrf) = pure_ctx
+                        .get(&h.id)
+                        .copied()
+                        .unwrap_or(((i + 1) as u32, h.score));
+                    attach(h, rank, rrf, None, 0.0);
+                }
                 hits
             }
         }
@@ -2493,6 +2603,223 @@ mod hybrid_tests {
         assert!(
             hits.iter().any(|h| h.id == alice_only.id),
             "显式 ACL 行授权的条目应可见"
+        );
+    }
+
+    // ---- M11（R-M11-2）：scope 尾星前缀——hybrid 检索面（含行级 ACL 组合） ----
+
+    /// hybrid 前缀：BM25 与向量两路同语义收口子树；纯星 Invalid；
+    /// 行级可见版（view）与前缀正交组合——前缀扩候选、逐行照判。
+    #[tokio::test]
+    async fn hybrid_scope_prefix_subtree_and_acl_combination() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        // 语料：team:eng 父 + 子 + 兄弟 + personal:alice（向量近查询、
+        // 零 BM25 词重叠——只能经向量路浮现）
+        let mut ids = Vec::new();
+        for (i, sc) in ["team:eng", "team:eng:be", "team:ops", "personal:alice"]
+            .into_iter()
+            .enumerate()
+        {
+            let m = lt
+                .add(sem(
+                    None,
+                    &format!("连接经常耗尽的前缀正文编号{i:02}，内容互异"),
+                    sc,
+                ))
+                .await
+                .unwrap();
+            lt.store
+                .upsert_vector(&m.id, 2, &[0.9 - i as f32 * 0.05, 0.1])
+                .await
+                .unwrap();
+            ids.push((m.id, sc));
+        }
+        let server = query_embedding_server().await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        // 前缀 team:eng*：BM25 命中 + 向量路都只收口子树（兄弟/他人不含）
+        let f = MemFilter {
+            scope: Some("team:eng*".into()),
+            ..MemFilter::default()
+        };
+        let hits = lt.hybrid_search("连接 耗尽", &f, 10).await.unwrap();
+        let got: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        for (id, sc) in &ids {
+            let in_subtree = sc.starts_with("team:eng");
+            assert_eq!(
+                got.contains(&id.as_str()),
+                in_subtree,
+                "{sc} 命中={}\n{got:?}",
+                got.contains(&id.as_str())
+            );
+        }
+
+        // 纯星 → Invalid（400 语义）
+        let f = MemFilter {
+            scope: Some("*".into()),
+            ..MemFilter::default()
+        };
+        let err = lt.hybrid_search("连接", &f, 10).await.unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::model::CoreError>().is_some(),
+            "纯星应 CoreError：{err:#}"
+        );
+
+        // 行级 ACL 组合（preflight A2）：bob 视角 `team:*`——team 子树可见
+        // 全数返回（前缀扩候选 + 非 personal 逐行放行）
+        let view = crate::backend::ScopeView::new("bob", Vec::new());
+        let f = MemFilter {
+            scope: Some("team:*".into()),
+            ..MemFilter::default()
+        };
+        let hits = lt
+            .hybrid_search_visible("连接 耗尽", &f, &view, 10)
+            .await
+            .unwrap();
+        for (id, sc) in &ids {
+            assert_eq!(
+                hits.iter().any(|h| &h.id == id),
+                sc.starts_with("team:"),
+                "view+前缀组合：{sc}"
+            );
+        }
+    }
+
+    // ---- M11（R-M11-3）：检索可解释（explain 分解 + 恒等式） ----
+
+    /// 融合路恒等式：`final = rrf × (1 + recency_boost? + confidence_w)`，
+    /// 与 M5-T1 加权公式 `rrf×(1 + w_r·exp(-days/τ) + w_c·conf)` 一致核对。
+    /// 语料复用 tie_seed（A 仅 BM25 路 rank1、B 仅向量路 rank1 → 各
+    /// rrf = 1/61）；B 被 get 刷新（recency 在场）、A 从未访问（缺失形态）。
+    #[tokio::test]
+    async fn explain_identity_fused_path() {
+        let (lt, _dir, a_id, b_id) = tie_seed_fused(0.9, 0.9).await;
+        lt.set_search_weights(crate::vector::SearchWeights {
+            recency_weight: 0.2,
+            confidence_weight: 0.2,
+            recency_tau_days: 30.0,
+        });
+        let _ = lt.get(&b_id).await.unwrap(); // 只触 B
+
+        let hits = lt
+            .hybrid_search_explain(QUERY, &MemFilter::default(), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|h| h.explain.is_some()), "全部附分解");
+        for h in &hits {
+            let e = h.explain.as_ref().unwrap();
+            // 恒等式（1e-5 容差）
+            let lhs = e.final_score;
+            let rhs = e.rrf * (1.0 + e.recency_boost.unwrap_or(0.0) + e.confidence_w);
+            assert!(
+                (lhs - rhs).abs() < 1e-5,
+                "恒等式破坏：{e:?}（final {lhs} vs {rhs}）"
+            );
+            // final 与命中分一致
+            assert!((e.final_score - h.score).abs() < 1e-6);
+            // rrf = 两路各 1/61（rank1 + rank1）
+            assert!((e.rrf - 1.0 / 61.0).abs() < 1e-6, "rrf 应为 1/61：{e:?}");
+        }
+        let by = |id: &str| {
+            hits.iter()
+                .find(|h| h.id == id)
+                .unwrap()
+                .explain
+                .clone()
+                .unwrap()
+        };
+        let (ea, eb) = (by(&a_id), by(&b_id));
+        // A：BM25 路 rank1、向量路缺席；从未访问 → recency_boost 缺失
+        assert_eq!(ea.bm25_rank, Some(1));
+        assert_eq!(ea.vec_rank, None, "A 不在向量路 → 字段缺失");
+        assert_eq!(ea.recency_boost, None, "从未访问 → 字段缺失");
+        assert!((ea.confidence_w - 0.2 * 0.9).abs() < 1e-6);
+        // B：向量路 rank1、BM25 路缺席；刚访问 → boost = w_r·exp(0) = 0.2
+        assert_eq!(eb.vec_rank, Some(1));
+        assert_eq!(eb.bm25_rank, None, "B 零 BM25 词重叠 → 字段缺失");
+        assert!((eb.recency_boost.unwrap() - 0.2).abs() < 1e-6);
+        assert!((eb.confidence_w - 0.2 * 0.9).abs() < 1e-6);
+        // 手算复核 final（B：1/61×(1+0.2+0.18)；A：1/61×(1+0.18)）
+        assert!((eb.final_score - (1.0 / 61.0) * 1.38).abs() < 1e-5);
+        assert!((ea.final_score - (1.0 / 61.0) * 1.18).abs() < 1e-5);
+    }
+
+    /// 降级路（无 embedder，纯 BM25）：vec_rank 恒缺失；bm25_rank 在场
+    /// （BM25 路真序）；从未访问 → recency_boost 缺失；恒等式保持。
+    #[tokio::test]
+    async fn explain_degraded_pure_bm25_shape() {
+        let (lt, _dir, a_id, b_id) = bm25_tie_seed(0.9).await;
+        lt.set_search_weights(crate::vector::SearchWeights {
+            recency_weight: 0.2,
+            confidence_weight: 0.2,
+            recency_tau_days: 30.0,
+        });
+        let _ = lt.get(&b_id).await.unwrap(); // 只触 B
+
+        let hits = lt
+            .hybrid_search_explain("连接 耗尽", &MemFilter::default(), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        let mut ranks: Vec<u32> = Vec::new();
+        for h in &hits {
+            let e = h.explain.as_ref().unwrap();
+            assert_eq!(e.vec_rank, None, "无 embedder → 向量路字段恒缺失");
+            ranks.push(e.bm25_rank.expect("纯 BM25 路 rank 在场"));
+            let rhs = e.rrf * (1.0 + e.recency_boost.unwrap_or(0.0) + e.confidence_w);
+            assert!((e.final_score - rhs).abs() < 1e-5, "恒等式：{e:?}");
+            // rrf = 原始 BM25 分（加权前）
+            assert!(e.rrf > 0.0);
+            assert!((e.confidence_w - 0.2 * 0.9).abs() < 1e-6);
+        }
+        ranks.sort_unstable();
+        assert_eq!(ranks, vec![1, 2], "bm25_rank 覆盖 1..=2（真序）");
+        // B（刚访问）反超在前、A（从未访问）recency 缺失
+        assert_eq!(hits[0].id, b_id);
+        assert_eq!(
+            hits.iter()
+                .find(|h| h.id == a_id)
+                .unwrap()
+                .explain
+                .as_ref()
+                .unwrap()
+                .recency_boost,
+            None
+        );
+        assert!((hits[0].explain.as_ref().unwrap().recency_boost.unwrap() - 0.2).abs() < 1e-6);
+    }
+
+    /// 权重全 0（门面缺省）：final = rrf = score、recency_boost 缺失、
+    /// confidence_w = 0——恒等式平凡成立；无请求（hybrid_search）时
+    /// explain 恒 None（wire 零变化）。
+    #[tokio::test]
+    async fn explain_weights_off_and_default_none() {
+        let (lt, _dir, _a, _b) = bm25_tie_seed(0.9).await;
+        let hits = lt
+            .hybrid_search_explain("连接 耗尽", &MemFilter::default(), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        for h in &hits {
+            let e = h.explain.as_ref().unwrap();
+            assert_eq!(e.recency_boost, None, "因子关 → 缺失");
+            assert_eq!(e.confidence_w, 0.0, "w_c=0 → 0（恒在场）");
+            assert_eq!(e.vec_rank, None);
+            assert!((e.final_score - e.rrf).abs() < 1e-6, "final = rrf");
+            assert!((e.final_score - h.score).abs() < 1e-6);
+        }
+        // 同权重同查询：无 explain 请求 → None（响应形状零变化的数据源）
+        let plain = lt
+            .hybrid_search("连接 耗尽", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert!(plain.iter().all(|h| h.explain.is_none()));
+        // id 序与 explain 版一致（分解不改变检索行为）
+        assert_eq!(
+            plain.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>()
         );
     }
 
