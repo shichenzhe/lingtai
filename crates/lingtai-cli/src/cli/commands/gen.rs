@@ -6,11 +6,15 @@
 //!   `status=active`、`limit=200`；`--scope` 省略时**整个 query 参数不传**
 //!   （端点对空串参数报 400——绝不传空串；CLI 侧把空白 scope 归一为省略）。
 //! - agents-md：单文件，`## 规则（semantic）` / `## 流程（procedural）`
-//!   两分节，空节写「（无）」；0 条仍写文件。
+//!   两分节，空节写「（无）」；0 条仍写文件。M13-TB 起头部另含
+//!   `## 最近会话摘要（L0·未经审核）` 段——`GET /api/l0` 成功才包含
+//!   （404/503/请求失败 → 降级省段不阻塞其余段，stderr 一行提示；
+//!   零 transcripts 的空摘要同样无该段——缺省空库输出与 M13 前逐字节
+//!   一致）。**cursor-rules 目标不拉 L0、不加该段**（spec §12.9-2）。
 //! - cursor-rules：每条一文件 `<out>/lingtai-<id>.md`（frontmatter 仅
 //!   `description` 一键，无 paths 无 triggers）；0 条不建目录。
 //! - 服务端定位与 doctor 同链：`resolve_client`（`LINGTAI_URL` env >
-//!   `~/.lingtai/config.toml` > 默认）+ 两次请求共享一个超时 Client。
+//!   `~/.lingtai/config.toml` > 默认）+ 全部请求共享一个超时 Client。
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -90,12 +94,26 @@ pub(crate) async fn run(
 
     match target {
         GenTarget::AgentsMd => {
+            // L0 段（M13-TB）：best-effort 拉取——失败（含 404 开关关 /
+            // 503 LLM 失败 / 网络错）降级省段，绝不阻塞其余段（spec
+            // §12.9-2 降级路径；端点语义见 serve l0 模块）
+            let l0 = match fetch_l0(&http, base).await {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    eprintln!("提示：L0 会话摘要不可用（{e:#}），本次生成不含该段");
+                    None
+                }
+            };
             let path = out.unwrap_or_else(|| PathBuf::from(DEFAULT_AGENTS_MD));
-            std::fs::write(&path, render_agents_md(&semantic, &procedural, scope))
-                .with_context(|| format!("写 {} 失败", path.display()))?;
+            std::fs::write(
+                &path,
+                render_agents_md(&semantic, &procedural, scope, l0.as_ref()),
+            )
+            .with_context(|| format!("写 {} 失败", path.display()))?;
             println!("已生成 {}（{} 条 active 记忆）", path.display(), total);
         }
         GenTarget::CursorRules => {
+            // cursor rules 不加 L0（spec §12.9-2）——连请求都不发
             let dir = out.unwrap_or_else(|| PathBuf::from(DEFAULT_CURSOR_RULES_DIR));
             let paths = write_cursor_rules(&semantic, &procedural, &dir)?;
             for p in &paths {
@@ -144,11 +162,36 @@ async fn fetch_active(
         .with_context(|| format!("decode /api/memories response (type={type_})"))
 }
 
-/// agents-md 全文：头部 + 元信息行 + 规则/流程两分节（空节写「（无）」）。
+/// L0 会话摘要（`GET /api/l0` 的消费面——`generated_at`/`cached` 键
+/// 忽略，只取正文）。
+#[derive(serde::Deserialize, Debug)]
+pub(crate) struct L0Summary {
+    pub(crate) summary: String,
+}
+
+/// `GET /api/l0` → L0 摘要（M13-TB）。失败即 `Err`（网络错 / 非 2xx /
+/// 解码失败）——调用方降级省段，不阻塞生成。
+async fn fetch_l0(http: &reqwest::Client, base: &reqwest::Url) -> Result<L0Summary> {
+    let url = base.join("/api/l0").context("join /api/l0")?;
+    let resp = http.get(url).send().await.context("GET /api/l0")?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        bail!("GET /api/l0 failed: {status}: {body}");
+    }
+    resp.json::<L0Summary>()
+        .await
+        .context("decode /api/l0 response")
+}
+
+/// agents-md 全文：头部 + 元信息行 + L0 段（可选，M13-TB）+ 规则/流程
+/// 两分节（空节写「（无）」）。`l0` 为 None 或空摘要时**不追加任何字节**
+/// ——与 M13 前的输出逐字节一致（零 transcripts 的零漂移铁则）。
 pub(crate) fn render_agents_md(
     semantic: &[MemoryDto],
     procedural: &[MemoryDto],
     scope: Option<&str>,
+    l0: Option<&L0Summary>,
 ) -> String {
     let mut md = String::new();
     md.push_str("# LingTai Agent Memories\n");
@@ -157,6 +200,9 @@ pub(crate) fn render_agents_md(
         scope.unwrap_or("all scopes"),
         semantic.len() + procedural.len()
     ));
+    if let Some(summary) = l0.map(|l| l.summary.trim()).filter(|s| !s.is_empty()) {
+        md.push_str(&format!("\n## 最近会话摘要（L0·未经审核）\n\n{summary}\n"));
+    }
     md.push_str(&section("## 规则（semantic）", semantic));
     md.push_str(&section("## 流程（procedural）", procedural));
     md
@@ -261,11 +307,15 @@ fn display_title(m: &MemoryDto) -> String {
 mod tests {
     use super::*;
     use lingtai_core::Lingtai;
+    use lingtai_core::llm::{ChatCfg, ChatClient};
     use lingtai_core::model::Memory;
-    use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+    use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory, NewTranscript};
     use lingtai_mcp::{DirectBackend, MemServer};
+    use lingtai_serve::l0::GenState;
     use lingtai_serve::{AppState, build_router};
     use std::sync::Arc;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// 播种一条记忆（title/body/scope/type/status 精确可控）。
     fn mem(
@@ -292,6 +342,15 @@ mod tests {
     /// （同 doctor 测试的先例：走真实 HTTP 的一律起真 listener）。记忆播种经
     /// 共享的 `Lingtai` 门面（ui_state 同款），active/pending 精确可控。
     async fn spawn_serve(lt: Arc<Lingtai>) -> reqwest::Url {
+        spawn_serve_with_gen(lt, lingtai_serve::l0::GenState::default()).await
+    }
+
+    /// 同 [`spawn_serve`]，但显式注入 `/api/l0` 运行态（M13-TB 的 L0 段
+    /// 测试用——chat 指向 wiremock / 关开关等）。
+    async fn spawn_serve_with_gen(
+        lt: Arc<Lingtai>,
+        l0: lingtai_serve::l0::GenState,
+    ) -> reqwest::Url {
         let backend = Arc::new(DirectBackend {
             lt: Arc::clone(&lt),
             default_scope: "personal:default".into(),
@@ -299,7 +358,7 @@ mod tests {
         let app = build_router(AppState {
             lt,
             governance: lingtai_serve::governance::GovernanceGate::default(),
-            l0: lingtai_serve::l0::GenState::default(),
+            l0,
             mcp: MemServer {
                 backend,
                 default_scope: "personal:default".into(),
@@ -566,7 +625,7 @@ mod tests {
             None,
             "没有标题的长正文，前 30 字作为展示标题使用。",
         );
-        let md = render_agents_md(&[m], &[], None);
+        let md = render_agents_md(&[m], &[], None, None);
         assert!(
             md.contains("### 没有标题的长正文，前 30 字作为展示标题使用。"),
             "{md}"
@@ -642,7 +701,7 @@ mod tests {
             Some("标题第一行\n标题第二行\r\n标题第三行"),
             "正文内容超过十个字符。",
         );
-        let md = render_agents_md(std::slice::from_ref(&m), &[], None);
+        let md = render_agents_md(std::slice::from_ref(&m), &[], None, None);
         assert!(md.contains("### 标题第一行 标题第二行 标题第三行"), "{md}");
         assert!(!md.contains("标题第一行\n"), "标题行内不得残留换行：{md}");
 
@@ -662,7 +721,7 @@ mod tests {
             None,
             "首行标题\n\n次行内容也算进前三十个字符里了呀",
         );
-        let md2 = render_agents_md(&[m2], &[], None);
+        let md2 = render_agents_md(&[m2], &[], None, None);
         assert!(
             md2.contains("### 首行标题 次行内容也算进前三十个字符里了呀"),
             "{md2}"
@@ -744,5 +803,197 @@ mod tests {
             "0 条重生成也必须清幽灵规则"
         );
         assert!(dir.path().join("keep.md").exists());
+    }
+
+    // ---- M13-TB：L0 段（AGENTS_MD 头部；cursor rules 不加） ----
+
+    async fn seed_transcript(lt: &Lingtai, session: &str, content: &str) {
+        lt.store
+            .upsert_transcript(&NewTranscript {
+                machine: "mac-1".into(),
+                project: "lingtai".into(),
+                session_id: session.into(),
+                agent: "claude-code".into(),
+                content: content.into(),
+            })
+            .await
+            .unwrap();
+    }
+
+    /// 假 chat：`/chat/completions` 恒回 `content`（200），返回接好线的
+    /// GenState（chat 在位）。
+    async fn gen_with_chat(content: &str) -> GenState {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": content}}]
+            })))
+            .mount(&server)
+            .await;
+        GenState {
+            chat: Some(std::sync::Arc::new(
+                ChatClient::new(&ChatCfg {
+                    base_url: server.uri(),
+                    model: "test-chat-model".into(),
+                    api_key: None,
+                })
+                .unwrap(),
+            )),
+            ..GenState::default()
+        }
+    }
+
+    /// L0 段在头部：`## 最近会话摘要（L0·未经审核）` 位于规则分节之前、
+    /// 正文为端点返回的摘要；cursor rules 目标不加该段。
+    #[tokio::test]
+    async fn agents_md_includes_l0_head_section_when_endpoint_succeeds() {
+        let data = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        seed(&lt).await;
+        seed_transcript(&lt, "s-1", "会话内容：讨论了迁移方案。").await;
+        let base = spawn_serve_with_gen(
+            Arc::clone(&lt),
+            gen_with_chat("会话要点一：迁移方案敲定。\n会话要点二：回滚脚本就绪。").await,
+        )
+        .await;
+
+        let out = data.path().join("AGENTS.md");
+        run(GenTarget::AgentsMd, Some(out.clone()), None, &base, None)
+            .await
+            .unwrap();
+        let md = std::fs::read_to_string(&out).unwrap();
+        let l0_at = md.find("## 最近会话摘要（L0·未经审核）").expect(&md);
+        let rules_at = md.find("## 规则（semantic）").expect(&md);
+        assert!(l0_at < rules_at, "L0 段在规则分节之前：{md}");
+        assert!(md.contains("会话要点一：迁移方案敲定。"), "{md}");
+        assert!(md.contains("会话要点二：回滚脚本就绪。"), "{md}");
+        assert!(
+            md.contains("### 包管理器统一用 pnpm"),
+            "其余段不受影响：{md}"
+        );
+
+        // cursor rules 不加 L0（spec §12.9-2）：文件正文不得含该段
+        let rules = data.path().join("rules");
+        run(
+            GenTarget::CursorRules,
+            Some(rules.clone()),
+            None,
+            &base,
+            None,
+        )
+        .await
+        .unwrap();
+        for entry in std::fs::read_dir(&rules).unwrap() {
+            let content = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            assert!(
+                !content.contains("L0·未经审核"),
+                "cursor rules 不加 L0：{content}"
+            );
+        }
+    }
+
+    /// 降级路径：503（LLM 失败）与 404（`[gen] l0 = false`）→ 无该段、
+    /// 其余段照常生成、run() 返回 Ok（不阻塞）。
+    #[tokio::test]
+    async fn agents_md_l0_degrades_on_503_and_404_without_blocking() {
+        let data = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        seed(&lt).await;
+        seed_transcript(&lt, "s-1", "有 transcripts 才会真的打到 LLM。").await;
+
+        // 503：chat 在位但上游 5xx
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("upstream down"))
+            .mount(&server)
+            .await;
+        let gen_503 = GenState {
+            chat: Some(Arc::new(
+                ChatClient::new(&ChatCfg {
+                    base_url: server.uri(),
+                    model: "test-chat-model".into(),
+                    api_key: None,
+                })
+                .unwrap(),
+            )),
+            ..GenState::default()
+        };
+        let base = spawn_serve_with_gen(Arc::clone(&lt), gen_503).await;
+        let out = data.path().join("a-503.md");
+        run(GenTarget::AgentsMd, Some(out.clone()), None, &base, None)
+            .await
+            .unwrap();
+        let md = std::fs::read_to_string(&out).unwrap();
+        assert!(!md.contains("L0·未经审核"), "503 → 降级省段：{md}");
+        assert!(
+            md.contains("### 包管理器统一用 pnpm"),
+            "其余段不受阻塞：{md}"
+        );
+
+        // 404：`[gen] l0 = false`（R-M13-6 配置性关停）
+        let gen_off = GenState {
+            l0: false,
+            ..GenState::default()
+        };
+        let base_off = spawn_serve_with_gen(Arc::clone(&lt), gen_off).await;
+        let out = data.path().join("a-404.md");
+        run(
+            GenTarget::AgentsMd,
+            Some(out.clone()),
+            None,
+            &base_off,
+            None,
+        )
+        .await
+        .unwrap();
+        let md = std::fs::read_to_string(&out).unwrap();
+        assert!(!md.contains("L0·未经审核"), "404 → 降级省段：{md}");
+        assert!(md.contains("## 流程（procedural）"), "其余段不受阻塞：{md}");
+    }
+
+    /// 零 transcripts 零漂移：缺省配置（l0 开、无 chat、空库）的 AGENTS_MD
+    /// 与 M13 前逐字节一致（空摘要形态不追加任何字节）。
+    #[tokio::test]
+    async fn empty_store_agents_md_byte_identical_to_pre_m13() {
+        let data = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let base = spawn_serve(lt).await;
+
+        let out = data.path().join("AGENTS.md");
+        run(GenTarget::AgentsMd, Some(out.clone()), None, &base, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "# LingTai Agent Memories\n> scope: all scopes ｜ 共 0 条\n\
+             \n## 规则（semantic）\n\n（无）\n\n## 流程（procedural）\n\n（无）\n",
+            "零 transcripts 的 AGENTS_MD 与 M13 前逐字节一致"
+        );
+    }
+
+    /// 纯渲染：Some(非空) → 段在头；Some(空白摘要) / None → 无段。
+    #[test]
+    fn render_l0_section_presence_rules() {
+        let m = dto(
+            "01AAAAAAAAAAAAAAAAAAAAAAAA",
+            Some("标题"),
+            "正文内容超过十个字符。",
+        );
+        let l0 = L0Summary {
+            summary: "  摘要正文。\n".into(),
+        };
+        let md = render_agents_md(std::slice::from_ref(&m), &[], None, Some(&l0));
+        assert!(
+            md.contains("## 最近会话摘要（L0·未经审核）\n\n摘要正文。\n"),
+            "{md}"
+        );
+        // 空白摘要 → 无段（零 transcripts 空形态同路径）
+        let blank = L0Summary {
+            summary: "   ".into(),
+        };
+        let md = render_agents_md(&[m], &[], None, Some(&blank));
+        assert!(!md.contains("L0"), "空白摘要不得出段：{md}");
     }
 }
