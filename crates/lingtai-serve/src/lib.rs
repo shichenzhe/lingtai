@@ -77,13 +77,18 @@ pub struct LlmCfg {
 /// 硬提议的未访问天数阈值，单键 0 = 关该级，两参全 0 = 整级关闭——
 /// 衰减级纯规则无 LLM，未配置 `llm.chat` 时也照常运行）。
 /// M11 起接 `redact`（四级 LLM 管道敏感信息双重过滤，R-M11-1：输入侧
-/// +产出 body；decay 无 LLM 不接；false = 直通）。
+/// +产出 body；decay 无 LLM 不接；false = 直通）。M12-TB 起接 `profile`
+/// （画像级开关，缺省开——聚合 `personal:<default_user>` 的 user/feedback
+/// 型 active 记忆归纳画像，见 lingtai-dream profile 模块）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default)]
 pub struct DreamCfg {
     /// 调度间隔（秒）；钳 ≥1。
     pub schedule_secs: u64,
-    /// 无归属 transcript 编码出的记忆的默认 scope 用户（`personal:<user>`）。
+    /// 无归属 transcript 编码出的记忆的默认 scope 用户（`personal:<user>`）；
+    /// M12 画像级同用此键——聚合 `personal:<default_user>` 的 user/feedback
+    /// 记忆并落 `lt:profile:<default_user>` 画像（spec §12.8-4 的
+    /// default_user 口径；缺省 "default"）。
     pub default_user: String,
     /// 纠错级每轮随机抽查条数（无水位，每轮独立抽样；0 = 关闭纠错级）。
     pub audit_sample: usize,
@@ -102,6 +107,11 @@ pub struct DreamCfg {
     /// transcript/记忆文本与产出的 memory body 双重过滤（命中计报告
     /// `redacted`）；false = 直通。**缺省 true**（安全默认）。
     pub redact: bool,
+    /// 画像级开关（M12-TB，spec §12.8-4）：true = merge 后同轮跑画像
+    /// 归纳（聚合 personal:<default_user> 的 user/feedback 型 active 记忆
+    /// → LLM 归纳 → lt:profile:<user> 单键 upsert 的 pending user 型画像）；
+    /// false = 跳过。**缺省 true**。
+    pub profile: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -250,6 +260,7 @@ impl Default for DreamCfg {
             decay_soft_days: 90,
             decay_hard_days: 180,
             redact: true,
+            profile: true,
         }
     }
 }
@@ -350,7 +361,7 @@ pub fn log_llm_capabilities(cfg: &ServeConfig) {
             tracing::info!(model = %c.model, base_url = %c.base_url, "llm.chat ready");
         }
         None => {
-            tracing::warn!("dream LLM 四级将跳过：未配置 llm.chat（衰减级无 LLM 依赖，照常运行）")
+            tracing::warn!("dream LLM 五级将跳过：未配置 llm.chat（衰减级无 LLM 依赖，照常运行）")
         }
     }
     match &cfg.llm.embedding {

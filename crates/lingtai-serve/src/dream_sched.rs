@@ -1,25 +1,29 @@
-//! dream 调度器（M2-4/M2-5/M5-T2/M5-T3/M7）：周期触发编码级
+//! dream 调度器（M2-4/M2-5/M5-T2/M5-T3/M7/M12-TB）：周期触发编码级
 //! [`lingtai_dream::encode_pass`]、纠错级 [`lingtai_dream::audit_pass`]、
 //! 升级级 [`lingtai_dream::upgrade_pass`]、归并级
-//! [`lingtai_dream::merge_pass`] 与衰减级 [`lingtai_dream::decay_pass`]
-//! （encode → audit → upgrade → merge → decay 同轮先后执行；audit 无
-//! 水位、每轮独立抽查 `audit_sample` 条；upgrade 无水位、每轮取最近
-//! `upgrade_scan` 条 active episodic 窗口；merge 无水位、每轮取最近
-//! `merge_scan` 条 active 记忆窗口；decay 纯规则无 LLM、按 dream_state
+//! [`lingtai_dream::merge_pass`]、画像级 [`lingtai_dream::profile_pass`]
+//! 与衰减级 [`lingtai_dream::decay_pass`]（encode → audit → upgrade →
+//! merge → profile → decay 同轮先后执行；audit 无水位、每轮独立抽查
+//! `audit_sample` 条；upgrade 无水位、每轮取最近 `upgrade_scan` 条
+//! active episodic 窗口；merge 无水位、每轮取最近 `merge_scan` 条
+//! active 记忆窗口；profile 无轮询水位、以 dream_state `pf:<user>` 输入
+//! 水位稳态跳过（输入未动零重送）；decay 纯规则无 LLM、按 dream_state
 //! `decay_cursor` 水位每轮钳 500 条扫超龄窗口（批满推进、扫尽回卷，
 //! M8-T3 R-M8-4））。
 //!
 //! 稳态安静（M6）：merge 的 near_miss 对（`nm:`）与被否决对（`mj:`）、
 //! upgrade 的 false 簇（`ug:`）均记忆化进 dream_state——成员未变的轮次
 //! 整对/整簇剔除，全零报告不落事件、不出 info 日志，零重送 LLM。衰减级
-//! 同口径：地板短路纯计数与被否决硬提议跳过的稳态轮不落事件。
+//! 与画像级同口径：地板短路纯计数与被否决硬提议跳过的稳态轮不落事件；
+//! 画像输入水位未动的轮次整级安静跳过。
 //!
-//! 降级铁则：未配置 `llm.chat`（或配置非法）→ LLM 四级（encode/audit/
-//! upgrade/merge）跳过；**衰减级无 LLM 依赖、照常运行**（M7）——仅当
-//! 无 chat 且衰减级两参全 0 时调度器才起一次 warn 后直接返回（进程生命
+//! 降级铁则：未配置 `llm.chat`（或配置非法）→ LLM 五级（encode/audit/
+//! upgrade/merge/profile）跳过；**衰减级无 LLM 依赖、照常运行**（M7）——
+//! 仅当无 chat 且衰减级两参全 0 时调度器才起一次 warn 后直接返回（进程生命
 //! 周期内配置不变，不进入循环，绝不刷屏）。轮失败（ChatClient 整轮
 //! 不可达）→ warn，encode 水位不动，下一 tick 重试同一批；
-//! audit/upgrade/merge 无状态，下轮重新独立抽样/重扫窗口；decay 游标
+//! audit/upgrade/merge 无状态，下轮重新独立抽样/重扫窗口；profile 输入
+//! 水位只在归纳落定后推进（失败轮下轮重试同输入）；decay 游标
 //! （decay_cursor）同 encode 口径不动，重试同批。
 
 use std::sync::Arc;
@@ -45,6 +49,7 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
     let decay_soft_days = cfg.dream.decay_soft_days;
     let decay_hard_days = cfg.dream.decay_hard_days;
     let redact = cfg.dream.redact;
+    let profile = cfg.dream.profile;
     let schedule_secs = cfg.dream.schedule_secs.max(1);
     // 配置在进程生命周期内不变：客户端建一次复用；建不出来按"能力关闭"处理
     let chat: Option<Arc<ChatClient>> = cfg.llm.chat.as_ref().and_then(|c| {
@@ -69,7 +74,7 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                 }
                 tracing::warn!(
                     schedule_secs,
-                    "dream LLM 四级跳过：未配置 llm.chat；衰减级无 LLM 依赖、照常运行\
+                    "dream LLM 五级跳过：未配置 llm.chat；衰减级无 LLM 依赖、照常运行\
                      （单次提示；配置后重启生效）"
                 );
                 None
@@ -84,6 +89,7 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
             decay_soft_days,
             decay_hard_days,
             redact,
+            profile,
             "dream scheduler started"
         );
         let mut ticker = tokio::time::interval(Duration::from_secs(schedule_secs));
@@ -166,6 +172,31 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                         error = %e,
                         "dream merge pass failed; stateless — rescan next tick"
                     ),
+                }
+                // 画像级（M12-TB，第六级）：归并后同轮——聚合 default_user
+                // 的 user/feedback active 记忆归纳画像（profile=false 跳过；
+                // 输入水位未动的稳态轮 pass 内部安静返回全零报告）
+                if profile {
+                    match lingtai_dream::profile_pass(Arc::clone(&lt), chat, &default_user, redact)
+                        .await
+                    {
+                        Ok(rep) if rep != lingtai_dream::ProfileReport::default() => {
+                            tracing::info!(
+                                memories_scanned = rep.memories_scanned,
+                                created = rep.created,
+                                updated = rep.updated,
+                                skipped_unchanged = rep.skipped_unchanged,
+                                skipped_llm_error = rep.skipped_llm_error,
+                                skipped_parse_fail = rep.skipped_parse_fail,
+                                "dream profile pass done"
+                            )
+                        }
+                        Ok(_) => {} // 无素材/输入未动的稳态轮：安静
+                        Err(e) => tracing::warn!(
+                            error = %e,
+                            "dream profile pass failed; stateless — redistill next tick"
+                        ),
+                    }
                 }
             }
             // 衰减级：merge 后同轮收尾（纯规则无 LLM——未配置 chat 也照跑，

@@ -1,0 +1,466 @@
+//! 画像级（profile_pass，M12-TB）行为测试：wiremock 假 chat 与 tempdir 库，
+//! 覆盖聚合输入正确性（scope/type/status/排除既有画像件）、产出 pending
+//! user 型画像（source 键正确）、幂等（内容不变不更新、版本链不动；输入
+//! 水位未动整轮安静跳过）、既有画像的版本链更新（恒 pending）、无
+//! user+feedback 型记忆时空报告（不触 LLM、不落事件）、LLM 失败分类
+//! （宕机 Err / HTTP 5xx / 坏 JSON）、请求形状与 dream.profile 事件。
+
+use std::sync::Arc;
+
+use lingtai_core::Lingtai;
+use lingtai_core::llm::{ChatCfg, ChatClient};
+use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
+use lingtai_dream::profile::{PROFILE_SYSTEM_PROMPT, profile_memo_key, profile_source};
+use lingtai_dream::{ProfileReport, profile_pass};
+use serde_json::json;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const PROFILE_JSON: &str =
+    "{\"profile\":\"偏好中文回复与简洁代码注释，重视迁移步骤完整性。\",\"tags\":[\"偏好\"]}";
+
+/// 假 chat：对 `/chat/completions` 恒回 `assistant_content`（200）。
+async fn chat_returning(assistant_content: &str) -> (MockServer, ChatClient) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant", "content": assistant_content}}]
+        })))
+        .mount(&server)
+        .await;
+    let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
+    (server, chat)
+}
+
+fn chat_cfg(base: &str) -> ChatCfg {
+    ChatCfg {
+        base_url: base.to_string(),
+        model: "test-chat-model".to_string(),
+        api_key: None,
+    }
+}
+
+/// 整轮不可达路径：端口 1 属特权端口且在临时端口范围之外，直连必拒绝。
+fn dead_chat() -> ChatClient {
+    ChatClient::new(&chat_cfg("http://127.0.0.1:1/v1"))
+        .unwrap()
+        .with_no_proxy()
+        .unwrap()
+}
+
+fn new_mem(type_: MemoryType, scope: &str, body: &str, status: MemoryStatus) -> NewMemory {
+    NewMemory {
+        type_,
+        scope: scope.into(),
+        title: None,
+        body: body.into(),
+        confidence: 0.7,
+        status,
+        tags: vec![],
+        sources: vec![],
+    }
+}
+
+/// 聚合面的典型播种：两合格（active user/feedback in personal:default）+
+/// 三不合格（类型/scope/状态各一）。
+async fn seed_mixture(lt: &Lingtai) -> Vec<Memory> {
+    let mut ok = Vec::new();
+    for (t, body) in [
+        (MemoryType::User, "用户偏好：回复一律用中文。"),
+        (MemoryType::Feedback, "反馈：迁移步骤要给完整命令。"),
+    ] {
+        ok.push(
+            lt.add(new_mem(t, "personal:default", body, MemoryStatus::Active))
+                .await
+                .unwrap(),
+        );
+    }
+    let _ = lt
+        .add(new_mem(
+            MemoryType::Episodic,
+            "personal:default",
+            "单次会话记录不该进画像。",
+            MemoryStatus::Active,
+        ))
+        .await
+        .unwrap();
+    let _ = lt
+        .add(new_mem(
+            MemoryType::User,
+            "personal:other",
+            "别人的库不进画像。",
+            MemoryStatus::Active,
+        ))
+        .await
+        .unwrap();
+    let _ = lt
+        .add(new_mem(
+            MemoryType::User,
+            "personal:default",
+            "待审条目未批准不进画像。",
+            MemoryStatus::Pending,
+        ))
+        .await
+        .unwrap();
+    ok
+}
+
+async fn profile_rows(lt: &Lingtai) -> Vec<Memory> {
+    lt.store
+        .list_memories(Some(&MemoryType::User), None, None, 100, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.sources.iter().any(|s| s == &profile_source("default")))
+        .collect()
+}
+
+async fn profile_event_count(lt: &Lingtai) -> usize {
+    lt.store
+        .list_recent_events(50)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|(_, kind, actor, _)| kind == "dream.profile" && actor == "dream")
+        .count()
+}
+
+/// 假 chat 收到的 user 消息全文（拼接全部请求体解析出的 user content）。
+async fn sent_user_messages(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|r| {
+            let v: serde_json::Value = serde_json::from_slice(&r.body).ok()?;
+            Some(v["messages"][1]["content"].as_str()?.to_string())
+        })
+        .collect()
+}
+
+/// 聚合输入正确 + 产出 pending user 型画像（source 键、body/tags、事件）+
+/// 请求形状（system prompt 常量原样在位）。
+#[tokio::test]
+async fn profile_distills_pending_user_memory_with_correct_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let ok = seed_mixture(&lt).await;
+
+    let (server, chat) = chat_returning(PROFILE_JSON).await;
+    let report = profile_pass(Arc::clone(&lt), &chat, "default", true)
+        .await
+        .unwrap();
+
+    assert_eq!(report.memories_scanned, 2, "只聚合两合格条：{report:?}");
+    assert_eq!(report.created, 1);
+    assert_eq!(report.updated, 0);
+    assert_eq!(report.skipped_unchanged, 0);
+
+    // 请求形状：system 常量原样 + user 载荷含合格条、不含不合格条
+    let msgs = sent_user_messages(&server).await;
+    assert_eq!(msgs.len(), 1, "单次 LLM 调用：{msgs:?}");
+    let sys: serde_json::Value =
+        serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+    assert_eq!(
+        sys["messages"][0]["content"].as_str(),
+        Some(PROFILE_SYSTEM_PROMPT)
+    );
+    for m in &ok {
+        assert!(msgs[0].contains(&m.body), "合格条正文应进输入：{}", m.body);
+    }
+    for bad in ["单次会话记录", "别人的库", "待审条目"] {
+        assert!(!msgs[0].contains(bad), "不合格条不得进输入：{bad}");
+    }
+
+    // 落点：pending user 型、单键 source、body/tags 来自 LLM
+    let rows = profile_rows(&lt).await;
+    assert_eq!(rows.len(), 1, "单键 upsert：{:?}", rows);
+    let p = &rows[0];
+    assert_eq!(p.status, MemoryStatus::Pending, "提议恒 pending");
+    assert_eq!(p.type_, MemoryType::User);
+    assert_eq!(p.scope, "personal:default");
+    assert_eq!(p.sources, vec![profile_source("default")]);
+    assert_eq!(p.body, "偏好中文回复与简洁代码注释，重视迁移步骤完整性。");
+    assert_eq!(p.tags, vec!["偏好".to_string()]);
+
+    // 事件随轮落库
+    assert_eq!(profile_event_count(&lt).await, 1);
+}
+
+/// 输入水位未动 → 整轮安静跳过（零重送 LLM、零事件——M6 稳态安静同款）。
+#[tokio::test]
+async fn profile_steady_state_round_is_quiet() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    seed_mixture(&lt).await;
+
+    let (server, chat) = chat_returning(PROFILE_JSON).await;
+    let r1 = profile_pass(Arc::clone(&lt), &chat, "default", true)
+        .await
+        .unwrap();
+    assert_eq!(r1.created, 1);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+    let r2 = profile_pass(Arc::clone(&lt), &chat, "default", true)
+        .await
+        .unwrap();
+    assert_eq!(r2, ProfileReport::default(), "稳态轮全零报告：{r2:?}");
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        1,
+        "输入未动不得重送 LLM"
+    );
+    assert_eq!(profile_event_count(&lt).await, 1, "稳态轮不落事件");
+}
+
+/// 幂等判重：输入水位动了但归纳内容未变 → 不更新（版本链不动、
+/// modified_at 不动），skipped_unchanged 计数。
+#[tokio::test]
+async fn profile_content_unchanged_skips_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    seed_mixture(&lt).await;
+
+    let (server, chat) = chat_returning(PROFILE_JSON).await;
+    let _ = profile_pass(Arc::clone(&lt), &chat, "default", true)
+        .await
+        .unwrap();
+    let before = profile_rows(&lt).await.into_iter().next().unwrap();
+
+    // 推进输入水位（直接老化 memo——等价于"输入集曾变化"的下一轮）
+    lt.store
+        .set_dream_state(&profile_memo_key("default"), "0")
+        .await
+        .unwrap();
+
+    let r2 = profile_pass(Arc::clone(&lt), &chat, "default", true)
+        .await
+        .unwrap();
+    assert_eq!(r2.memories_scanned, 2);
+    assert_eq!(r2.skipped_unchanged, 1, "内容未变不更新：{r2:?}");
+    assert_eq!(r2.created, 0);
+    assert_eq!(r2.updated, 0);
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        2,
+        "重送了一次"
+    );
+
+    let after = profile_rows(&lt).await.into_iter().next().unwrap();
+    assert_eq!(after.id, before.id);
+    assert_eq!(
+        after.modified_at, before.modified_at,
+        "未更新不刷 modified_at"
+    );
+    let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+    let n: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM memory_versions WHERE memory_id = ?1",
+            [&after.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 0, "版本链不动（幂等 = 无新快照）");
+}
+
+/// 既有画像（已批准 active 的 v1）内容变化 → 同 id 版本链更新（旧行快照
+/// 进版本链、actor=dream），落点恒 pending（重新进审核队列）。
+#[tokio::test]
+async fn profile_updates_existing_via_version_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    seed_mixture(&lt).await;
+    let v1 = lt
+        .add(NewMemory {
+            type_: MemoryType::User,
+            scope: "personal:default".into(),
+            title: None,
+            body: "旧画像：只记录了早期偏好。".into(),
+            confidence: 0.6,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![profile_source("default")],
+        })
+        .await
+        .unwrap();
+
+    let (_server, chat) = chat_returning(PROFILE_JSON).await;
+    let report = profile_pass(Arc::clone(&lt), &chat, "default", true)
+        .await
+        .unwrap();
+    assert_eq!(report.updated, 1, "{report:?}");
+    assert_eq!(report.created, 0);
+
+    let rows = profile_rows(&lt).await;
+    assert_eq!(rows.len(), 1, "单键 upsert：不另起新行");
+    let p = &rows[0];
+    assert_eq!(p.id, v1.id, "存在则同 id 更新");
+    assert_eq!(
+        p.status,
+        MemoryStatus::Pending,
+        "提议恒 pending（重新进审核）"
+    );
+    assert_eq!(p.body, "偏好中文回复与简洁代码注释，重视迁移步骤完整性。");
+
+    // 版本链：旧行快照在位、actor=dream、reason 可 grep
+    let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT actor, reason FROM memory_versions WHERE memory_id = ?1 \
+             ORDER BY version_no ASC",
+        )
+        .unwrap();
+    let snaps: Vec<(String, Option<String>)> = stmt
+        .query_map([&v1.id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(snaps.len(), 1, "一次更新一格快照");
+    assert_eq!(snaps[0].0, "dream");
+    assert!(
+        snaps[0]
+            .1
+            .as_deref()
+            .unwrap_or_default()
+            .contains("profile"),
+        "reason 可 grep：{:?}",
+        snaps[0].1
+    );
+}
+
+/// 无 user+feedback 型 active 记忆 → 空报告（不触 LLM、不落事件）。
+#[tokio::test]
+async fn profile_empty_when_no_qualifying_memories() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let _ = lt
+        .add(new_mem(
+            MemoryType::Episodic,
+            "personal:default",
+            "只有情景记忆。",
+            MemoryStatus::Active,
+        ))
+        .await
+        .unwrap();
+    let _ = lt
+        .add(new_mem(
+            MemoryType::User,
+            "personal:default",
+            "待审的用户偏好。",
+            MemoryStatus::Pending,
+        ))
+        .await
+        .unwrap();
+
+    let (server, chat) = chat_returning(PROFILE_JSON).await;
+    let report = profile_pass(Arc::clone(&lt), &chat, "default", true)
+        .await
+        .unwrap();
+    assert_eq!(report, ProfileReport::default());
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "不触 LLM"
+    );
+    assert_eq!(profile_event_count(&lt).await, 0, "空报告不落事件");
+    assert!(profile_rows(&lt).await.is_empty());
+}
+
+/// LLM 失败分类（沿编码级口径）：宕机（连接拒绝）→ 整轮 Err；HTTP 5xx →
+/// skipped_llm_error 计数（事件照落，memo 不写、下轮重试）；坏 JSON →
+/// skipped_parse_fail。
+#[tokio::test]
+async fn profile_llm_failure_classification() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    seed_mixture(&lt).await;
+
+    // 宕机：整轮 Err（调度层 warn 后下轮重试）
+    let err = profile_pass(Arc::clone(&lt), &dead_chat(), "default", true)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("unreachable"),
+        "整轮不可达文案：{err:#}"
+    );
+    assert!(profile_rows(&lt).await.is_empty(), "不可达不产画像");
+    assert_eq!(profile_event_count(&lt).await, 0);
+
+    // HTTP 500：单轮失败计数（事件照落；memo 不写 → 下轮重试）
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(&server)
+        .await;
+    let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
+    let report = profile_pass(Arc::clone(&lt), &chat, "default", true)
+        .await
+        .unwrap();
+    assert_eq!(report.skipped_llm_error, 1, "{report:?}");
+    assert_eq!(report.created, 0);
+    assert_eq!(
+        profile_event_count(&lt).await,
+        1,
+        "失败轮照落事件（有动作）"
+    );
+    // memo 未写：换好 chat 立即重试成功
+    let (_ok_server, ok_chat) = chat_returning(PROFILE_JSON).await;
+    let report = profile_pass(Arc::clone(&lt), &ok_chat, "default", true)
+        .await
+        .unwrap();
+    assert_eq!(report.created, 1, "失败不落 memo，下轮重试成功");
+
+    // 坏 JSON：解析失败计数
+    let dir2 = tempfile::tempdir().unwrap();
+    let lt2 = Arc::new(Lingtai::open(dir2.path()).unwrap());
+    seed_mixture(&lt2).await;
+    let (_bad_server, bad_chat) = chat_returning("这不是 JSON").await;
+    let report = profile_pass(Arc::clone(&lt2), &bad_chat, "default", true)
+        .await
+        .unwrap();
+    assert_eq!(report.skipped_parse_fail, 1, "{report:?}");
+    assert!(profile_rows(&lt2).await.is_empty());
+}
+
+/// redact 接线（M11 同款四管）：输入侧记忆正文脱敏后再送 LLM（请求体里
+/// 只有 [REDACTED:*] 标记），产出侧画像 body 入库前再过一道。
+#[tokio::test]
+async fn profile_redacts_input_and_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let _ = lt
+        .add(new_mem(
+            MemoryType::Feedback,
+            "personal:default",
+            "部署密钥 sk-abcdef0123456789abcdef0123456789abcdef01234567 要轮换。",
+            MemoryStatus::Active,
+        ))
+        .await
+        .unwrap();
+
+    let leaking = "{\"profile\":\"用户持有密钥 sk-abcdef0123456789abcdef0123456789abcdef01234567。\",\"tags\":[]}";
+    let (server, chat) = chat_returning(leaking).await;
+    let report = profile_pass(Arc::clone(&lt), &chat, "default", true)
+        .await
+        .unwrap();
+    assert!(report.redacted >= 2, "输入+产出两道网均有命中：{report:?}");
+
+    // 输入侧：请求体不含原文明文
+    let body =
+        String::from_utf8(server.received_requests().await.unwrap()[0].body.clone()).unwrap();
+    assert!(
+        !body.contains("sk-abcdef0123456789"),
+        "输入侧已脱敏：{body}"
+    );
+    assert!(body.contains("[REDACTED:"), "替换标记在位：{body}");
+
+    // 产出侧：落库 body 不含回显明文
+    let rows = profile_rows(&lt).await;
+    assert!(
+        !rows[0].body.contains("sk-abcdef0123456789"),
+        "产出侧已脱敏"
+    );
+    assert!(rows[0].body.contains("[REDACTED:"));
+}

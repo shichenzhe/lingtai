@@ -34,10 +34,12 @@ pub mod audit;
 pub mod decay;
 pub mod encode;
 pub mod merge;
+pub mod profile;
 pub mod upgrade;
 
 pub use audit::{AUDIT_SYSTEM_PROMPT, AuditReport, audit_pass};
 pub use decay::{DECAY_CURSOR_KEY, DecayReport, decay_pass};
 pub use encode::{ENCODE_SYSTEM_PROMPT, EncodeReport, encode_pass};
 pub use merge::{MERGE_SYSTEM_PROMPT, MergeReport, merge_pass};
+pub use profile::{PROFILE_SYSTEM_PROMPT, ProfileReport, profile_pass};
 pub use upgrade::{UPGRADE_SYSTEM_PROMPT, UpgradeReport, upgrade_pass};

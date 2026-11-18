@@ -645,9 +645,9 @@ fn llm_log_path_chat_only() {
 #[test]
 fn llm_log_path_none_configured() {
     let out = capture_llm_log(&llm_cfg(false, false));
-    // M7 起：无 chat 只关 LLM 四级，衰减级（纯规则）照常运行
+    // M7 起：无 chat 只关 LLM 五级（M12 画像级加入），衰减级（纯规则）照常运行
     assert!(
-        out.contains("dream LLM 四级将跳过：未配置 llm.chat"),
+        out.contains("dream LLM 五级将跳过：未配置 llm.chat"),
         "{out}"
     );
     assert!(out.contains("衰减级无 LLM 依赖"), "{out}");

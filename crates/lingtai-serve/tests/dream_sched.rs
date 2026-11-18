@@ -62,6 +62,8 @@ fn dream_config_defaults_and_parse() {
     assert_eq!(cfg.dream.merge_scan, 1000);
     assert_eq!(cfg.dream.decay_soft_days, 90);
     assert_eq!(cfg.dream.decay_hard_days, 180);
+    assert!(cfg.dream.profile, "画像级缺省开（M12）");
+    assert!(cfg.dream.redact);
 
     // 部分键：缺省项取默认
     let cfg: ServeConfig =
@@ -73,6 +75,7 @@ fn dream_config_defaults_and_parse() {
     assert_eq!(cfg.dream.merge_scan, 1000);
     assert_eq!(cfg.dream.decay_soft_days, 90);
     assert_eq!(cfg.dream.decay_hard_days, 180);
+    assert!(cfg.dream.profile);
 
     // 升级级键（M5-T2）
     let cfg: ServeConfig = toml::from_str("[dream]\nupgrade_scan = 100\n").unwrap();
@@ -92,6 +95,10 @@ fn dream_config_defaults_and_parse() {
         (cfg.dream.decay_soft_days, cfg.dream.decay_hard_days),
         (0, 0)
     );
+
+    // 画像级开关（M12-TB）：profile = false 关第六级
+    let cfg: ServeConfig = toml::from_str("[dream]\nprofile = false\n").unwrap();
+    assert!(!cfg.dream.profile);
 }
 
 #[tokio::test]
@@ -600,6 +607,172 @@ async fn dream_scheduler_runs_decay_without_chat() {
             .unwrap()
             .is_none(),
         "无 llm.chat 时 LLM 四级必须保持跳过"
+    );
+    task.abort();
+}
+
+/// M12-TB：调度器同轮跑画像级（第六级，merge 后）——聚合 personal:default
+/// 的 user/feedback active 记忆 → LLM 归纳 → pending user 型画像
+/// （source=lt:profile:default）落库，dream.profile 事件随轮落。
+/// 造数只有 user/feedback 各一条（不同 type 不同组）：encode 无 transcripts、
+/// audit 无 episodic 样本、upgrade 窗口无 episodic、merge 组内单成员——
+/// 唯一触 LLM 的就是画像级。
+#[tokio::test]
+async fn dream_scheduler_runs_profile_after_merge() {
+    use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let lt = &state.lt;
+    for (t, body) in [
+        (MemoryType::User, "用户偏好：回复一律用中文。"),
+        (MemoryType::Feedback, "反馈：迁移步骤要给完整命令。"),
+    ] {
+        lt.add(NewMemory {
+            type_: t,
+            scope: "personal:default".into(),
+            title: None,
+            body: body.into(),
+            confidence: 0.7,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant",
+                "content": "{\"profile\":\"偏好中文回复与完整迁移步骤。\",\"tags\":[\"偏好\"]}"}}]
+        })))
+        .mount(&server)
+        .await;
+
+    let mut cfg = ServeConfig::default();
+    cfg.dream.schedule_secs = 1;
+    cfg.llm.chat = Some(ChatCfg {
+        base_url: server.uri(),
+        model: "test-chat-model".into(),
+        api_key: None,
+    });
+
+    let task = spawn_dream_scheduler(state.clone(), &cfg);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let rows = lt
+            .store
+            .list_memories(
+                Some(&MemoryType::User),
+                Some(&MemoryStatus::Pending),
+                None,
+                10,
+                0,
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.sources.iter().any(|s| s == "lt:profile:default"))
+            .collect::<Vec<_>>();
+        if let Some(p) = rows.first() {
+            assert_eq!(p.scope, "personal:default");
+            assert_eq!(p.body, "偏好中文回复与完整迁移步骤。");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "10s 内画像级应产出 pending user 型画像"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // dream.profile 事件随轮落库（画像与事件落库之间有毫秒级间隙：轮询等待）
+    let ev_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let landed = lt
+            .store
+            .list_recent_events(10)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(_, kind, actor, _)| kind == "dream.profile" && actor == "dream");
+        if landed {
+            break;
+        }
+        assert!(
+            Instant::now() < ev_deadline,
+            "10s 内调度轮应落 dream.profile 事件"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    task.abort();
+}
+
+/// M12-TB：[dream] profile = false 跳过画像级——有合格素材也不归纳、
+/// 不触 LLM、不落 dream.profile 事件。
+#[tokio::test]
+async fn dream_scheduler_profile_off_skips() {
+    use lingtai_core::model::{MemoryStatus, MemoryType};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let lt = &state.lt;
+    lt.add(lingtai_core::model::NewMemory {
+        type_: MemoryType::User,
+        scope: "personal:default".into(),
+        title: None,
+        body: "用户偏好：回复一律用中文。".into(),
+        confidence: 0.7,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+    })
+    .await
+    .unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant", "content": "{}"}}]
+        })))
+        .mount(&server)
+        .await;
+
+    let mut cfg = ServeConfig::default();
+    cfg.dream.schedule_secs = 1;
+    cfg.dream.profile = false;
+    cfg.llm.chat = Some(ChatCfg {
+        base_url: server.uri(),
+        model: "test-chat-model".into(),
+        api_key: None,
+    });
+
+    let task = spawn_dream_scheduler(state.clone(), &cfg);
+    tokio::time::sleep(Duration::from_millis(2500)).await; // ≥2 轮调度
+    let profile_rows = lt
+        .store
+        .list_memories(Some(&MemoryType::User), None, None, 100, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.sources.iter().any(|s| s.starts_with("lt:profile:")))
+        .count();
+    assert_eq!(profile_rows, 0, "profile=off 不得产出画像");
+    let profile_events = lt
+        .store
+        .list_recent_events(50)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|(_, kind, _, _)| kind == "dream.profile")
+        .count();
+    assert_eq!(profile_events, 0, "profile=off 不得落 dream.profile 事件");
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "profile=off 且其余五级无事可做：整轮零 LLM 调用"
     );
     task.abort();
 }
