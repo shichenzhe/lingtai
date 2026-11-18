@@ -331,7 +331,7 @@ eval 的价值在于**同 seed、同数据、只变一个配置维度**的 A/B �
 2. **检索加权（`[search]` 的 w_r / w_c / τ）与 rrf_k**：eval 临时 serve 的 `[search]` 走缺省值（M12 校准落定 = 0.1/0/τ30 + k60），语料经异质化（confidence 0.4..0.9 + 部分记忆带 recency 访问信号）；CLI flag 面保持精简，加权 / rrf_k A/B 经环境变量 `LINGTAI_EVAL_EXTRA_TOML` 把改写过的配置段原样注入临时 serve：
 
    ```bash
-   # 基线（缺省：加权全关）
+   # 基线（缺省 0.1/0/τ30——recency 在位；真全关需 env 注入双 0）
    lingtai eval --suite synth-zh-100 --seed 42 --json > /tmp/w-off.json
    # 开加权（或 rrf_k）
    LINGTAI_EVAL_EXTRA_TOML=$'[search]\nrecency_weight = 0.1\nconfidence_weight = 0.1\n' \
