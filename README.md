@@ -239,7 +239,8 @@ watch_scope = "personal:default"       # `lingtai watch` 同步的 scope
 - **泛化赋值键**：只认 `password/passwd/pwd` 三键名——`secret`、`token`、`api_key`、`access_key` 等其它键名的赋值不命中（前缀族规则只兜 `sk-`/`AKIA`/`AIza` 等已知形状）；
 - **低熵 token**：无已知前缀、长度不足阈值或字符集混合的随机串（如裸 base64/hex 密钥、`openssl rand -hex` 直贴）不命中——静态正则无法区分密钥与正常哈希/编码文本；
 - **拆分/变形**：凭据被空格、换行、转义或编码（base64/URL-encode）打散后不命中；
-- **保守误吃面**（过度脱敏方向，非漏检但同属边界）：无 scheme 凭据对规则会把 `mailto:john@example.com` 这类单冒号 URI 当作 `user:pass@host` 误替换（安全性优先，方向可控）。
+- **IPv6 userinfo**：`root:secret@[::1]:5432` 这类方括号字面量主机形态的凭据对不命中（host 字符类不认 `[`——R1 已声明）；
+- **保守误吃面**（过度脱敏方向，非漏检但同属边界）：无 scheme 凭据对规则会把 `mailto:john@example.com` 这类单冒号 URI、以及 `C:\Users\foo@bar.com` 这类 Windows 路径（盘符 `C:` 被当 user 位、反斜杠路径当 pass 位）当作 `user:pass@host` 误替换（安全性优先，方向可控，与 mailto 同族）。
 
 升级建议：对上述面的强需求走部署层（如 dream 前置的自定义过滤器/网关审计），core 规则族保持零配置零误伤的基线。
 

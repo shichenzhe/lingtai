@@ -35,10 +35,13 @@ const RULES: &[(&str, &str)] = &[
     ),
     // 截断私钥块（M12 扩族）：BEGIN 在场、END 缺席（日志/窗口截断的半截
     // 私钥）。完整块已被上一条整体吃掉，能到此的 BEGIN 必是截断残留：
-    // 头行 + 后续整行 base64（≥20 字符）+ 尾行半截 base64，遇非 base64
-    // 行即停——块后正文不误吃。仅有头行（体全没了）同样命中。
+    // 头行 + 后续整行 base64（行长 1..=4096，R1 放宽——旧下限 20/尾行
+    // 上限 76 会让超长尾行残留泄露、多条短体行提前停）+ 尾行半截
+    // base64（至多 4096），遇非 base64 行即停——块后正文不误吃。仅有
+    // 头行（体全没了）同样命中。行长上限 4096 = 防灾难回溯的守卫值，
+    // 覆盖任意现实 PEM 行长（规范体行 64 字符）。
     (
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[ \t]*(?:\r?\n(?:[A-Za-z0-9+/=]{20,}[ \t]*\r?\n)*[A-Za-z0-9+/=]{0,76})?",
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[ \t]*(?:\r?\n(?:[A-Za-z0-9+/=]{1,4096}[ \t]*\r?\n)*[A-Za-z0-9+/=]{0,4096})?",
         "private_key",
     ),
     // 带凭证连接串：scheme://user:pass@host...（凭据对在 authority 位）
@@ -49,8 +52,10 @@ const RULES: &[(&str, &str)] = &[
     // 无 scheme 凭据对（M12 扩族）：user:pass@host 直连串写法（无 // 前缀
     // 形态；scheme 形态已被上一条吃掉）。host 须至少一个点（IP/域名），
     // 裸词 host 的「12:30@noon」类时间样放过；端口并入替换。已知保守
-    // 边界：mailto: 等单冒号 URI 会被当作 user 位置误吃（过度脱敏方向，
-    // 见 README「已知漏检面」）。
+    // 边界（R1 声明）：mailto: 等单冒号 URI 与 C:\Users\foo@bar.com 类
+    // Windows 路径会被当作 user 位置误吃（过度脱敏方向）；IPv6 方括号
+    // 字面量主机（root:secret@[::1]）不命中（漏检方向）——见 README
+    // 「已知漏检面」。
     (
         r#"(?i)\b[a-z0-9][a-z0-9._+\-]{0,30}:[^\s/:@"'>\]\[]+@[a-z0-9][a-z0-9\-]*(?:\.[a-z0-9\-]+)+(?::\d{1,5})?"#,
         "cred_pair",
@@ -306,6 +311,45 @@ mod tests {
         assert!(!out.contains("AAAAABBBBB"));
     }
 
+    /// 截断 PEM 行长上限（R1 修复回归）：尾行/体行的长度上限不得造成
+    /// 残留泄露——首版整行 ≥20、尾行 ≤76 的双上限让超长尾行（如日志
+    /// 拼行后 100+ 字符）只吃到 76 字符、余下泄露（评审探针：100 字符
+    /// 尾行残留 24 字符）；多条 <20 字符的短体行也会让匹配提前停在首条
+    /// 短行。放宽到 {1,4096}（防灾难回溯的前提下覆盖任意现实行长）后：
+    /// 任意长度尾行全量脱敏、连续短体行全量吃掉、非 base64 行仍是停点。
+    #[test]
+    fn truncated_pem_long_and_short_body_lines_fully_redacted() {
+        // 100 字符超长尾行（无换行直达文末）：整行全量消失，零残留
+        // （探针取 40 字符连续段——标记文本本身含字母 A，不能按单字符查）
+        let tail100 = "A".repeat(100);
+        let (out, n) = redact_text(&format!(
+            "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BA\n{tail100}"
+        ));
+        assert_eq!(n, 1, "{out}");
+        assert!(
+            !out.contains(&tail100[..40]),
+            "超长尾行不得残留长段 base64：{out}"
+        );
+        assert_eq!(out, "[REDACTED:private_key]");
+
+        // 2000 字符尾行（量级远超旧上限 76、仍在 4096 守卫内）：同零残留
+        let tail2000 = "Q".repeat(2000);
+        let (out, n) = redact_text(&format!("-----BEGIN EC PRIVATE KEY-----\n{tail2000}"));
+        assert_eq!(n, 1);
+        assert!(!out.contains('Q'), "2000 字符尾行全量脱敏：{out}");
+        assert_eq!(out, "[REDACTED:private_key]");
+
+        // 多条 <20 字符的连续短体行：全量吃掉（旧下限 20 会让匹配停在
+        // 首条短行），尾行半截 ASCII 一并作 tail 吃掉，其后正文保留
+        let (out, n) = redact_text("-----BEGIN PRIVATE KEY-----\nAB\nCD\nEFG\n正文从这里继续");
+        assert_eq!(n, 1, "{out}");
+        assert_eq!(out, "[REDACTED:private_key]正文从这里继续");
+
+        // 非 base64 行仍是停点：短体行后跟中文行，中文行不误吃
+        let (out, _) = redact_text("-----BEGIN PRIVATE KEY-----\nAB\n中文短行不是密钥");
+        assert_eq!(out, "[REDACTED:private_key]中文短行不是密钥");
+    }
+
     /// 无 scheme 凭据对（M12 扩族）边界：端口并入替换；时间样「12:30@」
     /// 类 host 无点不命中；scheme 形态（://）由 conn_string 规则先行整段
     /// 吃掉（cred_pair 不重复计）；纯 email 无冒号不命中。
@@ -330,6 +374,19 @@ mod tests {
         // 纯 email（无 user:pass 冒号对）不命中
         let (_, n) = redact_text("联系 hjx@example.com 即可");
         assert_eq!(n, 0);
+
+        // R1 文档批（README 已知漏检面锚定）：IPv6 userinfo 形态不命中
+        // （host 类不接受方括号字面量——漏检方向，已声明）
+        let v6 = "root:secret@[::1]:5432 直连";
+        let (out, n) = redact_text(v6);
+        assert_eq!(n, 0, "IPv6 userinfo 属已声明漏检面");
+        assert_eq!(out, v6);
+
+        // Windows 路径形态被误吃（user=C、pass=\Users\foo、host=bar.com
+        // ——过脱敏方向，与 mailto 同族，已声明）
+        let (out, n) = redact_text("路径 C:\\Users\\foo@bar.com 备忘");
+        assert_eq!(n, 1, "Windows 路径属已声明保守误吃面");
+        assert_eq!(out, "路径 [REDACTED:cred_pair] 备忘");
     }
 
     /// 多命中计数与全替换：一段文本多个不同类凭据全部替换、计数=总和。

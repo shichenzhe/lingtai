@@ -2088,9 +2088,10 @@ mod hybrid_tests {
     #[tokio::test]
     async fn hybrid_recency_boost_ranks_recently_accessed_first_on_equal_rrf() {
         // 同 RRF 分（各路各一条 rank1，精确平手）：B 被 get 刷新
-        // last_accessed_at、A 从未访问 → 显式注入权重（0.2/0.2/30；
-        // M12 起 serve 缺省全关，本用例直注入验行为）下 B
-        // 反超；分值 = rrf * (1 + w_r·exp(0/τ) + w_c·conf)。
+        // last_accessed_at、A 从未访问 → 显式注入权重（0.2/0.2/30）下 B
+        // 反超；分值 = rrf * (1 + w_r·exp(0/τ) + w_c·conf)。注入与缺省
+        // 无关：core 门面缺省保持全 0（自 M5 未变）；serve 侧缺省见
+        // SearchCfg::default（M12 校准 0.1/0/τ30 + rrf_k 60）。
         let (lt, _dir, a_id, b_id) = tie_seed_fused(0.9, 0.9).await;
         lt.set_search_weights(crate::vector::SearchWeights {
             recency_weight: 0.2,
