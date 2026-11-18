@@ -420,9 +420,13 @@ mod tests {
         let base = format!("http://{addr}");
 
         // run 内部自建 Runtime block_on，不能在异步上下文直接调 → spawn_blocking；
-        // 外层 timeout 兜底断言「不挂起」（两项检查各 5s 超时 + 余量）
+        // 外层 timeout 兜底断言「不挂起」（两项检查各 5s 超时 + 余量）。
+        // 看门狗 30s（M13 终审裁定自 15s 放宽）：断言语义是「不挂起」而非
+        // 「15 秒内」——满载并行/双全量并发下 5s 余量曾四度产生 Elapsed
+        // 假失败（doctor.rs 行为零改动、空闲机权威跑恒绿）；放宽去掉调度
+        // 噪声，不弱化挂起检测（黑洞仍被内层 5s×2 判 FAIL）。
         let (table, failed) = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
+            std::time::Duration::from_secs(30),
             tokio::task::spawn_blocking(move || {
                 run(&base, None, &tokio::runtime::Runtime::new().unwrap())
             }),
