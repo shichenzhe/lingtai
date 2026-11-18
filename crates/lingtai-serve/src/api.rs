@@ -28,6 +28,8 @@
 //! capture/embed-backfill（无 scope 的系统级写）= 本人 `personal:<user>`
 //! 的 writer。actor 审计（R-M9-5）：有身份模式 versions/events 记
 //! `human:<user>`，`x-lingtai-actor` 头仅在无鉴权模式生效。
+//! M13-TB 起：`GET /api/l0`（L0 会话摘要，[`crate::l0`]）——已认证全局门
+//! （stats 同款 reader+；transcripts 无 scope 维度，服务端全局口径）。
 //!
 //! 错误 → 状态码映射：`CoreError::Invalid`（调用方输入问题）与查询语法错误
 //! → 400，`CoreError::NotFound` → 404，状态机非法转换（archived→其他）
@@ -70,6 +72,9 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/admin/embed-backfill", post(embed_backfill))
         // M7-T2：只读统计端点（wire 唯一授权扩展，M1 契约不动）
         .route("/api/stats", get(stats))
+        // M13-TB：L0 会话摘要端点（spec §12.9-2；已认证全局门——stats
+        // 同款 reader+；`[gen] l0 = false` 时处理器内出 404）
+        .route("/api/l0", get(crate::l0::view))
         // M9-T2：scope ACL 管理端点（仅超管，v1 简化裁定）
         .route("/api/acl", get(acl_list))
         .route(

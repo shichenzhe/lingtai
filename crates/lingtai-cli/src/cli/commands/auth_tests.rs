@@ -44,6 +44,7 @@ fn spawn_authed_serve(rt: &tokio::runtime::Runtime, data: &Path) -> String {
             AppState {
                 lt,
                 governance: lingtai_serve::governance::GovernanceGate::default(),
+                l0: lingtai_serve::l0::GenState::default(),
                 mcp: MemServer {
                     backend,
                     default_scope: "personal:default".into(),

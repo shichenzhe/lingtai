@@ -13,6 +13,7 @@ pub mod auth;
 pub mod backup;
 pub mod dream_sched;
 pub mod governance;
+pub mod l0;
 pub mod ui;
 
 use std::collections::HashMap;
@@ -42,6 +43,9 @@ pub struct ServeConfig {
     pub search: SearchCfg,
     /// 写入门禁（M12，spec §12.8-3；整段可缺省 = 空列表 = 现状直通）。
     pub governance: governance::GovernanceCfg,
+    /// 生成物配置（M13-TB，spec §12.9-2；整段可缺省 = 缺省值）。
+    /// 字段名 `r#gen`（`gen` 是 Rust 2024 保留字）；TOML 节名 `gen`。
+    pub r#gen: GenCfg,
 }
 
 /// 多用户 token 身份配置（`[auth]` 段，M9-T1，整段可选；R-M9-1：凭据
@@ -65,6 +69,34 @@ pub struct LlmCfg {
     pub embedding: Option<EmbedCfg>,
     /// 精排（M2-9，TEI `/rerank` 形状）；仅配置该段时启用。
     pub reranker: Option<RerankerCfg>,
+}
+
+/// 生成物配置（`[gen]`，M13-TB，spec §12.9-2；整段可缺省 = 缺省值，
+/// 见 [`GenCfg::default`]）。当前消费方是 L0 会话摘要端点
+/// `GET /api/l0`（运行态装配见 [`l0::GenState`]）。
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct GenCfg {
+    /// L0 会话摘要端点开关：false = `GET /api/l0` 404（R-M13-6：配置性
+    /// 关停 = 能力不存在——端点不撒谎，`lingtai gen` 侧降级省段）。
+    /// **缺省 true**。
+    pub l0: bool,
+    /// L0 输入窗口：最近会话数 N（钳 ≥1；不足 N 返回现有全部）。
+    /// **缺省 8**。
+    pub l0_sessions: usize,
+    /// L0 产出行数上限（system prompt 注入 + 服务端行数钳制）。
+    /// **缺省 15**。
+    pub l0_lines: usize,
+}
+
+impl Default for GenCfg {
+    fn default() -> Self {
+        Self {
+            l0: true,
+            l0_sessions: 8,
+            l0_lines: 15,
+        }
+    }
 }
 
 /// dream 离线固化配置（`[dream]`，M2-4 起可选）。编码级接
@@ -267,11 +299,14 @@ impl Default for DreamCfg {
 
 /// 组装态：core 门面 + MCP 工具服务器（DirectBackend 直连）+ 写入门禁
 /// （M12：`[governance] require_approval` 编译后的匹配器；缺省空门 =
-/// 恒 false 直通，见 [`governance`]）。
+/// 恒 false 直通，见 [`governance`]）+ 生成物运行态（M13-TB：`[gen]`
+/// 装配产物，`/api/l0` 消费，见 [`l0::GenState`]）。字段名 `l0`（非
+/// `gen`——Rust 2024 保留字）。
 pub struct AppState {
     pub lt: Arc<Lingtai>,
     pub mcp: MemServer,
     pub governance: governance::GovernanceGate,
+    pub l0: l0::GenState,
 }
 
 impl Clone for AppState {
@@ -283,6 +318,7 @@ impl Clone for AppState {
                 default_scope: self.mcp.default_scope.clone(),
             },
             governance: self.governance.clone(),
+            l0: self.l0.clone(),
         }
     }
 }
@@ -662,6 +698,7 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     let state = AppState {
         lt,
         governance,
+        l0: l0::GenState::build(&cfg.r#gen, &cfg.llm),
         mcp: MemServer {
             backend,
             default_scope,
@@ -974,6 +1011,36 @@ mod tests {
         assert!(toml::from_str::<ServeConfig>("[search]\nrrf_k = 1.5\n").is_err());
     }
 
+    // ---- M13-TB：[gen] L0 会话摘要配置 ----
+
+    /// 缺省 = l0 开 / 8 会话 / 15 行（spec §12.9-2）；段缺失或部分键 →
+    /// 缺省；显式覆盖生效（false = 端点 404 语义）。
+    #[test]
+    fn config_gen_defaults_and_overrides() {
+        assert_eq!(
+            ServeConfig::default().r#gen,
+            GenCfg {
+                l0: true,
+                l0_sessions: 8,
+                l0_lines: 15
+            },
+            "缺省 = l0 开 + 8 会话 + 15 行"
+        );
+        // 段缺失 → 缺省（serde(default)，与既有段语义一致）
+        let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
+        assert_eq!(cfg.r#gen, GenCfg::default());
+        // 部分键覆盖：未给键取缺省
+        let cfg = parse_cfg("[gen]\nl0_sessions = 12\n");
+        assert!(cfg.r#gen.l0);
+        assert_eq!(cfg.r#gen.l0_sessions, 12);
+        assert_eq!(cfg.r#gen.l0_lines, 15);
+        // 全键显式
+        let cfg = parse_cfg("[gen]\nl0 = false\nl0_sessions = 3\nl0_lines = 7\n");
+        assert!(!cfg.r#gen.l0, "false = 端点 404（R-M13-6）");
+        assert_eq!(cfg.r#gen.l0_sessions, 3);
+        assert_eq!(cfg.r#gen.l0_lines, 7);
+    }
+
     // ---- 冻结契约：config.example.toml 零生效键 ----
 
     /// 递归收集生效键（dotted path；数组元素带 [] 下标）。
@@ -1155,6 +1222,7 @@ mod tests {
             let app = build_router(AppState {
                 lt: Arc::clone(&lt),
                 governance: governance::GovernanceGate::default(),
+                l0: l0::GenState::default(),
                 mcp: MemServer {
                     backend,
                     default_scope: "personal:default".into(),

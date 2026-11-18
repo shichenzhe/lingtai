@@ -271,8 +271,9 @@ pub(crate) fn is_unreachable(e: &anyhow::Error) -> bool {
 }
 
 /// 截断到前 `n` 个字符（按字符边界，不切碎 UTF-8；与 core::llm 同语义）。
-/// crate 内共享（audit.rs 的 transcript_content 同额截断）。
-pub(crate) fn truncate_chars(s: &str, n: usize) -> &str {
+/// crate 内共享（audit.rs 的 transcript_content 同额截断）；M13-TB 起
+/// serve 的 L0 会话摘要（`/api/l0`）跨 crate 复用同一截断语义。
+pub fn truncate_chars(s: &str, n: usize) -> &str {
     match s.char_indices().nth(n) {
         Some((i, _)) => &s[..i],
         None => s,

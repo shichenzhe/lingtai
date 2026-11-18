@@ -70,6 +70,7 @@ fn state_with_gate(dir: &Path, patterns: &[&str]) -> AppState {
     AppState {
         lt,
         governance: GovernanceGate::build(&cfg).unwrap(),
+        l0: lingtai_serve::l0::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),

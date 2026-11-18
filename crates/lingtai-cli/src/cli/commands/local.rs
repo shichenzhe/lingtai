@@ -169,6 +169,7 @@ mod tests {
         let app = build_router(AppState {
             lt: Arc::clone(&lt),
             governance: lingtai_serve::governance::GovernanceGate::default(),
+            l0: lingtai_serve::l0::GenState::default(),
             mcp: MemServer {
                 backend: Arc::new(DirectBackend {
                     lt,
@@ -220,6 +221,7 @@ mod tests {
             AppState {
                 lt,
                 governance: lingtai_serve::governance::GovernanceGate::default(),
+                l0: lingtai_serve::l0::GenState::default(),
                 mcp: MemServer {
                     backend,
                     default_scope: "personal:default".into(),
@@ -406,6 +408,7 @@ mod tests {
             AppState {
                 lt: Arc::clone(&lt),
                 governance: lingtai_serve::governance::GovernanceGate::default(),
+                l0: lingtai_serve::l0::GenState::default(),
                 mcp: MemServer {
                     backend: Arc::new(DirectBackend {
                         lt,

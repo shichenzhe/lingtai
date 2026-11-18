@@ -30,6 +30,7 @@ fn test_state_with_dims(dir: &std::path::Path, dims: usize) -> AppState {
     AppState {
         lt,
         governance: lingtai_serve::governance::GovernanceGate::default(),
+        l0: lingtai_serve::l0::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
