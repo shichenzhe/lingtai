@@ -3470,3 +3470,151 @@ fn urlencode(s: &str) -> String {
     }
     out
 }
+
+// ---- M17：[search] query_rewrite 查询改写 + explain 顶层 rewritten_query ----
+
+/// 起 chat 改写 mock：POST 恒回 `choices[0].message.content = reply`
+/// （沿 core 侧 M17 rewrite_mock 样式——serve 侧此前只有 embed mock）。
+async fn chat_rewrite_mock(server: &MockServer, reply: &'static str) {
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"message": {"content": reply}}]
+        })))
+        .mount(server)
+        .await;
+}
+
+/// 指向 mock 的改写器客户端（serve 接线同款构造）。
+fn rewriter_for(base: &str) -> lingtai_core::llm::ChatClient {
+    lingtai_core::llm::ChatClient::new(&lingtai_core::llm::ChatCfg {
+        base_url: base.to_string(),
+        model: "test-model".into(),
+        api_key: None,
+    })
+    .unwrap()
+}
+
+/// 改写发生时：explain=1 响应顶层出现 `rewritten_query`（值 = 改写产物），
+/// hits 由改写产物驱动 BM25（语料与原查询零词重叠——命中即证明改写生效）；
+/// 无 explain 参数的响应顶层形状零变化（仅 hits 键——改写是服务端行为，
+/// explain 只是可见性）。恰两次 chat 调用（explain 与非 explain 各一）。
+#[tokio::test]
+async fn api_search_explain_rewritten_query_top_level_and_default_shape() {
+    let dir = DataDir::new();
+    let (lt, app) = state_with_embedder(dir.path(), None);
+    // 语料只含改写后关键词、与原查询零词重叠（沿 core 侧 M17 测试语料）
+    lt.add(NewMemory {
+        type_: MemoryType::Semantic,
+        scope: "personal:hjx".into(),
+        title: Some("部署笔记".into()),
+        body: "部署需要 keyword甲 与 keyword乙 两项前置工作".into(),
+        confidence: 0.9,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+    })
+    .await
+    .unwrap();
+    let q = urlencode("生产环境怎么配参数");
+    // 前置：未注入改写器 → 原查询零命中（无词重叠）
+    let resp = get(&app, &format!("/api/search?q={q}&explain=1")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert!(
+        body["hits"].as_array().unwrap().is_empty(),
+        "前置：{body:?}"
+    );
+    assert!(body.get("rewritten_query").is_none(), "未改写无顶层键");
+
+    let server = MockServer::start().await;
+    chat_rewrite_mock(&server, "keyword甲 keyword乙").await;
+    lt.set_query_rewriter(Some(rewriter_for(&server.uri())));
+
+    // explain=1：顶层 rewritten_query 在位，hits 正常（改写产物驱动）
+    let resp = get(&app, &format!("/api/search?q={q}&explain=1")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(
+        body["rewritten_query"].as_str().unwrap(),
+        "keyword甲 keyword乙"
+    );
+    let hits = body["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(hits[0].get("explain").is_some(), "explain=1 每条附分解");
+
+    // 无 explain：顶层形状零变化（仅 hits 键）——改写照常发生但不可见
+    let resp = get(&app, &format!("/api/search?q={q}")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body.as_object().unwrap().len(), 1, "顶层仅 hits：{body:?}");
+    assert_eq!(body["hits"].as_array().unwrap().len(), 1);
+
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        2,
+        "恰两次 chat 改写调用（explain 与非 explain 各一）"
+    );
+}
+
+/// query_rewrite 缺省（不写键）零漂移：检索正常跑、响应无 rewritten_query
+/// 键、零 chat 请求（`[llm.chat]` 在场也不注入——双重闸的开关面；接线
+/// 决策面的同款计数断言见 lib.rs wire_query_rewriter 测试）。
+#[tokio::test]
+async fn api_search_query_rewrite_default_off_zero_chat_and_no_key() {
+    let dir = DataDir::new();
+    let server = MockServer::start().await;
+    chat_rewrite_mock(&server, "不该被调用的改写").await;
+    let (lt, app) = state_with_embedder(dir.path(), None);
+    lt.add(NewMemory {
+        type_: MemoryType::Semantic,
+        scope: "personal:hjx".into(),
+        title: None,
+        body: "改写缺省锚 正文内容若干".into(),
+        confidence: 0.9,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+    })
+    .await
+    .unwrap();
+    let q = urlencode("改写缺省锚");
+    let resp = get(&app, &format!("/api/search?q={q}&explain=1")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert!(!body["hits"].as_array().unwrap().is_empty(), "检索正常跑");
+    assert!(
+        body.get("rewritten_query").is_none(),
+        "缺省无顶层键：{body:?}"
+    );
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "缺省 → 零 chat 请求"
+    );
+}
+
+/// R-M17-3 降级面：query_rewrite = true 但未配置 `[llm.chat]` → 接线不
+/// 注入（决策面见 lib.rs wire_query_rewriter 测试），搜索仍 200 原行为、
+/// 无 rewritten_query 键（降级不报错不阻断）。
+#[tokio::test]
+async fn api_search_query_rewrite_without_chat_degrades_to_200() {
+    let dir = DataDir::new();
+    let (lt, app) = state_with_embedder(dir.path(), None);
+    lt.add(NewMemory {
+        type_: MemoryType::Semantic,
+        scope: "personal:hjx".into(),
+        title: None,
+        body: "改写降级锚 正文内容若干".into(),
+        confidence: 0.9,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+    })
+    .await
+    .unwrap();
+    let q = urlencode("改写降级锚");
+    let resp = get(&app, &format!("/api/search?q={q}&explain=1")).await;
+    assert_eq!(resp.status(), StatusCode::OK, "降级不报错，检索照常");
+    let body = json_body(resp).await;
+    assert!(!body["hits"].as_array().unwrap().is_empty());
+    assert!(body.get("rewritten_query").is_none());
+}

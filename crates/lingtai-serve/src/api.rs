@@ -305,18 +305,26 @@ async fn search(
     // over-fetch 3× → 融合 → 内存谓词（与列表 SQL 版同语义）→ 截断）；
     // 超管/无鉴权走原路径（零漂移）。M11（R-M11-3）：explain=1 走可解释
     // 口（同管线附分解；MCP wire 不动）。
-    let hits = if explain {
-        lt.hybrid_search_explain(&q, &filter, guard.scope_view().as_ref(), limit)
+    // M17：explain 口返回 ExplainOutcome（命中 + 带外 rewritten_query
+    // ——查询改写发生时才有）；非 explain 路两分支仍 Vec<SearchHit>
+    // （wire 零变化），归一为 (hits, None)
+    let (hits, rewritten_query): (Vec<_>, Option<String>) = if explain {
+        match lt
+            .hybrid_search_explain(&q, &filter, guard.scope_view().as_ref(), limit)
             .await
+        {
+            Ok(outcome) => (outcome.hits, outcome.rewritten_query),
+            Err(e) => return error_response(e),
+        }
     } else {
-        match guard.scope_view() {
+        let h = match guard.scope_view() {
             Some(v) => lt.hybrid_search_visible(&q, &filter, &v, limit).await,
             None => lt.hybrid_search(&q, &filter, limit).await,
+        };
+        match h {
+            Ok(h) => (h, None),
+            Err(e) => return error_response(e),
         }
-    };
-    let hits = match hits {
-        Ok(h) => h,
-        Err(e) => return error_response(e),
     };
     if !explain {
         // 无 explain 参数：响应形状零变化（R-M11-3）——与既有路径逐字节
@@ -355,7 +363,18 @@ async fn search(
     }
     .await;
     match res {
-        Ok(hits) => (StatusCode::OK, Json(serde_json::json!({ "hits": hits }))).into_response(),
+        Ok(dtos) => {
+            // M17：rewritten_query 仅改写发生时出现在顶层（缺省不出现
+            // ——explain=0 / 无改写两路响应形状零漂移）
+            let mut body = serde_json::json!({ "hits": dtos });
+            if let Some(rq) = &rewritten_query {
+                body.as_object_mut().unwrap().insert(
+                    "rewritten_query".into(),
+                    serde_json::Value::String(rq.clone()),
+                );
+            }
+            (StatusCode::OK, Json(body)).into_response()
+        }
         Err(e) => error_response(e),
     }
 }

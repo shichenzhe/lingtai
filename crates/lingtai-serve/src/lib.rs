@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use lingtai_core::Lingtai;
-use lingtai_core::llm::{ChatCfg, EmbedCfg, RerankerCfg};
+use lingtai_core::llm::{ChatCfg, ChatClient, EmbedCfg, RerankerCfg};
 use lingtai_core::pg::PgStore;
 use lingtai_core::sqlite::DEFAULT_DIMS;
 use lingtai_core::vector::{Embedder, Reranker};
@@ -226,6 +226,10 @@ pub struct SearchCfg {
     /// 保留——权重全关下 k ∈ {1,60,600} 读数持平，60 无损）；0 钳 1
     /// （[`SearchCfg::rrf_k`]）；负值/非整数 TOML 解析即拒。
     pub rrf_k: u32,
+    /// 查询改写开关（M17，spec §12.13）：true 时混合检索 BM25 路先经
+    /// `[llm.chat]` 改写（向量路不变）；缺省 false = 行为零漂移。chat 未
+    /// 配置时恒关（启动单次 warn——降级铁则不报错不阻断）。
+    pub query_rewrite: bool,
 }
 
 impl Default for SearchCfg {
@@ -235,6 +239,7 @@ impl Default for SearchCfg {
             confidence_weight: 0.0,
             recency_tau_days: 30.0,
             rrf_k: 60,
+            query_rewrite: false,
         }
     }
 }
@@ -643,6 +648,25 @@ fn pg_dump_available() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+/// 查询改写接线（M17，`[search] query_rewrite` + `[llm.chat]` 双重闸，
+/// 由 [`run`] 在 `set_rrf_k` 之后调用；独立成函数以便矩阵测试）：开关
+/// 开且 chat 在场才注入 [`Lingtai::set_query_rewriter`]；chat 缺失单次
+/// warn（配置意图未满足，R-M17-3 降级铁则不报错不阻断），chat 在场但
+/// 构造失败同款单次 warn。缺省 false = 零注入零漂移。
+fn wire_query_rewriter(lt: &Lingtai, cfg: &ServeConfig) {
+    if cfg.search.query_rewrite {
+        match &cfg.llm.chat {
+            Some(chat_cfg) => match ChatClient::new(chat_cfg) {
+                Ok(c) => lt.set_query_rewriter(Some(c)),
+                Err(e) => tracing::warn!(error = %e, "查询改写关闭：llm.chat 配置无效"),
+            },
+            None => tracing::warn!(
+                "[search] query_rewrite = true 但未配置 [llm.chat]；查询改写关闭（降级铁则）"
+            ),
+        }
+    }
+}
+
 /// 启动服务：按 `[storage]` 工厂开门面（缺省 sqlite / postgres 显式，
 /// M3-4）→ 组装 router → `axum::serve`；后台 `tokio::spawn` 备份循环与
 /// dream 调度器（未配置 llm.chat 时 LLM 五级单次 warn 后跳过、衰减级
@@ -695,6 +719,9 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     lt.set_search_weights(weights);
     // RRF 融合常数（M12，[search] rrf_k）：缺省 60，注入覆盖（eval 扫参通路）
     lt.set_rrf_k(cfg.search.rrf_k());
+    // 查询改写（M17，[search] query_rewrite）：双重闸——开关开且 [llm.chat]
+    // 在场才注入；chat 缺失单次 warn（配置意图未满足，能力关闭不报错）。
+    wire_query_rewriter(&lt, &cfg);
     // M14（spec §12.10-4）：Rewrite 软失效联动开关注入 core 门面——capture
     // 两面（REST /api/capture 与 MCP mem_capture 直连）同经
     // Lingtai::capture_transcript 消费；缺省 true（零注入即缺省开）
@@ -1032,6 +1059,7 @@ mod tests {
                 confidence_weight: 0.0,
                 recency_tau_days: 30.0,
                 rrf_k: 60,
+                query_rewrite: false,
             },
             "缺省 = 0.1/0/τ30（M12 校准落定：冻结兼容域内最优）"
         );
@@ -1086,6 +1114,87 @@ mod tests {
         // 负值 / 非整数：反序列化拒绝（配置错误明确报错）
         assert!(toml::from_str::<ServeConfig>("[search]\nrrf_k = -5\n").is_err());
         assert!(toml::from_str::<ServeConfig>("[search]\nrrf_k = 1.5\n").is_err());
+    }
+
+    // ---- M17：[search] query_rewrite 查询改写 ----
+
+    /// 查询改写开关 `[search] query_rewrite`（M17，spec §12.13）：缺省
+    /// false（零漂移——不写键行为不变）；显式 true 生效（注入还要求
+    /// `[llm.chat]` 在场——双重闸，见 [`wire_query_rewriter`]）。
+    #[test]
+    fn search_cfg_query_rewrite_default_off_parses() {
+        let cfg = parse_cfg("");
+        assert!(!cfg.search.query_rewrite, "缺省 false = 零漂移");
+        assert!(!ServeConfig::default().search.query_rewrite);
+        let cfg = parse_cfg("[search]\nquery_rewrite = true\n");
+        assert!(cfg.search.query_rewrite);
+    }
+
+    /// 双重闸矩阵（R-M17-3）：开关开 + chat 在场 → 注入（explain 带外
+    /// rewritten_query = mock 改写词，恰 1 次调用）；缺省（键不写）→
+    /// 不注入——chat 在场也零调用；开关开但无 chat → 能力关闭不报错
+    /// （降级铁则：检索照常返回，rewritten_query 恒 None）。
+    #[tokio::test]
+    async fn wire_query_rewriter_double_gate_matrix() {
+        use lingtai_core::index::MemFilter;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, ResponseTemplate};
+
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": "改写词"}}]
+            })))
+            .mount(&server)
+            .await;
+        let chat_at_mock = ChatCfg {
+            base_url: server.uri(),
+            model: "test-model".into(),
+            api_key: None,
+        };
+
+        // 开关开 + chat 在场 → 注入生效：explain 带外返回改写词
+        let d = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(d.path()).unwrap();
+        let mut cfg = ServeConfig::default();
+        cfg.search.query_rewrite = true;
+        cfg.llm.chat = Some(chat_at_mock.clone());
+        wire_query_rewriter(&lt, &cfg);
+        let out = lt
+            .hybrid_search_explain("q", &MemFilter::default(), None, 5)
+            .await
+            .unwrap();
+        assert_eq!(out.rewritten_query.as_deref(), Some("改写词"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        // 缺省（键不写 = false）→ 不注入：chat 在场也零调用
+        let d = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(d.path()).unwrap();
+        let mut cfg = ServeConfig::default();
+        cfg.llm.chat = Some(chat_at_mock.clone());
+        wire_query_rewriter(&lt, &cfg);
+        let out = lt
+            .hybrid_search_explain("q", &MemFilter::default(), None, 5)
+            .await
+            .unwrap();
+        assert!(out.rewritten_query.is_none(), "缺省 → 未注入");
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            1,
+            "零新增 chat 调用"
+        );
+
+        // 开关开但无 chat → 降级：不注入不报错（检索照常）
+        let d = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(d.path()).unwrap();
+        let mut cfg = ServeConfig::default();
+        cfg.search.query_rewrite = true;
+        wire_query_rewriter(&lt, &cfg);
+        let out = lt
+            .hybrid_search_explain("q", &MemFilter::default(), None, 5)
+            .await
+            .unwrap();
+        assert!(out.rewritten_query.is_none(), "无 chat → 恒关");
     }
 
     // ---- M13-TB：[gen] L0 会话摘要配置 ----
