@@ -94,7 +94,9 @@ memory_versions (                 -- 版本链（编辑/审核/回滚全留快�
 transcripts (                     -- Agent 会话原文（dream encode 的原料）
   id TEXT PRIMARY KEY, machine TEXT, project TEXT, session_id TEXT,
   agent TEXT, content TEXT NOT NULL, at TEXT NOT NULL
-  -- 唯一索引 (machine, session_id)：同会话重捕获 = DELETE+INSERT 整体替换
+  -- 唯一索引 (machine, session_id)：同会话重捕获 = DELETE+INSERT 整体替换；
+  -- M14 起替换带三态判定（Unchanged/Growth/Rewrite，纯字节），Rewrite
+  -- 触发旧 source 记忆软失效联动（capture 两面同径，见 §7/§8）
   -- 无 scope 列：L0 摘要因此是全局口径
 );
 events (                          -- 审计流（append-only）
@@ -108,7 +110,9 @@ scope_acl (                       -- v6，M9：显式 ACL 行
 dream_state (                     -- v3：KV 水位/memo 表（sqlite TEXT kv / pg 同形）
   key TEXT PRIMARY KEY, value TEXT NOT NULL
   -- 已用键：encode 游标、audit 抽样游标、nm:/mj: 归并记忆、
-  --          generation:watermark、decay_cursor、pf:<user> 画像输入水位
+  --          generation:watermark、decay_cursor、pf:<user> 画像输入水位、
+  --          enc:t:<machine>:<session_id> 编码哈希水位（M14 内容寻址判重）、
+  --          ug:<簇成员哈希> 升级簇否决记忆（M6）
 );
 gen_cache (                       -- v7，M13：服务端生成物缓存（当前仅 L0）
   cache_key TEXT PRIMARY KEY,     -- 服务端常量派生（如 "l0:s=8:l=15"），无用户输入面
@@ -246,8 +250,8 @@ encode → audit → upgrade → merge → profile → decay
 
 | pass | 干什么 | 幂等/水位手法 |
 |---|---|---|
-| **encode** | transcripts → LLM 编码为 **pending episodic** 记忆（个人 scope `personal:<default_user>`；输入超长按字符截断 24k） | transcripts 游标；同会话重捕获（DELETE+INSERT）天然去重 |
-| **audit** | 每轮随机抽查 `audit_sample=20` 条 active episodic 对照底账纠错（ hallucination 防线） | 抽样游标 |
+| **encode** | transcripts → LLM 编码为 **pending episodic** 记忆（个人 scope `personal:<default_user>`；输入超长按字符截断 24k） | transcripts 游标；M14 起判重**内容寻址化**：source = `lt:t:<machine>:<session_id>:<hash16>`（content 的 FNV-1a 64），dream_state `enc:t:<machine>:<session_id>` 记该会话最近已编码哈希——同会话重捕获同内容（Unchanged）整条 NOOP 零 LLM；同哈希跳过 + `memories_by_source` 双保险（状态被清而记忆在场时回补水位）；哈希水位只在编码成功（含空产出）时推进 |
+| **audit** | 每轮随机抽查 `audit_sample=20` 条 active episodic 对照底账纠错（hallucination 防线）；M14 起两代指针分径：旧格式 `lt:t:<m>:<date>:<id>` 按行 id 回表；新格式走**哈希门控**——取会话最新行（`latest_transcript_for`），行内容哈希 == 指针 hash16（原文逐字节在场）才对照，不等/查无行优雅跳过计 `skipped_no_transcript`（防伪矛盾） | 抽样游标 |
 | **upgrade**（M5） | episodic → semantic 提炼：LLM 判可泛化 → 产 pending semantic + `lt:e:<源id>` 指针入 sources；批准后**对账归档**原 episodic（type-guard：仅 episodic 被归档，防误伤） | `lt:e:` 指针；对账扫描只认 semantic 型 + lt:e: 前缀（`lt:profile:` 不入扫描——M12 隔离裁定） |
 | **merge**（M5） | 等价对检测 → **后入者置 conflict** 待人工终审（永不自动合并删除） | `nm:`/`mj:` memoization + `generation:watermark` 双因素防"修改后复活"（水印代际变了就重检） |
 | **profile**（M12，第六级） | 聚合 `personal:<default_user>` 的 **user/feedback 型 active** 记忆（排除画像件自身防自引用）→ LLM 中文归纳 → `lt:profile:<default_user>` 单键 upsert 的 **pending user 型画像**（内容不变 no-op；同 id 版本链可回滚；事件 `dream.profile`） | `pf:<user>` 输入水位（max modified_at——set_status 刷 modified_at 故状态翻转也推进水位）；memo 仅在归纳落定后写（失败轮重试） |
@@ -269,7 +273,7 @@ encode → audit → upgrade → merge → profile → decay
 | 同端点 update 分支 / `PATCH`（编辑既有） | 保持旧状态（编辑走版本链可回滚，不设门——R-M12-2） |
 | `POST /{id}/status` / rollback | 人工裁决动作本身 |
 | UI 表单 | 全部是编辑/裁决/回滚（无新建表单） |
-| `POST /api/capture` / MCP `mem_capture` | transcripts/事件（非记忆写入） |
+| `POST /api/capture` / MCP `mem_capture` | transcripts/事件（非记忆写入）；M14 起同经 core 门面 `capture_transcript` 单点——三态判定 + Rewrite 且 `[dream] invalidate_on_rewrite`（缺省 true，serve 启动注入门面）时旧 source 记忆**软失效**置 conflict（`memories.invalidated` 事件审计，REST/MCP direct 两面行为一致；REST 恒 204、MCP 回 "ok" 不变） |
 
 ### 8.2 require_approval 写入门禁（M12）
 
