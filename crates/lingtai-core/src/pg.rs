@@ -2113,18 +2113,35 @@ mod dual_tests {
         let h = harness().await;
         for (name, b) in &h.cases {
             assert!(
-                b.latest_transcript_for("mac1", "s-lt").await.unwrap().is_none(),
+                b.latest_transcript_for("mac1", "s-lt")
+                    .await
+                    .unwrap()
+                    .is_none(),
                 "[{name}] 查无会话 → None"
             );
-            let first = b.upsert_transcript(&nt("s-lt", "第一次全量")).await.unwrap();
-            let got = b.latest_transcript_for("mac1", "s-lt").await.unwrap().unwrap();
+            let first = b
+                .upsert_transcript(&nt("s-lt", "第一次全量"))
+                .await
+                .unwrap();
+            let got = b
+                .latest_transcript_for("mac1", "s-lt")
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(got.id, first.id, "[{name}]");
             assert_eq!(got.content, "第一次全量", "[{name}]");
             assert_eq!(got.session_id, "s-lt", "[{name}]");
 
             // 重捕获（DELETE+INSERT）→ 最新行；联合键含 machine
-            let second = b.upsert_transcript(&nt("s-lt", "第二次全量")).await.unwrap();
-            let got = b.latest_transcript_for("mac1", "s-lt").await.unwrap().unwrap();
+            let second = b
+                .upsert_transcript(&nt("s-lt", "第二次全量"))
+                .await
+                .unwrap();
+            let got = b
+                .latest_transcript_for("mac1", "s-lt")
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(got.id, second.id, "[{name}] 替换后即最新行");
             let other_machine = NewTranscript {
                 machine: "mac2".into(),

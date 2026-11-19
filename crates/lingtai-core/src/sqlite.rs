@@ -2291,11 +2291,17 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            s.latest_transcript_for("mac1", "s1").unwrap().unwrap().content,
+            s.latest_transcript_for("mac1", "s1")
+                .unwrap()
+                .unwrap()
+                .content,
             "第二次全量"
         );
         assert_eq!(
-            s.latest_transcript_for("mac2", "s1").unwrap().unwrap().content,
+            s.latest_transcript_for("mac2", "s1")
+                .unwrap()
+                .unwrap()
+                .content,
             "另一机器同会话"
         );
         assert!(s.latest_transcript_for("mac1", "sX").unwrap().is_none());

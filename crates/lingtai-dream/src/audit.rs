@@ -414,7 +414,10 @@ mod tests {
         let legacy = mem_with_sources(&["lt:t:mac-1:2026-11-15:01jdz0aaaaaaaaaaaaaaaaaaaaaa"]);
         assert_eq!(content_pointer_of(&legacy), None);
         // 无指针 / 空段 → None
-        assert_eq!(content_pointer_of(&mem_with_sources(&["lt:file:x.md"])), None);
+        assert_eq!(
+            content_pointer_of(&mem_with_sources(&["lt:file:x.md"])),
+            None
+        );
         assert_eq!(content_pointer_of(&mem_with_sources(&[])), None);
         assert_eq!(
             content_pointer_of(&mem_with_sources(&["lt:t:mac-1::0123456789abcdef"])),

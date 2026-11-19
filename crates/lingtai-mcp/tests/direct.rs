@@ -381,7 +381,11 @@ async fn capture_rewrite_soft_invalidates_session_memories() {
         .and_then(|(_, p)| p.as_ref())
         .expect("联动事件 payload 在位");
     assert!(
-        payload.get("memory_ids").unwrap().to_string().contains(&m.id),
+        payload
+            .get("memory_ids")
+            .unwrap()
+            .to_string()
+            .contains(&m.id),
         "事件 payload 列出失效 memory_id：{payload}"
     );
 }

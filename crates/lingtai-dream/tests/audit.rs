@@ -416,7 +416,11 @@ use lingtai_core::model::TranscriptRecord;
 use lingtai_dream::encode::content_hash16;
 
 /// 指定会话的 transcript 落库（既有 helper 固定 s-1，此处参数化以免互踩）。
-async fn upsert_session_transcript(lt: &Lingtai, session_id: &str, content: &str) -> TranscriptRecord {
+async fn upsert_session_transcript(
+    lt: &Lingtai,
+    session_id: &str,
+    content: &str,
+) -> TranscriptRecord {
     lt.store
         .upsert_transcript(&NewTranscript {
             machine: "mac-1".into(),
@@ -526,9 +530,18 @@ async fn new_format_hash_mismatch_skips_and_legacy_unaffected() {
         (1, 1),
         "旧格式 checked、新格式哈希不等跳过"
     );
-    assert_eq!(server.received_requests().await.unwrap().len(), 1, "仅旧格式触 LLM");
     assert_eq!(
-        lt.store.get_memory(&stale.id).await.unwrap().unwrap().status,
+        server.received_requests().await.unwrap().len(),
+        1,
+        "仅旧格式触 LLM"
+    );
+    assert_eq!(
+        lt.store
+            .get_memory(&stale.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
         MemoryStatus::Active,
         "哈希不等的记忆不动（不产伪矛盾）"
     );
@@ -537,7 +550,12 @@ async fn new_format_hash_mismatch_skips_and_legacy_unaffected() {
         "跳过不落版本快照"
     );
     assert_eq!(
-        lt.store.get_memory(&legacy.id).await.unwrap().unwrap().status,
+        lt.store
+            .get_memory(&legacy.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
         MemoryStatus::Active,
         "旧格式路径不受扰（consistent 不动）"
     );

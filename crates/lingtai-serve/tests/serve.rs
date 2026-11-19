@@ -342,7 +342,11 @@ async fn capture_rewrite_soft_invalidates_session_memories() {
         "capture 响应形状冻结（204 无体，不增键）"
     );
     let got = lt.store.get_memory(&m.id).await.unwrap().unwrap();
-    assert_eq!(got.status, MemoryStatus::Conflict, "Rewrite 后旧 source 记忆置 conflict");
+    assert_eq!(
+        got.status,
+        MemoryStatus::Conflict,
+        "Rewrite 后旧 source 记忆置 conflict"
+    );
     assert_eq!(got.body, m.body, "正文不动（仅状态位，不删除）");
 
     // 审计事件一条：kind=memories.invalidated、actor=capture、payload 列 id
@@ -357,7 +361,11 @@ async fn capture_rewrite_soft_invalidates_session_memories() {
         .and_then(|(_, p)| p.as_ref())
         .expect("联动落 memories.invalidated 审计事件");
     assert!(
-        payload.get("memory_ids").unwrap().to_string().contains(&m.id),
+        payload
+            .get("memory_ids")
+            .unwrap()
+            .to_string()
+            .contains(&m.id),
         "事件 payload 列出失效 memory_id：{payload}"
     );
     assert_eq!(payload["session"], "s-rw", "事件 payload 带会话标识");
