@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use lingtai_core::Lingtai;
 use lingtai_core::model::{MemoryStatus, MemoryType};
-use lingtai_mcp::{AddMemoryRequest, CaptureEvent, DirectBackend, MemoryBackend, MemoryDto};
+use lingtai_mcp::{
+    AddMemoryRequest, CaptureEvent, DirectBackend, MemoryBackend, MemoryDto, capture_event,
+};
 
 #[tokio::test]
 async fn direct_backend_crud() {
@@ -422,5 +424,71 @@ async fn capture_rewrite_respects_invalidate_on_rewrite_switch() {
             .iter()
             .any(|(_, kind, _, _)| kind == "memories.invalidated"),
         "开关关：不落联动事件"
+    );
+}
+
+// ---- M18（spec §12.14，Task 2）：owner 身份注入（显式参数，与 actor 正交） ----
+
+/// `capture_event` 的 owner 是显式入参（不反解 actor 字符串——REST 面传
+/// token 解析出的用户名，与 `human:<user>` 审计串正交）；MCP direct 面
+/// （mem_capture）无身份传播，恒 `"default"`；payload 携带的外来 owner
+/// 字段被服务端忽略（R-M18-1）。
+#[tokio::test]
+async fn capture_event_owner_parameter_scopes_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+
+    // REST 面等价直调：owner=alice 落库（与 actor 审计串各自独立）
+    capture_event(
+        &lt,
+        transcript_event("mac-m18", "s-a", "alice 的会话流水"),
+        "human:alice",
+        "alice",
+    )
+    .await
+    .unwrap();
+    let got = lt
+        .store
+        .latest_transcript_for("alice", "mac-m18", "s-a")
+        .await
+        .unwrap()
+        .expect("owner=alice 行在场");
+    assert_eq!(got.content, "alice 的会话流水");
+
+    // MCP direct 面：无身份传播 → owner 恒 default；payload 外来 owner
+    // 字段不得成为租户（R-M18-1——TranscriptPayload 无该字段）
+    let b = DirectBackend {
+        lt: lt.clone(),
+        default_scope: "personal:default".into(),
+    };
+    let mut ev = transcript_event("mac-m18", "s-a", "bob 侧的会话流水");
+    ev.payload
+        .as_object_mut()
+        .unwrap()
+        .insert("owner".into(), serde_json::json!("mallory"));
+    b.capture(ev).await.unwrap();
+    assert!(
+        lt.store
+            .latest_transcript_for("mallory", "mac-m18", "s-a")
+            .await
+            .unwrap()
+            .is_none(),
+        "payload 外来 owner 不得成为租户（R-M18-1）"
+    );
+    assert!(
+        lt.store
+            .latest_transcript_for("default", "mac-m18", "s-a")
+            .await
+            .unwrap()
+            .is_some(),
+        "MCP direct 面无身份传播，owner 恒 default"
+    );
+    // 与 alice 行共存（owner 范围 upsert 键，T1 语义在 capture 面生效）
+    assert!(
+        lt.store
+            .latest_transcript_for("alice", "mac-m18", "s-a")
+            .await
+            .unwrap()
+            .is_some()
     );
 }

@@ -53,21 +53,27 @@ struct TranscriptPayload {
 /// （MCP mem_capture，actor 固定 "agent"）共用同一分流与校验——行为零漂移。
 ///
 /// - `kind="transcript"` → payload 须含 machine/project/session_id/agent/
-///   content，按 (machine, session_id) upsert（M2-2 服务端去重）；M14
-///   （spec §12.10，Task B 接线）起走 [`Lingtai::capture_transcript`]
-///   单点——三态判定 + Rewrite 且开关开时旧 source 记忆软失效联动
-///   （开关随 `Lingtai` 门面走：serve 启动按 `[dream]
-///   invalidate_on_rewrite` 注入，缺省 true，direct 面同语义）；
+///   content，按 (owner, machine, session_id) upsert（M2-2 服务端去重，
+///   M18 起 upsert 键含 owner）；M14（spec §12.10，Task B 接线）起走
+///   [`Lingtai::capture_transcript`] 单点——三态判定 + Rewrite 且开关开时
+///   旧 source 记忆软失效联动（M18：联动按 owner 归属过滤，见门面文档；
+///   开关随 `Lingtai` 门面走：serve 启动按 `[dream] invalidate_on_rewrite`
+///   注入，缺省 true，direct 面同语义）；
+///   `owner`（M18，spec §12.14，R-M18-1）是**显式入参**（不反解 actor
+///   字符串——两概念正交）：REST 面传呈递 token 解析出的用户名（未鉴权
+///   `"default"`），MCP direct 面恒 `"default"`（该面无身份传播）；
+///   payload 携带的外来 owner 字段被 [`TranscriptPayload`] 反序列化
+///   天然忽略（客户端不可声明租户）；
 /// - 其余 kind → 落 events，actor 取入参。
-pub async fn capture_event(lt: &Lingtai, ev: CaptureEvent, actor: &str) -> Result<()> {
+pub async fn capture_event(lt: &Lingtai, ev: CaptureEvent, actor: &str, owner: &str) -> Result<()> {
     if ev.kind == "transcript" {
         let t: TranscriptPayload = serde_json::from_value(ev.payload).map_err(|e| {
             CoreError::Invalid(format!("transcript payload missing/invalid fields: {e}"))
         })?;
         let nt = NewTranscript {
-            // M18 Task 1：owner 先恒 "default"（零漂移）；Task 2 起改取
-            // actor 身份解析链（未鉴权恒 "default"，R-M18-1）
-            owner: "default".into(),
+            // M18（R-M18-1）：owner 只取调用方身份解析结果（显式入参）；
+            // 空串由门面 capture_transcript 单点拒绝
+            owner: owner.to_string(),
             machine: t.machine,
             project: t.project,
             session_id: t.session_id,
@@ -145,7 +151,9 @@ impl MemoryBackend for DirectBackend {
     }
 
     async fn capture(&self, ev: CaptureEvent) -> Result<()> {
-        // MCP mem_capture 面（/mcp 直连）：actor 沿 "agent"（M1 起现状）。
-        capture_event(&self.lt, ev, "agent").await
+        // MCP mem_capture 面（/mcp 直连）：actor 沿 "agent"（M1 起现状）；
+        // owner 恒 "default"（M18）——工具调用不携带 AuthContext（鉴权门
+        // 在 HTTP 层，身份不进 MCP 会话），与未鉴权部署同口径（R-M18-2）。
+        capture_event(&self.lt, ev, "agent", "default").await
     }
 }

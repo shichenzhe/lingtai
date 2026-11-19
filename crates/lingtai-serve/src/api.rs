@@ -5,8 +5,10 @@
 //! 写路径（add/capture）复用 `AppState.mcp.backend`（DirectBackend，
 //! 与 MCP 工具同一行为：默认 scope 回填、校验；add 成功后内联嵌入，
 //! M2-9 R-M2-7）；
-//! capture 的 kind="transcript" 分流按 (machine, session_id) upsert——
-//! 同会话重传全量只留最新一行（M2-2 服务端去重），其余 kind 落 events 不变
+//! capture 的 kind="transcript" 分流按 (owner, machine, session_id) upsert
+//! （M18 起 upsert 键含 owner——owner = 呈递 token 解析出的用户名，未鉴权/
+//! 单 token 恒 "default"，请求体 owner 字段忽略，R-M18-1）——同 owner 同
+//! 会话重传全量只留最新一行（M2-2 服务端去重），其余 kind 落 events 不变
 //! （M9-T3 起 actor 参数化：有身份记 `human:<user>`，无鉴权沿用 "agent"）；
 //! search 走 `Lingtai::hybrid_search`（M2-9：向量召回 + RRF + 条件 rerank；
 //! 未配置 embedder 时等价 BM25，wire 不变），index 需要 limit/max_lines
@@ -784,7 +786,10 @@ async fn list_memories(
 /// 门 = 本人 `personal:<user>` 的 writer（[`system_write_denied`]——owner
 /// 默认 admin 即通，hooks/watch 等 agent 链路零配置可用，显式降权行可
 /// 封禁）；actor：有身份 `human:<user>`（events 审计），无鉴权 "agent"
-/// （现状）。
+/// （现状）。M18（spec §12.14，R-M18-1）：transcript 的 owner = 呈递
+/// token 解析出的用户名（单 token 超管恒 "default"），未鉴权 `"default"`
+/// （现状零漂移）；请求体任何 owner 字段被 direct.rs 的 payload 反序列化
+/// 忽略（客户端不可声明租户）。
 async fn capture(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -798,7 +803,8 @@ async fn capture(
         return d.rest();
     }
     let actor = guard.actor().unwrap_or_else(|| "agent".into());
-    match capture_event(&st.lt, ev, &actor).await {
+    let owner = guard.user().unwrap_or("default").to_string();
+    match capture_event(&st.lt, ev, &actor, &owner).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => error_response(e),
     }

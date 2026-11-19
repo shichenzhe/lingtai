@@ -371,6 +371,227 @@ async fn capture_rewrite_soft_invalidates_session_memories() {
     assert_eq!(payload["session"], "s-rw", "事件 payload 带会话标识");
 }
 
+// ---- M18（spec §12.14，Task 2）：capture 链 owner 身份注入（双用户隔离） ----
+
+/// M18 测试夹具（tests/users.rs 同款生产形态）：DB 双源身份表 =
+/// bootstrap 超管 + users 表（`AuthIdentities::db_backed`）。返回与
+/// AppState 共享同一 `Arc<Lingtai>` 的带鉴权 router。
+fn authed_test_app(dir: &Path) -> (axum::Router, Arc<Lingtai>) {
+    let lt = Arc::new(Lingtai::open(dir).unwrap());
+    let backend = Arc::new(DirectBackend {
+        lt: Arc::clone(&lt),
+        default_scope: "personal:default".into(),
+    });
+    let state = AppState {
+        lt: Arc::clone(&lt),
+        governance: lingtai_serve::governance::GovernanceGate::default(),
+        l0: lingtai_serve::l0::GenState::default(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:default".into(),
+        },
+    };
+    let ids = lingtai_serve::auth::AuthIdentities::db_backed(
+        Some("tok-m18-bootstrap".into()),
+        Arc::clone(&lt),
+    );
+    (
+        lingtai_serve::build_router_with_identities(state, Some(ids)),
+        lt,
+    )
+}
+
+/// Bearer token + JSON body 的 POST（authed 夹具专用；post_json 无鉴权头）。
+async fn bearer_json(
+    app: &axum::Router,
+    token: &str,
+    uri: &str,
+    body: &str,
+) -> axum::http::Response<Body> {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+/// bootstrap 超管经 `POST /api/users` 建号拿 token（M15 生产链路）。
+async fn create_user_token(app: &axum::Router, username: &str) -> String {
+    let resp = bearer_json(
+        app,
+        "tok-m18-bootstrap",
+        "/api/users",
+        &format!(r#"{{"username":"{username}","is_admin":false}}"#),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "bootstrap 建号 {username} 应 201"
+    );
+    let v = json_body(resp).await;
+    v["token"].as_str().expect("建号响应含 token").to_string()
+}
+
+/// 双用户 capture 隔离（M18 核心用例）：alice/bob 各持 token 对同一
+/// (machine, session_id) capture → transcripts 两行共存（owner 各归各，
+/// upsert 键含 owner——互不替换互不可合并）；alice 的 Rewrite 只软失效
+/// 本人库记忆，bob 的记忆不受扰。payload 携带的外来 owner 字段被服务端
+/// 忽略（R-M18-1）；bootstrap 超管（单 token 形态，身份恒 "default"）的
+/// capture 落 default 租户（R-M18-2 零漂移口径）。
+#[tokio::test]
+async fn capture_isolated_by_user_token() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path());
+    let alice = create_user_token(&app, "alice").await;
+    let bob = create_user_token(&app, "bob").await;
+
+    let cap = |session_id: &str, content: &str| {
+        format!(
+            r#"{{"kind":"transcript","payload":{{"machine":"mac-iso","project":"lingtai",
+                "session_id":"{session_id}","agent":"claude","content":"{content}"}}}}"#
+        )
+    };
+    // alice 先对 (mac-iso, s-iso) 传 content A → 204
+    let resp = bearer_json(
+        &app,
+        &alice,
+        "/api/capture",
+        &cap("s-iso", "alice 分支甲的会话流水"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    // bob 同 (machine, session) 传 content B，payload 夹带外来 owner 字段
+    // （R-M18-1：服务端忽略——owner 只取 token 解析）→ 204
+    let foreign = r#"{"kind":"transcript","payload":{"machine":"mac-iso","project":"lingtai",
+        "session_id":"s-iso","agent":"claude","content":"bob 分支乙的会话流水","owner":"mallory"}}"#;
+    let resp = bearer_json(&app, &bob, "/api/capture", foreign).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // 库内两行共存：owner = 呈递 token 解析出的用户；外来 owner 不落行
+    assert_eq!(
+        count(dir.path(), "transcripts"),
+        2,
+        "同 (machine,session) 双 owner 应两行共存（互不替换）"
+    );
+    let conn = rusqlite::Connection::open_with_flags(
+        dir.path().join("lingtai.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut stmt = conn
+        .prepare("SELECT owner, content FROM transcripts ORDER BY owner")
+        .unwrap();
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("alice".to_string(), "alice 分支甲的会话流水".to_string()),
+            ("bob".to_string(), "bob 分支乙的会话流水".to_string()),
+        ],
+        "owner = 呈递 token 的用户；payload 外来 owner 被忽略"
+    );
+
+    // 两人的会话派生记忆（dream encode 产物形状；归属按 R-M18-5 的
+    // scope `personal:<owner>` 口径）
+    let mem_of = |user: &str, title: &str, tail: &str| NewMemory {
+        type_: MemoryType::Episodic,
+        scope: format!("personal:{user}"),
+        title: Some(title.into()),
+        body: "回退前的会话决策记忆。".into(),
+        confidence: 0.5,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![format!("lt:t:mac-iso:s-iso:{tail}")],
+    };
+    let ma = lt
+        .add(mem_of("alice", "alice 旧分支记忆", &"a".repeat(16)))
+        .await
+        .unwrap();
+    let mb = lt
+        .add(mem_of("bob", "bob 分支乙记忆", &"b".repeat(16)))
+        .await
+        .unwrap();
+
+    // alice Rewrite（非前缀回退）：响应形状冻结 204 无体；只软失效本人库
+    let resp = bearer_json(
+        &app,
+        &alice,
+        "/api/capture",
+        &cap("s-iso", "alice 回退后的另一分支流水"),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NO_CONTENT,
+        "capture 响应形状冻结（204 无体，不增键）"
+    );
+    assert_eq!(
+        lt.store.get_memory(&ma.id).await.unwrap().unwrap().status,
+        MemoryStatus::Conflict,
+        "alice 的 Rewrite 软失效本人库记忆"
+    );
+    assert_eq!(
+        lt.store.get_memory(&mb.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active,
+        "alice 的 Rewrite 不得软失效 bob 的记忆（跨租户隔离）"
+    );
+
+    // bootstrap 超管（单 token 形态 → 身份 "default"）：capture 落 default 租户
+    let resp = bearer_json(
+        &app,
+        "tok-m18-bootstrap",
+        "/api/capture",
+        &cap("s-boot", "bootstrap 的会话流水"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(
+        lt.store
+            .latest_transcript_for("default", "mac-iso", "s-boot")
+            .await
+            .unwrap()
+            .is_some(),
+        "单 token 身份 default → owner=default（R-M18-2）"
+    );
+}
+
+/// 未鉴权 capture → owner='default'（R-M18-2 零漂移锚点；既有 capture
+/// 用例的行为锁定，现状断言不动——本用例显式断言 owner 列取值）。
+#[tokio::test]
+async fn capture_unauthenticated_owner_is_default() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+    let resp = post_json(
+        &app,
+        "/api/capture",
+        r#"{"kind":"transcript","payload":{"machine":"mac-d","project":"lingtai",
+            "session_id":"s-d","agent":"claude","content":"未鉴权部署的会话流水"}}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let conn = rusqlite::Connection::open_with_flags(
+        dir.path().join("lingtai.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let owner: String = conn
+        .query_row("SELECT owner FROM transcripts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(owner, "default", "未鉴权 capture 恒落 default 租户");
+}
+
 #[tokio::test]
 async fn index_view_endpoint_caps_lines() {
     let dir = DataDir::new();

@@ -303,13 +303,29 @@ impl Lingtai {
     /// [`crate::backend::StoreBackend::upsert_transcript_tristate`] 返回，
     /// `[dream] invalidate_on_rewrite = false` 时调用方（REST capture /
     /// MCP mem_capture 接线面）持 Rewrite 判定不联动——本方法不被触达。
+    ///
+    /// **M18（spec §12.14）：失效目标按 owner 归属过滤**——具名 owner
+    /// （如 alice/bob）只失效本人 `personal:<owner>` 库的指针命中（记忆
+    /// 归属按 scope 反解，R-M18-5 口径）；`"default"`（未鉴权/单 token 的
+    /// 共享租户）保持 M14 全量前缀命中不变（零漂移锚点：存量部署 owner
+    /// 恒 default，行为逐字节一致）。
     pub async fn invalidate_transcript_memories(&self, old: &TranscriptRecord) -> Result<usize> {
         // 双查询（BTreeMap 按 id 去重并保 id 升序确定序）
         let exact = crate::model::legacy_transcript_source(old);
         let prefix = format!("lt:t:{}:{}:", old.machine, old.session_id);
+        // owner 归属过滤（M18）：default = 共享租户不滤（M14 全量命中）；
+        // 具名 owner 仅本人 personal 库（跨租户指针命中跳过）
+        let owner_scope = if old.owner == "default" {
+            None
+        } else {
+            Some(format!("personal:{}", old.owner))
+        };
         let mut targets: BTreeMap<String, Memory> = BTreeMap::new();
         for key in [&exact, &prefix] {
             for m in self.store.memories_by_source_prefix(key).await? {
+                if owner_scope.as_deref().is_some_and(|s| m.scope != s) {
+                    continue;
+                }
                 targets.insert(m.id.clone(), m);
             }
         }
@@ -379,7 +395,19 @@ impl Lingtai {
     ///
     /// 返回三态结果供调用方观测（两面响应形状冻结——REST 204 无体 /
     /// MCP 工具回 "ok"，`replaced` 目前仅日志消费）。
+    ///
+    /// M18（spec §12.14，Task 2）：`t.owner` 是租户归属的唯一事实源，
+    /// 门面单点校验非空（空串/纯空白 = 调用面漏填身份——明确报错而非
+    /// 静默落库产生不可归属的共享行）；Rewrite 软失效联动同 owner 判定
+    /// （[`Self::invalidate_transcript_memories`] 按 `t.owner` 归属过滤）。
     pub async fn capture_transcript(&self, t: &NewTranscript) -> Result<TranscriptUpsert> {
+        if t.owner.trim().is_empty() {
+            return Err(crate::model::CoreError::Invalid(
+                "transcript owner must not be empty; fill it from identity resolution (R-M18-1)"
+                    .into(),
+            )
+            .into());
+        }
         let up = self.store.upsert_transcript_tristate(t).await?;
         if let Some((old, ReplaceKind::Rewrite)) = &up.replaced {
             if self
@@ -1253,7 +1281,7 @@ mod tests {
     use std::sync::Arc;
 
     use crate::index::MemFilter;
-    use crate::model::{MemoryStatus, MemoryType, NewMemory, TranscriptRecord};
+    use crate::model::{MemoryStatus, MemoryType, NewMemory, NewTranscript, TranscriptRecord};
 
     use super::{Lingtai, clean_rewrite};
 
@@ -1633,6 +1661,100 @@ mod tests {
             .unwrap()
             .len();
         assert_eq!(conflicts, 105, "截断只影响事件载荷，不影响失效本身");
+    }
+
+    // ---- M18（spec §12.14，Task 2）：capture 门面 owner 校验 + 软失效 owner 隔离 ----
+
+    /// owner 是 upsert 键与租户归属的唯一事实源——门面单点拒绝空 owner
+    /// （空串/纯空白 = 调用面漏填身份；明确报错而非静默落库产生不可归属
+    /// 的共享行），且拒绝时底账零写入。
+    #[tokio::test]
+    async fn capture_transcript_rejects_empty_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        for owner in ["", "   "] {
+            let err = lt
+                .capture_transcript(&NewTranscript {
+                    owner: owner.into(),
+                    machine: "mac-1".into(),
+                    project: "p".into(),
+                    session_id: "s-e".into(),
+                    agent: "claude".into(),
+                    content: "内容".into(),
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("owner"),
+                "错误消息应点名 owner：{err:#}"
+            );
+        }
+        assert!(
+            lt.store
+                .unprocessed_transcripts(None, 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "空 owner 拒绝时底账零写入"
+        );
+    }
+
+    /// 双 owner 同 (machine, session)：Rewrite 软失效只联动本人库的记忆
+    /// （记忆归属按 scope `personal:<owner>` 反解，R-M18-5 口径）；
+    /// "default"（未鉴权/单 token 的共享租户）保持 M14 全量前缀命中不变
+    /// （零漂移锚点：存量部署 owner 恒 default）。
+    #[tokio::test]
+    async fn capture_transcript_invalidation_scoped_by_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let mut ma = nm("alice 会话派生的记忆");
+        ma.scope = "personal:alice".into();
+        ma.sources = vec!["lt:t:mac-iso:s-iso:aaaaaaaaaaaaaaaa".into()];
+        let ma = lt.add(ma).await.unwrap();
+        let mut mb = nm("bob 会话派生的记忆");
+        mb.scope = "personal:bob".into();
+        mb.sources = vec!["lt:t:mac-iso:s-iso:bbbbbbbbbbbbbbbb".into()];
+        let mb = lt.add(mb).await.unwrap();
+
+        let cap = |owner: &str, content: &str| NewTranscript {
+            owner: owner.into(),
+            machine: "mac-iso".into(),
+            project: "p".into(),
+            session_id: "s-iso".into(),
+            agent: "claude".into(),
+            content: content.into(),
+        };
+        // alice 首归档（无旧行不联动）+ 回退分叉（Rewrite）：只软失效本人库
+        lt.capture_transcript(&cap("alice", "分支甲的会话流水"))
+            .await
+            .unwrap();
+        lt.capture_transcript(&cap("alice", "回退后的另一分支流水"))
+            .await
+            .unwrap();
+        assert_eq!(
+            lt.store.get_memory(&ma.id).await.unwrap().unwrap().status,
+            MemoryStatus::Conflict,
+            "alice 的 Rewrite 软失效本人库记忆"
+        );
+        assert_eq!(
+            lt.store.get_memory(&mb.id).await.unwrap().unwrap().status,
+            MemoryStatus::Active,
+            "alice 的 Rewrite 不得软失效 bob 库的记忆（M18 租户隔离）"
+        );
+
+        // default 共享租户：同会话 Rewrite 保持全量前缀命中（含他人
+        // personal 库）——存量行为零漂移
+        lt.capture_transcript(&cap("default", "共享租户的首归档"))
+            .await
+            .unwrap();
+        lt.capture_transcript(&cap("default", "共享租户的回退分叉"))
+            .await
+            .unwrap();
+        assert_eq!(
+            lt.store.get_memory(&mb.id).await.unwrap().unwrap().status,
+            MemoryStatus::Conflict,
+            "default 租户 Rewrite 保持 M14 全量前缀命中（零漂移锚点）"
+        );
     }
 
     // ---- M17：BM25 路查询改写 ----
