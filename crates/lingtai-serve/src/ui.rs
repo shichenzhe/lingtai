@@ -928,7 +928,7 @@ fn acl_forbidden_response() -> Response {
         StatusCode::FORBIDDEN,
         Html(page(
             "无权限 · 灵台",
-            "<h1>403 · 需要 ACL 管理权限</h1>\n             <p>scope ACL 管理仅限超管（<code>[auth] admins</code> 列表用户，\n             或单 token 模式持 token 者）。</p>\n             <p><a href=\"/\">← 返回搜索</a></p>",
+            "<h1>403 · 需要 ACL 管理权限</h1>\n             <p>scope ACL 管理仅限超管（users 表 <code>is_admin</code> 账号，\n             或 bootstrap token 持有者）。</p>\n             <p><a href=\"/\">← 返回搜索</a></p>",
         )),
     )
         .into_response()

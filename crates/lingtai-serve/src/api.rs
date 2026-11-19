@@ -30,6 +30,11 @@
 //! `human:<user>`，`x-lingtai-actor` 头仅在无鉴权模式生效。
 //! M13-TB 起：`GET /api/l0`（L0 会话摘要，[`crate::l0`]）——已认证全局门
 //! （stats 同款 reader+；transcripts 无 scope 维度，服务端全局口径）。
+//! M15 起：`/api/users` 账号管理六端点（GET 列表 / POST 建号（201 + token
+//! 一次性返回）/ reset-token / disable / enable / DELETE（物理删 + scope_acl
+//! 级联清理）——仅超管（[`crate::auth::user_management_denied`]，无鉴权
+//! 信任态开放）；最后超管锁死保护（disable/delete 拒 409，R-M15-4）；
+//! 五类审计事件 `user.*`（payload 含目标 username 不含 token）。
 //!
 //! 错误 → 状态码映射：`CoreError::Invalid`（调用方输入问题）与查询语法错误
 //! → 400，`CoreError::NotFound` → 404，状态机非法转换（archived→其他）
@@ -81,6 +86,14 @@ pub fn router() -> Router<Arc<AppState>> {
             "/api/acl/{scope}",
             axum::routing::put(acl_put).delete(acl_delete),
         )
+        // M15（spec §12.11-3）：用户账号管理端点（仅超管；无鉴权模式同
+        // 既有管理面口径开放——信任态）。create/reset 的 token **一次性**
+        // 返回，明文永不落库/日志/事件（R-M15-1）。
+        .route("/api/users", get(users_list).post(users_create))
+        .route("/api/users/{username}/reset-token", post(users_reset_token))
+        .route("/api/users/{username}/disable", post(users_disable))
+        .route("/api/users/{username}/enable", post(users_enable))
+        .route("/api/users/{username}", axum::routing::delete(users_delete))
 }
 
 /// M4-B3 中间件本体（挂在 [`crate::build_router`] 的 api 子路由上）：
@@ -1219,7 +1232,7 @@ pub(crate) fn acl_set_validate(
     if !crate::auth::valid_username(&user) {
         return Err(format!(
             "acl user {user:?} 非法：须匹配白名单 ^[a-z0-9][a-z0-9_-]{{0,31}}$\
-             （与 [auth] tokens 的 username 同口径）"
+             （与 users 表 username 同口径）"
         ));
     }
     let role = Role::from_str(role.trim()).map_err(|e| e.to_string())?;
@@ -1294,6 +1307,315 @@ async fn acl_delete(
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => error_response(e),
     }
+}
+
+// ---- M15（spec §12.11-3）：用户账号管理端点（仅超管；R-M15-1/4/5） ----
+
+/// 审计事件五类（spec §12.11-7；payload 含目标 username，不含 token）。
+pub(crate) const USER_EVENT_CREATED: &str = "user.created";
+pub(crate) const USER_EVENT_TOKEN_RESET: &str = "user.token_reset";
+pub(crate) const USER_EVENT_DISABLED: &str = "user.disabled";
+pub(crate) const USER_EVENT_ENABLED: &str = "user.enabled";
+pub(crate) const USER_EVENT_DELETED: &str = "user.deleted";
+
+/// 用户 wire 形态（列表/状态变更响应；**无 token_hash**——hash 是凭证
+/// 等价物，不出管理面，R-M15-1）。
+#[derive(serde::Serialize)]
+pub(crate) struct UserDto {
+    username: String,
+    is_admin: bool,
+    created_at: String,
+    disabled_at: Option<String>,
+}
+
+impl UserDto {
+    fn of(u: &lingtai_core::backend::UserRecord) -> Self {
+        Self {
+            username: u.username.clone(),
+            is_admin: u.is_admin,
+            created_at: u.created_at.clone(),
+            disabled_at: u.disabled_at.clone(),
+        }
+    }
+}
+
+/// 建/重置响应（`{username, token}`——token **唯一一次可见**，R-M15-1）。
+#[derive(serde::Serialize)]
+pub(crate) struct UserTokenDto {
+    username: String,
+    token: String,
+}
+
+/// 建号入参校验（REST POST；UI 建号表单同口径消费）：trim + username
+/// 白名单 + "default" 保留名拒绝（bootstrap 超管的固定身份名——users 行
+/// 占用会造成审计/scope 归属歧义，M9 保留名规则在 DB 形态的延续）。
+pub(crate) fn user_create_validate(username: &str) -> Result<String, String> {
+    let username = username.trim().to_string();
+    if username.is_empty() {
+        return Err("username 不能为空".to_string());
+    }
+    if !crate::auth::valid_username(&username) {
+        return Err(format!(
+            "username {username:?} 非法：须匹配白名单 ^[a-z0-9][a-z0-9_-]{{0,31}}$\
+             （小写字母/数字开头，可含连字符与下划线，至多 32 字符）"
+        ));
+    }
+    if username == crate::auth::SUPER_USER {
+        return Err(format!(
+            "username {username:?} 是 bootstrap 超管保留名（[server] auth_token 恒映射\
+             该身份，R-M15-2）；请为账号另取用户名"
+        ));
+    }
+    Ok(username)
+}
+
+/// 操作者审计 actor（R-M9-5 同口径）：有身份 → `human:<user>`（token
+/// 解析为准）；无鉴权态 → `x-lingtai-actor` 头 / "human:anonymous"。
+fn user_mgmt_actor(auth: &Option<Extension<AuthContext>>, headers: &HeaderMap) -> String {
+    auth.as_ref()
+        .map(|Extension(ctx)| format!("human:{}", ctx.user))
+        .unwrap_or_else(|| actor_of(headers))
+}
+
+/// 用户审计事件落库（payload 只含目标 username——token 明文永不进事件，
+/// R-M15-1；失败仅 warn 不阻断管理操作——事件是审计旁路，主写已提交）。
+async fn audit_user_event(st: &Arc<AppState>, kind: &str, actor: &str, username: &str) {
+    let e = lingtai_core::model::NewEvent {
+        kind: kind.to_string(),
+        actor: actor.to_string(),
+        payload: serde_json::json!({ "username": username }),
+    };
+    if let Err(err) = lingtai_core::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
+        tracing::warn!(kind, error = %err, "用户审计事件落库失败（主操作已提交）");
+    }
+}
+
+/// 最后超管锁死保护（R-M15-4）：目标行 `is_admin` 且 users 表再无其他
+/// 超管行 → Some(409 响应)（enable 之外的任何移除路径一律拒绝；
+/// bootstrap "default" 是配置身份不入 users 表 = 永远有兜底入口，但库内
+/// 至少保留一个超管行是账号体系的完整性要求）。
+async fn last_admin_locked(
+    st: &Arc<AppState>,
+    target: &lingtai_core::backend::UserRecord,
+) -> Option<Response> {
+    if !target.is_admin {
+        return None;
+    }
+    match st.lt.store.count_admin_users().await {
+        Ok(n) if n <= 1 => Some(
+            (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "refusing to remove the last admin user {:?} (bootstrap \"default\" \
+                         is a config identity outside the users table; keep at least one \
+                         admin row — add another admin first)",
+                        target.username
+                    )
+                })),
+            )
+                .into_response(),
+        ),
+        Ok(_) => None,
+        Err(e) => Some(error_response(e)),
+    }
+}
+
+/// 目标用户前置读取：Some(404)（缺行）/ Some(500)（读失败）/ None(行)。
+async fn get_target_user(
+    st: &Arc<AppState>,
+    username: &str,
+) -> Result<lingtai_core::backend::UserRecord, Response> {
+    match st.lt.store.get_user(username).await {
+        Ok(Some(u)) => Ok(u),
+        Ok(None) => Err(error_response(anyhow::Error::new(CoreError::NotFound(
+            format!("user {username}"),
+        )))),
+        Err(e) => Err(error_response(e)),
+    }
+}
+
+/// GET /api/users：全量用户（username 升序；无 token_hash）。
+async fn users_list(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    match st.lt.store.list_users().await {
+        Ok(rows) => {
+            let dtos: Vec<UserDto> = rows.iter().map(UserDto::of).collect();
+            (StatusCode::OK, Json(dtos)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// POST /api/users `{username, is_admin?}`：服务端生成 token（32 字节 hex，
+/// R-M15-7）→ 201 + `{username, token}`（token 唯一一次可见）；同名 409；
+/// 审计 `user.created`。
+#[derive(Deserialize)]
+struct CreateUserRequest {
+    username: String,
+    #[serde(default)]
+    is_admin: bool,
+}
+
+async fn users_create(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateUserRequest>,
+) -> Response {
+    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let username = match user_create_validate(&req.username) {
+        Ok(u) => u,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
+    // 同名先查（409 指引）；库级 PK 为并发兜底
+    match st.lt.store.get_user(&username).await {
+        Ok(Some(_)) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": format!("user {username:?} already exists")
+                })),
+            )
+                .into_response();
+        }
+        Ok(None) => {}
+        Err(e) => return error_response(e),
+    }
+    // 服务端生成 token：明文只进响应（一次性），库里只落 sha256 hex
+    let token = crate::auth::generate_user_token();
+    let hash = crate::auth::sha256_hex(&token);
+    if let Err(e) = st
+        .lt
+        .store
+        .create_user(&username, &hash, req.is_admin)
+        .await
+    {
+        return error_response(e);
+    }
+    let actor = user_mgmt_actor(&auth, &headers);
+    audit_user_event(&st, USER_EVENT_CREATED, &actor, &username).await;
+    (StatusCode::CREATED, Json(UserTokenDto { username, token })).into_response()
+}
+
+/// POST /api/users/{u}/reset-token：新 token（旧即失效——hash 整行覆盖）；
+/// 200 + `{username, token}`；审计 `user.token_reset`（不受最后超管锁死
+/// 约束——reset 不是移除路径）。
+async fn users_reset_token(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> Response {
+    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    if let Err(resp) = get_target_user(&st, &username).await {
+        return resp;
+    }
+    let token = crate::auth::generate_user_token();
+    let hash = crate::auth::sha256_hex(&token);
+    if let Err(e) = st.lt.store.set_user_token_hash(&username, &hash).await {
+        return error_response(e);
+    }
+    let actor = user_mgmt_actor(&auth, &headers);
+    audit_user_event(&st, USER_EVENT_TOKEN_RESET, &actor, &username).await;
+    (StatusCode::OK, Json(UserTokenDto { username, token })).into_response()
+}
+
+/// POST /api/users/{u}/disable：软禁用（`disabled_at` 落当前时间——认证
+/// 即时失效）；最后超管锁死（R-M15-4）；审计 `user.disabled`；响应刷新后
+/// 的用户行。
+async fn users_disable(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> Response {
+    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let target = match get_target_user(&st, &username).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Some(locked) = last_admin_locked(&st, &target).await {
+        return locked;
+    }
+    if let Err(e) = st.lt.store.set_user_disabled(&username, true).await {
+        return error_response(e);
+    }
+    let actor = user_mgmt_actor(&auth, &headers);
+    audit_user_event(&st, USER_EVENT_DISABLED, &actor, &username).await;
+    match get_target_user(&st, &username).await {
+        Ok(u) => (StatusCode::OK, Json(UserDto::of(&u))).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+/// POST /api/users/{u}/enable：解除软禁用（`disabled_at` 置 NULL）——锁死
+/// 保护的例外（enable 是恢复路径，恒放行）；审计 `user.enabled`。
+async fn users_enable(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> Response {
+    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    if let Err(resp) = get_target_user(&st, &username).await {
+        return resp;
+    }
+    if let Err(e) = st.lt.store.set_user_disabled(&username, false).await {
+        return error_response(e);
+    }
+    let actor = user_mgmt_actor(&auth, &headers);
+    audit_user_event(&st, USER_EVENT_ENABLED, &actor, &username).await;
+    match get_target_user(&st, &username).await {
+        Ok(u) => (StatusCode::OK, Json(UserDto::of(&u))).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+/// DELETE /api/users/{u}：物理删 + scope_acl 同名行级联清理（R-M15-5；
+/// memories/events 软数据不动）；最后超管锁死（R-M15-4）；审计
+/// `user.deleted`；204。
+async fn users_delete(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> Response {
+    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let target = match get_target_user(&st, &username).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Some(locked) = last_admin_locked(&st, &target).await {
+        return locked;
+    }
+    if let Err(e) = st.lt.store.delete_user_cascade(&username).await {
+        return error_response(e);
+    }
+    let actor = user_mgmt_actor(&auth, &headers);
+    audit_user_event(&st, USER_EVENT_DELETED, &actor, &username).await;
+    StatusCode::NO_CONTENT.into_response()
 }
 
 /// `core::Memory` → 跨边界 DTO（与 lingtai-mcp DirectBackend 的投影一致）。

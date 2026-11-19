@@ -1,5 +1,6 @@
 //! Token 鉴权中间件 + `/login` 提示页（M8-T1，裁定 R-M8-1/2/3；M9-T1
-//! 升级为多用户身份层，R-M9-1/2）。
+//! 升级为多用户身份层，R-M9-1/2；M15 起身份源迁库——users 表 + bootstrap
+//! 超管两源，R-M15-1/2）。
 //!
 //! - **覆盖面**：挂在 [`crate::build_router_with_auth`] /
 //!   [`crate::build_router_with_identities`] 最外层——`/api/*`、
@@ -8,23 +9,26 @@
 //! - **三通道并列**（R-M8-2）：`Authorization: Bearer <t>` ==
 //!   `X-Lingtai-Token: <t>` == cookie `lingtai_auth=<t>`，任一命中即过；
 //!   三通道**都算完**才出结论（无优先级短路——时序不泄露命中的是哪个
-//!   通道）。比较恒时（手写 XOR fold，不引依赖；M9 起对全身份表逐枚
-//!   比较，不提前退出）。
-//! - **多用户身份**（M9-T1，R-M9-1）：token→user 在配置层（`[auth]
-//!   tokens` + `[auth] admins`；`[server] auth_token` 为单用户超管
-//!   "default" 快捷方式，两源合并）。校验通过即把
+//!   通道）。bootstrap 静态表比较恒时（手写 XOR fold，不引依赖；对全表
+//!   逐枚比较，不提前退出）；users 表路径是 sha256 哈希等值查表（高熵
+//!   token 的标准安全查表，R-M15-1）。
+//! - **身份源**（M15，R-M15-2）：`[server] auth_token` = bootstrap 超管
+//!   （恒映射超管 "default"）+ users 表（`sha256(token)` 等值查，
+//!   `disabled_at IS NULL` 过滤——禁用即凭证失效；`is_admin` = 超管旁路
+//!   一切 scope ACL）。`[auth] tokens/admins` 配置段已移除（启动遇段即
+//!   报错附迁移指引，R-M15-3）。校验通过即把
 //!   [`AuthContext{user, is_super}`](AuthContext) 注入 request
 //!   extensions（T2/T3 消费——scope ACL 判定与 actor 审计的输入）；
 //!   单 token 模式同样注入（user "default"，恒超管——现状行为零漂移）。
-//!   M9-T2 起：username/admins 走白名单（[`valid_username`]），
-//!   [`role_for`] 按 R-M9-3 矩阵判 scope 角色（T3 执行面消费）；M9-T3 起
-//!   [`ScopeGuard`] 以"每请求一次 ACL 快照"逐 handler 判定（403 =
-//!   [`Denial`]），actor 审计走 [`ScopeGuard::actor`]（`human:<user>`）。
+//!   username 白名单（[`valid_username`]）沿用；[`role_for`] 按 R-M9-3
+//!   矩阵判 scope 角色（T3 执行面消费）；M9-T3 起 [`ScopeGuard`]
+//!   以"每请求一次 ACL 快照"逐 handler 判定（403 = [`Denial`]），actor
+//!   审计走 [`ScopeGuard::actor`]（`human:<user>`）。
 //! - **通道与协议面**（R-M8-3）：/mcp streamable-http 客户端走 header
 //!   （Bearer/X-Lingtai-Token，cookie 不适用）；cookie 是 UI 专属。
 //! - **UI login 流**：GET 无凭证 → 302 `/login`；任意页 GET 带有效
 //!   `?token=<t>` → Set-Cookie（HttpOnly/SameSite=Lax/Path=/）+ 302 回
-//!   原路径（token 参数剥离，其余查询参数保留；cookie 值 = 命中的那枚
+//!   原路径（token 参数剥离，其余查询参数保留；cookie 值 = 呈递的那枚
 //!   token——多用户下身份随 cookie 走）；POST 无凭证 → 401
 //!   （POST 不做换 cookie——表单/JSON body 不会被 302 重放）。
 //! - **403 语义**（M9-T1 定义，T3 落矩阵执行）：已认证但身份不具所需
@@ -36,12 +40,14 @@
 //!   现状逐字节一致。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
+use lingtai_core::Lingtai;
 
 /// UI 登录 cookie 名（HttpOnly，浏览器侧不可读）。
 pub(crate) const AUTH_COOKIE: &str = "lingtai_auth";
@@ -54,24 +60,47 @@ pub const SUPER_USER: &str = "default";
 /// T2/T3 消费（scope ACL 判定 / actor 审计的输入）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthContext {
-    /// token 解析出的用户名（`[auth] tokens` 的值；单 token 快捷方式为
+    /// token 解析出的用户名（users 表行；bootstrap 快捷方式为
     /// [`SUPER_USER`]）。
     pub user: String,
-    /// 超管（`[auth] admins` 列表含该用户；单 token 快捷方式恒 true）——
+    /// 超管（users 表 `is_admin`；bootstrap 快捷方式恒 true）——
     /// T2/T3 起超管旁路一切 scope ACL。
     pub is_super: bool,
 }
 
-/// token 身份表（中间件状态，M9-T1）：token → username 定序表 + 超管
-/// 用户名列表。构造即校验（token 沿 M8 字符集白名单且非空、username 走
-/// [`valid_username`] 白名单——配置错误不得静默）；空表 = deny-all
-/// （空 token 兜底沿 M8）。
-#[derive(Debug, Clone)]
+/// token 身份表（中间件状态）：**两源**——静态表（bootstrap token + 测试
+/// 夹具的多用户表）与 users 表 DB 身份源（M15，R-M15-1/2）。构造即校验
+/// （token 沿 M8 字符集白名单且非空、username 走 [`valid_username`] 白名
+/// 谐——配置错误不得静默）；空静态表且无 DB 源 = deny-all（空 token 兜底
+/// 沿 M8）。
+#[derive(Clone)]
 pub struct AuthIdentities {
     /// (token, username)，按 token 字典序定型（比较序不随构造漂移）。
+    /// 生产态恒 ≤1 行（bootstrap `[server] auth_token` → 超管 "default"）；
+    /// 多行形态仅测试夹具使用（[`AuthIdentities::multi`]——M15 起 `[auth]`
+    /// 配置段已移除，生产不再有静态多用户表）。
     entries: Vec<(String, String)>,
-    /// 超管用户名列表（is_super 判定）。
+    /// 静态表 username 的超管列表（`multi` 形态消费；bootstrap 行恒超管）。
     admins: Vec<String>,
+    /// DB 身份源（users 表，M15）：每请求 sha256 → 等值查（disabled 过滤）
+    /// → `AuthContext{user, is_admin}`。None = 纯静态表形态（单 token 兼容
+    /// 路径与测试夹具——零 DB 依赖，M8 起行为零漂移）。
+    store: Option<Arc<Lingtai>>,
+}
+
+/// 手写 Debug（R-M15-1 凭证卫生）：token 值**不进 Debug 输出**（旧 derive
+/// 会把静态表 token 整串打进测试失败信息）——只打枚数与形态概要。
+impl std::fmt::Debug for AuthIdentities {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthIdentities")
+            .field(
+                "entries",
+                &format_args!("<{} 枚（token 值已脱敏）>", self.entries.len()),
+            )
+            .field("admins", &self.admins)
+            .field("store", &self.store.is_some())
+            .finish()
+    }
 }
 
 /// username 白名单（M9-T2 carried MUST）：`^[a-z0-9][a-z0-9_-]{0,31}$`
@@ -118,17 +147,20 @@ impl AuthIdentities {
             return Self {
                 entries: Vec::new(),
                 admins: Vec::new(),
+                store: None,
             };
         }
         Self {
             entries: vec![(token, SUPER_USER.to_string())],
             admins: vec![SUPER_USER.to_string()],
+            store: None,
         }
     }
 
-    /// 多用户形态（`[auth] tokens` + `admins`，R-M9-1/2）：逐枚校验
-    /// token（非空 + M8 白名单字符集）、username（[`valid_username`]
-    /// 白名单）与 admins 条目（同 username 白名单）。
+    /// 多用户静态表形态（**测试夹具专用**，M9 遗留）：`[auth] tokens` +
+    /// `admins` 的等价静态表——M15 起生产配置段已移除（R-M15-3），生产
+    /// 身份源是 [`AuthIdentities::db_backed`]（users 表）。保留本构造供
+    /// 既有夹具零改动（Task B 迁移夹具到 DB 建号 helper 后退役）。
     pub fn multi(tokens: HashMap<String, String>, admins: Vec<String>) -> anyhow::Result<Self> {
         for (t, u) in &tokens {
             anyhow::ensure!(
@@ -148,13 +180,34 @@ impl AuthIdentities {
         }
         let mut entries: Vec<(String, String)> = tokens.into_iter().collect();
         entries.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(Self { entries, admins })
+        Ok(Self {
+            entries,
+            admins,
+            store: None,
+        })
     }
 
-    /// 呈递 token → 身份：**全表比较完**才出结论（M8 恒时纪律的多 token
-    /// 推广——不提前退出，比较次数只随表长变化，不泄露命中的是哪枚
-    /// token）。空表恒 None（deny-all）。
-    pub(crate) fn resolve(&self, presented: &str) -> Option<AuthContext> {
+    /// **生产形态**（M15，R-M15-2）：bootstrap token（恒超管 "default"，
+    /// 常量时间比较照旧）+ users 表 DB 身份源（sha256 等值查）。两源同
+    /// token 撞值时认证以 bootstrap 优先（启动侧 `effective_auth_identities`
+    /// 探测并 warn——2^256 理论不可达）。
+    pub fn db_backed(bootstrap: Option<String>, lt: Arc<Lingtai>) -> Self {
+        let mut ids = bootstrap.map_or_else(
+            || Self {
+                entries: Vec::new(),
+                admins: Vec::new(),
+                store: None,
+            },
+            Self::single_super,
+        );
+        ids.store = Some(lt);
+        ids
+    }
+
+    /// 静态表解析（bootstrap / 测试夹具）：**全表比较完**才出结论（M8
+    /// 恒时纪律——不提前退出，比较次数只随表长变化，不泄露命中的是哪枚
+    /// token）。空表恒 None。
+    fn resolve_static(&self, presented: &str) -> Option<AuthContext> {
         let mut matched: Option<&str> = None;
         for (token, user) in &self.entries {
             // 比较恒先算（命中后继续比完余表——`hit` 变量不短路）
@@ -168,19 +221,45 @@ impl AuthIdentities {
             is_super: self.admins.iter().any(|a| a == user),
         })
     }
+
+    /// 呈递 token → 身份（M15 两源）：① 静态表（bootstrap）恒时全表比较
+    /// ——bootstrap 命中即超管 "default"（双源撞值时优先，见
+    /// [`AuthIdentities::db_backed`]）；② 未命中且带 DB 身份源 →
+    /// `sha256(token)` 对 users 表等值查（`disabled_at IS NULL` 过滤——
+    /// 禁用即凭证失效；高熵 token 的哈希等值查表即安全查表，R-M15-1）。
+    /// 读库失败 **fail-closed**（按未命中处理 → 401，error 日志留痕）。
+    pub(crate) async fn resolve(&self, presented: &str) -> Option<AuthContext> {
+        if let Some(ctx) = self.resolve_static(presented) {
+            return Some(ctx);
+        }
+        let lt = self.store.as_ref()?;
+        let hash = sha256_hex(presented);
+        match lingtai_core::backend::StoreBackend::find_user_by_token_hash(&*lt.store, &hash).await
+        {
+            Ok(Some(u)) => Some(AuthContext {
+                user: u.username,
+                is_super: u.is_admin,
+            }),
+            Ok(None) => None,
+            Err(e) => {
+                tracing::error!(error = %e, "users 表认证查询失败：fail-closed 按未命中处理");
+                None
+            }
+        }
+    }
 }
 
 /// 登录提示页标题。
 const LOGIN_TITLE: &str = "登录 · 灵台";
 
 /// `/login` 提示页正文（静态无数据：鉴权开启、?token= 用法、程序化通道；
-/// token 正确来源 = serve 配置 `[server] auth_token` 或 `[auth] tokens`
-/// 表的键，页面不回显任何配置）。
+/// token 正确来源 = bootstrap 超管的 `[server] auth_token` 或管理员经
+/// `/api/users` 分发的用户 token，页面不回显任何配置）。
 const LOGIN_BODY: &str = "\
 <h1>登录 · 灵台</h1>\n\
-<p>本服务已开启 Token 鉴权。token 由部署管理员配置（serve 配置文件 \
-<code>[server]</code> 段的 <code>auth_token</code>，或 <code>[auth]</code> 段 \
-<code>tokens</code> 表中属于你的那枚），请向管理员获取。</p>\n\
+<p>本服务已开启 Token 鉴权。token 由管理员分配（部署配置 <code>[server]</code> 段 \
+<code>auth_token</code> 的 bootstrap 超管，或管理员经用户管理接口创建账号时\
+一次性分发的个人 token），请向管理员获取。</p>\n\
 <h2>浏览器（Web UI）</h2>\n\
 <p>在任意页面地址后追加 <code>?token=&lt;token&gt;</code> 访问（如 \
 <code>/?token=&lt;token&gt;</code>）：验证通过即换取登录 cookie（HttpOnly）\
@@ -219,7 +298,7 @@ pub(crate) async fn auth_mw(
         if let Some(query) = req.uri().query() {
             let split = split_token_query(query);
             if let Some(t) = split.token.as_deref() {
-                if ids.resolve(t).is_some() {
+                if ids.resolve(t).await.is_some() {
                     return exchange_response(&path, split.rest.as_deref(), t);
                 }
             }
@@ -231,9 +310,9 @@ pub(crate) async fn auth_mw(
     let (bearer_hit, x_hit, cookie_hit) = {
         let headers = req.headers();
         (
-            ids.resolve(bearer_token(headers)),
-            ids.resolve(x_lingtai_token(headers)),
-            ids.resolve(cookie_token(headers)),
+            ids.resolve(bearer_token(headers)).await,
+            ids.resolve(x_lingtai_token(headers)).await,
+            ids.resolve(cookie_token(headers)).await,
         )
     };
     if let Some(ctx) = bearer_hit.or(x_hit).or(cookie_hit) {
@@ -317,10 +396,24 @@ pub fn role_for(
 /// 管 ACL 留 L4 完整版，README 注明）。无鉴权模式（无身份注入）= 信任态
 /// 放行（与既有端点同口径）；鉴权模式非超管 → 403（[`forbidden`] 形状）。
 pub fn acl_management_denied(auth: Option<&AuthContext>) -> Option<Response> {
+    management_denied(auth, "acl")
+}
+
+/// 用户账号管理权限门（M15，spec §12.11-3：**仅超管**可管 users——同
+/// [`acl_management_denied`] 的 v1 简化口径）。无鉴权模式 = 信任态放行；
+/// 鉴权模式非超管 → 403。
+pub fn user_management_denied(auth: Option<&AuthContext>) -> Option<Response> {
+    management_denied(auth, "users")
+}
+
+/// 管理面权限门公共底座：无身份（无鉴权信任态）放行；超管放行；其余 403
+/// （`{"error":"forbidden for scope <面> as admin"}`——与 scope ACL 的
+/// 403 形状同源）。
+fn management_denied(auth: Option<&AuthContext>, face: &str) -> Option<Response> {
     match auth {
         None => None,
         Some(ctx) if ctx.is_super => None,
-        Some(_) => Some(forbidden("acl", "admin")),
+        Some(_) => Some(forbidden(face, "admin")),
     }
 }
 
@@ -438,6 +531,32 @@ impl ScopeGuard {
 }
 
 // ---- 恒时比较（R-M8-2：手写 XOR fold，不引 subtle 等依赖） ----
+
+// ---- M15 凭证原语（R-M15-1/7：明文永不落库；服务端生成） ----
+
+/// 服务端生成用户 token：32 字节 CSPRNG → 64 位 hex（R-M15-7；随机源与
+/// 项目既有 ULID 同栈——rand 0.9）。与 bootstrap token 撞值理论不可达
+/// （2^256），不特殊处理。
+pub(crate) fn generate_user_token() -> String {
+    let bytes: [u8; 32] = rand::random();
+    bytes.iter().fold(String::with_capacity(64), |mut s, b| {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// `sha256(token)` hex（小写 64 位）——users 表 `token_hash` 的存/查统一
+/// 形态（创建/重置存 hash，认证对呈递 token 现算查表）。
+pub(crate) fn sha256_hex(token: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(token.as_bytes());
+    digest.iter().fold(String::with_capacity(64), |mut s, b| {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
 
 /// 恒时字节串相等比较：长度差折叠进累加器（密码学惯例——长度不视作秘密，
 /// 内容比较恒时），随后按 `max(len)` 逐字节 XOR 累加，短侧零填充，
@@ -707,19 +826,21 @@ mod tests {
     }
 
     /// 多 token 各自解析出用户；admins 列表标记超管；未知/空/前缀 → None。
-    #[test]
-    fn identities_resolve_user_and_super_flag() {
+    /// （M15：静态 `multi` 表形态——测试夹具专用；生产身份源是 users 表，
+    /// DB 路径的解析断言见 tests/users.rs 集成面。）
+    #[tokio::test]
+    async fn identities_resolve_user_and_super_flag() {
         let ids = m9_ids();
         // 普通 token → 对应用户，非超管
         assert_eq!(
-            ids.resolve("tok-alice"),
+            ids.resolve("tok-alice").await,
             Some(AuthContext {
                 user: "alice".into(),
                 is_super: false
             })
         );
         assert_eq!(
-            ids.resolve("tok-bob"),
+            ids.resolve("tok-bob").await,
             Some(AuthContext {
                 user: "bob".into(),
                 is_super: false
@@ -727,36 +848,36 @@ mod tests {
         );
         // admins 列表用户 → 超管
         assert_eq!(
-            ids.resolve("tok-root"),
+            ids.resolve("tok-root").await,
             Some(AuthContext {
                 user: "root".into(),
                 is_super: true
             })
         );
         // 未配置 token / 空串 / 前缀截断 / 末位追加 → None
-        assert_eq!(ids.resolve("tok-carol"), None);
-        assert_eq!(ids.resolve(""), None);
-        assert_eq!(ids.resolve("tok-alic"), None);
-        assert_eq!(ids.resolve("tok-aliceX"), None);
+        assert_eq!(ids.resolve("tok-carol").await, None);
+        assert_eq!(ids.resolve("").await, None);
+        assert_eq!(ids.resolve("tok-alic").await, None);
+        assert_eq!(ids.resolve("tok-aliceX").await, None);
     }
 
     /// 单 token 快捷方式（[server] auth_token，R-M9-2）：映射超管
     /// "default"；空串入参 = 空表 deny-all（run() 侧启动已报错，防御位）。
-    #[test]
-    fn single_super_maps_default_and_empty_denies_all() {
+    #[tokio::test]
+    async fn single_super_maps_default_and_empty_denies_all() {
         let ids = AuthIdentities::single_super("tok-m8".into());
         assert_eq!(
-            ids.resolve("tok-m8"),
+            ids.resolve("tok-m8").await,
             Some(AuthContext {
                 user: "default".into(),
                 is_super: true
             })
         );
-        assert_eq!(ids.resolve("tok-m9"), None);
+        assert_eq!(ids.resolve("tok-m9").await, None);
         // 空串兜底（M8 `usable` 语义延续：绝不因空串放行）
         let ids = AuthIdentities::single_super(String::new());
-        assert_eq!(ids.resolve(""), None);
-        assert_eq!(ids.resolve("x"), None);
+        assert_eq!(ids.resolve("").await, None);
+        assert_eq!(ids.resolve("x").await, None);
     }
 
     // ---- M9-T1：中间件注入探针（AuthContext 进 request extensions） ----
@@ -1018,11 +1139,39 @@ mod tests {
 
     /// 单 token 快捷方式的 "default" 用户（R-M9-2）：personal:default 本人
     /// admin、其余 personal 无权——但该模式恒超管，实际走旁路。
-    #[test]
-    fn role_for_single_token_default_user() {
+    #[tokio::test]
+    async fn role_for_single_token_default_user() {
         let ids = AuthIdentities::single_super(TOKEN.into());
-        let ctx = ids.resolve(TOKEN).unwrap();
+        let ctx = ids.resolve(TOKEN).await.unwrap();
         assert!(ctx.is_super);
         assert_eq!(role_for(&ctx, "personal:default", &[]), Role::Admin);
+    }
+
+    // ---- M15：凭证原语 ----
+
+    /// token 生成：64 位 hex、逐次不同（32 字节 CSPRNG）；sha256_hex：
+    /// 64 位小写 hex（与 openssl 对拍固定向量）。
+    #[test]
+    fn token_generation_and_hash_shapes() {
+        let t1 = generate_user_token();
+        let t2 = generate_user_token();
+        assert_eq!(t1.len(), 64, "32 字节 hex = 64 字符：{t1}");
+        assert!(
+            t1.bytes()
+                .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase()),
+            "hex 小写字母数字：{t1}"
+        );
+        assert_ne!(t1, t2, "逐次生成必须不同（CSPRNG）");
+        // sha256 固定向量（与 `echo -n abc | sha256sum` 对拍）
+        assert_eq!(
+            sha256_hex("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(sha256_hex("").len(), 64);
+        assert_eq!(
+            sha256_hex("abc"),
+            sha256_hex("abc"),
+            "同输入同 hash（等值查表的前提）"
+        );
     }
 }

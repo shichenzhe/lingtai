@@ -1,0 +1,678 @@
+//! M15 用户账号库集成测试（oneshot 驱动真实 router；tempdir 作 data_dir；
+//! 身份源 = bootstrap 超管 + users 表——`AuthIdentities::db_backed` 生产
+//! 形态）。
+//!
+//! 覆盖面（Task A 简报）：六端点全链（create 201 + token 一次性 / list 无
+//! token_hash / reset 旧 token 401 / disable 即失效 / enable 恢复 / delete
+//! 级联清理）；token 明文永不落库（直查 users 表断言只有 sha256 hex）；
+//! 最后超管锁死三动作拒绝；权限门（非超管 403 / 未认证 401 全六端点）；
+//! 五类审计事件（actor=操作超管，payload 含 username 不含 token）；
+//! 三通道经 DB 解析不变（Bearer / X-Lingtai-Token / cookie）。
+//! users DAO 的双后端（PG）等价在 lingtai-core 参数化用例锁定，此处
+//! sqlite 走生产全链。
+
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{StatusCode, header};
+use lingtai_core::Lingtai;
+use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_serve::auth::AuthIdentities;
+use lingtai_serve::{AppState, build_router_with_identities};
+use tower::ServiceExt;
+
+/// bootstrap 超管 token（[server] auth_token 的等价入参）。
+const BOOTSTRAP: &str = "tok-m15-bootstrap";
+/// 既有用户身份探针用的固定端点路径。
+const PROBE: &str = "/api/index";
+
+/// 测试数据目录守卫（同 tests/auth.rs：tantivy 收尾线程异步，小步重试清理）。
+struct DataDir {
+    inner: Option<tempfile::TempDir>,
+}
+
+impl DataDir {
+    fn new() -> DataDir {
+        DataDir {
+            inner: Some(tempfile::tempdir().unwrap()),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.inner.as_ref().unwrap().path()
+    }
+}
+
+impl Drop for DataDir {
+    fn drop(&mut self) {
+        let p = self.inner.take().unwrap().keep();
+        for attempt in 0..40 {
+            match std::fs::remove_dir_all(&p) {
+                Ok(()) => return,
+                Err(e) if attempt == 39 => {
+                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            }
+        }
+    }
+}
+
+/// 生产形态 fixture：AppState + 与其共享同一 `Arc<Lingtai>` 的 DB 双源
+/// 身份表（bootstrap 超管 + users 表）。
+fn test_app(dir: &Path) -> (axum::Router, Arc<Lingtai>) {
+    let lt = Arc::new(Lingtai::open(dir).unwrap());
+    let backend = Arc::new(DirectBackend {
+        lt: Arc::clone(&lt),
+        default_scope: "personal:default".into(),
+    });
+    let state = AppState {
+        lt: Arc::clone(&lt),
+        governance: lingtai_serve::governance::GovernanceGate::default(),
+        l0: lingtai_serve::l0::GenState::default(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:default".into(),
+        },
+    };
+    let ids = AuthIdentities::db_backed(Some(BOOTSTRAP.into()), Arc::clone(&lt));
+    (build_router_with_identities(state, Some(ids)), lt)
+}
+
+/// 任意 method + 头（owned，免生命周期纠缠）+ body 的请求。
+async fn req(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    headers: &[(String, String)],
+    body: &str,
+) -> axum::http::Response<Body> {
+    let mut b = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        b = b.header(k.as_str(), v.as_str());
+    }
+    app.clone()
+        .oneshot(b.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn bearer(
+    app: &axum::Router,
+    token: &str,
+    method: &str,
+    uri: &str,
+    body: &str,
+) -> axum::http::Response<Body> {
+    // JSON body 请求补 content-type（axum Json 提取器要求；空 body 的
+    // POST 不带即可）
+    let mut headers = vec![("authorization".to_string(), format!("Bearer {token}"))];
+    if !body.is_empty() {
+        headers.push(("content-type".to_string(), "application/json".to_string()));
+    }
+    req(app, method, uri, &headers, body).await
+}
+
+/// **M15 多用户测试夹具 helper（控制器裁定：Task B 复用到全部既有夹具
+/// 迁移）**：起 serve（真实 router）后，以 bootstrap 超管 token 调
+/// `POST /api/users` 建号拿 token——生产同一条链路（服务端生成、明文只
+/// 在响应一次性可见）。返回 `(app 同源的) token`。
+async fn create_user_via_api(app: &axum::Router, username: &str, is_admin: bool) -> String {
+    let resp = bearer(
+        app,
+        BOOTSTRAP,
+        "POST",
+        "/api/users",
+        &format!(r#"{{"username":"{username}","is_admin":{is_admin}}}"#),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "bootstrap 建号 {username} 应 201"
+    );
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    v["token"].as_str().expect("建号响应应含 token").to_string()
+}
+
+async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+// ---- 六端点全链 + token 明文永不落库 ----
+
+/// 建号 → 三通道可用；list 无 token_hash；reset 旧 token 401 新 token
+/// 可用；disable 即 401；enable 恢复；delete 物理删。直查 users 表断言
+/// 只存 sha256 hex（明文 token、甚至其片段都不在库）。
+#[tokio::test]
+async fn users_lifecycle_and_plaintext_never_stored() {
+    let dir = DataDir::new();
+    let (app, lt) = test_app(dir.path());
+
+    // 建号：201 + {username, token}（token 一次性）
+    let tok_alice = create_user_via_api(&app, "alice", false).await;
+    assert_eq!(tok_alice.len(), 64, "服务端生成 64 位 hex token");
+    assert!(
+        tok_alice.bytes().all(|b| b.is_ascii_hexdigit()),
+        "hex 形态：{tok_alice}"
+    );
+    let v = json_body(bearer(&app, BOOTSTRAP, "GET", "/api/users", "").await).await;
+    assert_eq!(
+        v,
+        serde_json::json!([{
+            "username": "alice",
+            "is_admin": false,
+            "created_at": v[0]["created_at"].as_str().unwrap(),
+            "disabled_at": null,
+        }]),
+        "列表：username/is_admin/created_at/disabled_at，无 token_hash 字段"
+    );
+
+    // 用户 token 三通道解析（DB 身份源，R-M15 认证路径）
+    for (k, val) in [
+        ("authorization", format!("Bearer {tok_alice}")),
+        ("x-lingtai-token", tok_alice.clone()),
+        ("cookie", format!("lingtai_auth={tok_alice}")),
+    ] {
+        assert_eq!(
+            req(&app, "GET", "/", &[(k.to_string(), val.clone())], "")
+                .await
+                .status(),
+            StatusCode::OK,
+            "用户 token 经 {k} 通道应通过（身份源=users 表）"
+        );
+    }
+    // ?token= 换 cookie：换得的是呈递的那枚（用户自己的）
+    let resp = req(&app, "GET", &format!("/?token={tok_alice}"), &[], "").await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(
+        resp.headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("lingtai_auth={tok_alice}; HttpOnly; SameSite=Lax; Path=/").as_str()),
+        "Set-Cookie 下发用户 token"
+    );
+
+    // token 明文永不落库：直查 users 表——token_hash == sha256(token)，且
+    // 任何列都不含明文（整串/片段）
+    let expect_hash = {
+        use sha2::Digest as _;
+        let d = sha2::Sha256::digest(tok_alice.as_bytes());
+        d.iter().fold(String::new(), |mut s, b| {
+            use std::fmt::Write as _;
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+    };
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+        let (hash,): (String,) = conn
+            .query_row(
+                "SELECT token_hash FROM users WHERE username = 'alice'",
+                [],
+                |r| Ok((r.get(0)?,)),
+            )
+            .unwrap();
+        assert_eq!(hash, expect_hash, "库里只存 sha256(token) hex");
+        // 明文不出现：全表扫每行每列
+        let mut stmt = conn
+            .prepare("SELECT username, token_hash FROM users")
+            .unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(r) = rows.next().unwrap() {
+            for i in 0..2 {
+                let v: String = r.get(i).unwrap();
+                assert!(
+                    !v.contains(&tok_alice),
+                    "users 表任何列不得含 token 明文（列 {i} 命中）"
+                );
+            }
+        }
+    }
+
+    // reset：旧 token 401、新 token 可用；响应一次性返回新 token
+    let old = tok_alice.clone();
+    let resp = bearer(&app, BOOTSTRAP, "POST", "/api/users/alice/reset-token", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["username"], "alice");
+    let new_tok = v["token"].as_str().unwrap().to_string();
+    assert_ne!(new_tok, old, "重置必须换新 token");
+    assert_eq!(
+        bearer(&app, &old, "GET", PROBE, "").await.status(),
+        StatusCode::UNAUTHORIZED,
+        "旧 token 重置后即 401"
+    );
+    assert_eq!(
+        bearer(&app, &new_tok, "GET", PROBE, "").await.status(),
+        StatusCode::OK,
+        "新 token 可用"
+    );
+
+    // disable：认证即时失效（disabled_at IS NULL 过滤）
+    assert_eq!(
+        bearer(&app, BOOTSTRAP, "POST", "/api/users/alice/disable", "")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        bearer(&app, &new_tok, "GET", PROBE, "").await.status(),
+        StatusCode::UNAUTHORIZED,
+        "禁用即凭证失效"
+    );
+    // 列表可见禁用态（disabled_at 非 null）
+    let v = json_body(bearer(&app, BOOTSTRAP, "GET", "/api/users", "").await).await;
+    assert!(
+        v[0]["disabled_at"].as_str().is_some(),
+        "list 反映禁用态：{v}"
+    );
+
+    // enable：恢复认证（锁死保护的例外路径）
+    assert_eq!(
+        bearer(&app, BOOTSTRAP, "POST", "/api/users/alice/enable", "")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        bearer(&app, &new_tok, "GET", PROBE, "").await.status(),
+        StatusCode::OK,
+        "enable 恢复认证"
+    );
+
+    // delete：204 物理删；再查 404
+    assert_eq!(
+        bearer(&app, BOOTSTRAP, "DELETE", "/api/users/alice", "")
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let v = json_body(bearer(&app, BOOTSTRAP, "GET", "/api/users", "").await).await;
+    assert_eq!(v, serde_json::json!([]), "物理删后列表为空");
+    assert_eq!(
+        bearer(&app, BOOTSTRAP, "POST", "/api/users/alice/disable", "")
+            .await
+            .status(),
+        StatusCode::NOT_FOUND,
+        "删后操作 404"
+    );
+    // 审计事件随链路落全（见独立用例断言 payload 形状）
+    let kinds: Vec<String> =
+        lingtai_core::backend::StoreBackend::list_recent_events(&*lt.store, 20)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_id, kind, _actor, _at)| kind)
+            .collect();
+    for k in [
+        "user.created",
+        "user.token_reset",
+        "user.disabled",
+        "user.enabled",
+        "user.deleted",
+    ] {
+        assert!(kinds.contains(&k.to_string()), "缺审计事件 {k}：{kinds:?}");
+    }
+}
+
+// ---- 审计事件：actor=操作超管；payload 含 username 不含 token ----
+
+#[tokio::test]
+async fn user_audit_events_actor_and_payload_shape() {
+    let dir = DataDir::new();
+    let (app, lt) = test_app(dir.path());
+    let tok = create_user_via_api(&app, "bob", false).await;
+    bearer(&app, BOOTSTRAP, "POST", "/api/users/bob/reset-token", "").await;
+    bearer(&app, BOOTSTRAP, "DELETE", "/api/users/bob", "").await;
+
+    let payloads = lingtai_core::backend::StoreBackend::latest_event_payloads(
+        &*lt.store,
+        &[
+            "user.created".to_string(),
+            "user.token_reset".to_string(),
+            "user.deleted".to_string(),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(payloads.len(), 3);
+    for (kind, payload) in &payloads {
+        let p = payload.as_ref().expect("{kind} 应有 payload");
+        assert_eq!(p["username"], "bob", "{kind} payload 含目标 username");
+        assert!(
+            p.get("token").is_none() && p.get("token_hash").is_none(),
+            "{kind} payload 不得含 token/hash"
+        );
+        assert!(
+            !p.to_string().contains(&tok),
+            "{kind} payload 不得含 token 明文"
+        );
+    }
+    // actor：bootstrap 操作者 = human:default
+    let events = lingtai_core::backend::StoreBackend::list_recent_events(&*lt.store, 10)
+        .await
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|(_id, _kind, actor, _at)| actor == "human:default"),
+        "审计 actor 应为操作超管 human:default：{events:?}"
+    );
+}
+
+// ---- 最后超管锁死（R-M15-4）：disable/delete 拒绝、enable/reset 放行 ----
+
+#[tokio::test]
+async fn last_admin_lock_rejects_disable_and_delete() {
+    let dir = DataDir::new();
+    let (app, _lt) = test_app(dir.path());
+    let _admin_tok = create_user_via_api(&app, "root", true).await;
+
+    // 唯一超管行：disable / delete 均 409，且不产生副作用
+    let resp = bearer(&app, BOOTSTRAP, "POST", "/api/users/root/disable", "").await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "最后超管 disable 拒绝");
+    let resp = bearer(&app, BOOTSTRAP, "DELETE", "/api/users/root", "").await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "最后超管 delete 拒绝");
+    let v = json_body(bearer(&app, BOOTSTRAP, "GET", "/api/users", "").await).await;
+    assert_eq!(v[0]["username"], "root");
+    assert_eq!(
+        v[0]["disabled_at"],
+        serde_json::json!(null),
+        "disable 被拒无副作用"
+    );
+    // reset 不是移除路径：恒允许
+    assert_eq!(
+        bearer(&app, BOOTSTRAP, "POST", "/api/users/root/reset-token", "")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // 普通用户不受锁死约束（超管 root 仍在账）
+    let _ = create_user_via_api(&app, "alice", false).await;
+    assert_eq!(
+        bearer(&app, BOOTSTRAP, "POST", "/api/users/alice/disable", "")
+            .await
+            .status(),
+        StatusCode::OK,
+        "普通用户可禁用"
+    );
+
+    // 第二超管加入：禁 root 放行；删 root2 放行（锁死计数含禁用的超管行
+    // ——root 的 is_admin 行仍在账，不因 disabled 出账）
+    let _second = create_user_via_api(&app, "root2", true).await;
+    assert_eq!(
+        bearer(&app, BOOTSTRAP, "POST", "/api/users/root/disable", "")
+            .await
+            .status(),
+        StatusCode::OK,
+        "有第二超管在账时可禁 root"
+    );
+    assert_eq!(
+        bearer(&app, BOOTSTRAP, "DELETE", "/api/users/root2", "")
+            .await
+            .status(),
+        StatusCode::NO_CONTENT,
+        "root 的 is_admin 行仍在账 → 删 root2 不触锁死"
+    );
+
+    // root 成唯一（已禁用）超管行：delete 409；enable 是恢复路径恒放行
+    assert_eq!(
+        bearer(&app, BOOTSTRAP, "DELETE", "/api/users/root", "")
+            .await
+            .status(),
+        StatusCode::CONFLICT,
+        "唯一超管行（虽已禁用）仍不可删"
+    );
+    assert_eq!(
+        bearer(&app, BOOTSTRAP, "POST", "/api/users/root/enable", "")
+            .await
+            .status(),
+        StatusCode::OK,
+        "enable 是锁死例外（恢复路径）"
+    );
+    let v = json_body(bearer(&app, BOOTSTRAP, "GET", "/api/users", "").await).await;
+    let root_row = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["username"] == "root")
+        .unwrap();
+    assert_eq!(
+        root_row["disabled_at"],
+        serde_json::json!(null),
+        "已重新启用"
+    );
+}
+
+// ---- 权限门：非超管 403 / 未认证 401（六端点全量） ----
+
+#[tokio::test]
+async fn users_endpoints_gates_non_super_403_and_unauthenticated_401() {
+    let dir = DataDir::new();
+    let (app, _lt) = test_app(dir.path());
+    // 门判定用户 norman 与路径目标 alice 分离——超管在循环里的 reset 等
+    // 操作会轮换目标 token，不得波及持证探针用户
+    let user_tok = create_user_via_api(&app, "norman", false).await;
+
+    let targets: [(&str, &str, &str); 6] = [
+        ("GET", "/api/users", ""),
+        ("POST", "/api/users", r#"{"username":"eve"}"#),
+        ("POST", "/api/users/alice/reset-token", ""),
+        ("POST", "/api/users/alice/disable", ""),
+        ("POST", "/api/users/alice/enable", ""),
+        ("DELETE", "/api/users/alice", ""),
+    ];
+    for (method, uri, body) in targets {
+        // 未认证 → 401（bootstrap 模式中间件拒）
+        assert_eq!(
+            req(&app, method, uri, &[], body).await.status(),
+            StatusCode::UNAUTHORIZED,
+            "未认证 {method} {uri} 应 401"
+        );
+        // 非超管（users 表普通用户）→ 403
+        assert_eq!(
+            bearer(&app, &user_tok, method, uri, body).await.status(),
+            StatusCode::FORBIDDEN,
+            "非超管 {method} {uri} 应 403"
+        );
+        // 超管可达（不逐一断言 2xx 形状——成功路径已在上文用例锁定；
+        // 此处只验门放行：不出现 401/403）
+        let st = bearer(&app, BOOTSTRAP, method, uri, body).await.status();
+        assert!(
+            st != StatusCode::UNAUTHORIZED && st != StatusCode::FORBIDDEN,
+            "超管 {method} {uri} 应过权限门（got {st}）"
+        );
+    }
+}
+
+// ---- 入参校验：同名 409 / 白名单 400 / 保留名 400 / 缺用户 404 ----
+
+#[tokio::test]
+async fn users_create_validation_and_missing_user_404() {
+    let dir = DataDir::new();
+    let (app, _lt) = test_app(dir.path());
+    let _ = create_user_via_api(&app, "alice", false).await;
+
+    // 同名 → 409
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        "/api/users",
+        r#"{"username":"alice"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let v = json_body(resp).await;
+    assert!(v["error"].as_str().unwrap().contains("alice"));
+
+    // username 白名单外 → 400（大写/冒号/空格/超长）
+    for bad in ["Alice", "a:b", "a b", &"x".repeat(33)] {
+        let resp = bearer(
+            &app,
+            BOOTSTRAP,
+            "POST",
+            "/api/users",
+            &format!(r#"{{"username":"{bad}"}}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{bad} 应 400");
+    }
+    // 保留名 "default"（bootstrap 超管身份）→ 400
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        "/api/users",
+        r#"{"username":"default"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "保留名应 400");
+    let v = json_body(resp).await;
+    assert!(
+        v["error"].as_str().unwrap().contains("保留名"),
+        "文案应指明保留名：{v}"
+    );
+
+    // 缺用户：reset/disable/enable/delete → 404
+    for uri in [
+        "/api/users/ghost/reset-token",
+        "/api/users/ghost/disable",
+        "/api/users/ghost/enable",
+    ] {
+        assert_eq!(
+            bearer(&app, BOOTSTRAP, "POST", uri, "").await.status(),
+            StatusCode::NOT_FOUND,
+            "{uri} 缺用户应 404"
+        );
+    }
+    assert_eq!(
+        bearer(&app, BOOTSTRAP, "DELETE", "/api/users/ghost", "")
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+// ---- 级联清理（R-M15-5）：scope_acl 同名行随删、他人行与 memories 不动 ----
+
+#[tokio::test]
+async fn users_delete_cascades_scope_acl_only_same_user_rows() {
+    let dir = DataDir::new();
+    let (app, lt) = test_app(dir.path());
+    let _ = create_user_via_api(&app, "alice", false).await;
+
+    // alice 两行 + bob 一行 ACL
+    for (scope, user, role) in [
+        ("team:eng", "alice", "writer"),
+        ("team:ops", "alice", "reader"),
+        ("team:eng", "bob", "admin"),
+    ] {
+        let resp = bearer(
+            &app,
+            BOOTSTRAP,
+            "PUT",
+            &format!("/api/acl/{scope}"),
+            &format!(r#"{{"user":"{user}","role":"{role}"}}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    // alice 的 personal 库落一条记忆（软数据）
+    let m = lingtai_core::backend::StoreBackend::add_memory(
+        &*lt.store,
+        &lingtai_core::model::NewMemory {
+            type_: lingtai_core::model::MemoryType::Semantic,
+            scope: "personal:alice".into(),
+            title: Some("级联锚点".into()),
+            body: "delete 用户后本条仍在".into(),
+            confidence: 0.5,
+            status: lingtai_core::model::MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        bearer(&app, BOOTSTRAP, "DELETE", "/api/users/alice", "")
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let acl = json_body(bearer(&app, BOOTSTRAP, "GET", "/api/acl", "").await).await;
+    assert_eq!(
+        acl,
+        serde_json::json!([{ "scope": "team:eng", "user": "bob", "role": "admin" }]),
+        "alice 的 ACL 行级联清理，bob 行保留"
+    );
+    assert!(
+        lingtai_core::backend::StoreBackend::get_memory(&*lt.store, &m.id)
+            .await
+            .unwrap()
+            .is_some(),
+        "memories 软数据不动（R-M15-5）"
+    );
+}
+
+// ---- bootstrap 通道零漂移（R-M15-2）：恒超管 default、常量时间比较路径 ----
+
+#[tokio::test]
+async fn bootstrap_channel_still_super_and_multitenancy_via_db() {
+    let dir = DataDir::new();
+    let (app, _lt) = test_app(dir.path());
+    // bootstrap：超管旁路（可管 ACL/users），user "default"
+    assert_eq!(
+        bearer(&app, BOOTSTRAP, "GET", "/api/users", "")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    // /mcp 多用户仅超管：普通用户 403（M9-T4 语义经 DB 身份源不变）
+    let tok = create_user_via_api(&app, "alice", false).await;
+    let mcp_init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
+    let resp = req(
+        &app,
+        "POST",
+        "/mcp",
+        &[
+            ("authorization".to_string(), format!("Bearer {tok}")),
+            ("content-type".to_string(), "application/json".to_string()),
+        ],
+        mcp_init,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "普通用户直挂 /mcp 403"
+    );
+    // bootstrap 直挂 /mcp 过身份门（超管）
+    let resp = req(
+        &app,
+        "POST",
+        "/mcp",
+        &[
+            ("authorization".to_string(), format!("Bearer {BOOTSTRAP}")),
+            ("content-type".to_string(), "application/json".to_string()),
+        ],
+        mcp_init,
+    )
+    .await;
+    assert_ne!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "超管直挂 /mcp 不被 403"
+    );
+}

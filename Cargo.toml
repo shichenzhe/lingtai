@@ -27,6 +27,10 @@ anyhow = "1"
 thiserror = "2"
 tracing = "0.1"
 regex = "1"
+# M15：users 表凭证原语——token 生成（32 字节随机；rand 0.9 已在 ulid 树内，
+# 零新增外部代码）与 sha256(token) hex 存储/查表
+rand = "0.9"
+sha2 = "0.10"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dirs = "7"
 csv = "1.4"
