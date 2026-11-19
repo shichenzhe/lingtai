@@ -261,6 +261,10 @@ data_dir = "$WORK/data-pg"
 
 [storage.postgres]
 dsn = "$APP_DSN"
+# M16（spec §12.12-5）：本段对 15432 pgvector 容器（无 pg_search）验收——
+# 显式 tantivy 逃生舱（= M16 前现状）；pg_search 主路径由 pgsearch 容器
+# （LINGTAI_TEST_PGSEARCH_DSN）的 cargo 测试矩阵承载
+bm25_backend = "tantivy"
 
 [backup]
 strategy = "snapshot"

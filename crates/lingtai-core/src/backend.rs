@@ -832,6 +832,37 @@ pub trait StoreBackend: Send + Sync {
     /// 在编译期即失败，不再有"忘覆盖而静默报 sqlite"的窗口（与
     /// [`StoreBackend::snapshot_suffix`] 的默认方法先例有意相左）。
     fn backend_name(&self) -> &'static str;
+
+    /// BM25 通道能力探询（M16，spec §12.12-2）：本后端是否提供**引擎内置**
+    /// BM25 检索。sqlite 恒 false（门面回落本地 tantivy，行为逐字节现状）；
+    /// pg 按配置——pg_search 模式 true / tantivy 逃生舱 false。**无默认
+    /// 实现**（同 [`StoreBackend::backend_name`] 先例：新增后端漏答在
+    /// 编译期即失败，不留"忘覆盖而静默回落"的窗口）。
+    fn bm25_native(&self) -> bool;
+
+    /// 引擎内置 BM25 检索（M16，spec §12.12-2）：`query_tokens` 为 Rust
+    /// 侧 jieba 预分词 token 数组（[`crate::index::Indexer::tokenize_query`]
+    /// 产物——pg_search 形态 `|||` 数组查询的规避空格污染前提）；`cap`
+    /// 为调用侧召回窗上限（over-fetch CAP 口径照旧）。返回
+    /// `Some(hits)` = 本后端承担 BM25 通道（hits 已按 `(score DESC,
+    /// id ASC)` 确定性排序，score 为引擎 BM25 分——rank 由调用侧按序
+    /// 赋予）；`Ok(None)` = 无内置通道，门面回落本地 tantivy
+    /// [`crate::index::Indexer::search`]（默认实现；sqlite 全链路 / PG
+    /// tantivy 逃生舱——既有语义逐字节保持）。空 token 数组 →
+    /// `Some(vec![])`（0 命中，与 tantivy 空查询语义对齐）。
+    ///
+    /// 签名注记：任务 brief 给出的裸 `Option<Vec<SearchHit>>` 收口为
+    /// `Result<Option<..>>`——错误通道与本 trait 其余 async 方法同构
+    /// （`anyhow::Result`），SQL 失败原样上抛而非吞错降级（fail-closed；
+    /// 详见任务报告的自审发现）。
+    async fn bm25_search(
+        &self,
+        _query_tokens: &[String],
+        _filter: &crate::index::MemFilter,
+        _cap: usize,
+    ) -> anyhow::Result<Option<Vec<crate::index::SearchHit>>> {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

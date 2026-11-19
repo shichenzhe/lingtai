@@ -423,7 +423,10 @@ async fn cluster_candidates(
             // 坏文本常驻最近窗口（无水位），上抛会让升级级每 tick 持续
             // 失败、提议全停（fix Important-1：单点跳过，非连接/底账错误
             // 不整轮 Err）。
-            let hits = match lt.search(&search_text(m), &filter, n) {
+            // M16：走 async 通道形态（pg_search 形态下同步 M1 契约口为空
+            // tantivy——dream 的检索语义须路由引擎内置通道；sqlite/逃生舱
+            // 下与同步口逐字节一致）
+            let hits = match lt.bm25_search(&search_text(m), &filter, n).await {
                 Ok(hits) => hits,
                 Err(e) => {
                     tracing::warn!(memory_id = %m.id, error = %e,

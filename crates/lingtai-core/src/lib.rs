@@ -125,14 +125,22 @@ impl Lingtai {
     /// `[storage]` 配置造 `PgStore` / `SqliteStore` 后由此挂上门面）。
     /// PG 等后端数据面全走 async trait，故本构造是 async；`data_dir`
     /// 仍承载 tantivy 索引缓存与快照产物目录（backend=postgres 时不含
-    /// 库文件本身）。索引语义同 [`Lingtai::open`]。
+    /// 库文件本身）。索引语义同 [`Lingtai::open`]——例外：后端声明
+    /// [`StoreBackend::bm25_native`]（M16 pg_search 形态）时 tantivy
+    /// 不重建不落盘（内存空索引占位，见 [`Self::assemble`]）。
     pub async fn open_with_backend(
         data_dir: &Path,
         store: Arc<dyn StoreBackend>,
     ) -> Result<Lingtai> {
         std::fs::create_dir_all(data_dir)
             .with_context(|| format!("create data dir {}", data_dir.display()))?;
-        let mems = store.list_memories(None, None, None, u32::MAX, 0).await?;
+        // M16：pg_search 形态不重建 tantivy，免全量拉取（内存元数据只为
+        // 索引重建服务）
+        let mems = if store.bm25_native() {
+            Vec::new()
+        } else {
+            store.list_memories(None, None, None, u32::MAX, 0).await?
+        };
         Self::assemble(data_dir, store, mems)
     }
 
@@ -149,36 +157,44 @@ impl Lingtai {
         // 保证正式名不受影响，残留只占空间；失败仅 warn 不阻断启动）
         sweep_snapshot_tmp(data_dir);
 
-        let index = match Self::open_index_dir(&index_dir, &mems) {
-            Ok(index) => index,
-            Err(first) => {
-                if is_index_lock_held(&first) {
-                    return Err(anyhow!(
-                        "another lingtai instance appears to be running on data dir {} \
-                         (tantivy index lock at {} is held); stop it before opening \
-                         this data dir again",
-                        data_dir.display(),
-                        index_dir.display(),
-                    ));
-                }
-                tracing::warn!(error = %first, index_dir = %index_dir.display(),
-                    "index open/rebuild failed; index dir is only a cache — wiping it and retrying once");
-                let _ = std::fs::remove_dir_all(&index_dir);
-                match Self::open_index_dir(&index_dir, &mems) {
-                    Ok(index) => index,
-                    Err(second) => {
-                        if is_index_lock_held(&second) {
-                            return Err(anyhow!(
-                                "another lingtai instance appears to be running on data dir {} \
-                                 (tantivy index lock at {} is held); stop it before opening \
-                                 this data dir again",
-                                data_dir.display(),
-                                index_dir.display(),
-                            ));
+        // M16（spec §12.12-4）：引擎内置 BM25（pg_search）模式下 tantivy
+        // Indexer 不再被写入也不被查询（仅存在）——内存空索引占位（不建
+        // 目录、不抢文件锁、不全量重建）；检索走
+        // [`StoreBackend::bm25_search`]，写入由 PG 侧索引即时维护。
+        let index = if store.bm25_native() {
+            Indexer::create_in_ram()?
+        } else {
+            match Self::open_index_dir(&index_dir, &mems) {
+                Ok(index) => index,
+                Err(first) => {
+                    if is_index_lock_held(&first) {
+                        return Err(anyhow!(
+                            "another lingtai instance appears to be running on data dir {} \
+                             (tantivy index lock at {} is held); stop it before opening \
+                             this data dir again",
+                            data_dir.display(),
+                            index_dir.display(),
+                        ));
+                    }
+                    tracing::warn!(error = %first, index_dir = %index_dir.display(),
+                        "index open/rebuild failed; index dir is only a cache — wiping it and retrying once");
+                    let _ = std::fs::remove_dir_all(&index_dir);
+                    match Self::open_index_dir(&index_dir, &mems) {
+                        Ok(index) => index,
+                        Err(second) => {
+                            if is_index_lock_held(&second) {
+                                return Err(anyhow!(
+                                    "another lingtai instance appears to be running on data dir {} \
+                                     (tantivy index lock at {} is held); stop it before opening \
+                                     this data dir again",
+                                    data_dir.display(),
+                                    index_dir.display(),
+                                ));
+                            }
+                            tracing::warn!(error = %second, index_dir = %index_dir.display(),
+                                "index still unusable after retry; continuing with in-RAM empty index                              (search returns no hits; get/export/snapshot unaffected)");
+                            Indexer::create_in_ram()?
                         }
-                        tracing::warn!(error = %second, index_dir = %index_dir.display(),
-                            "index still unusable after retry; continuing with in-RAM empty index                              (search returns no hits; get/export/snapshot unaffected)");
-                        Indexer::create_in_ram()?
                     }
                 }
             }
@@ -196,8 +212,13 @@ impl Lingtai {
     }
 
     /// 新增记忆：先落底账（事实源），再进索引；索引失败仅记 warn，不阻断写入。
+    /// M16（spec §12.12-4）：引擎内置 BM25（pg_search）模式下 tantivy 写入
+    /// 跳过（`bm25_native` 门控——PG 侧索引随 INSERT 即时可见，写路径零改动）。
     pub async fn add(&self, m: NewMemory) -> Result<Memory> {
         let mem = self.store.add_memory(&m).await?;
+        if self.store.bm25_native() {
+            return Ok(mem);
+        }
         if let Err(e) = self.index.add(&mem) {
             tracing::warn!(memory_id = %mem.id, error = %e,
                 "index add failed; index dir is a cache and will be rebuilt on next open");
@@ -364,7 +385,13 @@ impl Lingtai {
     }
 
     /// 索引单条同步：replace 失败仅告警（缓存可重建），不影响底账事实。
+    /// M16（spec §12.12-4）：引擎内置 BM25（pg_search）模式下 tantivy 写入
+    /// 跳过（`bm25_native` 门控——`add` 同款；本口覆盖 update/set_status/
+    /// rollback/invalidate 全部变更路径）。
     fn sync_index(&self, mem: &Memory) {
+        if self.store.bm25_native() {
+            return;
+        }
         if let Err(e) = self.index.replace(mem) {
             tracing::warn!(memory_id = %mem.id, error = %e,
                 "index replace failed; index dir is a cache and will be rebuilt on next open");
@@ -377,7 +404,43 @@ impl Lingtai {
     }
 
     /// BM25 检索。入口把 limit 钳制为 ≥1（Indexer::search 在 limit=0 时会 panic）。
+    /// M1 契约面：恒本地 tantivy [`Indexer::search`]——M16 起 hybrid 面
+    /// （[`Self::hybrid_search`] 系）才分路引擎内置 BM25（见
+    /// [`Self::bm25_channel`]）；pg_search 形态下本同步口不再是有服务的
+    /// 检索路径（tantivy 为空索引），行为上返回空命中。
     pub fn search(&self, q: &str, f: &MemFilter, limit: usize) -> Result<Vec<SearchHit>> {
+        self.index.search(q, f, limit.max(1))
+    }
+
+    /// BM25 检索（async 通道形态，M16，spec §12.12-2）：走 [`Self::bm25_channel`]
+    /// 单一接线点——引擎内置通道（pg_search 形态）优先，None 回落本地
+    /// tantivy（sqlite 全链路 / PG tantivy 逃生舱，行为 = 同步 [`Self::search`]
+    /// 逐字节一致）。消费方是 dream upgrade/merge 的相似检索（pg_search
+    /// 形态下 tantivy 不被查询——同步 M1 契约口在该形态为空索引，dream
+    /// 的检索语义须走本口）；hybrid 面两分路内部同源。
+    pub async fn bm25_search(
+        &self,
+        q: &str,
+        f: &MemFilter,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        self.bm25_channel(q, f, limit).await
+    }
+
+    /// BM25 分路（M16，spec §12.12-2，单一接线点）：`bm25_native` 后端先走
+    /// 引擎内置通道（[`StoreBackend::bm25_search`]，pg_search 形态）——查询
+    /// 经 [`Indexer::tokenize_query`] 预分词成 token 数组（同源同版本分词器，
+    /// 规避 pg_search jieba 空格 token 污染）；`None`（sqlite 全链路 / PG
+    /// tantivy 逃生舱 / 未覆写）回落本地 tantivy [`Indexer::search`]——既有
+    /// 语义逐字节保持（含查询语法错误 → 400 的错误路径）。两消费面（hybrid
+    /// 融合路的 BM25 分路 / 纯 BM25 降级路）同源本口。
+    async fn bm25_channel(&self, q: &str, f: &MemFilter, limit: usize) -> Result<Vec<SearchHit>> {
+        if self.store.bm25_native() {
+            let tokens = self.index.tokenize_query(q);
+            if let Some(hits) = self.store.bm25_search(&tokens, f, limit.max(1)).await? {
+                return Ok(hits);
+            }
+        }
         self.index.search(q, f, limit.max(1))
     }
 
@@ -540,8 +603,10 @@ impl Lingtai {
             return Ok(Vec::new());
         }
 
-        // BM25 路（查询语法错误原样上抛 → API 层 400 语义不变）
-        let mut bm25 = self.index.search(q, f, recall)?;
+        // BM25 路（查询语法错误原样上抛 → API 层 400 语义不变）：M16 起
+        // 先问 backend 引擎内置通道（pg_search），None 回落本地 tantivy
+        //（[`Self::bm25_channel`]——sqlite 全链路 / PG tantivy 逃生舱零漂移）
+        let mut bm25 = self.bm25_channel(q, f, recall).await?;
         // 分路排名快照（1 起；explain 分解用，无请求时零成本）。键持
         // String（M13：随后的融合前时间过滤需 &mut bm25，借用不得跨越）
         let bm25_rank: HashMap<String, u32> = if explain {
@@ -768,7 +833,9 @@ impl Lingtai {
             1
         };
         let window = BM25_WEIGHT_WINDOW_CAP.min(limit.max(HYBRID_RECALL).saturating_mul(mult));
-        let mut hits = self.search(q, f, window)?;
+        // M16：纯 BM25 降级路同经 [`Self::bm25_channel`] 分路（pg_search
+        // 形态下 tantivy 为空索引，不走引擎通道会零命中）
+        let mut hits = self.bm25_channel(q, f, window).await?;
         // 行过滤前快照（explain 用）：BM25 路真排名（1 起）与原始分
         let pure_ctx: HashMap<String, (u32, f32)> = if explain {
             hits.iter()
@@ -1037,7 +1104,10 @@ impl Lingtai {
 }
 
 /// 纯文本摘要（无 BM25 高亮时的 snippet 兜底）：正文前 100 字，超长加省略号。
-fn excerpt_plain(body: &str) -> String {
+/// M16 起两处消费：向量路命中兜底（融合组装）与 pg_search 通道命中兜底
+///（`pg.rs` 的 [`crate::backend::StoreBackend::bm25_search`]——pg_search 无
+/// tantivy 式高亮，正文前 100 字纯文本同源）。
+pub(crate) fn excerpt_plain(body: &str) -> String {
     let trimmed = body.trim();
     let mut s: String = trimmed.chars().take(100).collect();
     if trimmed.chars().count() > 100 {
@@ -3891,6 +3961,11 @@ mod hybrid_tests {
         }
         fn backend_name(&self) -> &'static str {
             crate::backend::StoreBackend::backend_name(self.inner.as_ref())
+        }
+        // M16：trait 扩口（编译期强制补齐）——转发即可（inner 为 sqlite，
+        // 恒 false；bm25_search 用默认 Ok(None)，本 mock 无 BM25 注入面）
+        fn bm25_native(&self) -> bool {
+            crate::backend::StoreBackend::bm25_native(self.inner.as_ref())
         }
         async fn touch_accessed(&self, _ids: &[String]) -> anyhow::Result<()> {
             anyhow::bail!("touch boom (injected failure)")

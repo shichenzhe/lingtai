@@ -10,7 +10,9 @@
 //! 索引 `vector_cosine_ops`，KNN `ORDER BY embedding <=> $1 LIMIT k` 吃序；
 //! v6 scope_acl 权限表——`(scope, "user")` 主键 + role CHECK 约束，`user`
 //! 为 PG 保留字故列名带引号；v7 gen_cache 生成物缓存表——L0 会话摘要的
-//! 指纹缓存，列全 TEXT 与 SQLite 同形）。
+//! 指纹缓存，列全 TEXT 与 SQLite 同形）；v9（M16，PG 专属）pg_search
+//! BM25 索引——**仅 pg_search 模式执行 DDL**（tantivy 逃生舱跳过 DDL
+//! 但照记版本，R-M16-1；SQLite user_version 不动——SQLite 形态零变化）。
 //!
 //! 时间映射：PG timestamptz ↔ [`Memory`] 的 RFC3339 字符串（读出统一
 //! 格式化为固定 9 位纳秒形式，与 SQLite 同形，字典序 = 时间序）。
@@ -36,6 +38,7 @@ use crate::backend::{
     StoreBackend, TimeRange, TranscriptUpsert, UserRecord, VersionRow, ensure_acl_input,
     ensure_user_exists,
 };
+use crate::index::{MemFilter, SearchHit};
 use crate::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
     TranscriptRecord,
@@ -43,8 +46,45 @@ use crate::model::{
 use crate::sqlite::{SnapshotRow, illegal_archived_msg, memory_snapshot_json, new_ulid};
 
 /// 当前 schema 版本（`schema_migrations` 最大已应用版本，与 SQLite
-/// [`crate::sqlite::SCHEMA_VERSION`] 同步 = 8）。
-pub const SCHEMA_VERSION: i64 = 8;
+/// [`crate::sqlite::SCHEMA_VERSION`] 同步 = 8；v9 为 M16 的 PG 专属
+/// pg_search 索引——**仅 pg_search 模式执行 DDL**，SQLite user_version
+/// 不动（SQLite 形态零变化））。
+pub const SCHEMA_VERSION: i64 = 9;
+
+/// PG 形态 BM25 通道选择（M16，spec §12.12-5）：`[storage.postgres]
+/// bm25_backend` 配置键的归一形态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bm25Backend {
+    /// ParadeDB pg_search 引擎内置 BM25（缺省）：memories 数据与全文索引
+    /// 同库；connect 预建扩展 + 代际校验（≥ 0.25）+ v9 索引 + 自愈。
+    PgSearch,
+    /// 本地 tantivy（逃生舱）：无法安装 pg_search 的环境沿用 M16 前现状
+    /// ——不探测扩展、不建 bm25 索引，门面走本地 tantivy 全链路。
+    Tantivy,
+}
+
+impl Bm25Backend {
+    /// 配置串解析（serve/cli 两入口同源经此收口）：未知取值明确报错
+    ///（启动面，不静默回退——拼写错误连错通道比报错更糟）。
+    pub fn parse(s: &str) -> anyhow::Result<Self> {
+        match s {
+            "pg_search" => Ok(Self::PgSearch),
+            "tantivy" => Ok(Self::Tantivy),
+            other => Err(anyhow::anyhow!(
+                "未知 [storage.postgres] bm25_backend = \"{other}\"\
+                 （可选 \"pg_search\" | \"tantivy\"，M16 spec §12.12-5）"
+            )),
+        }
+    }
+
+    /// 配置串形态（日志/测试用）。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PgSearch => "pg_search",
+            Self::Tantivy => "tantivy",
+        }
+    }
+}
 
 /// memories 表查询列（与 [`row_to_memory`] 的列名对应）。
 const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
@@ -168,9 +208,31 @@ const MIGRATE_V8: &str = "CREATE TABLE IF NOT EXISTS users (
       disabled_at TEXT
     )";
 
+/// v9（M16，spec §12.12-3，PG 专属）：pg_search BM25 索引——memories
+/// 数据与全文索引同库。分词 **pdb.jieba 缺省配置**（R-M16-5：search_mode
+/// 开=复合词+子词并留、无 chinese_convert——保字节忠实，与 tantivy 侧
+/// jieba-rs 同源词典）；`id::pdb.literal` 为 tiebreaker 保留下推位；
+/// 过滤列一次配齐（paradedb 每表仅一个索引）。`IF NOT EXISTS` 幂等；
+/// 已在 paradedb v0.27.0 容器实证（brief 逐字采用）。
+const MIGRATE_V9: &str = "CREATE INDEX IF NOT EXISTS idx_memories_bm25 ON memories USING bm25 (
+      (id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba),
+      type, scope, status, created_at
+    )";
+
+/// v9 语句集（R-M16-1 裁定）：**仅 pg_search 模式执行 DDL；tantivy 逃生
+/// 舱跳过 DDL 但 schema_migrations 照记 9**——模式与版本账解耦（逃生舱
+/// 中途切换 pg_search 时由 connect 自愈兜底补建索引，见 [`migrate`]）。
+fn migrate_v9_sqls(bm25: Bm25Backend) -> Vec<String> {
+    match bm25 {
+        Bm25Backend::PgSearch => vec![MIGRATE_V9.to_string()],
+        Bm25Backend::Tantivy => Vec::new(),
+    }
+}
+
 /// 迁移步列表：`(版本, 语句集)`，按序逐版套用；每版一个事务
 /// （DDL + INSERT INTO schema_migrations 同事务，中途崩溃可安全重跑）。
-fn migration_steps(dims: usize) -> Vec<(i64, Vec<String>)> {
+/// v9 语句集随 BM25 模式分叉（tantivy 逃生舱空集但仍记账，R-M16-1）。
+fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
     let collect = |stmts: &[&str]| stmts.iter().map(|s| (*s).to_string()).collect();
     vec![
         (1, collect(MIGRATE_V1)),
@@ -181,6 +243,7 @@ fn migration_steps(dims: usize) -> Vec<(i64, Vec<String>)> {
         (6, vec![MIGRATE_V6.to_string()]),
         (7, vec![MIGRATE_V7.to_string()]),
         (8, vec![MIGRATE_V8.to_string()]),
+        (9, migrate_v9_sqls(bm25)),
     ]
 }
 
@@ -193,21 +256,28 @@ pub struct PgStore {
     dsn: String,
     /// 向量维度（R-M3-6：connect 固定，v4 建表透传，upsert 校验）。
     dims: usize,
+    /// BM25 通道（M16，spec §12.12-5）：pg_search 模式承担 BM25 检索
+    ///（[`StoreBackend::bm25_native`] true）；tantivy 逃生舱回落门面
+    /// 本地索引（行为 = M16 前现状）。
+    bm25: Bm25Backend,
 }
 
 impl PgStore {
-    /// 连接 + 迁移（池上限缺省 4，测试路径）；serve 侧按
-    /// `[storage.postgres] max_pool` 走 [`PgStore::connect_with_pool`]。
-    pub async fn connect(dsn: &str, dims: usize) -> anyhow::Result<PgStore> {
-        Self::connect_with_pool(dsn, dims, 4).await
+    /// 连接 + 迁移（池上限缺省 4，测试路径）；BM25 通道显式指定（M16：
+    /// 主路径 `pg_search` / 逃生舱 `tantivy`——serve 经
+    /// [`PgStore::connect_with_pool`] 接 `[storage.postgres]` 两键）。
+    pub async fn connect(dsn: &str, dims: usize, bm25: Bm25Backend) -> anyhow::Result<PgStore> {
+        Self::connect_with_pool(dsn, dims, 4, bm25).await
     }
 
     /// 同 [`PgStore::connect`]，但显式指定连接池上限（M3-4：serve 的
-    /// `[storage.postgres] max_pool` 接线；钳 ≥1——0 连接池无法服务任何查询）。
+    /// `[storage.postgres] max_pool` 接线；钳 ≥1——0 连接池无法服务任何查询）
+    /// 与 BM25 通道（M16：serve 的 `[storage.postgres] bm25_backend` 接线）。
     pub async fn connect_with_pool(
         dsn: &str,
         dims: usize,
         max_pool: u32,
+        bm25: Bm25Backend,
     ) -> anyhow::Result<PgStore> {
         anyhow::ensure!(
             (1..=16000).contains(&dims),
@@ -228,11 +298,43 @@ impl PgStore {
                 "vector 扩展不可用（R-M3-3）：请在 PG 服务端安装 pgvector，\
                  并对该库授予 CREATE EXTENSION 权限或由 DBA 预建",
             )?;
-        migrate(&pool, dims).await?;
+        // M16（spec §12.12-1/5）pg_search 教义：缺省模式预建扩展（同 vector
+        // 教义——失败 → 明确错误附三形态部署指引，不静默回退 tantivy）+
+        // 代际门（R-M16-6：extversion < 0.25 的旧 API @@@+JSON 不支持，
+        // 报错指引用新版，不为旧 API 写双路径）。tantivy 逃生舱不探测不建。
+        if bm25 == Bm25Backend::PgSearch {
+            sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_search")
+                .execute(&pool)
+                .await
+                .context(
+                    "pg_search 扩展不可用（M16，spec §12.12-1）：部署三形态——\
+                     ① paradedb/paradedb 官方镜像（自带 pg_search + pgvector）；\
+                     ② 既有 PG 安装 deb/rpm/pgk 包（PG15+）并设置\
+                     shared_preload_libraries = 'pg_search'（必需；pgvector 为\
+                     pg_search 自身依赖）；③ 托管 PG 无法 preload 时设\
+                     [storage.postgres] bm25_backend = \"tantivy\" 逃生舱\
+                     （沿用本地 tantivy，行为 = M16 前现状）",
+                )?;
+            let ver: String =
+                sqlx::query("SELECT extversion FROM pg_extension WHERE extname = 'pg_search'")
+                    .fetch_one(&pool)
+                    .await
+                    .context("read pg_search extversion")?
+                    .try_get(0)
+                    .context("read pg_search extversion")?;
+            anyhow::ensure!(
+                extversion_at_least(&ver, 0, 25),
+                "pg_search 版本过旧：extversion = {ver}，需 ≥ 0.25 的新 API 代际\
+                 （USING bm25 索引 + |||/&&& 操作符 + pdb.score()；0.17 旧 API\
+                 @@@+JSON 配置不支持——R-M16-6：不为旧 API 写双路径，请升级）"
+            );
+        }
+        migrate(&pool, dims, bm25).await?;
         Ok(PgStore {
             pool,
             dsn: dsn.to_string(),
             dims,
+            bm25,
         })
     }
 
@@ -345,7 +447,8 @@ impl PgStore {
 }
 
 /// 逐版推进 schema_migrations：每版单事务（DDL + 版本记账），已应用跳过。
-async fn migrate(pool: &PgPool, dims: usize) -> anyhow::Result<()> {
+/// v9（M16）语句集随 BM25 模式分叉（tantivy 逃生舱空集但仍记账，R-M16-1）。
+async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Result<()> {
     sqlx::query("CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY)")
         .execute(pool)
         .await
@@ -365,7 +468,7 @@ async fn migrate(pool: &PgPool, dims: usize) -> anyhow::Result<()> {
              请升级程序后再连接该库"
         );
     }
-    for (version, stmts) in migration_steps(dims) {
+    for (version, stmts) in migration_steps(dims, bm25) {
         if current >= version {
             continue;
         }
@@ -419,7 +522,7 @@ async fn migrate(pool: &PgPool, dims: usize) -> anyhow::Result<()> {
                 .begin()
                 .await
                 .context("begin tx for self-heal recreate memory_vectors")?;
-            for (version, stmts) in migration_steps(dims)
+            for (version, stmts) in migration_steps(dims, bm25)
                 .into_iter()
                 .filter(|(v, _)| (4..=5).contains(v))
             {
@@ -502,7 +605,48 @@ async fn migrate(pool: &PgPool, dims: usize) -> anyhow::Result<()> {
                 .context("self-heal recreate users")?;
         }
     }
+    // M16（spec §12.12-5）自愈教义扩展：pg_search 模式 connect 时校验
+    // `idx_memories_bm25` 存在（pg_indexes），缺失即 `CREATE INDEX IF NOT
+    // EXISTS` 重建——索引为 BM25 通道硬依赖（缺失会使 bm25_search 全部
+    // 炸 SQL 错误，静默缺失不可接受）。覆盖「账在索引缺」的三条路径：
+    // tantivy 逃生舱记账后中途切 pg_search（v9 已记、DDL 当时跳过）、
+    // DBA DROP INDEX 后重启、迁移与自愈间竞态。tantivy 逃生舱不探测。
+    if bm25 == Bm25Backend::PgSearch {
+        let present: Option<String> =
+            sqlx::query("SELECT indexname FROM pg_indexes WHERE indexname = 'idx_memories_bm25'")
+                .fetch_optional(pool)
+                .await
+                .context("check idx_memories_bm25 presence")?
+                .map(|r| r.try_get::<String, _>(0))
+                .transpose()
+                .context("check idx_memories_bm25 presence")?;
+        if present.is_none() {
+            tracing::info!(
+                "idx_memories_bm25 缺失（BM25 通道硬依赖）：自愈重建 pg_search \
+                 索引（M16，spec §12.12-5）"
+            );
+            sqlx::query(MIGRATE_V9)
+                .execute(pool)
+                .await
+                .context("self-heal recreate idx_memories_bm25")?;
+        }
+    }
     Ok(())
+}
+
+/// `pg_extension.extversion`（如 `0.27.0`）的代际判定：`(major, minor) ≥
+/// (want_ma, want_mi)`（patch 位不参与——API 代际按 minor 断裂；`1.0` >
+/// `0.25` 按 major 优先成立）。解析失败按不达标处理（版本串不可读 →
+/// 无法证明达标，fail-closed——R-M16-6 代际门的判定源）。
+fn extversion_at_least(ver: &str, want_ma: u32, want_mi: u32) -> bool {
+    let mut parts = ver.split('.');
+    match (
+        parts.next().and_then(|p| p.parse::<u32>().ok()),
+        parts.next().and_then(|p| p.parse::<u32>().ok()),
+    ) {
+        (Some(ma), Some(mi)) => (ma, mi) >= (want_ma, want_mi),
+        _ => false,
+    }
 }
 
 impl PgStore {
@@ -1763,6 +1907,159 @@ impl StoreBackend for PgStore {
     fn backend_name(&self) -> &'static str {
         "postgres"
     }
+
+    /// M16（spec §12.12-2）：pg_search 模式承担 BM25；tantivy 逃生舱
+    /// 回落门面本地索引（false）。
+    fn bm25_native(&self) -> bool {
+        self.bm25 == Bm25Backend::PgSearch
+    }
+
+    /// 引擎内置 BM25（M16，spec §12.12-4，实证定型的查询形状）：
+    /// `title/body ||| $1::text[]`（**预分词数组**，OR 语义——底层
+    /// match_array conjunction_mode:false；查询串直传会因 pg_search
+    /// jieba 把空格本身作为 token 污染命中集）+ `pdb.score(id)` 排序
+    /// 下推（TopKScanExecState；两列下推 0.27.0 不支持——确定性
+    /// tiebreak `(score DESC, id ASC)` 由 Rust 侧稳定排序承担）。
+    ///
+    /// MemFilter 谓词与既有列表/knn 下推同款：status `= ANY`（复用
+    /// [`MemFilter::knn_filter`] 可见状态集归一——conflict/archived 空
+    /// 集 → 0 命中）、scope 精确等值 / 尾星前缀 `substr(scope,1,n)=p`
+    /// （不用 LIKE——M10-B 教义）、type 等值、created_at 闭区间
+    /// （timestamptz 原生时刻比较，since_dt 的 µs ceil 口径照旧）。
+    /// 行级 ACL 与 knn 路径同款拼法——**不下推进本 SQL**（knn 亦无）：
+    /// 融合后由门面内存可见谓词收口（M10-TA2）。tantivy 逃生舱返回
+    /// `Ok(None)`（门面回落）。写路径零改动：INSERT/UPDATE/DELETE 后
+    /// 索引即时可见（容器实证）。
+    async fn bm25_search(
+        &self,
+        query_tokens: &[String],
+        filter: &MemFilter,
+        cap: usize,
+    ) -> anyhow::Result<Option<Vec<SearchHit>>> {
+        if self.bm25 != Bm25Backend::PgSearch {
+            return Ok(None); // tantivy 逃生舱：回落门面本地索引
+        }
+        // 空 token 数组 / 空窗 = 0 命中（与 tantivy 空查询语义对齐——既有
+        // 行为短路；cap 由调用侧 over-fetch 窗传入，恒 ≥1，防御性同判）
+        if query_tokens.is_empty() || cap == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        // MemFilter → 可见状态集（复用 KnnFilter 转换）：conflict/archived
+        // 归一为空集 = 无可见行
+        let knn_filter = filter.knn_filter();
+        if knn_filter.statuses.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        // scope 尾星前缀归一（纯星 → Invalid 上抛，与 tantivy/knn 同 400 语义）
+        let sel = ScopeSel::parse_opt(filter.scope.as_deref())?;
+        // 动态 WHERE（knn_ranged 同款拼法）：$1 = token 数组（text[]），
+        // $2 = 可见状态集（text[]，已保证非空），type/scope/时间按出现占位；
+        // body 列随取（snippet 兜底——pg_search 无 tantivy 式高亮，正文前
+        // 100 字纯文本与向量路命中 snippet 兜底同源）
+        let mut sql = String::from(
+            "SELECT id, body, pdb.score(id) AS score FROM memories
+             WHERE (title ||| $1::text[] OR body ||| $1::text[])
+               AND status = ANY($2::text[])",
+        );
+        let mut idx = 3;
+        if filter.type_.is_some() {
+            sql.push_str(&format!(" AND type = ${idx}"));
+            idx += 1;
+        }
+        match &sel {
+            Some(ScopeSel::Exact(_)) => {
+                sql.push_str(&format!(" AND scope = ${idx}"));
+                idx += 1;
+            }
+            Some(ScopeSel::Prefix(_)) => {
+                sql.push_str(&format!(
+                    " AND substr(scope, 1, ${idx}::int) = ${}",
+                    idx + 1
+                ));
+                idx += 2;
+            }
+            None => {}
+        }
+        // created_at 闭区间（TimeRange 归一形态 → timestamptz 原生时刻
+        // 比较；双界在场收成单句 BETWEEN——语义 = >= 下界 AND <= 上界）
+        let (since_v, until_v) = match filter.time.as_ref().filter(|t| !t.is_empty()) {
+            Some(r) => (r.since_dt(), r.until_dt()),
+            None => (None, None),
+        };
+        match (&since_v, &until_v) {
+            (Some(_), Some(_)) => {
+                sql.push_str(&format!(
+                    " AND created_at BETWEEN ${} AND ${}",
+                    idx,
+                    idx + 1
+                ));
+                idx += 2;
+            }
+            (Some(_), None) => {
+                sql.push_str(&format!(" AND created_at >= ${idx}"));
+                idx += 1;
+            }
+            (None, Some(_)) => {
+                sql.push_str(&format!(" AND created_at <= ${idx}"));
+                idx += 1;
+            }
+            (None, None) => {}
+        }
+        // ORDER BY 只排 score（TopK 下推；两列 0.27.0 不支持——tiebreak
+        // Rust 侧），LIMIT 收尾占位
+        sql.push_str(" ORDER BY pdb.score(id) DESC");
+        sql.push_str(&format!(" LIMIT ${idx}"));
+        let mut q = sqlx::query(&sql).bind(query_tokens.to_vec()).bind(
+            knn_filter
+                .statuses
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>(),
+        );
+        if let Some(t) = &filter.type_ {
+            q = q.bind(t.as_str());
+        }
+        match &sel {
+            Some(ScopeSel::Exact(s)) => q = q.bind(s.clone()),
+            Some(ScopeSel::Prefix(p)) => {
+                q = q.bind(ScopeSel::prefix_window_chars(p)).bind(p.clone());
+            }
+            None => {}
+        }
+        if since_v.is_some() {
+            q = q.bind(since_v);
+        }
+        if until_v.is_some() {
+            q = q.bind(until_v);
+        }
+        q = q.bind(cap as i64);
+        let rows = q
+            .fetch_all(&self.pool)
+            .await
+            .context("bm25 search (pg_search)")?;
+        let mut hits: Vec<SearchHit> = rows
+            .iter()
+            .map(|r| {
+                Ok(SearchHit {
+                    id: r.try_get::<String, _>(0).context("bm25 decode id")?,
+                    snippet: crate::excerpt_plain(
+                        &r.try_get::<String, _>(1).context("bm25 decode body")?,
+                    ),
+                    score: r.try_get::<f32, _>(2).context("bm25 decode score")?,
+                    explain: None,
+                })
+            })
+            .collect::<anyhow::Result<_>>()?;
+        // 确定性 tiebreak（score DESC, id ASC）：score-only ORDER BY 走
+        // TopKScanExecState，同分行的库内序不定——稳定排序补齐次序键
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(Some(hits))
+    }
 }
 
 /// 事务内把记忆旧行整体 JSON 快照写入 memory_versions（version_no = 既有
@@ -2035,9 +2332,19 @@ mod dual_tests {
     /// 所有触达 lingtai_test 的测试先取锁再 TRUNCATE，杜绝并行互踩。
     static PG_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    /// pg_search 容器（lingtai-pgsearch-test @15433）用例串行锁：与
+    /// `LINGTAI_TEST_PG_DSN` 的 15432 容器互为独立库，独立锁即可
+    /// （M16 双容器矩阵：pgvector 容器验逃生舱 / pgsearch 容器验主路径）。
+    static PGSEARCH_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// 双后端用例集：sqlite 恒在（临时目录隔离，可并行）；pg 仅当
     /// `LINGTAI_TEST_PG_DSN` 已设（未设 → skip-warn，默认路径零依赖 PG）。
     /// 宿主结构持有 TempDir 与串行锁守卫，活到测试结束。
+    ///
+    /// M16：本容器的既有 PG 夹具全部显式 `bm25_backend = "tantivy"`
+    ///（逃生舱 = M16 前现状——该容器无 pg_search，既有断言不动应全绿）；
+    /// pg_search 主路径用例走 [`pgsearch_only`]（15433 容器，
+    /// `LINGTAI_TEST_PGSEARCH_DSN` skip-if-missing 门）。
     struct Harness {
         cases: Vec<(&'static str, Arc<dyn StoreBackend>)>,
         _pg_guard: Option<tokio::sync::MutexGuard<'static, ()>>,
@@ -2053,7 +2360,7 @@ mod dual_tests {
         match std::env::var("LINGTAI_TEST_PG_DSN") {
             Ok(dsn) => {
                 let g = PG_GUARD.lock().await;
-                let pg = PgStore::connect(&dsn, 2)
+                let pg = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
                     .await
                     .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
                 pg.truncate_for_test().await.expect("truncate PG 测试表");
@@ -2075,9 +2382,23 @@ mod dual_tests {
     async fn pg_only() -> Option<(PgStore, tokio::sync::MutexGuard<'static, ()>)> {
         let dsn = std::env::var("LINGTAI_TEST_PG_DSN").ok()?;
         let g = PG_GUARD.lock().await;
-        let store = PgStore::connect(&dsn, 2)
+        let store = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
             .await
             .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
+        store.truncate_for_test().await.expect("truncate PG 测试表");
+        Some((store, g))
+    }
+
+    /// pg_search 主路径用例的 setup（M16，spec §12.12-7）：lingtai-pgsearch
+    /// -test 容器（paradedb v0.27.0 @15433），`LINGTAI_TEST_PGSEARCH_DSN`
+    /// skip-if-missing 门（仿 [`pg_only`] 模式——未设 → None，用例跳过
+    /// PG 侧断言）。连接固定 `Bm25Backend::PgSearch`（缺省主路径）。
+    async fn pgsearch_only() -> Option<(PgStore, tokio::sync::MutexGuard<'static, ()>)> {
+        let dsn = std::env::var("LINGTAI_TEST_PGSEARCH_DSN").ok()?;
+        let g = PGSEARCH_GUARD.lock().await;
+        let store = PgStore::connect(&dsn, 2, Bm25Backend::PgSearch)
+            .await
+            .expect("LINGTAI_TEST_PGSEARCH_DSN 已设但连接失败");
         store.truncate_for_test().await.expect("truncate PG 测试表");
         Some((store, g))
     }
@@ -4758,9 +5079,9 @@ mod dual_tests {
                 .unwrap();
             pool.close().await;
         }
-        let s = PgStore::connect(&dsn, 2)
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
             .await
-            .expect("空库 connect 应建全链 v1..v8");
+            .expect("空库 connect 应建全链 v1..v9");
         let versions: Vec<i64> =
             sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&s.pool)
@@ -4771,8 +5092,9 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8],
-            "逐版记账（v7 = gen_cache；v8 = users）"
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
+            "逐版记账（v7 = gen_cache；v8 = users；v9 = pg_search 索引——\
+             tantivy 逃生舱跳过 DDL 但照记 9，R-M16-1）"
         );
         let m = s.add_memory(&nm("全链迁移后的首条记忆")).await.unwrap();
         s.upsert_vector(&m.id, 2, &[0.99, 0.1]).await.unwrap();
@@ -4782,7 +5104,9 @@ mod dual_tests {
 
         // 重连幂等：IF NOT EXISTS 空转，数据不动
         drop(s);
-        let s2 = PgStore::connect(&dsn, 2).await.unwrap();
+        let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
         assert_eq!(
             s2.list_memories(None, None, None, 10, 0)
                 .await
@@ -4815,13 +5139,15 @@ mod dual_tests {
             return;
         };
         let _g = PG_GUARD.lock().await;
-        let s = PgStore::connect(&dsn, 2).await.unwrap();
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO schema_migrations (version) VALUES ($1)")
             .bind(SCHEMA_VERSION + 1)
             .execute(&s.pool)
             .await
             .unwrap();
-        let err = match PgStore::connect(&dsn, 2).await {
+        let err = match PgStore::connect(&dsn, 2, Bm25Backend::Tantivy).await {
             Ok(_) => panic!("未来版本必须拒绝降级连接"),
             Err(e) => e,
         };
@@ -4936,7 +5262,9 @@ mod dual_tests {
             return;
         };
         let _g = PG_GUARD.lock().await;
-        let s = PgStore::connect(&dsn, 2).await.unwrap();
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
         let n: i64 = sqlx::query(
             "SELECT count(*) FROM pg_indexes i
              JOIN pg_class c ON c.relname = i.indexname
@@ -4975,7 +5303,9 @@ mod dual_tests {
             return;
         };
         let _g = PG_GUARD.lock().await;
-        let s = PgStore::connect(&dsn, 2).await.unwrap();
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
         s.truncate_for_test().await.expect("truncate PG 测试表");
         let recorded: i64 = sqlx::query("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
             .fetch_one(&s.pool)
@@ -4995,7 +5325,9 @@ mod dual_tests {
         drop(s);
 
         // 重连：表缺失但已记账 → 自愈补建空表（而非把缺失留给首次向量读写）
-        let s2 = PgStore::connect(&dsn, 2).await.unwrap();
+        let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
         let m = s2.add_memory(&nm("自愈后回填的记忆")).await.unwrap();
         s2.upsert_vector(&m.id, 2, &[0.7, 0.7]).await.unwrap();
         assert_eq!(s2.get_all_vectors().await.unwrap().len(), 1);
@@ -5051,7 +5383,9 @@ mod dual_tests {
             return;
         };
         let _g = PG_GUARD.lock().await;
-        let s = PgStore::connect(&dsn, 2).await.unwrap();
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
         s.truncate_for_test().await.expect("truncate PG 测试表");
         s.set_acl("team:eng", "alice", crate::backend::Role::Reader)
             .await
@@ -5076,7 +5410,9 @@ mod dual_tests {
 
         // 重连：表缺失但已记账 → 自愈补建空表（而非把 relation does not
         // exist 留给首次 ACL 读写）
-        let s2 = PgStore::connect(&dsn, 2).await.unwrap();
+        let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
         assert!(
             s2.list_acl().await.unwrap().is_empty(),
             "自愈补建的是空表（行不恢复——教义同向量表）"
@@ -5111,7 +5447,9 @@ mod dual_tests {
             return;
         };
         let _g = PG_GUARD.lock().await;
-        let s = PgStore::connect(&dsn, 2).await.unwrap();
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
         s.truncate_for_test().await.expect("truncate PG 测试表");
         s.set_gen_cache("l0:s=8:l=15", r#"{"summary":"旧"}"#, "fp-old")
             .await
@@ -5126,7 +5464,9 @@ mod dual_tests {
             .unwrap();
         drop(s);
 
-        let s2 = PgStore::connect(&dsn, 2).await.unwrap();
+        let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
         assert!(
             s2.get_gen_cache("l0:s=8:l=15").await.unwrap().is_none(),
             "自愈补建的是空表（缓存行不恢复）"
@@ -5174,7 +5514,7 @@ mod dual_tests {
             return;
         }
         let noext = base.replacen("lingtai:lingtai@", "lingtai_ro:lingtai_ro@", 1);
-        let err = match PgStore::connect(&noext, 2).await {
+        let err = match PgStore::connect(&noext, 2, Bm25Backend::Tantivy).await {
             Ok(_) => panic!("无 vector 扩展（无权角色）的库必须 connect 报错"),
             Err(e) => e,
         };
@@ -5203,7 +5543,9 @@ mod dual_tests {
             return;
         }
         let _g = PG_GUARD.lock().await;
-        let store = PgStore::connect(&dsn, 2).await.unwrap();
+        let store = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
         store.truncate_for_test().await.unwrap();
         store.add_memory(&nm("快照恢复记忆甲")).await.unwrap();
         store.add_memory(&nm("快照恢复记忆乙")).await.unwrap();
@@ -5258,7 +5600,9 @@ mod dual_tests {
         if !out.status.success() && !stderr.contains("errors ignored on restore") {
             panic!("pg_restore 失败：{stderr}");
         }
-        let s2 = PgStore::connect(&restore_dsn, 2).await.unwrap();
+        let s2 = PgStore::connect(&restore_dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
         let mems = s2.list_memories(None, None, None, 10, 0).await.unwrap();
         assert_eq!(mems.len(), 2, "恢复库应读回快照前的两条记忆");
         assert!(
@@ -5318,6 +5662,7 @@ mod dual_tests {
             pool: s.pool.clone(),
             dsn: "postgres://lingtai:hunter2-secret@127.0.0.1:15432/lingtai_test".to_string(),
             dims: 2,
+            bm25: Bm25Backend::Tantivy,
         };
         let dir = tempfile::tempdir().unwrap();
         let argv_path = dir.path().join("capture.argv");
@@ -5412,6 +5757,7 @@ mod dual_tests {
         let err = match PgStore::connect(
             "postgres://lingtai:hunter2-secret@lingtai-nx.invalid:5432/lingtai_test",
             2,
+            Bm25Backend::Tantivy,
         )
         .await
         {
@@ -5506,5 +5852,751 @@ mod dual_tests {
         assert_eq!(dsn_password("lingtai_test"), None);
         assert_eq!(strip_dsn_password("lingtai_test"), "lingtai_test");
         assert_eq!(redact_dsn("lingtai_test"), "lingtai_test");
+    }
+
+    // ---- M16（spec §12.12-4/7）：pg_search 主路径（lingtai-pgsearch-test
+    //      @15433，LINGTAI_TEST_PGSEARCH_DSN skip-if-missing 门） ----
+
+    /// 语料行（过滤矩阵/命中集用）：字段全显式（不复用 `nm` 的缺省——
+    /// 矩阵需要交错分布）。
+    fn m16m(
+        body: &str,
+        type_: MemoryType,
+        status: MemoryStatus,
+        scope: &str,
+        title: Option<&str>,
+    ) -> NewMemory {
+        NewMemory {
+            type_,
+            scope: scope.into(),
+            title: title.map(str::to_string),
+            body: body.into(),
+            confidence: 0.6,
+            status,
+            tags: vec![],
+            sources: vec![],
+        }
+    }
+
+    /// 通道分叉基础矩阵（无需容器）：sqlite 恒 false + trait 默认 `None`；
+    /// 15432（pgvector，无 pg_search）显式 tantivy → false + `None`；
+    /// 15433（pg_search）→ true + `Some`。
+    #[tokio::test]
+    async fn bm25_native_flags_and_default_fallback() {
+        // sqlite：恒 false；默认实现 Ok(None)（回落 tantivy 的语义源）
+        let dir = tempfile::tempdir().unwrap();
+        let sqlite = SqliteStore::open_with_dims(&dir.path().join("lingtai.db"), 2).unwrap();
+        assert!(!sqlite.bm25_native(), "sqlite 恒本地 tantivy（M16 零变化）");
+        assert!(
+            sqlite
+                .bm25_search(&["连接".to_string()], &MemFilter::default(), 10)
+                .await
+                .unwrap()
+                .is_none(),
+            "trait 默认实现返回 None（不覆写 = 回落）"
+        );
+        // 15432：tantivy 逃生舱 → false + None（= M16 前现状）
+        if let Some((pg, _g)) = pg_only().await {
+            assert!(!pg.bm25_native(), "tantivy 逃生舱不承担内置 BM25");
+            assert!(
+                pg.bm25_search(&["连接".to_string()], &MemFilter::default(), 10)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "逃生舱 bm25_search → None（门面回落本地 tantivy）"
+            );
+        } else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，tantivy 逃生舱断言跳过");
+        }
+        // 15433：pg_search 主路径 → true + Some
+        if let Some((pgs, _g)) = pgsearch_only().await {
+            assert!(pgs.bm25_native(), "pg_search 模式承担内置 BM25");
+            let hits = pgs
+                .bm25_search(&["连接".to_string()], &MemFilter::default(), 10)
+                .await
+                .unwrap()
+                .expect("pg_search 模式返回 Some");
+            assert!(hits.is_empty(), "空库 0 命中（不报错）");
+        } else {
+            eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，pgsearch 断言跳过");
+        }
+    }
+
+    /// Bm25Backend::parse 矩阵（serve/cli 两入口同源收口的语义源）+ 版本
+    /// 代际判定纯函数（R-M16-6）：未知值报错；0.25 边界（含）/0.24（不含）
+    /// /1.x（major 优先）；垃圾串 fail-closed。
+    #[test]
+    fn bm25_backend_parse_and_extversion_matrix() {
+        assert_eq!(
+            Bm25Backend::parse("pg_search").unwrap(),
+            Bm25Backend::PgSearch
+        );
+        assert_eq!(Bm25Backend::parse("tantivy").unwrap(), Bm25Backend::Tantivy);
+        for bad in ["lucene", "", "PG_SEARCH", "pgsearch"] {
+            let err = Bm25Backend::parse(bad).unwrap_err();
+            assert!(
+                format!("{err:#}").contains(bad),
+                "未知取值错误应回显原值：{err:#}"
+            );
+        }
+        assert_eq!(Bm25Backend::PgSearch.as_str(), "pg_search");
+        assert_eq!(Bm25Backend::Tantivy.as_str(), "tantivy");
+        // extversion 代际（≥ 0.25）
+        assert!(extversion_at_least("0.27.0", 0, 25));
+        assert!(extversion_at_least("0.25.0", 0, 25), "边界含");
+        assert!(extversion_at_least("1.0.0", 0, 25), "major 优先");
+        assert!(extversion_at_least("0.27", 0, 25), "两段式");
+        assert!(!extversion_at_least("0.24.9", 0, 25));
+        assert!(!extversion_at_least("0.17.2", 0, 25), "旧 API 代际");
+        assert!(!extversion_at_least("garbage", 0, 25), "垃圾串 fail-closed");
+    }
+
+    /// **中文 OR 命中集合级断言**（spec §12.12-6，R-M16-3：跨后端只比
+    /// 命中 id 集合，不比 BM25 分数/顺序）：同数据同查询，pg_search 与
+    /// sqlite(tantivy) 的命中行一致（以 scope 为可比键——两库各自生成
+    /// ULID）。语料（**全部用两侧 jieba 均独立成词的锚点**——pdb.jieba
+    /// search_mode 保留复合词子词，复合词锚点（如「连接池」）会造成
+    /// pg 侧子词命中而 tantivy 侧不命中的召回差，语义差异如实留给
+    /// 报告记录）：A 只含「连接」、B 只含「耗尽」、C 双词并存（pending
+    /// 也可见）、D conflict 不可见、E 无重叠——OR 语义由 A/B 各命中一
+    /// 词佐证。
+    #[tokio::test]
+    async fn pgsearch_bm25_or_hit_set_matches_sqlite_tantivy() {
+        let corpus = [
+            ("team:eq-a", "服务连接失败的重试手册", MemoryStatus::Active),
+            (
+                "team:eq-b",
+                "线程池耗尽告警的处理手册",
+                MemoryStatus::Active,
+            ),
+            ("team:eq-c", "排查连接耗尽的运维手册", MemoryStatus::Pending),
+            ("team:eq-d", "数据库冲突条目不可见", MemoryStatus::Conflict),
+            ("team:eq-e", "前端样式主题配置指南", MemoryStatus::Active),
+        ];
+        // id → scope 可比键（两库各自生成 ULID，scope 是跨后端可比键）
+        let scope_keys = |hits: &[SearchHit],
+                          by_id: &std::collections::HashMap<String, String>|
+         -> Vec<String> {
+            let mut out: Vec<String> = hits
+                .iter()
+                .map(|h| by_id.get(&h.id).cloned().unwrap_or_default())
+                .collect();
+            out.sort();
+            out
+        };
+        // sqlite（tantivy）
+        let dir = tempfile::tempdir().unwrap();
+        let lt_sqlite = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        for (sc, body, st) in &corpus {
+            lt_sqlite
+                .add(m16m(body, MemoryType::Semantic, st.clone(), sc, None))
+                .await
+                .unwrap();
+        }
+        let sqlite_by_id: std::collections::HashMap<String, String> = lt_sqlite
+            .store
+            .list_memories(None, None, None, u32::MAX, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.id, m.scope))
+            .collect();
+        let sqlite_hits = lt_sqlite
+            .hybrid_search("连接 耗尽", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        // pg（pg_search）
+        if let Some((pgs, _g)) = pgsearch_only().await {
+            let dir2 = tempfile::tempdir().unwrap();
+            let lt_pg = Lingtai::open_with_backend(dir2.path(), Arc::new(pgs))
+                .await
+                .unwrap();
+            for (sc, body, st) in &corpus {
+                lt_pg
+                    .add(m16m(body, MemoryType::Semantic, st.clone(), sc, None))
+                    .await
+                    .unwrap();
+            }
+            let pg_by_id: std::collections::HashMap<String, String> = lt_pg
+                .store
+                .list_memories(None, None, None, u32::MAX, 0)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|m| (m.id, m.scope))
+                .collect();
+            let pg_hits = lt_pg
+                .hybrid_search("连接 耗尽", &MemFilter::default(), 10)
+                .await
+                .unwrap();
+            assert_eq!(
+                scope_keys(&sqlite_hits, &sqlite_by_id),
+                scope_keys(&pg_hits, &pg_by_id),
+                "同数据同查询：命中行集合跨后端等价（R-M16-3 集合级口径）"
+            );
+            // 双方都必须命中 a/b/c（OR 语义）且不含 d/e
+            let got = scope_keys(&pg_hits, &pg_by_id);
+            assert_eq!(
+                got,
+                vec![
+                    "team:eq-a".to_string(),
+                    "team:eq-b".into(),
+                    "team:eq-c".into()
+                ],
+                "OR 命中 = {{a,b,c}}（conflict 不可见、无重叠不命中）"
+            );
+        } else {
+            eprintln!(
+                "skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，\
+                 pg_search 跨后端命中集断言跳过（sqlite 侧断言如下仍跑）"
+            );
+            let got = scope_keys(&sqlite_hits, &sqlite_by_id);
+            assert_eq!(
+                got,
+                vec![
+                    "team:eq-a".to_string(),
+                    "team:eq-b".into(),
+                    "team:eq-c".into()
+                ],
+                "sqlite(tantivy) OR 命中 3 条（conflict 不可见、无重叠不命中）"
+            );
+        }
+    }
+
+    /// 过滤下推矩阵（trait 面直调 `bm25_search`）：status 归一（默认
+    /// active|pending / 显式单态 / conflict 空集 0 命中）、scope 精确与
+    /// 尾星前缀（substr 等值，非 LIKE）、type 等值、created_at 闭区间
+    /// 两端恰好命中、纯星 Invalid。
+    #[tokio::test]
+    async fn pgsearch_bm25_filter_pushdown_matrix() {
+        let Some((pgs, _g)) = pgsearch_only().await else {
+            eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，过滤下推矩阵跳过");
+            return;
+        };
+        // 插入序 = created_at 严格升序（行间 2ms，PG µs 精度确定性分隔）
+        let s1 = pgs
+            .add_memory(&m16m(
+                "过滤矩阵正文连接耗尽甲",
+                MemoryType::Semantic,
+                MemoryStatus::Active,
+                "team:eng",
+                None,
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let s2 = pgs
+            .add_memory(&m16m(
+                "过滤矩阵正文连接耗尽乙",
+                MemoryType::Semantic,
+                MemoryStatus::Pending,
+                "team:eng:be",
+                None,
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let s3 = pgs
+            .add_memory(&m16m(
+                "过滤矩阵正文连接耗尽丙",
+                MemoryType::Procedural,
+                MemoryStatus::Active,
+                "team:ops",
+                None,
+            ))
+            .await
+            .unwrap();
+        let s4 = pgs
+            .add_memory(&m16m(
+                "过滤矩阵正文连接耗尽丁",
+                MemoryType::Semantic,
+                MemoryStatus::Conflict,
+                "personal:hjx",
+                None,
+            ))
+            .await
+            .unwrap();
+        let _ = s4;
+        let tokens = vec!["连接".to_string(), "耗尽".to_string()];
+        async fn ids_of(pgs: &PgStore, tokens: &[String], f: &MemFilter) -> Vec<String> {
+            let mut ids: Vec<String> = pgs
+                .bm25_search(tokens, f, 20)
+                .await
+                .unwrap()
+                .expect("pg_search Some")
+                .into_iter()
+                .map(|h| h.id)
+                .collect();
+            ids.sort();
+            ids
+        }
+        let expect = |ms: &[&Memory]| -> Vec<String> {
+            let mut v: Vec<String> = ms.iter().map(|m| m.id.clone()).collect();
+            v.sort();
+            v
+        };
+
+        // 默认：active|pending 可见（s4 conflict 不可见）
+        assert_eq!(
+            ids_of(&pgs, &tokens, &MemFilter::default()).await,
+            expect(&[&s1, &s2, &s3]),
+            "默认过滤：conflict 不可见"
+        );
+        // status 显式
+        let f = MemFilter {
+            status: Some(MemoryStatus::Active),
+            ..MemFilter::default()
+        };
+        assert_eq!(
+            ids_of(&pgs, &tokens, &f).await,
+            expect(&[&s1, &s3]),
+            "status=Active"
+        );
+        let f = MemFilter {
+            status: Some(MemoryStatus::Pending),
+            ..MemFilter::default()
+        };
+        assert_eq!(
+            ids_of(&pgs, &tokens, &f).await,
+            expect(&[&s2]),
+            "status=Pending"
+        );
+        let f = MemFilter {
+            status: Some(MemoryStatus::Conflict),
+            ..MemFilter::default()
+        };
+        assert!(
+            ids_of(&pgs, &tokens, &f).await.is_empty(),
+            "conflict 空集 → 0 命中"
+        );
+        // scope 精确 / 前缀
+        let f = MemFilter {
+            scope: Some("team:eng".into()),
+            ..MemFilter::default()
+        };
+        assert_eq!(
+            ids_of(&pgs, &tokens, &f).await,
+            expect(&[&s1]),
+            "scope 精确等值"
+        );
+        let f = MemFilter {
+            scope: Some("team:eng*".into()),
+            ..MemFilter::default()
+        };
+        assert_eq!(
+            ids_of(&pgs, &tokens, &f).await,
+            expect(&[&s1, &s2]),
+            "scope 前缀命中子树"
+        );
+        // type
+        let f = MemFilter {
+            type_: Some(MemoryType::Procedural),
+            ..MemFilter::default()
+        };
+        assert_eq!(ids_of(&pgs, &tokens, &f).await, expect(&[&s3]), "type 等值");
+        // created_at 闭区间：两端恰好命中（since=s2 → {s2,s3}；until=s2 → {s1,s2}）
+        let r = crate::backend::TimeRange::parse_opt(Some(s2.created_at.as_str()), None)
+            .unwrap()
+            .unwrap();
+        let f = MemFilter {
+            time: Some(r),
+            ..MemFilter::default()
+        };
+        assert_eq!(
+            ids_of(&pgs, &tokens, &f).await,
+            expect(&[&s2, &s3]),
+            "since 闭下界恰好命中"
+        );
+        let r = crate::backend::TimeRange::parse_opt(None, Some(s2.created_at.as_str()))
+            .unwrap()
+            .unwrap();
+        let f = MemFilter {
+            time: Some(r),
+            ..MemFilter::default()
+        };
+        assert_eq!(
+            ids_of(&pgs, &tokens, &f).await,
+            expect(&[&s1, &s2]),
+            "until 闭上界恰好命中"
+        );
+        // 纯星 → Invalid（与 tantivy/knn 同 400 语义）
+        let f = MemFilter {
+            scope: Some("*".into()),
+            ..MemFilter::default()
+        };
+        let err = pgs.bm25_search(&tokens, &f, 10).await.unwrap_err();
+        assert!(
+            err.downcast_ref::<CoreError>().is_some(),
+            "纯星应 CoreError：{err:#}"
+        );
+    }
+
+    /// 空 token 数组 → `Some(vec![])`（0 命中短路，与 tantivy 空查询
+    /// 语义对齐）；有行有词时非空对照。
+    #[tokio::test]
+    async fn pgsearch_bm25_empty_tokens_short_circuit() {
+        let Some((pgs, _g)) = pgsearch_only().await else {
+            eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，空 token 短路跳过");
+            return;
+        };
+        pgs.add_memory(&m16m(
+            "空token短路正文锚点连接",
+            MemoryType::Semantic,
+            MemoryStatus::Active,
+            "team:eng",
+            None,
+        ))
+        .await
+        .unwrap();
+        let hits = pgs
+            .bm25_search(&[], &MemFilter::default(), 10)
+            .await
+            .unwrap()
+            .expect("pg_search Some");
+        assert!(hits.is_empty(), "空 token 数组 = 0 命中");
+        // 查询串分词为空（纯空白）同款短路经门面 tokenize_query 承担，
+        // 此处直锚 store 面：同词非空命中对照
+        let hits = pgs
+            .bm25_search(&["连接".to_string()], &MemFilter::default(), 10)
+            .await
+            .unwrap()
+            .expect("pg_search Some");
+        assert_eq!(hits.len(), 1, "非空 token 对照命中");
+    }
+
+    /// UPDATE（pending→active→conflict）与 DELETE 后即时可见（写路径
+    /// 零改动——pg_search 索引随语句即时维护，容器实证的测试锚定）。
+    #[tokio::test]
+    async fn pgsearch_bm25_update_delete_immediate_visibility() {
+        let Some((pgs, _g)) = pgsearch_only().await else {
+            eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，UPDATE/DELETE 可见性跳过");
+            return;
+        };
+        let m = pgs
+            .add_memory(&m16m(
+                "状态流转可见性正文锚点连接",
+                MemoryType::Semantic,
+                MemoryStatus::Pending,
+                "team:eng",
+                None,
+            ))
+            .await
+            .unwrap();
+        let tokens = vec!["连接".to_string()];
+        let hit_ids = || async {
+            pgs.bm25_search(&tokens, &MemFilter::default(), 10)
+                .await
+                .unwrap()
+                .expect("pg_search Some")
+                .into_iter()
+                .map(|h| h.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(hit_ids().await, vec![m.id.clone()], "pending 默认可见");
+
+        // pending → active：仍命中（UPDATE 后即时）
+        pgs.set_status(&m.id, MemoryStatus::Active, "human:hjx", "批准")
+            .await
+            .unwrap();
+        assert_eq!(hit_ids().await, vec![m.id.clone()], "active 后即时仍命中");
+
+        // active → conflict：即时不可见
+        pgs.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 矛盾")
+            .await
+            .unwrap();
+        assert!(hit_ids().await.is_empty(), "conflict 后即时不可见");
+
+        // 翻回 active：命中恢复
+        pgs.set_status(&m.id, MemoryStatus::Active, "human:hjx", "复核恢复")
+            .await
+            .unwrap();
+        assert_eq!(hit_ids().await, vec![m.id.clone()], "翻回 active 命中恢复");
+
+        // DELETE（物理删，经 SQL——DAO 无删除口；先清版本链快照避免 FK）
+        sqlx::query("DELETE FROM memory_versions WHERE memory_id = $1")
+            .bind(&m.id)
+            .execute(&pgs.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM memories WHERE id = $1")
+            .bind(&m.id)
+            .execute(&pgs.pool)
+            .await
+            .unwrap();
+        assert!(hit_ids().await.is_empty(), "DELETE 后即时消失");
+    }
+
+    /// Rust tiebreak 确定性（spec §12.12-4）：SQL 只排 score（TopK 下推），
+    /// 同分行库内序不定——`(score DESC, id ASC)` 由 Rust 侧稳定排序承担。
+    /// 三条完全同构正文（等长同词频 → BM25 精确同分）必须按 id 升序返回。
+    #[tokio::test]
+    async fn pgsearch_bm25_tiebreak_same_score_id_asc() {
+        let Some((pgs, _g)) = pgsearch_only().await else {
+            eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，tiebreak 确定性跳过");
+            return;
+        };
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            let m = pgs
+                .add_memory(&m16m(
+                    "同分判定正文完全一致锚点词组",
+                    MemoryType::Semantic,
+                    MemoryStatus::Active,
+                    &format!("team:tie{i}"),
+                    None,
+                ))
+                .await
+                .unwrap();
+            ids.push(m.id);
+        }
+        let mut sorted_ids = ids.clone();
+        sorted_ids.sort();
+        let hits = pgs
+            .bm25_search(
+                &["锚点".to_string(), "词组".to_string()],
+                &MemFilter::default(),
+                10,
+            )
+            .await
+            .unwrap()
+            .expect("pg_search Some");
+        assert_eq!(hits.len(), 3, "三条同构正文全命中");
+        // 同分锚定（等长同词频 → BM25 同分；f32 舍入容差）
+        for w in hits.windows(2) {
+            assert!(
+                (w[0].score - w[1].score).abs() < 1e-5,
+                "语料前提：同构正文应同分（{:?}）",
+                hits.iter().map(|h| h.score).collect::<Vec<_>>()
+            );
+        }
+        // tiebreak：同分 id 升序
+        assert_eq!(
+            hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+            sorted_ids,
+            "同分必须按 id 升序（Rust 侧确定性 tiebreak）"
+        );
+        // 顺序断言仅同后端内（R-M16-3）：同库重复查询序稳定
+        let again = pgs
+            .bm25_search(
+                &["锚点".to_string(), "词组".to_string()],
+                &MemFilter::default(),
+                10,
+            )
+            .await
+            .unwrap()
+            .expect("pg_search Some");
+        assert_eq!(
+            again.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+            hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+            "同后端重复查询序稳定"
+        );
+    }
+
+    /// title NULL 行：body 命中不受影响（`title ||| $1` 对 NULL 安全）；
+    /// 仅 title 含词的查询不误伤 NULL 行。
+    #[tokio::test]
+    async fn pgsearch_bm25_null_title_rows() {
+        let Some((pgs, _g)) = pgsearch_only().await else {
+            eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，NULL title 行为跳过");
+            return;
+        };
+        let null_title = pgs
+            .add_memory(&m16m(
+                "空标题正文包含连接锚点",
+                MemoryType::Semantic,
+                MemoryStatus::Active,
+                "team:eng",
+                None,
+            ))
+            .await
+            .unwrap();
+        let titled = pgs
+            .add_memory(&m16m(
+                "正文不含查询词的内容",
+                MemoryType::Semantic,
+                MemoryStatus::Active,
+                "team:eng",
+                // ASCII 锚点：两侧 jieba 均整词保留（中文复合词有子词召回差）
+                Some("uniquetitle"),
+            ))
+            .await
+            .unwrap();
+        // body 词：NULL title 行照常命中（OR 右支 body 命中即真）
+        let hits = pgs
+            .bm25_search(&["连接".to_string()], &MemFilter::default(), 10)
+            .await
+            .unwrap()
+            .expect("pg_search Some");
+        assert_eq!(
+            hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+            vec![null_title.id.clone()],
+            "NULL title 行经 body 命中"
+        );
+        // title 词：只命中 titled 行，NULL title 行不参与不报错
+        let hits = pgs
+            .bm25_search(&["uniquetitle".to_string()], &MemFilter::default(), 10)
+            .await
+            .unwrap()
+            .expect("pg_search Some");
+        assert_eq!(
+            hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+            vec![titled.id.clone()],
+            "title 词只命中有标题行"
+        );
+    }
+
+    /// connect 建索引 + 自愈（spec §12.12-5）：pg_search 模式 connect 后
+    /// `idx_memories_bm25` 在场且版本账记 9；DROP INDEX 后重连自愈重建。
+    /// 对照（15432，tantivy 逃生舱）：账照记 9 但不建索引、`bm25_native`
+    /// false（R-M16-1 条件分叉）。
+    #[tokio::test]
+    async fn pgsearch_index_created_and_self_heals() {
+        if let Ok(dsn) = std::env::var("LINGTAI_TEST_PGSEARCH_DSN") {
+            let _g = PGSEARCH_GUARD.lock().await;
+            let s = PgStore::connect(&dsn, 2, Bm25Backend::PgSearch)
+                .await
+                .unwrap();
+            s.truncate_for_test().await.unwrap();
+            async fn has_idx(pool: &PgPool) -> bool {
+                sqlx::query("SELECT 1 FROM pg_indexes WHERE indexname = 'idx_memories_bm25'")
+                    .fetch_optional(pool)
+                    .await
+                    .unwrap()
+                    .is_some()
+            }
+            assert!(
+                has_idx(&s.pool).await,
+                "pg_search 模式 connect 应建 idx_memories_bm25"
+            );
+            let v9: i64 = sqlx::query("SELECT COUNT(*) FROM schema_migrations WHERE version = 9")
+                .fetch_one(&s.pool)
+                .await
+                .unwrap()
+                .try_get(0)
+                .unwrap();
+            assert_eq!(v9, 1, "版本账记 9");
+
+            // DROP INDEX → 重连自愈重建（索引为 BM25 通道硬依赖）
+            sqlx::query("DROP INDEX idx_memories_bm25")
+                .execute(&s.pool)
+                .await
+                .unwrap();
+            drop(s);
+            let s2 = PgStore::connect(&dsn, 2, Bm25Backend::PgSearch)
+                .await
+                .unwrap();
+            assert!(
+                has_idx(&s2.pool).await,
+                "索引缺失时 connect 自愈重建（spec §12.12-5）"
+            );
+            // 自愈后检索通道可用（heal→search e2e）
+            let m = s2
+                .add_memory(&m16m(
+                    "自愈后检索正文连接锚点",
+                    MemoryType::Semantic,
+                    MemoryStatus::Active,
+                    "team:eng",
+                    None,
+                ))
+                .await
+                .unwrap();
+            let hits = s2
+                .bm25_search(&["连接".to_string()], &MemFilter::default(), 10)
+                .await
+                .unwrap()
+                .expect("pg_search Some");
+            assert_eq!(
+                hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+                vec![m.id.clone()],
+                "自愈索引上 BM25 命中"
+            );
+        }
+
+        // 对照：15432 tantivy 逃生舱——账记 9 但不建索引
+        if let Ok(dsn2) = std::env::var("LINGTAI_TEST_PG_DSN") {
+            let _g = PG_GUARD.lock().await;
+            let s = PgStore::connect(&dsn2, 2, Bm25Backend::Tantivy)
+                .await
+                .unwrap();
+            let has: bool = sqlx::query(
+                "SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE indexname = 'idx_memories_bm25')",
+            )
+            .fetch_one(&s.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+            assert!(!has, "tantivy 逃生舱不建 bm25 索引（不探测不建）");
+            let v9: i64 = sqlx::query("SELECT COUNT(*) FROM schema_migrations WHERE version = 9")
+                .fetch_one(&s.pool)
+                .await
+                .unwrap()
+                .try_get(0)
+                .unwrap();
+            assert_eq!(v9, 1, "tantivy 逃生舱照记 v9（R-M16-1 条件分叉）");
+        } else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，tantivy 逃生舱对照跳过");
+        }
+    }
+
+    /// 门面 e2e（修项 6 + 分路接线）：pg_search 模式 `open_with_backend`
+    /// 不建 tantivy 目录（in-RAM 占位、不写入——add 后 data_dir/index 不
+    /// 存在）；hybrid（纯 BM25 路，无 embedder）经引擎通道命中；facade
+    /// set_status 后即时不可见；同步 [`Lingtai::search`]（M1 契约，恒
+    /// tantivy）在 pg_search 形态返回空（契约面文档化锚定）。
+    #[tokio::test]
+    async fn pgsearch_facade_search_via_engine_tantivy_untouched() {
+        let Some((pgs, _g)) = pgsearch_only().await else {
+            eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，门面 e2e 跳过");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
+            .await
+            .unwrap();
+        assert!(
+            !dir.path().join("index").exists(),
+            "pg_search 模式不建 tantivy 索引目录（in-RAM 占位）"
+        );
+        let m = lt
+            .add(m16m(
+                "门面通道正文连接锚点",
+                MemoryType::Semantic,
+                MemoryStatus::Active,
+                "team:eng",
+                Some("门面通道标题"),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            !dir.path().join("index").exists(),
+            "add 后 tantivy 目录仍不存在（写入门控）"
+        );
+        // hybrid（无 embedder → 纯 BM25 路）经 pg_search 通道命中
+        let hits = lt
+            .hybrid_search("连接", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+            vec![m.id.clone()],
+            "hybrid 纯 BM25 路经 pg_search 命中"
+        );
+        assert!(!hits[0].snippet.is_empty(), "snippet 兜底非空（正文摘要）");
+        // facade set_status → 引擎通道即时不可见
+        lt.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 矛盾")
+            .await
+            .unwrap();
+        let hits = lt
+            .hybrid_search("连接", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert!(hits.is_empty(), "conflict 后 hybrid 即时不可见");
+        // M1 契约同步口恒 tantivy（pg_search 形态为空索引——返回空命中）
+        let sync = lt.search("连接", &MemFilter::default(), 10).unwrap();
+        assert!(
+            sync.is_empty(),
+            "同步 search（M1 契约）恒 tantivy：pg_search 形态空命中（文档化行为）"
+        );
     }
 }

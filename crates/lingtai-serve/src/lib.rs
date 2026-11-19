@@ -183,6 +183,12 @@ pub struct PostgresCfg {
     pub dsn: Option<String>,
     /// 连接池上限（可选，钳 ≥1）。
     pub max_pool: u32,
+    /// BM25 通道（M16，spec §12.12-5）：`"pg_search"`（缺省——BM25 内置
+    /// PG，connect 预建扩展 + v9 索引）| `"tantivy"`（逃生舱：无法安装
+    /// pg_search 的环境沿用本地 tantivy，行为 = M16 前现状，不探测扩展
+    /// 不建索引）。未知取值启动报错（serve/cli 两入口同源经
+    /// [`lingtai_core::pg::Bm25Backend::parse`] 收口，不静默回退）。
+    pub bm25_backend: String,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -274,6 +280,9 @@ impl Default for PostgresCfg {
         Self {
             dsn: None,
             max_pool: 8,
+            // M16（spec §12.12-5）：PG 形态缺省 pg_search（内置 BM25）；
+            // "tantivy" 为显式逃生舱。
+            bm25_backend: "pg_search".into(),
         }
     }
 }
@@ -579,7 +588,11 @@ pub async fn open_lingtai(cfg: &ServeConfig) -> anyhow::Result<(Arc<Lingtai>, St
                      （R-M3-1：明确报错退出，不回退 sqlite）"
                 )
             })?;
-            let store = PgStore::connect_with_pool(dsn, dims, pg.max_pool).await?;
+            // M16（spec §12.12-5）：bm25_backend 归一（未知取值启动报错，
+            // serve/cli 两入口同源经本工厂收口——cli 的 serve 子命令读同
+            // 形 TOML 后走 [`crate::run`] → 本函数）
+            let bm25 = lingtai_core::pg::Bm25Backend::parse(&pg.bm25_backend)?;
+            let store = PgStore::connect_with_pool(dsn, dims, pg.max_pool, bm25).await?;
             Lingtai::open_with_backend(&data_dir, Arc::new(store))
                 .await
                 .with_context(|| {
@@ -860,6 +873,57 @@ mod tests {
             Some("postgresql://u:p@h:5432/lingtai")
         );
         assert_eq!(cfg.storage.postgres.max_pool, 3);
+        // M16：bm25_backend 未给键取缺省 "pg_search"（PG 形态 BM25 内置）
+        assert_eq!(cfg.storage.postgres.bm25_backend, "pg_search");
+    }
+
+    /// M16（spec §12.12-5）：`[storage.postgres] bm25_backend`——缺省
+    /// `pg_search` / 显式 `tantivy`（逃生舱）/ 未知值启动报错（工厂面，
+    /// serve 与 cli serve 两入口同源经 [`open_lingtai`] 收口——不碰 PG
+    /// 即可断言：解析先于连接）。
+    #[test]
+    fn config_postgres_bm25_backend_values() {
+        // 缺省：pg_search
+        let cfg = parse_cfg(
+            "[storage]\nbackend = \"postgres\"\n\
+             [storage.postgres]\ndsn = \"postgresql://u:p@h:5432/lingtai\"\n",
+        );
+        assert_eq!(cfg.storage.postgres.bm25_backend, "pg_search");
+        // 显式逃生舱
+        let cfg = parse_cfg(
+            "[storage]\nbackend = \"postgres\"\n\
+             [storage.postgres]\ndsn = \"postgresql://u:p@h:5432/lingtai\"\n\
+             bm25_backend = \"tantivy\"\n",
+        );
+        assert_eq!(cfg.storage.postgres.bm25_backend, "tantivy");
+        // 归一面：Bm25Backend::parse（工厂消费的同一收口）
+        assert_eq!(
+            lingtai_core::pg::Bm25Backend::parse(&cfg.storage.postgres.bm25_backend).unwrap(),
+            lingtai_core::pg::Bm25Backend::Tantivy
+        );
+    }
+
+    /// 未知 bm25_backend → 工厂启动报错（不静默回退；dsn 给假值即可——
+    /// 解析先于连接，无网络触碰）。
+    #[tokio::test]
+    async fn factory_postgres_unknown_bm25_backend_errors_clearly() {
+        let mut cfg = ServeConfig::default();
+        cfg.storage.backend = "postgres".into();
+        cfg.storage.postgres.dsn = Some("postgresql://u:p@127.0.0.1:1/lingtai".into());
+        cfg.storage.postgres.bm25_backend = "lucene".into();
+        let err = match open_lingtai(&cfg).await {
+            Ok(_) => panic!("未知 bm25_backend 必须报错，不得回退缺省"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("bm25_backend") && msg.contains("lucene"),
+            "错误应指明键与原值：{msg}"
+        );
+        assert!(
+            msg.contains("pg_search") && msg.contains("tantivy"),
+            "错误应列出可选值：{msg}"
+        );
     }
 
     /// `[llm.embedding] dims`（R-M3-6）：可选，缺省 None（工厂取后端缺省）。
@@ -1210,7 +1274,10 @@ mod tests {
 
     /// PG 工厂集成（挂 LINGTAI_TEST_PG_DSN，未设 skip-warn）：自建独立临时库
     /// ——lingtai-core 的 PG 用例共享 lingtai_test 且以**进程内**锁串行，
-    /// 跨 crate 测试进程无法共享该锁，独立库杜绝互踩。
+    /// 跨 crate 测试进程无法共享该锁，独立库杜绝互踩。M16：该容器
+    ///（pgvector:pg16，无 pg_search）显式 `bm25_backend = "tantivy"`
+    /// 逃生舱（= M16 前现状；pg_search 主路径工厂由 pg.rs 的
+    /// pgsearch 容器用例承载）。
     #[tokio::test]
     async fn factory_pg_backend_integration_env_gated() {
         let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") else {
@@ -1236,6 +1303,9 @@ mod tests {
         cfg.storage.backend = "postgres".into();
         cfg.storage.postgres.dsn = Some(isolated);
         cfg.storage.postgres.max_pool = 2;
+        // M16：15432 容器无 pg_search——显式 tantivy 逃生舱（R-M16-1 前
+        // 现状；缺省 pg_search 会在该容器上启动报错）
+        cfg.storage.postgres.bm25_backend = "tantivy".into();
         cfg.llm.embedding = Some(EmbedCfg {
             base_url: "http://127.0.0.1:9/v1".into(),
             model: "test-embed".into(),

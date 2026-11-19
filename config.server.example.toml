@@ -4,7 +4,12 @@
 # 部署前提一（R-M3-3）：PG 服务端已装 pgvector 扩展，连接角色有权
 #   CREATE EXTENSION 或由 DBA 预建（`CREATE EXTENSION vector;`）——缺失时
 #   serve 启动即明确报错，不降级。
-# 部署前提二（快照）：部署机 PATH 有 pg_dump（Debian/Ubuntu：
+# 部署前提二（M16，缺省 bm25_backend="pg_search"）：PG 服务端已装
+#   pg_search（ParadeDB，≥ 0.25）且 shared_preload_libraries = 'pg_search'；
+#   官方 paradedb/paradedb 镜像自带。缺失时启动明确报错（附三形态部署
+#   指引），或显式设 bm25_backend = "tantivy" 逃生舱（沿用本地 tantivy，
+#   行为 = M16 前现状，不探测扩展不建索引）。
+# 部署前提三（快照）：部署机 PATH 有 pg_dump（Debian/Ubuntu：
 #   apt install postgresql-client；macOS：brew install libpq 并把
 #   /opt/homebrew/opt/libpq/bin 加入 PATH，或设 PG_DUMP_BIN 指路）。缺失时
 #   serve 启动 warn"快照不可用"、备份循环逐轮跳过——检索/读写不受影响。
@@ -16,11 +21,16 @@ bind = "0.0.0.0:8420"
 
 [storage]
 backend = "postgres"
-data_dir = "./data"        # 库在 PG；data_dir 仍承载 tantivy 索引缓存与快照目录
+data_dir = "./data"        # 库在 PG；pg_search 模式下 data_dir 只承载快照目录
+                           # （BM25/向量全在库内；tantivy 逃生舱时仍承载索引缓存）
 
 [storage.postgres]
 dsn = "postgresql://lingtai:CHANGE_ME@db.example.internal:5432/lingtai"
 max_pool = 8               # 可选：连接池上限（缺省 8）
+bm25_backend = "pg_search" # 可选（M16）：BM25 通道——"pg_search"（缺省，BM25
+                           # 内置 PG，connect 预建扩展 + bm25 索引）|
+                           # "tantivy"（逃生舱：无法安装 pg_search 的环境沿用
+                           # 本地 tantivy）；未知值启动报错
 
 [backup]
 strategy = "snapshot"      # PG 侧快照 = pg_dump -Fc 产物（backups/lingtai-*.dump）

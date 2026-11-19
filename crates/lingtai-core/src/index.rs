@@ -4,7 +4,7 @@
 //! 记忆的持久化由 store 负责，门面组合见后续 task。
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow};
 use jieba_rs::Jieba;
@@ -24,9 +24,12 @@ const WRITER_HEAP_BYTES: usize = 64 * 1024 * 1024;
 
 // ---- jieba 分词接入 tantivy ----
 
+/// jieba 实例的共享形态：`JiebaTokenizer`（索引侧分词）与
+/// [`Indexer::tokenize_query`]（M16 查询预分词）持同一 Arc——同一实例
+/// 同一函数体逻辑，两侧分词一致性由同源同版本分词器保证（spec §12.12-4）。
 #[derive(Default, Clone)]
 pub struct JiebaTokenizer {
-    jieba: Jieba,
+    jieba: Arc<Jieba>,
 }
 
 impl Tokenizer for JiebaTokenizer {
@@ -160,6 +163,9 @@ pub struct Indexer {
     index: Index,
     /// `IndexWriter::commit` 需要 `&mut self`，而对外接口为 `&self`，故用 Mutex 包裹。
     writer: Mutex<IndexWriter<TantivyDocument>>,
+    /// 查询预分词用 jieba 实例（M16：与索引侧 tokenizer 共享同一 Arc——
+    /// [`Indexer::tokenize_query`] 与 `JiebaTokenStream` 同源同版本分词器）。
+    jieba: Arc<Jieba>,
     id_field: Field,
     type_field: Field,
     scope_field: Field,
@@ -207,9 +213,9 @@ impl Indexer {
     /// 以既有 tantivy Index 构建 Indexer：注册 jieba 分词、打开 writer。
     /// 字段句柄以该索引自带 schema 为准解析（打开旧目录时即磁盘上的 schema）。
     fn from_index(index: Index) -> Result<Indexer> {
-        index
-            .tokenizers()
-            .register("jieba", JiebaTokenizer::default());
+        let tokenizer = JiebaTokenizer::default();
+        let jieba = Arc::clone(&tokenizer.jieba);
+        index.tokenizers().register("jieba", tokenizer);
         let opened = index.schema();
         let writer = index.writer(WRITER_HEAP_BYTES)?;
         Ok(Indexer {
@@ -221,6 +227,7 @@ impl Indexer {
             body_field: opened.get_field("body")?,
             index,
             writer: Mutex::new(writer),
+            jieba,
         })
     }
 
@@ -339,6 +346,24 @@ impl Indexer {
             Term::from_field_text(field, value),
             IndexRecordOption::Basic,
         )
+    }
+
+    /// 查询预分词 helper（M16，spec §12.12-4，暴露给门面的
+    /// [`crate::Lingtai`] 消费）：`jieba.cut(text, true)` + 空白 token
+    /// 过滤——与索引侧 `JiebaTokenStream` 同一实例（共享 Arc）同一函数
+    /// 体逻辑。pg_search 通道的 `|||` 查询数组由此构造：与 tantivy 通道
+    /// 同源同版本分词器，且预分词数组形式天然规避 pg_search jieba 把
+    /// 空格本身作为 token 的污染陷阱（查询串直传 `|||` 会使含空格 body
+    /// 全命中）。空串/纯空白 → 空 token 数组（调用方短路为 0 命中——
+    /// 与 tantivy 空查询语义对齐）。
+    pub fn tokenize_query(&self, q: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for seg in self.jieba.cut(q, true) {
+            if !seg.trim().is_empty() {
+                out.push(seg.to_string());
+            }
+        }
+        out
     }
 
     fn doc_for(&self, m: &Memory) -> TantivyDocument {
@@ -664,5 +689,49 @@ mod tests {
         let hits = ix.search("bun", &MemFilter::default(), 10).unwrap();
         assert_eq!(hits.len(), 1, "新文档恰好一条（不得重复）");
         assert_eq!(hits[0].id, "01");
+    }
+
+    // ---- M16（spec §12.12-4）：查询预分词（pg_search 通道的 token 数组源） ----
+
+    /// 与索引侧 `JiebaTokenStream` 同一函数体逻辑（共享 jieba 实例）：
+    /// 空白/纯空白 token 剔除、中英混合切分、空串/纯空白 → 空 token 数组
+    ///（调用方 0 命中短路的语义源）；结果不含任何纯空白项。
+    #[test]
+    fn tokenize_query_matches_index_stream_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let ix = Indexer::create(dir.path()).unwrap();
+        // 与 token_stream（索引侧分词）逐 token 一致（同一逻辑的两侧）
+        for q in [
+            "连接 经常 耗尽",
+            "pnpm 依赖",
+            "统一使用 pnpm 安装依赖",
+            "南京市长江大桥",
+            "mixed 中英 English 混排",
+            ",.。!？  ",
+        ] {
+            let mut stream = JiebaTokenizer::default().token_stream(q);
+            let mut indexed: Vec<String> = Vec::new();
+            while stream.advance() {
+                indexed.push(stream.token().text.to_string());
+            }
+            assert_eq!(
+                ix.tokenize_query(q),
+                indexed,
+                "tokenize_query 与索引侧分词须逐 token 一致：{q:?}"
+            );
+        }
+        // 空白 token 剔除：词间空格不产生 token（pg_search 空格污染陷阱的规避源）
+        let tokens = ix.tokenize_query("pnpm 依赖");
+        assert_eq!(tokens, vec!["pnpm".to_string(), "依赖".to_string()]);
+        assert!(
+            !tokens.iter().any(|t| t.trim().is_empty()),
+            "不得输出空白 token"
+        );
+        // 空串/纯空白/纯标点切空 → 空 token 数组（0 命中短路的语义源）
+        for q in ["", "   ", "\t\n"] {
+            assert!(ix.tokenize_query(q).is_empty(), "{q:?} 应切空");
+        }
+        // 切非空（纯标点经 HMM 可能保留标点 token，但空白串恒空——只锚定后者）
+        assert!(!ix.tokenize_query("记忆").is_empty());
     }
 }

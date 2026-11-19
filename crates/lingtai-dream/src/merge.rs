@@ -399,8 +399,13 @@ async fn neighbor_pairs(lt: &Lingtai, window: &[Memory]) -> anyhow::Result<Vec<(
                     .map(|(id, _)| id)
                     .collect()
             } else {
-                // BM25 退化：检索量取组大小（先过滤回组内再截前 K）
-                match lt.search(&search_text(m), &mem_filter, members.len()) {
+                // BM25 退化：检索量取组大小（先过滤回组内再截前 K）。
+                // M16：走 async 通道形态（pg_search 形态下同步 M1 契约口为
+                // 空 tantivy；sqlite/逃生舱下与同步口逐字节一致）
+                match lt
+                    .bm25_search(&search_text(m), &mem_filter, members.len())
+                    .await
+                {
                     Ok(hits) => hits
                         .into_iter()
                         .filter(|h| h.id != m.id && by_id.contains_key(h.id.as_str()))

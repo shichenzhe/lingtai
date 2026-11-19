@@ -2142,6 +2142,13 @@ impl StoreBackend for SqliteStore {
     fn backend_name(&self) -> &'static str {
         "sqlite"
     }
+
+    /// sqlite 形态 BM25 恒本地 tantivy（M16，spec §12.12-2：SQLite 形态
+    /// 零变化）；[`StoreBackend::bm25_search`] 用 trait 默认 `Ok(None)`
+    ///（门面回落 [`crate::index::Indexer`]，行为逐字节现状）。
+    fn bm25_native(&self) -> bool {
+        false
+    }
 }
 
 /// 事务内读取指定记忆行；不存在返回 None。
