@@ -441,7 +441,7 @@ impl ReplaceKind {
 
 /// [`StoreBackend::upsert_transcript_tristate`] 的返回（M14，
 /// spec §12.10-1）：新落库记录（与 [`StoreBackend::upsert_transcript`]
-/// 同语义产物）+ 被替换旧记录与三态判定——同 (machine, session_id)
+/// 同语义产物）+ 被替换旧记录与三态判定——同 (owner, machine, session_id)
 /// 无旧行（首次上传）时 `replaced = None`。捕获路径持 `Rewrite` 判定
 /// 调 [`crate::Lingtai::invalidate_transcript_memories`] 执行软失效联动。
 #[derive(Debug, Clone, PartialEq)]
@@ -557,8 +557,10 @@ pub trait StoreBackend: Send + Sync {
         actor: &str,
     ) -> anyhow::Result<Memory>;
 
-    /// 按 `(machine, session_id)` 先删后插（同一事务）：同会话多次上传全量
-    /// 只留最新一行，且每次生成新 ULID。
+    /// 按 `(owner, machine, session_id)` 先删后插（同一事务，M18 起 upsert
+    /// 键含 owner——owner 随 [`NewTranscript`] 携带，未鉴权 / 单 token 部署
+    /// 恒 `"default"`，既有 (machine, session_id) 语义零漂移）：同 owner 同
+    /// 会话多次上传全量只留最新一行，且每次生成新 ULID。
     async fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord>;
 
     /// （M14，spec §12.10-1）三态形态的 [`Self::upsert_transcript`]：写路径
@@ -575,20 +577,24 @@ pub trait StoreBackend: Send + Sync {
     /// 按 id 读取转录记录。
     async fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>>;
 
-    /// （M14，R-M14-7）按 `(machine, session_id)` 取该会话**最新**行——
-    /// 唯一索引保证至多一行（重捕获 = DELETE+INSERT 整体替换，存活行即
-    /// 最新）；查无会话 → `None`。纠错级哈希门控对照的 DAO 底座：audit
-    /// 抽中新格式 `lt:t:<machine>:<session_id>:<hash16>` 指针的记忆时取
-    /// 此行，**行内容的哈希 == hash16 才对照**（原文逐字节在场）——不等
-    /// （Growth/Rewrite 后）由调用方优雅跳过，不产生伪矛盾。
+    /// （M14，R-M14-7；M18 起 owner 范围）按 `(owner, machine, session_id)`
+    /// 取该 owner 会话**最新**行——owner 范围唯一索引保证至多一行（重捕获
+    /// = DELETE+INSERT 整体替换，存活行即最新）；查无会话 → `None`。
+    /// 纠错级哈希门控对照的 DAO 底座：audit 抽中新格式
+    /// `lt:t:<machine>:<session_id>:<hash16>` 指针的记忆时取此行，**行内容
+    /// 的哈希 == hash16 才对照**（原文逐字节在场）——不等（Growth/Rewrite
+    /// 后）由调用方优雅跳过，不产生伪矛盾。
     async fn latest_transcript_for(
         &self,
+        owner: &str,
         machine: &str,
         session_id: &str,
     ) -> anyhow::Result<Option<TranscriptRecord>>;
 
     /// 水位之后未处理的转录，按 id（ULID 字典序 = 时间序）升序、至多
-    /// `limit` 条；`after_id` 为 None 时从头扫。
+    /// `limit` 条；`after_id` 为 None 时从头扫。**M18（R-M18-3）：全局
+    /// 扫描跨 owner**——owner 过滤在 dream 侧（encode 逐 owner 处理），
+    /// 本口签名不动（避免 backend 面膨胀）。
     async fn unprocessed_transcripts(
         &self,
         after_id: Option<&str>,

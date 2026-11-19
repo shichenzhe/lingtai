@@ -12,7 +12,9 @@
 //! 为 PG 保留字故列名带引号；v7 gen_cache 生成物缓存表——L0 会话摘要的
 //! 指纹缓存，列全 TEXT 与 SQLite 同形）；v9（M16，PG 专属）pg_search
 //! BM25 索引——**仅 pg_search 模式执行 DDL**（tantivy 逃生舱跳过 DDL
-//! 但照记版本，R-M16-1；SQLite user_version 不动——SQLite 形态零变化）。
+//! 但照记版本，R-M16-1；SQLite user_version 不动——SQLite 形态零变化）；
+//! v10（M18，spec §12.14）transcripts owner 列 + 唯一索引换代
+//! `(owner, machine, session_id)`——与 SQLite 同号对齐。
 //!
 //! 时间映射：PG timestamptz ↔ [`Memory`] 的 RFC3339 字符串（读出统一
 //! 格式化为固定 9 位纳秒形式，与 SQLite 同形，字典序 = 时间序）。
@@ -45,11 +47,11 @@ use crate::model::{
 };
 use crate::sqlite::{SnapshotRow, illegal_archived_msg, memory_snapshot_json, new_ulid};
 
-/// 当前 schema 版本（`schema_migrations` 最大已应用版本）。SQLite 保持 8；
-/// v9 为 M16 的 PG 专属 pg_search 索引——**仅 pg_search 模式执行 DDL**，
-/// SQLite user_version 不动（SQLite 形态零变化）。两侧版本号自此允许
-/// 分叉（约束：PG ≥ SQLite）。
-pub const SCHEMA_VERSION: i64 = 9;
+/// 当前 schema 版本（`schema_migrations` 最大已应用版本）。v9 为 M16 的
+/// PG 专属 pg_search 索引（SQLite user_version 不经过 9）；v10（M18，
+/// spec §12.14）transcripts owner 列——与 SQLite 同号，两后端自此重新
+/// 对齐（此前约束 PG ≥ SQLite 仍成立）。
+pub const SCHEMA_VERSION: i64 = 10;
 
 /// PG 形态 BM25 通道选择（M16，spec §12.12-5）：`[storage.postgres]
 /// bm25_backend` 配置键的归一形态。
@@ -229,9 +231,26 @@ fn migrate_v9_sqls(bm25: Bm25Backend) -> Vec<String> {
     }
 }
 
+/// v10（M18，spec §12.14，与 SQLite `migrate_v10` 语义等价）：transcripts
+/// 加 `owner TEXT NOT NULL DEFAULT 'default'`——PG 11+ 的 ADD COLUMN 带
+/// DEFAULT 即元数据级回填存量行（裁定：单语句，无需 UPDATE）；**唯一索引
+/// 换代**：v2 的 `idx_transcripts_machine_session (machine, session_id)`
+/// 换为 `(owner, machine, session_id)`（owner 键扩展的库级不变量；owner
+/// 全 `'default'` 时与 v2 语义逐字节等价 = 零漂移）+ `(owner, at DESC)`
+/// 查询索引（与 SQLite 同名同列）。除 ALTER（版本账守卫）外均幂等。
+const MIGRATE_V10: &[&str] = &[
+    "ALTER TABLE transcripts ADD COLUMN owner TEXT NOT NULL DEFAULT 'default'",
+    "DROP INDEX IF EXISTS idx_transcripts_machine_session",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_transcripts_owner_machine_session
+      ON transcripts(owner, machine, session_id)",
+    "CREATE INDEX IF NOT EXISTS idx_transcripts_owner_at
+      ON transcripts(owner, at DESC)",
+];
+
 /// 迁移步列表：`(版本, 语句集)`，按序逐版套用；每版一个事务
 /// （DDL + INSERT INTO schema_migrations 同事务，中途崩溃可安全重跑）。
-/// v9 语句集随 BM25 模式分叉（tantivy 逃生舱空集但仍记账，R-M16-1）。
+/// v9 语句集随 BM25 模式分叉（tantivy 逃生舱空集但仍记账，R-M16-1）；
+/// v10（M18）transcripts owner——与 SQLite 同号。
 fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
     let collect = |stmts: &[&str]| stmts.iter().map(|s| (*s).to_string()).collect();
     vec![
@@ -244,6 +263,7 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
         (7, vec![MIGRATE_V7.to_string()]),
         (8, vec![MIGRATE_V8.to_string()]),
         (9, migrate_v9_sqls(bm25)),
+        (10, collect(MIGRATE_V10)),
     ]
 }
 
@@ -605,6 +625,37 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
                 .context("self-heal recreate users")?;
         }
     }
+    // M18：transcripts.owner 自愈（M10-TA4 教义）：`schema_migrations` 已记
+    // v10 但 owner 列缺失（DROP COLUMN 后重启——owner 侧索引被连带删）→
+    // info 日志 + 重放 v10 语句（列缺失为前置守卫，ALTER 不会再撞列；
+    // 存量行由 ADD COLUMN DEFAULT 回填 'default'，索引 IF NOT EXISTS 幂等）。
+    // 列探测走 `'transcripts'::regclass`（search_path 解析，与上方
+    // to_regclass 邻款同口径——不写死 schema 名）。
+    if current >= 10 {
+        let present: Option<String> = sqlx::query(
+            "SELECT attname FROM pg_attribute \
+             WHERE attrelid = 'transcripts'::regclass AND attname = 'owner' \
+               AND attnum > 0 AND NOT attisdropped",
+        )
+        .fetch_optional(pool)
+        .await
+        .context("check transcripts.owner presence")?
+        .map(|r| r.try_get::<String, _>(0))
+        .transpose()
+        .context("check transcripts.owner presence")?;
+        if present.is_none() {
+            tracing::info!(
+                "transcripts.owner 列缺失（schema_migrations 已记 v10）：\
+                 自愈重放 v10 补列与 owner 侧索引（M18）"
+            );
+            for stmt in MIGRATE_V10 {
+                sqlx::query(stmt)
+                    .execute(pool)
+                    .await
+                    .context("self-heal recreate transcripts.owner")?;
+            }
+        }
+    }
     // M16（spec §12.12-5）自愈教义扩展：pg_search 模式 connect 时校验
     // `idx_memories_bm25` 存在（pg_indexes），缺失即 `CREATE INDEX IF NOT
     // EXISTS` 重建——索引为 BM25 通道硬依赖（缺失会使 bm25_search 全部
@@ -949,16 +1000,18 @@ impl StoreBackend for PgStore {
         Ok(updated)
     }
 
-    /// 按 `(machine, session_id)` 先删后插（同一事务）：同会话只留最新一行，
-    /// 每次生成新 ULID。M14（spec §12.10-1）起为
-    /// [`Self::upsert_transcript_tristate`] 弃置 `replaced` 的薄壳。
+    /// 按 `(owner, machine, session_id)` 先删后插（同一事务，M18 起 upsert
+    /// 键含 owner——owner 随 [`NewTranscript`] 携带，未鉴权 / 单 token 部署
+    /// 恒 `"default"`）：同 owner 同会话只留最新一行，每次生成新 ULID。
+    /// M14（spec §12.10-1）起为 [`Self::upsert_transcript_tristate`]
+    /// 弃置 `replaced` 的薄壳。
     async fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
         Ok(self.upsert_transcript_tristate(t).await?.record)
     }
 
     /// （M14，spec §12.10-1）三态形态的 upsert：同事务内先取同
-    /// (machine, session_id) 旧行，再照旧 DELETE+INSERT，返回旧记录与
-    /// [`ReplaceKind::classify`] 纯字节判定（无旧行 → `replaced = None`）。
+    /// (owner, machine, session_id) 旧行，再照旧 DELETE+INSERT，返回旧记录
+    /// 与 [`ReplaceKind::classify`] 纯字节判定（无旧行 → `replaced = None`）。
     /// 写路径与既有 [`Self::upsert_transcript`] 逐字一致。
     async fn upsert_transcript_tristate(
         &self,
@@ -970,9 +1023,11 @@ impl StoreBackend for PgStore {
             .await
             .context("begin tx for upsert_transcript_tristate")?;
         let old = sqlx::query(
-            "SELECT id, machine, project, session_id, agent, content, at
-             FROM transcripts WHERE machine = $1 AND session_id = $2",
+            "SELECT id, machine, project, session_id, agent, content, at, owner
+             FROM transcripts
+             WHERE owner = $1 AND machine = $2 AND session_id = $3",
         )
+        .bind(&t.owner)
         .bind(&t.machine)
         .bind(&t.session_id)
         .fetch_optional(&mut *tx)
@@ -980,16 +1035,20 @@ impl StoreBackend for PgStore {
         .context("fetch replaced transcript")?
         .map(|r| row_to_transcript(&r))
         .transpose()?;
-        sqlx::query("DELETE FROM transcripts WHERE machine = $1 AND session_id = $2")
-            .bind(&t.machine)
-            .bind(&t.session_id)
-            .execute(&mut *tx)
-            .await
-            .context("dedup transcripts by session")?;
+        sqlx::query(
+            "DELETE FROM transcripts
+             WHERE owner = $1 AND machine = $2 AND session_id = $3",
+        )
+        .bind(&t.owner)
+        .bind(&t.machine)
+        .bind(&t.session_id)
+        .execute(&mut *tx)
+        .await
+        .context("dedup transcripts by session")?;
         let row = sqlx::query(
-            "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
-             RETURNING id, machine, project, session_id, agent, content, at",
+            "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at, owner)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             RETURNING id, machine, project, session_id, agent, content, at, owner",
         )
         .bind(new_ulid())
         .bind(&t.machine)
@@ -998,6 +1057,7 @@ impl StoreBackend for PgStore {
         .bind(&t.agent)
         .bind(&t.content)
         .bind(Utc::now())
+        .bind(&t.owner)
         .fetch_one(&mut *tx)
         .await
         .context("insert transcript")?;
@@ -1016,7 +1076,7 @@ impl StoreBackend for PgStore {
     /// 按 id 读取转录记录。
     async fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>> {
         let row = sqlx::query(
-            "SELECT id, machine, project, session_id, agent, content, at
+            "SELECT id, machine, project, session_id, agent, content, at, owner
              FROM transcripts WHERE id = $1",
         )
         .bind(id)
@@ -1026,17 +1086,21 @@ impl StoreBackend for PgStore {
         row.map(|r| row_to_transcript(&r)).transpose()
     }
 
-    /// （M14，R-M14-7）按 `(machine, session_id)` 取会话最新行（唯一索引
-    /// 保证至多一行；见 trait 方法文档）。
+    /// （M14，R-M14-7；M18 起 owner 范围）按 `(owner, machine, session_id)`
+    /// 取该 owner 会话最新行（owner 范围唯一索引保证至多一行；见 trait
+    /// 方法文档）。
     async fn latest_transcript_for(
         &self,
+        owner: &str,
         machine: &str,
         session_id: &str,
     ) -> anyhow::Result<Option<TranscriptRecord>> {
         let row = sqlx::query(
-            "SELECT id, machine, project, session_id, agent, content, at
-             FROM transcripts WHERE machine = $1 AND session_id = $2",
+            "SELECT id, machine, project, session_id, agent, content, at, owner
+             FROM transcripts
+             WHERE owner = $1 AND machine = $2 AND session_id = $3",
         )
+        .bind(owner)
         .bind(machine)
         .bind(session_id)
         .fetch_optional(&self.pool)
@@ -1046,13 +1110,14 @@ impl StoreBackend for PgStore {
     }
 
     /// 水位之后未处理的转录，按 id 升序、至多 `limit` 条。
+    /// **M18（R-M18-3）：全局扫描跨 owner**——owner 过滤在 dream 侧。
     async fn unprocessed_transcripts(
         &self,
         after_id: Option<&str>,
         limit: u32,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let rows = sqlx::query(
-            "SELECT id, machine, project, session_id, agent, content, at
+            "SELECT id, machine, project, session_id, agent, content, at, owner
              FROM transcripts
              WHERE ($1::text IS NULL OR id > $1::text)
              ORDER BY id ASC LIMIT $2",
@@ -1178,19 +1243,20 @@ impl StoreBackend for PgStore {
 
     // ---- M13-TB：L0 输入窗口 + gen_cache DAO（v7 表；与 SQLite 等价） ----
 
-    /// L0 会话摘要输入窗口：`DISTINCT ON (machine, session_id)` 组内取
-    /// `at`（同分 id）最大行，外层 `at DESC, id DESC` 定序取前 `limit` 条
-    /// ——与 SQLite 的 GROUP BY + MAX 裸列实现同一语义。
+    /// L0 会话摘要输入窗口：`DISTINCT ON (owner, machine, session_id)` 组内
+    /// 取 `at`（同分 id）最大行，外层 `at DESC, id DESC` 定序取前 `limit` 条
+    /// ——与 SQLite 的 GROUP BY + MAX 裸列实现同一语义（M18 起窗口含 owner
+    /// 维度，Task 4 收口为请求者本人窗口）。
     async fn recent_session_transcripts(
         &self,
         limit: u32,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let rows = sqlx::query(
-            "SELECT id, machine, project, session_id, agent, content, at FROM (
-               SELECT DISTINCT ON (machine, session_id)
-                 id, machine, project, session_id, agent, content, at
+            "SELECT id, machine, project, session_id, agent, content, at, owner FROM (
+               SELECT DISTINCT ON (owner, machine, session_id)
+                 id, machine, project, session_id, agent, content, at, owner
                FROM transcripts
-               ORDER BY machine, session_id, at DESC, id DESC
+               ORDER BY owner, machine, session_id, at DESC, id DESC
              ) recent
              ORDER BY at DESC, id DESC LIMIT $1",
         )
@@ -2150,7 +2216,8 @@ fn row_to_memory(r: &sqlx::postgres::PgRow) -> anyhow::Result<Memory> {
     })
 }
 
-/// 行 → TranscriptRecord。
+/// 行 → TranscriptRecord（owner 列 M18 v10 起所有 transcripts SELECT
+/// 统一附带）。
 fn row_to_transcript(r: &sqlx::postgres::PgRow) -> anyhow::Result<TranscriptRecord> {
     Ok(TranscriptRecord {
         id: r.try_get("id").context("decode transcripts.id")?,
@@ -2158,6 +2225,7 @@ fn row_to_transcript(r: &sqlx::postgres::PgRow) -> anyhow::Result<TranscriptReco
             &r.try_get::<DateTime<Utc>, _>("at")
                 .context("decode transcripts.at")?,
         ),
+        owner: r.try_get("owner").context("decode transcripts.owner")?,
         machine: r.try_get("machine").context("decode transcripts.machine")?,
         project: r.try_get("project").context("decode transcripts.project")?,
         session_id: r
@@ -2418,11 +2486,20 @@ mod dual_tests {
 
     fn nt(session_id: &str, content: &str) -> NewTranscript {
         NewTranscript {
+            owner: "default".into(),
             machine: "mac1".into(),
             project: "p".into(),
             session_id: session_id.into(),
             agent: "claude-code".into(),
             content: content.into(),
+        }
+    }
+
+    /// M18 Task 1：显式 owner 的转录夹具（nt 的 owner 参数化形态）。
+    fn nt_owner(owner: &str, session_id: &str, content: &str) -> NewTranscript {
+        NewTranscript {
+            owner: owner.into(),
+            ..nt(session_id, content)
         }
     }
 
@@ -2642,15 +2719,15 @@ mod dual_tests {
 
     // ---- M14（spec §12.10-2）：memories_by_source_prefix 双后端等价 ----
 
-    /// （M14，R-M14-7）按 (machine, session_id) 取会话最新行——两后端等价
-    /// （audit 哈希门控对照的 DAO 底座：重捕获替换后返回的就是最新行，
-    /// 查无会话 → None）。
+    /// （M14，R-M14-7；M18 前 owner 恒 default）按 (owner, machine,
+    /// session_id) 取会话最新行——两后端等价（audit 哈希门控对照的 DAO
+    /// 底座：重捕获替换后返回的就是最新行，查无会话 → None）。
     #[tokio::test]
     async fn latest_transcript_for_equivalent_across_backends() {
         let h = harness().await;
         for (name, b) in &h.cases {
             assert!(
-                b.latest_transcript_for("mac1", "s-lt")
+                b.latest_transcript_for("default", "mac1", "s-lt")
                     .await
                     .unwrap()
                     .is_none(),
@@ -2661,7 +2738,7 @@ mod dual_tests {
                 .await
                 .unwrap();
             let got = b
-                .latest_transcript_for("mac1", "s-lt")
+                .latest_transcript_for("default", "mac1", "s-lt")
                 .await
                 .unwrap()
                 .unwrap();
@@ -2675,7 +2752,7 @@ mod dual_tests {
                 .await
                 .unwrap();
             let got = b
-                .latest_transcript_for("mac1", "s-lt")
+                .latest_transcript_for("default", "mac1", "s-lt")
                 .await
                 .unwrap()
                 .unwrap();
@@ -2686,7 +2763,7 @@ mod dual_tests {
             };
             b.upsert_transcript(&other_machine).await.unwrap();
             assert_eq!(
-                b.latest_transcript_for("mac1", "s-lt")
+                b.latest_transcript_for("default", "mac1", "s-lt")
                     .await
                     .unwrap()
                     .unwrap()
@@ -2695,13 +2772,100 @@ mod dual_tests {
                 "[{name}] 同 session 不同 machine 互不干扰"
             );
             assert_eq!(
-                b.latest_transcript_for("mac2", "s-lt")
+                b.latest_transcript_for("default", "mac2", "s-lt")
                     .await
                     .unwrap()
                     .unwrap()
                     .content,
                 "另一机器",
                 "[{name}]"
+            );
+        }
+    }
+
+    // ---- M18 Task 1：owner 列（迁移 v10）+ owner 范围 upsert/latest 双后端等价 ----
+
+    /// upsert 键含 owner：同 (machine, session_id) 不同 owner 两行共存；
+    /// 同 owner 重传 → 单行新 ULID（只替换本人行，他人行不动）。
+    #[tokio::test]
+    async fn transcript_upsert_key_includes_owner() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let a1 = b
+                .upsert_transcript(&nt_owner("alice", "s-own", "alice 全量"))
+                .await
+                .unwrap();
+            let b1 = b
+                .upsert_transcript(&nt_owner("bob", "s-own", "bob 全量"))
+                .await
+                .unwrap();
+            let count = b
+                .unprocessed_transcripts(None, u32::MAX)
+                .await
+                .unwrap()
+                .len();
+            assert_eq!(
+                count, 2,
+                "[{name}] 同 (machine, session_id) 不同 owner 两行共存"
+            );
+            assert_eq!(a1.owner, "alice", "[{name}] 落库记录携带 owner");
+            assert_eq!(b1.owner, "bob", "[{name}]");
+
+            // 同 owner 重传 → 单行新 id；他人行不受波及
+            let a2 = b
+                .upsert_transcript(&nt_owner("alice", "s-own", "alice 全量 v2"))
+                .await
+                .unwrap();
+            let count = b
+                .unprocessed_transcripts(None, u32::MAX)
+                .await
+                .unwrap()
+                .len();
+            assert_eq!(count, 2, "[{name}] 同 owner 重传只替换本人行");
+            assert_ne!(a1.id, a2.id, "[{name}] 重传应生成新 ULID");
+            assert!(
+                b.get_transcript(&a1.id).await.unwrap().is_none(),
+                "[{name}] alice 旧行被删"
+            );
+            assert!(
+                b.get_transcript(&b1.id).await.unwrap().is_some(),
+                "[{name}] bob 行不受 alice 重传影响"
+            );
+        }
+    }
+
+    /// latest_transcript_for 的 owner 范围：两 owner 同 machine+session 各
+    /// 一行 → 按 owner 取对；他人查无 → None（双后端等价）。
+    #[tokio::test]
+    async fn latest_transcript_for_owner_scoped() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            b.upsert_transcript(&nt_owner("alice", "s-os", "alice 最新"))
+                .await
+                .unwrap();
+            b.upsert_transcript(&nt_owner("bob", "s-os", "bob 最新"))
+                .await
+                .unwrap();
+            let a = b
+                .latest_transcript_for("alice", "mac1", "s-os")
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("[{name}] alice 行应在"));
+            assert_eq!(a.owner, "alice", "[{name}]");
+            assert_eq!(a.content, "alice 最新", "[{name}]");
+            let bo = b
+                .latest_transcript_for("bob", "mac1", "s-os")
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("[{name}] bob 行应在"));
+            assert_eq!(bo.owner, "bob", "[{name}]");
+            assert_eq!(bo.content, "bob 最新", "[{name}]");
+            assert!(
+                b.latest_transcript_for("carol", "mac1", "s-os")
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "[{name}] 他人（无行 owner）查无 → None"
             );
         }
     }
@@ -5081,7 +5245,7 @@ mod dual_tests {
         }
         let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
             .await
-            .expect("空库 connect 应建全链 v1..v9");
+            .expect("空库 connect 应建全链 v1..v10");
         let versions: Vec<i64> =
             sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&s.pool)
@@ -5092,9 +5256,10 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
             "逐版记账（v7 = gen_cache；v8 = users；v9 = pg_search 索引——\
-             tantivy 逃生舱跳过 DDL 但照记 9，R-M16-1）"
+             tantivy 逃生舱跳过 DDL 但照记 9，R-M16-1；v10 = transcripts \
+             owner 列，M18）"
         );
         let m = s.add_memory(&nm("全链迁移后的首条记忆")).await.unwrap();
         s.upsert_vector(&m.id, 2, &[0.99, 0.1]).await.unwrap();
@@ -5128,6 +5293,79 @@ mod dual_tests {
             err.to_string().contains("check"),
             "PG CHECK 约束应拒绝：{err}"
         );
+    }
+
+    /// M18 v10 迁移回填（sqlite.rs `migration_v10_backfills_default_owner`
+    /// 的 PG 镜像）：手工构造 v9 形态库（撤 owner 列 + 撤 v10 版本账，
+    /// DROP COLUMN 连带删 owner 侧索引）种一行存量 → 重连迁移 →
+    /// `owner='default'`、版本账重记 10、owner 侧唯一索引重建。
+    #[tokio::test]
+    async fn pg_migration_v10_backfills_default_owner() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，v10 回填用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        s.truncate_for_test().await.unwrap();
+        // v9 形态：撤列（自动删 owner 侧索引）+ 撤 v10 记账 + 种一行
+        sqlx::query("ALTER TABLE transcripts DROP COLUMN owner")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM schema_migrations WHERE version = $1")
+            .bind(10)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at)
+             VALUES ('01jdz0m8ry4mq2xq5v2y8a9b1a', 'mac1', 'p', 's1', 'claude-code',
+                     '旧存量全量', '2026-11-15T00:00:00Z')",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        drop(s);
+        let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        let owner: String = sqlx::query("SELECT owner FROM transcripts WHERE id = $1")
+            .bind("01jdz0m8ry4mq2xq5v2y8a9b1a")
+            .fetch_one(&s2.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert_eq!(owner, "default", "v10 迁移给存量行回填 owner='default'");
+        let recorded: i64 =
+            sqlx::query("SELECT COUNT(*) FROM schema_migrations WHERE version = $1")
+                .bind(10)
+                .fetch_one(&s2.pool)
+                .await
+                .unwrap()
+                .try_get(0)
+                .unwrap();
+        assert_eq!(recorded, 1, "v10 版本账重记");
+        let idx: i64 = sqlx::query("SELECT COUNT(*) FROM pg_indexes WHERE indexname = $1")
+            .bind("idx_transcripts_owner_machine_session")
+            .fetch_one(&s2.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert_eq!(idx, 1, "owner 侧唯一索引重建（DROP COLUMN 连带删过）");
+
+        // 回填后的存量行走 owner 范围 DAO：default 口径可查（零漂移锚点）
+        let got = s2
+            .latest_transcript_for("default", "mac1", "s1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.content, "旧存量全量");
+        assert_eq!(got.owner, "default");
     }
 
     /// 前向降级守卫：schema_migrations 出现未来版本 → 拒绝连接（含两个

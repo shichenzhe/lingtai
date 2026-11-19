@@ -162,9 +162,12 @@ impl NewMemory {
     }
 }
 
-/// 待写入的 agent 转录。
+/// 待写入的 agent 转录。`owner`（M18，spec §12.14）= 捕获者身份——
+/// 服务端由呈递 token 解析填充（未鉴权 / 单 token 部署恒 `"default"`），
+/// 客户端不可声明（capture payload 的外来 owner 字段被忽略，R-M18-1）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewTranscript {
+    pub owner: String,
     pub machine: String,
     pub project: String,
     pub session_id: String,
@@ -172,11 +175,13 @@ pub struct NewTranscript {
     pub content: String,
 }
 
-/// 已持久化的 agent 转录（id 与 at 由存储层生成）。
+/// 已持久化的 agent 转录（id 与 at 由存储层生成；owner 同
+/// [`NewTranscript`] 的身份口径，迁移 v10 前的存量行回填 `"default"`）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranscriptRecord {
     pub id: String,
     pub at: String,
+    pub owner: String,
     pub machine: String,
     pub project: String,
     pub session_id: String,

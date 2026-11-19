@@ -41,6 +41,7 @@ fn test_state_with_dims(dir: &std::path::Path, dims: usize) -> AppState {
 async fn upsert_transcript(lt: &Lingtai) -> String {
     lt.store
         .upsert_transcript(&NewTranscript {
+            owner: "default".into(),
             machine: "mac-1".into(),
             project: "lingtai".into(),
             session_id: "s-1".into(),
@@ -286,6 +287,7 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
         t_ids.push(
             lt.store
                 .upsert_transcript(&NewTranscript {
+                    owner: "default".into(),
                     machine: "mac-1".into(),
                     project: "lingtai".into(),
                     session_id: session.into(),

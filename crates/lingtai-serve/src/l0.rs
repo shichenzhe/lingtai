@@ -294,6 +294,7 @@ mod tests {
         TranscriptRecord {
             id: id.into(),
             at: "2026-11-18T00:00:00.000000000Z".into(),
+            owner: "default".into(),
             machine: "mac-1".into(),
             project: "p".into(),
             session_id: "s".into(),

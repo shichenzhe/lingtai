@@ -54,6 +54,7 @@ async fn upsert(
 ) -> lingtai_core::model::TranscriptRecord {
     lt.store
         .upsert_transcript(&NewTranscript {
+            owner: "default".into(),
             machine: "mac-1".into(),
             project: "lingtai".into(),
             session_id: session.into(),

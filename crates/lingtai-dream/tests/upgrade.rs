@@ -56,6 +56,7 @@ fn dead_chat() -> ChatClient {
 async fn upsert_transcript(lt: &Lingtai, session: &str, content: &str) -> TranscriptRecord {
     lt.store
         .upsert_transcript(&NewTranscript {
+            owner: "default".into(),
             machine: "mac-1".into(),
             project: "lingtai".into(),
             session_id: session.into(),

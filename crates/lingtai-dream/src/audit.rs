@@ -298,7 +298,12 @@ pub(crate) fn content_pointer_of(m: &Memory) -> Option<(&str, &str, &str)> {
 /// None 一律由调用方计 `skipped_no_transcript`。
 async fn resolve_transcript(lt: &Lingtai, m: &Memory) -> anyhow::Result<Option<TranscriptRecord>> {
     if let Some((machine, session, hash)) = content_pointer_of(m) {
-        let row = lt.store.latest_transcript_for(machine, session).await?;
+        // M18 Task 1：owner 暂恒 "default"（全部捕获者未注入前的零漂移
+        // 口径）；Task 3（R-M18-5）改由记忆 scope `personal:<owner>` 反解。
+        let row = lt
+            .store
+            .latest_transcript_for("default", machine, session)
+            .await?;
         // 哈希门控：原文逐字节在场才可对照（内容寻址 = 原文身份证明）
         return Ok(row.filter(|r| content_hash16(&r.content) == hash));
     }
@@ -512,6 +517,7 @@ mod tests {
         let t = TranscriptRecord {
             id: "01jdz0cccccccccccccccccccccc".into(),
             at: "2026-11-15T08:00:00.000000000Z".into(),
+            owner: "default".into(),
             machine: "mac-1".into(),
             project: "p".into(),
             session_id: "s".into(),

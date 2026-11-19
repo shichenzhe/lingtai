@@ -48,6 +48,7 @@ async fn last_chat_user(server: &MockServer) -> String {
 async fn upsert_transcript(lt: &Lingtai, session: &str, content: &str) {
     lt.store
         .upsert_transcript(&NewTranscript {
+            owner: "default".into(),
             machine: "mac1".into(),
             project: "p".into(),
             session_id: session.into(),
@@ -171,6 +172,7 @@ async fn audit_redacts_memory_and_transcript_input() {
     };
     let mem = lt.add(m).await.unwrap();
     let t = NewTranscript {
+        owner: "default".into(),
         machine: "mac1".into(),
         project: "p".into(),
         session_id: "s1".into(),
@@ -222,6 +224,7 @@ async fn upgrade_redacts_cluster_input_and_proposal_body() {
     // 两条跨 session 的相似 active episodic（正文含凭据），向量近邻成簇
     for (i, s) in ["s1", "s2"].iter().enumerate() {
         let t = NewTranscript {
+            owner: "default".into(),
             machine: "mac1".into(),
             project: "p".into(),
             session_id: (*s).into(),
@@ -365,6 +368,7 @@ async fn upgrade_redacts_proposal_title() {
     let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
     for (i, s) in ["s1", "s2"].iter().enumerate() {
         let t = NewTranscript {
+            owner: "default".into(),
             machine: "mac1".into(),
             project: "p".into(),
             session_id: (*s).into(),
@@ -423,6 +427,7 @@ async fn audit_redacts_conflict_reason_in_version_chain() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let t = NewTranscript {
+        owner: "default".into(),
         machine: "mac1".into(),
         project: "p".into(),
         session_id: "s1".into(),

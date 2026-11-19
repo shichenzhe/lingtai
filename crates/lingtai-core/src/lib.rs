@@ -1594,6 +1594,7 @@ mod tests {
         let old = TranscriptRecord {
             id: "01jdz0aaaaaaaaaaaaaaaaaaaaaa".into(),
             at: "2026-11-19T08:00:00.000000000Z".into(),
+            owner: "default".into(),
             machine: "mac1".into(),
             project: "p".into(),
             session_id: "s-1".into(),
@@ -4108,11 +4109,13 @@ mod hybrid_tests {
         }
         async fn latest_transcript_for(
             &self,
+            owner: &str,
             machine: &str,
             session_id: &str,
         ) -> anyhow::Result<Option<TranscriptRecord>> {
             crate::backend::StoreBackend::latest_transcript_for(
                 self.inner.as_ref(),
+                owner,
                 machine,
                 session_id,
             )

@@ -98,6 +98,7 @@ async fn chat_returning(content: &str) -> (MockServer, Arc<ChatClient>) {
 async fn upsert(lt: &Lingtai, machine: &str, session: &str, content: &str) {
     lt.store
         .upsert_transcript(&NewTranscript {
+            owner: "default".into(),
             machine: machine.into(),
             project: "lingtai".into(),
             session_id: session.into(),

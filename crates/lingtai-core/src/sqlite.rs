@@ -74,8 +74,10 @@ CREATE TABLE IF NOT EXISTS events (
 const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
                            created_at, modified_at, last_accessed_at";
 
-/// 当前 schema 版本（`PRAGMA user_version`）。
-pub const SCHEMA_VERSION: i64 = 8;
+/// 当前 schema 版本（`PRAGMA user_version`）。v9 为 M16 的 PG 专属
+/// pg_search 索引（SQLite 跳号、`user_version` 不经过 9）；v10（M18，
+/// spec §12.14）transcripts owner 列——两后端版本号自此重新对齐为 10。
+pub const SCHEMA_VERSION: i64 = 10;
 
 /// 缺省向量维度（R-M3-6：bge-m3 口径 1024）。sqlite-vec vec0 表按
 /// open 时的 dims 建（[`SqliteStore::open_with_dims`]）；既有表的维度
@@ -158,6 +160,65 @@ CREATE TABLE IF NOT EXISTS users (
   disabled_at TEXT
 );
 ";
+
+/// v10 迁移（M18，spec §12.14，与 PG `MIGRATE_V10` 语义等价）：transcripts
+/// 加 `owner TEXT NOT NULL DEFAULT 'default'`（ALTER 带 DEFAULT 即回填存量
+/// 行——UPDATE 为防御性幂等空转，brief DDL 原文）+ **唯一索引换代**：v2 的
+/// `idx_transcripts_machine_session (machine, session_id)` 换为
+/// `(owner, machine, session_id)`——owner 键扩展的库级不变量（同 owner 同
+/// 会话至多一行，两 owner 同会话共存；owner 全 `'default'` 时与 v2 语义
+/// 逐字节等价 = 零漂移）+ `(owner, at DESC)` 查询索引（latest/owners 扫描
+/// 吃序）。v9 为 PG 专属（见 [`SCHEMA_VERSION`] 注），SQLite 链 v8 直升
+/// v10。[`migrate_v10`] 以列守卫替代裸 ALTER，崩溃重跑/自愈重放均安全。
+fn migrate_v10(conn: &Connection) -> anyhow::Result<()> {
+    let has_owner = column_exists(conn, "transcripts", "owner")?;
+    conn.execute_batch("BEGIN")?;
+    let inner = || -> anyhow::Result<()> {
+        if !has_owner {
+            conn.execute(
+                "ALTER TABLE transcripts ADD COLUMN owner TEXT NOT NULL DEFAULT 'default'",
+                [],
+            )
+            .context("add transcripts.owner (v10)")?;
+        }
+        // 防御（brief DDL）：ALTER 带 DEFAULT 已回填，本句幂等无害
+        conn.execute(
+            "UPDATE transcripts SET owner='default' WHERE owner IS NULL",
+            [],
+        )
+        .context("backfill transcripts.owner (v10)")?;
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_transcripts_machine_session;
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_transcripts_owner_machine_session
+               ON transcripts(owner, machine, session_id);
+             CREATE INDEX IF NOT EXISTS idx_transcripts_owner_at
+               ON transcripts(owner, at DESC);",
+        )
+        .context("swap transcripts unique index to owner scope (v10)")?;
+        Ok(())
+    };
+    match inner() {
+        Ok(()) => conn.execute_batch("COMMIT").context("commit v10 migration"),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+/// 表的某列是否存在（`PRAGMA table_info` 扫列名）：v10 的 ALTER 幂等
+/// 重放守卫（迁移链步 + 自愈共用；表名/列名均为本文件静态串）。
+fn column_exists(conn: &Connection, table: &str, column: &str) -> anyhow::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 /// SQLite 底账（[`StoreBackend`] 实现）。单连接 + Mutex 串行化访问；
 /// 句柄可廉价克隆（[`Arc`] 共享同一连接），trait 桥接以此把工作移进
@@ -315,7 +376,9 @@ impl SqliteStore {
     /// `user_version` 逐版本迁移（v2：transcripts 会话级去重 + 唯一索引；
     /// v3：dream_state 键值水位表；v4：memory_vectors 向量缓存表；v5：
     /// 向量迁 sqlite-vec vec0 虚拟表；v6：scope_acl 权限表；v7：gen_cache
-    /// 生成物缓存表；v8：users 用户账号表），最后把版本推进到
+    /// 生成物缓存表；v8：users 用户账号表；v10：transcripts owner 列 +
+    /// 唯一索引换代为 (owner, machine, session_id)——v9 为 PG 专属
+    /// pg_search，SQLite 跳号），最后把版本推进到
     /// [`SCHEMA_VERSION`]。dims 取 [`DEFAULT_DIMS`]（1024）。
     pub fn open(path: &Path) -> anyhow::Result<SqliteStore> {
         Self::open_with_dims(path, DEFAULT_DIMS)
@@ -424,6 +487,21 @@ impl SqliteStore {
             );
             conn.execute_batch(MIGRATE_V8)
                 .context("self-heal recreate users")?;
+        }
+        if version < 10 {
+            // M18（spec §12.14）：transcripts owner 列 + 唯一索引换代
+            // （v9 为 PG 专属 pg_search，SQLite 链 v8 直升 v10）
+            migrate_v10(&conn).context("migrate to v10 (transcripts owner)")?;
+        } else if !column_exists(&conn, "transcripts", "owner")? {
+            // M18：transcripts.owner 自愈（M10-TA4 教义）：`user_version=10`
+            // 已记账但 owner 列缺失（SQLite 3.35+ DROP COLUMN 后重启，owner
+            // 侧索引被连带删）→ info 日志 + 重放 v10（列守卫 + IF NOT EXISTS
+            // 幂等；存量行由 ALTER DEFAULT 回填 'default'）。
+            tracing::info!(
+                "transcripts.owner 列缺失（user_version=10 已记账）：\
+                 自愈重放 v10 补列与 owner 侧索引（M18）"
+            );
+            migrate_v10(&conn).context("self-heal recreate transcripts.owner")?;
         }
         let dims = resolve_vec_dims(&conn, dims)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -804,10 +882,11 @@ impl SqliteStore {
         Ok(updated)
     }
 
-    /// 按 `(machine, session_id)` 先删后插（同一事务）：同会话多次上传全量
-    /// 只留最新一行，且每次生成新 ULID（不用 `INSERT OR REPLACE`——保持新 id 语义，
-    /// T4 按 sources 中 transcript id 幂等判重，见裁定 R-M2-3）。capture 服务端
-    /// 去重的写入点（防旧版 Stop hook / PreCompact 期间的重复上传）。
+    /// 按 `(owner, machine, session_id)` 先删后插（同一事务，M18 起 upsert
+    /// 键含 owner）：同 owner 同会话多次上传全量只留最新一行，且每次生成
+    /// 新 ULID（不用 `INSERT OR REPLACE`——保持新 id 语义，T4 按 sources
+    /// 中 transcript id 幂等判重，见裁定 R-M2-3）。capture 服务端去重的
+    /// 写入点（防旧版 Stop hook / PreCompact 期间的重复上传）。
     ///
     /// M14（spec §12.10-1）起为 [`SqliteStore::upsert_transcript_tristate`]
     /// 弃置 `replaced` 的薄壳（既有调用面零漂移）。
@@ -816,8 +895,8 @@ impl SqliteStore {
     }
 
     /// （M14，spec §12.10-1）三态形态的 upsert：同事务内先取同
-    /// (machine, session_id) 旧行，再照旧 DELETE+INSERT，返回旧记录与
-    /// [`ReplaceKind::classify`] 纯字节判定（无旧行——首次上传——
+    /// (owner, machine, session_id) 旧行，再照旧 DELETE+INSERT，返回旧记录
+    /// 与 [`ReplaceKind::classify`] 纯字节判定（无旧行——首次上传——
     /// `replaced = None`）。写路径与既有 [`SqliteStore::upsert_transcript`]
     /// 逐字一致（先删后插、每次新 ULID）。
     pub(crate) fn upsert_transcript_tristate(
@@ -830,18 +909,20 @@ impl SqliteStore {
         let tx = conn.transaction()?;
         let old = tx
             .prepare(
-                "SELECT id, machine, project, session_id, agent, content, at
-                 FROM transcripts WHERE machine = ?1 AND session_id = ?2",
+                "SELECT id, machine, project, session_id, agent, content, at, owner
+                 FROM transcripts
+                 WHERE owner = ?1 AND machine = ?2 AND session_id = ?3",
             )?
-            .query_row(params![t.machine, t.session_id], row_to_transcript)
+            .query_row(params![t.owner, t.machine, t.session_id], row_to_transcript)
             .optional()?;
         tx.execute(
-            "DELETE FROM transcripts WHERE machine = ?1 AND session_id = ?2",
-            params![t.machine, t.session_id],
+            "DELETE FROM transcripts
+             WHERE owner = ?1 AND machine = ?2 AND session_id = ?3",
+            params![t.owner, t.machine, t.session_id],
         )?;
         tx.execute(
-            "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at, owner)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 id,
                 t.machine,
@@ -849,13 +930,15 @@ impl SqliteStore {
                 t.session_id,
                 t.agent,
                 t.content,
-                at
+                at,
+                t.owner
             ],
         )?;
         tx.commit()?;
         let record = TranscriptRecord {
             id,
             at,
+            owner: t.owner.clone(),
             machine: t.machine.clone(),
             project: t.project.clone(),
             session_id: t.session_id.clone(),
@@ -873,7 +956,7 @@ impl SqliteStore {
     pub(crate) fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>> {
         let conn = self.inner.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, machine, project, session_id, agent, content, at
+            "SELECT id, machine, project, session_id, agent, content, at, owner
              FROM transcripts WHERE id = ?1",
             params![id],
             row_to_transcript,
@@ -882,18 +965,21 @@ impl SqliteStore {
         .map_err(Into::into)
     }
 
-    /// （M14，R-M14-7）按 `(machine, session_id)` 取会话最新行（唯一索引
-    /// 保证至多一行；见 trait 方法文档）。
+    /// （M14，R-M14-7；M18 起 owner 范围）按 `(owner, machine, session_id)`
+    /// 取该 owner 会话最新行（owner 范围唯一索引保证至多一行；见 trait
+    /// 方法文档）。
     pub(crate) fn latest_transcript_for(
         &self,
+        owner: &str,
         machine: &str,
         session_id: &str,
     ) -> anyhow::Result<Option<TranscriptRecord>> {
         let conn = self.inner.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, machine, project, session_id, agent, content, at
-             FROM transcripts WHERE machine = ?1 AND session_id = ?2",
-            params![machine, session_id],
+            "SELECT id, machine, project, session_id, agent, content, at, owner
+             FROM transcripts
+             WHERE owner = ?1 AND machine = ?2 AND session_id = ?3",
+            params![owner, machine, session_id],
             row_to_transcript,
         )
         .optional()
@@ -902,6 +988,7 @@ impl SqliteStore {
 
     /// 水位之后未处理的转录，按 id（ULID 字典序 = 时间序）升序、至多 `limit` 条。
     /// `after_id` 为 None 时从头扫。M2-4 编码级（dream）的扫描入口。
+    /// **M18（R-M18-3）：全局扫描跨 owner**——owner 过滤在 dream 侧。
     pub(crate) fn unprocessed_transcripts(
         &self,
         after_id: Option<&str>,
@@ -909,7 +996,7 @@ impl SqliteStore {
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, machine, project, session_id, agent, content, at
+            "SELECT id, machine, project, session_id, agent, content, at, owner
              FROM transcripts
              WHERE (?1 IS NULL OR id > ?1)
              ORDER BY id ASC LIMIT ?2",
@@ -1036,18 +1123,19 @@ impl SqliteStore {
 
     // ---- M13-TB：L0 输入窗口 + gen_cache DAO（v7 表；与 PG 实现等价） ----
 
-    /// L0 会话摘要输入窗口：按 `(machine, session_id)` 去重（组内取 `at`
-    /// 最大行——SQLite 聚合查询裸列保证：MAX() 在场时裸列取自命中 MAX 的
-    /// 那一行）、`at` 降序（同分 id 降序）取前 `limit` 条。
+    /// L0 会话摘要输入窗口：按 `(owner, machine, session_id)` 去重（组内取
+    /// `at` 最大行——SQLite 聚合查询裸列保证：MAX() 在场时裸列取自命中 MAX
+    /// 的那一行；M18 起窗口含 owner 维度，Task 4 收口为请求者本人窗口）、
+    /// `at` 降序（同分 id 降序）取前 `limit` 条。
     pub(crate) fn recent_session_transcripts(
         &self,
         limit: u32,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, machine, project, session_id, agent, content, MAX(at) AS at
+            "SELECT id, machine, project, session_id, agent, content, MAX(at) AS at, owner
              FROM transcripts
-             GROUP BY machine, session_id
+             GROUP BY owner, machine, session_id
              ORDER BY at DESC, id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit], row_to_transcript)?;
@@ -1869,12 +1957,17 @@ impl StoreBackend for SqliteStore {
 
     async fn latest_transcript_for(
         &self,
+        owner: &str,
         machine: &str,
         session_id: &str,
     ) -> anyhow::Result<Option<TranscriptRecord>> {
         let store = self.clone();
-        let (machine, session_id) = (machine.to_string(), session_id.to_string());
-        on_blocking_pool(move || store.latest_transcript_for(&machine, &session_id)).await
+        let (owner, machine, session_id) = (
+            owner.to_string(),
+            machine.to_string(),
+            session_id.to_string(),
+        );
+        on_blocking_pool(move || store.latest_transcript_for(&owner, &machine, &session_id)).await
     }
 
     async fn unprocessed_transcripts(
@@ -2268,7 +2361,8 @@ fn row_to_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
     })
 }
 
-/// 行 → TranscriptRecord。
+/// 行 → TranscriptRecord（owner 位列尾，M18 v10 起所有 transcripts
+/// SELECT 统一附带）。
 fn row_to_transcript(r: &rusqlite::Row<'_>) -> rusqlite::Result<TranscriptRecord> {
     Ok(TranscriptRecord {
         id: r.get(0)?,
@@ -2278,6 +2372,7 @@ fn row_to_transcript(r: &rusqlite::Row<'_>) -> rusqlite::Result<TranscriptRecord
         agent: r.get(4)?,
         content: r.get(5)?,
         at: r.get(6)?,
+        owner: r.get(7)?,
     })
 }
 
@@ -2422,6 +2517,7 @@ mod tests {
         let s = tmp_store();
         let t = s
             .upsert_transcript(&NewTranscript {
+                owner: "default".into(),
                 machine: "mac1".into(),
                 project: "p".into(),
                 session_id: "s1".into(),
@@ -2438,11 +2534,20 @@ mod tests {
 
     fn nt(session_id: &str, content: &str) -> NewTranscript {
         NewTranscript {
+            owner: "default".into(),
             machine: "mac1".into(),
             project: "p".into(),
             session_id: session_id.into(),
             agent: "claude-code".into(),
             content: content.into(),
+        }
+    }
+
+    /// M18 Task 1：显式 owner 的转录夹具（nt 的 owner 参数化形态）。
+    fn nt_owner(owner: &str, session_id: &str, content: &str) -> NewTranscript {
+        NewTranscript {
+            owner: owner.into(),
+            ..nt(session_id, content)
         }
     }
 
@@ -2473,6 +2578,117 @@ mod tests {
         s.upsert_transcript(&nt("s1", "a")).unwrap();
         s.upsert_transcript(&nt("s2", "b")).unwrap();
         assert_eq!(transcript_count(&s), 2, "不同 session 各留一行");
+    }
+
+    // ---- M18 Task 1：owner 列（迁移 v10）+ owner 范围 upsert/latest ----
+
+    /// upsert 键含 owner：同 (machine, session_id) 不同 owner 两行共存；
+    /// 同 owner 重传 → 单行新 ULID（只替换本人行，他人行不动）。
+    #[test]
+    fn transcript_upsert_key_includes_owner() {
+        let s = tmp_store();
+        let a1 = s
+            .upsert_transcript(&nt_owner("alice", "s-own", "alice 全量"))
+            .unwrap();
+        let b1 = s
+            .upsert_transcript(&nt_owner("bob", "s-own", "bob 全量"))
+            .unwrap();
+        assert_eq!(
+            transcript_count(&s),
+            2,
+            "同 (machine, session_id) 不同 owner 两行共存"
+        );
+        assert_eq!(a1.owner, "alice", "落库记录携带 owner");
+        assert_eq!(b1.owner, "bob");
+
+        // 同 owner 重传 → 单行新 id；他人行不受波及
+        let a2 = s
+            .upsert_transcript(&nt_owner("alice", "s-own", "alice 全量 v2"))
+            .unwrap();
+        assert_eq!(transcript_count(&s), 2, "同 owner 重传只替换本人行");
+        assert_ne!(a1.id, a2.id, "重传应生成新 ULID");
+        assert!(
+            s.get_transcript(&a1.id).unwrap().is_none(),
+            "alice 旧行被删"
+        );
+        assert!(
+            s.get_transcript(&b1.id).unwrap().is_some(),
+            "bob 行不受 alice 重传影响"
+        );
+    }
+
+    /// v10 迁移回填：手工构造 v9 前形态库（v8 记账、transcripts 无 owner
+    /// 列——v9 为 PG 专属 pg_search，SQLite 链 v8 直升 v10）插一行存量 →
+    /// 开库迁移后 `owner='default'`、版本推进到当前。
+    #[test]
+    fn migration_v10_backfills_default_owner() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        {
+            let c = Connection::open(f.path()).unwrap();
+            c.execute_batch(DDL).unwrap();
+            c.execute(
+                "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at)
+                 VALUES ('01jdz0m8ry4mq2xq5v2y8a9b1a', 'mac1', 'p', 's1', 'claude-code',
+                         '旧存量全量', '2026-11-15T00:00:00.000000000Z')",
+                [],
+            )
+            .unwrap();
+            c.pragma_update(None, "user_version", 8).unwrap();
+        }
+        let s = SqliteStore::open(f.path()).unwrap();
+        let owner: String = {
+            let c = s.inner.conn.lock().unwrap();
+            c.query_row(
+                "SELECT owner FROM transcripts WHERE id = '01jdz0m8ry4mq2xq5v2y8a9b1a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(owner, "default", "v10 迁移给存量行回填 owner='default'");
+        let version: i64 = {
+            let c = s.inner.conn.lock().unwrap();
+            c.query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(version, SCHEMA_VERSION, "迁移后版本推进到当前");
+
+        // 回填后的存量行走 owner 范围 DAO：default 口径可查（零漂移锚点）
+        let got = s
+            .latest_transcript_for("default", "mac1", "s1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.content, "旧存量全量");
+        assert_eq!(got.owner, "default");
+    }
+
+    /// latest_transcript_for 的 owner 范围：两 owner 同 machine+session 各
+    /// 一行 → 按 owner 取对；他人查无 → None。
+    #[test]
+    fn latest_transcript_for_owner_scoped() {
+        let s = tmp_store();
+        s.upsert_transcript(&nt_owner("alice", "s-os", "alice 最新"))
+            .unwrap();
+        s.upsert_transcript(&nt_owner("bob", "s-os", "bob 最新"))
+            .unwrap();
+        let a = s
+            .latest_transcript_for("alice", "mac1", "s-os")
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.owner, "alice");
+        assert_eq!(a.content, "alice 最新");
+        let b = s
+            .latest_transcript_for("bob", "mac1", "s-os")
+            .unwrap()
+            .unwrap();
+        assert_eq!(b.owner, "bob");
+        assert_eq!(b.content, "bob 最新");
+        assert!(
+            s.latest_transcript_for("carol", "mac1", "s-os")
+                .unwrap()
+                .is_none(),
+            "他人（无行 owner）查无 → None"
+        );
     }
 
     // ---- M14（spec §12.10-1）：替换三态判定（R-M14-1）----
@@ -2524,6 +2740,7 @@ mod tests {
         // 同 session 不同 machine：另一行存在，不构成替换
         let other = s
             .upsert_transcript_tristate(&NewTranscript {
+                owner: "default".into(),
                 machine: "mac2".into(),
                 project: "p".into(),
                 session_id: "s1".into(),
@@ -2540,32 +2757,41 @@ mod tests {
         assert_eq!(got.content, "终态");
     }
 
-    /// （M14，R-M14-7）按 (machine, session_id) 取该会话最新行：唯一索引
-    /// 保证至多一行——重捕获替换（DELETE+INSERT）后即最新行；查无会话 →
-    /// None。audit 哈希门控对照（`latest_transcript_for` + content 哈希比对）
-    /// 的 DAO 底座。
+    /// （M14，R-M14-7；M18 前 owner 恒 default）按 (owner, machine,
+    /// session_id) 取该会话最新行：owner 范围唯一索引保证至多一行——
+    /// 重捕获替换（DELETE+INSERT）后即最新行；查无会话 → None。audit
+    /// 哈希门控对照（`latest_transcript_for` + content 哈希比对）的 DAO 底座。
     #[test]
     fn latest_transcript_for_returns_replaced_latest_row() {
         let s = tmp_store();
         assert!(
-            s.latest_transcript_for("mac1", "s1").unwrap().is_none(),
+            s.latest_transcript_for("default", "mac1", "s1")
+                .unwrap()
+                .is_none(),
             "空库查无会话 → None"
         );
 
         let first = s.upsert_transcript(&nt("s1", "第一次全量")).unwrap();
-        let got = s.latest_transcript_for("mac1", "s1").unwrap().unwrap();
+        let got = s
+            .latest_transcript_for("default", "mac1", "s1")
+            .unwrap()
+            .unwrap();
         assert_eq!(got.id, first.id);
         assert_eq!(got.content, "第一次全量");
         assert_eq!(got.session_id, "s1");
 
         // 重捕获（整体替换）→ 返回的就是最新行（旧 id 已删）
         let second = s.upsert_transcript(&nt("s1", "第二次全量")).unwrap();
-        let got = s.latest_transcript_for("mac1", "s1").unwrap().unwrap();
+        let got = s
+            .latest_transcript_for("default", "mac1", "s1")
+            .unwrap()
+            .unwrap();
         assert_eq!(got.id, second.id);
         assert_eq!(got.content, "第二次全量");
 
         // 同 session 不同 machine：联合键互不干扰
         s.upsert_transcript(&NewTranscript {
+            owner: "default".into(),
             machine: "mac2".into(),
             project: "p".into(),
             session_id: "s1".into(),
@@ -2574,20 +2800,24 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            s.latest_transcript_for("mac1", "s1")
+            s.latest_transcript_for("default", "mac1", "s1")
                 .unwrap()
                 .unwrap()
                 .content,
             "第二次全量"
         );
         assert_eq!(
-            s.latest_transcript_for("mac2", "s1")
+            s.latest_transcript_for("default", "mac2", "s1")
                 .unwrap()
                 .unwrap()
                 .content,
             "另一机器同会话"
         );
-        assert!(s.latest_transcript_for("mac1", "sX").unwrap().is_none());
+        assert!(
+            s.latest_transcript_for("default", "mac1", "sX")
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// （M14，spec §12.10-2）前缀查询返回完整行（含 status，按 id 升序）；
@@ -2688,6 +2918,9 @@ mod tests {
             "不同 machine 的同 session 行不是重复"
         );
         // 唯一索引生效：绕过 upsert 直接 INSERT 冲突行 → 报错
+        //（M18 v10 起唯一索引为 (owner, machine, session_id)；本行
+        // 未指定 owner → DEFAULT 'default'，与既有 (default, mac1, s1)
+        // 行冲突——v2 语义在 owner 恒 default 下逐字节保留）
         {
             let c = s.inner.conn.lock().unwrap();
             let r = c.execute(
@@ -2696,7 +2929,7 @@ mod tests {
                          '2026-11-15T00:00:00.000000000Z')",
                 [],
             );
-            let err = r.expect_err("唯一索引应拒绝 (machine, session_id) 冲突行");
+            let err = r.expect_err("唯一索引应拒绝 (owner, machine, session_id) 冲突行");
             assert!(err.to_string().contains("UNIQUE"), "意外错误：{err}");
         }
         // 迁移幂等：把版本回拨到 1 再 open（模拟迁移中途崩溃后重跑），DELETE/索引均空转
@@ -2930,7 +3163,7 @@ mod tests {
     #[test]
     fn users_migration_v8_and_dao_cycle() {
         let s = tmp_store();
-        // 迁移建表 + 版本记账（user_version = SCHEMA_VERSION = 8）
+        // 迁移建表 + 版本记账（user_version = SCHEMA_VERSION）
         {
             let conn = s.inner.conn.lock().unwrap();
             let n: i64 = conn

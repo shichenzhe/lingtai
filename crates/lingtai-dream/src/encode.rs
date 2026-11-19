@@ -444,6 +444,7 @@ mod tests {
         let t = TranscriptRecord {
             id: "01jdz0aaaaaaaaaaaaaaaaaaaaaa".into(),
             at: "2026-11-15T08:00:00.000000000Z".into(),
+            owner: "default".into(),
             machine: "mac-1".into(),
             project: "p".into(),
             session_id: "s".into(),

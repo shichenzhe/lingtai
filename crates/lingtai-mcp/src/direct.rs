@@ -65,6 +65,9 @@ pub async fn capture_event(lt: &Lingtai, ev: CaptureEvent, actor: &str) -> Resul
             CoreError::Invalid(format!("transcript payload missing/invalid fields: {e}"))
         })?;
         let nt = NewTranscript {
+            // M18 Task 1：owner 先恒 "default"（零漂移）；Task 2 起改取
+            // actor 身份解析链（未鉴权恒 "default"，R-M18-1）
+            owner: "default".into(),
             machine: t.machine,
             project: t.project,
             session_id: t.session_id,
