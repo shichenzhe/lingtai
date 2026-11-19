@@ -69,3 +69,11 @@ keep = 24
 #                           # （M5；0 = 关闭升级级含批准对账）
 # merge_scan = 1000         # 归并级每轮扫描的最近 active 记忆窗口条数
 #                           # （M5；等价对后入者置 conflict 待人工终审；0 = 关闭）
+
+# 检索参数（整段可省；缺省 = 0.1/0/τ30 + rrf_k 60，见 config.example.toml
+# 注释示例）。M17 新键示例：
+# [search]
+# query_rewrite = false  # M17：BM25 路查询改写（需 [llm.chat]；缺省关）——
+#                        # 双重闸：本键 true 且 [llm.chat] 在场才生效，缺任一
+#                        # 即关不报错；开启后向量路仍用原查询，改写失败回落
+#                        # 原查询；explain=1 顶层附 rewritten_query

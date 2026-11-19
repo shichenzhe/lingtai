@@ -218,6 +218,8 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 
 ```
 query ──┬─> BM25 分路（M16 单一接线点 Lingtai::bm25_channel）──候选 ids─┐
+        │   （M17 可选：LLM 查询改写，[search]                       │
+        │    query_rewrite，缺省关）                                 │
         │   ├─ bm25_native 后端（pg_search 形态）：                  │
         │   │    tokenize_query 预分词 token 数组 →                  │
         │   │    StoreBackend::bm25_search（||| OR + pdb.score       │
@@ -434,6 +436,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 | `search.confidence_weight` | 0.0 | w_c（实测有害因子） |
 | `search.recency_tau_days` | 30 | τ |
 | `search.rrf_k` | 60 | RRF 常数（0 钳 1） |
+| `search.query_rewrite` | false | M17 BM25 路查询改写（双重闸：需 `[llm.chat]` 在场；失败回落原查询；向量路不变） |
 
 服务端缺省 sqlite；**团队部署模板 `config.server.example.toml`**（PG 三件套前提：服务端装 pgvector + 缺省模式下 pg_search（≥ 0.25 + `shared_preload_libraries`，三形态部署见 §14/README），缺失启动报错；部署机 PATH 有 pg_dump，缺失 warn）。
 

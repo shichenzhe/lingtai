@@ -215,6 +215,11 @@ rrf_k = 60                # RRF 融合常数 k（M12 新键；缺省 60 = 业界
                            # 两路按 1/(k+rank) 求和；k 越大位次差越平缓——与
                            # 非零加权组合时杠杆放大，k=600+0.2/0.2 实测 R@5
                            # 塌到 0.412。0 钳 1；改值用 eval 同 seed A/B）
+query_rewrite = false     # M17：BM25 路查询改写（双重闸——还需 [llm.chat]
+                           # 在场，缺任一即关不报错；缺省 false = 零漂移）。
+                           # 开后 BM25 路查询先经 LLM 关键词化，向量路保持
+                           # 原查询；失败回落原查询；explain=1 顶层附
+                           # rewritten_query。见「混合检索与向量召回」节
 
 # [governance]             # 写入门禁（M12，整段可选；缺省空列表 = 现状直通）
 # require_approval = ["team:*"]  # 命中列表的**新写入**落 pending 进人工审核
@@ -290,6 +295,8 @@ watch_scope = "personal:default"       # `lingtai watch` 同步的 scope
 5. **降级铁则**：未配置 `[llm.embedding]` → 等价纯 BM25（**同样加权**，一致性）；查询嵌入失败 → warn 后纯 BM25（同样加权）；任何检索失败不因向量路而放大。
 6. **命中回写（M5-T1）**：hybrid 命中 id 经 `StoreBackend::touch_accessed` **异步批量回写** `last_accessed_at`（`UPDATE ... WHERE id IN`，sqlite/PG 等价；收口在 `hybrid_search` 内部——REST `/api/search`、MCP `mem_search`、UI 搜索共用一处，不重复回写）；回写失败仅 warn、绝不阻塞或失败检索响应。`get` 单条读取的顺带刷新（M1 既有语义）保留，两写同值幂等。`lingtai local` 直连路径（不经 serve）不注入权重，保持 M1 行为。
 
+**查询改写（M17，spec §12.13）**：`[search] query_rewrite = true`（**缺省 false = 零漂移**）且 `[llm.chat]` 在场——**双重闸**，缺任一即不注入不报错（开关开但 chat 缺失 → 启动单次 warn「查询改写关闭（降级铁则）」；chat 配置无效 → 同款单次 warn）。开启后 BM25 分路的查询串（pg_search 与 tantivy 两形态同享）先经 chat 改写为关键词形式（system 约束提炼实体/术语/同义关键词、空格分隔、至多 20 词；产物清洗 = trim → 剥首尾引号/反引号 → 空白折叠 → 256 字符截断，清洗后为空 → 原查询）；**向量路与查询嵌入恒用原查询**（嵌入模型吃自然语言，关键词化反而丢语义，R-M17-2）；查询嵌入失败的纯 BM25 降级路同为 BM25 执行点，吃改写产物（R-M17-8）。改写器缺席/调用失败 → 仅 warn 回落原查询，检索永不因改写失败而失败；status conflict/归档空结果早退在改写之前（空结果不烧 LLM 调用，R-M17-7）。**`rewritten_query` 为 REST-only additive**：`GET /api/search?explain=1` 响应在改写器注入时顶层附 `rewritten_query`（= BM25 路实际吃到的查询，失败回落时等于原查询）；无 explain 参数响应形状零变化，MCP wire 冻结不动。
+
 **嵌入时机**：REST `POST /api/memories` 与 MCP `mem_add` 在 add 成功后内联 await 重嵌（失败仅 warn——save 永不因嵌入失败而失败）；`PATCH` 改 title/body 后同样内联重新嵌入（覆盖向量行）；Web UI 编辑（`/ui/memories/{id}/edit`）与版本回滚（`/ui/memories/{id}/rollback`）在写成功后同样内联重嵌（失败仅 warn，不阻断 303 重定向）；`POST /api/memories/upsert-by-source`（watch 同步，服务端 mtime 仲裁）在 add/update 后同样内联嵌入（同内容 no-op 与陈旧拒更新两分支内容未变、不重嵌）；dream 编码级与升级级每条记忆 add 后 `tokio::spawn` 后台嵌入（批处理不串行等嵌入）。嵌入文本 = `title + 空行 + body`。
 
 **回填**：历史记忆与嵌入失败漏掉的行用 `lingtai embed` 补齐（幂等，可重复执行）：
@@ -330,7 +337,7 @@ lingtai eval --embedding-url http://127.0.0.1:11434/v1 --embedding-model bge-m3 
 
 **两子集的设计含义（R-M11-4）**：纯 BM25 态下**改写子集 recall ≈ 0 是设计使然**——它是"混合增益的零点"：同一 seed 跑两轮（无 `--embedding-*` vs 有），改写子集 recall 的差值就是**向量召回带来的净增益**；词法子集则验证关键词路径没有被混合融合（RRF、加权、精排）拖坏。框架自检已进 cargo 测试（`tests/eval_selfcheck.rs`：suite=10 纯 BM25 态，词法 recall ≥ 0.9 + 改写 ≤ 0.1 + 同 seed 指标逐字节复现）。
 
-**输出**：表格（缺省）或 `--json`（报告含 `suite/seed/mode/queries/corpus/vectors/k/subsets.{lexical,paraphrase,all}/scope_prefix_ok`）。`mode = embedding(<model>)` 时若 `vectors = 0`，说明嵌入端点未真正生效（add 内联嵌入失败），改写子集读数没有增益意义——表格模式会给出提示行。
+**输出**：表格（缺省）或 `--json`（报告含 `suite/seed/adopt/mode/queries/corpus/vectors/k/subsets.{lexical,paraphrase,all}/scope_prefix_ok`；`adopt` = M17 `--adopt` 值，缺省 0）。`mode = embedding(<model>)` 时若 `vectors = 0`，说明嵌入端点未真正生效（add 内联嵌入失败），改写子集读数没有增益意义——表格模式会给出提示行。
 
 **调优指南：用 eval 对比配置效果**
 
@@ -376,6 +383,21 @@ eval 的价值在于**同 seed、同数据、只变一个配置维度**的 A/B �
    取舍要点：① eval 全局最优是 0/0（每项指标最佳），但**冻结 accept-m5 §1** 验收「缺省 recency 加权在位」（启动日志 + 同分平手重排，w_r=0 即 FAIL）——冻结兼容域内取最优 **0.1/0**；② 伤害主要来自 w_c（confidence 因子把 RRF 共识序打散：0.1 即压词法 R@5 至 0.839），w_r=0.1 近乎无害（词法 R@5 −0.067，改写 MRR +0.021 在 seed 噪声内）；③ 权重全关下 k ∈ {1,60,600} 读数持平（±0.008），60 保留；④ **k × 权重交互**是 M11 终审所见「k=600 recall 塌陷」的真因——k 拉大压缩 RRF 分数带，权重杠杆相对放大（0.2/0.2 + k=600 改写 R@5 塌到 0.412）：调 k 时权重必须同屏看。
 
    判读口径：recall@k 对加权**不敏感是正常的**（加权只重排不扩召回，R-M5-3），要看的是 MRR 与小 k 档（R@5）的相对变化；纯 BM25 态下词法查询只命中 gold（语料按关键词干净构造），加权读数面是**混合检索态**。若改写子集 MRR 在加权开时反降，说明 w_r / w_c 压过了向量相似度本征序，回调（同一 env 变量注入再测）。坏 TOML 表现为临时 serve 启动失败（就绪超时，错误信息带 serve.log 尾部）。
+
+3. **recency 采纳 A/B（`--adopt N` 度量轨，M17）**：`recency_weight` 此前无差异可读——eval 语料播种后全部记忆零访问历史（`last_accessed_at` 全 NULL，recency 因子数学 no-op）。`lingtai eval --adopt <N>`（缺省 0 = 零漂移）在种子完成后、首条评测查询之前，对**每个查询 gold 集前 N 条**发 `GET /api/memories/{id}` 触服务端 touch（get 底账语义），给 gold 注入行为历史，使 `[search]` recency 旋钮首次可在「有人访问过」的数据上 A/B；stderr 打一行 `adoption injected: X items (gold 前 N 条/查询)`，`--json` 报告新增 `adopt` 字段（既有键不变）。**纯 eval 度量轨**——生产零新旋钮，`recency_weight` 生产缺省沿 M12 校准 0.1 不动（R-M12-5 冻结兼容域；是否调整留矩阵数据说话）：
+
+   ```bash
+   # 采纳矩阵：recency_weight × {0, 0.1, 0.3}（× --adopt 3 vs 缺省 0 两臂）
+   # 需真实 embedding 端点——recency 读数面是混合检索态
+   for w in 0 0.1 0.3; do
+     LINGTAI_EVAL_EXTRA_TOML=$'[search]\nrecency_weight = '"$w"'\n' \
+       lingtai eval --suite synth-zh-100 --seed 42 --adopt 3 --json \
+       --embedding-url http://127.0.0.1:11434/v1 --embedding-model bge-m3 \
+       > /tmp/adopt-w$w.json
+   done
+   ```
+
+   判读注记：recency 衰减为天粒度（τ=30 天），单次 eval 内全部 touch 同落当日桶——差分信号是 gold 前缀条目 `last_accessed_at` 的有/无（当日访问 exp(-Δ/τ) ≈ 1 满额加成 vs 无信号不加成）；语料异质化每第 3 条已 GET，是两臂同在的均匀底噪。
 
    通用法：**一次只动一个参数，同 seed 跑两轮，diff `--json` 输出**——这就是 eval 校准全部检索魔法数字的工作流。
 
