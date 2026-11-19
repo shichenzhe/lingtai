@@ -147,6 +147,230 @@ async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
+async fn body_string(resp: axum::http::Response<Body>) -> String {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+/// 页面里挖首个 64 位 hex 串（建号/重置响应的 token 一次性横幅）。
+fn extract_token_hex(html: &str) -> String {
+    let mut run = String::new();
+    for c in html.chars().chain([' ']) {
+        if c.is_ascii_hexdigit() && c.is_ascii_lowercase() || c.is_ascii_digit() {
+            run.push(c);
+            if run.len() == 64 {
+                return run;
+            }
+        } else {
+            run.clear();
+        }
+    }
+    panic!(
+        "页面未找到 64 位 hex token：{}",
+        &html[..html.len().min(400)]
+    );
+}
+
+/// UI cookie 通道头（bootstrap 超管）。
+fn ui_root() -> Vec<(String, String)> {
+    vec![("cookie".to_string(), format!("lingtai_auth={BOOTSTRAP}"))]
+}
+
+/// UI 表单 POST 头（cookie + form content-type）。
+fn ui_root_form() -> Vec<(String, String)> {
+    vec![
+        ("cookie".to_string(), format!("lingtai_auth={BOOTSTRAP}")),
+        (
+            "content-type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        ),
+    ]
+}
+
+// ---- UI /users 管理页（Task B；零 JS、token 一次性显示、PRG） ----
+
+/// 页面骨架（列表四列 + 建号表单 + 行内操作）；建号经表单 → token
+/// **仅此一次**显示（再 GET 不出现）且可用；重置同理（旧 token 401）；
+/// 禁用/启用/删除走 303 PRG，状态列如实反映。
+#[tokio::test]
+async fn users_ui_page_create_reset_and_token_shown_once() {
+    let dir = DataDir::new();
+    let (app, _lt) = test_app(dir.path());
+
+    // GET：列表 + 建号表单在位
+    let resp = req(&app, "GET", "/users", &ui_root(), "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_string(resp).await;
+    assert!(html.contains("action=\"/ui/users/create\""), "建号表单在位");
+    assert!(html.contains("name=\"username\"") && html.contains("name=\"is_admin\""));
+    assert!(html.contains("暂无账号"), "空表提示");
+
+    // 表单建号（普通用户，不勾 is_admin）→ 200 响应页一次性显示 token
+    let resp = req(
+        &app,
+        "POST",
+        "/ui/users/create",
+        &ui_root_form(),
+        "username=bob",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "建号成功以 200 页回显 token");
+    let html = body_string(resp).await;
+    assert!(html.contains("仅此一次"), "明示一次性：{html:.200}");
+    let tok = extract_token_hex(&html);
+    assert_eq!(tok.len(), 64, "服务端生成 64 hex");
+    assert_eq!(
+        bearer(&app, &tok, "GET", PROBE, "").await.status(),
+        StatusCode::OK,
+        "token 可用（普通用户过认证门）"
+    );
+
+    // 再 GET：token 不再出现；bob 行在列表（角色列呈现）
+    let resp = req(&app, "GET", "/users", &ui_root(), "").await;
+    let html = body_string(resp).await;
+    assert!(!html.contains(&tok), "token 仅此一次可见");
+    assert!(html.contains("bob"));
+    assert!(html.contains("普通"), "is_admin=false → 角色列呈现");
+
+    // 重置经表单 → 新 token 一次性显示；旧 token 即 401
+    let resp = req(
+        &app,
+        "POST",
+        "/ui/users/bob/reset-token",
+        &ui_root_form(),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_string(resp).await;
+    assert!(html.contains("仅此一次"));
+    let tok2 = extract_token_hex(&html);
+    assert_ne!(tok2, tok, "重置必须换新 token");
+    assert_eq!(
+        bearer(&app, &tok, "GET", PROBE, "").await.status(),
+        StatusCode::UNAUTHORIZED,
+        "旧 token 重置后即 401"
+    );
+
+    // 禁用 → 303 PRG 回 /users；状态列反映；凭证失效
+    let resp = req(&app, "POST", "/ui/users/bob/disable", &ui_root_form(), "").await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        resp.headers()
+            .get(axum::http::header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/users")
+    );
+    let html = body_string(req(&app, "GET", "/users", &ui_root(), "").await).await;
+    assert!(html.contains("已禁用"), "状态列反映禁用：{html:.200}");
+    assert_eq!(
+        bearer(&app, &tok2, "GET", PROBE, "").await.status(),
+        StatusCode::UNAUTHORIZED,
+        "禁用即凭证失效"
+    );
+    // 已禁行给启用按钮（不给重复禁用）
+    assert!(html.contains("/ui/users/bob/enable"), "启用入口在位");
+    assert!(!html.contains("/ui/users/bob/disable"), "禁用入口退场");
+
+    // 启用 → 303；凭证恢复
+    let resp = req(&app, "POST", "/ui/users/bob/enable", &ui_root_form(), "").await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        bearer(&app, &tok2, "GET", PROBE, "").await.status(),
+        StatusCode::OK,
+        "enable 恢复认证"
+    );
+
+    // 删除 → 303；列表不再含 bob
+    let resp = req(&app, "POST", "/ui/users/bob/delete", &ui_root_form(), "").await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let html = body_string(req(&app, "GET", "/users", &ui_root(), "").await).await;
+    assert!(!html.contains("/ui/users/bob/"), "行随删消失");
+}
+
+/// 权限门 + 导航可见性 + 未认证 302 + XSS 转义 + 锁死横幅（UI 面同判）。
+#[tokio::test]
+async fn users_ui_gate_nav_xss_and_lock_banner() {
+    let dir = DataDir::new();
+    let (app, _lt) = test_app(dir.path());
+    let user_tok = create_user_via_api(&app, "norman", false).await;
+    let user_cookie = vec![("cookie".to_string(), format!("lingtai_auth={user_tok}"))];
+    let user_form = vec![
+        ("cookie".to_string(), format!("lingtai_auth={user_tok}")),
+        (
+            "content-type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        ),
+    ];
+
+    // 非超管：GET + 五 POST 全 403（HTML 面）
+    let targets: [(&str, &str, &str); 6] = [
+        ("GET", "/users", ""),
+        ("POST", "/ui/users/create", "username=eve"),
+        ("POST", "/ui/users/norman/reset-token", ""),
+        ("POST", "/ui/users/norman/disable", ""),
+        ("POST", "/ui/users/norman/enable", ""),
+        ("POST", "/ui/users/norman/delete", ""),
+    ];
+    for (method, uri, body) in targets {
+        let headers = if method == "GET" {
+            &user_cookie
+        } else {
+            &user_form
+        };
+        let resp = req(&app, method, uri, headers, body).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "非超管 {method} {uri} 应 403"
+        );
+    }
+
+    // 导航：非超管无 /users 入口；超管有（与 /acl 同屏）
+    let html = body_string(req(&app, "GET", "/", &user_cookie, "").await).await;
+    assert!(
+        !html.contains("href=\"/users\""),
+        "非超管导航不得出现 /users"
+    );
+    let html = body_string(req(&app, "GET", "/users", &ui_root(), "").await).await;
+    assert!(html.contains("href=\"/users\""), "超管导航含 /users");
+    assert!(html.contains("href=\"/acl\""), "超管导航仍含 /acl");
+
+    // 未认证（鉴权开态中间件）：UI GET → 302 /login
+    let resp = req(&app, "GET", "/users", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+
+    // XSS：crafted 建号 username 带标签 → 白名单 400 横幅，无活标签
+    let resp = req(
+        &app,
+        "POST",
+        "/ui/users/create",
+        &ui_root_form(),
+        "username=%3Cscript%3Ealert%281%29%3C%2Fscript%3E",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let html = body_string(resp).await;
+    assert!(
+        !html.contains("<script>alert(1)</script>"),
+        "注入不得以活标签出现"
+    );
+    assert!(html.contains("操作失败"), "校验失败以横幅呈现");
+
+    // 最后超管锁死（UI 面）：唯一 is_admin 行禁用 → 409 横幅（非 303）
+    let _root = create_user_via_api(&app, "root", true).await;
+    let resp = req(&app, "POST", "/ui/users/root/disable", &ui_root_form(), "").await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "唯一超管禁用 409 横幅");
+    let html = body_string(resp).await;
+    assert!(html.contains("操作失败"), "横幅形态");
+    assert!(html.contains("root"), "行仍在列表（拒绝无副作用）");
+    // 缺用户：404 横幅
+    let resp = req(&app, "POST", "/ui/users/ghost/disable", &ui_root_form(), "").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
 // ---- 六端点全链 + token 明文永不落库 ----
 
 /// 建号 → 三通道可用；list 无 token_hash；reset 旧 token 401 新 token

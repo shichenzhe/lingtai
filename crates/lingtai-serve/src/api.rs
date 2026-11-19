@@ -1379,7 +1379,7 @@ fn user_mgmt_actor(auth: &Option<Extension<AuthContext>>, headers: &HeaderMap) -
 
 /// 用户审计事件落库（payload 只含目标 username——token 明文永不进事件，
 /// R-M15-1；失败仅 warn 不阻断管理操作——事件是审计旁路，主写已提交）。
-async fn audit_user_event(st: &Arc<AppState>, kind: &str, actor: &str, username: &str) {
+pub(crate) async fn audit_user_event(st: &Arc<AppState>, kind: &str, actor: &str, username: &str) {
     let e = lingtai_core::model::NewEvent {
         kind: kind.to_string(),
         actor: actor.to_string(),

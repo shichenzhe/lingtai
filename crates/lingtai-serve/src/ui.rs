@@ -5,7 +5,10 @@
 //! M7 起统计页 `/stats`（只读：计数分布 + dream 五级最新报告 + 最近
 //! 事件尾部；数据组装复用 [`crate::api::stats_view`]）；
 //! M9-T2 起治理页 `/acl`（超管可视：scope ACL 列表 + 增删改表单，
-//! 303 PRG、零 JS；顶部导航对超管附 `/acl` 链接，见 [`nav_acl_link`]）。
+//! 303 PRG、零 JS；顶部导航对超管附管理链接，见 [`nav_admin_links`]）；
+//! M15 Task B 起账号管理页 `/users`（超管可视：users 表列表 + 建号表单 +
+//! 重置/禁用/启用/删除；token 创建/重置后在结果页**一次性**显示——不走
+//! 303（重定向即丢），再次 GET 不可复得；锁死/校验失败以横幅重渲染）。
 //! M9-T3 起执行面：读页走已认证全局门（跨库搜索/队列/统计，同 REST
 //! 口径——README 治理节）；详情页读 = reader、编辑表单 = writer、状态
 //! 翻转/回滚 = admin，全部按条目 scope 精确判（403 HTML 页
@@ -48,18 +51,27 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/review", get(review))
         .route("/stats", get(stats))
         .route("/acl", get(acl_page))
+        .route("/users", get(users_page))
         .route("/memories/{id}", get(detail))
         .route("/ui/memories/{id}/edit", post(ui_edit))
         .route("/ui/memories/{id}/status", post(ui_set_status))
         .route("/ui/memories/{id}/rollback", post(ui_rollback))
         .route("/ui/acl/set", post(ui_acl_set))
         .route("/ui/acl/delete", post(ui_acl_delete))
+        .route("/ui/users/create", post(ui_users_create))
+        .route(
+            "/ui/users/{username}/reset-token",
+            post(ui_users_reset_token),
+        )
+        .route("/ui/users/{username}/disable", post(ui_users_disable))
+        .route("/ui/users/{username}/enable", post(ui_users_enable))
+        .route("/ui/users/{username}/delete", post(ui_users_delete))
 }
 
-/// 顶部导航是否附 `/acl` 治理链接（M9-T2）：无鉴权模式（无身份注入）
-/// 恒显示——内网信任态，与 ACL 管理端点同口径开放；鉴权模式仅超管
-/// （非超管不见入口，直达 `/acl` 由页内权限门 403）。
-pub(crate) fn nav_acl_link(auth: Option<&AuthContext>) -> bool {
+/// 顶部导航是否附管理链接（`/acl` 治理 + `/users` 账号，M9-T2/M15）：
+/// 无鉴权模式（无身份注入）恒显示——内网信任态，与管理端点同口径开放；
+/// 鉴权模式仅超管（非超管不见入口，直达由页内权限门 403）。
+pub(crate) fn nav_admin_links(auth: Option<&AuthContext>) -> bool {
     auth.map(|c| c.is_super).unwrap_or(true)
 }
 
@@ -128,6 +140,8 @@ form.edit label { display: grid; gap: .25rem; }
 form.edit input, form.edit textarea { font: inherit; padding: .45rem .6rem; box-sizing: border-box; width: 100%; max-width: 32rem; }
 form.inline { display: inline-flex; margin: 0; }
 p.error { border: 1px solid color-mix(in srgb, currentColor 35%, transparent); padding: .6rem .8rem; }
+p.ok-token { border: 1px solid color-mix(in srgb, currentColor 35%, transparent); padding: .6rem .8rem; }
+p.ok-token code { word-break: break-all; }
 h2 { margin-top: 2rem; }
 .hits { list-style: none; padding: 0; }
 .hits li { border-block-end: 1px solid color-mix(in srgb, currentColor 15%, transparent); padding: .8rem 0; }
@@ -140,16 +154,16 @@ table.fields th { width: 8rem; }
 pre.body { white-space: pre-wrap; background: color-mix(in srgb, currentColor 6%, transparent); padding: .8rem; }
 </style>"#;
 
-/// 页面骨架（无 `/acl` 导航链接的形态：`/login` 等无身份页使用）。
+/// 页面骨架（无管理导航链接的形态：`/login`、403 页等无身份页使用）。
 pub(crate) fn page(title: &str, body: &str) -> String {
-    page_with_acl(title, body, false)
+    page_with_admin(title, body, false)
 }
 
-/// 页面骨架（完整形态）：`acl_link` 时顶部导航附 `/acl` 治理链接
-/// （取值见 [`nav_acl_link`]——超管或无鉴权信任态）。
-pub(crate) fn page_with_acl(title: &str, body: &str, acl_link: bool) -> String {
-    let acl_nav = if acl_link {
-        "<a href=\"/acl\">ACL</a>"
+/// 页面骨架（完整形态）：`admin_nav` 时顶部导航附 `/acl` 治理与 `/users`
+/// 账号管理链接（取值见 [`nav_admin_links`]——超管或无鉴权信任态）。
+pub(crate) fn page_with_admin(title: &str, body: &str, admin_nav: bool) -> String {
+    let admin = if admin_nav {
+        "<a href=\"/acl\">ACL</a><a href=\"/users\">用户</a>"
     } else {
         ""
     };
@@ -157,7 +171,7 @@ pub(crate) fn page_with_acl(title: &str, body: &str, acl_link: bool) -> String {
         "<!doctype html>\n<html lang=\"zh\">\n<head>\n<meta charset=\"utf-8\">\n\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
 <title>{}</title>{STYLE}\n</head>\n<body>\n\
-<nav class=\"top\"><a href=\"/\">搜索</a><a href=\"/review\">审核队列</a><a href=\"/stats\">统计</a>{acl_nav}</nav>\n{}\n</body>\n</html>\n",
+<nav class=\"top\"><a href=\"/\">搜索</a><a href=\"/review\">审核队列</a><a href=\"/stats\">统计</a>{admin}</nav>\n{}\n</body>\n</html>\n",
         html_escape(title),
         body
     )
@@ -197,10 +211,10 @@ async fn home(
         html_escape(&q),
         results
     );
-    Html(page_with_acl(
+    Html(page_with_admin(
         "灵台 · 记忆",
         &body,
-        nav_acl_link(auth.as_deref()),
+        nav_admin_links(auth.as_deref()),
     ))
     .into_response()
 }
@@ -319,10 +333,10 @@ async fn review(State(st): State<Arc<AppState>>, auth: Option<Extension<AuthCont
         render_queue(&pending_rows, "暂无待审核记忆。", false),
         render_queue(&conflicts, "暂无矛盾记忆。", true),
     );
-    Html(page_with_acl(
+    Html(page_with_admin(
         "审核队列 · 灵台",
         &body,
-        nav_acl_link(auth.as_deref()),
+        nav_admin_links(auth.as_deref()),
     ))
     .into_response()
 }
@@ -388,10 +402,10 @@ async fn stats(State(st): State<Arc<AppState>>, auth: Option<Extension<AuthConte
         Ok(v) => v,
         Err(e) => return crate::api::error_response(e),
     };
-    Html(page_with_acl(
+    Html(page_with_admin(
         "统计 · 灵台",
         &render_stats(&view),
-        nav_acl_link(auth.as_deref()),
+        nav_admin_links(auth.as_deref()),
     ))
     .into_response()
 }
@@ -466,7 +480,7 @@ async fn detail(
     auth: Option<Extension<AuthContext>>,
     Path(id): Path<String>,
 ) -> Response {
-    let acl_link = nav_acl_link(auth.as_deref());
+    let acl_link = nav_admin_links(auth.as_deref());
     let guard = match guard_of(&st, auth).await {
         Ok(g) => g,
         Err(resp) => return resp,
@@ -477,7 +491,7 @@ async fn detail(
 
 /// 详情页渲染（GET 与 POST 错误路径共用）。`error` 非空时页首给错误横幅、
 /// 状态码 400；记忆不存在 → 既有 404 页。`acl_link` 为顶部导航标志
-/// （[`nav_acl_link`]）。`guard`（M9-T3）：条目在场时按其 scope 判
+/// （[`nav_admin_links`]）。`guard`（M9-T3）：条目在场时按其 scope 判
 /// reader——越权给 [`ui_forbidden`]；POST 路径各自先判写权限，此处为
 /// 共享渲染的兜底复检（快照已取，零额外 IO）；`None` 跳过（无鉴权态）。
 async fn detail_response(
@@ -543,7 +557,7 @@ async fn detail_response(
     };
     (
         code,
-        Html(page_with_acl(&format!("{title} · 灵台"), &body, acl_link)),
+        Html(page_with_admin(&format!("{title} · 灵台"), &body, acl_link)),
     )
         .into_response()
 }
@@ -552,7 +566,7 @@ async fn detail_response(
 fn not_found_response(acl_link: bool) -> Response {
     (
         StatusCode::NOT_FOUND,
-        Html(page_with_acl(
+        Html(page_with_admin(
             "未找到 · 灵台",
             "<h1>未找到该记忆</h1>\n<p><a href=\"/\">← 返回搜索</a></p>",
             acl_link,
@@ -727,7 +741,7 @@ async fn ui_edit(
     auth: Option<Extension<AuthContext>>,
     Form(f): Form<EditForm>,
 ) -> Response {
-    let acl_link = nav_acl_link(auth.as_deref());
+    let acl_link = nav_admin_links(auth.as_deref());
     let guard = match guard_of(&st, auth).await {
         Ok(g) => g,
         Err(resp) => return resp,
@@ -817,7 +831,7 @@ async fn ui_set_status(
     auth: Option<Extension<AuthContext>>,
     Form(f): Form<StatusForm>,
 ) -> Response {
-    let acl_link = nav_acl_link(auth.as_deref());
+    let acl_link = nav_admin_links(auth.as_deref());
     let guard = match guard_of(&st, auth).await {
         Ok(g) => g,
         Err(resp) => return resp,
@@ -870,7 +884,7 @@ async fn ui_rollback(
     auth: Option<Extension<AuthContext>>,
     Form(f): Form<RollbackForm>,
 ) -> Response {
-    let acl_link = nav_acl_link(auth.as_deref());
+    let acl_link = nav_admin_links(auth.as_deref());
     let guard = match guard_of(&st, auth).await {
         Ok(g) => g,
         Err(resp) => return resp,
@@ -995,7 +1009,11 @@ personal:&lt;user&gt; 仅本人 admin，其余用户无权限；team:* 及其余
     };
     (
         code,
-        Html(page_with_acl("scope ACL · 灵台", &body, nav_acl_link(auth))),
+        Html(page_with_admin(
+            "scope ACL · 灵台",
+            &body,
+            nav_admin_links(auth),
+        )),
     )
         .into_response()
 }
@@ -1054,6 +1072,336 @@ async fn ui_acl_delete(
         Ok(()) => Redirect::to("/acl").into_response(),
         Err(e) => crate::api::error_response(e),
     }
+}
+
+// ---- M15 Task B：/users 账号管理页（超管可视；零 JS；token 一次性显示） ----
+
+/// GET /users：账号列表（username/角色/created/状态）+ 建号表单 + 行内
+/// 重置/禁用/启用/删除。权限门同 REST（仅超管；无鉴权信任态放行），
+/// 非超管 403 页（导航不给出入口，直达者同样拦下）。
+async fn users_page(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    if crate::auth::user_management_denied(auth.as_deref()).is_some() {
+        return users_forbidden_response();
+    }
+    users_page_response(&st, auth.as_deref(), None, None).await
+}
+
+/// 403 页（UI 面的用户管理拒绝；与 REST 的 JSON 403 同判不同皮）。
+fn users_forbidden_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Html(page(
+            "无权限 · 灵台",
+            "<h1>403 · 需要账号管理权限</h1>\n             <p>用户账号管理仅限超管（users 表 <code>is_admin</code> 账号，\n             或 bootstrap token 持有者）。</p>\n             <p><a href=\"/\">← 返回搜索</a></p>",
+        )),
+    )
+        .into_response()
+}
+
+/// 页面渲染（GET 与 POST 结果共用）：`notice` =（状态码， 横幅文案）——
+/// 校验失败/锁死/缺用户等以横幅重渲染（不走 303，文案留在当场）；
+/// `token` = Some((username, token)) 时**一次性** token 横幅（明示仅此
+/// 一次可见——token 不落任何持久层，刷新/再 GET 即不可复得，错过只能
+/// 重置）。所有动态文本经 [`html_escape`]。
+async fn users_page_response(
+    st: &Arc<AppState>,
+    auth: Option<&AuthContext>,
+    notice: Option<(StatusCode, String)>,
+    token: Option<(&str, &str)>,
+) -> Response {
+    let rows = match st.lt.store.list_users().await {
+        Ok(r) => r,
+        Err(e) => return crate::api::error_response(e),
+    };
+    let banner = match &notice {
+        Some((_, msg)) => format!("<p class=\"error\">操作失败：{}</p>\n", html_escape(msg)),
+        None => String::new(),
+    };
+    let token_banner = match token {
+        Some((username, tok)) => format!(
+            "<p class=\"ok-token\">账号 <strong>{}</strong> 的 token（<strong>仅此一次可见</strong>，\n\
+             明文不再展示、不落库——请立即复制分发；错过只能重置）：<code>{}</code></p>\n",
+            html_escape(username),
+            html_escape(tok)
+        ),
+        None => String::new(),
+    };
+    let mut table = String::from(
+        "<h2>账号列表</h2>\n<table class=\"fields\">\n\
+         <tr><th>username</th><th>角色</th><th>创建时间</th><th>状态</th><th>操作</th></tr>\n",
+    );
+    if rows.is_empty() {
+        table = String::from(
+            "<h2>账号列表</h2>\n<p class=\"meta\">暂无账号——bootstrap 超管（[server] auth_token）\n\
+             不入 users 表；首个账号由下方表单创建。</p>\n",
+        );
+    }
+    for u in &rows {
+        let inline = |action: &str, label: &str| {
+            format!(
+                "<form class=\"inline\" method=\"post\" action=\"/ui/users/{u}/{action}\">\n\
+                 <button type=\"submit\">{label}</button>\n</form>\n",
+                u = html_escape(&u.username),
+                action = html_escape(action),
+                label = html_escape(label),
+            )
+        };
+        // 状态列 + 状态操作按当前态二选一（禁用行给启用入口，反之亦然）；
+        // 重置/删除恒在。is_admin 行受最后超管锁死保护（core 单语句判定）。
+        let (state, flip) = if u.disabled_at.is_some() {
+            ("已禁用", inline("enable", "启用"))
+        } else {
+            ("启用中", inline("disable", "禁用"))
+        };
+        let role = if u.is_admin { "超管" } else { "普通" };
+        table.push_str(&format!(
+            "<tr><td>{}</td><td>{role}</td><td>{}</td><td>{state}</td>\n\
+             <td>{}{}{}</td></tr>\n",
+            html_escape(&u.username),
+            html_escape(&u.created_at),
+            inline("reset-token", "重置 token"),
+            flip,
+            inline("delete", "删除"),
+        ));
+    }
+    if !rows.is_empty() {
+        table.push_str("</table>\n");
+    }
+    let form = "<h2>新建账号</h2>\n\
+<form class=\"edit\" method=\"post\" action=\"/ui/users/create\">\n\
+<label>username（白名单 [a-z0-9][a-z0-9_-]{0,31}；保留名 default 不可用）\n\
+<input type=\"text\" name=\"username\" required></label>\n\
+<label><input type=\"checkbox\" name=\"is_admin\"> 超管（is_admin——旁路一切 scope ACL）</label>\n\
+<button type=\"submit\">创建账号</button>\n</form>\n\
+<p class=\"meta\">创建/重置的 token 由服务端生成（64 位 hex），仅在结果页显示一次\n\
+（明文不落库、不进日志与事件）；username 白名单同 REST POST /api/users。</p>\n";
+    let body = format!("{banner}{token_banner}<h1>用户账号</h1>\n{table}{form}");
+    let code = notice.map(|(c, _)| c).unwrap_or(StatusCode::OK);
+    (
+        code,
+        Html(page_with_admin(
+            "用户账号 · 灵台",
+            &body,
+            nav_admin_links(auth),
+        )),
+    )
+        .into_response()
+}
+
+/// UI 用户管理操作的审计 actor：有身份 → `human:<user>`（token 解析为准，
+/// R-M9-5 同口径）；无鉴权信任态 → `human:ui`（UI 表单惯例显示名）。
+fn users_actor(auth: Option<&AuthContext>) -> String {
+    auth.map(|c| format!("human:{}", c.user))
+        .unwrap_or_else(|| UI_ACTOR.to_string())
+}
+
+/// 目标用户前置读取：Some(404 横幅渲染)（缺行）/ Some(500)（读失败）/
+/// None（行在——交调用方继续）。
+async fn users_target_missing(
+    st: &Arc<AppState>,
+    auth: Option<&AuthContext>,
+    username: &str,
+) -> Option<Response> {
+    match st.lt.store.get_user(username).await {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(
+            users_page_response(
+                st,
+                auth,
+                Some((StatusCode::NOT_FOUND, format!("用户 {username:?} 不存在"))),
+                None,
+            )
+            .await,
+        ),
+        Err(e) => Some(crate::api::error_response(e)),
+    }
+}
+
+#[derive(Deserialize)]
+struct UserCreateForm {
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    is_admin: String,
+}
+
+/// POST /ui/users/create：建号（token 在结果页一次性显示——不走 303，
+/// 重定向会丢 token）；校验同 REST（[`crate::api::user_create_validate`]），
+/// 失败/同名以横幅重渲染（400/409）；审计 `user.created`。
+async fn ui_users_create(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Form(f): Form<UserCreateForm>,
+) -> Response {
+    if crate::auth::user_management_denied(auth.as_deref()).is_some() {
+        return users_forbidden_response();
+    }
+    let username = match crate::api::user_create_validate(&f.username) {
+        Ok(u) => u,
+        Err(msg) => {
+            return users_page_response(
+                &st,
+                auth.as_deref(),
+                Some((StatusCode::BAD_REQUEST, msg)),
+                None,
+            )
+            .await;
+        }
+    };
+    // 同名先查（409 指引）；库级 PK 为并发兜底（REST 同口径）
+    match st.lt.store.get_user(&username).await {
+        Ok(Some(_)) => {
+            return users_page_response(
+                &st,
+                auth.as_deref(),
+                Some((
+                    StatusCode::CONFLICT,
+                    format!("用户 {username:?} 已存在（重置 token 可替代重建）"),
+                )),
+                None,
+            )
+            .await;
+        }
+        Ok(None) => {}
+        Err(e) => return crate::api::error_response(e),
+    }
+    // 服务端生成 token：明文只进本响应（一次性），库里只落 sha256 hex
+    let token = crate::auth::generate_user_token();
+    let hash = crate::auth::sha256_hex(&token);
+    let is_admin = !f.is_admin.trim().is_empty(); // 勾选框：on / 缺省空
+    if let Err(e) = st.lt.store.create_user(&username, &hash, is_admin).await {
+        return crate::api::error_response(e);
+    }
+    let actor = users_actor(auth.as_deref());
+    crate::api::audit_user_event(&st, crate::api::USER_EVENT_CREATED, &actor, &username).await;
+    users_page_response(&st, auth.as_deref(), None, Some((&username, &token))).await
+}
+
+/// POST /ui/users/{u}/reset-token：换新 token（旧即失效；结果页一次性
+/// 显示）；缺用户 404 横幅；审计 `user.token_reset`。
+async fn ui_users_reset_token(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path(username): Path<String>,
+) -> Response {
+    if crate::auth::user_management_denied(auth.as_deref()).is_some() {
+        return users_forbidden_response();
+    }
+    if let Some(resp) = users_target_missing(&st, auth.as_deref(), &username).await {
+        return resp;
+    }
+    let token = crate::auth::generate_user_token();
+    let hash = crate::auth::sha256_hex(&token);
+    if let Err(e) = st.lt.store.set_user_token_hash(&username, &hash).await {
+        return crate::api::error_response(e);
+    }
+    let actor = users_actor(auth.as_deref());
+    crate::api::audit_user_event(&st, crate::api::USER_EVENT_TOKEN_RESET, &actor, &username).await;
+    users_page_response(&st, auth.as_deref(), None, Some((&username, &token))).await
+}
+
+/// POST /ui/users/{u}/disable：软禁用（最后超管锁死由 core 单语句判定，
+/// 拒绝 → 409 横幅）；成功 303 PRG 回 /users；审计 `user.disabled`。
+async fn ui_users_disable(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path(username): Path<String>,
+) -> Response {
+    if crate::auth::user_management_denied(auth.as_deref()).is_some() {
+        return users_forbidden_response();
+    }
+    if let Some(resp) = users_target_missing(&st, auth.as_deref(), &username).await {
+        return resp;
+    }
+    let applied = match st.lt.store.disable_user_guard_last_admin(&username).await {
+        Ok(b) => b,
+        Err(e) => return crate::api::error_response(e),
+    };
+    if !applied {
+        return users_page_response(
+            &st,
+            auth.as_deref(),
+            Some((
+                StatusCode::CONFLICT,
+                format!(
+                    "拒绝移除最后一个超管账号 {username:?}（bootstrap \"default\" 是配置身份\
+                     不入 users 表，但库内至少保留一个超管行——请先创建第二个超管）"
+                ),
+            )),
+            None,
+        )
+        .await;
+    }
+    let actor = users_actor(auth.as_deref());
+    crate::api::audit_user_event(&st, crate::api::USER_EVENT_DISABLED, &actor, &username).await;
+    Redirect::to("/users").into_response()
+}
+
+/// POST /ui/users/{u}/enable：恢复路径恒放行（锁死例外）；303 PRG；
+/// 审计 `user.enabled`。
+async fn ui_users_enable(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path(username): Path<String>,
+) -> Response {
+    if crate::auth::user_management_denied(auth.as_deref()).is_some() {
+        return users_forbidden_response();
+    }
+    if let Some(resp) = users_target_missing(&st, auth.as_deref(), &username).await {
+        return resp;
+    }
+    if let Err(e) = st.lt.store.set_user_disabled(&username, false).await {
+        return crate::api::error_response(e);
+    }
+    let actor = users_actor(auth.as_deref());
+    crate::api::audit_user_event(&st, crate::api::USER_EVENT_ENABLED, &actor, &username).await;
+    Redirect::to("/users").into_response()
+}
+
+/// POST /ui/users/{u}/delete：物理删 + scope_acl 级联清理（最后超管锁死
+/// 同 disable——core 单语句判定，拒绝 → 409 横幅）；303 PRG；审计
+/// `user.deleted`。
+async fn ui_users_delete(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path(username): Path<String>,
+) -> Response {
+    if crate::auth::user_management_denied(auth.as_deref()).is_some() {
+        return users_forbidden_response();
+    }
+    if let Some(resp) = users_target_missing(&st, auth.as_deref(), &username).await {
+        return resp;
+    }
+    let deleted = match st
+        .lt
+        .store
+        .delete_user_cascade_guard_last_admin(&username)
+        .await
+    {
+        Ok(b) => b,
+        Err(e) => return crate::api::error_response(e),
+    };
+    if !deleted {
+        return users_page_response(
+            &st,
+            auth.as_deref(),
+            Some((
+                StatusCode::CONFLICT,
+                format!(
+                    "拒绝移除最后一个超管账号 {username:?}（bootstrap \"default\" 是配置身份\
+                     不入 users 表，但库内至少保留一个超管行——请先创建第二个超管）"
+                ),
+            )),
+            None,
+        )
+        .await;
+    }
+    let actor = users_actor(auth.as_deref());
+    crate::api::audit_user_event(&st, crate::api::USER_EVENT_DELETED, &actor, &username).await;
+    Redirect::to("/users").into_response()
 }
 
 #[cfg(test)]

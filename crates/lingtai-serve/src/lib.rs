@@ -1357,7 +1357,8 @@ mod tests {
     }
 
     /// `[auth]` 段启动报错（R-M15-3）：文案含迁移指引关键词——已移除声明、
-    /// bootstrap 超管入口、POST /api/users 重建路径、README 指引；段缺失
+    /// bootstrap 超管入口、POST /api/users 重建路径、UI /users 页（Task B
+    /// 落地后该指引真实可走——启动指引文案自愈确认）、README 指引；段缺失
     /// 时该检查静默通过（鉴权关态不受扰）。
     #[test]
     fn reject_removed_auth_section_message_guides_migration() {
@@ -1373,6 +1374,7 @@ mod tests {
             "已移除",
             "auth_token",
             "POST /api/users",
+            "UI /users 页",
             "README",
         ] {
             assert!(msg.contains(kw), "报错应含指引关键词 {kw:?}：{msg}");
