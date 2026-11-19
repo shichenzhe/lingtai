@@ -324,11 +324,16 @@ EOF
     if [ "$PG_RESTORE_OK" = 1 ]; then
       PG_RDB="lingtai_accept_restore_$$"
       RST_DSN="${PG_DSN%/*}/$PG_RDB"
+      # F1（task-B review）：pg_restore 的 argv 不带密码——与 pg.rs
+      # strip_dsn_password + PGPASSWORD env 教义对齐（argv 对 ps 全员可见，
+      # env 只对本机进程可见）。无密码段 DSN 时 PGPASSWORD 为空串等价未设。
+      RST_DSN_CLEAN=$(printf '%s' "$RST_DSN" | sed -E 's#(://[^:/@]+):[^@]*@#\1@#')
+      RST_PW=$(printf '%s' "$RST_DSN" | sed -nE 's#^[a-z+]+://[^:/@]+:([^@]*)@.*$#\1#p')
       PGCONNECT_TIMEOUT=10 psql "$PG_DSN" -v ON_ERROR_STOP=1 -c "CREATE DATABASE $PG_RDB" \
         >/dev/null 2>"$WORK/psql-rcreate.log" \
         || { echo "FAIL(B 灾备冒烟): 自建恢复目标库 ${PG_RDB} 失败"; cat "$WORK/psql-rcreate.log" >&2; exit 1; }
       set +e
-      "${PG_RESTORE_BIN:-pg_restore}" --dbname "$RST_DSN" --no-owner --no-privileges \
+      PGPASSWORD="$RST_PW" "${PG_RESTORE_BIN:-pg_restore}" --dbname "$RST_DSN_CLEAN" --no-owner --no-privileges \
         "$SNAP_B" >"$WORK/pg-restore.log" 2>&1
       RST_RC=$?
       set -e
