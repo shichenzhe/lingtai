@@ -645,7 +645,13 @@ curl -X POST -H "Authorization: Bearer <超管token>" -H "Content-Type: applicat
 | `POST /api/users/{u}/disable` / `enable` | 软禁用（认证即时失效）/ 启用（恢复路径，恒放行） |
 | `DELETE /api/users/{u}` | 物理删 + 该用户的 scope_acl 行级联清理（memories/events 软数据不动）→ 204 |
 
-- **最后超管锁死**（R-M15-4）：对最后一个 `is_admin=true` 的 users 行执行 disable/delete 一律 409 拒绝（enable 例外——恢复路径恒放行；reset 非移除路径恒允许）。bootstrap "default" 是配置身份不入 users 表 = 新库永远有兜底入口；库内至少保留一个超管行是账号体系完整性要求。锁死计数含已禁用的超管行。
+**Web UI `/users` 页**（顶部导航「用户」链接，仅超管可见；零 JS、html_escape 全覆盖）：上表全部能力的表单化——账号列表（username/角色/创建时间/状态）+ 新建账号表单（username + `is_admin` 勾选）+ 逐行「重置 token / 禁用|启用 / 删除」按钮。禁用/启用/删除走 303 PRG 回本页；**建号与重置的 token 在结果页一次性显示**（横幅明示"仅此一次可见"，不走重定向——刷新即失，错过只能重置）；校验失败/同名/缺用户/最后超管锁死以横幅就地呈现（400/409/404）。非超管访问 → 403 HTML 页（导航亦不显示入口）；无鉴权模式下与 `/acl` 同口径开放（信任态）。
+
+<!-- 截图位：/users 管理页（账号列表 + 建号表单 + 一次性 token 横幅）——
+     建议占位：超管登录态整页截图，token 横幅以示例账号呈现（真实 token
+     勿入图）；与 /acl 页同风格（零 JS 表单 + 内嵌样式） -->
+
+- **最后超管锁死**（R-M15-4）：对最后一个 `is_admin=true` 的 users 行执行 disable/delete 一律 409 拒绝（enable 例外——恢复路径恒放行；reset 非移除路径恒允许）。bootstrap "default" 是配置身份不入 users 表 = 新库永远有兜底入口；库内至少保留一个超管行是账号体系完整性要求。锁死计数含已禁用的超管行；判定与写入/删除为**单语句条件 UPDATE/DELETE**（rows_affected 判定，并发语义注记见 trait 文档）。
 - **审计**：五类事件全落 `events`——`user.created` / `user.token_reset` / `user.disabled` / `user.enabled` / `user.deleted`（actor=操作超管 `human:<user>`；payload 只含目标 username，不含 token）。
 - **username 约束**：白名单 `^[a-z0-9][a-z0-9_-]{0,31}$` 沿用（禁冒号——scope 定界符注入面）；保留名 `default` 不可建（bootstrap 超管的固定身份名，占用会造成审计/scope 归属歧义）。
 - **认证路径**：每请求 token → sha256 → users 表等值查（`disabled_at IS NULL` 过滤）→ 身份（`is_admin` = 超管，旁路一切 scope ACL）；bootstrap token 命中 → 超管 "default"。三通道（Bearer / `X-Lingtai-Token` / cookie）与 `?token=` 登录流、401/403 语义、`/mcp` 多用户仅超管全部不变——只换了查表位置。
@@ -655,7 +661,7 @@ curl -X POST -H "Authorization: Bearer <超管token>" -H "Content-Type: applicat
 **从 `[auth]` 配置段迁移（runbook）**：旧配置段承载的账号不自动导入（账号由管理员显式重建，分配动作本身即是审计事件）——
 
 1. serve 配置保留/补上 `[server] auth_token`（bootstrap 超管），**删除 `[auth]` 段**（不删则启动报错，报错文案即本 runbook 指引）；
-2. 启动后以 bootstrap 超管登录 UI（`/?token=<bootstrap>`）或走 REST：`POST /api/users` 按旧 `[auth] tokens` 的 username 清单逐人建号（原 `admins` 列表内的建为 `is_admin=true`），把响应里一次性返回的 token 安全渠道分发给本人；
+2. 启动后以 bootstrap 超管登录 UI（任意页 `?token=<bootstrap>` 换 cookie，顶部导航「用户」进 `/users` 页），或走 REST：`POST /api/users`（或 `/users` 页建号表单）按旧 `[auth] tokens` 的 username 清单逐人建号（原 `admins` 列表内的勾选 `is_admin`），把一次性显示/返回的 token 经安全渠道分发给本人（UI 结果页明示"仅此一次可见"）；
 3. 旧 `[auth]` 段的 token 自此失效（段已删）；成员各自更新 `LINGTAI_TOKEN` / `~/.lingtai/config.toml`；
 4. 原 `personal:<user>` / ACL 授权不受影响（scope_acl 独立成表，用户名不变即延续）。
 
@@ -713,7 +719,7 @@ curl -X DELETE -H "Authorization: Bearer <超管token>" \
      "http://127.0.0.1:8420/api/acl/team:eng?user=bob"                               # 删除（幂等）
 ```
 
-Web UI `/acl` 页（顶部导航「ACL」链接，仅超管可见）：现有授权列表 + 逐行删除 + 新增/更新表单（303 PRG、零 JS，XSS 转义沿用）。非超管访问管理面 → 403（`{"error":"forbidden for scope acl as admin"}`）；无鉴权模式下管理面同既有端点开放（内网信任态）。
+Web UI `/acl` 页（顶部导航「ACL」链接，与「用户」`/users` 同屏，仅超管可见）：现有授权列表 + 逐行删除 + 新增/更新表单（303 PRG、零 JS，XSS 转义沿用）。非超管访问管理面 → 403（`{"error":"forbidden for scope acl as admin"}`）；无鉴权模式下管理面同既有端点开放（内网信任态）。
 
 **开鉴权/调整权限前先审计**：对已运行实例开启多用户鉴权、或调整用户/ACL 前，先 `GET /api/acl` 过一遍全量授权行——确认没有意外授权（他人遗留的 writer/admin 行、拼错的 scope）。PUT 覆盖/DELETE 均幂等，可安全清理；无鉴权模式下该端点同样可读（信任态），升级前审计不留窗口。
 

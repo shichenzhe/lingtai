@@ -1,8 +1,8 @@
 # LingTai（灵台）当前实现方案 — design.md
 
-> **本文档定位**：M1→M14 十四个里程碑落地后的**实现现状全景**（截至 2026-11-19，main @ 057176f）。历史演进与逐项裁决见 `docs/superpowers/specs/2026-11-15-agent-memory-hub-design.md`（权威 spec，含 §12.1–12.10 各里程碑修订）与 `.superpowers/sdd/*/progress.md`（SDD 账本）；本文档回答"系统现在长什么样、怎么部署怎么用、哪些边界是冻结的"。
+> **本文档定位**：M1→M15 十五个里程碑落地后的**实现现状全景**（截至 2026-11-19，main @ d02c744）。历史演进与逐项裁决见 `docs/superpowers/specs/2026-11-15-agent-memory-hub-design.md`（权威 spec，含 §12.1–12.11 各里程碑修订）与 `.superpowers/sdd/*/progress.md`（SDD 账本）；本文档回答"系统现在长什么样、怎么部署怎么用、哪些边界是冻结的"。
 >
-> **快速数字**：4 个 crate + 1 个集成目录；7 张核心表 + 向量表（migrations v1..v7）；REST 18 API 路由 + 10 UI 路由 + MCP 4 工具；CLI 15 个子命令；dream 6 个 pass；554 个测试 / 7 个验收脚本全绿。
+> **快速数字**：4 个 crate + 1 个集成目录；8 张核心表 + 向量表（migrations v1..v8）；REST 19 API 路由 + 17 UI 路由 + MCP 4 工具；CLI 15 个子命令；dream 6 个 pass；596 个测试 / 7 个验收脚本全绿。
 
 ---
 
@@ -69,7 +69,7 @@ serve 缺省端口 **8420**；local 网关 **8421**。watch 的 `interval_secs` 
 
 ## 3. 数据模型
 
-### 3.1 七张核心表（SQLite DDL 权威形态，PG 同形）
+### 3.1 八张核心表（SQLite DDL 权威形态，PG 同形）
 
 ```sql
 memories (
@@ -120,11 +120,18 @@ gen_cache (                       -- v7，M13：服务端生成物缓存（当�
   fingerprint TEXT NOT NULL,      -- FNV-1a 64：所选 N 行 (id,content) 哈希 + N
   updated_at TEXT NOT NULL
 );
+users (                           -- v8，M15：用户账号（token 只存 sha256 hex）
+  username TEXT PRIMARY KEY,      -- 白名单 ^[a-z0-9][a-z0-9_-]{0,31}$（API 写入面收口）
+  token_hash TEXT NOT NULL UNIQUE,-- sha256(token) hex——等值查表即安全查表；明文永不落库
+  is_admin BOOLEAN NOT NULL,      -- 全局超管（旁路一切 scope ACL）
+  created_at TEXT NOT NULL,
+  disabled_at TEXT                -- 软禁用（非空即认证失效；行保留可再启用）
+);
 ```
 
 向量存储（不在核心七表内）：SQLite 侧 `mem_vec` vec0 虚表（v5 迁移建，维度=open 时锁定的 DEFAULT_DIMS=1024，bge-m3 口径）；PG 侧 `memory_vectors`（v4）+ HNSW 索引。
 
-### 3.2 迁移账 v1..v7
+### 3.2 迁移账 v1..v8
 
 | 版本 | 内容 |
 |---|---|
@@ -135,8 +142,9 @@ gen_cache (                       -- v7，M13：服务端生成物缓存（当�
 | v5 | SQLite mem_vec vec0 虚表 |
 | v6 | scope_acl |
 | v7 | gen_cache |
+| v8 | users（M15 账号入库） |
 
-SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手写迁移）。**自愈教义**：connect/open 时版本账 ≥N 而表缺失 → info 日志 + 补建**空表**（幂等；数据不恢复——v6 scope_acl、v7 gen_cache 适用；README 与 spec 均注明）。
+SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手写迁移）。**自愈教义**：connect/open 时版本账 ≥N 而表缺失 → info 日志 + 补建**空表**（幂等；数据不恢复——v6 scope_acl、v7 gen_cache、v8 users 适用；users 空表后由 bootstrap 超管重建账号，README/spec 均注明）。
 
 ### 3.3 记忆状态机与生命周期
 
@@ -161,7 +169,7 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 - `personal:<user>`：**私有默认**——仅本人（及超管）可见可写；显式 ACL 行可开放。
 - `team:<name>`：**认证读者默认**——任何已认证用户可读；写需 writer/admin。
 - 其它（`project:<x>` 等）：同 team 语义。
-- 超管（admins 列表 / auth_token 的 "default"）旁路一切 scope ACL。
+- 超管（users 表 `is_admin` 行 / bootstrap auth_token 的 "default"）旁路一切 scope ACL。
 
 ### 4.2 行级过滤谓词（跨库读收口，M10）
 
@@ -185,17 +193,18 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 
 ## 5. 认证（三形态，逐级增强，向后兼容）
 
-| 形态 | 配置 | 身份 |
+| 形态 | 身份来源 | 身份 |
 |---|---|---|
 | 无鉴权（缺省） | 不写 auth 键 | 全开放（内网信任期；x-lingtai-actor 头仅作显示名） |
-| 单 token | `[server] auth_token = "..."` | 恒映射超管 **"default"** |
-| 多用户 | `[auth] tokens` map + `admins = [...]` | token→username；admins 内为超管，其余普通用户 |
+| bootstrap 单 token | `[server] auth_token = "..."` | 恒映射超管 **"default"**（常量时间比较，不落库） |
+| 多用户（M15 起入库） | users 表（超管经 `POST /api/users` / UI `/users` 建号；`[auth]` 配置段已移除——出现即启动报错附迁移指引） | token → `sha256` 等值查 → username；`is_admin` = 超管旁路；禁用行即时失效 |
 
 - **三通道**：`Authorization: Bearer <t>` / `X-Lingtai-Token: <t>` 头；浏览器任意页 `?token=<t>` 一次即换 **HttpOnly SameSite=Lax** cookie。
-- token 比较走**常量时间**（XOR fold）；同 token 双源配置启动报错；空串 auth_token 启动报错（配置错误不得静默）。
-- username 白名单 `^[a-z0-9][a-z0-9_-]{0,31}$`；token 白名单 `[A-Za-z0-9-._~+/=]`。
+- bootstrap token 比较走**常量时间**（XOR fold），users 表路径是 sha256 等值查（高熵 token 的标准安全查表；空呈递早退省探测）；同 token 双源撞值启动 **warn 不炸**（bootstrap 优先，2^256 理论不可达）；空串 auth_token 启动报错（配置错误不得静默）。
+- username 白名单 `^[a-z0-9][a-z0-9_-]{0,31}$`（禁冒号——scope 定界符）；保留名 `default` 不可建；bootstrap token 白名单 `[A-Za-z0-9-._~+/=]`（用户 token 服务端生成恒 hex，天然合规）。
 - **401（未认证）/ 403（已认证无权）** 语义严格区分。
-- 凭据属部署层：改配置重启生效（不做热加载）。
+- 凭据生效时机：bootstrap 改配置重启；用户 token 建/重置/禁用/启用**即时生效**（无重启）。
+- 管理面（M15）：`/api/users` 六端点 + UI `/users` 页，仅超管；建/重置的 token 一次性返回（明文不落库/日志/事件）；最后超管行 disable/delete 单语句条件拒绝（409，enable 例外恒放行）；五类 `user.*` 审计事件（payload 只含目标 username）。
 - **/mcp 直连**：多用户模式下**仅超管**（普通用户直连 /mcp 会以超管身份绕过 ACL——M9 裁定封死，403）；普通用户 Agent 走 local 网关（8421，持该用户 token 的 REST 身份）或 REST。
 
 ## 6. 检索子系统（hybrid）
@@ -311,7 +320,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 ## 11. 服务接口全景
 
-### 11.1 REST（18 路由，role 矩阵在 api.rs）
+### 11.1 REST（19 路由，role 矩阵在 api.rs）
 
 | 路由 | 方法 | 权限 |
 |---|---|---|
@@ -328,6 +337,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 | `/api/stats` | GET | 已认证 |
 | `/api/l0` | GET | 已认证（[gen] l0=false → 404） |
 | `/api/acl`、`/api/acl/{scope}` | GET / PUT·DELETE | **仅超管** |
+| `/api/users`、`/api/users/{u}/…`（M15） | GET/POST · POST reset-token/disable/enable · DELETE | **仅超管**（建/重置一次性返回 token；最后超管行禁删——单语句条件判定） |
 | `/mcp` | POST | streamable-http MCP（多用户模式仅超管直连） |
 
 ### 11.2 MCP 工具（4 个，wire 冻结）
@@ -336,7 +346,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 ### 11.3 Web UI（零 JS，html_escape 全覆盖）
 
-`/`（home）、`/review`（审核队列）、`/stats`、`/acl`、`/memories/{id}`（详情）+ 5 个 POST（edit/status/rollback/acl-set/acl-delete）+ `/login`。
+`/`（home）、`/review`（审核队列）、`/stats`、`/acl`（M9）、`/users`（M15 账号管理：列表/建号/重置/禁用/启用/删除，token 一次性显示）、`/memories/{id}`（详情）+ 10 个 POST（edit/status/rollback/acl-set/acl-delete/users-create/users-reset-token/users-disable/users-enable/users-delete）+ `/login`。管理入口（`/acl`、`/users`）顶部导航仅超管可见（无鉴权信任态同屏）。
 
 ### 11.4 CLI（15 子命令）
 
@@ -385,9 +395,8 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
 | `server.bind` | `0.0.0.0:8420` | 监听 |
-| `server.auth_token` | 无 | 单 token 超管（可选） |
-| `auth.admins` | 无 | 超管用户名列表 |
-| `auth.tokens.<token>` | 无 | token→username |
+| `server.auth_token` | 无 | bootstrap 超管（可选；users 表多用户的管理通道） |
+| `[auth]`（任意形态，含空段） | — | **已移除（M15）**：出现即启动报错附迁移指引；账号走 users 表（bootstrap 超管经 `POST /api/users` 或 UI `/users` 建号，见 §5） |
 | `storage.data_dir` | `./data` | SQLite 目录/索引/快照 |
 | `storage.backend` | `sqlite` | `postgres` 时须 `[storage.postgres] dsn`（缺失/连不上启动报错**不回退**）+ `max_pool=8` |
 | `backup.strategy/interval_secs/keep` | `snapshot/300/24` | 快照滚动 |
@@ -416,7 +425,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 ## 17. 冻结契约与兼容铁则（动任何东西前必读）
 
-1. **`scripts/accept-m1.sh` 永冻结**（用户契约）；accept-m2..m9 **房冻**——修改须控制器显式授权并记 SDD 账本（R-M10-5 先例唯一例外）。
+1. **`scripts/accept-m1.sh` 永冻结**（用户契约）；accept-m2..m9 **房冻**——修改须控制器显式授权并记 SDD 账本（R-M10-5 先例唯一例外）。**m9 修订记录（R-M15-6，2026-11-19）**：M15 账号入库移除 `[auth]` 配置段后，accept-m9 段 2/3 的三角色账号供给按 R-M10-5 程序修订——固定 token 预置改为 serve 以 `[server] auth_token` 起 bootstrap 超管 + `POST /api/users` 建号（alice `is_admin=true` / bob / carol），token 服务端生成一次性取回；**三角色行为断言原样保留**（仅换账号供给方式），修订处脚本内注释标记 `R-M15-6 修订（M15 账号入库）`；修订授权=用户本轮指令（spec §12.11-8）。
 2. **`config.example.toml` 零生效键**：只许注释（`example_config_effective_keys_frozen` 测试锁定）；sed 目标串 `8420` / `./data` / `interval_secs = 300` 不可触碰。
 3. **MCP wire 稳定**：4 工具签名/参数形状不变（新能力走 REST-only 可选参数——explain、since/until 先例——或 scope 值内语法）。
 4. **M1 行为契约**（accept-m1 锁定）：工具语义、save 返回 ULID（stdout 末行）、审核缺省等。
@@ -425,7 +434,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 ## 18. 测试与验收体系
 
-- **554 测试 / 30 suites**（含 PG 真库参数化等价：`LINGTAI_TEST_PG_DSN` 指向 colima 容器）；关键性质：双后端逐测试等价、恒等式锁定（explain/recall）、行为级断言（wiremock 请求体/计数、库行级、版本链行数、逐字节输出比对）。
+- **596 测试 / 31 suites**（含 PG 真库参数化等价：`LINGTAI_TEST_PG_DSN` 指向 colima 容器；M15 起 serve 多用户夹具全部走 DB 建号——bootstrap 超管经 `POST /api/users`，生产同链路，`AuthIdentities::multi` 静态表已退役）；关键性质：双后端逐测试等价、恒等式锁定（explain/recall）、行为级断言（wiremock 请求体/计数、库行级、版本链行数、逐字节输出比对）。
 - **7 个验收脚本**（`scripts/accept-m1..m9.sh`，m3 挂 `LINGTAI_ACCEPT_PG_DSN`）端到端锁行为。
 - **SDD 流程**（superpowers:subagent-driven-development）：每任务实现者→审查者→修复回合（≤5）→整分支 opus 终审；裁决链（R-XX-N）全部记 `.superpowers/sdd/<plan>/progress.md`——本文档任何条目的"为什么"都在那里。
 - 流程备忘：全量测试跨进程共享 PG 测试库会互 truncate 制造假失败——全量应排队执行。
@@ -445,4 +454,4 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 ---
 
-*维护约定：本文档随里程碑滚动更新（每个 M 完成时同步）；与 spec/README 冲突时以 spec 权威条款为准。生成于 M13 收尾（2026-11-19），对应 main@1956270。*
+*维护约定：本文档随里程碑滚动更新（每个 M 完成时同步）；与 spec/README 冲突时以 spec 权威条款为准。M15 收口同步（2026-11-19），对应 main@d02c744。*

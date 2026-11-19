@@ -15,12 +15,15 @@ bind = "0.0.0.0:8420"
 # 任何 [auth] 段（含空段）都会让 serve 启动报错）。账号现入库（users 表，
 # 迁移 v8），由 bootstrap 超管经管理接口统一创建与分配：
 #   1) 配好 [server] auth_token（bootstrap 超管，恒映射 "default"）并启动；
-#   2) curl -X POST -H "Authorization: Bearer <bootstrap>" -H "Content-Type: application/json" \
+#   2) 浏览器登录 UI（任意页 ?token=<bootstrap> 换 cookie，顶部导航「用户」
+#      进 /users 页表单建号——token 结果页一次性显示），或走 REST：
+#      curl -X POST -H "Authorization: Bearer <bootstrap>" -H "Content-Type: application/json" \
 #        -d '{"username":"alice","is_admin":false}' http://127.0.0.1:8420/api/users
 #      响应一次性返回该用户的 token（服务端生成，明文不落库）；超管账号
 #      同法建（is_admin=true——旁路一切 scope ACL）；
 #   3) 重置/禁用/启用/删除：POST /api/users/{u}/reset-token|disable|enable、
-#      DELETE /api/users/{u}（仅超管；最后一个超管行禁删）。
+#      DELETE /api/users/{u}（仅超管；最后一个超管行禁删——单语句条件
+#      判定，REST/UI 同判）。
 # 从旧 [auth] tokens 迁移：按上法逐人重建账号（不自动导入），随后删除
 # 配置中的 [auth] 段。完整 runbook 与安全说明见 README「安全：Token 鉴权」
 # 节的用户管理小节。
