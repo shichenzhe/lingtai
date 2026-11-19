@@ -3751,6 +3751,60 @@ mod hybrid_tests {
         async fn delete_acl(&self, scope: &str, user: &str) -> anyhow::Result<()> {
             crate::backend::StoreBackend::delete_acl(self.inner.as_ref(), scope, user).await
         }
+        // M15：users DAO trait 扩口（编译期强制补齐）——纯转发，本 mock 只
+        // 注入 touch/list 两类失败
+        async fn find_user_by_token_hash(
+            &self,
+            token_hash: &str,
+        ) -> anyhow::Result<Option<crate::backend::UserRecord>> {
+            crate::backend::StoreBackend::find_user_by_token_hash(self.inner.as_ref(), token_hash)
+                .await
+        }
+        async fn get_user(
+            &self,
+            username: &str,
+        ) -> anyhow::Result<Option<crate::backend::UserRecord>> {
+            crate::backend::StoreBackend::get_user(self.inner.as_ref(), username).await
+        }
+        async fn list_users(&self) -> anyhow::Result<Vec<crate::backend::UserRecord>> {
+            crate::backend::StoreBackend::list_users(self.inner.as_ref()).await
+        }
+        async fn create_user(
+            &self,
+            username: &str,
+            token_hash: &str,
+            is_admin: bool,
+        ) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::create_user(
+                self.inner.as_ref(),
+                username,
+                token_hash,
+                is_admin,
+            )
+            .await
+        }
+        async fn set_user_token_hash(
+            &self,
+            username: &str,
+            token_hash: &str,
+        ) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::set_user_token_hash(
+                self.inner.as_ref(),
+                username,
+                token_hash,
+            )
+            .await
+        }
+        async fn set_user_disabled(&self, username: &str, disabled: bool) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::set_user_disabled(self.inner.as_ref(), username, disabled)
+                .await
+        }
+        async fn delete_user_cascade(&self, username: &str) -> anyhow::Result<u64> {
+            crate::backend::StoreBackend::delete_user_cascade(self.inner.as_ref(), username).await
+        }
+        async fn count_admin_users(&self) -> anyhow::Result<u64> {
+            crate::backend::StoreBackend::count_admin_users(self.inner.as_ref()).await
+        }
         async fn upsert_vector(
             &self,
             memory_id: &str,

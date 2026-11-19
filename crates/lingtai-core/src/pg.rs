@@ -33,7 +33,8 @@ use sqlx::{PgPool, Row};
 
 use crate::backend::{
     AclRow, GenCacheRow, KnnFilter, ReplaceKind, Role, ScopeSel, ScopeView, StatsCounts,
-    StoreBackend, TimeRange, TranscriptUpsert, VersionRow, ensure_acl_input,
+    StoreBackend, TimeRange, TranscriptUpsert, UserRecord, VersionRow, ensure_acl_input,
+    ensure_user_exists,
 };
 use crate::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
@@ -42,8 +43,8 @@ use crate::model::{
 use crate::sqlite::{SnapshotRow, illegal_archived_msg, memory_snapshot_json, new_ulid};
 
 /// 当前 schema 版本（`schema_migrations` 最大已应用版本，与 SQLite
-/// [`crate::sqlite::SCHEMA_VERSION`] 同步 = 7）。
-pub const SCHEMA_VERSION: i64 = 7;
+/// [`crate::sqlite::SCHEMA_VERSION`] 同步 = 8）。
+pub const SCHEMA_VERSION: i64 = 8;
 
 /// memories 表查询列（与 [`row_to_memory`] 的列名对应）。
 const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
@@ -155,6 +156,18 @@ const MIGRATE_V7: &str = "CREATE TABLE IF NOT EXISTS gen_cache (
       updated_at  TEXT NOT NULL
     )";
 
+/// v8（M15，spec §12.11-1）：用户账号表——token 身份自配置迁库（`[auth]`
+/// 段移除）。与 SQLite MIGRATE_V8 同形：`token_hash = sha256(token)` hex
+/// 唯一索引（认证等值查表；明文 token 永不落库，R-M15-1）；时间列 TEXT
+/// RFC3339（行形状跨后端一致）。`IF NOT EXISTS` 幂等。
+const MIGRATE_V8: &str = "CREATE TABLE IF NOT EXISTS users (
+      username    TEXT PRIMARY KEY,
+      token_hash  TEXT NOT NULL UNIQUE,
+      is_admin    BOOLEAN NOT NULL,
+      created_at  TEXT NOT NULL,
+      disabled_at TEXT
+    )";
+
 /// 迁移步列表：`(版本, 语句集)`，按序逐版套用；每版一个事务
 /// （DDL + INSERT INTO schema_migrations 同事务，中途崩溃可安全重跑）。
 fn migration_steps(dims: usize) -> Vec<(i64, Vec<String>)> {
@@ -167,6 +180,7 @@ fn migration_steps(dims: usize) -> Vec<(i64, Vec<String>)> {
         (5, migrate_v5_sqls(dims)),
         (6, vec![MIGRATE_V6.to_string()]),
         (7, vec![MIGRATE_V7.to_string()]),
+        (8, vec![MIGRATE_V8.to_string()]),
     ]
 }
 
@@ -227,7 +241,7 @@ impl PgStore {
     pub(crate) async fn truncate_for_test(&self) -> anyhow::Result<()> {
         sqlx::query(
             "TRUNCATE memories, memory_versions, transcripts, events, dream_state, \
-             memory_vectors, scope_acl, gen_cache RESTART IDENTITY CASCADE",
+             memory_vectors, scope_acl, gen_cache, users RESTART IDENTITY CASCADE",
         )
         .execute(&self.pool)
         .await
@@ -466,7 +480,41 @@ async fn migrate(pool: &PgPool, dims: usize) -> anyhow::Result<()> {
                 .context("self-heal recreate gen_cache")?;
         }
     }
+    // M15：users 自愈（M10-TA4 教义）：`schema_migrations` 已记 v8 但
+    // `users` 缺失（DROP 后重启）→ info 日志 + 补建**空表**。账号行不恢复
+    // （身份数据自证不能——空表后由 bootstrap 超管经 POST /api/users 重建，
+    // README 迁移 runbook）；认证 DAO 随即可用。
+    if current >= 8 {
+        let present: Option<String> = sqlx::query("SELECT to_regclass('users')::text")
+            .fetch_one(pool)
+            .await
+            .context("check users presence")?
+            .try_get(0)
+            .context("check users presence")?;
+        if present.is_none() {
+            tracing::info!(
+                "users 表缺失（schema_migrations 已记 v8）：自愈补建空账号表，\
+                 既有账号不恢复、经 bootstrap 超管按需重建（M15）"
+            );
+            sqlx::query(MIGRATE_V8)
+                .execute(pool)
+                .await
+                .context("self-heal recreate users")?;
+        }
+    }
     Ok(())
+}
+
+impl PgStore {
+    /// users 行 → [`UserRecord`]（M15；列序与各查询一致，RFC3339 TEXT 直读）。
+    fn row_to_user(r: &sqlx::postgres::PgRow) -> anyhow::Result<UserRecord> {
+        Ok(UserRecord {
+            username: r.try_get(0).context("decode user username")?,
+            is_admin: r.try_get(1).context("decode user is_admin")?,
+            created_at: r.try_get(2).context("decode user created_at")?,
+            disabled_at: r.try_get(3).context("decode user disabled_at")?,
+        })
+    }
 }
 
 #[async_trait::async_trait]
@@ -1111,6 +1159,130 @@ impl StoreBackend for PgStore {
             .await
             .context("delete acl")?;
         Ok(())
+    }
+
+    // ---- M15（spec §12.11-3）：users DAO（与 SQLite 同形同口径） ----
+
+    /// token_hash 等值查（认证路径）：`disabled_at IS NULL` 过滤——禁用即
+    /// 凭证失效；未命中（含禁用行）→ None。
+    async fn find_user_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> anyhow::Result<Option<UserRecord>> {
+        let row = sqlx::query(
+            "SELECT username, is_admin, created_at, disabled_at FROM users
+             WHERE token_hash = $1 AND disabled_at IS NULL",
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .context("find user by token hash")?;
+        row.map(|r| Self::row_to_user(&r)).transpose()
+    }
+
+    /// 单个用户精确读（管理面前置查询）。
+    async fn get_user(&self, username: &str) -> anyhow::Result<Option<UserRecord>> {
+        let row = sqlx::query(
+            "SELECT username, is_admin, created_at, disabled_at FROM users WHERE username = $1",
+        )
+        .bind(username)
+        .fetch_optional(&self.pool)
+        .await
+        .context("get user")?;
+        row.map(|r| Self::row_to_user(&r)).transpose()
+    }
+
+    /// 全部用户，username 升序（`COLLATE "C"`——list_acl 同先例，与
+    /// SQLite BINARY 序跨后端同形）。
+    async fn list_users(&self) -> anyhow::Result<Vec<UserRecord>> {
+        let rows = sqlx::query(
+            "SELECT username, is_admin, created_at, disabled_at FROM users \
+             ORDER BY username COLLATE \"C\" ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("list users")?;
+        rows.iter().map(Self::row_to_user).collect()
+    }
+
+    /// 建用户（username 主键 / token_hash 唯一索引兜底——重复由调用方
+    /// 前置 get_user 判 409，库级约束为并发兜底）。
+    async fn create_user(
+        &self,
+        username: &str,
+        token_hash: &str,
+        is_admin: bool,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO users (username, token_hash, is_admin, created_at, disabled_at)
+             VALUES ($1, $2, $3, $4, NULL)",
+        )
+        .bind(username)
+        .bind(token_hash)
+        .bind(is_admin)
+        .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+        .execute(&self.pool)
+        .await
+        .context("insert user")?;
+        Ok(())
+    }
+
+    /// 重置 token hash（旧凭证即失效）；用户不存在 → NotFound（404）。
+    async fn set_user_token_hash(&self, username: &str, token_hash: &str) -> anyhow::Result<()> {
+        let res = sqlx::query("UPDATE users SET token_hash = $2 WHERE username = $1")
+            .bind(username)
+            .bind(token_hash)
+            .execute(&self.pool)
+            .await
+            .context("set user token hash")?;
+        ensure_user_exists(res.rows_affected() as usize, username)
+    }
+
+    /// 软禁用（true 落当前时间戳）/ 启用（false 置 NULL——Option 绑定）；
+    /// 用户不存在 → NotFound。最后超管锁死保护在 serve 层前置判定（R-M15-4）。
+    async fn set_user_disabled(&self, username: &str, disabled: bool) -> anyhow::Result<()> {
+        let ts = disabled.then(|| Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true));
+        let res = sqlx::query("UPDATE users SET disabled_at = $2 WHERE username = $1")
+            .bind(username)
+            .bind(ts)
+            .execute(&self.pool)
+            .await
+            .context("set user disabled")?;
+        ensure_user_exists(res.rows_affected() as usize, username)
+    }
+
+    /// 物理删用户行 + 级联清理 scope_acl 同名 user 行（单事务原子）；
+    /// 返回 users 行删除数（0 = 不存在 → 调用方转 NotFound）。
+    async fn delete_user_cascade(&self, username: &str) -> anyhow::Result<u64> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("begin tx for delete user cascade")?;
+        sqlx::query("DELETE FROM scope_acl WHERE \"user\" = $1")
+            .bind(username)
+            .execute(&mut *tx)
+            .await
+            .context("cascade delete scope_acl rows for user")?;
+        let res = sqlx::query("DELETE FROM users WHERE username = $1")
+            .bind(username)
+            .execute(&mut *tx)
+            .await
+            .context("delete user")?;
+        tx.commit().await.context("commit delete user cascade")?;
+        Ok(res.rows_affected())
+    }
+
+    /// `is_admin` 行数（最后超管锁死保护判定；bootstrap default 是配置身份
+    /// 不入 users 表，不占此名额）。
+    async fn count_admin_users(&self) -> anyhow::Result<u64> {
+        let n: i64 = sqlx::query("SELECT COUNT(*) FROM users WHERE is_admin")
+            .fetch_one(&self.pool)
+            .await
+            .context("count admin users")?
+            .try_get(0)
+            .context("count admin users")?;
+        Ok(u64::try_from(n).context("admin count overflow")?)
     }
 
     /// 向量行 UPSERT（同 memory_id 整行覆盖）。dim 与 vec 长度不符拒绝
@@ -3248,6 +3420,134 @@ mod dual_tests {
         }
     }
 
+    // ---- M15：users DAO 双后端等价（迁移 v8 + 认证过滤 + 级联清理） ----
+
+    /// users DAO 双后端等价：create → find_by_token_hash（disabled 过滤）→
+    /// list username 升序 → reset 旧 hash 失效 → disable/enable 往返 →
+    /// count_admin → delete 级联清 scope_acl 同名行；缺用户 NotFound。
+    #[tokio::test]
+    async fn users_dao_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            use crate::backend::Role;
+            assert!(
+                b.list_users().await.unwrap().is_empty(),
+                "[{name}] 初始应无用户"
+            );
+            b.create_user("alice", "hash-alice", false).await.unwrap();
+            b.create_user("root", "hash-root", true).await.unwrap();
+
+            // 认证查询：命中/未命中 + is_admin 语义
+            let alice = b
+                .find_user_by_token_hash("hash-alice")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(alice.username, "alice", "[{name}]");
+            assert!(!alice.is_admin, "[{name}]");
+            let root = b
+                .find_user_by_token_hash("hash-root")
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(root.is_admin, "[{name}]");
+            assert!(
+                b.find_user_by_token_hash("hash-nope")
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "[{name}]"
+            );
+
+            // list：username 升序（两后端同形——PG COLLATE "C" vs SQLite BINARY）
+            let users = b.list_users().await.unwrap();
+            assert_eq!(
+                users
+                    .iter()
+                    .map(|u| u.username.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["alice", "root"],
+                "[{name}] username 升序"
+            );
+            assert_eq!(b.count_admin_users().await.unwrap(), 1, "[{name}]");
+
+            // 禁用 → 认证失效（disabled_at IS NULL 过滤）；get 管理面仍可见
+            b.set_user_disabled("alice", true).await.unwrap();
+            assert!(
+                b.find_user_by_token_hash("hash-alice")
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "[{name}] 禁用即凭证失效"
+            );
+            let got = b.get_user("alice").await.unwrap().unwrap();
+            assert!(got.disabled_at.is_some(), "[{name}] get 可见禁用态");
+            // enable 往返
+            b.set_user_disabled("alice", false).await.unwrap();
+            assert!(
+                b.find_user_by_token_hash("hash-alice")
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "[{name}] enable 恢复认证"
+            );
+
+            // reset：旧 hash 未命中、新 hash 命中（旧 token 即失效）
+            b.set_user_token_hash("alice", "hash-alice-2")
+                .await
+                .unwrap();
+            assert!(
+                b.find_user_by_token_hash("hash-alice")
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "[{name}] 旧 hash 失效"
+            );
+            assert!(
+                b.find_user_by_token_hash("hash-alice-2")
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "[{name}] 新 hash 生效"
+            );
+
+            // 缺用户：UPDATE → NotFound（两后端同口径，REST 404）
+            for err in [
+                b.set_user_token_hash("ghost", "h").await.unwrap_err(),
+                b.set_user_disabled("ghost", true).await.unwrap_err(),
+            ] {
+                assert!(
+                    matches!(
+                        err.downcast_ref::<CoreError>(),
+                        Some(CoreError::NotFound(_))
+                    ),
+                    "[{name}] 缺用户应 NotFound：{err:#}"
+                );
+            }
+
+            // 级联清理：同名 user 的 scope_acl 行随删、他人行保留；memories 不动
+            b.set_acl("team:eng", "alice", Role::Writer).await.unwrap();
+            b.set_acl("team:ops", "bob", Role::Reader).await.unwrap();
+            let m = b.add_memory(&nm("users 级联清理锚点")).await.unwrap();
+            assert_eq!(b.delete_user_cascade("alice").await.unwrap(), 1, "[{name}]");
+            let acl = b.list_acl().await.unwrap();
+            assert!(
+                !acl.iter().any(|r| r.user == "alice"),
+                "[{name}] 同名行清理"
+            );
+            assert!(acl.iter().any(|r| r.user == "bob"), "[{name}] 他人行保留");
+            assert!(
+                b.get_user("alice").await.unwrap().is_none(),
+                "[{name}] 物理删"
+            );
+            assert!(
+                b.get_memory(&m.id).await.unwrap().is_some(),
+                "[{name}] memories 软数据不动"
+            );
+            assert_eq!(b.count_admin_users().await.unwrap(), 1, "[{name}]");
+        }
+    }
+
     // ---- M13-TB：L0 输入窗口 + gen_cache DAO（双后端等价，迁移 v7） ----
 
     /// L0 输入窗口双后端等价：`(machine, session_id)` 去重语义（跨 machine
@@ -4320,7 +4620,7 @@ mod dual_tests {
         }
         let s = PgStore::connect(&dsn, 2)
             .await
-            .expect("空库 connect 应建全链 v1..v7");
+            .expect("空库 connect 应建全链 v1..v8");
         let versions: Vec<i64> =
             sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&s.pool)
@@ -4331,8 +4631,8 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7],
-            "逐版记账（v7 = gen_cache）"
+            vec![1, 2, 3, 4, 5, 6, 7, 8],
+            "逐版记账（v7 = gen_cache；v8 = users）"
         );
         let m = s.add_memory(&nm("全链迁移后的首条记忆")).await.unwrap();
         s.upsert_vector(&m.id, 2, &[0.99, 0.1]).await.unwrap();

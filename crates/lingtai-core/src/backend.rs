@@ -141,6 +141,18 @@ pub(crate) fn ensure_acl_input(scope: &str, user: &str, role: Role) -> Result<()
     Ok(())
 }
 
+/// users 行不存在（UPDATE/DELETE 命中 0 行）的统一错误（M15）：包成
+/// [`CoreError::NotFound`]——serve 的 REST 面映射 404；两后端共用同口径。
+pub(crate) fn ensure_user_exists(rows: usize, username: &str) -> anyhow::Result<()> {
+    if rows == 0 {
+        Err(anyhow::Error::new(CoreError::NotFound(format!(
+            "user {username}"
+        ))))
+    } else {
+        Ok(())
+    }
+}
+
 /// scope 选择语义（M11，R-M11-2）：`?scope=team:eng*` 尾星语法 = **前缀
 /// 递归匹配**（命中 `team:eng` 及其全部子树 scope）；无尾星 = 既有精确
 /// 等值。三处消费面同一语义（由本类型归一）：
@@ -381,6 +393,22 @@ pub struct GenCacheRow {
     pub payload: String,
     pub fingerprint: String,
     pub updated_at: String,
+}
+
+/// `users` 行（M15，spec §12.11-1，v8 表）——**不含 `token_hash`**：管理面
+/// （列表/详情）与认证查询的返回都只消费身份与状态字段；hash 是凭证等价物
+/// （高熵 token 的 sha256），除认证等值匹配外不向任何调用方外泄（R-M15-1：
+/// 明文 token 永不落库，hash 也不出门）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserRecord {
+    /// 用户名（主键；白名单 `^[a-z0-9][a-z0-9_-]{0,31}$` 在 serve 写入面收口）。
+    pub username: String,
+    /// 全局超管（旁路一切 scope ACL；与 scope_acl 的范围授权两层正交）。
+    pub is_admin: bool,
+    /// RFC3339 创建时间。
+    pub created_at: String,
+    /// RFC3339 软禁用时间（None = 启用中；禁用即认证失效）。
+    pub disabled_at: Option<String>,
 }
 
 /// M14 替换三态（spec §12.10-1，R-M14-1）：同 (machine, session_id)
@@ -722,6 +750,49 @@ pub trait StoreBackend: Send + Sync {
     /// 删 ACL 行（M9-T2）：行不存在 → `Ok(())` 空转（幂等——REST/UI 的
     /// DELETE 语义同 204 不区分存在性）。
     async fn delete_acl(&self, scope: &str, user: &str) -> anyhow::Result<()>;
+
+    // ---- M15（spec §12.11-3）：users 表 DAO（账号入库；两后端同形） ----
+
+    /// token_hash 等值查用户（认证路径）：`disabled_at IS NULL` 过滤——
+    /// 禁用即凭证失效；未命中（含禁用行）→ `None`。hash 是 sha256(token)
+    /// hex，调用方（serve 中间件）对呈递 token 现算后查表。
+    async fn find_user_by_token_hash(&self, token_hash: &str)
+    -> anyhow::Result<Option<UserRecord>>;
+
+    /// 单个用户按 username 精确读（管理面 404/锁死保护的前置查询）。
+    async fn get_user(&self, username: &str) -> anyhow::Result<Option<UserRecord>>;
+
+    /// 全部用户，按 username 升序（确定性，两后端同形——PG 显式
+    /// `COLLATE "C"` 与 SQLite BINARY 序对齐，`list_acl` 同先例）。
+    async fn list_users(&self) -> anyhow::Result<Vec<UserRecord>>;
+
+    /// 建用户（username 主键、token_hash 唯一索引兜底）；username 白名单
+    /// 与 token 形态校验在 serve 写入面收口（API 是唯一写者）。
+    async fn create_user(
+        &self,
+        username: &str,
+        token_hash: &str,
+        is_admin: bool,
+    ) -> anyhow::Result<()>;
+
+    /// 重置 token hash（旧凭证即失效——等值查询换新 hash）；用户不存在 →
+    /// `CoreError::NotFound`（REST 404）。
+    async fn set_user_token_hash(&self, username: &str, token_hash: &str) -> anyhow::Result<()>;
+
+    /// 软禁用/启用（`disabled=true` 落当前时间戳；false 置 NULL）；用户
+    /// 不存在 → `CoreError::NotFound`。**最后超管锁死保护在 serve 层**（
+    /// 前置 [`StoreBackend::count_admin_users`] 判定——enable 之外的移除
+    /// 路径一律拒绝，R-M15-4）。
+    async fn set_user_disabled(&self, username: &str, disabled: bool) -> anyhow::Result<()>;
+
+    /// 物理删用户行 + **级联清理** `scope_acl` 同名 `user` 行（同事务/同锁
+    /// 原子完成）；memories/events 软数据不动（R-M15-5）。返回 users 行删除
+    /// 数（0 = 用户不存在 → `CoreError::NotFound`）。
+    async fn delete_user_cascade(&self, username: &str) -> anyhow::Result<u64>;
+
+    /// `is_admin = TRUE` 的 users 行数（最后超管锁死保护的判定查询，
+    /// R-M15-4；bootstrap "default" 是配置身份不入 users 表，不占此名额）。
+    async fn count_admin_users(&self) -> anyhow::Result<u64>;
 
     /// 导出独立快照到 `dst`（SQLite 为 `VACUUM INTO` 产物；PG 侧为
     /// pg_dump 产物，T2）。M6-B2 起两步原子写：先落 `<dst>.tmp` 再
