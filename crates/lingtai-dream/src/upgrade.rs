@@ -44,7 +44,7 @@ use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewEvent, NewMemory}
 use lingtai_core::redact::redact_text;
 use lingtai_core::vector::cosine;
 
-use crate::audit::transcript_id_of;
+use crate::audit::{session_hint_of, transcript_id_of};
 use crate::encode::{is_unreachable, search_text, strip_code_fence};
 
 /// 升级级 system prompt（中文常量；输出形状 brief M5-T2 指定，勿改动措辞）。
@@ -471,10 +471,17 @@ async fn cluster_candidates(
 
 /// 簇是否跨 ≥2 个不同 session（场景独立性）：取每成员首个 `lt:t:` 指针
 /// 解析 transcript 的 session_id（encode 产物每条恰一个指针，实现取简
-/// 不聚合多指针）。指针悬空视作该成员无场景证据。
+/// 不聚合多指针）。指针悬空视作该成员无场景证据。M14（spec §12.10-3）
+/// 起新格式 source 内容寻址（`lt:t:<machine>:<session_id>:<hash16>`）：
+/// session 直取指针段（[`session_hint_of`]——回表只能拿到该会话最新行，
+/// session 归属无需回表）；旧格式仍按 id 回表。
 async fn cross_scene(lt: &Lingtai, cluster: &[Memory]) -> anyhow::Result<bool> {
     let mut sessions: HashSet<String> = HashSet::new();
     for m in cluster {
+        if let Some(session) = session_hint_of(m) {
+            sessions.insert(session);
+            continue;
+        }
         let Some(id) = transcript_id_of(m) else {
             continue;
         };

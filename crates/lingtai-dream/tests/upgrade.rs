@@ -875,3 +875,88 @@ async fn reconciliation_skips_non_episodic_pointer_targets() {
         "应有非 episodic 目标跳过 warn（含 id）：{log}"
     );
 }
+
+// ---- M14（spec §12.10-3）：新格式 source（内容寻址）的跨场景判定 ----
+
+/// 新格式 source 的近邻对：session 直取指针段（`session_hint_of`），跨
+/// session 照常升格——回退 m5 验收暴露的缺口（末段 hash16 回表查无 →
+/// 场景证据丢失 → 升格链断）。同 session 的新格式对不升格。
+#[tokio::test]
+async fn upgrade_cross_scene_resolves_new_format_sources_by_session_segment() {
+    use lingtai_dream::encode::content_hash16;
+
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+
+    // 两会话各一条新格式 source 的 active episodic（近向量成簇）；
+    // transcript 行照常在场（真实 encode 流程形态），但 session 归属
+    // 不再依赖回表
+    let mut ids = Vec::new();
+    for (i, session) in ["s-1", "s-2"].iter().enumerate() {
+        let t = upsert_transcript(&lt, session, &format!("会话内容{i}")).await;
+        ids.push(t.id.clone());
+        let m = lt
+            .add(NewMemory {
+                type_: MemoryType::Episodic,
+                scope: "personal:hjx".into(),
+                title: Some(format!("连接池治理{i}")),
+                body: format!("数据库连接耗尽，部署 pgbouncer 缓解的记录{i}。"),
+                confidence: 0.8,
+                status: MemoryStatus::Active,
+                tags: vec![],
+                sources: vec![format!(
+                    "lt:t:mac-1:{}:{}",
+                    session,
+                    content_hash16(&format!("会话内容{i}"))
+                )],
+            })
+            .await
+            .unwrap();
+        let vec = if i == 0 { [0.99, 0.1] } else { [0.98, 0.12] };
+        lt.store.upsert_vector(&m.id, 2, &vec).await.unwrap();
+    }
+
+    let (_server, chat) = chat_returning(UPGRADE_TRUE).await;
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
+    assert_eq!(rep.clusters_scanned, 1, "新格式近邻簇照常参与");
+    assert_eq!(rep.proposals_created, 1, "session 直取指针段 → 跨场景成立");
+    let pending = semantics_of(&lt, MemoryStatus::Pending).await;
+    assert_eq!(pending.len(), 1);
+
+    // 同 session 的新格式对（第三/四条）：单场景不升格
+    let mut same = Vec::new();
+    for i in 0..2 {
+        let m = lt
+            .add(NewMemory {
+                type_: MemoryType::Episodic,
+                scope: "personal:hjx".into(),
+                title: Some(format!("同场景{i}")),
+                body: format!("同场景相似语料，不得升格编号{i}。"),
+                confidence: 0.8,
+                status: MemoryStatus::Active,
+                tags: vec![],
+                sources: vec![format!(
+                    "lt:t:mac-1:s-3:{}",
+                    content_hash16(&format!("同场景语料{i}"))
+                )],
+            })
+            .await
+            .unwrap();
+        let vec = if i == 0 { [0.97, 0.14] } else { [0.96, 0.15] };
+        lt.store.upsert_vector(&m.id, 2, &vec).await.unwrap();
+        same.push(m);
+    }
+    let (_s2, chat2) = chat_returning(UPGRADE_TRUE).await;
+    let rep2 = upgrade_pass(Arc::clone(&lt), &chat2, 50, false)
+        .await
+        .unwrap();
+    assert_eq!(rep2.proposals_created, 0, "同 session 新格式对不升格");
+    for m in &same {
+        assert_eq!(
+            lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+            MemoryStatus::Active
+        );
+    }
+}

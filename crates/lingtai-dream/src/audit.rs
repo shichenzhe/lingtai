@@ -220,6 +220,13 @@ struct Verdict {
 /// （最后一个 `:` 之后的段，rsplit 对机器名/日期含 `:` 也稳）。无此类来源
 /// 或 id 段为空（畸形指针）→ None → skipped_no_transcript。
 /// crate 内共享（upgrade.rs 的跨场景判定复用同一指针解析）。
+///
+/// M14（spec §12.10-3）起新格式 source 为
+/// `lt:t:<machine>:<session_id>:<hash16>`——末段是内容哈希而非行 id，本函数
+/// 对其返回 hash16（回表查无 → audit 侧 skipped_no_transcript 跳过：内容
+/// 寻址后回表只能拿到该会话**最新**行，Rewrite 后并非编码时原文，对照
+/// 会产生伪矛盾，跳过是诚实行为）；场景归属（session_id）直取指针段，
+/// 见 [`session_hint_of`]。
 pub(crate) fn transcript_id_of(m: &Memory) -> Option<String> {
     m.sources
         .iter()
@@ -227,6 +234,26 @@ pub(crate) fn transcript_id_of(m: &Memory) -> Option<String> {
         .and_then(|s| s.rsplit(':').next())
         .filter(|id| !id.is_empty())
         .map(str::to_string)
+}
+
+/// 末段是否为 M14 内容寻址 hash16 形（16 位 hex；旧格式末段恒为 26 位
+/// ULID——两代生成器口径固定，无交集，判别是格式约定而非启发式）。
+fn is_hash16_segment(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 从 sources 的首个 `lt:t:` 指针**直取** session_id（新格式专用）：
+/// `lt:t:<machine>:<session_id>:<hash16>` 的倒数第二段。旧格式（末段
+/// 非 hash16 形）→ None（其 session 归属须经 [`transcript_id_of`] 回表，
+/// 由调用方处理）。crate 内共享（upgrade.rs 跨场景资格的判定输入）。
+pub(crate) fn session_hint_of(m: &Memory) -> Option<String> {
+    let src = m.sources.iter().find(|s| s.starts_with("lt:t:"))?;
+    let mut parts = src["lt:t:".len()..].rsplit(':');
+    let hash = parts.next()?;
+    let session = parts.next()?;
+    is_hash16_segment(hash)
+        .then(|| (!session.is_empty()).then(|| session.to_string()))
+        .flatten()
 }
 
 /// 解析裁决 JSON：先提取 JSON 载荷切片（复用编码级 [`strip_code_fence`]，
@@ -297,6 +324,31 @@ mod tests {
         assert_eq!(transcript_id_of(&mem_with_sources(&[])), None);
         // 畸形指针（id 段为空）→ None
         assert_eq!(transcript_id_of(&mem_with_sources(&["lt:t:"])), None);
+    }
+
+    /// （M14，spec §12.10-3）session 直取只对新格式（末段 hash16）生效；
+    /// 旧格式（末段 26 位 ULID）→ None（归属走 id 回表）；两代判别无交集。
+    #[test]
+    fn session_hint_only_resolves_new_content_addressed_format() {
+        // 新格式：session_id 直取倒数第二段
+        let m = mem_with_sources(&["lt:t:mac-1:m5-accept-s1:0123456789abcdef"]);
+        assert_eq!(session_hint_of(&m).as_deref(), Some("m5-accept-s1"));
+        let m = mem_with_sources(&["lt:file:x.md", "lt:t:mac-1:s-2:abcdef0123456789"]);
+        assert_eq!(
+            session_hint_of(&m).as_deref(),
+            Some("s-2"),
+            "跨过非 lt:t: 前导"
+        );
+        // 旧格式：末段 26 位 ULID → None（回表路径）
+        let legacy = mem_with_sources(&["lt:t:mac-1:2026-11-15:01jdz0aaaaaaaaaaaaaaaaaaaaaa"]);
+        assert_eq!(session_hint_of(&legacy), None);
+        // 无指针 / 空段 → None
+        assert_eq!(session_hint_of(&mem_with_sources(&["lt:file:x.md"])), None);
+        assert_eq!(session_hint_of(&mem_with_sources(&[])), None);
+        assert_eq!(
+            session_hint_of(&mem_with_sources(&["lt:t:mac-1::0123456789abcdef"])),
+            None
+        );
     }
 
     #[test]
