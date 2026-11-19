@@ -5,17 +5,29 @@
 #                             save→search 命中→PATCH 编辑→status 批准→
 #                             gen 产 AGENTS.md 含条目→快照 lingtai-*.db 存在
 #   B) PG 后端（挂 LINGTAI_ACCEPT_PG_DSN） 脚本自建 lingtai_accept_<pid> 独立库
-#                             （CREATE EXTENSION vector；收尾 WITH (FORCE) DROP，
-#                             零残留），backend="postgres" 起 serve → 与段 A
-#                             完全相同的断言序列 → 快照产物 lingtai-*.dump 非空。
+#                             （收尾 WITH (FORCE) DROP，零残留），backend="postgres"
+#                             起 serve → 与段 A 完全相同的断言序列 → 快照产物
+#                             lingtai-*.dump 非空 → （pg_dump/pg_restore 可用时）
+#                             灾备冒烟：pg_dump 产物 restore 进全新库 → 起 serve
+#                             → /api/search 命中核心链条目（bm25 通道在恢复库
+#                             上工作，M16 追加项 7）。
 #                             env 未设 → SKIP(PG) 不 FAIL（R-M3-4：内网开发机未必
-#                             有 PG）；pg_dump 不在 PATH → 仅段 B 快照断言 SKIP 提示
-#                             （改断言启动日志有"快照不可用"warn）
+#                             有 PG）；pg_dump 不在 PATH → 仅快照/灾备冒烟两断言
+#                             SKIP 提示（改断言启动日志有"快照不可用"warn）
 #   C) 两后端等价抽检          同输入序列（3 条不同 type 记忆各自 status 流转 +
 #                             一次 PATCH 编辑）分别打两库 → GET /api/memories/{id}
 #                             响应逐字段 diff 一致（id 与时间戳字段除外——两库各自
 #                             生成 ULID/写入时刻，且 PG 微秒/SQLite 纳秒精度差，
 #                             T3 已记录）；另比对 scope 列表归一化集合
+# M16（spec §12.12-7，R-M16-2 修订）：段 B 的 PG 目标环境切 pgsearch 容器
+#       （paradedb @15433，PG 服务端带 pg_search + pgvector），serve 配置不写
+#       bm25_backend 键（缺省配置 = 真实缺省 pg_search 主路径——验收的就是
+#       缺省行为）；tantivy 逃生舱路径（无 pg_search 的 PG）由 cargo 测试矩阵
+#       承载（15432 pgvector 容器的既有夹具全部显式 bm25_backend="tantivy"，
+#       LINGTAI_TEST_PG_DSN 门），本脚本不再覆盖。跨后端 BM25 口径（R-M16-3
+#       集合级）：段 A/B 的 search 断言均为命中存在性（grep id），不比较跨后端
+#       排序/分数——跨后端 BM25 分数体系不同（pg_search 无字段 boost、jieba
+#       分词面有差），逐位可比的只有命中 id 集合；新增断言勿引入跨后端顺序比较。
 # 说明：serve 用随机端口（空闲预检 + 冲突换端口重试，沿 accept-m2）；mktemp 数据
 #       目录，不触碰 ./data；PG 段用独立 env（与 cargo 测试的 LINGTAI_TEST_PG_DSN
 #       区分——验收自建自清独立库，不碰共享测试库）。
@@ -25,24 +37,28 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 BIN="$PWD/target/debug/lingtai"
 WORK=$(mktemp -d)
-mkdir -p "$WORK/data-sqlite" "$WORK/data-pg"
+mkdir -p "$WORK/data-sqlite" "$WORK/data-pg" "$WORK/data-pg-restore"
 
 PG_DSN="${LINGTAI_ACCEPT_PG_DSN:-}"
 PG_DB=""
+PG_RDB="" # 灾备冒烟的恢复目标库（M16 追加项 7；trap 兜底自清）
 
 SRV_A=""
 SRV_B=""
+SRV_C=""
 cleanup() { # 杀尽子进程并回收，再清 PG 独立库与临时目录（全收，零残留）
-  kill ${SRV_A:-} ${SRV_B:-} 2>/dev/null || true
-  wait ${SRV_A:-} ${SRV_B:-} 2>/dev/null || true
-  if [ -n "$PG_DB" ]; then
-    # M4-A3（M3 终审 Info-4）：trap 清库 best-effort、失败不 FAIL（主收尾
-    # 路径已 ON_ERROR_STOP 硬失败兜底），但须带出一行 stderr 提示（含 psql
-    # 失败原因，不再静默留残库无信号）
-    psql "$PG_DSN" -c "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" \
-      >/dev/null 2>"$WORK/psql-drop.log" \
-      || echo "（警告：清理 PG 库 $PG_DB 失败（$(tail -1 "$WORK/psql-drop.log" 2>/dev/null)），请手工 DROP）" >&2
-  fi
+  kill ${SRV_A:-} ${SRV_B:-} ${SRV_C:-} 2>/dev/null || true
+  wait ${SRV_A:-} ${SRV_B:-} ${SRV_C:-} 2>/dev/null || true
+  for db in "$PG_DB" "$PG_RDB"; do
+    if [ -n "$db" ]; then
+      # M4-A3（M3 终审 Info-4）：trap 清库 best-effort、失败不 FAIL（主收尾
+      # 路径已 ON_ERROR_STOP 硬失败兜底），但须带出一行 stderr 提示（含 psql
+      # 失败原因，不再静默留残库无信号）
+      psql "$PG_DSN" -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" \
+        >/dev/null 2>"$WORK/psql-drop.log" \
+        || echo "（警告：清理 PG 库 $db 失败（$(tail -1 "$WORK/psql-drop.log" 2>/dev/null)），请手工 DROP）" >&2
+    fi
+  done
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -83,11 +99,17 @@ cargo build -q -p lingtai-cli
 
 # ---- 前置探测 ----
 # pg_dump 可用性（与 pg.rs snapshot_to 的 PG_DUMP_BIN 口径一致）：缺失只影响
-# 段 B 快照断言（SKIP 提示），不影响起库与核心链。
+# 段 B 快照/灾备冒烟两断言（SKIP 提示），不影响起库与核心链。pg_restore 同法
+# 探测（M16 追加项 7 灾备冒烟依赖；缺失仅该冒烟 SKIP）。
 PG_DUMP_OK=0
 if command -v "${PG_DUMP_BIN:-pg_dump}" >/dev/null 2>&1; then PG_DUMP_OK=1; fi
 if [ "$PG_DUMP_OK" = 0 ]; then
-  echo "（提示：pg_dump 不在 PATH——段 B 快照断言将 SKIP（快照产物依赖 pg_dump））"
+  echo "（提示：pg_dump 不在 PATH——段 B 快照与灾备冒烟断言将 SKIP（两者依赖 pg_dump））"
+fi
+PG_RESTORE_OK=0
+if command -v "${PG_RESTORE_BIN:-pg_restore}" >/dev/null 2>&1; then PG_RESTORE_OK=1; fi
+if [ "$PG_RESTORE_OK" = 0 ]; then
+  echo "（提示：pg_restore 不在 PATH——段 B 灾备冒烟断言将 SKIP（仅它依赖 pg_restore））"
 fi
 if [ -n "$PG_DSN" ]; then
   command -v psql >/dev/null 2>&1 \
@@ -130,7 +152,8 @@ start_serve() {
 }
 
 # ---- 核心链抽测（段 A/B 共用同一断言序列）----
-# $1=URL $2=段落名（日志/产物前缀）
+# $1=URL $2=段落名（日志/产物前缀）；核心链条目 id 落全局 CORE_CHAIN_ID
+# （M16 追加项 7：段 B 灾备冒烟在恢复库上重搜该 id 断言命中）
 run_core_chain() {
   local url=$1 seg=$2 id resp
   id=$(LINGTAI_URL=$url "$BIN" save \
@@ -139,6 +162,7 @@ run_core_chain() {
     2>"$WORK/save-$seg.log" | awk '{print $NF}') \
     || { echo "FAIL($seg): save 语义规则失败"; tail -5 "$WORK/save-$seg.log" >&2; exit 1; }
   [ -n "$id" ] || { echo "FAIL($seg): save 未返回 ULID"; exit 1; }
+  CORE_CHAIN_ID="$id"
   curl -s "$url/api/search?q=m3core" | grep -q "$id" \
     || { echo "FAIL($seg): search 未命中 save 条目（锚点 m3core）"; exit 1; }
   resp=$(curl -sf -X PATCH "$url/api/memories/$id" -H 'content-type: application/json' \
@@ -242,7 +266,11 @@ else
   echo "== B) PG 后端核心链（backend = \"postgres\"，独立库 ${PG_DB}）=="
   # 自建独立库（同 pid 重跑先清残留）+ pgvector 扩展（R-M3-3 部署前提；
   # serve 连接侧的 CREATE EXTENSION IF NOT EXISTS 为双保险）。
-  # stderr 落文件：DROP IF EXISTS 的良性 NOTICE 不刷屏，失败时才回显。
+  # M16（R-M16-2 修订）：本段目标环境为 pgsearch 容器（PG 服务端带
+  # pg_search + pgvector，如 paradedb @15433）；pg_search 扩展与 bm25 索引
+  # （migration v9）由 serve 连接侧自建（connect 教义：CREATE EXTENSION +
+  # 迁移 + 自愈校验），脚本无须预建。stderr 落文件：DROP IF EXISTS 的良性
+  # NOTICE 不刷屏，失败时才回显。
   PGCONNECT_TIMEOUT=10 psql "$PG_DSN" -v ON_ERROR_STOP=1 \
       -c "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" -c "CREATE DATABASE $PG_DB" \
       >/dev/null 2>"$WORK/psql-create.log" \
@@ -261,10 +289,10 @@ data_dir = "$WORK/data-pg"
 
 [storage.postgres]
 dsn = "$APP_DSN"
-# M16（spec §12.12-5）：本段对 15432 pgvector 容器（无 pg_search）验收——
-# 显式 tantivy 逃生舱（= M16 前现状）；pg_search 主路径由 pgsearch 容器
-# （LINGTAI_TEST_PGSEARCH_DSN）的 cargo 测试矩阵承载
-bm25_backend = "tantivy"
+# M16（spec §12.12-5，R-M16-2 修订）：bm25_backend 键整个不写——缺省配置 =
+# 真实缺省 pg_search 主路径（connect 自建 pg_search 扩展 + bm25 索引，
+# 启动 extversion ≥ 0.25 代际门）；tantivy 逃生舱路径由 cargo 测试矩阵
+# （LINGTAI_TEST_PG_DSN @15432 的显式 tantivy 夹具）承载，本脚本不覆盖
 
 [backup]
 strategy = "snapshot"
@@ -284,11 +312,72 @@ EOF
     [ -s "$SNAP_B" ] \
       || { echo "FAIL(B PG 后端): 快照产物为空文件（${SNAP_B}）"; exit 1; }
     echo "  快照产物非空：$(basename "$SNAP_B")"
+
+    # ---- 灾备冒烟（M16 追加项 7 / Task A 评审 F5 裁定，progress.md）：
+    # pg_search 形态库的 pg_dump -Fc 产物内嵌 bm25 索引 DDL 与扩展项——
+    # pg_dump → 全新库 restore → serve connect（缺省 pg_search：迁移账已记
+    # v9 + 自愈校验索引在场）→ /api/search 命中核心链条目（bm25 通道在
+    # 恢复库上承担检索）。pg_restore 缺失仅本冒烟 SKIP。已知良性噪声：
+    # paradedb 镜像的全新库（template1 已带 paradedb schema）恢复时
+    # "schema \"paradedb\" already exists" 一条被 ignore（与 pg.rs
+    # pg_snapshot_dump_and_restore 同口径）——除此之外的 error 硬失败。
+    if [ "$PG_RESTORE_OK" = 1 ]; then
+      PG_RDB="lingtai_accept_restore_$$"
+      RST_DSN="${PG_DSN%/*}/$PG_RDB"
+      PGCONNECT_TIMEOUT=10 psql "$PG_DSN" -v ON_ERROR_STOP=1 -c "CREATE DATABASE $PG_RDB" \
+        >/dev/null 2>"$WORK/psql-rcreate.log" \
+        || { echo "FAIL(B 灾备冒烟): 自建恢复目标库 ${PG_RDB} 失败"; cat "$WORK/psql-rcreate.log" >&2; exit 1; }
+      set +e
+      "${PG_RESTORE_BIN:-pg_restore}" --dbname "$RST_DSN" --no-owner --no-privileges \
+        "$SNAP_B" >"$WORK/pg-restore.log" 2>&1
+      RST_RC=$?
+      set -e
+      # 过滤良性 paradedb schema 冲突行后必须零 error；rc≠0 还须带 errors
+      # ignored 收尾（pg_restore 对被忽略错误的固定退出形态）
+      ERRS=$(grep '^pg_restore: error:' "$WORK/pg-restore.log" \
+        | grep -v 'schema "paradedb" already exists' || true)
+      if [ -n "$ERRS" ]; then
+        echo "FAIL(B 灾备冒烟): pg_restore 出现预期外错误："; printf '%s\n' "$ERRS" >&2; exit 1
+      fi
+      if [ "$RST_RC" -ne 0 ] && ! grep -q 'errors ignored on restore' "$WORK/pg-restore.log"; then
+        echo "FAIL(B 灾备冒烟): pg_restore 退出码 ${RST_RC} 且无 errors ignored 收尾"; tail -5 "$WORK/pg-restore.log" >&2; exit 1
+      fi
+      cat > "$WORK/serve-pg-restore.toml.in" <<EOF
+[server]
+bind = "127.0.0.1:__PORT__"
+
+[storage]
+backend = "postgres"
+data_dir = "$WORK/data-pg-restore"
+
+[storage.postgres]
+dsn = "$RST_DSN"
+# 同段 B 主配置：bm25_backend 不写 = 缺省 pg_search（恢复库自带 bm25 索引）
+
+[backup]
+strategy = "snapshot"
+interval_secs = 2
+keep = 5
+EOF
+      start_serve "$WORK/serve-pg-restore.toml.in" serve-pg-restore "storage=postgres vectors=pgvector"
+      SRV_C=$LAST_SRV
+      curl -s "$LAST_URL/api/search?q=m3core" | grep -q "$CORE_CHAIN_ID" \
+        || { echo "FAIL(B 灾备冒烟): 恢复库 search 未命中核心链条目（bm25 通道，锚点 m3core，id ${CORE_CHAIN_ID}）"; exit 1; }
+      echo "  灾备冒烟：dump→全新库 restore→connect→bm25 命中 ${CORE_CHAIN_ID} ✓"
+      kill "$SRV_C" 2>/dev/null || true
+      wait "$SRV_C" 2>/dev/null || true
+      SRV_C=""
+      psql "$PG_DSN" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS $PG_RDB WITH (FORCE)" >/dev/null \
+        || { echo "FAIL(B 灾备冒烟): DROP DATABASE $PG_RDB 失败（残留库需手工清理）"; exit 1; }
+      PG_RDB=""
+    else
+      echo "SKIP(B 灾备冒烟): pg_restore 不在 PATH——dump→restore→bm25 命中断言跳过"
+    fi
   else
     # pg_dump 缺失：快照断言 SKIP，但启动日志应有对应的"快照不可用"warn（M3-4）
     grep -q "快照不可用" "$LAST_LOG" \
       || { echo "FAIL(B PG 后端): pg_dump 缺失时启动日志应有『快照不可用』warn"; tail -5 "$LAST_LOG" >&2; exit 1; }
-    echo "SKIP(B PG 快照): pg_dump 不在 PATH——快照断言跳过（已核对启动 warn）"
+    echo "SKIP(B PG 快照): pg_dump 不在 PATH——快照与灾备冒烟断言跳过（已核对启动 warn）"
   fi
 fi
 

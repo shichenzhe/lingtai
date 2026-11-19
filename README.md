@@ -2,11 +2,11 @@
 
 > 灵台清明，万念有序。
 
-LingTai 是面向个人与团队的 Agent 记忆中枢服务：以可插拔存储后端（**缺省 SQLite** 单机零配置；团队部署可切 PostgreSQL + pgvector，M3 起）为唯一事实源沉淀记忆与会话底账（transcripts），经 MCP/REST 统一供 Claude Code、Codex、Cursor 等客户端检索与写入；会话只注入 ≤200 行记忆索引，细节由 Agent 按需深读。
+LingTai 是面向个人与团队的 Agent 记忆中枢服务：以可插拔存储后端（**缺省 SQLite** 单机零配置；团队部署可切 PostgreSQL 三件套——事实表 + pgvector 向量 + pg_search BM25，M3 起、M16 起三件套，见「PostgreSQL 团队部署」节）为唯一事实源沉淀记忆与会话底账（transcripts），经 MCP/REST 统一供 Claude Code、Codex、Cursor 等客户端检索与写入；会话只注入 ≤200 行记忆索引，细节由 Agent 按需深读。
 
 ## 架构总览
 
-五层结构：**L0 底账层**为可插拔存储后端（M3 起 `StoreBackend` 契约：**缺省 SQLite**（WAL）单机零配置；团队部署可切 **PostgreSQL**（pgvector），部署模板见 `config.server.example.toml`），存 memories / memory_versions / transcripts / events / 向量缓存（sqlite 侧 `mem_vec`（sqlite-vec vec0 虚拟表）、PG 侧 `memory_vectors`（pgvector HNSW）），配快照备份（sqlite `.db` / PG `.dump`）与 Markdown 导出逃生舱（sqlite 专属，R-M3-10）；**L1 服务层**是 `lingtai serve`（REST + MCP streamable-http + Web UI + 备份循环），为唯一写入点，检索基于 tantivy BM25（jieba 中文分词），配置 `[llm.embedding]` 后升级为混合检索（BM25 + 向量余弦 + RRF 融合 + 条件精排，M2-9）；**L2 提炼层**（M2 起 `lingtai-dream`）做会话流水→情景的编码与矛盾审计（语义/程序级升级为远期）；**L3 适配层**面向 Claude Code / Codex / Cursor 等，MCP 为主、文件标准兜底（本仓库交付 `lingtai local` 本地网关与 Claude Code 接入物）；**L4 治理层**（后续里程碑）做资产化、所有权与 ACL。索引目录与导出 Markdown 均为可随时重建的视图，损坏即重建。
+五层结构：**L0 底账层**为可插拔存储后端（M3 起 `StoreBackend` 契约：**缺省 SQLite**（WAL）单机零配置；团队部署可切 **PostgreSQL** 三件套——事实表 + pgvector 向量 + pg_search（ParadeDB）BM25，部署模板见 `config.server.example.toml`），存 memories / memory_versions / transcripts / events / 向量缓存（sqlite 侧 `mem_vec`（sqlite-vec vec0 虚拟表）、PG 侧 `memory_vectors`（pgvector HNSW））与 PG 侧 BM25 索引（pg_search `USING bm25`，migration v9），配快照备份（sqlite `.db` / PG `.dump`）与 Markdown 导出逃生舱（sqlite 专属，R-M3-10）；**L1 服务层**是 `lingtai serve`（REST + MCP streamable-http + Web UI + 备份循环），为唯一写入点，检索 BM25 分路——SQLite 形态本地 tantivy（jieba 中文分词）、PG 形态缺省 pg_search 内置（M16，本地 tantivy 索引目录在该形态不再参与；tantivy 为显式逃生舱），配置 `[llm.embedding]` 后升级为混合检索（BM25 + 向量余弦 + RRF 融合 + 条件精排，M2-9）；**L2 提炼层**（M2 起 `lingtai-dream`）做会话流水→情景的编码与矛盾审计（语义/程序级升级为远期）；**L3 适配层**面向 Claude Code / Codex / Cursor 等，MCP 为主、文件标准兜底（本仓库交付 `lingtai local` 本地网关与 Claude Code 接入物）；**L4 治理层**（后续里程碑）做资产化、所有权与 ACL。索引目录与导出 Markdown 均为可随时重建的视图，损坏即重建。
 
 Workspace 布局（cargo workspace，Rust 1.85 / edition 2024）：
 
@@ -148,11 +148,18 @@ bind = "0.0.0.0:8420"     # 监听地址
 
 [storage]
 backend = "sqlite"        # 存储后端（M3-4）：sqlite（缺省）| postgres（团队部署）
-data_dir = "./data"       # sqlite 库/tantivy 索引/快照目录（postgres 时仍承载索引与快照）
+data_dir = "./data"       # sqlite 库/tantivy 索引/快照目录（postgres 时承载快照；
+                          # tantivy 逃生舱时仍承载索引缓存——见「PostgreSQL 团队部署」节）
 
 # [storage.postgres]                          # 仅 backend = "postgres" 时消费
 # dsn = "postgresql://user:pass@host:5432/lingtai"  # 必填：缺失或连不上启动即报错，不回退 sqlite
 # max_pool = 8                                # 可选：连接池上限（缺省 8）
+# bm25_backend = "pg_search"                  # 可选（M16）：BM25 通道——"pg_search"（缺省，
+#                                             # BM25 内置 PG：connect 预建扩展 + bm25 索引，
+#                                             # 需 pg_search ≥ 0.25 + shared_preload_libraries）|
+#                                             # "tantivy"（逃生舱：无法安装 pg_search 的环境
+#                                             # 沿用本地 tantivy，行为 = M16 前现状）；未知值
+#                                             # 启动报错。详见「PostgreSQL 团队部署」节
 
 [backup]
 strategy = "snapshot"     # M1 仅支持 snapshot
@@ -274,6 +281,8 @@ watch_scope = "personal:default"       # `lingtai watch` 同步的 scope
 
 配置 `[llm.embedding]` 后，REST `/api/search`、MCP `mem_search` 与 Web UI 搜索页（`/`，M4 起同切）从纯 BM25 升级为**混合检索**（同步 BM25 语义保留在门面 `Lingtai::search`，M1 契约不动；wire 不变，仅排序变优；未配置 embedding 时 UI 行为等价 BM25）：
 
+**BM25 分路（M16，spec §12.12-2）**：BM25 一路的取数经单一接线点 `Lingtai::bm25_channel` 分路——`StoreBackend::bm25_native()` 为真的后端先走引擎内置通道 `StoreBackend::bm25_search(query_tokens, filter, cap) -> anyhow::Result<Option<Vec<SearchHit>>>`（**None = 该后端无内置通道，门面回落本地 tantivy `Indexer::search`**——sqlite 全链路 / PG tantivy 逃生舱；**Some = 后端承担 BM25**——pg_search 形态，hits 已按 `(score DESC, id ASC)` 确定性排序；**Err = 错误通道**，SQL 失败原样上抛而非吞错降级，fail-closed）；查询串先经 `Indexer::tokenize_query` 预分词成 token 数组（同源同版本分词器，规避 pg_search jieba 空格 token 陷阱）。融合与纯 BM25 降级路两消费面同源本口。门面 async 形态 `Lingtai::bm25_search(q, filter, limit) -> Result<Vec<SearchHit>>`（Option 已在通道内收敛）是 dream 升级/归并级的相似检索消费口——pg_search 形态下同步 M1 契约口 `Lingtai::search` 对应的本地 tantivy 是空索引（该形态不写不查），dream 的检索语义必须走 async 口；sqlite/逃生舱形态两口语义逐字节一致。
+
 1. **两路召回**：BM25 top30 与向量余弦 top30。向量路对候选记忆按 MemFilter 过滤（type/scope 过滤 + active/pending 可见性——conflict/archived 不得经向量路浮现）。KNN pre-filter（M4 起，R-M4-1 双轨）：被过滤项占满 top-30 槽时窗口外的合格项照常召回——PG 侧把过滤下推进 KNN SQL（JOIN memories + 事务内 `SET LOCAL hnsw.iterative_scan = strict_order`，pgvector 0.8 迭代扫描语义），sqlite-vec 侧 over-fetch 迭代扩窗（k→3k→9k 上限，窗内过滤后仍不足即真不足）。旧的"过滤项占满 top-30 少召回"边界已修。
 2. **RRF 融合**：两路 id 列表按 `1/(k+rank)` 求和、降序——k 缺省 60（业界常用），M12 起 `[search] rrf_k` 可配（`1..∞`；0 钳 1；eval 矩阵显示权重全关下 k ∈ {1,60,600} 读数持平，60 保留）。k 越大两路位次差越平缓——**注意与加权的交互**：k 拉大意味着 RRF 分数带被压缩，非零权重的重排杠杆相对放大（实测 0.2/0.2 + k=600 时 R@5 塌到 0.412，见调优指南表）。
 3. **recency/confidence 加权（M5-T1，M12 校准后缺省 0.1/0/τ30）**：融合分（及纯 BM25 降级路径分）乘 `1 + w_r·exp(-距上次访问天数/τ) + w_c·confidence` 后**稳定重排**——只改相对序，不改召回集与 wire（`[search]` 四键见配置段；任一键 0 = 对应因子关闭，负值钳 0）。从未访问（`last_accessed_at` 为 NULL）无 recency 信号、不加成；精排窗取**加权后**的前 20 条。全 0 时序与分值与 M2-9 完全一致（core 门面缺省即全 0）。M12 落定说明：eval 矩阵的全局最优是 0/0，但与**冻结 accept-m5 §1**冲突（该段验收「缺省 recency 加权在位」——启动日志 `search weighting enabled` + 同分平手下刚访问者反超，w_r=0 即 FAIL）；冻结兼容域内取最优 0.1/0（w_c 是实测有害因子：0.1 即压词法 R@5 至 0.844；w_r=0.1 近乎无害），R-M5-3 的 0.2/0.2 温和缺省退役——实测表见「检索质量评测」节调优指南。锚测试语义：M2-T9 名次敏感断言按 spec §12.2-3 授权更新（本任务实测锚断言均为成员断言，零改动全绿）。
@@ -298,7 +307,7 @@ lingtai embed --batch 8
 
 **检索可解释（M11，R-M11-3）**：`GET /api/search?explain=1`（或 `true`）时每条命中附 `explain` 对象——分路贡献分解 `{bm25_rank, vec_rank, rrf, recency_boost, confidence_w, final}`（恒等式 `final = rrf × (1 + recency_boost? + confidence_w)` 与 M5-T1 加权公式一致，测试锁定）。降级路字段缺失形态如实呈现：无 embedder（纯 BM25 路降级）→ `vec_rank` 缺失；从未访问 / recency 因子关 → `recency_boost` 缺失；被 over-fetch/行级过滤滤掉的条目不出现。**REST-only 可选参数**：MCP wire 零变化；无参数时响应形状零变化（不带 explain 键）。
 
-**时间区间过滤（M13，spec §12.9-1）**：`GET /api/memories` 与 `GET /api/search` 增可选查询参数 `since` / `until`——RFC3339 **必须带时区**（`2026-11-18T00:00:00Z` 或 `2026-11-18T08:00:00+08:00` 均可，同一时刻等价），**闭区间**（两端取等恰好命中），作用 `created_at`（记忆形成时间；不取受审核/touch 干扰的 modified_at）。非法格式 / 无时区 / 空串 → 400。与既有过滤栈（scope 前缀 / status / 行级 ACL）AND 组合；列表侧时间谓词下推 SQL（分页窗口在全部谓词过滤后的行集上取，分页精确），检索侧两路候选**融合前**过滤——pgvector 侧 SQL 下推 `created_at BETWEEN`，sqlite-vec 与 tantivy 侧按 M10 over-fetch 形状（窗口 3×、CAP 200）后过滤。**REST-only 可选参数**（沿 explain 先例）：MCP `mem_search` 不加时间参数；无参数行为零漂移。双后端语义等价的根基：SQLite 侧 created_at 为定宽 UTC 纳秒串（字典序 = 时间序），入参先归一成同形态再比；PG 侧 TIMESTAMPTZ 原生时刻比较——`+08:00` 与 `Z` 表达的同一时刻命中同一行（双后端参数化测试锁定）。
+**时间区间过滤（M13，spec §12.9-1）**：`GET /api/memories` 与 `GET /api/search` 增可选查询参数 `since` / `until`——RFC3339 **必须带时区**（`2026-11-18T00:00:00Z` 或 `2026-11-18T08:00:00+08:00` 均可，同一时刻等价），**闭区间**（两端取等恰好命中），作用 `created_at`（记忆形成时间；不取受审核/touch 干扰的 modified_at）。非法格式 / 无时区 / 空串 → 400。与既有过滤栈（scope 前缀 / status / 行级 ACL）AND 组合；列表侧时间谓词下推 SQL（分页窗口在全部谓词过滤后的行集上取，分页精确），检索侧两路候选**融合前**过滤——pgvector 与 pg_search（M16）侧 SQL 下推 `created_at BETWEEN`，sqlite-vec 与 tantivy 侧按 M10 over-fetch 形状（窗口 3×、CAP 200）后过滤。**REST-only 可选参数**（沿 explain 先例）：MCP `mem_search` 不加时间参数；无参数行为零漂移。双后端语义等价的根基：SQLite 侧 created_at 为定宽 UTC 纳秒串（字典序 = 时间序），入参先归一成同形态再比；PG 侧 TIMESTAMPTZ 原生时刻比较——`+08:00` 与 `Z` 表达的同一时刻命中同一行（双后端参数化测试锁定）。
 
 **存储后端上报（M4-B3 / R-M4-2）**：serve 给所有 `/api/*` 响应统一注入只读头 `x-lingtai-storage: sqlite|postgres`（中间件一层，只增不改、向后兼容——既有客户端与验收脚本 grep 断言不受影响；UI 页与 `/mcp` 不带）；`lingtai doctor` 探测该头并在表格后输出一行后端显示，头缺失（M4 前旧版服务端）显示"未知"、不构成 FAIL。
 
@@ -433,22 +442,27 @@ bash scripts/accept-m2.sh
 
 ```bash
 # PG 段可选：挂 LINGTAI_ACCEPT_PG_DSN（独立于 cargo 测试的 LINGTAI_TEST_PG_DSN，
-# 验收自建独立库，不碰共享测试库）；未设只 SKIP 不 FAIL（R-M3-4）
-export LINGTAI_ACCEPT_PG_DSN='postgres://lingtai:lingtai@127.0.0.1:15432/lingtai_test'
+# 验收自建独立库，不碰共享测试库）；未设只 SKIP 不 FAIL（R-M3-4）。
+# M16（R-M16-2 修订）：目标环境为带 pg_search 的 PG 服务端——pgsearch 容器
+# （paradedb @15433）为例；缺省 bm25 配置（= 真实缺省 pg_search 主路径）。
+# tantivy 逃生舱路径由 cargo 测试矩阵承载（15432 pgvector 容器，
+# LINGTAI_TEST_PG_DSN），验收脚本不再覆盖。
+export LINGTAI_ACCEPT_PG_DSN='postgres://lingtai:lingtai@127.0.0.1:15433/lingtai_test'
 bash scripts/accept-m3.sh
 ```
 
 | 脚本段 | 覆盖 | 关键断言 |
 |---|---|---|
 | A) sqlite 后端（永远跑） | 存储抽象不回归：显式 `backend = "sqlite"` 下核心链原样成立 | 启动能力日志 `storage=sqlite vectors=sqlite-vec`；save→search 命中→PATCH 编辑→status 批准→gen AGENTS.md 含条目（标题 + `> 来源: <id>`）→快照 `backups/lingtai-*.db` 存在 |
-| B) PG 后端（env 门控） | StoreBackend 的 PG 实现走同一 wire（R-M3-4/7） | 脚本自建 `lingtai_accept_<pid>` 库 + `CREATE EXTENSION vector`，`backend = "postgres"` 起 serve（能力日志 `storage=postgres vectors=pgvector`）→ **与段 A 完全相同的断言序列** → 快照产物 `backups/lingtai-*.dump` 非空（pg_dump 缺失仅此断言 SKIP 提示，同时核对启动日志的「快照不可用」warn）；收尾 `DROP DATABASE ... WITH (FORCE)` |
+| B) PG 后端（env 门控） | StoreBackend 的 PG 实现走同一 wire（R-M3-4/7）；M16 起 pg_search 主路径 | 脚本自建 `lingtai_accept_<pid>` 库 + `CREATE EXTENSION vector`（pg_search 扩展与 bm25 索引由 serve 连接侧自建，migration v9），`backend = "postgres"`（**bm25_backend 不写 = 缺省 pg_search**，R-M16-2）起 serve（能力日志 `storage=postgres vectors=pgvector`）→ **与段 A 完全相同的断言序列**（search 命中为集合级口径——R-M16-3：跨后端不比 BM25 排序/分数）→ 快照产物 `backups/lingtai-*.dump` 非空 → **灾备冒烟**（M16 追加项 7）：pg_dump 产物 pg_restore 进全新库 → 起 serve connect → `/api/search` 命中核心链条目（bm25 通道在恢复库上工作；pg_dump/pg_restore 缺失仅这两断言 SKIP 提示，同时核对启动日志的「快照不可用」warn）；收尾 `DROP DATABASE ... WITH (FORCE)` |
 | C) 两后端等价抽检 | 同输入序列两库行为一致 | 3 条不同 type 记忆各自 status 流转（semantic 批准 / procedural 批准→矛盾→裁决 / feedback 批准→归档）+ 一次 PATCH 编辑，分别打两库 → `GET /api/memories/{id}` 响应逐字段一致（id/时间戳除外——两库各自生成 ULID 与写入时刻，且 PG 微秒/SQLite 纳秒精度差）；scope 列表归一化后集合一致 |
 
 人工验收清单（真 PG 服务器部署项；本机容器路径已由脚本 B/C 段覆盖）：
 
-- [ ] 真 PG 服务器部署（**待部署环境验证**）：安装 PostgreSQL 15+ → 建库与专用角色（角色需 CREATEDB 或由 DBA 预建库）→ 拷贝 `config.server.example.toml` 改 dsn → `lingtai serve --config` 启动 → 确认启动日志出现 `storage=postgres vectors=pgvector`（需 `-l info`）。
-- [ ] pgvector 扩展安装（R-M3-3 前提）：Debian/Ubuntu `apt install postgresql-16-pgvector`，或直接用 `pgvector/pgvector:pg16` 镜像；连接角色有 `CREATE EXTENSION` 权限或 DBA 预建 `CREATE EXTENSION vector`——服务端缺失时 serve 启动明确报错，不降级。
-- [ ] pg_dump 前提（快照逃生舱）：部署机 PATH 有 pg_dump 且版本不低于服务端大版本（`apt install postgresql-client`；macOS `brew install libpq` 后把 `/opt/homebrew/opt/libpq/bin` 加入 PATH，或设 `PG_DUMP_BIN` 指路）。缺失仅快照不可用：启动单次 warn + 备份循环逐轮跳过，读写检索不受影响。
+- [ ] 真 PG 服务器部署（**待部署环境验证**）：按「PostgreSQL 团队部署」节三形态之一部署（paradedb 官方镜像 / deb+rpm+pkg / 托管 PG 逃生舱）→ 建库与专用角色（角色需 CREATEDB 或由 DBA 预建库）→ 拷贝 `config.server.example.toml` 改 dsn → `lingtai serve --config` 启动 → 确认启动日志出现 `storage=postgres vectors=pgvector`（需 `-l info`）。
+- [ ] pgvector 扩展安装（R-M3-3 前提）：Debian/Ubuntu `apt install postgresql-16-pgvector`，或直接用 `pgvector/pgvector:pg16` 镜像（paradedb 镜像自带两者）；连接角色有 `CREATE EXTENSION` 权限或 DBA 预建 `CREATE EXTENSION vector`——服务端缺失时 serve 启动明确报错，不降级。
+- [ ] pg_search 扩展安装（M16 前提，缺省 `bm25_backend="pg_search"` 时）：pg_search ≥ 0.25 且 `shared_preload_libraries = 'pg_search'`（paradedb 官方镜像预配；既有 PG 装 deb/rpm/pkg 后改 postgresql.conf 重启）——缺失或版本过旧时 serve 启动明确报错（附三形态部署指引），不降级；无法 preload 的托管 PG 设 `bm25_backend = "tantivy"` 逃生舱。详见「PostgreSQL 团队部署」节。
+- [ ] pg_dump 前提（快照）：部署机 PATH 有 pg_dump 且版本不低于服务端大版本（`apt install postgresql-client`；macOS `brew install libpq` 后把 `/opt/homebrew/opt/libpq/bin` 加入 PATH，或设 `PG_DUMP_BIN` 指路）。缺失仅快照不可用：启动单次 warn + 备份循环逐轮跳过，读写检索不受影响。pg_search 形态库的恢复目标库还须具备 pg_search + preload（见「PostgreSQL 团队部署」节灾备口径）。
 - [ ] HNSW/dims 换模型重建向量表：换不同维度的嵌入模型时——先停 serve → PG 侧 `DROP TABLE memory_vectors`（HNSW 索引随表消亡）、sqlite 侧删 `mem_vec` → `[llm.embedding] dims` 改为新模型输出维度 → 重启 serve（M4-A1 自愈：检测到表缺失但版本已记账 → info 日志 + 按新 dims 补建空表与 HNSW 索引）→ `lingtai embed` 全量回填（幂等）。维度在开库时固定，查询向量不符明确报错（R-M3-6）。
 - [ ] `lingtai embed` 回填实测：重建向量表后执行 `lingtai embed`，确认缺向量行补齐、混合检索恢复向量路召回。
 
@@ -565,33 +579,61 @@ WantedBy=multi-user.target
 sudo systemctl daemon-reload && sudo systemctl enable --now lingtai
 ```
 
-## PostgreSQL 团队部署（M3-4）
+## PostgreSQL 团队部署（M3-4；M16 起三件套）
 
-单机缺省 SQLite（零配置，M1 行为不动）；团队多机共享一套记忆库时切 PG 后端：
+单机缺省 SQLite（零配置，M1 行为不动）；团队多机共享一套记忆库时切 PG 后端。M16（spec §12.12）起 PG 形态为**三件套**：事实表 + pgvector 向量 + pg_search（ParadeDB）BM25——memories 数据与全文索引同库，本地 tantivy 索引目录在 PG 形态缺省不再参与（tantivy 保留为显式逃生舱）；SQLite 形态零变化。
 
 ```toml
 [storage]
 backend = "postgres"
-data_dir = "./data"      # 索引缓存（tantivy）与快照目录仍落部署机本地盘
+data_dir = "./data"      # pg_search 模式下仅承载快照目录（BM25/向量全在库内；
+                         # tantivy 逃生舱时仍承载索引缓存与快照）
 
 [storage.postgres]
 dsn = "postgresql://user:pass@host:5432/lingtai"
 max_pool = 8
+bm25_backend = "pg_search"   # 可选（M16）：缺省即 pg_search；"tantivy" = 逃生舱（见下）
 ```
 
 完整模板见 `config.server.example.toml`（含 `[llm.*]`/`[dream]` 注释段，拷贝改 dsn 即用）。
 
-**部署前提**：
+**前提**：① pgvector 扩展 ≥ 0.8（R-M3-3，下限 M4 起——KNN pre-filter 的过滤下推依赖 `hnsw.iterative_scan` 迭代扫描，R-M4-1；更老版本不报错，但带过滤的 top-k 召回边界回退）；② 缺省 `bm25_backend="pg_search"` 时服务端 pg_search ≥ 0.25（代际门见下）；③ 部署机 PATH 有 pg_dump（快照；缺失启动 warn「快照不可用」、备份循环逐轮跳过——检索/读写不受影响）。连接角色有权 `CREATE EXTENSION`（或由 DBA 预建扩展）——扩展整体缺失时 serve 启动明确报错，不降级。
 
-1. **pgvector 扩展 ≥0.8**（R-M3-3；下限 M4 起）：PG 服务端安装 pgvector **不低于 0.8**（KNN pre-filter 的过滤下推依赖 `hnsw.iterative_scan` 迭代扫描，R-M4-1；更老版本不报错，但带过滤的 top-k 召回边界回退——被过滤项占满窗口时窗口外合格项可能丢失）。连接角色有权 `CREATE EXTENSION`（或由 DBA 预建）。扩展整体缺失时 serve 启动即明确报错，不降级。
-2. **pg_dump**（快照）：部署机 PATH 有 pg_dump（`apt install postgresql-client` / `brew install libpq` 后把 `/opt/homebrew/opt/libpq/bin` 加入 PATH，或设 `PG_DUMP_BIN` 指路）。缺失时启动 warn「快照不可用」、备份循环逐轮跳过——检索/读写不受影响。
+### 部署三形态（pg_search 主路径）
+
+| 形态 | 做法 | 适用 |
+|---|---|---|
+| ① paradedb 官方镜像 | `paradedb/paradedb`（自带 pg_search + pgvector + `shared_preload_libraries` 预配；实测 v0.27.0 = PG 18.7 + pg_search 0.27.0 + vector 0.8.6） | 新部署最省事——一个容器三件套齐 |
+| ② 既有 PG 装包 | ParadeDB 的 deb/rpm/pkg 包（**PG 15+，amd64/arm64**）；装包后在 postgresql.conf 设 **`shared_preload_libraries = 'pg_search'`（必需，重启生效）**；pgvector 为 pg_search 自身依赖一并安装 | 已有 PG 服务器不想换库 |
+| ③ 托管 PG（无法 preload） | `[storage.postgres] bm25_backend = "tantivy"` **逃生舱**：BM25 沿用部署机本地 tantivy（行为 = M16 前现状——不探测 pg_search 扩展、不建 bm25 索引，data_dir 承载索引缓存） | RDS/云 PG 等改不了 preload 的环境 |
+
+serve connect 教义（缺省 `pg_search` 模式）：`CREATE EXTENSION IF NOT EXISTS pg_search`（与 vector 同教义——失败启动明确报错、附上表三形态指引，不静默回退 tantivy）+ **extversion ≥ 0.25 代际门**（R-M16-6：0.25 起为新 API 代际——`USING bm25` 索引 + `|||`/`&&&` 操作符 + `pdb.score()`；0.17 旧 API `@@@`+JSON 不支持，版本过旧启动报错指引用 0.25+，不为旧 API 写双路径）。migration v9 建 bm25 索引：`CREATE INDEX IF NOT EXISTS idx_memories_bm25 ON memories USING bm25 ((id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba), type, scope, status, created_at)`；自愈教义扩展——connect 时校验 `pg_indexes`，索引缺失（DBA DROP、tantivy 模式记账后中途切 pg_search 等）即 info 日志 + 重建。tantivy 逃生舱模式下 migration v9 跳过 DDL 但版本账照记 9（R-M16-1）——中途切 pg_search 由自愈补建索引兜底。
+
+### 已知边界（pg_search 形态，如实记录）
+
+- **TopK 两列下推不支持 → Rust 侧 tiebreak**：`ORDER BY pdb.score(id) DESC LIMIT n` 实证走 `TopKScanExecState` 下推；pg_search 0.27.0 不支持 (score, id) 两列下推——确定性排序 `(score DESC, id ASC)` 的第二键在 **Rust 侧稳定排序**完成。跨后端 BM25 分数体系本就不逐位可比（见下「跨后端已知差异」），同分时 id 升序是两后端共同的确定性约定。
+- **jieba 空格 token 陷阱 → 查询必须预分词**：pg_search 的 jieba 分词把**空格本身作为 token**（`'偏好 Rust'::pdb.jieba` → `{偏好," ",rust}`）——查询串直传 `|||` 会因空格 token 污染 OR 集合（含空格的 body 全命中）。lingtai 的查询侧固定走 **Rust jieba-rs 预分词 token 数组** + `||| $1::text[]`（EXPLAIN 实证 `match_array conjunction_mode:false` = OR 语义）：与 tantivy 通道同源同版本分词器，天然规避该陷阱；空 token 数组 = 0 命中（安全边界）。
+- **每表单 paradedb 索引 → 加列需 DROP+CREATE**：paradedb 每表仅允许一个 `USING bm25` 索引，过滤列（type/scope/status/created_at）与分词列（title/body）已一次配齐覆盖当前查询面；未来查询面加列（如 tags 进过滤）须 `DROP INDEX idx_memories_bm25` 后带新列重建（重建期间 BM25 通道不可用——安排在停机窗口或接受短暂降级）。
+- **并发首连自愈竞态（R-M16-7）**：多实例同时对同一新建库首次 connect 时，迁移/自愈的 `CREATE INDEX` 理论上可能竞态撞车——失败即 fail-closed 报错、重试即收敛（与 v1..v8 迁移的既有暴露面同构）；根除方案（迁移外套 `pg_advisory_lock`）为后续候选。多实例同库非支持部署形态（serve 是唯一写入点教义）。
+
+### 跨后端已知差异（BM25 通道，非缺陷——代际语义差如实记录）
+
+同数据同查询，SQLite(tantivy) 与 PG(pg_search) 的**命中 id 集合**等价（中文 OR 语义、四类预融合过滤一致；cargo 测试矩阵 `pgsearch_bm25_or_hit_set_matches_sqlite_tantivy` 锁定，R-M16-3 集合级口径）；**BM25 分数与排序不要求跨后端逐位一致**（实现与参数差异，RRF 融合只取 rank 层吸收）。三项并列的已知差异：
+
+1. **字段 boost**：tantivy 侧 title 命中有 ×2 boost，pg_search 索引无字段 boost——查询词只在 title 或只在 body 出现时，两侧的 #1 可能不同（排序差已被 R-M16-3 集合级口径接受：命中集合仍等价）。
+2. **复合词召回面**：pg_search 索引侧 `pdb.jieba` 缺省 `search_mode` 开 = 复合词**与子词并留**（如「南京市长江大桥」→ {南京, 京市, 南京市, 长江, 大桥, 长江大桥}），tantivy 侧查询 jieba-rs 只切复合词——复合词查询词（如「连接池」）在 pg 侧可因子词命中更多行：跨后端**召回面**有差（代际语义差，非缺陷；纯独立成词的查询词两侧召回一致）。
+3. **snippet 退化**：pg_search 形态命中无 tantivy 式高亮 snippet——回落纯文本摘要（正文前 100 字 + 超长省略号，`excerpt_plain`，与向量路命中兜底同源）；tantivy 侧保留高亮。
+
+### 快照与灾备口径（pg_search 形态）
+
+快照产物 = `pg_dump -Fc`（`backups/lingtai-*.dump`，密码经 PGPASSWORD env 不进 argv；pg_dump 缺失启动 warn「快照不可用」）。**灾备注意（M16）**：pg_search 形态库的 pg_dump 产物**内嵌 bm25 索引 DDL**（`CREATE INDEX ... USING bm25`）与扩展项（`EXTENSION pg_search`/`vector`、paradedb schema）——**恢复目标库所在服务端必须具备 pg_search 扩展（≥ 0.25）且 `shared_preload_libraries = 'pg_search'`**，否则 restore 在建索引/建扩展处硬失败（这正确地拦下了「恢复到一个跑不了 BM25 的库」的错误操作）。已知良性噪声：paradedb 官方镜像的全新库（template1 已带 paradedb schema）restore 时 `schema "paradedb" already exists` 一条被 ignore，属预期（与 pg_search 扩展自带 schema 的预装机制相关，非数据问题）。恢复后 serve connect：迁移账已记 v9 + 自愈校验索引在场，直接服务——`accept-m3.sh` 段 B 已内置灾备冒烟（dump → 全新库 restore → connect → `/api/search` bm25 命中）。tantivy 逃生舱形态的 dump 不含 bm25 DDL（v9 跳过），恢复目标只须 vector。
 
 **行为口径**：
 
-- `backend = "postgres"` 而 dsn 缺失/连不上（或 backend 拼错）→ 启动**明确报错退出**，绝不静默回退 sqlite（连错库比报错更糟，R-M3-1）。
-- 启动能力日志一行：`storage=postgres vectors=pgvector`（sqlite 侧为 `storage=sqlite vectors=sqlite-vec`）——后端在用哪个引擎看这行日志；注意日志缺省 `warn` 级，该行需 `lingtai serve -l info`（或 `--log-level info`）启动才可见。`lingtai doctor` 亦可探测后端（M4 起：`/api/*` 响应头 `x-lingtai-storage` → 输出一行后端显示，只读头向后兼容，见"混合检索与向量召回"节）。
+- `backend = "postgres"` 而 dsn 缺失/连不上（或 backend 拼错、bm25_backend 取未知值）→ 启动**明确报错退出**，绝不静默回退 sqlite（连错库比报错更糟，R-M3-1）。
+- 启动能力日志一行：`storage=postgres vectors=pgvector`（sqlite 侧为 `storage=sqlite vectors=sqlite-vec`）——后端在用哪个引擎看这行日志；BM25 通道形态由配置决定（缺省 pg_search / 显式 tantivy），能力日志行不变；注意日志缺省 `warn` 级，该行需 `lingtai serve -l info`（或 `--log-level info`）启动才可见。`lingtai doctor` 亦可探测后端（M4 起：`/api/*` 响应头 `x-lingtai-storage` → 输出一行后端显示，只读头向后兼容，见"混合检索与向量召回"节）。
 - 快照产物按后端命名：sqlite `backups/lingtai-*.db`（`VACUUM INTO`）、postgres `backups/lingtai-*.dump`（`pg_dump -Fc`）；备份轮转对两种后缀统一计数（sqlite→pg 迁移期同目录共存也不漏删）。两后端同走"临时名 + rename"原子写（M6-B2）：强退至多留 `.tmp` 残留（启动清扫，恢复只认正式名）。
-- `[llm.embedding] dims`（可选，缺省 1024 = bge-m3 口径）传给两后端建/校验向量表（R-M3-6）：维度在开库时固定，查询向量与库内不符明确报错；**须与嵌入模型实际输出一致**，否则嵌入写入被拒。切维度需重建向量缓存（M4-A1 自愈：sqlite 删 `mem_vec` / PG `DROP TABLE memory_vectors` 后重启即按新 dims 补建空表，`lingtai embed` 回填）。
+- `[llm.embedding] dims`（可选，缺省 1024 = bge-m3 口径）传给两后端建/校验向量表（R-M3-6）：维度在开库时固定，查询向量与库内不符明确报错；**须与嵌入模型实际输出一致**，否则嵌入写入被拒。切维度需重建向量缓存（M4-A1 自愈：sqlite 删 `mem_vec` / PG `DROP TABLE memory_vectors` 后重启即按新 dims 补建空表，`lingtai embed` 回填）。bm25 索引与向量表独立——`DROP TABLE memory_vectors` 不动 bm25 索引，反之亦然。
 
 ## 安全：Token 鉴权（M8；M9 起多用户身份；M12 起写入门禁；M15 起账号入库）
 

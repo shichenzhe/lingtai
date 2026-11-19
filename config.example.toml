@@ -36,8 +36,19 @@ data_dir = "./data"
 # dsn = "postgresql://user:pass@db.example.internal:5432/lingtai"
 #                                          # 必填：缺失或连不上启动即报错，不回退 sqlite
 # max_pool = 8                              # 可选：连接池上限（缺省 8）
-# PG 部署前提：服务端装 pgvector（缺失启动报错）+ 部署机 PATH 有 pg_dump
-# （缺失启动 warn"快照不可用"）。完整模板见 config.server.example.toml。
+# bm25_backend = "pg_search"                # 可选（M16）：BM25 通道两取值——
+#                                          # "pg_search"（缺省）：BM25 内置 PG（connect
+#                                          # 自建 pg_search 扩展 + bm25 索引，需服务端
+#                                          # pg_search ≥ 0.25 且 shared_preload_libraries
+#                                          # = 'pg_search'；本地 tantivy 索引目录不参与）|
+#                                          # "tantivy"（逃生舱）：无法安装 pg_search 的
+#                                          # 环境（如托管 PG）沿用本地 tantivy，行为 =
+#                                          # M16 前现状（不探测扩展不建索引）；未知值
+#                                          # 启动报错。
+# PG 部署前提：服务端装 pgvector（缺失启动报错）+ 缺省 bm25_backend 时 pg_search
+# （三形态：paradedb 官方镜像 / deb+rpm+pkg 包 + preload / 逃生舱 tantivy）+
+# 部署机 PATH 有 pg_dump（缺失启动 warn"快照不可用"）。完整模板与已知边界见
+# config.server.example.toml 与 README「PostgreSQL 团队部署」节。
 
 [backup]
 strategy = "snapshot"
