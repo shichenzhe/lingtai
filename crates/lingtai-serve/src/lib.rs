@@ -111,7 +111,9 @@ impl Default for GenCfg {
 /// M11 起接 `redact`（五级 LLM 管道敏感信息双重过滤，R-M11-1：输入侧
 /// +产出 body；decay 无 LLM 不接；false = 直通）。M12-TB 起接 `profile`
 /// （画像级开关，缺省开——聚合 `personal:<default_user>` 的 user/feedback
-/// 型 active 记忆归纳画像，见 lingtai-dream profile 模块）。
+/// 型 active 记忆归纳画像，见 lingtai-dream profile 模块）。M14 起接
+/// `invalidate_on_rewrite`（会话回退软失效联动开关，缺省开——false =
+/// Rewrite 三态判定仍返回但不联动，见 spec §12.10-4）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default)]
 pub struct DreamCfg {
@@ -144,6 +146,13 @@ pub struct DreamCfg {
     /// → LLM 归纳 → lt:profile:<user> 单键 upsert 的 pending user 型画像）；
     /// false = 跳过。**缺省 true**。
     pub profile: bool,
+    /// 会话回退软失效联动开关（M14，spec §12.10-4）：true = capture 侧
+    /// Rewrite 重捕获（回退/分叉/改写）后把旧 source 记忆批量置 conflict
+    /// （软失效，版本链留快照可人工回滚）；false = 三态判定仍返回但
+    /// **不执行联动**。**缺省 true**（缺省行为变化经用户显式批准记录
+    /// 在案——spec §12.10-4 铁则例外裁定；既有测试与七脚本不覆盖
+    /// Rewrite 重报场景，零漂移照绿为证）。
+    pub invalidate_on_rewrite: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -293,6 +302,7 @@ impl Default for DreamCfg {
             decay_hard_days: 180,
             redact: true,
             profile: true,
+            invalidate_on_rewrite: true,
         }
     }
 }
@@ -1039,6 +1049,32 @@ mod tests {
         assert!(!cfg.r#gen.l0, "false = 端点 404（R-M13-6）");
         assert_eq!(cfg.r#gen.l0_sessions, 3);
         assert_eq!(cfg.r#gen.l0_lines, 7);
+    }
+
+    // ---- M14（spec §12.10-4）：[dream] invalidate_on_rewrite 两态 ----
+
+    /// 缺省 true（缺省行为变化经用户显式批准——铁则例外裁定）；段缺失/
+    /// 键缺失 → 缺省；显式 false 生效（= 三态判定仍返回但不执行联动，
+    /// 联动开关的消费面在 capture 侧，M14-Task B 接线）。
+    #[test]
+    fn config_dream_invalidate_on_rewrite_two_states() {
+        assert!(
+            ServeConfig::default().dream.invalidate_on_rewrite,
+            "缺省开（软失效联动）"
+        );
+        // 段缺失 → 缺省 true（serde(default)，与既有段语义一致）
+        let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
+        assert!(cfg.dream.invalidate_on_rewrite, "段缺失 → 缺省开");
+        // 部分键：本键缺失 → 缺省；其余 dream 键不受扰
+        let cfg = parse_cfg("[dream]\naudit_sample = 5\n");
+        assert!(cfg.dream.invalidate_on_rewrite);
+        assert_eq!(cfg.dream.audit_sample, 5);
+        // 显式关
+        let cfg = parse_cfg("[dream]\ninvalidate_on_rewrite = false\n");
+        assert!(
+            !cfg.dream.invalidate_on_rewrite,
+            "显式 false = 判定仍返回但不联动"
+        );
     }
 
     // ---- 冻结契约：config.example.toml 零生效键 ----

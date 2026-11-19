@@ -86,6 +86,11 @@ keep = 24
 #                           # 记忆 → LLM 归纳 → lt:profile:<default_user> 单键
 #                           # upsert 的 pending user 型画像（进审核队列；内容
 #                           # 未变不更新）。false = 跳过；缺省 true。
+# invalidate_on_rewrite = true  # M14：会话回退软失效联动——Rewrite 重捕获
+#                           # （回退/分叉/改写）时旧 source 记忆批量置
+#                           # conflict（软失效不删除，可人工回滚；actor=
+#                           # capture）；false = 三态判定仍返回但不联动；
+#                           # 缺省 true。
 
 # 写入门禁（M12，spec §12.8-3；整段可选——冻结契约：本文件零新增生效键，
 # 只注释示例）。缺省空列表 = 现状直通（所有写入保持各自路径的既有落点，
