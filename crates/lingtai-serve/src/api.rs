@@ -306,25 +306,22 @@ async fn search(
     // 超管/无鉴权走原路径（零漂移）。M11（R-M11-3）：explain=1 走可解释
     // 口（同管线附分解；MCP wire 不动）。
     // M17：explain 口返回 ExplainOutcome（命中 + 带外 rewritten_query
-    // ——查询改写发生时才有）；非 explain 路两分支仍 Vec<SearchHit>
-    // （wire 零变化），归一为 (hits, None)
-    let (hits, rewritten_query): (Vec<_>, Option<String>) = if explain {
-        match lt
-            .hybrid_search_explain(&q, &filter, guard.scope_view().as_ref(), limit)
+    // ——查询改写发生时才有）；非 explain 路归一为 (hits, None)。两分支
+    // 的 Err 统一单点走 error_response（查询语法错误 → 400 语义同源）
+    let searched = if explain {
+        lt.hybrid_search_explain(&q, &filter, guard.scope_view().as_ref(), limit)
             .await
-        {
-            Ok(outcome) => (outcome.hits, outcome.rewritten_query),
-            Err(e) => return error_response(e),
-        }
+            .map(|outcome| (outcome.hits, outcome.rewritten_query))
     } else {
         let h = match guard.scope_view() {
             Some(v) => lt.hybrid_search_visible(&q, &filter, &v, limit).await,
             None => lt.hybrid_search(&q, &filter, limit).await,
         };
-        match h {
-            Ok(h) => (h, None),
-            Err(e) => return error_response(e),
-        }
+        h.map(|hits| (hits, None))
+    };
+    let (hits, rewritten_query) = match searched {
+        Ok(v) => v,
+        Err(e) => return error_response(e),
     };
     if !explain {
         // 无 explain 参数：响应形状零变化（R-M11-3）——与既有路径逐字节

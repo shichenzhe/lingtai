@@ -387,17 +387,19 @@ eval 的价值在于**同 seed、同数据、只变一个配置维度**的 A/B �
 3. **recency 采纳 A/B（`--adopt N` 度量轨，M17）**：`--adopt` 之前的 recency 读数只有语料异质化的均匀底噪——每第 3 条记忆被 GET 刷 `last_accessed_at`（M11 起调参信号），两臂同在、gold 与非 gold 无差别，`recency_weight` 读不出定向差异。`lingtai eval --adopt <N>`（缺省 0 = 零漂移）在种子完成后、首条评测查询之前，对**每个查询 gold 集前 N 条**发 `GET /api/memories/{id}` 触服务端 touch（get 底账语义），给 gold 前缀注入定向行为历史，使 `[search]` recency 旋钮首次可在「gold 被访问过」的差异信号上 A/B；stderr 打一行 `adoption injected: X items (gold 前 N 条/查询)`，`--json` 报告新增 `adopt` 字段（既有键不变）。**纯 eval 度量轨**——生产零新旋钮，`recency_weight` 生产缺省沿 M12 校准 0.1 不动（R-M12-5 冻结兼容域；是否调整留矩阵数据说话）：
 
    ```bash
-   # 采纳矩阵：recency_weight × {0, 0.1, 0.3}（× --adopt 3 vs 缺省 0 两臂）
+   # 采纳矩阵：recency_weight × {0, 0.1, 0.3}（× --adopt 1 vs 缺省 0 两臂）
    # 需真实 embedding 端点——recency 读数面是混合检索态
    for w in 0 0.1 0.3; do
      LINGTAI_EVAL_EXTRA_TOML=$'[search]\nrecency_weight = '"$w"$'\n' \
-       lingtai eval --suite synth-zh-100 --seed 42 --adopt 3 --json \
+       lingtai eval --suite synth-zh-100 --seed 42 --adopt 1 --json \
        --embedding-url http://127.0.0.1:11434/v1 --embedding-model bge-m3 \
        > /tmp/adopt-w$w.json
    done
    ```
 
-   判读注记：recency 衰减为天粒度（τ=30 天），单次 eval 内全部 touch 同落当日桶——差分信号是 gold 前缀条目 `last_accessed_at` 的有/无（当日访问 exp(-Δ/τ) ≈ 1 满额加成 vs 无信号不加成）；语料异质化每第 3 条已 GET，是两臂同在的均匀底噪。
+   饱和警示：N≥3 时本合成语料全量触达——每条记忆都是某查询的 gold（词法簇 3 条 = gold 全体、改写簇 2 条 = gold 全体），差异信号归零；`--adopt 1` 差异最大、`--adopt 2` 次之（仅词法第三成员留差异）。矩阵示例因此取 `--adopt 1`。
+
+   判读注记：recency 衰减为天粒度（τ=30 天），单次 eval 内全部 touch 同落当日桶——差分信号是 gold 前缀条目（`--adopt N` 的前 N 条，N 的选取受上列饱和边界约束）`last_accessed_at` 的有/无（当日访问 exp(-Δ/τ) ≈ 1 满额加成 vs 无信号不加成）；语料异质化每第 3 条已 GET，是两臂同在的均匀底噪。
 
    通用法：**一次只动一个参数，同 seed 跑两轮，diff `--json` 输出**——这就是 eval 校准全部检索魔法数字的工作流。
 

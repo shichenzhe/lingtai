@@ -3557,13 +3557,12 @@ async fn api_search_explain_rewritten_query_top_level_and_default_shape() {
 }
 
 /// query_rewrite 缺省（不写键）零漂移：检索正常跑、响应无 rewritten_query
-/// 键、零 chat 请求（`[llm.chat]` 在场也不注入——双重闸的开关面；接线
-/// 决策面的同款计数断言见 lib.rs wire_query_rewriter 测试）。
+/// 键。注：本测试直建 app state（不经配置接线路径），chat 调用计数的
+/// 真锁在 lib.rs `wire_query_rewriter_double_gate_matrix`（决策面）与
+/// 上文 explain 测试的 received_requests 计数（路由面，mock 实接线）。
 #[tokio::test]
-async fn api_search_query_rewrite_default_off_zero_chat_and_no_key() {
+async fn api_search_query_rewrite_default_off_no_rewritten_key() {
     let dir = DataDir::new();
-    let server = MockServer::start().await;
-    chat_rewrite_mock(&server, "不该被调用的改写").await;
     let (lt, app) = state_with_embedder(dir.path(), None);
     lt.add(NewMemory {
         type_: MemoryType::Semantic,
@@ -3585,10 +3584,6 @@ async fn api_search_query_rewrite_default_off_zero_chat_and_no_key() {
     assert!(
         body.get("rewritten_query").is_none(),
         "缺省无顶层键：{body:?}"
-    );
-    assert!(
-        server.received_requests().await.unwrap().is_empty(),
-        "缺省 → 零 chat 请求"
     );
 }
 

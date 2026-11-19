@@ -6636,4 +6636,66 @@ mod dual_tests {
             "同步 search（M1 契约）恒 tantivy：pg_search 形态空命中（文档化行为）"
         );
     }
+
+    /// M17 组合测试：pg_search 主路径 × 查询改写——语料只含改写关键词、
+    /// 与原查询**零词重叠**（未改写时不可见 = 前置对照），wiremock chat
+    /// 回关键词 → `hybrid_search` 命中只能来自改写产物（BM25 引擎通道
+    /// 吃到改写串；`open_with_backend` 先例见上）。语料/查询词对沿 core
+    /// 侧 `query_rewrite_feeds_bm25_leg_only`（tantivy 通道已证零重叠）。
+    #[tokio::test]
+    async fn pgsearch_bm25_via_query_rewrite_hits() {
+        let Some((pgs, _g)) = pgsearch_only().await else {
+            eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，pg_search×改写组合测试跳过");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
+            .await
+            .unwrap();
+        let m = lt
+            .add(m16m(
+                "部署需要 keyword甲 与 keyword乙 两项前置工作",
+                MemoryType::Semantic,
+                MemoryStatus::Active,
+                "team:eng",
+                None,
+            ))
+            .await
+            .unwrap();
+        // 前置对照：改写器缺席 → 原查询零命中（零词重叠）
+        let hits = lt
+            .hybrid_search("生产环境怎么配参数", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert!(
+            hits.is_empty(),
+            "前置失败：原查询与语料存在词重叠，语料需换词"
+        );
+        // wiremock chat 恒回改写关键词 → 命中即证明改写产物驱动了
+        // pg_search 通道的 BM25
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"choices": [{"message": {"content": "keyword甲 keyword乙"}}]}),
+            ))
+            .mount(&server)
+            .await;
+        lt.set_query_rewriter(Some(
+            crate::llm::ChatClient::new(&crate::llm::ChatCfg {
+                base_url: server.uri(),
+                model: "test-model".into(),
+                api_key: None,
+            })
+            .unwrap(),
+        ));
+        let hits = lt
+            .hybrid_search("生产环境怎么配参数", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+            vec![m.id.clone()],
+            "改写产物应经 pg_search 通道命中"
+        );
+    }
 }

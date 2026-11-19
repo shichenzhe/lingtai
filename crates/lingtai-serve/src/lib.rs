@@ -648,18 +648,29 @@ fn pg_dump_available() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+/// 查询改写 chat 调用超时（M17）：改写在交互检索关键路径上，缺省 60s
+/// （LLM 长响应的 dream 口径）不可接受——超时即 warn 回落原查询，检索
+/// 不因改写慢而拖住。
+const QUERY_REWRITE_TIMEOUT_SECS: u64 = 10;
+
 /// 查询改写接线（M17，`[search] query_rewrite` + `[llm.chat]` 双重闸，
 /// 由 [`run`] 在 `set_rrf_k` 之后调用；独立成函数以便矩阵测试）：开关
 /// 开且 chat 在场才注入 [`Lingtai::set_query_rewriter`]；chat 缺失单次
 /// warn（配置意图未满足，R-M17-3 降级铁则不报错不阻断），chat 在场但
-/// 构造失败同款单次 warn。缺省 false = 零注入零漂移。
+/// 构造失败同款单次 warn。缺省 false = 零注入零漂移。client 超时收紧
+/// 到 [`QUERY_REWRITE_TIMEOUT_SECS`]（构造失败含超时 client 建立失败，
+/// 同款单次 warn）。
 fn wire_query_rewriter(lt: &Lingtai, cfg: &ServeConfig) {
     if cfg.search.query_rewrite {
         match &cfg.llm.chat {
-            Some(chat_cfg) => match ChatClient::new(chat_cfg) {
-                Ok(c) => lt.set_query_rewriter(Some(c)),
-                Err(e) => tracing::warn!(error = %e, "查询改写关闭：llm.chat 配置无效"),
-            },
+            Some(chat_cfg) => {
+                match ChatClient::new(chat_cfg)
+                    .and_then(|c| c.with_timeout_secs(QUERY_REWRITE_TIMEOUT_SECS))
+                {
+                    Ok(c) => lt.set_query_rewriter(Some(c)),
+                    Err(e) => tracing::warn!(error = %e, "查询改写关闭：llm.chat 配置无效"),
+                }
+            }
             None => tracing::warn!(
                 "[search] query_rewrite = true 但未配置 [llm.chat]；查询改写关闭（降级铁则）"
             ),

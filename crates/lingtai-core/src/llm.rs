@@ -3,8 +3,8 @@
 //! 降级铁则的判断在调用方（serve 配置解析）：`Option<ChatCfg>` 缺失 =
 //! 能力关闭、不报错；本模块只负责"已配置后"的 HTTP 调用。
 //! 两个客户端默认带 60s 总超时（LLM 长响应），错误消息携带状态码与
-//! 响应体前 200 字符。`with_timeout_secs` 是测试钩子（也可供调用方
-//! 显式覆盖超时），不改变生产默认值。
+//! 响应体前 200 字符。`with_timeout_secs` 除测试外也供生产调用方收紧
+//! 预算（M17 查询改写关键路径收紧为 10s），不改变缺省值。
 
 use std::time::Duration;
 
@@ -91,7 +91,8 @@ impl ChatClient {
         })
     }
 
-    /// 覆盖默认 60s 总超时（测试钩子；生产默认不受影响）。
+    /// 覆盖默认 60s 总超时：测试钩子，也供生产调用方收紧预算（M17 查询
+    /// 改写在交互检索关键路径，serve 接线收紧为 10s）；缺省值不受影响。
     pub fn with_timeout_secs(self, secs: u64) -> Result<Self> {
         Ok(Self {
             http: http_with_timeout(secs)?,

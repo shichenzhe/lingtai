@@ -598,34 +598,18 @@ impl Lingtai {
             .0)
     }
 
-    /// BM25 路查询改写（M17）：改写器在场则调 LLM；未注入/调用失败/清洗后
-    /// 为空 → 原样返回（检索永不因改写失败而失败）。
-    async fn rewrite_for_bm25(&self, q: &str) -> String {
-        let Some(rewriter) = self.query_rewriter.read().unwrap().clone() else {
-            return q.to_string();
-        };
+    /// BM25 路查询改写（M17）：改写器缺席 → `None`（带外 rewritten_query
+    /// 的 Some/None 判据与实际执行**同源**——单次快照，消 explain 标记与
+    /// 执行分两次读槽位的 TOCTOU）；在场则调 LLM——调用失败/清洗后为空
+    /// 回落原查询（检索永不因改写失败而失败，仍返回 `Some`：改写已发生，
+    /// 带外如实呈现回落串）。
+    async fn rewrite_for_bm25(&self, q: &str) -> Option<String> {
+        let rewriter = self.query_rewriter.read().unwrap().clone()?;
         match rewriter.complete(REWRITE_SYS_PROMPT, q, 64).await {
-            Ok(raw) => {
-                let folded: String = raw
-                    .trim()
-                    .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let cleaned: String = if folded.chars().count() > 256 {
-                    folded.chars().take(256).collect()
-                } else {
-                    folded
-                };
-                if cleaned.is_empty() {
-                    q.to_string()
-                } else {
-                    cleaned
-                }
-            }
+            Ok(raw) => Some(clean_rewrite(&raw).unwrap_or_else(|| q.to_string())),
             Err(e) => {
                 tracing::warn!(error = %e, "query rewrite failed; using original query");
-                q.to_string()
+                Some(q.to_string())
             }
         }
     }
@@ -664,25 +648,27 @@ impl Lingtai {
         ) {
             return Ok((Vec::new(), None));
         }
-        // 改写器在场标记（M17 带外 rewritten_query 的 Some/None 判据：
-        // 槽位非空即 Some——失败回落时等于原查询）
-        let has_rewriter = self.query_rewriter.read().unwrap().is_some();
+        // M17 带外 rewritten_query 的 Some/None 判据与实际执行同源
+        //（[`Self::rewrite_for_bm25`] 返回 None = 改写器缺席；Some = 改写
+        // 已发生——失败/清洗为空回落时等于原查询），无二次读槽位
         let Some(embedder) = self.embedder.read().unwrap().clone() else {
             // 向量召回关闭：等价纯 BM25 + 同样加权（M5-T1 一致性；候选窗
             // 对称 + 钳制 M6-B1，两降级态共用同一实现）——M17 起 BM25 路
-            // 先经改写器（改写器缺席即原查询直通，零 LLM 调用）
-            let qb = self.rewrite_for_bm25(q).await;
+            // 先经改写器（None = 改写器缺席，原查询直通零 LLM 调用）
+            let rewritten = self.rewrite_for_bm25(q).await;
+            let qb = rewritten.clone().unwrap_or_else(|| q.to_string());
             let hits = self
                 .pure_bm25_weighted(&qb, f, view, limit, explain)
                 .await?;
-            return Ok((hits, has_rewriter.then_some(qb)));
+            return Ok((hits, rewritten));
         };
 
         // BM25 路（查询语法错误原样上抛 → API 层 400 语义不变）：M16 起
         // 先问 backend 引擎内置通道（pg_search），None 回落本地 tantivy
         //（[`Self::bm25_channel`]——sqlite 全链路 / PG tantivy 逃生舱零漂移）；
         // M17 起本路吃 LLM 改写产物（[`Self::rewrite_for_bm25`]）
-        let q_bm25 = self.rewrite_for_bm25(q).await;
+        let rewritten = self.rewrite_for_bm25(q).await;
+        let q_bm25 = rewritten.clone().unwrap_or_else(|| q.to_string());
         let mut bm25 = self.bm25_channel(&q_bm25, f, recall).await?;
         // 分路排名快照（1 起；explain 分解用，无请求时零成本）。键持
         // String（M13：随后的融合前时间过滤需 &mut bm25，借用不得跨越）
@@ -706,7 +692,7 @@ impl Lingtai {
                 let hits = self
                     .pure_bm25_weighted(&q_bm25, f, view, limit, explain)
                     .await?;
-                return Ok((hits, has_rewriter.then_some(q_bm25)));
+                return Ok((hits, rewritten));
             }
         };
 
@@ -881,7 +867,7 @@ impl Lingtai {
         // MCP mem_search / UI 均经 hybrid_search，回写只此一处；失败仅
         // warn，见 [`Self::touch_hits_async`]）
         self.touch_hits_async(&hits);
-        Ok((hits, has_rewriter.then_some(q_bm25)))
+        Ok((hits, rewritten))
     }
 
     /// 纯 BM25 加权路径（M6-B1 候选窗对称）：embedder 缺失与查询嵌入
@@ -1243,6 +1229,25 @@ fn is_index_lock_held(e: &anyhow::Error) -> bool {
     })
 }
 
+/// 清洗 LLM 改写产物为可用 BM25 查询串（M17 纯函数，表驱动单测锁定）：
+/// trim → 剥首尾引号/反引号（双/单/反引号混剥）→ 空白折叠为单空格 →
+/// 256 字符截断（按字符边界，不切碎 UTF-8）。清洗后为空（纯空白/纯
+/// 引号）→ `None`（调用方回落原查询）。
+fn clean_rewrite(raw: &str) -> Option<String> {
+    let folded: String = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if folded.chars().count() > 256 {
+        // >256 必非空，截断结果恒 Some
+        Some(folded.chars().take(256).collect())
+    } else {
+        (!folded.is_empty()).then_some(folded)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1250,7 +1255,7 @@ mod tests {
     use crate::index::MemFilter;
     use crate::model::{MemoryStatus, MemoryType, NewMemory, TranscriptRecord};
 
-    use super::Lingtai;
+    use super::{Lingtai, clean_rewrite};
 
     fn nm(body: &str) -> NewMemory {
         NewMemory {
@@ -1719,16 +1724,75 @@ mod tests {
         assert!(!hits.is_empty(), "改写失败须回落原查询，检索不得失败");
     }
 
-    /// 未注入改写器：零 LLM 调用（间接锁——无 mock 可撞，若发起调用会因
-    /// 无端点而 Err → warn 回落仍返回结果；rewritten_query=None 由
-    /// [`explain_returns_rewritten_query_only_when_fired`] 直接锁定）。
-    #[tokio::test]
-    async fn no_rewriter_means_zero_llm_calls() {
-        let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open(dir.path()).unwrap();
-        lt.hybrid_search("任意查询", &MemFilter::default(), 5)
-            .await
-            .unwrap();
+    /// 清洗规则表驱动锁定（M17 纯函数 [`clean_rewrite`]）：trim/剥引号/
+    /// 空白折叠/256 字符截断逐规则验证；纯空白与纯引号 → `None`（调用方
+    /// 回落原查询）；正常关键词串恒等。
+    #[test]
+    fn clean_rewrite_rules_table() {
+        // (输入, 期望) —— 恒等/剥壳/折叠/截断/清空五类
+        let cases: &[(&str, Option<&str>)] = &[
+            // 恒等：正常关键词串原样通过
+            ("keyword甲 keyword乙", Some("keyword甲 keyword乙")),
+            ("连接池 pgbouncer 重试", Some("连接池 pgbouncer 重试")),
+            // 首尾空白（trim 在剥引号之前——引号外的空白先掉）
+            ("  keyword甲 keyword乙  ", Some("keyword甲 keyword乙")),
+            // 剥首尾引号/反引号：双引号
+            ("\"keyword甲 keyword乙\"", Some("keyword甲 keyword乙")),
+            // 单引号
+            ("'keyword甲 keyword乙'", Some("keyword甲 keyword乙")),
+            // 反引号
+            ("`keyword甲 keyword乙`", Some("keyword甲 keyword乙")),
+            // 混合引号壳（trim_matches 对整个引号字符集混剥）
+            ("`\"'keyword甲'\"`", Some("keyword甲")),
+            // 引号只剥首尾壳：正文中间的引号保留（本例首尾非引号、原样）
+            (
+                "keyword甲 \"中间引号\" keyword乙",
+                Some("keyword甲 \"中间引号\" keyword乙"),
+            ),
+            // 空白折叠：制表/换行/多空格折为单空格
+            (
+                "keyword甲\tkeyword乙\n\n  keyword丙",
+                Some("keyword甲 keyword乙 keyword丙"),
+            ),
+            // 纯空白 → None
+            ("   \n\t  ", None),
+            // 纯引号（剥壳后空）→ None
+            ("\"\"''``", None),
+            ("'", None),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(
+                clean_rewrite(raw).as_deref(),
+                *want,
+                "clean_rewrite({raw:?}) 应为 {want:?}"
+            );
+        }
+    }
+
+    /// 256 字符截断（按字符边界，不切碎 UTF-8）：257 字 ASCII 串与
+    /// 257 字多字节中文串各取前 256；256 恰好边界不截。
+    #[test]
+    fn clean_rewrite_truncates_at_256_chars() {
+        let ascii_257 = "a".repeat(257);
+        assert_eq!(
+            clean_rewrite(&ascii_257).as_deref(),
+            Some("a".repeat(256).as_str()),
+            "257 字 ASCII 截前 256"
+        );
+        // 多字节字符按字符（非字节）计数：257 个中文「词」截前 256
+        let zh_257 = "词".repeat(257);
+        let got = clean_rewrite(&zh_257).unwrap();
+        assert_eq!(got.chars().count(), 256, "按字符边界截断");
+        assert_eq!(got, "词".repeat(256), "不切碎 UTF-8");
+        // 恰 256：不截
+        let zh_256 = "词".repeat(256);
+        assert_eq!(clean_rewrite(&zh_256).as_deref(), Some(zh_256.as_str()));
+        // 截断前先剥壳折叠：带引号壳的 257 字串剥壳后再计 256
+        let quoted = format!("\"{}\"", "b".repeat(300));
+        assert_eq!(
+            clean_rewrite(&quoted).as_deref(),
+            Some("b".repeat(256).as_str())
+        );
     }
 
     /// explain 带外返回：`rewritten_query` 仅在改写器在场时 Some，未注入
