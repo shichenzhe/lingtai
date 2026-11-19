@@ -1,10 +1,14 @@
-//! 编码级（encode pass，brief M2-4）：水位驱动的 transcripts → episodic 提炼。
+//! 编码级（encode pass，brief M2-4）：水位驱动的 transcripts → episodic
+//! 提炼。
 //!
-//! 一轮流程：读水位 → [`Lingtai::store`] 的 `unprocessed_transcripts` 扫一批
-//! → 逐条（content 截断 24k chars 后）调 LLM → 解析 JSON 数组 → 幂等判重
-//! 入库 → 全部处理完推进水位。M3-1 起 store 数据面经 async trait
-//! （`StoreBackend`）调用，阻塞池桥接在 SQLite 实现内部。失败分类
-//! （brief 步骤 5）：
+//! 一轮流程（M18，spec §12.14 起逐 owner）：owners 集 = transcripts 表
+//! DISTINCT owner（[`StoreBackend::transcript_owners`]，确定性排序）→
+//! 逐 owner 读本人水位 → [`Lingtai::store`] 的 `unprocessed_transcripts`
+//! 扫一批（全局签名不动，R-M18-3）→ 按 owner 过滤本人行 → 逐条
+//! （content 截断 24k chars 后）调 LLM → 解析 JSON 数组 → 幂等判重入库
+//! → 推进本人水位、落本人一条 `dream.encode` 事件（payload 带 owner，
+//! additive 键）。M3-1 起 store 数据面经 async trait（`StoreBackend`）
+//! 调用，阻塞池桥接在 SQLite 实现内部。失败分类（brief 步骤 5）：
 //! - 单条失败（HTTP 4xx/5xx 响应、JSON 解析失败、条目校验失败）→ 计数跳过，
 //!   **水位仍推进**（坏条不重试）；
 //! - ChatClient 整轮不可达（连接错误，含 DNS）→ 返回 `Err`，**水位不动**，
@@ -13,10 +17,19 @@
 //! 幂等判重（裁定 R-M2-3）：入库前查 sources 含 `lt:t:<machine>:<session_id>:<hash16>`
 //! 的既有条目（store 的 `memories_by_source`），命中 → `skipped_dup`。
 //! M14（spec §12.10-3）起 source 内容寻址化（hash16 = content 的 FNV-1a 64），
-//! 配合 dream_state `enc:t:<machine>:<session_id>` 哈希水位——同会话重捕获
-//! 同内容（Unchanged）整条 NOOP，不再因换行 id 跨不过判重而全量重编码。
-//! 每条新建记忆后台 `tokio::spawn` 嵌入（M2-9 R-M2-7：不串行等嵌入；
-//! 失败仅 warn，缺行由 `lingtai embed` backfill 补齐）。
+//! 配合会话哈希水位——同会话重捕获同内容（Unchanged）整条 NOOP，不再因
+//! 换行 id 跨不过判重而全量重编码。M18 起两档水位均按 owner 命名空间
+//! （R-M18-4）：行水位 `enc:o:<owner>`、会话哈希水位
+//! `enc:o:<owner>:t:<machine>:<session_id>`——**旧全局键**
+//! （`encode_watermark` / `enc:t:<machine>:<session_id>`）仅对 default
+//! owner 做一次性迁移读取（新键缺而旧键在 → 沿用旧值并写新键，旧键留痕
+//! 不动）；其他 owner 无水位从头扫。
+//!
+//! 归属（M18 核心修复）：episodic 落捕获者本人的 `personal:<owner>` 库
+//! （此前硬编码 default 用户的库——所有人 transcripts 混编进一个库的
+//! 多用户缺陷由此收口）。每条新建记忆后台 `tokio::spawn` 嵌入
+//! （M2-9 R-M2-7：不串行等嵌入；失败仅 warn，缺行由 `lingtai embed`
+//! backfill 补齐）。
 
 use std::sync::Arc;
 
@@ -33,15 +46,35 @@ pub const ENCODE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆编码器�
 输出：仅一个 JSON 数组，无其他文字。每元素 {\"title\": \"简短标题(<=20字)\", \"body\": \"一两句完整陈述，剥离单次场景\", \"tags\": [\"主题\"], \"type\": \"episodic\"}。
 没有值得记的内容时输出 []。";
 
-/// dream_state 表中的编码级水位键。
+/// pre-M18 的全局编码水位键（**遗留**，R-M18-4 迁移源）：M18 起活跃键为
+/// [`owner_watermark_key`] 的 `enc:o:<owner>`；本键仅在 default owner 新键
+/// 缺失时被读取迁移（沿用旧值并写新键），此后不再写入（留痕无害）。
 pub const WATERMARK_KEY: &str = "encode_watermark";
 
-/// dream_state 表中的编码级"最近已编码哈希"水位键（M14，spec §12.10-3）：
-/// `enc:t:<machine>:<session_id>` → 该会话最近一次**成功编码**内容的
-/// hash16（[`content_hash16`]）。同会话重捕获同内容（Unchanged）→
-/// 同哈希 → 整条 NOOP（skipped_dup 同类计数）；parse_fail/llm_error
-/// 未编码成，不记（重捕获同内容可再试一次）。
-pub fn encode_session_key(machine: &str, session_id: &str) -> String {
+/// 未鉴权 / 单 token 部署的恒定 owner（M18 迁移裁定 R-M18-4 的锚点：
+/// 旧全局水位只迁移给 default——pre-M18 单库时代所有行都算它的）。
+pub const DEFAULT_OWNER: &str = "default";
+
+/// dream_state 表中的编码级行水位键（M18 起按 owner 命名空间，R-M18-4）：
+/// `enc:o:<owner>` → 该 owner 已处理的最大 transcript 行 id（全局扫描的
+/// 本人游标；不变式：值 X ⟹ 无未处理的本人行 id ≤ X）。
+pub fn owner_watermark_key(owner: &str) -> String {
+    format!("enc:o:{owner}")
+}
+
+/// dream_state 表中的编码级"最近已编码哈希"水位键（M14，spec §12.10-3；
+/// M18 起按 owner 命名空间，R-M18-4）：
+/// `enc:o:<owner>:t:<machine>:<session_id>` → 该 owner 该会话最近一次
+/// **成功编码**内容的 hash16（[`content_hash16`]）。同会话重捕获同内容
+/// （Unchanged）→ 同哈希 → 整条 NOOP（skipped_dup 同类计数）；parse_fail/
+/// llm_error 未编码成，不记（重捕获同内容可再试一次）。
+pub fn encode_session_key(owner: &str, machine: &str, session_id: &str) -> String {
+    format!("enc:o:{owner}:t:{machine}:{session_id}")
+}
+
+/// （R-M18-4 迁移读）pre-M18 的全局会话哈希键 `enc:t:<machine>:<session_id>`
+/// ——仅 default owner 新键缺失时的迁移读取用，不再写入。
+fn legacy_session_key(machine: &str, session_id: &str) -> String {
     format!("enc:t:{machine}:{session_id}")
 }
 
@@ -88,48 +121,133 @@ struct RawItem {
     tags: Vec<String>,
 }
 
-/// 单轮编码：水位扫描 → 逐条 LLM 提炼 → 幂等判重入库 → 推进水位。
-/// 返回 `Err` 仅当整轮不可达（连接错误）或底账读写失败——水位不动。
+/// 单轮编码（M18 起逐 owner，R-M18-3）：owners 集 = transcripts DISTINCT
+/// owner（确定性排序）→ 逐 owner 扫一批 → 过滤本人行 → LLM 提炼 →
+/// 幂等判重入库 → 推进本人水位。返回**聚合报告**（各 owner 计数之和，
+/// 调度层口径不变）；事件按 owner 各落一条（payload 带 owner）。返回
+/// `Err` 仅当整轮不可达（连接错误）或底账读写失败——水位不动。
 /// `redact`（M11，R-M11-1）：true = LLM 输入侧（content，**先脱敏后截断**
 /// ——preflight A1：脱敏标记不吃 24k 窗口预算）与产出侧（memory title/body）
 /// 双重过滤，命中计入报告；false = 直通。
 pub async fn encode_pass(
     lt: Arc<Lingtai>,
     chat: &ChatClient,
-    default_user: &str,
     batch: usize,
     redact: bool,
 ) -> anyhow::Result<EncodeReport> {
-    let mut report = EncodeReport::default();
+    // R-M18-3：逐 owner 处理——owners 集来自 transcripts 行的 DISTINCT
+    // owner。空 owner 行防御（NewTranscript 无校验面，DB 直写/上游缺陷
+    // 可能落空串行）：空串派生 scope `personal:` 过不了 NewMemory 校验，
+    // 会毒化整轮（lt.add 恒 Err）——剔除；剔除后无有效 owner 单次 warn
+    // 后空转（缺省铁则风格）
+    let owners: Vec<String> = lt
+        .store
+        .transcript_owners()
+        .await?
+        .into_iter()
+        .filter(|o| !o.is_empty())
+        .collect();
+    if owners.is_empty() {
+        warn_no_owners_once();
+        return Ok(EncodeReport::default());
+    }
     let limit = u32::try_from(batch.max(1)).unwrap_or(u32::MAX);
     // 异步嵌入任务的 spawn 句柄（M2-9 R-M2-7：每条 add 后 spawn 嵌入，
     // 批处理不串行等嵌入；显式 Handle spawn 与本函数解耦）
     let rt = tokio::runtime::Handle::current();
 
-    // 水位读取 + 批扫描（M3-1 起 store 经 async trait，阻塞池在实现内部）
-    let transcripts = {
-        let wm = lt.store.get_dream_state(WATERMARK_KEY).await?;
-        lt.store
-            .unprocessed_transcripts(wm.as_deref(), limit)
-            .await?
-    };
-    report.transcripts_scanned = transcripts.len();
+    let mut total = EncodeReport::default();
+    for owner in &owners {
+        let rep = encode_owner(&lt, chat, owner, limit, redact, &rt).await?;
+        total.transcripts_scanned += rep.transcripts_scanned;
+        total.memories_created += rep.memories_created;
+        total.skipped_parse_fail += rep.skipped_parse_fail;
+        total.skipped_llm_error += rep.skipped_llm_error;
+        total.skipped_dup += rep.skipped_dup;
+        total.redacted += rep.redacted;
+    }
+    Ok(total)
+}
 
-    let scope = format!("personal:{default_user}");
-    // 最后一条已处理 transcript 的 id（本轮结束写回水位；各失败分类均推进，
-    // 唯独整轮不可达提前 bail 时不会走到写回）。
-    let mut last_processed: Option<String> = None;
+/// 无有效 owner 的单次 warn（进程生命周期只提示一次，后续轮安静空转——
+/// 与调度器"未配置 llm.chat"缺省铁则同风格；encode_pass 无跨轮状态，
+/// 以进程级 AtomicBool 记"已提示"）。触发面：空库（无任何 transcripts）
+/// 或 owners 全为空串（畸形行，见函数头防御）。
+fn warn_no_owners_once() {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            "dream encode 空转：transcripts 表无有效 owner（空库或 owner 全空串）；\
+             捕获入库后下一轮自动恢复（单次提示，不刷屏）"
+        );
+    }
+}
 
-    for t in &transcripts {
+/// 单 owner 一轮编码（[`encode_pass`] 的逐 owner 内核）：本人水位读取
+/// （含 default 的旧键迁移，R-M18-4）→ 全局扫描一批 → **按 owner 过滤
+/// 本人行**（跨 owner 行不处理）→ 逐条 LLM 提炼 → 幂等判重入库 →
+/// 推进本人水位 + 落本人事件。
+///
+/// 水位推进（R-M18-3 铁则）：本人水位只推进**本人已处理的最大行 id**——
+/// 混窗内更高的跨 owner 行不得推高本人水位。唯一例外见函数尾：本窗
+/// **零本人行**时游标推进到窗尾（窗内无本人行 → 不跳过任何本人行，
+/// 不变式保持；不推进则本人新行会被高频 owner 的行墙挡在窗外——batch
+/// 窗被他人行占满时本人行永远不落窗内，语义性饿死）。纯游标推进：
+/// 不落事件、不计报告（稳态安静）。
+async fn encode_owner(
+    lt: &Arc<Lingtai>,
+    chat: &ChatClient,
+    owner: &str,
+    limit: u32,
+    redact: bool,
+    rt: &tokio::runtime::Handle,
+) -> anyhow::Result<EncodeReport> {
+    let mut report = EncodeReport::default();
+    let wm_key = owner_watermark_key(owner);
+    // 行水位读取 + default 迁移（R-M18-4）：新键缺而旧全局键在 → 沿用
+    // 旧值并写新键（旧键不动，留痕无害）；其他 owner 无水位从头扫
+    let mut wm = lt.store.get_dream_state(&wm_key).await?;
+    if wm.is_none() && owner == DEFAULT_OWNER {
+        if let Some(old) = lt.store.get_dream_state(WATERMARK_KEY).await? {
+            lt.store.set_dream_state(&wm_key, &old).await?;
+            wm = Some(old);
+        }
+    }
+    // 全局扫描（M3-1 起 store 经 async trait，阻塞池在实现内部）
+    let transcripts = lt
+        .store
+        .unprocessed_transcripts(wm.as_deref(), limit)
+        .await?;
+    // R-M18-3：全局扫描跨 owner——只取本人行；跨 owner 行不处理，其行 id
+    // 也不得推高本人水位（推进规则见函数尾）
+    let own: Vec<&TranscriptRecord> = transcripts.iter().filter(|t| t.owner == owner).collect();
+    report.transcripts_scanned = own.len();
+
+    // 归属（M18 核心修复）：episodic 落捕获者本人的 personal 库
+    let scope = format!("personal:{owner}");
+    // 本人最后一条已处理 transcript 的 id（本轮结束写回水位；各失败分类
+    // 均推进，唯独整轮不可达提前 bail 时不会走到写回）。
+    let mut last_processed: Option<&str> = None;
+
+    for t in own {
         let hash = content_hash16(&t.content);
         let source = transcript_source(t);
-        let enc_key = encode_session_key(&t.machine, &t.session_id);
+        let enc_key = encode_session_key(owner, &t.machine, &t.session_id);
+        // 会话哈希水位读取（含 default 的旧全局键迁移，R-M18-4）
+        let mut enc_val = lt.store.get_dream_state(&enc_key).await?;
+        if enc_val.is_none() && owner == DEFAULT_OWNER {
+            let legacy = legacy_session_key(&t.machine, &t.session_id);
+            if let Some(old) = lt.store.get_dream_state(&legacy).await? {
+                lt.store.set_dream_state(&enc_key, &old).await?;
+                enc_val = Some(old);
+            }
+        }
         // 同哈希水位跳过（M14，spec §12.10-3）：该会话最近已编码内容与
         // 当前逐字节相同（重捕获 Unchanged 等，行 id 已换）→ 整条 NOOP
-        if lt.store.get_dream_state(&enc_key).await?.as_deref() == Some(hash.as_str()) {
-            tracing::debug!(transcript_id = %t.id, "dream encode: same content hash; skip");
+        if enc_val.as_deref() == Some(hash.as_str()) {
+            tracing::debug!(transcript_id = %t.id, owner, "dream encode: same content hash; skip");
             report.skipped_dup += 1;
-            last_processed = Some(t.id.clone());
+            last_processed = Some(t.id.as_str());
             continue;
         }
         // 幂等判重（R-M2-3，双保险）：该 content 寻址 source 已产出过记忆
@@ -137,9 +255,9 @@ pub async fn encode_pass(
         // 存量收敛路径）
         if !lt.store.memories_by_source(&source).await?.is_empty() {
             lt.store.set_dream_state(&enc_key, &hash).await?;
-            tracing::debug!(transcript_id = %t.id, "dream encode: duplicate transcript; skip");
+            tracing::debug!(transcript_id = %t.id, owner, "dream encode: duplicate transcript; skip");
             report.skipped_dup += 1;
-            last_processed = Some(t.id.clone());
+            last_processed = Some(t.id.as_str());
             continue;
         }
 
@@ -166,10 +284,10 @@ pub async fn encode_pass(
                     );
                 }
                 // HTTP 4xx/5xx 等该条失败：跳过坏条，水位仍推进
-                tracing::warn!(transcript_id = %t.id, error = %e,
+                tracing::warn!(transcript_id = %t.id, owner, error = %e,
                     "dream encode: chat call failed; skip transcript (watermark advances)");
                 report.skipped_llm_error += 1;
-                last_processed = Some(t.id.clone());
+                last_processed = Some(t.id.as_str());
                 continue;
             }
         };
@@ -195,7 +313,7 @@ pub async fn encode_pass(
                     // R-M2-7：spawn 后台嵌入（fire-and-forget）——
                     // embedder 未配置时空转；失败仅 warn，缺行由
                     // `lingtai embed` backfill 补齐
-                    let lt_e = Arc::clone(&lt);
+                    let lt_e = Arc::clone(lt);
                     let mid = mem.id.clone();
                     rt.spawn(async move {
                         if let Err(e) = lt_e.embed_memory(&mid).await {
@@ -203,30 +321,32 @@ pub async fn encode_pass(
                                 "dream encode: spawned embed failed; backfill will cover");
                         }
                     });
-                    tracing::debug!(memory_id = %mem.id, transcript_id = %t.id,
+                    tracing::debug!(memory_id = %mem.id, transcript_id = %t.id, owner,
                         "dream encode: episodic memory created");
                 }
                 report.memories_created += created;
                 // 编码成功（含空数组产出）：推进该会话"最近已编码"哈希水位
                 // ——下次同内容（换行 id 的重捕获）在此整条 NOOP
                 lt.store.set_dream_state(&enc_key, &hash).await?;
-                last_processed = Some(t.id.clone());
+                last_processed = Some(t.id.as_str());
             }
             Err(e) => {
-                tracing::warn!(transcript_id = %t.id, error = %e,
+                tracing::warn!(transcript_id = %t.id, owner, error = %e,
                     "dream encode: LLM output not a valid memory array; skip transcript \
                      (watermark advances)");
                 report.skipped_parse_fail += 1;
-                last_processed = Some(t.id.clone());
+                last_processed = Some(t.id.as_str());
             }
         }
     }
 
     if report.transcripts_scanned > 0 {
-        if let Some(id) = &last_processed {
-            lt.store.set_dream_state(WATERMARK_KEY, id).await?;
+        if let Some(id) = last_processed {
+            // R-M18-3 铁则：只推进本人已处理的最大行 id
+            lt.store.set_dream_state(&wm_key, id).await?;
         }
         let payload = serde_json::json!({
+            "owner": owner,
             "transcripts_scanned": report.transcripts_scanned,
             "memories_created": report.memories_created,
             "skipped_parse_fail": report.skipped_parse_fail,
@@ -241,6 +361,10 @@ pub async fn encode_pass(
                 payload,
             })
             .await?;
+    } else if let Some(last) = transcripts.last() {
+        // 本窗零本人行：游标推进到窗尾（防饥饿，见函数文档）。稳态安静：
+        // 不落事件、不计报告。
+        lt.store.set_dream_state(&wm_key, &last.id).await?;
     }
     Ok(report)
 }
@@ -465,15 +589,28 @@ mod tests {
         assert_eq!(transcript_source(&t), transcript_source(&t2));
     }
 
-    /// （M14，R-M14-4）dream_state 哈希水位键：`enc:t:<machine>:<session_id>`
-    /// ——与 encode_watermark（行 id 水位）正交，按会话维度各持一键。
+    /// （M18，R-M18-4）dream_state 两档水位键的 owner 命名空间形状：
+    /// 行水位 `enc:o:<owner>`；会话哈希水位 `enc:o:<owner>:t:<m>:<s>`
+    /// ——owner 维度隔离（不同 owner 同 machine+session 互不串水位）。
     #[test]
-    fn encode_session_key_shape() {
-        assert_eq!(encode_session_key("mac-1", "s-9"), "enc:t:mac-1:s-9");
-        assert_ne!(
-            encode_session_key("mac-1", "s-9"),
-            encode_session_key("mac-2", "s-9"),
-            "machine 维度隔离"
+    fn encode_watermark_keys_are_owner_namespaced() {
+        assert_eq!(owner_watermark_key("alice"), "enc:o:alice");
+        assert_eq!(owner_watermark_key("default"), "enc:o:default");
+        assert_eq!(
+            encode_session_key("alice", "mac-1", "s-9"),
+            "enc:o:alice:t:mac-1:s-9"
         );
+        assert_ne!(
+            encode_session_key("alice", "mac-1", "s-9"),
+            encode_session_key("bob", "mac-1", "s-9"),
+            "同 machine+session 跨 owner 不得共享会话哈希水位"
+        );
+        assert_ne!(
+            encode_session_key("alice", "mac-1", "s-9"),
+            encode_session_key("alice", "mac-2", "s-9"),
+            "machine 维度隔离（M14 语义保留）"
+        );
+        // 迁移源的旧全局键形状（R-M18-4：仅 default 读取用，不再写入）
+        assert_eq!(legacy_session_key("mac-1", "s-9"), "enc:t:mac-1:s-9");
     }
 }

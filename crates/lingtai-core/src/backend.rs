@@ -601,6 +601,12 @@ pub trait StoreBackend: Send + Sync {
         limit: u32,
     ) -> anyhow::Result<Vec<TranscriptRecord>>;
 
+    /// （M18，R-M18-3）transcripts 表的 DISTINCT owner 集，按 owner 字典序
+    /// 升序（确定性排序，两后端同序）——dream 编码级逐 owner 扫描的驱动面
+    /// （owners 集 = 有转录行的捕获者）。空表 → 空集（调用方单次 warn 后
+    /// 空转）。
+    async fn transcript_owners(&self) -> anyhow::Result<Vec<String>>;
+
     /// 随机抽取 `n` 条 active 的 episodic 记忆（`ORDER BY RANDOM() LIMIT n`）。
     async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>>;
 

@@ -1020,6 +1020,15 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// （M18，R-M18-3）DISTINCT owner + 字典序升序（trait 文档：确定性
+    /// 排序，dream 编码级逐 owner 扫描的驱动面）。
+    pub(crate) fn transcript_owners(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT DISTINCT owner FROM transcripts ORDER BY owner ASC")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// 随机抽取 `n` 条 active 的 episodic 记忆（`ORDER BY RANDOM() LIMIT n`）。
     /// M2-5 纠错级（dream audit）的抽查入口：无水位语义，每轮独立抽样
     /// （同一条可被连续多轮命中；置 conflict 后自然退出抽样池）。
@@ -1993,6 +2002,11 @@ impl StoreBackend for SqliteStore {
         let store = self.clone();
         let after_id = after_id.map(str::to_string);
         on_blocking_pool(move || store.unprocessed_transcripts(after_id.as_deref(), limit)).await
+    }
+
+    async fn transcript_owners(&self) -> anyhow::Result<Vec<String>> {
+        let store = self.clone();
+        on_blocking_pool(move || store.transcript_owners()).await
     }
 
     async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {

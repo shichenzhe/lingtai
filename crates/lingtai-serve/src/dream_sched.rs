@@ -97,14 +97,9 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
         loop {
             ticker.tick().await;
             if let Some(chat) = chat.as_ref() {
-                match lingtai_dream::encode_pass(
-                    Arc::clone(&lt),
-                    chat,
-                    &default_user,
-                    ENCODE_BATCH,
-                    redact,
-                )
-                .await
+                // 编码级（M18 起逐 owner）：owners 集 = transcripts DISTINCT
+                // owner；各 owner 各自水位（enc:o:<owner>）扫描推进
+                match lingtai_dream::encode_pass(Arc::clone(&lt), chat, ENCODE_BATCH, redact).await
                 {
                     Ok(rep) if rep.transcripts_scanned > 0 => tracing::info!(
                         transcripts_scanned = rep.transcripts_scanned,
@@ -219,9 +214,14 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
     })
 }
 
-/// 纠错级本轮是否实际抽到过样本（任一计数桶非零；conflicts ⊆ checked 不单列）。
+/// 纠错级本轮是否实际抽到过样本（任一计数桶非零；conflicts ⊆ checked 不
+/// 单列；skipped_non_personal（M18）同属"抽到但跳过"的桶）。
 fn sample_touched(rep: lingtai_dream::AuditReport) -> bool {
-    rep.checked > 0 || rep.skipped_no_transcript > 0 || rep.skipped_parse_fail > 0 || rep.errors > 0
+    rep.checked > 0
+        || rep.skipped_no_transcript > 0
+        || rep.skipped_non_personal > 0
+        || rep.skipped_parse_fail > 0
+        || rep.errors > 0
 }
 
 /// 升级级本轮是否实际做过事（任一计数桶非零：扫过簇/产过提议/对账归档过/

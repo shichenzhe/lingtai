@@ -1164,6 +1164,18 @@ impl StoreBackend for PgStore {
         rows.iter().map(row_to_transcript).collect()
     }
 
+    /// （M18，R-M18-3）DISTINCT owner + 字典序升序（trait 文档：确定性
+    /// 排序，dream 编码级逐 owner 扫描的驱动面）。
+    async fn transcript_owners(&self) -> anyhow::Result<Vec<String>> {
+        let rows = sqlx::query("SELECT DISTINCT owner FROM transcripts ORDER BY owner ASC")
+            .fetch_all(&self.pool)
+            .await
+            .context("list transcript owners")?;
+        rows.iter()
+            .map(|r| r.try_get("owner").context("decode transcripts.owner"))
+            .collect()
+    }
+
     /// 随机抽取 `n` 条 active 的 episodic 记忆（`ORDER BY RANDOM() LIMIT n`）。
     async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
         let rows = sqlx::query(&format!(
@@ -3179,6 +3191,41 @@ mod dual_tests {
                     .unwrap()
                     .is_empty(),
                 "[{name}] 水位 = 最后一条 → 空"
+            );
+        }
+    }
+
+    /// （M18，R-M18-3）`transcript_owners`：DISTINCT owner 去重 + 字典序
+    /// 升序确定性排序（dream 编码级逐 owner 扫描的驱动面，两后端同序）；
+    /// 空表 → 空集。
+    #[tokio::test]
+    async fn transcript_owners_distinct_and_sorted() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            assert!(
+                b.transcript_owners().await.unwrap().is_empty(),
+                "[{name}] 空表 → 空集"
+            );
+            // 乱序插入（bob 先于 alice）+ bob 双会话：去重 + 字典序不依赖
+            // 插入顺序与行数
+            for (owner, session, content) in [
+                ("bob", "s-1", "bob 会话一"),
+                ("alice", "s-1", "alice 会话一"),
+                ("bob", "s-2", "bob 会话二"),
+                ("default", "s-1", "default 会话一"),
+            ] {
+                b.upsert_transcript(&nt_owner(owner, session, content))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                b.transcript_owners().await.unwrap(),
+                vec![
+                    "alice".to_string(),
+                    "bob".to_string(),
+                    "default".to_string()
+                ],
+                "[{name}] DISTINCT 去重 + owner 字典序升序"
             );
         }
     }

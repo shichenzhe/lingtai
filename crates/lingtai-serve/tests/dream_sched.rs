@@ -133,7 +133,7 @@ async fn dream_scheduler_tick_writes_watermark() {
         if state
             .lt
             .store
-            .get_dream_state("encode_watermark")
+            .get_dream_state("enc:o:default")
             .await
             .unwrap()
             .is_some()
@@ -150,7 +150,7 @@ async fn dream_scheduler_tick_writes_watermark() {
         state
             .lt
             .store
-            .get_dream_state("encode_watermark")
+            .get_dream_state("enc:o:default")
             .await
             .unwrap()
             .as_deref(),
@@ -175,7 +175,7 @@ async fn dream_scheduler_without_chat_skips_and_writes_nothing() {
         state
             .lt
             .store
-            .get_dream_state("encode_watermark")
+            .get_dream_state("enc:o:default")
             .await
             .unwrap()
             .is_none(),
@@ -605,7 +605,7 @@ async fn dream_scheduler_runs_decay_without_chat() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
         lt.store
-            .get_dream_state("encode_watermark")
+            .get_dream_state("enc:o:default")
             .await
             .unwrap()
             .is_none(),

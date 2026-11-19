@@ -3,9 +3,12 @@
 //! 等价的重复记忆对提议归并，并对长期无人访问的记忆做衰减退场（人工
 //! 裁决兜底）。
 //!
-//! 编码级（encode pass）由水位（`dream_state` 表 `encode_watermark` 键）驱动：
-//! 扫描水位之后的 transcripts，逐条交 LLM 提炼为 episodic 记忆（pending，
-//! 待人工/后续分级确认），幂等判重按 sources 中的 transcript id（裁定 R-M2-3）。
+//! 编码级（encode pass，M18 起逐 owner）由水位（`dream_state` 表
+//! `enc:o:<owner>` 键，R-M18-4）驱动：owners 集 = transcripts DISTINCT
+//! owner，逐 owner 扫描水位之后的 transcripts（全局扫描后按 owner 过滤，
+//! R-M18-3），逐条交 LLM 提炼为 episodic 记忆（pending，待人工/后续分级
+//! 确认），落捕获者本人的 `personal:<owner>` 库；幂等判重按 sources 中的
+//! 内容寻址指针（裁定 R-M2-3）。
 //! 纠错级（audit pass，M2-5）无水位、每轮独立随机抽查 active episodic 记忆，
 //! 对照 sources 指针所指 transcript 原文交 LLM 裁决，矛盾的记忆只置
 //! conflict（versions 快照）不删除。升级级（upgrade pass，M5-T2）无水位、

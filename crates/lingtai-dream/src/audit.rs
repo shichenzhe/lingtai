@@ -20,6 +20,13 @@
 //! FNV-1a 64 == hash16 才对照**（原文逐字节在场，精确纠错）；不等
 //! （Growth/Rewrite 后行内容已非编码时原文）或查无行 → 优雅跳过计
 //! skipped_no_transcript（对照会产生伪矛盾，跳过是诚实行为）。
+//!
+//! M18（spec §12.14，R-M18-5）起新格式对照按记忆归属 owner 反解：owner
+//! 取自记忆 scope `personal:<owner>`（strip 前缀）——只查**该 owner** 名下
+//! 的会话行（跨租户不串审计）；非 personal scope（team: 等）的新格式指针
+//! 无从归属捕获者 → 诚实跳过计 skipped_non_personal（独立明细计数，与
+//! 悬空指针的 skipped_no_transcript 分桶）。旧格式 id 回表不受影响：行 id
+//! 全局唯一，是记忆显式引用的行，无需 owner 归属。
 
 use std::sync::Arc;
 
@@ -52,6 +59,10 @@ pub struct AuditReport {
     pub checked: usize,
     pub conflicts: usize,
     pub skipped_no_transcript: usize,
+    /// 非 personal scope 的新格式指针跳过数（M18，R-M18-5）：记忆不归属
+    /// 任何捕获者（team:/global 等），lt:t 指针无从按 owner 反解——独立
+    /// 明细计数，与悬空指针的 skipped_no_transcript 分桶（additive 键）。
+    pub skipped_non_personal: usize,
     pub skipped_parse_fail: usize,
     pub errors: usize,
     /// 敏感信息脱敏命中数（M11，R-M11-1）：LLM 输入侧（记忆 title/body +
@@ -88,10 +99,16 @@ pub async fn audit_pass(
 
     for m in &memories {
         // sources 里的首个 transcript 指针 → 原文；指针缺失/查无原文 → 跳过
-        // （M14 起两代指针分径，见 [`resolve_transcript`]）
+        // （M14 起两代指针分径 + M18 起 owner 反解，见 [`resolve_transcript`]）
         let t = match resolve_transcript(&lt, m).await? {
-            Some(t) => t,
-            None => {
+            Resolved::Row(t) => t,
+            Resolved::NonPersonalScope => {
+                tracing::debug!(memory_id = %m.id,
+                    "dream audit: non-personal scope behind lt:t pointer; skip");
+                report.skipped_non_personal += 1;
+                continue;
+            }
+            Resolved::NoTranscript => {
                 tracing::debug!(memory_id = %m.id, "dream audit: no transcript behind sources; skip");
                 report.skipped_no_transcript += 1;
                 continue;
@@ -187,6 +204,7 @@ pub async fn audit_pass(
         "checked": report.checked,
         "conflicts": report.conflicts,
         "skipped_no_transcript": report.skipped_no_transcript,
+        "skipped_non_personal": report.skipped_non_personal,
         "skipped_parse_fail": report.skipped_parse_fail,
         "errors": report.errors,
         "redacted": report.redacted,
@@ -285,31 +303,63 @@ pub(crate) fn content_pointer_of(m: &Memory) -> Option<(&str, &str, &str)> {
     (!machine.is_empty()).then_some((machine, session, hash))
 }
 
-/// （M14，R-M14-7）抽中记忆的对照原文解析——两代指针分径：
+/// （M18，R-M18-5）从记忆 scope 反解捕获者 owner：`personal:<owner>`
+/// strip 前缀（encode 落库口径 `personal:<owner>` 与捕获者一致）。非
+/// personal scope（team: 等）/ 空 owner 段 → None——新格式指针的对照
+/// 行查询（[`StoreBackend::latest_transcript_for`]）需要 owner，无从归属
+/// 即无从查行。
+pub(crate) fn owner_of_scope(m: &Memory) -> Option<&str> {
+    m.scope.strip_prefix("personal:").filter(|o| !o.is_empty())
+}
+
+/// 抽中记忆的对照原文解析结果（[`resolve_transcript`] 的三态：区分
+/// "非 personal scope 的跳过"与"查无原文的跳过"，R-M18-5 计数分桶）。
+enum Resolved {
+    /// 对照原文（新格式路径：原文逐字节在场）
+    Row(TranscriptRecord),
+    /// 非 personal scope 的新格式指针——无从归属捕获者（skipped_non_personal）
+    NonPersonalScope,
+    /// 查无原文/哈希不等/无指针/畸形（skipped_no_transcript）
+    NoTranscript,
+}
+
+/// （M14，R-M14-7；M18，R-M18-5）抽中记忆的对照原文解析——两代指针分径：
 ///
-/// - **新格式**（末段 hash16，[`content_pointer_of`] 命中）：取该会话最新行
-///   （[`StoreBackend::latest_transcript_for`]），**行内容的
+/// - **新格式**（末段 hash16，[`content_pointer_of`] 命中）：owner 从记忆
+///   scope `personal:<owner>` 反解（[`owner_of_scope`]），取**该 owner**
+///   会话最新行（[`StoreBackend::latest_transcript_for`]），**行内容的
 ///   [`content_hash16`] == 指针 hash16 才返回**（编码时原文逐字节在场，
-///   对照即精确纠错）；不等（Growth/Rewrite 后）或查无行 → None 优雅跳过
-///   （拿最新行硬对照会产伪矛盾）；
+///   对照即精确纠错）；不等（Growth/Rewrite 后）、查无行（含他人库记忆
+///   指向本人会话——owner 反解天然跨租户隔离）→ NoTranscript 优雅跳过
+///   （拿最新行硬对照会产伪矛盾）；scope 非 personal → NonPersonalScope
+///   （无从归属捕获者，不产伪矛盾也不跨租户猜行）；
 /// - **旧格式**（末段 26 位 ULID）：照旧按 [`transcript_id_of`] 回表
-///   （`lt:t:<machine>:<date>:<id>` 现状路径，不受新格式波及）。
+///   （`lt:t:<machine>:<date>:<id>` 现状路径；行 id 全局唯一，无需 owner）。
 ///
-/// None 一律由调用方计 `skipped_no_transcript`。
-async fn resolve_transcript(lt: &Lingtai, m: &Memory) -> anyhow::Result<Option<TranscriptRecord>> {
+/// NoTranscript / NonPersonalScope 一律由调用方分桶计数跳过。
+async fn resolve_transcript(lt: &Lingtai, m: &Memory) -> anyhow::Result<Resolved> {
     if let Some((machine, session, hash)) = content_pointer_of(m) {
-        // M18 Task 1：owner 暂恒 "default"（全部捕获者未注入前的零漂移
-        // 口径）；Task 3（R-M18-5）改由记忆 scope `personal:<owner>` 反解。
+        // M18 Task 3（R-M18-5）：owner 从记忆 scope personal:<owner> 反解
+        //（Task 1 的"暂恒 default"零漂移口径到此退役）
+        let Some(owner) = owner_of_scope(m) else {
+            return Ok(Resolved::NonPersonalScope);
+        };
         let row = lt
             .store
-            .latest_transcript_for("default", machine, session)
+            .latest_transcript_for(owner, machine, session)
             .await?;
         // 哈希门控：原文逐字节在场才可对照（内容寻址 = 原文身份证明）
-        return Ok(row.filter(|r| content_hash16(&r.content) == hash));
+        return Ok(row
+            .filter(|r| content_hash16(&r.content) == hash)
+            .map_or(Resolved::NoTranscript, Resolved::Row));
     }
     match transcript_id_of(m) {
-        Some(id) => lt.store.get_transcript(&id).await,
-        None => Ok(None),
+        Some(id) => Ok(lt
+            .store
+            .get_transcript(&id)
+            .await?
+            .map_or(Resolved::NoTranscript, Resolved::Row)),
+        None => Ok(Resolved::NoTranscript),
     }
 }
 
@@ -467,6 +517,23 @@ mod tests {
         let empty_machine = mem_with_sources(&["lt:t::s-9:0123456789abcdef"]);
         assert_eq!(content_pointer_of(&empty_machine), None);
         assert_eq!(session_hint_of(&empty_machine), None);
+    }
+
+    /// （M18，R-M18-5）owner 反解：`personal:<owner>` strip 前缀；非
+    /// personal scope（team:）/ 空 owner 段 / 无前缀 → None。
+    #[test]
+    fn owner_of_scope_strips_personal_prefix() {
+        let mut m = mem_with_sources(&[]);
+        m.scope = "personal:alice".into();
+        assert_eq!(owner_of_scope(&m), Some("alice"));
+        m.scope = "personal:default".into();
+        assert_eq!(owner_of_scope(&m), Some("default"));
+        m.scope = "team:eng".into();
+        assert_eq!(owner_of_scope(&m), None, "非 personal scope → None");
+        m.scope = "personal:".into();
+        assert_eq!(owner_of_scope(&m), None, "空 owner 段 → None");
+        m.scope = "personalish:alice".into();
+        assert_eq!(owner_of_scope(&m), None, "前缀须精确为 personal:");
     }
 
     #[test]

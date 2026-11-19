@@ -98,7 +98,9 @@ impl Default for GenCfg {
 }
 
 /// dream 离线固化配置（`[dream]`，M2-4 起可选）。编码级接
-/// `schedule_secs`/`default_user`；纠错级（M2-5）接 `audit_sample`
+/// `schedule_secs`（M18 起逐 owner：owners = transcripts DISTINCT owner，
+/// 各自 `enc:o:<owner>` 水位，`default_user` 不再参与编码归属）；
+/// 纠错级（M2-5）接 `audit_sample`
 /// （每轮 encode 后同轮随机抽查的 active episodic 条数，0 = 关闭）；
 /// 升级级（M5-T2）接 `upgrade_scan`（每轮同轮扫描的最近 active
 /// episodic 窗口条数，0 = 关闭升级级含批准对账）；归并级（M5-T3）接
@@ -117,10 +119,11 @@ impl Default for GenCfg {
 pub struct DreamCfg {
     /// 调度间隔（秒）；钳 ≥1。
     pub schedule_secs: u64,
-    /// 无归属 transcript 编码出的记忆的默认 scope 用户（`personal:<user>`）；
-    /// M12 画像级同用此键——聚合 `personal:<default_user>` 的 user/feedback
-    /// 记忆并落 `lt:profile:<default_user>` 画像（spec §12.8-4 的
-    /// default_user 口径；缺省 "default"）。
+    /// 画像级的 scope 用户（M18 起编码级不再消费——encode 逐 owner 归属
+    /// `personal:<owner>`，见 lingtai-dream encode 模块）：聚合
+    /// `personal:<default_user>` 的 user/feedback 记忆并落
+    /// `lt:profile:<default_user>` 画像（spec §12.8-4 的 default_user
+    /// 口径；缺省 "default"）。
     pub default_user: String,
     /// 纠错级每轮随机抽查条数（无水位，每轮独立抽样；0 = 关闭纠错级）。
     pub audit_sample: usize,

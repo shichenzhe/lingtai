@@ -129,6 +129,7 @@ async fn contradictory_flips_to_conflict_with_version_snapshot() {
             checked: 1,
             conflicts: 1,
             skipped_no_transcript: 0,
+            skipped_non_personal: 0,
             skipped_parse_fail: 0,
             errors: 0,
             redacted: 0,
@@ -240,6 +241,7 @@ async fn missing_transcript_counts_skipped_no_transcript() {
             checked: 0,
             conflicts: 0,
             skipped_no_transcript: 2,
+            skipped_non_personal: 0,
             skipped_parse_fail: 0,
             errors: 0,
             redacted: 0,
@@ -447,7 +449,7 @@ async fn new_format_memory(
 ) -> lingtai_core::model::Memory {
     lt.add(NewMemory {
         type_: MemoryType::Episodic,
-        scope: "personal:hjx".into(),
+        scope: "personal:default".into(),
         title: Some(title.into()),
         body: body.into(),
         confidence: 0.8,
@@ -616,6 +618,153 @@ async fn two_segment_residual_pointer_skips_gracefully_in_audit() {
         (rep.checked, rep.skipped_no_transcript),
         (0, 1),
         "残形指针优雅跳过（不 panic）"
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert_eq!(
+        lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
+    assert!(versions_of(dir.path(), &m.id).is_empty());
+}
+
+// ---- M18（spec §12.14，Task 3 / R-M18-5）：audit 指针 owner 判定 ----
+
+/// 指定 owner 的会话 transcript 落库（既有 helper 固定 default，此处参数化）。
+async fn upsert_owner_session(
+    lt: &Lingtai,
+    owner: &str,
+    session_id: &str,
+    content: &str,
+) -> TranscriptRecord {
+    lt.store
+        .upsert_transcript(&NewTranscript {
+            owner: owner.into(),
+            machine: "mac-1".into(),
+            project: "lingtai".into(),
+            session_id: session_id.into(),
+            agent: "claude-code".into(),
+            content: content.into(),
+        })
+        .await
+        .unwrap()
+}
+
+/// 新格式内容寻址指针 + 指定 scope 的 active episodic（owner 反解的判定输入）。
+async fn new_format_memory_in_scope(
+    lt: &Lingtai,
+    scope: &str,
+    title: &str,
+    body: &str,
+    machine: &str,
+    session_id: &str,
+    hash16: &str,
+) -> lingtai_core::model::Memory {
+    lt.add(NewMemory {
+        type_: MemoryType::Episodic,
+        scope: scope.into(),
+        title: Some(title.into()),
+        body: body.into(),
+        confidence: 0.8,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![format!("lt:t:{machine}:{session_id}:{hash16}")],
+    })
+    .await
+    .unwrap()
+}
+
+/// （R-M18-5）新格式指针的 owner 从记忆 scope `personal:<owner>` 反解：
+/// 本人记忆（scope 与 transcript owner 一致）取**该 owner** 会话最新行照常
+/// 对照；他人库的记忆指向同一会话哈希 → 该 owner 名下查无会话行 → 优雅
+/// 跳过（跨租户不串审计）。
+#[tokio::test]
+async fn new_format_pointer_owner_resolves_from_personal_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let content = r#"[{"role":"user","content":"alice 敲定用 npm"}]"#;
+    let t = upsert_owner_session(&lt, "alice", "s-own", content).await;
+    let hash = content_hash16(content);
+
+    let own = new_format_memory_in_scope(
+        &lt,
+        "personal:alice",
+        "alice 选型",
+        "alice 统一用 npm 管依赖。",
+        &t.machine,
+        &t.session_id,
+        &hash,
+    )
+    .await;
+    let foreign = new_format_memory_in_scope(
+        &lt,
+        "personal:bob",
+        "bob 冒用",
+        "bob 库里指向 alice 会话哈希的记忆。",
+        &t.machine,
+        &t.session_id,
+        &hash,
+    )
+    .await;
+
+    let (server, chat) =
+        chat_returning(r#"{"verdict":"contradictory","reason":"流水显示 alice 敲定的是 npm"}"#)
+            .await;
+    let rep = audit_pass(Arc::clone(&lt), &chat, 5, false).await.unwrap();
+    assert_eq!(
+        (rep.checked, rep.conflicts, rep.skipped_no_transcript),
+        (1, 1, 1),
+        "本人对照生效；他人库指针查无该 owner 会话行 → 跳过"
+    );
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        1,
+        "仅本人记忆触 LLM"
+    );
+    assert_eq!(
+        lt.store.get_memory(&own.id).await.unwrap().unwrap().status,
+        MemoryStatus::Conflict,
+        "本人记忆照常裁决"
+    );
+    assert_eq!(
+        lt.store
+            .get_memory(&foreign.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Active,
+        "他人库记忆不动（owner 反解隔离）"
+    );
+}
+
+/// （R-M18-5）非 personal scope（team: 等）的新格式指针记忆：无从归属
+/// 捕获者 owner → 诚实跳过计 skipped_non_personal（独立明细计数，不与
+/// 悬空指针的 skipped_no_transcript 混桶）；不触 LLM、记忆不动。
+#[tokio::test]
+async fn non_personal_scope_new_pointer_skips_with_counter() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let m = new_format_memory_in_scope(
+        &lt,
+        "team:eng",
+        "团队记忆",
+        "团队共享记忆指向个人会话指针，无从归属捕获者。",
+        "mac-1",
+        "s-team",
+        &content_hash16("任意会话内容"),
+    )
+    .await;
+
+    let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
+    let rep = audit_pass(Arc::clone(&lt), &chat, 5, false).await.unwrap();
+    assert_eq!(
+        (
+            rep.checked,
+            rep.skipped_no_transcript,
+            rep.skipped_non_personal
+        ),
+        (0, 0, 1),
+        "非 personal scope 的新格式指针 → skipped_non_personal 独立计数"
     );
     assert!(server.received_requests().await.unwrap().is_empty());
     assert_eq!(
