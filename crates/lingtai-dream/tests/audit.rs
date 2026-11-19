@@ -409,3 +409,161 @@ async fn long_transcript_truncated_to_24k_chars_in_request() {
     );
     assert!(content.chars().all(|c| c == '字'));
 }
+
+// ---- M14（R-M14-7，Task B）：新格式内容寻址指针的哈希门控对照 ----
+
+use lingtai_core::model::TranscriptRecord;
+use lingtai_dream::encode::content_hash16;
+
+/// 指定会话的 transcript 落库（既有 helper 固定 s-1，此处参数化以免互踩）。
+async fn upsert_session_transcript(lt: &Lingtai, session_id: &str, content: &str) -> TranscriptRecord {
+    lt.store
+        .upsert_transcript(&NewTranscript {
+            machine: "mac-1".into(),
+            project: "lingtai".into(),
+            session_id: session_id.into(),
+            agent: "claude-code".into(),
+            content: content.into(),
+        })
+        .await
+        .unwrap()
+}
+
+/// 一条 active episodic，sources 为新格式内容寻址指针
+/// `lt:t:<machine>:<session_id>:<hash16>`（M14 encode 产物形状）。
+async fn new_format_memory(
+    lt: &Lingtai,
+    title: &str,
+    body: &str,
+    machine: &str,
+    session_id: &str,
+    hash16: &str,
+) -> lingtai_core::model::Memory {
+    lt.add(NewMemory {
+        type_: MemoryType::Episodic,
+        scope: "personal:hjx".into(),
+        title: Some(title.into()),
+        body: body.into(),
+        confidence: 0.8,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![format!("lt:t:{machine}:{session_id}:{hash16}")],
+    })
+    .await
+    .unwrap()
+}
+
+/// 会话最新行内容哈希 == 指针 hash16（原文逐字节在场）→ 照常对照：
+/// LLM 收到的 transcript_content 即该行原文，裁决照常生效。
+#[tokio::test]
+async fn new_format_same_hash_compares_against_latest_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let content = r#"[{"role":"user","content":"我们敲定用 npm 管依赖"}]"#;
+    let t = upsert_session_transcript(&lt, "s-h", content).await;
+    let m = new_format_memory(
+        &lt,
+        "选型 pnpm",
+        "本仓库统一用 pnpm 管理依赖。",
+        &t.machine,
+        &t.session_id,
+        &content_hash16(content),
+    )
+    .await;
+
+    let (server, chat) = chat_returning(
+        r#"{"verdict":"contradictory","reason":"流水显示实际敲定的是 npm 而非 pnpm"}"#,
+    )
+    .await;
+    let rep = audit_pass(Arc::clone(&lt), &chat, 5, false).await.unwrap();
+    assert_eq!(
+        (rep.checked, rep.conflicts, rep.skipped_no_transcript),
+        (1, 1, 0),
+        "同哈希：原文在场，照常对照并生效"
+    );
+    let got = lt.store.get_memory(&m.id).await.unwrap().unwrap();
+    assert_eq!(got.status, MemoryStatus::Conflict);
+    assert_eq!(
+        versions_of(dir.path(), &m.id)[0].2,
+        "audit: 流水显示实际敲定的是 npm 而非 pnpm"
+    );
+
+    // 送审原文 = 底账行内容逐字节（内容寻址命中的就是编码时原文）
+    let reqs = server.received_requests().await.expect("captured requests");
+    assert_eq!(reqs.len(), 1);
+    let body: serde_json::Value = reqs[0].body_json().expect("json body");
+    let user: serde_json::Value =
+        serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(user["transcript_content"], json!(content));
+}
+
+/// 哈希不等（Rewrite/Growth 后行内容已非编码时原文）→ 优雅跳过计
+/// skipped_no_transcript、不触 LLM、记忆不动（对照会产伪矛盾，跳过是
+/// 诚实行为）；同库旧格式指针记忆不受扰、照常回表对照。
+#[tokio::test]
+async fn new_format_hash_mismatch_skips_and_legacy_unaffected() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // 新格式：会话最新行是 Rewrite 后的另一分支，指针哈希属已消亡的旧分支
+    let latest = upsert_session_transcript(&lt, "s-h", "回退后的另一分支流水").await;
+    let stale = new_format_memory(
+        &lt,
+        "旧分支记忆",
+        "回退前分支的决策记忆。",
+        &latest.machine,
+        &latest.session_id,
+        &content_hash16("旧分支的会话流水"),
+    )
+    .await;
+    // 旧格式：同库可正常回表的指针（既有路径）
+    let legacy_t = upsert_session_transcript(&lt, "s-1", "旧格式会话内容").await;
+    let legacy = active_memory(&lt, "旧格式", "旧格式指针照常对照。", Some(&legacy_t)).await;
+
+    let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"支持"}"#).await;
+    let rep = audit_pass(Arc::clone(&lt), &chat, 5, false).await.unwrap();
+    assert_eq!(
+        (rep.checked, rep.skipped_no_transcript),
+        (1, 1),
+        "旧格式 checked、新格式哈希不等跳过"
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 1, "仅旧格式触 LLM");
+    assert_eq!(
+        lt.store.get_memory(&stale.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active,
+        "哈希不等的记忆不动（不产伪矛盾）"
+    );
+    assert!(
+        versions_of(dir.path(), &stale.id).is_empty(),
+        "跳过不落版本快照"
+    );
+    assert_eq!(
+        lt.store.get_memory(&legacy.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active,
+        "旧格式路径不受扰（consistent 不动）"
+    );
+}
+
+/// 新格式指针查无会话行（transcripts 行被清）→ 同 skipped_no_transcript。
+#[tokio::test]
+async fn new_format_missing_session_row_skips() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let m = new_format_memory(
+        &lt,
+        "无行",
+        "指针指向已无 transcript 行的会话。",
+        "mac-1",
+        "s-gone",
+        &content_hash16("任意内容"),
+    )
+    .await;
+
+    let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
+    let rep = audit_pass(Arc::clone(&lt), &chat, 5, false).await.unwrap();
+    assert_eq!((rep.checked, rep.skipped_no_transcript), (0, 1));
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert_eq!(
+        lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
+}

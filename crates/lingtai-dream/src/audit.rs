@@ -2,9 +2,9 @@
 //! 底账的随机抽查。
 //!
 //! 一轮流程：store 的 `random_active_episodic` 抽 `sample` 条（**无水位**：
-//! 每轮独立抽查，同一条可重复命中）→ 逐条从 sources 解析第一个
-//! `lt:t:<machine>:<date>:<id>` 指针取 transcript 原文（缺失 →
-//! skipped_no_transcript）→ LLM 裁决 → contradictory 时
+//! 每轮独立抽查，同一条可重复命中）→ 逐条从 sources 解析首个 `lt:t:` 指针
+//! 取 transcript 原文（缺失 → skipped_no_transcript）→ LLM 裁决 →
+//! contradictory 时
 //! `set_status(id, Conflict, actor="dream", reason="audit: <依据>")`（旧行
 //! 自动快照进 memory_versions；**只置 conflict 不删除**），consistent /
 //! unverifiable 不动（三种 verdict 均计入 checked）。失败分类与编码级
@@ -12,16 +12,24 @@
 //! 跳过；ChatClient 不可达（连接错误）→ 整轮 `Err`（无状态，下轮重新
 //! 独立抽样）。M3-1 起 store 数据面经 async trait 调用（阻塞池桥接在
 //! SQLite 实现内部）。
+//!
+//! M14（spec §12.10-3，R-M14-7）起指针分两代（见 [`resolve_transcript`]）：
+//! 旧格式 `lt:t:<machine>:<date>:<id>` 照旧按末段 id 回表；新格式
+//! `lt:t:<machine>:<session_id>:<hash16>` 走**哈希门控精确对照**——取该
+//! 会话最新行（[`StoreBackend::latest_transcript_for`]），**行内容的
+//! FNV-1a 64 == hash16 才对照**（原文逐字节在场，精确纠错）；不等
+//! （Growth/Rewrite 后行内容已非编码时原文）或查无行 → 优雅跳过计
+//! skipped_no_transcript（对照会产生伪矛盾，跳过是诚实行为）。
 
 use std::sync::Arc;
 
 use anyhow::Context as _;
 use lingtai_core::Lingtai;
 use lingtai_core::llm::ChatClient;
-use lingtai_core::model::{Memory, MemoryStatus, NewEvent};
+use lingtai_core::model::{Memory, MemoryStatus, NewEvent, TranscriptRecord};
 use lingtai_core::redact::redact_text;
 
-use crate::encode::{is_unreachable, strip_code_fence, truncate_chars};
+use crate::encode::{content_hash16, is_unreachable, strip_code_fence, truncate_chars};
 
 /// 纠错级 system prompt（逐字常量，brief M2-5 指定，勿改动措辞）。
 pub const AUDIT_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆审计员。给你一条从会话流水提炼出的记忆和该流水的原文，判断记忆陈述是否与流水事实矛盾。
@@ -79,15 +87,15 @@ pub async fn audit_pass(
     }
 
     for m in &memories {
-        // sources 里的首个 transcript 指针 → 原文；指针缺失/查无此行 → 跳过
-        let transcript = match transcript_id_of(m) {
-            Some(id) => lt.store.get_transcript(&id).await?,
-            None => None,
-        };
-        let Some(t) = transcript else {
-            tracing::debug!(memory_id = %m.id, "dream audit: no transcript behind sources; skip");
-            report.skipped_no_transcript += 1;
-            continue;
+        // sources 里的首个 transcript 指针 → 原文；指针缺失/查无原文 → 跳过
+        // （M14 起两代指针分径，见 [`resolve_transcript`]）
+        let t = match resolve_transcript(&lt, m).await? {
+            Some(t) => t,
+            None => {
+                tracing::debug!(memory_id = %m.id, "dream audit: no transcript behind sources; skip");
+                report.skipped_no_transcript += 1;
+                continue;
+            }
         };
 
         // 输入侧脱敏（M11）：title/body + transcript content 送 LLM 前过滤；
@@ -218,15 +226,14 @@ struct Verdict {
 
 /// 从 sources 解析首个 `lt:t:<machine>:<date>:<id>` 指针的 transcript id
 /// （最后一个 `:` 之后的段，rsplit 对机器名/日期含 `:` 也稳）。无此类来源
-/// 或 id 段为空（畸形指针）→ None → skipped_no_transcript。
-/// crate 内共享（upgrade.rs 的跨场景判定复用同一指针解析）。
+/// 或 id 段为空（畸形指针）→ None。crate 内共享（upgrade.rs 的跨场景判定
+/// 复用同一指针解析）。
 ///
 /// M14（spec §12.10-3）起新格式 source 为
-/// `lt:t:<machine>:<session_id>:<hash16>`——末段是内容哈希而非行 id，本函数
-/// 对其返回 hash16（回表查无 → audit 侧 skipped_no_transcript 跳过：内容
-/// 寻址后回表只能拿到该会话**最新**行，Rewrite 后并非编码时原文，对照
-/// 会产生伪矛盾，跳过是诚实行为）；场景归属（session_id）直取指针段，
-/// 见 [`session_hint_of`]。
+/// `lt:t:<machine>:<session_id>:<hash16>`——末段是内容哈希而非行 id，回表
+/// 查无行。audit 侧对**旧格式**仍走本函数回表（现状路径不变）；新格式的
+/// 对照原文由 [`resolve_transcript`] 经 [`content_pointer_of`] 哈希门控
+/// 解析；场景归属（session_id）直取指针段，见 [`session_hint_of`]。
 pub(crate) fn transcript_id_of(m: &Memory) -> Option<String> {
     m.sources
         .iter()
@@ -247,13 +254,49 @@ fn is_hash16_segment(s: &str) -> bool {
 /// 非 hash16 形）→ None（其 session 归属须经 [`transcript_id_of`] 回表，
 /// 由调用方处理）。crate 内共享（upgrade.rs 跨场景资格的判定输入）。
 pub(crate) fn session_hint_of(m: &Memory) -> Option<String> {
+    content_pointer_of(m).map(|(_, session, _)| session.to_string())
+}
+
+/// （M14，R-M14-7）解析新格式内容寻址指针 `(machine, session_id, hash16)`
+/// （借用切片，无分配）：从 `lt:t:` 尾部 rsplit 取末两段（hash16 判别 +
+/// session），余前缀整体为 machine（machine 名含 `:` 也稳——只剥尾两段）。
+/// 旧格式（末段非 hash16 形）/ 无指针 / 空段 → None。audit 哈希门控对照
+/// （[`resolve_transcript`]）与 [`session_hint_of`] 共用本解析，单点防漂移。
+pub(crate) fn content_pointer_of(m: &Memory) -> Option<(&str, &str, &str)> {
     let src = m.sources.iter().find(|s| s.starts_with("lt:t:"))?;
-    let mut parts = src["lt:t:".len()..].rsplit(':');
+    let rest = &src["lt:t:".len()..];
+    let mut parts = rest.rsplit(':');
     let hash = parts.next()?;
     let session = parts.next()?;
-    is_hash16_segment(hash)
-        .then(|| (!session.is_empty()).then(|| session.to_string()))
-        .flatten()
+    if !is_hash16_segment(hash) || session.is_empty() {
+        return None;
+    }
+    // 剥掉末两段（hash + session）与两个分隔符，余下整体是 machine
+    let machine = &rest[..rest.len() - hash.len() - session.len() - 2];
+    (!machine.is_empty()).then_some((machine, session, hash))
+}
+
+/// （M14，R-M14-7）抽中记忆的对照原文解析——两代指针分径：
+///
+/// - **新格式**（末段 hash16，[`content_pointer_of`] 命中）：取该会话最新行
+///   （[`StoreBackend::latest_transcript_for`]），**行内容的
+///   [`content_hash16`] == 指针 hash16 才返回**（编码时原文逐字节在场，
+///   对照即精确纠错）；不等（Growth/Rewrite 后）或查无行 → None 优雅跳过
+///   （拿最新行硬对照会产伪矛盾）；
+/// - **旧格式**（末段 26 位 ULID）：照旧按 [`transcript_id_of`] 回表
+///   （`lt:t:<machine>:<date>:<id>` 现状路径，不受新格式波及）。
+///
+/// None 一律由调用方计 `skipped_no_transcript`。
+async fn resolve_transcript(lt: &Lingtai, m: &Memory) -> anyhow::Result<Option<TranscriptRecord>> {
+    if let Some((machine, session, hash)) = content_pointer_of(m) {
+        let row = lt.store.latest_transcript_for(machine, session).await?;
+        // 哈希门控：原文逐字节在场才可对照（内容寻址 = 原文身份证明）
+        return Ok(row.filter(|r| content_hash16(&r.content) == hash));
+    }
+    match transcript_id_of(m) {
+        Some(id) => lt.store.get_transcript(&id).await,
+        None => Ok(None),
+    }
 }
 
 /// 解析裁决 JSON：先提取 JSON 载荷切片（复用编码级 [`strip_code_fence`]，
@@ -348,6 +391,40 @@ mod tests {
         assert_eq!(
             session_hint_of(&mem_with_sources(&["lt:t:mac-1::0123456789abcdef"])),
             None
+        );
+    }
+
+    /// （M14，R-M14-7）三段解析：machine/session/hash16 借用直取；旧格式
+    /// （末段 ULID）→ None；machine 含 `:` 只剥尾两段仍稳；空段 → None。
+    #[test]
+    fn content_pointer_parses_three_segments_new_format_only() {
+        let m = mem_with_sources(&["lt:t:mac-1:s-1:0123456789abcdef"]);
+        assert_eq!(
+            content_pointer_of(&m),
+            Some(("mac-1", "s-1", "0123456789abcdef")),
+            "新格式三段直取"
+        );
+        // 跨过非 lt:t: 前导；machine 含 ':' 只剥尾两段
+        let m = mem_with_sources(&["lt:file:x.md", "lt:t:mac:1:s-2:abcdef0123456789"]);
+        assert_eq!(
+            content_pointer_of(&m),
+            Some(("mac:1", "s-2", "abcdef0123456789"))
+        );
+        // 旧格式（末段 26 位 ULID）→ None（走 transcript_id_of 回表路径）
+        let legacy = mem_with_sources(&["lt:t:mac-1:2026-11-15:01jdz0aaaaaaaaaaaaaaaaaaaaaa"]);
+        assert_eq!(content_pointer_of(&legacy), None);
+        // 无指针 / 空段 → None
+        assert_eq!(content_pointer_of(&mem_with_sources(&["lt:file:x.md"])), None);
+        assert_eq!(content_pointer_of(&mem_with_sources(&[])), None);
+        assert_eq!(
+            content_pointer_of(&mem_with_sources(&["lt:t:mac-1::0123456789abcdef"])),
+            None,
+            "空 session → None"
+        );
+        assert_eq!(
+            content_pointer_of(&mem_with_sources(&["lt:t::s-1:0123456789abcdef"])),
+            None,
+            "空 machine → None"
         );
     }
 
