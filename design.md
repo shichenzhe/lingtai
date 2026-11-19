@@ -1,6 +1,6 @@
 # LingTai（灵台）当前实现方案 — design.md
 
-> **本文档定位**：M1→M13 十三个里程碑落地后的**实现现状全景**（截至 2026-11-19，main @ 1956270）。历史演进与逐项裁决见 `docs/superpowers/specs/2026-11-15-agent-memory-hub-design.md`（权威 spec，含 §12.1–12.9 各里程碑修订）与 `.superpowers/sdd/*/progress.md`（SDD 账本）；本文档回答"系统现在长什么样、怎么部署怎么用、哪些边界是冻结的"。
+> **本文档定位**：M1→M14 十四个里程碑落地后的**实现现状全景**（截至 2026-11-19，main @ 057176f）。历史演进与逐项裁决见 `docs/superpowers/specs/2026-11-15-agent-memory-hub-design.md`（权威 spec，含 §12.1–12.10 各里程碑修订）与 `.superpowers/sdd/*/progress.md`（SDD 账本）；本文档回答"系统现在长什么样、怎么部署怎么用、哪些边界是冻结的"。
 >
 > **快速数字**：4 个 crate + 1 个集成目录；7 张核心表 + 向量表（migrations v1..v7）；REST 18 API 路由 + 10 UI 路由 + MCP 4 工具；CLI 15 个子命令；dream 6 个 pass；554 个测试 / 7 个验收脚本全绿。
 
