@@ -1,8 +1,8 @@
 # LingTai（灵台）当前实现方案 — design.md
 
-> **本文档定位**：M1→M16 十六个里程碑落地后的**实现现状全景**（截至 2026-11-19，main @ 89325d3）。历史演进与逐项裁决见 `docs/superpowers/specs/2026-11-15-agent-memory-hub-design.md`（权威 spec，含 §12.1–12.12 各里程碑修订）与 `.superpowers/sdd/*/progress.md`（SDD 账本）；本文档回答"系统现在长什么样、怎么部署怎么用、哪些边界是冻结的"。
+> **本文档定位**：M1→M18 十八个里程碑落地后的**实现现状全景**（截至 2026-11-20）。历史演进与逐项裁决见 `docs/superpowers/specs/2026-11-15-agent-memory-hub-design.md`（权威 spec，含 §12.1–12.14 各里程碑修订）与 `.superpowers/sdd/*/progress.md`（SDD 账本）；本文档回答"系统现在长什么样、怎么部署怎么用、哪些边界是冻结的"。
 >
-> **快速数字**：4 个 crate + 1 个集成目录；8 张核心表 + 向量表 + PG 侧 bm25 索引（migrations v1..v9）；REST 19 API 路由 + 17 UI 路由 + MCP 4 工具；CLI 15 个子命令；dream 6 个 pass；610 个测试 / 7 个验收脚本全绿。
+> **快速数字**：4 个 crate + 1 个集成目录；8 张核心表 + 向量表 + PG 侧 bm25 索引（migrations v1..v10）；REST 19 API 路由 + 17 UI 路由 + MCP 4 工具；CLI 15 个子命令；dream 6 个 pass；655 个测试 / 7 个验收脚本全绿。
 
 ---
 
@@ -44,7 +44,7 @@ lingtai/
 │   ├── lingtai-serve    # axum：REST + /mcp streamable-http + 零 JS UI + auth +
 │   │                    #   备份调度 + dream_sched（六 pass 编排）+ governance + l0
 │   ├── lingtai-dream    # 六 pass：encode/audit/upgrade/merge/profile/decay
-│   │                    #   （lt:e:/lt:profile:/nm:/mj:/pf: 系指针与水位键）
+│   │                    #   （lt:e:/lt:profile:/nm:/mj:/enc:o:/pf:o: 系指针与水位键）
 │   └── lingtai-cli      # lingtai 二进制（15 子命令）
 ├── integrations/claude-code/   # hooks：session-start / session-end / precompact
 ├── scripts/                    # accept-m1..m9 验收脚本（7 个）+ cleanup-tmp.sh
@@ -97,11 +97,15 @@ memory_versions (                 -- 版本链（编辑/审核/回滚全留快�
 );
 transcripts (                     -- Agent 会话原文（dream encode 的原料）
   id TEXT PRIMARY KEY, machine TEXT, project TEXT, session_id TEXT,
-  agent TEXT, content TEXT NOT NULL, at TEXT NOT NULL
-  -- 唯一索引 (machine, session_id)：同会话重捕获 = DELETE+INSERT 整体替换；
+  agent TEXT, content TEXT NOT NULL, at TEXT NOT NULL,
+  owner TEXT NOT NULL DEFAULT 'default'  -- M18 租户列（v10）：呈递 token 解析的
+                                         -- 用户名；未鉴权/单 token 恒 "default"
+  -- 唯一索引 (owner, machine, session_id)（v10 换代自 v2 的 (machine, session_id)）：
+  -- 同 owner 同会话重捕获 = DELETE+INSERT 整体替换，跨 owner 同会话各行共存；
   -- M14 起替换带三态判定（Unchanged/Growth/Rewrite，纯字节），Rewrite
-  -- 触发旧 source 记忆软失效联动（capture 两面同径，见 §7/§8）
-  -- 无 scope 列：L0 摘要因此是全局口径
+  -- 触发旧 source 记忆软失效联动（capture 两面同径，见 §7/§8；具名 owner
+  -- 只失效本人库，default 共享租户保持全量命中）
+  -- owner 列即 L0 摘要的过滤维度（§9：本人最近 N 会话）
 );
 events (                          -- 审计流（append-only）
   id TEXT PRIMARY KEY, kind TEXT, actor TEXT, payload TEXT, at TEXT NOT NULL
@@ -114,12 +118,16 @@ scope_acl (                       -- v6，M9：显式 ACL 行
 dream_state (                     -- v3：KV 水位/memo 表（sqlite TEXT kv / pg 同形）
   key TEXT PRIMARY KEY, value TEXT NOT NULL
   -- 已用键：encode 游标、audit 抽样游标、nm:/mj: 归并记忆、
-  --          generation:watermark、decay_cursor、pf:<user> 画像输入水位、
-  --          enc:t:<machine>:<session_id> 编码哈希水位（M14 内容寻址判重）、
+  --          generation:watermark、decay_cursor、
+  --          enc:o:<owner> 行水位 + enc:o:<owner>:t:<machine>:<session_id>
+  --          编码哈希水位（M14 内容寻址判重；M18 owner 命名空间，旧全局键
+  --          encode_watermark / enc:t:<m>:<s> 为 default owner 迁移读源）、
+  --          pf:o:<owner> 画像输入水位（M18；旧 pf:<user> 同款迁移）、
   --          ug:<簇成员哈希> 升级簇否决记忆（M6）
 );
 gen_cache (                       -- v7，M13：服务端生成物缓存（当前仅 L0）
-  cache_key TEXT PRIMARY KEY,     -- 服务端常量派生（如 "l0:s=8:l=15"），无用户输入面
+  cache_key TEXT PRIMARY KEY,     -- 服务端常量派生（"l0:o=<owner>:s=8:l=15"，M18
+                                  -- owner 命名空间），无用户输入面
   payload TEXT NOT NULL,          -- 已脱敏已钳行的摘要 JSON
   fingerprint TEXT NOT NULL,      -- FNV-1a 64：所选 N 行 (id,content) 哈希 + N
   updated_at TEXT NOT NULL
@@ -135,7 +143,7 @@ users (                           -- v8，M15：用户账号（token 只存 sha2
 
 向量存储（不在核心七表内）：SQLite 侧 `mem_vec` vec0 虚表（v5 迁移建，维度=open 时锁定的 DEFAULT_DIMS=1024，bge-m3 口径）；PG 侧 `memory_vectors`（v4）+ HNSW 索引。PG 侧另有全文索引（v9，M16，pg_search 专属）：`idx_memories_bm25 ON memories USING bm25 ((id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba), type, scope, status, created_at)`——分词 pdb.jieba 缺省配置（search_mode 开=复合词+子词并留、无 chinese_convert 保字节忠实），`id::pdb.literal` 为 tiebreaker 保留下推位，过滤列一次配齐（paradedb 每表仅一个 bm25 索引）；tantivy 逃生舱模式跳过 DDL 但版本账照记 9（R-M16-1，中途切 pg_search 由 connect 自愈补建）。
 
-### 3.2 迁移账 v1..v9
+### 3.2 迁移账 v1..v10
 
 | 版本 | 内容 |
 |---|---|
@@ -148,8 +156,9 @@ users (                           -- v8，M15：用户账号（token 只存 sha2
 | v7 | gen_cache |
 | v8 | users（M15 账号入库） |
 | v9 | PG 专属 pg_search bm25 索引（M16；仅 pg_search 模式执行 DDL，tantivy 逃生舱空集照记账，R-M16-1） |
+| v10 | transcripts 加 `owner TEXT NOT NULL DEFAULT 'default'`（单语句回填）+ 唯一索引换代 `(owner, machine, session_id)` + `(owner, at DESC)` 索引（M18 租户隔离；两后端同形，SQLite `user_version` 8→10 跳过 PG 专属 v9） |
 
-SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手写迁移）。**自愈教义**：connect/open 时版本账 ≥N 而表缺失 → info 日志 + 补建**空表**（幂等；数据不恢复——v6 scope_acl、v7 gen_cache、v8 users 适用；users 空表后由 bootstrap 超管重建账号，README/spec 均注明）；M16 扩展至 v9——pg_search 模式 connect 时校验 `idx_memories_bm25`（pg_indexes），缺失即重建（BM25 通道硬依赖，静默缺失不可接受；tantivy 逃生舱不探测）。
+SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手写迁移）。**自愈教义**：connect/open 时版本账 ≥N 而表缺失 → info 日志 + 补建**空表**（幂等；数据不恢复——v6 scope_acl、v7 gen_cache、v8 users 适用；users 空表后由 bootstrap 超管重建账号，README/spec 均注明）；M16 扩展至 v9——pg_search 模式 connect 时校验 `idx_memories_bm25`（pg_indexes），缺失即重建（BM25 通道硬依赖，静默缺失不可接受；tantivy 逃生舱不探测）；M18 扩展至 v10——connect/open 时列探针（SQLite `column_exists` / PG `pg_attribute`）见 owner 列缺失**或** v10 两索引任缺即自愈重放（SQLite 单事务；PG 照 M4-C 先例**单事务**内按探针裁剪执行——列缺才 ALTER、索引三句恒跑，任一步中断整体回滚，presence 探测不见"半愈"态）。
 
 ### 3.3 记忆状态机与生命周期
 
@@ -273,11 +282,11 @@ encode → audit → upgrade → merge → profile → decay
 
 | pass | 干什么 | 幂等/水位手法 |
 |---|---|---|
-| **encode** | transcripts → LLM 编码为 **pending episodic** 记忆（个人 scope `personal:<default_user>`；输入超长按字符截断 24k） | transcripts 游标；M14 起判重**内容寻址化**：source = `lt:t:<machine>:<session_id>:<hash16>`（content 的 FNV-1a 64），dream_state `enc:t:<machine>:<session_id>` 记该会话最近已编码哈希——同会话重捕获同内容（Unchanged）整条 NOOP 零 LLM；同哈希跳过 + `memories_by_source` 双保险（状态被清而记忆在场时回补水位）；哈希水位只在编码成功（含空产出）时推进 |
-| **audit** | 每轮随机抽查 `audit_sample=20` 条 active episodic 对照底账纠错（hallucination 防线）；M14 起两代指针分径：旧格式 `lt:t:<m>:<date>:<id>` 按行 id 回表；新格式走**哈希门控**——取会话最新行（`latest_transcript_for`），行内容哈希 == 指针 hash16（原文逐字节在场）才对照，不等/查无行优雅跳过计 `skipped_no_transcript`（防伪矛盾） | 抽样游标 |
+| **encode** | **逐 owner**（M18）：owners = transcripts DISTINCT owner（字典序确定性），各 owner 的 transcripts → LLM 编码为 **pending episodic** 记忆（scope 经 `scope_of_owner` 映射：owner=="default" → `personal:<default_user>` **改前落点保持**（R-M18-2），具名 → `personal:<owner>`——修掉"所有人 transcripts 编码进默认用户库"；输入超长按字符截断 24k） | 逐 owner 游标 `enc:o:<owner>`（本人水位只推进本人已处理最大行 id；本窗零本人行时游标推到窗尾——防饥饿裁剪 R-M18-9，不变式「无未处理本人行 ≤ 水位」保持）；M14 起判重**内容寻址化**：source = `lt:t:<machine>:<session_id>:<hash16>`（content 的 FNV-1a 64），dream_state `enc:o:<owner>:t:<machine>:<session_id>` 记该 owner 该会话最近已编码哈希——同会话重捕获同内容（Unchanged）整条 NOOP 零 LLM；同哈希跳过 + `memories_by_source` 双保险（状态被清而记忆在场时回补水位）；旧全局键 `encode_watermark`/`enc:t:<m>:<s>` 仅 default owner 迁移读（沿用旧值并写新键，旧键留痕）；哈希水位只在编码成功（含空产出）时推进 |
+| **audit** | 每轮随机抽查 `audit_sample=20` 条 active episodic 对照底账纠错（hallucination 防线）；M14 起两代指针分径：旧格式 `lt:t:<m>:<date>:<id>` 按行 id 回表（行 id 全局唯一无需 owner）；新格式走**哈希门控**——owner 从记忆 scope `personal:<owner>` 反解（M18：encode 落库映射之逆，scope 用户段 == default_user → "default"），取**该 owner** 会话最新行（`latest_transcript_for(owner,…)`，跨租户隔离——他人库指针查无行诚实 skip），行内容哈希 == 指针 hash16（原文逐字节在场）才对照，不等/查无行优雅跳过计 `skipped_no_transcript`（防伪矛盾）；非 personal scope 新格式指针计 `skipped_non_personal`（M18 additive） | 抽样游标 |
 | **upgrade**（M5） | episodic → semantic 提炼：LLM 判可泛化 → 产 pending semantic + `lt:e:<源id>` 指针入 sources；批准后**对账归档**原 episodic（type-guard：仅 episodic 被归档，防误伤） | `lt:e:` 指针；对账扫描只认 semantic 型 + lt:e: 前缀（`lt:profile:` 不入扫描——M12 隔离裁定） |
 | **merge**（M5） | 等价对检测 → **后入者置 conflict** 待人工终审（永不自动合并删除） | `nm:`/`mj:` memoization + `generation:watermark` 双因素防"修改后复活"（水印代际变了就重检） |
-| **profile**（M12，第六级） | 聚合 `personal:<default_user>` 的 **user/feedback 型 active** 记忆（排除画像件自身防自引用）→ LLM 中文归纳 → `lt:profile:<default_user>` 单键 upsert 的 **pending user 型画像**（内容不变 no-op；同 id 版本链可回滚；事件 `dream.profile`） | `pf:<user>` 输入水位（max modified_at——set_status 刷 modified_at 故状态翻转也推进水位）；memo 仅在归纳落定后写（失败轮重试） |
+| **profile**（M12，第六级；M18 起逐 owner） | owners = transcripts DISTINCT owner ∪ memories personal 持有者（逆映射）——各 owner 聚合 `scope_of_owner(owner)` 库的 **user/feedback 型 active** 记忆（排除画像件自身防自引用）→ LLM 中文归纳 → `lt:profile:<该库用户段>` 单键 upsert 的 **pending user 型画像**（default owner 存量落点 `lt:profile:<default_user>` 零漂移；内容不变 no-op；同 id 版本链可回滚；逐 owner 一条 `dream.profile` 事件，payload additive `owner`） | `pf:o:<owner>` 输入水位（max modified_at——set_status 刷 modified_at 故状态翻转也推进水位；default owner 迁移读旧 `pf:<default_user>`，旧键留痕）；memo 仅在归纳落定后写（失败轮重试） |
 | **decay**（M7） | 软衰减：`decay_soft_days=90` 未访问 → confidence ×0.9（地板 0.1）；硬提议：`decay_hard_days=180` 且 confidence<0.2 → conflict 提议人工裁决（**永不自动归档**）；user/feedback 型豁免 | `decay_cursor` 水位；事件 payload 附 soft_decayed/hard_proposed 明细列表（各截断 100+溢出计数） |
 
 - `/api/stats` 的 dream 段恒五键（encode/audit/upgrade/merge/decay——accept-m7 冻结断言锁定）；`dream.profile` 经 events_tail 可见（R-M12-8）。
@@ -320,11 +329,11 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 未经审核的**最近会话滚动摘要**——gen 输出的最底层上下文（与 L1+ 审核层明确区分）：
 
 - `GET /api/l0`（已认证全局门，reader+；`[gen] l0=false` → 404）：返回 `{summary, sessions, generated_at, cached}`。
-- 输入：transcripts 最近 `l0_sessions=8`（缺省）个会话——(machine, session_id) 去重、at 降序；**全局口径**（transcripts 无 scope 维度，README 如实注明）；不足 N 返回现有全部。
+- 输入：**owner 口径**（M18）——窗口按请求者身份过滤（owner = token 用户名；未鉴权/无鉴权模式恒 `"default"`，与 capture 的 owner 注入同口径；与 `[dream] default_user` 配置无关——L0 是底账视图不是记忆库视图）取**本人**最近 `l0_sessions=8`（缺省）个会话——(owner, machine, session_id) 去重、at 降序，他人行不进窗口、不占窗口名额；不足 N 返回现有全部；本人零行返回空摘要形态。
 - 管道：输入 redact → 中文 system prompt（常量）→ LLM ≤ `l0_lines=15` 行 → 产出再 redact + 行数钳制。
 - 缓存（gen_cache 表）：指纹 = 所选 N 行 (id,content) 的 FNV-1a 哈希 + N（同会话重捕获变指纹触发重算；at 不参与——免疫时钟扰动）；命中直接回放不触 LLM。
 - LLM 失败端点**如实 503**（chat 未配置/上游错/空产出三路）；gen 侧降级省段不阻塞。
-- cache_key 服务端常量派生（`l0:s=8:l=15`），query 参数注入全忽略，POST 405。
+- cache_key 服务端常量派生（`l0:o=<owner>:s=8:l=15`，M18 owner 命名空间——跨用户缓存不串；default 同款新格式，pre-M18 旧键自然失效重算一次，无害），query 参数注入全忽略，POST 405。
 
 ## 10. 生成物（`lingtai gen`）
 
@@ -345,7 +354,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 | `/api/memories/{id}/status` | POST | admin+（审核裁决） |
 | `/api/memories/{id}/versions` | GET | 读 |
 | `/api/memories/{id}/rollback/{version_no}` | POST | admin+ |
-| `/api/capture` | POST | writer+（transcripts/事件） |
+| `/api/capture` | POST | writer+（transcripts/事件；M18 起 transcripts 落请求者名下 owner——未鉴权/单 token 恒 "default"，payload owner 字段忽略） |
 | `/api/index` | GET | 读（索引视图） |
 | `/api/admin/embed-backfill` | POST | 超管（向量回填） |
 | `/api/stats` | GET | 已认证 |
@@ -402,7 +411,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 ### 15.2 其它
 
 - 密钥不进日志/argv（pg_dump、DSN 见 §14）；LLM api_key 仅进客户端构造。
-- L0/dream 的 LLM 输入侧 redact 是全局口径下的唯一防线（L0 元数据 machine/session_id/agent 不滤——与 dream 同口径，非凭据类）。
+- L0/dream 的 LLM 输入侧 redact 是底账链路的唯一防线（L0 元数据 machine/session_id/agent 不滤——与 dream 同口径，非凭据类）。
 - UI html_escape 全覆盖；SQL 全程参数化绑定（含时间过滤边界归一串）。
 
 ## 16. 配置参考（全部节/键/缺省；example 冻结=零生效键只注释）
@@ -420,7 +429,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 | `llm.embedding.base_url/model/api_key/dims` | 无=纯 BM25 | dims 缺省 1024 |
 | `llm.reranker.base_url/api_key` | 无=不精排 | 仅 TEI /rerank 形状 |
 | `dream.schedule_secs` | 3600 | 调度间隔 |
-| `dream.default_user` | `default` | 编码/画像的个人 scope 用户 |
+| `dream.default_user` | `default` | owner=="default"（未鉴权/单 token）的 dream 落库映射用户（M18 `scope_of_owner`：encode 落点/audit 反解/profile 聚合库三处同源映射 `personal:<default_user>`，改前落点保持；具名 owner 恒 `personal:<owner>` 不受影响） |
 | `dream.audit_sample` | 20 | 0=关 |
 | `dream.upgrade_scan` | 2000 | 0=关（含批准对账） |
 | `dream.merge_scan` | 1000 | 0=关 |
@@ -451,7 +460,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 ## 18. 测试与验收体系
 
-- **610 测试 / 31 suites**（含 PG 真库参数化等价，M16 起双容器矩阵：`LINGTAI_TEST_PG_DSN` @15432 pgvector 容器承载 tantivy 逃生舱夹具（显式 `bm25_backend="tantivy"`）、`LINGTAI_TEST_PGSEARCH_DSN` @15433 paradedb 容器承载 pg_search 主路径矩阵（集合级跨后端断言 R-M16-3、过滤下推、tiebreak、自愈、门面 e2e）；M15 起 serve 多用户夹具全部走 DB 建号——bootstrap 超管经 `POST /api/users`，生产同链路，`AuthIdentities::multi` 静态表已退役）；关键性质：双后端逐测试等价、恒等式锁定（explain/recall）、行为级断言（wiremock 请求体/计数、库行级、版本链行数、逐字节输出比对）。
+- **655 测试 / 31 suites**（含 PG 真库参数化等价，M16 起双容器矩阵：`LINGTAI_TEST_PG_DSN` @15432 pgvector 容器承载 tantivy 逃生舱夹具（显式 `bm25_backend="tantivy"`）、`LINGTAI_TEST_PGSEARCH_DSN` @15433 paradedb 容器承载 pg_search 主路径矩阵（集合级跨后端断言 R-M16-3、过滤下推、tiebreak、自愈、门面 e2e）；M15 起 serve 多用户夹具全部走 DB 建号——bootstrap 超管经 `POST /api/users`，生产同链路，`AuthIdentities::multi` 静态表已退役）；关键性质：双后端逐测试等价、恒等式锁定（explain/recall）、行为级断言（wiremock 请求体/计数、库行级、版本链行数、逐字节输出比对）。
 - **7 个验收脚本**（`scripts/accept-m1..m9.sh`；m3 挂 `LINGTAI_ACCEPT_PG_DSN`——M16 起指向 pgsearch 容器 @15433（R-M16-2），段 B 含灾备冒烟；其余 sqlite 单后端）端到端锁行为。
 - **SDD 流程**（superpowers:subagent-driven-development）：每任务实现者→审查者→修复回合（≤5）→整分支 opus 终审；裁决链（R-XX-N）全部记 `.superpowers/sdd/<plan>/progress.md`——本文档任何条目的"为什么"都在那里。
 - 流程备忘：全量测试跨进程共享 PG 测试库会互 truncate 制造假失败——全量应排队执行。
@@ -465,10 +474,10 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 ## 20. 已知边界与远期路线
 
-**已知边界**（均有测试或文档锁定，改动需过对应门槛）：over-fetch 截断语义（§6.1）；redact 漏检面（§15.1）；L0 全局口径与"未经审核"定位（§9）；亚 µs 时间滑窗（§6.3）；PG 不可表示的"sqlite 亚 µs 行 × 亚 µs 下界"组合；reranker 仅 TEI 形状；transcripts 无 scope 维度；**pg_search 形态（M16，spec §12.12-6/8）**——TopK 两列 (score,id) 下推 0.27.0 不支持（tiebreak 在 Rust 侧）；pdb.jieba 把空格作 token（查询侧必须预分词数组，已内化）；paradedb 每表单 bm25 索引（加列须 DROP+CREATE，过滤列一次配齐）；extversion ≥ 0.25 代际门（旧 API @@@ 不支持，R-M16-6）；并发首连迁移/自愈 CREATE INDEX 竞态 fail-closed 可重试（R-M16-7，根除留 pg_advisory_lock 候选）；跨后端 BM25 分数/排序不逐位可比（R-M16-3 集合级口径 + 三项差异：tantivy title×2 boost / pdb.jieba search_mode 子词召回面 / snippet 无高亮退化——README「跨后端已知差异」节）。
+**已知边界**（均有测试或文档锁定，改动需过对应门槛）：over-fetch 截断语义（§6.1）；redact 漏检面（§15.1）；L0 owner 口径与"未经审核"定位（§9）；亚 µs 时间滑窗（§6.3）；PG 不可表示的"sqlite 亚 µs 行 × 亚 µs 下界"组合；reranker 仅 TEI 形状；transcripts 租户隔离的固有边界（M18）——**default_user 撞名**（配置为具名 owner 同名值如 "alice" 时 owner=default 与 owner=alice 同落 `personal:alice`，audit 反解恒取 default、画像单键后写覆盖——配置撞名，版本链留痕可回滚）与 **/mcp 共享 default 租户**（直挂面无逐请求身份，采集恒落 default，其 rewrite 联动跨库全量命中——直挂面仅超管故撞键面窄，多用户成员采集走 REST；README MCP 治理注明）；**pg_search 形态（M16，spec §12.12-6/8）**——TopK 两列 (score,id) 下推 0.27.0 不支持（tiebreak 在 Rust 侧）；pdb.jieba 把空格作 token（查询侧必须预分词数组，已内化）；paradedb 每表单 bm25 索引（加列须 DROP+CREATE，过滤列一次配齐）；extversion ≥ 0.25 代际门（旧 API @@@ 不支持，R-M16-6）；并发首连迁移/自愈 CREATE INDEX 竞态 fail-closed 可重试（R-M16-7，根除留 pg_advisory_lock 候选）；跨后端 BM25 分数/排序不逐位可比（R-M16-3 集合级口径 + 三项差异：tantivy title×2 boost / pdb.jieba search_mode 子词召回面 / snippet 无高亮退化——README「跨后端已知差异」节）。
 
 **远期候选**（按终审排序）：知识图谱记忆（Cognee 式实体关系）、多模态记忆、`lingtai import`（存量记忆批量导入）、skill/resource 统一上下文包、MCP 会话层每工具身份、stats UI 下钻、gen --all-scopes、迁移外套 pg_advisory_lock 根除并发首连竞态。
 
 ---
 
-*维护约定：本文档随里程碑滚动更新（每个 M 完成时同步）；与 spec/README 冲突时以 spec 权威条款为准。M16 收口同步（2026-11-19，pg_search BM25 内置化），对应 main@89325d3。*
+*维护约定：本文档随里程碑滚动更新（每个 M 完成时同步）；与 spec/README 冲突时以 spec 权威条款为准。M18 收口同步（2026-11-20，transcripts 租户隔离——owner 列 + 四消费链 owner 化，spec §12.14）。*

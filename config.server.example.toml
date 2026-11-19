@@ -63,7 +63,12 @@ keep = 24
 # （启动单次 warn，不刷屏）
 # [dream]
 # schedule_secs = 3600      # dream 调度间隔（秒）
-# default_user = "default"  # 编码产出的默认 scope 用户（personal:<user>）
+# default_user = "default"  # owner=="default"（未鉴权/单 token 部署的恒定
+#                           # owner）的 dream 落库映射用户（M18 scope_of_owner）：
+#                           # encode 落点 / audit 指针反解 / profile 聚合库
+#                           # 三处同源映射 personal:<default_user>（改前行为
+#                           # 保持）；具名 owner 恒落 personal:<owner>，
+#                           # 不受此键影响；缺省 "default"
 # audit_sample = 20         # 纠错级每轮随机抽查的 active episodic 条数（0 = 关闭）
 # upgrade_scan = 2000       # 升级级每轮扫描的最近 active episodic 窗口条数
 #                           # （M5；0 = 关闭升级级含批准对账）

@@ -99,7 +99,8 @@ impl Default for GenCfg {
 
 /// dream 离线固化配置（`[dream]`，M2-4 起可选）。编码级接
 /// `schedule_secs`（M18 起逐 owner：owners = transcripts DISTINCT owner，
-/// 各自 `enc:o:<owner>` 水位，`default_user` 不再参与编码归属）；
+/// 各自 `enc:o:<owner>` 水位，落库 scope 经 `scope_of_owner(owner,
+/// default_user)` 映射）；
 /// 纠错级（M2-5）接 `audit_sample`
 /// （每轮 encode 后同轮随机抽查的 active episodic 条数，0 = 关闭）；
 /// 升级级（M5-T2）接 `upgrade_scan`（每轮同轮扫描的最近 active
@@ -120,11 +121,14 @@ impl Default for GenCfg {
 pub struct DreamCfg {
     /// 调度间隔（秒）；钳 ≥1。
     pub schedule_secs: u64,
-    /// 画像级的 owner=="default" 聚合库映射（M18 起编码级不再消费——
-    /// encode 逐 owner 归属 `personal:<owner>`；画像级逐 owner 中
-    /// owner=="default"（未鉴权/单 token 部署）聚合 `personal:<default_user>`
-    /// 并落 `lt:profile:<default_user>` 画像——改前行为保持；具名 owner
-    /// 各归各库不受影响，见 lingtai-dream profile 模块；缺省 "default"）。
+    /// owner=="default" 的 dream 落库映射用户（M18，`scope_of_owner`）：
+    /// 未鉴权/单 token 部署的 transcripts 恒落 owner "default"，其编码落点、
+    /// audit 指针反解（`owner_of_scope` 为本映射之逆）、画像级聚合库三处
+    /// 同源消费本键——映射为 `personal:<default_user>`（**改前行为保持**，
+    /// R-M18-2：配置过非 "default" 值的存量部署落点零漂移）；具名 owner
+    /// 恒落 `personal:<owner>` 不受此键影响。水位键恒按原始 owner 命名
+    /// 空间（`enc:o:<owner>` / `pf:o:<owner>`），映射只作用于落库 scope
+    /// 与反解。缺省 "default"。
     pub default_user: String,
     /// 纠错级每轮随机抽查条数（无水位，每轮独立抽样；0 = 关闭纠错级）。
     pub audit_sample: usize,
