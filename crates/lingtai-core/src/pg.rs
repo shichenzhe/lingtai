@@ -45,10 +45,10 @@ use crate::model::{
 };
 use crate::sqlite::{SnapshotRow, illegal_archived_msg, memory_snapshot_json, new_ulid};
 
-/// 当前 schema 版本（`schema_migrations` 最大已应用版本，与 SQLite
-/// [`crate::sqlite::SCHEMA_VERSION`] 同步 = 8；v9 为 M16 的 PG 专属
-/// pg_search 索引——**仅 pg_search 模式执行 DDL**，SQLite user_version
-/// 不动（SQLite 形态零变化））。
+/// 当前 schema 版本（`schema_migrations` 最大已应用版本）。SQLite 保持 8；
+/// v9 为 M16 的 PG 专属 pg_search 索引——**仅 pg_search 模式执行 DDL**，
+/// SQLite user_version 不动（SQLite 形态零变化）。两侧版本号自此允许
+/// 分叉（约束：PG ≥ SQLite）。
 pub const SCHEMA_VERSION: i64 = 9;
 
 /// PG 形态 BM25 通道选择（M16，spec §12.12-5）：`[storage.postgres]
@@ -5522,6 +5522,43 @@ mod dual_tests {
         assert!(
             msg.contains("R-M3-3") && msg.contains("vector"),
             "扩展缺失应明确报错（R-M3-3）：{msg}"
+        );
+    }
+
+    /// M16 F4（task-A review）：pg_search 扩展缺失分支的容器级锚定——
+    /// 15432（pgvector 镜像：vector 在、pg_search 控制文件不存在）+
+    /// 缺省 `Bm25Backend::PgSearch` connect → 三形态部署指引文案报错
+    /// （不静默回退）。镜像 R-M3-3 vector 用例；错误发生在 migrate 之前，
+    /// 不对共享库留任何副作用。
+    #[tokio::test]
+    async fn pg_connect_fails_without_pg_search_extension() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，pg_search 缺失用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let err = match PgStore::connect(&dsn, 2, Bm25Backend::PgSearch).await {
+            // 环境本身带 pg_search（如误指 paradedb 镜像）则该分支不可复现，
+            // 如实跳过——用例只在「vector 在、pg_search 缺」的服务端生效。
+            Ok(s) => {
+                let has: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_available_extensions WHERE name = 'pg_search'",
+                )
+                .fetch_one(&s.pool)
+                .await
+                .unwrap_or(0);
+                if has > 0 {
+                    eprintln!("skip-warn: 测试服务端自带 pg_search，缺失分支不可复现");
+                    return;
+                }
+                panic!("无 pg_search 扩展的库在缺省模式下必须 connect 报错");
+            }
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("pg_search 扩展不可用") && msg.contains("M16") && msg.contains("tantivy"),
+            "pg_search 缺失应附三形态部署指引（含逃生舱）：{msg}"
         );
     }
 
