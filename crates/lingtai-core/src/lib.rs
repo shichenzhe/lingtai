@@ -330,9 +330,10 @@ impl Lingtai {
 
     /// M14（spec §12.10-1/2，Task B 接线）：**capture 写入面的 transcript
     /// 落库单点**——三态 upsert（[`StoreBackend::upsert_transcript_tristate`]）
-    /// + Rewrite 软失效联动（开关开时 [`Self::invalidate_transcript_memories`]）。
-    /// REST `/api/capture` 与 MCP `mem_capture`（DirectBackend 直连）同经
-    /// 此方法，两面行为一致（RestBackend 走 REST 自然继承）。
+    /// 加 Rewrite 软失效联动（开关开时
+    /// [`Self::invalidate_transcript_memories`]）。REST `/api/capture` 与
+    /// MCP `mem_capture`（DirectBackend 直连）同经此方法，两面行为一致
+    /// （RestBackend 走 REST 自然继承）。
     ///
     /// - Unchanged / Growth：如实判定但**无副作用**（增长语义交给 merge
     ///   兜底；同内容全链路 NOOP）；
