@@ -3,12 +3,14 @@
 //!
 //! 分工：M8 用例（单 token 三通道/login 流/错 token 401/空 token 兜底/
 //! 关态零漂移）零改动由 tests/auth.rs 锁定；本文件只锁多用户增量面：
-//! 多 token 各自通过、坏 token 401 保持、?token= 换 cookie 按命中的那枚
-//! token 下发、身份表构造校验、无身份表 = 关态现状直通。
+//! 多 token 各自通过、坏 token 401 保持、?token= 换 cookie 按呈递的那枚
+//! token 下发、无身份表 = 关态现状直通。
+//! M15 夹具迁移：多用户身份不再走 `AuthIdentities::multi` 静态表
+//! （已随 `[auth]` 配置段退役），一律 `db_backed` 生产形态 + bootstrap
+//! 超管经 `POST /api/users` 建号取 token（tests/users.rs 同款 helper）。
 //! AuthContext{user,is_super} 注入与 403 语义在 src/auth.rs 单测（探针
 //! handler 直接断言 extensions——集成层不可见）。
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -21,10 +23,8 @@ use lingtai_serve::auth::AuthIdentities;
 use lingtai_serve::{AppState, build_router_with_identities};
 use tower::ServiceExt;
 
-/// 三用户：alice/bob 普通用户，root 在 admins（超管标记）。
-const TOK_ALICE: &str = "tok-m9-alice";
-const TOK_BOB: &str = "tok-m9-bob";
-const TOK_ROOT: &str = "tok-m9-root";
+/// bootstrap 超管 token（[server] auth_token 的等价入参）。
+const BOOTSTRAP: &str = "tok-m9-bootstrap";
 
 /// 测试数据目录守卫（同 tests/auth.rs：tantivy 收尾线程异步，小步重试清理）。
 struct DataDir {
@@ -75,17 +75,54 @@ fn test_state(dir: &Path) -> AppState {
     }
 }
 
-/// 三用户身份表：alice/bob 普通，root 超管（admins 列表）。
-fn multi_ids() -> AuthIdentities {
-    AuthIdentities::multi(
-        HashMap::from([
-            (TOK_ALICE.to_string(), "alice".to_string()),
-            (TOK_BOB.to_string(), "bob".to_string()),
-            (TOK_ROOT.to_string(), "root".to_string()),
-        ]),
-        vec!["root".to_string()],
+/// 三用户 token 组（服务端生成，一次性取回）。
+struct Ids {
+    alice: String,
+    bob: String,
+    root: String,
+}
+
+/// DB 建号起多用户 router（M15 夹具迁移）：bootstrap 超管 + alice/bob
+/// （普通）/ root（is_admin）经 `POST /api/users` 建号——生产同链路。
+async fn multi_app(dir: &Path) -> (axum::Router, Ids) {
+    let state = test_state(dir);
+    let lt = Arc::clone(&state.lt);
+    let app = build_router_with_identities(
+        state,
+        Some(AuthIdentities::db_backed(Some(BOOTSTRAP.into()), lt)),
+    );
+    let ids = Ids {
+        alice: create_user_via_api(&app, "alice", false).await,
+        bob: create_user_via_api(&app, "bob", false).await,
+        root: create_user_via_api(&app, "root", true).await,
+    };
+    (app, ids)
+}
+
+/// 以 bootstrap 超管经 `POST /api/users` 建号取 token（tests/users.rs
+/// 同款 helper——生产链路，token 服务端生成一次性可见）。
+async fn create_user_via_api(app: &axum::Router, username: &str, is_admin: bool) -> String {
+    let resp = req(
+        app,
+        "POST",
+        "/api/users",
+        &[
+            ("authorization", format!("Bearer {BOOTSTRAP}").as_str()),
+            ("content-type", "application/json"),
+        ],
+        &format!(r#"{{"username":"{username}","is_admin":{is_admin}}}"#),
     )
-    .unwrap()
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "bootstrap 建号 {username} 应 201"
+    );
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    v["token"].as_str().expect("建号响应应含 token").to_string()
 }
 
 /// 任意 method + 头 + body 的请求。
@@ -111,10 +148,10 @@ async fn req(
 #[tokio::test]
 async fn multi_token_each_identity_passes_three_channels() {
     let dir = DataDir::new();
-    let app = build_router_with_identities(test_state(dir.path()), Some(multi_ids()));
+    let (app, ids) = multi_app(dir.path()).await;
 
     // 每枚 token 三通道各自通过（身份解析不挑通道）
-    for tok in [TOK_ALICE, TOK_BOB, TOK_ROOT] {
+    for tok in [&ids.alice, &ids.bob, &ids.root] {
         assert_eq!(
             req(
                 &app,
@@ -205,17 +242,17 @@ async fn multi_token_each_identity_passes_three_channels() {
 #[tokio::test]
 async fn multi_token_query_exchange_sets_matched_token_cookie() {
     let dir = DataDir::new();
-    let app = build_router_with_identities(test_state(dir.path()), Some(multi_ids()));
+    let (app, ids) = multi_app(dir.path()).await;
 
     // bob 的 token 换 cookie → Set-Cookie 值 = bob 的那枚 token
-    let resp = req(&app, "GET", &format!("/?token={TOK_BOB}"), &[], "").await;
+    let resp = req(&app, "GET", &format!("/?token={}", ids.bob), &[], "").await;
     assert_eq!(resp.status(), StatusCode::FOUND);
     assert_eq!(
         resp.headers()
             .get(header::SET_COOKIE)
             .and_then(|v| v.to_str().ok()),
-        Some(format!("lingtai_auth={TOK_BOB}; HttpOnly; SameSite=Lax; Path=/").as_str()),
-        "Set-Cookie 应下发命中的那枚 token + HttpOnly/SameSite=Lax/Path=/"
+        Some(format!("lingtai_auth={}; HttpOnly; SameSite=Lax; Path=/", ids.bob).as_str()),
+        "Set-Cookie 应下发呈递的那枚 token + HttpOnly/SameSite=Lax/Path=/"
     );
 
     // 换得的 cookie 能过鉴权
@@ -224,7 +261,7 @@ async fn multi_token_query_exchange_sets_matched_token_cookie() {
             &app,
             "GET",
             "/",
-            &[("cookie", &format!("lingtai_auth={TOK_BOB}"))],
+            &[("cookie", &format!("lingtai_auth={}", ids.bob))],
             ""
         )
         .await
@@ -271,36 +308,10 @@ async fn no_identities_is_auth_off_current_behavior() {
     );
 }
 
-// ---- 身份表构造校验（配置错误不得静默——[auth] tokens 键即凭证） ----
-
-#[test]
-fn multi_constructor_rejects_invalid_entries() {
-    // 空 token 键（永不匹配任何呈递——静默死凭证属配置错误）
-    let err = AuthIdentities::multi(HashMap::from([(String::new(), "alice".into())]), vec![])
-        .unwrap_err();
-    let msg = format!("{err:#}");
-    assert!(msg.contains("[auth]"), "{msg}");
-    assert!(msg.contains("空串"), "{msg}");
-
-    // 坏字符集（分号——cookie 值截断致登录静默失败，沿 M8 白名单）
-    let err = AuthIdentities::multi(
-        HashMap::from([("tok;bad".to_string(), "alice".into())]),
-        vec![],
-    )
-    .unwrap_err();
-    let msg = format!("{err:#}");
-    assert!(msg.contains("非法字符"), "{msg}");
-    assert!(
-        msg.contains("openssl rand -hex 32"),
-        "文案指引自助修复：{msg}"
-    );
-
-    // 空 username（token 映射到无名用户，无意义）
-    let err = AuthIdentities::multi(
-        HashMap::from([("tok-ok".to_string(), String::new())]),
-        vec![],
-    )
-    .unwrap_err();
-    let msg = format!("{err:#}");
-    assert!(msg.contains("username"), "{msg}");
-}
+// ---- 身份表构造校验 ----
+// 旧 `multi_constructor_rejects_invalid_entries`（空 token/坏字符集/空
+// username 的静态表构造拒绝）随 `AuthIdentities::multi` 退役删除——该
+// 构造的唯一生产消费方 `[auth]` 配置段已移除（R-M15-3）；等价校验面
+// 存续于：bootstrap token 字符集/空串启动报错（src/lib.rs
+// effective_auth_token_* 单测）与建号入参 username 白名单/保留名
+// （tests/users.rs users_create_validation_and_missing_user_404）。

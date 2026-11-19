@@ -144,7 +144,6 @@ mod tests {
     use lingtai_serve::{
         AppState, build_router, build_router_with_auth, build_router_with_identities,
     };
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     /// 无鉴权上游（真 listener），播种一条含锚点「甲锚」的记忆，返回
@@ -189,9 +188,12 @@ mod tests {
         )
     }
 
-    /// 多用户上游：alice 超管 + bob 普通；播种 alice/carol 私有与 bob/team
-    /// 各一条（同锚点「乙锚」），返回 (根地址, 各 scope → id)。
-    async fn spawn_multi_upstream() -> (reqwest::Url, [String; 3]) {
+    /// 多用户上游（M15 夹具迁移：DB 建号）：alice 超管 + bob 普通经
+    /// `POST /api/users` 建号（bootstrap 超管通道，token 服务端生成——
+    /// 旧 `AuthIdentities::multi` 静态表已退役）；播种 alice/carol 私有与
+    /// bob/team 各一条（同锚点「乙锚」），返回 (根地址, 各 scope → id,
+    /// bob 的 token)。
+    async fn spawn_multi_upstream() -> (reqwest::Url, [String; 3], String) {
         let dir = tempfile::tempdir().unwrap();
         let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
         let mut ids = Vec::new();
@@ -216,37 +218,49 @@ mod tests {
             lt: lt.clone(),
             default_scope: "personal:default".into(),
         });
-        let ids_arr: [String; 3] = ids.try_into().unwrap();
-        let app = build_router_with_identities(
-            AppState {
-                lt,
-                governance: lingtai_serve::governance::GovernanceGate::default(),
-                l0: lingtai_serve::l0::GenState::default(),
-                mcp: MemServer {
-                    backend,
-                    default_scope: "personal:default".into(),
-                },
+        let bootstrap = "tok-gw-bootstrap".to_string();
+        let state = AppState {
+            lt,
+            governance: lingtai_serve::governance::GovernanceGate::default(),
+            l0: lingtai_serve::l0::GenState::default(),
+            mcp: MemServer {
+                backend,
+                default_scope: "personal:default".into(),
             },
-            Some(
-                AuthIdentities::multi(
-                    HashMap::from([
-                        ("tok-gw-alice".to_string(), "alice".to_string()),
-                        ("tok-gw-bob".to_string(), "bob".to_string()),
-                    ]),
-                    vec!["alice".to_string()],
-                )
-                .unwrap(),
-            ),
+        };
+        // db_backed 与 AppState 共享同一 Arc<Lingtai>——建号后即时可解析
+        let ids_arc = Arc::clone(&state.lt);
+        let app = build_router_with_identities(
+            state,
+            Some(AuthIdentities::db_backed(Some(bootstrap.clone()), ids_arc)),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        (
-            reqwest::Url::parse(&format!("http://{addr}")).unwrap(),
-            ids_arr,
-        )
+        let url = reqwest::Url::parse(&format!("http://{addr}")).unwrap();
+        // 起服后以 bootstrap 超管建号（生产同链路），取回各自 token
+        let create = |username: String, is_admin: bool| {
+            let url = url.clone();
+            let bootstrap = bootstrap.clone();
+            async move {
+                let resp = reqwest::Client::new()
+                    .post(url.join("/api/users").unwrap())
+                    .header("authorization", format!("Bearer {bootstrap}"))
+                    .json(&serde_json::json!({"username": username, "is_admin": is_admin}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), 201, "bootstrap 建号 {username} 应 201");
+                let v: serde_json::Value = resp.json().await.unwrap();
+                v["token"].as_str().unwrap().to_string()
+            }
+        };
+        let _tok_alice = create("alice".into(), true).await;
+        let tok_bob = create("bob".into(), false).await;
+        let ids_arr: [String; 3] = ids.try_into().unwrap();
+        (url, ids_arr, tok_bob)
     }
 
     /// 起挂载网关（真 listener），返回网关根地址。
@@ -339,8 +353,8 @@ mod tests {
     /// 直挂硬化），8421 不可用——本用例即根治证明。
     #[tokio::test]
     async fn local_mount_gateway_token_identity_and_403_via_rest() {
-        let (upstream, [alice_id, bob_id, team_id]) = spawn_multi_upstream().await;
-        let gw = spawn_gateway(upstream, Some("tok-gw-bob".into())).await;
+        let (upstream, [alice_id, bob_id, team_id], tok_bob) = spawn_multi_upstream().await;
+        let gw = spawn_gateway(upstream, Some(tok_bob)).await;
 
         // 无 scope mem_search：通（网关 token 身份），且经 M10 行级过滤
         let body = mem_search_via(&gw, "乙锚", None).await;

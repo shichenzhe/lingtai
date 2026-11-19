@@ -5,8 +5,9 @@
 //! 单 token 模式超管可管、无鉴权模式可管——信任态与既有端点口径一致）；
 //! UI `/acl` 页（超管列表 + 增改删表单、303 PRG、XSS 转义负向断言、
 //! 非超管 403、顶部导航超管可见 / 非超管不可见）。
+//! M15 夹具迁移：多用户身份走 `db_backed` + `POST /api/users` 建号
+//! （alice 普通 / root 超管），旧 `AuthIdentities::multi` 静态表退役。
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -19,8 +20,8 @@ use lingtai_serve::auth::AuthIdentities;
 use lingtai_serve::{AppState, build_router_with_identities};
 use tower::ServiceExt;
 
-const TOK_ALICE: &str = "tok-m9-alice";
-const TOK_ROOT: &str = "tok-m9-root";
+/// bootstrap 超管 token（[server] auth_token 的等价入参）。
+const BOOTSTRAP: &str = "tok-m9-bootstrap";
 
 /// 测试数据目录守卫（同 tests/auth_identity.rs：tantivy 收尾线程异步，
 /// 小步重试清理）。
@@ -72,16 +73,44 @@ fn test_state(dir: &Path) -> AppState {
     }
 }
 
-/// alice 普通 / root 超管。
-fn multi_ids() -> AuthIdentities {
-    AuthIdentities::multi(
-        HashMap::from([
-            (TOK_ALICE.to_string(), "alice".to_string()),
-            (TOK_ROOT.to_string(), "root".to_string()),
-        ]),
-        vec!["root".to_string()],
+/// 以 bootstrap 超管经 `POST /api/users` 建号取 token（tests/users.rs
+/// 同款 helper——生产链路，token 服务端生成一次性可见）。
+async fn create_user_via_api(app: &axum::Router, username: &str, is_admin: bool) -> String {
+    let resp = req(
+        app,
+        "POST",
+        "/api/users",
+        &[
+            ("authorization", format!("Bearer {BOOTSTRAP}").as_str()),
+            ("content-type", "application/json"),
+        ],
+        &format!(r#"{{"username":"{username}","is_admin":{is_admin}}}"#),
     )
-    .unwrap()
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "bootstrap 建号 {username} 应 201"
+    );
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    v["token"].as_str().expect("建号响应应含 token").to_string()
+}
+
+/// DB 建号起多用户 router（M15 夹具迁移）：alice（普通）/ root（is_admin）
+/// 经 `POST /api/users` 建号——生产同链路；返回 (app, alice token, root token)。
+async fn multi_app(dir: &Path) -> (axum::Router, String, String) {
+    let state = test_state(dir);
+    let lt = Arc::clone(&state.lt);
+    let app = build_router_with_identities(
+        state,
+        Some(AuthIdentities::db_backed(Some(BOOTSTRAP.into()), lt)),
+    );
+    let alice = create_user_via_api(&app, "alice", false).await;
+    let root = create_user_via_api(&app, "root", true).await;
+    (app, alice, root)
 }
 
 async fn req<A, B>(
@@ -112,16 +141,16 @@ async fn body_string(resp: axum::http::Response<Body>) -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
-fn root_headers() -> Vec<(&'static str, String)> {
+fn root_headers(tok: &str) -> Vec<(&'static str, String)> {
     vec![
-        ("authorization", format!("Bearer {TOK_ROOT}")),
-        ("cookie", format!("lingtai_auth={TOK_ROOT}")),
+        ("authorization", format!("Bearer {tok}")),
+        ("cookie", format!("lingtai_auth={tok}")),
     ]
 }
 
-fn root_with_json_ct() -> Vec<(&'static str, String)> {
+fn root_with_json_ct(tok: &str) -> Vec<(&'static str, String)> {
     vec![
-        ("authorization", format!("Bearer {TOK_ROOT}")),
+        ("authorization", format!("Bearer {tok}")),
         ("content-type", "application/json".to_string()),
     ]
 }
@@ -131,8 +160,8 @@ fn root_with_json_ct() -> Vec<(&'static str, String)> {
 #[tokio::test]
 async fn rest_acl_crud_super_and_rejects_non_super() {
     let dir = DataDir::new();
-    let app = build_router_with_identities(test_state(dir.path()), Some(multi_ids()));
-    let root = root_headers();
+    let (app, tok_alice, tok_root) = multi_app(dir.path()).await;
+    let root = root_headers(&tok_root);
 
     // 空表：GET → []
     let resp = req(&app, "GET", "/api/acl", &root, "").await;
@@ -144,7 +173,7 @@ async fn rest_acl_crud_super_and_rejects_non_super() {
         &app,
         "GET",
         "/api/acl",
-        &[("authorization", format!("Bearer {TOK_ALICE}").as_str())],
+        &[("authorization", format!("Bearer {tok_alice}").as_str())],
         "",
     )
     .await;
@@ -158,7 +187,7 @@ async fn rest_acl_crud_super_and_rejects_non_super() {
         "PUT",
         "/api/acl/team:eng",
         &[
-            ("authorization", format!("Bearer {TOK_ALICE}")),
+            ("authorization", format!("Bearer {tok_alice}")),
             ("content-type", "application/json".to_string()),
         ],
         r#"{"user":"alice","role":"writer"}"#,
@@ -169,7 +198,7 @@ async fn rest_acl_crud_super_and_rejects_non_super() {
         &app,
         "DELETE",
         "/api/acl/team:eng?user=alice",
-        &[("authorization", format!("Bearer {TOK_ALICE}").as_str())],
+        &[("authorization", format!("Bearer {tok_alice}").as_str())],
         "",
     )
     .await;
@@ -180,7 +209,7 @@ async fn rest_acl_crud_super_and_rejects_non_super() {
         &app,
         "PUT",
         "/api/acl/team:eng",
-        &root_with_json_ct(),
+        &root_with_json_ct(&tok_root),
         r#"{"user":"alice","role":"writer"}"#,
     )
     .await;
@@ -195,7 +224,7 @@ async fn rest_acl_crud_super_and_rejects_non_super() {
         &app,
         "PUT",
         "/api/acl/team:eng",
-        &root_with_json_ct(),
+        &root_with_json_ct(&tok_root),
         r#"{"user":"alice","role":"admin"}"#,
     )
     .await;
@@ -212,7 +241,7 @@ async fn rest_acl_crud_super_and_rejects_non_super() {
         &app,
         "PUT",
         "/api/acl/team:eng",
-        &root_with_json_ct(),
+        &root_with_json_ct(&tok_root),
         r#"{"user":"alice","role":"owner"}"#,
     )
     .await;
@@ -222,7 +251,7 @@ async fn rest_acl_crud_super_and_rejects_non_super() {
         &app,
         "PUT",
         "/api/acl/team:eng",
-        &root_with_json_ct(),
+        &root_with_json_ct(&tok_root),
         r#"{"user":"","role":"reader"}"#,
     )
     .await;
@@ -232,7 +261,7 @@ async fn rest_acl_crud_super_and_rejects_non_super() {
         &app,
         "PUT",
         "/api/acl/team:eng",
-        &root_with_json_ct(),
+        &root_with_json_ct(&tok_root),
         r#"{"user":"a:b","role":"reader"}"#,
     )
     .await;
@@ -289,8 +318,8 @@ async fn rest_acl_open_for_single_token_and_no_auth_modes() {
 #[tokio::test]
 async fn ui_acl_page_super_prg_and_xss_escape() {
     let dir = DataDir::new();
-    let app = build_router_with_identities(test_state(dir.path()), Some(multi_ids()));
-    let root_cookie = ("cookie", format!("lingtai_auth={TOK_ROOT}"));
+    let (app, _tok_alice, tok_root) = multi_app(dir.path()).await;
+    let root_cookie = ("cookie", format!("lingtai_auth={tok_root}"));
 
     // 空表页：表单在位（set/delete 两个 action），无行
     let resp = req(&app, "GET", "/acl", std::slice::from_ref(&root_cookie), "").await;
@@ -373,7 +402,7 @@ async fn ui_acl_page_super_prg_and_xss_escape() {
         body_string(resp).await.contains("操作失败"),
         "校验失败以横幅呈现"
     );
-    let rest = root_headers();
+    let rest = root_headers(&tok_root);
     let resp = req(&app, "GET", "/api/acl", &rest, "").await;
     assert_eq!(
         body_string(resp).await,
@@ -406,14 +435,14 @@ async fn ui_acl_page_super_prg_and_xss_escape() {
 #[tokio::test]
 async fn ui_acl_gate_and_nav_visibility() {
     let dir = DataDir::new();
-    let app = build_router_with_identities(test_state(dir.path()), Some(multi_ids()));
+    let (app, tok_alice, tok_root) = multi_app(dir.path()).await;
 
     // 非超管：/acl 403，导航无 /acl 链接
     let resp = req(
         &app,
         "GET",
         "/acl",
-        &[("cookie", format!("lingtai_auth={TOK_ALICE}").as_str())],
+        &[("cookie", format!("lingtai_auth={tok_alice}").as_str())],
         "",
     )
     .await;
@@ -422,7 +451,7 @@ async fn ui_acl_gate_and_nav_visibility() {
         &app,
         "GET",
         "/",
-        &[("cookie", format!("lingtai_auth={TOK_ALICE}").as_str())],
+        &[("cookie", format!("lingtai_auth={tok_alice}").as_str())],
         "",
     )
     .await;
@@ -438,7 +467,7 @@ async fn ui_acl_gate_and_nav_visibility() {
             &app,
             "GET",
             path,
-            &[("cookie", format!("lingtai_auth={TOK_ROOT}").as_str())],
+            &[("cookie", format!("lingtai_auth={tok_root}").as_str())],
             "",
         )
         .await;

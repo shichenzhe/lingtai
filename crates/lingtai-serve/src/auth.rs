@@ -39,7 +39,6 @@
 //! - **关闭态**：中间件不挂（[`crate::build_router`] 直通），与 M1 起的
 //!   现状逐字节一致。
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Json;
@@ -68,23 +67,18 @@ pub struct AuthContext {
     pub is_super: bool,
 }
 
-/// token 身份表（中间件状态）：**两源**——静态表（bootstrap token + 测试
-/// 夹具的多用户表）与 users 表 DB 身份源（M15，R-M15-1/2）。构造即校验
-/// （token 沿 M8 字符集白名单且非空、username 走 [`valid_username`] 白名
-/// 单——配置错误不得静默）；空静态表且无 DB 源 = deny-all（空 token 兜底
-/// 沿 M8）。
+/// token 身份表（中间件状态）：**两源**——静态表（bootstrap token）与
+/// users 表 DB 身份源（M15，R-M15-1/2）。静态表恒 ≤1 行（bootstrap
+/// `[server] auth_token` → 超管 "default"；M9 的 `[auth] tokens` 多用户
+/// 静态表已随配置段移除而退役——多用户身份一律走 users 表，R-M15-3）。
+/// 空静态表且无 DB 源 = deny-all（空 token 兜底沿 M8）。
 #[derive(Clone)]
 pub struct AuthIdentities {
     /// (token, username)，按 token 字典序定型（比较序不随构造漂移）。
-    /// 生产态恒 ≤1 行（bootstrap `[server] auth_token` → 超管 "default"）；
-    /// 多行形态仅测试夹具使用（[`AuthIdentities::multi`]——M15 起 `[auth]`
-    /// 配置段已移除，生产不再有静态多用户表）。
     entries: Vec<(String, String)>,
-    /// 静态表 username 的超管列表（`multi` 形态消费；bootstrap 行恒超管）。
-    admins: Vec<String>,
     /// DB 身份源（users 表，M15）：每请求 sha256 → 等值查（disabled 过滤）
     /// → `AuthContext{user, is_admin}`。None = 纯静态表形态（单 token 兼容
-    /// 路径与测试夹具——零 DB 依赖，M8 起行为零漂移）。
+    /// 路径——零 DB 依赖，M8 起行为零漂移）。
     store: Option<Arc<Lingtai>>,
 }
 
@@ -97,7 +91,6 @@ impl std::fmt::Debug for AuthIdentities {
                 "entries",
                 &format_args!("<{} 枚（token 值已脱敏）>", self.entries.len()),
             )
-            .field("admins", &self.admins)
             .field("store", &self.store.is_some())
             .finish()
     }
@@ -128,16 +121,6 @@ pub(crate) fn valid_username(u: &str) -> bool {
     true
 }
 
-/// username 白名单违反的错误文案（tokens 值与 admins 条目共用）。
-fn invalid_username_msg(what: &str, u: &str) -> anyhow::Error {
-    anyhow::anyhow!(
-        "[auth] {what} 的 username {u:?} 非法：须匹配白名单 ^[a-z0-9][a-z0-9_-]{{0,31}}$\
-         （小写字母/数字开头，可含连字符与下划线，至多 32 字符；\
-         禁冒号/空格/大写/非 ASCII——冒号是 scope 定界符，混入会破坏\
-         personal:<user> 解析）。请改为合规用户名（如 first-last）"
-    )
-}
-
 impl AuthIdentities {
     /// 单 token 快捷形态（M8 兼容）：`[server] auth_token` → 超管
     /// [`SUPER_USER`]。空串入参 = 空表 deny-all（`run()` 侧启动已对空串
@@ -146,56 +129,26 @@ impl AuthIdentities {
         if token.is_empty() {
             return Self {
                 entries: Vec::new(),
-                admins: Vec::new(),
                 store: None,
             };
         }
         Self {
             entries: vec![(token, SUPER_USER.to_string())],
-            admins: vec![SUPER_USER.to_string()],
             store: None,
         }
-    }
-
-    /// 多用户静态表形态（**测试夹具专用**，M9 遗留）：`[auth] tokens` +
-    /// `admins` 的等价静态表——M15 起生产配置段已移除（R-M15-3），生产
-    /// 身份源是 [`AuthIdentities::db_backed`]（users 表）。保留本构造供
-    /// 既有夹具零改动（Task B 迁移夹具到 DB 建号 helper 后退役）。
-    pub fn multi(tokens: HashMap<String, String>, admins: Vec<String>) -> anyhow::Result<Self> {
-        for (t, u) in &tokens {
-            anyhow::ensure!(
-                !t.is_empty(),
-                "[auth] tokens 存在空串 token：请改用 openssl rand -hex 32 生成的非空 token"
-            );
-            anyhow::ensure!(
-                crate::valid_auth_token_charset(t),
-                "[auth] tokens 的 token 含非法字符（允许：ASCII 字母数字与 -._~+/=）：\
-                 分号会截断 cookie 值致登录静默失败，空格/控制字符/非 ASCII\
-                 无法构造 Set-Cookie 头。请改用 openssl rand -hex 32 生成的 token"
-            );
-            anyhow::ensure!(valid_username(u), "{}", invalid_username_msg("tokens", u));
-        }
-        for a in &admins {
-            anyhow::ensure!(valid_username(a), "{}", invalid_username_msg("admins", a));
-        }
-        let mut entries: Vec<(String, String)> = tokens.into_iter().collect();
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(Self {
-            entries,
-            admins,
-            store: None,
-        })
     }
 
     /// **生产形态**（M15，R-M15-2）：bootstrap token（恒超管 "default"，
     /// 常量时间比较照旧）+ users 表 DB 身份源（sha256 等值查）。两源同
     /// token 撞值时认证以 bootstrap 优先（启动侧 `effective_auth_identities`
     /// 探测并 warn——2^256 理论不可达）。
+    ///
+    /// （M9 的 `[auth] tokens` 多用户静态表构造 `multi` 已随夹具迁移
+    /// 退役——多用户身份唯一供给路径是 `POST /api/users` 建号。）
     pub fn db_backed(bootstrap: Option<String>, lt: Arc<Lingtai>) -> Self {
         let mut ids = bootstrap.map_or_else(
             || Self {
                 entries: Vec::new(),
-                admins: Vec::new(),
                 store: None,
             },
             Self::single_super,
@@ -204,9 +157,10 @@ impl AuthIdentities {
         ids
     }
 
-    /// 静态表解析（bootstrap / 测试夹具）：**全表比较完**才出结论（M8
-    /// 恒时纪律——不提前退出，比较次数只随表长变化，不泄露命中的是哪枚
-    /// token）。空表恒 None。
+    /// 静态表解析（bootstrap）：**全表比较完**才出结论（M8 恒时纪律——
+    /// 不提前退出，比较次数只随表长变化，不泄露命中的是哪枚 token）。
+    /// 空表恒 None；命中恒超管（静态表现仅 bootstrap 行——`[auth] admins
+    /// 列表随配置段移除而消亡，多用户的超管语义在 users 表 `is_admin`）。
     fn resolve_static(&self, presented: &str) -> Option<AuthContext> {
         let mut matched: Option<&str> = None;
         for (token, user) in &self.entries {
@@ -218,7 +172,7 @@ impl AuthIdentities {
         }
         matched.map(|user| AuthContext {
             user: user.to_string(),
-            is_super: self.admins.iter().any(|a| a == user),
+            is_super: true,
         })
     }
 
@@ -818,27 +772,36 @@ mod tests {
 
     // ---- M9-T1：token→user 解析矩阵 ----
 
-    fn m9_ids() -> AuthIdentities {
-        AuthIdentities::multi(
-            [
-                ("tok-alice", "alice"),
-                ("tok-bob", "bob"),
-                ("tok-root", "root"),
-            ]
-            .into_iter()
-            .map(|(t, u)| (t.to_string(), u.to_string()))
-            .collect(),
-            vec!["root".to_string()],
-        )
-        .unwrap()
+    /// 三用户 DB 身份源夹具（M15 夹具迁移，替代旧 `multi` 静态表）：
+    /// alice/bob 普通行 + root（is_admin）行直落 users 表——单元测试没有
+    /// router 面，DAO 即生产写入面（集成面的 `create_user_via_api` 走
+    /// HTTP 同链路，见 tests/users.rs）。
+    async fn m9_ids() -> AuthIdentities {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        std::mem::forget(dir); // Lingtai（tantivy 收尾线程）存活期覆盖目录
+        for (name, token, is_admin) in [
+            ("alice", "tok-alice", false),
+            ("bob", "tok-bob", false),
+            ("root", "tok-root", true),
+        ] {
+            lingtai_core::backend::StoreBackend::create_user(
+                &*lt.store,
+                name,
+                &sha256_hex(token),
+                is_admin,
+            )
+            .await
+            .unwrap();
+        }
+        AuthIdentities::db_backed(None, lt)
     }
 
-    /// 多 token 各自解析出用户；admins 列表标记超管；未知/空/前缀 → None。
-    /// （M15：静态 `multi` 表形态——测试夹具专用；生产身份源是 users 表，
-    /// DB 路径的解析断言见 tests/users.rs 集成面。）
+    /// 多 token 各自解析出用户；is_admin 行 → 超管；未知/空/前缀 → None。
+    /// （M15：身份源 = users 表；空串断言同时锁定 resolve 的空 token 早退。）
     #[tokio::test]
     async fn identities_resolve_user_and_super_flag() {
-        let ids = m9_ids();
+        let ids = m9_ids().await;
         // 普通 token → 对应用户，非超管
         assert_eq!(
             ids.resolve("tok-alice").await,
@@ -854,7 +817,7 @@ mod tests {
                 is_super: false
             })
         );
-        // admins 列表用户 → 超管
+        // is_admin 行 → 超管
         assert_eq!(
             ids.resolve("tok-root").await,
             Some(AuthContext {
@@ -948,7 +911,7 @@ mod tests {
     /// 三通道逐 token 注入对应身份（user/is_super 断言）。
     #[tokio::test]
     async fn middleware_injects_auth_context_per_identity() {
-        let ids = m9_ids();
+        let ids = m9_ids().await;
         // Bearer：alice 非超管 / root 超管
         let (st, v) = probe(&ids, "authorization", "Bearer tok-alice".into()).await;
         assert_eq!(st, StatusCode::OK);
@@ -966,7 +929,7 @@ mod tests {
         assert_eq!(v, serde_json::json!({"user": "root", "is_super": true}));
 
         // 错 token：探针不可达（UI GET 语义 → 302 /login，未注入身份）
-        let resp = probe_router(m9_ids())
+        let resp = probe_router(m9_ids().await)
             .oneshot(
                 Request::builder()
                     .method("GET")

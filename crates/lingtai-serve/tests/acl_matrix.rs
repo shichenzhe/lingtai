@@ -9,8 +9,10 @@
 //!
 //! 分工：tests/serve.rs（无鉴权全量行为）与 tests/acl.rs（ACL 管理面）零
 //! 改动；本文件只锁多用户执行面增量。
+//! M15 夹具迁移：多用户身份走 `db_backed` 生产形态 + bootstrap 超管经
+//! `POST /api/users` 建号（token 服务端生成一次性取回），旧
+//! `AuthIdentities::multi` 静态表退役——断言面不变。
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -25,11 +27,8 @@ use lingtai_serve::auth::AuthIdentities;
 use lingtai_serve::{AppState, build_router, build_router_with_auth, build_router_with_identities};
 use tower::ServiceExt;
 
-const TOK_ALICE: &str = "tok-t3-alice";
-const TOK_BOB: &str = "tok-t3-bob";
-const TOK_CAROL: &str = "tok-t3-carol";
-const TOK_EVE: &str = "tok-t3-eve";
-const TOK_ROOT: &str = "tok-t3-root";
+/// bootstrap 超管 token（[server] auth_token 的等价入参；建号用）。
+const BOOTSTRAP: &str = "tok-t3-bootstrap";
 
 /// 测试数据目录守卫（同 tests/acl.rs：tantivy 收尾线程异步，小步重试清理）。
 struct DataDir {
@@ -113,19 +112,55 @@ async fn seed_mem(lt: &Lingtai, scope: &str, body: &str, status: MemoryStatus) -
     m.id
 }
 
-/// 五用户身份表：alice/bob/carol/eve 普通，root 在 admins（超管）。
-fn multi_ids() -> AuthIdentities {
-    AuthIdentities::multi(
-        HashMap::from([
-            (TOK_ALICE.to_string(), "alice".to_string()),
-            (TOK_BOB.to_string(), "bob".to_string()),
-            (TOK_CAROL.to_string(), "carol".to_string()),
-            (TOK_EVE.to_string(), "eve".to_string()),
-            (TOK_ROOT.to_string(), "root".to_string()),
-        ]),
-        vec!["root".to_string()],
+/// 五用户 token 组（服务端生成，一次性取回）。
+struct Ids {
+    alice: String,
+    bob: String,
+    carol: String,
+    eve: String,
+    root: String,
+}
+
+/// 以 bootstrap 超管经 `POST /api/users` 建号取 token（tests/users.rs
+/// 同款 helper——生产链路，token 服务端生成一次性可见）。
+async fn create_user_via_api(app: &axum::Router, username: &str, is_admin: bool) -> String {
+    let resp = req(
+        app,
+        "POST",
+        "/api/users",
+        &[
+            ("authorization", format!("Bearer {BOOTSTRAP}")),
+            ("content-type", "application/json".to_string()),
+        ],
+        &format!(r#"{{"username":"{username}","is_admin":{is_admin}}}"#),
     )
-    .unwrap()
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "bootstrap 建号 {username} 应 201"
+    );
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    v["token"].as_str().expect("建号响应应含 token").to_string()
+}
+
+/// DB 建号起多用户 router（M15 夹具迁移，替代旧 `multi` 静态表）：
+/// alice/bob/carol/eve（普通）+ root（is_admin）经 `POST /api/users`
+/// 建号——生产同链路；ACL 种子行由调用方先行落库（seeded_state）。
+async fn multi_router(state: AppState) -> (axum::Router, Ids) {
+    let lt = Arc::clone(&state.lt);
+    let app = build_router_with_identities(
+        state,
+        Some(AuthIdentities::db_backed(Some(BOOTSTRAP.into()), lt)),
+    );
+    let ids = Ids {
+        alice: create_user_via_api(&app, "alice", false).await,
+        bob: create_user_via_api(&app, "bob", false).await,
+        carol: create_user_via_api(&app, "carol", false).await,
+        eve: create_user_via_api(&app, "eve", false).await,
+        root: create_user_via_api(&app, "root", true).await,
+    };
+    (app, ids)
 }
 
 async fn req(
@@ -207,7 +242,7 @@ async fn matrix_reader_reads_pass_writes_forbidden() {
         MemoryStatus::Active,
     )
     .await;
-    let app = build_router_with_identities(state, Some(multi_ids()));
+    let (app, ids) = multi_router(state).await;
 
     // 读面全通（按 scope 精确判 + 跨库全局门）
     let reads: Vec<(&str, String)> = vec![
@@ -224,7 +259,7 @@ async fn matrix_reader_reads_pass_writes_forbidden() {
         ("GET", "/stats".into()),
     ];
     for (method, uri) in &reads {
-        let resp = req(&app, method, uri, &auth(TOK_ALICE), "").await;
+        let resp = req(&app, method, uri, &auth(&ids.alice), "").await;
         assert_eq!(resp.status(), StatusCode::OK, "reader 应可读 {uri}");
     }
 
@@ -233,7 +268,7 @@ async fn matrix_reader_reads_pass_writes_forbidden() {
         &app,
         "POST",
         "/api/memories",
-        &auth_json(TOK_ALICE),
+        &auth_json(&ids.alice),
         r#"{"type":"semantic","body":"reader 越权写入","scope":"team:x"}"#,
     )
     .await;
@@ -249,7 +284,7 @@ async fn matrix_reader_reads_pass_writes_forbidden() {
         &app,
         "PATCH",
         &format!("/api/memories/{team_id}"),
-        &auth_json(TOK_ALICE),
+        &auth_json(&ids.alice),
         r#"{"title":"越权编辑"}"#,
     )
     .await;
@@ -259,7 +294,7 @@ async fn matrix_reader_reads_pass_writes_forbidden() {
         &app,
         "POST",
         &format!("/api/memories/{team_id}/status"),
-        &auth_json(TOK_ALICE),
+        &auth_json(&ids.alice),
         r#"{"status":"archived"}"#,
     )
     .await;
@@ -273,7 +308,7 @@ async fn matrix_reader_reads_pass_writes_forbidden() {
         &app,
         "POST",
         &format!("/api/memories/{team_id}/rollback/1"),
-        &auth_json(TOK_ALICE),
+        &auth_json(&ids.alice),
         "",
     )
     .await;
@@ -284,7 +319,7 @@ async fn matrix_reader_reads_pass_writes_forbidden() {
         &app,
         "POST",
         "/api/memories/upsert-by-source",
-        &auth_json(TOK_ALICE),
+        &auth_json(&ids.alice),
         r#"{"source":"lt:file:a.md","body":"越权 watch 推送","scope":"team:x","mtime":1}"#,
     )
     .await;
@@ -295,7 +330,7 @@ async fn matrix_reader_reads_pass_writes_forbidden() {
         &app,
         "POST",
         &format!("/ui/memories/{team_id}/edit"),
-        &cookie_form(TOK_ALICE),
+        &cookie_form(&ids.alice),
         "title=越权&body=x&tags=&confidence=",
     )
     .await;
@@ -308,7 +343,7 @@ async fn matrix_reader_reads_pass_writes_forbidden() {
         &app,
         "POST",
         "/api/capture",
-        &auth_json(TOK_ALICE),
+        &auth_json(&ids.alice),
         r#"{"kind":"note","payload":{"k":"v"}}"#,
     )
     .await;
@@ -320,14 +355,14 @@ async fn matrix_reader_reads_pass_writes_forbidden() {
         &app,
         "POST",
         "/api/memories",
-        &auth_json(TOK_ALICE),
+        &auth_json(&ids.alice),
         r#"{"type":"semantic","body":"reader 写自己的默认库"}"#,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
     let dto: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
     assert_eq!(dto["scope"], "personal:alice", "无 scope 落本人库");
-    let resp = req(&app, "GET", "/api/index", &auth(TOK_ALICE), "").await;
+    let resp = req(&app, "GET", "/api/index", &auth(&ids.alice), "").await;
     assert_eq!(resp.status(), StatusCode::OK, "无 scope 索引 = 本人库视图");
 }
 
@@ -344,7 +379,7 @@ async fn matrix_writer_writes_pass_adjudication_forbidden() {
         MemoryStatus::Active,
     )
     .await;
-    let app = build_router_with_identities(state, Some(multi_ids()));
+    let (app, ids) = multi_router(state).await;
 
     // 写面通。add 无 scope → 按 R-M9-T3-a 落**本人 personal:bob**（owner
     // 默认 admin 判过——并非服务器缺省 team:x 回填；T3 评审 Minor 2 修正
@@ -353,7 +388,7 @@ async fn matrix_writer_writes_pass_adjudication_forbidden() {
         &app,
         "POST",
         "/api/memories",
-        &auth_json(TOK_BOB),
+        &auth_json(&ids.bob),
         r#"{"type":"semantic","body":"writer 合法写入（本人库）"}"#,
     )
     .await;
@@ -371,7 +406,7 @@ async fn matrix_writer_writes_pass_adjudication_forbidden() {
         &app,
         "POST",
         "/api/memories",
-        &auth_json(TOK_BOB),
+        &auth_json(&ids.bob),
         r#"{"type":"semantic","body":"writer 显式 team 写入","scope":"team:x"}"#,
     )
     .await;
@@ -383,18 +418,18 @@ async fn matrix_writer_writes_pass_adjudication_forbidden() {
         &app,
         "PATCH",
         &format!("/api/memories/{team_id}"),
-        &auth_json(TOK_BOB),
+        &auth_json(&ids.bob),
         r#"{"title":"writer 合法编辑"}"#,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(last_actor(&app, TOK_BOB, &team_id).await, "human:bob");
+    assert_eq!(last_actor(&app, &ids.bob, &team_id).await, "human:bob");
 
     let resp = req(
         &app,
         "POST",
         "/api/memories/upsert-by-source",
-        &auth_json(TOK_BOB),
+        &auth_json(&ids.bob),
         r#"{"source":"lt:file:b.md","body":"writer 合法 watch 推送","mtime":1}"#,
     )
     .await;
@@ -405,7 +440,7 @@ async fn matrix_writer_writes_pass_adjudication_forbidden() {
         &app,
         "POST",
         "/api/admin/embed-backfill?batch=1",
-        &auth_json(TOK_BOB),
+        &auth_json(&ids.bob),
         "",
     )
     .await;
@@ -416,19 +451,19 @@ async fn matrix_writer_writes_pass_adjudication_forbidden() {
         &app,
         "POST",
         &format!("/ui/memories/{team_id}/edit"),
-        &cookie_form(TOK_BOB),
+        &cookie_form(&ids.bob),
         "title=writer+UI+编辑&body=writer+通过+UI+表单编辑的新正文&tags=&confidence=&actor=human:ui",
     )
     .await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    assert_eq!(last_actor(&app, TOK_BOB, &team_id).await, "human:bob");
+    assert_eq!(last_actor(&app, &ids.bob, &team_id).await, "human:bob");
 
     // 裁决面 403
     let resp = req(
         &app,
         "POST",
         &format!("/api/memories/{team_id}/status"),
-        &auth_json(TOK_BOB),
+        &auth_json(&ids.bob),
         r#"{"status":"archived"}"#,
     )
     .await;
@@ -437,7 +472,7 @@ async fn matrix_writer_writes_pass_adjudication_forbidden() {
         &app,
         "POST",
         &format!("/api/memories/{team_id}/rollback/1"),
-        &auth_json(TOK_BOB),
+        &auth_json(&ids.bob),
         "",
     )
     .await;
@@ -446,14 +481,14 @@ async fn matrix_writer_writes_pass_adjudication_forbidden() {
         &app,
         "POST",
         &format!("/ui/memories/{team_id}/status"),
-        &cookie_form(TOK_BOB),
+        &cookie_form(&ids.bob),
         "status=archived&actor=human:ui",
     )
     .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
     // ACL 管理面非超管 403（T2 已落，矩阵复检一格）
-    let resp = req(&app, "GET", "/api/acl", &auth(TOK_BOB), "").await;
+    let resp = req(&app, "GET", "/api/acl", &auth(&ids.bob), "").await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
 
@@ -470,7 +505,7 @@ async fn matrix_admin_team_scope_full_power() {
         MemoryStatus::Pending,
     )
     .await;
-    let app = build_router_with_identities(state, Some(multi_ids()));
+    let (app, ids) = multi_router(state).await;
 
     // 读 + 写 + 裁决 + 回滚全通
     assert_eq!(
@@ -478,7 +513,7 @@ async fn matrix_admin_team_scope_full_power() {
             &app,
             "GET",
             &format!("/api/memories/{team_id}"),
-            &auth(TOK_CAROL),
+            &auth(&ids.carol),
             ""
         )
         .await
@@ -489,7 +524,7 @@ async fn matrix_admin_team_scope_full_power() {
         &app,
         "PATCH",
         &format!("/api/memories/{team_id}"),
-        &auth_json(TOK_CAROL),
+        &auth_json(&ids.carol),
         r#"{"title":"admin 合法编辑"}"#,
     )
     .await;
@@ -498,7 +533,7 @@ async fn matrix_admin_team_scope_full_power() {
         &app,
         "POST",
         &format!("/api/memories/{team_id}/status"),
-        &auth_json(TOK_CAROL),
+        &auth_json(&ids.carol),
         r#"{"status":"active"}"#,
     )
     .await;
@@ -507,19 +542,19 @@ async fn matrix_admin_team_scope_full_power() {
         &app,
         "POST",
         &format!("/api/memories/{team_id}/rollback/1"),
-        &auth_json(TOK_CAROL),
+        &auth_json(&ids.carol),
         "",
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(last_actor(&app, TOK_CAROL, &team_id).await, "human:carol");
+    assert_eq!(last_actor(&app, &ids.carol, &team_id).await, "human:carol");
 
     // 本人 personal scope 默认 admin：写通
     let resp = req(
         &app,
         "POST",
         "/api/memories",
-        &auth_json(TOK_CAROL),
+        &auth_json(&ids.carol),
         r#"{"type":"semantic","body":"carol 个人库写入","scope":"personal:carol"}"#,
     )
     .await;
@@ -539,14 +574,14 @@ async fn personal_scope_private_and_team_default_reader() {
         MemoryStatus::Active,
     )
     .await;
-    let app = build_router_with_identities(state, Some(multi_ids()));
+    let (app, ids) = multi_router(state).await;
 
     // bob（writer@team:x，对 personal:alice 无行）→ 默认 None：读/写/列表/索引全 403
     let resp = req(
         &app,
         "GET",
         &format!("/api/memories/{alice_id}"),
-        &auth(TOK_BOB),
+        &auth(&ids.bob),
         "",
     )
     .await;
@@ -561,7 +596,7 @@ async fn personal_scope_private_and_team_default_reader() {
         &app,
         "GET",
         &format!("/api/memories/{alice_id}/versions"),
-        &auth(TOK_BOB),
+        &auth(&ids.bob),
         "",
     )
     .await;
@@ -570,7 +605,7 @@ async fn personal_scope_private_and_team_default_reader() {
         &app,
         "PATCH",
         &format!("/api/memories/{alice_id}"),
-        &auth_json(TOK_BOB),
+        &auth_json(&ids.bob),
         r#"{"title":"窃取编辑"}"#,
     )
     .await;
@@ -579,7 +614,7 @@ async fn personal_scope_private_and_team_default_reader() {
         &app,
         "GET",
         "/api/memories?scope=personal:alice",
-        &auth(TOK_BOB),
+        &auth(&ids.bob),
         "",
     )
     .await;
@@ -588,7 +623,7 @@ async fn personal_scope_private_and_team_default_reader() {
         &app,
         "GET",
         "/api/index?scope=personal:alice",
-        &auth(TOK_BOB),
+        &auth(&ids.bob),
         "",
     )
     .await;
@@ -597,7 +632,7 @@ async fn personal_scope_private_and_team_default_reader() {
         &app,
         "GET",
         &format!("/memories/{alice_id}"),
-        &auth(TOK_BOB),
+        &auth(&ids.bob),
         "",
     )
     .await;
@@ -609,7 +644,7 @@ async fn personal_scope_private_and_team_default_reader() {
             &app,
             "GET",
             &format!("/api/memories/{alice_id}"),
-            &auth(TOK_ALICE),
+            &auth(&ids.alice),
             ""
         )
         .await
@@ -623,7 +658,7 @@ async fn personal_scope_private_and_team_default_reader() {
             &app,
             "GET",
             &format!("/api/memories/{alice_id}"),
-            &auth(TOK_ROOT),
+            &auth(&ids.root),
             ""
         )
         .await
@@ -637,7 +672,7 @@ async fn personal_scope_private_and_team_default_reader() {
             &app,
             "GET",
             "/api/memories?scope=team:x",
-            &auth(TOK_EVE),
+            &auth(&ids.eve),
             ""
         )
         .await
@@ -645,7 +680,7 @@ async fn personal_scope_private_and_team_default_reader() {
         StatusCode::OK
     );
     assert_eq!(
-        req(&app, "GET", "/api/memories", &auth(TOK_EVE), "")
+        req(&app, "GET", "/api/memories", &auth(&ids.eve), "")
             .await
             .status(),
         StatusCode::OK,
@@ -655,7 +690,7 @@ async fn personal_scope_private_and_team_default_reader() {
         &app,
         "POST",
         "/api/memories",
-        &auth_json(TOK_EVE),
+        &auth_json(&ids.eve),
         r#"{"type":"semantic","body":"eve 默认策略下越权写入","scope":"team:x"}"#,
     )
     .await;
@@ -683,7 +718,7 @@ async fn upsert_cannot_cross_move_foreign_scope_memory() {
         })
         .await
         .unwrap();
-    let app = build_router_with_identities(state, Some(multi_ids()));
+    let (app, ids) = multi_router(state).await;
 
     // bob（writer@team:x）以同 source 推送并试图把 scope 改成 team:x：
     // 目标 scope 判过、旧 scope（personal:alice）无 writer → 403
@@ -691,7 +726,7 @@ async fn upsert_cannot_cross_move_foreign_scope_memory() {
         &app,
         "POST",
         "/api/memories/upsert-by-source",
-        &auth_json(TOK_BOB),
+        &auth_json(&ids.bob),
         r#"{"source":"lt:file:steal.md","body":"篡改后的正文","scope":"team:x","mtime":9999999999}"#,
     )
     .await;
@@ -701,7 +736,7 @@ async fn upsert_cannot_cross_move_foreign_scope_memory() {
         &app,
         "GET",
         &format!("/api/memories/{}", m.id),
-        &auth(TOK_ROOT),
+        &auth(&ids.root),
         "",
     )
     .await;
@@ -715,7 +750,7 @@ async fn upsert_cannot_cross_move_foreign_scope_memory() {
         &app,
         "POST",
         "/api/memories/upsert-by-source",
-        &auth_json(TOK_ROOT),
+        &auth_json(&ids.root),
         r#"{"source":"lt:file:steal.md","body":"管理员接管后的正文","scope":"team:x","mtime":9999999999}"#,
     )
     .await;
@@ -724,7 +759,7 @@ async fn upsert_cannot_cross_move_foreign_scope_memory() {
         &app,
         "GET",
         &format!("/api/memories/{}", m.id),
-        &auth(TOK_ROOT),
+        &auth(&ids.root),
         "",
     )
     .await;
@@ -746,7 +781,7 @@ async fn actor_identity_wins_and_header_ignored_in_multi_user_mode() {
     )
     .await;
     let lt = Arc::clone(&state.lt);
-    let app = build_router_with_identities(state, Some(multi_ids()));
+    let (app, ids) = multi_router(state).await;
 
     // 多用户模式：x-lingtai-actor 头被忽略（防伪造），versions 记 token 身份
     let resp = req(
@@ -754,7 +789,7 @@ async fn actor_identity_wins_and_header_ignored_in_multi_user_mode() {
         "PATCH",
         &format!("/api/memories/{team_id}"),
         &[
-            ("authorization", format!("Bearer {TOK_BOB}")),
+            ("authorization", format!("Bearer {}", ids.bob)),
             ("content-type", "application/json".to_string()),
             ("x-lingtai-actor", "human:mallory".to_string()),
         ],
@@ -763,7 +798,7 @@ async fn actor_identity_wins_and_header_ignored_in_multi_user_mode() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
-        last_actor(&app, TOK_BOB, &team_id).await,
+        last_actor(&app, &ids.bob, &team_id).await,
         "human:bob",
         "有身份模式 actor 以 token 解析为准"
     );
@@ -773,7 +808,7 @@ async fn actor_identity_wins_and_header_ignored_in_multi_user_mode() {
         &app,
         "POST",
         "/api/capture",
-        &auth_json(TOK_BOB),
+        &auth_json(&ids.bob),
         r#"{"kind":"t3-actor-note","payload":{"n":1}}"#,
     )
     .await;
@@ -982,7 +1017,7 @@ async fn single_token_mode_super_admin_passes_all() {
 async fn missing_memory_keeps_404_and_empty_versions() {
     let dir = DataDir::new();
     let state = seeded_state(dir.path()).await;
-    let app = build_router_with_identities(state, Some(multi_ids()));
+    let (app, ids) = multi_router(state).await;
     let missing = "01ABCDEFGHJKMNPQRSTVWXYZ01";
 
     assert_eq!(
@@ -990,7 +1025,7 @@ async fn missing_memory_keeps_404_and_empty_versions() {
             &app,
             "GET",
             &format!("/api/memories/{missing}"),
-            &auth(TOK_BOB),
+            &auth(&ids.bob),
             ""
         )
         .await
@@ -1001,7 +1036,7 @@ async fn missing_memory_keeps_404_and_empty_versions() {
         &app,
         "GET",
         &format!("/api/memories/{missing}/versions"),
-        &auth(TOK_BOB),
+        &auth(&ids.bob),
         "",
     )
     .await;
@@ -1023,7 +1058,7 @@ const MCP_INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params"
 async fn mcp_direct_mount_rejects_non_super_in_multi_user_mode() {
     let dir = DataDir::new();
     let state = seeded_state(dir.path()).await;
-    let app = build_router_with_identities(state, Some(multi_ids()));
+    let (app, ids) = multi_router(state).await;
 
     let mcp_headers = |tok: &str| {
         vec![
@@ -1034,7 +1069,7 @@ async fn mcp_direct_mount_rejects_non_super_in_multi_user_mode() {
     };
 
     // bob（普通 token）initialize → 403
-    let resp = req(&app, "POST", "/mcp", &mcp_headers(TOK_BOB), MCP_INIT).await;
+    let resp = req(&app, "POST", "/mcp", &mcp_headers(&ids.bob), MCP_INIT).await;
     assert_eq!(
         resp.status(),
         StatusCode::FORBIDDEN,
@@ -1042,7 +1077,7 @@ async fn mcp_direct_mount_rejects_non_super_in_multi_user_mode() {
     );
 
     // root（超管）initialize → 200（会话可建）
-    let resp = req(&app, "POST", "/mcp", &mcp_headers(TOK_ROOT), MCP_INIT).await;
+    let resp = req(&app, "POST", "/mcp", &mcp_headers(&ids.root), MCP_INIT).await;
     assert_eq!(resp.status(), StatusCode::OK, "超管直挂 /mcp 照旧通");
 
     // 坏 token → 401（token 门仍在，403 只对已认证非超管出）
@@ -1130,10 +1165,10 @@ async fn m10_cross_library_list_row_filtered() {
             .map(|(id, _)| id.clone())
             .collect()
     };
-    let app = build_router_with_identities(state.clone(), Some(multi_ids()));
+    let (app, ids) = multi_router(state.clone()).await;
 
     // bob：可见 = alice×2（显式行）+ 本人 + team×2 = 5；carol 不可见
-    let resp = req(&app, "GET", "/api/memories?limit=100", &auth(TOK_BOB), "").await;
+    let resp = req(&app, "GET", "/api/memories?limit=100", &auth(&ids.bob), "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_string(resp).await;
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1162,7 +1197,7 @@ async fn m10_cross_library_list_row_filtered() {
             &app,
             "GET",
             &format!("/api/memories?limit=2&offset={off}"),
-            &auth(TOK_BOB),
+            &auth(&ids.bob),
             "",
         )
         .await;
@@ -1182,7 +1217,14 @@ async fn m10_cross_library_list_row_filtered() {
     assert_eq!(got_sorted, paged_sorted, "分页 = 过滤后行集的连续切片");
 
     // alice 视角：bob 的 personal 不可见（可见 = 本人×2 + team×2 = 4）
-    let resp = req(&app, "GET", "/api/memories?limit=100", &auth(TOK_ALICE), "").await;
+    let resp = req(
+        &app,
+        "GET",
+        "/api/memories?limit=100",
+        &auth(&ids.alice),
+        "",
+    )
+    .await;
     let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
     let got: Vec<String> = v
         .as_array()
@@ -1196,7 +1238,7 @@ async fn m10_cross_library_list_row_filtered() {
     }
 
     // 超管 root：全量 6 行（谓词=全可见）
-    let resp = req(&app, "GET", "/api/memories?limit=100", &auth(TOK_ROOT), "").await;
+    let resp = req(&app, "GET", "/api/memories?limit=100", &auth(&ids.root), "").await;
     let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
     assert_eq!(v.as_array().unwrap().len(), 6, "超管全可见");
 
@@ -1236,7 +1278,7 @@ async fn m10_cross_library_list_row_filtered() {
         .await
         .unwrap()
         .id;
-    let resp = req(&app, "GET", "/review", &cookie_form(TOK_BOB), "").await;
+    let resp = req(&app, "GET", "/review", &cookie_form(&ids.bob), "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     let page = body_string(resp).await;
     assert!(page.contains(&bob_own), "/review 应含 bob 本人 pending");
@@ -1261,10 +1303,10 @@ async fn m10_cross_library_search_row_filtered() {
             .map(|(id, _)| id.clone())
             .collect()
     };
-    let app = build_router_with_identities(state, Some(multi_ids()));
+    let (app, ids) = multi_router(state).await;
 
     // bob：命中 = 可见行集（carol 不可见，alice 的两条经显式行可见）
-    let resp = req(&app, "GET", "/api/search?q=甲锚", &auth(TOK_BOB), "").await;
+    let resp = req(&app, "GET", "/api/search?q=甲锚", &auth(&ids.bob), "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
     let got: Vec<String> = v["hits"]
@@ -1283,19 +1325,19 @@ async fn m10_cross_library_search_row_filtered() {
         &app,
         "GET",
         "/api/search?q=甲锚&scope=personal:carol",
-        &auth(TOK_BOB),
+        &auth(&ids.bob),
         "",
     )
     .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
     // 超管：全量命中
-    let resp = req(&app, "GET", "/api/search?q=甲锚", &auth(TOK_ROOT), "").await;
+    let resp = req(&app, "GET", "/api/search?q=甲锚", &auth(&ids.root), "").await;
     let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
     assert_eq!(v["hits"].as_array().unwrap().len(), 6, "超管全可见");
 
     // UI `/` 搜索（cookie 通道）同口径：页面回显可见标题，不泄露 carol
-    let resp = req(&app, "GET", "/?q=甲锚", &cookie_form(TOK_BOB), "").await;
+    let resp = req(&app, "GET", "/?q=甲锚", &cookie_form(&ids.bob), "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     let page = body_string(resp).await;
     assert!(page.contains("甲锚跨库过滤条目"), "UI 搜索应回显可见命中");
@@ -1353,14 +1395,14 @@ async fn m11_prefix_search_gate_personal_star_403_without_base_row() {
         .set_acl("personal:alice:deep", "bob", Role::Reader)
         .await
         .unwrap();
-    let app = build_router_with_identities(state, Some(multi_ids()));
+    let (app, ids) = multi_router(state).await;
 
     // bob：`personal:alice*` → 403（基 scope 无行；深层授权行救不了门口径）
     let resp = req(
         &app,
         "GET",
         "/api/search?q=%E4%B9%99%E9%94%9A&scope=personal%3Aalice%2A",
-        &auth(TOK_BOB),
+        &auth(&ids.bob),
         "",
     )
     .await;
@@ -1374,7 +1416,7 @@ async fn m11_prefix_search_gate_personal_star_403_without_base_row() {
         &app,
         "GET",
         "/api/memories?scope=personal%3Aalice%2A",
-        &auth(TOK_BOB),
+        &auth(&ids.bob),
         "",
     )
     .await;
@@ -1385,7 +1427,7 @@ async fn m11_prefix_search_gate_personal_star_403_without_base_row() {
         &app,
         "GET",
         "/api/search?q=%E4%B9%99%E9%94%9A&scope=personal%3Aalice",
-        &auth(TOK_BOB),
+        &auth(&ids.bob),
         "",
     )
     .await;
@@ -1398,7 +1440,7 @@ async fn m11_prefix_search_gate_personal_star_403_without_base_row() {
         &app,
         "GET",
         "/api/search?q=%E4%B9%99%E9%94%9A&scope=personal%3Aalice%2A",
-        &auth(TOK_ALICE),
+        &auth(&ids.alice),
         "",
     )
     .await;
@@ -1425,7 +1467,7 @@ async fn m11_prefix_search_gate_personal_star_403_without_base_row() {
         &app,
         "GET",
         "/api/search?q=%E4%B9%99%E9%94%9A&scope=personal%3Abob%2A",
-        &auth(TOK_BOB),
+        &auth(&ids.bob),
         "",
     )
     .await;
@@ -1444,7 +1486,7 @@ async fn m11_prefix_search_gate_personal_star_403_without_base_row() {
 async fn m13_time_filter_ands_with_row_level_acl() {
     let dir = DataDir::new();
     let state = seeded_state(dir.path()).await;
-    let mut ids: Vec<(&str, String)> = Vec::new();
+    let mut marks: Vec<(&str, String)> = Vec::new();
     for (tag, scope) in [
         ("a", "personal:alice"),
         ("b", "team:x"),
@@ -1464,7 +1506,7 @@ async fn m13_time_filter_ands_with_row_level_acl() {
             })
             .await
             .unwrap();
-        ids.push((tag, m.id));
+        marks.push((tag, m.id));
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     // since 取 a 的 created_at（闭下界 = 全集）——URL 编码（: 与 + 需转义）
@@ -1474,16 +1516,16 @@ async fn m13_time_filter_ands_with_row_level_acl() {
         .list_memories(None, None, None, 10, 0)
         .await
         .unwrap();
-    let since = urlencode_rfc3339(&all.iter().find(|m| m.id == ids[0].1).unwrap().created_at);
-    let app = build_router_with_identities(state, Some(multi_ids()));
+    let since = urlencode_rfc3339(&all.iter().find(|m| m.id == marks[0].1).unwrap().created_at);
+    let (app, ids) = multi_router(state).await;
 
-    let tag_of = |id: &str| ids.iter().find(|(_, i)| i == id).unwrap().0;
+    let tag_of = |id: &str| marks.iter().find(|(_, i)| i == id).unwrap().0;
 
     // 时间全集（since = a 的 created_at，闭下界恰好含 a）∩ 各身份行级可见
     for (tok, expect, why) in [
-        (TOK_BOB, vec!["b", "c"], "bob：时间 ∩ 行级 ACL"),
-        (TOK_ALICE, vec!["a", "b"], "alice：时间 ∩ 行级 ACL"),
-        (TOK_EVE, vec!["b"], "eve：默认策略下只见非 personal"),
+        (&ids.bob, vec!["b", "c"], "bob：时间 ∩ 行级 ACL"),
+        (&ids.alice, vec!["a", "b"], "alice：时间 ∩ 行级 ACL"),
+        (&ids.eve, vec!["b"], "eve：默认策略下只见非 personal"),
     ] {
         let resp = req(
             &app,
@@ -1510,7 +1552,7 @@ async fn m13_time_filter_ands_with_row_level_acl() {
         &app,
         "GET",
         &format!("/api/memories?since={since}"),
-        &auth(TOK_ROOT),
+        &auth(&ids.root),
         "",
     )
     .await;
@@ -1520,11 +1562,11 @@ async fn m13_time_filter_ands_with_row_level_acl() {
 
     // since 收口到 b（team:x 的 created_at）：a 界外剔除（三身份同）；
     // c 晚于 b 在界内，但对 alice/eve 不可见——bob 剩 {b,c}、alice/eve 剩 {b}
-    let since_b = urlencode_rfc3339(&all.iter().find(|m| m.id == ids[1].1).unwrap().created_at);
+    let since_b = urlencode_rfc3339(&all.iter().find(|m| m.id == marks[1].1).unwrap().created_at);
     for (tok, expect) in [
-        (TOK_BOB, vec!["b", "c"]),
-        (TOK_ALICE, vec!["b"]),
-        (TOK_EVE, vec!["b"]),
+        (&ids.bob, vec!["b", "c"]),
+        (&ids.alice, vec!["b"]),
+        (&ids.eve, vec!["b"]),
     ] {
         let resp = req(
             &app,

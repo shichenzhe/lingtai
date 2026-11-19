@@ -4,7 +4,6 @@
 //! 输入侧 redact（请求体只见 [REDACTED:*]）与产出侧 redact + 行数钳制、
 //! 零 transcripts 空摘要形态与不足 N 全量返回。
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -414,23 +413,49 @@ async fn l0_output_redacted_and_clamped_to_lines() {
 
 /// 授权面 = 已认证全局门（reader+，stats 同款）：多用户模式下未认证
 /// 401；普通用户 token（reader）可读。
+/// M15 夹具迁移：身份走 `db_backed` + bootstrap 超管经 `POST /api/users`
+/// 建号（旧 `multi` 静态表退役）。
 #[tokio::test]
 async fn l0_requires_authentication_reader_plus() {
     let data = DataDir::new();
     let st = state_with(data.path(), GenState::default());
-    let ids = AuthIdentities::multi(
-        HashMap::from([("tok-reader".to_string(), "alice".to_string())]),
-        vec![],
-    )
-    .unwrap();
-    let app = build_router_with_identities(st, Some(ids));
+    let lt = Arc::clone(&st.lt);
+    let app = build_router_with_identities(
+        st,
+        Some(AuthIdentities::db_backed(
+            Some("tok-l0-bootstrap".into()),
+            lt,
+        )),
+    );
+    // 建号取 reader token（bootstrap 超管走 POST /api/users——生产链路）
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/users")
+                .header("authorization", "Bearer tok-l0-bootstrap")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"username":"alice"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED, "bootstrap 建号应 201");
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let tok: String = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // 未认证 → 401（中间件；不进处理器）
     let (status, _) = get_l0(&app, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     // reader token → 200（空库空摘要形态——reader+ 全局门）
-    let (status, body) = get_l0(&app, Some("tok-reader")).await;
+    let (status, body) = get_l0(&app, Some(&tok)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["sessions"], 0, "{body}");
 }

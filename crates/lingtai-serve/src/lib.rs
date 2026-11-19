@@ -455,8 +455,8 @@ fn effective_auth_token(cfg: &ServeConfig) -> anyhow::Result<Option<String>> {
 /// 安全子集——`openssl rand -hex 32` / base64url 天然在列）。分号（cookie
 /// 值定界符）、空格/控制字符/非 ASCII（HeaderValue 非法）、逗号/引号等
 /// 一概拒绝，校验前移到启动（配置错误不得静默）。M15 起 users 表的
-/// token 由服务端生成（hex，天然合规）；测试夹具静态表
-/// （[`auth::AuthIdentities::multi`]）沿用同一白名单。
+/// token 由服务端生成（hex，天然合规）；本白名单只守 bootstrap 的
+/// `[server] auth_token`。
 fn valid_auth_token_charset(t: &str) -> bool {
     t.chars()
         .all(|c| c.is_ascii_alphanumeric() || "-._~+/=".contains(c))
