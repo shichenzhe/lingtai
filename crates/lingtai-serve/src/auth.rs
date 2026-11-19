@@ -71,7 +71,7 @@ pub struct AuthContext {
 /// token 身份表（中间件状态）：**两源**——静态表（bootstrap token + 测试
 /// 夹具的多用户表）与 users 表 DB 身份源（M15，R-M15-1/2）。构造即校验
 /// （token 沿 M8 字符集白名单且非空、username 走 [`valid_username`] 白名
-/// 谐——配置错误不得静默）；空静态表且无 DB 源 = deny-all（空 token 兜底
+/// 单——配置错误不得静默）；空静态表且无 DB 源 = deny-all（空 token 兜底
 /// 沿 M8）。
 #[derive(Clone)]
 pub struct AuthIdentities {
@@ -228,7 +228,15 @@ impl AuthIdentities {
     /// `sha256(token)` 对 users 表等值查（`disabled_at IS NULL` 过滤——
     /// 禁用即凭证失效；高熵 token 的哈希等值查表即安全查表，R-M15-1）。
     /// 读库失败 **fail-closed**（按未命中处理 → 401，error 日志留痕）。
+    ///
+    /// 空 token 早退（审查小修）：空/非空不是秘密（长度本就折叠进恒时比较
+    /// 的累加器，M8 纪律同口径），且空串不可能命中任何源——早退省掉无凭证
+    /// 请求三通道各一次的 `sha256("")` users 表等值探测；非空 token 的比较
+    /// 路径不变，不损恒时纪律。
     pub(crate) async fn resolve(&self, presented: &str) -> Option<AuthContext> {
+        if presented.is_empty() {
+            return None;
+        }
         if let Some(ctx) = self.resolve_static(presented) {
             return Some(ctx);
         }
@@ -279,7 +287,7 @@ pub(crate) async fn login_page() -> Response {
 /// 鉴权中间件本体（`from_fn_with_state` 挂载，state = token 身份表）。
 ///
 /// 判定顺序：GET `?token=` 换 cookie 优先（命中身份表即 302+Set-Cookie，
-/// cookie 值 = 命中的那枚 token）；随后三通道并列恒时比较（每通道对全表
+/// cookie 值 = 呈递的那枚 token）；随后三通道并列恒时比较（每通道对全表
 /// 逐枚比较，三通道全部算完才取首个命中——Bearer > X-Lingtai-Token >
 /// cookie，无优先级短路）；通过即注入 [`AuthContext`] 进 request
 /// extensions 再放行——唯一例外：`/mcp` 且身份非超管直接 403（M9-T4
@@ -877,6 +885,25 @@ mod tests {
         // 空串兜底（M8 `usable` 语义延续：绝不因空串放行）
         let ids = AuthIdentities::single_super(String::new());
         assert_eq!(ids.resolve("").await, None);
+        assert_eq!(ids.resolve("x").await, None);
+    }
+
+    /// 空 token 早退（审查小修）：即便 users 表存在 token_hash 恰为
+    /// `sha256("")` 的行（生产不可达——token 服务端生成恒 64 hex；此处
+    /// DAO 直造最坏态），空呈递也必须 None——早退把"空 token 永不认证"
+    /// 收成与库内容无关的不变量，顺带省掉无凭证请求的 DB 探测。
+    #[tokio::test]
+    async fn empty_presented_token_never_authenticates_even_against_crafted_hash_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        std::mem::forget(dir); // Lingtai（tantivy 收尾线程）存活期覆盖目录
+        lt.store
+            .create_user("empty-hash", &sha256_hex(""), false)
+            .await
+            .unwrap();
+        let ids = AuthIdentities::db_backed(None, lt);
+        assert_eq!(ids.resolve("").await, None, "空呈递恒拒（早退，不触库）");
+        // 非空呈递照常走 DB 路（早退只收空串分支，比较路径不变）
         assert_eq!(ids.resolve("x").await, None);
     }
 
