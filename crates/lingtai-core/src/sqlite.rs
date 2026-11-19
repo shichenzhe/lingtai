@@ -220,6 +220,19 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> anyhow::Result
     Ok(false)
 }
 
+/// v10 的两个 owner 侧索引是否任一缺失（sqlite_master 计数 < 2）：自愈
+/// 触发面与 PG 同口径（列缺失**或**索引单缺失——owner 范围唯一索引是
+/// upsert 键扩展的库级不变量硬依赖，M18 T1 评审 Important-1/Minor-2）。
+fn v10_indexes_missing(conn: &Connection) -> anyhow::Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN \
+         ('idx_transcripts_owner_machine_session', 'idx_transcripts_owner_at')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(n < 2)
+}
+
 /// SQLite 底账（[`StoreBackend`] 实现）。单连接 + Mutex 串行化访问；
 /// 句柄可廉价克隆（[`Arc`] 共享同一连接），trait 桥接以此把工作移进
 /// 阻塞线程池。
@@ -492,14 +505,16 @@ impl SqliteStore {
             // M18（spec §12.14）：transcripts owner 列 + 唯一索引换代
             // （v9 为 PG 专属 pg_search，SQLite 链 v8 直升 v10）
             migrate_v10(&conn).context("migrate to v10 (transcripts owner)")?;
-        } else if !column_exists(&conn, "transcripts", "owner")? {
-            // M18：transcripts.owner 自愈（M10-TA4 教义）：`user_version=10`
-            // 已记账但 owner 列缺失（SQLite 3.35+ DROP COLUMN 后重启，owner
-            // 侧索引被连带删）→ info 日志 + 重放 v10（列守卫 + IF NOT EXISTS
-            // 幂等；存量行由 ALTER DEFAULT 回填 'default'）。
+        } else if !column_exists(&conn, "transcripts", "owner")? || v10_indexes_missing(&conn)? {
+            // M18：transcripts v10 结构自愈（M10-TA4 教义）：`user_version=10`
+            // 已记账但 owner 列缺失（SQLite 3.35+ DROP COLUMN，索引连带删）
+            // **或** v10 索引单缺失（DBA DROP INDEX 后重启——owner 范围唯一
+            // 索引是 upsert 键扩展的库级不变量硬依赖；触发面与 PG 同口径，
+            // T1 评审 Important-1/Minor-2）→ info 日志 + 重放 v10（列守卫 +
+            // IF NOT EXISTS 幂等，单事务见 [`migrate_v10`]）。
             tracing::info!(
-                "transcripts.owner 列缺失（user_version=10 已记账）：\
-                 自愈重放 v10 补列与 owner 侧索引（M18）"
+                "transcripts owner 列或 v10 索引缺失（user_version=10 已记账）：\
+                 自愈重放 v10 补齐（M18）"
             );
             migrate_v10(&conn).context("self-heal recreate transcripts.owner")?;
         }
@@ -2660,6 +2675,55 @@ mod tests {
             .unwrap();
         assert_eq!(got.content, "旧存量全量");
         assert_eq!(got.owner, "default");
+    }
+
+    /// v10 结构自愈的索引单缺失面（M18 T1 评审 Important-1/Minor-2）：
+    /// `user_version=10` 已记账、owner 列在场但 v10 两索引被 DROP →
+    /// 重开自愈补齐两索引；版本不重拨、数据不动、owner 范围 DAO 照常。
+    #[test]
+    fn v10_self_heal_recreates_dropped_owner_indexes() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        {
+            let s = SqliteStore::open(f.path()).unwrap();
+            s.upsert_transcript(&nt("s-heal", "自愈前的存量")).unwrap();
+            let c = s.inner.conn.lock().unwrap();
+            c.execute_batch(
+                "DROP INDEX idx_transcripts_owner_machine_session;
+                 DROP INDEX idx_transcripts_owner_at;",
+            )
+            .unwrap();
+            let v: i64 = c
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, SCHEMA_VERSION, "前置：版本账已记 v10");
+        }
+        let s2 = SqliteStore::open(f.path()).unwrap();
+        {
+            let c = s2.inner.conn.lock().unwrap();
+            for idx in [
+                "idx_transcripts_owner_machine_session",
+                "idx_transcripts_owner_at",
+            ] {
+                let n: i64 = c
+                    .query_row(
+                        "SELECT count(*) FROM sqlite_master WHERE type='index' AND name = ?1",
+                        params![idx],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(n, 1, "自愈应重建 {idx}");
+            }
+            let v: i64 = c
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, SCHEMA_VERSION, "自愈不得重拨版本");
+        }
+        // 数据不动 + owner 范围 DAO 照常
+        let got = s2
+            .latest_transcript_for("default", "mac1", "s-heal")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.content, "自愈前的存量");
     }
 
     /// latest_transcript_for 的 owner 范围：两 owner 同 machine+session 各

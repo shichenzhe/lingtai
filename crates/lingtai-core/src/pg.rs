@@ -233,13 +233,18 @@ fn migrate_v9_sqls(bm25: Bm25Backend) -> Vec<String> {
 
 /// v10（M18，spec §12.14，与 SQLite `migrate_v10` 语义等价）：transcripts
 /// 加 `owner TEXT NOT NULL DEFAULT 'default'`——PG 11+ 的 ADD COLUMN 带
-/// DEFAULT 即元数据级回填存量行（裁定：单语句，无需 UPDATE）；**唯一索引
-/// 换代**：v2 的 `idx_transcripts_machine_session (machine, session_id)`
-/// 换为 `(owner, machine, session_id)`（owner 键扩展的库级不变量；owner
-/// 全 `'default'` 时与 v2 语义逐字节等价 = 零漂移）+ `(owner, at DESC)`
-/// 查询索引（与 SQLite 同名同列）。除 ALTER（版本账守卫）外均幂等。
-const MIGRATE_V10: &[&str] = &[
-    "ALTER TABLE transcripts ADD COLUMN owner TEXT NOT NULL DEFAULT 'default'",
+/// DEFAULT 即元数据级回填存量行（裁定：单语句，无需 UPDATE）。列步非
+/// 幂等（列在场即报错），由版本账守卫（迁移链整跑）或列探针守卫
+/// （自愈重放，见 [`migrate`]）保证只在对的态上执行。
+const MIGRATE_V10_COLUMN: &str =
+    "ALTER TABLE transcripts ADD COLUMN owner TEXT NOT NULL DEFAULT 'default'";
+
+/// v10 索引步（幂等，迁移链与自愈重放共用）：**唯一索引换代**——v2 的
+/// `idx_transcripts_machine_session (machine, session_id)` 换为
+/// `(owner, machine, session_id)`（owner 键扩展的库级不变量；owner 全
+/// `'default'` 时与 v2 语义逐字节等价 = 零漂移）+ `(owner, at DESC)`
+/// 查询索引（与 SQLite 同名同列）。
+const MIGRATE_V10_INDEXES: &[&str] = &[
     "DROP INDEX IF EXISTS idx_transcripts_machine_session",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_transcripts_owner_machine_session
       ON transcripts(owner, machine, session_id)",
@@ -253,6 +258,11 @@ const MIGRATE_V10: &[&str] = &[
 /// v10（M18）transcripts owner——与 SQLite 同号。
 fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
     let collect = |stmts: &[&str]| stmts.iter().map(|s| (*s).to_string()).collect();
+    // v10 = 列步 + 索引步（常量拆分供自愈按列探针裁剪复用，同版整跑）
+    let v10 = [MIGRATE_V10_COLUMN.to_string()]
+        .into_iter()
+        .chain(MIGRATE_V10_INDEXES.iter().map(|s| (*s).to_string()))
+        .collect();
     vec![
         (1, collect(MIGRATE_V1)),
         (2, collect(MIGRATE_V2)),
@@ -263,7 +273,7 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
         (7, vec![MIGRATE_V7.to_string()]),
         (8, vec![MIGRATE_V8.to_string()]),
         (9, migrate_v9_sqls(bm25)),
-        (10, collect(MIGRATE_V10)),
+        (10, v10),
     ]
 }
 
@@ -626,13 +636,17 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
         }
     }
     // M18：transcripts.owner 自愈（M10-TA4 教义）：`schema_migrations` 已记
-    // v10 但 owner 列缺失（DROP COLUMN 后重启——owner 侧索引被连带删）→
-    // info 日志 + 重放 v10 语句（列缺失为前置守卫，ALTER 不会再撞列；
-    // 存量行由 ADD COLUMN DEFAULT 回填 'default'，索引 IF NOT EXISTS 幂等）。
-    // 列探测走 `'transcripts'::regclass`（search_path 解析，与上方
-    // to_regclass 邻款同口径——不写死 schema 名）。
+    // v10 但 owner 列或 v10 索引缺失（DROP COLUMN / DROP INDEX 后重启）→
+    // info 日志 + 重放 v10。触发面含索引单缺失（列在场、索引被 DBA DROP
+    // ——owner 范围唯一索引是 upsert 键扩展的库级不变量硬依赖，静默缺失
+    // 不可接受）。重放收进**单事务**（M4-C 先例逐字适用：若 ALTER 提交后、
+    // CREATE UNIQUE INDEX 前中断，裸逐条 autocommit 会让后续 connect 的
+    // 列探针见在场即跳过自愈，owner 侧索引永不重建）；语句按列探针裁剪
+    // （ALTER 仅列缺失时执行，余句幂等）。列探测走
+    // `'transcripts'::regclass`（search_path 解析，与上方 to_regclass
+    // 邻款同口径——不写死 schema 名）。
     if current >= 10 {
-        let present: Option<String> = sqlx::query(
+        let owner_missing = sqlx::query(
             "SELECT attname FROM pg_attribute \
              WHERE attrelid = 'transcripts'::regclass AND attname = 'owner' \
                AND attnum > 0 AND NOT attisdropped",
@@ -640,20 +654,40 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
         .fetch_optional(pool)
         .await
         .context("check transcripts.owner presence")?
-        .map(|r| r.try_get::<String, _>(0))
-        .transpose()
-        .context("check transcripts.owner presence")?;
-        if present.is_none() {
+        .is_none();
+        let v10_indexes: i64 = sqlx::query(
+            "SELECT COUNT(*) FROM pg_indexes WHERE indexname IN \
+             ('idx_transcripts_owner_machine_session', 'idx_transcripts_owner_at')",
+        )
+        .fetch_one(pool)
+        .await
+        .context("check transcripts v10 indexes presence")?
+        .try_get(0)
+        .context("check transcripts v10 indexes presence")?;
+        if owner_missing || v10_indexes < 2 {
             tracing::info!(
-                "transcripts.owner 列缺失（schema_migrations 已记 v10）：\
-                 自愈重放 v10 补列与 owner 侧索引（M18）"
+                "transcripts owner 列或 v10 索引缺失（schema_migrations 已记 v10）：\
+                 单事务自愈重放 v10 补齐（M18）"
             );
-            for stmt in MIGRATE_V10 {
-                sqlx::query(stmt)
-                    .execute(pool)
+            let mut tx = pool
+                .begin()
+                .await
+                .context("begin tx for self-heal transcripts owner (v10)")?;
+            if owner_missing {
+                sqlx::query(MIGRATE_V10_COLUMN)
+                    .execute(&mut *tx)
                     .await
-                    .context("self-heal recreate transcripts.owner")?;
+                    .context("self-heal add transcripts.owner (v10)")?;
             }
+            for stmt in MIGRATE_V10_INDEXES {
+                sqlx::query(stmt)
+                    .execute(&mut *tx)
+                    .await
+                    .context("self-heal recreate transcripts owner indexes (v10)")?;
+            }
+            tx.commit()
+                .await
+                .context("commit self-heal transcripts owner (v10)")?;
         }
     }
     // M16（spec §12.12-5）自愈教义扩展：pg_search 模式 connect 时校验
@@ -5366,6 +5400,73 @@ mod dual_tests {
             .unwrap();
         assert_eq!(got.content, "旧存量全量");
         assert_eq!(got.owner, "default");
+    }
+
+    /// M18 T1 评审 Important-1/Minor-2：列在场但 v10 索引缺失（DBA
+    /// DROP INDEX 后重启）→ 重连自愈**单事务**补齐两索引；列在场故重放
+    /// 不触 ALTER（撞列即连接报错——connect 成功本身即守卫证明）；版本
+    /// 账不重记；存量数据不动，owner 范围 upsert/latest 照常。
+    #[tokio::test]
+    async fn pg_v10_self_heal_recreates_dropped_owner_indexes() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，v10 索引自愈用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        s.truncate_for_test().await.unwrap();
+        s.upsert_transcript(&nt("s-heal", "自愈前的存量"))
+            .await
+            .unwrap();
+        sqlx::query("DROP INDEX idx_transcripts_owner_machine_session")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP INDEX idx_transcripts_owner_at")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        drop(s);
+        let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        for idx in [
+            "idx_transcripts_owner_machine_session",
+            "idx_transcripts_owner_at",
+        ] {
+            let n: i64 = sqlx::query("SELECT COUNT(*) FROM pg_indexes WHERE indexname = $1")
+                .bind(idx)
+                .fetch_one(&s2.pool)
+                .await
+                .unwrap()
+                .try_get(0)
+                .unwrap();
+            assert_eq!(n, 1, "自愈应重建 {idx}");
+        }
+        // 版本账不重记（v10 单行）
+        let recorded: i64 =
+            sqlx::query("SELECT COUNT(*) FROM schema_migrations WHERE version = $1")
+                .bind(10)
+                .fetch_one(&s2.pool)
+                .await
+                .unwrap()
+                .try_get(0)
+                .unwrap();
+        assert_eq!(recorded, 1, "自愈不得重记版本账");
+        // 存量数据不动 + owner 范围 DAO 照常（重传替换为单行新 id）
+        let again = s2
+            .upsert_transcript(&nt("s-heal", "自愈后的重传"))
+            .await
+            .unwrap();
+        let got = s2
+            .latest_transcript_for("default", "mac1", "s-heal")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.id, again.id);
+        assert_eq!(got.content, "自愈后的重传");
     }
 
     /// 前向降级守卫：schema_migrations 出现未来版本 → 拒绝连接（含两个
