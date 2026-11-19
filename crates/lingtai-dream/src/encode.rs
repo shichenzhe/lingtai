@@ -25,9 +25,12 @@
 //! owner 做一次性迁移读取（新键缺而旧键在 → 沿用旧值并写新键，旧键留痕
 //! 不动）；其他 owner 无水位从头扫。
 //!
-//! 归属（M18 核心修复）：episodic 落捕获者本人的 `personal:<owner>` 库
-//! （此前硬编码 default 用户的库——所有人 transcripts 混编进一个库的
-//! 多用户缺陷由此收口）。每条新建记忆后台 `tokio::spawn` 嵌入
+//! 归属（M18 核心修复 + T3 评审 Important 1 的 R-M18-2 落点保持）：具名
+//! owner 的 episodic 落捕获者本人的 `personal:<owner>` 库（此前硬编码
+//! default 用户的库——所有人 transcripts 混编进一个库的多用户缺陷由此
+//! 收口）；owner=="default"（未鉴权 / 单 token 部署）的行落配置的
+//! `personal:<default_user>`（改前行为保持，见 [`scope_of_owner`]）。
+//! 每条新建记忆后台 `tokio::spawn` 嵌入
 //! （M2-9 R-M2-7：不串行等嵌入；失败仅 warn，缺行由 `lingtai embed`
 //! backfill 补齐）。
 
@@ -78,6 +81,25 @@ fn legacy_session_key(machine: &str, session_id: &str) -> String {
     format!("enc:t:{machine}:{session_id}")
 }
 
+/// （T3 评审 Important 1 / R-M18-2）owner → episodic 落库 scope 的映射：
+/// - owner == "default"（未鉴权 / 单 token 部署的恒定 owner）→
+///   `personal:<default_user>`——**改前行为保持**：`DreamCfg.default_user`
+///   是公开可配键（config.example.toml / README 文档化，accept 环境实设
+///   "accept"），配置过非 "default" 值的未鉴权部署 encode 落点不得漂移；
+/// - 具名 owner → `personal:<owner>`（M18 各落各库的核心修复）。
+///
+/// audit 侧的反解（audit.rs `owner_of_scope`）必须与本品同源：scope 用户段
+/// == default_user → owner "default"，否则自映射——否则未鉴权产物的哈希
+/// 门控对照会因查错 owner 而全体退化 skip。水位键（`enc:o:<owner>` 等）
+/// 恒按**原始 owner** 命名空间，映射只作用于落库 scope。
+pub fn scope_of_owner(owner: &str, default_user: &str) -> String {
+    if owner == DEFAULT_OWNER {
+        format!("personal:{default_user}")
+    } else {
+        format!("personal:{owner}")
+    }
+}
+
 /// content 的 FNV-1a 64 十六进制（16 位定宽小写；非安全边界——内容寻址
 /// 判重用，与 serve l0 指纹 / 升级级 `ug:` 键同款确定性哈希族，跨进程/
 /// 跨编译版本稳定）。
@@ -126,12 +148,16 @@ struct RawItem {
 /// 幂等判重入库 → 推进本人水位。返回**聚合报告**（各 owner 计数之和，
 /// 调度层口径不变）；事件按 owner 各落一条（payload 带 owner）。返回
 /// `Err` 仅当整轮不可达（连接错误）或底账读写失败——水位不动。
+/// `default_user`（T3 评审 Important 1 / R-M18-2）：owner=="default"（未鉴权
+/// / 单 token 部署）行的 episodic 落 `personal:<default_user>`（改前行为
+/// 保持，[`scope_of_owner`]）；具名 owner 落 `personal:<owner>` 不受影响。
 /// `redact`（M11，R-M11-1）：true = LLM 输入侧（content，**先脱敏后截断**
 /// ——preflight A1：脱敏标记不吃 24k 窗口预算）与产出侧（memory title/body）
 /// 双重过滤，命中计入报告；false = 直通。
 pub async fn encode_pass(
     lt: Arc<Lingtai>,
     chat: &ChatClient,
+    default_user: &str,
     batch: usize,
     redact: bool,
 ) -> anyhow::Result<EncodeReport> {
@@ -158,7 +184,7 @@ pub async fn encode_pass(
 
     let mut total = EncodeReport::default();
     for owner in &owners {
-        let rep = encode_owner(&lt, chat, owner, limit, redact, &rt).await?;
+        let rep = encode_owner(&lt, chat, owner, default_user, limit, redact, &rt).await?;
         total.transcripts_scanned += rep.transcripts_scanned;
         total.memories_created += rep.memories_created;
         total.skipped_parse_fail += rep.skipped_parse_fail;
@@ -198,6 +224,7 @@ async fn encode_owner(
     lt: &Arc<Lingtai>,
     chat: &ChatClient,
     owner: &str,
+    default_user: &str,
     limit: u32,
     redact: bool,
     rt: &tokio::runtime::Handle,
@@ -223,8 +250,10 @@ async fn encode_owner(
     let own: Vec<&TranscriptRecord> = transcripts.iter().filter(|t| t.owner == owner).collect();
     report.transcripts_scanned = own.len();
 
-    // 归属（M18 核心修复）：episodic 落捕获者本人的 personal 库
-    let scope = format!("personal:{owner}");
+    // 归属（M18 核心修复 + T3 评审 Important 1）：具名 owner 落本人库；
+    // owner=="default"（未鉴权/单 token 部署）落配置的 personal:<default_user>
+    // （改前行为保持，见 [`scope_of_owner`]）
+    let scope = scope_of_owner(owner, default_user);
     // 本人最后一条已处理 transcript 的 id（本轮结束写回水位；各失败分类
     // 均推进，唯独整轮不可达提前 bail 时不会走到写回）。
     let mut last_processed: Option<&str> = None;

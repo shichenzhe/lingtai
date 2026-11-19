@@ -81,7 +81,7 @@ async fn encode_redacts_input_and_output_and_counts() {
     .await;
 
     // 开态：请求体无凭据原文、有标记；产出 body 已脱敏；报告计数 > 0
-    let rep = lingtai_dream::encode_pass(Arc::clone(&lt), &chat, 20, true)
+    let rep = lingtai_dream::encode_pass(Arc::clone(&lt), &chat, "default", 20, true)
         .await
         .unwrap();
     assert_eq!(rep.memories_created, 1);
@@ -135,7 +135,7 @@ async fn encode_redact_off_passes_through() {
     )
     .await;
 
-    let rep = lingtai_dream::encode_pass(Arc::clone(&lt), &chat, 20, false)
+    let rep = lingtai_dream::encode_pass(Arc::clone(&lt), &chat, "default", 20, false)
         .await
         .unwrap();
     assert_eq!(rep.memories_created, 1);
@@ -198,7 +198,7 @@ async fn audit_redacts_memory_and_transcript_input() {
         .unwrap();
 
     let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"流水支持"}"#).await;
-    let rep = lingtai_dream::audit_pass(Arc::clone(&lt), &chat, 10, true)
+    let rep = lingtai_dream::audit_pass(Arc::clone(&lt), &chat, "default", 10, true)
         .await
         .unwrap();
     assert_eq!(rep.checked, 1);
@@ -337,7 +337,7 @@ async fn encode_redacts_output_title() {
     )
     .await;
 
-    let rep = lingtai_dream::encode_pass(Arc::clone(&lt), &chat, 20, true)
+    let rep = lingtai_dream::encode_pass(Arc::clone(&lt), &chat, "default", 20, true)
         .await
         .unwrap();
     assert_eq!(rep.memories_created, 1);
@@ -451,7 +451,7 @@ async fn audit_redacts_conflict_reason_in_version_chain() {
     )
     .await;
 
-    let rep = lingtai_dream::audit_pass(Arc::clone(&lt), &chat, 10, true)
+    let rep = lingtai_dream::audit_pass(Arc::clone(&lt), &chat, "default", 10, true)
         .await
         .unwrap();
     assert_eq!(rep.conflicts, 1, "{rep:?}");

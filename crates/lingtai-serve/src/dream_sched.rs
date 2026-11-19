@@ -98,8 +98,17 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
             ticker.tick().await;
             if let Some(chat) = chat.as_ref() {
                 // 编码级（M18 起逐 owner）：owners 集 = transcripts DISTINCT
-                // owner；各 owner 各自水位（enc:o:<owner>）扫描推进
-                match lingtai_dream::encode_pass(Arc::clone(&lt), chat, ENCODE_BATCH, redact).await
+                // owner；各 owner 各自水位（enc:o:<owner>）扫描推进；
+                // owner="default" 行的产物落 personal:<default_user>
+                //（R-M18-2 落点保持，T3 评审 Important 1）
+                match lingtai_dream::encode_pass(
+                    Arc::clone(&lt),
+                    chat,
+                    &default_user,
+                    ENCODE_BATCH,
+                    redact,
+                )
+                .await
                 {
                     Ok(rep) if rep.transcripts_scanned > 0 => tracing::info!(
                         transcripts_scanned = rep.transcripts_scanned,
@@ -116,7 +125,15 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                     ),
                 }
                 // 纠错级：编码后同轮抽查（audit_sample=0 时 audit_pass 直接空转返回）
-                match lingtai_dream::audit_pass(Arc::clone(&lt), chat, audit_sample, redact).await {
+                match lingtai_dream::audit_pass(
+                    Arc::clone(&lt),
+                    chat,
+                    &default_user,
+                    audit_sample,
+                    redact,
+                )
+                .await
+                {
                     // conflicts ⊆ checked：各桶之和 > 0 ⟺ 本轮实际抽到过样本
                     Ok(rep) if sample_touched(rep) => tracing::info!(
                         checked = rep.checked,
