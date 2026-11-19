@@ -64,11 +64,6 @@ async fn upsert(
         .unwrap()
 }
 
-/// transcript.at 的日期部分（source 格式 `lt:t:<machine>:<date>:<id>`）。
-fn date_of(t: &lingtai_core::model::TranscriptRecord) -> String {
-    t.at.split('T').next().unwrap_or("").to_string()
-}
-
 async fn watermark(lt: &Lingtai) -> Option<String> {
     lt.store.get_dream_state("encode_watermark").await.unwrap()
 }
@@ -78,7 +73,6 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let t = upsert(&lt, "s-1", r#"[{"role":"user","content":"定下来用 pnpm"}]"#).await;
-    let date = date_of(&t);
 
     let (server, chat) = chat_returning(
         r#"[
@@ -103,7 +97,8 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
         }
     );
 
-    // 记忆：episodic / pending / scope=personal:<default_user> / sources 带 transcript id
+    // 记忆：episodic / pending / scope=personal:<default_user> / sources 内容寻址
+    // （M14，spec §12.10-3：lt:t:<machine>:<session_id>:<hash16>，与行 id/at 无关）
     let mems = lt
         .store
         .list_memories(
@@ -116,7 +111,11 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
         .await
         .unwrap();
     assert_eq!(mems.len(), 2);
-    let expect_source = format!("lt:t:mac-1:{}:{}", date, t.id);
+    let content = r#"[{"role":"user","content":"定下来用 pnpm"}]"#;
+    let expect_source = format!(
+        "lt:t:mac-1:s-1:{}",
+        lingtai_dream::encode::content_hash16(content)
+    );
     for m in &mems {
         assert_eq!(m.sources, vec![expect_source.clone()]);
         assert_eq!(m.confidence, 0.5);
@@ -422,4 +421,200 @@ async fn encode_spawns_embedding_for_created_memories() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+// ---- M14（spec §12.10-3）：encode 判重内容寻址化 + 会话哈希水位 ----
+
+use lingtai_dream::encode::{content_hash16, encode_session_key};
+
+/// 编码成功后 dream_state `enc:t:<machine>:<session_id>` 落内容哈希；
+/// 同会话重捕获同内容（Unchanged，行 id 已换）→ 重扫时同哈希整条 NOOP：
+/// skipped_dup 计数、零新建、**零 LLM 调用**。
+#[tokio::test]
+async fn encode_same_content_hash_skips_recaptured_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let content = "会话内容：敲定部署用 systemd";
+    upsert(&lt, "s-1", content).await;
+
+    let (server, chat) = chat_returning(
+        r#"[{"title":"部署方式","body":"服务用 systemd 托管。","tags":["运维"],"type":"episodic"}]"#,
+    )
+    .await;
+    let rep = encode_pass(Arc::clone(&lt), &chat, "hjx", 20, false)
+        .await
+        .unwrap();
+    assert_eq!(rep.memories_created, 1);
+
+    // 哈希水位在位：enc:t:<machine>:<session> → 该内容 hash16
+    let key = encode_session_key("mac-1", "s-1");
+    assert_eq!(
+        lt.store.get_dream_state(&key).await.unwrap().as_deref(),
+        Some(content_hash16(content).as_str()),
+        "编码成功推进会话哈希水位"
+    );
+
+    // 重捕获同内容（upsert 换新行 id）+ 重置行水位强制重扫 → 同哈希跳过
+    std::thread::sleep(Duration::from_millis(2)); // 确保 ULID 递增
+    upsert(&lt, "s-1", content).await;
+    lt.store
+        .set_dream_state("encode_watermark", "0")
+        .await
+        .unwrap();
+    let rep2 = encode_pass(Arc::clone(&lt), &chat, "hjx", 20, false)
+        .await
+        .unwrap();
+    assert_eq!(rep2.transcripts_scanned, 1);
+    assert_eq!(rep2.skipped_dup, 1, "同哈希水位 → skipped_dup 同类计数");
+    assert_eq!(rep2.memories_created, 0);
+    assert_eq!(
+        server.received_requests().await.expect("captured").len(),
+        1,
+        "重捕获同内容不得再触 LLM（全链路 NOOP）"
+    );
+    let n = lt
+        .store
+        .list_memories(None, None, None, u32::MAX, 0)
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(n, 1, "同内容重报不得新建重复条目");
+}
+
+/// Rewrite（新内容）→ 新哈希编码出新 source 条目，与旧条目并存（旧条目
+/// 的软失效是 capture 联动的职责，不在 encode pass 内）；会话哈希水位
+/// 推进为新内容哈希。
+#[tokio::test]
+async fn encode_rewrite_new_hash_creates_new_source_coexists() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let old_content = "会话内容：旧分支结论甲";
+    let new_content = "会话内容：新分支结论乙（回退后重写）";
+    upsert(&lt, "s-1", old_content).await;
+
+    let (_s1, chat1) = chat_returning(
+        r#"[{"title":"旧结论","body":"旧分支的结论。","tags":["工程"],"type":"episodic"}]"#,
+    )
+    .await;
+    let rep1 = encode_pass(Arc::clone(&lt), &chat1, "hjx", 20, false)
+        .await
+        .unwrap();
+    assert_eq!(rep1.memories_created, 1);
+
+    // Rewrite：同会话换非前缀内容 → 重捕获
+    std::thread::sleep(Duration::from_millis(2));
+    upsert(&lt, "s-1", new_content).await;
+    let (_s2, chat2) = chat_returning(
+        r#"[{"title":"新结论","body":"新分支的结论。","tags":["工程"],"type":"episodic"}]"#,
+    )
+    .await;
+    let rep2 = encode_pass(Arc::clone(&lt), &chat2, "hjx", 20, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        rep2.memories_created, 1,
+        "新哈希 → 重编码（联动失效归 capture）"
+    );
+
+    // 新旧 source 并存（各自内容寻址），水位推进为新哈希
+    let mems = lt
+        .store
+        .list_memories(None, None, None, u32::MAX, 0)
+        .await
+        .unwrap();
+    let sources: Vec<String> = mems.iter().map(|m| m.sources[0].clone()).collect();
+    assert_eq!(
+        sources,
+        vec![
+            format!("lt:t:mac-1:s-1:{}", content_hash16(new_content)),
+            format!("lt:t:mac-1:s-1:{}", content_hash16(old_content)),
+        ],
+        "新旧 source 并存（list 序 modified_at DESC：新者在前）"
+    );
+    let key = encode_session_key("mac-1", "s-1");
+    assert_eq!(
+        lt.store.get_dream_state(&key).await.unwrap().as_deref(),
+        Some(content_hash16(new_content).as_str()),
+        "水位推进为最近已编码内容哈希"
+    );
+}
+
+/// Growth（续写，恰含前缀）→ 哈希变 → 照常重编码，与旧条目并存（现状
+/// 语义保留，收敛交给既有 merge pass——R-M14-1）。
+#[tokio::test]
+async fn encode_growth_reencodes_and_coexists() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let base = "会话前半：敲定方案甲";
+    upsert(&lt, "s-1", base).await;
+    let (_s1, chat1) = chat_returning(
+        r#"[{"title":"前半结论","body":"方案甲的结论。","tags":["工程"],"type":"episodic"}]"#,
+    )
+    .await;
+    assert_eq!(
+        encode_pass(Arc::clone(&lt), &chat1, "hjx", 20, false)
+            .await
+            .unwrap()
+            .memories_created,
+        1
+    );
+
+    // Growth：new.starts_with(old)
+    std::thread::sleep(Duration::from_millis(2));
+    let grown = format!("{base}；会话后半：补充约束乙");
+    upsert(&lt, "s-1", &grown).await;
+    let (_s2, chat2) = chat_returning(
+        r#"[{"title":"全量结论","body":"全量会话的结论。","tags":["工程"],"type":"episodic"}]"#,
+    )
+    .await;
+    let rep2 = encode_pass(Arc::clone(&lt), &chat2, "hjx", 20, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        rep2.memories_created, 1,
+        "Growth 后哈希变 → 重编码（merge 兜底）"
+    );
+    assert_eq!(rep2.skipped_dup, 0);
+
+    let mems = lt
+        .store
+        .list_memories(None, None, None, u32::MAX, 0)
+        .await
+        .unwrap();
+    assert_eq!(mems.len(), 2, "增长前后条目并存");
+}
+
+/// 哈希水位缺失而同 source 记忆在场（存量/被清状态）：memories_by_source
+/// 判重（双保险）兜住跳过，并回补哈希水位。
+#[tokio::test]
+async fn encode_dup_fallback_backfills_session_hash_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let content = "会话内容：双保险判重";
+    upsert(&lt, "s-1", content).await;
+    let (_s1, chat1) =
+        chat_returning(r#"[{"title":"判重","body":"双保险。","tags":["工程"],"type":"episodic"}]"#)
+            .await;
+    encode_pass(Arc::clone(&lt), &chat1, "hjx", 20, false)
+        .await
+        .unwrap();
+
+    // 清掉哈希水位（模拟状态缺失/被清），重置行水位强制重扫：
+    // 同 source 记忆在场 → 仍跳过，且水位被回补
+    let key = encode_session_key("mac-1", "s-1");
+    lt.store.set_dream_state(&key, "").await.unwrap();
+    lt.store
+        .set_dream_state("encode_watermark", "0")
+        .await
+        .unwrap();
+    let rep2 = encode_pass(Arc::clone(&lt), &chat1, "hjx", 20, false)
+        .await
+        .unwrap();
+    assert_eq!(rep2.skipped_dup, 1, "双保险：memories_by_source 命中");
+    assert_eq!(rep2.memories_created, 0);
+    assert_eq!(
+        lt.store.get_dream_state(&key).await.unwrap().as_deref(),
+        Some(content_hash16(content).as_str()),
+        "命中双保险时回补哈希水位"
+    );
 }

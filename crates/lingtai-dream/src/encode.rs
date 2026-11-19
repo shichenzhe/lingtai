@@ -10,8 +10,11 @@
 //! - ChatClient 整轮不可达（连接错误，含 DNS）→ 返回 `Err`，**水位不动**，
 //!   调度层 warn 后下一轮重试同一批。
 //!
-//! 幂等判重（裁定 R-M2-3）：入库前查 sources 含 `lt:t:<machine>:<date>:<id>`
+//! 幂等判重（裁定 R-M2-3）：入库前查 sources 含 `lt:t:<machine>:<session_id>:<hash16>`
 //! 的既有条目（store 的 `memories_by_source`），命中 → `skipped_dup`。
+//! M14（spec §12.10-3）起 source 内容寻址化（hash16 = content 的 FNV-1a 64），
+//! 配合 dream_state `enc:t:<machine>:<session_id>` 哈希水位——同会话重捕获
+//! 同内容（Unchanged）整条 NOOP，不再因换行 id 跨不过判重而全量重编码。
 //! 每条新建记忆后台 `tokio::spawn` 嵌入（M2-9 R-M2-7：不串行等嵌入；
 //! 失败仅 warn，缺行由 `lingtai embed` backfill 补齐）。
 
@@ -32,6 +35,27 @@ pub const ENCODE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆编码器�
 
 /// dream_state 表中的编码级水位键。
 pub const WATERMARK_KEY: &str = "encode_watermark";
+
+/// dream_state 表中的编码级"最近已编码哈希"水位键（M14，spec §12.10-3）：
+/// `enc:t:<machine>:<session_id>` → 该会话最近一次**成功编码**内容的
+/// hash16（[`content_hash16`]）。同会话重捕获同内容（Unchanged）→
+/// 同哈希 → 整条 NOOP（skipped_dup 同类计数）；parse_fail/llm_error
+/// 未编码成，不记（重捕获同内容可再试一次）。
+pub fn encode_session_key(machine: &str, session_id: &str) -> String {
+    format!("enc:t:{machine}:{session_id}")
+}
+
+/// content 的 FNV-1a 64 十六进制（16 位定宽小写；非安全边界——内容寻址
+/// 判重用，与 serve l0 指纹 / 升级级 `ug:` 键同款确定性哈希族，跨进程/
+/// 跨编译版本稳定）。
+pub fn content_hash16(content: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in content.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
 
 /// 单条 transcript 送 LLM 前的 content 截断上限（chars，按字符边界）。
 const MAX_CONTENT_CHARS: usize = 24_000;
@@ -97,10 +121,22 @@ pub async fn encode_pass(
     let mut last_processed: Option<String> = None;
 
     for t in &transcripts {
+        let hash = content_hash16(&t.content);
         let source = transcript_source(t);
-        // 幂等判重（R-M2-3）：该 transcript 已产出过记忆 → 跳过并推进
-        let dup = !lt.store.memories_by_source(&source).await?.is_empty();
-        if dup {
+        let enc_key = encode_session_key(&t.machine, &t.session_id);
+        // 同哈希水位跳过（M14，spec §12.10-3）：该会话最近已编码内容与
+        // 当前逐字节相同（重捕获 Unchanged 等，行 id 已换）→ 整条 NOOP
+        if lt.store.get_dream_state(&enc_key).await?.as_deref() == Some(hash.as_str()) {
+            tracing::debug!(transcript_id = %t.id, "dream encode: same content hash; skip");
+            report.skipped_dup += 1;
+            last_processed = Some(t.id.clone());
+            continue;
+        }
+        // 幂等判重（R-M2-3，双保险）：该 content 寻址 source 已产出过记忆
+        // → 跳过并推进；命中时回补哈希水位（水位缺失/被清而记忆在场的
+        // 存量收敛路径）
+        if !lt.store.memories_by_source(&source).await?.is_empty() {
+            lt.store.set_dream_state(&enc_key, &hash).await?;
             tracing::debug!(transcript_id = %t.id, "dream encode: duplicate transcript; skip");
             report.skipped_dup += 1;
             last_processed = Some(t.id.clone());
@@ -171,6 +207,9 @@ pub async fn encode_pass(
                         "dream encode: episodic memory created");
                 }
                 report.memories_created += created;
+                // 编码成功（含空数组产出）：推进该会话"最近已编码"哈希水位
+                // ——下次同内容（换行 id 的重捕获）在此整条 NOOP
+                lt.store.set_dream_state(&enc_key, &hash).await?;
                 last_processed = Some(t.id.clone());
             }
             Err(e) => {
@@ -206,10 +245,20 @@ pub async fn encode_pass(
     Ok(report)
 }
 
-/// transcript 的记忆来源标识：`lt:t:<machine>:<date>:<id>`（date 取 at 的日期部分）。
+/// transcript 的记忆来源标识（M14 内容寻址，spec §12.10-3）：
+/// `lt:t:<machine>:<session_id>:<hash16>`（hash16 = content 的
+/// [`content_hash16`]）——判重键不再含行 id（重捕获换 id 跨不过判重的
+/// 缺口由此收口）。M14 前旧格式 `lt:t:<machine>:<date>:<id>` 存量不迁移
+/// 不受扰：软失效联动按"旧格式精确键（core 的
+/// [`lingtai_core::model::legacy_transcript_source`]）+ 新格式前缀"双查询
+/// 覆盖两代产物。
 fn transcript_source(t: &TranscriptRecord) -> String {
-    let date = t.at.split('T').next().unwrap_or("");
-    format!("lt:t:{}:{}:{}", t.machine, date, t.id)
+    format!(
+        "lt:t:{}:{}:{}",
+        t.machine,
+        t.session_id,
+        content_hash16(&t.content)
+    )
 }
 
 /// 解析 LLM 输出为待入库记忆列表：先提取 JSON 载荷切片（[`strip_code_fence`]：
@@ -377,8 +426,21 @@ mod tests {
         assert_eq!(truncate_chars("", 5), "");
     }
 
+    /// FNV-1a 64 标准向量（宽 x 定参；`{h:016x}` 定宽 16 位小写）。
     #[test]
-    fn transcript_source_uses_date_part_of_at() {
+    fn content_hash16_fnv1a_vectors() {
+        assert_eq!(content_hash16(""), "cbf29ce484222325");
+        assert_eq!(content_hash16("a"), "af63dc4c8601ec8c");
+        assert_eq!(content_hash16("foobar"), "85944171f73967e8");
+        assert_eq!(content_hash16("会话内容").len(), 16, "定宽 16 hex");
+        // 内容差一字节 → 哈希全变（判重键的内容敏感性）
+        assert_ne!(content_hash16("内容甲"), content_hash16("内容乙"));
+    }
+
+    /// （M14，R-M14-4）source 内容寻址：`lt:t:<machine>:<session_id>:<hash16>`
+    /// ——不含行 id（重捕获换 id 不再改判重键），date 段退役。
+    #[test]
+    fn transcript_source_is_content_addressed() {
         let t = TranscriptRecord {
             id: "01jdz0aaaaaaaaaaaaaaaaaaaaaa".into(),
             at: "2026-11-15T08:00:00.000000000Z".into(),
@@ -390,7 +452,27 @@ mod tests {
         };
         assert_eq!(
             transcript_source(&t),
-            "lt:t:mac-1:2026-11-15:01jdz0aaaaaaaaaaaaaaaaaaaaaa"
+            format!("lt:t:mac-1:s:{}", content_hash16("c")),
+            "新格式 = machine:session_id:content 哈希，与行 id/at 无关"
+        );
+        // 同内容同 session 换行 id（重捕获）→ 判重键不变
+        let t2 = TranscriptRecord {
+            id: "01jdz0zzzzzzzzzzzzzzzzzzzz".into(),
+            at: "2026-11-19T09:00:00.000000000Z".into(),
+            ..t.clone()
+        };
+        assert_eq!(transcript_source(&t), transcript_source(&t2));
+    }
+
+    /// （M14，R-M14-4）dream_state 哈希水位键：`enc:t:<machine>:<session_id>`
+    /// ——与 encode_watermark（行 id 水位）正交，按会话维度各持一键。
+    #[test]
+    fn encode_session_key_shape() {
+        assert_eq!(encode_session_key("mac-1", "s-9"), "enc:t:mac-1:s-9");
+        assert_ne!(
+            encode_session_key("mac-1", "s-9"),
+            encode_session_key("mac-2", "s-9"),
+            "machine 维度隔离"
         );
     }
 }
