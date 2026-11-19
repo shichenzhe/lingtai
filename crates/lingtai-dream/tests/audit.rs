@@ -585,3 +585,40 @@ async fn new_format_missing_session_row_skips() {
         MemoryStatus::Active
     );
 }
+
+/// （Fix R1，审查 F1）二段残形指针 `lt:t:<非空段>:<hash16>`（漏 session 段）
+/// 被 audit 抽中：优雅跳过计 skipped_no_transcript——不 panic、不触 LLM、
+/// 记忆不动、不落版本快照（解析 None 后回落旧格式回表路径，末段 hash16
+/// 查无行）。
+#[tokio::test]
+async fn two_segment_residual_pointer_skips_gracefully_in_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let m = lt
+        .add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some("残形指针".into()),
+            body: "漏 session 段的新格式残形指针不得 panic。".into(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec!["lt:t:onlyseg:0123456789abcdef".into()],
+        })
+        .await
+        .unwrap();
+
+    let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
+    let rep = audit_pass(Arc::clone(&lt), &chat, 5, false).await.unwrap();
+    assert_eq!(
+        (rep.checked, rep.skipped_no_transcript),
+        (0, 1),
+        "残形指针优雅跳过（不 panic）"
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert_eq!(
+        lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
+    assert!(versions_of(dir.path(), &m.id).is_empty());
+}

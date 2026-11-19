@@ -260,8 +260,16 @@ pub(crate) fn session_hint_of(m: &Memory) -> Option<String> {
 /// （M14，R-M14-7）解析新格式内容寻址指针 `(machine, session_id, hash16)`
 /// （借用切片，无分配）：从 `lt:t:` 尾部 rsplit 取末两段（hash16 判别 +
 /// session），余前缀整体为 machine（machine 名含 `:` 也稳——只剥尾两段）。
-/// 旧格式（末段非 hash16 形）/ 无指针 / 空段 → None。audit 哈希门控对照
-/// （[`resolve_transcript`]）与 [`session_hint_of`] 共用本解析，单点防漂移。
+/// 旧格式（末段非 hash16 形）/ 无指针 / 空段 / **残形** → None。audit
+/// 哈希门控对照（[`resolve_transcript`]）与 [`session_hint_of`] 共用本
+/// 解析，单点防漂移。
+///
+/// 残形守卫（Fix R1，审查 F1）：二段形 `lt:t:<非空段>:<hash16>`（漏
+/// session 段）session 守卫拦不住（首段非空、hash16 合法），剥尾两段的
+/// 减数超余长——usize 减法下溢会 panic（sources 是无校验输入，agent 手写
+/// 漏段是现实误形）。`checked_sub` 链式 `?` 让一切余长不足的形状统一
+/// 优雅返回 None（audit 回落旧格式回表路径、upgrade 无场景证据，两侧
+/// 均跳过不炸管线）。
 pub(crate) fn content_pointer_of(m: &Memory) -> Option<(&str, &str, &str)> {
     let src = m.sources.iter().find(|s| s.starts_with("lt:t:"))?;
     let rest = &src["lt:t:".len()..];
@@ -271,8 +279,9 @@ pub(crate) fn content_pointer_of(m: &Memory) -> Option<(&str, &str, &str)> {
     if !is_hash16_segment(hash) || session.is_empty() {
         return None;
     }
-    // 剥掉末两段（hash + session）与两个分隔符，余下整体是 machine
-    let machine = &rest[..rest.len() - hash.len() - session.len() - 2];
+    // 剥掉末两段（hash + session）与两个分隔符，余下整体是 machine；
+    // 余长不足（二段残形缺 machine 段）→ checked_sub None 优雅拒绝
+    let machine = &rest[..rest.len().checked_sub(session.len() + hash.len() + 2)?];
     (!machine.is_empty()).then_some((machine, session, hash))
 }
 
@@ -429,6 +438,30 @@ mod tests {
             None,
             "空 machine → None"
         );
+    }
+
+    /// （Fix R1，审查 F1）二段残形 `lt:t:<非空段>:<hash16>`（漏 session 段，
+    /// machine 段整个缺失——首段被 rsplit 当作 session，剥尾两段的减数超
+    /// 余长）：不得 usize 下溢 panic，优雅返回 None（audit 回落旧格式
+    /// 回表路径查无行跳过、upgrade 无场景证据跳过——两侧到达路径的集成
+    /// 断言见 tests）。F2：空 machine 三段形（`lt:t::s:<hash>`）钉死为
+    /// None（Task A 的 session_hint_of 旧实现对它回 Some——两种都优雅，
+    /// 统一按残形拒绝，测试钉死现行为防漂移）。
+    #[test]
+    fn content_pointer_rejects_residual_shapes_without_underflow() {
+        // 二段残形：session 守卫拦不住（首段非空、hash16 合法），
+        // 减法下溢点必须优雅让位
+        let residual = mem_with_sources(&["lt:t:onlyseg:0123456789abcdef"]);
+        assert_eq!(
+            content_pointer_of(&residual),
+            None,
+            "二段残形 → None（不得下溢 panic）"
+        );
+        assert_eq!(session_hint_of(&residual), None, "session 直取同 None");
+        // F2：空 machine 三段形现行为 = None（钉死）
+        let empty_machine = mem_with_sources(&["lt:t::s-9:0123456789abcdef"]);
+        assert_eq!(content_pointer_of(&empty_machine), None);
+        assert_eq!(session_hint_of(&empty_machine), None);
     }
 
     #[test]

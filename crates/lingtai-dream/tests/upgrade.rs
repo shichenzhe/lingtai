@@ -960,3 +960,55 @@ async fn upgrade_cross_scene_resolves_new_format_sources_by_session_segment() {
         );
     }
 }
+
+/// （Fix R1，审查 F1）二段残形指针 `lt:t:<非空段>:<hash16>`（漏 session 段）
+/// 的近邻簇经 cross_scene：解析 None 后回落旧格式回表（末段 hash16 查无
+/// 行）→ 无场景证据 → 不升格——不 panic（下溢点在 session_hint_of 的
+/// content_pointer_of）、不触 LLM、成员不动。
+#[tokio::test]
+async fn two_segment_residual_pointers_skip_gracefully_in_cross_scene() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+
+    // 两条近向量的 active episodic，sources 均为二段残形（不同的残形段，
+    // 若解析误当 session 会凑出"跨场景"假证据）
+    let mut members = Vec::new();
+    for (i, seg) in ["seg-a", "seg-b"].iter().enumerate() {
+        let m = lt
+            .add(NewMemory {
+                type_: MemoryType::Episodic,
+                scope: "personal:hjx".into(),
+                title: Some(format!("残形指针{i}")),
+                body: format!("漏 session 段的残形指针语料，不得炸管线编号{i}。"),
+                confidence: 0.8,
+                status: MemoryStatus::Active,
+                tags: vec![],
+                sources: vec![format!("lt:t:{seg}:{}", "ab".repeat(8))],
+            })
+            .await
+            .unwrap();
+        let vec = if i == 0 { [0.99, 0.1] } else { [0.98, 0.12] };
+        lt.store.upsert_vector(&m.id, 2, &vec).await.unwrap();
+        members.push(m);
+    }
+
+    let (server, chat) = chat_returning(UPGRADE_TRUE).await;
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        (rep.clusters_scanned, rep.proposals_created),
+        (0, 0),
+        "残形指针无场景证据：整簇不参与裁决（且不 panic）"
+    );
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "无场景证据的簇不得触 LLM"
+    );
+    for m in &members {
+        assert_eq!(
+            lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+            MemoryStatus::Active
+        );
+    }
+}
