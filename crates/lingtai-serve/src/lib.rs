@@ -110,8 +110,9 @@ impl Default for GenCfg {
 /// 衰减级纯规则无 LLM，未配置 `llm.chat` 时也照常运行）。
 /// M11 起接 `redact`（五级 LLM 管道敏感信息双重过滤，R-M11-1：输入侧
 /// +产出 body；decay 无 LLM 不接；false = 直通）。M12-TB 起接 `profile`
-/// （画像级开关，缺省开——聚合 `personal:<default_user>` 的 user/feedback
-/// 型 active 记忆归纳画像，见 lingtai-dream profile 模块）。M14 起接
+/// （画像级开关，缺省开——M18 Task 4 起逐 owner：各 owner 聚合
+/// `scope_of_owner(owner)` 库的 user/feedback 型 active 记忆归纳画像，
+/// 见 lingtai-dream profile 模块）。M14 起接
 /// `invalidate_on_rewrite`（会话回退软失效联动开关，缺省开——false =
 /// Rewrite 三态判定仍返回但不联动，见 spec §12.10-4）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -119,11 +120,11 @@ impl Default for GenCfg {
 pub struct DreamCfg {
     /// 调度间隔（秒）；钳 ≥1。
     pub schedule_secs: u64,
-    /// 画像级的 scope 用户（M18 起编码级不再消费——encode 逐 owner 归属
-    /// `personal:<owner>`，见 lingtai-dream encode 模块）：聚合
-    /// `personal:<default_user>` 的 user/feedback 记忆并落
-    /// `lt:profile:<default_user>` 画像（spec §12.8-4 的 default_user
-    /// 口径；缺省 "default"）。
+    /// 画像级的 owner=="default" 聚合库映射（M18 起编码级不再消费——
+    /// encode 逐 owner 归属 `personal:<owner>`；画像级逐 owner 中
+    /// owner=="default"（未鉴权/单 token 部署）聚合 `personal:<default_user>`
+    /// 并落 `lt:profile:<default_user>` 画像——改前行为保持；具名 owner
+    /// 各归各库不受影响，见 lingtai-dream profile 模块；缺省 "default"）。
     pub default_user: String,
     /// 纠错级每轮随机抽查条数（无水位，每轮独立抽样；0 = 关闭纠错级）。
     pub audit_sample: usize,
@@ -142,9 +143,10 @@ pub struct DreamCfg {
     /// transcript/记忆文本与产出的 memory body 双重过滤（命中计报告
     /// `redacted`）；false = 直通。**缺省 true**（安全默认）。
     pub redact: bool,
-    /// 画像级开关（M12-TB，spec §12.8-4）：true = merge 后同轮跑画像
-    /// 归纳（聚合 personal:<default_user> 的 user/feedback 型 active 记忆
-    /// → LLM 归纳 → lt:profile:<user> 单键 upsert 的 pending user 型画像）；
+    /// 画像级开关（M12-TB，spec §12.8-4；M18 Task 4 起逐 owner）：true =
+    /// merge 后同轮跑画像归纳（owners 集各自聚合 `scope_of_owner(owner)`
+    /// 库的 user/feedback 型 active 记忆 → LLM 归纳 → 该库
+    /// `lt:profile:<库用户段>` 单键 upsert 的 pending user 型画像）；
     /// false = 跳过。**缺省 true**。
     pub profile: bool,
     /// 会话回退软失效联动开关（M14，spec §12.10-4）：true = capture 侧

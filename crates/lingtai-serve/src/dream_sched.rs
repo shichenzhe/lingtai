@@ -6,8 +6,8 @@
 //! merge → profile → decay 同轮先后执行；audit 无水位、每轮独立抽查
 //! `audit_sample` 条；upgrade 无水位、每轮取最近 `upgrade_scan` 条
 //! active episodic 窗口；merge 无水位、每轮取最近 `merge_scan` 条
-//! active 记忆窗口；profile 无轮询水位、以 dream_state `pf:<user>` 输入
-//! 水位稳态跳过（输入未动零重送）；decay 纯规则无 LLM、按 dream_state
+//! active 记忆窗口；profile 逐 owner（M18 Task 4）、以 dream_state
+//! `pf:o:<owner>` 输入水位稳态跳过（输入未动零重送）；decay 纯规则无 LLM、按 dream_state
 //! `decay_cursor` 水位每轮钳 500 条扫超龄窗口（批满推进、扫尽回卷，
 //! M8-T3 R-M8-4））。
 //!
@@ -185,8 +185,9 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                         "dream merge pass failed; stateless — rescan next tick"
                     ),
                 }
-                // 画像级（M12-TB，第六级）：归并后同轮——聚合 default_user
-                // 的 user/feedback active 记忆归纳画像（profile=false 跳过；
+                // 画像级（M12-TB，第六级；M18 Task 4 起逐 owner）：归并后
+                // 同轮——owners 集各自聚合 `scope_of_owner(owner)` 库的
+                // user/feedback active 记忆归纳画像（profile=false 跳过；
                 // 输入水位未动的稳态轮 pass 内部安静返回全零报告）
                 if profile {
                     match lingtai_dream::profile_pass(Arc::clone(&lt), chat, &default_user, redact)

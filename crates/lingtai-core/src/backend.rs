@@ -645,12 +645,18 @@ pub trait StoreBackend: Send + Sync {
     /// 写 dream 水位/状态键（UPSERT：同 key 覆盖）。
     async fn set_dream_state(&self, key: &str, value: &str) -> anyhow::Result<()>;
 
-    /// L0 会话摘要的输入窗口（M13-TB，spec §12.9-2）：按 `(machine,
-    /// session_id)` 去重后 `at` 降序（同分 id 降序定序）取前 `limit` 条
-    /// 完整转录行。去重在 SQL 内显式做（GROUP BY / DISTINCT ON）——语义
-    /// 不依赖 v2 唯一索引的存量前提；两后端对同一行集给同一顺序。
-    async fn recent_session_transcripts(&self, limit: u32)
-    -> anyhow::Result<Vec<TranscriptRecord>>;
+    /// L0 会话摘要的输入窗口（M13-TB，spec §12.9-2）：**该 owner** 的会话按
+    /// `(machine, session_id)` 去重后 `at` 降序（同分 id 降序定序）取前
+    /// `limit` 条完整转录行（M18 Task 4，R-M18-10：窗口按 owner 过滤——
+    /// L0 是底账视图，按请求者身份取**本人最近 N 会话**，他人行不占窗口
+    /// 名额；owner 口径 = 请求者身份，未鉴权 "default"）。去重在 SQL 内
+    /// 显式做（GROUP BY / DISTINCT ON）——语义不依赖 v2 唯一索引的存量
+    /// 前提；两后端对同一行集给同一顺序。
+    async fn recent_session_transcripts(
+        &self,
+        owner: &str,
+        limit: u32,
+    ) -> anyhow::Result<Vec<TranscriptRecord>>;
 
     /// 读 `gen_cache` 行（v7 表，M13-TB）：按 `cache_key` 精确读；缺行 =
     /// `None`（缓存未命中）。行是纯缓存（表缺失/行丢失由调用方重算兜底）。

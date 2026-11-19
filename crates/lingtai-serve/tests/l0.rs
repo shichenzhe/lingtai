@@ -96,9 +96,15 @@ async fn chat_returning(content: &str) -> (MockServer, Arc<ChatClient>) {
 }
 
 async fn upsert(lt: &Lingtai, machine: &str, session: &str, content: &str) {
+    upsert_owner(lt, "default", machine, session, content).await;
+}
+
+/// M18 Task 4：显式 owner 的转录播种（owner = 请求者身份口径——
+/// 认证 capture 落行的同形底账）。
+async fn upsert_owner(lt: &Lingtai, owner: &str, machine: &str, session: &str, content: &str) {
     lt.store
         .upsert_transcript(&NewTranscript {
-            owner: "default".into(),
+            owner: owner.into(),
             machine: machine.into(),
             project: "lingtai".into(),
             session_id: session.into(),
@@ -110,6 +116,35 @@ async fn upsert(lt: &Lingtai, machine: &str, session: &str, content: &str) {
     // at 由存储层生成：间隔 3ms 保证 at 降序的确定性（纳秒/微秒精度下
     // 连续写入可能同拍）
     std::thread::sleep(Duration::from_millis(3));
+}
+
+/// 经 bootstrap 超管建号取 token（M15 生产链路，l0_requires_auth 同款）。
+async fn create_user_token(app: &axum::Router, bootstrap: &str, username: &str) -> String {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/users")
+                .header("authorization", format!("Bearer {bootstrap}"))
+                .header("content-type", "application/json")
+                .body(Body::from(format!(r#"{{"username":"{username}"}}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "bootstrap 建号 {username} 应 201"
+    );
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string()
 }
 
 async fn get_l0(app: &axum::Router, bearer: Option<&str>) -> (StatusCode, serde_json::Value) {
@@ -459,4 +494,107 @@ async fn l0_requires_authentication_reader_plus() {
     let (status, body) = get_l0(&app, Some(&tok)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["sessions"], 0, "{body}");
+}
+
+/// M18 Task 4（R-M18-10）：L0 按请求者身份过滤——alice 请求只见 alice
+/// 的 transcripts 摘要（bob/default 的行不进窗口、不进 LLM 载荷）；
+/// cache_key 按 owner 命名空间（`l0:o=<owner>:s=N:l=L`）——alice 命中
+/// 缓存不串给 bob（bob 首请求仍重算）；无本人行的用户得空摘要形态。
+/// 权限面不变（已认证 reader 全局门）；wire 响应形状零变化。
+#[tokio::test]
+async fn l0_owner_scoped_window_and_cache_isolated_per_user() {
+    let data = DataDir::new();
+    let (server, chat) = chat_returning("本人的会话摘要。").await;
+    let gen_state = GenState {
+        chat: Some(chat),
+        ..GenState::default()
+    };
+    let st = state_with(data.path(), gen_state);
+    let lt = Arc::clone(&st.lt);
+    // 交错播种：alice 2 会话、bob 1、default 1（at 交错验证窗口按 owner
+    // 过滤而非全局前 N）
+    upsert_owner(&lt, "alice", "mac-1", "alice-s1", "alice 第一段会话内容。").await;
+    upsert_owner(&lt, "bob", "mac-1", "bob-s1", "bob 的会话内容。").await;
+    upsert_owner(&lt, "alice", "mac-1", "alice-s2", "alice 第二段会话内容。").await;
+    upsert_owner(&lt, "default", "mac-1", "def-s1", "未鉴权时代的会话内容。").await;
+
+    let app = build_router_with_identities(
+        st,
+        Some(AuthIdentities::db_backed(
+            Some("tok-l0-owner-bootstrap".into()),
+            lt.clone(),
+        )),
+    );
+    let tok_alice = create_user_token(&app, "tok-l0-owner-bootstrap", "alice").await;
+    let tok_bob = create_user_token(&app, "tok-l0-owner-bootstrap", "bob").await;
+    let tok_carol = create_user_token(&app, "tok-l0-owner-bootstrap", "carol").await;
+
+    // alice：只见本人 2 会话（窗口 = 本人最近 N，非全局前 N 再过滤）
+    let (status, body) = get_l0(&app, Some(&tok_alice)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["sessions"], 2, "alice 的窗口只含本人会话：{body}");
+    assert_eq!(body["cached"], false, "{body}");
+    // LLM 载荷只含 alice 的会话——bob/default 的内容不外送
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1, "alice 首请求恰一次 LLM 调用");
+    let user1 = reqs[0].body_json::<serde_json::Value>().unwrap()["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        user1.contains("alice-s1") && user1.contains("alice-s2"),
+        "{user1}"
+    );
+    assert!(
+        !user1.contains("bob-s1"),
+        "bob 的行不得进 alice 载荷：{user1}"
+    );
+    assert!(
+        !user1.contains("def-s1"),
+        "default 的行不得进 alice 载荷：{user1}"
+    );
+    assert!(!user1.contains("bob 的会话内容"), "{user1}");
+
+    // bob：本人 1 会话——alice 的缓存键不得串（仍重算一次）
+    let (status, body) = get_l0(&app, Some(&tok_bob)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["sessions"], 1, "{body}");
+    assert_eq!(body["cached"], false, "cache_key 按 owner 隔离：{body}");
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 2, "bob 首请求重算（不命中 alice 的缓存）");
+    let user2 = reqs[1].body_json::<serde_json::Value>().unwrap()["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(user2.contains("bob-s1"), "{user2}");
+    assert!(
+        !user2.contains("alice-s1"),
+        "alice 的行不得进 bob 载荷：{user2}"
+    );
+
+    // alice 再请求：本人缓存命中（零 LLM）
+    let (status, body) = get_l0(&app, Some(&tok_alice)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cached"], true, "alice 命中本人缓存：{body}");
+    assert_eq!(body["sessions"], 2, "{body}");
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        2,
+        "缓存命中不触 LLM"
+    );
+
+    // carol：无本人 transcripts → 空摘要形态（不触 LLM、不落缓存）
+    let (status, body) = get_l0(&app, Some(&tok_carol)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["sessions"], 0, "{body}");
+    assert_eq!(body["summary"], "", "{body}");
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        2,
+        "空态不触 LLM"
+    );
+
+    // 未认证 → 401（权限面不变：已认证全局门）
+    let (status, _) = get_l0(&app, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }

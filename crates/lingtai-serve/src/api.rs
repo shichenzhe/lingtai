@@ -31,7 +31,8 @@
 //! 的 writer。actor 审计（R-M9-5）：有身份模式 versions/events 记
 //! `human:<user>`，`x-lingtai-actor` 头仅在无鉴权模式生效。
 //! M13-TB 起：`GET /api/l0`（L0 会话摘要，[`crate::l0`]）——已认证全局门
-//! （stats 同款 reader+；transcripts 无 scope 维度，服务端全局口径）。
+//! （stats 同款 reader+）；M18 Task 4 起数据面按请求者身份（owner）过滤
+//! ——本人的最近会话窗口，见 [`crate::l0`] 模块注释。
 //! M15 起：`/api/users` 账号管理六端点（GET 列表 / POST 建号（201 + token
 //! 一次性返回）/ reset-token / disable / enable / DELETE（物理删 + scope_acl
 //! 级联清理）——仅超管（[`crate::auth::user_management_denied`]，无鉴权

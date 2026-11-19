@@ -63,7 +63,10 @@ fn new_mem(type_: MemoryType, scope: &str, body: &str, status: MemoryStatus) -> 
 }
 
 /// 聚合面的典型播种：两合格（active user/feedback in personal:default）+
-/// 三不合格（类型/scope/状态各一）。
+/// 三不合格（类型/scope/状态各一）。scope 不合格例用**非 personal** 的
+/// team: 库——M18 Task 4 起 personal 库各有其 owner 轮（跨 personal 库
+/// 的隔离见 `profile_dual_owner_each_distills_own_library`），单 owner
+/// 聚合内会被排除的是非 personal scope。
 async fn seed_mixture(lt: &Lingtai) -> Vec<Memory> {
     let mut ok = Vec::new();
     for (t, body) in [
@@ -88,8 +91,8 @@ async fn seed_mixture(lt: &Lingtai) -> Vec<Memory> {
     let _ = lt
         .add(new_mem(
             MemoryType::User,
-            "personal:other",
-            "别人的库不进画像。",
+            "team:other",
+            "非 personal 库不进个人画像。",
             MemoryStatus::Active,
         ))
         .await
@@ -170,7 +173,7 @@ async fn profile_distills_pending_user_memory_with_correct_input() {
     for m in &ok {
         assert!(msgs[0].contains(&m.body), "合格条正文应进输入：{}", m.body);
     }
-    for bad in ["单次会话记录", "别人的库", "待审条目"] {
+    for bad in ["单次会话记录", "非 personal 库", "待审条目"] {
         assert!(!msgs[0].contains(bad), "不合格条不得进输入：{bad}");
     }
 
@@ -463,4 +466,250 @@ async fn profile_redacts_input_and_output() {
         "产出侧已脱敏"
     );
     assert!(rows[0].body.contains("[REDACTED:"));
+}
+
+/// M18 Task 4（R-M18-10）：profile 逐 owner——owners 集 = transcripts
+/// owners ∪ memories personal 前缀持有者（scope_of_owner 逆映射）；各
+/// owner 聚合 `scope_of_owner(owner)` 库的 user/feedback 素材、各落各库
+/// 的 `lt:profile:<库用户段>` 指针件、各写各的 `pf:o:<owner>` 水位；
+/// 非 personal（team:）库不成 owner、不归纳。
+#[tokio::test]
+async fn profile_dual_owner_each_distills_own_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // default 库素材（user + feedback 各一）+ transcripts 一行 owner=default
+    //（transcript_owners 路径也进 owners 集）
+    for (t, body) in [
+        (MemoryType::User, "用户偏好：回复一律用中文。"),
+        (MemoryType::Feedback, "反馈：迁移步骤要给完整命令。"),
+    ] {
+        lt.add(new_mem(t, "personal:default", body, MemoryStatus::Active))
+            .await
+            .unwrap();
+    }
+    lt.store
+        .upsert_transcript(&lingtai_core::model::NewTranscript {
+            owner: "default".into(),
+            machine: "mac-1".into(),
+            project: "p".into(),
+            session_id: "s-d".into(),
+            agent: "claude-code".into(),
+            content: "default 的会话。".into(),
+        })
+        .await
+        .unwrap();
+    // bob 库素材（无 transcripts——memories 持有者路径独立成 owner）
+    lt.add(new_mem(
+        MemoryType::User,
+        "personal:bob",
+        "bob 的偏好：简洁回答。",
+        MemoryStatus::Active,
+    ))
+    .await
+    .unwrap();
+    // team 库素材：非 personal，不成 owner
+    lt.add(new_mem(
+        MemoryType::User,
+        "team:proj",
+        "团队素材不进个人画像。",
+        MemoryStatus::Active,
+    ))
+    .await
+    .unwrap();
+
+    let (server, chat) = chat_returning(PROFILE_JSON).await;
+    let report = profile_pass(Arc::clone(&lt), &chat, "default", true)
+        .await
+        .unwrap();
+
+    // 聚合报告：default 2 + bob 1（team 不计）；各库各产一件
+    assert_eq!(report.memories_scanned, 3, "{report:?}");
+    assert_eq!(report.created, 2, "{report:?}");
+    // 恰两次 LLM 调用：default 的载荷只含 default 素材、bob 的只含 bob 素材
+    let msgs = sent_user_messages(&server).await;
+    assert_eq!(msgs.len(), 2, "逐 owner 各一次归纳：{msgs:?}");
+    let default_msg = msgs
+        .iter()
+        .find(|m| m.contains("回复一律用中文"))
+        .expect("default 库素材应有一轮归纳");
+    assert!(
+        default_msg.contains("迁移步骤要给完整命令"),
+        "{default_msg}"
+    );
+    assert!(!default_msg.contains("bob 的偏好"), "{default_msg}");
+    let bob_msg = msgs
+        .iter()
+        .find(|m| m.contains("bob 的偏好"))
+        .expect("bob 库素材应有一轮归纳");
+    assert!(!bob_msg.contains("回复一律用中文"), "{bob_msg}");
+    assert!(
+        !msgs.iter().any(|m| m.contains("团队素材")),
+        "team 库不成 owner、不归纳"
+    );
+
+    // 落点：各库各指针件（scope = scope_of_owner(owner)，source 键取库用户段）
+    let default_rows = lt
+        .store
+        .list_memories(None, None, Some("personal:default"), 10, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.sources.iter().any(|s| *s == profile_source("default")))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        default_rows.len(),
+        1,
+        "default 库单键画像：{default_rows:?}"
+    );
+    assert_eq!(default_rows[0].scope, "personal:default");
+    assert_eq!(default_rows[0].status, MemoryStatus::Pending);
+    let bob_rows = lt
+        .store
+        .list_memories(None, None, Some("personal:bob"), 10, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.sources.iter().any(|s| *s == profile_source("bob")))
+        .collect::<Vec<_>>();
+    assert_eq!(bob_rows.len(), 1, "bob 库单键画像：{bob_rows:?}");
+    assert_eq!(bob_rows[0].scope, "personal:bob");
+    assert_eq!(bob_rows[0].status, MemoryStatus::Pending);
+    assert_eq!(
+        lt.store
+            .list_memories(None, None, Some("team:proj"), 10, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.sources.iter().any(|s| s.starts_with("lt:profile:")))
+            .count(),
+        0,
+        "team 库不得产画像（素材本身保留）"
+    );
+
+    // 水位命名空间：pf:o:<owner> 各写各的
+    assert!(
+        lt.store
+            .get_dream_state(&profile_memo_key("default"))
+            .await
+            .unwrap()
+            .is_some(),
+        "pf:o:default 在位"
+    );
+    assert!(
+        lt.store
+            .get_dream_state(&profile_memo_key("bob"))
+            .await
+            .unwrap()
+            .is_some(),
+        "pf:o:bob 在位"
+    );
+    // 逐 owner 各落一条 dream.profile 事件
+    assert_eq!(profile_event_count(&lt).await, 2);
+}
+
+/// M18 Task 4（R-M18-4 同款迁移）：旧水位键 `pf:<default_user>` 只对
+/// owner=="default" 做一次性迁移（新键缺而旧键在 → 沿用并写新键，旧键
+/// 留痕不动）；具名 owner 不吃旧键（从头归纳、水位写本轮值）。
+#[tokio::test]
+async fn profile_legacy_pf_watermark_migrates_for_default_owner_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // default_user = "hjx"：owner=="default" 聚合 personal:hjx
+    for body in ["用户偏好：回复一律用中文。", "反馈：迁移步骤要给完整命令。"]
+    {
+        lt.add(new_mem(
+            MemoryType::User,
+            "personal:hjx",
+            body,
+            MemoryStatus::Active,
+        ))
+        .await
+        .unwrap();
+    }
+    // bob 库素材 + 一条**旧形状**的 bob 键（不得被迁移读取）
+    lt.add(new_mem(
+        MemoryType::User,
+        "personal:bob",
+        "bob 的偏好：简洁回答。",
+        MemoryStatus::Active,
+    ))
+    .await
+    .unwrap();
+    let legacy_future = "2999-01-01T00:00:00.000000000Z";
+    lt.store
+        .set_dream_state("pf:hjx", legacy_future)
+        .await
+        .unwrap();
+    lt.store
+        .set_dream_state("pf:bob", legacy_future)
+        .await
+        .unwrap();
+
+    let (server, chat) = chat_returning(PROFILE_JSON).await;
+    let report = profile_pass(Arc::clone(&lt), &chat, "hjx", true)
+        .await
+        .unwrap();
+
+    // default owner：迁移水位 >= 输入水位 → 静默跳过（零 LLM、零画像）；
+    // bob：不吃旧键 → 正常归纳
+    assert_eq!(report.memories_scanned, 1, "{report:?}");
+    assert_eq!(report.created, 1, "{report:?}");
+    let msgs = sent_user_messages(&server).await;
+    assert_eq!(msgs.len(), 1, "只有 bob 触 LLM：{msgs:?}");
+    assert!(msgs[0].contains("bob 的偏好"), "{msgs:?}");
+    assert!(
+        !msgs[0].contains("回复一律用中文"),
+        "hjx 库素材被迁移水位静默：{msgs:?}"
+    );
+
+    // 迁移落定：新键 pf:o:default = 旧值；旧键 pf:hjx 留痕原值
+    assert_eq!(
+        lt.store
+            .get_dream_state(&profile_memo_key("default"))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(legacy_future),
+        "pf:o:default 沿用旧键值"
+    );
+    assert_eq!(
+        lt.store.get_dream_state("pf:hjx").await.unwrap().as_deref(),
+        Some(legacy_future),
+        "旧键留痕不动"
+    );
+    // bob 新键 = 本轮输入水位（非旧键值——具名 owner 无迁移）
+    let bob_wm = lt
+        .store
+        .get_dream_state(&profile_memo_key("bob"))
+        .await
+        .unwrap()
+        .expect("bob 水位写本轮值");
+    assert_ne!(bob_wm, legacy_future, "bob 不吃旧键");
+    assert!(
+        bob_wm.starts_with("20"),
+        "本轮水位应为 RFC3339 修改时间：{bob_wm}"
+    );
+    // hjx 库不得产画像（静默轮）；bob 库一件
+    assert!(
+        lt.store
+            .list_memories(None, None, Some("personal:hjx"), 10, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.sources.iter().any(|s| s.starts_with("lt:profile:")))
+            .count()
+            == 0,
+        "迁移水位静默：hjx 库无画像"
+    );
+    assert_eq!(
+        lt.store
+            .list_memories(None, None, Some("personal:bob"), 10, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.sources.iter().any(|s| *s == profile_source("bob")))
+            .count(),
+        1,
+        "bob 库单键画像在位"
+    );
 }

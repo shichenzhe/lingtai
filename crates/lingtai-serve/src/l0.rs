@@ -1,22 +1,25 @@
 //! L0 会话摘要层（M13-TB，spec §12.9-2）：`GET /api/l0`——**未经审核的
 //! 最近会话滚动摘要**，供 `lingtai gen`（AGENTS_MD 目标）头部段消费。
 //!
-//! 输入：transcripts 最近 N 个会话（`recent_session_transcripts`：按
-//! (machine, session_id) 去重、`at` 降序取前 N）。**transcripts 无 scope
-//! 维度，L0 为服务端全局口径**（README 如实注明）——授权面与 `/api/stats`
-//! 同款"已认证全局门"（中间件 401 已拒未认证；reader+ 可读，无逐行
-//! scope 判定）。
+//! 输入：**请求者本人**最近 N 个会话（`recent_session_transcripts`：按
+//! (machine, session_id) 去重、`at` 降序取前 N）。M18（Task 4，R-M18-10）
+//! 起 owner 口径沿身份链：**身份即 owner**——请求者 token 解析出的用户名
+//! （未鉴权 / 无鉴权模式恒 "default"，与 `default_user` 记忆库配置无关
+//! ——L0 是底账视图不是记忆库视图；与 capture 的 owner 注入同口径）。
+//! 他人行不进窗口、不占窗口名额。授权面不变（M13 口径）：已认证全局门
+//! （中间件 401 已拒未认证；reader+ 可读，无逐行 scope 判定）。
 //!
 //! 流程（每次请求）：
 //! 1. `[gen] l0 = false` → **404**（R-M13-6：配置性关停 = 能力不存在，
 //!    端点不撒谎）；
-//! 2. 零 transcripts → 200 `{summary: "", sessions: 0, cached: false}`
+//! 2. 零本人 transcripts → 200 `{summary: "", sessions: 0, cached: false}`
 //!    （不足 N 会话返回现有全部——窗口取 min(N, 现有)）；
 //! 3. 指纹（R-M13-4）= 所选行 `(id, content)` 确定性哈希（FNV-1a 64，
 //!    字段定界防拼接歧义）+ 所选行数 N——**不依赖 `at`**（时钟扰动不改
 //!    指纹；同会话重捕获换 id/content 即变指纹触发重算）。`gen_cache`
-//!    行（cache_key 由窗口参数派生）指纹命中 → 直接返回缓存载荷
-//!    （`cached: true`，**零 LLM 调用**）；
+//!    行（cache_key 由 owner + 窗口参数派生，R-M18-6：`l0:o=<owner>:s=N:
+//!    l=L`——default 也用新格式，内部键非 wire 面；旧键自然失效重算一次）
+//!    指纹命中 → 直接返回缓存载荷（`cached: true`，**零 LLM 调用**）；
 //! 4. 未命中 → 输入侧 redact（**必过滤**，无开关——transcripts 可能含
 //!    凭据）→ 序列化 JSON → 截断 24k chars → LLM（中文 system prompt
 //!    常量，行数上限 `[gen] l0_lines` 注入）→ 产出侧再 redact（双重
@@ -30,6 +33,7 @@
 
 use std::sync::Arc;
 
+use axum::Extension;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -37,9 +41,10 @@ use axum::response::{IntoResponse, Response};
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::TranscriptRecord;
 use lingtai_core::redact::redact_text;
-use lingtai_dream::encode::truncate_chars;
+use lingtai_dream::encode::{DEFAULT_OWNER, truncate_chars};
 
 use crate::AppState;
+use crate::auth::AuthContext;
 
 /// L0 会话摘要 system prompt（中文常量；`{LINES}` 占位符在调用处替换为
 /// `[gen] l0_lines` 的值——行数是配置参数，常量只锁措辞）。
@@ -104,9 +109,12 @@ struct CachedPayload {
     generated_at: String,
 }
 
-/// `gen_cache` 键：窗口参数派生（配置变 → 换键 → 旧缓存自然失效）。
-fn cache_key(sessions: usize, lines: usize) -> String {
-    format!("l0:s={sessions}:l={lines}")
+/// `gen_cache` 键（M18，R-M18-6）：owner + 窗口参数派生
+/// `l0:o=<owner>:s=<N>:l=<L>`——owner 命名空间（跨用户缓存不得串；配置
+/// 变 → 换键 → 旧缓存自然失效）。default 也用新格式（内部键非 wire 面；
+/// pre-M18 旧键 `l0:s=N:l=L` 自然失效重算一次，无害）。
+fn cache_key(owner: &str, sessions: usize, lines: usize) -> String {
+    format!("l0:o={owner}:s={sessions}:l={lines}")
 }
 
 /// 输入指纹（R-M13-4）：所选行 `(id, content)` 的 FNV-1a 64 确定性哈希
@@ -154,8 +162,15 @@ fn strip_outer_fence(raw: &str) -> &str {
 }
 
 /// `GET /api/l0`：见模块注释的流程与失败语义。授权面 = 已认证全局门
-/// （中间件 401 已拒未认证；无鉴权模式直通——stats 同款）。
-pub(crate) async fn view(State(st): State<Arc<AppState>>) -> Response {
+/// （中间件 401 已拒未认证；无鉴权模式直通——stats 同款）。M18（Task 4，
+/// R-M18-10）：数据面按**请求者身份**过滤——身份即 owner（token 用户名；
+/// 未鉴权 / 无鉴权模式恒 [`DEFAULT_OWNER`]，与 `default_user` 记忆库配置
+/// 无关——L0 是底账视图；与 capture 的 owner 注入同口径），窗口/指纹/
+/// cache_key 全按该 owner 命名空间。
+pub(crate) async fn view(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
     let g = &st.l0;
     // R-M13-6：配置性关停 = 能力不存在 → 404（非 503：不是"坏了"而是"没有"）
     if !g.l0 {
@@ -167,19 +182,29 @@ pub(crate) async fn view(State(st): State<Arc<AppState>>) -> Response {
         )
             .into_response();
     }
+    // M18：请求者身份即 owner（读路径无 scope 判定，不建 ScopeGuard——
+    // 免一次 ACL 快照；身份解析与 capture 的 guard.user() 同源）
+    let owner = auth
+        .map(|e| e.0.user)
+        .unwrap_or_else(|| DEFAULT_OWNER.to_string());
     let window = g.l0_sessions.max(1);
-    let rows = match st.lt.store.recent_session_transcripts(window as u32).await {
+    let rows = match st
+        .lt
+        .store
+        .recent_session_transcripts(&owner, window as u32)
+        .await
+    {
         Ok(rows) => rows,
         Err(e) => return crate::api::error_response(e),
     };
     if rows.is_empty() {
-        // 零 transcripts：空摘要形态（不触 LLM、不落缓存——空态重算零成本）
+        // 零本人 transcripts：空摘要形态（不触 LLM、不落缓存——空态重算零成本）
         return l0_response("", 0, &now_rfc3339(), false);
     }
 
     // 指纹缓存（R-M13-4）：命中直接回放，零 LLM 调用
     let fingerprint = fingerprint_of(&rows);
-    let key = cache_key(window, g.l0_lines);
+    let key = cache_key(&owner, window, g.l0_lines);
     let cached = match st.lt.store.get_gen_cache(&key).await {
         Ok(c) => c,
         Err(e) => return crate::api::error_response(e),
@@ -368,11 +393,19 @@ mod tests {
         );
     }
 
-    /// cache_key 形状：窗口参数派生。
+    /// cache_key 形状（M18，R-M18-6）：`l0:o=<owner>:s=<N>:l=<L>`——owner
+    /// 命名空间 + 窗口参数派生（default 也用新格式——内部键非 wire 面；
+    /// gen_cache 旧键自然失效重算一次，无害）。
     #[test]
-    fn cache_key_derives_from_window_params() {
-        assert_eq!(cache_key(8, 15), "l0:s=8:l=15");
-        assert_ne!(cache_key(8, 15), cache_key(8, 30));
-        assert_ne!(cache_key(8, 15), cache_key(10, 15));
+    fn cache_key_derives_from_owner_and_window_params() {
+        assert_eq!(cache_key("default", 8, 15), "l0:o=default:s=8:l=15");
+        assert_eq!(cache_key("alice", 8, 15), "l0:o=alice:s=8:l=15");
+        assert_ne!(
+            cache_key("alice", 8, 15),
+            cache_key("bob", 8, 15),
+            "owner 维度隔离（跨用户缓存不得串）"
+        );
+        assert_ne!(cache_key("alice", 8, 15), cache_key("alice", 8, 30));
+        assert_ne!(cache_key("alice", 8, 15), cache_key("alice", 10, 15));
     }
 }

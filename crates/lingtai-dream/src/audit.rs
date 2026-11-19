@@ -38,9 +38,7 @@ use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{Memory, MemoryStatus, NewEvent, TranscriptRecord};
 use lingtai_core::redact::redact_text;
 
-use crate::encode::{
-    DEFAULT_OWNER, content_hash16, is_unreachable, strip_code_fence, truncate_chars,
-};
+use crate::encode::{content_hash16, is_unreachable, strip_code_fence, truncate_chars};
 
 /// 纠错级 system prompt（逐字常量，brief M2-5 指定，勿改动措辞）。
 pub const AUDIT_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆审计员。给你一条从会话流水提炼出的记忆和该流水的原文，判断记忆陈述是否与流水事实矛盾。
@@ -319,17 +317,10 @@ pub(crate) fn content_pointer_of(m: &Memory) -> Option<(&str, &str, &str)> {
 /// skip）；否则 owner = user（具名 owner 自映射）。非 personal scope
 /// （team: 等）/ 空 user 段 → None——新格式指针的对照行查询
 /// （[`StoreBackend::latest_transcript_for`]）需要 owner，无从归属即
-/// 无从查行。
+/// 无从查行。M18 Task 4 起逆映射本体在 [`crate::encode::owner_of_scope_str`]
+/// （profile 的 owners 集共用，同源），本品为其 Memory 包装。
 pub(crate) fn owner_of_scope(m: &Memory, default_user: &str) -> Option<String> {
-    let user = m
-        .scope
-        .strip_prefix("personal:")
-        .filter(|o| !o.is_empty())?;
-    if user == default_user {
-        Some(DEFAULT_OWNER.to_string())
-    } else {
-        Some(user.to_string())
-    }
+    crate::encode::owner_of_scope_str(&m.scope, default_user)
 }
 
 /// 抽中记忆的对照原文解析结果（[`resolve_transcript`] 的三态：区分

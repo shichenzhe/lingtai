@@ -1289,12 +1289,14 @@ impl StoreBackend for PgStore {
 
     // ---- M13-TB：L0 输入窗口 + gen_cache DAO（v7 表；与 SQLite 等价） ----
 
-    /// L0 会话摘要输入窗口：`DISTINCT ON (owner, machine, session_id)` 组内
-    /// 取 `at`（同分 id）最大行，外层 `at DESC, id DESC` 定序取前 `limit` 条
-    /// ——与 SQLite 的 GROUP BY + MAX 裸列实现同一语义（M18 起窗口含 owner
-    /// 维度，Task 4 收口为请求者本人窗口）。
+    /// L0 会话摘要输入窗口（M18 Task 4 起按 owner 过滤，R-M18-10）：该
+    /// owner 的会话 `DISTINCT ON (owner, machine, session_id)` 组内取 `at`
+    /// （同分 id）最大行，外层 `at DESC, id DESC` 定序取前 `limit` 条
+    /// ——与 SQLite 的 WHERE + GROUP BY + MAX 裸列实现同一语义（WHERE
+    /// owner 先行过滤，他人行不占窗口名额）。
     async fn recent_session_transcripts(
         &self,
+        owner: &str,
         limit: u32,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let rows = sqlx::query(
@@ -1302,10 +1304,12 @@ impl StoreBackend for PgStore {
                SELECT DISTINCT ON (owner, machine, session_id)
                  id, machine, project, session_id, agent, content, at, owner
                FROM transcripts
+               WHERE owner = $1
                ORDER BY owner, machine, session_id, at DESC, id DESC
              ) recent
-             ORDER BY at DESC, id DESC LIMIT $1",
+             ORDER BY at DESC, id DESC LIMIT $2",
         )
+        .bind(owner)
         .bind(limit as i64)
         .fetch_all(&self.pool)
         .await
@@ -4259,12 +4263,16 @@ mod dual_tests {
     /// L0 输入窗口双后端等价：`(machine, session_id)` 去重语义（跨 machine
     /// 的同 session_id 是两个会话）、`at` 降序（最新在前）、limit 截断、
     /// 零 transcripts 空集。at 由 upsert 生成，插入间隔 2ms 保序。
+    /// M18 Task 4：窗口按 owner 过滤（请求者本人最近 N；他人行不占名额）。
     #[tokio::test]
     async fn recent_session_transcripts_equivalent_across_backends() {
         let h = harness().await;
         for (name, b) in &h.cases {
             assert!(
-                b.recent_session_transcripts(10).await.unwrap().is_empty(),
+                b.recent_session_transcripts("default", 10)
+                    .await
+                    .unwrap()
+                    .is_empty(),
                 "[{name}] 零 transcripts 应空集"
             );
             let mut recs = Vec::new();
@@ -4280,7 +4288,7 @@ mod dual_tests {
                 std::thread::sleep(std::time::Duration::from_millis(3));
             }
             // 全量：at 降序（最新在前），跨 machine 同 session_id 计两会话
-            let all = b.recent_session_transcripts(10).await.unwrap();
+            let all = b.recent_session_transcripts("default", 10).await.unwrap();
             let ids: Vec<&str> = all.iter().map(|t| t.id.as_str()).collect();
             assert_eq!(ids.len(), 4, "[{name}] 四个 (machine, session) 组");
             assert_eq!(ids[0], recs[3].id, "[{name}] 最新在前");
@@ -4292,11 +4300,40 @@ mod dual_tests {
             sorted.reverse();
             assert_eq!(ats, sorted, "[{name}] 返回序 = at 降序");
             // limit 截断：前 2 = 最新两会话
-            let top2 = b.recent_session_transcripts(2).await.unwrap();
+            let top2 = b.recent_session_transcripts("default", 2).await.unwrap();
             assert_eq!(
                 top2.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
                 &ids[..2],
                 "[{name}] limit 取最新前 N"
+            );
+            // M18 Task 4：owner 过滤——bob 两行（更新）不进 default 窗口、
+            // 不占名额；bob 窗口只得本人会话（含同会话重捕获取最新）
+            b.upsert_transcript(&nt_owner("bob", "s-b1", "bob 第一版"))
+                .await
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            let bob2 = b
+                .upsert_transcript(&nt_owner("bob", "s-b1", "bob 重捕获"))
+                .await
+                .unwrap();
+            let def_win = b.recent_session_transcripts("default", 10).await.unwrap();
+            assert_eq!(
+                def_win.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+                ids,
+                "[{name}] default 窗口不含 bob 行、名额不被占"
+            );
+            let bob_win = b.recent_session_transcripts("bob", 10).await.unwrap();
+            assert_eq!(
+                bob_win.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+                &[bob2.id.as_str()],
+                "[{name}] bob 窗口只含本人会话（重捕获取最新行）"
+            );
+            assert!(
+                b.recent_session_transcripts("carol", 10)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 无本人行的 owner 空集"
             );
         }
     }

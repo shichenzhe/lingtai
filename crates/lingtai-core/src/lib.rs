@@ -4289,10 +4289,15 @@ mod hybrid_tests {
         }
         async fn recent_session_transcripts(
             &self,
+            owner: &str,
             limit: u32,
         ) -> anyhow::Result<Vec<TranscriptRecord>> {
-            crate::backend::StoreBackend::recent_session_transcripts(self.inner.as_ref(), limit)
-                .await
+            crate::backend::StoreBackend::recent_session_transcripts(
+                self.inner.as_ref(),
+                owner,
+                limit,
+            )
+            .await
         }
         async fn get_gen_cache(
             &self,

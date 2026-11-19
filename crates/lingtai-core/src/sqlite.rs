@@ -1147,22 +1147,25 @@ impl SqliteStore {
 
     // ---- M13-TB：L0 输入窗口 + gen_cache DAO（v7 表；与 PG 实现等价） ----
 
-    /// L0 会话摘要输入窗口：按 `(owner, machine, session_id)` 去重（组内取
-    /// `at` 最大行——SQLite 聚合查询裸列保证：MAX() 在场时裸列取自命中 MAX
-    /// 的那一行；M18 起窗口含 owner 维度，Task 4 收口为请求者本人窗口）、
-    /// `at` 降序（同分 id 降序）取前 `limit` 条。
+    /// L0 会话摘要输入窗口（M18 Task 4 起按 owner 过滤，R-M18-10）：该
+    /// owner 的会话按 `(machine, session_id)` 去重（组内取 `at` 最大行
+    /// ——SQLite 聚合查询裸列保证：MAX() 在场时裸列取自命中 MAX 的那一行；
+    /// WHERE owner 先行过滤，他人行不占窗口名额）、`at` 降序（同分 id
+    /// 降序）取前 `limit` 条。
     pub(crate) fn recent_session_transcripts(
         &self,
+        owner: &str,
         limit: u32,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, machine, project, session_id, agent, content, MAX(at) AS at, owner
              FROM transcripts
+             WHERE owner = ?1
              GROUP BY owner, machine, session_id
-             ORDER BY at DESC, id DESC LIMIT ?1",
+             ORDER BY at DESC, id DESC LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![limit], row_to_transcript)?;
+        let rows = stmt.query_map(params![owner, limit], row_to_transcript)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -2050,14 +2053,16 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.set_dream_state(&key, &value)).await
     }
 
-    /// L0 输入窗口（M13-TB，trait 面）：同步实现
+    /// L0 输入窗口（M13-TB，trait 面；M18 Task 4 带 owner）：同步实现
     /// [`SqliteStore::recent_session_transcripts`] 的语义契约。
     async fn recent_session_transcripts(
         &self,
+        owner: &str,
         limit: u32,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let store = self.clone();
-        on_blocking_pool(move || store.recent_session_transcripts(limit)).await
+        let owner = owner.to_string();
+        on_blocking_pool(move || store.recent_session_transcripts(&owner, limit)).await
     }
 
     async fn get_gen_cache(&self, cache_key: &str) -> anyhow::Result<Option<GenCacheRow>> {
@@ -3440,11 +3445,16 @@ mod tests {
     }
 
     /// M13-TB：L0 输入窗口（sqlite 侧）——at 降序、limit 截断、零库空集
-    /// （跨 machine 与 PG 的等价断言见 pg.rs 参数化用例）。
+    /// （跨 machine 与 PG 的等价断言见 pg.rs 参数化用例）。M18 Task 4：
+    /// 窗口按 owner 过滤（请求者本人最近 N 会话）。
     #[test]
     fn recent_session_transcripts_orders_and_limits() {
         let s = tmp_store();
-        assert!(s.recent_session_transcripts(10).unwrap().is_empty());
+        assert!(
+            s.recent_session_transcripts("default", 10)
+                .unwrap()
+                .is_empty()
+        );
         let mut ids = Vec::new();
         for i in 0..3 {
             ids.push(
@@ -3454,12 +3464,37 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        let all = s.recent_session_transcripts(10).unwrap();
+        let all = s.recent_session_transcripts("default", 10).unwrap();
         let got: Vec<&str> = all.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(got, [ids[2].as_str(), ids[1].as_str(), ids[0].as_str()]);
-        let top1 = s.recent_session_transcripts(1).unwrap();
+        let top1 = s.recent_session_transcripts("default", 1).unwrap();
         assert_eq!(top1.len(), 1);
         assert_eq!(top1[0].id, ids[2], "limit 取最新前 N");
+
+        // M18 Task 4：owner 过滤——bob 的窗口只有 bob 的会话（default 的
+        // 行不占窗口名额），default 的窗口不含 bob 的行
+        let bob = s
+            .upsert_transcript(&nt_owner("bob", "s-bob", "bob 的内容"))
+            .unwrap();
+        let bob_win = s.recent_session_transcripts("bob", 10).unwrap();
+        assert_eq!(
+            bob_win.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            &[bob.id.as_str()],
+            "bob 窗口只含本人会话"
+        );
+        let def_win = s.recent_session_transcripts("default", 10).unwrap();
+        assert!(
+            def_win.iter().all(|t| t.owner == "default"),
+            "default 窗口不含 bob 的行"
+        );
+        assert_eq!(def_win.len(), 3, "窗口名额不被他人行占用");
+        // 无行的 owner → 空集
+        assert!(
+            s.recent_session_transcripts("carol", 10)
+                .unwrap()
+                .is_empty(),
+            "无本人行的 owner 空集"
+        );
     }
 
     #[test]

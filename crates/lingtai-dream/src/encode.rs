@@ -100,6 +100,21 @@ pub fn scope_of_owner(owner: &str, default_user: &str) -> String {
     }
 }
 
+/// （M18 Task 4）[`scope_of_owner`] 的**逆**——scope 字符串 → owner：
+/// `personal:<user>` strip 前缀后，user == default_user → owner "default"
+/// （未鉴权部署的 encode 产物落 `personal:<default_user>`），否则自映射
+/// （具名 owner）。非 personal scope（team: 等）/ 空 user 段 → None。
+/// audit 的 [`crate::audit::owner_of_scope`] 与 profile 的 owners 集逆映射
+/// 共用本品（同源——两处口径必须互逆不漂移）。
+pub fn owner_of_scope_str(scope: &str, default_user: &str) -> Option<String> {
+    let user = scope.strip_prefix("personal:").filter(|u| !u.is_empty())?;
+    if user == default_user {
+        Some(DEFAULT_OWNER.to_string())
+    } else {
+        Some(user.to_string())
+    }
+}
+
 /// content 的 FNV-1a 64 十六进制（16 位定宽小写；非安全边界——内容寻址
 /// 判重用，与 serve l0 指纹 / 升级级 `ug:` 键同款确定性哈希族，跨进程/
 /// 跨编译版本稳定）。

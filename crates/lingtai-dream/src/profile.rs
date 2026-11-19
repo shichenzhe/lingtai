@@ -1,9 +1,19 @@
-//! 画像级（profile pass，M12-TB，spec §12.8-4）：聚合 `personal:<default_user>`
-//! 的 user/feedback 型 active 记忆 → LLM 归纳 → 以 `lt:profile:<user>` 为
+//! 画像级（profile pass，M12-TB，spec §12.8-4；M18 Task 4 起逐 owner）：
+//! 逐 owner 聚合其库（[`crate::encode::scope_of_owner`]——owner=="default"
+//! 聚合 `personal:<default_user>`，具名 owner 聚合 `personal:<owner>`）的
+//! user/feedback 型 active 记忆 → LLM 归纳 → 以 `lt:profile:<库用户段>` 为
 //! source 的 **pending user 型**画像记忆单键 upsert（进审核队列；批准后
 //! 旧画像版本链可回滚——裁定 R-M12-3：提议恒 pending）。
 //!
-//! 一轮流程：
+//! owners 集（M18 Task 4，R-M18-10）：`transcript_owners()` ∪ memories 中
+//! personal 前缀持有者经 [`crate::encode::owner_of_scope_str`] 逆映射的
+//! owner 集（与 T3 audit 逆映射同源）——只有 transcripts 的 owner、只有
+//! 手工记忆的 personal 库持有者都各自归纳；画像件本身也是 personal 持有
+//! 者，owner 不会因 transcripts 清空而丢轮。非 personal（team:）库不成
+//! owner。聚合报告 = 各 owner 之和（调度层口径不变）；事件逐 owner 各落
+//! 一条（payload 带 owner，additive 键）。
+//!
+//! 一轮流程（逐 owner 同构）：
 //!
 //! 1. **聚合输入**：scope 内 user/feedback 型、status=active 的全部记忆
 //!    （**排除既有画像件本身**——sources 含本 pass 的 `lt:profile:` 键者
@@ -15,15 +25,18 @@
 //!    缺省开）→ 序列化 `{"memories":[{title,body}...]}` → 截断 24k chars
 //!    → [`ChatClient::complete`]（system prompt 中文常量，输出仅
 //!    `{"profile": "...", "tags": [...]}`）。
-//! 3. **稳态水位（M6 同款安静铁则）**：dream_state `pf:<user>` 键存**输入
-//!    集水位**（排除画像件后的 user/feedback 行——**任意状态**——的最大
-//!    modified_at；集合成员变化必然刷新该行 modified_at：新增/编辑/状态
-//!    翻转都刷，删除不存在；空集记 "-"）。水位未动 → 整轮安静跳过（零
-//!    重送 LLM、零事件）。**memo 只在归纳落定后写**（新建/更新/内容未变
-//!    跳过/空素材）：LLM 失败（宕机/HTTP 4xx/5xx/坏 JSON）与底账写失败
-//!    不落 memo → 下轮重试同输入。
+//! 3. **稳态水位（M6 同款安静铁则）**：dream_state `pf:o:<owner>` 键
+//!    （M18 Task 4 起 owner 命名空间）存**输入集水位**（排除画像件后的
+//!    user/feedback 行——**任意状态**——的最大 modified_at；集合成员变化
+//!    必然刷新该行 modified_at：新增/编辑/状态翻转都刷，删除不存在；空集
+//!    记 "-"）。水位未动 → 该 owner 整轮安静跳过（零重送 LLM、零事件）。
+//!    **memo 只在归纳落定后写**（新建/更新/内容未变跳过/空素材）：LLM
+//!    失败（宕机/HTTP 4xx/5xx/坏 JSON）与底账写失败不落 memo → 下轮重试
+//!    同输入。**迁移**（R-M18-4 同款）：owner=="default" 且新键缺而旧键
+//!    `pf:<default_user>` 在 → 沿用旧值并写新键（旧键留痕不动）；其他
+//!    owner 无水位从头归纳。
 //! 4. **单键 upsert**（幂等 = 内容不变不更新，版本链不动）：
-//!    探测 sources **精确含** `lt:profile:<user>` 的既有条目
+//!    探测 sources **精确含** `lt:profile:<库用户段>` 的既有条目
 //!    （`memories_by_source` 是前缀匹配，`lt:profile:default` 会误中
 //!    `lt:profile:default2`——逐条核对精确成员，与 REST upsert 端点同款）：
 //!    - 无 → `lt.add`（pending user 型，confidence 0.6，sources=[键]）；
@@ -36,12 +49,12 @@
 //!
 //!    写入成功后 `tokio::spawn` 后台嵌入（同 encode/upgrade：不串行等
 //!    嵌入，失败仅 warn，缺行由 `lingtai embed` backfill 补齐）。
-//! 5. **事件** `dream.profile`（actor=`dream`，报告字段 + source 键入
-//!    payload；全零报告的空转轮不落）。
+//! 5. **事件** `dream.profile`（actor=`dream`，报告字段 + owner + source
+//!    键入 payload；全零报告的空转轮不落）。
 //!
 //! 失败分类沿编码级（encode.rs）：ChatClient 不可达（连接错误，含 DNS）
-//! → 整轮 `Err`（调度层 warn，下轮重试）；HTTP 4xx/5xx 与 JSON 解析/
-//! 校验失败 → 计数跳过（事件照落、memo 不写）。
+//! → 整轮 `Err`（含未处理的后续 owner；调度层 warn，下轮重试）；HTTP
+//! 4xx/5xx 与 JSON 解析/校验失败 → 计数跳过（事件照落、memo 不写）。
 //!
 //! 指针族隔离：`lt:profile:` 键**不入**升级级的 `lt:e:` 对账扫描——
 //! 对账只认 type==semantic 且 sources 前缀 `lt:e:` 的行（画像件是 user
@@ -55,7 +68,10 @@ use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewEvent, NewMemory};
 use lingtai_core::redact::redact_text;
 
-use crate::encode::{is_unreachable, strip_code_fence, truncate_chars};
+use crate::encode::{
+    DEFAULT_OWNER, is_unreachable, owner_of_scope_str, scope_of_owner, strip_code_fence,
+    truncate_chars,
+};
 
 /// 画像级 system prompt（中文常量；输出形状 brief M12-TB 指定，勿改动措辞）。
 pub const PROFILE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的用户画像归纳器。给你一位用户的全部 user/feedback 型记忆（偏好、反馈与长期特征），归纳为一段综合的用户画像陈述。
@@ -74,15 +90,26 @@ const PROPOSAL_CONFIDENCE: f64 = 0.6;
 /// 版本链更新 reason（人工排查可 grep）。
 const PROFILE_UPDATE_REASON: &str = "dream profile distillation";
 
-/// 画像件的来源键：`lt:profile:<user>`（单键 upsert 的幂等锚）。
+/// 画像件的来源键：`lt:profile:<user>`（单键 upsert 的幂等锚；M18 Task 4
+/// 起各 owner 画像件落**本人库**——键的 user 段 = 落库 scope 的用户段，
+/// 即 `scope_of_owner(owner)` 库内的指针件：owner=="default" 沿用
+/// `lt:profile:<default_user>`（存量部署零漂移），具名 owner 用本人名）。
 pub fn profile_source(user: &str) -> String {
     format!("lt:profile:{user}")
 }
 
-/// dream_state 输入水位键：`pf:<user>` → 值 = 排除画像件后的 user/feedback
-/// 行（任意状态）最大 modified_at（空集 = "-"）。稳态安静（M6 同款）：
-/// 水位未动整轮跳过，零重送 LLM。
-pub fn profile_memo_key(user: &str) -> String {
+/// dream_state 输入水位键（M18 Task 4 起 owner 命名空间）：`pf:o:<owner>`
+/// → 值 = 排除画像件后的 user/feedback 行（任意状态）最大 modified_at
+/// （空集 = "-"）。稳态安静（M6 同款）：水位未动整轮跳过，零重送 LLM。
+pub fn profile_memo_key(owner: &str) -> String {
+    format!("pf:o:{owner}")
+}
+
+/// pre-M18 的全局水位键（**遗留**，R-M18-4 迁移源）：旧口径只对
+/// default_user 归纳，故旧键形为 `pf:<default_user>`——仅 owner==
+/// "default" 新键缺失时被读取迁移（沿用旧值并写新键），此后不再写入
+/// （留痕无害）。
+fn legacy_memo_key(user: &str) -> String {
     format!("pf:{user}")
 }
 
@@ -119,8 +146,11 @@ struct Distilled {
     tags: Vec<String>,
 }
 
-/// 单轮画像归纳：聚合 → LLM → pending user 型画像单键 upsert。
-/// 返回 `Err` 仅当整轮不可达（连接错误）或底账读写失败。`redact`
+/// 单轮画像归纳（M18 Task 4 起逐 owner）：owners 集各自「聚合 → LLM →
+/// pending user 型画像单键 upsert」。返回**聚合报告**（各 owner 计数之和，
+/// 调度层口径不变）；返回 `Err` 仅当整轮不可达（连接错误——含尚未处理的
+/// 后续 owner，下轮重试）或底账读写失败。`default_user`：owner=="default"
+/// 的聚合库映射（`personal:<default_user>`，改前行为保持）；`redact`
 /// （M11 同款）：true = 送 LLM 的记忆 title/body 与产出的画像 body 双重
 /// 过滤（命中计报告 `redacted`）；false = 直通。
 pub async fn profile_pass(
@@ -129,9 +159,68 @@ pub async fn profile_pass(
     default_user: &str,
     redact: bool,
 ) -> anyhow::Result<ProfileReport> {
+    // owners 集 = transcripts owners ∪ memories personal 持有者逆映射
+    //（画像件本身也是持有者——owner 不因 transcripts 清空而丢轮；BTreeSet
+    // 去重 + 字典序确定性排序，与 encode 的 transcript_owners 排序同款）
+    let mut owners: std::collections::BTreeSet<String> = lt
+        .store
+        .transcript_owners()
+        .await?
+        .into_iter()
+        .filter(|o| !o.is_empty())
+        .collect();
+    for m in lt
+        .store
+        .list_memories(None, None, None, u32::MAX, 0)
+        .await?
+    {
+        if let Some(owner) = owner_of_scope_str(&m.scope, default_user) {
+            owners.insert(owner);
+        }
+    }
+    let mut total = ProfileReport::default();
+    for owner in &owners {
+        let rep = profile_owner(&lt, chat, owner, default_user, redact).await?;
+        total.memories_scanned += rep.memories_scanned;
+        total.created += rep.created;
+        total.updated += rep.updated;
+        total.skipped_unchanged += rep.skipped_unchanged;
+        total.skipped_llm_error += rep.skipped_llm_error;
+        total.skipped_parse_fail += rep.skipped_parse_fail;
+        total.redacted += rep.redacted;
+    }
+    Ok(total)
+}
+
+/// 单 owner 一轮归纳（[`profile_pass`] 的逐 owner 内核）：水位读取（含
+/// default 的旧键迁移）→ 聚合本人库 → LLM → 单键 upsert → 推进本人水位
+/// 并落本人事件。聚合库 = [`scope_of_owner`]（owner=="default" →
+/// `personal:<default_user>` 改前行为保持；具名 → `personal:<owner>`）；
+/// 画像件落**该库**、source 键取该库的用户段（存量 default 部署零漂移）。
+async fn profile_owner(
+    lt: &Arc<Lingtai>,
+    chat: &ChatClient,
+    owner: &str,
+    default_user: &str,
+    redact: bool,
+) -> anyhow::Result<ProfileReport> {
     let mut report = ProfileReport::default();
-    let scope = format!("personal:{default_user}");
-    let source = profile_source(default_user);
+    let scope = scope_of_owner(owner, default_user);
+    let scope_user = scope.strip_prefix("personal:").unwrap_or_default();
+    let source = profile_source(scope_user);
+
+    // 水位读取 + default 迁移（R-M18-4 同款）：新键缺而旧全局键
+    // `pf:<default_user>` 在 → 沿用旧值并写新键（旧键不动，留痕无害）；
+    // 其他 owner 无水位从头归纳
+    let memo_key = profile_memo_key(owner);
+    let mut stored_wm = lt.store.get_dream_state(&memo_key).await?;
+    if stored_wm.is_none() && owner == DEFAULT_OWNER {
+        let legacy = legacy_memo_key(default_user);
+        if let Some(old) = lt.store.get_dream_state(&legacy).await? {
+            lt.store.set_dream_state(&memo_key, &old).await?;
+            stored_wm = Some(old);
+        }
+    }
 
     // 1+3. 输入集与水位集（排除画像件本身）：user/feedback × 任意状态
     let mut watermark_rows: Vec<Memory> = Vec::new();
@@ -151,13 +240,7 @@ pub async fn profile_pass(
         .max()
         .unwrap_or("-")
         .to_string();
-    let memo_key = profile_memo_key(default_user);
-    if lt
-        .store
-        .get_dream_state(&memo_key)
-        .await?
-        .is_some_and(|stored| stored >= watermark)
-    {
+    if stored_wm.is_some_and(|stored| stored >= watermark) {
         // 稳态安静（M6 同款）：输入未动 → 零重送、零事件
         return Ok(report);
     }
@@ -213,9 +296,9 @@ pub async fn profile_pass(
                 // 重试同一输入
                 anyhow::bail!("dream profile round aborted: chat unreachable: {e:#}");
             }
-            tracing::warn!(error = %e, "dream profile: chat call failed; skip round");
+            tracing::warn!(owner, error = %e, "dream profile: chat call failed; skip round");
             report.skipped_llm_error += 1;
-            finish_with_event(&lt, &source, &report).await?;
+            finish_with_event(lt, owner, &source, &report).await?;
             return Ok(report);
         }
     };
@@ -223,9 +306,9 @@ pub async fn profile_pass(
     let distilled = match parse_profile(&raw) {
         Ok(d) => d,
         Err(e) => {
-            tracing::warn!(error = %e, "dream profile: LLM output not parseable; skip round");
+            tracing::warn!(owner, error = %e, "dream profile: LLM output not parseable; skip round");
             report.skipped_parse_fail += 1;
-            finish_with_event(&lt, &source, &report).await?;
+            finish_with_event(lt, owner, &source, &report).await?;
             return Ok(report);
         }
     };
@@ -253,15 +336,15 @@ pub async fn profile_pass(
         .context("LLM profile proposal failed validation")?;
 
     // 4. 单键 upsert：探测 sources 精确含该键的既有条目（前缀探测 + 精确核对）
-    let existing = probe_by_source(&lt, &source).await?;
+    let existing = probe_by_source(lt, &source).await?;
     // 后台嵌入句柄（同 encode/upgrade：写后 spawn，不串行等嵌入）
     let rt = tokio::runtime::Handle::current();
     match existing {
         None => {
             let mem = lt.add(new).await?;
-            spawn_embed(&lt, &rt, &mem.id);
+            spawn_embed(lt, &rt, &mem.id);
             report.created += 1;
-            tracing::debug!(memory_id = %mem.id, "dream profile: pending profile created");
+            tracing::debug!(memory_id = %mem.id, owner, "dream profile: pending profile created");
         }
         Some(old) => {
             if (old.title.as_deref(), old.body.as_str(), old.tags.as_slice())
@@ -269,14 +352,14 @@ pub async fn profile_pass(
             {
                 // 幂等：内容不变不更新（版本链不动、modified_at 不刷）
                 report.skipped_unchanged += 1;
-                tracing::debug!(memory_id = %old.id, "dream profile: content unchanged; skip");
+                tracing::debug!(memory_id = %old.id, owner, "dream profile: content unchanged; skip");
             } else {
                 let mem = lt
                     .update(&old.id, &new, "dream", PROFILE_UPDATE_REASON)
                     .await?;
-                spawn_embed(&lt, &rt, &mem.id);
+                spawn_embed(lt, &rt, &mem.id);
                 report.updated += 1;
-                tracing::debug!(memory_id = %mem.id,
+                tracing::debug!(memory_id = %mem.id, owner,
                     "dream profile: profile updated via version chain (pending)");
             }
         }
@@ -285,7 +368,7 @@ pub async fn profile_pass(
     // 归纳落定（新建/更新/内容未变）才写水位 memo——失败轮（Err /
     // llm_error / parse_fail / upsert 报错）不落，下轮重试同输入
     lt.store.set_dream_state(&memo_key, &watermark).await?;
-    finish_with_event(&lt, &source, &report).await?;
+    finish_with_event(lt, owner, &source, &report).await?;
     Ok(report)
 }
 
@@ -303,9 +386,11 @@ async fn probe_by_source(lt: &Lingtai, source: &str) -> anyhow::Result<Option<Me
     Ok(None)
 }
 
-/// 非零报告落 `dream.profile` 事件（全零空转轮不落——稳态安静）。
+/// 非零报告落 `dream.profile` 事件（全零空转轮不落——稳态安静）。M18
+/// Task 4 起逐 owner 各落一条：payload 带 owner（additive 键）+ source 键。
 async fn finish_with_event(
     lt: &Lingtai,
+    owner: &str,
     source: &str,
     report: &ProfileReport,
 ) -> anyhow::Result<()> {
@@ -313,6 +398,7 @@ async fn finish_with_event(
         return Ok(());
     }
     let payload = serde_json::json!({
+        "owner": owner,
         "memories_scanned": report.memories_scanned,
         "created": report.created,
         "updated": report.updated,
@@ -377,7 +463,10 @@ mod tests {
     fn source_and_memo_key_formats() {
         assert_eq!(profile_source("default"), "lt:profile:default");
         assert_eq!(profile_source("hjx"), "lt:profile:hjx");
-        assert_eq!(profile_memo_key("default"), "pf:default");
+        // M18 Task 4：水位键按 owner 命名空间 `pf:o:<owner>`（R-M18-4 迁移
+        // 规则的锚——旧全局键 `pf:<default_user>` 仅 default owner 迁移读）
+        assert_eq!(profile_memo_key("default"), "pf:o:default");
+        assert_eq!(profile_memo_key("bob"), "pf:o:bob");
         // 与 lt:e:/lt:t: 指针族前缀不相交（升级级对账/编码级判重不受扰）
         assert!(!profile_source("default").starts_with("lt:e:"));
         assert!(!profile_source("default").starts_with("lt:t:"));
