@@ -2406,17 +2406,22 @@ mod dual_tests {
             b.add_memory(&m3).await.unwrap();
 
             let rows = b.memories_by_source_prefix("lt:t:mac1:s-1:").await.unwrap();
+            // M15 终审清偿：m1/m2 同毫秒创建时 ULID 随机部可逆序——期望先排序，
+            // 断言的契约是"按 id 升序返回"而非"按插入序"（基线复跑 7/8 假失败）
+            let mut want = vec![m1.id.clone(), m2.id.clone()];
+            want.sort();
             assert_eq!(
                 rows.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
-                vec![m1.id.clone(), m2.id.clone()],
+                want,
                 "[{name}] 前缀命中按 id 升序，数组任一元素命中即入选"
             );
+            let m2_row = rows.iter().find(|m| m.id == m2.id).expect("m2 必在命中集");
             assert_eq!(
-                rows[1].status,
+                m2_row.status,
                 MemoryStatus::Active,
                 "[{name}] 整行含 status"
             );
-            assert_eq!(rows[1].body, "pending 之外的状态也要能读回", "[{name}]");
+            assert_eq!(m2_row.body, "pending 之外的状态也要能读回", "[{name}]");
 
             // 逐字节精确：大小写差异不命中（substr 等值 / starts_with 同口径）
             let mixed = b.memories_by_source_prefix("lt:t:mac1:S-1:").await.unwrap();
