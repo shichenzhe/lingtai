@@ -142,14 +142,9 @@ lingtai watch --dir /path/to/dir --debounce-ms 2000 --pull-secs 30
 [server]
 bind = "0.0.0.0:8420"     # 监听地址
 # auth_token = "<长随机串>" # Token 鉴权（M8）：缺省不写 = 关闭（现状兼容）；
-#                           # 写入非空值 = 全端点鉴权（见"安全：Token 鉴权"节）
-
-# [auth]                    # 多用户 token 身份（M9，整段可选；与 auth_token
-#                           # 两源并存，同 token 冲突启动报错）：
-# admins = ["alice"]        #   超管用户名列表
-# [auth.tokens]             #   token → username（每用户一枚独立 token；
-# tok-alice = "<长随机串>"   #   见"安全：Token 鉴权"节的多用户小节）
-# tok-bob = "<另一枚长随机串>"
+#                           # 写入非空值 = 开启（bootstrap 超管通道，见"安全：Token 鉴权"节）
+#                           # ——多用户账号已迁库（M15），不再有 [auth] 配置段：
+#                           # 由超管经 POST /api/users 创建（见安全节的用户管理小节）
 
 [storage]
 backend = "sqlite"        # 存储后端（M3-4）：sqlite（缺省）| postgres（团队部署）
@@ -598,9 +593,9 @@ max_pool = 8
 - 快照产物按后端命名：sqlite `backups/lingtai-*.db`（`VACUUM INTO`）、postgres `backups/lingtai-*.dump`（`pg_dump -Fc`）；备份轮转对两种后缀统一计数（sqlite→pg 迁移期同目录共存也不漏删）。两后端同走"临时名 + rename"原子写（M6-B2）：强退至多留 `.tmp` 残留（启动清扫，恢复只认正式名）。
 - `[llm.embedding] dims`（可选，缺省 1024 = bge-m3 口径）传给两后端建/校验向量表（R-M3-6）：维度在开库时固定，查询向量与库内不符明确报错；**须与嵌入模型实际输出一致**，否则嵌入写入被拒。切维度需重建向量缓存（M4-A1 自愈：sqlite 删 `mem_vec` / PG `DROP TABLE memory_vectors` 后重启即按新 dims 补建空表，`lingtai embed` 回填）。
 
-## 安全：Token 鉴权（M8；M9 起多用户身份；M12 起写入门禁）
+## 安全：Token 鉴权（M8；M9 起多用户身份；M12 起写入门禁；M15 起账号入库）
 
-> **单 token vs 多用户**：`[server] auth_token` 为单共享 token 模型——持有 token 即获得读写与审核裁决的全部权限（服务端将其映射为超管用户 "default"）；需要按用户区分身份、限制写面/裁决权时，改用下方「多用户 token 身份（M9）」配置。另：token 若含 `+`，经 `?token=` 交换时需 URL 编码为 `%2B`（header/cookie 通道不受影响；推荐 `openssl rand -hex 32` 生成的 token 天然无此问题）。
+> **单 token vs 多用户**：`[server] auth_token` 为 bootstrap 超管通道——持有 token 即获得读写与审核裁决的全部权限（服务端将其映射为超管用户 "default"）；需要按用户区分身份、限制写面/裁决权时，由该超管经下方「用户账号管理（M15，users 表）」的接口建号分配（**账号入库，不再走配置文件**——旧 `[auth]` 配置段已移除，出现即启动报错）。另：token 若含 `+`，经 `?token=` 交换时需 URL 编码为 `%2B`（header/cookie 通道不受影响；服务端生成的用户 token 恒为 hex，天然无此问题）。
 
 LingTai 面向内网部署：**默认零鉴权**（内网信任期零迁移成本，M1 起现状行为不变）；跨网段暴露或不可信网络可达前，先开 Token 鉴权：
 
@@ -617,12 +612,13 @@ auth_token = "<长随机串>"   # 缺省不写 = 鉴权关闭；空串启动明�
   - cookie `lingtai_auth`——UI 专属（HttpOnly + SameSite=Lax；MCP 协议面不走 cookie）。
   - `?token=` 查询参数**仅是浏览器 UI 的换 cookie 流**（见下），不是 API 凭证通道——程序化客户端请一律走 header（误用 query token 的 API 请求得到 302+Set-Cookie 而非数据，fail-closed）。
 - **UI 登录流**（零 JS）：浏览器首次访问任意页被 302 到 `/login`（静态提示页，说明用法与 token 来源=serve 配置）；在任意页地址后带 `?token=<token>` 访问 → 验证通过即 Set-Cookie 并 302 回原页面（token 参数剥离、其余查询参数保留），本会话免带。POST 永不换 cookie（表单/JSON body 不会被 302 重放）——无凭证 POST 一律 401。
-- **token 生成**：`openssl rand -hex 32`（或等长随机 hex/base64url）。字符集限 ASCII 字母数字与 `-._~+/=`（M8-T3）：分号会截断 cookie 值致登录静默失败、空格/控制字符/非 ASCII 无法构造 Set-Cookie 头——含非法字符时**启动即明确报错**（配置错误不得静默，文案指引自助修复）。
+- **token 生成**：bootstrap 的 `auth_token` 用 `openssl rand -hex 32`（或等长随机 hex/base64url）自行生成。字符集限 ASCII 字母数字与 `-._~+/=`（M8-T3）：分号会截断 cookie 值致登录静默失败、空格/控制字符/非 ASCII 无法构造 Set-Cookie 头——含非法字符时**启动即明确报错**（配置错误不得静默，文案指引自助修复）。用户 token 由服务端生成（32 字节随机 → 64 位 hex，M15），字符集天然合规。
 - **token 存储**（凭证落点最小化）：
   - 客户端优先 `LINGTAI_TOKEN` 环境变量（不落盘；`lingtai config show` 对配置文件值展示为尾 4 位脱敏）；
   - 写入配置文件时（serve 的 `--config` / 客户端 `~/.lingtai/config.toml`）收紧为 `0600`（`chmod 600 <config>`——token 即凭证，文件权限按秘密对待）；
+  - **服务端只存哈希**（M15）：bootstrap token 常量时间内存比较不落库；用户 token 库内只存 `sha256(token)` hex（users 表唯一索引，等值查表），明文**永不落库/日志/事件**——建号/重置响应一次性返回，错过即只能重置。
   - 避免用 `lingtai config set auth_token <值>` 直接敲在命令行——完整 token 会进 shell 历史（`~/.zsh_history` 等）与进程列表；请用编辑器直改文件，或从受控密钥文件读入环境变量（`LINGTAI_TOKEN=$(cat /path/secret)`）。
-- **轮换**：token 只存于 serve 配置，改配置重启即生效；cookie 持有者随旧 token 失效被重新引导到 `/login`。轮换时机参考：初次向团队成员分发后（消除分发通道残留）、任何疑似泄漏后、以及下方 `?token=` 浏览器历史暴露的缓解。
+- **轮换**：bootstrap token 改 serve 配置重启即生效；用户 token 走 `POST /api/users/{u}/reset-token` **即时生效**（旧 token 立即 401，无需重启）——cookie 持有者随旧 token 失效被重新引导到 `/login`。轮换时机参考：初次向团队成员分发后（消除分发通道残留）、任何疑似泄漏后、以及下方 `?token=` 浏览器历史暴露的缓解。
 - **传输注意**：
   - token 明文 HTTP 仅限可信内网；跨网段请置于 TLS 反代（nginx/caddy 等）之后（`?token=` 与 Bearer 头均不构成链路加密）。TLS 反代场景建议由反代对下行 cookie 补 `Secure` 属性（覆写/追加）——本服务 cookie 缺省不带 `Secure` 是内网 http 兼容取舍（带上后内网 http 部署的浏览器会拒发 cookie）。
   - **本仓 `lingtai-serve` 自身无访问日志中间件**（不落任何请求 URL/查询串到磁盘），`?token=` 的服务端暴露面在**前置反代的访问日志**——部署反代时请对其访问日志脱敏 query string（如 nginx `map $request_uri` 重写 log 格式 / caddy 关闭或裁剪 access log），或限制日志读取面。
@@ -630,25 +626,38 @@ auth_token = "<长随机串>"   # 缺省不写 = 鉴权关闭；空串启动明�
 - **内网 → 跨网段演进路径**：①内网信任期零鉴权（现状，零迁移成本）→ ②内网开 token（本机制，token 走明文 HTTP 但网络面可信）→ ③跨网段/不可信网络可达时，前置 TLS 反代（链路加密）+ token（身份鉴别）+ 反代访问日志脱敏（防 `?token=` 落盘）三层叠加。①→②只改 serve 配置一行；②→③只加反代、不动 LingTai 配置——鉴权语义与客户端注入链两步均零改动。
 - **客户端注入**（M8）：凭证优先级 `LINGTAI_TOKEN` 环境变量 > `~/.lingtai/config.toml` 的 `[client] auth_token` > 不发送（未配置对鉴权关闭的服务端零影响）。CLI 全命令（save/search/get/index/gen/embed/watch/doctor）经统一收口注入 `Authorization: Bearer` + `X-Lingtai-Token` 双头；`lingtai local` 网关的 stdio 侧同链注入，http 反代为无凭证转发请求补 `X-Lingtai-Token`（下游自带凭证头则原样透传）；hooks 三脚本走 CLI 自动注入（session-end 直连 curl 显式带 `X-Lingtai-Token`）。`lingtai export` 本地直连数据目录、不经 REST，与 token 无关。`lingtai doctor` 附鉴权探测行：401+无 token 提示配置链 / 401+有 token 提示凭证被拒 / 2xx 报实际开关态。
 
-### 多用户 token 身份（M9）
+### 用户账号管理（M15：账号入库，users 表）
 
-单 token 之外，可为每个成员配一枚独立 token——服务端把呈递 token 解析为用户身份（`AuthContext{user, is_super}`），后续按用户做 scope 授权与操作审计（L4 治理）：
+多用户身份不再走配置文件（旧 `[auth] tokens`/`admins` 段**已移除**——serve 启动遇 `[auth]` 段即报错并附迁移指引，M15 起生效）。账号存库（迁移 v8，SQLite/PG 双后端同形）：`users(username 主键, token_hash 唯一, is_admin, created_at, disabled_at)`——token 库内只存 `sha256(token)` hex；`disabled_at` 非空即软禁用（凭证立即失效，行保留可再启用）。由超管统一创建与分配（**仅超管**可管用户，同 ACL 管理面的 v1 简化口径；无鉴权模式按信任态开放）：
 
-```toml
-[auth]
-admins = ["alice"]              # 超管用户名列表（旁路一切 scope 限制）
-
-[auth.tokens]                   # 键 = token（openssl rand -hex 32 生成），值 = username
-"9f2c1d40…（alice 的那枚）" = "alice"   # 值在 admins 列表内 → 超管
-"3b7e8a55…（bob 的那枚）"   = "bob"     # 不在列表 → 普通用户（按下方 ACL 判权限）
+```console
+# 建号（201 响应一次性返回 token——明文不再可见，错过只能重置）
+curl -X POST -H "Authorization: Bearer <超管token>" -H "Content-Type: application/json" \
+     -d '{"username":"bob","is_admin":false}' http://127.0.0.1:8420/api/users
+# → {"username":"bob","token":"<64位hex>"}
 ```
 
-- **两源合并**（R-M9-2）：`[server] auth_token` 与 `[auth] tokens` 可并存——前者恒映射**超管**用户 "default"（单 token 模式 = 一枚全权 token 的现状语义）；同一 token 两处重复配置 → **启动明确报错**。两源皆空 = 鉴权关闭（现状零漂移）。
-- **校验**：`[auth] tokens` 的键沿用 M8 token 字符集白名单（ASCII 字母数字与 `-._~+/=`，`openssl rand -hex 32` 天然合规）且须非空；**username 与 `admins` 条目走 username 白名单** `^[a-z0-9][a-z0-9_-]{0,31}$`（小写字母/数字开头，可含连字符与下划线，至多 32 字符——禁冒号/空格/大写/非 ASCII；冒号是 scope 定界符 `personal:<user>` 的注入面），违反任一启动即报错（配置错误不得静默；`admins` 为惰性配置时同样校验）。
-- **"default" 保留名**：`auth_token` 存在时 `[auth] tokens` 不得再配 username "default"（两枚 token 各映射一个 "default" = 身份歧义）——启动报错并指引改名；无 `auth_token` 时显式 "default" 用户合法（普通用户，超管与否看 admins）。
-- **生效方式**（R-M9-1）：凭据属部署层——改 serve 配置文件后**重启生效**，v1 不做数据库管理面；增删用户/轮换 token 与单 token 模式同一操作口径（改配置重启）。
-- **超管**：`admins` 列表用户与单 token 的 "default" 恒为超管（`is_super`），全 scope admin；普通 token 用户按下方「scope ACL 与权限模型」的默认策略 + ACL 行判定。
-- **客户端不变**：三通道（Bearer / `X-Lingtai-Token` / cookie）与 `?token=` 登录流照旧——每枚 token 对应一个用户，cookie 换取的是持有人自己的 token；`LINGTAI_TOKEN` env 注入链零改动（每成员各配各的 token）。
+| 端点 | 语义 |
+|---|---|
+| `GET /api/users` | 列表（username/is_admin/created_at/disabled_at，按 username 升序；**无 token_hash**） |
+| `POST /api/users` `{username, is_admin?}` | 建号 → 201 + `{username, token}`（token 服务端生成，一次性返回）；同名 409 |
+| `POST /api/users/{u}/reset-token` | 换新 token（旧 token 即时 401）→ `{username, token}` |
+| `POST /api/users/{u}/disable` / `enable` | 软禁用（认证即时失效）/ 启用（恢复路径，恒放行） |
+| `DELETE /api/users/{u}` | 物理删 + 该用户的 scope_acl 行级联清理（memories/events 软数据不动）→ 204 |
+
+- **最后超管锁死**（R-M15-4）：对最后一个 `is_admin=true` 的 users 行执行 disable/delete 一律 409 拒绝（enable 例外——恢复路径恒放行；reset 非移除路径恒允许）。bootstrap "default" 是配置身份不入 users 表 = 新库永远有兜底入口；库内至少保留一个超管行是账号体系完整性要求。锁死计数含已禁用的超管行。
+- **审计**：五类事件全落 `events`——`user.created` / `user.token_reset` / `user.disabled` / `user.enabled` / `user.deleted`（actor=操作超管 `human:<user>`；payload 只含目标 username，不含 token）。
+- **username 约束**：白名单 `^[a-z0-9][a-z0-9_-]{0,31}$` 沿用（禁冒号——scope 定界符注入面）；保留名 `default` 不可建（bootstrap 超管的固定身份名，占用会造成审计/scope 归属歧义）。
+- **认证路径**：每请求 token → sha256 → users 表等值查（`disabled_at IS NULL` 过滤）→ 身份（`is_admin` = 超管，旁路一切 scope ACL）；bootstrap token 命中 → 超管 "default"。三通道（Bearer / `X-Lingtai-Token` / cookie）与 `?token=` 登录流、401/403 语义、`/mcp` 多用户仅超管全部不变——只换了查表位置。
+- **users 表自愈**（M10-TA4 教义同 scope_acl）：版本账已记 v8 但表缺失（DROP 后重启）→ 重开/重连自动补建**空表**（info 日志）——账号不恢复，由 bootstrap 超管按下方 runbook 重建。
+- **客户端不变**：`LINGTAI_TOKEN` env 注入链零改动（每成员各配各的 token）。
+
+**从 `[auth]` 配置段迁移（runbook）**：旧配置段承载的账号不自动导入（账号由管理员显式重建，分配动作本身即是审计事件）——
+
+1. serve 配置保留/补上 `[server] auth_token`（bootstrap 超管），**删除 `[auth]` 段**（不删则启动报错，报错文案即本 runbook 指引）；
+2. 启动后以 bootstrap 超管登录 UI（`/?token=<bootstrap>`）或走 REST：`POST /api/users` 按旧 `[auth] tokens` 的 username 清单逐人建号（原 `admins` 列表内的建为 `is_admin=true`），把响应里一次性返回的 token 安全渠道分发给本人；
+3. 旧 `[auth]` 段的 token 自此失效（段已删）；成员各自更新 `LINGTAI_TOKEN` / `~/.lingtai/config.toml`；
+4. 原 `personal:<user>` / ACL 授权不受影响（scope_acl 独立成表，用户名不变即延续）。
 
 ### scope ACL 与权限模型（M9）
 
@@ -690,7 +699,7 @@ admins = ["alice"]              # 超管用户名列表（旁路一切 scope 限
 
 - `personal:<user>` → **私有**：仅本人 admin，其余已认证用户无任何权限；
 - `team:*`（及其余非 `personal:` 前缀的共享 scope）→ 已认证用户 reader（可读不可写）；
-- 超管（`admins` 列表 / 单 token 的 "default"）→ 全 scope admin（显式行也不降权）；
+- 超管（users 表 `is_admin` 行 / bootstrap 的 "default"）→ 全 scope admin（显式行也不降权）；
 - **单 token 或无鉴权部署 + 无 ACL 行 = 现状全权**（超管旁路一切 scope 限制，行为零漂移）。
 
 **管理面**（M9-T2 起可用；**仅超管**可管——v1 简化裁定，scope-admin 管理 ACL 留 L4 完整版）：
@@ -706,7 +715,7 @@ curl -X DELETE -H "Authorization: Bearer <超管token>" \
 
 Web UI `/acl` 页（顶部导航「ACL」链接，仅超管可见）：现有授权列表 + 逐行删除 + 新增/更新表单（303 PRG、零 JS，XSS 转义沿用）。非超管访问管理面 → 403（`{"error":"forbidden for scope acl as admin"}`）；无鉴权模式下管理面同既有端点开放（内网信任态）。
 
-**开鉴权/调整权限前先审计**：对已运行实例开启多用户鉴权、或调整 `admins`/ACL 前，先 `GET /api/acl` 过一遍全量授权行——确认没有意外授权（他人遗留的 writer/admin 行、拼错的 scope）。PUT 覆盖/DELETE 均幂等，可安全清理；无鉴权模式下该端点同样可读（信任态），升级前审计不留窗口。
+**开鉴权/调整权限前先审计**：对已运行实例开启多用户鉴权、或调整用户/ACL 前，先 `GET /api/acl` 过一遍全量授权行——确认没有意外授权（他人遗留的 writer/admin 行、拼错的 scope）。PUT 覆盖/DELETE 均幂等，可安全清理；无鉴权模式下该端点同样可读（信任态），升级前审计不留窗口。
 
 **配方示例**：
 
@@ -718,11 +727,11 @@ PUT /api/acl/team:eng  {"user":"bob",  "role":"writer"}   # 写入 + 编辑
 # personal:<user> 不落行 → 默认仅本人 admin（私有），无需逐人配置
 ```
 
-注意：ACL 的 `user` 须匹配身份配置里的 username（白名单同口径校验）；为不存在于 `[auth] tokens` 的用户名落行是惰性行（无 token 解析到它，不生效）。执行面（上表矩阵）自 M9-T3 起全端点生效：越权操作得 403（`{"error":"forbidden for scope <s> as <role>"}`；UI 面为同判 HTML 403 页），无鉴权/单 token 部署不受影响（信任态放行 / 恒超管——行为零漂移）。
+注意：ACL 的 `user` 须匹配 users 表里的 username（白名单同口径校验）；为尚未建号的用户名落行是惰性行（无 token 解析到它，建号后即生效）。执行面（上表矩阵）自 M9-T3 起全端点生效：越权操作得 403（`{"error":"forbidden for scope <s> as <role>"}`；UI 面为同判 HTML 403 页），无鉴权/单 token 部署不受影响（信任态放行 / 恒超管——行为零漂移）。
 
 **演进：跨部门/跨网段前检查单**（内网单团队 → 多部门共享、或不可信网络可达前逐项过）：
 
-1. **开多用户 token 身份**：`[auth] tokens` + `admins` 逐人配 token——弃用共享单 token（或至少认知：单 token = 持有者全员超管）；
+1. **开多用户 token 身份（M15 起走库）**：配 `[server] auth_token` 起 bootstrap 超管，`POST /api/users` 逐人建号（超管 `is_admin=true`）——弃用共享单 token（或至少认知：单 token = 持有者全员超管）；
 2. **审计存量授权**：`GET /api/acl` 过全量行（见上方「开鉴权前先审计」），清掉遗留/拼错的行；
 3. **按最小权限落 ACL**：默认策略已是最小（personal 私有、team 只读），写/裁决逐人显式授权（见上方配方示例）——不给"顺手 admin"；
 4. **认知跨库可见口径（M10 起）**：无 scope 的列表/检索已按行级可见谓词收口（personal 私有、team 可见、显式行分享）；`/api/stats` 仍为聚合全局门（计数与报告，无逐行正文）——需要彻底隔离统计面时再收敛该端点；

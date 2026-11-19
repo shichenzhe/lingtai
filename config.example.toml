@@ -11,20 +11,19 @@ bind = "0.0.0.0:8420"
 # openssl rand -hex 32；空串启动报错（配置错误不得静默）。详见 README 安全节。
 # auth_token = "change-me-openssl-rand-hex-32"
 
-# 多用户 token 身份（M9，整段可选——冻结契约：本文件零新增生效键，只注释
-# 示例；完整说明见 README「安全：Token 鉴权」节）。与 [server] auth_token
-# 两源并存：同 token 重复配置启动报错；auth_token 恒映射超管 "default"，
-# [auth.tokens] 用户按 admins 列表区分超管/普通。凭据属部署层：改配置
-# 重启生效（R-M9-1）。
-# [auth]
-# admins = ["alice"]          # 超管用户名列表（旁路一切 scope ACL）
-# [auth.tokens]               # 键 = token、值 = username（token 每用户
-# change-me-alice = "alice"   #   一枚：openssl rand -hex 32 生成，字符集
-# change-me-bob = "bob"       #   同 auth_token 白名单 [A-Za-z0-9-._~+/=]；username
-#                             #   走 ^[a-z0-9][a-z0-9_-]{0,31}$ 白名单）。
-#                             #   超管对应：admins 含 alice → 键 change-me-
-#                             #   alice 即超管凭据；bob 为普通用户（默认
-#                             #   personal:<user> 仅本人可写、team:* 只读）
+# 多用户账号（M9 起曾以 [auth] tokens/admins 配置段承载——**M15 已移除**：
+# 任何 [auth] 段（含空段）都会让 serve 启动报错）。账号现入库（users 表，
+# 迁移 v8），由 bootstrap 超管经管理接口统一创建与分配：
+#   1) 配好 [server] auth_token（bootstrap 超管，恒映射 "default"）并启动；
+#   2) curl -X POST -H "Authorization: Bearer <bootstrap>" -H "Content-Type: application/json" \
+#        -d '{"username":"alice","is_admin":false}' http://127.0.0.1:8420/api/users
+#      响应一次性返回该用户的 token（服务端生成，明文不落库）；超管账号
+#      同法建（is_admin=true——旁路一切 scope ACL）；
+#   3) 重置/禁用/启用/删除：POST /api/users/{u}/reset-token|disable|enable、
+#      DELETE /api/users/{u}（仅超管；最后一个超管行禁删）。
+# 从旧 [auth] tokens 迁移：按上法逐人重建账号（不自动导入），随后删除
+# 配置中的 [auth] 段。完整 runbook 与安全说明见 README「安全：Token 鉴权」
+# 节的用户管理小节。
 
 [storage]
 data_dir = "./data"
