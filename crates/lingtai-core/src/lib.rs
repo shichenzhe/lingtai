@@ -25,6 +25,7 @@ pub mod redact;
 pub mod sqlite;
 pub mod vector;
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -33,7 +34,7 @@ use anyhow::{Context, Result, anyhow};
 
 use crate::backend::{ScopeView, StoreBackend, VersionRow};
 use crate::index::{HitExplain, Indexer, MemFilter, SearchHit};
-use crate::model::{Memory, MemoryStatus, NewMemory};
+use crate::model::{Memory, MemoryStatus, NewEvent, NewMemory, TranscriptRecord};
 use crate::sqlite::SqliteStore;
 use crate::vector::{Embedder, Reranker, SearchWeights, recency_boost, rrf_fuse};
 
@@ -52,6 +53,16 @@ const RERANK_TOP: usize = 20;
 /// 在场）的两路 over-fetch recall 同以本上限钳——两路 recall 与纯 BM25
 /// 降级路候选窗同口径。
 const BM25_WEIGHT_WINDOW_CAP: usize = 200;
+
+/// M14 软失效联动的审计事件 kind（spec §12.10-2）：沿 events 表既有
+/// `<域>.<动作>` 命名风格（dream.encode / dream.audit / … / transcript）。
+const INVALIDATE_EVENT_KIND: &str = "memories.invalidated";
+/// 联动失效的系统身份（R-M14-2）：沿 human:/dream/sync: 惯例的 actor
+/// 常量——重捕获是 capture 子系统的机器行为，非人工编辑。
+const INVALIDATE_ACTOR: &str = "capture";
+/// 审计事件 payload 中 memory_ids 的截断上限（防大失效面撑爆 payload；
+/// 溢出条数以 `overflow` 计数字段补全信息量）。
+const INVALIDATE_EVENT_IDS_MAX: usize = 100;
 
 /// backfill 报告（[`Lingtai::backfill_embeddings`] 的产物，
 /// REST `POST /api/admin/embed-backfill` 原样透出）。
@@ -226,6 +237,79 @@ impl Lingtai {
     /// 版本链（version_no, actor, reason, at），按 version_no 升序。
     pub async fn versions_of(&self, id: &str) -> Result<Vec<VersionRow>> {
         self.store.list_versions(id).await
+    }
+
+    /// M14（spec §12.10-2，R-M14-2/R-M14-3）：会话回退的软失效联动——
+    /// Rewrite 重捕获后把旧 source 记忆批量置 conflict（Zep Fact
+    /// Invalidation 式软失效：不删除，版本链留完整快照可回滚）。
+    ///
+    /// 目标**双查询**（R-M14-3，并集去重）：
+    /// a) 精确旧格式 [`crate::model::legacy_transcript_source`]（由被替换
+    ///    旧记录构造，覆盖 M14 前存量产物，不迁移不受扰）；
+    /// b) 新格式前缀 `lt:t:<machine>:<session_id>:`（覆盖 M14 内容寻址
+    ///    产物，任意 hash16）。
+    /// 并集中 status ∈ {pending, active} 者逐条 [`Self::set_status`] 置
+    /// conflict（reason = `transcript rewritten: session re-captured
+    /// (machine=<m>, session=<s>)`，actor = `capture`；索引同步——conflict
+    /// 即时对检索不可见）；**已 conflict 跳过**（幂等——连续 Rewrite 重报
+    /// 不堆 memory_versions）；**archived 不动**。命中 > 0 落审计事件
+    /// [`INVALIDATE_EVENT_KIND`] 一条（payload：machine/session 标识 +
+    /// memory_ids 截断 [`INVALIDATE_EVENT_IDS_MAX`] + overflow 计数；
+    /// 零命中不落事件）。返回本次实际失效条数。
+    ///
+    /// **不含 Rewrite 判定与开关**：三态由
+    /// [`crate::backend::StoreBackend::upsert_transcript_tristate`] 返回，
+    /// `[dream] invalidate_on_rewrite = false` 时调用方（REST capture /
+    /// MCP mem_capture 接线面）持 Rewrite 判定不联动——本方法不被触达。
+    pub async fn invalidate_transcript_memories(&self, old: &TranscriptRecord) -> Result<usize> {
+        // 双查询（BTreeMap 按 id 去重并保 id 升序确定序）
+        let exact = crate::model::legacy_transcript_source(old);
+        let prefix = format!("lt:t:{}:{}:", old.machine, old.session_id);
+        let mut targets: BTreeMap<String, Memory> = BTreeMap::new();
+        for key in [&exact, &prefix] {
+            for m in self.store.memories_by_source_prefix(key).await? {
+                targets.insert(m.id.clone(), m);
+            }
+        }
+
+        let reason = format!(
+            "transcript rewritten: session re-captured (machine={}, session={})",
+            old.machine, old.session_id
+        );
+        let mut invalidated: Vec<String> = Vec::new();
+        for (id, m) in targets {
+            match m.status {
+                // 仅 pending/active 失效；conflict 跳过（幂等）、archived 不动
+                MemoryStatus::Pending | MemoryStatus::Active => {
+                    let mem = self
+                        .store
+                        .set_status(&id, MemoryStatus::Conflict, INVALIDATE_ACTOR, &reason)
+                        .await?;
+                    self.sync_index(&mem);
+                    invalidated.push(id);
+                }
+                MemoryStatus::Conflict | MemoryStatus::Archived => {}
+            }
+        }
+        if invalidated.is_empty() {
+            return Ok(0);
+        }
+        // 事件审计一条（payload 截断 100 + 溢出计数 + machine/session 标识）
+        let listed = invalidated.len().min(INVALIDATE_EVENT_IDS_MAX);
+        let payload = serde_json::json!({
+            "machine": old.machine,
+            "session": old.session_id,
+            "memory_ids": invalidated[..listed],
+            "overflow": invalidated.len() - listed,
+        });
+        self.store
+            .append_event(&NewEvent {
+                kind: INVALIDATE_EVENT_KIND.to_string(),
+                actor: INVALIDATE_ACTOR.to_string(),
+                payload,
+            })
+            .await?;
+        Ok(invalidated.len())
     }
 
     /// 索引单条同步：replace 失败仅告警（缓存可重建），不影响底账事实。
@@ -961,7 +1045,7 @@ mod tests {
     use std::sync::Arc;
 
     use crate::index::MemFilter;
-    use crate::model::{MemoryStatus, MemoryType, NewMemory};
+    use crate::model::{MemoryStatus, MemoryType, NewMemory, TranscriptRecord};
 
     use super::Lingtai;
 
@@ -1288,6 +1372,58 @@ mod tests {
         // 回滚到不存在的版本 → NotFound
         let err = lt.rollback(&m.id, 99, "human:hjx").await.unwrap_err();
         assert!(err.to_string().contains("99"), "{err:#}");
+    }
+
+    // ---- M14（spec §12.10-2）：软失效联动的事件载荷截断 ----
+
+    /// 大失效面：memory_ids 截断 100 + overflow 计数（R-M14-2）——105 条
+    /// pending 命中时 payload 只列前 100，溢出 5 条以计数补全；返回值仍是
+    /// 全量失效条数。双后端的状态翻转矩阵与幂等在 pg.rs 双后端参数化测试。
+    #[tokio::test]
+    async fn invalidate_transcript_memories_event_payload_truncates() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let old = TranscriptRecord {
+            id: "01jdz0aaaaaaaaaaaaaaaaaaaaaa".into(),
+            at: "2026-11-19T08:00:00.000000000Z".into(),
+            machine: "mac1".into(),
+            project: "p".into(),
+            session_id: "s-1".into(),
+            agent: "claude-code".into(),
+            content: "旧分支内容（已不存在于 transcripts 表——联动只按 old 记录构造查询键）".into(),
+        };
+        for i in 0..105 {
+            let mut m = nm(&format!("失效面条目 {i:03}：内容各异"));
+            m.status = MemoryStatus::Pending;
+            m.sources = vec![format!("lt:t:mac1:s-1:{i:016x}")];
+            lt.add(m).await.unwrap();
+        }
+
+        let n = lt.invalidate_transcript_memories(&old).await.unwrap();
+        assert_eq!(n, 105, "返回全量失效条数");
+
+        let payloads = lt
+            .store
+            .latest_event_payloads(&["memories.invalidated".to_string()])
+            .await
+            .unwrap();
+        let payload = payloads[0].1.as_ref().expect("payload 在场");
+        assert_eq!(
+            payload["memory_ids"].as_array().unwrap().len(),
+            100,
+            "截断 100"
+        );
+        assert_eq!(payload["overflow"], 5, "溢出计数");
+        assert_eq!(payload["machine"], "mac1");
+        assert_eq!(payload["session"], "s-1");
+        // 库内终态不受截断影响：105 条全数 conflict
+        let conflicts = lt
+            .store
+            .list_memories(None, Some(&MemoryStatus::Conflict), None, u32::MAX, 0)
+            .await
+            .unwrap()
+            .len();
+        assert_eq!(conflicts, 105, "截断只影响事件载荷，不影响失效本身");
     }
 }
 
@@ -3454,6 +3590,18 @@ mod hybrid_tests {
         }
         async fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
             crate::backend::StoreBackend::upsert_transcript(self.inner.as_ref(), t).await
+        }
+        // M14：trait 扩口（编译期强制补齐）——转发即可，三态判定与目标
+        // 查询由内层后端承担（本 mock 只注入 touch/list 两类失败）
+        async fn upsert_transcript_tristate(
+            &self,
+            t: &NewTranscript,
+        ) -> anyhow::Result<crate::backend::TranscriptUpsert> {
+            crate::backend::StoreBackend::upsert_transcript_tristate(self.inner.as_ref(), t).await
+        }
+        async fn memories_by_source_prefix(&self, prefix: &str) -> anyhow::Result<Vec<Memory>> {
+            crate::backend::StoreBackend::memories_by_source_prefix(self.inner.as_ref(), prefix)
+                .await
         }
         async fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>> {
             crate::backend::StoreBackend::get_transcript(self.inner.as_ref(), id).await

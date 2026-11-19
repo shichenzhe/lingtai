@@ -32,8 +32,8 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Row};
 
 use crate::backend::{
-    AclRow, GenCacheRow, KnnFilter, Role, ScopeSel, ScopeView, StatsCounts, StoreBackend,
-    TimeRange, VersionRow, ensure_acl_input,
+    AclRow, GenCacheRow, KnnFilter, ReplaceKind, Role, ScopeSel, ScopeView, StatsCounts,
+    StoreBackend, TimeRange, TranscriptUpsert, VersionRow, ensure_acl_input,
 };
 use crate::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
@@ -758,13 +758,36 @@ impl StoreBackend for PgStore {
     }
 
     /// 按 `(machine, session_id)` 先删后插（同一事务）：同会话只留最新一行，
-    /// 每次生成新 ULID。
+    /// 每次生成新 ULID。M14（spec §12.10-1）起为
+    /// [`Self::upsert_transcript_tristate`] 弃置 `replaced` 的薄壳。
     async fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
+        Ok(self.upsert_transcript_tristate(t).await?.record)
+    }
+
+    /// （M14，spec §12.10-1）三态形态的 upsert：同事务内先取同
+    /// (machine, session_id) 旧行，再照旧 DELETE+INSERT，返回旧记录与
+    /// [`ReplaceKind::classify`] 纯字节判定（无旧行 → `replaced = None`）。
+    /// 写路径与既有 [`Self::upsert_transcript`] 逐字一致。
+    async fn upsert_transcript_tristate(
+        &self,
+        t: &NewTranscript,
+    ) -> anyhow::Result<TranscriptUpsert> {
         let mut tx = self
             .pool
             .begin()
             .await
-            .context("begin tx for upsert_transcript")?;
+            .context("begin tx for upsert_transcript_tristate")?;
+        let old = sqlx::query(
+            "SELECT id, machine, project, session_id, agent, content, at
+             FROM transcripts WHERE machine = $1 AND session_id = $2",
+        )
+        .bind(&t.machine)
+        .bind(&t.session_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("fetch replaced transcript")?
+        .map(|r| row_to_transcript(&r))
+        .transpose()?;
         sqlx::query("DELETE FROM transcripts WHERE machine = $1 AND session_id = $2")
             .bind(&t.machine)
             .bind(&t.session_id)
@@ -788,7 +811,14 @@ impl StoreBackend for PgStore {
         .context("insert transcript")?;
         let rec = row_to_transcript(&row)?;
         tx.commit().await.context("commit upsert_transcript")?;
-        Ok(rec)
+        let replaced = old.map(|o| {
+            let kind = ReplaceKind::classify(&o.content, &t.content);
+            (o, kind)
+        });
+        Ok(TranscriptUpsert {
+            record: rec,
+            replaced,
+        })
     }
 
     /// 按 id 读取转录记录。
@@ -1305,6 +1335,24 @@ impl StoreBackend for PgStore {
             .collect()
     }
 
+    /// （M14，spec §12.10-2）sources 前缀命中的完整记忆行（按 id 升序）：
+    /// 软失效联动的目标查询口。前缀比较沿用 [`Self::memories_by_source`]
+    /// 的 `starts_with`（PG 文本前缀比较逐字节精确，参数化无注入面）；
+    /// EXISTS 半连接免 DISTINCT。
+    async fn memories_by_source_prefix(&self, prefix: &str) -> anyhow::Result<Vec<Memory>> {
+        let rows = sqlx::query(&format!(
+            "SELECT {MEMORY_COLS} FROM memories m
+             WHERE EXISTS (SELECT 1 FROM jsonb_array_elements_text(m.sources) AS je(val)
+                           WHERE starts_with(je.val, $1::text))
+             ORDER BY m.id ASC"
+        ))
+        .bind(prefix)
+        .fetch_all(&self.pool)
+        .await
+        .context("memories by source prefix")?;
+        rows.iter().map(row_to_memory).collect()
+    }
+
     /// 追加事件（payload 以 JSONB 落库），返回生成的 ULID id。
     async fn append_event(&self, e: &NewEvent) -> anyhow::Result<String> {
         let id = new_ulid();
@@ -1743,6 +1791,8 @@ fn percent_decode(s: &str) -> String {
 #[cfg(test)]
 mod dual_tests {
     use super::*;
+    use crate::Lingtai;
+    use crate::model::legacy_transcript_source;
     use crate::sqlite::SqliteStore;
     use std::sync::Arc;
 
@@ -1963,6 +2013,305 @@ mod dual_tests {
                 .unwrap()
                 .len();
             assert_eq!(count, 2, "[{name}] 不同 session 各留一行");
+        }
+    }
+
+    // ---- M14（spec §12.10-1）：替换三态双后端等价 ----
+
+    /// 首次 None / 同内容 Unchanged / 恰含前缀 Growth / 差一字节与收缩
+    /// Rewrite / 同 session 不同 machine 不构成替换——两后端逐 case 同判
+    /// （判定纯字节，由 [`ReplaceKind::classify`] 单源承担，此处锁 DAO 面
+    /// 的旧行读取与 (machine, session_id) 联合键）。
+    #[tokio::test]
+    async fn upsert_transcript_tristate_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            // 首次上传：replaced = None
+            let first = b
+                .upsert_transcript_tristate(&nt("s1", "内容甲"))
+                .await
+                .unwrap();
+            assert!(first.replaced.is_none(), "[{name}] 首次上传");
+
+            // 同内容 → Unchanged；旧记录 = 被删行本体（id/content/at 全同）
+            let same = b
+                .upsert_transcript_tristate(&nt("s1", "内容甲"))
+                .await
+                .unwrap();
+            let (old, kind) = same.replaced.expect("[{name}] 重报必有旧行");
+            assert_eq!(kind, ReplaceKind::Unchanged, "[{name}]");
+            assert_eq!(old.id, first.record.id, "[{name}] 旧记录 id");
+            assert_eq!(old.content, "内容甲", "[{name}] 旧记录 content");
+            assert_eq!(old.at, first.record.at, "[{name}] 旧记录 at");
+            assert_eq!(old.machine, "mac1", "[{name}] 旧记录 machine");
+
+            // 恰含前缀 → Growth；差一字节 → Rewrite；收缩 → Rewrite
+            let grown = b
+                .upsert_transcript_tristate(&nt("s1", "内容甲+续写"))
+                .await
+                .unwrap();
+            assert_eq!(
+                grown.replaced.as_ref().unwrap().1,
+                ReplaceKind::Growth,
+                "[{name}] 恰含前缀"
+            );
+            let rewritten = b
+                .upsert_transcript_tristate(&nt("s1", "内容甲+续些"))
+                .await
+                .unwrap();
+            assert_eq!(
+                rewritten.replaced.as_ref().unwrap().1,
+                ReplaceKind::Rewrite,
+                "[{name}] 末位差一字节（非追加）"
+            );
+            let shrunk = b
+                .upsert_transcript_tristate(&nt("s1", "内容"))
+                .await
+                .unwrap();
+            assert_eq!(
+                shrunk.replaced.as_ref().unwrap().1,
+                ReplaceKind::Rewrite,
+                "[{name}] 收缩（回退）"
+            );
+
+            // 同 session 不同 machine：不构成替换
+            let other_machine = NewTranscript {
+                machine: "mac2".into(),
+                ..nt("s1", "另一机器")
+            };
+            let other = b.upsert_transcript_tristate(&other_machine).await.unwrap();
+            assert!(other.replaced.is_none(), "[{name}] 联合键含 machine");
+        }
+    }
+
+    // ---- M14（spec §12.10-2）：memories_by_source_prefix 双后端等价 ----
+
+    /// 前缀命中返回完整行（含 status，按 id 升序）；数组任一元素命中即
+    /// 入选；前缀比较逐字节精确（大小写宽容的误命中面在两后端同为空）。
+    #[tokio::test]
+    async fn memories_by_source_prefix_rows_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let mut m1 = nm("新格式命中");
+            m1.sources = vec![
+                "other:src".into(),
+                format!("lt:t:mac1:s-1:{}", "ab".repeat(8)),
+            ];
+            let m1 = b.add_memory(&m1).await.unwrap();
+            let mut m2 = nm("pending 之外的状态也要能读回");
+            m2.status = MemoryStatus::Active;
+            m2.sources = vec![format!("lt:t:mac1:s-1:{}", "cd".repeat(8))];
+            let m2 = b.add_memory(&m2).await.unwrap();
+            let mut m3 = nm("大小写近失");
+            m3.sources = vec!["lt:t:mac1:S-1:deadbeefdeadbeef".into()];
+            b.add_memory(&m3).await.unwrap();
+
+            let rows = b.memories_by_source_prefix("lt:t:mac1:s-1:").await.unwrap();
+            assert_eq!(
+                rows.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+                vec![m1.id.clone(), m2.id.clone()],
+                "[{name}] 前缀命中按 id 升序，数组任一元素命中即入选"
+            );
+            assert_eq!(
+                rows[1].status,
+                MemoryStatus::Active,
+                "[{name}] 整行含 status"
+            );
+            assert_eq!(rows[1].body, "pending 之外的状态也要能读回", "[{name}]");
+
+            // 逐字节精确：大小写差异不命中（substr 等值 / starts_with 同口径）
+            let mixed = b.memories_by_source_prefix("lt:t:mac1:S-1:").await.unwrap();
+            assert_eq!(mixed.len(), 1, "[{name}] 大小写近失恰好命中自身键");
+            assert_eq!(mixed[0].body, "大小写近失");
+
+            // 与既有 id 口径同命中集
+            assert_eq!(
+                b.memories_by_source_prefix("lt:t:mac1:")
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|m| m.id.clone())
+                    .collect::<Vec<_>>(),
+                b.memories_by_source("lt:t:mac1:").await.unwrap(),
+                "[{name}] 与 memories_by_source 前缀语义一致"
+            );
+        }
+    }
+
+    // ---- M14（spec §12.10-2）：软失效联动门面（双后端等价） ----
+
+    /// 门面经 [`Lingtai::open_with_backend`] 挂真实后端：记忆四状态
+    /// （pending/active/conflict/archived）× 双查询格式（新格式前缀 /
+    /// 旧格式精确）翻转矩阵——仅 pending/active → conflict；conflict 跳过
+    /// 不堆版本链；archived 不动；无关会话/机器不受扰；事件审计一条。
+    #[tokio::test]
+    async fn invalidate_transcript_memories_matrix_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+                .await
+                .unwrap();
+
+            // 被替换旧记录（M14 前存量形态：任意旧行）
+            let first = b
+                .upsert_transcript_tristate(&nt("s-1", "旧分支内容"))
+                .await
+                .unwrap();
+            let old = first.record.clone();
+            let legacy = legacy_transcript_source(&old);
+
+            // 新格式前缀四状态 + 旧格式精确 pending + 无关前缀 active
+            let mut pending = nm("新格式 pending 应失效");
+            pending.sources = vec![format!("lt:t:mac1:s-1:{}", "aa".repeat(8))];
+            let pending = b.add_memory(&pending).await.unwrap();
+            let mut active = nm("新格式 active 应失效");
+            active.status = MemoryStatus::Active;
+            active.sources = vec![format!("lt:t:mac1:s-1:{}", "bb".repeat(8))];
+            let active = b.add_memory(&active).await.unwrap();
+            let mut conflict = nm("新格式 conflict 跳过");
+            conflict.status = MemoryStatus::Conflict;
+            conflict.sources = vec![format!("lt:t:mac1:s-1:{}", "cc".repeat(8))];
+            let conflict = b.add_memory(&conflict).await.unwrap();
+            let mut archived = nm("新格式 archived 不动");
+            archived.status = MemoryStatus::Archived;
+            archived.sources = vec![format!("lt:t:mac1:s-1:{}", "dd".repeat(8))];
+            let archived = b.add_memory(&archived).await.unwrap();
+            let mut legacy_pending = nm("旧格式精确 pending 应失效");
+            legacy_pending.sources = vec![legacy.clone()];
+            let legacy_pending = b.add_memory(&legacy_pending).await.unwrap();
+            let mut other_session = nm("其它会话不受扰");
+            other_session.status = MemoryStatus::Active;
+            other_session.sources = vec![format!("lt:t:mac1:s-2:{}", "ee".repeat(8))];
+            let other_session = b.add_memory(&other_session).await.unwrap();
+
+            let n = lt.invalidate_transcript_memories(&old).await.unwrap();
+            assert_eq!(n, 3, "[{name}] pending+active（新格式）+ 旧格式 pending");
+
+            // 逐条断言终态与版本链
+            async fn expect(
+                b: &Arc<dyn StoreBackend>,
+                lt: &Lingtai,
+                name: &str,
+                id: &str,
+                status: MemoryStatus,
+                versions: usize,
+            ) {
+                let m = b.get_memory_quiet(id).await.unwrap().unwrap();
+                assert_eq!(m.status, status, "[{name}] {id} 终态");
+                assert_eq!(
+                    lt.versions_of(id).await.unwrap().len(),
+                    versions,
+                    "[{name}] {id} 版本链行数"
+                );
+            }
+            expect(b, &lt, name, &pending.id, MemoryStatus::Conflict, 1).await;
+            expect(b, &lt, name, &active.id, MemoryStatus::Conflict, 1).await;
+            expect(b, &lt, name, &conflict.id, MemoryStatus::Conflict, 0).await;
+            expect(b, &lt, name, &archived.id, MemoryStatus::Archived, 0).await;
+            expect(b, &lt, name, &legacy_pending.id, MemoryStatus::Conflict, 1).await;
+            expect(b, &lt, name, &other_session.id, MemoryStatus::Active, 0).await;
+
+            // 失效快照的 reason/actor 按 R-M14-2
+            let v = lt.versions_of(&pending.id).await.unwrap();
+            assert_eq!(v[0].1, "capture", "[{name}] actor");
+            assert_eq!(
+                v[0].2.as_deref(),
+                Some(
+                    format!(
+                        "transcript rewritten: session re-captured (machine={}, session={})",
+                        "mac1", "s-1"
+                    )
+                    .as_str()
+                ),
+                "[{name}] reason"
+            );
+
+            // 事件审计一条（零漂移面之外的新增面；kind/actor/payload）
+            let payloads = b
+                .latest_event_payloads(&["memories.invalidated".to_string()])
+                .await
+                .unwrap();
+            assert_eq!(payloads.len(), 1, "[{name}]");
+            let payload = payloads[0].1.as_ref().expect("[{name}] payload 在场");
+            assert_eq!(payload["machine"], "mac1", "[{name}]");
+            assert_eq!(payload["session"], "s-1", "[{name}]");
+            assert_eq!(payload["overflow"], 0, "[{name}] 无溢出");
+            let ids = payload["memory_ids"].as_array().unwrap();
+            assert_eq!(ids.len(), 3, "[{name}] 失效条目全列");
+            for id in [&pending.id, &active.id, &legacy_pending.id] {
+                assert!(
+                    ids.iter().any(|v| v.as_str() == Some(id.as_str())),
+                    "[{name}] {id} 在事件 payload"
+                );
+            }
+        }
+    }
+
+    /// 幂等（R-M14-2）：连续两次联动重报，第二次返回 0、版本链行数不增、
+    /// 不再落第二条事件；旧格式近失（差 id/差日期）不受扰——精确键语义。
+    #[tokio::test]
+    async fn invalidate_transcript_memories_idempotent_and_legacy_exact() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+                .await
+                .unwrap();
+            let first = b
+                .upsert_transcript_tristate(&nt("s-1", "旧分支内容"))
+                .await
+                .unwrap();
+            let old = first.record.clone();
+            let legacy = legacy_transcript_source(&old);
+
+            let mut m = nm("旧格式 pending");
+            m.sources = vec![legacy.clone()];
+            let m = b.add_memory(&m).await.unwrap();
+            // 旧格式近失：同 machine 差 id / 差一位日期
+            let mut near_id = nm("旧格式近失：差 id");
+            near_id.sources = vec![format!(
+                "lt:t:mac1:{}:{}",
+                old.at.split('T').next().unwrap(),
+                "01jdz0zzzzzzzzzzzzzzzzzzzz"
+            )];
+            let near_id = b.add_memory(&near_id).await.unwrap();
+            let mut near_date = nm("旧格式近失：差日期");
+            near_date.sources = vec![format!("lt:t:mac1:2026-01-01:{}", old.id)];
+            let near_date = b.add_memory(&near_date).await.unwrap();
+
+            let n1 = lt.invalidate_transcript_memories(&old).await.unwrap();
+            let v1 = lt.versions_of(&m.id).await.unwrap().len();
+            let n2 = lt.invalidate_transcript_memories(&old).await.unwrap();
+            let v2 = lt.versions_of(&m.id).await.unwrap().len();
+            assert_eq!((n1, n2), (1, 0), "[{name}] 第二次联动零命中");
+            assert_eq!((v1, v2), (1, 1), "[{name}] 版本链不堆（幂等铁则）");
+            assert_eq!(
+                b.get_memory_quiet(&near_id.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                MemoryStatus::Pending,
+                "[{name}] 旧格式近失（差 id）不受扰"
+            );
+            assert_eq!(
+                b.get_memory_quiet(&near_date.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                MemoryStatus::Pending,
+                "[{name}] 旧格式近失（差日期）不受扰"
+            );
+
+            // 事件恰一条（第二次幂等轮不落）
+            let events = b.list_recent_events(10).await.unwrap();
+            let count = events
+                .iter()
+                .filter(|(_, kind, _, _)| kind == "memories.invalidated")
+                .count();
+            assert_eq!(count, 1, "[{name}] 幂等轮不落第二条事件");
         }
     }
 

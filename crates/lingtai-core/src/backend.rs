@@ -383,6 +383,45 @@ pub struct GenCacheRow {
     pub updated_at: String,
 }
 
+/// M14 替换三态（spec §12.10-1，R-M14-1）：同 (machine, session_id)
+/// 重捕获时新旧行内容的纯字节判定，无启发式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplaceKind {
+    /// 内容逐字节相同（同内容重报）。
+    Unchanged,
+    /// 新内容以旧内容为前缀（会话续写）。
+    Growth,
+    /// 其余一切（回退/收缩/分叉/改写）——唯一触发软失效联动的态
+    /// （spec §12.10-2；Unchanged/Growth 不失效不重编码联动）。
+    Rewrite,
+}
+
+impl ReplaceKind {
+    /// 纯字节三态判定：等值优先（同串同时是前缀，须先判等）→
+    /// [`Self::Unchanged`]；new 以 old 为前缀 → [`Self::Growth`]；
+    /// 其余（含收缩——old 不再是 new 的前缀）→ [`Self::Rewrite`]。
+    pub fn classify(old: &str, new: &str) -> Self {
+        if old == new {
+            Self::Unchanged
+        } else if new.starts_with(old) {
+            Self::Growth
+        } else {
+            Self::Rewrite
+        }
+    }
+}
+
+/// [`StoreBackend::upsert_transcript_tristate`] 的返回（M14，
+/// spec §12.10-1）：新落库记录（与 [`StoreBackend::upsert_transcript`]
+/// 同语义产物）+ 被替换旧记录与三态判定——同 (machine, session_id)
+/// 无旧行（首次上传）时 `replaced = None`。捕获路径持 `Rewrite` 判定
+/// 调 [`crate::Lingtai::invalidate_transcript_memories`] 执行软失效联动。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscriptUpsert {
+    pub record: TranscriptRecord,
+    pub replaced: Option<(TranscriptRecord, ReplaceKind)>,
+}
+
 /// 存储后端（M3：SQLite 内置缺省 / PG 团队部署约定）。
 ///
 /// 语义约定随方法逐字保留自 SQLite 版：ID 小写 ULID；时间戳 RFC3339 UTC
@@ -493,6 +532,17 @@ pub trait StoreBackend: Send + Sync {
     /// 按 `(machine, session_id)` 先删后插（同一事务）：同会话多次上传全量
     /// 只留最新一行，且每次生成新 ULID。
     async fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord>;
+
+    /// （M14，spec §12.10-1）三态形态的 [`Self::upsert_transcript`]：写路径
+    /// 与返回的新记录逐字同语义，额外返回被替换旧记录与替换判定
+    /// （[`ReplaceKind::classify`]，纯字节）——捕获路径据此在 Rewrite 时
+    /// 执行软失效联动（[`crate::Lingtai::invalidate_transcript_memories`]）。
+    /// 既有 [`Self::upsert_transcript`] 是本方法弃置 `replaced` 的薄壳
+    /// （签名冻结，既有调用面零漂移）。
+    async fn upsert_transcript_tristate(
+        &self,
+        t: &NewTranscript,
+    ) -> anyhow::Result<TranscriptUpsert>;
 
     /// 按 id 读取转录记录。
     async fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>>;
@@ -610,6 +660,13 @@ pub trait StoreBackend: Send + Sync {
     /// sources 数组中存在以 `prefix` 开头元素的记忆 id 列表（按 id 升序）。
     async fn memories_by_source(&self, prefix: &str) -> anyhow::Result<Vec<String>>;
 
+    /// （M14，spec §12.10-2）sources 数组中存在以 `prefix` 开头元素的
+    /// **完整记忆行**（按 id 升序）——软失效联动的目标查询口。与
+    /// [`Self::memories_by_source`] 同一前缀语义（SQLite substr 等值 /
+    /// PG `starts_with`，逐字节精确，无 LIKE 大小写宽容——M10-B 先例），
+    /// 但返回整行（含 status）供调用方按状态过滤，免 N+1 回读。
+    async fn memories_by_source_prefix(&self, prefix: &str) -> anyhow::Result<Vec<Memory>>;
+
     /// 追加事件（payload 序列化为 JSON 字符串），返回生成的 ULID id。
     async fn append_event(&self, e: &NewEvent) -> anyhow::Result<String>;
 
@@ -679,6 +736,48 @@ pub trait StoreBackend: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- M14（spec §12.10-1，R-M14-1）：替换三态纯字节判定 ----
+
+    /// 判定矩阵：等值 = Unchanged（同串也是前缀，等值优先）；恰含前缀 =
+    /// Growth；差一字节/收缩/中插/分叉 = Rewrite。双后端行为等价由
+    /// upsert_transcript_tristate 参数化测试锁定（sqlite.rs / pg.rs）。
+    #[test]
+    fn replace_kind_classify_byte_exact() {
+        // 逐字节相同 → Unchanged
+        assert_eq!(ReplaceKind::classify("abc", "abc"), ReplaceKind::Unchanged);
+        assert_eq!(ReplaceKind::classify("", ""), ReplaceKind::Unchanged);
+        assert_eq!(
+            ReplaceKind::classify("会话", "会话"),
+            ReplaceKind::Unchanged
+        );
+        // new 恰以 old 为前缀 → Growth（续写；空旧串是新串前缀同理）
+        assert_eq!(ReplaceKind::classify("abc", "abcdef"), ReplaceKind::Growth);
+        assert_eq!(ReplaceKind::classify("", "x"), ReplaceKind::Growth);
+        assert_eq!(
+            ReplaceKind::classify("会话", "会话续写"),
+            ReplaceKind::Growth
+        );
+        // 其余一切 → Rewrite：差一字节
+        assert_eq!(
+            ReplaceKind::classify("abcdef", "abcdeX"),
+            ReplaceKind::Rewrite
+        );
+        // 收缩（回退）：old 不再是 new 的前缀
+        assert_eq!(ReplaceKind::classify("abcdef", "abc"), ReplaceKind::Rewrite);
+        // 中插（前缀关系断裂）
+        assert_eq!(
+            ReplaceKind::classify("abcdef", "abcXdef"),
+            ReplaceKind::Rewrite
+        );
+        // 多字节字符集下同口径（字节前缀 = 字符前缀）
+        assert_eq!(
+            ReplaceKind::classify("会话甲", "会话乙"),
+            ReplaceKind::Rewrite
+        );
+        // 大小写敏感（逐字节，非 ASCII 大小写宽容）
+        assert_eq!(ReplaceKind::classify("Abc", "abc"), ReplaceKind::Rewrite);
+    }
 
     /// M11（R-M11-2）：尾星 → 前缀；纯星/空前缀 → Invalid；无星 → 精确。
     /// matches 与三面（SQL substr / 索引 / knn）同语义（双后端参数化

@@ -22,8 +22,8 @@ use anyhow::Context as _;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::backend::{
-    AclRow, GenCacheRow, Role, ScopeSel, ScopeView, StatsCounts, StoreBackend, TimeRange,
-    VersionRow, ensure_acl_input,
+    AclRow, GenCacheRow, ReplaceKind, Role, ScopeSel, ScopeView, StatsCounts, StoreBackend,
+    TimeRange, TranscriptUpsert, VersionRow, ensure_acl_input,
 };
 use crate::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
@@ -776,11 +776,33 @@ impl SqliteStore {
     /// 只留最新一行，且每次生成新 ULID（不用 `INSERT OR REPLACE`——保持新 id 语义，
     /// T4 按 sources 中 transcript id 幂等判重，见裁定 R-M2-3）。capture 服务端
     /// 去重的写入点（防旧版 Stop hook / PreCompact 期间的重复上传）。
+    ///
+    /// M14（spec §12.10-1）起为 [`SqliteStore::upsert_transcript_tristate`]
+    /// 弃置 `replaced` 的薄壳（既有调用面零漂移）。
     pub(crate) fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
+        Ok(self.upsert_transcript_tristate(t)?.record)
+    }
+
+    /// （M14，spec §12.10-1）三态形态的 upsert：同事务内先取同
+    /// (machine, session_id) 旧行，再照旧 DELETE+INSERT，返回旧记录与
+    /// [`ReplaceKind::classify`] 纯字节判定（无旧行——首次上传——
+    /// `replaced = None`）。写路径与既有 [`SqliteStore::upsert_transcript`]
+    /// 逐字一致（先删后插、每次新 ULID）。
+    pub(crate) fn upsert_transcript_tristate(
+        &self,
+        t: &NewTranscript,
+    ) -> anyhow::Result<TranscriptUpsert> {
         let id = new_ulid();
         let at = now_rfc3339();
         let mut conn = self.inner.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        let old = tx
+            .prepare(
+                "SELECT id, machine, project, session_id, agent, content, at
+                 FROM transcripts WHERE machine = ?1 AND session_id = ?2",
+            )?
+            .query_row(params![t.machine, t.session_id], row_to_transcript)
+            .optional()?;
         tx.execute(
             "DELETE FROM transcripts WHERE machine = ?1 AND session_id = ?2",
             params![t.machine, t.session_id],
@@ -799,7 +821,7 @@ impl SqliteStore {
             ],
         )?;
         tx.commit()?;
-        Ok(TranscriptRecord {
+        let record = TranscriptRecord {
             id,
             at,
             machine: t.machine.clone(),
@@ -807,7 +829,12 @@ impl SqliteStore {
             session_id: t.session_id.clone(),
             agent: t.agent.clone(),
             content: t.content.clone(),
-        })
+        };
+        let replaced = old.map(|o| {
+            let kind = ReplaceKind::classify(&o.content, &t.content);
+            (o, kind)
+        });
+        Ok(TranscriptUpsert { record, replaced })
     }
 
     /// 按 id 读取转录记录。
@@ -1317,6 +1344,22 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// （M14，spec §12.10-2）sources 前缀命中的完整记忆行（按 id 升序）：
+    /// 软失效联动的目标查询口。前缀比较沿用 [`SqliteStore::memories_by_source`]
+    /// 的 substr 等值形态（取字符窗 + BINARY 逐字节等值——不用 LIKE：SQLite
+    /// LIKE 对 ASCII 大小写不敏感，M10-B 教训）；EXISTS 半连接免 DISTINCT。
+    pub(crate) fn memories_by_source_prefix(&self, prefix: &str) -> anyhow::Result<Vec<Memory>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_COLS} FROM memories m
+             WHERE EXISTS (SELECT 1 FROM json_each(m.sources) je
+                           WHERE substr(je.value, 1, length(?1)) = ?1)
+             ORDER BY m.id ASC"
+        ))?;
+        let rows = stmt.query_map(params![prefix], row_to_memory)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// 追加事件（payload 序列化为 JSON 字符串），返回生成的 ULID id。
     pub(crate) fn append_event(&self, e: &NewEvent) -> anyhow::Result<String> {
         let id = new_ulid();
@@ -1585,6 +1628,15 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.upsert_transcript(&t)).await
     }
 
+    async fn upsert_transcript_tristate(
+        &self,
+        t: &NewTranscript,
+    ) -> anyhow::Result<TranscriptUpsert> {
+        let store = self.clone();
+        let t = t.clone();
+        on_blocking_pool(move || store.upsert_transcript_tristate(&t)).await
+    }
+
     async fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>> {
         let store = self.clone();
         let id = id.to_string();
@@ -1740,6 +1792,12 @@ impl StoreBackend for SqliteStore {
         let store = self.clone();
         let prefix = prefix.to_string();
         on_blocking_pool(move || store.memories_by_source(&prefix)).await
+    }
+
+    async fn memories_by_source_prefix(&self, prefix: &str) -> anyhow::Result<Vec<Memory>> {
+        let store = self.clone();
+        let prefix = prefix.to_string();
+        on_blocking_pool(move || store.memories_by_source_prefix(&prefix)).await
     }
 
     async fn append_event(&self, e: &NewEvent) -> anyhow::Result<String> {
@@ -2104,6 +2162,123 @@ mod tests {
         s.upsert_transcript(&nt("s1", "a")).unwrap();
         s.upsert_transcript(&nt("s2", "b")).unwrap();
         assert_eq!(transcript_count(&s), 2, "不同 session 各留一行");
+    }
+
+    // ---- M14（spec §12.10-1）：替换三态判定（R-M14-1）----
+
+    /// 首次上传 replaced=None；同内容 Unchanged（旧行原样返回）；恰含
+    /// 前缀 Growth；差一字节/收缩 Rewrite；同 session 不同 machine 不构成
+    /// 替换。旧行的 at/content 与库中被删行一致（判定输入是真实旧行）。
+    #[test]
+    fn upsert_transcript_tristate_classifies_replace() {
+        let s = tmp_store();
+        // 首次上传：无旧行
+        let first = s.upsert_transcript_tristate(&nt("s1", "内容甲")).unwrap();
+        assert!(first.replaced.is_none(), "首次上传 replaced = None");
+        assert_eq!(first.record.id.len(), 26);
+
+        // 同内容重报 → Unchanged；返回的旧记录 = 被替换行本体
+        let same = s.upsert_transcript_tristate(&nt("s1", "内容甲")).unwrap();
+        let (old, kind) = same.replaced.expect("同会话重报必有旧行");
+        assert_eq!(kind, ReplaceKind::Unchanged);
+        assert_eq!(old.id, first.record.id, "旧记录 id = 被删行");
+        assert_eq!(old.content, "内容甲");
+        assert_eq!(old.at, first.record.at, "旧记录 at = 被删行落库时刻");
+        assert_eq!(old.machine, "mac1");
+
+        // 恰含前缀（续写）→ Growth
+        let grown = s
+            .upsert_transcript_tristate(&nt("s1", "内容甲+续写"))
+            .unwrap();
+        assert_eq!(
+            grown.replaced.as_ref().unwrap().1,
+            ReplaceKind::Growth,
+            "new.starts_with(old) = Growth"
+        );
+
+        // 差一字节（末位改写，非追加）→ Rewrite
+        let rewritten = s
+            .upsert_transcript_tristate(&nt("s1", "内容甲+续些"))
+            .unwrap();
+        assert_eq!(
+            rewritten.replaced.as_ref().unwrap().1,
+            ReplaceKind::Rewrite,
+            "末位差一字节 = Rewrite（非前缀）"
+        );
+
+        // 收缩（回退）→ Rewrite（old 不再是 new 的前缀）
+        let shrunk = s.upsert_transcript_tristate(&nt("s1", "内容")).unwrap();
+        assert_eq!(shrunk.replaced.as_ref().unwrap().1, ReplaceKind::Rewrite);
+
+        // 同 session 不同 machine：另一行存在，不构成替换
+        let other = s
+            .upsert_transcript_tristate(&NewTranscript {
+                machine: "mac2".into(),
+                project: "p".into(),
+                session_id: "s1".into(),
+                agent: "claude-code".into(),
+                content: "另一机器同会话".into(),
+            })
+            .unwrap();
+        assert!(other.replaced.is_none(), "(machine, session_id) 联合判重");
+
+        // 三态路径后库内仍只留最新一行
+        let latest = s.upsert_transcript_tristate(&nt("s1", "终态")).unwrap();
+        assert_eq!(transcript_count(&s), 2, "mac1/s1 与 mac2/s1 各一行");
+        let got = s.get_transcript(&latest.record.id).unwrap().unwrap();
+        assert_eq!(got.content, "终态");
+    }
+
+    /// （M14，spec §12.10-2）前缀查询返回完整行（含 status，按 id 升序）；
+    /// 与既有 memories_by_source 同命中集；数组任一元素命中即整行入选。
+    #[test]
+    fn memories_by_source_prefix_returns_rows_with_status() {
+        let s = tmp_store();
+        let mut m1 = nm("新格式命中");
+        m1.sources = vec![
+            "other:src".into(),
+            format!("lt:t:mac1:s-1:{}", "ab".repeat(8)),
+        ];
+        let m1 = s.add_memory(&m1).unwrap();
+        let mut m2 = nm("旧格式精确命中");
+        m2.sources = vec!["lt:t:mac1:2026-11-19:01jdexample0000000000000".into()];
+        let m2 = s.add_memory(&m2).unwrap();
+        let mut m3 = nm("无关来源");
+        m3.sources = vec!["lt:t:mac2:s-1:deadbeefdeadbeef".into()];
+        s.add_memory(&m3).unwrap();
+
+        let rows = s
+            .memories_by_source_prefix("lt:t:mac1:s-1:")
+            .unwrap()
+            .iter()
+            .map(|m| m.id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            vec![m1.id.clone()],
+            "仅新格式前缀命中（含多元素数组）"
+        );
+
+        let rows = s
+            .memories_by_source_prefix("lt:t:mac1:2026-11-19:01jdexample0000000000000")
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, m2.id);
+        assert_eq!(rows[0].status, MemoryStatus::Pending, "返回整行含 status");
+        assert_eq!(rows[0].body, "旧格式精确命中");
+
+        // 与既有 id 口径同命中集（宽前缀下三行全中）
+        let ids = s.memories_by_source_prefix("lt:t:").unwrap();
+        assert_eq!(
+            ids.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            s.memories_by_source("lt:t:").unwrap(),
+            "前缀语义与 memories_by_source 一致"
+        );
+        assert_eq!(
+            ids.len(),
+            3,
+            "lt:t: 宽前缀三行全中（machine 维度由查询键收窄）"
+        );
     }
 
     #[test]
