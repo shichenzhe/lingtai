@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use lingtai_core::Lingtai;
+use lingtai_core::model::{MemoryStatus, MemoryType};
 use lingtai_mcp::{AddMemoryRequest, CaptureEvent, DirectBackend, MemoryBackend, MemoryDto};
 
 #[tokio::test]
@@ -274,5 +275,148 @@ async fn direct_search_uses_hybrid_vector_recall() {
     assert!(
         found.iter().any(|x| x.id == a.id),
         "mem_search 走 hybrid：与 REST 一致经向量路召回 A"
+    );
+}
+
+// ---- M14（spec §12.10-2，Task B）：Rewrite 重捕获的软失效联动（direct 面）----
+
+fn transcript_event(machine: &str, session_id: &str, content: &str) -> CaptureEvent {
+    CaptureEvent {
+        kind: "transcript".into(),
+        payload: serde_json::json!({
+            "machine": machine, "project": "lingtai",
+            "session_id": session_id, "agent": "claude-code", "content": content
+        }),
+    }
+}
+
+/// 一条 active episodic，sources 指向给定会话的新格式内容寻址指针。
+async fn session_memory(
+    lt: &Lingtai,
+    machine: &str,
+    session_id: &str,
+) -> lingtai_core::model::Memory {
+    lt.add(NewMemory {
+        type_: MemoryType::Episodic,
+        scope: "personal:hjx".into(),
+        title: Some("旧分支记忆".into()),
+        body: "回退前的会话决策记忆。".into(),
+        confidence: 0.5,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![format!("lt:t:{machine}:{session_id}:{}", "ab".repeat(8))],
+    })
+    .await
+    .unwrap()
+}
+
+/// Rewrite 重捕获（非前缀）→ 旧 source 记忆软失效（conflict + 审计事件）；
+/// 首次归档与 Growth/Unchanged 不联动（spec：增长交给 merge，同内容 NOOP）。
+#[tokio::test]
+async fn capture_rewrite_soft_invalidates_session_memories() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend {
+        lt: lt.clone(),
+        default_scope: "personal:hjx".into(),
+    };
+    let m = session_memory(&lt, "mac-9", "s-9").await;
+
+    // 首次归档（无旧行）：不联动
+    b.capture(transcript_event("mac-9", "s-9", "分支甲的会话流水"))
+        .await
+        .unwrap();
+    assert_eq!(
+        lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active,
+        "首次归档无替换，不联动"
+    );
+
+    // Growth（旧内容是新内容的前缀）：如实判定但不联动
+    b.capture(transcript_event("mac-9", "s-9", "分支甲的会话流水+续写"))
+        .await
+        .unwrap();
+    assert_eq!(
+        lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active,
+        "Growth 不联动（增长语义交给 merge 兜底）"
+    );
+
+    // Unchanged（逐字节相同）：全链路 NOOP
+    b.capture(transcript_event("mac-9", "s-9", "分支甲的会话流水+续写"))
+        .await
+        .unwrap();
+    assert_eq!(
+        lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
+
+    // Rewrite（回退/分叉）：软失效联动
+    b.capture(transcript_event("mac-9", "s-9", "回退后的另一分支流水"))
+        .await
+        .unwrap();
+    let got = lt.store.get_memory(&m.id).await.unwrap().unwrap();
+    assert_eq!(
+        got.status,
+        MemoryStatus::Conflict,
+        "Rewrite 重捕获后旧 source 记忆置 conflict（不删除）"
+    );
+    assert_eq!(got.body, m.body, "正文不动（仅状态位）");
+    // 审计事件一条（actor=capture；payload 列失效 memory_id）
+    let events = lt.store.list_recent_events(10).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|(_, kind, actor, _)| kind == "memories.invalidated" && actor == "capture"),
+        "联动落 memories.invalidated 事件（actor=capture）"
+    );
+    let payloads = lt
+        .store
+        .latest_event_payloads(&["memories.invalidated".to_string()])
+        .await
+        .unwrap();
+    let payload = payloads
+        .iter()
+        .find(|(kind, _)| kind == "memories.invalidated")
+        .and_then(|(_, p)| p.as_ref())
+        .expect("联动事件 payload 在位");
+    assert!(
+        payload.get("memory_ids").unwrap().to_string().contains(&m.id),
+        "事件 payload 列出失效 memory_id：{payload}"
+    );
+}
+
+/// `[dream] invalidate_on_rewrite = false`（经门面注入）：Rewrite 只判定
+/// 不联动——开关语义对 MCP direct 面同样生效。
+#[tokio::test]
+async fn capture_rewrite_respects_invalidate_on_rewrite_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    lt.set_invalidate_on_rewrite(false);
+    let b = DirectBackend {
+        lt: lt.clone(),
+        default_scope: "personal:hjx".into(),
+    };
+    let m = session_memory(&lt, "mac-9", "s-off").await;
+
+    b.capture(transcript_event("mac-9", "s-off", "分支甲流水"))
+        .await
+        .unwrap();
+    b.capture(transcript_event("mac-9", "s-off", "另一分支流水"))
+        .await
+        .unwrap();
+    assert_eq!(
+        lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active,
+        "开关关：Rewrite 只判定不联动"
+    );
+    assert!(
+        !lt.store
+            .list_recent_events(10)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(_, kind, _, _)| kind == "memories.invalidated"),
+        "开关关：不落联动事件"
     );
 }

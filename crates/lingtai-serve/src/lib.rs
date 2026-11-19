@@ -689,6 +689,16 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     lt.set_search_weights(weights);
     // RRF 融合常数（M12，[search] rrf_k）：缺省 60，注入覆盖（eval 扫参通路）
     lt.set_rrf_k(cfg.search.rrf_k());
+    // M14（spec §12.10-4）：Rewrite 软失效联动开关注入 core 门面——capture
+    // 两面（REST /api/capture 与 MCP mem_capture 直连）同经
+    // Lingtai::capture_transcript 消费；缺省 true（零注入即缺省开）
+    lt.set_invalidate_on_rewrite(cfg.dream.invalidate_on_rewrite);
+    if !cfg.dream.invalidate_on_rewrite {
+        tracing::info!(
+            "M14 rewrite soft-invalidation disabled ([dream] invalidate_on_rewrite = false): \
+             Rewrite re-captures classify but do not invalidate session memories"
+        );
+    }
     if weights.all_disabled() {
         tracing::warn!("[search] 加权全 0：recency/confidence 因子关闭（原始 RRF/BM25 序）");
     } else {

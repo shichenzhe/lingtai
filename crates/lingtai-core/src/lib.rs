@@ -32,9 +32,9 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, anyhow};
 
-use crate::backend::{ScopeView, StoreBackend, VersionRow};
+use crate::backend::{ReplaceKind, ScopeView, StoreBackend, TranscriptUpsert, VersionRow};
 use crate::index::{HitExplain, Indexer, MemFilter, SearchHit};
-use crate::model::{Memory, MemoryStatus, NewEvent, NewMemory, TranscriptRecord};
+use crate::model::{Memory, MemoryStatus, NewEvent, NewMemory, NewTranscript, TranscriptRecord};
 use crate::sqlite::SqliteStore;
 use crate::vector::{Embedder, Reranker, SearchWeights, recency_boost, rrf_fuse};
 
@@ -89,6 +89,12 @@ pub struct Lingtai {
     /// RRF 融合常数 k（M12，`[search] rrf_k`）：缺省 [`RRF_K`] = 60；
     /// serve 启动注入覆盖（eval 扫参通路）。0 钳 1。
     rrf_k: RwLock<u32>,
+    /// M14（spec §12.10-4）：Rewrite 重捕获的软失效联动开关，缺省 **true**
+    /// （serve `[dream] invalidate_on_rewrite` 缺省一致；缺省行为变化经
+    /// 用户显式批准，spec §12.10-4）。serve 启动按配置注入；capture 两面
+    /// （REST `/api/capture` 与 MCP `mem_capture` 直连）同经
+    /// [`Lingtai::capture_transcript`] 消费——false = Rewrite 只判定不联动。
+    invalidate_on_rewrite: std::sync::atomic::AtomicBool,
 }
 
 impl Lingtai {
@@ -185,6 +191,7 @@ impl Lingtai {
             reranker: RwLock::new(None),
             search_weights: RwLock::new(SearchWeights::default()),
             rrf_k: RwLock::new(RRF_K),
+            invalidate_on_rewrite: std::sync::atomic::AtomicBool::new(true),
         })
     }
 
@@ -310,6 +317,49 @@ impl Lingtai {
             })
             .await?;
         Ok(invalidated.len())
+    }
+
+    /// M14（spec §12.10-4）：注入 Rewrite 软失效联动开关。serve 启动按
+    /// `[dream] invalidate_on_rewrite` 配置调用（缺省 true 与本字段缺省
+    /// 一致——零注入时行为即缺省开）；消费点 [`Self::capture_transcript`]
+    /// （开关随门面实例走，MCP DirectBackend 无 serve 配置也同语义）。
+    pub fn set_invalidate_on_rewrite(&self, on: bool) {
+        self.invalidate_on_rewrite
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// M14（spec §12.10-1/2，Task B 接线）：**capture 写入面的 transcript
+    /// 落库单点**——三态 upsert（[`StoreBackend::upsert_transcript_tristate`]）
+    /// + Rewrite 软失效联动（开关开时 [`Self::invalidate_transcript_memories`]）。
+    /// REST `/api/capture` 与 MCP `mem_capture`（DirectBackend 直连）同经
+    /// 此方法，两面行为一致（RestBackend 走 REST 自然继承）。
+    ///
+    /// - Unchanged / Growth：如实判定但**无副作用**（增长语义交给 merge
+    ///   兜底；同内容全链路 NOOP）；
+    /// - Rewrite 且开关开：联动失效（联动内已落 `memories.invalidated`
+    ///   事件与 conflict 版本快照）；开关关：只判定不联动；
+    /// - 联动失败向上传播（transcript 已先落库：错误如实报给调用方，
+    ///   重试同内容将判 Unchanged 不再触发——仅库故障场景的极端边角）。
+    ///
+    /// 返回三态结果供调用方观测（两面响应形状冻结——REST 204 无体 /
+    /// MCP 工具回 "ok"，`replaced` 目前仅日志消费）。
+    pub async fn capture_transcript(&self, t: &NewTranscript) -> Result<TranscriptUpsert> {
+        let up = self.store.upsert_transcript_tristate(t).await?;
+        if let Some((old, ReplaceKind::Rewrite)) = &up.replaced {
+            if self
+                .invalidate_on_rewrite
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                let n = self.invalidate_transcript_memories(old).await?;
+                tracing::info!(
+                    machine = %old.machine,
+                    session = %old.session_id,
+                    invalidated = n,
+                    "capture: transcript rewritten; session memories soft-invalidated (M14)"
+                );
+            }
+        }
+        Ok(up)
     }
 
     /// 索引单条同步：replace 失败仅告警（缓存可重建），不影响底账事实。

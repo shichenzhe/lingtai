@@ -291,6 +291,78 @@ async fn capture_transcript_upserts_per_session() {
     assert_eq!(count(dir.path(), "transcripts"), 2);
 }
 
+/// （M14，spec §12.10-2，Task B）REST `/api/capture` 的 Rewrite 软失效联动：
+/// 重捕获非前缀内容 → 旧 source 记忆（新格式前缀 `lt:t:<machine>:<session>:`
+/// 命中）置 conflict + `memories.invalidated` 审计事件；首次归档与 Growth
+/// 不联动；响应形状冻结 204 无体（accept-m2/m5/m7 断言锁定）。
+#[tokio::test]
+async fn capture_rewrite_soft_invalidates_session_memories() {
+    let dir = DataDir::new();
+    let state = test_state(dir.path());
+    let lt = Arc::clone(&state.lt);
+    let app = build_router(state);
+
+    // 新格式内容寻址 source 的 active 记忆（dream encode 产物形状）
+    let m = lt
+        .add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some("旧分支记忆".into()),
+            body: "回退前的会话决策记忆。".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![format!("lt:t:mac-1:s-rw:{}", "ab".repeat(8))],
+        })
+        .await
+        .unwrap();
+
+    let body = |content: &str| {
+        format!(
+            r#"{{"kind":"transcript","payload":{{"machine":"mac-1","project":"lingtai",
+                "session_id":"s-rw","agent":"claude","content":"{content}"}}}}"#
+        )
+    };
+    // 首次归档 + Growth（续写）：响应 204 照旧，不联动
+    for c in ["分支甲的会话流水", "分支甲的会话流水+续写"] {
+        let resp = post_json(&app, "/api/capture", &body(c)).await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    }
+    assert_eq!(
+        lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active,
+        "首次归档与 Growth 不联动"
+    );
+
+    // Rewrite（回退/分叉，非前缀）：204 无体不变 + 旧 source 记忆软失效
+    let resp = post_json(&app, "/api/capture", &body("回退后的另一分支流水")).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NO_CONTENT,
+        "capture 响应形状冻结（204 无体，不增键）"
+    );
+    let got = lt.store.get_memory(&m.id).await.unwrap().unwrap();
+    assert_eq!(got.status, MemoryStatus::Conflict, "Rewrite 后旧 source 记忆置 conflict");
+    assert_eq!(got.body, m.body, "正文不动（仅状态位，不删除）");
+
+    // 审计事件一条：kind=memories.invalidated、actor=capture、payload 列 id
+    let payloads = lt
+        .store
+        .latest_event_payloads(&["memories.invalidated".to_string()])
+        .await
+        .unwrap();
+    let payload = payloads
+        .iter()
+        .find(|(kind, _)| kind == "memories.invalidated")
+        .and_then(|(_, p)| p.as_ref())
+        .expect("联动落 memories.invalidated 审计事件");
+    assert!(
+        payload.get("memory_ids").unwrap().to_string().contains(&m.id),
+        "事件 payload 列出失效 memory_id：{payload}"
+    );
+    assert_eq!(payload["session"], "s-rw", "事件 payload 带会话标识");
+}
+
 #[tokio::test]
 async fn index_view_endpoint_caps_lines() {
     let dir = DataDir::new();

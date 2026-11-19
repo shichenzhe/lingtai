@@ -53,7 +53,11 @@ struct TranscriptPayload {
 /// （MCP mem_capture，actor 固定 "agent"）共用同一分流与校验——行为零漂移。
 ///
 /// - `kind="transcript"` → payload 须含 machine/project/session_id/agent/
-///   content，按 (machine, session_id) upsert（M2-2 服务端去重）；
+///   content，按 (machine, session_id) upsert（M2-2 服务端去重）；M14
+///   （spec §12.10，Task B 接线）起走 [`Lingtai::capture_transcript`]
+///   单点——三态判定 + Rewrite 且开关开时旧 source 记忆软失效联动
+///   （开关随 `Lingtai` 门面走：serve 启动按 `[dream]
+///   invalidate_on_rewrite` 注入，缺省 true，direct 面同语义）；
 /// - 其余 kind → 落 events，actor 取入参。
 pub async fn capture_event(lt: &Lingtai, ev: CaptureEvent, actor: &str) -> Result<()> {
     if ev.kind == "transcript" {
@@ -67,8 +71,8 @@ pub async fn capture_event(lt: &Lingtai, ev: CaptureEvent, actor: &str) -> Resul
             agent: t.agent,
             content: t.content,
         };
-        // 服务端去重（M2-2）：同 (machine, session_id) 重传全量只留最新一行
-        lt.store.upsert_transcript(&nt).await?;
+        // 服务端去重（M2-2）+ M14 软失效联动（Rewrite 时，capture 两面同径）
+        lt.capture_transcript(&nt).await?;
     } else {
         let ne = NewEvent {
             kind: ev.kind,
