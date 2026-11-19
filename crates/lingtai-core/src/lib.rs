@@ -53,6 +53,8 @@ const RERANK_TOP: usize = 20;
 /// 在场）的两路 over-fetch recall 同以本上限钳——两路 recall 与纯 BM25
 /// 降级路候选窗同口径。
 const BM25_WEIGHT_WINDOW_CAP: usize = 200;
+/// BM25 查询改写 system prompt（M17 常量，中文；沿 L0/dream 常量风格）。
+const REWRITE_SYS_PROMPT: &str = "你是中文全文检索的查询改写器。把用户的自然语言问题改写为最适合 BM25 检索的关键词查询：提炼实体、术语与同义关键词，用空格分隔；保留专有名词原文；不解释、不回答问题；至多 20 个词。";
 
 /// M14 软失效联动的审计事件 kind（spec §12.10-2）：沿 events 表既有
 /// `<域>.<动作>` 命名风格（dream.encode / dream.audit / … / transcript）。
@@ -72,6 +74,14 @@ pub struct BackfillReport {
     pub errors: usize,
 }
 
+/// explain 检索结果（M17）：命中 + 带外信息（`rewritten_query` 仅在
+/// 改写器在场时 Some——REST `/api/search?explain=1` 顶层字段后端）。
+#[derive(Debug, Clone)]
+pub struct ExplainOutcome {
+    pub hits: Vec<SearchHit>,
+    pub rewritten_query: Option<String>,
+}
+
 /// 核心门面。
 pub struct Lingtai {
     pub store: Arc<dyn StoreBackend>,
@@ -82,6 +92,9 @@ pub struct Lingtai {
     embedder: RwLock<Option<Embedder>>,
     /// 精排器（None = 不精排，条件启用：仅 [llm.reranker] 配置时注入）。
     reranker: RwLock<Option<Reranker>>,
+    /// 查询改写器（M17，`[search] query_rewrite` + `[llm.chat]`）：注入后
+    /// 混合检索 BM25 路先经 LLM 改写（向量路保持原查询）；None = 关。
+    query_rewriter: RwLock<Option<crate::llm::ChatClient>>,
     /// 检索加权（M5-T1）：缺省全 0 = 关闭（行为与 M2-9 完全一致）；
     /// serve 启动按 `[search]` 注入（M12 校准落定 serve 缺省 0.1/0/τ30，
     /// spec §12.8-1——eval 矩阵见 README 调优指南）。
@@ -205,6 +218,7 @@ impl Lingtai {
             data_dir: data_dir.to_path_buf(),
             embedder: RwLock::new(None),
             reranker: RwLock::new(None),
+            query_rewriter: RwLock::new(None),
             search_weights: RwLock::new(SearchWeights::default()),
             rrf_k: RwLock::new(RRF_K),
             invalidate_on_rewrite: std::sync::atomic::AtomicBool::new(true),
@@ -457,6 +471,13 @@ impl Lingtai {
         *self.reranker.write().unwrap() = r;
     }
 
+    /// 注入/移除查询改写器（`None` = 改写关闭，缺省态）。仅 `[llm.chat]`
+    /// 配置且 `[search] query_rewrite = true` 时由 serve 注入（M17，降级
+    /// 铁则：缺任一配置即不注入，不报错）。
+    pub fn set_query_rewriter(&self, c: Option<crate::llm::ChatClient>) {
+        *self.query_rewriter.write().unwrap() = c;
+    }
+
     /// 注入检索加权（M5-T1；缺省 [`SearchWeights::default`] = 全 0 关闭）。
     /// serve 启动按 `[search]` 注入；任一因子 ≤0 即该因子关（"0=关"）。
     pub fn set_search_weights(&self, w: SearchWeights) {
@@ -518,7 +539,9 @@ impl Lingtai {
     /// - conflict/archived 对任何查询不可见（与 Indexer 语义一致）；
     /// - 加权全 0（门面缺省）→ 序与分值与 M2-9 完全一致（零额外开销；
     ///   纯 BM25 降级路的候选窗自 M6-B1 起钳 BM25_WEIGHT_WINDOW_CAP，
-    ///   limit 超上限时返回条数随窗——正常查询面 limit ≤ 上限不受影响）。
+    ///   limit 超上限时返回条数随窗——正常查询面 limit ≤ 上限不受影响）；
+    /// - M17：注入改写器（[`Self::set_query_rewriter`]）后 BM25 路先经 LLM
+    ///   改写（向量路保持原查询）；改写失败仅 warn 回落原查询。
     ///
     /// 其中的同步 index 调用为短调用，直接内联（brief M2-9 约定；store 调用
     /// 经 async trait 走阻塞池）。
@@ -528,21 +551,27 @@ impl Lingtai {
         f: &MemFilter,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
-        self.hybrid_search_inner(q, f, None, limit, false).await
+        Ok(self.hybrid_search_inner(q, f, None, limit, false).await?.0)
     }
 
     /// 可解释混合检索（M11，R-M11-3）：语义同 [`Self::hybrid_search`]，
     /// 每条命中附 [`HitExplain`] 分路贡献分解（REST `/api/search?explain=1`
     /// 的后端；MCP wire 零变化——DirectBackend 不走本口）。`view` 语义同
-    /// [`Self::hybrid_search_visible`]（`None` = 全可见原路径）。
+    /// [`Self::hybrid_search_visible`]（`None` = 全可见原路径）。M17 起带外
+    /// 返回 [`ExplainOutcome`]：`rewritten_query` 在改写器在场时 Some
+    /// （BM25 路实际吃到的查询；改写失败回落时等于原查询）。
     pub async fn hybrid_search_explain(
         &self,
         q: &str,
         f: &MemFilter,
         view: Option<&ScopeView>,
         limit: usize,
-    ) -> Result<Vec<SearchHit>> {
-        self.hybrid_search_inner(q, f, view, limit, true).await
+    ) -> Result<ExplainOutcome> {
+        let (hits, rewritten_query) = self.hybrid_search_inner(q, f, view, limit, true).await?;
+        Ok(ExplainOutcome {
+            hits,
+            rewritten_query,
+        })
     }
 
     /// 行级可见混合检索（M10-TA2，R-M10-1）：跨库检索的行过滤面——语义同
@@ -563,8 +592,42 @@ impl Lingtai {
         view: &ScopeView,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
-        self.hybrid_search_inner(q, f, Some(view), limit, false)
-            .await
+        Ok(self
+            .hybrid_search_inner(q, f, Some(view), limit, false)
+            .await?
+            .0)
+    }
+
+    /// BM25 路查询改写（M17）：改写器在场则调 LLM；未注入/调用失败/清洗后
+    /// 为空 → 原样返回（检索永不因改写失败而失败）。
+    async fn rewrite_for_bm25(&self, q: &str) -> String {
+        let Some(rewriter) = self.query_rewriter.read().unwrap().clone() else {
+            return q.to_string();
+        };
+        match rewriter.complete(REWRITE_SYS_PROMPT, q, 64).await {
+            Ok(raw) => {
+                let folded: String = raw
+                    .trim()
+                    .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let cleaned: String = if folded.chars().count() > 256 {
+                    folded.chars().take(256).collect()
+                } else {
+                    folded
+                };
+                if cleaned.is_empty() {
+                    q.to_string()
+                } else {
+                    cleaned
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "query rewrite failed; using original query");
+                q.to_string()
+            }
+        }
     }
 
     async fn hybrid_search_inner(
@@ -574,7 +637,7 @@ impl Lingtai {
         view: Option<&ScopeView>,
         limit: usize,
         explain: bool,
-    ) -> Result<Vec<SearchHit>> {
+    ) -> Result<(Vec<SearchHit>, Option<String>)> {
         let limit = limit.max(1);
         // 融合前过滤在场标记（M13）：行级 ACL（M10-TA2）或时间区间
         // （spec §12.9-1）任一在场即 over-fetch——两路召回条数取
@@ -590,23 +653,37 @@ impl Lingtai {
             HYBRID_RECALL
         };
         let reranker = self.reranker.read().unwrap().clone();
-        let Some(embedder) = self.embedder.read().unwrap().clone() else {
-            // 向量召回关闭：等价纯 BM25 + 同样加权（M5-T1 一致性；候选窗
-            // 对称 + 钳制 M6-B1，两降级态共用同一实现）
-            return self.pure_bm25_weighted(q, f, view, limit, explain).await;
-        };
-        // conflict/archived 显式过滤 → 同步语义即空结果，无需嵌入查询
+        // conflict/archived 显式过滤 → 同步语义即空结果，无需嵌入查询。
+        // R-M17-7：本早退上提到 embedder 判定与查询改写之前（原顺序为
+        // embedder-None 先退）——空结果不得烧 LLM 调用；pure 路径对
+        // conflict/archived 过滤同样返回空，行为等价。改写未发生 → 带外
+        // rewritten_query 恒 None。
         if matches!(
             f.status,
             Some(MemoryStatus::Conflict) | Some(MemoryStatus::Archived)
         ) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
+        // 改写器在场标记（M17 带外 rewritten_query 的 Some/None 判据：
+        // 槽位非空即 Some——失败回落时等于原查询）
+        let has_rewriter = self.query_rewriter.read().unwrap().is_some();
+        let Some(embedder) = self.embedder.read().unwrap().clone() else {
+            // 向量召回关闭：等价纯 BM25 + 同样加权（M5-T1 一致性；候选窗
+            // 对称 + 钳制 M6-B1，两降级态共用同一实现）——M17 起 BM25 路
+            // 先经改写器（改写器缺席即原查询直通，零 LLM 调用）
+            let qb = self.rewrite_for_bm25(q).await;
+            let hits = self
+                .pure_bm25_weighted(&qb, f, view, limit, explain)
+                .await?;
+            return Ok((hits, has_rewriter.then_some(qb)));
+        };
 
         // BM25 路（查询语法错误原样上抛 → API 层 400 语义不变）：M16 起
         // 先问 backend 引擎内置通道（pg_search），None 回落本地 tantivy
-        //（[`Self::bm25_channel`]——sqlite 全链路 / PG tantivy 逃生舱零漂移）
-        let mut bm25 = self.bm25_channel(q, f, recall).await?;
+        //（[`Self::bm25_channel`]——sqlite 全链路 / PG tantivy 逃生舱零漂移）；
+        // M17 起本路吃 LLM 改写产物（[`Self::rewrite_for_bm25`]）
+        let q_bm25 = self.rewrite_for_bm25(q).await;
+        let mut bm25 = self.bm25_channel(&q_bm25, f, recall).await?;
         // 分路排名快照（1 起；explain 分解用，无请求时零成本）。键持
         // String（M13：随后的融合前时间过滤需 &mut bm25，借用不得跨越）
         let bm25_rank: HashMap<String, u32> = if explain {
@@ -617,14 +694,19 @@ impl Lingtai {
         } else {
             HashMap::new()
         };
-        // 查询嵌入：失败 warn 降级为纯 BM25——两降级态共用同一加权实现
-        // （T9-M2：embedder-None 与嵌入失败行为一致；全量 limit 由候选窗
-        // 钳 BM25_WEIGHT_WINDOW_CAP 承载，M6-B1）
+        // 查询嵌入保持原查询（M17：向量路不吃改写产物）：失败 warn 降级为
+        // 纯 BM25——两降级态共用同一加权实现（T9-M2：embedder-None 与嵌入
+        // 失败行为一致；全量 limit 由候选窗钳 BM25_WEIGHT_WINDOW_CAP 承载，
+        // M6-B1）。降级路的 BM25 复用已改写的 `q_bm25`（一次改写，两处
+        // BM25 执行同查询——与 embedder-None 路口径一致）
         let qvec = match embedder.0.embed(&[q]).await {
             Ok(v) => v.into_iter().next().unwrap_or_default(),
             Err(e) => {
                 tracing::warn!(error = %e, "query embedding failed; hybrid search degrades to BM25");
-                return self.pure_bm25_weighted(q, f, view, limit, explain).await;
+                let hits = self
+                    .pure_bm25_weighted(&q_bm25, f, view, limit, explain)
+                    .await?;
+                return Ok((hits, has_rewriter.then_some(q_bm25)));
             }
         };
 
@@ -799,7 +881,7 @@ impl Lingtai {
         // MCP mem_search / UI 均经 hybrid_search，回写只此一处；失败仅
         // warn，见 [`Self::touch_hits_async`]）
         self.touch_hits_async(&hits);
-        Ok(hits)
+        Ok((hits, has_rewriter.then_some(q_bm25)))
     }
 
     /// 纯 BM25 加权路径（M6-B1 候选窗对称）：embedder 缺失与查询嵌入
@@ -1545,6 +1627,151 @@ mod tests {
             .unwrap()
             .len();
         assert_eq!(conflicts, 105, "截断只影响事件载荷，不影响失效本身");
+    }
+
+    // ---- M17：BM25 路查询改写 ----
+
+    /// 起 chat 改写 mock：POST */chat/completions 恒回 choices[0].message.content = reply。
+    async fn rewrite_mock(server: &wiremock::MockServer, reply: &'static str) {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": reply}}]
+            })))
+            .mount(server)
+            .await;
+    }
+
+    fn rewriter_for(base: &str) -> crate::llm::ChatClient {
+        crate::llm::ChatClient::new(&crate::llm::ChatCfg {
+            base_url: base.to_string(),
+            model: "test-model".into(),
+            api_key: None,
+        })
+        .unwrap()
+    }
+
+    /// BM25 路吃到改写产物：文档只含改写后的关键词、与原查询零词重叠
+    /// ——命中即证明改写产物驱动了 BM25（embedder 缺席的纯 BM25 路径）。
+    #[tokio::test]
+    async fn query_rewrite_feeds_bm25_leg_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        lt.add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: Some("部署笔记".into()),
+            body: "部署需要 keyword甲 与 keyword乙 两项前置工作".into(),
+            confidence: 0.9,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+        // 前置：原查询与文档零 BM25 词重叠（未改写时不可见）
+        assert!(
+            lt.search("生产环境怎么配参数", &MemFilter::default(), 10)
+                .unwrap()
+                .is_empty(),
+            "前置失败：查询与文档存在 BM25 词重叠，语料需换词"
+        );
+        let server = wiremock::MockServer::start().await;
+        rewrite_mock(&server, "keyword甲 keyword乙").await;
+        lt.set_query_rewriter(Some(rewriter_for(&server.uri())));
+        let hits = lt
+            .hybrid_search("生产环境怎么配参数", &MemFilter::default(), 5)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "改写产物应驱动 BM25 命中");
+    }
+
+    /// 改写失败回落原查询：chat 500 → warn 降级，检索不得因改写失败而失败。
+    #[tokio::test]
+    async fn query_rewrite_failure_falls_back_to_original() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, ResponseTemplate};
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        lt.add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: Some("部署手册".into()),
+            body: "部署参数检查清单与环境核对项".into(),
+            confidence: 0.9,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        lt.set_query_rewriter(Some(rewriter_for(&server.uri())));
+        let hits = lt
+            .hybrid_search("部署参数", &MemFilter::default(), 5)
+            .await
+            .unwrap();
+        assert!(!hits.is_empty(), "改写失败须回落原查询，检索不得失败");
+    }
+
+    /// 未注入改写器：零 LLM 调用（间接锁——无 mock 可撞，若发起调用会因
+    /// 无端点而 Err → warn 回落仍返回结果；rewritten_query=None 由
+    /// [`explain_returns_rewritten_query_only_when_fired`] 直接锁定）。
+    #[tokio::test]
+    async fn no_rewriter_means_zero_llm_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        lt.hybrid_search("任意查询", &MemFilter::default(), 5)
+            .await
+            .unwrap();
+    }
+
+    /// explain 带外返回：`rewritten_query` 仅在改写器在场时 Some，未注入
+    /// 恒 None（REST `/api/search?explain=1` 顶层字段后端）。
+    #[tokio::test]
+    async fn explain_returns_rewritten_query_only_when_fired() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let out = lt
+            .hybrid_search_explain("q", &MemFilter::default(), None, 5)
+            .await
+            .unwrap();
+        assert!(out.rewritten_query.is_none(), "未注入改写器 → None");
+        let server = wiremock::MockServer::start().await;
+        rewrite_mock(&server, "改写词").await;
+        lt.set_query_rewriter(Some(rewriter_for(&server.uri())));
+        let out = lt
+            .hybrid_search_explain("q", &MemFilter::default(), None, 5)
+            .await
+            .unwrap();
+        assert_eq!(out.rewritten_query.as_deref(), Some("改写词"));
+    }
+
+    /// R-M17-7：status 冲突/归档的空结果早退先于改写器——空结果不得烧
+    /// LLM 调用（wiremock 计数 0）。
+    #[tokio::test]
+    async fn status_conflict_early_return_skips_query_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        lt.add(nm("冲突状态过滤语料：正常正文若干")).await.unwrap();
+        let server = wiremock::MockServer::start().await;
+        rewrite_mock(&server, "不该被调用的改写").await;
+        lt.set_query_rewriter(Some(rewriter_for(&server.uri())));
+        let f = MemFilter {
+            status: Some(MemoryStatus::Conflict),
+            ..MemFilter::default()
+        };
+        let hits = lt.hybrid_search("任意查询", &f, 5).await.unwrap();
+        assert!(hits.is_empty(), "conflict 对任何查询不可见");
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "空结果早退不得烧 LLM 调用"
+        );
     }
 }
 
@@ -3066,7 +3293,8 @@ mod hybrid_tests {
         let hits = lt
             .hybrid_search_explain(QUERY, &MemFilter::default(), None, 10)
             .await
-            .unwrap();
+            .unwrap()
+            .hits;
         assert_eq!(hits.len(), 2);
         assert!(hits.iter().all(|h| h.explain.is_some()), "全部附分解");
         for h in &hits {
@@ -3122,7 +3350,8 @@ mod hybrid_tests {
         let hits = lt
             .hybrid_search_explain("连接 耗尽", &MemFilter::default(), None, 10)
             .await
-            .unwrap();
+            .unwrap()
+            .hits;
         assert_eq!(hits.len(), 2);
         let mut ranks: Vec<u32> = Vec::new();
         for h in &hits {
@@ -3161,7 +3390,8 @@ mod hybrid_tests {
         let hits = lt
             .hybrid_search_explain("连接 耗尽", &MemFilter::default(), None, 10)
             .await
-            .unwrap();
+            .unwrap()
+            .hits;
         assert_eq!(hits.len(), 2);
         for h in &hits {
             let e = h.explain.as_ref().unwrap();
@@ -3227,7 +3457,8 @@ mod hybrid_tests {
         let hits0 = lt
             .hybrid_search_explain("连接 耗尽", &MemFilter::default(), None, 10)
             .await
-            .unwrap();
+            .unwrap()
+            .hits;
         assert_eq!(hits0.len(), 3);
         let order0: Vec<String> = hits0.iter().map(|h| h.id.clone()).collect();
         let exp0: HashMap<String, HitExplain> = hits0
@@ -3252,7 +3483,8 @@ mod hybrid_tests {
         let hits = lt
             .hybrid_search_explain("连接 耗尽", &MemFilter::default(), None, 10)
             .await
-            .unwrap();
+            .unwrap()
+            .hits;
         assert_eq!(hits.len(), 3);
 
         // 序被精排反序改写
@@ -3579,6 +3811,89 @@ mod hybrid_tests {
             vec![qualified.id.as_str()],
             "µs 对齐界（行 µs 下取整）向量路含入"
         );
+    }
+
+    // ---- M17：BM25 路查询改写（向量路保持原查询） ----
+
+    /// 改写只喂 BM25 路：chat（改写入口）与 embeddings（向量路）的请求体
+    /// 都必须是**原查询**，而 BM25 命中只能来自改写产物（文档与原查询零
+    /// 词重叠，且无向量行——向量路空手而归不干扰锚定）。请求体逐条检查
+    /// （wiremock 重复投递竞态下对"每一条"断言，不数总次数）。
+    #[tokio::test]
+    async fn rewrite_feeds_bm25_only_vector_leg_keeps_original_query() {
+        const Q: &str = "生产环境怎么调优参数";
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let a = lt
+            .add(sem(
+                None,
+                "部署需要 词汇甲 与 词汇乙 两项前置工作",
+                "personal:hjx",
+            ))
+            .await
+            .unwrap();
+        // 前置：原查询与文档零 BM25 词重叠——命中只能来自改写产物
+        assert!(
+            lt.search(Q, &MemFilter::default(), 10).unwrap().is_empty(),
+            "前置失败：查询与文档存在 BM25 词重叠，语料需换词"
+        );
+        // 双端点 mock（同 server 分路径应答）：chat 回改写产物，embeddings
+        // 回固定二维向量
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"content": "词汇甲 词汇乙"}}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"index": 0, "embedding": [0.95, 0.15]}]
+            })))
+            .mount(&server)
+            .await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        lt.set_query_rewriter(Some(
+            crate::llm::ChatClient::new(&crate::llm::ChatCfg {
+                base_url: server.uri(),
+                model: "test-chat-model".into(),
+                api_key: None,
+            })
+            .unwrap(),
+        ));
+        let hits = lt
+            .hybrid_search(Q, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.id == a.id),
+            "BM25 路应吃到改写产物（词汇甲/乙）：{hits:?}"
+        );
+        // 请求体铁证：chat 的 user 消息与 embeddings 的 input 都是原查询
+        let reqs = server.received_requests().await.expect("captured requests");
+        let (mut chat_bodies, mut embed_bodies) = (0usize, 0usize);
+        for r in &reqs {
+            let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            match r.url.path() {
+                "/chat/completions" => {
+                    chat_bodies += 1;
+                    assert_eq!(
+                        v["messages"][1]["content"],
+                        json!(Q),
+                        "改写入口必须吃原查询：{v}"
+                    );
+                }
+                "/embeddings" => {
+                    embed_bodies += 1;
+                    assert_eq!(v["input"], json!([Q]), "向量路必须吃原查询：{v}");
+                }
+                other => panic!("意外请求路径：{other}"),
+            }
+        }
+        assert!(chat_bodies >= 1, "改写应实际发生");
+        assert!(embed_bodies >= 1, "查询嵌入应实际发生");
     }
 
     /// 委托包装（失败注入专用）：touch_accessed 恒 Err（M5-T1 回写降级

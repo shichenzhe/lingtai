@@ -72,7 +72,10 @@ pub(crate) async fn err_detail(r: reqwest::Response) -> (reqwest::StatusCode, St
     (status, truncate_chars(&body, 200).to_string())
 }
 
-/// OpenAI 兼容 chat 客户端（非流式）。
+/// OpenAI 兼容 chat 客户端（非流式）。`Clone` 供门面快照（M17 查询改写器
+/// 注入槽：RwLock 读锁内克隆后立即放锁，避免跨 await 持锁——同
+/// [`EmbedClient`] 口径；reqwest::Client 内部是 Arc，克隆廉价）。
+#[derive(Clone)]
 pub struct ChatClient {
     http: reqwest::Client,
     cfg: ChatCfg,
