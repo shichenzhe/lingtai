@@ -3805,6 +3805,23 @@ mod hybrid_tests {
         async fn count_admin_users(&self) -> anyhow::Result<u64> {
             crate::backend::StoreBackend::count_admin_users(self.inner.as_ref()).await
         }
+        async fn disable_user_guard_last_admin(&self, username: &str) -> anyhow::Result<bool> {
+            crate::backend::StoreBackend::disable_user_guard_last_admin(
+                self.inner.as_ref(),
+                username,
+            )
+            .await
+        }
+        async fn delete_user_cascade_guard_last_admin(
+            &self,
+            username: &str,
+        ) -> anyhow::Result<bool> {
+            crate::backend::StoreBackend::delete_user_cascade_guard_last_admin(
+                self.inner.as_ref(),
+                username,
+            )
+            .await
+        }
         async fn upsert_vector(
             &self,
             memory_id: &str,

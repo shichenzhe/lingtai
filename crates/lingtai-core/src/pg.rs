@@ -1285,6 +1285,50 @@ impl StoreBackend for PgStore {
         Ok(u64::try_from(n).context("admin count overflow")?)
     }
 
+    /// 锁死保护单语句化（R-M15-4 审查裁定）：条件 UPDATE（判定与写入同
+    /// 语句，rows_affected 判定；并发语义见 trait 文档）。
+    async fn disable_user_guard_last_admin(&self, username: &str) -> anyhow::Result<bool> {
+        let res = sqlx::query(
+            "UPDATE users SET disabled_at = $2 WHERE username = $1
+             AND (NOT is_admin OR (SELECT COUNT(*) FROM users WHERE is_admin) > 1)",
+        )
+        .bind(username)
+        .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+        .execute(&self.pool)
+        .await
+        .context("disable user guarded by last-admin lock")?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// 锁死保护版级联删除：条件 DELETE + 同事务 scope_acl 级联清理。
+    async fn delete_user_cascade_guard_last_admin(&self, username: &str) -> anyhow::Result<bool> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("begin tx for guarded delete user cascade")?;
+        let res = sqlx::query(
+            "DELETE FROM users WHERE username = $1
+             AND (NOT is_admin OR (SELECT COUNT(*) FROM users WHERE is_admin) > 1)",
+        )
+        .bind(username)
+        .execute(&mut *tx)
+        .await
+        .context("delete user guarded by last-admin lock")?;
+        let deleted = res.rows_affected() > 0;
+        if deleted {
+            sqlx::query("DELETE FROM scope_acl WHERE \"user\" = $1")
+                .bind(username)
+                .execute(&mut *tx)
+                .await
+                .context("cascade delete scope_acl rows for user")?;
+        }
+        tx.commit()
+            .await
+            .context("commit guarded delete user cascade")?;
+        Ok(deleted)
+    }
+
     /// 向量行 UPSERT（同 memory_id 整行覆盖）。dim 与 vec 长度不符拒绝
     /// （与 SQLite 同口径）；dim 与 connect 固定 dims 不符明确报错
     /// （R-M3-6，建表 typmod 亦兜底）。vector 以 pgvector 文本形经
@@ -3545,6 +3589,97 @@ mod dual_tests {
                 "[{name}] memories 软数据不动"
             );
             assert_eq!(b.count_admin_users().await.unwrap(), 1, "[{name}]");
+        }
+    }
+
+    /// 最后超管锁死单语句化（R-M15-4 审查裁定）双后端等价：条件
+    /// disable/delete 的 rows_affected 判定、非超管恒放行、计数含禁用行、
+    /// guard 删除级联清理照走——与 sqlite 单测逐断言同口径。
+    #[tokio::test]
+    async fn users_lock_guard_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            use crate::backend::Role;
+            // 缺行 → false（0 行；404 与锁死的区分归调用方前置 get_user）
+            assert!(
+                !b.disable_user_guard_last_admin("root").await.unwrap(),
+                "[{name}] 缺行 disable 应 0 行"
+            );
+            assert!(
+                !b.delete_user_cascade_guard_last_admin("root")
+                    .await
+                    .unwrap(),
+                "[{name}] 缺行 delete 应 0 行"
+            );
+
+            b.create_user("root", "hash-root", true).await.unwrap();
+            b.create_user("alice", "hash-alice", false).await.unwrap();
+            b.set_acl("team:eng", "alice", Role::Writer).await.unwrap();
+            // 唯一超管行：两动作均拒且无副作用
+            assert!(
+                !b.disable_user_guard_last_admin("root").await.unwrap(),
+                "[{name}] 唯一超管禁用被拒"
+            );
+            assert!(
+                b.get_user("root")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .disabled_at
+                    .is_none(),
+                "[{name}] 拒绝无副作用"
+            );
+            assert!(
+                !b.delete_user_cascade_guard_last_admin("root")
+                    .await
+                    .unwrap(),
+                "[{name}] 唯一超管删除被拒"
+            );
+            assert!(b.get_user("root").await.unwrap().is_some(), "[{name}]");
+
+            // 非超管恒放行；重复禁仍 true
+            assert!(
+                b.disable_user_guard_last_admin("alice").await.unwrap(),
+                "[{name}] 非超管不受锁"
+            );
+            assert!(
+                b.disable_user_guard_last_admin("alice").await.unwrap(),
+                "[{name}] 重复禁仍放行"
+            );
+
+            // 第二超管在账：root 可禁、root2 可删；root 成唯一（已禁用）
+            // 超管行后仍锁（计数含禁用行）
+            b.create_user("root2", "hash-root2", true).await.unwrap();
+            assert!(
+                b.disable_user_guard_last_admin("root").await.unwrap(),
+                "[{name}] 第二超管在账可禁 root"
+            );
+            assert!(
+                b.delete_user_cascade_guard_last_admin("root2")
+                    .await
+                    .unwrap(),
+                "[{name}] root 在账可删 root2"
+            );
+            assert!(
+                !b.disable_user_guard_last_admin("root").await.unwrap(),
+                "[{name}] 唯一已禁用超管仍锁"
+            );
+
+            // guard 删除级联清理照走
+            assert!(
+                b.delete_user_cascade_guard_last_admin("alice")
+                    .await
+                    .unwrap(),
+                "[{name}]"
+            );
+            assert!(
+                !b.list_acl()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.user == "alice"),
+                "[{name}] 同名 ACL 行级联清理"
+            );
         }
     }
 

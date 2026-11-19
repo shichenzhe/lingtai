@@ -780,9 +780,9 @@ pub trait StoreBackend: Send + Sync {
     async fn set_user_token_hash(&self, username: &str, token_hash: &str) -> anyhow::Result<()>;
 
     /// 软禁用/启用（`disabled=true` 落当前时间戳；false 置 NULL）；用户
-    /// 不存在 → `CoreError::NotFound`。**最后超管锁死保护在 serve 层**（
-    /// 前置 [`StoreBackend::count_admin_users`] 判定——enable 之外的移除
-    /// 路径一律拒绝，R-M15-4）。
+    /// 不存在 → `CoreError::NotFound`。**最后超管锁死保护**：disable 走
+    /// [`StoreBackend::disable_user_guard_last_admin`]（单语句条件判定，
+    /// R-M15-4）；本方法保留给 enable（恢复路径恒放行）与测试往返。
     async fn set_user_disabled(&self, username: &str, disabled: bool) -> anyhow::Result<()>;
 
     /// 物理删用户行 + **级联清理** `scope_acl` 同名 `user` 行（同事务/同锁
@@ -793,6 +793,24 @@ pub trait StoreBackend: Send + Sync {
     /// `is_admin = TRUE` 的 users 行数（最后超管锁死保护的判定查询，
     /// R-M15-4；bootstrap "default" 是配置身份不入 users 表，不占此名额）。
     async fn count_admin_users(&self) -> anyhow::Result<u64>;
+
+    /// **锁死保护单语句化**（R-M15-4 审查裁定）：单条条件 UPDATE——
+    /// `UPDATE users SET disabled_at = <now> WHERE username = $1 AND
+    /// (NOT is_admin OR (SELECT COUNT(*) FROM users WHERE is_admin) > 1)`，
+    /// 以 rows_affected 判定（true = 已禁用；false = 锁死拒绝或行已消失，
+    /// 调用方以前置 [`StoreBackend::get_user`] 区分 404 与 409）。计数含
+    /// 已禁用的超管行（is_admin 行数，Task A 语义保持）。
+    ///
+    /// 并发语义：SQLite 单连接互斥下语句天然串行；PG READ COMMITTED 下
+    /// 计数子查询与写入同语句取快照——两并发语句禁**不同**的最后两个超管
+    /// 行仍可双成（各自快照均见 count=2；与三步版语义一致，窗口收窄到
+    /// 语句内；bootstrap "default" 恒为兜底入口、enable 可恢复）；同目标
+    /// 行并发则行锁串行化，后到者重估谓词失败。
+    async fn disable_user_guard_last_admin(&self, username: &str) -> anyhow::Result<bool>;
+
+    /// 锁死保护版级联删除（同上单语句条件 DELETE + 同事务/同锁的
+    /// `scope_acl` 级联清理；true = 已删除，false = 锁死或行已消失）。
+    async fn delete_user_cascade_guard_last_admin(&self, username: &str) -> anyhow::Result<bool>;
 
     /// 导出独立快照到 `dst`（SQLite 为 `VACUUM INTO` 产物；PG 侧为
     /// pg_dump 产物，T2）。M6-B2 起两步原子写：先落 `<dst>.tmp` 再

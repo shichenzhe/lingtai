@@ -1390,35 +1390,25 @@ async fn audit_user_event(st: &Arc<AppState>, kind: &str, actor: &str, username:
     }
 }
 
-/// 最后超管锁死保护（R-M15-4）：目标行 `is_admin` 且 users 表再无其他
-/// 超管行 → Some(409 响应)（enable 之外的任何移除路径一律拒绝；
-/// bootstrap "default" 是配置身份不入 users 表 = 永远有兜底入口，但库内
-/// 至少保留一个超管行是账号体系的完整性要求）。
-async fn last_admin_locked(
-    st: &Arc<AppState>,
-    target: &lingtai_core::backend::UserRecord,
-) -> Option<Response> {
-    if !target.is_admin {
-        return None;
-    }
-    match st.lt.store.count_admin_users().await {
-        Ok(n) if n <= 1 => Some(
-            (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "error": format!(
-                        "refusing to remove the last admin user {:?} (bootstrap \"default\" \
-                         is a config identity outside the users table; keep at least one \
-                         admin row — add another admin first)",
-                        target.username
-                    )
-                })),
+/// 最后超管锁死 409 响应（R-M15-4）：判定已下沉到 core 的**单语句条件
+/// disable/delete**（[`lingtai_core::backend::StoreBackend::disable_user_guard_last_admin`]
+/// / [`lingtai_core::backend::StoreBackend::delete_user_cascade_guard_last_admin`]，
+/// rows_affected 判定——三步 TOCTOU 窗口收窄到语句内；并发语义注记见
+/// trait 文档）。bootstrap "default" 是配置身份不入 users 表 = 永远有
+/// 兜底入口，但库内至少保留一个超管行是账号体系的完整性要求。
+fn last_admin_locked_response(username: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": format!(
+                "refusing to remove the last admin user {:?} (bootstrap \"default\" \
+                 is a config identity outside the users table; keep at least one \
+                 admin row — add another admin first)",
+                username
             )
-                .into_response(),
-        ),
-        Ok(_) => None,
-        Err(e) => Some(error_response(e)),
-    }
+        })),
+    )
+        .into_response()
 }
 
 /// 目标用户前置读取：Some(404)（缺行）/ Some(500)（读失败）/ None(行)。
@@ -1537,8 +1527,8 @@ async fn users_reset_token(
 }
 
 /// POST /api/users/{u}/disable：软禁用（`disabled_at` 落当前时间——认证
-/// 即时失效）；最后超管锁死（R-M15-4）；审计 `user.disabled`；响应刷新后
-/// 的用户行。
+/// 即时失效）；最后超管锁死（R-M15-4，单语句条件 UPDATE——判定与写入
+/// 原子）；审计 `user.disabled`；响应刷新后的用户行。
 async fn users_disable(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -1548,15 +1538,17 @@ async fn users_disable(
     if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
         return denied;
     }
-    let target = match get_target_user(&st, &username).await {
-        Ok(u) => u,
-        Err(resp) => return resp,
-    };
-    if let Some(locked) = last_admin_locked(&st, &target).await {
-        return locked;
+    // 前置读只负责 404（锁死与否由单语句的 rows_affected 判定；前置读到
+    // 语句之间行被并发删除的窄窗按 409 收口——拒错侧不损安全）
+    if let Err(resp) = get_target_user(&st, &username).await {
+        return resp;
     }
-    if let Err(e) = st.lt.store.set_user_disabled(&username, true).await {
-        return error_response(e);
+    let applied = match st.lt.store.disable_user_guard_last_admin(&username).await {
+        Ok(b) => b,
+        Err(e) => return error_response(e),
+    };
+    if !applied {
+        return last_admin_locked_response(&username);
     }
     let actor = user_mgmt_actor(&auth, &headers);
     audit_user_event(&st, USER_EVENT_DISABLED, &actor, &username).await;
@@ -1592,8 +1584,8 @@ async fn users_enable(
 }
 
 /// DELETE /api/users/{u}：物理删 + scope_acl 同名行级联清理（R-M15-5；
-/// memories/events 软数据不动）；最后超管锁死（R-M15-4）；审计
-/// `user.deleted`；204。
+/// memories/events 软数据不动）；最后超管锁死（R-M15-4，单语句条件
+/// DELETE——判定与删除 + 级联同事务/同锁原子）；审计 `user.deleted`；204。
 async fn users_delete(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -1603,15 +1595,21 @@ async fn users_delete(
     if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
         return denied;
     }
-    let target = match get_target_user(&st, &username).await {
-        Ok(u) => u,
-        Err(resp) => return resp,
-    };
-    if let Some(locked) = last_admin_locked(&st, &target).await {
-        return locked;
+    // 前置读只负责 404（同 disable：锁死与否由单语句判定）
+    if let Err(resp) = get_target_user(&st, &username).await {
+        return resp;
     }
-    if let Err(e) = st.lt.store.delete_user_cascade(&username).await {
-        return error_response(e);
+    let deleted = match st
+        .lt
+        .store
+        .delete_user_cascade_guard_last_admin(&username)
+        .await
+    {
+        Ok(b) => b,
+        Err(e) => return error_response(e),
+    };
+    if !deleted {
+        return last_admin_locked_response(&username);
     }
     let actor = user_mgmt_actor(&auth, &headers);
     audit_user_event(&st, USER_EVENT_DELETED, &actor, &username).await;
