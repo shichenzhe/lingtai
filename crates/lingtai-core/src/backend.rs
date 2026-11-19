@@ -547,6 +547,18 @@ pub trait StoreBackend: Send + Sync {
     /// 按 id 读取转录记录。
     async fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>>;
 
+    /// （M14，R-M14-7）按 `(machine, session_id)` 取该会话**最新**行——
+    /// 唯一索引保证至多一行（重捕获 = DELETE+INSERT 整体替换，存活行即
+    /// 最新）；查无会话 → `None`。纠错级哈希门控对照的 DAO 底座：audit
+    /// 抽中新格式 `lt:t:<machine>:<session_id>:<hash16>` 指针的记忆时取
+    /// 此行，**行内容的哈希 == hash16 才对照**（原文逐字节在场）——不等
+    /// （Growth/Rewrite 后）由调用方优雅跳过，不产生伪矛盾。
+    async fn latest_transcript_for(
+        &self,
+        machine: &str,
+        session_id: &str,
+    ) -> anyhow::Result<Option<TranscriptRecord>>;
+
     /// 水位之后未处理的转录，按 id（ULID 字典序 = 时间序）升序、至多
     /// `limit` 条；`after_id` 为 None 时从头扫。
     async fn unprocessed_transcripts(

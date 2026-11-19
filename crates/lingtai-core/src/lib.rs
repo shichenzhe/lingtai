@@ -3606,6 +3606,18 @@ mod hybrid_tests {
         async fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>> {
             crate::backend::StoreBackend::get_transcript(self.inner.as_ref(), id).await
         }
+        async fn latest_transcript_for(
+            &self,
+            machine: &str,
+            session_id: &str,
+        ) -> anyhow::Result<Option<TranscriptRecord>> {
+            crate::backend::StoreBackend::latest_transcript_for(
+                self.inner.as_ref(),
+                machine,
+                session_id,
+            )
+            .await
+        }
         async fn unprocessed_transcripts(
             &self,
             after_id: Option<&str>,

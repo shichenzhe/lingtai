@@ -834,6 +834,25 @@ impl StoreBackend for PgStore {
         row.map(|r| row_to_transcript(&r)).transpose()
     }
 
+    /// （M14，R-M14-7）按 `(machine, session_id)` 取会话最新行（唯一索引
+    /// 保证至多一行；见 trait 方法文档）。
+    async fn latest_transcript_for(
+        &self,
+        machine: &str,
+        session_id: &str,
+    ) -> anyhow::Result<Option<TranscriptRecord>> {
+        let row = sqlx::query(
+            "SELECT id, machine, project, session_id, agent, content, at
+             FROM transcripts WHERE machine = $1 AND session_id = $2",
+        )
+        .bind(machine)
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("fetch latest transcript for session")?;
+        row.map(|r| row_to_transcript(&r)).transpose()
+    }
+
     /// 水位之后未处理的转录，按 id 升序、至多 `limit` 条。
     async fn unprocessed_transcripts(
         &self,
@@ -2085,6 +2104,53 @@ mod dual_tests {
     }
 
     // ---- M14（spec §12.10-2）：memories_by_source_prefix 双后端等价 ----
+
+    /// （M14，R-M14-7）按 (machine, session_id) 取会话最新行——两后端等价
+    /// （audit 哈希门控对照的 DAO 底座：重捕获替换后返回的就是最新行，
+    /// 查无会话 → None）。
+    #[tokio::test]
+    async fn latest_transcript_for_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            assert!(
+                b.latest_transcript_for("mac1", "s-lt").await.unwrap().is_none(),
+                "[{name}] 查无会话 → None"
+            );
+            let first = b.upsert_transcript(&nt("s-lt", "第一次全量")).await.unwrap();
+            let got = b.latest_transcript_for("mac1", "s-lt").await.unwrap().unwrap();
+            assert_eq!(got.id, first.id, "[{name}]");
+            assert_eq!(got.content, "第一次全量", "[{name}]");
+            assert_eq!(got.session_id, "s-lt", "[{name}]");
+
+            // 重捕获（DELETE+INSERT）→ 最新行；联合键含 machine
+            let second = b.upsert_transcript(&nt("s-lt", "第二次全量")).await.unwrap();
+            let got = b.latest_transcript_for("mac1", "s-lt").await.unwrap().unwrap();
+            assert_eq!(got.id, second.id, "[{name}] 替换后即最新行");
+            let other_machine = NewTranscript {
+                machine: "mac2".into(),
+                ..nt("s-lt", "另一机器")
+            };
+            b.upsert_transcript(&other_machine).await.unwrap();
+            assert_eq!(
+                b.latest_transcript_for("mac1", "s-lt")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .content,
+                "第二次全量",
+                "[{name}] 同 session 不同 machine 互不干扰"
+            );
+            assert_eq!(
+                b.latest_transcript_for("mac2", "s-lt")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .content,
+                "另一机器",
+                "[{name}]"
+            );
+        }
+    }
 
     /// 前缀命中返回完整行（含 status，按 id 升序）；数组任一元素命中即
     /// 入选；前缀比较逐字节精确（大小写宽容的误命中面在两后端同为空）。

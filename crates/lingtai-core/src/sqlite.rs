@@ -850,6 +850,24 @@ impl SqliteStore {
         .map_err(Into::into)
     }
 
+    /// （M14，R-M14-7）按 `(machine, session_id)` 取会话最新行（唯一索引
+    /// 保证至多一行；见 trait 方法文档）。
+    pub(crate) fn latest_transcript_for(
+        &self,
+        machine: &str,
+        session_id: &str,
+    ) -> anyhow::Result<Option<TranscriptRecord>> {
+        let conn = self.inner.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, machine, project, session_id, agent, content, at
+             FROM transcripts WHERE machine = ?1 AND session_id = ?2",
+            params![machine, session_id],
+            row_to_transcript,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     /// 水位之后未处理的转录，按 id（ULID 字典序 = 时间序）升序、至多 `limit` 条。
     /// `after_id` 为 None 时从头扫。M2-4 编码级（dream）的扫描入口。
     pub(crate) fn unprocessed_transcripts(
@@ -1643,6 +1661,16 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.get_transcript(&id)).await
     }
 
+    async fn latest_transcript_for(
+        &self,
+        machine: &str,
+        session_id: &str,
+    ) -> anyhow::Result<Option<TranscriptRecord>> {
+        let store = self.clone();
+        let (machine, session_id) = (machine.to_string(), session_id.to_string());
+        on_blocking_pool(move || store.latest_transcript_for(&machine, &session_id)).await
+    }
+
     async fn unprocessed_transcripts(
         &self,
         after_id: Option<&str>,
@@ -2227,6 +2255,50 @@ mod tests {
         assert_eq!(transcript_count(&s), 2, "mac1/s1 与 mac2/s1 各一行");
         let got = s.get_transcript(&latest.record.id).unwrap().unwrap();
         assert_eq!(got.content, "终态");
+    }
+
+    /// （M14，R-M14-7）按 (machine, session_id) 取该会话最新行：唯一索引
+    /// 保证至多一行——重捕获替换（DELETE+INSERT）后即最新行；查无会话 →
+    /// None。audit 哈希门控对照（`latest_transcript_for` + content 哈希比对）
+    /// 的 DAO 底座。
+    #[test]
+    fn latest_transcript_for_returns_replaced_latest_row() {
+        let s = tmp_store();
+        assert!(
+            s.latest_transcript_for("mac1", "s1").unwrap().is_none(),
+            "空库查无会话 → None"
+        );
+
+        let first = s.upsert_transcript(&nt("s1", "第一次全量")).unwrap();
+        let got = s.latest_transcript_for("mac1", "s1").unwrap().unwrap();
+        assert_eq!(got.id, first.id);
+        assert_eq!(got.content, "第一次全量");
+        assert_eq!(got.session_id, "s1");
+
+        // 重捕获（整体替换）→ 返回的就是最新行（旧 id 已删）
+        let second = s.upsert_transcript(&nt("s1", "第二次全量")).unwrap();
+        let got = s.latest_transcript_for("mac1", "s1").unwrap().unwrap();
+        assert_eq!(got.id, second.id);
+        assert_eq!(got.content, "第二次全量");
+
+        // 同 session 不同 machine：联合键互不干扰
+        s.upsert_transcript(&NewTranscript {
+            machine: "mac2".into(),
+            project: "p".into(),
+            session_id: "s1".into(),
+            agent: "claude-code".into(),
+            content: "另一机器同会话".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            s.latest_transcript_for("mac1", "s1").unwrap().unwrap().content,
+            "第二次全量"
+        );
+        assert_eq!(
+            s.latest_transcript_for("mac2", "s1").unwrap().unwrap().content,
+            "另一机器同会话"
+        );
+        assert!(s.latest_transcript_for("mac1", "sX").unwrap().is_none());
     }
 
     /// （M14，spec §12.10-2）前缀查询返回完整行（含 status，按 id 升序）；
