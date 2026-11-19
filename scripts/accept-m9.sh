@@ -8,8 +8,9 @@
 #                  versions.actor=human:default + GET /api/acl 200（超管
 #                  面开放）+ 直挂 /mcp initialize 200（单 token 不受硬化
 #                  影响）——零漂移。
-#   2) 身份与 ACL  多 token 起服（alice 超管 / bob / carol 普通）：
-#                  alice PUT 两行 ACL（team:x bob=writer / carol=reader）
+#   2) 身份与 ACL  bootstrap 超管起服 → POST /api/users 建号（alice 超管/
+#                  bob / carol 普通，R-M15-6 修订）→ alice PUT 两行 ACL
+#                  （team:x bob=writer / carol=reader）
 #                  + 抛弃行 team:tmp dave=reader → GET 全量核对 → bob
 #                  GET/PUT/DELETE /api/acl 三操作均 403（非超管）→ alice
 #                  DELETE 抛弃行 → GET 复核（幂等删尽、team:x 行保留）。
@@ -85,12 +86,13 @@ cargo build -q -p lingtai-cli
 command -v python3 >/dev/null 2>&1 \
   || { echo "FAIL(准备): 缺 python3（JSON 解析依赖）"; exit 1; }
 
-# 固定 token（字符集限白名单 [A-Za-z0-9-]：M8-T3 启动校验 + Set-Cookie 安全；
-# username alice/bob/carol 走 M9 白名单 ^[a-z0-9][a-z0-9_-]{0,31}$）
-TOKEN="m8accept-f45d2a9c81b6e07r"          # 段 1：单 token（= 超管 default）
-TOK_ALICE="m9accept-alice-4f2a91c3"
-TOK_BOB="m9accept-bob-8c31d55e"
-TOK_CAROL="m9accept-carol-77e0b2a4"
+# 固定 bootstrap token（字符集限白名单 [A-Za-z0-9-]：M8-T3 启动校验 +
+# Set-Cookie 安全）。R-M15-6 修订（M15 账号入库）：alice/bob/carol 三角色
+# 账号不再以 [auth] tokens 固定 token 预置（配置段已移除），改由 serve 启动
+# 后以 bootstrap 超管经 POST /api/users 建号——token 服务端生成一次性取回
+# （64 位 hex，天然合规）；username alice/bob/carol 走 M9 白名单
+# ^[a-z0-9][a-z0-9_-]{0,31}$。段 2/3 的三角色断言原样保留。
+TOKEN="m8accept-f45d2a9c81b6e07r"          # 段 1：单 token（= 超管 default）；段 2：bootstrap 建号通道
 
 # streamable-http initialize 请求体（与 accept-m8 同形）
 MCP_INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"acc","version":"0"}}}'
@@ -190,21 +192,17 @@ C=$(code_of "$URL/api/index")
 stop_serve
 echo "  兼容全通：核心链 + 裁决/回滚 + actor=default + /acl 200 + /mcp 200 + 401 门 ✓"
 
-# ============ 段 2 + 3：多 token serve（身份与 ACL 管理 → 矩阵抽检）============
+# ============ 段 2 + 3：多用户 serve（DB 建号三角色 → ACL 管理 → 矩阵抽检）============
+# R-M15-6 修订（M15 账号入库）：serve2 不再配 [auth] tokens/admins（配置段
+# 已移除——出现即启动报错），改配 [server] auth_token 起 bootstrap 超管，
+# 建号走 POST /api/users；段 3 的三角色矩阵断言原样不动。
 cat > "$WORK/serve2.toml.in" <<EOF
 [server]
 bind = "127.0.0.1:__PORT__"
+auth_token = "$TOKEN"
 
 [storage]
 data_dir = "$WORK/data2"
-
-[auth]
-admins = ["alice"]
-
-[auth.tokens]
-$TOK_ALICE = "alice"
-$TOK_BOB = "bob"
-$TOK_CAROL = "carol"
 EOF
 
 echo "== 2) 身份与 ACL 管理（alice 超管 PUT/GET/DELETE 通；bob 非超管三操作 403）=="
@@ -212,6 +210,24 @@ start_serve "$WORK/serve2.toml.in"
 LOG2=$LOG_CUR
 grep -q "auth enabled (token auth)" "$LOG2" \
   || { echo "FAIL(2 ACL 管理): 启动日志缺 auth enabled 行"; exit 1; }
+
+# R-M15-6 修订（M15 账号入库）：三角色经 bootstrap 超管建号（is_admin 区分
+# 超管/普通），token 服务端生成一次性取回——后续断言沿用三变量名原样消费。
+create_user() { # $1=username $2=is_admin → stdout=token
+  curl -sf -X POST "$URL/api/users" \
+    -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+    -d "{\"username\":\"$1\",\"is_admin\":$2}" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])'
+}
+TOK_ALICE=$(create_user alice true) \
+  || { echo "FAIL(2 ACL 管理): bootstrap 建 alice 超管失败"; exit 1; }
+TOK_BOB=$(create_user bob false) \
+  || { echo "FAIL(2 ACL 管理): bootstrap 建 bob 失败"; exit 1; }
+TOK_CAROL=$(create_user carol false) \
+  || { echo "FAIL(2 ACL 管理): bootstrap 建 carol 失败"; exit 1; }
+for t in "$TOK_ALICE" "$TOK_BOB" "$TOK_CAROL"; do
+  [ ${#t} -eq 64 ] || { echo "FAIL(2 ACL 管理): 建号 token 应为 64 位 hex（得 ${#t} 位）"; exit 1; }
+done
 
 # alice 落三行 ACL（team:x 两角色 + team:tmp 抛弃行）
 curl -sf -X PUT "$URL/api/acl/team:x" -H "authorization: Bearer $TOK_ALICE" \
