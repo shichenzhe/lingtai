@@ -131,6 +131,7 @@ pub fn execute(
     embedding_model: Option<String>,
     json: bool,
     seed: u64,
+    adopt: u32,
 ) -> Result<()> {
     let n = parse_suite(&suite)?;
     let embedding = match (&embedding_url, &embedding_model) {
@@ -140,7 +141,7 @@ pub fn execute(
     };
     let ks = normalize_ks(ks)?;
     let rt = tokio::runtime::Runtime::new()?;
-    let report = rt.block_on(run_eval(&suite, n, &ks, embedding, seed))?;
+    let report = rt.block_on(run_eval(&suite, n, &ks, embedding, seed, adopt))?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -238,6 +239,20 @@ fn split_sizes(n: usize, per: usize) -> Vec<usize> {
         sizes.push(n % per);
     }
     sizes
+}
+
+/// 采纳注入目标（M17 `--adopt N`）：每查询 gold 集前 n 条（gold 是语料
+/// 下标，取数据集既有固定顺序；n=0 → 空集）。确定性：同输入恒同输出；
+/// 注入时经 `ids[i]` 映射成播种后的真实记忆 id 再逐条 GET。
+fn adopt_targets(dataset: &Dataset, n: usize) -> Vec<usize> {
+    if n == 0 {
+        return Vec::new();
+    }
+    dataset
+        .cases
+        .iter()
+        .flat_map(|c| c.gold.iter().take(n).copied())
+        .collect()
 }
 
 /// 词法簇 c 的独占关键词（池耗尽后带序号后缀保唯一）。
@@ -400,6 +415,8 @@ fn subset_metrics(cases: &[ScoredCase], ks: &[usize]) -> SubsetMetrics {
 struct EvalReport {
     suite: String,
     seed: u64,
+    /// 采纳注入条数/查询（M17 `--adopt N`；0 = 未开启）
+    adopt: u32,
     mode: String,
     queries: usize,
     corpus: usize,
@@ -435,6 +452,8 @@ fn toml_str(s: &str) -> String {
 /// `LINGTAI_EVAL_EXTRA_TOML` 非空时原样追加进临时配置（如注入改写过的
 /// `[search]` 加权段做开/关 A/B——CLI flag 面按 plan 冻结，配置实验走
 /// env；坏 TOML 由 serve 启动失败暴露，就绪超时错误带日志尾部）。
+/// recency 段的 A/B 需配 `--adopt N`（gold 采纳注入访问历史）方有差异
+/// 可读。
 fn serve_toml(data_dir: &std::path::Path, port: u16, embedding: Option<(&str, &str)>) -> String {
     let mut s = format!(
         "[server]\nbind = \"127.0.0.1:{port}\"\n\n[storage]\nbackend = \"sqlite\"\ndata_dir = {}\n\n\
@@ -492,12 +511,14 @@ async fn wait_ready(backend: &RestBackend) -> Result<()> {
     bail!("临时 serve 60s 内未就绪")
 }
 
-/// 评测本体（serve 已就绪）：播种 → 逐查询打分 → 指标 + 顺带断言。
+/// 评测本体（serve 已就绪）：播种 → 采纳注入（--adopt）→ 逐查询打分 →
+/// 指标 + 顺带断言。
 async fn eval_body(
     backend: &RestBackend,
     dataset: &Dataset,
     ks: &[usize],
     mode: &str,
+    adopt: u32,
 ) -> Result<EvalReport> {
     // 播种（scope 四槽轮转；add 内联嵌入——embedding 态下向量即时就位）
     let mut ids: Vec<String> = Vec::with_capacity(dataset.memories.len());
@@ -514,6 +535,23 @@ async fn eval_body(
             .await
             .context("播种失败（POST /api/memories）")?;
         ids.push(dto.id);
+    }
+
+    // 采纳注入（M17 --adopt N）：种子完成之后、第一条评测查询之前——对每
+    // 查询 gold 集前 N 条发 GET 触服务端 last_accessed_at（get 底账语义），
+    // 给 gold 注入人工行为历史，使 LINGTAI_EVAL_EXTRA_TOML 注入的
+    // `[search]` recency 旋钮首次可在有访问记录的数据上 A/B。失败仅跳过
+    // 不中断（度量轨，非正确性路径）；N=0 → 零注入（现状零漂移）。
+    let targets = adopt_targets(dataset, adopt as usize);
+    for &i in &targets {
+        let _ = backend.get(&ids[i]).await;
+    }
+    if !targets.is_empty() {
+        eprintln!(
+            "adoption injected: {} items (gold 前 {} 条/查询)",
+            targets.len(),
+            adopt
+        );
     }
 
     // 语料异质化（调参信号）：REST add 的 confidence 恒 0.5、无访问历史
@@ -588,6 +626,7 @@ async fn eval_body(
     Ok(EvalReport {
         suite: String::new(), // 调用方回填
         seed: 0,
+        adopt,
         mode: mode.to_string(),
         queries: dataset.cases.len(),
         corpus: dataset.memories.len(),
@@ -646,6 +685,7 @@ async fn run_eval(
     ks: &[usize],
     embedding: Option<(&str, &str)>,
     seed: u64,
+    adopt: u32,
 ) -> Result<EvalReport> {
     let dataset = gen_dataset(n, seed);
     let work = tempfile::tempdir()?;
@@ -683,7 +723,7 @@ async fn run_eval(
         Some((_, m)) => format!("embedding({m})"),
         None => "bm25".to_string(),
     };
-    let res = eval_body(&backend, &dataset, ks, &mode).await;
+    let res = eval_body(&backend, &dataset, ks, &mode, adopt).await;
     shutdown_child(&mut child).await;
     let mut report = res?;
     report.suite = suite.to_string();
@@ -991,5 +1031,58 @@ mod tests {
         assert_eq!(qs.len(), PARA_TEMPLATES.len(), "模板查询侧须唯一");
         let lex: std::collections::HashSet<&str> = LEX_TOPICS.iter().copied().collect();
         assert_eq!(lex.len(), LEX_TOPICS.len(), "词法关键词须唯一");
+    }
+
+    #[test]
+    fn adopt_args_parse_and_default_zero() {
+        use clap::Parser;
+
+        use crate::cli::args::{Cli, Command};
+        // 缺省 0（零漂移：不注入 = 现行为）
+        let cli = Cli::try_parse_from(["lingtai", "eval"]).unwrap();
+        match cli.command {
+            Command::Eval { adopt, .. } => assert_eq!(adopt, 0),
+            other => panic!("应解析为 Eval，实际 {other:?}"),
+        }
+        // 显式 --adopt 3 → 3
+        let cli = Cli::try_parse_from(["lingtai", "eval", "--adopt", "3"]).unwrap();
+        match cli.command {
+            Command::Eval { adopt, .. } => assert_eq!(adopt, 3),
+            other => panic!("应解析为 Eval，实际 {other:?}"),
+        }
+        // 负值 / 非数值 / 缺值 → clap u32 拒绝
+        assert!(Cli::try_parse_from(["lingtai", "eval", "--adopt", "-1"]).is_err());
+        assert!(Cli::try_parse_from(["lingtai", "eval", "--adopt", "abc"]).is_err());
+        assert!(Cli::try_parse_from(["lingtai", "eval", "--adopt"]).is_err());
+    }
+
+    #[test]
+    fn adopt_injection_touches_gold_prefix_deterministically() {
+        // suite=10：6 词法查询（gold 3 条）+ 4 改写查询（gold 2 条）
+        let d = gen_dataset(10, 42);
+        // n=0 → 零集（--adopt 缺省零漂移）
+        assert!(adopt_targets(&d, 0).is_empty());
+        // n=1 → 每查询 gold 首 1 条：恰 10 项 = 各查询 gold[0]（数据集固定顺序）
+        let t1 = adopt_targets(&d, 1);
+        assert_eq!(t1.len(), 10);
+        assert_eq!(
+            t1,
+            d.cases.iter().map(|c| c.gold[0]).collect::<Vec<_>>(),
+            "n=1 应取各查询 gold 首条"
+        );
+        // n=2 → 每查询贡献其 gold 前 2 条（全部查询 gold ≥ 2）：20 项，
+        // 段落序 = 查询序（flat 展开保持数据集固定顺序）
+        let t2 = adopt_targets(&d, 2);
+        assert_eq!(t2.len(), 20);
+        for (i, c) in d.cases.iter().enumerate() {
+            assert_eq!(&t2[2 * i..2 * i + 2], &c.gold[..2], "查询 {i} 的 gold 前缀");
+        }
+        // gold 不足 n 条 → 取全部：n=5 时 6×3 + 4×2 = 26，下标在界内
+        let t5 = adopt_targets(&d, 5);
+        assert_eq!(t5.len(), 26);
+        assert!(t5.iter().all(|&i| i < d.memories.len()));
+        // 确定性：同输入两次调用恒等
+        assert_eq!(adopt_targets(&d, 2), t2);
+        assert_eq!(adopt_targets(&d, 5), t5);
     }
 }

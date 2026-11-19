@@ -155,6 +155,9 @@ pub enum Command {
         /// 数据集种子（同 seed 同数据，R-M11-5 确定性）
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        /// 采纳注入：种子后对每个查询 gold 集前 N 条发 GET 触访问时间戳（模拟行为历史，度量 recency 旋钮用；0=关闭）
+        #[arg(long, default_value_t = 0)]
+        adopt: u32,
     },
 }
 
@@ -392,7 +395,7 @@ mod tests {
 
     #[test]
     fn eval_flags_parse() {
-        // 缺省：suite synth-zh-100 / k 5,20 / seed 42 / 纯 BM25 态
+        // 缺省：suite synth-zh-100 / k 5,20 / seed 42 / 纯 BM25 态 / adopt 关
         let cli = Cli::try_parse_from(["lingtai", "eval"]).unwrap();
         match cli.command {
             Command::Eval {
@@ -402,6 +405,7 @@ mod tests {
                 embedding_model,
                 json,
                 seed,
+                adopt,
             } => {
                 assert_eq!(suite, "synth-zh-100");
                 assert_eq!(k, vec![5, 20]);
@@ -409,6 +413,7 @@ mod tests {
                 assert_eq!(embedding_model, None);
                 assert!(!json);
                 assert_eq!(seed, 42);
+                assert_eq!(adopt, 0);
             }
             other => panic!("应解析为 Eval，实际 {other:?}"),
         }
@@ -427,6 +432,8 @@ mod tests {
             "--json",
             "--seed",
             "7",
+            "--adopt",
+            "3",
         ])
         .unwrap();
         match cli.command {
@@ -437,6 +444,7 @@ mod tests {
                 embedding_model,
                 json,
                 seed,
+                adopt,
             } => {
                 assert_eq!(suite, "synth-zh-10");
                 assert_eq!(k, vec![5, 10, 20]);
@@ -444,6 +452,7 @@ mod tests {
                 assert_eq!(embedding_model.as_deref(), Some("bge-m3"));
                 assert!(json);
                 assert_eq!(seed, 7);
+                assert_eq!(adopt, 3);
             }
             other => panic!("应解析为 Eval，实际 {other:?}"),
         }

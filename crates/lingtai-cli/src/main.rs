@@ -97,7 +97,16 @@ fn main() -> anyhow::Result<()> {
             embedding_model,
             json,
             seed,
-        } => cli::commands::eval::execute(suite, k, embedding_url, embedding_model, json, seed)?,
+            adopt,
+        } => cli::commands::eval::execute(
+            suite,
+            k,
+            embedding_url,
+            embedding_model,
+            json,
+            seed,
+            adopt,
+        )?,
     }
     Ok(())
 }
