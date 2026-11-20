@@ -190,7 +190,8 @@ pub struct PostgresCfg {
     /// PG 连接 DSN；`backend = "postgres"` 必填——缺失或连不上启动即
     /// 明确报错退出（R-M3-1：不静默回退 sqlite）。
     pub dsn: Option<String>,
-    /// 连接池上限（可选，钳 ≥1）。
+    /// 连接池上限（可选，钳 ≥2——M20 起单写者守卫连接恒占池中 1 条，
+    /// 业务可用 = max_pool − 1；缺省 8）。
     pub max_pool: u32,
     /// BM25 通道（M16，spec §12.12-5）：`"pg_search"`（缺省——BM25 内置
     /// PG，connect 预建扩展 + v9 索引）| `"tantivy"`（逃生舱：无法安装
@@ -626,6 +627,11 @@ pub async fn open_lingtai(cfg: &ServeConfig) -> anyhow::Result<(Arc<Lingtai>, St
 pub fn log_storage_capabilities(kind: StorageKind) {
     tracing::info!("{}", storage_capability_line(kind));
     if let StorageKind::Postgres = kind {
+        // M20：本函数在 open_lingtai 成功之后调用——PG 分支此时守卫
+        // advisory lock 已取得（PgStore::connect 语义），info 一行如实
+        // 报告（auth enabled 行同类：能力日志，分支 only，零漂移面
+        // 多一行）。
+        tracing::info!("{}", guard_lock_line());
         if !pg_dump_available() {
             tracing::warn!(
                 "快照不可用：pg_dump 不在 PATH（可安装 postgresql 客户端或设 PG_DUMP_BIN 指路；\
@@ -644,6 +650,16 @@ fn storage_capability_line(kind: StorageKind) -> String {
             StorageKind::Postgres => "postgres",
         },
         kind.vectors()
+    )
+}
+
+/// M20 单写者守卫日志行（内容单测锁定）：PG 分支在 open_lingtai 成功
+/// （= 守卫 advisory lock 已取得）后打一行——key 直接消费 core 常量
+/// [`lingtai_core::pg::SERVE_GUARD_ADVISORY_KEY`]，与锁实现同源不漂移。
+fn guard_lock_line() -> String {
+    format!(
+        "advisory lock acquired (key {:#x})",
+        lingtai_core::pg::SERVE_GUARD_ADVISORY_KEY
     )
 }
 
@@ -1534,6 +1550,16 @@ mod tests {
         assert_eq!(
             storage_capability_line(StorageKind::Postgres),
             "storage=postgres vectors=pgvector"
+        );
+    }
+
+    /// M20 守卫日志行内容锁定：字面量断言（非同源 format! 重放）——
+    /// core 换 key 而忘改文案/反之，此测试即红。
+    #[test]
+    fn guard_lock_line_locks_key_hex() {
+        assert_eq!(
+            guard_lock_line(),
+            "advisory lock acquired (key 0x4c494e4754410014)"
         );
     }
 

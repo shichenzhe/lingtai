@@ -26,7 +26,8 @@ data_dir = "./data"        # 库在 PG；pg_search 模式下 data_dir 只承载�
 
 [storage.postgres]
 dsn = "postgresql://lingtai:CHANGE_ME@db.example.internal:5432/lingtai"
-max_pool = 8               # 可选：连接池上限（缺省 8）
+max_pool = 8               # 可选：连接池上限（缺省 8；M20 起单写者守卫连接恒占
+                           # 1 条，业务可用 = max_pool − 1，钳 ≥2）
 bm25_backend = "pg_search" # 可选（M16）：BM25 通道——"pg_search"（缺省，BM25
                            # 内置 PG，connect 预建扩展 + bm25 索引）|
                            # "tantivy"（逃生舱：无法安装 pg_search 的环境沿用

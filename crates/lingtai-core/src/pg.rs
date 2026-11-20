@@ -60,8 +60,9 @@ pub const SCHEMA_VERSION: i64 = 10;
 /// 指纹，与同库其他潜在 advisory lock 使用方（人工/运维脚本）错开；
 /// 低 16 位 = `0x0014`（= 20，引入里程碑 M20），留低位供未来换代（改
 /// key = 换锁语义 = 显式决策）。固定 magic 常量、非 DSN 派生——同库
-/// 同 key 才构成单写者互斥，跨库天然隔离（R-M20-3 裁定）。
-pub(crate) const SERVE_GUARD_ADVISORY_KEY: i64 = 0x4C49_4E47_5441_0014;
+/// 同 key 才构成单写者互斥，跨库天然隔离（R-M20-3 裁定）。pub：serve
+/// 启动 info 行（advisory lock acquired）与本常量同源，防两处漂移。
+pub const SERVE_GUARD_ADVISORY_KEY: i64 = 0x4C49_4E47_5441_0014;
 
 /// PG 形态 BM25 通道选择（M16，spec §12.12-5）：`[storage.postgres]
 /// bm25_backend` 配置键的归一形态。
