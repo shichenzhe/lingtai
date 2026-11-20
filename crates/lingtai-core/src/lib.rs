@@ -496,6 +496,13 @@ impl Lingtai {
         *self.embedder.write().unwrap() = e;
     }
 
+    /// 嵌入器是否在场（M21 link pass 的候选源门控：无 embedder → 链接级
+    /// 整体 skip——R-M21-2 降级铁则）。presence-only 探查（读快照不克隆），
+    /// 与检索路的 embedder 判定同槽同源。
+    pub fn has_embedder(&self) -> bool {
+        self.embedder.read().unwrap().is_some()
+    }
+
     /// 注入/移除精排器（`None` = 不精排）。仅 `[llm.reranker]` 配置时注入。
     pub fn set_reranker(&self, r: Option<Reranker>) {
         *self.reranker.write().unwrap() = r;

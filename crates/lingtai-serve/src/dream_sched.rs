@@ -1,9 +1,10 @@
-//! dream 调度器（M2-4/M2-5/M5-T2/M5-T3/M7/M12-TB）：周期触发编码级
+//! dream 调度器（M2-4/M2-5/M5-T2/M5-T3/M7/M12-TB/M21）：周期触发编码级
 //! [`lingtai_dream::encode_pass`]、纠错级 [`lingtai_dream::audit_pass`]、
 //! 升级级 [`lingtai_dream::upgrade_pass`]、归并级
-//! [`lingtai_dream::merge_pass`]、画像级 [`lingtai_dream::profile_pass`]
-//! 与衰减级 [`lingtai_dream::decay_pass`]（encode → audit → upgrade →
-//! merge → profile → decay 同轮先后执行；audit 无水位、每轮独立抽查
+//! [`lingtai_dream::merge_pass`]、画像级 [`lingtai_dream::profile_pass`]、
+//! 衰减级 [`lingtai_dream::decay_pass`] 与链接级
+//! [`lingtai_dream::link_pass`]（encode → audit → upgrade → merge →
+//! profile → decay → link 同轮先后执行；audit 无水位、每轮独立抽查
 //! `audit_sample` 条；upgrade 无水位、每轮取最近 `upgrade_scan` 条
 //! active episodic 窗口；merge 无水位、每轮取最近 `merge_scan` 条
 //! active 记忆窗口；profile 逐 owner（M18 Task 4）、以 dream_state
@@ -20,8 +21,10 @@
 //! 降级铁则：未配置 `llm.chat`（或配置非法）→ LLM 五级（encode/audit/
 //! upgrade/merge/profile）跳过；**衰减级无 LLM 依赖、照常运行**（M7）——
 //! 仅当无 chat 且衰减级两参全 0 时调度器才起一次 warn 后直接返回（进程生命
-//! 周期内配置不变，不进入循环，绝不刷屏）。轮失败（ChatClient 整轮
-//! 不可达）→ warn，encode 水位不动，下一 tick 重试同一批；
+//! 周期内配置不变，不进入循环，绝不刷屏）。链接级（M21 第七位）与衰减
+//! 级同为无 chat 也照跑的 pass：chat 缺席降级纯规则边（weight 0.5），
+//! embedder 缺席整体 skip（pass 内单次 warn，稳态安静）。轮失败
+//! （ChatClient 整轮不可达）→ warn，encode 水位不动，下一 tick 重试同一批；
 //! audit/upgrade/merge 无状态，下轮重新独立抽样/重扫窗口；profile 输入
 //! 水位只在归纳落定后推进（失败轮下轮重试同输入）；decay 游标
 //! （decay_cursor）同 encode 口径不动，重试同批。
@@ -50,6 +53,8 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
     let decay_hard_days = cfg.dream.decay_hard_days;
     let redact = cfg.dream.redact;
     let profile = cfg.dream.profile;
+    let link_top_n = cfg.dream.link.top_n;
+    let link_sim_floor = cfg.dream.link.sim_floor;
     let schedule_secs = cfg.dream.schedule_secs.max(1);
     // 配置在进程生命周期内不变：客户端建一次复用；建不出来按"能力关闭"处理
     let chat: Option<Arc<ChatClient>> = cfg.llm.chat.as_ref().and_then(|c| {
@@ -90,6 +95,8 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
             decay_hard_days,
             redact,
             profile,
+            link_top_n,
+            link_sim_floor,
             "dream scheduler started"
         );
         let mut ticker = tokio::time::interval(Duration::from_secs(schedule_secs));
@@ -212,7 +219,7 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                     }
                 }
             }
-            // 衰减级：merge 后同轮收尾（纯规则无 LLM——未配置 chat 也照跑，
+            // 衰减级：merge 后同轮（纯规则无 LLM——未配置 chat 也照跑，
             // 与 LLM 五级的跳过逻辑区分；两参全 0 时 decay_pass 直接全零返回）
             match lingtai_dream::decay_pass(Arc::clone(&lt), decay_soft_days, decay_hard_days).await
             {
@@ -226,6 +233,32 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                 Err(e) => tracing::warn!(
                     error = %e,
                     "dream decay pass failed; cursor unchanged; retry same batch next tick"
+                ),
+            }
+            // 链接级（M21 第七位）：decay 之后收尾（产边消费的是已编码稳定
+            // 记忆集，不与 encode 竞争同轮新行；spec §12.17）。无 chat 也照跑
+            //（降级纯规则边）；无 embedder 整体 skip（pass 内单次 warn）；
+            // 稳态轮（水位后无新记忆）/ skip 态安静（skipped_reason 不出日志）
+            match lingtai_dream::link_pass(
+                Arc::clone(&lt),
+                chat.as_ref().map(|c| (**c).clone()),
+                link_top_n,
+                link_sim_floor,
+            )
+            .await
+            {
+                Ok(rep) if link_touched(&rep) => tracing::info!(
+                    owners = rep.owners,
+                    candidates = rep.candidates,
+                    confirmed = rep.confirmed,
+                    rejected = rep.rejected,
+                    rule_fallback = rep.rule_fallback,
+                    "dream link pass done"
+                ),
+                Ok(_) => {} // 稳态（无新记忆）/ skip（no embedder）/ top_n=0：安静
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "dream link pass failed; watermark unchanged; retry same window next tick"
                 ),
             }
         }
@@ -267,4 +300,12 @@ fn merge_touched(rep: lingtai_dream::MergeReport) -> bool {
 /// 不算——常驻窗口的地板条不得让每 tick 出 info 日志/落事件，稳态安静）。
 fn decay_touched(rep: lingtai_dream::DecayReport) -> bool {
     rep.soft_decayed > 0 || rep.hard_proposed > 0
+}
+
+/// 链接级本轮是否实际做过事（M21）：有候选对才算（candidates > 0 ⟺
+/// confirmed/rejected/rule_fallback 任一 > 0——三分候选全集）；skip 态
+/// （no embedder）与稳态轮（水位后无新记忆）不出 info 日志（稳态安静，
+/// 事件侧同判定——pass 内部非全零轮才落 dream.link）。
+fn link_touched(rep: &lingtai_dream::LinkReport) -> bool {
+    rep.candidates > 0
 }

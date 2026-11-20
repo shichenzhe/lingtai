@@ -115,7 +115,8 @@ impl Default for GenCfg {
 /// `scope_of_owner(owner)` 库的 user/feedback 型 active 记忆归纳画像，
 /// 见 lingtai-dream profile 模块）。M14 起接
 /// `invalidate_on_rewrite`（会话回退软失效联动开关，缺省开——false =
-/// Rewrite 三态判定仍返回但不联动，见 spec §12.10-4）。
+/// Rewrite 三态判定仍返回但不联动，见 spec §12.10-4）。M21 起接 `link`
+///（链接级第七位参数，见 [`LinkCfg`]——整段缺省时链接级照跑缺省参数）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default)]
 pub struct DreamCfg {
@@ -160,6 +161,36 @@ pub struct DreamCfg {
     /// 在案——spec §12.10-4 铁则例外裁定；既有测试与七脚本不覆盖
     /// Rewrite 重报场景，零漂移照绿为证）。
     pub invalidate_on_rewrite: bool,
+    /// 链接级参数（M21，spec §12.17）：`[dream.link]` 两键
+    /// （[`LinkCfg`]）——整段缺省时链接级**照跑缺省参数**（行为可关的
+    /// 语义在参数自身：top_n=0 关闭；降级铁则见 LinkCfg 字段注）。
+    pub link: LinkCfg,
+}
+
+/// `[dream.link]`（M21，spec §12.17，R-M21-2）：dream 第七位链接级的
+/// 两阶段产边参数（候选 = 纯规则 knn，确认 = LLM 增强或降级规则边）。
+/// 降级铁则：无 `[llm.chat]` → 候选降级规则边（weight 恒 0.5、reason
+/// `rule:knn`）；无 `[llm.embedding]` → 链接级整体 skip（单次 warn，
+/// 零写入零报错）；`top_n = 0` → 关闭链接级（零漂移面与
+/// `audit_sample = 0` 同语义）。
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct LinkCfg {
+    /// 每条水位后新记忆取的 knn 候选邻居数（自身命中占一槽后取前 N）。
+    /// **缺省 8**；0 = 关闭链接级。
+    pub top_n: usize,
+    /// 候选余弦下限：低于此分的近邻不成候选（纯规则分阈，无 LLM 参与
+    /// 候选生成——R-M21-2「候选必须便宜且确定」）。**缺省 0.35**。
+    pub sim_floor: f64,
+}
+
+impl Default for LinkCfg {
+    fn default() -> Self {
+        Self {
+            top_n: 8,
+            sim_floor: 0.35,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -325,6 +356,7 @@ impl Default for DreamCfg {
             redact: true,
             profile: true,
             invalidate_on_rewrite: true,
+            link: LinkCfg::default(),
         }
     }
 }

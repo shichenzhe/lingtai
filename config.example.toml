@@ -110,6 +110,17 @@ keep = 24
 #                           # conflict（软失效不删除，可人工回滚；actor=
 #                           # capture）；false = 三态判定仍返回但不联动；
 #                           # 缺省 true。
+# [dream.link]              # M21：链接级（dream 第七位，decay 之后同轮）——
+#                           # 水位后新记忆的 memory↔memory 无向边生产。两阶段：
+#                           # 候选 = 纯规则 knn 近邻（余弦分阈）；确认 =
+#                           # [llm.chat] 在场时 LLM 判 related/weight/reason，
+#                           # 缺席降级纯规则边（weight 恒 0.5、reason
+#                           # rule:knn）；无 [llm.embedding] 整体 skip（单次
+#                           # warn 零写入）。整段缺省 = 照跑缺省参数；
+#                           # top_n = 0 关闭该级（冻结契约：本文件零新增
+#                           # 生效键，只注释示例）
+# top_n = 8                 # 每条新记忆取的 knn 候选邻居数（缺省 8；0 = 关）
+# sim_floor = 0.35          # 候选余弦下限（缺省 0.35；近邻低于此分不成候选）
 
 # 写入门禁（M12，spec §12.8-3；整段可选——冻结契约：本文件零新增生效键，
 # 只注释示例）。缺省空列表 = 现状直通（所有写入保持各自路径的既有落点，

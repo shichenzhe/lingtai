@@ -30,12 +30,17 @@
 //! 记忆，软级
 //! confidence ×0.9（地板 0.1，直写不进版本链，裁定 R-M7-1），硬级
 //! confidence <0.2 且超硬窗口 → conflict 提议（`decay candidate:` 前缀
-//! 判重幂等，R-M7-2；**硬提议永不自动归档**）。调度（周期触发）在
-//! lingtai-serve 的 dream_sched。
+//! 判重幂等，R-M7-2；**硬提议永不自动归档**）。链接级（link pass，
+//! M21 第七位，spec §12.17）：水位（`lk:o:<owner>` 逐 owner）驱动的新
+//! 记忆 memory↔memory 无向边生产——两阶段（候选纯规则 knn + LLM 确认
+//! 降级链：chat 缺席降规则边 weight 0.5，无 embedder 整体 skip），边经
+//! canonical 归一 + `replace_edges` 触达端全换落库（见 link 模块文档）。
+//! 调度（周期触发）在 lingtai-serve 的 dream_sched。
 
 pub mod audit;
 pub mod decay;
 pub mod encode;
+pub mod link;
 pub mod merge;
 pub mod profile;
 pub mod upgrade;
@@ -43,6 +48,7 @@ pub mod upgrade;
 pub use audit::{AUDIT_SYSTEM_PROMPT, AuditReport, audit_pass};
 pub use decay::{DECAY_CURSOR_KEY, DecayReport, decay_pass};
 pub use encode::{ENCODE_SYSTEM_PROMPT, EncodeReport, encode_pass};
+pub use link::{LINK_SYSTEM_PROMPT, LinkReport, link_pass};
 pub use merge::{MERGE_SYSTEM_PROMPT, MergeReport, merge_pass};
 pub use profile::{PROFILE_SYSTEM_PROMPT, ProfileReport, profile_pass};
 pub use upgrade::{UPGRADE_SYSTEM_PROMPT, UpgradeReport, upgrade_pass};

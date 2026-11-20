@@ -3333,6 +3333,58 @@ async fn stats_ui_page_renders_and_escapes() {
     assert!(page.contains("（无事件）"));
 }
 
+/// （M21 冻结面）`dream.link` 事件进事件流但不进 stats 聚合：/api/stats
+/// 的 dream 段恒五键（encode/audit/upgrade/merge/decay）——link 报告经
+/// events_tail/事件查询面可见，stats 面零触碰（R-M21-4 冻结铁则）。
+#[tokio::test]
+async fn stats_dream_section_stays_five_keys_with_link_events() {
+    let dir = DataDir::new();
+    let (lt, app) = state_with_embedder(dir.path(), None);
+
+    lt.add(NewMemory {
+        type_: MemoryType::Episodic,
+        scope: "personal:hjx".into(),
+        title: None,
+        body: "冻结面演示正文".into(),
+        confidence: 0.6,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+    })
+    .await
+    .unwrap();
+    lt.store
+        .append_event(&NewEvent {
+            kind: "dream.link".into(),
+            actor: "dream".into(),
+            payload: serde_json::json!({
+                "owner": "hjx", "candidates": 2, "confirmed": 1,
+                "rejected": 0, "rule_fallback": 1,
+            }),
+        })
+        .await
+        .unwrap();
+
+    let resp = get(&app, "/api/stats").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    let dream = v["dream"].as_object().unwrap();
+    assert_eq!(dream.len(), 5, "dream 段恒五键（M21 link 不进 stats 聚合）");
+    assert!(
+        dream
+            .keys()
+            .all(|k| ["encode", "audit", "upgrade", "merge", "decay"].contains(&k.as_str())),
+        "键集冻结：{dream:?}"
+    );
+    assert!(dream.get("link").is_none(), "link 键不得出现");
+    // 事件流面可见（additive）：dream.link 进 events_tail
+    let tail = v["events_tail"].as_array().unwrap();
+    assert!(
+        tail.iter().any(|e| e["kind"] == "dream.link"),
+        "dream.link 事件经 events_tail 可查"
+    );
+}
+
 // ---- M11 Task A：scope 尾星前缀检索 + explain 可解释（REST 面） ----
 
 /// 播种跨 scope 语料（全命中锚点「explain锚」）。
