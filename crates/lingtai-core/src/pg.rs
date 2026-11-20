@@ -422,7 +422,10 @@ impl PgStore {
             .map(|rows| {
                 rows.iter()
                     .map(|r| {
-                        let pid: i64 = r.try_get(0).unwrap_or(0);
+                        // pg_locks.pid / pg_stat_activity.pid 列类型为 int4
+                        // （i32）：以 i64 解码必失败被 unwrap_or 吞成 0，诊断
+                        // 恒失真——回归锁见守卫测试的 pid 非 0 断言
+                        let pid: i32 = r.try_get(0).unwrap_or(0);
                         let addr: String = r.try_get(1).unwrap_or_else(|_| "?".into());
                         format!("pid {pid}@{addr}")
                     })
@@ -5742,6 +5745,18 @@ mod dual_tests {
             "应说明锁被另一实例持有：{msg}"
         );
         assert!(msg.contains("独立"), "应给多实例独立库指引：{msg}");
+        // 持锁诊断回归锁：诊断在场时 pid 必为真实非 0 值（pg_locks.pid 列
+        // 为 int4，以 i64 解码必失败被 unwrap_or 吞成 0——本测试环境的库
+        // owner 可见 pg_stat_activity，holders 应在场；极端权限下诊断行
+        // 整体缺席时不误伤）
+        if let Some(i) = msg.find("pid ") {
+            let digits: String = msg[i + 4..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            let pid: i32 = digits.parse().unwrap_or(0);
+            assert!(pid > 0, "持锁会话 pid 不得解码失真为 0：{msg}");
+        }
 
         // ③ Clone 共享守卫：drop 原件后锁仍在（连接唯一，克隆不二次加锁）
         let s2 = s.clone();
