@@ -44,6 +44,7 @@
 //! → 422，其余 → 500（body 通用文案，细节只进日志）；
 //! JSON 反序列化失败由 axum 提取器给 4xx。
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::Extension;
@@ -54,7 +55,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use lingtai_core::Lingtai;
-use lingtai_core::backend::{Role, ScopeSel, TimeRange};
+use lingtai_core::backend::{Role, ScopeSel, ScopeView, TimeRange};
+use lingtai_core::graph::SubGraph;
 use lingtai_core::index::MemFilter;
 use lingtai_core::model::{CoreError, Memory, MemoryStatus, MemoryType, NewMemory};
 use lingtai_mcp::{AddMemoryRequest, CaptureEvent, MemoryDto, capture_event};
@@ -78,6 +80,9 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/capture", post(capture))
         .route("/api/index", get(index_view))
         .route("/api/admin/embed-backfill", post(embed_backfill))
+        // M23（spec §12.19，R-M23-3）：图谱邻域查询面（additive——既有路由
+        // 与 MCP wire 零触碰；UI 的 /graph SVG 页见 ui.rs）
+        .route("/api/graph", get(graph_view))
         // M7-T2：只读统计端点（wire 唯一授权扩展，M1 契约不动）
         .route("/api/stats", get(stats))
         // M13-TB：L0 会话摘要端点（spec §12.9-2；已认证全局门——stats
@@ -1108,6 +1113,159 @@ async fn index_view(
             .into_response(),
         Err(e) => error_response(e),
     }
+}
+
+// ---- M23（spec §12.19，R-M23-3）：GET /api/graph 图谱邻域查询面 ----
+
+/// /api/graph 与 /graph 共用的 hops 参数解析：缺省 1；`0`/越界（>2）
+/// → `Err(文案)`（调用方出 400——与 core `ensure_graph_hops` 同域的
+/// handler 侧预检，报错文案走各自面的错误形态）。
+pub(crate) fn resolve_graph_hops(raw: Option<u32>) -> Result<u32, String> {
+    match raw {
+        None => Ok(1),
+        Some(h) if (1..=2).contains(&h) => Ok(h),
+        Some(h) => Err(format!("parameter `hops` must be 1 or 2; got {h}")),
+    }
+}
+
+/// 行级可见第二道（防御纵深，M10/M21 口径）：图后端已在 `only_scope`
+/// 上收口（scope 不符节点剔除、其边不外泄——core `apply_only_scope`），
+/// handler 层再过一遍 [`ScopeView`] 行级视图——与 M21 图路融合后的
+/// fail-closed 谓词同构：不可见节点剔除，其边随之不外泄。当前参数面下
+/// （scope 级 Reader 门先行通过）两道语义重叠，本道防的是**面间漂移**
+/// （scope 形态扩展/后端替换时查询面不裸奔）。UI 的 /graph 页共用。
+pub(crate) fn apply_graph_row_visibility(sub: &mut SubGraph, view: &ScopeView) {
+    sub.nodes.retain(|n| view.is_visible(&n.scope));
+    let visible: HashSet<&str> = sub.nodes.iter().map(|n| n.id.as_str()).collect();
+    sub.edges
+        .retain(|e| visible.contains(e.src_id.as_str()) && visible.contains(e.dst_id.as_str()));
+}
+
+/// 邻域节点 wire 形态（R-M23-3）：`{id,title,scope,type,status}`——键序
+/// 即裁定文案原序；`type` 键沿 [`MemoryDto`] 的 rename 先例（Rust 字段名
+/// 保留 `type_`）。`title` 可空（无标题记忆）照 `Option` 直出 null。
+#[derive(serde::Serialize)]
+struct GraphNodeDto {
+    id: String,
+    title: Option<String>,
+    scope: String,
+    #[serde(rename = "type")]
+    type_: String,
+    status: String,
+}
+
+/// 邻域边 wire 形态（R-M23-3）：`{src,dst,weight,reason}`——无向边的
+/// canonical 存储序（字典序小者为 src，与 core `GraphEdge` 同源）。
+#[derive(serde::Serialize)]
+struct GraphEdgeDto {
+    src: String,
+    dst: String,
+    weight: f64,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+struct GraphQuery {
+    seed: String,
+    hops: Option<u32>,
+    scope: Option<String>,
+}
+
+/// `GET /api/graph?seed=<id>&hops=1|2&scope=`：图谱邻域查询（M23，
+/// additive REST-only——MCP wire 冻结，explain/since 先例）。
+///
+/// - hops 缺省 1；`0`/越界 → 400（2 跳钳制，R-M21-6 域延续）；
+/// - ACL 同 index_view guard 模式：scope 缺省
+///   `guard.personal_default()`（无鉴权态回退 `personal:default`），
+///   denied → 403（[`Denial::rest`] 同款）；
+/// - seed 悬空 → 404（R-M23-9：handler 查 memories 表判存在性，与图
+///   后端解耦——图后端对不可能存在的 seed 返回空集而非报错）；
+/// - 数据面走 [`Lingtai::graph_neighborhood`] 门面（缺省 RelationalGraph，
+///   `graph_backend = "age"` 时 AgeGraph——open 链分派，T2）；行级
+///   fail-closed 第二道见 [`apply_graph_row_visibility`]。
+async fn graph_view(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Query(p): Query<GraphQuery>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let hops = match resolve_graph_hops(p.hops) {
+        Ok(h) => h,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
+    // scope 归一 + Reader 门（index_view 同款：显式参数 > 本人 personal
+    // 缺省 > 无鉴权回退 personal:default）
+    let scope = p
+        .scope
+        .or_else(|| guard.personal_default())
+        .unwrap_or_else(|| "personal:default".into());
+    if let Some(d) = guard.denied(&scope, Role::Reader) {
+        return d.rest();
+    }
+    // 种子存在性（R-M23-9）：查表判定，404 与图后端解耦
+    match st.lt.get(&p.seed).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("memory {} not found", p.seed) })),
+            )
+                .into_response();
+        }
+        Err(e) => return error_response(e),
+    }
+    // 邻域（only_scope 第一道在后端；行级 ScopeView 第二道在 handler）
+    let fetched = st
+        .lt
+        .graph_neighborhood(std::slice::from_ref(&p.seed), hops, Some(&scope))
+        .await;
+    let mut sub = match fetched {
+        Ok(sub) => sub,
+        Err(e) => return error_response(e),
+    };
+    if let Some(view) = guard.scope_view() {
+        apply_graph_row_visibility(&mut sub, &view);
+    }
+    let dto = |sub: &SubGraph| GraphResponseDto {
+        nodes: sub
+            .nodes
+            .iter()
+            .map(|n| GraphNodeDto {
+                id: n.id.clone(),
+                title: n.title.clone(),
+                scope: n.scope.clone(),
+                type_: n.type_.clone(),
+                status: n.status.clone(),
+            })
+            .collect(),
+        edges: sub
+            .edges
+            .iter()
+            .map(|e| GraphEdgeDto {
+                src: e.src_id.clone(),
+                dst: e.dst_id.clone(),
+                weight: e.weight,
+                reason: e.reason.clone(),
+            })
+            .collect(),
+    };
+    (StatusCode::OK, Json(dto(&sub))).into_response()
+}
+
+/// 邻域响应 wire 形态：`{nodes:[…],edges:[…]}`（键序即裁定文案原序）。
+#[derive(serde::Serialize)]
+struct GraphResponseDto {
+    nodes: Vec<GraphNodeDto>,
+    edges: Vec<GraphEdgeDto>,
 }
 
 // ---- M7-T2：只读统计端点 GET /api/stats（wire 唯一授权扩展，M1 契约不动） ----

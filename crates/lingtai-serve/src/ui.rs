@@ -8,7 +8,10 @@
 //! 303 PRG、零 JS；顶部导航对超管附管理链接，见 [`nav_admin_links`]）；
 //! M15 Task B 起账号管理页 `/users`（超管可视：users 表列表 + 建号表单 +
 //! 重置/禁用/启用/删除；token 创建/重置后在结果页**一次性**显示——不走
-//! 303（重定向即丢），再次 GET 不可复得；锁死/校验失败以横幅重渲染）。
+//! 303（重定向即丢），再次 GET 不可复得；锁死/校验失败以横幅重渲染）；
+//! M23 起 SVG 邻域页 `/graph`（R-M23-4：服务端渲染 SVG——种子居中辐射
+//! 布局、边深浅映射 weight、reason 悬停提示、节点 href 点击=新种子；
+//! 纯 SVG 零 JS，门与 `/api/graph` 同套，见 [`graph_page`]）。
 //! M9-T3 起执行面：读页走已认证全局门（跨库搜索/队列/统计，同 REST
 //! 口径——README 治理节）；详情页读 = reader、编辑表单 = writer、状态
 //! 翻转/回滚 = admin，全部按条目 scope 精确判（403 HTML 页
@@ -20,6 +23,7 @@
 //! 含 `<b>` 高亮）经 [`snippet_to_html`]——先整体转义，再把 `&lt;b&gt;`/
 //! `&lt;/b&gt;` 还原为 `<b>`/`</b>`（仅此两标签），其余一律保持转义。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Router;
@@ -29,6 +33,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use lingtai_core::Lingtai;
 use lingtai_core::backend::{Role, VersionRow};
+use lingtai_core::graph::{GraphEdge, GraphNode, SubGraph};
 use lingtai_core::index::{MemFilter, SearchHit};
 use lingtai_core::model::{Memory, MemoryStatus, NewMemory};
 use serde::Deserialize;
@@ -53,6 +58,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/acl", get(acl_page))
         .route("/users", get(users_page))
         .route("/memories/{id}", get(detail))
+        // M23（spec §12.19，R-M23-4）：SVG 邻域页（additive——既有路由零触碰）
+        .route("/graph", get(graph_page))
         .route("/ui/memories/{id}/edit", post(ui_edit))
         .route("/ui/memories/{id}/status", post(ui_set_status))
         .route("/ui/memories/{id}/rollback", post(ui_rollback))
@@ -471,6 +478,372 @@ fn render_stats(v: &crate::api::StatsView) -> String {
         out.push_str("</table>\n");
     }
     out
+}
+
+// ---- M23（spec §12.19，R-M23-4）：/graph SVG 邻域页（零 JS） ----
+
+/// 辐射布局常量（v1 最小辐射布局，不做力导向）：种子居中原点，hop=1
+/// 内环半径 [`GRAPH_RING_R1`]、hop=2 外环 [`GRAPH_RING_R2`]；viewBox 留
+/// 外环 + 节点框半宽的边距。
+const GRAPH_RING_R1: f64 = 130.0;
+const GRAPH_RING_R2: f64 = 250.0;
+/// 角度起点固定正上方（-π/2，顺时针均分）——确定性锚点。
+const GRAPH_ANGLE_START: f64 = -std::f64::consts::FRAC_PI_2;
+/// 节点框（圆角矩形）尺寸与标题截断上限（按字符，防越界截断 panic）。
+const GRAPH_NODE_W: f64 = 132.0;
+const GRAPH_NODE_H: f64 = 40.0;
+const GRAPH_TITLE_MAX: usize = 12;
+
+/// 种子 → 各节点跳数（0/1/2）：可见子图边集上的 BFS（深度 ≤ 2——邻域
+/// 域钳制同源）。返回表缺席的 id（理论不可达——后端装配即邻域）由
+/// 调用方按外环兜底。纯函数，单测锁定。
+fn graph_hops(seed: &str, edges: &[GraphEdge]) -> HashMap<String, u32> {
+    let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+    for e in edges {
+        adj.entry(e.src_id.clone())
+            .or_default()
+            .push(e.dst_id.clone());
+        adj.entry(e.dst_id.clone())
+            .or_default()
+            .push(e.src_id.clone());
+    }
+    let mut hops: HashMap<String, u32> = HashMap::new();
+    hops.insert(seed.to_string(), 0);
+    let mut frontier: Vec<String> = vec![seed.to_string()];
+    for depth in 1..=2u32 {
+        let mut next = Vec::new();
+        for id in &frontier {
+            for nb in adj.get(id).into_iter().flatten() {
+                if !hops.contains_key(nb) {
+                    hops.insert(nb.clone(), depth);
+                    next.push(nb.clone());
+                }
+            }
+        }
+        frontier = next;
+    }
+    hops
+}
+
+/// 辐射布局纯函数（R-M23-4）：种子（hop 0）居中原点；hop=1 内环 /
+/// hop≥2 外环，同环角度均分、起点固定 [`GRAPH_ANGLE_START`]；环内按 id
+/// 升序布位——**同输入同输出，且与输入顺序无关**（确定性，单测锁定）。
+/// 返回 `(id, x, y)`（SVG 坐标系，y 向下）。
+fn graph_layout(nodes: &[String], hop_of: impl Fn(&str) -> u32) -> Vec<(String, f64, f64)> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for hop in [0u32, 1, 2] {
+        // hop≥2 同入外环（域钳 1..=2，防御性收口）
+        let mut ring: Vec<&String> = nodes
+            .iter()
+            .filter(|n| match hop {
+                2 => hop_of(n) >= 2,
+                h => hop_of(n) == h,
+            })
+            .collect();
+        ring.sort();
+        let n = ring.len();
+        for (i, id) in ring.into_iter().enumerate() {
+            let (x, y) = if hop == 0 {
+                (0.0, 0.0)
+            } else {
+                let r = if hop == 1 {
+                    GRAPH_RING_R1
+                } else {
+                    GRAPH_RING_R2
+                };
+                let angle = GRAPH_ANGLE_START + i as f64 * (std::f64::consts::TAU / n as f64);
+                (r * angle.cos(), r * angle.sin())
+            };
+            out.push((id.clone(), x, y));
+        }
+    }
+    out
+}
+
+/// 边深浅/线宽映射（weight ∈ (0,1]——写入校验口径；域外钳 [0,1] 为
+/// 防御面）：weight 越大线越粗（1→4）越深（0.25→0.9）。纯函数，单测锁定。
+fn edge_style(weight: f64) -> (f64, f64) {
+    let w = if weight.is_finite() {
+        weight.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (1.0 + 3.0 * w, 0.25 + 0.65 * w)
+}
+
+/// hop 层级着色（描边宽/不透明度：越近越实；seed 最重）。
+fn node_style(hop: u32) -> (f64, f64) {
+    match hop {
+        0 => (2.0, 1.0),
+        1 => (1.5, 0.8),
+        _ => (1.2, 0.55),
+    }
+}
+
+/// SVG 转义：与 HTML 共用 [`html_escape`] 的五字符集（`& < > " '`——
+/// `'` 走数字引用 `&#39;`，XML 合法）。SVG 文本节点与属性值两上下文的
+/// 注入面由此闭死（inline SVG 在 HTML 里同时受两套解析规则约束）。
+fn svg_escape(s: &str) -> String {
+    html_escape(s)
+}
+
+/// query 值百分号编码（节点 href 用）：unreserved（ALNUM / `-_.~`）外
+/// 全部 `%XX`——id/scope 任意字节不破坏 URL 结构。
+fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// 标题截断（按字符，防 UTF-8 边界 panic）：超限取前 `max` 字符 + `…`。
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max).collect();
+        format!("{cut}…")
+    }
+}
+
+#[derive(Deserialize)]
+struct GraphPageQuery {
+    seed: Option<String>,
+    hops: Option<u32>,
+    scope: Option<String>,
+}
+
+/// `GET /graph?seed=…&hops=1|2&scope=`：SVG 邻域页（M23，R-M23-4——零
+/// JS 服务端渲染）。与 /api/graph 同一套参数与门（hops 预检 400 HTML
+/// 页 / scope guard / 种子悬空 404 页 / 行级 fail-closed 第二道）；另加
+/// **种子本体 reader 门**（详情页同款）：本页渲染种子标题等元数据，
+/// 对不可见 scope 的种子按越权 403（不可见即不存在口径下标题不外泄）。
+/// 缺 seed 给引导页（200，零 JS GET 表单）。
+async fn graph_page(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Query(p): Query<GraphPageQuery>,
+) -> Response {
+    let acl_link = nav_admin_links(auth.as_deref());
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let Some(seed) = p.seed.filter(|s| !s.is_empty()) else {
+        return graph_prompt_page(acl_link);
+    };
+    let hops = match crate::api::resolve_graph_hops(p.hops) {
+        Ok(h) => h,
+        Err(msg) => return graph_bad_request_page(&msg, acl_link),
+    };
+    // 种子存在性（R-M23-9）+ 种子本体 reader 门（本页渲染种子内容）
+    let m = match st.lt.get(&seed).await {
+        Ok(Some(m)) => m,
+        Ok(None) => return not_found_response(acl_link),
+        Err(e) => return crate::api::error_response(e),
+    };
+    if let Some(d) = guard.denied(&m.scope, Role::Reader) {
+        return ui_forbidden(&d);
+    }
+    // scope 归一 + Reader 门（index_view / /api/graph 同款）
+    let scope_param = p.scope.clone();
+    let scope = p
+        .scope
+        .or_else(|| guard.personal_default())
+        .unwrap_or_else(|| "personal:default".into());
+    if let Some(d) = guard.denied(&scope, Role::Reader) {
+        return ui_forbidden(&d);
+    }
+    match st
+        .lt
+        .graph_neighborhood(std::slice::from_ref(&m.id), hops, Some(&scope))
+        .await
+    {
+        Ok(mut sub) => {
+            if let Some(view) = guard.scope_view() {
+                crate::api::apply_graph_row_visibility(&mut sub, &view);
+            }
+            graph_neighborhood_page(&m, &sub, hops, &scope, scope_param.as_deref(), acl_link)
+        }
+        Err(e) => crate::api::error_response(e),
+    }
+}
+
+/// 邻域页正文组装（种子元数据行 + 跳数切换链接 + SVG）。
+fn graph_neighborhood_page(
+    m: &Memory,
+    sub: &SubGraph,
+    hops: u32,
+    scope: &str,
+    scope_param: Option<&str>,
+    acl_link: bool,
+) -> Response {
+    let seed_node = GraphNode {
+        id: m.id.clone(),
+        title: m.title.clone(),
+        scope: m.scope.clone(),
+        type_: m.type_.as_str().to_string(),
+        status: m.status.as_str().to_string(),
+    };
+    let svg = graph_svg(&seed_node, sub, hops, scope_param);
+    let title = m.title.clone().unwrap_or_else(|| excerpt(&m.body));
+    let empty_note = if sub.edges.is_empty() {
+        "<p class=\"meta\">该记忆在此 scope 下暂无关联边。</p>\n"
+    } else {
+        ""
+    };
+    // 跳数切换（零 JS 链接）
+    let other = if hops == 1 { 2 } else { 1 };
+    let link = |h: u32| {
+        let mut url = format!("/graph?seed={}&hops={h}", urlencode(&m.id));
+        if let Some(s) = scope_param {
+            url.push_str(&format!("&scope={}", urlencode(s)));
+        }
+        url
+    };
+    let body = format!(
+        "<h1>图谱邻域</h1>\n\
+         <p class=\"meta\">种子：<a href=\"/memories/{id}\">{title}</a> · \
+         scope <code>{scope}</code> · <a href=\"{l1}\">{hops} 跳</a> / \
+         <a href=\"{l2}\">{other} 跳</a></p>\n{empty_note}{svg}",
+        id = html_escape(&m.id),
+        title = html_escape(&title),
+        scope = html_escape(scope),
+        l1 = html_escape(&link(hops)),
+        l2 = html_escape(&link(other)),
+    );
+    (
+        StatusCode::OK,
+        Html(page_with_admin("图谱邻域 · 灵台", &body, acl_link)),
+    )
+        .into_response()
+}
+
+/// 缺 seed 引导页（200）：说明 + 零 JS GET 表单（action=/graph）。
+fn graph_prompt_page(acl_link: bool) -> Response {
+    let body = "<h1>图谱邻域</h1>\n\
+        <p class=\"meta\">指定种子记忆 id 查看邻域图：种子居中，1 跳邻居内环、\
+        2 跳外环；边深浅映射权重；点击节点即以该节点为新种子展开。</p>\n\
+        <form method=\"get\" action=\"/graph\">\n\
+        <input type=\"search\" name=\"seed\" placeholder=\"记忆 id（如 01J…）\">\n\
+        <button type=\"submit\">查看邻域</button>\n</form>\n";
+    (
+        StatusCode::OK,
+        Html(page_with_admin("图谱邻域 · 灵台", body, acl_link)),
+    )
+        .into_response()
+}
+
+/// /graph 参数错误页（400 HTML，文案经 [`html_escape`]）。
+fn graph_bad_request_page(msg: &str, acl_link: bool) -> Response {
+    let body = format!(
+        "<h1>400 · 参数错误</h1>\n<p class=\"error\">{}</p>\n\
+         <p><a href=\"/\">← 返回搜索</a></p>\n",
+        html_escape(msg)
+    );
+    (
+        StatusCode::BAD_REQUEST,
+        Html(page_with_admin("参数错误 · 灵台", &body, acl_link)),
+    )
+        .into_response()
+}
+
+/// 邻域 SVG（服务端渲染，零 JS）：环参考线（虚线）→ 边（先画，节点框
+/// 盖线端；`<title>` 悬停给 reason）→ 节点（圆角矩形 + 截断标题 +
+/// href 新种子链接；`data-hop` 层级标记兼作确定性测试锚）。所有用户
+/// 文本（标题/scope/reason/状态）经 [`svg_escape`]。着色走
+/// `currentColor` + 不透明度——随页面明暗主题自适应。
+fn graph_svg(seed: &GraphNode, sub: &SubGraph, hops: u32, scope_param: Option<&str>) -> String {
+    let hop_map = graph_hops(&seed.id, &sub.edges);
+    let ring_ids: Vec<String> = sub
+        .nodes
+        .iter()
+        .filter(|n| n.id != seed.id)
+        .map(|n| n.id.clone())
+        .collect();
+    let hop_of = |id: &str| hop_map.get(id).copied().unwrap_or(2);
+    let placed = graph_layout(&ring_ids, hop_of);
+    let node_of: HashMap<&str, &GraphNode> = sub.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let pos_of: HashMap<&str, (f64, f64)> = placed
+        .iter()
+        .map(|(id, x, y)| (id.as_str(), (*x, *y)))
+        .collect();
+    let center = |id: &str| pos_of.get(id).copied().unwrap_or((0.0, 0.0));
+
+    let mut out = String::from(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"-340 -300 680 600\" \
+         role=\"img\" aria-label=\"记忆邻域图\" style=\"max-width:100%;height:auto\">\n",
+    );
+    for r in [GRAPH_RING_R1, GRAPH_RING_R2] {
+        out.push_str(&format!(
+            "<circle cx=\"0\" cy=\"0\" r=\"{r:.0}\" fill=\"none\" stroke=\"currentColor\" \
+             stroke-opacity=\"0.12\" stroke-dasharray=\"4 6\"/>\n"
+        ));
+    }
+    out.push_str("<g class=\"edges\">\n");
+    for e in &sub.edges {
+        let (x1, y1) = center(&e.src_id);
+        let (x2, y2) = center(&e.dst_id);
+        let (w, o) = edge_style(e.weight);
+        out.push_str(&format!(
+            "<line x1=\"{x1:.1}\" y1=\"{y1:.1}\" x2=\"{x2:.1}\" y2=\"{y2:.1}\" \
+             stroke=\"currentColor\" stroke-width=\"{w:.2}\" stroke-opacity=\"{o:.2}\">\
+             <title>{}</title></line>\n",
+            svg_escape(&e.reason)
+        ));
+    }
+    out.push_str("</g>\n<g class=\"nodes\">\n");
+    out.push_str(&svg_node(seed, 0.0, 0.0, 0, hops, scope_param));
+    for (id, x, y) in &placed {
+        if let Some(n) = node_of.get(id.as_str()) {
+            out.push_str(&svg_node(n, *x, *y, hop_of(id), hops, scope_param));
+        }
+    }
+    out.push_str("</g>\n</svg>\n");
+    out
+}
+
+/// 单节点 SVG 组：`<a href>` 包裹（点击 = 该节点为新种子），`data-hop`
+/// 层级标记，`<title>` 悬停给完整未截断元数据。
+fn svg_node(
+    n: &GraphNode,
+    x: f64,
+    y: f64,
+    hop: u32,
+    hops: u32,
+    scope_param: Option<&str>,
+) -> String {
+    let full_title = n.title.as_deref().unwrap_or(&n.id);
+    let label = truncate_chars(full_title, GRAPH_TITLE_MAX);
+    let (sw, so) = node_style(hop);
+    let mut href = format!("/graph?seed={}&hops={hops}", urlencode(&n.id));
+    if let Some(s) = scope_param {
+        href.push_str(&format!("&scope={}", urlencode(s)));
+    }
+    let tip = format!("{} · {} · {} · {}", full_title, n.scope, n.type_, n.status);
+    format!(
+        "<a href=\"{href}\"><g class=\"node\" data-hop=\"{hop}\" \
+         transform=\"translate({x:.1},{y:.1})\">\n\
+         <title>{tip}</title>\n\
+         <rect x=\"{rx:.0}\" y=\"{ry:.0}\" width=\"{rw:.0}\" height=\"{rh:.0}\" rx=\"8\" \
+         fill=\"none\" stroke=\"currentColor\" stroke-width=\"{sw:.1}\" \
+         stroke-opacity=\"{so:.2}\"/>\n\
+         <text text-anchor=\"middle\" dominant-baseline=\"middle\" font-size=\"13\" \
+         fill=\"currentColor\">{label}</text>\n</g></a>\n",
+        href = svg_escape(&href),
+        tip = svg_escape(&tip),
+        label = svg_escape(&label),
+        rx = -GRAPH_NODE_W / 2.0,
+        ry = -GRAPH_NODE_H / 2.0,
+        rw = GRAPH_NODE_W,
+        rh = GRAPH_NODE_H,
+    )
 }
 
 // ---- 详情页（M1 只读字段 + M2 编辑 / 状态操作 / 版本历史） ----
@@ -1508,5 +1881,132 @@ mod tests {
         assert_eq!(snippet_to_html("&lt;b&gt;"), "&amp;lt;b&amp;gt;");
         // 实体字符安全：& → &amp;（不产生新实体注入）
         assert_eq!(snippet_to_html("<b>a&b</b>"), "<b>a&amp;b</b>");
+    }
+
+    // ---- M23（spec §12.19）：/graph 纯函数 ----
+
+    #[test]
+    fn graph_layout_seed_center_and_two_rings() {
+        // 种子居中原点；hop1 内环 / hop2 外环半径精确；角度起点固定正上方
+        let ids = ["n1", "n2", "a", "x", "y", "z"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>();
+        let hop_of = |id: &str| match id {
+            "n1" | "n2" => 1u32,
+            "a" => 0u32,
+            _ => 2u32,
+        };
+        let placed = graph_layout(&ids, hop_of);
+        assert_eq!(placed.len(), 6);
+        let pos = |id: &str| {
+            placed
+                .iter()
+                .find(|(p, _, _)| p == id)
+                .map(|(_, x, y)| (*x, *y))
+                .unwrap()
+        };
+        // 种子：原点
+        let (x, y) = pos("a");
+        assert_eq!((x, y), (0.0, 0.0));
+        // 内环两节点：半径 R1、起点 -π/2（正上）与对侧
+        let (x1, y1) = pos("n1");
+        let (x2, y2) = pos("n2");
+        assert!((x1.hypot(y1) - GRAPH_RING_R1).abs() < 1e-9);
+        assert!((x2.hypot(y2) - GRAPH_RING_R1).abs() < 1e-9);
+        assert!(
+            (x1 - 0.0).abs() < 1e-9 && (y1 + GRAPH_RING_R1).abs() < 1e-9,
+            "起点正上方"
+        );
+        assert!(
+            (x2 - 0.0).abs() < 1e-9 && (y2 - GRAPH_RING_R1).abs() < 1e-9,
+            "对侧"
+        );
+        // 外环三节点：半径 R2、三等分（起点正上）
+        for (id, expect_deg) in [("x", -90.0), ("y", 30.0), ("z", 150.0)] {
+            let (x, y) = pos(id);
+            assert!((x.hypot(y) - GRAPH_RING_R2).abs() < 1e-9, "{id} 在外环");
+            let deg = y.atan2(x).to_degrees();
+            assert!(
+                (deg - expect_deg).abs() < 1e-6,
+                "{id} 角度 {deg} ≈ {expect_deg}"
+            );
+        }
+        // 确定性：同输入同输出；输入顺序无关（环内按 id 排序布位）
+        let shuffled = ["z", "n2", "a", "y", "x", "n1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(graph_layout(&shuffled, hop_of), placed);
+        assert_eq!(graph_layout(&ids, hop_of), placed);
+    }
+
+    #[test]
+    fn graph_edge_style_maps_weight_monotonically() {
+        let (w_hi, o_hi) = edge_style(1.0);
+        let (w_lo, o_lo) = edge_style(0.25);
+        assert_eq!(w_hi, 4.0);
+        assert_eq!(o_hi, 0.9);
+        assert_eq!(w_lo, 1.75);
+        assert!((o_lo - 0.4125).abs() < 1e-12);
+        // 域外钳制（weight 库内恒 (0,1]——钳制是防御面）
+        assert_eq!(edge_style(7.5), (w_hi, o_hi));
+        assert_eq!(edge_style(-1.0), edge_style(0.0));
+        // 单调：weight 越大线越粗、越深
+        assert!(w_lo < w_hi && o_lo < o_hi);
+    }
+
+    #[test]
+    fn svg_escape_covers_xml_context() {
+        // XML 文本/属性两上下文的注入面：& < > " ' 全转义（' 走数字引用，
+        // XML 合法——复用 html_escape 的五字符集，见 svg_escape 文档）
+        assert_eq!(svg_escape(""), "");
+        assert_eq!(svg_escape("plain 中文 · 灵台"), "plain 中文 · 灵台");
+        assert_eq!(
+            svg_escape("<script>alert(\"x\")</script>"),
+            "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;"
+        );
+        assert_eq!(svg_escape("a&b'c\"d<e>f"), "a&amp;b&#39;c&quot;d&lt;e&gt;f");
+    }
+
+    #[test]
+    fn graph_hops_bfs_within_two() {
+        let e = |a: &str, b: &str, w: f64| GraphEdge {
+            src_id: a.to_string(),
+            dst_id: b.to_string(),
+            weight: w,
+            reason: "r".into(),
+        };
+        // 链 seed–a–b + 环 a–c：
+        let edges = vec![e("seed", "a", 1.0), e("a", "b", 0.5), e("a", "c", 0.5)];
+        let hops = graph_hops("seed", &edges);
+        assert_eq!(hops.get("seed"), Some(&0));
+        assert_eq!(hops.get("a"), Some(&1));
+        assert_eq!(hops.get("b"), Some(&2));
+        assert_eq!(hops.get("c"), Some(&2));
+        assert!(!hops.contains_key("unrelated"), "域外节点不进表");
+        // 无边种子：只有自身
+        let hops = graph_hops("seed", &[]);
+        assert_eq!(hops.get("seed"), Some(&0));
+        assert_eq!(hops.len(), 1);
+    }
+
+    #[test]
+    fn graph_title_truncates_on_char_boundary() {
+        assert_eq!(truncate_chars("短标题", 12), "短标题");
+        let long = "乙邻居超长标题需要截断处理才行";
+        // take(9)：乙邻居超长标题需要（9 字符）+ …
+        assert_eq!(truncate_chars(long, 9), "乙邻居超长标题需要…");
+        assert_eq!(truncate_chars(long, 12), "乙邻居超长标题需要截断处…");
+        assert_eq!(truncate_chars("", 12), "");
+    }
+
+    #[test]
+    fn graph_urlencode_keeps_unreserved() {
+        assert_eq!(urlencode("01ABZZ0"), "01ABZZ0");
+        assert_eq!(urlencode("a b"), "a%20b");
+        assert_eq!(urlencode("a&b=c?d#e"), "a%26b%3Dc%3Fd%23e");
+        assert_eq!(urlencode("中"), "%E4%B8%AD");
+        assert_eq!(urlencode("-_.~"), "-_.~");
     }
 }
