@@ -74,10 +74,23 @@ async fn active_episodic(
     body: &str,
     transcript: &TranscriptRecord,
 ) -> Memory {
+    active_episodic_in_scope(lt, "personal:hjx", title, body, transcript).await
+}
+
+/// 一条指定 scope 的 active episodic（M22 双 scope 聚类门测试用；
+/// 其余同 [`active_episodic`]——两位 owner 的 episodic 同库不同 scope，
+/// 即 M18 逐 owner encode 打破「同批同 scope」旧不变量后的真实形态）。
+async fn active_episodic_in_scope(
+    lt: &Lingtai,
+    scope: &str,
+    title: &str,
+    body: &str,
+    transcript: &TranscriptRecord,
+) -> Memory {
     let date = transcript.at.split('T').next().unwrap_or("");
     lt.add(NewMemory {
         type_: MemoryType::Episodic,
-        scope: "personal:hjx".into(),
+        scope: scope.into(),
         title: Some(title.into()),
         body: body.into(),
         confidence: 0.8,
@@ -1010,6 +1023,170 @@ async fn two_segment_residual_pointers_skip_gracefully_in_cross_scene() {
         assert_eq!(
             lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
             MemoryStatus::Active
+        );
+    }
+}
+
+// ---- M22（spec §12.18，R-M22-1）：same-scope 聚类门（R-M18-11 根治） ----
+
+/// 双 scope 库（personal:alice + personal:bob 各两条跨 session 近向量
+/// episodic）：四条两两余弦全过 0.80 阈值——无门时聚成一枚跨 scope 4 成员
+/// 簇，`majority_scope` 多数裁定把提议落进单方库；门后候选生成层按 scope
+/// 分桶，alice/bob 各成 2 成员簇，产出提议组内恒同 scope（提议 scope =
+/// 成员 scope），跨 scope 组不再出现于新提议。
+#[tokio::test]
+async fn cluster_groups_never_cross_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+
+    // 四个 session（各成员场景独立）× 四条近向量（全批有向量 → 向量路径）
+    let mut sessions = Vec::new();
+    for (i, session) in ["s-1", "s-2", "s-3", "s-4"].iter().enumerate() {
+        sessions.push(upsert_transcript(&lt, session, &format!("会话内容{i}")).await);
+        std::thread::sleep(Duration::from_millis(2)); // ULID 时间戳递增
+    }
+    let specs: [(&str, &str, [f32; 2]); 4] = [
+        ("personal:alice", "连接池治理甲", [0.99, 0.10]),
+        ("personal:alice", "连接池治理乙", [0.98, 0.12]),
+        ("personal:bob", "连接池治理丙", [0.995, 0.09]),
+        ("personal:bob", "连接池治理丁", [0.985, 0.11]),
+    ];
+    for (i, (scope, title, vec)) in specs.iter().enumerate() {
+        let m = active_episodic_in_scope(
+            &lt,
+            scope,
+            title,
+            &format!("数据库连接耗尽，部署 pgbouncer 中间件缓解的记录{i}。"),
+            &sessions[i],
+        )
+        .await;
+        lt.store.upsert_vector(&m.id, 2, vec).await.unwrap();
+    }
+
+    let (_s, chat) = chat_returning(UPGRADE_TRUE).await;
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        (rep.clusters_scanned, rep.proposals_created),
+        (2, 2),
+        "scope 分桶后 alice/bob 各成一枚 2 成员簇（非 1 枚跨 scope 4 成员簇）"
+    );
+
+    // 不变式：产出组组内全同 scope——每枚提议的 sources 指向的记忆 scope
+    // 恒等于提议自身 scope
+    let pending = semantics_of(&lt, MemoryStatus::Pending).await;
+    assert_eq!(pending.len(), 2);
+    for sem in &pending {
+        assert!(
+            sem.scope == "personal:alice" || sem.scope == "personal:bob",
+            "提议 scope 应为成员 scope，得 {}",
+            sem.scope
+        );
+        assert_eq!(sem.sources.len(), 2, "桶内 2 成员簇");
+        for src in &sem.sources {
+            let id = src.strip_prefix("lt:e:").expect("sources 为 lt:e: 指针");
+            let m = lt.store.get_memory(id).await.unwrap().expect("原件在场");
+            assert_eq!(
+                m.scope, sem.scope,
+                "聚类组内全同 scope（跨租户成员不得进同一提议）"
+            );
+        }
+    }
+    // 双方各得一枚提议（而非多数裁定产出的单枚跨 scope 提议）
+    let mut scopes: Vec<&str> = pending.iter().map(|m| m.scope.as_str()).collect();
+    scopes.sort_unstable();
+    assert_eq!(scopes, vec!["personal:alice", "personal:bob"]);
+}
+
+/// 门断新增不溯往：存量 pending 跨 scope 提议（sources 指向 alice/bob
+/// 两侧原件——M22 之前产出的历史行）跑 pass 后原样在场（Pending 状态、
+/// scope、sources 不动，不落版本行）——人工批准面仍可处置既有提议；
+/// 其成员被 dup 滤除，本轮不产生任何新提议。
+#[tokio::test]
+async fn legacy_pending_cross_scope_proposal_is_not_cleaned() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+
+    // 跨 scope 近向量对（门前本会聚成一枚跨 scope 簇并再产新提议）
+    let t1 = upsert_transcript(&lt, "s-1", "会话一内容").await;
+    std::thread::sleep(Duration::from_millis(2));
+    let t2 = upsert_transcript(&lt, "s-2", "会话二内容").await;
+    let a = active_episodic_in_scope(
+        &lt,
+        "personal:alice",
+        "连接池治理甲",
+        "数据库连接耗尽，用 pgbouncer 做中间件后缓解。",
+        &t1,
+    )
+    .await;
+    let b = active_episodic_in_scope(
+        &lt,
+        "personal:bob",
+        "连接池治理乙",
+        "数据库连接经常耗尽，部署 pgbouncer 中间件缓解。",
+        &t2,
+    )
+    .await;
+    lt.store
+        .upsert_vector(&a.id, 2, &[0.99, 0.1])
+        .await
+        .unwrap();
+    lt.store
+        .upsert_vector(&b.id, 2, &[0.98, 0.12])
+        .await
+        .unwrap();
+
+    // 存量 pending 跨 scope 提议（历史行：多数裁定落 alice 库、跨库指针）
+    let legacy = lt
+        .add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:alice".into(),
+            title: Some("历史跨库规则".into()),
+            body: "M22 之前产出的跨 scope 历史提议正文。".into(),
+            confidence: 0.6,
+            status: MemoryStatus::Pending,
+            tags: vec![],
+            sources: vec![format!("lt:e:{}", a.id), format!("lt:e:{}", b.id)],
+        })
+        .await
+        .unwrap();
+
+    let (_s, chat) = chat_returning(UPGRADE_TRUE).await;
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        (rep.clusters_scanned, rep.proposals_created),
+        (0, 0),
+        "成员被存量提议引用 → dup 滤除，不产生新提议"
+    );
+    assert_eq!(rep.skipped_dup, 2);
+    assert_eq!(rep.reconciled_archived, 0, "pending 提议不触发对账归档");
+
+    // 不溯往：存量提议原样在场，人工批准面仍可处置
+    let got = lt
+        .store
+        .get_memory(&legacy.id)
+        .await
+        .unwrap()
+        .expect("存量跨 scope 提议不得被清理");
+    assert_eq!(got.status, MemoryStatus::Pending);
+    assert_eq!(got.scope, "personal:alice");
+    let mut sources = got.sources.clone();
+    sources.sort();
+    let mut expect = vec![format!("lt:e:{}", a.id), format!("lt:e:{}", b.id)];
+    expect.sort();
+    assert_eq!(sources, expect, "sources 原样不动");
+    assert!(
+        versions_of(dir.path(), &legacy.id).is_empty(),
+        "不得动存量提议（无版本行）"
+    );
+    for m in [&a, &b] {
+        assert_eq!(
+            lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+            MemoryStatus::Active,
+            "提议未批准，原件不得被对账归档"
         );
     }
 }

@@ -19,12 +19,16 @@
 //!    超过 0.80 阈值即连边成连通簇（O(n²) 成对比较，n ≤ scan 窗口，后台
 //!    轮次可接受）；任一缺向量（如未配置 embedding）→ 整批退化 BM25 交叉
 //!    检索近似（互为批内 top-5 且分超低阈才连边——BM25 分值随语料漂移，
-//!    阈值只作粗筛，等价与否由 LLM 兜底裁决）。
+//!    阈值只作粗筛，等价与否由 LLM 兜底裁决）。**same-scope 聚类门**
+//!    （M22，R-M22-1 根治 R-M18-11）：聚类按 scope 分桶——跨 scope
+//!    （跨租户）成员永不成簇；断新增不溯往（存量 pending 历史 cross-scope
+//!    提议不清理，人工批准面仍可处置）。
 //! 4. **跨场景资格**：簇须跨 ≥2 个不同 session 的 transcript 指针（取每
 //!    成员首个 `lt:t:` 指针解析 session；同 session 的相似簇是单场景
 //!    重复，不升格——场景独立性）。
 //! 5. **LLM 裁决** → upgrade=true：产出 pending semantic（confidence
-//!    0.6、scope=簇成员多数 scope、sources=全部成员 `lt:e:<id>`）。
+//!    0.6、scope=簇成员多数 scope——M22 same-scope 聚类门后簇内恒同
+//!    scope，多数裁定退化为直取该 scope、sources=全部成员 `lt:e:<id>`）。
 //!    **升级永不自动生效**：一律 pending，人工批准（置 active）后由下一
 //!    轮对账归档原件——指针语义、幂等、可回滚。
 //!
@@ -366,6 +370,13 @@ async fn reconcile_archived(lt: &Lingtai) -> anyhow::Result<usize> {
 ///   才连边（tantivy 序即分值降序，过滤后截前 N 保持 top-N 语义）。
 ///   查询语法解析失败的成员（正文含 `error:` 前缀/不成对引号等）按
 ///   孤立点单点跳过（warn），不上抛整轮。
+/// - **same-scope 聚类门**（M22，R-M22-1 根治 R-M18-11）：候选生成层按
+///   scope 分桶后桶内聚类——向量路径跨 scope 对不比较不连边，BM25 退化
+///   top-N 只计同 scope 桶内命中（跨 scope 命中不占槽，与窗口外命中同
+///   口径）；跨桶无边 → 连通分量（簇）组内恒同 scope，跨租户成员永不成
+///   簇。单 scope 库（单用户部署）全对同 scope，逐字节不变。门在生成层
+///   而非提议渲染层——渲染层过滤会让组残缺成假组。断新增不溯往：存量
+///   pending 历史 cross-scope 提议不清理（人工批准面处置）。
 ///
 /// 返回 ≥2 成员的连通簇（单成员无可印证对象，直接丢弃）；簇间按最早
 /// 成员的窗口序、簇内按窗口序，结果确定。
@@ -389,9 +400,13 @@ async fn cluster_candidates(
         .iter()
         .all(|m| vec_by_id.contains_key(m.id.as_str()))
     {
-        // 向量路径：全批有向量 → 余弦连通
+        // 向量路径：全批有向量 → 余弦连通（same-scope 门：跨 scope 对不
+        // 比较不连边——等价于先按 scope 分桶再桶内 all-pairs）
         for i in 0..n {
             for j in (i + 1)..n {
+                if candidates[i].scope != candidates[j].scope {
+                    continue; // same-scope 聚类门（M22）：跨租户成员永不成簇
+                }
                 let (a, b) = (
                     vec_by_id[candidates[i].id.as_str()],
                     vec_by_id[candidates[j].id.as_str()],
@@ -440,6 +455,9 @@ async fn cluster_candidates(
                 .into_iter()
                 .filter(|h| h.id != m.id)
                 .filter_map(|h| index_of.get(h.id.as_str()).map(|&j| (j, h.score)))
+                // same-scope 聚类门（M22）：top-N 只计同 scope 桶内命中
+                //（跨 scope 命中不占槽——与窗口外命中同口径，过滤在截断前）
+                .filter(|&(j, _)| candidates[j].scope == m.scope)
                 .take(BM25_MUTUAL_TOP)
                 .collect();
             top.retain(|&(_, s)| s > BM25_MUTUAL_MIN_SCORE);
@@ -523,11 +541,10 @@ fn build_proposal(cluster: &[Memory], raw: &str) -> anyhow::Result<Option<NewMem
 }
 
 /// 簇成员多数 scope（并列取窗口序先出现者——窗口排序确定，结果确定）。
-/// pre-M18「encode 产物同批同 scope，多数即原 scope」的不变量已被逐
-/// owner encode 打破：两位 owner 的 episodic 可跨库聚成一簇（聚类窗口
-/// 无 scope 约束），多数裁定可产出落进多数方 personal 库的 pending
-/// 提议——承认为已知边界（R-M18-11，design §20；same-scope 聚类门递延
-/// 为后续任务）。
+/// M22 same-scope 聚类门（R-M22-1）根治 R-M18-11 后，`cluster_candidates`
+/// 产出的簇组内恒同 scope——本裁定在升级链路上退化为直取该 scope；
+/// 保留多数实现作为 `build_proposal` 的确定性兜底（门在候选生成层，
+/// 本函数自身不设防，直调仍按多数裁定）。
 fn majority_scope(cluster: &[Memory]) -> String {
     // (scope → (count, first_idx))
     let mut counts: HashMap<&str, (usize, usize)> = HashMap::new();
