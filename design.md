@@ -361,7 +361,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 ## 11. 服务接口全景
 
-### 11.1 REST（19 路由，role 矩阵在 api.rs）
+### 11.1 REST（20 路由，role 矩阵在 api.rs）
 
 | 路由 | 方法 | 权限 |
 |---|---|---|
@@ -374,6 +374,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 | `/api/memories/{id}/rollback/{version_no}` | POST | admin+ |
 | `/api/capture` | POST | writer+（transcripts/事件；M18 起 transcripts 落请求者名下 owner——未鉴权/单 token 恒 "default"，payload owner 字段忽略） |
 | `/api/index` | GET | 读（索引视图） |
+| `/api/graph` | GET | 读（M23 图谱邻域查询 ?seed=&hops=1\|2&scope=——ACL 同 index_view + 行级 fail-closed 两道；seed 悬空 404 / hops 越界或非数字 400；additive REST-only，MCP wire 冻结） |
 | `/api/admin/embed-backfill` | POST | 超管（向量回填） |
 | `/api/stats` | GET | 已认证 |
 | `/api/l0` | GET | 已认证（[gen] l0=false → 404） |
@@ -387,7 +388,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 ### 11.3 Web UI（零 JS，html_escape 全覆盖）
 
-`/`（home）、`/review`（审核队列）、`/stats`、`/acl`（M9）、`/users`（M15 账号管理：列表/建号/重置/禁用/启用/删除，token 一次性显示）、`/memories/{id}`（详情）+ 10 个 POST（edit/status/rollback/acl-set/acl-delete/users-create/users-reset-token/users-disable/users-enable/users-delete）+ `/login`。管理入口（`/acl`、`/users`）顶部导航仅超管可见（无鉴权信任态同屏）。
+`/`（home）、`/review`（审核队列）、`/stats`、`/acl`（M9）、`/users`（M15 账号管理：列表/建号/重置/禁用/启用/删除，token 一次性显示）、`/memories/{id}`（详情）、`/graph`（M23 SVG 邻域页：种子居中两环辐射布局、边深浅映射 weight、节点 href 点击换种子——零 JS；种子本体 reader 门）+ 10 个 POST（edit/status/rollback/acl-set/acl-delete/users-create/users-reset-token/users-disable/users-enable/users-delete）+ `/login`。管理入口（`/acl`、`/users`）顶部导航仅超管可见（无鉴权信任态同屏）。
 
 ### 11.4 CLI（15 子命令）
 
@@ -413,12 +414,13 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 - **备份**：`[backup] strategy="snapshot" interval_secs=300 keep=24`——SQLite 文件快照滚动保留；PG 走 `pg_dump -Fc`（密码经 **PGPASSWORD env** 不进 argv；pg_dump 路径可经 PG_DUMP_BIN 覆盖；缺失启动 warn"快照不可用"）。**pg_search 形态灾备（M16）**：dump 产物内嵌 bm25 索引 DDL 与扩展项——恢复目标库所在服务端必须具备 pg_search ≥ 0.25 + `shared_preload_libraries='pg_search'`（否则 restore 建索引处硬失败，正确拦下"恢复到跑不了 BM25 的库"）；paradedb 镜像全新库 restore 的 `schema "paradedb" already exists` 为已知良性 ignore；tantivy 逃生舱形态 dump 无 bm25 DDL。恢复链路有验收冒烟（accept-m3 段 B：dump → 全新库 restore → connect → bm25 命中）。
 - **PG 三件套部署（M16，spec §12.12-1）**：三形态——paradedb 官方镜像（自带 pg_search+pgvector+preload）/ 既有 PG 装 deb/rpm/pkg（PG15+，amd64/arm64，`shared_preload_libraries='pg_search'` 必需，pgvector 为其依赖）/ 托管 PG 无法 preload → `bm25_backend="tantivy"` 逃生舱。connect 教义：`CREATE EXTENSION IF NOT EXISTS pg_search` + extversion ≥ 0.25 代际门（R-M16-6）+ v9 索引自愈。详见 README「PostgreSQL 团队部署」节。
+- **图引擎适配层（M23，spec §12.19）**：`GraphBackend` 独立 trait（不扩 StoreBackend——`graph_neighborhood(seed, hops, only_scope)` / `sync_edges(batch)` / `rebuild_graph()` 三法）两实现：**RelationalGraph**（既有 `edges_for` 递归 CTE 封装，SQLite/PG 通用，缺省——不写配置零漂移）与 **AgeGraph**（Apache AGE openCypher，`[storage.postgres] graph_backend = "age"` 显式开启，PG 专用——专用小池隔离 AGE 会话 search_path；扩展缺席启动明确报错含 CREATE EXTENSION 指引）。**memory_edges 表恒为事实源**（R-M23-2）：AGE 图是查询面镜像——serve 启动全量 rebuild 一次 + `replace_edges` 事务内钩子增量同步（表图同生共死，图写失败整体回滚）；**AGE 只供拓扑**（T2 评审收紧）——节点元数据 title/scope/type/status 实时自 memories 表装配（`update_memory`/`set_status` 改表即刻反映，无陈旧窗口），图内顶点属性仅为拓扑锚。openCypher 文本无参数绑定通道：字符串值经 `cypher_escape` 转义拼接（`$` 美元转义防 `$$` 引用逃逸、NUL 拒绝），seed id 走白名单（`[A-Za-z0-9_-]` ≤128，白名单外视同无匹配空集——R-M23-9，seed 悬空 404 由 handler 查表判定与图后端解耦）。检索融合路径零触碰（M21 图路继续直调 edges_for，R-M23-6）；消费面 = `GET /api/graph` + `/graph` SVG 页（§11）。**专业图库（Neo4j 等）= 加实现**——适配层即为此扩展点（R-M23-1）。
 - **单写者 serve 守卫（M20，spec §12.16）**：PG 形态 connect 成功 = 已取 session advisory lock（key `0x4c494e4754410014`，PgStore 内专用守卫连接长持、drop/进程退出自动释放）；同库第二实例启动 fail-fast 明确报错（含 key 与持锁方 pid 诊断）——「一库一 serve」由机器级互斥强制（tantivy 本地文件锁只护本机 data_dir 的缝由此关闭）。守卫恒占 max_pool 1 条（业务可用 = max_pool − 1，池下限钳 1→2）；**部署注记**：勿对 lingtai 角色开 PG14+ `idle_session_timeout`（缺省 0——静默掐守卫 = 锁释放而 serve 不自知），NAT/长空闲链路调低服务端 `tcp_keepalives_idle` 保活。SQLite 形态零触碰（tantivy 文件锁）。
 - **DSN 安全**：日志/错误链全程 `redact_dsn`（连接错误链也脱敏）；`strip_dsn_password` 用于展示。
 - **doctor**：`lingtai doctor` 探测 serve 健康（连通/索引/鉴权三态行；黑洞地址 5s 超时判 FAIL 不挂起；测试看门狗 30s）。
 - **export**：Markdown 逃生舱（按 scope/status 导出）。
 - **cleanup-tmp.sh**：残留清理（dry-run 缺省；`--yes <path>` + `--count N` 锁 + 24h 年龄保护——M8 事故后加固）。
-- **测试环境**（开发机，双容器矩阵 M16）：colima + `pgvector/pgvector:pg16` 容器 `lingtai-pg-test` @127.0.0.1:15432（`LINGTAI_TEST_PG_DSN`——PG 夹具全部显式 tantivy 逃生舱 = M16 前现状）+ `paradedb/paradedb` v0.27.0 容器 `lingtai-pgsearch-test` @127.0.0.1:15433（PG 18.7 + pg_search 0.27.0 + vector 0.8.6；`LINGTAI_TEST_PGSEARCH_DSN`——pg_search 主路径矩阵）+ `LINGTAI_ACCEPT_PG_DSN`（验收，指向 15433）；PATH 前置 `/opt/homebrew/opt/libpq/bin`；docker.io 被墙走 docker.m.daocloud.io 镜像。
+- **测试环境**（开发机，双容器矩阵 M16 + AGE 第三容器 M23）：colima + `pgvector/pgvector:pg16` 容器 `lingtai-pg-test` @127.0.0.1:15432（`LINGTAI_TEST_PG_DSN`——PG 夹具全部显式 tantivy 逃生舱 = M16 前现状）+ `paradedb/paradedb` v0.27.0 容器 `lingtai-pgsearch-test` @127.0.0.1:15433（PG 18.7 + pg_search 0.27.0 + vector 0.8.6；`LINGTAI_TEST_PGSEARCH_DSN`——pg_search 主路径矩阵）+ AGE 容器 `lingtai-age-test` @127.0.0.1:15434（源码编译镜像 `lingtai-age:pg16`——DockerHub 不可达环境 GitHub `PG16/v1.5.0-rc0` make install，引导产物一次性；`LINGTAI_TEST_AGE_DSN`——AgeGraph 真容器矩阵；机器级步骤在项目记忆 lingtai-pg-test-env）+ `LINGTAI_ACCEPT_PG_DSN`（验收，指向 15433）；PATH 前置 `/opt/homebrew/opt/libpq/bin`；docker.io 被墙走 docker.m.daocloud.io 镜像。
 
 ## 15. 安全面
 
@@ -444,6 +446,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 | `storage.data_dir` | `./data` | SQLite 目录/索引/快照 |
 | `storage.backend` | `sqlite` | `postgres` 时须 `[storage.postgres] dsn`（缺失/连不上启动报错**不回退**）+ `max_pool=8` |
 | `storage.postgres.bm25_backend` | `pg_search` | M16 BM25 通道：`pg_search`（内置 PG，connect 预建扩展+bm25 索引，需 pg_search ≥ 0.25 + preload）/ `tantivy`（逃生舱，= M16 前现状）；未知值启动报错 |
+| `storage.postgres.graph_backend` | `relational` | M23 图谱查询面引擎：`relational`（既有递归 CTE 封装，缺省零漂移；SQLite 恒此值无配置面）/ `age`（Apache AGE openCypher 镜像，需 `CREATE EXTENSION age`，缺席启动明确报错不静默回落）；未知值报错。见 §14 图引擎适配层 |
 | `backup.strategy/interval_secs/keep` | `snapshot/300/24` | 快照滚动 |
 | `llm.chat.base_url/model/api_key` | 无=能力关 | OpenAI 兼容（含 /v1 前缀部署方拼好） |
 | `llm.embedding.base_url/model/api_key/dims` | 无=纯 BM25 | dims 缺省 1024 |
@@ -498,7 +501,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 ## 20. 已知边界与远期路线
 
-**已知边界**（均有测试或文档锁定，改动需过对应门槛）：over-fetch 截断语义（§6.1）；redact 漏检面（§15.1）；L0 owner 口径与"未经审核"定位（§9）；亚 µs 时间滑窗（§6.3）；PG 不可表示的"sqlite 亚 µs 行 × 亚 µs 下界"组合；reranker 仅 TEI 形状；transcripts 租户隔离的固有边界（M18）——**default_user 撞名**（配置为具名 owner 同名值如 "alice" 时 owner=default 与 owner=alice 同落 `personal:alice`，audit 反解恒取 default、画像单键后写覆盖——配置撞名，版本链留痕可回滚）与 **/mcp 共享 default 租户**（直挂面无逐请求身份，采集恒落 default，其 rewrite 联动跨库全量命中——直挂面仅超管故撞键面窄，多用户成员采集走 REST；README MCP 治理注明）；**upgrade 跨 scope 聚类——已根治（R-M18-11 → M22 same-scope 聚类门，R-M22-1）**：`cluster_candidates` 候选生成层先按 scope 分桶再桶内聚类（向量路径跨 scope 对不连边、BM25 退化 top-N 只计同 scope 桶内命中），新提议组内恒同 scope、不再经 `majority_scope` 多数裁定落进多数方 personal 库；断新增不溯往——存量 pending 历史 cross-scope 提议不清理（人工批准面仍可处置；`lt:e:` 跨 scope 指针机制本就存在）；单用户部署（全同 scope）零漂移（既有 upgrade 测试不改照绿）；**pg_search 形态（M16，spec §12.12-6/8）**——TopK 两列 (score,id) 下推 0.27.0 不支持（tiebreak 在 Rust 侧）；pdb.jieba 把空格作 token（查询侧必须预分词数组，已内化）；paradedb 每表单 bm25 索引（加列须 DROP+CREATE，过滤列一次配齐）；extversion ≥ 0.25 代际门（旧 API @@@ 不支持，R-M16-6）；并发首连迁移/自愈 CREATE INDEX 竞态 fail-closed 可重试（R-M16-7，根除留 pg_advisory_lock 候选）；跨后端 BM25 分数/排序不逐位可比（R-M16-3 集合级口径 + 三项差异：tantivy title×2 boost / pdb.jieba search_mode 子词召回面 / snippet 无高亮退化——README「跨后端已知差异」节）；**M21 图谱边界**——边 `weight` 消费已闭合（M22 `[search] edge_weight_floor` 门式消费——纯门不缩放；按 weight 缩放贡献仍无 eval 证据，递延矩阵实跑，M12 教训）、类型化边（`kind` 列）递延、link pass 无向量屏障期已处理行每轮重扫（运维：先 embed backfill，README「记忆图谱」节）、图路真基线 eval 矩阵实跑挂人工待办（README 命令链已写明）。
+**已知边界**（均有测试或文档锁定，改动需过对应门槛）：over-fetch 截断语义（§6.1）；redact 漏检面（§15.1）；L0 owner 口径与"未经审核"定位（§9）；亚 µs 时间滑窗（§6.3）；PG 不可表示的"sqlite 亚 µs 行 × 亚 µs 下界"组合；reranker 仅 TEI 形状；transcripts 租户隔离的固有边界（M18）——**default_user 撞名**（配置为具名 owner 同名值如 "alice" 时 owner=default 与 owner=alice 同落 `personal:alice`，audit 反解恒取 default、画像单键后写覆盖——配置撞名，版本链留痕可回滚）与 **/mcp 共享 default 租户**（直挂面无逐请求身份，采集恒落 default，其 rewrite 联动跨库全量命中——直挂面仅超管故撞键面窄，多用户成员采集走 REST；README MCP 治理注明）；**upgrade 跨 scope 聚类——已根治（R-M18-11 → M22 same-scope 聚类门，R-M22-1）**：`cluster_candidates` 候选生成层先按 scope 分桶再桶内聚类（向量路径跨 scope 对不连边、BM25 退化 top-N 只计同 scope 桶内命中），新提议组内恒同 scope、不再经 `majority_scope` 多数裁定落进多数方 personal 库；断新增不溯往——存量 pending 历史 cross-scope 提议不清理（人工批准面仍可处置；`lt:e:` 跨 scope 指针机制本就存在）；单用户部署（全同 scope）零漂移（既有 upgrade 测试不改照绿）；**pg_search 形态（M16，spec §12.12-6/8）**——TopK 两列 (score,id) 下推 0.27.0 不支持（tiebreak 在 Rust 侧）；pdb.jieba 把空格作 token（查询侧必须预分词数组，已内化）；paradedb 每表单 bm25 索引（加列须 DROP+CREATE，过滤列一次配齐）；extversion ≥ 0.25 代际门（旧 API @@@ 不支持，R-M16-6）；并发首连迁移/自愈 CREATE INDEX 竞态 fail-closed 可重试（R-M16-7，根除留 pg_advisory_lock 候选）；跨后端 BM25 分数/排序不逐位可比（R-M16-3 集合级口径 + 三项差异：tantivy title×2 boost / pdb.jieba search_mode 子词召回面 / snippet 无高亮退化——README「跨后端已知差异」节）；**M21 图谱边界**——边 `weight` 消费已闭合（M22 `[search] edge_weight_floor` 门式消费——纯门不缩放；按 weight 缩放贡献仍无 eval 证据，递延矩阵实跑，M12 教训）、类型化边（`kind` 列）递延、link pass 无向量屏障期已处理行每轮重扫（运维：先 embed backfill，README「记忆图谱」节）、图路真基线 eval 矩阵实跑挂人工待办（README 命令链已写明）、「显式图检索」递延已闭合（M23 `/api/graph` + `/graph` 即其消费方——显式图查询走独立查询面，R-M21-3「检索融合路不做结果注入」边界保持不变）。
 
 **远期候选**（按终审排序）：知识图谱记忆（Cognee 式实体关系——M21 已落无类型加权边底座，typed `kind` 列递延）、多模态记忆、`lingtai import`（存量记忆批量导入）、skill/resource 统一上下文包、MCP 会话层每工具身份、stats UI 下钻、gen --all-scopes、迁移外套 pg_advisory_lock 根除并发首连竞态。
 

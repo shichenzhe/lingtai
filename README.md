@@ -161,6 +161,13 @@ data_dir = "./data"       # sqlite 库/tantivy 索引/快照目录（postgres �
 #                                             # "tantivy"（逃生舱：无法安装 pg_search 的环境
 #                                             # 沿用本地 tantivy，行为 = M16 前现状）；未知值
 #                                             # 启动报错。详见「PostgreSQL 团队部署」节
+# graph_backend = "relational"                # 可选（M23）：图谱查询面（/api/graph 与 /graph）
+#                                             # 的图引擎——"relational"（缺省：既有递归 CTE，
+#                                             # 零漂移；SQLite 恒此值无配置面）| "age"（Apache
+#                                             # AGE openCypher 镜像：需 DBA 先
+#                                             # CREATE EXTENSION age，扩展缺席启动明确报错
+#                                             # 不静默回落）；未知值启动报错。详见
+#                                             # 「图谱查询面（M23）」节
 
 [backup]
 strategy = "snapshot"     # M1 仅支持 snapshot
@@ -374,6 +381,68 @@ LINGTAI_EVAL_EXTRA_TOML=$'[search]\ngraph_weight = 0.5\n\n[dream]\nschedule_secs
 注记：①合成语料无显式关联结构，图路收益依赖 link pass 从 knn 近邻自举边（把「向量近邻」显式化为跨查询可见的边），**真基线矩阵实跑挂人工待办**——上列命令链即人工执行入口，两侧 recall@k / MRR 差值为判据；②评测窗内边逐步落库（首查询时边集可能未满），A/B 是方向性对比非严格同边集对照（严格对照需 eval 预热边集，递延）；③规则边无 LLM 成本，`sim_floor` 调低可提高边密度。
 
 **运维注记（先回填向量，再开图路）**：无向量屏障语义下，**向量缺行时屏障上方的已处理记忆每轮重扫**——已获 LLM 确认的种子每轮重复 LLM 确认调用与 `dream.link` 事件落库（边本身幂等全换不重复，但 LLM 开销与事件条数随轮次累积）。存量库升级到 M21 后先回填向量（`lingtai embed`，或 `POST /api/admin/embed-backfill`——add 内联嵌入失败漏掉的行由此补齐），屏障消失后重复扫描停，再开 `[search] graph_weight` 收图路收益。另有**升级首扫 LLM 突发**：`[dream.link]` 缺省 `top_n = 8` 即开——chat 与 embedding 同时在场的存量部署升级后**首个 dream 轮**会对全量存量候选跑一遍 LLM 确认（幂等一次性，此后水位接管）；不接受该一次性开销可将 `[dream.link] top_n` 置 `0`（零候选 = link pass 空转关停，边表维持现状）。
+
+## 图谱查询面（M23：GraphBackend 适配层 + /api/graph + SVG 邻域页）
+
+M21 边表之上的**图谱查询/展示面**（spec §12.19）：`GET /api/graph` 邻域查询（REST JSON）+ `GET /graph` SVG 邻域页（零 JS 服务端渲染）+ 图引擎适配层（`GraphBackend` trait——初期 PostgreSQL AGE，专业图数据库 = 加实现，见下「专业图数据库扩展点」）。**缺省零漂移**：不配置任何新键时行为与 M22 完全一致——既有检索图路（`edges_for` 直调）零触碰，AGE 面只服务新查询/展示 API（R-M23-6）；边由 dream link pass 生产（见上节），查询面消费现成边表。
+
+### `GET /api/graph`：邻域查询（additive REST-only）
+
+| 参数 | 必填 | 语义 |
+|---|---|---|
+| `seed` | 是 | 种子记忆 id（ULID）；悬空（库内无此记忆）→ 404 |
+| `hops` | 否 | `1` \| `2`，缺省 1（R-M21-6 两跳钳制延续）；`0`/越界/非数字 → 400 |
+| `scope` | 否 | 查询视角 scope：显式参数 > 本人 personal 缺省 > 无鉴权回退 `personal:default`（index_view 同款归一） |
+
+响应 200 `application/json`（nodes 按 id 升序、edges 按 `(src,dst)` 升序确定性输出；`src/dst` 为 canonical 存储序——字典序小者为 src，与 `memory_edges` 表同源；`title` 可 null）：
+
+```json
+{
+  "nodes": [
+    {"id": "01JAAAA…", "title": "连接池治理复盘", "scope": "team:eng", "type": "semantic", "status": "active"},
+    {"id": "01JBBBB…", "title": null, "scope": "team:eng", "type": "episodic", "status": "pending"}
+  ],
+  "edges": [
+    {"src": "01JAAAA…", "dst": "01JBBBB…", "weight": 0.8, "reason": "llm:confirmed 同主题复盘"}
+  ]
+}
+```
+
+- **ACL 语义（M10/M21 口径 fail-closed）**：scope 级 Reader 门（denied → 403，`Denial` 同款形状）+ 行级两道（图后端 `only_scope` 过滤 + handler 层 ScopeView 第二道防御纵深）——**不可见节点不返回、其边不外泄**（库里即便存在跨 scope 漂移边，被滤节点与其全部边都不出现在响应里）。
+- **404 vs 空集**：seed 悬空 → 404（handler 查 memories 表判定存在性，与图后端解耦——R-M23-9）；seed 在库但 scope 视角下无关联 → 200 空集（`{"nodes":[],"edges":[]}`，过滤而非 404/403）。
+- 错误形态：400 `{"error": "parameter `hops` must be 1 or 2; got 3"}`；缺 `seed` 参数 → 400（提取器拒绝）。
+
+### `GET /graph`：SVG 邻域页（零 JS）
+
+同一套参数与门（hops 预检 400 / scope guard / 种子悬空 404 页 / 行级 fail-closed），**服务端渲染 SVG**（沿 ui.rs 零 JS 先例，R-M23-4）：种子居中、1 跳邻居内环 / 2 跳外环的确定性辐射布局（纯函数，非力导向）；边深浅/线宽映射 weight（重边更粗更深）；reason 经 `<title>` 悬停提示；**节点 href = 以该节点为新种子的链接**——点击即在图上「游走」（纯链接跳转，页面零 JavaScript）；页首给 1 跳/2 跳切换链接与种子详情链接。缺 `seed` 进引导页（200 + 零 JS GET 表单）。本页渲染种子标题，故加**种子本体 reader 门**（对不可见 scope 的种子 403——标题不外泄，比 API 面严一格）。所有用户文本经 svg_escape/html_escape（title 含 `<script>` 等不外泄原文）。
+
+### `graph_backend`：图引擎选择（`[storage.postgres]`）
+
+```toml
+[storage.postgres]
+graph_backend = "relational"   # 缺省：既有递归 CTE（edges_for 语义）——零漂移
+# graph_backend = "age"        # Apache AGE openCypher 镜像（PG 专用）
+```
+
+- `"relational"`（**缺省**）：RelationalGraph——既有 `edges_for` 递归 CTE 的封装（复用不重实现），SQLite 与 PG 通用；**不写本键 = M22 前行为逐字节不变**。SQLite 部署恒此值（无配置面）。
+- `"age"`：AgeGraph——Apache AGE openCypher 查询面镜像。**前置**：DBA 先 `CREATE EXTENSION age;`（见下部署注记）；**扩展缺席 → serve 启动明确报错不静默回落**（文案含建扩展指引与改回 relational 的提示——配置语义明确铁则）。未知取值（如 `"neo4j"`）启动报错。
+- 三环境功能等价（R-M23-7）：sqlite / PG+relational / PG+age 下 `/api/graph` 与 `/graph` 同形可用；AgeGraph 与 RelationalGraph 同数据同查询的节点/边**集合**一致（集合级口径，顺序已由装配层确定性排序收口）。
+
+### AGE 部署注记
+
+生产（DBA 面，一次性）：
+
+1. PG 装 Apache AGE 扩展（**PG16 线，v1.5.0-rc0 实测**——官方 `apache/age` 镜像，或源码 `make install`；lingtai 不自动装扩展）；
+2. 目标库 `CREATE EXTENSION age;`（库级一次；图 `'lingtai'` 由 serve 启动自动创建，幂等）；
+3. serve 配置 `[storage.postgres] graph_backend = "age"`。非超级用户会话无 `LOAD` 权限时，DBA 可设 `session_preload_libraries = 'age'` 免逐会话 LOAD（启动报错文案含此提示）。
+
+**数据口径（R-M23-2）**：`memory_edges` 表恒为 source of truth——AGE 图只是查询面镜像：serve 启动全量 rebuild 一次 + 边写路径同事务增量同步（`replace_edges` 内嵌钩子，表图同生共死）；**AGE 只供拓扑**——节点元数据（title/scope/type/status）实时自 memories 表装配（`update_memory`/`set_status` 改表即刻反映，无「陈旧至重启」窗口）。openCypher 文本无参数绑定通道，字符串值经转义拼接（`$` 美元转义防 `$$` 引用逃逸、NUL 拒绝）+ seed id 白名单——注入面在构造上闭死。
+
+本地测试容器（`lingtai-age-test` @127.0.0.1:15434，env `LINGTAI_TEST_AGE_DSN`）：DockerHub 不可达环境走 GitHub 源码编译引导（pgvector:pg16 基镜像 + AGE `PG16/v1.5.0-rc0` make install；一次性引导产物在开发机 `/tmp/age-build/`，机器级步骤见项目记忆 `lingtai-pg-test-env`）。
+
+### 专业图数据库扩展点（R-M23-1 适配层价值）
+
+`GraphBackend` 是独立 trait（不扩 StoreBackend——存储面已大）：`graph_neighborhood(seed, hops, only_scope)` / `sync_edges(batch)` / `rebuild_graph()` 三法。**接 Neo4j / NebulaGraph 等专业图库 = 新增一个实现**（把邻域遍历下推到原生查询语言），serve/api/UI 零改动——门面 `Lingtai::graph_neighborhood` 委托当前挂载的实现，`[storage.postgres] graph_backend` 取值域随之扩展。任何实现都遵循同一套纪律：`memory_edges` 表恒为事实源、图只是查询面镜像（启动 rebuild + 写路径同步）——跨引擎一致性由架构保证而非逐实现自觉。
 
 ## 检索质量评测：`lingtai eval`（M11）
 

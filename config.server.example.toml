@@ -32,6 +32,11 @@ bm25_backend = "pg_search" # 可选（M16）：BM25 通道——"pg_search"（�
                            # 内置 PG，connect 预建扩展 + bm25 索引）|
                            # "tantivy"（逃生舱：无法安装 pg_search 的环境沿用
                            # 本地 tantivy）；未知值启动报错
+# graph_backend = "relational" # 可选（M23）：图谱查询面（/api/graph 与 /graph）
+                           # 图引擎——"relational"（缺省：既有递归 CTE，零漂移）|
+                           # "age"（Apache AGE openCypher 镜像：DBA 先
+                           # CREATE EXTENSION age;，扩展缺席启动明确报错）；
+                           # 未知值启动报错。详见 README「图谱查询面（M23）」节
 
 [backup]
 strategy = "snapshot"      # PG 侧快照 = pg_dump -Fc 产物（backups/lingtai-*.dump）

@@ -1061,4 +1061,91 @@ mod graph_tests {
             .unwrap();
         assert_eq!(s3.edges.len(), 1, "AGE 写失败图侧无半写");
     }
+
+    /// ⑧ `$` 字面 reason round-trip（T2 评审 nit 的 T4 携带补测，15434
+    /// 真容器）：cypher_escape 的 `$` 美元转义（Critical-1 修复——裸 `$`
+    /// 不透出 SQL 文本）此前只有纯函数单测
+    /// 与探针实证——本用例经两条真实写路径（sync_edges 的 MERGE→SET 路与
+    /// replace_edges 钩子的 CREATE 内联路）写入含 `$$`/单 `$`/混合攻击面
+    /// 形态的 reason，`graph_neighborhood` 读回须逐字节还原（锁 AGE 词法器
+    /// 对 `$` 的还原 + `$$` 美元引用逃逸在真引擎上不复发——Critical-1
+    /// 修复的端到端背书）。
+    #[tokio::test]
+    async fn age_dollar_literal_reason_roundtrip() {
+        let Some(h) = age_harness().await else { return };
+        let (pg, age) = (&h.pg, &h.age);
+        let mut ms = Vec::new();
+        for i in 0..3 {
+            ms.push(
+                pg.add_memory(&nm(&format!("美元锚{i}"), "personal:hjx"))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut ids: Vec<&str> = ms.iter().map(|m| m.id.as_str()).collect();
+        ids.sort_unstable();
+        // 路径一（sync_edges：裸 MERGE → MATCH SET）：$$ / 单 $ / 混合攻击面
+        let r01 = "llm:$$dollar 'quoted' \\ slash";
+        let r12 = "sync:a$b$$c'; -- 注入面";
+        let r02 = "$tag$";
+        age.sync_edges(&[
+            edge_row(ids[0], ids[1], 0.5, r01),
+            edge_row(ids[1], ids[2], 0.6, r12),
+            edge_row(ids[0], ids[2], 0.7, r02),
+        ])
+        .await
+        .unwrap();
+        let s = age
+            .graph_neighborhood(&[ids[0].to_string()], 2, None)
+            .await
+            .unwrap();
+        assert_eq!(s.edges.len(), 3, "三条边齐（$ reason 不炸写入）");
+        let reason_of = |a: &str, b: &str| {
+            s.edges
+                .iter()
+                .find(|e| (e.src_id.as_str(), e.dst_id.as_str()) == (a, b))
+                .map(|e| e.reason.as_str())
+                .unwrap_or_else(|| panic!("边 {a}–{b} 在场"))
+        };
+        assert_eq!(reason_of(ids[0], ids[1]), r01, "sync 路径 $$ 字面还原");
+        assert_eq!(reason_of(ids[1], ids[2]), r12, "sync 路径混合攻击面还原");
+        assert_eq!(reason_of(ids[0], ids[2]), r02, "sync 路径 $tag$ 还原");
+        // 路径二（replace_edges 钩子：CREATE 内联属性）：触达 ids[1] 的边
+        // 全换为含 $ 新 reason（(ids[0], ids[2]) 不受触达、reason 保持）
+        pg.set_edge_sync(Arc::new(age.clone()));
+        let ne = |dst: &str, r: &str| NewEdge {
+            dst_id: dst.to_string(),
+            weight: 0.55,
+            reason: r.to_string(),
+        };
+        pg.replace_edges(
+            ids[1],
+            &[ne(ids[0], "hook:$x$$y 'q'"), ne(ids[2], "hook:纯$单发")],
+        )
+        .await
+        .unwrap();
+        let s2 = age
+            .graph_neighborhood(&[ids[0].to_string()], 2, None)
+            .await
+            .unwrap();
+        assert_eq!(s2.edges.len(), 3, "钩子全换后仍三条边");
+        let reason_of2 = |a: &str, b: &str| {
+            s2.edges
+                .iter()
+                .find(|e| (e.src_id.as_str(), e.dst_id.as_str()) == (a, b))
+                .map(|e| e.reason.as_str())
+                .unwrap_or_else(|| panic!("边 {a}–{b} 在场"))
+        };
+        assert_eq!(
+            reason_of2(ids[0], ids[1]),
+            "hook:$x$$y 'q'",
+            "钩子路径 $$ 字面还原"
+        );
+        assert_eq!(
+            reason_of2(ids[1], ids[2]),
+            "hook:纯$单发",
+            "钩子路径单 $ 还原"
+        );
+        assert_eq!(reason_of2(ids[0], ids[2]), r02, "未触达边 reason 保持");
+    }
 }

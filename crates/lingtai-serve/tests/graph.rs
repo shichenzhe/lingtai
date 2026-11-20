@@ -1,7 +1,8 @@
 //! M23（spec §12.19）T3 集成测试：`GET /api/graph` 邻域查询面 + `GET /graph`
 //! SVG 邻域页（TDD Step 1，先于实现；oneshot 驱动真实 router）。
 //!
-//! 计划七项：①正常邻域（含缺省 hops=1 与 hops=2）②hops 越界 400 ③seed
+//! 计划七项：①正常邻域（含缺省 hops=1 与 hops=2）②hops 越界/非数字
+//! 400（非数字 = T4 携带补测，axum 提取器拒绝）③seed
 //! 悬空 404（R-M23-9：handler 查表判定，与图后端解耦）④ACL——scope 级
 //! denied 403 + 行级 fail-closed（**绕过写入校验直插跨 scope 边**构造
 //! 「漂移数据」：不可见节点与其边逐边断言不外泄；UI 面另有种子本体的
@@ -285,7 +286,7 @@ async fn graph_api_neighborhood_default_and_two_hops() {
     assert_eq!(v["edges"].as_array().unwrap().len(), 4, "含 A–B/A–D 诱导边");
 }
 
-// ---- ②hops 越界 400 ----
+// ---- ②hops 越界/非数字 400 ----
 
 #[tokio::test]
 async fn graph_api_hops_out_of_range_rejected() {
@@ -304,6 +305,15 @@ async fn graph_api_hops_out_of_range_rejected() {
             "错误文案点名 hops：{v}"
         );
     }
+    // 非数字/小数/负数：axum Query 提取器对 u32 反序列化失败 → 400
+    // （T3 评审 Minor 携带补测——与越界同码，body 为提取器拒绝页非 JSON）
+    for bad in ["abc", "1.5", "-1", "1e2"] {
+        let resp = get(&app, &format!("/api/graph?seed={s}&hops={bad}")).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "hops={bad} 应 400");
+    }
+    // UI 面同款（/graph 页 hops 非数字 → 400 HTML 页路径之前的提取器拒绝）
+    let resp = get(&app, &format!("/graph?seed={s}&hops=abc")).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     // 缺 seed 参数：axum 提取器 400（seed 为必填）
     let resp = get(&app, "/api/graph").await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
