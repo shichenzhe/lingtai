@@ -1,8 +1,8 @@
 # LingTai（灵台）当前实现方案 — design.md
 
-> **本文档定位**：M1→M18 十八个里程碑落地后的**实现现状全景**（截至 2026-11-20）。历史演进与逐项裁决见 `docs/superpowers/specs/2026-11-15-agent-memory-hub-design.md`（权威 spec，含 §12.1–12.14 各里程碑修订）与 `.superpowers/sdd/*/progress.md`（SDD 账本）；本文档回答"系统现在长什么样、怎么部署怎么用、哪些边界是冻结的"。
+> **本文档定位**：M1→M21 二十一个里程碑落地后的**实现现状全景**（截至 2026-11-20）。历史演进与逐项裁决见 `docs/superpowers/specs/2026-11-15-agent-memory-hub-design.md`（权威 spec，含 §12.1–12.17 各里程碑修订）与 `.superpowers/sdd/*/progress.md`（SDD 账本）；本文档回答"系统现在长什么样、怎么部署怎么用、哪些边界是冻结的"。
 >
-> **快速数字**：4 个 crate + 1 个集成目录；8 张核心表 + 向量表 + PG 侧 bm25 索引（migrations v1..v10）；REST 19 API 路由 + 17 UI 路由 + MCP 4 工具；CLI 15 个子命令；dream 6 个 pass；655 个测试 / 7 个验收脚本全绿。
+> **快速数字**：4 个 crate + 1 个集成目录；9 张核心表 + 向量表 + PG 侧 bm25 索引（migrations v1..v11）；REST 19 API 路由 + 17 UI 路由 + MCP 4 工具；CLI 15 个子命令；dream 7 个 pass；715 个测试通过 / 7 个验收脚本全绿。
 
 ---
 
@@ -42,9 +42,9 @@ lingtai/
 │   ├── lingtai-mcp      # MCP 双传输：DirectBackend(stdio) / RestBackend(http)
 │   │                    #   工具面仅 4 个：mem_search/mem_get/mem_add/mem_capture（wire 冻结）
 │   ├── lingtai-serve    # axum：REST + /mcp streamable-http + 零 JS UI + auth +
-│   │                    #   备份调度 + dream_sched（六 pass 编排）+ governance + l0
-│   ├── lingtai-dream    # 六 pass：encode/audit/upgrade/merge/profile/decay
-│   │                    #   （lt:e:/lt:profile:/nm:/mj:/enc:o:/pf:o: 系指针与水位键）
+│   │                    #   备份调度 + dream_sched（七 pass 编排）+ governance + l0
+│   ├── lingtai-dream    # 七 pass：encode/audit/upgrade/merge/profile/decay/link
+│   │                    #   （lt:e:/lt:profile:/nm:/mj:/enc:o:/pf:o:/lk:o: 系指针与水位键）
 │   └── lingtai-cli      # lingtai 二进制（15 子命令）
 ├── integrations/claude-code/   # hooks：session-start / session-end / precompact
 ├── scripts/                    # accept-m1..m9 验收脚本（7 个）+ cleanup-tmp.sh
@@ -73,7 +73,7 @@ serve 缺省端口 **8420**；local 网关 **8421**。watch 的 `interval_secs` 
 
 ## 3. 数据模型
 
-### 3.1 八张核心表（SQLite DDL 权威形态，PG 同形）
+### 3.1 九张核心表（SQLite DDL 权威形态，PG 同形）
 
 ```sql
 memories (
@@ -124,6 +124,8 @@ dream_state (                     -- v3：KV 水位/memo 表（sqlite TEXT kv / 
   --          编码哈希水位（M14 内容寻址判重；M18 owner 命名空间，旧全局键
   --          encode_watermark / enc:t:<m>:<s> 为 default owner 迁移读源）、
   --          pf:o:<owner> 画像输入水位（M18；旧 pf:<user> 同款迁移）、
+  --          lk:o:<owner> 链接级水位（M21 link pass 私有键族，首扫全量、
+  --          无向量屏障——水位只推到首个无向量新记忆前）、
   --          ug:<簇成员哈希> 升级簇否决记忆（M6）
 );
 gen_cache (                       -- v7，M13：服务端生成物缓存（当前仅 L0）
@@ -140,11 +142,19 @@ users (                           -- v8，M15：用户账号（token 只存 sha2
   created_at TEXT NOT NULL,
   disabled_at TEXT                -- 软禁用（非空即认证失效；行保留可再启用）
 );
+memory_edges (                    -- v11，M21：memory↔memory 无向边（canonical 存储序）
+  src_id TEXT NOT NULL,           -- 写入前两端 id 字典序排序、小者为 src（防双向重复边）
+  dst_id TEXT NOT NULL,           -- PG 同形（weight DOUBLE PRECISION、created_at TIMESTAMPTZ）
+  weight REAL NOT NULL CHECK (weight > 0 AND weight <= 1),  -- 关联强度 ∈ (0,1]
+  reason TEXT NOT NULL DEFAULT '',-- 产边依据（rule:knn / LLM 判定摘录）
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (src_id, dst_id)    -- + idx_edges_dst(dst_id) 双向查询
+);
 ```
 
-向量存储（不在核心七表内）：SQLite 侧 `mem_vec` vec0 虚表（v5 迁移建，维度=open 时锁定的 DEFAULT_DIMS=1024，bge-m3 口径）；PG 侧 `memory_vectors`（v4）+ HNSW 索引。PG 侧另有全文索引（v9，M16，pg_search 专属）：`idx_memories_bm25 ON memories USING bm25 ((id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba), type, scope, status, created_at)`——分词 pdb.jieba 缺省配置（search_mode 开=复合词+子词并留、无 chinese_convert 保字节忠实），`id::pdb.literal` 为 tiebreaker 保留下推位，过滤列一次配齐（paradedb 每表仅一个 bm25 索引）；tantivy 逃生舱模式跳过 DDL 但版本账照记 9（R-M16-1，中途切 pg_search 由 connect 自愈补建）。
+向量存储（不在核心九表内）：SQLite 侧 `mem_vec` vec0 虚表（v5 迁移建，维度=open 时锁定的 DEFAULT_DIMS=1024，bge-m3 口径）；PG 侧 `memory_vectors`（v4）+ HNSW 索引。PG 侧另有全文索引（v9，M16，pg_search 专属）：`idx_memories_bm25 ON memories USING bm25 ((id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba), type, scope, status, created_at)`——分词 pdb.jieba 缺省配置（search_mode 开=复合词+子词并留、无 chinese_convert 保字节忠实），`id::pdb.literal` 为 tiebreaker 保留下推位，过滤列一次配齐（paradedb 每表仅一个 bm25 索引）；tantivy 逃生舱模式跳过 DDL 但版本账照记 9（R-M16-1，中途切 pg_search 由 connect 自愈补建）。
 
-### 3.2 迁移账 v1..v10
+### 3.2 迁移账 v1..v11
 
 | 版本 | 内容 |
 |---|---|
@@ -158,8 +168,9 @@ users (                           -- v8，M15：用户账号（token 只存 sha2
 | v8 | users（M15 账号入库） |
 | v9 | PG 专属 pg_search bm25 索引（M16；仅 pg_search 模式执行 DDL，tantivy 逃生舱空集照记账，R-M16-1） |
 | v10 | transcripts 加 `owner TEXT NOT NULL DEFAULT 'default'`（单语句回填）+ 唯一索引换代 `(owner, machine, session_id)` + `(owner, at DESC)` 索引（M18 租户隔离；两后端同形，SQLite `user_version` 8→10 跳过 PG 专属 v9） |
+| v11 | memory_edges 边表 + `idx_edges_dst`（M21 图谱化；无向边 canonical 存储序 + weight CHECK；两后端同形） |
 
-SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手写迁移）。**自愈教义**：connect/open 时版本账 ≥N 而表缺失 → info 日志 + 补建**空表**（幂等；数据不恢复——v6 scope_acl、v7 gen_cache、v8 users 适用；users 空表后由 bootstrap 超管重建账号，README/spec 均注明）；M16 扩展至 v9——pg_search 模式 connect 时校验 `idx_memories_bm25`（pg_indexes），缺失即重建（BM25 通道硬依赖，静默缺失不可接受；tantivy 逃生舱不探测）；M18 扩展至 v10——connect/open 时列探针（SQLite `column_exists` / PG `pg_attribute`）见 owner 列缺失**或** v10 两索引任缺即自愈重放（SQLite 单事务；PG 照 M4-C 先例**单事务**内按探针裁剪执行——列缺才 ALTER、索引三句恒跑，任一步中断整体回滚，presence 探测不见"半愈"态）。
+SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手写迁移）。**自愈教义**：connect/open 时版本账 ≥N 而表缺失 → info 日志 + 补建**空表**（幂等；数据不恢复——v6 scope_acl、v7 gen_cache、v8 users、v11 memory_edges 适用；users 空表后由 bootstrap 超管重建账号，README/spec 均注明；v11 边表空后由 link pass 重扫重建）；M16 扩展至 v9——pg_search 模式 connect 时校验 `idx_memories_bm25`（pg_indexes），缺失即重建（BM25 通道硬依赖，静默缺失不可接受；tantivy 逃生舱不探测）；M18 扩展至 v10——connect/open 时列探针（SQLite `column_exists` / PG `pg_attribute`）见 owner 列缺失**或** v10 两索引任缺即自愈重放（SQLite 单事务；PG 照 M4-C 先例**单事务**内按探针裁剪执行——列缺才 ALTER、索引三句恒跑，任一步中断整体回滚，presence 探测不见"半愈"态）；M21 扩展至 v11——表探针（SQLite `table_exists` / PG `to_regclass`）见 memory_edges 缺失即**单事务**重放 v11 两语句（建表+索引同事务，防索引永搁的分裂态）。
 
 ### 3.3 记忆状态机与生命周期
 
@@ -242,6 +253,10 @@ query ──┬─> BM25 分路（M16 单一接线点 Lingtai::bm25_channel）�
                           ↓
               RRF 融合：score = 1/(k+rank_bm25) + 1/(k+rank_vec)，k 可配缺省 60
                           ↓
+              （可选，M21）图路第三路：graph_weight>0 时两路命中集的 1 跳邻居
+              按「最高 ranked 端点 rank+1」派生 rank 经 rrf_add_road 叠加（值仅
+              开关语义——不缩放贡献）；邻居浮现 fail-closed 过 ACL/时间谓词
+                          ↓
               加权：final = rrf × (1 + w_r·exp(-Δdays/τ) + w_c·confidence)
                     Δdays 基于 last_accessed_at（检索命中 touch 刷新）
                           ↓
@@ -253,11 +268,12 @@ query ──┬─> BM25 分路（M16 单一接线点 Lingtai::bm25_channel）�
 - **BM25 分路（M16，spec §12.12-2）**：`StoreBackend` 增 `bm25_native() -> bool` 与 `bm25_search(query_tokens, filter, cap) -> anyhow::Result<Option<Vec<SearchHit>>>`（**None = 无内置通道，门面回落本地 tantivy**——sqlite 恒 false / PG 逃生舱；**Some = 后端承担**——pg_search 形态；**Err = 错误通道**，SQL 失败原样上抛 fail-closed，不吞错降级）。查询串先经 `Indexer::tokenize_query` 预分词（与索引侧 jieba-rs 同源同版本分词器，过滤空白/标点 token——规避 pg_search pdb.jieba 把空格作 token 的污染陷阱）；pg_search 侧预融合过滤（status 归一/scope 精确与尾星前缀/type/created_at 闭区间/行级 ACL 谓词）全部 SQL WHERE 下推（与 knn 同款拼法）；空 token 数组 = 0 命中。写路径零改动（INSERT/UPDATE/DELETE 后索引即时可见）；pg_search 形态下 tantivy 写入全部跳过（`bm25_native()` 门控——add/sync_index/启动重建/update/set_status），同步 M1 契约口 `Lingtai::search` 在该形态对空 tantivy 返回空命中（不再是有服务的检索路径），dream 升级/归并级的相似检索改道 async 门面口 `Lingtai::bm25_search`（Option 已在通道内收敛，sqlite/逃生舱下与同步口逐字节一致）。**跨后端等价口径（R-M16-3 集合级）**：同数据同查询，命中 id 集合等价（中文 OR 语义、四类预融合过滤一致，cargo 测试矩阵锁定）；BM25 分数与排序不要求跨后端逐位一致（RRF 融合只取 rank，分数体系差异在 rank 层吸收）——顺序断言仅限同后端内。pg_search 形态命中无 tantivy 式高亮，snippet 回落 `excerpt_plain`（正文前 100 字纯文本，与向量路命中兜底同源）。
 - **over-fetch CAP** = `min(200, max(30, 3×limit))`：scope/时间过滤在途时两路扩窗，过滤在融合前做，截断语义与 M10 教义一致（极端同分挤占下界内项仍可能被截——窗口式过滤的固有边界，有专测实证扩窗有效性）。
 - 降级：无 `[llm.embedding]` → 纯 BM25；无 reranker → 不精排；向量维度须与模型一致（`dims` 缺省 1024）。
-- **explain**：`/api/search?explain=1` 每条命中附 `{bm25_rank?, vec_rank?, rrf, recency_boost?, confidence_w, final}`（降级路缺哪路字段就缺失；恒等式 final=rrf×(1+boost+w_c×conf) 测试锁定）。REST-only 可选参数。
+- **explain**：`/api/search?explain=1` 每条命中附 `{bm25_rank?, vec_rank?, graph_rank?, rrf, recency_boost?, confidence_w, final}`（降级路缺哪路字段就缺失；恒等式 final=rrf×(1+boost+w_c×conf) 测试锁定）。REST-only 可选参数。
+- **检索图路（M21，spec §12.17，R-M21-3/4）**：`[search] graph_weight` 缺省 0 = 图路段整体短路（零额外查询零额外加载，检索路径逐字节不变）；**值仅开关语义——>0 即开（0.01 与 100.0 行为相同），值不缩放贡献**（RRF 各路同构 `1/(k+rank)`，连续缩放无 eval 证据支持，M12 教训）。开启时（且两路命中并集非空）对命中集取 1 跳邻居（`edges_for` 递归 CTE 下推，双后端等价；查询失败仅 warn 跳过图路），邻居按「最高 ranked 端点 rank+1」派生 rank 排成第三路叠加（`rrf_add_road`，同分按 id 升序；已在两路召回中者分数累加不重复占槽）；**浮现 fail-closed**——邻居须过行级 ACL（M10 ScopeView）+ 时间谓词（M13）+ 候选在场，不可见邻居不贡献不外泄不占序位。边表空 = 等价关闭；**纯 BM25 降级路（无 embedder/嵌入失败）无图路**——图路种子需两路召回集。explain additive `graph_rank`（派生 rank；图路关/无边证据时字段不出现，键隔离）。边表 `weight` 字段检索路未消费（递延，仅审计面）。边由 dream link pass 生产（§7），收益正读数依赖先产边；eval A/B 经 `LINGTAI_EVAL_EXTRA_TOML` 注入本键（README「记忆图谱」节有命令示例与运维注记——向量缺行时 link pass 每轮重扫重复 LLM 确认，先 backfill 再开图路）。
 
 ### 6.2 参数与校准缺省（M12 eval 矩阵落定）
 
-`[search]`：`recency_weight=0.1`、`confidence_weight=0.0`、`recency_tau_days=30`、`rrf_k=60`。
+`[search]`：`recency_weight=0.1`、`confidence_weight=0.0`、`recency_tau_days=30`、`rrf_k=60`、`graph_weight=0.0`（M21 图路开关——值仅开关语义，>0 即开不缩放贡献；无证据不进非零缺省）。
 
 校准结论（synth-zh-100 / seed 42 实测，README 调优指南有全表）：
 - 权重全关（0/0）是 eval 全局最优，但冻结的 accept-m5 §1 断言"缺省 recency 加权在位"→ 取冻结兼容域内最优 **0.1/0**（R-M12-5）。
@@ -271,15 +287,15 @@ query ──┬─> BM25 分路（M16 单一接线点 Lingtai::bm25_channel）�
 - 亚 µs 边缘：PG timestamptz 编码截断到 µs，SQLite ns 字典序精确 → since 侧 PG 绑定层**向上取整到下一 µs**，两后端、两路（knn/BM25）同判（M13-TaskA-R1；代价是亚 µs 滑窗内行被一致排除，契约文档注明）。
 - MCP `mem_search` **不加**时间参数（wire 冻结，沿 explain 的 REST-only 先例）。
 
-## 7. Dream 离线固化管道（六 pass，`lingtai-dream`）
+## 7. Dream 离线固化管道（七 pass，`lingtai-dream`）
 
 调度（`dream_sched`，`[dream] schedule_secs = 3600` 缺省）同轮顺序：
 
 ```
-encode → audit → upgrade → merge → profile → decay
+encode → audit → upgrade → merge → profile → decay → link
 ```
 
-无 `[llm.chat]` 时 LLM 级自动跳过（启动单次 warn 不刷屏）；decay 纯规则照常。**redact 默认开**（`[dream] redact = true`，M11）：LLM 输入侧 + 产出 body 双重过滤，报告计 redacted 数；false=直通（有测试两态）。
+无 `[llm.chat]` 时 LLM 级自动跳过（启动单次 warn 不刷屏）；decay 纯规则照常；link（M21）无 chat 降级规则边照跑（需 embedder）。**redact 默认开**（`[dream] redact = true`，M11）：LLM 输入侧 + 产出 body 双重过滤，报告计 redacted 数；false=直通（有测试两态）——link 对 LLM 输入恒脱敏不受此开关（保守偏差）。
 
 | pass | 干什么 | 幂等/水位手法 |
 |---|---|---|
@@ -289,9 +305,10 @@ encode → audit → upgrade → merge → profile → decay
 | **merge**（M5） | 等价对检测 → **后入者置 conflict** 待人工终审（永不自动合并删除） | `nm:`/`mj:` memoization + `generation:watermark` 双因素防"修改后复活"（水印代际变了就重检） |
 | **profile**（M12，第六级；M18 起逐 owner） | owners = transcripts DISTINCT owner ∪ memories personal 持有者（逆映射）——各 owner 聚合 `scope_of_owner(owner)` 库的 **user/feedback 型 active** 记忆（排除画像件自身防自引用）→ LLM 中文归纳 → `lt:profile:<该库用户段>` 单键 upsert 的 **pending user 型画像**（default owner 存量落点 `lt:profile:<default_user>` 零漂移；内容不变 no-op；同 id 版本链可回滚；逐 owner 一条 `dream.profile` 事件，payload additive `owner`） | `pf:o:<owner>` 输入水位（max modified_at——set_status 刷 modified_at 故状态翻转也推进水位；default owner 迁移读旧 `pf:<default_user>`，旧键留痕）；memo 仅在归纳落定后写（失败轮重试） |
 | **decay**（M7） | 软衰减：`decay_soft_days=90` 未访问 → confidence ×0.9（地板 0.1）；硬提议：`decay_hard_days=180` 且 confidence<0.2 → conflict 提议人工裁决（**永不自动归档**）；user/feedback 型豁免 | `decay_cursor` 水位；事件 payload 附 soft_decayed/hard_proposed 明细列表（各截断 100+溢出计数） |
+| **link**（M21，第七位，decay 后同轮） | memory↔memory 无向边生产（检索图路边源，§6.1）：两阶段——knn 规则候选（top_n=8、余弦 ≥sim_floor=0.35，可见行）→ `[llm.chat]` 在场 LLM 判 related/weight/reason（M17 清洗），缺席/块失败/条目非法降级规则边（weight 恒 0.5、reason `rule:knn`）；无 embedder 整 pass skip；canonical 序 + `replace_edges` 触达端全换幂等；跨 scope 拒绝（R-M21-5）；事件 `dream.link` 逐 owner 一条（非全零轮；stats 五键冻结不含） | `lk:o:<owner>` 逐 owner 水位（首扫全量、无旧键迁移）；**无向量屏障**——水位只推到首个无向量新记忆前（防 encode 同 tick 嵌入竞态永久跳过），屏障上方已处理行每轮重扫（向量落库即消失；运维：先 embed backfill 再开图路） |
 
-- `/api/stats` 的 dream 段恒五键（encode/audit/upgrade/merge/decay——accept-m7 冻结断言锁定），各取该 kind **最新一条**事件 payload（R-M7-3 回放口径）——encode 级逐 owner 落多条事件后，该段显示**最近处理 owner** 的报告（**调度层**才消费各 owner 计数之和的聚合报告；payload additive `owner` 键标识归属，全量经 events_tail/events 表回放可见）；`dream.profile` 经 events_tail 可见（R-M12-8）。
-- `[dream] profile = false` 跳过画像级（缺省 true）；`audit_sample/upgrade_scan/merge_scan` 为 0 时对应级关闭。
+- `/api/stats` 的 dream 段恒五键（encode/audit/upgrade/merge/decay——accept-m7 冻结断言锁定），各取该 kind **最新一条**事件 payload（R-M7-3 回放口径）——encode 级逐 owner 落多条事件后，该段显示**最近处理 owner** 的报告（**调度层**才消费各 owner 计数之和的聚合报告；payload additive `owner` 键标识归属，全量经 events_tail/events 表回放可见）；`dream.profile` 与 `dream.link` 经 events_tail 可见（R-M12-8 同款）。
+- `[dream] profile = false` 跳过画像级（缺省 true）；`audit_sample/upgrade_scan/merge_scan` 为 0 时对应级关闭；`[dream.link] top_n = 0` 关闭链接级（M21，缺省 8）。
 
 ## 8. 写入路径与治理
 
@@ -438,8 +455,10 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 | `dream.merge_scan` | 1000 | 0=关 |
 | `dream.decay_soft_days` | 90 | ×0.9 地板 0.1；0=关软级 |
 | `dream.decay_hard_days` | 180 | 且 conf<0.2 → conflict 提议；两参全 0=整级关 |
-| `dream.redact` | true | LLM 管道双重过滤开关 |
+| `dream.redact` | true | LLM 管道双重过滤开关（link 对 LLM 输入恒脱敏不受此开关） |
 | `dream.profile` | true | 画像级开关 |
+| `dream.link.top_n` | 8 | M21 链接级 knn 候选邻居数；0=关该级（无 `[llm.embedding]` 整级 skip） |
+| `dream.link.sim_floor` | 0.35 | 链接级候选余弦下限（低于此分不成候选） |
 | `governance.require_approval` | `[]`=直通 | scope 前缀门禁列表 |
 | `gen.l0` | true | L0 端点开关（false→404） |
 | `gen.l0_sessions` | 8 | 输入窗口 |
@@ -449,6 +468,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 | `search.recency_tau_days` | 30 | τ |
 | `search.rrf_k` | 60 | RRF 常数（0 钳 1） |
 | `search.query_rewrite` | false | M17 BM25 路查询改写（双重闸：需 `[llm.chat]` 在场；失败回落原查询；向量路不变） |
+| `search.graph_weight` | 0.0 | M21 检索图路开关——**值仅开关语义：>0 即开（0.01 与 100.0 行为相同），不缩放贡献**；0=图路段整体短路零漂移 |
 
 服务端缺省 sqlite；**团队部署模板 `config.server.example.toml`**（PG 三件套前提：服务端装 pgvector + 缺省模式下 pg_search（≥ 0.25 + `shared_preload_libraries`，三形态部署见 §14/README），缺失启动报错；部署机 PATH 有 pg_dump，缺失 warn）。
 
@@ -463,7 +483,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 ## 18. 测试与验收体系
 
-- **655 测试 / 31 suites**（含 PG 真库参数化等价，M16 起双容器矩阵：`LINGTAI_TEST_PG_DSN` @15432 pgvector 容器承载 tantivy 逃生舱夹具（显式 `bm25_backend="tantivy"`）、`LINGTAI_TEST_PGSEARCH_DSN` @15433 paradedb 容器承载 pg_search 主路径矩阵（集合级跨后端断言 R-M16-3、过滤下推、tiebreak、自愈、门面 e2e）；M15 起 serve 多用户夹具全部走 DB 建号——bootstrap 超管经 `POST /api/users`，生产同链路，`AuthIdentities::multi` 静态表已退役）；关键性质：双后端逐测试等价、恒等式锁定（explain/recall）、行为级断言（wiremock 请求体/计数、库行级、版本链行数、逐字节输出比对）。
+- **715 测试通过 / 32 suites**（另有 2 例 lingtai-cli watch daemon deadline 用例为 M20 起预存环境敏感失败——负载高时超时，台账历次在案，与本仓 diff 无关；含 PG 真库参数化等价，M16 起双容器矩阵：`LINGTAI_TEST_PG_DSN` @15432 pgvector 容器承载 tantivy 逃生舱夹具（显式 `bm25_backend="tantivy"`）、`LINGTAI_TEST_PGSEARCH_DSN` @15433 paradedb 容器承载 pg_search 主路径矩阵（集合级跨后端断言 R-M16-3、过滤下推、tiebreak、自愈、门面 e2e）；M15 起 serve 多用户夹具全部走 DB 建号——bootstrap 超管经 `POST /api/users`，生产同链路，`AuthIdentities::multi` 静态表已退役）；关键性质：双后端逐测试等价、恒等式锁定（explain/recall）、行为级断言（wiremock 请求体/计数、库行级、版本链行数、逐字节输出比对）。
 - **7 个验收脚本**（`scripts/accept-m1..m9.sh`；m3 挂 `LINGTAI_ACCEPT_PG_DSN`——M16 起指向 pgsearch 容器 @15433（R-M16-2），段 B 含灾备冒烟；其余 sqlite 单后端）端到端锁行为。
 - **SDD 流程**（superpowers:subagent-driven-development）：每任务实现者→审查者→修复回合（≤5）→整分支 opus 终审；裁决链（R-XX-N）全部记 `.superpowers/sdd/<plan>/progress.md`——本文档任何条目的"为什么"都在那里。
 - 流程备忘：全量测试跨进程共享 PG 测试库会互 truncate 制造假失败——全量应排队执行。
@@ -477,10 +497,10 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 ## 20. 已知边界与远期路线
 
-**已知边界**（均有测试或文档锁定，改动需过对应门槛）：over-fetch 截断语义（§6.1）；redact 漏检面（§15.1）；L0 owner 口径与"未经审核"定位（§9）；亚 µs 时间滑窗（§6.3）；PG 不可表示的"sqlite 亚 µs 行 × 亚 µs 下界"组合；reranker 仅 TEI 形状；transcripts 租户隔离的固有边界（M18）——**default_user 撞名**（配置为具名 owner 同名值如 "alice" 时 owner=default 与 owner=alice 同落 `personal:alice`，audit 反解恒取 default、画像单键后写覆盖——配置撞名，版本链留痕可回滚）与 **/mcp 共享 default 租户**（直挂面无逐请求身份，采集恒落 default，其 rewrite 联动跨库全量命中——直挂面仅超管故撞键面窄，多用户成员采集走 REST；README MCP 治理注明）；**upgrade 跨 scope 聚类**（R-M18-11，M18 终审）——`cluster_candidates` 是无 scope 约束的全窗 all-pairs 聚类，两位 owner 的 episodic 可聚成一簇，`majority_scope` 多数裁定产出落进**多数方** personal 库的 pending semantic 提议（M18 逐 owner encode 打破「encode 产物同批同 scope」旧不变量后的新可达通道；有界——提议恒 pending 须人工批准、`lt:e:` 跨 scope 指针机制本就存在；same-scope 聚类门递延为后续任务）；**pg_search 形态（M16，spec §12.12-6/8）**——TopK 两列 (score,id) 下推 0.27.0 不支持（tiebreak 在 Rust 侧）；pdb.jieba 把空格作 token（查询侧必须预分词数组，已内化）；paradedb 每表单 bm25 索引（加列须 DROP+CREATE，过滤列一次配齐）；extversion ≥ 0.25 代际门（旧 API @@@ 不支持，R-M16-6）；并发首连迁移/自愈 CREATE INDEX 竞态 fail-closed 可重试（R-M16-7，根除留 pg_advisory_lock 候选）；跨后端 BM25 分数/排序不逐位可比（R-M16-3 集合级口径 + 三项差异：tantivy title×2 boost / pdb.jieba search_mode 子词召回面 / snippet 无高亮退化——README「跨后端已知差异」节）。
+**已知边界**（均有测试或文档锁定，改动需过对应门槛）：over-fetch 截断语义（§6.1）；redact 漏检面（§15.1）；L0 owner 口径与"未经审核"定位（§9）；亚 µs 时间滑窗（§6.3）；PG 不可表示的"sqlite 亚 µs 行 × 亚 µs 下界"组合；reranker 仅 TEI 形状；transcripts 租户隔离的固有边界（M18）——**default_user 撞名**（配置为具名 owner 同名值如 "alice" 时 owner=default 与 owner=alice 同落 `personal:alice`，audit 反解恒取 default、画像单键后写覆盖——配置撞名，版本链留痕可回滚）与 **/mcp 共享 default 租户**（直挂面无逐请求身份，采集恒落 default，其 rewrite 联动跨库全量命中——直挂面仅超管故撞键面窄，多用户成员采集走 REST；README MCP 治理注明）；**upgrade 跨 scope 聚类**（R-M18-11，M18 终审）——`cluster_candidates` 是无 scope 约束的全窗 all-pairs 聚类，两位 owner 的 episodic 可聚成一簇，`majority_scope` 多数裁定产出落进**多数方** personal 库的 pending semantic 提议（M18 逐 owner encode 打破「encode 产物同批同 scope」旧不变量后的新可达通道；有界——提议恒 pending 须人工批准、`lt:e:` 跨 scope 指针机制本就存在；same-scope 聚类门递延为后续任务）；**pg_search 形态（M16，spec §12.12-6/8）**——TopK 两列 (score,id) 下推 0.27.0 不支持（tiebreak 在 Rust 侧）；pdb.jieba 把空格作 token（查询侧必须预分词数组，已内化）；paradedb 每表单 bm25 索引（加列须 DROP+CREATE，过滤列一次配齐）；extversion ≥ 0.25 代际门（旧 API @@@ 不支持，R-M16-6）；并发首连迁移/自愈 CREATE INDEX 竞态 fail-closed 可重试（R-M16-7，根除留 pg_advisory_lock 候选）；跨后端 BM25 分数/排序不逐位可比（R-M16-3 集合级口径 + 三项差异：tantivy title×2 boost / pdb.jieba search_mode 子词召回面 / snippet 无高亮退化——README「跨后端已知差异」节）；**M21 图谱边界**——边 `weight` 检索路未消费（仅审计面；门式语义下按 weight 缩放贡献无 eval 证据，M12 教训）、类型化边（`kind` 列）递延、link pass 无向量屏障期已处理行每轮重扫（运维：先 embed backfill，README「记忆图谱」节）、图路真基线 eval 矩阵实跑挂人工待办（README 命令链已写明）。
 
-**远期候选**（按终审排序）：知识图谱记忆（Cognee 式实体关系）、多模态记忆、`lingtai import`（存量记忆批量导入）、skill/resource 统一上下文包、MCP 会话层每工具身份、stats UI 下钻、gen --all-scopes、迁移外套 pg_advisory_lock 根除并发首连竞态。
+**远期候选**（按终审排序）：知识图谱记忆（Cognee 式实体关系——M21 已落无类型加权边底座，typed `kind` 列递延）、多模态记忆、`lingtai import`（存量记忆批量导入）、skill/resource 统一上下文包、MCP 会话层每工具身份、stats UI 下钻、gen --all-scopes、迁移外套 pg_advisory_lock 根除并发首连竞态。
 
 ---
 
-*维护约定：本文档随里程碑滚动更新（每个 M 完成时同步）；与 spec/README 冲突时以 spec 权威条款为准。M18 收口同步（2026-11-20，transcripts 租户隔离——owner 列 + 四消费链 owner 化，spec §12.14）。*
+*维护约定：本文档随里程碑滚动更新（每个 M 完成时同步）；与 spec/README 冲突时以 spec 权威条款为准。M18 收口同步（2026-11-20，transcripts 租户隔离——owner 列 + 四消费链 owner 化，spec §12.14）。M21 收口同步（2026-11-20，图谱化——memory_edges 边表 + dream link pass 第七级 + 检索 RRF 图路，spec §12.17）。*

@@ -165,8 +165,11 @@ keep = 24
 #                           #   ranked 端点 rank+1」派生 rank，浮现
 #                           #   fail-closed 过行级 ACL 与时间谓词（不可见
 #                           #   邻居不贡献不外泄不占槽）；缺省 0 = 图路
-#                           #   关闭，检索路径逐字节不变。边由 dream link
-#                           #   pass 产出（[dream] 调度），收益正读数依赖
-#                           #   先产边；eval 同 seed A/B——
-#                           #   LINGTAI_EVAL_EXTRA_TOML 注入本键（无证据
-#                           #   不进生产缺省，M12 教训）
+#                           #   关闭，检索路径逐字节不变。值仅开关语义
+#                           #   （>0 即开）：0.01 与 100.0 行为相同——值不
+#                           #   进融合公式（RRF 1/(k+rank) 各路同构，连续
+#                           #   缩放无 eval 证据支持，M12 教训），改值即
+#                           #   换门不换强度。边由 dream link pass 产出
+#                           #   （[dream] 调度），收益正读数依赖先产边；
+#                           #   eval 同 seed A/B——LINGTAI_EVAL_EXTRA_TOML
+#                           #   注入本键（无证据不进生产缺省，M12 教训）
