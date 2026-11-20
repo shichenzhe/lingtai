@@ -287,8 +287,10 @@ impl GraphBackendKind {
 /// 内嵌执行（[`Self::after_replace_edges`]）。
 ///
 /// 邻域查询 = 无向变长路径 `*1..{hops}` 从种子展开（与 edges_for 递归
-/// CTE 双端展开语义等价）；节点元数据读图内顶点属性（sync/rebuild 时
-/// 从表侧写入，同事务保证一致）。openCypher 文本无参数绑定通道（cypher
+/// CTE 双端展开语义等价）；节点元数据**自 memories 表实时装配**
+/// （T2 评审 Important-2：AGE 只供拓扑，title/scope/type/status 读表
+/// ——update_memory/set_status 改表即刻反映，无「陈旧至重启」窗口；
+/// 图内顶点属性仅为拓扑锚）。openCypher 文本无参数绑定通道（cypher
 /// `$$` 字面串不吃 SQL 参数；AGE v1.5 第三参须裸 Param 节点且 agtype
 /// 二进制编码 sqlx 不可产——探针实测，见 [`crate::pg::cypher_escape`]），
 /// id/权重/文本经**校验或转义后拼接**。
@@ -350,10 +352,13 @@ impl GraphBackend for AgeGraph {
 #[async_trait::async_trait]
 impl crate::pg::EdgeSyncHook for AgeGraph {
     /// replace_edges 同事务图同步（R-M23-2）：在 store 事务连接上
-    /// `LOAD 'age'`（库已装载则幂等空转）+ `SET LOCAL search_path`
-    ///（事务级，提交即还原——不污染归还池的 store 会话）后执行
-    /// cypher：删种子触达边 + MERGE 端点顶点（元数据自表侧）+ CREATE
-    /// 新边集。失败 → replace_edges 整体回滚（表与图同生共死）。
+    /// `LOAD 'age'` + `SET LOCAL search_path` 后执行 cypher：删种子
+    /// 触达边 + MERGE 端点顶点（元数据自表侧）+ CREATE 新边集。会话
+    /// 残留口径（Minor-7 放词）：`SET LOCAL` 事务级、提交/回滚即还原
+    /// （store 会话名称解析零残留）；`LOAD` 是**会话级残留**——AGE 库
+    /// 驻留该连接至归还/断开（首次后幂等空转，对 store SQL 功能无影
+    /// 响——仅库装载，不改任何名称解析）。失败 → replace_edges 整体
+    /// 回滚（表与图同生共死）。
     async fn after_replace_edges(
         &self,
         conn: &mut sqlx::PgConnection,
@@ -467,8 +472,10 @@ mod graph_tests {
 
     /// 等价断言用归一（R-M16-7 集合级口径的确定性形态）：两库 ULID
     /// 不同——节点/边 id 映射到各自库的 fixture 位序后逐字段比较。
-    /// 归一形态：节点 (位序, scope, type, status) / 边 ((两端位序), weight, reason)。
-    type NormNodes<'a> = Vec<(usize, &'a str, &'a str, &'a str)>;
+    /// 归一形态：节点 (位序, title?, scope, type, status) / 边
+    /// ((两端位序), weight, reason)——title 自 T2 评审 Minor-4 起纳入
+    /// 比对维度（两实现同读表侧，理应逐字段一致）。
+    type NormNodes<'a> = Vec<(usize, Option<&'a str>, &'a str, &'a str, &'a str)>;
     type NormEdges<'a> = Vec<((usize, usize), f64, &'a str)>;
 
     fn normalize<'a>(sub: &'a SubGraph, order: &[String]) -> (NormNodes<'a>, NormEdges<'a>) {
@@ -484,6 +491,7 @@ mod graph_tests {
             .map(|n| {
                 (
                     pos(&n.id),
+                    n.title.as_deref(),
                     n.scope.as_str(),
                     n.type_.as_str(),
                     n.status.as_str(),
@@ -716,14 +724,14 @@ mod graph_tests {
             .await
             .unwrap();
         assert_eq!(s1.edges.len(), 1, "AGE hop1 边数");
-        // 节点元数据 round-trip（顶点属性）
+        // 节点元数据（Important-2：自 memories 表实时装配——AGE 只供拓扑）
         let n = s.nodes.iter().find(|n| n.id == ids[2]).unwrap();
-        assert_eq!(n.scope, "personal:hjx", "顶点 scope round-trip");
-        assert_eq!(n.type_, "episodic", "顶点 type round-trip");
-        assert_eq!(n.status, "pending", "顶点 status round-trip");
+        assert_eq!(n.scope, "personal:hjx", "节点 scope（表实时）");
+        assert_eq!(n.type_, "episodic", "节点 type（表实时）");
+        assert_eq!(n.status, "pending", "节点 status（表实时）");
         assert!(
             n.title.as_deref().unwrap().starts_with("t-"),
-            "顶点 title round-trip"
+            "节点 title（表实时）"
         );
         // only_scope 过滤（AGE 面）：不匹配 scope → 空
         let sf = age
@@ -733,6 +741,59 @@ mod graph_tests {
         assert!(
             sf.nodes.is_empty() && sf.edges.is_empty(),
             "only_scope 不符全滤"
+        );
+        // 表改即刻反映（无「陈旧至重启」窗口）：改 title + scope 后邻域
+        // 元数据即时跟随（AGE 顶点属性即便陈旧也不外泄——读不依赖图内属性）
+        pg.update_memory(
+            ids[2],
+            &crate::model::NewMemory {
+                title: Some("renamed".into()),
+                scope: "team:eng".into(),
+                ..nm("图锚2改", "personal:hjx")
+            },
+            "test",
+            "等价面元数据实时性",
+        )
+        .await
+        .unwrap();
+        let s_re = age
+            .graph_neighborhood(&[ids[0].to_string()], 2, None)
+            .await
+            .unwrap();
+        let n_re = s_re.nodes.iter().find(|n| n.id == ids[2]).unwrap();
+        assert_eq!(
+            n_re.title.as_deref(),
+            Some("renamed"),
+            "改表后 title 即刻反映"
+        );
+        assert_eq!(n_re.scope, "team:eng", "改表后 scope 即刻反映");
+        // only_scope 按现行 scope 判定：team:eng 过滤此时命中 ids[2]
+        let s_team = age
+            .graph_neighborhood(&[ids[0].to_string()], 2, Some("team:eng"))
+            .await
+            .unwrap();
+        assert!(
+            s_team.nodes.iter().any(|n| n.id == ids[2]),
+            "only_scope 按现行 scope 命中（陈旧属性不外泄）"
+        );
+        // R-M23-9 种子语义：白名单外 seed 串视同无匹配（不报错）
+        let evil = age
+            .graph_neighborhood(&["a$$b'; --".to_string()], 2, None)
+            .await
+            .unwrap();
+        assert!(
+            evil.nodes.is_empty() && evil.edges.is_empty(),
+            "白名单外 seed 空集不报错（R-M23-9）"
+        );
+        // 混合批：白名单外项视同无匹配，合法 seed 照常查询
+        let mixed = age
+            .graph_neighborhood(&["a$$b".to_string(), ids[0].to_string()], 1, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            mixed.edges.len(),
+            1,
+            "混合批合法 seed 照常（非法项视同无匹配）"
         );
         // 重复 sync 幂等（MERGE）
         age.sync_edges(&[edge_row(ids[0], ids[1], 0.5, "rule:knn")])
@@ -955,5 +1016,49 @@ mod graph_tests {
             .unwrap();
         assert_eq!(s2.edges.len(), 1, "失败批表图同滚（原边保留）");
         assert!(s2.nodes.iter().all(|n| n.id != y.id), "被拒跨域节点不进图");
+        // Minor-3（T2 评审）：注入失败钩子方向——AGE 写失败 → 表侧同滚
+        //（钩子与表写同一事务，图写挂 = 整体回滚，表不留半写）。换新端点
+        // 对证明「表滚」（旧边 ids0-ids1 原样保留，新边不入表）。
+        let z = pg
+            .add_memory(&nm("同步注入锚", "personal:hjx"))
+            .await
+            .unwrap();
+        struct FailSync;
+        #[async_trait::async_trait]
+        impl crate::pg::EdgeSyncHook for FailSync {
+            async fn after_replace_edges(
+                &self,
+                _conn: &mut sqlx::PgConnection,
+                _src_id: &str,
+                _edges: &[crate::backend::NewEdge],
+            ) -> anyhow::Result<()> {
+                anyhow::bail!("注入的 AGE 图写失败（测试钩子）")
+            }
+        }
+        pg.set_edge_sync(std::sync::Arc::new(FailSync));
+        let err = pg
+            .replace_edges(ids[1], &[new_edge(&z.id, 0.5)])
+            .await
+            .expect_err("钩子失败必须使 replace_edges 整体失败");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("注入的 AGE 图写失败"),
+            "错误链携带钩子失败根因：{msg}"
+        );
+        // 表侧同滚：新边未入表（种子 ids1 的邻域仍是原边）
+        let table_edges = pg.edges_for(&[ids[1].to_string()], 1).await.unwrap();
+        assert_eq!(table_edges.len(), 1, "AGE 写失败表侧同滚（新边不留表）");
+        assert!(
+            table_edges
+                .iter()
+                .all(|e| e.src_id != z.id && e.dst_id != z.id),
+            "注入失败批零残留"
+        );
+        // 图侧同样无新边（钩子在删除/建边前即失败——本批原边保留）
+        let s3 = age
+            .graph_neighborhood(&[ids[1].to_string()], 1, None)
+            .await
+            .unwrap();
+        assert_eq!(s3.edges.len(), 1, "AGE 写失败图侧无半写");
     }
 }
