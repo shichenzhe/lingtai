@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # LingTai M9 验收：多用户治理全链（身份 + scope ACL + 直挂 /mcp 硬化）。
-# 四段全绿输出 ALL PASS、退出码 0；任一失败立即退出且信息带段落名。
+# 五段全绿输出 ALL PASS、退出码 0；任一失败立即退出且信息带段落名。
 # sqlite 单后端（沿 R-M5-8/R-M7/R-M8 裁定口径：双后端等价已由 accept-m3
 # 锁定，不设 PG 段）。
 #   1) 兼容        单 token + 无 ACL（现状核心链）：CLI save/search/get +
@@ -23,6 +23,9 @@
 #                  versions 尾条记头值）+ ACL 面开放口径（GET /api/acl
 #                  200，信任态不设防）+ 直挂 /mcp initialize 200（无鉴权
 #                  不挂鉴权中间件，M8 前行为；M10-B 补断言锁定）——兼容。
+#   5) examples    cargo test -p lingtai-cli --examples（M22 收编进门，
+#                  spec §12.18 R-M22-3-③：M19 起验证必跑项；examples 为
+#                  离线用例零 DSN 依赖——本 accept 无 PG 环境同样可跑）。
 # 说明：serve 随机端口（空闲预检 + 冲突换端口重试，沿 accept-m2/m5/m7/m8），
 #       mktemp 数据目录，不触碰 ./data；CLI 一律 --config 沙箱客户端配置
 #       且 LINGTAI_URL= 置空（免受宿主机 env 与 ~/.lingtai/config.toml 影响）；
@@ -361,5 +364,14 @@ C=$(code_of -X POST "$URL/mcp" \
 [ "$C" = "200" ] || { echo "FAIL(4 无鉴权): POST /mcp 应 200（得 $C）"; exit 1; }
 stop_serve
 echo "  无鉴权全通：actor 头生效 + ACL 面开放 200 + /mcp 200 ✓"
+
+# ============ 段 5：examples 收编（M22，spec §12.18 R-M22-3-③）============
+# cargo test -p lingtai-cli --examples（M19 起验证必跑项进门）：examples
+# 自带单测（convert_bench 离线转换），零 DSN/网络依赖——accept 环境（无
+# PG）可直接跑；任一失败即 FAIL。
+echo "== 5) examples 测试（cargo test -p lingtai-cli --examples，M22 收编）=="
+cargo test -q -p lingtai-cli --examples \
+  || { echo "FAIL(5 examples): cargo test -p lingtai-cli --examples 未全绿"; exit 1; }
+echo "  examples 全绿：convert_bench 离线用例（零 DSN 依赖，无 PG 可跑）✓"
 
 echo "ALL PASS"

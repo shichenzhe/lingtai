@@ -1,6 +1,9 @@
 //! lingtai-serve 集成测试（TDD Step 1，先于实现）：oneshot 驱动真实 router，
 //! 断言 REST/UI/MCP 挂载/备份循环的真实行为；tempdir 作 data_dir。
 
+mod common;
+
+use common::authed_test_app;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -372,34 +375,8 @@ async fn capture_rewrite_soft_invalidates_session_memories() {
 }
 
 // ---- M18（spec §12.14，Task 2）：capture 链 owner 身份注入（双用户隔离） ----
-
-/// M18 测试夹具（tests/users.rs 同款生产形态）：DB 双源身份表 =
-/// bootstrap 超管 + users 表（`AuthIdentities::db_backed`）。返回与
-/// AppState 共享同一 `Arc<Lingtai>` 的带鉴权 router。
-fn authed_test_app(dir: &Path) -> (axum::Router, Arc<Lingtai>) {
-    let lt = Arc::new(Lingtai::open(dir).unwrap());
-    let backend = Arc::new(DirectBackend {
-        lt: Arc::clone(&lt),
-        default_scope: "personal:default".into(),
-    });
-    let state = AppState {
-        lt: Arc::clone(&lt),
-        governance: lingtai_serve::governance::GovernanceGate::default(),
-        l0: lingtai_serve::l0::GenState::default(),
-        mcp: MemServer {
-            backend,
-            default_scope: "personal:default".into(),
-        },
-    };
-    let ids = lingtai_serve::auth::AuthIdentities::db_backed(
-        Some("tok-m18-bootstrap".into()),
-        Arc::clone(&lt),
-    );
-    (
-        lingtai_serve::build_router_with_identities(state, Some(ids)),
-        lt,
-    )
-}
+// 带鉴权 router 夹具自 M22（spec §12.18 R-M22-5）公共化：
+// tests/common/mod.rs `authed_test_app`（tests/users.rs 同源消费）。
 
 /// Bearer token + JSON body 的 POST（authed 夹具专用；post_json 无鉴权头）。
 async fn bearer_json(
@@ -449,7 +426,7 @@ async fn create_user_token(app: &axum::Router, username: &str) -> String {
 #[tokio::test]
 async fn capture_isolated_by_user_token() {
     let dir = DataDir::new();
-    let (app, lt) = authed_test_app(dir.path());
+    let (app, lt) = authed_test_app(dir.path(), "tok-m18-bootstrap");
     let alice = create_user_token(&app, "alice").await;
     let bob = create_user_token(&app, "bob").await;
 

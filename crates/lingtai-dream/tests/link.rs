@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lingtai_core::Lingtai;
+use lingtai_core::index::MemFilter;
 use lingtai_core::llm::{ChatCfg, ChatClient, EmbedCfg};
 use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
 use lingtai_core::vector::Embedder;
@@ -550,4 +551,106 @@ async fn events_land_per_owner_and_edges_stay_in_scope() {
         assert_eq!(p["confirmed"], serde_json::json!(0));
         assert_eq!(p["rejected"], serde_json::json!(0));
     }
+}
+
+/// ⑨ 端到端闭环（M22 spec §12.18，R-M22-3-①，M21 终审点名项）：
+/// link_pass 产的边被 hybrid_search 图路真实消费。种高相似对 A-B
+/// （余弦 ~0.96 ≥ 0.35）+ 35 条挤占向量路 top-30 召回窗的填充项——B 对
+/// 查询向量余弦 ~0.74 排 36 位（窗外）、正文与查询零词重叠 → BM25/向量
+/// 两路均不召回 B，图路是 B 的唯一浮现通道（对照才有效）。链路：
+/// link_pass（无 chat → 降级规则边）→ `edges_for` 读回 A-B 边（weight
+/// 0.5 / `rule:knn`）→ 图路开（`set_graph_weight(1.0)`）查询命中 A 时
+/// 邻居 B 浮现 → 图路关（0.0）对照 B 不浮现（A 照常命中——B 的缺席
+/// 归因图路，非查询失效）。
+#[tokio::test]
+async fn link_pass_to_search_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = open_lt(dir.path());
+    // mock 嵌入恒 [0.1, 0.2] = 查询向量（须绑活到检索完——server 掉了
+    // 查询嵌入失败会整体降级纯 BM25，图路段不跑）
+    let _server = attach_embedder(&lt).await;
+    // A：查询「连接 耗尽」的 BM25 命中（正文含词）；向量对查询余弦
+    // ~0.53 全库最低 → 不入向量路 top-30
+    let a = add_mem(
+        &lt,
+        "personal:default",
+        "连接池复盘",
+        "连接池耗尽用 pgbouncer 缓解。",
+    )
+    .await;
+    // B：A 的近邻（余弦 ~0.96 → link 产边）；对查询向量余弦 ~0.74 排
+    // 36 位（30 窗外）、正文与查询零词重叠 → 两路均不召回
+    let b = add_mem(
+        &lt,
+        "personal:default",
+        "巡检手册",
+        "数据库巡检手册附录补记。",
+    )
+    .await;
+    // 35 条填充：向量贴查询方向互占 top-30 窗，正文与查询零词重叠
+    for i in 0..35 {
+        let f = add_mem(
+            &lt,
+            "personal:default",
+            &format!("填充项{i:02}"),
+            &format!("前端构建填充正文编号 {i:02}，内容互不相同。"),
+        )
+        .await;
+        lt.store
+            .upsert_vector(&f.id, 2, &[0.1, 0.2 + i as f32 * 0.001])
+            .await
+            .unwrap();
+    }
+    lt.store
+        .upsert_vector(&a.id, 2, &[0.99, 0.1])
+        .await
+        .unwrap();
+    lt.store
+        .upsert_vector(&b.id, 2, &[0.9, 0.35])
+        .await
+        .unwrap();
+
+    // link（无 chat → 候选全部降级规则边，降级铁则）
+    let rep = link_pass(Arc::clone(&lt), None, 8, 0.35).await.unwrap();
+    assert!(rep.rule_fallback >= 1, "降级规则边在场：{rep:?}");
+
+    // 边读回：A-B 规则边一条（weight 恒 0.5 / reason 恒 rule:knn）
+    let edges = edges_of(&lt, &[a.id.clone(), b.id.clone()]).await;
+    assert!(!edges.is_empty(), "edges_for 读回 ≥1 边");
+    let ab = edges
+        .iter()
+        .find(|e| {
+            std::collections::BTreeSet::from([e.src_id.clone(), e.dst_id.clone()])
+                == std::collections::BTreeSet::from([a.id.clone(), b.id.clone()])
+        })
+        .expect("A-B 边在读回边集中");
+    assert!((ab.weight - 0.5).abs() < 1e-9, "降级规则边 weight 0.5");
+    assert_eq!(ab.reason, "rule:knn");
+
+    // 图路开：查询命中 A（BM25 路）→ 邻居 B 经图路浮现（B 的唯一通道）
+    lt.set_graph_weight(1.0);
+    let on = lt
+        .hybrid_search("连接 耗尽", &MemFilter::default(), 50)
+        .await
+        .unwrap();
+    assert!(on.iter().any(|h| h.id == a.id), "查询命中 A：{on:?}");
+    assert!(
+        on.iter().any(|h| h.id == b.id),
+        "图路开：link 产的边使邻居 B 浮现（M21 闭环契约）：{on:?}"
+    );
+
+    // 图路关（对照）：B 不浮现；A 照常命中
+    lt.set_graph_weight(0.0);
+    let off = lt
+        .hybrid_search("连接 耗尽", &MemFilter::default(), 50)
+        .await
+        .unwrap();
+    assert!(
+        off.iter().any(|h| h.id == a.id),
+        "对照仍命中 A（B 缺席归因图路，非查询失效）：{off:?}"
+    );
+    assert!(
+        !off.iter().any(|h| h.id == b.id),
+        "图路关：B 不浮现（对照）：{off:?}"
+    );
 }

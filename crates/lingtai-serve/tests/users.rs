@@ -11,16 +11,14 @@
 //! users DAO 的双后端（PG）等价在 lingtai-core 参数化用例锁定，此处
 //! sqlite 走生产全链。
 
+mod common;
+
+use common::authed_test_app;
 use std::path::Path;
-use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{StatusCode, header};
-use lingtai_core::Lingtai;
-use lingtai_mcp::{DirectBackend, MemServer};
-use lingtai_serve::auth::AuthIdentities;
-use lingtai_serve::{AppState, build_router_with_identities};
 use tower::ServiceExt;
 
 /// bootstrap 超管 token（[server] auth_token 的等价入参）。
@@ -60,26 +58,9 @@ impl Drop for DataDir {
     }
 }
 
-/// 生产形态 fixture：AppState + 与其共享同一 `Arc<Lingtai>` 的 DB 双源
-/// 身份表（bootstrap 超管 + users 表）。
-fn test_app(dir: &Path) -> (axum::Router, Arc<Lingtai>) {
-    let lt = Arc::new(Lingtai::open(dir).unwrap());
-    let backend = Arc::new(DirectBackend {
-        lt: Arc::clone(&lt),
-        default_scope: "personal:default".into(),
-    });
-    let state = AppState {
-        lt: Arc::clone(&lt),
-        governance: lingtai_serve::governance::GovernanceGate::default(),
-        l0: lingtai_serve::l0::GenState::default(),
-        mcp: MemServer {
-            backend,
-            default_scope: "personal:default".into(),
-        },
-    };
-    let ids = AuthIdentities::db_backed(Some(BOOTSTRAP.into()), Arc::clone(&lt));
-    (build_router_with_identities(state, Some(ids)), lt)
-}
+// 生产形态 fixture 自 M22（spec §12.18 R-M22-5）公共化：
+// tests/common/mod.rs `authed_test_app`（本文件 bootstrap token = BOOTSTRAP；
+// tests/serve.rs 同源消费）。
 
 /// 任意 method + 头（owned，免生命周期纠缠）+ body 的请求。
 async fn req(
@@ -197,7 +178,7 @@ fn ui_root_form() -> Vec<(String, String)> {
 #[tokio::test]
 async fn users_ui_page_create_reset_and_token_shown_once() {
     let dir = DataDir::new();
-    let (app, _lt) = test_app(dir.path());
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
 
     // GET：列表 + 建号表单在位
     let resp = req(&app, "GET", "/users", &ui_root(), "").await;
@@ -294,7 +275,7 @@ async fn users_ui_page_create_reset_and_token_shown_once() {
 #[tokio::test]
 async fn users_ui_gate_nav_xss_and_lock_banner() {
     let dir = DataDir::new();
-    let (app, _lt) = test_app(dir.path());
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
     let user_tok = create_user_via_api(&app, "norman", false).await;
     let user_cookie = vec![("cookie".to_string(), format!("lingtai_auth={user_tok}"))];
     let user_form = vec![
@@ -379,7 +360,7 @@ async fn users_ui_gate_nav_xss_and_lock_banner() {
 #[tokio::test]
 async fn users_lifecycle_and_plaintext_never_stored() {
     let dir = DataDir::new();
-    let (app, lt) = test_app(dir.path());
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
 
     // 建号：201 + {username, token}（token 一次性）
     let tok_alice = create_user_via_api(&app, "alice", false).await;
@@ -553,7 +534,7 @@ async fn users_lifecycle_and_plaintext_never_stored() {
 #[tokio::test]
 async fn user_audit_events_actor_and_payload_shape() {
     let dir = DataDir::new();
-    let (app, lt) = test_app(dir.path());
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
     let tok = create_user_via_api(&app, "bob", false).await;
     bearer(&app, BOOTSTRAP, "POST", "/api/users/bob/reset-token", "").await;
     bearer(&app, BOOTSTRAP, "DELETE", "/api/users/bob", "").await;
@@ -598,7 +579,7 @@ async fn user_audit_events_actor_and_payload_shape() {
 #[tokio::test]
 async fn last_admin_lock_rejects_disable_and_delete() {
     let dir = DataDir::new();
-    let (app, _lt) = test_app(dir.path());
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
     let _admin_tok = create_user_via_api(&app, "root", true).await;
 
     // 唯一超管行：disable / delete 均 409，且不产生副作用
@@ -683,7 +664,7 @@ async fn last_admin_lock_rejects_disable_and_delete() {
 #[tokio::test]
 async fn users_endpoints_gates_non_super_403_and_unauthenticated_401() {
     let dir = DataDir::new();
-    let (app, _lt) = test_app(dir.path());
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
     // 门判定用户 norman 与路径目标 alice 分离——超管在循环里的 reset 等
     // 操作会轮换目标 token，不得波及持证探针用户
     let user_tok = create_user_via_api(&app, "norman", false).await;
@@ -724,7 +705,7 @@ async fn users_endpoints_gates_non_super_403_and_unauthenticated_401() {
 #[tokio::test]
 async fn users_create_validation_and_missing_user_404() {
     let dir = DataDir::new();
-    let (app, _lt) = test_app(dir.path());
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
     let _ = create_user_via_api(&app, "alice", false).await;
 
     // 同名 → 409
@@ -793,7 +774,7 @@ async fn users_create_validation_and_missing_user_404() {
 #[tokio::test]
 async fn users_delete_cascades_scope_acl_only_same_user_rows() {
     let dir = DataDir::new();
-    let (app, lt) = test_app(dir.path());
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
     let _ = create_user_via_api(&app, "alice", false).await;
 
     // alice 两行 + bob 一行 ACL
@@ -855,7 +836,7 @@ async fn users_delete_cascades_scope_acl_only_same_user_rows() {
 #[tokio::test]
 async fn bootstrap_channel_still_super_and_multitenancy_via_db() {
     let dir = DataDir::new();
-    let (app, _lt) = test_app(dir.path());
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
     // bootstrap：超管旁路（可管 ACL/users），user "default"
     assert_eq!(
         bearer(&app, BOOTSTRAP, "GET", "/api/users", "")
