@@ -165,8 +165,8 @@ struct LmeItem {
     #[serde(default)]
     question_type: Option<String>,
     question: String,
-    /// 与 haystack_sessions 平行（第 i 项 = 第 i 会话时间戳）；实测可能
-    /// 含 null → Option
+    /// 与 haystack_sessions 平行（第 i 项 = 第 i 会话时间戳）；官方
+    /// 样本未实测，保守按可空处理 → Option
     #[serde(default)]
     haystack_dates: Vec<Option<String>>,
     /// 会话 id 列表（官方为整数；保守按 JSON 值归一为字符串）

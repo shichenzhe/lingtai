@@ -56,6 +56,20 @@ fn eval_small_suite_bm25_baseline() {
         v["scope_prefix_ok"], true,
         "team:* 前缀检索命中应全部落 team 子树"
     );
+    // M19 dataset 溯源块（synth 路径零漂移 + additive 字段）：
+    // source=synth、subsets 首见序、probe_hits ≥ 1（synth 断言含非空）
+    assert_eq!(v["dataset"]["source"], "synth");
+    assert_eq!(
+        v["dataset"]["memories"], 13,
+        "suite=10 语料：3 簇×3 + 2 簇×2"
+    );
+    assert_eq!(v["dataset"]["queries"], 10);
+    assert_eq!(v["dataset"]["subsets"][0], "lexical");
+    assert_eq!(v["dataset"]["subsets"][1], "paraphrase");
+    assert!(
+        v["probe_hits"].as_u64().unwrap() >= 1,
+        "synth 路径 team:* 探针应有命中（非空断言面）"
+    );
 }
 
 /// 确定性冒烟：同 seed 两轮指标逐字节一致（R-M11-5——数据集 seeded，

@@ -389,6 +389,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 - 自起**临时 serve**（tempdir + 随机端口 + 子进程，退出全清）跑确定性数据集 `synth-zh-100`（seed 固定）：词法簇（共享关键词）+ 改写簇（同义表述、词法零重叠），跨 scope 播种。
 - 指标：recall@k（--k 1,5,20）与 MRR，**分列词法/改写子集**——改写子集差值 = 混合增益；纯 BM25 态改写子集 recall≈0 是框架自检。
 - `--embedding-url/--embedding-model` 注入临时嵌入端点；`LINGTAI_EVAL_EXTRA_TOML` 注入任意配置段（A/B 权重/rrf_k 的官方途径）；`--json` 机读。
+- **外部基准对齐（M19，spec §12.15）**：`--dataset-file <path>`（与 `--suite` 互斥）加载单 JSON 数据集 `{memories:[{id,title?,body,tags?}],queries:[{q,gold:[id],subset?}]}`——确定性校验（重复 id / 悬空 gold / 空 gold / 坏 JSON 带定位报错），gold 的 memory id → 语料下标映射进**同一 Dataset**（`--k`/`--json`/`--adopt`/env 注入/嵌入注入两来源共用管线）；subset 缺省 `all`，自定义子集名仅计入 all 分列（词法/改写二分是 synth 专属）。报告 additive `dataset:{source,memories,queries,subsets}` 溯源块（synth → `source="synth"`；外部 → `source=文件路径`、`suite="external"`、`seed=0`）；scope-prefix sanity 拆信号（`probe_hits` 字段 + OK/n/a/FAIL 三态——只断「有命中时无越界」，外部集探针零命中报 n/a 不误报，synth 非空断言保持）。转换脚本 = `cargo run -p lingtai-cli --example convert_bench`（LOCOMO/LongMemEval → loader schema，离线一次性；单测经 `cargo test -p lingtai-cli --examples` 进门）；v1 口径 = 检索对齐（gold 证据召回），答案生成评分远期；真基线实跑挂人工待办（命令见 README「检索质量评测」节）。
 - 这是 M12 校准与后续调参的实证基座（全量实测表在 README「检索质量评测」节）。
 
 ## 14. 存储与运维

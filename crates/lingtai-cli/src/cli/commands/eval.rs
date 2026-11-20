@@ -24,7 +24,10 @@
 //! 基准对齐）——与 `--suite` 互斥（clap 层），schema 见
 //! [`parse_dataset_file`]；映射进同一 [`Dataset`]（gold 的 memory id →
 //! 语料下标），`--k`/`--json`/`--adopt`/`LINGTAI_EVAL_EXTRA_TOML`/嵌入
-//! 注入对两条来源同样生效（评测管线复用）。
+//! 注入对两条来源同样生效（评测管线复用）。报告 additive：`dataset`
+//! 溯源块（source = "synth" | 文件路径）与 `probe_hits`（scope-prefix
+//! sanity 拆信号——只断「有命中时无越界」，空命中是 n/a 信息位，见
+//! [`scope_probe_verdict`]）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -152,12 +155,25 @@ pub fn execute(
     adopt: u32,
 ) -> Result<()> {
     // --dataset-file 时跳过 gen_dataset（suite 定为 clap 缺省值，不解析）；
-    // 都不给 → suite 缺省 synth-zh-100，与 M11 行为零漂移
-    let (dataset, label, seed_report) = match &dataset_file {
-        Some(path) => (parse_dataset_file(path)?, path.display().to_string(), 0),
+    // 都不给 → suite 缺省 synth-zh-100，与 M11 行为零漂移。报告溯源：
+    // synth → suite 名 + seed；外部 → dataset.source = 路径、suite 置
+    // "external"、seed 置 0（见 ReportOrigin）
+    let (dataset, origin) = match &dataset_file {
+        Some(path) => (
+            parse_dataset_file(path)?,
+            ReportOrigin::External {
+                path: path.display().to_string(),
+            },
+        ),
         None => {
             let n = parse_suite(&suite)?;
-            (gen_dataset(n, seed), suite.clone(), seed)
+            (
+                gen_dataset(n, seed),
+                ReportOrigin::Synth {
+                    suite: suite.clone(),
+                    seed,
+                },
+            )
         }
     };
     let embedding = match (&embedding_url, &embedding_model) {
@@ -167,14 +183,7 @@ pub fn execute(
     };
     let ks = normalize_ks(ks)?;
     let rt = tokio::runtime::Runtime::new()?;
-    let report = rt.block_on(run_eval(
-        &dataset,
-        &label,
-        &ks,
-        embedding,
-        seed_report,
-        adopt,
-    ))?;
+    let report = rt.block_on(run_eval(&dataset, &origin, &ks, embedding, adopt))?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -269,6 +278,29 @@ struct CaseSeed {
 pub(crate) struct Dataset {
     memories: Vec<MemSeed>,
     cases: Vec<CaseSeed>,
+}
+
+/// 报告的数据集来源回填（M19 正式化）：synth → suite 名 + seed（既有
+/// 语义零漂移）；外部文件 → `dataset.source` = 文件路径，`suite` 置
+/// "external"（回归 synth 语义——suite 是 synth 套件名，外部数据集
+/// 不是套件）、`seed` 置 0（外部文件逐字节确定，不适用 seed）。
+/// `--json` 既有键全保留（suite/seed 位置不动，仅外部路径取值收编）。
+enum ReportOrigin {
+    Synth { suite: String, seed: u64 },
+    External { path: String },
+}
+
+/// 数据集中实际出现的子集名（首见序去重——同数据集恒同列表，确定
+/// 性）：synth 恒 `[lexical, paraphrase]`；外部数据集为其 subset 字段的
+/// 实际取值序（缺省 all）。
+fn subset_names(dataset: &Dataset) -> Vec<String> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    dataset
+        .cases
+        .iter()
+        .filter(|c| seen.insert(c.subset.as_str()))
+        .map(|c| c.subset.clone())
+        .collect()
 }
 
 /// n 项按每桶至多 `per` 个分桶（桶大小和恰为 n，各桶 1..=per）。
@@ -594,7 +626,9 @@ fn subset_metrics(cases: &[ScoredCase], ks: &[usize]) -> SubsetMetrics {
 
 /// 评测报告（JSON 输出形状；`mode` = "bm25" | "embedding"，`vectors` =
 /// 播种后库里向量行数——embedding 态下为 0 说明嵌入端点未生效，读数
-/// 无混合增益意义）。
+/// 无混合增益意义）。M19 additive：`dataset` 溯源块与 `probe_hits`
+/// （既有键全保留；外部路径 `suite` 置 "external"、`seed` 置 0——
+/// 文件路径 / 不适用语义收编进 `dataset.source`）。
 #[derive(Debug, serde::Serialize)]
 struct EvalReport {
     suite: String,
@@ -608,6 +642,20 @@ struct EvalReport {
     k: Vec<usize>,
     subsets: Subsets,
     scope_prefix_ok: bool,
+    /// scope-prefix 探针命中数（0 = 空命中，展示层标 n/a——M19 拆信号）
+    probe_hits: usize,
+    dataset: DatasetInfo,
+}
+
+/// 数据集溯源块（M19 additive）：`source` = "synth"（`--suite` 生成）
+/// 或外部文件路径（`--dataset-file`）；`subsets` = 实际出现的子集名
+/// （首见序去重，见 [`subset_names`]）。
+#[derive(Debug, serde::Serialize)]
+struct DatasetInfo {
+    source: String,
+    memories: usize,
+    queries: usize,
+    subsets: Vec<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -695,11 +743,39 @@ async fn wait_ready(backend: &RestBackend) -> Result<()> {
     bail!("临时 serve 60s 内未就绪")
 }
 
+// ---- 评测本体（serve 已就绪） ----
+
+/// scope-prefix 探针判定（M19 拆信号）：断言语义收敛为「有命中时无
+/// 越界」（命中全部落 team 子树）；synth 路径（`require_nonempty`——
+/// 有 lexical 子集，语料四槽轮转保证 team 槽有成员）另断非空。空命中
+/// 在外部路径 ≠ 越界泄漏，降为信息位（返回 `(ok, probe_hits)`，
+/// probe_hits=0 由展示层标 n/a，不再误报 FAIL）。
+fn scope_probe_verdict(require_nonempty: bool, hit_scopes: &[&str]) -> (bool, usize) {
+    let all_team = hit_scopes.iter().all(|s| s.starts_with("team:"));
+    (
+        all_team && !(require_nonempty && hit_scopes.is_empty()),
+        hit_scopes.len(),
+    )
+}
+
+/// scope-prefix sanity 的展示态：FAIL（判定败）> n/a（空命中——无可
+/// 断言的越界）> OK（有命中且全落 team 子树）。
+fn scope_prefix_state(ok: bool, probe_hits: usize) -> &'static str {
+    if !ok {
+        "FAIL"
+    } else if probe_hits == 0 {
+        "n/a"
+    } else {
+        "OK"
+    }
+}
+
 /// 评测本体（serve 已就绪）：播种 → 采纳注入（--adopt）→ 逐查询打分 →
-/// 指标 + 顺带断言。
+/// 指标 + 顺带断言。`source` = dataset.source（synth | 外部文件路径）。
 async fn eval_body(
     backend: &RestBackend,
     dataset: &Dataset,
+    source: &str,
     ks: &[usize],
     mode: &str,
     adopt: u32,
@@ -769,22 +845,24 @@ async fn eval_body(
     }
 
     // 顺带断言（R-M11-2 面）：任一词法查询 + `team:*` 前缀 → 命中全部
-    // 落 team 子树且非空（语料四槽轮转保证 team 槽有成员）；外部数据集
-    // 无 lexical 子集时退用首条查询（断言语义同为「前缀过滤不越界」）
-    let scope_case = dataset
-        .cases
-        .iter()
-        .find(|c| c.subset == SUBSET_LEXICAL)
-        .or_else(|| dataset.cases.first());
-    let scope_prefix_ok = match scope_case {
+    // 落 team 子树（synth 路径语料四槽轮转保证非空，断言含非空）；
+    // 外部数据集无 lexical 子集时探针退用首条查询，只断「有命中时无
+    // 越界」——空命中是 n/a 信息而非 FAIL（M19 拆信号，probe_hits 记
+    // 命中数）
+    let lexical_probe = dataset.cases.iter().find(|c| c.subset == SUBSET_LEXICAL);
+    let probe = lexical_probe.or_else(|| dataset.cases.first());
+    let (scope_prefix_ok, probe_hits) = match probe {
         Some(c) => match backend
             .search_with_limit(&c.query, None, Some("team:*"), 20)
             .await
         {
-            Ok(hits) => !hits.is_empty() && hits.iter().all(|h| h.scope.starts_with("team:")),
-            Err(_) => false,
+            Ok(hits) => {
+                let scopes: Vec<&str> = hits.iter().map(|h| h.scope.as_str()).collect();
+                scope_probe_verdict(lexical_probe.is_some(), &scopes)
+            }
+            Err(_) => (false, 0),
         },
-        None => true,
+        None => (true, 0),
     };
 
     // 向量行数（embedding 态读数有效性的旁证）
@@ -816,7 +894,7 @@ async fn eval_body(
     let all = to_owned(scored.iter().collect());
 
     Ok(EvalReport {
-        suite: String::new(), // 调用方回填
+        suite: String::new(), // 调用方回填（ReportOrigin）
         seed: 0,
         adopt,
         mode: mode.to_string(),
@@ -830,6 +908,13 @@ async fn eval_body(
             all: subset_metrics(&all, ks),
         },
         scope_prefix_ok,
+        probe_hits,
+        dataset: DatasetInfo {
+            source: source.to_string(),
+            memories: dataset.memories.len(),
+            queries: dataset.cases.len(),
+            subsets: subset_names(dataset),
+        },
     })
 }
 
@@ -872,20 +957,18 @@ async fn fetch_vectors(backend: &RestBackend) -> u64 {
 
 /// 全流程：起临时 serve → 评测 → 全清（含失败路径；tempdir 随 work drop）。
 /// 数据集由调用方构造（synth [`gen_dataset`] / 外部 [`parse_dataset_file`]
-/// 二选一，M19）；`label` 回填 report.suite（synth 套件名 / 外部文件
-/// 路径），`seed_report` 回填 report.seed（外部数据集不适用 seed → 0）。
-/// serve 子进程 = 自身二进制（生产路径零漂移）；测试注入见
-/// [`run_eval_with_bin`]。
+/// 二选一，M19）；`origin` 回填报告溯源（suite/seed/dataset.source，
+/// 见 [`ReportOrigin`]）。serve 子进程 = 自身二进制（生产路径零漂移）；
+/// 测试注入见 [`run_eval_with_bin`]。
 async fn run_eval(
     dataset: &Dataset,
-    label: &str,
+    origin: &ReportOrigin,
     ks: &[usize],
     embedding: Option<(&str, &str)>,
-    seed_report: u64,
     adopt: u32,
 ) -> Result<EvalReport> {
     let bin: PathBuf = std::env::current_exe().context("定位 lingtai 二进制")?;
-    run_eval_with_bin(&bin, dataset, label, ks, embedding, seed_report, adopt).await
+    run_eval_with_bin(&bin, dataset, origin, ks, embedding, adopt).await
 }
 
 /// [`run_eval`] 的二进制注入形态（M19 Task 2）：serve 子进程路径由调用方
@@ -894,10 +977,9 @@ async fn run_eval(
 async fn run_eval_with_bin(
     bin: &Path,
     dataset: &Dataset,
-    label: &str,
+    origin: &ReportOrigin,
     ks: &[usize],
     embedding: Option<(&str, &str)>,
-    seed_report: u64,
     adopt: u32,
 ) -> Result<EvalReport> {
     let work = tempfile::tempdir()?;
@@ -934,11 +1016,23 @@ async fn run_eval_with_bin(
         Some((_, m)) => format!("embedding({m})"),
         None => "bm25".to_string(),
     };
-    let res = eval_body(&backend, dataset, ks, &mode, adopt).await;
+    let source = match origin {
+        ReportOrigin::Synth { .. } => "synth",
+        ReportOrigin::External { path } => path.as_str(),
+    };
+    let res = eval_body(&backend, dataset, source, ks, &mode, adopt).await;
     shutdown_child(&mut child).await;
     let mut report = res?;
-    report.suite = label.to_string();
-    report.seed = seed_report;
+    match origin {
+        ReportOrigin::Synth { suite, seed } => {
+            report.suite = suite.clone();
+            report.seed = *seed;
+        }
+        ReportOrigin::External { .. } => {
+            report.suite = "external".to_string();
+            report.seed = 0;
+        }
+    }
     Ok(report)
 }
 
@@ -946,8 +1040,14 @@ async fn run_eval_with_bin(
 
 fn print_table(report: &EvalReport) {
     println!(
-        "suite {} | seed {} | mode {} | queries {} | corpus {} | vectors {}",
-        report.suite, report.seed, report.mode, report.queries, report.corpus, report.vectors
+        "suite {} | seed {} | mode {} | queries {} | corpus {} | vectors {} | dataset {}",
+        report.suite,
+        report.seed,
+        report.mode,
+        report.queries,
+        report.corpus,
+        report.vectors,
+        report.dataset.source
     );
     if report.vectors == 0 && report.mode != "bm25" {
         println!(
@@ -972,9 +1072,12 @@ fn print_table(report: &EvalReport) {
         row_of("all", &report.subsets.all),
     ];
     println!("{}", format_table(&headers, &rows));
+    // M19 拆信号：n/a = 探针零命中（空命中 ≠ 越界泄漏，无从断言）；
+    // synth 路径四槽轮转保证有命中，正常读数不会出现 n/a
     println!(
-        "scope-prefix sanity: {}",
-        if report.scope_prefix_ok { "OK" } else { "FAIL" }
+        "scope-prefix sanity: {} (probe hits: {})",
+        scope_prefix_state(report.scope_prefix_ok, report.probe_hits),
+        report.probe_hits
     );
 }
 
@@ -1582,6 +1685,84 @@ mod tests {
         bin
     }
 
+    // ---- M19 Task 3：sanity 拆信号 + dataset 溯源块 ----
+
+    /// scope-prefix 探针判定拆信号（M19）：断言语义收敛为「有命中时无
+    /// 越界」；synth 路径（require_nonempty）保持非空断言（四槽轮转
+    /// 保证 team 槽有成员）；外部路径空命中不再误报 FAIL（n/a 信息位
+    /// 由 probe_hits=0 表达）。
+    #[test]
+    fn scope_probe_verdict_split_signal() {
+        // synth 语义（require_nonempty）：空命中 = FAIL（回归面）
+        assert_eq!(scope_probe_verdict(true, &[]), (false, 0));
+        // synth：有命中且全落 team 子树 → OK
+        assert_eq!(
+            scope_probe_verdict(true, &["team:eng", "team:qa"]),
+            (true, 2)
+        );
+        // 越界命中两路径同判 FAIL（有命中时无越界是共同下限）
+        assert_eq!(
+            scope_probe_verdict(true, &["team:eng", "personal:x"]),
+            (false, 2)
+        );
+        // 外部语义：空命中 ≠ 越界泄漏 → 不 FAIL，probe_hits=0 记信息
+        assert_eq!(scope_probe_verdict(false, &[]), (true, 0));
+        // 外部：有命中无越界 → OK
+        assert_eq!(scope_probe_verdict(false, &["team:eng"]), (true, 1));
+        // 外部：越界 → FAIL
+        assert_eq!(scope_probe_verdict(false, &["personal:x"]), (false, 1));
+    }
+
+    /// 展示态三值：FAIL（判定败）> n/a（空命中，无可断言的越界）
+    /// > OK（有命中且全落 team 子树）。
+    #[test]
+    fn scope_prefix_state_three_way_display() {
+        assert_eq!(scope_prefix_state(false, 0), "FAIL");
+        assert_eq!(scope_prefix_state(false, 3), "FAIL");
+        assert_eq!(scope_prefix_state(true, 0), "n/a");
+        assert_eq!(scope_prefix_state(true, 2), "OK");
+    }
+
+    /// dataset.subsets = 实际出现的子集名（首见序去重，确定性）。
+    #[test]
+    fn dataset_subsets_first_occurrence_dedup() {
+        // synth：词法簇在前改写簇在后 → 恒 [lexical, paraphrase]
+        let d = gen_dataset(10, 42);
+        assert_eq!(subset_names(&d), vec!["lexical", "paraphrase"]);
+        // 外部形态：自定义子集首见序，重复名不再现，缺省 all 兜底
+        let ext = Dataset {
+            memories: vec![MemSeed {
+                type_: "episodic",
+                title: None,
+                body: "b".to_string(),
+                tags: vec![],
+            }],
+            cases: vec![
+                CaseSeed {
+                    query: "q1".to_string(),
+                    subset: "multi-hop".to_string(),
+                    gold: vec![0],
+                },
+                CaseSeed {
+                    query: "q2".to_string(),
+                    subset: "cat2".to_string(),
+                    gold: vec![0],
+                },
+                CaseSeed {
+                    query: "q3".to_string(),
+                    subset: "multi-hop".to_string(),
+                    gold: vec![0],
+                },
+                CaseSeed {
+                    query: "q4".to_string(),
+                    subset: "all".to_string(),
+                    gold: vec![0],
+                },
+            ],
+        };
+        assert_eq!(subset_names(&ext), vec!["multi-hop", "cat2", "all"]);
+    }
+
     /// 端到端（M19 Task 2）：fixture 文件 → parse_dataset_file → 临时
     /// serve 种入 → recall 计算通路 → 英文 BM25 命中。查询词仅在 gold
     /// 正文出现 ⇒ 纯 BM25 下结果集恰为 gold 集：all recall@3 = 1.0、
@@ -1597,15 +1778,30 @@ mod tests {
             .block_on(run_eval_with_bin(
                 &cli_exe(),
                 &dataset,
-                &label,
+                &ReportOrigin::External {
+                    path: label.clone(),
+                },
                 &[1, 3],
                 None,
                 0,
-                0,
             ))
             .unwrap();
-        assert_eq!(report.suite, label, "外部数据集 label = 文件路径");
+        // M19 正式化：外部路径 suite 置 "external"（回归 synth 语义——
+        // suite 是 synth 套件名）、seed 置 0；文件路径收编进 dataset.source
+        assert_eq!(report.suite, "external", "外部数据集 suite 占位");
         assert_eq!(report.seed, 0, "外部数据集不适用 seed");
+        assert_eq!(report.dataset.source, label, "dataset.source = 文件路径");
+        assert_eq!(report.dataset.memories, 6);
+        assert_eq!(report.dataset.queries, 4);
+        assert_eq!(
+            report.dataset.subsets,
+            vec![
+                "multi-hop".to_string(),
+                "cat2".to_string(),
+                "cat3".to_string()
+            ],
+            "subsets = 实际出现的子集名（首见序去重）"
+        );
         assert_eq!(report.mode, "bm25");
         assert_eq!(report.corpus, 6);
         assert_eq!(report.queries, 4);
@@ -1643,6 +1839,13 @@ mod tests {
             "top1 恒 gold（实际 {}）",
             report.subsets.all.mrr
         );
-        assert!(report.scope_prefix_ok, "team:* 前缀顺带断言");
+        assert!(
+            report.scope_prefix_ok,
+            "team:* 前缀顺带断言（有命中无越界）"
+        );
+        assert_eq!(
+            report.probe_hits, 2,
+            "探针 = 首条查询，gold 恰落 team 槽 ×2"
+        );
     }
 }
