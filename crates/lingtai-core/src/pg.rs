@@ -5008,6 +5008,95 @@ mod dual_tests {
         );
     }
 
+    /// ⑧ 双后端等价（M21 图路，R-M16-7 口径）：同数据（语义语料 + 边）同
+    /// 查询——weight 缺省 0 → 邻居不浮现（零漂移双后端同证）；> 0 → 邻居
+    /// 经图路浮现，两后端命中集一致（A 召回 + B 图路邻居），B 的图路
+    /// 贡献分（纯 Rust 侧 1/(k+序位)，与后端浮点无关）逐位一致。
+    #[tokio::test]
+    async fn graph_road_equivalent_across_backends() {
+        async fn fake_query_embedding() -> wiremock::MockServer {
+            use wiremock::matchers::{method, path};
+            use wiremock::{Mock, ResponseTemplate};
+            let server = wiremock::MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/embeddings"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "data": [{"index": 0, "embedding": [0.95, 0.15]}]
+                })))
+                .mount(&server)
+                .await;
+            server
+        }
+        let h = harness().await;
+        let server = fake_query_embedding().await;
+        let mut signatures = Vec::new();
+        for (name, b) in &h.cases {
+            // A：查询语义近邻（vec 路 rank1；与查询零 BM25 词重叠）；
+            // B：A 的 1 跳邻居（无向量、零词重叠——只能经图路浮现）
+            let a = b
+                .add_memory(&nm("数据库连接池要用 pgbouncer"))
+                .await
+                .unwrap();
+            let nb = b.add_memory(&nm("前端构建用 vite 构建")).await.unwrap();
+            b.upsert_vector(&a.id, 2, &[0.99, 0.1]).await.unwrap();
+            b.replace_edges(&a.id, &[new_edge(&nb.id, 0.7)])
+                .await
+                .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+                .await
+                .unwrap();
+            lt.set_embedder(Some(
+                crate::vector::Embedder::new(&crate::llm::EmbedCfg {
+                    base_url: server.uri(),
+                    model: "test-embed-model".into(),
+                    api_key: None,
+                    dims: None,
+                })
+                .unwrap(),
+            ));
+            // weight 缺省 0：B 不浮现（零漂移双后端同证）
+            let hits = lt
+                .hybrid_search("连接经常耗尽", &crate::index::MemFilter::default(), 10)
+                .await
+                .unwrap();
+            assert!(
+                !hits.iter().any(|x| x.id == nb.id),
+                "[{name}] weight=0 邻居不浮现"
+            );
+            // weight>0：B 经图路浮现，命中集 = {A, B}
+            lt.set_graph_weight(1.0);
+            let hits = lt
+                .hybrid_search("连接经常耗尽", &crate::index::MemFilter::default(), 10)
+                .await
+                .unwrap();
+            let mut got: Vec<&str> = hits.iter().map(|x| x.id.as_str()).collect();
+            got.sort_unstable();
+            let mut want: Vec<&str> = vec![a.id.as_str(), nb.id.as_str()];
+            want.sort_unstable();
+            assert_eq!(got, want, "[{name}] 命中集 = 召回 A + 图路邻居 B");
+            // B 的分值 = 图路贡献（B 不在任何其他路）——纯 Rust 侧公式，
+            // 与后端引擎浮点无关；序位由 (2, id) 升序图路列表动态取（id
+            // 为各后端本地生成，字典序不定——序位按本后端实际 id 序取）
+            let pos_b = if a.id < nb.id { 2 } else { 1 };
+            let b_hit = hits.iter().find(|x| x.id == nb.id).unwrap();
+            let expected = 1.0f32 / (60.0 + pos_b as f32);
+            assert!(
+                (b_hit.score - expected).abs() < 1e-6,
+                "[{name}] B 图路贡献 {} vs 手算 {expected}",
+                b_hit.score
+            );
+            // A（两路分 + 图路）恒排 B（仅图路）之前
+            assert_eq!(hits[0].id, a.id, "[{name}] A 在前");
+            signatures.push((got.len(), hits[0].id == a.id, b_hit.score == expected));
+        }
+        // 双后端结构签名一致（命中条数 / A 首位 / B 贡献分与手算精确相等）
+        assert!(
+            signatures.windows(2).all(|w| w[0] == w[1]),
+            "双后端等价：{signatures:?}"
+        );
+    }
+
     // ---- M13-TB：L0 输入窗口 + gen_cache DAO（双后端等价，迁移 v7） ----
 
     /// L0 输入窗口双后端等价：`(machine, session_id)` 去重语义（跨 machine

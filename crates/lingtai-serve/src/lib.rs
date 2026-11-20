@@ -271,6 +271,13 @@ pub struct SearchCfg {
     /// `[llm.chat]` 改写（向量路不变）；缺省 false = 行为零漂移。chat 未
     /// 配置时恒关（启动单次 warn——降级铁则不报错不阻断）。
     pub query_rewrite: bool,
+    /// 检索图路权重（M21，spec §12.17）：> 0 时 RRF 融合后叠加两路命中
+    /// 集的 1 跳邻居第三路（邻居 rank = 最高 ranked 端点 + 1 派生；浮现
+    /// fail-closed 过行级 ACL/时间谓词——不可见邻居不贡献不外泄）；缺省
+    /// 0 = 图路关闭（检索路径逐字节不变，零额外查询）。收益依赖 dream
+    /// link pass 先产边；eval 同 seed A/B 经 `LINGTAI_EVAL_EXTRA_TOML`
+    /// 注入本键（M12 教训：无证据不进生产缺省）。
+    pub graph_weight: f64,
 }
 
 impl Default for SearchCfg {
@@ -281,6 +288,7 @@ impl Default for SearchCfg {
             recency_tau_days: 30.0,
             rrf_k: 60,
             query_rewrite: false,
+            graph_weight: 0.0,
         }
     }
 }
@@ -299,6 +307,12 @@ impl SearchCfg {
     /// RRF 融合常数注入形态（0 钳 1——rank 从 1 起，k=0 属退化配置）。
     pub fn rrf_k(&self) -> u32 {
         self.rrf_k.max(1)
+    }
+
+    /// 检索图路权重注入形态（负值钳 0——配置错误按关闭处理，与
+    /// [`SearchCfg::weights`] 的负值钳 0 同口径）。
+    pub fn graph_weight(&self) -> f64 {
+        self.graph_weight.max(0.0)
     }
 }
 
@@ -787,6 +801,16 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     lt.set_search_weights(weights);
     // RRF 融合常数（M12，[search] rrf_k）：缺省 60，注入覆盖（eval 扫参通路）
     lt.set_rrf_k(cfg.search.rrf_k());
+    // 检索图路（M21，[search] graph_weight）：缺省 0 = 关闭（零额外查询，
+    // 检索路径逐字节不变）；> 0 时融合后叠加 1 跳邻居第三路（fail-closed
+    // 谓词把门；eval A/B 经 LINGTAI_EVAL_EXTRA_TOML 注入本键）
+    lt.set_graph_weight(cfg.search.graph_weight());
+    if cfg.search.graph_weight() > 0.0 {
+        tracing::info!(
+            graph_weight = cfg.search.graph_weight(),
+            "search graph road enabled (M21): 1-hop neighbors join RRF fusion, fail-closed"
+        );
+    }
     // 查询改写（M17，[search] query_rewrite）：双重闸——开关开且 [llm.chat]
     // 在场才注入；chat 缺失单次 warn（配置意图未满足，能力关闭不报错）。
     wire_query_rewriter(&lt, &cfg);
@@ -1128,6 +1152,7 @@ mod tests {
                 recency_tau_days: 30.0,
                 rrf_k: 60,
                 query_rewrite: false,
+                graph_weight: 0.0,
             },
             "缺省 = 0.1/0/τ30（M12 校准落定：冻结兼容域内最优）"
         );
@@ -1182,6 +1207,29 @@ mod tests {
         // 负值 / 非整数：反序列化拒绝（配置错误明确报错）
         assert!(toml::from_str::<ServeConfig>("[search]\nrrf_k = -5\n").is_err());
         assert!(toml::from_str::<ServeConfig>("[search]\nrrf_k = 1.5\n").is_err());
+    }
+
+    /// 检索图路权重 `[search] graph_weight`（M21，spec §12.17）：缺省 0 =
+    /// 图路关闭（检索路径逐字节不变——零额外查询）；> 0 时 RRF 融合后
+    /// 叠加两路命中集的 1 跳邻居第三路（邻居浮现 fail-closed 过行级
+    /// ACL/时间谓词）；负值钳 0（配置错误按关闭处理）。eval 同 seed A/B
+    /// 经 `LINGTAI_EVAL_EXTRA_TOML` 注入本键。
+    #[test]
+    fn config_search_graph_weight_default_off_overridable() {
+        assert_eq!(
+            ServeConfig::default().search.graph_weight,
+            0.0,
+            "缺省 0 = 图路关闭（零漂移铁则）"
+        );
+        // 段缺失 → 缺省（serde(default)）
+        let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
+        assert_eq!(cfg.search.graph_weight(), 0.0);
+        // 显式覆盖（eval A/B 通路）
+        let cfg = parse_cfg("[search]\ngraph_weight = 0.5\n");
+        assert_eq!(cfg.search.graph_weight(), 0.5);
+        // 负值钳 0（> 0 才是开启门）
+        let cfg = parse_cfg("[search]\ngraph_weight = -1\n");
+        assert_eq!(cfg.search.graph_weight(), 0.0);
     }
 
     // ---- M17：[search] query_rewrite 查询改写 ----

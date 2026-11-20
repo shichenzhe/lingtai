@@ -102,6 +102,12 @@ pub struct Lingtai {
     /// RRF 融合常数 k（M12，`[search] rrf_k`）：缺省 [`RRF_K`] = 60；
     /// serve 启动注入覆盖（eval 扫参通路）。0 钳 1。
     rrf_k: RwLock<u32>,
+    /// 检索图路权重（M21，spec §12.17，`[search] graph_weight`）：缺省
+    /// 0 = 图路关闭——图路段整体短路（零额外查询零额外加载，检索路径
+    /// 逐字节不变）；> 0 时 RRF 融合后叠加两路命中集的 1 跳邻居第三路
+    /// （[`vector::rrf_add_road`]，邻居浮现 fail-closed 过 ScopeView/
+    /// 时间谓词，R-M21-3/4）。serve 启动注入。
+    graph_weight: RwLock<f64>,
     /// M14（spec §12.10-4）：Rewrite 重捕获的软失效联动开关，缺省 **true**
     /// （serve `[dream] invalidate_on_rewrite` 缺省一致；缺省行为变化经
     /// 用户显式批准，spec §12.10-4）。serve 启动按配置注入；capture 两面
@@ -221,6 +227,7 @@ impl Lingtai {
             query_rewriter: RwLock::new(None),
             search_weights: RwLock::new(SearchWeights::default()),
             rrf_k: RwLock::new(RRF_K),
+            graph_weight: RwLock::new(0.0),
             invalidate_on_rewrite: std::sync::atomic::AtomicBool::new(true),
         })
     }
@@ -528,6 +535,14 @@ impl Lingtai {
         *self.rrf_k.write().unwrap() = k.max(1);
     }
 
+    /// 注入检索图路权重（M21，`[search] graph_weight`；缺省 0 = 图路
+    /// 关闭，缺省世界检索路径逐字节不变）。≤0 钳 0（负值属配置错误，
+    /// 按关闭处理——与 serve [`SearchCfg::weights`] 的负值钳 0 同口径）；
+    /// > 0 开启 RRF 第三路图路融合（1 跳邻居，fail-closed 谓词把门）。
+    pub fn set_graph_weight(&self, w: f64) {
+        *self.graph_weight.write().unwrap() = w.max(0.0);
+    }
+
     /// 记忆的嵌入文本：title + 空行 + body（无标题即 body）。
     fn embed_text(m: &Memory) -> String {
         match m.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -579,6 +594,11 @@ impl Lingtai {
     ///   limit 超上限时返回条数随窗——正常查询面 limit ≤ 上限不受影响）；
     /// - M17：注入改写器（[`Self::set_query_rewriter`]）后 BM25 路先经 LLM
     ///   改写（向量路保持原查询）；改写失败仅 warn 回落原查询。
+    /// - M21（spec §12.17）：`graph_weight > 0`（[`Self::set_graph_weight`]）
+    ///   时 RRF 融合后叠加两路命中集的 1 跳邻居第三路（图路 rank 从两路
+    ///   快照派生：最高 ranked 端点 + 1）；邻居浮现 fail-closed 过行级
+    ///   ACL/时间谓词（不可见不贡献不外泄不占槽）；缺省 0 = 图路段整体
+    ///   短路（零额外查询，检索路径逐字节不变）。
     ///
     /// 其中的同步 index 调用为短调用，直接内联（brief M2-9 约定；store 调用
     /// 经 async trait 走阻塞池）。
@@ -792,7 +812,104 @@ impl Lingtai {
         let vec_ids: Vec<String> = scored.iter().map(|(_, id)| id.clone()).collect();
         let rrf_k = *self.rrf_k.read().unwrap();
         let mut entries = rrf_fuse(&bm25_ids, &vec_ids, rrf_k);
-        // RRF 快照（加权前；explain 分解用）
+
+        // ---- M21（spec §12.17，R-M21-3/4）：RRF 第三路图路 ----
+        // 门：graph_weight > 0 且两路融合集非空——缺省 0 本段整体短路
+        // （零额外查询零额外加载，缺省世界检索路径逐字节不变）。开启时
+        // 对两路命中并集取 1 跳邻居（[`StoreBackend::edges_for`]，T1
+        // 递归 CTE 下推），邻居按「最高 ranked 端点 + 1」派生 rank 排成
+        // 第三路叠加（[`vector::rrf_add_road`]）。邻居浮现 fail-closed：
+        // 候选在场 + ScopeView 可见 + 时间窗内（与融合前过滤同判定口径）
+        // ——不可见邻居不贡献不外泄不占槽（被滤项不进图路列表，不推后
+        // 可见邻居的序位）。边查询失败仅 warn 跳过图路（检索不因边表
+        // 故障而失败；无邻居浮现 = 对可见性的 fail-closed 保守态）。
+        let mut graph_by_id: HashMap<String, u32> = HashMap::new();
+        let graph_weight = *self.graph_weight.read().unwrap();
+        if graph_weight > 0.0 && !entries.is_empty() {
+            // 种子 = 两路命中并集（entries 恰为该并集；edges_for 只认
+            // 集合，序无关）
+            let seeds: Vec<String> = entries.iter().map(|(id, _)| id.clone()).collect();
+            match self.store.edges_for(&seeds, 1).await {
+                Ok(edges) if !edges.is_empty() => {
+                    // 两路序位快照（1 起）：图路 rank 派生用——非 explain
+                    // 也取真 rank（R-M21-3 裁定）。bm25 序位取**融合前时间
+                    // 过滤后**的 bm25_ids 序（与种子集同源，「序位即 rank」
+                    // 自洽；explain 的 bm25_rank 快照是过滤前真排名，两口径
+                    // 各自独立、互不影响）。向量路序位与 vec_rank 快照同源。
+                    let bm25_pos: HashMap<&str, u32> = bm25_ids
+                        .iter()
+                        .enumerate()
+                        .map(|(i, id)| (id.as_str(), (i + 1) as u32))
+                        .collect();
+                    let vec_pos: HashMap<&str, u32> = vec_ids
+                        .iter()
+                        .enumerate()
+                        .map(|(i, id)| (id.as_str(), (i + 1) as u32))
+                        .collect();
+                    let best_rank = |id: &str| match (bm25_pos.get(id), vec_pos.get(id)) {
+                        (Some(b), Some(v)) => Some(*b.min(v)),
+                        (Some(b), None) => Some(*b),
+                        (None, Some(v)) => Some(*v),
+                        (None, None) => None,
+                    };
+                    // 每条边取两端最优（最小）序位 voucher → 两端图路派生
+                    // rank = voucher + 1（同一边的两端取同一 voucher——含
+                    // 端点自身已在两路召回中的形态，即 R-M21-3「邻居已在
+                    // 两路召回中者不重复计路（三路取最优）」）；同一 id
+                    // 多边取最小派生 rank。无任何端点在召回中理论不可达
+                    // （种子即召回集），防御跳过。
+                    let mut derived: HashMap<String, u32> = HashMap::new();
+                    for e in &edges {
+                        let Some(voucher) = [e.src_id.as_str(), e.dst_id.as_str()]
+                            .into_iter()
+                            .filter_map(best_rank)
+                            .min()
+                        else {
+                            continue;
+                        };
+                        for id in [&e.src_id, &e.dst_id] {
+                            let r = voucher + 1;
+                            match derived.get(id.as_str()) {
+                                Some(&r0) if r0 <= r => {}
+                                _ => {
+                                    derived.insert(id.clone(), r);
+                                }
+                            }
+                        }
+                    }
+                    // fail-closed 过滤（候选在场 + ScopeView 可见 + 时间窗，
+                    // M10/M13 同判定）→ 按（派生 rank, id）升序排成第三路
+                    // id 列表（序位即图路 rank 的顺序来源）
+                    let mut graph_roads: Vec<(u32, String)> = derived
+                        .into_iter()
+                        .filter(|(id, _)| {
+                            by_id.get(id.as_str()).copied().is_some_and(|m| {
+                                view.is_none_or(|v| v.is_visible(&m.scope))
+                                    && time.is_none_or(|r| r.contains_created(&m.created_at))
+                            })
+                        })
+                        .map(|(id, r)| (r, id))
+                        .collect();
+                    graph_roads.sort();
+                    let graph_ids: Vec<String> =
+                        graph_roads.iter().map(|(_, id)| id.clone()).collect();
+                    if !graph_ids.is_empty() {
+                        if explain {
+                            graph_by_id = graph_roads.into_iter().map(|(r, id)| (id, r)).collect();
+                        }
+                        vector::rrf_add_road(&mut entries, &graph_ids, rrf_k);
+                    }
+                }
+                Ok(_) => {} // 边表空：零邻居零变化（等价关闭）
+                Err(e) => {
+                    tracing::warn!(error = %e, "graph road skipped: edges_for failed");
+                }
+            }
+        }
+
+        // RRF 快照（加权前；explain 分解用——M21 起图路开时含图路贡献，
+        // 恒等式 final = rrf × (1 + recency_boost? + confidence_w) 仍成立；
+        // 缺省图路关时与两路快照逐位一致）
         let rrf_by_id: HashMap<String, f32> = if explain {
             entries.iter().map(|(id, s)| (id.clone(), *s)).collect()
         } else {
@@ -889,6 +1006,7 @@ impl Lingtai {
                 bm25_rank: bm25_rank.get(id.as_str()).copied(),
                 vec_rank: vec_rank.get(id).copied(),
                 rrf: rrf_by_id.get(id).copied().unwrap_or(0.0),
+                graph_rank: graph_by_id.get(id).copied(),
                 recency_boost: explain_parts.get(id).and_then(|(b, _)| *b),
                 confidence_w: explain_parts.get(id).map(|(_, cw)| *cw).unwrap_or(0.0),
                 final_score: score,
@@ -1038,6 +1156,7 @@ impl Lingtai {
                 bm25_rank: Some(rank),
                 vec_rank: None,
                 rrf,
+                graph_rank: None,
                 recency_boost: b,
                 confidence_w: cw,
                 final_score: h.score,
@@ -4090,6 +4209,333 @@ mod hybrid_tests {
         }
         assert!(chat_bodies >= 1, "改写应实际发生");
         assert!(embed_bodies >= 1, "查询嵌入应实际发生");
+    }
+
+    // ---- M21（spec §12.17）：检索图路——RRF 第三路 + fail-closed 邻居浮现 ----
+
+    /// M21 图路语料：A（查询语义近邻 [0.99,0.1]、与查询零 BM25 词重叠 →
+    /// 向量路单路召回）+ B（A 的 1 跳邻居：无向量、正文与查询零词重叠
+    /// ——除图路外无浮现通道）。边 A-B（weight 0.7，`rule:knn` 口径）；
+    /// 邻居正文/scope 参数化（边两端须同 scope，语料侧保证）。
+    async fn graph_seed(
+        neighbor_body: &str,
+        neighbor_scope: &str,
+    ) -> (Lingtai, tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let a = lt.add(sem(None, A_BODY, "personal:hjx")).await.unwrap();
+        let b = lt
+            .add(sem(None, neighbor_body, neighbor_scope))
+            .await
+            .unwrap();
+        lt.store
+            .upsert_vector(&a.id, 2, &[0.99, 0.1])
+            .await
+            .unwrap();
+        lt.store
+            .replace_edges(
+                &a.id,
+                &[crate::backend::NewEdge {
+                    dst_id: b.id.clone(),
+                    weight: 0.7,
+                    reason: "rule:knn".into(),
+                }],
+            )
+            .await
+            .unwrap();
+        let base = spawn_fake_embeddings([0.95, 0.15]);
+        lt.set_embedder(Some(embedder_for(&base)));
+        (lt, dir, a.id, b.id)
+    }
+
+    /// ② 零漂移（R-M21-4）：graph_weight 缺省 0（未注入）与显式 0 → 图路段
+    /// 短路——边表有边也不生效：B 不浮现，A 分值 = 纯两路口径手算值
+    /// （BM25 零命中 → vec 路 rank1 → 1/61），逐字节不变。
+    #[tokio::test]
+    async fn graph_weight_zero_keeps_results_untouched_despite_edges() {
+        // 门面缺省（未注入）
+        let (lt, _dir, a_id, b_id) = graph_seed("运维手册第一章附录补记", "personal:hjx").await;
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec![a_id.as_str()],
+            "缺省 0：邻居 B 不得浮现（图路段短路）"
+        );
+        approx_f32(hits[0].score, 1.0 / 61.0);
+        // 显式 0 同态
+        lt.set_graph_weight(0.0);
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert!(!hits.iter().any(|h| h.id == b_id), "显式 0：同样短路");
+        approx_f32(hits[0].score, 1.0 / 61.0);
+    }
+
+    /// ③ weight>0 + 边表有边 → 邻居浮现；rank = 最高 ranked 端点 + 1
+    /// （A 的两路最优序位 = vec rank1 → B 派生 rank 2，explain 锚定）；
+    /// 图路列表 = [(2,A),(2,B)]（A 自身也是边端点 → 同得图证据）按
+    /// （派生 rank, id）升序 → 实际贡献 = 1/(k+列表序位)。
+    #[tokio::test]
+    async fn graph_road_surfaces_neighbor_with_derived_rank() {
+        let (lt, _dir, a_id, b_id) = graph_seed("运维手册第一章附录补记", "personal:hjx").await;
+        lt.set_graph_weight(1.0);
+        let out = lt
+            .hybrid_search_explain(QUERY, &MemFilter::default(), None, 10)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = out.hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids.len(), 2, "A + 图路邻居 B：{ids:?}");
+        assert!(ids.contains(&a_id.as_str()) && ids.contains(&b_id.as_str()));
+        // A 两路分（1/61）+ 图路贡献 > B 仅图路贡献 → A 在前
+        assert_eq!(ids[0], a_id.as_str(), "{ids:?}");
+        assert_eq!(ids[1], b_id.as_str(), "{ids:?}");
+        // 派生 rank 快照：A、B 同为 Some(2)（边的 voucher = A 的 vec rank1）
+        let pos_a = if a_id < b_id { 1 } else { 2 };
+        let pos_b = if a_id < b_id { 2 } else { 1 };
+        for h in &out.hits {
+            assert_eq!(h.explain.as_ref().unwrap().graph_rank, Some(2), "{}", h.id);
+        }
+        let b_hit = out.hits.iter().find(|h| h.id == b_id).unwrap();
+        approx_f32(b_hit.score, 1.0 / (60.0 + pos_b as f32));
+        let a_hit = out.hits.iter().find(|h| h.id == a_id).unwrap();
+        approx_f32(a_hit.score, 1.0 / 61.0 + 1.0 / (60.0 + pos_a as f32));
+    }
+
+    /// ④ fail-closed 之一（M13 口径）：邻居 created_at 在时间窗外 → 不
+    /// 贡献不外泄（图路是唯一可能的浮现通道——界外邻居进 hits 即时间
+    /// 谓词泄漏）；无时间谓词时同语料 B 照常浮现（对照组）。
+    #[tokio::test]
+    async fn graph_neighbor_outside_time_window_does_not_surface() {
+        use crate::backend::TimeRange;
+        let (lt, _dir, a_id, b_id) = graph_seed("时间窗外晚建的邻居正文", "personal:hjx").await;
+        // B 晚于 A 创建（插入序）：until = A.created_at（闭上界恰好含 A）
+        // → B 界外
+        let a = lt.get(&a_id).await.unwrap().unwrap();
+        let until = a.created_at.clone();
+        let r = TimeRange::parse_opt(None, Some(until.as_str()))
+            .unwrap()
+            .unwrap();
+        let f = MemFilter {
+            time: Some(r),
+            ..MemFilter::default()
+        };
+        lt.set_graph_weight(1.0);
+        let hits = lt.hybrid_search(QUERY, &f, 10).await.unwrap();
+        let got: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(got, vec![a_id.as_str()], "界外邻居不得经图路外泄：{got:?}");
+        // 对照：无时间谓词 → B 浮现（fail-closed 是谓词把门，不是图路关闭）
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.id == b_id),
+            "无时间谓词时邻居照常浮现"
+        );
+    }
+
+    /// ④ fail-closed 之二（M10 口径）：不可见 scope 的种子与邻居都不得经
+    /// 图路外泄；且被滤邻居**不占图路槽位**——可见邻居 N1（team:eng）的
+    /// 图路分值精确等于滤后列表 [(3,A1),(3,N1)] 中的序位贡献（若 carol
+    /// 侧 (2,A2)/(2,N2) 未被先滤，N1 序位会被推后）。
+    #[tokio::test]
+    async fn graph_neighbor_invisible_scope_fail_closed_no_slot() {
+        use crate::backend::ScopeView;
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        // A2（carol，不可见）向量最贴查询（vec rank1）；A1（team:eng，
+        // 可见）次之（vec rank2）；各自 1 跳邻居 N2（carol）/N1（team:eng）
+        let a2 = lt.add(sem(None, B_BODY, "personal:carol")).await.unwrap();
+        let a1 = lt.add(sem(None, A_BODY, "team:eng")).await.unwrap();
+        let n2 = lt
+            .add(sem(None, "运维手册第二章附录补记", "personal:carol"))
+            .await
+            .unwrap();
+        let n1 = lt
+            .add(sem(None, "运维手册第一章附录补记", "team:eng"))
+            .await
+            .unwrap();
+        lt.store
+            .upsert_vector(&a2.id, 2, &[0.99, 0.05])
+            .await
+            .unwrap();
+        lt.store
+            .upsert_vector(&a1.id, 2, &[0.90, 0.35])
+            .await
+            .unwrap();
+        for (src, dst) in [(&a2, &n2), (&a1, &n1)] {
+            lt.store
+                .replace_edges(
+                    &src.id,
+                    &[crate::backend::NewEdge {
+                        dst_id: dst.id.clone(),
+                        weight: 0.7,
+                        reason: "rule:knn".into(),
+                    }],
+                )
+                .await
+                .unwrap();
+        }
+        let base = spawn_fake_embeddings([0.95, 0.15]);
+        lt.set_embedder(Some(embedder_for(&base)));
+        lt.set_graph_weight(1.0);
+        let view = ScopeView::new("bob", Vec::new());
+        let hits = lt
+            .hybrid_search_visible(QUERY, &MemFilter::default(), &view, 10)
+            .await
+            .unwrap();
+        let got: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert!(
+            got.contains(&a1.id.as_str()) && got.contains(&n1.id.as_str()),
+            "可见侧种子与邻居照常浮现：{got:?}"
+        );
+        assert!(
+            !got.contains(&a2.id.as_str()) && !got.contains(&n2.id.as_str()),
+            "carol 侧种子/邻居都不得经图路外泄：{got:?}"
+        );
+        // 槽位铁证：N1 的图路贡献 = 1/(k+序位)，序位在滤后列表
+        // [(3,A1),(3,N1)] 中动态取——未滤 (2,A2)/(2,N2) 时 N1 序位必被推后
+        let mut filtered = [(3u32, a1.id.clone()), (3u32, n1.id.clone())];
+        filtered.sort();
+        let pos_n1 = filtered.iter().position(|(_, id)| id == &n1.id).unwrap() + 1;
+        let n1_hit = hits.iter().find(|h| h.id == n1.id).unwrap();
+        approx_f32(n1_hit.score, 1.0 / (60.0 + pos_n1 as f32));
+    }
+
+    /// ⑤ 邻居已在前两路 → 分数叠加、不重复槽位：A 仅 BM25 路 rank1（正文
+    /// 命中查询词）、B 仅向量路 rank1（B_BODY 零词重叠），边 A-B → 两者
+    /// 派生 rank 同 2（voucher = min(1,1)），图路列表 [(2,A),(2,B)] 按 id
+    /// 升序 → 各自累加 1/(k+序位)；命中恰 2 条（同 id 不重复进列表）。
+    #[tokio::test]
+    async fn graph_neighbor_already_recalled_accumulates_no_dup_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let a = lt
+            .add(sem(None, "连接经常耗尽的问题排查汇总", "personal:hjx"))
+            .await
+            .unwrap();
+        let b = lt.add(sem(None, B_BODY, "personal:hjx")).await.unwrap();
+        lt.store
+            .upsert_vector(&b.id, 2, &[0.99, 0.1])
+            .await
+            .unwrap();
+        lt.store
+            .replace_edges(
+                &a.id,
+                &[crate::backend::NewEdge {
+                    dst_id: b.id.clone(),
+                    weight: 0.7,
+                    reason: "rule:knn".into(),
+                }],
+            )
+            .await
+            .unwrap();
+        let base = spawn_fake_embeddings([0.95, 0.15]);
+        lt.set_embedder(Some(embedder_for(&base)));
+        lt.set_graph_weight(1.0);
+        let out = lt
+            .hybrid_search_explain(QUERY, &MemFilter::default(), None, 10)
+            .await
+            .unwrap();
+        // 不重复槽位：恰 2 条命中，无同 id 双行
+        assert_eq!(out.hits.len(), 2, "{:?}", out.hits);
+        let mut seen = std::collections::HashSet::new();
+        for h in &out.hits {
+            assert!(seen.insert(h.id.clone()), "同 id 不得重复占槽");
+        }
+        // 分数叠加：A = 1/61（bm25 rank1）+ 1/(k+序位)；B = 1/61（vec
+        // rank1）+ 1/(k+序位)；序位由 (2, id) 升序列表动态取
+        let mut road = [(2u32, a.id.clone()), (2u32, b.id.clone())];
+        road.sort();
+        let pos = |id: &str| road.iter().position(|(_, r)| r == id).unwrap() + 1;
+        for id in [a.id.as_str(), b.id.as_str()] {
+            let h = out.hits.iter().find(|h| h.id == id).unwrap();
+            approx_f32(h.score, 1.0 / 61.0 + 1.0 / (60.0 + pos(id) as f32));
+            assert_eq!(h.explain.as_ref().unwrap().graph_rank, Some(2));
+        }
+    }
+
+    /// ⑥ explain additive（M11 rrf_by_id 先例，键隔离）：图路开 → 有边
+    /// 证据的条目附 graph_rank；恒等式 final = rrf × (1+…) 仍成立（rrf
+    /// 快照含图路贡献）；无边语料 → graph_rank 全 None（缺省世界 explain
+    /// 形状零变化）。
+    #[tokio::test]
+    async fn explain_graph_rank_additive_and_identity_holds() {
+        let (lt, _dir, _a_id, _b_id) = graph_seed("explain 邻居正文", "personal:hjx").await;
+        lt.set_graph_weight(1.0);
+        let out = lt
+            .hybrid_search_explain(QUERY, &MemFilter::default(), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(out.hits.len(), 2);
+        for h in &out.hits {
+            let e = h.explain.as_ref().unwrap();
+            assert!(
+                e.graph_rank.is_some(),
+                "图路开 + 两条目都有边证据：{}",
+                h.id
+            );
+            // 恒等式（rrf 含图路贡献；权重全 0 → 因子恒 1）
+            let lhs = e.final_score;
+            let rhs = e.rrf * (1.0 + e.recency_boost.unwrap_or(0.0) + e.confidence_w);
+            assert!((lhs - rhs).abs() < 1e-5, "{e:?}");
+            assert_eq!(h.score, e.final_score);
+        }
+        // 无边语料（seed_semantic_neighbors）→ graph_rank 全 None
+        let dir = tempfile::tempdir().unwrap();
+        let lt2 = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let (a2, _b2) = seed_semantic_neighbors(&lt2).await;
+        let server = query_embedding_server().await;
+        lt2.set_embedder(Some(embedder_for(&server.uri())));
+        lt2.set_graph_weight(1.0); // 开着也没边 → 全 None（键隔离）
+        let out = lt2
+            .hybrid_search_explain(QUERY, &MemFilter::default(), None, 10)
+            .await
+            .unwrap();
+        assert!(
+            out.hits
+                .iter()
+                .all(|h| h.explain.as_ref().unwrap().graph_rank.is_none())
+        );
+        assert!(out.hits.iter().any(|h| h.id == a2));
+    }
+
+    /// ⑦ 边表空 + weight>0 → 等价关闭（零邻居零变化）：同实例开/关两跑，
+    /// （id, score）逐位一致（rrf_add_road 空路恒等 + 图路段无贡献）。
+    #[tokio::test]
+    async fn graph_road_empty_edge_table_weight_on_equals_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let (a_id, b_id) = seed_semantic_neighbors(&lt).await;
+        let server = query_embedding_server().await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        // weight=0（缺省）基线
+        let baseline = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        lt.set_graph_weight(1.0);
+        let enabled = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        let strip = |hits: &Vec<crate::index::SearchHit>| -> Vec<(String, f32)> {
+            hits.iter().map(|h| (h.id.clone(), h.score)).collect()
+        };
+        assert_eq!(
+            strip(&baseline),
+            strip(&enabled),
+            "边表空：weight>0 与 0 逐位一致（等价关闭）"
+        );
+        // 且等于纯两路手算值（vec 路 rank1/rank2；BM25 零命中）
+        let by_id: std::collections::HashMap<&str, f32> =
+            enabled.iter().map(|h| (h.id.as_str(), h.score)).collect();
+        approx_f32(by_id[a_id.as_str()], 1.0 / 61.0);
+        approx_f32(by_id[b_id.as_str()], 1.0 / 62.0);
     }
 
     /// 委托包装（失败注入专用）：touch_accessed 恒 Err（M5-T1 回写降级

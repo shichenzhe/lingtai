@@ -126,6 +126,30 @@ pub fn rrf_fuse(a: &[String], b: &[String], k: u32) -> Vec<(String, f32)> {
     out
 }
 
+/// RRF 第三路叠加（M21，R-M21-3 检索图路，纯函数）：对既有融合 entries
+/// 叠加一路有序 id 列表的贡献——accumulate 同式 `1/(k+rank)`（rank =
+/// 列表序位，1 起）；既有 id 分数累加（多路命中 = 取最优的自然形态，
+/// [`rrf_fuse`] 既有语义），新 id 追加。叠加完成后按分数降序重排，同分
+/// 按 id 升序（确定性，与向量路排名快照的排序口径一致——不依赖调用方
+/// 的预排细节）。`ids` 为空 = 恒等：原序原分原样返回（含 [`rrf_fuse`]
+/// 留下的稳定平手次序）——边表空世界「等价关闭」的纯函数面保证。
+pub fn rrf_add_road(out: &mut Vec<(String, f32)>, ids: &[String], k: u32) {
+    if ids.is_empty() {
+        return;
+    }
+    let mut idx: std::collections::HashMap<String, usize> = out
+        .iter()
+        .enumerate()
+        .map(|(i, (id, _))| (id.clone(), i))
+        .collect();
+    accumulate(ids, k, out, &mut idx);
+    out.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+}
+
 // ---- M5-T1：检索 recency/confidence 加权 ----
 
 /// 检索加权配置（M5-T1，`[search]` 三键的核心侧形态；serve 启动注入，
@@ -283,6 +307,65 @@ mod tests {
             "k=600：秩差抹平，两路重叠深度（2/605）反超单路顶级位次（1/601）：{:?}",
             k600
         );
+    }
+
+    // ---- M21：rrf_add_road 第三路叠加（检索图路） ----
+
+    #[test]
+    fn rrf_add_road_inserts_new_ids_and_accumulates_existing() {
+        // 底座 rrf_fuse(a=[x,y], b=[y,z])：y=1/61+1/62、x=1/61、z=1/62；
+        // 叠加第三路 [y, w]（列表序位即 rank：y=1、w=2）→ y 累加 1/61
+        // （多路命中 = 取最优的自然形态）、w 新进 1/62
+        let mut out = rrf_fuse(&["x".into(), "y".into()], &["y".into(), "z".into()], 60);
+        rrf_add_road(&mut out, &["y".into(), "w".into()], 60);
+        let ids: Vec<&str> = out.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["y", "x", "w", "z"],
+            "分数降序；同分 1/62 的 w/z 按 id 升序"
+        );
+        approx(out[0].1, 1.0 / 61.0 + 1.0 / 62.0 + 1.0 / 61.0);
+        approx(out[1].1, 1.0 / 61.0);
+        approx(out[2].1, 1.0 / 62.0);
+        approx(out[3].1, 1.0 / 62.0);
+    }
+
+    #[test]
+    fn rrf_add_road_empty_is_identity_and_ties_break_by_id() {
+        // 空 id 列表 = 恒等：原序原分原样（含 rrf_fuse 留下的稳定平手
+        // 次序 p 在 q 前——边表空世界「等价关闭」的纯函数面保证）
+        let mut out = rrf_fuse(&["p".into()], &["q".into()], 60);
+        rrf_add_road(&mut out, &[], 60);
+        assert_eq!(
+            out.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>(),
+            vec!["p", "q"],
+            "空路不得扰动既有平手次序"
+        );
+        approx(out[0].1, 1.0 / 61.0);
+        approx(out[1].1, 1.0 / 61.0);
+
+        // 空底座 = 单路形态（rank = 列表序位，1 起）
+        let mut out: Vec<(String, f32)> = Vec::new();
+        rrf_add_road(&mut out, &["b".into(), "a".into()], 60);
+        assert_eq!(
+            out.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>(),
+            vec!["b", "a"],
+            "列表序即 rank 序（调用方按派生 rank 预排）"
+        );
+        approx(out[0].1, 1.0 / 61.0);
+        approx(out[1].1, 1.0 / 62.0);
+
+        // 跨路精确平手按 id 升序重排（确定性，不按引入序）：底座 q=1/61，
+        // 第三路 m=1/61 → m < q 字典序 → m 在前
+        let mut out = rrf_fuse(&["q".into()], &[], 60);
+        rrf_add_road(&mut out, &["m".into()], 60);
+        assert_eq!(
+            out.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>(),
+            vec!["m", "q"],
+            "同分按 id 升序（与向量路快照的排序口径一致）"
+        );
+        approx(out[0].1, 1.0 / 61.0);
+        approx(out[1].1, 1.0 / 61.0);
     }
 
     // ---- M5-T1 纯函数：recency_boost / weighted_score ----
