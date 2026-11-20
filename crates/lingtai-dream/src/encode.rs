@@ -15,7 +15,8 @@
 //!   调度层 warn 后下一轮重试同一批。
 //!
 //! 幂等判重（裁定 R-M2-3）：入库前查 sources 含 `lt:t:<machine>:<session_id>:<hash16>`
-//! 的既有条目（store 的 `memories_by_source`），命中 → `skipped_dup`。
+//! 的既有条目（store 的 `memories_by_source_prefix`，命中过滤到本人 scope——
+//! M18 终审 Minor 1），命中 → `skipped_dup`。
 //! M14（spec §12.10-3）起 source 内容寻址化（hash16 = content 的 FNV-1a 64），
 //! 配合会话哈希水位——同会话重捕获同内容（Unchanged）整条 NOOP，不再因
 //! 换行 id 跨不过判重而全量重编码。M18 起两档水位均按 owner 命名空间
@@ -296,8 +297,18 @@ async fn encode_owner(
         }
         // 幂等判重（R-M2-3，双保险）：该 content 寻址 source 已产出过记忆
         // → 跳过并推进；命中时回补哈希水位（水位缺失/被清而记忆在场的
-        // 存量收敛路径）
-        if !lt.store.memories_by_source(&source).await?.is_empty() {
+        // 存量收敛路径）。命中过滤到本人 scope（M18 终审 Minor 1）：同
+        // (machine, session) 两 owner 字节相同内容时 source 逐字节相同，
+        // 无 scope 过滤会令第二 owner 误 `skipped_dup` 拿不到记忆——判重
+        // 与落库同映射（[`scope_of_owner`]）；default = 共享租户，本人库
+        // 内全量命中语义不变
+        let dup = lt
+            .store
+            .memories_by_source_prefix(&source)
+            .await?
+            .iter()
+            .any(|m| m.scope == scope);
+        if dup {
             lt.store.set_dream_state(&enc_key, &hash).await?;
             tracing::debug!(transcript_id = %t.id, owner, "dream encode: duplicate transcript; skip");
             report.skipped_dup += 1;

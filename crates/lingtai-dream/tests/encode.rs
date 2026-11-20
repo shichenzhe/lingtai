@@ -773,6 +773,45 @@ async fn dual_owner_encode_lands_in_own_scope_with_namespaced_watermarks() {
     assert_eq!(payloads[0]["memories_created"], 1);
 }
 
+/// （M18 终审 Minor 1）判重命中的 scope 过滤：同 (machine, session) 两
+/// owner 字节相同内容 → content 寻址 source 逐字节相同——判重若不过滤
+/// 到本人库，字典序后处理的 owner 会被先处理 owner 的既有命中误判
+/// `skipped_dup` 拿不到记忆（v10 唯一索引 (owner, machine, session_id)
+/// 允许跨 owner 同会话行共存）。过滤到 `scope_of_owner(owner, …)` 库内
+/// 后两 owner 各得各的记忆。
+#[tokio::test]
+async fn dup_check_filters_to_owner_scope_cross_tenant_same_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let content = r#"[{"role":"user","content":"同机同会话同内容"}]"#;
+    upsert_owner(&lt, "alice", "s-shared", content).await;
+    std::thread::sleep(Duration::from_millis(2)); // 确保 ULID 时间戳递增
+    upsert_owner(&lt, "bob", "s-shared", content).await;
+
+    let (_s, chat) = chat_returning(
+        r#"[{"title":"共享会话","body":"两位 owner 的同文会话各自编码。","type":"episodic"}]"#,
+    )
+    .await;
+    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false)
+        .await
+        .unwrap();
+    assert_eq!(rep.transcripts_scanned, 2, "两位 owner 各扫本人一条");
+    assert_eq!(rep.memories_created, 2, "跨租户同 source 不误判 dup");
+    assert_eq!(rep.skipped_dup, 0);
+
+    // 同一 content 寻址 source（逐字节相同）各落各的 personal 库
+    let expect_source = format!("lt:t:mac-1:s-shared:{}", content_hash16(content));
+    for owner in ["alice", "bob"] {
+        let mems = lt
+            .store
+            .list_memories(None, None, Some(&format!("personal:{owner}")), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(mems.len(), 1, "{owner} 库各得一条本人派生记忆");
+        assert_eq!(mems[0].sources, vec![expect_source.clone()]);
+    }
+}
+
 /// （R-M18-3 水位推进铁则）混 owner 扫描窗：owner 的水位只推进本人已处理
 /// 的最大行 id——窗内更高的跨 owner 行不得推高本人水位。
 #[tokio::test]

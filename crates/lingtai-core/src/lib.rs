@@ -318,6 +318,8 @@ impl Lingtai {
         let owner_scope = if old.owner == "default" {
             None
         } else {
+            // personal:<owner> 与 dream 侧 encode::scope_of_owner 的具名分支
+            // 同一映射（core 不 import dream，注释交叉引用防映射漂移）
             Some(format!("personal:{}", old.owner))
         };
         let mut targets: BTreeMap<String, Memory> = BTreeMap::new();

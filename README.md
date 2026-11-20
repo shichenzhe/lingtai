@@ -286,7 +286,7 @@ watch_scope = "personal:default"       # `lingtai watch` 同步的 scope
 
 升级建议：对上述面的强需求走部署层（如 dream 前置的自定义过滤器/网关审计），core 规则族保持零配置零误伤的基线。
 
-六级事件（actor=`dream`，报告字段入 payload）：`dream.encode` / `dream.profile` **逐 owner 各落一条**（M18——payload 增 additive `owner` 键；调度层与 `/api/stats` 消费各 owner 之和的聚合报告，口径零漂移），`dream.audit` / `dream.upgrade` / `dream.merge` / `dream.decay` 每轮一条（audit payload 增 additive `skipped_non_personal` 键；归并级 near_miss 对随 payload 落——仅新对/过期对，记忆化滤除后的稳态轮不落；衰减级仅在有实际动作——软降或硬提议非零——时落，地板短路纯计数的稳态轮不落；画像级全零报告的稳态轮不落）；`audit_sample = 0` 关闭纠错级、`upgrade_scan = 0` 关闭升级级、`merge_scan = 0` 关闭归并级、`profile = false` 关闭画像级（M12，缺省开）、`decay_soft_days`/`decay_hard_days` 单键 0 关该级（两参全 0 关闭衰减级）。**运营面注**：`/api/stats` 的 `dream` 段保持五级键集（encode/audit/upgrade/merge/decay——accept-m7 冻结断言），画像级最新报告不进该段、经 `events_tail` 与 events 表回放可见。
+六级事件（actor=`dream`，报告字段入 payload）：`dream.encode` / `dream.profile` **逐 owner 各落一条**（M18——payload 增 additive `owner` 键；**调度层**消费各 owner 计数之和的聚合报告；`/api/stats` encode 段按 kind 取**最新一条**事件——多 owner 部署显示最近处理的那位 owner 的报告，payload 的 `owner` 键标识归属，全量经 `events_tail` 与 events 表回放可见），`dream.audit` / `dream.upgrade` / `dream.merge` / `dream.decay` 每轮一条（audit payload 增 additive `skipped_non_personal` 键；归并级 near_miss 对随 payload 落——仅新对/过期对，记忆化滤除后的稳态轮不落；衰减级仅在有实际动作——软降或硬提议非零——时落，地板短路纯计数的稳态轮不落；画像级全零报告的稳态轮不落）；`audit_sample = 0` 关闭纠错级、`upgrade_scan = 0` 关闭升级级、`merge_scan = 0` 关闭归并级、`profile = false` 关闭画像级（M12，缺省开）、`decay_soft_days`/`decay_hard_days` 单键 0 关该级（两参全 0 关闭衰减级）。**运营面注**：`/api/stats` 的 `dream` 段保持五级键集（encode/audit/upgrade/merge/decay——accept-m7 冻结断言），画像级最新报告不进该段、经 `events_tail` 与 events 表回放可见。
 
 ## 混合检索与向量召回（M2-9）
 

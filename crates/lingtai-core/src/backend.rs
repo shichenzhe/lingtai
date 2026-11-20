@@ -602,9 +602,11 @@ pub trait StoreBackend: Send + Sync {
     ) -> anyhow::Result<Vec<TranscriptRecord>>;
 
     /// （M18，R-M18-3）transcripts 表的 DISTINCT owner 集，按 owner 字典序
-    /// 升序（确定性排序，两后端同序）——dream 编码级逐 owner 扫描的驱动面
-    /// （owners 集 = 有转录行的捕获者）。空表 → 空集（调用方单次 warn 后
-    /// 空转）。
+    /// 升序（**各自字典序**——两后端 collation 差异可使非 ASCII owner 集
+    /// 不同序，仅影响 encode 逐 owner 事件先后（`/api/stats` encode 段取
+    /// 最新一条的归属可观察面），无正确性影响）——dream 编码级逐 owner
+    /// 扫描的驱动面（owners 集 = 有转录行的捕获者）。空表 → 空集（调用
+    /// 方单次 warn 后空转）。
     async fn transcript_owners(&self) -> anyhow::Result<Vec<String>>;
 
     /// 随机抽取 `n` 条 active 的 episodic 记忆（`ORDER BY RANDOM() LIMIT n`）。

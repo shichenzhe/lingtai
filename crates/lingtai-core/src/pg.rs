@@ -3200,7 +3200,8 @@ mod dual_tests {
     }
 
     /// （M18，R-M18-3）`transcript_owners`：DISTINCT owner 去重 + 字典序
-    /// 升序确定性排序（dream 编码级逐 owner 扫描的驱动面，两后端同序）；
+    /// 升序确定性排序（dream 编码级逐 owner 扫描的驱动面；排序口径见
+    /// trait 文档——各自字典序，collation 差异无正确性影响）；
     /// 空表 → 空集。
     #[tokio::test]
     async fn transcript_owners_distinct_and_sorted() {

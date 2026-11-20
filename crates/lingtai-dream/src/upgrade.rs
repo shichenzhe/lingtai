@@ -522,8 +522,12 @@ fn build_proposal(cluster: &[Memory], raw: &str) -> anyhow::Result<Option<NewMem
     Ok(Some(m))
 }
 
-/// 簇成员多数 scope（并列取窗口序先出现者——窗口排序确定，结果确定；
-/// encode 产物同批同 scope，多数即原 scope）。
+/// 簇成员多数 scope（并列取窗口序先出现者——窗口排序确定，结果确定）。
+/// pre-M18「encode 产物同批同 scope，多数即原 scope」的不变量已被逐
+/// owner encode 打破：两位 owner 的 episodic 可跨库聚成一簇（聚类窗口
+/// 无 scope 约束），多数裁定可产出落进多数方 personal 库的 pending
+/// 提议——承认为已知边界（R-M18-11，design §20；same-scope 聚类门递延
+/// 为后续任务）。
 fn majority_scope(cluster: &[Memory]) -> String {
     // (scope → (count, first_idx))
     let mut counts: HashMap<&str, (usize, usize)> = HashMap::new();
