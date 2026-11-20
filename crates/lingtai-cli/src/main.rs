@@ -92,6 +92,7 @@ fn main() -> anyhow::Result<()> {
         } => cli::commands::watch::execute(dir, debounce_ms, pull_secs, cli.config.as_deref())?,
         Command::Eval {
             suite,
+            dataset_file,
             k,
             embedding_url,
             embedding_model,
@@ -100,6 +101,7 @@ fn main() -> anyhow::Result<()> {
             adopt,
         } => cli::commands::eval::execute(
             suite,
+            dataset_file,
             k,
             embedding_url,
             embedding_model,

@@ -19,8 +19,15 @@
 //!   `team:*` 前缀检索的顺带断言（命中全部落 team 子树，R-M11-2 面）。
 //!
 //! stdout 是数据通道（表格 / JSON）；serve 日志落 tempdir 的 serve.log。
+//!
+//! M19：`--dataset-file <path>` 外部数据集（LOCOMO/LongMemEval 等公开
+//! 基准对齐）——与 `--suite` 互斥（clap 层），schema 见
+//! [`parse_dataset_file`]；映射进同一 [`Dataset`]（gold 的 memory id →
+//! 语料下标），`--k`/`--json`/`--adopt`/`LINGTAI_EVAL_EXTRA_TOML`/嵌入
+//! 注入对两条来源同样生效（评测管线复用）。
 
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -31,6 +38,13 @@ use crate::output::formatter::format_table;
 /// 跨 scope 播种槽（personal/team 混合，成员全局四槽轮转——保证每簇
 /// 至少各落一个 team / personal scope，前缀顺带断言有料）。
 const SCOPES: [&str; 4] = ["team:eng", "personal:eval", "team:qa", "personal:beta"];
+
+/// 子集名（synth 生成器与外部数据集共用同一命名空间）：报告的
+/// lexical / paraphrase 分列按子集名匹配，其余名仅计入 all；外部数据集
+/// 的 subset 字段缺省 [`SUBSET_DEFAULT`]（单子集）。
+const SUBSET_LEXICAL: &str = "lexical";
+const SUBSET_PARAPHRASE: &str = "paraphrase";
+const SUBSET_DEFAULT: &str = "all";
 
 /// 词法簇独占关键词池（≥ suite 上限 1000 所需簇数；耗尽后带序号后缀保唯一）。
 const LEX_TOPICS: &[&str] = &[
@@ -122,10 +136,14 @@ const FILLERS: &[&str] = &[
     "工单流转要有凭据",
 ];
 
-/// eval 子命令入口：解析 suite / 校验参数 → 自建 tokio Runtime 跑
-/// [`run_eval`] → 表格 / JSON 输出（stdout 数据通道）。
+/// eval 子命令入口：数据集来源二选一（--dataset-file 外部文件 / 缺省
+/// synth 套件；clap 已保证互斥与缺省零漂移）→ 校验参数 → 自建 tokio
+/// Runtime 跑 [`run_eval`] → 表格 / JSON 输出（stdout 数据通道）。
+/// 平参签名与 main.rs 的 clap 变体解构一一对应（8 参，见 allow）。
+#[allow(clippy::too_many_arguments)]
 pub fn execute(
     suite: String,
+    dataset_file: Option<PathBuf>,
     ks: Vec<usize>,
     embedding_url: Option<String>,
     embedding_model: Option<String>,
@@ -133,7 +151,15 @@ pub fn execute(
     seed: u64,
     adopt: u32,
 ) -> Result<()> {
-    let n = parse_suite(&suite)?;
+    // --dataset-file 时跳过 gen_dataset（suite 定为 clap 缺省值，不解析）；
+    // 都不给 → suite 缺省 synth-zh-100，与 M11 行为零漂移
+    let (dataset, label, seed_report) = match &dataset_file {
+        Some(path) => (parse_dataset_file(path)?, path.display().to_string(), 0),
+        None => {
+            let n = parse_suite(&suite)?;
+            (gen_dataset(n, seed), suite.clone(), seed)
+        }
+    };
     let embedding = match (&embedding_url, &embedding_model) {
         (Some(u), Some(m)) => Some((u.as_str(), m.as_str())),
         (None, None) => None,
@@ -141,7 +167,14 @@ pub fn execute(
     };
     let ks = normalize_ks(ks)?;
     let rt = tokio::runtime::Runtime::new()?;
-    let report = rt.block_on(run_eval(&suite, n, &ks, embedding, seed, adopt))?;
+    let report = rt.block_on(run_eval(
+        &dataset,
+        &label,
+        &ks,
+        embedding,
+        seed_report,
+        adopt,
+    ))?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -205,29 +238,35 @@ impl Rng {
     }
 }
 
-/// 子集种类：词法（关键词共享）/ 改写（同义零重叠）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CaseKind {
-    Lexical,
-    Paraphrase,
-}
-
-/// 待播种记忆（gold 关系经 `gold` 的下标保持）。
+/// 待播种记忆（gold 关系经各查询 `gold` 的下标保持）。type_ 固定字面量：
+/// synth 生成器给 semantic/episodic；外部数据集恒 episodic（NewMemory 对
+/// 其无 ≥10 字符下限——外部短正文不因选型误伤，且评测查询不带 type
+/// 过滤，type 对指标惰性）。
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct MemSeed {
     type_: &'static str,
     title: Option<String>,
     body: String,
+    /// 标签（synth 恒空；外部数据集透传 "tags?" 字段，缺省空）
+    tags: Vec<String>,
 }
 
-/// 一条评测查询（gold = 语料下标集；R-M11-5：由生成器构造，非人工标注）。
+/// 一条评测查询（gold = 语料下标集；synth 路径由生成器构造——
+/// R-M11-5，外部数据集由 loader 从 memory id 映射）。
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CaseSeed {
     query: String,
-    kind: CaseKind,
+    /// 子集名：synth 恒 [`SUBSET_LEXICAL`]/[`SUBSET_PARAPHRASE`]；外部
+    /// 数据集取 "subset?" 字段（缺省 [`SUBSET_DEFAULT`]）。
+    subset: String,
     gold: Vec<usize>,
 }
 
-/// 数据集：语料 + 查询（同 `(n, seed)` 逐字节确定）。
-struct Dataset {
+/// 数据集：语料 + 查询（synth 同 `(n, seed)` 逐字节确定；外部数据集同
+/// 文件逐字节确定——加载即校验，非法数据不进管线）。`pub(crate)` 仅为
+/// 匹配 [`parse_dataset_file`] 的可见性（字段仍私有，仅 eval 模块内构造）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Dataset {
     memories: Vec<MemSeed>,
     cases: Vec<CaseSeed>,
 }
@@ -291,6 +330,7 @@ fn gen_dataset(n: usize, seed: u64) -> Dataset {
                 type_: "semantic",
                 title: Some(format!("{topic}手记{m:02}")),
                 body: format!("{topic}的实践记录编号{m:02}：{filler}。"),
+                tags: vec![],
             });
             members.push(memories.len() - 1);
         }
@@ -305,7 +345,7 @@ fn gen_dataset(n: usize, seed: u64) -> Dataset {
             };
             cases.push(CaseSeed {
                 query,
-                kind: CaseKind::Lexical,
+                subset: SUBSET_LEXICAL.to_string(),
                 gold: members.clone(),
             });
         }
@@ -323,6 +363,7 @@ fn gen_dataset(n: usize, seed: u64) -> Dataset {
                 type_: "episodic",
                 title: None,
                 body: format!("{doc}。{filler}。备注{m:02}。"),
+                tags: vec![],
             });
             members.push(memories.len() - 1);
         }
@@ -334,12 +375,155 @@ fn gen_dataset(n: usize, seed: u64) -> Dataset {
             };
             cases.push(CaseSeed {
                 query,
-                kind: CaseKind::Paraphrase,
+                subset: SUBSET_PARAPHRASE.to_string(),
                 gold: members.clone(),
             });
         }
     }
     Dataset { memories, cases }
+}
+
+// ---- 外部数据集加载（M19 Task 1：--dataset-file，公开基准对齐） ----
+
+/// loader 的文件 DTO（wire schema，serde 反序列化；未知字段忽略——前向
+/// 兼容，转换脚本多出的元数据键不致炸）。顶层 memories/queries 与每条
+/// gold 均为必填键：缺失由 serde 报错（带行列位置）。
+#[derive(Debug, serde::Deserialize)]
+struct DatasetFile {
+    memories: Vec<MemoryEntry>,
+    queries: Vec<QueryEntry>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct MemoryEntry {
+    id: String,
+    #[serde(default)]
+    title: Option<String>,
+    body: String,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct QueryEntry {
+    q: String,
+    gold: Vec<String>,
+    #[serde(default)]
+    subset: Option<String>,
+}
+
+/// 解析外部数据集文件（纯函数）：`{"memories":[{"id","title?","body",
+/// "tags?"}],"queries":[{"q","gold":[id],"subset?"}]}`。确定性校验（同
+/// 文件同结果，非法数据不进管线）：
+/// - 坏 JSON / 必填字段缺失 / 类型不符 → serde 错误带行列位置；
+/// - memory id 重复 / 空白、body 空白 → 报错带 memories 下标；
+/// - gold 引用悬空 / gold 空 / gold 内重复引用 → 报错带 queries 下标
+///   与 id（空 gold 的 recall 分母为 0——NaN 毒化均值，先行拒绝）；
+/// - q 空白、subset 显式空串 → 报错带 queries 下标。
+///
+/// 映射进既有 [`Dataset`]（勿造第二套）：gold 的 memory id → 语料下标
+/// （与 gen_dataset 同形态）；subset 缺省 [`SUBSET_DEFAULT`]。body 走
+/// 既有 NewMemory 校验（播种时经 REST add），title/tags 缺省 None/[]。
+pub(crate) fn parse_dataset_file(path: &Path) -> Result<Dataset> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("读取数据集文件失败：{}", path.display()))?;
+    let file: DatasetFile = serde_json::from_str(&raw)
+        .with_context(|| format!("解析数据集文件失败（{}）", path.display()))?;
+
+    if file.memories.is_empty() {
+        bail!("数据集校验失败（{}）：memories 不得为空", path.display());
+    }
+    if file.queries.is_empty() {
+        bail!("数据集校验失败（{}）：queries 不得为空", path.display());
+    }
+
+    // id → 语料下标索引；逐条先校验（带下标定位）再入库
+    let mut index_of: HashMap<&str, usize> = HashMap::with_capacity(file.memories.len());
+    for (i, m) in file.memories.iter().enumerate() {
+        if m.id.trim().is_empty() {
+            bail!(
+                "数据集校验失败（{}）：memories[{i}].id 不得为空白",
+                path.display()
+            );
+        }
+        if let Some(&first) = index_of.get(m.id.as_str()) {
+            bail!(
+                "数据集校验失败（{}）：memories[{i}].id {:?} 与 memories[{first}] 重复",
+                path.display(),
+                m.id
+            );
+        }
+        if m.body.trim().is_empty() {
+            bail!(
+                "数据集校验失败（{}）：memories[{i}].body 不得为空白",
+                path.display()
+            );
+        }
+        index_of.insert(m.id.as_str(), i);
+    }
+
+    let memories: Vec<MemSeed> = file
+        .memories
+        .iter()
+        .map(|m| MemSeed {
+            type_: "episodic",
+            title: m.title.clone(),
+            body: m.body.clone(),
+            tags: m.tags.clone(),
+        })
+        .collect();
+
+    let mut cases: Vec<CaseSeed> = Vec::with_capacity(file.queries.len());
+    for (i, QueryEntry { q, gold, subset }) in file.queries.into_iter().enumerate() {
+        if q.trim().is_empty() {
+            bail!(
+                "数据集校验失败（{}）：queries[{i}].q 不得为空白",
+                path.display()
+            );
+        }
+        if gold.is_empty() {
+            bail!(
+                "数据集校验失败（{}）：queries[{i}].gold 不得为空（无 gold 的查询对 recall/MRR 无意义）",
+                path.display()
+            );
+        }
+        let subset = match subset {
+            Some(s) if s.trim().is_empty() => bail!(
+                "数据集校验失败（{}）：queries[{i}].subset 显式给出时不得为空白",
+                path.display()
+            ),
+            Some(s) => s,
+            None => SUBSET_DEFAULT.to_string(),
+        };
+        // gold 的 memory id → 语料下标（保持文件顺序 = gen_dataset 的
+        // gold 形态）；悬空 / 组内重复引用逐个定位报错
+        let mut idxs = Vec::with_capacity(gold.len());
+        let mut seen: HashSet<&str> = HashSet::with_capacity(gold.len());
+        for id in &gold {
+            match index_of.get(id.as_str()) {
+                Some(&idx) => {
+                    if !seen.insert(id.as_str()) {
+                        bail!(
+                            "数据集校验失败（{}）：queries[{i}].gold 重复引用 id {id:?}",
+                            path.display()
+                        );
+                    }
+                    idxs.push(idx);
+                }
+                None => bail!(
+                    "数据集校验失败（{}）：queries[{i}].gold 引用未知 memory id {id:?}（memories 共 {} 条）",
+                    path.display(),
+                    index_of.len()
+                ),
+            }
+        }
+        cases.push(CaseSeed {
+            query: q,
+            subset,
+            gold: idxs,
+        });
+    }
+    Ok(Dataset { memories, cases })
 }
 
 // ---- 指标（recall@k / MRR，两子集分列） ----
@@ -361,7 +545,7 @@ struct SubsetMetrics {
 
 /// 打完分的单条查询（ranked 为检索返回序的 id 列表）。
 struct ScoredCase {
-    kind: CaseKind,
+    subset: String,
     gold: Vec<String>,
     ranked: Vec<String>,
 }
@@ -520,7 +704,8 @@ async fn eval_body(
     mode: &str,
     adopt: u32,
 ) -> Result<EvalReport> {
-    // 播种（scope 四槽轮转；add 内联嵌入——embedding 态下向量即时就位）
+    // 播种（scope 四槽轮转；add 内联嵌入——embedding 态下向量即时就位；
+    // 外部数据集的 title/tags 透传，type 恒 episodic，走既有 NewMemory 校验）
     let mut ids: Vec<String> = Vec::with_capacity(dataset.memories.len());
     for (i, m) in dataset.memories.iter().enumerate() {
         let dto = backend
@@ -529,7 +714,7 @@ async fn eval_body(
                 body: m.body.clone(),
                 title: m.title.clone(),
                 scope: Some(SCOPES[i % SCOPES.len()].to_string()),
-                tags: vec![],
+                tags: m.tags.clone(),
                 sources: vec![],
             })
             .await
@@ -577,15 +762,21 @@ async fn eval_body(
             .await
             .with_context(|| format!("检索失败（query {:?}）", c.query))?;
         scored.push(ScoredCase {
-            kind: c.kind,
+            subset: c.subset.clone(),
             gold: c.gold.iter().map(|&i| ids[i].clone()).collect(),
             ranked: hits.into_iter().map(|h| h.id).collect(),
         });
     }
 
     // 顺带断言（R-M11-2 面）：任一词法查询 + `team:*` 前缀 → 命中全部
-    // 落 team 子树且非空（语料四槽轮转保证 team 槽有成员）
-    let scope_prefix_ok = match dataset.cases.iter().find(|c| c.kind == CaseKind::Lexical) {
+    // 落 team 子树且非空（语料四槽轮转保证 team 槽有成员）；外部数据集
+    // 无 lexical 子集时退用首条查询（断言语义同为「前缀过滤不越界」）
+    let scope_case = dataset
+        .cases
+        .iter()
+        .find(|c| c.subset == SUBSET_LEXICAL)
+        .or_else(|| dataset.cases.first());
+    let scope_prefix_ok = match scope_case {
         Some(c) => match backend
             .search_with_limit(&c.query, None, Some("team:*"), 20)
             .await
@@ -599,11 +790,12 @@ async fn eval_body(
     // 向量行数（embedding 态读数有效性的旁证）
     let vectors = fetch_vectors(backend).await;
 
-    // 两子集分列 + 全量（R-M11-4：改写子集 = 混合增益的度量面）
+    // 两子集分列 + 全量（R-M11-4：改写子集 = 混合增益的度量面；分列按
+    // 子集名匹配——外部数据集的自定义子集名仅计入 all）
     let to_owned = |v: Vec<&ScoredCase>| -> Vec<ScoredCase> {
         v.into_iter()
             .map(|c| ScoredCase {
-                kind: c.kind,
+                subset: c.subset.clone(),
                 gold: c.gold.clone(),
                 ranked: c.ranked.clone(),
             })
@@ -612,13 +804,13 @@ async fn eval_body(
     let lexical = to_owned(
         scored
             .iter()
-            .filter(|c| c.kind == CaseKind::Lexical)
+            .filter(|c| c.subset == SUBSET_LEXICAL)
             .collect(),
     );
     let paraphrase = to_owned(
         scored
             .iter()
-            .filter(|c| c.kind == CaseKind::Paraphrase)
+            .filter(|c| c.subset == SUBSET_PARAPHRASE)
             .collect(),
     );
     let all = to_owned(scored.iter().collect());
@@ -679,15 +871,17 @@ async fn fetch_vectors(backend: &RestBackend) -> u64 {
 }
 
 /// 全流程：起临时 serve → 评测 → 全清（含失败路径；tempdir 随 work drop）。
+/// 数据集由调用方构造（synth [`gen_dataset`] / 外部 [`parse_dataset_file`]
+/// 二选一，M19）；`label` 回填 report.suite（synth 套件名 / 外部文件
+/// 路径），`seed_report` 回填 report.seed（外部数据集不适用 seed → 0）。
 async fn run_eval(
-    suite: &str,
-    n: usize,
+    dataset: &Dataset,
+    label: &str,
     ks: &[usize],
     embedding: Option<(&str, &str)>,
-    seed: u64,
+    seed_report: u64,
     adopt: u32,
 ) -> Result<EvalReport> {
-    let dataset = gen_dataset(n, seed);
     let work = tempfile::tempdir()?;
     let port = free_port()?;
     let cfg_path = work.path().join("eval-serve.toml");
@@ -723,11 +917,11 @@ async fn run_eval(
         Some((_, m)) => format!("embedding({m})"),
         None => "bm25".to_string(),
     };
-    let res = eval_body(&backend, &dataset, ks, &mode, adopt).await;
+    let res = eval_body(&backend, dataset, ks, &mode, adopt).await;
     shutdown_child(&mut child).await;
     let mut report = res?;
-    report.suite = suite.to_string();
-    report.seed = seed;
+    report.suite = label.to_string();
+    report.seed = seed_report;
     Ok(report)
 }
 
@@ -834,14 +1028,14 @@ mod tests {
         assert_eq!(
             d.cases
                 .iter()
-                .filter(|c| c.kind == CaseKind::Lexical)
+                .filter(|c| c.subset == SUBSET_LEXICAL)
                 .count(),
             6
         );
         assert_eq!(
             d.cases
                 .iter()
-                .filter(|c| c.kind == CaseKind::Paraphrase)
+                .filter(|c| c.subset == SUBSET_PARAPHRASE)
                 .count(),
             4
         );
@@ -849,22 +1043,22 @@ mod tests {
         assert_eq!(d.memories.len(), 13);
         // gold：词法 3 成员、改写 2 成员；gold 下标在界内
         for c in &d.cases {
-            let expect = match c.kind {
-                CaseKind::Lexical => 3,
-                CaseKind::Paraphrase => 2,
+            let expect = match c.subset.as_str() {
+                SUBSET_LEXICAL => 3,
+                _ => 2,
             };
             assert_eq!(c.gold.len(), expect, "{:?}", c.query);
             assert!(c.gold.iter().all(|&i| i < d.memories.len()));
         }
         // 词法簇：查询词出现在全部 gold 正文（词法命中构造）
-        for c in d.cases.iter().filter(|c| c.kind == CaseKind::Lexical) {
+        for c in d.cases.iter().filter(|c| c.subset == SUBSET_LEXICAL) {
             let kw = lex_kw_of(&c.query);
             for &g in &c.gold {
                 assert!(d.memories[g].body.contains(&kw), "gold 须含关键词");
             }
         }
         // 改写簇：查询与 gold 正文零字符级关键词重叠的抽样铁证（模板对）
-        for c in d.cases.iter().filter(|c| c.kind == CaseKind::Paraphrase) {
+        for c in d.cases.iter().filter(|c| c.subset == SUBSET_PARAPHRASE) {
             let q = strip_para_query(&c.query);
             for &g in &c.gold {
                 let doc = &d.memories[g].body;
@@ -898,20 +1092,16 @@ mod tests {
 
     #[test]
     fn metrics_math_exact() {
-        let mk = |kind: CaseKind, gold: &[&str], ranked: &[&str]| ScoredCase {
-            kind,
+        let mk = |subset: &str, gold: &[&str], ranked: &[&str]| ScoredCase {
+            subset: subset.to_string(),
             gold: gold.iter().map(|s| s.to_string()).collect(),
             ranked: ranked.iter().map(|s| s.to_string()).collect(),
         };
         let cases = vec![
             // gold 3 中 2 于 top5（2/3）；首个 gold 名次 2 → 1/2
-            mk(
-                CaseKind::Lexical,
-                &["a", "b", "c"],
-                &["x", "a", "y", "b", "z"],
-            ),
+            mk("lexical", &["a", "b", "c"], &["x", "a", "y", "b", "z"]),
             // gold 全缺席 → recall 0 / MRR 0
-            mk(CaseKind::Lexical, &["a"], &["x", "y"]),
+            mk("lexical", &["a"], &["x", "y"]),
         ];
         let m = subset_metrics(&cases, &[5, 1]);
         assert_eq!(m.n, 2);
@@ -1084,5 +1274,222 @@ mod tests {
         // 确定性：同输入两次调用恒等
         assert_eq!(adopt_targets(&d, 2), t2);
         assert_eq!(adopt_targets(&d, 5), t5);
+    }
+
+    // ---- 外部数据集加载器（M19 Task 1：--dataset-file → parse_dataset_file） ----
+
+    /// 写临时 fixture 文件（唯一名），返回路径。
+    fn fixture(dir: &tempfile::TempDir, name: &str, content: &str) -> std::path::PathBuf {
+        let p = dir.path().join(name);
+        std::fs::write(&p, content).unwrap();
+        p
+    }
+
+    /// 解析 fixture 应失败，返回完整错误链文本（context: cause）。
+    fn err_chain(dir: &tempfile::TempDir, name: &str, content: &str) -> String {
+        let p = fixture(dir, name, content);
+        let err = parse_dataset_file(&p).unwrap_err();
+        format!("{err:#}")
+    }
+
+    /// 合法 fixture：title/tags/subset 可选字段缺省映射 + gold id → 语料
+    /// 下标；同文件两次解析恒等（确定性）。
+    #[test]
+    fn dataset_file_loader_maps_legal_fixture() {
+        let dir = tempfile::tempdir().unwrap();
+        let legal = r#"{
+          "memories": [
+            {"id": "m1", "title": "Pool exhaustion", "body": "The backend connections often run out and requests queue up badly.", "tags": ["infra", "db"]},
+            {"id": "m2", "body": "short diary"},
+            {"id": "m3", "title": null, "body": "third body text"}
+          ],
+          "queries": [
+            {"q": "connection pool exhausted", "gold": ["m1", "m3"], "subset": "hard"},
+            {"q": "diary", "gold": ["m2"]}
+          ]
+        }"#;
+        let p = fixture(&dir, "legal.json", legal);
+        let expected = Dataset {
+            memories: vec![
+                MemSeed {
+                    type_: "episodic",
+                    title: Some("Pool exhaustion".to_string()),
+                    body: "The backend connections often run out and requests queue up badly."
+                        .to_string(),
+                    tags: vec!["infra".to_string(), "db".to_string()],
+                },
+                MemSeed {
+                    type_: "episodic",
+                    title: None,
+                    body: "short diary".to_string(),
+                    tags: vec![],
+                },
+                MemSeed {
+                    type_: "episodic",
+                    title: None,
+                    body: "third body text".to_string(),
+                    tags: vec![],
+                },
+            ],
+            cases: vec![
+                CaseSeed {
+                    query: "connection pool exhausted".to_string(),
+                    subset: "hard".to_string(),
+                    gold: vec![0, 2],
+                },
+                CaseSeed {
+                    query: "diary".to_string(),
+                    subset: "all".to_string(),
+                    gold: vec![1],
+                },
+            ],
+        };
+        assert_eq!(parse_dataset_file(&p).unwrap(), expected);
+        assert_eq!(
+            parse_dataset_file(&p).unwrap(),
+            expected,
+            "同文件两次解析恒等"
+        );
+    }
+
+    #[test]
+    fn dataset_file_loader_rejects_duplicate_memory_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let msg = err_chain(
+            &dir,
+            "dup.json",
+            r#"{"memories":[{"id":"m1","body":"a"},{"id":"m2","body":"b"},{"id":"m1","body":"c"}],
+                "queries":[{"q":"x","gold":["m1"]}]}"#,
+        );
+        assert!(msg.contains("memories[2]"), "带重复处索引定位：{msg}");
+        assert!(msg.contains("memories[0]"), "带首见索引定位：{msg}");
+        assert!(msg.contains("m1"), "带重复 id：{msg}");
+    }
+
+    #[test]
+    fn dataset_file_loader_rejects_dangling_gold() {
+        let dir = tempfile::tempdir().unwrap();
+        let msg = err_chain(
+            &dir,
+            "dangling.json",
+            r#"{"memories":[{"id":"m1","body":"a"}],
+                "queries":[{"q":"x","gold":["m1"]},{"q":"y","gold":["m9","m1"]}]}"#,
+        );
+        assert!(msg.contains("queries[1]"), "带查询索引定位：{msg}");
+        assert!(msg.contains("m9"), "带悬空 id：{msg}");
+        // gold 内重复引用同一 id 同样确定性报错
+        let msg = err_chain(
+            &dir,
+            "dup-gold.json",
+            r#"{"memories":[{"id":"m1","body":"a"}],
+                "queries":[{"q":"x","gold":["m1","m1"]}]}"#,
+        );
+        assert!(msg.contains("queries[0].gold"), "gold 内重复引用：{msg}");
+    }
+
+    #[test]
+    fn dataset_file_loader_rejects_bad_json_with_position() {
+        let dir = tempfile::tempdir().unwrap();
+        // 截断 JSON → serde 带行列位置
+        let msg = err_chain(
+            &dir,
+            "trunc.json",
+            r#"{"memories": [{"id": "a", "body": "x"}"#,
+        );
+        assert!(msg.contains("line"), "带行定位：{msg}");
+        assert!(msg.contains("column"), "带列定位：{msg}");
+        // 完全非法
+        let msg = err_chain(&dir, "garbage.json", "not json at all");
+        assert!(msg.contains("line 1"), "带行定位：{msg}");
+        // 文件不存在 → 读取失败带路径
+        let err = parse_dataset_file(std::path::Path::new("/nonexistent/lingtai-eval-ds.json"))
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("/nonexistent/lingtai-eval-ds.json"),
+            "带路径：{msg}"
+        );
+    }
+
+    #[test]
+    fn dataset_file_loader_rejects_missing_required_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        // memory 缺 body / 缺 id → serde 必填字段错误
+        let msg = err_chain(
+            &dir,
+            "no-body.json",
+            r#"{"memories":[{"id":"m1"}],"queries":[{"q":"x","gold":["m1"]}]}"#,
+        );
+        assert!(msg.contains("missing field `body`"), "缺 body：{msg}");
+        let msg = err_chain(
+            &dir,
+            "no-id.json",
+            r#"{"memories":[{"body":"b"}],"queries":[{"q":"x","gold":[]}]}"#,
+        );
+        assert!(msg.contains("missing field `id`"), "缺 id：{msg}");
+        // 顶层缺 queries 键 → serde 报缺字段（位置 = 对象收尾）
+        let msg = err_chain(
+            &dir,
+            "no-queries.json",
+            r#"{"memories":[{"id":"m1","body":"b"}]}"#,
+        );
+        assert!(msg.contains("missing field `queries`"), "缺 queries：{msg}");
+        // gold 键缺失 → 必填
+        let msg = err_chain(
+            &dir,
+            "no-gold.json",
+            r#"{"memories":[{"id":"m1","body":"b"}],"queries":[{"q":"x"}]}"#,
+        );
+        assert!(msg.contains("missing field `gold`"), "缺 gold：{msg}");
+    }
+
+    /// 退化取值（空数组 / 空白串）逐项确定性报错——空 gold 会使 recall
+    /// 分母为 0（NaN 毒化均值），空 memories/queries 无评测意义。
+    #[test]
+    fn dataset_file_loader_rejects_degenerate_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let msg = err_chain(
+            &dir,
+            "empty-mem.json",
+            r#"{"memories":[],"queries":[{"q":"x","gold":["m1"]}]}"#,
+        );
+        assert!(msg.contains("memories"), "空 memories：{msg}");
+        let msg = err_chain(
+            &dir,
+            "empty-q.json",
+            r#"{"memories":[{"id":"m1","body":"b"}],"queries":[]}"#,
+        );
+        assert!(msg.contains("queries"), "空 queries：{msg}");
+        let msg = err_chain(
+            &dir,
+            "empty-gold.json",
+            r#"{"memories":[{"id":"m1","body":"b"}],"queries":[{"q":"x","gold":[]}]}"#,
+        );
+        assert!(msg.contains("queries[0].gold"), "空 gold：{msg}");
+        // 空白 id / 空白 body / 空白 q / 空串 subset
+        let msg = err_chain(
+            &dir,
+            "blank-id.json",
+            r#"{"memories":[{"id":"  ","body":"b"}],"queries":[{"q":"x","gold":[" "]}]}"#,
+        );
+        assert!(msg.contains("memories[0].id"), "空白 id：{msg}");
+        let msg = err_chain(
+            &dir,
+            "blank-body.json",
+            r#"{"memories":[{"id":"m1","body":"  "}],"queries":[{"q":"x","gold":["m1"]}]}"#,
+        );
+        assert!(msg.contains("memories[0].body"), "空白 body：{msg}");
+        let msg = err_chain(
+            &dir,
+            "blank-q.json",
+            r#"{"memories":[{"id":"m1","body":"b"}],"queries":[{"q":"","gold":["m1"]}]}"#,
+        );
+        assert!(msg.contains("queries[0].q"), "空白 q：{msg}");
+        let msg = err_chain(
+            &dir,
+            "blank-subset.json",
+            r#"{"memories":[{"id":"m1","body":"b"}],"queries":[{"q":"x","gold":["m1"],"subset":""}]}"#,
+        );
+        assert!(msg.contains("queries[0].subset"), "空串 subset：{msg}");
     }
 }

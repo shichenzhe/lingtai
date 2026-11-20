@@ -134,11 +134,18 @@ pub enum Command {
         #[arg(long, default_value_t = 30)]
         pull_secs: u64,
     },
-    /// 检索质量评测（M11：自起临时 serve，seeded 数据集，recall@k / MRR）
+    /// 检索质量评测（M11：自起临时 serve，seeded 数据集，recall@k / MRR；
+    ///   M19：--dataset-file 外部数据集，公开基准对齐）
     Eval {
-        /// 评测集：synth-zh-<查询数>（如 synth-zh-100；10..=1000）
-        #[arg(long, default_value = "synth-zh-100")]
+        /// 评测集：synth-zh-<查询数>（如 synth-zh-100；10..=1000；与 --dataset-file 互斥）
+        #[arg(long, default_value = "synth-zh-100", conflicts_with = "dataset_file")]
         suite: String,
+        /// 外部数据集 JSON 文件：{"memories":[{"id","title?","body","tags?"}],
+        /// "queries":[{"q","gold":[id],"subset?"}]}（gold 引用 memory id；
+        /// 重复 id / 悬空 gold / 坏 JSON 确定性报错；与 --suite 互斥——
+        /// 同给报错，都不给走缺省 synth 套件）
+        #[arg(long)]
+        dataset_file: Option<PathBuf>,
         /// 逗号分隔的 k 列表（recall@k 逐 k 分列）
         #[arg(long, value_delimiter = ',', default_value = "5,20")]
         k: Vec<usize>,
@@ -394,12 +401,47 @@ mod tests {
     }
 
     #[test]
+    fn eval_dataset_file_flag_parses_and_conflicts_with_suite() {
+        // 单给 → Some(path)
+        let cli =
+            Cli::try_parse_from(["lingtai", "eval", "--dataset-file", "/tmp/ds.json"]).unwrap();
+        match cli.command {
+            Command::Eval { dataset_file, .. } => {
+                assert_eq!(dataset_file, Some(PathBuf::from("/tmp/ds.json")))
+            }
+            other => panic!("应解析为 Eval，实际 {other:?}"),
+        }
+        // 与 --suite 同给 → clap 明确报错（M19 互斥）
+        assert!(
+            Cli::try_parse_from([
+                "lingtai",
+                "eval",
+                "--suite",
+                "synth-zh-10",
+                "--dataset-file",
+                "/tmp/ds.json",
+            ])
+            .is_err(),
+            "--suite 与 --dataset-file 互斥"
+        );
+        // 都不给 → None（缺省 synth 套件路径零漂移）
+        let cli = Cli::try_parse_from(["lingtai", "eval"]).unwrap();
+        match cli.command {
+            Command::Eval { dataset_file, .. } => assert_eq!(dataset_file, None),
+            other => panic!("应解析为 Eval，实际 {other:?}"),
+        }
+        // 缺值 → 解析失败
+        assert!(Cli::try_parse_from(["lingtai", "eval", "--dataset-file"]).is_err());
+    }
+
+    #[test]
     fn eval_flags_parse() {
         // 缺省：suite synth-zh-100 / k 5,20 / seed 42 / 纯 BM25 态 / adopt 关
         let cli = Cli::try_parse_from(["lingtai", "eval"]).unwrap();
         match cli.command {
             Command::Eval {
                 suite,
+                dataset_file,
                 k,
                 embedding_url,
                 embedding_model,
@@ -408,6 +450,7 @@ mod tests {
                 adopt,
             } => {
                 assert_eq!(suite, "synth-zh-100");
+                assert_eq!(dataset_file, None);
                 assert_eq!(k, vec![5, 20]);
                 assert_eq!(embedding_url, None);
                 assert_eq!(embedding_model, None);
@@ -439,6 +482,7 @@ mod tests {
         match cli.command {
             Command::Eval {
                 suite,
+                dataset_file,
                 k,
                 embedding_url,
                 embedding_model,
@@ -447,6 +491,7 @@ mod tests {
                 adopt,
             } => {
                 assert_eq!(suite, "synth-zh-10");
+                assert_eq!(dataset_file, None);
                 assert_eq!(k, vec![5, 10, 20]);
                 assert_eq!(embedding_url.as_deref(), Some("http://127.0.0.1:9999/v1"));
                 assert_eq!(embedding_model.as_deref(), Some("bge-m3"));
