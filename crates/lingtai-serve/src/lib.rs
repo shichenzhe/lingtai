@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use lingtai_core::Lingtai;
+use lingtai_core::graph::GraphBackend;
 use lingtai_core::llm::{ChatCfg, ChatClient, EmbedCfg, RerankerCfg};
 use lingtai_core::pg::PgStore;
 use lingtai_core::sqlite::DEFAULT_DIMS;
@@ -230,6 +231,13 @@ pub struct PostgresCfg {
     /// 不建索引）。未知取值启动报错（serve/cli 两入口同源经
     /// [`lingtai_core::pg::Bm25Backend::parse`] 收口，不静默回退）。
     pub bm25_backend: String,
+    /// 图谱查询面后端（M23，spec §12.19）：`"relational"`（缺省——既有
+    /// 递归 CTE，零漂移）| `"age"`（Apache AGE openCypher 镜像：扩展
+    /// 在场 + 显式开启，缺席启动明确报错不静默回落——R-M23-5）。未知
+    /// 取值启动报错（serve/cli 两入口同源经
+    /// [`lingtai_core::graph::GraphBackendKind::parse`] 收口）。SQLite
+    /// 后端无此配置面（恒 relational）。
+    pub graph_backend: String,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -369,6 +377,9 @@ impl Default for PostgresCfg {
             // M16（spec §12.12-5）：PG 形态缺省 pg_search（内置 BM25）；
             // "tantivy" 为显式逃生舱。
             bm25_backend: "pg_search".into(),
+            // M23（spec §12.19）：缺省 relational（既有递归 CTE 行为，
+            // 逐字节零漂移）；"age" 为显式开启（扩展缺席启动报错）。
+            graph_backend: "relational".into(),
         }
     }
 }
@@ -679,15 +690,38 @@ pub async fn open_lingtai(cfg: &ServeConfig) -> anyhow::Result<(Arc<Lingtai>, St
             // serve/cli 两入口同源经本工厂收口——cli 的 serve 子命令读同
             // 形 TOML 后走 [`crate::run`] → 本函数）
             let bm25 = lingtai_core::pg::Bm25Backend::parse(&pg.bm25_backend)?;
+            // M23（spec §12.19）：graph_backend 归一（未知取值启动报错，
+            // 同源收口）。age 分支：AgeGraph 挂载（扩展缺席 → 启动明确
+            // 报错含 CREATE EXTENSION 指引，R-M23-5）+ store 边写同步钩子
+            // 注入（表写与图写同事务，R-M23-2）+ 门面替换 + 启动全量
+            // rebuild 一次。缺省 relational：零额外动作零漂移。
+            let graph_kind = lingtai_core::graph::GraphBackendKind::parse(&pg.graph_backend)?;
             let store = PgStore::connect_with_pool(dsn, dims, pg.max_pool, bm25).await?;
-            Lingtai::open_with_backend(&data_dir, Arc::new(store))
+            let age = match graph_kind {
+                lingtai_core::graph::GraphBackendKind::Relational => None,
+                lingtai_core::graph::GraphBackendKind::Age => {
+                    let age = lingtai_core::graph::AgeGraph::attach(dsn).await?;
+                    store.set_edge_sync(Arc::new(age.clone()));
+                    Some(age)
+                }
+            };
+            let lt = Lingtai::open_with_backend(&data_dir, Arc::new(store))
                 .await
                 .with_context(|| {
                     format!(
                         "open lingtai on postgres store (data dir {})",
                         data_dir.display()
                     )
-                })?
+                })?;
+            if let Some(age) = age {
+                let n = age
+                    .rebuild_graph()
+                    .await
+                    .context("AGE 图谱启动全量重建（M23 rebuild_graph）")?;
+                tracing::info!(edges = n, "AGE graph rebuilt from memory_edges (M23)");
+                lt.set_graph_backend(Arc::new(age));
+            }
+            lt
         }
     };
     Ok((Arc::new(lt), kind))
@@ -1095,6 +1129,72 @@ mod tests {
              model = \"bge-m3\"\ndims = 768\n",
         );
         assert_eq!(cfg.llm.embedding.as_ref().unwrap().dims, Some(768));
+    }
+
+    // ---- M23（spec §12.19）：[storage.postgres] graph_backend 配置面 ----
+
+    /// 缺省 relational（零漂移——未配置时行为 = M23 前现状逐字节）；
+    /// 显式两合法值可配。
+    #[test]
+    fn config_graph_backend_defaults_to_relational() {
+        let cfg = parse_cfg("[storage]\nbackend = \"postgres\"\n");
+        assert_eq!(cfg.storage.postgres.graph_backend, "relational");
+        let cfg = parse_cfg(
+            "[storage]\nbackend = \"postgres\"\n[storage.postgres]\ngraph_backend = \"age\"\n",
+        );
+        assert_eq!(cfg.storage.postgres.graph_backend, "age");
+        let cfg = parse_cfg(
+            "[storage]\nbackend = \"postgres\"\n[storage.postgres]\ngraph_backend = \"relational\"\n",
+        );
+        assert_eq!(cfg.storage.postgres.graph_backend, "relational");
+    }
+
+    /// 未知取值启动明确报错（open 链同源收口——不静默回退缺省，R-M23-5
+    /// 口径）；错误文案指明键/原值/合法域。不可达 DSN：parse 先于连接。
+    #[tokio::test]
+    async fn factory_postgres_unknown_graph_backend_errors_clearly() {
+        let mut cfg = ServeConfig::default();
+        cfg.storage.backend = "postgres".into();
+        cfg.storage.postgres.dsn = Some("postgresql://u:p@127.0.0.1:1/lingtai".into());
+        cfg.storage.postgres.graph_backend = "neo4j".into();
+        let err = match open_lingtai(&cfg).await {
+            Ok(_) => panic!("未知 graph_backend 必须报错，不得回退缺省"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("graph_backend") && msg.contains("neo4j"),
+            "错误应指明键与原值：{msg}"
+        );
+        assert!(
+            msg.contains("relational") && msg.contains("age"),
+            "错误应列出可选值：{msg}"
+        );
+    }
+
+    /// AGE 主路径 open 链冒烟（M23）：15434 真容器（`LINGTAI_TEST_AGE_DSN`
+    /// skip-if-missing 门）——graph_backend="age" 时 open 成功 = 扩展预检
+    /// + 专用池 + 图就位 + 钩子注入 + 启动 rebuild 全链过；门面邻域查询
+    /// 可用（空库空集）。**注意**：该容器测试库由 lingtai-core graph_tests
+    /// 串行锁管理——本用例只读（无写入无 truncate），与 core 用例并发
+    /// 只读安全；AGE 容器业务表清理由 core 夹具自理。
+    #[tokio::test]
+    async fn factory_postgres_age_backend_opens_end_to_end() {
+        let Ok(dsn) = std::env::var("LINGTAI_TEST_AGE_DSN") else {
+            eprintln!("skip-warn: LINGTAI_TEST_AGE_DSN 未设置，AGE open 链冒烟跳过");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ServeConfig::default();
+        cfg.storage.backend = "postgres".into();
+        cfg.storage.data_dir = dir.path().display().to_string();
+        cfg.storage.postgres.dsn = Some(dsn);
+        // 15434 容器无 pg_search——tantivy 逃生舱（graph 面与 BM25 通道正交）
+        cfg.storage.postgres.bm25_backend = "tantivy".into();
+        cfg.storage.postgres.graph_backend = "age".into();
+        let (lt, _kind) = open_lingtai(&cfg).await.expect("AGE open 链全通");
+        let sub = lt.graph_neighborhood(&[], 1, None).await.unwrap();
+        assert!(sub.nodes.is_empty(), "空种子空集（门面委托 AGE 后端）");
     }
 
     // ---- M8-T1：[server] auth_token 配置面 + 生效值校验 ----

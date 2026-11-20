@@ -16,6 +16,7 @@
 
 pub mod backend;
 pub mod export;
+pub mod graph;
 pub mod index;
 pub mod llm;
 pub mod model;
@@ -122,6 +123,13 @@ pub struct Lingtai {
     /// （REST `/api/capture` 与 MCP `mem_capture` 直连）同经
     /// [`Lingtai::capture_transcript`] 消费——false = Rewrite 只判定不联动。
     invalidate_on_rewrite: std::sync::atomic::AtomicBool,
+    /// 图谱查询面后端（M23，spec §12.19）：缺省 [`graph::RelationalGraph`]
+    /// （挂本 store——SQLite/PG 通用，零新 SQL 零漂移）；serve 按
+    /// `[storage.postgres] graph_backend = "age"` 经
+    /// [`Lingtai::set_graph_backend`] 换 [`graph::AgeGraph`]（open 链
+    /// 同时注入 store 的边写同步钩子 + 启动 rebuild 一次）。读取时克隆
+    /// 快照，不跨 await 持锁（embedder 同款纪律）。
+    graph: RwLock<Arc<dyn graph::GraphBackend>>,
 }
 
 impl Lingtai {
@@ -227,7 +235,7 @@ impl Lingtai {
             }
         };
         Ok(Lingtai {
-            store,
+            store: store.clone(),
             index,
             data_dir: data_dir.to_path_buf(),
             embedder: RwLock::new(None),
@@ -238,6 +246,9 @@ impl Lingtai {
             graph_weight: RwLock::new(0.0),
             edge_weight_floor: RwLock::new(0.0),
             invalidate_on_rewrite: std::sync::atomic::AtomicBool::new(true),
+            // M23：图谱查询面缺省 RelationalGraph（挂本 store——表即图，
+            // 零新 SQL 零漂移；age 配置时由 open 链替换）
+            graph: RwLock::new(Arc::new(graph::RelationalGraph::new(store))),
         })
     }
 
@@ -561,6 +572,29 @@ impl Lingtai {
     /// 调制图路贡献需 M21 图路 A/B 矩阵证据，M12 教训，R-M22-2 递延）。
     pub fn set_edge_weight_floor(&self, floor: f64) {
         *self.edge_weight_floor.write().unwrap() = floor.max(0.0);
+    }
+
+    /// 替换图谱查询面后端（M23，spec §12.19）：serve open 链
+    /// `graph_backend = "age"` 分支注入 [`graph::AgeGraph`]（同时由该
+    /// 分支注入 store 边写同步钩子 + 启动 rebuild 一次）；缺省不调用
+    /// （RelationalGraph 恒挂，SQLite/PG 通用）。
+    pub fn set_graph_backend(&self, backend: Arc<dyn graph::GraphBackend>) {
+        *self.graph.write().unwrap() = backend;
+    }
+
+    /// 图谱邻域查询（M23，spec §12.19，`GET /api/graph` 的核心面）：
+    /// 委托挂载的 [`graph::GraphBackend`]（缺省 RelationalGraph；age 配置
+    /// 时 AgeGraph——openCypher 变长路径）。`hops ∈ 1..=2` 越界明确报错；
+    /// `only_scope` fail-closed 过滤（scope 不符节点剔除、其边不外泄）。
+    /// 检索融合路径不经此口（M21 图路 edges_for 直调不变，R-M23-6）。
+    pub async fn graph_neighborhood(
+        &self,
+        seed: &[String],
+        hops: u32,
+        only_scope: Option<&str>,
+    ) -> Result<graph::SubGraph> {
+        let backend = self.graph.read().unwrap().clone();
+        backend.graph_neighborhood(seed, hops, only_scope).await
     }
 
     /// 记忆的嵌入文本：title + 空行 + body（无标题即 body）。
@@ -5299,6 +5333,10 @@ mod hybrid_tests {
             hops: u32,
         ) -> anyhow::Result<Vec<crate::backend::Edge>> {
             crate::backend::StoreBackend::edges_for(self.inner.as_ref(), ids, hops).await
+        }
+        // M23：trait 扩口（图谱面节点元数据批查）——转发即可
+        async fn memories_by_ids(&self, ids: &[String]) -> anyhow::Result<Vec<Memory>> {
+            crate::backend::StoreBackend::memories_by_ids(self.inner.as_ref(), ids).await
         }
         async fn replace_edges(
             &self,

@@ -661,6 +661,12 @@ pub trait StoreBackend: Send + Sync {
     /// 该记忆尚无快照时返回空（不报 NotFound）。
     async fn list_versions(&self, id: &str) -> anyhow::Result<Vec<VersionRow>>;
 
+    /// by ids 批量取记忆行（M23，图谱查询面用——[`crate::graph`] 的节点
+    /// 元数据装配：单查询防 N+1；按 id 升序确定性返回；不在场的 id 静默
+    /// 缺席——调用方按 fail-closed 口径处理缺席端点）。空集不触库返回
+    /// 空（零漂移口径与 [`Self::edges_for`] 一致）。
+    async fn memories_by_ids(&self, ids: &[String]) -> anyhow::Result<Vec<Memory>>;
+
     /// 回滚到指定版本：同一事务内先把当前行快照入版本链，再用该版本快照
     /// 整体覆盖内容字段（含 status 与 created_at）。版本不存在 → NotFound。
     async fn rollback_memory(

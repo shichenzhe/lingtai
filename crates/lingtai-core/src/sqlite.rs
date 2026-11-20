@@ -1754,6 +1754,22 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// by ids 批量取记忆行（M23，图谱查询面节点元数据装配）：动态 IN
+    /// 占位（[`SqliteStore::edges_for`] 同构），按 id 升序确定性返回；
+    /// 不在场的 id 静默缺席（fail-closed 由调用方处理）；空集不触库。
+    pub(crate) fn memories_by_ids(&self, ids: &[String]) -> anyhow::Result<Vec<Memory>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_COLS} FROM memories WHERE id IN ({placeholders}) ORDER BY id ASC"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(ids), row_to_memory)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     // ---- M21（spec §12.17）：memory_edges DAO（trait 面 docs 见
     // [`StoreBackend::edges_for`] 等三法；与 pg.rs 语义等价，dual_tests
     // 参数化锁定） ----
@@ -2405,6 +2421,13 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.latest_event_payloads(&kinds)).await
     }
 
+    /// M23（spec §12.19）：by ids 批查桥接（图谱面节点元数据装配）。
+    async fn memories_by_ids(&self, ids: &[String]) -> anyhow::Result<Vec<Memory>> {
+        let store = self.clone();
+        let ids = ids.to_vec();
+        on_blocking_pool(move || store.memories_by_ids(&ids)).await
+    }
+
     // ---- M21（spec §12.17）：memory_edges 三法桥接 ----
 
     async fn edges_for(&self, ids: &[String], hops: u32) -> anyhow::Result<Vec<Edge>> {
@@ -2412,7 +2435,6 @@ impl StoreBackend for SqliteStore {
         let ids = ids.to_vec();
         on_blocking_pool(move || store.edges_for(&ids, hops)).await
     }
-
     async fn replace_edges(&self, src_id: &str, edges: &[NewEdge]) -> anyhow::Result<()> {
         let store = self.clone();
         let src_id = src_id.to_string();
