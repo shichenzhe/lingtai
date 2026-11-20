@@ -28,12 +28,14 @@
 //! [`redact_dsn`] 脱敏（保留 host/port/dbname 定位信息）。
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
+use sqlx::pool::PoolConnection;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::types::Json;
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row};
 
 use crate::backend::{
     AclRow, GenCacheRow, KnnFilter, ReplaceKind, Role, ScopeSel, ScopeView, StatsCounts,
@@ -52,6 +54,14 @@ use crate::sqlite::{SnapshotRow, illegal_archived_msg, memory_snapshot_json, new
 /// spec §12.14）transcripts owner 列——与 SQLite 同号，两后端自此重新
 /// 对齐（此前约束 PG ≥ SQLite 仍成立）。
 pub const SCHEMA_VERSION: i64 = 10;
+
+/// M20（R-M20-3）：serve 单写者守卫的 session advisory lock key。
+/// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用
+/// 指纹，与同库其他潜在 advisory lock 使用方（人工/运维脚本）错开；
+/// 低 16 位 = `0x0014`（= 20，引入里程碑 M20），留低位供未来换代（改
+/// key = 换锁语义 = 显式决策）。固定 magic 常量、非 DSN 派生——同库
+/// 同 key 才构成单写者互斥，跨库天然隔离（R-M20-3 裁定）。
+pub(crate) const SERVE_GUARD_ADVISORY_KEY: i64 = 0x4C49_4E47_5441_0014;
 
 /// PG 形态 BM25 通道选择（M16，spec §12.12-5）：`[storage.postgres]
 /// bm25_backend` 配置键的归一形态。
@@ -279,9 +289,23 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
 
 /// PG 底账（[`StoreBackend`] 实现）。`connect` 即迁移（extension 预检 +
 /// schema_migrations 逐版推进）；PgPool 天然 Clone/共享，连接由池管理。
+/// M20：connect 成功同时取 session 级 advisory lock（serve 单写者守卫，
+/// 见 [`SERVE_GUARD_ADVISORY_KEY`]）——锁绑下方专用守卫连接，随句柄
+/// 生命周期存续。
 #[derive(Clone)]
 pub struct PgStore {
     pool: PgPool,
+    /// M20 serve 单写者守卫：专用连接（`pool.acquire()` 长持，不参与
+    /// 池化借还竞争——R-M20-1），其 PG 会话持有 session 级
+    /// `pg_try_advisory_lock`。**Arc 共享**（preflight ①：PgStore Clone
+    /// 克隆的是同一守卫句柄，不二次加锁、不破坏单写者唯一性）。占用
+    /// 计入 pool 语义（preflight ②：max_pool 条连接中恒有 1 条为守卫，
+    /// 业务可用 = max_pool - 1；README 部署节注记由 T2 承接）。最后
+    /// 一个 PgStore 句柄 drop → 守卫连接归还/关闭 → session 锁自动
+    /// 释放（连接纪律：不显式 UNLOCK，全靠 session 生命周期；字段名
+    /// 下划线前缀 = 仅持活不读取，同 dual_tests::Harness `_pg_guard`
+    /// 先例）。
+    _guard: Arc<PoolConnection<Postgres>>,
     /// 原始 DSN（pg_dump 快照用）。
     dsn: String,
     /// 向量维度（R-M3-6：connect 固定，v4 建表透传，upsert 校验）。
@@ -301,8 +325,12 @@ impl PgStore {
     }
 
     /// 同 [`PgStore::connect`]，但显式指定连接池上限（M3-4：serve 的
-    /// `[storage.postgres] max_pool` 接线；钳 ≥1——0 连接池无法服务任何查询）
-    /// 与 BM25 通道（M16：serve 的 `[storage.postgres] bm25_backend` 接线）。
+    /// `[storage.postgres] max_pool` 接线；钳 ≥2——M20 起守卫连接计入
+    /// pool 语义恒占 1 条，0/1 连接池无法服务任何业务查询）与 BM25 通道
+    /// （M16：serve 的 `[storage.postgres] bm25_backend` 接线）。
+    ///
+    /// M20 语义新增：成功返回 = 已取得 serve 单写者 session advisory
+    /// lock（先自愈后锁，R-M20-1）；锁被占 → Err（fail-fast，R-M20-2）。
     pub async fn connect_with_pool(
         dsn: &str,
         dims: usize,
@@ -314,7 +342,10 @@ impl PgStore {
             "pg vector dims {dims} 越界（pgvector 支持 1..=16000，R-M3-6）"
         );
         let pool = PgPoolOptions::new()
-            .max_connections(max_pool.max(1))
+            // M20：钳 ≥2（此前 ≥1）——守卫连接计入 pool 语义（preflight
+            // ②），恒占 1 条；max_pool=1 时业务查询将无连接可借，钳到 2
+            // 保「守卫 1 条 + 业务至少 1 条」最低可用形态
+            .max_connections(max_pool.max(2))
             .connect(dsn)
             .await
             // Important-2（评审）：错误链只含脱敏 DSN——密码不随 anyhow 链
@@ -360,8 +391,59 @@ impl PgStore {
             );
         }
         migrate(&pool, dims, bm25).await?;
+        // M20（R-M20-1 顺序裁定：先自愈后锁——自愈是 migrate 内的只读
+        // 诊断 + 修复，锁语义纯 serve 实例面）：自愈完成后、返回句柄前，
+        // 从池取专用守卫连接执行 session 级 `pg_try_advisory_lock`。
+        // 锁与守卫连接绑定（长持不借还，见结构体 guard 字段注记）；
+        // false → fail-fast 明确报错（R-M20-2：不重试不自旋不静默）。
+        let mut guard = pool
+            .acquire()
+            .await
+            .context("acquire serve guard connection (M20)")?;
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(SERVE_GUARD_ADVISORY_KEY)
+            .fetch_one(&mut *guard)
+            .await
+            .context("pg_try_advisory_lock 执行失败（M20 serve 守卫）")?;
+        if !locked {
+            // 持锁方诊断（best-effort）：pg_stat_activity 可见性受角色权限
+            // 限制，取不到不影响主错误文案（明确报错铁则优先）
+            let holders = sqlx::query(
+                "SELECT a.pid, coalesce(a.client_addr::text, '?') \
+                 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+                 WHERE l.locktype = 'advisory' AND l.objsubid = 1 \
+                   AND (l.classid::bigint << 32 | l.objid::bigint) = $1",
+            )
+            .bind(SERVE_GUARD_ADVISORY_KEY)
+            .fetch_all(&mut *guard)
+            .await
+            .ok()
+            .map(|rows| {
+                rows.iter()
+                    .map(|r| {
+                        let pid: i64 = r.try_get(0).unwrap_or(0);
+                        let addr: String = r.try_get(1).unwrap_or_else(|_| "?".into());
+                        format!("pid {pid}@{addr}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("，")
+            })
+            .unwrap_or_default();
+            let diag = if holders.is_empty() {
+                String::new()
+            } else {
+                format!("；持锁会话 {holders}")
+            };
+            anyhow::bail!(
+                "serve 单写者守卫失败（M20）：session advisory lock \
+                 {SERVE_GUARD_ADVISORY_KEY:#x} 被占——另一 serve 实例已持有此库；\
+                 如确需多实例，请各自使用独立 PG 库{diag}（R-M20-2：明确报错，\
+                 不重试不自旋）"
+            );
+        }
         Ok(PgStore {
             pool,
+            _guard: Arc::new(guard),
             dsn: dsn.to_string(),
             dims,
             bm25,
@@ -5600,6 +5682,106 @@ mod dual_tests {
         );
     }
 
+    /// M20：serve 单写者守卫——connect 成功即持有 session 级
+    /// advisory lock（专用守卫连接长存 PgStore，drop 即释放）。四断言：
+    /// ①同 DSN 第二个 connect → 明确报错（含 key 十六进制与「多实例
+    /// 各自独立库」指引，R-M20-2 fail-fast 不静默）；②守卫持有期间
+    /// 业务查询照常（池可借还——守卫只占一连接，M20 池语义）；③Clone
+    /// 共享守卫（preflight ①：Arc 守卫唯一，drop 原件后锁仍在，克隆
+    /// 不二次加锁不破坏唯一性）；④drop 最后句柄 → session 锁随连接
+    /// 释放 → 重连成功（bounded 轮询吸收池异步归还的毫秒级窗口——
+    /// 生产路径无重试，R-M20-2；轮询仅测试侧确定性）。
+    #[tokio::test]
+    async fn pg_serve_guard_advisory_lock_single_writer() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，M20 守卫用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        s.truncate_for_test().await.unwrap();
+
+        // 前置实证：connect 成功 = 守卫 session 真持锁（pg_locks 可见，
+        // i64 单参形态 classid:objid = key 高 32 位:低 32 位、objsubid = 1）
+        let held: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
+             AND objsubid = 1 AND (classid::bigint << 32 | objid::bigint) = $1",
+        )
+        .bind(SERVE_GUARD_ADVISORY_KEY)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(held, 1, "connect 成功即应持有 session advisory lock");
+
+        // ② 守卫在持（max_pool=2 中 1 条为守卫）：两路并发业务查询仍可
+        // 借还完成（余 1 条连接串行化，不死锁不失败）
+        let anchor = nm("M20 守卫持有期间的并发写锚点");
+        let (w, r) = tokio::join!(
+            s.add_memory(&anchor),
+            s.list_memories(None, None, None, 10, 0),
+        );
+        w.unwrap();
+        assert_eq!(r.unwrap().len(), 1, "守卫持有期间池照常借还");
+
+        // ① 同 DSN 第二实例：try-lock false → 明确报错（R-M20-2）
+        let err = match PgStore::connect(&dsn, 2, Bm25Backend::Tantivy).await {
+            Ok(_) => panic!("第二实例必须被 advisory lock 拒绝（M20 单写者）"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("advisory lock"), "应点名 advisory lock：{msg}");
+        assert!(
+            msg.contains(&format!("{SERVE_GUARD_ADVISORY_KEY:#x}")),
+            "应含守卫 key 十六进制 {SERVE_GUARD_ADVISORY_KEY:#x}：{msg}"
+        );
+        assert!(
+            msg.contains("另一 serve 实例已持有此库"),
+            "应说明锁被另一实例持有：{msg}"
+        );
+        assert!(msg.contains("独立"), "应给多实例独立库指引：{msg}");
+
+        // ③ Clone 共享守卫：drop 原件后锁仍在（连接唯一，克隆不二次加锁）
+        let s2 = s.clone();
+        drop(s);
+        match PgStore::connect(&dsn, 2, Bm25Backend::Tantivy).await {
+            Ok(_) => panic!("Clone 语义不得破坏守卫唯一性（drop 原件后锁应仍在）"),
+            Err(e) => assert!(
+                format!("{e:#}").contains("advisory lock"),
+                "仍应报 advisory lock：{e:#}"
+            ),
+        }
+
+        // ④ drop 最后句柄 → session 锁释放 → 重连成功（≤10s 轮询）
+        drop(s2);
+        let mut s3 = None;
+        let mut last_err = String::new();
+        for _ in 0..100 {
+            match PgStore::connect(&dsn, 2, Bm25Backend::Tantivy).await {
+                Ok(store) => {
+                    s3 = Some(store);
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("{e:#}");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+        }
+        let s3 = s3.unwrap_or_else(|| {
+            panic!("drop 最后句柄后 10s 内应可重获守卫（session 锁应已释放）；last: {last_err}")
+        });
+        // 重获后守卫语义完整：新实例又持有——第五次 connect 仍被拒
+        assert!(
+            PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+                .await
+                .is_err(),
+            "重获守卫后单写者互斥应再次生效"
+        );
+        drop(s3);
+    }
+
     /// 混合大小写 scope 两态（M10-B，A 递延必修）：模型门只放行小写
     /// `personal:`/`team:` 前缀，库内混合大小写行只能来自门外直写（历史
     /// 数据/旁路 SQL）——语料经直 UPDATE 种入。substr 等值谓词（PG 本就
@@ -6118,9 +6300,11 @@ mod dual_tests {
             return;
         };
         // 合成带独特密码假值的 DSN（仅用于 snapshot_to 的 argv 拼装；
-        // pool 字段复用已连句柄，DSN 本身不发起连接）
+        // pool 字段复用已连句柄，DSN 本身不发起连接；guard 同样共享——
+        // fake 不 connect，守卫语义不参与本用例）
         let fake = PgStore {
             pool: s.pool.clone(),
+            _guard: Arc::clone(&s._guard),
             dsn: "postgres://lingtai:hunter2-secret@127.0.0.1:15432/lingtai_test".to_string(),
             dims: 2,
             bm25: Bm25Backend::Tantivy,
