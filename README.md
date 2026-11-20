@@ -416,6 +416,8 @@ M21 边表之上的**图谱查询/展示面**（spec §12.19）：`GET /api/grap
 
 同一套参数与门（hops 预检 400 / scope guard / 种子悬空 404 页 / 行级 fail-closed），**服务端渲染 SVG**（沿 ui.rs 零 JS 先例，R-M23-4）：种子居中、1 跳邻居内环 / 2 跳外环的确定性辐射布局（纯函数，非力导向）；边深浅/线宽映射 weight（重边更粗更深）；reason 经 `<title>` 悬停提示；**节点 href = 以该节点为新种子的链接**——点击即在图上「游走」（纯链接跳转，页面零 JavaScript）；页首给 1 跳/2 跳切换链接与种子详情链接。缺 `seed` 进引导页（200 + 零 JS GET 表单）。本页渲染种子标题，故加**种子本体 reader 门**（对不可见 scope 的种子 403——标题不外泄，比 API 面严一格）。所有用户文本经 svg_escape/html_escape（title 含 `<script>` 等不外泄原文）。
 
+> **边界**：`[search] edge_weight_floor`（M22）只作用于**检索融合路**——`/api/graph` 与 `/graph` 展示面**全边显示**（所见即边表事实，不受 floor 筛选）。
+
 ### `graph_backend`：图引擎选择（`[storage.postgres]`）
 
 ```toml
@@ -437,6 +439,8 @@ graph_backend = "relational"   # 缺省：既有递归 CTE（edges_for 语义）
 3. serve 配置 `[storage.postgres] graph_backend = "age"`。非超级用户会话无 `LOAD` 权限时，DBA 可设 `session_preload_libraries = 'age'` 免逐会话 LOAD（启动报错文案含此提示）。
 
 **数据口径（R-M23-2）**：`memory_edges` 表恒为 source of truth——AGE 图只是查询面镜像：serve 启动全量 rebuild 一次 + 边写路径同事务增量同步（`replace_edges` 内嵌钩子，表图同生共死）；**AGE 只供拓扑**——节点元数据（title/scope/type/status）实时自 memories 表装配（`update_memory`/`set_status` 改表即刻反映，无「陈旧至重启」窗口）。openCypher 文本无参数绑定通道，字符串值经转义拼接（`$` 美元转义防 `$$` 引用逃逸、NUL 拒绝）+ seed id 白名单——注入面在构造上闭死。
+
+**连接预算（DBA 面）**：`graph_backend = "age"` 时进程总连接 = `max_pool` + 2（AGE 专用小池 max 2 独立计量，与 M20 守卫连接语义并列）——PG 侧 `max_connections` 预算按此口径估。
 
 本地测试容器（`lingtai-age-test` @127.0.0.1:15434，env `LINGTAI_TEST_AGE_DSN`）：DockerHub 不可达环境走 GitHub 源码编译引导（pgvector:pg16 基镜像 + AGE `PG16/v1.5.0-rc0` make install；一次性引导产物在开发机 `/tmp/age-build/`，机器级步骤见项目记忆 `lingtai-pg-test-env`）。
 
