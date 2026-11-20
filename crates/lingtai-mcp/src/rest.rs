@@ -58,6 +58,30 @@ pub fn auth_headers(token: Option<&str>) -> reqwest::header::HeaderMap {
     hs
 }
 
+/// `/api/search` 的失败分级（M19 final review R-M19-6）：`Http` = 服务端
+/// 应答了非 2xx（携带状态码——调用方可分级处置：eval 仅把 400 查询语法
+/// 类失败降级为单查询 skip+计数，连接错 / 5xx 等其余失败仍硬中断）；
+/// `Transport` = 请求未达或应答不可解码（连接错等，恒硬失败）。转
+/// anyhow 时保持既有错误消息（`GET /api/search failed: {status}: {body}`）。
+#[derive(Debug)]
+pub enum SearchError {
+    /// HTTP 非 2xx 应答（4xx/5xx）
+    Http { status: StatusCode, body: String },
+    /// 传输/解码失败（context 沿 `GET /api/search` / `decode …` 既有口径）
+    Transport(anyhow::Error),
+}
+
+impl From<SearchError> for anyhow::Error {
+    fn from(e: SearchError) -> Self {
+        match e {
+            SearchError::Http { status, body } => {
+                anyhow::Error::msg(format!("GET /api/search failed: {status}: {body}"))
+            }
+            SearchError::Transport(e) => e,
+        }
+    }
+}
+
 /// 每次调用新建短生命周期客户端（M1 CLI 用量下无须连接池配置）；
 /// token 配置时经 `default_headers` 统一注入（M8-T2）。
 fn client_for(token: Option<&str>) -> reqwest::Client {
@@ -104,7 +128,27 @@ impl RestBackend {
         scope: Option<&str>,
         limit: usize,
     ) -> Result<Vec<MemoryDto>> {
-        let mut url = self.base.join("/api/search").context("join /api/search")?;
+        self.search_with_limit_graded(query, type_, scope, limit)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// [`search_with_limit`] 的失败分级形态：失败以 [`SearchError`] 透出
+    /// （`Http` 携状态码，调用方可按 400 / 5xx / 连接错差异化处置——
+    /// eval 的单查询降级判定走这里）；成功路径与错误消息（转 anyhow 后）
+    /// 与 [`search_with_limit`] 完全一致。
+    pub async fn search_with_limit_graded(
+        &self,
+        query: &str,
+        type_: Option<&str>,
+        scope: Option<&str>,
+        limit: usize,
+    ) -> std::result::Result<Vec<MemoryDto>, SearchError> {
+        let mut url = self
+            .base
+            .join("/api/search")
+            .context("join /api/search")
+            .map_err(SearchError::Transport)?;
         {
             let mut q = url.query_pairs_mut();
             q.append_pair("q", query);
@@ -121,15 +165,17 @@ impl RestBackend {
             .get(url)
             .send()
             .await
-            .context("GET /api/search")?;
+            .context("GET /api/search")
+            .map_err(SearchError::Transport)?;
         if !resp.status().is_success() {
             let (status, body) = read_err(resp).await;
-            bail!("GET /api/search failed: {status}: {body}");
+            return Err(SearchError::Http { status, body });
         }
         let parsed = resp
             .json::<SearchResponse>()
             .await
-            .context("decode /api/search response")?;
+            .context("decode /api/search response")
+            .map_err(SearchError::Transport)?;
         Ok(parsed.hits)
     }
 

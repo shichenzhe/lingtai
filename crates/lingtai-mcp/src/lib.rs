@@ -11,7 +11,7 @@ pub mod direct;
 pub mod rest;
 
 pub use direct::{DirectBackend, capture_event};
-pub use rest::{RestBackend, auth_headers};
+pub use rest::{RestBackend, SearchError, auth_headers};
 
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{ErrorData, Implementation, ServerCapabilities, ServerInfo};

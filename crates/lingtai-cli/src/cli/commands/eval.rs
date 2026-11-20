@@ -28,13 +28,20 @@
 //! 溯源块（source = "synth" | 文件路径）与 `probe_hits`（scope-prefix
 //! sanity 拆信号——只断「有命中时无越界」，空命中是 n/a 信息位，见
 //! [`scope_probe_verdict`]）。
+//!
+//! M19 final review（R-M19-6）：单查询 HTTP 400（tantivy 查询语法类——
+//! 自然问句含 `10:30` 被按 `字段:值` 解析）降级为 **skip+计数**（与
+//! 转换器「不造假」哲学同构：不虚构零分读数、也不整体中止无报告）——
+//! `dataset.skipped_queries` 计数 + stderr 一行汇总，跳过项不进
+//! recall/MRR 分母；仅 400 一类降级，连接错/5xx 仍硬失败（见
+//! [`eval_body`] 打分循环）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use lingtai_mcp::{AddMemoryRequest, MemoryBackend, RestBackend};
+use lingtai_mcp::{AddMemoryRequest, MemoryBackend, RestBackend, SearchError};
 
 use crate::output::formatter::format_table;
 
@@ -649,13 +656,16 @@ struct EvalReport {
 
 /// 数据集溯源块（M19 additive）：`source` = "synth"（`--suite` 生成）
 /// 或外部文件路径（`--dataset-file`）；`subsets` = 实际出现的子集名
-/// （首见序去重，见 [`subset_names`]）。
+/// （首见序去重，见 [`subset_names`]）。`skipped_queries`（M19 final
+/// review R-M19-6）= 查询语法类（HTTP 400）跳过的查询数——跳过项不进
+/// recall/MRR 分母；synth 查询恒安全，该字段恒 0。
 #[derive(Debug, serde::Serialize)]
 struct DatasetInfo {
     source: String,
     memories: usize,
     queries: usize,
     subsets: Vec<String>,
+    skipped_queries: u32,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -770,6 +780,21 @@ fn scope_prefix_state(ok: bool, probe_hits: usize) -> &'static str {
     }
 }
 
+/// stderr 的 skip 汇总行（R-M19-6）：`skipped N queries (HTTP 400,
+/// syntax-class; e.g. "…")`——首条示例按 char 截断（多字节问句不 panic；
+/// stdout 是数据通道，汇总行只走 stderr）。
+fn skip_summary_line(count: usize, first_example: &str) -> String {
+    const MAX_CHARS: usize = 60;
+    let example = if first_example.chars().count() <= MAX_CHARS {
+        first_example.to_string()
+    } else {
+        let mut s: String = first_example.chars().take(MAX_CHARS).collect();
+        s.push('…');
+        s
+    };
+    format!("skipped {count} queries (HTTP 400, syntax-class; e.g. \"{example}\")")
+}
+
 /// 评测本体（serve 已就绪）：播种 → 采纳注入（--adopt）→ 逐查询打分 →
 /// 指标 + 顺带断言。`source` = dataset.source（synth | 外部文件路径）。
 async fn eval_body(
@@ -829,28 +854,67 @@ async fn eval_body(
         }
     }
 
-    // 逐查询打分（limit = max k；返回序即排名）
+    // 逐查询打分（limit = max k；返回序即排名）。单查询 HTTP 400（tantivy
+    // QueryParser 把自然问句里的 `10:30` 按 `字段:值` 解析等**查询语法类**
+    // 失败，serve 端 400——见 error_response 的 is_query_syntax_error 分派）
+    // 降级为 skip+计数（R-M19-6 终审裁定）——与转换器「不造假」哲学同构：
+    // 不虚构零分读数、也不整体中止无报告；跳过项记 `dataset.skipped_queries`
+    // + stderr 一行汇总（首条示例），不进 recall/MRR 分母。降级面最小：
+    // **仅 400 一类**——连接错 / 5xx 等其余失败仍硬中断（eval 自起
+    // serve，5xx = 自身缺陷，静默吞掉反而掩盖回归）。
     let max_k = *ks.last().unwrap();
     let mut scored: Vec<ScoredCase> = Vec::with_capacity(dataset.cases.len());
-    for c in &dataset.cases {
-        let hits = backend
-            .search_with_limit(&c.query, None, None, max_k)
+    let mut skipped_idx: Vec<usize> = Vec::new();
+    for (i, c) in dataset.cases.iter().enumerate() {
+        let hits = match backend
+            .search_with_limit_graded(&c.query, None, None, max_k)
             .await
-            .with_context(|| format!("检索失败（query {:?}）", c.query))?;
+        {
+            Ok(hits) => hits,
+            Err(SearchError::Http { status, .. }) if status == reqwest::StatusCode::BAD_REQUEST => {
+                skipped_idx.push(i);
+                continue;
+            }
+            Err(e) => {
+                return Err(
+                    anyhow::Error::from(e).context(format!("检索失败（query {:?}）", c.query))
+                );
+            }
+        };
         scored.push(ScoredCase {
             subset: c.subset.clone(),
-            gold: c.gold.iter().map(|&i| ids[i].clone()).collect(),
+            gold: c.gold.iter().map(|&gi| ids[gi].clone()).collect(),
             ranked: hits.into_iter().map(|h| h.id).collect(),
         });
+    }
+    if !skipped_idx.is_empty() {
+        eprintln!(
+            "{}",
+            skip_summary_line(skipped_idx.len(), &dataset.cases[skipped_idx[0]].query)
+        );
     }
 
     // 顺带断言（R-M11-2 面）：任一词法查询 + `team:*` 前缀 → 命中全部
     // 落 team 子树（synth 路径语料四槽轮转保证非空，断言含非空）；
-    // 外部数据集无 lexical 子集时探针退用首条查询，只断「有命中时无
+    // 外部数据集无 lexical 子集时探针退用首条**未跳过**查询（400 语法类
+    // 查询重放必再 400——不能作探针，否则误报 FAIL），只断「有命中时无
     // 越界」——空命中是 n/a 信息而非 FAIL（M19 拆信号，probe_hits 记
     // 命中数）
-    let lexical_probe = dataset.cases.iter().find(|c| c.subset == SUBSET_LEXICAL);
-    let probe = lexical_probe.or_else(|| dataset.cases.first());
+    let not_skipped = |i: usize| !skipped_idx.contains(&i);
+    let lexical_probe = dataset
+        .cases
+        .iter()
+        .enumerate()
+        .find(|(i, c)| c.subset == SUBSET_LEXICAL && not_skipped(*i))
+        .map(|(_, c)| c);
+    let probe = lexical_probe.or_else(|| {
+        dataset
+            .cases
+            .iter()
+            .enumerate()
+            .find(|(i, _)| not_skipped(*i))
+            .map(|(_, c)| c)
+    });
     let (scope_prefix_ok, probe_hits) = match probe {
         Some(c) => match backend
             .search_with_limit(&c.query, None, Some("team:*"), 20)
@@ -914,6 +978,7 @@ async fn eval_body(
             memories: dataset.memories.len(),
             queries: dataset.cases.len(),
             subsets: subset_names(dataset),
+            skipped_queries: skipped_idx.len() as u32,
         },
     })
 }
@@ -1052,6 +1117,14 @@ fn print_table(report: &EvalReport) {
     if report.vectors == 0 && report.mode != "bm25" {
         println!(
             "# 注意：embedding 态但向量行数为 0——嵌入端点可能未生效，改写子集读数无混合增益意义"
+        );
+    }
+    // R-M19-6：跳过计数对表格读者可见（明细示例行在 stderr；JSON 走
+    // dataset.skipped_queries）
+    if report.dataset.skipped_queries > 0 {
+        println!(
+            "# 注意：{} 条查询被跳过（HTTP 400 查询语法类，不进指标分母；见 stderr 汇总行与 dataset.skipped_queries）",
+            report.dataset.skipped_queries
         );
     }
     let kcols: Vec<String> = report.k.iter().map(|k| format!("R@{k}")).collect();
@@ -1847,5 +1920,101 @@ mod tests {
             report.probe_hits, 2,
             "探针 = 首条查询，gold 恰落 team 槽 ×2"
         );
+        // R-M19-6 零漂移面：无冒号语法类查询 → 零跳过
+        assert_eq!(report.dataset.skipped_queries, 0);
+    }
+
+    // ---- M19 final review R-M19-6：单查询 400 skip+计数 ----
+
+    /// 汇总行格式：计数 + 首条示例按 char 截断（多字节问句不 panic）。
+    #[test]
+    fn skip_summary_line_format_and_truncation() {
+        let line = skip_summary_line(3, "What is the standup time at 10:30?");
+        assert_eq!(
+            line,
+            "skipped 3 queries (HTTP 400, syntax-class; e.g. \"What is the standup time at 10:30?\")"
+        );
+        // 超长示例截断到 60 chars + 省略号（char 边界——中文多字节安全）
+        let line = skip_summary_line(1, &"问题".repeat(80));
+        let shown = line
+            .split("e.g. \"")
+            .nth(1)
+            .and_then(|s| s.strip_suffix("\")"))
+            .expect("汇总行形状");
+        assert_eq!(shown.chars().count(), 61, "60 chars + 省略号");
+        assert!(shown.ends_with('…'));
+        assert!(line.starts_with("skipped 1 queries (HTTP 400, syntax-class;"));
+    }
+
+    /// 单查询 400 降级（R-M19-6 终审裁定，终审实测复现的形态）：自然
+    /// 英语问句含 `10:30` 时 tantivy QueryParser 按 `字段:值` 解析 →
+    /// `GET /api/search` 400。裁定落 **skip+计数** 而非纯文档——单查询
+    /// 400 不再整体退出（修复前 eval_body 无部分报告硬中断），与转换器
+    /// 「不造假」哲学同构；仅 400 降级（连接错/5xx 仍硬失败——降级面
+    /// 最小）。冒号问句放**首位**，顺带覆盖探针选择：探针须退用首条
+    /// **未跳过**查询（400 重放必再 400，否则误报 FAIL）。
+    ///
+    /// 英文 BM25 确定性沿用 bench fixture 口径：查询词仅在 gold 正文
+    /// 出现（小写逐字）→ 未跳过查询 top-k 恒为 gold，recall/MRR 可
+    /// 精确断言（1.0）。
+    const COLON_TIME_FIXTURE: &str = r#"{
+      "memories": [
+        {"id": "conv-9-s1-t1", "body": "[9:00 am on 5 May, 2024] Ada: the sourdough starter finally doubled overnight.", "tags": ["locomo", "session-1"]},
+        {"id": "conv-9-s1-t2", "body": "[9:00 am on 5 May, 2024] Ben: the harbor ferry departed late because of fog.", "tags": ["locomo", "session-1"]},
+        {"id": "conv-9-s1-t3", "body": "[9:00 am on 5 May, 2024] Ada: the balcony tomatoes need watering every morning.", "tags": ["locomo", "session-1"]}
+      ],
+      "queries": [
+        {"q": "What time did the ferry leave at 10:30 in the morning", "gold": ["conv-9-s1-t2"]},
+        {"q": "sourdough starter", "gold": ["conv-9-s1-t1"]},
+        {"q": "balcony tomatoes", "gold": ["conv-9-s1-t3"]}
+      ]
+    }"#;
+
+    /// e2e：含冒号时间问句的 fixture → eval 完整跑完 + skipped_queries=1
+    /// + 其余查询指标正常（跳过项不进 recall/MRR 分母）。
+    #[test]
+    fn colon_time_query_skipped_with_counter_rest_scored() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = fixture(&dir, "colon-time.json", COLON_TIME_FIXTURE);
+        let dataset = parse_dataset_file(&p).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // 修复前：首条查询 400 → run_eval 整体 Err（无部分报告）。
+        // 修复后：完整跑完，报告可断言。
+        let report = rt
+            .block_on(run_eval_with_bin(
+                &cli_exe(),
+                &dataset,
+                &ReportOrigin::External {
+                    path: p.display().to_string(),
+                },
+                &[1, 3],
+                None,
+                0,
+            ))
+            .unwrap();
+        // skip+计数：恰 1 条（首条冒号问句），queries 口径仍为数据集总数
+        assert_eq!(report.dataset.skipped_queries, 1);
+        assert_eq!(report.queries, 3, "queries = 数据集总数（含跳过）");
+        assert_eq!(report.dataset.queries, 3);
+        // 跳过项不进分母：all.n = 2（q2/q3 照常打分），非 3
+        assert_eq!(report.subsets.all.n, 2, "跳过项不进 recall/MRR 分母");
+        // 其余查询指标正常：查询词仅在 gold 正文 → top1 恒 gold
+        let r1 = report
+            .subsets
+            .all
+            .recall_by_k
+            .iter()
+            .find(|r| r.k == 1)
+            .unwrap();
+        assert!((r1.recall - 1.0).abs() < 1e-9, "实际 {}", r1.recall);
+        assert!(
+            (report.subsets.all.mrr - 1.0).abs() < 1e-9,
+            "实际 {}",
+            report.subsets.all.mrr
+        );
+        // 探针退用首条未跳过查询（q2 "sourdough starter"，gold 落
+        // team:eng 槽）——冒号问句不再把探针打成误报 FAIL
+        assert!(report.scope_prefix_ok, "探针应跳过 400 查询仍取到正常读数");
+        assert!(report.probe_hits >= 1, "探针在未跳过查询上应有命中");
     }
 }

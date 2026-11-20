@@ -343,7 +343,7 @@ lingtai eval --embedding-url http://127.0.0.1:11434/v1 --embedding-model bge-m3 
 
 **两子集的设计含义（R-M11-4）**：纯 BM25 态下**改写子集 recall ≈ 0 是设计使然**——它是"混合增益的零点"：同一 seed 跑两轮（无 `--embedding-*` vs 有），改写子集 recall 的差值就是**向量召回带来的净增益**；词法子集则验证关键词路径没有被混合融合（RRF、加权、精排）拖坏。框架自检已进 cargo 测试（`tests/eval_selfcheck.rs`：suite=10 纯 BM25 态，词法 recall ≥ 0.9 + 改写 ≤ 0.1 + 同 seed 指标逐字节复现）。
 
-**输出**：表格（缺省）或 `--json`（报告含 `suite/seed/adopt/mode/queries/corpus/vectors/k/subsets.{lexical,paraphrase,all}/scope_prefix_ok/probe_hits/dataset.{source,memories,queries,subsets}`；`adopt` = M17 `--adopt` 值，缺省 0）。M19 起 `dataset` 溯源块披露数据集来源——synth 路径 `dataset.source="synth"`；`--dataset-file` 路径 `dataset.source=文件路径` 且 `suite="external"`、`seed=0`（文件路径/不适用语义收编进 dataset 块，suite 回归 synth 套件名语义），`dataset.subsets` = 数据集实际出现的子集名（首见序去重）。`scope-prefix sanity` 三态（M19 拆信号）：`OK`（探针有命中且全落 team 子树）/ `n/a (probe hits: 0)`（探针零命中——空命中 ≠ 越界泄漏，无从断言；仅外部数据集可能出现）/ `FAIL`（有越界命中，或 synth 路径探针零命中——四槽轮转保证有成员，零命中即异常）；`probe_hits` 字段披露探针命中数。`mode = embedding(<model>)` 时若 `vectors = 0`，说明嵌入端点未真正生效（add 内联嵌入失败），改写子集读数没有增益意义——表格模式会给出提示行。
+**输出**：表格（缺省）或 `--json`（报告含 `suite/seed/adopt/mode/queries/corpus/vectors/k/subsets.{lexical,paraphrase,all}/scope_prefix_ok/probe_hits/dataset.{source,memories,queries,subsets,skipped_queries}`；`adopt` = M17 `--adopt` 值，缺省 0）。M19 起 `dataset` 溯源块披露数据集来源——synth 路径 `dataset.source="synth"`；`--dataset-file` 路径 `dataset.source=文件路径` 且 `suite="external"`、`seed=0`（文件路径/不适用语义收编进 dataset 块，suite 回归 synth 套件名语义），`dataset.subsets` = 数据集实际出现的子集名（首见序去重）。`scope-prefix sanity` 三态（M19 拆信号）：`OK`（探针有命中且全落 team 子树）/ `n/a (probe hits: 0)`（探针零命中——空命中 ≠ 越界泄漏，无从断言；仅外部数据集可能出现）/ `FAIL`（有越界命中，或 synth 路径探针零命中——四槽轮转保证有成员，零命中即异常）；`probe_hits` 字段披露探针命中数。`mode = embedding(<model>)` 时若 `vectors = 0`，说明嵌入端点未真正生效（add 内联嵌入失败），改写子集读数没有增益意义——表格模式会给出提示行。
 
 **调优指南：用 eval 对比配置效果**
 
@@ -419,7 +419,8 @@ lingtai eval --dataset-file <path.json> --k 3,5 --json
 ```
 
 - **文件 schema（单 JSON；确定性校验——重复 memory id / 悬空 gold / 空 gold / 坏 JSON 均带索引或行列位置报错，非法数据不进管线）**：`{"memories":[{"id","title?","body","tags?"}],"queries":[{"q","gold":[memory-id],"subset?"}]}`。gold 引用 memory id（加载时映射成语料下标，与 synth 走同一评测管线）；`--k`/`--json`/`--adopt`/`LINGTAI_EVAL_EXTRA_TOML`/`--embedding-*` 对外部数据集同样生效；subset 缺省 `all`，自定义子集名（如 LOCOMO 的 multi-hop）只计入 `all` 分列——词法/改写二分是 synth 专属构造，不套用外部基准。
-- **报告溯源**：此路径 `dataset.source=文件路径`、`suite="external"`、`seed=0`；`scope-prefix sanity` 只断「有命中时无越界」——外部集探针（首条查询 + `team:*` 前缀）零命中时报 `n/a (probe hits: 0)`，不误报 FAIL（synth 路径仍含非空断言，见本节「输出」段三态说明）。
+- **报告溯源**：此路径 `dataset.source=文件路径`、`suite="external"`、`seed=0`；`scope-prefix sanity` 只断「有命中时无越界」——外部集探针（首条**可执行**查询 + `team:*` 前缀）零命中时报 `n/a (probe hits: 0)`，不误报 FAIL（synth 路径仍含非空断言，见本节「输出」段三态说明）。
+- **单查询 400 skip（查询语法类）**：自然英语问句含 `10:30` 等冒号时间时，tantivy QueryParser 按 `字段:值` 解析 → `GET /api/search` 400。此类**单查询失败降级为 skip+计数**（与转换器「不造假」哲学同构：不虚构零分读数、也不整体中止无报告）——报告 `dataset.skipped_queries` 计数 + stderr 一行汇总（首条示例截断），跳过项不进 recall/MRR 分母；表格模式同步给提示行。降级面最小：**仅 400 一类**，连接错 / 5xx 等其余失败仍硬中断（eval 自起 serve，5xx = 自身缺陷，静默吞掉反而掩盖回归）。synth 查询恒安全（`skipped_queries` 恒 0），该机制读数只出现在外部数据集路径。
 
 **两基准转换（离线一次性，转换脚本零网络；数据源与镜像细节见脚本文件头注释）**：
 
@@ -429,7 +430,7 @@ cargo run -p lingtai-cli --example convert_bench -- longmemeval <longmemeval_ora
 lingtai eval --dataset-file <out.json> --k 3,5 --json
 ```
 
-- **LOCOMO**（ACL 2024）：官方 `data/locomo10.json`（GitHub `snap-research/locomo`；schema 已对照实测核对）——会话轮次 → memory（id 锚 `dia_id`），QA evidence → gold（无证据/悬空引用跳过并计数，**不造假 gold**）；category → subset（1=multi-hop、5=adversarial 官方代码消歧，2/3/4 保守记 cat2/3/4）。真实 locomo10.json 全量离线实跑：5882 memories / 1973 queries（跳过 13 条无证据/悬空，与原始 1986 QA 对账吻合）。
+- **LOCOMO**（ACL 2024）：官方 `data/locomo10.json`（GitHub `snap-research/locomo`；schema 已对照实测核对）——会话轮次 → memory（id 锚 `dia_id`），QA evidence → gold（无证据/悬空引用跳过并计数，**不造假 gold**）；category → subset（1=multi-hop、5=adversarial 官方代码消歧，2/3/4 保守记 cat2/3/4）。真实 locomo10.json 全量离线转换——**转换器级对账（非 eval 实跑）**：5882 memories / 1973 queries（跳过 13 条无证据/悬空，与原始 1986 QA 对账吻合）。
 - **LongMemEval**（ICLR 2025）：HF `xiaowu0162/longmemeval-cleaned`——gold 优先轮级 `has_answer: true` 证据（官方明示的 turn-level recall 锚点），退化为证据会话全部轮；两者皆无（abstention 题）跳过计数。**schema 对照官方仓库 README「Dataset Format」编写，官方样本未实测**（本机 HF 直连不可达——真数据实跑见下「人工待办」）。
 - **会话级退化 gold 的 recall 上限注记**：无轮级证据的 LongMemEval 题目 gold = 证据会话**全部轮次**（可达数十条），recall@k 分子受 `min(k, |gold|)` 钳制——|gold|=30 时 recall@5 上限 5/30≈0.17，读数低是 gold 粒度使然、不是检索差；跨方案对比必须同 gold 粒度横比（轮级 `has_answer` 优先正是为尽量规避此退化）。
 - 转换脚本单测：`cargo test -p lingtai-cli --examples`（cargo 对 example 目标裸 `cargo test` 只编译不执行——单独命令进门，M19 起为验证必跑项）。
@@ -447,7 +448,10 @@ lingtai eval --dataset-file locomo.json      --k 3,5,10 --json > /tmp/locomo-bm2
 lingtai eval --dataset-file longmemeval.json --k 3,5,10 --json > /tmp/lme-bm25.json
 ```
 
-两基准的基线数字（纯 BM25 / 混合检索两态）待人工实跑后补记于此。
+两基准的基线数字（纯 BM25 / 混合检索两态）待人工实跑后补记于此。补数字时须并注两条读数语义边界（口径差，非检索缺陷）：
+
+- **会话级退化 gold 的 recall 上限**（见上节注记）：LongMemEval 无轮级证据题目 gold = 整会话全部轮，recall@k 受 `min(k, |gold|)` 钳制。
+- **英文语料大小写敏感**：索引 jieba 分词无 LowerCaser，问句句首 `What` 对正文小写 `what` 不命中——英文基准横比读数系统性偏低；与其他方案（多数做了大小写归一）对比时须意识到这一口径差。
 
 ## 运营统计（M7）
 
