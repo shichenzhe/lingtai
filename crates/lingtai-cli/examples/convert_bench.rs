@@ -3,7 +3,7 @@
 //!
 //! ```bash
 //! cargo run -p lingtai-cli --example convert_bench -- <locomo|longmemeval> <in.json> <out.json>
-//! # 产物直接喂：lingtai eval --dataset-file <out.json> --k 3 5 --json
+//! # 产物直接喂：lingtai eval --dataset-file <out.json> --k 3,5 --json
 //! ```
 //!
 //! ## 数据源（下载好的原始 JSON 作为输入；本脚本零网络）

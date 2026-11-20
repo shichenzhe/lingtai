@@ -414,7 +414,7 @@ eval 的价值在于**同 seed、同数据、只变一个配置维度**的 A/B �
 eval 支持外部基准数据集（LOCOMO / LongMemEval 形态）——检索质量首次有**外部锚点**：synth 套件是构造数据、考相对回归；公开基准的读数可与论文/他人方案横比。v1 口径 = **检索对齐**（gold 证据召回的 recall@k / MRR，不做答案生成评分——那是 RAG-eval，远期）。
 
 ```bash
-lingtai eval --dataset-file <path.json> --k 3 5 --json
+lingtai eval --dataset-file <path.json> --k 3,5 --json
 # 与 --suite 互斥（同给报错）；缺省两不给 = synth-zh-100（零漂移）
 ```
 
@@ -426,7 +426,7 @@ lingtai eval --dataset-file <path.json> --k 3 5 --json
 ```bash
 cargo run -p lingtai-cli --example convert_bench -- locomo <locomo10.json> <out.json>
 cargo run -p lingtai-cli --example convert_bench -- longmemeval <longmemeval_oracle.json> <out.json>
-lingtai eval --dataset-file <out.json> --k 3 5 --json
+lingtai eval --dataset-file <out.json> --k 3,5 --json
 ```
 
 - **LOCOMO**（ACL 2024）：官方 `data/locomo10.json`（GitHub `snap-research/locomo`；schema 已对照实测核对）——会话轮次 → memory（id 锚 `dia_id`），QA evidence → gold（无证据/悬空引用跳过并计数，**不造假 gold**）；category → subset（1=multi-hop、5=adversarial 官方代码消歧，2/3/4 保守记 cat2/3/4）。真实 locomo10.json 全量离线实跑：5882 memories / 1973 queries（跳过 13 条无证据/悬空，与原始 1986 QA 对账吻合）。
@@ -443,12 +443,11 @@ lingtai eval --dataset-file <out.json> --k 3 5 --json
 #    LongMemEval: https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned
 #                 -> longmemeval_oracle.json
 # 2) 转换（上节命令）   3) 跑基线：
-lingtai eval --dataset-file locomo.json      --k 3 5 10 --json > /tmp/locomo-bm25.json
-lingtai eval --dataset-file longmemeval.json --k 3 5 10 --json > /tmp/lme-bm25.json
+lingtai eval --dataset-file locomo.json      --k 3,5,10 --json > /tmp/locomo-bm25.json
+lingtai eval --dataset-file longmemeval.json --k 3,5,10 --json > /tmp/lme-bm25.json
 ```
 
 两基准的基线数字（纯 BM25 / 混合检索两态）待人工实跑后补记于此。
-
 
 ## 运营统计（M7）
 
