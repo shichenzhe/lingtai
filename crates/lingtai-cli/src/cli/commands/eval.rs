@@ -874,7 +874,25 @@ async fn fetch_vectors(backend: &RestBackend) -> u64 {
 /// 数据集由调用方构造（synth [`gen_dataset`] / 外部 [`parse_dataset_file`]
 /// 二选一，M19）；`label` 回填 report.suite（synth 套件名 / 外部文件
 /// 路径），`seed_report` 回填 report.seed（外部数据集不适用 seed → 0）。
+/// serve 子进程 = 自身二进制（生产路径零漂移）；测试注入见
+/// [`run_eval_with_bin`]。
 async fn run_eval(
+    dataset: &Dataset,
+    label: &str,
+    ks: &[usize],
+    embedding: Option<(&str, &str)>,
+    seed_report: u64,
+    adopt: u32,
+) -> Result<EvalReport> {
+    let bin: PathBuf = std::env::current_exe().context("定位 lingtai 二进制")?;
+    run_eval_with_bin(&bin, dataset, label, ks, embedding, seed_report, adopt).await
+}
+
+/// [`run_eval`] 的二进制注入形态（M19 Task 2）：serve 子进程路径由调用方
+/// 给出——生产走 [`run_eval`]（current_exe）；单元测试内 current_exe 是
+/// libtest 壳非 CLI，注入真二进制以复用同一评测全流程。
+async fn run_eval_with_bin(
+    bin: &Path,
     dataset: &Dataset,
     label: &str,
     ks: &[usize],
@@ -891,8 +909,7 @@ async fn run_eval(
         serve_toml(&work.path().join("data"), port, embedding),
     )?;
 
-    let bin: PathBuf = std::env::current_exe().context("定位 lingtai 二进制")?;
-    let mut child = tokio::process::Command::new(&bin)
+    let mut child = tokio::process::Command::new(bin)
         .args(["serve", "--config"])
         .arg(&cfg_path)
         .stderr(std::fs::File::create(&log_path)?)
@@ -1491,5 +1508,141 @@ mod tests {
             r#"{"memories":[{"id":"m1","body":"b"}],"queries":[{"q":"x","gold":["m1"],"subset":""}]}"#,
         );
         assert!(msg.contains("queries[0].subset"), "空串 subset：{msg}");
+    }
+
+    // ---- M19 Task 2：公开基准 fixture（转换脚本输出的最小形态） ----
+
+    /// 内嵌 fixture：`examples/convert_bench.rs`（LOCOMO 形态）输出的最小
+    /// 样本——2 会话 × 3 轮 = 6 memory、4 query（multi-hop 跨会话 gold ×2 +
+    /// 单会话 gold ×2，subset = LOCOMO category 名）。**英文且查询词仅在
+    /// gold 正文出现**（小写逐字）：纯 BM25 下 top-k 恒为 gold（含 gold 的
+    /// 文档必被 OR 词项命中、其余文档零词项命中不进结果），recall/MRR 可
+    /// 精确断言（索引 jieba 分词无 LowerCaser——大小写敏感，查询词全取
+    /// 正文中小写形态）。
+    const BENCH_DATASET_FIXTURE: &str = r#"{
+      "memories": [
+        {"id": "conv-42-s1-t1", "body": "[2:00 pm on 3 March, 2024] Janet: I finally finished the stained glass lampshade for the community art fair.", "tags": ["locomo", "session-1"]},
+        {"id": "conv-42-s1-t2", "body": "[2:00 pm on 3 March, 2024] Peter: Congratulations! The greenhouse tomatoes are ripening early this spring.", "tags": ["locomo", "session-1"]},
+        {"id": "conv-42-s1-t3", "body": "[2:00 pm on 3 March, 2024] Janet: The pottery class at the kiln studio starts Thursday evening.", "tags": ["locomo", "session-1"]},
+        {"id": "conv-42-s2-t1", "body": "[10:00 am on 20 April, 2024] Peter: We won the regatta! The sailing club trophy is ours.", "tags": ["locomo", "session-2"]},
+        {"id": "conv-42-s2-t2", "body": "[10:00 am on 20 April, 2024] Janet: Remember the stained glass lampshade? It sold at the art fair for ninety dollars.", "tags": ["locomo", "session-2"]},
+        {"id": "conv-42-s2-t3", "body": "[10:00 am on 20 April, 2024] Peter: The greenhouse tomatoes won first prize at the county show.", "tags": ["locomo", "session-2"]}
+      ],
+      "queries": [
+        {"q": "stained glass lampshade", "gold": ["conv-42-s1-t1", "conv-42-s2-t2"], "subset": "multi-hop"},
+        {"q": "pottery class kiln", "gold": ["conv-42-s1-t3"], "subset": "cat2"},
+        {"q": "sailing regatta trophy", "gold": ["conv-42-s2-t1"], "subset": "cat3"},
+        {"q": "greenhouse tomatoes", "gold": ["conv-42-s1-t2", "conv-42-s2-t3"], "subset": "multi-hop"}
+      ]
+    }"#;
+
+    /// fixture 文件 → loader：形态与映射（跨会话 gold 下标 / subset 透传 /
+    /// tags 透传），为 e2e 用例的前置断言。
+    #[test]
+    fn bench_fixture_maps_through_dataset_loader() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = fixture(&dir, "bench-fixture.json", BENCH_DATASET_FIXTURE);
+        let d = parse_dataset_file(&p).unwrap();
+        assert_eq!(d.memories.len(), 6);
+        assert_eq!(d.cases.len(), 4);
+        // id 形态（转换脚本 <conv>-s<session>-t<turn>）+ tags 透传
+        assert_eq!(d.memories[0].tags, vec!["locomo", "session-1"]);
+        assert!(
+            d.memories[0]
+                .body
+                .starts_with("[2:00 pm on 3 March, 2024] Janet:")
+        );
+        // 跨会话 gold：q1 = m0（session 1）+ m4（session 2）；q4 = m1 + m5
+        assert_eq!(d.cases[0].gold, vec![0, 4], "跨会话 gold（multi-hop）");
+        assert_eq!(d.cases[3].gold, vec![1, 5], "跨会话 gold（multi-hop）");
+        // 单会话 gold
+        assert_eq!(d.cases[1].gold, vec![2]);
+        assert_eq!(d.cases[2].gold, vec![3]);
+        // subset 透传（LOCOMO category 名；非 lexical/paraphrase 名仅计入 all）
+        let subsets: Vec<&str> = d.cases.iter().map(|c| c.subset.as_str()).collect();
+        assert_eq!(subsets, vec!["multi-hop", "cat2", "cat3", "multi-hop"]);
+    }
+
+    /// 单元测试内定位真 CLI 二进制：`current_exe` 是测试壳
+    /// （target/{debug,release}/deps/lingtai-<hash>），真二进制在其上级
+    /// 目录（cargo 布局；`CARGO_BIN_EXE_*` 仅集成测试可见）。不存在 =
+    /// 以完整 `cargo test -p lingtai-cli` 跑（集成测试目标连带构建真二进制）。
+    fn cli_exe() -> std::path::PathBuf {
+        let exe = std::env::current_exe().expect("current_exe");
+        let bin = exe
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("测试壳位于 deps/ 下两级")
+            .join("lingtai");
+        assert!(
+            bin.exists(),
+            "未找到真 CLI 二进制 {}（用完整 cargo test -p lingtai-cli 跑，勿 --bin 缩围）",
+            bin.display()
+        );
+        bin
+    }
+
+    /// 端到端（M19 Task 2）：fixture 文件 → parse_dataset_file → 临时
+    /// serve 种入 → recall 计算通路 → 英文 BM25 命中。查询词仅在 gold
+    /// 正文出现 ⇒ 纯 BM25 下结果集恰为 gold 集：all recall@3 = 1.0、
+    /// recall@1 = (0.5+1+1+0.5)/4 = 0.75、MRR = 1.0（top1 恒 gold）。
+    #[test]
+    fn bench_fixture_end_to_end_temp_serve_bm25_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = fixture(&dir, "bench-fixture.json", BENCH_DATASET_FIXTURE);
+        let dataset = parse_dataset_file(&p).unwrap();
+        let label = p.display().to_string();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let report = rt
+            .block_on(run_eval_with_bin(
+                &cli_exe(),
+                &dataset,
+                &label,
+                &[1, 3],
+                None,
+                0,
+                0,
+            ))
+            .unwrap();
+        assert_eq!(report.suite, label, "外部数据集 label = 文件路径");
+        assert_eq!(report.seed, 0, "外部数据集不适用 seed");
+        assert_eq!(report.mode, "bm25");
+        assert_eq!(report.corpus, 6);
+        assert_eq!(report.queries, 4);
+        assert_eq!(report.vectors, 0);
+        // 非法子集名（multi-hop/cat2/cat3）不计入 lexical/paraphrase，仅 all
+        assert_eq!(report.subsets.lexical.n, 0);
+        assert_eq!(report.subsets.paraphrase.n, 0);
+        assert_eq!(report.subsets.all.n, 4);
+        let r1 = report
+            .subsets
+            .all
+            .recall_by_k
+            .iter()
+            .find(|r| r.k == 1)
+            .unwrap();
+        assert!(
+            (r1.recall - 0.75).abs() < 1e-9,
+            "recall@1（实际 {}）",
+            r1.recall
+        );
+        let r3 = report
+            .subsets
+            .all
+            .recall_by_k
+            .iter()
+            .find(|r| r.k == 3)
+            .unwrap();
+        assert!(
+            (r3.recall - 1.0).abs() < 1e-9,
+            "英文 BM25 应全命中（实际 {}）",
+            r3.recall
+        );
+        assert!(
+            (report.subsets.all.mrr - 1.0).abs() < 1e-9,
+            "top1 恒 gold（实际 {}）",
+            report.subsets.all.mrr
+        );
+        assert!(report.scope_prefix_ok, "team:* 前缀顺带断言");
     }
 }
