@@ -22,8 +22,9 @@ use anyhow::Context as _;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::backend::{
-    AclRow, GenCacheRow, ReplaceKind, Role, ScopeSel, ScopeView, StatsCounts, StoreBackend,
-    TimeRange, TranscriptUpsert, UserRecord, VersionRow, ensure_acl_input, ensure_user_exists,
+    AclRow, Edge, GenCacheRow, NewEdge, ReplaceKind, Role, ScopeSel, ScopeView, StatsCounts,
+    StoreBackend, TimeRange, TranscriptUpsert, UserRecord, VersionRow, canonical_edge,
+    ensure_acl_input, ensure_edge_hops, ensure_edge_input, ensure_edge_scopes, ensure_user_exists,
 };
 use crate::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
@@ -76,8 +77,10 @@ const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tag
 
 /// 当前 schema 版本（`PRAGMA user_version`）。v9 为 M16 的 PG 专属
 /// pg_search 索引（SQLite 跳号、`user_version` 不经过 9）；v10（M18，
-/// spec §12.14）transcripts owner 列——两后端版本号自此重新对齐为 10。
-pub const SCHEMA_VERSION: i64 = 10;
+/// spec §12.14）transcripts owner 列——两后端版本号自此重新对齐为 10；
+/// v11（M21，spec §12.17）memory_edges 边表（无向边 canonical 存储序，
+/// R-M21-1）。
+pub const SCHEMA_VERSION: i64 = 11;
 
 /// 缺省向量维度（R-M3-6：bge-m3 口径 1024）。sqlite-vec vec0 表按
 /// open 时的 dims 建（[`SqliteStore::open_with_dims`]）；既有表的维度
@@ -232,6 +235,25 @@ fn v10_indexes_missing(conn: &Connection) -> anyhow::Result<bool> {
     )?;
     Ok(n < 2)
 }
+
+/// v11 迁移（M21，spec §12.17，R-M21-1，与 PG `MIGRATE_V11` 语义等价）：
+/// memory↔memory 无向边表——`(src_id, dst_id)` 主键（**canonical 存储
+/// 序：字典序小者为 src**，`canonical_edge` 归一后写入，防 A→B/B→A
+/// 双向重复）、weight CHECK（`> 0 AND <= 1`，库级兜住 DAO 之外的
+/// 直写）、`idx_edges_dst` dst 侧索引（seed 双向命中走索引，PK 吃
+/// src 侧）。纯增量表：缺省世界无边数据，既有路径零查询变化（零漂移）。
+/// `IF NOT EXISTS` 幂等（迁移链步与自愈重放共用）。
+const MIGRATE_V11: &str = "
+CREATE TABLE IF NOT EXISTS memory_edges (
+  src_id    TEXT NOT NULL,
+  dst_id    TEXT NOT NULL,
+  weight    REAL NOT NULL CHECK (weight > 0 AND weight <= 1),
+  reason    TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (src_id, dst_id)
+);
+CREATE INDEX IF NOT EXISTS idx_edges_dst ON memory_edges(dst_id);
+";
 
 /// SQLite 底账（[`StoreBackend`] 实现）。单连接 + Mutex 串行化访问；
 /// 句柄可廉价克隆（[`Arc`] 共享同一连接），trait 桥接以此把工作移进
@@ -391,7 +413,8 @@ impl SqliteStore {
     /// 向量迁 sqlite-vec vec0 虚拟表；v6：scope_acl 权限表；v7：gen_cache
     /// 生成物缓存表；v8：users 用户账号表；v10：transcripts owner 列 +
     /// 唯一索引换代为 (owner, machine, session_id)——v9 为 PG 专属
-    /// pg_search，SQLite 跳号），最后把版本推进到
+    /// pg_search，SQLite 跳号；v11：memory_edges 边表（M21 无向边）），
+    /// 最后把版本推进到
     /// [`SCHEMA_VERSION`]。dims 取 [`DEFAULT_DIMS`]（1024）。
     pub fn open(path: &Path) -> anyhow::Result<SqliteStore> {
         Self::open_with_dims(path, DEFAULT_DIMS)
@@ -517,6 +540,23 @@ impl SqliteStore {
                  自愈重放 v10 补齐（M18）"
             );
             migrate_v10(&conn).context("self-heal recreate transcripts.owner")?;
+        }
+        if version < 11 {
+            // M21（spec §12.17）：memory_edges 边表（无向边 canonical 序）
+            conn.execute_batch(MIGRATE_V11)
+                .context("migrate to v11 (memory_edges)")?;
+        } else if !table_exists(&conn, "memory_edges")? {
+            // M21：memory_edges 自愈（M10-TA4 教义）：`user_version=11` 已
+            // 记账但表缺失（DROP 后重启——边表被误删或手工清理）→ info
+            // 日志 + 补建**空表**（MIGRATE_V11 幂等 DDL，表 + 索引同批）。
+            // 边数据不恢复：link pass 幂等全换可重扫重建（表是结构，边是
+            // 可再生产物）；edges DAO 随即可用。
+            tracing::info!(
+                "memory_edges 表缺失（user_version=11 已记账）：自愈补建空边表，\
+                 既有边不恢复、link pass 重扫可重建（M21）"
+            );
+            conn.execute_batch(MIGRATE_V11)
+                .context("self-heal recreate memory_edges")?;
         }
         let dims = resolve_vec_dims(&conn, dims)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -1699,6 +1739,91 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    // ---- M21（spec §12.17）：memory_edges DAO（trait 面 docs 见
+    // [`StoreBackend::edges_for`] 等三法；与 pg.rs 语义等价，dual_tests
+    // 参数化锁定） ----
+
+    /// 邻居边查询：递归 CTE 下推（SQLite 3.8.3+ `WITH RECURSIVE`，与 PG
+    /// 同语法交集——R-M21-6 双后端等价）。seed = 触达种子集的边
+    /// （depth 1，两侧 `IN` 动态占位）；walk 按端点接续扩展（`depth <
+    /// hops` 钳制终止——UNION 行级去重消环的重入行，环不死循环由深度
+    /// 上界保证）；末端 JOIN 回 memory_edges 取边负载、DISTINCT 去重
+    /// 边集，`(src_id, dst_id)` 升序确定性返回。hops 已归一 1..=2
+    /// （u32 字面内插，无注入面）；空种子集不触库（零漂移）。
+    pub(crate) fn edges_for(&self, ids: &[String], hops: u32) -> anyhow::Result<Vec<Edge>> {
+        ensure_edge_hops(hops)?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let sql = format!(
+            "WITH RECURSIVE seed(a, b) AS (
+               SELECT src_id, dst_id FROM memory_edges
+               WHERE src_id IN ({placeholders}) OR dst_id IN ({placeholders})
+             ), walk(a, b, depth) AS (
+               SELECT a, b, 1 FROM seed
+               UNION
+               SELECT e.src_id, e.dst_id, w.depth + 1
+               FROM memory_edges e JOIN walk w ON e.src_id = w.b OR e.dst_id = w.b
+               WHERE w.depth < {hops}
+             )
+             SELECT DISTINCT me.src_id, me.dst_id, me.weight, me.reason, me.created_at
+             FROM walk JOIN memory_edges me ON me.src_id = walk.a AND me.dst_id = walk.b
+             ORDER BY me.src_id, me.dst_id"
+        );
+        // 绑定序：src 侧 IN 全量 + dst 侧 IN 全量（占位出现序）
+        let mut bind: Vec<&str> = Vec::with_capacity(ids.len() * 2);
+        bind.extend(ids.iter().map(String::as_str));
+        bind.extend(ids.iter().map(String::as_str));
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind), row_to_edge)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 同 src 边集全换：单事务内 scope 校验（[`ensure_edge_scopes`]，
+    /// R-M21-5）→ 按端点删旧（canonical 序下 src 可能落在 dst 列）→
+    /// canonical 归一插入新集（幂等：同参重跑同结果）。
+    pub(crate) fn replace_edges(&self, src_id: &str, edges: &[NewEdge]) -> anyhow::Result<()> {
+        ensure_edge_input(src_id, edges)?;
+        let mut conn = self.inner.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        // 端点 scope 预取（同事务快照：校验与写入间无并发改写窗口）
+        let mut endpoints: Vec<&str> = Vec::with_capacity(edges.len() + 1);
+        endpoints.push(src_id);
+        endpoints.extend(edges.iter().map(|e| e.dst_id.as_str()));
+        let scopes = fetch_scope_map(&tx, &endpoints)?;
+        ensure_edge_scopes(src_id, edges, |id| scopes.get(id).cloned())
+            .map_err(anyhow::Error::new)?;
+        tx.execute(
+            "DELETE FROM memory_edges WHERE src_id = ?1 OR dst_id = ?1",
+            params![src_id],
+        )
+        .context("delete touching edges (replace_edges)")?;
+        let now = now_rfc3339();
+        for e in edges {
+            let (s, d) = canonical_edge(src_id, &e.dst_id);
+            tx.execute(
+                "INSERT INTO memory_edges (src_id, dst_id, weight, reason, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![s, d, e.weight, e.reason, now],
+            )
+            .context("insert edge (replace_edges)")?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 删触达 `id` 的全部边（级联清理口，R-M21-5），返回删除行数。
+    pub(crate) fn delete_edges_touching(&self, id: &str) -> anyhow::Result<u64> {
+        let conn = self.inner.conn.lock().unwrap();
+        let n = conn.execute(
+            "DELETE FROM memory_edges WHERE src_id = ?1 OR dst_id = ?1",
+            params![id],
+        )?;
+        u64::try_from(n).context("edges deleted count overflow")
+    }
+
     /// 追加事件（payload 序列化为 JSON 字符串），返回生成的 ULID id。
     pub(crate) fn append_event(&self, e: &NewEvent) -> anyhow::Result<String> {
         let id = new_ulid();
@@ -2259,6 +2384,27 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.latest_event_payloads(&kinds)).await
     }
 
+    // ---- M21（spec §12.17）：memory_edges 三法桥接 ----
+
+    async fn edges_for(&self, ids: &[String], hops: u32) -> anyhow::Result<Vec<Edge>> {
+        let store = self.clone();
+        let ids = ids.to_vec();
+        on_blocking_pool(move || store.edges_for(&ids, hops)).await
+    }
+
+    async fn replace_edges(&self, src_id: &str, edges: &[NewEdge]) -> anyhow::Result<()> {
+        let store = self.clone();
+        let src_id = src_id.to_string();
+        let edges = edges.to_vec();
+        on_blocking_pool(move || store.replace_edges(&src_id, &edges)).await
+    }
+
+    async fn delete_edges_touching(&self, id: &str) -> anyhow::Result<u64> {
+        let store = self.clone();
+        let id = id.to_string();
+        on_blocking_pool(move || store.delete_edges_touching(&id)).await
+    }
+
     async fn snapshot_to(&self, dst: &Path) -> anyhow::Result<()> {
         let store = self.clone();
         let dst = dst.to_path_buf();
@@ -2287,6 +2433,49 @@ fn fetch_memory(conn: &Connection, id: &str) -> anyhow::Result<Option<Memory>> {
     )
     .optional()
     .map_err(Into::into)
+}
+
+/// memory_edges 行 → [`Edge`]（M21；列序与 [`SqliteStore::edges_for`] 的
+/// SELECT 对应）。created_at TEXT RFC3339 → `DateTime<Utc>`：自产物解析
+/// 必成，坏行按转换错误上抛不静默（fail-closed——边表被外部工具写脏时
+/// 炸在读取处，明确报错铁则）。
+fn row_to_edge(r: &rusqlite::Row<'_>) -> rusqlite::Result<Edge> {
+    let created: String = r.get(4)?;
+    let created_at = chrono::DateTime::parse_from_rfc3339(&created)
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
+        })?
+        .with_timezone(&chrono::Utc);
+    Ok(Edge {
+        src_id: r.get(0)?,
+        dst_id: r.get(1)?,
+        weight: r.get(2)?,
+        reason: r.get(3)?,
+        created_at,
+    })
+}
+
+/// 批量预取 id → scope 映射（M21，[`SqliteStore::replace_edges`] 的端点
+/// scope 校验输入；单条 `IN` 查询防 N+1）。空集空 map。
+fn fetch_scope_map(
+    conn: &Connection,
+    ids: &[&str],
+) -> anyhow::Result<std::collections::HashMap<String, String>> {
+    if ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let placeholders = vec!["?"; ids.len()].join(",");
+    let sql = format!("SELECT id, scope FROM memories WHERE id IN ({placeholders})");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut map = std::collections::HashMap::with_capacity(ids.len());
+    for row in rows {
+        let (k, v) = row?;
+        map.insert(k, v);
+    }
+    Ok(map)
 }
 
 /// 计数分布 JSON 对象（`{k: n}`，[`SqliteStore::stats_counts`] 的 pivot
@@ -2743,6 +2932,122 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(got.content, "自愈前的存量");
+    }
+
+    // ---- M21（spec §12.17）：memory_edges（DAO 行为双后端等价由 pg.rs
+    // dual_tests 参数化锁定；此处覆盖 sqlite 专属面：级联零残留 + 自愈） ----
+
+    /// ⑦ 物理清理记忆后 edges 触联零残留：记忆行物理 DELETE（DAO 无删除
+    /// 口——经 SQL，R-M21-5 级联挂点语义）后 `delete_edges_touching` 清
+    /// 尽触达边，返回行数精确、无残留（_edges_count 直查锚定）。链构造
+    /// 用累积邻域形态（replace_edges 触达端全换——后写节点带回边，链
+    /// 逐节生长且 B 恒为中间节点，与 id 相对序无关）。
+    #[test]
+    fn edges_cascade_zero_residue_after_physical_delete() {
+        let s = tmp_store();
+        let a = s.add_memory(&nm("级联锚甲")).unwrap();
+        let b = s.add_memory(&nm("级联锚乙")).unwrap();
+        let c = s.add_memory(&nm("级联锚丙")).unwrap();
+        let d = s.add_memory(&nm("级联锚丁")).unwrap();
+        s.replace_edges(&b.id, &[new_edge(&a.id, 0.6), new_edge(&c.id, 0.5)])
+            .unwrap();
+        s.replace_edges(&c.id, &[new_edge(&b.id, 0.5), new_edge(&d.id, 0.4)])
+            .unwrap();
+        assert_eq!(
+            _edges_count(&s),
+            3,
+            "前置：链 a-b-c-d 三条边（B 居中触达两条）"
+        );
+        // 物理清理 B（版本链先行清 FK，pg.rs bm25 可见性用例同款形态）
+        {
+            let conn = s.inner.conn.lock().unwrap();
+            conn.execute(
+                "DELETE FROM memory_versions WHERE memory_id = ?1",
+                params![b.id],
+            )
+            .unwrap();
+            conn.execute("DELETE FROM memories WHERE id = ?1", params![b.id])
+                .unwrap();
+        }
+        // 级联清理口：B 触达 (a,b) 与 (b,c) 两条
+        let n = s.delete_edges_touching(&b.id).unwrap();
+        assert_eq!(n, 2, "触达 B 的边恰两条被清");
+        assert_eq!(_edges_count(&s), 1, "仅存 (c,d) 边");
+        let remain = s
+            .edges_for(&[a.id.clone(), c.id.clone(), d.id.clone()], 2)
+            .unwrap();
+        assert_eq!(remain.len(), 1, "零残留：只剩不触 B 的边");
+        let (cs, cd) = canonical_edge(&c.id, &d.id);
+        assert_eq!(
+            (remain[0].src_id.as_str(), remain[0].dst_id.as_str()),
+            (cs.as_str(), cd.as_str()),
+            "幸存边为 (c,d)"
+        );
+        // 幂等：重复清理 0 行
+        assert_eq!(s.delete_edges_touching(&b.id).unwrap(), 0);
+    }
+
+    /// ⑧ 迁移自愈：`user_version=11` 已记账但 memory_edges 被 DROP →
+    /// 重开补建（表 + idx_edges_dst 同批）；版本不重拨；补建后 DAO 可写
+    /// （空表重建，既有边不恢复——教义同 scope_acl/gen_cache 先例）。
+    #[test]
+    fn v11_self_heal_recreates_dropped_edges_table() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        {
+            let s = SqliteStore::open(f.path()).unwrap();
+            let v: i64 = {
+                let c = s.inner.conn.lock().unwrap();
+                c.query_row("PRAGMA user_version", [], |r| r.get(0))
+                    .unwrap()
+            };
+            assert_eq!(v, SCHEMA_VERSION, "前置：新库直开即 v11");
+            let c = s.inner.conn.lock().unwrap();
+            c.execute_batch("DROP TABLE memory_edges;").unwrap();
+        }
+        let s2 = SqliteStore::open(f.path()).unwrap();
+        {
+            let c = s2.inner.conn.lock().unwrap();
+            let n: i64 = c
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE name IN \
+                     ('memory_edges', 'idx_edges_dst')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 2, "自愈应补建表与索引");
+            let v: i64 = c
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, SCHEMA_VERSION, "自愈不得重拨版本");
+        }
+        // 补建后 DAO 可写可读（空表形态，canonical 序锚定）
+        let x = s2.add_memory(&nm("自愈后锚甲")).unwrap();
+        let y = s2.add_memory(&nm("自愈后锚乙")).unwrap();
+        s2.replace_edges(&x.id, &[new_edge(&y.id, 0.5)]).unwrap();
+        let got = s2.edges_for(std::slice::from_ref(&x.id), 1).unwrap();
+        assert_eq!(got.len(), 1);
+        let (cs, cd) = canonical_edge(&x.id, &y.id);
+        assert_eq!(
+            (got[0].src_id.as_str(), got[0].dst_id.as_str()),
+            (cs.as_str(), cd.as_str())
+        );
+    }
+
+    /// M21 测试夹具：单条新边（reason 缺省规则降级口径）。
+    fn new_edge(dst: &str, weight: f64) -> NewEdge {
+        NewEdge {
+            dst_id: dst.to_string(),
+            weight,
+            reason: "rule:knn".to_string(),
+        }
+    }
+
+    /// M21 测试夹具：memory_edges 行数直查。
+    fn _edges_count(s: &SqliteStore) -> i64 {
+        let c = s.inner.conn.lock().unwrap();
+        c.query_row("SELECT COUNT(*) FROM memory_edges", [], |r| r.get(0))
+            .unwrap()
     }
 
     /// latest_transcript_for 的 owner 范围：两 owner 同 machine+session 各

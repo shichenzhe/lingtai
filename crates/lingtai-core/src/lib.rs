@@ -4406,6 +4406,25 @@ mod hybrid_tests {
             )
             .await
         }
+        // M21：trait 扩口（编译期强制补齐）——转发即可，边语义由内层
+        // sqlite 后端承担（本 mock 只注入 touch/list 两类失败）
+        async fn edges_for(
+            &self,
+            ids: &[String],
+            hops: u32,
+        ) -> anyhow::Result<Vec<crate::backend::Edge>> {
+            crate::backend::StoreBackend::edges_for(self.inner.as_ref(), ids, hops).await
+        }
+        async fn replace_edges(
+            &self,
+            src_id: &str,
+            edges: &[crate::backend::NewEdge],
+        ) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::replace_edges(self.inner.as_ref(), src_id, edges).await
+        }
+        async fn delete_edges_touching(&self, id: &str) -> anyhow::Result<u64> {
+            crate::backend::StoreBackend::delete_edges_touching(self.inner.as_ref(), id).await
+        }
         async fn upsert_vector(
             &self,
             memory_id: &str,

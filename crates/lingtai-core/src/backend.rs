@@ -450,6 +450,119 @@ pub struct TranscriptUpsert {
     pub replaced: Option<(TranscriptRecord, ReplaceKind)>,
 }
 
+/// `memory_edges` 行（M21，spec §12.17，R-M21-1）：memory↔memory 的
+/// **无类型加权无向边**——`(src_id, dst_id)` 主键按 canonical 存储序
+/// （字典序小者为 src，[`canonical_edge`]——防 A→B/B→A 双向重复，任意
+/// 查询面对称）；`weight ∈ (0,1]` 关联强度（产边方给定：LLM 确认值或
+/// 规则降级恒 0.5）；`reason` 记产边依据（规则候选来源/LLM 判定摘录，
+/// 审计可解释）。类型化边（SIMILAR/EVOLVES/RELATES）递延——加 `kind`
+/// 列 additive 远期可补（R-M21-1）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Edge {
+    pub src_id: String,
+    pub dst_id: String,
+    pub weight: f64,
+    pub reason: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// [`StoreBackend::replace_edges`] 的写入入参（M21）：dst 侧端点 + 权重
+/// 与依据（src 由方法签名携带；实际落库前经 [`canonical_edge`] 归一到
+/// canonical 存储序）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewEdge {
+    pub dst_id: String,
+    pub weight: f64,
+    pub reason: String,
+}
+
+/// 无向边的 canonical 存储序（M21，R-M21-1）：两端 id 字典序小者为
+/// src——写入路径统一经此归一，库内每条无向边至多一行（`(src_id,
+/// dst_id)` 主键防双向重复）。纯函数：link pass 候选产边（Task 2）与
+/// 存储写入共用同一判定源，防两侧序判定漂移。
+pub fn canonical_edge(a: &str, b: &str) -> (String, String) {
+    if a <= b {
+        (a.to_string(), b.to_string())
+    } else {
+        (b.to_string(), a.to_string())
+    }
+}
+
+/// `replace_edges` 写入入参校验（M21，两后端共用等价口径——
+/// [`ensure_acl_input`] 先例）：weight ∈ (0,1]（与表级 CHECK 同式，
+/// 错误文案双后端统一「weight 须 ∈ (0,1]」）、无自环、批内无重复 dst
+/// （canonical 主键下重复即约束冲突，提前明确报错不静默）。
+pub(crate) fn ensure_edge_input(src_id: &str, edges: &[NewEdge]) -> Result<(), CoreError> {
+    for e in edges {
+        if e.dst_id == src_id {
+            return Err(CoreError::Invalid(format!(
+                "edge self-loop on memory {src_id} 拒绝（无向边两端须为不同记忆）"
+            )));
+        }
+        if !(e.weight > 0.0 && e.weight <= 1.0) {
+            return Err(CoreError::Invalid(format!(
+                "edge weight {} 须 ∈ (0,1]（memory {src_id} → {}）",
+                e.weight, e.dst_id
+            )));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for e in edges {
+        if !seen.insert(e.dst_id.as_str()) {
+            return Err(CoreError::Invalid(format!(
+                "同批重复边端点 {}（src {src_id}，批内至多一条——canonical 主键）",
+                e.dst_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `edges_for` 的 hops 域校验（M21，两后端共用）：1..=2 之外明确报错
+/// ——递归 CTE 的 2 跳钳制（深链爆炸防线，R-M21-6），0 同为非法。
+pub(crate) fn ensure_edge_hops(hops: u32) -> Result<(), CoreError> {
+    if (1..=2).contains(&hops) {
+        Ok(())
+    } else {
+        Err(CoreError::Invalid(format!(
+            "edges_for hops = {hops} 越界（须 1..=2——递归 CTE 2 跳钳制，R-M21-6）"
+        )))
+    }
+}
+
+/// 边两端 scope 一致性校验（M21，R-M21-5 租户口径，两后端共用）：
+/// `scope_of` 为调用方在**同一事务/连接**上预取的 id → scope 查询闭包；
+/// 任一端点不在场（无 scope）→ 明确报错（边端点须为在场记忆，防悬空
+/// 边绕过 scope 纪律）；两端 scope 不一致 → 拒绝，**错误文案含两端
+/// scope**（M18 租户口径）。
+pub(crate) fn ensure_edge_scopes(
+    src_id: &str,
+    edges: &[NewEdge],
+    scope_of: impl Fn(&str) -> Option<String>,
+) -> Result<(), CoreError> {
+    let src_scope = scope_of(src_id).ok_or_else(|| {
+        CoreError::Invalid(format!(
+            "edge 端点记忆 {src_id} 不存在（边两端须为在场记忆，拒绝悬空边）"
+        ))
+    })?;
+    for e in edges {
+        let dst_scope = scope_of(&e.dst_id).ok_or_else(|| {
+            CoreError::Invalid(format!(
+                "edge 端点记忆 {} 不存在（边两端须为在场记忆，拒绝悬空边）",
+                e.dst_id
+            ))
+        })?;
+        if dst_scope != src_scope {
+            return Err(CoreError::Invalid(format!(
+                "edge ({src_id} → {}) 跨 scope 拒绝：两端 scope 不一致\
+                 （{src_scope} vs {dst_scope}，R-M21-5 租户口径）",
+                e.dst_id
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// 存储后端（M3：SQLite 内置缺省 / PG 团队部署约定）。
 ///
 /// 语义约定随方法逐字保留自 SQLite 版：ID 小写 ULID；时间戳 RFC3339 UTC
@@ -832,6 +945,37 @@ pub trait StoreBackend: Send + Sync {
     /// `scope_acl` 级联清理；true = 已删除，false = 锁死或行已消失）。
     async fn delete_user_cascade_guard_last_admin(&self, username: &str) -> anyhow::Result<bool>;
 
+    // ---- M21（spec §12.17，R-M21-1/5/6）：memory_edges DAO ----
+
+    /// 邻居边查询（M21）：以 `ids` 为种子集，取图距离 ≤ `hops` 的
+    /// **去重边集**（含种子直接触达的种子边），按 `(src_id, dst_id)`
+    /// 升序确定性返回（ULID ASCII 字典序，两后端同形）。递归 CTE 下推
+    /// ——`WITH RECURSIVE` 语法交集内实现（SQLite 动态 IN 占位 / PG
+    /// `= ANY($1)` 文本数组），双后端语义等价（UNION 行级去重消环 +
+    /// `depth < hops` 钳制终止）。`hops ∈ 1..=2`，越界（0 或 >2）明确
+    /// 报错——2 跳钳制是深链爆炸防线（R-M21-6）；空种子集 → 空集
+    /// （不触库，零漂移）。边是底账事实：两端记忆的逻辑状态
+    /// （conflict/archived/pending）不过滤——浮现与否由检索侧谓词把门
+    /// （R-M21-5）。
+    async fn edges_for(&self, ids: &[String], hops: u32) -> anyhow::Result<Vec<Edge>>;
+
+    /// 同 src 边集全换（M21，R-M21-2 link pass 的批量写口）：单事务内
+    /// 先删**触达 `src_id` 的全部既有边**（`src_id = ? OR dst_id = ?`——
+    /// canonical 存储序下 src 端点可能落在 dst 列，按端点删才是"全换
+    /// 不留旧"的唯一一致语义），再按 [`canonical_edge`] 归一插入新集。
+    /// 幂等：同参重跑结果一致（link pass 重扫安全）。写入校验单事务内
+    /// fail-fast（任一不过整体回滚、零写入）：① [`ensure_edge_input`]
+    /// （weight ∈ (0,1]、无自环、无重复 dst）；② 两端记忆在场且
+    /// **scope 一致**（[`ensure_edge_scopes`]，R-M21-5 租户口径——
+    /// 错误文案含两端 scope）。空 `edges` = 清空触达边（全换的空集形态）。
+    async fn replace_edges(&self, src_id: &str, edges: &[NewEdge]) -> anyhow::Result<()>;
+
+    /// 删触达 `id` 的全部边（M21，R-M21-5 级联面）：记忆**物理清理**
+    /// 路径的联动清理口（`src_id = id OR dst_id = id`），返回删除行数；
+    /// 幂等（0 = 无触达边）。逻辑状态流转（conflict/archived）**不走
+    /// 本口**——边是底账事实，状态是视图维度（R-M21-5）。
+    async fn delete_edges_touching(&self, id: &str) -> anyhow::Result<u64>;
+
     /// 导出独立快照到 `dst`（SQLite 为 `VACUUM INTO` 产物；PG 侧为
     /// pg_dump 产物，T2）。M6-B2 起两步原子写：先落 `<dst>.tmp` 再
     /// rename 到 `dst`（强退至多留 .tmp 残留，正式名要么完整要么不
@@ -888,6 +1032,120 @@ pub trait StoreBackend: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- M21（spec §12.17，R-M21-1）：无向边 canonical 存储序 ----
+
+    /// 字典序小者恒 src（与参数序无关——写入侧与查询侧共用防双向重复）；
+    /// 相等如实返回（自环由 [`ensure_edge_input`] 在写入面拒绝）；比较
+    /// 为 UTF-8 字节序（ULID 恒 ASCII，`01A` < `01z`）。存储层双后端
+    /// 等价由 pg.rs dual_tests 的 edges 用例锁定。
+    #[test]
+    fn canonical_edge_orders_lexicographically() {
+        let (s, d) = canonical_edge("01b", "01a");
+        assert_eq!((s.as_str(), d.as_str()), ("01a", "01b"), "字典序小者为 src");
+        let (s, d) = canonical_edge("01a", "01b");
+        assert_eq!(
+            (s.as_str(), d.as_str()),
+            ("01a", "01b"),
+            "参数序不影响 canonical 序（无向语义）"
+        );
+        // 相等：纯函数如实返回（幂等）；自环拒绝在 replace_edges 写入面
+        let (s, d) = canonical_edge("01a", "01a");
+        assert_eq!((s.as_str(), d.as_str()), ("01a", "01a"));
+        // 字节序：大写 ASCII < 小写（非 locale 宽容比较）
+        let (s, _) = canonical_edge("01z", "01A");
+        assert_eq!(s, "01A", "比较须逐字节（大写 < 小写）");
+        // 多字节按 UTF-8 字节序（与两后端 TEXT/BINARY 列序同口径）
+        let (s, _) = canonical_edge("记忆乙", "记忆甲");
+        assert_eq!(s, "记忆乙", "UTF-8 字节序（乙 < 甲）");
+        // 返回 owned（防调用方误持借用跨 await）
+        let pair = canonical_edge("01a", "01b");
+        assert_eq!(pair, ("01a".to_string(), "01b".to_string()));
+    }
+
+    /// 写入入参域校验：weight 越界（0 / 负 / >1）拒绝且文案含两端 id
+    /// 与 (0,1] 口径；边界值 1.0 与极小正数放行；自环拒绝；批内重复
+    /// dst 拒绝（双后端 DAO 开头的共用守卫，行为由 dual_tests 间接锁定）。
+    #[test]
+    fn ensure_edge_input_validates_weight_selfloop_dup() {
+        let ne = |dst: &str, w: f64| NewEdge {
+            dst_id: dst.into(),
+            weight: w,
+            reason: "rule:knn".into(),
+        };
+        // 合法批：边界 1.0 与极小正数
+        assert!(ensure_edge_input("01a", &[ne("01b", 1.0), ne("01c", 0.000_1)]).is_ok());
+        assert!(
+            ensure_edge_input("01a", &[]).is_ok(),
+            "空批合法（全换空集）"
+        );
+        // weight 越界：0 / 负 / >1，文案含「(0,1]」与两端 id
+        for bad in [0.0, -0.5, 1.5, f64::NAN] {
+            let err = ensure_edge_input("01a", &[ne("01b", bad)]).unwrap_err();
+            assert!(
+                matches!(err, CoreError::Invalid(_)),
+                "{bad:?} 应 Invalid：{err:?}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("(0,1]"), "文案含统一口径：{msg}");
+            assert!(msg.contains("01b"), "文案含 dst 端点：{msg}");
+        }
+        // 自环拒绝
+        let err = ensure_edge_input("01a", &[ne("01a", 0.5)]).unwrap_err();
+        assert!(err.to_string().contains("self-loop"), "{err}");
+        // 批内重复 dst 拒绝
+        let err = ensure_edge_input("01a", &[ne("01b", 0.5), ne("01b", 0.6)]).unwrap_err();
+        assert!(err.to_string().contains("重复"), "{err}");
+    }
+
+    /// hops 域校验：1/2 放行，0/3/99 明确报错（文案含须为 1..=2 与
+    /// R-M21-6 钳制依据——dual_tests 的 edges_for 用例经 DAO 间接锁定
+    /// 本守卫在两后端同触发）。
+    #[test]
+    fn ensure_edge_hops_bounds() {
+        assert!(ensure_edge_hops(1).is_ok());
+        assert!(ensure_edge_hops(2).is_ok());
+        for bad in [0, 3, 99] {
+            let err = ensure_edge_hops(bad).unwrap_err();
+            assert!(
+                matches!(err, CoreError::Invalid(_)),
+                "{bad} 应 Invalid：{err:?}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("1..=2"), "文案含 hops 域：{msg}");
+            assert!(msg.contains(&bad.to_string()), "文案含实际值 {bad}：{msg}");
+        }
+    }
+
+    /// scope 一致性校验（R-M21-5）：两端同 scope 放行；不一致拒绝且
+    /// 文案含**两端 scope 值**；任一端点缺失（悬空边）拒绝。
+    #[test]
+    fn ensure_edge_scopes_rejects_cross_scope_and_dangling() {
+        let mut scopes = std::collections::HashMap::new();
+        scopes.insert("01a".to_string(), "personal:hjx".to_string());
+        scopes.insert("01b".to_string(), "personal:hjx".to_string());
+        scopes.insert("01t".to_string(), "team:eng".to_string());
+        let lookup = |id: &str| scopes.get(id).cloned();
+        let ne = |dst: &str| NewEdge {
+            dst_id: dst.into(),
+            weight: 0.5,
+            reason: String::new(),
+        };
+        assert!(ensure_edge_scopes("01a", &[ne("01b")], lookup).is_ok());
+        // 跨 scope：文案含两端 scope（M18 租户口径）
+        let err = ensure_edge_scopes("01a", &[ne("01t")], lookup).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("personal:hjx") && msg.contains("team:eng"),
+            "{msg}"
+        );
+        assert!(msg.contains("跨 scope"), "{msg}");
+        // 悬空端点：src 缺失 / dst 缺失均拒绝
+        let err = ensure_edge_scopes("01nope", &[ne("01b")], lookup).unwrap_err();
+        assert!(err.to_string().contains("不存在"), "{err}");
+        let err = ensure_edge_scopes("01a", &[ne("01nope")], lookup).unwrap_err();
+        assert!(err.to_string().contains("不存在"), "{err}");
+    }
 
     // ---- M14（spec §12.10-1，R-M14-1）：替换三态纯字节判定 ----
 

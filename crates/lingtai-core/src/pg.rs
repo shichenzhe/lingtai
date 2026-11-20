@@ -38,9 +38,9 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Row};
 
 use crate::backend::{
-    AclRow, GenCacheRow, KnnFilter, ReplaceKind, Role, ScopeSel, ScopeView, StatsCounts,
-    StoreBackend, TimeRange, TranscriptUpsert, UserRecord, VersionRow, ensure_acl_input,
-    ensure_user_exists,
+    AclRow, Edge, GenCacheRow, KnnFilter, NewEdge, ReplaceKind, Role, ScopeSel, ScopeView,
+    StatsCounts, StoreBackend, TimeRange, TranscriptUpsert, UserRecord, VersionRow, canonical_edge,
+    ensure_acl_input, ensure_edge_hops, ensure_edge_input, ensure_edge_scopes, ensure_user_exists,
 };
 use crate::index::{MemFilter, SearchHit};
 use crate::model::{
@@ -52,8 +52,9 @@ use crate::sqlite::{SnapshotRow, illegal_archived_msg, memory_snapshot_json, new
 /// 当前 schema 版本（`schema_migrations` 最大已应用版本）。v9 为 M16 的
 /// PG 专属 pg_search 索引（SQLite user_version 不经过 9）；v10（M18，
 /// spec §12.14）transcripts owner 列——与 SQLite 同号，两后端自此重新
-/// 对齐（此前约束 PG ≥ SQLite 仍成立）。
-pub const SCHEMA_VERSION: i64 = 10;
+/// 对齐（此前约束 PG ≥ SQLite 仍成立）；v11（M21，spec §12.17）
+/// memory_edges 边表（无向边 canonical 存储序，与 SQLite 同号同构）。
+pub const SCHEMA_VERSION: i64 = 11;
 
 /// M20（R-M20-3）：serve 单写者守卫的 session advisory lock key。
 /// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用
@@ -263,10 +264,31 @@ const MIGRATE_V10_INDEXES: &[&str] = &[
       ON transcripts(owner, at DESC)",
 ];
 
+/// v11（M21，spec §12.17，R-M21-1，与 SQLite `MIGRATE_V11` 语义等价）：
+/// memory↔memory 无向边表——`(src_id, dst_id)` 主键（**canonical 存储
+/// 序：字典序小者为 src**，`canonical_edge` 归一后写入，防双向重复）、
+/// weight CHECK（`> 0 AND <= 1`，库级兜住 DAO 之外的直写）、
+/// `idx_edges_dst` dst 侧索引（seed 双向命中走索引，PK 吃 src 侧）。
+/// `created_at` TIMESTAMPTZ（读回经 [`Edge`] 归一 `DateTime<Utc>`，
+/// 两后端语义等价）。纯增量表：缺省世界无边数据零查询变化（零漂移）。
+/// `IF NOT EXISTS` 幂等（迁移链步与自愈重放共用，见 [`migrate`]）。
+const MIGRATE_V11: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS memory_edges (
+      src_id    TEXT NOT NULL,
+      dst_id    TEXT NOT NULL,
+      weight    DOUBLE PRECISION NOT NULL CHECK (weight > 0 AND weight <= 1),
+      reason    TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL,
+      PRIMARY KEY (src_id, dst_id)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_edges_dst ON memory_edges(dst_id)",
+];
+
 /// 迁移步列表：`(版本, 语句集)`，按序逐版套用；每版一个事务
 /// （DDL + INSERT INTO schema_migrations 同事务，中途崩溃可安全重跑）。
 /// v9 语句集随 BM25 模式分叉（tantivy 逃生舱空集但仍记账，R-M16-1）；
-/// v10（M18）transcripts owner——与 SQLite 同号。
+/// v10（M18）transcripts owner——与 SQLite 同号；v11（M21）memory_edges
+/// ——与 SQLite 同号同构。
 fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
     let collect = |stmts: &[&str]| stmts.iter().map(|s| (*s).to_string()).collect();
     // v10 = 列步 + 索引步（常量拆分供自愈按列探针裁剪复用，同版整跑）
@@ -285,6 +307,7 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
         (8, vec![MIGRATE_V8.to_string()]),
         (9, migrate_v9_sqls(bm25)),
         (10, v10),
+        (11, collect(MIGRATE_V11)),
     ]
 }
 
@@ -455,11 +478,14 @@ impl PgStore {
     }
 
     /// 测试置零（R-M3-7）：清全部数据表，RESTART IDENTITY CASCADE。
+    /// M21：memory_edges 入列（边行是测试数据——不清会跨用例残留，
+    /// edges_for 的去重边集断言会被污染）。
     #[cfg(test)]
     pub(crate) async fn truncate_for_test(&self) -> anyhow::Result<()> {
         sqlx::query(
             "TRUNCATE memories, memory_versions, transcripts, events, dream_state, \
-             memory_vectors, scope_acl, gen_cache, users RESTART IDENTITY CASCADE",
+             memory_vectors, scope_acl, gen_cache, users, memory_edges \
+             RESTART IDENTITY CASCADE",
         )
         .execute(&self.pool)
         .await
@@ -774,6 +800,39 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
             tx.commit()
                 .await
                 .context("commit self-heal transcripts owner (v10)")?;
+        }
+    }
+    // M21：memory_edges 自愈（M10-TA4 教义，表缺即补——brief 裁定）：
+    // `schema_migrations` 已记 v11 但 `memory_edges` 缺失（DROP 后重启）
+    // → info 日志 + **单事务**重放 v11（表 + 索引同事务提交——M4-C
+    // 先例：分条 autocommit 中断会让下次 connect 的表探针见在场即跳过、
+    // 索引永不补建）。边数据不恢复：link pass 幂等全换可重扫重建（表是
+    // 结构，边是可再生产物）。
+    if current >= 11 {
+        let present: Option<String> = sqlx::query("SELECT to_regclass('memory_edges')::text")
+            .fetch_one(pool)
+            .await
+            .context("check memory_edges presence")?
+            .try_get(0)
+            .context("check memory_edges presence")?;
+        if present.is_none() {
+            tracing::info!(
+                "memory_edges 表缺失（schema_migrations 已记 v11）：单事务自愈补建\
+                 空边表，既有边不恢复、link pass 重扫可重建（M21）"
+            );
+            let mut tx = pool
+                .begin()
+                .await
+                .context("begin tx for self-heal recreate memory_edges (v11)")?;
+            for stmt in MIGRATE_V11 {
+                sqlx::query(stmt)
+                    .execute(&mut *tx)
+                    .await
+                    .context("self-heal recreate memory_edges (v11)")?;
+            }
+            tx.commit()
+                .await
+                .context("commit self-heal recreate memory_edges (v11)")?;
         }
     }
     // M16（spec §12.12-5）自愈教义扩展：pg_search 模式 connect 时校验
@@ -1673,6 +1732,114 @@ impl StoreBackend for PgStore {
             .await
             .context("commit guarded delete user cascade")?;
         Ok(deleted)
+    }
+
+    // ---- M21（spec §12.17，R-M21-1/5/6）：memory_edges DAO（trait 面
+    // docs 见 [`StoreBackend::edges_for`] 等三法；与 sqlite.rs 语义等价，
+    // dual_tests 参数化锁定） ----
+
+    /// 邻居边查询：递归 CTE 下推（`WITH RECURSIVE`，与 SQLite 同语法
+    /// 交集——R-M21-6 双后端等价；seed 侧种子集 `= ANY($1)` 文本数组，
+    /// 与 SQLite 的动态 IN 占位对应）。hops 已归一 1..=2（u32 字面内插，
+    /// 无注入面）；空种子集不触库（零漂移）。TIMESTAMPTZ 读回原生
+    /// `DateTime<Utc>`。
+    async fn edges_for(&self, ids: &[String], hops: u32) -> anyhow::Result<Vec<Edge>> {
+        ensure_edge_hops(hops).map_err(anyhow::Error::new)?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "WITH RECURSIVE seed(a, b) AS (
+               SELECT src_id, dst_id FROM memory_edges
+               WHERE src_id = ANY($1) OR dst_id = ANY($1)
+             ), walk(a, b, depth) AS (
+               SELECT a, b, 1 FROM seed
+               UNION
+               SELECT e.src_id, e.dst_id, w.depth + 1
+               FROM memory_edges e JOIN walk w ON e.src_id = w.b OR e.dst_id = w.b
+               WHERE w.depth < {hops}
+             )
+             SELECT DISTINCT me.src_id, me.dst_id, me.weight, me.reason, me.created_at
+             FROM walk JOIN memory_edges me ON me.src_id = walk.a AND me.dst_id = walk.b
+             ORDER BY me.src_id, me.dst_id"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(ids.to_vec())
+            .fetch_all(&self.pool)
+            .await
+            .context("edges_for (recursive walk)")?;
+        rows.iter()
+            .map(|r| {
+                Ok(Edge {
+                    src_id: r.try_get(0).context("decode edge src_id")?,
+                    dst_id: r.try_get(1).context("decode edge dst_id")?,
+                    weight: r.try_get(2).context("decode edge weight")?,
+                    reason: r.try_get(3).context("decode edge reason")?,
+                    created_at: r.try_get(4).context("decode edge created_at")?,
+                })
+            })
+            .collect()
+    }
+
+    /// 同 src 边集全换：单事务内 scope 校验（同事务快照——校验与写入间
+    /// 无并发改写窗口）→ 按端点删旧（canonical 序下 src 可能落在 dst
+    /// 列）→ canonical 归一插入新集（幂等）。
+    async fn replace_edges(&self, src_id: &str, edges: &[NewEdge]) -> anyhow::Result<()> {
+        ensure_edge_input(src_id, edges).map_err(anyhow::Error::new)?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("begin tx for replace_edges")?;
+        // 端点 scope 预取（单条 ANY 查询防 N+1；同事务快照）
+        let mut endpoints: Vec<String> = Vec::with_capacity(edges.len() + 1);
+        endpoints.push(src_id.to_string());
+        endpoints.extend(edges.iter().map(|e| e.dst_id.clone()));
+        let rows = sqlx::query("SELECT id, scope FROM memories WHERE id = ANY($1)")
+            .bind(&endpoints)
+            .fetch_all(&mut *tx)
+            .await
+            .context("fetch edge endpoint scopes")?;
+        let mut scopes = std::collections::HashMap::with_capacity(endpoints.len());
+        for r in &rows {
+            let id: String = r.try_get(0).context("decode endpoint id")?;
+            let scope: String = r.try_get(1).context("decode endpoint scope")?;
+            scopes.insert(id, scope);
+        }
+        ensure_edge_scopes(src_id, edges, |id| scopes.get(id).cloned())
+            .map_err(anyhow::Error::new)?;
+        sqlx::query("DELETE FROM memory_edges WHERE src_id = $1 OR dst_id = $1")
+            .bind(src_id)
+            .execute(&mut *tx)
+            .await
+            .context("delete touching edges (replace_edges)")?;
+        for e in edges {
+            let (s, d) = canonical_edge(src_id, &e.dst_id);
+            sqlx::query(
+                "INSERT INTO memory_edges (src_id, dst_id, weight, reason, created_at)
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(s)
+            .bind(d)
+            .bind(e.weight)
+            .bind(&e.reason)
+            .bind(Utc::now())
+            .execute(&mut *tx)
+            .await
+            .context("insert edge (replace_edges)")?;
+        }
+        tx.commit().await.context("commit replace_edges")?;
+        Ok(())
+    }
+
+    /// 删触达 `id` 的全部边（级联清理口，R-M21-5），返回删除行数。
+    async fn delete_edges_touching(&self, id: &str) -> anyhow::Result<u64> {
+        let res = sqlx::query("DELETE FROM memory_edges WHERE src_id = $1 OR dst_id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .context("delete edges touching memory")?;
+        Ok(res.rows_affected())
     }
 
     /// 向量行 UPSERT（同 memory_id 整行覆盖）。dim 与 vec 长度不符拒绝
@@ -4345,6 +4512,427 @@ mod dual_tests {
         }
     }
 
+    // ---- M21（spec §12.17）：memory_edges 三法双后端等价（迁移 v11 +
+    // 递归 CTE；canonical 纯函数表测在 backend.rs） ----
+
+    /// M21 测试夹具：scope 参数化的记忆夹具（nm 的 scope 变体——边两端
+    /// scope 校验用例需要跨 scope 对照）。
+    fn nm_scope(body: &str, scope: &str) -> NewMemory {
+        NewMemory {
+            scope: scope.into(),
+            ..nm(body)
+        }
+    }
+
+    /// M21 测试夹具：单条新边（reason 缺省规则降级口径 `rule:knn`）。
+    fn new_edge(dst: &str, weight: f64) -> NewEdge {
+        NewEdge {
+            dst_id: dst.to_string(),
+            weight,
+            reason: "rule:knn".to_string(),
+        }
+    }
+
+    /// ② replace_edges 写入 + edges_for(hops=1) 双向命中：canonical 存储
+    /// 序（小者 src，与写入方向无关——从任一侧写都归一为同一行）；
+    /// 查 src 侧或 dst 侧种子都命中同一条边（无向对称）；weight/reason
+    /// 负载保真；created_at 贴 now；`(src_id, dst_id)` 升序确定性。
+    #[tokio::test]
+    async fn edges_roundtrip_canonical_and_bidirectional() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let a = b.add_memory(&nm("边锚甲")).await.unwrap();
+            let c = b.add_memory(&nm("边锚乙")).await.unwrap();
+            // 从（字典序）大侧写：canonical 归一后 src = 小者
+            let (lo, hi) = if a.id < c.id {
+                (&a.id, &c.id)
+            } else {
+                (&c.id, &a.id)
+            };
+            b.replace_edges(hi, &[new_edge(lo, 0.7)]).await.unwrap();
+            let from_hi = b.edges_for(std::slice::from_ref(hi), 1).await.unwrap();
+            assert_eq!(from_hi.len(), 1, "[{name}] 写侧 1 跳命中");
+            assert_eq!(
+                (from_hi[0].src_id.as_str(), from_hi[0].dst_id.as_str()),
+                (lo.as_str(), hi.as_str()),
+                "[{name}] canonical 序：小者为 src（与写入方向无关）"
+            );
+            // 反向种子（dst 侧）命中同一条边（无向对称）
+            let from_lo = b.edges_for(std::slice::from_ref(lo), 1).await.unwrap();
+            assert_eq!(from_lo, from_hi, "[{name}] 双向命中同一条边");
+            // 负载保真
+            assert_eq!(from_hi[0].weight, 0.7, "[{name}] weight 保真");
+            assert_eq!(from_hi[0].reason, "rule:knn", "[{name}] reason 保真");
+            let delta = (Utc::now() - from_hi[0].created_at).num_seconds().abs();
+            assert!(delta < 86_400, "[{name}] created_at 贴 now（得 {delta}s）");
+            // 反方向重写同一对：canonical 主键下不产第二行（防双向重复）
+            b.replace_edges(lo, &[new_edge(hi, 0.8)]).await.unwrap();
+            let both = b.edges_for(&[lo.clone(), hi.clone()], 1).await.unwrap();
+            assert_eq!(both.len(), 1, "[{name}] 双向写不重复（canonical 主键）");
+            assert_eq!(both[0].weight, 0.8, "[{name}] 重写覆盖 weight");
+            // 空种子集 → 空集（不触库）
+            assert!(b.edges_for(&[], 1).await.unwrap().is_empty(), "[{name}]");
+        }
+    }
+
+    /// ③ replace_edges 幂等全换：同 src 二次写全换不留旧——含 canonical
+    /// 序下旧行 src 落在对方列的形态（按端点删，非按 src 列删）；空批
+    /// = 清空触达边。
+    #[tokio::test]
+    async fn edges_replace_full_swap_idempotent() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let mut ms = Vec::new();
+            for i in 0..3 {
+                ms.push(b.add_memory(&nm(&format!("全换锚{i}"))).await.unwrap());
+            }
+            let ids: Vec<&str> = ms.iter().map(|m| m.id.as_str()).collect();
+            let mut sorted = ids.clone();
+            sorted.sort_unstable();
+            let (lo, mid, hi) = (sorted[0], sorted[1], sorted[2]);
+            // 从大侧写两条：两行 canonical src 都不是写侧端点（落在 lo/mid 列）
+            b.replace_edges(hi, &[new_edge(lo, 0.5), new_edge(mid, 0.6)])
+                .await
+                .unwrap();
+            assert_eq!(b.edges_for(&[hi.to_string()], 1).await.unwrap().len(), 2);
+            // 全换：二次只写一条 → 另一条不留旧（端点删语义的锚定面）
+            b.replace_edges(hi, &[new_edge(lo, 0.9)]).await.unwrap();
+            let after = b.edges_for(&[hi.to_string()], 1).await.unwrap();
+            assert_eq!(after.len(), 1, "[{name}] 全换不留旧（含 src 在对方列的行）");
+            assert_eq!(after[0].src_id, lo, "[{name}] 幸存边端点正确");
+            assert_eq!(after[0].dst_id, hi);
+            assert_eq!(after[0].weight, 0.9, "[{name}] 新值生效");
+            // 幂等：同参重跑结果一致（端点/weight/reason 逐字段；created_at
+            // 是本次写入时刻，重写换新值——幂等指数据面结果一致）
+            b.replace_edges(hi, &[new_edge(lo, 0.9)]).await.unwrap();
+            let rerun = b.edges_for(&[hi.to_string()], 1).await.unwrap();
+            assert_eq!(rerun.len(), 1, "[{name}] 重跑不增殖");
+            assert_eq!(
+                (
+                    rerun[0].src_id.as_str(),
+                    rerun[0].dst_id.as_str(),
+                    rerun[0].weight,
+                    rerun[0].reason.as_str()
+                ),
+                (
+                    after[0].src_id.as_str(),
+                    after[0].dst_id.as_str(),
+                    after[0].weight,
+                    after[0].reason.as_str()
+                ),
+                "[{name}] 重跑同结果（created_at 除外）"
+            );
+            // 空批 = 清空触达边（全换的空集形态）
+            b.replace_edges(hi, &[]).await.unwrap();
+            assert!(
+                b.edges_for(&[lo.to_string(), hi.to_string()], 2)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 空批清空触达边"
+            );
+        }
+    }
+
+    /// ④ 递归 CTE：hop=2 跨两跳取到、第三跳钳制排除；环（A-B-C-A 三角）
+    /// 不死循环且去重边集正确；hop=1 与 hop=2 边界对照。
+    #[tokio::test]
+    async fn edges_for_two_hops_and_cycle_terminate() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            // 链 m1-m2-m3-m4：m1 的 1 跳 = (m1,m2)，2 跳 = +(m2,m3)，
+            // (m3,m4) 三跳外被钳制排除。构造注意：replace_edges 是**触达端
+            // 全换**（同 src 幂等全换的语义面），后写节点须带回边（无向
+            // 语义——链经累积邻域形态逐节生长，link pass 重扫同构）
+            let mut chain = Vec::new();
+            for i in 0..4 {
+                chain.push(b.add_memory(&nm(&format!("链锚{i}"))).await.unwrap());
+            }
+            let mut cids: Vec<&str> = chain.iter().map(|m| m.id.as_str()).collect();
+            cids.sort_unstable();
+            b.replace_edges(cids[0], &[new_edge(cids[1], 0.5)])
+                .await
+                .unwrap();
+            b.replace_edges(cids[1], &[new_edge(cids[0], 0.5), new_edge(cids[2], 0.5)])
+                .await
+                .unwrap();
+            b.replace_edges(cids[2], &[new_edge(cids[1], 0.5), new_edge(cids[3], 0.5)])
+                .await
+                .unwrap();
+            let one = b.edges_for(&[cids[0].to_string()], 1).await.unwrap();
+            assert_eq!(one.len(), 1, "[{name}] 1 跳只含种子边");
+            assert_eq!(
+                (one[0].src_id.as_str(), one[0].dst_id.as_str()),
+                (cids[0], cids[1])
+            );
+            let two = b.edges_for(&[cids[0].to_string()], 2).await.unwrap();
+            assert_eq!(two.len(), 2, "[{name}] 2 跳跨两跳取到 (m2,m3)");
+            assert!(
+                two.iter()
+                    .any(|e| (e.src_id.as_str(), e.dst_id.as_str()) == (cids[1], cids[2])),
+                "[{name}] 2 跳含跨跳边"
+            );
+            assert!(
+                !two.iter()
+                    .any(|e| e.src_id == cids[3] || e.dst_id == cids[3]),
+                "[{name}] 三跳外边被 2 跳钳制排除"
+            );
+            // 确定性排序（两后端同形）：(src_id, dst_id) 升序
+            let mut ordered = two.clone();
+            ordered.sort_by(|x, y| {
+                (x.src_id.as_str(), x.dst_id.as_str()).cmp(&(y.src_id.as_str(), y.dst_id.as_str()))
+            });
+            assert_eq!(two, ordered, "[{name}] 返回已按 (src,dst) 升序");
+
+            // 环 t1-t2-t3-t1（三角）：hops=2 终止（用例完成即不死循环的
+            // 机器级证明）+ 去重边集恰三条（累积邻域构造，同上注记）
+            let mut tri = Vec::new();
+            for i in 0..3 {
+                tri.push(b.add_memory(&nm(&format!("环锚{i}"))).await.unwrap());
+            }
+            let mut tids: Vec<&str> = tri.iter().map(|m| m.id.as_str()).collect();
+            tids.sort_unstable();
+            b.replace_edges(tids[0], &[new_edge(tids[1], 0.5), new_edge(tids[2], 0.5)])
+                .await
+                .unwrap();
+            b.replace_edges(tids[1], &[new_edge(tids[0], 0.5), new_edge(tids[2], 0.5)])
+                .await
+                .unwrap();
+            let cyc = b.edges_for(&[tids[0].to_string()], 2).await.unwrap();
+            assert_eq!(cyc.len(), 3, "[{name}] 环不死循环且去重边集恰三条");
+            let hop1 = b.edges_for(&[tids[0].to_string()], 1).await.unwrap();
+            assert_eq!(hop1.len(), 2, "[{name}] 1 跳只含直接触达的两条");
+        }
+    }
+
+    /// ⑤ hops 域：0 / 3 / 99 明确报错（文案含 1..=2 域与实际值）；1/2
+    /// 合法（合法路径由 ②③④ 覆盖）。
+    #[tokio::test]
+    async fn edges_for_rejects_hops_out_of_range() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let a = b.add_memory(&nm("hops 域锚")).await.unwrap();
+            for bad in [0u32, 3, 99] {
+                let err = match b.edges_for(std::slice::from_ref(&a.id), bad).await {
+                    Ok(v) => panic!("[{name}] hops={bad} 必须报错（得 {v:?}）"),
+                    Err(e) => e,
+                };
+                let msg = format!("{err:#}");
+                assert!(msg.contains("1..=2"), "[{name}] hops={bad} 文案含域：{msg}");
+                assert!(
+                    msg.contains(&bad.to_string()),
+                    "[{name}] 文案含实际值：{msg}"
+                );
+            }
+        }
+    }
+
+    /// ⑥ 跨 scope 拒绝（R-M21-5 租户口径）：两端 scope 不一致 → 整体
+    /// 拒绝零写入，**文案含两端 scope 值**；悬空端点（记忆不在场）拒绝；
+    /// weight 越界（0 / >1）拒绝且文案含 (0,1] 统一口径——校验先于写入，
+    /// 任一不过整批回滚（合法第一条 + 非法第二条混合批也不落第一条）。
+    #[tokio::test]
+    async fn edges_reject_cross_scope_and_bad_weight() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let mine = b.add_memory(&nm("同域锚甲")).await.unwrap();
+            let mine2 = b.add_memory(&nm("同域锚乙")).await.unwrap();
+            let other = b.add_memory(&nm_scope("跨域锚", "team:eng")).await.unwrap();
+            // 跨 scope：文案含两端 scope
+            let err = b
+                .replace_edges(&mine.id, &[new_edge(&other.id, 0.5)])
+                .await
+                .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("personal:hjx"),
+                "[{name}] 文案含 src scope：{msg}"
+            );
+            assert!(msg.contains("team:eng"), "[{name}] 文案含 dst scope：{msg}");
+            assert!(msg.contains("跨 scope"), "[{name}] 拒绝语义明确：{msg}");
+            assert!(
+                b.edges_for(&[mine.id.clone(), other.id.clone()], 2)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 拒绝后零写入"
+            );
+            // 悬空端点：dst 不在场
+            let err = b
+                .replace_edges(&mine.id, &[new_edge("01NOPE", 0.5)])
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("不存在"),
+                "[{name}] 悬空 dst 拒绝"
+            );
+            // weight 越界：0 与 >1（统一文案含 (0,1]）
+            for bad in [0.0f64, 1.5] {
+                let err = b
+                    .replace_edges(&mine.id, &[new_edge(&mine2.id, bad)])
+                    .await
+                    .unwrap_err();
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains("(0,1]"),
+                    "[{name}] weight={bad} 文案含口径：{msg}"
+                );
+            }
+            assert!(
+                b.edges_for(std::slice::from_ref(&mine.id), 1)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 全部拒绝后仍零写入"
+            );
+            // 混合批 fail-fast：第一条合法 + 第二条跨域 → 整批拒绝（无半写）
+            let err = b
+                .replace_edges(
+                    &mine.id,
+                    &[new_edge(&mine2.id, 0.5), new_edge(&other.id, 0.5)],
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("跨 scope"),
+                "[{name}] 混合批整拒"
+            );
+            assert!(
+                b.edges_for(&[mine.id.clone(), mine2.id.clone()], 1)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 混合批不留半写（单事务原子）"
+            );
+        }
+    }
+
+    /// ⑦（PG 面镜像，sqlite 侧见 sqlite.rs `edges_cascade_zero_residue_
+    /// after_physical_delete`）：物理清理记忆后 `delete_edges_touching`
+    /// 触联零残留——返回行数精确、无残留（pg 直查计数锚定）。物理删经
+    /// SQL（DAO 无记忆删除口，pg_search 可见性用例同款形态）。
+    #[tokio::test]
+    async fn pg_edges_cascade_zero_residue_after_physical_delete() {
+        let Some((pgs, _g)) = pg_only().await else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，边级联零残留用例跳过");
+            return;
+        };
+        let a = pgs.add_memory(&nm("pg 级联甲")).await.unwrap();
+        let b = pgs.add_memory(&nm("pg 级联乙")).await.unwrap();
+        let c = pgs.add_memory(&nm("pg 级联丙")).await.unwrap();
+        let d = pgs.add_memory(&nm("pg 级联丁")).await.unwrap();
+        // 累积邻域构造链 a-b-c-d（replace_edges 触达端全换——后写带回边，
+        // B 恒居中，与 id 相对序无关）
+        pgs.replace_edges(&b.id, &[new_edge(&a.id, 0.6), new_edge(&c.id, 0.5)])
+            .await
+            .unwrap();
+        pgs.replace_edges(&c.id, &[new_edge(&b.id, 0.5), new_edge(&d.id, 0.4)])
+            .await
+            .unwrap();
+        let count = || async {
+            sqlx::query("SELECT COUNT(*) FROM memory_edges")
+                .fetch_one(&pgs.pool)
+                .await
+                .unwrap()
+                .try_get::<i64, _>(0)
+                .unwrap()
+        };
+        assert_eq!(count().await, 3, "前置：三条边");
+        // 物理清理 B（版本链先行清 FK）
+        sqlx::query("DELETE FROM memory_versions WHERE memory_id = $1")
+            .bind(&b.id)
+            .execute(&pgs.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM memories WHERE id = $1")
+            .bind(&b.id)
+            .execute(&pgs.pool)
+            .await
+            .unwrap();
+        // 级联清理口：B 触达两条
+        let n = pgs.delete_edges_touching(&b.id).await.unwrap();
+        assert_eq!(n, 2, "触达 B 的边恰两条被清");
+        assert_eq!(count().await, 1, "仅存 (c,d) 边");
+        let remain = pgs
+            .edges_for(&[a.id.clone(), c.id.clone(), d.id.clone()], 2)
+            .await
+            .unwrap();
+        assert_eq!(remain.len(), 1, "零残留");
+        let (cs, cd) = canonical_edge(&c.id, &d.id);
+        assert_eq!(
+            (remain[0].src_id.as_str(), remain[0].dst_id.as_str()),
+            (cs.as_str(), cd.as_str()),
+            "幸存边为 (c,d)"
+        );
+        assert_eq!(pgs.delete_edges_touching(&b.id).await.unwrap(), 0, "幂等");
+    }
+
+    /// ⑧（PG 面镜像，sqlite 侧见 sqlite.rs `v11_self_heal_recreates_
+    /// dropped_edges_table`）：`schema_migrations` 已记 v11 但表被 DROP →
+    /// 重连单事务自愈补建（表 + 索引）；版本账不重记；补建后 DAO 可写。
+    #[tokio::test]
+    async fn pg_v11_self_heal_recreates_dropped_edges_table() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，v11 边表自愈用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        s.truncate_for_test().await.unwrap();
+        sqlx::query("DROP TABLE memory_edges")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        drop(s);
+        let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        for obj in ["memory_edges", "idx_edges_dst"] {
+            let n: i64 = if obj == "memory_edges" {
+                sqlx::query("SELECT COUNT(*) FROM to_regclass('memory_edges')")
+                    .fetch_one(&s2.pool)
+                    .await
+                    .unwrap()
+                    .try_get(0)
+                    .unwrap()
+            } else {
+                sqlx::query("SELECT COUNT(*) FROM pg_indexes WHERE indexname = $1")
+                    .bind(obj)
+                    .fetch_one(&s2.pool)
+                    .await
+                    .unwrap()
+                    .try_get(0)
+                    .unwrap()
+            };
+            assert_eq!(n, 1, "自愈应补建 {obj}");
+        }
+        // 版本账不重记（v11 单行）
+        let recorded: i64 =
+            sqlx::query("SELECT COUNT(*) FROM schema_migrations WHERE version = $1")
+                .bind(11)
+                .fetch_one(&s2.pool)
+                .await
+                .unwrap()
+                .try_get(0)
+                .unwrap();
+        assert_eq!(recorded, 1, "自愈不得重记版本账");
+        // 补建后 DAO 可写（空表形态）
+        let x = s2.add_memory(&nm("pg 自愈甲")).await.unwrap();
+        let y = s2.add_memory(&nm("pg 自愈乙")).await.unwrap();
+        s2.replace_edges(&x.id, &[new_edge(&y.id, 0.5)])
+            .await
+            .unwrap();
+        let got = s2.edges_for(std::slice::from_ref(&x.id), 1).await.unwrap();
+        assert_eq!(got.len(), 1);
+        let (cs, cd) = canonical_edge(&x.id, &y.id);
+        assert_eq!(
+            (got[0].src_id.as_str(), got[0].dst_id.as_str()),
+            (cs.as_str(), cd.as_str())
+        );
+    }
+
     // ---- M13-TB：L0 输入窗口 + gen_cache DAO（双后端等价，迁移 v7） ----
 
     /// L0 输入窗口双后端等价：`(machine, session_id)` 去重语义（跨 machine
@@ -5450,7 +6038,7 @@ mod dual_tests {
         }
         let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
             .await
-            .expect("空库 connect 应建全链 v1..v10");
+            .expect("空库 connect 应建全链 v1..v11");
         let versions: Vec<i64> =
             sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&s.pool)
@@ -5461,10 +6049,10 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
             "逐版记账（v7 = gen_cache；v8 = users；v9 = pg_search 索引——\
              tantivy 逃生舱跳过 DDL 但照记 9，R-M16-1；v10 = transcripts \
-             owner 列，M18）"
+             owner 列，M18；v11 = memory_edges 边表，M21）"
         );
         let m = s.add_memory(&nm("全链迁移后的首条记忆")).await.unwrap();
         s.upsert_vector(&m.id, 2, &[0.99, 0.1]).await.unwrap();
@@ -5515,12 +6103,14 @@ mod dual_tests {
             .await
             .unwrap();
         s.truncate_for_test().await.unwrap();
-        // v9 形态：撤列（自动删 owner 侧索引）+ 撤 v10 记账 + 种一行
+        // v9 形态：撤列（自动删 owner 侧索引）+ 撤 v10 起版本账（v11 连带
+        // ——版本账是线性链，留 11 会使 current 停在 11 而跳过 v10 重放；
+        // v11 表已在场，重放走 IF NOT EXISTS 空转）+ 种一行
         sqlx::query("ALTER TABLE transcripts DROP COLUMN owner")
             .execute(&s.pool)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM schema_migrations WHERE version = $1")
+        sqlx::query("DELETE FROM schema_migrations WHERE version >= $1")
             .bind(10)
             .execute(&s.pool)
             .await
