@@ -5749,8 +5749,8 @@ mod dual_tests {
         // 为 int4，以 i64 解码必失败被 unwrap_or 吞成 0——本测试环境的库
         // owner 可见 pg_stat_activity，holders 应在场；极端权限下诊断行
         // 整体缺席时不误伤）
-        if let Some(i) = msg.find("pid ") {
-            let digits: String = msg[i + 4..]
+        if let Some(i) = msg.find("持锁会话 pid ") {
+            let digits: String = msg[i + "持锁会话 pid ".len()..]
                 .chars()
                 .take_while(|c| c.is_ascii_digit())
                 .collect();
