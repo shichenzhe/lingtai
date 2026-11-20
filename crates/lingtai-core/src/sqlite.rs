@@ -551,12 +551,27 @@ impl SqliteStore {
             // 日志 + 补建**空表**（MIGRATE_V11 幂等 DDL，表 + 索引同批）。
             // 边数据不恢复：link pass 幂等全换可重扫重建（表是结构，边是
             // 可再生产物）；edges DAO 随即可用。
+            // 单事务包裹（T1 评审 Minor-1，[`migrate_v10`] 同房式）：
+            // execute_batch 是逐句 autocommit——建表后建索引前中断会让
+            // 下次 open 的表探针见在场即跳过自愈，idx_edges_dst 永搁。
             tracing::info!(
                 "memory_edges 表缺失（user_version=11 已记账）：自愈补建空边表，\
                  既有边不恢复、link pass 重扫可重建（M21）"
             );
-            conn.execute_batch(MIGRATE_V11)
-                .context("self-heal recreate memory_edges")?;
+            conn.execute_batch("BEGIN")?;
+            let heal = || -> anyhow::Result<()> {
+                conn.execute_batch(MIGRATE_V11)
+                    .context("self-heal recreate memory_edges (v11)")
+            };
+            match heal() {
+                Ok(()) => conn
+                    .execute_batch("COMMIT")
+                    .context("commit self-heal recreate memory_edges (v11)")?,
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(e);
+                }
+            }
         }
         let dims = resolve_vec_dims(&conn, dims)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -1745,11 +1760,14 @@ impl SqliteStore {
 
     /// 邻居边查询：递归 CTE 下推（SQLite 3.8.3+ `WITH RECURSIVE`，与 PG
     /// 同语法交集——R-M21-6 双后端等价）。seed = 触达种子集的边
-    /// （depth 1，两侧 `IN` 动态占位）；walk 按端点接续扩展（`depth <
-    /// hops` 钳制终止——UNION 行级去重消环的重入行，环不死循环由深度
-    /// 上界保证）；末端 JOIN 回 memory_edges 取边负载、DISTINCT 去重
-    /// 边集，`(src_id, dst_id)` 升序确定性返回。hops 已归一 1..=2
-    /// （u32 字面内插，无注入面）；空种子集不触库（零漂移）。
+    /// （depth 1，两侧 `IN` 动态占位）；walk 递归项从走行边的**两侧端点**
+    /// （`IN (w.a, w.b)`）接续扩展——canonical 存储序不保证种子端落 a
+    /// 列，只从单侧展开会在「种子=字典序大端」时漏掉真正 1 跳邻居的挂边
+    /// （T1 评审 Important-1；大端种子用例锁定）；`depth < hops` 钳制
+    /// 终止（UNION 行级去重消环的重入行，环不死循环由深度上界保证）；
+    /// 末端 JOIN 回 memory_edges 取边负载、DISTINCT 去重边集，
+    /// `(src_id, dst_id)` 升序确定性返回。hops 已归一 1..=2（u32 字面
+    /// 内插，无注入面）；空种子集不触库（零漂移）。
     pub(crate) fn edges_for(&self, ids: &[String], hops: u32) -> anyhow::Result<Vec<Edge>> {
         ensure_edge_hops(hops)?;
         if ids.is_empty() {
@@ -1764,7 +1782,8 @@ impl SqliteStore {
                SELECT a, b, 1 FROM seed
                UNION
                SELECT e.src_id, e.dst_id, w.depth + 1
-               FROM memory_edges e JOIN walk w ON e.src_id = w.b OR e.dst_id = w.b
+               FROM memory_edges e JOIN walk w
+                 ON e.src_id IN (w.a, w.b) OR e.dst_id IN (w.a, w.b)
                WHERE w.depth < {hops}
              )
              SELECT DISTINCT me.src_id, me.dst_id, me.weight, me.reason, me.created_at
@@ -1788,7 +1807,9 @@ impl SqliteStore {
         ensure_edge_input(src_id, edges)?;
         let mut conn = self.inner.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        // 端点 scope 预取（同事务快照：校验与写入间无并发改写窗口）
+        // 端点 scope 预取（单条 IN 查询防 N+1；与写入同事务提交，校验
+        // 失败整批回滚。本连接 Mutex 串行化进程内并发；跨进程的写竞态
+        // 由 SQLite 库级写锁兜底——与 PG 侧注记同口径的诚实边界）
         let mut endpoints: Vec<&str> = Vec::with_capacity(edges.len() + 1);
         endpoints.push(src_id);
         endpoints.extend(edges.iter().map(|e| e.dst_id.as_str()));

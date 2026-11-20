@@ -1740,9 +1740,12 @@ impl StoreBackend for PgStore {
 
     /// 邻居边查询：递归 CTE 下推（`WITH RECURSIVE`，与 SQLite 同语法
     /// 交集——R-M21-6 双后端等价；seed 侧种子集 `= ANY($1)` 文本数组，
-    /// 与 SQLite 的动态 IN 占位对应）。hops 已归一 1..=2（u32 字面内插，
-    /// 无注入面）；空种子集不触库（零漂移）。TIMESTAMPTZ 读回原生
-    /// `DateTime<Utc>`。
+    /// 与 SQLite 的动态 IN 占位对应）。walk 递归项从走行边的**两侧端点**
+    /// （`IN (w.a, w.b)`）接续扩展——canonical 存储序不保证种子端落 a
+    /// 列，只从单侧展开会在「种子=字典序大端」时漏掉真正 1 跳邻居的挂边
+    /// （T1 评审 Important-1；大端种子用例锁定）。hops 已归一 1..=2
+    /// （u32 字面内插，无注入面）；空种子集不触库（零漂移）。TIMESTAMPTZ
+    /// 读回原生 `DateTime<Utc>`。
     async fn edges_for(&self, ids: &[String], hops: u32) -> anyhow::Result<Vec<Edge>> {
         ensure_edge_hops(hops).map_err(anyhow::Error::new)?;
         if ids.is_empty() {
@@ -1756,7 +1759,8 @@ impl StoreBackend for PgStore {
                SELECT a, b, 1 FROM seed
                UNION
                SELECT e.src_id, e.dst_id, w.depth + 1
-               FROM memory_edges e JOIN walk w ON e.src_id = w.b OR e.dst_id = w.b
+               FROM memory_edges e JOIN walk w
+                 ON e.src_id IN (w.a, w.b) OR e.dst_id IN (w.a, w.b)
                WHERE w.depth < {hops}
              )
              SELECT DISTINCT me.src_id, me.dst_id, me.weight, me.reason, me.created_at
@@ -1781,9 +1785,11 @@ impl StoreBackend for PgStore {
             .collect()
     }
 
-    /// 同 src 边集全换：单事务内 scope 校验（同事务快照——校验与写入间
-    /// 无并发改写窗口）→ 按端点删旧（canonical 序下 src 可能落在 dst
-    /// 列）→ canonical 归一插入新集（幂等）。
+    /// 同 src 边集全换：单事务内 scope 校验 → 按端点删旧（canonical 序下
+    /// src 可能落在 dst 列）→ canonical 归一插入新集（幂等；校验不过整批
+    /// 回滚）。并发注记（T1 评审 Minor-2）：READ COMMITTED 下 scope 预取
+    /// 是逐语句快照、边表无 FK——并发物理删端点记忆理论上可穿窗留下悬
+    /// 空边；现实风险≈0（全库无生产 DELETE 路径 + M20 serve 单写者守卫）。
     async fn replace_edges(&self, src_id: &str, edges: &[NewEdge]) -> anyhow::Result<()> {
         ensure_edge_input(src_id, edges).map_err(anyhow::Error::new)?;
         let mut tx = self
@@ -1791,7 +1797,8 @@ impl StoreBackend for PgStore {
             .begin()
             .await
             .context("begin tx for replace_edges")?;
-        // 端点 scope 预取（单条 ANY 查询防 N+1；同事务快照）
+        // 端点 scope 预取（单条 ANY 查询防 N+1；与后续写入同事务提交，
+        // 校验失败整批回滚——READ COMMITTED 逐语句快照的并发边界见方法注记）
         let mut endpoints: Vec<String> = Vec::with_capacity(edges.len() + 1);
         endpoints.push(src_id.to_string());
         endpoints.extend(edges.iter().map(|e| e.dst_id.clone()));
@@ -4702,6 +4709,74 @@ mod dual_tests {
             assert_eq!(cyc.len(), 3, "[{name}] 环不死循环且去重边集恰三条");
             let hop1 = b.edges_for(&[tids[0].to_string()], 1).await.unwrap();
             assert_eq!(hop1.len(), 2, "[{name}] 1 跳只含直接触达的两条");
+        }
+    }
+
+    /// ④b（T1 评审 Important-1）：**种子为字典序大端**的 hop=2——
+    /// canonical 存储序下种子边不保证种子端落在 a 列，递归扩展必须两侧
+    /// 端点都走；只从 b 列端扩展会在「种子=大端」时漏掉真正的 1 跳邻居
+    /// 挂边（链 hi-mid-lo 种子 {hi}：缺陷态只回直接边，漏 (mid,lo)）。
+    /// 与 ④ 互补：④ 恒从小端播种（恰好掩盖本缺陷），本用例锁大端。
+    #[tokio::test]
+    async fn edges_for_two_hops_from_large_end_seed() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let mut ms = Vec::new();
+            for i in 0..3 {
+                ms.push(b.add_memory(&nm(&format!("大端链锚{i}"))).await.unwrap());
+            }
+            let mut ids: Vec<&str> = ms.iter().map(|m| m.id.as_str()).collect();
+            ids.sort_unstable();
+            let (lo, mid, hi) = (ids[0], ids[1], ids[2]);
+            // 链 hi-mid-lo（单次全换构造，无共享端点后续覆盖）
+            b.replace_edges(mid, &[new_edge(lo, 0.5), new_edge(hi, 0.5)])
+                .await
+                .unwrap();
+            // 种子 = 大端 hi：1 跳只直接边；2 跳必须经 mid 取到 (mid,lo)
+            let one = b.edges_for(&[hi.to_string()], 1).await.unwrap();
+            assert_eq!(one.len(), 1, "[{name}] 大端种子 1 跳只直接边");
+            assert_eq!((one[0].src_id.as_str(), one[0].dst_id.as_str()), (mid, hi));
+            let two = b.edges_for(&[hi.to_string()], 2).await.unwrap();
+            assert_eq!(two.len(), 2, "[{name}] 大端种子 2 跳完整（含对侧端展开）");
+            assert!(
+                two.iter()
+                    .any(|e| (e.src_id.as_str(), e.dst_id.as_str()) == (lo, mid)),
+                "[{name}] 种子为大端时 2 跳边 (mid,lo) 不得漏（两侧端点扩展）"
+            );
+        }
+    }
+
+    /// ④c（T1 评审 Important-1 的环面）：大端种子 × 三角环——种子是环内
+    /// 字典序最大节点时 hops=2 仍须收齐三条（缺陷态 1 跳邻居侧的两条边
+    /// 全漏，只剩直接触达两条中的一条路径）。
+    #[tokio::test]
+    async fn edges_for_cycle_from_large_end_seed() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let mut tri = Vec::new();
+            for i in 0..3 {
+                tri.push(b.add_memory(&nm(&format!("大端环锚{i}"))).await.unwrap());
+            }
+            let mut tids: Vec<&str> = tri.iter().map(|m| m.id.as_str()).collect();
+            tids.sort_unstable();
+            let (lo, mid, hi) = (tids[0], tids[1], tids[2]);
+            // 三角：单次全换构造（hi 的邻集 = {lo, mid}，一次写全）
+            b.replace_edges(hi, &[new_edge(lo, 0.5), new_edge(mid, 0.5)])
+                .await
+                .unwrap();
+            b.replace_edges(lo, &[new_edge(hi, 0.5), new_edge(mid, 0.5)])
+                .await
+                .unwrap();
+            // 种子 = 大端 hi：1 跳 = 直接触达两条；2 跳 = 补 (lo,mid) 恰三条
+            let one = b.edges_for(&[hi.to_string()], 1).await.unwrap();
+            assert_eq!(one.len(), 2, "[{name}] 大端种子 1 跳两条直接边");
+            let two = b.edges_for(&[hi.to_string()], 2).await.unwrap();
+            assert_eq!(two.len(), 3, "[{name}] 大端种子 2 跳环补全（对侧端展开）");
+            assert!(
+                two.iter()
+                    .any(|e| (e.src_id.as_str(), e.dst_id.as_str()) == (lo, mid)),
+                "[{name}] 对边 (lo,mid) 不得漏"
+            );
         }
     }
 
