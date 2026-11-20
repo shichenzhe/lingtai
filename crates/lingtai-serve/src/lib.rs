@@ -278,6 +278,15 @@ pub struct SearchCfg {
     /// link pass 先产边；eval 同 seed A/B 经 `LINGTAI_EVAL_EXTRA_TOML`
     /// 注入本键（M12 教训：无证据不进生产缺省）。
     pub graph_weight: f64,
+    /// 图路边 weight 门槛（M22，spec §12.18，R-M22-2）：值域 [0,1]——
+    /// 缺省 0.0 = 不过滤（图路现状逐字节零漂移）；> 0 时图路过滤链首道
+    /// 边级淘汰 weight < floor 的边（不贡献邻居、不进 explain
+    /// graph_by_id）；**>1 合法**（语义 = 图路全关——所有边 weight ≤ 1
+    /// 恒 < floor，README 明写）。纯门不缩放：weight 连续调制图路贡献
+    /// 需 M21 图路 A/B 矩阵证据（M12 教训），递延。<0 / NaN 由
+    /// [`validate_search_edge_weight_floor`] 启动明确报错（配置错误不得
+    /// 静默）。
+    pub edge_weight_floor: f64,
 }
 
 impl Default for SearchCfg {
@@ -289,6 +298,7 @@ impl Default for SearchCfg {
             rrf_k: 60,
             query_rewrite: false,
             graph_weight: 0.0,
+            edge_weight_floor: 0.0,
         }
     }
 }
@@ -314,6 +324,22 @@ impl SearchCfg {
     pub fn graph_weight(&self) -> f64 {
         self.graph_weight.max(0.0)
     }
+}
+
+/// 图路边 weight 门槛校验（M22，spec §12.18，R-M22-2；`run()` 启动消费）：
+/// 值域 [0,1]——0 = 不过滤（缺省零漂移）、>0 = 边级淘汰 weight < floor
+/// 的边；**>1 合法**（语义 = 图路全关，README 明写）；<0 与 NaN 属配置
+/// 错误，启动明确报错（[`effective_auth_token`] 校验先例——配置错误
+/// 不得静默，文案含键名与值域指引自助修复）。
+fn validate_search_edge_weight_floor(cfg: &ServeConfig) -> anyhow::Result<()> {
+    let f = cfg.search.edge_weight_floor;
+    anyhow::ensure!(
+        !(f < 0.0 || f.is_nan()),
+        "[search] edge_weight_floor = {f} 非法：值域 [0,1]\
+         （0 = 不过滤缺省；> 1 等价图路全关——合法）；负值/NaN 属配置错误，\
+         请修正后重启"
+    );
+    Ok(())
 }
 
 impl Default for ServerCfg {
@@ -811,6 +837,18 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
             "search graph road enabled (M21): 1-hop neighbors join RRF fusion, fail-closed"
         );
     }
+    // 图路边 weight 门槛（M22，[search] edge_weight_floor）：缺省 0 =
+    // 不过滤（图路现状逐字节零漂移）；<0/NaN 启动校验明确报错（配置
+    // 错误不得静默）；> 0 时 weight < floor 的边不贡献邻居（图路过滤链
+    // 首道——纯门不缩放，R-M22-2）
+    validate_search_edge_weight_floor(&cfg)?;
+    lt.set_edge_weight_floor(cfg.search.edge_weight_floor);
+    if cfg.search.edge_weight_floor > 0.0 {
+        tracing::info!(
+            edge_weight_floor = cfg.search.edge_weight_floor,
+            "search graph edge weight floor enabled (M22): edges below floor contribute no neighbors"
+        );
+    }
     // 查询改写（M17，[search] query_rewrite）：双重闸——开关开且 [llm.chat]
     // 在场才注入；chat 缺失单次 warn（配置意图未满足，能力关闭不报错）。
     wire_query_rewriter(&lt, &cfg);
@@ -1153,6 +1191,7 @@ mod tests {
                 rrf_k: 60,
                 query_rewrite: false,
                 graph_weight: 0.0,
+                edge_weight_floor: 0.0,
             },
             "缺省 = 0.1/0/τ30（M12 校准落定：冻结兼容域内最优）"
         );
@@ -1230,6 +1269,47 @@ mod tests {
         // 负值钳 0（> 0 才是开启门）
         let cfg = parse_cfg("[search]\ngraph_weight = -1\n");
         assert_eq!(cfg.search.graph_weight(), 0.0);
+    }
+
+    /// 图路边 weight 门槛 `[search] edge_weight_floor`（M22，spec §12.18，
+    /// R-M22-2）：缺省 0.0 = 不过滤（图路现状逐字节零漂移）；显式覆盖
+    /// 生效；**>1 合法**（语义 = 图路全关——所有边 weight ≤ 1 恒 < floor，
+    /// README 明写口径）；<0 / NaN 属配置错误，启动校验明确报错
+    /// （[`validate_search_edge_weight_floor`]，`run()` 消费——配置错误
+    /// 不得静默铁则）。
+    #[test]
+    fn config_search_edge_weight_floor_default_overridable_and_validated() {
+        assert_eq!(
+            ServeConfig::default().search.edge_weight_floor,
+            0.0,
+            "缺省 0 = 不过滤（零漂移铁则）"
+        );
+        // 段缺失 → 缺省（serde(default)）
+        let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
+        assert_eq!(cfg.search.edge_weight_floor, 0.0);
+        assert!(validate_search_edge_weight_floor(&cfg).is_ok());
+        // 显式覆盖（边级淘汰通路）
+        let cfg = parse_cfg("[search]\nedge_weight_floor = 0.7\n");
+        assert_eq!(cfg.search.edge_weight_floor, 0.7);
+        assert!(validate_search_edge_weight_floor(&cfg).is_ok());
+        // >1 合法（语义 = 图路全关）
+        let cfg = parse_cfg("[search]\nedge_weight_floor = 1.5\n");
+        assert_eq!(cfg.search.edge_weight_floor, 1.5);
+        assert!(validate_search_edge_weight_floor(&cfg).is_ok());
+        // <0：启动校验明确报错（文案含键名与值域，指引自助修复）
+        let cfg = parse_cfg("[search]\nedge_weight_floor = -0.1\n");
+        let err = validate_search_edge_weight_floor(&cfg).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("edge_weight_floor"), "{msg}");
+        assert!(msg.contains("[0,1]"), "{msg}");
+        // NaN：TOML nan 字面量可解析为 f64 NaN → 同为启动校验拦截面
+        let cfg = parse_cfg("[search]\nedge_weight_floor = nan\n");
+        assert!(cfg.search.edge_weight_floor.is_nan());
+        let err = validate_search_edge_weight_floor(&cfg).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("edge_weight_floor"),
+            "NaN 同报错"
+        );
     }
 
     // ---- M17：[search] query_rewrite 查询改写 ----

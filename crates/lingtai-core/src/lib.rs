@@ -108,6 +108,14 @@ pub struct Lingtai {
     /// （[`vector::rrf_add_road`]，邻居浮现 fail-closed 过 ScopeView/
     /// 时间谓词，R-M21-3/4）。serve 启动注入。
     graph_weight: RwLock<f64>,
+    /// 图路边 weight 门槛（M22，spec §12.18，`[search] edge_weight_floor`）：
+    /// 缺省 0.0 = 不过滤（图路现状逐字节不变——表级 CHECK 保证
+    /// weight ∈ (0,1] 恒 ≥ 0）；> 0 时 [`StoreBackend::edges_for`] 返回的
+    /// 边先过本门，weight < floor 的边整体淘汰（过滤链**首道**，省后续
+    /// 判定——被淘汰边不进邻居派生 rank、不进 explain graph_by_id，
+    /// R-M22-2 纯门不缩放）。serve 启动注入（<0/NaN 在 serve 配置校验
+    /// 面明确报错；core 侧钳 0 防御，同 [`Self::set_graph_weight`] 款）。
+    edge_weight_floor: RwLock<f64>,
     /// M14（spec §12.10-4）：Rewrite 重捕获的软失效联动开关，缺省 **true**
     /// （serve `[dream] invalidate_on_rewrite` 缺省一致；缺省行为变化经
     /// 用户显式批准，spec §12.10-4）。serve 启动按配置注入；capture 两面
@@ -228,6 +236,7 @@ impl Lingtai {
             search_weights: RwLock::new(SearchWeights::default()),
             rrf_k: RwLock::new(RRF_K),
             graph_weight: RwLock::new(0.0),
+            edge_weight_floor: RwLock::new(0.0),
             invalidate_on_rewrite: std::sync::atomic::AtomicBool::new(true),
         })
     }
@@ -543,6 +552,17 @@ impl Lingtai {
         *self.graph_weight.write().unwrap() = w.max(0.0);
     }
 
+    /// 注入图路边 weight 门槛（M22，`[search] edge_weight_floor`；缺省
+    /// 0.0 = 不过滤，图路现状逐字节不变）。<0 / NaN 钳 0（`f64::max` 对
+    /// NaN 取另侧操作数——配置错误按不过滤处理；serve 配置校验面对
+    /// <0/NaN 先行明确报错，本钳为直连调用方的防御面，与
+    /// [`Lingtai::set_graph_weight`] 同款）。> 0 时 edges_for 返回的边先
+    /// 过本门：weight < floor 的边不贡献邻居（纯门不缩放——weight 连续
+    /// 调制图路贡献需 M21 图路 A/B 矩阵证据，M12 教训，R-M22-2 递延）。
+    pub fn set_edge_weight_floor(&self, floor: f64) {
+        *self.edge_weight_floor.write().unwrap() = floor.max(0.0);
+    }
+
     /// 记忆的嵌入文本：title + 空行 + body（无标题即 body）。
     fn embed_text(m: &Memory) -> String {
         match m.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -825,12 +845,29 @@ impl Lingtai {
         // 故障而失败；无邻居浮现 = 对可见性的 fail-closed 保守态）。
         let mut graph_by_id: HashMap<String, u32> = HashMap::new();
         let graph_weight = *self.graph_weight.read().unwrap();
+        let edge_weight_floor = *self.edge_weight_floor.read().unwrap();
         if graph_weight > 0.0 && !entries.is_empty() {
             // 种子 = 两路命中并集（entries 恰为该并集；edges_for 只认
             // 集合，序无关）
             let seeds: Vec<String> = entries.iter().map(|(id, _)| id.clone()).collect();
             match self.store.edges_for(&seeds, 1).await {
                 Ok(edges) if !edges.is_empty() => {
+                    // M22（spec §12.18，R-M22-2）：过滤链**首道**——边级
+                    // weight 门槛。weight < floor 的边在此整体淘汰：两端
+                    // 都不得经此边拿派生 rank、不进 explain graph_by_id
+                    //（口径同其它被滤项：未贡献即不出现）；先于 by_id
+                    // 在场/ScopeView/时间窗判定（边级淘汰省后续逐项判
+                    // 定）。floor 缺省 0.0 时恒真（表级 CHECK 保证
+                    // weight ∈ (0,1] 恒 > 0）——缺省世界逐字节零漂移；
+                    // floor > 1 时全部边淘汰 = 图路等价全关（README 口
+                    // 径），滤后空表经 derived/graph_roads 自然空、下游
+                    // if 守卫短路（零贡献）。纯门不缩放：weight 连续调
+                    // 制图路贡献需 M21 图路 A/B 矩阵证据（M12 教训），
+                    // R-M22-2 裁定递延。
+                    let edges: Vec<_> = edges
+                        .into_iter()
+                        .filter(|e| e.weight >= edge_weight_floor)
+                        .collect();
                     // 两路序位快照（1 起）：图路 rank 派生用——非 explain
                     // 也取真 rank（R-M21-3 裁定）。bm25 序位取**融合前时间
                     // 过滤后**的 bm25_ids 序（与种子集同源，「序位即 rank」
@@ -4536,6 +4573,401 @@ mod hybrid_tests {
             enabled.iter().map(|h| (h.id.as_str(), h.score)).collect();
         approx_f32(by_id[a_id.as_str()], 1.0 / 61.0);
         approx_f32(by_id[b_id.as_str()], 1.0 / 62.0);
+    }
+
+    // ---- M22（spec §12.18，R-M22-2）：edge_weight_floor 图路边门槛 ----
+
+    /// [`graph_seed`] 的边 weight 参数化形态（M22 floor 测试用）：除边
+    /// weight 外与 M21 语料同构（A vec rank1 + 1 跳邻居 B，B 除图路外
+    /// 无浮现通道）。
+    async fn graph_seed_w(
+        neighbor_body: &str,
+        neighbor_scope: &str,
+        weight: f64,
+    ) -> (Lingtai, tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let a = lt.add(sem(None, A_BODY, "personal:hjx")).await.unwrap();
+        let b = lt
+            .add(sem(None, neighbor_body, neighbor_scope))
+            .await
+            .unwrap();
+        lt.store
+            .upsert_vector(&a.id, 2, &[0.99, 0.1])
+            .await
+            .unwrap();
+        lt.store
+            .replace_edges(
+                &a.id,
+                &[crate::backend::NewEdge {
+                    dst_id: b.id.clone(),
+                    weight,
+                    reason: "rule:knn".into(),
+                }],
+            )
+            .await
+            .unwrap();
+        let base = spawn_fake_embeddings([0.95, 0.15]);
+        lt.set_embedder(Some(embedder_for(&base)));
+        (lt, dir, a.id, b.id)
+    }
+
+    /// ① floor 缺省 0 零漂移（R-M22-2）：未注入（缺省）与显式 0.0 同态
+    /// ——边表有边、图路开，邻居照常浮现且（id, score）逐位一致（floor=0
+    /// 时 weight >= 0 恒真，图路段逐字节不变）。
+    #[tokio::test]
+    async fn edge_weight_floor_zero_keeps_graph_road_untouched() {
+        let (lt, _dir, a_id, b_id) =
+            graph_seed_w("零漂移口径的邻居正文补记", "personal:hjx", 0.7).await;
+        lt.set_graph_weight(1.0);
+        // 缺省（未注入 floor）：M21 行为原样——B 浮现、A 两路分+图路贡献
+        let baseline = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert!(baseline.iter().any(|h| h.id == b_id), "缺省 B 浮现");
+        // 显式 0：逐位一致
+        lt.set_edge_weight_floor(0.0);
+        let explicit = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        let strip = |hits: &Vec<crate::index::SearchHit>| -> Vec<(String, f32)> {
+            hits.iter().map(|h| (h.id.clone(), h.score)).collect()
+        };
+        assert_eq!(
+            strip(&baseline),
+            strip(&explicit),
+            "floor 显式 0 与缺省逐位一致（恒真零漂移）"
+        );
+        assert!(explicit.iter().any(|h| h.id == a_id));
+    }
+
+    /// ② floor>0：低 weight 边淘汰——边 weight 0.5 < floor 0.7 → 邻居
+    /// B 不浮现；A 也失去图路贡献（唯一边被淘汰），分值回到纯两路口径
+    /// 1/61（vec rank1，BM25 零命中）。
+    #[tokio::test]
+    async fn edge_weight_floor_low_weight_neighbor_not_surfaced() {
+        let (lt, _dir, a_id, b_id) =
+            graph_seed_w("低权重边被门槛淘汰的邻居正文", "personal:hjx", 0.5).await;
+        lt.set_graph_weight(1.0);
+        lt.set_edge_weight_floor(0.7);
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        let got: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(got, vec![a_id.as_str()], "weight 0.5 < floor 0.7：{got:?}");
+        approx_f32(hits[0].score, 1.0 / 61.0);
+        // 对照：floor 0 → B 浮现（淘汰是 floor 的效果，不是图路关闭）
+        lt.set_edge_weight_floor(0.0);
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.id == b_id),
+            "floor 0 对照组：邻居照常浮现"
+        );
+    }
+
+    /// ③ 高 weight 照常 + 边界含等（`>=` 语义）：weight 0.9 与 weight
+    /// 恰 = floor 0.7 的边都贡献邻居（B 浮现且带 explain 图路证据）。
+    #[tokio::test]
+    async fn edge_weight_floor_high_and_equal_weight_pass() {
+        for w in [0.9, 0.7] {
+            let (lt, _dir, a_id, b_id) =
+                graph_seed_w("高权重边跨过门槛的邻居正文", "personal:hjx", w).await;
+            lt.set_graph_weight(1.0);
+            lt.set_edge_weight_floor(0.7);
+            let out = lt
+                .hybrid_search_explain(QUERY, &MemFilter::default(), None, 10)
+                .await
+                .unwrap();
+            let ids: Vec<&str> = out.hits.iter().map(|h| h.id.as_str()).collect();
+            assert_eq!(ids.len(), 2, "weight {w} ≥ floor：A + 邻居 B：{ids:?}");
+            assert!(ids.contains(&a_id.as_str()) && ids.contains(&b_id.as_str()));
+            assert_eq!(out.hits[0].id, a_id, "两路分+图路的 A 恒在前");
+            let b_hit = out.hits.iter().find(|h| h.id == b_id).unwrap();
+            assert_eq!(
+                b_hit.explain.as_ref().unwrap().graph_rank,
+                Some(2),
+                "weight {w}：B 带图路证据（voucher = A vec rank1 → 派生 2）"
+            );
+        }
+    }
+
+    /// ④ floor=1.0 极端：仅 weight=1.0 的边贡献（B1 浮现、0.9 边的 B2
+    /// 淘汰）；floor=1.01（README「>1 等价图路全关」口径）：全部边淘汰
+    /// ——A 回纯两路分 1/61，两个邻居都不浮现。
+    #[tokio::test]
+    async fn edge_weight_floor_one_extreme_and_above_one_all_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let a = lt.add(sem(None, A_BODY, "personal:hjx")).await.unwrap();
+        let b1 = lt
+            .add(sem(None, "满权重边存活邻居正文补记", "personal:hjx"))
+            .await
+            .unwrap();
+        let b2 = lt
+            .add(sem(None, "次满权重边被淘汰邻居正文", "personal:hjx"))
+            .await
+            .unwrap();
+        lt.store
+            .upsert_vector(&a.id, 2, &[0.99, 0.1])
+            .await
+            .unwrap();
+        lt.store
+            .replace_edges(
+                &a.id,
+                &[
+                    crate::backend::NewEdge {
+                        dst_id: b1.id.clone(),
+                        weight: 1.0,
+                        reason: "llm".into(),
+                    },
+                    crate::backend::NewEdge {
+                        dst_id: b2.id.clone(),
+                        weight: 0.9,
+                        reason: "llm".into(),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let base = spawn_fake_embeddings([0.95, 0.15]);
+        lt.set_embedder(Some(embedder_for(&base)));
+        lt.set_graph_weight(1.0);
+        // floor=1.0：仅 weight=1.0 的 A-B1 边贡献
+        lt.set_edge_weight_floor(1.0);
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        let got: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert!(
+            got.contains(&a.id.as_str()) && got.contains(&b1.id.as_str()),
+            "floor=1.0：A + 满权边邻居 B1：{got:?}"
+        );
+        assert!(
+            !got.contains(&b2.id.as_str()),
+            "floor=1.0：0.9 边淘汰：{got:?}"
+        );
+        // floor=1.01：全部边淘汰（weight ≤ 1 恒 < 1.01）= 图路等价全关
+        lt.set_edge_weight_floor(1.01);
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        let got: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(got, vec![a.id.as_str()], "floor>1：全部边淘汰：{got:?}");
+        approx_f32(hits[0].score, 1.0 / 61.0);
+    }
+
+    /// ⑤ 被淘汰邻居不进 explain graph_by_id（口径同其它被滤项：未贡献
+    /// 即不出现）：floor 淘汰 B2（0.5 < 0.7）→ B2 不在命中（explain 的
+    /// graph_rank 只随命中行外发）；存活的 B1 带 graph_rank=Some(2)，
+    /// A 同（边的另一端 voucher 也在召回中）。对照组 floor 0：B2 在场。
+    #[tokio::test]
+    async fn edge_weight_floor_eliminated_neighbor_absent_from_explain() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let a = lt.add(sem(None, A_BODY, "personal:hjx")).await.unwrap();
+        let b1 = lt
+            .add(sem(None, "存活边邻居正文在场补记", "personal:hjx"))
+            .await
+            .unwrap();
+        let b2 = lt
+            .add(sem(None, "被淘汰边邻居正文缺席补记", "personal:hjx"))
+            .await
+            .unwrap();
+        lt.store
+            .upsert_vector(&a.id, 2, &[0.99, 0.1])
+            .await
+            .unwrap();
+        lt.store
+            .replace_edges(
+                &a.id,
+                &[
+                    crate::backend::NewEdge {
+                        dst_id: b1.id.clone(),
+                        weight: 1.0,
+                        reason: "llm".into(),
+                    },
+                    crate::backend::NewEdge {
+                        dst_id: b2.id.clone(),
+                        weight: 0.5,
+                        reason: "rule:knn".into(),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let base = spawn_fake_embeddings([0.95, 0.15]);
+        lt.set_embedder(Some(embedder_for(&base)));
+        lt.set_graph_weight(1.0);
+        lt.set_edge_weight_floor(0.7);
+        let out = lt
+            .hybrid_search_explain(QUERY, &MemFilter::default(), None, 10)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = out.hits.iter().map(|h| h.id.as_str()).collect();
+        assert!(
+            !ids.contains(&b2.id.as_str()),
+            "被淘汰邻居不进命中/explain：{ids:?}"
+        );
+        for want in [&a.id, &b1.id] {
+            let h = out.hits.iter().find(|h| h.id == *want).unwrap();
+            assert_eq!(
+                h.explain.as_ref().unwrap().graph_rank,
+                Some(2),
+                "{} 应带图路证据（存活边 voucher = A vec rank1）",
+                h.id
+            );
+        }
+        // 对照：floor 0 → B2 经图路浮现（explain 在场）
+        lt.set_edge_weight_floor(0.0);
+        let out = lt
+            .hybrid_search_explain(QUERY, &MemFilter::default(), None, 10)
+            .await
+            .unwrap();
+        assert!(
+            out.hits.iter().any(|h| h.id == b2.id),
+            "对照 floor 0：B2 在场"
+        );
+    }
+
+    /// ⑥ 精排窗组合（R-M22-4）：构造邻居融合分恰处 RERANK_TOP=20 窗边界
+    /// （第 20/21 位），锁定「截断 = 融合契约」——入窗邻居（第 20 位 N8）
+    /// 命运由精排器改写；出窗邻居（第 21 位 N9）不进精排请求、序位原样。
+    ///
+    /// 构造（全部 k=60 手算可验）：12 个种子 M_r（vec rank r，单位向量
+    /// 张角 15°..70° 严格递减）各连 1 跳邻居 N_r（无向量、零 BM25 词重叠
+    /// ——除图路外无浮现通道）。图路列表按（派生 rank r+1, id）升序 = 24
+    /// 项，第 r 对占序位 2r-1/2r → N_r 贡献 ∈ {1/(60+2r-1), 1/(60+2r)}
+    /// （对内 id 序二态，跨 r 严格递减与 id 无关）。终序全排序可手证：
+    /// M 块（两路分 1/(60+r) + 图路 1/(60+~2r)）恒整体压 N 块（纯图路
+    /// 分）→ 终序 = [M1..M12, N1..N12]，N8 恰第 20 位、N9 恰第 21 位。
+    #[tokio::test]
+    async fn graph_neighbor_at_rerank_window_boundary_in_and_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let mut m_ids: Vec<String> = Vec::with_capacity(12);
+        let mut n_ids: Vec<String> = Vec::with_capacity(12);
+        for r in 1..=12i32 {
+            let m = lt
+                .add(sem(
+                    None,
+                    &format!("window seed corpus entry {r} alpha"),
+                    "personal:hjx",
+                ))
+                .await
+                .unwrap();
+            let n = lt
+                .add(sem(
+                    None,
+                    &format!("window neighbor corpus entry {r} beta"),
+                    "personal:hjx",
+                ))
+                .await
+                .unwrap();
+            // 单位向量张角 (10+5r)°：与查询方向（≈9°）夹角严格递增 →
+            // vec rank = r（L2/余弦对单位向量同单调，与后端引擎无关）
+            let ang = (10.0 + 5.0 * r as f32).to_radians();
+            lt.store
+                .upsert_vector(&m.id, 2, &[ang.cos(), ang.sin()])
+                .await
+                .unwrap();
+            lt.store
+                .replace_edges(
+                    &m.id,
+                    &[crate::backend::NewEdge {
+                        dst_id: n.id.clone(),
+                        weight: 0.7,
+                        reason: "rule:knn".into(),
+                    }],
+                )
+                .await
+                .unwrap();
+            m_ids.push(m.id);
+            n_ids.push(n.id);
+        }
+        // 前置：查询与全部 24 条正文零 BM25 词重叠（纯向量路 + 图路）
+        assert!(
+            lt.search(QUERY, &MemFilter::default(), 10)
+                .unwrap()
+                .is_empty(),
+            "前置失败：语料与查询存在 BM25 词重叠，需换正文"
+        );
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data": [{"index": 0, "embedding": [0.95, 0.15]}]})),
+            )
+            .mount(&server)
+            .await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        lt.set_graph_weight(1.0);
+
+        // 基线（无精排）：融合序锁定 = [M1..M12, N1..N12]
+        let baseline = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 24)
+            .await
+            .unwrap();
+        let mut want: Vec<&str> = m_ids.iter().map(|s| s.as_str()).collect();
+        want.extend(n_ids.iter().map(|s| s.as_str()));
+        let got: Vec<&str> = baseline.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(got.len(), 24, "12 种子 + 12 邻居全命中：{got:?}");
+        assert_eq!(
+            got, want,
+            "融合序 = M 块（vec rank 序）+ N 块（派生 rank 序）"
+        );
+        // 窗边界铁证：N8 第 20 位（入窗末位）、N9 第 21 位（出窗首位）
+        assert_eq!(baseline[19].id, n_ids[7], "第 20 位 = N8（入窗末位）");
+        assert_eq!(baseline[20].id, n_ids[8], "第 21 位 = N9（出窗首位）");
+
+        // 精排 mock：请求 texts 必须 = 基线前 20 的正文（含 N8、不含
+        // N9——body_json 精确匹配 + expect(1) 即契约锁），反序应答
+        let mut texts0: Vec<String> = Vec::with_capacity(20);
+        for h in &baseline[..20] {
+            let m = lt.get(&h.id).await.unwrap().unwrap();
+            texts0.push(Lingtai::embed_text(&m));
+        }
+        let n8_body = Lingtai::embed_text(&lt.get(&n_ids[7]).await.unwrap().unwrap());
+        let n9_body = Lingtai::embed_text(&lt.get(&n_ids[8]).await.unwrap().unwrap());
+        assert!(texts0.contains(&n8_body), "N8（第 20 位）应入精排请求");
+        assert!(!texts0.contains(&n9_body), "N9（第 21 位）不得进精排请求");
+        Mock::given(method("POST"))
+            .and(path("/rerank"))
+            .and(body_json(json!({"query": QUERY, "texts": texts0})))
+            // score 随 index 递增：客户端按 score 降序归位 → 精排序 =
+            // 反序（第 20 位 N8 改写到首位）
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    (0..20usize)
+                        .map(|i| json!({"index": i, "score": i as f64 / 20.0}))
+                        .collect::<Vec<_>>(),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        lt.set_reranker(Some(Reranker::new(&server.uri(), None).unwrap()));
+
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 24)
+            .await
+            .unwrap();
+        let got: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        // 终序 = 反序的前 20（N8 从第 20 位改写到首位）+ 原序尾 4（N9
+        // 起原样——出窗邻居不受精排扰动）
+        let mut expect: Vec<&str> = baseline[..20].iter().rev().map(|h| h.id.as_str()).collect();
+        expect.extend(baseline[20..].iter().map(|h| h.id.as_str()));
+        assert_eq!(got, expect, "截断契约：入窗反序 + 出窗原序");
+        assert_eq!(got[0], n_ids[7].as_str(), "入窗末位 N8 经精排改写到首位");
+        assert_eq!(got[20], n_ids[8].as_str(), "出窗首位 N9 序位原样");
     }
 
     /// 委托包装（失败注入专用）：touch_accessed 恒 Err（M5-T1 回写降级
