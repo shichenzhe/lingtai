@@ -1271,8 +1271,11 @@ async fn warmup_converge(backend: &RestBackend, ids: &[String], budget_secs: u64
     let mut waited = 0u64;
     loop {
         let edges = graph_edge_total(backend, ids).await?;
+        // 0 边不算「稳定」：link pass 产边前的空窗（LLM 确认大 payload 可
+        // 达分钟级）被误判 converged 会跳过等待——「未开始」≠「已稳定」
+        //（图路实验实测教训 2026-11-21：假收敛于 0 → 打分在无边库上跑）
         stable_intervals = match prev {
-            Some(p) if p == edges => stable_intervals + 1,
+            Some(p) if p == edges && edges > 0 => stable_intervals + 1,
             _ => 0,
         };
         prev = Some(edges);
@@ -2787,6 +2790,48 @@ mod tests {
                 .unwrap();
             assert!(last_graph2 < first_search2, "timeout 后查询才开跑");
             assert_eq!(report2.dataset.skipped_queries, 0, "timeout 不中断评测");
+        });
+    }
+
+    /// 图路实验教训（2026-11-21）：0 边是「产边未开始」不是「稳定」——
+    /// LLM 确认大 payload 可达分钟级，若 0 被判 converged 会假收敛跳过
+    /// 等待（打分跑在无边库上）。恒 0 + budget 12 → 走满 timeout 路径。
+    #[test]
+    fn warmup_zero_edges_never_converges() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let ds = dataset_n(16);
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 0).await;
+            mount_graph_rounds(&server, 8, |_round| 0).await; // 恒 0 边
+            let report = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                None,
+                12, // budget：r0/r1 各睡 5s 后 r2 判 10+5>12 → timeout
+            )
+            .await
+            .unwrap();
+            assert!(report.queries > 0, "timeout 路径照常评测");
+            let reqs = server.received_requests().await.unwrap();
+            assert_eq!(
+                count_requests(&reqs, "GET", "/api/graph"),
+                3 * 8,
+                "恒 0 不收敛：3 轮 × 8 样本后 budget 到顶走 timeout"
+            );
         });
     }
 
