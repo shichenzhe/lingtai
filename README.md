@@ -632,7 +632,7 @@ peer 会话效率诊断三慢因：①每臂全量重播种+重嵌入（嵌入�
        --data-dir /tmp/eval-store-armB --json > /tmp/arm-b.json
    ```
 
-   **铁律：多臂对比必须每臂 `cp -r` 副本**——每次检索命中都触发 `touch_accessed` 回写（M5-T1），共享同路径的臂会互相污染 recency 底账，A/B 读数不可比。**双守卫**（都明确报错退出）：seed-map 指纹不符（`memories` 数与当前数据集不符 = 换过 `--suite`/`--seed`/`--dataset-file` 而目录没换，重播会叠加语料、沿用会错位打分）；库实况不符（`GET /api/stats` memories 数 ≠ seed-map 记录 = 删库留 map / 库损坏，复用会拿空库打全零报告）。播种路另有**空库守卫**：`--data-dir` 目录非空而无有效 seed-map（首跑崩溃残留）→ 拒绝重播防语料叠加。复用时 `--adopt N > 0` 打 stderr 提示跳过（`--adopt N skipped on prebuilt store (adoption needs fresh run)`——注入只在播种路有意义）。
+   **铁律：多臂对比必须每臂 `cp -r` 副本**——每次检索命中都触发 `touch_accessed` 回写（M5-T1），共享同路径的臂会互相污染 recency 底账，A/B 读数不可比。**双守卫**（都明确报错退出）：seed-map 指纹不符（`memories` 数与当前数据集不符 = 换过 `--suite`/`--dataset-file` 而目录没换，重播会叠加语料、沿用会错位打分；同 suite 换 `--seed` 语料条数恒等（条数纯由 n 决定，seed 只选填充句），指纹与库实况双守卫都拦不住，会静默错位打分——换 seed 必须换目录）；库实况不符（`GET /api/stats` memories 数 ≠ seed-map 记录 = 删库留 map / 库损坏，复用会拿空库打全零报告）。播种路另有**空库守卫**：`--data-dir` 目录非空而无有效 seed-map（首跑崩溃残留）→ 拒绝重播防语料叠加。复用时 `--adopt N > 0` 打 stderr 提示跳过（`--adopt N skipped on prebuilt store (adoption needs fresh run)`——注入只在播种路有意义）。
 
    **边界**：复用不适用 recency A/B 轨——库内 `last_accessed_at`/`created_at` 是首跑时刻的，重放即时间戳漂移（`--adopt`/`recency_weight` 实验走缺省临时库每臂重播）；confidence 异质化同理跳过（`confidence_weight` 轨同理不适用）。
 
