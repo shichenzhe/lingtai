@@ -38,10 +38,10 @@
 //!
 //! M28（eval 提速）：①播种/异质化并发化（窗口 [`EVAL_CONCURRENCY`]，
 //! ids 按请求序归位，打分循环保持串行——recency 回写时序是可比性前提）；
-//! ②`--data-dir <PATH>` 预热库跨臂复用（seed-map 判定，复用跳过播种/
-//! adopt/异质化三段——时间戳与 confidence 旋钮面不容重放）；③
-//! `--warmup-secs N` 边集收敛等待（`GET /api/graph` 轮询至读数稳定，
-//! 见 [`warmup_converge`]）。
+//! ②`--data-dir <PATH>` 预热库跨臂复用（seed-map 指纹判定，复用跳过
+//! 播种/adopt/异质化三段——时间戳与 confidence 旋钮面不容重放；空库
+//! 守卫拦崩溃残留）；③`--warmup-secs N` 边集收敛等待（`GET /api/graph`
+//! 轮询，scope 与样本播种槽位对齐，见 [`warmup_converge`]）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -61,7 +61,7 @@ const SCOPES: [&str; 4] = ["team:eng", "personal:eval", "team:qa", "personal:bet
 const EVAL_CONCURRENCY: usize = 8;
 
 /// seed-map 文件名（M28 --data-dir）：`<data_dir>/eval-seed-map.json`，
-/// 内容 = 播种请求序的 ids（与 dataset.memories 下标一一对应）。
+/// wire 形态见 [`SeedMap`]（语料数指纹 + 请求序 ids）。
 const SEED_MAP_FILE: &str = "eval-seed-map.json";
 
 /// warmup 边集采样数（M28 --warmup-secs）：ids 均匀取样。
@@ -856,15 +856,16 @@ async fn eval_body(
     // type 恒按数据集，走既有 NewMemory 校验）并发化（窗口
     // [`EVAL_CONCURRENCY`]），ids 按请求序归位。
     let ids = match data_dir.and_then(load_seed_map) {
-        Some(ids) => {
-            // ids[i] ↔ memories[i] 是 gold 打分的事实源：数据集变了（seed/
-            // suite/dataset-file 换过）而目录没换 → 长度对不上即拒（重播
-            // 会与库内既有记忆重复，静默换算更毒——fail fast）
-            if ids.len() != dataset.memories.len() {
+        Some(map) => {
+            // 指纹防错位（M28 T2 修复）：map.memories 是建库数据集的语料数
+            // 指纹——与当前数据集不符 = 换过 --suite/--seed/--dataset-file 而
+            // 目录没换，重播会叠加语料、沿用会错位打分，都拒
+            if map.memories != dataset.memories.len() {
                 bail!(
-                    "eval-seed-map.json（{} 条 ids）与当前数据集（{} 条 memories）不同源：\
-                     换用空的 --data-dir 重建预热库，或改回生成该库的数据集参数",
-                    ids.len(),
+                    "eval-seed-map.json 指纹不符：预热库由 {} 条 memories 的数据集构建，\
+                     当前数据集 {} 条——请用同数据集（--suite/--seed/--dataset-file 与首跑\
+                     一致）或删目录重建",
+                    map.memories,
                     dataset.memories.len()
                 );
             }
@@ -873,11 +874,25 @@ async fn eval_body(
                 data_dir
                     .map(|p| p.display().to_string())
                     .unwrap_or_default(),
-                ids.len()
+                map.ids.len()
             );
-            ids
+            map.ids
         }
         None => {
+            // 空库守卫（M28 T2 修复）：--data-dir 复用判定未命中而库非空 =
+            // 首跑崩溃残留（seed-map 末写）或 map 格式不符——重播会叠加语料，
+            // 拒并给重建指引。仅 --data-dir 路径（缺省临时库恒新，零漂移）；
+            // stats 不可读时放行（守卫尽力而为，真 serve 恒有 /api/stats）。
+            if data_dir.is_some() {
+                if let Some(n) = memory_count(backend).await {
+                    if n > 0 {
+                        bail!(
+                            "目录已含 {n} 条记忆——首跑崩溃残留？（seed-map 未写或格式不符）\
+                             请删目录重建或换空目录"
+                        );
+                    }
+                }
+            }
             let ids = seed_store(backend, dataset).await?;
 
             // 采纳注入（M17 --adopt N）：种子完成之后、第一条评测查询之前——对每
@@ -1130,11 +1145,24 @@ fn seed_map_path(data_dir: &Path) -> PathBuf {
     data_dir.join(SEED_MAP_FILE)
 }
 
-/// 读 seed-map：存在且可解析为 `Vec<String>` → 复用判定通过（M28：
-/// 其余形态——不存在/坏 JSON——一律走首跑播种，覆盖写）。
-fn load_seed_map(data_dir: &Path) -> Option<Vec<String>> {
+/// seed-map wire 形态（M28 T2 修复：`{"memories": <N>, "ids": [...]}`，
+/// 取代初版裸 `Vec<String>`）：`memories` = 建库数据集的语料数**指纹位**
+/// （复用时与当前数据集比对，不符即拒——同长度异 seed 的错位打分防不了
+/// 长度、指纹至少把「换数据集」类误用拦成显式报错）；`ids` = 播种请求序
+/// （与 dataset.memories 下标一一对应）。
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct SeedMap {
+    memories: usize,
+    ids: Vec<String>,
+}
+
+/// 读 seed-map：存在、可解析且内部一致（ids.len() == memories）→ 复用
+/// 判定通过（其余形态——不存在/坏 JSON/不一致——一律走播种路，由空库
+/// 守卫拦截「库已非空」的残留场景）。
+fn load_seed_map(data_dir: &Path) -> Option<SeedMap> {
     let raw = std::fs::read_to_string(seed_map_path(data_dir)).ok()?;
-    serde_json::from_str(&raw).ok()
+    let map: SeedMap = serde_json::from_str(&raw).ok()?;
+    (map.ids.len() == map.memories).then_some(map)
 }
 
 /// 写 seed-map（目录不存在先建——与 run() 的 create_dir_all 幂等一致）。
@@ -1144,22 +1172,41 @@ fn save_seed_map(data_dir: &Path, ids: &[String]) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("创建 seed-map 目录失败（{}）", parent.display()))?;
     }
-    let body = serde_json::to_string_pretty(ids).context("序列化 seed-map 失败")?;
+    let map = SeedMap {
+        memories: ids.len(),
+        ids: ids.to_vec(),
+    };
+    let body = serde_json::to_string_pretty(&map).context("序列化 seed-map 失败")?;
     std::fs::write(&p, body).with_context(|| format!("写 seed-map 失败（{}）", p.display()))
 }
 
+/// `GET /api/stats` 的 memories 总数（空库守卫读数；无鉴权临时 serve 直读，
+/// fetch_vectors 同款直连形态。失败/无键 → None = 守卫放行）。
+async fn memory_count(backend: &RestBackend) -> Option<u64> {
+    let url = backend.base.join("/api/stats").ok()?;
+    let resp = reqwest::get(url).await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v: serde_json::Value = resp.json().await.ok()?;
+    v["memories"]["total"].as_u64()
+}
+
 /// 单轮 warmup 读数：ids 均匀 [`WARMUP_SAMPLES`] 样本，逐个
-/// `GET /api/graph?seed=<id>&hops=1`（M23 端点；无鉴权临时 serve 直读，
-/// fetch_vectors 同款直连形态——RestBackend 无 graph 面，MCP crate 零触碰），
-/// 取各响应 edges 数组长度之和。
+/// `GET /api/graph?seed=<id>&hops=1&scope=<槽位>`（M23 端点；scope 与样本
+/// 播种槽位对齐——播种 scope = `SCOPES[idx % 4]`，缺省无参查询会回退
+/// `personal:default` 而四槽语料恒空读数，M28 T2 修复；无鉴权态 Reader 门
+/// 恒放行，team 槽样本可读）。RestBackend 无 graph 面，fetch_vectors 同款
+/// 直连形态——MCP crate 零触碰。
 async fn graph_edge_total(backend: &RestBackend, ids: &[String]) -> Result<u64> {
     let step = (ids.len() / WARMUP_SAMPLES).max(1);
     let mut total = 0u64;
-    for id in ids.iter().step_by(step) {
+    for (idx, id) in ids.iter().enumerate().step_by(step) {
         let mut url = backend.base.join("/api/graph").context("join /api/graph")?;
         url.query_pairs_mut()
             .append_pair("seed", id)
-            .append_pair("hops", "1");
+            .append_pair("hops", "1")
+            .append_pair("scope", SCOPES[idx % SCOPES.len()]);
         let resp = reqwest::Client::new()
             .get(url)
             .send()
@@ -2361,8 +2408,13 @@ mod tests {
     }
 
     /// eval 全端点假 serve：POST add（echo id）+ PATCH + GET + search
-    /// （固定命中集）+ stats。graph 端点按用例另挂（测③）。
-    async fn mount_eval_surface(server: &MockServer, hits: Vec<serde_json::Value>) {
+    /// （固定命中集）+ stats（`memories.total` 可控——空库守卫读数）。
+    /// graph 端点按用例另挂（测③/⑤）。
+    async fn mount_eval_surface(
+        server: &MockServer,
+        hits: Vec<serde_json::Value>,
+        memory_total: u64,
+    ) {
         Mock::given(method("POST"))
             .and(path("/api/memories"))
             .respond_with(|req: &MockRequest| {
@@ -2393,9 +2445,9 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/api/stats"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "vectors": 0 })),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "vectors": 0, "memories": { "total": memory_total } }),
+            ))
             .mount(server)
             .await;
     }
@@ -2481,7 +2533,7 @@ mod tests {
                 .map(|m| dto_json(&echo_id(&m.body)))
                 .collect();
             let server = MockServer::start().await;
-            mount_eval_surface(&server, hits).await;
+            mount_eval_surface(&server, hits, 0).await;
             let backend = mock_backend(&server);
             let dir = TempSubdir::new("reuse");
 
@@ -2495,13 +2547,15 @@ mod tests {
             assert_eq!(posts1, ds.memories.len(), "首跑全量播种");
             assert_eq!(patch1, ds.memories.len(), "异质化 PATCH 每条一次（复用前）");
             let map_path = dir.path().join("eval-seed-map.json");
-            let map: Vec<String> =
+            let map: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&map_path).unwrap()).unwrap();
-            for (i, id) in map.iter().enumerate() {
+            assert_eq!(map["memories"], ds.memories.len(), "指纹位 = 语料数");
+            let ids = map["ids"].as_array().unwrap();
+            for (i, id) in ids.iter().enumerate() {
                 assert_eq!(
                     id,
-                    &echo_id(&ds.memories[i].body),
-                    "map[{i}] ↔ memories[{i}]"
+                    &serde_json::json!(echo_id(&ds.memories[i].body)),
+                    "map.ids[{i}] ↔ memories[{i}]"
                 );
             }
 
@@ -2543,8 +2597,8 @@ mod tests {
     }
 
     /// 测②（M28）：--data-dir 新路径（目录不存在——先建）跑完 →
-    /// `<PATH>/eval-seed-map.json` 在，内容按 serde_json Vec<String> 可解
-    /// 且 = 请求序 ids。
+    /// `<PATH>/eval-seed-map.json` 在，wire 形态 `{"memories": N, "ids":
+    /// [...]}`（指纹 + 请求序 ids，M28 T2 修复格式）。
     #[test]
     fn seed_map_written_after_fresh_run() {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -2556,7 +2610,7 @@ mod tests {
                 .map(|m| dto_json(&echo_id(&m.body)))
                 .collect();
             let server = MockServer::start().await;
-            mount_eval_surface(&server, hits).await;
+            mount_eval_surface(&server, hits, 0).await;
             let dir = TempSubdir::new("seedmap");
             assert!(!dir.path().exists(), "新路径：目录由 eval 先建");
 
@@ -2574,11 +2628,17 @@ mod tests {
             .unwrap();
 
             let map_path = dir.path().join("eval-seed-map.json");
-            let raw = std::fs::read_to_string(&map_path).unwrap();
-            let parsed: Vec<String> = serde_json::from_str(&raw).unwrap();
-            assert_eq!(parsed.len(), ds.memories.len());
-            for (i, id) in parsed.iter().enumerate() {
-                assert_eq!(id, &echo_id(&ds.memories[i].body), "ids 保序落盘");
+            let map: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&map_path).unwrap()).unwrap();
+            assert_eq!(map["memories"], ds.memories.len(), "指纹位 = 语料数");
+            let ids = map["ids"].as_array().unwrap();
+            assert_eq!(ids.len(), ds.memories.len());
+            for (i, id) in ids.iter().enumerate() {
+                assert_eq!(
+                    id,
+                    &serde_json::json!(echo_id(&ds.memories[i].body)),
+                    "ids 保序落盘"
+                );
             }
         });
     }
@@ -2605,7 +2665,7 @@ mod tests {
 
             // 收敛路径：10,10,12,12,12 → 第 5 轮（第二个持平间隔）收敛
             let server = MockServer::start().await;
-            mount_eval_surface(&server, hits.clone()).await;
+            mount_eval_surface(&server, hits.clone(), 0).await;
             mount_graph_rounds(&server, 8, |round| if round < 2 { 10 } else { 12 }).await;
             let report = eval_body(
                 &mock_backend(&server),
@@ -2656,7 +2716,7 @@ mod tests {
             // 超时路径：边数每轮 +1 永不稳定，budget 11 → r1/r2/r3（0/5/10s）
             // 后下一轮越界即 timeout，查询照常开跑
             let server2 = MockServer::start().await;
-            mount_eval_surface(&server2, hits).await;
+            mount_eval_surface(&server2, hits, 0).await;
             mount_graph_rounds(&server2, 8, |round| 10 + round).await;
             let report2 = eval_body(
                 &mock_backend(&server2),
@@ -2746,6 +2806,160 @@ mod tests {
                 within.len() >= 5,
                 "首响应完成前应有 ≥5 请求在飞（实际 {}：串行回归恒 1）",
                 within.len()
+            );
+        });
+    }
+
+    /// 测⑤（M28 T2 修复：warmup scope 对齐）：graph_edge_total 的每个样本
+    /// 请求带 `scope` 参数且与该样本的播种槽位对齐（播种 scope =
+    /// `SCOPES[idx % 4]`——缺省无参查询回退 personal:default，四槽语料恒
+    /// 空读数）。16 ids → step 2 → 样本位 0,2,…,14 → 期望 scope 逐位核对，
+    /// 另锁 hops=1 在参。
+    #[test]
+    fn warmup_graph_queries_carry_seeded_scope() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/api/graph"))
+                .respond_with(|_: &MockRequest| {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "nodes": [],
+                        "edges": [serde_json::json!({}), serde_json::json!({})]
+                    }))
+                })
+                .mount(&server)
+                .await;
+            let ids: Vec<String> = (0..16).map(|i| format!("seed-id-{i:02}")).collect();
+            let total = graph_edge_total(&mock_backend(&server), &ids)
+                .await
+                .unwrap();
+            assert_eq!(total, 2 * 8, "8 样本 × 2 边");
+
+            let reqs = server.received_requests().await.unwrap();
+            let graph_reqs: Vec<_> = reqs
+                .iter()
+                .filter(|r| r.method.as_str() == "GET" && r.url.path() == "/api/graph")
+                .collect();
+            assert_eq!(graph_reqs.len(), 8, "16 ids 均匀 8 样本（step 2）");
+            let seed_at = |s: &str| -> usize {
+                s.strip_prefix("seed-id-")
+                    .and_then(|n| n.parse().ok())
+                    .expect("seed 形态 seed-id-<idx>")
+            };
+            for r in &graph_reqs {
+                let pairs: Vec<(String, String)> = r
+                    .url
+                    .query_pairs()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect();
+                let get = |k: &str| pairs.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.clone());
+                let seed = get("seed").expect("seed 参数在");
+                let scope = get("scope").expect("scope 参数在（槽位对齐）");
+                assert_eq!(get("hops").as_deref(), Some("1"));
+                let idx = seed_at(&seed);
+                assert_eq!(
+                    scope,
+                    SCOPES[idx % SCOPES.len()],
+                    "样本（ids[{idx}]）的 scope 须与其播种槽位一致"
+                );
+            }
+        });
+    }
+
+    /// 测⑥（M28 T2 修复：seed-map 指纹）：map 的 memories 指纹与当前数据集
+    /// 语料数不符 → 明确报错（文案含两数字与重建指引），不播种不覆盖。
+    #[test]
+    fn seed_map_fingerprint_mismatch_errors() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_n(6);
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 0).await;
+            let dir = TempSubdir::new("fingerprint");
+            // 伪 map：内部一致（16 ids ↔ memories 16）但与数据集（6）不符
+            let foreign_ids: Vec<String> = (0..16).map(|i| format!("foreign-{i}")).collect();
+            std::fs::create_dir_all(dir.path()).unwrap();
+            std::fs::write(
+                dir.path().join("eval-seed-map.json"),
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "memories": foreign_ids.len(),
+                    "ids": foreign_ids,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            let err = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                Some(dir.path()),
+                0,
+            )
+            .await
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("16") && msg.contains("6"), "两数字：{msg}");
+            assert!(msg.contains("同数据集"), "指引：{msg}");
+            assert!(msg.contains("删目录重建"), "指引：{msg}");
+            // 未播种（指纹不符在空库守卫与播种之前拦截）
+            let reqs = server.received_requests().await.unwrap();
+            assert_eq!(
+                count_requests(&reqs, "POST", "/api/memories"),
+                0,
+                "指纹不符不得播种"
+            );
+        });
+    }
+
+    /// 测⑦（M28 T2 修复：空库守卫）：--data-dir 复用判定未命中而库非空
+    /// （首跑崩溃残留 / map 格式不符）→ 明确报错退出，零播种（防语料叠加）。
+    #[test]
+    fn non_empty_dir_seeding_guard_errors() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_n(4);
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 13).await; // stats：库已含 13 条
+            let dir = TempSubdir::new("guard");
+
+            let err = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                Some(dir.path()),
+                0,
+            )
+            .await
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("13 条记忆"), "带残留计数：{msg}");
+            assert!(
+                msg.contains("删目录重建") || msg.contains("换空目录"),
+                "指引：{msg}"
+            );
+            let reqs = server.received_requests().await.unwrap();
+            assert_eq!(
+                count_requests(&reqs, "POST", "/api/memories"),
+                0,
+                "非空目录不得播种（防叠加语料）"
             );
         });
     }
