@@ -92,7 +92,7 @@ PreCompact 输出契约（M7 起，2026-11 实查 code.claude.com/docs/en/hooks 
 | `lingtai doctor` | | 连通性检测：GET `/api/index` + POST `/mcp` initialize 握手（均携带已配置 token），表格输出 OK/FAIL + 后端显示一行（`x-lingtai-storage` 头，M4）+ 鉴权探测一行（M8：401 时提示配置 `LINGTAI_TOKEN`/`[client] auth_token` 或 token 被拒）；任一检查失败退出码 1 |
 | `lingtai embed` | `--batch <N>`（缺省 32）、`--config <PATH>`（全局） | 向量嵌入回填：REST 调 `POST /api/admin/embed-backfill`（服务端持有 embedder，CLI 保持远程消费方），stdout 一行摘要 |
 | `lingtai watch` | `--dir <PATH>`（缺省 `[client] memory_dir`）、`--debounce-ms <N>`（缺省 2000）、`--pull-secs <N>`（缺省 30） | auto memory 目录跨机双向同步（走 REST，见下节） |
-| `lingtai eval` | `--suite <NAME>`（缺省 `synth-zh-100`；与 `--dataset-file` 互斥）、`--dataset-file <PATH>`（M19 外部基准数据集 JSON，见「检索质量评测」节）、`--k <LIST>`（逗号分隔，缺省 `5,20`）、`--embedding-url <URL>` + `--embedding-model <M>`（成对可选）、`--json`、`--seed <N>`（缺省 42）、`--adopt <N>`（缺省 0；M17 采纳注入——gold 前 N 条 GET 触访问时间戳，recency A/B 度量用）、`--data-dir <PATH>`（M28 预热库跨臂复用，见「eval 执行效率」段）、`--warmup-secs <N>`（缺省 0；M28 图边集收敛等待上限秒）；env `LINGTAI_EVAL_EXTRA_TOML`（可选，追加进临时 serve 配置——调优 A/B 用，LLM 臂 `[llm.chat]` 注入同此） | 检索质量评测：自起临时 serve（tempdir + 随机端口 + 结束全清，sqlite 态，不碰真实库），seeded 确定性数据集（词法簇 + 改写簇，跨 scope 播种）或外部基准数据集（LOCOMO/LongMemEval 转换产物），输出 recall@k / MRR 两子集分列表格或 JSON（见「检索质量评测」节） |
+| `lingtai eval` | `--suite <NAME>`（缺省 `synth-zh-100`；与 `--dataset-file` 互斥）、`--dataset-file <PATH>`（M19 外部基准数据集 JSON，见「检索质量评测」节）、`--k <LIST>`（逗号分隔，缺省 `5,20`）、`--embedding-url <URL>` + `--embedding-model <M>`（成对可选）、`--json`、`--seed <N>`（缺省 42）、`--adopt <N>`（缺省 0；M17 采纳注入——gold 前 N 条 GET 触访问时间戳，recency A/B 度量用）、`--data-dir <PATH>`（M28 预热库跨臂复用，见「eval 执行效率」段）、`--warmup-secs <N>`（缺省 0；M28 图边集收敛等待上限秒）、`--qa-judge`（M29 LLM-as-judge QA 评测层：检索 top-5 上下文 → chat 生成 → judge 0/1 打分；需数据集 queries 带 answer + env 的 `[llm.chat]` 段，见「QA-judge 评测层」节）；env `LINGTAI_EVAL_EXTRA_TOML`（可选，追加进临时 serve 配置——调优 A/B 用，LLM 臂 `[llm.chat]` 注入同此） | 检索质量评测：自起临时 serve（tempdir + 随机端口 + 结束全清，sqlite 态，不碰真实库），seeded 确定性数据集（词法簇 + 改写簇，跨 scope 播种）或外部基准数据集（LOCOMO/LongMemEval 转换产物），输出 recall@k / MRR 两子集分列表格或 JSON（见「检索质量评测」节） |
 
 `--type` 取值：`episodic | semantic | procedural | feedback | user`。
 
@@ -652,14 +652,14 @@ peer 会话效率诊断三慢因：①每臂全量重播种+重嵌入（嵌入�
 
 ### 外部基准数据集（M19：公开基准对齐，`--dataset-file`）
 
-eval 支持外部基准数据集（LOCOMO / LongMemEval 形态）——检索质量首次有**外部锚点**：synth 套件是构造数据、考相对回归；公开基准的读数可与论文/他人方案横比。v1 口径 = **检索对齐**（gold 证据召回的 recall@k / MRR，不做答案生成评分——那是 RAG-eval，远期）。
+eval 支持外部基准数据集（LOCOMO / LongMemEval 形态）——检索质量首次有**外部锚点**：synth 套件是构造数据、考相对回归；公开基准的读数可与论文/他人方案横比。v1 口径 = **检索对齐**（gold 证据召回的 recall@k / MRR）；答案生成评分自 M29 起可选叠加（`--qa-judge`，见下节「QA-judge 评测层」）。
 
 ```bash
 lingtai eval --dataset-file <path.json> --k 3,5 --json
 # 与 --suite 互斥（同给报错）；缺省两不给 = synth-zh-100（零漂移）
 ```
 
-- **文件 schema（单 JSON；确定性校验——重复 memory id / 悬空 gold / 空 gold / 坏 JSON 均带索引或行列位置报错，非法数据不进管线）**：`{"memories":[{"id","title?","body","tags?"}],"queries":[{"q","gold":[memory-id],"subset?"}]}`。gold 引用 memory id（加载时映射成语料下标，与 synth 走同一评测管线）；`--k`/`--json`/`--adopt`/`LINGTAI_EVAL_EXTRA_TOML`/`--embedding-*` 对外部数据集同样生效；subset 缺省 `all`，自定义子集名（如 LOCOMO 的 multi-hop）只计入 `all` 分列——词法/改写二分是 synth 专属构造，不套用外部基准。
+- **文件 schema（单 JSON；确定性校验——重复 memory id / 悬空 gold / 空 gold / 坏 JSON 均带索引或行列位置报错，非法数据不进管线）**：`{"memories":[{"id","title?","body","tags?"}],"queries":[{"q","gold":[memory-id],"subset?","answer?"}]}`。gold 引用 memory id（加载时映射成语料下标，与 synth 走同一评测管线）；`answer`（M29 起，可选）= 参考答案，`--qa-judge` 判分锚（convert_bench 已透传 LOCOMO；缺键 = 无 QA 读数，旗标开才要求）；`--k`/`--json`/`--adopt`/`LINGTAI_EVAL_EXTRA_TOML`/`--embedding-*` 对外部数据集同样生效；subset 缺省 `all`，自定义子集名（如 LOCOMO 的 multi-hop）只计入 `all` 分列——词法/改写二分是 synth 专属构造，不套用外部基准。
 - **报告溯源**：此路径 `dataset.source=文件路径`、`suite="external"`、`seed=0`；`scope-prefix sanity` 只断「有命中时无越界」——外部集探针（首条**可执行**查询 + `team:*` 前缀）零命中时报 `n/a (probe hits: 0)`，不误报 FAIL（synth 路径仍含非空断言，见本节「输出」段三态说明）。
 - **单查询 400 skip（查询语法类）**：自然英语问句含 `10:30` 等冒号时间时，tantivy QueryParser 按 `字段:值` 解析 → `GET /api/search` 400。此类**单查询失败降级为 skip+计数**（与转换器「不造假」哲学同构：不虚构零分读数、也不整体中止无报告）——报告 `dataset.skipped_queries` 计数 + stderr 一行汇总（首条示例截断），跳过项不进 recall/MRR 分母；表格模式同步给提示行。降级面最小：**仅 400 一类**，连接错 / 5xx 等其余失败仍硬中断（eval 自起 serve，5xx = 自身缺陷，静默吞掉反而掩盖回归）。synth 查询恒安全（`skipped_queries` 恒 0），该机制读数只出现在外部数据集路径。
 
@@ -695,6 +695,31 @@ lingtai eval --dataset-file longmemeval.json --k 3,5,10 --json > /tmp/lme-bm25.j
 
 - **会话级退化 gold 的 recall 上限**（见上节注记）：LongMemEval 无轮级证据题目 gold = 整会话全部轮，recall@k 受 `min(k, |gold|)` 钳制。
 - **英文语料大小写敏感**：索引 jieba 分词无 LowerCaser，问句句首 `What` 对正文小写 `what` 不命中——英文基准横比读数系统性偏低；与其他方案（多数做了大小写归一）对比时须意识到这一口径差。
+
+### QA-judge 评测层（M29：`--qa-judge`，LLM-as-judge 读数）
+
+M19 外部基准的 v1 口径是检索对齐（gold 证据召回）；`--qa-judge` 在检索打分之上叠加**答案生成评分**（LLM-as-judge——业界 Mem0/Zep 的 QA 口径）：检索 top-5 命中（title+body）拼上下文 → chat 生成简答 → judge 严格输出 0/1 打分。报告 additive 新增 `qa_judge` 块（旗标关 = 键不出现，缺省报告逐字节零漂移）：
+
+```json
+"qa_judge": { "score": 0.62, "n": 1327, "judge_parse_fail": 3, "judge_model": "Qwen3.6-35B-A3B-4bit" }
+```
+
+- **链路语义**：每查询 **2 次 LLM 调用**（生成 `max_tokens=256` + judge `max_tokens=8`——judge prompt 要求严格只输出 `0`/`1` 单字符；非法输出按 0 分计 + `judge_parse_fail` 计数，不剔分母——宽解析会把模型发挥当读数）；上下文 = 检索命中前 **5** 条（`QA_CONTEXT_TOP=5`）的 title+body；HTTP 400 语法类 skip 的查询**不进 QA 分母**（`n` = 实际进链查询数）；chat 调用失败硬中断（配置性失败不静默记 0 毒化读数）；进度每 100 查询打一行 stderr（`qa-judge: N/M done`，stdout 数据通道不受影响）。`--k` 最大值 < 5 时 QA 上下文随之收窄（stderr 提示行 `note: --k max < 5 → QA context narrowed to <N> hits`）。
+- **answer 依赖**：数据集 queries 需带 `answer` 字段（参考答案）——LOCOMO 的 `convert_bench` 已透传（原始 qa 项无 answer 时键不出现）；synth 套件不产 answer，旗标开即**明确报错**（缺失/空白计数入文案，播种前拦截——不跑评测）。LongMemEval 分支暂不透传 answer（brief 范围只接 LOCOMO）。
+- **chat 配置源**：`LINGTAI_EVAL_EXTRA_TOML` 的 `[llm.chat]` 段——与被测 serve **同一份注入**（eval 进程内解析同一字符串，零新 env）；无 env / 无 chat 段 / 坏 TOML 都明确报错（文案带配置指引）。`enable_thinking = false` 用法见上「eval 执行效率」段（Qwen3.6-35B-A3B 实测 0.077s/次——1650 查询 × 2 调用的量级前提）。
+- **同模型局限（读数必读）**：生成器与 judge **共用同一 `[llm.chat]` 端点**——自评偏差已知（同模型倾向认可自己的生成风格），QA 分读数**必须带 `judge_model` 限定引用**（`judge_model` 键即为此留的溯源位）。独立 judge 模型是未来配置扩展（如 EXTRA_TOML 另立 `[llm.judge]` 段），非当前承诺。
+- **业界口径对齐**：Mem0 论文 LOCOMO LLM-judge **66.9%**（graph 68.4%）——第三方复现 50% 出头、judge 模型不一致的批评在案（arXiv:2504.19413）；Zep 主基准是 DMR/LongMemEval 而**非 LOCOMO**（arXiv:2501.13956，其 temporal-reasoning 分项即 QA 分口径）。**lingtai QA 分与 Mem0 同口径可横比**（检索→生成→judge 0/1）；读数需带 `judge_model` 限定——跨 judge 模型的数字不可直接对比（Mem0 论文读数本身的 judge 模型限定同样适用）。
+
+用法（LOCOMO 带 answer 重转换 + QA 臂）：
+
+```bash
+# 1) 重转换（M19 时期的旧产物无 answer 键——M29 起转换器透传；加载器向后
+#    兼容旧产物，仅 --qa-judge 需要 answer）
+cargo run -p lingtai-cli --example convert_bench -- locomo <locomo10.json> /tmp/locomo.json
+# 2) QA 臂（混合检索 + chat 生成/判分；--data-dir 预热库复用 / --warmup-secs 照常可用）
+LINGTAI_EVAL_EXTRA_TOML=$'[llm.chat]\nbase_url = "http://127.0.0.1:8002/v1"\nmodel = "Qwen3.6-35B-A3B-4bit"\nenable_thinking = false\n\n[llm.embedding]\nbase_url = "http://127.0.0.1:11434/v1"\nmodel = "bge-m3"\n' \
+  lingtai eval --dataset-file /tmp/locomo.json --k 3,5,20 --qa-judge --json > /tmp/locomo-qa.json
+```
 
 ## 运营统计（M7）
 

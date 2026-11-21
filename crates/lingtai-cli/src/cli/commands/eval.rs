@@ -821,8 +821,8 @@ fn qa_chat_cfg(extra: &str) -> Result<lingtai_core::llm::ChatCfg> {
     if extra.trim().is_empty() {
         bail!(
             "--qa-judge 需要 chat 端点：环境变量 LINGTAI_EVAL_EXTRA_TOML 未设置或为空\
-             ——请设为含 [llm.chat] 段（base_url/model[/api_key/enable_thinking]）的\
-             TOML 字符串（与 serve 注入同一份，如 [llm.chat] 段配 OpenAI 兼容端点）"
+             ——请设为含 [llm.chat] 段（base_url/model[/api_key/enable_thinking]）\
+             的 TOML 字符串（与 serve 注入同一份，如 [llm.chat] 段配 OpenAI 兼容端点）"
         );
     }
     /// EXTRA_TOML 的 eval 侧视图：只取 `[llm.chat]`（其余节忽略——serde
@@ -1167,6 +1167,12 @@ async fn eval_body(
     // **仅 400 一类**——连接错 / 5xx 等其余失败仍硬中断（eval 自起
     // serve，5xx = 自身缺陷，静默吞掉反而掩盖回归）。
     let max_k = *ks.last().unwrap();
+    // QA 上下文口径提示（M29 review Minor①）：--k 最大值 < QA_CONTEXT_TOP
+    // 时生成上下文只剩 max_k 条命中——缩水不静默（沿用 adopt_skip_note 的
+    // note: 英文一行 stderr 先例）
+    if qa.is_some() && max_k < QA_CONTEXT_TOP {
+        eprintln!("note: --k max < {QA_CONTEXT_TOP} → QA context narrowed to {max_k} hits");
+    }
     let mut scored: Vec<ScoredCase> = Vec::with_capacity(dataset.cases.len());
     let mut skipped_idx: Vec<usize> = Vec::new();
     // QA-judge 累计器（M29）：qa=None 时全零不动（零漂移）
