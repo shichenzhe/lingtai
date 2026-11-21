@@ -271,6 +271,14 @@ pub struct PostgresCfg {
     /// 同源经 [`lingtai_core::graph::GraphBackendKind::parse`] 收口）。
     /// SQLite 部署经 `[storage.graph]` 键选图后端（本键不消费）。
     pub graph_backend: String,
+    /// 守卫连接 split-brain 探活周期秒（M25，spec §12.21）：缺省 30——
+    /// serve 启动 spawn 周期任务，经守卫连接自身跑 advisory lock 持有
+    /// 自检（[`lingtai_core::pg::PgStore::spawn_guard_probe`]），探针
+    /// 失败或锁不在 → `error!` + `exit(1)` fail-closed（宁可停服不可
+    /// 双写）；成功静默零日志（可观察面不变——缺省开启为 M25 有意的
+    /// 语义修订，README/design 由 Task 2 承接）。0 = 关闭逃生舱（回
+    /// M20 行为：split-brain 风险由部署侧自查承担）。
+    pub guard_probe_secs: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -416,6 +424,9 @@ impl Default for PostgresCfg {
             // M23（spec §12.19）：缺省 relational（既有递归 CTE 行为，
             // 逐字节零漂移）；"age" 为显式开启（扩展缺席启动报错）。
             graph_backend: "relational".into(),
+            // M25（spec §12.21）：缺省 30s 开启（语义修订）；
+            // 0 = 逃生舱关闭（回 M20 行为）。
+            guard_probe_secs: 30,
         }
     }
 }
@@ -776,6 +787,17 @@ pub async fn open_lingtai(cfg: &ServeConfig) -> anyhow::Result<(Arc<Lingtai>, St
             //（attach 明确报错 R-M24-2 + 门面镜像槽 + 启动 rebuild 收敛）；
             // relational 缺省：零额外动作零漂移
             let store = PgStore::connect_with_pool(dsn, dims, pg.max_pool, bm25).await?;
+            // M25（spec §12.21，R-M25-1/2/4）：守卫连接 split-brain 探活
+            // ——周期经守卫连接自身跑锁持有自检；失败/失锁 → 生产闭包
+            // error! + exit(1) fail-closed（宁可停服不可双写；测试注入
+            // 面在 lingtai-core pg 用例）。guard_probe_secs=0 → 不 spawn
+            //（逃生舱，回 M20 行为）；成功静默零日志。图后端三分派分支
+            // 共用，故置于 match 之前注入。
+            let on_fail: lingtai_core::pg::GuardProbeFail = Arc::new(|msg: &str| {
+                tracing::error!("{msg}");
+                std::process::exit(1);
+            });
+            let _probe = store.spawn_guard_probe(pg.guard_probe_secs, on_fail);
             match graph_kind {
                 lingtai_core::graph::GraphBackendKind::Relational => {}
                 lingtai_core::graph::GraphBackendKind::Age => {
@@ -1237,6 +1259,34 @@ mod tests {
         );
     }
 
+    /// M25（spec §12.21）：`[storage.postgres] guard_probe_secs`——缺省
+    /// 30（守卫连接 split-brain 探活**缺省开启**，语义修订）/ 显式 0
+    /// （关闭逃生舱，回 M20 行为）/ 显式值解析。
+    #[test]
+    fn config_postgres_guard_probe_secs_values() {
+        // 缺省 30：未给键（含 PostgresCfg::default）
+        let cfg = parse_cfg(
+            "[storage]\nbackend = \"postgres\"\n\
+             [storage.postgres]\ndsn = \"postgresql://u:p@h:5432/lingtai\"\n",
+        );
+        assert_eq!(cfg.storage.postgres.guard_probe_secs, 30);
+        assert_eq!(PostgresCfg::default().guard_probe_secs, 30);
+        // 显式 0 = 逃生舱关闭
+        let cfg = parse_cfg(
+            "[storage]\nbackend = \"postgres\"\n\
+             [storage.postgres]\ndsn = \"postgresql://u:p@h:5432/lingtai\"\n\
+             guard_probe_secs = 0\n",
+        );
+        assert_eq!(cfg.storage.postgres.guard_probe_secs, 0);
+        // 显式自定义周期
+        let cfg = parse_cfg(
+            "[storage]\nbackend = \"postgres\"\n\
+             [storage.postgres]\ndsn = \"postgresql://u:p@h:5432/lingtai\"\n\
+             guard_probe_secs = 15\n",
+        );
+        assert_eq!(cfg.storage.postgres.guard_probe_secs, 15);
+    }
+
     /// 未知 bm25_backend → 工厂启动报错（不静默回退；dsn 给假值即可——
     /// 解析先于连接，无网络触碰）。
     #[tokio::test]
@@ -1360,6 +1410,10 @@ mod tests {
         // 15434 容器无 pg_search——tantivy 逃生舱（graph 面与 BM25 通道正交）
         cfg.storage.postgres.bm25_backend = "tantivy".into();
         cfg.storage.postgres.graph_backend = "age".into();
+        // M25：探活任务钉住守卫连接随进程存续（生产语义），且闭包为
+        // exit(1) 不可注入——单测关探活（= guard_probe_secs 逃生舱用法）；
+        // 探活判定逻辑由 lingtai-core 的注入回调用例回归
+        cfg.storage.postgres.guard_probe_secs = 0;
         let (lt, _kind) = open_lingtai(&cfg).await.expect("AGE open 链全通");
         let sub = lt.graph_neighborhood(&[], 1, None).await.unwrap();
         assert!(sub.nodes.is_empty(), "空种子空集（门面委托 AGE 后端）");
@@ -2001,6 +2055,11 @@ mod tests {
         // M16：15432 容器无 pg_search——显式 tantivy 逃生舱（R-M16-1 前
         // 现状；缺省 pg_search 会在该容器上启动报错）
         cfg.storage.postgres.bm25_backend = "tantivy".into();
+        // M25：探活任务会钉住守卫连接至进程存续——本用例末尾 DROP
+        // DATABASE WITH (FORCE) 掐断该连接后，下一拍探针将触发生产闭包
+        // exit(1) 杀掉整个测试进程；单测关探活（guard_probe_secs 逃生舱
+        // 用法，探活判定逻辑由 lingtai-core 注入回调用例回归）
+        cfg.storage.postgres.guard_probe_secs = 0;
         cfg.llm.embedding = Some(EmbedCfg {
             base_url: "http://127.0.0.1:9/v1".into(),
             model: "test-embed".into(),

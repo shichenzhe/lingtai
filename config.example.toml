@@ -61,6 +61,14 @@ data_dir = "./data"
 #                                          # 镜像，启动 rebuild 收敛）。未知值启动报错。
 #                                          # M24 权威键为 [storage.graph] graph_backend
 #                                          #（未设回落本键）。详见 README「图谱查询面」节。
+# guard_probe_secs = 30                    # 可选（M25）：守卫连接 split-brain 探活周期
+#                                          # 秒——serve 周期经守卫连接自身自检 advisory
+#                                          # lock 持有（既探活又验证锁在）：失联/失锁 →
+#                                          # error! + 立即退出 exit(1) fail-closed（宁可
+#                                          # 停服不可双写）。缺省 30 = 缺省开启（M25 语义
+#                                          # 修订：成功静默零日志，可观察面不变，仅 PG 侧
+#                                          # 每周期一条轻查询）；0 = 关闭逃生舱（回 M20
+#                                          # 行为，split-brain 风险由部署侧自查承担）。
 # [storage.graph]                          # 可选（M24）：图谱面权威段（注释示例——本
 #                                          # 文件零生效键铁则不变）——graph_backend 未设
 #                                          # 时回落上方 [storage.postgres] 键；与存储后端

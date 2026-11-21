@@ -65,6 +65,12 @@ pub const SCHEMA_VERSION: i64 = 11;
 /// 启动 info 行（advisory lock acquired）与本常量同源，防两处漂移。
 pub const SERVE_GUARD_ADVISORY_KEY: i64 = 0x4C49_4E47_5441_0014;
 
+/// M25（spec §12.21，R-M25-3）：守卫探活失败回调——收诊断文案。
+/// 生产闭包由 serve 注入：`tracing::error!` + `std::process::exit(1)`
+/// （fail-closed，宁可停服不可双写）；测试闭包 channel 发送（锁定判定
+/// 逻辑而非 exit 本身）。
+pub type GuardProbeFail = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// PG 形态 BM25 通道选择（M16，spec §12.12-5）：`[storage.postgres]
 /// bm25_backend` 配置键的归一形态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,11 +331,13 @@ pub struct PgStore {
     /// 克隆的是同一守卫句柄，不二次加锁、不破坏单写者唯一性）。占用
     /// 计入 pool 语义（preflight ②：max_pool 条连接中恒有 1 条为守卫，
     /// 业务可用 = max_pool - 1；README 部署节注记由 T2 承接）。最后
-    /// 一个 PgStore 句柄 drop → 守卫连接归还/关闭 → session 锁自动
-    /// 释放（连接纪律：不显式 UNLOCK，全靠 session 生命周期；字段名
-    /// 下划线前缀 = 仅持活不读取，同 dual_tests::Harness `_pg_guard`
-    /// 先例）。
-    _guard: Arc<PoolConnection<Postgres>>,
+    /// 一个 PgStore 句柄（及探活任务，见 [`PgStore::spawn_guard_probe`]）
+    /// drop → 守卫连接归还/关闭 → session 锁自动释放（连接纪律：不显式
+    /// UNLOCK，全靠 session 生命周期）。M25：内裹 tokio Mutex——探活
+    /// 周期任务经 `&mut *guard` 独占借用同连接跑自检（业务路径零触碰，
+    /// 探活自身经 interval 天然串行；connect 时一次性取锁与首拍探针同
+    /// 一互斥面）。
+    _guard: Arc<tokio::sync::Mutex<PoolConnection<Postgres>>>,
     /// 原始 DSN（pg_dump 快照用）。
     dsn: String,
     /// 向量维度（R-M3-6：connect 固定，v4 建表透传，upsert 校验）。
@@ -476,12 +484,89 @@ impl PgStore {
         }
         Ok(PgStore {
             pool,
-            _guard: Arc::new(guard),
+            _guard: Arc::new(tokio::sync::Mutex::new(guard)),
             dsn: dsn.to_string(),
             dims,
             bm25,
             edge_sync: Arc::new(std::sync::RwLock::new(None)),
         })
+    }
+
+    /// M25（spec §12.21，R-M25-1/2/4）：spawn 守卫连接 split-brain 探活
+    /// 任务。周期经**守卫连接自身**（`self._guard` Arc 同源——R-M25-4：
+    /// 同连接探活才能发现 TCP 半开，借池连接探活测的是别的连接）跑锁
+    /// 持有自检（M20 持锁诊断同款探针谓词）：
+    /// `SELECT 1 FROM pg_locks WHERE locktype='advisory' AND objsubid=1
+    /// AND (classid::bigint<<32|objid::bigint)=$1`——既探活又验证锁还在
+    /// （连接活但锁被清的极端态同覆盖）。查询 Err **或**零行 → 构造诊断
+    /// 文案（split-brain 风险说明 + idle_session_timeout/NAT 排查指引 +
+    /// 退出语义）交 `on_fail` 后任务收尾（失败只报一次——生产闭包
+    /// `exit(1)` 不返回；测试闭包返回即止）。成功静默零日志（R-M25-2：
+    /// 可观察面不变，仅 PG 侧每周期一条轻查询）。
+    ///
+    /// 周期用 `tokio::time::interval`（首拍立即——启动即验一次接线，
+    /// 此后每 `secs` 一拍）；`secs = 0` → 不 spawn（serve
+    /// `guard_probe_secs` 逃生舱，回 M20 行为），返回 `None`。返回
+    /// `JoinHandle` 供测试 `abort` 自理生命周期（生产忽略——任务随
+    /// 进程存续；serve 持句柄 drop 不取消 detached 任务）。
+    pub fn spawn_guard_probe(
+        &self,
+        secs: u32,
+        on_fail: GuardProbeFail,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if secs == 0 {
+            return None;
+        }
+        let guard = Arc::clone(&self._guard);
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(u64::from(secs)));
+        Some(tokio::spawn(async move {
+            loop {
+                tick.tick().await;
+                // 作用域收窄互斥守卫：回调（含生产 exit）前归还锁——
+                // 失败收尾后连接可继续被借用（测试路径），不悬挂互斥面
+                let cause = {
+                    let mut conn = guard.lock().await;
+                    match sqlx::query_scalar::<_, i32>(
+                        "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+                         AND objsubid = 1 \
+                         AND (classid::bigint << 32 | objid::bigint) = $1",
+                    )
+                    .bind(SERVE_GUARD_ADVISORY_KEY)
+                    // 双解引用：MutexGuard → PoolConnection →（DerefMut）
+                    // &mut PgConnection——sqlx Executor 的 impl 面（0.8.6
+                    // 无 &'c mut PoolConnection impl，经 Deref 落到连接）
+                    .fetch_optional(&mut **conn)
+                    .await
+                    {
+                        // 活且持锁（SELECT 1 常量列，有行即持锁）：
+                        // 成功静默，零日志（R-M25-2）
+                        Ok(Some(_)) => continue,
+                        // 连接失联（idle_session_timeout/NAT/terminate）——
+                        // 探针查询本身失败
+                        Err(e) => {
+                            format!("探针查询失败——守卫连接失联/被掐断：{e:#}")
+                        }
+                        // 连接活着但锁不在（锁被清除/会话已换代）
+                        Ok(None) => "锁不在——守卫连接活着但 session advisory lock 已不在\
+                              （锁被清除或会话已换代）"
+                            .to_string(),
+                    }
+                };
+                let msg = format!(
+                    "serve 单写者守卫 split-brain 探活失败（M25）：{cause}。\
+                     session advisory lock {SERVE_GUARD_ADVISORY_KEY:#x} 的持有已\
+                     不可证，本实例若继续服务将有双写（split-brain）风险——\
+                     fail-closed 处置：记录本错误后进程立即退出（exit 1，宁可\
+                     停服不可双写——M20 单写者保证的运行期延伸）。排查指引：\
+                     ① PG 侧 idle_session_timeout 与中间 NAT/防火墙的空闲连接\
+                     回收（守卫连接长时无流量最易被静默掐断——本探针即为此\
+                     设）；② 确认无第二个 serve 实例连同一库（多实例请各自\
+                     独立 PG 库）；③ 排查处置后重启本实例重新取锁。"
+                );
+                on_fail(&msg);
+                break;
+            }
+        }))
     }
 
     /// 测试置零（R-M3-7）：清全部数据表，RESTART IDENTITY CASCADE。
@@ -7312,6 +7397,195 @@ mod dual_tests {
             "重获守卫后单写者互斥应再次生效"
         );
         drop(s3);
+    }
+
+    // ---- M25（spec §12.21）：守卫连接 split-brain 探活 ----
+
+    /// 探活失败回调的测试收集形态（R-M25-3：生产闭包 error! + exit(1)
+    /// 由 serve 注入——测试绑 channel 发送，锁定判定逻辑而非 exit 本身）。
+    fn probe_rx() -> (GuardProbeFail, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Arc::new(move |msg: &str| {
+                let _ = tx.send(msg.to_string());
+            }),
+            rx,
+        )
+    }
+
+    /// 守卫会话 pid（经池连接查 pg_locks×pg_stat_activity——M20 持锁
+    /// 诊断 SQL 同款谓词；pid 列 int4）。
+    async fn guard_pid(s: &PgStore) -> i32 {
+        sqlx::query_scalar(
+            "SELECT a.pid FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+             WHERE l.locktype = 'advisory' AND l.objsubid = 1 \
+             AND (l.classid::bigint << 32 | l.objid::bigint) = $1",
+        )
+        .bind(SERVE_GUARD_ADVISORY_KEY)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap()
+    }
+
+    /// 守卫会话最近查询文本（pg_stat_activity.query：空闲会话显示最后
+    /// 一条——「探针查询确经守卫连接自身发生」的观测面）。
+    async fn guard_last_query(s: &PgStore, pid: i32) -> String {
+        sqlx::query_scalar("SELECT query FROM pg_stat_activity WHERE pid = $1")
+            .bind(pid)
+            .fetch_optional(&s.pool)
+            .await
+            .unwrap()
+            .unwrap_or_default()
+    }
+
+    /// M25 ①正常态：1s 周期跑三拍（tokio interval 首拍立即）零回调零
+    /// 日志；正控制——探针查询确经守卫会话自身发生（R-M25-4：同连接
+    /// 探活），防「零任务假绿」。
+    #[tokio::test]
+    async fn pg_guard_probe_healthy_cycles_silent() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，M25 探活用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        let (cb, mut rx) = probe_rx();
+        let probe = s
+            .spawn_guard_probe(1, cb)
+            .expect("secs>0 应 spawn 探活任务");
+        // 三拍观测窗（t=0 首拍立即 / ≈1s / ≈2s），2.4s 收尾落在末拍后
+        tokio::time::sleep(std::time::Duration::from_millis(2400)).await;
+        let q = guard_last_query(&s, guard_pid(&s).await).await;
+        assert!(
+            q.contains("pg_locks") && q.contains("advisory"),
+            "探针查询应经守卫会话自身发生（pg_stat_activity 最近查询：{q:?}）"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "健康守卫三拍内零回调（探活不得误报 split-brain）"
+        );
+        // 测试自理任务生命周期（生产语义：任务随进程存续）
+        probe.abort();
+    }
+
+    /// M25 ②掐断等价类（R-M25-3）：`pg_terminate_backend` 杀守卫会话
+    /// （模拟 idle_session_timeout/NAT 静默掐断）→ 下一拍回调触发，
+    /// 文案含 advisory/split-brain/失联与排查指引。
+    #[tokio::test]
+    async fn pg_guard_probe_terminated_backend_fires_fail_closed() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，M25 探活用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        let (cb, mut rx) = probe_rx();
+        let probe = s
+            .spawn_guard_probe(1, cb)
+            .expect("secs>0 应 spawn 探活任务");
+        // 首拍健康通过（掐断前的阴性对照）
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        assert!(rx.try_recv().is_err(), "掐断前健康拍不得误报");
+        let pid = guard_pid(&s).await;
+        let killed: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+            .bind(pid)
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+        assert!(killed, "守卫会话（pid {pid}）应被掐断");
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("掐断后下一拍（≤1s 周期）应触发 fail-closed 回调")
+            .unwrap();
+        assert!(msg.contains("advisory"), "文案应点名 advisory：{msg}");
+        assert!(
+            msg.contains("split-brain"),
+            "文案应说明 split-brain 风险：{msg}"
+        );
+        assert!(msg.contains("失联"), "Err 分支应点名守卫连接失联：{msg}");
+        assert!(
+            msg.contains("idle_session_timeout"),
+            "文案应含 idle_session_timeout 排查指引：{msg}"
+        );
+        probe.abort();
+    }
+
+    /// M25 ③锁丢失（连接活）独立路径：经守卫连接**自身会话**执行
+    /// `pg_advisory_unlock`（同会话解锁合法——跨会话不可解 M20 已证，
+    /// 故无需 mock SQL 层即可真构造「连接活但锁无」态）→ 下一拍查询
+    /// 成功但零行 → 回调触发。文案点名「锁不在」——与②的「失联」Err
+    /// 分支区分（Ok(None) 分支），R-M25-1 的两路判定各自有回归锁。
+    #[tokio::test]
+    async fn pg_guard_probe_lock_lost_with_live_connection_fires() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，M25 探活用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        let (cb, mut rx) = probe_rx();
+        let probe = s
+            .spawn_guard_probe(1, cb)
+            .expect("secs>0 应 spawn 探活任务");
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        assert!(rx.try_recv().is_err(), "解锁前健康拍不得误报");
+        {
+            // 独占借用守卫连接（探活任务的同一把锁——interval 拍间空闲，
+            // 借用零竞争）：同会话解锁，构造连接活/锁无
+            let mut guard = s._guard.lock().await;
+            let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
+                .bind(SERVE_GUARD_ADVISORY_KEY)
+                .fetch_one(&mut **guard)
+                .await
+                .unwrap();
+            assert!(unlocked, "同会话 pg_advisory_unlock 应成功");
+        }
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("锁丢失后下一拍应触发 fail-closed 回调")
+            .unwrap();
+        assert!(
+            msg.contains("锁不在"),
+            "Ok(None) 分支应点名锁不在（与②失联分支区分）：{msg}"
+        );
+        assert!(msg.contains("advisory"), "文案应点名 advisory：{msg}");
+        assert!(
+            msg.contains("split-brain"),
+            "文案应说明 split-brain 风险：{msg}"
+        );
+        probe.abort();
+    }
+
+    /// M25 ④secs=0 逃生舱：结构断言（不 spawn——None）+ 行为断言
+    /// （守卫会话零探针查询：pg_stat_activity 最近查询保持取锁语句）。
+    #[tokio::test]
+    async fn pg_guard_probe_disabled_spawns_nothing() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，M25 探活用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        let (cb, mut rx) = probe_rx();
+        assert!(
+            s.spawn_guard_probe(0, cb).is_none(),
+            "secs=0 不得 spawn 探活任务（guard_probe_secs 逃生舱）"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        let q = guard_last_query(&s, guard_pid(&s).await).await;
+        assert!(
+            q.contains("pg_try_advisory_lock"),
+            "secs=0 守卫会话不得出现探针查询（最近查询应为取锁语句：{q:?}）"
+        );
+        assert!(rx.try_recv().is_err(), "零任务零回调");
     }
 
     /// 混合大小写 scope 两态（M10-B，A 递延必修）：模型门只放行小写
