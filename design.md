@@ -188,7 +188,7 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
               ^  ^                                                   │        encode/upgrade/profile 产新条 + audit 分支① correction）
               │  │                                                   ├─ audit ④ unverifiable ──> conflict（兜底人审）
               │  │ require_approval 命中的直通写入                   ├─ decay 硬提议（180d 且 conf<0.2）──> conflict
-              │  └──（未命中门 = 唯一其余直落 active 写入面）         ├─ merge 等价即并（早入者）/ audit ①②（contradictory）──> archived
+              │  └──（未命中门 = 唯一其余直落 active 写入面）         ├─ merge 等价即并（早入者）/ audit ①②（contradictory）/ upgrade 同轮对账归档原件（`upgraded to <sem_id>`）──> archived
               └───────────────────── 版本链 rollback 可回任意快照 ──┘ └─ 人工归档 ──> archived
 ```
 
