@@ -302,6 +302,45 @@ pub struct BackupCfg {
 /// （"0=关"；负值钳 0）；recency 信号取 last_accessed_at（命中异步
 /// 回写 + get 单条刷新同源）。τ 缺省 30：单独开 recency_weight
 /// 即得可用时间常数，无需同时配 τ。
+/// rerank 精排文本上下文（M27 W6，`[search] rerank_context`）：
+/// - [`RerankContext::Plain`]（**缺省** = "plain"）：精排文本 = 嵌入文本
+///   （title+\n\n+body），现状逐字节零漂移；
+/// - [`RerankContext::Meta`]（"meta"）：精排文本追加 `\n[创建日期]
+///   tags: …`（core [`Lingtai::rerank_text`] 消费点分派；嵌入写入格式
+///   不动——改它使全库存量向量失效）。LOCOMO 实证 rerank 文本无时间
+///   元数据即无从判时序新旧。
+///
+/// 未知值由 serde 在配置解析层直接拒绝（`rename_all = "lowercase"`，沿
+/// [`lingtai_core::vector::RerankFormat`] format 键先例——配置语义明确，
+/// 不自动探测）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RerankContext {
+    /// 嵌入文本形态（缺省，现状零漂移）。
+    #[default]
+    Plain,
+    /// 追加创建日期与 tags 上下文行。
+    Meta,
+}
+
+/// 查询改写喂给哪几路（M27 W3，`[search] query_rewrite_roads`）：
+/// - [`RewriteRoads::Bm25`]（**缺省** = "bm25"）：改写只喂 BM25 路，
+///   向量路吃原查询（M17 现状逐字节零漂移）；
+/// - [`RewriteRoads::Both`]（"both"）：向量路嵌入输入同吃改写产物
+///   （A 组实验：改写 +7.6% 全来自单路，改写产物对嵌入也贴近陈述句
+///   形态）。
+///
+/// 未知值由 serde 在配置解析层直接拒绝（同 [`RerankContext`] 先例）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RewriteRoads {
+    /// 改写只喂 BM25 路（缺省，M17 现状零漂移）。
+    #[default]
+    Bm25,
+    /// 双路同吃改写产物。
+    Both,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
 #[serde(default)]
 pub struct SearchCfg {
@@ -352,6 +391,24 @@ pub struct SearchCfg {
     /// [`Lingtai::set_rerank_top`]）。LOCOMO 实证 r@20 与窗口同界即窗外
     /// 天花板——扩窗可再收（代价：精排调用文本量线性增长）。
     pub rerank_top: usize,
+    /// rerank 精排文本上下文（M27 W6，`[search] rerank_context`）：缺省
+    /// [`RerankContext::Plain`] = 嵌入文本形态（现状逐字节零漂移）；
+    /// "meta" 追加 `\n[创建日期] tags: …`（时序查询精排判新旧——LOCOMO
+    /// 实证 rerank 文本无时间元数据即无从判）。未知值 TOML 解析即拒
+    /// （[`RerankContext`]）。
+    pub rerank_context: RerankContext,
+    /// 查询改写双路（M27 W3，`[search] query_rewrite_roads`）：缺省
+    /// [`RewriteRoads::Bm25`] = 改写只喂 BM25 路、向量路吃原查询（M17
+    /// 现状逐字节零漂移）；"both" 时向量路嵌入输入同吃改写产物（改写
+    /// 产物对嵌入也贴近陈述句形态）。未知值 TOML 解析即拒
+    /// （[`RewriteRoads`]）。
+    pub query_rewrite_roads: RewriteRoads,
+    /// hybrid 两路召回条数（M27 W1，`[search] hybrid_recall`）：缺省 30 =
+    /// M2-9 现状逐字节零漂移（A 组实证召回窗 100 双臂负收益，作为提升
+    /// 杠杆证伪——收编为可配键）；0 钳 1（[`SearchCfg::hybrid_recall`]）；
+    /// 过滤在场的 over-fetch 窗仍受 core BM25_WEIGHT_WINDOW_CAP=200 钳制。
+    /// 负值/非整数 TOML 解析即拒（沿 `rrf_k` 先例）。
+    pub hybrid_recall: usize,
 }
 
 impl Default for SearchCfg {
@@ -367,6 +424,9 @@ impl Default for SearchCfg {
             graph_weight: 0.0,
             edge_weight_floor: 0.0,
             rerank_top: 20,
+            rerank_context: RerankContext::Plain,
+            query_rewrite_roads: RewriteRoads::Bm25,
+            hybrid_recall: 30,
         }
     }
 }
@@ -401,6 +461,24 @@ impl SearchCfg {
     /// 精排窗口注入形态（0 钳 1——与 core setter 同口径）。
     pub fn rerank_top(&self) -> usize {
         self.rerank_top.max(1)
+    }
+
+    /// 精排文本上下文注入形态（M27 W6；true = core
+    /// [`Lingtai::set_rerank_meta`] 的 meta 分派——追加创建日期与 tags）。
+    pub fn rerank_meta(&self) -> bool {
+        matches!(self.rerank_context, RerankContext::Meta)
+    }
+
+    /// 改写双路注入形态（M27 W3；true = core
+    /// [`Lingtai::set_rewrite_both`] 的 both 分派——向量路同吃改写产物）。
+    pub fn rewrite_both(&self) -> bool {
+        matches!(self.query_rewrite_roads, RewriteRoads::Both)
+    }
+
+    /// 召回窗注入形态（M27 W1；0 钳 1——与 core
+    /// [`Lingtai::set_hybrid_recall`] 同口径）。
+    pub fn hybrid_recall(&self) -> usize {
+        self.hybrid_recall.max(1)
     }
 
     /// 检索图路权重注入形态（负值钳 0——配置错误按关闭处理，与
@@ -1084,6 +1162,16 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     // 仍入池分恒 0）；NaN 启动校验拦截（eval A/B 扫参校准通路）
     lt.set_road_weights(cfg.search.bm25_road_weight, cfg.search.vec_road_weight);
     lt.set_rerank_top(cfg.search.rerank_top());
+    // 精排文本上下文（M27 W6，[search] rerank_context）：缺省 plain =
+    // 精排文本恒等嵌入文本（现状零漂移）；meta 追加创建日期与 tags
+    // （eval A/B 校准通路）
+    lt.set_rerank_meta(cfg.search.rerank_meta());
+    // 改写双路（M27 W3，[search] query_rewrite_roads）：缺省 bm25 =
+    // 向量路吃原查询（M17 现状零漂移）；both 时向量路同吃改写产物
+    lt.set_rewrite_both(cfg.search.rewrite_both());
+    // 召回窗（M27 W1，[search] hybrid_recall）：缺省 30 = 现状零漂移
+    //（A 组实证扩窗双臂负收益，收编为可配键）；0 钳 1
+    lt.set_hybrid_recall(cfg.search.hybrid_recall());
     // 检索图路（M21，[search] graph_weight）：缺省 0 = 关闭（零额外查询，
     // 检索路径逐字节不变）；> 0 时融合后叠加 1 跳邻居第三路（fail-closed
     // 谓词把门；eval A/B 经 LINGTAI_EVAL_EXTRA_TOML 注入本键）
@@ -1740,6 +1828,9 @@ mod tests {
                 graph_weight: 0.0,
                 edge_weight_floor: 0.0,
                 rerank_top: 20,
+                rerank_context: RerankContext::Plain,
+                query_rewrite_roads: RewriteRoads::Bm25,
+                hybrid_recall: 30,
             },
             "缺省 = 0.1/0/τ30（M12 校准落定：冻结兼容域内最优）"
         );
@@ -1902,6 +1993,49 @@ mod tests {
             format!("{err:#}").contains("vec_road_weight"),
             "vec 键 NaN 同报错"
         );
+    }
+
+    /// M27 校准三键 `[search] rerank_context` / `query_rewrite_roads` /
+    /// `hybrid_recall`：缺省 plain/bm25/30 = 现状逐字节零漂移（W6 精排
+    /// 文本恒等嵌入文本 / W3 向量路吃原查询 / W1 两路召回 30）；显式
+    /// 覆盖生效（eval A/B 经 `LINGTAI_EVAL_EXTRA_TOML` 注入）；未知枚举
+    /// 值与负值/非整数 usize 由 TOML→serde 解析直接拒绝（沿 `rrf_k`
+    /// 负值/非整数先例——配置错误明确报错不静默）；`hybrid_recall`
+    /// 0 钳 1（与 core [`Lingtai::set_hybrid_recall`] 同口径）。
+    #[test]
+    fn config_search_m27_calibration_keys_defaults_overridable() {
+        // 缺省 = plain/bm25/30（零漂移铁则）
+        let d = ServeConfig::default().search;
+        assert_eq!(d.rerank_context, RerankContext::Plain);
+        assert_eq!(d.query_rewrite_roads, RewriteRoads::Bm25);
+        assert_eq!(d.hybrid_recall, 30);
+        assert!(!d.rerank_meta(), "缺省 plain：精排文本 = 嵌入文本形态");
+        assert!(!d.rewrite_both(), "缺省 bm25：向量路吃原查询");
+        // 段缺失 → 缺省（serde(default)）
+        let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
+        assert_eq!(cfg.search.rerank_context, RerankContext::Plain);
+        assert_eq!(cfg.search.query_rewrite_roads, RewriteRoads::Bm25);
+        assert_eq!(cfg.search.hybrid_recall(), 30);
+        // 显式覆盖（eval A/B 通路）
+        let cfg = parse_cfg(
+            "[search]\nrerank_context = \"meta\"\nquery_rewrite_roads = \"both\"\nhybrid_recall = 40\n",
+        );
+        assert_eq!(cfg.search.rerank_context, RerankContext::Meta);
+        assert_eq!(cfg.search.query_rewrite_roads, RewriteRoads::Both);
+        assert_eq!(cfg.search.hybrid_recall, 40);
+        assert!(cfg.search.rerank_meta());
+        assert!(cfg.search.rewrite_both());
+        // 0 钳 1（0 条召回属退化配置）
+        let cfg = parse_cfg("[search]\nhybrid_recall = 0\n");
+        assert_eq!(cfg.search.hybrid_recall(), 1);
+        // 未知枚举值：解析即报错（配置语义明确，不自动探测）
+        assert!(toml::from_str::<ServeConfig>("[search]\nrerank_context = \"bogus\"\n").is_err());
+        assert!(
+            toml::from_str::<ServeConfig>("[search]\nquery_rewrite_roads = \"vec\"\n").is_err()
+        );
+        // 负值 / 非整数 usize：反序列化拒绝（沿 rrf_k 先例）
+        assert!(toml::from_str::<ServeConfig>("[search]\nhybrid_recall = -1\n").is_err());
+        assert!(toml::from_str::<ServeConfig>("[search]\nhybrid_recall = 1.5\n").is_err());
     }
 
     // ---- M17：[search] query_rewrite 查询改写 ----

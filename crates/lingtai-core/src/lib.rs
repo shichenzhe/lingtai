@@ -39,7 +39,10 @@ use crate::model::{Memory, MemoryStatus, NewEvent, NewMemory, NewTranscript, Tra
 use crate::sqlite::SqliteStore;
 use crate::vector::{Embedder, Reranker, SearchWeights, recency_boost, rrf_fuse};
 
-/// hybrid 检索：BM25 与向量两路各自的召回条数。
+/// hybrid 检索：BM25 与向量两路各自的召回条数（M27 W1 起为槽位
+/// [`Lingtai::hybrid_recall`] 的缺省值——`[search] hybrid_recall` 经
+/// serve 启动注入 [`Lingtai::set_hybrid_recall`] 覆盖，eval 借此扩窗
+/// 扫参；缺省 30 = M2-9 现状逐字节零漂移）。
 const HYBRID_RECALL: usize = 30;
 /// RRF 融合常数缺省值（业界常用 60；越大两路 rank 差异对分数影响越
 /// 平缓）。M12 起经 `[search] rrf_k` 可配（serve 启动注入
@@ -54,7 +57,7 @@ const ROAD_WEIGHTS: (f32, f32) = (1.0, 1.0);
 /// reranker 精排窗口（融合序前 N 条送精排）。
 const RERANK_TOP: usize = 20;
 /// 纯 BM25 加权路径的候选窗上限（M6-B1 钳制）：窗口取
-/// `min(max(limit, HYBRID_RECALL), 本上限)`——既拉足候选供加权可见
+/// `min(max(limit, hybrid_recall 槽位缺省), 本上限)`——既拉足候选供加权可见
 /// limit 页之外的条目，又防超大 limit 触发全表扫描与全量元数据加载。
 /// 钳制独立于权重（门面缺省全 0 同样生效）。M10-B 起融合路（embedder
 /// 在场）的两路 over-fetch recall 同以本上限钳——两路 recall 与纯 BM25
@@ -121,6 +124,22 @@ pub struct Lingtai {
     /// 的命中不受精排保护（LOCOMO 实证 r@20 与窗口同界即窗外天花板）；
     /// serve 启动注入，eval 借此扩窗扫参。0 钳 1。
     rerank_top: RwLock<usize>,
+    /// rerank 精排文本上下文开关（M27 W6，`[search] rerank_context`）：
+    /// 缺省 false = 精排文本 = [`Self::embed_text`] 产出（现状逐字节
+    /// 零漂移）；true 时精排文本追加 `\n[创建日期] tags: …`（[`Self::
+    /// rerank_text`]——LOCOMO 实证 reranker 无时间元数据即无从判时序
+    /// 新旧）。serve 启动注入。
+    rerank_meta: RwLock<bool>,
+    /// 查询改写双路开关（M27 W3，`[search] query_rewrite_roads`）：缺省
+    /// false = 向量路嵌入输入保持原查询（M17 现状逐字节零漂移）；true
+    /// 时向量路同吃 BM25 改写产物（A 组实验：改写 +7.6% 全来自单路，
+    /// 改写产物对嵌入也贴近陈述句形态）。serve 启动注入。
+    rewrite_both: RwLock<bool>,
+    /// hybrid 两路召回条数（M27 W1，`[search] hybrid_recall`）：缺省
+    /// [`HYBRID_RECALL`] = 30 = 现状逐字节零漂移（A 组实证召回窗 100
+    /// 双臂负收益，作为提升杠杆证伪——收编为可配键）；serve 启动注入，
+    /// eval 借此扩窗扫参。0 钳 1。
+    hybrid_recall: RwLock<usize>,
     /// 检索图路权重（M21，spec §12.17，`[search] graph_weight`）：缺省
     /// 0 = 图路关闭——图路段整体短路（零额外查询零额外加载，检索路径
     /// 逐字节不变）；> 0 时 RRF 融合后叠加两路命中集的 1 跳邻居第三路
@@ -269,6 +288,9 @@ impl Lingtai {
             rrf_k: RwLock::new(RRF_K),
             road_weights: RwLock::new(ROAD_WEIGHTS),
             rerank_top: RwLock::new(RERANK_TOP),
+            rerank_meta: RwLock::new(false),
+            rewrite_both: RwLock::new(false),
+            hybrid_recall: RwLock::new(HYBRID_RECALL),
             graph_weight: RwLock::new(0.0),
             edge_weight_floor: RwLock::new(0.0),
             invalidate_on_rewrite: std::sync::atomic::AtomicBool::new(true),
@@ -601,6 +623,31 @@ impl Lingtai {
         *self.rerank_top.write().unwrap() = n.max(1);
     }
 
+    /// 注入 rerank 精排文本上下文开关（M27 W6，`[search]
+    /// rerank_context`；缺省 false = 精排文本为嵌入文本形态，现状
+    /// 逐字节零漂移）。true 时精排文本追加 `\n[创建日期] tags: …`
+    /// （[`Self::rerank_text`] 消费点分派；嵌入写入格式不动——改它使
+    /// 全库存量向量失效）。
+    pub fn set_rerank_meta(&self, on: bool) {
+        *self.rerank_meta.write().unwrap() = on;
+    }
+
+    /// 注入查询改写双路开关（M27 W3，`[search] query_rewrite_roads`；
+    /// 缺省 false = 改写只喂 BM25 路，向量路吃原查询——M17 现状逐字节
+    /// 零漂移）。true 时向量路嵌入输入同吃改写产物（嵌入调用点分派）。
+    pub fn set_rewrite_both(&self, on: bool) {
+        *self.rewrite_both.write().unwrap() = on;
+    }
+
+    /// 注入 hybrid 两路召回条数（M27 W1，`[search] hybrid_recall`；缺省
+    /// [`HYBRID_RECALL`] = 30 = 现状零漂移）。0 钳 1（0 条召回属退化
+    /// 配置，按最小有效值处理——与 [`Lingtai::set_rerank_top`] 同口径）；
+    /// 过滤在场的 over-fetch 窗仍受 [`BM25_WEIGHT_WINDOW_CAP`] 钳制
+    /// （M6-B1 防全表教义保留）。
+    pub fn set_hybrid_recall(&self, n: usize) {
+        *self.hybrid_recall.write().unwrap() = n.max(1);
+    }
+
     /// 注入检索图路权重（M21，`[search] graph_weight`；缺省 0 = 图路
     /// 关闭，缺省世界检索路径逐字节不变）。≤0 钳 0（负值属配置错误，
     /// 按关闭处理——与 serve [`SearchCfg::weights`] 的负值钳 0 同口径）；
@@ -688,6 +735,24 @@ impl Lingtai {
         }
     }
 
+    /// 精排文本（M27 W6）：`meta=false` 恒等 [`Self::embed_text`]（缺省
+    /// 现状逐字节零漂移）；`meta=true` 在其后追加 `\n[YYYY-MM-DD]
+    /// tags: a,b`（日期取 `created_at` 前 10 字节，短串取整体不 panic；
+    /// tags 空则止于 `]`）。只供 rerank 消费点分派——嵌入写入格式
+    /// （[`Self::embed_text`]）绝不动，改它使全库存量向量失效。
+    fn rerank_text(m: &Memory, meta: bool) -> String {
+        let base = Self::embed_text(m);
+        if !meta {
+            return base;
+        }
+        let date = m.created_at.get(..10).unwrap_or(m.created_at.as_str());
+        if m.tags.is_empty() {
+            format!("{base}\n[{date}]")
+        } else {
+            format!("{base}\n[{date}] tags: {}", m.tags.join(","))
+        }
+    }
+
     /// 取 title+\n\n+body 嵌入并 [`StoreBackend::upsert_vector`]。embedder 为
     /// `None` 时 `Ok(())` 空转；LLM 失败返回 `Err`（调用方 warn 降级，
     /// 不阻断主路径——save 永不因嵌入失败而失败）。
@@ -714,7 +779,8 @@ impl Lingtai {
     }
 
     /// 混合检索（M2-9 新查询面；同步 [`Self::search`] 为 M1 契约原样保留）：
-    /// BM25 top30 与向量余弦 top30（候选记忆先按 MemFilter 过滤，向量得分
+    /// BM25 与向量余弦各 top-召回槽位（M27 W1 起经 `[search]
+    /// hybrid_recall` 可配，缺省 30；候选记忆先按 MemFilter 过滤，向量得分
     /// M3-3 起经 [`StoreBackend::knn`] 由后端引擎下推）→
     /// [`vector::rrf_fuse`]（k 缺省 [`RRF_K`]=60，`[search] rrf_k` 可注入，
     /// M12）→ M5-T1 recency/confidence 加权重排 →
@@ -730,7 +796,12 @@ impl Lingtai {
     ///   纯 BM25 降级路的候选窗自 M6-B1 起钳 BM25_WEIGHT_WINDOW_CAP，
     ///   limit 超上限时返回条数随窗——正常查询面 limit ≤ 上限不受影响）；
     /// - M17：注入改写器（[`Self::set_query_rewriter`]）后 BM25 路先经 LLM
-    ///   改写（向量路保持原查询）；改写失败仅 warn 回落原查询。
+    ///   改写；改写失败仅 warn 回落原查询。M27 W3（`[search]
+    ///   query_rewrite_roads`）缺省 bm25 = 向量路保持原查询（现状零漂移），
+    ///   both 时向量路嵌入输入同吃改写产物。
+    /// - M27 W6：`[search] rerank_context = "meta"` 时精排文本在嵌入文本
+    ///   后追加 `\n[创建日期] tags: …`（[`Self::rerank_text`]；缺省
+    ///   plain = 嵌入文本形态零漂移）。
     /// - M21（spec §12.17）：`graph_weight > 0`（[`Self::set_graph_weight`]）
     ///   时 RRF 融合后叠加两路命中集的 1 跳邻居第三路（图路 rank 从两路
     ///   快照派生：最高 ranked 端点 + 1）；邻居浮现 fail-closed 过行级
@@ -771,7 +842,7 @@ impl Lingtai {
     /// 行级可见混合检索（M10-TA2，R-M10-1）：跨库检索的行过滤面——语义同
     /// [`Self::hybrid_search`]，外加融合后的内存可见谓词（[`ScopeView`]
     /// ——与列表端点的 SQL 谓词同语义）。管线：两路 over-fetch
-    /// `min(BM25_WEIGHT_WINDOW_CAP, max(HYBRID_RECALL, 3×limit))`（BM25 与
+    /// `min(BM25_WEIGHT_WINDOW_CAP, max(召回槽位, 3×limit))`（BM25 与
     /// knn 同倍率，CAP 钳制沿 M6-B1 教义——M10-B 两路 recall 与纯 BM25
     /// 降级路同口径）→ RRF 融合 → M5-T1 加权 → **行过滤** → rerank →
     /// 截断 `limit`（过滤后不足即真不足——与 KNN 扩窗同教义；limit 超
@@ -819,16 +890,19 @@ impl Lingtai {
         let limit = limit.max(1);
         // 融合前过滤在场标记（M13）：行级 ACL（M10-TA2）或时间区间
         // （spec §12.9-1）任一在场即 over-fetch——两路召回条数取
-        // `min(BM25_WEIGHT_WINDOW_CAP, max(HYBRID_RECALL, 3×limit))`——为
+        // `min(BM25_WEIGHT_WINDOW_CAP, max(召回槽位, 3×limit))`——为
         // 过滤预留候选（倍率与纯 BM25 降级路的候选窗对称），CAP 钳制沿
         // M6-B1 教义（超大 limit 不触发无界召回/全量元数据加载，两路
-        // recall 与纯 BM25 路同口径）；无过滤维持 HYBRID_RECALL 原值。
+        // recall 与纯 BM25 路同口径）；无过滤维持召回槽位原值。召回
+        // 槽位（M27 W1，`[search] hybrid_recall`）缺省 [`HYBRID_RECALL`]
+        // = 30 = 现状逐字节零漂移。
         let time = f.time.as_ref().filter(|t| !t.is_empty());
         let prefilter = view.is_some() || time.is_some();
+        let hybrid_recall = *self.hybrid_recall.read().unwrap();
         let recall = if prefilter {
-            BM25_WEIGHT_WINDOW_CAP.min(HYBRID_RECALL.max(limit.saturating_mul(3)))
+            BM25_WEIGHT_WINDOW_CAP.min(hybrid_recall.max(limit.saturating_mul(3)))
         } else {
-            HYBRID_RECALL
+            hybrid_recall
         };
         let reranker = self.reranker.read().unwrap().clone();
         // conflict/archived 显式过滤 → 同步语义即空结果，无需嵌入查询。
@@ -874,12 +948,20 @@ impl Lingtai {
         } else {
             HashMap::new()
         };
-        // 查询嵌入保持原查询（M17：向量路不吃改写产物）：失败 warn 降级为
-        // 纯 BM25——两降级态共用同一加权实现（T9-M2：embedder-None 与嵌入
-        // 失败行为一致；全量 limit 由候选窗钳 BM25_WEIGHT_WINDOW_CAP 承载，
-        // M6-B1）。降级路的 BM25 复用已改写的 `q_bm25`（一次改写，两处
-        // BM25 执行同查询——与 embedder-None 路口径一致）
-        let qvec = match embedder.0.embed(&[q]).await {
+        // 查询嵌入输入分派（M27 W3，`[search] query_rewrite_roads`）：缺省
+        // both=false 保持原查询（M17「向量路不吃改写产物」现状逐字节
+        // 零漂移）；both=true 时改吃 `q_bm25`（改写产物对嵌入也贴近陈述
+        // 句形态）。失败 warn 降级为纯 BM25——两降级态共用同一加权实现
+        // （T9-M2：embedder-None 与嵌入失败行为一致；全量 limit 由候选窗
+        // 钳 BM25_WEIGHT_WINDOW_CAP 承载，M6-B1）。降级路的 BM25 复用已
+        // 改写的 `q_bm25`（一次改写，两处 BM25 执行同查询——与
+        // embedder-None 路口径一致）
+        let rewrite_both = *self.rewrite_both.read().unwrap();
+        let qvec = match embedder
+            .0
+            .embed(&[if rewrite_both { q_bm25.as_str() } else { q }])
+            .await
+        {
             Ok(v) => v.into_iter().next().unwrap_or_default(),
             Err(e) => {
                 tracing::warn!(error = %e, "query embedding failed; hybrid search degrades to BM25");
@@ -1101,7 +1183,11 @@ impl Lingtai {
             });
         }
 
-        // 条件精排：仅注入 reranker 时对前 RERANK_TOP 条改写顺序
+        // 条件精排：仅注入 reranker 时对前 RERANK_TOP 条改写顺序。精排
+        // 文本分派（M27 W6，`[search] rerank_context`）：缺省 false =
+        // [`Self::embed_text`] 形态（现状逐字节零漂移）；true 追加
+        // `\n[创建日期] tags: …`（[`Self::rerank_text`]——嵌入写入格式
+        // 不动，存量向量不受影响）
         if let Some(rr) = reranker {
             let top: Vec<String> = order
                 .iter()
@@ -1109,12 +1195,13 @@ impl Lingtai {
                 .cloned()
                 .collect();
             if !top.is_empty() {
+                let rerank_meta = *self.rerank_meta.read().unwrap();
                 let texts: Vec<String> = top
                     .iter()
                     .map(|id| {
                         by_id
                             .get(id.as_str())
-                            .map(|m| Self::embed_text(m))
+                            .map(|m| Self::rerank_text(m, rerank_meta))
                             .unwrap_or_default()
                     })
                     .collect();
@@ -1186,14 +1273,15 @@ impl Lingtai {
 
     /// 纯 BM25 加权路径（M6-B1 候选窗对称）：embedder 缺失与查询嵌入
     /// 失败两态共用（T9-M2 两态行为一致）——拉足候选窗
-    /// `min(BM25_WEIGHT_WINDOW_CAP, max(limit, HYBRID_RECALL) × mult)`
+    /// `min(BM25_WEIGHT_WINDOW_CAP, max(limit, hybrid_recall 槽位) × mult)`
     /// （mult：行级 ACL 或时间区间任一在场时 3×——M10-TA2 over-fetch
-    /// 与融合路同倍率，M13 沿用；CAP 钳制防全表）→ **融合前过滤**
+    /// 与融合路同倍率，M13 沿用；召回槽位 M27 W1 起可配，缺省
+    /// [`HYBRID_RECALL`] = 30；CAP 钳制防全表）→ **融合前过滤**
     /// （行级可见谓词的内存版 + created_at 时间区间（M13，tantivy 无该
     /// 字段——候选元数据逐条判）；两者都需候选元数据，加载失败 → `Err`
     /// fail-closed）→ [`Self::reweight_hits`] 加权、截断回 `limit`。此前
     /// 直接对"已按 limit 截断的页"加权：加权后本应上位的窗外候选永不可见
-    /// （页内自嗨重排）；窗不窄于融合路两路召回（[`HYBRID_RECALL`]）即与
+    /// （页内自嗨重排）；窗不窄于融合路两路召回（召回槽位缺省）即与
     /// hybrid 加权口径对称，上限钳制防全表。全 0 权重 reweight 恒等 → 窗内
     /// 序即 BM25 序、截断后与旧行为一致（limit ≤ 上限时逐位不变）。
     /// explain 分解（M11）：rrf = 原始 BM25 分、bm25_rank 取行过滤前
@@ -1207,14 +1295,16 @@ impl Lingtai {
         explain: bool,
     ) -> Result<Vec<SearchHit>> {
         // 融合前过滤在场（M13）：行级 ACL 或时间区间任一在场即 3× 倍率
-        // （M10-TA2 over-fetch 与融合路同倍率，CAP 钳制防全表）
+        // （M10-TA2 over-fetch 与融合路同倍率，CAP 钳制防全表）；召回
+        // 槽位（M27 W1）缺省 30 = 改前逐字节零漂移
         let time = f.time.as_ref().filter(|t| !t.is_empty());
         let mult = if view.is_some() || time.is_some() {
             3
         } else {
             1
         };
-        let window = BM25_WEIGHT_WINDOW_CAP.min(limit.max(HYBRID_RECALL).saturating_mul(mult));
+        let hybrid_recall = *self.hybrid_recall.read().unwrap();
+        let window = BM25_WEIGHT_WINDOW_CAP.min(limit.max(hybrid_recall).saturating_mul(mult));
         // M16：纯 BM25 降级路同经 [`Self::bm25_channel`] 分路（pg_search
         // 形态下 tantivy 为空索引，不走引擎通道会零命中）
         let mut hits = self.bm25_channel(q, f, window).await?;
@@ -2256,7 +2346,7 @@ mod hybrid_tests {
     use super::{BackfillReport, Lingtai};
     use crate::backend::VersionRow;
     use crate::index::{HitExplain, MemFilter};
-    use crate::llm::{EmbedCfg, RerankerCfg};
+    use crate::llm::{ChatCfg, ChatClient, EmbedCfg, RerankerCfg};
     use crate::model::{
         Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript, TranscriptRecord,
     };
@@ -2460,6 +2550,409 @@ mod hybrid_tests {
             before, after,
             "缺省槽位与显式 (1.0, 1.0) 必须逐位一致（零漂移铁则）"
         );
+    }
+
+    // ---- M27：W6/W3/W1 检索校准三键 ----
+
+    /// rerank 文本 `meta=false` 恒等 [`Lingtai::embed_text`]（有/无 title
+    /// 两形态逐字节——W6 缺省零漂移锁）。
+    #[test]
+    fn rerank_text_plain_is_embed_text() {
+        let mem = |title: Option<&str>| Memory {
+            id: "m-plain".into(),
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: title.map(str::to_string),
+            body: "统一使用 pnpm 安装依赖".into(),
+            confidence: 0.9,
+            status: MemoryStatus::Active,
+            tags: vec!["fe".into()],
+            sources: vec![],
+            created_at: "2026-11-21T08:00:00Z".into(),
+            modified_at: "2026-11-21T08:00:00Z".into(),
+            last_accessed_at: None,
+        };
+        for m in [mem(Some("构建约定")), mem(None)] {
+            assert_eq!(
+                Lingtai::rerank_text(&m, false),
+                Lingtai::embed_text(&m),
+                "meta=false 必须逐字节恒等 embed_text（{:.12}… 形态）",
+                m.title.as_deref().unwrap_or("<无标题>")
+            );
+        }
+    }
+
+    /// rerank 文本 `meta=true` 追加 `\n[YYYY-MM-DD] tags: a,b`：日期取
+    /// created_at 前 10 字节；tags 空止于 `]`；created_at 短串（<10）取
+    /// 整体不 panic。
+    #[test]
+    fn rerank_text_meta_appends_created_and_tags() {
+        let mem = |tags: Vec<&str>, created_at: &str| Memory {
+            id: "m-meta".into(),
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: Some("T".into()),
+            body: "B".into(),
+            confidence: 0.9,
+            status: MemoryStatus::Active,
+            tags: tags.into_iter().map(str::to_string).collect(),
+            sources: vec![],
+            created_at: created_at.into(),
+            modified_at: created_at.into(),
+            last_accessed_at: None,
+        };
+        assert_eq!(
+            Lingtai::rerank_text(&mem(vec!["a", "b"], "2026-11-21T08:00:00Z"), true),
+            "T\n\nB\n[2026-11-21] tags: a,b"
+        );
+        // tags 空：止于 `]`，无 " tags:" 尾巴
+        assert_eq!(
+            Lingtai::rerank_text(&mem(vec![], "2026-11-21T08:00:00Z"), true),
+            "T\n\nB\n[2026-11-21]"
+        );
+        // created_at 短串（<10）：取整体，不 panic
+        assert_eq!(
+            Lingtai::rerank_text(&mem(vec!["a"], "2026"), true),
+            "T\n\nB\n[2026] tags: a"
+        );
+    }
+
+    /// rerank 精排文本上下文开关贯通（M27 W6，[`Lingtai::set_rerank_meta`]）：
+    /// 缺省 false = 精排请求 texts 为嵌入文本形态（无 `\n[` 上下文行——
+    /// 缺省零漂移锁）；true 后每条 text 追加 `\n[创建日期] tags: …`（含
+    /// "[2026-" 日期前缀），与 [`Lingtai::rerank_text`] 产出逐字节一致。
+    #[tokio::test]
+    async fn rerank_meta_sends_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let mut mems: Vec<Memory> = Vec::with_capacity(3);
+        for i in 0..3 {
+            mems.push(
+                lt.add(sem(
+                    Some(&format!("精排上下文语料{i}")),
+                    &format!("rerank 上下文正文编号 {i}，内容互异"),
+                    "personal:hjx",
+                ))
+                .await
+                .unwrap(),
+            );
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data": [{"index": 0, "embedding": [0.95, 0.1]}]})),
+            )
+            .mount(&server)
+            .await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        Mock::given(method("POST"))
+            .and(path("/rerank"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"index": 0, "score": 0.0}
+            ])))
+            .expect(2)
+            .mount(&server)
+            .await;
+        lt.set_reranker(Some(
+            Reranker::new(&RerankerCfg {
+                base_url: server.uri(),
+                ..Default::default()
+            })
+            .unwrap(),
+        ));
+
+        // 第一次：缺省 false（嵌入文本形态）；第二次：true（追加上下文）
+        let _ = lt
+            .hybrid_search("rerank", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        lt.set_rerank_meta(true);
+        let _ = lt
+            .hybrid_search("rerank", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+
+        let reqs = server.received_requests().await.unwrap();
+        let rr: Vec<&wiremock::Request> = reqs
+            .iter()
+            .filter(|r| r.url.path().ends_with("/rerank"))
+            .collect();
+        assert_eq!(rr.len(), 2, "两次检索各恰一次精排调用");
+        let texts_of = |i: usize| -> Vec<String> {
+            rr[i].body_json::<serde_json::Value>().unwrap()["texts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect()
+        };
+        // 缺省 false：无 "\n[" 上下文行，逐条等于 embed_text 产出
+        let plain = texts_of(0);
+        assert!(
+            !plain.iter().any(|t| t.contains("\n[")),
+            "缺省精排文本不得带上下文行：{plain:?}"
+        );
+        for t in &plain {
+            assert!(
+                mems.iter().any(|m| &Lingtai::embed_text(m) == t),
+                "缺省精排文本应逐字节等于 embed_text：{t}"
+            );
+        }
+        // true：每条含 "[2026-" 日期前缀，逐条等于 rerank_text(m, true) 产出
+        let meta = texts_of(1);
+        assert!(
+            meta.iter().all(|t| t.contains("[2026-")),
+            "meta 精排文本应含创建日期前缀：{meta:?}"
+        );
+        for t in &meta {
+            assert!(
+                mems.iter().any(|m| &Lingtai::rerank_text(m, true) == t),
+                "meta 精排文本应逐字节等于 rerank_text 产出：{t}"
+            );
+        }
+    }
+
+    /// 改写双路分派贯通（M27 W3，[`Lingtai::set_rewrite_both`]）：chat
+    /// 改写 mock 恒回固定产物 R；缺省 both=false 时查询嵌入入参 = 原查询
+    /// （M17「向量路不吃改写产物」现状零漂移锁）；both=true 后入参 = R。
+    #[tokio::test]
+    async fn rewrite_both_feeds_rewriter_output_to_embed() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        lt.add(sem(
+            Some("部署笔记"),
+            "部署需要 keyword甲 与 keyword乙 两项前置工作",
+            "personal:hjx",
+        ))
+        .await
+        .unwrap();
+        let server = MockServer::start().await;
+        // chat 改写：恒回固定产物 R
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"content": "keyword甲 keyword乙"}}]
+            })))
+            .mount(&server)
+            .await;
+        // 查询嵌入：任意入参应答（入参形态由 received_requests 断言）
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data": [{"index": 0, "embedding": [0.95, 0.15]}]})),
+            )
+            .mount(&server)
+            .await;
+        lt.set_query_rewriter(Some(
+            ChatClient::new(&ChatCfg {
+                base_url: server.uri(),
+                model: "test-model".into(),
+                api_key: None,
+            })
+            .unwrap(),
+        ));
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        let q = "生产环境怎么配参数";
+        let _ = lt.hybrid_search(q, &MemFilter::default(), 5).await.unwrap();
+        lt.set_rewrite_both(true);
+        let _ = lt.hybrid_search(q, &MemFilter::default(), 5).await.unwrap();
+
+        let reqs = server.received_requests().await.unwrap();
+        let embeds: Vec<&wiremock::Request> = reqs
+            .iter()
+            .filter(|r| r.url.path().ends_with("/embeddings"))
+            .collect();
+        assert_eq!(embeds.len(), 2, "两次检索各恰一次查询嵌入");
+        let input_of = |i: usize| -> String {
+            embeds[i].body_json::<serde_json::Value>().unwrap()["input"][0]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            input_of(0),
+            q,
+            "缺省 both=false：向量路吃原查询（M17 现状零漂移锁）"
+        );
+        assert_eq!(
+            input_of(1),
+            "keyword甲 keyword乙",
+            "both=true：向量路嵌入输入改吃改写产物 R"
+        );
+        // 改写恰两次（一次改写两处 BM25 执行共用——与 M17 口径一致）
+        let chats = reqs
+            .iter()
+            .filter(|r| r.url.path().ends_with("/chat/completions"))
+            .count();
+        assert_eq!(chats, 2);
+    }
+
+    /// 召回窗槽位贯通（M27 W1，[`Lingtai::set_hybrid_recall`]）：
+    /// - 融合路无过滤：两路 over-fetch 条数直读槽位——45 条 BM25 命中
+    ///   语料 + 向量路空（库内无向量）、超大 limit 下返回条数即窗（沿
+    ///   BM25_WEIGHT_WINDOW_CAP 既有测试形态）：缺省 30 与改前逐位一致
+    ///   （零漂移锁）；set 40 → 40；0 钳 1。
+    /// - 融合路过滤在场：窗 = `min(CAP, max(槽位, 3×limit))`——knn 下推
+    ///   的 k 即窗宽（TouchFail 记录面；空库零命中不碍断言）：缺省
+    ///   `min(200, max(30, 3×10)) = 30`；set 40 → `min(200, max(40, 30))
+    ///   = 40`；set 250 → CAP=200 钳制保留。
+    /// - 纯 BM25 降级路：候选窗 `min(CAP, max(limit, 槽位))` 同读槽位
+    ///   ——窗只放大候选面，加权（reweight）才能把窗外条目推入截断内：
+    ///   两词条语料（40 条双命中 + 1 条单命中高置信），单命中条 BM25
+    ///   严格居尾（少一词条的正贡献）；limit=40 时缺省窗 max(40,30)=40
+    ///   恰把它关在窗外（与改前逐位一致），set 41 后入窗经 confidence
+    ///   加权上位浮现。
+    #[tokio::test]
+    async fn hybrid_recall_slot_widens_window() {
+        // 融合路（embedder 在场，无过滤）：recall = 槽位
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+            for i in 0..45u32 {
+                lt.add(sem(
+                    None,
+                    &format!("窗位语料编号{i:03}，内容互异"),
+                    "personal:hjx",
+                ))
+                .await
+                .unwrap();
+            }
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/embeddings"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"data": [{"index": 0, "embedding": [0.95, 0.15]}]})),
+                )
+                .mount(&server)
+                .await;
+            lt.set_embedder(Some(embedder_for(&server.uri())));
+
+            let hits = lt
+                .hybrid_search("窗位", &MemFilter::default(), 100)
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 30, "缺省槽位 30：与改前逐位一致（零漂移锁）");
+            lt.set_hybrid_recall(40);
+            let hits = lt
+                .hybrid_search("窗位", &MemFilter::default(), 100)
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 40, "槽位 40：BM25 路 over-fetch 随槽位扩窗");
+            lt.set_hybrid_recall(0);
+            let hits = lt
+                .hybrid_search("窗位", &MemFilter::default(), 100)
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1, "0 钳 1（退化配置守卫）");
+        }
+        // 融合路（过滤在场）：窗 = min(CAP, max(槽位, 3×limit))，knn 的
+        // k 即窗宽（TouchFail 的 knn_ranged 记录面）
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let inner =
+                crate::sqlite::SqliteStore::open_with_dims(&dir.path().join("lingtai.db"), 2)
+                    .unwrap();
+            let inject = std::sync::Arc::new(TouchFail {
+                inner: std::sync::Arc::new(inner),
+                fail_list: std::sync::atomic::AtomicBool::new(false),
+                knn_ks: Default::default(),
+            });
+            let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
+                .await
+                .unwrap();
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/embeddings"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"data": [{"index": 0, "embedding": [0.95, 0.15]}]})),
+                )
+                .mount(&server)
+                .await;
+            lt.set_embedder(Some(embedder_for(&server.uri())));
+            let view = crate::backend::ScopeView::new("bob", Vec::new());
+
+            let _ = lt
+                .hybrid_search_visible("窗位", &MemFilter::default(), &view, 10)
+                .await
+                .unwrap();
+            assert_eq!(
+                inject.knn_ks.lock().unwrap().last(),
+                Some(&30),
+                "缺省窗 min(200, max(30, 3×10)) = 30：与改前逐位一致"
+            );
+            lt.set_hybrid_recall(40);
+            let _ = lt
+                .hybrid_search_visible("窗位", &MemFilter::default(), &view, 10)
+                .await
+                .unwrap();
+            assert_eq!(
+                inject.knn_ks.lock().unwrap().last(),
+                Some(&40),
+                "槽位 40：窗 min(200, max(40, 3×10)) = 40"
+            );
+            lt.set_hybrid_recall(250);
+            let _ = lt
+                .hybrid_search_visible("窗位", &MemFilter::default(), &view, 10)
+                .await
+                .unwrap();
+            assert_eq!(
+                inject.knn_ks.lock().unwrap().last(),
+                Some(&crate::BM25_WEIGHT_WINDOW_CAP),
+                "CAP = 200 钳制保留（防无界召回）"
+            );
+        }
+        // 纯 BM25 降级路（embedder None）：窗 = min(CAP, max(limit, 槽位))，
+        // 窗外条目经加权上位 = 窗宽的可观察面
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open(dir.path()).unwrap();
+            // 40 条双词条命中（连接 + 耗尽，confidence 0）+ 1 条单词条命中
+            // （只含连接，confidence 1.0）——单词条条 BM25 分严格居尾
+            // （少「耗尽」一词的正贡献）
+            for i in 0..40u32 {
+                let mut m = sem(
+                    None,
+                    &format!("连接 耗尽 编号{i:02}语料互异"),
+                    "personal:hjx",
+                );
+                m.confidence = 0.0;
+                lt.add(m).await.unwrap();
+            }
+            let mut target = sem(None, "连接 备注长尾文字若干占位", "personal:hjx");
+            target.confidence = 1.0;
+            let target = lt.add(target).await.unwrap();
+            lt.set_search_weights(crate::vector::SearchWeights {
+                recency_weight: 0.0,
+                confidence_weight: 10.0,
+                recency_tau_days: 30.0,
+            });
+
+            let hits = lt
+                .hybrid_search("连接 耗尽", &MemFilter::default(), 40)
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 40, "缺省窗 max(40, 30) = 40：与改前逐位一致");
+            assert!(
+                !hits.iter().any(|h| h.id == target.id),
+                "缺省窗 40 恰把 BM25 第 41 名（单词条高置信）关在窗外（零漂移锁）"
+            );
+            lt.set_hybrid_recall(41);
+            let hits = lt
+                .hybrid_search("连接 耗尽", &MemFilter::default(), 40)
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 40);
+            assert!(
+                hits.iter().any(|h| h.id == target.id),
+                "槽位 41：窗 max(40, 41) = 41 入窗，confidence 加权上位浮现"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3480,6 +3973,7 @@ mod hybrid_tests {
         let inject = std::sync::Arc::new(TouchFail {
             inner: std::sync::Arc::new(inner),
             fail_list: AtomicBool::new(false),
+            knn_ks: Default::default(),
         });
         let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
             .await
@@ -3584,6 +4078,7 @@ mod hybrid_tests {
             std::sync::Arc::new(TouchFail {
                 inner: std::sync::Arc::new(inner),
                 fail_list: std::sync::atomic::AtomicBool::new(false),
+                knn_ks: Default::default(),
             }),
         )
         .await
@@ -5270,10 +5765,13 @@ mod hybrid_tests {
     /// 委托包装（失败注入专用）：touch_accessed 恒 Err（M5-T1 回写降级
     /// 铁则测试）；list_memories 受 `fail_list` 开关控制（M6-B1 reweight
     /// 元数据降级测试——开关闭合后恒 Err，闭合前正常以供 open 装配与
-    /// 对照组）。其余全量转发 sqlite 后端。
+    /// 对照组）。knn_ranged 逐调用记录 k（M27 W1 召回窗测试的观察面——
+    /// 融合路 knn 下推的 k 即两路 over-fetch 窗宽）。其余全量转发 sqlite
+    /// 后端。
     struct TouchFail {
         inner: std::sync::Arc<crate::sqlite::SqliteStore>,
         fail_list: std::sync::atomic::AtomicBool,
+        knn_ks: std::sync::Mutex<Vec<usize>>,
     }
 
     #[async_trait::async_trait]
@@ -5631,7 +6129,8 @@ mod hybrid_tests {
         ) -> anyhow::Result<Vec<(String, f32)>> {
             crate::backend::StoreBackend::knn(self.inner.as_ref(), query_vec, k, filter).await
         }
-        // M13：trait 扩口（编译期强制补齐）——转发即可
+        // M13：trait 扩口（编译期强制补齐）——转发即可；M27 W1 起先记录
+        // k（召回窗观察面）再转发
         async fn knn_ranged(
             &self,
             query_vec: &[f32],
@@ -5639,6 +6138,7 @@ mod hybrid_tests {
             filter: &crate::backend::KnnFilter,
             range: Option<&crate::backend::TimeRange>,
         ) -> anyhow::Result<Vec<(String, f32)>> {
+            self.knn_ks.lock().unwrap().push(k);
             crate::backend::StoreBackend::knn_ranged(
                 self.inner.as_ref(),
                 query_vec,
