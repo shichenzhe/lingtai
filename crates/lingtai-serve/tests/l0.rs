@@ -89,6 +89,7 @@ async fn chat_returning(content: &str) -> (MockServer, Arc<ChatClient>) {
             base_url: server.uri(),
             model: "test-chat-model".into(),
             api_key: None,
+            enable_thinking: None,
         })
         .unwrap(),
     );
@@ -391,6 +392,7 @@ async fn l0_llm_failure_returns_503() {
                 base_url: server.uri(),
                 model: "test-chat-model".into(),
                 api_key: None,
+                enable_thinking: None,
             })
             .unwrap(),
         )),

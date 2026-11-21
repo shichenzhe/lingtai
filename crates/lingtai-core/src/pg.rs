@@ -9118,6 +9118,7 @@ mod dual_tests {
                 base_url: server.uri(),
                 model: "test-model".into(),
                 api_key: None,
+                enable_thinking: None,
             })
             .unwrap(),
         ));

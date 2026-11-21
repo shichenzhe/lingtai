@@ -2073,6 +2073,7 @@ mod tests {
             base_url: server.uri(),
             model: "test-model".into(),
             api_key: None,
+            enable_thinking: None,
         };
 
         // 开关开 + chat 在场 → 注入生效：explain 带外返回改写词

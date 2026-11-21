@@ -838,6 +838,7 @@ mod tests {
                     base_url: server.uri(),
                     model: "test-chat-model".into(),
                     api_key: None,
+                    enable_thinking: None,
                 })
                 .unwrap(),
             )),
@@ -916,6 +917,7 @@ mod tests {
                     base_url: server.uri(),
                     model: "test-chat-model".into(),
                     api_key: None,
+                    enable_thinking: None,
                 })
                 .unwrap(),
             )),

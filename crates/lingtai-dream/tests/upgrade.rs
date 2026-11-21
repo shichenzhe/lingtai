@@ -41,6 +41,7 @@ fn chat_cfg(base: &str) -> ChatCfg {
         base_url: base.to_string(),
         model: "test-chat-model".to_string(),
         api_key: None,
+        enable_thinking: None,
     }
 }
 

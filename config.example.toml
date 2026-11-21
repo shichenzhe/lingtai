@@ -97,6 +97,10 @@ keep = 24
 # base_url = "http://127.0.0.1:11434/v1"   # OpenAI 兼容根（含 /v1 前缀，部署方拼好）
 # model = "qwen2.5:14b"
 # api_key = "sk-..."                        # 可选；无鉴权服务可省略
+# enable_thinking = false                   # 可选（M28）：思考模式开关透传——Some 时请求体
+#                                           # 追加 chat_template_kwargs.enable_thinking（omlx
+#                                           # Qwen3 系思考模型关思考模式提速）；缺省不发送
+#                                           # 该键，未配键的既有部署请求形状零漂移
 
 # [llm.embedding]
 # base_url = "http://127.0.0.1:11434/v1"

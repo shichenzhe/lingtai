@@ -2153,6 +2153,7 @@ mod tests {
             base_url: base.to_string(),
             model: "test-model".into(),
             api_key: None,
+            enable_thinking: None,
         })
         .unwrap()
     }
@@ -2751,6 +2752,7 @@ mod hybrid_tests {
                 base_url: server.uri(),
                 model: "test-model".into(),
                 api_key: None,
+                enable_thinking: None,
             })
             .unwrap(),
         ));
@@ -4998,6 +5000,7 @@ mod hybrid_tests {
                 base_url: server.uri(),
                 model: "test-chat-model".into(),
                 api_key: None,
+                enable_thinking: None,
             })
             .unwrap(),
         ));

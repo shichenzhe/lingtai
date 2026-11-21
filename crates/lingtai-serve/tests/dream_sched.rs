@@ -138,6 +138,7 @@ async fn dream_scheduler_tick_writes_watermark() {
         base_url: server.uri(),
         model: "test-chat-model".into(),
         api_key: None,
+        enable_thinking: None,
     });
 
     let task = spawn_dream_scheduler(state.clone(), &cfg);
@@ -238,6 +239,7 @@ async fn dream_scheduler_runs_audit_after_encode_same_tick() {
         base_url: server.uri(),
         model: "test-chat-model".into(),
         api_key: None,
+        enable_thinking: None,
     });
 
     let task = spawn_dream_scheduler(state.clone(), &cfg);
@@ -377,6 +379,7 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
         base_url: server.uri(),
         model: "test-chat-model".into(),
         api_key: None,
+        enable_thinking: None,
     });
 
     let task = spawn_dream_scheduler(state.clone(), &cfg);
@@ -500,6 +503,7 @@ async fn dream_scheduler_runs_merge_after_upgrade() {
         base_url: server.uri(),
         model: "test-chat-model".into(),
         api_key: None,
+        enable_thinking: None,
     });
 
     let task = spawn_dream_scheduler(state.clone(), &cfg);
@@ -674,6 +678,7 @@ async fn dream_scheduler_runs_profile_after_merge() {
         base_url: server.uri(),
         model: "test-chat-model".into(),
         api_key: None,
+        enable_thinking: None,
     });
 
     let task = spawn_dream_scheduler(state.clone(), &cfg);
@@ -764,6 +769,7 @@ async fn dream_scheduler_profile_off_skips() {
         base_url: server.uri(),
         model: "test-chat-model".into(),
         api_key: None,
+        enable_thinking: None,
     });
 
     let task = spawn_dream_scheduler(state.clone(), &cfg);

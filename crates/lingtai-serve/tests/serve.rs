@@ -891,6 +891,7 @@ fn llm_cfg(chat: bool, embedding: bool) -> ServeConfig {
             base_url: "http://127.0.0.1:11434/v1".into(),
             model: "qwen2.5:14b".into(),
             api_key: None,
+            enable_thinking: None,
         });
     }
     if embedding {
@@ -3740,6 +3741,7 @@ fn rewriter_for(base: &str) -> lingtai_core::llm::ChatClient {
         base_url: base.to_string(),
         model: "test-model".into(),
         api_key: None,
+        enable_thinking: None,
     })
     .unwrap()
 }

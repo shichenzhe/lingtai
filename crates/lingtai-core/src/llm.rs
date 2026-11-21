@@ -18,6 +18,12 @@ pub struct ChatCfg {
     pub model: String,
     #[serde(default)]
     pub api_key: Option<String>,
+    /// 思考模式开关透传（M28）：`Some(t)` 时请求体追加
+    /// `"chat_template_kwargs": {"enable_thinking": t}`；缺省 None →
+    /// 请求体逐字节不含该键（未配键的既有部署零漂移）。omlx 网关的
+    /// Qwen3 系思考模型需 `enable_thinking = false` 关闭思考模式。
+    #[serde(default)]
+    pub enable_thinking: Option<bool>,
 }
 
 /// embedding 配置（`[llm.embedding]`），形状同 [`ChatCfg`]。
@@ -129,10 +135,12 @@ impl ChatClient {
 
     /// POST `{base_url}/chat/completions`：
     /// body `{model, messages:[{role:"system"},{role:"user"}], max_tokens,
-    /// temperature:0.2}`，取 `choices[0].message.content`。
+    /// temperature:0.2}`，取 `choices[0].message.content`。配置了
+    /// `enable_thinking` 时追加 `chat_template_kwargs.enable_thinking`
+    /// （M28；缺省不发送该键——请求体零漂移）。
     pub async fn complete(&self, system: &str, user: &str, max_tokens: u32) -> Result<String> {
         let url = endpoint(&self.cfg.base_url, "chat/completions");
-        let mut req = self.http.post(&url).json(&serde_json::json!({
+        let mut body = serde_json::json!({
             "model": self.cfg.model,
             "messages": [
                 {"role": "system", "content": system},
@@ -140,7 +148,14 @@ impl ChatClient {
             ],
             "max_tokens": max_tokens,
             "temperature": 0.2,
-        }));
+        });
+        if let Some(t) = self.cfg.enable_thinking {
+            body.as_object_mut().expect("json! object literal").insert(
+                "chat_template_kwargs".into(),
+                serde_json::json!({"enable_thinking": t}),
+            );
+        }
+        let mut req = self.http.post(&url).json(&body);
         if let Some(key) = &self.cfg.api_key {
             req = req.bearer_auth(key);
         }
@@ -157,9 +172,12 @@ impl ChatClient {
         struct Choice {
             message: Msg,
         }
+        // content 可缺失/为 null（M28）：thinking 模型把正文放进
+        // reasoning_content 而 content 留空——decode 不再炸在 String 上，
+        // 改为显式 bail 带配置指引
         #[derive(serde::Deserialize)]
         struct Msg {
-            content: String,
+            content: Option<String>,
         }
         let parsed: ChatResp = resp
             .json()
@@ -169,7 +187,14 @@ impl ChatClient {
         let Some(first) = parsed.choices.into_iter().next() else {
             bail!("{url} response has empty choices array");
         };
-        Ok(first.message.content)
+        match first.message.content {
+            Some(c) if !c.is_empty() => Ok(c),
+            _ => bail!(
+                "{url} response has empty content — thinking 模型需配 \
+                 enable_thinking = false（[llm.chat]），否则正文留在 \
+                 reasoning_content 而非 content"
+            ),
+        }
     }
 }
 
@@ -264,6 +289,7 @@ mod tests {
             base_url: base.to_string(),
             model: "test-chat-model".to_string(),
             api_key: Some("test-key".to_string()),
+            enable_thinking: None,
         }
     }
 
@@ -462,6 +488,108 @@ mod tests {
             .unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("empty choices"), "应显式说明空 choices：{msg}");
+    }
+
+    #[tokio::test]
+    async fn chat_enable_thinking_none_omits_field() {
+        // M28 零漂移锁：cfg 无 enable_thinking（缺省 None）→ 请求体逐字节
+        // 不含 chat_template_kwargs——未配键的既有部署请求形状不变
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        ChatClient::new(&chat_cfg(&server.uri()))
+            .unwrap()
+            .complete("s", "u", 8)
+            .await
+            .unwrap();
+        let reqs = server.received_requests().await.expect("captured requests");
+        let raw = String::from_utf8(reqs[0].body.clone()).unwrap();
+        assert!(
+            !raw.contains("chat_template_kwargs"),
+            "缺省 None 不应发送 chat_template_kwargs：{raw}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_enable_thinking_false_injects() {
+        // M28：enable_thinking = Some(false) → 请求体追加
+        // chat_template_kwargs.enable_thinking = false（omlx Qwen3 关思考）
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut cfg = chat_cfg(&server.uri());
+        cfg.enable_thinking = Some(false);
+        ChatClient::new(&cfg)
+            .unwrap()
+            .complete("s", "u", 8)
+            .await
+            .unwrap();
+
+        let reqs = server.received_requests().await.expect("captured requests");
+        let body: serde_json::Value = reqs[0].body_json().expect("json body");
+        assert_eq!(
+            body["chat_template_kwargs"]["enable_thinking"],
+            json!(false),
+            "应透传 enable_thinking=false：{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_empty_content_bails_with_hint() {
+        // M28：content 为 null/空（thinking 模型把正文放进 reasoning_content）
+        // → 显式 bail 且文案带 enable_thinking = false 配置指引，不是 decode 报错
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"role": "assistant", "content": null}}]
+            })))
+            .mount(&server)
+            .await;
+
+        let err = ChatClient::new(&chat_cfg(&server.uri()))
+            .unwrap()
+            .complete("s", "u", 8)
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("enable_thinking"),
+            "文案应含 enable_thinking 指引：{msg}"
+        );
+
+        // 空串同判（None/空 bail 同一文案）
+        let server2 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"role": "assistant", "content": ""}}]
+            })))
+            .mount(&server2)
+            .await;
+        let err = ChatClient::new(&chat_cfg(&server2.uri()))
+            .unwrap()
+            .complete("s", "u", 8)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("enable_thinking"),
+            "空串同判：{err:#}"
+        );
     }
 
     #[tokio::test]
