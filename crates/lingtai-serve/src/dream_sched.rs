@@ -175,12 +175,13 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                         "dream upgrade pass failed; stateless — rescan next tick"
                     ),
                 }
-                // 归并级：升级后同轮（近邻对 → LLM 等价裁决 → 后入者置 conflict
-                // 待人工终审；merge_scan=0 时 merge_pass 直接全零返回）
+                // 归并级：升级后同轮（近邻对 → LLM 等价裁决 → M30 政策
+                // spec §B1：等价即并——早入者自动归档、后入者保留；
+                // merge_scan=0 时 merge_pass 直接全零返回）
                 match lingtai_dream::merge_pass(Arc::clone(&lt), chat, merge_scan, redact).await {
                     Ok(rep) if merge_touched(rep) => tracing::info!(
                         pairs_scanned = rep.pairs_scanned,
-                        conflicts_flagged = rep.conflicts_flagged,
+                        merged = rep.merged, // M30: 原 conflicts_flagged 更名（自动归并计数）
                         near_misses = rep.near_misses,
                         skipped_llm_error = rep.skipped_llm_error,
                         skipped_parse_fail = rep.skipped_parse_fail,
@@ -286,11 +287,11 @@ fn upgrade_touched(rep: lingtai_dream::UpgradeReport) -> bool {
         || rep.skipped_parse_fail > 0
 }
 
-/// 归并级本轮是否实际做过事（任一计数桶非零：扫过对/置位过/记过近邻
-/// 未中/跳过过坏对）。
+/// 归并级本轮是否实际做过事（任一计数桶非零：扫过对/自动归并过（M30
+/// 更名 merged）/记过近邻未中/跳过过坏对）。
 fn merge_touched(rep: lingtai_dream::MergeReport) -> bool {
     rep.pairs_scanned > 0
-        || rep.conflicts_flagged > 0
+        || rep.merged > 0
         || rep.near_misses > 0
         || rep.skipped_llm_error > 0
         || rep.skipped_parse_fail > 0

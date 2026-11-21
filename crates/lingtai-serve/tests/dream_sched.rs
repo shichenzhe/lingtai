@@ -444,8 +444,9 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
 }
 
 /// M5-T3：调度器同轮跑归并级——upgrade 后 merge_scan 窗口取近邻对
-/// （2 维向量 knn 路径），LLM equivalent=true → 后入者置 conflict
-/// （reason 指向早者），dream.merge 事件随轮落。记忆无 `lt:t:` 指针 →
+/// （2 维向量 knn 路径），LLM equivalent=true → M30（spec §B1）等价即并
+/// 自动执行：早入者归档（reason `merge: superseded by <晚者id>`），
+/// 后入者保持 active，dream.merge 事件随轮落。记忆无 `lt:t:` 指针 →
 /// 升级级视其不合格（不产提议），归并级不受影响。
 #[tokio::test]
 async fn dream_scheduler_runs_merge_after_upgrade() {
@@ -485,7 +486,8 @@ async fn dream_scheduler_runs_merge_after_upgrade() {
 
     // 假 chat：无 transcripts（encode 空转）、audit 关闭（sample=0）、
     // upgrade 窗口内成员无 lt:t: 指针（不触 LLM）；merge 收到
-    // equivalent=true → 置位
+    // equivalent=true → M30: 政策——merge 等价即并（spec §B1），早入者
+    // 自动归档
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
@@ -511,24 +513,24 @@ async fn dream_scheduler_runs_merge_after_upgrade() {
     loop {
         let status = lt
             .store
-            .get_memory(&mems[1].id)
+            .get_memory(&mems[0].id)
             .await
             .unwrap()
             .unwrap()
             .status;
-        if status == MemoryStatus::Conflict {
+        if status == MemoryStatus::Archived {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "10s 内归并级应把后入者置 conflict（upgrade 后同轮执行 merge）"
+            "10s 内归并级应把早入者自动归档（M30：upgrade 后同轮执行 merge，等价即并）"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    // 先入者保持 active（dream 绝不自动归档）
+    // 后入者保持 active（M30：等价对的保留侧不动）
     assert_eq!(
         lt.store
-            .get_memory(&mems[0].id)
+            .get_memory(&mems[1].id)
             .await
             .unwrap()
             .unwrap()

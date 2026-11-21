@@ -1,7 +1,7 @@
 //! lingtai-dream：离线固化（dream）——编码 transcripts 为 episodic 记忆、
 //! 对照底账纠错、把跨场景重复的 episodic 升格提议为 semantic、把语义
-//! 等价的重复记忆对提议归并，并对长期无人访问的记忆做衰减退场（人工
-//! 裁决兜底）。
+//! 等价的重复记忆对自动归并（M30：早入者归档、后入者保留），并对长期
+//! 无人访问的记忆做衰减退场（人工裁决兜底）。
 //!
 //! 编码级（encode pass，M18 起逐 owner）由水位（`dream_state` 表
 //! `enc:o:<owner>` 键，R-M18-4）驱动：owners 集 = transcripts DISTINCT
@@ -20,12 +20,15 @@
 //! 跳过不归档，M6-A4）。LLM 判 false 的簇记忆化（dream_state `ug:` 键）
 //! ——成员集不变则 10 轮内不重送（M6-A3）。归并级（merge pass，M5-T3）
 //! 无水位、每轮取最近 active 记忆窗口按 (type, scope) 分组找 knn(3) 近邻
-//! 对（无向量退化 BM25 交叉近似），等价对的后入者置 conflict
-//! （`merge candidate: ~<早者id>`，裁定 R-M5-2：零新实体，复用 conflict
-//! 流，dream 绝不自动归档，人工经 `/review` 终审）；近邻但不等价只计数
-//! 并在 `dream.merge` 事件记对（M6-A1 起记忆化：dream_state `nm:`/`mj:`
-//! 键，成员被编辑才重判，稳态零重送零事件；被否决对解锁语义见 merge 模块
-//! 文档，M6-A2）。衰减级（decay pass，M7）**纯规则无 LLM**、按 dream_state
+//! 对（无向量退化 BM25 交叉近似），M30 起（spec §B1，推翻 R-M5-2 的
+//! conflict 人工终审政策——归档原件属软删：archived + 版本链可回滚，归
+//! 自动执行）等价对自动归并：早入者归档（reason
+//! `merge: superseded by <晚者id>`，落款即翻案防重判的判重锚；晚入者链
+//! 存量 `merge candidate: ~` 落款兼容剔除），后入者保持 active；近邻但
+//! 不等价只计数并在 `dream.merge` 事件记对（M6-A1 起记忆化：dream_state
+//! `nm:`/`mj:` 键，成员被编辑才重判，稳态零重送零事件；被翻案对解锁
+//! 语义见 merge 模块文档，M6-A2）。衰减级（decay pass，M7）**纯规则无
+//! LLM**、按 dream_state
 //! `decay_cursor` 水位游标分批（每轮钳 500，批满推进/扫尽回卷，M8-T3
 //! R-M8-4）：窗口扫描三衰减型（user/feedback 永不衰减铁则）的 active
 //! 记忆，软级

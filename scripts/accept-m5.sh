@@ -10,19 +10,20 @@
 #                    配置整段不写、缺省原样参与）下 B 反超 A 排前；启动日志
 #                    断言『search weighting enabled』在位。
 #   2) 升级链        两个不同 session 各归档一条 transcript（同机跨场景）→
-#                    dream encode（stub 固定回执）产出两条 pending episodic
-#                    （sources 带 lt:t: 指针）→ REST 批准 → 下一轮升级级
-#                    BM25 互近邻聚类 + stub 判 upgrade → pending semantic
+#                    dream encode（stub 固定回执）产出两条 active episodic
+#                    （M30 自动批准，spec §B1；sources 带 lt:t: 指针）→
+#                    下一轮升级级 BM25 互近邻聚类 + stub 判 upgrade →
+#                    pending semantic
 #                    （confidence 0.6、sources=成员 lt:e: 指针）→ REST 批准
 #                    → 再下一轮批准对账（R-M5-1）归档两原件（版本链 reason
 #                    "upgraded to <semantic_id>"）→ lingtai gen 产物含新规则
 #                    标题与来源 id。
 #   3) 归并链        两条近同义语义记忆（正文均含 m5merge 锚点）→ stub 判
-#                    equivalent → 后入者置 conflict（reason
-#                    "merge candidate: ~<早者id>"，R-M5-2 零新实体复用
-#                    conflict 流）→ /review 矛盾段可见 → UI 表单
-#                    POST /ui/.../status 裁决 archived（采纳归并：早者保留）
-#                    → 详情页显示 archived。
+#                    equivalent → M30（spec §B1）等价即并自动执行：早入者
+#                    C 归档（reason "merge: superseded by D"，版本链快照
+#                    可回滚）、后入者 D 保持 active、dream.merge 事件
+#                    merged=1——无 conflict 队列/人工终审环节（软删归
+#                    自动执行，B3）。
 #   4) 幂等重跑      记录 (id,status) 全集快照 → dream 再空转 ≥3 轮（无新
 #                    transcript、升级窗口无 active episodic、剩余近邻对全为
 #                    near_miss）→ 全集逐位不变（零新建、零新置位）。
@@ -301,10 +302,12 @@ for S in s1 s2; do
     || { echo "FAIL(2 升级链): capture $S 非 204（得 ${CODE}）"; exit 1; }
 done
 
-# encode 级（stub 固定回执）→ 两条 pending episodic（各带自己 transcript 的 lt:t: 指针）
-episodic_pair_ready() { # ≥2 条 stub 固定标题的 pending episodic
+# encode 级（stub 固定回执）→ 两条 active episodic（M30 自动批准生效，
+# spec §B1——Task 1 起 encode 直接产 active + memories.approved 事件，
+# 无 pending 待审段；各带自己 transcript 的 lt:t: 指针）
+episodic_pair_ready() { # ≥2 条 stub 固定标题的 active episodic
   local n
-  n=$(curl -s "$URL/api/memories?type=episodic&status=pending" | python3 -c '
+  n=$(curl -s "$URL/api/memories?type=episodic&status=active" | python3 -c '
 import json, sys
 try:
     d = json.load(sys.stdin)
@@ -313,11 +316,11 @@ except Exception:
 print(sum(1 for m in d if m.get("title") == "灵台M5验收梦稿"))')
   [ "$n" -ge 2 ]
 }
-wait_for "2 升级链" "encode 产出两条 pending episodic" episodic_pair_ready
-PEND=$(curl -s "$URL/api/memories?type=episodic&status=pending")
-printf '%s' "$PEND" | grep -q "lt:t:m5-accept:" \
+wait_for "2 升级链" "encode 产出两条 active episodic（M30 自动批准）" episodic_pair_ready
+ACT=$(curl -s "$URL/api/memories?type=episodic&status=active")
+printf '%s' "$ACT" | grep -q "lt:t:m5-accept:" \
   || { echo "FAIL(2 升级链): episodic sources 缺 lt:t:m5-accept: transcript 指针"; exit 1; }
-IDS=$(printf '%s' "$PEND" | python3 -c '
+IDS=$(printf '%s' "$ACT" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 hits = [m["id"] for m in d if m.get("title") == "灵台M5验收梦稿"]
@@ -326,8 +329,6 @@ set -- $IDS
 [ "$#" -eq 2 ] \
   || { echo "FAIL(2 升级链): stub 标题 episodic 应恰 2 条（得 $#: ${IDS}）"; exit 1; }
 E1_ID=$1; E2_ID=$2
-approve "$E1_ID" || { echo "FAIL(2 升级链): episodic 一批准失败"; exit 1; }
-approve "$E2_ID" || { echo "FAIL(2 升级链): episodic 二批准失败"; exit 1; }
 
 # 升级级：BM25 互近邻聚类（两会话同文语料）+ 跨场景资格 + stub 判 upgrade
 # → pending semantic（confidence 0.6、sources=成员 lt:e: 指针）
@@ -378,11 +379,15 @@ grep -q "来源: $S_ID" "$WORK/AGENTS.md" \
   || { echo "FAIL(2 升级链): AGENTS.md 缺来源 id（${S_ID}）"; exit 1; }
 echo "  升级链全通：提议（conf 0.6 + lt:e: 指针）→ 批准 → 对账归档 → gen 收录 ✓"
 
-# ============ 段 3：归并链（等价对 → 后入者 conflict → /review 终审 → UI 表单归档）============
-echo "== 3) 归并链（等价对 → conflict → UI 表单裁决 archived）=="
+# ============ 段 3：归并链（M30：等价对 → 早入者自动归档、后入者保留）====
+echo "== 3) 归并链（M30：等价即并——早者 C 自动归档、后入者 D 保持 active）=="
 # 两条近同义语义记忆（正文均含 m5merge 锚点 → stub 判等价）；C 先入、
-# D 后入（中间隔一次批准往返，created_at（纳秒壁钟）严格递增 → 后入者
-# 判定确定），批准后进入归并级 active 窗口。
+# D 后入（中间隔一次批准往返，created_at（纳秒壁钟）严格递增 → 先后
+# 判定确定），批准后进入归并级 active 窗口。M30 政策（spec §B1）：
+# LLM 判等价即执行——早入者 C 版本链快照后归档（reason
+# "merge: superseded by D"），后入者 D 不动（保留侧 active）；无
+# conflict 队列环节，自动动作由 dream.merge 事件 merged 计数 + 版本链
+# 快照可观测。
 C_ID=$(rest_add semantic "M5验收-归并等价对" \
   "M5 归并链验收等价对甲：同一条规则在不同时间重复录入，保留其一即可，锚点 m5merge。") \
   || { echo "FAIL(3 归并链): 造等价对早者 C 失败"; exit 1; }
@@ -392,27 +397,25 @@ D_ID=$(rest_add semantic "M5验收-归并等价对" \
   || { echo "FAIL(3 归并链): 造等价对后入者 D 失败"; exit 1; }
 approve "$D_ID" || { echo "FAIL(3 归并链): D 批准失败"; exit 1; }
 
-merge_flagged() { # 后入者 D 被归并级置 conflict（早者 C 保留 active）
-  [ "$(status_of "$D_ID")" = "conflict" ]
+merge_archived() { # M30：早者 C 被归并级自动归档（后入者 D 保留 active）
+  [ "$(status_of "$C_ID")" = "archived" ]
 }
-wait_for "3 归并链" "归并级把后入者 D 置 conflict" merge_flagged
-[ "$(status_of "$C_ID")" = "active" ] \
-  || { echo "FAIL(3 归并链): 早者 C 应保留 active（得 $(status_of "$C_ID")）"; exit 1; }
-curl -s "$URL/api/memories/$D_ID/versions" | grep -q "merge candidate: ~$C_ID" \
-  || { echo "FAIL(3 归并链): D 版本链缺『merge candidate: ~${C_ID}』幂等落款"; exit 1; }
-curl -s "$URL/review" | grep -q "$D_ID" \
-  || { echo "FAIL(3 归并链): /review 矛盾段未见 D（${D_ID}）"; exit 1; }
-curl -s "$URL/review" | grep -qF "merge candidate: ~$C_ID" \
-  || { echo "FAIL(3 归并链): /review 矛盾原因缺归并落款"; exit 1; }
-# UI 表单裁决（conflict 段不渲染归档钮，采纳归并建议=归档后入者，走同一
-# ui_set_status 表单端点——accept-m2 第 2 段 crafted POST 同款手法）
-UI_CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/ui/memories/$D_ID/status" \
-  --data-urlencode 'status=archived' --data-urlencode 'actor=human:accept')
-[ "$UI_CODE" = "303" ] \
-  || { echo "FAIL(3 归并链): UI 裁决表单未 303（得 ${UI_CODE}）"; exit 1; }
-curl -s "$URL/memories/$D_ID" | grep -q '当前状态：archived' \
-  || { echo "FAIL(3 归并链): 详情页未显示 archived"; exit 1; }
-echo "  归并链全通：conflict（~${C_ID}）→ /review → UI 表单归档 ✓"
+wait_for "3 归并链" "归并级把早者 C 自动归档" merge_archived
+[ "$(status_of "$D_ID")" = "active" ] \
+  || { echo "FAIL(3 归并链): 后入者 D 应保持 active（得 $(status_of "$D_ID")）"; exit 1; }
+curl -s "$URL/api/memories/$C_ID/versions" | grep -q "merge: superseded by $D_ID" \
+  || { echo "FAIL(3 归并链): C 版本链缺『merge: superseded by ${D_ID}』幂等落款"; exit 1; }
+# M30：dream.merge 事件 merged 计数（原 conflicts_flagged 更名）——serve
+# 走 sqlite（$WORK/data/lingtai.db），python3 stdlib 直查 events 表 payload；
+# 全部 dream.merge 事件 merged 计数之和恰 1（本脚本只此一对等价对）。
+python3 - "$WORK/data" <<'PY' || { echo "FAIL(3 归并链): dream.merge 事件 merged 计数应为 1"; exit 1; }
+import json, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lingtai.db")
+rows = conn.execute("SELECT payload FROM events WHERE kind = 'dream.merge'").fetchall()
+merged = sum(json.loads(r[0]).get("merged", 0) for r in rows)
+raise SystemExit(0 if merged == 1 else 1)
+PY
+echo "  归并链全通：等价 → 早者 C 归档（superseded by ${D_ID}）+ 事件 merged=1，后入者 D 保持 active ✓"
 
 # ============ 段 4：幂等重跑（dream 再空转数轮，零新建）============
 echo "== 4) 幂等重跑（(id,status) 全集不变）=="
