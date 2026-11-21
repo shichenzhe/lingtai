@@ -32,6 +32,15 @@ bm25_backend = "pg_search" # 可选（M16）：BM25 通道——"pg_search"（�
                            # 内置 PG，connect 预建扩展 + bm25 索引）|
                            # "tantivy"（逃生舱：无法安装 pg_search 的环境沿用
                            # 本地 tantivy）；未知值启动报错
+# guard_probe_secs = 30    # 可选（M25）：守卫连接 split-brain 探活周期
+                           # 秒——serve 周期经守卫连接自身自检 advisory
+                           # lock 持有（既探活又验证锁在）：失联/失锁 →
+                           # error! + 立即退出 exit(1) fail-closed（宁可
+                           # 停服不可双写）。缺省 30 = 缺省开启（M25 语义
+                           # 修订：成功静默零日志，可观察面不变，仅 PG 侧
+                           # 每周期一条轻查询）；0 = 关闭逃生舱（回 M20
+                           # 行为，split-brain 风险由部署侧自查承担）。
+                           # 与 config.example.toml 注释示例同款。
 # graph_backend = "relational" # 可选（M23，M24 起为回落键）：图谱查询面（/api/graph
                            # 与 /graph）图引擎——"relational"（缺省：既有递归 CTE，
                            # 零漂移）| "age"（Apache AGE openCypher 镜像：DBA 先

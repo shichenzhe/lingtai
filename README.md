@@ -172,6 +172,14 @@ data_dir = "./data"       # sqlite 库/tantivy 索引/快照目录（postgres �
 #                                             # M24 权威键 = [storage.graph] graph_backend
 #                                             #（未设回落本键，SQLite 部署经权威键可选
 #                                             # neo4j），详见「图谱查询面」节
+# guard_probe_secs = 30                       # 可选（M25）：守卫连接 split-brain 探活
+#                                             # 周期秒——serve 周期经守卫连接自身自检
+#                                             # advisory lock 持有（既探活又验证锁在）：
+#                                             # 失联/失锁 → error! + 立即退出 exit(1)
+#                                             # fail-closed（宁可停服不可双写）。缺省 30 =
+#                                             # 缺省开启（M25 语义修订：成功静默零日志，
+#                                             # 可观察面不变，仅 PG 侧每周期一条轻查询）；
+#                                             # 0 = 关闭逃生舱（回 M20 行为）。见部署节
 # [storage.graph]                             # 可选（M24）：图谱面权威段（全注释示例）
 # graph_backend = "neo4j"                     # 取值域同上；与存储后端正交——sqlite 库 +
 #                                             # Neo4j 图合法（解耦首例），sqlite + age 启动
@@ -884,7 +892,7 @@ serve connect 教义（缺省 `pg_search` 模式）：`CREATE EXTENSION IF NOT E
 
 - `backend = "postgres"` 而 dsn 缺失/连不上（或 backend 拼错、bm25_backend 取未知值）→ 启动**明确报错退出**，绝不静默回退 sqlite（连错库比报错更糟，R-M3-1）。
 - **单写者守卫（M20，spec §12.16）**：PG 形态「一库一 serve」现已由 **session advisory lock 机器级强制**——connect 成功即取得 `pg_try_advisory_lock(0x4c494e4754410014)`（锁绑 PgStore 内专用守卫连接长持，随 serve 进程生命周期：连接断/进程退出锁自动释放，无需也不存在跨会话手动 UNLOCK）；同库第二个 serve 实例启动**明确报错退出**（退出码非 0，文案含 key、best-effort 持锁会话 pid@addr 诊断与「如确需多实例，请各自使用独立 PG 库」指引，不重试不自旋）——tantivy 本地文件锁只护本机 data_dir，跨机多写者缝由此关闭；SQLite 形态零触碰（tantivy 文件锁已是其单机守卫）。守卫恒占 `max_pool` 1 条连接（**业务可用 = max_pool − 1**；配置值钳 ≥2）；启动 info 一行 `advisory lock acquired (key 0x4c494e4754410014)`（`storage=` 行同款，`-l info` 可见）。
-- **守卫连接与长空闲链路（M20 部署注记）**：守卫连接是长空闲会话——PG 14+ 的 `idle_session_timeout` **缺省 0（不掐），勿对 lingtai 的连接角色/库开启**：服务端静默掐断守卫连接 = 锁已释放而 serve 不自知（单写者保证失效；若 serve 运行中另一实例竟能启动，先查此参数）。NAT/防火墙的激进空闲超时同理会静默掐长空闲 TCP——跨网段长空闲链路建议调低服务端 `tcp_keepalives_idle`（如 60s），让守卫连接周期发 TCP keepalive 保活。
+- **守卫连接 split-brain 探活（M25，spec §12.21）——M20 部署注记收口**：M20 曾注记「`idle_session_timeout`/NAT 静默掐断守卫连接 = 锁已释放而 serve 不自知」的单写者失效窗口；**该窗口已由周期探活守护（M25）**——serve 启动即 spawn 周期任务（缺省 30s），经**守卫连接自身**跑锁持有自检（`pg_locks` 查 advisory lock——既探活又验证锁在，TCP 半开与「连接活但锁被清」两态同覆盖；探针查询 10s 超时封顶，黑洞分区〔包静默丢弃无 RST/FIN〕挂起也按时判定）。失联/失锁/超时 → `tracing::error!`（split-brain 风险说明 + 排查指引）+ 进程立即 `exit(1)` **fail-closed**（宁可停服不可双写——单写者保证的运行期延伸）。**语义修订明示（M25 缺省行为增强，非零漂移）**：探活成功时**静默零日志**（可观察面不变，仅 PG 侧每周期一条轻查询）；`[storage.postgres] guard_probe_secs` 可配——**缺省 30**（周期秒），**0 = 关闭逃生舱**（回 M20 行为，split-brain 风险由部署侧自查承担）。M20 参数建议仍有效但性质已变：勿对 lingtai 的连接角色/库开 PG 14+ `idle_session_timeout`（缺省 0 不掐），跨网段长空闲链路调低服务端 `tcp_keepalives_idle`（如 60s）让守卫周期发 TCP keepalive——探活是**兜底止损**（掐断后 ≤ 一周期内检出并停服），keepalive/timeout 纪律是**减少无谓停服的第一道防线**（两层各司其职，不互替）。
 - 启动能力日志一行：`storage=postgres vectors=pgvector`（sqlite 侧为 `storage=sqlite vectors=sqlite-vec`）——后端在用哪个引擎看这行日志；BM25 通道形态由配置决定（缺省 pg_search / 显式 tantivy），能力日志行不变；注意日志缺省 `warn` 级，该行需 `lingtai serve -l info`（或 `--log-level info`）启动才可见。`lingtai doctor` 亦可探测后端（M4 起：`/api/*` 响应头 `x-lingtai-storage` → 输出一行后端显示，只读头向后兼容，见"混合检索与向量召回"节）。
 - 快照产物按后端命名：sqlite `backups/lingtai-*.db`（`VACUUM INTO`）、postgres `backups/lingtai-*.dump`（`pg_dump -Fc`）；备份轮转对两种后缀统一计数（sqlite→pg 迁移期同目录共存也不漏删）。两后端同走"临时名 + rename"原子写（M6-B2）：强退至多留 `.tmp` 残留（启动清扫，恢复只认正式名）。
 - `[llm.embedding] dims`（可选，缺省 1024 = bge-m3 口径）传给两后端建/校验向量表（R-M3-6）：维度在开库时固定，查询向量与库内不符明确报错；**须与嵌入模型实际输出一致**，否则嵌入写入被拒。切维度需重建向量缓存（M4-A1 自愈：sqlite 删 `mem_vec` / PG `DROP TABLE memory_vectors` 后重启即按新 dims 补建空表，`lingtai embed` 回填）。bm25 索引与向量表独立——`DROP TABLE memory_vectors` 不动 bm25 索引，反之亦然。
