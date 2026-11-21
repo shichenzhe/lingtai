@@ -336,6 +336,11 @@ pub struct SearchCfg {
     /// [`validate_search_edge_weight_floor`] 启动明确报错（配置错误不得
     /// 静默）。
     pub edge_weight_floor: f64,
+    /// reranker 精排窗口（`[search] rerank_top`）：融合序前 N 条送精排。
+    /// 缺省 20 = M2-9 现状逐字节零漂移；0 钳 1（core
+    /// [`Lingtai::set_rerank_top`]）。LOCOMO 实证 r@20 与窗口同界即窗外
+    /// 天花板——扩窗可再收（代价：精排调用文本量线性增长）。
+    pub rerank_top: usize,
 }
 
 impl Default for SearchCfg {
@@ -348,6 +353,7 @@ impl Default for SearchCfg {
             query_rewrite: false,
             graph_weight: 0.0,
             edge_weight_floor: 0.0,
+            rerank_top: 20,
         }
     }
 }
@@ -366,6 +372,11 @@ impl SearchCfg {
     /// RRF 融合常数注入形态（0 钳 1——rank 从 1 起，k=0 属退化配置）。
     pub fn rrf_k(&self) -> u32 {
         self.rrf_k.max(1)
+    }
+
+    /// 精排窗口注入形态（0 钳 1——与 core setter 同口径）。
+    pub fn rerank_top(&self) -> usize {
+        self.rerank_top.max(1)
     }
 
     /// 检索图路权重注入形态（负值钳 0——配置错误按关闭处理，与
@@ -1026,6 +1037,7 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     lt.set_search_weights(weights);
     // RRF 融合常数（M12，[search] rrf_k）：缺省 60，注入覆盖（eval 扫参通路）
     lt.set_rrf_k(cfg.search.rrf_k());
+    lt.set_rerank_top(cfg.search.rerank_top());
     // 检索图路（M21，[search] graph_weight）：缺省 0 = 关闭（零额外查询，
     // 检索路径逐字节不变）；> 0 时融合后叠加 1 跳邻居第三路（fail-closed
     // 谓词把门；eval A/B 经 LINGTAI_EVAL_EXTRA_TOML 注入本键）
@@ -1676,6 +1688,7 @@ mod tests {
                 query_rewrite: false,
                 graph_weight: 0.0,
                 edge_weight_floor: 0.0,
+                rerank_top: 20,
             },
             "缺省 = 0.1/0/τ30（M12 校准落定：冻结兼容域内最优）"
         );

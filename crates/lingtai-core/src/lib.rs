@@ -103,6 +103,11 @@ pub struct Lingtai {
     /// RRF 融合常数 k（M12，`[search] rrf_k`）：缺省 [`RRF_K`] = 60；
     /// serve 启动注入覆盖（eval 扫参通路）。0 钳 1。
     rrf_k: RwLock<u32>,
+    /// reranker 精排窗口（`[search] rerank_top`，缺省 [`RERANK_TOP`]
+    /// = 20 = M2-9 现状逐字节零漂移）：融合序前 N 条送精排——r@N 之外
+    /// 的命中不受精排保护（LOCOMO 实证 r@20 与窗口同界即窗外天花板）；
+    /// serve 启动注入，eval 借此扩窗扫参。0 钳 1。
+    rerank_top: RwLock<usize>,
     /// 检索图路权重（M21，spec §12.17，`[search] graph_weight`）：缺省
     /// 0 = 图路关闭——图路段整体短路（零额外查询零额外加载，检索路径
     /// 逐字节不变）；> 0 时 RRF 融合后叠加两路命中集的 1 跳邻居第三路
@@ -249,6 +254,7 @@ impl Lingtai {
             query_rewriter: RwLock::new(None),
             search_weights: RwLock::new(SearchWeights::default()),
             rrf_k: RwLock::new(RRF_K),
+            rerank_top: RwLock::new(RERANK_TOP),
             graph_weight: RwLock::new(0.0),
             edge_weight_floor: RwLock::new(0.0),
             invalidate_on_rewrite: std::sync::atomic::AtomicBool::new(true),
@@ -562,6 +568,13 @@ impl Lingtai {
     /// 敏感度也已失真到不可读，按最小有效值处理）。
     pub fn set_rrf_k(&self, k: u32) {
         *self.rrf_k.write().unwrap() = k.max(1);
+    }
+
+    /// 注入 reranker 精排窗口（`[search] rerank_top`；缺省
+    /// [`RERANK_TOP`] = 20 = 现状零漂移）。0 钳 1（0 条精排 = 退化配置
+    /// 按关闭处理口径）。
+    pub fn set_rerank_top(&self, n: usize) {
+        *self.rerank_top.write().unwrap() = n.max(1);
     }
 
     /// 注入检索图路权重（M21，`[search] graph_weight`；缺省 0 = 图路
@@ -1065,7 +1078,11 @@ impl Lingtai {
 
         // 条件精排：仅注入 reranker 时对前 RERANK_TOP 条改写顺序
         if let Some(rr) = reranker {
-            let top: Vec<String> = order.iter().take(RERANK_TOP).cloned().collect();
+            let top: Vec<String> = order
+                .iter()
+                .take(*self.rerank_top.read().unwrap())
+                .cloned()
+                .collect();
             if !top.is_empty() {
                 let texts: Vec<String> = top
                     .iter()
@@ -2517,6 +2534,94 @@ mod hybrid_tests {
             hits.iter().any(|h| h.id == qualified.id),
             "过滤项占满 top-30 窗口时窗口外合格项必须召回（R-M4-1）：{hits:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn rerank_top_window_configurable() {
+        // [search] rerank_top（M26+）：缺省 20 = 现状；扩窗后送精排的
+        // 条数随窗口走（mock 请求 texts 长度断言），窗外条目仍融合序
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        for i in 0..22 {
+            let m = lt
+                .add(sem(None, &format!("窗口语料条目 {i} 各异"), "personal:hjx"))
+                .await
+                .unwrap();
+            lt.store
+                .upsert_vector(&m.id, 2, &[0.9 - (i % 5) as f32 * 0.1, 0.1])
+                .await
+                .unwrap();
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data": [{"index": 0, "embedding": [0.95, 0.1]}]})),
+            )
+            .mount(&server)
+            .await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        // 缺省窗 20：mock 按实际到达条数回序（score 全 0 = 融合序保持，
+        // 请求体长度即断言面——wiremock body_partial_json 不便数组长，
+        // 改用回调式响应按请求回填 + 长度断言走期望计数）
+        let hit20 = Mock::given(method("POST"))
+            .and(path("/rerank"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"index": 0, "score": 0.0}
+            ])))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        lt.set_reranker(Some(
+            Reranker::new(&RerankerCfg {
+                base_url: server.uri(),
+                ..Default::default()
+            })
+            .unwrap(),
+        ));
+        let _ = lt
+            .hybrid_search("窗口", &MemFilter::default(), 22)
+            .await
+            .unwrap();
+        drop(hit20);
+        // mock 请求体里 texts 数量：经 server 收到的请求核对
+        let reqs: Vec<_> = server.received_requests().await.unwrap();
+        let rr: Vec<&wiremock::Request> = reqs
+            .iter()
+            .filter(|r| r.url.path().ends_with("/rerank"))
+            .collect();
+        assert_eq!(rr.len(), 1);
+        let texts = rr[0].body_json::<serde_json::Value>().unwrap()["texts"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(texts, 20, "缺省精排窗 = 20");
+        // 扩窗 22：再跑一次，请求 texts = 22
+        Mock::given(method("POST"))
+            .and(path("/rerank"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"index": 0, "score": 0.0}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        lt.set_rerank_top(22);
+        let _ = lt
+            .hybrid_search("窗口", &MemFilter::default(), 22)
+            .await
+            .unwrap();
+        let reqs2: Vec<_> = server.received_requests().await.unwrap();
+        let rr2: Vec<&wiremock::Request> = reqs2
+            .iter()
+            .filter(|r| r.url.path().ends_with("/rerank"))
+            .collect();
+        assert_eq!(rr2.len(), 2);
+        let texts2 = rr2[1].body_json::<serde_json::Value>().unwrap()["texts"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(texts2, 22, "扩窗后精排窗随 rerank_top");
     }
 
     #[tokio::test]
