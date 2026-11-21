@@ -92,7 +92,7 @@ PreCompact 输出契约（M7 起，2026-11 实查 code.claude.com/docs/en/hooks 
 | `lingtai doctor` | | 连通性检测：GET `/api/index` + POST `/mcp` initialize 握手（均携带已配置 token），表格输出 OK/FAIL + 后端显示一行（`x-lingtai-storage` 头，M4）+ 鉴权探测一行（M8：401 时提示配置 `LINGTAI_TOKEN`/`[client] auth_token` 或 token 被拒）；任一检查失败退出码 1 |
 | `lingtai embed` | `--batch <N>`（缺省 32）、`--config <PATH>`（全局） | 向量嵌入回填：REST 调 `POST /api/admin/embed-backfill`（服务端持有 embedder，CLI 保持远程消费方），stdout 一行摘要 |
 | `lingtai watch` | `--dir <PATH>`（缺省 `[client] memory_dir`）、`--debounce-ms <N>`（缺省 2000）、`--pull-secs <N>`（缺省 30） | auto memory 目录跨机双向同步（走 REST，见下节） |
-| `lingtai eval` | `--suite <NAME>`（缺省 `synth-zh-100`；与 `--dataset-file` 互斥）、`--dataset-file <PATH>`（M19 外部基准数据集 JSON，见「检索质量评测」节）、`--k <LIST>`（逗号分隔，缺省 `5,20`）、`--embedding-url <URL>` + `--embedding-model <M>`（成对可选）、`--json`、`--seed <N>`（缺省 42）、`--adopt <N>`（缺省 0；M17 采纳注入——gold 前 N 条 GET 触访问时间戳，recency A/B 度量用）；env `LINGTAI_EVAL_EXTRA_TOML`（可选，追加进临时 serve 配置——调优 A/B 用） | 检索质量评测：自起临时 serve（tempdir + 随机端口 + 结束全清，sqlite 态，不碰真实库），seeded 确定性数据集（词法簇 + 改写簇，跨 scope 播种）或外部基准数据集（LOCOMO/LongMemEval 转换产物），输出 recall@k / MRR 两子集分列表格或 JSON（见「检索质量评测」节） |
+| `lingtai eval` | `--suite <NAME>`（缺省 `synth-zh-100`；与 `--dataset-file` 互斥）、`--dataset-file <PATH>`（M19 外部基准数据集 JSON，见「检索质量评测」节）、`--k <LIST>`（逗号分隔，缺省 `5,20`）、`--embedding-url <URL>` + `--embedding-model <M>`（成对可选）、`--json`、`--seed <N>`（缺省 42）、`--adopt <N>`（缺省 0；M17 采纳注入——gold 前 N 条 GET 触访问时间戳，recency A/B 度量用）、`--data-dir <PATH>`（M28 预热库跨臂复用，见「eval 执行效率」段）、`--warmup-secs <N>`（缺省 0；M28 图边集收敛等待上限秒）；env `LINGTAI_EVAL_EXTRA_TOML`（可选，追加进临时 serve 配置——调优 A/B 用，LLM 臂 `[llm.chat]` 注入同此） | 检索质量评测：自起临时 serve（tempdir + 随机端口 + 结束全清，sqlite 态，不碰真实库），seeded 确定性数据集（词法簇 + 改写簇，跨 scope 播种）或外部基准数据集（LOCOMO/LongMemEval 转换产物），输出 recall@k / MRR 两子集分列表格或 JSON（见「检索质量评测」节） |
 
 `--type` 取值：`episodic | semantic | procedural | feedback | user`。
 
@@ -203,6 +203,11 @@ keep = 24                 # 保留份数
 base_url = "http://127.0.0.1:11434/v1"   # OpenAI 兼容根（含 /v1 前缀）
 model = "qwen2.5:14b"
 api_key = "sk-..."                        # 可选；无鉴权服务可省略
+# enable_thinking = false                 # 可选（M28）：思考模式开关透传——Some 时
+                                          # 请求体追加 chat_template_kwargs.enable_
+                                          # thinking（omlx Qwen3 系思考模型关思考提速，
+                                          # 实测 10×+）；缺省不发送该键零漂移。详见
+                                          # 「检索质量评测」节 eval 执行效率段
 
 [llm.embedding]
 base_url = "http://127.0.0.1:11434/v1"
@@ -610,6 +615,40 @@ eval 的价值在于**同 seed、同数据、只变一个配置维度**的 A/B �
    判读注记：recency 衰减为天粒度（τ=30 天），单次 eval 内全部 touch 同落当日桶——差分信号是 gold 前缀条目（`--adopt N` 的前 N 条，N 的选取受上列饱和边界约束）`last_accessed_at` 的有/无（当日访问 exp(-Δ/τ) ≈ 1 满额加成 vs 无信号不加成）；语料异质化每第 3 条已 GET，是两臂同在的均匀底噪。
 
    通用法：**一次只动一个参数，同 seed 跑两轮，diff `--json` 输出**——这就是 eval 校准全部检索魔法数字的工作流。
+
+**eval 执行效率（M28）：预热库复用 / warmup 收敛 / 播种并发 / thinking 关闭**
+
+peer 会话效率诊断三慢因：①每臂全量重播种+重嵌入（嵌入与超参无关却臂臂重付）②播种/异质化/打分全 for-await 串行 ③LLM 臂每查询秒级调用。M28 四刀对应（spec §12.24）：
+
+1. **`--data-dir <PATH>` 预热库跨臂复用**：目录存在且含可解析 `eval-seed-map.json` → 复用该库（stderr `reusing prebuilt store at <PATH> (N memories)`），**跳过播种/异质化/`--adopt` 三段**（ids 读自 seed-map——重复嵌入与播种开销整段消失）；目录不存在 → 建库播种后写 seed-map（`{"memories": N, "ids": [...]}`，`memories` 是建库数据集语料数指纹），跑完**不删**（缺省 tempdir 照删，零漂移）。
+
+   ```bash
+   # 首跑：建库播种（本臂照常评测，库与 seed-map 落盘）
+   lingtai eval --suite synth-zh-100 --seed 42 --data-dir /tmp/eval-store --json > /tmp/arm-a.json
+   # 后续各臂：先 cp -r 副本再分别指向（铁律，见下）
+   cp -r /tmp/eval-store /tmp/eval-store-armB
+   LINGTAI_EVAL_EXTRA_TOML=$'[search]\nrrf_k = 600\n' \
+     lingtai eval --suite synth-zh-100 --seed 42 \
+       --data-dir /tmp/eval-store-armB --json > /tmp/arm-b.json
+   ```
+
+   **铁律：多臂对比必须每臂 `cp -r` 副本**——每次检索命中都触发 `touch_accessed` 回写（M5-T1），共享同路径的臂会互相污染 recency 底账，A/B 读数不可比。**双守卫**（都明确报错退出）：seed-map 指纹不符（`memories` 数与当前数据集不符 = 换过 `--suite`/`--seed`/`--dataset-file` 而目录没换，重播会叠加语料、沿用会错位打分）；库实况不符（`GET /api/stats` memories 数 ≠ seed-map 记录 = 删库留 map / 库损坏，复用会拿空库打全零报告）。播种路另有**空库守卫**：`--data-dir` 目录非空而无有效 seed-map（首跑崩溃残留）→ 拒绝重播防语料叠加。复用时 `--adopt N > 0` 打 stderr 提示跳过（`--adopt N skipped on prebuilt store (adoption needs fresh run)`——注入只在播种路有意义）。
+
+   **边界**：复用不适用 recency A/B 轨——库内 `last_accessed_at`/`created_at` 是首跑时刻的，重放即时间戳漂移（`--adopt`/`recency_weight` 实验走缺省临时库每臂重播）；confidence 异质化同理跳过（`confidence_weight` 轨同理不适用）。
+
+2. **`--warmup-secs <N>`（缺省 0 不等待）**：播种/复用完成后、首查询前，以 8 个均匀样本（scope 与播种 SCOPES 槽位对齐——缺省查询回落 `personal:default` 会恒读 0 边假收敛）轮询 `GET /api/graph` 汇总边数，5s 间隔，**连续两个间隔三读数持平 = converged**，或 N 秒上限 = timeout；stderr 一行 `warmup: edges=<total> waited=<secs> (converged|timeout)`；两态都继续评测（等待是收敛优化不是正确性前提）。图路实验（`graph_weight > 0` 的读数依赖 dream link pass 产边）配 `[llm.chat]` 时此旗标才有意义——无 LLM 恒 0 边立即收敛。
+
+3. **播种/异质化并发 8**（tokio JoinSet 窗口；ids 按请求序归位保「ids ↔ 语料下标」映射，乱序归位有锁测试）；**打分循环保持串行**——检索命中的 recency 回写有时序性，跨臂可比性要求打分序列可复现，并发打分不可行（递延边界，已文档化在此）。
+
+4. **`[llm.chat]` `enable_thinking`（M28 新键，缺省不发送零漂移）**：`enable_thinking = false` 时 chat 请求体追加 `"chat_template_kwargs": {"enable_thinking": false}`——omlx 网关 Qwen3 系思考模型的关思考开关。实测（omlx 网关）：**Qwen3.6-35B-A3B-4bit 关思考后 0.077s 出 content（11 token）vs qwen3.8-27b-4bit 秒级（10×+ 提速）**——旧结论「Qwen3.6 thinking 不可用」就此修正（当时不知有此开关）。eval LLM 臂（查询改写 / dream / 图路产边都吃 chat）经 `LINGTAI_EVAL_EXTRA_TOML` 注入整段：
+
+   ```bash
+   LINGTAI_EVAL_EXTRA_TOML=$'[llm.chat]\nbase_url = "http://127.0.0.1:8002/v1"\nmodel = "Qwen3.6-35B-A3B-4bit"\nenable_thinking = false\n' \
+     lingtai eval --suite synth-zh-100 --seed 42 \
+       --data-dir /tmp/eval-store-llm --warmup-secs 60 --json > /tmp/arm-llm.json
+   ```
+
+   注：边产自 dream link pass——需 `[llm.embedding]` 在场（无 embedder 整级 skip，spec §12.17；缺省 eval serve 无任何 LLM 段时恒 0 边、warmup 三读数持平即收敛），chat 在场 LLM 确认边、缺席降级规则边（weight 0.5）。`[llm.chat]` 注入 + 预热库 + `--warmup-secs` 组合即图路实验工作流（`graph_weight` 经同款 env 注入）；查询改写臂（`[search] query_rewrite`）注入本段即吃关思考提速。
 
 ### 外部基准数据集（M19：公开基准对齐，`--dataset-file`）
 

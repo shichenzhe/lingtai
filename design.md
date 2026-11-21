@@ -418,6 +418,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 - 指标：recall@k（--k 1,5,20）与 MRR，**分列词法/改写子集**——改写子集差值 = 混合增益；纯 BM25 态改写子集 recall≈0 是框架自检。
 - `--embedding-url/--embedding-model` 注入临时嵌入端点；`LINGTAI_EVAL_EXTRA_TOML` 注入任意配置段（A/B 权重/rrf_k 的官方途径）；`--json` 机读。
 - **外部基准对齐（M19，spec §12.15）**：`--dataset-file <path>`（与 `--suite` 互斥）加载单 JSON 数据集 `{memories:[{id,title?,body,tags?}],queries:[{q,gold:[id],subset?}]}`——确定性校验（重复 id / 悬空 gold / 空 gold / 坏 JSON 带定位报错），gold 的 memory id → 语料下标映射进**同一 Dataset**（`--k`/`--json`/`--adopt`/env 注入/嵌入注入两来源共用管线）；subset 缺省 `all`，自定义子集名仅计入 all 分列（词法/改写二分是 synth 专属）。报告 additive `dataset:{source,memories,queries,subsets}` 溯源块（synth → `source="synth"`；外部 → `source=文件路径`、`suite="external"`、`seed=0`）；scope-prefix sanity 拆信号（`probe_hits` 字段 + OK/n/a/FAIL 三态——只断「有命中时无越界」，外部集探针零命中报 n/a 不误报，synth 非空断言保持）。转换脚本 = `cargo run -p lingtai-cli --example convert_bench`（LOCOMO/LongMemEval → loader schema，离线一次性；单测经 `cargo test -p lingtai-cli --examples` 进门）；v1 口径 = 检索对齐（gold 证据召回），答案生成评分远期；真基线实跑挂人工待办（命令见 README「检索质量评测」节）。
+- **执行效率三刀（M28，spec §12.24）**：①`--data-dir <PATH>` 预热库跨臂复用——目录含 `eval-seed-map.json`（`{"memories": N, "ids": [...]}`，memories = 语料数指纹）→ 复用库跳过播种/异质化/`--adopt` 三段（stderr `reusing prebuilt store at <PATH> (N memories)`；adopt>0 另打 skipped 提示——时间戳/confidence 是 A/B 旋钮面，重放即漂移，**recency/confidence 轨不适用复用**）；首跑播种后写 seed-map 不删（缺省 tempdir 照删零漂移）。双守卫（指纹不符 / 库实况 `memories.total` 不符）+ 播种路空库守卫（防崩溃残留叠加）均明确报错。**铁律：多臂每臂 `cp -r` 副本**——检索命中触 `touch_accessed` 回写，共路径互污 recency 底账。②`--warmup-secs <N>`（缺省 0）图边集收敛等待——8 样本（scope 与 SCOPES 播种槽位对齐）轮询 `GET /api/graph` 汇总边数，5s 间隔，连续两个间隔三读数持平 = converged / N 秒上限 = timeout，stderr `warmup: edges=<total> waited=<secs> (converged|timeout)`；配 `[llm.chat]` 让 dream link pass 产边后才有意义（无 LLM 恒 0 边立即收敛）。③播种/异质化并发 8（JoinSet，ids 按请求序归位）；**打分保持串行**——recency 回写时序是跨臂可比性前提，不可并发（递延边界，README 明示）。LLM 臂每查询提速另见 §16 `llm.chat.enable_thinking`（Qwen3.6 关思考实测 0.077s vs 秒级）。
 - 这是 M12 校准与后续调参的实证基座（全量实测表在 README「检索质量评测」节）。
 
 ## 14. 存储与运维
@@ -462,6 +463,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 | `storage.graph.neo4j.uri/user/password` | 无 | `graph_backend = "neo4j"` 时三键必填（缺任一启动指名报错）；uri 形态 `neo4j://host:port`（bolt 缺省 7687，userinfo 凭据不解析——认证走 user/password 两键）；连不上启动明确报错不静默回落 |
 | `backup.strategy/interval_secs/keep` | `snapshot/300/24` | 快照滚动 |
 | `llm.chat.base_url/model/api_key` | 无=能力关 | OpenAI 兼容（含 /v1 前缀部署方拼好） |
+| `llm.chat.enable_thinking` | 不发送 | M28 思考模式开关透传：Some(bool) 时 chat 请求体追加 `chat_template_kwargs.enable_thinking`（omlx 网关 Qwen3 系思考模型关思考开关）——实测 Qwen3.6-35B-A3B-4bit 关思考 0.077s 出 content（11 token）vs qwen3.8-27b-4bit 秒级（10×+）；缺省 None 不发送该键，未配键的既有部署请求体逐字节零漂移；content 为 null/空（思考模型正文留在 reasoning_content）时显式 bail 带本键配置指引 |
 | `llm.embedding.base_url/model/api_key/dims` | 无=纯 BM25 | dims 缺省 1024 |
 | `llm.reranker.base_url/api_key/format/model` | 无=不精排 | M26 双形态：`format` 缺省 `"tei"`（现状逐字节零漂移）/ `"cohere"`（`POST {base}/rerank`，base_url 含 /v1 前缀同 embeddings——omlx 实测口径；body `{model?, query, documents}` → `{results:[{index, relevance_score}]}`）；`model` 仅 cohere 形态透传（未配省略字段，端点要求 model 的部署须显式配置；tei 配 model 静默忽略）；未知 format 值启动明确报错（不自动探测） |
 | `dream.schedule_secs` | 3600 | 调度间隔 |
