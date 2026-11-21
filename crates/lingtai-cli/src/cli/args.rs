@@ -177,6 +177,11 @@ pub enum Command {
         /// 收敛；0=不等待）
         #[arg(long, default_value_t = 0)]
         warmup_secs: u64,
+        /// LLM-as-judge QA 评测层（M29：检索 top-5 上下文 → chat 生成 →
+        /// judge 0/1 打分，报告加 qa_judge 块；需数据集 queries 带 answer
+        /// 与 LINGTAI_EVAL_EXTRA_TOML 的 [llm.chat] 段；缺省关=零漂移）
+        #[arg(long)]
+        qa_judge: bool,
     },
 }
 
@@ -462,6 +467,7 @@ mod tests {
                 adopt,
                 data_dir,
                 warmup_secs,
+                qa_judge,
             } => {
                 assert_eq!(suite, "synth-zh-100");
                 assert_eq!(dataset_file, None);
@@ -474,6 +480,8 @@ mod tests {
                 // M28 两旗标缺省零漂移：无预热库、不等待
                 assert_eq!(data_dir, None);
                 assert_eq!(warmup_secs, 0);
+                // M29：QA-judge 缺省关（报告零漂移）
+                assert!(!qa_judge);
             }
             other => panic!("应解析为 Eval，实际 {other:?}"),
         }
@@ -498,6 +506,7 @@ mod tests {
             "/tmp/eval-store",
             "--warmup-secs",
             "30",
+            "--qa-judge",
         ])
         .unwrap();
         match cli.command {
@@ -512,6 +521,7 @@ mod tests {
                 adopt,
                 data_dir,
                 warmup_secs,
+                qa_judge,
             } => {
                 assert_eq!(suite, "synth-zh-10");
                 assert_eq!(dataset_file, None);
@@ -524,6 +534,8 @@ mod tests {
                 // M28：显式 --data-dir / --warmup-secs 解析
                 assert_eq!(data_dir, Some(PathBuf::from("/tmp/eval-store")));
                 assert_eq!(warmup_secs, 30);
+                // M29：显式 --qa-judge 开
+                assert!(qa_judge);
             }
             other => panic!("应解析为 Eval，实际 {other:?}"),
         }

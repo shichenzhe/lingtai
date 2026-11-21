@@ -30,7 +30,8 @@
 //!   `<sample_id>-s<n>-t<m>`，`m` 取 `dia_id` 的 `D<n>:<m>` 后缀；正文 =
 //!   `[<会话时间>] <speaker>: <text>`）；QA → query，gold = `evidence`
 //!   dia_id 对应轮次；无 `evidence`（或空）跳过并计数，evidence 引用不
-//!   存在的 dia_id 同样跳过（计数 dangling——不造假 gold）。
+//!   存在的 dia_id 同样跳过（计数 dangling——不造假 gold）。M29：QA 的
+//!   `answer`（参考答案）原样透传进 queries（--qa-judge 判分锚）。
 //! - LongMemEval：`haystack_sessions` 轮次 → memory（id =
 //!   `<question_id>-s<会话id>-t<轮序>`）；question → query，gold 优先取
 //!   轮级证据（官方 `has_answer: true` 标注，README 明示用于 turn-level
@@ -60,11 +61,14 @@ struct OutMemory {
     tags: Vec<String>,
 }
 
-/// 输出 query（subset 缺失 → loader 侧缺省 "all"）。
+/// 输出 query（subset 缺失 → loader 侧缺省 "all"；answer 缺失 → 键不
+/// 出现——M29 QA-judge 判分锚，LOCOMO 的 qa.answer 原样透传）。
 #[derive(Debug, serde::Serialize, PartialEq)]
 struct OutQuery {
     q: String,
     gold: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    answer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     subset: Option<String>,
 }
@@ -128,10 +132,13 @@ struct LocomoSample {
     qa: Vec<LocomoQa>,
 }
 
-/// QA 标注（实测 4/1986 条无 evidence）。
+/// QA 标注（实测 4/1986 条无 evidence；answer = 基准参考答案，
+/// M29 QA-judge 判分锚——原样透传不清洗）。
 #[derive(Debug, serde::Deserialize)]
 struct LocomoQa {
     question: String,
+    #[serde(default)]
+    answer: Option<String>,
     /// dia_id 引用列表（如 ["D1:3", "D2:8"]）；缺键/空 = 无证据 → 跳过
     #[serde(default)]
     evidence: Option<Vec<String>>,
@@ -312,6 +319,7 @@ fn convert_locomo(raw: &str) -> Result<(OutDataset, Stats)> {
             ds.queries.push(OutQuery {
                 q: qa.question.clone(),
                 gold,
+                answer: qa.answer.clone(),
                 subset: qa.category.map(locomo_subset),
             });
             st.queries += 1;
@@ -404,6 +412,9 @@ fn convert_longmemeval(raw: &str) -> Result<(OutDataset, Stats)> {
         ds.queries.push(OutQuery {
             q: item.question.clone(),
             gold,
+            // M29 answer 透传按 brief 范围只接 LOCOMO；LongMemEval 官方
+            // answer 暂不透传（需要时再加——零假数据原则）
+            answer: None,
             subset: item.question_type.clone(),
         });
         st.queries += 1;
@@ -491,12 +502,13 @@ mod tests {
             "[2:00 pm on 3 March, 2024] Janet: The greenhouse tomatoes are ripening."
         );
         assert_eq!(ds.memories[0].tags, vec!["locomo", "session-1"]);
-        // QA → query：跨会话 gold（D1:1 + D10:2）按证据序映射
+        // QA → query：跨会话 gold（D1:1 + D10:2）按证据序映射；answer 原样透传
         assert_eq!(
             ds.queries[0],
             OutQuery {
                 q: "What sold at the fair?".to_string(),
                 gold: vec!["conv-42-s1-t1".to_string(), "conv-42-s10-t2".to_string()],
+                answer: Some("lampshade".to_string()),
                 subset: Some("multi-hop".to_string()),
             }
         );
@@ -601,6 +613,7 @@ mod tests {
             OutQuery {
                 q: "What did I cook?".to_string(),
                 gold: vec!["q_1-s5-t2".to_string()],
+                answer: None,
                 subset: Some("multi-session".to_string()),
             }
         );
@@ -652,5 +665,39 @@ mod tests {
         assert_eq!(st.queries, 1, "查询不应被跳过：{st:?}");
         let q = &out.queries[0];
         assert_eq!(q.gold.len(), 1, "重复 evidence 应保序去重为单 gold");
+    }
+
+    /// M29 Task 1：LOCOMO qa 项的 answer 键透传（QA-judge 判分锚）——
+    /// fixture 有 answer → 转换产物 queries[i].answer 在；无 answer 的
+    /// qa 项 → 键不出现（Option 序列化缺省）。
+    #[test]
+    fn locomo_passes_answer_through() {
+        let raw = serde_json::to_string(&serde_json::json!([{
+            "sample_id": "conv-ans",
+            "conversation": {
+                "session_1": [{"dia_id": "D1:1", "speaker": "A", "text": "轮次正文"}]
+            },
+            "qa": [
+                {"question": "q1", "answer": "gold-one", "evidence": ["D1:1"]},
+                {"question": "q2", "evidence": ["D1:1"]}
+            ]
+        }]))
+        .unwrap();
+        let (out, _) = convert_locomo(&raw).unwrap();
+        assert_eq!(out.queries.len(), 2);
+        assert_eq!(
+            out.queries[0].answer.as_deref(),
+            Some("gold-one"),
+            "LOCOMO answer 原样透传"
+        );
+        assert_eq!(out.queries[1].answer, None, "无 answer 的 qa 项 → None");
+        // wire 形态：有则出键、无则不出键
+        let json = serde_json::to_value(&out).unwrap();
+        assert_eq!(json["queries"][0]["answer"], serde_json::json!("gold-one"));
+        assert!(
+            json["queries"][1].get("answer").is_none(),
+            "answer 键缺省不出现：{}",
+            json["queries"][1]
+        );
     }
 }

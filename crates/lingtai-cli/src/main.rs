@@ -101,6 +101,7 @@ fn main() -> anyhow::Result<()> {
             adopt,
             data_dir,
             warmup_secs,
+            qa_judge,
         } => cli::commands::eval::execute(
             suite,
             dataset_file,
@@ -112,6 +113,7 @@ fn main() -> anyhow::Result<()> {
             adopt,
             data_dir,
             warmup_secs,
+            qa_judge,
         )?,
     }
     Ok(())

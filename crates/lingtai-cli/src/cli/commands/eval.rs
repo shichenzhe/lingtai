@@ -42,13 +42,24 @@
 //! 播种/adopt/异质化三段——时间戳与 confidence 旋钮面不容重放；空库
 //! 守卫拦崩溃残留）；③`--warmup-secs N` 边集收敛等待（`GET /api/graph`
 //! 轮询，scope 与样本播种槽位对齐，见 [`warmup_converge`]）。
+//!
+//! M29（QA-judge 评测层）：`--qa-judge` 在检索打分之上加 LLM-as-judge
+//! 读数（业界 Mem0/Zep 口径）：每查询检索 top-[`QA_CONTEXT_TOP`] 命中
+//! 拼上下文 → chat 生成答案 → judge 严格输出 0/1 打分 → 报告 `qa_judge`
+//! 块（score/n/judge_parse_fail/judge_model）。QA 链嵌在既有逐查询循环
+//! 内（串行保持；HTTP 400 skip 的查询不进 QA 分母）。chat 端点与 serve
+//! 同源：解析 [`LINGTAI_EVAL_EXTRA_TOML`] 字符串的 `[llm.chat]` 段
+//! （[`qa_chat_cfg`]；旗标开而 env/段缺失 → 明确报错）。旗标关 = 报告
+//! 逐字节零漂移（键不出现）。数据集侧：queries 可带 `"answer"` 键
+//! （convert_bench 已透传 LOCOMO answer；synth 套件无 answer，旗标开
+//! 即前置报错——见 [`ensure_qa_answers`]）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
-use lingtai_mcp::{AddMemoryRequest, MemoryBackend, RestBackend, SearchError};
+use anyhow::{Context, Result, anyhow, bail};
+use lingtai_mcp::{AddMemoryRequest, MemoryBackend, MemoryDto, RestBackend, SearchError};
 
 use crate::output::formatter::format_table;
 
@@ -74,6 +85,30 @@ const WARMUP_INTERVAL_SECS: u64 = 5;
 /// 读数与其后一次复查相等不算收敛——防播种刚结束的伪稳定；「两轮
 /// 不变」按两个间隔的持平解，边数变更即重置计数）。
 const WARMUP_STABLE_INTERVALS: u32 = 2;
+
+/// QA-judge（M29）生成上下文的检索命中条数（top-5：Mem0/Zep 口径的
+/// 检索→生成上下文窗口）。
+const QA_CONTEXT_TOP: usize = 5;
+
+/// QA-judge 生成调用 max_tokens（简答口径；brief 精确值）。
+const QA_GEN_MAX_TOKENS: u32 = 256;
+
+/// judge 打分调用 max_tokens（输出严格 0/1 单字符，8 封顶防发挥）。
+const JUDGE_MAX_TOKENS: u32 = 8;
+
+/// QA-judge 进度行间隔（每 100 查询 eprintln 一行；串行链上量级提示）。
+const QA_PROGRESS_EVERY: usize = 100;
+
+/// QA-judge 生成的 system prompt（英文，brief 口径：仅凭上下文简答）。
+const QA_SYSTEM_PROMPT: &str = "You are a question answering assistant. \
+Answer the question using only the provided context. \
+Reply with a short, direct answer only - no preamble, no explanation.";
+
+/// judge 打分的 system prompt（英文，brief 口径：严格只输出 0 或 1）。
+const JUDGE_SYSTEM_PROMPT: &str = "You are a strict grader. Given a question, \
+the gold answer, and a candidate answer, output exactly one character: \
+1 if the candidate answer is correct, 0 if it is wrong, partial, or empty. \
+Output nothing else - no explanation, no punctuation.";
 
 /// 子集名（synth 生成器与外部数据集共用同一命名空间）：报告的
 /// lexical / paraphrase 分列按子集名匹配，其余名仅计入 all；外部数据集
@@ -175,7 +210,7 @@ const FILLERS: &[&str] = &[
 /// eval 子命令入口：数据集来源二选一（--dataset-file 外部文件 / 缺省
 /// synth 套件；clap 已保证互斥与缺省零漂移）→ 校验参数 → 自建 tokio
 /// Runtime 跑 [`run_eval`] → 表格 / JSON 输出（stdout 数据通道）。
-/// 平参签名与 main.rs 的 clap 变体解构一一对应（10 参，见 allow）。
+/// 平参签名与 main.rs 的 clap 变体解构一一对应（11 参，见 allow）。
 #[allow(clippy::too_many_arguments)]
 pub fn execute(
     suite: String,
@@ -188,6 +223,7 @@ pub fn execute(
     adopt: u32,
     data_dir: Option<PathBuf>,
     warmup_secs: u64,
+    qa_judge: bool,
 ) -> Result<()> {
     // --dataset-file 时跳过 gen_dataset（suite 定为 clap 缺省值，不解析）；
     // 都不给 → suite 缺省 synth-zh-100，与 M11 行为零漂移。报告溯源：
@@ -217,6 +253,22 @@ pub fn execute(
         _ => bail!("--embedding-url 与 --embedding-model 必须成对给出（或都不给 = 纯 BM25 态）"),
     };
     let ks = normalize_ks(ks)?;
+    // QA-judge 接线（M29 --qa-judge）：answer 前置守卫先于 chat 配置
+    // （数据面问题先报——无 answer 的报错不被 env 缺失的报错遮蔽）；
+    // chat 配置与 serve 同源（LINGTAI_EVAL_EXTRA_TOML 的 [llm.chat] 段，
+    // 见 [`qa_chat_cfg`]）——在起 serve 前构造，配置性失败早失败。
+    let qa = if qa_judge {
+        ensure_qa_answers(&dataset)?;
+        let extra = std::env::var("LINGTAI_EVAL_EXTRA_TOML").unwrap_or_default();
+        let cfg = qa_chat_cfg(&extra)?;
+        Some(QaChat {
+            client: lingtai_core::llm::ChatClient::new(&cfg)
+                .context("构造 QA-judge chat 客户端失败")?,
+            judge_model: cfg.model,
+        })
+    } else {
+        None
+    };
     let rt = tokio::runtime::Runtime::new()?;
     let report = rt.block_on(run_eval(
         &dataset,
@@ -226,6 +278,7 @@ pub fn execute(
         adopt,
         data_dir.as_deref(),
         warmup_secs,
+        qa.as_ref(),
     ))?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -312,6 +365,10 @@ struct CaseSeed {
     /// 数据集取 "subset?" 字段（缺省 [`SUBSET_DEFAULT`]）。
     subset: String,
     gold: Vec<usize>,
+    /// 参考答案（M29 --qa-judge 判分锚）：外部数据集 "answer?" 字段
+    /// 透传（convert_bench 已产）；synth 恒 None（旗标开即前置报错，
+    /// 见 [`ensure_qa_answers`]）。
+    answer: Option<String>,
 }
 
 /// 数据集：语料 + 查询（synth 同 `(n, seed)` 逐字节确定；外部数据集同
@@ -422,6 +479,7 @@ fn gen_dataset(n: usize, seed: u64) -> Dataset {
                 query,
                 subset: SUBSET_LEXICAL.to_string(),
                 gold: members.clone(),
+                answer: None,
             });
         }
     }
@@ -452,6 +510,7 @@ fn gen_dataset(n: usize, seed: u64) -> Dataset {
                 query,
                 subset: SUBSET_PARAPHRASE.to_string(),
                 gold: members.clone(),
+                answer: None,
             });
         }
     }
@@ -485,10 +544,13 @@ struct QueryEntry {
     gold: Vec<String>,
     #[serde(default)]
     subset: Option<String>,
+    /// 参考答案（M29 --qa-judge 判分锚；可选向后兼容——缺键 = 无 QA 读数）
+    #[serde(default)]
+    answer: Option<String>,
 }
 
 /// 解析外部数据集文件（纯函数）：`{"memories":[{"id","title?","body",
-/// "tags?"}],"queries":[{"q","gold":[id],"subset?"}]}`。确定性校验（同
+/// "tags?"}],"queries":[{"q","gold":[id],"subset"?,"answer"?}]}`。确定性校验（同
 /// 文件同结果，非法数据不进管线）：
 /// - 坏 JSON / 必填字段缺失 / 类型不符 → serde 错误带行列位置；
 /// - memory id 重复 / 空白、body 空白 → 报错带 memories 下标；
@@ -549,7 +611,16 @@ pub(crate) fn parse_dataset_file(path: &Path) -> Result<Dataset> {
         .collect();
 
     let mut cases: Vec<CaseSeed> = Vec::with_capacity(file.queries.len());
-    for (i, QueryEntry { q, gold, subset }) in file.queries.into_iter().enumerate() {
+    for (
+        i,
+        QueryEntry {
+            q,
+            gold,
+            subset,
+            answer,
+        },
+    ) in file.queries.into_iter().enumerate()
+    {
         if q.trim().is_empty() {
             bail!(
                 "数据集校验失败（{}）：queries[{i}].q 不得为空白",
@@ -596,6 +667,7 @@ pub(crate) fn parse_dataset_file(path: &Path) -> Result<Dataset> {
             query: q,
             subset,
             gold: idxs,
+            answer,
         });
     }
     Ok(Dataset { memories, cases })
@@ -688,6 +760,10 @@ struct EvalReport {
     /// scope-prefix 探针命中数（0 = 空命中，展示层标 n/a——M19 拆信号）
     probe_hits: usize,
     dataset: DatasetInfo,
+    /// QA-judge 读数（M29 `--qa-judge`）：旗标关 = None → 键不出现
+    /// （缺省报告逐字节零漂移）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    qa_judge: Option<QaJudgeMetrics>,
 }
 
 /// 数据集溯源块（M19 additive）：`source` = "synth"（`--suite` 生成）
@@ -709,6 +785,130 @@ struct Subsets {
     lexical: SubsetMetrics,
     paraphrase: SubsetMetrics,
     all: SubsetMetrics,
+}
+
+// ---- M29：QA-judge 链（--qa-judge：检索 top-k → chat 生成 → judge 0/1） ----
+
+/// QA-judge 指标块（报告顶层 `qa_judge` 键；旗标关 = [`Option::is_none`]
+/// → 键不出现，缺省报告逐字节零漂移）。`n` = 进 QA 链的查询数（HTTP 400
+/// skip 的查询不进分母）；`judge_parse_fail` = judge 输出非严格 "0"/"1"
+/// 的次数（该查询按 0 计，不剔分母）；`judge_model` = 生成/judge 共用
+/// chat 端点的模型名（读数溯源）。
+#[derive(Debug, serde::Serialize)]
+struct QaJudgeMetrics {
+    score: f64,
+    n: usize,
+    judge_parse_fail: u32,
+    judge_model: String,
+}
+
+/// QA-judge 的 chat 上下文：生成与判分共用一个端点（[`QaChat`] 由
+/// [`execute`] 从 `LINGTAI_EVAL_EXTRA_TOML` 构造注入；测试直接构造指向
+/// wiremock——env 注入在 libtest 并行下是竞态键，见 R2 教训注释）。
+struct QaChat {
+    client: lingtai_core::llm::ChatClient,
+    /// 报告溯源用模型名（ChatCfg.model 的快照）。
+    judge_model: String,
+}
+
+/// `LINGTAI_EVAL_EXTRA_TOML` 字符串 → QA 链 chat 配置（控制者裁定：
+/// **与 serve 同一份 EXTRA_TOML**，eval 进程内 toml 解析取 `[llm.chat]`
+/// 段——零新 env；serve_toml 已把同一字符串追加给 serve，chat 配置天然
+/// 与被测 serve 一致）。纯函数注入字符串（env 读取只在生产 execute）。
+/// 无内容 / 无 chat 段 → 明确报错（文案带 env 名与 `[llm.chat]` 指引）；
+/// 未知节忽略（EXTRA_TOML 可同时含 `[search]` 等 serve 段）。
+fn qa_chat_cfg(extra: &str) -> Result<lingtai_core::llm::ChatCfg> {
+    if extra.trim().is_empty() {
+        bail!(
+            "--qa-judge 需要 chat 端点：环境变量 LINGTAI_EVAL_EXTRA_TOML 未设置或为空\
+             ——请设为含 [llm.chat] 段（base_url/model[/api_key/enable_thinking]）的\
+             TOML 字符串（与 serve 注入同一份，如 [llm.chat] 段配 OpenAI 兼容端点）"
+        );
+    }
+    /// EXTRA_TOML 的 eval 侧视图：只取 `[llm.chat]`（其余节忽略——serde
+    /// 缺省放行，与 serve 侧 ServeConfig 对同一字符串的宽容度一致）。
+    #[derive(Debug, Default, serde::Deserialize)]
+    #[serde(default)]
+    struct EvalExtraToml {
+        llm: EvalExtraLlm,
+    }
+    #[derive(Debug, Default, serde::Deserialize)]
+    #[serde(default)]
+    struct EvalExtraLlm {
+        chat: Option<lingtai_core::llm::ChatCfg>,
+    }
+    let parsed: EvalExtraToml = toml::from_str(extra)
+        .with_context(|| "解析 LINGTAI_EVAL_EXTRA_TOML 失败（--qa-judge 读 [llm.chat] 段）")?;
+    parsed.llm.chat.ok_or_else(|| {
+        anyhow!(
+            "LINGTAI_EVAL_EXTRA_TOML 未含 [llm.chat] 段——--qa-judge 的生成与判分\
+             需要 chat 端点，请在该环境变量的 TOML 里补 [llm.chat]（base_url/model）"
+        )
+    })
+}
+
+/// `--qa-judge` 前置守卫：数据集 queries 必须全量带非空白 answer（synth
+/// 套件不产 answer → 旗标开即拒；外部数据集需经 convert_bench 转换产
+/// answer 键）。缺失/空白计数入文案；在播种前拦截（不跑评测）。
+fn ensure_qa_answers(dataset: &Dataset) -> Result<()> {
+    let missing = dataset
+        .cases
+        .iter()
+        .filter(|c| c.answer.as_deref().is_none_or(|a| a.trim().is_empty()))
+        .count();
+    if missing > 0 {
+        bail!(
+            "--qa-judge 需要数据集 queries 的 answer 字段（参考答案），但 {missing}/{} 条\
+             缺失或空白——synth 套件不产 answer（QA-judge 面向外部基准数据集，\
+             convert_bench 已透传 LOCOMO 的 answer）",
+            dataset.cases.len()
+        );
+    }
+    Ok(())
+}
+
+/// judge 输出解析：trim 后严格 "1" 记 1 分、"0" 记 0 分，其它按 0 计且
+/// 返回 `false`（调用方 judge_parse_fail += 1）——宽解析（"1."、"yes"）
+/// 会把模型发挥当读数，宁计 fail 不猜分。
+fn parse_judge(out: &str) -> (f64, bool) {
+    match out.trim() {
+        "1" => (1.0, true),
+        "0" => (0.0, true),
+        _ => (0.0, false),
+    }
+}
+
+/// QA 生成的上下文：检索 hits 前 [`QA_CONTEXT_TOP`] 条的 title+body
+/// 拼接（title 缺省仅 body；条间 `---` 分隔——LLM 可读的证据块）。
+fn qa_context(hits: &[MemoryDto]) -> String {
+    hits.iter()
+        .take(QA_CONTEXT_TOP)
+        .map(|h| match h.title.as_deref() {
+            Some(t) if !t.trim().is_empty() => format!("{t}\n{}", h.body),
+            _ => h.body.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n---\n")
+}
+
+/// QA 生成的 user 消息（上下文 + 问题）。
+fn qa_gen_user(context: &str, question: &str) -> String {
+    format!("Context:\n{context}\n\nQuestion: {question}\nAnswer:")
+}
+
+/// judge 的 user 消息（问题 + gold + 生成答案 → 严格 0/1）。
+fn judge_user(question: &str, gold: &str, candidate: &str) -> String {
+    format!(
+        "Question: {question}\nGold answer: {gold}\nCandidate answer: {candidate}\n\
+         Is the candidate answer correct? Output 1 or 0:"
+    )
+}
+
+/// QA-judge 进度行（每 [`QA_PROGRESS_EVERY`] 查询 eprintln；stdout 是
+/// 数据通道，进度走 stderr——纯函数化供测试锁，warmup_summary_line
+/// 同款先例）。
+fn qa_progress_line(done: usize, total: usize) -> String {
+    format!("qa-judge: {done}/{total} done")
 }
 
 // ---- 临时 serve（accept 脚本模式移植：tempdir + 随机端口 + 全清） ----
@@ -840,6 +1040,10 @@ fn skip_summary_line(count: usize, first_example: &str) -> String {
 /// 旋钮面，复用库上重放会漂移；ids 读自 seed-map）；首跑播种后写
 /// seed-map。M28 `--warmup-secs > 0`：播种/复用完成后、首查询前轮询
 /// /api/graph 边集至收敛或上限（见 [`warmup_converge`]）。
+///
+/// M29 `qa`（`--qa-judge`）：QA-judge 链的 chat 上下文；Some 时先过
+/// [`ensure_qa_answers`] 前置守卫（无 answer 不跑评测——零播种零检索），
+/// 再在既有逐查询循环内串行追加 生成→judge 两步（见循环内注释）。
 #[allow(clippy::too_many_arguments)]
 async fn eval_body(
     backend: &RestBackend,
@@ -850,7 +1054,13 @@ async fn eval_body(
     adopt: u32,
     data_dir: Option<&Path>,
     warmup_secs: u64,
+    qa: Option<&QaChat>,
 ) -> Result<EvalReport> {
+    // QA-judge 前置守卫（M29）：无 answer 的数据集不进管线（在播种前
+    // 拦截——execute 层同款早失败，此处兜底测试/直调路径）
+    if qa.is_some() {
+        ensure_qa_answers(dataset)?;
+    }
     // 播种/复用分派（M28 --data-dir）。播种（scope 四槽轮转；add 内联
     // 嵌入——embedding 态下向量即时就位；外部数据集的 title/tags 透传，
     // type 恒按数据集，走既有 NewMemory 校验）并发化（窗口
@@ -959,6 +1169,10 @@ async fn eval_body(
     let max_k = *ks.last().unwrap();
     let mut scored: Vec<ScoredCase> = Vec::with_capacity(dataset.cases.len());
     let mut skipped_idx: Vec<usize> = Vec::new();
+    // QA-judge 累计器（M29）：qa=None 时全零不动（零漂移）
+    let mut qa_sum = 0.0f64;
+    let mut qa_n = 0usize;
+    let mut qa_fail = 0u32;
     for (i, c) in dataset.cases.iter().enumerate() {
         let hits = match backend
             .search_with_limit_graded(&c.query, None, None, max_k)
@@ -975,6 +1189,43 @@ async fn eval_body(
                 );
             }
         };
+        // QA-judge 链（M29 --qa-judge）：嵌在逐查询循环内**串行**执行
+        // （与打分循环同序——recency 回写时序不受 QA 流量扰动）；skip
+        // （上方 continue）的查询不进 QA 分母。生成 = 检索 top-5 上下文
+        // + 问题；judge = 问题/gold/生成答案 → 严格 0/1。chat 调用失败
+        // 硬中断（配置性失败不该静默记 0 分毒化读数）。
+        if let Some(chat) = qa {
+            // 入口守卫已保证 answer 在（空白同拒）；此处 unwrap_or 兜底
+            let gold = c.answer.as_deref().unwrap_or("");
+            let ctx = qa_context(&hits);
+            let generated = chat
+                .client
+                .complete(
+                    QA_SYSTEM_PROMPT,
+                    &qa_gen_user(&ctx, &c.query),
+                    QA_GEN_MAX_TOKENS,
+                )
+                .await
+                .with_context(|| format!("QA 生成失败（query {:?}）", c.query))?;
+            let verdict = chat
+                .client
+                .complete(
+                    JUDGE_SYSTEM_PROMPT,
+                    &judge_user(&c.query, gold, &generated),
+                    JUDGE_MAX_TOKENS,
+                )
+                .await
+                .with_context(|| format!("judge 打分失败（query {:?}）", c.query))?;
+            let (s, parsed) = parse_judge(&verdict);
+            qa_sum += s;
+            qa_n += 1;
+            if !parsed {
+                qa_fail += 1;
+            }
+            if qa_n % QA_PROGRESS_EVERY == 0 {
+                eprintln!("{}", qa_progress_line(qa_n, dataset.cases.len()));
+            }
+        }
         scored.push(ScoredCase {
             subset: c.subset.clone(),
             gold: c.gold.iter().map(|&gi| ids[gi].clone()).collect(),
@@ -1074,6 +1325,14 @@ async fn eval_body(
             subsets: subset_names(dataset),
             skipped_queries: skipped_idx.len() as u32,
         },
+        // QA-judge 读数（M29）：旗标关 → None → 键不出现；n=0（qa 开而
+        // 全部查询 skip）不除零，score 0.0 + n=0 如实呈现
+        qa_judge: qa.map(|chat| QaJudgeMetrics {
+            score: if qa_n > 0 { qa_sum / qa_n as f64 } else { 0.0 },
+            n: qa_n,
+            judge_parse_fail: qa_fail,
+            judge_model: chat.judge_model.clone(),
+        }),
     })
 }
 
@@ -1335,7 +1594,7 @@ async fn fetch_vectors(backend: &RestBackend) -> u64 {
 /// 见 [`ReportOrigin`]）。serve 子进程 = 自身二进制（生产路径零漂移）；
 /// 测试注入见 [`run_eval_with_bin`]。`data_dir`（M28 --data-dir）给出时
 /// 作为 serve 数据目录（跨臂复用预热库，跑完不删）；`warmup_secs` 见
-/// [`warmup_converge`]。
+/// [`warmup_converge`]；`qa`（M29 --qa-judge）见 [`eval_body`]。
 #[allow(clippy::too_many_arguments)]
 async fn run_eval(
     dataset: &Dataset,
@@ -1345,6 +1604,7 @@ async fn run_eval(
     adopt: u32,
     data_dir: Option<&Path>,
     warmup_secs: u64,
+    qa: Option<&QaChat>,
 ) -> Result<EvalReport> {
     let bin: PathBuf = std::env::current_exe().context("定位 lingtai 二进制")?;
     run_eval_with_bin(
@@ -1356,6 +1616,7 @@ async fn run_eval(
         adopt,
         data_dir,
         warmup_secs,
+        qa,
     )
     .await
 }
@@ -1373,6 +1634,7 @@ async fn run_eval_with_bin(
     adopt: u32,
     data_dir: Option<&Path>,
     warmup_secs: u64,
+    qa: Option<&QaChat>,
 ) -> Result<EvalReport> {
     let work = tempfile::tempdir()?;
     // M28 --data-dir 分派：给出时数据目录 = 该路径（不存在先建；跑完不删
@@ -1429,6 +1691,7 @@ async fn run_eval_with_bin(
         adopt,
         data_dir,
         warmup_secs,
+        qa,
     )
     .await;
     shutdown_child(&mut child).await;
@@ -1497,6 +1760,13 @@ fn print_table(report: &EvalReport) {
         scope_prefix_state(report.scope_prefix_ok, report.probe_hits),
         report.probe_hits
     );
+    // M29：QA-judge 读数行（旗标关不打印——表格输出零漂移）
+    if let Some(q) = &report.qa_judge {
+        println!(
+            "qa-judge: score {:.3} | n {} | judge_parse_fail {} | judge {}",
+            q.score, q.n, q.judge_parse_fail, q.judge_model
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1874,11 +2144,13 @@ mod tests {
                     query: "connection pool exhausted".to_string(),
                     subset: "hard".to_string(),
                     gold: vec![0, 2],
+                    answer: None,
                 },
                 CaseSeed {
                     query: "diary".to_string(),
                     subset: "all".to_string(),
                     gold: vec![1],
+                    answer: None,
                 },
             ],
         };
@@ -2160,21 +2432,25 @@ mod tests {
                     query: "q1".to_string(),
                     subset: "multi-hop".to_string(),
                     gold: vec![0],
+                    answer: None,
                 },
                 CaseSeed {
                     query: "q2".to_string(),
                     subset: "cat2".to_string(),
                     gold: vec![0],
+                    answer: None,
                 },
                 CaseSeed {
                     query: "q3".to_string(),
                     subset: "multi-hop".to_string(),
                     gold: vec![0],
+                    answer: None,
                 },
                 CaseSeed {
                     query: "q4".to_string(),
                     subset: "all".to_string(),
                     gold: vec![0],
+                    answer: None,
                 },
             ],
         };
@@ -2204,6 +2480,7 @@ mod tests {
                 0,
                 None,
                 0,
+                None,
             ))
             .unwrap();
         // M19 正式化：外部路径 suite 置 "external"（回归 synth 语义——
@@ -2339,6 +2616,7 @@ mod tests {
                 0,
                 None,
                 0,
+                None,
             ))
             .unwrap();
         // skip+计数：恰 1 条（首条冒号问句），queries 口径仍为数据集总数
@@ -2550,11 +2828,13 @@ mod tests {
                     query: "m28-body".to_string(),
                     subset: SUBSET_DEFAULT.to_string(),
                     gold: vec![0, 1],
+                    answer: None,
                 },
                 CaseSeed {
                     query: "唯一正文编号".to_string(),
                     subset: SUBSET_DEFAULT.to_string(),
                     gold: vec![2],
+                    answer: None,
                 },
             ],
         }
@@ -2581,9 +2861,19 @@ mod tests {
             let dir = TempSubdir::new("reuse");
 
             // 首跑：POST = 语料数；seed-map 落盘且内容 = 请求序 ids
-            eval_body(&backend, &ds, "synth", &[5], "bm25", 0, Some(dir.path()), 0)
-                .await
-                .unwrap();
+            eval_body(
+                &backend,
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                Some(dir.path()),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
             let reqs = server.received_requests().await.unwrap();
             let posts1 = count_requests(&reqs, "POST", "/api/memories");
             let patch1 = reqs.iter().filter(|r| r.method.as_str() == "PATCH").count();
@@ -2604,9 +2894,19 @@ mod tests {
 
             // 二跑：零新增 POST/PATCH（复用），search 照常（每跑 = 查询 2 + 探针 1）；
             // adopt=2 顺带覆盖 M-1 接线：复用路跳过注入只打提示（gold GET 不发）
-            let report = eval_body(&backend, &ds, "synth", &[5], "bm25", 2, Some(dir.path()), 0)
-                .await
-                .unwrap();
+            let report = eval_body(
+                &backend,
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                2,
+                Some(dir.path()),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
             let reqs2 = server.received_requests().await.unwrap();
             assert_eq!(
                 count_requests(&reqs2, "POST", "/api/memories"),
@@ -2667,6 +2967,7 @@ mod tests {
                 0,
                 Some(dir.path()),
                 0,
+                None,
             )
             .await
             .unwrap();
@@ -2720,6 +3021,7 @@ mod tests {
                 0,
                 None,
                 30,
+                None,
             )
             .await
             .unwrap();
@@ -2771,6 +3073,7 @@ mod tests {
                 0,
                 None,
                 11,
+                None,
             )
             .await
             .unwrap();
@@ -2822,6 +3125,7 @@ mod tests {
                 0,
                 None,
                 12, // budget：r0/r1 各睡 5s 后 r2 判 10+5>12 → timeout
+                None,
             )
             .await
             .unwrap();
@@ -2990,6 +3294,7 @@ mod tests {
                 0,
                 Some(dir.path()),
                 0,
+                None,
             )
             .await
             .unwrap_err();
@@ -3032,6 +3337,7 @@ mod tests {
                 0,
                 Some(dir.path()),
                 0,
+                None,
             )
             .await
             .unwrap_err();
@@ -3087,6 +3393,7 @@ mod tests {
                 0,
                 Some(dir.path()),
                 0,
+                None,
             )
             .await
             .unwrap_err();
@@ -3113,5 +3420,345 @@ mod tests {
             adopt_skip_note(3),
             "note: --adopt 3 skipped on prebuilt store (adoption needs fresh run)"
         );
+    }
+
+    // ---- M29 Task 1：QA-judge 链（--qa-judge；检索 top-k → chat 生成 → judge 0/1） ----
+
+    /// QA 数据集：dataset_n + 全量 answer（QA 链判分锚）。
+    fn dataset_with_answers(n: usize) -> Dataset {
+        let mut ds = dataset_n(n);
+        for (i, c) in ds.cases.iter_mut().enumerate() {
+            c.answer = Some(format!("gold-answer-{i}"));
+        }
+        ds
+    }
+
+    /// QA-judge 的 chat mock（POST /chat/completions）：按 system prompt 分派
+    /// ——生成调用（QA_SYSTEM_PROMPT）回 `gen_out`；judge 调用
+    /// （JUDGE_SYSTEM_PROMPT）按到达序回 `judge_outs`（串行打分循环保证
+    /// 每查询 gen→judge 交替；序列耗尽重复末项）；其它 system → 400
+    /// （形状锁：生成/judge 必须用既定 prompt 常量）。
+    async fn mount_chat_qa(server: &MockServer, gen_out: &str, judge_outs: Vec<String>) {
+        let gen_out = gen_out.to_string();
+        let judge_outs = Arc::new(judge_outs);
+        let judge_idx = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |req: &MockRequest| {
+                let v: serde_json::Value = req.body_json().unwrap_or(serde_json::Value::Null);
+                let system = v["messages"][0]["content"].as_str().unwrap_or("");
+                let out = if system == QA_SYSTEM_PROMPT {
+                    gen_out.clone()
+                } else if system == JUDGE_SYSTEM_PROMPT {
+                    let i = judge_idx.fetch_add(1, Ordering::SeqCst);
+                    judge_outs
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_else(|| judge_outs.last().cloned().unwrap_or_default())
+                } else {
+                    return ResponseTemplate::new(400).set_body_string("unexpected system prompt");
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": out}}]
+                }))
+            })
+            .mount(server)
+            .await;
+    }
+
+    /// 测试用 QA chat 上下文（端点 = mock server；judge_model 进报告断言）。
+    fn qa_chat(server: &MockServer) -> QaChat {
+        let cfg = lingtai_core::llm::ChatCfg {
+            base_url: server.uri(),
+            model: "mock-judge-model".to_string(),
+            api_key: None,
+            enable_thinking: None,
+        };
+        QaChat {
+            client: lingtai_core::llm::ChatClient::new(&cfg).unwrap(),
+            judge_model: cfg.model.clone(),
+        }
+    }
+
+    /// 已收请求里的 chat 调用（生成 + judge）。
+    async fn chat_calls(server: &MockServer) -> Vec<MockRequest> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/chat/completions")
+            .collect()
+    }
+
+    /// 测②（M29 --qa-judge 正常态）：chat mock 生成 "ans"、judge 恒回 "1" →
+    /// score=1.0、n=查询数、judge_parse_fail=0、judge_model 正确、报告含
+    /// qa_judge 键；请求形状锁：每查询 gen(max_tokens 256) → judge(8) 串行
+    /// 交替，gen user 含查询与检索上下文，judge user 含 gold answer 与生成
+    /// 答案；检索指标不受 QA 链影响。
+    #[test]
+    fn qa_judge_scores_normal() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_with_answers(4);
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 0).await;
+            mount_chat_qa(&server, "ans", vec!["1".to_string()]).await;
+            let qa = qa_chat(&server);
+            let report = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                Some(&qa),
+            )
+            .await
+            .unwrap();
+            let q = report.qa_judge.as_ref().expect("qa_judge 块应在");
+            assert!((q.score - 1.0).abs() < 1e-9, "judge 恒 1 → 满分：{q:?}");
+            assert_eq!(q.n, ds.cases.len(), "n = 查询数（无 skip）");
+            assert_eq!(q.judge_parse_fail, 0);
+            assert_eq!(q.judge_model, "mock-judge-model");
+            let json = serde_json::to_string(&report).unwrap();
+            assert!(json.contains("\"qa_judge\""), "报告含 qa_judge 键");
+            // 请求形状：串行循环 → 每查询 gen(256)/judge(8) 交替
+            let chats = chat_calls(&server).await;
+            assert_eq!(chats.len(), 2 * ds.cases.len(), "每查询生成 + 判分两次");
+            for (i, r) in chats.iter().enumerate() {
+                let v: serde_json::Value = r.body_json().expect("chat body JSON");
+                let system = v["messages"][0]["content"].as_str().unwrap();
+                let user = v["messages"][1]["content"].as_str().unwrap();
+                if i % 2 == 0 {
+                    assert_eq!(system, QA_SYSTEM_PROMPT, "生成调用 prompt 锚");
+                    assert_eq!(
+                        v["max_tokens"],
+                        serde_json::json!(QA_GEN_MAX_TOKENS),
+                        "生成 max_tokens 256"
+                    );
+                    assert!(
+                        user.contains(&ds.cases[i / 2].query),
+                        "生成 user 含查询：{user}"
+                    );
+                    assert!(user.contains("mock body"), "生成 user 含检索上下文正文");
+                } else {
+                    assert_eq!(system, JUDGE_SYSTEM_PROMPT, "judge 调用 prompt 锚");
+                    assert_eq!(
+                        v["max_tokens"],
+                        serde_json::json!(JUDGE_MAX_TOKENS),
+                        "judge max_tokens 8"
+                    );
+                    let gold = ds.cases[i / 2].answer.as_deref().unwrap();
+                    assert!(user.contains(gold), "judge user 含 gold answer：{user}");
+                    assert!(user.contains("ans"), "judge user 含生成答案：{user}");
+                }
+            }
+            // 检索指标不受 QA 链影响（hits = echo ids → recall@5 = 1.0）
+            let r5 = report
+                .subsets
+                .all
+                .recall_by_k
+                .iter()
+                .find(|r| r.k == 5)
+                .unwrap();
+            assert!((r5.recall - 1.0).abs() < 1e-9, "实际 {}", r5.recall);
+        });
+    }
+
+    /// 测③（M29 judge 非法输出）：首查询 judge 回 "1"、次查询回 "垃圾" →
+    /// 非法项按 0 计 + judge_parse_fail=1，score = 0.5（n 仍 = 查询数，
+    /// 非法不剔分母）。
+    #[test]
+    fn qa_judge_parse_fail_counts_zero() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_with_answers(4);
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 0).await;
+            mount_chat_qa(&server, "ans", vec!["1".to_string(), "垃圾".to_string()]).await;
+            let report = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                Some(&qa_chat(&server)),
+            )
+            .await
+            .unwrap();
+            let q = report.qa_judge.as_ref().expect("qa_judge 块应在");
+            assert_eq!(q.n, 2);
+            assert_eq!(q.judge_parse_fail, 1, "非法输出计数不静默");
+            assert!(
+                (q.score - 0.5).abs() < 1e-9,
+                "1 分 + 0 分（非法按 0）：{q:?}"
+            );
+        });
+    }
+
+    /// 测④（M29 前置校验）：数据集 queries 无 answer + --qa-judge 开 →
+    /// 明确报错（文案含 "answer"），评测不跑（零播种零检索）。
+    #[test]
+    fn qa_judge_without_answer_errors() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_n(4); // 无 answer（synth 形态同）
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 0).await;
+            let err = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                Some(&qa_chat(&server)),
+            )
+            .await
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("answer"), "文案含 answer 字样：{msg}");
+            let reqs = server.received_requests().await.unwrap();
+            assert_eq!(
+                count_requests(&reqs, "POST", "/api/memories"),
+                0,
+                "校验失败不得播种"
+            );
+            assert_eq!(
+                count_requests(&reqs, "GET", "/api/search"),
+                0,
+                "校验失败不得进打分"
+            );
+        });
+    }
+
+    /// 零漂移锁（M29）：旗标关（qa=None）→ 报告 JSON 逐字节不含 qa_judge
+    /// 键（serde skip_serializing_if）。
+    #[test]
+    fn qa_judge_flag_off_report_json_has_no_key() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_with_answers(4);
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 0).await;
+            let report = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(report.qa_judge.is_none());
+            let json = serde_json::to_string(&report).unwrap();
+            assert!(!json.contains("qa_judge"), "缺省报告零漂移：{json}");
+        });
+    }
+
+    /// chat 配置解析（控制者裁定：LINGTAI_EVAL_EXTRA_TOML 同源 [llm.chat]）：
+    /// 缺 env 内容 / 无 chat 段 → 报错文案含 LINGTAI_EVAL_EXTRA_TOML 与
+    /// [llm.chat] 指引；合法段全键解析且未知节忽略；坏 TOML 报错。
+    /// 纯函数注入字符串（不写 LINGTAI_EVAL_EXTRA_TOML env——R2 竞态教训）。
+    #[test]
+    fn qa_chat_cfg_guidance_and_parse() {
+        for bad in ["", "   ", "[search]\nrrf_k = 60\n"] {
+            let err = qa_chat_cfg(bad).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("LINGTAI_EVAL_EXTRA_TOML"), "指 env：{msg}");
+            assert!(msg.contains("[llm.chat]"), "指配置段：{msg}");
+        }
+        let cfg = qa_chat_cfg(
+            "[llm.chat]\nbase_url = \"http://127.0.0.1:8000/v1\"\nmodel = \"qwen3-32b\"\n\
+             api_key = \"sk-x\"\nenable_thinking = false\n\n[search]\nrrf_k = 60\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.base_url, "http://127.0.0.1:8000/v1");
+        assert_eq!(cfg.model, "qwen3-32b");
+        assert_eq!(cfg.api_key.as_deref(), Some("sk-x"));
+        assert_eq!(cfg.enable_thinking, Some(false), "思考模式透传");
+        assert!(qa_chat_cfg("[llm.chat\nbroken").is_err(), "坏 TOML 报错");
+    }
+
+    /// answer 前置守卫 + judge 解析三态 + 上下文拼接 + 进度行格式的纯函数锁。
+    #[test]
+    fn qa_pure_helpers_locks() {
+        // ensure_qa_answers：无 answer 拒（文案含 answer）；空白同拒；全量过
+        let mut ds = dataset_n(4);
+        let err = ensure_qa_answers(&ds).unwrap_err();
+        assert!(format!("{err:#}").contains("answer"));
+        for c in &mut ds.cases {
+            c.answer = Some("a".to_string());
+        }
+        assert!(ensure_qa_answers(&ds).is_ok());
+        ds.cases[0].answer = Some("  ".to_string());
+        assert!(ensure_qa_answers(&ds).is_err(), "空白 answer 同拒");
+
+        // parse_judge 三态：严格 "0"/"1"（trim 后），其余按 0 + fail
+        assert_eq!(parse_judge("1"), (1.0, true));
+        assert_eq!(parse_judge(" 0\n"), (0.0, true));
+        assert_eq!(parse_judge("垃圾"), (0.0, false));
+        assert_eq!(parse_judge("1."), (0.0, false));
+        assert_eq!(parse_judge("maybe correct"), (0.0, false));
+
+        // qa_context：前 QA_CONTEXT_TOP 条 title+body 拼接（title 缺省仅 body）
+        let mk = |id: &str, title: Option<&str>, body: &str| MemoryDto {
+            id: id.to_string(),
+            type_: "episodic".to_string(),
+            scope: "team:eng".to_string(),
+            title: title.map(str::to_string),
+            body: body.to_string(),
+            confidence: 0.5,
+            status: "active".to_string(),
+            tags: vec![],
+            sources: vec![],
+            modified_at: "2026-11-21T00:00:00Z".to_string(),
+        };
+        let two = vec![mk("a", Some("T"), "B1"), mk("b", None, "B2")];
+        assert_eq!(qa_context(&two), "T\nB1\n---\nB2");
+        let seven: Vec<_> = (0..7)
+            .map(|i| mk("x", None, &format!("body-{i}")))
+            .collect();
+        let ctx = qa_context(&seven);
+        for i in 0..QA_CONTEXT_TOP {
+            assert!(ctx.contains(&format!("body-{i}")), "top-5 内：{ctx}");
+        }
+        assert!(!ctx.contains("body-5"), "第 6 条不进上下文：{ctx}");
+        assert!(!ctx.contains("body-6"), "第 7 条不进上下文：{ctx}");
+
+        // 进度行格式（eprintln 走 libtest 捕获，构造函数锁）
+        assert_eq!(qa_progress_line(100, 250), "qa-judge: 100/250 done");
     }
 }
