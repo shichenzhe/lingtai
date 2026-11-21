@@ -609,6 +609,8 @@ lingtai eval --dataset-file <path.json> --k 3,5 --json
 - **报告溯源**：此路径 `dataset.source=文件路径`、`suite="external"`、`seed=0`；`scope-prefix sanity` 只断「有命中时无越界」——外部集探针（首条**可执行**查询 + `team:*` 前缀）零命中时报 `n/a (probe hits: 0)`，不误报 FAIL（synth 路径仍含非空断言，见本节「输出」段三态说明）。
 - **单查询 400 skip（查询语法类）**：自然英语问句含 `10:30` 等冒号时间时，tantivy QueryParser 按 `字段:值` 解析 → `GET /api/search` 400。此类**单查询失败降级为 skip+计数**（与转换器「不造假」哲学同构：不虚构零分读数、也不整体中止无报告）——报告 `dataset.skipped_queries` 计数 + stderr 一行汇总（首条示例截断），跳过项不进 recall/MRR 分母；表格模式同步给提示行。降级面最小：**仅 400 一类**，连接错 / 5xx 等其余失败仍硬中断（eval 自起 serve，5xx = 自身缺陷，静默吞掉反而掩盖回归）。synth 查询恒安全（`skipped_queries` 恒 0），该机制读数只出现在外部数据集路径。
 
+**LOCOMO 基线读数（2026-11-21 实跑，bge-m3 端点 + 混合检索态）**：5882 记忆库 / 1650 评测查询（323 语法类 skip）——**MRR 0.4274 / recall@5 0.5181 / recall@20 0.7157**；scope 探针零越界。归因三臂：纯 BM25 臂 MRR 0.2963 / r@5 0.3579（词法失配弱信号），**混合+reranker 臂 MRR 0.6403 / r@5 0.6820（精排 +49.8% MRR——最大提升杠杆，r@20 持平证窗外天花板）**；reranker 生产配置见 `[llm.reranker]`（M26 起双形态）。附：`--adopt` 采纳轨在两基准均零差异（synth 结构性饱和 + LOCOMO 会话内 gold 密度抵消——度量轨需 gold 稀疏语料）；`[search] recency_weight` 0.3 vs 0 基线噪声级差异（M12 生产缺省 0.1 维持实证背书）。
+
 **两基准转换（离线一次性，转换脚本零网络；数据源与镜像细节见脚本文件头注释）**：
 
 ```bash
