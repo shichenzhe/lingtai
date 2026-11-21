@@ -72,10 +72,21 @@ keep = 24
 #                                           # （bge-m3 口径）——须与模型实际输出一致
 
 # [llm.reranker]                            # 可选精排（M2-9；不配置即不精排）
-# base_url = "http://127.0.0.1:8080"        # TEI 形状服务根：POST {base}/rerank
+# base_url = "http://127.0.0.1:8080"        # rerank 服务根：POST {base}/rerank
 # api_key = "sk-..."                        # 可选
-# 注意：仅支持 TEI /rerank 形状（body {query, texts} → [{index, score}]）；
-# 非 TEI 形状的内网 rerank 服务暂不支持（defer）——不配置本段即不精排，不阻塞。
+# format = "tei"                            # 请求/响应形态（M26；缺省 "tei" = 现状
+#                                           # 逐字节不变，未配键的既有部署零影响）：
+#                                           #   "tei"    TEI 形状：body {query, texts}
+#                                           #            → [{index, score}]
+#                                           #   "cohere" Cohere 形态（主流 /v1/rerank
+#                                           #            端点，如 omlx——base_url 含 /v1
+#                                           #            前缀，与 embeddings 同口径）：
+#                                           #            body {model?, query, documents}
+#                                           #            → {results:[{index, relevance_score}]}
+#                                           # 未知值启动明确报错（不自动探测）
+# model = "bge-reranker-v2-m3"               # 可选，仅 cohere 形态：请求透传 model 字段；
+#                                           # 未配则请求省略该字段（端点要求 model 的
+#                                           # 部署须显式配置）
 
 # dream 离线固化（整段可选）：周期把 transcripts 编码为 episodic 记忆，
 # 并随机抽查既有记忆对照底账纠错；未配置 [llm.chat] 时 dream 自动跳过

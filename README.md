@@ -210,9 +210,22 @@ model = "bge-m3"
 dims = 1024                               # 可选（R-M3-6，M3-4）：向量维度，缺省
                                           # 1024（bge-m3 口径）——须与模型输出一致
 
-[llm.reranker]                            # 可选精排（M2-9）
-base_url = "http://127.0.0.1:8080"        # TEI 形状服务根（POST {base}/rerank）
+[llm.reranker]                            # 可选精排（M2-9；M26 起双形态）
+base_url = "http://127.0.0.1:8080"        # rerank 服务根：POST {base}/rerank。TEI 形状
+                                          # 服务根无 /v1（如 :8080）；cohere 形态根含
+                                          # /v1 前缀、与 embeddings 同口径（如 omlx
+                                          # http://127.0.0.1:8002/v1）
 api_key = "sk-..."                        # 可选
+format = "tei"                            # 请求/响应形态（M26）：缺省 "tei" = 现状逐
+                                          # 字节零漂移（未配键的既有部署零影响）——body
+                                          # {query, texts} → [{index, score}]；
+                                          # "cohere" = 主流 /v1/rerank 端点（omlx 实测）
+                                          # ——body {model?, query, documents} →
+                                          # {results:[{index, relevance_score}]}（杂项
+                                          # 字段忽略）；未知值启动明确报错（不自动探测）
+# model = "bge-reranker-v2-m3"            # 可选，仅 cohere 形态：请求透传 model 字段，
+                                          # 未配则省略该字段（端点要求 model 的部署——
+                                          # 如 omlx 无 model 即 422——须显式配置）
 
 [dream]
 schedule_secs = 3600      # dream 调度间隔（秒）
@@ -344,7 +357,7 @@ watch_scope = "personal:default"       # `lingtai watch` 同步的 scope
 1. **两路召回**：BM25 top30 与向量余弦 top30。向量路对候选记忆按 MemFilter 过滤（type/scope 过滤 + active/pending 可见性——conflict/archived 不得经向量路浮现）。KNN pre-filter（M4 起，R-M4-1 双轨）：被过滤项占满 top-30 槽时窗口外的合格项照常召回——PG 侧把过滤下推进 KNN SQL（JOIN memories + 事务内 `SET LOCAL hnsw.iterative_scan = strict_order`，pgvector 0.8 迭代扫描语义），sqlite-vec 侧 over-fetch 迭代扩窗（k→3k→9k 上限，窗内过滤后仍不足即真不足）。旧的"过滤项占满 top-30 少召回"边界已修。
 2. **RRF 融合**：两路 id 列表按 `1/(k+rank)` 求和、降序——k 缺省 60（业界常用），M12 起 `[search] rrf_k` 可配（`1..∞`；0 钳 1；eval 矩阵显示权重全关下 k ∈ {1,60,600} 读数持平，60 保留）。k 越大两路位次差越平缓——**注意与加权的交互**：k 拉大意味着 RRF 分数带被压缩，非零权重的重排杠杆相对放大（实测 0.2/0.2 + k=600 时 R@5 塌到 0.412，见调优指南表）。M21 起融合后可叠加第三路**图路**（`[search] graph_weight`，缺省 0 关——值仅开关语义），见「记忆图谱（M21）」节。
 3. **recency/confidence 加权（M5-T1，M12 校准后缺省 0.1/0/τ30）**：融合分（及纯 BM25 降级路径分）乘 `1 + w_r·exp(-距上次访问天数/τ) + w_c·confidence` 后**稳定重排**——只改相对序，不改召回集与 wire（`[search]` 加权诸键见配置段；任一加权键 0 = 对应因子关闭，负值钳 0）。从未访问（`last_accessed_at` 为 NULL）无 recency 信号、不加成；精排窗取**加权后**的前 20 条。全 0 时序与分值与 M2-9 完全一致（core 门面缺省即全 0）。M12 落定说明：eval 矩阵的全局最优是 0/0，但与**冻结 accept-m5 §1**冲突（该段验收「缺省 recency 加权在位」——启动日志 `search weighting enabled` + 同分平手下刚访问者反超，w_r=0 即 FAIL）；冻结兼容域内取最优 0.1/0（w_c 是实测有害因子：0.1 即压词法 R@5 至 0.844；w_r=0.1 近乎无害），R-M5-3 的 0.2/0.2 温和缺省退役——实测表见「检索质量评测」节调优指南。锚测试语义：M2-T9 名次敏感断言按 spec §12.2-3 授权更新（本任务实测锚断言均为成员断言，零改动全绿）。
-4. **条件精排**：仅配置 `[llm.reranker]` 时，把（加权后的）融合序前 20 条送 TEI 形状的 `/rerank`（`{query, texts}` → `[{index, score}]`）改写顺序；rerank 失败仅 warn、保持加权序。非 TEI 形状的内网 rerank 服务暂不支持——不配置该段即不精排（defer，不阻塞）。
+4. **条件精排**：仅配置 `[llm.reranker]` 时，把（加权后的）融合序前 20 条送 `/rerank` 改写顺序（M26 起双形态：缺省 `format = "tei"`——`{query, texts}` → `[{index, score}]`；`"cohere"`——`{model?, query, documents}` → `{results:[{index, relevance_score}]}`，两形态响应都归位为按 score 降序的 `(输入序号, score)`）；rerank 失败仅 warn、保持加权序。
 5. **降级铁则**：未配置 `[llm.embedding]` → 等价纯 BM25（**同样加权**，一致性）；查询嵌入失败 → warn 后纯 BM25（同样加权）；任何检索失败不因向量路而放大。
 6. **命中回写（M5-T1）**：hybrid 命中 id 经 `StoreBackend::touch_accessed` **异步批量回写** `last_accessed_at`（`UPDATE ... WHERE id IN`，sqlite/PG 等价；收口在 `hybrid_search` 内部——REST `/api/search`、MCP `mem_search`、UI 搜索共用一处，不重复回写）；回写失败仅 warn、绝不阻塞或失败检索响应。`get` 单条读取的顺带刷新（M1 既有语义）保留，两写同值幂等。`lingtai local` 直连路径（不经 serve）不注入权重，保持 M1 行为。
 
@@ -609,7 +622,7 @@ lingtai eval --dataset-file <path.json> --k 3,5 --json
 - **报告溯源**：此路径 `dataset.source=文件路径`、`suite="external"`、`seed=0`；`scope-prefix sanity` 只断「有命中时无越界」——外部集探针（首条**可执行**查询 + `team:*` 前缀）零命中时报 `n/a (probe hits: 0)`，不误报 FAIL（synth 路径仍含非空断言，见本节「输出」段三态说明）。
 - **单查询 400 skip（查询语法类）**：自然英语问句含 `10:30` 等冒号时间时，tantivy QueryParser 按 `字段:值` 解析 → `GET /api/search` 400。此类**单查询失败降级为 skip+计数**（与转换器「不造假」哲学同构：不虚构零分读数、也不整体中止无报告）——报告 `dataset.skipped_queries` 计数 + stderr 一行汇总（首条示例截断），跳过项不进 recall/MRR 分母；表格模式同步给提示行。降级面最小：**仅 400 一类**，连接错 / 5xx 等其余失败仍硬中断（eval 自起 serve，5xx = 自身缺陷，静默吞掉反而掩盖回归）。synth 查询恒安全（`skipped_queries` 恒 0），该机制读数只出现在外部数据集路径。
 
-**LOCOMO 基线读数（2026-11-21 实跑，bge-m3 端点 + 混合检索态）**：5882 记忆库 / 1650 评测查询（323 语法类 skip）——**MRR 0.4274 / recall@5 0.5181 / recall@20 0.7157**；scope 探针零越界。归因三臂：纯 BM25 臂 MRR 0.2963 / r@5 0.3579（词法失配弱信号），**混合+reranker 臂 MRR 0.6403 / r@5 0.6820（精排 +49.8% MRR——最大提升杠杆，r@20 持平证窗外天花板）**；reranker 生产配置见 `[llm.reranker]`（M26 起双形态）。附：`--adopt` 采纳轨在两基准均零差异（synth 结构性饱和 + LOCOMO 会话内 gold 密度抵消——度量轨需 gold 稀疏语料）；`[search] recency_weight` 0.3 vs 0 基线噪声级差异（M12 生产缺省 0.1 维持实证背书）。
+**LOCOMO 基线读数（2026-11-21 实跑，bge-m3 端点 + 混合检索态）**：5882 记忆库 / 1650 评测查询（323 语法类 skip）——**MRR 0.4274 / recall@5 0.5181 / recall@20 0.7157**；scope 探针零越界。归因三臂：纯 BM25 臂 MRR 0.2963 / r@5 0.3579（词法失配弱信号），**混合+reranker 臂 MRR 0.6403 / r@5 0.6820（精排 +49.8% MRR——最大提升杠杆，r@20 持平证窗外天花板）**；reranker 生产配置见 `[llm.reranker]`（M26 起双形态）——该臂 A 组实验经适配代理桥接 cohere 端点取得，**Cohere 形态直连与适配代理逐位复现（M26 实证：r@5 / r@20 / MRR delta=0.00e+00）**，直连路径语义等价、代理可退役。附：`--adopt` 采纳轨在两基准均零差异（synth 结构性饱和 + LOCOMO 会话内 gold 密度抵消——度量轨需 gold 稀疏语料）；`[search] recency_weight` 0.3 vs 0 基线噪声级差异（M12 生产缺省 0.1 维持实证背书）。
 
 **两基准转换（离线一次性，转换脚本零网络；数据源与镜像细节见脚本文件头注释）**：
 
@@ -693,7 +706,7 @@ bash scripts/accept-m2.sh
 人工验收清单：
 
 - [ ] 两台真机 watch 对同步步步验证（**待部署环境验证**）：A/B 两台机器各自 `lingtai watch` 指向同一 serve 与 scope；A 机在 auto memory 目录新增/修改 `memories/*.md` → B 机在一个 pull 周期（缺省 30s）内出现同内容文件；反向亦然。同时复核两条边界：本地删除不传播到对端（README 上文「删除不传播」）；一端离线期间的旧文件在恢复后不得覆盖对端已推送的新内容（时间新者胜）。
-- [ ] reranker 形状探测结果回填（**待内网探测**）：内网 rerank 服务形状 = ______。当前已实现 TEI `/rerank` 形状（`{query, texts}` → `[{index, score}]`）；其他形状（Cohere/Jina 式 `{documents, query}` 等）**defer**——探测为非 TEI 形状时不配置 `[llm.reranker]` 即不精排，不阻塞 M2 验收。
+- [ ] reranker 形状探测结果回填（**待内网探测**）：内网 rerank 服务形状 = ______。已实现双形态（M26）：TEI `/rerank`（`{query, texts}` → `[{index, score}]`）与 Cohere 形态（`{model?, query, documents}` → `{results:[{index, relevance_score}]}`），经 `[llm.reranker] format` 显式指定（不自动探测）；Jina 等其他形状仍 **defer**——不配置该段即不精排，不阻塞 M2 验收。
 - [ ] 内网 vLLM / Embedding 真实配置示例（**待部署环境回填**）：`[llm.chat]`（vLLM OpenAI 兼容端点，如 `base_url = "http://<内网地址>:8000/v1"` + `model = "<部署模型名>"`）与 `[llm.embedding]`（同款形状）在真机连通后的实测值回填：______。配置生效判据：serve 启动日志出现 `llm.chat ready` / `llm.embedding ready`，dream 调度器启动并在有 transcripts 后产出 pending 记忆。
 
 脚本 4 段全绿 = **代码就绪**；spec §10 的 M2 判定标准在上述 3 个部署环境清单项完成前保持 **OPEN**。

@@ -260,7 +260,8 @@ query ──┬─> BM25 分路（M16 单一接线点 Lingtai::bm25_channel）�
               加权：final = rrf × (1 + w_r·exp(-Δdays/τ) + w_c·confidence)
                     Δdays 基于 last_accessed_at（检索命中 touch 刷新）
                           ↓
-              （可选）TEI 形状 Reranker 精排：POST {base}/rerank {query,texts}→[{index,score}]
+              （可选）Reranker 精排（M26 双形态 format=tei 缺省|cohere）：
+              POST {base}/rerank，响应归位为按 score 降序的 (输入序号, score)
                           ↓
               截断 limit 返回
 ```
@@ -453,7 +454,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 | `backup.strategy/interval_secs/keep` | `snapshot/300/24` | 快照滚动 |
 | `llm.chat.base_url/model/api_key` | 无=能力关 | OpenAI 兼容（含 /v1 前缀部署方拼好） |
 | `llm.embedding.base_url/model/api_key/dims` | 无=纯 BM25 | dims 缺省 1024 |
-| `llm.reranker.base_url/api_key` | 无=不精排 | 仅 TEI /rerank 形状 |
+| `llm.reranker.base_url/api_key/format/model` | 无=不精排 | M26 双形态：`format` 缺省 `"tei"`（现状逐字节零漂移）/ `"cohere"`（`POST {base}/rerank`，base_url 含 /v1 前缀同 embeddings——omlx 实测口径；body `{model?, query, documents}` → `{results:[{index, relevance_score}]}`）；`model` 仅 cohere 形态透传（未配省略字段，端点要求 model 的部署须显式配置；tei 配 model 静默忽略）；未知 format 值启动明确报错（不自动探测） |
 | `dream.schedule_secs` | 3600 | 调度间隔 |
 | `dream.default_user` | `default` | owner=="default"（未鉴权/单 token）的 dream 落库映射用户（M18 `scope_of_owner`：encode 落点/audit 反解/profile 聚合库三处同源映射 `personal:<default_user>`，改前落点保持；具名 owner 恒 `personal:<owner>` 不受影响） |
 | `dream.audit_sample` | 20 | 0=关 |
@@ -500,11 +501,11 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 **形态 A 单机**：`lingtai serve`（sqlite）+ Claude Code hooks 指本机；`lingtai local` 8421 网关可选。
 **形态 B 团队**：服务器 PG 三件套（M16：事实表 + pgvector + pg_search——paradedb 镜像 / deb+rpm+pkg + preload / 托管 PG 走 tantivy 逃生舱，见 §14），`config.server.example.toml` 模板；成员配 `~/.config/lingtai.toml`（server_url+token）+ watch 同步；管理员用 UI 审核/ACL。同一 PG 库只跑一个 serve 实例（M20：session advisory lock 启动强制，第二实例明确报错退出——见 §14 单写者守卫）。
 
-**待人工验收**（需真实环境，README 有完整清单）：双机 watch 同步；Claude Code 全链路（SessionEnd→transcripts→dream→review→gen + PreCompact 三项）；真实 PG 服务器部署（含 pg_search 三形态之一 + pg_dump 备份恢复演练——恢复目标库须具备 pg_search + preload）；多用户三角色走查；内网 vLLM/Embedding/Reranker 实探（含非 TEI 形状 reranker 的形状探测）。
+**待人工验收**（需真实环境，README 有完整清单）：双机 watch 同步；Claude Code 全链路（SessionEnd→transcripts→dream→review→gen + PreCompact 三项）；真实 PG 服务器部署（含 pg_search 三形态之一 + pg_dump 备份恢复演练——恢复目标库须具备 pg_search + preload）；多用户三角色走查；内网 vLLM/Embedding/Reranker 实探（reranker 形状探测定 `format` 取值——M26 已支持 tei/cohere 双形态，其余形状仍不进管线）。
 
 ## 20. 已知边界与远期路线
 
-**已知边界**（均有测试或文档锁定，改动需过对应门槛）：over-fetch 截断语义（§6.1）；redact 漏检面（§15.1）；L0 owner 口径与"未经审核"定位（§9）；亚 µs 时间滑窗（§6.3）；PG 不可表示的"sqlite 亚 µs 行 × 亚 µs 下界"组合；reranker 仅 TEI 形状；transcripts 租户隔离的固有边界（M18）——**default_user 撞名**（配置为具名 owner 同名值如 "alice" 时 owner=default 与 owner=alice 同落 `personal:alice`，audit 反解恒取 default、画像单键后写覆盖——配置撞名，版本链留痕可回滚）与 **/mcp 共享 default 租户**（直挂面无逐请求身份，采集恒落 default，其 rewrite 联动跨库全量命中——直挂面仅超管故撞键面窄，多用户成员采集走 REST；README MCP 治理注明）；**upgrade 跨 scope 聚类——已根治（R-M18-11 → M22 same-scope 聚类门，R-M22-1）**：`cluster_candidates` 候选生成层先按 scope 分桶再桶内聚类（向量路径跨 scope 对不连边、BM25 退化 top-N 只计同 scope 桶内命中），新提议组内恒同 scope、不再经 `majority_scope` 多数裁定落进多数方 personal 库；断新增不溯往——存量 pending 历史 cross-scope 提议不清理（人工批准面仍可处置；`lt:e:` 跨 scope 指针机制本就存在）；单用户部署（全同 scope）零漂移（既有 upgrade 测试不改照绿）；**pg_search 形态（M16，spec §12.12-6/8）**——TopK 两列 (score,id) 下推 0.27.0 不支持（tiebreak 在 Rust 侧）；pdb.jieba 把空格作 token（查询侧必须预分词数组，已内化）；paradedb 每表单 bm25 索引（加列须 DROP+CREATE，过滤列一次配齐）；extversion ≥ 0.25 代际门（旧 API @@@ 不支持，R-M16-6）；并发首连迁移/自愈 CREATE INDEX 竞态 fail-closed 可重试（R-M16-7，根除留 pg_advisory_lock 候选）；跨后端 BM25 分数/排序不逐位可比（R-M16-3 集合级口径 + 三项差异：tantivy title×2 boost / pdb.jieba search_mode 子词召回面 / snippet 无高亮退化——README「跨后端已知差异」节）；**M21 图谱边界**——边 `weight` 消费已闭合（M22 `[search] edge_weight_floor` 门式消费——纯门不缩放；按 weight 缩放贡献仍无 eval 证据，递延矩阵实跑，M12 教训）、类型化边（`kind` 列）递延、link pass 无向量屏障期已处理行每轮重扫（运维：先 embed backfill，README「记忆图谱」节）、图路真基线 eval 矩阵实跑挂人工待办（README 命令链已写明）、「显式图检索」递延已闭合（M23 `/api/graph` + `/graph` 即其消费方——显式图查询走独立查询面，R-M21-3「检索融合路不做结果注入」边界保持不变）。
+**已知边界**（均有测试或文档锁定，改动需过对应门槛）：over-fetch 截断语义（§6.1）；redact 漏检面（§15.1）；L0 owner 口径与"未经审核"定位（§9）；亚 µs 时间滑窗（§6.3）；PG 不可表示的"sqlite 亚 µs 行 × 亚 µs 下界"组合；reranker 仅 TEI 形状——**已闭合（M26 `[llm.reranker] format` 双形态：缺省 tei 零漂移 / cohere 主流端点）**；transcripts 租户隔离的固有边界（M18）——**default_user 撞名**（配置为具名 owner 同名值如 "alice" 时 owner=default 与 owner=alice 同落 `personal:alice`，audit 反解恒取 default、画像单键后写覆盖——配置撞名，版本链留痕可回滚）与 **/mcp 共享 default 租户**（直挂面无逐请求身份，采集恒落 default，其 rewrite 联动跨库全量命中——直挂面仅超管故撞键面窄，多用户成员采集走 REST；README MCP 治理注明）；**upgrade 跨 scope 聚类——已根治（R-M18-11 → M22 same-scope 聚类门，R-M22-1）**：`cluster_candidates` 候选生成层先按 scope 分桶再桶内聚类（向量路径跨 scope 对不连边、BM25 退化 top-N 只计同 scope 桶内命中），新提议组内恒同 scope、不再经 `majority_scope` 多数裁定落进多数方 personal 库；断新增不溯往——存量 pending 历史 cross-scope 提议不清理（人工批准面仍可处置；`lt:e:` 跨 scope 指针机制本就存在）；单用户部署（全同 scope）零漂移（既有 upgrade 测试不改照绿）；**pg_search 形态（M16，spec §12.12-6/8）**——TopK 两列 (score,id) 下推 0.27.0 不支持（tiebreak 在 Rust 侧）；pdb.jieba 把空格作 token（查询侧必须预分词数组，已内化）；paradedb 每表单 bm25 索引（加列须 DROP+CREATE，过滤列一次配齐）；extversion ≥ 0.25 代际门（旧 API @@@ 不支持，R-M16-6）；并发首连迁移/自愈 CREATE INDEX 竞态 fail-closed 可重试（R-M16-7，根除留 pg_advisory_lock 候选）；跨后端 BM25 分数/排序不逐位可比（R-M16-3 集合级口径 + 三项差异：tantivy title×2 boost / pdb.jieba search_mode 子词召回面 / snippet 无高亮退化——README「跨后端已知差异」节）；**M21 图谱边界**——边 `weight` 消费已闭合（M22 `[search] edge_weight_floor` 门式消费——纯门不缩放；按 weight 缩放贡献仍无 eval 证据，递延矩阵实跑，M12 教训）、类型化边（`kind` 列）递延、link pass 无向量屏障期已处理行每轮重扫（运维：先 embed backfill，README「记忆图谱」节）、图路真基线 eval 矩阵实跑挂人工待办（README 命令链已写明）、「显式图检索」递延已闭合（M23 `/api/graph` + `/graph` 即其消费方——显式图查询走独立查询面，R-M21-3「检索融合路不做结果注入」边界保持不变）。
 
 **远期候选**（按终审排序）：知识图谱记忆（Cognee 式实体关系——M21 已落无类型加权边底座，typed `kind` 列递延）、多模态记忆、`lingtai import`（存量记忆批量导入）、skill/resource 统一上下文包、MCP 会话层每工具身份、stats UI 下钻、gen --all-scopes、迁移外套 pg_advisory_lock 根除并发首连竞态。
 
