@@ -893,7 +893,7 @@ mod graph_tests {
             .collect();
         // 位序对在集内唯一（无向边去重后每对恰一条）——按位序对排序即
         // 确定性（f64 无 Ord，weight/reason 不参与排序键）
-        edges.sort_by(|a, b| a.0.cmp(&b.0));
+        edges.sort_by_key(|a| a.0);
         (nodes, edges)
     }
 
@@ -2000,7 +2000,11 @@ mod graph_tests {
         lt.replace_edges(&a.id, &[new_edge(&b.id, 0.55)])
             .await
             .expect("镜像失败不得使表写失败（R-M24-1：表恒为源）");
-        let table = lt.store.edges_for(&[a.id.clone()], 1).await.unwrap();
+        let table = lt
+            .store
+            .edges_for(std::slice::from_ref(&a.id), 1)
+            .await
+            .unwrap();
         assert_eq!(table.len(), 1, "表已提交不回滚（表恒为源）");
         assert!((table[0].weight - 0.55).abs() < 1e-9, "表侧 weight 原值");
         assert_eq!(n4.mirror_failure_count(), 1, "镜像失败计数可见（+1）");
@@ -2008,7 +2012,11 @@ mod graph_tests {
         lt.replace_edges(&a.id, &[new_edge(&b.id, 0.6)])
             .await
             .expect("连续失败仍不阻断表写");
-        let table2 = lt.store.edges_for(&[a.id.clone()], 1).await.unwrap();
+        let table2 = lt
+            .store
+            .edges_for(std::slice::from_ref(&a.id), 1)
+            .await
+            .unwrap();
         assert_eq!(table2.len(), 1, "表侧全换语义不受镜像失败影响");
         assert!((table2[0].weight - 0.6).abs() < 1e-9, "表侧 weight 更新");
         assert_eq!(n4.mirror_failure_count(), 2, "计数累加（每次失败都计）");
