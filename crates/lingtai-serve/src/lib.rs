@@ -152,8 +152,8 @@ pub struct DreamCfg {
     /// 画像级开关（M12-TB，spec §12.8-4；M18 Task 4 起逐 owner）：true =
     /// merge 后同轮跑画像归纳（owners 集各自聚合 `scope_of_owner(owner)`
     /// 库的 user/feedback 型 active 记忆 → LLM 归纳 → 该库
-    /// `lt:profile:<库用户段>` 单键 upsert 的 pending user 型画像）；
-    /// false = 跳过。**缺省 true**。
+    /// `lt:profile:<库用户段>` 单键 upsert 的 active user 型画像——M30
+    /// spec §B1 自动批准）；false = 跳过。**缺省 true**。
     pub profile: bool,
     /// 会话回退软失效联动开关（M14，spec §12.10-4）：true = capture 侧
     /// Rewrite 重捕获（回退/分叉/改写）后把旧 source 记忆批量置 conflict

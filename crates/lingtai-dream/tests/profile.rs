@@ -1,7 +1,8 @@
 //! 画像级（profile_pass，M12-TB）行为测试：wiremock 假 chat 与 tempdir 库，
-//! 覆盖聚合输入正确性（scope/type/status/排除既有画像件）、产出 pending
-//! user 型画像（source 键正确）、幂等（内容不变不更新、版本链不动；输入
-//! 水位未动整轮安静跳过）、既有画像的版本链更新（恒 pending）、无
+//! 覆盖聚合输入正确性（scope/type/status/排除既有画像件）、产出 active
+//! user 型画像（M30 自动批准 + memories.approved 事件；source 键正确）、
+//! 幂等（内容不变不更新、版本链不动；输入水位未动整轮安静跳过）、既有
+//! 画像的版本链更新（M30：落点沿 `new` 同 active、无新批准事件）、无
 //! user+feedback 型记忆时空报告（不触 LLM、不落事件）、LLM 失败分类
 //! （宕机 Err / HTTP 5xx / 坏 JSON）、请求形状与 dream.profile 事件。
 
@@ -130,6 +131,22 @@ async fn profile_event_count(lt: &Lingtai) -> usize {
         .count()
 }
 
+/// 直查 events 表的 memories.approved payload（M30；沿 encode 测试同款
+/// 只读连接——list_recent_events 不回 payload，需要逐条 payload 断言）。
+fn approved_payloads(data_dir: &std::path::Path) -> Vec<serde_json::Value> {
+    let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT payload FROM events WHERE kind = 'memories.approved' ORDER BY id ASC")
+        .unwrap();
+    stmt.query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .into_iter()
+        .map(|p| serde_json::from_str(&p).unwrap())
+        .collect()
+}
+
 /// 假 chat 收到的 user 消息全文（拼接全部请求体解析出的 user content）。
 async fn sent_user_messages(server: &MockServer) -> Vec<String> {
     server
@@ -144,10 +161,11 @@ async fn sent_user_messages(server: &MockServer) -> Vec<String> {
         .collect()
 }
 
-/// 聚合输入正确 + 产出 pending user 型画像（source 键、body/tags、事件）+
-/// 请求形状（system prompt 常量原样在位）。
+/// 聚合输入正确 + 产出 active user 型画像（M30 自动批准 + approved 事件；
+/// source 键、body/tags、dream.profile 事件）+ 请求形状（system prompt
+/// 常量原样在位）。
 #[tokio::test]
-async fn profile_distills_pending_user_memory_with_correct_input() {
+async fn profile_distills_active_user_memory_with_correct_input() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let ok = seed_mixture(&lt).await;
@@ -178,11 +196,12 @@ async fn profile_distills_pending_user_memory_with_correct_input() {
         assert!(!msgs[0].contains(bad), "不合格条不得进输入：{bad}");
     }
 
-    // 落点：pending user 型、单键 source、body/tags 来自 LLM
+    // 落点：active user 型（M30 自动批准）、单键 source、body/tags 来自 LLM
     let rows = profile_rows(&lt).await;
     assert_eq!(rows.len(), 1, "单键 upsert：{:?}", rows);
     let p = &rows[0];
-    assert_eq!(p.status, MemoryStatus::Pending, "提议恒 pending");
+    // M30: 政策——profile 自动批准（spec §B1，推翻 R-M12-3）
+    assert_eq!(p.status, MemoryStatus::Active);
     assert_eq!(p.type_, MemoryType::User);
     assert_eq!(p.scope, "personal:default");
     assert_eq!(p.sources, vec![profile_source("default")]);
@@ -191,6 +210,23 @@ async fn profile_distills_pending_user_memory_with_correct_input() {
 
     // 事件随轮落库
     assert_eq!(profile_event_count(&lt).await, 1);
+
+    // M30: 自动批准审计事件——memories.approved（actor=dream；payload 带
+    // memory_id / pipeline="profile" / reason `auto:` 前缀，additive 区分
+    // 人工批准）。kind 常量锁定（跨 task 契约：与 encode/upgrade 同常量）
+    assert_eq!(lingtai_core::APPROVED_EVENT_KIND, "memories.approved");
+    let events = lt.store.list_recent_events(10).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|(_, kind, actor, _)| kind == "memories.approved" && actor == "dream"),
+        "events 表应含 kind=memories.approved、actor=dream：{events:?}"
+    );
+    let payloads = approved_payloads(dir.path());
+    assert_eq!(payloads.len(), 1, "新建恰一条 approved 事件");
+    assert_eq!(payloads[0]["memory_id"], p.id, "payload.memory_id 指向画像件");
+    assert_eq!(payloads[0]["pipeline"], "profile");
+    assert_eq!(payloads[0]["reason"], "auto: profile");
 }
 
 /// 输入水位未动 → 整轮安静跳过（零重送 LLM、零事件——M6 稳态安静同款）。
@@ -270,7 +306,9 @@ async fn profile_content_unchanged_skips_rewrite() {
 }
 
 /// 既有画像（已批准 active 的 v1）内容变化 → 同 id 版本链更新（旧行快照
-/// 进版本链、actor=dream），落点恒 pending（重新进审核队列）。
+/// 进版本链、actor=dream）。M30：落点沿共享 `new` 同为 active（自动批准
+/// 政策下归纳产物直接生效）；update 分支代码不动（actor/reason 沿现状），
+/// 且 update 非新批准——**不另落** memories.approved 事件。
 #[tokio::test]
 async fn profile_updates_existing_via_version_chain() {
     let dir = tempfile::tempdir().unwrap();
@@ -301,11 +339,9 @@ async fn profile_updates_existing_via_version_chain() {
     assert_eq!(rows.len(), 1, "单键 upsert：不另起新行");
     let p = &rows[0];
     assert_eq!(p.id, v1.id, "存在则同 id 更新");
-    assert_eq!(
-        p.status,
-        MemoryStatus::Pending,
-        "提议恒 pending（重新进审核）"
-    );
+    // M30: 政策——profile 自动批准（spec §B1，推翻 R-M12-3）；update 分支
+    // 沿共享 `new` 落 active（代码不动）
+    assert_eq!(p.status, MemoryStatus::Active, "落点沿 new 同 active");
     assert_eq!(p.body, "偏好中文回复与简洁代码注释，重视迁移步骤完整性。");
 
     // 版本链：旧行快照在位、actor=dream、reason 可 grep
@@ -331,6 +367,12 @@ async fn profile_updates_existing_via_version_chain() {
             .contains("profile"),
         "reason 可 grep：{:?}",
         snaps[0].1
+    );
+
+    // 更新分支回归（M30）：无新 memories.approved 事件（update 非新批准）
+    assert!(
+        approved_payloads(dir.path()).is_empty(),
+        "update 分支不得落 memories.approved"
     );
 }
 
@@ -563,7 +605,8 @@ async fn profile_dual_owner_each_distills_own_library() {
         "default 库单键画像：{default_rows:?}"
     );
     assert_eq!(default_rows[0].scope, "personal:default");
-    assert_eq!(default_rows[0].status, MemoryStatus::Pending);
+    // M30: 政策——profile 自动批准（spec §B1，推翻 R-M12-3）
+    assert_eq!(default_rows[0].status, MemoryStatus::Active);
     let bob_rows = lt
         .store
         .list_memories(None, None, Some("personal:bob"), 10, 0)
@@ -574,7 +617,8 @@ async fn profile_dual_owner_each_distills_own_library() {
         .collect::<Vec<_>>();
     assert_eq!(bob_rows.len(), 1, "bob 库单键画像：{bob_rows:?}");
     assert_eq!(bob_rows[0].scope, "personal:bob");
-    assert_eq!(bob_rows[0].status, MemoryStatus::Pending);
+    // M30: 政策——profile 自动批准（spec §B1，推翻 R-M12-3）
+    assert_eq!(bob_rows[0].status, MemoryStatus::Active);
     assert_eq!(
         lt.store
             .list_memories(None, None, Some("team:proj"), 10, 0)

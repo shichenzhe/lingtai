@@ -2,8 +2,9 @@
 //! 逐 owner 聚合其库（[`crate::encode::scope_of_owner`]——owner=="default"
 //! 聚合 `personal:<default_user>`，具名 owner 聚合 `personal:<owner>`）的
 //! user/feedback 型 active 记忆 → LLM 归纳 → 以 `lt:profile:<库用户段>` 为
-//! source 的 **pending user 型**画像记忆单键 upsert（进审核队列；批准后
-//! 旧画像版本链可回滚——裁定 R-M12-3：提议恒 pending）。
+//! source 的 **active user 型**画像记忆单键 upsert（M30 spec §B1 自动批准
+//! ——推翻裁定 R-M12-3「提议恒 pending」：归纳新条直接生效，add 后照落
+//! `memories.approved` 审计事件；旧画像版本链可回滚兜底）。
 //!
 //! owners 集（M18 Task 4，R-M18-10）：`transcript_owners()` ∪ memories 中
 //! personal 前缀持有者经 [`crate::encode::owner_of_scope_str`] 逆映射的
@@ -39,13 +40,15 @@
 //!    探测 sources **精确含** `lt:profile:<库用户段>` 的既有条目
 //!    （`memories_by_source` 是前缀匹配，`lt:profile:default` 会误中
 //!    `lt:profile:default2`——逐条核对精确成员，与 REST upsert 端点同款）：
-//!    - 无 → `lt.add`（pending user 型，confidence 0.6，sources=[键]）；
+//!    - 无 → `lt.add`（active user 型——M30: 政策——profile 自动批准
+//!      （spec §B1，推翻 R-M12-3），confidence 0.6，sources=[键]，add 后
+//!      照落 `memories.approved` 审计事件）；
 //!    - 有且 (title, body, tags) 未变 → **no-op**（不 update、不刷
 //!      modified_at、不留版本快照）；
 //!    - 有且内容变化 → `lt.update` 同 id 版本链更新（旧行快照入
 //!      memory_versions，actor=`dream`，reason `dream profile distillation`
-//!      可 grep）；**落点恒 pending**——已批准画像被改写后重新进审核
-//!      队列（R-M12-3）。
+//!      可 grep）；落点沿共享 `new` 同为 active（M30 推翻「落点恒
+//!      pending」），但 update 非新批准——不另落 approved 事件。
 //!
 //!    写入成功后 `tokio::spawn` 后台嵌入（同 encode/upgrade：不串行等
 //!    嵌入，失败仅 warn，缺行由 `lingtai embed` backfill 补齐）。
@@ -67,6 +70,7 @@ use lingtai_core::Lingtai;
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewEvent, NewMemory};
 use lingtai_core::redact::redact_text;
+use lingtai_core::APPROVED_EVENT_KIND;
 
 use crate::encode::{
     DEFAULT_OWNER, is_unreachable, owner_of_scope_str, scope_of_owner, strip_code_fence,
@@ -84,7 +88,8 @@ const PROFILE_MAX_TOKENS: u32 = 1024;
 /// 送 LLM 前的输入截断上限（chars，按字符边界——与编码级 transcript 同额）。
 const MAX_INPUT_CHARS: usize = 24_000;
 
-/// 画像提议的固定 confidence（人工批准前的一档置信，与升格级提议同额）。
+/// 画像归纳产出的固定 confidence（M30 起纯遥测字段——spec §B1：不做
+/// 批准门，自动批准无置信门槛）。
 const PROPOSAL_CONFIDENCE: f64 = 0.6;
 
 /// 版本链更新 reason（人工排查可 grep）。
@@ -120,7 +125,7 @@ pub struct ProfileReport {
     pub memories_scanned: usize,
     /// 新建画像（此前无该 source 条目）。
     pub created: usize,
-    /// 版本链更新（内容变化；落点恒 pending）。
+    /// 版本链更新（内容变化；落点沿 `new` 同 active——M30，无新批准事件）。
     pub updated: usize,
     /// 幂等跳过（归纳内容与既有画像一致：不更新、版本链不动）。
     pub skipped_unchanged: usize,
@@ -147,12 +152,12 @@ struct Distilled {
 }
 
 /// 单轮画像归纳（M18 Task 4 起逐 owner）：owners 集各自「聚合 → LLM →
-/// pending user 型画像单键 upsert」。返回**聚合报告**（各 owner 计数之和，
-/// 调度层口径不变）；返回 `Err` 仅当整轮不可达（连接错误——含尚未处理的
-/// 后续 owner，下轮重试）或底账读写失败。`default_user`：owner=="default"
-/// 的聚合库映射（`personal:<default_user>`，改前行为保持）；`redact`
-/// （M11 同款）：true = 送 LLM 的记忆 title/body 与产出的画像 body 双重
-/// 过滤（命中计报告 `redacted`）；false = 直通。
+/// active user 型画像单键 upsert（M30 自动批准）」。返回**聚合报告**（各
+/// owner 计数之和，调度层口径不变）；返回 `Err` 仅当整轮不可达（连接
+/// 错误——含尚未处理的后续 owner，下轮重试）或底账读写失败。`default_user`：
+/// owner=="default" 的聚合库映射（`personal:<default_user>`，改前行为保持）；
+/// `redact`（M11 同款）：true = 送 LLM 的记忆 title/body 与产出的画像 body
+/// 双重过滤（命中计报告 `redacted`）；false = 直通。
 pub async fn profile_pass(
     lt: Arc<Lingtai>,
     chat: &ChatClient,
@@ -328,7 +333,9 @@ async fn profile_owner(
         title: None,
         body,
         confidence: PROPOSAL_CONFIDENCE,
-        status: MemoryStatus::Pending,
+        // M30: 政策——profile 自动批准（spec §B1，推翻 R-M12-3）：归纳
+        // 产物直接 active 生效（update 分支共享本 `new`，落点同 active）
+        status: MemoryStatus::Active,
         tags: distilled.tags,
         sources: vec![source.clone()],
     };
@@ -342,9 +349,31 @@ async fn profile_owner(
     match existing {
         None => {
             let mem = lt.add(new).await?;
+            // M30（spec §B1）：自动批准审计事件——画像新条直接 active 生效，
+            // 照落 memories.approved（actor=dream，payload 带 pipeline/
+            // reason `auto:` 前缀，additive 区分人工批准；范式同 encode/
+            // upgrade）。事件失败不阻断 profile 主链：warn 即可（沿 dream
+            // 容错惯例，与 spawn 嵌入失败同款处置）
+            if let Err(e) = lt
+                .store
+                .append_event(&NewEvent {
+                    kind: APPROVED_EVENT_KIND.to_string(),
+                    actor: "dream".to_string(),
+                    payload: serde_json::json!({
+                        "memory_id": mem.id,
+                        "pipeline": "profile",
+                        "reason": "auto: profile",
+                    }),
+                })
+                .await
+            {
+                tracing::warn!(memory_id = %mem.id, error = %e,
+                    "dream profile: append memories.approved failed; profile continues");
+            }
             spawn_embed(lt, &rt, &mem.id);
             report.created += 1;
-            tracing::debug!(memory_id = %mem.id, owner, "dream profile: pending profile created");
+            tracing::debug!(memory_id = %mem.id, owner,
+                "dream profile: profile created (auto-approved active)");
         }
         Some(old) => {
             if (old.title.as_deref(), old.body.as_str(), old.tags.as_slice())
@@ -354,13 +383,15 @@ async fn profile_owner(
                 report.skipped_unchanged += 1;
                 tracing::debug!(memory_id = %old.id, owner, "dream profile: content unchanged; skip");
             } else {
+                // M30：update 分支沿现状（actor/reason 不动、不另落
+                // approved 事件——update 非新批准）；落点沿 `new` 同 active
                 let mem = lt
                     .update(&old.id, &new, "dream", PROFILE_UPDATE_REASON)
                     .await?;
                 spawn_embed(lt, &rt, &mem.id);
                 report.updated += 1;
                 tracing::debug!(memory_id = %mem.id, owner,
-                    "dream profile: profile updated via version chain (pending)");
+                    "dream profile: profile updated via version chain (active)");
             }
         }
     }

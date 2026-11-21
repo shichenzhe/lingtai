@@ -658,11 +658,11 @@ async fn dream_scheduler_runs_decay_without_chat() {
 }
 
 /// M12-TB：调度器同轮跑画像级（第六级，merge 后）——聚合 personal:default
-/// 的 user/feedback active 记忆 → LLM 归纳 → pending user 型画像
-/// （source=lt:profile:default）落库，dream.profile 事件随轮落。
-/// 造数只有 user/feedback 各一条（不同 type 不同组）：encode 无 transcripts、
-/// audit 无 episodic 样本、upgrade 窗口无 episodic、merge 组内单成员——
-/// 唯一触 LLM 的就是画像级。
+/// 的 user/feedback active 记忆 → LLM 归纳 → active user 型画像
+/// （M30 自动批准；source=lt:profile:default）落库，dream.profile 事件
+/// 随轮落。造数只有 user/feedback 各一条（不同 type 不同组）：encode 无
+/// transcripts、audit 无 episodic 样本、upgrade 窗口无 episodic、merge
+/// 组内单成员——唯一触 LLM 的就是画像级。
 #[tokio::test]
 async fn dream_scheduler_runs_profile_after_merge() {
     use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
@@ -714,7 +714,8 @@ async fn dream_scheduler_runs_profile_after_merge() {
             .store
             .list_memories(
                 Some(&MemoryType::User),
-                Some(&MemoryStatus::Pending),
+                // M30: 政策——profile 自动批准（spec §B1，推翻 R-M12-3）
+                Some(&MemoryStatus::Active),
                 None,
                 10,
                 0,
@@ -731,7 +732,7 @@ async fn dream_scheduler_runs_profile_after_merge() {
         }
         assert!(
             Instant::now() < deadline,
-            "10s 内画像级应产出 pending user 型画像"
+            "10s 内画像级应产出 active user 型画像（M30 自动批准）"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
