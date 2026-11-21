@@ -34,13 +34,24 @@ pub struct EmbedCfg {
     pub dims: Option<usize>,
 }
 
-/// reranker 配置（`[llm.reranker]`，TEI `/rerank` 形状：只有服务根地址与
-/// 可选鉴权，无 model 概念）。仅配置该段时启用精排（M2-9 条件语义）。
+/// reranker 配置（`[llm.reranker]`）。仅配置该段时启用精排（M2-9 条件
+/// 语义）。M26 起双形态（R-M26-1）：`format` 键缺省 "tei"（现状逐字节
+/// 零漂移——未配 format 的既有部署零影响），"cohere" 走 Cohere 形态
+/// （请求/响应形状见 [`crate::vector::RerankFormat`]）；未知值由 serde
+/// 在配置解析层直接拒绝（启动明确报错，不自动探测）。`model` 仅
+/// Cohere 形态消费（请求透传；未配则省略字段）——TEI 形态无 model
+/// 概念。
 #[derive(serde::Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct RerankerCfg {
     pub base_url: String,
     #[serde(default)]
     pub api_key: Option<String>,
+    /// 请求/响应形态（M26）：缺省 tei。
+    #[serde(default)]
+    pub format: crate::vector::RerankFormat,
+    /// Cohere 形态的 model 透传（M26）：缺省 None → 请求省略 model 字段。
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// 生产默认总超时（LLM 长响应）。

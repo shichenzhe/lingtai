@@ -2214,7 +2214,7 @@ mod hybrid_tests {
     use super::{BackfillReport, Lingtai};
     use crate::backend::VersionRow;
     use crate::index::{HitExplain, MemFilter};
-    use crate::llm::EmbedCfg;
+    use crate::llm::{EmbedCfg, RerankerCfg};
     use crate::model::{
         Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript, TranscriptRecord,
     };
@@ -2584,7 +2584,13 @@ mod hybrid_tests {
             .expect(1)
             .mount(&server)
             .await;
-        lt.set_reranker(Some(Reranker::new(&server.uri(), None).unwrap()));
+        lt.set_reranker(Some(
+            Reranker::new(&RerankerCfg {
+                base_url: server.uri(),
+                ..Default::default()
+            })
+            .unwrap(),
+        ));
 
         let hits = lt
             .hybrid_search("rerank", &MemFilter::default(), 10)
@@ -2604,7 +2610,13 @@ mod hybrid_tests {
             .respond_with(ResponseTemplate::new(500).set_body_string("rerank boom"))
             .mount(&server2)
             .await;
-        lt.set_reranker(Some(Reranker::new(&server2.uri(), None).unwrap()));
+        lt.set_reranker(Some(
+            Reranker::new(&RerankerCfg {
+                base_url: server2.uri(),
+                ..Default::default()
+            })
+            .unwrap(),
+        ));
         let hits = lt
             .hybrid_search("rerank", &MemFilter::default(), 10)
             .await
@@ -2774,7 +2786,13 @@ mod hybrid_tests {
             .expect(1)
             .mount(&server)
             .await;
-        lt.set_reranker(Some(Reranker::new(&server.uri(), None).unwrap()));
+        lt.set_reranker(Some(
+            Reranker::new(&RerankerCfg {
+                base_url: server.uri(),
+                ..Default::default()
+            })
+            .unwrap(),
+        ));
 
         let hits = lt
             .hybrid_search("rerank", &MemFilter::default(), 10)
@@ -3910,7 +3928,13 @@ mod hybrid_tests {
             .expect(1)
             .mount(&server)
             .await;
-        lt.set_reranker(Some(Reranker::new(&server.uri(), None).unwrap()));
+        lt.set_reranker(Some(
+            Reranker::new(&RerankerCfg {
+                base_url: server.uri(),
+                ..Default::default()
+            })
+            .unwrap(),
+        ));
 
         let hits = lt
             .hybrid_search_explain("连接 耗尽", &MemFilter::default(), None, 10)
@@ -5034,7 +5058,13 @@ mod hybrid_tests {
             .expect(1)
             .mount(&server)
             .await;
-        lt.set_reranker(Some(Reranker::new(&server.uri(), None).unwrap()));
+        lt.set_reranker(Some(
+            Reranker::new(&RerankerCfg {
+                base_url: server.uri(),
+                ..Default::default()
+            })
+            .unwrap(),
+        ));
 
         let hits = lt
             .hybrid_search(QUERY, &MemFilter::default(), 24)

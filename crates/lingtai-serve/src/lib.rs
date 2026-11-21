@@ -1015,7 +1015,7 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
         }
     }
     if let Some(c) = &cfg.llm.reranker {
-        match Reranker::new(&c.base_url, c.api_key.clone()) {
+        match Reranker::new(c) {
             Ok(r) => lt.set_reranker(Some(r)),
             Err(e) => tracing::warn!(error = %e, "精排关闭：llm.reranker 配置无效"),
         }
@@ -1322,6 +1322,43 @@ mod tests {
              model = \"bge-m3\"\ndims = 768\n",
         );
         assert_eq!(cfg.llm.embedding.as_ref().unwrap().dims, Some(768));
+    }
+
+    /// `[llm.reranker] format`（M26，R-M26-1）：缺省 "tei"（未配 format 的
+    /// 既有配置零影响——现状逐字节零漂移）；显式 "cohere" 生效；model
+    /// 透传键可选（cohere 形态请求携带，未配省略字段）；未知 format 值
+    /// TOML 解析层直接拒绝（serve 启动明确报错——配置语义明确，不自动
+    /// 探测）。
+    #[test]
+    fn config_reranker_format_default_tei_cohere_overridable_unknown_rejected() {
+        // 缺省 tei：段内不写 format 键 = 现状形态
+        let cfg = parse_cfg("[llm.reranker]\nbase_url = \"http://127.0.0.1:8080\"\n");
+        let rr = cfg.llm.reranker.unwrap();
+        assert_eq!(rr.format, lingtai_core::vector::RerankFormat::Tei);
+        assert_eq!(rr.model, None);
+        // 显式两值 + model 透传键
+        let cfg = parse_cfg(
+            "[llm.reranker]\nbase_url = \"http://127.0.0.1:8002/v1\"\nformat = \"cohere\"\n\
+             model = \"bge-reranker-v2-m3\"\n",
+        );
+        let rr = cfg.llm.reranker.unwrap();
+        assert_eq!(rr.format, lingtai_core::vector::RerankFormat::Cohere);
+        assert_eq!(rr.model.as_deref(), Some("bge-reranker-v2-m3"));
+        let cfg = parse_cfg("[llm.reranker]\nbase_url = \"http://x:1\"\nformat = \"tei\"\n");
+        assert_eq!(
+            cfg.llm.reranker.unwrap().format,
+            lingtai_core::vector::RerankFormat::Tei
+        );
+        // 未知值：解析层直接拒绝（启动报错信息列出合法值）
+        let err = toml::from_str::<ServeConfig>(
+            "[llm.reranker]\nbase_url = \"http://x:1\"\nformat = \"voyager\"\n",
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("tei") && msg.contains("cohere"),
+            "报错应列出合法值：{msg}"
+        );
     }
 
     // ---- M23（spec §12.19）：[storage.postgres] graph_backend 配置面 ----
