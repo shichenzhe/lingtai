@@ -156,7 +156,8 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                         "dream audit pass failed; stateless — resample next tick"
                     ),
                 }
-                // 升级级：纠错后同轮（对账 → 窗口聚类 → 提议；upgrade_scan=0 时
+                // 升级级：纠错后同轮（对账 → 窗口聚类 → M30 自动批准提议 +
+                // 同轮归档原件，spec §B1；upgrade_scan=0 时
                 // upgrade_pass 直接全零返回）
                 match lingtai_dream::upgrade_pass(Arc::clone(&lt), chat, upgrade_scan, redact).await
                 {

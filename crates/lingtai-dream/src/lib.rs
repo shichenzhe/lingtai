@@ -14,9 +14,10 @@
 //! 对照 sources 指针所指 transcript 原文交 LLM 裁决，矛盾的记忆只置
 //! conflict（versions 快照）不删除。升级级（upgrade pass，M5-T2）无水位、
 //! 每轮取最近 active episodic 窗口聚类，跨 ≥2 session 的相似簇交 LLM 裁决，
-//! 通过则产出 pending semantic 提议（confidence 0.6，**永不自动生效**）；
-//! 人工批准（置 active）后由下一轮开头的幂等对账归档原件
-//! （`upgraded to <semantic_id>`，裁定 R-M5-1；非 episodic 指针目标 warn
+//! M30 起自动批准生效（spec §B1，推翻 M5「升级永不自动生效」）：提议直接
+//! active（confidence 0.6 遥测）+ 逐条 `memories.approved` 事件 + 同轮
+//! 对账归档原件（`upgraded to <semantic_id>`，裁定 R-M5-1；存量 pending
+//! 提议人工批准后仍由轮首对账延迟归档；非 episodic 指针目标 warn
 //! 跳过不归档，M6-A4）。LLM 判 false 的簇记忆化（dream_state `ug:` 键）
 //! ——成员集不变则 10 轮内不重送（M6-A3）。归并级（merge pass，M5-T3）
 //! 无水位、每轮取最近 active 记忆窗口按 (type, scope) 分组找 knn(3) 近邻

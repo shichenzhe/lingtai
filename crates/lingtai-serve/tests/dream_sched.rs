@@ -285,9 +285,11 @@ async fn dream_scheduler_runs_audit_after_encode_same_tick() {
     task.abort();
 }
 
-/// M5-T2：调度器同轮跑升级级——audit 后 upgrade_scan 窗口聚类（2 维向量
-/// 余弦路径），跨 session 相似簇 → LLM upgrade=true → pending semantic
-/// 提议落库，dream.upgrade 事件随轮落。
+/// M5-T2（M30 修订）：调度器同轮跑升级级——audit 后 upgrade_scan 窗口
+/// 聚类（2 维向量余弦路径），跨 session 相似簇 → LLM upgrade=true →
+/// M30: 政策——upgrade 自动生效（spec §B1，推翻 M5「升级永不自动生效」）：
+/// semantic 提议直接 active + 同轮对账归档簇原件，dream.upgrade 事件
+/// 随轮落。
 #[tokio::test]
 async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
     use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
@@ -361,7 +363,7 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
 
     // 假 chat：encode 消费 transcripts 会先撞上非数组回执（parse_fail、
     // 水位照推，无新记忆）；audit 关闭（sample=0）；upgrade 收到
-    // upgrade=true → 提议
+    // upgrade=true → M30 自动批准提议（active）
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
@@ -385,18 +387,18 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
     let task = spawn_dream_scheduler(state.clone(), &cfg);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let pending = lt
+        let actives = lt
             .store
             .list_memories(
                 Some(&MemoryType::Semantic),
-                Some(&MemoryStatus::Pending),
+                Some(&MemoryStatus::Active),
                 None,
                 10,
                 0,
             )
             .await
             .unwrap();
-        if let Some(sem) = pending.first() {
+        if let Some(sem) = actives.first() {
             assert_eq!(sem.confidence, 0.6);
             let mut sources = sem.sources.clone();
             sources.sort();
@@ -410,17 +412,39 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
         }
         assert!(
             Instant::now() < deadline,
-            "10s 内升级级应产出 pending semantic 提议"
+            "10s 内升级级应自动批准产出 active semantic 提议（M30）"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    // 提议未批准：原件保持 active（升级永不自动生效）
-    for m in &mems {
-        assert_eq!(
-            lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
-            MemoryStatus::Active
+    // M30：同轮对账归档簇原件（提议 add 与归档间有毫秒级间隙：轮询等待）
+    let arch_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut all_archived = true;
+        for m in &mems {
+            if lt.store.get_memory(&m.id).await.unwrap().unwrap().status != MemoryStatus::Archived {
+                all_archived = false;
+                break;
+            }
+        }
+        if all_archived {
+            break;
+        }
+        assert!(
+            Instant::now() < arch_deadline,
+            "10s 内同轮对账应归档两簇原件（M30）"
         );
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    // 无关第三条不在簇内，保持 active
+    assert_eq!(
+        lt.store
+            .get_memory(&unrelated.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Active
+    );
     // dream.upgrade 事件随轮落库（提议与事件落库之间有毫秒级间隙：轮询等待）
     let ev_deadline = Instant::now() + Duration::from_secs(10);
     loop {

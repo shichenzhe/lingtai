@@ -7,14 +7,16 @@
 //!    原件——仍 active 且 `type==episodic`（M6-A4 守卫：`lt:e:` 误指或
 //!    类型被改的非 episodic 目标 warn 跳过不归档）则
 //!    `set_status(Archived, "dream", "upgraded to <semantic_id>")`
-//!    （门面调用，索引同步 R-M2-4；旧行快照进版本链，可
-//!    回滚）。pending 的 semantic（未批准）与已 archived/conflict 的原件
-//!    不动——对账幂等，重入零副作用。
+//!    （门面调用，索引同步 R-M2-4；旧行快照进版本链，可回滚）。M30 起
+//!    本函数兼任同轮对账执行器（见 5）与**存量 pending 提议**（政策前
+//!    落库）人工批准后的延迟对账口；已 archived/conflict 的原件不动——
+//!    对账幂等，重入零副作用。
 //! 2. **窗口**：[`StoreBackend::recent_active_episodic`]（无水位，每轮取
 //!    最近 `scan` 条）；无 `lt:t:` 指针的 episodic 不参与升级（场景归属
 //!    无从判定）；`lt:e:<id>` 已被任一记忆 sources 引用者 skipped_dup
-//!    （提议 pending 未批准期间的重跑幂等；批准后原件被对账归档、自然
-//!    退出窗口，同样不重复提议）。
+//!    （M30 提议同轮归档原件，原件退出 active 窗口天然不重提；人工驳回
+//!    提议并翻回原件后指针仍在 sources——dup 滤除防重提，机器不覆盖
+//!    人裁）。
 //! 3. **聚类**（R-M5-4，实现取简）：窗口成员**全部**有向量行 → 两两余弦
 //!    超过 0.80 阈值即连边成连通簇（O(n²) 成对比较，n ≤ scan 窗口，后台
 //!    轮次可接受）；任一缺向量（如未配置 embedding）→ 整批退化 BM25 交叉
@@ -26,11 +28,15 @@
 //! 4. **跨场景资格**：簇须跨 ≥2 个不同 session 的 transcript 指针（取每
 //!    成员首个 `lt:t:` 指针解析 session；同 session 的相似簇是单场景
 //!    重复，不升格——场景独立性）。
-//! 5. **LLM 裁决** → upgrade=true：产出 pending semantic（confidence
-//!    0.6、scope=簇成员多数 scope——M22 same-scope 聚类门后簇内恒同
+//! 5. **LLM 裁决** → upgrade=true：产出 semantic 提议（confidence 0.6
+//!    遥测字段、scope=簇成员多数 scope——M22 same-scope 聚类门后簇内恒同
 //!    scope，多数裁定退化为直取该 scope、sources=全部成员 `lt:e:<id>`）。
-//!    **升级永不自动生效**：一律 pending，人工批准（置 active）后由下一
-//!    轮对账归档原件——指针语义、幂等、可回滚。
+//!    **M30 自动批准生效**（spec §B1，推翻 M5「升级永不自动生效」）：
+//!    提议直接 active + 逐条 `memories.approved` 审计事件（pipeline=
+//!    "upgrade"）+ **同轮对账归档全部簇原件**（提议落库后重入 1 的幂等
+//!    对账，报告 `reconciled_archived` 涵盖同轮即时归档）——「批准-归档
+//!    绑定」铁则随批准自动化自然满足；人工面收窄至驳回（归档提议）与
+//!    rollback 复活原件。
 //!
 //! 失败分类沿编码级（encode.rs）：单簇失败（HTTP 4xx/5xx、JSON 解析/
 //! 校验失败）→ 计数跳过；ChatClient 不可达（连接错误）→ 整轮 `Err`
@@ -41,6 +47,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::Context as _;
+use lingtai_core::APPROVED_EVENT_KIND;
 use lingtai_core::Lingtai;
 use lingtai_core::index::MemFilter;
 use lingtai_core::llm::ChatClient;
@@ -65,7 +72,8 @@ const BM25_MUTUAL_TOP: usize = 5;
 const BM25_MUTUAL_MIN_SCORE: f32 = 0.5;
 /// 升级级单簇裁决的 max_tokens（一个裁决对象 + 标题/正文/标签，与纠错级同额）。
 const UPGRADE_MAX_TOKENS: u32 = 1024;
-/// 升级提议的固定 confidence（brief 指定 0.6：人工批准前的一档置信）。
+/// 升级提议的固定 confidence（brief 指定 0.6）。M30（spec §B1，R-M30-6）
+/// 起为遥测字段——不做批准门，沿 0.6 标记升格产出置信档。
 const PROPOSAL_CONFIDENCE: f64 = 0.6;
 /// 对账归档 reason 前缀：`upgraded to <semantic_id>`（人工排查可 grep）。
 const ARCHIVE_REASON_PREFIX: &str = "upgraded to ";
@@ -122,8 +130,9 @@ struct RawProposal {
     tags: Vec<String>,
 }
 
-/// 单轮升级：对账 → 窗口聚类 → 跨场景资格 → LLM 裁决 → pending semantic
-/// 提议。返回 `Err` 仅当整轮不可达（连接错误）或底账读写失败——**无
+/// 单轮升级：对账 → 窗口聚类 → 跨场景资格 → LLM 裁决 → 自动批准生效的
+/// active semantic 提议（+ 同轮对账归档簇原件，M30 spec §B1）。返回
+/// `Err` 仅当整轮不可达（连接错误）或底账读写失败——**无
 /// 水位**（Err 后下一轮重扫最近窗口）。`scan=0` → 全零报告（升级级关闭，
 /// 不对账、不落事件）。`redact`（M11，R-M11-1）：true = 送 LLM 的簇成员
 /// title/body 与产出的提议 title/body 双重过滤；false = 直通。
@@ -255,6 +264,27 @@ pub async fn upgrade_pass(
                     }
                 }
                 let mem = lt.add(m).await?;
+                // M30（spec §B1）：自动批准审计事件——升格提议直接 active
+                // 生效，逐条照落 memories.approved（actor=dream，payload 带
+                // pipeline/reason `auto:` 前缀，additive 区分人工批准；
+                // 范式同 encode）。事件失败不阻断升级主链：warn 即可
+                // （沿 dream 容错惯例，与 spawn 嵌入失败同款处置）
+                if let Err(e) = lt
+                    .store
+                    .append_event(&NewEvent {
+                        kind: APPROVED_EVENT_KIND.to_string(),
+                        actor: "dream".to_string(),
+                        payload: serde_json::json!({
+                            "memory_id": mem.id,
+                            "pipeline": "upgrade",
+                            "reason": "auto: upgrade",
+                        }),
+                    })
+                    .await
+                {
+                    tracing::warn!(memory_id = %mem.id, error = %e,
+                        "dream upgrade: append memories.approved failed; upgrade continues");
+                }
                 let lt_e = Arc::clone(&lt);
                 let mid = mem.id.clone();
                 rt.spawn(async move {
@@ -265,7 +295,7 @@ pub async fn upgrade_pass(
                 });
                 tracing::debug!(semantic_id = %mem.id,
                     members = ?cluster.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
-                    "dream upgrade: pending semantic proposal created");
+                    "dream upgrade: semantic proposal auto-approved (active)");
                 report.proposals_created += 1;
             }
             // upgrade=false：LLM 判定不升格，本簇到此为止（已计入 scanned）
@@ -281,6 +311,16 @@ pub async fn upgrade_pass(
                 report.skipped_parse_fail += 1;
             }
         }
+    }
+
+    // M30（spec §B1，R-M30-2）：同轮对账——本轮提议即 active 生效，立即
+    // 归档其指向的簇原件。复用 reconcile_archived 幂等全量扫描：轮首对账
+    // 已清空全部到期项，此处重扫的增量恰为本轮新提议的原件（全量重扫与
+    // 点对点归档行为等价，且天然容忍轮内并发改动、沿用 M6-A4 type 守卫
+    // 与悬空指针处置）；存量 pending 提议不受影响（active 守卫跳过）。
+    // 计数并入 reconciled_archived（报告涵盖同轮即时归档）
+    if report.proposals_created > 0 {
+        report.reconciled_archived += reconcile_archived(&lt).await?;
     }
 
     // 事件（空转轮不落；对账有动作的轮次照落）
@@ -309,10 +349,14 @@ pub async fn upgrade_pass(
 /// semantic，指针原件仍 active 且 `type==episodic`（M6-A4：`lt:e:` 误指/
 /// 类型被改的非 episodic 目标 warn 跳过——对账归档只针对 episodic 原件）
 /// 则归档（reason `upgraded to <semantic_id>`，旧行自动快照进
-/// memory_versions，可回滚）。pending semantic（未批准）不触发归档——
-/// 升级永不自动生效，批准是唯一入口；原件已 archived/conflict/pending
-/// 或指针悬空 → 不动。全量拉一遍建 id→(status, type) 视图（个人规模；
-/// 免去逐指针 get_memory 的 N 次往返与其 last_accessed_at 刷新副作用）。
+/// memory_versions，可回滚）。M30（spec §B1，推翻 M5「升级永不自动生效」）
+/// 起本函数身兼三职：① 轮首对账全部到期项（含**存量 pending 提议**——
+/// 政策前落库，人工批准置 active 后由此延迟归档其原件；pending 非
+/// active，守卫天然跳过、批准前原件不动）；② upgrade_pass 产出提议后
+/// 的同轮对账重入（新提议的原件即时归档）；③ 人工批准面的兜底。原件
+/// 已 archived/conflict/pending 或指针悬空 → 不动。全量拉一遍建
+/// id→(status, type) 视图（个人规模；免去逐指针 get_memory 的 N 次往返
+/// 与其 last_accessed_at 刷新副作用）。
 async fn reconcile_archived(lt: &Lingtai) -> anyhow::Result<usize> {
     let all = lt
         .store
@@ -531,7 +575,8 @@ fn build_proposal(cluster: &[Memory], raw: &str) -> anyhow::Result<Option<NewMem
             .filter(|s| !s.is_empty()),
         body: p.body.trim().to_string(),
         confidence: PROPOSAL_CONFIDENCE,
-        status: MemoryStatus::Pending,
+        // M30: 政策——upgrade 自动生效（spec §B1，推翻 M5）
+        status: MemoryStatus::Active,
         tags: p.tags,
         sources: cluster.iter().map(|m| format!("lt:e:{}", m.id)).collect(),
     };
@@ -634,7 +679,8 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(m.type_, MemoryType::Semantic);
-        assert_eq!(m.status, MemoryStatus::Pending);
+        // M30: 政策——upgrade 自动生效（spec §B1，推翻 M5）
+        assert_eq!(m.status, MemoryStatus::Active);
         assert_eq!(m.confidence, 0.6);
         assert_eq!(m.scope, "personal:hjx");
         assert_eq!(m.title.as_deref(), Some("连接池规则"));

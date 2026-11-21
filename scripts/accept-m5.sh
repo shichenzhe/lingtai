@@ -13,11 +13,12 @@
 #                    dream encode（stub 固定回执）产出两条 active episodic
 #                    （M30 自动批准，spec §B1；sources 带 lt:t: 指针）→
 #                    下一轮升级级 BM25 互近邻聚类 + stub 判 upgrade →
-#                    pending semantic
-#                    （confidence 0.6、sources=成员 lt:e: 指针）→ REST 批准
-#                    → 再下一轮批准对账（R-M5-1）归档两原件（版本链 reason
-#                    "upgraded to <semantic_id>"）→ lingtai gen 产物含新规则
-#                    标题与来源 id。
+#                    M30: 政策——upgrade 自动生效（spec §B1，推翻 M5「升级
+#                    永不自动生效」）：semantic 提议直接 active（confidence
+#                    0.6、sources=成员 lt:e: 指针）+ 同轮对账归档两原件
+#                    （版本链 reason "upgraded to <semantic_id>"）+
+#                    memories.approved 事件（pipeline=upgrade）——无 REST
+#                    批准环节 → lingtai gen 产物含新规则标题与来源 id。
 #   3) 归并链        两条近同义语义记忆（正文均含 m5merge 锚点）→ stub 判
 #                    equivalent → M30（spec §B1）等价即并自动执行：早入者
 #                    C 归档（reason "merge: superseded by D"，版本链快照
@@ -105,7 +106,8 @@ rest_add() { # $1=type $2=title $3=body → stdout=新条目 ULID（建为 pendi
     -d "{\"type\":\"$1\",\"title\":\"$2\",\"body\":\"$3\",\"scope\":\"personal:accept\",\"tags\":[\"m5-accept\"]}" \
     | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])'
 }
-approve() { # $1=id：pending→active（REST 纯状态翻转，升级链/归并链共用）
+approve() { # $1=id：pending→active（REST 纯状态翻转；段 1 加权检索/段 3 归并
+            # 链用——段 2 升级链 M30 起自动批准生效，无批准环节）
   curl -sf -o /dev/null -X POST "$URL/api/memories/$1/status" \
     -H 'content-type: application/json' -d '{"status":"active"}'
 }
@@ -290,8 +292,8 @@ print(" ".join(h["id"] for h in hits[:2]))') \
   || { echo "FAIL(1 加权检索): 同分平手下刚访问的 B 应排前（得『${ORDER}』，期望『$B_ID ${A_ID}』）"; exit 1; }
 echo "  同分平手重排：B（刚访问）→ A（从未访问）✓"
 
-# ============ 段 2：升级链（两会话 episodic → pending semantic → 批准 → 对账归档 → gen）============
-echo "== 2) 升级链（跨场景 episodic → 语义升格提议 → 人工批准 → 对账归档）=="
+# ============ 段 2：升级链（M30：跨场景 episodic → 自动批准 + 同轮归档 → gen）============
+echo "== 2) 升级链（跨场景 episodic → 升格自动批准生效 + 同轮对账归档）=="
 # 两个不同 session 各归档一条 transcript（SessionEnd hook 同一服务端路径；
 # capture 按 (machine, session_id) upsert，不同 session = 两行 → 跨场景）
 for S in s1 s2; do
@@ -303,38 +305,14 @@ for S in s1 s2; do
 done
 
 # encode 级（stub 固定回执）→ 两条 active episodic（M30 自动批准生效，
-# spec §B1——Task 1 起 encode 直接产 active + memories.approved 事件，
-# 无 pending 待审段；各带自己 transcript 的 lt:t: 指针）
-episodic_pair_ready() { # ≥2 条 stub 固定标题的 active episodic
+# spec §B1——Task 1 起 encode 直接产 active + memories.approved 事件）；
+# M30 起升级级同 tick 紧随 encode（同轮调度），episodic 的 active 窗口仅
+# 毫秒级——不再轮询 episodic 全集，从自动批准提议的 lt:e: sources 反解
+# 两原件 id（指针解引用即验收面），原件三面（episodic / lt:t: transcript
+# 指针 / 同轮归档）逐件断言
+upgrade_active() { # active semantic（stub 升格标题 + lt:e: 来源指针）在位
   local n
-  n=$(curl -s "$URL/api/memories?type=episodic&status=active" | python3 -c '
-import json, sys
-try:
-    d = json.load(sys.stdin)
-except Exception:
-    print(0); raise SystemExit
-print(sum(1 for m in d if m.get("title") == "灵台M5验收梦稿"))')
-  [ "$n" -ge 2 ]
-}
-wait_for "2 升级链" "encode 产出两条 active episodic（M30 自动批准）" episodic_pair_ready
-ACT=$(curl -s "$URL/api/memories?type=episodic&status=active")
-printf '%s' "$ACT" | grep -q "lt:t:m5-accept:" \
-  || { echo "FAIL(2 升级链): episodic sources 缺 lt:t:m5-accept: transcript 指针"; exit 1; }
-IDS=$(printf '%s' "$ACT" | python3 -c '
-import json, sys
-d = json.load(sys.stdin)
-hits = [m["id"] for m in d if m.get("title") == "灵台M5验收梦稿"]
-print(" ".join(hits))')
-set -- $IDS
-[ "$#" -eq 2 ] \
-  || { echo "FAIL(2 升级链): stub 标题 episodic 应恰 2 条（得 $#: ${IDS}）"; exit 1; }
-E1_ID=$1; E2_ID=$2
-
-# 升级级：BM25 互近邻聚类（两会话同文语料）+ 跨场景资格 + stub 判 upgrade
-# → pending semantic（confidence 0.6、sources=成员 lt:e: 指针）
-upgrade_proposed() { # pending semantic（stub 升格标题 + lt:e: 来源指针）在位
-  local n
-  n=$(curl -s "$URL/api/memories?type=semantic&status=pending" | python3 -c '
+  n=$(curl -s "$URL/api/memories?type=semantic&status=active" | python3 -c '
 import json, sys
 try:
     d = json.load(sys.stdin)
@@ -344,30 +322,56 @@ print(sum(1 for m in d if m.get("title") == "M5升级验收规则"
           and any(s.startswith("lt:e:") for s in m.get("sources", []))))')
   [ "$n" -ge 1 ]
 }
-wait_for "2 升级链" "升级级产出 pending semantic 提议" upgrade_proposed
-S_ID=$(curl -s "$URL/api/memories?type=semantic&status=pending" | python3 -c '
+wait_for "2 升级链" "升级级自动批准产出 active semantic 提议（M30）" upgrade_active
+# 升级级：BM25 互近邻聚类（两会话同文语料）+ 跨场景资格 + stub 判 upgrade
+# → M30: 政策——upgrade 自动生效（spec §B1，推翻 M5「升级永不自动生效」）：
+# 提议直接 active（confidence 0.6）+ 同轮对账归档两原件，无 REST 批准环节。
+# S_ID + 原件 id 反解：active semantic 恰一枚（stub 升格标题）、sources
+# 恰两条 lt:e: 指针
+IDS=$(curl -s "$URL/api/memories?type=semantic&status=active" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 hits = [m for m in d if m.get("title") == "M5升级验收规则"]
 if len(hits) != 1:
     print(""); raise SystemExit
 m = hits[0]
-ok = m.get("confidence") == 0.6 and \
-    sorted(m.get("sources", [])) == sorted(["lt:e:" + i for i in sys.argv[1:3]])
-print(m["id"] if ok else "")' "$E1_ID" "$E2_ID")
-[ -n "$S_ID" ] \
-  || { echo "FAIL(2 升级链): 提议字段不符（confidence 应 0.6、sources 应为成员 lt:e: 指针）"; exit 1; }
-approve "$S_ID" || { echo "FAIL(2 升级链): semantic 提议批准失败"; exit 1; }
+srcs = sorted(m.get("sources", []))
+ok = m.get("confidence") == 0.6 and len(srcs) == 2 and \
+    all(s.startswith("lt:e:") for s in srcs)
+print(" ".join([m["id"]] + [s[len("lt:e:"):] for s in srcs]) if ok else "")')
+set -- $IDS
+[ "$#" -eq 3 ] \
+  || { echo "FAIL(2 升级链): 提议字段不符（应恰一枚 conf 0.6 提议 + 两条 lt:e: 原件指针；得 $#: ${IDS}）"; exit 1; }
+S_ID=$1; E1_ID=$2; E2_ID=$3
 
-# 批准对账（R-M5-1）：下一轮升级级开头把两原件归档（reason upgraded to <id>）
+# 同轮对账（M30）：提议落库与归档间有毫秒级间隙，轮询等待两原件 archived
 originals_archived() { # 两原件均 archived
   [ "$(status_of "$E1_ID")" = "archived" ] && [ "$(status_of "$E2_ID")" = "archived" ]
 }
-wait_for "2 升级链" "批准对账归档两 episodic 原件" originals_archived
+wait_for "2 升级链" "同轮对账归档两 episodic 原件（M30）" originals_archived
 for E in "$E1_ID" "$E2_ID"; do
+  curl -sf "$URL/api/memories/$E" | python3 -c '
+import json, sys
+m = json.load(sys.stdin)
+assert m.get("type") == "episodic", "原件应为 episodic"
+assert any(s.startswith("lt:t:m5-accept:") for s in m.get("sources", [])), \
+    "episodic sources 缺 lt:t:m5-accept: transcript 指针"' \
+    || { echo "FAIL(2 升级链): 原件 $E 应为带 lt:t:m5-accept: 指针的 episodic"; exit 1; }
   curl -s "$URL/api/memories/$E/versions" | grep -q "upgraded to $S_ID" \
     || { echo "FAIL(2 升级链): 原件 $E 版本链缺『upgraded to ${S_ID}』对账落款"; exit 1; }
 done
+# M30：memories.approved 审计事件（pipeline=upgrade）——serve 走 sqlite
+# （$WORK/data/lingtai.db），python3 stdlib 直查 events 表 payload
+python3 - "$WORK/data" "$S_ID" <<'PY' || { echo "FAIL(2 升级链): memories.approved 事件（pipeline=upgrade）缺失"; exit 1; }
+import json, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lingtai.db")
+rows = conn.execute("SELECT payload FROM events WHERE kind = 'memories.approved'").fetchall()
+ok = any(json.loads(r[0]).get("memory_id") == sys.argv[2]
+         and json.loads(r[0]).get("pipeline") == "upgrade"
+         and json.loads(r[0]).get("reason") == "auto: upgrade"
+         for r in rows)
+raise SystemExit(0 if ok else 1)
+PY
 
 # gen 产物：active semantic 入规则文件（标题 + 来源 id）
 LINGTAI_URL=$URL "$BIN" gen --target agents-md --out "$WORK/AGENTS.md" \
@@ -377,7 +381,7 @@ grep -q "$UPGRADE_TITLE" "$WORK/AGENTS.md" \
   || { echo "FAIL(2 升级链): AGENTS.md 缺升格规则标题（${UPGRADE_TITLE}）"; exit 1; }
 grep -q "来源: $S_ID" "$WORK/AGENTS.md" \
   || { echo "FAIL(2 升级链): AGENTS.md 缺来源 id（${S_ID}）"; exit 1; }
-echo "  升级链全通：提议（conf 0.6 + lt:e: 指针）→ 批准 → 对账归档 → gen 收录 ✓"
+echo "  升级链全通：提议（conf 0.6 + lt:e: 指针）→ M30 自动批准 active + 同轮归档 + approved 事件 → gen 收录 ✓"
 
 # ============ 段 3：归并链（M30：等价对 → 早入者自动归档、后入者保留）====
 echo "== 3) 归并链（M30：等价即并——早者 C 自动归档、后入者 D 保持 active）=="
