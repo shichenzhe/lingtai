@@ -498,7 +498,11 @@ impl PgStore {
     /// 持有自检（M20 持锁诊断同款探针谓词）：
     /// `SELECT 1 FROM pg_locks WHERE locktype='advisory' AND objsubid=1
     /// AND (classid::bigint<<32|objid::bigint)=$1`——既探活又验证锁还在
-    /// （连接活但锁被清的极端态同覆盖）。查询 Err **或**零行 → 构造诊断
+    /// （连接活但锁被清的极端态同覆盖）。探针查询以
+    /// `tokio::time::timeout` 10s 封顶（T1 评审 Minor-1）：黑洞分区
+    /// （包静默丢弃无 RST/FIN）下查询永不返回——超时 = 失败，与查询
+    /// Err 同路交 `on_fail`，fail-closed 不被挂起。查询 Err、超时
+    /// **或**零行 → 构造诊断
     /// 文案（split-brain 风险说明 + idle_session_timeout/NAT 排查指引 +
     /// 退出语义）交 `on_fail` 后任务收尾（失败只报一次——生产闭包
     /// `exit(1)` 不返回；测试闭包返回即止）。成功静默零日志（R-M25-2：
@@ -526,28 +530,42 @@ impl PgStore {
                 // 失败收尾后连接可继续被借用（测试路径），不悬挂互斥面
                 let cause = {
                     let mut conn = guard.lock().await;
-                    match sqlx::query_scalar::<_, i32>(
-                        "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
-                         AND objsubid = 1 \
-                         AND (classid::bigint << 32 | objid::bigint) = $1",
+                    // 超时包裹（M25 T1 评审 Minor-1）：黑洞分区（包被
+                    // 静默丢弃，无 RST/FIN——NAT/防火墙状态表清空后的
+                    // 典型态）下探针查询永不返回，fail-closed 会被无限
+                    // 挂起。10s 封顶：超时 = 失败，与查询 Err 同路交
+                    // on_fail（不区分病因——守卫连接此后无论如何不可
+                    // 信；生产即 exit，测试回调后任务收尾，无需复位）。
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        sqlx::query_scalar::<_, i32>(
+                            "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+                             AND objsubid = 1 \
+                             AND (classid::bigint << 32 | objid::bigint) = $1",
+                        )
+                        .bind(SERVE_GUARD_ADVISORY_KEY)
+                        // 双解引用：MutexGuard → PoolConnection →（DerefMut）
+                        // &mut PgConnection——sqlx Executor 的 impl 面（0.8.6
+                        // 无 &'c mut PoolConnection impl，经 Deref 落到连接）
+                        .fetch_optional(&mut **conn),
                     )
-                    .bind(SERVE_GUARD_ADVISORY_KEY)
-                    // 双解引用：MutexGuard → PoolConnection →（DerefMut）
-                    // &mut PgConnection——sqlx Executor 的 impl 面（0.8.6
-                    // 无 &'c mut PoolConnection impl，经 Deref 落到连接）
-                    .fetch_optional(&mut **conn)
                     .await
                     {
                         // 活且持锁（SELECT 1 常量列，有行即持锁）：
                         // 成功静默，零日志（R-M25-2）
-                        Ok(Some(_)) => continue,
+                        Ok(Ok(Some(_))) => continue,
                         // 连接失联（idle_session_timeout/NAT/terminate）——
                         // 探针查询本身失败
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             format!("探针查询失败——守卫连接失联/被掐断：{e:#}")
                         }
+                        // 黑洞分区挂起（Minor-1）：超时即失败，同路 fail-closed
+                        Err(_) => "探针查询超时（10s）——守卫连接疑入黑洞态\
+                              （包被静默丢弃，无 RST/FIN，连接既不可用也\
+                              不可证活）"
+                            .to_string(),
                         // 连接活着但锁不在（锁被清除/会话已换代）
-                        Ok(None) => "锁不在——守卫连接活着但 session advisory lock 已不在\
+                        Ok(Ok(None)) => "锁不在——守卫连接活着但 session advisory lock 已不在\
                               （锁被清除或会话已换代）"
                             .to_string(),
                     }

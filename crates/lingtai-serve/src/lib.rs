@@ -1410,9 +1410,12 @@ mod tests {
         // 15434 容器无 pg_search——tantivy 逃生舱（graph 面与 BM25 通道正交）
         cfg.storage.postgres.bm25_backend = "tantivy".into();
         cfg.storage.postgres.graph_backend = "age".into();
-        // M25：探活任务钉住守卫连接随进程存续（生产语义），且闭包为
-        // exit(1) 不可注入——单测关探活（= guard_probe_secs 逃生舱用法）；
-        // 探活判定逻辑由 lingtai-core 的注入回调用例回归
+        // M25 真用例探活注记（模板，两处同款）：真 PG 用例若尾部
+        // DROP FORCE / 掐断守卫连接——不置 guard_probe_secs = 0 则
+        // 下一拍探活生产闭包 exit(1) 杀掉整个测试进程（闭包不可注入），
+        // 症状是测试进程消失而非断言失败；置 0 = 逃生舱用法，探活
+        // 判定逻辑由 lingtai-core 的注入回调用例回归。本用例尾部虽
+        // 无 DROP，保守同款（探活任务钉守卫连接至进程存续）。
         cfg.storage.postgres.guard_probe_secs = 0;
         let (lt, _kind) = open_lingtai(&cfg).await.expect("AGE open 链全通");
         let sub = lt.graph_neighborhood(&[], 1, None).await.unwrap();
@@ -2055,10 +2058,12 @@ mod tests {
         // M16：15432 容器无 pg_search——显式 tantivy 逃生舱（R-M16-1 前
         // 现状；缺省 pg_search 会在该容器上启动报错）
         cfg.storage.postgres.bm25_backend = "tantivy".into();
-        // M25：探活任务会钉住守卫连接至进程存续——本用例末尾 DROP
-        // DATABASE WITH (FORCE) 掐断该连接后，下一拍探针将触发生产闭包
-        // exit(1) 杀掉整个测试进程；单测关探活（guard_probe_secs 逃生舱
-        // 用法，探活判定逻辑由 lingtai-core 注入回调用例回归）
+        // M25 真用例探活注记（模板，两处同款）：真 PG 用例若尾部
+        // DROP FORCE / 掐断守卫连接——不置 guard_probe_secs = 0 则
+        // 下一拍探活生产闭包 exit(1) 杀掉整个测试进程（闭包不可注入），
+        // 症状是测试进程消失而非断言失败；置 0 = 逃生舱用法，探活
+        // 判定逻辑由 lingtai-core 的注入回调用例回归。本用例末尾即
+        // DROP DATABASE WITH (FORCE) 掐断守卫——正是该形态，必须置 0。
         cfg.storage.postgres.guard_probe_secs = 0;
         cfg.llm.embedding = Some(EmbedCfg {
             base_url: "http://127.0.0.1:9/v1".into(),
