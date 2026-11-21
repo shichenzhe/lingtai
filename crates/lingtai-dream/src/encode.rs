@@ -6,9 +6,11 @@
 //! 逐 owner 读本人水位 → [`Lingtai::store`] 的 `unprocessed_transcripts`
 //! 扫一批（全局签名不动，R-M18-3）→ 按 owner 过滤本人行 → 逐条
 //! （content 截断 24k chars 后）调 LLM → 解析 JSON 数组 → 幂等判重入库
-//! → 推进本人水位、落本人一条 `dream.encode` 事件（payload 带 owner，
-//! additive 键）。M3-1 起 store 数据面经 async trait（`StoreBackend`）
-//! 调用，阻塞池桥接在 SQLite 实现内部。失败分类（brief 步骤 5）：
+//! （M30 起**自动批准生效**：直接 active + 逐条 `memories.approved` 审计
+//! 事件，spec §B1）→ 推进本人水位、落本人一条 `dream.encode` 事件
+//! （payload 带 owner，additive 键）。M3-1 起 store 数据面经 async trait
+//! （`StoreBackend`）调用，阻塞池桥接在 SQLite 实现内部。失败分类
+//! （brief 步骤 5）：
 //! - 单条失败（HTTP 4xx/5xx 响应、JSON 解析失败、条目校验失败）→ 计数跳过，
 //!   **水位仍推进**（坏条不重试）；
 //! - ChatClient 整轮不可达（连接错误，含 DNS）→ 返回 `Err`，**水位不动**，
@@ -42,6 +44,8 @@ use lingtai_core::Lingtai;
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{MemoryStatus, MemoryType, NewEvent, NewMemory, TranscriptRecord};
 use lingtai_core::redact::redact_text;
+
+use lingtai_core::APPROVED_EVENT_KIND;
 
 /// 编码级 system prompt（逐字常量，brief M2-4 指定，勿改动措辞）。
 pub const ENCODE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆编码器。从一段编码 Agent 的会话流水（JSONL）中提炼值得长期记住的隐性经验。
@@ -365,6 +369,27 @@ async fn encode_owner(
                         }
                     }
                     let mem = lt.add(m).await?;
+                    // M30（spec §B1）：自动批准审计事件——每条新记忆逐条照落
+                    // memories.approved（actor=dream，payload 带 pipeline/
+                    // reason `auto:` 前缀，additive 区分人工批准）。事件失败
+                    // 不阻断 encode 主链：warn 即可（沿 dream 容错惯例，与
+                    // spawn 嵌入失败同款处置）
+                    if let Err(e) = lt
+                        .store
+                        .append_event(&NewEvent {
+                            kind: APPROVED_EVENT_KIND.to_string(),
+                            actor: "dream".to_string(),
+                            payload: serde_json::json!({
+                                "memory_id": mem.id,
+                                "pipeline": "encode",
+                                "reason": "auto: encode",
+                            }),
+                        })
+                        .await
+                    {
+                        tracing::warn!(memory_id = %mem.id, error = %e,
+                            "dream encode: append memories.approved failed; encode continues");
+                    }
                     // R-M2-7：spawn 后台嵌入（fire-and-forget）——
                     // embedder 未配置时空转；失败仅 warn，缺行由
                     // `lingtai embed` backfill 补齐
@@ -461,7 +486,8 @@ fn parse_items(raw: &str, scope: &str, source: &str) -> anyhow::Result<Vec<NewMe
             title,
             body: it.body.trim().to_string(),
             confidence: 0.5,
-            status: MemoryStatus::Pending,
+            // M30: 政策——encode 产出直接 active（spec §B1），不再落 pending 人审
+            status: MemoryStatus::Active,
             tags: it.tags,
             sources: vec![source.to_string()],
         };

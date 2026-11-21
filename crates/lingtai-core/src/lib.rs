@@ -69,6 +69,13 @@ const REWRITE_SYS_PROMPT: &str = "你是中文全文检索的查询改写器。�
 /// M14 软失效联动的审计事件 kind（spec §12.10-2）：沿 events 表既有
 /// `<域>.<动作>` 命名风格（dream.encode / dream.audit / … / transcript）。
 const INVALIDATE_EVENT_KIND: &str = "memories.invalidated";
+/// M30（spec §B1）自动批准生效的审计事件 kind：dream 四管道（encode /
+/// merge / upgrade / profile）产出自动批准（status 直接 active 或软删
+/// 归档）时照落，payload 带 pipeline / reason（`auto:` 前缀）/ memory_id
+/// ——additive 区分人工批准（人工经 /review 的裁决不落本事件）。沿
+/// events 表既有 `<域>.<动作>` 命名风格（dream.encode /
+/// memories.invalidated / …）。
+pub const APPROVED_EVENT_KIND: &str = "memories.approved";
 /// 联动失效的系统身份（R-M14-2）：沿 human:/dream/sync: 惯例的 actor
 /// 常量——重捕获是 capture 子系统的机器行为，非人工编辑。
 const INVALIDATE_ACTOR: &str = "capture";

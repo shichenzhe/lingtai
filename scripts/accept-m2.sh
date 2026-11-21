@@ -2,11 +2,14 @@
 # LingTai M2 验收：对应 spec §10 M2 标准（Task 11）。
 # 四段全绿输出 ALL PASS、退出码 0；任一失败立即退出且信息带段落名。
 #   1) T+1 管道      python3 假 LLM stub（R-M2-13）+ dream 调度（schedule_secs=1）：
-#                    capture 一条 transcript → ≥2 轮调度后提炼为 pending episodic，
-#                    GET /api/memories?type=episodic&status=pending 含 stub 固定 title
-#                    且 sources 有 lt:t: 指针
-#   2) 审核闭环      REST POST /status 批准 → /review 出队；再造 conflict →
-#                    /review 矛盾段含 → UI 表单 POST /ui/.../status 裁决 → 详情页 active
+#                    capture 一条 transcript → ≥2 轮调度后提炼为 active episodic
+#                    （M30 自动批准生效，spec §B1），
+#                    GET /api/memories?type=episodic&status=active 含 stub 固定 title
+#                    且 sources 有 lt:t: 指针；events 含 memories.approved（M30）
+#   2) 审核闭环      REST POST /status 造 conflict → /review 矛盾段含 →
+#                    UI 表单 POST /ui/.../status 裁决 → 详情页 active
+#                    （M30：encode 产物自动批准，不进 /review 待审段；
+#                    REST 批准 pending→active 路径由段 3 的 save 语义规则覆盖）
 #   3) gen 产物      CLI save 语义规则 + REST 批准 → lingtai gen --target agents-md
 #                    → 文件含该条 title 与来源 id（gen 只收 semantic/procedural）
 #   4) watch 同步    tempdir A 预写 memories/x.md → watch A（初始对齐 push）→
@@ -70,7 +73,7 @@ cargo build -q -p lingtai-cli
 # title 为固定可断言值；python3 缺失时本段 FAIL（目标环境 macOS/内网 Linux 均有）。
 STUB_TITLE="灵台M2验收梦稿"
 
-echo "== 1) T+1 管道（transcript → dream → pending 记忆）=="
+echo "== 1) T+1 管道（transcript → dream → active 记忆，M30 自动批准）=="
 command -v python3 >/dev/null 2>&1 \
   || { echo "FAIL(1 T+1 管道): 缺 python3（R-M2-13 假 LLM stub 依赖）"; exit 1; }
 cat > "$WORK/llm_stub.py" <<'PY'
@@ -170,12 +173,13 @@ CAP_CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/capture" \
 [ "$CAP_CODE" = "204" ] \
   || { echo "FAIL(1 T+1 管道): capture 非 204（得 $CAP_CODE）"; exit 1; }
 sleep 3 # schedule_secs=1：≥2 轮调度后 stub 必已回执入库
-PEND=$(curl -s "$URL/api/memories?type=episodic&status=pending")
-printf '%s' "$PEND" | grep -q "$STUB_TITLE" \
-  || { echo "FAIL(1 T+1 管道): pending episodic 列表缺 stub 固定 title"; exit 1; }
-printf '%s' "$PEND" | grep -q 'lt:t:' \
+# M30（spec §B1）：encode 产出自动批准生效——列表断言 active 态（原 pending）
+ACT=$(curl -s "$URL/api/memories?type=episodic&status=active")
+printf '%s' "$ACT" | grep -q "$STUB_TITLE" \
+  || { echo "FAIL(1 T+1 管道): active episodic 列表缺 stub 固定 title"; exit 1; }
+printf '%s' "$ACT" | grep -q 'lt:t:' \
   || { echo "FAIL(1 T+1 管道): 记忆 sources 缺 lt:t: transcript 指针"; exit 1; }
-D_ID=$(printf '%s' "$PEND" | python3 -c '
+D_ID=$(printf '%s' "$ACT" | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
 hits = [m["id"] for m in data if m.get("title") == "灵台M2验收梦稿"]
@@ -183,14 +187,43 @@ print(hits[0] if hits else "")')
 [ -n "$D_ID" ] \
   || { echo "FAIL(1 T+1 管道): 未从列表解析出该条 ULID"; exit 1; }
 
-echo "== 2) 审核闭环（REST 批准 / conflict / UI 裁决）=="
-curl -s "$URL/review" | grep -q "$D_ID" \
-  || { echo "FAIL(2 审核闭环): pending 条目未出现在 /review"; exit 1; }
-curl -sf -o /dev/null -X POST "$URL/api/memories/$D_ID/status" \
-  -H 'content-type: application/json' -d '{"status":"active"}' \
-  || { echo "FAIL(2 审核闭环): REST 批准（pending→active）失败"; exit 1; }
+# M30（spec §B1）：自动批准审计——events 里 memories.approved 在场
+#（curl /api/stats 的 events_tail 观测面，m7 脚本同款用法）
+curl -sf "$URL/api/stats" -o "$WORK/stats.json" \
+  || { echo "FAIL(1 T+1 管道): GET /api/stats 非 200"; exit 1; }
+python3 - "$WORK/stats.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+def die(msg):
+    print(f"FAIL(1 T+1 管道): {msg}")
+    raise SystemExit(1)
+tail = d.get("events_tail") or []
+if not any(e.get("kind") == "memories.approved" and e.get("actor") == "dream" for e in tail):
+    die(f"events_tail 缺 memories.approved（actor=dream；得 {tail}）")
+PY
+
+# M30：approved 事件 payload 断言——pipeline=encode / reason=auto: encode /
+# memory_id 指向新条（python3 stdlib 直查 events 表，m8 脚本 sqlite 直查同款）
+python3 - "$WORK/data/lingtai.db" "$D_ID" <<'PY'
+import json, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+rows = conn.execute(
+    "SELECT payload FROM events WHERE kind = 'memories.approved'").fetchall()
+found = [json.loads(r[0]) for r in rows]
+def die(msg):
+    print(f"FAIL(1 T+1 管道): {msg}")
+    raise SystemExit(1)
+if not any(p.get("pipeline") == "encode"
+           and p.get("reason") == "auto: encode"
+           and p.get("memory_id") == sys.argv[2] for p in found):
+    die(f"memories.approved payload 不符（得 {found}）")
+PY
+
+echo "== 2) 审核闭环（REST 造 conflict / UI 裁决）=="
+# M30（spec §B1/B3）：encode 产物自动批准（active）——不进 /review 待审段；
+# REST 批准（pending→active）路径由段 3 的 save 语义规则覆盖（save 仍落 pending）
 if curl -s "$URL/review" | grep -q "$D_ID"; then
-  echo "FAIL(2 审核闭环): 批准后 /review 仍含其 id"; exit 1
+  echo "FAIL(2 审核闭环): M30 自动批准后 /review 待审段仍含其 id"; exit 1
 fi
 curl -sf -o /dev/null -X POST "$URL/api/memories/$D_ID/status" \
   -H 'content-type: application/json' \

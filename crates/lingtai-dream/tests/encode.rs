@@ -99,13 +99,14 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
         }
     );
 
-    // 记忆：episodic / pending / scope=personal:<default_user> / sources 内容寻址
+    // 记忆：episodic / scope=personal:<default_user> / sources 内容寻址
     // （M14，spec §12.10-3：lt:t:<machine>:<session_id>:<hash16>，与行 id/at 无关）
+    // M30: 政策——encode 产出直接 active（spec §B1），不再落 pending 人审
     let mems = lt
         .store
         .list_memories(
             Some(&MemoryType::Episodic),
-            Some(&MemoryStatus::Pending),
+            Some(&MemoryStatus::Active),
             Some("personal:default"),
             10,
             0,
@@ -1157,4 +1158,71 @@ async fn default_owner_lands_in_configured_default_user_scope() {
             .as_deref(),
         Some(b.id.as_str())
     );
+}
+
+// ---- M30（spec §B1）：encode 产出自动批准生效 + memories.approved 审计 ----
+
+/// 直查 events 表的 memories.approved payload（M30；沿 [`dream_encode_payloads`]
+/// 同款只读连接——list_recent_events 不回 payload，需要逐条 payload 断言）。
+fn approved_payloads(data_dir: &std::path::Path) -> Vec<serde_json::Value> {
+    let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT payload FROM events WHERE kind = 'memories.approved' ORDER BY id ASC")
+        .unwrap();
+    stmt.query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .into_iter()
+        .map(|p| serde_json::from_str(&p).unwrap())
+        .collect()
+}
+
+/// （M30，spec §B1）encode 落库即自动批准：新条 status=active，且逐条落
+/// `memories.approved` 审计事件——kind/actor="dream"、payload 带
+/// memory_id=<新条 ULID> / pipeline="encode" / reason="auto: encode"
+/// （additive 区分人工批准）。事件失败不阻断 encode 主链（warn 容错，
+/// sqlite 正常路径恒成功——失败分支由 warn 惯例保证，不另注入故障）。
+#[tokio::test]
+async fn encode_dream_output_auto_approved_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    upsert(&lt, "s-1", r#"[{"role":"user","content":"定下来用 pnpm"}]"#).await;
+
+    let (_s, chat) = chat_returning(
+        r#"[{"title":"选型敲定 pnpm","body":"本仓库统一用 pnpm 管理依赖。","tags":["工程"],"type":"episodic"}]"#,
+    )
+    .await;
+    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false)
+        .await
+        .unwrap();
+    assert_eq!(rep.memories_created, 1);
+
+    // M30: 政策——encode 产出直接 active（spec §B1）
+    let mems = lt
+        .store
+        .list_memories(None, Some(&MemoryStatus::Active), None, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(mems.len(), 1, "自动批准：新条即 active");
+
+    // 事件 kind 常量锁定（跨 task 契约：T3/T4/T5 复用同常量）
+    assert_eq!(lingtai_core::APPROVED_EVENT_KIND, "memories.approved");
+
+    // memories.approved 在场（观测面沿 dream.encode 断言同款：kind + actor）
+    let events = lt.store.list_recent_events(5).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|(_, kind, actor, _)| kind == "memories.approved" && actor == "dream"),
+        "events 表应含 kind=memories.approved、actor=dream：{events:?}"
+    );
+
+    // payload 三面断言（直查 events 表，见 helper 文档）
+    let payloads = approved_payloads(dir.path());
+    assert_eq!(payloads.len(), 1, "每条新记忆恰一条 approved 事件");
+    let p = &payloads[0];
+    assert_eq!(p["memory_id"], mems[0].id, "payload.memory_id 指向新条");
+    assert_eq!(p["pipeline"], "encode");
+    assert_eq!(p["reason"], "auto: encode");
 }
