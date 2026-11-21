@@ -240,7 +240,9 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 ```
 query ──┬─> BM25 分路（M16 单一接线点 Lingtai::bm25_channel）──候选 ids─┐
         │   （M17 可选：LLM 查询改写，[search]                       │
-        │    query_rewrite，缺省关）                                 │
+        │    query_rewrite，缺省关；M27 W3                           │
+        │    query_rewrite_roads="both" 时改写                        │
+        │    产物同喂向量路嵌入输入）                                 │
         │   ├─ bm25_native 后端（pg_search 形态）：                  │
         │   │    tokenize_query 预分词 token 数组 →                  │
         │   │    StoreBackend::bm25_search（||| OR + pdb.score       │
@@ -251,7 +253,10 @@ query ──┬─> BM25 分路（M16 单一接线点 Lingtai::bm25_channel）�
         └─> 向量 knn（pgvector HNSW <=> SQL 下推                     │   + scope（精确/前缀）+ 时间区间
             / sqlite-vec MATCH k 逐候选）──候选─────────────────────┘   （pgvector 侧 WHERE 全下推）
                           ↓
-              RRF 融合：score = 1/(k+rank_bm25) + 1/(k+rank_vec)，k 可配缺省 60
+              RRF 融合：score = w_bm25·1/(k+rank_bm25) + w_vec·1/(k+rank_vec)
+                （k 可配缺省 60；M27 W2 路权 w 缺省 1.0/1.0 等权零漂移，
+                [search] bm25/vec_road_weight——0=该路零贡献、负值钳 0、
+                NaN 报错、inf 合法）
                           ↓
               （可选，M21）图路第三路：graph_weight>0 时两路命中集的 1 跳邻居
               按「最高 ranked 端点 rank+1」派生 rank 经 rrf_add_road 叠加（值仅
@@ -261,13 +266,15 @@ query ──┬─> BM25 分路（M16 单一接线点 Lingtai::bm25_channel）�
                     Δdays 基于 last_accessed_at（检索命中 touch 刷新）
                           ↓
               （可选）Reranker 精排（M26 双形态 format=tei 缺省|cohere）：
-              POST {base}/rerank，响应归位为按 score 降序的 (输入序号, score)
+              POST {base}/rerank，响应归位为按 score 降序的 (输入序号, score)；
+              精排文本缺省 title+\n\n+body（M27 W6 rerank_context="meta"
+              时追加 \n[创建日期] tags: …——给 reranker 时序/标签上下文）
                           ↓
               截断 limit 返回
 ```
 
 - **BM25 分路（M16，spec §12.12-2）**：`StoreBackend` 增 `bm25_native() -> bool` 与 `bm25_search(query_tokens, filter, cap) -> anyhow::Result<Option<Vec<SearchHit>>>`（**None = 无内置通道，门面回落本地 tantivy**——sqlite 恒 false / PG 逃生舱；**Some = 后端承担**——pg_search 形态；**Err = 错误通道**，SQL 失败原样上抛 fail-closed，不吞错降级）。查询串先经 `Indexer::tokenize_query` 预分词（与索引侧 jieba-rs 同源同版本分词器，过滤空白/标点 token——规避 pg_search pdb.jieba 把空格作 token 的污染陷阱）；pg_search 侧预融合过滤（status 归一/scope 精确与尾星前缀/type/created_at 闭区间/行级 ACL 谓词）全部 SQL WHERE 下推（与 knn 同款拼法）；空 token 数组 = 0 命中。写路径零改动（INSERT/UPDATE/DELETE 后索引即时可见）；pg_search 形态下 tantivy 写入全部跳过（`bm25_native()` 门控——add/sync_index/启动重建/update/set_status），同步 M1 契约口 `Lingtai::search` 在该形态对空 tantivy 返回空命中（不再是有服务的检索路径），dream 升级/归并级的相似检索改道 async 门面口 `Lingtai::bm25_search`（Option 已在通道内收敛，sqlite/逃生舱下与同步口逐字节一致）。**跨后端等价口径（R-M16-3 集合级）**：同数据同查询，命中 id 集合等价（中文 OR 语义、四类预融合过滤一致，cargo 测试矩阵锁定）；BM25 分数与排序不要求跨后端逐位一致（RRF 融合只取 rank，分数体系差异在 rank 层吸收）——顺序断言仅限同后端内。pg_search 形态命中无 tantivy 式高亮，snippet 回落 `excerpt_plain`（正文前 100 字纯文本，与向量路命中兜底同源）。
-- **over-fetch CAP** = `min(200, max(30, 3×limit))`：scope/时间过滤在途时两路扩窗，过滤在融合前做，截断语义与 M10 教义一致（极端同分挤占下界内项仍可能被截——窗口式过滤的固有边界，有专测实证扩窗有效性）。
+- **over-fetch CAP** = `min(200, max(recall, 3×limit))`（recall = 两路召回槽位，M27 W1 `[search] hybrid_recall` 缺省 30；无过滤分支裸槽位——显式配置自主）：scope/时间过滤在途时两路扩窗，过滤在融合前做，截断语义与 M10 教义一致（极端同分挤占下界内项仍可能被截——窗口式过滤的固有边界，有专测实证扩窗有效性）。
 - 降级：无 `[llm.embedding]` → 纯 BM25；无 reranker → 不精排；向量维度须与模型一致（`dims` 缺省 1024）。
 - **explain**：`/api/search?explain=1` 每条命中附 `{bm25_rank?, vec_rank?, graph_rank?, rrf, recency_boost?, confidence_w, final}`（降级路缺哪路字段就缺失；恒等式 final=rrf×(1+boost+w_c×conf) 测试锁定）。REST-only 可选参数。
 - **检索图路（M21，spec §12.17，R-M21-3/4）**：`[search] graph_weight` 缺省 0 = 图路段整体短路（零额外查询零额外加载，检索路径逐字节不变）；**值仅开关语义——>0 即开（0.01 与 100.0 行为相同），值不缩放贡献**（RRF 各路同构 `1/(k+rank)`，连续缩放无 eval 证据支持，M12 教训）。开启时（且两路命中并集非空）对命中集取 1 跳邻居（`edges_for` 递归 CTE 下推，双后端等价；查询失败仅 warn 跳过图路），邻居按「最高 ranked 端点 rank+1」派生 rank 排成第三路叠加（`rrf_add_road`，同分按 id 升序；已在两路召回中者分数累加不重复占槽）；**浮现 fail-closed**——邻居须过行级 ACL（M10 ScopeView）+ 时间谓词（M13）+ 候选在场，不可见邻居不贡献不外泄不占序位。**边级门槛（M22，spec §12.18，R-M22-2）**：`[search] edge_weight_floor`（缺省 0.0 = 不过滤，图路现状逐字节零漂移）与 `graph_weight` 两门串联（graph_weight 开图路、floor 筛边）——过滤链**首道**边级淘汰 weight < floor 的边（被淘汰邻居不贡献、不进 explain `graph_by_id`，先于 ACL/时间窗判定）；值域 [0,1]，**> 1 合法 = 图路等价全关**（表级 CHECK 保证 weight ≤ 1）；纯门不缩放（按 weight 连续调制贡献需矩阵证据，递延）。边表空 = 等价关闭；**纯 BM25 降级路（无 embedder/嵌入失败）无图路**——图路种子需两路召回集。explain additive `graph_rank`（派生 rank；图路关/无边证据时字段不出现，键隔离）。边表 `weight` 字段自 M22 起有检索面消费方（edge_weight_floor 门式消费——M21 终审「weight 未消费」闭合；按 weight 缩放贡献仍递延矩阵证据）。边由 dream link pass 生产（§7），收益正读数依赖先产边；eval A/B 经 `LINGTAI_EVAL_EXTRA_TOML` 注入本键（README「记忆图谱」节有命令示例与运维注记——向量缺行时 link pass 每轮重扫重复 LLM 确认，先 backfill 再开图路）。
@@ -280,6 +287,8 @@ query ──┬─> BM25 分路（M16 单一接线点 Lingtai::bm25_channel）�
 - 权重全关（0/0）是 eval 全局最优，但冻结的 accept-m5 §1 断言"缺省 recency 加权在位"→ 取冻结兼容域内最优 **0.1/0**（R-M12-5）。
 - **w_c 是实测有害因子**：0.1 即压词法 recall@5 至 ~0.84。
 - **k×权重交互**：k=600 + 0.2/0.2 时 R@5 塌到 ~0.41；单独 k=1/600 在权重全关下无影响。改参数用 eval 同 seed A/B（`LINGTAI_EVAL_EXTRA_TOML` 注入 `[search]` 段）。
+
+M27 校准键（A 组 LOCOMO 实验后收编，缺省全部 = 现状逐字节零漂移）：`bm25_road_weight=1.0` / `vec_road_weight=1.0`（W2 RRF 路权——融合分 = `w_bm25·1/(k+rank_bm25) + w_vec·1/(k+rank_vec)`；0 = 该路零贡献〔条目仍入池分恒 0〕，负值钳 0，NaN 启动报错，inf 合法〔该路独大〕）、`rerank_context="plain"`（W6——"meta" 精排文本追加 `\n[YYYY-MM-DD] tags: a,b`，嵌入写入格式不动〔改它使存量向量失效〕，未知值 TOML 解析即拒）、`query_rewrite_roads="bm25"`（W3——"both" 改写产物同喂向量路〔原查询废弃〕；改写器缺席/失败回落时 both ≡ 缺省）、`hybrid_recall=30`（W1 两路召回条数，0 钳 1；A 组实证 30→100 双臂负收益——缺省 30 获实证背书，键留作扫参逃生舱）；另有 `rerank_top=20`（M26 follow-up 精排窗口，A 组实证 20→50 零差异——精排窗不是瓶颈）。A 组注记全文见 README「混合检索与向量召回」节。
 
 ### 6.3 时间过滤（M13）
 
@@ -477,6 +486,12 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 | `search.query_rewrite` | false | M17 BM25 路查询改写（双重闸：需 `[llm.chat]` 在场；失败回落原查询；向量路不变） |
 | `search.graph_weight` | 0.0 | M21 检索图路开关——**值仅开关语义：>0 即开（0.01 与 100.0 行为相同），不缩放贡献**；0=图路段整体短路零漂移 |
 | `search.edge_weight_floor` | 0.0 | M22 图路边级门槛——值域 [0,1]：0=不过滤（缺省零漂移）、>0 过滤链首道淘汰 weight<floor 的边（被淘汰邻居不进 explain）；**>1 合法=图路等价全关**；纯门不缩放（缩放递延矩阵证据） |
+| `search.rerank_top` | 20 | M26 follow-up 精排窗口：融合序前 N 条送 reranker；0 钳 1；A 组实证 20→50 零差异（r@20 噪声级）——精排窗不是瓶颈，r@20 天花板在召回并集覆盖率/嵌入模型极限 |
+| `search.bm25_road_weight` | 1.0 | M27 W2 RRF BM25 路权重：融合分 = `w_bm25·1/(k+rank_bm25) + w_vec·1/(k+rank_vec)`；0=该路零贡献（条目仍入池分恒 0，不剔除）；负值钳 0；NaN 启动报错；inf 合法（该路独大）；缺省 1.0/1.0 等权=现状零漂移 |
+| `search.vec_road_weight` | 1.0 | M27 W2 RRF 向量路权重（语义同 bm25_road_weight；图路第三路恒不加权——缩放递延证据） |
+| `search.rerank_context` | `plain` | M27 W6 精排文本上下文：`plain`=title+\n\n+body 嵌入文本形态（现状零漂移）/ `meta`=追加 `\n[YYYY-MM-DD] tags: a,b`（tags 空止于 `]`——时序查询判新旧）；嵌入写入格式不动；未知值 TOML 解析即报错 |
+| `search.query_rewrite_roads` | `bm25` | M27 W3 查询改写喂哪几路：`bm25`=只喂 BM25 路、向量路吃原查询（M17 现状零漂移）/ `both`=改写产物同喂向量路（原查询废弃）；改写器缺席/失败回落时 both≡缺省；未知值 TOML 解析即报错 |
+| `search.hybrid_recall` | 30 | M27 W1 两路召回条数：0 钳 1；过滤在场 over-fetch 窗受 CAP 200 钳 `min(200, max(recall, 3×limit))`，无过滤分支裸槽位（显式配置自主）；A 组实证 30→100 双臂负收益——缺省 30 获实证背书，键留作扫参逃生舱 |
 
 服务端缺省 sqlite；**团队部署模板 `config.server.example.toml`**（PG 三件套前提：服务端装 pgvector + 缺省模式下 pg_search（≥ 0.25 + `shared_preload_libraries`，三形态部署见 §14/README），缺失启动报错；部署机 PATH 有 pg_dump，缺失 warn）。
 
