@@ -637,17 +637,19 @@ mod tests {
         // 官方 evidence 组内重复（实测 conv-50-s4-t5 双现）——gold 保序
         // 去重，产物过 eval 加载器组内重复校验
         let raw = serde_json::to_string(&serde_json::json!([{
-            "sample_id": "conv-dup", "conversation": {
-                "1": [{"dia_id": "a", "speaker": "X", "text": "第一轮"}],
-                "2": [{"dia_id": "a", "speaker": "Y", "text": "第二轮"}]
+            "sample_id": "conv-dup",
+            "conversation": {
+                "session_1": [{"dia_id": "D1:1", "speaker": "X", "text": "第一轮"}],
+                "session_2": [{"dia_id": "D2:1", "speaker": "Y", "text": "第二轮"}]
             },
             "qa": [{
                 "question": "问了什么？", "answer": "两轮",
-                "evidence": ["a", "a"], "category": 1
+                "evidence": ["D1:1", "D1:1"], "category": 1
             }]
         }]))
         .unwrap();
-        let (out, _) = convert_locomo(&raw).unwrap();
+        let (out, st) = convert_locomo(&raw).unwrap();
+        assert_eq!(st.queries, 1, "查询不应被跳过：{st:?}");
         let q = &out.queries[0];
         assert_eq!(q.gold.len(), 1, "重复 evidence 应保序去重为单 gold");
     }
