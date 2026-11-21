@@ -400,7 +400,7 @@ LINGTAI_EVAL_EXTRA_TOML=$'[search]\ngraph_weight = 0.5\n\n[dream]\nschedule_secs
   --embedding-url http://127.0.0.1:11434/v1 --embedding-model bge-m3 > /tmp/g-on.json
 ```
 
-注记：①合成语料无显式关联结构，图路收益依赖 link pass 从 knn 近邻自举边（把「向量近邻」显式化为跨查询可见的边），**真基线矩阵实跑挂人工待办**——上列命令链即人工执行入口，两侧 recall@k / MRR 差值为判据；②评测窗内边逐步落库（首查询时边集可能未满），A/B 是方向性对比非严格同边集对照（严格对照需 eval 预热边集，递延）；③规则边无 LLM 成本，`sim_floor` 调低可提高边密度。
+注记：①合成语料无显式关联结构，图路收益依赖 link pass 从 knn 近邻自举边（把「向量近邻」显式化为跨查询可见的边）；**2026-11-21 矩阵实跑结论：开臂负收益**（r@5 0.835→0.740，paraphrase 子集 -40%——knn 自举边在此类语料上是噪声放大器，跨簇弱相关假边拉低 top-k）——生产缺省 0（关）为实证背书，`edge_weight_floor` 高门救回实验留后续；②评测窗内边逐步落库（首查询时边集可能未满），A/B 是方向性对比非严格同边集对照（严格对照需 eval 预热边集，递延）；③规则边无 LLM 成本，`sim_floor` 调低可提高边密度。
 
 **运维注记（先回填向量，再开图路）**：无向量屏障语义下，**向量缺行时屏障上方的已处理记忆每轮重扫**——已获 LLM 确认的种子每轮重复 LLM 确认调用与 `dream.link` 事件落库（边本身幂等全换不重复，但 LLM 开销与事件条数随轮次累积）。存量库升级到 M21 后先回填向量（`lingtai embed`，或 `POST /api/admin/embed-backfill`——add 内联嵌入失败漏掉的行由此补齐），屏障消失后重复扫描停，再开 `[search] graph_weight` 收图路收益。另有**升级首扫 LLM 突发**：`[dream.link]` 缺省 `top_n = 8` 即开——chat 与 embedding 同时在场的存量部署升级后**首个 dream 轮**会对全量存量候选跑一遍 LLM 确认（幂等一次性，此后水位接管）；不接受该一次性开销可将 `[dream.link] top_n` 置 `0`（零候选 = link pass 空转关停，边表维持现状）。
 
