@@ -33,7 +33,7 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, anyhow};
 
-use crate::backend::{ReplaceKind, ScopeView, StoreBackend, TranscriptUpsert, VersionRow};
+use crate::backend::{NewEdge, ReplaceKind, ScopeView, StoreBackend, TranscriptUpsert, VersionRow};
 use crate::index::{HitExplain, Indexer, MemFilter, SearchHit};
 use crate::model::{Memory, MemoryStatus, NewEvent, NewMemory, NewTranscript, TranscriptRecord};
 use crate::sqlite::SqliteStore;
@@ -130,6 +130,12 @@ pub struct Lingtai {
     /// 同时注入 store 的边写同步钩子 + 启动 rebuild 一次）。读取时克隆
     /// 快照，不跨 await 持锁（embedder 同款纪律）。
     graph: RwLock<Arc<dyn graph::GraphBackend>>,
+    /// 跨服务边镜像槽（M24，spec §12.20，R-M24-1）：serve open 链
+    /// `graph_backend = "neo4j"` 分支注入 [`graph::Neo4jGraph`]（与
+    /// graph 槽同链成对）；缺省 None = 纯表写零镜像零漂移
+    /// （[`Lingtai::replace_edges`] 直通 store）。读取克隆快照，不跨
+    /// await 持锁。
+    edge_mirror: RwLock<Option<Arc<dyn graph::EdgeMirrorHook>>>,
 }
 
 impl Lingtai {
@@ -249,6 +255,9 @@ impl Lingtai {
             // M23：图谱查询面缺省 RelationalGraph（挂本 store——表即图，
             // 零新 SQL 零漂移；age 配置时由 open 链替换）
             graph: RwLock::new(Arc::new(graph::RelationalGraph::new(store))),
+            // M24：边镜像缺省 None（neo4j 配置时由 open 链注入——纯表写
+            // 路径零额外动作零漂移）
+            edge_mirror: RwLock::new(None),
         })
     }
 
@@ -580,6 +589,43 @@ impl Lingtai {
     /// （RelationalGraph 恒挂，SQLite/PG 通用）。
     pub fn set_graph_backend(&self, backend: Arc<dyn graph::GraphBackend>) {
         *self.graph.write().unwrap() = backend;
+    }
+
+    /// 注入跨服务边镜像钩子（M24，spec §12.20）：serve open 链
+    /// `graph_backend = "neo4j"` 分支注入 [`graph::Neo4jGraph`]（与
+    /// [`Self::set_graph_backend`] 同链成对）。缺省不调用（None = 纯表
+    /// 写零镜像——M24 前行为逐字节不变）。
+    pub fn set_edge_mirror(&self, mirror: Arc<dyn graph::EdgeMirrorHook>) {
+        *self.edge_mirror.write().unwrap() = Some(mirror);
+    }
+
+    /// 同 src 边集全换（M24 门面口，dream link pass 等写边的生产路径收
+    /// 口于此）：表写（[`StoreBackend::replace_edges`]，**恒为源**
+    /// R-M23-2）成功提交后分派跨服务图镜像（[`graph::EdgeMirrorHook`]，
+    /// R-M24-1——Neo4jGraph 实现）。
+    /// - AGE 模式不走本口的镜像段：其图同步是 store 事务内嵌钩子
+    ///   （[`crate::pg::EdgeSyncHook`]，同生共死强一致），本口镜像槽为
+    ///   None——两钩子互斥由 open 链的 graph_backend 分派保证；
+    /// - 镜像失败 **warn 不回滚不报错**（表已提交恒为源；镜像允许暂时
+    ///   落后，serve 启动 rebuild 全量收敛——最终一致，spec §12.20）；
+    /// - 镜像槽 None = 纯表写直通（与 M24 前直调 store.replace_edges
+    ///   等价，缺省路径零漂移）。
+    pub async fn replace_edges(&self, src_id: &str, edges: &[NewEdge]) -> Result<()> {
+        self.store.replace_edges(src_id, edges).await?;
+        let mirror = self.edge_mirror.read().unwrap().clone();
+        if let Some(mirror) = mirror {
+            if let Err(e) = mirror.after_edges_committed(src_id, edges).await {
+                // 防御面：Neo4jGraph 实现自消化（warn + 计数后返回 Ok，
+                // 见其 after_edges_committed）；外来实现漏消化时兜底 warn
+                //（表已提交，任何失败都不可也不需回滚）
+                tracing::warn!(
+                    error = %e,
+                    memory_id = %src_id,
+                    "边镜像钩子失败（表写已提交恒为源，不回滚——R-M24-1）"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// 图谱邻域查询（M23，spec §12.19，`GET /api/graph` 的核心面）：

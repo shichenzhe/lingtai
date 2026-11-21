@@ -37,6 +37,9 @@ csv = "1.4"
 notify = "8"
 notify-debouncer-full = "0.5"
 async-trait = "0.1"
+# M24（spec §12.20，R-M24-6）：Neo4j bolt 驱动——GraphBackend 第三实现
+# Neo4jGraph 的连接面（原生参数绑定，无转义拼接注入面）
+neo4rs = "0.8"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "json"] }
 rmcp = { version = "0.6", features = ["server", "client", "transport-child-process", "transport-io", "transport-streamable-http-server"] }
 lingtai-core = { path = "crates/lingtai-core" }

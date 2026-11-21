@@ -22,6 +22,7 @@ reqwest.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 sqlx.workspace = true
+neo4rs.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

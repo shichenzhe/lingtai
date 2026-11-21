@@ -375,7 +375,10 @@ async fn link_owner(
                 }),
             })
             .collect();
-        lt.store.replace_edges(&seed.id, &edges).await?;
+        // M24：门面口收口——表写后分派跨服务图镜像（neo4j 配置时）；
+        // 镜像槽 None 时纯表写直通（M24 前行为等价）；AGE 模式图同步
+        // 在 store 事务内嵌（本口镜像段空转），两路互斥由 open 链保证
+        lt.replace_edges(&seed.id, &edges).await?;
         tracing::debug!(memory_id = %seed.id, owner, edges = edges.len(),
             "dream link: neighbor set replaced");
     }

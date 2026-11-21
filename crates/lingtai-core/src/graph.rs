@@ -16,6 +16,18 @@
 //!   （[`crate::backend::canonical_edge`]，字典序小者为 src）定向存储，
 //!   匹配经无向变长路径 `*1..{hops}`——与 edges_for 递归 CTE 的双端
 //!   展开语义等价（等价性由双容器用例锁定）。
+//! - [`Neo4jGraph`]（M24，spec §12.20）：Neo4j bolt 驱动（neo4rs）的
+//!   第三实现——**专业图数据库首例接入**，兑现 M23 适配层「接专业图库
+//!   = 加实现」承诺。与 AGE 两处级别差异（spec §12.20 明示）：①一致性
+//!   ——AGE 与业务表同库同事务（表图同生共死强一致）；Neo4j 跨进程无
+//!   跨库事务，replace_edges 表写提交后经 [`EdgeMirrorHook`] 异步镜像，
+//!   失败 warn + 计数不回滚（表恒为源，启动 rebuild 收敛——最终一致）；
+//!   ②参数面——openCypher（AGE）无参数绑定通道（文本转义拼接），
+//!   Neo4j 原生 Cypher 全程 `$param` 绑定（注入结构性闭死，R-M24-4）。
+//!   元数据自表装配沿 M23 T2 架构（R-M24-3）：Cypher 只供拓扑，
+//!   title/scope/type/status 实时自 [`StoreBackend::memories_by_ids`]
+//!   装配——图后端持 store 引用而非直连 SQL（与 AgeGraph 持 PG 池同构，
+//!   且天然跨 sqlite/PG 两存储——图后端与存储后端解耦首例，R-M24-2）。
 //!
 //! 同步链（R-M23-2）：AGE 模式下 `memory_edges` 写路径
 //! （[`crate::backend::StoreBackend::replace_edges`]）事务内追加图同步
@@ -34,10 +46,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
-use crate::backend::{Edge, StoreBackend, canonical_edge};
+use crate::backend::{Edge, NewEdge, StoreBackend, canonical_edge};
 
 /// 表侧顶点元数据（id → (title, scope, type, status)）——pg.rs 写路径
 /// （sync/rebuild/hook）与 AGE 顶点 SET 子句共用。
@@ -259,18 +272,23 @@ pub enum GraphBackendKind {
     /// AGE openCypher 镜像（PG 专用；扩展在场 + 显式开启，缺席启动
     /// 明确报错不静默回落——R-M23-5）。
     Age,
+    /// Neo4j bolt 镜像（M24，spec §12.20，R-M24-2）：跨服务图引擎——
+    /// 与存储后端解耦（sqlite/PG 库 + Neo4j 图均合法组合）；连不上
+    /// 启动明确报错不静默回落（同 R-M23-5 口径）。
+    Neo4j,
 }
 
 impl GraphBackendKind {
-    /// 配置字符串解析：`"relational"`（缺省）| `"age"`；未知取值明确
-    /// 报错（错误文案列出合法域）。
+    /// 配置字符串解析：`"relational"`（缺省）| `"age"` | `"neo4j"`；
+    /// 未知取值明确报错（错误文案列出合法域）。
     pub fn parse(s: &str) -> Result<Self> {
         match s {
             "relational" => Ok(Self::Relational),
             "age" => Ok(Self::Age),
+            "neo4j" => Ok(Self::Neo4j),
             other => Err(anyhow::anyhow!(
-                "graph_backend = {other:?} 未知（合法域 \"relational\" | \"age\"，\
-                 M23 spec §12.19——不静默回退缺省）"
+                "graph_backend = {other:?} 未知（合法域 \"relational\" | \"age\" | \"neo4j\"，\
+                 M23 spec §12.19 / M24 spec §12.20——不静默回退缺省）"
             )),
         }
     }
@@ -366,6 +384,365 @@ impl crate::pg::EdgeSyncHook for AgeGraph {
         edges: &[crate::backend::NewEdge],
     ) -> Result<()> {
         crate::pg::age_sync_replace_edges(conn, src_id, edges).await
+    }
+}
+
+/// M24（spec §12.20，R-M24-1）：跨服务边镜像钩子——replace_edges 表写
+/// **提交成功后**的图同步分派接口。与 AGE 的 [`crate::pg::EdgeSyncHook`]
+/// （事务内嵌、表图同生共死强一致）相对：Neo4j 跨进程无跨库事务，本
+/// 钩子由门面（[`crate::Lingtai::replace_edges`]）在表提交后调用；失败
+/// 语义 = **warn + 计数不回滚**（表恒为源 R-M23-2 纪律；镜像允许暂时
+/// 落后，serve 启动 [`GraphBackend::rebuild_graph`] 全量收敛）——即
+/// 「同事务强一致（AGE）vs 最终一致 + 重启收敛（Neo4j）」的级别分野
+/// 由本接口定型（spec §12.20）。
+#[async_trait::async_trait]
+pub trait EdgeMirrorHook: Send + Sync {
+    /// `edges` 为本批全换后的新边集（与 EdgeSyncHook 同口径：canonical
+    /// 归一前的入参原样，钩子内自行归一）；空批 = 纯删形态。返回 Err =
+    /// 调用方（门面）兜底 warn（仍不回滚表——表已提交）。
+    async fn after_edges_committed(&self, src_id: &str, edges: &[NewEdge]) -> Result<()>;
+}
+
+/// Neo4j 连接 URI 脱敏（M24，R-M24-2）：userinfo（neo4j://user:pass@host
+/// 形态）替换为 `***`——密码不随 anyhow 错误链进日志/告警（PgStore
+/// `redact_dsn` 的同款纪律）。无 userinfo 原样返回。
+pub(crate) fn redact_neo4j_uri(uri: &str) -> String {
+    match uri.split_once("://") {
+        Some((scheme, rest)) => match rest.rsplit_once('@') {
+            Some((_userinfo, host)) => format!("{scheme}://***@{host}"),
+            None => uri.to_string(),
+        },
+        None => uri.to_string(),
+    }
+}
+
+/// Neo4j 边集 MERGE 语句（M24，sync_edges / rebuild / 镜像共用）：
+/// canonical 归一后定向 MERGE 端点与边 + SET 属性——值全经 `$rows`
+/// 绑定（src/dst/w/rs 无一拼接），幂等 upsert。
+const CYPHER_MERGE_EDGE_SET: &str = "UNWIND $rows AS row \
+     MERGE (a:Memory {id: row.src}) \
+     MERGE (b:Memory {id: row.dst}) \
+     MERGE (a)-[r:RELATES]->(b) \
+     SET r.weight = row.w, r.reason = row.rs";
+
+/// 边批 → Cypher 参数行（原生绑定的构造面）：canonical 归一定向 +
+/// HashMap<String, BoltType>（Bolt 值域原生承载 String/f64——引号/
+/// 反斜杠/`$`/非 ASCII 皆为参数值，无词法转义参与，R-M24-4）。
+fn edge_param_rows(batch: &[Edge]) -> Vec<HashMap<String, neo4rs::BoltType>> {
+    batch
+        .iter()
+        .map(|e| {
+            let (s, d) = canonical_edge(&e.src_id, &e.dst_id);
+            let mut row = HashMap::with_capacity(4);
+            row.insert("src".to_string(), neo4rs::BoltType::from(s));
+            row.insert("dst".to_string(), neo4rs::BoltType::from(d));
+            row.insert("w".to_string(), neo4rs::BoltType::from(e.weight));
+            row.insert("rs".to_string(), neo4rs::BoltType::from(e.reason.clone()));
+            row
+        })
+        .collect()
+}
+
+/// Neo4jGraph：Neo4j 图谱面（M24，spec §12.20——GraphBackend 第三实现，
+/// 专业图数据库首例）。
+///
+/// 持 [`neo4rs::Graph`]（bolt 连接池，惰性建连——attach 探测见下）+
+/// `Arc<dyn StoreBackend>`（元数据自表装配与 rebuild 全量读源，
+/// R-M24-3：与 AgeGraph 持同库 PG 池同构；跨 sqlite/PG 通用——图后端
+/// 与存储后端解耦首例）+ 镜像失败计数（[`Self::mirror_failure_count`]，
+/// R-M24-1 可观测面——/api/stats 冻结不动，计数经结构体方法暴露）。
+///
+/// 语句面纪律：**全程原生参数绑定 `$param`**（id/weight/reason/种子列
+/// 表无一拼接——注入结构性闭死，R-M24-4；与 AGE 的转义拼接通道相对）。
+/// 唯一例外：变长路径深度 `*1..{hops}` 的 hops 位不可绑参数（Neo4j
+/// 语法限制）——hops 已由 [`ensure_graph_hops`] 钳 1..=2，按白名单值
+/// 分派两条字面语句（1/2），无用户数据进文本。写路径经 `start_txn`
+/// 显式事务（neo4rs `Graph::run` 对连接失败按 transient 无限退避至
+/// 60s——事务路径单发不重试，死端口快败；镜像「删触达 + 建新集」同
+/// 事务原子）。读路径经 `Graph::execute`（瞬态自动重试，只读无副作用）。
+///
+/// 顶点 label `Memory` 属性 `{id}`（拓扑锚——元数据不进图，读侧实时
+/// 装配自表）；边 label `RELATES` 属性 `{weight,reason}`；无向边按
+/// canonical 存储序定向存储（与 AGE 同构）。
+#[derive(Clone)]
+pub struct Neo4jGraph {
+    graph: neo4rs::Graph,
+    store: Arc<dyn StoreBackend>,
+    /// 镜像失败计数（Arc 共享：克隆体——驱动与计数同为共享语义——观察
+    /// 同一计数器，open 链注入的实例与运维侧克隆读数一致）。
+    mirror_failures: Arc<AtomicU64>,
+}
+
+/// Debug：驱动/store 句柄无意义面不打，只报失败计数（测试断言与
+/// 日志排查的实际观测面）。
+impl std::fmt::Debug for Neo4jGraph {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Neo4jGraph")
+            .field("mirror_failures", &self.mirror_failure_count())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Neo4jGraph {
+    /// 连接 + 探测（open 链 `graph_backend = "neo4j"` 分支入口）：
+    /// neo4rs 池**惰性建连**（构造成功 ≠ 服务可达），故以 `start_txn`
+    ///（BEGIN 一次往返，不重试）逼出真实握手——连不上**明确报错**
+    /// （R-M24-2：文案点名配置键 + 脱敏 uri，不静默回落 relational）。
+    pub async fn attach(
+        uri: &str,
+        user: &str,
+        password: &str,
+        store: Arc<dyn StoreBackend>,
+    ) -> Result<Self> {
+        let graph = neo4rs::Graph::new(uri, user, password)
+            .await
+            .with_context(|| format!("create neo4j pool at {}", redact_neo4j_uri(uri)))?;
+        graph
+            .start_txn()
+            .await
+            .with_context(|| {
+                format!(
+                    "graph_backend = \"neo4j\" 但连接失败（R-M24-2：明确报错退出，\
+                     不静默回落 relational）。检查 [storage.graph.neo4j] \
+                     uri/user/password（{}）与 Neo4j 服务可达性（bolt 端口，\
+                     缺省 7687）",
+                    redact_neo4j_uri(uri)
+                )
+            })
+            .map(drop)?;
+        Ok(Self::from_graph(graph, store))
+    }
+
+    /// 由已就绪驱动构造（attach 内部用；测试夹具的死端口注入面——池
+    /// 惰性建连使「构造成功 + 后续语句必败」可组合，失败容错用例借此
+    /// 免容器停启）。
+    pub(crate) fn from_graph(graph: neo4rs::Graph, store: Arc<dyn StoreBackend>) -> Self {
+        Self {
+            graph,
+            store,
+            mirror_failures: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// 镜像同步失败计数（M24，R-M24-1：warn 之外的定量可观测面——
+    /// /api/stats 五键冻结不动，计数经本口暴露；serve 日志与运维排查用）。
+    pub fn mirror_failure_count(&self) -> u64 {
+        self.mirror_failures.load(Ordering::Relaxed)
+    }
+
+    /// sync_edges 的语句面（公共逻辑抽出供 rebuild 复用）：单语句
+    /// UNWIND 批 MERGE（Neo4j 原生 MERGE+SET 无 AGE rc0 的静默丢 SET
+    /// 坑）。
+    async fn merge_edges_stmt(&self, batch: &[Edge]) -> Result<()> {
+        debug_assert!(!batch.is_empty());
+        let q = neo4rs::query(CYPHER_MERGE_EDGE_SET).param("rows", edge_param_rows(batch));
+        let mut txn = self
+            .graph
+            .start_txn()
+            .await
+            .context("begin tx for Neo4j sync_edges")?;
+        txn.run(q)
+            .await
+            .context("Neo4j sync_edges (UNWIND MERGE upsert)")?;
+        txn.commit().await.context("commit Neo4j sync_edges")?;
+        Ok(())
+    }
+
+    /// replace_edges 的镜像同步（[`EdgeMirrorHook`] 的执行面）：与表侧
+    /// 「全换」语义对齐——删种子触达边（无向匹配，canonical 序下 src
+    /// 可落在任一侧）+ 建新边集，**同一事务原子**（无删后建前的中间
+    /// 可见态）。
+    async fn mirror_replace(&self, src_id: &str, edges: &[NewEdge]) -> Result<()> {
+        let mut txn = self
+            .graph
+            .start_txn()
+            .await
+            .context("begin tx for Neo4j edge mirror")?;
+        txn.run(
+            neo4rs::query("MATCH (a:Memory {id: $src})-[r:RELATES]-(b) DELETE r")
+                .param("src", src_id),
+        )
+        .await
+        .with_context(|| format!("Neo4j mirror: delete touching edges of {src_id}"))?;
+        if !edges.is_empty() {
+            let batch: Vec<Edge> = edges
+                .iter()
+                .map(|e| Edge {
+                    src_id: src_id.to_string(),
+                    dst_id: e.dst_id.clone(),
+                    weight: e.weight,
+                    reason: e.reason.clone(),
+                    created_at: chrono::Utc::now(),
+                })
+                .collect();
+            txn.run(neo4rs::query(CYPHER_MERGE_EDGE_SET).param("rows", edge_param_rows(&batch)))
+                .await
+                .context("Neo4j mirror: merge new edge set")?;
+        }
+        txn.commit().await.context("commit Neo4j edge mirror")?;
+        Ok(())
+    }
+
+    /// 清空图内 Memory 顶点（测试夹具用；rebuild 自带清空——本口独立
+    /// 暴露供夹具）。
+    #[cfg(test)]
+    pub(crate) async fn wipe_for_test(&self) -> Result<()> {
+        let mut txn = self.graph.start_txn().await.context("begin tx for wipe")?;
+        txn.run(neo4rs::query("MATCH (n:Memory) DETACH DELETE n"))
+            .await
+            .context("Neo4j wipe graph (test fixture)")?;
+        txn.commit().await.context("commit Neo4j wipe")?;
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl GraphBackend for Neo4jGraph {
+    async fn graph_neighborhood(
+        &self,
+        seed: &[String],
+        hops: u32,
+        only_scope: Option<&str>,
+    ) -> Result<SubGraph> {
+        ensure_graph_hops(hops)?;
+        if seed.is_empty() {
+            return Ok(SubGraph::default());
+        }
+        // hops 白名单字面量分派（1/2 两语句）：Neo4j 参数绑定不支持路径
+        // 深度位（`*1..$n` 语法错误）——hops 已钳 1..=2，字面插值无数据面
+        let path = match hops {
+            1 => "*1..1",
+            _ => "*1..2",
+        };
+        let cypher = format!(
+            "MATCH (a:Memory) WHERE a.id IN $ids \
+             MATCH (a)-[rels:RELATES{path}]-(b:Memory) \
+             UNWIND rels AS e \
+             RETURN startNode(e).id AS s, endNode(e).id AS d, e.weight AS w, e.reason AS r"
+        );
+        // 种子列表原生绑定：任意串（引号/反斜杠/$/非 ASCII）皆值参数，
+        // 白名单外 seed 自然无匹配空集不报错——与 AGE 的 R-M23-9 白名单
+        // 空集语义等价，且无拼接面（注入结构性闭死，R-M24-4）
+        let q = neo4rs::query(&cypher).param("ids", seed.to_vec());
+        let mut stream = self
+            .graph
+            .execute(q)
+            .await
+            .context("Neo4j neighborhood edges (cypher)")?;
+        let mut raw: Vec<(String, String, f64, String)> = Vec::new();
+        let mut endpoint_ids: Vec<String> = Vec::new();
+        while let Some(row) = stream
+            .next()
+            .await
+            .context("Neo4j neighborhood row stream")?
+        {
+            let s: String = row.get("s").context("decode Neo4j edge src")?;
+            let d: String = row.get("d").context("decode Neo4j edge dst")?;
+            let w: Option<f64> = row.get("w").context("decode Neo4j edge weight")?;
+            let r: Option<String> = row.get("r").context("decode Neo4j edge reason")?;
+            raw.push((
+                s.clone(),
+                d.clone(),
+                w.unwrap_or(0.0),
+                r.unwrap_or_default(),
+            ));
+            endpoint_ids.push(s);
+            endpoint_ids.push(d);
+        }
+        if raw.is_empty() {
+            return Ok(SubGraph::default());
+        }
+        // 元数据自表装配（R-M24-3 同构 fetch_vertex_meta）：Cypher 只供
+        // 拓扑，title/scope/type/status 实时读 memories 表（改表即刻反映，
+        // 无「陈旧至重启」窗口；only_scope 按现行 scope 判定）——经
+        // StoreBackend 面跨 sqlite/PG 通用（图/存储解耦）。表缺席的端点
+        // 由 assemble_subgraph fail-closed 剔除（与 relational/AGE 同口径）。
+        endpoint_ids.sort();
+        endpoint_ids.dedup();
+        let mems = self
+            .store
+            .memories_by_ids(&endpoint_ids)
+            .await
+            .context("Neo4j neighborhood vertex meta (memories by ids)")?;
+        let meta: HashMap<String, GraphNode> = mems
+            .into_iter()
+            .map(|m| {
+                (
+                    m.id.clone(),
+                    GraphNode {
+                        id: m.id,
+                        title: m.title,
+                        scope: m.scope,
+                        type_: m.type_.as_str().to_string(),
+                        status: m.status.as_str().to_string(),
+                    },
+                )
+            })
+            .collect();
+        let mut sub = assemble_subgraph(raw, &meta);
+        apply_only_scope(&mut sub, only_scope);
+        Ok(sub)
+    }
+
+    async fn sync_edges(&self, batch: &[Edge]) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        self.merge_edges_stmt(batch).await
+    }
+
+    async fn rebuild_graph(&self) -> Result<u64> {
+        // ① 清空（幂等）
+        let mut txn = self
+            .graph
+            .start_txn()
+            .await
+            .context("begin tx for Neo4j rebuild")?;
+        txn.run(neo4rs::query("MATCH (n:Memory) DETACH DELETE n"))
+            .await
+            .context("Neo4j rebuild: DETACH DELETE all")?;
+        txn.commit().await.context("commit Neo4j wipe (rebuild)")?;
+        // ② 全量重灌：memory_edges 恒为源（R-M23-2）——StoreBackend 面
+        // 读全量边（全记忆 id 作种子 edges_for(…, 1) = 每条边至少一端
+        // 在种子集 → 全集；端点缺席的悬空边自然不入——与 AGE rebuild
+        // 的 INNER JOIN 同 fail-closed 口径）
+        let mems = self
+            .store
+            .list_memories(None, None, None, u32::MAX, 0)
+            .await
+            .context("Neo4j rebuild: list memories")?;
+        if mems.is_empty() {
+            return Ok(0);
+        }
+        let ids: Vec<String> = mems.iter().map(|m| m.id.clone()).collect();
+        let edges = self
+            .store
+            .edges_for(&ids, 1)
+            .await
+            .context("Neo4j rebuild: read memory_edges (edges_for all ids)")?;
+        let n = edges.len() as u64;
+        self.sync_edges(&edges).await?;
+        Ok(n)
+    }
+}
+
+#[async_trait::async_trait]
+impl EdgeMirrorHook for Neo4jGraph {
+    /// replace_edges 提交后的镜像分派（R-M24-1）：失败在此**自消化**——
+    /// warn + 计数后返回 Ok（永不向表写路径回传失败；与 AGE 钩子失败
+    /// = 整批回滚的强一致语义相对，spec §12.20 明示）。
+    async fn after_edges_committed(&self, src_id: &str, edges: &[NewEdge]) -> Result<()> {
+        if let Err(e) = self.mirror_replace(src_id, edges).await {
+            self.mirror_failures.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                error = %e,
+                memory_id = %src_id,
+                edges = edges.len(),
+                "Neo4j 图镜像同步失败（R-M24-1：表已提交恒为源，不回滚；\
+                 serve 启动 rebuild 全量收敛；计数 mirror_failure_count +1）"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -512,7 +889,8 @@ mod graph_tests {
         (nodes, edges)
     }
 
-    /// GraphBackendKind::parse 域：两合法值 + 未知值明确报错。
+    /// GraphBackendKind::parse 域：三合法值 + 未知值明确报错（M24 起
+    /// "neo4j" 入域——错误文案列出全部合法域）。
     #[test]
     fn graph_backend_kind_parse_domain() {
         assert_eq!(
@@ -523,11 +901,19 @@ mod graph_tests {
             GraphBackendKind::parse("age").unwrap(),
             GraphBackendKind::Age
         );
-        let err = GraphBackendKind::parse("neo4j").expect_err("未知取值必须报错");
+        assert_eq!(
+            GraphBackendKind::parse("neo4j").unwrap(),
+            GraphBackendKind::Neo4j
+        );
+        let err = GraphBackendKind::parse("falkordb").expect_err("未知取值必须报错");
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("neo4j") && msg.contains("relational"),
+            msg.contains("falkordb") && msg.contains("relational"),
             "文案含取值与合法域：{msg}"
+        );
+        assert!(
+            msg.contains("age") && msg.contains("neo4j"),
+            "文案列出全部合法域（M24 扩域）：{msg}"
         );
     }
 
@@ -1147,5 +1533,525 @@ mod graph_tests {
             "钩子路径单 $ 还原"
         );
         assert_eq!(reason_of2(ids[0], ids[2]), r02, "未触达边 reason 保持");
+    }
+
+    // ---- M24（spec §12.20）：Neo4jGraph 第三实现 ----
+
+    /// Neo4j 容器（lingtai-neo4j-test @17687）用例串行锁：与 PG/AGE 容器
+    /// 互为独立服务，独立锁即可（AGE_GUARD 先例）。
+    static NEO4J_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// `LINGTAI_TEST_NEO4J_URI`（`neo4j://user:pass@host:port`）→ attach
+    /// 参数形态 `(uri, user, password)`：userinfo 拆出显式传参（与配置面
+    /// `[storage.graph.neo4j]` 三键同形）。
+    fn neo4j_env() -> Option<(String, String, String)> {
+        let uri = std::env::var("LINGTAI_TEST_NEO4J_URI").ok()?;
+        let (scheme, rest) = uri.split_once("://")?;
+        let (userinfo, host) = rest.split_once('@')?;
+        let (user, pass) = userinfo.split_once(':')?;
+        Some((
+            format!("{scheme}://{host}"),
+            user.to_string(),
+            pass.to_string(),
+        ))
+    }
+
+    /// sqlite 库夹具（Neo4jGraph 的元数据/rebuild 源——解耦首例的存储
+    /// 侧；PG 侧由 AGE 夹具的 15434 承担）。
+    fn sqlite_arc(dir: &tempfile::TempDir) -> Arc<dyn StoreBackend> {
+        let s = SqliteStore::open_with_dims(&dir.path().join("lingtai.db"), 2).unwrap();
+        Arc::new(s) as Arc<dyn StoreBackend>
+    }
+
+    /// ⑨ Neo4j round-trip（17687 真容器 + sqlite 元数据源）：sync_edges
+    /// 写 → neighborhood 读回（hop=2 跨两跳 + weight/reason/元数据自表
+    /// 装配实时性 + only_scope 现行 scope 判定 + hops 域 + MERGE 幂等）。
+    #[tokio::test]
+    async fn neo4j_roundtrip_sync_and_neighborhood() {
+        let Some((uri, user, pass)) = neo4j_env() else {
+            eprintln!("skip-warn: LINGTAI_TEST_NEO4J_URI 未设置，Neo4j 用例跳过");
+            return;
+        };
+        let _g = NEO4J_GUARD.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = sqlite_arc(&dir);
+        // R-M24-2 解耦首例：sqlite 库（元数据/rebuild 源）+ Neo4j 图
+        let n4 = Neo4jGraph::attach(&uri, &user, &pass, Arc::clone(&store))
+            .await
+            .expect("attach Neo4j 容器");
+        n4.wipe_for_test().await.unwrap();
+        let mut ms = Vec::new();
+        for i in 0..3 {
+            ms.push(
+                store
+                    .add_memory(&nm(&format!("n4锚{i}"), "personal:hjx"))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut ids: Vec<&str> = ms.iter().map(|m| m.id.as_str()).collect();
+        ids.sort_unstable();
+        n4.sync_edges(&[
+            edge_row(ids[0], ids[1], 0.5, "rule:knn"),
+            edge_row(ids[1], ids[2], 0.8, "llm:confirmed 'quoted' \\ slash"),
+        ])
+        .await
+        .unwrap();
+        // hop=2 从 ids[0]：两条边 + 三节点（跨两跳）
+        let s = n4
+            .graph_neighborhood(&[ids[0].to_string()], 2, None)
+            .await
+            .unwrap();
+        assert_eq!(s.edges.len(), 2, "Neo4j hop2 边数");
+        assert_eq!(
+            s.nodes.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+            vec![ids[0], ids[1], ids[2]],
+            "Neo4j 节点集（id 升序）"
+        );
+        let cross = s
+            .edges
+            .iter()
+            .find(|e| (e.src_id.as_str(), e.dst_id.as_str()) == (ids[1], ids[2]))
+            .expect("跨两跳边在场");
+        assert!((cross.weight - 0.8).abs() < 1e-9, "weight round-trip");
+        assert_eq!(
+            cross.reason, "llm:confirmed 'quoted' \\ slash",
+            "reason round-trip（引号/反斜杠字面——原生绑定）"
+        );
+        // hop=1 只直接边
+        let s1 = n4
+            .graph_neighborhood(&[ids[0].to_string()], 1, None)
+            .await
+            .unwrap();
+        assert_eq!(s1.edges.len(), 1, "Neo4j hop1 边数");
+        // 元数据自表装配（R-M24-3 同构）：scope/type/status/title 来自
+        // sqlite memories 表（Cypher 只供拓扑）
+        let n = s.nodes.iter().find(|n| n.id == ids[2]).unwrap();
+        assert_eq!(n.scope, "personal:hjx", "节点 scope（表实时）");
+        assert_eq!(n.type_, "episodic", "节点 type（表实时）");
+        assert_eq!(n.status, "pending", "节点 status（表实时）");
+        assert!(
+            n.title.as_deref().unwrap().starts_with("t-"),
+            "节点 title（表实时）"
+        );
+        // only_scope（AGE 面同款判定）：不匹配 → 空
+        let sf = n4
+            .graph_neighborhood(&[ids[0].to_string()], 2, Some("team:eng"))
+            .await
+            .unwrap();
+        assert!(
+            sf.nodes.is_empty() && sf.edges.is_empty(),
+            "only_scope 不符全滤"
+        );
+        // 改表即刻反映（无「陈旧至重启」窗口——元数据不在图内）
+        store
+            .update_memory(
+                ids[2],
+                &crate::model::NewMemory {
+                    title: Some("renamed".into()),
+                    scope: "team:eng".into(),
+                    ..nm("n4锚2改", "personal:hjx")
+                },
+                "test",
+                "等价面元数据实时性",
+            )
+            .await
+            .unwrap();
+        let s_re = n4
+            .graph_neighborhood(&[ids[0].to_string()], 2, None)
+            .await
+            .unwrap();
+        let n_re = s_re.nodes.iter().find(|n| n.id == ids[2]).unwrap();
+        assert_eq!(
+            n_re.title.as_deref(),
+            Some("renamed"),
+            "改表后 title 即刻反映"
+        );
+        assert_eq!(n_re.scope, "team:eng", "改表后 scope 即刻反映");
+        // only_scope 按现行 scope 判定：team:eng 过滤此时命中 ids[2]
+        //（边两端任一不可见即滤——personal 端使边不外泄，节点面 fail-closed）
+        let s_team = n4
+            .graph_neighborhood(&[ids[0].to_string()], 2, Some("team:eng"))
+            .await
+            .unwrap();
+        assert_eq!(
+            s_team
+                .nodes
+                .iter()
+                .map(|n| n.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![ids[2]],
+            "only_scope 按现行 scope 命中（陈旧属性不存在——元数据在表）"
+        );
+        assert!(
+            s_team.edges.is_empty(),
+            "边两端任一不可见即滤（fail-closed）"
+        );
+        // hops 域：0/3 报错（trait 层钳制）
+        for bad in [0u32, 3] {
+            assert!(
+                n4.graph_neighborhood(&[ids[0].to_string()], bad, None)
+                    .await
+                    .is_err(),
+                "hops={bad} 须报错"
+            );
+        }
+        // 空种子：空 SubGraph 不触库
+        let empty = n4.graph_neighborhood(&[], 1, None).await.unwrap();
+        assert!(
+            empty.nodes.is_empty() && empty.edges.is_empty(),
+            "空种子空集"
+        );
+        // 重复 sync 幂等（MERGE）
+        n4.sync_edges(&[edge_row(ids[0], ids[1], 0.5, "rule:knn")])
+            .await
+            .unwrap();
+        let s2 = n4
+            .graph_neighborhood(&[ids[0].to_string()], 2, None)
+            .await
+            .unwrap();
+        assert_eq!(s2.edges.len(), 2, "MERGE 幂等无重复边");
+    }
+
+    /// ⑩ 原生参数绑定正确性（R-M24-4——非注入测试而是绑定正确性）：
+    /// 全部字符串通道（reason 自由文本、seed 列表）含引号/反斜杠/`$$`/
+    /// 非 ASCII 的值经 `$param` 绑定后逐字节还原；白名单外 seed 串视同
+    /// 无匹配（与 AGE 的 R-M23-9 空集语义等价，且无转义参与）。
+    #[tokio::test]
+    async fn neo4j_param_binding_special_strings_roundtrip() {
+        let Some((uri, user, pass)) = neo4j_env() else {
+            eprintln!("skip-warn: LINGTAI_TEST_NEO4J_URI 未设置，Neo4j 用例跳过");
+            return;
+        };
+        let _g = NEO4J_GUARD.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = sqlite_arc(&dir);
+        let n4 = Neo4jGraph::attach(&uri, &user, &pass, Arc::clone(&store))
+            .await
+            .expect("attach Neo4j 容器");
+        n4.wipe_for_test().await.unwrap();
+        let mut ms = Vec::new();
+        for i in 0..3 {
+            ms.push(
+                store
+                    .add_memory(&nm(&format!("绑定锚{i}"), "personal:hjx"))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut ids: Vec<&str> = ms.iter().map(|m| m.id.as_str()).collect();
+        ids.sort_unstable();
+        // 攻击面 reason 集（$$ 美元引用逃逸/单双引号/反斜杠/分号注释/
+        // 非 ASCII——在 AGE 是转义器的测试面，在 Neo4j 是绑定的平凡路径）
+        let r01 = "llm:$$dollar 'quoted' \\ slash";
+        let r12 = "sync:a$b$$c'; -- 注入面";
+        let r02 = "$tag$ 中文 Café";
+        n4.sync_edges(&[
+            edge_row(ids[0], ids[1], 0.5, r01),
+            edge_row(ids[1], ids[2], 0.6, r12),
+            edge_row(ids[0], ids[2], 0.7, r02),
+        ])
+        .await
+        .unwrap();
+        let s = n4
+            .graph_neighborhood(&[ids[0].to_string()], 2, None)
+            .await
+            .unwrap();
+        assert_eq!(s.edges.len(), 3, "三条边齐（特殊串 reason 不炸写入）");
+        let reason_of = |a: &str, b: &str| {
+            s.edges
+                .iter()
+                .find(|e| (e.src_id.as_str(), e.dst_id.as_str()) == (a, b))
+                .map(|e| (e.reason.as_str(), e.weight))
+                .unwrap_or_else(|| panic!("边 {a}–{b} 在场"))
+        };
+        assert_eq!(reason_of(ids[0], ids[1]).0, r01, "$$ 字面还原（绑定）");
+        assert_eq!(reason_of(ids[1], ids[2]).0, r12, "混合攻击面还原（绑定）");
+        let (r, w) = reason_of(ids[0], ids[2]);
+        assert_eq!(r, r02, "$tag$ + 非 ASCII 还原（绑定）");
+        assert!((w - 0.7).abs() < 1e-9, "weight float 绑定精确");
+        // seed 通道：白名单外串（引号/反斜杠/$）原生绑定 → 无匹配空集
+        // 不报错；混合批合法 seed 照常
+        let evil = n4
+            .graph_neighborhood(&["a$$b'; --".to_string()], 2, None)
+            .await
+            .unwrap();
+        assert!(
+            evil.nodes.is_empty() && evil.edges.is_empty(),
+            "白名单外 seed 空集不报错（绑定为值，无词法参与）"
+        );
+        let mixed = n4
+            .graph_neighborhood(&["a$$b".to_string(), ids[0].to_string()], 1, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            mixed.edges.len(),
+            2,
+            "混合批合法 seed 照常（ids[0] 两条直接边，非法项视同无匹配）"
+        );
+    }
+
+    /// ⑪ rebuild 全量等表（17687 + sqlite 源）：图先污染（表外 stale 边）
+    /// → rebuild 清空重灌返回表内边数 → 图内容 = memory_edges 表（同源
+    /// RelationalGraph 读表对照逐字节相等——sqlite 库 + Neo4j 图的等价
+    /// 直证，R-M24-2 解耦组合）。
+    #[tokio::test]
+    async fn neo4j_rebuild_equals_table() {
+        let Some((uri, user, pass)) = neo4j_env() else {
+            eprintln!("skip-warn: LINGTAI_TEST_NEO4J_URI 未设置，Neo4j 用例跳过");
+            return;
+        };
+        let _g = NEO4J_GUARD.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = sqlite_arc(&dir);
+        let n4 = Neo4jGraph::attach(&uri, &user, &pass, Arc::clone(&store))
+            .await
+            .expect("attach Neo4j 容器");
+        n4.wipe_for_test().await.unwrap();
+        let mut ms = Vec::new();
+        for i in 0..3 {
+            ms.push(
+                store
+                    .add_memory(&nm(&format!("重建锚{i}"), "personal:hjx"))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut ids: Vec<&str> = ms.iter().map(|m| m.id.as_str()).collect();
+        ids.sort_unstable();
+        store
+            .replace_edges(ids[1], &[new_edge(ids[0], 0.5), new_edge(ids[2], 0.6)])
+            .await
+            .unwrap();
+        // 污染：表内不存在的 stale 边（本测试不挂镜像——图与表脱节，图内
+        // 仅 stale 边；rebuild 应清 stale 并从表全量重灌）
+        n4.sync_edges(&[edge_row(ids[0], ids[2], 0.9, "stale")])
+            .await
+            .unwrap();
+        let before = n4
+            .graph_neighborhood(&[ids[0].to_string()], 2, None)
+            .await
+            .unwrap();
+        assert_eq!(before.edges.len(), 1, "污染态：图内仅 stale 边（表未同步）");
+        let n = n4.rebuild_graph().await.unwrap();
+        assert_eq!(n, 2, "rebuild 返回表内边数");
+        let rel = RelationalGraph::new(Arc::clone(&store));
+        for seed in [&ids[0].to_string(), &ids[2].to_string()] {
+            let from_n4 = n4
+                .graph_neighborhood(std::slice::from_ref(seed), 2, None)
+                .await
+                .unwrap();
+            let from_rel = rel
+                .graph_neighborhood(std::slice::from_ref(seed), 2, None)
+                .await
+                .unwrap();
+            assert_eq!(from_n4, from_rel, "rebuild 后图 = 表（seed {seed}）");
+        }
+    }
+
+    /// ⑫ 配置 neo4j 连不上 → attach 明确报错（死端口，无需容器；文案
+    /// 点名配置键、密码不随错误链泄漏、脱敏 uri 保留定位信息——R-M24-2
+    /// 与 PgStore redact_dsn 同纪律）。
+    #[tokio::test]
+    async fn neo4j_attach_unreachable_fails_loud() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = sqlite_arc(&dir);
+        let err = Neo4jGraph::attach("neo4j://neo4j:S3cret-pass@127.0.0.1:1", "neo4j", "x", store)
+            .await
+            .expect_err("死端口 attach 必须报错");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("graph_backend") && msg.contains("neo4j"),
+            "文案点名配置键与后端：{msg}"
+        );
+        assert!(
+            !msg.contains("S3cret-pass"),
+            "密码不随错误链泄漏（userinfo 脱敏）：{msg}"
+        );
+        assert!(
+            msg.contains("***@127.0.0.1:1"),
+            "脱敏 uri 保留 host:port 定位：{msg}"
+        );
+    }
+
+    /// ⑬ 三实现等价（R-M24-5 矩阵，R-M16-7 集合级口径）：15432
+    /// relational + 15434 AGE + 17687 Neo4j 同 fixture 同查询集合一致
+    ///（Neo4j 元数据源 = 15434 业务表——AGE 同库；多 seed × hop 1/2 ×
+    /// scope 态，id 归一到 fixture 位序后逐字段比较）。
+    #[tokio::test]
+    async fn three_impls_subgraph_equivalent() {
+        let h = relational_harness().await;
+        let Some(rel_pg) = h.cases.iter().find(|c| c.0 == "pg").map(|c| c.1.clone()) else {
+            eprintln!("skip-warn: 15432 缺席，三实现等价用例跳过");
+            return;
+        };
+        let Some((uri, user, pass)) = neo4j_env() else {
+            eprintln!("skip-warn: LINGTAI_TEST_NEO4J_URI 未设置，三实现等价用例跳过");
+            return;
+        };
+        let Some(ah) = age_harness().await else {
+            eprintln!("skip-warn: 15434 缺席，三实现等价用例跳过");
+            return;
+        };
+        let _n4g = NEO4J_GUARD.lock().await;
+        let age_store = Arc::new(ah.pg.clone()) as Arc<dyn StoreBackend>;
+        let n4 = Neo4jGraph::attach(&uri, &user, &pass, Arc::clone(&age_store))
+            .await
+            .expect("attach Neo4j 容器");
+        n4.wipe_for_test().await.unwrap();
+        let rel = RelationalGraph::new(rel_pg.clone());
+        // 同一 fixture 写进两库（15432 relational 表 + 15434 业务表）
+        let mut order_by_store: Vec<Vec<String>> = Vec::new();
+        for b in [&rel_pg, &age_store] {
+            let mut ms = Vec::new();
+            for i in 0..4 {
+                ms.push(
+                    b.add_memory(&nm(&format!("三等价锚{i}"), "personal:hjx"))
+                        .await
+                        .unwrap(),
+                );
+            }
+            let mut ys = Vec::new();
+            for i in 0..2 {
+                ys.push(
+                    b.add_memory(&nm(&format!("三等价域锚{i}"), "team:eng"))
+                        .await
+                        .unwrap(),
+                );
+            }
+            let mut ids: Vec<&str> = ms.iter().map(|m| m.id.as_str()).collect();
+            ids.sort_unstable();
+            let mut yids: Vec<&str> = ys.iter().map(|m| m.id.as_str()).collect();
+            yids.sort_unstable();
+            b.replace_edges(ids[1], &[new_edge(ids[0], 0.5), new_edge(ids[2], 0.6)])
+                .await
+                .unwrap();
+            b.replace_edges(ids[2], &[new_edge(ids[1], 0.6), new_edge(ids[3], 0.4)])
+                .await
+                .unwrap();
+            b.replace_edges(yids[0], &[new_edge(yids[1], 0.55)])
+                .await
+                .unwrap();
+            let mut order: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+            order.extend(yids.iter().map(|s| s.to_string()));
+            order_by_store.push(order);
+        }
+        // 图对齐前提：AGE / Neo4j 各自 rebuild（图 = 表）
+        ah.age.rebuild_graph().await.unwrap();
+        n4.rebuild_graph().await.unwrap();
+        let queries: Vec<(usize, u32, Option<&str>)> = (0..6)
+            .flat_map(|i| [(i, 1u32, None), (i, 2, None), (i, 2, Some("personal:hjx"))])
+            .collect();
+        for (i, hops, scope) in queries {
+            let a = rel
+                .graph_neighborhood(std::slice::from_ref(&order_by_store[0][i]), hops, scope)
+                .await
+                .unwrap();
+            let b = ah
+                .age
+                .graph_neighborhood(std::slice::from_ref(&order_by_store[1][i]), hops, scope)
+                .await
+                .unwrap();
+            let c = n4
+                .graph_neighborhood(std::slice::from_ref(&order_by_store[1][i]), hops, scope)
+                .await
+                .unwrap();
+            let na = normalize(&a, &order_by_store[0]);
+            let nb = normalize(&b, &order_by_store[1]);
+            let nc = normalize(&c, &order_by_store[1]);
+            assert_eq!(
+                na, nb,
+                "seed#{i} hops={hops} scope={scope:?}：relational = AGE"
+            );
+            assert_eq!(
+                nb, nc,
+                "seed#{i} hops={hops} scope={scope:?}：AGE = Neo4j（三实现集合一致）"
+            );
+        }
+    }
+
+    /// ⑭ Neo4j 失败容错（R-M24-1）：表写成功 + 镜像失败 → 门面
+    /// replace_edges 照常 Ok、**表不回滚**、失败计数可见（+warn，日志
+    /// 面）。失败注入 = 死端口驱动（neo4rs 池惰性建连：构造成功、语句
+    /// 必败——免容器停启）。表恒为源的最终一致纪律直证。
+    #[tokio::test]
+    async fn neo4j_mirror_failure_warns_counts_and_never_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = crate::Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let dead = neo4rs::Graph::new("neo4j://127.0.0.1:1", "neo4j", "x")
+            .await
+            .expect("死端口池构造（惰性建连成功）");
+        let n4 = Arc::new(Neo4jGraph::from_graph(dead, Arc::clone(&lt.store)));
+        lt.set_edge_mirror(n4.clone());
+        let a = lt.add(nm("容错锚甲", "personal:hjx")).await.unwrap();
+        let b = lt.add(nm("容错锚乙", "personal:hjx")).await.unwrap();
+        // 表写成功 + 镜像失败：Ok 返回（不回滚不报错）、表有边、计数 +1
+        lt.replace_edges(&a.id, &[new_edge(&b.id, 0.55)])
+            .await
+            .expect("镜像失败不得使表写失败（R-M24-1：表恒为源）");
+        let table = lt.store.edges_for(&[a.id.clone()], 1).await.unwrap();
+        assert_eq!(table.len(), 1, "表已提交不回滚（表恒为源）");
+        assert!((table[0].weight - 0.55).abs() < 1e-9, "表侧 weight 原值");
+        assert_eq!(n4.mirror_failure_count(), 1, "镜像失败计数可见（+1）");
+        // 第二轮：计数累加；表侧全换语义照常（0.55 → 0.6）
+        lt.replace_edges(&a.id, &[new_edge(&b.id, 0.6)])
+            .await
+            .expect("连续失败仍不阻断表写");
+        let table2 = lt.store.edges_for(&[a.id.clone()], 1).await.unwrap();
+        assert_eq!(table2.len(), 1, "表侧全换语义不受镜像失败影响");
+        assert!((table2[0].weight - 0.6).abs() < 1e-9, "表侧 weight 更新");
+        assert_eq!(n4.mirror_failure_count(), 2, "计数累加（每次失败都计）");
+    }
+
+    /// ⑮ 镜像正向链（17687 真容器）：门面 replace_edges 提交后镜像即时
+    /// 反映，且**全换语义同镜像**（缩批删旧边——mirror_replace 删触达 +
+    /// 建新集同事务）；门面邻域查询委托 Neo4j 后端（sqlite 表 + Neo4j
+    /// 图的解耦组合在门面级打通）。
+    #[tokio::test]
+    async fn neo4j_mirror_replace_semantics_on_facade() {
+        let Some((uri, user, pass)) = neo4j_env() else {
+            eprintln!("skip-warn: LINGTAI_TEST_NEO4J_URI 未设置，Neo4j 用例跳过");
+            return;
+        };
+        let _g = NEO4J_GUARD.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let lt = crate::Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let n4 = Arc::new(
+            Neo4jGraph::attach(&uri, &user, &pass, Arc::clone(&lt.store))
+                .await
+                .expect("attach Neo4j 容器"),
+        );
+        n4.wipe_for_test().await.unwrap();
+        lt.set_graph_backend(n4.clone());
+        lt.set_edge_mirror(n4.clone());
+        let mut ms = Vec::new();
+        for i in 0..3 {
+            ms.push(
+                lt.add(nm(&format!("镜像锚{i}"), "personal:hjx"))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut ids: Vec<&str> = ms.iter().map(|m| m.id.as_str()).collect();
+        ids.sort_unstable();
+        // 全换镜像：一批两边 → 图 2 边（提交后即时同步）
+        lt.replace_edges(ids[1], &[new_edge(ids[0], 0.5), new_edge(ids[2], 0.6)])
+            .await
+            .unwrap();
+        let s1 = lt
+            .graph_neighborhood(&[ids[0].to_string()], 2, None)
+            .await
+            .unwrap();
+        assert_eq!(s1.edges.len(), 2, "镜像即时反映（表提交后同步）");
+        // 缩批：一批一边 → 图 1 边（删触达同镜像——全换不留旧）
+        lt.replace_edges(ids[1], &[new_edge(ids[0], 0.5)])
+            .await
+            .unwrap();
+        let s2 = lt
+            .graph_neighborhood(&[ids[0].to_string()], 2, None)
+            .await
+            .unwrap();
+        assert_eq!(s2.edges.len(), 1, "全换语义镜像（缩批删旧边）");
+        assert_eq!(n4.mirror_failure_count(), 0, "真容器正向链零失败计数");
     }
 }
