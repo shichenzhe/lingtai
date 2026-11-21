@@ -161,13 +161,27 @@ data_dir = "./data"       # sqlite 库/tantivy 索引/快照目录（postgres �
 #                                             # "tantivy"（逃生舱：无法安装 pg_search 的环境
 #                                             # 沿用本地 tantivy，行为 = M16 前现状）；未知值
 #                                             # 启动报错。详见「PostgreSQL 团队部署」节
-# graph_backend = "relational"                # 可选（M23）：图谱查询面（/api/graph 与 /graph）
-#                                             # 的图引擎——"relational"（缺省：既有递归 CTE，
-#                                             # 零漂移；SQLite 恒此值无配置面）| "age"（Apache
-#                                             # AGE openCypher 镜像：需 DBA 先
-#                                             # CREATE EXTENSION age，扩展缺席启动明确报错
-#                                             # 不静默回落）；未知值启动报错。详见
-#                                             # 「图谱查询面（M23）」节
+# graph_backend = "relational"                # 可选（M23，M24 起为回落键）：图谱查询面
+#                                             # （/api/graph 与 /graph）的图引擎——
+#                                             # "relational"（缺省：既有递归 CTE，零漂移）|
+#                                             # "age"（Apache AGE openCypher 镜像，PG 专用：
+#                                             # 需 DBA 先 CREATE EXTENSION age，扩展缺席启动
+#                                             # 明确报错不静默回落）| "neo4j"（M24：Neo4j
+#                                             # Cypher 镜像，任意存储可用，连接参数在
+#                                             # [storage.graph.neo4j]）；未知值启动报错。
+#                                             # M24 权威键 = [storage.graph] graph_backend
+#                                             #（未设回落本键，SQLite 部署经权威键可选
+#                                             # neo4j），详见「图谱查询面」节
+# [storage.graph]                             # 可选（M24）：图谱面权威段（全注释示例）
+# graph_backend = "neo4j"                     # 取值域同上；与存储后端正交——sqlite 库 +
+#                                             # Neo4j 图合法（解耦首例），sqlite + age 启动
+#                                             # 拒绝（AGE 依赖同库 PG 同事务前提）
+# [storage.graph.neo4j]                       # graph_backend = "neo4j" 时三键必填，缺任一
+#                                             # 启动指名报错；连不上明确报错不静默回落
+# uri = "neo4j://127.0.0.1:7687"              # bolt 端口缺省 7687（uri userinfo 凭据不解析
+#                                             # ——认证走 user/password 两键）
+# user = "neo4j"
+# password = "<长随机串>"
 
 [backup]
 strategy = "snapshot"     # M1 仅支持 snapshot
@@ -382,9 +396,9 @@ LINGTAI_EVAL_EXTRA_TOML=$'[search]\ngraph_weight = 0.5\n\n[dream]\nschedule_secs
 
 **运维注记（先回填向量，再开图路）**：无向量屏障语义下，**向量缺行时屏障上方的已处理记忆每轮重扫**——已获 LLM 确认的种子每轮重复 LLM 确认调用与 `dream.link` 事件落库（边本身幂等全换不重复，但 LLM 开销与事件条数随轮次累积）。存量库升级到 M21 后先回填向量（`lingtai embed`，或 `POST /api/admin/embed-backfill`——add 内联嵌入失败漏掉的行由此补齐），屏障消失后重复扫描停，再开 `[search] graph_weight` 收图路收益。另有**升级首扫 LLM 突发**：`[dream.link]` 缺省 `top_n = 8` 即开——chat 与 embedding 同时在场的存量部署升级后**首个 dream 轮**会对全量存量候选跑一遍 LLM 确认（幂等一次性，此后水位接管）；不接受该一次性开销可将 `[dream.link] top_n` 置 `0`（零候选 = link pass 空转关停，边表维持现状）。
 
-## 图谱查询面（M23：GraphBackend 适配层 + /api/graph + SVG 邻域页）
+## 图谱查询面（M23 适配层 + /api/graph + SVG 邻域页；M24 Neo4j 第三实现）
 
-M21 边表之上的**图谱查询/展示面**（spec §12.19）：`GET /api/graph` 邻域查询（REST JSON）+ `GET /graph` SVG 邻域页（零 JS 服务端渲染）+ 图引擎适配层（`GraphBackend` trait——初期 PostgreSQL AGE，专业图数据库 = 加实现，见下「专业图数据库扩展点」）。**缺省零漂移**：不配置任何新键时行为与 M22 完全一致——既有检索图路（`edges_for` 直调）零触碰，AGE 面只服务新查询/展示 API（R-M23-6）；边由 dream link pass 生产（见上节），查询面消费现成边表。
+M21 边表之上的**图谱查询/展示面**（spec §12.19/§12.20）：`GET /api/graph` 邻域查询（REST JSON）+ `GET /graph` SVG 邻域页（零 JS 服务端渲染）+ 图引擎适配层（`GraphBackend` trait 三法）——**三实现**：RelationalGraph（缺省，既有递归 CTE）/ AgeGraph（M23，Apache AGE openCypher）/ **Neo4jGraph（M24，专业图数据库首例——M23「接专业图库 = 加实现」承诺的兑现实例，见下「专业图数据库扩展点」）**。**缺省零漂移**：不配置任何新键时行为与 M22 完全一致——既有检索图路（`edges_for` 直调）零触碰，图引擎面只服务新查询/展示 API（R-M23-6）；边由 dream link pass 生产（见上节），查询面消费现成边表。
 
 ### `GET /api/graph`：邻域查询（additive REST-only）
 
@@ -418,17 +432,42 @@ M21 边表之上的**图谱查询/展示面**（spec §12.19）：`GET /api/grap
 
 > **边界**：`[search] edge_weight_floor`（M22）只作用于**检索融合路**——`/api/graph` 与 `/graph` 展示面**全边显示**（所见即边表事实，不受 floor 筛选）。
 
-### `graph_backend`：图引擎选择（`[storage.postgres]`）
+### `graph_backend`：图引擎选择（M23 回落键 + M24 权威键 `[storage.graph]`）
+
+两键一层：**`[storage.graph] graph_backend`（M24 权威键，任意存储消费）**——未设时回落 `[storage.postgres] graph_backend`（M23 键，既有 PG 部署零漂移），两键同设以权威键为准。PG 部署沿旧键即可；SQLite 部署选图引擎走权威键。
 
 ```toml
+# PG 部署（M23 形态——回落键）：
 [storage.postgres]
 graph_backend = "relational"   # 缺省：既有递归 CTE（edges_for 语义）——零漂移
 # graph_backend = "age"        # Apache AGE openCypher 镜像（PG 专用）
+
+# Neo4j 部署（M24——权威键，与存储后端正交，sqlite/PG 库均可）：
+[storage.graph]
+graph_backend = "neo4j"
+
+[storage.graph.neo4j]
+uri = "neo4j://127.0.0.1:7687"   # bolt 端口缺省 7687（uri userinfo 里的凭据不解析
+                                 # ——认证走 user/password 两键）
+user = "neo4j"
+password = "<长随机串>"
 ```
 
-- `"relational"`（**缺省**）：RelationalGraph——既有 `edges_for` 递归 CTE 的封装（复用不重实现），SQLite 与 PG 通用；**不写本键 = M22 前行为逐字节不变**。SQLite 部署恒此值（无配置面）。
-- `"age"`：AgeGraph——Apache AGE openCypher 查询面镜像。**前置**：DBA 先 `CREATE EXTENSION age;`（见下部署注记）；**扩展缺席 → serve 启动明确报错不静默回落**（文案含建扩展指引与改回 relational 的提示——配置语义明确铁则）。未知取值（如 `"neo4j"`）启动报错。
-- 三环境功能等价（R-M23-7）：sqlite / PG+relational / PG+age 下 `/api/graph` 与 `/graph` 同形可用；AgeGraph 与 RelationalGraph 同数据同查询的节点/边**集合**一致（集合级口径，顺序已由装配层确定性排序收口）。
+- `"relational"`（**缺省**）：RelationalGraph——既有 `edges_for` 递归 CTE 的封装（复用不重实现），SQLite 与 PG 通用；**不写任何键 = M22 前行为逐字节不变**。
+- `"age"`：AgeGraph——Apache AGE openCypher 查询面镜像，**PG 专用**（图与业务表同库同事务前提——sqlite + age 启动明确拒绝报错）。**前置**：DBA 先 `CREATE EXTENSION age;`（见下部署注记）；**扩展缺席 → serve 启动明确报错不静默回落**（文案含建扩展指引与改回 relational 的提示——配置语义明确铁则）。
+- `"neo4j"`（M24）：Neo4jGraph——Neo4j 原生 Cypher 查询面镜像（`neo4rs` bolt 驱动，全程原生 `$param` 参数绑定——无 AGE openCypher 的文本转义拼接面，注入结构性闭死）。**任意存储可用**（图后端与存储后端解耦首例）：`sqlite 库 + Neo4j 图`、`PG 库 + Neo4j 图` 都是合法组合；`[storage.graph.neo4j]` 三键 `uri/user/password` 必填——缺任一启动指名报错，连不上启动明确报错（点名配置键 + 脱敏 uri）不静默回落。
+- 未知取值启动报错（serve/cli 两入口同源收口）。
+- 等价矩阵（R-M23-7 / R-M24-5）：sqlite / PG+relational / PG+age / \*+neo4j 下 `/api/graph` 与 `/graph` 同形可用；三实现同数据同查询的节点/边**集合**一致（集合级口径，顺序已由装配层确定性排序收口——等价性由真容器用例锁定）。
+
+#### 一致性级别：AGE 同事务强一致 vs Neo4j 跨服务最终一致（选型关键差异）
+
+| 图引擎 | 与事实表的事务关系 | 一致性级别 | 图写失败时 |
+|---|---|---|---|
+| relational | 表即图（递归 CTE 直查同一张表） | 强（同一查询） | —（无独立图写） |
+| age | 同库**同事务**（`replace_edges` 事务内钩子） | **强一致**：表图同生共死 | 图写失败 = 整批回滚（表也不落——宁可无图不可漂移） |
+| neo4j | **跨服务**独立进程，无跨库事务 | **最终一致**：表先提交恒为源，镜像随后追写 | 表照常提交；镜像失败 **warn + 计数**（`mirror_failure_count`）不回滚不报错，允许暂时落后，**serve 启动 rebuild 全量收敛** |
+
+选型口径：要「图与表永不脱节」选 AGE（代价：PG 同库约束 + openCypher 无参数绑定的转义面）；要「专业图库原生查询 + 存储/图自由组合」选 Neo4j（代价：接受镜像短暂落后窗口——启动 rebuild 收敛 + 失败计数可观测）。两边 `memory_edges` 表恒为 source of truth（R-M23-2），图永远只是查询面镜像——跨引擎一致性由架构保证而非逐实现自觉。
 
 ### AGE 部署注记
 
@@ -444,9 +483,25 @@ graph_backend = "relational"   # 缺省：既有递归 CTE（edges_for 语义）
 
 本地测试容器（`lingtai-age-test` @127.0.0.1:15434，env `LINGTAI_TEST_AGE_DSN`）：DockerHub 不可达环境走 GitHub 源码编译引导（pgvector:pg16 基镜像 + AGE `PG16/v1.5.0-rc0` make install；一次性引导产物在开发机 `/tmp/age-build/`，机器级步骤见项目记忆 `lingtai-pg-test-env`）。
 
-### 专业图数据库扩展点（R-M23-1 适配层价值）
+### Neo4j 部署注记（M24）
 
-`GraphBackend` 是独立 trait（不扩 StoreBackend——存储面已大）：`graph_neighborhood(seed, hops, only_scope)` / `sync_edges(batch)` / `rebuild_graph()` 三法。**接 Neo4j / NebulaGraph 等专业图库 = 新增一个实现**（把邻域遍历下推到原生查询语言），serve/api/UI 零改动——门面 `Lingtai::graph_neighborhood` 委托当前挂载的实现，`[storage.postgres] graph_backend` 取值域随之扩展。任何实现都遵循同一套纪律：`memory_edges` 表恒为事实源、图只是查询面镜像（启动 rebuild + 写路径同步）——跨引擎一致性由架构保证而非逐实现自觉。
+生产（一次性）：
+
+1. 部署 Neo4j 5（**community 版即可**——lingtai 只用单 database；注意 community 版**无多 database**，数据恒落缺省 `neo4j` 库，多套环境不能靠分库隔离）。容器形态：`docker run -e NEO4J_AUTH=neo4j/<password> -p 7687:7687 -p 7474:7474 neo4j:5`（7687 bolt / 7474 http）；
+2. serve 配置 `[storage.graph] graph_backend = "neo4j"` + `[storage.graph.neo4j] {uri, user, password}`（三键必填，缺任一启动指名报错；连不上启动明确报错点名配置键 + 脱敏 uri，不静默回落 relational）；
+3. 图由 serve 启动自动 rebuild（幂等清空重灌），无需手工导入。
+
+**数据口径（R-M23-2 / R-M24-1）**：与 AGE 同纪律——`memory_edges` 表恒为 source of truth，Neo4j 图只是查询面镜像；差异在事务关系（见上「一致性级别」表）。边写路径 `replace_edges` 表提交后经镜像钩子（`EdgeMirrorHook`）追写：**镜像全换语义**——删种子触达边 + MERGE 新边集，**同一 Neo4j 事务原子**（与表侧全换对齐，无删后建前的中间可见态，防 stale 边残留）；失败自消化（warn + `mirror_failure_count` 计数，永不向表写路径回传失败——表已提交不可也不需回滚）。**元数据自表装配**（R-M24-3，沿 M23 架构）：Cypher 只供拓扑（顶点 `Memory {id}`、边 `RELATES {weight,reason}`，无向边按 canonical 存储序定向），title/scope/type/status 实时自 memories 表读（图后端持 StoreBackend 引用——故跨 sqlite/PG 通用），改表即刻反映无「陈旧至重启」窗口。
+
+**注入与连接面**：全程原生 `$param` 参数绑定（id/weight/reason/种子列表无一拼接）；唯一例外是变长路径深度 `*1..{hops}`（Neo4j 语法不支持参数位）——hops 已钳 1..=2，按白名单分派两条字面语句，无用户数据进文本。`neo4rs` 池**惰性建连**（构造成功 ≠ 服务可达）——serve 启动以显式事务单发探测（BEGIN 一次往返不重试）逼出真实握手，连不上快败明确报错；写路径恒走显式事务单发不重试（绕开驱动对普通 run 的瞬态退避重试——死端口秒败不拖 60s），读路径自动重试（只读无副作用）。
+
+**当前边界（递延项）**：认证走 user/password 两键（TLS / `neo4j+s` 加密协议族未实测）；集群（causal cluster）与 Enterprise 多 database 未验证；图数据无独立备份策略（表恒为源——任意时刻可 rebuild 重建，Neo4j 侧数据可弃）。
+
+本地测试容器（`lingtai-neo4j-test` @127.0.0.1:17687 bolt / 17474 http，env `LINGTAI_TEST_NEO4J_URI`，`neo4j:5` 镜像 + `NEO4J_AUTH=neo4j/lingtai-neo4j`；机器级引导步骤见项目记忆 `lingtai-pg-test-env`）。
+
+### 专业图数据库扩展点（R-M23-1 适配层价值——M24 已兑现）
+
+`GraphBackend` 是独立 trait（不扩 StoreBackend——存储面已大）：`graph_neighborhood(seed, hops, only_scope)` / `sync_edges(batch)` / `rebuild_graph()` 三法。M23 立此扩展点时的承诺是「**接 Neo4j / NebulaGraph 等专业图库 = 新增一个实现，serve/api/UI 零改动**」——**M24 兑现**：Neo4jGraph（spec §12.20）作为首个专业图数据库实现接入，trait 三法签名零改动，`GET /api/graph` wire、`/graph` SVG 页、MCP、stats 全部零触碰——门面 `Lingtai::graph_neighborhood` 委托当前挂载的实现，`graph_backend` 取值域随之扩展一位。实现增量只有三处：新实现本体（`Neo4jGraph`）+ open 链挂载分支（配置解析 + attach + 启动 rebuild）+ 跨服务镜像钩子（`EdgeMirrorHook`——AGE 的同事务内嵌同步不适用于跨进程，故另开镜像槽由门面 `replace_edges` 表提交后分派）。接第四个引擎（NebulaGraph 等）仍是同款动作：新实现 + 挂载分支，消费面零改动。任何实现都遵循同一套纪律：`memory_edges` 表恒为事实源、图只是查询面镜像（启动 rebuild + 写路径同步）——跨引擎一致性由架构保证而非逐实现自觉。
 
 ## 检索质量评测：`lingtai eval`（M11）
 

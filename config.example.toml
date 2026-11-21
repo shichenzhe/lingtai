@@ -46,17 +46,34 @@ data_dir = "./data"
 #                                          # 环境（如托管 PG）沿用本地 tantivy，行为 =
 #                                          # M16 前现状（不探测扩展不建索引）；未知值
 #                                          # 启动报错。
-# graph_backend = "relational"             # 可选（M23）：图谱查询面（/api/graph 与
-#                                          # /graph 页）的图引擎——"relational"（缺省）：
-#                                          # 既有递归 CTE（edges_for 语义）封装，零漂移
-#                                          # （SQLite 部署恒此值，无配置面）；
+# graph_backend = "relational"             # 可选（M23，M24 起为回落键）：图谱查询面
+#                                          # （/api/graph 与 /graph 页）的图引擎——
+#                                          # "relational"（缺省）：既有递归 CTE
+#                                          # （edges_for 语义）封装，零漂移；
 #                                          # "age"：Apache AGE openCypher 镜像（PG 专用）
 #                                          # ——前置：DBA 先 CREATE EXTENSION age;（AGE
 #                                          # v1.5 PG16 线实测；图 'lingtai' 由 serve 启动
 #                                          # 自动创建），扩展缺席启动明确报错不静默回落
 #                                          # （memory_edges 表恒为事实源，AGE 只是查询面
-#                                          # 镜像）。未知值启动报错。详见 README
-#                                          # 「图谱查询面（M23）」节。
+#                                          # 镜像）；"neo4j"（M24）：Neo4j Cypher 镜像，
+#                                          # 任意存储可用（连接参数在
+#                                          # [storage.graph.neo4j]；最终一致——跨服务
+#                                          # 镜像，启动 rebuild 收敛）。未知值启动报错。
+#                                          # M24 权威键为 [storage.graph] graph_backend
+#                                          #（未设回落本键）。详见 README「图谱查询面」节。
+# [storage.graph]                          # 可选（M24）：图谱面权威段（注释示例——本
+#                                          # 文件零生效键铁则不变）——graph_backend 未设
+#                                          # 时回落上方 [storage.postgres] 键；与存储后端
+#                                          # 正交：sqlite 库 + neo4j 图合法（解耦首例），
+#                                          # sqlite + age 启动拒绝（AGE 依赖同库 PG）。
+# graph_backend = "neo4j"                  # 取值域同上（relational | age | neo4j）
+# [storage.graph.neo4j]                    # graph_backend = "neo4j" 时三键必填——缺任一
+#                                          # 启动指名报错；连不上启动明确报错不静默回落
+#                                          # （配置语义明确铁则）。
+# uri = "neo4j://127.0.0.1:7687"           # bolt 端口缺省 7687（uri userinfo 凭据不解析
+#                                          # ——认证走 user/password 两键）
+# user = "neo4j"
+# password = "change-me"
 # PG 部署前提：服务端装 pgvector（缺失启动报错）+ 缺省 bm25_backend 时 pg_search
 # （三形态：paradedb 官方镜像 / deb+rpm+pkg 包 + preload / 逃生舱 tantivy）+
 # 部署机 PATH 有 pg_dump（缺失启动 warn"快照不可用"）。完整模板与已知边界见

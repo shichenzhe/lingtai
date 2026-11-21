@@ -32,11 +32,15 @@ bm25_backend = "pg_search" # 可选（M16）：BM25 通道——"pg_search"（�
                            # 内置 PG，connect 预建扩展 + bm25 索引）|
                            # "tantivy"（逃生舱：无法安装 pg_search 的环境沿用
                            # 本地 tantivy）；未知值启动报错
-# graph_backend = "relational" # 可选（M23）：图谱查询面（/api/graph 与 /graph）
-                           # 图引擎——"relational"（缺省：既有递归 CTE，零漂移）|
-                           # "age"（Apache AGE openCypher 镜像：DBA 先
-                           # CREATE EXTENSION age;，扩展缺席启动明确报错）；
-                           # 未知值启动报错。详见 README「图谱查询面（M23）」节
+# graph_backend = "relational" # 可选（M23，M24 起为回落键）：图谱查询面（/api/graph
+                           # 与 /graph）图引擎——"relational"（缺省：既有递归 CTE，
+                           # 零漂移）| "age"（Apache AGE openCypher 镜像：DBA 先
+                           # CREATE EXTENSION age;，扩展缺席启动明确报错）|
+                           # "neo4j"（M24：Neo4j Cypher 镜像，参数在
+                           # [storage.graph.neo4j]，最终一致跨服务镜像）；
+                           # 未知值启动报错。M24 权威键 [storage.graph] graph_backend
+                           #（未设回落本键）——详见 README「图谱查询面」节与
+                           # config.example.toml 的 [storage.graph] 注释示例
 
 [backup]
 strategy = "snapshot"      # PG 侧快照 = pg_dump -Fc 产物（backups/lingtai-*.dump）
