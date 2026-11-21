@@ -99,6 +99,8 @@ fn main() -> anyhow::Result<()> {
             json,
             seed,
             adopt,
+            data_dir,
+            warmup_secs,
         } => cli::commands::eval::execute(
             suite,
             dataset_file,
@@ -108,6 +110,8 @@ fn main() -> anyhow::Result<()> {
             json,
             seed,
             adopt,
+            data_dir,
+            warmup_secs,
         )?,
     }
     Ok(())

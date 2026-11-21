@@ -165,6 +165,17 @@ pub enum Command {
         /// 采纳注入：种子后对每个查询 gold 集前 N 条发 GET 触访问时间戳（模拟行为历史，度量 recency 旋钮用；0=关闭）
         #[arg(long, default_value_t = 0)]
         adopt: u32,
+        /// 预热库目录（M28 跨臂复用：目录含 eval-seed-map.json 时复用库、
+        /// 跳过播种/adopt/异质化；首跑播种后写 seed-map。目录不存在先建、
+        /// 跑完不删——A/B 各臂换 --embedding-*/LINGTAI_EVAL_EXTRA_TOML 复用
+        /// 同一份语料库）
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// 播种/复用完成后、首查询前的边集收敛等待上限秒数（M28：GET
+        /// /api/graph?seed=&hops=1 轮询，5s 间隔，读数连续两个间隔不变即
+        /// 收敛；0=不等待）
+        #[arg(long, default_value_t = 0)]
+        warmup_secs: u64,
     },
 }
 
@@ -448,6 +459,8 @@ mod tests {
                 json,
                 seed,
                 adopt,
+                data_dir,
+                warmup_secs,
             } => {
                 assert_eq!(suite, "synth-zh-100");
                 assert_eq!(dataset_file, None);
@@ -457,6 +470,9 @@ mod tests {
                 assert!(!json);
                 assert_eq!(seed, 42);
                 assert_eq!(adopt, 0);
+                // M28 两旗标缺省零漂移：无预热库、不等待
+                assert_eq!(data_dir, None);
+                assert_eq!(warmup_secs, 0);
             }
             other => panic!("应解析为 Eval，实际 {other:?}"),
         }
@@ -477,6 +493,10 @@ mod tests {
             "7",
             "--adopt",
             "3",
+            "--data-dir",
+            "/tmp/eval-store",
+            "--warmup-secs",
+            "30",
         ])
         .unwrap();
         match cli.command {
@@ -489,6 +509,8 @@ mod tests {
                 json,
                 seed,
                 adopt,
+                data_dir,
+                warmup_secs,
             } => {
                 assert_eq!(suite, "synth-zh-10");
                 assert_eq!(dataset_file, None);
@@ -498,6 +520,9 @@ mod tests {
                 assert!(json);
                 assert_eq!(seed, 7);
                 assert_eq!(adopt, 3);
+                // M28：显式 --data-dir / --warmup-secs 解析
+                assert_eq!(data_dir, Some(PathBuf::from("/tmp/eval-store")));
+                assert_eq!(warmup_secs, 30);
             }
             other => panic!("应解析为 Eval，实际 {other:?}"),
         }

@@ -35,6 +35,13 @@
 //! `dataset.skipped_queries` 计数 + stderr 一行汇总，跳过项不进
 //! recall/MRR 分母；仅 400 一类降级，连接错/5xx 仍硬失败（见
 //! [`eval_body`] 打分循环）。
+//!
+//! M28（eval 提速）：①播种/异质化并发化（窗口 [`EVAL_CONCURRENCY`]，
+//! ids 按请求序归位，打分循环保持串行——recency 回写时序是可比性前提）；
+//! ②`--data-dir <PATH>` 预热库跨臂复用（seed-map 判定，复用跳过播种/
+//! adopt/异质化三段——时间戳与 confidence 旋钮面不容重放）；③
+//! `--warmup-secs N` 边集收敛等待（`GET /api/graph` 轮询至读数稳定，
+//! 见 [`warmup_converge`]）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -48,6 +55,25 @@ use crate::output::formatter::format_table;
 /// 跨 scope 播种槽（personal/team 混合，成员全局四槽轮转——保证每簇
 /// 至少各落一个 team / personal scope，前缀顺带断言有料）。
 const SCOPES: [&str; 4] = ["team:eng", "personal:eval", "team:qa", "personal:beta"];
+
+/// 播种/异质化并发窗口（M28：串行 for-await 是 peer 会话三慢因之二；
+/// 结果按请求序归位保 ids ↔ memories 映射，打分循环保持串行不动）。
+const EVAL_CONCURRENCY: usize = 8;
+
+/// seed-map 文件名（M28 --data-dir）：`<data_dir>/eval-seed-map.json`，
+/// 内容 = 播种请求序的 ids（与 dataset.memories 下标一一对应）。
+const SEED_MAP_FILE: &str = "eval-seed-map.json";
+
+/// warmup 边集采样数（M28 --warmup-secs）：ids 均匀取样。
+const WARMUP_SAMPLES: usize = 8;
+
+/// warmup 轮询间隔秒数。
+const WARMUP_INTERVAL_SECS: u64 = 5;
+
+/// warmup 收敛判据 = 读数连续两个间隔不变（M28 brief 测③语义：首次
+/// 读数与其后一次复查相等不算收敛——防播种刚结束的伪稳定；「两轮
+/// 不变」按两个间隔的持平解，边数变更即重置计数）。
+const WARMUP_STABLE_INTERVALS: u32 = 2;
 
 /// 子集名（synth 生成器与外部数据集共用同一命名空间）：报告的
 /// lexical / paraphrase 分列按子集名匹配，其余名仅计入 all；外部数据集
@@ -149,7 +175,7 @@ const FILLERS: &[&str] = &[
 /// eval 子命令入口：数据集来源二选一（--dataset-file 外部文件 / 缺省
 /// synth 套件；clap 已保证互斥与缺省零漂移）→ 校验参数 → 自建 tokio
 /// Runtime 跑 [`run_eval`] → 表格 / JSON 输出（stdout 数据通道）。
-/// 平参签名与 main.rs 的 clap 变体解构一一对应（8 参，见 allow）。
+/// 平参签名与 main.rs 的 clap 变体解构一一对应（10 参，见 allow）。
 #[allow(clippy::too_many_arguments)]
 pub fn execute(
     suite: String,
@@ -160,6 +186,8 @@ pub fn execute(
     json: bool,
     seed: u64,
     adopt: u32,
+    data_dir: Option<PathBuf>,
+    warmup_secs: u64,
 ) -> Result<()> {
     // --dataset-file 时跳过 gen_dataset（suite 定为 clap 缺省值，不解析）；
     // 都不给 → suite 缺省 synth-zh-100，与 M11 行为零漂移。报告溯源：
@@ -190,7 +218,15 @@ pub fn execute(
     };
     let ks = normalize_ks(ks)?;
     let rt = tokio::runtime::Runtime::new()?;
-    let report = rt.block_on(run_eval(&dataset, &origin, &ks, embedding, adopt))?;
+    let report = rt.block_on(run_eval(
+        &dataset,
+        &origin,
+        &ks,
+        embedding,
+        adopt,
+        data_dir.as_deref(),
+        warmup_secs,
+    ))?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -795,8 +831,16 @@ fn skip_summary_line(count: usize, first_example: &str) -> String {
     format!("skipped {count} queries (HTTP 400, syntax-class; e.g. \"{example}\")")
 }
 
-/// 评测本体（serve 已就绪）：播种 → 采纳注入（--adopt）→ 逐查询打分 →
-/// 指标 + 顺带断言。`source` = dataset.source（synth | 外部文件路径）。
+/// 评测本体（serve 已就绪）：播种/复用 → 采纳注入（--adopt）→ 语料
+/// 异质化 → warmup 收敛等待（--warmup-secs）→ 逐查询打分 → 指标 +
+/// 顺带断言。`source` = dataset.source（synth | 外部文件路径）。
+///
+/// M28 `--data-dir`：给出且含可解析 seed-map 时复用预热库——**跳过播种
+/// /adopt/异质化三段**（时间戳与 confidence 是 recency/confidence A/B 的
+/// 旋钮面，复用库上重放会漂移；ids 读自 seed-map）；首跑播种后写
+/// seed-map。M28 `--warmup-secs > 0`：播种/复用完成后、首查询前轮询
+/// /api/graph 边集至收敛或上限（见 [`warmup_converge`]）。
+#[allow(clippy::too_many_arguments)]
 async fn eval_body(
     backend: &RestBackend,
     dataset: &Dataset,
@@ -804,54 +848,72 @@ async fn eval_body(
     ks: &[usize],
     mode: &str,
     adopt: u32,
+    data_dir: Option<&Path>,
+    warmup_secs: u64,
 ) -> Result<EvalReport> {
-    // 播种（scope 四槽轮转；add 内联嵌入——embedding 态下向量即时就位；
-    // 外部数据集的 title/tags 透传，type 恒 episodic，走既有 NewMemory 校验）
-    let mut ids: Vec<String> = Vec::with_capacity(dataset.memories.len());
-    for (i, m) in dataset.memories.iter().enumerate() {
-        let dto = backend
-            .add(AddMemoryRequest {
-                type_: m.type_.to_string(),
-                body: m.body.clone(),
-                title: m.title.clone(),
-                scope: Some(SCOPES[i % SCOPES.len()].to_string()),
-                tags: m.tags.clone(),
-                sources: vec![],
-            })
-            .await
-            .context("播种失败（POST /api/memories）")?;
-        ids.push(dto.id);
-    }
-
-    // 采纳注入（M17 --adopt N）：种子完成之后、第一条评测查询之前——对每
-    // 查询 gold 集前 N 条发 GET 触服务端 last_accessed_at（get 底账语义），
-    // 给 gold 注入人工行为历史，使 LINGTAI_EVAL_EXTRA_TOML 注入的
-    // `[search]` recency 旋钮首次可在有访问记录的数据上 A/B。失败仅跳过
-    // 不中断（度量轨，非正确性路径）；N=0 → 零注入（现状零漂移）。
-    let targets = adopt_targets(dataset, adopt as usize);
-    for &i in &targets {
-        let _ = backend.get(&ids[i]).await;
-    }
-    if !targets.is_empty() {
-        eprintln!(
-            "adoption injected: {} items (gold 前 {} 条/查询)",
-            targets.len(),
-            adopt
-        );
-    }
-
-    // 语料异质化（调参信号）：REST add 的 confidence 恒 0.5、无访问历史
-    // ——全同置信 + 零 recency 下加权因子是数学 no-op，`[search]` 开/关
-    // 的 A/B 读不出差异。按槽位确定性打散：confidence 0.4..0.9（PATCH），
-    // 每第 3 条触发一次读取（get 刷 last_accessed_at = recency 信号）。
-    for (i, id) in ids.iter().enumerate() {
-        patch_confidence(backend, id, 0.4 + (i % 6) as f64 * 0.1).await?;
-        if i % 3 == 0 {
-            backend
-                .get(id)
-                .await
-                .with_context(|| format!("触发读取失败（id {id}）"))?;
+    // 播种/复用分派（M28 --data-dir）。播种（scope 四槽轮转；add 内联
+    // 嵌入——embedding 态下向量即时就位；外部数据集的 title/tags 透传，
+    // type 恒按数据集，走既有 NewMemory 校验）并发化（窗口
+    // [`EVAL_CONCURRENCY`]），ids 按请求序归位。
+    let ids = match data_dir.and_then(load_seed_map) {
+        Some(ids) => {
+            // ids[i] ↔ memories[i] 是 gold 打分的事实源：数据集变了（seed/
+            // suite/dataset-file 换过）而目录没换 → 长度对不上即拒（重播
+            // 会与库内既有记忆重复，静默换算更毒——fail fast）
+            if ids.len() != dataset.memories.len() {
+                bail!(
+                    "eval-seed-map.json（{} 条 ids）与当前数据集（{} 条 memories）不同源：\
+                     换用空的 --data-dir 重建预热库，或改回生成该库的数据集参数",
+                    ids.len(),
+                    dataset.memories.len()
+                );
+            }
+            eprintln!(
+                "reusing prebuilt store at {} ({} memories)",
+                data_dir
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                ids.len()
+            );
+            ids
         }
+        None => {
+            let ids = seed_store(backend, dataset).await?;
+
+            // 采纳注入（M17 --adopt N）：种子完成之后、第一条评测查询之前——对每
+            // 查询 gold 集前 N 条发 GET 触服务端 last_accessed_at（get 底账语义），
+            // 给 gold 注入人工行为历史，使 LINGTAI_EVAL_EXTRA_TOML 注入的
+            // `[search]` recency 旋钮首次可在有访问记录的数据上 A/B。失败仅跳过
+            // 不中断（度量轨，非正确性路径）；N=0 → 零注入（现状零漂移）。
+            let targets = adopt_targets(dataset, adopt as usize);
+            for &i in &targets {
+                let _ = backend.get(&ids[i]).await;
+            }
+            if !targets.is_empty() {
+                eprintln!(
+                    "adoption injected: {} items (gold 前 {} 条/查询)",
+                    targets.len(),
+                    adopt
+                );
+            }
+
+            // 语料异质化（调参信号）：REST add 的 confidence 恒 0.5、无访问历史
+            // ——全同置信 + 零 recency 下加权因子是数学 no-op，`[search]` 开/关
+            // 的 A/B 读不出差异。按槽位确定性打散：confidence 0.4..0.9（PATCH），
+            // 每第 3 条触发一次读取（get 刷 last_accessed_at = recency 信号）。
+            // M28 并发化（每条内部保持 PATCH → GET 顺序）。
+            heterogenize_corpus(backend, &ids).await?;
+
+            if let Some(dir) = data_dir {
+                save_seed_map(dir, &ids)?;
+            }
+            ids
+        }
+    };
+
+    // warmup 收敛等待（M28 --warmup-secs）：复用/播种两路径之后、首查询前
+    if warmup_secs > 0 {
+        warmup_converge(backend, &ids, warmup_secs).await?;
     }
 
     // 逐查询打分（limit = max k；返回序即排名）。单查询 HTTP 400（tantivy
@@ -983,6 +1045,177 @@ async fn eval_body(
     })
 }
 
+// ---- M28：并发播种 / 异质化、seed-map、warmup 收敛 ----
+
+/// RestBackend 的浅拷贝（spawn 任务需 'static；base/token 均廉价克隆）。
+fn shallow_backend(b: &RestBackend) -> RestBackend {
+    RestBackend {
+        base: b.base.clone(),
+        auth_token: b.auth_token.clone(),
+    }
+}
+
+/// 并发播种（M28）：`buffer_unordered(8)` 语义经 tokio JoinSet 落地
+/// （窗口 [`EVAL_CONCURRENCY`]，仓库无 futures 直依赖）；每个任务带
+/// 请求下标返回 `(i, id)`，**按请求序归位**——ids[i] ↔ dataset.memories[i]
+/// 是 gold 打分的事实源，完成序乱序不得泄漏（测④锁）。失败 fail-fast：
+/// 任一 add 失败即返回（JoinSet drop 时在飞任务全部中止，等价串行版的
+/// 首错即止）。
+async fn seed_store(backend: &RestBackend, dataset: &Dataset) -> Result<Vec<String>> {
+    let n = dataset.memories.len();
+    let mut ids: Vec<String> = vec![String::new(); n];
+    let mut set: tokio::task::JoinSet<anyhow::Result<(usize, String)>> =
+        tokio::task::JoinSet::new();
+    let mut spawned = 0usize;
+    let mut joined = 0usize;
+    while joined < n {
+        while spawned < n && set.len() < EVAL_CONCURRENCY {
+            let b = shallow_backend(backend);
+            let m = &dataset.memories[spawned];
+            let req = AddMemoryRequest {
+                type_: m.type_.to_string(),
+                body: m.body.clone(),
+                title: m.title.clone(),
+                scope: Some(SCOPES[spawned % SCOPES.len()].to_string()),
+                tags: m.tags.clone(),
+                sources: vec![],
+            };
+            let idx = spawned;
+            set.spawn(async move {
+                let dto = b.add(req).await.context("播种失败（POST /api/memories）")?;
+                Ok((idx, dto.id))
+            });
+            spawned += 1;
+        }
+        let (idx, id) = set.join_next().await.expect("窗口循环保证在飞任务非空")??;
+        ids[idx] = id;
+        joined += 1;
+    }
+    Ok(ids)
+}
+
+/// 语料异质化（M28 并发化，语义与原串行段一致）：按槽位 PATCH confidence
+/// 0.4..0.9 + 每第 3 条 GET 刷 last_accessed_at；每条内部保持 PATCH → GET
+/// 顺序（读时间戳晚于置信度落定）。无结果需归位，仅 fail-fast。
+async fn heterogenize_corpus(backend: &RestBackend, ids: &[String]) -> Result<()> {
+    let n = ids.len();
+    let mut set: tokio::task::JoinSet<anyhow::Result<()>> = tokio::task::JoinSet::new();
+    let mut spawned = 0usize;
+    let mut joined = 0usize;
+    while joined < n {
+        while spawned < n && set.len() < EVAL_CONCURRENCY {
+            let b = shallow_backend(backend);
+            let id = ids[spawned].clone();
+            let confidence = 0.4 + (spawned % 6) as f64 * 0.1;
+            let touch = spawned % 3 == 0;
+            set.spawn(async move {
+                patch_confidence(&b, &id, confidence).await?;
+                if touch {
+                    b.get(&id)
+                        .await
+                        .with_context(|| format!("触发读取失败（id {id}）"))?;
+                }
+                Ok(())
+            });
+            spawned += 1;
+        }
+        set.join_next().await.expect("窗口循环保证在飞任务非空")??;
+        joined += 1;
+    }
+    Ok(())
+}
+
+/// seed-map 路径：`<data_dir>/eval-seed-map.json`。
+fn seed_map_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(SEED_MAP_FILE)
+}
+
+/// 读 seed-map：存在且可解析为 `Vec<String>` → 复用判定通过（M28：
+/// 其余形态——不存在/坏 JSON——一律走首跑播种，覆盖写）。
+fn load_seed_map(data_dir: &Path) -> Option<Vec<String>> {
+    let raw = std::fs::read_to_string(seed_map_path(data_dir)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// 写 seed-map（目录不存在先建——与 run() 的 create_dir_all 幂等一致）。
+fn save_seed_map(data_dir: &Path, ids: &[String]) -> Result<()> {
+    let p = seed_map_path(data_dir);
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("创建 seed-map 目录失败（{}）", parent.display()))?;
+    }
+    let body = serde_json::to_string_pretty(ids).context("序列化 seed-map 失败")?;
+    std::fs::write(&p, body).with_context(|| format!("写 seed-map 失败（{}）", p.display()))
+}
+
+/// 单轮 warmup 读数：ids 均匀 [`WARMUP_SAMPLES`] 样本，逐个
+/// `GET /api/graph?seed=<id>&hops=1`（M23 端点；无鉴权临时 serve 直读，
+/// fetch_vectors 同款直连形态——RestBackend 无 graph 面，MCP crate 零触碰），
+/// 取各响应 edges 数组长度之和。
+async fn graph_edge_total(backend: &RestBackend, ids: &[String]) -> Result<u64> {
+    let step = (ids.len() / WARMUP_SAMPLES).max(1);
+    let mut total = 0u64;
+    for id in ids.iter().step_by(step) {
+        let mut url = backend.base.join("/api/graph").context("join /api/graph")?;
+        url.query_pairs_mut()
+            .append_pair("seed", id)
+            .append_pair("hops", "1");
+        let resp = reqwest::Client::new()
+            .get(url)
+            .send()
+            .await
+            .with_context(|| format!("GET /api/graph（seed {id}）"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("GET /api/graph failed: {status}: {body}");
+        }
+        let v: serde_json::Value = resp.json().await.context("decode /api/graph")?;
+        total += v["edges"].as_array().map_or(0, |a| a.len() as u64);
+    }
+    Ok(total)
+}
+
+/// warmup stderr 摘要行（`warmup: edges=<total> waited=<secs>
+/// (converged|timeout)`——stdout 是数据通道，进度语义走 stderr；格式经
+/// [`warmup_summary_line`] 纯函数化供测试锁）。
+fn warmup_summary_line(edges: u64, waited: u64, converged: bool) -> String {
+    format!(
+        "warmup: edges={edges} waited={waited} ({})",
+        if converged { "converged" } else { "timeout" }
+    )
+}
+
+/// 边集收敛等待（M28 --warmup-secs）：播种/复用完成后、首查询前轮询
+/// [`graph_edge_total`]；[`WARMUP_INTERVAL_SECS`] 间隔，读数连续
+/// [`WARMUP_STABLE_INTERVALS`] 个间隔不变 = converged，budget 秒上限到
+/// = timeout——两态都继续评测（等待是收敛性优化不是正确性前提）。
+/// 失败（连接错/非 2xx）硬失败：warmup 是对刚起 serve 的首次全端点健康
+/// 检查，静默吞掉掩盖 serve 缺陷。
+async fn warmup_converge(backend: &RestBackend, ids: &[String], budget_secs: u64) -> Result<()> {
+    let mut prev: Option<u64> = None;
+    let mut stable_intervals = 0u32;
+    let mut waited = 0u64;
+    loop {
+        let edges = graph_edge_total(backend, ids).await?;
+        stable_intervals = match prev {
+            Some(p) if p == edges => stable_intervals + 1,
+            _ => 0,
+        };
+        prev = Some(edges);
+        if stable_intervals >= WARMUP_STABLE_INTERVALS {
+            eprintln!("{}", warmup_summary_line(edges, waited, true));
+            return Ok(());
+        }
+        if waited + WARMUP_INTERVAL_SECS > budget_secs {
+            eprintln!("{}", warmup_summary_line(edges, waited, false));
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_secs(WARMUP_INTERVAL_SECS)).await;
+        waited += WARMUP_INTERVAL_SECS;
+    }
+}
+
 /// `PATCH /api/memories/{id}`：仅改 confidence（语料异质化——标题/正文
 /// 不动，不触发重嵌）。
 async fn patch_confidence(backend: &RestBackend, id: &str, confidence: f64) -> Result<()> {
@@ -1024,21 +1257,37 @@ async fn fetch_vectors(backend: &RestBackend) -> u64 {
 /// 数据集由调用方构造（synth [`gen_dataset`] / 外部 [`parse_dataset_file`]
 /// 二选一，M19）；`origin` 回填报告溯源（suite/seed/dataset.source，
 /// 见 [`ReportOrigin`]）。serve 子进程 = 自身二进制（生产路径零漂移）；
-/// 测试注入见 [`run_eval_with_bin`]。
+/// 测试注入见 [`run_eval_with_bin`]。`data_dir`（M28 --data-dir）给出时
+/// 作为 serve 数据目录（跨臂复用预热库，跑完不删）；`warmup_secs` 见
+/// [`warmup_converge`]。
+#[allow(clippy::too_many_arguments)]
 async fn run_eval(
     dataset: &Dataset,
     origin: &ReportOrigin,
     ks: &[usize],
     embedding: Option<(&str, &str)>,
     adopt: u32,
+    data_dir: Option<&Path>,
+    warmup_secs: u64,
 ) -> Result<EvalReport> {
     let bin: PathBuf = std::env::current_exe().context("定位 lingtai 二进制")?;
-    run_eval_with_bin(&bin, dataset, origin, ks, embedding, adopt).await
+    run_eval_with_bin(
+        &bin,
+        dataset,
+        origin,
+        ks,
+        embedding,
+        adopt,
+        data_dir,
+        warmup_secs,
+    )
+    .await
 }
 
 /// [`run_eval`] 的二进制注入形态（M19 Task 2）：serve 子进程路径由调用方
 /// 给出——生产走 [`run_eval`]（current_exe）；单元测试内 current_exe 是
 /// libtest 壳非 CLI，注入真二进制以复用同一评测全流程。
+#[allow(clippy::too_many_arguments)]
 async fn run_eval_with_bin(
     bin: &Path,
     dataset: &Dataset,
@@ -1046,15 +1295,25 @@ async fn run_eval_with_bin(
     ks: &[usize],
     embedding: Option<(&str, &str)>,
     adopt: u32,
+    data_dir: Option<&Path>,
+    warmup_secs: u64,
 ) -> Result<EvalReport> {
     let work = tempfile::tempdir()?;
+    // M28 --data-dir 分派：给出时数据目录 = 该路径（不存在先建；跑完不删
+    // ——cfg/log 仍走临时 work 照删，仅持久库不删）；缺省 work/data 临时
+    // 态随 work 全清（零漂移）。
+    let data_root = match data_dir {
+        Some(p) => {
+            std::fs::create_dir_all(p)
+                .with_context(|| format!("创建 --data-dir 失败（{}）", p.display()))?;
+            p.to_path_buf()
+        }
+        None => work.path().join("data"),
+    };
     let port = free_port()?;
     let cfg_path = work.path().join("eval-serve.toml");
     let log_path = work.path().join("serve.log");
-    std::fs::write(
-        &cfg_path,
-        serve_toml(&work.path().join("data"), port, embedding),
-    )?;
+    std::fs::write(&cfg_path, serve_toml(&data_root, port, embedding))?;
 
     let mut child = tokio::process::Command::new(bin)
         .args(["serve", "--config"])
@@ -1085,7 +1344,17 @@ async fn run_eval_with_bin(
         ReportOrigin::Synth { .. } => "synth",
         ReportOrigin::External { path } => path.as_str(),
     };
-    let res = eval_body(&backend, dataset, source, ks, &mode, adopt).await;
+    let res = eval_body(
+        &backend,
+        dataset,
+        source,
+        ks,
+        &mode,
+        adopt,
+        data_dir,
+        warmup_secs,
+    )
+    .await;
     shutdown_child(&mut child).await;
     let mut report = res?;
     match origin {
@@ -1857,6 +2126,8 @@ mod tests {
                 &[1, 3],
                 None,
                 0,
+                None,
+                0,
             ))
             .unwrap();
         // M19 正式化：外部路径 suite 置 "external"（回归 synth 语义——
@@ -1990,6 +2261,8 @@ mod tests {
                 &[1, 3],
                 None,
                 0,
+                None,
+                0,
             ))
             .unwrap();
         // skip+计数：恰 1 条（首条冒号问句），queries 口径仍为数据集总数
@@ -2016,5 +2289,464 @@ mod tests {
         // team:eng 槽）——冒号问句不再把探针打成误报 FAIL
         assert!(report.scope_prefix_ok, "探针应跳过 400 查询仍取到正常读数");
         assert!(report.probe_hits >= 1, "探针在未跳过查询上应有命中");
+    }
+
+    // ---- M28 Task 2：预热库复用 / warmup 收敛 / 并发播种（wiremock 假 serve） ----
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::{method, path, path_regex};
+    use wiremock::{Mock, MockServer, Request as MockRequest, ResponseTemplate};
+
+    /// 唯一临时子目录（std::env::temp_dir() 下；Drop 清理——断言 panic
+    /// 同样不泄漏）。与 tempfile::tempdir 的差别：路径在 run 前不存在、
+    /// 由被测代码 create_dir_all（--data-dir「不存在先建」语义的测面）。
+    struct TempSubdir(std::path::PathBuf);
+
+    impl TempSubdir {
+        fn new(tag: &str) -> Self {
+            let uniq = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            Self(std::env::temp_dir().join(format!(
+                "lingtai-eval-m28-{tag}-{}-{uniq}",
+                std::process::id()
+            )))
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempSubdir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// body → 可区分 id（echo hash 锁：mock 按请求体回 id，ids[i] ↔
+    /// memories[i] 的归位由请求体内容证明——测①/④共用）。
+    fn echo_id(body: &str) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        body.hash(&mut h);
+        format!("id-{:016x}", h.finish())
+    }
+
+    /// 请求体 → body 字段（POST /api/memories 的 JSON）。
+    fn body_of(req: &MockRequest) -> String {
+        req.body_json::<serde_json::Value>()
+            .ok()
+            .and_then(|v| v["body"].as_str().map(str::to_string))
+            .unwrap_or_default()
+    }
+
+    /// MemoryDto 全字段 mock 形状（RestBackend::add/get/search 反序列化所需；
+    /// scope 取 team 槽——scope-prefix 探针不误报 FAIL）。
+    fn dto_json(id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "type": "episodic",
+            "scope": "team:eng",
+            "title": null,
+            "body": "mock body",
+            "confidence": 0.5,
+            "status": "active",
+            "tags": [],
+            "sources": [],
+            "modified_at": "2026-11-21T00:00:00Z"
+        })
+    }
+
+    /// eval 全端点假 serve：POST add（echo id）+ PATCH + GET + search
+    /// （固定命中集）+ stats。graph 端点按用例另挂（测③）。
+    async fn mount_eval_surface(server: &MockServer, hits: Vec<serde_json::Value>) {
+        Mock::given(method("POST"))
+            .and(path("/api/memories"))
+            .respond_with(|req: &MockRequest| {
+                ResponseTemplate::new(200).set_body_json(dto_json(&echo_id(&body_of(req))))
+            })
+            .mount(server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path_regex(r"^/api/memories/[^/]+$"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })),
+            )
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/api/memories/[^/]+$"))
+            .respond_with(|_: &MockRequest| {
+                ResponseTemplate::new(200).set_body_json(dto_json("mock-get"))
+            })
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/search"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "hits": hits })),
+            )
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/stats"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "vectors": 0 })),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// /api/graph 有状态 mock：请求计数 / `samples_per_round` = 轮次，
+    /// 每轮各样本响应的 edges 数组长度 = `edges_of(round)`。
+    async fn mount_graph_rounds<F>(server: &MockServer, samples_per_round: usize, edges_of: F)
+    where
+        F: Fn(usize) -> usize + Send + Sync + 'static,
+    {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let edges_of = Arc::new(edges_of);
+        Mock::given(method("GET"))
+            .and(path("/api/graph"))
+            .respond_with(move |_: &MockRequest| {
+                let round = counter.fetch_add(1, Ordering::SeqCst) / samples_per_round;
+                let n = edges_of(round);
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "nodes": [],
+                    "edges": (0..n).map(|_| serde_json::json!({})).collect::<Vec<_>>()
+                }))
+            })
+            .mount(server)
+            .await;
+    }
+
+    /// 计数（method + path 精确匹配）。
+    fn count_requests(reqs: &[MockRequest], method_: &str, path_: &str) -> usize {
+        reqs.iter()
+            .filter(|r| r.method.as_str() == method_ && r.url.path() == path_)
+            .count()
+    }
+
+    fn mock_backend(server: &MockServer) -> RestBackend {
+        RestBackend {
+            base: reqwest::Url::parse(&server.uri()).unwrap(),
+            auth_token: None,
+        }
+    }
+
+    /// n 条互异 body 的小数据集（gold 下标 [0,1] / [2]；hits 全量回时
+    /// recall@5 = 1.0 可精确断言）。
+    fn dataset_n(n: usize) -> Dataset {
+        Dataset {
+            memories: (0..n)
+                .map(|i| MemSeed {
+                    type_: "episodic",
+                    title: None,
+                    body: format!(
+                        "m28-body-{i:03}：唯一正文编号 {i:03}，echo id 与乱序归位锁的请求体证据。"
+                    ),
+                    tags: vec![],
+                })
+                .collect(),
+            cases: vec![
+                CaseSeed {
+                    query: "m28-body".to_string(),
+                    subset: SUBSET_DEFAULT.to_string(),
+                    gold: vec![0, 1],
+                },
+                CaseSeed {
+                    query: "唯一正文编号".to_string(),
+                    subset: SUBSET_DEFAULT.to_string(),
+                    gold: vec![2],
+                },
+            ],
+        }
+    }
+
+    /// 测①（M28 --data-dir）：临时目录首跑 = 全量播种（POST 数 = 语料数），
+    /// 并写 eval-seed-map.json；同目录二跑 = 零新增 POST/PATCH（复用跳过
+    /// 播种/adopt/异质化三段）、GET /api/search 照常到达（打分不受影响），
+    /// 且二跑使用的 ids 与 seed-map 逐位一致（hits=echo ids 下 recall@5
+    /// = 1.0——gold 用 map ids 打分，错位即 0）。
+    #[test]
+    fn data_dir_reuse_skips_seeding() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_n(6);
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits).await;
+            let backend = mock_backend(&server);
+            let dir = TempSubdir::new("reuse");
+
+            // 首跑：POST = 语料数；seed-map 落盘且内容 = 请求序 ids
+            eval_body(&backend, &ds, "synth", &[5], "bm25", 0, Some(dir.path()), 0)
+                .await
+                .unwrap();
+            let reqs = server.received_requests().await.unwrap();
+            let posts1 = count_requests(&reqs, "POST", "/api/memories");
+            let patch1 = reqs.iter().filter(|r| r.method.as_str() == "PATCH").count();
+            assert_eq!(posts1, ds.memories.len(), "首跑全量播种");
+            assert_eq!(patch1, ds.memories.len(), "异质化 PATCH 每条一次（复用前）");
+            let map_path = dir.path().join("eval-seed-map.json");
+            let map: Vec<String> =
+                serde_json::from_str(&std::fs::read_to_string(&map_path).unwrap()).unwrap();
+            for (i, id) in map.iter().enumerate() {
+                assert_eq!(
+                    id,
+                    &echo_id(&ds.memories[i].body),
+                    "map[{i}] ↔ memories[{i}]"
+                );
+            }
+
+            // 二跑：零新增 POST/PATCH（复用），search 照常（每跑 = 查询 2 + 探针 1）
+            let report = eval_body(&backend, &ds, "synth", &[5], "bm25", 0, Some(dir.path()), 0)
+                .await
+                .unwrap();
+            let reqs2 = server.received_requests().await.unwrap();
+            assert_eq!(
+                count_requests(&reqs2, "POST", "/api/memories"),
+                posts1,
+                "复用零播种"
+            );
+            assert_eq!(
+                reqs2
+                    .iter()
+                    .filter(|r| r.method.as_str() == "PATCH")
+                    .count(),
+                patch1,
+                "复用跳过异质化"
+            );
+            assert_eq!(
+                count_requests(&reqs2, "GET", "/api/search"),
+                2 * (ds.cases.len() + 1),
+                "两跑各 = 查询数 + scope 探针 1（打分照常）"
+            );
+            // ids 与 seed-map 逐位一致：hits = 数据集 echo ids，gold 走 map ids
+            // ——错位则 top-k 命中为空、recall 0（此处锁 1.0）
+            let r5 = report
+                .subsets
+                .all
+                .recall_by_k
+                .iter()
+                .find(|r| r.k == 5)
+                .unwrap();
+            assert!((r5.recall - 1.0).abs() < 1e-9, "实际 {}", r5.recall);
+            assert_eq!(report.dataset.skipped_queries, 0);
+        });
+    }
+
+    /// 测②（M28）：--data-dir 新路径（目录不存在——先建）跑完 →
+    /// `<PATH>/eval-seed-map.json` 在，内容按 serde_json Vec<String> 可解
+    /// 且 = 请求序 ids。
+    #[test]
+    fn seed_map_written_after_fresh_run() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_n(4);
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits).await;
+            let dir = TempSubdir::new("seedmap");
+            assert!(!dir.path().exists(), "新路径：目录由 eval 先建");
+
+            eval_body(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                Some(dir.path()),
+                0,
+            )
+            .await
+            .unwrap();
+
+            let map_path = dir.path().join("eval-seed-map.json");
+            let raw = std::fs::read_to_string(&map_path).unwrap();
+            let parsed: Vec<String> = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed.len(), ds.memories.len());
+            for (i, id) in parsed.iter().enumerate() {
+                assert_eq!(id, &echo_id(&ds.memories[i].body), "ids 保序落盘");
+            }
+        });
+    }
+
+    /// 测③（M28 --warmup-secs）：graph 前两轮 10 边、第三轮起 12 → 首查询
+    /// 在 12 稳定两个间隔后开始（5 轮 × 8 样本 = 40 GET，10/10/12/12/12——
+    /// 若首两轮 10==10 即收敛则只有 16 GET，锁死「防首读伪稳定」语义）；
+    /// 边数每轮变化的 mock + 小 budget → timeout 后打分照常。时钟暂停
+    /// （start_paused）让 5s 间隔在测试墙钟内瞬时推进。
+    #[test]
+    fn warmup_converges_on_stable_edges() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let ds = dataset_n(16);
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+
+            // 收敛路径：10,10,12,12,12 → 第 5 轮（第二个持平间隔）收敛
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits.clone()).await;
+            mount_graph_rounds(&server, 8, |round| if round < 2 { 10 } else { 12 }).await;
+            let report = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                None,
+                30,
+            )
+            .await
+            .unwrap();
+            let reqs = server.received_requests().await.unwrap();
+            assert_eq!(
+                count_requests(&reqs, "GET", "/api/graph"),
+                5 * 8,
+                "5 轮 × 8 样本（r3 首 12，r4/r5 持平两间隔才收敛）"
+            );
+            let first_search = reqs
+                .iter()
+                .position(|r| r.method.as_str() == "GET" && r.url.path() == "/api/search")
+                .unwrap();
+            let last_graph = reqs
+                .iter()
+                .rposition(|r| r.method.as_str() == "GET" && r.url.path() == "/api/graph")
+                .unwrap();
+            assert!(last_graph < first_search, "warmup 全部轮询在首查询前");
+            // 打分不受 warmup 影响（hits = echo ids → 1.0）
+            let r5 = report
+                .subsets
+                .all
+                .recall_by_k
+                .iter()
+                .find(|r| r.k == 5)
+                .unwrap();
+            assert!((r5.recall - 1.0).abs() < 1e-9, "实际 {}", r5.recall);
+            // stderr 摘要行格式（eprintln 走 libtest 捕获——构造函数锁文本）
+            assert_eq!(
+                warmup_summary_line(96, 20, true),
+                "warmup: edges=96 waited=20 (converged)"
+            );
+            assert_eq!(
+                warmup_summary_line(96, 10, false),
+                "warmup: edges=96 waited=10 (timeout)"
+            );
+
+            // 超时路径：边数每轮 +1 永不稳定，budget 11 → r1/r2/r3（0/5/10s）
+            // 后下一轮越界即 timeout，查询照常开跑
+            let server2 = MockServer::start().await;
+            mount_eval_surface(&server2, hits).await;
+            mount_graph_rounds(&server2, 8, |round| 10 + round).await;
+            let report2 = eval_body(
+                &mock_backend(&server2),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                None,
+                11,
+            )
+            .await
+            .unwrap();
+            let reqs2 = server2.received_requests().await.unwrap();
+            assert_eq!(
+                count_requests(&reqs2, "GET", "/api/graph"),
+                3 * 8,
+                "budget 11：r1(0s)/r2(5s)/r3(10s) 后 10+5>11 → timeout"
+            );
+            let first_search2 = reqs2
+                .iter()
+                .position(|r| r.method.as_str() == "GET" && r.url.path() == "/api/search")
+                .unwrap();
+            let last_graph2 = reqs2
+                .iter()
+                .rposition(|r| r.method.as_str() == "GET" && r.url.path() == "/api/graph")
+                .unwrap();
+            assert!(last_graph2 < first_search2, "timeout 后查询才开跑");
+            assert_eq!(report2.dataset.skipped_queries, 0, "timeout 不中断评测");
+        });
+    }
+
+    /// 测④（M28 并发播种）：add 端点按请求体回可区分 id（echo hash）且
+    /// 响应延迟随 body 编号交错（350/450/550/650ms——完成序 ≠ 请求序）→
+    /// 并发跑后 ids[i] = echo(memories[i].body) 逐位对应（乱序归位锁）。
+    /// 「并发真的发生」用**到达时间戳**证明（墙钟断言在并行测试负载下
+    /// 抖动，实测翻车）：所有响应延迟 ≥ 350ms ⇒ 串行客户端下一请求必在
+    /// 上一响应完成后才发出（相邻到达间隔 ≥ 350ms——硬下界），首请求
+    /// 350ms 窗口内的到达数恒为 1；8 窗口并发下前 8 个到达在 ms 级挤进
+    /// 该窗口。断言 ≥ 5：两侧各留数量级余量，负载不敏感。
+    #[test]
+    fn concurrent_seeding_preserves_order() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let server = MockServer::start().await;
+            let arrivals = Arc::new(std::sync::Mutex::new(Vec::<std::time::Instant>::new()));
+            let seen = Arc::clone(&arrivals);
+            Mock::given(method("POST"))
+                .and(path("/api/memories"))
+                .respond_with(move |req: &MockRequest| {
+                    let body = body_of(req);
+                    seen.lock().unwrap().push(std::time::Instant::now());
+                    // body 首段 "m28-body-<idx>：…" → idx → 交错大延迟
+                    let idx: u64 = body
+                        .split('：')
+                        .next()
+                        .and_then(|seg| seg.rsplit('-').next().and_then(|s| s.parse().ok()))
+                        .unwrap_or(0);
+                    ResponseTemplate::new(200)
+                        .set_body_json(dto_json(&echo_id(&body)))
+                        .set_delay(Duration::from_millis(350 + (idx % 4) * 100))
+                })
+                .mount(&server)
+                .await;
+            let ds = dataset_n(16);
+            let backend = mock_backend(&server);
+
+            let ids = seed_store(&backend, &ds).await.unwrap();
+
+            assert_eq!(ids.len(), ds.memories.len());
+            for (i, id) in ids.iter().enumerate() {
+                assert_eq!(
+                    id,
+                    &echo_id(&ds.memories[i].body),
+                    "ids[{i}] ↔ memories[{i}]（乱序归位锁）"
+                );
+            }
+            // 并发实据：首请求到达后 350ms（最小响应延迟）内的到达数。
+            // 串行恒 1（下一请求须等上一响应 ≥350ms）；8 窗口应接近 8。
+            let arrivals = arrivals.lock().unwrap();
+            let t0 = arrivals[0];
+            let within: Vec<_> = arrivals
+                .iter()
+                .filter(|t| t.duration_since(t0) < Duration::from_millis(350))
+                .collect();
+            assert!(
+                within.len() >= 5,
+                "首响应完成前应有 ≥5 请求在飞（实际 {}：串行回归恒 1）",
+                within.len()
+            );
+        });
     }
 }
