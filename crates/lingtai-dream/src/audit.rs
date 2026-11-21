@@ -273,8 +273,11 @@ pub async fn audit_pass(
                             // 新条（人工排查 grep 锚 + 回滚导航）。失败时新条
                             // 已落库而旧条未归档（非原子窗口）——warn 带
                             // new_id 供收尸 grep（孤儿新条 = active 无对账
-                            // 归档，T5 评审 Minor-2），错误照旧上抛中断整轮
-                            // （下轮重新独立抽样，新条幂等在场不重复产）。
+                            // 归档，T5 评审 Minor-2），错误照旧上抛中断整轮。
+                            // 注意：correction 新条走 add 纯插入无判重——旧条
+                            // 未归档则下轮可再抽中再产新条（链式风险，递延
+                            // 观测口径见 README audit_sample 指引），收尸即
+                            // grep new_id。
                             let reason = format!("{REASON_PREFIX}superseded by {}", new.id);
                             if let Err(e) = lt
                                 .set_status(&m.id, MemoryStatus::Archived, "dream", &reason)

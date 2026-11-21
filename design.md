@@ -13,7 +13,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 设计原则（推导自痛点，见 spec §2）：
 
 1. **底账可审计**——记忆全部落库可追溯，版本链可回滚，一切动作进 events 审计流。
-2. **机器写入不直接生效**——Agent/LLM 产出一律 pending，人批准后才 active（防投毒是一等公民，后续以 require_approval 把门禁扩到直通面）。
+2. **人工质控收窄至 DELETE 类**（M30 改版，推翻 M1「梦稿不轻信」）——REST save / MCP `mem_add` 恒 pending（R-M30-11）；dream 四管道自动批准直接 active（安全网 = 版本链可回滚 + 事件可回放，见 §7）；upsert-by-source 新 source 分支仍为唯一直落 active 的其余写入面（受 require_approval 门禁收口，见 §8）。
 3. **逃生舱**——Markdown 导出 + 纯 SQLite 单文件，任何时候数据不属于系统。
 4. **降级铁则**——LLM 未配置 = 能力关闭不报错；检索在无向量态退化为纯 BM25；L0 摘要在端点不可用时 gen 照常出其余段。
 5. **双后端等价**——同一套行为语义在 SQLite 与 PostgreSQL 上逐测试等价（含检索、过滤、迁移）。
@@ -184,15 +184,15 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 
 ```
             ┌────────── human 批准（/review 或 POST status）──────────┐
-新建写入 ──> pending ────────────────────────────────────────────────> active
-              ^  ^                                                   │
-              │  │                                                   ├─ dream audit/merge 等价对 ──> conflict（人工终审）
-              │  │ dream encode/upgrade/profile 产出一律 pending      │ ├─ decay 硬提议（180d 且 conf<0.2）──> conflict
-              │  └── require_approval 命中的直通写入                  │ └─ 人工归档 ──> archived
-              └──────────────────────── 版本链 rollback 可回任意快照 ──┘
+新建写入 ──> pending ────────────────────────────────────────────────> active <── dream 四管道直批（M30 自动批准：
+              ^  ^                                                   │        encode/upgrade/profile 产新条 + audit 分支① correction）
+              │  │                                                   ├─ audit ④ unverifiable ──> conflict（兜底人审）
+              │  │ require_approval 命中的直通写入                   ├─ decay 硬提议（180d 且 conf<0.2）──> conflict
+              │  └──（未命中门 = 唯一其余直落 active 写入面）         ├─ merge 等价即并（早入者）/ audit ①②（contradictory）──> archived
+              └───────────────────── 版本链 rollback 可回任意快照 ──┘ └─ 人工归档 ──> archived
 ```
 
-- **机器写入永不直接 active**（REST save、MCP mem_add、dream 全部 pass 的产出均 pending）——唯一例外见 §8 require_approval 的语义说明。
+- **机器写入的生效口径（M30 改版）**：REST save / MCP `mem_add` 恒 pending（R-M30-11）；dream 四管道自动批准直接 active（M30——版本链可回滚 + `memories.approved` 事件可回放兜底）；upsert-by-source 新 source 分支仍为唯一直落 active 的其余写入面（受 §8 require_approval 门禁收口，未命中门时直落）。
 - 每次编辑（PATCH）、状态翻转（status）、回滚（rollback）都追加 memory_versions 快照；actor 记录身份（`human:<user>` / `dream` / `sync:<machine>`）。
 - user/feedback 型永不参与 decay（画像原料的稳定性保证）。
 

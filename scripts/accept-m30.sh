@@ -544,11 +544,16 @@ conn = sqlite3.connect(sys.argv[1] + "/lingtai.db")
 rows = conn.execute(
     "SELECT actor, payload FROM events WHERE kind = 'memories.approved'").fetchall()
 assert rows, "memories.approved 事件缺"
+pipelines = set()
 for actor, p in rows:
     d = json.loads(p)
     assert actor == "dream", actor
     assert d.get("memory_id") and d.get("pipeline"), d
     assert str(d.get("reason", "")).startswith("auto: "), d
+    pipelines.add(d.get("pipeline"))
+# R-M30-10：merge 自动归档不产新批准——pipeline 全集不得越出四管道
+# （merge 若误产 approved 事件，此断言先于三段行为断言明确 FAIL）
+assert pipelines <= {"encode", "upgrade", "profile", "audit"}, sorted(pipelines)
 PY
 echo "  events 回放：四 pipeline approved（actor=dream、auto: 前缀）+ dream.merge merged=1 ✓"
 
