@@ -224,7 +224,10 @@ async fn profile_distills_active_user_memory_with_correct_input() {
     );
     let payloads = approved_payloads(dir.path());
     assert_eq!(payloads.len(), 1, "新建恰一条 approved 事件");
-    assert_eq!(payloads[0]["memory_id"], p.id, "payload.memory_id 指向画像件");
+    assert_eq!(
+        payloads[0]["memory_id"], p.id,
+        "payload.memory_id 指向画像件"
+    );
     assert_eq!(payloads[0]["pipeline"], "profile");
     assert_eq!(payloads[0]["reason"], "auto: profile");
 }

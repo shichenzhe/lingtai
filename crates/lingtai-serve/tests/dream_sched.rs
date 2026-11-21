@@ -221,7 +221,8 @@ async fn dream_scheduler_runs_audit_after_encode_same_tick() {
         .unwrap();
 
     // 同一 mock 服务：encode 收到 verdict JSON → parse_fail（水位照推）；
-    // audit 收到 contradictory → 置 conflict（证明 encode 后同轮跑了 audit）
+    // audit 收到 contradictory（无 correction）→ M30 三分支仲裁（spec §B2）
+    // 分支②作废旧条（证明 encode 后同轮跑了 audit）——不产新条
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
@@ -253,16 +254,24 @@ async fn dream_scheduler_runs_audit_after_encode_same_tick() {
             .unwrap()
             .unwrap()
             .status;
-        if status == lingtai_core::model::MemoryStatus::Conflict {
+        if status == lingtai_core::model::MemoryStatus::Archived {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "10s 内纠错级应把矛盾记忆置 conflict（encode 后同轮执行 audit）"
+            "10s 内纠错级应作废矛盾记忆（M30 分支② archived，encode 后同轮执行 audit）"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    // dream.audit 事件随轮落库（conflict 翻转与事件落库之间有毫秒级间隙：轮询等待）
+    // M30 分支②：无 correction 不产新条——全库仍只此一条
+    let all = state
+        .lt
+        .store
+        .list_memories(None, None, None, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 1, "无 correction 的仲裁不产新条");
+    // dream.audit 事件随轮落库（状态翻转与事件落库之间有毫秒级间隙：轮询等待）
     let ev_deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let landed = state

@@ -66,11 +66,11 @@
 use std::sync::Arc;
 
 use anyhow::Context as _;
+use lingtai_core::APPROVED_EVENT_KIND;
 use lingtai_core::Lingtai;
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewEvent, NewMemory};
 use lingtai_core::redact::redact_text;
-use lingtai_core::APPROVED_EVENT_KIND;
 
 use crate::encode::{
     DEFAULT_OWNER, is_unreachable, owner_of_scope_str, scope_of_owner, strip_code_fence,

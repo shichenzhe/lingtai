@@ -141,10 +141,14 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                 )
                 .await
                 {
-                    // conflicts ⊆ checked：各桶之和 > 0 ⟺ 本轮实际抽到过样本
+                    // M30: 政策——audit 三分支仲裁（spec §B2）：superseded/
+                    // coexist/unverifiable ⊆ checked——各桶之和 > 0 ⟺ 本轮
+                    // 实际抽到过样本
                     Ok(rep) if sample_touched(rep) => tracing::info!(
                         checked = rep.checked,
-                        conflicts = rep.conflicts,
+                        superseded = rep.superseded,
+                        coexist = rep.coexist,
+                        unverifiable = rep.unverifiable,
                         skipped_no_transcript = rep.skipped_no_transcript,
                         skipped_parse_fail = rep.skipped_parse_fail,
                         errors = rep.errors,
@@ -267,8 +271,9 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
     })
 }
 
-/// 纠错级本轮是否实际抽到过样本（任一计数桶非零；conflicts ⊆ checked 不
-/// 单列；skipped_non_personal（M18）同属"抽到但跳过"的桶）。
+/// 纠错级本轮是否实际抽到过样本（任一计数桶非零；M30 三分支计数
+/// superseded/coexist/unverifiable ⊆ checked 不单列；
+/// skipped_non_personal（M18）同属"抽到但跳过"的桶）。
 fn sample_touched(rep: lingtai_dream::AuditReport) -> bool {
     rep.checked > 0
         || rep.skipped_no_transcript > 0

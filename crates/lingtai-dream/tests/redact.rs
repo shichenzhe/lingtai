@@ -421,10 +421,11 @@ async fn upgrade_redacts_proposal_title() {
     assert!(!title.contains("xoxb-1234567890abcdefABCDEF"));
 }
 
-/// B②：audit 的 conflict 落款 reason 过滤——LLM 依据回显凭据时，版本链
-/// reason 替换为标记，报告计数包含 reason 命中；关态直通对照。
+/// B②：audit 的 correction 过滤（M30 三分支仲裁后 LLM 产物的落库面）——
+/// LLM 修正表述回显凭据时，新代旧新条 body 替换为标记、报告计数包含
+/// correction 命中；关态直通对照。
 #[tokio::test]
-async fn audit_redacts_conflict_reason_in_version_chain() {
+async fn audit_redacts_correction_in_new_entry_body() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let t = NewTranscript {
@@ -448,27 +449,32 @@ async fn audit_redacts_conflict_reason_in_version_chain() {
     };
     let mem = lt.add(m).await.unwrap();
     let (_server, chat) = chat_returning(
-        r#"{"verdict":"contradictory","reason":"流水显示用的是 gh=piece，且 token ghp_16C7e42F292c6912E7710c838347Ae178B4a 已泄露"}"#,
+        r#"{"verdict":"contradictory","reason":"部署方式有误","correction":"部署用 gh=piece 完成，token ghp_16C7e42F292c6912E7710c838347Ae178B4a 已泄露"}"#,
     )
     .await;
 
     let rep = lingtai_dream::audit_pass(Arc::clone(&lt), &chat, "default", 10, true)
         .await
         .unwrap();
-    assert_eq!(rep.conflicts, 1, "{rep:?}");
-    assert!(rep.redacted >= 1, "reason 命中计入报告：{rep:?}");
-    let chain = lt.versions_of(&mem.id).await.unwrap();
-    let reason = chain
-        .iter()
-        .filter_map(|(_, _, r, _)| r.as_deref())
-        .next_back()
-        .expect("conflict 落款 reason 在场");
-    assert!(
-        reason.contains("[REDACTED:github_token]"),
-        "落款 reason 须脱敏：{reason}"
+    assert_eq!(rep.superseded, 1, "{rep:?}");
+    assert!(rep.redacted >= 1, "correction 命中计入报告：{rep:?}");
+    // M30 分支①：旧条归档（superseded by 落款），新条是唯一 active
+    assert_eq!(
+        lt.store.get_memory(&mem.id).await.unwrap().unwrap().status,
+        MemoryStatus::Archived
     );
-    assert!(!reason.contains("ghp_16C7e42F292c6912E7710c838347Ae178B4a"));
-    assert!(reason.starts_with("audit: "), "前缀落款保持：{reason}");
+    let active = lt
+        .store
+        .list_memories(None, Some(&MemoryStatus::Active), None, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(active.len(), 1, "新代旧：新条是唯一 active");
+    let new_body = &active[0].body;
+    assert!(
+        new_body.contains("[REDACTED:github_token]"),
+        "新条 body 须脱敏：{new_body}"
+    );
+    assert!(!new_body.contains("ghp_16C7e42F292c6912E7710c838347Ae178B4a"));
 }
 
 /// B②：merge 的 near_miss reason 过滤——LLM 依据回显凭据时，dream.merge

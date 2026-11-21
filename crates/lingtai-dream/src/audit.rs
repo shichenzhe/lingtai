@@ -4,14 +4,26 @@
 //! 一轮流程：store 的 `random_active_episodic` 抽 `sample` 条（**无水位**：
 //! 每轮独立抽查，同一条可重复命中）→ 逐条从 sources 解析首个 `lt:t:` 指针
 //! 取 transcript 原文（缺失 → skipped_no_transcript）→ LLM 裁决 →
-//! contradictory 时
-//! `set_status(id, Conflict, actor="dream", reason="audit: <依据>")`（旧行
-//! 自动快照进 memory_versions；**只置 conflict 不删除**），consistent /
-//! unverifiable 不动（三种 verdict 均计入 checked）。失败分类与编码级
-//! （encode.rs）一致：单条 LLM 失败（HTTP 4xx/5xx、JSON 解析失败）→ 计数
-//! 跳过；ChatClient 不可达（连接错误）→ 整轮 `Err`（无状态，下轮重新
-//! 独立抽样）。M3-1 起 store 数据面经 async trait 调用（阻塞池桥接在
-//! SQLite 实现内部）。
+//! **M30 起三分支仲裁**（spec §B2，推翻 M2「contradictory → conflict 进
+//! 人工终审」——conflict 状态保留给本级的 unverifiable 兜底与 decay 硬
+//! 提议）：
+//!
+//! - **contradictory + correction**（新代旧，UPDATE 语义，mem0 形态）：
+//!   correction 落新条 active（type/scope/tags/sources/confidence 沿旧条，
+//!   走 [`Lingtai::add`] 门面 + 自动批准审计事件），旧条
+//!   `set_status(id, Archived, "dream", "audit: superseded by <新条id>")`
+//!   （旧行自动快照进 memory_versions，软删可回滚）；
+//! - **contradictory 无 correction**：audit 自身无新内容不产新条，只作废
+//!   旧条（`audit: contradicted, no successor`）；
+//! - **coexist**：LLM 判两者皆真（视角/时间尺度不同）→ 双 active 不动作；
+//! - **unverifiable**：证据链断裂不硬裁 → conflict 兜底进 `/review`
+//!   （`audit: unverifiable, needs human review`，安全阀保持人工可见）；
+//! - **consistent**：不动。
+//!
+//! 四种 verdict 均计入 checked。失败分类与编码级（encode.rs）一致：单条
+//! LLM 失败（HTTP 4xx/5xx、JSON 解析失败）→ 计数跳过；ChatClient 不可达
+//! （连接错误）→ 整轮 `Err`（无状态，下轮重新独立抽样）。M3-1 起 store
+//! 数据面经 async trait 调用（阻塞池桥接在 SQLite 实现内部）。
 //!
 //! M14（spec §12.10-3，R-M14-7）起指针分两代（见 [`resolve_transcript`]）：
 //! 旧格式 `lt:t:<machine>:<date>:<id>` 照旧按末段 id 回表；新格式
@@ -35,15 +47,17 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use lingtai_core::Lingtai;
 use lingtai_core::llm::ChatClient;
-use lingtai_core::model::{Memory, MemoryStatus, NewEvent, TranscriptRecord};
+use lingtai_core::model::{Memory, MemoryStatus, NewEvent, NewMemory, TranscriptRecord};
 use lingtai_core::redact::redact_text;
 
 use crate::encode::{content_hash16, is_unreachable, strip_code_fence, truncate_chars};
 
-/// 纠错级 system prompt（逐字常量，brief M2-5 指定，勿改动措辞）。
+/// 纠错级 system prompt（brief M2-5 指定底稿；M30 spec §B2 扩展四值
+/// verdict + 可选 correction，保持既有输出格式约定风格）。
 pub const AUDIT_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆审计员。给你一条从会话流水提炼出的记忆和该流水的原文，判断记忆陈述是否与流水事实矛盾。
-verdict 取值：consistent（流水支持该记忆）/ contradictory（流水显示记忆陈述有误）/ unverifiable（流水中找不到依据）。
-输出：仅一个 JSON 对象 {\"verdict\": \"...\", \"reason\": \"一句话依据\"}，无其他文字。";
+verdict 取值：consistent（流水支持该记忆）/ contradictory（流水显示记忆陈述有误）/ coexist（两者皆真：视角或时间尺度不同，不构成矛盾）/ unverifiable（流水中找不到依据）。
+contradictory 时可附 correction 字段：从流水原文提取的正确事实表述（一句话、自含、可直接作记忆正文）；给不出则省略该字段。
+输出：仅一个 JSON 对象 {\"verdict\": \"...\", \"reason\": \"一句话依据\", \"correction\": \"正确事实表述（仅 contradictory 且给得出时附）\"}，无其他文字。";
 
 /// 送 LLM 前的 transcript content 截断上限（chars，按字符边界，与编码级同额）。
 const MAX_TRANSCRIPT_CHARS: usize = 24_000;
@@ -51,15 +65,23 @@ const MAX_TRANSCRIPT_CHARS: usize = 24_000;
 /// 纠错级单次裁决的 max_tokens（一个 verdict 对象 + 一句依据，远小于编码级）。
 const AUDIT_MAX_TOKENS: u32 = 1024;
 
-/// conflict 时 [`Lingtai::set_status`]（门面，含索引同步）的 reason 前缀
-/// （人工排查可 grep 的落款）。
+/// 状态翻转落款（[`Lingtai::set_status`] 门面，含索引同步）的 reason
+/// 前缀（人工排查可 grep 的落款；M30 起三种固定落款——
+/// `superseded by <新条id>` / `contradicted, no successor` /
+/// `unverifiable, needs human review`，LLM 依据不再拼入版本链）。
 const REASON_PREFIX: &str = "audit: ";
 
 /// 纠错级一轮报告。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AuditReport {
     pub checked: usize,
-    pub conflicts: usize,
+    /// M30（spec §B2）三分支仲裁计数（原单一 `conflicts` 拆三）：
+    /// contradictory（有/无 correction 均计）——旧条被作废（归档）数。
+    pub superseded: usize,
+    /// coexist（两者皆真）——双 active 不动作数。
+    pub coexist: usize,
+    /// unverifiable——conflict 兜底进 /review 数。
+    pub unverifiable: usize,
     pub skipped_no_transcript: usize,
     /// 非 personal scope 的新格式指针跳过数（M18，R-M18-5）：记忆不归属
     /// 任何捕获者（team:/global 等），lt:t 指针无从按 owner 反解——独立
@@ -68,21 +90,22 @@ pub struct AuditReport {
     pub skipped_parse_fail: usize,
     pub errors: usize,
     /// 敏感信息脱敏命中数（M11，R-M11-1）：LLM 输入侧（记忆 title/body +
-    /// transcript content）与产出侧（conflict 落款 reason 字符串，B 批②）
-    /// 的总和——裁决输出不产 memory body。
+    /// transcript content）与产出侧（correction 落新条正文 + 调试日志
+    /// reason 字符串，B 批②）的总和。
     pub redacted: usize,
 }
 
 /// 单轮纠错：随机抽查 active episodic → 逐条对照 transcript 原文裁决 →
-/// contradictory 置 conflict。返回 `Err` 仅当整轮不可达（连接错误）或底账
-/// 读写失败——**无状态**（不设水位，Err 后下一轮重新独立抽样）。
+/// M30 三分支仲裁（见模块文档，spec §B2）。返回 `Err` 仅当整轮不可达
+/// （连接错误）或底账读写失败——**无状态**（不设水位，Err 后下一轮
+/// 重新独立抽样）。
 /// `default_user`（T3 评审 Important 1）：scope 反解映射的配置侧——
 /// `personal:<default_user>` 的记忆反解 owner "default"，与 encode 落库
 /// 映射同源（见 [`owner_of_scope`]）。
 /// `redact`（M11，R-M11-1）：true = 送 LLM 的记忆 title/body 与 transcript
-/// content 先脱敏（**先脱敏后截断**，A1 裁定同编码级），conflict 落款的
-/// reason 字符串同过滤（B 批②——LLM 依据可能回显凭据），命中计入报告；
-/// false = 直通。
+/// content 先脱敏（**先脱敏后截断**，A1 裁定同编码级），产出侧 correction
+/// （新条正文）与调试日志 reason 同过滤（B 批②——LLM 产物可能回显
+/// 凭据），命中计入报告；false = 直通。
 pub async fn audit_pass(
     lt: Arc<Lingtai>,
     chat: &ChatClient,
@@ -102,6 +125,9 @@ pub async fn audit_pass(
     if sampled == 0 {
         return Ok(report);
     }
+    // 分支①新条的后台嵌入句柄（沿 encode/upgrade R-M2-7：add 后 spawn，
+    // 批处理不串行等嵌入；失败仅 warn，缺行由 `lingtai embed` backfill 补齐）
+    let rt = tokio::runtime::Handle::current();
 
     for m in &memories {
         // sources 里的首个 transcript 指针 → 原文；指针缺失/查无原文 → 跳过
@@ -175,28 +201,114 @@ pub async fn audit_pass(
         };
 
         match parse_verdict(&raw) {
-            Ok(Verdict {
-                kind: VerdictKind::Contradictory,
-                reason,
-            }) => {
-                // 产出侧 reason 字符串脱敏（B 批②）：LLM 依据可能回显凭据，
-                // 落版本链前过滤（关态直通零计数）
-                let (reason, n) = if redact {
-                    redact_text(&reason)
-                } else {
-                    (reason, 0)
-                };
-                report.redacted += n;
-                let reason = format!("{REASON_PREFIX}{reason}");
-                // 门面 set_status（R-M2-4）：store 落定后同步索引，
-                // conflict 即时对检索不可见（不得再走 lt.store 直调）
-                lt.set_status(&m.id, MemoryStatus::Conflict, "dream", &reason)
-                    .await?;
-                tracing::debug!(memory_id = %m.id, "dream audit: contradictory; marked conflict");
+            Ok(v) => {
                 report.checked += 1;
-                report.conflicts += 1;
+                // M30: 政策——audit 三分支仲裁（spec §B2，推翻 M2
+                // 「contradictory → conflict 人工终审」）：contradictory
+                // 新代旧 / coexist 并存不裁 / unverifiable 兜底进人审；
+                // conflict 状态保留给 unverifiable 与 decay 硬提议
+                match v.kind {
+                    VerdictKind::Contradictory => {
+                        // 产出侧脱敏（M11，B 批②沿袭）：correction 落新条
+                        // 正文、reason 进调试日志——离开本函数边界的 LLM
+                        // 产物一律过滤（关态直通零计数）
+                        let (llm_reason, rn) = if redact {
+                            redact_text(&v.reason)
+                        } else {
+                            (v.reason, 0)
+                        };
+                        let (correction, cn) = if redact {
+                            redact_text(&v.correction)
+                        } else {
+                            (v.correction, 0)
+                        };
+                        report.redacted += rn + cn;
+                        if !correction.trim().is_empty() {
+                            // 分支①（新代旧，UPDATE 语义）：correction 落新条
+                            // active（type/scope/tags/sources/confidence 沿
+                            // 旧条；title 不沿——旧题可能同错，correction
+                            // 自含事实），走 add 门面（store 落定后进索引）
+                            let new = lt
+                                .add(NewMemory {
+                                    type_: m.type_.clone(),
+                                    scope: m.scope.clone(),
+                                    title: None,
+                                    body: correction,
+                                    confidence: m.confidence,
+                                    status: MemoryStatus::Active,
+                                    tags: m.tags.clone(),
+                                    sources: m.sources.clone(),
+                                })
+                                .await?;
+                            // M30（spec §B1）：自动批准审计事件——新条逐条
+                            // 照落 memories.approved（actor=dream，payload 带
+                            // pipeline/reason `auto:` 前缀，additive 区分
+                            // 人工批准；范式同 encode/upgrade）。事件失败不
+                            // 阻断 audit 主链：warn 即可（沿 dream 容错惯例）
+                            if let Err(e) = lt
+                                .store
+                                .append_event(&NewEvent {
+                                    kind: lingtai_core::APPROVED_EVENT_KIND.to_string(),
+                                    actor: "dream".to_string(),
+                                    payload: serde_json::json!({
+                                        "memory_id": new.id,
+                                        "pipeline": "audit",
+                                        "reason": "auto: audit",
+                                    }),
+                                })
+                                .await
+                            {
+                                tracing::warn!(memory_id = %new.id, error = %e,
+                                    "dream audit: append memories.approved failed; audit continues");
+                            }
+                            let lt_e = Arc::clone(&lt);
+                            let mid = new.id.clone();
+                            rt.spawn(async move {
+                                if let Err(e) = lt_e.embed_memory(&mid).await {
+                                    tracing::warn!(memory_id = %mid, error = %e,
+                                        "dream audit: spawned embed failed; backfill will cover");
+                                }
+                            });
+                            // 旧条版本链快照后归档（软删可回滚），落款指向
+                            // 新条（人工排查 grep 锚 + 回滚导航）
+                            let reason = format!("{REASON_PREFIX}superseded by {}", new.id);
+                            lt.set_status(&m.id, MemoryStatus::Archived, "dream", &reason)
+                                .await?;
+                            tracing::debug!(memory_id = %m.id, superseded_by = %new.id,
+                                llm_reason = %llm_reason,
+                                "dream audit: contradictory; superseded by correction");
+                            report.superseded += 1;
+                        } else {
+                            // 分支②（作废旧条）：audit 自身无新内容不产新条
+                            let reason = format!("{REASON_PREFIX}contradicted, no successor");
+                            lt.set_status(&m.id, MemoryStatus::Archived, "dream", &reason)
+                                .await?;
+                            tracing::debug!(memory_id = %m.id, llm_reason = %llm_reason,
+                                "dream audit: contradictory without correction; archived");
+                            report.superseded += 1;
+                        }
+                    }
+                    VerdictKind::Coexist => {
+                        // 分支③（并存不裁）：LLM 判两者皆真（视角/时间尺度
+                        // 不同）→ 双 active 不动作
+                        tracing::debug!(memory_id = %m.id,
+                            "dream audit: coexist; both stay active");
+                        report.coexist += 1;
+                    }
+                    VerdictKind::Unverifiable => {
+                        // 分支④（兜底人审，B2-3）：证据链断裂不硬裁——
+                        // conflict 进 /review（conflict 状态保留给本分支与
+                        // decay 硬提议）
+                        let reason = format!("{REASON_PREFIX}unverifiable, needs human review");
+                        lt.set_status(&m.id, MemoryStatus::Conflict, "dream", &reason)
+                            .await?;
+                        tracing::debug!(memory_id = %m.id,
+                            "dream audit: unverifiable; marked conflict for human review");
+                        report.unverifiable += 1;
+                    }
+                    VerdictKind::Consistent => {} // 分支⑤：不动（现状保留）
+                }
             }
-            Ok(_) => report.checked += 1, // consistent/unverifiable：不动
             Err(e) => {
                 tracing::warn!(memory_id = %m.id, error = %e,
                     "dream audit: LLM verdict not parseable; skip memory");
@@ -208,7 +320,9 @@ pub async fn audit_pass(
     // 审计事件（与 dream.encode 同款：有实际抽样的轮次才落，空转/抽零不落）
     let payload = serde_json::json!({
         "checked": report.checked,
-        "conflicts": report.conflicts,
+        "superseded": report.superseded,
+        "coexist": report.coexist,
+        "unverifiable": report.unverifiable,
         "skipped_no_transcript": report.skipped_no_transcript,
         "skipped_non_personal": report.skipped_non_personal,
         "skipped_parse_fail": report.skipped_parse_fail,
@@ -225,19 +339,24 @@ pub async fn audit_pass(
     Ok(report)
 }
 
-/// LLM 裁决输出的形状（reason 缺省容忍为空串）。
+/// LLM 裁决输出的形状（reason/correction 缺省容忍为空串）。
 #[derive(serde::Deserialize)]
 struct RawVerdict {
     verdict: String,
     #[serde(default)]
     reason: String,
+    /// M30（spec §B2）：contradictory 时可选的正确事实表述（从 transcript
+    /// 原文提取，可直接作新条正文；给不出则缺省空串 → 分支②）。
+    #[serde(default)]
+    correction: String,
 }
 
-/// verdict 取值（brief 指定三种，其余按解析失败计）。
+/// verdict 取值（M30 起四值，spec §B2；其余按解析失败计）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VerdictKind {
     Consistent,
     Contradictory,
+    Coexist,
     Unverifiable,
 }
 
@@ -246,6 +365,7 @@ enum VerdictKind {
 struct Verdict {
     kind: VerdictKind,
     reason: String,
+    correction: String,
 }
 
 /// 从 sources 解析首个 `lt:t:<machine>:<date>:<id>` 指针的 transcript id
@@ -380,19 +500,21 @@ async fn resolve_transcript(
 
 /// 解析裁决 JSON：先提取 JSON 载荷切片（复用编码级 [`strip_code_fence`]，
 /// 容忍围栏与前后闲聊文本），再校验 verdict 取值；坏 JSON / 未知 verdict
-/// 均为解析失败（skipped_parse_fail，不误伤记忆也不误报 conflict）。
+/// 均为解析失败（skipped_parse_fail，不误伤记忆也不误裁）。
 fn parse_verdict(raw: &str) -> anyhow::Result<Verdict> {
     let v: RawVerdict = serde_json::from_str(strip_code_fence(raw))
         .context("LLM output is not a verdict JSON object")?;
     let kind = match v.verdict.as_str() {
         "consistent" => VerdictKind::Consistent,
         "contradictory" => VerdictKind::Contradictory,
+        "coexist" => VerdictKind::Coexist,
         "unverifiable" => VerdictKind::Unverifiable,
         other => anyhow::bail!("unknown verdict: {other:?}"),
     };
     Ok(Verdict {
         kind,
         reason: v.reason,
+        correction: v.correction,
     })
 }
 
@@ -420,13 +542,21 @@ mod tests {
 
     #[test]
     fn system_prompt_constant_locked() {
-        // 常量逐字在位（brief 全文）；关键措辞抽样锁定
+        // 常量逐字在位（M2-5 底稿 + M30 扩展）；关键措辞抽样锁定
         assert!(AUDIT_SYSTEM_PROMPT.starts_with("你是 LingTai 灵台的记忆审计员"));
         assert!(AUDIT_SYSTEM_PROMPT.contains("consistent（流水支持该记忆）"));
         assert!(AUDIT_SYSTEM_PROMPT.contains("contradictory（流水显示记忆陈述有误）"));
+        // M30（spec §B2）：四值 verdict + 可选 correction
+        assert!(
+            AUDIT_SYSTEM_PROMPT.contains("coexist（两者皆真：视角或时间尺度不同，不构成矛盾）")
+        );
         assert!(AUDIT_SYSTEM_PROMPT.contains("unverifiable（流水中找不到依据）"));
+        assert!(AUDIT_SYSTEM_PROMPT.contains("contradictory 时可附 correction 字段"));
+        assert!(AUDIT_SYSTEM_PROMPT.contains("给不出则省略该字段"));
         assert!(AUDIT_SYSTEM_PROMPT.contains("仅一个 JSON 对象"));
-        assert!(AUDIT_SYSTEM_PROMPT.contains(r#"{"verdict": "...", "reason": "一句话依据"}"#));
+        assert!(AUDIT_SYSTEM_PROMPT.contains(
+            r#"{"verdict": "...", "reason": "一句话依据", "correction": "正确事实表述（仅 contradictory 且给得出时附）"}"#
+        ));
     }
 
     #[test]
@@ -568,6 +698,17 @@ mod tests {
         let v = parse_verdict(r#"{"verdict":"contradictory","reason":"流水显示用 npm"}"#).unwrap();
         assert_eq!(v.kind, VerdictKind::Contradictory);
         assert_eq!(v.reason, "流水显示用 npm");
+        assert_eq!(v.correction, "", "correction 缺省容忍为空串（分支②）");
+        // M30（spec §B2）：contradictory + correction 完整形状
+        let v = parse_verdict(
+            r#"{"verdict":"contradictory","reason":"流水显示用 npm","correction":"本仓库统一用 npm 管理依赖。"}"#,
+        )
+        .unwrap();
+        assert_eq!(v.kind, VerdictKind::Contradictory);
+        assert_eq!(v.correction, "本仓库统一用 npm 管理依赖。");
+        // coexist 四值之一
+        let v = parse_verdict(r#"{"verdict":"coexist","reason":"两者皆真"}"#).unwrap();
+        assert_eq!(v.kind, VerdictKind::Coexist);
         // ```json 围栏 + 尾随 ```：正常解析
         let fenced =
             parse_verdict("```json\n{\"verdict\":\"consistent\",\"reason\":\"ok\"}\n```").unwrap();

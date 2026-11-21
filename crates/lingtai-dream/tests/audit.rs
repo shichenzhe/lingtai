@@ -1,8 +1,12 @@
-//! 纠错级（audit_pass）行为测试（brief M2-5 七场景）：wiremock 假 chat 与
-//! tempdir 库，覆盖 contradictory 置 conflict（versions 快照 + reason 前缀）、
-//! consistent/unverifiable 不动、transcript 缺失跳过、围栏 verdict 解析、
-//! 坏 JSON / HTTP 5xx 计数跳过 vs 整轮不可达 Err、sample=0 空报告，
-//! 以及请求形状（prompt 逐字、user JSON、24k 截断）与 dream.audit 事件。
+//! 纠错级（audit_pass）行为测试（brief M2-5 场景 + M30 三分支仲裁）：
+//! wiremock 假 chat 与 tempdir 库，覆盖 M30 三分支（spec §B2）——
+//! contradictory 有 correction 新代旧（新条 active + 旧条归档 superseded
+//! by + memories.approved 事件）/ 无 correction 作废旧条（no successor）、
+//! coexist 双 active 不动作、unverifiable 兜底置 conflict 进 /review、
+//! 归档后人工经 rollback 复活旧条，以及 consistent 不动、transcript
+//! 缺失跳过、围栏 verdict 解析、坏 JSON / HTTP 5xx 计数跳过 vs 整轮
+//! 不可达 Err、sample=0 空报告、请求形状（prompt 逐字、user JSON、
+//! 24k 截断）与 dream.audit 事件。
 
 use std::sync::Arc;
 
@@ -107,8 +111,27 @@ fn versions_of(data_dir: &std::path::Path, memory_id: &str) -> Vec<(i64, String,
         .unwrap()
 }
 
+/// 直查 events 表的 memories.approved payload（M30；沿 encode 测试同款
+/// 只读连接——list_recent_events 不回 payload，需要逐条 payload 断言）。
+fn approved_payloads(data_dir: &std::path::Path) -> Vec<serde_json::Value> {
+    let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT payload FROM events WHERE kind = 'memories.approved' ORDER BY id ASC")
+        .unwrap();
+    stmt.query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .into_iter()
+        .map(|p| serde_json::from_str(&p).unwrap())
+        .collect()
+}
+
+/// （M30，spec §B2）分支 ②：contradictory 无 correction——audit 自身无新
+/// 内容不产新条，只作废旧条（archived + no successor 落款，版本链快照
+/// 可回滚）；全库不增条。保留请求形状断言（prompt 逐字 + user JSON）。
 #[tokio::test]
-async fn contradictory_flips_to_conflict_with_version_snapshot() {
+async fn contradictory_without_correction_archives_old_no_successor() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let t = upsert_transcript(
@@ -130,7 +153,9 @@ async fn contradictory_flips_to_conflict_with_version_snapshot() {
         rep,
         AuditReport {
             checked: 1,
-            conflicts: 1,
+            superseded: 1,
+            coexist: 0,
+            unverifiable: 0,
             skipped_no_transcript: 0,
             skipped_non_personal: 0,
             skipped_parse_fail: 0,
@@ -139,12 +164,13 @@ async fn contradictory_flips_to_conflict_with_version_snapshot() {
         }
     );
 
-    // 记忆置 conflict（不删除），versions 落 1 条快照：actor="dream"、reason 前缀 "audit: "
+    // 旧条作废（archived 不删除），versions 落 1 条快照：actor="dream"、
+    // 固定落款（LLM 依据不进版本链——M30 落款即判重锚，可 grep）
     let got = lt.store.get_memory(&m.id).await.unwrap().unwrap();
     assert_eq!(
         got.status,
-        MemoryStatus::Conflict,
-        "矛盾记忆只置 conflict 不删除"
+        MemoryStatus::Archived,
+        "M30 分支②：无 correction 只作废旧条（软删可回滚）"
     );
     assert_eq!(got.body, m.body, "正文不动（仅状态位）");
     let versions = versions_of(dir.path(), &m.id);
@@ -152,9 +178,17 @@ async fn contradictory_flips_to_conflict_with_version_snapshot() {
     assert_eq!(versions[0].0, 1);
     assert_eq!(versions[0].1, "dream");
     assert_eq!(
-        versions[0].2, "audit: 流水显示实际敲定的是 npm 而非 pnpm",
-        "reason 前缀 \"audit: \" + LLM 依据"
+        versions[0].2, "audit: contradicted, no successor",
+        "无 correction 的固定落款"
     );
+
+    // 不产新条：全库仍只此一条
+    let all = lt
+        .store
+        .list_memories(None, None, None, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 1, "无 correction 不产新条");
 
     // dream.audit 事件落库（actor="dream"，报告字段入 payload）
     let events = lt.store.list_recent_events(5).await.unwrap();
@@ -162,6 +196,11 @@ async fn contradictory_flips_to_conflict_with_version_snapshot() {
         events
             .iter()
             .any(|(_, kind, actor, _)| kind == "dream.audit" && actor == "dream")
+    );
+    // 分支②无新条：不落 memories.approved
+    assert!(
+        approved_payloads(dir.path()).is_empty(),
+        "无新条不落 memories.approved"
     );
 
     // 请求形状：system=AUDIT_SYSTEM_PROMPT（逐字）；user=JSON {memory:{title,body}, transcript_content}
@@ -186,37 +225,238 @@ async fn contradictory_flips_to_conflict_with_version_snapshot() {
     );
 }
 
+/// （M30，spec §B2）分支 ①：contradictory + correction 新代旧（UPDATE
+/// 语义，mem0 形态）——correction 落新条 **active**（type/scope/tags/
+/// sources/confidence 沿旧条，title 不沿：旧题可能同错），旧条版本链
+/// 快照后归档（`superseded by <new_id>` 落款），新条逐条落
+/// `memories.approved`（pipeline="audit"）。
 #[tokio::test]
-async fn consistent_and_unverifiable_leave_memory_untouched() {
+async fn contradictory_with_correction_supersedes_old_with_new_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t = upsert_transcript(
+        &lt,
+        r#"[{"role":"user","content":"我们敲定用 npm 管依赖"}]"#,
+    )
+    .await;
+    let mut old = NewMemory {
+        type_: MemoryType::Episodic,
+        scope: "personal:hjx".into(),
+        title: Some("选型 pnpm".into()),
+        body: "本仓库统一用 pnpm 管理依赖。".into(),
+        confidence: 0.8,
+        status: MemoryStatus::Active,
+        tags: vec!["工程".into()],
+        sources: vec![format!(
+            "lt:t:{}:{}:{}",
+            t.machine,
+            t.at.split('T').next().unwrap_or(""),
+            t.id
+        )],
+    };
+    let m = lt.add(old.clone()).await.unwrap();
+    old.sources = m.sources.clone(); // 落库侧指针形态以实际为准
+
+    let (_s, chat) = chat_returning(
+        r#"{"verdict":"contradictory","reason":"流水显示实际敲定的是 npm","correction":"本仓库统一用 npm 管理依赖。"}"#,
+    )
+    .await;
+
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        (rep.checked, rep.superseded, rep.coexist, rep.unverifiable),
+        (1, 1, 0, 0)
+    );
+
+    // 旧条归档，落款指向新条
+    let got = lt.store.get_memory(&m.id).await.unwrap().unwrap();
+    assert_eq!(got.status, MemoryStatus::Archived, "旧条被新代旧归档");
+    let versions = versions_of(dir.path(), &m.id);
+    assert_eq!((versions.len(), versions[0].1.as_str()), (1, "dream"));
+    let superseded_by = versions[0]
+        .2
+        .strip_prefix("audit: superseded by ")
+        .expect("落款前缀 superseded by");
+    assert!(!superseded_by.is_empty());
+
+    // 新条：active、body=correction、type/scope/tags/sources/confidence 沿旧条
+    let active = lt
+        .store
+        .list_memories(None, Some(&MemoryStatus::Active), None, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(active.len(), 1, "新条是唯一 active（旧条已归档）");
+    let new = &active[0];
+    assert_eq!(new.id, superseded_by, "落款指向的新条 id 即保留件");
+    assert_eq!(new.body, "本仓库统一用 npm 管理依赖。");
+    assert_eq!(new.type_, MemoryType::Episodic);
+    assert_eq!(new.scope, "personal:hjx");
+    assert_eq!(new.tags, vec!["工程".to_string()]);
+    assert_eq!(new.sources, m.sources);
+    assert_eq!(new.confidence, m.confidence);
+    assert_eq!(new.title, None, "title 不沿旧条（旧题可能同错）");
+
+    // memories.approved：pipeline="audit"、reason="auto: audit"、
+    // memory_id=<新条>，actor="dream"（additive 区分人工批准）
+    let payloads = approved_payloads(dir.path());
+    assert_eq!(payloads.len(), 1, "新条逐条落一条 approved 事件");
+    assert_eq!(
+        payloads[0],
+        json!({
+            "memory_id": new.id,
+            "pipeline": "audit",
+            "reason": "auto: audit",
+        })
+    );
+
+    // dream.audit 事件随轮落库
+    assert!(
+        lt.store
+            .list_recent_events(5)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(_, kind, actor, _)| kind == "dream.audit" && actor == "dream")
+    );
+}
+
+/// （M30，spec §B2）分支 ③：coexist——LLM 判两者皆真（视角/时间尺度
+/// 不同），双 active 不动作（不落版本、不产新条）。
+#[tokio::test]
+async fn coexist_leaves_both_active_no_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t = upsert_transcript(&lt, "会话内容：短期用 pnpm 原型验证").await;
+    let m = active_memory(&lt, "选型", "本仓库统一用 pnpm 管理依赖。", Some(&t)).await;
+
+    let (_s, chat) =
+        chat_returning(r#"{"verdict":"coexist","reason":"短期原型与长期选型并存皆真"}"#).await;
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        (rep.checked, rep.superseded, rep.coexist, rep.unverifiable),
+        (1, 0, 1, 0),
+        "coexist 只计数不动作"
+    );
+    let got = lt.store.get_memory(&m.id).await.unwrap().unwrap();
+    assert_eq!(got.status, MemoryStatus::Active, "双 active 不动作");
+    assert!(versions_of(dir.path(), &m.id).is_empty(), "不落版本快照");
+    assert!(
+        approved_payloads(dir.path()).is_empty(),
+        "不产新条不落 approved 事件"
+    );
+}
+
+/// （M30，spec §B2）分支 ④：unverifiable——证据链断裂不硬裁，conflict
+/// 兜底进 /review（conflict 状态保留给 unverifiable 与 decay 硬提议）。
+#[tokio::test]
+async fn unverifiable_marks_conflict_for_human_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t = upsert_transcript(&lt, "会话内容与记忆陈述无关").await;
+    let m = active_memory(&lt, "选型", "本仓库统一用 pnpm 管理依赖。", Some(&t)).await;
+
+    let (_s, chat) =
+        chat_returning(r#"{"verdict":"unverifiable","reason":"流水中找不到依据"}"#).await;
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        (rep.checked, rep.superseded, rep.coexist, rep.unverifiable),
+        (1, 0, 0, 1)
+    );
+    let got = lt.store.get_memory(&m.id).await.unwrap().unwrap();
+    assert_eq!(
+        got.status,
+        MemoryStatus::Conflict,
+        "unverifiable 兜底进 /review"
+    );
+    let versions = versions_of(dir.path(), &m.id);
+    assert_eq!((versions.len(), versions[0].1.as_str()), (1, "dream"));
+    assert_eq!(
+        versions[0].2, "audit: unverifiable, needs human review",
+        "固定落款（人工排查可 grep）"
+    );
+}
+
+/// （M30，spec §B2）回滚路径：分支 ① 归档旧条后，人工可翻案——直接
+/// set_status 复活被状态机拒绝（archived→其他一律拒绝，复活走 rollback，
+/// 既有裁定不因 M30 松动），经版本链 rollback 整体覆盖回 active 合法；
+/// 新条不受扰（人工翻案 = 双 active 并存，由人接管裁决）。
+#[tokio::test]
+async fn rollback_after_supersede_restores_old_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t = upsert_transcript(
+        &lt,
+        r#"[{"role":"user","content":"我们敲定用 npm 管依赖"}]"#,
+    )
+    .await;
+    let m = active_memory(&lt, "选型 pnpm", "本仓库统一用 pnpm 管理依赖。", Some(&t)).await;
+
+    let (_s, chat) = chat_returning(
+        r#"{"verdict":"contradictory","reason":"流水显示实际敲定的是 npm","correction":"本仓库统一用 npm 管理依赖。"}"#,
+    )
+    .await;
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
+        .await
+        .unwrap();
+    assert_eq!(rep.superseded, 1);
+    assert_eq!(
+        lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+        MemoryStatus::Archived
+    );
+
+    // set_status 复活 archived → active：状态机拒绝（复活走 rollback）
+    let err = lt
+        .set_status(&m.id, MemoryStatus::Active, "human:hjx", "人工翻案")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().to_lowercase().contains("illegal"),
+        "archived 直接复活应被拒：{err:#}"
+    );
+
+    // rollback 到 v1（归档前快照）整体覆盖：status/content 全还原
+    let revived = lt.rollback(&m.id, 1, "human:hjx").await.unwrap();
+    assert_eq!(
+        revived.status,
+        MemoryStatus::Active,
+        "人工经 rollback 合法翻回 active"
+    );
+    assert_eq!(revived.body, m.body);
+    // 新条不受扰：仍 active（人工翻案后双 active，由人接管）
+    let active = lt
+        .store
+        .list_memories(None, Some(&MemoryStatus::Active), None, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(active.len(), 2, "旧条复活 + 新条保留 = 双 active");
+}
+
+#[tokio::test]
+async fn consistent_leaves_memory_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let t = upsert_transcript(&lt, "会话内容：统一用 pnpm").await;
     let m = active_memory(&lt, "选型", "本仓库统一用 pnpm 管理依赖。", Some(&t)).await;
 
-    // consistent：不动
+    // consistent：不动（M30 三分支里的"现状保留"分支）
     let (_s, chat) = chat_returning(r#"{"verdict":"consistent","reason":"流水支持"}"#).await;
     let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
         .await
         .unwrap();
     assert_eq!(rep.checked, 1);
-    assert_eq!(rep.conflicts, 0);
+    assert_eq!((rep.superseded, rep.coexist, rep.unverifiable), (0, 0, 0));
     let got = lt.store.get_memory(&m.id).await.unwrap().unwrap();
     assert_eq!(got.status, MemoryStatus::Active);
     assert!(
         versions_of(dir.path(), &m.id).is_empty(),
         "consistent 不落版本快照"
     );
-
-    // unverifiable（换一轮独立抽查，记忆仍 active 可再命中）：同样不动
-    let (_s2, chat2) = chat_returning(r#"{"verdict":"unverifiable","reason":"找不到依据"}"#).await;
-    let rep2 = audit_pass(Arc::clone(&lt), &chat2, "default", 5, false)
-        .await
-        .unwrap();
-    assert_eq!(rep2.checked, 1);
-    assert_eq!(rep2.conflicts, 0);
-    let got2 = lt.store.get_memory(&m.id).await.unwrap().unwrap();
-    assert_eq!(got2.status, MemoryStatus::Active);
-    assert!(versions_of(dir.path(), &m.id).is_empty());
 }
 
 #[tokio::test]
@@ -248,7 +488,9 @@ async fn missing_transcript_counts_skipped_no_transcript() {
         rep,
         AuditReport {
             checked: 0,
-            conflicts: 0,
+            superseded: 0,
+            coexist: 0,
+            unverifiable: 0,
             skipped_no_transcript: 2,
             skipped_non_personal: 0,
             skipped_parse_fail: 0,
@@ -286,13 +528,13 @@ async fn fenced_verdict_json_is_parsed_not_skipped() {
         .await
         .unwrap();
     assert_eq!(rep.checked, 1);
-    assert_eq!(rep.conflicts, 1, "围栏包裹的 verdict 正常解析并生效");
+    assert_eq!(rep.superseded, 1, "围栏包裹的 verdict 正常解析并生效");
     assert_eq!(rep.skipped_parse_fail, 0);
     let got = lt.store.get_memory(&m.id).await.unwrap().unwrap();
-    assert_eq!(got.status, MemoryStatus::Conflict);
+    assert_eq!(got.status, MemoryStatus::Archived);
     assert_eq!(
         versions_of(dir.path(), &m.id)[0].2,
-        "audit: 流水与记忆陈述相反"
+        "audit: contradicted, no successor"
     );
 }
 
@@ -312,13 +554,13 @@ async fn chitchat_wrapped_verdict_json_is_parsed() {
         .await
         .unwrap();
     assert_eq!(rep.checked, 1);
-    assert_eq!(rep.conflicts, 1, "闲聊包裹的 verdict 正常解析并生效");
+    assert_eq!(rep.superseded, 1, "闲聊包裹的 verdict 正常解析并生效");
     assert_eq!(rep.skipped_parse_fail, 0);
     let got = lt.store.get_memory(&m.id).await.unwrap().unwrap();
-    assert_eq!(got.status, MemoryStatus::Conflict);
+    assert_eq!(got.status, MemoryStatus::Archived);
     assert_eq!(
         versions_of(dir.path(), &m.id)[0].2,
-        "audit: 流水与记忆陈述相反"
+        "audit: contradicted, no successor"
     );
 }
 
@@ -508,15 +750,15 @@ async fn new_format_same_hash_compares_against_latest_row() {
         .await
         .unwrap();
     assert_eq!(
-        (rep.checked, rep.conflicts, rep.skipped_no_transcript),
+        (rep.checked, rep.superseded, rep.skipped_no_transcript),
         (1, 1, 0),
         "同哈希：原文在场，照常对照并生效"
     );
     let got = lt.store.get_memory(&m.id).await.unwrap().unwrap();
-    assert_eq!(got.status, MemoryStatus::Conflict);
+    assert_eq!(got.status, MemoryStatus::Archived);
     assert_eq!(
         versions_of(dir.path(), &m.id)[0].2,
-        "audit: 流水显示实际敲定的是 npm 而非 pnpm"
+        "audit: contradicted, no successor"
     );
 
     // 送审原文 = 底账行内容逐字节（内容寻址命中的就是编码时原文）
@@ -742,7 +984,7 @@ async fn new_format_pointer_owner_resolves_from_personal_scope() {
         .await
         .unwrap();
     assert_eq!(
-        (rep.checked, rep.conflicts, rep.skipped_no_transcript),
+        (rep.checked, rep.superseded, rep.skipped_no_transcript),
         (1, 1, 1),
         "本人对照生效；他人库指针查无该 owner 会话行 → 跳过"
     );
@@ -753,8 +995,8 @@ async fn new_format_pointer_owner_resolves_from_personal_scope() {
     );
     assert_eq!(
         lt.store.get_memory(&own.id).await.unwrap().unwrap().status,
-        MemoryStatus::Conflict,
-        "本人记忆照常裁决"
+        MemoryStatus::Archived,
+        "本人记忆照常裁决（M30 无 correction → 作废归档）"
     );
     assert_eq!(
         lt.store
@@ -861,12 +1103,12 @@ async fn audit_resolves_configured_default_user_scope_to_default_owner() {
         .await
         .unwrap();
     assert_eq!(
-        (rep.checked, rep.conflicts, rep.skipped_no_transcript),
+        (rep.checked, rep.superseded, rep.skipped_no_transcript),
         (1, 1, 0),
         "映射同源：对照可达且裁决生效（不退化 skip）"
     );
     assert_eq!(
         lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
-        MemoryStatus::Conflict
+        MemoryStatus::Archived
     );
 }

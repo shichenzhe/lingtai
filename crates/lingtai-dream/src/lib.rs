@@ -11,8 +11,14 @@
 //! /review——spec §B1/B3），落捕获者本人的 `personal:<owner>` 库；幂等
 //! 判重按 sources 中的内容寻址指针（裁定 R-M2-3）。
 //! 纠错级（audit pass，M2-5）无水位、每轮独立随机抽查 active episodic 记忆，
-//! 对照 sources 指针所指 transcript 原文交 LLM 裁决，矛盾的记忆只置
-//! conflict（versions 快照）不删除。升级级（upgrade pass，M5-T2）无水位、
+//! 对照 sources 指针所指 transcript 原文交 LLM 三分支仲裁（M30 起政策
+//! spec §B2，推翻 M2「contradictory → conflict 人工终审」）：
+//! contradictory 有 correction → 新代旧（correction 落新条 active +
+//! `memories.approved` 事件，旧条归档 `superseded by <新条id>`）/ 无
+//! correction → 作废旧条（`no successor`）；coexist → 双 active 不动作；
+//! unverifiable → conflict 兜底进 /review（conflict 状态保留给
+//! unverifiable 与 decay 硬提议）；consistent 不动（版本链快照可回滚，
+//! 人工翻案走 rollback）。升级级（upgrade pass，M5-T2）无水位、
 //! 每轮取最近 active episodic 窗口聚类，跨 ≥2 session 的相似簇交 LLM 裁决，
 //! M30 起自动批准生效（spec §B1，推翻 M5「升级永不自动生效」）：提议直接
 //! active（confidence 0.6 遥测）+ 逐条 `memories.approved` 事件 + 同轮
