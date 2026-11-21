@@ -1,8 +1,8 @@
 # LingTai（灵台）当前实现方案 — design.md
 
-> **本文档定位**：M1→M21 二十一个里程碑落地后的**实现现状全景**（截至 2026-11-20）。历史演进与逐项裁决见 `docs/superpowers/specs/2026-11-15-agent-memory-hub-design.md`（权威 spec，含 §12.1–12.17 各里程碑修订）与 `.superpowers/sdd/*/progress.md`（SDD 账本）；本文档回答"系统现在长什么样、怎么部署怎么用、哪些边界是冻结的"。
+> **本文档定位**：M1→M28 二十八个里程碑落地后的**实现现状全景**（截至 2026-11-21）。历史演进与逐项裁决见 `docs/superpowers/specs/2026-11-15-agent-memory-hub-design.md`（权威 spec，含 §12.1–12.24 各里程碑修订）与 `.superpowers/sdd/*/progress.md`（SDD 账本）；本文档回答"系统现在长什么样、怎么部署怎么用、哪些边界是冻结的"。
 >
-> **快速数字**：4 个 crate + 1 个集成目录；9 张核心表 + 向量表 + PG 侧 bm25 索引（migrations v1..v11）；REST 19 API 路由 + 17 UI 路由 + MCP 4 工具；CLI 15 个子命令；dream 7 个 pass；715 个测试通过 / 7 个验收脚本全绿。
+> **快速数字**：5 个 crate + 1 个集成目录；9 张核心表 + 向量表 + 边表 + PG 侧 bm25 索引（migrations v1..v11）；REST 20 API 路由 + 17 UI 路由 + MCP 4 工具；CLI 13 个顶层子命令（config 另含 3 个子命令）；dream 7 个 pass；图引擎适配层 3 实现（Relational / AGE / Neo4j）；803 个测试通过（33 suites + examples 5）/ 7 个验收脚本全绿。
 
 ---
 
@@ -31,8 +31,15 @@ lingtai/
 │   │   ├── pg.rs        #   sqlx（无宏）；schema_migrations 迁移账；pgvector HNSW
 │   │   │                #   + pg_search BM25（M16：pdb.jieba 索引/预分词数组查询/
 │   │   │                #   TopK 下推 + Rust tiebreak；tantivy 逃生舱同文件分叉）
+│   │   │                #   + M20 session advisory lock 单写者守卫 + M25 周期探活
+│   │   ├── graph.rs     #   GraphBackend 适配层（M23/M24）：trait 三法
+│   │   │                #   （graph_neighborhood/sync_edges/rebuild_graph）
+│   │   │                #   × 三实现 Relational（递归 CTE）/ Age（openCypher
+│   │   │                #   镜像，cypher_escape 转义纪律）/ Neo4j（neo4rs bolt
+│   │   │                #   原生参数绑定 + EdgeMirrorHook 最终一致镜像）
 │   │   ├── lib.rs       #   Lingtai 门面：hybrid_search/BM25 分路/加权/explain/行级过滤谓词
-│   │   ├── vector.rs    #   rrf_fuse(a,b,k)/cosine/recency_boost/weighted_score 纯函数
+│   │   ├── vector.rs    #   rrf_fuse(a,b,k)/rrf_add_road/cosine/recency_boost 纯函数
+│   │   │                #   + RerankFormat（tei/cohere）归一
 │   │   ├── redact.rs    #   16+ 敏感模式正则库 redact_text(&str) -> (String, usize)
 │   │   ├── index.rs     #   tantivy BM25 索引（不存 confidence；sqlite 全链路 /
 │   │   │                #   PG 逃生舱；M16 起兼任 pg_search 查询侧预分词器
@@ -45,7 +52,7 @@ lingtai/
 │   │                    #   备份调度 + dream_sched（七 pass 编排）+ governance + l0
 │   ├── lingtai-dream    # 七 pass：encode/audit/upgrade/merge/profile/decay/link
 │   │                    #   （lt:e:/lt:profile:/nm:/mj:/enc:o:/pf:o:/lk:o: 系指针与水位键）
-│   └── lingtai-cli      # lingtai 二进制（15 子命令）
+│   └── lingtai-cli      # lingtai 二进制（13 顶层子命令 + config 3 子命令）
 ├── integrations/claude-code/   # hooks：session-start / session-end / precompact
 ├── scripts/                    # accept-m1..m9 验收脚本（7 个）+ cleanup-tmp.sh
 ├── config.example.toml         # 单机示例（冻结：零生效键）
@@ -69,6 +76,7 @@ serve 缺省端口 **8420**；local 网关 **8421**。watch 的 `interval_secs` 
 - **sqlx + pgvector（pg16, HNSW, `<=>` 余弦）**：团队规模 + SQL 下推过滤（scope/ACL/时间全部推进 WHERE）。
 - **PG 形态 BM25 = pg_search（ParadeDB，M16）**：memories 数据与全文索引同库（`USING bm25` 索引 + pdb.jieba 分词，与 tantivy 侧 jieba-rs 同源词典）；查询走 Rust 预分词 token 数组 + `|||`（OR）规避空格 token 陷阱，`ORDER BY pdb.score(id) DESC LIMIT` TopK 下推 + Rust 侧 (score, id) tiebreak。tantivy 保留于 **sqlite 全链路**（行为零变化）与 **PG tantivy 逃生舱**（`bm25_backend="tantivy"`，无法 preload 的托管 PG）；M3 裁定 R-M3-1"BM25 恒 tantivy"于 PG 形态退役（R-M16-4，SQLite 形态保留）。查询侧 tantivy 的**空格分块**语义照旧（规避 QueryParser 短语语义——整句自然语言会零命中，M11 eval 实测教训）。
 - **axum + 零 JS UI**：审核页不需要前端构建链；html_escape 全覆盖。
+- **图引擎适配层（M23/M24）**：`GraphBackend` trait 三实现——缺省 Relational（递归 CTE，双后端零依赖）、Apache AGE（PG 同库同事务强一致镜像）、Neo4j（neo4rs bolt 原生参数绑定，跨服务最终一致镜像）；memory_edges 表恒为事实源，图引擎只作查询面/展示面镜像——检索融合路径零触碰（R-M23-6，换图引擎不改检索行为）。
 - **tokio 全异步**；rusqlite 经 `on_blocking_pool` 隔离。
 
 ## 3. 数据模型
@@ -279,7 +287,7 @@ query ──┬─> BM25 分路（M16 单一接线点 Lingtai::bm25_channel）�
 - **explain**：`/api/search?explain=1` 每条命中附 `{bm25_rank?, vec_rank?, graph_rank?, rrf, recency_boost?, confidence_w, final}`（降级路缺哪路字段就缺失；恒等式 final=rrf×(1+boost+w_c×conf) 测试锁定）。REST-only 可选参数。
 - **检索图路（M21，spec §12.17，R-M21-3/4）**：`[search] graph_weight` 缺省 0 = 图路段整体短路（零额外查询零额外加载，检索路径逐字节不变）；**值仅开关语义——>0 即开（0.01 与 100.0 行为相同），值不缩放贡献**（RRF 各路同构 `1/(k+rank)`，连续缩放无 eval 证据支持，M12 教训）。开启时（且两路命中并集非空）对命中集取 1 跳邻居（`edges_for` 递归 CTE 下推，双后端等价；查询失败仅 warn 跳过图路），邻居按「最高 ranked 端点 rank+1」派生 rank 排成第三路叠加（`rrf_add_road`，同分按 id 升序；已在两路召回中者分数累加不重复占槽）；**浮现 fail-closed**——邻居须过行级 ACL（M10 ScopeView）+ 时间谓词（M13）+ 候选在场，不可见邻居不贡献不外泄不占序位。**边级门槛（M22，spec §12.18，R-M22-2）**：`[search] edge_weight_floor`（缺省 0.0 = 不过滤，图路现状逐字节零漂移）与 `graph_weight` 两门串联（graph_weight 开图路、floor 筛边）——过滤链**首道**边级淘汰 weight < floor 的边（被淘汰邻居不贡献、不进 explain `graph_by_id`，先于 ACL/时间窗判定）；值域 [0,1]，**> 1 合法 = 图路等价全关**（表级 CHECK 保证 weight ≤ 1）；纯门不缩放（按 weight 连续调制贡献需矩阵证据，递延）。边表空 = 等价关闭；**纯 BM25 降级路（无 embedder/嵌入失败）无图路**——图路种子需两路召回集。explain additive `graph_rank`（派生 rank；图路关/无边证据时字段不出现，键隔离）。边表 `weight` 字段自 M22 起有检索面消费方（edge_weight_floor 门式消费——M21 终审「weight 未消费」闭合；按 weight 缩放贡献仍递延矩阵证据）。边由 dream link pass 生产（§7），收益正读数依赖先产边；eval A/B 经 `LINGTAI_EVAL_EXTRA_TOML` 注入本键（README「记忆图谱」节有命令示例与运维注记——向量缺行时 link pass 每轮重扫重复 LLM 确认，先 backfill 再开图路）。
 
-### 6.2 参数与校准缺省（M12 eval 矩阵落定）
+### 6.2 参数与校准缺省（M12 synth 矩阵 + M27 A 组 LOCOMO 实验）
 
 `[search]`：`recency_weight=0.1`、`confidence_weight=0.0`、`recency_tau_days=30`、`rrf_k=60`、`graph_weight=0.0`（M21 图路开关——值仅开关语义，>0 即开不缩放贡献；无证据不进非零缺省）、`edge_weight_floor=0.0`（M22 图路边级门槛——缺省不过滤零漂移）。
 
@@ -400,9 +408,9 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 `/`（home）、`/review`（审核队列）、`/stats`、`/acl`（M9）、`/users`（M15 账号管理：列表/建号/重置/禁用/启用/删除，token 一次性显示）、`/memories/{id}`（详情）、`/graph`（M23 SVG 邻域页：种子居中两环辐射布局、边深浅映射 weight、节点 href 点击换种子——零 JS；种子本体 reader 门）+ 10 个 POST（edit/status/rollback/acl-set/acl-delete/users-create/users-reset-token/users-disable/users-enable/users-delete）+ `/login`。管理入口（`/acl`、`/users`）顶部导航仅超管可见（无鉴权信任态同屏）。
 
-### 11.4 CLI（15 子命令）
+### 11.4 CLI（13 顶层子命令 + config 3 子命令）
 
-`serve` · `local`（8421 网关） · `save` · `search` · `get` · `index` · `export` · `gen` · `config` · `doctor` · `embed`（向量回填，--batch 缺省 32） · `watch` · `eval` · `init` · `show`。全局 `--config`。客户端配置 `~/.config/lingtai.toml`（server_url + token）。
+`serve` · `local`（8421 网关） · `save` · `search` · `get` · `index` · `export` · `gen` · `config`（子命令 `init` 建骨架 / `show` 查看 / `set` 设 server_url·gateway_bind） · `doctor` · `embed`（向量回填，--batch 缺省 32） · `watch` · `eval`（--suite / --dataset-file 互斥、--k/--json/--seed/--adopt、M28 --data-dir 预热库 / --warmup-secs 边集收敛等待）。全局 `--config`。客户端配置 `~/.config/lingtai.toml`（server_url + token）。
 
 ## 12. 同步（watch）与 Claude Code 集成
 
@@ -508,7 +516,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 ## 18. 测试与验收体系
 
-- **715 测试通过 / 32 suites**（另有 2 例 lingtai-cli watch daemon deadline 用例为 M20 起预存环境敏感失败——负载高时超时，台账历次在案，与本仓 diff 无关；含 PG 真库参数化等价，M16 起双容器矩阵：`LINGTAI_TEST_PG_DSN` @15432 pgvector 容器承载 tantivy 逃生舱夹具（显式 `bm25_backend="tantivy"`）、`LINGTAI_TEST_PGSEARCH_DSN` @15433 paradedb 容器承载 pg_search 主路径矩阵（集合级跨后端断言 R-M16-3、过滤下推、tiebreak、自愈、门面 e2e）；M15 起 serve 多用户夹具全部走 DB 建号——bootstrap 超管经 `POST /api/users`，生产同链路，`AuthIdentities::multi` 静态表已退役）；关键性质：双后端逐测试等价、恒等式锁定（explain/recall）、行为级断言（wiremock 请求体/计数、库行级、版本链行数、逐字节输出比对）。
+- **803 测试通过 / 33 suites + examples 5**（M28 全量实跑全绿；lingtai-cli watch daemon deadline 两例为 M20 起负载敏感用例——高压负载偶发超时台账在案，M28 全量全绿；含 PG 真库参数化等价，M16 起双容器矩阵：`LINGTAI_TEST_PG_DSN` @15432 pgvector 容器承载 tantivy 逃生舱夹具（显式 `bm25_backend="tantivy"`）、`LINGTAI_TEST_PGSEARCH_DSN` @15433 paradedb 容器承载 pg_search 主路径矩阵（集合级跨后端断言 R-M16-3、过滤下推、tiebreak、自愈、门面 e2e），M23/M24 起另有 AGE 容器 `LINGTAI_TEST_AGE_DSN` @15434 与 Neo4j 容器 `LINGTAI_TEST_NEO4J_URI` @17687 承载三图实现等价矩阵（机器级步骤见项目记忆 lingtai-pg-test-env）；M15 起 serve 多用户夹具全部走 DB 建号——bootstrap 超管经 `POST /api/users`，生产同链路，`AuthIdentities::multi` 静态表已退役）；关键性质：双后端逐测试等价、恒等式锁定（explain/recall）、行为级断言（wiremock 请求体/计数、库行级、版本链行数、逐字节输出比对）。
 - **7 个验收脚本**（`scripts/accept-m1..m9.sh`；m3 挂 `LINGTAI_ACCEPT_PG_DSN`——M16 起指向 pgsearch 容器 @15433（R-M16-2），段 B 含灾备冒烟；其余 sqlite 单后端）端到端锁行为。
 - **SDD 流程**（superpowers:subagent-driven-development）：每任务实现者→审查者→修复回合（≤5）→整分支 opus 终审；裁决链（R-XX-N）全部记 `.superpowers/sdd/<plan>/progress.md`——本文档任何条目的"为什么"都在那里。
 - 流程备忘：全量测试跨进程共享 PG 测试库会互 truncate 制造假失败——全量应排队执行。
@@ -518,14 +526,14 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 **形态 A 单机**：`lingtai serve`（sqlite）+ Claude Code hooks 指本机；`lingtai local` 8421 网关可选。
 **形态 B 团队**：服务器 PG 三件套（M16：事实表 + pgvector + pg_search——paradedb 镜像 / deb+rpm+pkg + preload / 托管 PG 走 tantivy 逃生舱，见 §14），`config.server.example.toml` 模板；成员配 `~/.config/lingtai.toml`（server_url+token）+ watch 同步；管理员用 UI 审核/ACL。同一 PG 库只跑一个 serve 实例（M20：session advisory lock 启动强制，第二实例明确报错退出——见 §14 单写者守卫）。
 
-**待人工验收**（需真实环境，README 有完整清单）：双机 watch 同步；Claude Code 全链路（SessionEnd→transcripts→dream→review→gen + PreCompact 三项）；真实 PG 服务器部署（含 pg_search 三形态之一 + pg_dump 备份恢复演练——恢复目标库须具备 pg_search + preload）；多用户三角色走查；内网 vLLM/Embedding/Reranker 实探（reranker 形状探测定 `format` 取值——M26 已支持 tei/cohere 双形态，其余形状仍不进管线）。
+**待人工验收**（需真实环境，README 有完整清单）：双机 watch 同步；Claude Code 全链路（SessionEnd→transcripts→dream→review→gen + PreCompact 三项）；真实 PG 服务器部署（含 pg_search 三形态之一 + pg_dump 备份恢复演练——恢复目标库须具备 pg_search + preload）；多用户三角色走查；内网 vLLM/Embedding/Reranker 实探（reranker 形状探测定 `format` 取值——M26 已支持 tei/cohere 双形态，其余形状仍不进管线）；图引擎部署实探（AGE 扩展安装 + `graph_backend="age"`，或独立 Neo4j 实例 + `[storage.graph] graph_backend="neo4j"`——三实现同查询面，验收即确认所选形态 `/api/graph` 与 `/graph` 页可用）；LOCOMO/LongMemEval 真基线实跑（转换命令链见 README「检索质量评测」节，LongMemEval 官方样本未实测——M19 诚实边界）。
 
 ## 20. 已知边界与远期路线
 
 **已知边界**（均有测试或文档锁定，改动需过对应门槛）：over-fetch 截断语义（§6.1）；redact 漏检面（§15.1）；L0 owner 口径与"未经审核"定位（§9）；亚 µs 时间滑窗（§6.3）；PG 不可表示的"sqlite 亚 µs 行 × 亚 µs 下界"组合；reranker 仅 TEI 形状——**已闭合（M26 `[llm.reranker] format` 双形态：缺省 tei 零漂移 / cohere 主流端点）**；transcripts 租户隔离的固有边界（M18）——**default_user 撞名**（配置为具名 owner 同名值如 "alice" 时 owner=default 与 owner=alice 同落 `personal:alice`，audit 反解恒取 default、画像单键后写覆盖——配置撞名，版本链留痕可回滚）与 **/mcp 共享 default 租户**（直挂面无逐请求身份，采集恒落 default，其 rewrite 联动跨库全量命中——直挂面仅超管故撞键面窄，多用户成员采集走 REST；README MCP 治理注明）；**upgrade 跨 scope 聚类——已根治（R-M18-11 → M22 same-scope 聚类门，R-M22-1）**：`cluster_candidates` 候选生成层先按 scope 分桶再桶内聚类（向量路径跨 scope 对不连边、BM25 退化 top-N 只计同 scope 桶内命中），新提议组内恒同 scope、不再经 `majority_scope` 多数裁定落进多数方 personal 库；断新增不溯往——存量 pending 历史 cross-scope 提议不清理（人工批准面仍可处置；`lt:e:` 跨 scope 指针机制本就存在）；单用户部署（全同 scope）零漂移（既有 upgrade 测试不改照绿）；**pg_search 形态（M16，spec §12.12-6/8）**——TopK 两列 (score,id) 下推 0.27.0 不支持（tiebreak 在 Rust 侧）；pdb.jieba 把空格作 token（查询侧必须预分词数组，已内化）；paradedb 每表单 bm25 索引（加列须 DROP+CREATE，过滤列一次配齐）；extversion ≥ 0.25 代际门（旧 API @@@ 不支持，R-M16-6）；并发首连迁移/自愈 CREATE INDEX 竞态 fail-closed 可重试（R-M16-7，根除留 pg_advisory_lock 候选）；跨后端 BM25 分数/排序不逐位可比（R-M16-3 集合级口径 + 三项差异：tantivy title×2 boost / pdb.jieba search_mode 子词召回面 / snippet 无高亮退化——README「跨后端已知差异」节）；**M21 图谱边界**——边 `weight` 消费已闭合（M22 `[search] edge_weight_floor` 门式消费——纯门不缩放；按 weight 缩放贡献仍无 eval 证据，递延矩阵实跑，M12 教训）、类型化边（`kind` 列）递延、link pass 无向量屏障期已处理行每轮重扫（运维：先 embed backfill，README「记忆图谱」节）、图路真基线 eval 矩阵实跑挂人工待办（README 命令链已写明）、「显式图检索」递延已闭合（M23 `/api/graph` + `/graph` 即其消费方——显式图查询走独立查询面，R-M21-3「检索融合路不做结果注入」边界保持不变）。
 
-**远期候选**（按终审排序）：知识图谱记忆（Cognee 式实体关系——M21 已落无类型加权边底座，typed `kind` 列递延）、多模态记忆、`lingtai import`（存量记忆批量导入）、skill/resource 统一上下文包、MCP 会话层每工具身份、stats UI 下钻、gen --all-scopes、迁移外套 pg_advisory_lock 根除并发首连竞态。
+**远期候选**（按终审排序）：知识图谱记忆（Cognee 式实体关系——M21 已落无类型加权边底座 + M23/M24 图引擎三实现，typed `kind` 列递延）、多模态记忆、`lingtai import`（存量记忆批量导入）、skill/resource 统一上下文包、MCP 会话层每工具身份、stats UI 下钻、gen --all-scopes、迁移外套 pg_advisory_lock 根除并发首连竞态（R-M16-7 候选）、QA-judge 评测层（LOCOMO 公开读数口径对齐——A 组粗估同量级，严格横比需补答案生成评分）、更强嵌入模型选型（A 组实证缺失 gold 双路 top-100 都进不了——嵌入模型召回极限是 r@20 天花板本质路径）。
 
 ---
 
-*维护约定：本文档随里程碑滚动更新（每个 M 完成时同步）；与 spec/README 冲突时以 spec 权威条款为准。M18 收口同步（2026-11-20，transcripts 租户隔离——owner 列 + 四消费链 owner 化，spec §12.14）。M21 收口同步（2026-11-20，图谱化——memory_edges 边表 + dream link pass 第七级 + 检索 RRF 图路，spec §12.17）。M22 收口同步（2026-11-20，加固批——upgrade same-scope 聚类门（R-M18-11 根治）+ 检索图路边级门槛 `edge_weight_floor` + 测试补强，spec §12.18）。*
+*维护约定：本文档随里程碑滚动更新（每个 M 完成时同步）；与 spec/README 冲突时以 spec 权威条款为准。M18 收口同步（2026-11-20，transcripts 租户隔离——owner 列 + 四消费链 owner 化，spec §12.14）。M21 收口同步（2026-11-20，图谱化——memory_edges 边表 + dream link pass 第七级 + 检索 RRF 图路，spec §12.17）。M22 收口同步（2026-11-20，加固批——upgrade same-scope 聚类门（R-M18-11 根治）+ 检索图路边级门槛 `edge_weight_floor` + 测试补强，spec §12.18）。M23 收口同步（2026-11-20，图谱显示搜索——GraphBackend 适配层（Relational/AGE）+ `/api/graph` 邻域查询 + `/graph` SVG 页，spec §12.19）。M24 收口同步（2026-11-21，Neo4j GraphBackend 第三实现——图/存储后端解耦 + EdgeMirrorHook 最终一致镜像，spec §12.20）。M25 收口同步（2026-11-21，守卫连接 split-brain 周期探活 fail-closed，spec §12.21）。M26 收口同步（2026-11-21，reranker 双形态 tei/cohere + rerank_top 可配，spec §12.22）。M27 收口同步（2026-11-21，检索校准第二波四键——RRF 路权/rerank 上下文/改写双路/召回窗，spec §12.23）。M28 收口同步（2026-11-21，eval 执行效率——enable_thinking 透传/预热库/warmup 收敛/播种并发，spec §12.24）。M1→M28 全量重校（2026-11-21，用户指令"根据最新的代码重新更新设计文档"——头部数字/架构图（graph.rs 入图）/CLI 口径（13+3）/§2.3 图引擎选型/§19 验收清单/§20 远期候选全面对齐当前代码）。*
