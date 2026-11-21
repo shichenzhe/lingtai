@@ -168,7 +168,8 @@ pub enum Command {
         /// 预热库目录（M28 跨臂复用：目录含 eval-seed-map.json 时复用库、
         /// 跳过播种/adopt/异质化；首跑播种后写 seed-map。目录不存在先建、
         /// 跑完不删——A/B 各臂换 --embedding-*/LINGTAI_EVAL_EXTRA_TOML 复用
-        /// 同一份语料库）
+        /// 同一份语料库；各臂先 cp -r 副本再分别指向：共享同路径会因每次
+        /// 检索命中的 touch_accessed 回写互相污染 recency 底账）
         #[arg(long)]
         data_dir: Option<PathBuf>,
         /// 播种/复用完成后、首查询前的边集收敛等待上限秒数（M28：GET

@@ -869,6 +869,18 @@ async fn eval_body(
                     dataset.memories.len()
                 );
             }
+            // 库实况校验（M28 T2 评审 I-2）：map 在而库不在/变小 = 删库留
+            // map 或库损坏——复用会拿空库打全零报告，拒（stats 不可读时
+            // 跳过，与空库守卫同款尽力而为）
+            if let Some(n) = memory_count(backend).await {
+                if n as usize != map.memories {
+                    bail!(
+                        "库实况与 seed-map 不符：目录含 {n} 条记忆，seed-map 记录 {} 条\
+                         ——库文件缺失/损坏？请删目录重建",
+                        map.memories
+                    );
+                }
+            }
             eprintln!(
                 "reusing prebuilt store at {} ({} memories)",
                 data_dir
@@ -876,6 +888,11 @@ async fn eval_body(
                     .unwrap_or_default(),
                 map.ids.len()
             );
+            // adopt 注入只在播种路有意义（M28 T2 评审 M-1）：复用库的时间戳
+            // 是 A/B 旋钮面，重放即污染——给出显式提示而非静默忽略
+            if adopt > 0 {
+                eprintln!("{}", adopt_skip_note(adopt));
+            }
             map.ids
         }
         None => {
@@ -1180,8 +1197,9 @@ fn save_seed_map(data_dir: &Path, ids: &[String]) -> Result<()> {
     std::fs::write(&p, body).with_context(|| format!("写 seed-map 失败（{}）", p.display()))
 }
 
-/// `GET /api/stats` 的 memories 总数（空库守卫读数；无鉴权临时 serve 直读，
-/// fetch_vectors 同款直连形态。失败/无键 → None = 守卫放行）。
+/// `GET /api/stats` 的 memories 总数（空库守卫/库实况校验读数；无鉴权
+/// 临时 serve 直读，fetch_vectors 同款直连形态。失败/无键 → None = 校验
+/// 放行）。
 async fn memory_count(backend: &RestBackend) -> Option<u64> {
     let url = backend.base.join("/api/stats").ok()?;
     let resp = reqwest::get(url).await.ok()?;
@@ -1190,6 +1208,12 @@ async fn memory_count(backend: &RestBackend) -> Option<u64> {
     }
     let v: serde_json::Value = resp.json().await.ok()?;
     v["memories"]["total"].as_u64()
+}
+
+/// 复用路跳过 adopt 注入的 stderr 提示（M28 T2 评审 M-1）：格式经纯函数
+/// 供测试锁（eprintln 走 libtest 捕获不可断）。
+fn adopt_skip_note(adopt: u32) -> String {
+    format!("note: --adopt {adopt} skipped on prebuilt store (adoption needs fresh run)")
 }
 
 /// 单轮 warmup 读数：ids 均匀 [`WARMUP_SAMPLES`] 样本，逐个
@@ -1237,6 +1261,8 @@ fn warmup_summary_line(edges: u64, waited: u64, converged: bool) -> String {
 /// [`graph_edge_total`]；[`WARMUP_INTERVAL_SECS`] 间隔，读数连续
 /// [`WARMUP_STABLE_INTERVALS`] 个间隔不变 = converged，budget 秒上限到
 /// = timeout——两态都继续评测（等待是收敛性优化不是正确性前提）。
+/// budget 上限只计 sleep 间隔的累计（waited），graph GET 往返耗时另计
+/// （真 serve 8 样本一轮 ~百 ms 级，语义上不封顶总墙钟）。
 /// 失败（连接错/非 2xx）硬失败：warmup 是对刚起 serve 的首次全端点健康
 /// 检查，静默吞掉掩盖 serve 缺陷。
 async fn warmup_converge(backend: &RestBackend, ids: &[String], budget_secs: u64) -> Result<()> {
@@ -2408,17 +2434,25 @@ mod tests {
     }
 
     /// eval 全端点假 serve：POST add（echo id）+ PATCH + GET + search
-    /// （固定命中集）+ stats（`memories.total` 可控——空库守卫读数）。
-    /// graph 端点按用例另挂（测③/⑤）。
+    /// （固定命中集）+ stats。stats 的 `memories.total` 是**状态读数** =
+    /// 初始存量（`memory_total`——空库守卫/库实况校验的测面）+ 本 serve
+    /// 已受理的 POST add 数——首跑播种后读数随库增长，复用跑读到与
+    /// seed-map 指纹一致的实况（静态读数会同时满足不了守卫要 0 与复用
+    /// 校验要 N）。graph 端点按用例另挂（测③/⑤）。
     async fn mount_eval_surface(
         server: &MockServer,
         hits: Vec<serde_json::Value>,
         memory_total: u64,
     ) {
+        let store = Arc::new(AtomicUsize::new(memory_total as usize));
         Mock::given(method("POST"))
             .and(path("/api/memories"))
-            .respond_with(|req: &MockRequest| {
-                ResponseTemplate::new(200).set_body_json(dto_json(&echo_id(&body_of(req))))
+            .respond_with({
+                let store = Arc::clone(&store);
+                move |req: &MockRequest| {
+                    store.fetch_add(1, Ordering::SeqCst);
+                    ResponseTemplate::new(200).set_body_json(dto_json(&echo_id(&body_of(req))))
+                }
             })
             .mount(server)
             .await;
@@ -2445,9 +2479,15 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/api/stats"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                serde_json::json!({ "vectors": 0, "memories": { "total": memory_total } }),
-            ))
+            .respond_with({
+                let store = Arc::clone(&store);
+                move |_: &MockRequest| {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "vectors": 0,
+                        "memories": { "total": store.load(Ordering::SeqCst) }
+                    }))
+                }
+            })
             .mount(server)
             .await;
     }
@@ -2559,8 +2599,9 @@ mod tests {
                 );
             }
 
-            // 二跑：零新增 POST/PATCH（复用），search 照常（每跑 = 查询 2 + 探针 1）
-            let report = eval_body(&backend, &ds, "synth", &[5], "bm25", 0, Some(dir.path()), 0)
+            // 二跑：零新增 POST/PATCH（复用），search 照常（每跑 = 查询 2 + 探针 1）；
+            // adopt=2 顺带覆盖 M-1 接线：复用路跳过注入只打提示（gold GET 不发）
+            let report = eval_body(&backend, &ds, "synth", &[5], "bm25", 2, Some(dir.path()), 0)
                 .await
                 .unwrap();
             let reqs2 = server.received_requests().await.unwrap();
@@ -2962,5 +3003,70 @@ mod tests {
                 "非空目录不得播种（防叠加语料）"
             );
         });
+    }
+
+    /// 测⑧（M28 T2 评审 I-2：库实况校验）：seed-map 指纹通过而库实况
+    /// 不符（删库留 map / 库损坏——stats 读数 ≠ map.memories）→ 明确报错
+    /// （文案含两数字 + 库缺失/损坏指引），不进打分（防空库全零报告）。
+    #[test]
+    fn reuse_store_count_mismatch_errors() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_n(6);
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+            // stats 初始存量 2 ≠ map 记录的 6（库被删/缩小后残留 map）
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 2).await;
+            let dir = TempSubdir::new("count-mismatch");
+            std::fs::create_dir_all(dir.path()).unwrap();
+            std::fs::write(
+                dir.path().join("eval-seed-map.json"),
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "memories": 6,
+                    "ids": (0..6).map(|i| format!("residual-{i}")).collect::<Vec<_>>(),
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            let err = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                Some(dir.path()),
+                0,
+            )
+            .await
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("2 条记忆"), "库实况数字：{msg}");
+            assert!(msg.contains("6 条"), "map 记录数字：{msg}");
+            assert!(msg.contains("库文件缺失/损坏"), "指引：{msg}");
+            assert!(msg.contains("删目录重建"), "指引：{msg}");
+            // 未进打分（报错在 reuse 行与查询之前）
+            let reqs = server.received_requests().await.unwrap();
+            assert_eq!(
+                count_requests(&reqs, "GET", "/api/search"),
+                0,
+                "库实况不符不得开跑打分"
+            );
+        });
+    }
+
+    /// M-1（复用路 --adopt 跳过提示）：格式锁（eprintln 走 libtest 捕获，
+    /// 纯函数断言——warmup_summary_line 同款先例）。
+    #[test]
+    fn adopt_skip_note_format() {
+        assert_eq!(
+            adopt_skip_note(3),
+            "note: --adopt 3 skipped on prebuilt store (adoption needs fresh run)"
+        );
     }
 }
