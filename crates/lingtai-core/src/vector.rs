@@ -165,16 +165,17 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     dot / (na.sqrt() * nb.sqrt())
 }
 
-/// 单路有序 id 列表按 `1/(k+rank)`（rank 从 1 起）累加到输出。
-/// 引入序 = 列表顺序；两路重叠项分数相加。
+/// 单路有序 id 列表按 `w·1/(k+rank)`（rank 从 1 起；w = 该路权重）
+/// 累加到输出。引入序 = 列表顺序；两路重叠项分数相加。
 fn accumulate(
     list: &[String],
     k: u32,
+    w: f32,
     out: &mut Vec<(String, f32)>,
     idx: &mut std::collections::HashMap<String, usize>,
 ) {
     for (rank, id) in list.iter().enumerate() {
-        let r = 1.0 / (k as f32 + rank as f32 + 1.0);
+        let r = w / (k as f32 + rank as f32 + 1.0);
         match idx.get(id) {
             Some(&i) => out[i].1 += r,
             None => {
@@ -185,13 +186,18 @@ fn accumulate(
     }
 }
 
-/// RRF 融合（纯函数）：两路 id 有序列表 → 各路 `1/(k+rank)` 求和，降序；
-/// 同分按引入序稳定（a 路在前）。
-pub fn rrf_fuse(a: &[String], b: &[String], k: u32) -> Vec<(String, f32)> {
+/// RRF 融合（纯函数）：两路 id 有序列表 → 各路 `w·1/(k+rank)` 求和，
+/// 降序；同分按引入序稳定（a 路在前）。权重（M27 W2，`[search]
+/// bm25/vec_road_weight`）：`(1.0, 1.0)` = 等权 RRF（与加权重构前
+/// 逐位一致——w=1 时 `w/(k+rank)` 即既有 `1/(k+rank)`）；`0` = 该路
+/// 零贡献（条目仍入池，分数恒 0——不剔除，融合面对两路召回并集
+/// 保持完整）；负值由注入侧钳 0（core [`Lingtai::set_road_weights`]
+/// / serve [`SearchCfg::road_weights`] 同口径）。
+pub fn rrf_fuse(a: &[String], b: &[String], k: u32, w_a: f32, w_b: f32) -> Vec<(String, f32)> {
     let mut out: Vec<(String, f32)> = Vec::with_capacity(a.len() + b.len());
     let mut idx: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    accumulate(a, k, &mut out, &mut idx);
-    accumulate(b, k, &mut out, &mut idx);
+    accumulate(a, k, w_a, &mut out, &mut idx);
+    accumulate(b, k, w_b, &mut out, &mut idx);
     out.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap_or(std::cmp::Ordering::Equal));
     out
 }
@@ -212,7 +218,7 @@ pub fn rrf_add_road(out: &mut Vec<(String, f32)>, ids: &[String], k: u32) {
         .enumerate()
         .map(|(i, (id, _))| (id.clone(), i))
         .collect();
-    accumulate(ids, k, out, &mut idx);
+    accumulate(ids, k, 1.0, out, &mut idx); // 图路不加权（M27 W2 递延——图路加权待正收益证据）
     out.sort_by(|a, b| {
         b.1.partial_cmp(&a.1)
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -317,7 +323,13 @@ mod tests {
         //   y = 1/(60+2) + 1/(60+1)（a 路 rank2 + b 路 rank1）
         //   z = 1/(60+2)（b 路 rank2）
         // 降序：y > x > z（1/61 > 1/62；x 先于 z 引入，同分亦稳定）
-        let fused = rrf_fuse(&["x".into(), "y".into()], &["y".into(), "z".into()], 60);
+        let fused = rrf_fuse(
+            &["x".into(), "y".into()],
+            &["y".into(), "z".into()],
+            60,
+            1.0,
+            1.0,
+        );
         let ids: Vec<&str> = fused.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, vec!["y", "x", "z"]);
         approx(fused[0].1, 1.0 / 61.0 + 1.0 / 62.0);
@@ -328,7 +340,7 @@ mod tests {
     #[test]
     fn rrf_fuse_single_path_disjoint_and_double_rank1() {
         // 单路（另一路空）：顺序与 rank 分数保持
-        let fused = rrf_fuse(&["p".into(), "q".into()], &[], 60);
+        let fused = rrf_fuse(&["p".into(), "q".into()], &[], 60, 1.0, 1.0);
         assert_eq!(
             fused.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>(),
             vec!["p", "q"]
@@ -337,7 +349,7 @@ mod tests {
         approx(fused[1].1, 1.0 / 62.0);
 
         // 不重叠两路：各取自身 rank 分数；同为 1/61 时按引入序（a 在前）稳定
-        let fused = rrf_fuse(&["a1".into()], &["b1".into()], 60);
+        let fused = rrf_fuse(&["a1".into()], &["b1".into()], 60, 1.0, 1.0);
         assert_eq!(
             fused.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>(),
             vec!["a1", "b1"]
@@ -346,11 +358,11 @@ mod tests {
         approx(fused[1].1, 1.0 / 61.0);
 
         // 双路同列 rank1：分数相加
-        let fused = rrf_fuse(&["m".into()], &["m".into()], 60);
+        let fused = rrf_fuse(&["m".into()], &["m".into()], 60, 1.0, 1.0);
         approx(fused[0].1, 2.0 / 61.0);
 
         // 两路皆空 → 空
-        assert!(rrf_fuse(&[], &[], 60).is_empty());
+        assert!(rrf_fuse(&[], &[], 60, 1.0, 1.0).is_empty());
     }
 
     #[test]
@@ -364,19 +376,79 @@ mod tests {
         let pos =
             |fused: &[(String, f32)], id: &str| fused.iter().position(|(i, _)| i == id).unwrap();
 
-        let k1 = rrf_fuse(&a, &b, 1);
+        let k1 = rrf_fuse(&a, &b, 1, 1.0, 1.0);
         assert!(
             pos(&k1, "x") < pos(&k1, "y"),
             "k=1：单路顶级位次（1/2）压过两路深处重叠（2/6）：{:?}",
             k1
         );
 
-        let k600 = rrf_fuse(&a, &b, 600);
+        let k600 = rrf_fuse(&a, &b, 600, 1.0, 1.0);
         assert!(
             pos(&k600, "y") < pos(&k600, "x"),
             "k=600：秩差抹平，两路重叠深度（2/605）反超单路顶级位次（1/601）：{:?}",
             k600
         );
+    }
+
+    // ---- M27 W2：rrf_fuse 两路权重 ----
+
+    #[test]
+    fn rrf_fuse_weighted_downweights_road() {
+        // a=[x] b=[y,z] k=60，w_a=0.5（a 路降权）w_b=1.0：
+        //   x = 0.5/61（a 路 rank1 半权）
+        //   y = 1/61（b 路 rank1）
+        //   z = 1/62（b 路 rank2）
+        // 降序：y > z > x（0.5/61 < 1/62——降权路整体沉底）。
+        // 对照 w_a=1.0（等权现状）：x 与 y 同分 1/61 平手 a 路在前
+        // [x, y, z]——加权改变此序。
+        let fused = rrf_fuse(&["x".into()], &["y".into(), "z".into()], 60, 0.5, 1.0);
+        let ids: Vec<&str> = fused.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["y", "z", "x"],
+            "0.5/61 < 1/62 < 1/61：{:?}",
+            fused
+        );
+        approx(fused[0].1, 1.0 / 61.0);
+        approx(fused[1].1, 1.0 / 62.0);
+        approx(fused[2].1, 0.5 / 61.0);
+
+        // 等权对照：x/y 同分 1/61，稳定平手 a 路在前
+        let eq = rrf_fuse(&["x".into()], &["y".into(), "z".into()], 60, 1.0, 1.0);
+        let eq_ids: Vec<&str> = eq.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(eq_ids, vec!["x", "y", "z"]);
+    }
+
+    #[test]
+    fn rrf_fuse_weight_zero_silences_road() {
+        // w_a=0：0 = a 路零贡献——x 仍入池（融合面不可见性缺失的兜底）
+        // 但分数恒 0，排任何正分之后
+        let fused = rrf_fuse(&["x".into()], &["y".into()], 60, 0.0, 1.0);
+        let ids: Vec<&str> = fused.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["y", "x"]);
+        approx(fused[0].1, 1.0 / 61.0);
+        approx(fused[1].1, 0.0);
+        assert_eq!(fused[1].1, 0.0, "0 权 = 分数恒 0（非剔除）");
+    }
+
+    #[test]
+    fn rrf_fuse_weighted_unity_bitwise_matches_legacy() {
+        // 铁则零漂移锁：w=(1.0,1.0) 输出与既有 hand_computed_k60 断言
+        // 逐位一致（assert_eq 精确比较，非 approx——任何融合实现漂移
+        // （如权重乘入顺序改变舍入）在此暴露）
+        let fused = rrf_fuse(
+            &["x".into(), "y".into()],
+            &["y".into(), "z".into()],
+            60,
+            1.0,
+            1.0,
+        );
+        let ids: Vec<&str> = fused.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["y", "x", "z"]);
+        assert_eq!(fused[0].1, 1.0f32 / 61.0f32 + 1.0f32 / 62.0f32);
+        assert_eq!(fused[1].1, 1.0f32 / 61.0f32);
+        assert_eq!(fused[2].1, 1.0f32 / 62.0f32);
     }
 
     // ---- M21：rrf_add_road 第三路叠加（检索图路） ----
@@ -386,7 +458,13 @@ mod tests {
         // 底座 rrf_fuse(a=[x,y], b=[y,z])：y=1/61+1/62、x=1/61、z=1/62；
         // 叠加第三路 [y, w]（列表序位即 rank：y=1、w=2）→ y 累加 1/61
         // （多路命中 = 取最优的自然形态）、w 新进 1/62
-        let mut out = rrf_fuse(&["x".into(), "y".into()], &["y".into(), "z".into()], 60);
+        let mut out = rrf_fuse(
+            &["x".into(), "y".into()],
+            &["y".into(), "z".into()],
+            60,
+            1.0,
+            1.0,
+        );
         rrf_add_road(&mut out, &["y".into(), "w".into()], 60);
         let ids: Vec<&str> = out.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(
@@ -404,7 +482,7 @@ mod tests {
     fn rrf_add_road_empty_is_identity_and_ties_break_by_id() {
         // 空 id 列表 = 恒等：原序原分原样（含 rrf_fuse 留下的稳定平手
         // 次序 p 在 q 前——边表空世界「等价关闭」的纯函数面保证）
-        let mut out = rrf_fuse(&["p".into()], &["q".into()], 60);
+        let mut out = rrf_fuse(&["p".into()], &["q".into()], 60, 1.0, 1.0);
         rrf_add_road(&mut out, &[], 60);
         assert_eq!(
             out.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>(),
@@ -427,7 +505,7 @@ mod tests {
 
         // 跨路精确平手按 id 升序重排（确定性，不按引入序）：底座 q=1/61，
         // 第三路 m=1/61 → m < q 字典序 → m 在前
-        let mut out = rrf_fuse(&["q".into()], &[], 60);
+        let mut out = rrf_fuse(&["q".into()], &[], 60, 1.0, 1.0);
         rrf_add_road(&mut out, &["m".into()], 60);
         assert_eq!(
             out.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>(),

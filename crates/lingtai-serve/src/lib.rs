@@ -316,6 +316,17 @@ pub struct SearchCfg {
     /// 保留——权重全关下 k ∈ {1,60,600} 读数持平，60 无损）；0 钳 1
     /// （[`SearchCfg::rrf_k`]）；负值/非整数 TOML 解析即拒。
     pub rrf_k: u32,
+    /// RRF 两路权重之 BM25 路（M27 W2）：hybrid 融合分 =
+    /// `w_bm25·1/(k+rank_bm25) + w_vec·1/(k+rank_vec)`。缺省 1.0 =
+    /// 等权 RRF（M2-9 现状逐位零漂移）；0 = 该路零贡献（条目仍入池
+    /// 分恒 0）；负值钳 0（[`SearchCfg::road_weights`]）；NaN 启动校验
+    /// 明确报错（[`validate_search_road_weights`]）。A 组实验实证等权
+    /// RRF 有「双路弱共识挤出单路强命中」缺陷——eval 同 seed A/B 经
+    /// `LINGTAI_EVAL_EXTRA_TOML` 注入本键对扫参校准。
+    pub bm25_road_weight: f64,
+    /// RRF 两路权重之向量路（M27 W2）：语义同 [`SearchCfg::
+    /// bm25_road_weight`]（缺省 1.0 = 等权现状；0 = 向量路零贡献）。
+    pub vec_road_weight: f64,
     /// 查询改写开关（M17，spec §12.13）：true 时混合检索 BM25 路先经
     /// `[llm.chat]` 改写（向量路不变）；缺省 false = 行为零漂移。chat 未
     /// 配置时恒关（启动单次 warn——降级铁则不报错不阻断）。
@@ -350,6 +361,8 @@ impl Default for SearchCfg {
             confidence_weight: 0.0,
             recency_tau_days: 30.0,
             rrf_k: 60,
+            bm25_road_weight: 1.0,
+            vec_road_weight: 1.0,
             query_rewrite: false,
             graph_weight: 0.0,
             edge_weight_floor: 0.0,
@@ -372,6 +385,17 @@ impl SearchCfg {
     /// RRF 融合常数注入形态（0 钳 1——rank 从 1 起，k=0 属退化配置）。
     pub fn rrf_k(&self) -> u32 {
         self.rrf_k.max(1)
+    }
+
+    /// RRF 两路权重注入形态 `(w_bm25, w_vec)`（M27 W2；负值钳 0——
+    /// 配置错误按该路零贡献处理，与 [`SearchCfg::weights`] /
+    /// [`SearchCfg::graph_weight`] 同口径；NaN 由启动校验
+    /// [`validate_search_road_weights`] 拦截）。
+    pub fn road_weights(&self) -> (f32, f32) {
+        (
+            self.bm25_road_weight.max(0.0) as f32,
+            self.vec_road_weight.max(0.0) as f32,
+        )
     }
 
     /// 精排窗口注入形态（0 钳 1——与 core setter 同口径）。
@@ -399,6 +423,24 @@ fn validate_search_edge_weight_floor(cfg: &ServeConfig) -> anyhow::Result<()> {
          （0 = 不过滤缺省；> 1 等价图路全关——合法）；负值/NaN 属配置错误，\
          请修正后重启"
     );
+    Ok(())
+}
+
+/// RRF 两路权重校验（M27 W2，`[search] bm25/vec_road_weight`；`run()`
+/// 启动消费）：NaN 属配置错误，启动明确报错
+/// （[`validate_search_edge_weight_floor`] 先例——文案含键名与值域指引
+/// 自助修复）；负值不在此拦（钳 0 = 该路零贡献，语义明确——0 合法）。
+fn validate_search_road_weights(cfg: &ServeConfig) -> anyhow::Result<()> {
+    for (key, v) in [
+        ("bm25_road_weight", cfg.search.bm25_road_weight),
+        ("vec_road_weight", cfg.search.vec_road_weight),
+    ] {
+        anyhow::ensure!(
+            !v.is_nan(),
+            "[search] {key} = NaN 非法：需 ≥0（0 = 该路零贡献）；\
+             NaN 属配置错误，请修正后重启"
+        );
+    }
     Ok(())
 }
 
@@ -1037,6 +1079,10 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     lt.set_search_weights(weights);
     // RRF 融合常数（M12，[search] rrf_k）：缺省 60，注入覆盖（eval 扫参通路）
     lt.set_rrf_k(cfg.search.rrf_k());
+    // RRF 两路权重（M27 W2，[search] bm25/vec_road_weight）：缺省
+    // (1.0, 1.0) = 等权 RRF 现状零漂移；负值钳 0 = 该路零贡献（条目
+    // 仍入池分恒 0）；NaN 启动校验拦截（eval A/B 扫参校准通路）
+    lt.set_road_weights(cfg.search.bm25_road_weight, cfg.search.vec_road_weight);
     lt.set_rerank_top(cfg.search.rerank_top());
     // 检索图路（M21，[search] graph_weight）：缺省 0 = 关闭（零额外查询，
     // 检索路径逐字节不变）；> 0 时融合后叠加 1 跳邻居第三路（fail-closed
@@ -1053,6 +1099,9 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     // 错误不得静默）；> 0 时 weight < floor 的边不贡献邻居（图路过滤链
     // 首道——纯门不缩放，R-M22-2）
     validate_search_edge_weight_floor(&cfg)?;
+    // RRF 两路权重（M27 W2）：NaN 属配置错误，启动明确报错（负值不拦——
+    // 钳 0 = 该路零贡献，语义明确）
+    validate_search_road_weights(&cfg)?;
     lt.set_edge_weight_floor(cfg.search.edge_weight_floor);
     if cfg.search.edge_weight_floor > 0.0 {
         tracing::info!(
@@ -1685,6 +1734,8 @@ mod tests {
                 confidence_weight: 0.0,
                 recency_tau_days: 30.0,
                 rrf_k: 60,
+                bm25_road_weight: 1.0,
+                vec_road_weight: 1.0,
                 query_rewrite: false,
                 graph_weight: 0.0,
                 edge_weight_floor: 0.0,
@@ -1806,6 +1857,50 @@ mod tests {
         assert!(
             format!("{err:#}").contains("edge_weight_floor"),
             "NaN 同报错"
+        );
+    }
+
+    /// RRF 两路权重 `[search] bm25_road_weight` / `vec_road_weight`
+    /// （M27 W2）：缺省 1.0/1.0 = 等权 RRF（现状逐位零漂移）；显式覆盖
+    /// 生效（eval A/B 经 `LINGTAI_EVAL_EXTRA_TOML` 校准通路——A 组实验
+    /// 实证等权 RRF 有「双路弱共识挤出单路强命中」缺陷）；0 = 该路
+    /// 零贡献（条目仍入池分恒 0）；负值钳 0（[`SearchCfg::road_weights`]，
+    /// 与 [`SearchCfg::weights`] 同口径）；NaN 属配置错误，启动校验
+    /// 明确报错（[`validate_search_road_weights`]，`run()` 消费）。
+    #[test]
+    fn config_search_road_weights_default_unity_overridable_and_validated() {
+        assert_eq!(
+            ServeConfig::default().search.road_weights(),
+            (1.0, 1.0),
+            "缺省 (1.0, 1.0) = 等权 RRF 现状零漂移"
+        );
+        // 段缺失 → 缺省（serde(default)）
+        let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
+        assert_eq!(cfg.search.road_weights(), (1.0, 1.0));
+        assert!(validate_search_road_weights(&cfg).is_ok());
+        // 显式覆盖（eval A/B 通路）
+        let cfg = parse_cfg("[search]\nbm25_road_weight = 1.5\nvec_road_weight = 0.5\n");
+        assert_eq!(cfg.search.road_weights(), (1.5, 0.5));
+        assert!(validate_search_road_weights(&cfg).is_ok());
+        // 0 = 该路零贡献（合法——非关闭整路召回）
+        let cfg = parse_cfg("[search]\nvec_road_weight = 0.0\n");
+        assert_eq!(cfg.search.road_weights(), (1.0, 0.0));
+        assert!(validate_search_road_weights(&cfg).is_ok());
+        // 负值钳 0（配置错误按该路零贡献处理）
+        let cfg = parse_cfg("[search]\nbm25_road_weight = -1\n");
+        assert_eq!(cfg.search.road_weights(), (0.0, 1.0));
+        // NaN：启动校验明确报错（文案含键名与值域指引自助修复）
+        let cfg = parse_cfg("[search]\nbm25_road_weight = nan\n");
+        assert!(cfg.search.bm25_road_weight.is_nan());
+        let err = validate_search_road_weights(&cfg).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("bm25_road_weight"), "{msg}");
+        assert!(msg.contains("≥0"), "{msg}");
+        let cfg = parse_cfg("[search]\nvec_road_weight = nan\n");
+        let err = validate_search_road_weights(&cfg).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("vec_road_weight"),
+            "vec 键 NaN 同报错"
         );
     }
 

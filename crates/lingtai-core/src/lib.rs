@@ -45,6 +45,12 @@ const HYBRID_RECALL: usize = 30;
 /// 平缓）。M12 起经 `[search] rrf_k` 可配（serve 启动注入
 /// [`Lingtai::set_rrf_k`] 覆盖；eval 借此扫参校准）。
 const RRF_K: u32 = 60;
+/// RRF 两路权重缺省值 (w_bm25, w_vec)（M27 W2）：(1.0, 1.0) = 等权
+/// RRF（与 M2-9 既有融合逐位一致——零漂移铁则）。A 组实验实证等权
+/// RRF 有「双路弱共识挤出单路强命中」缺陷，经 `[search]
+/// bm25_road_weight` / `vec_road_weight` 可配（serve 启动注入
+/// [`Lingtai::set_road_weights`] 覆盖；eval 借此扫参校准）。
+const ROAD_WEIGHTS: (f32, f32) = (1.0, 1.0);
 /// reranker 精排窗口（融合序前 N 条送精排）。
 const RERANK_TOP: usize = 20;
 /// 纯 BM25 加权路径的候选窗上限（M6-B1 钳制）：窗口取
@@ -103,6 +109,13 @@ pub struct Lingtai {
     /// RRF 融合常数 k（M12，`[search] rrf_k`）：缺省 [`RRF_K`] = 60；
     /// serve 启动注入覆盖（eval 扫参通路）。0 钳 1。
     rrf_k: RwLock<u32>,
+    /// RRF 两路权重 (w_bm25, w_vec)（M27 W2，`[search]
+    /// bm25_road_weight` / `vec_road_weight`）：缺省
+    /// [`ROAD_WEIGHTS`] = (1.0, 1.0) = 等权 RRF（融合输出与 M2-9
+    /// 现状逐位一致——零漂移铁则）；0 = 该路零贡献（条目仍入池分
+    /// 恒 0）；负值注入时钳 0。serve 启动注入，eval 借此扫参校准
+    /// （A 组实验：等权 RRF 双路弱共识挤出单路强命中）。
+    road_weights: RwLock<(f32, f32)>,
     /// reranker 精排窗口（`[search] rerank_top`，缺省 [`RERANK_TOP`]
     /// = 20 = M2-9 现状逐字节零漂移）：融合序前 N 条送精排——r@N 之外
     /// 的命中不受精排保护（LOCOMO 实证 r@20 与窗口同界即窗外天花板）；
@@ -254,6 +267,7 @@ impl Lingtai {
             query_rewriter: RwLock::new(None),
             search_weights: RwLock::new(SearchWeights::default()),
             rrf_k: RwLock::new(RRF_K),
+            road_weights: RwLock::new(ROAD_WEIGHTS),
             rerank_top: RwLock::new(RERANK_TOP),
             graph_weight: RwLock::new(0.0),
             edge_weight_floor: RwLock::new(0.0),
@@ -568,6 +582,16 @@ impl Lingtai {
     /// 敏感度也已失真到不可读，按最小有效值处理）。
     pub fn set_rrf_k(&self, k: u32) {
         *self.rrf_k.write().unwrap() = k.max(1);
+    }
+
+    /// 注入 RRF 两路权重（M27 W2，`[search] bm25_road_weight` /
+    /// `vec_road_weight`；缺省 [`ROAD_WEIGHTS`] = (1.0, 1.0) = 等权
+    /// RRF 现状零漂移）。负值钳 0（配置错误按该路零贡献处理——与
+    /// serve [`SearchCfg::road_weights`] 同口径；NaN 由 serve 启动
+    /// 校验拦截，core 面不重复判）。0 = 该路零贡献（条目仍入池，
+    /// 融合分恒 0——不剔除，召回并集完整）。
+    pub fn set_road_weights(&self, w_bm25: f64, w_vec: f64) {
+        *self.road_weights.write().unwrap() = (w_bm25.max(0.0) as f32, w_vec.max(0.0) as f32);
     }
 
     /// 注入 reranker 精排窗口（`[search] rerank_top`；缺省
@@ -924,7 +948,8 @@ impl Lingtai {
         let bm25_ids: Vec<String> = bm25.iter().map(|h| h.id.clone()).collect();
         let vec_ids: Vec<String> = scored.iter().map(|(_, id)| id.clone()).collect();
         let rrf_k = *self.rrf_k.read().unwrap();
-        let mut entries = rrf_fuse(&bm25_ids, &vec_ids, rrf_k);
+        let road_w = *self.road_weights.read().unwrap();
+        let mut entries = rrf_fuse(&bm25_ids, &vec_ids, rrf_k, road_w.0, road_w.1);
 
         // ---- M21（spec §12.17，R-M21-3/4）：RRF 第三路图路 ----
         // 门：graph_weight > 0 且两路融合集非空——缺省 0 本段整体短路
@@ -2378,6 +2403,63 @@ mod hybrid_tests {
             .unwrap();
         approx_f32(find(&hits, &a_id), 1.0 / 2.0);
         approx_f32(find(&hits, &b_id), 1.0 / 3.0);
+    }
+
+    /// RRF 两路权重槽位缺省一致性（M27 W2，`[search] bm25/vec_road_weight`
+    /// 贯通）：缺省槽位 (1.0, 1.0) 下 hybrid 两路融合输出与显式
+    /// `set_road_weights(1.0, 1.0)` 后逐位一致（id 序 + 分数，铁则：
+    /// 缺省 = 等权 RRF 现状零漂移）。双路均在场：BM25 路 C（查询词
+    /// 命中，与 A/B 零词重叠——见 hybrid_finds_semantic_neighbor_-
+    /// without_bm25_overlap 前置）+ 向量路 A/B（wiremock 假查询嵌入），
+    /// 融合含同分平手（C/A 各 1/61）——序与分对权重实现漂移均敏感。
+    #[tokio::test]
+    async fn road_weights_default_fuse_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let (a_id, b_id) = seed_semantic_neighbors(&lt).await;
+        let c = lt
+            .add(sem(None, "连接经常耗尽要查监控", "personal:hjx"))
+            .await
+            .unwrap();
+        let server = query_embedding_server().await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        let snapshot = |hits: &Vec<crate::index::SearchHit>| {
+            hits.iter()
+                .map(|h| (h.id.clone(), h.score))
+                .collect::<Vec<_>>()
+        };
+        let before = snapshot(
+            &lt.hybrid_search(QUERY, &MemFilter::default(), 10)
+                .await
+                .unwrap(),
+        );
+        // 前置：双路均在场（BM25 路 C、向量路 A/B——缺任一路则本测退化为
+        // 单路序，失去对两路权重实现的区分力）
+        assert!(
+            before.iter().any(|(id, _)| *id == c.id),
+            "BM25 路 C 应在场：{before:?}"
+        );
+        assert!(
+            before.iter().any(|(id, _)| *id == a_id),
+            "向量路 A 应在场：{before:?}"
+        );
+        assert!(
+            before.iter().any(|(id, _)| *id == b_id),
+            "向量路 B 应在场（rank2 = 1/62）：{before:?}"
+        );
+
+        // 显式注入缺省值 → 融合输出逐位一致（id 序 + 分数）
+        lt.set_road_weights(1.0, 1.0);
+        let after = snapshot(
+            &lt.hybrid_search(QUERY, &MemFilter::default(), 10)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            before, after,
+            "缺省槽位与显式 (1.0, 1.0) 必须逐位一致（零漂移铁则）"
+        );
     }
 
     #[tokio::test]
