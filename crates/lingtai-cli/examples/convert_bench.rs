@@ -115,6 +115,22 @@ fn clean_tags(tags: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// answer 字段归一反序列化（M29 T1 fix：LOCOMO 原始实测 6 条整数形态，
+/// 如年份 2022——`Option<String>` 直解即崩）：String → 原样、Number →
+/// `to_string`（产物 answer 恒字符串语义，eval 加载器/QA 链零改动）、
+/// bool/null/其它 → None（无参考答案——eval QA 链侧按查询 skip）。
+fn de_answer_string<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+    match Option::<serde_json::Value>::deserialize(d)? {
+        Some(serde_json::Value::String(s)) => Ok(Some(s)),
+        Some(serde_json::Value::Number(n)) => Ok(Some(n.to_string())),
+        _ => Ok(None),
+    }
+}
+
 // ---- LOCOMO 原始 schema（对照 data/locomo10.json 实测，2026-11-20） ----
 
 /// 顶层 = 样本数组（每样本一段会话 + 标注）；未知键（observation/
@@ -132,12 +148,13 @@ struct LocomoSample {
     qa: Vec<LocomoQa>,
 }
 
-/// QA 标注（实测 4/1986 条无 evidence；answer = 基准参考答案，
-/// M29 QA-judge 判分锚——原样透传不清洗）。
+/// QA 标注（实测 4/1986 条无 evidence、444 条无 answer——adversarial 类
+/// 数据本性；answer = 基准参考答案，M29 QA-judge 判分锚——经
+/// [`de_answer_string`] 归一为字符串透传，不清洗）。
 #[derive(Debug, serde::Deserialize)]
 struct LocomoQa {
     question: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_answer_string")]
     answer: Option<String>,
     /// dia_id 引用列表（如 ["D1:3", "D2:8"]）；缺键/空 = 无证据 → 跳过
     #[serde(default)]
@@ -699,5 +716,36 @@ mod tests {
             "answer 键缺省不出现：{}",
             json["queries"][1]
         );
+    }
+
+    /// M29 T1 fix：LOCOMO 原始 answer 有整数形态（实测 6 条，如年份
+    /// 2022）——Number → 字符串透传（产物 answer 恒 String 语义，加载器
+    /// /QA 链零改动）；bool/null/其它 → None（无参考答案，eval QA 链侧
+    /// 走按查询 skip 语义）。
+    #[test]
+    fn locomo_answer_accepts_integer_form() {
+        let raw = serde_json::to_string(&serde_json::json!([{
+            "sample_id": "conv-int",
+            "conversation": {
+                "session_1": [{"dia_id": "D1:1", "speaker": "A", "text": "轮次正文"}]
+            },
+            "qa": [
+                {"question": "which year", "answer": 2022, "evidence": ["D1:1"]},
+                {"question": "bool q", "answer": true, "evidence": ["D1:1"]},
+                {"question": "null q", "answer": null, "evidence": ["D1:1"]},
+                {"question": "float q", "answer": 3.5, "evidence": ["D1:1"]}
+            ]
+        }]))
+        .unwrap();
+        let (out, st) = convert_locomo(&raw).unwrap();
+        assert_eq!(st.queries, 4, "整数/bool/null answer 解析不得崩：{st:?}");
+        assert_eq!(
+            out.queries[0].answer.as_deref(),
+            Some("2022"),
+            "整数 answer → 字符串形态（Option<String> 语义不变）"
+        );
+        assert_eq!(out.queries[3].answer.as_deref(), Some("3.5"), "浮点同归一");
+        assert_eq!(out.queries[1].answer, None, "bool → 无参考答案");
+        assert_eq!(out.queries[2].answer, None, "null → 无参考答案");
     }
 }

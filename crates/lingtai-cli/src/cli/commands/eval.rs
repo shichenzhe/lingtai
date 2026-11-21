@@ -47,12 +47,14 @@
 //! 读数（业界 Mem0/Zep 口径）：每查询检索 top-[`QA_CONTEXT_TOP`] 命中
 //! 拼上下文 → chat 生成答案 → judge 严格输出 0/1 打分 → 报告 `qa_judge`
 //! 块（score/n/judge_parse_fail/judge_model）。QA 链嵌在既有逐查询循环
-//! 内（串行保持；HTTP 400 skip 的查询不进 QA 分母）。chat 端点与 serve
-//! 同源：解析 [`LINGTAI_EVAL_EXTRA_TOML`] 字符串的 `[llm.chat]` 段
-//! （[`qa_chat_cfg`]；旗标开而 env/段缺失 → 明确报错）。旗标关 = 报告
-//! 逐字节零漂移（键不出现）。数据集侧：queries 可带 `"answer"` 键
-//! （convert_bench 已透传 LOCOMO answer；synth 套件无 answer，旗标开
-//! 即前置报错——见 [`ensure_qa_answers`]）。
+//! 内（串行保持）；两类查询不进 QA 分母：HTTP 400 skip 与缺 answer
+//! （LOCOMO 444 条 adversarial 类数据本性——按查询跳过 + stderr 计数，
+//! 检索打分照常；**有效 answer 为 0** 才整体报错，见 [`ensure_qa_answers`]）。
+//! chat 端点与 serve 同源：解析 [`LINGTAI_EVAL_EXTRA_TOML`] 字符串的
+//! `[llm.chat]` 段（[`qa_chat_cfg`]；旗标开而 env/段缺失 → 明确报错）。
+//! 旗标关 = 报告逐字节零漂移（键不出现）。数据集侧：queries 可带
+//! `"answer"` 键（convert_bench 已透传 LOCOMO answer——含整数形态归一；
+//! synth 套件无 answer）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -254,9 +256,10 @@ pub fn execute(
     };
     let ks = normalize_ks(ks)?;
     // QA-judge 接线（M29 --qa-judge）：answer 前置守卫先于 chat 配置
-    // （数据面问题先报——无 answer 的报错不被 env 缺失的报错遮蔽）；
-    // chat 配置与 serve 同源（LINGTAI_EVAL_EXTRA_TOML 的 [llm.chat] 段，
-    // 见 [`qa_chat_cfg`]）——在起 serve 前构造，配置性失败早失败。
+    // （数据面问题先报——有效 answer 为 0 的报错不被 env 缺失的报错
+    // 遮蔽）；chat 配置与 serve 同源（LINGTAI_EVAL_EXTRA_TOML 的
+    // [llm.chat] 段，见 [`qa_chat_cfg`]）——在起 serve 前构造，
+    // 配置性失败早失败。
     let qa = if qa_judge {
         ensure_qa_answers(&dataset)?;
         let extra = std::env::var("LINGTAI_EVAL_EXTRA_TOML").unwrap_or_default();
@@ -366,8 +369,9 @@ struct CaseSeed {
     subset: String,
     gold: Vec<usize>,
     /// 参考答案（M29 --qa-judge 判分锚）：外部数据集 "answer?" 字段
-    /// 透传（convert_bench 已产）；synth 恒 None（旗标开即前置报错，
-    /// 见 [`ensure_qa_answers`]）。
+    /// 透传（convert_bench 已产，整数形态归一为字符串）；synth 恒 None
+    /// （有效 answer 为 0 → 旗标开整体报错；外部部分缺失 → 按查询
+    /// skip，见 [`qa_answer_of`]）。
     answer: Option<String>,
 }
 
@@ -791,9 +795,9 @@ struct Subsets {
 
 /// QA-judge 指标块（报告顶层 `qa_judge` 键；旗标关 = [`Option::is_none`]
 /// → 键不出现，缺省报告逐字节零漂移）。`n` = 进 QA 链的查询数（HTTP 400
-/// skip 的查询不进分母）；`judge_parse_fail` = judge 输出非严格 "0"/"1"
-/// 的次数（该查询按 0 计，不剔分母）；`judge_model` = 生成/judge 共用
-/// chat 端点的模型名（读数溯源）。
+/// skip 与缺 answer 的查询不进分母）；`judge_parse_fail` = judge 输出非
+/// 严格 "0"/"1" 的次数（该查询按 0 计，不剔分母）；`judge_model` =
+/// 生成/judge 共用 chat 端点的模型名（读数溯源）。
 #[derive(Debug, serde::Serialize)]
 struct QaJudgeMetrics {
     score: f64,
@@ -847,24 +851,38 @@ fn qa_chat_cfg(extra: &str) -> Result<lingtai_core::llm::ChatCfg> {
     })
 }
 
-/// `--qa-judge` 前置守卫：数据集 queries 必须全量带非空白 answer（synth
-/// 套件不产 answer → 旗标开即拒；外部数据集需经 convert_bench 转换产
-/// answer 键）。缺失/空白计数入文案；在播种前拦截（不跑评测）。
+/// 单查询的有效参考答案（非空白 Some；None/空白 = 无 answer——LOCOMO
+/// 原始 444 条 adversarial 类 qa 无 answer 属数据本性，QA 链按查询 skip）。
+fn qa_answer_of(c: &CaseSeed) -> Option<&str> {
+    c.answer.as_deref().filter(|a| !a.trim().is_empty())
+}
+
+/// `--qa-judge` 前置守卫（M29 T1 fix 语义）：**有效 answer 为 0** 才拒
+/// （synth 全缺 / 外部数据集恰好全无 answer——QA 读数无意义，在播种前
+/// 拦截不跑评测）；**部分缺失放行**——缺 answer 的查询在打分循环内跳过
+/// QA 链（不进 QA 分母，检索打分照常）+ stderr 计数行 [`qa_skip_line`]。
 fn ensure_qa_answers(dataset: &Dataset) -> Result<()> {
-    let missing = dataset
+    let valid = dataset
         .cases
         .iter()
-        .filter(|c| c.answer.as_deref().is_none_or(|a| a.trim().is_empty()))
+        .filter(|c| qa_answer_of(c).is_some())
         .count();
-    if missing > 0 {
+    if valid == 0 {
         bail!(
-            "--qa-judge 需要数据集 queries 的 answer 字段（参考答案），但 {missing}/{} 条\
-             缺失或空白——synth 套件不产 answer（QA-judge 面向外部基准数据集，\
-             convert_bench 已透传 LOCOMO 的 answer）",
+            "--qa-judge 需要数据集 queries 的 answer 字段（参考答案），但 0/{} 条有效\
+             ——synth 套件不产 answer；全量缺失时 QA 读数无意义（外部基准经 \
+             convert_bench 转换，LOCOMO answer 已透传；adversarial 类无 answer \
+             属数据本性，部分缺失走按查询 skip 不拦截）",
             dataset.cases.len()
         );
     }
     Ok(())
+}
+
+/// 缺 answer 查询的 QA skip 计数行（stderr 汇总——stdout 是数据通道；
+/// 纯函数化供测试锁，skip_summary_line 同款先例）。
+fn qa_skip_line(n: usize) -> String {
+    format!("qa-judge: {n} queries skipped (no answer)")
 }
 
 /// judge 输出解析：trim 后严格 "1" 记 1 分、"0" 记 0 分，其它按 0 计且
@@ -909,6 +927,12 @@ fn judge_user(question: &str, gold: &str, candidate: &str) -> String {
 /// 同款先例）。
 fn qa_progress_line(done: usize, total: usize) -> String {
     format!("qa-judge: {done}/{total} done")
+}
+
+/// QA 上下文收窄提示行（`--k` 最大值 < [`QA_CONTEXT_TOP`] 时上下文 =
+/// 前 max_k 命中——spec §12.25 的读数可比性注记，stderr）。
+fn qa_context_narrowed_note(max_k: usize) -> String {
+    format!("note: --k max < 5 → QA context narrowed to {max_k} hits")
 }
 
 // ---- 临时 serve（accept 脚本模式移植：tempdir + 随机端口 + 全清） ----
@@ -1042,8 +1066,9 @@ fn skip_summary_line(count: usize, first_example: &str) -> String {
 /// /api/graph 边集至收敛或上限（见 [`warmup_converge`]）。
 ///
 /// M29 `qa`（`--qa-judge`）：QA-judge 链的 chat 上下文；Some 时先过
-/// [`ensure_qa_answers`] 前置守卫（无 answer 不跑评测——零播种零检索），
-/// 再在既有逐查询循环内串行追加 生成→judge 两步（见循环内注释）。
+/// [`ensure_qa_answers`] 前置守卫（**有效 answer 为 0** 不跑评测——
+/// 零播种零检索），再在既有逐查询循环内串行追加 生成→judge 两步
+/// （缺 answer 查询按查询跳过，见循环内注释）。
 #[allow(clippy::too_many_arguments)]
 async fn eval_body(
     backend: &RestBackend,
@@ -1056,8 +1081,9 @@ async fn eval_body(
     warmup_secs: u64,
     qa: Option<&QaChat>,
 ) -> Result<EvalReport> {
-    // QA-judge 前置守卫（M29）：无 answer 的数据集不进管线（在播种前
-    // 拦截——execute 层同款早失败，此处兜底测试/直调路径）
+    // QA-judge 前置守卫（M29）：有效 answer 为 0 才拒（不进管线——
+    // execute 层同款早失败，此处兜底测试/直调路径）；部分缺失放行，
+    // 缺 answer 查询在循环内按查询跳过 QA 链
     if qa.is_some() {
         ensure_qa_answers(dataset)?;
     }
@@ -1169,16 +1195,18 @@ async fn eval_body(
     let max_k = *ks.last().unwrap();
     // QA 上下文口径提示（M29 review Minor①）：--k 最大值 < QA_CONTEXT_TOP
     // 时生成上下文只剩 max_k 条命中——缩水不静默（沿用 adopt_skip_note 的
-    // note: 英文一行 stderr 先例）
+    // note: 英文一行 stderr 先例；格式经 qa_context_narrowed_note 供测试锁）
     if qa.is_some() && max_k < QA_CONTEXT_TOP {
-        eprintln!("note: --k max < {QA_CONTEXT_TOP} → QA context narrowed to {max_k} hits");
+        eprintln!("{}", qa_context_narrowed_note(max_k));
     }
     let mut scored: Vec<ScoredCase> = Vec::with_capacity(dataset.cases.len());
     let mut skipped_idx: Vec<usize> = Vec::new();
-    // QA-judge 累计器（M29）：qa=None 时全零不动（零漂移）
+    // QA-judge 累计器（M29）：qa=None 时全零不动（零漂移）；qa_no_answer
+    // = 缺 answer 查询数（T1 fix：skip 计数，不进 QA 分母）
     let mut qa_sum = 0.0f64;
     let mut qa_n = 0usize;
     let mut qa_fail = 0u32;
+    let mut qa_no_answer = 0usize;
     for (i, c) in dataset.cases.iter().enumerate() {
         let hits = match backend
             .search_with_limit_graded(&c.query, None, None, max_k)
@@ -1196,40 +1224,44 @@ async fn eval_body(
             }
         };
         // QA-judge 链（M29 --qa-judge）：嵌在逐查询循环内**串行**执行
-        // （与打分循环同序——recency 回写时序不受 QA 流量扰动）；skip
-        // （上方 continue）的查询不进 QA 分母。生成 = 检索 top-5 上下文
-        // + 问题；judge = 问题/gold/生成答案 → 严格 0/1。chat 调用失败
-        // 硬中断（配置性失败不该静默记 0 分毒化读数）。
+        // （与打分循环同序——recency 回写时序不受 QA 流量扰动）。两类
+        // 查询不进 QA 分母：①HTTP 400 skip（上方 continue）；②缺 answer
+        //（数据本性，T1 fix——跳过 QA 链但检索打分照常，循环后计数行）。
+        // 生成 = 检索 top-5 上下文 + 问题；judge = 问题/gold/生成答案 →
+        // 严格 0/1。chat 调用失败硬中断（配置性失败不该静默记 0 分毒化
+        // 读数）。
         if let Some(chat) = qa {
-            // 入口守卫已保证 answer 在（空白同拒）；此处 unwrap_or 兜底
-            let gold = c.answer.as_deref().unwrap_or("");
-            let ctx = qa_context(&hits);
-            let generated = chat
-                .client
-                .complete(
-                    QA_SYSTEM_PROMPT,
-                    &qa_gen_user(&ctx, &c.query),
-                    QA_GEN_MAX_TOKENS,
-                )
-                .await
-                .with_context(|| format!("QA 生成失败（query {:?}）", c.query))?;
-            let verdict = chat
-                .client
-                .complete(
-                    JUDGE_SYSTEM_PROMPT,
-                    &judge_user(&c.query, gold, &generated),
-                    JUDGE_MAX_TOKENS,
-                )
-                .await
-                .with_context(|| format!("judge 打分失败（query {:?}）", c.query))?;
-            let (s, parsed) = parse_judge(&verdict);
-            qa_sum += s;
-            qa_n += 1;
-            if !parsed {
-                qa_fail += 1;
-            }
-            if qa_n % QA_PROGRESS_EVERY == 0 {
-                eprintln!("{}", qa_progress_line(qa_n, dataset.cases.len()));
+            if let Some(gold) = qa_answer_of(c) {
+                let ctx = qa_context(&hits);
+                let generated = chat
+                    .client
+                    .complete(
+                        QA_SYSTEM_PROMPT,
+                        &qa_gen_user(&ctx, &c.query),
+                        QA_GEN_MAX_TOKENS,
+                    )
+                    .await
+                    .with_context(|| format!("QA 生成失败（query {:?}）", c.query))?;
+                let verdict = chat
+                    .client
+                    .complete(
+                        JUDGE_SYSTEM_PROMPT,
+                        &judge_user(&c.query, gold, &generated),
+                        JUDGE_MAX_TOKENS,
+                    )
+                    .await
+                    .with_context(|| format!("judge 打分失败（query {:?}）", c.query))?;
+                let (s, parsed) = parse_judge(&verdict);
+                qa_sum += s;
+                qa_n += 1;
+                if !parsed {
+                    qa_fail += 1;
+                }
+                if qa_n % QA_PROGRESS_EVERY == 0 {
+                    eprintln!("{}", qa_progress_line(qa_n, dataset.cases.len()));
+                }
+            } else {
+                qa_no_answer += 1;
             }
         }
         scored.push(ScoredCase {
@@ -1243,6 +1275,11 @@ async fn eval_body(
             "{}",
             skip_summary_line(skipped_idx.len(), &dataset.cases[skipped_idx[0]].query)
         );
+    }
+    // 缺 answer 的 QA skip 计数（M29 T1 fix）：检索打分照常，仅 QA 链
+    // 按查询跳过——stderr 一行，不静默缩分母
+    if qa.is_some() && qa_no_answer > 0 {
+        eprintln!("{}", qa_skip_line(qa_no_answer));
     }
 
     // 顺带断言（R-M11-2 面）：任一词法查询 + `team:*` 前缀 → 命中全部
@@ -1332,7 +1369,7 @@ async fn eval_body(
             skipped_queries: skipped_idx.len() as u32,
         },
         // QA-judge 读数（M29）：旗标关 → None → 键不出现；n=0（qa 开而
-        // 全部查询 skip）不除零，score 0.0 + n=0 如实呈现
+        // 全部查询 skip/缺 answer）不除零，score 0.0 + n=0 如实呈现
         qa_judge: qa.map(|chat| QaJudgeMetrics {
             score: if qa_n > 0 { qa_sum / qa_n as f64 } else { 0.0 },
             n: qa_n,
@@ -3661,6 +3698,64 @@ mod tests {
         });
     }
 
+    /// M29 T1 fix（缺 answer 的 QA 跳过语义）：LOCOMO 原始 444 条 qa 无
+    /// answer（adversarial 类数据本性）——部分缺失时缺 answer 查询跳过
+    /// QA 链（不进 QA 分母、chat 零调用），检索打分照常（两查询都进
+    /// recall 分母）；有 answer 查询照常生成/判分。
+    #[test]
+    fn qa_judge_partial_no_answer_skips_qa_not_retrieval() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mut ds = dataset_n(4); // 2 查询
+            ds.cases[0].answer = Some("gold-0".to_string());
+            // cases[1] 无 answer → QA 链跳过
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 0).await;
+            mount_chat_qa(&server, "ans", vec!["1".to_string()]).await;
+            let report = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                Some(&qa_chat(&server)),
+            )
+            .await
+            .unwrap();
+            // QA 只跑 cases[0]：n=1、满分、零 parse fail
+            let q = report.qa_judge.as_ref().expect("qa_judge 块应在");
+            assert_eq!(q.n, 1, "缺 answer 查询不进 QA 分母：{q:?}");
+            assert!((q.score - 1.0).abs() < 1e-9);
+            assert_eq!(q.judge_parse_fail, 0);
+            // 检索打分两查询照常（echo ids → all.n=2、recall@5=1.0）
+            assert_eq!(report.subsets.all.n, 2, "检索打分不受 QA skip 影响");
+            let r5 = report
+                .subsets
+                .all
+                .recall_by_k
+                .iter()
+                .find(|r| r.k == 5)
+                .unwrap();
+            assert!((r5.recall - 1.0).abs() < 1e-9, "实际 {}", r5.recall);
+            // chat 只发生在有 answer 的查询：1 × (gen + judge)
+            assert_eq!(
+                chat_calls(&server).await.len(),
+                2,
+                "缺 answer 查询零 chat 调用"
+            );
+            // skip 计数行格式（stderr；libtest 捕获不可断，构造函数锁）
+            assert_eq!(qa_skip_line(1), "qa-judge: 1 queries skipped (no answer)");
+        });
+    }
+
     /// 零漂移锁（M29）：旗标关（qa=None）→ 报告 JSON 逐字节不含 qa_judge
     /// 键（serde skip_serializing_if）。
     #[test]
@@ -3721,8 +3816,10 @@ mod tests {
     /// answer 前置守卫 + judge 解析三态 + 上下文拼接 + 进度行格式的纯函数锁。
     #[test]
     fn qa_pure_helpers_locks() {
-        // ensure_qa_answers：无 answer 拒（文案含 answer）；空白同拒；全量过
-        let mut ds = dataset_n(4);
+        // ensure_qa_answers（M29 T1 fix 语义）：有效 answer 为 0 才拒
+        //（全缺/全空白）；部分缺失放行（缺 answer 查询走按查询 skip，
+        // 见 qa_judge_partial_no_answer_skips_qa_not_retrieval）
+        let mut ds = dataset_n(4); // 恒 2 查询
         let err = ensure_qa_answers(&ds).unwrap_err();
         assert!(format!("{err:#}").contains("answer"));
         for c in &mut ds.cases {
@@ -3730,7 +3827,28 @@ mod tests {
         }
         assert!(ensure_qa_answers(&ds).is_ok());
         ds.cases[0].answer = Some("  ".to_string());
-        assert!(ensure_qa_answers(&ds).is_err(), "空白 answer 同拒");
+        assert!(
+            ensure_qa_answers(&ds).is_ok(),
+            "部分空白放行（skip 语义）——另一查询仍有效"
+        );
+        ds.cases[1].answer = None;
+        assert!(
+            ensure_qa_answers(&ds).is_err(),
+            "空白 + 缺失 = 0 条有效仍拒"
+        );
+        for c in &mut ds.cases {
+            c.answer = None;
+        }
+        assert!(ensure_qa_answers(&ds).is_err(), "全缺仍拒（synth 形态）");
+
+        // skip 计数行格式（eprintln 走 libtest 捕获，构造函数锁）
+        assert_eq!(qa_skip_line(3), "qa-judge: 3 queries skipped (no answer)");
+
+        // 上下文收窄提示行格式（--k max < 5 时；spec §12.25 注记）
+        assert_eq!(
+            qa_context_narrowed_note(3),
+            "note: --k max < 5 → QA context narrowed to 3 hits"
+        );
 
         // parse_judge 三态：严格 "0"/"1"（trim 后），其余按 0 + fail
         assert_eq!(parse_judge("1"), (1.0, true));
