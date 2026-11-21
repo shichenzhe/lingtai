@@ -289,7 +289,15 @@ fn convert_locomo(raw: &str) -> Result<(OutDataset, Stats)> {
             let mut all_found = true;
             for d in evidence {
                 match dia_to_id.get(d.as_str()) {
-                    Some(id) => gold.push(id.clone()),
+                    // 保序去重：官方 evidence 可含同轮重复引用（实测
+                    // conv-50-s4-t5 在 queries[1777] 双现）——重复 gold 无
+                    // 信息量，去重保序忠实转换；eval 加载器组内重复校验
+                    // （R-M19-1 严格）拒绝未去重产物——转换器与加载器闭环
+                    Some(id) => {
+                        if !gold.contains(id) {
+                            gold.push(id.clone());
+                        }
+                    }
                     None => {
                         all_found = false;
                         break;
@@ -622,5 +630,25 @@ mod tests {
             vec!["locomo".to_string(), "session-2".to_string()]
         );
         assert!(clean_tags(vec!["  ".into(), "".into()]).is_empty());
+    }
+
+    #[test]
+    fn locomo_duplicate_evidence_dedups_in_order() {
+        // 官方 evidence 组内重复（实测 conv-50-s4-t5 双现）——gold 保序
+        // 去重，产物过 eval 加载器组内重复校验
+        let raw = serde_json::to_string(&serde_json::json!([{
+            "sample_id": "conv-dup", "conversation": {
+                "1": [{"dia_id": "a", "speaker": "X", "text": "第一轮"}],
+                "2": [{"dia_id": "a", "speaker": "Y", "text": "第二轮"}]
+            },
+            "qa": [{
+                "question": "问了什么？", "answer": "两轮",
+                "evidence": ["a", "a"], "category": 1
+            }]
+        }]))
+        .unwrap();
+        let (out, _) = convert_locomo(&raw).unwrap();
+        let q = &out.queries[0];
+        assert_eq!(q.gold.len(), 1, "重复 evidence 应保序去重为单 gold");
     }
 }
