@@ -847,8 +847,13 @@ mod graph_tests {
         Some(AgeHarness { pg, age, _guard: g })
     }
 
-    /// 等价断言用归一（R-M16-7 集合级口径的确定性形态）：两库 ULID
-    /// 不同——节点/边 id 映射到各自库的 fixture 位序后逐字段比较。
+    /// 等价断言用归一（R-M16-7 **集合级**口径的确定性形态）：两库 ULID
+    /// 不同——节点/边 id 映射到各自库的 **fixture 位序**（调用方传入的
+    /// `order` = 插入序；不可用 ULID 排序序——同毫秒随机部两库可
+    /// diverge，位映射错位即假红，T1 评审 Important）。归一输出本身也
+    /// 按**位序**排序（SubGraph 的确定性排序是 ULID 字典序——两库同毫秒
+    /// ULID 相对序可 diverge，直接逐元素比较会序列错位假红；节点按位序
+    /// 排、无向边端点对取 (min,max) 位序对后再排——集合级比较的正确形）。
     /// 归一形态：节点 (位序, title?, scope, type, status) / 边
     /// ((两端位序), weight, reason)——title 自 T2 评审 Minor-4 起纳入
     /// 比对维度（两实现同读表侧，理应逐字段一致）。
@@ -862,7 +867,7 @@ mod graph_tests {
                 .position(|x| x == id)
                 .expect("id 在 fixture 序内")
         };
-        let nodes = sub
+        let mut nodes: NormNodes<'a> = sub
             .nodes
             .iter()
             .map(|n| {
@@ -875,17 +880,20 @@ mod graph_tests {
                 )
             })
             .collect();
-        let edges = sub
+        nodes.sort_by_key(|(p, ..)| *p);
+        let mut edges: NormEdges<'a> = sub
             .edges
             .iter()
             .map(|e| {
-                (
-                    (pos(&e.src_id), pos(&e.dst_id)),
-                    e.weight,
-                    e.reason.as_str(),
-                )
+                // 无向边：canonical 存储序是 ULID 字典序（两库可 diverge）
+                //——位序空间取 (min,max) 对，端点序在两库归一
+                let (a, b) = (pos(&e.src_id), pos(&e.dst_id));
+                ((a.min(b), a.max(b)), e.weight, e.reason.as_str())
             })
             .collect();
+        // 位序对在集内唯一（无向边去重后每对恰一条）——按位序对排序即
+        // 确定性（f64 无 Ord，weight/reason 不参与排序键）
+        edges.sort_by(|a, b| a.0.cmp(&b.0));
         (nodes, edges)
     }
 
@@ -1318,10 +1326,12 @@ mod graph_tests {
                         .unwrap(),
                 );
             }
-            let mut ids: Vec<&str> = ms.iter().map(|m| m.id.as_str()).collect();
-            ids.sort_unstable();
-            let mut yids: Vec<&str> = ys.iter().map(|m| m.id.as_str()).collect();
-            yids.sort_unstable();
+            // 位置基准 = fixture 位序（插入序）而非 ULID 排序：同毫秒创建
+            // 的 ULID 随机部决定相对序，两库可 diverge——按 ULID 排序建位
+            // 置映射会把不同 fixture（title 不同）绑到同位 → 归一假红
+            //（T1 评审 Important，实测 4 跑 1 红；插入序在两库确定性一致）
+            let ids: Vec<&str> = ms.iter().map(|m| m.id.as_str()).collect();
+            let yids: Vec<&str> = ys.iter().map(|m| m.id.as_str()).collect();
             b.replace_edges(ids[1], &[new_edge(ids[0], 0.5), new_edge(ids[2], 0.6)])
                 .await
                 .unwrap();
@@ -1919,10 +1929,11 @@ mod graph_tests {
                         .unwrap(),
                 );
             }
-            let mut ids: Vec<&str> = ms.iter().map(|m| m.id.as_str()).collect();
-            ids.sort_unstable();
-            let mut yids: Vec<&str> = ys.iter().map(|m| m.id.as_str()).collect();
-            yids.sort_unstable();
+            // 位置基准 = fixture 位序（插入序）而非 ULID 排序——同毫秒
+            // ULID 随机部两库可 diverge，排序位映射会错位假红（T1 评审
+            // Important，与 two_impls 同修）
+            let ids: Vec<&str> = ms.iter().map(|m| m.id.as_str()).collect();
+            let yids: Vec<&str> = ys.iter().map(|m| m.id.as_str()).collect();
             b.replace_edges(ids[1], &[new_edge(ids[0], 0.5), new_edge(ids[2], 0.6)])
                 .await
                 .unwrap();
