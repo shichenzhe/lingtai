@@ -6182,6 +6182,15 @@ mod hybrid_tests {
         ) -> anyhow::Result<Vec<(String, Option<serde_json::Value>)>> {
             crate::backend::StoreBackend::latest_event_payloads(self.inner.as_ref(), kinds).await
         }
+        // M30-T6：trait 扩口（编译期强制补齐）——转发即可
+        async fn list_events_by_kind(
+            &self,
+            kind: &str,
+            limit: u32,
+        ) -> anyhow::Result<Vec<crate::backend::Event>> {
+            crate::backend::StoreBackend::list_events_by_kind(self.inner.as_ref(), kind, limit)
+                .await
+        }
         async fn snapshot_to(&self, dst: &std::path::Path) -> anyhow::Result<()> {
             crate::backend::StoreBackend::snapshot_to(self.inner.as_ref(), dst).await
         }

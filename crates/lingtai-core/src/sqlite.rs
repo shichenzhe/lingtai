@@ -1887,6 +1887,47 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// 按 kind 的最近事件（M30-T6）：完整事件行（payload TEXT 解码回 JSON
+    /// 值），`at DESC, id ASC` 确定性次序（同 [`Self::list_recent_events`]），
+    /// 至多 `limit` 条；无该 kind 事件 → 空集。
+    pub(crate) fn list_events_by_kind(
+        &self,
+        kind: &str,
+        limit: u32,
+    ) -> anyhow::Result<Vec<crate::backend::Event>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, actor, payload, at FROM events
+             WHERE kind = ?1 ORDER BY at DESC, id ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![kind, limit], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, kind, actor, payload, at) = row?;
+            let payload = match payload {
+                Some(s) => serde_json::from_str(&s)
+                    .with_context(|| format!("decode event payload for id {id}"))?,
+                None => serde_json::Value::Null,
+            };
+            out.push(crate::backend::Event {
+                id,
+                kind,
+                actor,
+                payload,
+                at,
+            });
+        }
+        Ok(out)
+    }
+
     /// `/api/stats` 计数聚合（M7-T2）：**单条语句**——标量子查询收拢三个
     /// COUNT 与两个 `json_group_object` 动态 pivot（分布 = GROUP BY 后
     /// 聚成 JSON 对象；空表聚合为 NULL，COALESCE 回 `'{}'`）。分布键序
@@ -2419,6 +2460,17 @@ impl StoreBackend for SqliteStore {
         let store = self.clone();
         let kinds = kinds.to_vec();
         on_blocking_pool(move || store.latest_event_payloads(&kinds)).await
+    }
+
+    /// M30-T6：按 kind 的最近事件桥接（`/review` 观测段读取口）。
+    async fn list_events_by_kind(
+        &self,
+        kind: &str,
+        limit: u32,
+    ) -> anyhow::Result<Vec<crate::backend::Event>> {
+        let store = self.clone();
+        let kind = kind.to_string();
+        on_blocking_pool(move || store.list_events_by_kind(&kind, limit)).await
     }
 
     /// M23（spec §12.19）：by ids 批查桥接（图谱面节点元数据装配）。
@@ -4248,6 +4300,54 @@ mod tests {
         let evs = s.list_recent_events(5).unwrap();
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].1, "hook");
+    }
+
+    /// M30-T6：`list_events_by_kind`——kind 过滤（异 kind 不串）、最近 N 条
+    /// `at DESC` 倒序、limit 截断、payload TEXT 解码回 JSON 值、无该 kind
+    /// 空集。PG 侧等价由 pg.rs dual_tests 的同款用例锁定。
+    #[test]
+    fn events_list_by_kind_filters_orders_and_decodes() {
+        let s = tmp_store();
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            ids.push(
+                s.append_event(&NewEvent {
+                    kind: "memories.approved".into(),
+                    actor: "dream".into(),
+                    payload: serde_json::json!({
+                        "memory_id": format!("01mem{i}"),
+                        "pipeline": "encode",
+                        "reason": "auto: encode",
+                    }),
+                })
+                .unwrap(),
+            );
+            s.append_event(&NewEvent {
+                kind: "dream.encode".into(),
+                actor: "dream".into(),
+                payload: serde_json::json!({"n": i}),
+            })
+            .unwrap();
+        }
+        // limit 截断 + kind 过滤 + 最近在前（at DESC——纳秒壁钟严格递增）
+        let evs = s.list_events_by_kind("memories.approved", 2).unwrap();
+        assert_eq!(evs.len(), 2, "limit 截断");
+        assert_eq!(evs[0].id, ids[2], "最新（后插入）在前");
+        assert_eq!(evs[1].id, ids[1], "次新在二");
+        for e in &evs {
+            assert_eq!(e.kind, "memories.approved", "kind 过滤（异 kind 不串）");
+            assert_eq!(e.actor, "dream");
+            assert_eq!(e.payload["pipeline"], "encode", "payload 解码回 JSON 值");
+            assert_eq!(e.payload["reason"], "auto: encode");
+            assert!(e.at.ends_with('Z'), "RFC3339 UTC 串形态");
+        }
+        // 全量（limit 高于在场数）+ 无该 kind 空集
+        let all = s.list_events_by_kind("memories.approved", 10).unwrap();
+        assert_eq!(all.len(), 3, "dream.encode 的 3 条不串入");
+        assert!(
+            s.list_events_by_kind("no.such.kind", 5).unwrap().is_empty(),
+            "无该 kind → 空集"
+        );
     }
 
     // 以下测试覆盖 Step 3 明确要求、但六个基础测试未触达的行为。

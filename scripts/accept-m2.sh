@@ -221,8 +221,16 @@ PY
 
 echo "== 2) 审核闭环（REST 造 conflict / UI 裁决）=="
 # M30（spec §B1/B3）：encode 产物自动批准（active）——不进 /review 待审段；
-# REST 批准（pending→active）路径由段 3 的 save 语义规则覆盖（save 仍落 pending）
-if curl -s "$URL/review" | grep -q "$D_ID"; then
+# REST 批准（pending→active）路径由段 3 的 save 语义规则覆盖（save 仍落 pending）。
+# M30-T6 修订（R-M30-5 队列语义 + spec §B4 观测面）：断言从全页 grep 收窄为
+# 待审段切片——T6 起 /review 增「自动批准（dream）」观测段（memories.
+# approved 回放），encode 直批条目的 id **合法出现**在该段行链；「不进待审段」
+# 的断言意图不变。
+if curl -s "$URL/review" | python3 -c "
+import sys
+page = sys.stdin.read()
+seg = page.split('待审核（pending）', 1)[-1].split('矛盾待裁决（conflict）', 1)[0]
+raise SystemExit(0 if '$D_ID' in seg else 1)"; then
   echo "FAIL(2 审核闭环): M30 自动批准后 /review 待审段仍含其 id"; exit 1
 fi
 curl -sf -o /dev/null -X POST "$URL/api/memories/$D_ID/status" \

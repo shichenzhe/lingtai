@@ -395,6 +395,21 @@ pub struct GenCacheRow {
     pub updated_at: String,
 }
 
+/// events 行（M30-T6，spec §B4 观测面）：完整事件行的读取形态——
+/// [`StoreBackend::list_recent_events`] 只回 `(id, kind, actor, at)` 四元组
+/// （不含 payload），`/review` 自动批准段需要 payload 里的 memory_id/
+/// pipeline/reason，故本结构按行整读（沿 [`Edge`]/[`GenCacheRow`] 的
+/// 读行结构先例）。`at` 为 RFC3339 UTC 串（PG 侧经 `ts_str` 归一同形态）；
+/// `payload` 为解析后的 JSON 值（TEXT/JSONB 落库形态由各后端解码）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Event {
+    pub id: String,
+    pub kind: String,
+    pub actor: String,
+    pub payload: serde_json::Value,
+    pub at: String,
+}
+
 /// `users` 行（M15，spec §12.11-1，v8 表）——**不含 `token_hash`**：管理面
 /// （列表/详情）与认证查询的返回都只消费身份与状态字段；hash 是凭证等价物
 /// （高熵 token 的 sha256），除认证等值匹配外不向任何调用方外泄（R-M15-1：
@@ -875,6 +890,13 @@ pub trait StoreBackend: Send + Sync {
         &self,
         kinds: &[String],
     ) -> anyhow::Result<Vec<(String, Option<serde_json::Value>)>>;
+
+    /// 按 kind 的最近事件（M30-T6，spec §B4 观测面）：完整事件行
+    /// （[`Event`]，含 payload），按 `at` 降序（id 升序作确定性次序——同
+    /// [`Self::list_recent_events`]），至多 `limit` 条；该 kind 无事件 →
+    /// 空集。`/review` 自动批准观测段（`memories.approved` 回放）的读取口；
+    /// payload 解码失败（历史脏行）按错误上抛（fail-closed，不静默截断）。
+    async fn list_events_by_kind(&self, kind: &str, limit: u32) -> anyhow::Result<Vec<Event>>;
 
     /// scope ACL 全量列表（M9-T2，只读），按 `(scope, user)` 升序——两后端
     /// 同形（确定性排序，`GET /api/acl` 与 UI `/acl` 列表、serve 侧

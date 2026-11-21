@@ -412,13 +412,19 @@ curl -s "$URL/api/memories/$C_ID/versions" | grep -q "merge: superseded by $D_ID
 # M30：dream.merge 事件 merged 计数（原 conflicts_flagged 更名）——serve
 # 走 sqlite（$WORK/data/lingtai.db），python3 stdlib 直查 events 表 payload；
 # 全部 dream.merge 事件 merged 计数之和恰 1（本脚本只此一对等价对）。
-python3 - "$WORK/data" <<'PY' || { echo "FAIL(3 归并链): dream.merge 事件 merged 计数应为 1"; exit 1; }
+# T3 评审 Minor-1 竞态收口：早者归档先落、dream.merge 事件后落——毫秒级
+# 间隙内直查会误判缺事件，断言包进 wait_for 轮询（状态断言已先行，此处
+# 只等事件侧落地）。
+merge_event_landed() {
+  python3 - "$WORK/data" <<'PY'
 import json, sqlite3, sys
 conn = sqlite3.connect(sys.argv[1] + "/lingtai.db")
 rows = conn.execute("SELECT payload FROM events WHERE kind = 'dream.merge'").fetchall()
 merged = sum(json.loads(r[0]).get("merged", 0) for r in rows)
 raise SystemExit(0 if merged == 1 else 1)
 PY
+}
+wait_for "3 归并链" "dream.merge 事件 merged 计数落地（归档先落、事件后落的间隙）" merge_event_landed
 echo "  归并链全通：等价 → 早者 C 归档（superseded by ${D_ID}）+ 事件 merged=1，后入者 D 保持 active ✓"
 
 # ============ 段 4：幂等重跑（dream 再空转数轮，零新建）============

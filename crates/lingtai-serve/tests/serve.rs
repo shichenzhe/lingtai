@@ -1563,6 +1563,79 @@ async fn review_page_lists_pending_and_conflict_only() {
     assert!(!page.contains("<li>"));
 }
 
+/// M30-T6（spec §B4）：/review 第三段「自动批准（dream）」——
+/// `memories.approved` 事件行表（memory_id 行链 / pipeline / reason /
+/// 时间），段头与空态文案在位；异 kind 事件不串入；动态文本转义。
+#[tokio::test]
+async fn review_page_lists_auto_approved_segment() {
+    let dir = DataDir::new();
+    let (lt, app) = ui_state(dir.path());
+    // 两条 approved 事件（dream 产新条时照落的形态）+ 一条异 kind 不串入
+    let m1 = lt
+        .add(ui_mem("自动批准甲", "自动批准正文甲", MemoryStatus::Active))
+        .await
+        .unwrap();
+    let m2 = lt
+        .add(ui_mem("自动批准乙", "自动批准正文乙", MemoryStatus::Active))
+        .await
+        .unwrap();
+    lt.store
+        .append_event(&lingtai_core::model::NewEvent {
+            kind: lingtai_core::APPROVED_EVENT_KIND.to_string(),
+            actor: "dream".to_string(),
+            payload: serde_json::json!({
+                "memory_id": m1.id,
+                "pipeline": "encode",
+                "reason": "auto: encode",
+            }),
+        })
+        .await
+        .unwrap();
+    lt.store
+        .append_event(&lingtai_core::model::NewEvent {
+            kind: lingtai_core::APPROVED_EVENT_KIND.to_string(),
+            actor: "dream".to_string(),
+            payload: serde_json::json!({
+                "memory_id": m2.id,
+                "pipeline": "upgrade",
+                "reason": "auto: upgrade",
+            }),
+        })
+        .await
+        .unwrap();
+    lt.store
+        .append_event(&lingtai_core::model::NewEvent {
+            kind: "dream.encode".to_string(),
+            actor: "dream".to_string(),
+            payload: serde_json::json!({"memories_created": 1}),
+        })
+        .await
+        .unwrap();
+
+    let resp = get(&app, "/review").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = page_string(resp).await;
+    // 段头 + 说明行（观测面定位：无需人工动作 + 回滚指引）
+    assert!(page.contains("自动批准（dream）"));
+    assert!(page.contains("memories.approved"));
+    // 事件行：memory_id 行链 + pipeline + reason（两条均在；倒序——后落者在前）
+    assert!(page.contains(&format!("href=\"/memories/{}\"", m1.id)));
+    assert!(page.contains(&format!("href=\"/memories/{}\"", m2.id)));
+    assert!(page.contains("encode · auto: encode"));
+    assert!(page.contains("upgrade · auto: upgrade"));
+    // 异 kind 不串入：encode 报告的 payload 键不出现
+    assert!(!page.contains("memories_created"));
+
+    // 空态：无 approved 事件的库——段头在、空态文案在
+    let dir2 = DataDir::new();
+    let (_lt2, app2) = ui_state(dir2.path());
+    let resp = get(&app2, "/review").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = page_string(resp).await;
+    assert!(page.contains("自动批准（dream）"));
+    assert!(page.contains("暂无自动批准记录。"));
+}
+
 #[tokio::test]
 async fn ui_approve_flow_prg_and_index_sync() {
     let dir = DataDir::new();

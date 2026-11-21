@@ -2379,6 +2379,43 @@ impl StoreBackend for PgStore {
             .collect()
     }
 
+    /// 按 kind 的最近事件（M30-T6）：完整事件行（payload JSONB → text →
+    /// JSON 值，NULL 容忍为 `Value::Null`），`at DESC, id ASC` 确定性次序
+    /// （同 `list_recent_events`），至多 `limit` 条；无该 kind 事件 → 空集。
+    async fn list_events_by_kind(
+        &self,
+        kind: &str,
+        limit: u32,
+    ) -> anyhow::Result<Vec<crate::backend::Event>> {
+        let rows = sqlx::query(
+            "SELECT id, kind, actor, payload::text, at FROM events
+             WHERE kind = $1 ORDER BY at DESC, id ASC LIMIT $2",
+        )
+        .bind(kind)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .context("list events by kind")?;
+        rows.iter()
+            .map(|r| {
+                let id: String = r.try_get(0).context("decode id")?;
+                let payload_text: Option<String> = r.try_get(3).context("decode payload")?;
+                let payload = match payload_text {
+                    Some(s) => serde_json::from_str(&s)
+                        .with_context(|| format!("decode event payload for id {id}"))?,
+                    None => serde_json::Value::Null,
+                };
+                Ok(crate::backend::Event {
+                    id,
+                    kind: r.try_get(1).context("decode kind")?,
+                    actor: r.try_get(2).context("decode actor")?,
+                    payload,
+                    at: ts_str(&r.try_get::<DateTime<Utc>, _>(4).context("decode at")?),
+                })
+            })
+            .collect()
+    }
+
     /// 导出独立快照（R-M3-5；M6-B2 原子写，R-M6-2：临时名 + rename 两步）：
     /// `pg_dump -Fc` 先落 `<dst>.tmp` 再 rename 到 `dst`——强退/断电至多
     /// 留下 .tmp 残留（下一轮快照覆盖 + 启动清扫），正式名要么完整要么
@@ -4702,6 +4739,67 @@ mod dual_tests {
             assert!(
                 out.iter().all(|(k, _)| k != "hook"),
                 "[{name}] 未请求的 kind 不得混入"
+            );
+        }
+    }
+
+    /// M30-T6：`list_events_by_kind` 双后端等价——kind 过滤（异 kind 不串）、
+    /// 最近 N 条 `at DESC, id ASC` 倒序、limit 截断、payload 解码（sqlite
+    /// TEXT / PG JSONB 两落库形态同 JSON 值）、at 归一 RFC3339 UTC 串、
+    /// 无该 kind 空集。sqlite 侧另有同步单测（sqlite.rs events_list_by_kind_*）。
+    #[tokio::test]
+    async fn events_by_kind_filters_orders_and_decodes() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let mut ids = Vec::new();
+            for i in 0..3 {
+                ids.push(
+                    b.append_event(&NewEvent {
+                        kind: "memories.approved".into(),
+                        actor: "dream".into(),
+                        payload: serde_json::json!({
+                            "memory_id": format!("01mem{i}"),
+                            "pipeline": "encode",
+                            "reason": "auto: encode",
+                        }),
+                    })
+                    .await
+                    .unwrap(),
+                );
+                b.append_event(&NewEvent {
+                    kind: "dream.encode".into(),
+                    actor: "dream".into(),
+                    payload: serde_json::json!({"n": i}),
+                })
+                .await
+                .unwrap();
+            }
+            // limit 截断 + kind 过滤 + 最近在前（at DESC；隔 2ms 保证 at
+            // 严格递增——期望不依赖平手次序，沿 latest_event_payloads 用例手法）
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let evs = b.list_events_by_kind("memories.approved", 2).await.unwrap();
+            assert_eq!(evs.len(), 2, "[{name}] limit 截断");
+            assert_eq!(evs[0].id, ids[2], "[{name}] 最新（后插入）在前");
+            assert_eq!(evs[1].id, ids[1], "[{name}] 次新在二");
+            for e in &evs {
+                assert_eq!(e.kind, "memories.approved", "[{name}] kind 过滤");
+                assert_eq!(e.actor, "dream", "[{name}] actor");
+                assert_eq!(e.payload["pipeline"], "encode", "[{name}] payload 解码");
+                assert_eq!(e.payload["reason"], "auto: encode", "[{name}]");
+                assert!(e.at.ends_with('Z'), "[{name}] at 归一 RFC3339 UTC 串");
+            }
+            // 全量（limit 高于在场数）+ 无该 kind 空集
+            let all = b
+                .list_events_by_kind("memories.approved", 10)
+                .await
+                .unwrap();
+            assert_eq!(all.len(), 3, "[{name}] dream.encode 的 3 条不串入");
+            assert!(
+                b.list_events_by_kind("no.such.kind", 5)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 无该 kind → 空集"
             );
         }
     }

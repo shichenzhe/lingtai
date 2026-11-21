@@ -270,10 +270,22 @@ pub async fn audit_pass(
                                 }
                             });
                             // 旧条版本链快照后归档（软删可回滚），落款指向
-                            // 新条（人工排查 grep 锚 + 回滚导航）
+                            // 新条（人工排查 grep 锚 + 回滚导航）。失败时新条
+                            // 已落库而旧条未归档（非原子窗口）——warn 带
+                            // new_id 供收尸 grep（孤儿新条 = active 无对账
+                            // 归档，T5 评审 Minor-2），错误照旧上抛中断整轮
+                            // （下轮重新独立抽样，新条幂等在场不重复产）。
                             let reason = format!("{REASON_PREFIX}superseded by {}", new.id);
-                            lt.set_status(&m.id, MemoryStatus::Archived, "dream", &reason)
-                                .await?;
+                            if let Err(e) = lt
+                                .set_status(&m.id, MemoryStatus::Archived, "dream", &reason)
+                                .await
+                            {
+                                tracing::warn!(memory_id = %m.id, new_id = %new.id,
+                                    error = %e,
+                                    "dream audit: archive of superseded memory failed; \
+                                     correction orphaned (grep new_id to reconcile)");
+                                return Err(e);
+                            }
                             tracing::debug!(memory_id = %m.id, superseded_by = %new.id,
                                 llm_reason = %llm_reason,
                                 "dream audit: contradictory; superseded by correction");

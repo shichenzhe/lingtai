@@ -567,6 +567,8 @@ mod tests {
         assert_eq!(one[0].title, None);
         assert!(one[0].tags.is_empty());
         assert_eq!(one[0].type_, MemoryType::Episodic);
+        // M30（spec §B1，T1 评审 Minor-1 便宜锁）：encode 产出直接 active
+        assert_eq!(one[0].status, MemoryStatus::Active);
         assert_eq!(one[0].sources, vec![source]);
     }
 

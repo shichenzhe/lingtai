@@ -1,4 +1,6 @@
-//! UI：搜索页 `/`、审核队列 `/review`、记忆详情页 `/memories/{id}`
+//! UI：搜索页 `/`、审核队列 `/review`（M30 起含「自动批准（dream）」
+//! 观测段——`memories.approved` 最近 20 条回放，spec §B4）、记忆详情页
+//! `/memories/{id}`
 //! （M2 起详情页含编辑表单、状态操作、版本历史回滚——零 JS 纯 form，
 //! POST 成功后 303 回详情（PRG 模式）；写路径一律走 `Lingtai` 门面，
 //! Ruling R-M2-5：索引同步与 archived 守卫不旁路）；
@@ -32,7 +34,7 @@ use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use lingtai_core::Lingtai;
-use lingtai_core::backend::{Role, VersionRow};
+use lingtai_core::backend::{Event, Role, VersionRow};
 use lingtai_core::graph::{GraphEdge, GraphNode, SubGraph};
 use lingtai_core::index::{MemFilter, SearchHit};
 use lingtai_core::model::{Memory, MemoryStatus, NewMemory};
@@ -46,9 +48,13 @@ use crate::auth::{AuthContext, Denial, ScopeGuard};
 const UI_ACTOR: &str = "human:ui";
 /// 审核队列每段至多列出的条数（与 REST /api/memories 缺省一致）。
 const REVIEW_LIMIT: u32 = 100;
+/// 自动批准观测段至多列出的事件条数（M30-T6，spec §B4：`/review` 页
+/// 「自动批准（dream）」段 = `memories.approved` 最近 N 条回放）。
+const REVIEW_APPROVED_LIMIT: u32 = 20;
 
-/// `/review` 两段列表：待审核 + 矛盾（conflict 行附最近非编辑 reason）。
-type ReviewLists = (Vec<Memory>, Vec<(Memory, Option<String>)>);
+/// `/review` 三段列表：待审核 + 矛盾（conflict 行附最近非编辑 reason）+
+/// 自动批准事件（M30-T6，`memories.approved` 行）。
+type ReviewLists = (Vec<Memory>, Vec<(Memory, Option<String>)>, Vec<Event>);
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -304,7 +310,9 @@ fn latest_non_edit_reason(versions: &[(i64, String, Option<String>, String)]) ->
 
 /// `GET /review`：pending 与 conflict 两段列表（conflict 行附矛盾 reason，
 /// 取版本链最近一条非编辑 reason——翻转 reason 会被 conflict 期间的编辑
-/// 快照盖到链尾，T7-M1）。
+/// 快照盖到链尾，T7-M1）+ **自动批准观测段**（M30-T6，spec §B4：
+/// `memories.approved` 最近 [`REVIEW_APPROVED_LIMIT`] 条回放——四管道
+/// 自动批准是事后可观测面，行链 `/memories/{id}` 供复核与回滚导航）。
 async fn review(State(st): State<Arc<AppState>>, auth: Option<Extension<AuthContext>>) -> Response {
     let guard = match guard_of(&st, auth.clone()).await {
         Ok(g) => g,
@@ -324,10 +332,17 @@ async fn review(State(st): State<Arc<AppState>>, auth: Option<Extension<AuthCont
             let reason = latest_non_edit_reason(&lt.versions_of(&m.id).await?);
             conflicts.push((m, reason));
         }
-        Ok((pending, conflicts))
+        // M30-T6：自动批准观测段（`memories.approved` 最近 N 条，kind 侧
+        // store 读取口；事件不带 scope——行链详情页自有权限门，本段是
+        // 全局审计视图）
+        let approved = lt
+            .store
+            .list_events_by_kind(lingtai_core::APPROVED_EVENT_KIND, REVIEW_APPROVED_LIMIT)
+            .await?;
+        Ok((pending, conflicts, approved))
     }
     .await;
-    let (pending, conflicts) = match res {
+    let (pending, conflicts, approved) = match res {
         Ok(x) => x,
         Err(e) => return crate::api::error_response(e),
     };
@@ -336,9 +351,14 @@ async fn review(State(st): State<Arc<AppState>>, auth: Option<Extension<AuthCont
     let body = format!(
         "<h1>审核队列</h1>\n\
 <h2>待审核（pending）</h2>\n{}\n\
-<h2>矛盾待裁决（conflict）</h2>\n{}",
+<h2>矛盾待裁决（conflict）</h2>\n{}\n\
+<h2>自动批准（dream）</h2>\n\
+<p class=\"meta\">M30 起四管道（encode/upgrade/profile/audit）产出自动批准生效，无需人工动作——\
+本段为最近 {} 条审计回放（memories.approved 事件）；误批条目经详情页版本历史回滚。</p>\n{}",
         render_queue(&pending_rows, "暂无待审核记忆。", false),
         render_queue(&conflicts, "暂无矛盾记忆。", true),
+        REVIEW_APPROVED_LIMIT,
+        render_approved(&approved),
     );
     Html(page_with_admin(
         "审核队列 · 灵台",
@@ -396,6 +416,32 @@ fn render_queue(rows: &[(Memory, Option<String>)], empty_msg: &str, with_reason:
         ));
     }
     out.push_str("</ul>\n");
+    out
+}
+
+/// 自动批准观测段（M30-T6）：`memories.approved` 事件行表——memory_id
+/// （行链 `/memories/{id}`，复核与回滚导航）/ pipeline / reason / 时间；
+/// payload 逐键取出，缺键如实空串（防御历史脏行）；全部动态文本经
+/// [`html_escape`]（沿页内 `table.fields` 表格渲染风格）。
+fn render_approved(rows: &[Event]) -> String {
+    if rows.is_empty() {
+        return "<p class=\"meta\">暂无自动批准记录。</p>\n".to_string();
+    }
+    let field =
+        |e: &Event, k: &str| html_escape(e.payload.get(k).and_then(|v| v.as_str()).unwrap_or(""));
+    let mut out = String::from("<table class=\"fields\">\n");
+    for e in rows {
+        let id = html_escape(&e.id); // ULID ASCII，转义为形式统一
+        out.push_str(&format!(
+            "<tr><th><a href=\"/memories/{mem_id}\">{mem_id}</a></th>\
+<td>{pipeline} · {reason} · {at} · <span class=\"meta\">事件 {id}</span></td></tr>\n",
+            mem_id = field(e, "memory_id"),
+            pipeline = field(e, "pipeline"),
+            reason = field(e, "reason"),
+            at = html_escape(&e.at),
+        ));
+    }
+    out.push_str("</table>\n");
     out
 }
 
