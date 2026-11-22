@@ -40,10 +40,22 @@ use crate::{AppState, ServeConfig};
 pub const ENCODE_BATCH: usize = 20;
 
 /// 启动 dream 调度循环（`tokio::spawn`，返回句柄便于测试 abort）。
-/// `schedule_secs` 钳 ≥1；首个 tick 立即触发（interval 语义），之后每
-/// `schedule_secs` 一轮（encode → audit → upgrade → merge → decay 同轮）。
+/// `schedule_secs = 0` = **关闭调度**（M35 终审 F-1：单次 info 后不
+/// spawn 循环——此前 `.max(1)` 把 0 钳成 1 秒一 tick，「关 dream」的
+/// 控制意图静默失败；评测冻结库用 0 即真冻结）；非 0 值钳 ≥1；首个
+/// tick 立即触发（interval 语义），之后每 `schedule_secs` 一轮
+/// （encode → audit → upgrade → merge → decay 同轮）。
 /// 无 `llm.chat` 时只跑衰减级（两级全 0 则整体不 spawn——单次 warn）。
 pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task::JoinHandle<()> {
+    // 0 = off（M35 终审 F-1）：返回 trivial 任务保 JoinHandle 签名（同
+    // 下文「两级全 0」分支的返回值手法——单次日志后即完成，测试 abort
+    // 已完成任务是 no-op）。置于 ChatClient 构建之前：调度整体关闭时
+    // 不再评估/告警 chat 配置。
+    if cfg.dream.schedule_secs == 0 {
+        return tokio::spawn(async {
+            tracing::info!("dream 调度关闭：schedule_secs = 0（不进入循环；配置后重启生效）");
+        });
+    }
     let lt = Arc::clone(&state.lt);
     let default_user = cfg.dream.default_user.clone();
     let audit_sample = cfg.dream.audit_sample;
@@ -55,6 +67,8 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
     let profile = cfg.dream.profile;
     let link_top_n = cfg.dream.link.top_n;
     let link_sim_floor = cfg.dream.link.sim_floor;
+    // 0 已在函数首分流为 off；此钳制对非 0 值仅防御性保留（u64 无分数
+    // 值，实际恒原样——零漂移）
     let schedule_secs = cfg.dream.schedule_secs.max(1);
     // 配置在进程生命周期内不变：客户端建一次复用；建不出来按"能力关闭"处理
     let chat: Option<Arc<ChatClient>> = cfg.llm.chat.as_ref().and_then(|c| {

@@ -114,6 +114,11 @@ fn dream_config_defaults_and_parse() {
         "0 = 关闭链接级（缺省 sim_floor 不变）"
     );
     assert_eq!(cfg.dream.link.sim_floor, 0.35);
+
+    // M35 终审 F-1：schedule_secs = 0 = 关闭调度——配置层原样解析
+    //（不在此钳制，由调度器识别）
+    let cfg: ServeConfig = toml::from_str("[dream]\nschedule_secs = 0\n").unwrap();
+    assert_eq!(cfg.dream.schedule_secs, 0);
 }
 
 #[tokio::test]
@@ -833,4 +838,97 @@ async fn dream_scheduler_profile_off_skips() {
         "profile=off 且其余五级无事可做：整轮零 LLM 调用"
     );
     task.abort();
+}
+
+/// M35 终审 F-1：`schedule_secs = 0` = 显式关闭调度——不得进入调度循环
+/// （此前 `.max(1)` 把 0 钳成 1 秒一 tick，「关 dream」的控制意图静默
+/// 失败，评测冻结库即踩此坑）。造齐全触发素材（待编码 transcript +
+/// 合法 chat + 超龄记忆）：2.5s 观察窗（> 2 个旧钳制 tick）内零 LLM
+/// 调用、零水位、零 dream 事件、confidence 不动。缺省/正数路径不回归由
+/// 既有 tick 测试锁（`dream_scheduler_tick_writes_watermark` 等）。
+#[tokio::test]
+async fn dream_scheduler_zero_secs_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let lt = &state.lt;
+    let _ = upsert_transcript(lt).await; // 有待编码内容 + 合法 chat：旧行为必触 LLM
+
+    // 一条超龄 active episodic（缺省 decay 90/180：衰减级若运行必软降）
+    let m = lt
+        .add(lingtai_core::model::NewMemory {
+            type_: lingtai_core::model::MemoryType::Episodic,
+            scope: "personal:default".into(),
+            title: Some("关闭调度".into()),
+            body: "调度关闭期间不得衰减的正文。".into(),
+            confidence: 0.5,
+            status: lingtai_core::model::MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    {
+        let ts = (chrono::Utc::now() - chrono::TimeDelta::days(100))
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+        conn.execute(
+            "UPDATE memories SET created_at = ?1, last_accessed_at = NULL WHERE id = ?2",
+            rusqlite::params![ts, m.id],
+        )
+        .unwrap();
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant", "content": "[]"}}]
+        })))
+        .mount(&server)
+        .await;
+
+    let mut cfg = ServeConfig::default();
+    cfg.dream.schedule_secs = 0;
+    cfg.llm.chat = Some(ChatCfg {
+        base_url: server.uri(),
+        model: "test-chat-model".into(),
+        api_key: None,
+        enable_thinking: None,
+    });
+
+    let task = spawn_dream_scheduler(state.clone(), &cfg);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "schedule_secs=0：零 LLM 调用（旧钳制行为 1s tick 必已触 encode）"
+    );
+    assert!(
+        lt.store
+            .get_dream_state("enc:o:default")
+            .await
+            .unwrap()
+            .is_none(),
+        "schedule_secs=0：不写编码水位"
+    );
+    assert_eq!(
+        lt.store
+            .get_memory(&m.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .confidence,
+        0.5,
+        "schedule_secs=0：衰减级不得运行"
+    );
+    let dream_events = lt
+        .store
+        .list_recent_events(50)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|(_, kind, _, _)| kind.starts_with("dream."))
+        .count();
+    assert_eq!(dream_events, 0, "schedule_secs=0：零 dream 事件");
+    task.abort(); // 已完成的 trivial 任务：abort 是 no-op
 }

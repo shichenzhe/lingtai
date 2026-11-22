@@ -240,7 +240,9 @@ format = "tei"                            # 请求/响应形态（M26）：缺�
                                           # 如 omlx 无 model 即 422——须显式配置）
 
 [dream]
-schedule_secs = 3600      # dream 调度间隔（秒）
+schedule_secs = 3600      # dream 调度间隔（秒）；0 = 关闭调度（M35 终审
+                           # F-1：不 spawn 调度循环，启动单次 info——评测
+                           # 冻结库用此值）
 default_user = "default"  # owner=="default"（未鉴权/单 token 部署的恒定
                            # owner）的 dream 落库映射用户（M18 scope_of_owner）：
                            # encode 落点 / audit 指针反解 / profile 聚合库三处

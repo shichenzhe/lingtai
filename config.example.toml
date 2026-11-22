@@ -130,7 +130,9 @@ keep = 24
 # 并随机抽查既有记忆对照底账纠错；未配置 [llm.chat] 时 LLM 五级自动跳过
 # （启动单次 warn，不刷屏）——衰减级纯规则无 LLM，照常运行
 # [dream]
-# schedule_secs = 3600      # dream 调度间隔（秒）
+# schedule_secs = 3600      # dream 调度间隔（秒）；0 = 关闭调度（M35 终审
+#                           # F-1：不 spawn 调度循环，启动单次 info——评测
+#                           # 冻结库用此值）
 # default_user = "default"  # owner=="default"（未鉴权/单 token 部署的恒定
 #                           # owner）的 dream 落库映射用户（M18 scope_of_owner）：
 #                           # encode 落点 / audit 指针反解 / profile 聚合库
