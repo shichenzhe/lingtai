@@ -209,6 +209,11 @@ impl RestBackend {
     /// - 其余非 2xx / 解码失败 / 非法 status → `Err` 硬失败（调用方 eval
     ///   侧与检索 5xx 同口径：自起 serve 的 5xx 是自身缺陷，静默吞掉
     ///   反而掩盖回归）。
+    ///
+    /// M35 T3（T1 评审 Low-2）：请求附 `max_chars=1`——本调用只消费 `at`
+    /// 与 `status`，正文是死重；缺省 24000 chars 在 qa-context-date 全量
+    /// 规模（QA_CONTEXT_TOP=5 × ~1300 查询 ≈ 6500 次回溯）下环回 ~150MB，
+    /// 钳到 1 char 由服务端 [`truncate_chars`] 截断（端点域 [1, 24000]）。
     pub async fn transcript_at(&self, pointer: &str, owner: &str) -> Result<Option<String>> {
         let path = format!("/api/transcripts/{}", encode_path_segment(pointer));
         let mut url = self
@@ -216,6 +221,7 @@ impl RestBackend {
             .join(&path)
             .with_context(|| format!("join {path}"))?;
         url.query_pairs_mut().append_pair("owner", owner);
+        url.query_pairs_mut().append_pair("max_chars", "1");
         let resp = self
             .http()
             .get(url)
@@ -473,7 +479,8 @@ mod tests {
 
     /// transcript_at 三态 + 错误面：exact/changed 取在场行 `at`；missing /
     /// 404 → None；5xx / 非法 status → Err。顺带锁请求形状（owner 查询参
-    /// + 指针 URL 编码进路径段——`:` 不得裸进 path）。
+    /// + 指针 URL 编码进路径段——`:` 不得裸进 path；M35 T3 起 `max_chars=1`
+    /// 剪正文死重——T1 评审 Low-2）。
     #[tokio::test]
     async fn transcript_at_maps_endpoint_states() {
         let server = MockServer::start().await;
@@ -483,6 +490,7 @@ mod tests {
                 "/api/transcripts/lt%3At%3Amac-1%3As-1%3A0123456789abcdef",
             ))
             .and(query_param("owner", "default"))
+            .and(query_param("max_chars", "1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "status": "exact", "id": "01JDR", "owner": "default",
                 "machine": "mac-1", "project": "p", "session_id": "s-1",

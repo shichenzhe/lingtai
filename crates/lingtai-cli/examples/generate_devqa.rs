@@ -1,0 +1,1468 @@
+//! dev-pipeline 基准 QA 对生成器（M35 Task 3，cargo example 形态，不进
+//! CI 网络面——单测纯函数，LLM 调用只发生在真跑）：
+//!
+//! ```bash
+//! cargo run -p lingtai-cli --example generate_devqa -- \
+//!   /tmp/lingtai-devlog-v4/lingtai.db /tmp/devqa-seed.json \
+//!   /tmp/devqa.json /tmp/devqa-seed-map.json
+//! ```
+//!
+//! ## 双源
+//!
+//! 1. **seed 透传**：`/tmp/devqa-seed.json`（40 条手工台账/spec 事实，
+//!    `[{q,answer,subset}]`）直接进 queries（q/answer/subset 原样）；
+//!    gold 由**确定性词面匹配**从库内记忆定位（标识符 + CJK 二元组打分
+//!    ——seed 事实源于本项目开发会话，语料记忆即其事实源；零命中的
+//!    seed 丢弃 + stderr 计数，不挂悬空 gold）。
+//! 2. **LLM 派生**：sqlite 直读库内记忆（owner=default 单库，无需 serve），
+//!    按模板生成三类 QA：
+//!    - **temporal**（目标 60）：记忆文本含明确时间表述 → 问「何时/哪天」，
+//!      answer 取记忆文本中的时间表述；
+//!    - **fact**（目标 100）：记忆内容事实问；
+//!    - **cross-topic**（目标 40）：跨记忆主题关联（不同会话来源的两条
+//!      记忆配对），gold = 两源记忆 id。
+//!
+//!    生成走 omlx Qwen3.6（OpenAI 兼容 `/v1/chat/completions`，
+//!    enable_thinking=false，temperature 0.2 由 [`ChatClient`] 内建），
+//!    每批 5 条记忆（cross 每批 2 对）请求一批 QA；LLM 失败/校验不过
+//!    **跳过计数**不中断。
+//!
+//! ## gold 唯一可验证性 + 脱敏复核
+//!
+//! - 派生 QA 的 prompt 铁则：答案必须能且仅能从源记忆唯一推出；校验层
+//!   再拦：q 含 answer（泄露）、q 含 ASCII 冒号（tantivy `字段:值` 400
+//!   陷阱——R-M19-6 降级面，能在生成侧拦就不留给 eval）、temporal 类
+//!   answer 无时间表述、重复 q。
+//! - **脱敏复核**：所有派生输出（q+answer）过凭据形态正则组（与
+//!   convert_devlog 同清单：omlx key / sk- / Bearer / DSN 密码 / PAT /
+//!   AKIA / JWT）——语料虽经采集侧脱敏，派生层再扫一遍，命中即丢该对
+//!   （不替换不过滤，宁少勿漏）。
+//!
+//! ## 输出形态（前置核实结论，见 task-3 报告）
+//!
+//! eval `--dataset-file` 的 loader **硬拒空 memories**（`memories 不得为
+//! 空`），queries-only 数据集不支持；`--data-dir` 复用预热库必须有
+//! `<data_dir>/eval-seed-map.json`（指纹 = memories 数与库 stats COUNT(*)
+//! 双比对，无 map 时空库守卫拦非空库）。故本生成器输出：
+//!
+//! - `<out.json>`：M19 dataset 格式——`memories` = **全库只读镜像**
+//!   （所有行含 archived，COUNT(*) 口径对齐指纹守卫；id/title/body/tags
+//!   逐行透传），`queries` = seed + 派生（gold = 库内真实 id）；
+//! - `<seed-map.json>`（可选第 4 参）：`{"memories": N, "ids": [...]}`
+//!   与镜像同序——拷进评测 `--data-dir` 命名为 `eval-seed-map.json` 即
+//!   复用（ids[i] ↔ memories[i]，gold 下标映射成立）。
+//!
+//! 库在 dream 收敛期间会漂（记忆数变化 → 指纹不符显式报错）：评测前先
+//! 冻结库（停 serve / 拷目录），必要时对本冻结库重跑本生成器再生成伴生
+//! 件——命令对同一 db 是确定性候选选择，可重放。
+//!
+//! ## 环境变量（全部可选）
+//!
+//! - `LINGTAI_DEVQA_CHAT_URL`（缺省 `http://127.0.0.1:8002/v1`）
+//! - `LINGTAI_DEVQA_CHAT_MODEL`（缺省 `Qwen3.6-35B-A3B-4bit`）
+//! - `LINGTAI_DEVQA_CHAT_KEY`（缺省本机开发端点密钥，同 devlog-bootstrap）
+//! - `LINGTAI_DEVQA_LIMIT=N`：小样本模式——三类派生目标各截到 N（seed
+//!   照常全透传），抽检/冒烟用
+//! - `LINGTAI_DEVQA_OFFLINE=1`：跳过 LLM 派生（只 seed 透传 + 镜像），
+//!   无端点环境/CI 冒烟
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use lingtai_core::llm::{ChatCfg, ChatClient};
+use regex::Regex;
+
+// ---- 常量（目标配比：brief 精确值） ----
+
+/// temporal 类派生目标数。
+const TARGET_TEMPORAL: usize = 60;
+/// fact 类派生目标数。
+const TARGET_FACT: usize = 100;
+/// cross-topic 类派生目标数。
+const TARGET_CROSS: usize = 40;
+
+/// 子集名（与 seed 文件/报告口径一致）。
+const SUBSET_TEMPORAL: &str = "temporal";
+const SUBSET_FACT: &str = "fact";
+const SUBSET_CROSS: &str = "cross-topic";
+
+/// 派生候选的正文下限（太短的行问不出可验证问题）。
+const MIN_BODY_CHARS: usize = 30;
+/// 派生 answer 字符上限（简答口径；cross 两源要点放宽到 80）。
+const MAX_ANSWER_CHARS: usize = 60;
+/// cross-topic answer 上限（两源要点并置，略宽于单源简答）。
+const MAX_CROSS_ANSWER_CHARS: usize = 80;
+/// seed 词面匹配的 gold 条数上限（recall@k 分母别被词面泛匹配灌爆）。
+const SEED_GOLD_CAP: usize = 4;
+/// seed 词面匹配的最低分（低于此视为零命中 → 丢弃该 seed）。
+const SEED_GOLD_MIN_SCORE: usize = 3;
+/// 每批 LLM 请求的记忆条数（temporal/fact）。
+const BATCH_MEMORIES: usize = 5;
+/// 每批 LLM 请求的记忆对数（cross-topic）。
+const BATCH_PAIRS: usize = 2;
+/// 派生生成调用 max_tokens（一批 5 对 JSON 输出的预算）。
+const GEN_MAX_TOKENS: u32 = 1024;
+/// LLM 单批失败重试次数（一次；再失败计 skip 不中断）。
+const LLM_RETRIES: usize = 1;
+
+// ---- sqlite 只读镜像 ----
+
+/// 库内一行记忆（镜像 + 派生候选共用视图）。
+#[derive(Debug, Clone)]
+struct MemRow {
+    id: String,
+    status: String,
+    title: Option<String>,
+    body: String,
+    tags: Vec<String>,
+    sources: Vec<String>,
+}
+
+impl MemRow {
+    /// 检索可见性：conflict/archived 对任何查询不可见（R-M2-4）——派生
+    /// 候选与 seed gold 只从可见行取，否则 gold 永不可命中。
+    fn searchable(&self) -> bool {
+        self.status == "active" || self.status == "pending"
+    }
+
+    /// 词面匹配/时间检测的文本面（title+body）。
+    fn text(&self) -> String {
+        match &self.title {
+            Some(t) if !t.trim().is_empty() => format!("{t}\n{}", self.body),
+            _ => self.body.clone(),
+        }
+    }
+
+    /// 会话来源键：首个 `lt:t:` 指针去掉窗口后缀与哈希尾——cross-topic
+    /// 配对按「不同会话」保证主题异源。
+    fn session_key(&self) -> String {
+        static WIN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+        let win = WIN.get_or_init(|| Regex::new(r"-w\d+$").unwrap());
+        self.sources
+            .iter()
+            .find(|s| s.starts_with("lt:t:"))
+            .and_then(|s| s.strip_prefix("lt:t:"))
+            .map(|core| {
+                let no_hash = core.rsplit_once(':').map_or(core, |(a, _)| a);
+                win.replace(no_hash, "").into_owned()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// 只读打开库并镜像全部记忆行（单条 SELECT = 单快照，dream 并发写期间
+/// 读数自洽；ORDER BY id 确定性次序 = 镜像/seed-map/gold 映射的公共序）。
+fn load_memories(db: &Path) -> Result<Vec<MemRow>> {
+    let uri = format!("file:{}?mode=ro", db.display());
+    let conn = rusqlite::Connection::open_with_flags(
+        uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .with_context(|| format!("只读打开库失败：{}", db.display()))?;
+    let mut stmt = conn
+        .prepare("SELECT id, status, title, body, tags, sources FROM memories ORDER BY id")
+        .context("预编译 memories 镜像查询失败")?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(MemRow {
+                id: r.get(0)?,
+                status: r.get(1)?,
+                title: r.get(2)?,
+                body: r.get(3)?,
+                tags: parse_json_strings(r.get::<_, String>(4)?.as_str()),
+                sources: parse_json_strings(r.get::<_, String>(5)?.as_str()),
+            })
+        })
+        .context("执行 memories 镜像查询失败")?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.context("读记忆行失败")?);
+    }
+    if out.is_empty() {
+        bail!("库 {} 的 memories 表为空——不是有效语料库", db.display());
+    }
+    Ok(out)
+}
+
+/// JSON 字符串数组列 → Vec<String>（坏 JSON 容错为空——镜像不因列格式
+/// 漂移炸掉，tags 缺省语义与 loader 一致）。
+fn parse_json_strings(raw: &str) -> Vec<String> {
+    serde_json::from_str(raw).unwrap_or_default()
+}
+
+// ---- 输出 DTO（M19 dataset wire 形态） ----
+
+/// dataset 的 memories 行（`{"id","title?","body","tags?"}`，缺键由
+/// loader 缺省——title None 序列化省略，tags 恒给）。
+#[derive(Debug, serde::Serialize, Clone)]
+struct MemoryOut {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    body: String,
+    tags: Vec<String>,
+}
+
+/// dataset 的 queries 行（字段序即任务书口径 `{"q","gold","answer",
+/// "subset"}`）。
+#[derive(Debug, serde::Serialize, Clone, PartialEq)]
+struct QueryOut {
+    q: String,
+    gold: Vec<String>,
+    answer: Option<String>,
+    subset: String,
+}
+
+/// dataset 顶层。
+#[derive(Debug, serde::Serialize)]
+struct DatasetOut {
+    memories: Vec<MemoryOut>,
+    queries: Vec<QueryOut>,
+}
+
+/// 伴生 seed-map（拷进评测 --data-dir 改名 eval-seed-map.json；wire 形态
+/// = eval 的 `{"memories": N, "ids": [...]}`，ids 与镜像同序）。
+#[derive(Debug, serde::Serialize)]
+struct SeedMapOut {
+    memories: usize,
+    ids: Vec<String>,
+}
+
+/// 子集配比计数（首见序，报告/自检用）。
+fn subset_counts(queries: &[QueryOut]) -> Vec<(String, usize)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for q in queries {
+        if !counts.contains_key(&q.subset) {
+            order.push(q.subset.clone());
+        }
+        *counts.entry(q.subset.clone()).or_insert(0) += 1;
+    }
+    order
+        .into_iter()
+        .map(|name| {
+            let n = counts[&name];
+            (name, n)
+        })
+        .collect()
+}
+
+// ---- 脱敏复核（检测面；规则清单与 convert_devlog 对齐） ----
+
+/// 派生输出的凭据形态检测（**只检测不替换**——生成器不修数据，命中即
+/// 丢该对计数；语料采集侧已 scrub 过一遍，这里是复核层）。
+fn redact_hit(text: &str) -> Option<&'static str> {
+    static RULES: std::sync::OnceLock<Vec<(&'static str, Regex)>> = std::sync::OnceLock::new();
+    let rules = RULES.get_or_init(|| {
+        let patterns: &[(&'static str, &str)] = &[
+            ("omlx-key", r"hd123\*pos"),
+            ("api-key", r"\bsk-[A-Za-z0-9_\-]+"),
+            ("bearer", r"(?i)bearer\s+[A-Za-z0-9_\-\.*+/=]{8,}"),
+            (
+                "dsn-password",
+                r"(?i)\b(?:postgres|postgresql)://[^/\s:@]*:[^@\s]+@",
+            ),
+            ("github-pat", r"gh[pousr]_[A-Za-z0-9]{20,}"),
+            ("slack-token", r"xox[baprs]-[A-Za-z0-9\-]{10,}"),
+            ("gitlab-pat", r"glpat-[A-Za-z0-9_\-]{20,}"),
+            ("google-key", r"AIza[0-9A-Za-z_\-]{30,}"),
+            ("aws-akid", r"AKIA[0-9A-Z]{16}"),
+            (
+                "jwt",
+                r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+",
+            ),
+        ];
+        patterns
+            .iter()
+            .map(|(name, pat)| (*name, Regex::new(pat).expect("内置脱敏正则恒合法")))
+            .collect()
+    });
+    rules
+        .iter()
+        .find(|(_, rx)| rx.is_match(text))
+        .map(|(name, _)| *name)
+}
+
+// ---- 时间语义检测 ----
+
+/// 剥离地址:端口 / URL / IPv4 形态（`127.0.0.1:8002`、`localhost:8421/mcp`
+/// ——host 部分含字母或点才匹配，`18:30` 纯数字时间不受影响）：这些形态
+/// 的 `数字:数字` 段会被时间正则误读成「时:分」，temporal 候选池与
+/// temporal answer 校验都要在剥离后的文本上做（小样本实测教训：端点类
+/// 记忆被误判 temporal，模型顺着问出了「什么端点」）。
+fn strip_addr_ports(text: &str) -> String {
+    static RX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let rx = RX.get_or_init(|| {
+        Regex::new(r"[A-Za-z0-9_.\-]*[A-Za-z.][A-Za-z0-9_.\-]*:\d+(/\S*)?").unwrap()
+    });
+    rx.replace_all(text, "").into_owned()
+}
+
+/// 文本是否含明确时间表述（temporal 候选筛选 + temporal answer 校验；
+/// 地址:端口形态先经 [`strip_addr_ports`] 剥离）：ISO 日期 / 中文月日 /
+/// 时:分 / N点 / 星期周几 / 相对时间词。
+fn has_time_expr(text: &str) -> bool {
+    static RX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let rx = RX.get_or_init(|| {
+        // 注意：raw string 不支持 `\` 续行（字面反斜杠进模式），保持单行
+        Regex::new(
+            r"\d{4}-\d{1,2}-\d{1,2}|\d{1,2}月\d{1,2}日|\d{1,2}[:：]\d{2}|[0-9一二两三四五六七八九十]+点|周[一二三四五六日天]|星期[一二三四五六日天]|昨天|今天|明天|前天|当天|当日|本周|上周|下周|次日|当晚|凌晨|上午|中午|下午|傍晚|晚上|深夜|\d+\s*(天|小时|分钟|周|日)前",
+        )
+        .unwrap()
+    });
+    rx.is_match(&strip_addr_ports(text))
+}
+
+/// 文本是否含**顺序/里程碑**时间语义（temporal 候选的扩池口径）：本项目
+/// 蒸馏记忆的正文几乎不带显式日期（实测严格时间表述仅 ~8 条——时间面
+/// 落在 transcripts 指针而非蒸馏正文），时间轴事实主要形如里程碑序
+/// （M30 推翻了 X / M12 起改为 Y）与先后表述（先 A 随后 B）。seed 自带
+/// 的 temporal 五条里里程碑序问题占四条——「哪个阶段/先后」属本语料的
+/// 时间语义，与「何时/哪天」同入 temporal 类（口径记入 task-3 报告）。
+fn has_order_expr(text: &str) -> bool {
+    static RX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let rx = RX.get_or_init(|| {
+        Regex::new(
+            r"M\d{1,2}|第[0-9一二三四五六七八九十]+[步轮阶段]|之[前后]|先[于做是]|随后|接着|最终|推翻|取代|里程碑",
+        )
+        .unwrap()
+    });
+    rx.is_match(text)
+}
+
+/// 派生 q 的 tantivy 语法陷阱检测：ASCII 冒号（`10:30`/`lt:t:` 按
+/// `字段:值` 解析）、半角括号/引号/`^~{}`（QueryParser 保留符号）——
+/// 命中即 HTTP 400 skip（R-M19-6 降级面），能在生成侧拦就不留给 eval
+///（端到端冒烟实测：4 条 skip 里 3 条是派生 q 带半角括号）。全角
+/// 「：（）」不触发，无碍中文问句。
+fn q_syntax_trap(q: &str) -> bool {
+    q.chars()
+        .any(|c| matches!(c, ':' | '(' | ')' | '"' | '^' | '~' | '{' | '}'))
+}
+
+// ---- seed 透传 + 词面 gold 匹配 ----
+
+/// seed 文件行（`{q,answer,subset}`）。
+#[derive(Debug, serde::Deserialize, Clone)]
+struct SeedQ {
+    q: String,
+    answer: String,
+    subset: String,
+}
+
+/// seed gold 词面匹配的 token 面：ASCII 标识符（≥2 字符，含 `:`/`_`/`.`
+/// 连接形如 lt:t:/HYBRID_RECALL/M30/0.4274）+ CJK 二元组（问题措辞的
+/// 词面信号）。
+#[derive(Debug, Default)]
+struct QTokens {
+    ascii: Vec<String>,
+    bigrams: Vec<String>,
+}
+
+/// ASCII 标识符停用词（英文功能词无区分度）。
+const ASCII_STOP: &[&str] = &[
+    "the", "of", "and", "to", "in", "is", "a", "an", "for", "on", "with", "how", "what", "when",
+    "was", "are", "be", "by", "or", "as", "at", "it",
+];
+
+/// CJK 二元组停用词（疑问/功能词组合无区分度）。
+const BIGRAM_STOP: &[&str] = &[
+    "的是", "多少", "什么", "几个", "如何", "哪一", "何时", "哪天", "为什", "是否", "以及", "共有",
+    "几种", "哪两", "哪些", "哪件", "几条", "几件", "一个", "这个",
+];
+
+/// 提取问题+答案的词面 token（ASCII 小写化匹配；CJK 二元组滑窗）。
+fn q_tokens(q: &str, answer: &str) -> QTokens {
+    static ASCII_RX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let rx = ASCII_RX
+        .get_or_init(|| Regex::new(r"[A-Za-z_][A-Za-z0-9_:.\-/]{1,}|\d[\d.\-]{2,}").unwrap());
+    let mut ascii: Vec<String> = Vec::new();
+    for text in [q, answer] {
+        for m in rx.find_iter(text) {
+            let t = m
+                .as_str()
+                .trim_matches(|c: char| c == '.' || c == '-' || c == '/' || c == ':')
+                .to_lowercase();
+            if t.len() >= 2 && !ASCII_STOP.contains(&t.as_str()) && !ascii.contains(&t) {
+                ascii.push(t);
+            }
+        }
+    }
+    // CJK 二元组只从问题取（答案常是短泛词——「30」/「五件」无词面价值）
+    let mut bigrams: Vec<String> = Vec::new();
+    let chars: Vec<char> = q.chars().collect();
+    for pair in chars.windows(2) {
+        if pair.iter().all(|c| is_cjk(*c)) {
+            let b: String = pair.iter().collect();
+            if !BIGRAM_STOP.contains(&b.as_str()) && !bigrams.contains(&b) {
+                bigrams.push(b);
+            }
+        }
+    }
+    QTokens { ascii, bigrams }
+}
+
+fn is_cjk(c: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&c)
+}
+
+/// 词面打分：标识符命中 +3（区分度主信号），二元组命中 +1。
+fn token_score(text_lower: &str, tok: &QTokens) -> usize {
+    let mut score = 0;
+    for a in &tok.ascii {
+        if text_lower.contains(a.as_str()) {
+            score += 3;
+        }
+    }
+    for b in &tok.bigrams {
+        if text_lower.contains(b.as_str()) {
+            score += 1;
+        }
+    }
+    score
+}
+
+/// seed 的库内 gold 定位：可见行打分，取分数 ≥ max(下限, 最佳分一半)
+/// 的行（分数降序、id 升序，截 [`SEED_GOLD_CAP`]）；零命中 → 空集（调用
+/// 方丢弃该 seed 并计数）。
+fn seed_gold(seed: &SeedQ, rows: &[MemRow]) -> Vec<String> {
+    let tok = q_tokens(&seed.q, &seed.answer);
+    let mut scored: Vec<(usize, &MemRow)> = rows
+        .iter()
+        .filter(|r| r.searchable() && r.body.chars().count() >= MIN_BODY_CHARS)
+        .map(|r| (token_score(&r.text().to_lowercase(), &tok), r))
+        .filter(|(s, _)| *s >= SEED_GOLD_MIN_SCORE)
+        .collect();
+    if scored.is_empty() {
+        return Vec::new();
+    }
+    let best = scored.iter().map(|(s, _)| *s).max().unwrap();
+    scored.retain(|(s, _)| s * 2 >= best);
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    scored
+        .into_iter()
+        .take(SEED_GOLD_CAP)
+        .map(|(_, r)| r.id.clone())
+        .collect()
+}
+
+// ---- 派生候选选择（确定性：无随机源，可对同库重放） ----
+
+/// 均匀取样 n 项（保序；n ≥ 池长则原样返回）——候选池大于目标时拉开
+/// 时间/来源覆盖面。
+fn stride_sample<T: Clone>(pool: Vec<T>, n: usize) -> Vec<T> {
+    if pool.len() <= n {
+        return pool;
+    }
+    let step = pool.len() as f64 / n as f64;
+    (0..n)
+        .map(|i| pool[(i as f64 * step) as usize].clone())
+        .collect()
+}
+
+/// 正文 token 集（cross 配对的主题重叠度分母）。
+fn body_token_set(row: &MemRow) -> HashSet<String> {
+    let lower = row.text().to_lowercase();
+    let tok = q_tokens(&lower, "");
+    let mut set: HashSet<String> = tok.ascii.into_iter().collect();
+    set.extend(tok.bigrams);
+    set
+}
+
+/// cross-topic 配对：候选按 id 序，partner 从半个池之外找**不同会话**且
+/// 词面 Jaccard < 0.34（主题异源）的第一条；找不到就跳过该候选。
+fn cross_pairs(rows: &[MemRow], want: usize) -> Vec<(MemRow, MemRow)> {
+    let pool: Vec<&MemRow> = rows
+        .iter()
+        .filter(|r| r.searchable() && r.body.chars().count() >= MIN_BODY_CHARS)
+        .collect();
+    let sets: Vec<HashSet<String>> = pool.iter().map(|r| body_token_set(r)).collect();
+    let mut pairs = Vec::with_capacity(want);
+    for i in 0..pool.len() {
+        if pairs.len() >= want {
+            break;
+        }
+        let a = pool[i];
+        let sk = a.session_key();
+        for j in (i + pool.len() / 2)..pool.len() {
+            let b = pool[j];
+            if b.session_key() == sk {
+                continue;
+            }
+            let inter = sets[i].intersection(&sets[j]).count();
+            let union = sets[i]
+                .len()
+                .saturating_add(sets[j].len())
+                .saturating_sub(inter);
+            if union > 0 && (inter as f64 / union as f64) < 0.34 {
+                pairs.push((a.clone(), b.clone()));
+                break;
+            }
+        }
+    }
+    pairs
+}
+
+// ---- LLM 派生 ----
+
+/// LLM 单批输出的一条 QA（id 为批内编号，映射回源记忆）。
+#[derive(Debug, serde::Deserialize, Clone)]
+struct LlmQa {
+    id: serde_json::Value,
+    q: String,
+    answer: String,
+}
+
+/// LLM 输出里的 id 归一：数字原取；字符串先整串 parse，再退化取串内
+/// 首段数字（模型偶发回「第1对」「对 2」等形态——小样本实测 4 例）。
+fn llm_id_to_idx(v: &serde_json::Value) -> Option<usize> {
+    match v {
+        serde_json::Value::Number(n) => n.as_u64().map(|n| n as usize),
+        serde_json::Value::String(s) => {
+            if let Ok(n) = s.trim().parse::<usize>() {
+                return Some(n);
+            }
+            static D: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+            let d = D.get_or_init(|| Regex::new(r"\d+").unwrap());
+            d.find(s).and_then(|m| m.as_str().parse::<usize>().ok())
+        }
+        _ => None,
+    }
+}
+
+/// LLM 输出解析：剥 markdown 围栏、截取首个 `[` 到末个 `]` 的 JSON 数组
+/// （模型偶发前后缀文本——宽进严出：解析成功后的校验层把关）。
+fn parse_llm_qas(raw: &str) -> Result<Vec<LlmQa>> {
+    let mut t = raw.trim();
+    if let Some(rest) = t.strip_prefix("```") {
+        t = rest.trim_start_matches("json").trim();
+        if let Some(rest) = t.strip_suffix("```") {
+            t = rest.trim();
+        }
+    }
+    let start = t.find('[').context("LLM 输出无 JSON 数组")?;
+    let end = t.rfind(']').context("LLM 输出 JSON 数组未闭合")?;
+    let arr = serde_json::from_str::<Vec<LlmQa>>(&t[start..=end]).with_context(|| {
+        format!(
+            "LLM 输出 JSON 解析失败：{}",
+            &t[start..end.min(start + 200)]
+        )
+    })?;
+    Ok(arr)
+}
+
+/// 派生 QA 的校验失败原因（skip 计数的键）。
+#[derive(Debug, PartialEq)]
+enum Skip {
+    LlmError,
+    ParseFail,
+    UnknownId,
+    Empty,
+    Duplicate,
+    AnswerLeak,
+    SyntaxTrap,
+    NotTemporal,
+    TooLong,
+    Redact(&'static str),
+}
+
+impl Skip {
+    fn key(&self) -> String {
+        match self {
+            Skip::Redact(name) => format!("redact:{name}"),
+            other => format!("{other:?}"),
+        }
+    }
+}
+
+/// 派生 QA 校验（gold 唯一可验证性的生成侧把关）：非空、q 不含 answer、
+/// q 无 ASCII 冒号、temporal 类 answer 含时间/顺序表述（order_mode 分径）、
+/// answer 长度、去重、脱敏复核。
+fn validate_derived(
+    subset: &str,
+    order_mode: bool,
+    q: &str,
+    answer: &str,
+    seen: &HashSet<String>,
+) -> Result<(), Skip> {
+    if q.trim().is_empty() || answer.trim().is_empty() {
+        return Err(Skip::Empty);
+    }
+    if q.contains(answer.trim()) {
+        return Err(Skip::AnswerLeak);
+    }
+    if q_syntax_trap(q) {
+        return Err(Skip::SyntaxTrap);
+    }
+    if subset == SUBSET_TEMPORAL
+        && if order_mode {
+            !has_order_expr(answer)
+        } else {
+            !has_time_expr(answer)
+        }
+    {
+        return Err(Skip::NotTemporal);
+    }
+    let cap = if subset == SUBSET_CROSS {
+        MAX_CROSS_ANSWER_CHARS
+    } else {
+        MAX_ANSWER_CHARS
+    };
+    if answer.chars().count() > cap {
+        return Err(Skip::TooLong);
+    }
+    if seen.contains(q.trim()) {
+        return Err(Skip::Duplicate);
+    }
+    if let Some(name) = redact_hit(q).or_else(|| redact_hit(answer)) {
+        return Err(Skip::Redact(name));
+    }
+    Ok(())
+}
+
+/// LLM 派生的系统提示（三类共用骨架：只输出 JSON 数组、答案唯一可从源
+/// 记忆推出、问题不带答案不带冒号）。
+const DERIVE_SYSTEM: &str = "你是记忆检索评测数据集的构造器。根据给定的记忆文本生成中文问答对，严格遵守：\
+1. 每个问题的答案必须能且仅能从对应那条记忆中唯一确定，不得需要其它背景；\
+2. answer 是简短答案（40 字以内），来自记忆原文或可由原文直接推出，绝不编造；\
+3. 问题里不得包含答案本身，不得出现半角冒号「:」、半角括号「()」、引号或时刻串（如 10:30）；\
+4. 只输出 JSON 数组（不要 markdown 代码块、不要解释），每项形如 \
+{\"id\": <记忆编号>, \"q\": \"问题\", \"answer\": \"答案\"}。";
+
+/// 批内单条记忆的呈现（编号 + title + body 截断——送 LLM 的上下文预算）。
+fn memory_brief(idx: usize, row: &MemRow) -> String {
+    let body: String = row.body.chars().take(1200).collect();
+    match &row.title {
+        Some(t) if !t.trim().is_empty() => format!("[{idx}]（{t}）{body}"),
+        _ => format!("[{idx}] {body}"),
+    }
+}
+
+/// cross 配对里单条记忆的呈现（甲/乙标签已承担区分，**不带** `[N]` 编号
+/// 前缀——全量实测教训：`[0]` 前缀诱导模型按记忆编号回 id，86 例越界）。
+fn plain_brief(row: &MemRow) -> String {
+    let body: String = row.body.chars().take(1200).collect();
+    match &row.title {
+        Some(t) if !t.trim().is_empty() => format!("（{t}）{body}"),
+        _ => body,
+    }
+}
+
+/// 一批派生调用（temporal 双模式 / fact）：送 BATCH_MEMORIES 条候选，收
+/// id→QA（附带越界/无法识别编号的条数——计 UnknownId skip，不静默）。
+/// temporal 的 `order_mode`：候选是顺序/里程碑语义（问阶段/先后）而非
+/// 显式时间表述（问何时/几点）——见 [`has_order_expr`] 的扩池口径。
+async fn derive_memory_batch(
+    client: &ChatClient,
+    subset: &str,
+    order_mode: bool,
+    batch: &[MemRow],
+) -> Result<(Vec<(String, String, String)>, usize), Skip> {
+    let listing = batch
+        .iter()
+        .enumerate()
+        .map(|(i, r)| memory_brief(i + 1, r))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let task = if subset == SUBSET_TEMPORAL && !order_mode {
+        format!(
+            "针对下面每条记忆生成一个**时间类**问题：问句必须以「何时/哪一天/哪天/几点/\
+             先做了什么再做了什么」为疑问核心，禁止问端点地址、参数取值等非时间事实；\
+             answer 必须取该记忆文本中明确出现的时间表述（原样或等价简写）：\n\n{listing}"
+        )
+    } else if subset == SUBSET_TEMPORAL {
+        format!(
+            "针对下面每条记忆生成一个**时间/顺序类**问题：问句必须以「发生在哪个里程碑/\
+             哪个阶段/先做了什么再做什么/在什么之前还是之后」为疑问核心，禁止问非时间\
+             事实；answer 取该记忆文本中明确出现的里程碑号（如 M12）、阶段名或先后\
+             表述：\n\n{listing}"
+        )
+    } else {
+        format!(
+            "针对下面每条记忆生成一个事实类问题（问记忆中的关键事实：做法/结论/机制/\
+             数字/关系），answer 为该事实的简短答案：\n\n{listing}"
+        )
+    };
+    let raw = call_with_retry(client, &task)
+        .await
+        .map_err(|_| Skip::LlmError)?;
+    let qas = parse_llm_qas(&raw).map_err(|_| Skip::ParseFail)?;
+    let mut out = Vec::new();
+    let mut unknown = 0usize;
+    for qa in qas {
+        let Some(i) = llm_id_to_idx(&qa.id) else {
+            unknown += 1;
+            continue;
+        };
+        if i == 0 || i > batch.len() {
+            unknown += 1;
+            continue;
+        }
+        out.push((batch[i - 1].id.clone(), qa.q, qa.answer));
+    }
+    Ok((out, unknown))
+}
+
+/// 一批 cross-topic 派生调用：送 BATCH_PAIRS 对（甲/乙），收 id→QA
+///（附带越界/无法识别编号的条数——计 UnknownId skip）。
+async fn derive_cross_batch(
+    client: &ChatClient,
+    batch: &[(MemRow, MemRow)],
+) -> Result<(Vec<(Vec<String>, String, String)>, usize), Skip> {
+    let listing = batch
+        .iter()
+        .enumerate()
+        .map(|(i, (a, b))| {
+            format!(
+                "第{}对：\n甲：{}\n\n乙：{}",
+                i + 1,
+                plain_brief(a),
+                plain_brief(b)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let task = format!(
+        "下面是若干对来自不同工作主题的记忆。针对每对生成一个跨主题关联问题：\
+         问题需要同时用到两条记忆的信息才能回答（如两者在同一事项上的异同、\
+         关联或互补），answer 简短包含两源要点（50 字以内）。\
+         输出的 id 填对序号（第1对填 1，第2对填 2）：\n\n{listing}"
+    );
+    let raw = call_with_retry(client, &task)
+        .await
+        .map_err(|_| Skip::LlmError)?;
+    let qas = parse_llm_qas(&raw).map_err(|_| Skip::ParseFail)?;
+    let mut out = Vec::new();
+    let mut unknown = 0usize;
+    for qa in qas {
+        let Some(i) = llm_id_to_idx(&qa.id) else {
+            unknown += 1;
+            continue;
+        };
+        if i == 0 || i > batch.len() {
+            unknown += 1;
+            continue;
+        }
+        let (a, b) = &batch[i - 1];
+        out.push((vec![a.id.clone(), b.id.clone()], qa.q, qa.answer));
+    }
+    Ok((out, unknown))
+}
+
+/// 单次 chat 调用 + 一次重试（瞬时网络/限流；再失败由调用方计 skip）。
+async fn call_with_retry(client: &ChatClient, task: &str) -> Result<String> {
+    let mut last = None;
+    for _ in 0..=LLM_RETRIES {
+        match client.complete(DERIVE_SYSTEM, task, GEN_MAX_TOKENS).await {
+            Ok(s) => return Ok(s),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap())
+}
+
+/// 派生统计（skip 按原因计数，stderr 汇总）。
+#[derive(Default)]
+struct DeriveStats {
+    kept: usize,
+    skips: BTreeMap<String, usize>,
+    calls: usize,
+}
+
+impl DeriveStats {
+    fn skip(&mut self, reason: Skip) {
+        *self.skips.entry(reason.key()).or_insert(0) += 1;
+    }
+}
+
+/// chat 配置（env 覆盖，缺省本机 omlx 开发端点——同 devlog-bootstrap）。
+fn chat_cfg_from_env() -> ChatCfg {
+    let env_or = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
+    ChatCfg {
+        base_url: env_or("LINGTAI_DEVQA_CHAT_URL", "http://127.0.0.1:8002/v1"),
+        model: env_or("LINGTAI_DEVQA_CHAT_MODEL", "Qwen3.6-35B-A3B-4bit"),
+        api_key: Some(env_or("LINGTAI_DEVQA_CHAT_KEY", "hd123*pos")),
+        enable_thinking: Some(false),
+    }
+}
+
+// ---- main ----
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 4 || args.len() > 5 {
+        bail!(
+            "用法：cargo run -p lingtai-cli --example generate_devqa -- \
+             <lingtai.db> <seed.json> <out.json> [seed-map.json]（口径见文件头注释）"
+        );
+    }
+    let offline = std::env::var("LINGTAI_DEVQA_OFFLINE").ok().as_deref() == Some("1");
+    let limit = std::env::var("LINGTAI_DEVQA_LIMIT")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok());
+    let (t_temporal, t_fact, t_cross) = match limit {
+        Some(n) => (
+            n.min(TARGET_TEMPORAL),
+            n.min(TARGET_FACT),
+            n.min(TARGET_CROSS),
+        ),
+        None => (TARGET_TEMPORAL, TARGET_FACT, TARGET_CROSS),
+    };
+
+    let rows = load_memories(Path::new(&args[1]))?;
+    eprintln!(
+        "loaded {} memories (active {} / archived-or-conflict {}) from {}",
+        rows.len(),
+        rows.iter().filter(|r| r.status == "active").count(),
+        rows.iter().filter(|r| !r.searchable()).count(),
+        args[1]
+    );
+
+    // queries 顺序：seed 透传在前（可溯），派生按 temporal/fact/cross 追加
+    let mut queries: Vec<QueryOut> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    // ---- seed 透传 ----
+    let seed_raw = std::fs::read_to_string(&args[2])
+        .with_context(|| format!("读取 seed 文件失败：{}", args[2]))?;
+    let seeds: Vec<SeedQ> = serde_json::from_str(&seed_raw)
+        .with_context(|| format!("解析 seed 文件失败（{}）", args[2]))?;
+    let mut seed_dropped = 0usize;
+    for s in &seeds {
+        let gold = seed_gold(s, &rows);
+        if gold.is_empty() {
+            seed_dropped += 1;
+            eprintln!("seed dropped (no corpus gold): {}", s.q);
+            continue;
+        }
+        seen.insert(s.q.trim().to_string());
+        queries.push(QueryOut {
+            q: s.q.clone(),
+            gold,
+            answer: Some(s.answer.clone()),
+            subset: s.subset.clone(),
+        });
+    }
+
+    // ---- LLM 派生 ----
+    let mut temporal_stats = DeriveStats::default();
+    let mut fact_stats = DeriveStats::default();
+    let mut cross_stats = DeriveStats::default();
+    if !offline && (t_temporal > 0 || t_fact > 0 || t_cross > 0) {
+        let cfg = chat_cfg_from_env();
+        let client = ChatClient::new(&cfg).context("构造派生 chat 客户端失败")?;
+        let rt = tokio::runtime::Runtime::new()?;
+        rt.block_on(async {
+            // temporal 候选双池：严格时间表述（问何时/几点）优先，缺口由
+            // 顺序/里程碑语义池补（问哪个阶段/先后——蒸馏正文几乎不带显式
+            // 日期，见 has_order_expr 口径注记）。各自 2× 目标余量 stride。
+            let candidates: Vec<MemRow> = rows
+                .iter()
+                .filter(|r| r.searchable() && r.body.chars().count() >= MIN_BODY_CHARS)
+                .cloned()
+                .collect();
+            let strict_pool: Vec<MemRow> = candidates
+                .iter()
+                .filter(|r| has_time_expr(&r.text()))
+                .cloned()
+                .collect();
+            let order_pool: Vec<MemRow> = candidates
+                .iter()
+                .filter(|r| !has_time_expr(&r.text()) && has_order_expr(&r.text()))
+                .cloned()
+                .collect();
+            eprintln!(
+                "temporal pools: strict {} / order-semantic {}",
+                strict_pool.len(),
+                order_pool.len()
+            );
+            let kept_strict = derive_memory_kind(
+                &client,
+                SUBSET_TEMPORAL,
+                false,
+                stride_sample(strict_pool, t_temporal * 2),
+                t_temporal,
+                &mut queries,
+                &mut seen,
+                &mut temporal_stats,
+            )
+            .await;
+            if kept_strict < t_temporal {
+                derive_memory_kind(
+                    &client,
+                    SUBSET_TEMPORAL,
+                    true,
+                    stride_sample(order_pool, (t_temporal - kept_strict) * 2),
+                    t_temporal - kept_strict,
+                    &mut queries,
+                    &mut seen,
+                    &mut temporal_stats,
+                )
+                .await;
+            }
+
+            let fact_pool: Vec<MemRow> = rows
+                .iter()
+                .filter(|r| r.searchable() && r.body.chars().count() >= MIN_BODY_CHARS)
+                .cloned()
+                .collect();
+            derive_memory_kind(
+                &client,
+                SUBSET_FACT,
+                false,
+                stride_sample(fact_pool, t_fact * 2),
+                t_fact,
+                &mut queries,
+                &mut seen,
+                &mut fact_stats,
+            )
+            .await;
+
+            let pairs = cross_pairs(&rows, t_cross * 2);
+            derive_cross_kind(
+                &client,
+                pairs,
+                t_cross,
+                &mut queries,
+                &mut seen,
+                &mut cross_stats,
+            )
+            .await;
+        });
+    }
+
+    // ---- 输出 ----
+    let dataset = DatasetOut {
+        memories: rows
+            .iter()
+            .map(|r| MemoryOut {
+                id: r.id.clone(),
+                title: r.title.clone(),
+                body: r.body.clone(),
+                tags: r.tags.clone(),
+            })
+            .collect(),
+        queries: queries.clone(),
+    };
+    let out = serde_json::to_string_pretty(&dataset)? + "\n";
+    std::fs::write(&args[3], out).with_context(|| format!("写入 {}", args[3]))?;
+    if args.len() == 5 {
+        let map = SeedMapOut {
+            memories: rows.len(),
+            ids: rows.iter().map(|r| r.id.clone()).collect(),
+        };
+        let m = serde_json::to_string_pretty(&map)? + "\n";
+        std::fs::write(&args[4], m).with_context(|| format!("写入 {}", args[4]))?;
+        eprintln!(
+            "seed-map: {} memories — 拷进评测 --data-dir 改名 eval-seed-map.json",
+            rows.len()
+        );
+    }
+
+    // ---- stderr 汇总（stdout 不占——数据通道纪律） ----
+    eprintln!(
+        "seed: {}/{} kept ({} dropped, no corpus gold)",
+        seeds.len() - seed_dropped,
+        seeds.len(),
+        seed_dropped
+    );
+    for (name, st) in [
+        (SUBSET_TEMPORAL, &temporal_stats),
+        (SUBSET_FACT, &fact_stats),
+        (SUBSET_CROSS, &cross_stats),
+    ] {
+        let skips = st
+            .skips
+            .iter()
+            .map(|(k, n)| format!("{k}={n}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        eprintln!(
+            "derive {name}: kept {} calls {} {}",
+            st.kept, st.calls, skips
+        );
+    }
+    eprintln!("subsets: {:?}", subset_counts(&queries));
+    eprintln!(
+        "written {} ({} memories / {} queries)",
+        args[3],
+        rows.len(),
+        queries.len()
+    );
+    Ok(())
+}
+
+/// temporal/fact 派生主循环：按批请求直到达标或候选耗尽（返回 kept——
+/// temporal 双池接力时缺口交给顺序语义池补）。
+#[allow(clippy::too_many_arguments)]
+async fn derive_memory_kind(
+    client: &ChatClient,
+    subset: &str,
+    order_mode: bool,
+    pool: Vec<MemRow>,
+    target: usize,
+    queries: &mut Vec<QueryOut>,
+    seen: &mut HashSet<String>,
+    stats: &mut DeriveStats,
+) -> usize {
+    let mut kept = 0usize;
+    for batch in pool.chunks(BATCH_MEMORIES) {
+        if kept >= target {
+            break;
+        }
+        stats.calls += 1;
+        let (qas, unknown) = match derive_memory_batch(client, subset, order_mode, batch).await {
+            Ok(q) => q,
+            Err(skip) => {
+                stats.skip(skip);
+                continue;
+            }
+        };
+        for _ in 0..unknown {
+            stats.skip(Skip::UnknownId);
+        }
+        for (gold_id, q, answer) in qas {
+            match validate_derived(subset, order_mode, &q, &answer, seen) {
+                Ok(()) => {
+                    seen.insert(q.trim().to_string());
+                    queries.push(QueryOut {
+                        q,
+                        gold: vec![gold_id],
+                        answer: Some(answer),
+                        subset: subset.to_string(),
+                    });
+                    kept += 1;
+                    if kept >= target {
+                        break;
+                    }
+                }
+                Err(reason) => stats.skip(reason),
+            }
+        }
+        let mode = if subset == SUBSET_TEMPORAL && order_mode {
+            "（order）"
+        } else {
+            ""
+        };
+        eprintln!(
+            "derive {subset}{mode}: {kept}/{target} (call {})",
+            stats.calls
+        );
+    }
+    stats.kept += kept;
+    kept
+}
+
+/// cross-topic 派生主循环。
+async fn derive_cross_kind(
+    client: &ChatClient,
+    pairs: Vec<(MemRow, MemRow)>,
+    target: usize,
+    queries: &mut Vec<QueryOut>,
+    seen: &mut HashSet<String>,
+    stats: &mut DeriveStats,
+) {
+    let mut kept = 0usize;
+    for batch in pairs.chunks(BATCH_PAIRS) {
+        if kept >= target {
+            break;
+        }
+        stats.calls += 1;
+        let (qas, unknown) = match derive_cross_batch(client, batch).await {
+            Ok(q) => q,
+            Err(skip) => {
+                stats.skip(skip);
+                continue;
+            }
+        };
+        for _ in 0..unknown {
+            stats.skip(Skip::UnknownId);
+        }
+        for (gold, q, answer) in qas {
+            match validate_derived(SUBSET_CROSS, false, &q, &answer, seen) {
+                Ok(()) => {
+                    seen.insert(q.trim().to_string());
+                    queries.push(QueryOut {
+                        q,
+                        gold,
+                        answer: Some(answer),
+                        subset: SUBSET_CROSS.to_string(),
+                    });
+                    kept += 1;
+                    if kept >= target {
+                        break;
+                    }
+                }
+                Err(reason) => stats.skip(reason),
+            }
+        }
+        eprintln!("derive cross-topic: {kept}/{target} (call {})", stats.calls);
+    }
+    stats.kept = kept;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &str, status: &str, title: Option<&str>, body: &str) -> MemRow {
+        MemRow {
+            id: id.to_string(),
+            status: status.to_string(),
+            title: title.map(str::to_string),
+            body: body.to_string(),
+            tags: vec![],
+            sources: vec![],
+        }
+    }
+
+    // ---- 脱敏复核 ----
+
+    #[test]
+    fn redact_detects_credential_shapes() {
+        assert_eq!(redact_hit("端点密钥 hd123*pos 泄漏"), Some("omlx-key"));
+        assert_eq!(redact_hit("key sk-abc123def456ghi"), Some("api-key"));
+        assert_eq!(redact_hit("Bearer AbCdEfGh12345678"), Some("bearer"));
+        assert_eq!(
+            redact_hit("postgresql://lingtai:secretpw@127.0.0.1:15432/db"),
+            Some("dsn-password")
+        );
+        assert_eq!(redact_hit("AKIAIOSFODNN7EXAMPLE"), Some("aws-akid"));
+        assert_eq!(redact_hit("eyJhbGciOi.eyJzdWIi.SflKxwRJ"), Some("jwt"));
+        assert_eq!(redact_hit("普通工程文本，无凭据 2026-11-22"), None);
+    }
+
+    // ---- 时间语义 ----
+
+    #[test]
+    fn time_expr_detection() {
+        assert!(has_time_expr("2026-11-21 批准了四层 spec"));
+        assert!(has_time_expr("11月15日上线"));
+        assert!(has_time_expr("凌晨两点部署"));
+        assert!(has_time_expr("上周完成 M30 评审"));
+        assert!(has_time_expr("周三例会同步"));
+        assert!(has_time_expr("18:30 收敛"));
+        assert!(has_time_expr("18：30 收敛（全角冒号也是时间）"));
+        assert!(!has_time_expr("普通的架构事实，没有时间"));
+        // 地址:端口 / URL 不是时间（小样本实测教训：端点形态误判 temporal）
+        assert!(!has_time_expr(
+            "OpenAI 兼容端点（http://127.0.0.1:8002/v1）"
+        ));
+        assert!(!has_time_expr("监听 127.0.0.1:8421/mcp 的双传输网关"));
+        assert!(!has_time_expr("连 postgres@localhost:15432 建库"));
+    }
+
+    #[test]
+    fn q_syntax_trap_only_ascii_forms() {
+        assert!(q_syntax_trap("lt:t: 指针怎么解析"));
+        assert!(q_syntax_trap("10:30 发生了什么"));
+        assert!(q_syntax_trap("W6 (meta) 臂不进缺省的决定"));
+        assert!(q_syntax_trap("Known issues (M2) 唯一条目"));
+        assert!(!q_syntax_trap("何时完成的？全角「：（）」不算"));
+    }
+
+    #[test]
+    fn order_expr_detection_for_temporal_widening() {
+        // 蒸馏正文的时间轴事实主要形态（扩池口径，见 has_order_expr 注记）
+        assert!(has_order_expr("M30 推翻了升级永不自动生效的裁定"));
+        assert!(has_order_expr("自 M12 起改为双写落账"));
+        assert!(has_order_expr("先做基线再上 rerank，最终两者合臂"));
+        assert!(has_order_expr("这是该项目最重要的里程碑之一"));
+        // 普通事实文本不含时间语义
+        assert!(!has_order_expr("hybrid_recall 缺省值为 30，上限钳制 200"));
+        // temporal order 模式的 answer 校验形态
+        assert!(has_order_expr("M12"));
+        assert!(has_order_expr("在 M30 之后"));
+        assert!(!has_order_expr("三十条记忆"));
+    }
+
+    // ---- seed 透传 + gold 匹配 ----
+
+    #[test]
+    fn seed_gold_scores_and_thresholds() {
+        let rows = vec![
+            row(
+                "m1",
+                "active",
+                Some("Hybrid Recall 缺省"),
+                "hybrid_recall 缺省值为 30，经 A 组实证背书，上限钳制 200。",
+            ),
+            row(
+                "m2",
+                "active",
+                Some("又一处缺省值记载"),
+                "hybrid_recall 缺省 30，有过滤分支时 CAP 200。",
+            ),
+            row("m3", "active", None, "完全无关的正文：备份策略快照。"),
+            row(
+                "m4",
+                "archived",
+                Some("archived 的同事实行"),
+                "hybrid_recall 缺省值为 30（已归档，检索不可见）。",
+            ),
+        ];
+        let seed = SeedQ {
+            q: "LingTai 检索的 HYBRID_RECALL 缺省值是多少？".to_string(),
+            answer: "30".to_string(),
+            subset: "fact".to_string(),
+        };
+        let gold = seed_gold(&seed, &rows);
+        // 命中 m1/m2、不含 archived m4、不含无关 m3
+        assert!(gold.contains(&"m1".to_string()));
+        assert!(gold.contains(&"m2".to_string()));
+        assert!(!gold.contains(&"m3".to_string()));
+        assert!(!gold.contains(&"m4".to_string()), "archived 不进 gold");
+    }
+
+    #[test]
+    fn seed_gold_empty_when_no_match() {
+        let rows = vec![row("m1", "active", None, "无关正文")];
+        let seed = SeedQ {
+            q: "完全无关的问题？".to_string(),
+            answer: "某答案".to_string(),
+            subset: "fact".to_string(),
+        };
+        assert!(seed_gold(&seed, &rows).is_empty());
+    }
+
+    // ---- 输出格式 ----
+
+    #[test]
+    fn dataset_wire_shape() {
+        let rows = vec![
+            row(
+                "m1",
+                "active",
+                Some("标题甲"),
+                "正文甲足够长用来问事实问题。",
+            ),
+            row("m2", "archived", None, "正文乙：归档行也在镜像里。"),
+        ];
+        let dataset = DatasetOut {
+            memories: rows
+                .iter()
+                .map(|r| MemoryOut {
+                    id: r.id.clone(),
+                    title: r.title.clone(),
+                    body: r.body.clone(),
+                    tags: r.tags.clone(),
+                })
+                .collect(),
+            queries: vec![QueryOut {
+                q: "问句？".to_string(),
+                gold: vec!["m1".to_string()],
+                answer: Some("答案".to_string()),
+                subset: "fact".to_string(),
+            }],
+        };
+        let v: serde_json::Value = serde_json::to_value(&dataset).unwrap();
+        let mems = v["memories"].as_array().unwrap();
+        assert_eq!(mems.len(), 2, "镜像含 archived 行（COUNT(*) 口径）");
+        assert_eq!(mems[0]["id"], "m1");
+        assert_eq!(mems[0]["title"], "标题甲");
+        assert_eq!(mems[1]["title"], serde_json::Value::Null, "无 title 键");
+        let q = &v["queries"][0];
+        for key in ["q", "gold", "answer", "subset"] {
+            assert!(q.get(key).is_some(), "queries 键 {key} 在场");
+        }
+        assert_eq!(q["gold"].as_array().unwrap().len(), 1);
+        // gold 引用可解析（loader 的悬空 gold 拒绝面对齐）
+        let ids: HashSet<&str> = mems.iter().map(|m| m["id"].as_str().unwrap()).collect();
+        for g in q["gold"].as_array().unwrap() {
+            assert!(ids.contains(g.as_str().unwrap()), "gold 悬空：{g}");
+        }
+    }
+
+    #[test]
+    fn seed_map_wire_matches_mirror_order() {
+        let rows = vec![row("b", "active", None, "x"), row("a", "active", None, "y")];
+        let map = SeedMapOut {
+            memories: rows.len(),
+            ids: rows.iter().map(|r| r.id.clone()).collect(),
+        };
+        let v: serde_json::Value = serde_json::to_value(&map).unwrap();
+        assert_eq!(v["memories"], 2);
+        assert_eq!(v["ids"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            v["ids"][0], "b",
+            "与镜像同序（load_memories 的 ORDER BY id 由调用方保证）"
+        );
+    }
+
+    // ---- subset 配比计数 ----
+
+    #[test]
+    fn subset_counts_first_seen_order() {
+        let qs: Vec<QueryOut> = ["fact", "temporal", "fact", "cross-topic", "fact"]
+            .iter()
+            .map(|s| QueryOut {
+                q: format!("q{s}"),
+                gold: vec!["m".to_string()],
+                answer: Some("a".to_string()),
+                subset: s.to_string(),
+            })
+            .collect();
+        assert_eq!(
+            subset_counts(&qs),
+            vec![
+                ("fact".to_string(), 3),
+                ("temporal".to_string(), 1),
+                ("cross-topic".to_string(), 1),
+            ]
+        );
+    }
+
+    // ---- LLM 输出解析 ----
+
+    #[test]
+    fn llm_id_flexible_forms() {
+        assert_eq!(llm_id_to_idx(&serde_json::json!(2)), Some(2));
+        assert_eq!(llm_id_to_idx(&serde_json::json!("3")), Some(3));
+        assert_eq!(llm_id_to_idx(&serde_json::json!("第1对")), Some(1));
+        assert_eq!(llm_id_to_idx(&serde_json::json!("对 2")), Some(2));
+        assert_eq!(llm_id_to_idx(&serde_json::json!("甲")), None);
+        assert_eq!(llm_id_to_idx(&serde_json::json!(null)), None);
+    }
+
+    #[test]
+    fn parse_llm_qas_tolerates_fences_and_prose() {
+        let plain = r#"[{"id":1,"q":"何时批准？","answer":"2026-11-21"}]"#;
+        assert_eq!(parse_llm_qas(plain).unwrap().len(), 1);
+        let fenced = "```json\n[{\"id\":\"2\",\"q\":\"几件工具？\",\"answer\":\"五件\"}]\n```";
+        let got = parse_llm_qas(fenced).unwrap();
+        assert_eq!(got[0].q, "几件工具？");
+        let prose = r#"好的，以下是生成的问答对：
+[{"id":1,"q":"Q1","answer":"A1"},{"id":2,"q":"Q2","answer":"A2"}]
+希望符合要求。"#;
+        assert_eq!(parse_llm_qas(prose).unwrap().len(), 2);
+        assert!(parse_llm_qas("完全不是 JSON").is_err());
+        assert!(
+            parse_llm_qas(r#"好了 [{\"id\":1,\"q\":\"Q\""#).is_err(),
+            "数组未闭合"
+        );
+    }
+
+    // ---- 派生校验 ----
+
+    #[test]
+    fn validate_derived_rejects_each_skip_class() {
+        let mut seen = HashSet::new();
+        seen.insert("已存在的问题？".to_string());
+        // 正常通过
+        assert!(validate_derived(SUBSET_FACT, false, "缺省值是多少？", "30", &seen).is_ok());
+        // 空
+        assert_eq!(
+            validate_derived(SUBSET_FACT, false, "  ", "30", &seen),
+            Err(Skip::Empty)
+        );
+        // 答案泄露进问题
+        assert_eq!(
+            validate_derived(SUBSET_FACT, false, "缺省值是 30 吗？", "30", &seen),
+            Err(Skip::AnswerLeak)
+        );
+        // tantivy 语法陷阱（ASCII 冒号）
+        assert_eq!(
+            validate_derived(
+                SUBSET_FACT,
+                false,
+                "lt:t: 指针什么含义？",
+                "transcript 指针",
+                &seen
+            ),
+            Err(Skip::SyntaxTrap)
+        );
+        // temporal 类 answer 无时间表述
+        assert_eq!(
+            validate_derived(SUBSET_TEMPORAL, false, "何时批准的？", "上个迭代", &seen),
+            Err(Skip::NotTemporal)
+        );
+        assert!(
+            validate_derived(SUBSET_TEMPORAL, false, "何时批准的？", "2026-11-21", &seen).is_ok()
+        );
+        // 过长
+        assert_eq!(
+            validate_derived(
+                SUBSET_FACT,
+                false,
+                "问？",
+                &"长".repeat(MAX_ANSWER_CHARS + 1),
+                &seen
+            ),
+            Err(Skip::TooLong)
+        );
+        // 重复
+        assert_eq!(
+            validate_derived(SUBSET_FACT, false, "已存在的问题？", "x", &seen),
+            Err(Skip::Duplicate)
+        );
+        // 脱敏
+        assert_eq!(
+            validate_derived(SUBSET_FACT, false, "密钥是什么？", "hd123*pos", &seen),
+            Err(Skip::Redact("omlx-key"))
+        );
+    }
+
+    // ---- 候选选择 ----
+
+    #[test]
+    fn stride_sample_spreads_and_passthrough() {
+        let pool: Vec<usize> = (0..100).collect();
+        let got = stride_sample(pool.clone(), 10);
+        assert_eq!(got.len(), 10);
+        assert_eq!(got[0], 0, "保序且从头覆盖");
+        assert!(got.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(stride_sample(pool.clone(), 200), pool, "池小原样返回");
+    }
+
+    #[test]
+    fn cross_pairs_require_distinct_sessions() {
+        // 正文 ≥ MIN_BODY_CHARS（候选池过滤面），否则池空配不出对
+        let mk = |id: &str, sess: &str, body: &str| MemRow {
+            sources: vec![format!("lt:t:claude-code:{sess}-w001:ab12")],
+            ..row(id, "active", None, body)
+        };
+        let rows = vec![
+            mk(
+                "a",
+                "sess-1",
+                "数据库连接池治理的实践记录：压测显示并发余量不足，扩容并调大池上限。",
+            ),
+            mk(
+                "b",
+                "sess-1",
+                "同会话另一条：连接池参数调优后，排队时长显著下降，压测结论归档。",
+            ),
+            mk(
+                "c",
+                "sess-2",
+                "前端组件库的图标规范与命名约定：统一尺寸栅格与导出流程，减少视觉漂移。",
+            ),
+            mk(
+                "d",
+                "sess-2",
+                "图标库版本升级注意事项：废弃图标清单先行公告，迁移脚本配套发布。",
+            ),
+        ];
+        let pairs = cross_pairs(&rows, 4);
+        assert!(!pairs.is_empty());
+        for (a, b) in &pairs {
+            assert_ne!(a.session_key(), b.session_key(), "跨会话才配对");
+        }
+    }
+
+    #[test]
+    fn session_key_strips_window_and_hash() {
+        let r = row("m", "active", None, "x");
+        let r = MemRow {
+            sources: vec![
+                "lt:t:claude-code:015b050c-0480-41f6-9a8e-ff4cd8da57c2-w007:310107b7".to_string(),
+            ],
+            ..r
+        };
+        assert_eq!(
+            r.session_key(),
+            "claude-code:015b050c-0480-41f6-9a8e-ff4cd8da57c2"
+        );
+    }
+}
