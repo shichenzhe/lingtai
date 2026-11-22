@@ -41,7 +41,8 @@ struct SearchResponse {
 /// truncated, pointer_hash?}`——元信息键 serde 默认忽略；回溯聚合消费
 /// status/content/truncated/pointer_hash——truncated 必须取端点标记：端点
 /// 已按 24k 截断的内容恰为 24000 字符，本地 `> 24000` 重算恒 false，丢标记
-/// 会让 Agent 误以为拿到全文）。非法 status / 缺 content 等契约漂移在
+/// 会让 Agent 误以为拿到全文；M35 起 eval qa-context-date 另消费 `at`
+/// （事件时间——行在场即有）。非法 status / 缺 content 等契约漂移在
 /// [`RestBackend::trace_pointer`] 处 bail。
 #[derive(serde::Deserialize)]
 struct TranscriptView {
@@ -52,6 +53,8 @@ struct TranscriptView {
     truncated: bool,
     #[serde(default)]
     pointer_hash: Option<String>,
+    #[serde(default)]
+    at: Option<String>,
 }
 
 /// 客户端鉴权头统一收口（M8-T2，CLI 各命令共用）：token 非空（trim 后）→
@@ -192,6 +195,48 @@ impl RestBackend {
                     ),
                 })
             }
+        }
+    }
+
+    /// （M35 Task 1）单指针的**事件时间**回溯：与 [`Self::trace_pointer`]
+    /// 同一 T2 端点（GET `/api/transcripts/{urlencoded 指针}?owner=`——
+    /// eval qa-context-date 的日期源：eval 检索走 serve，回溯同走 serve
+    /// 最同源，同 base 同鉴权），只取 `at` 不取正文：
+    /// - 200 且行在场（exact / changed——changed 取**在场最新行**的 `at`，
+    ///   事件时间随在场行走）→ `Ok(Some(at 原样))`；
+    /// - 200 missing / **404**（owner 门 / 行级守卫——他人 owner 与无行
+    ///   同义不区分）→ `Ok(None)`；
+    /// - 其余非 2xx / 解码失败 / 非法 status → `Err` 硬失败（调用方 eval
+    ///   侧与检索 5xx 同口径：自起 serve 的 5xx 是自身缺陷，静默吞掉
+    ///   反而掩盖回归）。
+    pub async fn transcript_at(&self, pointer: &str, owner: &str) -> Result<Option<String>> {
+        let path = format!("/api/transcripts/{}", encode_path_segment(pointer));
+        let mut url = self
+            .base
+            .join(&path)
+            .with_context(|| format!("join {path}"))?;
+        url.query_pairs_mut().append_pair("owner", owner);
+        let resp = self
+            .http()
+            .get(url)
+            .send()
+            .await
+            .with_context(|| format!("GET {path}"))?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            let (status, body) = read_err(resp).await;
+            bail!("GET {path} failed: {status}: {body}");
+        }
+        let v = resp
+            .json::<TranscriptView>()
+            .await
+            .with_context(|| format!("decode {path} response"))?;
+        match v.status.as_str() {
+            "exact" | "changed" => Ok(v.at),
+            "missing" => Ok(None),
+            status => bail!("decode {path} response: unexpected status {status:?}"),
         }
     }
 
@@ -410,5 +455,135 @@ impl MemoryBackend for RestBackend {
             Some(mem) => self.source_of(&mem).await.map(Some),
             None => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn backend(server: &MockServer) -> RestBackend {
+        RestBackend {
+            base: reqwest::Url::parse(&server.uri()).unwrap(),
+            auth_token: None,
+        }
+    }
+
+    /// transcript_at 三态 + 错误面：exact/changed 取在场行 `at`；missing /
+    /// 404 → None；5xx / 非法 status → Err。顺带锁请求形状（owner 查询参
+    /// + 指针 URL 编码进路径段——`:` 不得裸进 path）。
+    #[tokio::test]
+    async fn transcript_at_maps_endpoint_states() {
+        let server = MockServer::start().await;
+        let ptr = "lt:t:mac-1:s-1:0123456789abcdef";
+        Mock::given(method("GET"))
+            .and(path(
+                "/api/transcripts/lt%3At%3Amac-1%3As-1%3A0123456789abcdef",
+            ))
+            .and(query_param("owner", "default"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "exact", "id": "01JDR", "owner": "default",
+                "machine": "mac-1", "project": "p", "session_id": "s-1",
+                "agent": "claude-code", "at": "2026-03-15T09:00:00Z",
+                "content": "原文", "truncated": false
+            })))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            backend(&server)
+                .transcript_at(ptr, "default")
+                .await
+                .unwrap(),
+            Some("2026-03-15T09:00:00Z".to_string()),
+            "exact → 在场行 at 原样"
+        );
+
+        // changed：取当前最新行的 at（事件时间随在场行走）
+        let server2 = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/api/transcripts/lt%3At%3Amac-1%3As-1%3A0123456789abcdef",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "changed", "at": "2026-04-01T00:00:00Z",
+                "content": "重写后原文", "truncated": false,
+                "pointer_hash": "0123456789abcdef"
+            })))
+            .mount(&server2)
+            .await;
+        assert_eq!(
+            backend(&server2)
+                .transcript_at(ptr, "default")
+                .await
+                .unwrap(),
+            Some("2026-04-01T00:00:00Z".to_string()),
+            "changed → 当前行 at"
+        );
+
+        // missing（200 + status=missing）→ None；404（owner 门）→ None
+        for body in [
+            serde_json::json!({"status": "missing"}),
+            serde_json::json!({"error": "transcript not found"}),
+        ] {
+            let server3 = MockServer::start().await;
+            let status = if body.get("status").is_some() {
+                200
+            } else {
+                404
+            };
+            Mock::given(method("GET"))
+                .and(path(
+                    "/api/transcripts/lt%3At%3Amac-1%3As-1%3A0123456789abcdef",
+                ))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .mount(&server3)
+                .await;
+            assert_eq!(
+                backend(&server3)
+                    .transcript_at(ptr, "default")
+                    .await
+                    .unwrap(),
+                None,
+                "missing/404 → None（不猜日期）"
+            );
+        }
+
+        // 5xx → Err（eval 侧硬失败口径：自起 serve 的 5xx 是自身缺陷）
+        let server4 = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/api/transcripts/lt%3At%3Amac-1%3As-1%3A0123456789abcdef",
+            ))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server4)
+            .await;
+        assert!(
+            backend(&server4)
+                .transcript_at(ptr, "default")
+                .await
+                .is_err(),
+            "5xx 硬失败"
+        );
+
+        // 非法 status（契约漂移）→ Err
+        let server5 = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/api/transcripts/lt%3At%3Amac-1%3As-1%3A0123456789abcdef",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"status": "weird"})),
+            )
+            .mount(&server5)
+            .await;
+        assert!(
+            backend(&server5)
+                .transcript_at(ptr, "default")
+                .await
+                .is_err(),
+            "非法 status 硬失败"
+        );
     }
 }

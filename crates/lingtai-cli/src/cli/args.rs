@@ -184,10 +184,13 @@ pub enum Command {
         /// LOCOMO temporal 类单列；无 subset 查询不进桶）——随本旗标恒出
         #[arg(long)]
         qa_judge: bool,
-        /// QA 上下文日期前缀（M33：--qa-judge 的生成上下文每条检索命中
-        /// 前缀 [YYYY-MM-DD]（命中 modified_at 日期面）；仅控制日期前缀，
-        /// by_subset 分层随 --qa-judge 恒出不受本旗标影响（R-M33-5）；
-        /// 仅 --qa-judge 开时生效，缺省关 = 零漂移）
+        /// QA 上下文日期前缀（M33 引入；M35 起日期源 = 事件时间）：--
+        /// qa-judge 的生成上下文每条检索命中前缀 [YYYY-MM-DD]——顺命中
+        /// sources 首个 lt:t: 指针经被测 serve 回溯 transcript at 的日期面；
+        /// 无指针/回溯 missing/owner 反解失败 → 该条无前缀（不猜日期）+
+        /// stderr 计数行；仅控制日期前缀，by_subset 分层随 --qa-judge 恒出
+        /// 不受本旗标影响（R-M33-5）；仅 --qa-judge 开时生效，缺省关 =
+        /// 零漂移（零回溯调用）
         #[arg(long)]
         qa_context_date: bool,
     },

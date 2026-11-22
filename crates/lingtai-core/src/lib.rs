@@ -134,9 +134,10 @@ pub struct Lingtai {
     rerank_top: RwLock<usize>,
     /// rerank 精排文本上下文开关（M27 W6，`[search] rerank_context`）：
     /// 缺省 false = 精排文本 = [`Self::embed_text`] 产出（现状逐字节
-    /// 零漂移）；true 时精排文本追加 `\n[创建日期] tags: …`（[`Self::
-    /// rerank_text`]——LOCOMO 实证 reranker 无时间元数据即无从判时序
-    /// 新旧）。serve 启动注入。
+    /// 零漂移）；true 时精排文本追加 `\n[YYYY-MM-DD] tags: …`（日期源
+    /// M35 起为**事件时间**——[`Self::event_date_of`] 回溯记忆 `lt:t:`
+    /// 指针的 transcript `at`，非记忆行时间；LOCOMO 实证 reranker 无
+    /// 时间元数据即无从判时序新旧）。serve 启动注入。
     rerank_meta: RwLock<bool>,
     /// 查询改写双路开关（M27 W3，`[search] query_rewrite_roads`）：缺省
     /// false = 向量路嵌入输入保持原查询（M17 现状逐字节零漂移）；true
@@ -649,8 +650,10 @@ impl Lingtai {
 
     /// 注入 rerank 精排文本上下文开关（M27 W6，`[search]
     /// rerank_context`；缺省 false = 精排文本为嵌入文本形态，现状
-    /// 逐字节零漂移）。true 时精排文本追加 `\n[创建日期] tags: …`
-    /// （[`Self::rerank_text`] 消费点分派；嵌入写入格式不动——改它使
+    /// 逐字节零漂移）。true 时精排文本追加 `\n[YYYY-MM-DD] tags: …`
+    ///（M35 起日期 = [`Self::event_date_of`] 回溯 transcript `at` 的事件
+    /// 时间；无指针/回溯 missing → 无日期段，不回落行时间——
+    /// [`Self::rerank_text`] 消费点分派；嵌入写入格式不动——改它使
     /// 全库存量向量失效）。
     pub fn set_rerank_meta(&self, on: bool) {
         *self.rerank_meta.write().unwrap() = on;
@@ -759,22 +762,57 @@ impl Lingtai {
         }
     }
 
-    /// 精排文本（M27 W6）：`meta=false` 恒等 [`Self::embed_text`]（缺省
-    /// 现状逐字节零漂移）；`meta=true` 在其后追加 `\n[YYYY-MM-DD]
-    /// tags: a,b`（日期取 `created_at` 前 10 字节，短串取整体不 panic；
-    /// tags 空则止于 `]`）。只供 rerank 消费点分派——嵌入写入格式
-    /// （[`Self::embed_text`]）绝不动，改它使全库存量向量失效。
-    fn rerank_text(m: &Memory, meta: bool) -> String {
+    /// 精排文本（M27 W6；M35 Task 1 日期源事件时间化）：`meta=false` 恒等
+    /// [`Self::embed_text`]（缺省现状逐字节零漂移）；`meta=true` 且事件日期
+    /// 在场时在其后追加 `\n[YYYY-MM-DD] tags: a,b`（**日期只来自
+    /// [`Self::event_date_of`] 回溯的 transcript `at`**——记忆行时间字段
+    /// 不参与；tags 空则止于 `]`）。事件日期 `None`（无指针 / 回溯
+    /// missing / 回溯失败降级）→ **无日期段**：整行不追加、tags 也不挂，
+    /// 不回落行时间（M35 裁定：语义诚实——M33 temporal 实验判负根因即
+    /// 事件时间与行回写时间的两层错位）。只供 rerank 消费点分派——嵌入
+    /// 写入格式（[`Self::embed_text`]）绝不动，改它使全库存量向量失效。
+    fn rerank_text(m: &Memory, meta: bool, event_date: Option<&str>) -> String {
         let base = Self::embed_text(m);
         if !meta {
             return base;
         }
-        let date = m.created_at.get(..10).unwrap_or(m.created_at.as_str());
+        let Some(date) = event_date else {
+            return base;
+        };
         if m.tags.is_empty() {
             format!("{base}\n[{date}]")
         } else {
             format!("{base}\n[{date}] tags: {}", m.tags.join(","))
         }
+    }
+
+    /// （M35 Task 1）记忆的**事件时间**日期面：sources 首个 `lt:t:` 指针
+    /// 经 [`tpointer::resolve_pointer`] 回溯 transcript 行的 `at` 前 10 字符
+    ///（[`tpointer::rfc3339_date_face`] 形状门——畸形不猜日期）。
+    /// - 无 `lt:t:` 指针 → `Ok(None)`；
+    /// - scope 反解不出 owner（team 等非个人 scope，[`tpointer::
+    ///   owner_of_scope`]）→ `Ok(None)` 不回表（R-M31-5 回溯递延口径在
+    ///   检索面的等价物——与 eval qa-context-date / mem_source 同款）；
+    /// - Exact / Changed 都取**在场行的 `at`**（changed = 重捕获后的最新
+    ///   行，事件时间随在场行走；pointer_hash 只对照原文不对照时间）；
+    /// - Missing（含残形指针）→ `Ok(None)`；
+    /// - 底账读失败 → `Err`（调用方降级：warn + 无日期段，不回落行时间）。
+    async fn event_date_of(&self, m: &Memory) -> Result<Option<String>> {
+        let Some(pointer) = m.sources.iter().find(|s| s.starts_with("lt:t:")) else {
+            return Ok(None);
+        };
+        let Some(owner) = crate::tpointer::owner_of_scope(&m.scope) else {
+            return Ok(None);
+        };
+        Ok(
+            match crate::tpointer::resolve_pointer(&*self.store, pointer, owner).await? {
+                crate::tpointer::PointerResolution::Exact(row)
+                | crate::tpointer::PointerResolution::Changed { current: row, .. } => {
+                    crate::tpointer::rfc3339_date_face(&row.at).map(str::to_string)
+                }
+                crate::tpointer::PointerResolution::Missing => None,
+            },
+        )
     }
 
     /// 取 title+\n\n+body 嵌入并 [`StoreBackend::upsert_vector`]。embedder 为
@@ -823,9 +861,11 @@ impl Lingtai {
     ///   改写；改写失败仅 warn 回落原查询。M27 W3（`[search]
     ///   query_rewrite_roads`）缺省 bm25 = 向量路保持原查询（现状零漂移），
     ///   both 时向量路嵌入输入同吃改写产物。
-    /// - M27 W6：`[search] rerank_context = "meta"` 时精排文本在嵌入文本
-    ///   后追加 `\n[创建日期] tags: …`（[`Self::rerank_text`]；缺省
-    ///   plain = 嵌入文本形态零漂移）。
+    /// - M27 W6（M35 日期源事件时间化）：`[search] rerank_context =
+    ///   "meta"` 时精排文本在嵌入文本后追加 `\n[YYYY-MM-DD] tags: …`
+    ///   （日期 = [`Self::event_date_of`] 回溯记忆 `lt:t:` 指针的
+    ///   transcript `at`；无指针 / 回溯 missing / 回溯失败 → 无日期段；
+    ///   [`Self::rerank_text`]；缺省 plain = 嵌入文本形态零漂移）。
     /// - M21（spec §12.17）：`graph_weight > 0`（[`Self::set_graph_weight`]）
     ///   时 RRF 融合后叠加两路命中集的 1 跳邻居第三路（图路 rank 从两路
     ///   快照派生：最高 ranked 端点 + 1）；邻居浮现 fail-closed 过行级
@@ -1210,8 +1250,8 @@ impl Lingtai {
         // 条件精排：仅注入 reranker 时对前 RERANK_TOP 条改写顺序。精排
         // 文本分派（M27 W6，`[search] rerank_context`）：缺省 false =
         // [`Self::embed_text`] 形态（现状逐字节零漂移）；true 追加
-        // `\n[创建日期] tags: …`（[`Self::rerank_text`]——嵌入写入格式
-        // 不动，存量向量不受影响）
+        // `\n[YYYY-MM-DD] tags: …`——日期取 M35 事件时间口径（
+        // [`Self::event_date_of`] 回溯，嵌入写入格式不动，存量向量不受影响）
         if let Some(rr) = reranker {
             let top: Vec<String> = order
                 .iter()
@@ -1220,12 +1260,48 @@ impl Lingtai {
                 .collect();
             if !top.is_empty() {
                 let rerank_meta = *self.rerank_meta.read().unwrap();
+                // M35 Task 1：meta 开时对精排窗（rerank_top ~20）逐记忆回溯
+                // 首个 lt:t: 指针的 transcript at——进程内直调 store 单查
+                // （resolve_pointer：旧格式 PK 回表 / 新格式 owner 唯一索引
+                // 定位，µs-ms 级），相对精排 LLM 调用（百 ms 级）可忽略，
+                // 不建批量口（避免 backend 面膨胀）。回溯失败（底账读错）
+                // warn + 无日期段降级——不回落行时间、不阻断检索（精排是
+                // 序增益件非正确性路径，与 rerank 失败保持加权序同款铁则）
+                let dates: HashMap<String, Option<String>> = if rerank_meta {
+                    let mut d = HashMap::with_capacity(top.len());
+                    for id in &top {
+                        let date = match by_id.get(id.as_str()) {
+                            Some(m) => match self.event_date_of(m).await {
+                                Ok(date) => date,
+                                Err(e) => {
+                                    tracing::warn!(
+                                        error = %e,
+                                        memory_id = %id,
+                                        "rerank date backtrace failed; no date segment"
+                                    );
+                                    None
+                                }
+                            },
+                            None => None,
+                        };
+                        d.insert(id.clone(), date);
+                    }
+                    d
+                } else {
+                    HashMap::new()
+                };
                 let texts: Vec<String> = top
                     .iter()
                     .map(|id| {
                         by_id
                             .get(id.as_str())
-                            .map(|m| Self::rerank_text(m, rerank_meta))
+                            .map(|m| {
+                                Self::rerank_text(
+                                    m,
+                                    rerank_meta,
+                                    dates.get(id).and_then(Option::as_deref),
+                                )
+                            })
                             .unwrap_or_default()
                     })
                     .collect();
@@ -2580,7 +2656,8 @@ mod hybrid_tests {
     // ---- M27：W6/W3/W1 检索校准三键 ----
 
     /// rerank 文本 `meta=false` 恒等 [`Lingtai::embed_text`]（有/无 title
-    /// 两形态逐字节——W6 缺省零漂移锁）。
+    /// 两形态逐字节——W6 缺省零漂移锁；M35 起第三参事件日期在 meta=false
+    /// 下不参与）。
     #[test]
     fn rerank_text_plain_is_embed_text() {
         let mem = |title: Option<&str>| Memory {
@@ -2599,7 +2676,7 @@ mod hybrid_tests {
         };
         for m in [mem(Some("构建约定")), mem(None)] {
             assert_eq!(
-                Lingtai::rerank_text(&m, false),
+                Lingtai::rerank_text(&m, false, Some("2026-03-15")),
                 Lingtai::embed_text(&m),
                 "meta=false 必须逐字节恒等 embed_text（{:.12}… 形态）",
                 m.title.as_deref().unwrap_or("<无标题>")
@@ -2607,11 +2684,13 @@ mod hybrid_tests {
         }
     }
 
-    /// rerank 文本 `meta=true` 追加 `\n[YYYY-MM-DD] tags: a,b`：日期取
-    /// created_at 前 10 字节；tags 空止于 `]`；created_at 短串（<10）取
-    /// 整体不 panic。
+    /// rerank 文本 `meta=true`（M35 事件时间口径）：事件日期 Some → 追加
+    /// `\n[YYYY-MM-DD] tags: a,b`（日期**只**来自 transcript `at` 回溯——
+    /// created_at 行时间不参与）；事件日期 None → **无日期段**（整行不
+    /// 追加，tags 也不挂——回溯失败不回落行时间字段，语义诚实：M33
+    /// temporal 实验判负根因即两层时间错位）。
     #[test]
-    fn rerank_text_meta_appends_created_and_tags() {
+    fn rerank_text_meta_appends_event_date_and_tags() {
         let mem = |tags: Vec<&str>, created_at: &str| Memory {
             id: "m-meta".into(),
             type_: MemoryType::Semantic,
@@ -2627,40 +2706,75 @@ mod hybrid_tests {
             last_accessed_at: None,
         };
         assert_eq!(
-            Lingtai::rerank_text(&mem(vec!["a", "b"], "2026-11-21T08:00:00Z"), true),
-            "T\n\nB\n[2026-11-21] tags: a,b"
+            Lingtai::rerank_text(
+                &mem(vec!["a", "b"], "2026-11-21T08:00:00Z"),
+                true,
+                Some("2026-03-15")
+            ),
+            "T\n\nB\n[2026-03-15] tags: a,b",
+            "日期段 = 事件日期（transcript at），非 created_at"
         );
         // tags 空：止于 `]`，无 " tags:" 尾巴
         assert_eq!(
-            Lingtai::rerank_text(&mem(vec![], "2026-11-21T08:00:00Z"), true),
-            "T\n\nB\n[2026-11-21]"
+            Lingtai::rerank_text(
+                &mem(vec![], "2026-11-21T08:00:00Z"),
+                true,
+                Some("2026-03-15")
+            ),
+            "T\n\nB\n[2026-03-15]"
         );
-        // created_at 短串（<10）：取整体，不 panic
+        // 事件日期 None：无日期段——created_at（2026-11-21）不得回落顶替
+        //（M35 行为变化锁：现状 M27 是 created_at 恒在前缀）
         assert_eq!(
-            Lingtai::rerank_text(&mem(vec!["a"], "2026"), true),
-            "T\n\nB\n[2026] tags: a"
+            Lingtai::rerank_text(&mem(vec!["a"], "2026-11-21T08:00:00Z"), true, None),
+            "T\n\nB",
+            "无事件日期 = 无日期段，不回落行时间"
         );
     }
 
-    /// rerank 精排文本上下文开关贯通（M27 W6，[`Lingtai::set_rerank_meta`]）：
-    /// 缺省 false = 精排请求 texts 为嵌入文本形态（无 `\n[` 上下文行——
-    /// 缺省零漂移锁）；true 后每条 text 追加 `\n[创建日期] tags: …`（含
-    /// "[2026-" 日期前缀），与 [`Lingtai::rerank_text`] 产出逐字节一致。
+    /// rerank 精排文本上下文开关贯通（M27 W6，[`Lingtai::set_rerank_meta`]；
+    /// M35 Task 1 事件时间口径更新）：缺省 false = 精排请求 texts 为嵌入
+    /// 文本形态（无 `\n[` 上下文行——缺省零漂移锁）；true 后每条 text 追加
+    /// `\n[YYYY-MM-DD] tags: …`——日期取记忆 `lt:t:` 指针回溯的 transcript
+    /// `at`（mock 数据补 transcript 行使回溯可达），与
+    /// [`Lingtai::rerank_text`] 产出逐字节一致。
     #[tokio::test]
     async fn rerank_meta_sends_context() {
         let dir = tempfile::tempdir().unwrap();
         let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        // (记忆, 回溯可得的事件日期面) 成对收集——精确断言用
         let mut mems: Vec<Memory> = Vec::with_capacity(3);
+        let mut event_dates: Vec<String> = Vec::with_capacity(3);
         for i in 0..3 {
-            mems.push(
-                lt.add(sem(
-                    Some(&format!("精排上下文语料{i}")),
-                    &format!("rerank 上下文正文编号 {i}，内容互异"),
-                    "personal:hjx",
-                ))
+            // M35：语料带 lt:t: 指针 + transcript 行在库（回溯可达）
+            let row = lt
+                .store
+                .upsert_transcript(&NewTranscript {
+                    owner: "hjx".into(),
+                    machine: "mac-1".into(),
+                    project: "p".into(),
+                    session_id: format!("s-{i}"),
+                    agent: "claude-code".into(),
+                    content: format!("会话原文 {i}"),
+                })
                 .await
-                .unwrap(),
+                .unwrap();
+            let pointer = format!(
+                "lt:t:mac-1:s-{i}:{}",
+                crate::tpointer::content_hash16(&row.content)
             );
+            event_dates.push(
+                crate::tpointer::rfc3339_date_face(&row.at)
+                    .unwrap()
+                    .to_string(),
+            );
+            let mut m = sem(
+                Some(&format!("精排上下文语料{i}")),
+                &format!("rerank 上下文正文编号 {i}，内容互异"),
+                "personal:hjx",
+            );
+            m.sources = vec![pointer];
+            mems.push(lt.add(m).await.unwrap());
         }
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -2725,18 +2839,169 @@ mod hybrid_tests {
                 "缺省精排文本应逐字节等于 embed_text：{t}"
             );
         }
-        // true：每条含 "[2026-" 日期前缀，逐条等于 rerank_text(m, true) 产出
+        // true：每条含 "[2026-" 日期前缀（transcript at 的日期面），逐条等于
+        // rerank_text(m, true, Some(事件日期面)) 产出
         let meta = texts_of(1);
+        assert_eq!(meta.len(), mems.len(), "精排窗含全部语料：{meta:?}");
         assert!(
             meta.iter().all(|t| t.contains("[2026-")),
-            "meta 精排文本应含创建日期前缀：{meta:?}"
+            "meta 精排文本应含事件日期前缀：{meta:?}"
         );
         for t in &meta {
             assert!(
-                mems.iter().any(|m| &Lingtai::rerank_text(m, true) == t),
-                "meta 精排文本应逐字节等于 rerank_text 产出：{t}"
+                mems.iter()
+                    .zip(&event_dates)
+                    .any(|(m, d)| &Lingtai::rerank_text(m, true, Some(d)) == t),
+                "meta 精排文本应逐字节等于 rerank_text(m, true, Some(at 日期面))：{t}"
             );
         }
+    }
+
+    // ---- M35 Task 1：rerank 精排日期源事件时间化（回溯三态） ----
+
+    /// M35 Task 1 测试基建：嵌入/精排全套 mock 的 Lingtai（rerank_meta
+    /// 已开）+ 单条语料（sources/scope 由调用方给）。返回 (lt, 语料行,
+    /// mock server)——各测从 server 回读 /rerank 请求 texts 断言。
+    async fn rerank_scaffold(
+        sources: Vec<String>,
+        scope: &str,
+    ) -> (Lingtai, Memory, MockServer, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let mut m = sem(Some("m35 语料"), "m35 rerank 事件时间正文", scope);
+        m.sources = sources;
+        let mem = lt.add(m).await.unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data": [{"index": 0, "embedding": [0.95, 0.1]}]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rerank"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"index": 0, "score": 0.0}
+            ])))
+            .mount(&server)
+            .await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        lt.set_reranker(Some(
+            Reranker::new(&RerankerCfg {
+                base_url: server.uri(),
+                ..Default::default()
+            })
+            .unwrap(),
+        ));
+        lt.set_rerank_meta(true);
+        (lt, mem, server, dir)
+    }
+
+    /// scaffold 检索后的 /rerank 请求 texts。
+    async fn rerank_texts_of(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().ends_with("/rerank"))
+            .map(|r| {
+                r.body_json::<serde_json::Value>().unwrap()["texts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// 测①（M35 回溯成功 → 事件时间）：语料带新格式 `lt:t:` 指针、库内有
+    /// 对应 transcript 行 → 精排文本日期段 = 该行 `at` 的日期面（逐字节
+    /// 等于 rerank_text(m, true, Some(at 面))——非记忆行时间字段）。
+    #[tokio::test]
+    async fn rerank_meta_traces_event_date_from_transcript() {
+        let content = "m35 会话原文：统一用 pnpm。";
+        let pointer = format!(
+            "lt:t:mac-1:s-1:{}",
+            crate::tpointer::content_hash16(content)
+        );
+        let (lt, mem, server, _dir) = rerank_scaffold(vec![pointer], "personal:hjx").await;
+        let row = lt
+            .store
+            .upsert_transcript(&NewTranscript {
+                owner: "hjx".into(),
+                machine: "mac-1".into(),
+                project: "p".into(),
+                session_id: "s-1".into(),
+                agent: "claude-code".into(),
+                content: content.into(),
+            })
+            .await
+            .unwrap();
+        let at_face = crate::tpointer::rfc3339_date_face(&row.at)
+            .unwrap()
+            .to_string();
+        let _ = lt
+            .hybrid_search("m35 rerank", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        let texts = rerank_texts_of(&server).await;
+        assert_eq!(texts.len(), 1, "精排恰一次调用一条文本：{texts:?}");
+        assert_eq!(
+            texts[0],
+            Lingtai::rerank_text(&mem, true, Some(&at_face)),
+            "日期段 = transcript at 的日期面（事件时间）"
+        );
+        assert!(texts[0].contains(&format!("\n[{at_face}]")), "{}", texts[0]);
+    }
+
+    /// 测②（M35 无指针 → 无日期段）：sources 无 `lt:t:` 指针（另有
+    /// `lt:file:`）→ 精排文本 = 嵌入文本形态（无 `\n[` 日期段，tags 也不
+    /// 挂——不回落行时间字段；M27 现状是 created_at 恒在前缀，行为变化锁）。
+    #[tokio::test]
+    async fn rerank_meta_without_pointer_omits_date_segment() {
+        let (lt, mem, server, _dir) =
+            rerank_scaffold(vec!["lt:file:x.md".into()], "personal:hjx").await;
+        let _ = lt
+            .hybrid_search("m35 rerank", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        let texts = rerank_texts_of(&server).await;
+        assert_eq!(texts.len(), 1);
+        assert_eq!(
+            texts[0],
+            Lingtai::embed_text(&mem),
+            "无指针 = 无日期段 = 纯嵌入文本形态"
+        );
+    }
+
+    /// 测③（M35 回溯 missing → 无日期段）：指针指向不存在的会话（库内
+    /// 无行）→ 无日期段（不猜日期、不回落行时间）。team scope（owner
+    /// 反解失败）同形——scope 无 personal 前缀即无 owner 可定位会话行，
+    /// R-M31-5 递延口径在检索面的等价物。
+    #[tokio::test]
+    async fn rerank_meta_missing_pointer_omits_date_segment() {
+        // missing：会话无行
+        let pointer = format!(
+            "lt:t:mac-1:s-none:{}",
+            crate::tpointer::content_hash16("任意")
+        );
+        let (lt, mem, server, _dir) = rerank_scaffold(vec![pointer], "personal:hjx").await;
+        let _ = lt
+            .hybrid_search("m35 rerank", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        let texts = rerank_texts_of(&server).await;
+        assert_eq!(texts.len(), 1);
+        assert_eq!(
+            texts[0],
+            Lingtai::embed_text(&mem),
+            "missing 指针 = 无日期段"
+        );
     }
 
     /// 改写双路分派贯通（M27 W3，[`Lingtai::set_rewrite_both`]）：chat

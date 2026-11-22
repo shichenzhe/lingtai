@@ -302,13 +302,16 @@ pub struct BackupCfg {
 /// （"0=关"；负值钳 0）；recency 信号取 last_accessed_at（命中异步
 /// 回写 + get 单条刷新同源）。τ 缺省 30：单独开 recency_weight
 /// 即得可用时间常数，无需同时配 τ。
-/// rerank 精排文本上下文（M27 W6，`[search] rerank_context`）：
+/// rerank 精排文本上下文（M27 W6，`[search] rerank_context`；M35 起日期源
+/// = 事件时间）：
 /// - [`RerankContext::Plain`]（**缺省** = "plain"）：精排文本 = 嵌入文本
 ///   （title+\n\n+body），现状逐字节零漂移；
-/// - [`RerankContext::Meta`]（"meta"）：精排文本追加 `\n[创建日期]
-///   tags: …`（core [`Lingtai::rerank_text`] 消费点分派；嵌入写入格式
-///   不动——改它使全库存量向量失效）。LOCOMO 实证 rerank 文本无时间
-///   元数据即无从判时序新旧。
+/// - [`RerankContext::Meta`]（"meta"）：精排文本追加 `\n[YYYY-MM-DD]
+///   tags: …`——日期 = 记忆 `lt:t:` 指针回溯的 transcript `at`（事件
+///   发生时间，非记忆行回写时间；无指针 / 回溯 missing / 非个人 scope →
+///   无日期段，不回落行时间；core [`Lingtai::rerank_text`] 消费点分派；
+///   嵌入写入格式不动——改它使全库存量向量失效）。LOCOMO 实证 rerank
+///   文本无时间元数据即无从判时序新旧。
 ///
 /// 未知值由 serde 在配置解析层直接拒绝（`rename_all = "lowercase"`，沿
 /// [`lingtai_core::vector::RerankFormat`] format 键先例——配置语义明确，
@@ -319,7 +322,8 @@ pub enum RerankContext {
     /// 嵌入文本形态（缺省，现状零漂移）。
     #[default]
     Plain,
-    /// 追加创建日期与 tags 上下文行。
+    /// 追加事件日期（transcript `at` 回溯）与 tags 上下文行（M35 事件
+    /// 时间口径；无日期 → 无该行）。
     Meta,
 }
 
@@ -393,8 +397,10 @@ pub struct SearchCfg {
     pub rerank_top: usize,
     /// rerank 精排文本上下文（M27 W6，`[search] rerank_context`）：缺省
     /// [`RerankContext::Plain`] = 嵌入文本形态（现状逐字节零漂移）；
-    /// "meta" 追加 `\n[创建日期] tags: …`（时序查询精排判新旧——LOCOMO
-    /// 实证 rerank 文本无时间元数据即无从判）。未知值 TOML 解析即拒
+    /// "meta" 追加 `\n[YYYY-MM-DD] tags: …`（M35 起日期 = `lt:t:` 指针
+    /// 回溯 transcript `at` 的事件时间——时序查询精排判新旧，LOCOMO
+    /// 实证 rerank 文本无时间元数据即无从判；无指针/回溯 missing → 无
+    /// 日期段不回落行时间）。未知值 TOML 解析即拒
     /// （[`RerankContext`]）。
     pub rerank_context: RerankContext,
     /// 查询改写双路（M27 W3，`[search] query_rewrite_roads`）：缺省
@@ -464,7 +470,8 @@ impl SearchCfg {
     }
 
     /// 精排文本上下文注入形态（M27 W6；true = core
-    /// [`Lingtai::set_rerank_meta`] 的 meta 分派——追加创建日期与 tags）。
+    /// [`Lingtai::set_rerank_meta`] 的 meta 分派——追加事件日期〔transcript
+    /// `at` 回溯，M35 口径〕与 tags）。
     pub fn rerank_meta(&self) -> bool {
         matches!(self.rerank_context, RerankContext::Meta)
     }
@@ -1163,8 +1170,8 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     lt.set_road_weights(cfg.search.bm25_road_weight, cfg.search.vec_road_weight);
     lt.set_rerank_top(cfg.search.rerank_top());
     // 精排文本上下文（M27 W6，[search] rerank_context）：缺省 plain =
-    // 精排文本恒等嵌入文本（现状零漂移）；meta 追加创建日期与 tags
-    // （eval A/B 校准通路）
+    // 精排文本恒等嵌入文本（现状零漂移）；meta 追加事件日期与 tags
+    // （M35 起日期 = lt:t: 指针回溯 transcript at；eval A/B 校准通路）
     lt.set_rerank_meta(cfg.search.rerank_meta());
     // 改写双路（M27 W3，[search] query_rewrite_roads）：缺省 bm25 =
     // 向量路吃原查询（M17 现状零漂移）；both 时向量路同吃改写产物

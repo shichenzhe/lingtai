@@ -107,6 +107,33 @@ fn content_pointer_of_str(src: &str) -> Option<(&str, &str, &str)> {
     (!machine.is_empty()).then_some((machine, session, hash))
 }
 
+/// `personal:<owner>` → owner 段（M35 Task 1，core 面）：`personal:<owner>`
+/// / `personal:<owner>:<project>`（M32 三段子 scope，spec §A1-2）取**首段**
+/// owner（与 lingtai-mcp `mem_source` / dream owner_of_scope_str 同款语义
+/// ——取整段会令按 owner 定位会话行的回溯查错 owner 恒空退化）。非
+/// personal 前缀 / 空 owner 段 → None（team 等非个人 scope 无 owner 可
+/// 定位会话行，回溯递延——R-M31-5 口径在 core 面的等价物；lingtai-mcp
+/// 侧同名 twin 已改引本品，单点防漂移）。
+pub fn owner_of_scope(scope: &str) -> Option<&str> {
+    scope
+        .strip_prefix("personal:")
+        .and_then(|rest| rest.split(':').next())
+        .filter(|o| !o.is_empty())
+}
+
+/// RFC3339 时间键的日期面前缀（M35 Task 1）：前 10 字符 = `YYYY-MM-DD`
+///（4、7 位是 `-`、其余 ASCII 数字）；过短 / 形状不符 → None = 不猜日期
+///（消费点：rerank 精排日期段与 eval qa-context-date 前缀——事件时间
+/// 口径的同一形状门，畸形 `at` 不产伪日期）。
+pub fn rfc3339_date_face(s: &str) -> Option<&str> {
+    let d = s.get(..10)?;
+    let shape = d.bytes().enumerate().all(|(i, b)| match i {
+        4 | 7 => b == b'-',
+        _ => b.is_ascii_digit(),
+    });
+    shape.then_some(d)
+}
+
 /// [`resolve_pointer`] 的展示语义三态（与 dream audit 对照语义的
 /// `Resolved` 分径处见 [`resolve_pointer`] 文档）。
 #[derive(Debug, Clone, PartialEq)]
@@ -268,6 +295,36 @@ mod tests {
         // F2：空 machine 三段形现行为 = None（钉死）
         let empty_machine = srcs(&["lt:t::s-9:0123456789abcdef"]);
         assert_eq!(content_pointer_of(&empty_machine), None);
+    }
+
+    /// owner 反解（M35 Task 1，core 面）：personal 前缀切首段；三段子
+    /// scope 取首段 owner；team:/无前缀/空段 → None（R-M31-5 递延面在
+    /// core 的等价物——rerank 精排日期回溯与 eval qa-context-date 共用）。
+    #[test]
+    fn owner_of_scope_strips_personal_prefix() {
+        assert_eq!(owner_of_scope("personal:default"), Some("default"));
+        assert_eq!(owner_of_scope("personal:hjx"), Some("hjx"));
+        // M32 三段子 scope：取首段（取整段会令会话行定位查错 owner）
+        assert_eq!(owner_of_scope("personal:hjx:lingtai"), Some("hjx"));
+        assert_eq!(owner_of_scope("personal::proj"), None, "空首段 → None");
+        assert_eq!(owner_of_scope("team:eng"), None);
+        assert_eq!(owner_of_scope("personal:"), None, "空 owner 段 → None");
+        assert_eq!(owner_of_scope(""), None);
+    }
+
+    /// 日期面形状门（M35 Task 1）：前 10 字符 `YYYY-MM-DD`；畸形/过短 →
+    /// None 不猜日期。
+    #[test]
+    fn rfc3339_date_face_validates_shape() {
+        assert_eq!(
+            rfc3339_date_face("2026-03-15T12:00:00Z"),
+            Some("2026-03-15")
+        );
+        assert_eq!(rfc3339_date_face("2026-03-15"), Some("2026-03-15"));
+        assert_eq!(rfc3339_date_face("2026/03/15T"), None, "分隔符不符");
+        assert_eq!(rfc3339_date_face("2026-0x-15T"), None, "非数字");
+        assert_eq!(rfc3339_date_face("2026-03"), None, "过短");
+        assert_eq!(rfc3339_date_face(""), None);
     }
 
     /// FNV-1a 64 标准向量（宽 x 定参；`{h:016x}` 定宽 16 位小写）。

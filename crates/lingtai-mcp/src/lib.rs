@@ -107,11 +107,10 @@ pub(crate) fn memory_excerpt(body: &str) -> String {
 /// R-M31-5）。M32（spec §A1-2）三段子 scope `personal:<owner>:<project>`
 /// 取**首段** owner（与 dream 侧同款语义——取整段会令 mem_source 回溯
 /// 查错 owner 恒 404 退化）；两段输入首段即整段，行为零漂移。
+/// M35 Task 1 起实现改委托 core `tpointer::owner_of_scope`（单点防漂移
+/// ——core 面 rerank 精排日期回溯与 eval qa-context-date 与本品同语义）。
 pub(crate) fn owner_of_scope(scope: &str) -> Option<&str> {
-    scope
-        .strip_prefix("personal:")
-        .and_then(|rest| rest.split(':').next())
-        .filter(|o| !o.is_empty())
+    lingtai_core::tpointer::owner_of_scope(scope)
 }
 
 /// sources 里是否存在可下钻指针（R-M34-5，M34 起）：`lt:t:` transcript

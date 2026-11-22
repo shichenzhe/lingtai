@@ -253,13 +253,16 @@ keep = 24
 #                           #   命中」缺陷——eval 同 seed A/B 注入扫参
 # vec_road_weight = 1.0     # RRF 两路权重之向量路（M27 W2）：语义同上
 #                           #   bm25_road_weight（缺省 1.0 = 等权现状）。
-# rerank_context = "plain"  # 精排文本上下文（M27 W6）："plain"（缺省）= 嵌入
-#                           #   文本形态 title+\n\n+body（现状零漂移）；
-#                           #   "meta" = 其后追加 \n[YYYY-MM-DD] tags: a,b
-#                           #   （tags 空止于 ]）——给 reranker 时间/标签
-#                           #   上下文（时序查询判新旧）；嵌入写入格式不动
-#                           #   （改它使全库存量向量失效）；未知值 TOML
-#                           #   解析即报错。
+# rerank_context = "plain"  # 精排文本上下文（M27 W6；M35 起日期源 = 事件
+#                           #   时间）："plain"（缺省）= 嵌入文本形态
+#                           #   title+\n\n+body（现状零漂移）；"meta" = 其后
+#                           #   追加 \n[YYYY-MM-DD] tags: a,b（tags 空止于 ]）
+#                           #   ——日期顺记忆 lt:t: 指针回溯 transcript at
+#                           #   （事件发生时间，非记忆行回写时间）；无指针/
+#                           #   回溯 missing/非个人 scope → 无日期段（不回落
+#                           #   行时间）；给 reranker 时间/标签上下文（时序
+#                           #   查询判新旧）；嵌入写入格式不动（改它使全库
+#                           #   存量向量失效）；未知值 TOML 解析即报错。
 # query_rewrite_roads = "bm25"  # 查询改写喂哪几路（M27 W3）："bm25"（缺省）=
 #                           #   改写只喂 BM25 路、向量路吃原查询（M17 现状
 #                           #   零漂移）；"both" = 改写产物同时喂向量路（原

@@ -57,9 +57,13 @@
 //! synth 套件无 answer）。
 //!
 //! M33（temporal 实验基建）：两件 temporal 读数面。①`--qa-context-date`
-//!（缺省关 = 零漂移）：生成上下文每条检索命中前缀 `[YYYY-MM-DD] `
-//!（日期取命中 [`MemoryDto`] 唯一时间键 `modified_at` 的日期面——
-//! RFC3339 前 10 字符，形状不符不猜日期）。②报告 `qa_judge.by_subset`
+//!（缺省关 = 零漂移）：生成上下文每条检索命中前缀 `[YYYY-MM-DD] `——
+//! M35 Task 1 起日期源 = **事件时间**：顺命中 sources 首个 `lt:t:` 指针
+//! 经被测 serve 的 M31 REST 端点回溯 transcript `at` 的日期面（回溯同走
+//! serve——与检索同源同 base 同鉴权，见 [`hit_event_dates`]；无指针 /
+//! 回溯 missing / owner 反解失败 → 该条无前缀不猜日期 + stderr 一行
+//! 计数 [`qa_context_date_skip_line`]——M33 判负根因即事件时间与
+//! modified_at 行回写时间的两层错位）。②报告 `qa_judge.by_subset`
 //! 按 subset 分层（LOCOMO 转换的 cat2 = temporal 类单列；无 subset 查询
 //! 不进桶，见 [`SUBSET_DEFAULT`] 哨兵语义）——**R-M33-5：随 --qa-judge
 //! 恒出**（qa 开即填，报告面 additive 键——base/rerank 臂无日期前缀也
@@ -71,6 +75,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use lingtai_core::tpointer::{owner_of_scope, rfc3339_date_face};
 use lingtai_mcp::{AddMemoryRequest, MemoryBackend, MemoryDto, RestBackend, SearchError};
 
 use crate::output::formatter::format_table;
@@ -843,8 +848,9 @@ struct QaChat {
     /// 报告溯源用模型名（ChatCfg.model 的快照）。
     judge_model: String,
     /// M33 `--qa-context-date`：开 = 生成上下文每条命中前缀
-    /// `[YYYY-MM-DD] `（见 [`hit_date`]；by_subset 分层不挂此旗标——
-    /// R-M33-5 起随 --qa-judge 恒出）；关 = 前缀零漂移。
+    /// `[YYYY-MM-DD] `（M35 起日期源 = 事件时间——[`hit_event_dates`]
+    /// 回溯 transcript `at`；by_subset 分层不挂此旗标——R-M33-5 起随
+    /// --qa-judge 恒出）；关 = 前缀零漂移（零回溯调用）。
     context_date: bool,
 }
 
@@ -931,36 +937,85 @@ fn parse_judge(out: &str) -> (f64, bool) {
 
 /// QA 生成的上下文：检索 hits 前 [`QA_CONTEXT_TOP`] 条的 title+body
 /// 拼接（title 缺省仅 body；条间 `---` 分隔——LLM 可读的证据块）。
-/// M33 `with_date`（`--qa-context-date`）：开时每条证据块前缀
-/// `[YYYY-MM-DD] `（日期面取 [`hit_date`]——逐命中独立）。
-fn qa_context(hits: &[MemoryDto], with_date: bool) -> String {
+/// M33 `with_date`（`--qa-context-date`；M35 日期源事件时间化）：开时
+/// 每条证据块前缀 `[YYYY-MM-DD] `——`dates` 与命中窗口平行（M35 起由
+/// [`hit_event_dates`] 顺 `lt:t:` 指针回溯 transcript `at` 产出；None =
+/// 该条无前缀，不猜日期）；关 = 前缀零漂移（`dates` 不参与）。
+fn qa_context(hits: &[MemoryDto], with_date: bool, dates: &[Option<String>]) -> String {
     hits.iter()
         .take(QA_CONTEXT_TOP)
-        .map(|h| {
+        .enumerate()
+        .map(|(i, h)| {
             let text = match h.title.as_deref() {
                 Some(t) if !t.trim().is_empty() => format!("{t}\n{}", h.body),
                 _ => h.body.clone(),
             };
-            match (with_date, hit_date(h)) {
-                (true, Some(d)) => format!("[{d}] {text}"),
-                _ => text,
+            // 旗标关 = dates 整体不参与（调用方传空切片，零漂移）；开时按
+            // 位取（短于窗口的尾部按 None = 无前缀）
+            let date = if with_date {
+                dates.get(i).and_then(Option::as_deref)
+            } else {
+                None
+            };
+            match date {
+                Some(d) => format!("[{d}] {text}"),
+                None => text,
             }
         })
         .collect::<Vec<_>>()
         .join("\n---\n")
 }
 
-/// 检索命中时间键的日期面（M33 `--qa-context-date`）：[`MemoryDto`]
-/// 唯一时间键 `modified_at`（RFC3339 UTC）的前 10 字符 = `YYYY-MM-DD`；
-/// 过短 / 形状不符（4、7 位非 `-` 或其余非数字）→ [`None`] = 该条
-/// 不加前缀（不猜日期）。
-fn hit_date(h: &MemoryDto) -> Option<&str> {
-    let d = h.modified_at.get(..10)?;
-    let shape = d.bytes().enumerate().all(|(i, b)| match i {
-        4 | 7 => b == b'-',
-        _ => b.is_ascii_digit(),
-    });
-    shape.then_some(d)
+/// M35 Task 1（`--qa-context-date` 日期源事件时间化）：QA 上下文窗口
+/// （[`QA_CONTEXT_TOP`]）内逐命中顺 sources 首个 `lt:t:` 指针回溯
+/// transcript 的事件时间（`at` 日期面，[`rfc3339_date_face`] 形状门）。
+/// 回溯通道选型：eval 检索走 serve（[`RestBackend`]）——回溯同走 serve
+/// 的 M31 REST 端点（[`RestBackend::transcript_at`]）最同源（同 base 同
+/// 鉴权同 wire 契约）；性能预算 QA_CONTEXT_TOP=5 × ~1300 查询 ≈ 6500 次
+/// ms 级 REST 调用可接受，`cache` 以 (owner, 指针) 为键跨查询去重（同一
+/// 会话指针在多查询命中集重复出现是常态；eval 打分期只读，回溯幂等）。
+/// 三态 → 该条 None（不猜日期）：无 `lt:t:` 指针 / owner 反解失败
+/// （team 等非个人 scope，[`owner_of_scope`]）/ 回溯 missing（含端点
+/// 404——owner 门与他人行同义）。传输错 / 5xx / 解码漂移 → `Err` 硬
+/// 失败（与检索 400 降级面的其余失败同口径：eval 自起 serve，静默吞掉
+/// 反而掩盖回归）。
+async fn hit_event_dates(
+    backend: &RestBackend,
+    hits: &[MemoryDto],
+    cache: &mut HashMap<(String, String), Option<String>>,
+) -> Result<Vec<Option<String>>> {
+    let mut out = Vec::with_capacity(hits.len().min(QA_CONTEXT_TOP));
+    for h in hits.iter().take(QA_CONTEXT_TOP) {
+        let date = match h.sources.iter().find(|s| s.starts_with("lt:t:")) {
+            None => None,
+            Some(ptr) => match owner_of_scope(&h.scope) {
+                None => None,
+                Some(owner) => match cache.get(&(owner.to_string(), ptr.clone())) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let at = backend.transcript_at(ptr, owner).await.with_context(|| {
+                            format!("qa-context-date 回溯失败（memory {}）", h.id)
+                        })?;
+                        let d = at
+                            .as_deref()
+                            .and_then(rfc3339_date_face)
+                            .map(str::to_string);
+                        cache.insert((owner.to_string(), ptr.clone()), d.clone());
+                        d
+                    }
+                },
+            },
+        };
+        out.push(date);
+    }
+    Ok(out)
+}
+
+/// 无事件日期命中的 stderr 汇总行（M35 Task 1）：无指针 / 回溯 missing /
+/// owner 反解失败的命中计数——不猜日期也不静默（stdout 是数据通道；
+/// 纯函数化供测试锁，[`qa_skip_line`] 同款先例）。
+fn qa_context_date_skip_line(n: usize) -> String {
+    format!("qa-context-date: {n} hits without event date")
 }
 
 /// QA 生成的 user 消息（上下文 + 问题）。
@@ -1265,6 +1320,10 @@ async fn eval_body(
     //（--qa-judge 开即 Some：分层是报告面 additive 键，base/rerank 臂无
     // 日期前缀也拿得到 cat2 对照；日期前缀才归 --qa-context-date 控）
     let mut qa_by_subset: Option<BTreeMap<String, (f64, usize)>> = qa.map(|_| BTreeMap::new());
+    // M35 Task 1：qa-context-date 的回溯缓存（(owner, 指针) → at 日期面）
+    // 与无事件日期命中计数（旗标关恒 0 = 零回溯零输出，零漂移）
+    let mut qa_date_cache: HashMap<(String, String), Option<String>> = HashMap::new();
+    let mut qa_date_missing = 0usize;
     for (i, c) in dataset.cases.iter().enumerate() {
         let hits = match backend
             .search_with_limit_graded(&c.query, None, None, max_k)
@@ -1290,7 +1349,17 @@ async fn eval_body(
         // 读数）。
         if let Some(chat) = qa {
             if let Some(gold) = qa_answer_of(c) {
-                let ctx = qa_context(&hits, chat.context_date);
+                // M35 Task 1：日期源事件时间化——context_date 开时逐命中
+                // 回溯 lt:t: 指针的 transcript at（无日期各态计数汇总行在
+                // 循环后；旗标关零回溯调用零漂移）
+                let dates = if chat.context_date {
+                    let ds = hit_event_dates(backend, &hits, &mut qa_date_cache).await?;
+                    qa_date_missing += ds.iter().filter(|d| d.is_none()).count();
+                    ds
+                } else {
+                    Vec::new()
+                };
+                let ctx = qa_context(&hits, chat.context_date, &dates);
                 let generated = chat
                     .client
                     .complete(
@@ -1348,6 +1417,12 @@ async fn eval_body(
     // 按查询跳过——stderr 一行，不静默缩分母
     if qa.is_some() && qa_no_answer > 0 {
         eprintln!("{}", qa_skip_line(qa_no_answer));
+    }
+    // 无事件日期命中的汇总（M35 Task 1）：--qa-context-date 开时无指针 /
+    // 回溯 missing / owner 反解失败的命中计数——不猜日期也不静默（旗标
+    // 关恒 0 不出，零漂移）
+    if qa_date_missing > 0 {
+        eprintln!("{}", qa_context_date_skip_line(qa_date_missing));
     }
 
     // 顺带断言（R-M11-2 面）：任一词法查询 + `team:*` 前缀 → 命中全部
@@ -2841,6 +2916,49 @@ mod tests {
         })
     }
 
+    /// M35 --qa-context-date 的回溯通道 mock：GET /api/transcripts/{指针}
+    /// 回 exact + 给定 `at`（路径按 RestBackend 的段编码形态挂——`:` 等
+    /// 非保留字符必须百分号编码，编码即请求形状锁）。
+    async fn mount_transcript_at_for(server: &MockServer, pointer: &str, at: &str) {
+        let mut enc = String::with_capacity(pointer.len());
+        for b in pointer.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') {
+                enc.push(b as char);
+            } else {
+                enc.push_str(&format!("%{b:02X}"));
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path(format!("/api/transcripts/{enc}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "exact",
+                "id": "01JDR",
+                "owner": "default",
+                "at": at,
+                "content": "会话原文",
+                "truncated": false
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// 生成调用的 user prompt（chat_calls 的第偶数项——串行链每查询
+    /// gen→judge 交替）。
+    async fn gen_users(server: &MockServer) -> Vec<String> {
+        chat_calls(server)
+            .await
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 2 == 0)
+            .map(|(_, r)| {
+                r.body_json::<serde_json::Value>().unwrap()["messages"][1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
     /// eval 全端点假 serve：POST add（echo id）+ PATCH + GET + search
     /// （固定命中集）+ stats。stats 的 `memories.total` 是**状态读数** =
     /// 初始存量（`memory_total`——空库守卫/库实况校验的测面）+ 本 serve
@@ -3962,26 +4080,42 @@ mod tests {
             modified_at: "2026-11-21T00:00:00Z".to_string(),
         };
         let two = vec![mk("a", Some("T"), "B1"), mk("b", None, "B2")];
-        assert_eq!(qa_context(&two, false), "T\nB1\n---\nB2");
+        assert_eq!(qa_context(&two, false, &[]), "T\nB1\n---\nB2");
         let seven: Vec<_> = (0..7)
             .map(|i| mk("x", None, &format!("body-{i}")))
             .collect();
-        let ctx = qa_context(&seven, false);
+        let ctx = qa_context(&seven, false, &[]);
         for i in 0..QA_CONTEXT_TOP {
             assert!(ctx.contains(&format!("body-{i}")), "top-5 内：{ctx}");
         }
         assert!(!ctx.contains("body-5"), "第 6 条不进上下文：{ctx}");
         assert!(!ctx.contains("body-6"), "第 7 条不进上下文：{ctx}");
 
-        // M33 --qa-context-date：每条证据块前缀 [YYYY-MM-DD]（title 条
-        // 前缀在整个 title+body 块之前）；modified_at 形状不符 → 不猜日期
+        // M33/M35 --qa-context-date：每条证据块前缀 [YYYY-MM-DD]（M35 起
+        // 日期源 = 事件时间回溯结果，dates 与命中窗口平行——title 条前缀
+        // 在整个 title+body 块之前；None = 该条无前缀不猜日期）
+        let ds = |a: Option<&str>, b: Option<&str>| [a.map(str::to_string), b.map(str::to_string)];
         assert_eq!(
-            qa_context(&two, true),
-            "[2026-11-21] T\nB1\n---\n[2026-11-21] B2"
+            qa_context(&two, true, &ds(Some("2026-03-15"), Some("2026-03-16"))),
+            "[2026-03-15] T\nB1\n---\n[2026-03-16] B2",
+            "逐命中独立日期前缀"
         );
-        let mut bad = mk("c", None, "B3");
-        bad.modified_at = "not-a-date".to_string();
-        assert_eq!(qa_context(&[bad], true), "B3", "畸形时间键不加前缀");
+        assert_eq!(
+            qa_context(&two, true, &ds(None, Some("2026-03-16"))),
+            "T\nB1\n---\n[2026-03-16] B2",
+            "无日期命中不加前缀（不猜日期）"
+        );
+        // 旗标关：dates 不参与（零漂移）
+        assert_eq!(
+            qa_context(&two, false, &ds(Some("2026-03-15"), None)),
+            "T\nB1\n---\nB2"
+        );
+
+        // M35 汇总行格式（eprintln 走 libtest 捕获，构造函数锁）
+        assert_eq!(
+            qa_context_date_skip_line(3),
+            "qa-context-date: 3 hits without event date"
+        );
 
         // 进度行格式（eprintln 走 libtest 捕获，构造函数锁）
         assert_eq!(qa_progress_line(100, 250), "qa-judge: 100/250 done");
@@ -4032,6 +4166,14 @@ mod tests {
                     assert!(!user.contains('['), "旗标关上下文无前缀语法：{user}");
                 }
             }
+            // M35 零漂移锁：旗标关不得发回溯请求（--qa-context-date 独占
+            // 回溯通道开关）
+            let reqs = server.received_requests().await.unwrap();
+            assert!(
+                reqs.iter()
+                    .all(|r| !r.url.path().starts_with("/api/transcripts/")),
+                "旗标关零回溯调用"
+            );
             // 报告：qa_judge 在且 by_subset 在（R-M33-5：分层随 --qa-judge
             // 恒出）——cat2 桶 1.0/1，无 subset 查询不进桶
             let q = report.qa_judge.as_ref().expect("qa_judge 块应在");
@@ -4049,11 +4191,12 @@ mod tests {
         });
     }
 
-    /// 测②（M33 旗标开）：生成 user 每条命中前缀 `[YYYY-MM-DD] `（日期取
-    /// 各命中 modified_at 的日期面，逐命中独立——日期面只受本旗标控）；
-    /// by_subset 按 subset 分桶累计（cat2 两查询判 1/0 → score 0.5、n 2；
-    /// cat1 一查询 → 1.0/1）；无 subset 查询（外部缺省 = SUBSET_DEFAULT
-    /// 哨兵）不进桶但进总分母。
+    /// 测②（M33 旗标开；M35 日期源事件时间化）：生成 user 每条命中前缀
+    /// `[YYYY-MM-DD] `——日期取各命中 `lt:t:` 指针回溯的 transcript `at`
+    /// 日期面（逐命中独立；modified_at 统一放在不同日期 2026-11-21——
+    /// 其不出现即证前缀不来自行回写时间）；by_subset 按 subset 分桶累计
+    /// （cat2 两查询判 1/0 → score 0.5、n 2；cat1 一查询 → 1.0/1）；无
+    /// subset 查询（外部缺省 = SUBSET_DEFAULT 哨兵）不进桶但进总分母。
     #[test]
     fn qa_context_date_on_prefixes_and_by_subset() {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -4095,23 +4238,47 @@ mod tests {
                     },
                 ],
             };
-            // 命中带互异 modified_at（日期面逐命中独立进前缀）
+            // M35：命中带互异 lt:t: 指针 + personal scope（owner 反解可达）；
+            // modified_at 统一放 2026-11-21（与事件时间不同——不出现即证
+            // 日期源已切换）
+            let hash_of = |i: usize| match i {
+                0 | 2 => "aaaaaaaaaaaaaaaa",
+                1 => "bbbbbbbbbbbbbbbb",
+                _ => "cccccccccccccccc",
+            };
             let hits: Vec<_> = ds
                 .memories
                 .iter()
                 .enumerate()
                 .map(|(i, m)| {
                     let mut v = dto_json(&echo_id(&m.body));
-                    v["modified_at"] = serde_json::json!(match i {
-                        0 | 2 => "2026-03-15T09:00:00Z",
-                        1 => "2026-03-16T10:30:00Z",
-                        _ => "2026-03-17T23:59:59Z",
-                    });
+                    v["scope"] = serde_json::json!("personal:default");
+                    v["sources"] = serde_json::json!([format!("lt:t:mac:s-1:{}", hash_of(i))]);
+                    v["modified_at"] = serde_json::json!("2026-11-21T00:00:00Z");
                     v
                 })
                 .collect();
             let server = MockServer::start().await;
             mount_eval_surface(&server, hits, 0).await;
+            // 回溯 mock：三指针 → 互异 at（事件时间三日期）
+            mount_transcript_at_for(
+                &server,
+                "lt:t:mac:s-1:aaaaaaaaaaaaaaaa",
+                "2026-03-15T09:00:00Z",
+            )
+            .await;
+            mount_transcript_at_for(
+                &server,
+                "lt:t:mac:s-1:bbbbbbbbbbbbbbbb",
+                "2026-03-16T10:30:00Z",
+            )
+            .await;
+            mount_transcript_at_for(
+                &server,
+                "lt:t:mac:s-1:cccccccccccccccc",
+                "2026-03-17T23:59:59Z",
+            )
+            .await;
             // judge 按查询序（串行链）：cat2甲=1、cat2乙=0、cat1=1、无subset=1
             mount_chat_qa(
                 &server,
@@ -4158,21 +4325,158 @@ mod tests {
             let json = serde_json::to_string(&report).unwrap();
             assert!(json.contains("\"by_subset\""), "by_subset 键在：{json}");
             assert!(json.contains("\"cat2\""), "桶名进 JSON：{json}");
-            // 生成 user：每条命中前缀 [YYYY-MM-DD] + 体文（三日期各自出现）
-            for (i, r) in chat_calls(&server).await.iter().enumerate() {
-                if i % 2 == 0 {
-                    let v: serde_json::Value = r.body_json().expect("chat body JSON");
-                    let user = v["messages"][1]["content"].as_str().unwrap();
-                    assert!(user.contains("[2026-03-15] mock body"), "前缀+体文：{user}");
-                    assert!(
-                        user.contains("[2026-03-16] mock body"),
-                        "逐命中日期：{user}"
-                    );
-                    assert!(
-                        user.contains("[2026-03-17] mock body"),
-                        "逐命中日期：{user}"
-                    );
-                }
+            // 生成 user：每条命中前缀 [YYYY-MM-DD] + 体文（三事件日期各自
+            // 出现）；modified_at 日期（2026-11-21）不出现——日期源是事件时间
+            for u in gen_users(&server).await {
+                assert!(u.contains("[2026-03-15] mock body"), "前缀+体文：{u}");
+                assert!(u.contains("[2026-03-16] mock body"), "逐命中日期：{u}");
+                assert!(u.contains("[2026-03-17] mock body"), "逐命中日期：{u}");
+                assert!(!u.contains("2026-11-21"), "行回写时间不得进前缀：{u}");
+            }
+        });
+    }
+
+    // ---- M35 Task 1：--qa-context-date 日期源事件时间化（回溯三态） ----
+
+    /// 测①（M35 回溯成功 → 事件时间）：命中带 `lt:t:` 指针 + personal
+    /// scope、回溯端点回 exact + at → 生成 user 的证据块前缀 = at 日期面
+    /// （modified_at 日期不出现——两层时间错位的修正面）。
+    #[test]
+    fn qa_context_date_uses_transcript_event_time() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_with_answers(4);
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| {
+                    let mut v = dto_json(&echo_id(&m.body));
+                    v["scope"] = serde_json::json!("personal:default");
+                    v["sources"] = serde_json::json!(["lt:t:mac:s-1:aaaaaaaaaaaaaaaa"]);
+                    v
+                })
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 0).await;
+            mount_transcript_at_for(
+                &server,
+                "lt:t:mac:s-1:aaaaaaaaaaaaaaaa",
+                "2026-03-15T09:00:00Z",
+            )
+            .await;
+            mount_chat_qa(&server, "ans", vec!["1".to_string()]).await;
+            eval_body(
+                &mock_backend(&server),
+                &ds,
+                "external",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                Some(&qa_chat_opts(&server, true)),
+            )
+            .await
+            .unwrap();
+            let users = gen_users(&server).await;
+            assert!(!users.is_empty(), "QA 链应有生成调用");
+            for u in &users {
+                assert!(u.contains("[2026-03-15] mock body"), "事件时间前缀：{u}");
+                assert!(!u.contains("2026-11-21"), "modified_at 日期不得出现：{u}");
+            }
+        });
+    }
+
+    /// 测②（M35 无指针 → 无前缀）：sources 无 `lt:t:` 指针 → 不回表
+    /// （/api/transcripts 零请求）、无前缀（不猜日期、不回落 modified_at）。
+    #[test]
+    fn qa_context_date_without_pointer_no_prefix() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_with_answers(4);
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| {
+                    let mut v = dto_json(&echo_id(&m.body));
+                    v["sources"] = serde_json::json!(["lt:file:x.md"]);
+                    v
+                })
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 0).await;
+            mount_chat_qa(&server, "ans", vec!["1".to_string()]).await;
+            eval_body(
+                &mock_backend(&server),
+                &ds,
+                "external",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                Some(&qa_chat_opts(&server, true)),
+            )
+            .await
+            .unwrap();
+            for u in gen_users(&server).await {
+                assert!(!u.contains('['), "无指针命中不加前缀：{u}");
+                assert!(!u.contains("2026-11-21"), "不回落 modified_at：{u}");
+            }
+            let reqs = server.received_requests().await.unwrap();
+            assert!(
+                reqs.iter()
+                    .all(|r| !r.url.path().starts_with("/api/transcripts/")),
+                "无指针不得发回溯请求（owner 反解失败同款零请求）"
+            );
+        });
+    }
+
+    /// 测③（M35 回溯 missing → 无前缀）：指针在场但端点回 missing（会话
+    /// 无行）→ 无前缀（不猜日期、不回落 modified_at）。
+    #[test]
+    fn qa_context_date_missing_transcript_no_prefix() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_with_answers(4);
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| {
+                    let mut v = dto_json(&echo_id(&m.body));
+                    v["scope"] = serde_json::json!("personal:default");
+                    v["sources"] = serde_json::json!(["lt:t:mac:s-1:aaaaaaaaaaaaaaaa"]);
+                    v
+                })
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 0).await;
+            // 回溯端点恒回 200 + status=missing（内容键缺席）
+            Mock::given(method("GET"))
+                .and(path_regex(r"^/api/transcripts/"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"status": "missing"})),
+                )
+                .mount(&server)
+                .await;
+            mount_chat_qa(&server, "ans", vec!["1".to_string()]).await;
+            eval_body(
+                &mock_backend(&server),
+                &ds,
+                "external",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                Some(&qa_chat_opts(&server, true)),
+            )
+            .await
+            .unwrap();
+            for u in gen_users(&server).await {
+                assert!(!u.contains('['), "missing 指针不加前缀：{u}");
+                assert!(!u.contains("2026-11-21"), "不回落 modified_at：{u}");
             }
         });
     }
