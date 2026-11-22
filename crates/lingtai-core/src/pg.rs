@@ -6204,6 +6204,13 @@ mod dual_tests {
             let scopes = [
                 "personal:alice",
                 "personal:alice",
+                // M32: T1-I1 裁定锁（ACL 行不继承子树）：alice 把 base 库
+                // 显式分享给 bob（上方 set_acl），她的**项目子 scope 行**
+                // 不得因 base 行被连带可见——ACL 是显式授权面 fail-closed，
+                // 自动继承会把 personal:alice 的授权静默扩散到未来所有
+                // project 子树（授权面静默扩大更危险）；分享子树是显式动作
+                // set_acl(personal:xxx:proj)
+                "personal:alice:lingtai",
                 "personal:bob",
                 "personal:carol",
                 // M32: 项目打标（spec §A1-2）——三段子 scope 随语料入集：
@@ -6250,6 +6257,14 @@ mod dual_tests {
                 !got.contains(&"personal:carol:lingtai"),
                 "[{name}] 无行他人项目子 scope 不可见"
             );
+            // M32: T1-I1 锁定断言（R-M32-9）——bob 持 personal:alice base
+            // 行 ACL（reader），alice 的项目子树行**仍不可见**：可见性谓词
+            // 的 ACL 子查询按 scope 精确等值命中（内存版 r.scope == scope
+            // 同口径），不沿子树继承——分享子树须显式 set_acl
+            assert!(
+                !got.contains(&"personal:alice:lingtai"),
+                "[{name}] base ACL 行不继承子树（personal:alice:lingtai 不可见，分享子树须显式 set_acl）"
+            );
             // M32: T1 评审 Minor-1——冒号定界锁（SQL 谓词与内存版同口径）：
             // personal:bob2 对 bob 不可见（子段须以 : 分隔，前缀相等不放宽）
             assert!(
@@ -6272,8 +6287,10 @@ mod dual_tests {
 
             // SQL 谓词 vs 内存版逐行一致（R-M10-1 语义统一）
             let everything = b.list_memories(None, None, None, 100, 0).await.unwrap();
-            // M32: 语料入 personal:bob2 → 全量 8 → 9 行（bob 可见集不变）
-            assert_eq!(everything.len(), 9, "[{name}] 全量（无过滤）");
+            // M32: 语料入 personal:alice:lingtai（I1 裁定锁行）与
+            // personal:bob2 → 全量 10 行（bob 可见集不变：alice 子树行被
+            // base ACL 行的精确口径挡在外面）
+            assert_eq!(everything.len(), 10, "[{name}] 全量（无过滤）");
             for m in &everything {
                 assert_eq!(
                     all.iter().any(|v| v.id == m.id),
@@ -6291,13 +6308,14 @@ mod dual_tests {
             assert_eq!(team.len(), 1, "[{name}] scope+谓词组合");
 
             // alice 视角（无 bob 行）：bob 的 personal（含项目子树）不可见，
-            // 可见 = 本人×2 + team + global = 4 行
+            // 可见 = 本人×2 + 本人项目子 scope（M32 三段归首段 owner）+ team
+            // + global = 5 行
             let alice_view = ScopeView::new("alice", b.list_acl().await.unwrap());
             let a_all = b
                 .list_memories_visible(None, None, None, &alice_view, 100, 0)
                 .await
                 .unwrap();
-            assert_eq!(a_all.len(), 4, "[{name}] alice 视角可见行数");
+            assert_eq!(a_all.len(), 5, "[{name}] alice 视角可见行数");
             assert!(
                 !a_all.iter().any(|m| m.scope == "personal:bob"),
                 "[{name}] bob 的 personal 对 alice 不可见"
@@ -6306,9 +6324,13 @@ mod dual_tests {
                 !a_all.iter().any(|m| m.scope == "personal:bob:lingtai"),
                 "[{name}] bob 的项目子 scope 对 alice 不可见"
             );
+            assert!(
+                a_all.iter().any(|m| m.scope == "personal:alice:lingtai"),
+                "[{name}] alice 的本人项目子 scope 可见（首段 owner 判主；与 bob 的 base ACL 不继承对照）"
+            );
 
             // 状态过滤与谓词组合（nm 缺省 Pending；Active 集合下仅 team/global
-            // 的 Active 播种……此处用 Pending 全量核对：9 行全 Pending）
+            // 的 Active 播种……此处用 Pending 全量核对：10 行全 Pending）
             let pending = b
                 .list_memories_visible(None, Some(&MemoryStatus::Pending), None, &view, 100, 0)
                 .await

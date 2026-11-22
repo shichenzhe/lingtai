@@ -638,7 +638,11 @@ fn proposal_scope(cluster: &[Memory]) -> String {
     // 字典序最小（确定性；sort_unstable 对 &str 无稳定性顾虑——取最小值
     // 与重复无关）
     projects.sort_unstable();
-    // M32: base = 多数 scope 的前两段（owner 段），与选定 project 拼回三段
+    // M32: base = 多数 scope 的前两段（owner 段），与选定 project 拼回三段。
+    // 畸形 4+ 段输入（REST 可直接构造 `personal:a:p:x`，encode 永不产出——
+    // valid_project 拒含冒号的 project 段，产侧至多三段）在此截断到两段
+    // base 再拼回三段：防御路径，第四段及以后静默丢弃（4+ 段无既有语义，
+    // 与 gen 的 nth(2) 取段、反解的首段口径同为「按三段约定收窄」）
     let base = majority.split(':').take(2).collect::<Vec<_>>().join(":");
     format!("{base}:{}", projects[0])
 }

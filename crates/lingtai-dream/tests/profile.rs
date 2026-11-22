@@ -631,7 +631,9 @@ async fn profile_dual_owner_each_distills_own_library() {
     assert!(!bob_msg.contains("回复一律用中文"), "{bob_msg}");
     assert!(
         !msgs.iter().any(|m| m.contains("团队素材")),
-        "team 库不成 owner、不归纳"
+        // T3-L1：M32 起 team 库自成 owner，本语料取待审态——不归纳的真实
+        // 原因是「无 active 素材」（team 轮静默空转），非「不成 owner」
+        "team 无 active 素材不归纳"
     );
 
     // 落点：各库各指针件（scope = scope_of_owner(owner)，source 键取库用户段）
