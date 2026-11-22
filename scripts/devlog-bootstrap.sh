@@ -128,9 +128,9 @@ dims = 1024
 
 [dream]
 schedule_secs = 5
-audit_sample = 2
-upgrade_scan = 10
-merge_scan = 10
+audit_sample = ${DEVLOG_AUDIT_SAMPLE:-2}
+upgrade_scan = ${DEVLOG_UPGRADE_SCAN:-10}
+merge_scan = ${DEVLOG_MERGE_SCAN:-10}
 profile = true
 EOF
 
