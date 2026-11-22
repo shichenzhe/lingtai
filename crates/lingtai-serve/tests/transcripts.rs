@@ -145,10 +145,14 @@ async fn get(
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
+    // axum 提取器拒绝（如 Query 反序列化失败）的 4xx body 是纯文本非
+    // JSON——宽容解析：JSON 失败回退字符串体（断言只看状态码）
     let body = if bytes.is_empty() {
         serde_json::Value::Null
     } else {
-        serde_json::from_slice(&bytes).unwrap()
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())
+        })
     };
     (status, body)
 }
@@ -264,9 +268,73 @@ async fn transcript_owner_gate_own_ok_foreign_404() {
     assert_eq!(body["status"], "missing", "{body}");
     assert_eq!(body["content"], serde_json::Value::Null, "{body}");
 
+    // bootstrap 超管（身份 "default"）读 bob 行 → 同 404（原文直读面从严：
+    // 行级租户门不因 is_super 放行，跨租户读递延显式 ACL——spec §A4 边界）
+    let (status, body) = get(
+        &app,
+        &format!("/api/transcripts/{}", bob_row.id),
+        Some("tok-tr-bootstrap"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
     // 未认证 → 401（中间件全局门，不进处理器）
     let (status, _) = get(&app, &format!("/api/transcripts/{}", bob_row.id), None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// 形态 2b（T2 评审 Major-1）：**旧格式指针跨 owner**——alice 携指向 bob
+/// 行的旧格式 `lt:t:<machine>:<date>:<bob 行 ULID>` 指针（`?owner=alice`
+/// 过参数门）→ 404。resolve_pointer 的旧格式/残形回落按末段行 id 回表
+/// 不做 owner 过滤（T1 audit 级合同），租户收口在端点层行级守卫——同一
+/// 行经行 id 路径是 404，指针路径不得是旁门。bob 本人携同指针（`?owner=
+/// bob`）→ 200 exact 正向对照（守卫不过度拦截）。
+#[tokio::test]
+async fn transcript_legacy_pointer_cross_owner_404() {
+    let data = DataDir::new();
+    let st = state_with(data.path());
+    let lt = Arc::clone(&st.lt);
+    let bob_row = upsert_owner(&lt, "bob", "mac-1", "bob-s1", "bob 的私有会话原文。").await;
+    let app = build_router_with_identities(
+        st,
+        Some(AuthIdentities::db_backed(
+            Some("tok-tr-legacy-bootstrap".into()),
+            lt.clone(),
+        )),
+    );
+    let tok_alice = create_user_token(&app, "tok-tr-legacy-bootstrap", "alice").await;
+    let tok_bob = create_user_token(&app, "tok-tr-legacy-bootstrap", "bob").await;
+    let date = bob_row.at.split('T').next().unwrap_or("");
+    let legacy = format!("lt:t:{}:{}:{}", bob_row.machine, date, bob_row.id);
+
+    // alice 携指向 bob 行的旧格式指针（owner 参数门已过）→ 404（行级
+    // 守卫拦下回表命中）
+    let (status, body) = get(
+        &app,
+        &format!("/api/transcripts/{}?owner=alice", enc(&legacy)),
+        Some(&tok_alice),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "旧格式指针不得成为跨租户读旁门：{body}"
+    );
+    assert!(
+        body["error"].as_str().unwrap().contains("not found"),
+        "与无行同文案：{body}"
+    );
+
+    // bob 本人携同指针 → 200 exact（正向对照）
+    let (status, body) = get(
+        &app,
+        &format!("/api/transcripts/{}?owner=bob", enc(&legacy)),
+        Some(&tok_bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "exact", "{body}");
+    assert_eq!(body["content"], "bob 的私有会话原文。", "{body}");
 }
 
 /// 形态 3：新格式指针（URL 编码）哈希门控匹配 → 200 exact；旧格式指针
@@ -450,6 +518,21 @@ async fn transcript_max_chars_clamps_and_marks_truncated() {
     .await;
     assert_eq!(body["content"].as_str().unwrap().chars().count(), 24_000);
     assert_eq!(body["truncated"], true);
+
+    // 非数字/负数 → axum Query 提取器 400（usize 解析拒绝，显式报错
+    // 而非静默忽略——调用方拼错立即可见）
+    for bad in ["abc", "-5"] {
+        let (status, _) = get(
+            &app,
+            &format!(
+                "/api/transcripts/{}?owner=default&max_chars={bad}",
+                enc(&ptr)
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "max_chars={bad} 应 400");
+    }
 
     // 小值（10）生效
     let (_, body) = get(

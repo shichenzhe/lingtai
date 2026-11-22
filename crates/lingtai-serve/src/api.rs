@@ -1382,7 +1382,10 @@ fn transcript_not_found(id: &str) -> Response {
 ///   指引文案）且必须 == 请求者本人（他人 owner → 404 防探测）；解析三态
 ///   ——Exact → 200 exact / Changed → 200 changed（当前内容 +
 ///   `pointer_hash`，不静默对照）/ Missing → **200 + status=missing +
-///   内容键 null**（端点可达、内容缺席，与 404 分层，R-M31-3）。
+///   内容键 null**（端点可达、内容缺席，与 404 分层，R-M31-3）。三态之上
+///   再叠**行级守卫**：Exact/Changed 的在场行 owner 必须 == 请求者
+///   （resolve_pointer 的旧格式/残形回落按行 id 回表不做 owner 过滤——
+///   T1 audit 级合同；租户收口在端点层，不过 → 404 与无行同义）。
 ///
 /// 授权面 = 已认证全局门（`/api/l0` 同款：中间件 401 已拒未认证；无鉴权
 /// 模式直通）。owner 口径沿 M18 身份链（token 用户名；未鉴权/无鉴权模式
@@ -1420,7 +1423,13 @@ async fn transcript_view(
             return transcript_not_found(&id);
         }
         return match resolve_pointer(&*st.lt.store, &id, ptr_owner).await {
-            Ok(PointerResolution::Exact(row)) => (
+            // 行级守卫（T2 评审 Major-1）：resolve_pointer 的旧格式/残形
+            // 回落按末段行 id 回表**不做 owner 过滤**（T1 audit 级合同，
+            // core 侧不改）——端点层的租户收口在此： Exact/Changed 的
+            // 在场行 owner 必须 == 请求者，不过 → 404 与无行同文案同码
+            //（新格式 Changed 经 latest_transcript_for 本就 owner 范围，
+            // 守卫为防御纵深——core 解析面漂移时端点不裸奔）
+            Ok(PointerResolution::Exact(row)) if row.owner == me => (
                 StatusCode::OK,
                 Json(TranscriptDto::of_row("exact", &row, max_chars)),
             )
@@ -1428,10 +1437,14 @@ async fn transcript_view(
             Ok(PointerResolution::Changed {
                 current,
                 pointer_hash,
-            }) => {
+            }) if current.owner == me => {
                 let mut dto = TranscriptDto::of_row("changed", &current, max_chars);
                 dto.pointer_hash = Some(pointer_hash);
                 (StatusCode::OK, Json(dto)).into_response()
+            }
+            // 在场行 owner 非本人（旧格式/残形回落的跨租户行）：同 404
+            Ok(PointerResolution::Exact(_) | PointerResolution::Changed { .. }) => {
+                transcript_not_found(&id)
             }
             // 指针解析无行：端点可达、内容缺席——200 missing（非 404）
             Ok(PointerResolution::Missing) => {
