@@ -51,12 +51,14 @@ use lingtai_core::redact::redact_text;
 use lingtai_core::APPROVED_EVENT_KIND;
 
 /// 编码级 system prompt（逐字常量，brief M2-4 指定；M32 spec §A1-2 增补
-/// 可选 `project` 字段指引——增补段之后勿改动措辞）。
+/// 可选 `project` 字段指引——增补段之后勿改动措辞；M35 T2 评审第二刀
+/// 增补输出形态澄清——Qwen3.6 实测被 project 指引诱发输出顶层
+/// `{"project", "data"}` 包裹对象，prompt 侧预防 + parse 侧容错双管）。
 pub const ENCODE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆编码器。从一段编码 Agent 的会话流水（JSONL）中提炼值得长期记住的隐性经验。
 只提炼：明确的决策与选型理由、新发现的长效约束/规则、踩坑与根因、用户表达的偏好、敲定的固定流程。
 不要记录：易变事实（当前坐标/临时状态/文件当前内容）、寒暄、单次查询结果、可以从代码推导的信息。
-输出：仅一个 JSON 数组，无其他文字。每元素 {\"title\": \"简短标题(<=20字)\", \"body\": \"一两句完整陈述，剥离单次场景\", \"tags\": [\"主题\"], \"type\": \"episodic\"}。
-若能从 transcript 判断当前项目名，输出 project 字段：短标识符（slug 形态，无空格无冒号，如 lingtai、mcp-gateway）；判断不出则省略该字段，不要虚构。
+输出：仅一个 JSON 数组（裸数组，不得包裹在任何对象里），无其他文字。每元素 {\"title\": \"简短标题(<=20字)\", \"body\": \"一两句完整陈述，剥离单次场景\", \"tags\": [\"主题\"], \"type\": \"episodic\"}。
+若能从 transcript 判断当前项目名，输出 project 字段：短标识符（slug 形态，无空格无冒号，如 lingtai、mcp-gateway）；判断不出则省略该字段，不要虚构。project 是数组元素内的字段，不要输出顶层包裹对象（如 {\"project\": \"...\", \"data\": [...]}）。
 没有值得记的内容时输出 []。";
 
 /// pre-M18 的全局编码水位键（**遗留**，R-M18-4 迁移源）：M18 起活跃键为
@@ -515,9 +517,39 @@ fn transcript_source(t: &TranscriptRecord) -> String {
 /// `personal:<owner>:<project>`，base 为 [`scope_of_owner`] 产物）；
 /// 无/非法 project → base 两段零漂移（`NewMemory::validate` 的
 /// split_once 校验天然放行三段，R-M32-4）。
+///
+/// M35（T2 评审第二刀）双形态容错：除裸数组（契约形态）外接受顶层
+/// `{"project"?: string, "data": [...]}` 包裹对象——Qwen3.6 实测漂移
+/// 形态（M32 project 指引诱发模型把 project 提到顶层包裹，v3 重放 55%
+/// parse_fail 的根因）。unwrap `data` 为数组体；顶层 `project` 仅当合法
+/// slug 时作为**缺省**应用到未自带（合法）project 的元素——元素级优先。
+/// 无 `data` 键 / `data` 非数组的对象**仍报错**（静默吞错形态会连真正的
+/// 坏输出一起吞成空列表——parse_fail 的可观测性是水位推进语义的前提）。
 fn parse_items(raw: &str, scope: &str, source: &str) -> anyhow::Result<Vec<NewMemory>> {
-    let items: Vec<RawItem> = serde_json::from_str(strip_code_fence(raw))
+    let v: serde_json::Value = serde_json::from_str(strip_code_fence(raw))
         .context("LLM output is not a JSON array of memory items")?;
+    let (items, wrapped_project): (Vec<RawItem>, Option<&str>) = if v.is_array() {
+        (
+            serde_json::from_value(v).context("LLM output is not a JSON array of memory items")?,
+            None,
+        )
+    } else if let serde_json::Value::Object(map) = &v {
+        let data = map.get("data").context(
+            "LLM output is a JSON object without a \"data\" array \
+             (wrapped shape must be {\"project\"?, \"data\": [...]})",
+        )?;
+        let items = serde_json::from_value(data.clone())
+            .context("LLM output \"data\" is not a JSON array of memory items")?;
+        // 顶层 project 防呆同元素级（valid_project：trim/无冒号/≤64），
+        // 非法忽略不落段
+        let wp = map
+            .get("project")
+            .and_then(serde_json::Value::as_str)
+            .and_then(valid_project);
+        (items, wp)
+    } else {
+        anyhow::bail!("LLM output is neither a JSON array nor a wrapped {{\"data\"}} object");
+    };
     let mut out = Vec::with_capacity(items.len());
     for (i, it) in items.into_iter().enumerate() {
         let title = it
@@ -525,8 +557,15 @@ fn parse_items(raw: &str, scope: &str, source: &str) -> anyhow::Result<Vec<NewMe
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         // M32: 项目打标（spec §A1-2）——合法 project 拼 base 成三段子 scope
-        // （null/缺省/非法同落 base 两段：Option 化后 null 容忍为缺省）
-        let item_scope = match it.project.as_deref().and_then(valid_project) {
+        // （null/缺省/非法同落 base 两段：Option 化后 null 容忍为缺省）；
+        // M35 包裹缺省：元素级合法 project 优先，退顶层包裹合法 project，
+        // 再退 base（元素级非法不可用时不丢信息——用得上就用顶层缺省）
+        let item_scope = match it
+            .project
+            .as_deref()
+            .and_then(valid_project)
+            .or(wrapped_project)
+        {
             Some(p) => format!("{scope}:{p}"),
             None => scope.to_string(),
         };
@@ -608,6 +647,10 @@ mod tests {
         assert!(ENCODE_SYSTEM_PROMPT.contains("project"));
         assert!(ENCODE_SYSTEM_PROMPT.contains("slug"));
         assert!(ENCODE_SYSTEM_PROMPT.contains("不要虚构"));
+        // M35 第二刀：输出形态澄清——元素内字段 + 禁顶层包裹 + 裸数组强化
+        assert!(ENCODE_SYSTEM_PROMPT.contains("不要输出顶层包裹对象"));
+        assert!(ENCODE_SYSTEM_PROMPT.contains("裸数组"));
+        assert!(ENCODE_SYSTEM_PROMPT.contains("不得包裹在任何对象里"));
     }
 
     #[test]
@@ -678,6 +721,85 @@ mod tests {
         assert!(e.to_string().contains("not a JSON array"), "{e:#}");
         let e = parse_items(r#"[{"body":"   "}]"#, "personal:hjx", "s").unwrap_err();
         assert!(e.to_string().contains("validation"), "{e:#}");
+    }
+
+    // ---- M35（T2 评审第二刀）：包裹 {project,data} 形态容错 ----
+
+    /// Qwen3.6 实测漂移形态：顶层 `{"project": ..., "data": [...]}` 包裹
+    /// 对象（M32 project 指引诱发模型把 project 提到顶层）——unwrap data
+    /// 为数组体；顶层 project（合法 slug 时）作**缺省**应用到未自带
+    /// project 的元素；顶层非法 project 忽略（不伪造）；空包裹数组 =
+    /// 合法的"没有值得记"。
+    #[test]
+    fn parse_items_unwraps_wrapped_project_data_shape() {
+        let scope = "personal:hjx";
+        let source = "lt:t:mac-1:2026-11-15:01jd";
+        let raw = r#"{"project": "lingtai", "data": [{"title": "选型", "body": "统一用 pnpm。"}]}"#;
+        let items = parse_items(raw, scope, source).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].scope, "personal:hjx:lingtai",
+            "顶层合法 project 作缺省应用"
+        );
+        // 顶层非法 project（含冒号 → 伪造第四段）→ 忽略，元素落 base
+        let raw_bad = r#"{"project": "a:b", "data": [{"body": "内容。"}]}"#;
+        let items = parse_items(raw_bad, scope, source).unwrap();
+        assert_eq!(
+            items[0].scope, "personal:hjx",
+            "顶层非法 project 忽略不落段"
+        );
+        // 空包裹数组 = 合法的"没有值得记"
+        assert!(
+            parse_items(r#"{"project": "lingtai", "data": []}"#, scope, source)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// 元素级 project 优先于顶层缺省；无（合法）project 的元素吃顶层缺省。
+    #[test]
+    fn parse_items_element_project_overrides_wrapped_default() {
+        let scope = "personal:hjx";
+        let source = "lt:t:mac-1:2026-11-15:01jd";
+        let raw = r#"{"project": "lingtai", "data": [
+            {"body": "元素级打标。", "project": "mcp-gateway"},
+            {"body": "无元素级，吃顶层缺省。"},
+            {"body": "元素级非法（含冒号），退顶层缺省。", "project": "x:y"}
+        ]}"#;
+        let items = parse_items(raw, scope, source).unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].scope, "personal:hjx:mcp-gateway", "元素级优先");
+        assert_eq!(items[1].scope, "personal:hjx:lingtai", "无元素级吃顶层缺省");
+        assert_eq!(
+            items[2].scope, "personal:hjx:lingtai",
+            "元素级非法不可用 → 退顶层合法缺省（保信息不落 base）"
+        );
+    }
+
+    /// 无 data 键的对象 / data 非数组 / 非对象非数组 → 仍 fail（不静默吞
+    /// ——静默吞错形态会连真正的坏输出一起吞成空列表，parse_fail 的
+    /// 可观测性是水位推进语义的前提）。
+    #[test]
+    fn parse_items_object_without_data_array_still_fails() {
+        let scope = "personal:hjx";
+        let source = "lt:t:mac-1:2026-11-15:01jd";
+        assert!(
+            parse_items(r#"{"project": "lingtai"}"#, scope, source).is_err(),
+            "无 data 键"
+        );
+        assert!(
+            parse_items(r#"{"items": [{"body": "x"}]}"#, scope, source).is_err(),
+            "别的键名不认"
+        );
+        assert!(
+            parse_items(r#"{"data": "not-an-array"}"#, scope, source).is_err(),
+            "data 非数组"
+        );
+        assert!(
+            parse_items(r#""bare string""#, scope, source).is_err(),
+            "裸字符串"
+        );
+        assert!(parse_items("42", scope, source).is_err(), "裸数字");
     }
 
     /// （M32，spec §A1-2）project 产出 → 三段子 scope
