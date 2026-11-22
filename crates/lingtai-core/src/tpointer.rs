@@ -147,8 +147,10 @@ pub enum PointerResolution {
 ///   空段）回落旧格式 id 回表路径（与 audit `resolve_transcript` 同序：
 ///   id 段照取、回表查无行 → Missing，不炸管线）。
 ///
-/// 返回 `Err` 仅当底账读失败（store 透传）。
-pub async fn resolve_pointer<S: StoreBackend>(
+/// 返回 `Err` 仅当底账读失败（store 透传）。`S: ?Sized`——`&dyn
+/// StoreBackend` 可直入（M31 Task 2：REST 端点经 `Lingtai.store` 的
+/// trait 对象调用，与具体后端调用方同形）。
+pub async fn resolve_pointer<S: StoreBackend + ?Sized>(
     store: &S,
     pointer: &str,
     owner: &str,

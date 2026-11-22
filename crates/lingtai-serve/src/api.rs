@@ -33,6 +33,11 @@
 //! M13-TB 起：`GET /api/l0`（L0 会话摘要，[`crate::l0`]）——已认证全局门
 //! （stats 同款 reader+）；M18 Task 4 起数据面按请求者身份（owner）过滤
 //! ——本人的最近会话窗口，见 [`crate::l0`] 模块注释。
+//! M31 起（spec §A4-1）：`GET /api/transcripts/{id}` T0 回溯读端点——
+//! `:id` 双语义（ULID 行 id 直读 / URL 编码 `lt:t:` 指针串经
+//! [`resolve_pointer`] 展示语义解析），owner 门沿 M18 身份链口径（他人行
+//! 404 与无行同义；指针路径 `?owner=` 必须 == 请求者本人）。transcript
+//! **原文未脱敏**——本人租户限制是安全边界（spec §A4 边界）。
 //! M15 起：`/api/users` 账号管理六端点（GET 列表 / POST 建号（201 + token
 //! 一次性返回）/ reset-token / disable / enable / DELETE（物理删 + scope_acl
 //! 级联清理）——仅超管（[`crate::auth::user_management_denied`]，无鉴权
@@ -58,7 +63,11 @@ use lingtai_core::Lingtai;
 use lingtai_core::backend::{Role, ScopeSel, ScopeView, TimeRange};
 use lingtai_core::graph::SubGraph;
 use lingtai_core::index::MemFilter;
-use lingtai_core::model::{CoreError, Memory, MemoryStatus, MemoryType, NewMemory};
+use lingtai_core::model::{
+    CoreError, Memory, MemoryStatus, MemoryType, NewMemory, TranscriptRecord,
+};
+use lingtai_core::tpointer::{PointerResolution, resolve_pointer};
+use lingtai_dream::encode::{DEFAULT_OWNER, truncate_chars};
 use lingtai_mcp::{AddMemoryRequest, CaptureEvent, MemoryDto, capture_event};
 use serde::Deserialize;
 
@@ -88,6 +97,9 @@ pub fn router() -> Router<Arc<AppState>> {
         // M13-TB：L0 会话摘要端点（spec §12.9-2；已认证全局门——stats
         // 同款 reader+；`[gen] l0 = false` 时处理器内出 404）
         .route("/api/l0", get(crate::l0::view))
+        // M31（spec §A4-1）：T0 回溯读端点——`:id` 双语义（ULID 行 id 直读
+        // / URL 编码 `lt:t:` 指针串，owner 门 M18 身份链口径）
+        .route("/api/transcripts/{id}", get(transcript_view))
         // M9-T2：scope ACL 管理端点（仅超管，v1 简化裁定）
         .route("/api/acl", get(acl_list))
         .route(
@@ -1266,6 +1278,179 @@ async fn graph_view(
 struct GraphResponseDto {
     nodes: Vec<GraphNodeDto>,
     edges: Vec<GraphEdgeDto>,
+}
+
+// ---- M31（spec §A4-1）：GET /api/transcripts/{id} T0 回溯读端点 ----
+
+/// content 截断缺省与钳制顶（spec §A4-1："沿 encode 的 24k 上限或参数化"
+/// ——两者兼取：`?max_chars=` 钳 [1, 24000]，缺省 24000；截断按字符边界
+/// 不切碎 UTF-8，[`truncate_chars`] 与 encode / l0 同一截断语义）。
+const TRANSCRIPT_MAX_CHARS: usize = 24_000;
+
+/// `?max_chars=` 归一：缺省 24000，域 [1, 24000]（0 → 1、越顶 → 24000）。
+fn clamp_transcript_max_chars(raw: Option<usize>) -> usize {
+    raw.unwrap_or(TRANSCRIPT_MAX_CHARS)
+        .clamp(1, TRANSCRIPT_MAX_CHARS)
+}
+
+#[derive(Deserialize)]
+struct TranscriptQuery {
+    /// `lt:t:` 指针路径必带（缺/空串 → 400 带指引文案）；行 id 路径
+    /// 不需要（行 owner 由行自身携带判定）。
+    owner: Option<String>,
+    /// content 截断上限（钳制见 [`clamp_transcript_max_chars`]）。
+    max_chars: Option<usize>,
+}
+
+/// transcript 响应 wire 形态（键序即裁定文案原序）：`{status, id, owner,
+/// machine, project, session_id, agent, at, content, truncated,
+/// pointer_hash?}`。missing 时内容键全 null（端点可达、内容缺席——与
+/// 404〔行不存在/无权限〕语义分层，R-M31-3）；`pointer_hash` 仅 changed
+/// 附带（skip 序列化——exact/missing 响应无此键）。
+#[derive(serde::Serialize)]
+struct TranscriptDto {
+    status: &'static str,
+    id: Option<String>,
+    owner: Option<String>,
+    machine: Option<String>,
+    project: Option<String>,
+    session_id: Option<String>,
+    agent: Option<String>,
+    at: Option<String>,
+    content: Option<String>,
+    truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pointer_hash: Option<String>,
+}
+
+impl TranscriptDto {
+    /// 在场行（exact/changed 共用）：元信息全量 + 截断后的 content
+    /// （`truncated` = 截断是否实际发生——按字符数计，不切碎 UTF-8）。
+    fn of_row(status: &'static str, row: &TranscriptRecord, max_chars: usize) -> Self {
+        let truncated = row.content.chars().count() > max_chars;
+        Self {
+            status,
+            id: Some(row.id.clone()),
+            owner: Some(row.owner.clone()),
+            machine: Some(row.machine.clone()),
+            project: Some(row.project.clone()),
+            session_id: Some(row.session_id.clone()),
+            agent: Some(row.agent.clone()),
+            at: Some(row.at.clone()),
+            content: Some(truncate_chars(&row.content, max_chars).to_string()),
+            truncated,
+            pointer_hash: None,
+        }
+    }
+
+    /// 无行形态：200 + status=missing + 内容键 null（R-M31-3 分层语义）。
+    fn missing() -> Self {
+        Self {
+            status: "missing",
+            id: None,
+            owner: None,
+            machine: None,
+            project: None,
+            session_id: None,
+            agent: None,
+            at: None,
+            content: None,
+            truncated: false,
+            pointer_hash: None,
+        }
+    }
+}
+
+/// 404（行 id 路径无行 / 他人行；指针路径 owner 非本人——防探测）：两因
+/// 同文案同码，不区分不泄漏（M18 行级口径——越权 ≠ 不存在）。
+fn transcript_not_found(id: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({ "error": format!("transcript {id} not found") })),
+    )
+        .into_response()
+}
+
+/// `GET /api/transcripts/{id}`（M31，spec §A4-1）：Agent 回溯 T0 原文——
+/// `:id` 双语义：
+///
+/// - **ULID 行 id**（非 `lt:t:` 起头）：直读 [`StoreBackend::get_transcript`]
+///   加行 owner 门（`row.owner == 请求者` → 200 exact；他人行/无行 → 404
+///   同义）；
+/// - **`lt:t:` 指针串**（URL 编码进路径段，前缀判别后走
+///   [`resolve_pointer`] 展示语义解析）：**`?owner=` 必带**（缺/空 → 400
+///   指引文案）且必须 == 请求者本人（他人 owner → 404 防探测）；解析三态
+///   ——Exact → 200 exact / Changed → 200 changed（当前内容 +
+///   `pointer_hash`，不静默对照）/ Missing → **200 + status=missing +
+///   内容键 null**（端点可达、内容缺席，与 404 分层，R-M31-3）。
+///
+/// 授权面 = 已认证全局门（`/api/l0` 同款：中间件 401 已拒未认证；无鉴权
+/// 模式直通）。owner 口径沿 M18 身份链（token 用户名；未鉴权/无鉴权模式
+/// 恒 [`DEFAULT_OWNER`]，与 capture 的 owner 注入同源）。`?max_chars=`
+/// 钳 [1, 24000] 缺省 24000（[`clamp_transcript_max_chars`]）。
+/// transcript 原文**未脱敏**（dream 输入侧才脱敏）——本人租户限制是
+/// 安全边界（spec §A4 边界），不做 redact。
+async fn transcript_view(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path(id): Path<String>,
+    Query(p): Query<TranscriptQuery>,
+) -> Response {
+    // 身份链 owner（l0 view 同源：token 用户名；无鉴权态恒 "default"
+    // ——读路径无 scope 判定，不建 ScopeGuard）
+    let me = auth
+        .map(|e| e.0.user)
+        .unwrap_or_else(|| DEFAULT_OWNER.to_string());
+    let max_chars = clamp_transcript_max_chars(p.max_chars);
+    if id.starts_with("lt:t:") {
+        // 指针路径：owner 参数必带（缺/空 → 400 指引）且 == 本人（他人
+        // owner → 404，与无行同义——防探测）
+        let Some(ptr_owner) = p.owner.as_deref().map(str::trim).filter(|o| !o.is_empty()) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "query parameter `owner` is required when :id is an `lt:t:` \
+                     pointer (URL-encoded): GET /api/transcripts/<pointer>?owner=<username> \
+                     — pointer lookup is tenant-scoped; owner must equal the requesting user"
+                })),
+            )
+                .into_response();
+        };
+        if ptr_owner != me {
+            return transcript_not_found(&id);
+        }
+        return match resolve_pointer(&*st.lt.store, &id, ptr_owner).await {
+            Ok(PointerResolution::Exact(row)) => (
+                StatusCode::OK,
+                Json(TranscriptDto::of_row("exact", &row, max_chars)),
+            )
+                .into_response(),
+            Ok(PointerResolution::Changed {
+                current,
+                pointer_hash,
+            }) => {
+                let mut dto = TranscriptDto::of_row("changed", &current, max_chars);
+                dto.pointer_hash = Some(pointer_hash);
+                (StatusCode::OK, Json(dto)).into_response()
+            }
+            // 指针解析无行：端点可达、内容缺席——200 missing（非 404）
+            Ok(PointerResolution::Missing) => {
+                (StatusCode::OK, Json(TranscriptDto::missing())).into_response()
+            }
+            Err(e) => error_response(e),
+        };
+    }
+    // 行 id 路径：直读 + 行 owner 门（match guard 不过 → 落 404 分支：
+    // 他人行与无行同文案同码，不区分不泄漏）
+    match st.lt.store.get_transcript(&id).await {
+        Ok(Some(row)) if row.owner == me => (
+            StatusCode::OK,
+            Json(TranscriptDto::of_row("exact", &row, max_chars)),
+        )
+            .into_response(),
+        Ok(_) => transcript_not_found(&id),
+        Err(e) => error_response(e),
+    }
 }
 
 // ---- M7-T2：只读统计端点 GET /api/stats（wire 唯一授权扩展，M1 契约不动） ----
