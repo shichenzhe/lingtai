@@ -345,6 +345,49 @@ pub enum RewriteRoads {
     Both,
 }
 
+/// 正浮点权重值（M36，`[search.type_weights]` 值域门）：≤0 / NaN 在
+/// serde 反序列化期即拒——「解析期报错」形态沿 `hybrid_recall` 负值拒
+/// 先例（0 = 全灭该 type 属配置错误非合法关闭态；关闭态 = 不给键 = 1；
+/// serde 面无法用类型表达值域，自定义 [`serde::Deserialize`] 补齐）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PositiveF64(f64);
+
+impl<'de> serde::de::Deserialize<'de> for PositiveF64 {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = f64::deserialize(d)?;
+        // NaN 与 0 的比较结果均非 >0 → 显式双判（NaN <= 0.0 为 false，
+        // 不能只写 v <= 0.0）
+        if v.is_nan() || v <= 0.0 {
+            return Err(serde::de::Error::custom(format!(
+                "type_weights values must be positive floats, got {v}"
+            )));
+        }
+        Ok(PositiveF64(v))
+    }
+}
+
+/// `[search.type_weights]` 子表（M36，spec §A3，A3 分层检索路由的配置
+/// 面）：键 = `episodic|semantic|procedural|feedback|user` 五 type 显式
+///（非法 type 名 `deny_unknown_fields` 拒）；值 = 正浮点（≤0 / NaN
+/// 解析即拒，见 [`PositiveF64`]）；未给键槽位 = 1（identity）。缺省无
+/// 子表 = None = identity 全 1——检索行为逐字节零漂移（M12 教训：读数
+/// 出来前不动生产缺省，评测臂经 `LINGTAI_EVAL_EXTRA_TOML` 显式开）。
+/// 核心侧形态与加权语义见 [`lingtai_core::vector::TypeWeights`]。
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TypeWeightsCfg {
+    /// episodic 行权重（缺省 1 = identity）。
+    episodic: Option<PositiveF64>,
+    /// semantic 行权重（缺省 1 = identity）。
+    semantic: Option<PositiveF64>,
+    /// procedural 行权重（缺省 1 = identity）。
+    procedural: Option<PositiveF64>,
+    /// feedback 行权重（缺省 1 = identity）。
+    feedback: Option<PositiveF64>,
+    /// user 行权重（缺省 1 = identity）。
+    user: Option<PositiveF64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
 #[serde(default)]
 pub struct SearchCfg {
@@ -415,6 +458,14 @@ pub struct SearchCfg {
     /// 过滤在场的 over-fetch 窗仍受 core BM25_WEIGHT_WINDOW_CAP=200 钳制。
     /// 负值/非整数 TOML 解析即拒（沿 `rrf_k` 先例）。
     pub hybrid_recall: usize,
+    /// type 路由权重（M36，spec §A3，`[search.type_weights]` 子表）：五
+    /// type 显式键（`episodic|semantic|procedural|feedback|user`）= 正
+    /// 浮点；缺省无子表 = None = identity 全 1（现状逐字节零漂移——M12
+    /// 教训：读数出来前不动生产缺省，评测臂经 `LINGTAI_EVAL_EXTRA_TOML`
+    /// 显式开）。≤0 / NaN / 非法 type 名 TOML 解析即拒
+    /// （[`TypeWeightsCfg`] / [`PositiveF64`]）；注入形态
+    /// [`SearchCfg::type_weights`]。
+    pub type_weights: Option<TypeWeightsCfg>,
 }
 
 impl Default for SearchCfg {
@@ -433,6 +484,7 @@ impl Default for SearchCfg {
             rerank_context: RerankContext::Plain,
             query_rewrite_roads: RewriteRoads::Bm25,
             hybrid_recall: 30,
+            type_weights: None,
         }
     }
 }
@@ -492,6 +544,22 @@ impl SearchCfg {
     /// [`SearchCfg::weights`] 的负值钳 0 同口径）。
     pub fn graph_weight(&self) -> f64 {
         self.graph_weight.max(0.0)
+    }
+
+    /// type 路由权重注入形态（M36，spec §A3）：None 或未给键槽位 → 1
+    /// （identity）；值域已由解析面校验（正浮点），此处直接透传（缺省
+    /// identity = 检索行为零漂移）。
+    pub fn type_weights(&self) -> lingtai_core::vector::TypeWeights {
+        let Some(t) = &self.type_weights else {
+            return lingtai_core::vector::TypeWeights::default();
+        };
+        lingtai_core::vector::TypeWeights {
+            episodic: t.episodic.map_or(1.0, |p| p.0),
+            semantic: t.semantic.map_or(1.0, |p| p.0),
+            procedural: t.procedural.map_or(1.0, |p| p.0),
+            feedback: t.feedback.map_or(1.0, |p| p.0),
+            user: t.user.map_or(1.0, |p| p.0),
+        }
     }
 }
 
@@ -1162,6 +1230,23 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     // spec §12.8-1——[search] 显式给键即改；全 0 时能力日志一行说明）
     let weights = cfg.search.weights();
     lt.set_search_weights(weights);
+    // type 路由权重（M36，spec §A3，[search.type_weights]）：缺省 None =
+    // identity 全 1（检索行为逐字节零漂移——M12 教训：读数出来前不动
+    // 生产缺省，评测臂经 LINGTAI_EVAL_EXTRA_TOML 显式开）。权重作用于
+    // 混合排序段（rerank 前——精排窗按加权序取，精排语义相关性不被
+    // type 扭曲）；explain 因子分解不含 type 项（已知限制，core 注记）
+    let type_weights = cfg.search.type_weights();
+    lt.set_type_weights(type_weights);
+    if !type_weights.is_identity() {
+        tracing::info!(
+            episodic = type_weights.episodic,
+            semantic = type_weights.semantic,
+            procedural = type_weights.procedural,
+            feedback = type_weights.feedback,
+            user = type_weights.user,
+            "search type routing enabled (M36): fused scores scaled per memory type before rerank"
+        );
+    }
     // RRF 融合常数（M12，[search] rrf_k）：缺省 60，注入覆盖（eval 扫参通路）
     lt.set_rrf_k(cfg.search.rrf_k());
     // RRF 两路权重（M27 W2，[search] bm25/vec_road_weight）：缺省
@@ -1838,6 +1923,7 @@ mod tests {
                 rerank_context: RerankContext::Plain,
                 query_rewrite_roads: RewriteRoads::Bm25,
                 hybrid_recall: 30,
+                type_weights: None,
             },
             "缺省 = 0.1/0/τ30（M12 校准落定：冻结兼容域内最优）"
         );

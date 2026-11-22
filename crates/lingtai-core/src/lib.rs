@@ -38,7 +38,7 @@ use crate::backend::{NewEdge, ReplaceKind, ScopeView, StoreBackend, TranscriptUp
 use crate::index::{HitExplain, Indexer, MemFilter, SearchHit};
 use crate::model::{Memory, MemoryStatus, NewEvent, NewMemory, NewTranscript, TranscriptRecord};
 use crate::sqlite::SqliteStore;
-use crate::vector::{Embedder, Reranker, SearchWeights, recency_boost, rrf_fuse};
+use crate::vector::{Embedder, Reranker, SearchWeights, TypeWeights, recency_boost, rrf_fuse};
 
 /// hybrid 检索：BM25 与向量两路各自的召回条数（M27 W1 起为槽位
 /// [`Lingtai::hybrid_recall`] 的缺省值——`[search] hybrid_recall` 经
@@ -117,6 +117,12 @@ pub struct Lingtai {
     /// serve 启动按 `[search]` 注入（M12 校准落定 serve 缺省 0.1/0/τ30，
     /// spec §12.8-1——eval 矩阵见 README 调优指南）。
     search_weights: RwLock<SearchWeights>,
+    /// type 路由权重（M36，spec §A3，`[search.type_weights]`）：缺省
+    /// [`TypeWeights::default`] = 全 1 identity（未注入时检索行为与
+    /// M36 前逐字节一致）；serve 启动注入。加权语义：type_w 在既有
+    /// 加权循环内、`1.0 + b + cw` 乘完后再乘（见
+    /// [`TypeWeights`]）。
+    type_weights: RwLock<TypeWeights>,
     /// RRF 融合常数 k（M12，`[search] rrf_k`）：缺省 [`RRF_K`] = 60；
     /// serve 启动注入覆盖（eval 扫参通路）。0 钳 1。
     rrf_k: RwLock<u32>,
@@ -294,6 +300,7 @@ impl Lingtai {
             reranker: RwLock::new(None),
             query_rewriter: RwLock::new(None),
             search_weights: RwLock::new(SearchWeights::default()),
+            type_weights: RwLock::new(TypeWeights::default()),
             rrf_k: RwLock::new(RRF_K),
             road_weights: RwLock::new(ROAD_WEIGHTS),
             rerank_top: RwLock::new(RERANK_TOP),
@@ -649,6 +656,15 @@ impl Lingtai {
     /// serve 启动按 `[search]` 注入；任一因子 ≤0 即该因子关（"0=关"）。
     pub fn set_search_weights(&self, w: SearchWeights) {
         *self.search_weights.write().unwrap() = w;
+    }
+
+    /// 注入 type 路由权重（M36，spec §A3，`[search.type_weights]`；缺省
+    /// [`TypeWeights::default`] = 全 1 identity，检索行为逐字节零漂移）。
+    /// 值域校验（正浮点 / 非法 type 名拒）在 serve 解析面——core setter
+    /// 是信任注入，与 [`Self::set_road_weights`] 的「serve 校验 NaN /
+    /// core 面不重复判」分工同口径。
+    pub fn set_type_weights(&self, w: TypeWeights) {
+        *self.type_weights.write().unwrap() = w;
     }
 
     /// 注入 RRF 融合常数 k（M12，`[search] rrf_k`；缺省 [`RRF_K`] = 60）。
@@ -1236,17 +1252,19 @@ impl Lingtai {
         }
 
         // RRF 快照（加权前；explain 分解用——M21 起图路开时含图路贡献，
-        // 恒等式 final = rrf × (1 + recency_boost? + confidence_w) 仍成立；
-        // 缺省图路关时与两路快照逐位一致）
+        // 恒等式 final = rrf × (1 + recency_boost? + confidence_w) 仍成立
+        //（M36 起 type_weights 开时再乘 w_type——explain parts 不含该项，
+        // 已知限制，见下方加权段注）；缺省图路关时与两路快照逐位一致）
         let rrf_by_id: HashMap<String, f32> = if explain {
             entries.iter().map(|(id, s)| (id.clone(), *s)).collect()
         } else {
             HashMap::new()
         };
         let weights = *self.search_weights.read().unwrap();
+        let type_weights = *self.type_weights.read().unwrap();
         // 加权因子分解快照（id → (recency_boost?, confidence_w)）
         let mut explain_parts: HashMap<String, (Option<f32>, f32)> = HashMap::new();
-        if !weights.all_disabled() {
+        if !weights.all_disabled() || !type_weights.is_identity() {
             let now = chrono::Utc::now();
             for (id, score) in &mut entries {
                 let (b, cw) = Self::weight_parts(by_id.get(id.as_str()).copied(), &weights, now);
@@ -1254,6 +1272,18 @@ impl Lingtai {
                     explain_parts.insert(id.clone(), (b, cw));
                 }
                 *score *= 1.0 + b.unwrap_or(0.0) + cw;
+                // type 路由第三因子（M36，spec §A3）：`1.0 + b + cw` 乘完后
+                // 再乘 w_type——final = fused × (1+b+cw) × w_type；候选缺项
+                //（索引与底账瞬时漂移）按 1 兜底（identity，不惩罚不放大）；
+                // identity 全 1 时 ×1.0 IEEE 精确（逐字节零漂移）。作用面 =
+                // 混合排序段（rerank 前——精排窗按加权序取，精排语义相关性
+                // 不被 type 扭曲）。已知限制：explain_parts 分解不含 type
+                // 因子（HitExplain 无 w_type 项）——开启时 explain 恒等式
+                // 缺 w_type 项；缺省/全 1 时 explain 逐位不变是硬门
+                //（hybrid_type_weights_identity_is_byte_identical 锁）。
+                *score *= by_id
+                    .get(id.as_str())
+                    .map_or(1.0, |m| type_weights.of(&m.type_) as f32);
             }
             // 降序稳定重排：平手保持融合序（a 路 BM25 在前）
             entries.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -4210,6 +4240,138 @@ mod hybrid_tests {
         );
         approx_f32(hits[0].score, (1.0 / 61.0) * (1.0 + 0.2 * 1.0));
         approx_f32(hits[1].score, (1.0 / 61.0) * (1.0 + 0.2 * 0.1));
+    }
+
+    // ---- M36（spec §A3）：[search.type_weights] type 路由第三因子 ----
+
+    /// type 路由语料：A = episodic **双路强命中**（正文含查询短语 →
+    /// BM25 路 rank1 + 向量近查询 → 向量路 rank1 → rrf 2/61），B =
+    /// semantic 单路弱命中（零 BM25 词重叠、向量路 rank2 → rrf 1/62）→
+    /// 缺省（identity）A 严格在前。conf 同 0.9、均未访问——recency/
+    /// confidence 因子（若开）同乘不扰动。core 门面缺省 search_weights
+    /// 全 0，本组只动 type_weights 槽位。
+    async fn type_seed() -> (Lingtai, tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        // 正文含完整查询短语（同 tie_seed_fused 的 A 语料——BM25 路
+        // rank1 的确定性来源）
+        let mut ma = sem(None, "连接经常耗尽的问题排查汇总", "personal:hjx");
+        ma.type_ = MemoryType::Episodic;
+        ma.confidence = 0.9;
+        let mut mb = sem(None, B_BODY, "personal:hjx");
+        mb.confidence = 0.9;
+        let a = lt.add(ma).await.unwrap();
+        let b = lt.add(mb).await.unwrap();
+        // A 近查询嵌入 [0.95, 0.15]（向量路 rank1），B 次近（rank2）
+        lt.store
+            .upsert_vector(&a.id, 2, &[0.99, 0.1])
+            .await
+            .unwrap();
+        lt.store.upsert_vector(&b.id, 2, &[0.9, 0.3]).await.unwrap();
+        let base = spawn_fake_embeddings([0.95, 0.15]);
+        lt.set_embedder(Some(embedder_for(&base)));
+        (lt, dir, a.id, b.id)
+    }
+
+    /// ① type_weights 提权：semantic ×2.5 后单路弱命中 B（1/62）反超
+    /// 双路强命中 A（2/61）——type 因子独立于 search_weights 生效
+    ///（本用例 search_weights 全 0：b/cw 均 0，final = rrf × w_type）；
+    /// 分值 = rrf × 2.5。缺省（未注入）：A 前，分值 = 原始 RRF 分。
+    #[tokio::test]
+    async fn hybrid_type_weights_promote_target_type_rows() {
+        // 缺省（未注入 = identity）：episodic 强命中在前，原始 RRF 分
+        let (lt, _dir, a_id, b_id) = type_seed().await;
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec![a_id.as_str(), b_id.as_str()],
+            "缺省 identity：双路强命中 A 严格在前（现状序）"
+        );
+        approx_f32(hits[0].score, 2.0 / 61.0);
+        approx_f32(hits[1].score, 1.0 / 62.0);
+
+        // semantic ×2.5：弱命中 B 反超（1/62 × 2.5 > 2/61），A 分值不动
+        let (lt, _dir, a_id, b_id) = type_seed().await;
+        lt.set_type_weights(crate::vector::TypeWeights {
+            semantic: 2.5,
+            ..Default::default()
+        });
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec![b_id.as_str(), a_id.as_str()],
+            "semantic ×2.5：单路弱命中 B 反超双路强命中 A"
+        );
+        approx_f32(hits[0].score, (1.0 / 62.0) * 2.5);
+        approx_f32(hits[1].score, 2.0 / 61.0);
+    }
+
+    /// ② identity 零漂移（硬门）：显式全 1 = 缺省逐字节一致（含 explain
+    /// 诊断面）——分数用位级相等（×1.0 IEEE 精确）；explain 各字段
+    /// （rrf 快照 / 因子分解 / final_score）全同。search_weights 关
+    ///（core 缺省）与开（serve 缺省 0.1/0/τ30）两态都验：循环内乘 1
+    /// 不漂移；「循环内乘 1」进块路径（weights 关 + type identity 时
+    /// 整块短路，与 M36 前路径相同）。
+    #[tokio::test]
+    async fn hybrid_type_weights_identity_is_byte_identical() {
+        // 同实例两跑（search_weights 全 0：recency 因子关，touch 回写
+        // 不影响第二跑读数）：缺省 vs 显式全 1
+        let (lt, _dir, _, _) = type_seed().await;
+        let before = lt
+            .hybrid_search_explain(QUERY, &MemFilter::default(), None, 10)
+            .await
+            .unwrap();
+        lt.set_type_weights(crate::vector::TypeWeights::default());
+        let after = lt
+            .hybrid_search_explain(QUERY, &MemFilter::default(), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(before.hits.len(), after.hits.len());
+        for (b, a) in before.hits.iter().zip(after.hits.iter()) {
+            assert_eq!(b.id, a.id);
+            assert_eq!(
+                b.score.to_bits(),
+                a.score.to_bits(),
+                "identity ×1.0 位级零漂移（weights 全 0 态）"
+            );
+            assert_eq!(format!("{:?}", b.explain), format!("{:?}", a.explain));
+        }
+
+        // search_weights 开 + type identity：与只开 search_weights 的
+        // 对照实例逐位一致（两实例语料同构——同位次同行，位级比分）
+        let w = crate::vector::SearchWeights {
+            recency_weight: 0.1,
+            confidence_weight: 0.0,
+            recency_tau_days: 30.0,
+        };
+        let (lt_plain, _d1, _, _) = type_seed().await;
+        lt_plain.set_search_weights(w);
+        let plain = lt_plain
+            .hybrid_search_explain(QUERY, &MemFilter::default(), None, 10)
+            .await
+            .unwrap();
+        let (lt_id, _d2, _, _) = type_seed().await;
+        lt_id.set_search_weights(w);
+        lt_id.set_type_weights(crate::vector::TypeWeights::default());
+        let ident = lt_id
+            .hybrid_search_explain(QUERY, &MemFilter::default(), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(plain.hits.len(), ident.hits.len());
+        for (p, i) in plain.hits.iter().zip(ident.hits.iter()) {
+            assert_eq!(
+                p.score.to_bits(),
+                i.score.to_bits(),
+                "identity 进块 ×1 精确"
+            );
+            assert_eq!(format!("{:?}", p.explain), format!("{:?}", i.explain));
+        }
     }
 
     #[tokio::test]

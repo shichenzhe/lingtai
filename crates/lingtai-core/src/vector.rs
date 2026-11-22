@@ -270,6 +270,69 @@ impl SearchWeights {
     }
 }
 
+// ---- M36（spec §A3）：type 路由权重 ----
+
+/// type 路由权重（M36，`[search.type_weights]` 的核心侧形态；serve 启动
+/// 注入，缺省 [`TypeWeights::default`] = 全 1 identity——未注入时检索
+/// 行为逐字节与 M36 前一致）。加权语义：type_w 在既有加权循环内、
+/// `1.0 + b + cw` 乘完后再乘——`final = fused × (1.0 + recency_boost? +
+/// confidence_w) × type_w`。值域 = 正浮点（≤0 / NaN / 非法 type 名由
+/// serve 解析面拒——core setter 是信任注入，与 `set_road_weights` 的
+/// 负值钳 0 分工同口径不重复判）。
+///
+/// 已知限制（explain 面）：开启 type_weights 时 [`crate::index::
+/// HitExplain`] 的因子分解不含 type 项——恒等式变为 `final = rrf ×
+/// (1+b+cw) × w_type` 而 parts 缺 `w_type`（缺省/全 1 时 explain 逐位
+/// 不变是硬门）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TypeWeights {
+    /// episodic 行权重（1 = identity）。
+    pub episodic: f64,
+    /// semantic 行权重（1 = identity）。
+    pub semantic: f64,
+    /// procedural 行权重（1 = identity）。
+    pub procedural: f64,
+    /// feedback 行权重（1 = identity）。
+    pub feedback: f64,
+    /// user 行权重（1 = identity）。
+    pub user: f64,
+}
+
+impl Default for TypeWeights {
+    fn default() -> Self {
+        Self {
+            episodic: 1.0,
+            semantic: 1.0,
+            procedural: 1.0,
+            feedback: 1.0,
+            user: 1.0,
+        }
+    }
+}
+
+impl TypeWeights {
+    /// identity 判定（全 1）：调用方按旧行为短路（加权块门条件之一）。
+    pub fn is_identity(&self) -> bool {
+        self.episodic == 1.0
+            && self.semantic == 1.0
+            && self.procedural == 1.0
+            && self.feedback == 1.0
+            && self.user == 1.0
+    }
+
+    /// 按 type 取权重（五 type 显式映射——枚举全覆盖，未知形态编译期
+    /// 不可达；行缺项由调用方按 1 兜底）。
+    pub fn of(&self, t: &crate::model::MemoryType) -> f64 {
+        match t {
+            crate::model::MemoryType::Episodic => self.episodic,
+            crate::model::MemoryType::Semantic => self.semantic,
+            crate::model::MemoryType::Procedural => self.procedural,
+            crate::model::MemoryType::Feedback => self.feedback,
+            crate::model::MemoryType::User => self.user,
+        }
+    }
+}
+
 /// recency 加权（纯函数）：`w_r * exp(-days_ago / τ)`（指数时间衰减）。
 /// - `days_ago ≤ 0`（刚访问，或时钟偏移出的未来值）按 0 天计
 ///   （防 exp 正向放大）；
@@ -600,6 +663,36 @@ mod tests {
             }
             .all_disabled()
         );
+    }
+
+    // ---- M36（spec §A3）：type 路由权重 ----
+
+    /// `TypeWeights` 语义面：门面缺省 = 全 1 identity（未注入时检索行为
+    /// 逐字节与 M36 前一致）；`of` 五 type 显式映射；任一槽位偏 1 → 非
+    /// identity（加权块门条件之一）。值域门（≤0 / NaN / 非法 type 名拒）
+    /// 在 serve 解析面（`[search.type_weights]`）——见 serve 测试。
+    #[test]
+    fn type_weights_default_identity_and_of_mapping() {
+        let d = TypeWeights::default();
+        assert_eq!(
+            (d.episodic, d.semantic, d.procedural, d.feedback, d.user),
+            (1.0, 1.0, 1.0, 1.0, 1.0),
+            "门面缺省 = 全 1 identity（零漂移铁则）"
+        );
+        assert!(d.is_identity());
+        assert_eq!(d.of(&crate::model::MemoryType::Episodic), 1.0);
+        assert_eq!(d.of(&crate::model::MemoryType::Semantic), 1.0);
+        assert_eq!(d.of(&crate::model::MemoryType::Procedural), 1.0);
+        assert_eq!(d.of(&crate::model::MemoryType::Feedback), 1.0);
+        assert_eq!(d.of(&crate::model::MemoryType::User), 1.0);
+        // 单槽位偏 1 → 非 identity；未偏槽位保持 1
+        let w = TypeWeights { semantic: 2.5, ..d };
+        assert!(!w.is_identity());
+        assert_eq!(w.of(&crate::model::MemoryType::Semantic), 2.5);
+        assert_eq!(w.of(&crate::model::MemoryType::Episodic), 1.0);
+        assert_eq!(w.of(&crate::model::MemoryType::Procedural), 1.0);
+        assert_eq!(w.of(&crate::model::MemoryType::Feedback), 1.0);
+        assert_eq!(w.of(&crate::model::MemoryType::User), 1.0);
     }
 
     // ---- Reranker（TEI /rerank 形状） ----

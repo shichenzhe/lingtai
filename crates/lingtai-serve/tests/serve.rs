@@ -831,6 +831,81 @@ fn serve_config_defaults_and_minimal_toml() {
     assert_eq!(cfg.storage.data_dir, "./data");
 }
 
+/// M36（spec §A3）`[search.type_weights]` type 路由权重配置面：缺省无
+/// 子表 = None = identity 全 1（现状逐字节零漂移——M12 教训：读数出来
+/// 前不动生产缺省，评测臂经 `LINGTAI_EVAL_EXTRA_TOML` 显式开）；显式
+/// 子表解析进 cfg（未给键槽位 = 1）；坏值（0 / 负 / NaN）与非法 type
+/// 名 TOML 解析即拒（配置错误明确报错，沿 `hybrid_recall` 负值拒先例）。
+#[test]
+fn serve_config_type_weights_parse_and_domain_validation() {
+    // 缺省：无子表 → None = identity（注入形态全 1）
+    let cfg: ServeConfig = toml::from_str("").unwrap();
+    assert_eq!(cfg, ServeConfig::default(), "空 TOML 全默认仍成立");
+    assert!(cfg.search.type_weights.is_none());
+    assert!(cfg.search.type_weights().is_identity());
+
+    // 段缺失（[search] 在场但无子表）→ 同缺省
+    let cfg: ServeConfig = toml::from_str("[search]\nrrf_k = 120\n").unwrap();
+    assert!(cfg.search.type_weights.is_none());
+    assert!(cfg.search.type_weights().is_identity());
+
+    // 显式子表：单键进 cfg，未给键槽位 = 1（identity）
+    let cfg: ServeConfig = toml::from_str("[search.type_weights]\nsemantic = 1.5\n").unwrap();
+    let tw = cfg.search.type_weights();
+    assert_eq!(tw.semantic, 1.5);
+    assert_eq!(tw.episodic, 1.0);
+    assert_eq!(tw.procedural, 1.0);
+    assert_eq!(tw.feedback, 1.0);
+    assert_eq!(tw.user, 1.0);
+    assert!(!tw.is_identity(), "semantic 偏 1 → 非 identity");
+
+    // 五键齐备全解析
+    let cfg: ServeConfig = toml::from_str(
+        "[search.type_weights]\nepisodic = 0.8\nsemantic = 1.5\nprocedural = 1.2\n\
+         feedback = 2.0\nuser = 1.7\n",
+    )
+    .unwrap();
+    let tw = cfg.search.type_weights();
+    assert_eq!(
+        (
+            tw.episodic,
+            tw.semantic,
+            tw.procedural,
+            tw.feedback,
+            tw.user
+        ),
+        (0.8, 1.5, 1.2, 2.0, 1.7)
+    );
+
+    // 全 1 显式子表 = identity（零漂移等价缺省）
+    let cfg: ServeConfig = toml::from_str(
+        "[search.type_weights]\nepisodic = 1.0\nsemantic = 1.0\nprocedural = 1.0\n\
+         feedback = 1.0\nuser = 1.0\n",
+    )
+    .unwrap();
+    assert!(cfg.search.type_weights().is_identity());
+
+    // 坏值：≤0 解析即拒（0 = 全灭该 type 属配置错误，非合法关闭态——
+    // 关闭态 = 不给键 = 1）
+    assert!(
+        toml::from_str::<ServeConfig>("[search.type_weights]\nepisodic = 0\n").is_err(),
+        "episodic = 0 拒"
+    );
+    assert!(
+        toml::from_str::<ServeConfig>("[search.type_weights]\nsemantic = -1.5\n").is_err(),
+        "负值拒"
+    );
+    assert!(
+        toml::from_str::<ServeConfig>("[search.type_weights]\nuser = nan\n").is_err(),
+        "NaN 拒（非正浮点）"
+    );
+    // 非法 type 名拒（五 type 显式键集外不收——deny_unknown_fields）
+    assert!(
+        toml::from_str::<ServeConfig>("[search.type_weights]\nfoo = 1.5\n").is_err(),
+        "非法 type 名拒"
+    );
+}
+
 #[test]
 fn serve_config_llm_sections_optional_and_parse() {
     // 降级铁则：无 [llm] 段 → 两能力都关（None），解析不报错
