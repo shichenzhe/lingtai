@@ -1,5 +1,6 @@
 //! rmcp 协议层冒烟（in-process，duplex 字节流与 stdio 同构）：
-//! list_tools 4 个固定工具名 + mem_add → mem_search 往返 + 错误路径不 panic。
+//! list_tools 5 个固定工具名 + mem_add → mem_search 往返 + 错误路径不 panic。
+//! M31 起：mem_get 附 sources_readable 键（§A4-3）+ mem_source 五件套在列（§A4-2）。
 
 use std::sync::Arc;
 
@@ -29,13 +30,19 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     });
     let client = ().serve(client_transport).await?;
 
-    // 四个工具名固定（跨任务契约）
+    // 五个工具名固定（跨任务契约；M31 第五件 mem_source——spec §A4-2）
     let tools = client.list_tools(Default::default()).await?;
     let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
     names.sort();
     assert_eq!(
         names,
-        vec!["mem_add", "mem_capture", "mem_get", "mem_search"]
+        vec![
+            "mem_add",
+            "mem_capture",
+            "mem_get",
+            "mem_search",
+            "mem_source"
+        ]
     );
 
     // 参数名契约：类型参数的 wire 名一律 `type`（mem_add 与 mem_search 一致，无 `type_`）
@@ -61,6 +68,17 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
         "mem_search 不得残留 type_ 参数: {search_s}"
     );
     assert!(search_s["properties"].get("scope").is_some());
+    // mem_source 入参契约：{id: string}（记忆 id）
+    let source_s = schema_of("mem_source");
+    assert!(
+        source_s["properties"].get("id").is_some(),
+        "mem_source 参数名必须含 id: {source_s}"
+    );
+    assert_eq!(
+        source_s["properties"].as_object().unwrap().len(),
+        1,
+        "mem_source 只有 id 一个参数: {source_s}"
+    );
 
     // mem_add → mem_get → mem_search 往返
     let added = client
@@ -90,6 +108,62 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
         .await?;
     let got_v = got.structured_content.expect("mem_get 结构化输出");
     assert_eq!(got_v["body"], "发布前跑 lingtai export 校验");
+    // sources_readable 三态之 false：该记忆无 lt:t: 指针（spec §A4-3 additive 键）
+    assert_eq!(got_v["sources_readable"], false, "{got_v}");
+
+    // 带 lt:t: 指针的记忆：mem_get → sources_readable=true + mem_source 回溯
+    // （direct 面：scope personal:hjx 反解 owner=hjx，会话无行 → missing+note）
+    let traced = client
+        .call_tool(CallToolRequestParam {
+            name: "mem_add".into(),
+            arguments: args(serde_json::json!({
+                "type": "episodic",
+                "body": "带指针的记忆正文",
+                "sources": ["lt:t:mac-smoke:s-1:0123456789abcdef"],
+            })),
+        })
+        .await?;
+    assert_ne!(traced.is_error, Some(true));
+    let traced_v = traced.structured_content.expect("mem_add 结构化输出");
+    let traced_id = traced_v["id"].as_str().expect("id").to_string();
+
+    let got = client
+        .call_tool(CallToolRequestParam {
+            name: "mem_get".into(),
+            arguments: args(serde_json::json!({"id": traced_id})),
+        })
+        .await?;
+    let got_v = got.structured_content.expect("mem_get 结构化输出");
+    assert_eq!(got_v["sources_readable"], true, "{got_v}");
+
+    let src = client
+        .call_tool(CallToolRequestParam {
+            name: "mem_source".into(),
+            arguments: args(serde_json::json!({"id": traced_id})),
+        })
+        .await?;
+    assert_ne!(src.is_error, Some(true));
+    let src_v = src.structured_content.expect("mem_source 结构化输出");
+    assert_eq!(src_v["memory"]["id"], serde_json::json!(traced_id));
+    assert_eq!(src_v["memory"]["type"], "episodic");
+    let entries = src_v["sources"].as_array().expect("sources 数组");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["status"], "missing");
+    assert!(entries[0].get("content").is_none());
+    assert!(entries[0]["note"].as_str().unwrap().contains("missing"));
+
+    // mem_source 未命中记忆 → null（与 mem_get 同契约）
+    let src_miss = client
+        .call_tool(CallToolRequestParam {
+            name: "mem_source".into(),
+            arguments: args(serde_json::json!({"id": "no-such-id"})),
+        })
+        .await?;
+    assert_ne!(src_miss.is_error, Some(true));
+    assert!(
+        src_miss.structured_content.is_none()
+            || src_miss.structured_content == Some(serde_json::Value::Null)
+    );
 
     // mem_get 未命中 → null（值为 null，经 JSON-RPC 往返后 structuredContent 缺席、正文为 "null"）
     let miss = client

@@ -167,6 +167,415 @@ async fn rest_backend_capture_and_index() {
     );
 }
 
+// ---- M31（spec §A4-2/A4-3）：mem_source 指针回溯 + mem_get sources_readable ----
+
+use std::sync::Arc;
+
+use lingtai_mcp::MemServer;
+use rmcp::ServiceExt;
+use rmcp::model::CallToolRequestParam;
+
+/// dto_json 的变体：覆写 scope 与 sources（mem_source 的回溯入参面）。
+fn mem_json(id: &str, scope: &str, sources: &[&str]) -> serde_json::Value {
+    let mut v = dto_json(id);
+    v["scope"] = serde_json::json!(scope);
+    v["sources"] = serde_json::json!(sources);
+    v
+}
+
+/// T2 transcripts 端点的响应形状（wire 以 T2 实现为准——元信息键全量带上，
+/// 证明真实响应形状可解码；mem_source 消费 status/content/truncated/
+/// pointer_hash——truncated 必须透传：端点已按 24k 截断的内容恰 24000 字符，
+/// 客户端 `> 24k` 重算恒 false）。
+fn transcript_json(
+    status: &str,
+    content: Option<&str>,
+    pointer_hash: Option<&str>,
+) -> serde_json::Value {
+    transcript_json_truncated(status, content, pointer_hash, false)
+}
+
+/// [`transcript_json`] 的 truncated 可变形态（端点已截断场景）。
+fn transcript_json_truncated(
+    status: &str,
+    content: Option<&str>,
+    pointer_hash: Option<&str>,
+    truncated: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "status": status,
+        "id": "01JDTROWROWROWROWROWROWRO",
+        "owner": "default",
+        "machine": "mac-1",
+        "project": "lingtai",
+        "session_id": "s-1",
+        "agent": "claude-code",
+        "at": "2026-11-22T08:00:00Z",
+        "content": content,
+        "truncated": truncated,
+        "pointer_hash": pointer_hash,
+    })
+}
+
+/// encode_path_segment 的期望编码（`:` → %3A；字母数字与 `-_` 原样）——
+/// 指针必须作为路径段整体到达（T2 端点 axum Path 提取器再解码）。
+fn enc(s: &str) -> String {
+    s.replace(':', "%3A")
+}
+
+#[tokio::test]
+async fn rest_mem_source_traces_both_pointer_generations_exact() {
+    let server = MockServer::start().await;
+    let legacy = "lt:t:mac-1:2026-11-15:01JDLEGACYLEGACYLEGACY01";
+    let fresh = "lt:t:mac-2:s-2:0123456789abcdef";
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-31"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(mem_json(
+            "m-31",
+            "personal:default",
+            &[legacy, fresh],
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for (ptr, content) in [(legacy, "旧格式行的原文"), (fresh, "新格式行的原文")] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/transcripts/{}", enc(ptr))))
+            .and(query_param("owner", "default"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(transcript_json(
+                "exact",
+                Some(content),
+                None,
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let r = b.source("m-31").await.unwrap().expect("记忆在场");
+    // memory brief：四键投影（body/status 等全量 DTO 键不进聚合）
+    assert_eq!(r.memory.id, "m-31");
+    assert_eq!(r.memory.type_, "episodic");
+    assert_eq!(r.memory.scope, "personal:default");
+    assert_eq!(r.memory.title.as_deref(), Some("冒烟记忆"));
+    // 两代指针逐条 exact：原文在场、无 note / pointer_hash
+    assert_eq!(r.sources.len(), 2);
+    assert_eq!(r.sources[0].pointer, legacy);
+    assert_eq!(r.sources[0].status, "exact");
+    assert_eq!(r.sources[0].content.as_deref(), Some("旧格式行的原文"));
+    assert!(!r.sources[0].truncated);
+    assert_eq!(r.sources[1].pointer, fresh);
+    assert_eq!(r.sources[1].status, "exact");
+    assert_eq!(r.sources[1].content.as_deref(), Some("新格式行的原文"));
+    let v = serde_json::to_value(&r).unwrap();
+    assert_eq!(v["memory"]["type"], "episodic", "brief wire 键统一 type");
+    assert!(v["memory"].get("body").is_none(), "brief 不携带 body");
+    for e in v["sources"].as_array().unwrap() {
+        assert!(e.get("note").is_none(), "exact 无 note: {e}");
+        assert!(
+            e.get("pointer_hash").is_none(),
+            "exact 无 pointer_hash: {e}"
+        );
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn rest_mem_source_changed_hash_returns_current_row_with_note() {
+    let server = MockServer::start().await;
+    let stale = "lt:t:mac-1:s-1:1111222233334444";
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-c"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(mem_json(
+            "m-c",
+            "personal:default",
+            &[stale],
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/transcripts/{}", enc(stale))))
+        .and(query_param("owner", "default"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(transcript_json(
+            "changed",
+            Some("v2 重写后的当前原文"),
+            Some("1111222233334444"),
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let r = b.source("m-c").await.unwrap().unwrap();
+    assert_eq!(r.sources.len(), 1);
+    assert_eq!(r.sources[0].status, "changed");
+    assert_eq!(
+        r.sources[0].content.as_deref(),
+        Some("v2 重写后的当前原文"),
+        "changed 如实返回当前最新行（不静默对照）"
+    );
+    assert_eq!(
+        r.sources[0].pointer_hash.as_deref(),
+        Some("1111222233334444")
+    );
+    let v = serde_json::to_value(&r).unwrap();
+    let note = v["sources"][0]["note"].as_str().unwrap();
+    assert!(
+        note.contains("已非编码时原文") && note.contains("哈希"),
+        "changed note 须标注已非原文与哈希不匹配: {note}"
+    );
+}
+
+/// missing（200 无行）与端点 404（owner 门/行不存在）都归 status=missing，
+/// 但 note 各给一句（T2 评审裁定：missing≠404 语义须在文案显式说明防误读）。
+#[tokio::test]
+async fn rest_mem_source_missing_and_endpoint_404_carry_distinct_notes() {
+    let server = MockServer::start().await;
+    let gone = "lt:t:mac-g:s-g:aaaabbbbccccdddd";
+    let foreign = "lt:t:mac-f:2026-11-01:01JDFOREIGNFOREIGN000";
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-m"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(mem_json(
+            "m-m",
+            "personal:default",
+            &[gone, foreign],
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/transcripts/{}", enc(gone))))
+        .and(query_param("owner", "default"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(transcript_json("missing", None, None)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/transcripts/{}", enc(foreign))))
+        .and(query_param("owner", "default"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "error": format!("transcript {foreign} not found")
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let r = b.source("m-m").await.unwrap().unwrap();
+    assert_eq!(r.sources.len(), 2);
+    for e in &r.sources {
+        assert_eq!(e.status, "missing");
+        assert!(e.content.is_none(), "missing 不携带内容");
+    }
+    let v = serde_json::to_value(&r).unwrap();
+    let gone_note = v["sources"][0]["note"].as_str().unwrap();
+    let foreign_note = v["sources"][1]["note"].as_str().unwrap();
+    assert!(
+        gone_note.contains("missing")
+            && gone_note.contains("而非错误")
+            && gone_note.contains("不同义"),
+        "解析无行的 note 须显式说明 missing≠404 语义: {gone_note}"
+    );
+    assert!(
+        foreign_note.contains("404") && foreign_note.contains("不一致"),
+        "端点 404 的 note 须显式归因 owner 门/行不存在: {foreign_note}"
+    );
+    assert_ne!(gone_note, foreign_note);
+    for e in v["sources"].as_array().unwrap() {
+        assert!(e.get("content").is_none(), "missing 的 content 键缺席");
+        assert_eq!(e["truncated"], false);
+    }
+}
+
+/// team scope（R-M31-5）：无 personal owner 可定位会话行——不出回溯 HTTP，
+/// 指针标 missing + 说明文案。
+#[tokio::test]
+async fn rest_mem_source_team_scope_marks_missing_without_http_trace() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-t"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(mem_json(
+            "m-t",
+            "team:eng",
+            &["lt:t:mac-1:s-1:0123456789abcdef"],
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 任何 transcripts 回溯都不得发生（expect(0) + verify 钉死）
+    Mock::given(method("GET"))
+        .and(path(
+            "/api/transcripts/lt%3At%3Amac-1%3As-1%3A0123456789abcdef",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(transcript_json(
+            "exact",
+            Some("x"),
+            None,
+        )))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let r = b.source("m-t").await.unwrap().unwrap();
+    assert_eq!(r.memory.scope, "team:eng");
+    assert_eq!(r.sources.len(), 1);
+    assert_eq!(r.sources[0].status, "missing");
+    assert!(r.sources[0].content.is_none());
+    let v = serde_json::to_value(&r).unwrap();
+    let note = v["sources"][0]["note"].as_str().unwrap();
+    assert!(
+        note.contains("team scope") && note.contains("暂不支持"),
+        "team scope note 文案: {note}"
+    );
+    server.verify().await;
+}
+
+/// 记忆不在场：沿 mem_get 的 404 → None 契约（不 Err）。
+#[tokio::test]
+async fn rest_mem_source_unknown_memory_is_none() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-x"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "error": "memory m-x not found"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    assert!(b.source("m-x").await.unwrap().is_none());
+}
+
+/// 端点 truncated 标记必须透传：端点已按 24k 截断的正文恰 24000 字符，
+/// 客户端本地 `> 24k` 重算恒 false——丢标记会让 Agent 误以为拿到全文。
+#[tokio::test]
+async fn rest_mem_source_passes_through_endpoint_truncation_flag() {
+    let server = MockServer::start().await;
+    let ptr = "lt:t:mac-1:s-big:0123456789abcdef";
+    // 服务端已截断：返回恰 24000 字符 + truncated=true
+    let cut: String = "字".repeat(24_000);
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-big"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(mem_json(
+            "m-big",
+            "personal:default",
+            &[ptr],
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/transcripts/{}", enc(ptr))))
+        .and(query_param("owner", "default"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(transcript_json_truncated(
+                "exact",
+                Some(&cut),
+                None,
+                true,
+            )),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let r = b.source("m-big").await.unwrap().unwrap();
+    assert_eq!(r.sources[0].status, "exact");
+    assert_eq!(r.sources[0].content.as_deref(), Some(cut.as_str()));
+    assert!(
+        r.sources[0].truncated,
+        "端点截断标记必须透传（恰 24000 字符本地重算不出）"
+    );
+}
+
+/// mem_get 的 sources_readable 键（spec §A4-3，additive——R-M31-4）：
+/// 有 `lt:t:` 指针 → true（与非 lt:t: source 的 false 对照），原 DTO 键共存。
+#[tokio::test]
+async fn rest_mem_get_reports_sources_readable_over_wire() -> anyhow::Result<()> {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-ptr"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(mem_json(
+            "m-ptr",
+            "personal:default",
+            &["lt:t:mac-1:s-1:0123456789abcdef"],
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-plain"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(mem_json(
+            "m-plain",
+            "personal:default",
+            &["chat:42", "lt:file:notes/x.md"],
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let backend = Arc::new(RestBackend {
+        base: reqwest::Url::parse(&server.uri())?,
+        auth_token: None,
+    });
+    let ms = MemServer::new(backend, "personal:default");
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server_handle = tokio::spawn(async move {
+        ms.serve(server_transport).await?.waiting().await?;
+        anyhow::Ok(())
+    });
+    let client = ().serve(client_transport).await?;
+
+    let args = |id: &str| Some(serde_json::json!({"id": id}).as_object().unwrap().clone());
+    let got = client
+        .call_tool(CallToolRequestParam {
+            name: "mem_get".into(),
+            arguments: args("m-ptr"),
+        })
+        .await?;
+    let v = got.structured_content.expect("mem_get 结构化输出");
+    assert_eq!(v["sources_readable"], true, "lt:t: 指针在场 → true: {v}");
+    assert_eq!(v["type"], "episodic", "additive 键与原 DTO 键共存");
+
+    let got = client
+        .call_tool(CallToolRequestParam {
+            name: "mem_get".into(),
+            arguments: args("m-plain"),
+        })
+        .await?;
+    let v = got.structured_content.expect("mem_get 结构化输出");
+    assert_eq!(v["sources_readable"], false, "非 lt:t: source → false: {v}");
+
+    client.cancel().await?;
+    server_handle.await??;
+    server.verify().await;
+    Ok(())
+}
+
 // ---- M8-T2：鉴权 token 注入（Bearer / X-Lingtai-Token 双头） ----
 
 #[tokio::test]

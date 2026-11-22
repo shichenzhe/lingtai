@@ -2,8 +2,9 @@
 //!
 //! - [`MemoryBackend`] 是跨边界记忆契约：`DirectBackend`（direct.rs）直连 lingtai-core；
 //!   `RestBackend`（rest.rs）基于同一 trait 走 lingtai-serve 的 HTTP API。
-//! - [`MemServer`] 用 rmcp 把四个固定工具（`mem_search`/`mem_get`/`mem_add`/`mem_capture`）
-//!   暴露为 MCP 工具；工具名与参数名是跨任务契约，禁止变更。
+//! - [`MemServer`] 用 rmcp 把五个固定工具（`mem_search`/`mem_get`/`mem_add`/
+//!   `mem_capture`/`mem_source`——M31 起第五件，spec §A4-2）暴露为 MCP 工具；
+//!   工具名与参数名是跨任务契约，禁止变更。
 //! - 工具错误一律返回 `Err`（JSON-RPC error），不允许 panic；输入反序列化失败由
 //!   rmcp 层转 `invalid_params`。
 
@@ -59,6 +60,175 @@ pub struct CaptureEvent {
     pub payload: serde_json::Value,
 }
 
+// ---- M31（spec §A4-2/A4-3）：mem_source 回溯聚合 + sources_readable 提示 ----
+
+/// 回溯正文截断上限（与 T2 transcripts 端点同界：24k chars，按 UTF-8 字符
+/// 边界——REST 面服务端已截断，此处二次钳制幂等无害；direct 面由本常量
+/// 承担同一语义）。
+pub(crate) const SOURCE_MAX_CHARS: usize = 24_000;
+
+/// changed 标注文案（spec §A4-2 裁定原文；T3 任务指令给定）。
+pub(crate) const NOTE_CHANGED: &str = "已非编码时原文（内容寻址哈希不匹配，返回当前最新行）";
+/// missing 标注（T2 评审裁定：missing ≠ 404 语义须在文案显式说明防 Agent
+/// 误读——missing 是指针解析结果（原文缺席、调用成功），与 404 的行不存在/
+/// 无权限不同义）。行级门拦截（direct 面他人 owner 行）复用本文案——与
+/// 无行不区分不泄漏（T2 的 404 统一口径在 direct 面的同构）。
+pub(crate) const NOTE_MISSING: &str = "指针所指会话行已不在库中，无法回溯原文（status=missing 是指针解析结果而非错误，与 404 的行不存在/无权限不同义——调用成功，仅原文缺席）";
+/// team scope 的 missing 标注（R-M31-5：非个人库无 owner 可定位会话行，
+/// 回溯递延）。
+pub(crate) const NOTE_TEAM_SCOPE: &str =
+    "team scope 暂不支持回溯（记忆非个人库，无 owner 可定位会话行）";
+/// 其余非 personal scope（无 `personal:<owner>` 前缀）的 missing 标注。
+pub(crate) const NOTE_SCOPE_WITHOUT_OWNER: &str =
+    "scope 非 personal:<owner> 形，无 owner 可定位会话行，暂不支持回溯";
+/// REST 面 transcripts 端点 404 的标注（owner 门/行级守卫拦截——指针
+/// owner 与请求者不一致或所指行不存在，跨租户原文直读不开放）。
+pub(crate) const NOTE_ENDPOINT_404: &str = "回溯端点对该指针回 404：指针 owner 与请求者不一致或所指行不存在（跨租户原文直读不开放），按不可回溯处理";
+
+/// `personal:<owner>` → owner 段（M31 Task 3）：dream encode 侧
+/// `owner_of_scope_str(scope, default_user)` 的轻量等价——MCP 面不持有
+/// `[dream] default_user` 配置，取 owner 段自映射（`default_user = "default"`
+/// 的缺省部署与具名 owner 部署两形态下均与 dream 逆映射一致）。非
+/// personal 前缀 / 空 owner 段 → None（team 等非个人 scope 的回溯递延，
+/// R-M31-5）。
+pub(crate) fn owner_of_scope(scope: &str) -> Option<&str> {
+    scope.strip_prefix("personal:").filter(|o| !o.is_empty())
+}
+
+/// sources 里是否存在 `lt:t:` transcript 指针（mem_get 的
+/// `sources_readable` 提示与 mem_source 的回溯范围共用同一判定）。
+pub(crate) fn has_transcript_pointer(sources: &[String]) -> bool {
+    sources.iter().any(|s| s.starts_with("lt:t:"))
+}
+
+/// 非 personal scope 的 missing 说明（team 前缀给 R-M31-5 文案，其余给
+/// 通用文案）。
+pub(crate) fn non_personal_note(scope: &str) -> &'static str {
+    if scope.starts_with("team:") {
+        NOTE_TEAM_SCOPE
+    } else {
+        NOTE_SCOPE_WITHOUT_OWNER
+    }
+}
+
+/// 正文按 [`SOURCE_MAX_CHARS`] 截断（字符边界，不切碎 UTF-8），返回
+/// （截断后正文, 是否实际截断）。
+pub(crate) fn truncate_content(content: &str) -> (String, bool) {
+    if content.chars().count() > SOURCE_MAX_CHARS {
+        (content.chars().take(SOURCE_MAX_CHARS).collect(), true)
+    } else {
+        (content.to_string(), false)
+    }
+}
+
+/// mem_source 聚合响应里的记忆简报（`{id, title?, type, scope}` 四键投影
+/// ——body 等全量 DTO 键不进聚合）。wire 键统一 `type`（沿 [`MemoryDto`]
+/// 的 rename 先例）。
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
+pub struct MemoryBrief {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub scope: String,
+}
+
+/// 单个 `lt:t:` 指针的回溯结果（`mem_source` 聚合响应的 sources 元素）：
+/// `{pointer, status, content?, truncated, pointer_hash?, note?}`——
+/// status ∈ exact（原文逐字节在场）/ changed（哈希不等，返回当前最新行 +
+/// 指针哈希 + note）/ missing（无行 / 不可回溯 + note）；exact 无 note、
+/// missing 无 content（键缺席）。
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
+pub struct SourceEntry {
+    pub pointer: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pointer_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl SourceEntry {
+    /// exact/changed 共用构造：`content` 为服务端/direct 原文，本地按
+    /// [`SOURCE_MAX_CHARS`] 钳制（REST 面服务端同界截断后的二次钳制幂等
+    /// 无害，且本地越界时强制 truncated）；`truncated` 入参为上游截断
+    /// 标记（REST = T2 端点的 truncated；direct = false，由本地钳制决定）。
+    fn with_content(
+        pointer: &str,
+        status: &'static str,
+        content: &str,
+        truncated_upstream: bool,
+        pointer_hash: Option<String>,
+        note: Option<&'static str>,
+    ) -> Self {
+        let (content, truncated_local) = truncate_content(content);
+        Self {
+            pointer: pointer.to_string(),
+            status: status.to_string(),
+            content: Some(content),
+            truncated: truncated_upstream || truncated_local,
+            pointer_hash,
+            note: note.map(str::to_string),
+        }
+    }
+
+    pub(crate) fn exact(pointer: &str, content: &str, truncated_upstream: bool) -> Self {
+        Self::with_content(pointer, "exact", content, truncated_upstream, None, None)
+    }
+
+    pub(crate) fn changed(
+        pointer: &str,
+        content: &str,
+        truncated_upstream: bool,
+        pointer_hash: String,
+    ) -> Self {
+        Self::with_content(
+            pointer,
+            "changed",
+            content,
+            truncated_upstream,
+            Some(pointer_hash),
+            Some(NOTE_CHANGED),
+        )
+    }
+
+    pub(crate) fn missing(pointer: &str, note: &'static str) -> Self {
+        Self {
+            pointer: pointer.to_string(),
+            status: "missing".to_string(),
+            content: None,
+            truncated: false,
+            pointer_hash: None,
+            note: Some(note.to_string()),
+        }
+    }
+}
+
+/// `mem_source` 的聚合响应：`{memory: {id, title?, type, scope},
+/// sources: [{pointer, status, content?, truncated, pointer_hash?, note?}]}`
+/// （两 backend 同 schema——REST 走 T2 端点聚合、direct 进程内
+/// `resolve_pointer` 聚合）。
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
+pub struct MemorySourceResponse {
+    pub memory: MemoryBrief,
+    pub sources: Vec<SourceEntry>,
+}
+
+/// `mem_get` 的响应形态（M31，spec §A4-3，additive——R-M31-4）：全量
+/// [`MemoryDto`] 键 flatten 原样 + `sources_readable`（存在 `lt:t:` 指针 →
+/// true——Agent 可感知可回溯性，配 mem_source 消费）。旧客户端忽略新键
+/// 零漂移。
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
+pub struct MemGetResponse {
+    #[serde(flatten)]
+    pub memory: MemoryDto,
+    pub sources_readable: bool,
+}
+
 /// 记忆后端契约。
 #[async_trait::async_trait]
 pub trait MemoryBackend: Send + Sync {
@@ -71,6 +241,11 @@ pub trait MemoryBackend: Send + Sync {
     async fn get(&self, id: &str) -> anyhow::Result<Option<MemoryDto>>;
     async fn add(&self, req: AddMemoryRequest) -> anyhow::Result<MemoryDto>;
     async fn capture(&self, ev: CaptureEvent) -> anyhow::Result<()>;
+    /// （M31，spec §A4-2）回溯记忆 sources 里的 `lt:t:` transcript 指针：
+    /// 聚合 [`MemorySourceResponse`]（两代指针分径在 core/端点单点）；
+    /// 记忆不在场 → `Ok(None)`（与 [`MemoryBackend::get`] 的 404 → None
+    /// 契约一致）。
+    async fn source(&self, id: &str) -> anyhow::Result<Option<MemorySourceResponse>>;
 }
 
 /// anyhow 错误 → MCP 错误：core 的校验错误（CoreError::Invalid）映射为 invalid_params
@@ -84,8 +259,9 @@ fn err_data(e: anyhow::Error) -> ErrorData {
     }
 }
 
-/// MCP 工具服务器：把 [`MemoryBackend`] 暴露为四个固定工具。
-/// 默认 scope 由 `default_scope` 字段承担（mem_add 未传 scope 时在此回填）。
+/// MCP 工具服务器：把 [`MemoryBackend`] 暴露为五个固定工具（M31 起含
+/// mem_source）。默认 scope 由 `default_scope` 字段承担（mem_add 未传
+/// scope 时在此回填）。
 pub struct MemServer {
     pub backend: std::sync::Arc<dyn MemoryBackend>,
     pub default_scope: String,
@@ -117,6 +293,12 @@ struct MemSearchParams {
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct MemGetParams {
+    id: String,
+}
+
+/// mem_source 入参（跨任务契约）：`{id: string}`——记忆 id。
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct MemSourceParams {
     id: String,
 }
 
@@ -162,17 +344,35 @@ impl MemServer {
             .map_err(err_data)
     }
 
-    /// 按 id 读取单条记忆；未命中返回 null。
+    /// 按 id 读取单条记忆；未命中返回 null。M31 起响应附 `sources_readable`
+    /// （存在 `lt:t:` transcript 指针 → true——配 mem_source 回溯，additive）。
     #[tool(
         name = "mem_get",
-        description = "Get a memory by id. Returns null when not found."
+        description = "Get a memory by id. Returns null when not found. The response carries sources_readable: true when the memory has `lt:t:` transcript pointers — trace them back to source transcripts with mem_source."
     )]
     async fn mem_get(
         &self,
         params: Parameters<MemGetParams>,
-    ) -> Result<Json<Option<MemoryDto>>, ErrorData> {
+    ) -> Result<Json<Option<MemGetResponse>>, ErrorData> {
+        let got = self.backend.get(&params.0.id).await.map_err(err_data)?;
+        Ok(Json(got.map(|memory| MemGetResponse {
+            sources_readable: has_transcript_pointer(&memory.sources),
+            memory,
+        })))
+    }
+
+    /// 回溯记忆 sources 里的 `lt:t:` 指针到 transcript 原文（两代指针分径）；
+    /// changed 附「已非编码时原文」note、missing 附解析语义 note（防误读）。
+    #[tool(
+        name = "mem_source",
+        description = "Trace a memory's `lt:t:` transcript pointers back to their source transcripts (both pointer generations). Input is a memory id. Returns {memory: {id, title?, type, scope}, sources: [{pointer, status, content?, truncated, pointer_hash?, note?}]} — status: exact = verbatim original; changed = content-addressed hash mismatch, the current latest row is returned instead (see note); missing = no transcript row behind the pointer (see note; not an error). Returns null when the memory id is not found."
+    )]
+    async fn mem_source(
+        &self,
+        params: Parameters<MemSourceParams>,
+    ) -> Result<Json<Option<MemorySourceResponse>>, ErrorData> {
         self.backend
-            .get(&params.0.id)
+            .source(&params.0.id)
             .await
             .map(Json)
             .map_err(err_data)
@@ -232,8 +432,99 @@ impl ServerHandler for MemServer {
                 website_url: None,
             },
             instructions: Some(
-                "LingTai memory server: search, get, add memories and capture events.".into(),
+                "LingTai memory server: search, get, add memories, capture events and trace memory sources back to transcripts.".into(),
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn srcs(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// owner 反解（前缀切分）：personal:<owner> → owner 段；team:/无前缀/
+    /// 空段 → None（R-M31-5 递延面）。
+    #[test]
+    fn owner_of_scope_strips_personal_prefix() {
+        assert_eq!(owner_of_scope("personal:default"), Some("default"));
+        assert_eq!(owner_of_scope("personal:alice"), Some("alice"));
+        assert_eq!(owner_of_scope("team:eng"), None);
+        assert_eq!(owner_of_scope("personal:"), None, "空 owner 段 → None");
+        assert_eq!(owner_of_scope(""), None);
+    }
+
+    /// sources_readable 判定：只认 `lt:t:` 前缀（lt:file:/chat: 等不触发）。
+    #[test]
+    fn has_transcript_pointer_recognizes_lt_t_only() {
+        assert!(has_transcript_pointer(&srcs(&[
+            "lt:t:mac:s:0123456789abcdef"
+        ])));
+        assert!(has_transcript_pointer(&srcs(&[
+            "chat:42",
+            "lt:t:mac:s:0123456789abcdef"
+        ])));
+        assert!(!has_transcript_pointer(&srcs(&["lt:file:x.md", "chat:42"])));
+        assert!(!has_transcript_pointer(&srcs(&[])));
+    }
+
+    /// 非 personal scope 的 note 分流（team 前缀给 R-M31-5 文案）。
+    #[test]
+    fn non_personal_note_branches_team() {
+        assert!(non_personal_note("team:eng").contains("team scope"));
+        assert!(!non_personal_note("weird").contains("team scope"));
+    }
+
+    /// 截断语义：不越界原样返回 false；越界按字符截断标 true（UTF-8 边界）。
+    #[test]
+    fn truncate_content_clamps_at_char_boundaries() {
+        assert_eq!(truncate_content("短文"), ("短文".to_string(), false));
+        let long: String = "汉".repeat(SOURCE_MAX_CHARS + 5);
+        let (cut, truncated) = truncate_content(&long);
+        assert!(truncated);
+        assert_eq!(cut.chars().count(), SOURCE_MAX_CHARS);
+        assert!(cut.chars().all(|c| c == '汉'), "不切碎 UTF-8");
+    }
+
+    /// MemGetResponse wire：flatten 后 sources_readable 与全量 DTO 键同级
+    /// （additive 单键，type 键不漂移）。
+    #[test]
+    fn mem_get_response_flattens_dto_plus_hint() {
+        let dto = MemoryDto {
+            id: "01M31M31M31M31M31M31M31M31".into(),
+            type_: "episodic".into(),
+            scope: "personal:default".into(),
+            title: None,
+            body: "正文".into(),
+            confidence: 0.5,
+            status: "pending".into(),
+            tags: vec![],
+            sources: srcs(&["lt:t:mac:s:0123456789abcdef"]),
+            modified_at: "2026-11-22T08:00:00Z".into(),
+        };
+        let v = serde_json::to_value(MemGetResponse {
+            sources_readable: true,
+            memory: dto,
+        })
+        .unwrap();
+        assert_eq!(v["sources_readable"], true);
+        assert_eq!(v["type"], "episodic", "wire 键统一 type");
+        assert_eq!(v["id"], "01M31M31M31M31M31M31M31M31");
+        assert!(v.get("memory").is_none(), "flatten 不嵌套 memory 键");
+
+        // SourceEntry wire：exact 无 note/pointer_hash 键；missing 无 content 键；
+        // 上游 truncated 标记原样透出（REST 面端点已截断的正文不再被本地
+        // `> 24k` 重算吞掉标记）
+        let v = serde_json::to_value(SourceEntry::exact("lt:t:m:s:h", "原文", true)).unwrap();
+        assert_eq!(v["status"], "exact");
+        assert_eq!(v["truncated"], true, "上游截断标记透出");
+        assert!(v.get("note").is_none() && v.get("pointer_hash").is_none());
+        let v = serde_json::to_value(SourceEntry::missing("lt:t:m:s:h", NOTE_MISSING)).unwrap();
+        assert_eq!(v["status"], "missing");
+        assert!(v.get("content").is_none());
+        assert_eq!(v["truncated"], false);
     }
 }

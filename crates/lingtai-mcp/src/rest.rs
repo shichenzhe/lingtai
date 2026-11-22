@@ -6,11 +6,18 @@
 //!
 //! M8-T2 起：`auth_token` 配置时经 [`auth_headers`]（本 crate 客户端鉴权头
 //! 统一收口）随每次调用注入。
+//!
+//! M31 起（spec §A4-2）：`source`（mem_source）——GET `/api/memories/{id}`
+//! 取行后逐 `lt:t:` 指针 GET `/api/transcripts/{urlencoded 指针}?owner=`
+//! （T2 端点）聚合回溯响应。
 
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 
-use crate::{AddMemoryRequest, CaptureEvent, MemoryBackend, MemoryDto};
+use crate::{
+    AddMemoryRequest, CaptureEvent, MemoryBackend, MemoryBrief, MemoryDto, MemorySourceResponse,
+    NOTE_ENDPOINT_404, NOTE_MISSING, SourceEntry, non_personal_note, owner_of_scope,
+};
 
 /// REST 后端：`base` 指向 lingtai-serve 根（如 `http://127.0.0.1:8420`）。
 pub struct RestBackend {
@@ -24,6 +31,24 @@ pub struct RestBackend {
 #[derive(serde::Deserialize)]
 struct SearchResponse {
     hits: Vec<MemoryDto>,
+}
+
+/// `/api/transcripts/{id}`（T2 端点）的响应形状：wire 以 T2 实现为准
+/// （`{status, id, owner, machine, project, session_id, agent, at, content,
+/// truncated, pointer_hash?}`——元信息键 serde 默认忽略；回溯聚合消费
+/// status/content/truncated/pointer_hash——truncated 必须取端点标记：端点
+/// 已按 24k 截断的内容恰为 24000 字符，本地 `> 24000` 重算恒 false，丢标记
+/// 会让 Agent 误以为拿到全文）。非法 status / 缺 content 等契约漂移在
+/// [`RestBackend::trace_pointer`] 处 bail。
+#[derive(serde::Deserialize)]
+struct TranscriptView {
+    status: String,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    truncated: bool,
+    #[serde(default)]
+    pointer_hash: Option<String>,
 }
 
 /// 客户端鉴权头统一收口（M8-T2，CLI 各命令共用）：token 非空（trim 后）→
@@ -117,6 +142,79 @@ fn encode_path_segment(s: &str) -> String {
 impl RestBackend {
     fn http(&self) -> reqwest::Client {
         client_for(self.auth_token.as_deref())
+    }
+
+    /// （M31，spec §A4-2）单指针回溯：GET `/api/transcripts/{urlencoded
+    /// 指针}?owner=<scope 反解 owner>`——T2 端点指针路径（双语义分径在
+    /// 服务端单点；三道门：owner 参数 == 请求者、resolve 三态、行级守卫）。
+    /// 200 exact/changed/missing 逐态映射 [`SourceEntry`]；**404**（owner
+    /// 门/行级守卫拦截）→ missing + 404 归因文案（跨租户原文直读不开放）；
+    /// 其余非 2xx / 解码失败 → Err 硬失败（本模块错误约定）。
+    async fn trace_pointer(&self, pointer: &str, owner: &str) -> Result<SourceEntry> {
+        let path = format!("/api/transcripts/{}", encode_path_segment(pointer));
+        let mut url = self
+            .base
+            .join(&path)
+            .with_context(|| format!("join {path}"))?;
+        url.query_pairs_mut().append_pair("owner", owner);
+        let resp = self
+            .http()
+            .get(url)
+            .send()
+            .await
+            .with_context(|| format!("GET {path}"))?;
+        match resp.status() {
+            StatusCode::NOT_FOUND => Ok(SourceEntry::missing(pointer, NOTE_ENDPOINT_404)),
+            s if !s.is_success() => {
+                let (_, body) = read_err(resp).await;
+                bail!("GET {path} failed: {s}: {body}");
+            }
+            _ => {
+                let v = resp
+                    .json::<TranscriptView>()
+                    .await
+                    .with_context(|| format!("decode {path} response"))?;
+                Ok(match (v.status.as_str(), v.content) {
+                    ("exact", Some(content)) => SourceEntry::exact(pointer, &content, v.truncated),
+                    ("changed", Some(content)) => {
+                        let Some(hash) = v.pointer_hash else {
+                            bail!("decode {path} response: changed without pointer_hash");
+                        };
+                        SourceEntry::changed(pointer, &content, v.truncated, hash)
+                    }
+                    ("missing", _) => SourceEntry::missing(pointer, NOTE_MISSING),
+                    (status, content) => bail!(
+                        "decode {path} response: unexpected status/content pair ({status:?}, {})",
+                        if content.is_some() { "some" } else { "none" }
+                    ),
+                })
+            }
+        }
+    }
+
+    /// （M31，spec §A4-2）mem_source 聚合：记忆行（既有 mem_get 通道）→
+    /// 逐 `lt:t:` 指针 [`Self::trace_pointer`]。scope 反解 owner
+    /// （`personal:<owner>`——team 等非个人 scope 无 owner，不出回溯 HTTP，
+    /// 指针标 missing + R-M31-5 文案）。非 `lt:t:` source 不进聚合。
+    async fn source_of(&self, mem: &MemoryDto) -> Result<MemorySourceResponse> {
+        let owner = owner_of_scope(&mem.scope);
+        let mut sources = Vec::with_capacity(mem.sources.len());
+        for ptr in mem.sources.iter().filter(|s| s.starts_with("lt:t:")) {
+            let entry = match owner {
+                Some(owner) => self.trace_pointer(ptr, owner).await?,
+                None => SourceEntry::missing(ptr, non_personal_note(&mem.scope)),
+            };
+            sources.push(entry);
+        }
+        Ok(MemorySourceResponse {
+            memory: MemoryBrief {
+                id: mem.id.clone(),
+                title: mem.title.clone(),
+                type_: mem.type_.clone(),
+                scope: mem.scope.clone(),
+            },
+            sources,
+        })
     }
 
     /// 全文检索（带 limit；trait 版 [`MemoryBackend::search`] 固定 20）。
@@ -284,5 +382,13 @@ impl MemoryBackend for RestBackend {
             bail!("POST /api/capture failed: {status}: {body}");
         }
         Ok(())
+    }
+
+    async fn source(&self, id: &str) -> Result<Option<MemorySourceResponse>> {
+        // 记忆行经既有 mem_get 通道（404 → None 契约复用）
+        match self.get(id).await? {
+            Some(mem) => self.source_of(&mem).await.map(Some),
+            None => Ok(None),
+        }
     }
 }

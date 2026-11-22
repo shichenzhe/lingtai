@@ -5,6 +5,11 @@
 //! （M2-9：向量召回 + RRF + 条件 rerank；未配置 embedder 时门面内部等价
 //! BM25，wire 不变）、`add` 成功后内联 await 嵌入（M2-9 R-M2-7：嵌入失败
 //! 仅 warn，绝不阻断）。
+//!
+//! M31 起（spec §A4-2）：`source`（mem_source）进程内回溯——记忆行经
+//! `get_memory` 后逐 `lt:t:` 指针 `resolve_pointer`（两代指针分径在 core
+//! 单点），行级 owner 门自查（T2 修复的同款门：direct 面无 HTTP 层守卫
+//! 必须自带）。
 
 use std::sync::Arc;
 
@@ -14,8 +19,12 @@ use lingtai_core::index::MemFilter;
 use lingtai_core::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
 };
+use lingtai_core::tpointer::{PointerResolution, resolve_pointer};
 
-use crate::{AddMemoryRequest, CaptureEvent, MemoryBackend, MemoryDto};
+use crate::{
+    AddMemoryRequest, CaptureEvent, MemoryBackend, MemoryBrief, MemoryDto, MemorySourceResponse,
+    NOTE_MISSING, SourceEntry, non_personal_note, owner_of_scope,
+};
 
 /// 直连 core 的后端。
 pub struct DirectBackend {
@@ -155,5 +164,54 @@ impl MemoryBackend for DirectBackend {
         // owner 恒 "default"（M18）——工具调用不携带 AuthContext（鉴权门
         // 在 HTTP 层，身份不进 MCP 会话），与未鉴权部署同口径（R-M18-2）。
         capture_event(&self.lt, ev, "agent", "default").await
+    }
+
+    /// （M31，spec §A4-2）mem_source 进程内回溯：`get_memory` → 逐
+    /// `lt:t:` 指针 [`resolve_pointer`]（两代指针分径在 core 单点）。
+    /// **行级门自查**（T2 修复的同款门，direct 面无 HTTP 层守卫必须
+    /// 自带）：Exact/Changed 的在场行 owner 必须 == 记忆 scope 反解
+    /// owner——resolve_pointer 的旧格式/残形回落按行 id 回表不做 owner
+    /// 过滤（T1 audit 级合同），不过 → missing 且与解析无行**同文案**
+    /// （不区分在场性、不泄漏内容——T2 的 404 统一口径在 direct 面的
+    /// 同构）。team 等非个人 scope 无 owner（R-M31-5 递延）→ missing +
+    /// 说明文案，不出回表查询。
+    async fn source(&self, id: &str) -> Result<Option<MemorySourceResponse>> {
+        let Some(m) = self.lt.get(id).await? else {
+            return Ok(None);
+        };
+        let owner = owner_of_scope(&m.scope);
+        let mut sources = Vec::with_capacity(m.sources.len());
+        for ptr in m.sources.iter().filter(|s| s.starts_with("lt:t:")) {
+            let entry = match owner {
+                Some(owner) => match resolve_pointer(&*self.lt.store, ptr, owner).await? {
+                    PointerResolution::Exact(row) if row.owner == owner => {
+                        SourceEntry::exact(ptr, &row.content, false)
+                    }
+                    PointerResolution::Changed {
+                        current,
+                        pointer_hash,
+                    } if current.owner == owner => {
+                        SourceEntry::changed(ptr, &current.content, false, pointer_hash)
+                    }
+                    // 行级门拦截（他人 owner 行）：与解析无行同 note——
+                    // 不区分不泄漏（越权 ≠ 不存在）
+                    PointerResolution::Exact(_) | PointerResolution::Changed { .. } => {
+                        SourceEntry::missing(ptr, NOTE_MISSING)
+                    }
+                    PointerResolution::Missing => SourceEntry::missing(ptr, NOTE_MISSING),
+                },
+                None => SourceEntry::missing(ptr, non_personal_note(&m.scope)),
+            };
+            sources.push(entry);
+        }
+        Ok(Some(MemorySourceResponse {
+            memory: MemoryBrief {
+                id: m.id.clone(),
+                title: m.title.clone(),
+                type_: m.type_.as_str().to_string(),
+                scope: m.scope.clone(),
+            },
+            sources,
+        }))
     }
 }

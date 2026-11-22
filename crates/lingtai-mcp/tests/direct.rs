@@ -427,6 +427,277 @@ async fn capture_rewrite_respects_invalidate_on_rewrite_switch() {
     );
 }
 
+// ---- M31（spec §A4-2/A4-3）：mem_source 指针回溯（进程内 resolve_pointer） ----
+
+use lingtai_core::tpointer::content_hash16;
+
+/// owner="default" 名下落一行 transcript，返回该行（供两代指针构造）。
+async fn row_of(
+    b: &DirectBackend,
+    machine: &str,
+    session: &str,
+    content: &str,
+) -> lingtai_core::model::TranscriptRecord {
+    b.capture(transcript_event(machine, session, content))
+        .await
+        .unwrap();
+    b.lt.store
+        .latest_transcript_for("default", machine, session)
+        .await
+        .unwrap()
+        .expect("capture 后行在场")
+}
+
+/// 一条 scope=personal:default、sources 如参的 episodic（回溯目标记忆）。
+async fn memory_with_sources(b: &DirectBackend, scope: &str, sources: Vec<String>) -> MemoryDto {
+    b.add(AddMemoryRequest {
+        type_: "episodic".into(),
+        body: "编码自会话的记忆正文".into(),
+        title: Some("会话记忆".into()),
+        scope: Some(scope.into()),
+        tags: vec![],
+        sources,
+    })
+    .await
+    .unwrap()
+}
+
+/// 两代指针（新格式哈希匹配 + 旧格式行 id）均回溯 exact：原文逐字节在场、
+/// 无 note / pointer_hash。
+#[tokio::test]
+async fn direct_mem_source_traces_both_pointer_generations_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend {
+        lt: lt.clone(),
+        default_scope: "personal:default".into(),
+    };
+    let content = "会话原文：统一用 pnpm。";
+    let row = row_of(&b, "mac-1", "s-1", content).await;
+    let date = row.at.split('T').next().unwrap();
+    let legacy = format!("lt:t:mac-1:{date}:{}", row.id);
+    let fresh = format!("lt:t:mac-1:s-1:{}", content_hash16(content));
+    let m = memory_with_sources(&b, "personal:default", vec![legacy.clone(), fresh.clone()]).await;
+
+    let r = b.source(&m.id).await.unwrap().expect("记忆在场");
+    assert_eq!(r.memory.id, m.id);
+    assert_eq!(r.memory.type_, "episodic");
+    assert_eq!(r.memory.scope, "personal:default");
+    assert_eq!(r.memory.title.as_deref(), Some("会话记忆"));
+    assert_eq!(r.sources.len(), 2);
+    for e in &r.sources {
+        assert_eq!(e.status, "exact", "{}", e.pointer);
+        assert_eq!(e.content.as_deref(), Some(content));
+        assert!(!e.truncated);
+    }
+    assert_eq!(r.sources[0].pointer, legacy);
+    assert_eq!(r.sources[1].pointer, fresh);
+    let v = serde_json::to_value(&r).unwrap();
+    for e in v["sources"].as_array().unwrap() {
+        assert!(e.get("note").is_none(), "exact 无 note: {e}");
+        assert!(e.get("pointer_hash").is_none());
+    }
+}
+
+/// 新格式哈希不等（Rewrite 重捕获后）：如实返回当前行 + 指针哈希 + changed
+/// note（不静默对照，spec §A4-2）。
+#[tokio::test]
+async fn direct_mem_source_changed_hash_returns_current_row_with_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend {
+        lt,
+        default_scope: "personal:default".into(),
+    };
+    let v1 = "v1 原文";
+    let stale_hash = content_hash16(v1);
+    let m = memory_with_sources(
+        &b,
+        "personal:default",
+        vec![format!("lt:t:mac-1:s-1:{stale_hash}")],
+    )
+    .await;
+    // 指针编码后重捕获（Rewrite）→ 最新行 v2
+    row_of(&b, "mac-1", "s-1", "v2 重写后的更长原文").await;
+
+    let r = b.source(&m.id).await.unwrap().unwrap();
+    assert_eq!(r.sources.len(), 1);
+    assert_eq!(r.sources[0].status, "changed");
+    assert_eq!(r.sources[0].content.as_deref(), Some("v2 重写后的更长原文"));
+    assert_eq!(
+        r.sources[0].pointer_hash.as_deref(),
+        Some(stale_hash.as_str())
+    );
+    let v = serde_json::to_value(&r).unwrap();
+    let note = v["sources"][0]["note"].as_str().unwrap();
+    assert!(
+        note.contains("已非编码时原文") && note.contains("哈希"),
+        "changed note 文案: {note}"
+    );
+}
+
+/// missing（指针解析无行）：status=missing + note（missing≠404 语义显式说明，
+/// T2 评审裁定），内容缺席。
+#[tokio::test]
+async fn direct_mem_source_missing_pointer_carries_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend {
+        lt,
+        default_scope: "personal:default".into(),
+    };
+    let m = memory_with_sources(
+        &b,
+        "personal:default",
+        vec![format!("lt:t:mac-none:s-none:{}", content_hash16("任意"))],
+    )
+    .await;
+
+    let r = b.source(&m.id).await.unwrap().unwrap();
+    assert_eq!(r.sources.len(), 1);
+    assert_eq!(r.sources[0].status, "missing");
+    assert!(r.sources[0].content.is_none());
+    let v = serde_json::to_value(&r).unwrap();
+    let note = v["sources"][0]["note"].as_str().unwrap();
+    assert!(
+        note.contains("missing") && note.contains("而非错误") && note.contains("404"),
+        "missing note 须显式说明 missing≠404 语义（防误读）: {note}"
+    );
+    assert!(v["sources"][0].get("content").is_none());
+    assert_eq!(v["sources"][0]["truncated"], false);
+}
+
+/// team scope（R-M31-5）：无 personal owner → 指针标 missing + 文案，即便
+/// 行本身在场（owner=default 名下有该会话行也不跨 scope 回溯）。
+#[tokio::test]
+async fn direct_mem_source_team_scope_marks_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend {
+        lt,
+        default_scope: "personal:default".into(),
+    };
+    let content = "default 名下的会话行（team 记忆不得借此回溯）";
+    let row = row_of(&b, "mac-1", "s-1", content).await;
+    let date = row.at.split('T').next().unwrap();
+    let m = memory_with_sources(
+        &b,
+        "team:eng",
+        vec![
+            format!("lt:t:mac-1:s-1:{}", content_hash16(content)),
+            format!("lt:t:mac-1:{date}:{}", row.id),
+        ],
+    )
+    .await;
+
+    let r = b.source(&m.id).await.unwrap().unwrap();
+    assert_eq!(r.memory.scope, "team:eng");
+    assert_eq!(r.sources.len(), 2);
+    for e in &r.sources {
+        assert_eq!(e.status, "missing");
+        assert!(e.content.is_none(), "team scope 不得泄漏行内容");
+    }
+    let v = serde_json::to_value(&r).unwrap();
+    for e in v["sources"].as_array().unwrap() {
+        let note = e["note"].as_str().unwrap();
+        assert!(
+            note.contains("team scope") && note.contains("暂不支持"),
+            "team note 文案: {note}"
+        );
+    }
+}
+
+/// direct 行级门（T2 同款）：旧格式指针末段行 id 回表不做 owner 过滤
+/// （T1 audit 级合同）——Exact 行 owner ≠ 记忆 scope 反解 owner 时必须
+/// 标 missing 且不泄漏内容（direct 面无 HTTP 层守卫，门在进程内自带）。
+#[tokio::test]
+async fn direct_mem_source_row_gate_foreign_owner_row_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend {
+        lt: lt.clone(),
+        default_scope: "personal:default".into(),
+    };
+    // alice 名下落一行（经 capture_event 显式 owner 入参——R-M18-1 通道）
+    capture_event(
+        &lt,
+        transcript_event("mac-a", "s-a", "alice 的机密会话原文"),
+        "agent",
+        "alice",
+    )
+    .await
+    .unwrap();
+    let alice_row = lt
+        .store
+        .latest_transcript_for("alice", "mac-a", "s-a")
+        .await
+        .unwrap()
+        .unwrap();
+    let date = alice_row.at.split('T').next().unwrap();
+    // default 名下的记忆携带指向 alice 行的旧格式指针
+    let m = memory_with_sources(
+        &b,
+        "personal:default",
+        vec![format!("lt:t:mac-a:{date}:{}", alice_row.id)],
+    )
+    .await;
+
+    let r = b.source(&m.id).await.unwrap().unwrap();
+    assert_eq!(r.sources.len(), 1);
+    assert_eq!(
+        r.sources[0].status, "missing",
+        "他人 owner 行的旧格式指针必须落 missing（行级门），不得 exact"
+    );
+    assert!(r.sources[0].content.is_none(), "不得泄漏 alice 行内容");
+    // 与无行 missing 同文案（不区分不泄漏——T2 的 404 统一口径在 direct 面的同构）
+    let v = serde_json::to_value(&r).unwrap();
+    let note = v["sources"][0]["note"].as_str().unwrap();
+    assert!(
+        note.contains("missing"),
+        "行级门拦截与解析无行同 note（不区分在场性）: {note}"
+    );
+    assert!(!note.contains("alice"));
+}
+
+/// 记忆不在场 → None（沿 mem_get 契约）。
+#[tokio::test]
+async fn direct_mem_source_unknown_memory_is_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend {
+        lt,
+        default_scope: "personal:default".into(),
+    };
+    assert!(b.source("no-such-id").await.unwrap().is_none());
+}
+
+/// direct 面本地截断：超 24k 的原文按字符截断并标 truncated（与 T2 端点
+/// 同界同语义——UTF-8 字符边界）。
+#[tokio::test]
+async fn direct_mem_source_truncates_long_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend {
+        lt,
+        default_scope: "personal:default".into(),
+    };
+    let long: String = "汉".repeat(24_000 + 5);
+    row_of(&b, "mac-1", "s-big", &long).await;
+    let m = memory_with_sources(
+        &b,
+        "personal:default",
+        vec![format!("lt:t:mac-1:s-big:{}", content_hash16(&long))],
+    )
+    .await;
+
+    let r = b.source(&m.id).await.unwrap().unwrap();
+    assert_eq!(r.sources[0].status, "exact");
+    let content = r.sources[0].content.as_deref().unwrap();
+    assert_eq!(content.chars().count(), 24_000, "钳到 24k 字符");
+    assert!(content.chars().all(|c| c == '汉'), "不切碎 UTF-8");
+    assert!(r.sources[0].truncated, "超界必须标 truncated");
+}
+
 // ---- M18（spec §12.14，Task 2）：owner 身份注入（显式参数，与 actor 正交） ----
 
 /// `capture_event` 的 owner 是显式入参（不反解 actor 字符串——REST 面传
