@@ -513,8 +513,9 @@ async fn rest_mem_source_passes_through_endpoint_truncation_flag() {
     );
 }
 
-/// mem_get 的 sources_readable 键（spec §A4-3，additive——R-M31-4）：
-/// 有 `lt:t:` 指针 → true（与非 lt:t: source 的 false 对照），原 DTO 键共存。
+/// mem_get 的 sources_readable 键（spec §A4-3，additive——R-M31-4；
+/// R-M34-5 扩两类指针）三态：有 `lt:t:` 指针 → true；仅 `lt:e:`（semantic
+/// 升格产物形态）→ true（M34 新）；非指针 source → false。原 DTO 键共存。
 #[tokio::test]
 async fn rest_mem_get_reports_sources_readable_over_wire() -> anyhow::Result<()> {
     let server = MockServer::start().await;
@@ -525,6 +526,15 @@ async fn rest_mem_get_reports_sources_readable_over_wire() -> anyhow::Result<()>
             "personal:default",
             &["lt:t:mac-1:s-1:0123456789abcdef"],
         )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-lte"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(semantic_json("m-lte", &["lt:e:01ORIGORIGORIGORIGORIGORIG"])),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -565,11 +575,23 @@ async fn rest_mem_get_reports_sources_readable_over_wire() -> anyhow::Result<()>
     let got = client
         .call_tool(CallToolRequestParam {
             name: "mem_get".into(),
+            arguments: args("m-lte"),
+        })
+        .await?;
+    let v = got.structured_content.expect("mem_get 结构化输出");
+    assert_eq!(
+        v["sources_readable"], true,
+        "仅 lt:e: 指针（semantic 升格产物）→ true（R-M34-5 两类指针任一）: {v}"
+    );
+
+    let got = client
+        .call_tool(CallToolRequestParam {
+            name: "mem_get".into(),
             arguments: args("m-plain"),
         })
         .await?;
     let v = got.structured_content.expect("mem_get 结构化输出");
-    assert_eq!(v["sources_readable"], false, "非 lt:t: source → false: {v}");
+    assert_eq!(v["sources_readable"], false, "非指针 source → false: {v}");
 
     client.cancel().await?;
     server_handle.await??;
@@ -758,6 +780,34 @@ async fn rest_mem_source_lte_missing_row_carries_note() {
         .collect();
     keys.sort_unstable();
     assert_eq!(keys, vec!["kind", "note", "pointer", "status"]);
+    server.verify().await;
+}
+
+/// 空 id 残形（`lt:e:` 无 id 段）跳过不进聚合（T1 评审 Low 钉死）：
+/// 与 dream reconcile 同款跳过口径——不出 `/api/memories/` 空段 GET
+/// （mock 未挂该路径，若误发即 unmatched 失败），sources 聚合为空。
+#[tokio::test]
+async fn rest_mem_source_lte_empty_id_residue_skipped() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-34e"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(semantic_json("m-34e", &["lt:e:", "chat:42"])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let r = b.source("m-34e").await.unwrap().unwrap();
+    assert!(
+        r.sources.is_empty(),
+        "空 id 残形跳过不进聚合（不出 missing 条目）: {:?}",
+        r.sources
+    );
     server.verify().await;
 }
 

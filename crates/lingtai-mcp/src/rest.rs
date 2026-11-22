@@ -212,9 +212,11 @@ impl RestBackend {
                     None => SourceEntry::missing(ptr, non_personal_note(&mem.scope)),
                 }
             } else if let Some(tid) = ptr.strip_prefix("lt:e:").filter(|s| !s.is_empty()) {
-                // M34：空 id 段（残形）与 404 无行同归 missing；scope 门
-                // 由 serve 端 get handler 的 reader ACL 承担（403 等其余
-                // 非 2xx 沿模块错误约定硬失败——越权显式呈错不静默折叠）
+                // M34：空 id 残形被 filter 拦下、走下方 continue 跳过
+                // 不进聚合（dream reconcile 同款跳过口径，不出
+                // /api/memories/ 空段请求）；scope 门由 serve 端 get
+                // handler 的 reader ACL 承担（403 等其余非 2xx 沿模块
+                // 错误约定硬失败——越权显式呈错不静默折叠）
                 match self.get(tid).await? {
                     Some(row) => SourceEntry::memory(ptr, &row),
                     None => SourceEntry::memory_missing(ptr, NOTE_MEMORY_MISSING),

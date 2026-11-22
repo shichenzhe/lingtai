@@ -852,6 +852,28 @@ async fn direct_mem_source_lte_missing_row_carries_note() {
     assert_eq!(keys, vec!["kind", "note", "pointer", "status"]);
 }
 
+/// 空 id 残形（`lt:e:` 无 id 段）跳过不进聚合（T1 评审 Low 钉死）：
+/// 与 dream reconcile 同款跳过口径——既非 missing 条目也不出 get_memory
+/// 查询，sources 聚合为空、响应余部（memory brief）原样。
+#[tokio::test]
+async fn direct_mem_source_lte_empty_id_residue_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend {
+        lt,
+        default_scope: "personal:default".into(),
+    };
+    let m = upgraded_semantic(&b, vec!["lt:e:".into(), "chat:42".into()]).await;
+
+    let r = b.source(&m.id).await.unwrap().unwrap();
+    assert_eq!(m.id, r.memory.id, "持有记忆 brief 原样");
+    assert!(
+        r.sources.is_empty(),
+        "空 id 残形跳过不进聚合（不出 missing 条目）: {:?}",
+        r.sources
+    );
+}
+
 /// 混排：sources 含 lt:t: + lt:e: + 无关 source（chat:）——两类条目齐返、
 /// 序保持、无关 source 不进聚合；lt:e: 条目不递归（R-M34-3：原件自身
 /// sources 不展开）。

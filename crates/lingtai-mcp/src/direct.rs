@@ -210,8 +210,10 @@ impl MemoryBackend for DirectBackend {
                     None => SourceEntry::missing(ptr, non_personal_note(&m.scope)),
                 }
             } else if let Some(tid) = ptr.strip_prefix("lt:e:").filter(|s| !s.is_empty()) {
-                // M34：lt:e: 簇指针——空 id 段（残形）与无行同归 missing。
-                // get_memory 本就不管 status（archived 放行），无需额外改动。
+                // M34：lt:e: 簇指针——空 id 残形被 filter 拦下、走下方
+                // continue 跳过不进聚合（dream reconcile 同款跳过口径，
+                // 非条目也非查询）。get_memory 本就不管 status（archived
+                // 放行），无需额外改动。
                 match self.lt.get(tid).await? {
                     Some(row) => SourceEntry::memory(ptr, &to_dto(&row)),
                     None => SourceEntry::memory_missing(ptr, NOTE_MEMORY_MISSING),

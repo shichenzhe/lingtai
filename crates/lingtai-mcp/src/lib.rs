@@ -114,10 +114,14 @@ pub(crate) fn owner_of_scope(scope: &str) -> Option<&str> {
         .filter(|o| !o.is_empty())
 }
 
-/// sources 里是否存在 `lt:t:` transcript 指针（mem_get 的
-/// `sources_readable` 提示与 mem_source 的回溯范围共用同一判定）。
-pub(crate) fn has_transcript_pointer(sources: &[String]) -> bool {
-    sources.iter().any(|s| s.starts_with("lt:t:"))
+/// sources 里是否存在可下钻指针（R-M34-5，M34 起）：`lt:t:` transcript
+/// 指针或 `lt:e:` memory 条目指针**任一在场** → true（mem_get 的
+/// `sources_readable` 提示与 mem_source 的回溯范围共用同一判定——语义
+/// =「存在可下钻指针」，M34 后 lt:e: 亦可回溯）。
+pub(crate) fn has_drilldown_pointer(sources: &[String]) -> bool {
+    sources
+        .iter()
+        .any(|s| s.starts_with("lt:t:") || s.starts_with("lt:e:"))
 }
 
 /// 非 personal scope 的 missing 说明（team 前缀给 R-M31-5 文案，其余给
@@ -311,9 +315,9 @@ pub struct MemorySourceResponse {
 }
 
 /// `mem_get` 的响应形态（M31，spec §A4-3，additive——R-M31-4）：全量
-/// [`MemoryDto`] 键 flatten 原样 + `sources_readable`（存在 `lt:t:` 指针 →
-/// true——Agent 可感知可回溯性，配 mem_source 消费）。旧客户端忽略新键
-/// 零漂移。
+/// [`MemoryDto`] 键 flatten 原样 + `sources_readable`（存在可下钻指针
+/// ——`lt:t:` 或 `lt:e:` 任一在场 → true，M34 起两类，R-M34-5——Agent
+/// 可感知可回溯性，配 mem_source 消费）。旧客户端忽略新键零漂移。
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct MemGetResponse {
     #[serde(flatten)]
@@ -438,10 +442,11 @@ impl MemServer {
     }
 
     /// 按 id 读取单条记忆；未命中返回 null。M31 起响应附 `sources_readable`
-    /// （存在 `lt:t:` transcript 指针 → true——配 mem_source 回溯，additive）。
+    /// （存在可下钻指针 → true——`lt:t:`/`lt:e:` 任一，M34 起两类 R-M34-5；
+    /// 配 mem_source 回溯，additive）。
     #[tool(
         name = "mem_get",
-        description = "Get a memory by id. Returns null when not found. The response carries sources_readable: true when the memory has `lt:t:` transcript pointers — trace them back to source transcripts with mem_source."
+        description = "Get a memory by id. Returns null when not found. The response carries sources_readable: true when the memory has drill-down pointers (`lt:t:` transcript or `lt:e:` memory entries) — trace them with mem_source."
     )]
     async fn mem_get(
         &self,
@@ -449,7 +454,7 @@ impl MemServer {
     ) -> Result<Json<Option<MemGetResponse>>, ErrorData> {
         let got = self.backend.get(&params.0.id).await.map_err(err_data)?;
         Ok(Json(got.map(|memory| MemGetResponse {
-            sources_readable: has_transcript_pointer(&memory.sources),
+            sources_readable: has_drilldown_pointer(&memory.sources),
             memory,
         })))
     }
@@ -560,18 +565,28 @@ mod tests {
         assert_eq!(owner_of_scope("personal::proj"), None, "空首段 → None");
     }
 
-    /// sources_readable 判定：只认 `lt:t:` 前缀（lt:file:/chat: 等不触发）。
+    /// sources_readable 判定三态（R-M34-5）：`lt:t:` 在场 → true；仅
+    /// `lt:e:` 在场 → true（M34 新——semantic 升格产物只有簇指针也可下钻）；
+    /// 两者皆无（lt:file:/chat:/空）→ false。
     #[test]
-    fn has_transcript_pointer_recognizes_lt_t_only() {
-        assert!(has_transcript_pointer(&srcs(&[
+    fn has_drilldown_pointer_recognizes_both_pointer_kinds() {
+        assert!(has_drilldown_pointer(&srcs(&[
             "lt:t:mac:s:0123456789abcdef"
         ])));
-        assert!(has_transcript_pointer(&srcs(&[
+        assert!(has_drilldown_pointer(&srcs(&[
             "chat:42",
             "lt:t:mac:s:0123456789abcdef"
         ])));
-        assert!(!has_transcript_pointer(&srcs(&["lt:file:x.md", "chat:42"])));
-        assert!(!has_transcript_pointer(&srcs(&[])));
+        // 仅 lt:e:（无 lt:t:）→ true：M34 起两类指针任一在场即提示可下钻
+        assert!(has_drilldown_pointer(&srcs(&[
+            "lt:e:01ORIGORIGORIGORIGORIGORIG"
+        ])));
+        assert!(has_drilldown_pointer(&srcs(&[
+            "lt:file:x.md",
+            "lt:e:01ORIGORIGORIGORIGORIGORIG"
+        ])));
+        assert!(!has_drilldown_pointer(&srcs(&["lt:file:x.md", "chat:42"])));
+        assert!(!has_drilldown_pointer(&srcs(&[])));
     }
 
     /// 非 personal scope 的 note 分流（team 前缀给 R-M31-5 文案）。

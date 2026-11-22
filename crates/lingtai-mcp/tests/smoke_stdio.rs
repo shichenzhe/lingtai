@@ -108,7 +108,8 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
         .await?;
     let got_v = got.structured_content.expect("mem_get 结构化输出");
     assert_eq!(got_v["body"], "发布前跑 lingtai export 校验");
-    // sources_readable 三态之 false：该记忆无 lt:t: 指针（spec §A4-3 additive 键）
+    // sources_readable 三态之 false：该记忆无 lt:t:/lt:e: 指针（spec §A4-3
+    // additive 键；R-M34-5 起两类指针任一在场才 true）
     assert_eq!(got_v["sources_readable"], false, "{got_v}");
 
     // 带 lt:t: 指针的记忆：mem_get → sources_readable=true + mem_source 回溯
