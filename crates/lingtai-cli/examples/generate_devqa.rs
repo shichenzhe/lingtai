@@ -320,15 +320,42 @@ fn has_time_expr(text: &str) -> bool {
 /// （M30 推翻了 X / M12 起改为 Y）与先后表述（先 A 随后 B）。seed 自带
 /// 的 temporal 五条里里程碑序问题占四条——「哪个阶段/先后」属本语料的
 /// 时间语义，与「何时/哪天」同入 temporal 类（口径记入 task-3 报告）。
+/// 文本中的**里程碑记号**提取（M\d{1,2}，双侧边界：左侧是字母/数字则
+/// 不是记号——「BM25」的 M25 不算；右侧紧跟字母/数字也不是——「M356」
+/// 不含 M35。rust regex 无 look-around，边界在代码里判）。
+fn milestone_tokens(text: &str) -> Vec<String> {
+    static RX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let rx = RX.get_or_init(|| Regex::new(r"M\d{1,2}").unwrap());
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    for m in rx.find_iter(text) {
+        let start = m.start();
+        let end = m.end();
+        // 左边界：字母/数字（含全角？全角字母数字不在 ASCII 类——
+        // is_ascii_alphanumeric 只拦 ASCII 侧，BM25/M356 类足够）
+        let left_bad = start > 0 && bytes[start - 1].is_ascii_alphanumeric();
+        let right_bad = bytes.get(end).is_some_and(|b| b.is_ascii_alphanumeric());
+        if !left_bad && !right_bad {
+            out.push(m.as_str().to_string());
+        }
+    }
+    out
+}
+
+/// 文本是否含**顺序/里程碑**时间语义（temporal 候选的扩池口径）：本项目
+/// 蒸馏记忆的正文几乎不带显式日期（实测严格时间表述仅 ~8 条——时间面
+/// 落在 transcripts 指针而非蒸馏正文），时间轴事实主要形如里程碑序
+/// （M30 推翻了 X / M12 起改为 Y）与先后表述（先 A 随后 B）。seed 自带
+/// 的 temporal 五条里里程碑序问题占四条——「哪个阶段/先后」属本语料的
+/// 时间语义，与「何时/哪天」同入 temporal 类（口径记入 task-3 报告）。
+/// 里程碑记号经 [`milestone_tokens`] 的边界提取（「BM25」不命中——
+/// T3 评审 L-1：无左边界时 BM25 命中 M25 是顺序池混入路径）。
 fn has_order_expr(text: &str) -> bool {
     static RX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let rx = RX.get_or_init(|| {
-        Regex::new(
-            r"M\d{1,2}|第[0-9一二三四五六七八九十]+[步轮阶段]|之[前后]|先[于做是]|随后|接着|最终|推翻|取代|里程碑",
-        )
-        .unwrap()
+        Regex::new(r"第[0-9一二三四五六七八九十]+[步轮阶段]|之[前后]|先[于做是]|随后|接着|最终|推翻|取代|里程碑").unwrap()
     });
-    rx.is_match(text)
+    rx.is_match(text) || !milestone_tokens(text).is_empty()
 }
 
 /// 派生 q 的 tantivy 语法陷阱检测：ASCII 冒号（`10:30`/`lt:t:` 按
@@ -563,6 +590,10 @@ enum Skip {
     AnswerLeak,
     SyntaxTrap,
     NotTemporal,
+    /// order 模式 answer 的里程碑记号不在源记忆文本在场（T3 评审 M-1：
+    /// LLM 编造 M 号——实测「BM25→M1」「精确值断言→M18」均不在 gold
+    /// 正文；temporal 是 M35 headline 指标，编造号 3% 噪底不可留）。
+    UngroundedMilestone,
     TooLong,
     Redact(&'static str),
 }
@@ -584,6 +615,7 @@ fn validate_derived(
     order_mode: bool,
     q: &str,
     answer: &str,
+    source_text: &str,
     seen: &HashSet<String>,
 ) -> Result<(), Skip> {
     if q.trim().is_empty() || answer.trim().is_empty() {
@@ -595,14 +627,24 @@ fn validate_derived(
     if q_syntax_trap(q) {
         return Err(Skip::SyntaxTrap);
     }
-    if subset == SUBSET_TEMPORAL
-        && if order_mode {
-            !has_order_expr(answer)
-        } else {
-            !has_time_expr(answer)
+    if subset == SUBSET_TEMPORAL {
+        if order_mode {
+            if !has_order_expr(answer) {
+                return Err(Skip::NotTemporal);
+            }
+            // T3 评审 M-1：里程碑接地校验——answer 的每个 M 记号必须在
+            // 源记忆 title+body 在场（两侧都走边界提取：源里「BM25」的
+            // M25 不算在场，answer 里编造的 M 号直接拦）
+            let source_ms: HashSet<String> = milestone_tokens(source_text).into_iter().collect();
+            if milestone_tokens(answer)
+                .iter()
+                .any(|m| !source_ms.contains(m.as_str()))
+            {
+                return Err(Skip::UngroundedMilestone);
+            }
+        } else if !has_time_expr(answer) {
+            return Err(Skip::NotTemporal);
         }
-    {
-        return Err(Skip::NotTemporal);
     }
     let cap = if subset == SUBSET_CROSS {
         MAX_CROSS_ANSWER_CHARS
@@ -658,7 +700,7 @@ async fn derive_memory_batch(
     subset: &str,
     order_mode: bool,
     batch: &[MemRow],
-) -> Result<(Vec<(String, String, String)>, usize), Skip> {
+) -> Result<(Vec<(String, String, String, String)>, usize), Skip> {
     let listing = batch
         .iter()
         .enumerate()
@@ -699,7 +741,12 @@ async fn derive_memory_batch(
             unknown += 1;
             continue;
         }
-        out.push((batch[i - 1].id.clone(), qa.q, qa.answer));
+        out.push((
+            batch[i - 1].id.clone(),
+            qa.q,
+            qa.answer,
+            batch[i - 1].text(),
+        ));
     }
     Ok((out, unknown))
 }
@@ -709,7 +756,7 @@ async fn derive_memory_batch(
 async fn derive_cross_batch(
     client: &ChatClient,
     batch: &[(MemRow, MemRow)],
-) -> Result<(Vec<(Vec<String>, String, String)>, usize), Skip> {
+) -> Result<(Vec<(Vec<String>, String, String, String)>, usize), Skip> {
     let listing = batch
         .iter()
         .enumerate()
@@ -745,7 +792,12 @@ async fn derive_cross_batch(
             continue;
         }
         let (a, b) = &batch[i - 1];
-        out.push((vec![a.id.clone(), b.id.clone()], qa.q, qa.answer));
+        out.push((
+            vec![a.id.clone(), b.id.clone()],
+            qa.q,
+            qa.answer,
+            format!("{}\n{}", a.text(), b.text()),
+        ));
     }
     Ok((out, unknown))
 }
@@ -1022,8 +1074,8 @@ async fn derive_memory_kind(
         for _ in 0..unknown {
             stats.skip(Skip::UnknownId);
         }
-        for (gold_id, q, answer) in qas {
-            match validate_derived(subset, order_mode, &q, &answer, seen) {
+        for (gold_id, q, answer, source_text) in qas {
+            match validate_derived(subset, order_mode, &q, &answer, &source_text, seen) {
                 Ok(()) => {
                     seen.insert(q.trim().to_string());
                     queries.push(QueryOut {
@@ -1079,8 +1131,8 @@ async fn derive_cross_kind(
         for _ in 0..unknown {
             stats.skip(Skip::UnknownId);
         }
-        for (gold, q, answer) in qas {
-            match validate_derived(SUBSET_CROSS, false, &q, &answer, seen) {
+        for (gold, q, answer, source_text) in qas {
+            match validate_derived(SUBSET_CROSS, false, &q, &answer, &source_text, seen) {
                 Ok(()) => {
                     seen.insert(q.trim().to_string());
                     queries.push(QueryOut {
@@ -1175,6 +1227,67 @@ mod tests {
         assert!(has_order_expr("M12"));
         assert!(has_order_expr("在 M30 之后"));
         assert!(!has_order_expr("三十条记忆"));
+    }
+
+    /// T3 评审 L-1：M 记号双侧边界——「BM25」不命中 M25（无左边界时是
+    /// 顺序池混入路径：BM25 基线类记忆被误判 temporal 候选）。
+    #[test]
+    fn milestone_tokens_left_right_boundaries() {
+        assert!(!has_order_expr("BM25 召回基线为 0.4274"), "BM25 不含 M25");
+        assert!(!has_order_expr("M356 之类的长号不截断成短号"), "右边界");
+        assert_eq!(milestone_tokens("BM25→M1 混合检索"), vec!["M1".to_string()]);
+        assert_eq!(
+            milestone_tokens("M30 推翻，M11 起生效"),
+            vec!["M30".to_string(), "M11".to_string()]
+        );
+        assert_eq!(
+            milestone_tokens("BM25 与 M356 都不算"),
+            Vec::<String>::new()
+        );
+        assert_eq!(milestone_tokens("无记号文本"), Vec::<String>::new());
+    }
+
+    /// T3 评审 M-1：order 模式 answer 的里程碑记号必须在源记忆文本在场
+    ///（实测 2 条编造：「BM25→M1」「精确值断言→M18」均不在 gold 正文）。
+    #[test]
+    fn validate_derived_rejects_ungrounded_milestone() {
+        let seen = HashSet::new();
+        // 在场：通过
+        assert!(
+            validate_derived(
+                SUBSET_TEMPORAL,
+                true,
+                "双写落账从哪个里程碑开始？",
+                "M12",
+                "标题：双写演进\n自 M12 起改为双写落账",
+                &seen
+            )
+            .is_ok()
+        );
+        // 编造：源里只有 M30，answer 说 M18
+        assert_eq!(
+            validate_derived(
+                SUBSET_TEMPORAL,
+                true,
+                "精确值断言始于哪个里程碑？",
+                "M18",
+                "M30 推翻了升级永不自动生效的裁定",
+                &seen
+            ),
+            Err(Skip::UngroundedMilestone)
+        );
+        // 源里的 BM25 不构成 M25 在场（边界提取双侧一致）
+        assert_eq!(
+            validate_derived(
+                SUBSET_TEMPORAL,
+                true,
+                "哪个里程碑引入了混合检索？",
+                "M25",
+                "BM25 召回基线为 0.4274，混合检索后提升",
+                &seen
+            ),
+            Err(Skip::UngroundedMilestone)
+        );
     }
 
     // ---- seed 透传 + gold 匹配 ----
@@ -1350,15 +1463,17 @@ mod tests {
         let mut seen = HashSet::new();
         seen.insert("已存在的问题？".to_string());
         // 正常通过
-        assert!(validate_derived(SUBSET_FACT, false, "缺省值是多少？", "30", &seen).is_ok());
+        assert!(
+            validate_derived(SUBSET_FACT, false, "缺省值是多少？", "30", "源文", &seen).is_ok()
+        );
         // 空
         assert_eq!(
-            validate_derived(SUBSET_FACT, false, "  ", "30", &seen),
+            validate_derived(SUBSET_FACT, false, "  ", "30", "源文", &seen),
             Err(Skip::Empty)
         );
         // 答案泄露进问题
         assert_eq!(
-            validate_derived(SUBSET_FACT, false, "缺省值是 30 吗？", "30", &seen),
+            validate_derived(SUBSET_FACT, false, "缺省值是 30 吗？", "30", "源文", &seen),
             Err(Skip::AnswerLeak)
         );
         // tantivy 语法陷阱（ASCII 冒号）
@@ -1368,17 +1483,33 @@ mod tests {
                 false,
                 "lt:t: 指针什么含义？",
                 "transcript 指针",
+                "源文",
                 &seen
             ),
             Err(Skip::SyntaxTrap)
         );
         // temporal 类 answer 无时间表述
         assert_eq!(
-            validate_derived(SUBSET_TEMPORAL, false, "何时批准的？", "上个迭代", &seen),
+            validate_derived(
+                SUBSET_TEMPORAL,
+                false,
+                "何时批准的？",
+                "上个迭代",
+                "源文",
+                &seen
+            ),
             Err(Skip::NotTemporal)
         );
         assert!(
-            validate_derived(SUBSET_TEMPORAL, false, "何时批准的？", "2026-11-21", &seen).is_ok()
+            validate_derived(
+                SUBSET_TEMPORAL,
+                false,
+                "何时批准的？",
+                "2026-11-21",
+                "源文",
+                &seen
+            )
+            .is_ok()
         );
         // 过长
         assert_eq!(
@@ -1387,18 +1518,26 @@ mod tests {
                 false,
                 "问？",
                 &"长".repeat(MAX_ANSWER_CHARS + 1),
+                "源文",
                 &seen
             ),
             Err(Skip::TooLong)
         );
         // 重复
         assert_eq!(
-            validate_derived(SUBSET_FACT, false, "已存在的问题？", "x", &seen),
+            validate_derived(SUBSET_FACT, false, "已存在的问题？", "x", "源文", &seen),
             Err(Skip::Duplicate)
         );
         // 脱敏
         assert_eq!(
-            validate_derived(SUBSET_FACT, false, "密钥是什么？", "hd123*pos", &seen),
+            validate_derived(
+                SUBSET_FACT,
+                false,
+                "密钥是什么？",
+                "hd123*pos",
+                "源文",
+                &seen
+            ),
             Err(Skip::Redact("omlx-key"))
         );
     }
