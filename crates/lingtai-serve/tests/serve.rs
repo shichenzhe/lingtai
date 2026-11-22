@@ -899,6 +899,10 @@ fn serve_config_type_weights_parse_and_domain_validation() {
         toml::from_str::<ServeConfig>("[search.type_weights]\nuser = nan\n").is_err(),
         "NaN 拒（非正浮点）"
     );
+    assert!(
+        toml::from_str::<ServeConfig>("[search.type_weights]\nfeedback = inf\n").is_err(),
+        "inf 拒（F-3：inf 分被 serde_json 序列化成 null 的退化边角——拒绝优于接受）"
+    );
     // 非法 type 名拒（五 type 显式键集外不收——deny_unknown_fields）
     assert!(
         toml::from_str::<ServeConfig>("[search.type_weights]\nfoo = 1.5\n").is_err(),

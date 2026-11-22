@@ -345,21 +345,23 @@ pub enum RewriteRoads {
     Both,
 }
 
-/// 正浮点权重值（M36，`[search.type_weights]` 值域门）：≤0 / NaN 在
-/// serde 反序列化期即拒——「解析期报错」形态沿 `hybrid_recall` 负值拒
+/// 正浮点权重值（M36，`[search.type_weights]` 值域门）：≤0 / NaN / inf
+/// 在 serde 反序列化期即拒——「解析期报错」形态沿 `hybrid_recall` 负值拒
 /// 先例（0 = 全灭该 type 属配置错误非合法关闭态；关闭态 = 不给键 = 1；
-/// serde 面无法用类型表达值域，自定义 [`serde::Deserialize`] 补齐）。
+/// inf 虽为正但属退化配置——inf 分经 serde_json 序列化成 null 的边角，
+/// 拒绝优于接受，F-3；serde 面无法用类型表达值域，自定义
+/// [`serde::Deserialize`] 补齐）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PositiveF64(f64);
 
 impl<'de> serde::de::Deserialize<'de> for PositiveF64 {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = f64::deserialize(d)?;
-        // NaN 与 0 的比较结果均非 >0 → 显式双判（NaN <= 0.0 为 false，
-        // 不能只写 v <= 0.0）
-        if v.is_nan() || v <= 0.0 {
+        // is_finite 一并拒 NaN 与 ±inf（NaN/inf 的比较语义均不可靠，
+        // 显式前置判——NaN <= 0.0 为 false，不能只写 v <= 0.0）
+        if !v.is_finite() || v <= 0.0 {
             return Err(serde::de::Error::custom(format!(
-                "type_weights values must be positive floats, got {v}"
+                "type_weights values must be positive finite floats, got {v}"
             )));
         }
         Ok(PositiveF64(v))
@@ -368,8 +370,8 @@ impl<'de> serde::de::Deserialize<'de> for PositiveF64 {
 
 /// `[search.type_weights]` 子表（M36，spec §A3，A3 分层检索路由的配置
 /// 面）：键 = `episodic|semantic|procedural|feedback|user` 五 type 显式
-///（非法 type 名 `deny_unknown_fields` 拒）；值 = 正浮点（≤0 / NaN
-/// 解析即拒，见 [`PositiveF64`]）；未给键槽位 = 1（identity）。缺省无
+///（非法 type 名 `deny_unknown_fields` 拒）；值 = 正浮点（≤0 / NaN /
+/// inf 解析即拒，见 [`PositiveF64`]）；未给键槽位 = 1（identity）。缺省无
 /// 子表 = None = identity 全 1——检索行为逐字节零漂移（M12 教训：读数
 /// 出来前不动生产缺省，评测臂经 `LINGTAI_EVAL_EXTRA_TOML` 显式开）。
 /// 核心侧形态与加权语义见 [`lingtai_core::vector::TypeWeights`]。
@@ -462,7 +464,7 @@ pub struct SearchCfg {
     /// type 显式键（`episodic|semantic|procedural|feedback|user`）= 正
     /// 浮点；缺省无子表 = None = identity 全 1（现状逐字节零漂移——M12
     /// 教训：读数出来前不动生产缺省，评测臂经 `LINGTAI_EVAL_EXTRA_TOML`
-    /// 显式开）。≤0 / NaN / 非法 type 名 TOML 解析即拒
+    /// 显式开）。≤0 / NaN / inf / 非法 type 名 TOML 解析即拒
     /// （[`TypeWeightsCfg`] / [`PositiveF64`]）；注入形态
     /// [`SearchCfg::type_weights`]。
     pub type_weights: Option<TypeWeightsCfg>,

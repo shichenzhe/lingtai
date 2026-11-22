@@ -4247,19 +4247,19 @@ mod hybrid_tests {
     /// type 路由语料：A = episodic **双路强命中**（正文含查询短语 →
     /// BM25 路 rank1 + 向量近查询 → 向量路 rank1 → rrf 2/61），B =
     /// semantic 单路弱命中（零 BM25 词重叠、向量路 rank2 → rrf 1/62）→
-    /// 缺省（identity）A 严格在前。conf 同 0.9、均未访问——recency/
-    /// confidence 因子（若开）同乘不扰动。core 门面缺省 search_weights
-    /// 全 0，本组只动 type_weights 槽位。
-    async fn type_seed() -> (Lingtai, tempfile::TempDir, String, String) {
+    /// 缺省（identity）A 严格在前。conf 双参（confidence 因子可造差）；
+    /// 均未访问（recency 信号由用例按需 get 刷新）。core 门面缺省
+    /// search_weights 全 0。
+    async fn type_seed(conf_a: f64, conf_b: f64) -> (Lingtai, tempfile::TempDir, String, String) {
         let dir = tempfile::tempdir().unwrap();
         let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
         // 正文含完整查询短语（同 tie_seed_fused 的 A 语料——BM25 路
         // rank1 的确定性来源）
         let mut ma = sem(None, "连接经常耗尽的问题排查汇总", "personal:hjx");
         ma.type_ = MemoryType::Episodic;
-        ma.confidence = 0.9;
+        ma.confidence = conf_a;
         let mut mb = sem(None, B_BODY, "personal:hjx");
-        mb.confidence = 0.9;
+        mb.confidence = conf_b;
         let a = lt.add(ma).await.unwrap();
         let b = lt.add(mb).await.unwrap();
         // A 近查询嵌入 [0.95, 0.15]（向量路 rank1），B 次近（rank2）
@@ -4280,7 +4280,7 @@ mod hybrid_tests {
     #[tokio::test]
     async fn hybrid_type_weights_promote_target_type_rows() {
         // 缺省（未注入 = identity）：episodic 强命中在前，原始 RRF 分
-        let (lt, _dir, a_id, b_id) = type_seed().await;
+        let (lt, _dir, a_id, b_id) = type_seed(0.9, 0.9).await;
         let hits = lt
             .hybrid_search(QUERY, &MemFilter::default(), 10)
             .await
@@ -4294,7 +4294,7 @@ mod hybrid_tests {
         approx_f32(hits[1].score, 1.0 / 62.0);
 
         // semantic ×2.5：弱命中 B 反超（1/62 × 2.5 > 2/61），A 分值不动
-        let (lt, _dir, a_id, b_id) = type_seed().await;
+        let (lt, _dir, a_id, b_id) = type_seed(0.9, 0.9).await;
         lt.set_type_weights(crate::vector::TypeWeights {
             semantic: 2.5,
             ..Default::default()
@@ -4312,6 +4312,44 @@ mod hybrid_tests {
         approx_f32(hits[1].score, 2.0 / 61.0);
     }
 
+    /// ①' 组合分支直测（F-1，评审轮）：search_weights 开（0.2/0.2/τ30）
+    /// **且** type_weights 非 identity（semantic ×2.5）同开——recency /
+    /// confidence / type 三因子同时生效，断言完整恒等式
+    /// `final = fused × (1 + recency_boost? + w_c·conf) × w_type`：
+    /// A（episodic 双路强命中，conf 0.1，从未访问 → b=0）=
+    /// (2/61) × (1 + 0.2×0.1) × 1；B（semantic 单路弱命中，conf 0.9，
+    /// get 刷新 → b≈w_r·exp(0/τ)=0.2）= (1/62) × (1 + 0.2 + 0.2×0.9)
+    /// × 2.5。①②只分因子锁（weights 全 0 / type identity），本用例锁
+    /// 组合分支（同乘链完整不串扰）。
+    #[tokio::test]
+    async fn hybrid_type_weights_combined_with_search_weights_full_identity() {
+        let (lt, _dir, a_id, b_id) = type_seed(0.1, 0.9).await;
+        lt.set_search_weights(crate::vector::SearchWeights {
+            recency_weight: 0.2,
+            confidence_weight: 0.2,
+            recency_tau_days: 30.0,
+        });
+        lt.set_type_weights(crate::vector::TypeWeights {
+            semantic: 2.5,
+            ..Default::default()
+        });
+        // 只触 B：get 单条刷新 last_accessed_at（A 保持 NULL → 无 recency 信号）
+        let _ = lt.get(&b_id).await.unwrap();
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec![b_id.as_str(), a_id.as_str()],
+            "组合分支：三因子同开下 semantic ×2.5 的弱命中 B 反超"
+        );
+        // A：b=0（未访问）、cw=0.2×0.1、w_type=1
+        approx_f32(hits[1].score, (2.0 / 61.0) * (1.0 + 0.2 * 0.1));
+        // B：b=0.2（刚访问 exp(0/τ)=1）、cw=0.2×0.9、w_type=2.5
+        approx_f32(hits[0].score, (1.0 / 62.0) * (1.0 + 0.2 + 0.2 * 0.9) * 2.5);
+    }
+
     /// ② identity 零漂移（硬门）：显式全 1 = 缺省逐字节一致（含 explain
     /// 诊断面）——分数用位级相等（×1.0 IEEE 精确）；explain 各字段
     /// （rrf 快照 / 因子分解 / final_score）全同。search_weights 关
@@ -4322,7 +4360,7 @@ mod hybrid_tests {
     async fn hybrid_type_weights_identity_is_byte_identical() {
         // 同实例两跑（search_weights 全 0：recency 因子关，touch 回写
         // 不影响第二跑读数）：缺省 vs 显式全 1
-        let (lt, _dir, _, _) = type_seed().await;
+        let (lt, _dir, _, _) = type_seed(0.9, 0.9).await;
         let before = lt
             .hybrid_search_explain(QUERY, &MemFilter::default(), None, 10)
             .await
@@ -4350,13 +4388,13 @@ mod hybrid_tests {
             confidence_weight: 0.0,
             recency_tau_days: 30.0,
         };
-        let (lt_plain, _d1, _, _) = type_seed().await;
+        let (lt_plain, _d1, _, _) = type_seed(0.9, 0.9).await;
         lt_plain.set_search_weights(w);
         let plain = lt_plain
             .hybrid_search_explain(QUERY, &MemFilter::default(), None, 10)
             .await
             .unwrap();
-        let (lt_id, _d2, _, _) = type_seed().await;
+        let (lt_id, _d2, _, _) = type_seed(0.9, 0.9).await;
         lt_id.set_search_weights(w);
         lt_id.set_type_weights(crate::vector::TypeWeights::default());
         let ident = lt_id

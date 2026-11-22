@@ -199,7 +199,8 @@ keep = 24
 #                           # 服务端行数钳制）
 
 # 检索参数（M5 加权 + M12 rrf_k + M21 graph_weight + M22 edge_weight_floor +
-# M26 rerank_top + M27 校准四键〔W2 路权/W6 精排上下文/W3 改写双路/W1 召回窗〕；
+# M26 rerank_top + M27 校准四键〔W2 路权/W6 精排上下文/W3 改写双路/W1 召回窗〕+
+# M36 type_weights〔spec §A3 type 路由〕；
 # 整段可省——冻结契约：
 # 本文件零新增生效键，只注释示例）。M12 校准落定缺省 = 0.1/0/τ30 + rrf_k 60（eval 全局最优
 # 0/0 与冻结 accept-m5 §1「缺省加权在位」验收冲突，冻结兼容域内取最优；
@@ -279,3 +280,19 @@ keep = 24
 #                           #   钳制 min(200, max(recall, 3×limit))，无过滤
 #                           #   分支裸槽位（显式配置自主，超大值自担候选面
 #                           #   开销）；负值/非整数 TOML 解析即拒。
+# [search.type_weights]     # type 路由权重（M36，spec §A3）：五 type 显式
+#                           #   键，值 = 正浮点——混合排序段（rerank 前）
+#                           #   逐行乘 type_w：final = fused ×
+#                           #   (1+recency?+confidence) × w_type（精排窗按
+#                           #   加权序取，精排语义相关性不被 type 扭曲）；
+#                           #   缺省无子表 = identity 全 1（检索行为逐字节
+#                           #   零漂移——M12 教训：读数出来前不动生产缺省，
+#                           #   评测臂经 LINGTAI_EVAL_EXTRA_TOML 显式开）；
+#                           #   0 = 不合法（解析拒——全灭某 type 属配置错误，
+#                           #   关闭态 = 不给键 = 1）；≤0/NaN/inf/非法
+#                           #   type 名 TOML 解析即拒。
+# episodic = 1.0            # episodic 行权重（1 = identity）
+# semantic = 1.0            # semantic 行权重（1 = identity）
+# procedural = 1.0          # procedural 行权重（1 = identity）
+# feedback = 1.0            # feedback 行权重（1 = identity）
+# user = 1.0                # user 行权重（1 = identity）
