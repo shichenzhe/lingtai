@@ -1374,8 +1374,11 @@ async fn eval_body(
     let max_k = *ks.last().unwrap();
     // QA 上下文口径提示（M29 review Minor①）：--k 最大值 < QA_CONTEXT_TOP
     // 时生成上下文只剩 max_k 条命中——缩水不静默（沿用 adopt_skip_note 的
-    // note: 英文一行 stderr 先例；格式经 qa_context_narrowed_note 供测试锁）
-    if qa.is_some() && max_k < QA_CONTEXT_TOP {
+    // note: 英文一行 stderr 先例；格式经 qa_context_narrowed_note 供测试
+    // 锁）。M36 T2 fix（评审 Low-2）：--qa-bootstrap-context 开时不出——
+    // 合并窗口口径本就变了（前置路可补足 top-5，「只剩 max_k 条」不再
+    // 成立）；门条件只收窄触发面，旗标关路径零漂移
+    if qa.is_some_and(|c| !c.bootstrap_context) && max_k < QA_CONTEXT_TOP {
         eprintln!("{}", qa_context_narrowed_note(max_k));
     }
     let mut scored: Vec<ScoredCase> = Vec::with_capacity(dataset.cases.len());
@@ -4589,6 +4592,15 @@ mod tests {
         serde_json::from_value(dto_typed(id, "episodic", body)).unwrap()
     }
 
+    /// M36 组合路径测试 dto：[`dto_typed`] + personal scope + `lt:t:` 指针
+    ///（--qa-context-date 回溯可达——事件日期前缀的断言锚）。
+    fn dto_with_pointer(id: &str, type_: &str, body: &str, ptr: &str) -> serde_json::Value {
+        let mut v = dto_typed(id, type_, body);
+        v["scope"] = serde_json::json!("personal:default");
+        v["sources"] = serde_json::json!([ptr]);
+        v
+    }
+
     /// M36 /api/search 的 type 分派 mock（`with_priority(1)` 盖过
     /// [`mount_eval_surface`] 的通用 search mock——wiremock 同优先级先挂
     /// 者胜）：`type=user` → user 命中集、`type=semantic` → semantic 命中
@@ -4806,6 +4818,104 @@ mod tests {
             assert!(q.bootstrap_context.is_none(), "旗标关无 additive 键");
             let json = serde_json::to_string(&report).unwrap();
             assert!(!json.contains("bootstrap_context"), "报告零新键：{json}");
+        });
+    }
+
+    /// 测①′（M36 T2 fix Low-1：组合路径）：--qa-bootstrap-context 与
+    /// --qa-context-date 同开——日期回溯窗吃**合并后**窗口：前置路命中
+    ///（带 `lt:t:` 指针）也拿事件日期前缀（回溯窗若退回主路窗口，前置
+    /// 路命中不在主路 → 前缀整体消失——本测即红，防接线回退）；主路
+    /// 命中（无指针）无前缀；两路 type 过滤调用在组合下照发。
+    #[test]
+    fn qa_bootstrap_context_combined_with_context_date() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_with_answers(4); // 2 查询全带 answer
+            // 主路：echo-id 命中、无指针 → 无日期前缀（前缀只可能来自前置路）
+            let main: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+            // 前置路：互异指针（personal scope 可回溯）+ 互异事件日期
+            let user = vec![dto_with_pointer(
+                "boot-user-A",
+                "user",
+                "user 高层画像 A",
+                "lt:t:mac:s-1:aaaaaaaaaaaaaaaa",
+            )];
+            let semantic = vec![dto_with_pointer(
+                "boot-sem-C",
+                "semantic",
+                "semantic 机制结论 C",
+                "lt:t:mac:s-1:bbbbbbbbbbbbbbbb",
+            )];
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, main.clone(), 0).await;
+            mount_search_by_type(&server, main, user, semantic).await;
+            mount_transcript_at_for(
+                &server,
+                "lt:t:mac:s-1:aaaaaaaaaaaaaaaa",
+                "2026-03-15T09:00:00Z",
+            )
+            .await;
+            mount_transcript_at_for(
+                &server,
+                "lt:t:mac:s-1:bbbbbbbbbbbbbbbb",
+                "2026-03-16T10:30:00Z",
+            )
+            .await;
+            mount_chat_qa(&server, "ans", vec!["1".to_string()]).await;
+            let report = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                Some(&qa_chat_opts(&server, true, true)), // 两旗标同开
+            )
+            .await
+            .unwrap();
+            // 组合不挤掉 bootstrap 面：两路 type 过滤调用照发（每查询一次）
+            let reqs = server.received_requests().await.unwrap();
+            assert_eq!(
+                count_search_with_type(&reqs, "user"),
+                ds.cases.len(),
+                "user 路在组合下照发"
+            );
+            assert_eq!(
+                count_search_with_type(&reqs, "semantic"),
+                ds.cases.len(),
+                "semantic 路在组合下照发"
+            );
+            // 合并窗口上的日期前缀：前置路命中带 [事件日期] 前缀（日期窗
+            // 吃合并窗口的直接证据）；主路命中（无指针）无前缀、不回落
+            // modified_at
+            let users = gen_users(&server).await;
+            assert_eq!(users.len(), ds.cases.len(), "每 QA 查询一次生成调用");
+            for u in &users {
+                assert!(
+                    u.contains("[2026-03-15] user 高层画像 A"),
+                    "user 路命中的日期前缀：{u}"
+                );
+                assert!(
+                    u.contains("[2026-03-16] semantic 机制结论 C"),
+                    "semantic 路命中的日期前缀：{u}"
+                );
+                assert!(
+                    u.find("user 高层画像 A") < u.find("mock body"),
+                    "前置路命中在主路命中前：{u}"
+                );
+                assert!(!u.contains("] mock body"), "无指针主路不加前缀：{u}");
+                assert!(!u.contains("2026-11-21"), "不回落 modified_at：{u}");
+            }
+            // 报告两读数面共存：bootstrap_context 键在场（context_date 无
+            // 独立报告键——by_subset 恒出不受两旗标控）
+            let q = report.qa_judge.as_ref().expect("qa_judge 块应在");
+            assert_eq!(q.bootstrap_context, Some(true));
         });
     }
 
