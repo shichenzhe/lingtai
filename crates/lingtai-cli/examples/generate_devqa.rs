@@ -56,15 +56,16 @@
 //! 冻结库（停 serve / 拷目录），必要时对本冻结库重跑本生成器再生成伴生
 //! 件——命令对同一 db 是确定性候选选择，可重放。
 //!
-//! ## 环境变量（全部可选）
+//! ## 环境变量
 //!
 //! - `LINGTAI_DEVQA_CHAT_URL`（缺省 `http://127.0.0.1:8002/v1`）
 //! - `LINGTAI_DEVQA_CHAT_MODEL`（缺省 `Qwen3.6-35B-A3B-4bit`）
-//! - `LINGTAI_DEVQA_CHAT_KEY`（缺省本机开发端点密钥，同 devlog-bootstrap）
+//! - `LINGTAI_DEVQA_CHAT_KEY`（**必填**——真实端点密钥不内置缺省，M35
+//!   终审 F-4；缺失即报错指路，同 devlog-bootstrap 的 DEVLOG_LLM_KEY）
 //! - `LINGTAI_DEVQA_LIMIT=N`：小样本模式——三类派生目标各截到 N（seed
 //!   照常全透传），抽检/冒烟用
 //! - `LINGTAI_DEVQA_OFFLINE=1`：跳过 LLM 派生（只 seed 透传 + 镜像），
-//!   无端点环境/CI 冒烟
+//!   无端点环境/CI 冒烟（此模式无需密钥）
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -828,13 +829,30 @@ impl DeriveStats {
     }
 }
 
-/// chat 配置（env 覆盖，缺省本机 omlx 开发端点——同 devlog-bootstrap）。
+/// 密钥占位符（M35 终审 F-4）：真实端点密钥不再内置缺省——env 缺席时
+/// 走占位符，派生前置检查报错指路。
+const DEVQA_KEY_PLACEHOLDER: &str = "REQUIRED-set-LINGTAI_DEVQA_CHAT_KEY";
+
+/// 占位密钥即报错（派生路径前置检查；None = 无鉴权端点，放行）。
+fn ensure_real_key(key: Option<&str>) -> Result<()> {
+    if key == Some(DEVQA_KEY_PLACEHOLDER) {
+        bail!(
+            "LINGTAI_DEVQA_CHAT_KEY 未设置（真实端点密钥不再内置缺省，M35 终审 F4）：\
+             export LINGTAI_DEVQA_CHAT_KEY=<omlx 端点密钥> 后重跑；\
+             或 LINGTAI_DEVQA_OFFLINE=1 只跑 seed 透传"
+        );
+    }
+    Ok(())
+}
+
+/// chat 配置（env 覆盖；密钥无内置缺省——占位符由 [`ensure_real_key`]
+/// 在派生前拦截，同 devlog-bootstrap 的 DEVLOG_LLM_KEY 口径）。
 fn chat_cfg_from_env() -> ChatCfg {
     let env_or = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
     ChatCfg {
         base_url: env_or("LINGTAI_DEVQA_CHAT_URL", "http://127.0.0.1:8002/v1"),
         model: env_or("LINGTAI_DEVQA_CHAT_MODEL", "Qwen3.6-35B-A3B-4bit"),
-        api_key: Some(env_or("LINGTAI_DEVQA_CHAT_KEY", "hd123*pos")),
+        api_key: Some(env_or("LINGTAI_DEVQA_CHAT_KEY", DEVQA_KEY_PLACEHOLDER)),
         enable_thinking: Some(false),
     }
 }
@@ -903,6 +921,7 @@ fn main() -> Result<()> {
     let mut cross_stats = DeriveStats::default();
     if !offline && (t_temporal > 0 || t_fact > 0 || t_cross > 0) {
         let cfg = chat_cfg_from_env();
+        ensure_real_key(cfg.api_key.as_deref())?;
         let client = ChatClient::new(&cfg).context("构造派生 chat 客户端失败")?;
         let rt = tokio::runtime::Runtime::new()?;
         rt.block_on(async {
@@ -1183,6 +1202,24 @@ mod tests {
         assert_eq!(redact_hit("AKIAIOSFODNN7EXAMPLE"), Some("aws-akid"));
         assert_eq!(redact_hit("eyJhbGciOi.eyJzdWIi.SflKxwRJ"), Some("jwt"));
         assert_eq!(redact_hit("普通工程文本，无凭据 2026-11-22"), None);
+    }
+
+    // ---- 密钥占位符（M35 终审 F-4：真实端点密钥不再内置缺省） ----
+
+    #[test]
+    fn placeholder_key_rejected_with_env_guidance() {
+        let err = ensure_real_key(Some(DEVQA_KEY_PLACEHOLDER))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("LINGTAI_DEVQA_CHAT_KEY"),
+            "报错须指路设置 env：{err}"
+        );
+        assert!(ensure_real_key(Some("real-key")).is_ok(), "真实密钥放行");
+        assert!(
+            ensure_real_key(None).is_ok(),
+            "无鉴权端点（api_key 缺席）放行"
+        );
     }
 
     // ---- 时间语义 ----

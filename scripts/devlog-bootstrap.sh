@@ -12,9 +12,10 @@
 #           推进——未扫段继续编码，已编码段重 capture 判 skipped_dup NOOP；
 #           **注意 parse_fail 段的水位同样已推进、续跑不会重试**（encode
 #           各失败分类均推水位）——重编失败段须换新目录整库重采。
-# 环境变量（缺省值均可跑）：
+# 环境变量（除 DEVLOG_LLM_KEY 必填外，缺省值均可跑）：
 #   DEVLOG_LLM_URL    omlx 根，缺省 http://127.0.0.1:8002/v1
-#   DEVLOG_LLM_KEY    omlx Bearer 密钥（缺省 hd123*pos——本机开发端点）
+#   DEVLOG_LLM_KEY    omlx Bearer 密钥（**必填**——真实密钥不再内置缺省，
+#                     M35 终审 F-4；缺失在探活前 FAIL 指路 export）
 #   DEVLOG_CHAT_MODEL 编码/审计/升格/归并/画像 chat 模型，缺省
 #                     qwen3.8-27b-4bit（非 thinking，无 enable_thinking 键
 #                     ——模板不发送该键；模型名含 Qwen3.6/Thinking 时自动
@@ -54,7 +55,7 @@ DATA_DIR=${2:-/tmp/lingtai-devlog-pre}
 PORT=${3:-18460}
 
 LLM_URL=${DEVLOG_LLM_URL:-http://127.0.0.1:8002/v1}
-LLM_KEY=${DEVLOG_LLM_KEY:-hd123*pos}
+LLM_KEY=${DEVLOG_LLM_KEY:-REQUIRED-set-DEVLOG_LLM_KEY}
 CHAT_MODEL=${DEVLOG_CHAT_MODEL:-qwen3.8-27b-4bit}
 EMBED_MODEL=${DEVLOG_EMBED_MODEL:-bge-m3-mlx-8bit}
 TIMEOUT_SECS=${DEVLOG_TIMEOUT_SECS:-14400}
@@ -71,9 +72,13 @@ N=$(jq 'length' "$DATASET")
 echo "== devlog bootstrap：$N 段 -> ${DATA_DIR}（chat=$CHAT_MODEL embed=${EMBED_MODEL} resume=${RESUME}）=="
 
 # ---- 前置：真 LLM 端点探活（fail-fast，不进到一半才发现没模型）----
+if [ "$LLM_KEY" = "REQUIRED-set-DEVLOG_LLM_KEY" ]; then
+  echo "FAIL: DEVLOG_LLM_KEY 未设置（真实端点密钥不再内置缺省，M35 终审 F-4）——export DEVLOG_LLM_KEY=<omlx 端点密钥> 后重跑"
+  exit 1
+fi
 code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 3 \
   -H "Authorization: Bearer $LLM_KEY" "$LLM_URL/models")
-[ "$code" = "200" ] || { echo "FAIL: omlx 端点不可用（$LLM_URL/models 得 ${code}）"; exit 1; }
+[ "$code" = "200" ] || { echo "FAIL: omlx 端点不可用（$LLM_URL/models 得 ${code}；密钥经 DEVLOG_LLM_KEY 提供）"; exit 1; }
 
 # ---- 数据目录：缺省要求空起点（残留库会让段计数/收敛判据失真）；
 # --resume 显式放行（续跑语义见文件头）----
