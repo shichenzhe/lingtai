@@ -1433,9 +1433,10 @@ async fn m11_prefix_search_gate_personal_star_403_without_base_row() {
     .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-    // alice 本人：前缀门 200（owner）；命中 = personal:alice 精确两条——
-    // personal:alice:deep 对 alice 也非本人段（`personal:<me>` 判主按整段
-    // 等值）且无她的 ACL 行 → 行级谓词滤除（门与谓词两层正交的再次体现）
+    // alice 本人：前缀门 200（owner）；命中 = personal:alice 精确两条 +
+    // personal:alice:deep 一条——M32: 项目打标（spec §A1-2）后三段子 scope
+    // personal:<owner>:<project> 归首段 owner 判主，deep 子 scope 是 alice
+    // 本人子树 → 行级谓词放行（改前按整段等值滤除是退化语义）
     let resp = req(
         &app,
         "GET",
@@ -1455,12 +1456,16 @@ async fn m11_prefix_search_gate_personal_star_403_without_base_row() {
     let alice_exact: Vec<&String> = alice_ids.iter().take(2).collect();
     assert_eq!(
         got.len(),
-        2,
-        "owner 前缀命中（深层段非本人，谓词滤除）：{got:?}"
+        3,
+        "owner 前缀命中（深层段为首段 owner 子树，谓词放行）：{got:?}"
     );
     for id in &alice_exact {
         assert!(got.contains(id), "alice 本人条目 {id} 应命中");
     }
+    assert!(
+        got.contains(&alice_ids[2]),
+        "personal:alice:deep 是 alice 首段子树，应命中（M32 三段判主）"
+    );
 
     // bob 自己的前缀照常 200（本人 personal 库 owner）
     let resp = req(

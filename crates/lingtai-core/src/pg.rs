@@ -605,7 +605,8 @@ impl PgStore {
 
     /// 列表实现（trait 两入口共用）：可见性谓词（Some 时）拼进 WHERE——
     /// `$6` = username（ACL 子查询）、`$7` = `personal:<username>`（本人库
-    /// 判主）；personal 前缀匹配用 `substr(scope, 1, 9) <> 'personal:'`
+    /// 判主：精确命中两段，或 `personal:<me>:` 冒号后继 = M32 三段项目
+    /// 子 scope 归首段 owner，spec §A1-2）；personal 前缀匹配用 `substr(scope, 1, 9) <> 'personal:'`
     /// 等值比较（M10-B，与 SQLite 版同式）：PG 的 LIKE 虽大小写敏感，
     /// 统一 substr 等值使两后端谓词文本逐字对齐（逐字节精确比较——与
     /// 内存版 `strip_prefix` 同口径，双后端语料测试锁定）；全程参数化，
@@ -641,10 +642,16 @@ impl PgStore {
                   AND ($6::int IS NULL AND $7::text IS NULL)"
             }
         };
-        // 可见性片段恒引用 $8（user）/ $9（personal:<me>）；无视图中性占位
+        // 可见性片段恒引用 $8（user）/ $9（personal:<me>）；无视图中性占位。
+        // M32（spec §A1-2）：三段子 scope personal:<owner>:<project> 归首段
+        // owner——精确命中（两段）∪ 前缀等值 + 后继字符 `:`（本人项目子树；
+        // substr 等值逐字节，与内存版 ScopeView::is_visible 同口径，sqlite 侧
+        // 同式）
         let (vis_frag, user_v, personal_v) = match view {
             Some(v) => (
                 " AND (substr(scope, 1, 9) <> 'personal:' OR scope = $9::text \
+                   OR (substr(scope, 1, length($9::text)) = $9::text \
+                       AND substr(scope, length($9::text) + 1, 1) = ':') \
                    OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = $8::text))",
                 Some(v.user.clone()),
                 Some(format!("personal:{}", v.user)),
@@ -6199,6 +6206,10 @@ mod dual_tests {
                 "personal:alice",
                 "personal:bob",
                 "personal:carol",
+                // M32: 项目打标（spec §A1-2）——三段子 scope 随语料入集：
+                // bob 的项目子树（bob 应可见）、carol 的项目子树（bob 不可见）
+                "personal:bob:lingtai",
+                "personal:carol:lingtai",
                 "team:x",
                 "team:ops",
             ];
@@ -6208,21 +6219,32 @@ mod dual_tests {
                 b.add_memory(&m).await.unwrap();
             }
 
-            // bob 视角：可见 = alice×2（显式行）+ 本人 + team + global = 5 行；
-            // carol 的 personal 无行 → 不可见
+            // bob 视角：可见 = alice×2（显式行）+ 本人 + 本人项目子 scope
+            // + team + global = 6 行；carol 的 personal（含其项目子树）无行
+            // → 不可见
             let view = ScopeView::new("bob", b.list_acl().await.unwrap());
             let all = b
                 .list_memories_visible(None, None, None, &view, 100, 0)
                 .await
                 .unwrap();
             let got: Vec<&str> = all.iter().map(|m| m.scope.as_str()).collect();
-            assert_eq!(got.len(), 5, "[{name}] 可见行数（carol 过滤）");
-            for s in ["personal:alice", "personal:bob", "team:x", "team:ops"] {
+            assert_eq!(got.len(), 6, "[{name}] 可见行数（carol 及其子树过滤）");
+            for s in [
+                "personal:alice",
+                "personal:bob",
+                "personal:bob:lingtai",
+                "team:x",
+                "team:ops",
+            ] {
                 assert!(got.contains(&s), "[{name}] 应含 {s}");
             }
             assert!(
                 !got.contains(&"personal:carol"),
                 "[{name}] 无行他人 personal 不可见"
+            );
+            assert!(
+                !got.contains(&"personal:carol:lingtai"),
+                "[{name}] 无行他人项目子 scope 不可见"
             );
 
             // 分页精确：limit/offset 窗口在过滤后的行集上取（三页拼回全量）
@@ -6240,7 +6262,7 @@ mod dual_tests {
 
             // SQL 谓词 vs 内存版逐行一致（R-M10-1 语义统一）
             let everything = b.list_memories(None, None, None, 100, 0).await.unwrap();
-            assert_eq!(everything.len(), 6, "[{name}] 全量（无过滤）");
+            assert_eq!(everything.len(), 8, "[{name}] 全量（无过滤）");
             for m in &everything {
                 assert_eq!(
                     all.iter().any(|v| v.id == m.id),
@@ -6257,8 +6279,8 @@ mod dual_tests {
                 .unwrap();
             assert_eq!(team.len(), 1, "[{name}] scope+谓词组合");
 
-            // alice 视角（无 bob 行）：bob 的 personal 不可见，可见 = 本人×2
-            // + team + global = 4 行
+            // alice 视角（无 bob 行）：bob 的 personal（含项目子树）不可见，
+            // 可见 = 本人×2 + team + global = 4 行
             let alice_view = ScopeView::new("alice", b.list_acl().await.unwrap());
             let a_all = b
                 .list_memories_visible(None, None, None, &alice_view, 100, 0)
@@ -6269,14 +6291,18 @@ mod dual_tests {
                 !a_all.iter().any(|m| m.scope == "personal:bob"),
                 "[{name}] bob 的 personal 对 alice 不可见"
             );
+            assert!(
+                !a_all.iter().any(|m| m.scope == "personal:bob:lingtai"),
+                "[{name}] bob 的项目子 scope 对 alice 不可见"
+            );
 
             // 状态过滤与谓词组合（nm 缺省 Pending；Active 集合下仅 team/global
-            // 的 Active 播种……此处用 Pending 全量核对：6 行全 Pending）
+            // 的 Active 播种……此处用 Pending 全量核对：8 行全 Pending）
             let pending = b
                 .list_memories_visible(None, Some(&MemoryStatus::Pending), None, &view, 100, 0)
                 .await
                 .unwrap();
-            assert_eq!(pending.len(), 5, "[{name}] 状态+可见谓词组合");
+            assert_eq!(pending.len(), 6, "[{name}] 状态+可见谓词组合");
         }
     }
 

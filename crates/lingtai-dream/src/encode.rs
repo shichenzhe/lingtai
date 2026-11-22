@@ -33,6 +33,9 @@
 //! default 用户的库——所有人 transcripts 混编进一个库的多用户缺陷由此
 //! 收口）；owner=="default"（未鉴权 / 单 token 部署）的行落配置的
 //! `personal:<default_user>`（改前行为保持，见 [`scope_of_owner`]）。
+//! M32（spec §A1-2）产侧项目打标：LLM 判断出当前项目名（slug）时条目
+//! 落三段子 scope `personal:<owner>:<project>`（[`parse_items`]），判断
+//! 不出落两段 base（不虚构）。
 //! 每条新建记忆后台 `tokio::spawn` 嵌入
 //! （M2-9 R-M2-7：不串行等嵌入；失败仅 warn，缺行由 `lingtai embed`
 //! backfill 补齐）。
@@ -47,11 +50,13 @@ use lingtai_core::redact::redact_text;
 
 use lingtai_core::APPROVED_EVENT_KIND;
 
-/// 编码级 system prompt（逐字常量，brief M2-4 指定，勿改动措辞）。
+/// 编码级 system prompt（逐字常量，brief M2-4 指定；M32 spec §A1-2 增补
+/// 可选 `project` 字段指引——增补段之后勿改动措辞）。
 pub const ENCODE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆编码器。从一段编码 Agent 的会话流水（JSONL）中提炼值得长期记住的隐性经验。
 只提炼：明确的决策与选型理由、新发现的长效约束/规则、踩坑与根因、用户表达的偏好、敲定的固定流程。
 不要记录：易变事实（当前坐标/临时状态/文件当前内容）、寒暄、单次查询结果、可以从代码推导的信息。
 输出：仅一个 JSON 数组，无其他文字。每元素 {\"title\": \"简短标题(<=20字)\", \"body\": \"一两句完整陈述，剥离单次场景\", \"tags\": [\"主题\"], \"type\": \"episodic\"}。
+若能从 transcript 判断当前项目名，输出 project 字段：短标识符（slug 形态，无空格无冒号，如 lingtai、mcp-gateway）；判断不出则省略该字段，不要虚构。
 没有值得记的内容时输出 []。";
 
 /// pre-M18 的全局编码水位键（**遗留**，R-M18-4 迁移源）：M18 起活跃键为
@@ -106,13 +111,20 @@ pub fn scope_of_owner(owner: &str, default_user: &str) -> String {
 }
 
 /// （M18 Task 4）[`scope_of_owner`] 的**逆**——scope 字符串 → owner：
-/// `personal:<user>` strip 前缀后，user == default_user → owner "default"
-/// （未鉴权部署的 encode 产物落 `personal:<default_user>`），否则自映射
-/// （具名 owner）。非 personal scope（team: 等）/ 空 user 段 → None。
+/// `personal:<user>` strip 前缀后取**首段**（M32，R-M32-2：三段子 scope
+/// `personal:<owner>:<project>` 取首段 owner——现取整段是退化 bug，audit
+/// 哈希门控会查错 owner 全体退化 skip），首段 == default_user → owner
+/// "default"（未鉴权部署的 encode 产物落 `personal:<default_user>`），
+/// 否则自映射（具名 owner）。非 personal scope（team: 等）/ 空首段 →
+/// None。两段输入首段即整段，行为零漂移。
 /// audit 的 [`crate::audit::owner_of_scope`] 与 profile 的 owners 集逆映射
 /// 共用本品（同源——两处口径必须互逆不漂移）。
 pub fn owner_of_scope_str(scope: &str, default_user: &str) -> Option<String> {
-    let user = scope.strip_prefix("personal:").filter(|u| !u.is_empty())?;
+    let user = scope
+        .strip_prefix("personal:")?
+        .split(':')
+        .next()
+        .filter(|u| !u.is_empty())?;
     if user == default_user {
         Some(DEFAULT_OWNER.to_string())
     } else {
@@ -150,7 +162,7 @@ pub struct EncodeReport {
     pub redacted: usize,
 }
 
-/// LLM 单条输出的元素形状（title/tags 可缺省；wire 里的 "type" 键
+/// LLM 单条输出的元素形状（title/tags/project 可缺省；wire 里的 "type" 键
 /// 按约定恒为 "episodic"，入库类型由本层固定，故不反序列化该字段）。
 #[derive(serde::Deserialize)]
 struct RawItem {
@@ -159,6 +171,23 @@ struct RawItem {
     body: String,
     #[serde(default)]
     tags: Vec<String>,
+    /// M32（spec §A1-2）：LLM 从 transcript 判断的当前项目名（slug）；
+    /// 合法性防呆见 [`valid_project`]（不合法按空处理，不落子 scope）。
+    #[serde(default)]
+    project: String,
+}
+
+/// M32（spec §A1-2）子 scope 项目段合法性：trim 后非空、不含 `:`
+/// （不伪造第四段——scope 分段以 `:` 为界）、长度 ≤ 64 chars（slug 短
+/// 标识符；防 LLM 长篇输出膨胀 scope）。不合法按空处理（落 base scope，
+/// 不报错——prompt 已指引省略字段，此处对 LLM 输出防呆）。
+fn valid_project(project: &str) -> Option<&str> {
+    let p = project.trim();
+    if p.is_empty() || p.contains(':') || p.chars().count() > 64 {
+        None
+    } else {
+        Some(p)
+    }
 }
 
 /// 单轮编码（M18 起逐 owner，R-M18-3）：owners 集 = transcripts DISTINCT
@@ -299,17 +328,21 @@ async fn encode_owner(
         }
         // 幂等判重（R-M2-3，双保险）：该 content 寻址 source 已产出过记忆
         // → 跳过并推进；命中时回补哈希水位（水位缺失/被清而记忆在场的
-        // 存量收敛路径）。命中过滤到本人 scope（M18 终审 Minor 1）：同
-        // (machine, session) 两 owner 字节相同内容时 source 逐字节相同，
-        // 无 scope 过滤会令第二 owner 误 `skipped_dup` 拿不到记忆——判重
-        // 与落库同映射（[`scope_of_owner`]）；default = 共享租户，本人库
-        // 内全量命中语义不变
+        // 存量收敛路径）。命中过滤到**本人 scope 子树**（M18 终审 Minor 1；
+        // M32 spec §A1-2 扩段）：同 (machine, session) 两 owner 字节相同
+        // 内容时 source 逐字节相同，无 scope 过滤会令第二 owner 误
+        // `skipped_dup` 拿不到记忆——判重与落库同映射（[`scope_of_owner`]）；
+        // project 打标后本人产物可能落 `base:<project>` 三段子 scope，仅比
+        // base 两段会漏判重（重扫同 transcript 新建重复条目），故命中面 =
+        // base 精确 ∪ `base:` 前缀子树；跨 owner 子树仍互不命中。default =
+        // 共享租户，本人子树内全量命中语义不变
+        let subtree_prefix = format!("{scope}:");
         let dup = lt
             .store
             .memories_by_source_prefix(&source)
             .await?
             .iter()
-            .any(|m| m.scope == scope);
+            .any(|m| m.scope == scope || m.scope.starts_with(&subtree_prefix));
         if dup {
             lt.store.set_dream_state(&enc_key, &hash).await?;
             tracing::debug!(transcript_id = %t.id, owner, "dream encode: duplicate transcript; skip");
@@ -469,6 +502,12 @@ fn transcript_source(t: &TranscriptRecord) -> String {
 /// 该 transcript 编码永久丢失），再按
 /// JSON 数组反序列化，逐条构造 `NewMemory` 并校验（body 空/越界等构造
 /// 失败按整条解析失败计）。空数组（"没有值得记的内容"）返回空列表。
+///
+/// M32（spec §A1-2）子 scope 约定：条目带合法 `project`（[`valid_project`]）
+/// → 落库 scope = `format!("{base}:{project}")`（三段
+/// `personal:<owner>:<project>`，base 为 [`scope_of_owner`] 产物）；
+/// 无/非法 project → base 两段零漂移（`NewMemory::validate` 的
+/// split_once 校验天然放行三段，R-M32-4）。
 fn parse_items(raw: &str, scope: &str, source: &str) -> anyhow::Result<Vec<NewMemory>> {
     let items: Vec<RawItem> = serde_json::from_str(strip_code_fence(raw))
         .context("LLM output is not a JSON array of memory items")?;
@@ -478,9 +517,14 @@ fn parse_items(raw: &str, scope: &str, source: &str) -> anyhow::Result<Vec<NewMe
             .title
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        // M32: 项目打标（spec §A1-2）——合法 project 拼 base 成三段子 scope
+        let item_scope = match valid_project(&it.project) {
+            Some(p) => format!("{scope}:{p}"),
+            None => scope.to_string(),
+        };
         let m = NewMemory {
             type_: MemoryType::Episodic,
-            scope: scope.to_string(),
+            scope: item_scope,
             title,
             body: it.body.trim().to_string(),
             confidence: 0.5,
@@ -552,6 +596,10 @@ mod tests {
         assert!(ENCODE_SYSTEM_PROMPT.starts_with("你是 LingTai 灵台的记忆编码器"));
         assert!(ENCODE_SYSTEM_PROMPT.contains("仅一个 JSON 数组"));
         assert!(ENCODE_SYSTEM_PROMPT.contains("没有值得记的内容时输出 []"));
+        // M32: 项目打标（spec §A1-2）——prompt 增可选 project 字段指引
+        assert!(ENCODE_SYSTEM_PROMPT.contains("project"));
+        assert!(ENCODE_SYSTEM_PROMPT.contains("slug"));
+        assert!(ENCODE_SYSTEM_PROMPT.contains("不要虚构"));
     }
 
     #[test]
@@ -622,6 +670,114 @@ mod tests {
         assert!(e.to_string().contains("not a JSON array"), "{e:#}");
         let e = parse_items(r#"[{"body":"   "}]"#, "personal:hjx", "s").unwrap_err();
         assert!(e.to_string().contains("validation"), "{e:#}");
+    }
+
+    /// （M32，spec §A1-2）project 产出 → 三段子 scope
+    /// `personal:<owner>:<project>`：base 与合法 project 以 `:` 拼接；
+    /// 首尾空白 trim 后生效。
+    #[test]
+    fn parse_items_appends_valid_project_to_sub_scope() {
+        let base = "personal:hjx";
+        let source = "lt:t:mac-1:s-1:01jd";
+        // M32: 项目打标（spec §A1-2）
+        let items = parse_items(
+            r#"[{"body":"统一用 pnpm。","project":"lingtai"}]"#,
+            base,
+            source,
+        )
+        .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].scope, "personal:hjx:lingtai",
+            "project 非空合法 → base:project 三段子 scope"
+        );
+        // 首尾空白 trim 后仍生效（slug 形态归一）
+        let items = parse_items(
+            r#"[{"body":"统一用 pnpm。","project":"  lingtai  "}]"#,
+            base,
+            source,
+        )
+        .unwrap();
+        assert_eq!(items[0].scope, "personal:hjx:lingtai");
+    }
+
+    /// （M32，spec §A1-2）无 project 字段 / 空串 → 两段 base scope 零漂移
+    /// （存量部署与既有集成测试行为不变）。
+    #[test]
+    fn parse_items_without_project_keeps_base_scope() {
+        let base = "personal:hjx";
+        let source = "lt:t:mac-1:s-1:01jd";
+        for raw in [
+            r#"[{"body":"统一用 pnpm。"}]"#,
+            r#"[{"body":"统一用 pnpm。","project":""}]"#,
+        ] {
+            let items = parse_items(raw, base, source).unwrap();
+            // M32: 项目打标（spec §A1-2）
+            assert_eq!(items[0].scope, base, "无/空 project → 两段 base 不漂移");
+        }
+    }
+
+    /// （M32 防呆）LLM 输出非法 project（含冒号/纯空白/超长 >64 chars）→
+    /// 按空处理落 base scope：不报错（水位照推）、不虚构子 scope。
+    #[test]
+    fn parse_items_invalid_project_falls_back_to_base_scope() {
+        let base = "personal:hjx";
+        let source = "lt:t:mac-1:s-1:01jd";
+        let overlong = "p".repeat(65);
+        let overlong_raw = format!(r#"[{{"body":"统一用 pnpm。","project":"{overlong}"}}]"#);
+        for (raw, why) in [
+            (
+                r#"[{"body":"统一用 pnpm。","project":"a:b"}]"#,
+                "含冒号会伪造第四段",
+            ),
+            (overlong_raw.as_str(), "超长 >64 chars"),
+            (r#"[{"body":"统一用 pnpm。","project":"   "}]"#, "纯空白"),
+        ] {
+            let items = parse_items(raw, base, source).unwrap();
+            // M32: 项目打标（spec §A1-2）
+            assert_eq!(items[0].scope, base, "非法 project（{why}）按空处理");
+        }
+        // 64 chars 边界恰好放行（≤64 含边界）
+        let edge = "p".repeat(64);
+        let edge_raw = format!(r#"[{{"body":"统一用 pnpm。","project":"{edge}"}}]"#);
+        let items = parse_items(&edge_raw, base, source).unwrap();
+        assert_eq!(items[0].scope, format!("{base}:{edge}"));
+    }
+
+    /// （M32，R-M32-2）owner_of_scope_str 三段兼容：`personal:<owner>:<project>`
+    /// 取**首段** owner（现实现取整段是退化 bug——audit 哈希门控会查错
+    /// owner 全体退化 skip）；两段/default_user 映射/team None/空段语义
+    /// 零漂移。
+    #[test]
+    fn owner_of_scope_str_three_segment_takes_first_segment() {
+        // M32: 项目打标（spec §A1-2）——三段子 scope 取首段
+        assert_eq!(
+            owner_of_scope_str("personal:alice:lingtai", "default"),
+            Some("alice".to_string()),
+            "三段取首段 owner"
+        );
+        assert_eq!(
+            owner_of_scope_str("personal:accept:lingtai", "accept"),
+            Some("default".to_string()),
+            "三段 + default_user → DEFAULT_OWNER 映射不变"
+        );
+        // 两段现状零漂移
+        assert_eq!(
+            owner_of_scope_str("personal:alice", "default"),
+            Some("alice".to_string())
+        );
+        assert_eq!(
+            owner_of_scope_str("personal:accept", "accept"),
+            Some("default".to_string())
+        );
+        // 非 personal / 空段 → None
+        assert_eq!(owner_of_scope_str("team:eng", "default"), None);
+        assert_eq!(owner_of_scope_str("personal:", "default"), None);
+        assert_eq!(
+            owner_of_scope_str("personal::proj", "default"),
+            None,
+            "空首段 → None"
+        );
     }
 
     #[test]

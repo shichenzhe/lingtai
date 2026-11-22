@@ -90,9 +90,14 @@ pub(crate) const NOTE_ENDPOINT_404: &str = "回溯端点对该指针回 404：�
 /// `[dream] default_user` 配置，取 owner 段自映射（`default_user = "default"`
 /// 的缺省部署与具名 owner 部署两形态下均与 dream 逆映射一致）。非
 /// personal 前缀 / 空 owner 段 → None（team 等非个人 scope 的回溯递延，
-/// R-M31-5）。
+/// R-M31-5）。M32（spec §A1-2）三段子 scope `personal:<owner>:<project>`
+/// 取**首段** owner（与 dream 侧同款语义——取整段会令 mem_source 回溯
+/// 查错 owner 恒 404 退化）；两段输入首段即整段，行为零漂移。
 pub(crate) fn owner_of_scope(scope: &str) -> Option<&str> {
-    scope.strip_prefix("personal:").filter(|o| !o.is_empty())
+    scope
+        .strip_prefix("personal:")
+        .and_then(|rest| rest.split(':').next())
+        .filter(|o| !o.is_empty())
 }
 
 /// sources 里是否存在 `lt:t:` transcript 指针（mem_get 的
@@ -455,6 +460,15 @@ mod tests {
         assert_eq!(owner_of_scope("team:eng"), None);
         assert_eq!(owner_of_scope("personal:"), None, "空 owner 段 → None");
         assert_eq!(owner_of_scope(""), None);
+        // M32: 项目打标（spec §A1-2）——三段子 scope personal:<owner>:<project>
+        // 取首段 owner（与 dream owner_of_scope_str 同款语义；取整段会令
+        // mem_source 回溯查错 owner → 恒 404 退化）
+        assert_eq!(
+            owner_of_scope("personal:alice:lingtai"),
+            Some("alice"),
+            "三段取首段 owner"
+        );
+        assert_eq!(owner_of_scope("personal::proj"), None, "空首段 → None");
     }
 
     /// sources_readable 判定：只认 `lt:t:` 前缀（lt:file:/chat: 等不触发）。

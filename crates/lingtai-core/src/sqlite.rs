@@ -786,7 +786,9 @@ impl SqliteStore {
     /// trait `list_memories_ranged`）。
     ///
     /// 可见性谓词（view = Some 时）拼进 WHERE——`?6` = username（ACL 子
-    /// 查询）、`?7` = `personal:<username>`（本人库判主）；personal 前缀
+    /// 查询）、`?7` = `personal:<username>`（本人库判主：精确命中两段，或
+    /// `personal:<me>:` 冒号后继 = M32 三段项目子 scope 归首段 owner，
+    /// spec §A1-2）；personal 前缀
     /// 匹配用 `substr(scope, 1, 9) <> 'personal:'` 等值比较（M10-B，A 递延
     /// 必修）：SQLite 的 LIKE 对 ASCII 大小写不敏感，`NOT LIKE 'personal:%'`
     /// 会把 `Personal:alice` 等混合大小写 scope 误判为私有过度收口；substr
@@ -827,10 +829,17 @@ impl SqliteStore {
             _ => "(?3 IS NULL OR scope = ?3) AND (?8 IS NULL AND ?9 IS NULL)",
         };
         // 可见性片段恒引用 ?6（user）/ ?7（personal:<me>）；无视图时
-        // 中性占位（绑 NULL 恒真）
+        // 中性占位（绑 NULL 恒真）。M32（spec §A1-2）：三段子 scope
+        // `personal:<owner>:<project>` 归首段 owner——`scope = ?7` 精确
+        // 命中（两段）∪ `substr(scope, 1, length(?7)) = ?7` 且后继字符为
+        // `:`（本人项目子树；substr 等值逐字节，与内存版
+        // [`ScopeView::is_visible`] 同口径——`personal:bob2` 不误命中
+        // `personal:bob`，分隔符必须是冒号）
         let (vis_frag, user_v, personal_v) = match view {
             Some(v) => (
                 " AND (substr(scope, 1, 9) <> 'personal:' OR scope = ?7 \
+                   OR (substr(scope, 1, length(?7)) = ?7 \
+                       AND substr(scope, length(?7) + 1, 1) = ':') \
                    OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = ?6))",
                 Some(v.user.clone()),
                 Some(format!("personal:{}", v.user)),

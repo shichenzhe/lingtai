@@ -107,11 +107,14 @@ impl ScopeView {
 
     /// 内存可见谓词（与 SQL 版语义一致）：非 `personal:` 前缀 → 可见；
     /// `personal:<me>` → 可见；其余 personal → 仅显式 ACL 行（任意可
-    /// 存储角色 ≥ reader）可见。
+    /// 存储角色 ≥ reader）可见。M32（spec §A1-2）：三段子 scope
+    /// `personal:<owner>:<project>` 取**首段** owner 判主——本人项目
+    /// 子树可见、他人不可见（两段输入首段即整段，行为零漂移）。
     pub fn is_visible(&self, scope: &str) -> bool {
         match scope.strip_prefix("personal:") {
             None => true,
-            Some(user) => {
+            Some(rest) => {
+                let user = rest.split(':').next().unwrap_or_default();
                 user == self.user
                     || self
                         .acl
@@ -1304,6 +1307,22 @@ mod tests {
         assert!(
             !view.is_visible("personal:"),
             "空 user 的 personal 不等于 personal:bob"
+        );
+        // M32: 项目打标（spec §A1-2）——三段子 scope personal:<owner>:<project>
+        // 归首段 owner：本人子树可见、他人子树无行不可见（两段语义沿首段
+        // 自然保持）
+        assert!(
+            view.is_visible("personal:bob:lingtai"),
+            "本人项目子 scope 可见（首段 == 本人）"
+        );
+        assert!(
+            !view.is_visible("personal:carol:lingtai"),
+            "他人项目子 scope 无行不可见"
+        );
+        // 前缀边界不放宽：personal:bob2 不是 personal:bob 的子 scope
+        assert!(
+            !view.is_visible("personal:bob2"),
+            "personal:bob2 ≠ personal:bob（子段须以 : 分隔）"
         );
     }
 

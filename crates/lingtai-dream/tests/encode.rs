@@ -1226,3 +1226,78 @@ async fn encode_dream_output_auto_approved_event() {
     assert_eq!(p["pipeline"], "encode");
     assert_eq!(p["reason"], "auto: encode");
 }
+
+// ---- M32（spec §A1-2）：encode 产侧项目打标 → 三段子 scope ----
+
+/// （M32，spec §A1-2）LLM 产出 project 字段 → 记忆落
+/// `personal:<owner>:<project>` 三段子 scope（两段 base 库零漂移）；同
+/// transcript 重扫（行水位 + 会话哈希双清）时判重过滤按 **owner 子树**
+/// （base 或 `base:*` 子 scope 命中均算本人既有产物）→ skipped_dup 不
+/// 新建重复条目。
+#[tokio::test]
+async fn encode_project_output_lands_in_sub_scope_and_dedups_in_owner_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let content = "会话内容：lingtai 仓库敲定用 pnpm";
+    let t = upsert(&lt, "s-1", content).await;
+
+    let (_s, chat) = chat_returning(
+        r#"[{"title":"选型","body":"lingtai 仓库统一用 pnpm。","tags":["工程"],"type":"episodic","project":"lingtai"}]"#,
+    )
+    .await;
+    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false)
+        .await
+        .unwrap();
+    assert_eq!(rep.memories_created, 1);
+
+    // M32: 项目打标（spec §A1-2）——project 产出 → 三段子 scope 落库
+    let sub = lt
+        .store
+        .list_memories(None, None, Some("personal:default:lingtai"), 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(sub.len(), 1, "project 产出落 personal:<owner>:<project>");
+    assert_eq!(
+        sub[0].sources,
+        vec![format!("lt:t:mac-1:s-1:{}", content_hash16(content))]
+    );
+    assert!(
+        lt.store
+            .list_memories(None, None, Some("personal:default"), 10, 0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "两段 base 库零漂移（子 scope 不落 base）"
+    );
+
+    // 双清（行水位 + 会话哈希）→ 同 transcript 重扫：判重命中 owner 子树内
+    // 的三段产物 → skipped_dup，不新建
+    lt.store
+        .set_dream_state("enc:o:default", "0")
+        .await
+        .unwrap();
+    lt.store
+        .set_dream_state(&encode_session_key("default", "mac-1", "s-1"), "")
+        .await
+        .unwrap();
+    let rep2 = encode_pass(Arc::clone(&lt), &chat, "default", 20, false)
+        .await
+        .unwrap();
+    // M32: 项目打标（spec §A1-2）——三段产物重扫判重按 owner 子树命中
+    assert_eq!(rep2.skipped_dup, 1, "三段产物重扫 → 判重命中（owner 子树）");
+    assert_eq!(rep2.memories_created, 0);
+    assert_eq!(
+        lt.store
+            .list_memories(None, None, None, u32::MAX, 0)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "不得新建重复条目"
+    );
+    assert_eq!(
+        watermark(&lt).await.as_deref(),
+        Some(t.id.as_str()),
+        "dup 也推进水位"
+    );
+}

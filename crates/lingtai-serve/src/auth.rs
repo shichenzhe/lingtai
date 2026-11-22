@@ -345,7 +345,13 @@ pub fn role_for(
     if let Some(row) = acl.iter().find(|r| r.scope == scope && r.user == auth.user) {
         return row.role;
     }
-    match scope.strip_prefix("personal:") {
+    // M32（spec §A1-2）：三段子 scope `personal:<owner>:<project>` 归首段
+    // owner——本人 admin、他人 None（两段输入首段即整段，行为零漂移；
+    // 取整段会令 owner 本人对自己项目子 scope 拿 Role::None）
+    match scope
+        .strip_prefix("personal:")
+        .and_then(|rest| rest.split(':').next())
+    {
         // personal scope 无行默认私有：仅本人 admin，其余无任何权限
         Some(user) if user == auth.user => Role::Admin,
         Some(_) => Role::None,
@@ -1056,6 +1062,19 @@ mod tests {
             role_for(&ctx("bob", false), "personal:alice", &empty),
             Role::None,
             "他人 personal scope 无行 → 无任何权限"
+        );
+
+        // M32: 项目打标（spec §A1-2）——三段子 scope personal:<owner>:<project>
+        // 归首段 owner：本人 admin、他人 None（两段语义沿首段自然保持）
+        assert_eq!(
+            role_for(&ctx("alice", false), "personal:alice:lingtai", &empty),
+            Role::Admin,
+            "本人项目子 scope → admin（首段 == 本人）"
+        );
+        assert_eq!(
+            role_for(&ctx("bob", false), "personal:alice:lingtai", &empty),
+            Role::None,
+            "他人项目子 scope 无行 → None"
         );
 
         // team 无行：已认证 reader
