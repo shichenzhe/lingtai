@@ -336,10 +336,14 @@ GOT=$(search_ids "m32proj" "personal:accept:lingtai") \
   || { echo "FAIL(1 encode): 精确 scope=personal:accept:lingtai 应恰命中项目行（得『$GOT』）"; exit 1; }
 GOT=$(search_ids "锚点" "personal:accept*") \
   || { echo "FAIL(1 encode): 尾星子树检索请求失败"; exit 1; }
-case " $GOT " in
-  *" $PROJ_ID "*|*" $BASE_ID "*|*" $BAD_ID "*) ;;
-  *) echo "FAIL(1 encode): 尾星 personal:accept* 应命中 base+项目全部三行（得『$GOT』）"; exit 1 ;;
-esac
+# M32-T4 评审修：任一命中（bash | 为 OR）是弱断言——回归只返部分行仍绿；
+# 改三行逐一包含（M30-T6 同款强化）
+for _id in "$PROJ_ID" "$BASE_ID" "$BAD_ID"; do
+  case " $GOT " in
+    *" $_id "*) ;;
+    *) echo "FAIL(1 encode): 尾星 personal:accept* 应命中 base+项目全部三行（缺 $_id，得『$GOT』）"; exit 1 ;;
+  esac
+done
 GOT=$(search_ids "m32proj" "personal:accept") \
   || { echo "FAIL(1 encode): base 精确检索请求失败"; exit 1; }
 [ "$GOT" = "" ] \
