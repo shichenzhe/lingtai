@@ -193,6 +193,15 @@ pub enum Command {
         /// 零漂移（零回溯调用）
         #[arg(long)]
         qa_context_date: bool,
+        /// QA 上下文分层前置（M36，A3-1 消费层分层模拟）：--qa-judge 的
+        /// 生成上下文在主检索后追加两路 type 过滤检索（type=user top-3 +
+        /// type=semantic top-3，同一查询文本——会话启动先读高层），按 id
+        /// 去重后前置于主路 top-5 命中（总窗上限 11）；仅动 QA 生成上下文
+        /// 与日期回溯窗（合并后前 5），检索打分（r@k/MRR）不受影响；报告
+        /// qa_judge 块加 bootstrap_context: true 键；仅 --qa-judge 开时
+        /// 生效，缺省关 = 零漂移（零新增检索调用、报告零新键）
+        #[arg(long)]
+        qa_bootstrap_context: bool,
     },
 }
 
@@ -480,6 +489,7 @@ mod tests {
                 warmup_secs,
                 qa_judge,
                 qa_context_date,
+                qa_bootstrap_context,
             } => {
                 assert_eq!(suite, "synth-zh-100");
                 assert_eq!(dataset_file, None);
@@ -496,6 +506,8 @@ mod tests {
                 assert!(!qa_judge);
                 // M33：QA 上下文日期前缀缺省关（零漂移）
                 assert!(!qa_context_date);
+                // M36：QA 上下文分层前置缺省关（零漂移）
+                assert!(!qa_bootstrap_context);
             }
             other => panic!("应解析为 Eval，实际 {other:?}"),
         }
@@ -522,6 +534,7 @@ mod tests {
             "30",
             "--qa-judge",
             "--qa-context-date",
+            "--qa-bootstrap-context",
         ])
         .unwrap();
         match cli.command {
@@ -538,6 +551,7 @@ mod tests {
                 warmup_secs,
                 qa_judge,
                 qa_context_date,
+                qa_bootstrap_context,
             } => {
                 assert_eq!(suite, "synth-zh-10");
                 assert_eq!(dataset_file, None);
@@ -554,6 +568,8 @@ mod tests {
                 assert!(qa_judge);
                 // M33：显式 --qa-context-date 开
                 assert!(qa_context_date);
+                // M36：显式 --qa-bootstrap-context 开
+                assert!(qa_bootstrap_context);
             }
             other => panic!("应解析为 Eval，实际 {other:?}"),
         }

@@ -69,6 +69,18 @@
 //! 恒出**（qa 开即填，报告面 additive 键——base/rerank 臂无日期前缀也
 //! 拿得到分层对照；两读数面解耦，日期前缀独归本旗标控；qa 关 =
 //! qa_judge 键整体不出，by_subset 随之缺席）。
+//!
+//! M36（A3 分层检索路由终局证据实验）：`--qa-bootstrap-context`
+//!（缺省关 = 零漂移——零新增 REST 调用、报告零新键）模拟 A3-1 消费层
+//! 约定「会话启动先读高层，需要过程细节再全类型检索」：QA 链每查询在
+//! 主检索后追加两路 type 过滤检索（`type=user` top-3 + `type=semantic`
+//! top-3，同一查询文本，见 [`bootstrap_context_hits`]），按 id 去重后
+//! **前置**于主路命中（[`merge_bootstrap_hits`]）——合并窗口进
+//! [`qa_context`] 与 [`hit_event_dates`]（两者内部 take([`QA_CONTEXT_TOP`])
+//! 取前 5：前置路挤占主路 top-5 是分层调用的真实效果，语义本意）；
+//! 检索打分（r@k/MRR）走主路 hits 不动（生成侧实验面，与 M33 ctx 臂
+//! 同构）；报告 `qa_judge` 块 additive 键 `bootstrap_context: true`
+//!（旗标开才出现）。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -106,6 +118,11 @@ const WARMUP_STABLE_INTERVALS: u32 = 2;
 /// QA-judge（M29）生成上下文的检索命中条数（top-5：Mem0/Zep 口径的
 /// 检索→生成上下文窗口）。
 const QA_CONTEXT_TOP: usize = 5;
+
+/// M36 `--qa-bootstrap-context` 每路 type 过滤检索的 top-N（A3-1「先读
+/// 高层」的两路窗口：user + semantic 各 top-3，与主路 top-5 合并后窗口
+/// 上限 11，去重后更少）。
+const QA_BOOTSTRAP_TOP: usize = 3;
 
 /// QA-judge 生成调用 max_tokens（简答口径；brief 精确值）。
 const QA_GEN_MAX_TOKENS: u32 = 256;
@@ -227,7 +244,7 @@ const FILLERS: &[&str] = &[
 /// eval 子命令入口：数据集来源二选一（--dataset-file 外部文件 / 缺省
 /// synth 套件；clap 已保证互斥与缺省零漂移）→ 校验参数 → 自建 tokio
 /// Runtime 跑 [`run_eval`] → 表格 / JSON 输出（stdout 数据通道）。
-/// 平参签名与 main.rs 的 clap 变体解构一一对应（12 参，见 allow）。
+/// 平参签名与 main.rs 的 clap 变体解构一一对应（13 参，见 allow）。
 #[allow(clippy::too_many_arguments)]
 pub fn execute(
     suite: String,
@@ -242,6 +259,7 @@ pub fn execute(
     warmup_secs: u64,
     qa_judge: bool,
     qa_context_date: bool,
+    qa_bootstrap_context: bool,
 ) -> Result<()> {
     // --dataset-file 时跳过 gen_dataset（suite 定为 clap 缺省值，不解析）；
     // 都不给 → suite 缺省 synth-zh-100，与 M11 行为零漂移。报告溯源：
@@ -286,6 +304,8 @@ pub fn execute(
             judge_model: cfg.model,
             // M33 --qa-context-date：随 QA 链携带（qa 关时旗标闲置无效）
             context_date: qa_context_date,
+            // M36 --qa-bootstrap-context：同族随 QA 链携带（qa 关时闲置）
+            bootstrap_context: qa_bootstrap_context,
         })
     } else {
         None
@@ -830,6 +850,12 @@ struct QaJudgeMetrics {
     /// 零漂移）。
     #[serde(skip_serializing_if = "Option::is_none")]
     by_subset: Option<BTreeMap<String, SubsetQa>>,
+    /// M36 `--qa-bootstrap-context` 溯源键：开 = QA 生成上下文由两路
+    /// type 过滤前置命中（user/semantic top-3，去重前置于主路 top-5）
+    /// 拼装（A3-1 消费层分层模拟，见 [`bootstrap_context_hits`]）；
+    /// 旗标关 = [`Option::is_none`] → 键不出现（报告逐字节零漂移）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bootstrap_context: Option<bool>,
 }
 
 /// QA 子集读数（M33 `by_subset` 桶）：`score` = 桶内 judge 均值、
@@ -852,6 +878,11 @@ struct QaChat {
     /// 回溯 transcript `at`；by_subset 分层不挂此旗标——R-M33-5 起随
     /// --qa-judge 恒出）；关 = 前缀零漂移（零回溯调用）。
     context_date: bool,
+    /// M36 `--qa-bootstrap-context`：开 = QA 生成上下文前置两路 type
+    /// 过滤命中（A3-1 消费层分层模拟，[`bootstrap_context_hits`] /
+    /// [`merge_bootstrap_hits`]）；关 = 上下文 = 主路命中原样（零新增
+    /// REST 调用，零漂移）。
+    bootstrap_context: bool,
 }
 
 /// `LINGTAI_EVAL_EXTRA_TOML` 字符串 → QA 链 chat 配置（控制者裁定：
@@ -1016,6 +1047,45 @@ async fn hit_event_dates(
 /// 纯函数化供测试锁，[`qa_skip_line`] 同款先例）。
 fn qa_context_date_skip_line(n: usize) -> String {
     format!("qa-context-date: {n} hits without event date")
+}
+
+/// M36 `--qa-bootstrap-context` 的两路前置检索（A3-1 消费层分层模拟）：
+/// 同一查询文本先读高层——`type=user` top-[`QA_BOOTSTRAP_TOP`] 与
+/// `type=semantic` top-[`QA_BOOTSTRAP_TOP`]（用户画像/机制结论在前，
+/// 会话过程细节按需才全类型检索的约定）。两路串行（user → semantic）
+/// 保请求序确定。失败硬中断：主路同查询已成功，此路失败 = 被测 serve
+/// 缺陷（与 QA 链 chat 失败同口径——eval 自起 serve，静默吞掉反而掩盖
+/// 回归）；只进 QA 生成链，不进检索打分 hits（与 M33 ctx 臂同构的
+/// 生成侧实验面）。
+async fn bootstrap_context_hits(backend: &RestBackend, query: &str) -> Result<Vec<MemoryDto>> {
+    let user = backend
+        .search_with_limit(query, Some("user"), None, QA_BOOTSTRAP_TOP)
+        .await
+        .with_context(|| format!("qa-bootstrap-context user 路检索失败（query {query:?}）"))?;
+    let semantic = backend
+        .search_with_limit(query, Some("semantic"), None, QA_BOOTSTRAP_TOP)
+        .await
+        .with_context(|| format!("qa-bootstrap-context semantic 路检索失败（query {query:?}）"))?;
+    Ok(user.into_iter().chain(semantic).collect())
+}
+
+/// M36 合并语义（纯函数供测试锁）：前置路命中（user 路 + semantic 路，
+/// [`bootstrap_context_hits`] 的串联序）按 id 去重后**前置于**主路命中
+/// ——重叠 id 保先到（user 位次 > semantic 位次 > 主路位次，主路里的
+/// 重叠项删除）。合并窗口进 [`qa_context`] / [`hit_event_dates`]，两者
+/// 内部 take([`QA_CONTEXT_TOP`]) 取前 5：前置路挤占主路 top-5 是 A3-1
+/// 分层调用的真实效果（高层挤占情景），语义本意；检索打分（ranked）
+/// 不经此函数——主路 hits 原样进 ScoredCase（生成侧实验面与打分面
+/// 解耦）。
+fn merge_bootstrap_hits(bootstrap: &[MemoryDto], main: &[MemoryDto]) -> Vec<MemoryDto> {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(bootstrap.len() + main.len());
+    let mut out = Vec::with_capacity(bootstrap.len() + main.len());
+    for h in bootstrap.iter().chain(main.iter()) {
+        if seen.insert(h.id.as_str()) {
+            out.push(h.clone());
+        }
+    }
+    out
 }
 
 /// QA 生成的 user 消息（上下文 + 问题）。
@@ -1349,17 +1419,33 @@ async fn eval_body(
         // 读数）。
         if let Some(chat) = qa {
             if let Some(gold) = qa_answer_of(c) {
+                // M36 --qa-bootstrap-context（A3-1 消费层分层模拟）：开时
+                // 主检索后追加两路 type 过滤检索（user/semantic 各 top-3），
+                // 按 id 去重后前置于主路命中——QA 上下文与日期回溯窗都吃
+                // 合并后窗口（内部 take(QA_CONTEXT_TOP) 取前 5：前置路
+                // 挤占主路 top-5 是分层调用的真实效果，语义本意；日期窗
+                // 对合并窗口前 5 计算保持与上下文窗一致）；检索打分
+                // ranked 仍走主路 hits（生成侧实验面与打分面解耦）；
+                // 旗标关 = window 即主路 hits 切片（零新增 REST 调用，
+                // 零漂移）
+                let merged = if chat.bootstrap_context {
+                    let boot = bootstrap_context_hits(backend, &c.query).await?;
+                    Some(merge_bootstrap_hits(&boot, &hits))
+                } else {
+                    None
+                };
+                let window: &[MemoryDto] = merged.as_deref().unwrap_or(&hits);
                 // M35 Task 1：日期源事件时间化——context_date 开时逐命中
                 // 回溯 lt:t: 指针的 transcript at（无日期各态计数汇总行在
                 // 循环后；旗标关零回溯调用零漂移）
                 let dates = if chat.context_date {
-                    let ds = hit_event_dates(backend, &hits, &mut qa_date_cache).await?;
+                    let ds = hit_event_dates(backend, window, &mut qa_date_cache).await?;
                     qa_date_missing += ds.iter().filter(|d| d.is_none()).count();
                     ds
                 } else {
                     Vec::new()
                 };
-                let ctx = qa_context(&hits, chat.context_date, &dates);
+                let ctx = qa_context(window, chat.context_date, &dates);
                 let generated = chat
                     .client
                     .complete(
@@ -1514,7 +1600,9 @@ async fn eval_body(
         // QA-judge 读数（M29）：旗标关 → None → 键不出现；n=0（qa 开而
         // 全部查询 skip/缺 answer）不除零，score 0.0 + n=0 如实呈现。
         // by_subset（M33 R-M33-5）：随 --qa-judge 恒出（qa 开即 Some——
-        // 空桶 Some({}) 如实呈现，开而无 subset 查询是数据事实）
+        // 空桶 Some({}) 如实呈现，开而无 subset 查询是数据事实）。
+        // bootstrap_context（M36）：旗标开才 Some(true)——additive 溯源
+        // 键，关 = 键不出现（报告逐字节零漂移）
         qa_judge: qa.map(|chat| QaJudgeMetrics {
             score: if qa_n > 0 { qa_sum / qa_n as f64 } else { 0.0 },
             n: qa_n,
@@ -1534,6 +1622,7 @@ async fn eval_body(
                     })
                     .collect()
             }),
+            bootstrap_context: chat.bootstrap_context.then_some(true),
         }),
     })
 }
@@ -3713,12 +3802,14 @@ mod tests {
 
     /// 测试用 QA chat 上下文（端点 = mock server；judge_model 进报告断言）。
     fn qa_chat(server: &MockServer) -> QaChat {
-        qa_chat_opts(server, false)
+        qa_chat_opts(server, false, false)
     }
 
-    /// [`qa_chat`] 的 M33 旋钮形态：`context_date` = `--qa-context-date`
-    /// 旗标（开 = 上下文日期前缀；by_subset 分层不受它控——R-M33-5）。
-    fn qa_chat_opts(server: &MockServer, context_date: bool) -> QaChat {
+    /// [`qa_chat`] 的 M33/M36 旋钮形态：`context_date` = `--qa-context-date`
+    /// 旗标（开 = 上下文日期前缀；by_subset 分层不受它控——R-M33-5）、
+    /// `bootstrap` = `--qa-bootstrap-context` 旗标（开 = 两路 type 过滤
+    /// 前置命中拼装生成上下文——M36 A3-1 消费层分层模拟）。
+    fn qa_chat_opts(server: &MockServer, context_date: bool, bootstrap: bool) -> QaChat {
         let cfg = lingtai_core::llm::ChatCfg {
             base_url: server.uri(),
             model: "mock-judge-model".to_string(),
@@ -3729,6 +3820,7 @@ mod tests {
             client: lingtai_core::llm::ChatClient::new(&cfg).unwrap(),
             judge_model: cfg.model.clone(),
             context_date,
+            bootstrap_context: bootstrap,
         }
     }
 
@@ -4300,7 +4392,7 @@ mod tests {
                 0,
                 None,
                 0,
-                Some(&qa_chat_opts(&server, true)), // M33 旗标开
+                Some(&qa_chat_opts(&server, true, false)), // M33 旗标开
             )
             .await
             .unwrap();
@@ -4374,7 +4466,7 @@ mod tests {
                 0,
                 None,
                 0,
-                Some(&qa_chat_opts(&server, true)),
+                Some(&qa_chat_opts(&server, true, false)),
             )
             .await
             .unwrap();
@@ -4415,7 +4507,7 @@ mod tests {
                 0,
                 None,
                 0,
-                Some(&qa_chat_opts(&server, true)),
+                Some(&qa_chat_opts(&server, true, false)),
             )
             .await
             .unwrap();
@@ -4470,7 +4562,7 @@ mod tests {
                 0,
                 None,
                 0,
-                Some(&qa_chat_opts(&server, true)),
+                Some(&qa_chat_opts(&server, true, false)),
             )
             .await
             .unwrap();
@@ -4479,5 +4571,264 @@ mod tests {
                 assert!(!u.contains("2026-11-21"), "不回落 modified_at：{u}");
             }
         });
+    }
+
+    // ---- M36 Task 2：--qa-bootstrap-context（A3-1 消费层分层模拟） ----
+
+    /// M36 测试 dto：id + type + body 可指定（上下文顺序 / type 过滤面的
+    /// 断言锚——[`dto_json`] 的 body 恒 "mock body" 不可区分）。
+    fn dto_typed(id: &str, type_: &str, body: &str) -> serde_json::Value {
+        let mut v = dto_json(id);
+        v["type"] = serde_json::json!(type_);
+        v["body"] = serde_json::json!(body);
+        v
+    }
+
+    /// [`dto_typed`] 的 Rust 形态（合并语义纯函数测试直接喂 MemoryDto）。
+    fn dto_of(id: &str, body: &str) -> MemoryDto {
+        serde_json::from_value(dto_typed(id, "episodic", body)).unwrap()
+    }
+
+    /// M36 /api/search 的 type 分派 mock（`with_priority(1)` 盖过
+    /// [`mount_eval_surface`] 的通用 search mock——wiremock 同优先级先挂
+    /// 者胜）：`type=user` → user 命中集、`type=semantic` → semantic 命中
+    /// 集、无 type 参数 → main 命中集（主路）。
+    async fn mount_search_by_type(
+        server: &MockServer,
+        main: Vec<serde_json::Value>,
+        user: Vec<serde_json::Value>,
+        semantic: Vec<serde_json::Value>,
+    ) {
+        Mock::given(method("GET"))
+            .and(path("/api/search"))
+            .respond_with(move |req: &MockRequest| {
+                let q = req.url.query().unwrap_or_default();
+                let hits = if q.contains("type=user") {
+                    &user
+                } else if q.contains("type=semantic") {
+                    &semantic
+                } else {
+                    &main
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "hits": hits }))
+            })
+            // priority 1 盖过 mount_eval_surface 的通用 search mock
+            //（wiremock 同优先级先挂者胜，with_priority 挂在 Mock 上）
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    /// /api/search 请求里指定 type 参数的计数（type 过滤调用面的形状锁）。
+    fn count_search_with_type(reqs: &[MockRequest], type_: &str) -> usize {
+        reqs.iter()
+            .filter(|r| {
+                r.method.as_str() == "GET"
+                    && r.url.path() == "/api/search"
+                    && r.url
+                        .query()
+                        .unwrap_or_default()
+                        .contains(&format!("type={type_}"))
+            })
+            .count()
+    }
+
+    /// 测①（M36 旗标开）：每 QA 查询主检索后追加两路 type 过滤检索
+    /// （type=user / type=semantic 各一次、limit=3——wire 形状锁）；前置
+    /// 命中按 id 去重（user 路位次保留，semantic 路与主路的重叠 id 删）
+    /// 后**前置于**主路命中进 QA 上下文（顺序锁：user 路 → semantic 路 →
+    /// 主路）；检索打分不受前置路影响（ranked = 主路序——merged 序若
+    /// 泄漏进打分，MRR 从 2/3 掉到 0.35，可判别）；报告
+    /// qa_judge.bootstrap_context = true。
+    #[test]
+    fn qa_bootstrap_context_on_prepends_and_dedups() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // 4 语料（echo ids E0..E3）/ 2 查询（gold [0,1] / [2]，全带
+            // answer → 都进 QA 链）
+            let ds = dataset_with_answers(4);
+            let (e0, e1, e2) = (
+                echo_id(&ds.memories[0].body),
+                echo_id(&ds.memories[1].body),
+                echo_id(&ds.memories[2].body),
+            );
+            // 主路：E0/E1/E2（body 可区分——只有 ids 进打分，进上下文的
+            // 是 dto body）；user 路：boot-user-A + E0（与主路重叠）；
+            // semantic 路：boot-sem-C + E0（再重叠——路间去重面）。
+            // 合并窗 = [boot-user-A, E0(user 路 body), boot-sem-C, E1, E2]
+            let main = vec![
+                dto_typed(&e0, "episodic", "main-body-0"),
+                dto_typed(&e1, "episodic", "main-body-1"),
+                dto_typed(&e2, "episodic", "main-body-2"),
+            ];
+            let user = vec![
+                dto_typed("boot-user-A", "user", "user 高层画像 A"),
+                dto_typed(&e0, "user", "E0 用户层复述"),
+            ];
+            let semantic = vec![
+                dto_typed("boot-sem-C", "semantic", "semantic 机制结论 C"),
+                dto_typed(&e0, "semantic", "E0 语义层复述"),
+            ];
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, main.clone(), 0).await;
+            mount_search_by_type(&server, main, user, semantic).await;
+            mount_chat_qa(&server, "ans", vec!["1".to_string()]).await;
+            let report = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                Some(&qa_chat_opts(&server, false, true)), // M36 旗标开
+            )
+            .await
+            .unwrap();
+            // 请求形状：两查询各发 user / semantic 路一次（limit=3）；
+            // 无 type 的主路检索 = 查询 2 + scope 探针 1
+            let reqs = server.received_requests().await.unwrap();
+            assert_eq!(count_search_with_type(&reqs, "user"), 2, "user 路/查询一次");
+            assert_eq!(
+                count_search_with_type(&reqs, "semantic"),
+                2,
+                "semantic 路/查询一次"
+            );
+            for r in reqs.iter().filter(|r| {
+                r.method.as_str() == "GET"
+                    && r.url.path() == "/api/search"
+                    && r.url.query().unwrap_or_default().contains("type=")
+            }) {
+                assert!(
+                    r.url.query().unwrap_or_default().contains("limit=3"),
+                    "前置路 top-3：{:?}",
+                    r.url.query()
+                );
+            }
+            assert_eq!(
+                reqs.iter()
+                    .filter(|r| {
+                        r.method.as_str() == "GET"
+                            && r.url.path() == "/api/search"
+                            && !r.url.query().unwrap_or_default().contains("type=")
+                    })
+                    .count(),
+                ds.cases.len() + 1,
+                "主路检索照常 = 查询数 + scope 探针"
+            );
+            // 上下文顺序 + 去重：user 路 → E0（user 路 body——重叠 id 保
+            // 前置位）→ semantic 路 → 主路剩余（E0 主路位删除 →
+            // main-body-0 不出现；路间重复 → 语义层复述不出现）
+            let users = gen_users(&server).await;
+            assert_eq!(users.len(), ds.cases.len(), "每 QA 查询一次生成调用");
+            for u in &users {
+                let pos = |needle: &str| {
+                    u.find(needle)
+                        .unwrap_or_else(|| panic!("{needle} 不在：{u}"))
+                };
+                assert!(
+                    pos("user 高层画像 A") < pos("E0 用户层复述"),
+                    "user 路在前：{u}"
+                );
+                assert!(
+                    pos("E0 用户层复述") < pos("semantic 机制结论 C"),
+                    "semantic 路次之：{u}"
+                );
+                assert!(
+                    pos("semantic 机制结论 C") < pos("main-body-1"),
+                    "主路剩余垫后：{u}"
+                );
+                assert_eq!(
+                    u.matches("E0 用户层复述").count(),
+                    1,
+                    "重叠 id 只保前置位一份：{u}"
+                );
+                assert!(!u.contains("main-body-0"), "主路重叠位删除：{u}");
+                assert!(!u.contains("E0 语义层复述"), "路间重复去重：{u}");
+            }
+            // 检索打分不受影响：ranked = 主路 [E0,E1,E2]——q1 首位 gold
+            // （MRR 1.0）、q2 gold 第 3 位（1/3）→ all MRR = 2/3；若合并窗
+            // 泄漏进 ranked，首 gold 位移（0.5 / 0.2 → 均值 0.35）即露馅
+            let all = &report.subsets.all;
+            assert!(
+                (all.mrr - 2.0 / 3.0).abs() < 1e-9,
+                "主路序打分：{}",
+                all.mrr
+            );
+            let r5 = all.recall_by_k.iter().find(|r| r.k == 5).unwrap();
+            assert!((r5.recall - 1.0).abs() < 1e-9, "recall 照常：{}", r5.recall);
+            // 报告键：qa_judge.bootstrap_context = true（additive，旗标开才出）
+            let q = report.qa_judge.as_ref().expect("qa_judge 块应在");
+            assert_eq!(q.bootstrap_context, Some(true));
+            assert_eq!(q.n, ds.cases.len(), "QA 分母照常");
+            let json = serde_json::to_string(&report).unwrap();
+            assert!(json.contains("\"bootstrap_context\""), "键进 JSON：{json}");
+        });
+    }
+
+    /// 测②（M36 旗标关 = 零漂移）：--qa-judge 开而 bootstrap 关 → 零
+    /// type 过滤检索调用（/api/search 无一带 type 参数）、报告无
+    /// bootstrap_context 键（additive 键只在旗标开出现）。
+    #[test]
+    fn qa_bootstrap_context_off_zero_new_calls_or_keys() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_with_answers(4);
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 0).await;
+            mount_chat_qa(&server, "ans", vec!["1".to_string()]).await;
+            let report = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                Some(&qa_chat(&server)), // bootstrap 关（缺省）
+            )
+            .await
+            .unwrap();
+            let reqs = server.received_requests().await.unwrap();
+            assert!(
+                count_search_with_type(&reqs, "user") == 0
+                    && count_search_with_type(&reqs, "semantic") == 0,
+                "旗标关零 type 过滤调用"
+            );
+            let q = report.qa_judge.as_ref().expect("qa_judge 块应在");
+            assert!(q.bootstrap_context.is_none(), "旗标关无 additive 键");
+            let json = serde_json::to_string(&report).unwrap();
+            assert!(!json.contains("bootstrap_context"), "报告零新键：{json}");
+        });
+    }
+
+    /// 测③（M36 合并语义纯函数锁）：前置路内部去重保先到（user 位次在
+    /// semantic 前——同 id 异 body 时保 user 路的那份）；主路重叠 id 删除
+    /// （前置位优先）；无重叠时前置于主路原样衔接。
+    #[test]
+    fn merge_bootstrap_hits_dedup_and_prepend() {
+        let a = dto_of("a", "A");
+        let b_user = dto_of("b", "B-user");
+        let b_sem = dto_of("b", "B-sem");
+        let c = dto_of("c", "C");
+        let b_main = dto_of("b", "B-main");
+        let d = dto_of("d", "D");
+        let merged = merge_bootstrap_hits(
+            &[a.clone(), b_user.clone(), b_sem, c.clone()],
+            &[b_main, d.clone()],
+        );
+        let ids: Vec<&str> = merged.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b", "c", "d"], "去重 + 前置 + 主路衔接");
+        assert_eq!(merged[1].body, "B-user", "重叠 id 保留先到（user 路位次）");
+        // 空前置路 = 主路原样（旗标开的空命中退化面）
+        let only_main = merge_bootstrap_hits(&[], &[a, c]);
+        assert_eq!(only_main.len(), 2);
     }
 }
