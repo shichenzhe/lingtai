@@ -694,6 +694,8 @@ lingtai eval --dataset-file <path.json> --k 3,5 --json
 
 **QA-judge 首读数（2026-11-22 实跑，`--qa-judge`，judge_model=Qwen3.6-35B-A3B-4bit——同模型自评局限，跨 judge 模型不可直接横比）**：同库同 seed 三臂，n=1297（1529 有 answer − 232 HTTP 400 类 skip）、judge_parse_fail=0——**BM25 单路 28.2%（检索消融臂）/ 混合基线 42.6% / 混合+reranker 52.8%（精排 +10.3 点 QA——检索面最大杠杆在 QA 面复现）**；检索读数三臂均复现上段基线（噪声级差）。业界对照：Mem0 论文 LOCOMO LLM-judge base 66.9% / graph 68.4%（judge 模型与本文不同）；第三方复现 Mem0 50% 出头——lingtai 52.8% 落第三方复现区间。QA 面对检索质量弹性显著（检索 MRR +44% → QA +14.4 点；精排 MRR +49.8% → QA +10.3 点）。
 
+**Temporal 实验四臂（2026-11-22 实跑，M33）**：同库同 seed 四臂（base / ctx〔`--qa-context-date` 生成上下文日期前缀〕/ rr〔`[search] rerank_context = "meta"` 精排时间上下文〕/ both）——全量 52.58-52.81%（±0.2 点噪声带）、**cat2（temporal 类，n=283）24.38% → 23.32-24.03%（三变体臂全部不升反微降）**：temporal 低成本补法在 QA 面判负（信号阈值 2 点的 1/10）。**机制解释**：库内 5882 条记忆 `modified_at` 全为播种日（同一天）——日期前缀是常数零信息量；cat2 全类最低（24% vs cat4 72%）是结构性短板，修复需事件时间进记忆体（Zep 双时间轴/Graphiti valid_at 领域——图 2.0 重议的判据面+1），排序/上下文级补法已排除。读数注意：日期前缀给的是回写时刻（modified_at）非事件时刻——语义语料有真实事件时间分布时该实验需重跑。
+
 **两基准转换（离线一次性，转换脚本零网络；数据源与镜像细节见脚本文件头注释）**：
 
 ```bash
