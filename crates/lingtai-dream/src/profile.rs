@@ -1,18 +1,25 @@
 //! 画像级（profile pass，M12-TB，spec §12.8-4；M18 Task 4 起逐 owner）：
-//! 逐 owner 聚合其库（[`crate::encode::scope_of_owner`]——owner=="default"
-//! 聚合 `personal:<default_user>`，具名 owner 聚合 `personal:<owner>`）的
-//! user/feedback 型 active 记忆 → LLM 归纳 → 以 `lt:profile:<库用户段>` 为
-//! source 的 **active user 型**画像记忆单键 upsert（M30 spec §B1 自动批准
-//! ——推翻裁定 R-M12-3「提议恒 pending」：归纳新条直接生效，add 后照落
-//! `memories.approved` 审计事件；旧画像版本链可回滚兜底）。
+//! 逐 owner 聚合其库（personal owner 经 [`crate::encode::scope_of_owner`]
+//! ——owner=="default" 聚合 `personal:<default_user>`，具名 owner 聚合
+//! `personal:<owner>`；M32 spec §A2 team owner（`team:<name>`）聚合
+//! `team:<name>` 主库 ∪ `team:<name>:*` 子树，R-M32-7 子 scope 归首段
+//! team）的 user/feedback 型 active 记忆 → LLM 归纳 → 以
+//! `lt:profile:<库用户段>` 为 source 的 **active user 型**画像记忆单键
+//! upsert（M30 spec §B1 自动批准——推翻裁定 R-M12-3「提议恒 pending」：
+//! 归纳新条直接生效，add 后照落 `memories.approved` 审计事件；旧画像
+//! 版本链可回滚兜底）。
 //!
 //! owners 集（M18 Task 4，R-M18-10）：`transcript_owners()` ∪ memories 中
 //! personal 前缀持有者经 [`crate::encode::owner_of_scope_str`] 逆映射的
 //! owner 集（与 T3 audit 逆映射同源）——只有 transcripts 的 owner、只有
 //! 手工记忆的 personal 库持有者都各自归纳；画像件本身也是 personal 持有
-//! 者，owner 不会因 transcripts 清空而丢轮。非 personal（team:）库不成
-//! owner。聚合报告 = 各 owner 之和（调度层口径不变）；事件逐 owner 各落
-//! 一条（payload 带 owner，additive 键）。
+//! 者，owner 不会因 transcripts 清空而丢轮。M32（spec §A2）再并 **team
+//! scope 持有者**（[`team_of_scope_str`]：`team:` 前缀库取前两段
+//! `team:<name>`——子 scope `team:eng:proj` 归 `team:eng`，R-M32-7），
+//! team 画像归纳落 team 主 scope 库（个人库素材不进 team 画像——隐私
+//! 边界，跨库聚合递延）。聚合报告 = 各 owner 之和（调度层口径不变）；
+//! 事件逐 owner 各落一条（payload 带 owner，additive 键——personal
+//! owner / `team:<name>` 两形态）。
 //!
 //! 一轮流程（逐 owner 同构）：
 //!
@@ -98,7 +105,10 @@ const PROFILE_UPDATE_REASON: &str = "dream profile distillation";
 /// 画像件的来源键：`lt:profile:<user>`（单键 upsert 的幂等锚；M18 Task 4
 /// 起各 owner 画像件落**本人库**——键的 user 段 = 落库 scope 的用户段，
 /// 即 `scope_of_owner(owner)` 库内的指针件：owner=="default" 沿用
-/// `lt:profile:<default_user>`（存量部署零漂移），具名 owner 用本人名）。
+/// `lt:profile:<default_user>`（存量部署零漂移），具名 owner 用本人名。
+/// M32（spec §A2）：team owner（`team:<name>`）直接以 owner 串为段——
+/// `lt:profile:team:<name>`（owner 串即可构造入参；personal owner 逆映射
+/// 恒无冒号，两族键天然不相交）。
 pub fn profile_source(user: &str) -> String {
     format!("lt:profile:{user}")
 }
@@ -106,8 +116,36 @@ pub fn profile_source(user: &str) -> String {
 /// dream_state 输入水位键（M18 Task 4 起 owner 命名空间）：`pf:o:<owner>`
 /// → 值 = 排除画像件后的 user/feedback 行（任意状态）最大 modified_at
 /// （空集 = "-"）。稳态安静（M6 同款）：水位未动整轮跳过，零重送 LLM。
+/// M32（spec §A2）：team owner 直接入同一命名空间——`pf:o:team:<name>`
+///（personal owner 逆映射恒无冒号、不成 `team:` 前缀，天然不撞）。
 pub fn profile_memo_key(owner: &str) -> String {
     format!("pf:o:{owner}")
+}
+
+/// M32（spec §A2）：owner 是否 team 形态（`team:<name>`——owners 集经
+/// [`team_of_scope_str`] 归并的 team 持有者）。personal owner 出自
+/// [`crate::encode::owner_of_scope_str`] 的首段逆映射（或 transcript
+/// owner 用户名），首段不含冒号，不会误中 `team:` 前缀。
+fn is_team_owner(owner: &str) -> bool {
+    owner.starts_with("team:")
+}
+
+/// M32（spec §A2，R-M32-7）：scope 字符串 → team owner：`team:` 前缀库取
+/// **前两段**（`team:eng`；子 scope `team:eng:proj` 归 `team:eng`——与
+/// personal 侧 [`crate::encode::owner_of_scope_str`] 取首段同款折叠），
+/// 名段为空（`team:`）→ None；非 team scope（personal: 等 / 无前缀）→
+/// None。
+fn team_of_scope_str(scope: &str) -> Option<String> {
+    let name = scope.strip_prefix("team:")?.split(':').next()?;
+    (!name.is_empty()).then(|| format!("team:{name}"))
+}
+
+/// M32（spec §A2，R-M32-7）：scope 是否属 team `team`（`team:<name>`）的
+/// 聚合面：精确主库 ∪ 冒号后继子树（`team:eng:proj` ∈ `team:eng`）；
+/// 同名前缀异 team 不混入（`team:engx` ∉ `team:eng`——尾星前缀候选的
+/// 内存收紧，见 [`profile_owner`]）。
+fn in_team_tree(scope: &str, team: &str) -> bool {
+    scope == team || scope.strip_prefix(team).is_some_and(|r| r.starts_with(':'))
 }
 
 /// pre-M18 的全局水位键（**遗留**，R-M18-4 迁移源）：旧口径只对
@@ -152,21 +190,26 @@ struct Distilled {
 }
 
 /// 单轮画像归纳（M18 Task 4 起逐 owner）：owners 集各自「聚合 → LLM →
-/// active user 型画像单键 upsert（M30 自动批准）」。返回**聚合报告**（各
-/// owner 计数之和，调度层口径不变）；返回 `Err` 仅当整轮不可达（连接
-/// 错误——含尚未处理的后续 owner，下轮重试）或底账读写失败。`default_user`：
-/// owner=="default" 的聚合库映射（`personal:<default_user>`，改前行为保持）；
-/// `redact`（M11 同款）：true = 送 LLM 的记忆 title/body 与产出的画像 body
-/// 双重过滤（命中计报告 `redacted`）；false = 直通。
+/// active user 型画像单键 upsert（M30 自动批准）」。owners 集 = transcripts
+/// owners ∪ memories personal 持有者逆映射 ∪ **team scope 持有者**
+/// （M32 spec §A2，R-M32-7——`team:` 前缀库前两段 `team:<name>`）。
+/// 返回**聚合报告**（各 owner 计数之和，调度层口径不变）；返回 `Err` 仅当
+/// 整轮不可达（连接错误——含尚未处理的后续 owner，下轮重试）或底账读写
+/// 失败。`default_user`：owner=="default" 的聚合库映射
+/// （`personal:<default_user>`，改前行为保持；team owner 无此映射——
+/// default_user 语义不适用 team）；`redact`（M11 同款）：true = 送 LLM 的
+/// 记忆 title/body 与产出的画像 body 双重过滤（命中计报告 `redacted`）；
+/// false = 直通。
 pub async fn profile_pass(
     lt: Arc<Lingtai>,
     chat: &ChatClient,
     default_user: &str,
     redact: bool,
 ) -> anyhow::Result<ProfileReport> {
-    // owners 集 = transcripts owners ∪ memories personal 持有者逆映射
-    //（画像件本身也是持有者——owner 不因 transcripts 清空而丢轮；BTreeSet
-    // 去重 + 字典序确定性排序，与 encode 的 transcript_owners 排序同款）
+    // owners 集 = transcripts owners ∪ memories personal 持有者逆映射 ∪
+    // team 持有者（M32: 团队画像，spec §A2——画像件本身也是持有者——
+    // owner 不因 transcripts 清空而丢轮；BTreeSet 去重 + 字典序确定性
+    // 排序，与 encode 的 transcript_owners 排序同款）
     let mut owners: std::collections::BTreeSet<String> = lt
         .store
         .transcript_owners()
@@ -181,6 +224,11 @@ pub async fn profile_pass(
     {
         if let Some(owner) = owner_of_scope_str(&m.scope, default_user) {
             owners.insert(owner);
+        }
+        // M32: 团队画像（spec §A2）——team 前缀库的持有者（前两段
+        // `team:<name>`，R-M32-7 子 scope 归首段）也进 owners 集
+        if let Some(team) = team_of_scope_str(&m.scope) {
+            owners.insert(team);
         }
     }
     let mut total = ProfileReport::default();
@@ -199,9 +247,14 @@ pub async fn profile_pass(
 
 /// 单 owner 一轮归纳（[`profile_pass`] 的逐 owner 内核）：水位读取（含
 /// default 的旧键迁移）→ 聚合本人库 → LLM → 单键 upsert → 推进本人水位
-/// 并落本人事件。聚合库 = [`scope_of_owner`]（owner=="default" →
-/// `personal:<default_user>` 改前行为保持；具名 → `personal:<owner>`）；
-/// 画像件落**该库**、source 键取该库的用户段（存量 default 部署零漂移）。
+/// 并落本人事件。聚合库：personal owner = [`scope_of_owner`]
+/// （owner=="default" → `personal:<default_user>` 改前行为保持；具名 →
+/// `personal:<owner>`）；team owner（M32 spec §A2，`team:<name>`）=
+/// `team:<name>` 主 scope ∪ `team:<name>:*` 子树（R-M32-7）。画像件落
+/// 该库（team 落主 scope，不落子 scope）、source 键取该库的用户段
+/// （team owner 串即段，[`profile_source`] 直构；存量 default 部署零漂移）。
+/// 水位键/事件 owner 键沿 owner 原串（team 形态 `team:<name>` 自然成
+/// 命名空间/payload 键，default 旧键迁移不适用 team）。
 async fn profile_owner(
     lt: &Arc<Lingtai>,
     chat: &ChatClient,
@@ -210,9 +263,23 @@ async fn profile_owner(
     redact: bool,
 ) -> anyhow::Result<ProfileReport> {
     let mut report = ProfileReport::default();
-    let scope = scope_of_owner(owner, default_user);
-    let scope_user = scope.strip_prefix("personal:").unwrap_or_default();
-    let source = profile_source(scope_user);
+    // M32（spec §A2）：team owner 不走 scope_of_owner 的 personal 映射
+    //（default_user 语义不适用 team）——owner 串即 team 主 scope
+    let team = is_team_owner(owner);
+    let scope = if team {
+        owner.to_string()
+    } else {
+        scope_of_owner(owner, default_user)
+    };
+    let scope_user = if team {
+        owner.to_string()
+    } else {
+        scope
+            .strip_prefix("personal:")
+            .unwrap_or_default()
+            .to_string()
+    };
+    let source = profile_source(&scope_user);
 
     // 水位读取 + default 迁移（R-M18-4 同款）：新键缺而旧全局键
     // `pf:<default_user>` 在 → 沿用旧值并写新键（旧键不动，留痕无害）；
@@ -227,17 +294,26 @@ async fn profile_owner(
         }
     }
 
-    // 1+3. 输入集与水位集（排除画像件本身）：user/feedback × 任意状态
+    // 1+3. 输入集与水位集（排除画像件本身）：user/feedback × 任意状态。
+    // M32（spec §A2，R-M32-7）：team 聚合谓词前缀化——尾星递归
+    //（R-M11-2 ScopeSel）`team:<name>*` 下推 SQL 命中主库及全部子树，
+    // 内存再收紧为「精确 ∪ 冒号后继」（[`in_team_tree`]）：star 前缀会
+    // 误中同名前缀的异 team（`team:engx`），前两段归属口径不容混入。
+    // personal 沿精确等值（改前行为保持）
+    let scope_sel = if team {
+        format!("{scope}*")
+    } else {
+        scope.clone()
+    };
     let mut watermark_rows: Vec<Memory> = Vec::new();
     for t in [MemoryType::User, MemoryType::Feedback] {
         let rows = lt
             .store
-            .list_memories(Some(&t), None, Some(&scope), u32::MAX, 0)
+            .list_memories(Some(&t), None, Some(&scope_sel), u32::MAX, 0)
             .await?;
-        watermark_rows.extend(
-            rows.into_iter()
-                .filter(|m| !m.sources.iter().any(|s| s == &source)),
-        );
+        watermark_rows.extend(rows.into_iter().filter(|m| {
+            (!team || in_team_tree(&m.scope, &scope)) && !m.sources.iter().any(|s| s == &source)
+        }));
     }
     let watermark = watermark_rows
         .iter()
@@ -498,9 +574,48 @@ mod tests {
         // 规则的锚——旧全局键 `pf:<default_user>` 仅 default owner 迁移读）
         assert_eq!(profile_memo_key("default"), "pf:o:default");
         assert_eq!(profile_memo_key("bob"), "pf:o:bob");
+        // M32: 团队画像（spec §A2）——team owner 串（"team:eng"）直接作
+        // user 段：source 键 `lt:profile:team:<name>`、水位键
+        // `pf:o:team:<name>`（personal owner 逆映射恒无冒号，天然不与
+        // personal 命名空间相撞）
+        assert_eq!(profile_source("team:eng"), "lt:profile:team:eng");
+        assert_eq!(profile_memo_key("team:eng"), "pf:o:team:eng");
         // 与 lt:e:/lt:t: 指针族前缀不相交（升级级对账/编码级判重不受扰）
         assert!(!profile_source("default").starts_with("lt:e:"));
         assert!(!profile_source("default").starts_with("lt:t:"));
+    }
+
+    #[test]
+    fn team_of_scope_str_takes_first_two_segments() {
+        // M32: 团队画像（spec §A2，R-M32-7）——team: 前缀库取前两段为
+        // team owner（子 scope 归首段 team，任意深度）；空名段 / 非 team
+        // 前缀 → None
+        assert_eq!(team_of_scope_str("team:eng"), Some("team:eng".into()));
+        assert_eq!(team_of_scope_str("team:eng:proj"), Some("team:eng".into()));
+        assert_eq!(
+            team_of_scope_str("team:eng:proj:deep"),
+            Some("team:eng".into())
+        );
+        assert_eq!(team_of_scope_str("team:"), None);
+        assert_eq!(team_of_scope_str("team"), None);
+        assert_eq!(team_of_scope_str("personal:eng"), None);
+        assert_eq!(team_of_scope_str(""), None);
+    }
+
+    #[test]
+    fn in_team_tree_exact_or_colon_suffix() {
+        // M32: 聚合面 = 精确主库 ∪ 冒号后继子树——同名前缀异 team 不混入
+        //（`team:engx` ∉ `team:eng`：star 前缀候选的内存收紧口径）
+        assert!(is_team_owner("team:eng"));
+        assert!(!is_team_owner("default"));
+        assert!(!is_team_owner("bob"));
+        assert!(in_team_tree("team:eng", "team:eng"));
+        assert!(in_team_tree("team:eng:proj", "team:eng"));
+        assert!(in_team_tree("team:eng:proj:deep", "team:eng"));
+        assert!(!in_team_tree("team:engx", "team:eng"));
+        assert!(!in_team_tree("team:eng2:x", "team:eng"));
+        assert!(!in_team_tree("personal:eng", "team:eng"));
+        assert!(!in_team_tree("team:eng", "team:eng2"));
     }
 
     #[test]

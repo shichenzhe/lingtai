@@ -4,7 +4,9 @@
 //! 幂等（内容不变不更新、版本链不动；输入水位未动整轮安静跳过）、既有
 //! 画像的版本链更新（M30：落点沿 `new` 同 active、无新批准事件）、无
 //! user+feedback 型记忆时空报告（不触 LLM、不落事件）、LLM 失败分类
-//! （宕机 Err / HTTP 5xx / 坏 JSON）、请求形状与 dream.profile 事件。
+//! （宕机 Err / HTTP 5xx / 坏 JSON）、请求形状与 dream.profile 事件；
+//! M32（spec §A2）团队画像四测——team owner 入 owners 集、输入边界
+//! （派生物/personal 库排除）、子 scope 前缀归并、无 team 记忆零漂移。
 
 use std::sync::Arc;
 
@@ -68,7 +70,10 @@ fn new_mem(type_: MemoryType, scope: &str, body: &str, status: MemoryStatus) -> 
 /// 三不合格（类型/scope/状态各一）。scope 不合格例用**非 personal** 的
 /// team: 库——M18 Task 4 起 personal 库各有其 owner 轮（跨 personal 库
 /// 的隔离见 `profile_dual_owner_each_distills_own_library`），单 owner
-/// 聚合内会被排除的是非 personal scope。
+/// 聚合内会被排除的是非 personal scope。M32: 团队画像（spec §A2）起
+/// team 库自成 owner（team 行为见专项四测）——该行取待审态，兼作其
+/// team 轮的状态不合格例（无 active 素材 → 不触 LLM、不产画像，
+/// 本组既有断言零漂移）。
 async fn seed_mixture(lt: &Lingtai) -> Vec<Memory> {
     let mut ok = Vec::new();
     for (t, body) in [
@@ -95,7 +100,9 @@ async fn seed_mixture(lt: &Lingtai) -> Vec<Memory> {
             MemoryType::User,
             "team:other",
             "非 personal 库不进个人画像。",
-            MemoryStatus::Active,
+            // M32: 待审——不进 default 轮（scope）也不产 team:other 画像
+            //（状态），既有断言口径不动
+            MemoryStatus::Pending,
         ))
         .await
         .unwrap();
@@ -144,6 +151,37 @@ fn approved_payloads(data_dir: &std::path::Path) -> Vec<serde_json::Value> {
         .unwrap()
         .into_iter()
         .map(|p| serde_json::from_str(&p).unwrap())
+        .collect()
+}
+
+/// 直查 events 表的 dream.profile payload（M32: 团队画像——owner 键
+/// 两形态 personal owner / `team:<name>` 的断言面；list_recent_events
+/// 不回 payload，与 approved_payloads 同款只读连接）。
+fn profile_event_payloads(data_dir: &std::path::Path) -> Vec<serde_json::Value> {
+    let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT payload FROM events WHERE kind = 'dream.profile' ORDER BY id ASC")
+        .unwrap();
+    stmt.query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .into_iter()
+        .map(|p| serde_json::from_str(&p).unwrap())
+        .collect()
+}
+
+/// team `<team>`（如 "team:eng"）主 scope 库内 source 精确含
+/// `lt:profile:<team>` 的画像行（精确等值 scope 查询——子 scope 库
+/// 不落画像件的断言随查询语义自带）。
+async fn team_profile_rows(lt: &Lingtai, team: &str) -> Vec<Memory> {
+    let source = profile_source(team);
+    lt.store
+        .list_memories(None, None, Some(team), 10, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.sources.contains(&source))
         .collect()
 }
 
@@ -517,8 +555,10 @@ async fn profile_redacts_input_and_output() {
 /// M18 Task 4（R-M18-10）：profile 逐 owner——owners 集 = transcripts
 /// owners ∪ memories personal 前缀持有者（scope_of_owner 逆映射）；各
 /// owner 聚合 `scope_of_owner(owner)` 库的 user/feedback 素材、各落各库
-/// 的 `lt:profile:<库用户段>` 指针件、各写各的 `pf:o:<owner>` 水位；
-/// 非 personal（team:）库不成 owner、不归纳。
+/// 的 `lt:profile:<库用户段>` 指针件、各写各的 `pf:o:<owner>` 水位。
+/// M32: 团队画像（spec §A2）起 team 库也自成 owner（专项四测覆盖）——
+/// 本测试聚焦 personal 双 owner 隔离，team:proj 行取待审态（无 active
+/// 素材 → 不触 LLM、不产画像，本测试断言零漂移）。
 #[tokio::test]
 async fn profile_dual_owner_each_distills_own_library() {
     let dir = tempfile::tempdir().unwrap();
@@ -553,12 +593,13 @@ async fn profile_dual_owner_each_distills_own_library() {
     ))
     .await
     .unwrap();
-    // team 库素材：非 personal，不成 owner
+    // team 库素材：非 personal，不进 default/bob 的载荷。M32 起 team 库
+    // 自成 owner——取待审态使其 team 轮无 active 素材（本测试断言不动）
     lt.add(new_mem(
         MemoryType::User,
         "team:proj",
         "团队素材不进个人画像。",
-        MemoryStatus::Active,
+        MemoryStatus::Pending,
     ))
     .await
     .unwrap();
@@ -631,7 +672,8 @@ async fn profile_dual_owner_each_distills_own_library() {
             .filter(|m| m.sources.iter().any(|s| s.starts_with("lt:profile:")))
             .count(),
         0,
-        "team 库不得产画像（素材本身保留）"
+        // M32: 无 active 素材不产画像（素材本身保留；team 归纳见专项四测）
+        "team:proj 待审素材不产画像"
     );
 
     // 水位命名空间：pf:o:<owner> 各写各的
@@ -759,5 +801,356 @@ async fn profile_legacy_pf_watermark_migrates_for_default_owner_only() {
             .count(),
         1,
         "bob 库单键画像在位"
+    );
+}
+
+// M32: 团队画像（spec §A2）四测——①team owner 入集 + 单键落 team 主库 +
+// M30 自动批准；②无 team 记忆零漂移；③输入边界（派生物/personal 库）；
+// ④子 scope 前缀归并（R-M32-7）+ 事件 owner 键。
+
+/// ① team 记忆在（team:eng 库 user/feedback active）→ owners 集含
+/// "team:eng" → 单轮归纳落 team:eng 主 scope 库：source 键
+/// `lt:profile:team:eng`、status Active（M30 自动批准）、
+/// memories.approved 事件 pipeline="profile"、水位键 `pf:o:team:eng`、
+/// dream.profile 事件 payload owner 键 "team:eng"。
+#[tokio::test]
+async fn profile_team_owner_distills_team_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    for (t, body) in [
+        (MemoryType::User, "团队约定：架构评审必须带迁移步骤。"),
+        (MemoryType::Feedback, "团队反馈：发布前要跑双后端验证。"),
+    ] {
+        lt.add(new_mem(t, "team:eng", body, MemoryStatus::Active))
+            .await
+            .unwrap();
+    }
+    // 不合格例：episodic 型 / 待审——都不得进 team 画像输入
+    let _ = lt
+        .add(new_mem(
+            MemoryType::Episodic,
+            "team:eng",
+            "单次会话记录不进画像。",
+            MemoryStatus::Active,
+        ))
+        .await
+        .unwrap();
+    let _ = lt
+        .add(new_mem(
+            MemoryType::User,
+            "team:eng",
+            "待审团队素材。",
+            MemoryStatus::Pending,
+        ))
+        .await
+        .unwrap();
+
+    let (server, chat) = chat_returning(PROFILE_JSON).await;
+    let report = profile_pass(Arc::clone(&lt), &chat, "default", true)
+        .await
+        .unwrap();
+
+    assert_eq!(report.memories_scanned, 2, "只聚合两合格团队条：{report:?}");
+    assert_eq!(report.created, 1);
+
+    // 请求形状：恰一次 LLM 调用、载荷含两合格条、不含不合格条
+    let msgs = sent_user_messages(&server).await;
+    assert_eq!(msgs.len(), 1, "team:eng 单轮归纳：{msgs:?}");
+    let team_payload = &msgs[0];
+    assert!(
+        team_payload.contains("架构评审必须带迁移步骤"),
+        "{team_payload}"
+    );
+    assert!(team_payload.contains("双后端验证"), "{team_payload}");
+    assert!(!team_payload.contains("单次会话记录"), "{team_payload}");
+    assert!(!team_payload.contains("待审团队素材"), "{team_payload}");
+
+    // 落点：team:eng 主 scope 库、单键 source、active user 型（M30 自动批准）
+    let rows = team_profile_rows(&lt, "team:eng").await;
+    assert_eq!(rows.len(), 1, "单键 upsert：{rows:?}");
+    let p = &rows[0];
+    assert_eq!(p.scope, "team:eng");
+    assert_eq!(p.type_, MemoryType::User);
+    assert_eq!(p.status, MemoryStatus::Active);
+    assert_eq!(p.sources, vec![profile_source("team:eng")]);
+    assert_eq!(p.body, "偏好中文回复与简洁代码注释，重视迁移步骤完整性。");
+    assert_eq!(p.tags, vec!["偏好".to_string()]);
+
+    // M30 自动批准事件：恰一条、指向画像件、pipeline="profile"
+    let payloads = approved_payloads(dir.path());
+    assert_eq!(payloads.len(), 1, "新建恰一条 approved 事件");
+    assert_eq!(
+        payloads[0]["memory_id"], p.id,
+        "payload.memory_id 指向画像件"
+    );
+    assert_eq!(payloads[0]["pipeline"], "profile");
+
+    // dream.profile 事件：owner 键 team 形态 + source 键（additive）
+    let events = profile_event_payloads(dir.path());
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["owner"], "team:eng");
+    assert_eq!(events[0]["source"], "lt:profile:team:eng");
+
+    // 水位键：team owner 串直接入 owner 命名空间 pf:o:team:<name>
+    assert!(
+        lt.store
+            .get_dream_state(&profile_memo_key("team:eng"))
+            .await
+            .unwrap()
+            .is_some(),
+        "pf:o:team:eng 在位"
+    );
+}
+
+/// ② 无 team 记忆 → owners 集与全链零漂移：不产 `lt:profile:team:*`
+/// 画像件、不写 `pf:o:team:*` 水位键、dream.profile payload 无 team:
+/// owner 键（personal 路径逐字节不变的又一佐证；既有测试全绿同证）。
+#[tokio::test]
+async fn profile_no_team_memories_leaves_personal_path_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    for (scope, body) in [
+        ("personal:default", "用户偏好：回复一律用中文。"),
+        ("personal:bob", "bob 的偏好：简洁回答。"),
+    ] {
+        lt.add(new_mem(MemoryType::User, scope, body, MemoryStatus::Active))
+            .await
+            .unwrap();
+    }
+
+    let (server, chat) = chat_returning(PROFILE_JSON).await;
+    let report = profile_pass(Arc::clone(&lt), &chat, "default", true)
+        .await
+        .unwrap();
+    assert_eq!(report.memories_scanned, 2, "{report:?}");
+    assert_eq!(report.created, 2, "default + bob 各一件：{report:?}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+
+    // 无任何 team 形态画像件
+    assert_eq!(
+        lt.store
+            .list_memories(None, None, None, 100, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.sources.iter().any(|s| s.starts_with("lt:profile:team:")))
+            .count(),
+        0,
+        "无 team 记忆不得产 team 画像件"
+    );
+    // 无 team 水位键（substr 等值——直查 dream_state 全键面）
+    let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+    let team_keys: Vec<String> = conn
+        .prepare("SELECT key FROM dream_state WHERE substr(key, 1, 10) = 'pf:o:team:'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(team_keys.is_empty(), "无 pf:o:team:* 水位键：{team_keys:?}");
+    // dream.profile payload owner 键全为 personal 形态
+    let events = profile_event_payloads(dir.path());
+    assert_eq!(events.len(), 2);
+    for p in &events {
+        let owner = p["owner"].as_str().unwrap();
+        assert!(!owner.starts_with("team:"), "无 team owner 键：{p}");
+    }
+}
+
+/// ③ 输入边界：既有画像件（`lt:profile:` 派生物）不进归纳（自我引用
+/// 漂移防线，同 personal 口径）；成员 personal 库（personal:carol 的
+/// user 记忆）不进 team 画像（spec §A2 隐私边界：跨库聚合递延——
+/// carol 自轮各自归纳）；既有件走版本链 update（同 id、落点 active、
+/// 无新批准事件）。
+#[tokio::test]
+async fn profile_team_input_excludes_derived_and_personal_libraries() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // 既有团队画像（v1，source 键 lt:profile:team:eng——派生物不作素材，
+    // 但保 team:eng 在 owners 集——画像件本身也是持有者）
+    let v1 = lt
+        .add(NewMemory {
+            type_: MemoryType::User,
+            scope: "team:eng".into(),
+            title: None,
+            body: "旧团队画像：只记录了早期约定。".into(),
+            confidence: 0.6,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![profile_source("team:eng")],
+        })
+        .await
+        .unwrap();
+    // 合格团队素材 + 成员 personal 库素材（不得进 team 画像）
+    let _ = lt
+        .add(new_mem(
+            MemoryType::User,
+            "team:eng",
+            "团队约定：架构评审必须带迁移步骤。",
+            MemoryStatus::Active,
+        ))
+        .await
+        .unwrap();
+    let _ = lt
+        .add(new_mem(
+            MemoryType::User,
+            "personal:carol",
+            "carol 的偏好：简洁回答。",
+            MemoryStatus::Active,
+        ))
+        .await
+        .unwrap();
+
+    let (server, chat) = chat_returning(PROFILE_JSON).await;
+    let report = profile_pass(Arc::clone(&lt), &chat, "default", true)
+        .await
+        .unwrap();
+
+    // team:eng 归纳 1 条素材（派生物排除）+ carol 自轮 1 条
+    assert_eq!(report.memories_scanned, 2, "{report:?}");
+    assert_eq!(report.updated, 1, "既有件版本链更新：{report:?}");
+    assert_eq!(report.created, 1, "carol 新建：{report:?}");
+
+    // team 载荷：只含团队素材——派生物与 personal 库素材均排除
+    let msgs = sent_user_messages(&server).await;
+    assert_eq!(msgs.len(), 2, "team:eng + carol 各一轮：{msgs:?}");
+    let team_msg = msgs
+        .iter()
+        .find(|m| m.contains("架构评审"))
+        .expect("team:eng 库素材应有一轮归纳");
+    assert!(
+        !team_msg.contains("旧团队画像"),
+        "lt:profile: 派生物不得进输入：{team_msg}"
+    );
+    assert!(
+        !team_msg.contains("carol 的偏好"),
+        "personal 库不进 team 画像：{team_msg}"
+    );
+
+    // 版本链 update：同 id、落点沿 new 同 active
+    let rows = team_profile_rows(&lt, "team:eng").await;
+    assert_eq!(rows.len(), 1, "单键 upsert 不另起新行：{rows:?}");
+    assert_eq!(rows[0].id, v1.id, "存在则同 id 更新");
+    assert_eq!(rows[0].status, MemoryStatus::Active);
+    assert_eq!(
+        rows[0].body,
+        "偏好中文回复与简洁代码注释，重视迁移步骤完整性。"
+    );
+    // carol 自轮画像落本人库（personal 路径不受 team 扩展扰动）
+    assert_eq!(
+        lt.store
+            .list_memories(None, None, Some("personal:carol"), 10, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.sources.iter().any(|s| *s == profile_source("carol")))
+            .count(),
+        1,
+        "carol 库单键画像在位"
+    );
+    // update 分支不另落批准事件（approved 仅 carol 新建一条）
+    let payloads = approved_payloads(dir.path());
+    assert_eq!(payloads.len(), 1, "team update 不落 memories.approved");
+}
+
+/// ④ 子 scope 归并（R-M32-7）：team:eng:proj 子库的 user/feedback 素材
+/// 归入 team:eng 画像（前缀聚合），画像件落 team 主 scope、不落子 scope；
+/// 同名前缀异 team（team:engx）不混入（前两段归属）；事件 owner 键
+/// "team:eng"。
+#[tokio::test]
+async fn profile_team_subscopes_aggregate_into_team_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    for (scope, t, body) in [
+        (
+            "team:eng",
+            MemoryType::User,
+            "主库素材：架构评审带迁移步骤。",
+        ),
+        (
+            "team:eng:proj",
+            MemoryType::User,
+            "子库素材：API 错误码要文档化。",
+        ),
+        (
+            "team:eng:proj",
+            MemoryType::Feedback,
+            "子库反馈：发布前跑双后端验证。",
+        ),
+    ] {
+        lt.add(new_mem(t, scope, body, MemoryStatus::Active))
+            .await
+            .unwrap();
+    }
+    // 同名前缀异 team：team:engx 独立成 owner（首两段归属），素材不混入
+    let _ = lt
+        .add(new_mem(
+            MemoryType::User,
+            "team:engx",
+            "异 team 素材。",
+            MemoryStatus::Active,
+        ))
+        .await
+        .unwrap();
+
+    let (server, chat) = chat_returning(PROFILE_JSON).await;
+    let report = profile_pass(Arc::clone(&lt), &chat, "default", true)
+        .await
+        .unwrap();
+
+    // team:eng 聚合 3（主库 1 + 子库 2）+ team:engx 1
+    assert_eq!(report.memories_scanned, 4, "{report:?}");
+    assert_eq!(report.created, 2, "{report:?}");
+
+    let msgs = sent_user_messages(&server).await;
+    assert_eq!(msgs.len(), 2, "team:eng + team:engx 各一轮：{msgs:?}");
+    let team_msg = msgs
+        .iter()
+        .find(|m| m.contains("架构评审"))
+        .expect("team:eng 应有一轮归纳");
+    assert!(team_msg.contains("API 错误码"), "子库素材归入：{team_msg}");
+    assert!(team_msg.contains("双后端验证"), "子库反馈归入：{team_msg}");
+    assert!(
+        !team_msg.contains("异 team 素材"),
+        "同名前缀异 team 不混入：{team_msg}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("异 team 素材")),
+        "team:engx 自轮归纳：{msgs:?}"
+    );
+
+    // 画像件落 team 主 scope（不落子 scope）；各 team 单键
+    let rows = team_profile_rows(&lt, "team:eng").await;
+    assert_eq!(rows.len(), 1, "team:eng 单键画像：{rows:?}");
+    assert_eq!(rows[0].scope, "team:eng");
+    assert_eq!(rows[0].sources, vec![profile_source("team:eng")]);
+    assert_eq!(
+        lt.store
+            .list_memories(None, None, Some("team:eng:proj"), 10, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.sources.iter().any(|s| s.starts_with("lt:profile:")))
+            .count(),
+        0,
+        "子 scope 库不落画像件"
+    );
+    assert_eq!(
+        team_profile_rows(&lt, "team:engx").await.len(),
+        1,
+        "team:engx 自库单键画像"
+    );
+
+    // 事件 owner 键：两 team 形态各落一条、source 键随 owner
+    let events = profile_event_payloads(dir.path());
+    let owners: Vec<&str> = events
+        .iter()
+        .map(|p| p["owner"].as_str().unwrap())
+        .collect();
+    assert!(owners.contains(&"team:eng"), "{owners:?}");
+    assert!(owners.contains(&"team:engx"), "{owners:?}");
+    assert_eq!(
+        events.iter().find(|p| p["owner"] == "team:eng").unwrap()["source"],
+        "lt:profile:team:eng"
     );
 }
