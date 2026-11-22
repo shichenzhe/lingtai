@@ -146,7 +146,11 @@ pub use lingtai_core::tpointer::content_hash16;
 const MAX_CONTENT_CHARS: usize = 24_000;
 
 /// 编码级 LLM 调用的 max_tokens（提炼输出上限，非截断输入）。
-const ENCODE_MAX_TOKENS: u32 = 4096;
+/// M35 修正 4096→16384：真实开发语料长段（24k chars 输入）的 memory
+/// 数组输出实测可达 ~9.4k chars（Qwen3.6 实验finish=length 截断→parse
+/// fail 55%，M35-T2 首跑实测）；16384 下 finish=stop 合法 JSON。模拟语料
+/// （LOCOMO 短段）从未触发此上限。
+const ENCODE_MAX_TOKENS: u32 = 16_384;
 
 /// 编码级一轮报告。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
