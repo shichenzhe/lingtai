@@ -15,7 +15,7 @@ lingtai/
 ├── crates/
 │   ├── lingtai-core/   # 纯库：model（类型/状态机）、backend（StoreBackend 契约）、sqlite / pg（双后端实现）、index（tantivy）、export（Markdown 导出）、llm（chat/embedding/reranker 客户端）、vector（Embedder/Reranker 注入与 RRF 融合）、reasons（reason 常量）
 │   ├── lingtai-dream/  # L2 离线提炼：encode（transcripts→episodic）+ audit（矛盾审计）
-│   ├── lingtai-mcp/    # MCP 工具（mem_search / mem_get / mem_add / mem_capture）+ RestBackend / DirectBackend
+│   ├── lingtai-mcp/    # MCP 工具（mem_search / mem_get / mem_add / mem_capture / mem_source）+ RestBackend / DirectBackend
 │   ├── lingtai-serve/  # axum：REST /api + MCP /mcp + Web UI（搜索/审核队列/详情编辑与回滚/统计页）+ 快照备份
 │   └── lingtai-cli/    # 二进制 lingtai：serve | local | save | search | get | index | export | gen | embed | watch | config | doctor | eval
 ├── config.example.toml # serve 配置示例
@@ -68,9 +68,16 @@ export LINGTAI_URL=http://127.0.0.1:8420
 2. **Hooks**：把 `hooks` 三处命令中的 `/path/to` 替换为本仓库实际路径（即这三个脚本的真实绝对路径）。可选环境变量：`LINGTAI_USER`（session-start / precompact 索引 scope 用，缺省 `default`）、`LINGTAI_URL`（session-start 与 precompact 的 `lingtai index` 及 session-end 的上报地址都用它；缺省时 `lingtai index` 改读 `~/.lingtai/config.toml`，session-end 回落 `http://127.0.0.1:8420`）、`LINGTAI_TOKEN`（M8：serve 开启鉴权时的凭证——session-start / precompact 经 CLI 自动注入，session-end 直连 curl 显式携带；缺省不发送）。
 3. **记忆规范**：把 `CLAUDE-memory.md` 内容并入项目 `CLAUDE.md`（或 `~/.claude/CLAUDE.md`），让 Agent 遵守先检索、后回答，以及 semantic 类型需两个独立场景验证的铁则。
 
-MCP 工具四件套（参数 JSON key 统一为 `type`，与 CLI `--type`、REST 查询参数 `?type=` 一致）：`mem_search(query, type?, scope?)`（检索）、`mem_get(id)`（按 id 深读）、`mem_add(type, body, title?, scope?, tags?, sources?)`（写入）、`mem_capture(kind, payload?)`（会话流水归档）。
+MCP 工具五件套（参数 JSON key 统一为 `type`，与 CLI `--type`、REST 查询参数 `?type=` 一致）：`mem_search(query, type?, scope?)`（检索）、`mem_get(id)`（按 id 深读）、`mem_add(type, body, title?, scope?, tags?, sources?)`（写入）、`mem_capture(kind, payload?)`（会话流水归档）、`mem_source(id)`（M31：按 id 聚合回溯该记忆 sources 里逐条 `lt:t:` transcript 指针的 T0 原文——`{memory: {id, title?, type, scope}, sources: [{pointer, status, content?, truncated, pointer_hash?, note?}]}`，status ∈ exact（原文逐字节在场）/ changed（哈希不等——回当前最新行 + 指针旧哈希 + note「已非编码时原文」）/ missing（无行 / team scope 等不可回溯 + note 说明，与 404 不同义）；未命中记忆回 null。rest 形态（`lingtai local` 网关）走下方 transcripts 端点聚合，direct 形态（serve 直挂 `/mcp`）进程内直调 core 同一解析——两形态同 schema；正文 24k 字符截断与端点同界）。`mem_get` 响应 M31 起 additive 附 `sources_readable` 键（存在 `lt:t:` 指针 → true——Agent 可感知可回溯性，配 mem_source 消费；旧客户端忽略新键）。
 
 transcript 归档语义（M2 起；M18 租户隔离）：`kind="transcript"` 的 capture（SessionEnd hook 与 `mem_capture` 同一服务端路径）按 `(owner, machine, session_id)` **upsert**——同一会话重传全量只保留最新一行、行 id 换新 ULID；存量重复行由库迁移 v2 自动去重并加唯一索引兜底。**owner = 呈递 token 解析出的用户名**（M18，R-M18-1）：多用户部署 alice/bob 同 `(machine, session_id)` 各归各租户两行共存、互不替换；未鉴权/单 token 恒 `"default"`（单 token 超管映射身份，与 `[dream] default_user` 无关）；请求体任何 `owner` 字段服务端忽略——租户不可客户端声明。存量行由迁移 v10 回填 `owner='default'` 并换代唯一索引 `(owner, machine, session_id)`——default 租户内 v2 去重语义原样成立（零漂移）。M14 起替换带**三态判定**（Unchanged=逐字节相同 / Growth=新内容以旧内容为前缀 / Rewrite=其余，纯字节无启发式）：**Rewrite**（回退/分叉/改写）触发旧 source 记忆**软失效联动**——按「精确旧格式 `lt:t:<machine>:<date>:<old_id>` + 新格式前缀 `lt:t:<machine>:<session_id>:`」双查询命中 status ∈ {pending, active} 者批量置 `conflict`（不删除、版本链留快照可人工回滚；actor=`capture`，reason `transcript rewritten: session re-captured (machine=<m>, session=<s>)`；落一条 `memories.invalidated` 审计事件，memory_ids 截断 100 + 溢出计数）。M18 起失效目标按 owner 归属过滤：**具名 owner 只软失效本人 `personal:<owner>` 库的命中**（alice 的 rewrite 不动 bob 的记忆）；`"default"` 共享租户保持 M14 全量前缀命中（存量部署 owner 恒 default 的零漂移形态——超管/未鉴权面照旧跨库联动）。已 conflict 跳过（幂等，连续重报不堆版本链）、archived 不动；`[dream] invalidate_on_rewrite = false` 可只判定不联动（缺省 true——缺省行为变化经用户显式批准，spec §12.10）。联动在 capture 运行期生效：REST `POST /api/capture` 与 MCP `mem_capture`（direct 直连 / 经网关转发）同经 core 门面单点，两面行为一致；响应形状不变（REST 恒 204 无体、MCP 工具回 `ok`），联动结果经 `memories.invalidated` 事件与记忆 conflict 状态可观测。Unchanged/Growth 如实判定但无副作用（增长语义交给归并级收敛、同内容全链路 NOOP）。**旧格式精确键的可达性边界**：精确键由"被替换行"构造——首次 M14 起 Rewrite 后行 id 已换，指向更早（已消亡）行 id 的旧格式记忆在经人审恢复为 active 后，后续 Rewrite 不再被联动命中（新格式前缀键无此问题，可反复再失效）；属"精确旧格式 + 不迁移"设计的固有边界，残留条目人工处理。其余 kind 照旧追加 events 表。
+
+**T0 原文回溯（M31，`GET /api/transcripts/:id` 双语义）**：Agent 沿记忆里的 `lt:t:` 指针回读 transcript 原文的 REST 端点（已认证全局门，reader+；`:id` 双语义——前缀判别 `lt:t:`）：
+
+- **ULID 行 id**：直读该行 + 行 owner 门（`row.owner == 请求者` → 200 exact；他人行/无行 → **404 同文案同码**，越权 ≠ 不存在不区分不泄漏）；
+- **`lt:t:` 指针串**（URL 编码进路径段，`: → %3A`）：**`?owner=` 必带**（缺/空串 → 400 带指引文案）且必须 == 请求者本人（他人 owner → 404 防探测）；两代指针分径——新格式 `lt:t:<machine>:<session>:<hash16>` 按内容寻址哈希门控（匹配 → 200 exact；不等〔Growth/Rewrite 后〕→ 200 changed + **当前最新行内容** + `pointer_hash`〔指针旧哈希〕，不静默对照）、旧格式 `lt:t:<machine>:<date>:<id>` 末段行 id 回表；两径在场行均再叠**行级 owner 守卫**（旧格式回落回表不做 owner 过滤是 core 解析合同，租户收口在端点层，不过 → 404）；指针解析无行 → **200 + status=missing + 内容键全 null**（端点可达、内容缺席——与 404〔行不存在/无权限〕语义分层，missing 是指针解析结果而非错误）。
+- 响应 schema：`{status: exact|changed|missing, id, owner, machine, project, session_id, agent, at, content, truncated, pointer_hash?}`（`pointer_hash` 仅 changed 附带）；`?max_chars=` 钳 [1, 24000] 缺省 24000（按 UTF-8 字符边界截断，`truncated` 如实标记）。transcript 原文**未脱敏**（dream 输入侧才脱敏）——本人租户限制是安全边界，不做 redact。
+- 与 `GET /api/l0` 的关系：**原文层 vs 摘要层分立**（R-M31-1）——`/api/l0` 是 LLM 中文摘要（gen 消费、gen_cache 缓存、滚动窗口），`/api/transcripts/:id` 是原文直读（非 LLM 非缓存，指针精确回溯），两者不并族。
 
 PreCompact 输出契约（M7 起，2026-11 实查 code.claude.com/docs/en/hooks § PreCompact）：PreCompact **不支持** `hookSpecificOutput.additionalContext`（该字段官方仅文档化于 SessionStart/UserPromptSubmit/Pre/PostToolUse/Stop 等事件）；受支持的注入通道是 exit 0 且不阻塞时 stdout **纯文本**整体作为压缩摘要（compaction summary）的 instructions（每 hook ≤10000 字符，超出截断）。故 `precompact.sh` 沿 session-start 的纯文本 stdout 形态、不走 JSON——stdout 一旦以 `{` 开头会被按 JSON 输出解析，字段尽数丢弃且不再进入压缩指令，等于注入失效。索引为空时不输出任何内容。
 
@@ -904,7 +911,7 @@ bash scripts/accept-m8.sh
 
 ## 验收残留清理（人工执行）
 
-验收脚本（accept-m1/m2/m3/m5/m7/m8）一律 `mktemp -d` + trap 自清，正常路径零残留；但人工验收/评审冒烟常以 `mktemp -d /tmp/lingtai-<特征>.XXXX` 落盘，中断即残留。`scripts/cleanup-tmp.sh` 列出 TMPDIR 与 `/tmp` 中的 `lingtai-*` 残留目录（符号链接不追；默认 **dry-run 只列出、且仅列 mtime ≥24h 前的**——进行中的冒烟目录有龄保护不动）：
+验收脚本（accept-m1/m2/m3/m5/m7/m8/m9/m30/m31）一律 `mktemp -d` + trap 自清，正常路径零残留；但人工验收/评审冒烟常以 `mktemp -d /tmp/lingtai-<特征>.XXXX` 落盘，中断即残留。`scripts/cleanup-tmp.sh` 列出 TMPDIR 与 `/tmp` 中的 `lingtai-*` 残留目录（符号链接不追；默认 **dry-run 只列出、且仅列 mtime ≥24h 前的**——进行中的冒烟目录有龄保护不动）：
 
 ```console
 $ scripts/cleanup-tmp.sh                        # dry-run：列出（仅 24h 前的）
@@ -1095,6 +1102,7 @@ curl -X POST -H "Authorization: Bearer <超管token>" -H "Content-Type: applicat
 | `GET /api/memories`（无 scope）· `GET /api/search`（无 scope）· UI `/`（搜索）、`/review` | 已认证 + **行级可见谓词**（M10） | `(非 personal) ∪ (personal:<me>) ∪ (显式 ACL 行)`——personal 私有、team 可见（列表 SQL 下推 / 检索融合后内存过滤，两版语义一致；分页在过滤后行集上取） |
 | `GET /api/stats` · UI `/stats` | 已认证（reader 全局门） | 聚合口径（计数分布 + dream 报告 + 事件尾），无逐行内容——不做按行过滤 |
 | `GET /api/l0` | 已认证（reader 全局门） | L0 会话摘要（M13）——**owner 口径**（M18）：窗口按请求者身份过滤（**本人**最近 N 会话，他人行不进窗口；未鉴权/单 token 恒 `"default"` 租户 = 改前全局口径；端点保持全局门不加行级 ACL——窗口已按 owner 收口）；`[gen] l0 = false` 时端点 404 |
+| `GET /api/transcripts/{id}` | 已认证（reader 全局门） | T0 原文回溯（M31，双语义端点）——**行级 owner 门严于全局门**：行 id 路径本人行 200 / 他人行与无行同 404；指针路径 `?owner=` 必须 == 请求者（缺/空 400、他人 404）+ 在场行 owner 守卫；指针无行 200+missing（不泄漏存在性）；超管读他人行同样 404（原文直读面从严，跨租户读递延显式 ACL） |
 | `/api/acl` 三操作 · UI `/acl` | 超管 | —（`is_super`，v1 简化裁定） |
 
 执行口径（README 定稿裁定）：

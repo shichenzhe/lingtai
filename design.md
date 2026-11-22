@@ -381,7 +381,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 ## 11. 服务接口全景
 
-### 11.1 REST（20 路由，role 矩阵在 api.rs）
+### 11.1 REST（21 路由，role 矩阵在 api.rs）
 
 | 路由 | 方法 | 权限 |
 |---|---|---|
@@ -398,13 +398,14 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 | `/api/admin/embed-backfill` | POST | 超管（向量回填） |
 | `/api/stats` | GET | 已认证 |
 | `/api/l0` | GET | 已认证（[gen] l0=false → 404） |
+| `/api/transcripts/{id}` | GET | 已认证（M31 T0 原文回溯，双语义：`:id` = ULID 行 id 直读（行 owner 门，他人/无行同 404）或 URL 编码 `lt:t:` 指针（`?owner=` 必带且 == 请求者，缺/空 400；两代指针分径——新格式哈希门控 exact/changed + `pointer_hash` / 旧格式行 id 回表，均叠行级 owner 守卫；无行 200+missing 与 404 分层）；`?max_chars=` 钳 [1,24000] 缺省 24000；原文未脱敏——本人租户限制是安全边界） |
 | `/api/acl`、`/api/acl/{scope}` | GET / PUT·DELETE | **仅超管** |
 | `/api/users`、`/api/users/{u}/…`（M15） | GET/POST · POST reset-token/disable/enable · DELETE | **仅超管**（建/重置一次性返回 token；最后超管行禁删——单语句条件判定） |
 | `/mcp` | POST | streamable-http MCP（多用户模式仅超管直连） |
 
-### 11.2 MCP 工具（4 个，wire 冻结）
+### 11.2 MCP 工具（5 个，wire 冻结——M31 起 spec §A4-3 授权 additive 键）
 
-`mem_search`（scope 支持尾星前缀值语法；无时间参数）、`mem_get`、`mem_add`（恒 pending）、`mem_capture`。stdio（DirectBackend 直连存储）与 http（RestBackend→REST，被 REST 全部治理语义覆盖）双传输同工具面。
+`mem_search`（scope 支持尾星前缀值语法；无时间参数）、`mem_get`（M31 起响应附 additive `sources_readable` 键——存在 `lt:t:` 指针 → true，旧客户端忽略）、`mem_add`（恒 pending）、`mem_capture`、`mem_source(id)`（M31：聚合回溯该记忆逐条 `lt:t:` 指针的 T0 原文，`{memory:{id,title?,type,scope}, sources:[{pointer,status,content?,truncated,pointer_hash?,note?}]}`——status ∈ exact/changed（+note「已非编码时原文」）/missing（+note，与 404 不同义）；未命中 → null）。stdio（DirectBackend 直连存储）与 http（RestBackend→REST，被 REST 全部治理语义覆盖）双传输同工具面；指针解析原语单点在 core `tpointer`（dream audit/upgrade 同源消费）。
 
 ### 11.3 Web UI（零 JS，html_escape 全覆盖）
 
@@ -510,9 +511,9 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 ## 17. 冻结契约与兼容铁则（动任何东西前必读）
 
-1. **`scripts/accept-m1.sh` 永冻结**（用户契约）；accept-m2..m9 与 **accept-m30（M30 新增）** **房冻**——修改须控制器显式授权并记 SDD 账本（R-M10-5 先例唯一例外）。**m9 修订记录（R-M15-6，2026-11-19）**：M15 账号入库移除 `[auth]` 配置段后，accept-m9 段 2/3 的三角色账号供给按 R-M10-5 程序修订——固定 token 预置改为 serve 以 `[server] auth_token` 起 bootstrap 超管 + `POST /api/users` 建号（alice `is_admin=true` / bob / carol），token 服务端生成一次性取回；**三角色行为断言原样保留**（仅换账号供给方式），修订处脚本内注释标记 `R-M15-6 修订（M15 账号入库）`；修订授权=用户本轮指令（spec §12.11-8）。**m3 修订记录（R-M16-2/R-M16-3，2026-11-19）**：M16 pg_search 落地后，accept-m3 段 B 的 PG 目标环境按 R-M16-2 切 pgsearch 容器（15433），serve 配置不写 `bm25_backend` 键（缺省配置 = 真实缺省 pg_search 主路径——验收缺省行为；tantivy 逃生舱路径由 15432 容器的 cargo 测试矩阵承载）；段 B 追加灾备冒烟（pg_dump → 全新库 restore → serve connect → bm25 命中，M16 Task A 评审 F5 裁定）；跨后端 BM25 断言口径按 R-M16-3 标注为集合级（命中存在性——既有断言本即如此，零断言弱化）；修订处脚本内注释标记 R-M16-2/R-M16-3，修订授权=用户本轮指令（spec §12.12-7）。**m5 评估结论（同轮）：零修订**——sqlite 单后端（R-M5-8），§1 的排序断言属同后端内（R-M16-3 明示允许），实跑全绿原样冻结。**M30 修订记录（R-M30 系，2026-11-22）**：m2/m5/m7 的政策性行为断言随 M30 自动批准政策按 R-M10-5 程序逐 task 修订（m2 审核闭环段改 encode 直批语义〔T1〕；m5 段 2/3 改自动批准 + 等价即并〔T2/T3，段 2 结构性重排——同 tick 对账使两段式抓 episodic 不可达，从 `lt:e:` 提议指针反解原件 id，断言强度不降反增〕；m7 无 audit 行为零改动）；**T6 追加修订（R-M30-5 队列语义 + spec §B4 观测面）**：m2 段 2 的「不进 /review 待审段」断言从全页 grep 收窄为待审段切片——T6 起 /review 增「自动批准（dream）」观测段（`memories.approved` 回放），encode 直批条目的 id 合法出现在该段行链，全页 grep 不可满足；断言意图（不进待审段）不变，修订处脚本内注释标记 `M30-T6 修订（R-M30-5 队列语义 + spec §B4 观测面）`；修订授权=用户 M30 队列指令（spec §12.26）。**accept-m30 新增（M30-T6）**：四管道自动批准 + audit 三分支 + `/review` 观测段全链端到端（encode/upgrade/merge/audit/profile 五路触发，缺省 `[dream]` 参数）。
+1. **`scripts/accept-m1.sh` 永冻结**（用户契约）；accept-m2..m9 与 **accept-m30（M30 新增）** **房冻**——修改须控制器显式授权并记 SDD 账本（R-M10-5 先例唯一例外）。**m9 修订记录（R-M15-6，2026-11-19）**：M15 账号入库移除 `[auth]` 配置段后，accept-m9 段 2/3 的三角色账号供给按 R-M10-5 程序修订——固定 token 预置改为 serve 以 `[server] auth_token` 起 bootstrap 超管 + `POST /api/users` 建号（alice `is_admin=true` / bob / carol），token 服务端生成一次性取回；**三角色行为断言原样保留**（仅换账号供给方式），修订处脚本内注释标记 `R-M15-6 修订（M15 账号入库）`；修订授权=用户本轮指令（spec §12.11-8）。**m3 修订记录（R-M16-2/R-M16-3，2026-11-19）**：M16 pg_search 落地后，accept-m3 段 B 的 PG 目标环境按 R-M16-2 切 pgsearch 容器（15433），serve 配置不写 `bm25_backend` 键（缺省配置 = 真实缺省 pg_search 主路径——验收缺省行为；tantivy 逃生舱路径由 15432 容器的 cargo 测试矩阵承载）；段 B 追加灾备冒烟（pg_dump → 全新库 restore → serve connect → bm25 命中，M16 Task A 评审 F5 裁定）；跨后端 BM25 断言口径按 R-M16-3 标注为集合级（命中存在性——既有断言本即如此，零断言弱化）；修订处脚本内注释标记 R-M16-2/R-M16-3，修订授权=用户本轮指令（spec §12.12-7）。**m5 评估结论（同轮）：零修订**——sqlite 单后端（R-M5-8），§1 的排序断言属同后端内（R-M16-3 明示允许），实跑全绿原样冻结。**M30 修订记录（R-M30 系，2026-11-22）**：m2/m5/m7 的政策性行为断言随 M30 自动批准政策按 R-M10-5 程序逐 task 修订（m2 审核闭环段改 encode 直批语义〔T1〕；m5 段 2/3 改自动批准 + 等价即并〔T2/T3，段 2 结构性重排——同 tick 对账使两段式抓 episodic 不可达，从 `lt:e:` 提议指针反解原件 id，断言强度不降反增〕；m7 无 audit 行为零改动）；**T6 追加修订（R-M30-5 队列语义 + spec §B4 观测面）**：m2 段 2 的「不进 /review 待审段」断言从全页 grep 收窄为待审段切片——T6 起 /review 增「自动批准（dream）」观测段（`memories.approved` 回放），encode 直批条目的 id 合法出现在该段行链，全页 grep 不可满足；断言意图（不进待审段）不变，修订处脚本内注释标记 `M30-T6 修订（R-M30-5 队列语义 + spec §B4 观测面）`；修订授权=用户 M30 队列指令（spec §12.26）。**accept-m30 新增（M30-T6）**：四管道自动批准 + audit 三分支 + `/review` 观测段全链端到端（encode/upgrade/merge/audit/profile 五路触发，缺省 `[dream]` 参数）。**accept-m31 新增（M31-T4）**：T0 原文回溯全链端到端（REST 双语义端点两代指针 exact/changed/missing 分层 + 400/404 门 + max_chars 钳制；MCP 冒烟五件套 + sources_readable 两态 + mem_source 三态聚合；多用户 owner 门含行级守卫正反对照——sqlite 单后端，无 LLM stub）。
 2. **`config.example.toml` 零生效键**：只许注释（`example_config_effective_keys_frozen` 测试锁定）；sed 目标串 `8420` / `./data` / `interval_secs = 300` 不可触碰。
-3. **MCP wire 稳定**：4 工具签名/参数形状不变（新能力走 REST-only 可选参数——explain、since/until 先例——或 scope 值内语法）。
+3. **MCP wire 稳定**：工具签名/参数形状不变（新能力走 REST-only 可选参数——explain、since/until 先例——或 scope 值内语法）。**M31 修订（spec §A4-3 显式授权，R-M31-4）**：四件套签名不动，新增第五件 `mem_source(id)` 与 `mem_get` 的 additive `sources_readable` 键（flatten 同级单键，旧客户端忽略零漂移）——非破例，是 spec 明示的授权扩展面。
 4. **M1 行为契约**（accept-m1 锁定）：工具语义、save 返回 ULID（stdout 末行）、审核缺省等。
 5. **兼容铁则**：单 token / 无鉴权 + 缺省配置 = 既有行为**零漂移**（全部既有测试 + 七脚本不改照绿是每批门槛）。
 6. `/api/stats` dream 段恒五键（accept-m7 冻结断言）。
@@ -520,7 +521,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 ## 18. 测试与验收体系
 
 - **803 测试通过 / 33 suites + examples 5**（M28 全量实跑全绿；lingtai-cli watch daemon deadline 两例为 M20 起负载敏感用例——高压负载偶发超时台账在案，M28 全量全绿；含 PG 真库参数化等价，M16 起双容器矩阵：`LINGTAI_TEST_PG_DSN` @15432 pgvector 容器承载 tantivy 逃生舱夹具（显式 `bm25_backend="tantivy"`）、`LINGTAI_TEST_PGSEARCH_DSN` @15433 paradedb 容器承载 pg_search 主路径矩阵（集合级跨后端断言 R-M16-3、过滤下推、tiebreak、自愈、门面 e2e），M23/M24 起另有 AGE 容器 `LINGTAI_TEST_AGE_DSN` @15434 与 Neo4j 容器 `LINGTAI_TEST_NEO4J_URI` @17687 承载三图实现等价矩阵（机器级步骤见项目记忆 lingtai-pg-test-env）；M15 起 serve 多用户夹具全部走 DB 建号——bootstrap 超管经 `POST /api/users`，生产同链路，`AuthIdentities::multi` 静态表已退役）；关键性质：双后端逐测试等价、恒等式锁定（explain/recall）、行为级断言（wiremock 请求体/计数、库行级、版本链行数、逐字节输出比对）。
-- **8 个验收脚本**（`scripts/accept-m1..m9.sh` + `accept-m30.sh`〔M30：四管道自动批准 + audit 三分支 + /review 观测面全链〕；m3 挂 `LINGTAI_ACCEPT_PG_DSN`——M16 起指向 pgsearch 容器 @15433（R-M16-2），段 B 含灾备冒烟；其余 sqlite 单后端）端到端锁行为。
+- **9 个验收脚本**（`scripts/accept-m1..m9.sh` + `accept-m30.sh`〔M30：四管道自动批准 + audit 三分支 + /review 观测面全链〕+ `accept-m31.sh`〔M31：T0 原文回溯——REST `/api/transcripts/{id}` 双语义 + MCP mem_source 五件套冒烟 + 多用户 owner 门〕；m3 挂 `LINGTAI_ACCEPT_PG_DSN`——M16 起指向 pgsearch 容器 @15433（R-M16-2），段 B 含灾备冒烟；其余 sqlite 单后端）端到端锁行为。
 - **SDD 流程**（superpowers:subagent-driven-development）：每任务实现者→审查者→修复回合（≤5）→整分支 opus 终审；裁决链（R-XX-N）全部记 `.superpowers/sdd/<plan>/progress.md`——本文档任何条目的"为什么"都在那里。
 - 流程备忘：全量测试跨进程共享 PG 测试库会互 truncate 制造假失败——全量应排队执行。
 
@@ -536,6 +537,8 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 **已知边界**（均有测试或文档锁定，改动需过对应门槛）：over-fetch 截断语义（§6.1）；redact 漏检面（§15.1）；L0 owner 口径与"未经审核"定位（§9）；亚 µs 时间滑窗（§6.3）；PG 不可表示的"sqlite 亚 µs 行 × 亚 µs 下界"组合；reranker 仅 TEI 形状——**已闭合（M26 `[llm.reranker] format` 双形态：缺省 tei 零漂移 / cohere 主流端点）**；transcripts 租户隔离的固有边界（M18）——**default_user 撞名**（配置为具名 owner 同名值如 "alice" 时 owner=default 与 owner=alice 同落 `personal:alice`，audit 反解恒取 default、画像单键后写覆盖——配置撞名，版本链留痕可回滚）与 **/mcp 共享 default 租户**（直挂面无逐请求身份，采集恒落 default，其 rewrite 联动跨库全量命中——直挂面仅超管故撞键面窄，多用户成员采集走 REST；README MCP 治理注明）；**upgrade 跨 scope 聚类——已根治（R-M18-11 → M22 same-scope 聚类门，R-M22-1）**：`cluster_candidates` 候选生成层先按 scope 分桶再桶内聚类（向量路径跨 scope 对不连边、BM25 退化 top-N 只计同 scope 桶内命中），新提议组内恒同 scope、不再经 `majority_scope` 多数裁定落进多数方 personal 库；断新增不溯往——存量 pending 历史 cross-scope 提议不清理（人工批准面仍可处置；`lt:e:` 跨 scope 指针机制本就存在）；单用户部署（全同 scope）零漂移（既有 upgrade 测试不改照绿）；**pg_search 形态（M16，spec §12.12-6/8）**——TopK 两列 (score,id) 下推 0.27.0 不支持（tiebreak 在 Rust 侧）；pdb.jieba 把空格作 token（查询侧必须预分词数组，已内化）；paradedb 每表单 bm25 索引（加列须 DROP+CREATE，过滤列一次配齐）；extversion ≥ 0.25 代际门（旧 API @@@ 不支持，R-M16-6）；并发首连迁移/自愈 CREATE INDEX 竞态 fail-closed 可重试（R-M16-7，根除留 pg_advisory_lock 候选）；跨后端 BM25 分数/排序不逐位可比（R-M16-3 集合级口径 + 三项差异：tantivy title×2 boost / pdb.jieba search_mode 子词召回面 / snippet 无高亮退化——README「跨后端已知差异」节）；**M21 图谱边界**——边 `weight` 消费已闭合（M22 `[search] edge_weight_floor` 门式消费——纯门不缩放；按 weight 缩放贡献仍无 eval 证据，递延矩阵实跑，M12 教训）、类型化边（`kind` 列）递延、link pass 无向量屏障期已处理行每轮重扫（运维：先 embed backfill，README「记忆图谱」节）、图路真基线 eval 矩阵实跑挂人工待办（README 命令链已写明）、「显式图检索」递延已闭合（M23 `/api/graph` + `/graph` 即其消费方——显式图查询走独立查询面，R-M21-3「检索融合路不做结果注入」边界保持不变）。
 
 **远期候选**（按终审排序）：知识图谱记忆（Cognee 式实体关系——M21 已落无类型加权边底座 + M23/M24 图引擎三实现，typed `kind` 列递延）、多模态记忆、`lingtai import`（存量记忆批量导入）、skill/resource 统一上下文包、MCP 会话层每工具身份、stats UI 下钻、gen --all-scopes、迁移外套 pg_advisory_lock 根除并发首连竞态（R-M16-7 候选）、更强嵌入模型选型（A 组实证缺失 gold 双路 top-100 都进不了——嵌入模型召回极限是 r@20 天花板本质路径）。
+
+*M31 收口同步（2026-11-22，T0 原文回溯——指针解析原语下沉 core `tpointer` + REST `GET /api/transcripts/{id}` 双语义端点 + MCP `mem_source` 五件套与 `mem_get` additive `sources_readable` 键，spec §12.27）。*
 
 ---
 
