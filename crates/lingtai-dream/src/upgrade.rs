@@ -53,9 +53,12 @@ use lingtai_core::index::MemFilter;
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewEvent, NewMemory};
 use lingtai_core::redact::redact_text;
+// M31：指针解析原语挪位 core tpointer（dream audit 的 &Memory 形态退役，
+// 入参改 sources 切片——行为零漂移）
+use lingtai_core::tpointer::transcript_id_of;
 use lingtai_core::vector::cosine;
 
-use crate::audit::{session_hint_of, transcript_id_of};
+use crate::audit::session_hint_of;
 use crate::encode::{is_unreachable, search_text, strip_code_fence};
 
 /// 升级级 system prompt（中文常量；输出形状 brief M5-T2 指定，勿改动措辞）。
@@ -155,7 +158,7 @@ pub async fn upgrade_pass(
     let window = lt.store.recent_active_episodic(limit).await?;
     let mut candidates: Vec<Memory> = Vec::with_capacity(window.len());
     for m in &window {
-        if transcript_id_of(m).is_none() {
+        if transcript_id_of(&m.sources).is_none() {
             tracing::debug!(memory_id = %m.id,
                 "dream upgrade: no transcript pointer behind sources; not eligible");
             continue;
@@ -547,7 +550,7 @@ async fn cross_scene(lt: &Lingtai, cluster: &[Memory]) -> anyhow::Result<bool> {
             sessions.insert(session);
             continue;
         }
-        let Some(id) = transcript_id_of(m) else {
+        let Some(id) = transcript_id_of(&m.sources) else {
             continue;
         };
         if let Some(t) = lt.store.get_transcript(&id).await? {

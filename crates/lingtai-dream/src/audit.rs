@@ -49,8 +49,9 @@ use lingtai_core::Lingtai;
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{Memory, MemoryStatus, NewEvent, NewMemory, TranscriptRecord};
 use lingtai_core::redact::redact_text;
+use lingtai_core::tpointer::{content_hash16, content_pointer_of, transcript_id_of};
 
-use crate::encode::{content_hash16, is_unreachable, strip_code_fence, truncate_chars};
+use crate::encode::{is_unreachable, strip_code_fence, truncate_chars};
 
 /// 纠错级 system prompt（brief M2-5 指定底稿；M30 spec §B2 扩展四值
 /// verdict + 可选 correction，保持既有输出格式约定风格）。
@@ -383,65 +384,18 @@ struct Verdict {
     correction: String,
 }
 
-/// 从 sources 解析首个 `lt:t:<machine>:<date>:<id>` 指针的 transcript id
-/// （最后一个 `:` 之后的段，rsplit 对机器名/日期含 `:` 也稳）。无此类来源
-/// 或 id 段为空（畸形指针）→ None。crate 内共享（upgrade.rs 的跨场景判定
-/// 复用同一指针解析）。
-///
-/// M14（spec §12.10-3）起新格式 source 为
-/// `lt:t:<machine>:<session_id>:<hash16>`——末段是内容哈希而非行 id，回表
-/// 查无行。audit 侧对**旧格式**仍走本函数回表（现状路径不变）；新格式的
-/// 对照原文由 [`resolve_transcript`] 经 [`content_pointer_of`] 哈希门控
-/// 解析；场景归属（session_id）直取指针段，见 [`session_hint_of`]。
-pub(crate) fn transcript_id_of(m: &Memory) -> Option<String> {
-    m.sources
-        .iter()
-        .find(|s| s.starts_with("lt:t:"))
-        .and_then(|s| s.rsplit(':').next())
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-}
-
-/// 末段是否为 M14 内容寻址 hash16 形（16 位 hex；旧格式末段恒为 26 位
-/// ULID——两代生成器口径固定，无交集，判别是格式约定而非启发式）。
-fn is_hash16_segment(s: &str) -> bool {
-    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 /// 从 sources 的首个 `lt:t:` 指针**直取** session_id（新格式专用）：
 /// `lt:t:<machine>:<session_id>:<hash16>` 的倒数第二段。旧格式（末段
 /// 非 hash16 形）→ None（其 session 归属须经 [`transcript_id_of`] 回表，
 /// 由调用方处理）。crate 内共享（upgrade.rs 跨场景资格的判定输入）。
-pub(crate) fn session_hint_of(m: &Memory) -> Option<String> {
-    content_pointer_of(m).map(|(_, session, _)| session.to_string())
-}
-
-/// （M14，R-M14-7）解析新格式内容寻址指针 `(machine, session_id, hash16)`
-/// （借用切片，无分配）：从 `lt:t:` 尾部 rsplit 取末两段（hash16 判别 +
-/// session），余前缀整体为 machine（machine 名含 `:` 也稳——只剥尾两段）。
-/// 旧格式（末段非 hash16 形）/ 无指针 / 空段 / **残形** → None。audit
-/// 哈希门控对照（[`resolve_transcript`]）与 [`session_hint_of`] 共用本
-/// 解析，单点防漂移。
 ///
-/// 残形守卫（Fix R1，审查 F1）：二段形 `lt:t:<非空段>:<hash16>`（漏
-/// session 段）session 守卫拦不住（首段非空、hash16 合法），剥尾两段的
-/// 减数超余长——usize 减法下溢会 panic（sources 是无校验输入，agent 手写
-/// 漏段是现实误形）。`checked_sub` 链式 `?` 让一切余长不足的形状统一
-/// 优雅返回 None（audit 回落旧格式回表路径、upgrade 无场景证据，两侧
-/// 均跳过不炸管线）。
-pub(crate) fn content_pointer_of(m: &Memory) -> Option<(&str, &str, &str)> {
-    let src = m.sources.iter().find(|s| s.starts_with("lt:t:"))?;
-    let rest = &src["lt:t:".len()..];
-    let mut parts = rest.rsplit(':');
-    let hash = parts.next()?;
-    let session = parts.next()?;
-    if !is_hash16_segment(hash) || session.is_empty() {
-        return None;
-    }
-    // 剥掉末两段（hash + session）与两个分隔符，余下整体是 machine；
-    // 余长不足（二段残形缺 machine 段）→ checked_sub None 优雅拒绝
-    let machine = &rest[..rest.len().checked_sub(session.len() + hash.len() + 2)?];
-    (!machine.is_empty()).then_some((machine, session, hash))
+/// M31（spec §A4）起指针解析原语本体挪位 [`lingtai_core::tpointer`]
+/// （`content_pointer_of` / `transcript_id_of` / `is_hash16_segment` /
+/// `content_hash16`——serve/mcp 读端点共用同一解析，单点防漂移；原语
+/// 单测随迁 core 侧）；本函数保留为 `&Memory` 适配层，内部改调 core
+/// 原语（行为零漂移——dream 侧集成测试零改动全绿即证）。
+pub(crate) fn session_hint_of(m: &Memory) -> Option<String> {
+    content_pointer_of(&m.sources).map(|(_, session, _)| session.to_string())
 }
 
 /// （M18，R-M18-5 + T3 评审 Important 1）从记忆 scope 反解捕获者 owner——
@@ -483,12 +437,16 @@ enum Resolved {
 ///   （`lt:t:<machine>:<date>:<id>` 现状路径；行 id 全局唯一，无需 owner）。
 ///
 /// NoTranscript / NonPersonalScope 一律由调用方分桶计数跳过。
+///
+/// M31（spec §A4）起三原语（`content_pointer_of` / `transcript_id_of` /
+/// `content_hash16`）挪位 [`lingtai_core::tpointer`]，本品改调 core 引用
+/// ——对照语义与 filter 行为逐字节保留（指针入参经 `&m.sources` 适配）。
 async fn resolve_transcript(
     lt: &Lingtai,
     m: &Memory,
     default_user: &str,
 ) -> anyhow::Result<Resolved> {
-    if let Some((machine, session, hash)) = content_pointer_of(m) {
+    if let Some((machine, session, hash)) = content_pointer_of(&m.sources) {
         // M18 Task 3（R-M18-5）：owner 从记忆 scope personal:<owner> 反解
         //（Task 1 的"暂恒 default"零漂移口径到此退役）
         let Some(owner) = owner_of_scope(m, default_user) else {
@@ -503,7 +461,7 @@ async fn resolve_transcript(
             .filter(|r| content_hash16(&r.content) == hash)
             .map_or(Resolved::NoTranscript, Resolved::Row));
     }
-    match transcript_id_of(m) {
+    match transcript_id_of(&m.sources) {
         Some(id) => Ok(lt
             .store
             .get_transcript(&id)
@@ -574,27 +532,10 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn transcript_id_takes_first_lt_t_pointer_last_segment() {
-        let m = mem_with_sources(&[
-            "lt:file:notes/x.md",
-            "lt:t:mac-1:2026-11-15:01jdz0aaaaaaaaaaaaaaaaaaaaaa",
-            "lt:t:mac-2:2026-11-16:01jdz0bbbbbbbbbbbbbbbbbbbbbb",
-        ]);
-        assert_eq!(
-            transcript_id_of(&m).as_deref(),
-            Some("01jdz0aaaaaaaaaaaaaaaaaaaaaa"),
-            "取首个 lt:t: 指针的 id 段"
-        );
-        // 无 lt:t: 指针 → None
-        assert_eq!(transcript_id_of(&mem_with_sources(&["lt:file:x.md"])), None);
-        assert_eq!(transcript_id_of(&mem_with_sources(&[])), None);
-        // 畸形指针（id 段为空）→ None
-        assert_eq!(transcript_id_of(&mem_with_sources(&["lt:t:"])), None);
-    }
-
     /// （M14，spec §12.10-3）session 直取只对新格式（末段 hash16）生效；
     /// 旧格式（末段 26 位 ULID）→ None（归属走 id 回表）；两代判别无交集。
+    /// M31 起解析原语单测随原语迁 core tpointer，此处钉死 `&Memory`
+    /// 适配层（session_hint_of）不分叉。
     #[test]
     fn session_hint_only_resolves_new_content_addressed_format() {
         // 新格式：session_id 直取倒数第二段
@@ -618,64 +559,17 @@ mod tests {
         );
     }
 
-    /// （M14，R-M14-7）三段解析：machine/session/hash16 借用直取；旧格式
-    /// （末段 ULID）→ None；machine 含 `:` 只剥尾两段仍稳；空段 → None。
-    #[test]
-    fn content_pointer_parses_three_segments_new_format_only() {
-        let m = mem_with_sources(&["lt:t:mac-1:s-1:0123456789abcdef"]);
-        assert_eq!(
-            content_pointer_of(&m),
-            Some(("mac-1", "s-1", "0123456789abcdef")),
-            "新格式三段直取"
-        );
-        // 跨过非 lt:t: 前导；machine 含 ':' 只剥尾两段
-        let m = mem_with_sources(&["lt:file:x.md", "lt:t:mac:1:s-2:abcdef0123456789"]);
-        assert_eq!(
-            content_pointer_of(&m),
-            Some(("mac:1", "s-2", "abcdef0123456789"))
-        );
-        // 旧格式（末段 26 位 ULID）→ None（走 transcript_id_of 回表路径）
-        let legacy = mem_with_sources(&["lt:t:mac-1:2026-11-15:01jdz0aaaaaaaaaaaaaaaaaaaaaa"]);
-        assert_eq!(content_pointer_of(&legacy), None);
-        // 无指针 / 空段 → None
-        assert_eq!(
-            content_pointer_of(&mem_with_sources(&["lt:file:x.md"])),
-            None
-        );
-        assert_eq!(content_pointer_of(&mem_with_sources(&[])), None);
-        assert_eq!(
-            content_pointer_of(&mem_with_sources(&["lt:t:mac-1::0123456789abcdef"])),
-            None,
-            "空 session → None"
-        );
-        assert_eq!(
-            content_pointer_of(&mem_with_sources(&["lt:t::s-1:0123456789abcdef"])),
-            None,
-            "空 machine → None"
-        );
-    }
-
     /// （Fix R1，审查 F1）二段残形 `lt:t:<非空段>:<hash16>`（漏 session 段，
-    /// machine 段整个缺失——首段被 rsplit 当作 session，剥尾两段的减数超
-    /// 余长）：不得 usize 下溢 panic，优雅返回 None（audit 回落旧格式
-    /// 回表路径查无行跳过、upgrade 无场景证据跳过——两侧到达路径的集成
-    /// 断言见 tests）。F2：空 machine 三段形（`lt:t::s:<hash>`）钉死为
-    /// None（Task A 的 session_hint_of 旧实现对它回 Some——两种都优雅，
-    /// 统一按残形拒绝，测试钉死现行为防漂移）。
+    /// machine 段整个缺失）与 F2 空 machine 三段形经 [`session_hint_of`]
+    /// （内部 content_pointer_of，M31 起在 core tpointer——残形守卫的
+    /// 下溢单测随原语迁 core 侧）均优雅 None——此处钉死适配层不分叉。
     #[test]
-    fn content_pointer_rejects_residual_shapes_without_underflow() {
-        // 二段残形：session 守卫拦不住（首段非空、hash16 合法），
-        // 减法下溢点必须优雅让位
+    fn session_hint_rejects_residual_shapes() {
+        // 二段残形：不得下溢 panic，session 直取同 None
         let residual = mem_with_sources(&["lt:t:onlyseg:0123456789abcdef"]);
-        assert_eq!(
-            content_pointer_of(&residual),
-            None,
-            "二段残形 → None（不得下溢 panic）"
-        );
         assert_eq!(session_hint_of(&residual), None, "session 直取同 None");
         // F2：空 machine 三段形现行为 = None（钉死）
         let empty_machine = mem_with_sources(&["lt:t::s-9:0123456789abcdef"]);
-        assert_eq!(content_pointer_of(&empty_machine), None);
         assert_eq!(session_hint_of(&empty_machine), None);
     }
 
@@ -781,6 +675,6 @@ mod tests {
             t.at.split('T').next().unwrap_or(""),
             t.id
         )];
-        assert_eq!(transcript_id_of(&m).as_deref(), Some(t.id.as_str()));
+        assert_eq!(transcript_id_of(&m.sources).as_deref(), Some(t.id.as_str()));
     }
 }

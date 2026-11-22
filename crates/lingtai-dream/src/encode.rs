@@ -123,14 +123,12 @@ pub fn owner_of_scope_str(scope: &str, default_user: &str) -> Option<String> {
 /// content 的 FNV-1a 64 十六进制（16 位定宽小写；非安全边界——内容寻址
 /// 判重用，与 serve l0 指纹 / 升级级 `ug:` 键同款确定性哈希族，跨进程/
 /// 跨编译版本稳定）。
-pub fn content_hash16(content: &str) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in content.bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{h:016x}")
-}
+///
+/// M31（spec §A4）起本体挪位 [`lingtai_core::tpointer::content_hash16`]
+/// （serve/mcp 读端点共用，实现逐字不动；单测随迁 core 侧）——此处
+/// re-export 保持 `lingtai_dream::encode::content_hash16` 路径兼容
+/// （本文件判重键与 dream 集成测试照旧引用，最小改动形态）。
+pub use lingtai_core::tpointer::content_hash16;
 
 /// 单条 transcript 送 LLM 前的 content 截断上限（chars，按字符边界）。
 const MAX_CONTENT_CHARS: usize = 24_000;
@@ -631,17 +629,6 @@ mod tests {
         assert_eq!(truncate_chars("字字字", 2), "字字");
         assert_eq!(truncate_chars("abc", 10), "abc");
         assert_eq!(truncate_chars("", 5), "");
-    }
-
-    /// FNV-1a 64 标准向量（宽 x 定参；`{h:016x}` 定宽 16 位小写）。
-    #[test]
-    fn content_hash16_fnv1a_vectors() {
-        assert_eq!(content_hash16(""), "cbf29ce484222325");
-        assert_eq!(content_hash16("a"), "af63dc4c8601ec8c");
-        assert_eq!(content_hash16("foobar"), "85944171f73967e8");
-        assert_eq!(content_hash16("会话内容").len(), 16, "定宽 16 hex");
-        // 内容差一字节 → 哈希全变（判重键的内容敏感性）
-        assert_ne!(content_hash16("内容甲"), content_hash16("内容乙"));
     }
 
     /// （M14，R-M14-4）source 内容寻址：`lt:t:<machine>:<session_id>:<hash16>`

@@ -24,6 +24,7 @@ pub mod pg;
 pub mod reasons;
 pub mod redact;
 pub mod sqlite;
+pub mod tpointer;
 pub mod vector;
 
 use std::collections::BTreeMap;
