@@ -15,12 +15,20 @@
 //!    ——seed 事实源于本项目开发会话，语料记忆即其事实源；零命中的
 //!    seed 丢弃 + stderr 计数，不挂悬空 gold）。
 //! 2. **LLM 派生**：sqlite 直读库内记忆（owner=default 单库，无需 serve），
-//!    按模板生成三类 QA：
+//!    按模板生成五类 QA：
 //!    - **temporal**（目标 60）：记忆文本含明确时间表述 → 问「何时/哪天」，
 //!      answer 取记忆文本中的时间表述；
 //!    - **fact**（目标 100）：记忆内容事实问；
 //!    - **cross-topic**（目标 40）：跨记忆主题关联（不同会话来源的两条
-//!      记忆配对），gold = 两源记忆 id。
+//!      记忆配对），gold = 两源记忆 id；
+//!    - **profile**（目标 15，M36）：源 type ∈ {user,feedback} 的高层
+//!      记忆 → 问用户偏好/工作方式/反馈结论（type 过滤扫描天然保证
+//!      gold 限高层——type 路由的正向测试面）；
+//!    - **knowledge**（目标 15，M36）：源 type = semantic 的高层记忆
+//!      → 问项目知识/机制结论。
+//!
+//!    高层两 subset 源量少（库内 user+feedback+semantic 共 20 行）——
+//!    目标 15 但**源尽即止**，缺口记 `SourceExhausted`（如实计数不注水）。
 //!
 //!    生成走 omlx Qwen3.6（OpenAI 兼容 `/v1/chat/completions`，
 //!    enable_thinking=false，temperature 0.2 由 [`ChatClient`] 内建），
@@ -62,7 +70,7 @@
 //! - `LINGTAI_DEVQA_CHAT_MODEL`（缺省 `Qwen3.6-35B-A3B-4bit`）
 //! - `LINGTAI_DEVQA_CHAT_KEY`（**必填**——真实端点密钥不内置缺省，M35
 //!   终审 F-4；缺失即报错指路，同 devlog-bootstrap 的 DEVLOG_LLM_KEY）
-//! - `LINGTAI_DEVQA_LIMIT=N`：小样本模式——三类派生目标各截到 N（seed
+//! - `LINGTAI_DEVQA_LIMIT=N`：小样本模式——五类派生目标各截到 N（seed
 //!   照常全透传），抽检/冒烟用
 //! - `LINGTAI_DEVQA_OFFLINE=1`：跳过 LLM 派生（只 seed 透传 + 镜像），
 //!   无端点环境/CI 冒烟（此模式无需密钥）
@@ -82,11 +90,21 @@ const TARGET_TEMPORAL: usize = 60;
 const TARGET_FACT: usize = 100;
 /// cross-topic 类派生目标数。
 const TARGET_CROSS: usize = 40;
+/// profile 类派生目标数（M36 高层任务面；源尽即止——库内 user+feedback
+/// 源量少于目标，如实计数缺口）。
+const TARGET_PROFILE: usize = 15;
+/// knowledge 类派生目标数（M36 高层任务面；源尽即止——库内 semantic
+/// 源量少于目标）。
+const TARGET_KNOWLEDGE: usize = 15;
 
 /// 子集名（与 seed 文件/报告口径一致）。
 const SUBSET_TEMPORAL: &str = "temporal";
 const SUBSET_FACT: &str = "fact";
 const SUBSET_CROSS: &str = "cross-topic";
+/// M36 高层任务面：问用户偏好/工作方式/反馈结论（源 user+feedback）。
+const SUBSET_PROFILE: &str = "profile";
+/// M36 高层任务面：问项目知识/机制结论（源 semantic）。
+const SUBSET_KNOWLEDGE: &str = "knowledge";
 
 /// 派生候选的正文下限（太短的行问不出可验证问题）。
 const MIN_BODY_CHARS: usize = 30;
@@ -109,11 +127,14 @@ const LLM_RETRIES: usize = 1;
 
 // ---- sqlite 只读镜像 ----
 
-/// 库内一行记忆（镜像 + 派生候选共用视图）。
+/// 库内一行记忆（镜像 + 派生候选共用视图）。`mem_type` = memories.type
+/// 列（M36 高层 subset 的源过滤键；镜像输出不带——dataset wire 形态
+/// 不动）。
 #[derive(Debug, Clone)]
 struct MemRow {
     id: String,
     status: String,
+    mem_type: String,
     title: Option<String>,
     body: String,
     tags: Vec<String>,
@@ -162,7 +183,7 @@ fn load_memories(db: &Path) -> Result<Vec<MemRow>> {
     )
     .with_context(|| format!("只读打开库失败：{}", db.display()))?;
     let mut stmt = conn
-        .prepare("SELECT id, status, title, body, tags, sources FROM memories ORDER BY id")
+        .prepare("SELECT id, status, title, body, tags, sources, type FROM memories ORDER BY id")
         .context("预编译 memories 镜像查询失败")?;
     let rows = stmt
         .query_map([], |r| {
@@ -173,6 +194,7 @@ fn load_memories(db: &Path) -> Result<Vec<MemRow>> {
                 body: r.get(3)?,
                 tags: parse_json_strings(r.get::<_, String>(4)?.as_str()),
                 sources: parse_json_strings(r.get::<_, String>(5)?.as_str()),
+                mem_type: r.get(6)?,
             })
         })
         .context("执行 memories 镜像查询失败")?;
@@ -532,6 +554,38 @@ fn cross_pairs(rows: &[MemRow], want: usize) -> Vec<(MemRow, MemRow)> {
     pairs
 }
 
+// ---- M36 高层任务面 subset（profile/knowledge） ----
+
+/// 高层 subset 的源 type 集：profile 问用户本人（user+feedback 源），
+/// knowledge 问项目知识（semantic 源）；其余 subset 返回 None（不走
+/// type 过滤路径——既有三 subset 的候选池零漂移）。
+fn subset_source_types(subset: &str) -> Option<&'static [&'static str]> {
+    match subset {
+        SUBSET_PROFILE => Some(&["user", "feedback"]),
+        SUBSET_KNOWLEDGE => Some(&["semantic"]),
+        _ => None,
+    }
+}
+
+/// 高层 subset 的派生候选池：`status='active' AND type IN (...)`（brief
+/// 口径——同语句后过滤实现：type 列随镜像 SELECT 一次读入，单快照语义
+/// 不变；比既有 searchable() 更严，pending 也不进）+ 正文下限同既有。
+/// gold = 源 id——type 过滤天然保证 gold 限高层行（M35 发现 gold 面全
+/// episodic，type 路由的正向测试需要 gold 在高层）。
+fn typed_pool(rows: &[MemRow], subset: &str) -> Vec<MemRow> {
+    let Some(types) = subset_source_types(subset) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter(|r| {
+            r.status == "active"
+                && types.contains(&r.mem_type.as_str())
+                && r.body.chars().count() >= MIN_BODY_CHARS
+        })
+        .cloned()
+        .collect()
+}
+
 // ---- LLM 派生 ----
 
 /// LLM 单批输出的一条 QA（id 为批内编号，映射回源记忆）。
@@ -595,6 +649,9 @@ enum Skip {
     /// LLM 编造 M 号——实测「BM25→M1」「精确值断言→M18」均不在 gold
     /// 正文；temporal 是 M35 headline 指标，编造号 3% 噪底不可留）。
     UngroundedMilestone,
+    /// 候选源耗尽的缺口（M36 高层 subset：库内 user+feedback+semantic
+    /// 共 20 行源，目标 15 常打不满——**源尽即止**，缺口如实计数不注水）。
+    SourceExhausted,
     TooLong,
     Redact(&'static str),
 }
@@ -692,6 +749,43 @@ fn plain_brief(row: &MemRow) -> String {
     }
 }
 
+/// 派生任务提示的文案分支（纯函数——单测锁分支文案）：temporal 双模式 /
+/// fact 既有三分支零漂移；M36 增 profile（用户偏好/工作方式/反馈结论）与
+/// knowledge（项目知识/机制结论）两高层分支。
+fn derive_task(subset: &str, order_mode: bool, listing: &str) -> String {
+    if subset == SUBSET_TEMPORAL && !order_mode {
+        format!(
+            "针对下面每条记忆生成一个**时间类**问题：问句必须以「何时/哪一天/哪天/几点/\
+             先做了什么再做了什么」为疑问核心，禁止问端点地址、参数取值等非时间事实；\
+             answer 必须取该记忆文本中明确出现的时间表述（原样或等价简写）：\n\n{listing}"
+        )
+    } else if subset == SUBSET_TEMPORAL {
+        format!(
+            "针对下面每条记忆生成一个**时间/顺序类**问题：问句必须以「发生在哪个里程碑/\
+             哪个阶段/先做了什么再做什么/在什么之前还是之后」为疑问核心，禁止问非时间\
+             事实；answer 取该记忆文本中明确出现的里程碑号（如 M12）、阶段名或先后\
+             表述：\n\n{listing}"
+        )
+    } else if subset == SUBSET_PROFILE {
+        format!(
+            "下面每条记忆都是关于用户本人的高层记忆。基于每条记忆生成一个问用户偏好、\
+             工作方式或反馈结论的问题（如用户习惯用什么工具、偏好怎样的交流或汇报方式、\
+             对某类事项给过什么要求或裁定），answer 为该记忆文本中的简短答案：\n\n{listing}"
+        )
+    } else if subset == SUBSET_KNOWLEDGE {
+        format!(
+            "下面每条记忆都是沉淀的项目知识（semantic 高层记忆）。基于每条记忆生成一个\
+             问项目知识或机制结论的问题（如某机制如何运作、某原则或结论是什么、为什么\
+             这样裁定），answer 为该记忆文本中的简短答案：\n\n{listing}"
+        )
+    } else {
+        format!(
+            "针对下面每条记忆生成一个事实类问题（问记忆中的关键事实：做法/结论/机制/\
+             数字/关系），answer 为该事实的简短答案：\n\n{listing}"
+        )
+    }
+}
+
 /// 一批派生调用（temporal 双模式 / fact）：送 BATCH_MEMORIES 条候选，收
 /// id→QA（附带越界/无法识别编号的条数——计 UnknownId skip，不静默）。
 /// temporal 的 `order_mode`：候选是顺序/里程碑语义（问阶段/先后）而非
@@ -708,25 +802,7 @@ async fn derive_memory_batch(
         .map(|(i, r)| memory_brief(i + 1, r))
         .collect::<Vec<_>>()
         .join("\n\n");
-    let task = if subset == SUBSET_TEMPORAL && !order_mode {
-        format!(
-            "针对下面每条记忆生成一个**时间类**问题：问句必须以「何时/哪一天/哪天/几点/\
-             先做了什么再做了什么」为疑问核心，禁止问端点地址、参数取值等非时间事实；\
-             answer 必须取该记忆文本中明确出现的时间表述（原样或等价简写）：\n\n{listing}"
-        )
-    } else if subset == SUBSET_TEMPORAL {
-        format!(
-            "针对下面每条记忆生成一个**时间/顺序类**问题：问句必须以「发生在哪个里程碑/\
-             哪个阶段/先做了什么再做什么/在什么之前还是之后」为疑问核心，禁止问非时间\
-             事实；answer 取该记忆文本中明确出现的里程碑号（如 M12）、阶段名或先后\
-             表述：\n\n{listing}"
-        )
-    } else {
-        format!(
-            "针对下面每条记忆生成一个事实类问题（问记忆中的关键事实：做法/结论/机制/\
-             数字/关系），answer 为该事实的简短答案：\n\n{listing}"
-        )
-    };
+    let task = derive_task(subset, order_mode, &listing);
     let raw = call_with_retry(client, &task)
         .await
         .map_err(|_| Skip::LlmError)?;
@@ -827,6 +903,15 @@ impl DeriveStats {
     fn skip(&mut self, reason: Skip) {
         *self.skips.entry(reason.key()).or_insert(0) += 1;
     }
+
+    /// 源尽即止的缺口记账（M36 高层 subset 专用：kept < target 的差额
+    /// 记 [`Skip::SourceExhausted`]，达标不记——不与逐条 skip 混淆，
+    /// 差额是「源没了」不是「生成坏了」）。
+    fn record_source_exhaustion(&mut self, kept: usize, target: usize) {
+        if kept < target {
+            *self.skips.entry(Skip::SourceExhausted.key()).or_insert(0) += target - kept;
+        }
+    }
 }
 
 /// 密钥占位符（M35 终审 F-4）：真实端点密钥不再内置缺省——env 缺席时
@@ -871,13 +956,21 @@ fn main() -> Result<()> {
     let limit = std::env::var("LINGTAI_DEVQA_LIMIT")
         .ok()
         .and_then(|s| s.parse::<usize>().ok());
-    let (t_temporal, t_fact, t_cross) = match limit {
+    let (t_temporal, t_fact, t_cross, t_profile, t_knowledge) = match limit {
         Some(n) => (
             n.min(TARGET_TEMPORAL),
             n.min(TARGET_FACT),
             n.min(TARGET_CROSS),
+            n.min(TARGET_PROFILE),
+            n.min(TARGET_KNOWLEDGE),
         ),
-        None => (TARGET_TEMPORAL, TARGET_FACT, TARGET_CROSS),
+        None => (
+            TARGET_TEMPORAL,
+            TARGET_FACT,
+            TARGET_CROSS,
+            TARGET_PROFILE,
+            TARGET_KNOWLEDGE,
+        ),
     };
 
     let rows = load_memories(Path::new(&args[1]))?;
@@ -919,7 +1012,10 @@ fn main() -> Result<()> {
     let mut temporal_stats = DeriveStats::default();
     let mut fact_stats = DeriveStats::default();
     let mut cross_stats = DeriveStats::default();
-    if !offline && (t_temporal > 0 || t_fact > 0 || t_cross > 0) {
+    let mut profile_stats = DeriveStats::default();
+    let mut knowledge_stats = DeriveStats::default();
+    if !offline && (t_temporal > 0 || t_fact > 0 || t_cross > 0 || t_profile > 0 || t_knowledge > 0)
+    {
         let cfg = chat_cfg_from_env();
         ensure_real_key(cfg.api_key.as_deref())?;
         let client = ChatClient::new(&cfg).context("构造派生 chat 客户端失败")?;
@@ -1000,6 +1096,43 @@ fn main() -> Result<()> {
                 &mut cross_stats,
             )
             .await;
+
+            // M36 高层任务面：profile（user+feedback 源）/ knowledge
+            //（semantic 源）——type 过滤池天然保证 gold 限高层（M35 发现
+            // gold 面全 episodic，type 路由的正向测试需要 gold 在高层）。
+            // 源量少（池 < 2× 目标）不 stride 采样——源尽即止，每个源都
+            // 进批；缺口记 SourceExhausted 如实计数不注水。
+            let profile_pool = typed_pool(&rows, SUBSET_PROFILE);
+            let knowledge_pool = typed_pool(&rows, SUBSET_KNOWLEDGE);
+            eprintln!(
+                "high-tier pools: profile {} (user+feedback active) / knowledge {} (semantic active)",
+                profile_pool.len(),
+                knowledge_pool.len()
+            );
+            let kept_profile = derive_memory_kind(
+                &client,
+                SUBSET_PROFILE,
+                false,
+                profile_pool,
+                t_profile,
+                &mut queries,
+                &mut seen,
+                &mut profile_stats,
+            )
+            .await;
+            profile_stats.record_source_exhaustion(kept_profile, t_profile);
+            let kept_knowledge = derive_memory_kind(
+                &client,
+                SUBSET_KNOWLEDGE,
+                false,
+                knowledge_pool,
+                t_knowledge,
+                &mut queries,
+                &mut seen,
+                &mut knowledge_stats,
+            )
+            .await;
+            knowledge_stats.record_source_exhaustion(kept_knowledge, t_knowledge);
         });
     }
 
@@ -1042,6 +1175,8 @@ fn main() -> Result<()> {
         (SUBSET_TEMPORAL, &temporal_stats),
         (SUBSET_FACT, &fact_stats),
         (SUBSET_CROSS, &cross_stats),
+        (SUBSET_PROFILE, &profile_stats),
+        (SUBSET_KNOWLEDGE, &knowledge_stats),
     ] {
         let skips = st
             .skips
@@ -1181,6 +1316,9 @@ mod tests {
         MemRow {
             id: id.to_string(),
             status: status.to_string(),
+            // 语料现实缺省（1342 行里 1322 行 episodic）；type 相关测试用
+            // trow 显式给值
+            mem_type: "episodic".to_string(),
             title: title.map(str::to_string),
             body: body.to_string(),
             tags: vec![],
@@ -1639,6 +1777,126 @@ mod tests {
         assert_eq!(
             r.session_key(),
             "claude-code:015b050c-0480-41f6-9a8e-ff4cd8da57c2"
+        );
+    }
+
+    // ---- M36：高层任务面 subset（profile/knowledge） ----
+
+    /// 带 type 的行构造（M36：MemRow 增 mem_type 列）。
+    fn trow(id: &str, status: &str, mtype: &str, body: &str) -> MemRow {
+        MemRow {
+            mem_type: mtype.to_string(),
+            ..row(id, status, None, body)
+        }
+    }
+
+    /// 源 type 过滤：user/feedback → profile；semantic → knowledge；
+    /// episodic/procedural 不进两 subset；非 active 不进（brief 口径
+    /// `status='active' AND type IN (...)`——比既有 searchable() 严）；
+    /// 正文下限同既有候选池。
+    #[test]
+    fn typed_pool_filters_by_source_type_and_status() {
+        let long = "用户在长任务中要求频繁的进度汇报，偏好短而具体的回复带关键数字。";
+        let rows = vec![
+            trow("u1", "active", "user", long),
+            trow("f1", "active", "feedback", long),
+            trow("s1", "active", "semantic", long),
+            trow("e1", "active", "episodic", long),
+            trow("p1", "active", "procedural", long),
+            trow("u2", "pending", "user", long),
+            trow("f2", "archived", "feedback", long),
+            trow("u3", "active", "user", "太短"),
+        ];
+        let profile = typed_pool(&rows, SUBSET_PROFILE);
+        assert_eq!(
+            profile.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+            vec!["u1", "f1"],
+            "profile 池 = user+feedback 且仅 active"
+        );
+        let knowledge = typed_pool(&rows, SUBSET_KNOWLEDGE);
+        assert_eq!(
+            knowledge.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+            vec!["s1"],
+            "knowledge 池 = semantic 且仅 active"
+        );
+        // 既有 subset 不走 type 过滤路径（候选池另有 searchable() 路径）
+        assert!(typed_pool(&rows, SUBSET_FACT).is_empty());
+    }
+
+    /// 派生模板文案分支：profile 问用户偏好/工作方式/反馈结论，knowledge
+    /// 问项目知识/机制结论；既有三分支文案零漂移（回归锚）。
+    #[test]
+    fn derive_task_prompt_branches_for_high_tier() {
+        let listing = "[1]（标题）记忆正文";
+        let p = derive_task(SUBSET_PROFILE, false, listing);
+        assert!(
+            p.contains("用户偏好") && p.contains("工作方式") && p.contains("反馈"),
+            "profile 模板三要素：{p}"
+        );
+        assert!(p.contains(listing), "任务体带记忆清单");
+        let k = derive_task(SUBSET_KNOWLEDGE, false, listing);
+        assert!(
+            k.contains("项目知识") && k.contains("机制"),
+            "knowledge 模板两要素：{k}"
+        );
+        assert!(derive_task(SUBSET_FACT, false, listing).contains("事实类"));
+        assert!(derive_task(SUBSET_TEMPORAL, false, listing).contains("何时"));
+        assert!(derive_task(SUBSET_TEMPORAL, true, listing).contains("里程碑"));
+    }
+
+    /// 源尽即止计数：缺口记 SourceExhausted（如实计数不注水），达标不记。
+    #[test]
+    fn source_exhaustion_counts_shortfall_only() {
+        let mut st = DeriveStats::default();
+        st.record_source_exhaustion(8, 15);
+        assert_eq!(st.skips.get("SourceExhausted"), Some(&7));
+        st.record_source_exhaustion(15, 15);
+        assert_eq!(st.skips.get("SourceExhausted"), Some(&7), "达标后不再累计");
+        let mut full = DeriveStats::default();
+        full.record_source_exhaustion(15, 15);
+        assert!(
+            !full.skips.contains_key("SourceExhausted"),
+            "达标即无 SourceExhausted 条目"
+        );
+    }
+
+    /// 校验层复用：profile/knowledge 走既有通用路径（单源 60 上限 /
+    /// tantivy 陷阱拦截 / 正常通过面）。
+    #[test]
+    fn validate_derived_generic_path_for_high_tier() {
+        let seen = HashSet::new();
+        assert!(
+            validate_derived(
+                SUBSET_PROFILE,
+                false,
+                "用户偏好用什么代理跑 Bash 命令？",
+                "rtk 代理",
+                "源文",
+                &seen
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            validate_derived(
+                SUBSET_KNOWLEDGE,
+                false,
+                "问？",
+                &"长".repeat(MAX_ANSWER_CHARS + 1),
+                "源文",
+                &seen
+            ),
+            Err(Skip::TooLong)
+        );
+        assert_eq!(
+            validate_derived(
+                SUBSET_PROFILE,
+                false,
+                "lt:t: 指针什么含义？",
+                "transcript 指针",
+                "源文",
+                &seen
+            ),
+            Err(Skip::SyntaxTrap)
         );
     }
 }
