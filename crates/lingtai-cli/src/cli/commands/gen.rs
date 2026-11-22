@@ -11,6 +11,9 @@
 //!   （404/503/请求失败 → 降级省段不阻塞其余段，stderr 一行提示；
 //!   零 transcripts 的空摘要同样无该段——缺省空库输出与 M13 前逐字节
 //!   一致）。**cursor-rules 目标不拉 L0、不加该段**（spec §12.9-2）。
+//!   M32（spec §A1-3）起 semantic 清单按 scope 第三段（project）分组：
+//!   带 project 段的条目落 `## 项目：<project>` 小节（字典序），无段条目
+//!   留规则节原位——全部条目无 project 段时输出逐字节不变（零漂移）。
 //! - cursor-rules：每条一文件 `<out>/lingtai-<id>.md`（frontmatter 仅
 //!   `description` 一键，无 paths 无 triggers）；0 条不建目录。
 //! - 服务端定位与 doctor 同链：`resolve_client`（`LINGTAI_URL` env >
@@ -187,6 +190,8 @@ async fn fetch_l0(http: &reqwest::Client, base: &reqwest::Url) -> Result<L0Summa
 /// agents-md 全文：头部 + 元信息行 + L0 段（可选，M13-TB）+ 规则/流程
 /// 两分节（空节写「（无）」）。`l0` 为 None 或空摘要时**不追加任何字节**
 /// ——与 M13 前的输出逐字节一致（零 transcripts 的零漂移铁则）。
+/// M32（spec §A1-3）起 semantic 清单经 [`semantic_sections`] 按 project
+/// 分组（无 project 条目时同样逐字节不变）。
 pub(crate) fn render_agents_md(
     semantic: &[MemoryDto],
     procedural: &[MemoryDto],
@@ -203,13 +208,57 @@ pub(crate) fn render_agents_md(
     if let Some(summary) = l0.map(|l| l.summary.trim()).filter(|s| !s.is_empty()) {
         md.push_str(&format!("\n## 最近会话摘要（L0·未经审核）\n\n{summary}\n"));
     }
-    md.push_str(&section("## 规则（semantic）", semantic));
+    md.push_str(&semantic_sections(semantic));
     md.push_str(&section("## 流程（procedural）", procedural));
     md
 }
 
+/// scope 的 project 段（M32，spec §A1-3）：第三段 `split(':').nth(2)`
+/// （`personal:<owner>:<project>` 的 project——与 encode 产侧/upgrade
+/// 继承同一抽取口径）。两段 scope / 空第三段 → None（不分组）。
+fn project_of(scope: &str) -> Option<&str> {
+    let p = scope.split(':').nth(2)?;
+    (!p.is_empty()).then_some(p)
+}
+
+/// semantic 清单 + 项目小节（M32，spec §A1-3）：scope 带第三段 project
+/// 的条目落 `## 项目：<project>` 小节（标题形态沿既有 `## ` 节标题风格；
+/// project 按字典序排小节——确定性，同 project 归并一小节、小节内保持
+/// 列表序），无段条目留 `## 规则（semantic）` 原位。全部条目均无
+/// project 段 → 不追加任何项目小节（输出与 M32 前逐字节一致）；条目
+/// 全落项目小节时规则节写「（无）」（节恒渲染，空节占位惯例）。
+fn semantic_sections(semantic: &[MemoryDto]) -> String {
+    let mut plain: Vec<&MemoryDto> = Vec::new();
+    let mut by_project: std::collections::BTreeMap<&str, Vec<&MemoryDto>> =
+        std::collections::BTreeMap::new();
+    for m in semantic {
+        // M32: 项目分组（spec §A1-3）——scope 第三段决定归属小节
+        match project_of(&m.scope) {
+            Some(p) => by_project.entry(p).or_default().push(m),
+            None => plain.push(m),
+        }
+    }
+    let mut s = section_of("## 规则（semantic）", &plain);
+    for (project, mems) in &by_project {
+        // 标题行归一换行/连续空白（T-B6a 同款防注入：project 段进 `## `
+        // 层级行，原始换行会把后续行"提升"出标题层级伪造正文结构；分组
+        // 键仍取原始段——归一只作用于展示）
+        let display = project.split_whitespace().collect::<Vec<_>>().join(" ");
+        s.push_str(&section_of(&format!("## 项目：{display}"), mems));
+    }
+    s
+}
+
 /// 单分节：标题行 + 各条目（或空节占位「（无）」）；条目间空行分隔。
+/// M32 起分组条目切片是借用聚合（`&[&MemoryDto]`），本体下沉
+/// [`section_of`]；本函数保持 `&[MemoryDto]` 入参（procedural 等整列表
+/// 调用点零漂移）。
 fn section(heading: &str, mems: &[MemoryDto]) -> String {
+    section_of(heading, &mems.iter().collect::<Vec<_>>())
+}
+
+/// [`section`] 的借用聚合内核（M32 semantic 项目分组共用同一渲染形状）。
+fn section_of(heading: &str, mems: &[&MemoryDto]) -> String {
     let mut s = format!("\n{heading}\n");
     if mems.is_empty() {
         s.push_str("\n（无）\n");
@@ -618,6 +667,14 @@ mod tests {
         }
     }
 
+    /// scope 可控的 dto 变体（M32 项目分组测试用——其余字段同 [`dto`]）。
+    fn dto_scope(scope: &str, id: &str, title: Option<&str>, body: &str) -> MemoryDto {
+        MemoryDto {
+            scope: scope.into(),
+            ..dto(id, title, body)
+        }
+    }
+
     #[test]
     fn agents_md_renders_title_fallback_when_no_title() {
         let m = dto(
@@ -660,6 +717,119 @@ mod tests {
         assert!(
             write_cursor_rules(&[bad], &[], dir.path()).is_err(),
             "含路径段的 id 必须被拒（防越出 --out 目录）"
+        );
+    }
+
+    // ---- M32（spec §A1-3）：semantic 清单按 project 分组 ----
+
+    /// 带 project 段（scope 第三段）的条目落 `## 项目：<project>` 小节
+    /// （project 字典序、同 project 归并一小节、小节内保持列表序），无段
+    /// 条目留 `## 规则（semantic）` 原位；流程节不受影响。
+    #[test]
+    fn agents_md_groups_semantic_by_project_sub_scope() {
+        let sem = vec![
+            dto_scope(
+                "personal:hjx",
+                "01AAAAAAAAAAAAAAAAAAAAAAAA",
+                Some("通用规则"),
+                "不带项目段的语义记忆正文。",
+            ),
+            dto_scope(
+                "personal:hjx:lingtai",
+                "01BBBBBBBBBBBBBBBBBBBBBBBB",
+                Some("项目规则一"),
+                "lingtai 项目的语义记忆正文一。",
+            ),
+            dto_scope(
+                "personal:hjx:mcp-gateway",
+                "01CCCCCCCCCCCCCCCCCCCCCCCC",
+                Some("项目规则二"),
+                "mcp-gateway 项目的语义记忆正文。",
+            ),
+            dto_scope(
+                "personal:hjx:lingtai",
+                "01DDDDDDDDDDDDDDDDDDDDDDDD",
+                Some("项目规则三"),
+                "lingtai 项目的语义记忆正文二。",
+            ),
+        ];
+        let md = render_agents_md(&sem, &[], None, None);
+        // M32: 项目分组小节出现（标题形态沿既有 `## ` 节标题风格）
+        assert!(
+            md.contains("## 项目：lingtai"),
+            "缺 lingtai 项目小节：\n{md}"
+        );
+        assert!(
+            md.contains("## 项目：mcp-gateway"),
+            "缺 mcp-gateway 项目小节：\n{md}"
+        );
+        // 无 project 段条目留规则节原位
+        assert!(md.contains("## 规则（semantic）\n\n### 通用规则"), "{md}");
+        // 同 project 归并一小节；小节按 project 字典序（lingtai < mcp-gateway）
+        let sem_at = md.find("## 规则（semantic）").unwrap();
+        let sec_l = md.find("## 项目：lingtai").unwrap();
+        let sec_m = md.find("## 项目：mcp-gateway").unwrap();
+        let p1 = md.find("### 项目规则一").unwrap();
+        let p3 = md.find("### 项目规则三").unwrap();
+        let p2 = md.find("### 项目规则二").unwrap();
+        assert!(
+            sem_at < sec_l && sec_l < p1 && p1 < p3 && p3 < sec_m && sec_m < p2,
+            "规则节 → lingtai 小节（两条归并、列表序）→ mcp-gateway 小节：\n{md}"
+        );
+        // 两段 scope（team:eng 等非 personal 三段形态）第三段缺省 → 不分组
+        let two_seg = dto(
+            "01EEEEEEEEEEEEEEEEEEEEEEEE",
+            Some("两段条目"),
+            "两段 scope 的语义记忆正文。",
+        );
+        let md2 = render_agents_md(std::slice::from_ref(&two_seg), &[], None, None);
+        assert!(md2.contains("### 两段条目"), "{md2}");
+        assert!(
+            !md2.contains("## 项目："),
+            "两段 scope 不产生项目小节：{md2}"
+        );
+
+        // M32: project 段含换行 → 标题行归一为单空格（T-B6a 同款防注入：
+        // 原始换行会把后续行"提升"出标题层级、伪造节标题）
+        let evil = dto_scope(
+            "personal:hjx:bad\n## 伪造节",
+            "01FFFFFFFFFFFFFFFFFFFFFFFF",
+            Some("畸形段"),
+            "scope 第三段含换行的语义记忆正文。",
+        );
+        let md3 = render_agents_md(std::slice::from_ref(&evil), &[], None, None);
+        assert!(md3.contains("## 项目：bad ## 伪造节"), "{md3}");
+        assert!(
+            !md3.contains("## 项目：bad\n"),
+            "标题行内不得残留换行：{md3}"
+        );
+        assert!(!md3.contains("\n## 伪造节"), "不得伪造节标题行：{md3}");
+    }
+
+    /// 零漂移：semantic 条目全部无 project 段 → 输出与 M32 前逐字节一致
+    /// （不追加任何项目小节字节）。
+    #[test]
+    fn agents_md_without_project_scopes_is_byte_identical_to_pre_m32() {
+        let s = dto(
+            "01AAAAAAAAAAAAAAAAAAAAAAAA",
+            Some("规则甲"),
+            "不带项目段的语义记忆正文甲。",
+        );
+        let p = dto(
+            "01BBBBBBBBBBBBBBBBBBBBBBBB",
+            Some("流程乙"),
+            "不带项目段的流程记忆正文乙。",
+        );
+        let md = render_agents_md(&[s], &[p], Some("personal:hjx"), None);
+        // M32: 无 project 段输出逐字节不变
+        assert_eq!(
+            md,
+            "# LingTai Agent Memories\n> scope: personal:hjx ｜ 共 2 条\n\
+             \n## 规则（semantic）\n\n### 规则甲\n\n不带项目段的语义记忆正文甲。\n\
+             \n> 来源: 01AAAAAAAAAAAAAAAAAAAAAAAA\n\
+             \n## 流程（procedural）\n\n### 流程乙\n\n不带项目段的流程记忆正文乙。\n\
+             \n> 来源: 01BBBBBBBBBBBBBBBBBBBBBBBB\n",
+            "无 project 条目时 AGENTS_MD 与 M32 前逐字节一致"
         );
     }
 

@@ -30,7 +30,11 @@
 //!    重复，不升格——场景独立性）。
 //! 5. **LLM 裁决** → upgrade=true：产出 semantic 提议（confidence 0.6
 //!    遥测字段、scope=簇成员多数 scope——M22 same-scope 聚类门后簇内恒同
-//!    scope，多数裁定退化为直取该 scope、sources=全部成员 `lt:e:<id>`）。
+//!    scope，多数裁定退化为直取该 scope；M32（spec §A1-2 升级侧，R-M32-3）
+//!    起继承簇成员的 **project 段**——成员带三段子 scope
+//!    `personal:<owner>:<project>` 时提议落同 project 子 scope、多成员
+//!    project 不一致取字典序最小（确定性）、全无则两段现状
+//!    （[`proposal_scope`]）、sources=全部成员 `lt:e:<id>`）。
 //!    **M30 自动批准生效**（spec §B1，推翻 M5「升级永不自动生效」）：
 //!    提议直接 active + 逐条 `memories.approved` 审计事件（pipeline=
 //!    "upgrade"）+ **同轮对账归档全部簇原件**（提议落库后重入 1 的幂等
@@ -571,7 +575,8 @@ fn build_proposal(cluster: &[Memory], raw: &str) -> anyhow::Result<Option<NewMem
     }
     let m = NewMemory {
         type_: MemoryType::Semantic,
-        scope: majority_scope(cluster),
+        // M32（spec §A1-2 升级侧，R-M32-3）：提议 scope 继承簇成员 project 段
+        scope: proposal_scope(cluster),
         title: p
             .title
             .map(|s| s.trim().to_string())
@@ -605,6 +610,37 @@ fn majority_scope(cluster: &[Memory]) -> String {
         .max_by(|a, b| a.1.0.cmp(&b.1.0).then_with(|| b.1.1.cmp(&a.1.1)))
         .map(|(s, _)| s.to_string())
         .expect("cluster has at least one member")
+}
+
+/// （M32，spec §A1-2 升级侧，R-M32-3）提议 scope 构造——继承簇成员的
+/// **project 段**。spec 字面「upgrade prompt 判 project」不可执行：upgrade
+/// 的输入是记忆簇（成员 title/body）而非 transcript 上下文，LLM 无从判
+/// 项目——继承簇成员（episodic 原件）scope 的第三段（`split(':').nth(2)`，
+/// 与 encode 产侧 [`crate::encode`] 的三段约定同一抽取口径）语义干净：
+/// - 任一成员带 project 段 → 提议落同 project 子 scope；多成员 project
+///   不一致取**字典序最小**（确定性——同簇裁决结果不随成员序/迭代序漂移；
+///   M22 same-scope 聚类门后 `cluster_candidates` 产出的簇内恒同 scope，
+///   不一致仅直调可构造，本分支与 [`majority_scope`] 同款不设防确定性
+///   兜底）。base 取多数 scope 的前两段（owner 段）；
+/// - 成员全无 project 段 → 沿现状两段（[`majority_scope`] 直取，零漂移）。
+fn proposal_scope(cluster: &[Memory]) -> String {
+    let majority = majority_scope(cluster);
+    // project 候选：成员 scope 第三段（空段视作无——`personal:hjx:` 的尾段
+    // 不构成 project）
+    let mut projects: Vec<&str> = cluster
+        .iter()
+        .filter_map(|m| m.scope.split(':').nth(2))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if projects.is_empty() {
+        return majority;
+    }
+    // 字典序最小（确定性；sort_unstable 对 &str 无稳定性顾虑——取最小值
+    // 与重复无关）
+    projects.sort_unstable();
+    // M32: base = 多数 scope 的前两段（owner 段），与选定 project 拼回三段
+    let base = majority.split(':').take(2).collect::<Vec<_>>().join(":");
+    format!("{base}:{}", projects[0])
 }
 
 /// 极简并查集（union 恒把大根挂小根 → 根 = 连通分量最小索引，簇序确定）。
@@ -743,6 +779,67 @@ mod tests {
             mem("personal:hjx", "01d"),
         ];
         assert_eq!(majority_scope(&tie), "team:eng");
+    }
+
+    /// （M32，spec §A1-2 升级侧 / R-M32-3）簇成员带子 scope → 提议继承：
+    /// `personal:<owner>:<project>` 簇的 semantic 提议落同 project 三段子
+    /// scope（不丢 project 段回落两段）。
+    #[test]
+    fn build_proposal_inherits_cluster_project_sub_scope() {
+        let cluster = vec![
+            mem("personal:hjx:lingtai", "01a"),
+            mem("personal:hjx:lingtai", "01b"),
+        ];
+        let m = build_proposal(
+            &cluster,
+            r#"{"upgrade":true,"title":"连接池规则","body":"数据库连接耗尽时部署 pgbouncer 连接池中间件缓解。"}"#,
+        )
+        .unwrap()
+        .unwrap();
+        // M32: upgrade 继承簇成员 project 段（R-M32-3——upgrade 输入是记忆
+        // 簇非 transcript 上下文，spec 字面「upgrade prompt 判 project」不可
+        // 执行，继承语义干净）
+        assert_eq!(m.scope, "personal:hjx:lingtai");
+    }
+
+    /// （M32）混合 project → 字典序最小（确定性）：同簇成员 project 不一致
+    /// （仅直调可构造——M22 same-scope 聚类门后 `cluster_candidates` 产出的
+    /// 簇内恒同 scope；本规则是 `build_proposal` 的确定性兜底，与
+    /// `majority_scope` 同款不设防）时提议落字典序最小的 project 子 scope，
+    /// 结果与成员序无关。
+    #[test]
+    fn build_proposal_mixed_projects_takes_lexicographic_min() {
+        let verdict =
+            r#"{"upgrade":true,"body":"数据库连接耗尽时部署 pgbouncer 连接池中间件缓解。"}"#;
+        let forward = vec![
+            mem("personal:hjx:beta", "01a"),
+            mem("personal:hjx:alpha", "01b"),
+            mem("personal:hjx", "01c"),
+        ];
+        // M32: 混合 project 取字典序最小（alpha < beta）
+        let a = build_proposal(&forward, verdict).unwrap().unwrap();
+        assert_eq!(a.scope, "personal:hjx:alpha");
+
+        // 确定性：与成员（窗口）序无关——字典序最小不随输入序漂移
+        let mut reversed = forward.clone();
+        reversed.reverse();
+        let b = build_proposal(&reversed, verdict).unwrap().unwrap();
+        assert_eq!(b.scope, "personal:hjx:alpha");
+    }
+
+    /// （M32）成员全无 project 段 → 沿现状两段（多数 scope，M22 门后退化为
+    /// 直取；零漂移——存量部署与既有测试行为不变）。
+    #[test]
+    fn build_proposal_without_project_keeps_two_segment_scope() {
+        let cluster = vec![mem("personal:hjx", "01a"), mem("personal:hjx", "01b")];
+        let m = build_proposal(
+            &cluster,
+            r#"{"upgrade":true,"body":"数据库连接耗尽时部署 pgbouncer 连接池中间件缓解。"}"#,
+        )
+        .unwrap()
+        .unwrap();
+        // M32: 无 project 段零漂移（两段现状）
+        assert_eq!(m.scope, "personal:hjx");
     }
 
     #[test]

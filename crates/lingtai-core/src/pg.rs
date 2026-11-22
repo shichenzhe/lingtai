@@ -6210,6 +6210,10 @@ mod dual_tests {
                 // bob 的项目子树（bob 应可见）、carol 的项目子树（bob 不可见）
                 "personal:bob:lingtai",
                 "personal:carol:lingtai",
+                // M32: T1 评审 Minor-1——前缀同名 owner 冒号定界：
+                // personal:bob2 是独立 owner 的库而非 personal:bob 的
+                // 子 scope，bob 不得因前缀相等误见
+                "personal:bob2",
                 "team:x",
                 "team:ops",
             ];
@@ -6246,6 +6250,12 @@ mod dual_tests {
                 !got.contains(&"personal:carol:lingtai"),
                 "[{name}] 无行他人项目子 scope 不可见"
             );
+            // M32: T1 评审 Minor-1——冒号定界锁（SQL 谓词与内存版同口径）：
+            // personal:bob2 对 bob 不可见（子段须以 : 分隔，前缀相等不放宽）
+            assert!(
+                !got.contains(&"personal:bob2"),
+                "[{name}] 前缀同名 owner（personal:bob2）不得误入 bob 可见集"
+            );
 
             // 分页精确：limit/offset 窗口在过滤后的行集上取（三页拼回全量）
             let mut paged: Vec<String> = Vec::new();
@@ -6262,7 +6272,8 @@ mod dual_tests {
 
             // SQL 谓词 vs 内存版逐行一致（R-M10-1 语义统一）
             let everything = b.list_memories(None, None, None, 100, 0).await.unwrap();
-            assert_eq!(everything.len(), 8, "[{name}] 全量（无过滤）");
+            // M32: 语料入 personal:bob2 → 全量 8 → 9 行（bob 可见集不变）
+            assert_eq!(everything.len(), 9, "[{name}] 全量（无过滤）");
             for m in &everything {
                 assert_eq!(
                     all.iter().any(|v| v.id == m.id),
@@ -6297,7 +6308,7 @@ mod dual_tests {
             );
 
             // 状态过滤与谓词组合（nm 缺省 Pending；Active 集合下仅 team/global
-            // 的 Active 播种……此处用 Pending 全量核对：8 行全 Pending）
+            // 的 Active 播种……此处用 Pending 全量核对：9 行全 Pending）
             let pending = b
                 .list_memories_visible(None, Some(&MemoryStatus::Pending), None, &view, 100, 0)
                 .await

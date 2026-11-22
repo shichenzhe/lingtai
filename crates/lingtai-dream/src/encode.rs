@@ -173,8 +173,11 @@ struct RawItem {
     tags: Vec<String>,
     /// M32（spec §A1-2）：LLM 从 transcript 判断的当前项目名（slug）；
     /// 合法性防呆见 [`valid_project`]（不合法按空处理，不落子 scope）。
+    /// **Option 形**（T1 评审 Minor-3）：LLM 显式回 `"project": null` 时
+    /// String 反序列化失败会拖垮整个 JSON 数组 → parse_fail + 水位推进 =
+    /// 该 transcript 编码永久丢失；Option 化把 null 容忍为缺省。
     #[serde(default)]
-    project: String,
+    project: Option<String>,
 }
 
 /// M32（spec §A1-2）子 scope 项目段合法性：trim 后非空、不含 `:`
@@ -518,7 +521,8 @@ fn parse_items(raw: &str, scope: &str, source: &str) -> anyhow::Result<Vec<NewMe
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         // M32: 项目打标（spec §A1-2）——合法 project 拼 base 成三段子 scope
-        let item_scope = match valid_project(&it.project) {
+        // （null/缺省/非法同落 base 两段：Option 化后 null 容忍为缺省）
+        let item_scope = match it.project.as_deref().and_then(valid_project) {
             Some(p) => format!("{scope}:{p}"),
             None => scope.to_string(),
         };
@@ -742,6 +746,30 @@ mod tests {
         let edge_raw = format!(r#"[{{"body":"统一用 pnpm。","project":"{edge}"}}]"#);
         let items = parse_items(&edge_raw, base, source).unwrap();
         assert_eq!(items[0].scope, format!("{base}:{edge}"));
+    }
+
+    /// （M32，T1 评审 Minor-3 回归）LLM 显式输出 `"project": null` → 容忍
+    /// 为缺省（落 base 两段），不得因 String 反序列化失败拖垮整个 JSON
+    /// 数组 → parse_fail + 水位推进 = 该 transcript 编码永久丢失。
+    #[test]
+    fn parse_items_tolerates_explicit_null_project() {
+        let base = "personal:hjx";
+        let source = "lt:t:mac-1:s-1:01jd";
+        let items =
+            parse_items(r#"[{"body":"统一用 pnpm。","project":null}]"#, base, source).unwrap();
+        // M32: null project 容忍（Option 化）——不丢条、不落子 scope
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].scope, base);
+        // null 与其它条目混排同样整批容忍
+        let items = parse_items(
+            r#"[{"body":"统一用 pnpm。","project":null},{"body":"统一用 pnpm。","project":"lingtai"}]"#,
+            base,
+            source,
+        )
+        .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].scope, base);
+        assert_eq!(items[1].scope, "personal:hjx:lingtai");
     }
 
     /// （M32，R-M32-2）owner_of_scope_str 三段兼容：`personal:<owner>:<project>`
