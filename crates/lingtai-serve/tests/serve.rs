@@ -500,6 +500,23 @@ async fn capture_isolated_by_user_token() {
         .add(mem_of("bob", "bob 分支乙记忆", &"b".repeat(16)))
         .await
         .unwrap();
+    // M32: 项目打标（spec §A1-2，终审 Important-1）——alice 的三段子 scope
+    // 产物（personal:<owner>:<project>，encode 产侧打标起大量产出）：同属
+    // 本人库树，Rewrite 软失效不得漏（精确等值过滤会令 M14 安全网对新
+    // 产线失联）
+    let m_sub = lt
+        .add(NewMemory {
+            type_: MemoryType::User,
+            scope: "personal:alice:lingtai".into(),
+            title: Some("alice 项目子库旧分支记忆".into()),
+            body: "回退前的项目级偏好记忆。".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![format!("lt:t:mac-iso:s-iso:{}", "c".repeat(16))],
+        })
+        .await
+        .unwrap();
 
     // alice Rewrite（非前缀回退）：响应形状冻结 204 无体；只软失效本人库
     let resp = bearer_json(
@@ -518,6 +535,18 @@ async fn capture_isolated_by_user_token() {
         lt.store.get_memory(&ma.id).await.unwrap().unwrap().status,
         MemoryStatus::Conflict,
         "alice 的 Rewrite 软失效本人库记忆"
+    );
+    // M32: 项目打标（spec §A1-2，终审 Important-1）——三段子 scope 产物
+    // 在本人 Rewrite 后同样被软失效置 conflict
+    assert_eq!(
+        lt.store
+            .get_memory(&m_sub.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Conflict,
+        "alice 的 Rewrite 软失效本人项目子树记忆（三段 personal:alice:lingtai）"
     );
     assert_eq!(
         lt.store.get_memory(&mb.id).await.unwrap().unwrap().status,

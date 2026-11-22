@@ -391,16 +391,20 @@ impl Lingtai {
     /// MCP mem_capture 接线面）持 Rewrite 判定不联动——本方法不被触达。
     ///
     /// **M18（spec §12.14）：失效目标按 owner 归属过滤**——具名 owner
-    /// （如 alice/bob）只失效本人 `personal:<owner>` 库的指针命中（记忆
-    /// 归属按 scope 反解，R-M18-5 口径）；`"default"`（未鉴权/单 token 的
-    /// 共享租户）保持 M14 全量前缀命中不变（零漂移锚点：存量部署 owner
-    /// 恒 default，行为逐字节一致）。
+    /// （如 alice/bob）只失效本人 `personal:<owner>` 库**及其项目子树**
+    /// （`personal:<owner>:<project>` 三段，M32 终审 Important-1：encode
+    /// 产侧打标起本人产物可落三段子 scope，精确等值会令其 Rewrite 后不被
+    /// 软失效——M14 安全网对新产线失联，且失联条目仍可被 upgrade 聚类
+    /// 升格传播已改写内容）的指针命中（记忆归属按 scope 反解取首段，
+    /// R-M18-5 口径）；`"default"`（未鉴权/单 token 的共享租户）保持 M14
+    /// 全量前缀命中不变（零漂移锚点：存量部署 owner 恒 default，行为逐
+    /// 字节一致）。
     pub async fn invalidate_transcript_memories(&self, old: &TranscriptRecord) -> Result<usize> {
         // 双查询（BTreeMap 按 id 去重并保 id 升序确定序）
         let exact = crate::model::legacy_transcript_source(old);
         let prefix = format!("lt:t:{}:{}:", old.machine, old.session_id);
         // owner 归属过滤（M18）：default = 共享租户不滤（M14 全量命中）；
-        // 具名 owner 仅本人 personal 库（跨租户指针命中跳过）
+        // 具名 owner 仅本人 personal 库及其项目子树（跨租户指针命中跳过）
         let owner_scope = if old.owner == "default" {
             None
         } else {
@@ -408,10 +412,22 @@ impl Lingtai {
             // 同一映射（core 不 import dream，注释交叉引用防映射漂移）
             Some(format!("personal:{}", old.owner))
         };
+        // M32 终审 Important-1：具名 owner 命中面 = base 精确 ∪ `base:`
+        // 前缀子树（三段 `personal:<owner>:<project>` 产物同属本人库树，
+        // 与 dream encode 判重扩段同款口径）——精确等值会漏软失效；
+        // default（None）不滤，M14 全量命中零漂移
+        let owner_subtree = owner_scope.as_deref().map(|s| format!("{s}:"));
+        let in_owner_tree = |m: &Memory| {
+            match (owner_scope.as_deref(), owner_subtree.as_deref()) {
+                (None, _) => true,
+                (Some(s), Some(sub)) => m.scope == s || m.scope.starts_with(sub),
+                (Some(_), None) => false, // 不可达：subtree 随 owner_scope 派生
+            }
+        };
         let mut targets: BTreeMap<String, Memory> = BTreeMap::new();
         for key in [&exact, &prefix] {
             for m in self.store.memories_by_source_prefix(key).await? {
-                if owner_scope.as_deref().is_some_and(|s| m.scope != s) {
+                if !in_owner_tree(&m) {
                     continue;
                 }
                 targets.insert(m.id.clone(), m);
