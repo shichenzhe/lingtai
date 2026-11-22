@@ -23,8 +23,10 @@
 //! 凭据形态从会话实际出现整理（2026-11-22 全量扫描）：`hd123*pos`
 //! （omlx 推理端点密钥，374 处）、`sk-` 前缀 API key、`Bearer <token>`
 //! 串、postgres/postgresql DSN 密码段（1157 处，保留 scheme+user+host
-//! 结构只抹密码）、AWS AKIA 访问键、JWT 三段。替换后语料仍保留上下文
-//! 结构（DSN → `postgresql://user:***@host`）。
+//! 结构只抹密码；空用户名形态 `://:pass@` 同抹）、AWS AKIA 访问键、
+//! JWT 三段；另有四条零实测命中的保险形态（T2 评审 F6：GitHub PAT /
+//! Slack / GitLab PAT / Google key——语料一旦混入即命中，成本低收益稳）。
+//! 替换后语料仍保留上下文结构（DSN → `postgresql://user:***@host`）。
 //!
 //! ## 切段（窗语义）
 //!
@@ -86,17 +88,43 @@ fn redact_rules() -> Vec<RedactRule> {
             rx: Regex::new(r"\bsk-[A-Za-z0-9_\-]+").unwrap(),
             repl: "sk-***",
         },
-        // Bearer 凭据串（Authorization 头 / 文档示例里的随形密钥）
+        // Bearer 凭据串（Authorization 头 / 文档示例里的随形密钥；字符类
+        // 含 +/=——base64 padding 与 JWT 分隔符在 Bearer 载荷内合法）
         RedactRule {
             name: "bearer",
-            rx: Regex::new(r"(?i)bearer\s+[A-Za-z0-9_\-\.*]{8,}").unwrap(),
+            rx: Regex::new(r"(?i)bearer\s+[A-Za-z0-9_\-\.*+/=]{8,}").unwrap(),
             repl: "Bearer ***",
         },
-        // postgres DSN 密码段（实测 1157 处；保 scheme+user+host 结构只抹密码）
+        // postgres DSN 密码段（实测 1157 处；保 scheme+user+host 结构只抹
+        // 密码；user 段 `*` 量词——空用户名形态 `://:pass@` 同抹）
         RedactRule {
             name: "dsn-password",
-            rx: Regex::new(r"(?i)\b((?:postgres|postgresql)://[^/\s:@]+):([^@\s]+)@").unwrap(),
+            rx: Regex::new(r"(?i)\b((?:postgres|postgresql)://[^/\s:@]*):([^@\s]+)@").unwrap(),
             repl: "$1:***@",
+        },
+        // GitHub PAT（ghp_/gho_/ghu_/ghs_/ghr_ 前缀 + 20 位以上载荷）
+        RedactRule {
+            name: "github-pat",
+            rx: Regex::new(r"gh[pousr]_[A-Za-z0-9]{20,}").unwrap(),
+            repl: "ghp_***",
+        },
+        // Slack token（xoxb-/xoxp-/xoxa-/xoxr-/xoxs- 前缀）
+        RedactRule {
+            name: "slack-token",
+            rx: Regex::new(r"xox[baprs]-[A-Za-z0-9\-]{10,}").unwrap(),
+            repl: "xox-***",
+        },
+        // GitLab PAT（glpat- 前缀）
+        RedactRule {
+            name: "gitlab-pat",
+            rx: Regex::new(r"glpat-[A-Za-z0-9_\-]{20,}").unwrap(),
+            repl: "glpat-***",
+        },
+        // Google API key（AIza 前缀 + 30 位以上载荷）
+        RedactRule {
+            name: "google-key",
+            rx: Regex::new(r"AIza[0-9A-Za-z_\-]{30,}").unwrap(),
+            repl: "AIza***",
         },
         // AWS 访问键 ID（实测 24 处）
         RedactRule {
@@ -464,6 +492,41 @@ not-json-at-all
         assert_eq!(red.hits["dsn-password"], 2);
         assert_eq!(red.hits["aws-akid"], 1);
         assert_eq!(red.hits["jwt"], 1);
+    }
+
+    /// T2 评审 F6：四条保险形态（GitHub PAT / Slack / GitLab PAT /
+    /// Google key）+ DSN 空用户名 + Bearer base64 padding 载荷。
+    #[test]
+    fn redaction_covers_insurance_shapes_and_empty_dsn_user() {
+        let mut red = Redactor::new();
+        let text = "ghp_16C7e42F29RETRO3356f2C0f66B7fd9edB0E3f60A \
+                    xoxb-123456789012-1234567890123-abcdefabcdef \
+                    glpat-AbCdEfGhIjKlMnOpQrStUv \
+                    AIzaSyA1bC2dE3fG4hI5jK6lM7nO8pQ9rS0tU1v \
+                    empty-user postgresql://:secretword@db.internal:5432/x \
+                    base64 Bearer YWJjZGVmZ2hpamtsbW4=";
+        let out = red.scrub(text);
+        assert!(!out.contains("ghp_16C7e42F"), "GitHub PAT 抹除：{out}");
+        assert!(
+            !out.contains("xoxb-123456789012"),
+            "Slack token 抹除：{out}"
+        );
+        assert!(!out.contains("glpat-AbCdEfGh"), "GitLab PAT 抹除：{out}");
+        assert!(!out.contains("AIzaSyA1bC2d"), "Google key 抹除：{out}");
+        assert!(
+            out.contains("postgresql://:***@db.internal:5432/x"),
+            "空用户名 DSN 同抹密码段：{out}"
+        );
+        assert!(
+            !out.contains("YWJjZGVmZ2hpamtsbW4="),
+            "base64 padding 载荷抹除：{out}"
+        );
+        assert_eq!(red.hits["github-pat"], 1);
+        assert_eq!(red.hits["slack-token"], 1);
+        assert_eq!(red.hits["gitlab-pat"], 1);
+        assert_eq!(red.hits["google-key"], 1);
+        assert_eq!(red.hits["dsn-password"], 1);
+        assert_eq!(red.hits["bearer"], 1);
     }
 
     /// 时间窗切：距窗锚 ≥30min 的消息开新窗（即使条数远未满 20）；

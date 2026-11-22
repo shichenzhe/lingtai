@@ -60,6 +60,14 @@ struct TranscriptPayload {
     /// 时间保真透传（窗首消息 timestamp；transcripts.at 是检索时间上下文与
     /// `lt:t:` 指针日期面的事实源，不得取墙钟）。缺键 = None = 服务端墙钟
     /// （既有调用面 wire 形状与行为零漂移）；非法值由门面单点拒绝。
+    ///
+    /// 信任边界（T2 评审 F3）：at 是**只有客户端知道的事实**（事件发生的
+    /// 时刻服务端无从得知——墙钟只知捕获时刻），与 content 同级信任锚：
+    /// 能写 content 的调用方本就能写任意正文，at 不扩大攻击面；当前部署
+    /// 形态 = 单用户 localhost 自举（capture 门 = 本人 personal writer，
+    /// M9-T3），client == owner，无伪造动机面。**多租户开放前应钳制**
+    /// （如拒绝远未来 at 防时间线投毒——近过去允许，历史回填是本特性的
+    /// 存在理由）——递延记档，不在 M35 范围。
     #[serde(default)]
     at: Option<String>,
 }

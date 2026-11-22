@@ -568,3 +568,63 @@ async fn transcript_max_chars_clamps_and_marks_truncated() {
     assert_eq!(body["content"].as_str().unwrap().chars().count(), 10);
     assert_eq!(body["truncated"], true);
 }
+
+// ---- M35（devpipeline Task 2 评审 F7）：capture 可选 at 的 REST wire ----
+
+/// POST /api/capture transcript payload 带 at → 204 且 transcripts.at =
+/// 事件时间（normalize 形）——自举回填时间保真链的 REST 面锁（M35-T1 起
+/// transcripts.at 是检索时间上下文与 lt:t: 指针日期面的事实源）。
+#[tokio::test]
+async fn capture_with_at_persists_event_time() {
+    let data = DataDir::new();
+    let st = state_with(data.path());
+    let lt = st.lt.clone();
+    let app = build_router(st);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/capture")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"kind":"transcript","payload":{"machine":"mac-m35","project":"lingtai","session_id":"s-wire","agent":"claude-code","content":"窗内消息拼接","at":"2026-11-15T10:10:05.016+08:00"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let rows = lt.store.unprocessed_transcripts(None, 10).await.unwrap();
+    assert_eq!(rows.len(), 1, "capture 落一行");
+    assert_eq!(rows[0].session_id, "s-wire");
+    assert_eq!(
+        rows[0].at, "2026-11-15T02:10:05.016000000Z",
+        "at = 事件时间（偏移输入 normalize 成墙钟行同款 UTC Z 形），非服务端墙钟"
+    );
+}
+
+/// 畸形 at → 400 + 底账零写入（fail-closed：不静默回落墙钟——错位时间
+/// 一旦落库不可事后区分于真事件时间，时间保真是 M35 立项目标）。
+#[tokio::test]
+async fn capture_with_malformed_at_is_rejected_400() {
+    let data = DataDir::new();
+    let st = state_with(data.path());
+    let lt = st.lt.clone();
+    let app = build_router(st);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/capture")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"kind":"transcript","payload":{"machine":"mac-m35","project":"lingtai","session_id":"s-wire-bad","agent":"claude-code","content":"内容","at":"not-a-timestamp"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let rows = lt.store.unprocessed_transcripts(None, 10).await.unwrap();
+    assert!(rows.is_empty(), "拒绝路径零写入：{rows:?}");
+}

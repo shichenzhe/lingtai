@@ -809,7 +809,10 @@ async fn list_memories(
 /// （现状零漂移）；请求体任何 owner 字段被 direct.rs 的 payload 反序列化
 /// 忽略（客户端不可声明租户）。M35（devpipeline Task 2）：transcript
 /// payload 可选 `at`（RFC3339）= 事件时间透传（自举回填时间保真——
-/// 缺键仍服务端墙钟，既有调用面零漂移）。
+/// 缺键仍服务端墙钟，既有调用面零漂移）。信任边界（T2 评审 F3）：at 与
+/// content 同级信任锚（事件时刻只有客户端知道，墙钟只知捕获时刻）；当前
+/// 单用户 localhost 自举形态 client == owner 无伪造面，多租户开放前应
+/// 钳制远未来值（递延记档，见 direct.rs TranscriptPayload 注释）。
 async fn capture(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
