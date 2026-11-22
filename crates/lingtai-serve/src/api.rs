@@ -807,7 +807,9 @@ async fn list_memories(
 /// （现状）。M18（spec §12.14，R-M18-1）：transcript 的 owner = 呈递
 /// token 解析出的用户名（单 token 超管恒 "default"），未鉴权 `"default"`
 /// （现状零漂移）；请求体任何 owner 字段被 direct.rs 的 payload 反序列化
-/// 忽略（客户端不可声明租户）。
+/// 忽略（客户端不可声明租户）。M35（devpipeline Task 2）：transcript
+/// payload 可选 `at`（RFC3339）= 事件时间透传（自举回填时间保真——
+/// 缺键仍服务端墙钟，既有调用面零漂移）。
 async fn capture(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,

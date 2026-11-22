@@ -506,6 +506,24 @@ impl Lingtai {
     /// 静默落库产生不可归属的共享行）；Rewrite 软失效联动同 owner 判定
     /// （[`Self::invalidate_transcript_memories`] 按 `t.owner` 归属过滤）。
     pub async fn capture_transcript(&self, t: &NewTranscript) -> Result<TranscriptUpsert> {
+        self.capture_transcript_timed(t, None).await
+    }
+
+    /// （M35，devpipeline Task 2）[`Self::capture_transcript`] 的时间保真
+    /// 形态：`at = Some(RFC3339)` 时以**事件时间**落库（自举回填路径——
+    /// Claude Code 会话 jsonl 窗首消息 timestamp；transcripts.at 自 M35-T1
+    /// 起是检索时间上下文与 `lt:t:` 指针日期面的事实源，回填取墙钟会污染
+    /// 整条时间线，时间保真是本里程碑立项目标）；`None` 时与既有口逐字节
+    /// 一致（服务端墙钟——既有调用面零漂移）。
+    ///
+    /// `at` 解析失败 → `CoreError::Invalid`（fail-closed：不静默回落墙钟
+    /// ——静默回落比报错更危险，错位时间一旦落库不可事后区分）。owner
+    /// 校验 / Rewrite 软失效联动与既有口同源（单实现两形态）。
+    pub async fn capture_transcript_timed(
+        &self,
+        t: &NewTranscript,
+        at: Option<&str>,
+    ) -> Result<TranscriptUpsert> {
         if t.owner.trim().is_empty() {
             return Err(crate::model::CoreError::Invalid(
                 "transcript owner must not be empty; fill it from identity resolution (R-M18-1)"
@@ -513,7 +531,16 @@ impl Lingtai {
             )
             .into());
         }
-        let up = self.store.upsert_transcript_tristate(t).await?;
+        if let Some(a) = at {
+            if chrono::DateTime::parse_from_rfc3339(a).is_err() {
+                return Err(crate::model::CoreError::Invalid(format!(
+                    "transcript at must be RFC3339, got {a:?} \
+                     (event-time fidelity: reject instead of wall-clock fallback)"
+                ))
+                .into());
+            }
+        }
+        let up = self.store.upsert_transcript_tristate_timed(t, at).await?;
         if let Some((old, ReplaceKind::Rewrite)) = &up.replaced {
             if self
                 .invalidate_on_rewrite
@@ -2234,6 +2261,88 @@ mod tests {
         );
     }
 
+    // ---- M35（devpipeline Task 2）：capture 时间保真（显式 at 透传） ----
+
+    /// 自举回填路径核心契约：显式 at（RFC3339，含非 UTC 偏移形态）以
+    /// 事件时间落库（normalize 成既有墙钟行同款 UTC Z 形——`lt:t:` 指针
+    /// 日期面与 T1 检索时间上下文消费零分叉），不取墙钟；同
+    /// (owner, machine, session) 重捕获换 at → upsert 替换行 at 跟新值；
+    /// 非法 at → Invalid 拒绝（fail-closed——时间保真不得静默回落墙钟）。
+    #[tokio::test]
+    async fn capture_transcript_timed_passes_event_time_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let t = || NewTranscript {
+            owner: "default".into(),
+            machine: "mac-m35".into(),
+            project: "lingtai".into(),
+            session_id: "s-m35".into(),
+            agent: "claude-code".into(),
+            content: "窗内消息拼接".into(),
+        };
+        // 非 UTC 偏移输入 → 既有行同款 UTC Z 形（Nanos）
+        let up = lt
+            .capture_transcript_timed(&t(), Some("2026-11-15T10:10:05.016+08:00"))
+            .await
+            .unwrap();
+        assert_eq!(up.record.at, "2026-11-15T02:10:05.016000000Z");
+        assert!(up.replaced.is_none(), "首次写入无旧行");
+        // 重捕获同会话换 at：替换行 at 为新值（墙钟路径的 upsert 语义对
+        // at 同样成立——最新存活行即最新事件时间）
+        let up2 = lt
+            .capture_transcript_timed(&t(), Some("2026-11-16T00:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(up2.record.at, "2026-11-16T00:00:00.000000000Z");
+        let rows = lt.store.unprocessed_transcripts(None, 10).await.unwrap();
+        assert_eq!(rows.len(), 1, "同 (owner,machine,session) upsert 只留一行");
+        assert_eq!(rows[0].at, up2.record.at);
+
+        // 非法 at：拒绝且底账零扰动（行数/行 at 保持拒绝前状态）
+        let err = lt
+            .capture_transcript_timed(&t(), Some("not-a-timestamp"))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("at"),
+            "错误消息应点名 at：{err:#}"
+        );
+        let rows = lt.store.unprocessed_transcripts(None, 10).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].at, up2.record.at, "拒绝路径不写库");
+    }
+
+    /// `None` = 服务端墙钟（既有口行为零漂移——缺省调用面不受 M35 扩展
+    /// 影响）；既有 [`Lingtai::capture_transcript`] 委托同一路径。
+    #[tokio::test]
+    async fn capture_transcript_timed_none_keeps_wall_clock_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let t = NewTranscript {
+            owner: "default".into(),
+            machine: "mac-m35b".into(),
+            project: "lingtai".into(),
+            session_id: "s-m35b".into(),
+            agent: "claude-code".into(),
+            content: "内容".into(),
+        };
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let up = lt.capture_transcript_timed(&t, None).await.unwrap();
+        let parsed = chrono::DateTime::parse_from_rfc3339(&up.record.at).unwrap();
+        assert!(
+            (parsed.timestamp() - before).abs() < 60,
+            "缺省 None 落服务端墙钟（得 {}，基准 {}）",
+            up.record.at,
+            before
+        );
+        // 既有口（无 at 形态）委托同一路径——行为等价由同一 normalize 形状锁定
+        let up2 = lt.capture_transcript(&t).await.unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(&up2.record.at).is_ok());
+    }
+
     // ---- M17：BM25 路查询改写 ----
 
     /// 起 chat 改写 mock：POST */chat/completions 恒回 choices[0].message.content = reply。
@@ -2907,7 +3016,7 @@ mod hybrid_tests {
             .unwrap()
             .iter()
             .filter(|r| r.url.path().ends_with("/rerank"))
-            .map(|r| {
+            .flat_map(|r| {
                 r.body_json::<serde_json::Value>().unwrap()["texts"]
                     .as_array()
                     .unwrap()
@@ -2915,7 +3024,6 @@ mod hybrid_tests {
                     .map(|v| v.as_str().unwrap().to_string())
                     .collect::<Vec<_>>()
             })
-            .flatten()
             .collect()
     }
 

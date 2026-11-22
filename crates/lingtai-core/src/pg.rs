@@ -1321,6 +1321,23 @@ impl StoreBackend for PgStore {
         &self,
         t: &NewTranscript,
     ) -> anyhow::Result<TranscriptUpsert> {
+        self.upsert_transcript_tristate_timed(t, None).await
+    }
+
+    /// （M35，devpipeline Task 2）时间保真形态：`at = Some(RFC3339)` →
+    /// 事件时间落库（timestamptz 列，normalize 到 UTC）；`None` → 墙钟
+    /// （既有行为零漂移）。at 非法 → 报错拒绝（fail-closed，不静默墙钟）。
+    async fn upsert_transcript_tristate_timed(
+        &self,
+        t: &NewTranscript,
+        at: Option<&str>,
+    ) -> anyhow::Result<TranscriptUpsert> {
+        let at_dt = match at {
+            Some(s) => chrono::DateTime::parse_from_rfc3339(s)
+                .map_err(|e| anyhow::anyhow!("invalid transcript at {s:?}: {e}"))?
+                .with_timezone(&Utc),
+            None => Utc::now(),
+        };
         let mut tx = self
             .pool
             .begin()
@@ -1360,7 +1377,7 @@ impl StoreBackend for PgStore {
         .bind(&t.session_id)
         .bind(&t.agent)
         .bind(&t.content)
-        .bind(Utc::now())
+        .bind(at_dt)
         .bind(&t.owner)
         .fetch_one(&mut *tx)
         .await
@@ -3841,6 +3858,60 @@ mod dual_tests {
             };
             let other = b.upsert_transcript_tristate(&other_machine).await.unwrap();
             assert!(other.replaced.is_none(), "[{name}] 联合键含 machine");
+        }
+    }
+
+    // ---- M35（devpipeline Task 2）：时间保真 upsert 双后端等价 ----
+
+    /// 显式 at（RFC3339，含非 UTC 偏移）→ 事件时间落库且两后端行形状
+    /// 逐字节一致（UTC Z 形 Nanos——与墙钟行同款 normalize）；缺省 None
+    /// → 墙钟（RFC3339 可解析即可，值本身不定）；非法 at → 双后端同拒。
+    #[tokio::test]
+    async fn upsert_transcript_timed_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let up = b
+                .upsert_transcript_tristate_timed(
+                    &nt("s-timed", "窗内消息拼接"),
+                    Some("2026-11-15T10:10:05.016+08:00"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                up.record.at, "2026-11-15T02:10:05.016000000Z",
+                "[{name}] 显式 at 以事件时间落库（偏移输入 normalize 到 UTC Z）"
+            );
+            // 重捕获换 at：替换行 at 跟新值（upsert 语义对 at 同样成立）
+            let up2 = b
+                .upsert_transcript_tristate_timed(
+                    &nt("s-timed", "改写"),
+                    Some("2026-11-16T00:00:00Z"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                up2.record.at, "2026-11-16T00:00:00.000000000Z",
+                "[{name}] 替换行 at = 新事件时间"
+            );
+            // 缺省 None → 墙钟（既有路径零漂移）
+            let wall = b
+                .upsert_transcript_tristate_timed(&nt("s-timed-2", "内容"), None)
+                .await
+                .unwrap();
+            assert!(
+                chrono::DateTime::parse_from_rfc3339(&wall.record.at).is_ok(),
+                "[{name}] None 走墙钟仍为 RFC3339：{}",
+                wall.record.at
+            );
+            // 非法 at：fail-closed 拒绝（不静默墙钟）
+            let err = b
+                .upsert_transcript_tristate_timed(&nt("s-timed-3", "内容"), Some("not-a-time"))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("at"),
+                "[{name}] 错误应点名 at：{err:#}"
+            );
         }
     }
 

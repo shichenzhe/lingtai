@@ -34,3 +34,6 @@ tempfile.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 wiremock = "0.6"
+# M35 devpipeline：convert_devlog example 的脱敏正则组（example/test 专用，
+# 主二进制不引入）
+regex.workspace = true

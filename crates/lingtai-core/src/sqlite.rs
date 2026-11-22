@@ -968,9 +968,10 @@ impl SqliteStore {
     /// 写入点（防旧版 Stop hook / PreCompact 期间的重复上传）。
     ///
     /// M14（spec §12.10-1）起为 [`SqliteStore::upsert_transcript_tristate`]
-    /// 弃置 `replaced` 的薄壳（既有调用面零漂移）。
+    /// 弃置 `replaced` 的薄壳（既有调用面零漂移；at 恒墙钟——时间保真
+    /// 走 tristate 本体的 `at` 参数，M35）。
     pub(crate) fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
-        Ok(self.upsert_transcript_tristate(t)?.record)
+        Ok(self.upsert_transcript_tristate(t, None)?.record)
     }
 
     /// （M14，spec §12.10-1）三态形态的 upsert：同事务内先取同
@@ -981,9 +982,18 @@ impl SqliteStore {
     pub(crate) fn upsert_transcript_tristate(
         &self,
         t: &NewTranscript,
+        at: Option<&str>,
     ) -> anyhow::Result<TranscriptUpsert> {
         let id = new_ulid();
-        let at = now_rfc3339();
+        // M35（devpipeline）：显式 at（RFC3339）→ normalize 成墙钟行同款
+        // UTC Z 形（Nanos）；None = 服务端墙钟（既有行为零漂移）
+        let at = match at {
+            Some(s) => chrono::DateTime::parse_from_rfc3339(s)
+                .map_err(|e| anyhow::anyhow!("invalid transcript at {s:?}: {e}"))?
+                .with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            None => now_rfc3339(),
+        };
         let mut conn = self.inner.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let old = tx
@@ -2183,9 +2193,18 @@ impl StoreBackend for SqliteStore {
         &self,
         t: &NewTranscript,
     ) -> anyhow::Result<TranscriptUpsert> {
+        self.upsert_transcript_tristate_timed(t, None).await
+    }
+
+    async fn upsert_transcript_tristate_timed(
+        &self,
+        t: &NewTranscript,
+        at: Option<&str>,
+    ) -> anyhow::Result<TranscriptUpsert> {
         let store = self.clone();
         let t = t.clone();
-        on_blocking_pool(move || store.upsert_transcript_tristate(&t)).await
+        let at = at.map(str::to_string);
+        on_blocking_pool(move || store.upsert_transcript_tristate(&t, at.as_deref())).await
     }
 
     async fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>> {
@@ -3192,12 +3211,16 @@ mod tests {
     fn upsert_transcript_tristate_classifies_replace() {
         let s = tmp_store();
         // 首次上传：无旧行
-        let first = s.upsert_transcript_tristate(&nt("s1", "内容甲")).unwrap();
+        let first = s
+            .upsert_transcript_tristate(&nt("s1", "内容甲"), None)
+            .unwrap();
         assert!(first.replaced.is_none(), "首次上传 replaced = None");
         assert_eq!(first.record.id.len(), 26);
 
         // 同内容重报 → Unchanged；返回的旧记录 = 被替换行本体
-        let same = s.upsert_transcript_tristate(&nt("s1", "内容甲")).unwrap();
+        let same = s
+            .upsert_transcript_tristate(&nt("s1", "内容甲"), None)
+            .unwrap();
         let (old, kind) = same.replaced.expect("同会话重报必有旧行");
         assert_eq!(kind, ReplaceKind::Unchanged);
         assert_eq!(old.id, first.record.id, "旧记录 id = 被删行");
@@ -3207,7 +3230,7 @@ mod tests {
 
         // 恰含前缀（续写）→ Growth
         let grown = s
-            .upsert_transcript_tristate(&nt("s1", "内容甲+续写"))
+            .upsert_transcript_tristate(&nt("s1", "内容甲+续写"), None)
             .unwrap();
         assert_eq!(
             grown.replaced.as_ref().unwrap().1,
@@ -3217,7 +3240,7 @@ mod tests {
 
         // 差一字节（末位改写，非追加）→ Rewrite
         let rewritten = s
-            .upsert_transcript_tristate(&nt("s1", "内容甲+续些"))
+            .upsert_transcript_tristate(&nt("s1", "内容甲+续些"), None)
             .unwrap();
         assert_eq!(
             rewritten.replaced.as_ref().unwrap().1,
@@ -3226,24 +3249,31 @@ mod tests {
         );
 
         // 收缩（回退）→ Rewrite（old 不再是 new 的前缀）
-        let shrunk = s.upsert_transcript_tristate(&nt("s1", "内容")).unwrap();
+        let shrunk = s
+            .upsert_transcript_tristate(&nt("s1", "内容"), None)
+            .unwrap();
         assert_eq!(shrunk.replaced.as_ref().unwrap().1, ReplaceKind::Rewrite);
 
         // 同 session 不同 machine：另一行存在，不构成替换
         let other = s
-            .upsert_transcript_tristate(&NewTranscript {
-                owner: "default".into(),
-                machine: "mac2".into(),
-                project: "p".into(),
-                session_id: "s1".into(),
-                agent: "claude-code".into(),
-                content: "另一机器同会话".into(),
-            })
+            .upsert_transcript_tristate(
+                &NewTranscript {
+                    owner: "default".into(),
+                    machine: "mac2".into(),
+                    project: "p".into(),
+                    session_id: "s1".into(),
+                    agent: "claude-code".into(),
+                    content: "另一机器同会话".into(),
+                },
+                None,
+            )
             .unwrap();
         assert!(other.replaced.is_none(), "(machine, session_id) 联合判重");
 
         // 三态路径后库内仍只留最新一行
-        let latest = s.upsert_transcript_tristate(&nt("s1", "终态")).unwrap();
+        let latest = s
+            .upsert_transcript_tristate(&nt("s1", "终态"), None)
+            .unwrap();
         assert_eq!(transcript_count(&s), 2, "mac1/s1 与 mac2/s1 各一行");
         let got = s.get_transcript(&latest.record.id).unwrap().unwrap();
         assert_eq!(got.content, "终态");

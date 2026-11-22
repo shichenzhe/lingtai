@@ -711,6 +711,26 @@ pub trait StoreBackend: Send + Sync {
         t: &NewTranscript,
     ) -> anyhow::Result<TranscriptUpsert>;
 
+    /// （M35，devpipeline Task 2）时间保真形态的
+    /// [`Self::upsert_transcript_tristate`]：`at = Some(RFC3339)` 时以
+    /// 事件时间落库（自举回填路径——transcripts.at 是 `lt:t:` 指针日期面
+    /// 与 T1 起检索时间上下文的事实源，回填用墙钟会污染整条时间线），
+    /// `None` 时与既有方法逐字节一致（服务端墙钟——既有调用面零漂移）。
+    /// 默认实现只在 `None` 时转发既有方法（真实后端 sqlite/pg 均覆写；
+    /// 测试 mock 转发面继承本缺省不受影响）。
+    async fn upsert_transcript_tristate_timed(
+        &self,
+        t: &NewTranscript,
+        at: Option<&str>,
+    ) -> anyhow::Result<TranscriptUpsert> {
+        match at {
+            None => self.upsert_transcript_tristate(t).await,
+            Some(_) => Err(anyhow::anyhow!(
+                "this backend does not support explicit transcript at"
+            )),
+        }
+    }
+
     /// 按 id 读取转录记录。
     async fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>>;
 

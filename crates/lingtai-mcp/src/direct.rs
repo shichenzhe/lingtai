@@ -56,6 +56,12 @@ struct TranscriptPayload {
     session_id: String,
     agent: String,
     content: String,
+    /// （M35，devpipeline Task 2）可选事件时间（RFC3339）——自举回填路径的
+    /// 时间保真透传（窗首消息 timestamp；transcripts.at 是检索时间上下文与
+    /// `lt:t:` 指针日期面的事实源，不得取墙钟）。缺键 = None = 服务端墙钟
+    /// （既有调用面 wire 形状与行为零漂移）；非法值由门面单点拒绝。
+    #[serde(default)]
+    at: Option<String>,
 }
 
 /// capture 本体（M9-T3 起 actor 参数化）：REST `/api/capture`（有身份模式
@@ -69,6 +75,9 @@ struct TranscriptPayload {
 ///   旧 source 记忆软失效联动（M18：联动按 owner 归属过滤，见门面文档；
 ///   开关随 `Lingtai` 门面走：serve 启动按 `[dream] invalidate_on_rewrite`
 ///   注入，缺省 true，direct 面同语义）；
+///   M35（devpipeline Task 2）起 payload 可选 `at`（RFC3339）= 事件时间
+///   透传（自举回填时间保真；缺省墙钟零漂移——见 [`TranscriptPayload`]
+///   与 [`Lingtai::capture_transcript_timed`]）；
 ///   `owner`（M18，spec §12.14，R-M18-1）是**显式入参**（不反解 actor
 ///   字符串——两概念正交）：REST 面传呈递 token 解析出的用户名（未鉴权
 ///   `"default"`），MCP direct 面恒 `"default"`（该面无身份传播）；
@@ -80,6 +89,8 @@ pub async fn capture_event(lt: &Lingtai, ev: CaptureEvent, actor: &str, owner: &
         let t: TranscriptPayload = serde_json::from_value(ev.payload).map_err(|e| {
             CoreError::Invalid(format!("transcript payload missing/invalid fields: {e}"))
         })?;
+        // M35：可选事件时间先取出（部分移动前借用收口）
+        let at = t.at.clone();
         let nt = NewTranscript {
             // M18（R-M18-1）：owner 只取调用方身份解析结果（显式入参）；
             // 空串由门面 capture_transcript 单点拒绝
@@ -91,7 +102,7 @@ pub async fn capture_event(lt: &Lingtai, ev: CaptureEvent, actor: &str, owner: &
             content: t.content,
         };
         // 服务端去重（M2-2）+ M14 软失效联动（Rewrite 时，capture 两面同径）
-        lt.capture_transcript(&nt).await?;
+        lt.capture_transcript_timed(&nt, at.as_deref()).await?;
     } else {
         let ne = NewEvent {
             kind: ev.kind,
