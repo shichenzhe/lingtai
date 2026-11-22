@@ -84,6 +84,20 @@ pub(crate) const NOTE_SCOPE_WITHOUT_OWNER: &str =
 /// REST 面 transcripts 端点 404 的标注（owner 门/行级守卫拦截——指针
 /// owner 与请求者不一致或所指行不存在，跨租户原文直读不开放）。
 pub(crate) const NOTE_ENDPOINT_404: &str = "回溯端点对该指针回 404：指针 owner 与请求者不一致或所指行不存在（跨租户原文直读不开放），按不可回溯处理";
+/// `lt:e:` 指针无行的 missing 标注（M34，R-M34-1）：语义沿 NOTE_MISSING
+/// 口径——status=missing 是指针解析结果（原件行已不在库中）而非错误，
+/// 与 404 的行不存在/无权限不同义。
+pub(crate) const NOTE_MEMORY_MISSING: &str = "lt:e: 指针所指记忆行已不在库中，无法下钻原件（status=missing 是指针解析结果而非错误，与 404 的行不存在/无权限不同义——调用成功，仅原件缺席）";
+
+/// `lt:e:` 条目 excerpt 截断上限（M34，spec §A4-2 补遗：body 前 200 chars，
+/// 按 UTF-8 字符边界——R-M34-3 概要不递归，Agent 需要全文时对其 id 显式
+/// mem_get 下钻）。
+pub(crate) const MEMORY_EXCERPT_CHARS: usize = 200;
+
+/// body 前 [`MEMORY_EXCERPT_CHARS`] 字符（字符边界截断，不切碎 UTF-8）。
+pub(crate) fn memory_excerpt(body: &str) -> String {
+    body.chars().take(MEMORY_EXCERPT_CHARS).collect()
+}
 
 /// `personal:<owner>` → owner 段（M31 Task 3）：dream encode 侧
 /// `owner_of_scope_str(scope, default_user)` 的轻量等价——MCP 面不持有
@@ -139,22 +153,47 @@ pub struct MemoryBrief {
     pub scope: String,
 }
 
-/// 单个 `lt:t:` 指针的回溯结果（`mem_source` 聚合响应的 sources 元素）：
-/// `{pointer, status, content?, truncated, pointer_hash?, note?}`——
-/// status ∈ exact（原文逐字节在场）/ changed（哈希不等，返回当前最新行 +
-/// 指针哈希 + note）/ missing（无行 / 不可回溯 + note）；exact 无 note、
-/// missing 无 content（键缺席）。
+/// 单个指针的解析结果（`mem_source` 聚合响应的 sources 元素），两形态以
+/// `kind` 区分（M34 R-M34-4 additive）：
+///
+/// - `kind="transcript"`（`lt:t:` 回溯，M31 现状 + additive kind 键）：
+///   `{kind, pointer, status, content?, truncated, pointer_hash?, note?}`——
+///   status ∈ exact（原文逐字节在场）/ changed（哈希不等，返回当前最新行 +
+///   指针哈希 + note）/ missing（无行 / 不可回溯 + note）；exact 无 note、
+///   missing 无 content（键缺席）。
+/// - `kind="memory"`（`lt:e:` 簇指针关联记忆概要，M34 新）：
+///   `{kind, pointer, id, type, title?, status, excerpt}`——status 为原件
+///   **行状态**（pending/active/conflict/archived——archived 亦可达，R-M34-2
+///   溯源语义：M30 升格同轮归档的原件仍可下钻）或 missing（无行 + note，
+///   id/type/title/excerpt 缺席）；excerpt = body 前
+///   [`MEMORY_EXCERPT_CHARS`] 字符。不递归（R-M34-3）：原件自身 sources
+///   不展开，Agent 需要时对其 id 显式 mem_get/mem_source 下钻。
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct SourceEntry {
+    /// 条目形态：`"transcript"`（lt:t: 回溯）| `"memory"`（lt:e: 概要）。
+    pub kind: String,
     pub pointer: String,
+    /// transcript：exact/changed/missing；memory：原件行状态或 missing。
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
-    pub truncated: bool,
+    /// transcript 专有（memory 条目无此键——excerpt 自带 200 chars 上限，
+    /// 无 24k 全文钳制语义）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pointer_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    // ---- kind="memory"（lt:e:）专有键（M34）----
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub type_: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
 }
 
 impl SourceEntry {
@@ -172,12 +211,17 @@ impl SourceEntry {
     ) -> Self {
         let (content, truncated_local) = truncate_content(content);
         Self {
+            kind: "transcript".to_string(),
             pointer: pointer.to_string(),
             status: status.to_string(),
             content: Some(content),
-            truncated: truncated_upstream || truncated_local,
+            truncated: Some(truncated_upstream || truncated_local),
             pointer_hash,
             note: note.map(str::to_string),
+            id: None,
+            type_: None,
+            title: None,
+            excerpt: None,
         }
     }
 
@@ -203,20 +247,63 @@ impl SourceEntry {
 
     pub(crate) fn missing(pointer: &str, note: &'static str) -> Self {
         Self {
+            kind: "transcript".to_string(),
             pointer: pointer.to_string(),
             status: "missing".to_string(),
             content: None,
-            truncated: false,
+            truncated: Some(false),
             pointer_hash: None,
             note: Some(note.to_string()),
+            id: None,
+            type_: None,
+            title: None,
+            excerpt: None,
+        }
+    }
+
+    /// kind="memory"（lt:e:）命中构造：入参为原件行 DTO（direct 面
+    /// `get_memory` / REST 面 `GET /api/memories/{id}` 的应答行——两形态
+    /// 同一投影），excerpt 按 [`memory_excerpt`] 截断。archived 亦经此
+    /// 构造如实透出（R-M34-2）。
+    pub(crate) fn memory(pointer: &str, row: &MemoryDto) -> Self {
+        Self {
+            kind: "memory".to_string(),
+            pointer: pointer.to_string(),
+            status: row.status.clone(),
+            content: None,
+            truncated: None,
+            pointer_hash: None,
+            note: None,
+            id: Some(row.id.clone()),
+            type_: Some(row.type_.clone()),
+            title: row.title.clone(),
+            excerpt: Some(memory_excerpt(&row.body)),
+        }
+    }
+
+    /// kind="memory"（lt:e:）无行构造：missing + note（[`NOTE_MEMORY_MISSING`]）。
+    pub(crate) fn memory_missing(pointer: &str, note: &'static str) -> Self {
+        Self {
+            kind: "memory".to_string(),
+            pointer: pointer.to_string(),
+            status: "missing".to_string(),
+            content: None,
+            truncated: None,
+            pointer_hash: None,
+            note: Some(note.to_string()),
+            id: None,
+            type_: None,
+            title: None,
+            excerpt: None,
         }
     }
 }
 
-/// `mem_source` 的聚合响应：`{memory: {id, title?, type, scope},
-/// sources: [{pointer, status, content?, truncated, pointer_hash?, note?}]}`
-/// （两 backend 同 schema——REST 走 T2 端点聚合、direct 进程内
-/// `resolve_pointer` 聚合）。
+/// `mem_source` 的聚合响应（两 backend 同 schema——REST 走 T2 端点 +
+/// `/api/memories/{id}` 聚合、direct 进程内 `resolve_pointer`/`get_memory`
+/// 聚合）：`{memory: {id, title?, type, scope}, sources: [...]}`——sources
+/// 元素两形态见 [`SourceEntry`]（kind=transcript / kind=memory 混排，
+/// 持有记忆 sources 序保持，非指针 source 不进聚合）。
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct MemorySourceResponse {
     pub memory: MemoryBrief,
@@ -246,10 +333,11 @@ pub trait MemoryBackend: Send + Sync {
     async fn get(&self, id: &str) -> anyhow::Result<Option<MemoryDto>>;
     async fn add(&self, req: AddMemoryRequest) -> anyhow::Result<MemoryDto>;
     async fn capture(&self, ev: CaptureEvent) -> anyhow::Result<()>;
-    /// （M31，spec §A4-2）回溯记忆 sources 里的 `lt:t:` transcript 指针：
-    /// 聚合 [`MemorySourceResponse`]（两代指针分径在 core/端点单点）；
-    /// 记忆不在场 → `Ok(None)`（与 [`MemoryBackend::get`] 的 404 → None
-    /// 契约一致）。
+    /// （M31 spec §A4-2；M34 扩 lt:e:）回溯记忆 sources 里的两类指针：
+    /// `lt:t:` transcript 指针（两代指针分径在 core/端点单点）与 `lt:e:`
+    /// 簇指针（按 id 取关联记忆行，archived 亦可达——R-M34-2；不递归——
+    /// R-M34-3）；聚合 [`MemorySourceResponse`]。记忆不在场 → `Ok(None)`
+    /// （与 [`MemoryBackend::get`] 的 404 → None 契约一致）。
     async fn source(&self, id: &str) -> anyhow::Result<Option<MemorySourceResponse>>;
 }
 
@@ -366,11 +454,12 @@ impl MemServer {
         })))
     }
 
-    /// 回溯记忆 sources 里的 `lt:t:` 指针到 transcript 原文（两代指针分径）；
-    /// changed 附「已非编码时原文」note、missing 附解析语义 note（防误读）。
+    /// 回溯记忆 sources 里的两类指针（M34 起）：`lt:t:` transcript 原文
+    /// （两代指针分径）+ `lt:e:` 簇指针关联记忆概要（archived 原件亦可
+    /// 下钻，不递归）；changed/missing 附防误读 note。
     #[tool(
         name = "mem_source",
-        description = "Trace a memory's `lt:t:` transcript pointers back to their source transcripts (both pointer generations). Input is a memory id. Returns {memory: {id, title?, type, scope}, sources: [{pointer, status, content?, truncated, pointer_hash?, note?}]} — status: exact = verbatim original; changed = content-addressed hash mismatch, the current latest row is returned instead (see note); missing = no transcript row behind the pointer (see note; not an error). Returns null when the memory id is not found."
+        description = "Trace a memory's source pointers. Two pointer kinds: `lt:t:` transcript pointers resolve to source transcript text (both pointer generations); `lt:e:` cluster pointers resolve to the linked memory rows — including archived originals (upgrade archives them in the same round) — as summaries {id, type, title?, status, excerpt (first 200 chars)} you can drill into with mem_get/mem_source. Input is a memory id. Returns {memory: {id, title?, type, scope}, sources: [{kind, pointer, ...}]}. kind=transcript entries carry {status: exact = verbatim original | changed = hash mismatch, current row returned (see note) | missing = no row behind the pointer (see note; not an error), content?, truncated, pointer_hash?, note?}; kind=memory entries carry {id, type, title?, status = the row status (pending|active|conflict|archived) or missing (no row; see note), excerpt}. Returns null when the memory id is not found."
     )]
     async fn mem_source(
         &self,

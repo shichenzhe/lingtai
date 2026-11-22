@@ -9,7 +9,8 @@
 //! M31 起（spec §A4-2）：`source`（mem_source）进程内回溯——记忆行经
 //! `get_memory` 后逐 `lt:t:` 指针 `resolve_pointer`（两代指针分径在 core
 //! 单点），行级 owner 门自查（T2 修复的同款门：direct 面无 HTTP 层守卫
-//! 必须自带）。
+//! 必须自带）。M34 起扩 `lt:e:` 簇指针：`get_memory` 按 id 取关联记忆行
+//! （archived 亦可——R-M34-2）聚合概要条目，不递归（R-M34-3）。
 
 use std::sync::Arc;
 
@@ -23,7 +24,7 @@ use lingtai_core::tpointer::{PointerResolution, resolve_pointer};
 
 use crate::{
     AddMemoryRequest, CaptureEvent, MemoryBackend, MemoryBrief, MemoryDto, MemorySourceResponse,
-    NOTE_MISSING, SourceEntry, non_personal_note, owner_of_scope,
+    NOTE_MEMORY_MISSING, NOTE_MISSING, SourceEntry, non_personal_note, owner_of_scope,
 };
 
 /// 直连 core 的后端。
@@ -166,41 +167,57 @@ impl MemoryBackend for DirectBackend {
         capture_event(&self.lt, ev, "agent", "default").await
     }
 
-    /// （M31，spec §A4-2）mem_source 进程内回溯：`get_memory` → 逐
-    /// `lt:t:` 指针 [`resolve_pointer`]（两代指针分径在 core 单点）。
-    /// **行级门自查**（T2 修复的同款门，direct 面无 HTTP 层守卫必须
+    /// （M31 spec §A4-2；M34 扩 lt:e:）mem_source 进程内解析：
+    /// `get_memory` → 逐指针分径——`lt:t:` 走 [`resolve_pointer`]（两代
+    /// 指针分径在 core 单点）；`lt:e:` 走 `get_memory` 按 id 取关联记忆行
+    /// （M34：archived 亦可——R-M34-2 溯源语义；不递归——R-M34-3 概要；
+    /// scope 无关——记忆行无 owner 分区，与 lt:t: 的 owner 门不同构）；
+    /// 无行 → missing + note。
+    ///
+    /// **lt:t: 行级门自查**（T2 修复的同款门，direct 面无 HTTP 层守卫必须
     /// 自带）：Exact/Changed 的在场行 owner 必须 == 记忆 scope 反解
     /// owner——resolve_pointer 的旧格式/残形回落按行 id 回表不做 owner
     /// 过滤（T1 audit 级合同），不过 → missing 且与解析无行**同文案**
     /// （不区分在场性、不泄漏内容——T2 的 404 统一口径在 direct 面的
     /// 同构）。team 等非个人 scope 无 owner（R-M31-5 递延）→ missing +
-    /// 说明文案，不出回表查询。
+    /// 说明文案，不出回表查询。非 `lt:t:`/`lt:e:` source 不进聚合。
     async fn source(&self, id: &str) -> Result<Option<MemorySourceResponse>> {
         let Some(m) = self.lt.get(id).await? else {
             return Ok(None);
         };
         let owner = owner_of_scope(&m.scope);
         let mut sources = Vec::with_capacity(m.sources.len());
-        for ptr in m.sources.iter().filter(|s| s.starts_with("lt:t:")) {
-            let entry = match owner {
-                Some(owner) => match resolve_pointer(&*self.lt.store, ptr, owner).await? {
-                    PointerResolution::Exact(row) if row.owner == owner => {
-                        SourceEntry::exact(ptr, &row.content, false)
-                    }
-                    PointerResolution::Changed {
-                        current,
-                        pointer_hash,
-                    } if current.owner == owner => {
-                        SourceEntry::changed(ptr, &current.content, false, pointer_hash)
-                    }
-                    // 行级门拦截（他人 owner 行）：与解析无行同 note——
-                    // 不区分不泄漏（越权 ≠ 不存在）
-                    PointerResolution::Exact(_) | PointerResolution::Changed { .. } => {
-                        SourceEntry::missing(ptr, NOTE_MISSING)
-                    }
-                    PointerResolution::Missing => SourceEntry::missing(ptr, NOTE_MISSING),
-                },
-                None => SourceEntry::missing(ptr, non_personal_note(&m.scope)),
+        for ptr in m.sources.iter() {
+            let entry = if ptr.starts_with("lt:t:") {
+                match owner {
+                    Some(owner) => match resolve_pointer(&*self.lt.store, ptr, owner).await? {
+                        PointerResolution::Exact(row) if row.owner == owner => {
+                            SourceEntry::exact(ptr, &row.content, false)
+                        }
+                        PointerResolution::Changed {
+                            current,
+                            pointer_hash,
+                        } if current.owner == owner => {
+                            SourceEntry::changed(ptr, &current.content, false, pointer_hash)
+                        }
+                        // 行级门拦截（他人 owner 行）：与解析无行同 note——
+                        // 不区分不泄漏（越权 ≠ 不存在）
+                        PointerResolution::Exact(_) | PointerResolution::Changed { .. } => {
+                            SourceEntry::missing(ptr, NOTE_MISSING)
+                        }
+                        PointerResolution::Missing => SourceEntry::missing(ptr, NOTE_MISSING),
+                    },
+                    None => SourceEntry::missing(ptr, non_personal_note(&m.scope)),
+                }
+            } else if let Some(tid) = ptr.strip_prefix("lt:e:").filter(|s| !s.is_empty()) {
+                // M34：lt:e: 簇指针——空 id 段（残形）与无行同归 missing。
+                // get_memory 本就不管 status（archived 放行），无需额外改动。
+                match self.lt.get(tid).await? {
+                    Some(row) => SourceEntry::memory(ptr, &to_dto(&row)),
+                    None => SourceEntry::memory_missing(ptr, NOTE_MEMORY_MISSING),
+                }
+            } else {
+                continue;
             };
             sources.push(entry);
         }

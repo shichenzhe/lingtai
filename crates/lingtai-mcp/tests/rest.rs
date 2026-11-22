@@ -267,7 +267,7 @@ async fn rest_mem_source_traces_both_pointer_generations_exact() {
     assert_eq!(r.sources[0].pointer, legacy);
     assert_eq!(r.sources[0].status, "exact");
     assert_eq!(r.sources[0].content.as_deref(), Some("旧格式行的原文"));
-    assert!(!r.sources[0].truncated);
+    assert_eq!(r.sources[0].truncated, Some(false));
     assert_eq!(r.sources[1].pointer, fresh);
     assert_eq!(r.sources[1].status, "exact");
     assert_eq!(r.sources[1].content.as_deref(), Some("新格式行的原文"));
@@ -506,8 +506,9 @@ async fn rest_mem_source_passes_through_endpoint_truncation_flag() {
     let r = b.source("m-big").await.unwrap().unwrap();
     assert_eq!(r.sources[0].status, "exact");
     assert_eq!(r.sources[0].content.as_deref(), Some(cut.as_str()));
-    assert!(
+    assert_eq!(
         r.sources[0].truncated,
+        Some(true),
         "端点截断标记必须透传（恰 24000 字符本地重算不出）"
     );
 }
@@ -574,6 +575,289 @@ async fn rest_mem_get_reports_sources_readable_over_wire() -> anyhow::Result<()>
     server_handle.await??;
     server.verify().await;
     Ok(())
+}
+
+// ---- M34（R-M34-1..4）：mem_source 扩 lt:e: 簇指针（T2→T1 下钻） ----
+
+/// 升格产物形态的持有记忆 JSON：semantic + sources 携指针。
+fn semantic_json(id: &str, sources: &[&str]) -> serde_json::Value {
+    let mut v = mem_json(id, "personal:default", sources);
+    v["type"] = serde_json::json!("semantic");
+    v["title"] = serde_json::json!("T2 语义");
+    v
+}
+
+/// lt:e: 原件行 JSON（GET /api/memories/{id} 的应答——serve get 无 status
+/// 滤，archived 亦 200 放行）。
+fn original_json(id: &str, status: &str, body: &str, title: Option<&str>) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "type": "episodic",
+        "scope": "personal:default",
+        "title": title,
+        "body": body,
+        "confidence": 0.8,
+        "status": status,
+        "tags": [],
+        "sources": [],
+        "modified_at": "2026-11-22T08:00:00Z",
+    })
+}
+
+/// lt:e: 命中 active 原件（rest 形态）：GET /api/memories/{id} 取行 →
+/// kind=memory 条目；excerpt = body 前 200 chars（字符边界）。
+#[tokio::test]
+async fn rest_mem_source_lte_resolves_active_original() {
+    let server = MockServer::start().await;
+    let body: String = "字".repeat(250);
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-34"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(semantic_json(
+            "m-34",
+            &["lt:e:01ACTIVEACTIVEACTIVEACTIVE01"],
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories/01ACTIVEACTIVEACTIVEACTIVE01"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(original_json(
+            "01ACTIVEACTIVEACTIVEACTIVE01",
+            "active",
+            &body,
+            Some("T1 原件"),
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let r = b.source("m-34").await.unwrap().expect("记忆在场");
+    assert_eq!(r.sources.len(), 1);
+    let e = &r.sources[0];
+    assert_eq!(e.kind, "memory");
+    assert_eq!(e.pointer, "lt:e:01ACTIVEACTIVEACTIVEACTIVE01");
+    assert_eq!(e.id.as_deref(), Some("01ACTIVEACTIVEACTIVEACTIVE01"));
+    assert_eq!(e.type_.as_deref(), Some("episodic"));
+    assert_eq!(e.title.as_deref(), Some("T1 原件"));
+    assert_eq!(e.status, "active");
+    let excerpt = e.excerpt.as_deref().unwrap();
+    assert_eq!(excerpt.chars().count(), 200, "excerpt 钳到 200 chars");
+    assert!(excerpt.chars().all(|c| c == '字'), "字符边界不切碎 UTF-8");
+    let v = serde_json::to_value(&r).unwrap();
+    let e = &v["sources"][0];
+    let mut keys: Vec<&str> = e.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "excerpt", "id", "kind", "pointer", "status", "title", "type"
+        ]
+    );
+    server.verify().await;
+}
+
+/// 升格场景（M30 同轮归档）：archived 原件经 GET /api/memories/{id} 仍
+/// 200 放行（R-M34-2）→ status=archived 如实透出。
+#[tokio::test]
+async fn rest_mem_source_lte_resolves_archived_original() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-34a"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(semantic_json(
+            "m-34a",
+            &[
+                "lt:e:01ARCHIVEARCHIVEARCHIVEAR01",
+                "lt:e:01ARCHIVEARCHIVEARCHIVEAR02",
+            ],
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for (id, title) in [
+        ("01ARCHIVEARCHIVEARCHIVEAR01", None),
+        ("01ARCHIVEARCHIVEARCHIVEAR02", Some("乙标题")),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/memories/{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(original_json(
+                id,
+                "archived",
+                "已归档原件的正文。",
+                title,
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let r = b.source("m-34a").await.unwrap().unwrap();
+    assert_eq!(r.sources.len(), 2);
+    for e in &r.sources {
+        assert_eq!(e.kind, "memory");
+        assert_eq!(e.status, "archived", "archived 可达且如实（R-M34-2）");
+        assert!(e.excerpt.is_some());
+    }
+    let v = serde_json::to_value(&r).unwrap();
+    assert!(v["sources"][0].get("title").is_none(), "无 title 键缺席");
+    assert_eq!(v["sources"][1]["title"], "乙标题");
+    server.verify().await;
+}
+
+/// 无行 missing：端点 404 → missing + note（missing≠404 语义说明），
+/// id/excerpt 缺席。
+#[tokio::test]
+async fn rest_mem_source_lte_missing_row_carries_note() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-34m"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(semantic_json("m-34m", &["lt:e:01GONEGONEGONEGONEGONEGO"])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories/01GONEGONEGONEGONEGONEGO"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "error": "memory 01GONEGONEGONEGONEGONEGO not found"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let r = b.source("m-34m").await.unwrap().unwrap();
+    assert_eq!(r.sources.len(), 1);
+    let e = &r.sources[0];
+    assert_eq!(e.kind, "memory");
+    assert_eq!(e.status, "missing");
+    assert!(e.id.is_none() && e.excerpt.is_none());
+    let v = serde_json::to_value(&r).unwrap();
+    let note = v["sources"][0]["note"].as_str().unwrap();
+    assert!(
+        note.contains("missing") && note.contains("而非错误"),
+        "missing note 须显式说明语义: {note}"
+    );
+    let mut keys: Vec<&str> = v["sources"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["kind", "note", "pointer", "status"]);
+    server.verify().await;
+}
+
+/// 混排：lt:t: + lt:e: + 无关 source（chat:）——两类条目齐返、序保持、
+/// 无关不进聚合；lt:e: 条目不递归。
+#[tokio::test]
+async fn rest_mem_source_mixed_kinds_return_both_entries() {
+    let server = MockServer::start().await;
+    let fresh = "lt:t:mac-2:s-2:0123456789abcdef";
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-34x"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(semantic_json(
+            "m-34x",
+            &[fresh, "chat:42", "lt:e:01ORIGORIGORIGORIGORIGORIG"],
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/transcripts/{}", enc(fresh))))
+        .and(query_param("owner", "default"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(transcript_json(
+            "exact",
+            Some("T0 会话原文"),
+            None,
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories/01ORIGORIGORIGORIGORIGORIG"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(original_json(
+            "01ORIGORIGORIGORIGORIGORIG",
+            "active",
+            "T1 原件正文（自身还有下层指针）。",
+            None,
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let r = b.source("m-34x").await.unwrap().unwrap();
+    assert_eq!(r.sources.len(), 2, "chat: 无关 source 不进聚合");
+    assert_eq!(r.sources[0].kind, "transcript");
+    assert_eq!(r.sources[0].status, "exact");
+    assert_eq!(r.sources[0].content.as_deref(), Some("T0 会话原文"));
+    assert_eq!(r.sources[1].kind, "memory");
+    assert_eq!(
+        r.sources[1].id.as_deref(),
+        Some("01ORIGORIGORIGORIGORIGORIG")
+    );
+    assert_eq!(r.sources[1].status, "active");
+    assert!(r.sources[1].content.is_none(), "不递归：无 content 键");
+    server.verify().await;
+}
+
+/// 零漂移（M34 全局约束 + R-M34-4）：无 lt:e: sources 的响应按 additive 后
+/// 新 schema 不变——lt:t: 条目仅多 `kind: "transcript"` 单键。
+#[tokio::test]
+async fn rest_mem_source_lt_t_only_shape_unchanged_except_kind() {
+    let server = MockServer::start().await;
+    let ptr = "lt:t:mac-z:s-z:0123456789abcdef";
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-34z"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(semantic_json("m-34z", &[ptr])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/transcripts/{}", enc(ptr))))
+        .and(query_param("owner", "default"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(transcript_json(
+            "exact",
+            Some("零漂移基线原文"),
+            None,
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let r = b.source("m-34z").await.unwrap().unwrap();
+    assert_eq!(r.sources.len(), 1);
+    let v = serde_json::to_value(&r).unwrap();
+    let e = &v["sources"][0];
+    assert_eq!(e["kind"], "transcript", "additive 单键");
+    let mut keys: Vec<&str> = e.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec!["content", "kind", "pointer", "status", "truncated"]
+    );
+    server.verify().await;
 }
 
 // ---- M8-T2：鉴权 token 注入（Bearer / X-Lingtai-Token 双头） ----

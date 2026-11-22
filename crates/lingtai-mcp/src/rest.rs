@@ -9,14 +9,17 @@
 //!
 //! M31 起（spec §A4-2）：`source`（mem_source）——GET `/api/memories/{id}`
 //! 取行后逐 `lt:t:` 指针 GET `/api/transcripts/{urlencoded 指针}?owner=`
-//! （T2 端点）聚合回溯响应。
+//! （T2 端点）聚合回溯响应。M34 起扩 `lt:e:` 簇指针：GET
+//! `/api/memories/{id}`（既有 mem_get 通道——serve 侧按 id get 无 status
+//! 滤，archived 原件放行）取关联记忆行聚合概要。
 
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 
 use crate::{
     AddMemoryRequest, CaptureEvent, MemoryBackend, MemoryBrief, MemoryDto, MemorySourceResponse,
-    NOTE_ENDPOINT_404, NOTE_MISSING, SourceEntry, non_personal_note, owner_of_scope,
+    NOTE_ENDPOINT_404, NOTE_MEMORY_MISSING, NOTE_MISSING, SourceEntry, non_personal_note,
+    owner_of_scope,
 };
 
 /// REST 后端：`base` 指向 lingtai-serve 根（如 `http://127.0.0.1:8420`）。
@@ -192,17 +195,32 @@ impl RestBackend {
         }
     }
 
-    /// （M31，spec §A4-2）mem_source 聚合：记忆行（既有 mem_get 通道）→
-    /// 逐 `lt:t:` 指针 [`Self::trace_pointer`]。scope 反解 owner
-    /// （`personal:<owner>`——team 等非个人 scope 无 owner，不出回溯 HTTP，
-    /// 指针标 missing + R-M31-5 文案）。非 `lt:t:` source 不进聚合。
+    /// （M31 spec §A4-2；M34 扩 lt:e:）mem_source 聚合：记忆行（既有
+    /// mem_get 通道）→ 逐指针分径——`lt:t:` 走 [`Self::trace_pointer`]
+    /// （scope 反解 owner：`personal:<owner>`——team 等非个人 scope 无
+    /// owner，不出回溯 HTTP，指针标 missing + R-M31-5 文案）；`lt:e:` 走
+    /// [`Self::get`]（GET `/api/memories/{id}`——archived 放行 R-M34-2；
+    /// 404 → None → missing + note；不递归 R-M34-3）。非 `lt:t:`/`lt:e:`
+    /// source 不进聚合。
     async fn source_of(&self, mem: &MemoryDto) -> Result<MemorySourceResponse> {
         let owner = owner_of_scope(&mem.scope);
         let mut sources = Vec::with_capacity(mem.sources.len());
-        for ptr in mem.sources.iter().filter(|s| s.starts_with("lt:t:")) {
-            let entry = match owner {
-                Some(owner) => self.trace_pointer(ptr, owner).await?,
-                None => SourceEntry::missing(ptr, non_personal_note(&mem.scope)),
+        for ptr in mem.sources.iter() {
+            let entry = if ptr.starts_with("lt:t:") {
+                match owner {
+                    Some(owner) => self.trace_pointer(ptr, owner).await?,
+                    None => SourceEntry::missing(ptr, non_personal_note(&mem.scope)),
+                }
+            } else if let Some(tid) = ptr.strip_prefix("lt:e:").filter(|s| !s.is_empty()) {
+                // M34：空 id 段（残形）与 404 无行同归 missing；scope 门
+                // 由 serve 端 get handler 的 reader ACL 承担（403 等其余
+                // 非 2xx 沿模块错误约定硬失败——越权显式呈错不静默折叠）
+                match self.get(tid).await? {
+                    Some(row) => SourceEntry::memory(ptr, &row),
+                    None => SourceEntry::memory_missing(ptr, NOTE_MEMORY_MISSING),
+                }
+            } else {
+                continue;
             };
             sources.push(entry);
         }

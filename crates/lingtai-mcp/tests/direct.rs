@@ -488,7 +488,9 @@ async fn direct_mem_source_traces_both_pointer_generations_exact() {
     for e in &r.sources {
         assert_eq!(e.status, "exact", "{}", e.pointer);
         assert_eq!(e.content.as_deref(), Some(content));
-        assert!(!e.truncated);
+        // M34 起 truncated 为 Option<bool>（memory 条目无此键）——transcript
+        // 条目恒在场
+        assert_eq!(e.truncated, Some(false));
     }
     assert_eq!(r.sources[0].pointer, legacy);
     assert_eq!(r.sources[1].pointer, fresh);
@@ -695,7 +697,244 @@ async fn direct_mem_source_truncates_long_content() {
     let content = r.sources[0].content.as_deref().unwrap();
     assert_eq!(content.chars().count(), 24_000, "钳到 24k 字符");
     assert!(content.chars().all(|c| c == '汉'), "不切碎 UTF-8");
-    assert!(r.sources[0].truncated, "超界必须标 truncated");
+    assert_eq!(r.sources[0].truncated, Some(true), "超界必须标 truncated");
+}
+
+// ---- M34（R-M34-1..4）：mem_source 扩 lt:e: 簇指针（T2→T1 下钻） ----
+
+/// 一条 personal:default 的 active episodic 原件（升格簇成员形态）。
+async fn original(lt: &Lingtai, body: &str, title: Option<&str>) -> lingtai_core::model::Memory {
+    lt.add(NewMemory {
+        type_: MemoryType::Episodic,
+        scope: "personal:default".into(),
+        title: title.map(str::to_string),
+        body: body.into(),
+        confidence: 0.8,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+    })
+    .await
+    .unwrap()
+}
+
+/// 升格产物形态的持有记忆：semantic + sources 携指针（M30 升格同款）。
+async fn upgraded_semantic(b: &DirectBackend, sources: Vec<String>) -> MemoryDto {
+    b.add(AddMemoryRequest {
+        type_: "semantic".into(),
+        body: "升格所得语义记忆正文。".into(),
+        title: Some("T2 语义".into()),
+        scope: Some("personal:default".into()),
+        tags: vec![],
+        sources,
+    })
+    .await
+    .unwrap()
+}
+
+/// lt:e: 命中 active 原件：kind=memory 条目 `{kind, pointer, id, type,
+/// title?, status, excerpt}`——excerpt = body 前 200 chars（字符边界：250 字
+/// CJK 正文钳到恰 200，不切碎 UTF-8）。
+#[tokio::test]
+async fn direct_mem_source_lte_resolves_active_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend {
+        lt: lt.clone(),
+        default_scope: "personal:default".into(),
+    };
+    let body: String = "字".repeat(250);
+    let orig = original(&lt, &body, Some("T1 原件")).await;
+    let m = upgraded_semantic(&b, vec![format!("lt:e:{}", orig.id)]).await;
+
+    let r = b.source(&m.id).await.unwrap().expect("记忆在场");
+    assert_eq!(r.sources.len(), 1);
+    let e = &r.sources[0];
+    assert_eq!(e.kind, "memory");
+    assert_eq!(e.pointer, format!("lt:e:{}", orig.id));
+    assert_eq!(e.id.as_deref(), Some(orig.id.as_str()));
+    assert_eq!(e.type_.as_deref(), Some("episodic"));
+    assert_eq!(e.title.as_deref(), Some("T1 原件"));
+    assert_eq!(e.status, "active", "原件行状态如实透出");
+    let excerpt = e.excerpt.as_deref().unwrap();
+    assert_eq!(excerpt.chars().count(), 200, "excerpt 钳到 200 chars");
+    assert!(
+        excerpt.chars().all(|c| c == '字'),
+        "字符边界截断不切碎 UTF-8"
+    );
+    assert!(e.content.is_none() && e.pointer_hash.is_none() && e.note.is_none());
+    // wire 键集恰为 brief 给定七键（title 在场时）
+    let v = serde_json::to_value(&r).unwrap();
+    let e = &v["sources"][0];
+    let mut keys: Vec<&str> = e.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "excerpt", "id", "kind", "pointer", "status", "title", "type"
+        ]
+    );
+}
+
+/// 升格场景（M30 同轮归档）：semantic 的 lt:e: 指向的 episodic 原件已
+/// archived——仍可达（R-M34-2：溯源语义不受检索可见性限），status 如实。
+#[tokio::test]
+async fn direct_mem_source_lte_resolves_archived_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend {
+        lt: lt.clone(),
+        default_scope: "personal:default".into(),
+    };
+    let a = original(&lt, "原件甲的正文。", None).await;
+    let c = original(&lt, "原件乙的正文。", Some("乙标题")).await;
+    for id in [&a.id, &c.id] {
+        lt.set_status(
+            id,
+            MemoryStatus::Archived,
+            "dream",
+            "upgrade cluster archived",
+        )
+        .await
+        .unwrap();
+    }
+    let m = upgraded_semantic(&b, vec![format!("lt:e:{}", a.id), format!("lt:e:{}", c.id)]).await;
+
+    let r = b.source(&m.id).await.unwrap().unwrap();
+    assert_eq!(r.sources.len(), 2);
+    for e in &r.sources {
+        assert_eq!(e.kind, "memory");
+        assert_eq!(
+            e.status, "archived",
+            "archived 原件可达（R-M34-2 溯源语义），状态如实"
+        );
+        assert!(e.id.is_some() && e.type_.is_some() && e.excerpt.is_some());
+    }
+    // title 缺席键不出现（原件甲无 title）
+    let v = serde_json::to_value(&r).unwrap();
+    assert!(v["sources"][0].get("title").is_none());
+    assert_eq!(v["sources"][1]["title"], "乙标题");
+}
+
+/// 无行 missing：lt:e: 指向不存在的 id → status=missing + note（missing≠404
+/// 语义说明），id/type/excerpt 缺席。
+#[tokio::test]
+async fn direct_mem_source_lte_missing_row_carries_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend {
+        lt,
+        default_scope: "personal:default".into(),
+    };
+    let gone = "lt:e:01GONEGONEGONEGONEGONEGO";
+    let m = upgraded_semantic(&b, vec![gone.to_string()]).await;
+
+    let r = b.source(&m.id).await.unwrap().unwrap();
+    assert_eq!(r.sources.len(), 1);
+    let e = &r.sources[0];
+    assert_eq!(e.kind, "memory");
+    assert_eq!(e.pointer, gone);
+    assert_eq!(e.status, "missing");
+    assert!(e.id.is_none() && e.type_.is_none() && e.excerpt.is_none());
+    let v = serde_json::to_value(&r).unwrap();
+    let note = v["sources"][0]["note"].as_str().unwrap();
+    assert!(
+        note.contains("missing") && note.contains("而非错误"),
+        "missing note 须显式说明语义（防误读）: {note}"
+    );
+    let mut keys: Vec<&str> = v["sources"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["kind", "note", "pointer", "status"]);
+}
+
+/// 混排：sources 含 lt:t: + lt:e: + 无关 source（chat:）——两类条目齐返、
+/// 序保持、无关 source 不进聚合；lt:e: 条目不递归（R-M34-3：原件自身
+/// sources 不展开）。
+#[tokio::test]
+async fn direct_mem_source_mixed_kinds_return_both_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend {
+        lt: lt.clone(),
+        default_scope: "personal:default".into(),
+    };
+    let content = "会话原文：混排下钻场景。";
+    row_of(&b, "mac-m", "s-m", content).await;
+    // 原件自身带一条 lt:t: 指针——lt:e: 条目不得顺带展开它（不递归）
+    let orig = lt
+        .add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:default".into(),
+            title: None,
+            body: "原件正文（自身还有下层指针）。".into(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![format!("lt:t:mac-m:s-m:{}", content_hash16(content))],
+        })
+        .await
+        .unwrap();
+    let m = upgraded_semantic(
+        &b,
+        vec![
+            format!("lt:t:mac-m:s-m:{}", content_hash16(content)),
+            "chat:42".into(),
+            format!("lt:e:{}", orig.id),
+        ],
+    )
+    .await;
+
+    let r = b.source(&m.id).await.unwrap().unwrap();
+    assert_eq!(r.sources.len(), 2, "chat: 无关 source 不进聚合");
+    assert_eq!(r.sources[0].kind, "transcript");
+    assert_eq!(r.sources[0].status, "exact");
+    assert_eq!(r.sources[0].content.as_deref(), Some(content));
+    assert_eq!(r.sources[1].kind, "memory");
+    assert_eq!(r.sources[1].id.as_deref(), Some(orig.id.as_str()));
+    assert_eq!(r.sources[1].status, "active");
+    assert_eq!(
+        r.sources[1].excerpt.as_deref(),
+        Some("原件正文（自身还有下层指针）。")
+    );
+    // 不递归：lt:e: 条目自身不携带 content（原件的 lt:t: 未被展开）
+    assert!(r.sources[1].content.is_none());
+}
+
+/// 零漂移（M34 全局约束 + R-M34-4）：无 lt:e: sources 的响应按 additive 后
+/// 新 schema 不变——lt:t: 条目仅多 `kind: "transcript"` 单键，其余键集与
+/// M31 逐字节同形。
+#[tokio::test]
+async fn direct_mem_source_lt_t_only_shape_unchanged_except_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend {
+        lt,
+        default_scope: "personal:default".into(),
+    };
+    let content = "零漂移基线原文。";
+    row_of(&b, "mac-z", "s-z", content).await;
+    let m = upgraded_semantic(
+        &b,
+        vec![format!("lt:t:mac-z:s-z:{}", content_hash16(content))],
+    )
+    .await;
+
+    let r = b.source(&m.id).await.unwrap().unwrap();
+    assert_eq!(r.sources.len(), 1);
+    let v = serde_json::to_value(&r).unwrap();
+    let e = &v["sources"][0];
+    assert_eq!(e["kind"], "transcript", "additive 单键");
+    let mut keys: Vec<&str> = e.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec!["content", "kind", "pointer", "status", "truncated"]
+    );
 }
 
 // ---- M18（spec §12.14，Task 2）：owner 身份注入（显式参数，与 actor 正交） ----
