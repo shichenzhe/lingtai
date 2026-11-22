@@ -56,14 +56,15 @@
 //! `"answer"` 键（convert_bench 已透传 LOCOMO answer——含整数形态归一；
 //! synth 套件无 answer）。
 //!
-//! M33（temporal 实验基建）：`--qa-context-date`（缺省关 = 零漂移）在
-//! `--qa-judge` 之上加两件 temporal 读数面：①生成上下文每条检索命中
-//! 前缀 `[YYYY-MM-DD] `（日期取命中 [`MemoryDto`] 唯一时间键
-//! `modified_at` 的日期面——RFC3339 前 10 字符，形状不符不猜日期）；
-//! ②报告 `qa_judge.by_subset` 按 subset 分层（LOCOMO 转换的 cat2 =
-//! temporal 类单列；无 subset 查询不进桶，见 [`SUBSET_DEFAULT`] 哨兵
-//! 语义）。旗标只在 `--qa-judge` 开时有意义（qa 关 = qa_judge 键整体
-//! 不出，by_subset 随之缺席；qa 开而本旗标关 = by_subset 键不出现）。
+//! M33（temporal 实验基建）：两件 temporal 读数面。①`--qa-context-date`
+//!（缺省关 = 零漂移）：生成上下文每条检索命中前缀 `[YYYY-MM-DD] `
+//!（日期取命中 [`MemoryDto`] 唯一时间键 `modified_at` 的日期面——
+//! RFC3339 前 10 字符，形状不符不猜日期）。②报告 `qa_judge.by_subset`
+//! 按 subset 分层（LOCOMO 转换的 cat2 = temporal 类单列；无 subset 查询
+//! 不进桶，见 [`SUBSET_DEFAULT`] 哨兵语义）——**R-M33-5：随 --qa-judge
+//! 恒出**（qa 开即填，报告面 additive 键——base/rerank 臂无日期前缀也
+//! 拿得到分层对照；两读数面解耦，日期前缀独归本旗标控；qa 关 =
+//! qa_judge 键整体不出，by_subset 随之缺席）。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -816,11 +817,12 @@ struct QaJudgeMetrics {
     n: usize,
     judge_parse_fail: u32,
     judge_model: String,
-    /// per-subset 分层（M33 `--qa-context-date`）：键 = 查询 subset 名
-    /// （LOCOMO 转换的 cat2 = temporal 类单列）；无 subset 查询（缺省
-    /// [`SUBSET_DEFAULT`] 哨兵）不进桶；旗标关 = [`Option::is_none`] →
-    /// 键不出现（沿 qa_judge 整体语义——by_subset 只在 --qa-judge 开
-    /// 时才有意义，缺省报告逐字节零漂移）。
+    /// per-subset 分层（M33，R-M33-5）：键 = 查询 subset 名（LOCOMO
+    /// 转换的 cat2 = temporal 类单列）；无 subset 查询（缺省
+    /// [`SUBSET_DEFAULT`] 哨兵）不进桶；**随 --qa-judge 恒出**（qa 开
+    /// 即填——报告面 additive 键，不挂 --qa-context-date；qa 关 =
+    /// [`Option::is_none`]，随 qa_judge 键整体缺席，缺省报告逐字节
+    /// 零漂移）。
     #[serde(skip_serializing_if = "Option::is_none")]
     by_subset: Option<BTreeMap<String, SubsetQa>>,
 }
@@ -841,8 +843,8 @@ struct QaChat {
     /// 报告溯源用模型名（ChatCfg.model 的快照）。
     judge_model: String,
     /// M33 `--qa-context-date`：开 = 生成上下文每条命中前缀
-    /// `[YYYY-MM-DD] `（见 [`hit_date`]）+ 报告 by_subset 分层；关 =
-    /// 两者皆零漂移。
+    /// `[YYYY-MM-DD] `（见 [`hit_date`]；by_subset 分层不挂此旗标——
+    /// R-M33-5 起随 --qa-judge 恒出）；关 = 前缀零漂移。
     context_date: bool,
 }
 
@@ -1259,10 +1261,10 @@ async fn eval_body(
     let mut qa_n = 0usize;
     let mut qa_fail = 0u32;
     let mut qa_no_answer = 0usize;
-    // M33（--qa-context-date）：per-subset QA 分桶累计器（(sum, n)）——
-    // 旗标开才 Some（关 = None → 报告 by_subset 键不出现，零漂移）
-    let mut qa_by_subset: Option<BTreeMap<String, (f64, usize)>> =
-        qa.filter(|q| q.context_date).map(|_| BTreeMap::new());
+    // M33（R-M33-5）：per-subset QA 分桶累计器（(sum, n)）——随 qa 恒出
+    //（--qa-judge 开即 Some：分层是报告面 additive 键，base/rerank 臂无
+    // 日期前缀也拿得到 cat2 对照；日期前缀才归 --qa-context-date 控）
+    let mut qa_by_subset: Option<BTreeMap<String, (f64, usize)>> = qa.map(|_| BTreeMap::new());
     for (i, c) in dataset.cases.iter().enumerate() {
         let hits = match backend
             .search_with_limit_graded(&c.query, None, None, max_k)
@@ -1313,7 +1315,7 @@ async fn eval_body(
                 if !parsed {
                     qa_fail += 1;
                 }
-                // M33 by_subset 分桶：旗标开才累计；无 subset 查询
+                // M33 by_subset 分桶（R-M33-5：随 qa 恒出）；无 subset 查询
                 //（外部数据集缺省 = SUBSET_DEFAULT 哨兵）不进桶——总分母
                 // 照常含（分层是切面，不是替代读数）
                 if let Some(buckets) = qa_by_subset.as_mut() {
@@ -1436,8 +1438,8 @@ async fn eval_body(
         },
         // QA-judge 读数（M29）：旗标关 → None → 键不出现；n=0（qa 开而
         // 全部查询 skip/缺 answer）不除零，score 0.0 + n=0 如实呈现。
-        // by_subset（M33）：旗标开才出（空桶 = Some({}) 如实呈现——开而
-        // 无 subset 查询是数据事实，不是旗标未生效）
+        // by_subset（M33 R-M33-5）：随 --qa-judge 恒出（qa 开即 Some——
+        // 空桶 Some({}) 如实呈现，开而无 subset 查询是数据事实）
         qa_judge: qa.map(|chat| QaJudgeMetrics {
             score: if qa_n > 0 { qa_sum / qa_n as f64 } else { 0.0 },
             n: qa_n,
@@ -3597,7 +3599,7 @@ mod tests {
     }
 
     /// [`qa_chat`] 的 M33 旋钮形态：`context_date` = `--qa-context-date`
-    /// 旗标（开 = 上下文日期前缀 + by_subset 分层）。
+    /// 旗标（开 = 上下文日期前缀；by_subset 分层不受它控——R-M33-5）。
     fn qa_chat_opts(server: &MockServer, context_date: bool) -> QaChat {
         let cfg = lingtai_core::llm::ChatCfg {
             base_url: server.uri(),
@@ -3985,17 +3987,21 @@ mod tests {
         assert_eq!(qa_progress_line(100, 250), "qa-judge: 100/250 done");
     }
 
-    // ---- M33 Task 1：--qa-context-date（QA 上下文日期前缀 + by_subset 分层） ----
+    // ---- M33 Task 1：--qa-context-date（QA 上下文日期前缀）+ by_subset 分层 ----
 
-    /// 测①（M33 旗标关零漂移）：context_date 关 → 生成调用捕获的 user
-    /// prompt 无 `[YYYY-MM-DD]` 日期前缀（hits 明明带 modified_at）；
-    /// 报告 JSON 含 qa_judge 键（--qa-judge 开）但**无 by_subset 键**
-    /// （逐字节零漂移断言沿 M29 缺省报告测试形态）。
+    /// 测①（R-M33-5：分层随 --qa-judge 恒出、日期仍旗标控）：context_date
+    /// 关 + --qa-judge 开 → 生成调用捕获的 user prompt 无 `[YYYY-MM-DD]`
+    /// 日期前缀（hits 明明带 modified_at），而 by_subset **在**（分层是
+    /// qa_judge 报告面的 additive 键，不挂日期旗标——base/rerank 臂无
+    /// 日期前缀也拿得到 cat2 分层对照）。零漂移锁 = qa 关时 qa_judge 键
+    /// 整体不出的 M29 缺省报告断言（不受本测影响）。
     #[test]
-    fn qa_context_date_off_no_prefix_no_by_subset() {
+    fn qa_context_date_off_no_prefix_but_by_subset_present() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let ds = dataset_with_answers(4);
+            let mut ds = dataset_with_answers(4);
+            // 首查询挂 cat2 子集（分层桶有实料可断；次查询仍无 subset 哨兵）
+            ds.cases[0].subset = "cat2".to_string();
             let hits: Vec<_> = ds
                 .memories
                 .iter()
@@ -4026,22 +4032,28 @@ mod tests {
                     assert!(!user.contains('['), "旗标关上下文无前缀语法：{user}");
                 }
             }
-            // 报告：qa_judge 在（--qa-judge 开）、by_subset 键不出现
+            // 报告：qa_judge 在且 by_subset 在（R-M33-5：分层随 --qa-judge
+            // 恒出）——cat2 桶 1.0/1，无 subset 查询不进桶
             let q = report.qa_judge.as_ref().expect("qa_judge 块应在");
-            assert!(q.by_subset.is_none(), "旗标关 by_subset = None：{q:?}");
+            let by = q.by_subset.as_ref().expect("by_subset 随 --qa-judge 恒出");
+            let cat2 = by.get("cat2").expect("cat2 桶（旗标关也在）");
+            assert!((cat2.score - 1.0).abs() < 1e-9, "cat2 score：{cat2:?}");
+            assert_eq!(cat2.n, 1);
+            assert!(
+                !by.contains_key(SUBSET_DEFAULT),
+                "无 subset 查询不进桶：{by:?}"
+            );
             let json = serde_json::to_string(&report).unwrap();
             assert!(json.contains("\"qa_judge\""), "qa_judge 键在：{json}");
-            assert!(
-                !json.contains("by_subset"),
-                "by_subset 键不出现（零漂移）：{json}"
-            );
+            assert!(json.contains("\"by_subset\""), "by_subset 键在：{json}");
         });
     }
 
     /// 测②（M33 旗标开）：生成 user 每条命中前缀 `[YYYY-MM-DD] `（日期取
-    /// 各命中 modified_at 的日期面，逐命中独立）；by_subset 按 subset 分桶
-    /// 累计（cat2 两查询判 1/0 → score 0.5、n 2；cat1 一查询 → 1.0/1）；
-    /// 无 subset 查询（外部缺省 = SUBSET_DEFAULT 哨兵）不进桶但进总分母。
+    /// 各命中 modified_at 的日期面，逐命中独立——日期面只受本旗标控）；
+    /// by_subset 按 subset 分桶累计（cat2 两查询判 1/0 → score 0.5、n 2；
+    /// cat1 一查询 → 1.0/1）；无 subset 查询（外部缺省 = SUBSET_DEFAULT
+    /// 哨兵）不进桶但进总分母。
     #[test]
     fn qa_context_date_on_prefixes_and_by_subset() {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -4130,7 +4142,7 @@ mod tests {
             assert_eq!(q.n, 4);
             assert!((q.score - 0.75).abs() < 1e-9, "总分母含 nosub：{q:?}");
             // by_subset：cat2 0.5/2、cat1 1.0/1；无 SUBSET_DEFAULT 桶
-            let by = q.by_subset.as_ref().expect("旗标开 by_subset 应在");
+            let by = q.by_subset.as_ref().expect("by_subset 随 --qa-judge 恒出");
             assert_eq!(by.len(), 2, "只 cat2/cat1 两桶：{by:?}");
             let cat2 = by.get("cat2").expect("cat2 桶");
             assert!((cat2.score - 0.5).abs() < 1e-9, "cat2 score：{cat2:?}");

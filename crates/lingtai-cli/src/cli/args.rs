@@ -179,14 +179,15 @@ pub enum Command {
         warmup_secs: u64,
         /// LLM-as-judge QA 评测层（M29：检索 top-5 上下文 → chat 生成 →
         /// judge 0/1 打分，报告加 qa_judge 块；需数据集 queries 带 answer
-        /// 与 LINGTAI_EVAL_EXTRA_TOML 的 [llm.chat] 段；缺省关=零漂移）
+        /// 与 LINGTAI_EVAL_EXTRA_TOML 的 [llm.chat] 段；缺省关=零漂移）。
+        /// M33 R-M33-5：qa_judge 块含 by_subset per-subset 分层（cat2 =
+        /// LOCOMO temporal 类单列；无 subset 查询不进桶）——随本旗标恒出
         #[arg(long)]
         qa_judge: bool,
-        /// QA 上下文日期前缀 + per-subset 分层（M33：--qa-judge 的生成
-        /// 上下文每条检索命中前缀 [YYYY-MM-DD]（命中 modified_at 日期面），
-        /// 报告 qa_judge 加 by_subset 分桶读数（cat2 = LOCOMO temporal 类
-        /// 单列；无 subset 查询不进桶）；仅 --qa-judge 开时生效，
-        /// 缺省关 = 零漂移）
+        /// QA 上下文日期前缀（M33：--qa-judge 的生成上下文每条检索命中
+        /// 前缀 [YYYY-MM-DD]（命中 modified_at 日期面）；仅控制日期前缀，
+        /// by_subset 分层随 --qa-judge 恒出不受本旗标影响（R-M33-5）；
+        /// 仅 --qa-judge 开时生效，缺省关 = 零漂移）
         #[arg(long)]
         qa_context_date: bool,
     },
