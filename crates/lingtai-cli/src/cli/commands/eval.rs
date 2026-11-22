@@ -55,8 +55,17 @@
 //! 旗标关 = 报告逐字节零漂移（键不出现）。数据集侧：queries 可带
 //! `"answer"` 键（convert_bench 已透传 LOCOMO answer——含整数形态归一；
 //! synth 套件无 answer）。
+//!
+//! M33（temporal 实验基建）：`--qa-context-date`（缺省关 = 零漂移）在
+//! `--qa-judge` 之上加两件 temporal 读数面：①生成上下文每条检索命中
+//! 前缀 `[YYYY-MM-DD] `（日期取命中 [`MemoryDto`] 唯一时间键
+//! `modified_at` 的日期面——RFC3339 前 10 字符，形状不符不猜日期）；
+//! ②报告 `qa_judge.by_subset` 按 subset 分层（LOCOMO 转换的 cat2 =
+//! temporal 类单列；无 subset 查询不进桶，见 [`SUBSET_DEFAULT`] 哨兵
+//! 语义）。旗标只在 `--qa-judge` 开时有意义（qa 关 = qa_judge 键整体
+//! 不出，by_subset 随之缺席；qa 开而本旗标关 = by_subset 键不出现）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -212,7 +221,7 @@ const FILLERS: &[&str] = &[
 /// eval 子命令入口：数据集来源二选一（--dataset-file 外部文件 / 缺省
 /// synth 套件；clap 已保证互斥与缺省零漂移）→ 校验参数 → 自建 tokio
 /// Runtime 跑 [`run_eval`] → 表格 / JSON 输出（stdout 数据通道）。
-/// 平参签名与 main.rs 的 clap 变体解构一一对应（11 参，见 allow）。
+/// 平参签名与 main.rs 的 clap 变体解构一一对应（12 参，见 allow）。
 #[allow(clippy::too_many_arguments)]
 pub fn execute(
     suite: String,
@@ -226,6 +235,7 @@ pub fn execute(
     data_dir: Option<PathBuf>,
     warmup_secs: u64,
     qa_judge: bool,
+    qa_context_date: bool,
 ) -> Result<()> {
     // --dataset-file 时跳过 gen_dataset（suite 定为 clap 缺省值，不解析）；
     // 都不给 → suite 缺省 synth-zh-100，与 M11 行为零漂移。报告溯源：
@@ -268,6 +278,8 @@ pub fn execute(
             client: lingtai_core::llm::ChatClient::new(&cfg)
                 .context("构造 QA-judge chat 客户端失败")?,
             judge_model: cfg.model,
+            // M33 --qa-context-date：随 QA 链携带（qa 关时旗标闲置无效）
+            context_date: qa_context_date,
         })
     } else {
         None
@@ -804,6 +816,21 @@ struct QaJudgeMetrics {
     n: usize,
     judge_parse_fail: u32,
     judge_model: String,
+    /// per-subset 分层（M33 `--qa-context-date`）：键 = 查询 subset 名
+    /// （LOCOMO 转换的 cat2 = temporal 类单列）；无 subset 查询（缺省
+    /// [`SUBSET_DEFAULT`] 哨兵）不进桶；旗标关 = [`Option::is_none`] →
+    /// 键不出现（沿 qa_judge 整体语义——by_subset 只在 --qa-judge 开
+    /// 时才有意义，缺省报告逐字节零漂移）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by_subset: Option<BTreeMap<String, SubsetQa>>,
+}
+
+/// QA 子集读数（M33 `by_subset` 桶）：`score` = 桶内 judge 均值、
+/// `n` = 桶内查询数。
+#[derive(Debug, serde::Serialize)]
+struct SubsetQa {
+    score: f64,
+    n: usize,
 }
 
 /// QA-judge 的 chat 上下文：生成与判分共用一个端点（[`QaChat`] 由
@@ -813,6 +840,10 @@ struct QaChat {
     client: lingtai_core::llm::ChatClient,
     /// 报告溯源用模型名（ChatCfg.model 的快照）。
     judge_model: String,
+    /// M33 `--qa-context-date`：开 = 生成上下文每条命中前缀
+    /// `[YYYY-MM-DD] `（见 [`hit_date`]）+ 报告 by_subset 分层；关 =
+    /// 两者皆零漂移。
+    context_date: bool,
 }
 
 /// `LINGTAI_EVAL_EXTRA_TOML` 字符串 → QA 链 chat 配置（控制者裁定：
@@ -898,15 +929,36 @@ fn parse_judge(out: &str) -> (f64, bool) {
 
 /// QA 生成的上下文：检索 hits 前 [`QA_CONTEXT_TOP`] 条的 title+body
 /// 拼接（title 缺省仅 body；条间 `---` 分隔——LLM 可读的证据块）。
-fn qa_context(hits: &[MemoryDto]) -> String {
+/// M33 `with_date`（`--qa-context-date`）：开时每条证据块前缀
+/// `[YYYY-MM-DD] `（日期面取 [`hit_date`]——逐命中独立）。
+fn qa_context(hits: &[MemoryDto], with_date: bool) -> String {
     hits.iter()
         .take(QA_CONTEXT_TOP)
-        .map(|h| match h.title.as_deref() {
-            Some(t) if !t.trim().is_empty() => format!("{t}\n{}", h.body),
-            _ => h.body.clone(),
+        .map(|h| {
+            let text = match h.title.as_deref() {
+                Some(t) if !t.trim().is_empty() => format!("{t}\n{}", h.body),
+                _ => h.body.clone(),
+            };
+            match (with_date, hit_date(h)) {
+                (true, Some(d)) => format!("[{d}] {text}"),
+                _ => text,
+            }
         })
         .collect::<Vec<_>>()
         .join("\n---\n")
+}
+
+/// 检索命中时间键的日期面（M33 `--qa-context-date`）：[`MemoryDto`]
+/// 唯一时间键 `modified_at`（RFC3339 UTC）的前 10 字符 = `YYYY-MM-DD`；
+/// 过短 / 形状不符（4、7 位非 `-` 或其余非数字）→ [`None`] = 该条
+/// 不加前缀（不猜日期）。
+fn hit_date(h: &MemoryDto) -> Option<&str> {
+    let d = h.modified_at.get(..10)?;
+    let shape = d.bytes().enumerate().all(|(i, b)| match i {
+        4 | 7 => b == b'-',
+        _ => b.is_ascii_digit(),
+    });
+    shape.then_some(d)
 }
 
 /// QA 生成的 user 消息（上下文 + 问题）。
@@ -1207,6 +1259,10 @@ async fn eval_body(
     let mut qa_n = 0usize;
     let mut qa_fail = 0u32;
     let mut qa_no_answer = 0usize;
+    // M33（--qa-context-date）：per-subset QA 分桶累计器（(sum, n)）——
+    // 旗标开才 Some（关 = None → 报告 by_subset 键不出现，零漂移）
+    let mut qa_by_subset: Option<BTreeMap<String, (f64, usize)>> =
+        qa.filter(|q| q.context_date).map(|_| BTreeMap::new());
     for (i, c) in dataset.cases.iter().enumerate() {
         let hits = match backend
             .search_with_limit_graded(&c.query, None, None, max_k)
@@ -1232,7 +1288,7 @@ async fn eval_body(
         // 读数）。
         if let Some(chat) = qa {
             if let Some(gold) = qa_answer_of(c) {
-                let ctx = qa_context(&hits);
+                let ctx = qa_context(&hits, chat.context_date);
                 let generated = chat
                     .client
                     .complete(
@@ -1256,6 +1312,16 @@ async fn eval_body(
                 qa_n += 1;
                 if !parsed {
                     qa_fail += 1;
+                }
+                // M33 by_subset 分桶：旗标开才累计；无 subset 查询
+                //（外部数据集缺省 = SUBSET_DEFAULT 哨兵）不进桶——总分母
+                // 照常含（分层是切面，不是替代读数）
+                if let Some(buckets) = qa_by_subset.as_mut() {
+                    if c.subset != SUBSET_DEFAULT {
+                        let e = buckets.entry(c.subset.clone()).or_insert((0.0, 0usize));
+                        e.0 += s;
+                        e.1 += 1;
+                    }
                 }
                 if qa_n % QA_PROGRESS_EVERY == 0 {
                     eprintln!("{}", qa_progress_line(qa_n, dataset.cases.len()));
@@ -1369,12 +1435,28 @@ async fn eval_body(
             skipped_queries: skipped_idx.len() as u32,
         },
         // QA-judge 读数（M29）：旗标关 → None → 键不出现；n=0（qa 开而
-        // 全部查询 skip/缺 answer）不除零，score 0.0 + n=0 如实呈现
+        // 全部查询 skip/缺 answer）不除零，score 0.0 + n=0 如实呈现。
+        // by_subset（M33）：旗标开才出（空桶 = Some({}) 如实呈现——开而
+        // 无 subset 查询是数据事实，不是旗标未生效）
         qa_judge: qa.map(|chat| QaJudgeMetrics {
             score: if qa_n > 0 { qa_sum / qa_n as f64 } else { 0.0 },
             n: qa_n,
             judge_parse_fail: qa_fail,
             judge_model: chat.judge_model.clone(),
+            by_subset: qa_by_subset.map(|buckets| {
+                buckets
+                    .into_iter()
+                    .map(|(name, (sum, n))| {
+                        (
+                            name,
+                            SubsetQa {
+                                score: if n > 0 { sum / n as f64 } else { 0.0 },
+                                n,
+                            },
+                        )
+                    })
+                    .collect()
+            }),
         }),
     })
 }
@@ -3511,6 +3593,12 @@ mod tests {
 
     /// 测试用 QA chat 上下文（端点 = mock server；judge_model 进报告断言）。
     fn qa_chat(server: &MockServer) -> QaChat {
+        qa_chat_opts(server, false)
+    }
+
+    /// [`qa_chat`] 的 M33 旋钮形态：`context_date` = `--qa-context-date`
+    /// 旗标（开 = 上下文日期前缀 + by_subset 分层）。
+    fn qa_chat_opts(server: &MockServer, context_date: bool) -> QaChat {
         let cfg = lingtai_core::llm::ChatCfg {
             base_url: server.uri(),
             model: "mock-judge-model".to_string(),
@@ -3520,6 +3608,7 @@ mod tests {
         QaChat {
             client: lingtai_core::llm::ChatClient::new(&cfg).unwrap(),
             judge_model: cfg.model.clone(),
+            context_date,
         }
     }
 
@@ -3871,18 +3960,208 @@ mod tests {
             modified_at: "2026-11-21T00:00:00Z".to_string(),
         };
         let two = vec![mk("a", Some("T"), "B1"), mk("b", None, "B2")];
-        assert_eq!(qa_context(&two), "T\nB1\n---\nB2");
+        assert_eq!(qa_context(&two, false), "T\nB1\n---\nB2");
         let seven: Vec<_> = (0..7)
             .map(|i| mk("x", None, &format!("body-{i}")))
             .collect();
-        let ctx = qa_context(&seven);
+        let ctx = qa_context(&seven, false);
         for i in 0..QA_CONTEXT_TOP {
             assert!(ctx.contains(&format!("body-{i}")), "top-5 内：{ctx}");
         }
         assert!(!ctx.contains("body-5"), "第 6 条不进上下文：{ctx}");
         assert!(!ctx.contains("body-6"), "第 7 条不进上下文：{ctx}");
 
+        // M33 --qa-context-date：每条证据块前缀 [YYYY-MM-DD]（title 条
+        // 前缀在整个 title+body 块之前）；modified_at 形状不符 → 不猜日期
+        assert_eq!(
+            qa_context(&two, true),
+            "[2026-11-21] T\nB1\n---\n[2026-11-21] B2"
+        );
+        let mut bad = mk("c", None, "B3");
+        bad.modified_at = "not-a-date".to_string();
+        assert_eq!(qa_context(&[bad], true), "B3", "畸形时间键不加前缀");
+
         // 进度行格式（eprintln 走 libtest 捕获，构造函数锁）
         assert_eq!(qa_progress_line(100, 250), "qa-judge: 100/250 done");
+    }
+
+    // ---- M33 Task 1：--qa-context-date（QA 上下文日期前缀 + by_subset 分层） ----
+
+    /// 测①（M33 旗标关零漂移）：context_date 关 → 生成调用捕获的 user
+    /// prompt 无 `[YYYY-MM-DD]` 日期前缀（hits 明明带 modified_at）；
+    /// 报告 JSON 含 qa_judge 键（--qa-judge 开）但**无 by_subset 键**
+    /// （逐字节零漂移断言沿 M29 缺省报告测试形态）。
+    #[test]
+    fn qa_context_date_off_no_prefix_no_by_subset() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_with_answers(4);
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 0).await;
+            mount_chat_qa(&server, "ans", vec!["1".to_string()]).await;
+            let report = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                Some(&qa_chat(&server)), // context_date 关（缺省）
+            )
+            .await
+            .unwrap();
+            // 生成 user 无日期前缀：hits 的 modified_at（2026-11-21）不出现
+            for (i, r) in chat_calls(&server).await.iter().enumerate() {
+                if i % 2 == 0 {
+                    let v: serde_json::Value = r.body_json().expect("chat body JSON");
+                    let user = v["messages"][1]["content"].as_str().unwrap();
+                    assert!(!user.contains("2026-11-21"), "旗标关不得有日期：{user}");
+                    assert!(!user.contains('['), "旗标关上下文无前缀语法：{user}");
+                }
+            }
+            // 报告：qa_judge 在（--qa-judge 开）、by_subset 键不出现
+            let q = report.qa_judge.as_ref().expect("qa_judge 块应在");
+            assert!(q.by_subset.is_none(), "旗标关 by_subset = None：{q:?}");
+            let json = serde_json::to_string(&report).unwrap();
+            assert!(json.contains("\"qa_judge\""), "qa_judge 键在：{json}");
+            assert!(
+                !json.contains("by_subset"),
+                "by_subset 键不出现（零漂移）：{json}"
+            );
+        });
+    }
+
+    /// 测②（M33 旗标开）：生成 user 每条命中前缀 `[YYYY-MM-DD] `（日期取
+    /// 各命中 modified_at 的日期面，逐命中独立）；by_subset 按 subset 分桶
+    /// 累计（cat2 两查询判 1/0 → score 0.5、n 2；cat1 一查询 → 1.0/1）；
+    /// 无 subset 查询（外部缺省 = SUBSET_DEFAULT 哨兵）不进桶但进总分母。
+    #[test]
+    fn qa_context_date_on_prefixes_and_by_subset() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // 4 语料 / 4 查询：cat2 ×2、cat1 ×1、无 subset ×1（全带 answer）
+            let ds = Dataset {
+                memories: (0..4)
+                    .map(|i| MemSeed {
+                        type_: "episodic",
+                        title: None,
+                        body: format!("m33-body-{i:03}：temporal 语料编号 {i:03}。"),
+                        tags: vec![],
+                    })
+                    .collect(),
+                cases: vec![
+                    CaseSeed {
+                        query: "m33 查询 cat2 甲".to_string(),
+                        subset: "cat2".to_string(),
+                        gold: vec![0],
+                        answer: Some("g0".to_string()),
+                    },
+                    CaseSeed {
+                        query: "m33 查询 cat2 乙".to_string(),
+                        subset: "cat2".to_string(),
+                        gold: vec![1],
+                        answer: Some("g1".to_string()),
+                    },
+                    CaseSeed {
+                        query: "m33 查询 cat1".to_string(),
+                        subset: "cat1".to_string(),
+                        gold: vec![2],
+                        answer: Some("g2".to_string()),
+                    },
+                    CaseSeed {
+                        query: "m33 查询 无subset".to_string(),
+                        subset: SUBSET_DEFAULT.to_string(), // 外部缺省哨兵 = 无 subset
+                        gold: vec![3],
+                        answer: Some("g3".to_string()),
+                    },
+                ],
+            };
+            // 命中带互异 modified_at（日期面逐命中独立进前缀）
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    let mut v = dto_json(&echo_id(&m.body));
+                    v["modified_at"] = serde_json::json!(match i {
+                        0 | 2 => "2026-03-15T09:00:00Z",
+                        1 => "2026-03-16T10:30:00Z",
+                        _ => "2026-03-17T23:59:59Z",
+                    });
+                    v
+                })
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 0).await;
+            // judge 按查询序（串行链）：cat2甲=1、cat2乙=0、cat1=1、无subset=1
+            mount_chat_qa(
+                &server,
+                "ans",
+                vec![
+                    "1".to_string(),
+                    "0".to_string(),
+                    "1".to_string(),
+                    "1".to_string(),
+                ],
+            )
+            .await;
+            let report = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "external",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                Some(&qa_chat_opts(&server, true)), // M33 旗标开
+            )
+            .await
+            .unwrap();
+            // 总分母含无 subset 查询：(1+0+1+1)/4 = 0.75
+            let q = report.qa_judge.as_ref().expect("qa_judge 块应在");
+            assert_eq!(q.n, 4);
+            assert!((q.score - 0.75).abs() < 1e-9, "总分母含 nosub：{q:?}");
+            // by_subset：cat2 0.5/2、cat1 1.0/1；无 SUBSET_DEFAULT 桶
+            let by = q.by_subset.as_ref().expect("旗标开 by_subset 应在");
+            assert_eq!(by.len(), 2, "只 cat2/cat1 两桶：{by:?}");
+            let cat2 = by.get("cat2").expect("cat2 桶");
+            assert!((cat2.score - 0.5).abs() < 1e-9, "cat2 score：{cat2:?}");
+            assert_eq!(cat2.n, 2);
+            let cat1 = by.get("cat1").expect("cat1 桶");
+            assert!((cat1.score - 1.0).abs() < 1e-9, "cat1 score：{cat1:?}");
+            assert_eq!(cat1.n, 1);
+            assert!(
+                !by.contains_key(SUBSET_DEFAULT),
+                "无 subset 查询不进桶：{by:?}"
+            );
+            // 报告 JSON 含 by_subset 键与桶名
+            let json = serde_json::to_string(&report).unwrap();
+            assert!(json.contains("\"by_subset\""), "by_subset 键在：{json}");
+            assert!(json.contains("\"cat2\""), "桶名进 JSON：{json}");
+            // 生成 user：每条命中前缀 [YYYY-MM-DD] + 体文（三日期各自出现）
+            for (i, r) in chat_calls(&server).await.iter().enumerate() {
+                if i % 2 == 0 {
+                    let v: serde_json::Value = r.body_json().expect("chat body JSON");
+                    let user = v["messages"][1]["content"].as_str().unwrap();
+                    assert!(user.contains("[2026-03-15] mock body"), "前缀+体文：{user}");
+                    assert!(
+                        user.contains("[2026-03-16] mock body"),
+                        "逐命中日期：{user}"
+                    );
+                    assert!(
+                        user.contains("[2026-03-17] mock body"),
+                        "逐命中日期：{user}"
+                    );
+                }
+            }
+        });
     }
 }

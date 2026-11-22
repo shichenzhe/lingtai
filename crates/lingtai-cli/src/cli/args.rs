@@ -182,6 +182,13 @@ pub enum Command {
         /// 与 LINGTAI_EVAL_EXTRA_TOML 的 [llm.chat] 段；缺省关=零漂移）
         #[arg(long)]
         qa_judge: bool,
+        /// QA 上下文日期前缀 + per-subset 分层（M33：--qa-judge 的生成
+        /// 上下文每条检索命中前缀 [YYYY-MM-DD]（命中 modified_at 日期面），
+        /// 报告 qa_judge 加 by_subset 分桶读数（cat2 = LOCOMO temporal 类
+        /// 单列；无 subset 查询不进桶）；仅 --qa-judge 开时生效，
+        /// 缺省关 = 零漂移）
+        #[arg(long)]
+        qa_context_date: bool,
     },
 }
 
@@ -468,6 +475,7 @@ mod tests {
                 data_dir,
                 warmup_secs,
                 qa_judge,
+                qa_context_date,
             } => {
                 assert_eq!(suite, "synth-zh-100");
                 assert_eq!(dataset_file, None);
@@ -482,6 +490,8 @@ mod tests {
                 assert_eq!(warmup_secs, 0);
                 // M29：QA-judge 缺省关（报告零漂移）
                 assert!(!qa_judge);
+                // M33：QA 上下文日期前缀缺省关（零漂移）
+                assert!(!qa_context_date);
             }
             other => panic!("应解析为 Eval，实际 {other:?}"),
         }
@@ -507,6 +517,7 @@ mod tests {
             "--warmup-secs",
             "30",
             "--qa-judge",
+            "--qa-context-date",
         ])
         .unwrap();
         match cli.command {
@@ -522,6 +533,7 @@ mod tests {
                 data_dir,
                 warmup_secs,
                 qa_judge,
+                qa_context_date,
             } => {
                 assert_eq!(suite, "synth-zh-10");
                 assert_eq!(dataset_file, None);
@@ -536,6 +548,8 @@ mod tests {
                 assert_eq!(warmup_secs, 30);
                 // M29：显式 --qa-judge 开
                 assert!(qa_judge);
+                // M33：显式 --qa-context-date 开
+                assert!(qa_context_date);
             }
             other => panic!("应解析为 Eval，实际 {other:?}"),
         }
