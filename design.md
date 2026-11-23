@@ -2,7 +2,7 @@
 
 > **本文档定位**：M1→M28 二十八个里程碑落地后的**实现现状全景**（截至 2026-11-21）。历史演进与逐项裁决见 `docs/superpowers/specs/2026-11-15-agent-memory-hub-design.md`（权威 spec，含 §12.1–12.24 各里程碑修订）与 `.superpowers/sdd/*/progress.md`（SDD 账本）；本文档回答"系统现在长什么样、怎么部署怎么用、哪些边界是冻结的"。
 >
-> **快速数字**：5 个 crate + 1 个集成目录；9 张核心表 + 向量表 + 边表 + PG 侧 bm25 索引（migrations v1..v12，M44 增 project_team）；REST 23 API 路由 + 18 UI 路由 + MCP 4 工具；CLI 13 个顶层子命令（config 另含 3 个子命令）；dream 8 个 pass；图引擎适配层 3 实现（Relational / AGE / Neo4j）；803 个测试通过（33 suites + examples 5）/ 7 个验收脚本全绿。
+> **快速数字**：5 个 crate + 1 个集成目录；10 张核心表 + 向量表 + 边表 + PG 侧 bm25 索引（migrations v1..v12，M44 增 project_team 入计）；REST 23 API 路由 + 20 UI 路由 + MCP 5 工具；CLI 13 个顶层子命令（config 另含 3 个子命令）；dream 8 个 pass；图引擎适配层 3 实现（Relational / AGE / Neo4j）；1116 个测试通过（37 suites + examples 39）/ 10 个验收脚本全绿。
 
 ---
 
@@ -328,10 +328,10 @@ encode → audit → upgrade → merge → profile → decay → link → promot
 | **profile**（M12，第六级；M18 起逐 owner；M32 起含 team owner） | owners = transcripts DISTINCT owner ∪ memories personal 持有者（逆映射）**∪ team scope 持有者**（M32，spec §A2，R-M32-7——`team:` 前缀库取前两段 `team:<name>`，子 scope 归首段 team）；personal 轮聚合 `scope_of_owner(owner)` 库、**team 轮聚合 `team:<name>` 主库 ∪ `team:<name>:*` 子树**（尾星下推 + 内存「精确 ∪ 冒号后继」收紧，`team:engx` 不误入；隐私边界：不含成员 personal 库，R-M32-5）的 **user/feedback 型 active** 记忆（排除画像件自身防自引用）→ LLM 中文归纳 → `lt:profile:<该库用户段>` 单键 upsert 的 **active user 型画像**（**M30 自动批准**，推翻 R-M12-3「提议恒 pending」；default owner 存量落点 `lt:profile:<default_user>` 零漂移；team owner 画像落 team 主 scope 库、键 `lt:profile:team:<name>`、水位键 `pf:o:team:<name>` 专属命名空间、事件 owner 键记 `team:<name>`〔additive 两形态，R-M32-6〕；内容不变 no-op；同 id 版本链可回滚——update 分支非新批准不落 approved 事件；逐 owner 一条 `dream.profile` 事件，payload additive `owner`） | `pf:o:<owner>` 输入水位（max modified_at——set_status 刷 modified_at 故状态翻转也推进水位；default owner 迁移读旧 `pf:<default_user>`，旧键留痕；team owner 直入 `pf:o:team:<name>` 命名空间，无迁移分支）；memo 仅在归纳落定后写（失败轮重试） |
 | **decay**（M7） | 软衰减：`decay_soft_days=90` 未访问 → confidence ×0.9（地板 0.1）；硬提议：`decay_hard_days=180` 且 confidence<0.2 → conflict 提议人工裁决（**永不自动归档**——M30 后全系统唯一 DELETE 类人审口）；user/feedback 型豁免 | `decay_cursor` 水位；事件 payload 附 soft_decayed/hard_proposed 明细列表（各截断 100+溢出计数） |
 | **link**（M21，第七位，decay 后同轮） | memory↔memory 无向边生产（检索图路边源，§6.1）：两阶段——knn 规则候选（top_n=8、余弦 ≥sim_floor=0.35，可见行）→ `[llm.chat]` 在场 LLM 判 related/weight/reason（M17 清洗），缺席/块失败/条目非法降级规则边（weight 恒 0.5、reason `rule:knn`）；无 embedder 整 pass skip；canonical 序 + `replace_edges` 触达端全换幂等；跨 scope 拒绝（R-M21-5）；事件 `dream.link` 逐 owner 一条（非全零轮；stats 五键冻结不含） | `lk:o:<owner>` 逐 owner 水位（首扫全量、无旧键迁移）；**无向量屏障**——水位只推到首个无向量新记忆前（防 encode 同 tick 嵌入竞态永久跳过），屏障上方已处理行每轮重扫（向量落库即消失；运维：先 embed backfill 再开图路） |
-| **promote**（M44，第八位，link 后同轮收尾） | **L1 personal→project 晋升 + L2 project→team 泛化（同轮紧随）**：近窗（`promote_scan=500`，无水位）active 三段 personal semantic/procedural 逐条「资格门（scope_acl `(project:<slug>, owner)` 行 writer\|admin 才可晋——reader 观察/无行不晋/**超管旁路不获资格**，R-M44-2）→ 防重三路（`lt:promote:<id>` 指针 / `pv:<id>:<hash16>` 内容寻址否决 memo〔编辑救回〕/ 目标库 knn top-1 ≥ `promote_dedup_sim=0.6`）→ LLM 判 worth_sharing+confidence」：≥ `promote_confidence_floor=0.7` → `project:<slug>` 新条 **active**（type/title/body/tags 逐字复制、confidence 0.5、`memories.approved` pipeline=promote + M43 on-write 对账钩子〔仅 Active 挂〕）；低置信 → **pending** 进 /review；!worth → `pv:` memo。L2：两段 project 候选经 **project_team 归属表（v12）**解析 team 目标（无映射跳过），等价簇（其它 project scope 余弦 ≥0.6）只作判定信号**零写入**（R-M44-6），org_level+confidence ≥ `generalize_confidence_floor=0.8`（比 L1 严）→ team scope active（sources = 候选+簇成员各一条 `lt:generalize:<id>`，pipeline=generalize）；**双活铁则（R-M44-3）**：原件永不改动、删原件不级联（`mem_source` 三前缀族可溯源）。事件 `dream.promote` 非全零轮一条（payload `{owners, l1, l2}`；stats 五键冻结不含，经 events_tail 可见） | 无水位（三路防重担幂等：指针/memo/查重——chat 不可达整轮 Err 下轮重扫同窗不丢不重）；`pv:`/`gv:` 内容寻址 memo（title+body FNV-1a——原件编辑 hash 失配自动解锁重判）；单条 LLM 4xx/5xx / 解析失败计数跳过（解析失败不写 memo） |
+| **promote**（M44，第八位，link 后同轮收尾） | **L1 personal→project 晋升 + L2 project→team 泛化（同轮紧随）**：近窗（`promote_scan=500`，无水位）active 三段 personal semantic/procedural 逐条「资格门（scope_acl `(project:<slug>, owner)` 行 writer\|admin 才可晋——reader 观察/无行不晋/**超管旁路不获资格**，R-M44-2）→ 防重三路（`lt:promote:<id>` 指针 / `pv:<id>:<hash16>` 内容寻址否决 memo〔编辑救回〕/ 目标库 knn top-1 ≥ `promote_dedup_sim=0.6`）→ LLM 判 worth_sharing+confidence」：≥ `promote_confidence_floor=0.7` → `project:<slug>` 新条 **active**（type/title/body/tags 逐字复制、confidence 0.5、`memories.approved` pipeline=promote + M43 on-write 对账钩子〔仅 Active 挂〕）；低置信 → **pending** 进 /review；!worth → `pv:` memo。L2：两段 project 候选经 **project_team 归属表（v12）**解析 team 目标（无映射跳过），等价簇（其它 project scope 余弦 ≥0.6——同一 promote_scan 近窗内；阈值系 promote_dedup_sim 共用）只作判定信号**零写入**（R-M44-6），org_level+confidence ≥ `generalize_confidence_floor=0.8`（比 L1 严）→ team scope active（sources = 候选+簇成员各一条 `lt:generalize:<id>`，pipeline=generalize）；**双活铁则（R-M44-3）**：原件永不改动、删原件不级联（`mem_source` 三前缀族可溯源）。事件 `dream.promote` 非全零轮一条（payload `{owners, l1, l2}`；stats 五键冻结不含，经 events_tail 可见） | 无水位（三路防重担幂等：指针/memo/查重——chat 不可达整轮 Err 下轮重扫同窗不丢不重）；`pv:`/`gv:` 内容寻址 memo（title+body FNV-1a——原件编辑 hash 失配自动解锁重判）；单条 LLM 4xx/5xx / 解析失败计数跳过（解析失败不写 memo）；**结构性零资格短路（R-M44-9）**：无任何 `project:` ≥Writer ACL 行且映射空 → 扫描前全零轮提前返回（零事件零日志——缺省部署稳态安静） |
 
 - `/api/stats` 的 dream 段恒五键（encode/audit/upgrade/merge/decay——accept-m7 冻结断言锁定），各取该 kind **最新一条**事件 payload（R-M7-3 回放口径）——encode 级逐 owner 落多条事件后，该段显示**最近处理 owner** 的报告（**调度层**才消费各 owner 计数之和的聚合报告；payload additive `owner` 键标识归属，全量经 events_tail/events 表回放可见）；`dream.profile`、`dream.link` 与 `dream.promote`（M44）经 events_tail 可见（R-M12-8 同款）。
-- `[dream] profile = false` 跳过画像级（缺省 true）；`audit_sample/upgrade_scan/merge_scan` 为 0 时对应级关闭；`[dream.link] top_n = 0` 关闭链接级（M21，缺省 8）；`promote = false` 或 `promote_scan = 0` 关闭晋升级（M44，缺省开——无 project ACL 行的部署全程零动作，缺省零漂移由资格门保证）；三浮点键（promote_confidence_floor/generalize_confidence_floor/promote_dedup_sim）消费时钳 [0,1]，NaN 启动校验报错。
+- `[dream] profile = false` 跳过画像级（缺省 true）；`audit_sample/upgrade_scan/merge_scan` 为 0 时对应级关闭；`[dream.link] top_n = 0` 关闭链接级（M21，缺省 8）；`promote = false` 或 `promote_scan = 0` 关闭晋升级（M44，缺省开——无 project ACL 行的部署全程零动作，缺省零漂移由资格门 + R-M44-9 结构性零资格短路保证：无任何 project ≥Writer 行且映射空 → 扫描前全零轮返回）；三浮点键（promote_confidence_floor/generalize_confidence_floor/promote_dedup_sim）消费时钳 [0,1]，NaN 启动校验报错。
 
 ## 8. 写入路径与治理
 
@@ -384,7 +384,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 ## 11. 服务接口全景
 
-### 11.1 REST（24 路由，role 矩阵在 api.rs）
+### 11.1 REST（23 路由，role 矩阵在 api.rs）
 
 | 路由 | 方法 | 权限 |
 |---|---|---|
@@ -405,11 +405,11 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 | `/api/acl`、`/api/acl/{scope}` | GET / PUT·DELETE | **仅超管** |
 | `/api/project-team`、`/api/project-team/{project}` | GET / PUT·DELETE | **仅超管**（M44 项目归属：GET 列表（project 升序）/ PUT UPSERT body `{team}`（project slug 防呆 + team 须两段 `team:<name>`）回读行 DTO / DELETE 幂等 204；审计 `project.team.set`/`project.team.delete`〔actor=human:\<user\>〕；promote L2 的目标解析表） |
 | `/api/users`、`/api/users/{u}/…`（M15） | GET/POST · POST reset-token/disable/enable · DELETE | **仅超管**（建/重置一次性返回 token；最后超管行禁删——单语句条件判定） |
-| `/mcp` | POST | streamable-http MCP（多用户模式仅超管直连） |
+| `/mcp` | POST | streamable-http MCP（多用户模式仅超管直连；非 `/api` REST 面，不计入 23 路由——lib.rs `route_service` 挂载） |
 
 ### 11.2 MCP 工具（5 个，wire 冻结——M31 起 spec §A4-3 授权 additive 键）
 
-`mem_search`（scope 支持尾星前缀值语法；无时间参数）、`mem_get`（M31 起响应附 additive `sources_readable` 键——存在 `lt:t:` 指针 → true，旧客户端忽略）、`mem_add`（恒 pending）、`mem_capture`、`mem_source(id)`（M31：聚合回溯该记忆逐条 `lt:t:` 指针的 T0 原文，`{memory:{id,title?,type,scope}, sources:[{pointer,status,content?,truncated,pointer_hash?,note?}]}`——status ∈ exact/changed（+note「已非编码时原文」）/missing（+note，与 404 不同义）；M34 扩 `lt:e:` 簇指针（kind="memory" 条目：id/type/title?/status/excerpt，archived 亦可、不递归）；M44 再扩 **`lt:promote:`/`lt:generalize:`** 晋升/泛化指针（R-M44-8——记忆指针族三前缀同径按 id 回表，M34 语义原样延展）；未命中 → null）。stdio（DirectBackend 直连存储）与 http（RestBackend→REST，被 REST 全部治理语义覆盖）双传输同工具面；指针解析原语单点在 core `tpointer`（dream audit/upgrade 同源消费）。
+`mem_search`（scope 支持尾星前缀值语法；无时间参数）、`mem_get`（M31 起响应附 additive `sources_readable` 键——存在可下钻指针（`lt:t:` 或记忆指针族 `lt:e:`/`lt:promote:`/`lt:generalize:` 任一）→ true，M44 终审起三前缀族；旧客户端忽略）、`mem_add`（恒 pending）、`mem_capture`、`mem_source(id)`（M31：聚合回溯该记忆逐条 `lt:t:` 指针的 T0 原文，`{memory:{id,title?,type,scope}, sources:[{pointer,status,content?,truncated,pointer_hash?,note?}]}`——status ∈ exact/changed（+note「已非编码时原文」）/missing（+note，与 404 不同义）；M34 扩 `lt:e:` 簇指针（kind="memory" 条目：id/type/title?/status/excerpt，archived 亦可、不递归）；M44 再扩 **`lt:promote:`/`lt:generalize:`** 晋升/泛化指针（R-M44-8——记忆指针族三前缀同径按 id 回表，M34 语义原样延展）；未命中 → null）。stdio（DirectBackend 直连存储）与 http（RestBackend→REST，被 REST 全部治理语义覆盖）双传输同工具面；指针解析原语单点在 core `tpointer`（dream audit/upgrade 同源消费）。
 
 ### 11.3 Web UI（零 JS，html_escape 全覆盖）
 
@@ -530,7 +530,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 ## 18. 测试与验收体系
 
 - **803 测试通过 / 33 suites + examples 5**（M28 全量实跑全绿；lingtai-cli watch daemon deadline 两例为 M20 起负载敏感用例——高压负载偶发超时台账在案，M28 全量全绿；含 PG 真库参数化等价，M16 起双容器矩阵：`LINGTAI_TEST_PG_DSN` @15432 pgvector 容器承载 tantivy 逃生舱夹具（显式 `bm25_backend="tantivy"`）、`LINGTAI_TEST_PGSEARCH_DSN` @15433 paradedb 容器承载 pg_search 主路径矩阵（集合级跨后端断言 R-M16-3、过滤下推、tiebreak、自愈、门面 e2e），M23/M24 起另有 AGE 容器 `LINGTAI_TEST_AGE_DSN` @15434 与 Neo4j 容器 `LINGTAI_TEST_NEO4J_URI` @17687 承载三图实现等价矩阵（机器级步骤见项目记忆 lingtai-pg-test-env）；M15 起 serve 多用户夹具全部走 DB 建号——bootstrap 超管经 `POST /api/users`，生产同链路，`AuthIdentities::multi` 静态表已退役）；关键性质：双后端逐测试等价、恒等式锁定（explain/recall）、行为级断言（wiremock 请求体/计数、库行级、版本链行数、逐字节输出比对）。
-- **9 个验收脚本**（`scripts/accept-m1..m9.sh` + `accept-m30.sh`〔M30：四管道自动批准 + audit 三分支 + /review 观测面全链〕+ `accept-m31.sh`〔M31：T0 原文回溯——REST `/api/transcripts/{id}` 双语义 + MCP mem_source 五件套冒烟 + 多用户 owner 门〕；m3 挂 `LINGTAI_ACCEPT_PG_DSN`——M16 起指向 pgsearch 容器 @15433（R-M16-2），段 B 含灾备冒烟；其余 sqlite 单后端）端到端锁行为。
+- **10 个验收脚本**（`scripts/accept-m1..m9.sh`（实为 m1/m2/m3/m5/m7/m8/m9 七个）+ `accept-m30.sh`〔M30：四管道自动批准 + audit 三分支 + /review 观测面全链〕+ `accept-m31.sh`〔M31：T0 原文回溯——REST `/api/transcripts/{id}` 双语义 + MCP mem_source 五件套冒烟 + 多用户 owner 门〕+ `accept-m44.sh`〔M44：晋升级 L1/L2 全链——授权面/三臂/泛化/events 白盒/MCP mem_source 三前缀冒烟/gen 项目节〕；m3 挂 `LINGTAI_ACCEPT_PG_DSN`——M16 起指向 pgsearch 容器 @15433（R-M16-2），段 B 含灾备冒烟；其余 sqlite 单后端）端到端锁行为。
 - **SDD 流程**（superpowers:subagent-driven-development）：每任务实现者→审查者→修复回合（≤5）→整分支 opus 终审；裁决链（R-XX-N）全部记 `.superpowers/sdd/<plan>/progress.md`——本文档任何条目的"为什么"都在那里。
 - 流程备忘：全量测试跨进程共享 PG 测试库会互 truncate 制造假失败——全量应排队执行。
 

@@ -1,10 +1,11 @@
-//! 晋升级（promote_pass L1+L2，M44 spec Part C，R-M44-2/3/4/6/7）行为
+//! 晋升级（promote_pass L1+L2，M44 spec Part C，R-M44-2/3/4/6/7/9）行为
 //! 测试：wiremock 假 chat + tempdir 库（sqlite，dream 测试族无 embedder
 //! 先例），覆盖路由表全臂——①高置信晋升（active + `lt:promote:` 指针 +
 //! `memories.approved` pipeline=promote 事件 + `dream.promote` 事件形状 +
 //! 原件双活不动）②低置信 pending 提议（无 approved 事件）③判不值得 →
-//! 内容寻址否决 memo（二轮 memo 命中零 LLM）④无 ACL 行资格门拦截
-//! （零写入零 LLM）⑤二轮指针防重全 skip ⑥目标库 knn 前置查重（零 LLM）
+//! 内容寻址否决 memo（二轮 memo 命中零 LLM）④无 ACL 行 → 结构性零资格
+//! 短路（R-M44-9：全零报告/零写入/零 LLM/零事件；④b 非 project ACL 行
+//! 同短路）⑤二轮指针防重全 skip ⑥目标库 knn 前置查重（零 LLM）
 //! ⑦失败语义（不可达整轮 Err / HTTP 5xx 计数跳过 / 坏 JSON 计数跳过且
 //! 不写 memo——下轮重试成功）⑧chat 缺席整轮 skip。另锁请求形状（system
 //! prompt 逐字 + user JSON {project, memory{id,title,body}}）。
@@ -13,6 +14,9 @@
 //! `lt:generalize:` 指针；等价件零触达；二轮全 skip）⑩无映射 →
 //! no_team_mapping 计数（零 LLM）⑪目标 team 库前置查重拦截（零 LLM）
 //! ⑫低置信 → pending 提议 ⑬!org_level → `gv:` memo（二轮全 skip）。
+//! 终审补充臂（⑭⑮）：⑭判定输入脱敏（redact=true——捕获 payload 含
+//! `[REDACTED:`、明文不外泄，M11 链路 e2e）⑮编辑救回（`pv:` memo 内容
+//! 寻址失配 → 重判 +1 LLM 调用、payload 携新 body，R-M44-7）。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -432,8 +436,9 @@ async fn declined_writes_content_addressed_memo() {
     );
 }
 
-/// ④ 无 ACL 行（资格门，R-M44-2）：skipped_not_member 计数、零写入、
-/// 零 LLM 调用（reader 角色同拒——单测矩阵已锁，e2e 锁无行主路径）。
+/// ④ 无 ACL 行（资格门 + R-M44-9 结构性零资格短路）：无任何 project:
+/// scope 的 ≥Writer ACL 行且映射为空 → 扫描前整轮短路，全零报告、零
+/// 写入、零 LLM 调用、零事件（reader 角色同拒——单测矩阵已锁）。
 #[tokio::test]
 async fn no_acl_row_skips_with_zero_writes() {
     let dir = tempfile::tempdir().unwrap();
@@ -458,14 +463,12 @@ async fn no_acl_row_skips_with_zero_writes() {
     )
     .await
     .unwrap();
+    // R-M44-9 短路：默认报告（零候选零 skip 计数——不进扫描，资格门
+    // 无从计数；缺省部署稳态安静的前提）
     assert_eq!(
-        (
-            rep.l1.candidates,
-            rep.l1.skipped_not_member,
-            rep.l1.promoted
-        ),
-        (1, 1, 0),
-        "无行不晋（超管旁路不获资格）"
+        rep,
+        lingtai_dream::PromoteReport::default(),
+        "无行不晋（超管旁路不获资格；结构性短路零漂移）"
     );
     assert!(
         memories_in(&lt, "project:lingtai", &MemoryStatus::Active)
@@ -475,8 +478,65 @@ async fn no_acl_row_skips_with_zero_writes() {
     );
     assert!(approved_payloads(dir.path()).is_empty(), "零 approved 事件");
     assert!(
+        dream_promote_payloads(dir.path()).is_empty(),
+        "零 dream.promote 事件（全零轮安静）"
+    );
+    assert!(
         server.received_requests().await.unwrap().is_empty(),
         "资格门在 LLM 前——零调用"
+    );
+}
+
+/// ④b 短路边界（R-M44-9）：ACL 行只在**非 project** scope（如 team:）且
+/// 映射为空 → 仍短路（project 前缀外的授权不构成 L1 资格、映射空无 L2
+/// 目标）——默认报告、零事件、零 LLM。
+#[tokio::test]
+async fn non_project_acl_row_only_still_short_circuits() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // 仅 team scope 的 admin 行 + personal 记忆候选（三段子 scope）
+    lt.store
+        .set_acl("team:eng", "alice", Role::Admin)
+        .await
+        .unwrap();
+    add_semantic(
+        &lt,
+        "personal:alice:lingtai",
+        "团队备忘",
+        "团队例会纪要归档到共享知识库后按季清理一次。",
+    )
+    .await;
+
+    let (server, chat) = chat_returning(r#"{"worth_sharing": true, "confidence": 0.9}"#).await;
+    let rep = promote_pass(
+        Arc::clone(&lt),
+        Some(chat),
+        20,
+        CONF_FLOOR,
+        CONF_FLOOR,
+        DEDUP_SIM,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rep,
+        lingtai_dream::PromoteReport::default(),
+        "非 project ACL 行不构成资格——短路"
+    );
+    assert!(
+        memories_in(&lt, "project:lingtai", &MemoryStatus::Active)
+            .await
+            .is_empty(),
+        "零写入"
+    );
+    assert!(
+        dream_promote_payloads(dir.path()).is_empty(),
+        "零事件（team 行不救活 pass）"
+    );
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "零 LLM 调用"
     );
 }
 
@@ -970,11 +1030,18 @@ async fn l2_generalizes_equivalent_project_memories_to_team() {
 }
 
 /// ⑩ 无归属映射：project:other 的候选 → no_team_mapping 计数（事件
-/// 断言）、零 LLM 调用、零写入（不判不强造目标）。
+/// 断言）、零 LLM 调用、零写入（不判不强造目标）。注：R-M44-9 短路要
+/// 求「无任何 project ≥Writer 行**且**映射为空」——本臂放一条无关项目
+/// 的 writer 行保 pass 活性，否则整轮在扫描前短路、no_team_mapping 无
+/// 从计数（短路边界由 ④/④b 锁定）。
 #[tokio::test]
 async fn l2_no_team_mapping_skips_without_llm() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    lt.store
+        .set_acl("project:lingtai", "alice", Role::Writer)
+        .await
+        .unwrap();
     add_semantic(
         &lt,
         "project:other",
@@ -1244,5 +1311,175 @@ async fn l2_not_org_level_declines_with_memo_second_round_skips() {
         memories_in(&lt, "team:eng", &MemoryStatus::Active)
             .await
             .is_empty()
+    );
+}
+
+/// ⑭ 判定输入脱敏（M11 链路 e2e 臂）：redact=true 时 body 中的可识别
+/// 凭据（`sk-live-…` api_key 族）先脱敏后截断进判定 payload——捕获的
+/// user JSON 含 `[REDACTED:`、明文不外泄；库内原件与晋升副本逐字保留
+/// 原文（脱敏只作用 LLM 输入侧，原件零触碰）。
+#[tokio::test]
+async fn judge_payload_redacts_secrets_before_llm() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    lt.store
+        .set_acl("project:lingtai", "alice", Role::Writer)
+        .await
+        .unwrap();
+    let orig = add_semantic(
+        &lt,
+        "personal:alice:lingtai",
+        "密钥纪律",
+        "线上排查用只读密钥 sk-live-abcdef1234567890 挂环境变量按周轮换。",
+    )
+    .await;
+
+    let (server, chat) = chat_returning(r#"{"worth_sharing": true, "confidence": 0.9}"#).await;
+    let rep = promote_pass(
+        Arc::clone(&lt),
+        Some(chat),
+        20,
+        CONF_FLOOR,
+        CONF_FLOOR,
+        DEDUP_SIM,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.l1.promoted, 1, "脱敏不影响路由");
+
+    // 捕获的判定 payload：body 含脱敏标记、明文缺席
+    let reqs = server.received_requests().await.expect("captured requests");
+    assert_eq!(reqs.len(), 1, "一次单条判定调用");
+    let user = user_json_of(&reqs[0]);
+    let body = user["memory"]["body"].as_str().expect("body str");
+    assert!(
+        body.contains("[REDACTED:"),
+        "判定 payload 先脱敏（api_key 族命中）：{body}"
+    );
+    assert!(
+        !body.contains("sk-live-abcdef1234567890"),
+        "明文凭据不得进 LLM 输入"
+    );
+
+    // 原件零触碰：库内 body 原文保留（脱敏只在 LLM 输入侧）
+    let o = lt.store.get_memory(&orig.id).await.unwrap().unwrap();
+    assert!(
+        o.body.contains("sk-live-abcdef1234567890"),
+        "原件原文不动（双活铁则）"
+    );
+}
+
+/// ⑮ 编辑救回（R-M44-7 内容寻址 memo 的失配臂）：否决（worth=false →
+/// `pv:` memo）后经 `update`（PATCH 同径，版本链快照）改写原件 body →
+/// hash 变 → memo 失配 → 重判：+1 LLM 调用、捕获 payload 携新 body、
+/// 新 memo 键落库（旧键原位共存）。
+#[tokio::test]
+async fn editing_original_rejudges_after_decline_memo() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    lt.store
+        .set_acl("project:lingtai", "alice", Role::Writer)
+        .await
+        .unwrap();
+    let orig = add_semantic(
+        &lt,
+        "personal:alice:lingtai",
+        "复盘记录",
+        "我个人喜欢在深夜重构代码，白天开会效率高。",
+    )
+    .await;
+
+    // 一轮：判不值得 → pv: memo（内容寻址键 = 原 title+body 的 hash16）
+    let (server, chat) =
+        chat_returning(r#"{"worth_sharing": false, "confidence": 0.9, "reason": "个人偏好"}"#)
+            .await;
+    let rep = promote_pass(
+        Arc::clone(&lt),
+        Some(chat.clone()),
+        20,
+        CONF_FLOOR,
+        CONF_FLOOR,
+        DEDUP_SIM,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!((rep.l1.candidates, rep.l1.declined), (1, 1));
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        1,
+        "一轮一次判定调用"
+    );
+    let old_key = memo_key_of(&orig);
+    assert_eq!(
+        lt.store.get_dream_state(&old_key).await.unwrap().as_deref(),
+        Some("1"),
+        "旧 memo 在场"
+    );
+
+    // 编辑原件 body（update/PATCH 同径——store 整体更新 + 版本链快照）
+    let new_body = "团队复盘统一在迭代末进行：先看燃尽再看阻塞项，结论沉淀进项目库。";
+    let edited = lt
+        .update(
+            &orig.id,
+            &NewMemory {
+                type_: MemoryType::Semantic,
+                scope: "personal:alice:lingtai".into(),
+                title: Some("复盘记录".into()),
+                body: new_body.into(),
+                confidence: 0.8,
+                status: MemoryStatus::Active,
+                tags: vec![],
+                sources: vec![],
+            },
+            "alice",
+            "编辑救回：从个人偏好改写为团队流程",
+        )
+        .await
+        .unwrap();
+    assert_eq!(edited.body, new_body);
+    assert!(
+        !versions_of(dir.path(), &orig.id).is_empty(),
+        "编辑走版本链（与 dream 双动 Snapshot 区分）"
+    );
+
+    // 二轮：hash 变 → memo 失配 → 重判（+1 LLM 调用），payload 携新 body
+    let rep2 = promote_pass(
+        Arc::clone(&lt),
+        Some(chat),
+        20,
+        CONF_FLOOR,
+        CONF_FLOOR,
+        DEDUP_SIM,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (rep2.l1.candidates, rep2.l1.declined),
+        (1, 1),
+        "重判后同判不值得（stub 恒 false）→ 新 memo"
+    );
+    let reqs = server.received_requests().await.expect("captured requests");
+    assert_eq!(reqs.len(), 2, "+1 LLM 调用（memo 失配重判）");
+    let user = user_json_of(reqs.last().unwrap());
+    assert_eq!(
+        user["memory"]["body"],
+        json!(new_body),
+        "重判 payload 携编辑后的新 body"
+    );
+    // 新 memo 键（新 hash）落库，旧键原位共存（内容寻址不迁移）
+    let new_key = memo_key_of(&edited);
+    assert_ne!(old_key, new_key, "memo 键随内容变（hash16 失配）");
+    assert_eq!(
+        lt.store.get_dream_state(&new_key).await.unwrap().as_deref(),
+        Some("1"),
+        "新 memo 落库"
+    );
+    assert_eq!(
+        lt.store.get_dream_state(&old_key).await.unwrap().as_deref(),
+        Some("1"),
+        "旧 memo 原位共存（不迁移不清理）"
     );
 }

@@ -15,7 +15,10 @@
 //! 1. **候选**：`list_memories`（modified_at DESC）近窗 `scan` 条内
 //!    active 的三段 personal + semantic/procedural 型（[`l1_candidate`]，
 //!    R-M44-3：episodic 单场记忆/画像件/反馈不晋——共享库收的是跨人
-//!    通用的知识与流程）；无水位——防重由三路守卫承担（见 3）。
+//!    通用的知识与流程）；无水位——防重由三路守卫承担（见 3）。候选
+//!    扫描前有**结构性零资格短路**（R-M44-9，见 [`promote_pass`] 头注）：
+//!    无任何 `project:` scope 的 ≥Writer ACL 行且 project_team 映射为空
+//!    → 直接返回全零报告（两相都只可能产出全 skip 计数——零候选零动作）。
 //! 2. **资格门（R-M44-2）**：scope_acl 行 `(project:<project>, owner)`
 //!    角色 writer|admin 才可晋（reader = 观察者不晋；无行不晋——
 //!    **超管旁路不获资格**：本 pass 只读原始 ACL 行，不构造 serve 的
@@ -457,6 +460,16 @@ fn l2_payload(l2: &L2Rep) -> serde_json::Value {
 /// 读写失败；chat 缺席整轮 skip（`skipped_reason = "no chat"`，零写入
 /// 零报错）。原件永不改动（双活，R-M44-3——L2 的等价簇成员同样零触达，
 /// R-M44-6）。
+///
+/// **结构性零资格短路（R-M44-9）**：ACL/映射加载后、候选扫描前，若
+/// 无任何 `project:` scope 的 ≥Writer ACL 行**且** project_team 映射
+/// 为空 → 直接返回默认报告（零计数零事件——调度层 touched 判定同安
+/// 静）。此时 L1 全员必被资格门拦（skipped_not_member）、L2 全员必
+/// no_team_mapping，正常路径会每轮落 `dream.promote` 事件 + 调度 info
+/// 日志——在缺省部署（M44 后三段 personal 子 scope 常见、无任何项目
+/// 授权）下成为永久噪音，违反 spec §2.1/§8-1「无 ACL 行时零候选自然
+/// 短路……零候选零动作」的稳态安静铁则。任一前提不满足（有项目
+/// writer/admin 行，或映射非空）则照常扫描——计数面/事件面零漂移。
 pub async fn promote_pass(
     lt: Arc<Lingtai>,
     chat: Option<ChatClient>,
@@ -474,13 +487,33 @@ pub async fn promote_pass(
         return Ok(report);
     };
 
-    // 近窗候选快照（modified_at DESC，scan 条）+ ACL/向量全量（个人规模
-    // 全表拉取，link/profile 先例）
+    // ACL 全量 + L2 归属映射（个人规模全表拉取，link/profile 先例）：
+    // 映射 v12 project_team（Task 1 DAO），slug → `team:<name>` 全形
+    // scope，内存索引——行量 = 项目数。
+    let acl: Vec<AclRow> = lt.store.list_acl().await?;
+    let mapping: HashMap<String, String> = lt
+        .store
+        .list_project_team()
+        .await?
+        .into_iter()
+        .map(|r| (r.project, r.team))
+        .collect();
+    // 结构性零资格短路（R-M44-9，见本函数头注）：无任何 `project:`
+    // scope 的 ≥Writer ACL 行且映射为空 → 两相都只可能产出全 skip
+    // 计数（skipped_not_member / no_team_mapping），提前返回默认报告
+    // ——零计数零事件零调度日志（spec §2.1/§8-1「零候选零动作」）。
+    let any_project_writer = acl
+        .iter()
+        .any(|r| r.scope.starts_with("project:") && r.role >= Role::Writer);
+    if !any_project_writer && mapping.is_empty() {
+        return Ok(report);
+    }
+
+    // 近窗候选快照（modified_at DESC，scan 条）+ 向量全量
     let recent = lt
         .store
         .list_memories(None, Some(&MemoryStatus::Active), None, scan as u32, 0)
         .await?;
-    let acl: Vec<AclRow> = lt.store.list_acl().await?;
     let vectors = lt.store.get_all_vectors().await?;
     let vec_by_id: HashMap<String, Vec<f32>> =
         vectors.into_iter().map(|(id, _, v)| (id, v)).collect();
@@ -658,15 +691,8 @@ pub async fn promote_pass(
     // ---- L2 相（project→team 泛化，R-M44-4/6）：同轮紧随 L1，共用
     // recent 快照（L1 本轮落库的 project 条不在快照内——下轮才入窗，
     // 天然错峰不重复判定）----
-    // 归属映射：project slug → team scope（v12 project_team，Task 1 DAO；
-    // 全表拉取建内存索引——行量 = 项目数，个人规模先例）
-    let mapping: HashMap<String, String> = lt
-        .store
-        .list_project_team()
-        .await?
-        .into_iter()
-        .map(|r| (r.project, r.team))
-        .collect();
+    // 归属映射已在扫描前与 ACL 同批加载（短路判定需要其空否——见函数
+    // 头 R-M44-9）：project slug → team scope（v12 project_team）。
     for m in recent.iter().filter(|m| l2_candidate(m)) {
         report.l2.candidates += 1;
         // 目标解析：无映射跳过（不判不强造目标）

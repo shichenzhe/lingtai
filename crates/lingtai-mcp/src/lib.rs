@@ -114,14 +114,19 @@ pub(crate) fn owner_of_scope(scope: &str) -> Option<&str> {
     lingtai_core::tpointer::owner_of_scope(scope)
 }
 
-/// sources 里是否存在可下钻指针（R-M34-5，M34 起）：`lt:t:` transcript
-/// 指针或 `lt:e:` memory 条目指针**任一在场** → true（mem_get 的
-/// `sources_readable` 提示与 mem_source 的回溯范围共用同一判定——语义
-/// =「存在可下钻指针」，M34 后 lt:e: 亦可回溯）。
+/// sources 里是否存在可下钻指针（R-M34-5，M34 起；M44 扩三前缀族）：
+/// `lt:t:` transcript 指针或记忆指针族（`lt:e:` 簇指针 / `lt:promote:`
+/// L1 晋升指针 / `lt:generalize:` L2 泛化指针，R-M44-8）**任一在场** →
+/// true（mem_get 的 `sources_readable` 提示与 mem_source 的回溯范围共用
+/// 同一判定——语义 =「存在可下钻指针」；M44 起晋升/泛化件的单族指针
+/// 亦如实提示可下钻，两判定面同步三前缀）。
 pub(crate) fn has_drilldown_pointer(sources: &[String]) -> bool {
-    sources
-        .iter()
-        .any(|s| s.starts_with("lt:t:") || s.starts_with("lt:e:"))
+    sources.iter().any(|s| {
+        s.starts_with("lt:t:")
+            || s.starts_with("lt:e:")
+            || s.starts_with("lt:promote:")
+            || s.starts_with("lt:generalize:")
+    })
 }
 
 /// （M44，R-M44-8）记忆指针 id 剥离：`lt:e:`（M34 簇指针）/
@@ -508,11 +513,12 @@ impl MemServer {
     }
 
     /// 按 id 读取单条记忆；未命中返回 null。M31 起响应附 `sources_readable`
-    /// （存在可下钻指针 → true——`lt:t:`/`lt:e:` 任一，M34 起两类 R-M34-5；
-    /// 配 mem_source 回溯，additive）。
+    /// （存在可下钻指针 → true——`lt:t:` transcript 与记忆指针族
+    /// `lt:e:`/`lt:promote:`/`lt:generalize:` 任一，M34 两类 R-M34-5、
+    /// M44 起三前缀族；配 mem_source 回溯，additive）。
     #[tool(
         name = "mem_get",
-        description = "Get a memory by id. Returns null when not found. The response carries sources_readable: true when the memory has drill-down pointers (`lt:t:` transcript or `lt:e:` memory entries) — trace them with mem_source."
+        description = "Get a memory by id. Returns null when not found. The response carries sources_readable: true when the memory has drill-down pointers (`lt:t:` transcript pointers, or memory pointers — `lt:e:` cluster entries, `lt:promote:` promotion originals, `lt:generalize:` generalization originals) — trace them with mem_source."
     )]
     async fn mem_get(
         &self,
@@ -533,7 +539,7 @@ impl MemServer {
     /// 失败（M41 起）折 kind=error entry 不炸聚合。
     #[tool(
         name = "mem_source",
-        description = "Trace a memory's source pointers. Two pointer kinds: `lt:t:` transcript pointers resolve to source transcript text (both pointer generations); `lt:e:` cluster pointers — and `lt:promote:`/`lt:generalize:` promotion pointers (M44: promoted project/team rows trace back to their personal/project originals) — resolve to the linked memory rows, including archived originals (upgrade archives them in the same round), as summaries {id, type, title?, status, excerpt (first 200 chars)} you can drill into with mem_get/mem_source. Input is a memory id. Returns {memory: {id, title?, type, scope}, sources: [{kind, pointer, ...}]}. kind=transcript entries carry {status: exact = verbatim original | changed = hash mismatch, current row returned (see note) | missing = no row behind the pointer (see note; not an error), content?, truncated, pointer_hash?, note?}; kind=memory entries carry {id, type, title?, status = the row status (pending|active|conflict|archived) or missing (no row; see note), excerpt}; kind=error entries carry {error} — that pointer's trace failed at the infrastructure level (transport / 5xx / decode drift) and is isolated per pointer; other entries are unaffected. Returns null when the memory id is not found."
+        description = "Trace a memory's source pointers. Two pointer kinds: `lt:t:` transcript pointers resolve to source transcript text (both pointer generations); `lt:e:` cluster pointers — and `lt:promote:`/`lt:generalize:` promotion pointers (M44: promoted project/team rows trace back to their personal/project originals) — resolve to the linked memory rows (for `lt:e:` upgrade archives originals in the same round; `lt:promote:`/`lt:generalize:` originals are never modified — promote copies, never moves) as summaries {id, type, title?, status, excerpt (first 200 chars)} you can drill into with mem_get/mem_source. Input is a memory id. Returns {memory: {id, title?, type, scope}, sources: [{kind, pointer, ...}]}. kind=transcript entries carry {status: exact = verbatim original | changed = hash mismatch, current row returned (see note) | missing = no row behind the pointer (see note; not an error), content?, truncated, pointer_hash?, note?}; kind=memory entries carry {id, type, title?, status = the row status (pending|active|conflict|archived) or missing (no row; see note), excerpt}; kind=error entries carry {error} — that pointer's trace failed at the infrastructure level (transport / 5xx / decode drift) and is isolated per pointer; other entries are unaffected. Returns null when the memory id is not found."
     )]
     async fn mem_source(
         &self,
@@ -634,9 +640,11 @@ mod tests {
         assert_eq!(owner_of_scope("personal::proj"), None, "空首段 → None");
     }
 
-    /// sources_readable 判定三态（R-M34-5）：`lt:t:` 在场 → true；仅
-    /// `lt:e:` 在场 → true（M34 新——semantic 升格产物只有簇指针也可下钻）；
-    /// 两者皆无（lt:file:/chat:/空）→ false。
+    /// sources_readable 判定三态（R-M34-5；M44 三前缀族，R-M44-8）：
+    /// `lt:t:` 在场 → true；仅记忆指针族（`lt:e:` 簇 / `lt:promote:`
+    /// 晋升 / `lt:generalize:` 泛化）在场 → true（单族指针亦如实提示
+    /// 可下钻——与 mem_source 回溯范围同判定）；四族皆无（lt:file:/
+    /// chat:/空）→ false。
     #[test]
     fn has_drilldown_pointer_recognizes_both_pointer_kinds() {
         assert!(has_drilldown_pointer(&srcs(&[
@@ -653,6 +661,15 @@ mod tests {
         assert!(has_drilldown_pointer(&srcs(&[
             "lt:file:x.md",
             "lt:e:01ORIGORIGORIGORIGORIGORIG"
+        ])));
+        // M44 单族指针：lt:promote:（L1 晋升件→个人原件）/
+        // lt:generalize:（L2 泛化件→项目原件）任一在场 → true
+        assert!(has_drilldown_pointer(&srcs(&[
+            "lt:promote:01PROMPROMPROMPROMPROM01"
+        ])));
+        assert!(has_drilldown_pointer(&srcs(&[
+            "lt:file:x.md",
+            "lt:generalize:01GENGENGENGENGENGEN01"
         ])));
         assert!(!has_drilldown_pointer(&srcs(&["lt:file:x.md", "chat:42"])));
         assert!(!has_drilldown_pointer(&srcs(&[])));
