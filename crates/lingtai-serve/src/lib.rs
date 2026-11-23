@@ -358,10 +358,13 @@ impl<'de> serde::de::Deserialize<'de> for PositiveF64 {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = f64::deserialize(d)?;
         // is_finite 一并拒 NaN 与 ±inf（NaN/inf 的比较语义均不可靠，
-        // 显式前置判——NaN <= 0.0 为 false，不能只写 v <= 0.0）
-        if !v.is_finite() || v <= 0.0 {
+        // 显式前置判——NaN <= 0.0 为 false，不能只写 v <= 0.0）；
+        // 上界钉 f32::MAX（终审 L-3：打分侧 as f32 转换，(f32::MAX,
+        // f64::MAX] 的有限值会饱和成 inf——F-3 防的 JSON-null 退化从
+        // 另一带宽进入，解析期一并拒）
+        if !v.is_finite() || v <= 0.0 || v > f32::MAX as f64 {
             return Err(serde::de::Error::custom(format!(
-                "type_weights values must be positive finite floats, got {v}"
+                "type_weights values must be positive finite floats (<= f32::MAX), got {v}"
             )));
         }
         Ok(PositiveF64(v))

@@ -903,6 +903,14 @@ fn serve_config_type_weights_parse_and_domain_validation() {
         toml::from_str::<ServeConfig>("[search.type_weights]\nfeedback = inf\n").is_err(),
         "inf 拒（F-3：inf 分被 serde_json 序列化成 null 的退化边角——拒绝优于接受）"
     );
+    assert!(
+        toml::from_str::<ServeConfig>("[search.type_weights]\nsemantic = 1e39\n").is_err(),
+        "f32 饱和带宽拒（终审 L-3：> f32::MAX 的有限值在打分侧 as f32 饱和成 inf——解析期一并拒）"
+    );
+    assert!(
+        toml::from_str::<ServeConfig>("[search.type_weights]\nsemantic = 3.0e38\n").is_ok(),
+        "f32::MAX 内的合法大值放行（上界含边界值本身）"
+    );
     // 非法 type 名拒（五 type 显式键集外不收——deny_unknown_fields）
     assert!(
         toml::from_str::<ServeConfig>("[search.type_weights]\nfoo = 1.5\n").is_err(),
