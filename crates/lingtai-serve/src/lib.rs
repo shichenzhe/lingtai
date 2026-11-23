@@ -120,6 +120,11 @@ impl Default for GenCfg {
 ///（链接级第七位参数，见 [`LinkCfg`]——整段缺省时链接级照跑缺省参数）。
 /// M43 起接 `audit_on_write`（on-write 横向对账开关，缺省开——encode
 /// 每条新记忆入库后的同 scope 矛盾裁决，见 lingtai-dream audit_write）。
+/// M44 起接晋升级五键（spec §2.2：`promote`/`promote_scan`/
+/// `promote_confidence_floor`/`generalize_confidence_floor`/
+/// `promote_dedup_sim`——第八位 pass 的总开关/扫描窗/L1、L2 人审阈与
+/// 前置查重下限，见字段注；缺省开的零漂移由 ACL 资格门保证——无
+/// project ACL 行的部署晋升级全程零动作，spec §2.1）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default)]
 pub struct DreamCfg {
@@ -172,6 +177,32 @@ pub struct DreamCfg {
     /// 整体短路（encode 路径逐字节零漂移）。**缺省 true**（R-M43-3 有意
     /// 行为变更，用户授权链：薄弱点②推进——台账记翻案锚与成本 caveat）。
     pub audit_on_write: bool,
+    /// 晋升级总开关（M44，spec §2.2）：true = link 之后同轮跑
+    /// [`lingtai_dream::promote_pass`]（L1 personal→project 晋升 + L2
+    /// project→team 泛化，dream 第八位 pass）；false = 整体短路零漂移。
+    /// **缺省 true**——缺省零漂移由 ACL 资格门保证：无 project ACL 行的
+    /// 单用户/无鉴权部署 promote 全程零动作（spec §2.1 论证）。
+    pub promote: bool,
+    /// 晋升级每轮候选上限（M44，spec §2.2；沿 `upgrade_scan` 先例——
+    /// 无水位、每轮取最近 active 记忆窗口）。**缺省 500**；0 = 关闭
+    /// 晋升级（pass 内部全零返回，稳态安静）。
+    pub promote_scan: usize,
+    /// L1 晋升低置信人审阈值（M44，spec §2.2）：LLM 判 worth 而
+    /// confidence < 此值 → 落 project 库 pending 人审（≥ 此值直接
+    /// active）。**缺省 0.7**；消费时钳 [0,1]
+    /// （[`DreamCfg::promote_floors`]），NaN 启动校验报错
+    /// （[`validate_dream_promote_floats`]）。
+    pub promote_confidence_floor: f64,
+    /// L2 泛化低置信人审阈值（M44，spec §3.2，R-M44-4/6）：LLM 判
+    /// org_level 而 confidence < 此值 → 落 team 库 pending 人审。
+    /// **缺省 0.8**（比 L1 严——team 广播面更宽，误泛化代价更高）；
+    /// 消费时钳 [0,1]，NaN 启动校验报错。
+    pub generalize_confidence_floor: f64,
+    /// 目标库前置查重相似度下限（M44，spec §2.2；L1/L2 共用——无矩阵
+    /// 证据不分裂键，spec §5.1 递延项）：目标库 knn top-1 相似度 ≥ 此值
+    /// → deduped 跳过（不重写等价内容）。**缺省 0.6**；消费时钳 [0,1]，
+    /// NaN 启动校验报错。
+    pub promote_dedup_sim: f64,
     /// 链接级参数（M21，spec §12.17）：`[dream.link]` 两键
     /// （[`LinkCfg`]）——整段缺省时链接级**照跑缺省参数**（行为可关的
     /// 语义在参数自身：top_n=0 关闭；降级铁则见 LinkCfg 字段注）。
@@ -612,6 +643,32 @@ fn validate_search_road_weights(cfg: &ServeConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 晋升级三浮点键校验（M44，spec §2.2；`run()` 启动消费）：NaN 属配置
+/// 错误，启动明确报错（[`validate_search_road_weights`] 先例——文案含
+/// 键名与值域指引自助修复）；越界值不在此拦（消费点钳 [0,1]，见
+/// [`DreamCfg::promote_floors`]——与 road_weights「负值钳 0」同口径：
+/// 越界语义明确可收边，NaN 比较语义不可靠必须拒）。
+fn validate_dream_promote_floats(cfg: &ServeConfig) -> anyhow::Result<()> {
+    for (key, v) in [
+        (
+            "promote_confidence_floor",
+            cfg.dream.promote_confidence_floor,
+        ),
+        (
+            "generalize_confidence_floor",
+            cfg.dream.generalize_confidence_floor,
+        ),
+        ("promote_dedup_sim", cfg.dream.promote_dedup_sim),
+    ] {
+        anyhow::ensure!(
+            !v.is_nan(),
+            "[dream] {key} = NaN 非法：需 [0,1]（越界消费时钳 [0,1]）；\
+             NaN 属配置错误，请修正后重启"
+        );
+    }
+    Ok(())
+}
+
 impl Default for ServerCfg {
     fn default() -> Self {
         Self {
@@ -676,8 +733,30 @@ impl Default for DreamCfg {
             profile: true,
             invalidate_on_rewrite: true,
             audit_on_write: true,
+            // M44（spec §2.2/§3.2）：晋升级缺省开 + 500/0.7/0.8/0.6
+            promote: true,
+            promote_scan: 500,
+            promote_confidence_floor: 0.7,
+            generalize_confidence_floor: 0.8,
+            promote_dedup_sim: 0.6,
             link: LinkCfg::default(),
         }
+    }
+}
+
+impl DreamCfg {
+    /// 晋升级三浮点键注入形态（M44，spec §2.2；`dream_sched` 消费）：
+    /// 钳 [0,1]——负值→0（floor 收紧到全人审/dedup 全拦截方向的保守
+    /// 收边）、>1→1（floor 放宽到全直批），沿 [`SearchCfg::road_weights`]
+    /// 「负值钳 0」先例（配置错误按收边处理不报错）；NaN 穿透 clamp
+    /// （NaN 比较恒 false），由启动校验 [`validate_dream_promote_floats`]
+    /// 拦截。
+    pub fn promote_floors(&self) -> (f64, f64, f64) {
+        (
+            self.promote_confidence_floor.clamp(0.0, 1.0),
+            self.generalize_confidence_floor.clamp(0.0, 1.0),
+            self.promote_dedup_sim.clamp(0.0, 1.0),
+        )
     }
 }
 
@@ -1342,6 +1421,11 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
              Rewrite re-captures classify but do not invalidate session memories"
         );
     }
+    // 晋升级三浮点键（M44，[dream] promote_confidence_floor /
+    // generalize_confidence_floor / promote_dedup_sim）：NaN 启动校验拦截
+    //（配置错误不得静默）；越界由消费点钳 [0,1]（dream_sched 启动捕获经
+    // [`DreamCfg::promote_floors`]）
+    validate_dream_promote_floats(&cfg)?;
     if weights.all_disabled() {
         tracing::warn!("[search] 加权全 0：recency/confidence 因子关闭（原始 RRF/BM25 序）");
     } else {
@@ -2376,6 +2460,76 @@ mod tests {
             !cfg.dream.audit_on_write,
             "显式 false = encode 钩子整体短路（零漂移）"
         );
+    }
+
+    // ---- M44（spec §2.2）：[dream] 晋升级五键 ----
+
+    /// M44（spec §2.2/§3.2）晋升级配置面：`promote`（缺省 true，false
+    /// 整体短路零漂移）/ `promote_scan`（缺省 500，0=关——沿
+    /// `upgrade_scan` 先例）/ `promote_confidence_floor`（L1 低置信
+    /// 人审阈，缺省 0.7）/ `generalize_confidence_floor`（L2 人审阈，
+    /// 缺省 0.8——team 广播面更宽故更严）/ `promote_dedup_sim`（目标库
+    /// 前置查重下限，缺省 0.6，L1/L2 共用）。三浮点键消费时钳 [0,1]
+    /// （[`DreamCfg::promote_floors`]——负值→0、>1→1，沿
+    /// [`SearchCfg::road_weights`] 负值钳 0 先例）；NaN 属配置错误，
+    /// 启动校验明确报错（[`validate_dream_promote_floats`]，`run()`
+    /// 消费——沿 [`validate_search_road_weights`] NaN 拒先例）；
+    /// `promote_scan` 负值/非整数由 TOML→serde 解析直接拒绝（沿
+    /// `rrf_k` 先例）。
+    #[test]
+    fn config_dream_promote_five_keys_defaults_override_clamp_and_nan() {
+        // 缺省形态锁：true/500/0.7/0.8/0.6（spec §2.2 表 + §3.2 的 0.8）
+        let d = ServeConfig::default().dream;
+        assert!(
+            d.promote,
+            "缺省开（无 project ACL 行的部署全程零动作——缺省零漂移由 ACL 门保证，spec §2.1）"
+        );
+        assert_eq!(d.promote_scan, 500);
+        assert_eq!(d.promote_confidence_floor, 0.7);
+        assert_eq!(d.generalize_confidence_floor, 0.8);
+        assert_eq!(d.promote_dedup_sim, 0.6);
+        // 段缺失 → 缺省（serde(default)）
+        let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
+        assert_eq!(cfg.dream.promote_floors(), (0.7, 0.8, 0.6));
+        assert!(validate_dream_promote_floats(&cfg).is_ok());
+        // 显式覆盖：promote=false（第八 pass 整体短路）+ 非缺省 scan/floors
+        let cfg = parse_cfg(
+            "[dream]\npromote = false\npromote_scan = 100\n\
+             promote_confidence_floor = 0.55\ngeneralize_confidence_floor = 0.95\n\
+             promote_dedup_sim = 0.75\n",
+        );
+        assert!(
+            !cfg.dream.promote,
+            "显式 false = promote_pass 不进（零漂移）"
+        );
+        assert_eq!(cfg.dream.promote_scan, 100);
+        assert_eq!(
+            cfg.dream.promote_floors(),
+            (0.55, 0.95, 0.75),
+            "值域内原样透传"
+        );
+        assert!(validate_dream_promote_floats(&cfg).is_ok());
+        // 越界钳 [0,1]（负值→0、>1→1：配置错误按收边处理不报错——与
+        // road_weights 负值钳 0 同口径）
+        let cfg = parse_cfg(
+            "[dream]\npromote_confidence_floor = -1\n\
+             generalize_confidence_floor = 2\npromote_dedup_sim = 7\n",
+        );
+        assert_eq!(cfg.dream.promote_floors(), (0.0, 1.0, 1.0));
+        // NaN：启动校验明确报错（文案含键名——自助修复指引）
+        for key in [
+            "promote_confidence_floor",
+            "generalize_confidence_floor",
+            "promote_dedup_sim",
+        ] {
+            let cfg = parse_cfg(&format!("[dream]\n{key} = nan\n"));
+            let err = validate_dream_promote_floats(&cfg).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains(key), "{key} NaN 报错文案含键名：{msg}");
+        }
+        // promote_scan 负值/非整数：usize 解析直接拒（配置错误明确报错）
+        assert!(toml::from_str::<ServeConfig>("[dream]\npromote_scan = -5\n").is_err());
+        assert!(toml::from_str::<ServeConfig>("[dream]\npromote_scan = 1.5\n").is_err());
     }
 
     // ---- 冻结契约：config.example.toml 零生效键 ----

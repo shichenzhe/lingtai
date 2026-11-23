@@ -1,10 +1,12 @@
-//! dream 调度器（M2-4/M2-5/M5-T2/M5-T3/M7/M12-TB/M21/M43）：周期触发编码级
+//! dream 调度器（M2-4/M2-5/M5-T2/M5-T3/M7/M12-TB/M21/M43/M44）：周期触发编码级
 //! [`lingtai_dream::encode_pass`]、纠错级 [`lingtai_dream::audit_pass`]、
 //! 升级级 [`lingtai_dream::upgrade_pass`]、归并级
 //! [`lingtai_dream::merge_pass`]、画像级 [`lingtai_dream::profile_pass`]、
-//! 衰减级 [`lingtai_dream::decay_pass`] 与链接级
-//! [`lingtai_dream::link_pass`]（encode → audit → upgrade → merge →
-//! profile → decay → link 同轮先后执行；M43 起 encode 每条新记忆入库后
+//! 衰减级 [`lingtai_dream::decay_pass`]、链接级
+//! [`lingtai_dream::link_pass`] 与晋升级 [`lingtai_dream::promote_pass`]
+//!（M44 第八位，L1 personal→project 晋升 + L2 project→team 泛化；
+//! encode → audit → upgrade → merge → profile → decay → link → promote
+//! 同轮先后执行；M43 起 encode 每条新记忆入库后
 //! 挂 on-write 横向对账钩子——`audit_on_write` 缺省开，encode_pass 内逐条
 //! 调用，计数并入 encode 轮日志/事件；audit 无水位、每轮独立抽查
 //! `audit_sample` 条；upgrade 无水位、每轮取最近 `upgrade_scan` 条
@@ -18,18 +20,23 @@
 //! upgrade 的 false 簇（`ug:`）均记忆化进 dream_state——成员未变的轮次
 //! 整对/整簇剔除，全零报告不落事件、不出 info 日志，零重送 LLM。衰减级
 //! 与画像级同口径：地板短路纯计数与被否决硬提议跳过的稳态轮不落事件；
-//! 画像输入水位未动的轮次整级安静跳过。
+//! 画像输入水位未动的轮次整级安静跳过。晋升级同口径：全零轮（无候选/
+//! `promote_scan = 0`）与 skip 态不出 info 日志。
 //!
 //! 降级铁则：未配置 `llm.chat`（或配置非法）→ LLM 五级（encode/audit/
 //! upgrade/merge/profile）跳过；**衰减级无 LLM 依赖、照常运行**（M7）——
 //! 仅当无 chat 且衰减级两参全 0 时调度器才起一次 warn 后直接返回（进程生命
 //! 周期内配置不变，不进入循环，绝不刷屏）。链接级（M21 第七位）与衰减
 //! 级同为无 chat 也照跑的 pass：chat 缺席降级纯规则边（weight 0.5），
-//! embedder 缺席整体 skip（pass 内单次 warn，稳态安静）。轮失败
+//! embedder 缺席整体 skip（pass 内单次 warn，稳态安静）。晋升级
+//! （M44 第八位）在 chat 缺席时 pass 内部自 skip（`skipped_reason =
+//! "no chat"`，单次 warn——不出 info 日志，稳态安静）；promote 接线在
+//! `if let Some(chat)` 门外（link 之后），开关自持。轮失败
 //! （ChatClient 整轮不可达）→ warn，encode 水位不动，下一 tick 重试同一批；
 //! audit/upgrade/merge 无状态，下轮重新独立抽样/重扫窗口；profile 输入
 //! 水位只在归纳落定后推进（失败轮下轮重试同输入）；decay 游标
-//! （decay_cursor）同 encode 口径不动，重试同批。
+//! （decay_cursor）同 encode 口径不动，重试同批；promote 无状态
+//! （防重走指针 + memo），失败轮下轮重扫同一窗口。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,7 +53,8 @@ pub const ENCODE_BATCH: usize = 20;
 /// spawn 循环——此前 `.max(1)` 把 0 钳成 1 秒一 tick，「关 dream」的
 /// 控制意图静默失败；评测冻结库用 0 即真冻结）；非 0 值钳 ≥1；首个
 /// tick 立即触发（interval 语义），之后每 `schedule_secs` 一轮
-/// （encode → audit → upgrade → merge → decay 同轮）。
+/// （encode → audit → upgrade → merge → profile → decay → link →
+/// promote 同轮）。
 /// 无 `llm.chat` 时只跑衰减级（两级全 0 则整体不 spawn——单次 warn）。
 pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task::JoinHandle<()> {
     // 0 = off（M35 终审 F-1）：返回 trivial 任务保 JoinHandle 签名（同
@@ -70,6 +78,12 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
     let profile = cfg.dream.profile;
     let link_top_n = cfg.dream.link.top_n;
     let link_sim_floor = cfg.dream.link.sim_floor;
+    // M44（spec §2.2）：晋升级五键——三浮点钳 [0,1]（NaN 由 run() 启动
+    // 校验拦截，road_weights 先例）
+    let promote = cfg.dream.promote;
+    let promote_scan = cfg.dream.promote_scan;
+    let (promote_confidence_floor, generalize_confidence_floor, promote_dedup_sim) =
+        cfg.dream.promote_floors();
     // 0 已在函数首分流为 off；此钳制对非 0 值仅防御性保留（u64 无分数
     // 值，实际恒原样——零漂移）
     let schedule_secs = cfg.dream.schedule_secs.max(1);
@@ -115,6 +129,11 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
             profile,
             link_top_n,
             link_sim_floor,
+            promote,
+            promote_scan,
+            promote_confidence_floor,
+            generalize_confidence_floor,
+            promote_dedup_sim,
             "dream scheduler started"
         );
         let mut ticker = tokio::time::interval(Duration::from_secs(schedule_secs));
@@ -294,6 +313,40 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                     "dream link pass failed; watermark unchanged; retry same window next tick"
                 ),
             }
+            // 晋升级（M44 第八位，spec §2.1）：link 之后收尾（晋升/泛化消费
+            // 的是已编码稳定记忆集；原件双活不动，R-M44-3）。置于
+            // `if let Some(chat)` 门外——chat 缺席 pass 内部自 skip
+            //（skipped_reason="no chat"，零写入零报错不出 info 日志——
+            // 稳态安静）；promote=false / promote_scan=0 / 无候选轮安静。
+            if promote {
+                match lingtai_dream::promote_pass(
+                    Arc::clone(&lt),
+                    chat.as_ref().map(|c| (**c).clone()),
+                    promote_scan,
+                    promote_confidence_floor,
+                    generalize_confidence_floor,
+                    promote_dedup_sim,
+                    redact,
+                )
+                .await
+                {
+                    Ok(rep) if promote_touched(&rep) => tracing::info!(
+                        l1_promoted = rep.l1.promoted,
+                        l1_pending = rep.l1.pending_proposed,
+                        l1_declined = rep.l1.declined,
+                        l1_deduped = rep.l1.deduped,
+                        l2_generalized = rep.l2.generalized,
+                        l2_pending = rep.l2.pending_proposed,
+                        l2_no_team_mapping = rep.l2.no_team_mapping,
+                        "dream promote pass done"
+                    ),
+                    Ok(_) => {} // 稳态（无候选）/ skip（no chat）/ promote_scan=0：安静
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "dream promote pass failed; stateless — rescan next tick"
+                    ),
+                }
+            }
         }
     })
 }
@@ -342,4 +395,97 @@ fn decay_touched(rep: lingtai_dream::DecayReport) -> bool {
 /// 事件侧同判定——pass 内部非全零轮才落 dream.link）。
 fn link_touched(rep: &lingtai_dream::LinkReport) -> bool {
     rep.candidates > 0
+}
+
+/// 晋升级本轮是否实际做过事（M44）：l1/l2 任一动作计数桶非零才算
+/// （含守卫前候选、资格门/查重/指针跳过与 failed-LLM 轮的
+/// skipped_llm_error/skipped_parse_fail——可见性优先）；skip 态
+/// （no chat）与全零稳态轮不出 info 日志（稳态安静，事件侧 pass 内部
+/// 同判定——非全零轮才落 dream.promote）。
+fn promote_touched(rep: &lingtai_dream::PromoteReport) -> bool {
+    let l1 = &rep.l1;
+    let l2 = &rep.l2;
+    l1.candidates > 0
+        || l1.promoted > 0
+        || l1.pending_proposed > 0
+        || l1.declined > 0
+        || l1.deduped > 0
+        || l1.skipped_not_member > 0
+        || l1.skipped_promoted > 0
+        || l1.skipped_llm_error > 0
+        || l1.skipped_parse_fail > 0
+        || l2.candidates > 0
+        || l2.generalized > 0
+        || l2.pending_proposed > 0
+        || l2.declined > 0
+        || l2.deduped > 0
+        || l2.no_team_mapping > 0
+        || l2.skipped_promoted > 0
+        || l2.skipped_llm_error > 0
+        || l2.skipped_parse_fail > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::promote_touched;
+    use lingtai_dream::{L1Rep, L2Rep, PromoteReport};
+
+    /// M44 晋升级 touched 判定：全零报告与 skip 态（no chat——pass 内部
+    /// 自跳过）不出 info 日志（稳态安静，M6 同口径）。
+    #[test]
+    fn promote_touched_zero_and_skip_stay_quiet() {
+        assert!(!promote_touched(&PromoteReport::default()));
+        assert!(!promote_touched(&PromoteReport {
+            skipped_reason: Some("no chat".into()),
+            ..PromoteReport::default()
+        }));
+    }
+
+    /// L1 单桶非零即 touched（九桶：candidates/promoted/pending_proposed/
+    /// declined/deduped/skipped_not_member/skipped_promoted/
+    /// skipped_llm_error/skipped_parse_fail——failed-LLM 轮也可见）。
+    #[test]
+    fn promote_touched_any_l1_counter_fires() {
+        fn l1_touched(set: impl FnOnce(&mut L1Rep)) -> bool {
+            let mut l1 = L1Rep::default();
+            set(&mut l1);
+            promote_touched(&PromoteReport {
+                l1,
+                ..PromoteReport::default()
+            })
+        }
+        assert!(l1_touched(|r| r.candidates += 1));
+        assert!(l1_touched(|r| r.promoted += 1));
+        assert!(l1_touched(|r| r.pending_proposed += 1));
+        assert!(l1_touched(|r| r.declined += 1));
+        assert!(l1_touched(|r| r.deduped += 1));
+        assert!(l1_touched(|r| r.skipped_not_member += 1));
+        assert!(l1_touched(|r| r.skipped_promoted += 1));
+        assert!(l1_touched(|r| r.skipped_llm_error += 1));
+        assert!(l1_touched(|r| r.skipped_parse_fail += 1));
+    }
+
+    /// L2 单桶非零即 touched（九桶：candidates/generalized/
+    /// pending_proposed/declined/deduped/no_team_mapping/skipped_promoted/
+    /// skipped_llm_error/skipped_parse_fail）。
+    #[test]
+    fn promote_touched_any_l2_counter_fires() {
+        fn l2_touched(set: impl FnOnce(&mut L2Rep)) -> bool {
+            let mut l2 = L2Rep::default();
+            set(&mut l2);
+            promote_touched(&PromoteReport {
+                l2,
+                ..PromoteReport::default()
+            })
+        }
+        assert!(l2_touched(|r| r.candidates += 1));
+        assert!(l2_touched(|r| r.generalized += 1));
+        assert!(l2_touched(|r| r.pending_proposed += 1));
+        assert!(l2_touched(|r| r.declined += 1));
+        assert!(l2_touched(|r| r.deduped += 1));
+        assert!(l2_touched(|r| r.no_team_mapping += 1));
+        assert!(l2_touched(|r| r.skipped_promoted += 1));
+        assert!(l2_touched(|r| r.skipped_llm_error += 1));
+        assert!(l2_touched(|r| r.skipped_parse_fail += 1));
+    }
 }
