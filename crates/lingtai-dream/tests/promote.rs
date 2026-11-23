@@ -562,7 +562,9 @@ async fn second_round_fully_skips_via_pointer_guard() {
 async fn target_library_near_duplicate_dedups_without_llm() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
-    attach_embedder(&lt).await;
+    // 句柄必须绑活到测试尾：丢弃即关服，后续 MockServer 可能复用该端口
+    // ——背景嵌入会打进 chat 假服污染 received_requests（端口复现见 ⑨）。
+    let _embedder_srv = attach_embedder(&lt).await;
     lt.store
         .set_acl("project:lingtai", "alice", Role::Writer)
         .await
@@ -807,7 +809,9 @@ async fn chat_absent_skips_whole_round_zero_writes() {
 async fn l2_generalizes_equivalent_project_memories_to_team() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
-    attach_embedder(&lt).await;
+    // 句柄必须绑活到测试尾：丢弃即关服，后续 MockServer 可能复用该端口
+    // ——背景嵌入会打进 chat 假服污染 received_requests（端口复现见 ⑨）。
+    let _embedder_srv = attach_embedder(&lt).await;
     lt.store
         .set_project_team("lingtai", "team:eng")
         .await
@@ -1025,7 +1029,9 @@ async fn l2_no_team_mapping_skips_without_llm() {
 async fn l2_team_library_near_duplicate_dedups_without_llm() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
-    attach_embedder(&lt).await;
+    // 句柄必须绑活到测试尾：丢弃即关服，后续 MockServer 可能复用该端口
+    // ——背景嵌入会打进 chat 假服污染 received_requests（端口复现见 ⑨）。
+    let _embedder_srv = attach_embedder(&lt).await;
     lt.store
         .set_project_team("lingtai", "team:eng")
         .await
