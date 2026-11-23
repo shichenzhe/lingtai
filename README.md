@@ -1168,6 +1168,8 @@ curl -X DELETE -H "Authorization: Bearer <超管token>" \
 
 Web UI `/acl` 页（顶部导航「ACL」链接，与「用户」`/users` 同屏，仅超管可见）：现有授权列表 + 逐行删除 + 新增/更新表单（303 PRG、零 JS，XSS 转义沿用）。非超管访问管理面 → 403（`{"error":"forbidden for scope acl as admin"}`）；无鉴权模式下管理面同既有端点开放（内网信任态）。
 
+Web UI `/ui/export` 数据导出页（仅超管，users 页同款门）：scope 前缀过滤 + 可选 transcripts 原文（T0）+ 截断上限的纯表单（零 JS），GET 提交直达 `/ui/export/download` 触发浏览器下载——单文件 Markdown（`text/markdown` 附件），逐条内容与 `lingtai export` CLI 的 frontmatter 口径完全一致（`memory_md`/`transcript_md` 同源复用），截断行标 `truncated`/`chars_total` 不静默。管理员视角全库导出（admin 本就是全库管理面，A4 隐私边界不扩面）；成员自助导出走 CLI（本地直读）或 REST `/api/memories`。
+
 **开鉴权/调整权限前先审计**：对已运行实例开启多用户鉴权、或调整用户/ACL 前，先 `GET /api/acl` 过一遍全量授权行——确认没有意外授权（他人遗留的 writer/admin 行、拼错的 scope）。PUT 覆盖/DELETE 均幂等，可安全清理；无鉴权模式下该端点同样可读（信任态），升级前审计不留窗口。
 
 **配方示例**：
