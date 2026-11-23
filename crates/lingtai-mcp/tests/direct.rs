@@ -1253,8 +1253,7 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
             .await
     }
     async fn delete_project_team(&self, project: &str) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::delete_project_team(self.inner.as_ref(), project)
-            .await
+        lingtai_core::backend::StoreBackend::delete_project_team(self.inner.as_ref(), project).await
     }
     async fn find_user_by_token_hash(
         &self,

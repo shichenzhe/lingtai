@@ -44,7 +44,10 @@ pub fn export_cmd(
             out,
             transcript_max_chars,
         ))?;
-        eprintln!("transcripts: {n} rows exported under {}", out.join("transcripts").display());
+        eprintln!(
+            "transcripts: {n} rows exported under {}",
+            out.join("transcripts").display()
+        );
     }
     Ok(root)
 }
@@ -108,16 +111,20 @@ mod tests {
 
         // 库里种一条 transcript（SqliteStore 直写，门面无必要）
         {
-            let store = lingtai_core::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
+            let store =
+                lingtai_core::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
             let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(lingtai_core::backend::StoreBackend::upsert_transcript(&store, &lingtai_core::model::NewTranscript {
-                owner: "default".into(),
-                machine: "m1".into(),
-                project: "demo".into(),
-                session_id: "s1".into(),
-                agent: "claude".into(),
-                content: "CLI 集成路径的原文".into(),
-            }))
+            rt.block_on(lingtai_core::backend::StoreBackend::upsert_transcript(
+                &store,
+                &lingtai_core::model::NewTranscript {
+                    owner: "default".into(),
+                    machine: "m1".into(),
+                    project: "demo".into(),
+                    session_id: "s1".into(),
+                    agent: "claude".into(),
+                    content: "CLI 集成路径的原文".into(),
+                },
+            ))
             .unwrap();
         }
 
@@ -160,16 +167,20 @@ mod tests {
             .unwrap();
         });
         let tid = {
-            let store = lingtai_core::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
+            let store =
+                lingtai_core::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
             let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(lingtai_core::backend::StoreBackend::upsert_transcript(&store, &lingtai_core::model::NewTranscript {
-                owner: "default".into(),
-                machine: "m1".into(),
-                project: "demo".into(),
-                session_id: "s1".into(),
-                agent: "claude".into(),
-                content: "CLI 集成路径的原文".into(),
-            }))
+            rt.block_on(lingtai_core::backend::StoreBackend::upsert_transcript(
+                &store,
+                &lingtai_core::model::NewTranscript {
+                    owner: "default".into(),
+                    machine: "m1".into(),
+                    project: "demo".into(),
+                    session_id: "s1".into(),
+                    agent: "claude".into(),
+                    content: "CLI 集成路径的原文".into(),
+                },
+            ))
             .unwrap()
             .id
         };

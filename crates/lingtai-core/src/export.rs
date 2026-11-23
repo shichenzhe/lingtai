@@ -15,8 +15,8 @@
 //! [`export_transcripts`] 把 T0 原文按 `transcripts/<owner>/<id>.md` 追加导出：
 //! frontmatter（owner/machine/project/session_id/agent/at/truncated/chars_total）
 //! + 原文（按 `max_chars` 截断，0 = 不限——缺省 [`DEFAULT_TRANSCRIPT_MAX_CHARS`]
-//! 沿 dream 各 pass 的 24k chars 口径）。本地直读逃生舱 = 文件系统权限即授权
-//! （能读 data-dir 的人本就能读 sqlite 原文），不引入新暴露面。
+//!   沿 dream 各 pass 的 24k chars 口径）。本地直读逃生舱 = 文件系统权限即授权
+//!   （能读 data-dir 的人本就能读 sqlite 原文），不引入新暴露面。
 
 use std::path::{Path, PathBuf};
 
@@ -201,7 +201,10 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         let root = super::export_all(&store, out.path()).await.unwrap();
         assert!(root.join("INDEX.md").exists());
-        assert!(!root.join("transcripts").exists(), "缺省导出不得出现 transcripts 目录");
+        assert!(
+            !root.join("transcripts").exists(),
+            "缺省导出不得出现 transcripts 目录"
+        );
     }
 
     fn nt(owner: &str, session_id: &str, content: &str) -> crate::model::NewTranscript {
@@ -220,23 +223,44 @@ mod tests {
     async fn export_transcripts_produces_owner_tree() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
-        let a = crate::backend::StoreBackend::upsert_transcript(&store, &nt("alice", "s1", "alice 的会话原文")).await.unwrap();
-        let b = crate::backend::StoreBackend::upsert_transcript(&store, &nt("bob", "s2", "bob 的会话原文")).await.unwrap();
+        let a = crate::backend::StoreBackend::upsert_transcript(
+            &store,
+            &nt("alice", "s1", "alice 的会话原文"),
+        )
+        .await
+        .unwrap();
+        let b = crate::backend::StoreBackend::upsert_transcript(
+            &store,
+            &nt("bob", "s2", "bob 的会话原文"),
+        )
+        .await
+        .unwrap();
 
         let out = tempfile::tempdir().unwrap();
         let n = export_transcripts_at(&store, out.path(), 24_000).await;
         assert_eq!(n, 2);
 
-        let fa = std::fs::read_to_string(out.path().join("transcripts/alice").join(format!("{}.md", a.id))).unwrap();
+        let fa = std::fs::read_to_string(
+            out.path()
+                .join("transcripts/alice")
+                .join(format!("{}.md", a.id)),
+        )
+        .unwrap();
         assert!(fa.contains("owner: alice"));
         assert!(fa.contains("session_id: s1"));
         assert!(fa.contains("agent: claude"));
         assert!(fa.contains("machine: m1"));
         assert!(fa.contains("at: "));
         assert!(fa.contains("alice 的会话原文"));
-        assert!(std::fs::read_to_string(out.path().join("transcripts/bob").join(format!("{}.md", b.id)))
+        assert!(
+            std::fs::read_to_string(
+                out.path()
+                    .join("transcripts/bob")
+                    .join(format!("{}.md", b.id))
+            )
             .unwrap()
-            .contains("bob 的会话原文"));
+            .contains("bob 的会话原文")
+        );
 
         // 树稳定：重复导出文件集合不变
         let before = super::tests::list_snapshot(out.path());
@@ -251,12 +275,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
         let long = "字".repeat(300);
-        let a = crate::backend::StoreBackend::upsert_transcript(&store, &nt("alice", "s1", &long)).await.unwrap();
+        let a = crate::backend::StoreBackend::upsert_transcript(&store, &nt("alice", "s1", &long))
+            .await
+            .unwrap();
 
         let out = tempfile::tempdir().unwrap();
         export_transcripts_at(&store, out.path(), 100).await;
 
-        let f = std::fs::read_to_string(out.path().join("transcripts/alice").join(format!("{}.md", a.id))).unwrap();
+        let f = std::fs::read_to_string(
+            out.path()
+                .join("transcripts/alice")
+                .join(format!("{}.md", a.id)),
+        )
+        .unwrap();
         assert!(f.contains("truncated: true"));
         assert!(f.contains("chars_total: 300"));
         // 正文恰 100 字（frontmatter 之后的内容段）
@@ -270,12 +301,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
         let long = "x".repeat(30_000);
-        let a = crate::backend::StoreBackend::upsert_transcript(&store, &nt("alice", "s1", &long)).await.unwrap();
+        let a = crate::backend::StoreBackend::upsert_transcript(&store, &nt("alice", "s1", &long))
+            .await
+            .unwrap();
 
         let out = tempfile::tempdir().unwrap();
         export_transcripts_at(&store, out.path(), 0).await;
 
-        let f = std::fs::read_to_string(out.path().join("transcripts/alice").join(format!("{}.md", a.id))).unwrap();
+        let f = std::fs::read_to_string(
+            out.path()
+                .join("transcripts/alice")
+                .join(format!("{}.md", a.id)),
+        )
+        .unwrap();
         assert!(f.contains("truncated: false"));
         assert!(f.contains("chars_total: 30000"));
         let body = f.split("\n---\n\n").nth(1).unwrap().trim_end();
@@ -287,19 +325,37 @@ mod tests {
     async fn export_transcripts_owner_path_guard() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
-        crate::backend::StoreBackend::upsert_transcript(&store, &nt("a/b", "s1", "危险 owner")).await.unwrap();
-        let ok = crate::backend::StoreBackend::upsert_transcript(&store, &nt("alice", "s2", "正常 owner")).await.unwrap();
+        crate::backend::StoreBackend::upsert_transcript(&store, &nt("a/b", "s1", "危险 owner"))
+            .await
+            .unwrap();
+        let ok = crate::backend::StoreBackend::upsert_transcript(
+            &store,
+            &nt("alice", "s2", "正常 owner"),
+        )
+        .await
+        .unwrap();
 
         let out = tempfile::tempdir().unwrap();
         let n = export_transcripts_at(&store, out.path(), 24_000).await;
         assert_eq!(n, 1);
-        assert!(out.path().join("transcripts/alice").join(format!("{}.md", ok.id)).exists());
+        assert!(
+            out.path()
+                .join("transcripts/alice")
+                .join(format!("{}.md", ok.id))
+                .exists()
+        );
         assert!(!out.path().join("transcripts/a").exists());
     }
 
     /// 测试助手：跑 export_transcripts（async 上下文直调）。
-    async fn export_transcripts_at(store: &dyn crate::backend::StoreBackend, out: &std::path::Path, max_chars: usize) -> u64 {
-        super::export_transcripts(store, out, max_chars).await.unwrap()
+    async fn export_transcripts_at(
+        store: &dyn crate::backend::StoreBackend,
+        out: &std::path::Path,
+        max_chars: usize,
+    ) -> u64 {
+        super::export_transcripts(store, out, max_chars)
+            .await
+            .unwrap()
     }
 
     /// 测试助手：目录快照（相对路径排序），复用 walk 逻辑。
@@ -311,7 +367,13 @@ mod tests {
                 if e.path().is_dir() {
                     walk(base, &e.path(), out);
                 } else {
-                    out.push(e.path().strip_prefix(base).unwrap().to_string_lossy().into_owned());
+                    out.push(
+                        e.path()
+                            .strip_prefix(base)
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
                 }
             }
         }

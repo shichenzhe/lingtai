@@ -15,7 +15,10 @@ async fn project_team_upsert_list_delete_roundtrip_sqlite() {
     assert!(store.list_project_team().await.unwrap().is_empty());
     // 插入
     store.set_project_team("lingtai", "team:eng").await.unwrap();
-    store.set_project_team("pos-sync", "team:infra").await.unwrap();
+    store
+        .set_project_team("pos-sync", "team:infra")
+        .await
+        .unwrap();
     let rows = store.list_project_team().await.unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].project, "lingtai"); // project ASC
@@ -23,7 +26,10 @@ async fn project_team_upsert_list_delete_roundtrip_sqlite() {
     // UPSERT：team 覆盖、modified_at 刷新、created_at 不变
     let before = rows[0].clone();
     std::thread::sleep(std::time::Duration::from_millis(10));
-    store.set_project_team("lingtai", "team:platform").await.unwrap();
+    store
+        .set_project_team("lingtai", "team:platform")
+        .await
+        .unwrap();
     let after = &store.list_project_team().await.unwrap()[0];
     assert_eq!(after.team, "team:platform");
     assert_eq!(after.created_at, before.created_at);
@@ -45,10 +51,9 @@ async fn project_team_upsert_list_delete_roundtrip_pg() {
         eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，project_team PG 用例跳过");
         return;
     };
-    let store =
-        lingtai_core::pg::PgStore::connect(&dsn, 2, lingtai_core::pg::Bm25Backend::Tantivy)
-            .await
-            .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
+    let store = lingtai_core::pg::PgStore::connect(&dsn, 2, lingtai_core::pg::Bm25Backend::Tantivy)
+        .await
+        .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
     for row in store.list_project_team().await.unwrap() {
         store.delete_project_team(&row.project).await.unwrap();
     }
@@ -56,7 +61,10 @@ async fn project_team_upsert_list_delete_roundtrip_pg() {
     assert!(store.list_project_team().await.unwrap().is_empty());
     // 插入
     store.set_project_team("lingtai", "team:eng").await.unwrap();
-    store.set_project_team("pos-sync", "team:infra").await.unwrap();
+    store
+        .set_project_team("pos-sync", "team:infra")
+        .await
+        .unwrap();
     let rows = store.list_project_team().await.unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].project, "lingtai"); // project ASC
@@ -64,7 +72,10 @@ async fn project_team_upsert_list_delete_roundtrip_pg() {
     // UPSERT：team 覆盖、modified_at 刷新、created_at 不变
     let before = rows[0].clone();
     std::thread::sleep(std::time::Duration::from_millis(10));
-    store.set_project_team("lingtai", "team:platform").await.unwrap();
+    store
+        .set_project_team("lingtai", "team:platform")
+        .await
+        .unwrap();
     let after = &store.list_project_team().await.unwrap()[0];
     assert_eq!(after.team, "team:platform");
     assert_eq!(after.created_at, before.created_at);

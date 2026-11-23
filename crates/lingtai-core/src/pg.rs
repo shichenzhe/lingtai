@@ -300,14 +300,12 @@ const MIGRATE_V11: &[&str] = &[
 /// 的双后端同口径）。纯增量表：缺省世界无映射行，promote L2 全程零候选
 /// （零漂移）。`IF NOT EXISTS` 幂等（迁移链步与自愈重放共用，见
 /// [`migrate`]）。
-const MIGRATE_V12: &[&str] = &[
-    "CREATE TABLE IF NOT EXISTS project_team (
+const MIGRATE_V12: &[&str] = &["CREATE TABLE IF NOT EXISTS project_team (
       project     TEXT PRIMARY KEY,
       team        TEXT NOT NULL,
       created_at  TEXT NOT NULL,
       modified_at TEXT NOT NULL
-    )",
-];
+    )"];
 
 /// 迁移步列表：`(版本, 语句集)`，按序逐版套用；每版一个事务
 /// （DDL + INSERT INTO schema_migrations 同事务，中途崩溃可安全重跑）。

@@ -7051,14 +7051,11 @@ mod hybrid_tests {
         }
         // M44：trait 扩口（编译期强制补齐）——转发即可（本 mock 只注入
         // touch/list 两类失败）
-        async fn list_project_team(
-            &self,
-        ) -> anyhow::Result<Vec<crate::backend::ProjectTeamRow>> {
+        async fn list_project_team(&self) -> anyhow::Result<Vec<crate::backend::ProjectTeamRow>> {
             crate::backend::StoreBackend::list_project_team(self.inner.as_ref()).await
         }
         async fn set_project_team(&self, project: &str, team: &str) -> anyhow::Result<()> {
-            crate::backend::StoreBackend::set_project_team(self.inner.as_ref(), project, team)
-                .await
+            crate::backend::StoreBackend::set_project_team(self.inner.as_ref(), project, team).await
         }
         async fn delete_project_team(&self, project: &str) -> anyhow::Result<()> {
             crate::backend::StoreBackend::delete_project_team(self.inner.as_ref(), project).await
