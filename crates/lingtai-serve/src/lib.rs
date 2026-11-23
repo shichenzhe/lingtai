@@ -1160,6 +1160,17 @@ fn pg_dump_available() -> bool {
 /// 不因改写慢而拖住。
 const QUERY_REWRITE_TIMEOUT_SECS: u64 = 10;
 
+/// serve 侧 MCP/REST 缺省 scope（M41，Task 2）：`personal:<[dream]
+/// default_user>`——`run()` 组装 `AppState` 时消费（直连 `/mcp` 的
+/// `MemServer.default_scope`；REST `/api/memories` 及 upsert-by-source 的
+/// scope 回填同源取 `st.mcp.default_scope`），与 encode 落点
+/// `scope_of_owner(owner, default_user)` 对齐（R-M18-4 owner 链——改前
+/// 硬编码 "personal:default" 即 M31 台账递延的同类错位）。缺省
+/// "default" → personal:default（现状零漂移）。
+fn dream_default_scope(cfg: &ServeConfig) -> String {
+    format!("personal:{}", cfg.dream.default_user)
+}
+
 /// 查询改写接线（M17，`[search] query_rewrite` + `[llm.chat]` 双重闸，
 /// 由 [`run`] 在 `set_rrf_k` 之后调用；独立成函数以便矩阵测试）：开关
 /// 开且 chat 在场才注入 [`Lingtai::set_query_rewriter`]；chat 缺失单次
@@ -1319,7 +1330,10 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
             "search weighting enabled (M5-T1)"
         );
     }
-    let default_scope = "personal:default".to_string();
+    // M41（Task 2）：缺省落点接 [dream] default_user（dream_default_scope
+    // ——直连 /mcp 与 REST /api/memories 回填同源，与 encode 落点对齐；
+    // 缺省 "default" → personal:default 现状零漂移）
+    let default_scope = dream_default_scope(&cfg);
     let backend = Arc::new(DirectBackend {
         lt: Arc::clone(&lt),
         default_scope: default_scope.clone(),
@@ -1478,6 +1492,23 @@ mod tests {
         assert_eq!(cfg.storage.postgres.max_pool, 3);
         // M16：bm25_backend 未给键取缺省 "pg_search"（PG 形态 BM25 内置）
         assert_eq!(cfg.storage.postgres.bm25_backend, "pg_search");
+    }
+
+    /// M41（Task 2）：serve 侧缺省落点接 `[dream] default_user`——直连
+    /// `/mcp`（`AppState.mcp.default_scope`，REST `/api/memories` 的 scope
+    /// 回填同源消费本值）与 encode 落点 `personal:<default_user>` 对齐
+    ///（R-M18-4 owner 链）。缺省 "default" → personal:default（M41 前现状
+    /// 逐字节零漂移）。
+    #[test]
+    fn default_scope_follows_dream_default_user() {
+        // 缺省形态锁
+        assert_eq!(
+            dream_default_scope(&ServeConfig::default()),
+            "personal:default"
+        );
+        // default_user="accept" 部署：缺省写点随 encode 落点走 personal:accept
+        let cfg = parse_cfg("[dream]\ndefault_user = \"accept\"\n");
+        assert_eq!(dream_default_scope(&cfg), "personal:accept");
     }
 
     /// M16（spec §12.12-5）：`[storage.postgres] bm25_backend`——缺省

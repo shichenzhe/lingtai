@@ -98,7 +98,10 @@ keep = 24
 #                           # encode 落点 / audit 指针反解 / profile 聚合库
 #                           # 三处同源映射 personal:<default_user>（改前行为
 #                           # 保持）；具名 owner 恒落 personal:<owner>，
-#                           # 不受此键影响；缺省 "default"
+#                           # 不受此键影响；缺省 "default"。
+#                           # M41 起 serve 侧缺省写点同源消费本键：/mcp 直连
+#                           # mem_add 与 REST /api/memories 无 scope 的回填
+#                           # 落 personal:<default_user>（缺省不变）。
 # audit_sample = 20         # 纠错级每轮随机抽查的 active episodic 条数（0 = 关闭）
 # upgrade_scan = 2000       # 升级级每轮扫描的最近 active episodic 窗口条数
 #                           # （M5；0 = 关闭升级级含批准对账）

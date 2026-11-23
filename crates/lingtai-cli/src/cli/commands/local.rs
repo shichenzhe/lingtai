@@ -34,9 +34,6 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 
 use crate::config::settings::{self, ClientSettings};
 
-/// 与 serve 端一致的默认 scope。
-pub const DEFAULT_SCOPE: &str = "personal:default";
-
 /// local 子命令入口：解析客户端配置（`LINGTAI_URL` env > settings 文件 > 默认，
 /// 与其它客户端命令同一链）→ 自建 Runtime 运行网关。
 /// `config` 是**网关客户端配置文件**路径，缺省回落顶层客户端 `--config`（main 分发）。
@@ -52,10 +49,18 @@ pub fn run(config: Option<&std::path::Path>) -> Result<()> {
 /// M8-T2：`[client] auth_token`（`LINGTAI_TOKEN` env 优先，resolve 链内）
 /// 由 `RestBackend` 携带——两面（stdio / http）共用同一实例，即同一身份
 /// 对上游 REST 生效。网关自身的 stdio 面不鉴权（本机信任），凭证只对上游。
+///
+/// M41（Task 2）：两面 `MemServer.default_scope` 同源派生自
+/// `[client] default_user`（[`ClientSettings::mcp_default_scope`]，
+/// `personal:<default_user>`）——mem_add 无 scope 的缺省落点与上游 serve
+/// `[dream] default_user` 的 encode 落点对齐（R-M18-4 owner 链；改前恒
+/// 硬编码 personal:default 即本修复对象）。缺省 "default" →
+/// personal:default（现状零漂移）。
 pub async fn run_gateway(client: ClientSettings) -> Result<()> {
     let base = reqwest::Url::parse(&client.server_url)
         .with_context(|| format!("parse server_url {}", client.server_url))?;
     let auth = client.effective_auth_token().map(str::to_string);
+    let default_scope = client.mcp_default_scope();
     let backend = Arc::new(RestBackend {
         base: base.clone(),
         auth_token: auth.clone(),
@@ -64,10 +69,11 @@ pub async fn run_gateway(client: ClientSettings) -> Result<()> {
     // stdio MCP server：stdin EOF / 对端关闭 → serve 结束 → 网关退出
     let stdio_mcp = {
         let backend = Arc::clone(&backend);
+        let default_scope = default_scope.clone();
         async move {
             let server = MemServer {
                 backend,
-                default_scope: DEFAULT_SCOPE.into(),
+                default_scope,
             };
             let (stdin, stdout) = rmcp::transport::io::stdio();
             let running = server.serve((stdin, stdout)).await?;
@@ -83,7 +89,7 @@ pub async fn run_gateway(client: ClientSettings) -> Result<()> {
         Ok(listener) => {
             tracing::info!(gateway = %client.gateway_bind, upstream = %client.server_url,
                 "lingtai local gateway: stdio MCP + local streamable-http MCP mount (M10-TA3)");
-            let app = mcp_router(Arc::clone(&backend));
+            let app = mcp_router(Arc::clone(&backend), default_scope.clone());
             Some(async move {
                 axum::serve(listener, app)
                     .await
@@ -116,7 +122,9 @@ pub async fn run_gateway(client: ClientSettings) -> Result<()> {
 /// 本地 MCP 挂载面（M10-TA3，R-M10-2）：与 serve 的 `/mcp` 挂载同一 rmcp
 /// `StreamableHttpService` 用法——每会话一个 `MemServer`（backend 共享
 /// 同一 Arc `RestBackend`，与 stdio 面同一实例 = 同一上游身份）。
-fn mcp_router(backend: Arc<RestBackend>) -> Router {
+/// `default_scope` 由调用方传入（M41：run_gateway 经
+/// `ClientSettings::mcp_default_scope` 派生——与 stdio 面同源）。
+fn mcp_router(backend: Arc<RestBackend>, default_scope: String) -> Router {
     let mcp = StreamableHttpService::new(
         move || {
             // 先 clone 再入字段：Arc<RestBackend> → Arc<dyn MemoryBackend>
@@ -125,7 +133,7 @@ fn mcp_router(backend: Arc<RestBackend>) -> Router {
             let backend = Arc::clone(&backend);
             Ok(MemServer {
                 backend,
-                default_scope: DEFAULT_SCOPE.into(),
+                default_scope: default_scope.clone(),
             })
         },
         Arc::new(LocalSessionManager::default()),
@@ -263,13 +271,23 @@ mod tests {
         (url, ids_arr, tok_bob)
     }
 
-    /// 起挂载网关（真 listener），返回网关根地址。
-    async fn spawn_gateway(upstream: reqwest::Url, token: Option<String>) -> String {
+    /// 起挂载网关（真 listener），返回网关根地址。`default_user` 显式传参
+    /// （M41：缺省落点 = personal:<default_user>——生产链
+    /// `ClientSettings::mcp_default_scope` 同源）。
+    async fn spawn_gateway(
+        upstream: reqwest::Url,
+        token: Option<String>,
+        default_user: &str,
+    ) -> String {
         let backend = Arc::new(RestBackend {
             base: upstream,
             auth_token: token,
         });
-        let app = mcp_router(backend);
+        let client = ClientSettings {
+            default_user: default_user.to_string(),
+            ..Default::default()
+        };
+        let app = mcp_router(backend, client.mcp_default_scope());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -333,16 +351,113 @@ mod tests {
             .unwrap()
     }
 
+    /// 经网关跑一次 `tools/call mem_add`（**无 scope**——缺省落点即被测
+    /// 对象；M41），返回 tools/call 的（SSE）响应体。会话三步流与
+    /// [`mem_search_via`] 同源（initialize → initialized → tools/call）。
+    async fn mem_add_via(gw: &str, body: &str) -> String {
+        let client = reqwest::Client::new();
+        let init = client
+            .post(format!("{gw}/mcp"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+            )
+            .send()
+            .await
+            .unwrap();
+        let sid = init
+            .headers()
+            .get("mcp-session-id")
+            .expect("initialize 应下发 mcp-session-id")
+            .to_str()
+            .unwrap()
+            .to_string();
+        client
+            .post(format!("{gw}/mcp"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &sid)
+            .body(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .send()
+            .await
+            .unwrap();
+        client
+            .post(format!("{gw}/mcp"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &sid)
+            .body(
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": { "name": "mem_add", "arguments": {
+                        "type": "semantic", "body": body
+                    } }
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    }
+
     /// 无鉴权上游 + 无 token 网关：8421 经 mem_search 通（M10-TA3 行为
     /// 等价硬门槛——与旧反代同流的 initialize → tools/call 命中）。
     #[tokio::test]
     async fn local_mount_serves_mem_search_noauth() {
         let (upstream, id) = spawn_noauth_upstream().await;
-        let gw = spawn_gateway(upstream, None).await;
+        let gw = spawn_gateway(upstream, None, "default").await;
         let body = mem_search_via(&gw, "甲锚", None).await;
         assert!(
             body.contains(&id),
             "经 8421 的 mem_search 应命中（无鉴权回归）：{body}"
+        );
+    }
+
+    /// M41（Task 2）：default_user 配置传播——网关 mem_add 无 scope 落
+    /// `personal:<default_user>`。default_user="accept"（上游 serve
+    /// `[dream] default_user = "accept"` 部署的同值声明）→ personal:accept，
+    /// 与 encode 落点对齐（R-M18-4 owner 链——改前恒 personal:default 的
+    /// owner 错位即本修复对象）。
+    #[tokio::test]
+    async fn local_mount_mem_add_default_scope_follows_default_user() {
+        let (upstream, _id) = spawn_noauth_upstream().await;
+        let gw = spawn_gateway(upstream, None, "accept").await;
+        let body = mem_add_via(&gw, "M41 缺省落点验证正文：accept 部署锚点").await;
+        assert!(
+            body.contains("personal:accept"),
+            "mem_add 无 scope 应落 personal:accept：{body}"
+        );
+        assert!(
+            !body.contains("personal:default"),
+            "不得再落缺省 personal:default（owner 错位）：{body}"
+        );
+        // 落点可回查：显式 scope=personal:accept 检索命中（无鉴权上游
+        // 明文 scope 可读）
+        let hit = mem_search_via(&gw, "accept 部署锚点", Some("personal:accept")).await;
+        assert!(
+            hit.contains("M41 缺省落点验证正文"),
+            "应能在 personal:accept 检回刚写入的记忆：{hit}"
+        );
+    }
+
+    /// M41（Task 2）缺省形态锁：default_user="default"（缺省）→ mem_add
+    /// 无 scope 落 personal:default（M41 前现状逐字节零漂移）。
+    #[tokio::test]
+    async fn local_mount_mem_add_default_scope_defaults_to_personal_default() {
+        let (upstream, _id) = spawn_noauth_upstream().await;
+        let gw = spawn_gateway(upstream, None, "default").await;
+        let body = mem_add_via(&gw, "M41 缺省形态锁正文：default 部署锚点").await;
+        assert!(
+            body.contains("personal:default"),
+            "缺省应保持 personal:default（零漂移）：{body}"
+        );
+        assert!(
+            !body.contains("personal:accept"),
+            "缺省部署不得漂到 personal:accept：{body}"
         );
     }
 
@@ -354,7 +469,7 @@ mod tests {
     #[tokio::test]
     async fn local_mount_gateway_token_identity_and_403_via_rest() {
         let (upstream, [alice_id, bob_id, team_id], tok_bob) = spawn_multi_upstream().await;
-        let gw = spawn_gateway(upstream, Some(tok_bob)).await;
+        let gw = spawn_gateway(upstream, Some(tok_bob), "default").await;
 
         // 无 scope mem_search：通（网关 token 身份），且经 M10 行级过滤
         let body = mem_search_via(&gw, "乙锚", None).await;
@@ -380,7 +495,7 @@ mod tests {
     #[tokio::test]
     async fn local_mount_without_token_surfaces_upstream_401() {
         let (upstream, _id) = spawn_noauth_upstream_with_auth().await;
-        let gw = spawn_gateway(upstream, None).await;
+        let gw = spawn_gateway(upstream, None, "default").await;
         let body = mem_search_via(&gw, "甲锚", None).await;
         assert!(
             body.contains("401"),
@@ -392,7 +507,7 @@ mod tests {
     #[tokio::test]
     async fn local_mount_with_token_passes_single_token_auth() {
         let (upstream, id) = spawn_noauth_upstream_with_auth().await;
-        let gw = spawn_gateway(upstream, Some("tok-gw-single".into())).await;
+        let gw = spawn_gateway(upstream, Some("tok-gw-single".into()), "default").await;
         let body = mem_search_via(&gw, "甲锚", None).await;
         assert!(
             body.contains(&id),

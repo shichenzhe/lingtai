@@ -41,6 +41,14 @@ pub struct ClientSettings {
     /// `lingtai watch` 同步的 scope
     #[serde(default = "default_watch_scope")]
     pub watch_scope: String,
+    /// MCP 缺省落点的用户段（M41）：`lingtai local` 网关的 mem_add 无
+    /// scope 时落 `personal:<default_user>`——与上游 serve `[dream]
+    /// default_user` 的 encode 落点对齐（R-M18-4 owner 链；上游配置过非
+    /// "default" 值时本键同值声明，缺省写点即一致）。缺省 "default" →
+    /// personal:default（M41 前现状零漂移）。派生见
+    /// [`ClientSettings::mcp_default_scope`]。
+    #[serde(default = "default_default_user")]
+    pub default_user: String,
     /// serve 鉴权 token（M8-T2）：空 = 未配置（不发送——鉴权关闭态现状
     /// 兼容）；生效优先级 `LINGTAI_TOKEN` env > 本键（见 [`resolve_client`]）
     #[serde(default)]
@@ -54,6 +62,7 @@ impl Default for ClientSettings {
             gateway_bind: default_gateway_bind(),
             memory_dir: String::new(),
             watch_scope: default_watch_scope(),
+            default_user: default_default_user(),
             auth_token: String::new(),
         }
     }
@@ -64,6 +73,14 @@ impl ClientSettings {
     pub fn effective_auth_token(&self) -> Option<&str> {
         let t = self.auth_token.trim();
         (!t.is_empty()).then_some(t)
+    }
+
+    /// MCP 缺省 scope（M41）：`personal:<default_user>`——local 网关 stdio
+    /// 与 http 两面 `MemServer.default_scope` 同源派生（serve 侧直连面经
+    /// `dream_default_scope` 同式）。缺省 "default" → personal:default
+    /// （M41 前现状逐字节）。
+    pub fn mcp_default_scope(&self) -> String {
+        format!("personal:{}", self.default_user)
     }
 }
 
@@ -77,6 +94,12 @@ fn default_gateway_bind() -> String {
 
 fn default_watch_scope() -> String {
     "personal:default".to_string()
+}
+
+/// `[client] default_user` 缺省（M41）：与 `DreamCfg.default_user` 同值
+/// "default"——缺省落点 personal:default 即 M41 前现状。
+fn default_default_user() -> String {
+    "default".to_string()
 }
 
 impl Settings {
@@ -164,9 +187,10 @@ impl Settings {
             ("client", "gateway_bind") => self.client.gateway_bind = value.to_string(),
             ("client", "memory_dir") => self.client.memory_dir = value.to_string(),
             ("client", "watch_scope") => self.client.watch_scope = value.to_string(),
+            ("client", "default_user") => self.client.default_user = value.to_string(),
             ("client", "auth_token") => self.client.auth_token = value.to_string(),
             _ => anyhow::bail!(
-                "未知配置项: {}.{}, 可选: server_url, gateway_bind, memory_dir, watch_scope, auth_token",
+                "未知配置项: {}.{}, 可选: server_url, gateway_bind, memory_dir, watch_scope, default_user, auth_token",
                 section,
                 key
             ),
@@ -179,7 +203,7 @@ impl Settings {
     pub fn display(&self, section: &str) -> String {
         match section {
             "client" => format!(
-                "[client]\n  server_url = {}\n  gateway_bind = {}\n  memory_dir = {}\n  watch_scope = {}\n  auth_token = {}",
+                "[client]\n  server_url = {}\n  gateway_bind = {}\n  memory_dir = {}\n  watch_scope = {}\n  default_user = {}\n  auth_token = {}",
                 self.client.server_url,
                 self.client.gateway_bind,
                 if self.client.memory_dir.is_empty() {
@@ -188,6 +212,7 @@ impl Settings {
                     &self.client.memory_dir
                 },
                 self.client.watch_scope,
+                self.client.default_user,
                 if self.client.auth_token.trim().is_empty() {
                     "(未设置)".to_string()
                 } else {
@@ -461,5 +486,46 @@ mod tests {
         // ~/.lingtai/config.toml（目录名是对外契约，README/hooks 文档依赖）
         let p: PathBuf = Settings::config_path().unwrap();
         assert!(p.ends_with(".lingtai/config.toml"));
+    }
+
+    // ---- M41：[client] default_user —— local 网关 MCP 缺省 scope 用户段 ----
+
+    /// 缺省形态锁：default_user="default"（DreamCfg 同款缺省）→ MCP 缺省
+    /// scope personal:default（M41 前现状逐字节）。
+    #[test]
+    fn default_user_defaults_to_personal_default_scope() {
+        let c = ClientSettings::default();
+        assert_eq!(c.default_user, "default");
+        assert_eq!(c.mcp_default_scope(), "personal:default");
+        // 旧式配置文件（无该键）可解析，字段级 default 兜底（缺省零漂移）
+        let s: Settings = toml::from_str("[client]\nserver_url = \"http://x:1\"\n").unwrap();
+        assert_eq!(s.client.default_user, "default");
+        assert_eq!(s.client.mcp_default_scope(), "personal:default");
+    }
+
+    /// default_user="accept" 配置形态：MCP 缺省 scope personal:accept（与
+    /// 上游 serve `[dream] default_user` 的 encode 落点对齐——R-M18-4）。
+    #[test]
+    fn default_user_accept_derives_personal_accept_scope() {
+        let mut s = Settings::skeleton();
+        s.set("client", "default_user", "accept").unwrap();
+        assert_eq!(s.client.default_user, "accept");
+        assert_eq!(s.client.mcp_default_scope(), "personal:accept");
+        // roundtrip 保值
+        let text = toml::to_string_pretty(&s).unwrap();
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(back.client.mcp_default_scope(), "personal:accept");
+        // resolve 链：文件里的值原样到达 local 命令
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        s.save_to(&path).unwrap();
+        let c = resolve_client_with_env(Some(&path), None, None).unwrap();
+        assert_eq!(c.mcp_default_scope(), "personal:accept");
+        // config show 可见（非敏感，明文展示）
+        let out = s.display("client");
+        assert!(
+            out.contains("default_user") && out.contains("accept"),
+            "应展示 default_user 项：{out}"
+        );
     }
 }

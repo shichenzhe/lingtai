@@ -88,14 +88,14 @@ PreCompact 输出契约（M7 起，2026-11 实查 code.claude.com/docs/en/hooks 
 | 子命令 | 参数 | 说明 |
 |---|---|---|
 | `lingtai serve` | `--config <PATH>`（可选） | 启动 REST/UI/MCP 服务；**此处 --config 是服务端 TOML**（[server]/[storage]/[backup]/[llm.*]，LLM 段可选、缺省能力关闭），缺省内置默认（bind `0.0.0.0:8420`、`./data`） |
-| `lingtai local` | `--config <PATH>`（可选） | 本地网关：stdio MCP server + `/mcp` http 反代；**此处 --config 是网关客户端配置文件**，缺省 `~/.lingtai/config.toml` |
+| `lingtai local` | `--config <PATH>`（可选） | 本地网关：stdio MCP server + `/mcp` http 反代；**此处 --config 是网关客户端配置文件**，缺省 `~/.lingtai/config.toml`；mem_add 无 scope 的缺省落点 `personal:<[client] default_user>`（M41，缺省 personal:default） |
 | `lingtai save <TEXT>` | `--type <TYPE>`（缺省 episodic）、`--title <TITLE>`、`--scope <SCOPE>`（缺省服务端回填 `personal:default`）、`--tags <TAGS>`（逗号分隔） | 保存一条记忆；成功时最后一行打印新记忆的 ULID id |
 | `lingtai search <QUERY>` | `--type <TYPE>`、`--scope <SCOPE>`、`--limit <N>`（缺省 20）、`--csv`、`--json` | 全文检索；默认表格输出（id/类型/状态/标题或摘要，含 id 列可 grep），`--csv`/`--json` 切换格式（同给时 --json 优先） |
 | `lingtai get <ID>` | | 按 id 读取单条记忆，打印 JSON；未命中退出码 1 |
 | `lingtai index` | `--scope <SCOPE>`（缺省 `personal:default`）、`--max-lines <N>`（缺省 200） | 打印 scope 索引视图（MEMORY.md 列表文本，原文无前后缀） |
 | `lingtai export` | `--out <DIR>`（缺省 `./export`）、`--data-dir <DIR>`（缺省 `./data`） | 直连数据目录导出 Markdown（不走 REST）；sqlite 专属——缺 `lingtai.db` 报错退出，PG 逃生舱 = pg_dump（R-M3-10） |
 | `lingtai gen` | `--target <agents-md\|cursor-rules>`（必填）、`--out <PATH>`、`--scope <SCOPE>` | 从 active 记忆生成 Agent 规则文件（走 REST，见下节） |
-| `lingtai config` | `init` / `show` / `set <KEY> <VALUE>` | 客户端配置管理（key：`server_url`、`gateway_bind`、`memory_dir`、`watch_scope`、`auth_token`，写 `[client]` section；`auth_token` 在 show 输出中脱敏为尾 4 位） |
+| `lingtai config` | `init` / `show` / `set <KEY> <VALUE>` | 客户端配置管理（key：`server_url`、`gateway_bind`、`memory_dir`、`watch_scope`、`default_user`、`auth_token`，写 `[client]` section；`auth_token` 在 show 输出中脱敏为尾 4 位） |
 | `lingtai doctor` | | 连通性检测：GET `/api/index` + POST `/mcp` initialize 握手（均携带已配置 token），表格输出 OK/FAIL + 后端显示一行（`x-lingtai-storage` 头，M4）+ 鉴权探测一行（M8：401 时提示配置 `LINGTAI_TOKEN`/`[client] auth_token` 或 token 被拒）；任一检查失败退出码 1 |
 | `lingtai embed` | `--batch <N>`（缺省 32）、`--config <PATH>`（全局） | 向量嵌入回填：REST 调 `POST /api/admin/embed-backfill`（服务端持有 embedder，CLI 保持远程消费方），stdout 一行摘要 |
 | `lingtai watch` | `--dir <PATH>`（缺省 `[client] memory_dir`）、`--debounce-ms <N>`（缺省 2000）、`--pull-secs <N>`（缺省 30） | auto memory 目录跨机双向同步（走 REST，见下节） |
@@ -332,6 +332,10 @@ server_url = "http://127.0.0.1:8420"   # 服务端地址；env LINGTAI_URL 可�
 gateway_bind = "127.0.0.1:8421"        # `lingtai local` 的 http 反代监听地址
 memory_dir = ""                        # `lingtai watch` 的同步根目录（空 = 未启用；与 Claude Code autoMemoryDirectory 同目录）
 watch_scope = "personal:default"       # `lingtai watch` 同步的 scope
+# default_user = "default"             # M41：`lingtai local` 网关 mem_add 无 scope 的缺省落点用户段
+                                       # （落 personal:<default_user>——与上游 serve [dream] default_user
+                                       # 的 encode 落点对齐；上游配过非 "default" 值时此处同值声明，
+                                       # 缺省 "default" = personal:default 现状不变）
 # auth_token = "<serve 的 auth_token>" # 鉴权凭证（M8）：env LINGTAI_TOKEN 优先；空/缺省 = 不发送
                                        # （服务端鉴权关闭时无须配置；config show 展示为尾 4 位脱敏）
 ```
