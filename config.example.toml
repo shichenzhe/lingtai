@@ -191,6 +191,26 @@ keep = 24
 #                           # 生效键，只注释示例）
 # top_n = 8                 # 每条新记忆取的 knn 候选邻居数（缺省 8；0 = 关）
 # sim_floor = 0.35          # 候选余弦下限（缺省 0.35；近邻低于此分不成候选）
+# [dream] 晋升级五键（M44，spec §2.2/§3.2——dream 第八位 pass，link 之后
+# 同轮：L1 personal→project 晋升 + L2 project→team 泛化；冻结契约：本文件
+# 零新增生效键，只注释示例）。缺省全开 = 零漂移由 ACL 资格门保证——无
+# project ACL 行的部署晋升级全程零动作；无 [llm.chat] 时 pass 内部自 skip
+# （skipped_reason="no chat"，零写入零报错）。完整口径见 README
+# 「项目晋升（promote）」节。
+# promote = true             # 晋升级总开关（false = 整体短路零漂移；缺省 true）
+# promote_scan = 500         # 每轮候选上限（无水位、取最近 active 记忆窗口；
+#                           # 0 = 关闭晋升级；缺省 500）
+# promote_confidence_floor = 0.7   # L1 低置信人审阈值——LLM 判 worth 而
+#                           # confidence < 此值 → project 库 pending 人审
+#                           # （≥ 此值直接 active）；缺省 0.7；消费时钳
+#                           # [0,1]，NaN 启动明确报错
+# generalize_confidence_floor = 0.8 # L2 泛化低置信人审阈值（缺省 0.8——比
+#                           # L1 严：team 广播面更宽，误泛化代价更高）；
+#                           # 钳 [0,1]，NaN 启动报错
+# promote_dedup_sim = 0.6    # 目标库前置查重相似度下限（L1/L2 共用）——
+#                           # 目标库 knn top-1 余弦 ≥ 此值 → deduped 跳过
+#                           # （不重写等价内容）；缺省 0.6；钳 [0,1]，NaN
+#                           # 启动报错
 
 # 写入门禁（M12，spec §12.8-3；整段可选——冻结契约：本文件零新增生效键，
 # 只注释示例）。缺省空列表 = 现状直通（所有写入保持各自路径的既有落点，

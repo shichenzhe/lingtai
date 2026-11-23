@@ -110,6 +110,21 @@ keep = 24
 #                           # （M5；0 = 关闭升级级含批准对账）
 # merge_scan = 1000         # 归并级每轮扫描的最近 active 记忆窗口条数
 #                           # （M5；等价对后入者置 conflict 待人工终审；0 = 关闭）
+# 晋升级五键（M44——dream 第八位 pass，link 之后同轮：L1 personal→project
+# 晋升 + L2 project→team 泛化；团队部署的共享知识生产面）。缺省全开 =
+# 零漂移由 ACL 资格门保证——无 project ACL 行时全程零动作；无 [llm.chat]
+# 时 pass 内部自 skip。完整口径见 README「项目晋升（promote）」节与
+# 「多团队部署纪律」小节。
+# promote = true             # 晋升级总开关（false = 整体短路；缺省 true）
+# promote_scan = 500         # 每轮候选上限（无水位近窗；0 = 关；缺省 500）
+# promote_confidence_floor = 0.7   # L1 低置信人审阈值（worth 而低于此值 →
+#                           # project 库 pending 人审；缺省 0.7；钳 [0,1]，
+#                           # NaN 启动报错）
+# generalize_confidence_floor = 0.8 # L2 泛化人审阈值（缺省 0.8——比 L1 严，
+#                           # team 广播面更宽；钳 [0,1]，NaN 启动报错）
+# promote_dedup_sim = 0.6    # 目标库前置查重下限（L1/L2 共用，knn top-1
+#                           # 余弦 ≥ 此值 → deduped；缺省 0.6；钳 [0,1]，
+#                           # NaN 启动报错）
 
 # 检索参数（整段可省；缺省 = 0.1/0/τ30 + rrf_k 60，见 config.example.toml
 # 注释示例）。M17 新键示例：
