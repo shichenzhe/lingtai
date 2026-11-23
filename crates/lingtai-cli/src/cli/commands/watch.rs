@@ -617,11 +617,7 @@ mod tests {
     /// 起真 listener serve（watch 生产路径走 reqwest 真实 HTTP；doctor/gen 同款
     /// 先例）于 127.0.0.1:0，返回根地址。
     async fn spawn_serve(lt: Arc<Lingtai>) -> reqwest::Url {
-        let backend = Arc::new(DirectBackend {
-            lt: Arc::clone(&lt),
-            default_scope: "personal:default".into(),
-            owner: "default".into(),
-        });
+        let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
         let app = build_router(AppState {
             lt,
             governance: lingtai_serve::governance::GovernanceGate::default(),
@@ -714,11 +710,7 @@ mod tests {
         let data = DataDir::new();
         let memdir = DataDir::new();
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
-        let backend = Arc::new(DirectBackend {
-            lt: Arc::clone(&lt),
-            default_scope: SCOPE.into(),
-            owner: "default".into(),
-        });
+        let backend = Arc::new(DirectBackend::new(Arc::clone(&lt), SCOPE, "default"));
         let app = build_router_with_auth(
             AppState {
                 lt,

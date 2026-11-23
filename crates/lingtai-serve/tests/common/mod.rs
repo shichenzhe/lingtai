@@ -17,11 +17,7 @@ use lingtai_serve::{AppState, build_router_with_identities};
 /// 即 serve `[server] auth_token` 的等价入参（建号通道的超管凭证）。
 pub(crate) fn authed_test_app(dir: &Path, bootstrap_token: &str) -> (axum::Router, Arc<Lingtai>) {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
-    let backend = Arc::new(DirectBackend {
-        lt: Arc::clone(&lt),
-        default_scope: "personal:default".into(),
-        owner: "default".into(),
-    });
+    let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
     let state = AppState {
         lt: Arc::clone(&lt),
         governance: lingtai_serve::governance::GovernanceGate::default(),

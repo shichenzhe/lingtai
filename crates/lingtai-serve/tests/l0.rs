@@ -59,11 +59,7 @@ impl Drop for DataDir {
 /// 起组装态（gen 运行态可注入——缺省 = 开 + 8 会话 + 15 行 + 无 chat）。
 fn state_with(dir: &Path, gen_state: GenState) -> AppState {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
-    let backend = Arc::new(DirectBackend {
-        lt: lt.clone(),
-        default_scope: "personal:hjx".into(),
-        owner: "default".into(),
-    });
+    let backend = Arc::new(DirectBackend::new(lt.clone(), "personal:hjx", "default"));
     AppState {
         lt,
         governance: lingtai_serve::governance::GovernanceGate::default(),

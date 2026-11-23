@@ -36,11 +36,7 @@ fn config_at(path: &Path, url: &str, token: Option<&str>) -> PathBuf {
 fn spawn_authed_serve(rt: &tokio::runtime::Runtime, data: &Path) -> String {
     rt.block_on(async {
         let lt = Arc::new(Lingtai::open(data).unwrap());
-        let backend = Arc::new(DirectBackend {
-            lt: Arc::clone(&lt),
-            default_scope: "personal:default".into(),
-            owner: "default".into(),
-        });
+        let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
         let app = build_router_with_auth(
             AppState {
                 lt,

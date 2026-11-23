@@ -305,11 +305,7 @@ mod tests {
     /// 随机端口，返回根地址。
     async fn spawn_serve(dir: &std::path::Path) -> String {
         let lt = Arc::new(Lingtai::open(dir).unwrap());
-        let backend = Arc::new(DirectBackend {
-            lt: Arc::clone(&lt),
-            default_scope: "personal:default".into(),
-            owner: "default".into(),
-        });
+        let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
         let app = build_router(AppState {
             lt,
             governance: lingtai_serve::governance::GovernanceGate::default(),
@@ -445,11 +441,7 @@ mod tests {
     /// 同 spawn_serve 但鉴权开启（`auth_token = TOK`）。
     async fn spawn_serve_auth(dir: &std::path::Path) -> String {
         let lt = Arc::new(Lingtai::open(dir).unwrap());
-        let backend = Arc::new(DirectBackend {
-            lt: Arc::clone(&lt),
-            default_scope: "personal:default".into(),
-            owner: "default".into(),
-        });
+        let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
         let app = build_router_with_auth(
             AppState {
                 lt,

@@ -178,11 +178,7 @@ mod tests {
             governance: lingtai_serve::governance::GovernanceGate::default(),
             l0: lingtai_serve::l0::GenState::default(),
             mcp: MemServer {
-                backend: Arc::new(DirectBackend {
-                    lt,
-                    default_scope: "personal:default".into(),
-                    owner: "default".into(),
-                }),
+                backend: Arc::new(DirectBackend::with_defaults(lt)),
                 default_scope: "personal:default".into(),
             },
         });
@@ -223,11 +219,7 @@ mod tests {
             ids.push(m.id);
         }
         std::mem::forget(dir);
-        let backend = Arc::new(DirectBackend {
-            lt: lt.clone(),
-            default_scope: "personal:default".into(),
-            owner: "default".into(),
-        });
+        let backend = Arc::new(DirectBackend::with_defaults(lt.clone()));
         let bootstrap = "tok-gw-bootstrap".to_string();
         let state = AppState {
             lt,
@@ -534,11 +526,11 @@ mod tests {
         std::mem::forget(dir); // 测试进程内保活数据目录
         // accept 部署的 run() 同款两键（dream_default_scope / dream_owner
         // 同键同源——写点与采集 owner 同一操作者）
-        let backend = Arc::new(DirectBackend {
-            lt: Arc::clone(&lt),
-            default_scope: "personal:accept".into(),
-            owner: "accept".into(),
-        });
+        let backend = Arc::new(DirectBackend::new(
+            Arc::clone(&lt),
+            "personal:accept",
+            "accept",
+        ));
         let app = build_router(AppState {
             lt: Arc::clone(&lt),
             governance: lingtai_serve::governance::GovernanceGate::default(),
@@ -673,11 +665,7 @@ mod tests {
                 governance: lingtai_serve::governance::GovernanceGate::default(),
                 l0: lingtai_serve::l0::GenState::default(),
                 mcp: MemServer {
-                    backend: Arc::new(DirectBackend {
-                        lt,
-                        default_scope: "personal:default".into(),
-                        owner: "default".into(),
-                    }),
+                    backend: Arc::new(DirectBackend::with_defaults(lt)),
                     default_scope: "personal:default".into(),
                 },
             },

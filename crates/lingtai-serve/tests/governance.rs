@@ -60,11 +60,7 @@ impl Drop for DataDir {
 /// 指定门禁的测试态（`patterns = &[]` 即缺省空门 = 现状）。
 fn state_with_gate(dir: &Path, patterns: &[&str]) -> AppState {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
-    let backend = Arc::new(DirectBackend {
-        lt: lt.clone(),
-        default_scope: "personal:hjx".into(),
-        owner: "default".into(),
-    });
+    let backend = Arc::new(DirectBackend::new(lt.clone(), "personal:hjx", "default"));
     let cfg = GovernanceCfg {
         require_approval: patterns.iter().map(|s| s.to_string()).collect(),
     };

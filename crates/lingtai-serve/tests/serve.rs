@@ -61,11 +61,7 @@ impl Drop for DataDir {
 
 fn test_state(dir: &Path) -> AppState {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
-    let backend = Arc::new(DirectBackend {
-        lt: lt.clone(),
-        default_scope: "personal:hjx".into(),
-        owner: "default".into(),
-    });
+    let backend = Arc::new(DirectBackend::new(lt.clone(), "personal:hjx", "default"));
     AppState {
         lt,
         governance: lingtai_serve::governance::GovernanceGate::default(),
@@ -1578,11 +1574,7 @@ async fn list_memories_endpoint_offset_pages_deterministically() {
 /// 建AppState 并保留 `Arc<Lingtai>`（测试内直查门面，验证索引同步）。
 fn ui_state(dir: &Path) -> (Arc<Lingtai>, axum::Router) {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
-    let backend = Arc::new(DirectBackend {
-        lt: lt.clone(),
-        default_scope: "personal:hjx".into(),
-        owner: "default".into(),
-    });
+    let backend = Arc::new(DirectBackend::new(lt.clone(), "personal:hjx", "default"));
     let app = build_router(AppState {
         lt: lt.clone(),
         governance: lingtai_serve::governance::GovernanceGate::default(),
@@ -2303,11 +2295,7 @@ fn embedder_for(base: &str) -> Embedder {
 fn state_with_embedder(dir: &Path, embedder: Option<Embedder>) -> (Arc<Lingtai>, axum::Router) {
     let lt = Arc::new(Lingtai::open_with_dims(dir, 2).unwrap());
     lt.set_embedder(embedder);
-    let backend = Arc::new(DirectBackend {
-        lt: lt.clone(),
-        default_scope: "personal:hjx".into(),
-        owner: "default".into(),
-    });
+    let backend = Arc::new(DirectBackend::new(lt.clone(), "personal:hjx", "default"));
     let app = build_router(AppState {
         lt: lt.clone(),
         governance: lingtai_serve::governance::GovernanceGate::default(),
@@ -3136,11 +3124,7 @@ async fn patch_and_status_guard_archived_atomically() {
     let dir = DataDir::new();
     // 需要 lt 与 app 同源（竞态复现要在门面层用过期合并值直写）
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let backend = Arc::new(DirectBackend {
-        lt: lt.clone(),
-        default_scope: "personal:hjx".into(),
-        owner: "default".into(),
-    });
+    let backend = Arc::new(DirectBackend::new(lt.clone(), "personal:hjx", "default"));
     let app = build_router(AppState {
         lt: lt.clone(),
         governance: lingtai_serve::governance::GovernanceGate::default(),

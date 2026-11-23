@@ -87,11 +87,11 @@ mod tests {
     /// 起真 listener serve（embed 生产路径走 reqwest 真实 HTTP；doctor/gen 同款
     /// 先例）于 127.0.0.1:0，返回根地址。库内预播 3 条无向量记忆并挂假 embedder。
     async fn spawn_serve_with_embedder(lt: Arc<lingtai_core::Lingtai>) -> reqwest::Url {
-        let backend = Arc::new(DirectBackend {
-            lt: Arc::clone(&lt),
-            default_scope: "personal:hjx".into(),
-            owner: "default".into(),
-        });
+        let backend = Arc::new(DirectBackend::new(
+            Arc::clone(&lt),
+            "personal:hjx",
+            "default",
+        ));
         let app = build_router(AppState {
             lt,
             governance: lingtai_serve::governance::GovernanceGate::default(),

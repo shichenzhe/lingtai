@@ -17,11 +17,7 @@ fn args(v: serde_json::Value) -> Option<serde_json::Map<String, serde_json::Valu
 async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let lt = Arc::new(Lingtai::open(dir.path())?);
-    let backend = Arc::new(DirectBackend {
-        lt,
-        default_scope: "personal:hjx".into(),
-        owner: "default".into(),
-    });
+    let backend = Arc::new(DirectBackend::new(lt, "personal:hjx", "default"));
     let server = MemServer::new(backend, "personal:hjx");
 
     let (server_transport, client_transport) = tokio::io::duplex(4096);
@@ -263,11 +259,7 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
 async fn mem_search_scope_prefix_passthrough_over_wire() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let lt = Arc::new(Lingtai::open(dir.path())?);
-    let backend = Arc::new(DirectBackend {
-        lt,
-        default_scope: "personal:hjx".into(),
-        owner: "default".into(),
-    });
+    let backend = Arc::new(DirectBackend::new(lt, "personal:hjx", "default"));
     let server = MemServer::new(backend, "personal:hjx");
 
     // 跨 scope 语料（共享锚点「级联」；经 mem_add 的请求形状直落）

@@ -11,11 +11,7 @@ use lingtai_serve::{AppState, build_router};
 #[track_caller]
 fn test_state(dir: &std::path::Path) -> AppState {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
-    let backend = Arc::new(DirectBackend {
-        lt: lt.clone(),
-        default_scope: "personal:default".into(),
-        owner: "default".into(),
-    });
+    let backend = Arc::new(DirectBackend::with_defaults(lt.clone()));
     AppState {
         lt,
         governance: lingtai_serve::governance::GovernanceGate::default(),

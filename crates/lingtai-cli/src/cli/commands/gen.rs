@@ -400,11 +400,7 @@ mod tests {
         lt: Arc<Lingtai>,
         l0: lingtai_serve::l0::GenState,
     ) -> reqwest::Url {
-        let backend = Arc::new(DirectBackend {
-            lt: Arc::clone(&lt),
-            default_scope: "personal:default".into(),
-            owner: "default".into(),
-        });
+        let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
         let app = build_router(AppState {
             lt,
             governance: lingtai_serve::governance::GovernanceGate::default(),

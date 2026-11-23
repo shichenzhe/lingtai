@@ -1346,16 +1346,17 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     // ——直连 /mcp 与 REST /api/memories 回填同源，与 encode 落点对齐；
     // 缺省 "default" → personal:default 现状零漂移）
     let default_scope = dream_default_scope(&cfg);
-    let backend = Arc::new(DirectBackend {
-        lt: Arc::clone(&lt),
-        default_scope: default_scope.clone(),
-        // M41（Task 3）：direct 面操作者身份——mem_capture 的 transcript
-        // owner 接同键 [dream] default_user（与 default_scope 同源单真相：
-        // 写点 personal:<default_user> 与采集 owner=<default_user> 必属
-        // 同一操作者）；actor 位不动（恒 "agent"）。缺省 "default" 现状
-        // 零漂移（M18 起该面恒 "default"）。
-        owner: dream_owner(&cfg),
-    });
+    // M41（Task 3）：direct 面操作者身份——mem_capture 的 transcript
+    // owner 接同键 [dream] default_user（与 default_scope 同源单真相：
+    // 写点 personal:<default_user> 与采集 owner=<default_user> 必属
+    // 同一操作者）；actor 位不动（恒 "agent"）。缺省 "default" 现状
+    // 零漂移（M18 起该面恒 "default"）。M42 起构造走
+    // DirectBackend::new 三参显式（终审 F-3 构造收口，语义零漂移）。
+    let backend = Arc::new(DirectBackend::new(
+        Arc::clone(&lt),
+        default_scope.clone(),
+        dream_owner(&cfg),
+    ));
     let state = AppState {
         lt,
         governance,
@@ -2524,11 +2525,7 @@ mod tests {
         // （oneshot 直驱 build_router，与 sqlite 侧集成测试同一断言口径）
         {
             use tower::ServiceExt;
-            let backend = Arc::new(DirectBackend {
-                lt: Arc::clone(&lt),
-                default_scope: "personal:default".into(),
-                owner: "default".into(),
-            });
+            let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
             let app = build_router(AppState {
                 lt: Arc::clone(&lt),
                 governance: governance::GovernanceGate::default(),

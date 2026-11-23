@@ -13,11 +13,7 @@ use lingtai_mcp::{
 async fn direct_backend_crud() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend {
-        lt,
-        default_scope: "personal:hjx".into(),
-        owner: "default".into(),
-    };
+    let b = DirectBackend::new(lt, "personal:hjx", "default");
     let m = b
         .add(AddMemoryRequest {
             type_: "procedural".into(),
@@ -40,11 +36,7 @@ async fn direct_backend_crud() {
 async fn capture_transcript_vs_event() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend {
-        lt: lt.clone(),
-        default_scope: "personal:hjx".into(),
-        owner: "default".into(),
-    };
+    let b = DirectBackend::new(lt.clone(), "personal:hjx", "default");
 
     // kind="transcript" + 合法 payload → transcripts 表 +1（直查底账库验证），events 表不变
     let (t0, e0) = (
@@ -178,11 +170,7 @@ async fn direct_add_embeds_after_add() {
         .await;
     lt.set_embedder(Some(embedder_for(&server.uri())));
 
-    let b = DirectBackend {
-        lt,
-        default_scope: "personal:hjx".into(),
-        owner: "default".into(),
-    };
+    let b = DirectBackend::new(lt, "personal:hjx", "default");
     let dto = b
         .add(AddMemoryRequest {
             type_: "episodic".into(),
@@ -272,11 +260,7 @@ async fn direct_search_uses_hybrid_vector_recall() {
         .await;
     lt.set_embedder(Some(embedder_for(&server.uri())));
 
-    let b = DirectBackend {
-        lt,
-        default_scope: "personal:hjx".into(),
-        owner: "default".into(),
-    };
+    let b = DirectBackend::new(lt, "personal:hjx", "default");
     let found = b.search("连接经常耗尽", None, None).await.unwrap();
     assert!(
         found.iter().any(|x| x.id == a.id),
@@ -322,11 +306,7 @@ async fn session_memory(
 async fn capture_rewrite_soft_invalidates_session_memories() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend {
-        lt: lt.clone(),
-        default_scope: "personal:hjx".into(),
-        owner: "default".into(),
-    };
+    let b = DirectBackend::new(lt.clone(), "personal:hjx", "default");
     let m = session_memory(&lt, "mac-9", "s-9").await;
 
     // 首次归档（无旧行）：不联动
@@ -404,11 +384,7 @@ async fn capture_rewrite_respects_invalidate_on_rewrite_switch() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     lt.set_invalidate_on_rewrite(false);
-    let b = DirectBackend {
-        lt: lt.clone(),
-        default_scope: "personal:hjx".into(),
-        owner: "default".into(),
-    };
+    let b = DirectBackend::new(lt.clone(), "personal:hjx", "default");
     let m = session_memory(&lt, "mac-9", "s-off").await;
 
     b.capture(transcript_event("mac-9", "s-off", "分支甲流水"))
@@ -474,11 +450,7 @@ async fn memory_with_sources(b: &DirectBackend, scope: &str, sources: Vec<String
 async fn direct_mem_source_traces_both_pointer_generations_exact() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend {
-        lt: lt.clone(),
-        default_scope: "personal:default".into(),
-        owner: "default".into(),
-    };
+    let b = DirectBackend::with_defaults(lt.clone());
     let content = "会话原文：统一用 pnpm。";
     let row = row_of(&b, "mac-1", "s-1", content).await;
     let date = row.at.split('T').next().unwrap();
@@ -514,11 +486,7 @@ async fn direct_mem_source_traces_both_pointer_generations_exact() {
 async fn direct_mem_source_changed_hash_returns_current_row_with_note() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend {
-        lt,
-        default_scope: "personal:default".into(),
-        owner: "default".into(),
-    };
+    let b = DirectBackend::with_defaults(lt);
     let v1 = "v1 原文";
     let stale_hash = content_hash16(v1);
     let m = memory_with_sources(
@@ -552,11 +520,7 @@ async fn direct_mem_source_changed_hash_returns_current_row_with_note() {
 async fn direct_mem_source_missing_pointer_carries_note() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend {
-        lt,
-        default_scope: "personal:default".into(),
-        owner: "default".into(),
-    };
+    let b = DirectBackend::with_defaults(lt);
     let m = memory_with_sources(
         &b,
         "personal:default",
@@ -584,11 +548,7 @@ async fn direct_mem_source_missing_pointer_carries_note() {
 async fn direct_mem_source_team_scope_marks_missing() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend {
-        lt,
-        default_scope: "personal:default".into(),
-        owner: "default".into(),
-    };
+    let b = DirectBackend::with_defaults(lt);
     let content = "default 名下的会话行（team 记忆不得借此回溯）";
     let row = row_of(&b, "mac-1", "s-1", content).await;
     let date = row.at.split('T').next().unwrap();
@@ -626,11 +586,7 @@ async fn direct_mem_source_team_scope_marks_missing() {
 async fn direct_mem_source_row_gate_foreign_owner_row_is_missing() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend {
-        lt: lt.clone(),
-        default_scope: "personal:default".into(),
-        owner: "default".into(),
-    };
+    let b = DirectBackend::with_defaults(lt.clone());
     // alice 名下落一行（经 capture_event 显式 owner 入参——R-M18-1 通道）
     capture_event(
         &lt,
@@ -677,11 +633,7 @@ async fn direct_mem_source_row_gate_foreign_owner_row_is_missing() {
 async fn direct_mem_source_unknown_memory_is_none() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend {
-        lt,
-        default_scope: "personal:default".into(),
-        owner: "default".into(),
-    };
+    let b = DirectBackend::with_defaults(lt);
     assert!(b.source("no-such-id").await.unwrap().is_none());
 }
 
@@ -691,11 +643,7 @@ async fn direct_mem_source_unknown_memory_is_none() {
 async fn direct_mem_source_truncates_long_content() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend {
-        lt,
-        default_scope: "personal:default".into(),
-        owner: "default".into(),
-    };
+    let b = DirectBackend::with_defaults(lt);
     let long: String = "汉".repeat(24_000 + 5);
     row_of(&b, "mac-1", "s-big", &long).await;
     let m = memory_with_sources(
@@ -752,11 +700,7 @@ async fn upgraded_semantic(b: &DirectBackend, sources: Vec<String>) -> MemoryDto
 async fn direct_mem_source_lte_resolves_active_original() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend {
-        lt: lt.clone(),
-        default_scope: "personal:default".into(),
-        owner: "default".into(),
-    };
+    let b = DirectBackend::with_defaults(lt.clone());
     let body: String = "字".repeat(250);
     let orig = original(&lt, &body, Some("T1 原件")).await;
     let m = upgraded_semantic(&b, vec![format!("lt:e:{}", orig.id)]).await;
@@ -796,11 +740,7 @@ async fn direct_mem_source_lte_resolves_active_original() {
 async fn direct_mem_source_lte_resolves_archived_original() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend {
-        lt: lt.clone(),
-        default_scope: "personal:default".into(),
-        owner: "default".into(),
-    };
+    let b = DirectBackend::with_defaults(lt.clone());
     let a = original(&lt, "原件甲的正文。", None).await;
     let c = original(&lt, "原件乙的正文。", Some("乙标题")).await;
     for id in [&a.id, &c.id] {
@@ -837,11 +777,7 @@ async fn direct_mem_source_lte_resolves_archived_original() {
 async fn direct_mem_source_lte_missing_row_carries_note() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend {
-        lt,
-        default_scope: "personal:default".into(),
-        owner: "default".into(),
-    };
+    let b = DirectBackend::with_defaults(lt);
     let gone = "lt:e:01GONEGONEGONEGONEGONEGO";
     let m = upgraded_semantic(&b, vec![gone.to_string()]).await;
 
@@ -875,11 +811,7 @@ async fn direct_mem_source_lte_missing_row_carries_note() {
 async fn direct_mem_source_lte_empty_id_residue_skipped() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend {
-        lt,
-        default_scope: "personal:default".into(),
-        owner: "default".into(),
-    };
+    let b = DirectBackend::with_defaults(lt);
     let m = upgraded_semantic(&b, vec!["lt:e:".into(), "chat:42".into()]).await;
 
     let r = b.source(&m.id).await.unwrap().unwrap();
@@ -898,11 +830,7 @@ async fn direct_mem_source_lte_empty_id_residue_skipped() {
 async fn direct_mem_source_mixed_kinds_return_both_entries() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend {
-        lt: lt.clone(),
-        default_scope: "personal:default".into(),
-        owner: "default".into(),
-    };
+    let b = DirectBackend::with_defaults(lt.clone());
     let content = "会话原文：混排下钻场景。";
     row_of(&b, "mac-m", "s-m", content).await;
     // 原件自身带一条 lt:t: 指针——lt:e: 条目不得顺带展开它（不递归）
@@ -1434,11 +1362,7 @@ async fn poisoned_backend(poison_session: &str, poison_memory_id: &str) -> Direc
         .await
         .unwrap(),
     );
-    DirectBackend {
-        lt,
-        default_scope: "personal:default".into(),
-        owner: "default".into(),
-    }
+    DirectBackend::with_defaults(lt)
 }
 
 /// 底账读失败（lt:t: 分径，resolve_pointer → latest_transcript_for）按
@@ -1522,11 +1446,7 @@ async fn direct_mem_source_lte_store_failure_isolated_as_error_entry() {
 async fn direct_mem_source_lt_t_only_shape_unchanged_except_kind() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend {
-        lt,
-        default_scope: "personal:default".into(),
-        owner: "default".into(),
-    };
+    let b = DirectBackend::with_defaults(lt);
     let content = "零漂移基线原文。";
     row_of(&b, "mac-z", "s-z", content).await;
     let m = upgraded_semantic(
@@ -1579,11 +1499,7 @@ async fn capture_event_owner_parameter_scopes_transcript() {
     // MCP direct 面：缺省 owner=default（M41 T3 现状锁——未配身份的部署
     // 行为逐字节不变）；payload 外来 owner 字段不得成为租户
     // （R-M18-1——TranscriptPayload 无该字段）
-    let b = DirectBackend {
-        lt: lt.clone(),
-        default_scope: "personal:default".into(),
-        owner: "default".into(),
-    };
+    let b = DirectBackend::with_defaults(lt.clone());
     let mut ev = transcript_event("mac-m18", "s-a", "bob 侧的会话流水");
     ev.payload
         .as_object_mut()
@@ -1626,11 +1542,7 @@ async fn capture_event_owner_parameter_scopes_transcript() {
 async fn direct_capture_owner_field_scopes_transcript() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend {
-        lt: lt.clone(),
-        default_scope: "personal:alice".into(),
-        owner: "alice".into(),
-    };
+    let b = DirectBackend::new(lt.clone(), "personal:alice", "alice");
 
     // transcript：owner 位 = 构造身份（部署配置声明的操作者，非会话传播）
     b.capture(transcript_event(

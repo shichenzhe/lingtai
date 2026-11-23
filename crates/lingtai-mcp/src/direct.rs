@@ -32,9 +32,19 @@ use crate::{
 };
 
 /// 直连 core 的后端。
+///
+/// M42（M41 终审 F-3 减面）起构造单点：[`DirectBackend::new`]（全参
+/// ——serve `run()` 的 /mcp 生产接线形态）与 [`DirectBackend::with_defaults`]
+/// （缺省便利——未配 `[dream] default_user` 的部署恒等形态，测试缺省点
+/// 同值）。`default_scope`/`owner` 字段随之私有（外部仅 `lt` 可读——集成
+/// 测试直查底账的既有用法）：字段增删不再波及数十处字面量手填，构造
+/// 面收口到本 impl。
 pub struct DirectBackend {
+    /// core 门面（集成测试读 `b.lt.store` 直查底账——保持公开）。
     pub lt: Arc<Lingtai>,
-    pub default_scope: String,
+    /// `mem_add` 未传 scope 时的回填缺省（serve 侧经 `dream_default_scope`
+    /// 同源注入）。
+    default_scope: String,
     /// direct 面操作者身份（M41 Task 3，R-M41-3）：`mem_capture` 的
     /// transcript **owner 位**——配置声明的 trusted-operator（部署声明的
     /// 操作者，非 HTTP 身份传播；该面工具调用不携带 AuthContext 的现状
@@ -42,7 +52,30 @@ pub struct DirectBackend {
     /// 侧接线 `[dream] default_user`（与 `default_scope` 同键同源——owner
     /// 语义与 rest 面 token 解析对齐，跨租户对称性恢复）。**actor 位不动**
     /// （恒 `"agent"`，owner 与 actor 正交——R-M18-1）。
-    pub owner: String,
+    owner: String,
+}
+
+impl DirectBackend {
+    /// 全参构造（生产接线形态——serve `run()` 的 /mcp 直连落点，
+    /// `dream_default_scope`/`dream_owner` 同键同源注入）。
+    pub fn new(
+        lt: Arc<Lingtai>,
+        default_scope: impl Into<String>,
+        owner: impl Into<String>,
+    ) -> Self {
+        Self {
+            lt,
+            default_scope: default_scope.into(),
+            owner: owner.into(),
+        }
+    }
+
+    /// 缺省便利构造：`default_scope="personal:default"` / `owner="default"`
+    /// ——未配 `[dream] default_user` 的部署恒等形态（与 serve 缺省接线
+    /// 同值零漂移）；测试缺省点用（M42：字面量手填收口）。
+    pub fn with_defaults(lt: Arc<Lingtai>) -> Self {
+        Self::new(lt, "personal:default", "default")
+    }
 }
 
 fn to_dto(m: &Memory) -> MemoryDto {
@@ -280,5 +313,21 @@ impl MemoryBackend for DirectBackend {
             },
             sources,
         }))
+    }
+}
+
+#[cfg(test)]
+mod ctor_tests {
+    use super::*;
+
+    /// M42：缺省便利钉死两键值——serve 未配 `[dream] default_user` 的部署
+    /// 恒等形态（值漂移会令测试缺省点与生产缺省接线分叉）。
+    #[test]
+    fn with_defaults_pins_default_scope_and_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        let b = DirectBackend::with_defaults(lt);
+        assert_eq!(b.default_scope, "personal:default");
+        assert_eq!(b.owner, "default");
     }
 }

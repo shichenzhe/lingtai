@@ -71,11 +71,7 @@ impl Drop for DataDir {
 /// 同款缺省）。
 fn graph_state(dir: &Path) -> AppState {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
-    let backend = Arc::new(DirectBackend {
-        lt: lt.clone(),
-        default_scope: "personal:default".into(),
-        owner: "default".into(),
-    });
+    let backend = Arc::new(DirectBackend::with_defaults(lt.clone()));
     AppState {
         lt,
         governance: lingtai_serve::governance::GovernanceGate::default(),

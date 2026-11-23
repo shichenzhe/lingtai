@@ -60,11 +60,7 @@ impl Drop for DataDir {
 
 fn test_state(dir: &Path) -> AppState {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
-    let backend = Arc::new(DirectBackend {
-        lt: lt.clone(),
-        default_scope: "personal:hjx".into(),
-        owner: "default".into(),
-    });
+    let backend = Arc::new(DirectBackend::new(lt.clone(), "personal:hjx", "default"));
     AppState {
         lt,
         governance: lingtai_serve::governance::GovernanceGate::default(),
