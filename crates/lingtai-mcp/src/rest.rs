@@ -4,6 +4,14 @@
 //! （`base` 是 serve 根地址）。错误约定：`get` 的 404 → `Ok(None)`；
 //! 其余非 2xx（含 5xx）→ `Err`，消息携带上游状态码与响应体。
 //!
+//! M41（R-M41-1）例外分叉——**mem_source 聚合内的单指针回溯**：基础设施
+//! 失败（传输错 / 5xx / 解码漂移）折 [`SourceEntry`] 的 kind=error entry
+//! 按指针隔离（一条坏指针不炸整聚合，聚合整体成功；分类见
+//! [`PointerFailure`]）；403 越权等其余非 2xx 仍硬 Err（M34 doctrine：
+//! 显式呈错优于静默折叠，不吞越权信号）、404 仍 missing entry。聚合外
+//! 通道（get/search/add/capture 与 mem_source 的持有记忆行本体获取）
+//! 错误约定不变。
+//!
 //! M8-T2 起：`auth_token` 配置时经 [`auth_headers`]（本 crate 客户端鉴权头
 //! 统一收口）随每次调用注入。
 //!
@@ -129,6 +137,47 @@ async fn read_err(r: reqwest::Response) -> (StatusCode, String) {
     (status, body)
 }
 
+/// （M41，R-M41-1）mem_source 聚合内**单指针回溯**失败的二分：
+///
+/// - [`Infra`](PointerFailure::Infra)：回溯基础设施失败（传输错 / 5xx /
+///   解码漂移）——聚合循环折 kind=error entry 按指针隔离，一条坏指针
+///   不炸整聚合（聚合整体成功，其余 entries 照常返回）；
+/// - [`Fatal`](PointerFailure::Fatal)：其余失败（403 越权及一切非 5xx 的
+///   非 2xx 应答）——沿本模块「非 2xx → Err 整聚合」既有约定硬 Err
+///   （M34 doctrine：显式呈错优于静默折叠，不吞越权信号）。
+///
+/// 404 不经本类型：transcripts 侧映射 missing entry（owner 门归因文案）、
+/// memories 侧映射 `Ok(None)` → missing entry，均为既有口径（M34 二分
+/// doctrine 在 M41 后原样保持）。转 anyhow 时两臂同形还原（消息逐字节
+/// 保持——trait 版 `get` 等聚合外通道经此零漂移）。
+enum PointerFailure {
+    /// 基础设施失败 → error entry 隔离
+    Infra(anyhow::Error),
+    /// 越权等显式呈错口径 → 硬 Err 炸聚合
+    Fatal(anyhow::Error),
+}
+
+impl From<PointerFailure> for anyhow::Error {
+    fn from(f: PointerFailure) -> Self {
+        match f {
+            PointerFailure::Infra(e) | PointerFailure::Fatal(e) => e,
+        }
+    }
+}
+
+impl PointerFailure {
+    /// 非 2xx 应答的二分构造：5xx（服务端自身缺陷）→ Infra；其余（403
+    /// 越权等一切 4xx）→ Fatal。`build` 产出既有口径的错误消息（携带
+    /// 上游状态码与响应体——两臂消息同形，仅处置不同）。
+    fn from_status(status: StatusCode, build: impl FnOnce() -> anyhow::Error) -> Self {
+        if status.as_u16() >= 500 {
+            Self::Infra(build())
+        } else {
+            Self::Fatal(build())
+        }
+    }
+}
+
 /// path 段百分号编码（仅字母数字与 `-_` 原样保留）。
 /// id 是路径段而非 URL 模板：`?`（截成查询串）、`/` 与 `..`（越出
 /// /api/memories/）、`%`（被二次解码）等必须转义，避免改变请求路径。
@@ -155,45 +204,63 @@ impl RestBackend {
     /// 服务端单点；三道门：owner 参数 == 请求者、resolve 三态、行级守卫）。
     /// 200 exact/changed/missing 逐态映射 [`SourceEntry`]；**404**（owner
     /// 门/行级守卫拦截）→ missing + 404 归因文案（跨租户原文直读不开放）；
-    /// 其余非 2xx / 解码失败 → Err 硬失败（本模块错误约定）。
-    async fn trace_pointer(&self, pointer: &str, owner: &str) -> Result<SourceEntry> {
+    /// 其余失败经 [`PointerFailure`] 二分（M41，R-M41-1）——5xx / 传输错 /
+    /// 解码失败 → Infra（聚合循环折 error entry），403 等其余非 2xx →
+    /// Fatal（硬 Err 炸聚合）。
+    async fn trace_pointer(
+        &self,
+        pointer: &str,
+        owner: &str,
+    ) -> std::result::Result<SourceEntry, PointerFailure> {
         let path = format!("/api/transcripts/{}", encode_path_segment(pointer));
         let mut url = self
             .base
             .join(&path)
-            .with_context(|| format!("join {path}"))?;
+            .with_context(|| format!("join {path}"))
+            .map_err(PointerFailure::Infra)?;
         url.query_pairs_mut().append_pair("owner", owner);
         let resp = self
             .http()
             .get(url)
             .send()
             .await
-            .with_context(|| format!("GET {path}"))?;
+            .with_context(|| format!("GET {path}"))
+            .map_err(PointerFailure::Infra)?;
         match resp.status() {
             StatusCode::NOT_FOUND => Ok(SourceEntry::missing(pointer, NOTE_ENDPOINT_404)),
             s if !s.is_success() => {
                 let (_, body) = read_err(resp).await;
-                bail!("GET {path} failed: {s}: {body}");
+                Err(PointerFailure::from_status(s, || {
+                    anyhow::anyhow!("GET {path} failed: {s}: {body}")
+                }))
             }
             _ => {
                 let v = resp
                     .json::<TranscriptView>()
                     .await
-                    .with_context(|| format!("decode {path} response"))?;
-                Ok(match (v.status.as_str(), v.content) {
+                    .with_context(|| format!("decode {path} response"))
+                    .map_err(PointerFailure::Infra)?;
+                let entry = match (v.status.as_str(), v.content) {
                     ("exact", Some(content)) => SourceEntry::exact(pointer, &content, v.truncated),
                     ("changed", Some(content)) => {
                         let Some(hash) = v.pointer_hash else {
-                            bail!("decode {path} response: changed without pointer_hash");
+                            // 解码漂移（契约破裂）→ 基础设施失败类
+                            return Err(PointerFailure::Infra(anyhow::anyhow!(
+                                "decode {path} response: changed without pointer_hash"
+                            )));
                         };
                         SourceEntry::changed(pointer, &content, v.truncated, hash)
                     }
                     ("missing", _) => SourceEntry::missing(pointer, NOTE_MISSING),
-                    (status, content) => bail!(
-                        "decode {path} response: unexpected status/content pair ({status:?}, {})",
-                        if content.is_some() { "some" } else { "none" }
-                    ),
-                })
+                    (status, content) => {
+                        // 解码漂移（契约破裂）→ 基础设施失败类
+                        return Err(PointerFailure::Infra(anyhow::anyhow!(
+                            "decode {path} response: unexpected status/content pair ({status:?}, {})",
+                            if content.is_some() { "some" } else { "none" }
+                        )));
+                    }
+                };
+                Ok(entry)
             }
         }
     }
@@ -246,20 +313,67 @@ impl RestBackend {
         }
     }
 
-    /// （M31 spec §A4-2；M34 扩 lt:e:）mem_source 聚合：记忆行（既有
-    /// mem_get 通道）→ 逐指针分径——`lt:t:` 走 [`Self::trace_pointer`]
-    /// （scope 反解 owner：`personal:<owner>`——team 等非个人 scope 无
-    /// owner，不出回溯 HTTP，指针标 missing + R-M31-5 文案）；`lt:e:` 走
-    /// [`Self::get`]（GET `/api/memories/{id}`——archived 放行 R-M34-2；
-    /// 404 → None → missing + note；不递归 R-M34-3）。非 `lt:t:`/`lt:e:`
-    /// source 不进聚合。
+    /// [`MemoryBackend::get`] 的失败分级形态（M41 聚合循环专用）：404 →
+    /// `Ok(None)`、5xx / 传输错 / 解码漂移 → [`PointerFailure::Infra`]、
+    /// 403 等其余非 2xx → [`PointerFailure::Fatal`]——各臂消息与 trait 版
+    /// 逐字节一致（trait 版经 `From` 还原为 anyhow 硬 Err，聚合外通道
+    /// 零漂移）。
+    async fn get_graded(&self, id: &str) -> std::result::Result<Option<MemoryDto>, PointerFailure> {
+        let url = self
+            .base
+            .join(&format!("/api/memories/{}", encode_path_segment(id)))
+            .with_context(|| format!("join /api/memories/{id}"))
+            .map_err(PointerFailure::Infra)?;
+        let resp = self
+            .http()
+            .get(url)
+            .send()
+            .await
+            .with_context(|| format!("GET /api/memories/{id}"))
+            .map_err(PointerFailure::Infra)?;
+        match resp.status() {
+            StatusCode::NOT_FOUND => Ok(None),
+            s if !s.is_success() => {
+                let (_, body) = read_err(resp).await;
+                Err(PointerFailure::from_status(s, || {
+                    anyhow::anyhow!("GET /api/memories/{id} failed: {s}: {body}")
+                }))
+            }
+            _ => {
+                let dto = resp
+                    .json::<MemoryDto>()
+                    .await
+                    .with_context(|| format!("decode /api/memories/{id} response"))
+                    .map_err(PointerFailure::Infra)?;
+                Ok(Some(dto))
+            }
+        }
+    }
+
+    /// （M31 spec §A4-2；M34 扩 lt:e:；M41 毒指针隔离）mem_source 聚合：
+    /// 记忆行（既有 mem_get 通道）→ 逐指针分径——`lt:t:` 走
+    /// [`Self::trace_pointer`]（scope 反解 owner：`personal:<owner>`——
+    /// team 等非个人 scope 无 owner，不出回溯 HTTP，指针标 missing +
+    /// R-M31-5 文案）；`lt:e:` 走 [`Self::get_graded`]（GET
+    /// `/api/memories/{id}`——archived 放行 R-M34-2；404 → None →
+    /// missing + note；不递归 R-M34-3）。非 `lt:t:`/`lt:e:` source 不进
+    /// 聚合。M41（R-M41-1）起两分径的**基础设施失败**（[`PointerFailure::Infra`]
+    /// ——传输错 / 5xx / 解码漂移）折 kind=error entry 按指针隔离（一条
+    /// 坏指针不炸整聚合，序保持）；403 等越权信号（`Fatal`）仍 `?` 硬
+    /// Err 炸聚合（M34 doctrine 不吞）。
     async fn source_of(&self, mem: &MemoryDto) -> Result<MemorySourceResponse> {
         let owner = owner_of_scope(&mem.scope);
         let mut sources = Vec::with_capacity(mem.sources.len());
         for ptr in mem.sources.iter() {
             let entry = if ptr.starts_with("lt:t:") {
                 match owner {
-                    Some(owner) => self.trace_pointer(ptr, owner).await?,
+                    Some(owner) => match self.trace_pointer(ptr, owner).await {
+                        Ok(entry) => entry,
+                        Err(PointerFailure::Infra(e)) => {
+                            SourceEntry::trace_error(ptr, &e.to_string())
+                        }
+                        Err(PointerFailure::Fatal(e)) => return Err(e),
+                    },
                     None => SourceEntry::missing(ptr, non_personal_note(&mem.scope)),
                 }
             } else if let Some(tid) = ptr.strip_prefix("lt:e:").filter(|s| !s.is_empty()) {
@@ -267,10 +381,13 @@ impl RestBackend {
                 // 不进聚合（dream reconcile 同款跳过口径，不出
                 // /api/memories/ 空段请求）；scope 门由 serve 端 get
                 // handler 的 reader ACL 承担（403 等其余非 2xx 沿模块
-                // 错误约定硬失败——越权显式呈错不静默折叠）
-                match self.get(tid).await? {
-                    Some(row) => SourceEntry::memory(ptr, &row),
-                    None => SourceEntry::memory_missing(ptr, NOTE_MEMORY_MISSING),
+                // 错误约定硬失败——越权显式呈错不静默折叠；5xx/传输/
+                // 解码 M41 起折 error entry）
+                match self.get_graded(tid).await {
+                    Ok(Some(row)) => SourceEntry::memory(ptr, &row),
+                    Ok(None) => SourceEntry::memory_missing(ptr, NOTE_MEMORY_MISSING),
+                    Err(PointerFailure::Infra(e)) => SourceEntry::trace_error(ptr, &e.to_string()),
+                    Err(PointerFailure::Fatal(e)) => return Err(e),
                 }
             } else {
                 continue;
@@ -385,30 +502,9 @@ impl MemoryBackend for RestBackend {
     }
 
     async fn get(&self, id: &str) -> Result<Option<MemoryDto>> {
-        let url = self
-            .base
-            .join(&format!("/api/memories/{}", encode_path_segment(id)))
-            .with_context(|| format!("join /api/memories/{id}"))?;
-        let resp = self
-            .http()
-            .get(url)
-            .send()
-            .await
-            .with_context(|| format!("GET /api/memories/{id}"))?;
-        match resp.status() {
-            StatusCode::NOT_FOUND => Ok(None),
-            s if !s.is_success() => {
-                let (_, body) = read_err(resp).await;
-                bail!("GET /api/memories/{id} failed: {s}: {body}");
-            }
-            _ => {
-                let dto = resp
-                    .json::<MemoryDto>()
-                    .await
-                    .with_context(|| format!("decode /api/memories/{id} response"))?;
-                Ok(Some(dto))
-            }
-        }
+        // M41：单实现收口 get_graded——Infra/Fatal 同形还原 anyhow（消息
+        // 逐字节保持既有口径），聚合外调用面零漂移
+        self.get_graded(id).await.map_err(Into::into)
     }
 
     async fn add(&self, req: AddMemoryRequest) -> Result<MemoryDto> {

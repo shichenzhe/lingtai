@@ -910,6 +910,298 @@ async fn rest_mem_source_lt_t_only_shape_unchanged_except_kind() {
     server.verify().await;
 }
 
+// ---- M41（R-M41-1）：mem_source 毒指针 per-entry 错误隔离 ----
+
+/// 基础设施失败（5xx）按指针隔离：一条 5xx 毒指针 + 一条正常指针 →
+/// 聚合 Ok（整体 200）且 kind=error entry 与 exact entry 并存；error
+/// entry wire 形恰 `{kind, pointer, error}`（无 status/content——回溯
+/// 失败非指针解析结果），error 消息携带上游状态码与响应体。
+#[tokio::test]
+async fn rest_mem_source_infra_5xx_isolated_as_error_entry() {
+    let server = MockServer::start().await;
+    let poison = "lt:t:mac-p:s-poison:0000000000000000";
+    let fresh = "lt:t:mac-2:s-2:0123456789abcdef";
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-41"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(mem_json(
+            "m-41",
+            "personal:default",
+            &[poison, fresh],
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/transcripts/{}", enc(poison))))
+        .and(query_param("owner", "default"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom-upstream"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/transcripts/{}", enc(fresh))))
+        .and(query_param("owner", "default"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(transcript_json(
+            "exact",
+            Some("正常指针的原文"),
+            None,
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let r = b.source("m-41").await.unwrap().expect("毒指针不炸整聚合");
+    assert_eq!(r.sources.len(), 2, "error entry 与正常 entry 并存");
+    assert_eq!(r.sources[0].kind, "error");
+    assert_eq!(r.sources[0].pointer, poison);
+    let v = serde_json::to_value(&r).unwrap();
+    let e0 = &v["sources"][0];
+    let err = e0["error"].as_str().unwrap();
+    assert!(
+        err.contains("500") && err.contains("boom-upstream"),
+        "error 消息携带上游状态码与响应体: {err}"
+    );
+    let mut keys: Vec<&str> = e0.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec!["error", "kind", "pointer"],
+        "error entry 恰三键（无 status/content——回溯失败非解析结果）"
+    );
+    assert_eq!(r.sources[1].kind, "transcript");
+    assert_eq!(r.sources[1].status, "exact", "其余 entry 不受毒指针污染");
+    assert_eq!(r.sources[1].content.as_deref(), Some("正常指针的原文"));
+    server.verify().await;
+}
+
+/// 基础设施失败（解码漂移）同隔离：200 应答 status/content 组合非法
+/// （exact 无 content）→ error entry，聚合仍 Ok。
+#[tokio::test]
+async fn rest_mem_source_decode_drift_isolated_as_error_entry() {
+    let server = MockServer::start().await;
+    let drift = "lt:t:mac-d:s-d:1111111111111111";
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-41d"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(mem_json(
+            "m-41d",
+            "personal:default",
+            &[drift],
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // exact 却无 content（契约漂移）——旧口径整聚合 Err，M41 起折 error entry
+    Mock::given(method("GET"))
+        .and(path(format!("/api/transcripts/{}", enc(drift))))
+        .and(query_param("owner", "default"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"status": "exact", "truncated": false})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let r = b
+        .source("m-41d")
+        .await
+        .unwrap()
+        .expect("解码漂移不炸整聚合");
+    assert_eq!(r.sources.len(), 1);
+    assert_eq!(r.sources[0].kind, "error");
+    let v = serde_json::to_value(&r).unwrap();
+    let err = v["sources"][0]["error"].as_str().unwrap();
+    assert!(
+        err.contains("unexpected status/content pair"),
+        "解码漂移的归因文案: {err}"
+    );
+}
+
+/// lt:e: 分径同款：子取原件 5xx → error entry，另一条正常 lt:e: →
+/// kind=memory 条目并存（不递归口径不变）。
+#[tokio::test]
+async fn rest_mem_source_lte_infra_5xx_isolated_as_error_entry() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-41e"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(semantic_json(
+            "m-41e",
+            &[
+                "lt:e:01BOOMBOOMBOOMBOOMBOOMBO",
+                "lt:e:01ORIGORIGORIGORIGORIGORIG",
+            ],
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories/01BOOMBOOMBOOMBOOMBOOMBO"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories/01ORIGORIGORIGORIGORIGORIG"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(original_json(
+            "01ORIGORIGORIGORIGORIGORIG",
+            "active",
+            "好原件的正文。",
+            None,
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let r = b
+        .source("m-41e")
+        .await
+        .unwrap()
+        .expect("毒簇指针不炸整聚合");
+    assert_eq!(r.sources.len(), 2);
+    assert_eq!(r.sources[0].kind, "error");
+    assert_eq!(r.sources[0].pointer, "lt:e:01BOOMBOOMBOOMBOOMBOOMBO");
+    let v = serde_json::to_value(&r).unwrap();
+    let err = v["sources"][0]["error"].as_str().unwrap();
+    assert!(err.contains("500"), "error 消息携带上游状态码: {err}");
+    assert_eq!(r.sources[1].kind, "memory");
+    assert_eq!(
+        r.sources[1].id.as_deref(),
+        Some("01ORIGORIGORIGORIGORIGORIG")
+    );
+    assert_eq!(r.sources[1].status, "active");
+    server.verify().await;
+}
+
+/// 403 回归锁（R-M41-1 / M34 doctrine）：越权信号不吞——transcripts 端点
+/// 403 仍硬 Err 整聚合（同聚合内已有好指针成功也不救）。
+#[tokio::test]
+async fn rest_mem_source_403_remains_hard_error() {
+    let server = MockServer::start().await;
+    let fresh = "lt:t:mac-2:s-2:0123456789abcdef";
+    let cross = "lt:t:mac-f:2026-11-01:01JDCROSSCROSSCROSS01";
+    // 好指针在前（先成功回溯）——其后 403 仍须炸整聚合
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-43"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(mem_json(
+            "m-43",
+            "personal:default",
+            &[fresh, cross],
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/transcripts/{}", enc(fresh))))
+        .and(query_param("owner", "default"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(transcript_json(
+            "exact",
+            Some("好指针的原文"),
+            None,
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/transcripts/{}", enc(cross))))
+        .and(query_param("owner", "default"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+            "error": "forbidden"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let err = b
+        .source("m-43")
+        .await
+        .expect_err("403 越权仍硬 Err（不折 error entry）");
+    assert!(
+        err.to_string().contains("403"),
+        "错误消息携带上游 403: {err}"
+    );
+    server.verify().await;
+}
+
+/// 404 回归锁：端点 404 仍落 missing entry（owner 门归因文案），不落
+/// error entry（missing=指针解析结果非错误——M34 口径）。
+#[tokio::test]
+async fn rest_mem_source_404_still_missing_entry() {
+    let server = MockServer::start().await;
+    let gone = "lt:t:mac-f:2026-11-01:01JDGONEGONEGONE0001";
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-44"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(mem_json(
+            "m-44",
+            "personal:default",
+            &[gone],
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/transcripts/{}", enc(gone))))
+        .and(query_param("owner", "default"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "error": "transcript not found"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let r = b.source("m-44").await.unwrap().unwrap();
+    assert_eq!(r.sources.len(), 1);
+    assert_eq!(r.sources[0].kind, "transcript");
+    assert_eq!(
+        r.sources[0].status, "missing",
+        "404 仍 missing（不落 error entry）"
+    );
+    let v = serde_json::to_value(&r).unwrap();
+    let note = v["sources"][0]["note"].as_str().unwrap();
+    assert!(note.contains("404"), "owner 门归因文案保持: {note}");
+    assert!(v["sources"][0].get("error").is_none());
+}
+
+/// 聚合边界回归锁：隔离只及单指针——持有记忆行本体获取失败（5xx）仍
+/// 整 Err（无 row 即无聚合，目标行不属 per-pointer 隔离面）。
+#[tokio::test]
+async fn rest_mem_source_target_row_5xx_stays_hard_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-45"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    assert!(
+        b.source("m-45").await.is_err(),
+        "目标记忆行 5xx 仍整 Err（非 per-pointer 面）"
+    );
+}
+
 // ---- M8-T2：鉴权 token 注入（Bearer / X-Lingtai-Token 双头） ----
 
 #[tokio::test]

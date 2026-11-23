@@ -10,7 +10,9 @@
 //! `get_memory` 后逐 `lt:t:` 指针 `resolve_pointer`（两代指针分径在 core
 //! 单点），行级 owner 门自查（T2 修复的同款门：direct 面无 HTTP 层守卫
 //! 必须自带）。M34 起扩 `lt:e:` 簇指针：`get_memory` 按 id 取关联记忆行
-//! （archived 亦可——R-M34-2）聚合概要条目，不递归（R-M34-3）。
+//! （archived 亦可——R-M34-2）聚合概要条目，不递归（R-M34-3）。M41 起
+//! （R-M41-1）单指针底账读失败折 kind=error entry 按指针隔离（一条坏
+//! 指针不炸整聚合；direct 面无 HTTP 越权信号，Err 恒基础设施类）。
 
 use std::sync::Arc;
 
@@ -186,11 +188,11 @@ impl MemoryBackend for DirectBackend {
         capture_event(&self.lt, ev, "agent", "default").await
     }
 
-    /// （M31 spec §A4-2；M34 扩 lt:e:）mem_source 进程内解析：
-    /// `get_memory` → 逐指针分径——`lt:t:` 走 [`resolve_pointer`]（两代
-    /// 指针分径在 core 单点）；`lt:e:` 走 `get_memory` 按 id 取关联记忆行
-    /// （M34：archived 亦可——R-M34-2 溯源语义；不递归——R-M34-3 概要；
-    /// scope 无关——记忆行无 owner 分区，与 lt:t: 的 owner 门不同构）；
+    /// （M31 spec §A4-2；M34 扩 lt:e:；M41 毒指针隔离）mem_source 进程内
+    /// 解析：`get_memory` → 逐指针分径——`lt:t:` 走 [`resolve_pointer`]
+    /// （两代指针分径在 core 单点）；`lt:e:` 走 `get_memory` 按 id 取关联
+    /// 记忆行（M34：archived 亦可——R-M34-2 溯源语义；不递归——R-M34-3
+    /// 概要；scope 无关——记忆行无 owner 分区，与 lt:t: 的 owner 门不同构）；
     /// 无行 → missing + note。
     ///
     /// **lt:t: 行级门自查**（T2 修复的同款门，direct 面无 HTTP 层守卫必须
@@ -200,6 +202,12 @@ impl MemoryBackend for DirectBackend {
     /// （不区分在场性、不泄漏内容——T2 的 404 统一口径在 direct 面的
     /// 同构）。team 等非个人 scope 无 owner（R-M31-5 递延）→ missing +
     /// 说明文案，不出回表查询。非 `lt:t:`/`lt:e:` source 不进聚合。
+    ///
+    /// **M41（R-M41-1）毒指针隔离**：两分径的底账读失败（resolve_pointer
+    /// / get_memory 透传的 store Err——进程内回溯的「基础设施失败」）折
+    /// kind=error entry 按指针隔离，不炸整聚合。direct 面无 Infra/Fatal
+    /// 二分面：无 HTTP 越权信号（行级门在上折 missing），`Err` 恒基础设施
+    /// 类（resolve_pointer 契约：Err 仅当底账读失败）。
     async fn source(&self, id: &str) -> Result<Option<MemorySourceResponse>> {
         let Some(m) = self.lt.get(id).await? else {
             return Ok(None);
@@ -209,22 +217,26 @@ impl MemoryBackend for DirectBackend {
         for ptr in m.sources.iter() {
             let entry = if ptr.starts_with("lt:t:") {
                 match owner {
-                    Some(owner) => match resolve_pointer(&*self.lt.store, ptr, owner).await? {
-                        PointerResolution::Exact(row) if row.owner == owner => {
+                    Some(owner) => match resolve_pointer(&*self.lt.store, ptr, owner).await {
+                        Ok(PointerResolution::Exact(row)) if row.owner == owner => {
                             SourceEntry::exact(ptr, &row.content, false)
                         }
-                        PointerResolution::Changed {
+                        Ok(PointerResolution::Changed {
                             current,
                             pointer_hash,
-                        } if current.owner == owner => {
+                        }) if current.owner == owner => {
                             SourceEntry::changed(ptr, &current.content, false, pointer_hash)
                         }
                         // 行级门拦截（他人 owner 行）：与解析无行同 note——
                         // 不区分不泄漏（越权 ≠ 不存在）
-                        PointerResolution::Exact(_) | PointerResolution::Changed { .. } => {
+                        Ok(PointerResolution::Exact(_) | PointerResolution::Changed { .. }) => {
                             SourceEntry::missing(ptr, NOTE_MISSING)
                         }
-                        PointerResolution::Missing => SourceEntry::missing(ptr, NOTE_MISSING),
+                        Ok(PointerResolution::Missing) => SourceEntry::missing(ptr, NOTE_MISSING),
+                        // M41：底账读失败 = 进程内回溯的基础设施失败 →
+                        // error entry 按指针隔离（Err 恒基础设施类——
+                        // resolve_pointer 契约，无越权信号面）
+                        Err(e) => SourceEntry::trace_error(ptr, &e.to_string()),
                     },
                     None => SourceEntry::missing(ptr, non_personal_note(&m.scope)),
                 }
@@ -233,9 +245,11 @@ impl MemoryBackend for DirectBackend {
                 // continue 跳过不进聚合（dream reconcile 同款跳过口径，
                 // 非条目也非查询）。get_memory 本就不管 status（archived
                 // 放行），无需额外改动。
-                match self.lt.get(tid).await? {
-                    Some(row) => SourceEntry::memory(ptr, &to_dto(&row)),
-                    None => SourceEntry::memory_missing(ptr, NOTE_MEMORY_MISSING),
+                match self.lt.get(tid).await {
+                    Ok(Some(row)) => SourceEntry::memory(ptr, &to_dto(&row)),
+                    Ok(None) => SourceEntry::memory_missing(ptr, NOTE_MEMORY_MISSING),
+                    // M41：底账读失败 → error entry 按指针隔离（同上）
+                    Err(e) => SourceEntry::trace_error(ptr, &e.to_string()),
                 }
             } else {
                 continue;

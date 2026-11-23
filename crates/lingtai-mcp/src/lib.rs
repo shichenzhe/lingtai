@@ -156,8 +156,8 @@ pub struct MemoryBrief {
     pub scope: String,
 }
 
-/// 单个指针的解析结果（`mem_source` 聚合响应的 sources 元素），两形态以
-/// `kind` 区分（M34 R-M34-4 additive）：
+/// 单个指针的解析结果（`mem_source` 聚合响应的 sources 元素），三形态以
+/// `kind` 区分（M34 R-M34-4 additive；M41 R-M41-1 增第三形态）：
 ///
 /// - `kind="transcript"`（`lt:t:` 回溯，M31 现状 + additive kind 键）：
 ///   `{kind, pointer, status, content?, truncated, pointer_hash?, note?}`——
@@ -171,12 +171,22 @@ pub struct MemoryBrief {
 ///   id/type/title/excerpt 缺席）；excerpt = body 前
 ///   [`MEMORY_EXCERPT_CHARS`] 字符。不递归（R-M34-3）：原件自身 sources
 ///   不展开，Agent 需要时对其 id 显式 mem_get/mem_source 下钻。
+/// - `kind="error"`（回溯基础设施失败隔离，M41 新）：`{kind, pointer,
+///   error}`——该指针的回溯在基础设施层失败（传输错 / 5xx / 解码漂移 /
+///   direct 面底账读失败），按指针折成 error entry 不炸整聚合（其余
+///   entries 照常返回，聚合整体成功）；error 为底层失败消息透传（携带
+///   上游状态码与响应体）。**不携带 status**（回溯失败非指针解析结果）
+///   与 content；403 越权不落此形态（仍硬 Err——M34 doctrine 不吞越权
+///   信号）、404 仍 missing（R-M41-1 二分不动）。
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct SourceEntry {
-    /// 条目形态：`"transcript"`（lt:t: 回溯）| `"memory"`（lt:e: 概要）。
+    /// 条目形态：`"transcript"`（lt:t: 回溯）| `"memory"`（lt:e: 概要）|
+    /// `"error"`（回溯基础设施失败，M41）。
     pub kind: String,
     pub pointer: String,
     /// transcript：exact/changed/missing；memory：原件行状态或 missing。
+    /// error 形态空串（wire 缺席——失败非解析结果，无 status 可言）。
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
@@ -197,6 +207,11 @@ pub struct SourceEntry {
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub excerpt: Option<String>,
+    // ---- kind="error"（M41，R-M41-1）专有键 ----
+    /// 回溯基础设施失败的底层消息（传输错 / 5xx / 解码漂移 / direct 面
+    /// 底账读失败——携带上游状态码与响应体）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 impl SourceEntry {
@@ -225,6 +240,7 @@ impl SourceEntry {
             type_: None,
             title: None,
             excerpt: None,
+            error: None,
         }
     }
 
@@ -261,6 +277,7 @@ impl SourceEntry {
             type_: None,
             title: None,
             excerpt: None,
+            error: None,
         }
     }
 
@@ -281,6 +298,7 @@ impl SourceEntry {
             type_: Some(row.type_.clone()),
             title: row.title.clone(),
             excerpt: Some(memory_excerpt(&row.body)),
+            error: None,
         }
     }
 
@@ -298,6 +316,28 @@ impl SourceEntry {
             type_: None,
             title: None,
             excerpt: None,
+            error: None,
+        }
+    }
+
+    /// kind="error"（M41，R-M41-1）回溯基础设施失败构造：`msg` 为底层失败
+    /// 消息透传（携带上游状态码/响应体或 direct 面底账读失败归因）。
+    /// status 置空串（wire 缺席——失败非指针解析结果）；不携带 content /
+    /// truncated / note（无从谈起）。
+    pub(crate) fn trace_error(pointer: &str, msg: &str) -> Self {
+        Self {
+            kind: "error".to_string(),
+            pointer: pointer.to_string(),
+            status: String::new(),
+            content: None,
+            truncated: None,
+            pointer_hash: None,
+            note: None,
+            id: None,
+            type_: None,
+            title: None,
+            excerpt: None,
+            error: Some(msg.to_string()),
         }
     }
 }
@@ -305,8 +345,9 @@ impl SourceEntry {
 /// `mem_source` 的聚合响应（两 backend 同 schema——REST 走 T2 端点 +
 /// `/api/memories/{id}` 聚合、direct 进程内 `resolve_pointer`/`get_memory`
 /// 聚合）：`{memory: {id, title?, type, scope}, sources: [...]}`——sources
-/// 元素两形态见 [`SourceEntry`]（kind=transcript / kind=memory 混排，
-/// 持有记忆 sources 序保持，非指针 source 不进聚合）。
+/// 元素形态见 [`SourceEntry`]（kind=transcript / memory / error 混排，
+/// 持有记忆 sources 序保持，非指针 source 不进聚合；error = 单指针回溯
+/// 基础设施失败隔离，M41 起不炸聚合）。
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct MemorySourceResponse {
     pub memory: MemoryBrief,
@@ -340,7 +381,10 @@ pub trait MemoryBackend: Send + Sync {
     /// `lt:t:` transcript 指针（两代指针分径在 core/端点单点）与 `lt:e:`
     /// 簇指针（按 id 取关联记忆行，archived 亦可达——R-M34-2；不递归——
     /// R-M34-3）；聚合 [`MemorySourceResponse`]。记忆不在场 → `Ok(None)`
-    /// （与 [`MemoryBackend::get`] 的 404 → None 契约一致）。
+    /// （与 [`MemoryBackend::get`] 的 404 → None 契约一致）。M41（R-M41-1）
+    /// 起单指针**回溯基础设施失败**（传输错 / 5xx / 解码漂移 / direct 面
+    /// 底账读失败）折 kind=error entry 不炸聚合；403 越权仍硬 Err、404 仍
+    /// missing（M34 二分 doctrine 不动）。
     async fn source(&self, id: &str) -> anyhow::Result<Option<MemorySourceResponse>>;
 }
 
@@ -460,10 +504,11 @@ impl MemServer {
 
     /// 回溯记忆 sources 里的两类指针（M34 起）：`lt:t:` transcript 原文
     /// （两代指针分径）+ `lt:e:` 簇指针关联记忆概要（archived 原件亦可
-    /// 下钻，不递归）；changed/missing 附防误读 note。
+    /// 下钻，不递归）；changed/missing 附防误读 note；单指针回溯基础设施
+    /// 失败（M41 起）折 kind=error entry 不炸聚合。
     #[tool(
         name = "mem_source",
-        description = "Trace a memory's source pointers. Two pointer kinds: `lt:t:` transcript pointers resolve to source transcript text (both pointer generations); `lt:e:` cluster pointers resolve to the linked memory rows — including archived originals (upgrade archives them in the same round) — as summaries {id, type, title?, status, excerpt (first 200 chars)} you can drill into with mem_get/mem_source. Input is a memory id. Returns {memory: {id, title?, type, scope}, sources: [{kind, pointer, ...}]}. kind=transcript entries carry {status: exact = verbatim original | changed = hash mismatch, current row returned (see note) | missing = no row behind the pointer (see note; not an error), content?, truncated, pointer_hash?, note?}; kind=memory entries carry {id, type, title?, status = the row status (pending|active|conflict|archived) or missing (no row; see note), excerpt}. Returns null when the memory id is not found."
+        description = "Trace a memory's source pointers. Two pointer kinds: `lt:t:` transcript pointers resolve to source transcript text (both pointer generations); `lt:e:` cluster pointers resolve to the linked memory rows — including archived originals (upgrade archives them in the same round) — as summaries {id, type, title?, status, excerpt (first 200 chars)} you can drill into with mem_get/mem_source. Input is a memory id. Returns {memory: {id, title?, type, scope}, sources: [{kind, pointer, ...}]}. kind=transcript entries carry {status: exact = verbatim original | changed = hash mismatch, current row returned (see note) | missing = no row behind the pointer (see note; not an error), content?, truncated, pointer_hash?, note?}; kind=memory entries carry {id, type, title?, status = the row status (pending|active|conflict|archived) or missing (no row; see note), excerpt}; kind=error entries carry {error} — that pointer's trace failed at the infrastructure level (transport / 5xx / decode drift) and is isolated per pointer; other entries are unaffected. Returns null when the memory id is not found."
     )]
     async fn mem_source(
         &self,
