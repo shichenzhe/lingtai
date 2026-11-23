@@ -7,6 +7,8 @@
 //! 非超管 403、顶部导航超管可见 / 非超管不可见）。
 //! M15 夹具迁移：多用户身份走 `db_backed` + `POST /api/users` 建号
 //! （alice 普通 / root 超管），旧 `AuthIdentities::multi` 静态表退役。
+//! M44 Task 6：UI `/project-team` 页（表格 + set/delete 表单、303 PRG、
+//! XSS 转义、非超管 403、导航门、写路径审计事件）。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -710,6 +712,283 @@ async fn rest_project_team_audit_events_kind_payload_actor() {
     assert_eq!(resp.status(), StatusCode::OK);
     let resp = req(&app, "DELETE", "/api/project-team/gamma", &root, "").await;
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    let set_events = StoreBackend::list_events_by_kind(&*lt.store, "project.team.set", 10)
+        .await
+        .unwrap();
+    assert_eq!(set_events.len(), 1, "恰一条 set 事件：{set_events:?}");
+    assert_eq!(set_events[0].actor, "human:root", "actor=操作超管");
+    assert_eq!(
+        set_events[0].payload,
+        serde_json::json!({ "project": "gamma", "team": "team:eng" }),
+        "set payload 含 project+team"
+    );
+
+    let del_events = StoreBackend::list_events_by_kind(&*lt.store, "project.team.delete", 10)
+        .await
+        .unwrap();
+    assert_eq!(del_events.len(), 1, "恰一条 delete 事件：{del_events:?}");
+    assert_eq!(del_events[0].actor, "human:root", "actor=操作超管");
+    assert_eq!(
+        del_events[0].payload,
+        serde_json::json!({ "project": "gamma" }),
+        "delete payload 仅 project"
+    );
+}
+
+// ---- M44 Task 6：UI /project-team 页（超管可视 + set/delete + 303 PRG + XSS + 导航门 + 审计） ----
+
+/// 超管全链：空表页表格骨架与双表单在位 → XSS 正例（project 自由文本
+/// 落行，页面仅见转义形）→ 校验负例 400 横幅不落行 → 正常 set 行回显 →
+/// delete 行消失（含 XSS slug 行）。
+#[tokio::test]
+async fn ui_project_team_page_super_prg_and_xss_escape() {
+    let dir = DataDir::new();
+    let (app, _tok_alice, tok_root) = multi_app(dir.path()).await;
+    let root_cookie = ("cookie", format!("lingtai_auth={tok_root}"));
+    let form_ct = (
+        "content-type",
+        "application/x-www-form-urlencoded".to_string(),
+    );
+
+    // 空表页：set 表单 + 空表 meta 在位（表头/删除表单逐行渲染——
+    // 空表无行即无，出现断言移至首行落库后）
+    let resp = req(
+        &app,
+        "GET",
+        "/project-team",
+        std::slice::from_ref(&root_cookie),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_string(resp).await;
+    assert!(
+        html.contains("action=\"/project-team/set\""),
+        "set 表单在位"
+    );
+    assert!(html.contains("name=\"project\"") && html.contains("name=\"team\""));
+    assert!(html.contains("暂无归属行"), "空表 meta 在位");
+
+    // XSS 正例：project 是自由文本（合法 slug 落行）→ 页面只见转义形
+    let resp = req(
+        &app,
+        "POST",
+        "/project-team/set",
+        &[root_cookie.clone(), form_ct.clone()],
+        "project=%3Cscript%3Ealert%281%29%3C%2Fscript%3E&team=team%3Aeng",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "PRG：303 回本页");
+    assert_eq!(
+        resp.headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/project-team")
+    );
+    let resp = req(
+        &app,
+        "GET",
+        "/project-team",
+        std::slice::from_ref(&root_cookie),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_string(resp).await;
+    assert!(
+        !html.contains("<script>alert(1)</script>"),
+        "project 注入不得以活标签出现"
+    );
+    assert!(html.contains("&lt;script&gt;"), "project 应以转义形呈现");
+    assert!(html.contains("team:eng"), "行回显 team");
+    assert!(
+        html.contains("<th>project</th>")
+            && html.contains("<th>team</th>")
+            && html.contains("<th>modified_at</th>"),
+        "表格三列骨架在位"
+    );
+    assert!(
+        html.contains("action=\"/project-team/delete\""),
+        "行内删除表单在位（hidden project 为转义形）"
+    );
+
+    // XSS 负例：team 非 team:<name> 形态 → 400 横幅，不落行
+    let resp = req(
+        &app,
+        "POST",
+        "/project-team/set",
+        &[root_cookie.clone(), form_ct.clone()],
+        "project=alpha&team=eng",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let html = body_string(resp).await;
+    assert!(html.contains("操作失败"), "校验失败以横幅呈现");
+    assert!(!html.contains("<td>alpha</td>"), "非法 team 不落行");
+
+    // 正常 set：303 后行出现在页面
+    let resp = req(
+        &app,
+        "POST",
+        "/project-team/set",
+        &[root_cookie.clone(), form_ct.clone()],
+        "project=alpha&team=team%3Aplatform",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let resp = req(
+        &app,
+        "GET",
+        "/project-team",
+        std::slice::from_ref(&root_cookie),
+        "",
+    )
+    .await;
+    let html = body_string(resp).await;
+    assert!(
+        html.contains("<td>alpha</td>") && html.contains("team:platform"),
+        "set 后行回显"
+    );
+
+    // 删除（303 PRG）→ 行消失
+    let resp = req(
+        &app,
+        "POST",
+        "/project-team/delete",
+        &[root_cookie.clone(), form_ct.clone()],
+        "project=alpha",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let resp = req(
+        &app,
+        "GET",
+        "/project-team",
+        std::slice::from_ref(&root_cookie),
+        "",
+    )
+    .await;
+    let html = body_string(resp).await;
+    assert!(!html.contains("<td>alpha</td>"), "删除后行消失");
+
+    // XSS 行删除：hidden value 转义呈现、提交按原 slug 命中 → 表空
+    let resp = req(
+        &app,
+        "POST",
+        "/project-team/delete",
+        &[root_cookie.clone(), form_ct],
+        "project=%3Cscript%3Ealert%281%29%3C%2Fscript%3E",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let resp = req(
+        &app,
+        "GET",
+        "/api/project-team",
+        &root_headers(&tok_root),
+        "",
+    )
+    .await;
+    assert_eq!(body_string(resp).await, "[]", "XSS 行删除后表空");
+}
+
+/// UI 权限门：非超管 GET/POST /project-team → 403；导航 /project-team
+/// 链接仅超管可见（无鉴权模式与既有导航同屏可见——信任态）。
+#[tokio::test]
+async fn ui_project_team_gate_and_nav_visibility() {
+    let dir = DataDir::new();
+    let (app, tok_alice, tok_root) = multi_app(dir.path()).await;
+
+    // 非超管：GET 403、POST set 403（门在 Form 提取之后、写之前），导航无链接
+    let resp = req(
+        &app,
+        "GET",
+        "/project-team",
+        &[("cookie", format!("lingtai_auth={tok_alice}").as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = req(
+        &app,
+        "POST",
+        "/project-team/set",
+        &[
+            ("cookie", format!("lingtai_auth={tok_alice}")),
+            (
+                "content-type",
+                "application/x-www-form-urlencoded".to_string(),
+            ),
+        ],
+        "project=alpha&team=team%3Aeng",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = req(
+        &app,
+        "GET",
+        "/",
+        &[("cookie", format!("lingtai_auth={tok_alice}").as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        !body_string(resp).await.contains("href=\"/project-team\""),
+        "非超管导航不得出现 /project-team 链接"
+    );
+
+    // 超管：导航带 /project-team 链接（首页与本页同屏）
+    for path in ["/", "/project-team"] {
+        let resp = req(
+            &app,
+            "GET",
+            path,
+            &[("cookie", format!("lingtai_auth={tok_root}").as_str())],
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            body_string(resp).await.contains("href=\"/project-team\""),
+            "超管 {path} 导航应含 /project-team 链接"
+        );
+    }
+
+    // 无鉴权模式：导航可见（信任态同既有口径）
+    let dir = DataDir::new();
+    let app = build_router_with_identities(test_state(dir.path()), None);
+    let resp = req::<&str, &str>(&app, "GET", "/", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.contains("href=\"/project-team\""));
+}
+
+/// UI 写路径审计：POST set/delete 与 REST 同款事件（kind/payload/actor
+/// —— actor=human:<user>，cookie 会话解析为准）。
+#[tokio::test]
+async fn ui_project_team_audit_events_kind_payload_actor() {
+    let dir = DataDir::new();
+    let (app, _tok_alice, tok_root, lt) = multi_app_with_store(dir.path()).await;
+    let hdrs = [
+        ("cookie", format!("lingtai_auth={tok_root}")),
+        (
+            "content-type",
+            "application/x-www-form-urlencoded".to_string(),
+        ),
+    ];
+
+    let resp = req(
+        &app,
+        "POST",
+        "/project-team/set",
+        &hdrs,
+        "project=gamma&team=team%3Aeng",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let resp = req(&app, "POST", "/project-team/delete", &hdrs, "project=gamma").await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
 
     let set_events = StoreBackend::list_events_by_kind(&*lt.store, "project.team.set", 10)
         .await

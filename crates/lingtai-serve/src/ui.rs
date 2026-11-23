@@ -13,7 +13,10 @@
 //! 303（重定向即丢），再次 GET 不可复得；锁死/校验失败以横幅重渲染）；
 //! M23 起 SVG 邻域页 `/graph`（R-M23-4：服务端渲染 SVG——种子居中辐射
 //! 布局、边深浅映射 weight、reason 悬停提示、节点 href 点击=新种子；
-//! 纯 SVG 零 JS，门与 `/api/graph` 同套，见 [`graph_page`]）。
+//! 纯 SVG 零 JS，门与 `/api/graph` 同套，见 [`graph_page`]）；
+//! M44 Task 6 起项目归属页 `/project-team`（超管可视：project_team 表
+//! 列表 + set 表单 + 行删除，303 PRG、零 JS；门与 REST `/api/project-team`
+//! 同套 `acl_management_denied`，见 [`project_team_page`]）。
 //! M9-T3 起执行面：读页走已认证全局门（跨库搜索/队列/统计，同 REST
 //! 口径——README 治理节）；详情页读 = reader、编辑表单 = writer、状态
 //! 翻转/回滚 = admin，全部按条目 scope 精确判（403 HTML 页
@@ -63,6 +66,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/stats", get(stats))
         .route("/acl", get(acl_page))
         .route("/users", get(users_page))
+        // M44 Task 6（spec Part C，R-M44-5）：项目归属管理页 + 写路径
+        .route("/project-team", get(project_team_page))
+        .route("/project-team/set", post(ui_project_team_set))
+        .route("/project-team/delete", post(ui_project_team_delete))
         .route("/memories/{id}", get(detail))
         // M23（spec §12.19，R-M23-4）：SVG 邻域页（additive——既有路由零触碰）
         .route("/graph", get(graph_page))
@@ -81,9 +88,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/ui/users/{username}/delete", post(ui_users_delete))
 }
 
-/// 顶部导航是否附管理链接（`/acl` 治理 + `/users` 账号，M9-T2/M15）：
-/// 无鉴权模式（无身份注入）恒显示——内网信任态，与管理端点同口径开放；
-/// 鉴权模式仅超管（非超管不见入口，直达由页内权限门 403）。
+/// 顶部导航是否附管理链接（`/acl` 治理 + `/users` 账号 + `/project-team`
+/// 项目归属，M9-T2/M15/M44）：无鉴权模式（无身份注入）恒显示——内网
+/// 信任态，与管理端点同口径开放；鉴权模式仅超管（非超管不见入口，
+/// 直达由页内权限门 403）。
 pub(crate) fn nav_admin_links(auth: Option<&AuthContext>) -> bool {
     auth.map(|c| c.is_super).unwrap_or(true)
 }
@@ -172,11 +180,12 @@ pub(crate) fn page(title: &str, body: &str) -> String {
     page_with_admin(title, body, false)
 }
 
-/// 页面骨架（完整形态）：`admin_nav` 时顶部导航附 `/acl` 治理与 `/users`
-/// 账号管理链接（取值见 [`nav_admin_links`]——超管或无鉴权信任态）。
+/// 页面骨架（完整形态）：`admin_nav` 时顶部导航附 `/acl` 治理、`/users`
+/// 账号管理与 `/project-team` 项目归属链接（取值见 [`nav_admin_links`]
+/// ——超管或无鉴权信任态）。
 pub(crate) fn page_with_admin(title: &str, body: &str, admin_nav: bool) -> String {
     let admin = if admin_nav {
-        "<a href=\"/acl\">ACL</a><a href=\"/users\">用户</a>"
+        "<a href=\"/acl\">ACL</a><a href=\"/users\">用户</a><a href=\"/project-team\">项目</a>"
     } else {
         ""
     };
@@ -1489,6 +1498,173 @@ async fn ui_acl_delete(
     }
     match st.lt.store.delete_acl(&scope, &user).await {
         Ok(()) => Redirect::to("/acl").into_response(),
+        Err(e) => crate::api::error_response(e),
+    }
+}
+
+// ---- M44 Task 6：/project-team 项目归属页（超管可视；零 JS；303 PRG） ----
+
+/// GET /project-team：project_team 列表 + set 表单 + 行删除。权限门同
+/// REST `/api/project-team`（`acl_management_denied`——仅超管；无鉴权
+/// 信任态放行），非超管 403 页（导航不给出入口，直达者同样拦下）。
+async fn project_team_page(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    if crate::auth::acl_management_denied(auth.as_deref()).is_some() {
+        return project_team_forbidden_response();
+    }
+    project_team_page_response(&st, auth.as_deref(), None).await
+}
+
+/// 403 页（UI 面的项目归属管理拒绝；与 REST 的 JSON 403 同判不同皮）。
+fn project_team_forbidden_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Html(page(
+            "无权限 · 灵台",
+            "<h1>403 · 需要项目归属管理权限</h1>\n             <p>project_team 归属管理仅限超管（users 表 <code>is_admin</code> 账号，\n             或 bootstrap token 持有者）。</p>\n             <p><a href=\"/\">← 返回搜索</a></p>",
+        )),
+    )
+        .into_response()
+}
+
+/// /project-team 页渲染（GET 与 POST 校验失败横幅共用，[`acl_page_response`]
+/// 同形态）：现有归属表（project/team/modified_at，逐行删除表单）+
+/// 新增/更新表单（project/team）。所有动态文本经 [`html_escape`]。
+async fn project_team_page_response(
+    st: &Arc<AppState>,
+    auth: Option<&AuthContext>,
+    error: Option<&str>,
+) -> Response {
+    let rows = match st.lt.store.list_project_team().await {
+        Ok(r) => r,
+        Err(e) => return crate::api::error_response(e),
+    };
+    let banner = match error {
+        Some(msg) => format!("<p class=\"error\">操作失败：{}</p>\n", html_escape(msg)),
+        None => String::new(),
+    };
+    let mut table = String::from(
+        "<h2>现有归属</h2>\n<table class=\"fields\">\n\
+         <tr><th>project</th><th>team</th><th>modified_at</th><th>操作</th></tr>\n",
+    );
+    if rows.is_empty() {
+        table = String::from(
+            "<h2>现有归属</h2>\n<p class=\"meta\">暂无归属行——所有项目尚未映射团队 scope。</p>\n",
+        );
+    }
+    for r in &rows {
+        table.push_str(&format!(
+            "<tr><td>{project}</td><td>{team}</td><td>{modified}</td>\n\
+             <td><form class=\"inline\" method=\"post\" action=\"/project-team/delete\">\n\
+             <input type=\"hidden\" name=\"project\" value=\"{project}\">\n\
+             <button type=\"submit\">删除</button>\n</form></td></tr>\n",
+            project = html_escape(&r.project),
+            team = html_escape(&r.team),
+            modified = html_escape(&r.modified_at),
+        ));
+    }
+    if !rows.is_empty() {
+        table.push_str("</table>\n");
+    }
+    let form = "<h2>新增 / 更新归属</h2>\n\
+<form class=\"edit\" method=\"post\" action=\"/project-team/set\">\n\
+<label>project（slug：非空 / 无冒号 / ≤64 chars）<input type=\"text\" name=\"project\" required></label>\n\
+<label>team（如 team:eng——两段 team:&lt;name&gt;）<input type=\"text\" name=\"team\" required></label>\n\
+<button type=\"submit\">保存</button>\n</form>\n\
+<p class=\"meta\">同 project 再次保存即覆盖目标团队。该映射是 L2 泛化的\
+目标解析源（项目 slug → 团队 scope）；校验与 REST PUT 同口径。</p>\n";
+    let body = format!("{banner}<h1>项目归属（project_team）</h1>\n{table}{form}");
+    let code = if error.is_some() {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::OK
+    };
+    (
+        code,
+        Html(page_with_admin(
+            "项目归属 · 灵台",
+            &body,
+            nav_admin_links(auth),
+        )),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct ProjectTeamSetForm {
+    #[serde(default)]
+    project: String,
+    #[serde(default)]
+    team: String,
+}
+
+/// POST /project-team/set：新增/更新一行（PRG——成功 303 回本页，校验
+/// 失败 400 + 横幅重渲染）。校验与 REST PUT 同口径
+/// （[`crate::api::project_team_validate`]）；审计 `project.team.set`
+/// （actor 沿 [`users_actor`] 口径：有身份 `human:<user>`、无鉴权 `human:ui`）。
+async fn ui_project_team_set(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Form(f): Form<ProjectTeamSetForm>,
+) -> Response {
+    if crate::auth::acl_management_denied(auth.as_deref()).is_some() {
+        return project_team_forbidden_response();
+    }
+    match crate::api::project_team_validate(&f.project, &f.team) {
+        Ok((project, team)) => match st.lt.store.set_project_team(&project, &team).await {
+            Ok(()) => {
+                let actor = users_actor(auth.as_deref());
+                crate::api::audit_project_team_event(
+                    &st,
+                    crate::api::PROJECT_TEAM_EVENT_SET,
+                    &actor,
+                    &project,
+                    Some(&team),
+                )
+                .await;
+                Redirect::to("/project-team").into_response()
+            }
+            Err(e) => crate::api::error_response(e),
+        },
+        Err(msg) => project_team_page_response(&st, auth.as_deref(), Some(&msg)).await,
+    }
+}
+
+#[derive(Deserialize)]
+struct ProjectTeamDeleteForm {
+    #[serde(default)]
+    project: String,
+}
+
+/// POST /project-team/delete：删一行（幂等——缺行同 303）；PRG 回本页；
+/// 审计 `project.team.delete`（[`ui_project_team_set`] 同口径）。
+async fn ui_project_team_delete(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Form(f): Form<ProjectTeamDeleteForm>,
+) -> Response {
+    if crate::auth::acl_management_denied(auth.as_deref()).is_some() {
+        return project_team_forbidden_response();
+    }
+    let project = f.project.trim().to_string();
+    if project.is_empty() {
+        return project_team_page_response(&st, auth.as_deref(), Some("project 不能为空")).await;
+    }
+    match st.lt.store.delete_project_team(&project).await {
+        Ok(()) => {
+            let actor = users_actor(auth.as_deref());
+            crate::api::audit_project_team_event(
+                &st,
+                crate::api::PROJECT_TEAM_EVENT_DELETE,
+                &actor,
+                &project,
+                None,
+            )
+            .await;
+            Redirect::to("/project-team").into_response()
+        }
         Err(e) => crate::api::error_response(e),
     }
 }

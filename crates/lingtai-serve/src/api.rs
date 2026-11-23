@@ -1846,8 +1846,8 @@ async fn project_team_delete(
 
 /// project_team 审计事件落库（payload：set `{project, team}` / delete
 /// `{project}`；失败仅 warn 不阻断管理操作——[`audit_user_event`] 同款
-/// 审计旁路口径）。
-async fn audit_project_team_event(
+/// 审计旁路口径）。REST 三端点与 UI /project-team 页（M44 Task 6）共用。
+pub(crate) async fn audit_project_team_event(
     st: &Arc<AppState>,
     kind: &str,
     actor: &str,
