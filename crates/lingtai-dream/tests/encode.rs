@@ -137,12 +137,14 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
     // 记忆：episodic / scope=personal:<default_user> / sources 内容寻址
     // （M14，spec §12.10-3：lt:t:<machine>:<session_id>:<hash16>，与行 id/at 无关）
     // M30: 政策——encode 产出直接 active（spec §B1），不再落 pending 人审
+    // R-M44-E2：LLM 输出无 project 而 transcript 行 project 列（upsert
+    // helper 固定 "lingtai"）在场 → 目录名 fallback 落三段子 scope
     let mems = lt
         .store
         .list_memories(
             Some(&MemoryType::Episodic),
             Some(&MemoryStatus::Active),
-            Some("personal:default"),
+            Some("personal:default:lingtai"),
             10,
             0,
         )
@@ -229,12 +231,13 @@ async fn encode_emits_user_and_feedback_types() {
     assert_eq!(rep.memories_created, 3);
 
     // 落库核验（type 过滤直查）：user/feedback 各一条 active，乱串落 episodic
+    // R-M44-E2：LLM 输出无 project → 目录名 fallback 三段子 scope
     let users = lt
         .store
         .list_memories(
             Some(&MemoryType::User),
             Some(&MemoryStatus::Active),
-            Some("personal:default"),
+            Some("personal:default:lingtai"),
             10,
             0,
         )
@@ -248,7 +251,7 @@ async fn encode_emits_user_and_feedback_types() {
         .list_memories(
             Some(&MemoryType::Feedback),
             Some(&MemoryStatus::Active),
-            Some("personal:default"),
+            Some("personal:default:lingtai"),
             10,
             0,
         )
@@ -262,7 +265,7 @@ async fn encode_emits_user_and_feedback_types() {
         .list_memories(
             Some(&MemoryType::Episodic),
             Some(&MemoryStatus::Active),
-            Some("personal:default"),
+            Some("personal:default:lingtai"),
             10,
             0,
         )
@@ -894,25 +897,30 @@ async fn dual_owner_encode_lands_in_own_scope_with_namespaced_watermarks() {
     assert_eq!(rep.transcripts_scanned, 2, "聚合报告：两 owner 各一条");
     assert_eq!(rep.memories_created, 2);
 
-    // 各落各的 personal 库
+    // 各落各的 personal 库（R-M44-E2：LLM 输出无 project → 目录名 fallback
+    // 落三段子 scope，upsert_owner 的 project 列固定 "lingtai"）
     let alice_mems = lt
         .store
-        .list_memories(None, None, Some("personal:alice"), 10, 0)
+        .list_memories(None, None, Some("personal:alice:lingtai"), 10, 0)
         .await
         .unwrap();
-    assert_eq!(alice_mems.len(), 1, "alice 的会话派生记忆落 personal:alice");
+    assert_eq!(
+        alice_mems.len(),
+        1,
+        "alice 的会话派生记忆落 personal:alice:lingtai"
+    );
     assert_eq!(
         alice_mems[0].sources,
         vec![format!("lt:t:mac-1:s-a:{}", content_hash16(alice_content))]
     );
     assert_eq!(
         lt.store
-            .list_memories(None, None, Some("personal:bob"), 10, 0)
+            .list_memories(None, None, Some("personal:bob:lingtai"), 10, 0)
             .await
             .unwrap()
             .len(),
         1,
-        "bob 的会话派生记忆落 personal:bob"
+        "bob 的会话派生记忆落 personal:bob:lingtai"
     );
     assert!(
         lt.store
@@ -1009,11 +1017,18 @@ async fn dup_check_filters_to_owner_scope_cross_tenant_same_session() {
     assert_eq!(rep.skipped_dup, 0);
 
     // 同一 content 寻址 source（逐字节相同）各落各的 personal 库
+    // （R-M44-E2：LLM 输出无 project → 目录名 fallback 三段子 scope）
     let expect_source = format!("lt:t:mac-1:s-shared:{}", content_hash16(content));
     for owner in ["alice", "bob"] {
         let mems = lt
             .store
-            .list_memories(None, None, Some(&format!("personal:{owner}")), 10, 0)
+            .list_memories(
+                None,
+                None,
+                Some(&format!("personal:{owner}:lingtai")),
+                10,
+                0,
+            )
             .await
             .unwrap();
         assert_eq!(mems.len(), 1, "{owner} 库各得一条本人派生记忆");
@@ -1085,20 +1100,21 @@ async fn lagging_owner_eventually_processes_behind_foreign_row_wall() {
     }
     let alice_n = lt
         .store
-        .list_memories(None, None, Some("personal:alice"), 10, 0)
+        .list_memories(None, None, Some("personal:alice:lingtai"), 10, 0)
         .await
         .unwrap()
         .len();
     let bob_n = lt
         .store
-        .list_memories(None, None, Some("personal:bob"), 10, 0)
+        .list_memories(None, None, Some("personal:bob:lingtai"), 10, 0)
         .await
         .unwrap()
         .len();
     assert_eq!(
         (alice_n, bob_n),
         (2, 1),
-        "低频 owner 不被高频 owner 的行墙饿死（空窗游标推进）"
+        "低频 owner 不被高频 owner 的行墙饿死（空窗游标推进）\
+         （R-M44-E2：目录名 fallback 三段子 scope）"
     );
 }
 
@@ -1319,16 +1335,18 @@ async fn default_owner_lands_in_configured_default_user_scope() {
         .unwrap();
     assert_eq!(rep.memories_created, 2);
 
-    // owner=default 行 → personal:accept（default_user 配置键，改前行为）
+    // owner=default 行 → personal:accept:lingtai（default_user 配置键，
+    // 改前行为；R-M44-E2：LLM 输出无 project → 目录名 fallback 追加
+    // transcripts 行 project 列段）
     let accept_n = lt
         .store
-        .list_memories(None, None, Some("personal:accept"), 10, 0)
+        .list_memories(None, None, Some("personal:accept:lingtai"), 10, 0)
         .await
         .unwrap()
         .len();
     assert_eq!(
         accept_n, 1,
-        "未鉴权行落 personal:<default_user>（改前行为）"
+        "未鉴权行落 personal:<default_user>:<project>（改前行为 + M44②）"
     );
     assert!(
         lt.store
@@ -1341,7 +1359,7 @@ async fn default_owner_lands_in_configured_default_user_scope() {
     // 具名 owner 不受 default_user 配置影响
     assert_eq!(
         lt.store
-            .list_memories(None, None, Some("personal:bob"), 10, 0)
+            .list_memories(None, None, Some("personal:bob:lingtai"), 10, 0)
             .await
             .unwrap()
             .len(),
@@ -1507,6 +1525,70 @@ async fn encode_project_output_lands_in_sub_scope_and_dedups_in_owner_tree() {
         Some(t.id.as_str()),
         "dup 也推进水位"
     );
+}
+
+// ---- M44（spec Part E②，R-M44-E2）：目录名 fallback ②（parse 层消费）----
+
+/// 指定 project 列的 transcript 落库（既有 helper 固定 "lingtai"，此处
+/// 参数化——M44② 目录名消费的直测面；空串 = 无目录名上报的行）。
+async fn upsert_with_project(
+    lt: &Lingtai,
+    session: &str,
+    project: &str,
+    content: &str,
+) -> lingtai_core::model::TranscriptRecord {
+    lt.store
+        .upsert_transcript(&NewTranscript {
+            owner: "default".into(),
+            machine: "mac-1".into(),
+            project: project.into(),
+            session_id: session.into(),
+            agent: "claude-code".into(),
+            content: content.into(),
+        })
+        .await
+        .unwrap()
+}
+
+/// （M44 Task 8，spec Part E②，R-M44-E2）transcripts 行 project 列
+/// （hooks 上报目录名）进 parse 层项目缺省链第三档：LLM 输出无 project
+/// （判断不出，prompt 指引省略不虚构）时条目落 `personal:<owner>:<project>`
+/// 三段子 scope；project 列空串 → base 两段零漂移（缺省铁则——空列
+/// transcript 行为与 pre-M44 逐字节一致）。ENCODE_SYSTEM_PROMPT 冻结
+/// 不动（目录名不进 prompt）。
+#[tokio::test]
+async fn encode_consumes_transcript_project_column_as_dir_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    upsert_with_project(&lt, "s-dir", "lingtai", "会话：PG 备份流程敲定").await;
+    std::thread::sleep(Duration::from_millis(2)); // 确保 ULID 时间戳递增
+    upsert_with_project(&lt, "s-nodir", "", "会话：无目录名上报的旧行").await;
+
+    let (_s, chat) = chat_returning(
+        r#"[{"title":"备份","body":"PG 备份须 pg_dump -Fc。","tags":["运维"],"type":"episodic"}]"#,
+    )
+    .await;
+    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+        .await
+        .unwrap();
+    assert_eq!(rep.memories_created, 2);
+
+    // project 列非空 + LLM 静默 → 三段子 scope（目录名 fallback 生效）
+    let sub = lt
+        .store
+        .list_memories(None, None, Some("personal:default:lingtai"), 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(sub.len(), 1, "目录名 fallback：LLM 静默时落三段子 scope");
+    assert!(sub[0].body.contains("pg_dump"));
+    // project 列空串 + LLM 静默 → base 两段零漂移（缺省铁则）
+    let base = lt
+        .store
+        .list_memories(None, None, Some("personal:default"), 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(base.len(), 1, "空 project 列 → base 两段（缺省零漂移）");
+    assert!(base[0].body.contains("pg_dump"));
 }
 
 // ---- M38（Task 2）：parse-fail 单次重试（v5 采集实证 6 条样本全部为 ----
@@ -1706,10 +1788,13 @@ fn version_reasons(data_dir: &std::path::Path, memory_id: &str) -> Vec<String> {
 }
 
 /// 一条预置 active 旧记忆（M43 横向对账的矛盾对象——同 scope）。
+/// R-M44-E2：encode 产物落点漂移到三段子 scope（transcripts 行 project
+/// 列 "lingtai" 的目录名 fallback），cross_check 近邻检索按新条 scope
+/// 精确匹配——矛盾对象随迁同款三段 scope，保持"同 scope 近邻"语义。
 async fn preset_old(lt: &Lingtai, body: &str) -> lingtai_core::model::Memory {
     lt.add(lingtai_core::model::NewMemory {
         type_: MemoryType::Episodic,
-        scope: "personal:default".into(),
+        scope: "personal:default:lingtai".into(),
         title: Some("选型 pnpm".into()),
         body: body.into(),
         confidence: 0.8,

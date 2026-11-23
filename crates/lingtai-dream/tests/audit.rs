@@ -1063,7 +1063,9 @@ async fn audit_resolves_configured_default_user_scope_to_default_owner() {
     let content = r#"[{"role":"user","content":"我们敲定用 npm"}]"#;
     let t = upsert_session_transcript(&lt, "s-acc", content).await; // owner=default
 
-    // encode（default_user="accept"）：产物落 personal:accept
+    // encode（default_user="accept"）：产物落 personal:accept:lingtai
+    // （映射 + R-M44-E2 目录名 fallback——upsert helper 的 project 列
+    // "lingtai"，LLM 输出无 project）
     let (_se, chat_e) = chat_returning(
         r#"[{"title":"选型 pnpm","body":"本仓库统一用 pnpm 管理依赖。","tags":["工程"],"type":"episodic"}]"#,
     )
@@ -1074,10 +1076,14 @@ async fn audit_resolves_configured_default_user_scope_to_default_owner() {
     assert_eq!(erep.memories_created, 1);
     let mems = lt
         .store
-        .list_memories(None, None, Some("personal:accept"), 10, 0)
+        .list_memories(None, None, Some("personal:accept:lingtai"), 10, 0)
         .await
         .unwrap();
-    assert_eq!(mems.len(), 1, "encode 落 personal:accept（映射）");
+    assert_eq!(
+        mems.len(),
+        1,
+        "encode 落 personal:accept:lingtai（映射 + M44② 目录名段）"
+    );
     assert_eq!(
         mems[0].sources,
         vec![format!(
