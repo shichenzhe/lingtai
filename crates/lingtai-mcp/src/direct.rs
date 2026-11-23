@@ -10,7 +10,9 @@
 //! `get_memory` 后逐 `lt:t:` 指针 `resolve_pointer`（两代指针分径在 core
 //! 单点），行级 owner 门自查（T2 修复的同款门：direct 面无 HTTP 层守卫
 //! 必须自带）。M34 起扩 `lt:e:` 簇指针：`get_memory` 按 id 取关联记忆行
-//! （archived 亦可——R-M34-2）聚合概要条目，不递归（R-M34-3）。M41 起
+//! （archived 亦可——R-M34-2）聚合概要条目，不递归（R-M34-3）。M44 起
+//! （R-M44-8）记忆指针族扩 `lt:promote:`/`lt:generalize:`（L1 晋升件→
+//! 个人库原件 / L2 泛化件→项目库原件），按 id 回表同径。M41 起
 //! （R-M41-1）单指针底账读失败折 kind=error entry 按指针隔离（一条坏
 //! 指针不炸整聚合；direct 面无 HTTP 越权信号，Err 恒基础设施类）。
 //! capture 的 transcript owner 自 M41 Task 3 起取构造 `owner` 字段
@@ -28,7 +30,8 @@ use lingtai_core::tpointer::{PointerResolution, resolve_pointer};
 
 use crate::{
     AddMemoryRequest, CaptureEvent, MemoryBackend, MemoryBrief, MemoryDto, MemorySourceResponse,
-    NOTE_MEMORY_MISSING, NOTE_MISSING, SourceEntry, non_personal_note, owner_of_scope,
+    NOTE_MEMORY_MISSING, NOTE_MISSING, SourceEntry, memory_pointer_id, non_personal_note,
+    owner_of_scope,
 };
 
 /// 直连 core 的后端。
@@ -234,12 +237,14 @@ impl MemoryBackend for DirectBackend {
         capture_event(&self.lt, ev, "agent", &self.owner).await
     }
 
-    /// （M31 spec §A4-2；M34 扩 lt:e:；M41 毒指针隔离）mem_source 进程内
-    /// 解析：`get_memory` → 逐指针分径——`lt:t:` 走 [`resolve_pointer`]
-    /// （两代指针分径在 core 单点）；`lt:e:` 走 `get_memory` 按 id 取关联
-    /// 记忆行（M34：archived 亦可——R-M34-2 溯源语义；不递归——R-M34-3
-    /// 概要；scope 无关——记忆行无 owner 分区，与 lt:t: 的 owner 门不同构）；
-    /// 无行 → missing + note。
+    /// （M31 spec §A4-2；M34 扩 lt:e:；M44 扩 lt:promote:/lt:generalize:；
+    /// M41 毒指针隔离）mem_source 进程内解析：`get_memory` → 逐指针分径
+    /// ——`lt:t:` 走 [`resolve_pointer`]（两代指针分径在 core 单点）；
+    /// 记忆指针族（`lt:e:`/`lt:promote:`/`lt:generalize:`——M44 起三前缀，
+    /// R-M44-8）走 `get_memory` 按 id 取关联记忆行（M34 语义原样延展：
+    /// archived 亦可——R-M34-2 溯源语义；不递归——R-M34-3 概要；scope
+    /// 无关——记忆行无 owner 分区，与 lt:t: 的 owner 门不同构）；无行 →
+    /// missing + note。
     ///
     /// **lt:t: 行级门自查**（T2 修复的同款门，direct 面无 HTTP 层守卫必须
     /// 自带）：Exact/Changed 的在场行 owner 必须 == 记忆 scope 反解
@@ -247,7 +252,8 @@ impl MemoryBackend for DirectBackend {
     /// 过滤（T1 audit 级合同），不过 → missing 且与解析无行**同文案**
     /// （不区分在场性、不泄漏内容——T2 的 404 统一口径在 direct 面的
     /// 同构）。team 等非个人 scope 无 owner（R-M31-5 递延）→ missing +
-    /// 说明文案，不出回表查询。非 `lt:t:`/`lt:e:` source 不进聚合。
+    /// 说明文案，不出回表查询。非 `lt:t:`/记忆指针族（`lt:e:`/
+    /// `lt:promote:`/`lt:generalize:`）source 不进聚合。
     ///
     /// **M41（R-M41-1）毒指针隔离**：两分径的底账读失败（resolve_pointer
     /// / get_memory 透传的 store Err——进程内回溯的「基础设施失败」）折
@@ -287,11 +293,15 @@ impl MemoryBackend for DirectBackend {
                     },
                     None => SourceEntry::missing(ptr, non_personal_note(&m.scope)),
                 }
-            } else if let Some(tid) = ptr.strip_prefix("lt:e:").filter(|s| !s.is_empty()) {
+            } else if let Some(tid) = memory_pointer_id(ptr) {
                 // M34：lt:e: 簇指针——空 id 残形被 filter 拦下、走下方
                 // continue 跳过不进聚合（dream reconcile 同款跳过口径，
                 // 非条目也非查询）。get_memory 本就不管 status（archived
                 // 放行），无需额外改动。
+                // M44（R-M44-8）：族扩 lt:promote:/lt:generalize:（L1 晋升件
+                // →个人库原件 / L2 泛化件→项目库原件）——按 id 回表同径
+                // 同语义，三前缀共用本分径链（剥离收口 lib
+                // memory_pointer_id 单点）。
                 match self.lt.get(tid).await {
                     Ok(Some(row)) => SourceEntry::memory(ptr, &to_dto(&row)),
                     Ok(None) => SourceEntry::memory_missing(ptr, NOTE_MEMORY_MISSING),

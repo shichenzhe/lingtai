@@ -19,15 +19,17 @@
 //! 取行后逐 `lt:t:` 指针 GET `/api/transcripts/{urlencoded 指针}?owner=`
 //! （T2 端点）聚合回溯响应。M34 起扩 `lt:e:` 簇指针：GET
 //! `/api/memories/{id}`（既有 mem_get 通道——serve 侧按 id get 无 status
-//! 滤，archived 原件放行）取关联记忆行聚合概要。
+//! 滤，archived 原件放行）取关联记忆行聚合概要。M44 起（R-M44-8）记忆
+//! 指针族扩 `lt:promote:`/`lt:generalize:`（L1 晋升件→个人库原件 / L2
+//! 泛化件→项目库原件），同一 GET 通道回表。
 
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 
 use crate::{
     AddMemoryRequest, CaptureEvent, MemoryBackend, MemoryBrief, MemoryDto, MemorySourceResponse,
-    NOTE_ENDPOINT_404, NOTE_MEMORY_MISSING, NOTE_MISSING, SourceEntry, non_personal_note,
-    owner_of_scope,
+    NOTE_ENDPOINT_404, NOTE_MEMORY_MISSING, NOTE_MISSING, SourceEntry, memory_pointer_id,
+    non_personal_note, owner_of_scope,
 };
 
 /// REST 后端：`base` 指向 lingtai-serve 根（如 `http://127.0.0.1:8420`）。
@@ -350,14 +352,16 @@ impl RestBackend {
         }
     }
 
-    /// （M31 spec §A4-2；M34 扩 lt:e:；M41 毒指针隔离）mem_source 聚合：
-    /// 记忆行（既有 mem_get 通道）→ 逐指针分径——`lt:t:` 走
-    /// [`Self::trace_pointer`]（scope 反解 owner：`personal:<owner>`——
-    /// team 等非个人 scope 无 owner，不出回溯 HTTP，指针标 missing +
-    /// R-M31-5 文案）；`lt:e:` 走 [`Self::get_graded`]（GET
-    /// `/api/memories/{id}`——archived 放行 R-M34-2；404 → None →
-    /// missing + note；不递归 R-M34-3）。非 `lt:t:`/`lt:e:` source 不进
-    /// 聚合。M41（R-M41-1）起两分径的**基础设施失败**（[`PointerFailure::Infra`]
+    /// （M31 spec §A4-2；M34 扩 lt:e:；M44 扩 lt:promote:/lt:generalize:；
+    /// M41 毒指针隔离）mem_source 聚合：记忆行（既有 mem_get 通道）→
+    /// 逐指针分径——`lt:t:` 走 [`Self::trace_pointer`]（scope 反解 owner：
+    /// `personal:<owner>`——team 等非个人 scope 无 owner，不出回溯 HTTP，
+    /// 指针标 missing + R-M31-5 文案）；记忆指针族（`lt:e:`/`lt:promote:`/
+    /// `lt:generalize:`——M44 起三前缀，R-M44-8）走 [`Self::get_graded`]
+    /// （GET `/api/memories/{id}`——archived 放行 R-M34-2；404 → None →
+    /// missing + note；不递归 R-M34-3）。非 `lt:t:`/记忆指针族（`lt:e:`/
+    /// `lt:promote:`/`lt:generalize:`）source 不进聚合。M41（R-M41-1）起
+    /// 两分径的**基础设施失败**（[`PointerFailure::Infra`]
     /// ——传输错 / 5xx / 解码漂移）折 kind=error entry 按指针隔离（一条
     /// 坏指针不炸整聚合，序保持）；403 等越权信号（`Fatal`）仍 `?` 硬
     /// Err 炸聚合（M34 doctrine 不吞）。
@@ -379,13 +383,17 @@ impl RestBackend {
                     },
                     None => SourceEntry::missing(ptr, non_personal_note(&mem.scope)),
                 }
-            } else if let Some(tid) = ptr.strip_prefix("lt:e:").filter(|s| !s.is_empty()) {
+            } else if let Some(tid) = memory_pointer_id(ptr) {
                 // M34：空 id 残形被 filter 拦下、走下方 continue 跳过
                 // 不进聚合（dream reconcile 同款跳过口径，不出
                 // /api/memories/ 空段请求）；scope 门由 serve 端 get
                 // handler 的 reader ACL 承担（403 等其余非 2xx 沿模块
                 // 错误约定硬失败——越权显式呈错不静默折叠；5xx/传输/
-                // 解码 M41 起折 error entry）
+                // 解码 M41 起折 error entry）。
+                // M44（R-M44-8）：族扩 lt:promote:/lt:generalize:（L1 晋升件
+                // →个人库原件 / L2 泛化件→项目库原件）——GET
+                // /api/memories/{id} 回表同径同语义，三前缀共用本分径链
+                // （剥离收口 lib memory_pointer_id 单点）。
                 match self.get_graded(tid).await {
                     Ok(Some(row)) => SourceEntry::memory(ptr, &row),
                     Ok(None) => SourceEntry::memory_missing(ptr, NOTE_MEMORY_MISSING),

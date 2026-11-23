@@ -84,10 +84,11 @@ pub(crate) const NOTE_SCOPE_WITHOUT_OWNER: &str =
 /// REST 面 transcripts 端点 404 的标注（owner 门/行级守卫拦截——指针
 /// owner 与请求者不一致或所指行不存在，跨租户原文直读不开放）。
 pub(crate) const NOTE_ENDPOINT_404: &str = "回溯端点对该指针回 404：指针 owner 与请求者不一致或所指行不存在（跨租户原文直读不开放），按不可回溯处理";
-/// `lt:e:` 指针无行的 missing 标注（M34，R-M34-1）：语义沿 NOTE_MISSING
+/// `lt:e:` / `lt:promote:` / `lt:generalize:` 记忆指针族的 missing 标注
+/// （M34，R-M34-1；M44 起三前缀族共用）：语义沿 NOTE_MISSING
 /// 口径——status=missing 是指针解析结果（原件行已不在库中）而非错误，
 /// 与 404 的行不存在/无权限不同义。
-pub(crate) const NOTE_MEMORY_MISSING: &str = "lt:e: 指针所指记忆行已不在库中，无法下钻原件（status=missing 是指针解析结果而非错误，与 404 的行不存在/无权限不同义——调用成功，仅原件缺席）";
+pub(crate) const NOTE_MEMORY_MISSING: &str = "记忆指针（lt:e:/lt:promote:/lt:generalize:）所指记忆行已不在库中，无法下钻原件（status=missing 是指针解析结果而非错误，与 404 的行不存在/无权限不同义——调用成功，仅原件缺席）";
 
 /// `lt:e:` 条目 excerpt 截断上限（M34，spec §A4-2 补遗：body 前 200 chars，
 /// 按 UTF-8 字符边界——R-M34-3 概要不递归，Agent 需要全文时对其 id 显式
@@ -121,6 +122,17 @@ pub(crate) fn has_drilldown_pointer(sources: &[String]) -> bool {
     sources
         .iter()
         .any(|s| s.starts_with("lt:t:") || s.starts_with("lt:e:"))
+}
+
+/// （M44，R-M44-8）记忆指针 id 剥离：`lt:e:`（M34 簇指针）/
+/// `lt:promote:`（L1 晋升件→个人库原件）/ `lt:generalize:`（L2 泛化件→
+/// 项目库原件）三前缀族——M34 语义原样延展（archived 放行、不递归）。
+/// 空 id 残形 None（调用方 continue 跳过不进聚合）。
+pub(crate) fn memory_pointer_id(ptr: &str) -> Option<&str> {
+    ["lt:e:", "lt:promote:", "lt:generalize:"]
+        .iter()
+        .find_map(|p| ptr.strip_prefix(p))
+        .filter(|s| !s.is_empty())
 }
 
 /// 非 personal scope 的 missing 说明（team 前缀给 R-M31-5 文案，其余给
@@ -164,7 +176,9 @@ pub struct MemoryBrief {
 ///   status ∈ exact（原文逐字节在场）/ changed（哈希不等，返回当前最新行 +
 ///   指针哈希 + note）/ missing（无行 / 不可回溯 + note）；exact 无 note、
 ///   missing 无 content（键缺席）。
-/// - `kind="memory"`（`lt:e:` 簇指针关联记忆概要，M34 新）：
+/// - `kind="memory"`（记忆指针族关联记忆概要——`lt:e:` 簇指针（M34）/
+///   `lt:promote:` L1 晋升件→个人库原件 / `lt:generalize:` L2 泛化件→
+///   项目库原件（M44 起三前缀，R-M44-8））：
 ///   `{kind, pointer, id, type, title?, status, excerpt}`——status 为原件
 ///   **行状态**（pending/active/conflict/archived——archived 亦可达，R-M34-2
 ///   溯源语义：M30 升格同轮归档的原件仍可下钻）或 missing（无行 + note，
@@ -181,7 +195,8 @@ pub struct MemoryBrief {
 ///   信号）、404 仍 missing（R-M41-1 二分不动）。
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct SourceEntry {
-    /// 条目形态：`"transcript"`（lt:t: 回溯）| `"memory"`（lt:e: 概要）|
+    /// 条目形态：`"transcript"`（lt:t: 回溯）| `"memory"`（记忆指针族概要
+    /// ——lt:e:/lt:promote:/lt:generalize:，M44 起三前缀）|
     /// `"error"`（回溯基础设施失败，M41）。
     pub kind: String,
     pub pointer: String,
@@ -199,7 +214,8 @@ pub struct SourceEntry {
     pub pointer_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    // ---- kind="memory"（lt:e:）专有键（M34）----
+    // ---- kind="memory"（记忆指针族——lt:e:/lt:promote:/lt:generalize:，
+    // M44 起三前缀）专有键（M34）----
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
@@ -282,7 +298,8 @@ impl SourceEntry {
         }
     }
 
-    /// kind="memory"（lt:e:）命中构造：入参为原件行 DTO（direct 面
+    /// kind="memory"（记忆指针族——`lt:e:`/`lt:promote:`/`lt:generalize:`，
+    /// M44 起三前缀）命中构造：入参为原件行 DTO（direct 面
     /// `get_memory` / REST 面 `GET /api/memories/{id}` 的应答行——两形态
     /// 同一投影），excerpt 按 [`memory_excerpt`] 截断。archived 亦经此
     /// 构造如实透出（R-M34-2）。
@@ -303,7 +320,8 @@ impl SourceEntry {
         }
     }
 
-    /// kind="memory"（lt:e:）无行构造：missing + note（[`NOTE_MEMORY_MISSING`]）。
+    /// kind="memory"（记忆指针族——`lt:e:`/`lt:promote:`/`lt:generalize:`，
+    /// M44 起三前缀）无行构造：missing + note（[`NOTE_MEMORY_MISSING`]）。
     pub(crate) fn memory_missing(pointer: &str, note: &'static str) -> Self {
         Self {
             kind: "memory".to_string(),
@@ -379,11 +397,14 @@ pub trait MemoryBackend: Send + Sync {
     async fn get(&self, id: &str) -> anyhow::Result<Option<MemoryDto>>;
     async fn add(&self, req: AddMemoryRequest) -> anyhow::Result<MemoryDto>;
     async fn capture(&self, ev: CaptureEvent) -> anyhow::Result<()>;
-    /// （M31 spec §A4-2；M34 扩 lt:e:）回溯记忆 sources 里的两类指针：
-    /// `lt:t:` transcript 指针（两代指针分径在 core/端点单点）与 `lt:e:`
-    /// 簇指针（按 id 取关联记忆行，archived 亦可达——R-M34-2；不递归——
-    /// R-M34-3）；聚合 [`MemorySourceResponse`]。记忆不在场 → `Ok(None)`
-    /// （与 [`MemoryBackend::get`] 的 404 → None 契约一致）。M41（R-M41-1）
+    /// （M31 spec §A4-2；M34 扩 lt:e:；M44 扩 lt:promote:/lt:generalize:）
+    /// 回溯记忆 sources 里的两类指针：`lt:t:` transcript 指针（两代指针
+    /// 分径在 core/端点单点）与记忆指针族——`lt:e:` 簇指针 / `lt:promote:`
+    /// L1 晋升件→个人库原件 / `lt:generalize:` L2 泛化件→项目库原件
+    /// （M44 起三前缀，R-M44-8；按 id 取关联记忆行，archived 亦可达——
+    /// R-M34-2；不递归——R-M34-3）；聚合 [`MemorySourceResponse`]。记忆
+    /// 不在场 → `Ok(None)`（与 [`MemoryBackend::get`] 的 404 → None 契约
+    /// 一致）。M41（R-M41-1）
     /// 起单指针**回溯基础设施失败**（传输错 / 5xx / 解码漂移 / direct 面
     /// 底账读失败）折 kind=error entry 不炸聚合；403 越权仍硬 Err、404 仍
     /// missing（M34 二分 doctrine 不动）。
@@ -504,13 +525,15 @@ impl MemServer {
         })))
     }
 
-    /// 回溯记忆 sources 里的两类指针（M34 起）：`lt:t:` transcript 原文
-    /// （两代指针分径）+ `lt:e:` 簇指针关联记忆概要（archived 原件亦可
+    /// 回溯记忆 sources 里的两类指针（M34 起；M44 记忆指针族扩三前缀）：
+    /// `lt:t:` transcript 原文（两代指针分径）+ 记忆指针族（`lt:e:` 簇
+    /// 指针 / `lt:promote:` L1 晋升件→个人库原件 / `lt:generalize:` L2
+    /// 泛化件→项目库原件——R-M44-8）关联记忆概要（archived 原件亦可
     /// 下钻，不递归）；changed/missing 附防误读 note；单指针回溯基础设施
     /// 失败（M41 起）折 kind=error entry 不炸聚合。
     #[tool(
         name = "mem_source",
-        description = "Trace a memory's source pointers. Two pointer kinds: `lt:t:` transcript pointers resolve to source transcript text (both pointer generations); `lt:e:` cluster pointers resolve to the linked memory rows — including archived originals (upgrade archives them in the same round) — as summaries {id, type, title?, status, excerpt (first 200 chars)} you can drill into with mem_get/mem_source. Input is a memory id. Returns {memory: {id, title?, type, scope}, sources: [{kind, pointer, ...}]}. kind=transcript entries carry {status: exact = verbatim original | changed = hash mismatch, current row returned (see note) | missing = no row behind the pointer (see note; not an error), content?, truncated, pointer_hash?, note?}; kind=memory entries carry {id, type, title?, status = the row status (pending|active|conflict|archived) or missing (no row; see note), excerpt}; kind=error entries carry {error} — that pointer's trace failed at the infrastructure level (transport / 5xx / decode drift) and is isolated per pointer; other entries are unaffected. Returns null when the memory id is not found."
+        description = "Trace a memory's source pointers. Two pointer kinds: `lt:t:` transcript pointers resolve to source transcript text (both pointer generations); `lt:e:` cluster pointers — and `lt:promote:`/`lt:generalize:` promotion pointers (M44: promoted project/team rows trace back to their personal/project originals) — resolve to the linked memory rows, including archived originals (upgrade archives them in the same round), as summaries {id, type, title?, status, excerpt (first 200 chars)} you can drill into with mem_get/mem_source. Input is a memory id. Returns {memory: {id, title?, type, scope}, sources: [{kind, pointer, ...}]}. kind=transcript entries carry {status: exact = verbatim original | changed = hash mismatch, current row returned (see note) | missing = no row behind the pointer (see note; not an error), content?, truncated, pointer_hash?, note?}; kind=memory entries carry {id, type, title?, status = the row status (pending|active|conflict|archived) or missing (no row; see note), excerpt}; kind=error entries carry {error} — that pointer's trace failed at the infrastructure level (transport / 5xx / decode drift) and is isolated per pointer; other entries are unaffected. Returns null when the memory id is not found."
     )]
     async fn mem_source(
         &self,
@@ -633,6 +656,39 @@ mod tests {
         ])));
         assert!(!has_drilldown_pointer(&srcs(&["lt:file:x.md", "chat:42"])));
         assert!(!has_drilldown_pointer(&srcs(&[])));
+    }
+
+    /// （M44，R-M44-8）memory_pointer_id 三前缀族剥离：`lt:e:` /
+    /// `lt:promote:` / `lt:generalize:` 均出 id；空 id 残形 → None（三前缀
+    /// 同款，调用方 continue 跳过不进聚合）；非记忆指针（lt:t:/lt:file:/
+    /// chat:/裸串）→ None；近前缀 typo（lt:promot:/lt:generaliz:）→ None
+    /// （不得误剥成半截 id 出查询）。
+    #[test]
+    fn memory_pointer_id_strips_three_prefix_families() {
+        assert_eq!(
+            memory_pointer_id("lt:e:01ORIGORIGORIGORIGORIGORIG"),
+            Some("01ORIGORIGORIGORIGORIGORIG")
+        );
+        assert_eq!(
+            memory_pointer_id("lt:promote:01PROMPROMPROMPROMPROM01"),
+            Some("01PROMPROMPROMPROMPROM01")
+        );
+        assert_eq!(
+            memory_pointer_id("lt:generalize:01GENGENGENGENGENGEN01"),
+            Some("01GENGENGENGENGENGEN01")
+        );
+        // 空 id 残形 → None
+        assert_eq!(memory_pointer_id("lt:e:"), None);
+        assert_eq!(memory_pointer_id("lt:promote:"), None);
+        assert_eq!(memory_pointer_id("lt:generalize:"), None);
+        // 非记忆指针 → None
+        assert_eq!(memory_pointer_id("lt:t:mac-1:s-1:0123456789abcdef"), None);
+        assert_eq!(memory_pointer_id("lt:file:x.md"), None);
+        assert_eq!(memory_pointer_id("chat:42"), None);
+        assert_eq!(memory_pointer_id(""), None);
+        // 近前缀 typo → None（误剥半截 id 会出幽灵查询）
+        assert_eq!(memory_pointer_id("lt:promot:01XX"), None);
+        assert_eq!(memory_pointer_id("lt:generaliz:01XX"), None);
     }
 
     /// 非 personal scope 的 note 分流（team 前缀给 R-M31-5 文案）。

@@ -1482,6 +1482,126 @@ async fn direct_mem_source_lt_t_only_shape_unchanged_except_kind() {
     );
 }
 
+// ---- M44（R-M44-8）：mem_source 记忆指针族扩展 lt:promote:/lt:generalize: ----
+
+/// 晋升/泛化产物形态的持有记忆（M44）：semantic + 目标库 scope
+/// （project:/team:）+ sources 携指针。
+async fn shared_semantic(b: &DirectBackend, scope: &str, sources: Vec<String>) -> MemoryDto {
+    b.add(AddMemoryRequest {
+        type_: "semantic".into(),
+        body: "晋升/泛化所得语义记忆正文。".into(),
+        title: Some("M44 语义".into()),
+        scope: Some(scope.into()),
+        tags: vec![],
+        sources,
+    })
+    .await
+    .unwrap()
+}
+
+/// lt:promote:（L1 晋升件→个人库原件）：行在 → kind=memory 条目带 dto
+/// 投影（M34 lt:e: 同款语义——archived 放行、不递归、excerpt 200 chars），
+/// 持有记忆取晋升件实态 scope=project:<slug>（解析面 scope 无关——记忆行
+/// 无 owner 分区）；行缺 → memory_missing + note。
+#[tokio::test]
+async fn direct_mem_source_promote_pointer_resolves_original_and_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend::with_defaults(lt.clone());
+    let orig = original(&lt, "个人库原件的正文。", Some("原件标题")).await;
+    let m = shared_semantic(
+        &b,
+        "project:lingtai",
+        vec![format!("lt:promote:{}", orig.id)],
+    )
+    .await;
+
+    let r = b.source(&m.id).await.unwrap().expect("记忆在场");
+    assert_eq!(r.memory.scope, "project:lingtai");
+    assert_eq!(r.sources.len(), 1);
+    let e = &r.sources[0];
+    assert_eq!(e.kind, "memory");
+    assert_eq!(e.pointer, format!("lt:promote:{}", orig.id));
+    assert_eq!(e.id.as_deref(), Some(orig.id.as_str()));
+    assert_eq!(e.type_.as_deref(), Some("episodic"));
+    assert_eq!(e.title.as_deref(), Some("原件标题"));
+    assert_eq!(e.status, "active", "原件行状态如实透出");
+    assert_eq!(e.excerpt.as_deref(), Some("个人库原件的正文。"));
+    assert!(
+        e.content.is_none() && e.note.is_none(),
+        "不递归（R-M34-3 同款延展）"
+    );
+
+    // 缺行：memory_missing + note（missing≠404 语义同款）
+    let gone = "lt:promote:01GONEGONEGONEGONEGONEGO";
+    let m2 = shared_semantic(&b, "project:lingtai", vec![gone.to_string()]).await;
+    let r2 = b.source(&m2.id).await.unwrap().unwrap();
+    assert_eq!(r2.sources.len(), 1);
+    assert_eq!(r2.sources[0].kind, "memory");
+    assert_eq!(r2.sources[0].pointer, gone);
+    assert_eq!(r2.sources[0].status, "missing");
+    assert!(r2.sources[0].id.is_none() && r2.sources[0].excerpt.is_none());
+    let v = serde_json::to_value(&r2).unwrap();
+    let note = v["sources"][0]["note"].as_str().unwrap();
+    assert!(
+        note.contains("missing") && note.contains("而非错误"),
+        "missing note 须显式说明语义（防误读）: {note}"
+    );
+}
+
+/// lt:generalize:（L2 泛化件→项目库原件，可多条）同款：多条指针齐返、
+/// 序保持；缺行 memory_missing；非记忆指针（chat:）不进聚合。持有记忆取
+/// 泛化件实态 scope=team:<组>。
+#[tokio::test]
+async fn direct_mem_source_generalize_pointer_resolves_original_and_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend::with_defaults(lt.clone());
+    let a = original(&lt, "项目库原件甲的正文。", None).await;
+    let c = original(&lt, "项目库原件乙的正文。", Some("乙标题")).await;
+    let gone = "lt:generalize:01GONEGONEGONEGONEGONEGO";
+    let m = shared_semantic(
+        &b,
+        "team:eng",
+        vec![
+            "chat:42".into(),
+            format!("lt:generalize:{}", a.id),
+            gone.to_string(),
+            format!("lt:generalize:{}", c.id),
+        ],
+    )
+    .await;
+
+    let r = b.source(&m.id).await.unwrap().unwrap();
+    assert_eq!(r.memory.scope, "team:eng");
+    assert_eq!(
+        r.sources.len(),
+        3,
+        "chat: 无关 source 不进聚合；三条 generalize 指针齐返"
+    );
+    assert_eq!(r.sources[0].kind, "memory");
+    assert_eq!(r.sources[0].pointer, format!("lt:generalize:{}", a.id));
+    assert_eq!(r.sources[0].id.as_deref(), Some(a.id.as_str()));
+    assert_eq!(r.sources[0].status, "active");
+    assert_eq!(r.sources[1].kind, "memory");
+    assert_eq!(r.sources[1].pointer, gone);
+    assert_eq!(r.sources[1].status, "missing");
+    assert!(r.sources[1].id.is_none() && r.sources[1].excerpt.is_none());
+    assert_eq!(r.sources[2].kind, "memory");
+    assert_eq!(r.sources[2].pointer, format!("lt:generalize:{}", c.id));
+    assert_eq!(r.sources[2].title.as_deref(), Some("乙标题"));
+    // wire：missing 条目恰 {kind, pointer, status, note}（与 lt:e: 同形）
+    let v = serde_json::to_value(&r).unwrap();
+    let mut keys: Vec<&str> = v["sources"][1]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["kind", "note", "pointer", "status"]);
+}
+
 // ---- M18（spec §12.14，Task 2）：owner 身份注入（显式参数，与 actor 正交） ----
 
 /// `capture_event` 的 owner 是显式入参（不反解 actor 字符串——REST 面传

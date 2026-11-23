@@ -1251,6 +1251,143 @@ async fn rest_mem_source_target_row_5xx_stays_hard_error() {
     );
 }
 
+// ---- M44（R-M44-8）：mem_source 记忆指针族扩展 lt:promote:/lt:generalize: ----
+
+/// M44 晋升/泛化产物形态的持有记忆 JSON：semantic + 目标库 scope
+/// （project:/team:）+ sources 携指针。
+fn promoted_json(id: &str, scope: &str, sources: &[&str]) -> serde_json::Value {
+    let mut v = mem_json(id, scope, sources);
+    v["type"] = serde_json::json!("semantic");
+    v["title"] = serde_json::json!("M44 语义");
+    v
+}
+
+/// lt:promote:/lt:generalize: 命中原件（rest 形态）：GET /api/memories/{id}
+/// 取行 → kind=memory 条目（与 lt:e: 同径同形——archived 放行、不递归、
+/// excerpt 200 chars）；持有记忆在 project scope（记忆指针族解析 scope
+/// 无关——非 personal scope 不落 lt:t: 的 missing 分流）。
+#[tokio::test]
+async fn rest_mem_source_promote_pointer_resolves_original() {
+    let server = MockServer::start().await;
+    let body: String = "字".repeat(250);
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-44p"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(promoted_json(
+            "m-44p",
+            "project:lingtai",
+            &[
+                "lt:promote:01PROMPROMPROMPROMPROM01",
+                "lt:generalize:01GENGENGENGENGENGEN01",
+            ],
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories/01PROMPROMPROMPROMPROM01"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(original_json(
+            "01PROMPROMPROMPROMPROM01",
+            "active",
+            &body,
+            Some("个人库原件"),
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories/01GENGENGENGENGENGEN01"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(original_json(
+            "01GENGENGENGENGENGEN01",
+            "archived",
+            "项目库原件的正文。",
+            None,
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let r = b.source("m-44p").await.unwrap().expect("记忆在场");
+    assert_eq!(r.memory.scope, "project:lingtai");
+    assert_eq!(r.sources.len(), 2);
+    let e = &r.sources[0];
+    assert_eq!(e.kind, "memory");
+    assert_eq!(e.pointer, "lt:promote:01PROMPROMPROMPROMPROM01");
+    assert_eq!(e.id.as_deref(), Some("01PROMPROMPROMPROMPROM01"));
+    assert_eq!(e.type_.as_deref(), Some("episodic"));
+    assert_eq!(e.title.as_deref(), Some("个人库原件"));
+    assert_eq!(e.status, "active");
+    let excerpt = e.excerpt.as_deref().unwrap();
+    assert_eq!(excerpt.chars().count(), 200, "excerpt 钳到 200 chars");
+    assert!(excerpt.chars().all(|c| c == '字'), "字符边界不切碎 UTF-8");
+    assert_eq!(r.sources[1].kind, "memory");
+    assert_eq!(r.sources[1].pointer, "lt:generalize:01GENGENGENGENGENGEN01");
+    assert_eq!(
+        r.sources[1].status, "archived",
+        "archived 原件可达（R-M34-2 延展），状态如实"
+    );
+    assert!(r.sources[1].content.is_none(), "不递归：无 content 键");
+    server.verify().await;
+}
+
+/// lt:promote:/lt:generalize: 缺行：GET /api/memories/{id} 404 →
+/// memory_missing + note（missing≠404 语义同款），id/excerpt 缺席，wire
+/// 恰 {kind, note, pointer, status}。
+#[tokio::test]
+async fn rest_mem_source_promote_missing_row_carries_note() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-44m"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(promoted_json(
+            "m-44m",
+            "team:eng",
+            &[
+                "lt:promote:01GONEGONEGONEGONEGONEGO",
+                "lt:generalize:01VANISHVANISHVANISHVAN01",
+            ],
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for id in ["01GONEGONEGONEGONEGONEGO", "01VANISHVANISHVANISHVAN01"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/memories/{id}")))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": format!("memory {id} not found")
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let r = b.source("m-44m").await.unwrap().unwrap();
+    assert_eq!(r.sources.len(), 2);
+    for e in &r.sources {
+        assert_eq!(e.kind, "memory");
+        assert_eq!(e.status, "missing");
+        assert!(e.id.is_none() && e.excerpt.is_none());
+    }
+    let v = serde_json::to_value(&r).unwrap();
+    for e in v["sources"].as_array().unwrap() {
+        let note = e["note"].as_str().unwrap();
+        assert!(
+            note.contains("missing") && note.contains("而非错误"),
+            "missing note 须显式说明语义: {note}"
+        );
+        let mut keys: Vec<&str> = e.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["kind", "note", "pointer", "status"]);
+    }
+    server.verify().await;
+}
+
 // ---- M8-T2：鉴权 token 注入（Bearer / X-Lingtai-Token 双头） ----
 
 #[tokio::test]
