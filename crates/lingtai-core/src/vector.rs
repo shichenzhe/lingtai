@@ -280,10 +280,10 @@ impl SearchWeights {
 /// serve 解析面拒——core setter 是信任注入，与 `set_road_weights` 的
 /// 负值钳 0 分工同口径不重复判）。
 ///
-/// 已知限制（explain 面）：开启 type_weights 时 [`crate::index::
-/// HitExplain`] 的因子分解不含 type 项——恒等式变为 `final = rrf ×
-/// (1+b+cw) × w_type` 而 parts 缺 `w_type`（缺省/全 1 时 explain 逐位
-/// 不变是硬门）。
+/// explain 面（M40 收口）：开启 type_weights 时 [`crate::index::
+/// HitExplain`] 的因子分解附 `type_w` 项（与分数乘值同源，行缺项按 1）
+/// ——恒等式 `final = rrf × (1+b+cw) × type_w` 分解闭环；identity/
+/// 未注入 → 键不出现（explain 逐位不变是硬门）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TypeWeights {
     /// episodic 行权重（1 = identity）。

@@ -932,3 +932,107 @@ async fn dream_scheduler_zero_secs_is_off() {
     assert_eq!(dream_events, 0, "schedule_secs=0：零 dream 事件");
     task.abort(); // 已完成的 trivial 任务：abort 是 no-op
 }
+
+// ---- M40：encode 轮 info 日志补 parse_retried（M38 T2 concern 收口） ----
+
+/// 捕获 tracing 输出的共享缓冲（MakeWriter；tests/serve.rs 同款先例）。
+#[derive(Clone)]
+struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for SharedBuf {
+    type Writer = SharedBuf;
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn buf_string(buf: &SharedBuf) -> String {
+    String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+}
+
+/// M40 ④：encode 轮 info 日志行含 `parse_retried` 字段（M38 单次重试的
+/// 调度层观测——dream.encode 事件 payload M38 已带，本测锁日志行）。
+/// 捕获形态 = serve.rs `capture_llm_log` 先例（SharedBuf MakeWriter），
+/// 但装成**进程级默认 subscriber**（`set_global_default`）：调度器经
+/// `tokio::spawn` 跑在 runtime 任务里，线程局部 `with_default` 对
+/// spawn 任务不可靠（全套件并行下实测丢行）；全局 dispatcher 与线程
+/// 无关，spawn 任务的日志必经捕获面。本二进制内仅此测试装 subscriber，
+/// 其余测试不断言日志、不受影响。场景：坏输出（`[`）→ 首次 parse 失败
+/// 触发单次重试、重试仍坏 → parse_retried=1 + skipped_parse_fail=1、
+/// 水位照推（transcripts_scanned=1 > 0 → info 行必出）。行级联合签名
+/// （消息 + parse_retried=1 + scanned=1 + parse_fail=1）锚定本行；
+/// 姊妹测试（verdict JSON 同走 parse-fail 重试路）若先落同签名行，
+/// 断言仍验的是同一条生产日志行形状——本测自挂坏输出 mock 保证本行
+/// 亦在场。
+#[tokio::test]
+async fn dream_scheduler_encode_log_carries_parse_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let _ = upsert_transcript(&state.lt).await;
+
+    // 恒坏输出（非数组）→ parse_retried=1（重试一次）、终局 parse_fail、
+    // 水位推进——编码轮有事干（scanned=1 > 0 → info 出日志）
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant", "content": "["}}]
+        })))
+        .mount(&server)
+        .await;
+
+    let mut cfg = ServeConfig::default();
+    cfg.dream.schedule_secs = 1;
+    // 只开编码级（audit/upgrade/merge/decay/profile 全关——本测只锁
+    // encode 日志行，其余级每 tick 的空扫描只添并行负载）
+    cfg.dream.audit_sample = 0;
+    cfg.dream.upgrade_scan = 0;
+    cfg.dream.merge_scan = 0;
+    cfg.dream.decay_soft_days = 0;
+    cfg.dream.decay_hard_days = 0;
+    cfg.dream.profile = false;
+    cfg.llm.chat = Some(ChatCfg {
+        base_url: server.uri(),
+        model: "test-chat-model".into(),
+        api_key: None,
+        enable_thinking: None,
+    });
+
+    let buf = SharedBuf(Default::default());
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::set_global_default(sub).expect("本二进制仅此测试装全局 subscriber");
+
+    let task = spawn_dream_scheduler(state.clone(), &cfg);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let line_found = buf_string(&buf).lines().any(|l| {
+            l.contains("dream encode pass done")
+                && l.contains("parse_retried=1")
+                && l.contains("transcripts_scanned=1")
+                && l.contains("skipped_parse_fail=1")
+        });
+        if line_found {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "30s 内编码轮 info 日志（含 parse_retried）应出现：{}",
+            buf_string(&buf)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    task.abort();
+}

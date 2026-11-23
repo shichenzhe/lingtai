@@ -137,6 +137,9 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                         skipped_parse_fail = rep.skipped_parse_fail,
                         skipped_llm_error = rep.skipped_llm_error,
                         skipped_dup = rep.skipped_dup,
+                        // M40（M38 T2 concern）：单次 parse 重试的调度层观测
+                        //——字段 additive，既有字段与消息串不动
+                        parse_retried = rep.parse_retried,
                         "dream encode pass done"
                     ),
                     Ok(_) => {} // 水位之后无新 transcript：安静

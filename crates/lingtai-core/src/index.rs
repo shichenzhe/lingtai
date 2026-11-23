@@ -94,8 +94,9 @@ pub struct SearchHit {
 
 /// 单条命中的检索可解释分解（spec §12.7-4）：BM25/向量两路各路排名、
 /// RRF 融合分、M5-T1 加权因子与最终分。恒等式
-/// `final = rrf × (1 + recency_boost? + confidence_w)`（`recency_boost`
-/// 缺失即 0——从未访问/因子关闭时字段不出现，与加权公式一致）。
+/// `final = rrf × (1 + recency_boost? + confidence_w) × type_w`
+/// （`recency_boost` 缺失即 0、`type_w` 缺失即 1——因子关闭/从未访问/
+/// identity 时字段不出现，与加权公式一致；M40 起 type 项入分解）。
 /// 降级路字段缺失形态（R-M11-3）：无 embedder（纯 BM25 路）→ `vec_rank`
 /// 缺失；从未访问 → `recency_boost` 缺失；被 over-fetch/行过滤滤掉的
 /// 条目不出现（explain 只在最终返回集上组装）。
@@ -122,6 +123,13 @@ pub struct HitExplain {
     pub recency_boost: Option<f32>,
     /// confidence 加权贡献 `w_c·conf`（权重关 → 0；恒在场）。
     pub confidence_w: f32,
+    /// type 路由因子（M40，`[search.type_weights]`）：与分数乘的
+    /// `tw.of(&m.type_)` 同值（行缺项按 1）；type_weights 未注入/
+    /// identity → None（键不出现——缺失即 1，零漂移）。两路（hybrid
+    /// 融合段与纯 BM25 降级路）同口径；降级路元数据整体不可得时因子
+    /// 随 recency 一并降级缺失（分数未乘，恒等式两侧一致）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_w: Option<f32>,
     /// 最终分（= 命中的 score）。
     #[serde(rename = "final")]
     pub final_score: f32,

@@ -1254,9 +1254,9 @@ impl Lingtai {
         }
 
         // RRF 快照（加权前；explain 分解用——M21 起图路开时含图路贡献，
-        // 恒等式 final = rrf × (1 + recency_boost? + confidence_w) 仍成立
-        //（M36 起 type_weights 开时再乘 w_type——explain parts 不含该项，
-        // 已知限制，见下方加权段注）；缺省图路关时与两路快照逐位一致）
+        // 恒等式 final = rrf × (1 + recency_boost? + confidence_w) ×
+        // type_w（M40 起 type 项入分解——此前缺项是 M36/M37 两轮的已知
+        // 限制，本批收口）；缺省图路关时与两路快照逐位一致）
         let rrf_by_id: HashMap<String, f32> = if explain {
             entries.iter().map(|(id, s)| (id.clone(), *s)).collect()
         } else {
@@ -1264,28 +1264,36 @@ impl Lingtai {
         };
         let weights = *self.search_weights.read().unwrap();
         let type_weights = *self.type_weights.read().unwrap();
-        // 加权因子分解快照（id → (recency_boost?, confidence_w)）
-        let mut explain_parts: HashMap<String, (Option<f32>, f32)> = HashMap::new();
+        // 加权因子分解快照（id → (recency_boost?, confidence_w, type_w?)）
+        // ——M40 起 type_w 入快照：identity 时记 None（键不出现零漂移），
+        // 非 identity 时与分数乘的 `tw.of(&m.type_)` 同值（行缺项按 1）
+        let mut explain_parts: HashMap<String, (Option<f32>, f32, Option<f32>)> = HashMap::new();
         if !weights.all_disabled() || !type_weights.is_identity() {
             let now = chrono::Utc::now();
             for (id, score) in &mut entries {
                 let (b, cw) = Self::weight_parts(by_id.get(id.as_str()).copied(), &weights, now);
-                if explain {
-                    explain_parts.insert(id.clone(), (b, cw));
-                }
-                *score *= 1.0 + b.unwrap_or(0.0) + cw;
                 // type 路由第三因子（M36，spec §A3）：`1.0 + b + cw` 乘完后
                 // 再乘 w_type——final = fused × (1+b+cw) × w_type；候选缺项
                 //（索引与底账瞬时漂移）按 1 兜底（identity，不惩罚不放大）；
                 // identity 全 1 时 ×1.0 IEEE 精确（逐字节零漂移）。作用面 =
                 // 混合排序段（rerank 前——精排窗按加权序取，精排语义相关性
-                // 不被 type 扭曲）。已知限制：explain_parts 分解不含 type
-                // 因子（HitExplain 无 w_type 项）——开启时 explain 恒等式
-                // 缺 w_type 项；缺省/全 1 时 explain 逐位不变是硬门
+                // 不被 type 扭曲）。M40：该值同步进 explain_parts（attach
+                // 填充与分数乘同源——恒等式扩式闭环）；identity 时记 None、
+                // 键不出现，缺省/全 1 时 explain 逐位不变仍是硬门
                 //（hybrid_type_weights_identity_is_byte_identical 锁）。
-                *score *= by_id
+                let tw = by_id
                     .get(id.as_str())
                     .map_or(1.0, |m| type_weights.of(&m.type_) as f32);
+                if explain {
+                    let tw_field = if type_weights.is_identity() {
+                        None
+                    } else {
+                        Some(tw)
+                    };
+                    explain_parts.insert(id.clone(), (b, cw, tw_field));
+                }
+                *score *= 1.0 + b.unwrap_or(0.0) + cw;
+                *score *= tw;
             }
             // 降序稳定重排：平手保持融合序（a 路 BM25 在前）
             entries.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -1393,8 +1401,9 @@ impl Lingtai {
 
         // 组装 SearchHit：score 取（加权后的）融合分；snippet 优先 BM25 高亮，
         // 纯向量命中的条目取正文前 100 字作纯文本摘要；explain 请求时附
-        // 分路贡献分解（M11，R-M11-3——恒等式 final = rrf×(1+boost?+cw)，
-        // 权重关/候选缺项时因子按缺失/0 形态如实呈现）
+        // 分路贡献分解（M11，R-M11-3——恒等式 final = rrf×(1+boost?+cw)×
+        // type_w?，权重关/候选缺项时因子按缺失/0/1 形态如实呈现——M40
+        // 起 type 项入分解，未开/identity 时键不出现零漂移）
         let bm25_by_id: HashMap<&str, &SearchHit> =
             bm25.iter().map(|h| (h.id.as_str(), h)).collect();
         let mut hits = Vec::with_capacity(order.len());
@@ -1412,8 +1421,9 @@ impl Lingtai {
                 vec_rank: vec_rank.get(id).copied(),
                 rrf: rrf_by_id.get(id).copied().unwrap_or(0.0),
                 graph_rank: graph_by_id.get(id).copied(),
-                recency_boost: explain_parts.get(id).and_then(|(b, _)| *b),
-                confidence_w: explain_parts.get(id).map(|(_, cw)| *cw).unwrap_or(0.0),
+                recency_boost: explain_parts.get(id).and_then(|(b, _, _)| *b),
+                confidence_w: explain_parts.get(id).map(|(_, cw, _)| *cw).unwrap_or(0.0),
+                type_w: explain_parts.get(id).and_then(|(_, _, tw)| *tw),
                 final_score: score,
             });
             hits.push(SearchHit {
@@ -1547,7 +1557,9 @@ impl Lingtai {
     /// 被滤条目不出现）。M37（M36 终审 L-1）起 type_weights 非 identity
     /// 时同样生效——`final = bm25 × (1+b+cw) × w_type`（与 hybrid 加权
     /// 段恒等式同构），早退门相应扩展（须 search_weights 与 type_weights
-    /// 双 identity 才短路）；identity 时逐字节零漂移。
+    /// 双 identity 才短路）；identity 时逐字节零漂移。M40：attach 的
+    /// explain 分解补 type_w 项（与 hybrid 路同口径收口——identity 时
+    /// None 键不出现；Err 分支元数据不可得时随 recency 一并降级缺失）。
     async fn reweight_hits(
         &self,
         mut hits: Vec<SearchHit>,
@@ -1561,12 +1573,18 @@ impl Lingtai {
         if hits.is_empty() {
             return hits;
         }
-        let attach = |h: &mut SearchHit, rank: u32, rrf: f32, b: Option<f32>, cw: f32| {
+        // attach 闭包签名带 type_w（M40）：与分数乘的 `tw.of(&m.type_)`
+        // 同值；identity → None（键不出现零漂移）；Err 分支因子整体降级
+        // 时同样 None（分数未乘，恒等式两侧一致）
+        let attach = |h: &mut SearchHit,
+                      rank: u32,
+                      rrf: f32,
+                      b: Option<f32>,
+                      cw: f32,
+                      type_w: Option<f32>| {
             if !explain {
                 return;
             }
-            // 已知限制：降级路 explain 不含 type 因子——与 hybrid 段同款
-            //（HitExplain 无 w_type 项，explain parts 只呈 b/cw）
             h.explain = Some(HitExplain {
                 bm25_rank: Some(rank),
                 vec_rank: None,
@@ -1574,6 +1592,7 @@ impl Lingtai {
                 graph_rank: None,
                 recency_boost: b,
                 confidence_w: cw,
+                type_w,
                 final_score: h.score,
             });
         };
@@ -1587,7 +1606,7 @@ impl Lingtai {
                     .get(&h.id)
                     .copied()
                     .unwrap_or(((i + 1) as u32, h.score));
-                attach(h, rank, rrf, None, 0.0);
+                attach(h, rank, rrf, None, 0.0, None);
             }
             return hits;
         }
@@ -1609,11 +1628,18 @@ impl Lingtai {
                     // bm25 × (1+b+cw) × w_type；行缺项（by_id 无该 id——
                     // 索引与底账瞬时漂移）按 1 兜底（identity，不惩罚不
                     // 放大）；identity 全 1 时 ×1.0 IEEE 精确（逐字节
-                    // 零漂移）
-                    h.score *= by_id
+                    // 零漂移）。M40：该值同步进 attach 的 explain 分解
+                    //（identity 时记 None，键不出现）
+                    let type_factor = by_id
                         .get(h.id.as_str())
                         .map_or(1.0, |m| tw.of(&m.type_) as f32);
-                    attach(h, rank, rrf, b, cw);
+                    h.score *= type_factor;
+                    let type_w = if tw.is_identity() {
+                        None
+                    } else {
+                        Some(type_factor)
+                    };
+                    attach(h, rank, rrf, b, cw, type_w);
                 }
                 // 降序稳定重排：平手保持 BM25 序
                 hits.sort_by(|a, b| {
@@ -1634,7 +1660,7 @@ impl Lingtai {
                         .get(&h.id)
                         .copied()
                         .unwrap_or(((i + 1) as u32, h.score));
-                    attach(h, rank, rrf, None, 0.0);
+                    attach(h, rank, rrf, None, 0.0, None);
                 }
                 hits
             }
@@ -5390,6 +5416,159 @@ mod hybrid_tests {
             plain.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
             hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>()
         );
+    }
+
+    // ---- M40（三处递延合集）：explain 补 type_w 因子（两路） ----
+
+    /// M40 ①：type_weights 开 + explain=1 → hybrid 路每条命中附 `type_w`
+    /// = 与分数乘的 `tw.of(&m.type_)` 同值（B semantic ×2.5、A episodic
+    /// ×1）；恒等式扩式 `final = rrf × (1+boost?+cw) × type_w` 逐条锁定。
+    #[tokio::test]
+    async fn explain_hybrid_road_carries_type_w() {
+        let (lt, _dir, a_id, b_id) = type_seed(0.9, 0.9).await;
+        lt.set_type_weights(crate::vector::TypeWeights {
+            semantic: 2.5,
+            ..Default::default()
+        });
+        let hits = lt
+            .hybrid_search_explain(QUERY, &MemFilter::default(), None, 10)
+            .await
+            .unwrap()
+            .hits;
+        assert_eq!(hits.len(), 2);
+        for h in &hits {
+            let e = h.explain.as_ref().unwrap();
+            assert!(e.type_w.is_some(), "type 非 identity → type_w 在场：{e:?}");
+            // 扩式恒等式（1e-5 容差）
+            let rhs = e.rrf
+                * (1.0 + e.recency_boost.unwrap_or(0.0) + e.confidence_w)
+                * e.type_w.unwrap_or(1.0);
+            assert!(
+                (e.final_score - rhs).abs() < 1e-5,
+                "扩式恒等式破坏：{e:?}（final {} vs {rhs}）",
+                e.final_score
+            );
+        }
+        let by = |id: &str| {
+            hits.iter()
+                .find(|h| h.id == id)
+                .unwrap()
+                .explain
+                .as_ref()
+                .unwrap()
+        };
+        let (ea, eb) = (by(&a_id), by(&b_id));
+        assert!(
+            (eb.type_w.unwrap() - 2.5).abs() < 1e-6,
+            "B（semantic）type_w = 权重值：{eb:?}"
+        );
+        assert!(
+            (ea.type_w.unwrap() - 1.0).abs() < 1e-6,
+            "A（episodic）type_w = 1（未提权）：{ea:?}"
+        );
+    }
+
+    /// M40 ②：降级路（embedder 缺席）同——纯 BM25 加权段的 explain 分解
+    /// 附 `type_w`（与分数乘值同源）；扩式恒等式保持。
+    #[tokio::test]
+    async fn explain_degraded_road_carries_type_w() {
+        let (lt, _dir, a_id, b_id) = pure_bm25_type_seed().await;
+        lt.set_type_weights(crate::vector::TypeWeights {
+            semantic: 2.5,
+            ..Default::default()
+        });
+        let hits = lt
+            .hybrid_search_explain("连接", &MemFilter::default(), None, 10)
+            .await
+            .unwrap()
+            .hits;
+        assert_eq!(hits.len(), 2);
+        for h in &hits {
+            let e = h.explain.as_ref().unwrap();
+            assert_eq!(e.vec_rank, None, "前置：embedder 缺席 → 降级路");
+            assert!(
+                e.type_w.is_some(),
+                "降级路 type 非 identity → type_w 在场：{e:?}"
+            );
+            let rhs = e.rrf
+                * (1.0 + e.recency_boost.unwrap_or(0.0) + e.confidence_w)
+                * e.type_w.unwrap_or(1.0);
+            assert!((e.final_score - rhs).abs() < 1e-5, "扩式恒等式：{e:?}");
+        }
+        let by = |id: &str| {
+            hits.iter()
+                .find(|h| h.id == id)
+                .unwrap()
+                .explain
+                .as_ref()
+                .unwrap()
+        };
+        let (ea, eb) = (by(&a_id), by(&b_id));
+        assert!(
+            (eb.type_w.unwrap() - 2.5).abs() < 1e-6,
+            "B（semantic）type_w = 2.5：{eb:?}"
+        );
+        assert!(
+            (ea.type_w.unwrap() - 1.0).abs() < 1e-6,
+            "A（episodic）type_w = 1：{ea:?}"
+        );
+    }
+
+    /// M40 ③：identity + explain → JSON 无 `type_w` 键（零漂移硬门）。
+    /// 覆盖两态：未注入（缺省）与显式全 1（进加权分支的 identity 态）；
+    /// hybrid 与降级两路各验（早退门与块内短路两形态）。
+    #[tokio::test]
+    async fn explain_identity_type_w_key_absent() {
+        // hybrid 路：缺省（未注入）→ 加权块整体短路
+        let (lt, _dir, _, _) = type_seed(0.9, 0.9).await;
+        let hits = lt
+            .hybrid_search_explain(QUERY, &MemFilter::default(), None, 10)
+            .await
+            .unwrap()
+            .hits;
+        for h in &hits {
+            let e = h.explain.as_ref().unwrap();
+            assert_eq!(e.type_w, None, "identity → None：{e:?}");
+            let v = serde_json::to_value(e).unwrap();
+            assert!(
+                v.get("type_w").is_none(),
+                "identity：JSON 无 type_w 键（零漂移）：{v}"
+            );
+        }
+        // hybrid 路：显式全 1 → 进加权分支、×1 IEEE 精确，type_w 仍 None
+        lt.set_type_weights(crate::vector::TypeWeights::default());
+        let hits = lt
+            .hybrid_search_explain(QUERY, &MemFilter::default(), None, 10)
+            .await
+            .unwrap()
+            .hits;
+        for h in &hits {
+            let e = h.explain.as_ref().unwrap();
+            assert_eq!(e.type_w, None);
+            assert!(serde_json::to_value(e).unwrap().get("type_w").is_none());
+        }
+
+        // 降级路：缺省（all_disabled 早退门）与显式全 1（块内 ×1）两态
+        let (lt, _dir, _, _) = pure_bm25_type_seed().await;
+        let hits = lt
+            .hybrid_search_explain("连接", &MemFilter::default(), None, 10)
+            .await
+            .unwrap()
+            .hits;
+        for h in &hits {
+            assert_eq!(h.explain.as_ref().unwrap().type_w, None);
+        }
+        lt.set_type_weights(crate::vector::TypeWeights::default());
+        let hits = lt
+            .hybrid_search_explain("连接", &MemFilter::default(), None, 10)
+            .await
+            .unwrap()
+            .hits;
+        for h in &hits {
+            let e = h.explain.as_ref().unwrap();
+            assert_eq!(e.type_w, None);
+            assert!(serde_json::to_value(e).unwrap().get("type_w").is_none());
+        }
     }
 
     /// B 批⑥：rerank + explain 组合——**rerank 只改序不改分**。精排在场的
