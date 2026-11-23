@@ -1517,7 +1517,8 @@ mod tests {
     /// `/mcp`（`AppState.mcp.default_scope`，REST `/api/memories` 的 scope
     /// 回填同源消费本值）与 encode 落点 `personal:<default_user>` 对齐
     ///（R-M18-4 owner 链）。缺省 "default" → personal:default（M41 前现状
-    /// 逐字节零漂移）。
+    /// 逐字节零漂移）。改内建缺省需同步 mcp `DirectBackend::with_defaults`
+    /// 的同值镜像（M42 构造单点，两侧漂移即缺省部署错位）。
     #[test]
     fn default_scope_follows_dream_default_user() {
         // 缺省形态锁
@@ -1533,7 +1534,9 @@ mod tests {
     /// M41（Task 3）：direct 面操作者身份同键同源——`dream_owner` 与
     /// [`dream_default_scope`] 均派生 `[dream] default_user`（写点与采集
     /// owner 同一操作者）；缺省 "default" 现状零漂移（M18 起该面恒
-    /// "default"），accept 部署 owner=accept（跨租户对称性）。
+    /// "default"），accept 部署 owner=accept（跨租户对称性）。改内建缺省
+    /// 需同步 mcp `DirectBackend::with_defaults` 的同值镜像（M42 构造
+    /// 单点，两侧漂移即缺省部署错位）。
     #[test]
     fn dream_owner_follows_dream_default_user() {
         // 缺省形态锁

@@ -4276,3 +4276,223 @@ async fn run_wiring_mem_capture_owner_defaults_to_default() {
         "缺省部署不得漂到 personal:accept：{body}"
     );
 }
+
+// ---- M42（Task 3，M34 终审 Minor-1）：serve 面 archived 可见性/可达性钉死 ----
+//
+// M34 终审 Minor-1 补漏：archived 可达性（R-M34-2：按 id get 放行、状态
+// 如实）此前只有 mcp 面的 mock（rest.rs）/direct（direct.rs）级覆盖，
+// serve 路由层无钉死——未来善意加 status 滤会静默破坏溯源下钻契约。
+// 本组一次构造 active+archived 各一，四断言一组钉死「检索可见性 ≠
+// 溯源可达」的分离语义：
+// ① /api/search 永不命中 archived（索引面仅 Active/Pending 可见）；
+// ② /api/memories 审核列表（Ruling R-M2-1）**不按检索可见性过滤**——
+//    archived 行在场且 status 如实；可见性过滤是**消费方的显式参数**
+//    （watch/gen 的 `?status=active` 形态不含 archived；`?status=archived`
+//    恰好圈出归档行——审计通道）。注：brief 原文作「列表不出现」，与
+//    R-M2-1（api.rs 既有 ruling + watch/gen 消费现场）相反——实现按仓库
+//    现状语义钉（见 task-3 报告选型论证）；
+// ③ GET /api/memories/{id} 按 id 可达（M30 升格归档原件可溯源）；
+// ④ /mcp mem_get（MCP 面）同样可达。
+//
+// 形态选型（brief 论证项）：被钉的是 serve 路由行为（处理器过滤逻辑 +
+// /mcp 挂载），run() 只贡献配置解析/TCP 监听（其接线已由上方 run_wiring
+// 两测锚住）——AppState 手工组装 + build_router + oneshot 即最小充分面，
+// 且四断言共享同一 router/同一批行，一组语义闭合（spawn_run_serve 真起
+// TCP 对本组零增量覆盖，徒增起服开销）。
+
+/// 经 oneshot router 驱动 /mcp 三步会话（initialize →
+/// notifications/initialized → tools/call），返回 tools/call 的（SSE）
+/// 响应体文本——步骤序列与 [`mcp_tools_call`]（真起 run() 的 reqwest
+/// 形态）同源；会话态存于 router 共享的 StreamableHttpService 内，跨
+/// oneshot 克隆保持（`mcp_http_mount_initialize_and_delete` 先例）。
+async fn mcp_oneshot_tools_call(
+    app: &axum::Router,
+    name: &str,
+    arguments: serde_json::Value,
+) -> String {
+    let init = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26", "capabilities": {},
+            "clientInfo": {"name": "t", "version": "0"}
+        }
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .body(Body::from(init.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "initialize 应 200");
+    let sid = resp
+        .headers()
+        .get("mcp-session-id")
+        .expect("initialize 应下发 mcp-session-id")
+        .to_str()
+        .unwrap()
+        .to_string();
+    for body in [
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        })
+        .to_string(),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, "application/json, text/event-stream")
+                    .header("mcp-session-id", &sid)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            resp.status().is_success(),
+            "MCP 会话步骤失败：{}",
+            resp.status()
+        );
+        let text = body_string(resp.into_body()).await;
+        if text.contains("\"result\"") {
+            return text;
+        }
+    }
+    unreachable!("tools/call 恒有 result 响应")
+}
+
+/// 从列表响应 JSON 里按 id 取条目（缺行 panic 带上下文）。
+fn listed<'a>(v: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == id)
+        .unwrap_or_else(|| panic!("列表应含 {id}：{v}"))
+}
+
+#[tokio::test]
+async fn archived_visibility_reachability_split_serve_face() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+
+    // active + archived 各一（唯一关键字互不干扰；archived 经 REST 状态机
+    // 构造——pending → active → archived，现场既有惯例）
+    let vis_id = add_memory_id(
+        &app,
+        r#"{"type":"episodic","body":"归档钉死 alpha 可见条目正文"}"#,
+    )
+    .await;
+    let arch_id = add_memory_id(
+        &app,
+        r#"{"type":"episodic","body":"归档钉死 beta 归档条目正文"}"#,
+    )
+    .await;
+    for id in [&vis_id, &arch_id] {
+        let resp = req_json(
+            &app,
+            "POST",
+            &format!("/api/memories/{id}/status"),
+            r#"{"status":"active","reason":"M42 钉死：先批准"}"#,
+            Some("human:hjx"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    // 归档前双可见（证明 beta 行已入索引可检索——归档后 0 命中才可归因于
+    // 可见性翻转，而非从未入索引）
+    for kw in ["alpha", "beta"] {
+        let resp = get(&app, &format!("/api/search?q={kw}")).await;
+        assert_eq!(
+            json_body(resp).await["hits"].as_array().unwrap().len(),
+            1,
+            "归档前 {kw} 应各 1 命中"
+        );
+    }
+    let resp = req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{arch_id}/status"),
+        r#"{"status":"archived","reason":"M42 钉死：升格同轮归档"}"#,
+        Some("human:hjx"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["status"], "archived");
+
+    // ① 检索面：archived 永不命中（alpha 对照照常命中——检索本身活着）
+    let resp = get(&app, "/api/search?q=beta").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        json_body(resp).await["hits"].as_array().unwrap().is_empty(),
+        "archived 行不得命中检索（可见性半边）"
+    );
+    let resp = get(&app, "/api/search?q=alpha").await;
+    assert_eq!(json_body(resp).await["hits"].as_array().unwrap().len(), 1);
+
+    // ② 审核列表（R-M2-1）：不按检索可见性过滤——archived 行在场、status
+    // 如实；可见性过滤是消费方显式参数
+    let resp = get(&app, "/api/memories").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(listed(&v, &vis_id)["status"], "active");
+    assert_eq!(
+        listed(&v, &arch_id)["status"],
+        "archived",
+        "审核列表不按检索可见性过滤（R-M2-1：archived/conflict 也要能列出）"
+    );
+    // 消费形态一（watch/gen 拉取）：status=active → 恰好只剩可见行
+    let resp = get(&app, "/api/memories?status=active").await;
+    let v = json_body(resp).await;
+    let ids: Vec<&str> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![vis_id.as_str()],
+        "status=active 消费形态不含 archived"
+    );
+    // 消费形态二（审计圈定）：status=archived → 恰好圈出归档行
+    let resp = get(&app, "/api/memories?status=archived").await;
+    let v = json_body(resp).await;
+    let ids: Vec<&str> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![arch_id.as_str()], "archived 是列表一等可过滤状态");
+
+    // ③ 按 id 可达（R-M34-2 溯源半边——M34 终审 Minor-1 的钉死主体）
+    let resp = get(&app, &format!("/api/memories/{arch_id}")).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "archived 按 id get 放行（溯源通道分离——未来善意 status 滤在此必红）"
+    );
+    let v = json_body(resp).await;
+    assert_eq!(v["id"], arch_id.as_str());
+    assert_eq!(v["status"], "archived", "状态如实透出");
+
+    // ④ MCP 面 mem_get 同样可达（同 router 的 /mcp 挂载 + DirectBackend）
+    let body = mcp_oneshot_tools_call(&app, "mem_get", serde_json::json!({ "id": arch_id })).await;
+    assert!(
+        body.contains(&arch_id) && body.contains("归档条目正文"),
+        "mem_get 应取回 archived 原件（R-M34-2）：{body}"
+    );
+    assert!(body.contains("archived"), "mem_get 状态如实：{body}");
+}
