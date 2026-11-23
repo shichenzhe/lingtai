@@ -50,6 +50,8 @@ export LINGTAI_URL=http://127.0.0.1:8420
 
 `lingtai export` 可随时把数据目录导出为 Markdown 树（逃生舱，不走 REST，直接读 `--data-dir`）。sqlite 专属（R-M3-10）：数据目录须已有 `lingtai.db`，缺失时**报错退出**（不静默新建空库导出空树）；PG 后端的逃生舱 = pg_dump 快照。
 
+缺省只导**记忆层**（memories 全状态：episodic/semantic/user/feedback + 画像）。`--with-transcripts` 追加导出 **T0 原文**（transcripts 表 → `transcripts/<owner>/<id>.md`，frontmatter 含 owner/machine/project/session_id/agent/at/truncated/chars_total；Letta 式分组件导出）：单行按 `--transcript-max-chars`（缺省 24000 chars，沿 dream 各 pass 的 24k 口径；`0` = 不截断）截断，截断行 frontmatter 标 `truncated: true` + 原始长度，不静默截。本地直读 = 文件系统权限即授权（能读 data-dir 本就能读 sqlite 原文，不引入新暴露面）；owner 含路径分隔符的行跳过并 warn（防越出导出根）。重复导出幂等覆盖（upsert 换新 ULID 后旧行文件残留，与记忆导出同款口径）。
+
 ## Claude Code 接入
 
 接入物在 `integrations/claude-code/`：
@@ -93,7 +95,7 @@ PreCompact 输出契约（M7 起，2026-11 实查 code.claude.com/docs/en/hooks 
 | `lingtai search <QUERY>` | `--type <TYPE>`、`--scope <SCOPE>`、`--limit <N>`（缺省 20）、`--csv`、`--json` | 全文检索；默认表格输出（id/类型/状态/标题或摘要，含 id 列可 grep），`--csv`/`--json` 切换格式（同给时 --json 优先） |
 | `lingtai get <ID>` | | 按 id 读取单条记忆，打印 JSON；未命中退出码 1 |
 | `lingtai index` | `--scope <SCOPE>`（缺省 `personal:default`）、`--max-lines <N>`（缺省 200） | 打印 scope 索引视图（MEMORY.md 列表文本，原文无前后缀） |
-| `lingtai export` | `--out <DIR>`（缺省 `./export`）、`--data-dir <DIR>`（缺省 `./data`） | 直连数据目录导出 Markdown（不走 REST）；sqlite 专属——缺 `lingtai.db` 报错退出，PG 逃生舱 = pg_dump（R-M3-10） |
+| `lingtai export` | `--out <DIR>`（缺省 `./export`）、`--data-dir <DIR>`（缺省 `./data`）、`--with-transcripts`、`--transcript-max-chars <N>`（缺省 24000，`0` 不截断） | 直连数据目录导出 Markdown（不走 REST）；sqlite 专属——缺 `lingtai.db` 报错退出，PG 逃生舱 = pg_dump（R-M3-10）；缺省只导记忆层，`--with-transcripts` 追加 T0 原文（`transcripts/<owner>/<id>.md`） |
 | `lingtai gen` | `--target <agents-md\|cursor-rules>`（必填）、`--out <PATH>`、`--scope <SCOPE>` | 从 active 记忆生成 Agent 规则文件（走 REST，见下节） |
 | `lingtai config` | `init` / `show` / `set <KEY> <VALUE>` | 客户端配置管理（key：`server_url`、`gateway_bind`、`memory_dir`、`watch_scope`、`default_user`、`auth_token`，写 `[client]` section；`auth_token` 在 show 输出中脱敏为尾 4 位） |
 | `lingtai doctor` | | 连通性检测：GET `/api/index` + POST `/mcp` initialize 握手（均携带已配置 token），表格输出 OK/FAIL + 后端显示一行（`x-lingtai-storage` 头，M4）+ 鉴权探测一行（M8：401 时提示配置 `LINGTAI_TOKEN`/`[client] auth_token` 或 token 被拒）；任一检查失败退出码 1 |

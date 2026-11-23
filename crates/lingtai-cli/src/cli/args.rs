@@ -96,6 +96,12 @@ pub enum Command {
         /// 数据目录（缺省 ./data）
         #[arg(long)]
         data_dir: Option<PathBuf>,
+        /// 追加导出 transcripts 原文（T0，transcripts/<owner>/<id>.md；缺省只导记忆层）
+        #[arg(long)]
+        with_transcripts: bool,
+        /// transcripts 单行导出截断上限（chars；缺省 24000，0 = 不截断；仅 --with-transcripts 时生效）
+        #[arg(long, default_value_t = lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS)]
+        transcript_max_chars: usize,
     },
     /// 从 active 记忆生成 Agent 规则文件（AGENTS.md / Cursor rules；REST 拉取）
     Gen {

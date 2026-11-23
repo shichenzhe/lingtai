@@ -7,15 +7,27 @@
 //! - 根目录写 INDEX.md：一行一条 `- <label> — <scope 路径>/memories/<id>.md`，
 //!   按 list_memories 的 modified 降序。
 //! - M1 导出全部状态（pending/conflict 由 frontmatter 的 status 标注，人可辨别）；
-//!   transcripts 不导出。
+//!   transcripts 不导出（缺省不变——`export_transcripts` 是 opt-in 追加面）。
 //! - 同库重复导出产生相同文件集合（覆盖写；不清理导出目录中的无关文件）。
+//!
+//! # transcripts opt-in 导出（Letta 式分组件）
+//!
+//! [`export_transcripts`] 把 T0 原文按 `transcripts/<owner>/<id>.md` 追加导出：
+//! frontmatter（owner/machine/project/session_id/agent/at/truncated/chars_total）
+//! + 原文（按 `max_chars` 截断，0 = 不限——缺省 [`DEFAULT_TRANSCRIPT_MAX_CHARS`]
+//! 沿 dream 各 pass 的 24k chars 口径）。本地直读逃生舱 = 文件系统权限即授权
+//! （能读 data-dir 的人本就能读 sqlite 原文），不引入新暴露面。
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
 use crate::backend::StoreBackend;
-use crate::model::Memory;
+use crate::model::{Memory, TranscriptRecord};
+
+/// transcripts 导出的缺省截断上限（chars）——沿 dream encode/audit/link/profile
+/// 各 pass 的 24k 口径（spec §12.27 A4-1"截断策略沿 encode 的 24k 上限或参数化"）。
+pub const DEFAULT_TRANSCRIPT_MAX_CHARS: usize = 24_000;
 
 /// 导出全部记忆到 `out` 目录（不存在则创建），返回该根目录。
 pub async fn export_all(store: &dyn StoreBackend, out: &Path) -> Result<PathBuf> {
@@ -45,6 +57,74 @@ pub async fn export_all(store: &dyn StoreBackend, out: &Path) -> Result<PathBuf>
     };
     std::fs::write(&index_path, body).with_context(|| format!("write {}", index_path.display()))?;
     Ok(out.to_path_buf())
+}
+
+/// opt-in 导出全部 transcripts（T0 原文）到 `out/transcripts/<owner>/<id>.md`，
+/// 返回实际写出的行数（被 owner 路径防御跳过的行不计）。
+///
+/// - 全量扫表（`unprocessed_transcripts(None, u32::MAX)`——该口无状态过滤，
+///   `after_id = None` 即全表按 id/ULID 时间序；导出与 dream 水位无关）。
+/// - owner 防御同 [`scope_dir`] 口径：空、含 `/` 或 `\` → 跳过并 warn
+///   （防越出导出根；transcripts 行的 owner 来自捕获侧 token 解析，正常
+///   形态是身份字符串）。
+/// - `max_chars = 0` 表示不截断；截断行 frontmatter 标 `truncated: true` 与
+///   `chars_total`（原始长度），不静默截。
+/// - 与记忆导出同款幂等口径：覆盖写、不清理导出目录中的无关文件（upsert
+///   换新 ULID 后旧行文件会残留，与记忆导出行为一致，人可辨别）。
+pub async fn export_transcripts(
+    store: &dyn StoreBackend,
+    out: &Path,
+    max_chars: usize,
+) -> Result<u64> {
+    let rows = store.unprocessed_transcripts(None, u32::MAX).await?;
+    let mut written: u64 = 0;
+    for t in &rows {
+        let Some(owner_dir) = transcript_owner_dir(&t.owner) else {
+            tracing::warn!(transcript_id = %t.id, owner = %t.owner, "skip export: unmappable owner");
+            continue;
+        };
+        let dir = out.join("transcripts").join(&owner_dir);
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("create transcript dir {}", dir.display()))?;
+        let path = dir.join(format!("{}.md", t.id));
+        std::fs::write(&path, transcript_md(t, max_chars))
+            .with_context(|| format!("write {}", path.display()))?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+/// transcripts 行的 owner → 目录段；路径防御（非空、无分隔符）。
+fn transcript_owner_dir(owner: &str) -> Option<String> {
+    if owner.is_empty() || owner.contains(['/', '\\']) {
+        return None;
+    }
+    Some(owner.to_string())
+}
+
+/// 单条 transcript 的 Markdown：frontmatter + 原文（截断可选）。
+fn transcript_md(t: &TranscriptRecord, max_chars: usize) -> String {
+    let total = t.content.chars().count();
+    let truncated = max_chars > 0 && total > max_chars;
+    let body: String = if truncated {
+        t.content.chars().take(max_chars).collect()
+    } else {
+        t.content.clone()
+    };
+    format!(
+        "---\n\
+         id: {}\n\
+         owner: {}\n\
+         machine: {}\n\
+         project: {}\n\
+         session_id: {}\n\
+         agent: {}\n\
+         at: {}\n\
+         truncated: {}\n\
+         chars_total: {}\n\
+         ---\n\n{}\n",
+        t.id, t.owner, t.machine, t.project, t.session_id, t.agent, t.at, truncated, total, body
+    )
 }
 
 /// 展示标签：非空 title 优先，否则 body 前 20 字（按字符截断）。
@@ -98,6 +178,147 @@ fn memory_md(m: &Memory) -> String {
 mod tests {
     use crate::Lingtai;
     use crate::model::{MemoryStatus, MemoryType, NewMemory};
+
+    /// transcripts 导出缺省不进 export_all：现有树无 transcripts 目录（零漂移锁定）。
+    #[tokio::test]
+    async fn export_all_never_writes_transcripts_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
+        crate::backend::StoreBackend::upsert_transcript(
+            &store,
+            &crate::model::NewTranscript {
+                owner: "default".into(),
+                machine: "m1".into(),
+                project: "p1".into(),
+                session_id: "s1".into(),
+                agent: "claude".into(),
+                content: "原始对话".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let out = tempfile::tempdir().unwrap();
+        let root = super::export_all(&store, out.path()).await.unwrap();
+        assert!(root.join("INDEX.md").exists());
+        assert!(!root.join("transcripts").exists(), "缺省导出不得出现 transcripts 目录");
+    }
+
+    fn nt(owner: &str, session_id: &str, content: &str) -> crate::model::NewTranscript {
+        crate::model::NewTranscript {
+            owner: owner.into(),
+            machine: "m1".into(),
+            project: "demo".into(),
+            session_id: session_id.into(),
+            agent: "claude".into(),
+            content: content.into(),
+        }
+    }
+
+    /// opt-in 导出：transcripts/<owner>/<id>.md 树 + frontmatter 元信息 + 正文原文。
+    #[tokio::test]
+    async fn export_transcripts_produces_owner_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
+        let a = crate::backend::StoreBackend::upsert_transcript(&store, &nt("alice", "s1", "alice 的会话原文")).await.unwrap();
+        let b = crate::backend::StoreBackend::upsert_transcript(&store, &nt("bob", "s2", "bob 的会话原文")).await.unwrap();
+
+        let out = tempfile::tempdir().unwrap();
+        let n = export_transcripts_at(&store, out.path(), 24_000).await;
+        assert_eq!(n, 2);
+
+        let fa = std::fs::read_to_string(out.path().join("transcripts/alice").join(format!("{}.md", a.id))).unwrap();
+        assert!(fa.contains("owner: alice"));
+        assert!(fa.contains("session_id: s1"));
+        assert!(fa.contains("agent: claude"));
+        assert!(fa.contains("machine: m1"));
+        assert!(fa.contains("at: "));
+        assert!(fa.contains("alice 的会话原文"));
+        assert!(std::fs::read_to_string(out.path().join("transcripts/bob").join(format!("{}.md", b.id)))
+            .unwrap()
+            .contains("bob 的会话原文"));
+
+        // 树稳定：重复导出文件集合不变
+        let before = super::tests::list_snapshot(out.path());
+        export_transcripts_at(&store, out.path(), 24_000).await;
+        let after = super::tests::list_snapshot(out.path());
+        assert_eq!(before, after);
+    }
+
+    /// 截断：超长 content 按 max_chars 截断，frontmatter 标注 truncated 与 chars_total。
+    #[tokio::test]
+    async fn export_transcripts_truncates_with_annotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
+        let long = "字".repeat(300);
+        let a = crate::backend::StoreBackend::upsert_transcript(&store, &nt("alice", "s1", &long)).await.unwrap();
+
+        let out = tempfile::tempdir().unwrap();
+        export_transcripts_at(&store, out.path(), 100).await;
+
+        let f = std::fs::read_to_string(out.path().join("transcripts/alice").join(format!("{}.md", a.id))).unwrap();
+        assert!(f.contains("truncated: true"));
+        assert!(f.contains("chars_total: 300"));
+        // 正文恰 100 字（frontmatter 之后的内容段）
+        let body = f.split("\n---\n\n").nth(1).unwrap().trim_end();
+        assert_eq!(body.chars().count(), 100);
+    }
+
+    /// max_chars = 0 → 不截断（完整导出），truncated: false。
+    #[tokio::test]
+    async fn export_transcripts_zero_means_unlimited() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
+        let long = "x".repeat(30_000);
+        let a = crate::backend::StoreBackend::upsert_transcript(&store, &nt("alice", "s1", &long)).await.unwrap();
+
+        let out = tempfile::tempdir().unwrap();
+        export_transcripts_at(&store, out.path(), 0).await;
+
+        let f = std::fs::read_to_string(out.path().join("transcripts/alice").join(format!("{}.md", a.id))).unwrap();
+        assert!(f.contains("truncated: false"));
+        assert!(f.contains("chars_total: 30000"));
+        let body = f.split("\n---\n\n").nth(1).unwrap().trim_end();
+        assert_eq!(body.chars().count(), 30_000);
+    }
+
+    /// owner 含路径分隔符 → 跳过并继续（防越出导出根；返回计数不含被跳过行）。
+    #[tokio::test]
+    async fn export_transcripts_owner_path_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
+        crate::backend::StoreBackend::upsert_transcript(&store, &nt("a/b", "s1", "危险 owner")).await.unwrap();
+        let ok = crate::backend::StoreBackend::upsert_transcript(&store, &nt("alice", "s2", "正常 owner")).await.unwrap();
+
+        let out = tempfile::tempdir().unwrap();
+        let n = export_transcripts_at(&store, out.path(), 24_000).await;
+        assert_eq!(n, 1);
+        assert!(out.path().join("transcripts/alice").join(format!("{}.md", ok.id)).exists());
+        assert!(!out.path().join("transcripts/a").exists());
+    }
+
+    /// 测试助手：跑 export_transcripts（async 上下文直调）。
+    async fn export_transcripts_at(store: &dyn crate::backend::StoreBackend, out: &std::path::Path, max_chars: usize) -> u64 {
+        super::export_transcripts(store, out, max_chars).await.unwrap()
+    }
+
+    /// 测试助手：目录快照（相对路径排序），复用 walk 逻辑。
+    fn list_snapshot(root: &std::path::Path) -> Vec<String> {
+        let mut v = Vec::new();
+        fn walk(base: &std::path::Path, p: &std::path::Path, out: &mut Vec<String>) {
+            for e in std::fs::read_dir(p).unwrap() {
+                let e = e.unwrap();
+                if e.path().is_dir() {
+                    walk(base, &e.path(), out);
+                } else {
+                    out.push(e.path().strip_prefix(base).unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+        walk(root, root, &mut v);
+        v.sort();
+        v
+    }
 
     fn nm(body: &str) -> NewMemory {
         NewMemory {

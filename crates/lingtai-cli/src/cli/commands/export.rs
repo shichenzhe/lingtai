@@ -14,7 +14,12 @@ use anyhow::{Context, Result};
 /// writer 锁（此前还会触发误清索引，见 F1）。M3-1 起 store 数据面经 async
 /// trait（阻塞池在实现内部），本命令自建 Runtime（main 是同步的，与
 /// serve_cmd 同款）。
-pub fn export_cmd(out: Option<&Path>, data_dir: Option<&Path>) -> Result<PathBuf> {
+pub fn export_cmd(
+    out: Option<&Path>,
+    data_dir: Option<&Path>,
+    with_transcripts: bool,
+    transcript_max_chars: usize,
+) -> Result<PathBuf> {
     let data_dir = data_dir.unwrap_or_else(|| Path::new("./data"));
     let out = out.unwrap_or_else(|| Path::new("./export"));
     let db = data_dir.join("lingtai.db");
@@ -32,7 +37,16 @@ pub fn export_cmd(out: Option<&Path>, data_dir: Option<&Path>) -> Result<PathBuf
             .with_context(|| format!("open lingtai data dir {}", data_dir.display()))?,
     );
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(lingtai_core::export::export_all(store.as_ref(), out))
+    let root = rt.block_on(lingtai_core::export::export_all(store.as_ref(), out))?;
+    if with_transcripts {
+        let n = rt.block_on(lingtai_core::export::export_transcripts(
+            store.as_ref(),
+            out,
+            transcript_max_chars,
+        ))?;
+        eprintln!("transcripts: {n} rows exported under {}", out.join("transcripts").display());
+    }
+    Ok(root)
 }
 
 #[cfg(test)]
@@ -45,8 +59,13 @@ mod tests {
     fn export_errors_on_missing_sqlite_db_without_side_effects() {
         let dir = tempfile::tempdir().unwrap();
         let out = tempfile::tempdir().unwrap();
-        let err = export_cmd(Some(&out.path().join("export")), Some(dir.path()))
-            .expect_err("缺 lingtai.db 必须报错");
+        let err = export_cmd(
+            Some(&out.path().join("export")),
+            Some(dir.path()),
+            false,
+            lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS,
+        )
+        .expect_err("缺 lingtai.db 必须报错");
         let msg = format!("{err:#}");
         assert!(msg.contains("不是 sqlite 后端库或未初始化"), "{msg}");
         assert!(
@@ -87,13 +106,81 @@ mod tests {
         });
         // seed Runtime drop 后 index writer 锁释放，export 只读底账（F1a 口径）
 
+        // 库里种一条 transcript（SqliteStore 直写，门面无必要）
+        {
+            let store = lingtai_core::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(lingtai_core::backend::StoreBackend::upsert_transcript(&store, &lingtai_core::model::NewTranscript {
+                owner: "default".into(),
+                machine: "m1".into(),
+                project: "demo".into(),
+                session_id: "s1".into(),
+                agent: "claude".into(),
+                content: "CLI 集成路径的原文".into(),
+            }))
+            .unwrap();
+        }
+
         let out = tempfile::tempdir().unwrap();
-        let root = export_cmd(Some(out.path()), Some(dir.path())).unwrap();
+        let root = export_cmd(
+            Some(out.path()),
+            Some(dir.path()),
+            false,
+            lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS,
+        )
+        .unwrap();
         assert!(root.join("INDEX.md").exists());
         assert!(
             std::fs::read_to_string(root.join("INDEX.md"))
                 .unwrap()
                 .contains("导出正路")
         );
+        // 缺省零漂移：不开 flag 不导 transcripts
+        assert!(!root.join("transcripts").exists());
+    }
+
+    /// --with-transcripts：记忆树 + transcripts/<owner>/<id>.md 同根并存。
+    #[test]
+    fn export_cmd_with_transcripts_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = tokio::runtime::Runtime::new().unwrap();
+        seed.block_on(async {
+            let lt = lingtai_core::Lingtai::open(dir.path()).unwrap();
+            lt.add(lingtai_core::model::NewMemory {
+                type_: lingtai_core::model::MemoryType::Semantic,
+                scope: "personal:hjx".into(),
+                title: Some("双导出".into()),
+                body: "记忆层与原文层同根并存的导出验证".into(),
+                confidence: 0.9,
+                status: lingtai_core::model::MemoryStatus::Active,
+                tags: vec![],
+                sources: vec![],
+            })
+            .await
+            .unwrap();
+        });
+        let tid = {
+            let store = lingtai_core::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(lingtai_core::backend::StoreBackend::upsert_transcript(&store, &lingtai_core::model::NewTranscript {
+                owner: "default".into(),
+                machine: "m1".into(),
+                project: "demo".into(),
+                session_id: "s1".into(),
+                agent: "claude".into(),
+                content: "CLI 集成路径的原文".into(),
+            }))
+            .unwrap()
+            .id
+        };
+
+        let out = tempfile::tempdir().unwrap();
+        let root = export_cmd(Some(out.path()), Some(dir.path()), true, 24_000).unwrap();
+        assert!(root.join("INDEX.md").exists());
+        assert!(root.join("personal/hjx/memories").exists());
+        let tf = root.join("transcripts/default").join(format!("{tid}.md"));
+        let s = std::fs::read_to_string(&tf).unwrap();
+        assert!(s.contains("owner: default"));
+        assert!(s.contains("CLI 集成路径的原文"));
     }
 }
