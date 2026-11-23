@@ -5535,7 +5535,15 @@ mod hybrid_tests {
                 "identity：JSON 无 type_w 键（零漂移）：{v}"
             );
         }
-        // hybrid 路：显式全 1 → 进加权分支、×1 IEEE 精确，type_w 仍 None
+        // hybrid 路：显式全 1 + search_weights 开（M40 终审 L-1：进加权
+        // 分支的块内 identity 直测——serve 生产缺省 wire 形态〔恒注入权重
+        // → 块内 type identity〕的回归锁，identity-vs-identity 对称比对
+        // 检不出两侧同变，此相位单独断言键不出现）
+        lt.set_search_weights(crate::vector::SearchWeights {
+            recency_weight: 0.2,
+            confidence_weight: 0.2,
+            recency_tau_days: 30.0,
+        });
         lt.set_type_weights(crate::vector::TypeWeights::default());
         let hits = lt
             .hybrid_search_explain(QUERY, &MemFilter::default(), None, 10)

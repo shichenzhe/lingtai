@@ -1239,7 +1239,8 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     // identity 全 1（检索行为逐字节零漂移——M12 教训：读数出来前不动
     // 生产缺省，评测臂经 LINGTAI_EVAL_EXTRA_TOML 显式开）。权重作用于
     // 混合排序段（rerank 前——精排窗按加权序取，精排语义相关性不被
-    // type 扭曲）；explain 因子分解不含 type 项（已知限制，core 注记）
+    // type 扭曲）；explain 因子分解含 type 项（M40 起 `HitExplain.type_w`
+    // 两路同做——hybrid/降级路 attach 与分数乘同源，identity 时键不出现）
     let type_weights = cfg.search.type_weights();
     lt.set_type_weights(type_weights);
     if !type_weights.is_identity() {
