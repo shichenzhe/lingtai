@@ -20,6 +20,7 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     let backend = Arc::new(DirectBackend {
         lt,
         default_scope: "personal:hjx".into(),
+        owner: "default".into(),
     });
     let server = MemServer::new(backend, "personal:hjx");
 
@@ -265,6 +266,7 @@ async fn mem_search_scope_prefix_passthrough_over_wire() -> anyhow::Result<()> {
     let backend = Arc::new(DirectBackend {
         lt,
         default_scope: "personal:hjx".into(),
+        owner: "default".into(),
     });
     let server = MemServer::new(backend, "personal:hjx");
 

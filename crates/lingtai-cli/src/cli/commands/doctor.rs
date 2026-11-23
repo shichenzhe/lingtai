@@ -308,6 +308,7 @@ mod tests {
         let backend = Arc::new(DirectBackend {
             lt: Arc::clone(&lt),
             default_scope: "personal:default".into(),
+            owner: "default".into(),
         });
         let app = build_router(AppState {
             lt,
@@ -447,6 +448,7 @@ mod tests {
         let backend = Arc::new(DirectBackend {
             lt: Arc::clone(&lt),
             default_scope: "personal:default".into(),
+            owner: "default".into(),
         });
         let app = build_router_with_auth(
             AppState {

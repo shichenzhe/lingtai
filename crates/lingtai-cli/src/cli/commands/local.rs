@@ -181,6 +181,7 @@ mod tests {
                 backend: Arc::new(DirectBackend {
                     lt,
                     default_scope: "personal:default".into(),
+                    owner: "default".into(),
                 }),
                 default_scope: "personal:default".into(),
             },
@@ -225,6 +226,7 @@ mod tests {
         let backend = Arc::new(DirectBackend {
             lt: lt.clone(),
             default_scope: "personal:default".into(),
+            owner: "default".into(),
         });
         let bootstrap = "tok-gw-bootstrap".to_string();
         let state = AppState {
@@ -404,6 +406,60 @@ mod tests {
             .unwrap()
     }
 
+    /// 经 `/mcp` 跑一次 `tools/call mem_capture`（M41 Task 3 接线验收用；
+    /// 三步会话与 [`mem_search_via`] 同源），返回 tools/call 的（SSE）
+    /// 响应体。kind/payload 透传——transcript payload 的 machine/session
+    /// 由调用方固定便于底账断言。
+    async fn mem_capture_via(gw: &str, kind: &str, payload: serde_json::Value) -> String {
+        let client = reqwest::Client::new();
+        let init = client
+            .post(format!("{gw}/mcp"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+            )
+            .send()
+            .await
+            .unwrap();
+        let sid = init
+            .headers()
+            .get("mcp-session-id")
+            .expect("initialize 应下发 mcp-session-id")
+            .to_str()
+            .unwrap()
+            .to_string();
+        client
+            .post(format!("{gw}/mcp"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &sid)
+            .body(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .send()
+            .await
+            .unwrap();
+        client
+            .post(format!("{gw}/mcp"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &sid)
+            .body(
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": { "name": "mem_capture", "arguments": {
+                        "kind": kind, "payload": payload
+                    } }
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    }
+
     /// 无鉴权上游 + 无 token 网关：8421 经 mem_search 通（M10-TA3 行为
     /// 等价硬门槛——与旧反代同流的 initialize → tools/call 命中）。
     #[tokio::test]
@@ -458,6 +514,84 @@ mod tests {
         assert!(
             !body.contains("personal:accept"),
             "缺省部署不得漂到 personal:accept：{body}"
+        );
+    }
+
+    /// M41（Task 3）：direct 面操作者身份接线验收——上游 serve 以
+    /// `[dream] default_user = "accept"` 部署形态组装（`run()` 内
+    /// `dream_default_scope`/`dream_owner` 同键同源的生产接线在此复刻：
+    /// default_scope=personal:accept + owner=accept），直连 `/mcp` 的
+    /// `mem_capture` 经真 HTTP 三步会话 → transcript **owner 位** = 配置
+    /// 操作者 accept（default 名下无行——跨租户对称性）；**actor 位不动**
+    /// （非 transcript kind 的 events actor 恒 "agent"）。
+    /// 注：本用例打上游直连面（DirectBackend 所在）；local 网关自身两面是
+    /// `RestBackend`（capture 走上游 REST，owner 由 token 身份解析——
+    /// 客户端不得声明租户 R-M18-1），无 direct 接线点。
+    #[tokio::test]
+    async fn upstream_mcp_mem_capture_owner_follows_dream_default_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        std::mem::forget(dir); // 测试进程内保活数据目录
+        // accept 部署的 run() 同款两键（dream_default_scope / dream_owner
+        // 同键同源——写点与采集 owner 同一操作者）
+        let backend = Arc::new(DirectBackend {
+            lt: Arc::clone(&lt),
+            default_scope: "personal:accept".into(),
+            owner: "accept".into(),
+        });
+        let app = build_router(AppState {
+            lt: Arc::clone(&lt),
+            governance: lingtai_serve::governance::GovernanceGate::default(),
+            l0: lingtai_serve::l0::GenState::default(),
+            mcp: MemServer {
+                backend,
+                default_scope: "personal:accept".into(),
+            },
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let gw = format!("http://{addr}");
+
+        // transcript：owner 位 = 配置操作者（配置声明式 trusted-operator）
+        let body = mem_capture_via(
+            &gw,
+            "transcript",
+            serde_json::json!({
+                "machine": "cli-m41t3", "project": "lingtai",
+                "session_id": "s-t3", "agent": "claude-code",
+                "content": "accept 部署操作者的会话流水（M41 T3 接线）"
+            }),
+        )
+        .await;
+        assert!(body.contains("ok"), "mem_capture 应成功：{body}");
+        let got = lt
+            .store
+            .latest_transcript_for("accept", "cli-m41t3", "s-t3")
+            .await
+            .unwrap()
+            .expect("owner 位 = 配置操作者 accept");
+        assert_eq!(got.content, "accept 部署操作者的会话流水（M41 T3 接线）");
+        assert!(
+            lt.store
+                .latest_transcript_for("default", "cli-m41t3", "s-t3")
+                .await
+                .unwrap()
+                .is_none(),
+            "不得落缺省 default 名下（跨租户对称性）"
+        );
+
+        // 非 transcript kind：events 的 actor 位不动（恒 "agent"）
+        let body = mem_capture_via(&gw, "hook", serde_json::json!({"tool": "mem_capture"})).await;
+        assert!(body.contains("ok"), "事件捕获应成功：{body}");
+        let events = lt.store.list_recent_events(10).await.unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|(_, kind, actor, _)| kind == "hook" && actor == "agent"),
+            "actor 位不动（owner 与 actor 正交）：{events:?}"
         );
     }
 
@@ -542,6 +676,7 @@ mod tests {
                     backend: Arc::new(DirectBackend {
                         lt,
                         default_scope: "personal:default".into(),
+                        owner: "default".into(),
                     }),
                     default_scope: "personal:default".into(),
                 },

@@ -13,6 +13,8 @@
 //! （archived 亦可——R-M34-2）聚合概要条目，不递归（R-M34-3）。M41 起
 //! （R-M41-1）单指针底账读失败折 kind=error entry 按指针隔离（一条坏
 //! 指针不炸整聚合；direct 面无 HTTP 越权信号，Err 恒基础设施类）。
+//! capture 的 transcript owner 自 M41 Task 3 起取构造 `owner` 字段
+//! （配置声明的操作者身份，缺省 "default" 现状零漂移；actor 位不动）。
 
 use std::sync::Arc;
 
@@ -33,6 +35,14 @@ use crate::{
 pub struct DirectBackend {
     pub lt: Arc<Lingtai>,
     pub default_scope: String,
+    /// direct 面操作者身份（M41 Task 3，R-M41-3）：`mem_capture` 的
+    /// transcript **owner 位**——配置声明的 trusted-operator（部署声明的
+    /// 操作者，非 HTTP 身份传播；该面工具调用不携带 AuthContext 的现状
+    /// 不变）。缺省 `"default"` 现状零漂移（M18 起恒 `"default"`）；serve
+    /// 侧接线 `[dream] default_user`（与 `default_scope` 同键同源——owner
+    /// 语义与 rest 面 token 解析对齐，跨租户对称性恢复）。**actor 位不动**
+    /// （恒 `"agent"`，owner 与 actor 正交——R-M18-1）。
+    pub owner: String,
 }
 
 fn to_dto(m: &Memory) -> MemoryDto {
@@ -90,7 +100,8 @@ struct TranscriptPayload {
 ///   与 [`Lingtai::capture_transcript_timed`]）；
 ///   `owner`（M18，spec §12.14，R-M18-1）是**显式入参**（不反解 actor
 ///   字符串——两概念正交）：REST 面传呈递 token 解析出的用户名（未鉴权
-///   `"default"`），MCP direct 面恒 `"default"`（该面无身份传播）；
+///   `"default"`），MCP direct 面取 `DirectBackend::owner`（M41 起可配的
+///   操作者身份，缺省 `"default"` 现状零漂移——配置声明而非会话传播）；
 ///   payload 携带的外来 owner 字段被 [`TranscriptPayload`] 反序列化
 ///   天然忽略（客户端不可声明租户）；
 /// - 其余 kind → 落 events，actor 取入参。
@@ -182,10 +193,12 @@ impl MemoryBackend for DirectBackend {
     }
 
     async fn capture(&self, ev: CaptureEvent) -> Result<()> {
-        // MCP mem_capture 面（/mcp 直连）：actor 沿 "agent"（M1 起现状）；
-        // owner 恒 "default"（M18）——工具调用不携带 AuthContext（鉴权门
-        // 在 HTTP 层，身份不进 MCP 会话），与未鉴权部署同口径（R-M18-2）。
-        capture_event(&self.lt, ev, "agent", "default").await
+        // MCP mem_capture 面（/mcp 直连）：actor 沿 "agent"（M1 起现状，
+        // owner 与 actor 正交）；owner 取构造身份（M41 Task 3：缺省
+        // "default" 零漂移——serve 侧接 [dream] default_user，配置声明式
+        // trusted-operator，跨租户对称性恢复；鉴权门在 HTTP 层、身份不进
+        // MCP 会话的现状不变，操作者身份来自部署配置而非会话传播）。
+        capture_event(&self.lt, ev, "agent", &self.owner).await
     }
 
     /// （M31 spec §A4-2；M34 扩 lt:e:；M41 毒指针隔离）mem_source 进程内

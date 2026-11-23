@@ -14,6 +14,7 @@ fn test_state(dir: &std::path::Path) -> AppState {
     let backend = Arc::new(DirectBackend {
         lt: lt.clone(),
         default_scope: "personal:default".into(),
+        owner: "default".into(),
     });
     AppState {
         lt,

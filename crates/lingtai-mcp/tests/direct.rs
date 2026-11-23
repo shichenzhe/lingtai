@@ -16,6 +16,7 @@ async fn direct_backend_crud() {
     let b = DirectBackend {
         lt,
         default_scope: "personal:hjx".into(),
+        owner: "default".into(),
     };
     let m = b
         .add(AddMemoryRequest {
@@ -42,6 +43,7 @@ async fn capture_transcript_vs_event() {
     let b = DirectBackend {
         lt: lt.clone(),
         default_scope: "personal:hjx".into(),
+        owner: "default".into(),
     };
 
     // kind="transcript" + 合法 payload → transcripts 表 +1（直查底账库验证），events 表不变
@@ -179,6 +181,7 @@ async fn direct_add_embeds_after_add() {
     let b = DirectBackend {
         lt,
         default_scope: "personal:hjx".into(),
+        owner: "default".into(),
     };
     let dto = b
         .add(AddMemoryRequest {
@@ -272,6 +275,7 @@ async fn direct_search_uses_hybrid_vector_recall() {
     let b = DirectBackend {
         lt,
         default_scope: "personal:hjx".into(),
+        owner: "default".into(),
     };
     let found = b.search("连接经常耗尽", None, None).await.unwrap();
     assert!(
@@ -321,6 +325,7 @@ async fn capture_rewrite_soft_invalidates_session_memories() {
     let b = DirectBackend {
         lt: lt.clone(),
         default_scope: "personal:hjx".into(),
+        owner: "default".into(),
     };
     let m = session_memory(&lt, "mac-9", "s-9").await;
 
@@ -402,6 +407,7 @@ async fn capture_rewrite_respects_invalidate_on_rewrite_switch() {
     let b = DirectBackend {
         lt: lt.clone(),
         default_scope: "personal:hjx".into(),
+        owner: "default".into(),
     };
     let m = session_memory(&lt, "mac-9", "s-off").await;
 
@@ -471,6 +477,7 @@ async fn direct_mem_source_traces_both_pointer_generations_exact() {
     let b = DirectBackend {
         lt: lt.clone(),
         default_scope: "personal:default".into(),
+        owner: "default".into(),
     };
     let content = "会话原文：统一用 pnpm。";
     let row = row_of(&b, "mac-1", "s-1", content).await;
@@ -510,6 +517,7 @@ async fn direct_mem_source_changed_hash_returns_current_row_with_note() {
     let b = DirectBackend {
         lt,
         default_scope: "personal:default".into(),
+        owner: "default".into(),
     };
     let v1 = "v1 原文";
     let stale_hash = content_hash16(v1);
@@ -547,6 +555,7 @@ async fn direct_mem_source_missing_pointer_carries_note() {
     let b = DirectBackend {
         lt,
         default_scope: "personal:default".into(),
+        owner: "default".into(),
     };
     let m = memory_with_sources(
         &b,
@@ -578,6 +587,7 @@ async fn direct_mem_source_team_scope_marks_missing() {
     let b = DirectBackend {
         lt,
         default_scope: "personal:default".into(),
+        owner: "default".into(),
     };
     let content = "default 名下的会话行（team 记忆不得借此回溯）";
     let row = row_of(&b, "mac-1", "s-1", content).await;
@@ -619,6 +629,7 @@ async fn direct_mem_source_row_gate_foreign_owner_row_is_missing() {
     let b = DirectBackend {
         lt: lt.clone(),
         default_scope: "personal:default".into(),
+        owner: "default".into(),
     };
     // alice 名下落一行（经 capture_event 显式 owner 入参——R-M18-1 通道）
     capture_event(
@@ -669,6 +680,7 @@ async fn direct_mem_source_unknown_memory_is_none() {
     let b = DirectBackend {
         lt,
         default_scope: "personal:default".into(),
+        owner: "default".into(),
     };
     assert!(b.source("no-such-id").await.unwrap().is_none());
 }
@@ -682,6 +694,7 @@ async fn direct_mem_source_truncates_long_content() {
     let b = DirectBackend {
         lt,
         default_scope: "personal:default".into(),
+        owner: "default".into(),
     };
     let long: String = "汉".repeat(24_000 + 5);
     row_of(&b, "mac-1", "s-big", &long).await;
@@ -742,6 +755,7 @@ async fn direct_mem_source_lte_resolves_active_original() {
     let b = DirectBackend {
         lt: lt.clone(),
         default_scope: "personal:default".into(),
+        owner: "default".into(),
     };
     let body: String = "字".repeat(250);
     let orig = original(&lt, &body, Some("T1 原件")).await;
@@ -785,6 +799,7 @@ async fn direct_mem_source_lte_resolves_archived_original() {
     let b = DirectBackend {
         lt: lt.clone(),
         default_scope: "personal:default".into(),
+        owner: "default".into(),
     };
     let a = original(&lt, "原件甲的正文。", None).await;
     let c = original(&lt, "原件乙的正文。", Some("乙标题")).await;
@@ -825,6 +840,7 @@ async fn direct_mem_source_lte_missing_row_carries_note() {
     let b = DirectBackend {
         lt,
         default_scope: "personal:default".into(),
+        owner: "default".into(),
     };
     let gone = "lt:e:01GONEGONEGONEGONEGONEGO";
     let m = upgraded_semantic(&b, vec![gone.to_string()]).await;
@@ -862,6 +878,7 @@ async fn direct_mem_source_lte_empty_id_residue_skipped() {
     let b = DirectBackend {
         lt,
         default_scope: "personal:default".into(),
+        owner: "default".into(),
     };
     let m = upgraded_semantic(&b, vec!["lt:e:".into(), "chat:42".into()]).await;
 
@@ -884,6 +901,7 @@ async fn direct_mem_source_mixed_kinds_return_both_entries() {
     let b = DirectBackend {
         lt: lt.clone(),
         default_scope: "personal:default".into(),
+        owner: "default".into(),
     };
     let content = "会话原文：混排下钻场景。";
     row_of(&b, "mac-m", "s-m", content).await;
@@ -1419,6 +1437,7 @@ async fn poisoned_backend(poison_session: &str, poison_memory_id: &str) -> Direc
     DirectBackend {
         lt,
         default_scope: "personal:default".into(),
+        owner: "default".into(),
     }
 }
 
@@ -1506,6 +1525,7 @@ async fn direct_mem_source_lt_t_only_shape_unchanged_except_kind() {
     let b = DirectBackend {
         lt,
         default_scope: "personal:default".into(),
+        owner: "default".into(),
     };
     let content = "零漂移基线原文。";
     row_of(&b, "mac-z", "s-z", content).await;
@@ -1532,8 +1552,8 @@ async fn direct_mem_source_lt_t_only_shape_unchanged_except_kind() {
 
 /// `capture_event` 的 owner 是显式入参（不反解 actor 字符串——REST 面传
 /// token 解析出的用户名，与 `human:<user>` 审计串正交）；MCP direct 面
-/// （mem_capture）无身份传播，恒 `"default"`；payload 携带的外来 owner
-/// 字段被服务端忽略（R-M18-1）。
+/// （mem_capture）取构造 owner（M41 起可配，缺省 `"default"`——本用例即
+/// 缺省现状锁）；payload 携带的外来 owner 字段被服务端忽略（R-M18-1）。
 #[tokio::test]
 async fn capture_event_owner_parameter_scopes_transcript() {
     let dir = tempfile::tempdir().unwrap();
@@ -1556,11 +1576,13 @@ async fn capture_event_owner_parameter_scopes_transcript() {
         .expect("owner=alice 行在场");
     assert_eq!(got.content, "alice 的会话流水");
 
-    // MCP direct 面：无身份传播 → owner 恒 default；payload 外来 owner
-    // 字段不得成为租户（R-M18-1——TranscriptPayload 无该字段）
+    // MCP direct 面：缺省 owner=default（M41 T3 现状锁——未配身份的部署
+    // 行为逐字节不变）；payload 外来 owner 字段不得成为租户
+    // （R-M18-1——TranscriptPayload 无该字段）
     let b = DirectBackend {
         lt: lt.clone(),
         default_scope: "personal:default".into(),
+        owner: "default".into(),
     };
     let mut ev = transcript_event("mac-m18", "s-a", "bob 侧的会话流水");
     ev.payload
@@ -1582,7 +1604,7 @@ async fn capture_event_owner_parameter_scopes_transcript() {
             .await
             .unwrap()
             .is_some(),
-        "MCP direct 面无身份传播，owner 恒 default"
+        "MCP direct 面缺省 owner=default（M41 T3 现状锁）"
     );
     // 与 alice 行共存（owner 范围 upsert 键，T1 语义在 capture 面生效）
     assert!(
@@ -1591,5 +1613,61 @@ async fn capture_event_owner_parameter_scopes_transcript() {
             .await
             .unwrap()
             .is_some()
+    );
+}
+
+// ---- M41（Task 3，R-M41-3）：direct 面操作者身份（配置声明 trusted-operator） ----
+
+/// owner="alice" 构造：mem_capture 的 transcript **owner 位**按构造身份落
+/// alice 名下（缺省 default 名下无行——跨租户对称性恢复）；**actor 位
+/// 不动**（非 transcript kind 的 events actor 恒 "agent"，M1 起现状——
+/// owner 与 actor 正交，R-M18-1）。
+#[tokio::test]
+async fn direct_capture_owner_field_scopes_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend {
+        lt: lt.clone(),
+        default_scope: "personal:alice".into(),
+        owner: "alice".into(),
+    };
+
+    // transcript：owner 位 = 构造身份（部署配置声明的操作者，非会话传播）
+    b.capture(transcript_event(
+        "mac-t3",
+        "s-t3",
+        "alice 部署操作者的会话流水",
+    ))
+    .await
+    .unwrap();
+    let got = lt
+        .store
+        .latest_transcript_for("alice", "mac-t3", "s-t3")
+        .await
+        .unwrap()
+        .expect("owner=alice 构造 → transcript 落 alice 名下");
+    assert_eq!(got.content, "alice 部署操作者的会话流水");
+    assert!(
+        lt.store
+            .latest_transcript_for("default", "mac-t3", "s-t3")
+            .await
+            .unwrap()
+            .is_none(),
+        "不得再落缺省 default 名下（owner 按配置身份）"
+    );
+
+    // 非 transcript kind：events 的 actor 位不动（恒 "agent"）
+    b.capture(CaptureEvent {
+        kind: "hook".into(),
+        payload: serde_json::json!({"tool": "mem_capture"}),
+    })
+    .await
+    .unwrap();
+    let events = lt.store.list_recent_events(10).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|(_, kind, actor, _)| kind == "hook" && actor == "agent"),
+        "actor 位不动（owner 与 actor 正交，现状锁）：{events:?}"
     );
 }

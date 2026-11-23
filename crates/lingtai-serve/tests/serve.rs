@@ -64,6 +64,7 @@ fn test_state(dir: &Path) -> AppState {
     let backend = Arc::new(DirectBackend {
         lt: lt.clone(),
         default_scope: "personal:hjx".into(),
+        owner: "default".into(),
     });
     AppState {
         lt,
@@ -1580,6 +1581,7 @@ fn ui_state(dir: &Path) -> (Arc<Lingtai>, axum::Router) {
     let backend = Arc::new(DirectBackend {
         lt: lt.clone(),
         default_scope: "personal:hjx".into(),
+        owner: "default".into(),
     });
     let app = build_router(AppState {
         lt: lt.clone(),
@@ -2304,6 +2306,7 @@ fn state_with_embedder(dir: &Path, embedder: Option<Embedder>) -> (Arc<Lingtai>,
     let backend = Arc::new(DirectBackend {
         lt: lt.clone(),
         default_scope: "personal:hjx".into(),
+        owner: "default".into(),
     });
     let app = build_router(AppState {
         lt: lt.clone(),
@@ -3136,6 +3139,7 @@ async fn patch_and_status_guard_archived_atomically() {
     let backend = Arc::new(DirectBackend {
         lt: lt.clone(),
         default_scope: "personal:hjx".into(),
+        owner: "default".into(),
     });
     let app = build_router(AppState {
         lt: lt.clone(),

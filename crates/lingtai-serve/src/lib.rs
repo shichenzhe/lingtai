@@ -1171,6 +1171,18 @@ fn dream_default_scope(cfg: &ServeConfig) -> String {
     format!("personal:{}", cfg.dream.default_user)
 }
 
+/// serve 侧 direct 面操作者身份（M41，Task 3）：`[dream] default_user`——
+/// `run()` 组装 `AppState` 时注入 `DirectBackend.owner`（直连 `/mcp` 的
+/// mem_capture transcript owner 位；actor 位不动恒 "agent"）。与
+/// [`dream_default_scope`] **同键同源**（单真相：缺省写点
+/// `personal:<default_user>` 与 transcript 采集 owner `<default_user>` 必属
+/// 同一操作者——配置声明式 trusted-operator，单用户便利不破）；缺省
+/// "default" 现状零漂移（M18 起该面无身份传播恒 "default"，跨租户对称性
+/// 递延到本任务收口）。
+fn dream_owner(cfg: &ServeConfig) -> String {
+    cfg.dream.default_user.clone()
+}
+
 /// 查询改写接线（M17，`[search] query_rewrite` + `[llm.chat]` 双重闸，
 /// 由 [`run`] 在 `set_rrf_k` 之后调用；独立成函数以便矩阵测试）：开关
 /// 开且 chat 在场才注入 [`Lingtai::set_query_rewriter`]；chat 缺失单次
@@ -1337,6 +1349,12 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     let backend = Arc::new(DirectBackend {
         lt: Arc::clone(&lt),
         default_scope: default_scope.clone(),
+        // M41（Task 3）：direct 面操作者身份——mem_capture 的 transcript
+        // owner 接同键 [dream] default_user（与 default_scope 同源单真相：
+        // 写点 personal:<default_user> 与采集 owner=<default_user> 必属
+        // 同一操作者）；actor 位不动（恒 "agent"）。缺省 "default" 现状
+        // 零漂移（M18 起该面恒 "default"）。
+        owner: dream_owner(&cfg),
     });
     let state = AppState {
         lt,
@@ -1509,6 +1527,19 @@ mod tests {
         // default_user="accept" 部署：缺省写点随 encode 落点走 personal:accept
         let cfg = parse_cfg("[dream]\ndefault_user = \"accept\"\n");
         assert_eq!(dream_default_scope(&cfg), "personal:accept");
+    }
+
+    /// M41（Task 3）：direct 面操作者身份同键同源——`dream_owner` 与
+    /// [`dream_default_scope`] 均派生 `[dream] default_user`（写点与采集
+    /// owner 同一操作者）；缺省 "default" 现状零漂移（M18 起该面恒
+    /// "default"），accept 部署 owner=accept（跨租户对称性）。
+    #[test]
+    fn dream_owner_follows_dream_default_user() {
+        // 缺省形态锁
+        assert_eq!(dream_owner(&ServeConfig::default()), "default");
+        // default_user="accept" 部署：direct 面 mem_capture 的 owner 位
+        let cfg = parse_cfg("[dream]\ndefault_user = \"accept\"\n");
+        assert_eq!(dream_owner(&cfg), "accept");
     }
 
     /// M16（spec §12.12-5）：`[storage.postgres] bm25_backend`——缺省
@@ -2496,6 +2527,7 @@ mod tests {
             let backend = Arc::new(DirectBackend {
                 lt: Arc::clone(&lt),
                 default_scope: "personal:default".into(),
+                owner: "default".into(),
             });
             let app = build_router(AppState {
                 lt: Arc::clone(&lt),

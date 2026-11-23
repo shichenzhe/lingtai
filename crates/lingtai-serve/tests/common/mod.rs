@@ -20,6 +20,7 @@ pub(crate) fn authed_test_app(dir: &Path, bootstrap_token: &str) -> (axum::Route
     let backend = Arc::new(DirectBackend {
         lt: Arc::clone(&lt),
         default_scope: "personal:default".into(),
+        owner: "default".into(),
     });
     let state = AppState {
         lt: Arc::clone(&lt),

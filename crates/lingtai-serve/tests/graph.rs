@@ -74,6 +74,7 @@ fn graph_state(dir: &Path) -> AppState {
     let backend = Arc::new(DirectBackend {
         lt: lt.clone(),
         default_scope: "personal:default".into(),
+        owner: "default".into(),
     });
     AppState {
         lt,

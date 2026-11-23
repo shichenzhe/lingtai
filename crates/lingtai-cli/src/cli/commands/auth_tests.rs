@@ -39,6 +39,7 @@ fn spawn_authed_serve(rt: &tokio::runtime::Runtime, data: &Path) -> String {
         let backend = Arc::new(DirectBackend {
             lt: Arc::clone(&lt),
             default_scope: "personal:default".into(),
+            owner: "default".into(),
         });
         let app = build_router_with_auth(
             AppState {

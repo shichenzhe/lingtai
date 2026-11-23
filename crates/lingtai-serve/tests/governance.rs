@@ -63,6 +63,7 @@ fn state_with_gate(dir: &Path, patterns: &[&str]) -> AppState {
     let backend = Arc::new(DirectBackend {
         lt: lt.clone(),
         default_scope: "personal:hjx".into(),
+        owner: "default".into(),
     });
     let cfg = GovernanceCfg {
         require_approval: patterns.iter().map(|s| s.to_string()).collect(),

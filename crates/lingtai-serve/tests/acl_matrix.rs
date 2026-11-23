@@ -82,6 +82,7 @@ async fn seeded_state(dir: &Path) -> AppState {
     let backend = Arc::new(DirectBackend {
         lt: lt.clone(),
         default_scope: "team:x".into(),
+        owner: "default".into(),
     });
     AppState {
         lt,
@@ -846,6 +847,7 @@ async fn actor_header_still_effective_in_no_auth_mode() {
     let backend = Arc::new(DirectBackend {
         lt: lt.clone(),
         default_scope: "personal:hjx".into(),
+        owner: "default".into(),
     });
     let app = build_router(AppState {
         lt,

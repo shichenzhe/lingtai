@@ -63,6 +63,7 @@ fn test_state(dir: &Path) -> AppState {
     let backend = Arc::new(DirectBackend {
         lt: lt.clone(),
         default_scope: "personal:hjx".into(),
+        owner: "default".into(),
     });
     AppState {
         lt,
