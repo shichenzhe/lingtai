@@ -14,6 +14,7 @@ pub mod auth;
 pub mod backup;
 pub mod dream_sched;
 pub mod governance;
+pub mod ingest_sched;
 pub mod l0;
 pub mod ui;
 
@@ -49,6 +50,28 @@ pub struct ServeConfig {
     /// 生成物配置（M13-TB，spec §12.9-2；整段可缺省 = 缺省值）。
     /// 字段名 `r#gen`（`gen` 是 Rust 2024 保留字）；TOML 节名 `gen`。
     pub r#gen: GenCfg,
+    /// 增量采集配置（`[ingest]`，spec 2026-11-23 §7；整段可缺省 = 缺省值）。
+    pub ingest: IngestCfg,
+}
+
+/// 增量采集配置（`[ingest]`，spec 2026-11-23 §7）：定时扫描各 Agent 的
+/// session 存储，静默后捕获新会话（ingest_sched 消费）。`agents` 空 =
+/// 不 spawn 调度（控制意图明确——与 dream `schedule_secs=0` 同语义）。
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct IngestCfg {
+    /// 启用的 adapter 名（agent wire 值；registry 按名解析，未知名 warn 跳过）。
+    pub agents: Vec<String>,
+    /// 扫描间隔（秒）；钳 ≥1。
+    pub interval_secs: u64,
+    /// 会话静默判定（秒）：文件 mtime 距今超过该值才算写完（进行中不采）。
+    pub quiet_secs: u64,
+}
+
+impl Default for IngestCfg {
+    fn default() -> Self {
+        Self { agents: vec![], interval_secs: 300, quiet_secs: 120 }
+    }
 }
 
 /// `[auth]` 段存在性探测（M15，R-M15-3）：段内键值形态被
@@ -1379,6 +1402,7 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     };
     let lt_for_backup = Arc::clone(&state.lt);
     dream_sched::spawn_dream_scheduler(state.clone(), &cfg);
+    ingest_sched::spawn_ingest_scheduler(state.clone(), &cfg);
     let app = build_router_with_identities(state, identities);
 
     let listener = tokio::net::TcpListener::bind(&cfg.server.bind)

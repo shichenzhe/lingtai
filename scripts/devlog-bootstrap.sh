@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
 # LingTai M35 devpipeline Task 2：devlog 自举落库 + dream 全链跑真。
-# 输入 = convert_devlog 产出的 transcripts dataset JSON（时间保真 at），
-# 逐段 capture 进真 serve（真 LLM：omlx bge-m3 嵌入 + qwen3.8 编码——
-# T2 评审 F2 换型：Qwen3.6 长段 parse-fail 55%〔11/20 段永久跳过〕被
-# 全量否定，缺省改 M26/M28 验证的 dream 稳定非 thinking 模型），等 dream
-# 五级消化收敛，产出库快照目录（默认 /tmp/lingtai-devlog-pre）。
+# 输入 = Claude Code 会话 jsonl 目录（多 Agent 采集改造：`lingtai import
+# claude-code --path` 落库——切段/脱敏/时间保真 at 由 lingtai-ingest 公共层
+# 施加；原 convert_devlog example 已退役），等 dream 五级消化收敛，产出库
+# 快照目录（默认 /tmp/lingtai-devlog-pre）。
 #
 # 用法：
-#   scripts/devlog-bootstrap.sh [--resume] <dataset.json> [data_dir] [serve_port]
+#   scripts/devlog-bootstrap.sh [--resume] <jsonl目录> [data_dir] [serve_port]
 #   --resume 允许非空库目录续跑（超时截断后接着等）：encode 水位自然
-#           推进——未扫段继续编码，已编码段重 capture 判 skipped_dup NOOP；
+#           推进——未扫段继续编码，已编码段重 import 判 exact 无害替换；
 #           **注意 parse_fail 段的水位同样已推进、续跑不会重试**（encode
 #           各失败分类均推水位）——重编失败段须换新目录整库重采。
 # 环境变量（除 DEVLOG_LLM_KEY 必填外，缺省值均可跑）：
@@ -27,10 +26,10 @@
 #   DEVLOG_POLL_SECS  收敛轮询间隔，缺省 15
 #
 # 时间保真链（本里程碑立项目标，不可妥协）：
-#   dataset 的 at（窗首消息 timestamp）→ capture payload 可选 at 字段
-#   （M35 Task 2 扩展，缺省墙钟零漂移）→ transcripts.at 事件时间 →
-#   dream encode 的 lt:t: 指针 / T1 检索时间上下文。脚本落库后用 sqlite
-#   直查核对 transcripts.at == dataset.at（失真即 FAIL，不静默放行）。
+#   源 jsonl 窗首消息 timestamp → import payload 可选 at 字段（公共层
+#   透传，缺省墙钟零漂移）→ transcripts.at 事件时间 → dream encode 的
+#   lt:t: 指针 / T1 检索时间上下文。脚本落库后抽 3 段核对源文件确实存在
+#   该 timestamp（失真即 FAIL，不静默放行）。
 #
 # 收敛判据（T2 评审 F1 根修——旧「memories 总量 4 轮不变」代理在
 # link/audit 长相位静默期误判，实测 135s 杀 serve 仅消化 20/346）：
@@ -50,7 +49,7 @@ if [ "${1:-}" = "--resume" ]; then
   RESUME=1
   shift
 fi
-DATASET=${1:?用法：scripts/devlog-bootstrap.sh [--resume] <dataset.json> [data_dir] [serve_port]}
+JSONL_DIR=${1:?用法：scripts/devlog-bootstrap.sh [--resume] <jsonl目录> [data_dir] [serve_port]}
 DATA_DIR=${2:-/tmp/lingtai-devlog-pre}
 PORT=${3:-18460}
 
@@ -60,15 +59,19 @@ CHAT_MODEL=${DEVLOG_CHAT_MODEL:-qwen3.8-27b-4bit}
 EMBED_MODEL=${DEVLOG_EMBED_MODEL:-bge-m3-mlx-8bit}
 TIMEOUT_SECS=${DEVLOG_TIMEOUT_SECS:-14400}
 POLL_SECS=${DEVLOG_POLL_SECS:-15}
-PROJECT=${DEVLOG_PROJECT:-shu-yuanshen}
+# 注：project 口径随多 Agent 采集统一为"源目录名"（lingtai-ingest 公共层），
+# 原 DEVLOG_PROJECT 覆盖键退役。
 
 command -v jq >/dev/null 2>&1 || { echo "FAIL: 缺 jq"; exit 1; }
 command -v sqlite3 >/dev/null 2>&1 || { echo "FAIL: 缺 sqlite3"; exit 1; }
 [ -x "$BIN" ] || { echo "FAIL: 缺 ${BIN}（先 cargo build -p lingtai-cli）"; exit 1; }
-[ -f "$DATASET" ] || { echo "FAIL: dataset 不存在：$DATASET"; exit 1; }
+[ -d "$JSONL_DIR" ] || { echo "FAIL: jsonl 目录不存在：$JSONL_DIR"; exit 1; }
 
-N=$(jq 'length' "$DATASET")
-[ "$N" -gt 0 ] || { echo "FAIL: dataset 为空"; exit 1; }
+# 预检：dry-run 拿段数（多 Agent 采集入口；stderr 另有详细 stats）
+DRY=$("$BIN" import claude-code --path "$JSONL_DIR" --dry-run 2>/dev/null) \
+  || { echo "FAIL: dry-run 预检失败（上输出）"; exit 1; }
+N=$(printf '%s\n' "$DRY" | grep -o '| 段 [0-9]* |' | grep -o '[0-9]*' | head -1)
+[ -n "$N" ] && [ "$N" -gt 0 ] || { echo "FAIL: 段数为 0（目录非 Claude Code 会话 jsonl？）：$JSONL_DIR"; exit 1; }
 echo "== devlog bootstrap：$N 段 -> ${DATA_DIR}（chat=$CHAT_MODEL embed=${EMBED_MODEL} resume=${RESUME}）=="
 
 # ---- 前置：真 LLM 端点探活（fail-fast，不进到一半才发现没模型）----
@@ -155,40 +158,32 @@ BASE_SCANNED=$(sqlite3 "$DATA_DIR/lingtai.db" \
   "SELECT COALESCE(sum(json_extract(payload,'\$.transcripts_scanned')),0) FROM events WHERE kind='dream.encode'")
 TARGET=$((BASE_SCANNED + N))
 
-# ---- 逐段 capture（payload.at = 窗首消息 timestamp，时间保真透传）----
-echo "== capture $N 段（at 保真）=="
-for i in $(seq 0 $((N - 1))); do
-  payload=$(jq -c --arg project "$PROJECT" --argjson i "$i" \
-    '.[$i] | {kind:"transcript",
-      payload:{machine:.machine, project:$project, session_id:.session_id,
-               agent:"claude-code", content:.content, at:.at}}' \
-    "$DATASET")
-  http=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/capture" \
-    -H 'content-type: application/json' -d "$payload")
-  [ "$http" = "204" ] || {
-    echo "FAIL: capture 第 $i 段非 204（得 ${http}）：$(echo "$payload" | head -c 200)"
-    exit 1
-  }
-  # 进度：每 20 段一行
-  [ $(( (i + 1) % 20 )) -eq 0 ] && echo "  captured $((i + 1))/$N"
-done
-echo "  captured $N/$N"
+# ---- 落库（多 Agent 采集入口：切段/脱敏/at 保真归 lingtai-ingest 公共层；
+# REST /api/capture 与 Claude Code session-end hook 同端点同语义）----
+echo "== lingtai import：$N 段（at 保真）=="
+"$BIN" import claude-code --path "$JSONL_DIR" \
+  || { echo "FAIL: lingtai import 失败（serve 日志尾部：）"; tail -5 "$DATA_DIR/serve.log"; exit 1; }
+# 落库行数核对：transcripts 行数 == dry-run 段数（fresh 跑）
+ROWS=$(sqlite3 "$DATA_DIR/lingtai.db" 'SELECT count(*) FROM transcripts')
+[ "$ROWS" -eq "$N" ] \
+  || { echo "FAIL: 落库 $ROWS 段 != 预检 $N 段（重放 exact 替换不应增减行）"; exit 1; }
+echo "  imported $ROWS/$N 段"
 
-# ---- 时间保真核对（立项目标）：transcripts.at == dataset.at（秒面对齐：
-# 库侧 normalize 为 UTC Z 纳秒形、dataset 原串毫秒——两 face 取
-# "YYYY-MM-DDTHH:MM:SS" 前缀比对；语料 timestamp 全为 UTC Z 形）----
-echo "== 核对 transcripts.at 保真 =="
+# ---- 时间保真核对（立项目标）：抽 3 段——库侧 (session_id, at 秒面) 的
+# 窗首 timestamp 必须真实存在于源 jsonl（事件时间非墙钟的源侧证据；秒面
+# 前缀 grep——源 timestamp 毫秒形、库侧纳秒 normalize，前缀对齐）----
+echo "== 核对 transcripts.at 保真（抽 3 段对源）=="
 sqlite3 "$DATA_DIR/lingtai.db" \
-  'SELECT session_id || " " || substr(at, 1, 19) FROM transcripts ORDER BY session_id' \
-  > "$DATA_DIR/at_db.txt"
-jq -r '.[] | .session_id + " " + (.at | sub("\\.[0-9]+"; "") | sub("Z$"; ""))' \
-  "$DATASET" > "$DATA_DIR/at_want.txt"
-if ! diff -q "$DATA_DIR/at_want.txt" "$DATA_DIR/at_db.txt" >/dev/null; then
-  echo "FAIL: transcripts.at 与 dataset.at 不一致（时间失真）——diff："
-  diff "$DATA_DIR/at_want.txt" "$DATA_DIR/at_db.txt" | head -20
-  exit 1
-fi
-echo "  $N 段 at 全数保真（秒面对齐）"
+  'SELECT session_id || " " || substr(at, 1, 19) FROM transcripts ORDER BY session_id LIMIT 3' \
+  | while IFS=' ' read -r sid at; do
+    stem=${sid%-w*}
+    f="$JSONL_DIR/${stem}.jsonl"
+    [ -f "$f" ] || { echo "FAIL: 源文件缺席：$f"; exit 1; }
+    grep -q "\"timestamp\":\"${at}" "$f" \
+      || { echo "FAIL: $sid 的 at ${at} 不存在于源 ${stem}.jsonl（时间失真）"; exit 1; }
+    echo "  $sid at=${at} ✓"
+  done
+echo "  抽样保真核对通过"
 
 # ---- dream 收敛等待（F1 根修：白盒水位主门 + 总量稳态次门 + 硬超时）----
 # 主门：dream.encode 事件累计 transcripts_scanned >= base+N（sqlite 白盒

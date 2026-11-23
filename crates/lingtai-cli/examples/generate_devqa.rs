@@ -45,7 +45,7 @@
 //!   陷阱——R-M19-6 降级面，能在生成侧拦就不留给 eval）、temporal 类
 //!   answer 无时间表述、重复 q。
 //! - **脱敏复核**：所有派生输出（q+answer）过凭据形态正则组（与
-//!   convert_devlog 同清单：omlx key / sk- / Bearer / DSN 密码 / PAT /
+//!   lingtai-ingest extract 同清单：omlx key / sk- / Bearer / DSN 密码 / PAT /
 //!   AKIA / JWT）——语料虽经采集侧脱敏，派生层再扫一遍，命中即丢该对
 //!   （不替换不过滤，宁少勿漏）。
 //!
@@ -274,7 +274,7 @@ fn subset_counts(queries: &[QueryOut]) -> Vec<(String, usize)> {
         .collect()
 }
 
-// ---- 脱敏复核（检测面；规则清单与 convert_devlog 对齐） ----
+// ---- 脱敏复核（检测面；规则清单与 lingtai-ingest extract 对齐） ----
 
 /// 派生输出的凭据形态检测（**只检测不替换**——生成器不修数据，命中即
 /// 丢该对计数；语料采集侧已 scrub 过一遍，这里是复核层）。

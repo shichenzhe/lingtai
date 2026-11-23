@@ -128,6 +128,24 @@ pub enum Command {
         #[arg(long, default_value_t = 32)]
         batch: usize,
     },
+    /// Agent session 历史导入（多 Agent 采集，spec 2026-11-23；--dry-run 只打印摘要）
+    Import {
+        /// Agent 名（claude-code / pi / opencode / codex / gemini-cli / cursor / trae；
+        ///   qoder 等其余注册名暂未支持）
+        agent: String,
+        /// 覆盖默认扫描根（缺省用该 Agent 实测默认根中存在者）
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// 只导入文件 mtime 晚于该 RFC3339 时间的会话
+        #[arg(long)]
+        since: Option<String>,
+        /// 至多导入的会话文件数
+        #[arg(long)]
+        limit: Option<usize>,
+        /// 只打印摘要，不发送任何请求
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// auto memory 目录跨机双向同步（push 文件变更 / pull 服务端更新）
     Watch {
         /// 同步目录（缺省取 [client] memory_dir；两者皆空报错）
