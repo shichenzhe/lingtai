@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# LingTai 全量验证固化脚本（M42 Task 4——M35 以来散落验证命令的单一
+# 标准入口）：workspace 双 DSN 测试 + example 单测 + clippy + fmt 四段，
+# 全绿输出 ALL PASS、退出码 0；任一段失败 fail-fast 立即退出且信息带
+# 段落名（沿 accept 脚本骨架风格）。
+#
+# 日志与退出标记（T2 concern 3 教训——后台跑静默终止难察觉）：输出全程
+# tee 进日志文件（缺省 target/test-all.log，env LINGTAI_TEST_ALL_LOG 可
+# 覆盖路径），结束时打显式 `== test-all EXIT rc=N ==` 标记行（stdout +
+# 日志双落；SIGINT/SIGTERM 也打标记后退出）——日志尾无 EXIT 行 = 进程
+# 被静默终止（SIGKILL / OOM），须排查而不是当成功。
+#
+# 口径钉死（T2 评审 Info-1，本脚本选 --all-targets）：段 1 用
+# `cargo test --workspace --all-targets`（993/0/34 基线，M42-T2 评审实测
+# ——example 单测 36 个一并执行）；plain `cargo test --workspace`
+# 是 957/0/34 口径（不含 example 目标——cargo 对 example 目标裸 test 只
+# 编译不执行，M19 教训）。M42 小件池全落地后本仓基线为 997/0/34（T3
+# serve 钉死 +1、T4 seed 校验 +3）。段 2 仍独立跑 `--examples`——教训
+# 的显式提醒段 + 双保险（即使有人日后把段 1 改回 plain，example 单测
+# 仍进门）。
+#
+# 双 DSN 缺省值（本机双容器矩阵，colima dev profile）可 env 覆盖——沿
+# 既有环境变量名，已 export 的值优先：
+#   LINGTAI_TEST_PG_DSN        缺省 pgvector @15432（tantivy 逃生舱路径）
+#   LINGTAI_TEST_PGSEARCH_DSN  缺省 paradedb @15433（pg_search 主路径）
+#   LINGTAI_TEST_AGE_DSN       缺省 AGE @15434（图引擎）
+#   LINGTAI_TEST_NEO4J_URI     缺省 neo4j @17687（Bolt）
+# 注意：
+#   1. 容器未起时对应 PG/图用例**静默降级**（skip-warn 只跑 sqlite，
+#      测试数不变）——全段过 ≠ 双后端真跑了；跑前确认容器活着
+#      （docker --context colima-dev ps，四容器 15432/15433/15434/17687）。
+#   2. LINGTAI_TEST_PG_RESTORE_DSN 勿配只读用户（lingtai_ro 会在快照
+#      restore 用例 42501 红，T2 评审 Info-2）——不配即从主 DSN 派生
+#      owner 用户，缺省即可，无需设置。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+command -v cargo >/dev/null 2>&1 \
+  || { echo "FAIL(准备): 缺 cargo（rust 工具链未装/不在 PATH）"; exit 1; }
+
+LOG="${LINGTAI_TEST_ALL_LOG:-target/test-all.log}"
+mkdir -p "$(dirname "$LOG")"
+: > "$LOG"
+
+# 显式标记行：stdout + 日志双落（EXIT 标记是后台静默终止的探测面）
+mark() {
+  echo "== test-all $* ==" | tee -a "$LOG"
+}
+
+# 段执行器：命令输出 tee 进日志（pipefail 传播失败 → fail-fast 带段名）
+seg() { # $1=段名 $2..=命令
+  local name=$1; shift
+  "$@" 2>&1 | tee -a "$LOG" \
+    || { mark "FAIL($name) —— 完整输出见 $LOG"; exit 1; }
+}
+
+trap 'rc=$?; mark "EXIT rc=$rc (log: $LOG)"' EXIT
+trap 'mark "INTERRUPTED (SIGINT)"; exit 130' INT
+trap 'mark "TERMINATED (SIGTERM)"; exit 143' TERM
+
+# 双 DSN 缺省（:= 未设或为空才落缺省——env 已 export 的覆盖值优先）
+: "${LINGTAI_TEST_PG_DSN:=postgres://lingtai:lingtai@127.0.0.1:15432/lingtai_test}"
+: "${LINGTAI_TEST_PGSEARCH_DSN:=postgres://lingtai:lingtai@127.0.0.1:15433/lingtai_test}"
+: "${LINGTAI_TEST_AGE_DSN:=postgres://lingtai:lingtai@127.0.0.1:15434/lingtai_test}"
+: "${LINGTAI_TEST_NEO4J_URI:=neo4j://neo4j:lingtai-neo4j@127.0.0.1:17687}"
+export LINGTAI_TEST_PG_DSN LINGTAI_TEST_PGSEARCH_DSN LINGTAI_TEST_AGE_DSN LINGTAI_TEST_NEO4J_URI
+
+echo "== 1) workspace 测试（双 DSN：PG 15432 / PGSEARCH 15433 / AGE 15434 / NEO4J 17687；--all-targets 口径）==" | tee -a "$LOG"
+seg "1 workspace" cargo test --workspace --all-targets
+
+echo "== 2) example 单测（--examples 独立段——plain workspace 不跑 example 单测，M19 教训）==" | tee -a "$LOG"
+seg "2 examples" cargo test -p lingtai-cli --examples
+
+echo "== 3) clippy（--workspace --all-targets，-D warnings）==" | tee -a "$LOG"
+seg "3 clippy" cargo clippy --workspace --all-targets -- -D warnings
+
+echo "== 4) fmt --check ==" | tee -a "$LOG"
+seg "4 fmt" cargo fmt --all -- --check
+
+mark "ALL PASS"

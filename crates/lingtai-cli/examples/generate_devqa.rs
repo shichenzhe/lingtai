@@ -11,7 +11,10 @@
 //!
 //! 1. **seed 透传**：`/tmp/devqa-seed.json`（40 条手工台账/spec 事实，
 //!    `[{q,answer,subset}]`）直接进 queries（q/answer/subset 原样）；
-//!    gold 由**确定性词面匹配**从库内记忆定位（标识符 + CJK 二元组打分
+//!    M42 起先过**透传门**（R-M42-2 收紧：q 无 ASCII 冒号——tantivy
+//!    `字段:值` 400 陷阱 + q/answer 脱敏复扫，命中即丢 + stderr 计数
+//!    不静默——坏 seed 生成期即拦，不透传到 eval 撞 400）；gold 由
+//!    **确定性词面匹配**从库内记忆定位（标识符 + CJK 二元组打分
 //!    ——seed 事实源于本项目开发会话，语料记忆即其事实源；零命中的
 //!    seed 丢弃 + stderr 计数，不挂悬空 gold）。
 //! 2. **LLM 派生**：sqlite 直读库内记忆（owner=default 单库，无需 serve），
@@ -495,6 +498,86 @@ fn seed_gold(seed: &SeedQ, rows: &[MemRow]) -> Vec<String> {
         .take(SEED_GOLD_CAP)
         .map(|(_, r)| r.id.clone())
         .collect()
+}
+
+/// seed 透传门的拦截分类（stderr 文案与 [`SeedStats`] 计数键，M42 Task 4）。
+#[derive(Debug, PartialEq)]
+enum SeedReject {
+    /// q 含 ASCII 冒号——tantivy `字段:值` 解析陷阱（eval 侧 HTTP 400 的
+    /// 确定来源，R-M19-6；派生面同款拦截见 [`Skip::SyntaxTrap`]——seed
+    /// 透传原先绕过，R-M42-2 收紧后生成期即拦）。
+    Syntax,
+    /// q/answer 命中凭据形态（附规则名，与派生 `redact:{name}` 同款溯源
+    /// ——语料采集侧 scrub 是第一道，这里是 seed 手工台账的复核道）。
+    Redact(&'static str),
+}
+
+impl SeedReject {
+    fn key(&self) -> String {
+        match self {
+            SeedReject::Syntax => "syntax".to_string(),
+            SeedReject::Redact(name) => format!("redact:{name}"),
+        }
+    }
+}
+
+/// seed 透传统计（三类丢弃面各自计数——与派生 skip 同款不静默）。
+#[derive(Debug, Default, PartialEq)]
+struct SeedStats {
+    kept: usize,
+    no_gold: usize,
+    syntax: usize,
+    redact: usize,
+}
+
+/// seed 单条的透传门（R-M42-2 收紧面）：① q 含 ASCII 冒号 → [`SeedReject::Syntax`]
+/// ② q/answer 命中凭据正则（[`redact_hit`] 同清单）→ [`SeedReject::Redact`]。
+/// 窄于派生校验 [`validate_derived`]：只拦确定 400 面（ASCII 冒号）与凭据
+/// 面，半角括号/引号等 QueryParser 保留符号不拦——seed 是手工台账，措辞
+/// 形态比 LLM 输出可控；全角「：」不触发，无碍中文问句。
+fn seed_reject(seed: &SeedQ) -> Option<SeedReject> {
+    if seed.q.contains(':') {
+        return Some(SeedReject::Syntax);
+    }
+    redact_hit(&seed.q)
+        .or_else(|| redact_hit(&seed.answer))
+        .map(SeedReject::Redact)
+}
+
+/// seed 透传主路径（M42 Task 4 起 = 校验 + 定位两道门）：每条先过
+/// [`seed_reject`]（命中即丢 + stderr 逐条计数，不静默——坏 seed 生成期
+/// 即拦，不透传到 eval 撞 400）；过门的再走词面 gold 定位（零命中丢弃 +
+/// 计数，M35 的 39/40 kept 口径不变——新门是**额外**拦截面）。kept 条目
+/// q/answer/subset 原样透传。
+fn seed_queries(seeds: &[SeedQ], rows: &[MemRow]) -> (Vec<QueryOut>, SeedStats) {
+    let mut out = Vec::new();
+    let mut st = SeedStats::default();
+    for s in seeds {
+        // 前 40 字的截断形态（stderr 报告面——长问题不刷屏，前缀可 grep）
+        let head: String = s.q.chars().take(40).collect();
+        if let Some(reason) = seed_reject(s) {
+            match reason {
+                SeedReject::Syntax => st.syntax += 1,
+                SeedReject::Redact(_) => st.redact += 1,
+            }
+            eprintln!("seed skipped ({}): {head}", reason.key());
+            continue;
+        }
+        let gold = seed_gold(s, rows);
+        if gold.is_empty() {
+            st.no_gold += 1;
+            eprintln!("seed dropped (no corpus gold): {head}");
+            continue;
+        }
+        st.kept += 1;
+        out.push(QueryOut {
+            q: s.q.clone(),
+            gold,
+            answer: Some(s.answer.clone()),
+            subset: s.subset.clone(),
+        });
+    }
+    (out, st)
 }
 
 // ---- 派生候选选择（确定性：无随机源，可对同库重放） ----
@@ -986,27 +1069,16 @@ fn main() -> Result<()> {
     let mut queries: Vec<QueryOut> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    // ---- seed 透传 ----
+    // ---- seed 透传（M42 Task 4 起：语法/脱敏门 + 词面 gold 两道）----
     let seed_raw = std::fs::read_to_string(&args[2])
         .with_context(|| format!("读取 seed 文件失败：{}", args[2]))?;
     let seeds: Vec<SeedQ> = serde_json::from_str(&seed_raw)
         .with_context(|| format!("解析 seed 文件失败（{}）", args[2]))?;
-    let mut seed_dropped = 0usize;
-    for s in &seeds {
-        let gold = seed_gold(s, &rows);
-        if gold.is_empty() {
-            seed_dropped += 1;
-            eprintln!("seed dropped (no corpus gold): {}", s.q);
-            continue;
-        }
-        seen.insert(s.q.trim().to_string());
-        queries.push(QueryOut {
-            q: s.q.clone(),
-            gold,
-            answer: Some(s.answer.clone()),
-            subset: s.subset.clone(),
-        });
+    let (seed_qs, seed_stats) = seed_queries(&seeds, &rows);
+    for q in &seed_qs {
+        seen.insert(q.q.trim().to_string());
     }
+    queries.extend(seed_qs);
 
     // ---- LLM 派生 ----
     let mut temporal_stats = DeriveStats::default();
@@ -1166,10 +1238,12 @@ fn main() -> Result<()> {
 
     // ---- stderr 汇总（stdout 不占——数据通道纪律） ----
     eprintln!(
-        "seed: {}/{} kept ({} dropped, no corpus gold)",
-        seeds.len() - seed_dropped,
+        "seed: {}/{} kept (dropped: no-gold {}, syntax {}, redact {})",
+        seed_stats.kept,
         seeds.len(),
-        seed_dropped
+        seed_stats.no_gold,
+        seed_stats.syntax,
+        seed_stats.redact
     );
     for (name, st) in [
         (SUBSET_TEMPORAL, &temporal_stats),
@@ -1512,6 +1586,107 @@ mod tests {
             subset: "fact".to_string(),
         };
         assert!(seed_gold(&seed, &rows).is_empty());
+    }
+
+    // ---- M42 Task 4：seed 透传校验（R-M42-2 收紧面）----
+
+    /// 语法门：q 含 ASCII 冒号的 seed 拦 + 计数（tantivy `字段:值` 解析
+    /// 陷阱——收紧前透传会在 eval 撞 HTTP 400，收紧后生成期即拦）；好
+    /// seed 照常透传（q/answer/subset 原样 + gold 词面定位照常）。
+    #[test]
+    fn seed_queries_rejects_colon_seed_and_passes_good() {
+        let rows = vec![row(
+            "m1",
+            "active",
+            Some("Hybrid Recall 缺省"),
+            "hybrid_recall 缺省值为 30，经 A 组实证背书，上限钳制 200。",
+        )];
+        let seeds = vec![
+            SeedQ {
+                q: "lt:t: 指针由哪几段构成？".to_string(),
+                answer: "机器与日期与会话".to_string(),
+                subset: "fact".to_string(),
+            },
+            SeedQ {
+                q: "hybrid_recall 的缺省值是多少？".to_string(),
+                answer: "30".to_string(),
+                subset: "fact".to_string(),
+            },
+        ];
+        let (qs, st) = seed_queries(&seeds, &rows);
+        assert_eq!(
+            st,
+            SeedStats {
+                kept: 1,
+                no_gold: 0,
+                syntax: 1,
+                redact: 0
+            }
+        );
+        assert_eq!(qs.len(), 1, "坏 seed 拦下、好 seed 照常透传");
+        assert_eq!(qs[0].q, "hybrid_recall 的缺省值是多少？");
+        assert_eq!(qs[0].answer.as_deref(), Some("30"));
+        assert_eq!(qs[0].subset, "fact");
+        assert!(!qs[0].gold.is_empty(), "gold 词面定位照常（非空）");
+    }
+
+    /// 脱敏门：凭据进 answer（omlx key）或 q（sk- 形态 API key——不带
+    /// 冒号，隔离语法门单测 redact 面）的 seed 都拦 + 计数——派生输出
+    /// 同款复扫面，seed 手工台账的复核道。（q 含 DSN 密码的形态必含
+    /// 冒号，先撞语法门——同样被拦，计数归 syntax。）
+    #[test]
+    fn seed_queries_rejects_credential_seed_in_answer_or_q() {
+        let rows = vec![row(
+            "m1",
+            "active",
+            None,
+            "推理端点与鉴权管理的事实记载：密钥轮换、配置与告警渠道。",
+        )];
+        let seeds = vec![
+            SeedQ {
+                q: "omlx 端点的密钥是什么？".to_string(),
+                answer: "hd123*pos".to_string(),
+                subset: "fact".to_string(),
+            },
+            SeedQ {
+                q: "密钥 sk-abc123def456ghi 是哪个服务的？".to_string(),
+                answer: "某推理服务".to_string(),
+                subset: "fact".to_string(),
+            },
+        ];
+        let (qs, st) = seed_queries(&seeds, &rows);
+        assert_eq!(st.redact, 2, "answer 与 q 两侧的凭据都拦");
+        assert_eq!(st.kept, 0);
+        assert!(qs.is_empty());
+    }
+
+    /// 门序与既有语义：syntax 门在 gold 定位之前（坏形态 seed 计入拦截
+    /// 面，不误记 no-gold）；过门的好形态 seed 零命中仍走既有丢弃语义
+    ///（M35 的 39/40 kept 口径不变——新校验是**额外**拦截面）。
+    #[test]
+    fn seed_queries_gate_precedes_gold_and_no_gold_semantics_kept() {
+        let rows = vec![row(
+            "m1",
+            "active",
+            None,
+            "另一码事的备份归档素材，与提问毫无交集。",
+        )];
+        let seeds = vec![
+            SeedQ {
+                q: "含冒号但库内零命中: 的问题？".to_string(),
+                answer: "某答案".to_string(),
+                subset: "fact".to_string(),
+            },
+            SeedQ {
+                q: "完全无关的好问题？".to_string(),
+                answer: "某答案".to_string(),
+                subset: "fact".to_string(),
+            },
+        ];
+        let (qs, st) = seed_queries(&seeds, &rows);
+        assert_eq!(st.syntax, 1, "冒号门先行——零命中不稀释拦截面计数");
+        assert_eq!(st.no_gold, 1, "好形态零命中仍走既有丢弃语义");
+        assert!(qs.is_empty());
     }
 
     // ---- 输出格式 ----

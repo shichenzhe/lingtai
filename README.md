@@ -735,7 +735,7 @@ lingtai eval --dataset-file <out.json> --k 3,5 --json
 - **LOCOMO**（ACL 2024）：官方 `data/locomo10.json`（GitHub `snap-research/locomo`；schema 已对照实测核对）——会话轮次 → memory（id 锚 `dia_id`），QA evidence → gold（无证据/悬空引用跳过并计数，**不造假 gold**）；category → subset（1=multi-hop、5=adversarial 官方代码消歧，2/3/4 保守记 cat2/3/4）。真实 locomo10.json 全量离线转换——**转换器级对账（非 eval 实跑）**：5882 memories / 1973 queries（跳过 13 条无证据/悬空，与原始 1986 QA 对账吻合）。
 - **LongMemEval**（ICLR 2025）：HF `xiaowu0162/longmemeval-cleaned`——gold 优先轮级 `has_answer: true` 证据（官方明示的 turn-level recall 锚点），退化为证据会话全部轮；两者皆无（abstention 题）跳过计数。**schema 对照官方仓库 README「Dataset Format」编写，官方样本未实测**（本机 HF 直连不可达——真数据实跑见下「人工待办」）。
 - **会话级退化 gold 的 recall 上限注记**：无轮级证据的 LongMemEval 题目 gold = 证据会话**全部轮次**（可达数十条），recall@k 分子受 `min(k, |gold|)` 钳制——|gold|=30 时 recall@5 上限 5/30≈0.17，读数低是 gold 粒度使然、不是检索差；跨方案对比必须同 gold 粒度横比（轮级 `has_answer` 优先正是为尽量规避此退化）。
-- 转换脚本单测：`cargo test -p lingtai-cli --examples`（cargo 对 example 目标裸 `cargo test` 只编译不执行——单独命令进门，M19 起为验证必跑项）。
+- 转换脚本单测：`cargo test -p lingtai-cli --examples`（cargo 对 example 目标裸 `cargo test` 只编译不执行——单独命令进门，M19 起为验证必跑项）；**M42 起全量验证固化入口为 `scripts/test-all.sh`**——四段 fail-fast：workspace 双 DSN 测试（`--all-targets` 口径，997/0 基线）+ example 单测独立段 + clippy `-D warnings` + fmt --check，输出全程落 `target/test-all.log` 并以显式 EXIT 标记行收尾（后台静默终止可察觉）；双 DSN 缺省指向本机双容器矩阵（15432/15433/15434/17687），沿既有 `LINGTAI_TEST_*` 环境变量名可覆盖。
 
 **真基线实跑（人工待办——网络不可控，不进 CI）**：
 
