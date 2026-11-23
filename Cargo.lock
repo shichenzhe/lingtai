@@ -1732,6 +1732,7 @@ dependencies = [
  "csv",
  "dirs",
  "lingtai-core",
+ "lingtai-ingest",
  "lingtai-mcp",
  "lingtai-serve",
  "notify",

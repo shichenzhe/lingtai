@@ -46,3 +46,4 @@ lingtai-core = { path = "crates/lingtai-core" }
 lingtai-dream = { path = "crates/lingtai-dream" }
 lingtai-mcp = { path = "crates/lingtai-mcp" }
 lingtai-serve = { path = "crates/lingtai-serve" }
+lingtai-ingest = { path = "crates/lingtai-ingest" }
