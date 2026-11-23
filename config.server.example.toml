@@ -113,7 +113,8 @@ keep = 24
 #                           # pipeline=audit_on_write 事件；new_suspect = 新条
 #                           # conflict 进 /review 人工裁决（不拒新）。失败计数
 #                           # 跳过不阻断 encode 主路；false = 钩子整体短路
-#                           # （encode 路径逐字节零漂移）；缺省 true。
+#                           # （encode 行为零漂移——关态事件仍带 on_write_*: 0
+#                           # additive 计数键）；缺省 true。
 # upgrade_scan = 2000       # 升级级每轮扫描的最近 active episodic 窗口条数
 #                           # （M5；0 = 关闭升级级含批准对账）
 # merge_scan = 1000         # 归并级每轮扫描的最近 active 记忆窗口条数

@@ -254,15 +254,17 @@ default_user = "default"  # owner=="default"（未鉴权/单 token 部署的恒�
                            # 水位键恒按原始 owner 命名空间（缺省 "default"）
 audit_sample = 20         # 纠错级每轮随机抽查条数（0 = 关闭纠错级）
 audit_on_write = true     # M43：on-write 横向对账——encode 每条新记忆入库后
-                           # 对照同 scope 既有记忆找矛盾（hybrid 近邻 top-5 +
-                           # 智能门 0.03 + LLM 裁决五值 verdict）：supersede_old
+                           # 对照同 scope 既有记忆找矛盾（纯向量 knn 近邻 top-5
+                           # + 余弦智能门 0.35〔与 [dream.link] sim_floor 同域，
+                           # M21 校准〕+ LLM 裁决五值 verdict）：supersede_old
                            # = 旧条归档（reason 落款 superseded by <新条id>，
                            # M30 §B1 自动批准，软删可回滚）+ memories.approved
                            # pipeline=audit_on_write 事件；new_suspect = 新条
                            # conflict 进 /review 人工裁决（不拒新）；其余
                            # verdict 不动作。失败计数跳过不阻断 encode 主路
                            # （轮日志 on_write_* 观测）；false = 钩子整体短路
-                           # （encode 路径逐字节零漂移）；缺省 true（有意
+                           # （encode 行为零漂移——关态事件 payload 仍带四个
+                           # on_write_*: 0 additive 计数键）；缺省 true（有意
                            # 行为变更——矛盾发现从 audit 采样运气改为写入即查）
 upgrade_scan = 2000       # 升级级每轮扫描的最近 active episodic 窗口（0 = 关闭升级级）
 merge_scan = 1000         # 归并级每轮扫描的最近 active 记忆窗口（0 = 关闭归并级）
