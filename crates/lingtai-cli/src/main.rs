@@ -82,8 +82,14 @@ fn main() -> anyhow::Result<()> {
             )?;
             println!("{}", root.display());
         }
-        Command::Gen { target, out, scope } => {
-            cli::commands::r#gen::execute(target, out, scope, cli.config.as_deref())?
+        Command::Gen {
+            target,
+            out,
+            scope,
+            project,
+        } => {
+            // M44 spec Part D-1：--project slug（缺省 basename $PWD）→ agents-md 项目共享段
+            cli::commands::r#gen::execute(target, out, scope, project, cli.config.as_deref())?
         }
         Command::Config { command } => {
             cli::commands::config::execute(command, cli.config.as_deref())?

@@ -105,6 +105,7 @@ fn all_client_commands_pass_with_token_config() {
         GenTarget::AgentsMd,
         Some(work.path().join("AGENTS.md")),
         None,
+        None,
         Some(&with_tok),
     )
     .unwrap();
@@ -148,6 +149,7 @@ fn all_client_commands_rejected_401_without_token() {
     let e = r#gen::execute(
         GenTarget::AgentsMd,
         Some(work.path().join("AGENTS.md")),
+        None,
         None,
         Some(&no_tok),
     )

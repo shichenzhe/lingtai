@@ -114,6 +114,11 @@ pub enum Command {
         /// scope 过滤（缺省跨全部 scope）
         #[arg(long)]
         scope: Option<String>,
+        /// 项目共享段 slug（M44 spec Part D-1；仅 agents-md 生效——拉
+        /// `scope=project:<slug>` 的 semantic/procedural 追加项目共享两节；
+        /// 缺省 basename $PWD，与 hooks session-end 的 project 列同口径）
+        #[arg(long)]
+        project: Option<String>,
     },
     /// 客户端配置管理（写 ~/.lingtai/config.toml 的 [client] section）
     Config {
@@ -331,13 +336,22 @@ mod tests {
             "/tmp/rules",
             "--scope",
             "team:eng",
+            "--project",
+            "lingtai",
         ])
         .unwrap();
         match cli.command {
-            Command::Gen { target, out, scope } => {
+            Command::Gen {
+                target,
+                out,
+                scope,
+                project,
+            } => {
                 assert!(matches!(target, GenTarget::CursorRules));
                 assert_eq!(out, Some(PathBuf::from("/tmp/rules")));
                 assert_eq!(scope.as_deref(), Some("team:eng"));
+                // M44（spec Part D-1）：--project 显式 slug 绑定
+                assert_eq!(project.as_deref(), Some("lingtai"));
             }
             other => panic!("应解析为 Gen，实际 {other:?}"),
         }

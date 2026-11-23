@@ -14,6 +14,13 @@
 //!   M32（spec §A1-3）起 semantic 清单按 scope 第三段（project）分组：
 //!   带 project 段的条目落 `## 项目：<project>` 小节（字典序），无段条目
 //!   留规则节原位——全部条目无 project 段时输出逐字节不变（零漂移）。
+//!   M44（spec Part D-1）起 agents-md 另含项目共享两节
+//!   `## 项目共享规则：<slug>（semantic）` / `## 项目共享流程：<slug>`
+//!   `（procedural）`——slug 取 `--project`（缺省 basename $PWD，与 hooks
+//!   session-end 的 project 列同口径），按 `scope=project:<slug>` 各拉
+//!   一类清单，追加在既有节之后；双空列表或拉取失败（warn 省段不阻塞，
+//!   L0 同款降级）→ 不追加任何字节（零漂移）。**cursor-rules 目标不做
+//!   项目拉取、不加该两节**。
 //! - cursor-rules：每条一文件 `<out>/lingtai-<id>.md`（frontmatter 仅
 //!   `description` 一键，无 paths 无 triggers）；0 条不建目录。
 //! - 服务端定位与 doctor 同链：`resolve_client`（`LINGTAI_URL` env >
@@ -43,6 +50,7 @@ pub fn execute(
     target: GenTarget,
     out: Option<PathBuf>,
     scope: Option<String>,
+    project: Option<String>,
     settings_path: Option<&Path>,
 ) -> Result<()> {
     let client = resolve_client(settings_path)?;
@@ -50,7 +58,14 @@ pub fn execute(
         .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", client.server_url))?;
     let auth = client.effective_auth_token().map(str::to_string);
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(run(target, out, scope.as_deref(), &base, auth.as_deref()))
+    rt.block_on(run(
+        target,
+        out,
+        scope.as_deref(),
+        project.as_deref(),
+        &base,
+        auth.as_deref(),
+    ))
 }
 
 /// T-B4（T8-M1）：语义/流程两类列表是否命中 LIST_LIMIT 上限 → 截断警告
@@ -77,6 +92,7 @@ pub(crate) async fn run(
     target: GenTarget,
     out: Option<PathBuf>,
     scope: Option<&str>,
+    project: Option<&str>,
     base: &reqwest::Url,
     auth: Option<&str>,
 ) -> Result<()> {
@@ -107,10 +123,31 @@ pub(crate) async fn run(
                     None
                 }
             };
+            // M44（spec Part D-1）：项目共享段——`scope=project:<slug>` 两类
+            // 清单 best-effort 拉取（L0 同款降级：失败省段不阻塞其余段）
+            let project = match fetch_project_shared(&http, base, project).await {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("提示：项目共享段不可用（{e:#}），本次生成不含该段");
+                    None
+                }
+            };
             let path = out.unwrap_or_else(|| PathBuf::from(DEFAULT_AGENTS_MD));
             std::fs::write(
                 &path,
-                render_agents_md(&semantic, &procedural, scope, l0.as_ref()),
+                render_agents_md(
+                    &semantic,
+                    &procedural,
+                    scope,
+                    l0.as_ref(),
+                    project.as_ref().map(|p| {
+                        (
+                            p.slug.as_str(),
+                            p.semantic.as_slice(),
+                            p.procedural.as_slice(),
+                        )
+                    }),
+                ),
             )
             .with_context(|| format!("写 {} 失败", path.display()))?;
             println!("已生成 {}（{} 条 active 记忆）", path.display(), total);
@@ -187,16 +224,60 @@ async fn fetch_l0(http: &reqwest::Client, base: &reqwest::Url) -> Result<L0Summa
         .context("decode /api/l0 response")
 }
 
+/// 项目共享段数据（M44 spec Part D-1）：slug + `project:<slug>` scope 的
+/// semantic/procedural 两列表（渲染层裁定去留：双空零追加——零漂移铁则）。
+struct ProjectShared {
+    slug: String,
+    semantic: Vec<MemoryDto>,
+    procedural: Vec<MemoryDto>,
+}
+
+/// 项目共享段拉取（M44 spec Part D-1）：slug 先取 `--project` 显式值
+/// （空白归一为省略，scope 同款），缺省 basename(current_dir)——与 hooks
+/// session-end 的 project 列同口径；随后按 `scope=project:<slug>` 各拉
+/// semantic/procedural 一类。cwd 不可得或无文件名段 → Ok(None)（省段；
+/// 在文件系统根目录跑 gen 属病态用法，静默降级不添噪）。任一请求失败
+/// → Err（调用方 L0 同款降级：warn 省段不阻塞）。
+async fn fetch_project_shared(
+    http: &reqwest::Client,
+    base: &reqwest::Url,
+    project: Option<&str>,
+) -> Result<Option<ProjectShared>> {
+    let slug = match project.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => Some(s.to_string()),
+        None => std::env::current_dir()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
+    };
+    let Some(slug) = slug else {
+        return Ok(None);
+    };
+    let scope = format!("project:{slug}");
+    let semantic = fetch_active(http, base, "semantic", Some(&scope)).await?;
+    let procedural = fetch_active(http, base, "procedural", Some(&scope)).await?;
+    Ok(Some(ProjectShared {
+        slug,
+        semantic,
+        procedural,
+    }))
+}
+
 /// agents-md 全文：头部 + 元信息行 + L0 段（可选，M13-TB）+ 规则/流程
-/// 两分节（空节写「（无）」）。`l0` 为 None 或空摘要时**不追加任何字节**
-/// ——与 M13 前的输出逐字节一致（零 transcripts 的零漂移铁则）。
-/// M32（spec §A1-3）起 semantic 清单经 [`semantic_sections`] 按 project
-/// 分组（无 project 条目时同样逐字节不变）。
+/// 两分节（空节写「（无）」）+ 项目共享两节（可选，M44 spec Part D-1）。
+/// `l0` 为 None 或空摘要时**不追加任何字节**——与 M13 前的输出逐字节
+/// 一致（零 transcripts 的零漂移铁则）。M32（spec §A1-3）起 semantic
+/// 清单经 [`semantic_sections`] 按 project 分组（无 project 条目时同样
+/// 逐字节不变）。M44 起 `project` 为 None 或双空列表时同样不追加任何
+/// 字节（缺省零漂移）；非空时在既有节之后追加
+/// `## 项目共享规则：<slug>（semantic）` / `## 项目共享流程：<slug>`
+/// `（procedural）` 两节（经 [`section`]→[`section_of`]，与既有节同一
+/// 渲染形状；slug 进 `## ` 层级行按 T-B6a 归一——仅展示，不改拉取键）。
 pub(crate) fn render_agents_md(
     semantic: &[MemoryDto],
     procedural: &[MemoryDto],
     scope: Option<&str>,
     l0: Option<&L0Summary>,
+    project: Option<(&str, &[MemoryDto], &[MemoryDto])>,
 ) -> String {
     let mut md = String::new();
     md.push_str("# LingTai Agent Memories\n");
@@ -210,6 +291,18 @@ pub(crate) fn render_agents_md(
     }
     md.push_str(&semantic_sections(semantic));
     md.push_str(&section("## 流程（procedural）", procedural));
+    // M44（spec Part D-1）：None 或双空列表零追加（缺省零漂移铁则）
+    if let Some((slug, sem, proc)) = project.filter(|(_, s, p)| !s.is_empty() || !p.is_empty()) {
+        let display = slug.split_whitespace().collect::<Vec<_>>().join(" ");
+        md.push_str(&section(
+            &format!("## 项目共享规则：{display}（semantic）"),
+            sem,
+        ));
+        md.push_str(&section(
+            &format!("## 项目共享流程：{display}（procedural）"),
+            proc,
+        ));
+    }
     md
 }
 
@@ -363,7 +456,7 @@ mod tests {
     use lingtai_serve::l0::GenState;
     use lingtai_serve::{AppState, build_router};
     use std::sync::Arc;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// 播种一条记忆（title/body/scope/type/status 精确可控）。
@@ -484,9 +577,16 @@ mod tests {
         let base = spawn_serve(lt).await;
 
         let out = data.path().join("AGENTS.md");
-        run(GenTarget::AgentsMd, Some(out.clone()), None, &base, None)
-            .await
-            .unwrap();
+        run(
+            GenTarget::AgentsMd,
+            Some(out.clone()),
+            None,
+            None,
+            &base,
+            None,
+        )
+        .await
+        .unwrap();
 
         let md = std::fs::read_to_string(&out).unwrap();
         // 头部 + 元信息行（省略 scope → all scopes、条目数 = 3 条 active）
@@ -538,6 +638,7 @@ mod tests {
         run(
             GenTarget::CursorRules,
             Some(rules.clone()),
+            None,
             None,
             &base,
             None,
@@ -591,6 +692,7 @@ mod tests {
             GenTarget::AgentsMd,
             Some(out.clone()),
             Some("team:eng"),
+            None,
             &base,
             None,
         )
@@ -620,9 +722,16 @@ mod tests {
 
         // agents-md：0 条仍写文件，两节均「（无）」
         let agents = data.path().join("AGENTS.md");
-        run(GenTarget::AgentsMd, Some(agents.clone()), None, &base, None)
-            .await
-            .unwrap();
+        run(
+            GenTarget::AgentsMd,
+            Some(agents.clone()),
+            None,
+            None,
+            &base,
+            None,
+        )
+        .await
+        .unwrap();
         let md = std::fs::read_to_string(&agents).unwrap();
         assert!(md.contains("## 规则（semantic）"), "{md}");
         assert!(md.contains("## 流程（procedural）"), "{md}");
@@ -638,6 +747,7 @@ mod tests {
         run(
             GenTarget::CursorRules,
             Some(rules.clone()),
+            None,
             None,
             &base,
             None,
@@ -679,7 +789,7 @@ mod tests {
             None,
             "没有标题的长正文，前 30 字作为展示标题使用。",
         );
-        let md = render_agents_md(&[m], &[], None, None);
+        let md = render_agents_md(&[m], &[], None, None, None);
         assert!(
             md.contains("### 没有标题的长正文，前 30 字作为展示标题使用。"),
             "{md}"
@@ -750,7 +860,7 @@ mod tests {
                 "lingtai 项目的语义记忆正文二。",
             ),
         ];
-        let md = render_agents_md(&sem, &[], None, None);
+        let md = render_agents_md(&sem, &[], None, None, None);
         // M32: 项目分组小节出现（标题形态沿既有 `## ` 节标题风格）
         assert!(
             md.contains("## 项目：lingtai"),
@@ -779,7 +889,7 @@ mod tests {
             Some("两段条目"),
             "两段 scope 的语义记忆正文。",
         );
-        let md2 = render_agents_md(std::slice::from_ref(&two_seg), &[], None, None);
+        let md2 = render_agents_md(std::slice::from_ref(&two_seg), &[], None, None, None);
         assert!(md2.contains("### 两段条目"), "{md2}");
         assert!(
             !md2.contains("## 项目："),
@@ -794,7 +904,7 @@ mod tests {
             Some("畸形段"),
             "scope 第三段含换行的语义记忆正文。",
         );
-        let md3 = render_agents_md(std::slice::from_ref(&evil), &[], None, None);
+        let md3 = render_agents_md(std::slice::from_ref(&evil), &[], None, None, None);
         assert!(md3.contains("## 项目：bad ## 伪造节"), "{md3}");
         assert!(
             !md3.contains("## 项目：bad\n"),
@@ -817,7 +927,7 @@ mod tests {
             Some("流程乙"),
             "不带项目段的流程记忆正文乙。",
         );
-        let md = render_agents_md(&[s], &[p], Some("personal:hjx"), None);
+        let md = render_agents_md(&[s], &[p], Some("personal:hjx"), None, None);
         // M32: 无 project 段输出逐字节不变
         assert_eq!(
             md,
@@ -827,6 +937,204 @@ mod tests {
              \n## 流程（procedural）\n\n### 流程乙\n\n不带项目段的流程记忆正文乙。\n\
              \n> 来源: 01BBBBBBBBBBBBBBBBBBBBBBBB\n",
             "无 project 条目时 AGENTS_MD 与 M32 前逐字节一致"
+        );
+    }
+
+    // ---- M44（spec Part D-1）：agents-md 项目共享段 ----
+
+    /// 有项目共享记忆 → 两节追加在既有规则/流程节之后、标题带 slug；
+    /// 个人清单不受影响。
+    #[test]
+    fn agents_md_appends_project_shared_sections_after_personal_ones() {
+        let s = dto(
+            "01AAAAAAAAAAAAAAAAAAAAAAAA",
+            Some("个人规则"),
+            "个人语义记忆正文甲。",
+        );
+        let p = dto(
+            "01BBBBBBBBBBBBBBBBBBBBBBBB",
+            Some("个人流程"),
+            "个人流程记忆正文乙。",
+        );
+        let ps = dto_scope(
+            "project:lingtai",
+            "01CCCCCCCCCCCCCCCCCCCCCCCC",
+            Some("项目共享规则"),
+            "项目共享的语义记忆正文。",
+        );
+        let pp = dto_scope(
+            "project:lingtai",
+            "01DDDDDDDDDDDDDDDDDDDDDDDD",
+            Some("项目共享流程"),
+            "项目共享的流程记忆正文。",
+        );
+        let md = render_agents_md(
+            &[s],
+            &[p],
+            None,
+            None,
+            Some((
+                "lingtai",
+                std::slice::from_ref(&ps),
+                std::slice::from_ref(&pp),
+            )),
+        );
+        // 两节标题（带 slug）出现且排在规则/流程节之后
+        let sem_at = md.find("## 规则（semantic）").unwrap();
+        let proc_at = md.find("## 流程（procedural）").unwrap();
+        let ps_at = md
+            .find("## 项目共享规则：lingtai（semantic）")
+            .unwrap_or_else(|| panic!("缺项目共享规则节：\n{md}"));
+        let pp_at = md
+            .find("## 项目共享流程：lingtai（procedural）")
+            .unwrap_or_else(|| panic!("缺项目共享流程节：\n{md}"));
+        assert!(
+            sem_at < proc_at && proc_at < ps_at && ps_at < pp_at,
+            "顺序应为 规则 → 流程 → 项目共享规则 → 项目共享流程：\n{md}"
+        );
+        assert!(md.contains("### 项目共享规则"), "缺条目标题：{md}");
+        assert!(md.contains("### 项目共享流程"), "缺条目标题：{md}");
+        assert!(
+            md.contains("> 来源: 01CCCCCCCCCCCCCCCCCCCCCCCC"),
+            "缺来源行：{md}"
+        );
+        assert!(md.contains("### 个人规则"), "个人清单不受影响：{md}");
+    }
+
+    /// 零漂移锚点：project=None 与 Some(双空列表) 均与既有 golden 逐字节
+    /// 一致（无项目共享记忆不追加任何字节——缺省零漂移铁则）。
+    #[test]
+    fn agents_md_project_shared_none_and_empty_are_byte_identical() {
+        let s = dto(
+            "01AAAAAAAAAAAAAAAAAAAAAAAA",
+            Some("规则甲"),
+            "不带项目段的语义记忆正文甲。",
+        );
+        let p = dto(
+            "01BBBBBBBBBBBBBBBBBBBBBBBB",
+            Some("流程乙"),
+            "不带项目段的流程记忆正文乙。",
+        );
+        let golden = "# LingTai Agent Memories\n> scope: personal:hjx ｜ 共 2 条\n\
+             \n## 规则（semantic）\n\n### 规则甲\n\n不带项目段的语义记忆正文甲。\n\
+             \n> 来源: 01AAAAAAAAAAAAAAAAAAAAAAAA\n\
+             \n## 流程（procedural）\n\n### 流程乙\n\n不带项目段的流程记忆正文乙。\n\
+             \n> 来源: 01BBBBBBBBBBBBBBBBBBBBBBBB\n";
+        assert_eq!(
+            render_agents_md(
+                std::slice::from_ref(&s),
+                std::slice::from_ref(&p),
+                Some("personal:hjx"),
+                None,
+                None
+            ),
+            golden,
+            "project=None 时输出逐字节不变"
+        );
+        assert_eq!(
+            render_agents_md(
+                std::slice::from_ref(&s),
+                std::slice::from_ref(&p),
+                Some("personal:hjx"),
+                None,
+                Some(("lingtai", &[], &[]))
+            ),
+            golden,
+            "Some 但双空列表同样零追加"
+        );
+    }
+
+    /// 主流程端到端：`--project lingtai` + 库内 `project:lingtai` 两类
+    /// active → AGENTS.md 含项目共享两节（个人清单照常）。
+    #[tokio::test]
+    async fn agents_md_run_fetches_project_shared_scope() {
+        let data = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        seed(&lt).await;
+        lt.add(mem(
+            MemoryType::Semantic,
+            "project:lingtai",
+            "项目共享规则一",
+            "项目共享的语义记忆正文一。",
+            MemoryStatus::Active,
+        ))
+        .await
+        .unwrap();
+        lt.add(mem(
+            MemoryType::Procedural,
+            "project:lingtai",
+            "项目共享流程一",
+            "项目共享的流程记忆正文一。",
+            MemoryStatus::Active,
+        ))
+        .await
+        .unwrap();
+        let base = spawn_serve(lt).await;
+
+        let out = data.path().join("AGENTS.md");
+        run(
+            GenTarget::AgentsMd,
+            Some(out.clone()),
+            None,
+            Some("lingtai"),
+            &base,
+            None,
+        )
+        .await
+        .unwrap();
+        let md = std::fs::read_to_string(&out).unwrap();
+        assert!(md.contains("## 项目共享规则：lingtai（semantic）"), "{md}");
+        assert!(
+            md.contains("## 项目共享流程：lingtai（procedural）"),
+            "{md}"
+        );
+        assert!(md.contains("### 项目共享规则一"), "{md}");
+        assert!(md.contains("### 项目共享流程一"), "{md}");
+        assert!(md.contains("### 包管理器统一用 pnpm"), "个人清单照常：{md}");
+    }
+
+    /// 降级路径（L0 同款）：项目段拉取失败（5xx）→ 省段不阻塞，其余段
+    /// 照常生成、run() 返回 Ok（输出与无项目记忆时逐字节一致）。
+    #[tokio::test]
+    async fn agents_md_project_shared_degrades_on_fetch_error() {
+        let server = MockServer::start().await;
+        // 项目 scope 请求 → 500；主清单（无 scope 参数）→ 空 200；/api/l0 → 404
+        Mock::given(method("GET"))
+            .and(path("/api/memories"))
+            .and(query_param("scope", "project:lingtai"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/memories"))
+            .and(query_param_is_missing("scope"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/l0"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let base = reqwest::Url::parse(&server.uri()).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("AGENTS.md");
+        run(
+            GenTarget::AgentsMd,
+            Some(out.clone()),
+            None,
+            Some("lingtai"),
+            &base,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "# LingTai Agent Memories\n> scope: all scopes ｜ 共 0 条\n\
+             \n## 规则（semantic）\n\n（无）\n\n## 流程（procedural）\n\n（无）\n",
+            "项目段拉取失败 → 省段，输出与无项目记忆时逐字节一致"
         );
     }
 
@@ -868,7 +1176,7 @@ mod tests {
             Some("标题第一行\n标题第二行\r\n标题第三行"),
             "正文内容超过十个字符。",
         );
-        let md = render_agents_md(std::slice::from_ref(&m), &[], None, None);
+        let md = render_agents_md(std::slice::from_ref(&m), &[], None, None, None);
         assert!(md.contains("### 标题第一行 标题第二行 标题第三行"), "{md}");
         assert!(!md.contains("标题第一行\n"), "标题行内不得残留换行：{md}");
 
@@ -888,7 +1196,7 @@ mod tests {
             None,
             "首行标题\n\n次行内容也算进前三十个字符里了呀",
         );
-        let md2 = render_agents_md(&[m2], &[], None, None);
+        let md2 = render_agents_md(&[m2], &[], None, None, None);
         assert!(
             md2.contains("### 首行标题 次行内容也算进前三十个字符里了呀"),
             "{md2}"
@@ -1028,9 +1336,16 @@ mod tests {
         .await;
 
         let out = data.path().join("AGENTS.md");
-        run(GenTarget::AgentsMd, Some(out.clone()), None, &base, None)
-            .await
-            .unwrap();
+        run(
+            GenTarget::AgentsMd,
+            Some(out.clone()),
+            None,
+            None,
+            &base,
+            None,
+        )
+        .await
+        .unwrap();
         let md = std::fs::read_to_string(&out).unwrap();
         let l0_at = md.find("## 最近会话摘要（L0·未经审核）").expect(&md);
         let rules_at = md.find("## 规则（semantic）").expect(&md);
@@ -1047,6 +1362,7 @@ mod tests {
         run(
             GenTarget::CursorRules,
             Some(rules.clone()),
+            None,
             None,
             &base,
             None,
@@ -1092,9 +1408,16 @@ mod tests {
         };
         let base = spawn_serve_with_gen(Arc::clone(&lt), gen_503).await;
         let out = data.path().join("a-503.md");
-        run(GenTarget::AgentsMd, Some(out.clone()), None, &base, None)
-            .await
-            .unwrap();
+        run(
+            GenTarget::AgentsMd,
+            Some(out.clone()),
+            None,
+            None,
+            &base,
+            None,
+        )
+        .await
+        .unwrap();
         let md = std::fs::read_to_string(&out).unwrap();
         assert!(!md.contains("L0·未经审核"), "503 → 降级省段：{md}");
         assert!(
@@ -1112,6 +1435,7 @@ mod tests {
         run(
             GenTarget::AgentsMd,
             Some(out.clone()),
+            None,
             None,
             &base_off,
             None,
@@ -1132,9 +1456,16 @@ mod tests {
         let base = spawn_serve(lt).await;
 
         let out = data.path().join("AGENTS.md");
-        run(GenTarget::AgentsMd, Some(out.clone()), None, &base, None)
-            .await
-            .unwrap();
+        run(
+            GenTarget::AgentsMd,
+            Some(out.clone()),
+            None,
+            None,
+            &base,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(&out).unwrap(),
             "# LingTai Agent Memories\n> scope: all scopes ｜ 共 0 条\n\
@@ -1154,7 +1485,7 @@ mod tests {
         let l0 = L0Summary {
             summary: "  摘要正文。\n".into(),
         };
-        let md = render_agents_md(std::slice::from_ref(&m), &[], None, Some(&l0));
+        let md = render_agents_md(std::slice::from_ref(&m), &[], None, Some(&l0), None);
         assert!(
             md.contains("## 最近会话摘要（L0·未经审核）\n\n摘要正文。\n"),
             "{md}"
@@ -1163,7 +1494,7 @@ mod tests {
         let blank = L0Summary {
             summary: "   ".into(),
         };
-        let md = render_agents_md(&[m], &[], None, Some(&blank));
+        let md = render_agents_md(&[m], &[], None, Some(&blank), None);
         assert!(!md.contains("L0"), "空白摘要不得出段：{md}");
     }
 }
