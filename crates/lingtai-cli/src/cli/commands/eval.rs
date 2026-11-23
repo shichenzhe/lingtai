@@ -81,6 +81,14 @@
 //! 检索打分（r@k/MRR）走主路 hits 不动（生成侧实验面，与 M33 ctx 臂
 //! 同构）；报告 `qa_judge` 块 additive 键 `bootstrap_context: true`
 //!（旗标开才出现）。
+//!
+//! M37（收尾批，R-M37-3）：报告 `qa_judge.per_query` 逐查询分数数组
+//! （元素 `{idx, subset, score}`——idx = dataset.queries 下标，与源
+//! dataset 行对齐，事后分析 join 文本即可做 temporal 严格/顺序等任意
+//! 拆分，不再只能读构成数字）；随 `--qa-judge` **恒出**（by_subset 同款
+//! additive 键）；skip 查询（HTTP 400 语法类/缺 answer）不进数组，parse
+//! fail 按 0.0 记（与总分「非法输出按 0 计不剔分母」同口径）；qa 关 =
+//! qa_judge 键整体不出，per_query 随之缺席（零漂移）。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -842,6 +850,12 @@ struct QaJudgeMetrics {
     n: usize,
     judge_parse_fail: u32,
     judge_model: String,
+    /// 逐查询分数明细（M37，R-M37-3）：随 --qa-judge **恒出**（by_subset
+    /// 同款报告面 additive 键）；长度 = `n`（进 QA 链查询数——HTTP 400
+    /// skip 与缺 answer 不进，parse fail 进且 score=0.0）；qa 关 =
+    /// qa_judge 键整体不出（[`Option::is_none`]），per_query 随之缺席，
+    /// 缺省报告逐字节零漂移。
+    per_query: Vec<PerQueryScore>,
     /// per-subset 分层（M33，R-M33-5）：键 = 查询 subset 名（LOCOMO
     /// 转换的 cat2 = temporal 类单列）；无 subset 查询（缺省
     /// [`SUBSET_DEFAULT`] 哨兵）不进桶；**随 --qa-judge 恒出**（qa 开
@@ -864,6 +878,19 @@ struct QaJudgeMetrics {
 struct SubsetQa {
     score: f64,
     n: usize,
+}
+
+/// 逐查询 QA 分数（M37 `per_query` 数组元素，R-M37-3）：`idx` =
+/// dataset.queries 下标（与源 dataset 行对齐——400-skip 的下标缺席，
+/// 事后 join 按 idx 对齐文本做任意拆分）；`subset` = 查询 subset 名
+/// （无 subset = [`SUBSET_DEFAULT`] 哨兵**原样记录**——by_subset 桶不
+/// 收，本数组照记，分母与总分 `n` 同口径）；`score` = 该查询 judge 分
+/// （parse fail 按 0.0 记——与总分「非法输出按 0 计不剔分母」同口径）。
+#[derive(Debug, serde::Serialize)]
+struct PerQueryScore {
+    idx: usize,
+    subset: String,
+    score: f64,
 }
 
 /// QA-judge 的 chat 上下文：生成与判分共用一个端点（[`QaChat`] 由
@@ -1393,6 +1420,9 @@ async fn eval_body(
     //（--qa-judge 开即 Some：分层是报告面 additive 键，base/rerank 臂无
     // 日期前缀也拿得到 cat2 对照；日期前缀才归 --qa-context-date 控）
     let mut qa_by_subset: Option<BTreeMap<String, (f64, usize)>> = qa.map(|_| BTreeMap::new());
+    // M37（R-M37-3）：逐查询 QA 分数收集（与 by_subset 聚合同点——QA
+    // 循环内逐查询 push；qa=None 时零 push，不进报告）
+    let mut qa_per_query: Vec<PerQueryScore> = Vec::new();
     // M35 Task 1：qa-context-date 的回溯缓存（(owner, 指针) → at 日期面）
     // 与无事件日期命中计数（旗标关恒 0 = 零回溯零输出，零漂移）
     let mut qa_date_cache: HashMap<(String, String), Option<String>> = HashMap::new();
@@ -1473,6 +1503,16 @@ async fn eval_body(
                 if !parsed {
                     qa_fail += 1;
                 }
+                // M37 per_query（R-M37-3）：与 by_subset 同点收集——idx =
+                // dataset.queries 下标（400-skip 在上方 continue，下标
+                // 缺席；parse fail 的 s 本就是 0.0——与总分同口径）；
+                // subset 原样记录（哨兵不滤——分母与 n 同口径，事后
+                // join 自行按 subset 值拆）
+                qa_per_query.push(PerQueryScore {
+                    idx: i,
+                    subset: c.subset.clone(),
+                    score: s,
+                });
                 // M33 by_subset 分桶（R-M33-5：随 qa 恒出）；无 subset 查询
                 //（外部数据集缺省 = SUBSET_DEFAULT 哨兵）不进桶——总分母
                 // 照常含（分层是切面，不是替代读数）
@@ -1604,6 +1644,8 @@ async fn eval_body(
         // 全部查询 skip/缺 answer）不除零，score 0.0 + n=0 如实呈现。
         // by_subset（M33 R-M33-5）：随 --qa-judge 恒出（qa 开即 Some——
         // 空桶 Some({}) 如实呈现，开而无 subset 查询是数据事实）。
+        // per_query（M37 R-M37-3）：随 --qa-judge 恒出（qa 开即数组——
+        // 空 Vec [] 如实呈现，与 by_subset 空桶同款）。
         // bootstrap_context（M36）：旗标开才 Some(true)——additive 溯源
         // 键，关 = 键不出现（报告逐字节零漂移）
         qa_judge: qa.map(|chat| QaJudgeMetrics {
@@ -1611,6 +1653,7 @@ async fn eval_body(
             n: qa_n,
             judge_parse_fail: qa_fail,
             judge_model: chat.judge_model.clone(),
+            per_query: qa_per_query,
             by_subset: qa_by_subset.map(|buckets| {
                 buckets
                     .into_iter()
@@ -2943,7 +2986,7 @@ mod tests {
 
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use wiremock::matchers::{method, path, path_regex};
+    use wiremock::matchers::{method, path, path_regex, query_param};
     use wiremock::{Mock, MockServer, Request as MockRequest, ResponseTemplate};
 
     /// 唯一临时子目录（std::env::temp_dir() 下；Drop 清理——断言 panic
@@ -4090,6 +4133,11 @@ mod tests {
             assert!(report.qa_judge.is_none());
             let json = serde_json::to_string(&report).unwrap();
             assert!(!json.contains("qa_judge"), "缺省报告零漂移：{json}");
+            // M37 per_query 同锁：键在 qa_judge 块内，块不在键不在
+            assert!(
+                !json.contains("per_query"),
+                "per_query 随 qa_judge 缺席：{json}"
+            );
         });
     }
 
@@ -4940,5 +4988,145 @@ mod tests {
         // 空前置路 = 主路原样（旗标开的空命中退化面）
         let only_main = merge_bootstrap_hits(&[], &[a, c]);
         assert_eq!(only_main.len(), 2);
+    }
+
+    // ---- M37 Task 2：qa_judge.per_query 逐查询分数（R-M37-3） ----
+
+    /// 测①（M37 R-M37-3）：--qa-judge 报告含 per_query 数组——长度 = n
+    /// （进 QA 链查询数）；HTTP 400 skip 的 idx 缺席（idx = dataset.queries
+    /// 下标，事后 join 按它对齐源 dataset 行）；parse fail 条目 score=0.0
+    /// （与总分「非法输出按 0 计不剔分母」同口径）；subset 值与 by_subset
+    /// 键一致（无 subset = SUBSET_DEFAULT 哨兵原样记录——by_subset 桶
+    /// 不收，本数组照记，分母与总分 n 同口径）；JSON 字段形状 idx/subset/
+    /// score。旗标关 = 无键由 qa_judge_flag_off_report_json_has_no_key 锁。
+    #[test]
+    fn qa_per_query_scores_in_report() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // 4 查询：idx0 cat2 判 1；idx1 cat2 检索 400 → skip（下标缺席）；
+            // idx2 cat1 judge 回 "垃圾" → parse fail 按 0 计；idx3 无 subset
+            // （哨兵）判 0
+            let ds = Dataset {
+                memories: (0..4)
+                    .map(|i| MemSeed {
+                        type_: "episodic",
+                        title: None,
+                        body: format!("m37-body-{i:03}：per-query 分数语料编号 {i:03}。"),
+                        tags: vec![],
+                    })
+                    .collect(),
+                cases: vec![
+                    CaseSeed {
+                        query: "m37 查询 cat2 甲".to_string(),
+                        subset: "cat2".to_string(),
+                        gold: vec![0],
+                        answer: Some("g0".to_string()),
+                    },
+                    CaseSeed {
+                        query: "m37 查询 cat2 乙 10:30".to_string(),
+                        subset: "cat2".to_string(),
+                        gold: vec![1],
+                        answer: Some("g1".to_string()),
+                    },
+                    CaseSeed {
+                        query: "m37 查询 cat1".to_string(),
+                        subset: "cat1".to_string(),
+                        gold: vec![2],
+                        answer: Some("g2".to_string()),
+                    },
+                    CaseSeed {
+                        query: "m37 查询 无subset".to_string(),
+                        subset: SUBSET_DEFAULT.to_string(), // 无 subset 哨兵
+                        gold: vec![3],
+                        answer: Some("g3".to_string()),
+                    },
+                ],
+            };
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 0).await;
+            // idx1 检索 400（查询语法类 skip 面）：query_param 精确匹配 +
+            // with_priority(1) 盖过 mount_eval_surface 的通用 search mock
+            //（mount_search_by_type 同款手法）
+            Mock::given(method("GET"))
+                .and(path("/api/search"))
+                .and(query_param("q", &ds.cases[1].query))
+                .respond_with(ResponseTemplate::new(400).set_body_string("query syntax"))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            // judge 按进链序（串行链）：idx0=1、idx2=垃圾（parse fail）、
+            // idx3=0
+            mount_chat_qa(
+                &server,
+                "ans",
+                vec!["1".to_string(), "垃圾".to_string(), "0".to_string()],
+            )
+            .await;
+            let report = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "external",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                Some(&qa_chat(&server)),
+            )
+            .await
+            .unwrap();
+            // 进链 3 查询（400-skip 不进分母）
+            let q = report.qa_judge.as_ref().expect("qa_judge 块应在");
+            assert_eq!(q.n, 3);
+            // 长度 = n；idx 序 = 进链序（dataset 行序），400-skip 的 1 缺席
+            let pq = &q.per_query;
+            assert_eq!(pq.len(), q.n, "per_query 长度 = 进链查询数：{pq:?}");
+            let idxs: Vec<usize> = pq.iter().map(|e| e.idx).collect();
+            assert_eq!(idxs, vec![0, 2, 3], "400-skip 的 idx 缺席：{pq:?}");
+            assert_eq!(report.dataset.skipped_queries, 1);
+            // 数值与 subset：idx0 判 1 / idx2 parse fail 按 0 / idx3 判 0
+            assert_eq!(pq[0].subset, "cat2");
+            assert!((pq[0].score - 1.0).abs() < 1e-9, "idx0 满分：{pq:?}");
+            assert_eq!(pq[1].subset, "cat1");
+            assert_eq!(pq[1].score, 0.0, "parse fail 条目 score=0.0：{pq:?}");
+            assert_eq!(q.judge_parse_fail, 1);
+            assert_eq!(
+                pq[2].subset, SUBSET_DEFAULT,
+                "无 subset 哨兵原样记录：{pq:?}"
+            );
+            assert_eq!(pq[2].score, 0.0);
+            // subset 值与 by_subset 键一致（哨兵不进桶但有实键必有桶）
+            let by = q.by_subset.as_ref().expect("by_subset 随 --qa-judge 恒出");
+            for e in pq {
+                if e.subset != SUBSET_DEFAULT {
+                    assert!(by.contains_key(&e.subset), "{} 应有桶：{by:?}", e.subset);
+                }
+            }
+            assert!(!by.contains_key(SUBSET_DEFAULT), "哨兵不进桶：{by:?}");
+            // JSON 形状：per_query 数组，元素恰 idx/subset/score 三字段
+            let json = serde_json::to_string(&report).unwrap();
+            assert!(json.contains("\"per_query\""), "per_query 键在：{json}");
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let arr = v["qa_judge"]["per_query"].as_array().expect("数组形态");
+            assert_eq!(arr.len(), 3);
+            for e in arr {
+                let mut keys: Vec<&str> = e
+                    .as_object()
+                    .expect("对象元素")
+                    .keys()
+                    .map(|k| k.as_str())
+                    .collect();
+                keys.sort_unstable();
+                assert_eq!(keys, vec!["idx", "score", "subset"], "字段形状：{e}");
+                assert!(e["idx"].is_u64(), "idx 数值型：{e}");
+                assert!(e["subset"].is_string(), "subset 字符串：{e}");
+                assert!(e["score"].is_number(), "score 数值型：{e}");
+            }
+        });
     }
 }
