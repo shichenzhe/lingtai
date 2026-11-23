@@ -78,13 +78,16 @@ pub fn supported_agents() -> Vec<&'static str> {
     ]
 }
 
-/// 按名取 adapter。未知名 / stub 名均报错（附已知清单指路）。
+/// 按名取 adapter。未知名报错附清单；stub 名报"等待样本"（Task 9 起
+/// 五家 stub 保持该文案；实现家随里程碑入表）。
 pub fn registry(name: &str) -> anyhow::Result<Arc<dyn AgentAdapter>> {
-    // 实现家随里程碑入表（Task 3/5/6/7/8）；stub 名命中已知清单时报"等待样本"。
-    if supported_agents().contains(&name) {
-        anyhow::bail!("{UNSUPPORTED_MSG}：{name}（spec §5.4，等格式样本后补 adapter）");
+    match name {
+        "claude-code" => Ok(Arc::new(crate::adapters::claude_code::ClaudeCodeAdapter)),
+        other if supported_agents().contains(&other) => {
+            anyhow::bail!("{UNSUPPORTED_MSG}：{other}（spec §5.4，等格式样本后补 adapter）")
+        }
+        other => anyhow::bail!("unknown agent {other:?}; supported: {:?}", supported_agents()),
     }
-    anyhow::bail!("unknown agent {name:?}; supported: {:?}", supported_agents())
 }
 
 #[cfg(test)]
@@ -107,8 +110,8 @@ mod tests {
         // 已知 stub 名：等待样本错误（Task 9 保持；实现家入表后此处逐家翻转）
         let err = err_of(registry("qoder"));
         assert!(err.contains(UNSUPPORTED_MSG), "{err}");
-        // Task 3 起 claude-code 翻转为 is_ok()——先锁现状（尚无实现）
-        assert!(registry("claude-code").is_err());
+        // claude-code 已实现（Task 3 翻转）；其余实现家入表后逐家在此翻转
+        assert!(registry("claude-code").is_ok());
         assert_eq!(supported_agents().len(), 12);
     }
 }

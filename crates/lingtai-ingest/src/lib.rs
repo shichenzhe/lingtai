@@ -13,4 +13,5 @@
 //!   修正 convert_devlog 曾错填 agent 名的旧口径）。
 
 pub mod adapter;
+pub mod adapters;
 pub mod extract;
