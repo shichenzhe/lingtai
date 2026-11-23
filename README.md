@@ -709,6 +709,17 @@ lingtai eval --dataset-file <path.json> --k 3,5 --json
 
 **M33 判负推翻**：temporal 分项三变体全正增量且全超 2 点信号阈值——「常数零信息量」系 LOCOMO 语义语料同日播种的失真，真实事件时间分布下日期前缀/精排时间上下文携带真信息；cross-topic 受益最大（both +20 点：时间锚区分不同期同主题事件）；reranker 检索杠杆在高基线复现（MRR +11.2%）。事件时间回溯覆盖 98%+（ctx 18/both 19 无日期命中，stderr 计数不静默）。脚注：temporal 为宽口径（严格时间表述仅 ~5 条，余为里程碑序语义——开发语料时间轴本就是里程碑形，构成数字见 SDD 台账）；gold 面 379 次引用（cross 80 / fact 220 / temporal 79）/ 294 唯一 id **全 episodic+active**——type 路由 A3-2 载体局限记录；同源自举语料 + 同模型 judge 亲和局限（跨语料泛化 ERP 第二源接入后复核）。复现：`scripts/devlog-bootstrap.sh` 全链 + `generate_devqa` 产 /tmp/devqa.json + M33 同款四臂评测（产物 /tmp/devt2-*.json；首跑漂移版 /tmp/devt-*.json 留作对照）。
 
+**Type 路由终局四臂（2026-11-23 实跑，M36——A3/A3-2 兑现：四层记忆 spec §A3「分层检索路由」降级实验项的证据闭环）**：dev 库 + devqa2（265 queries 含高层任务面新 subset profile〔gold 限 user+feedback〕/ knowledge〔限 semantic〕——修 M35 gold 全 episodic 载体局限），四臂同库同 seed（judge=Qwen3.6-35B-A3B-4bit，dream 真关静止门过）：
+
+| 臂 | MRR | QA 总 | profile(15) | knowledge(11) | temporal(64) | fact(133) | cross(40) |
+|---|---|---|---|---|---|---|---|
+| base | .813 | 76.0% | 80.0% | 90.9% | 87.5% | 78.2% | 45.0% |
+| tws（加权×1.5） | .751 | 76.4% | **100%（+20）** | 90.9% | 89.1% | 78.2% | 37.5% |
+| twl（×3.0） | .703 | 76.4% | **100%（+20）** | 90.9% | 87.5% | 77.4% | 42.5% |
+| ly（消费分层） | .817 | 66.2% | 93.3% | **100%（+9.1）** | 75.0% | 69.9% | 20.0% |
+
+**A3 终局裁定**：①**服务端温和加权（`[search.type_weights]` ×1.5 档）是唯一净收益形态**——画像面 +20 点大赚 + 事实面稳（fact ±0，检索 MRR -7.6% 未传导 QA）+ 代价集中 cross（-7.5，n=40 小样本 3 条）——**不进生产缺单**（缺省 identity 零漂移不变），画像/偏好密集负载可开；②强加权（×3.0）无边际收益（profile 饱和后 cross/temporal 仍伤）判负；③**A3-1 消费层两步分层调用判负**——高层小赚（+9.1/+13.3）远不抵事实面大伤（总分 -9.8、cross -25、temporal -12.5：前置 6 条高层挤占主路证据位）——「会话启动先查画像/知识块」的提示层建议不再推荐落地；④knowledge 面加权无信号（库内 semantic 仅 11 条，检索本就易盖住——载体规模局限）。脚注：高层 subset 小样本（11/15）方差大、单 dataset 单 judge 同源自举语料（R-M36-2：QA 面判负 ≠ 冷启动场景无价值——任务面未覆盖）；矩阵首轮跑于旧 release 二进制作废重跑（评测前 rebuild + 旗标验证教训记档）。产物 /tmp/devt4-*.json + /tmp/devqa2.json。
+
 **两基准转换（离线一次性，转换脚本零网络；数据源与镜像细节见脚本文件头注释）**：
 
 ```bash
