@@ -15,6 +15,7 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{StatusCode, header};
 use lingtai_core::Lingtai;
+use lingtai_core::backend::StoreBackend;
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_serve::auth::AuthIdentities;
 use lingtai_serve::{AppState, build_router_with_identities};
@@ -481,4 +482,254 @@ async fn ui_acl_gate_and_nav_visibility() {
     let resp = req::<&str, &str>(&app, "GET", "/", &[], "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(body_string(resp).await.contains("href=\"/acl\""));
+}
+
+// ---- M44（spec Part C，R-M44-5）：REST /api/project-team 三端点 ----
+
+/// [`multi_app`] 同款夹具 + 共享 `Arc<Lingtai>`（审计事件直查 events 表，
+/// tests/users.rs `authed_test_app` 同源口径）。
+async fn multi_app_with_store(dir: &Path) -> (axum::Router, String, String, Arc<Lingtai>) {
+    let state = test_state(dir);
+    let lt = Arc::clone(&state.lt);
+    let app = build_router_with_identities(
+        state,
+        Some(AuthIdentities::db_backed(
+            Some(BOOTSTRAP.into()),
+            lt.clone(),
+        )),
+    );
+    let alice = create_user_via_api(&app, "alice", false).await;
+    let root = create_user_via_api(&app, "root", true).await;
+    (app, alice, root, lt)
+}
+
+/// 超管请求头（JSON body 请求按需补 content-type——users.rs `bearer`
+/// 同款口径）。
+fn root_headers_maybe_json(tok: &str, body: &str) -> Vec<(String, String)> {
+    let mut hdrs = vec![("authorization".to_string(), format!("Bearer {tok}"))];
+    if !body.is_empty() {
+        hdrs.push(("content-type".to_string(), "application/json".to_string()));
+    }
+    hdrs
+}
+
+/// 三端点权限矩阵：未认证 401（bootstrap 模式中间件拒）/ 普通用户 403
+/// （`acl_management_denied` 同款门）/ 超管过门（成功形状在下文用例锁定，
+/// 此处只验不出现 401/403）。
+#[tokio::test]
+async fn rest_project_team_gates_401_403_and_super_passes() {
+    let dir = DataDir::new();
+    let (app, tok_alice, tok_root) = multi_app(dir.path()).await;
+
+    let targets: [(&str, &str, &str); 3] = [
+        ("GET", "/api/project-team", ""),
+        ("PUT", "/api/project-team/alpha", r#"{"team":"team:eng"}"#),
+        ("DELETE", "/api/project-team/alpha", ""),
+    ];
+    for (method, uri, body) in targets {
+        // 未认证 → 401
+        assert_eq!(
+            req::<&str, &str>(&app, method, uri, &[], body)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "未认证 {method} {uri} 应 401"
+        );
+        // 普通用户 → 403（与 /api/acl 同款管理门；JSON body 请求补
+        // content-type——Json 提取器先于 handler，否则 415 掩盖门判定）
+        let mut alice_hdrs = vec![("authorization".to_string(), format!("Bearer {tok_alice}"))];
+        if !body.is_empty() {
+            alice_hdrs.push(("content-type".to_string(), "application/json".to_string()));
+        }
+        assert_eq!(
+            req(&app, method, uri, &alice_hdrs, body).await.status(),
+            StatusCode::FORBIDDEN,
+            "非超管 {method} {uri} 应 403"
+        );
+        // 超管过门
+        let st = req(
+            &app,
+            method,
+            uri,
+            &root_headers_maybe_json(&tok_root, body),
+            body,
+        )
+        .await
+        .status();
+        assert!(
+            st != StatusCode::UNAUTHORIZED && st != StatusCode::FORBIDDEN,
+            "超管 {method} {uri} 应过权限门（got {st}）"
+        );
+    }
+}
+
+/// CRUD 全链：空表 [] → PUT 行回显四字段 → 多行回读 project ASC →
+/// UPSERT 覆盖仍一行 → 校验 400 六负例（不落行）→ DELETE 204 幂等行消。
+#[tokio::test]
+async fn rest_project_team_crud_roundtrip_and_validation() {
+    let dir = DataDir::new();
+    let (app, _tok_alice, tok_root) = multi_app(dir.path()).await;
+    let root = root_headers(&tok_root);
+    let root_json = root_with_json_ct(&tok_root);
+
+    // 空表：GET → []
+    let resp = req(&app, "GET", "/api/project-team", &root, "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_string(resp).await, "[]");
+
+    // PUT：200 行回显（project/team/created_at/modified_at 四字段全）
+    let resp = req(
+        &app,
+        "PUT",
+        "/api/project-team/alpha",
+        &root_json,
+        r#"{"team":"team:eng"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(v["project"], "alpha");
+    assert_eq!(v["team"], "team:eng");
+    assert!(
+        v["created_at"].as_str().is_some_and(|s| !s.is_empty()),
+        "行回显应含 created_at：{v}"
+    );
+    assert!(
+        v["modified_at"].as_str().is_some_and(|s| !s.is_empty()),
+        "行回显应含 modified_at：{v}"
+    );
+
+    // 第二行 + 回读：project ASC 排序
+    let resp = req(
+        &app,
+        "PUT",
+        "/api/project-team/beta",
+        &root_json,
+        r#"{"team":"team:platform"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = req(&app, "GET", "/api/project-team", &root, "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let arr = v.as_array().expect("GET 应返回数组");
+    assert_eq!(arr.len(), 2, "两行：{v}");
+    assert_eq!(arr[0]["project"], "alpha", "project 升序首行 alpha");
+    assert_eq!(arr[1]["project"], "beta", "project 升序次行 beta");
+    assert_eq!(arr[0]["team"], "team:eng");
+    assert_eq!(
+        arr[0],
+        serde_json::json!({
+            "project": "alpha", "team": "team:eng",
+            "created_at": arr[0]["created_at"], "modified_at": arr[0]["modified_at"],
+        }),
+        "行 DTO 字段恰四（project/team/created_at/modified_at）"
+    );
+
+    // UPSERT：同 project 覆盖 team，仍一行
+    let resp = req(
+        &app,
+        "PUT",
+        "/api/project-team/alpha",
+        &root_json,
+        r#"{"team":"team:core"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = req(&app, "GET", "/api/project-team", &root, "").await;
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 2, "upsert 不增行");
+    let alpha = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["project"] == "alpha")
+        .unwrap();
+    assert_eq!(alpha["team"], "team:core", "upsert 覆盖 team");
+
+    // 校验 400 六负例（project 三 + team 三），均带 {error} 体且不落行
+    let bad: [(String, &str); 6] = [
+        // project：空白 slug（URL 编码空格 → trim 后空）
+        ("/api/project-team/%20".into(), r#"{"team":"team:eng"}"#),
+        // project：含冒号（URL 编码）
+        ("/api/project-team/a%3Ab".into(), r#"{"team":"team:eng"}"#),
+        // project：>64 chars
+        (
+            format!("/api/project-team/{}", "a".repeat(65)),
+            r#"{"team":"team:eng"}"#,
+        ),
+        // team：无 team: 前缀
+        ("/api/project-team/alpha".into(), r#"{"team":"eng"}"#),
+        // team：三段
+        ("/api/project-team/alpha".into(), r#"{"team":"team:eng:x"}"#),
+        // team：空名
+        ("/api/project-team/alpha".into(), r#"{"team":"team:"}"#),
+    ];
+    for (uri, body) in &bad {
+        let resp = req(&app, "PUT", uri, &root_json, body).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "PUT {uri} 应 400");
+        let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        assert!(
+            v["error"].as_str().is_some_and(|m| !m.is_empty()),
+            "400 体应为非空 error 消息：{v}"
+        );
+    }
+    let resp = req(&app, "GET", "/api/project-team", &root, "").await;
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 2, "400 均不落行");
+
+    // DELETE：204 → 幂等再 204 → 行消
+    let resp = req(&app, "DELETE", "/api/project-team/alpha", &root, "").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let resp = req(&app, "DELETE", "/api/project-team/alpha", &root, "").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT, "缺行同 204（幂等）");
+    let resp = req(&app, "GET", "/api/project-team", &root, "").await;
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let arr = v.as_array().unwrap();
+    assert_eq!(arr.len(), 1, "删后仅 beta");
+    assert_eq!(arr[0]["project"], "beta");
+}
+
+/// 审计事件：`project.team.set` payload {project, team} /
+/// `project.team.delete` payload {project}；actor=操作超管 human:<user>。
+#[tokio::test]
+async fn rest_project_team_audit_events_kind_payload_actor() {
+    let dir = DataDir::new();
+    let (app, _tok_alice, tok_root, lt) = multi_app_with_store(dir.path()).await;
+    let root = root_headers(&tok_root);
+    let root_json = root_with_json_ct(&tok_root);
+
+    let resp = req(
+        &app,
+        "PUT",
+        "/api/project-team/gamma",
+        &root_json,
+        r#"{"team":"team:eng"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = req(&app, "DELETE", "/api/project-team/gamma", &root, "").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    let set_events = StoreBackend::list_events_by_kind(&*lt.store, "project.team.set", 10)
+        .await
+        .unwrap();
+    assert_eq!(set_events.len(), 1, "恰一条 set 事件：{set_events:?}");
+    assert_eq!(set_events[0].actor, "human:root", "actor=操作超管");
+    assert_eq!(
+        set_events[0].payload,
+        serde_json::json!({ "project": "gamma", "team": "team:eng" }),
+        "set payload 含 project+team"
+    );
+
+    let del_events = StoreBackend::list_events_by_kind(&*lt.store, "project.team.delete", 10)
+        .await
+        .unwrap();
+    assert_eq!(del_events.len(), 1, "恰一条 delete 事件：{del_events:?}");
+    assert_eq!(del_events[0].actor, "human:root", "actor=操作超管");
+    assert_eq!(
+        del_events[0].payload,
+        serde_json::json!({ "project": "gamma" }),
+        "delete payload 仅 project"
+    );
 }

@@ -106,6 +106,13 @@ pub fn router() -> Router<Arc<AppState>> {
             "/api/acl/{scope}",
             axum::routing::put(acl_put).delete(acl_delete),
         )
+        // M44（spec Part C，R-M44-5）：project_team 归属管理端点（仅超管，
+        // /api/acl 同款门——项目→团队映射是 L2 泛化的目标解析源）
+        .route("/api/project-team", get(project_team_list))
+        .route(
+            "/api/project-team/{project}",
+            axum::routing::put(project_team_put).delete(project_team_delete),
+        )
         // M15（spec §12.11-3）：用户账号管理端点（仅超管；无鉴权模式同
         // 既有管理面口径开放——信任态）。create/reset 的 token **一次性**
         // 返回，明文永不落库/日志/事件（R-M15-1）。
@@ -1690,6 +1697,174 @@ async fn acl_delete(
     match st.lt.store.delete_acl(&scope, &user).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => error_response(e),
+    }
+}
+
+// ---- M44（spec Part C，R-M44-5）：project_team 归属管理端点（仅超管，/api/acl 同款门） ----
+
+/// project_team 审计事件两类（actor=请求者身份；payload 含 project/team，
+/// 不含凭证）。
+pub(crate) const PROJECT_TEAM_EVENT_SET: &str = "project.team.set";
+pub(crate) const PROJECT_TEAM_EVENT_DELETE: &str = "project.team.delete";
+
+/// project_team 行 wire 形态（字段序 project/team/created_at/modified_at，
+/// 与 DAO 行同源）。
+#[derive(serde::Serialize)]
+struct ProjectTeamDto {
+    project: String,
+    team: String,
+    created_at: String,
+    modified_at: String,
+}
+
+/// 归属写入入参归一校验（沿 [`acl_set_validate`] 形态）：project slug
+/// （非空/无冒号/≤64 chars）+ team 两段 `team:<name>`（name 非空 ≤64）；
+/// 用户可读错误消息（REST 400 体同源）。
+pub(crate) fn project_team_validate(project: &str, team: &str) -> Result<(String, String), String> {
+    let p = project.trim().to_string();
+    if p.is_empty() || p.contains(':') || p.chars().count() > 64 {
+        return Err(format!(
+            "project {project:?} 非法：非空/无冒号/≤64 chars（slug）"
+        ));
+    }
+    let t = team.trim().to_string();
+    let segs: Vec<&str> = t.split(':').collect();
+    if segs.len() != 2 || segs[0] != "team" || segs[1].is_empty() || segs[1].chars().count() > 64 {
+        return Err(format!("team {team:?} 非法：须为两段 team:<name> 形态"));
+    }
+    Ok((p, t))
+}
+
+/// GET /api/project-team：全量归属行（`project` 升序，DAO 同序直传）。
+async fn project_team_list(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    if let Some(denied) = acl_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    match st.lt.store.list_project_team().await {
+        Ok(rows) => {
+            let dtos: Vec<ProjectTeamDto> = rows
+                .iter()
+                .map(|r| ProjectTeamDto {
+                    project: r.project.clone(),
+                    team: r.team.clone(),
+                    created_at: r.created_at.clone(),
+                    modified_at: r.modified_at.clone(),
+                })
+                .collect();
+            (StatusCode::OK, Json(dtos)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// PUT /api/project-team/{project} body `{team}`：UPSERT 后回读行 DTO
+/// （DAO 写入返回 `()`，`created_at`/`modified_at` 库内定——回读取实，
+/// users 管理面 200 行回显同语义）；审计 `project.team.set`。
+#[derive(Deserialize)]
+struct PutProjectTeamRequest {
+    team: String,
+}
+
+async fn project_team_put(
+    State(st): State<Arc<AppState>>,
+    Path(project): Path<String>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Json(req): Json<PutProjectTeamRequest>,
+) -> Response {
+    if let Some(denied) = acl_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let (project, team) = match project_team_validate(&project, &req.team) {
+        Ok(v) => v,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
+    match st.lt.store.set_project_team(&project, &team).await {
+        Ok(()) => {
+            // 主写已提交：事件是审计旁路（失败仅 warn，同 audit_user_event）
+            let actor = user_mgmt_actor(&auth, &headers);
+            audit_project_team_event(&st, PROJECT_TEAM_EVENT_SET, &actor, &project, Some(&team))
+                .await;
+            // 回读组装响应（UPSERT 刚落行，list 必含该 project）
+            let row = st
+                .lt
+                .store
+                .list_project_team()
+                .await
+                .ok()
+                .and_then(|rows| rows.into_iter().find(|r| r.project == project));
+            match row {
+                Some(r) => (
+                    StatusCode::OK,
+                    Json(ProjectTeamDto {
+                        project: r.project,
+                        team: r.team,
+                        created_at: r.created_at,
+                        modified_at: r.modified_at,
+                    }),
+                )
+                    .into_response(),
+                None => error_response(anyhow::anyhow!(
+                    "project_team 行回读缺失（写入刚成功）：{project}"
+                )),
+            }
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// DELETE /api/project-team/{project}：删行；行不存在同 204（幂等，与
+/// acl_delete 同口径）；审计 `project.team.delete`。
+async fn project_team_delete(
+    State(st): State<Arc<AppState>>,
+    Path(project): Path<String>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(denied) = acl_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let project = project.trim().to_string();
+    match st.lt.store.delete_project_team(&project).await {
+        Ok(()) => {
+            let actor = user_mgmt_actor(&auth, &headers);
+            audit_project_team_event(&st, PROJECT_TEAM_EVENT_DELETE, &actor, &project, None).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// project_team 审计事件落库（payload：set `{project, team}` / delete
+/// `{project}`；失败仅 warn 不阻断管理操作——[`audit_user_event`] 同款
+/// 审计旁路口径）。
+async fn audit_project_team_event(
+    st: &Arc<AppState>,
+    kind: &str,
+    actor: &str,
+    project: &str,
+    team: Option<&str>,
+) {
+    let payload = match team {
+        Some(t) => serde_json::json!({ "project": project, "team": t }),
+        None => serde_json::json!({ "project": project }),
+    };
+    let e = lingtai_core::model::NewEvent {
+        kind: kind.to_string(),
+        actor: actor.to_string(),
+        payload,
+    };
+    if let Err(err) = lingtai_core::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
+        tracing::warn!(kind, error = %err, "project_team 审计事件落库失败（主操作已提交）");
     }
 }
 
