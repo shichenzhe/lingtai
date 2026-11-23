@@ -83,6 +83,7 @@ pub fn supported_agents() -> Vec<&'static str> {
 pub fn registry(name: &str) -> anyhow::Result<Arc<dyn AgentAdapter>> {
     match name {
         "claude-code" => Ok(Arc::new(crate::adapters::claude_code::ClaudeCodeAdapter)),
+        "pi" => Ok(Arc::new(crate::adapters::pi::PiAdapter)),
         other if supported_agents().contains(&other) => {
             anyhow::bail!("{UNSUPPORTED_MSG}：{other}（spec §5.4，等格式样本后补 adapter）")
         }
