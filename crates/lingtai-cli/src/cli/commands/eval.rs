@@ -85,10 +85,16 @@
 //! M37（收尾批，R-M37-3）：报告 `qa_judge.per_query` 逐查询分数数组
 //! （元素 `{idx, subset, score}`——idx = dataset.queries 下标，与源
 //! dataset 行对齐，事后分析 join 文本即可做 temporal 严格/顺序等任意
-//! 拆分，不再只能读构成数字）；随 `--qa-judge` **恒出**（by_subset 同款
-//! additive 键）；skip 查询（HTTP 400 语法类/缺 answer）不进数组，parse
-//! fail 按 0.0 记（与总分「非法输出按 0 计不剔分母」同口径）；qa 关 =
-//! qa_judge 键整体不出，per_query 随之缺席（零漂移）。
+//! 拆分，不再只能读构成数字）；skip 查询（HTTP 400 语法类/缺 answer）
+//! 不进数组，parse fail 按 0.0 记（与总分「非法输出按 0 计不剔分母」
+//! 同口径）；qa 关 = qa_judge 键整体不出，per_query 随之缺席（零漂移）。
+//! M38（体积面收窄，M37 终审 Info-1）：per_query 的「随 --qa-judge 恒出」
+//! （R-M37-3）改 **opt-in**——仅 `--qa-judge --qa-per-query` 双开时出现
+//! （LOCOMO n≈1297 时 per_query ~8k 行 pretty JSON 是报告体积面；键落地
+//! 未满一天、零外部消费者，改 opt-in 向后兼容面最小——行为反转经用户
+//! 裁定授权，缺省报告回到 M37 前形态）；收集链不动（恒收集），构造门按
+//! 旗标置 Some/None + skip_serializing_if；单独给 --qa-per-query 而无
+//! --qa-judge = 明确报错（R-M38-2：per_query 语义依赖 QA 链）。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -252,7 +258,7 @@ const FILLERS: &[&str] = &[
 /// eval 子命令入口：数据集来源二选一（--dataset-file 外部文件 / 缺省
 /// synth 套件；clap 已保证互斥与缺省零漂移）→ 校验参数 → 自建 tokio
 /// Runtime 跑 [`run_eval`] → 表格 / JSON 输出（stdout 数据通道）。
-/// 平参签名与 main.rs 的 clap 变体解构一一对应（13 参，见 allow）。
+/// 平参签名与 main.rs 的 clap 变体解构一一对应（14 参，见 allow）。
 #[allow(clippy::too_many_arguments)]
 pub fn execute(
     suite: String,
@@ -268,7 +274,14 @@ pub fn execute(
     qa_judge: bool,
     qa_context_date: bool,
     qa_bootstrap_context: bool,
+    qa_per_query: bool,
 ) -> Result<()> {
+    // M38 R-M38-2 旗标依赖声明：per_query 是 QA 链逐查询 judge 分数，
+    // 无 --qa-judge 单独给 = 配置性错误早失败（先于数据集解析/起 serve/
+    // 读 env；文案与 --embedding-* 成对校验同族）
+    if qa_per_query && !qa_judge {
+        bail!("--qa-per-query 需要 --qa-judge（per_query 是 QA 链逐查询分数）");
+    }
     // --dataset-file 时跳过 gen_dataset（suite 定为 clap 缺省值，不解析）；
     // 都不给 → suite 缺省 synth-zh-100，与 M11 行为零漂移。报告溯源：
     // synth → suite 名 + seed；外部 → dataset.source = 路径、suite 置
@@ -314,6 +327,9 @@ pub fn execute(
             context_date: qa_context_date,
             // M36 --qa-bootstrap-context：同族随 QA 链携带（qa 关时闲置）
             bootstrap_context: qa_bootstrap_context,
+            // M38 --qa-per-query：同族随 QA 链携带（qa 关路径到不了——
+            // R-M38-2 依赖校验已拦；构造门按它置 per_query Some/None）
+            per_query: qa_per_query,
         })
     } else {
         None
@@ -850,12 +866,15 @@ struct QaJudgeMetrics {
     n: usize,
     judge_parse_fail: u32,
     judge_model: String,
-    /// 逐查询分数明细（M37，R-M37-3）：随 --qa-judge **恒出**（by_subset
-    /// 同款报告面 additive 键）；长度 = `n`（进 QA 链查询数——HTTP 400
-    /// skip 与缺 answer 不进，parse fail 进且 score=0.0）；qa 关 =
-    /// qa_judge 键整体不出（[`Option::is_none`]），per_query 随之缺席，
-    /// 缺省报告逐字节零漂移。
-    per_query: Vec<PerQueryScore>,
+    /// 逐查询分数明细（M37，R-M37-3；M38 改 opt-in）：仅
+    /// `--qa-judge --qa-per-query` 双开时 Some（收集链恒收集不动——构造
+    /// 门按旗标置 Some/None，见 M38 体积面收窄；LOCOMO n≈1297 时 ~8k
+    /// 行 pretty JSON）；长度 = `n`（进 QA 链查询数——HTTP 400 skip 与
+    /// 缺 answer 不进，parse fail 进且 score=0.0）；仅 --qa-judge / qa
+    /// 关 = None → 键不出现（qa 关时随 qa_judge 键整体缺席，缺省报告
+    /// 逐字节零漂移，回到 M37 前形态）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    per_query: Option<Vec<PerQueryScore>>,
     /// per-subset 分层（M33，R-M33-5）：键 = 查询 subset 名（LOCOMO
     /// 转换的 cat2 = temporal 类单列）；无 subset 查询（缺省
     /// [`SUBSET_DEFAULT`] 哨兵）不进桶；**随 --qa-judge 恒出**（qa 开
@@ -910,6 +929,10 @@ struct QaChat {
     /// [`merge_bootstrap_hits`]）；关 = 上下文 = 主路命中原样（零新增
     /// REST 调用，零漂移）。
     bootstrap_context: bool,
+    /// M38 `--qa-per-query`：开 = 报告 `qa_judge.per_query` 逐查询分数
+    /// 数组出场（收集链恒收集，构造门按本旗标置 Some/None——体积面
+    /// opt-in，缺省报告回到 M37 前形态）；关 = 无 per_query 键。
+    per_query: bool,
 }
 
 /// `LINGTAI_EVAL_EXTRA_TOML` 字符串 → QA 链 chat 配置（控制者裁定：
@@ -1644,8 +1667,10 @@ async fn eval_body(
         // 全部查询 skip/缺 answer）不除零，score 0.0 + n=0 如实呈现。
         // by_subset（M33 R-M33-5）：随 --qa-judge 恒出（qa 开即 Some——
         // 空桶 Some({}) 如实呈现，开而无 subset 查询是数据事实）。
-        // per_query（M37 R-M37-3）：随 --qa-judge 恒出（qa 开即数组——
-        // 空 Vec [] 如实呈现，与 by_subset 空桶同款）。
+        // per_query（M37 R-M37-3；M38 改 opt-in）：仅 --qa-judge
+        // --qa-per-query 双开才 Some（收集链恒收集不动——门在构造/
+        // 序列化侧，Vec 移入 Option 零拷贝）；仅 --qa-judge = None →
+        // 键不出现（报告回到 M37 前形态）。
         // bootstrap_context（M36）：旗标开才 Some(true)——additive 溯源
         // 键，关 = 键不出现（报告逐字节零漂移）
         qa_judge: qa.map(|chat| QaJudgeMetrics {
@@ -1653,7 +1678,7 @@ async fn eval_body(
             n: qa_n,
             judge_parse_fail: qa_fail,
             judge_model: chat.judge_model.clone(),
-            per_query: qa_per_query,
+            per_query: chat.per_query.then_some(qa_per_query),
             by_subset: qa_by_subset.map(|buckets| {
                 buckets
                     .into_iter()
@@ -3848,14 +3873,21 @@ mod tests {
 
     /// 测试用 QA chat 上下文（端点 = mock server；judge_model 进报告断言）。
     fn qa_chat(server: &MockServer) -> QaChat {
-        qa_chat_opts(server, false, false)
+        qa_chat_opts(server, false, false, false)
     }
 
-    /// [`qa_chat`] 的 M33/M36 旋钮形态：`context_date` = `--qa-context-date`
-    /// 旗标（开 = 上下文日期前缀；by_subset 分层不受它控——R-M33-5）、
-    /// `bootstrap` = `--qa-bootstrap-context` 旗标（开 = 两路 type 过滤
-    /// 前置命中拼装生成上下文——M36 A3-1 消费层分层模拟）。
-    fn qa_chat_opts(server: &MockServer, context_date: bool, bootstrap: bool) -> QaChat {
+    /// [`qa_chat`] 的 M33/M36/M38 旋钮形态：`context_date` =
+    /// `--qa-context-date` 旗标（开 = 上下文日期前缀；by_subset 分层不受
+    /// 它控——R-M33-5）、`bootstrap` = `--qa-bootstrap-context` 旗标
+    /// （开 = 两路 type 过滤前置命中拼装生成上下文——M36 A3-1 消费层
+    /// 分层模拟）、`per_query` = `--qa-per-query` 旗标（开 = 报告出
+    /// per_query 数组——M38 opt-in 构造门）。
+    fn qa_chat_opts(
+        server: &MockServer,
+        context_date: bool,
+        bootstrap: bool,
+        per_query: bool,
+    ) -> QaChat {
         let cfg = lingtai_core::llm::ChatCfg {
             base_url: server.uri(),
             model: "mock-judge-model".to_string(),
@@ -3867,6 +3899,7 @@ mod tests {
             judge_model: cfg.model.clone(),
             context_date,
             bootstrap_context: bootstrap,
+            per_query,
         }
     }
 
@@ -4443,7 +4476,7 @@ mod tests {
                 0,
                 None,
                 0,
-                Some(&qa_chat_opts(&server, true, false)), // M33 旗标开
+                Some(&qa_chat_opts(&server, true, false, false)), // M33 旗标开
             )
             .await
             .unwrap();
@@ -4517,7 +4550,7 @@ mod tests {
                 0,
                 None,
                 0,
-                Some(&qa_chat_opts(&server, true, false)),
+                Some(&qa_chat_opts(&server, true, false, false)),
             )
             .await
             .unwrap();
@@ -4558,7 +4591,7 @@ mod tests {
                 0,
                 None,
                 0,
-                Some(&qa_chat_opts(&server, true, false)),
+                Some(&qa_chat_opts(&server, true, false, false)),
             )
             .await
             .unwrap();
@@ -4613,7 +4646,7 @@ mod tests {
                 0,
                 None,
                 0,
-                Some(&qa_chat_opts(&server, true, false)),
+                Some(&qa_chat_opts(&server, true, false, false)),
             )
             .await
             .unwrap();
@@ -4742,7 +4775,7 @@ mod tests {
                 0,
                 None,
                 0,
-                Some(&qa_chat_opts(&server, false, true)), // M36 旗标开
+                Some(&qa_chat_opts(&server, false, true, false)), // M36 旗标开
             )
             .await
             .unwrap();
@@ -4923,7 +4956,7 @@ mod tests {
                 0,
                 None,
                 0,
-                Some(&qa_chat_opts(&server, true, true)), // 两旗标同开
+                Some(&qa_chat_opts(&server, true, true, false)), // 两旗标同开
             )
             .await
             .unwrap();
@@ -4990,15 +5023,18 @@ mod tests {
         assert_eq!(only_main.len(), 2);
     }
 
-    // ---- M37 Task 2：qa_judge.per_query 逐查询分数（R-M37-3） ----
+    // ---- M37 Task 2：qa_judge.per_query 逐查询分数（R-M37-3；M38 改 opt-in） ----
 
-    /// 测①（M37 R-M37-3）：--qa-judge 报告含 per_query 数组——长度 = n
-    /// （进 QA 链查询数）；HTTP 400 skip 的 idx 缺席（idx = dataset.queries
-    /// 下标，事后 join 按它对齐源 dataset 行）；parse fail 条目 score=0.0
-    /// （与总分「非法输出按 0 计不剔分母」同口径）；subset 值与 by_subset
-    /// 键一致（无 subset = SUBSET_DEFAULT 哨兵原样记录——by_subset 桶
-    /// 不收，本数组照记，分母与总分 n 同口径）；JSON 字段形状 idx/subset/
-    /// score。旗标关 = 无键由 qa_judge_flag_off_report_json_has_no_key 锁。
+    /// 测①（M37 R-M37-3；M38 起改双开形态）：--qa-judge --qa-per-query
+    /// 双开 → 报告含 per_query 数组——长度 = n（进 QA 链查询数）；HTTP
+    /// 400 skip 的 idx 缺席（idx = dataset.queries 下标，事后 join 按它
+    /// 对齐源 dataset 行）；parse fail 条目 score=0.0（与总分「非法输出
+    /// 按 0 计不剔分母」同口径）；subset 值与 by_subset 键一致（无
+    /// subset = SUBSET_DEFAULT 哨兵原样记录——by_subset 桶不收，本数组
+    /// 照记，分母与总分 n 同口径）；JSON 字段形状 idx/subset/score。
+    /// 旗标关 = 无键由 qa_judge_flag_off_report_json_has_no_key 锁；
+    /// 仅 --qa-judge（per_query 缺省关）无键由
+    /// qa_per_query_opt_in_off_report_json_has_no_key 锁（M38）。
     #[test]
     fn qa_per_query_scores_in_report() {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -5076,7 +5112,8 @@ mod tests {
                 0,
                 None,
                 0,
-                Some(&qa_chat(&server)),
+                // M38 双开形态：--qa-judge --qa-per-query（per_query 旋钮开）
+                Some(&qa_chat_opts(&server, false, false, true)),
             )
             .await
             .unwrap();
@@ -5084,7 +5121,7 @@ mod tests {
             let q = report.qa_judge.as_ref().expect("qa_judge 块应在");
             assert_eq!(q.n, 3);
             // 长度 = n；idx 序 = 进链序（dataset 行序），400-skip 的 1 缺席
-            let pq = &q.per_query;
+            let pq = q.per_query.as_ref().expect("双开 → per_query 在场");
             assert_eq!(pq.len(), q.n, "per_query 长度 = 进链查询数：{pq:?}");
             let idxs: Vec<usize> = pq.iter().map(|e| e.idx).collect();
             assert_eq!(idxs, vec![0, 2, 3], "400-skip 的 idx 缺席：{pq:?}");
@@ -5128,5 +5165,84 @@ mod tests {
                 assert!(e["score"].is_number(), "score 数值型：{e}");
             }
         });
+    }
+
+    /// 测②（M38 opt-in 锁）：仅 --qa-judge（--qa-per-query 缺省关）→
+    /// 报告含 qa_judge 块但 **无 per_query 键**（收集链恒收集，构造门置
+    /// None + skip_serializing_if——体积面收窄的目的态，报告回到 M37 前
+    /// 形态）；其余 qa_judge 读数（score/n/by_subset）不受影响。
+    #[test]
+    fn qa_per_query_opt_in_off_report_json_has_no_key() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_with_answers(4);
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 0).await;
+            mount_chat_qa(&server, "ans", vec!["1".to_string()]).await;
+            let report = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                Some(&qa_chat(&server)), // 仅 --qa-judge（per_query 旋钮缺省关）
+            )
+            .await
+            .unwrap();
+            let q = report.qa_judge.as_ref().expect("qa_judge 块应在");
+            assert!(
+                q.per_query.is_none(),
+                "仅 --qa-judge → per_query None：{q:?}"
+            );
+            assert_eq!(q.n, ds.cases.len(), "其余 QA 读数不受影响");
+            let json = serde_json::to_string(&report).unwrap();
+            assert!(json.contains("\"qa_judge\""), "qa_judge 块在：{json}");
+            assert!(
+                !json.contains("\"per_query\""),
+                "仅 --qa-judge 无 per_query 键：{json}"
+            );
+        });
+    }
+
+    /// 测③（M38 R-M38-2 旗标依赖锁）：仅 --qa-per-query（无 --qa-judge）
+    /// → execute 明确报错（per_query 语义依赖 QA 链——错误文案带旗标与
+    /// 原因指引，与 --embedding-* 成对校验同族）；execute 顶层校验早
+    /// 失败——不解析数据集、不起 serve、不读 env。
+    #[test]
+    fn qa_per_query_without_qa_judge_errors() {
+        let err = execute(
+            "synth-zh-100".to_string(),
+            None,
+            vec![5, 20],
+            None,
+            None,
+            false,
+            42,
+            0,
+            None,
+            0,
+            false, // --qa-judge 关
+            false,
+            false,
+            true, // 仅 --qa-per-query
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("--qa-per-query 需要 --qa-judge"),
+            "旗标依赖文案：{msg}"
+        );
+        assert!(
+            msg.contains("per_query 是 QA 链逐查询分数"),
+            "带原因指引：{msg}"
+        );
     }
 }

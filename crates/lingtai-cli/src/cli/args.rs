@@ -202,6 +202,14 @@ pub enum Command {
         /// 生效，缺省关 = 零漂移（零新增检索调用、报告零新键）
         #[arg(long)]
         qa_bootstrap_context: bool,
+        /// QA 逐查询分数明细（M38 体积面收窄，opt-in）：报告 qa_judge 块
+        /// 加 per_query 数组（元素 {idx, subset, score}——idx 与源数据集
+        /// queries 行对齐，事后 join 文本可做任意拆分）；LOCOMO n≈1297 时
+        /// ~8k 行 pretty JSON，故仅 --qa-judge --qa-per-query 双开时出现，
+        /// 缺省关 = 报告无 per_query 键（回到 M37 前形态）；需与
+        /// --qa-judge 同给（单独给报错——per_query 是 QA 链逐查询分数）
+        #[arg(long)]
+        qa_per_query: bool,
     },
 }
 
@@ -490,6 +498,7 @@ mod tests {
                 qa_judge,
                 qa_context_date,
                 qa_bootstrap_context,
+                qa_per_query,
             } => {
                 assert_eq!(suite, "synth-zh-100");
                 assert_eq!(dataset_file, None);
@@ -508,6 +517,8 @@ mod tests {
                 assert!(!qa_context_date);
                 // M36：QA 上下文分层前置缺省关（零漂移）
                 assert!(!qa_bootstrap_context);
+                // M38：QA 逐查询分数缺省关（报告无 per_query 键）
+                assert!(!qa_per_query);
             }
             other => panic!("应解析为 Eval，实际 {other:?}"),
         }
@@ -535,6 +546,7 @@ mod tests {
             "--qa-judge",
             "--qa-context-date",
             "--qa-bootstrap-context",
+            "--qa-per-query",
         ])
         .unwrap();
         match cli.command {
@@ -552,6 +564,7 @@ mod tests {
                 qa_judge,
                 qa_context_date,
                 qa_bootstrap_context,
+                qa_per_query,
             } => {
                 assert_eq!(suite, "synth-zh-10");
                 assert_eq!(dataset_file, None);
@@ -570,6 +583,8 @@ mod tests {
                 assert!(qa_context_date);
                 // M36：显式 --qa-bootstrap-context 开
                 assert!(qa_bootstrap_context);
+                // M38：显式 --qa-per-query 开（双开形态）
+                assert!(qa_per_query);
             }
             other => panic!("应解析为 Eval，实际 {other:?}"),
         }

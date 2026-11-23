@@ -104,6 +104,7 @@ fn main() -> anyhow::Result<()> {
             qa_judge,
             qa_context_date,
             qa_bootstrap_context,
+            qa_per_query,
         } => cli::commands::eval::execute(
             suite,
             dataset_file,
@@ -118,6 +119,7 @@ fn main() -> anyhow::Result<()> {
             qa_judge,
             qa_context_date,
             qa_bootstrap_context,
+            qa_per_query,
         )?,
     }
     Ok(())
