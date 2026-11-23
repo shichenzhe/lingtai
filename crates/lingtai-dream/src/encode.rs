@@ -12,7 +12,9 @@
 //! （`StoreBackend`）调用，阻塞池桥接在 SQLite 实现内部。失败分类
 //! （brief 步骤 5）：
 //! - 单条失败（HTTP 4xx/5xx 响应、JSON 解析失败、条目校验失败）→ 计数跳过，
-//!   **水位仍推进**（坏条不重试）；
+//!   **水位仍推进**（坏条不重试；M38 起 JSON 解析失败先同输入单次重试——
+//!   v5 实证 parse-fail 为 temperature 0.2 概率性极早停，见 [`encode_owner`]
+//!   内重试说明，重试仍败才落入本分类）；
 //! - ChatClient 整轮不可达（连接错误，含 DNS）→ 返回 `Err`，**水位不动**，
 //!   调度层 warn 后下一轮重试同一批。
 //!
@@ -167,6 +169,13 @@ pub struct EncodeReport {
     pub transcripts_scanned: usize,
     pub memories_created: usize,
     pub skipped_parse_fail: usize,
+    /// parse-fail 单次重试触发数（M38，Task 2）：首次 parse Err 触发的
+    /// complete+parse 重试计数——重试成功走正常入库路（不进任何 skipped
+    /// 桶），仍败才计 `skipped_parse_fail`。证据链：v5 采集 6 条
+    /// parse-fail 样本全部为 `[` 单字符极早停（temperature 0.2 概率性，
+    /// 非输入确定性——12609 字符 fail 段重放 3/3 成功），重试是对症
+    /// 修法；容错键名扩展判负（无样本支撑）。
+    pub parse_retried: usize,
     pub skipped_llm_error: usize,
     pub skipped_dup: usize,
     /// 敏感信息脱敏命中数（M11，R-M11-1）：LLM 输入侧（transcript
@@ -251,6 +260,7 @@ pub async fn encode_pass(
         total.transcripts_scanned += rep.transcripts_scanned;
         total.memories_created += rep.memories_created;
         total.skipped_parse_fail += rep.skipped_parse_fail;
+        total.parse_retried += rep.parse_retried;
         total.skipped_llm_error += rep.skipped_llm_error;
         total.skipped_dup += rep.skipped_dup;
         total.redacted += rep.redacted;
@@ -398,77 +408,125 @@ async fn encode_owner(
             }
         };
 
-        match parse_items(&raw, &scope, &source) {
-            Ok(items) => {
-                let created = items.len();
-                for mut m in items {
-                    // 产出侧脱敏（M11 双重过滤第二道网）：LLM 回显/补全的
-                    // 凭据（截断边界半截 token 等）入库前再过一遍——
-                    // title 与 body 两道（B 批①：标题同样可能回显凭据）
-                    if redact {
-                        let (body, n) = redact_text(&m.body);
-                        m.body = body;
-                        report.redacted += n;
-                        if let Some(t) = m.title.as_deref() {
-                            let (title, n) = redact_text(t);
-                            m.title = Some(title);
-                            report.redacted += n;
-                        }
-                    }
-                    let mem = lt.add(m).await?;
-                    // M30（spec §B1）：自动批准审计事件——每条新记忆逐条照落
-                    // memories.approved（actor=dream，payload 带 pipeline/
-                    // reason `auto:` 前缀，additive 区分人工批准）。事件失败
-                    // 不阻断 encode 主链：warn 即可（沿 dream 容错惯例，与
-                    // spawn 嵌入失败同款处置）
-                    if let Err(e) = lt
-                        .store
-                        .append_event(&NewEvent {
-                            kind: APPROVED_EVENT_KIND.to_string(),
-                            actor: "dream".to_string(),
-                            payload: serde_json::json!({
-                                "memory_id": mem.id,
-                                "pipeline": "encode",
-                                "reason": "auto: encode",
-                            }),
-                        })
-                        .await
-                    {
-                        tracing::warn!(memory_id = %mem.id, error = %e,
-                            "dream encode: append memories.approved failed; encode continues");
-                    }
-                    // R-M2-7：spawn 后台嵌入（fire-and-forget）——
-                    // embedder 未配置时空转；失败仅 warn，缺行由
-                    // `lingtai embed` backfill 补齐
-                    let lt_e = Arc::clone(lt);
-                    let mid = mem.id.clone();
-                    rt.spawn(async move {
-                        if let Err(e) = lt_e.embed_memory(&mid).await {
-                            tracing::warn!(memory_id = %mid, error = %e,
-                                "dream encode: spawned embed failed; backfill will cover");
-                        }
-                    });
-                    tracing::debug!(memory_id = %mem.id, transcript_id = %t.id, owner,
-                        "dream encode: episodic memory created");
-                }
-                report.memories_created += created;
-                // 编码成功（含空数组产出）：推进该会话"最近已编码"哈希水位
-                // ——下次同内容（换行 id 的重捕获）在此整条 NOOP
-                lt.store.set_dream_state(&enc_key, &hash).await?;
-                last_processed = Some(t.id.as_str());
-            }
-            Err(e) => {
-                // R-M37-2 脱敏面：raw_head 是脱敏链下游的观测——encode 输入
-                // transcript 已过 serve redact（缺省 true），此处落的是脱敏后
-                // 文本；redact=false 部署的日志暴露属部署方裁定。前 200 chars
-                // 与主链 24k 同走 truncate_chars（char_indices 边界安全）。
-                tracing::warn!(transcript_id = %t.id, owner, error = %e,
+        // M38（Task 2）：parse-fail 单次重试。首次 parse Err → 同输入重试
+        // 一次 complete+parse（v5 采集实证：6 条 parse-fail 样本全部为
+        // `[` 单字符极早停——temperature 0.2 概率性而非输入确定性，
+        // 12609 字符 fail 段重放 3/3 成功；容错键名扩展判负——无样本
+        // 支撑，不盲改键名）。重试成功 → 走下方正常入库路（会话哈希
+        // 水位照推）；重试仍 Err → skip 推水位（现状语义）。不动面：
+        // llm_error（complete Err）不重试（两分类语义不动）；空数组是
+        // 合法成功不触发重试。
+        let items = match parse_items(&raw, &scope, &source) {
+            Ok(items) => items,
+            Err(first) => {
+                report.parse_retried += 1;
+                // M37 T3 观测面：warn 字段结构不动，只加 attempt 区分首次/
+                // 重试（首次失败即记——重试救回的条目也留观测痕）
+                tracing::warn!(transcript_id = %t.id, owner, error = %first, attempt = 1,
                     raw_head = %truncate_chars(&raw, RAW_HEAD_CHARS),
-                    "dream encode: LLM output not a valid memory array; skip transcript \
-                     (watermark advances)");
-                report.skipped_parse_fail += 1;
-                last_processed = Some(t.id.as_str());
+                    "dream encode: LLM output not a valid memory array; retrying once");
+                let raw = match chat
+                    .complete(ENCODE_SYSTEM_PROMPT, content, ENCODE_MAX_TOKENS)
+                    .await
+                {
+                    Ok(raw) => raw,
+                    Err(e) => {
+                        if is_unreachable(&e) {
+                            // 整轮不可达：水位不动，调度层 warn 后下轮重试
+                            // 同一批（与首次调用同判据——不可达是轮级属性）
+                            anyhow::bail!(
+                                "dream encode round aborted at transcript {}: chat unreachable: {e:#}",
+                                t.id
+                            );
+                        }
+                        // 重试调用本身 HTTP 4xx/5xx：按 llm_error 分类计数
+                        // 跳过推进（终局失败是调用错误而非输出坏——不重试
+                        // 重试）
+                        tracing::warn!(transcript_id = %t.id, owner, error = %e,
+                            "dream encode: chat call failed on parse retry; skip transcript \
+                             (watermark advances)");
+                        report.skipped_llm_error += 1;
+                        last_processed = Some(t.id.as_str());
+                        continue;
+                    }
+                };
+                match parse_items(&raw, &scope, &source) {
+                    Ok(items) => items,
+                    Err(e) => {
+                        // R-M37-2 脱敏面：raw_head 是脱敏链下游的观测——
+                        // encode 输入 transcript 已过 serve redact（缺省
+                        // true），此处落的是脱敏后文本；redact=false 部署的
+                        // 日志暴露属部署方裁定。前 200 chars 与主链 24k 同走
+                        // truncate_chars（char_indices 边界安全）。
+                        tracing::warn!(transcript_id = %t.id, owner, error = %e, attempt = 2,
+                            raw_head = %truncate_chars(&raw, RAW_HEAD_CHARS),
+                            "dream encode: LLM output not a valid memory array; skip transcript \
+                             (watermark advances)");
+                        report.skipped_parse_fail += 1;
+                        last_processed = Some(t.id.as_str());
+                        continue;
+                    }
+                }
             }
+        };
+        // 正常入库路（M38 起首过成功与重试成功共用；空数组合法成功同途）
+        {
+            let created = items.len();
+            for mut m in items {
+                // 产出侧脱敏（M11 双重过滤第二道网）：LLM 回显/补全的
+                // 凭据（截断边界半截 token 等）入库前再过一遍——
+                // title 与 body 两道（B 批①：标题同样可能回显凭据）
+                if redact {
+                    let (body, n) = redact_text(&m.body);
+                    m.body = body;
+                    report.redacted += n;
+                    if let Some(t) = m.title.as_deref() {
+                        let (title, n) = redact_text(t);
+                        m.title = Some(title);
+                        report.redacted += n;
+                    }
+                }
+                let mem = lt.add(m).await?;
+                // M30（spec §B1）：自动批准审计事件——每条新记忆逐条照落
+                // memories.approved（actor=dream，payload 带 pipeline/
+                // reason `auto:` 前缀，additive 区分人工批准）。事件失败
+                // 不阻断 encode 主链：warn 即可（沿 dream 容错惯例，与
+                // spawn 嵌入失败同款处置）
+                if let Err(e) = lt
+                    .store
+                    .append_event(&NewEvent {
+                        kind: APPROVED_EVENT_KIND.to_string(),
+                        actor: "dream".to_string(),
+                        payload: serde_json::json!({
+                            "memory_id": mem.id,
+                            "pipeline": "encode",
+                            "reason": "auto: encode",
+                        }),
+                    })
+                    .await
+                {
+                    tracing::warn!(memory_id = %mem.id, error = %e,
+                        "dream encode: append memories.approved failed; encode continues");
+                }
+                // R-M2-7：spawn 后台嵌入（fire-and-forget）——
+                // embedder 未配置时空转；失败仅 warn，缺行由
+                // `lingtai embed` backfill 补齐
+                let lt_e = Arc::clone(lt);
+                let mid = mem.id.clone();
+                rt.spawn(async move {
+                    if let Err(e) = lt_e.embed_memory(&mid).await {
+                        tracing::warn!(memory_id = %mid, error = %e,
+                            "dream encode: spawned embed failed; backfill will cover");
+                    }
+                });
+                tracing::debug!(memory_id = %mem.id, transcript_id = %t.id, owner,
+                    "dream encode: episodic memory created");
+            }
+            report.memories_created += created;
+            // 编码成功（含空数组产出）：推进该会话"最近已编码"哈希水位
+            // ——下次同内容（换行 id 的重捕获）在此整条 NOOP
+            lt.store.set_dream_state(&enc_key, &hash).await?;
+            last_processed = Some(t.id.as_str());
         }
     }
 
@@ -482,6 +540,7 @@ async fn encode_owner(
             "transcripts_scanned": report.transcripts_scanned,
             "memories_created": report.memories_created,
             "skipped_parse_fail": report.skipped_parse_fail,
+            "parse_retried": report.parse_retried,
             "skipped_llm_error": report.skipped_llm_error,
             "skipped_dup": report.skipped_dup,
             "redacted": report.redacted,

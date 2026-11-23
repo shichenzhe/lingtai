@@ -14,15 +14,45 @@ use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+/// 假 chat 的单条响应体（200 + assistant content）。
+fn chat_body(assistant_content: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "choices": [{"message": {"role": "assistant", "content": assistant_content}}]
+    }))
+}
+
 /// 假 chat：对 `/chat/completions` 恒回 `assistant_content`（200）。
 /// 不设 expect 次数：dup/空批轮次不会触达 LLM，drop 校验不得因此报错。
 async fn chat_returning(assistant_content: &str) -> (MockServer, ChatClient) {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices": [{"message": {"role": "assistant", "content": assistant_content}}]
-        })))
+        .respond_with(chat_body(assistant_content))
+        .mount(&server)
+        .await;
+    let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
+    (server, chat)
+}
+
+/// 序列假 chat（M38）：首个请求回 `first`，其后恒回 `rest`——wiremock
+/// （0.6）按挂载序匹配（同 priority 稳定排序），`up_to_n_times(1)` 的
+/// 首 mock 命中一次后达匹配上限不再命中（`expect` 只管 drop 校验，不
+/// 限匹配），后续请求落到次 mock。parse-fail 单次重试的首坏/次好形态
+/// 复刻用。
+async fn chat_first_then(
+    first: ResponseTemplate,
+    rest: ResponseTemplate,
+) -> (MockServer, ChatClient) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(first)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(rest)
         .mount(&server)
         .await;
     let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
@@ -93,6 +123,7 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
             transcripts_scanned: 1,
             memories_created: 2,
             skipped_parse_fail: 0,
+            parse_retried: 0,
             skipped_llm_error: 0,
             skipped_dup: 0,
             redacted: 0,
@@ -198,6 +229,7 @@ async fn encode_is_idempotent_by_transcript_source() {
             transcripts_scanned: 1,
             memories_created: 0,
             skipped_parse_fail: 0,
+            parse_retried: 0,
             skipped_llm_error: 0,
             skipped_dup: 1,
             redacted: 0,
@@ -1394,5 +1426,183 @@ async fn encode_project_output_lands_in_sub_scope_and_dedups_in_owner_tree() {
         watermark(&lt).await.as_deref(),
         Some(t.id.as_str()),
         "dup 也推进水位"
+    );
+}
+
+// ---- M38（Task 2）：parse-fail 单次重试（v5 采集实证 6 条样本全部为 ----
+// ---- `[` 单字符极早停——temperature 0.2 概率性，12609 字符 fail 段重放 ----
+// ---- 3/3 成功；容错键名扩展判负，重试是对症修法）                      ----
+
+/// 首坏（`[` 极早停实证形态）次好 → 重试一次后走正常入库路：记忆入库、
+/// parse_retried=1、不吃 parse_fail 计数、行水位成功推进 + 会话哈希水位
+/// 落位（成功路语义，非 skip 路）、恰两次 LLM 调用（单次重试封顶）。
+#[tokio::test]
+async fn parse_fail_retry_recovers_and_ingests() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let content = r#"[{"role":"user","content":"定下来用 pnpm"}]"#;
+    let t = upsert(&lt, "s-1", content).await;
+
+    let (server, chat) = chat_first_then(
+        chat_body("["),
+        chat_body(
+            r#"[{"title":"选型敲定 pnpm","body":"本仓库统一用 pnpm 管理依赖。","tags":["工程"],"type":"episodic"}]"#,
+        ),
+    )
+    .await;
+
+    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false)
+        .await
+        .unwrap();
+    assert_eq!(rep.memories_created, 1, "重试成功照常入库");
+    assert_eq!(rep.parse_retried, 1, "首坏触发一次重试");
+    assert_eq!(rep.skipped_parse_fail, 0, "重试成功不吃 parse_fail 计数");
+
+    let mems = lt
+        .store
+        .list_memories(None, None, None, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(mems.len(), 1);
+    assert_eq!(
+        watermark(&lt).await.as_deref(),
+        Some(t.id.as_str()),
+        "重试成功走成功路推水位"
+    );
+    // 会话哈希水位照推（成功路——重试救回的条目与首过成功同待遇）
+    assert_eq!(
+        lt.store
+            .get_dream_state(&encode_session_key("default", "mac-1", "s-1"))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(content_hash16(content).as_str()),
+        "重试成功推进会话哈希水位（重捕获同内容整条 NOOP）"
+    );
+    // 恰两次 LLM 调用：首坏 + 单次重试
+    assert_eq!(
+        server.received_requests().await.expect("captured").len(),
+        2,
+        "单次重试封顶（首坏 + 重试恰两次调用）"
+    );
+}
+
+/// 两次全坏（恒 `[`）→ 重试发生过（parse_retried=1）但终局 skip：
+/// skipped_parse_fail=1、零入库、行水位照推（现状语义）、会话哈希水位
+/// 不落（未编码成）、恰两次 LLM 调用（不无限重试）；终局 warn 带
+/// attempt=2（区分首次）且 raw_head 照带。
+#[tokio::test]
+async fn parse_fail_retry_exhausted_skips_and_advances() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t = upsert(&lt, "s-1", "内容").await;
+
+    let (server, chat) = chat_returning("[").await;
+
+    let buf = SharedBuf(Default::default());
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(sub);
+
+    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false)
+        .await
+        .unwrap();
+    drop(_guard);
+    assert_eq!(rep.skipped_parse_fail, 1);
+    assert_eq!(rep.parse_retried, 1, "重试发生过（终局仍败）");
+    assert_eq!(rep.memories_created, 0);
+    assert_eq!(
+        watermark(&lt).await.as_deref(),
+        Some(t.id.as_str()),
+        "两次全坏照推水位（现状语义）"
+    );
+    assert!(
+        lt.store
+            .list_memories(None, None, None, 10, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        lt.store
+            .get_dream_state(&encode_session_key("default", "mac-1", "s-1"))
+            .await
+            .unwrap()
+            .is_none(),
+        "终局 parse_fail 不落会话哈希水位（重捕获同内容可再试）"
+    );
+    assert_eq!(
+        server.received_requests().await.expect("captured").len(),
+        2,
+        "单次重试封顶，不无限重试"
+    );
+
+    // 终局 warn 带 attempt=2（M37 T3 字段结构不动，只加 attempt 区分），
+    // raw_head 照带（`[` 本体即 head）
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains("attempt=2"),
+        "重试终局 warn 应带 attempt=2：{log}"
+    );
+    assert!(log.contains("raw_head"), "终局 warn 照带 raw_head：{log}");
+}
+
+/// 好输出 → 零重试：parse_retried=0、单次 LLM 调用（重试面不误伤
+/// 正常路径）。
+#[tokio::test]
+async fn good_output_never_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    upsert(&lt, "s-1", r#"[{"role":"user","content":"定下来用 pnpm"}]"#).await;
+
+    let (server, chat) = chat_returning(
+        r#"[{"title":"选型敲定 pnpm","body":"本仓库统一用 pnpm 管理依赖。","tags":["工程"],"type":"episodic"}]"#,
+    )
+    .await;
+    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false)
+        .await
+        .unwrap();
+    assert_eq!(rep.memories_created, 1);
+    assert_eq!(rep.parse_retried, 0, "好输出零重试");
+    assert_eq!(rep.skipped_parse_fail, 0);
+    assert_eq!(
+        server.received_requests().await.expect("captured").len(),
+        1,
+        "好输出恰一次 LLM 调用"
+    );
+}
+
+/// 首坏次 5xx → 重试的 complete 调用本身失败：按 llm_error 分类计数
+/// （终局失败是调用错误而非输出坏，不重试重试）、parse_retried=1 照计
+/// （重试发生过）、水位照推。
+#[tokio::test]
+async fn parse_fail_retry_llm_error_classifies_and_advances() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t = upsert(&lt, "s-1", "内容").await;
+
+    let (server, chat) = chat_first_then(
+        chat_body("["),
+        ResponseTemplate::new(500).set_body_string("upstream boom on retry"),
+    )
+    .await;
+    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false)
+        .await
+        .unwrap();
+    assert_eq!(rep.skipped_llm_error, 1, "重试调用 5xx 按 llm_error 分类");
+    assert_eq!(rep.skipped_parse_fail, 0, "终局不是 parse 失败");
+    assert_eq!(rep.parse_retried, 1, "重试发生过");
+    assert_eq!(rep.memories_created, 0);
+    assert_eq!(
+        watermark(&lt).await.as_deref(),
+        Some(t.id.as_str()),
+        "llm_error 单条失败照推水位"
+    );
+    assert_eq!(
+        server.received_requests().await.expect("captured").len(),
+        2,
+        "5xx 后不再三试"
     );
 }
