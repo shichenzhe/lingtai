@@ -83,7 +83,9 @@ pub fn supported_agents() -> Vec<&'static str> {
 pub fn registry(name: &str) -> anyhow::Result<Arc<dyn AgentAdapter>> {
     match name {
         "claude-code" => Ok(Arc::new(crate::adapters::claude_code::ClaudeCodeAdapter)),
+        "codex" => Ok(Arc::new(crate::adapters::codex::CodexAdapter)),
         "cursor" => Ok(Arc::new(crate::adapters::vscdb::CURSOR)),
+        "gemini-cli" => Ok(Arc::new(crate::adapters::gemini_cli::GeminiCliAdapter)),
         "opencode" => Ok(Arc::new(crate::adapters::opencode::OpencodeAdapter)),
         "pi" => Ok(Arc::new(crate::adapters::pi::PiAdapter)),
         "trae" => Ok(Arc::new(crate::adapters::vscdb::TRAE)),

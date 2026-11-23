@@ -209,7 +209,8 @@ fn collect_messages(v: &serde_json::Value, fallback: &str, out: &mut Vec<(Role, 
 }
 
 /// 时间字段值（RFC3339 串 / epoch ms 数）→ RFC3339 串；不可解析 None。
-fn ts_of(v: &serde_json::Value) -> Option<String> {
+/// （crate 内共享——gemini-cli 同款容忍策略。）
+pub(crate) fn ts_of(v: &serde_json::Value) -> Option<String> {
     match v {
         serde_json::Value::String(s) => {
             chrono::DateTime::parse_from_rfc3339(s).ok().map(|t| {
