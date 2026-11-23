@@ -18,7 +18,7 @@ use lingtai_core::model::{MemoryStatus, MemoryType, NewEvent, NewMemory};
 use lingtai_core::vector::Embedder;
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_serve::backup::backup_loop;
-use lingtai_serve::{AppState, ServeConfig, build_router};
+use lingtai_serve::{AppState, DreamCfg, ServeConfig, ServerCfg, StorageCfg, build_router, run};
 use tower::ServiceExt;
 use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -4057,4 +4057,238 @@ async fn api_search_query_rewrite_without_chat_degrades_to_200() {
     let body = json_body(resp).await;
     assert!(!body["hits"].as_array().unwrap().is_empty());
     assert!(body.get("rewritten_query").is_none());
+}
+
+// ---- M42（Task 1，R-M42-1）：serve run() 接线行为级锚 ----
+//
+// M41 终审 F-2 补漏：run() 内 `owner: dream_owner(&cfg)` 与
+// `default_scope = dream_default_scope(&cfg)` 两行接线此前无行为级防线
+// （既有防线是 lib.rs helper 单测 + local.rs 集成测**手工复刻**接线——
+// 删接线行无任何测试红）。本组用真 `run(cfg)` 起服（tokio::spawn + 轮询
+// /api/index 就绪，bin_e2e 就绪探测同款）→ /mcp 三步会话直连工具，
+// 锚住两行接线的端到端行为。
+
+/// 真 `run(cfg)` 起服：随机端口（bind :0 取号后释放，racy 窗口对测试
+/// 可接受——bin_e2e 先例）+ sqlite 临时目录 + 可选 `[dream]
+/// default_user` 覆盖。就绪后返回 (基地址, 数据目录 guard)；run() 提前
+/// 退出（bind 失败等）经 oneshot 快败带原因，不空等 20s 超时。
+async fn spawn_run_serve(default_user: Option<&str>) -> (String, DataDir) {
+    let port = {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let dir = DataDir::new();
+    let cfg = ServeConfig {
+        server: ServerCfg {
+            bind: format!("127.0.0.1:{port}"),
+            auth_token: None,
+        },
+        storage: StorageCfg {
+            data_dir: dir.path().display().to_string(),
+            ..Default::default()
+        },
+        dream: match default_user {
+            Some(u) => DreamCfg {
+                default_user: u.into(),
+                ..Default::default()
+            },
+            None => DreamCfg::default(),
+        },
+        ..Default::default()
+    };
+    let (err_tx, mut err_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let res = run(cfg).await;
+        // 接收端在测试就绪后即弃——发送失败静默（正常 teardown 路径）
+        let _ = err_tx.send(res.map(|()| String::new()).map_err(|e| e.to_string()));
+    });
+    let base = format!("http://127.0.0.1:{port}");
+    let mut ready = false;
+    for _ in 0..100 {
+        if let Ok(Ok(r)) = tokio::time::timeout(
+            Duration::from_secs(2),
+            reqwest::get(format!("{base}/api/index")),
+        )
+        .await
+        {
+            if r.status().as_u16() == 200 {
+                ready = true;
+                break;
+            }
+        }
+        if let Ok(msg) = err_rx.try_recv() {
+            panic!("run() 提前退出（未就绪即返回）：{msg:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(ready, "serve 20s 内未就绪：{base}");
+    (base, dir)
+}
+
+/// 经 /mcp 三步会话（initialize → notifications/initialized →
+/// tools/call；与 local.rs 验收流同源）跑一次工具调用，返回 tools/call
+/// 的（SSE）响应体文本。
+async fn mcp_tools_call(base: &str, name: &str, arguments: serde_json::Value) -> String {
+    let client = reqwest::Client::new();
+    let init = client
+        .post(format!("{base}/mcp"))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .body(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init.status().as_u16(), 200, "initialize 应 200");
+    let sid = init
+        .headers()
+        .get("mcp-session-id")
+        .expect("initialize 应下发 mcp-session-id")
+        .to_str()
+        .unwrap()
+        .to_string();
+    client
+        .post(format!("{base}/mcp"))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-session-id", &sid)
+        .body(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        .send()
+        .await
+        .unwrap();
+    client
+        .post(format!("{base}/mcp"))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-session-id", &sid)
+        .body(
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+}
+
+/// 只读直查 transcripts 行的 owner 位（machine+session 定位；缺行 →
+/// None）。与 [`count`] 同款只读连接形态。
+fn transcript_owner(data_dir: &Path, machine: &str, session_id: &str) -> Option<String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        data_dir.join("lingtai.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    match conn.query_row(
+        "SELECT owner FROM transcripts WHERE machine = ?1 AND session_id = ?2",
+        [machine, session_id],
+        |r| r.get(0),
+    ) {
+        Ok(o) => Some(o),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => panic!("transcripts owner 查询失败：{e}"),
+    }
+}
+
+/// 锚形态（R-M42-1）：`[dream] default_user = "accept"` 部署 → 真
+/// `run()` 组装的 /mcp 直连 `mem_capture` transcript **owner 位** =
+/// accept（default 名下无行——跨租户对称性）；同键第二锚：`mem_add`
+/// 无 scope 落 `personal:accept`（`dream_default_scope` 接线行——M41
+/// 终审 F-2 的两行接线在此一并锚住）。删 run() 任一接线行（退化为
+/// pre-M41 硬编码 "default"/"personal:default"）→ 本测必红。
+#[tokio::test]
+async fn run_wiring_mem_capture_owner_follows_dream_default_user() {
+    let (base, dir) = spawn_run_serve(Some("accept")).await;
+
+    // 锚一（F-2 owner 行）：transcript owner 位 = 配置操作者 accept
+    let body = mcp_tools_call(
+        &base,
+        "mem_capture",
+        serde_json::json!({
+            "kind": "transcript",
+            "payload": {
+                "machine": "serve-m42t1", "project": "lingtai",
+                "session_id": "s-anchor", "agent": "claude-code",
+                "content": "accept 部署操作者的会话流水（M42 run() 接线锚）"
+            }
+        }),
+    )
+    .await;
+    assert!(body.contains("ok"), "mem_capture 应成功：{body}");
+    assert_eq!(
+        transcript_owner(dir.path(), "serve-m42t1", "s-anchor").as_deref(),
+        Some("accept"),
+        "transcript owner 位 = 配置操作者 accept（run() dream_owner 接线）"
+    );
+
+    // 锚二（F-2 default_scope 行）：mem_add 无 scope → personal:accept
+    let body = mcp_tools_call(
+        &base,
+        "mem_add",
+        serde_json::json!({
+            "type": "semantic",
+            "body": "M42 run() 缺省落点锚正文：accept 部署锚点"
+        }),
+    )
+    .await;
+    assert!(
+        body.contains("personal:accept"),
+        "mem_add 无 scope 应落 personal:accept（run() dream_default_scope 接线）：{body}"
+    );
+    assert!(
+        !body.contains("personal:default"),
+        "不得再落缺省 personal:default（owner 错位）：{body}"
+    );
+}
+
+/// 现状锁形态：`default_user` 缺省（"default"）→ mem_capture owner 位 =
+/// default、mem_add 无 scope 落 personal:default（M41 接线前行为逐字节
+/// 不变——缺省部署零漂移）。
+#[tokio::test]
+async fn run_wiring_mem_capture_owner_defaults_to_default() {
+    let (base, dir) = spawn_run_serve(None).await;
+
+    let body = mcp_tools_call(
+        &base,
+        "mem_capture",
+        serde_json::json!({
+            "kind": "transcript",
+            "payload": {
+                "machine": "serve-m42t1", "project": "lingtai",
+                "session_id": "s-default", "agent": "claude-code",
+                "content": "缺省部署操作者的会话流水（M42 run() 现状锁）"
+            }
+        }),
+    )
+    .await;
+    assert!(body.contains("ok"), "mem_capture 应成功：{body}");
+    assert_eq!(
+        transcript_owner(dir.path(), "serve-m42t1", "s-default").as_deref(),
+        Some("default"),
+        "缺省 owner=default（现状锁：未配 default_user 的部署行为不变）"
+    );
+
+    let body = mcp_tools_call(
+        &base,
+        "mem_add",
+        serde_json::json!({
+            "type": "semantic",
+            "body": "M42 run() 缺省形态锁正文：default 部署锚点"
+        }),
+    )
+    .await;
+    assert!(
+        body.contains("personal:default"),
+        "缺省 mem_add 无 scope 应保持 personal:default（零漂移）：{body}"
+    );
+    assert!(
+        !body.contains("personal:accept"),
+        "缺省部署不得漂到 personal:accept：{body}"
+    );
 }

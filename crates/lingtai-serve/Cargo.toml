@@ -32,3 +32,7 @@ toml = "0.8"
 sqlx.workspace = true
 tracing-subscriber.workspace = true
 wiremock = "0.6"
+# M42 Task 1：run() 接线行为级锚——真起服（tokio::spawn run + 轮询
+# /api/index）后 /mcp 三步会话打 mem_capture/mem_add 的 HTTP 客户端
+# （local.rs 同款流；仅测试消费）
+reqwest.workspace = true
