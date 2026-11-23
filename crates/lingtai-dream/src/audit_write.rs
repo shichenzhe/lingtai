@@ -14,8 +14,10 @@
 //!    （「改用 MySQL」vs「统一用 PostgreSQL」），BM25 贡献本为零、
 //!    e2e 实证全靠向量路命中）：查询向量 = 新条 [`Lingtai::embed_text`]
 //!    （title+空行+body——与库内存量向量同域）经 [`Lingtai::embed_query`]
-//!    现场重嵌入，`store.knn` filter = 同 scope 精确 + active|pending
-//!    （link 级 [`KnnFilter`] 形态）召回 `N+1` 条后**剔除新条自身**
+//!    现场重嵌入，`store.knn` filter = 同 scope 精确 + 仅 Active
+//!    （re-review Med：Pending 不参与对账——其向量会占满召回槽把真
+//!    相关 Active 挤出 rank 窗，覆盖面回退；与回表防御口径对齐）
+//!    召回 `N+1` 条后**剔除新条自身**
 //!    （encode 的后台嵌入与对账并发，自身向量可能已落库——余弦恒 1.0
 //!    必居榜首），余下截断到 [`CROSS_CHECK_NEIGHBORS`]；命中行回表取
 //!    全文（knn 只给 id/余弦分）；无 embedder 部署（无 `[llm.embedding]`）
@@ -167,7 +169,9 @@ pub async fn cross_check(
 ) -> Outcome {
     // 1. 近邻检索（T1 fix1：纯向量 knn）：查询向量 = 新条嵌入文本
     //    （与库内存量向量同域）现场重嵌入；knn 过滤同 scope 精确 +
-    //    active|pending（link 级 KnnFilter 形态）
+    //    active（re-review Med：仅 Active 参与对账——filter 收 Pending
+    //    会让 Pending 向量占满召回槽把真相关 Active 挤出 rank 窗，
+    //    覆盖面回退；回表防御口径同此对齐）
     let qvec = match lt.embed_query(&Lingtai::embed_text(new)).await {
         Ok(Some(v)) => v,
         Ok(None) => {
@@ -186,7 +190,7 @@ pub async fn cross_check(
     let knn_filter = KnnFilter {
         type_: None,
         scope: Some(new.scope.clone()),
-        statuses: vec![MemoryStatus::Active, MemoryStatus::Pending],
+        statuses: vec![MemoryStatus::Active],
     };
     let hits = match lt
         .store

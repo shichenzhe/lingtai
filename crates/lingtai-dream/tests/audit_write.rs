@@ -493,6 +493,64 @@ async fn low_similarity_top1_gates_without_llm_call() {
     );
 }
 
+/// ④ 伴生（re-review Med）：Pending 旧条不参与对账——knn filter 仅
+/// Active。歧视性形态：6 条 Pending 向量对查询的余弦全部高于真相关
+/// Active 旧条（挤占 N+1=6 召回窗），若 filter 收 Pending 则 Active 被
+/// 挤出 rank 窗 → 门下零 LLM（覆盖面回退）；Active-only 下照常对账。
+#[tokio::test]
+async fn pending_crowd_does_not_push_active_out_of_recall_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lt, _embed_server) = knn_harness(dir.path(), Q).await;
+    // 6 条 Pending：向量对 Q 的余弦全部 > cos(Q, NEAR) ≈ 0.9984
+    // （k = N+1 = 6——恰好挤满召回窗）
+    let crowd = [
+        [0.96, 0.15],
+        [0.958, 0.15],
+        [0.956, 0.15],
+        [0.954, 0.15],
+        [0.952, 0.15],
+        [0.95, 0.16],
+    ];
+    for (i, v) in crowd.iter().enumerate() {
+        let p = lt
+            .add(NewMemory {
+                type_: MemoryType::Episodic,
+                scope: SCOPE.into(),
+                title: Some(format!("待复核 {i}")),
+                body: format!("待复核事项 {i}：本仓库构建工具链。"),
+                confidence: 0.8,
+                status: MemoryStatus::Pending,
+                tags: vec![],
+                sources: vec![],
+            })
+            .await
+            .unwrap();
+        seed_vector(&lt, &p.id, *v).await;
+    }
+    let old = active_memory(&lt, SCOPE, "选型 pnpm", "本仓库统一用 pnpm 管理依赖。").await;
+    seed_vector(&lt, &old.id, NEAR).await;
+    let new = active_memory(&lt, SCOPE, "选型 npm", "本仓库统一用 npm 管理依赖。").await;
+
+    let (server, chat) = chat_returning(
+        r#"{"verdict":"supersede","reason":"旧记忆称 pnpm，新记忆纠正为 npm","old":1}"#,
+    )
+    .await;
+    let outcome = cross_check(&lt, &chat, &new, false, &mut 0).await;
+    assert_eq!(
+        outcome,
+        Outcome::Decided(Verdict::SupersedeOld {
+            old_id: old.id.clone()
+        }),
+        "Active 旧条不被 Pending 挤出召回窗——对账照常触达"
+    );
+    // 送审 neighbors 只含 Active 旧条（Pending 不进对账面）
+    let reqs = server.received_requests().await.expect("captured requests");
+    let user = user_json_of(&reqs[0]);
+    let neighbors = user["neighbors"].as_array().unwrap();
+    assert_eq!(neighbors.len(), 1, "Pending 旧条不进送审面");
+    assert_eq!(neighbors[0]["body"], json!("本仓库统一用 pnpm 管理依赖。"));
+}
+
 /// ④ 智能门——无 embedder 部署（无 `[llm.embedding]`）→ `Outcome::Gated`
 /// 返回（与 link 级「无 embedder 整级 skip」同语义）：近邻向量在场也不
 /// 检索（无查询向量源），零 LLM 调用零写入。
