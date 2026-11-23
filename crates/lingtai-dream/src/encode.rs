@@ -41,7 +41,10 @@
 //! 不出落两段 base（不虚构）。
 //! 每条新建记忆后台 `tokio::spawn` 嵌入
 //! （M2-9 R-M2-7：不串行等嵌入；失败仅 warn，缺行由 `lingtai embed`
-//! backfill 补齐）。
+//! backfill 补齐）。M43（spec 薄弱点②）起每条 add 成功后挂 on-write
+//! 横向对账钩子（[`crate::audit_write::cross_check`]，DreamCfg
+//! `audit_on_write` 缺省开——R-M43-3 有意行为变更；false 时整体短路
+//! 零漂移，钩子失败计数跳过不阻断主路）。
 
 use std::sync::Arc;
 
@@ -184,8 +187,21 @@ pub struct EncodeReport {
     pub skipped_dup: usize,
     /// 敏感信息脱敏命中数（M11，R-M11-1）：LLM 输入侧（transcript
     /// content）+ 产出侧（memory title/body）两道网的总和；`redact = false`
-    /// 时恒 0（直通）。
+    /// 时恒 0（直通）。M43 起并入 on-write 横向对账的输入/产出侧命中
+    /// （[`crate::audit_write::cross_check`] 经 `redacted` 出参累计）。
     pub redacted: usize,
+    /// M43 on-write 横向对账计数（additive；`audit_on_write=false` 时恒 0
+    /// ——钩子整体短路零漂移）：裁决落定数（含 consistent/coexist/
+    /// unverifiable/supersede/new_suspect——「对账过」口径与 audit 的
+    /// checked 同族）。
+    pub on_write_checked: usize,
+    /// supersede——旧条被新代旧归档数。
+    pub on_write_superseded: usize,
+    /// new_suspect——新条 conflict 进 /review 数。
+    pub on_write_flagged: usize,
+    /// 对账失败跳过数（LLM 4xx/5xx/不可达、解析失败、动作落库失败、
+    /// 检索失败——钩子失败一律计数跳过不阻断 encode 主路）。
+    pub on_write_errors: usize,
 }
 
 /// LLM 单条输出的元素形状（title/tags/project/type 可缺省；wire 的
@@ -254,12 +270,16 @@ fn item_type(raw: Option<&str>) -> MemoryType {
 /// `redact`（M11，R-M11-1）：true = LLM 输入侧（content，**先脱敏后截断**
 /// ——preflight A1：脱敏标记不吃 24k 窗口预算）与产出侧（memory title/body）
 /// 双重过滤，命中计入报告；false = 直通。
+/// `audit_on_write`（M43，R-M43-3）：true = 每条新记忆入库后同轮横向
+/// 对账（[`crate::audit_write::cross_check`]——同 scope 近邻矛盾发现）；
+/// false = 钩子整体短路，encode 路径逐字节零漂移。
 pub async fn encode_pass(
     lt: Arc<Lingtai>,
     chat: &ChatClient,
     default_user: &str,
     batch: usize,
     redact: bool,
+    audit_on_write: bool,
 ) -> anyhow::Result<EncodeReport> {
     // R-M18-3：逐 owner 处理——owners 集来自 transcripts 行的 DISTINCT
     // owner。空 owner 行防御（NewTranscript 无校验面，DB 直写/上游缺陷
@@ -284,7 +304,17 @@ pub async fn encode_pass(
 
     let mut total = EncodeReport::default();
     for owner in &owners {
-        let rep = encode_owner(&lt, chat, owner, default_user, limit, redact, &rt).await?;
+        let rep = encode_owner(
+            &lt,
+            chat,
+            owner,
+            default_user,
+            limit,
+            redact,
+            audit_on_write,
+            &rt,
+        )
+        .await?;
         total.transcripts_scanned += rep.transcripts_scanned;
         total.memories_created += rep.memories_created;
         total.skipped_parse_fail += rep.skipped_parse_fail;
@@ -292,6 +322,10 @@ pub async fn encode_pass(
         total.skipped_llm_error += rep.skipped_llm_error;
         total.skipped_dup += rep.skipped_dup;
         total.redacted += rep.redacted;
+        total.on_write_checked += rep.on_write_checked;
+        total.on_write_superseded += rep.on_write_superseded;
+        total.on_write_flagged += rep.on_write_flagged;
+        total.on_write_errors += rep.on_write_errors;
     }
     Ok(total)
 }
@@ -321,6 +355,7 @@ fn warn_no_owners_once() {
 /// 不变式保持；不推进则本人新行会被高频 owner 的行墙挡在窗外——batch
 /// 窗被他人行占满时本人行永远不落窗内，语义性饿死）。纯游标推进：
 /// 不落事件、不计报告（稳态安静）。
+#[allow(clippy::too_many_arguments)] // M43 起第 8 参（audit_on_write）——参数面沿既有位置风格
 async fn encode_owner(
     lt: &Arc<Lingtai>,
     chat: &ChatClient,
@@ -328,6 +363,7 @@ async fn encode_owner(
     default_user: &str,
     limit: u32,
     redact: bool,
+    audit_on_write: bool,
     rt: &tokio::runtime::Handle,
 ) -> anyhow::Result<EncodeReport> {
     let mut report = EncodeReport::default();
@@ -550,6 +586,39 @@ async fn encode_owner(
                 tracing::debug!(memory_id = %mem.id, transcript_id = %t.id, owner,
                     mem_type = mem.type_.as_str(),
                     "dream encode: memory created");
+                // M43（spec 薄弱点②）：on-write 横向对账——每条新记忆
+                // 入库后对照同 scope 既有记忆找矛盾（近邻检索 + 智能门 +
+                // LLM 裁决 + supersede/new_suspect 动作，见
+                // [`crate::audit_write`]）。`audit_on_write=false` 整体短路
+                // （encode 路径逐字节零漂移）；钩子失败一律计数跳过不阻断
+                // encode 主路（增益件非正确性前置——与 audit 整轮 Err 的
+                // 语义差异见 audit_write 模块文档）
+                if audit_on_write {
+                    match crate::audit_write::cross_check(
+                        lt,
+                        chat,
+                        &mem,
+                        redact,
+                        &mut report.redacted,
+                    )
+                    .await
+                    {
+                        crate::audit_write::Outcome::Decided(v) => {
+                            report.on_write_checked += 1;
+                            match v {
+                                crate::audit_write::Verdict::SupersedeOld { .. } => {
+                                    report.on_write_superseded += 1;
+                                }
+                                crate::audit_write::Verdict::NewSuspect { .. } => {
+                                    report.on_write_flagged += 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                        crate::audit_write::Outcome::Gated => {}
+                        _ => report.on_write_errors += 1,
+                    }
+                }
             }
             report.memories_created += created;
             // 编码成功（含空数组产出）：推进该会话"最近已编码"哈希水位
@@ -573,6 +642,11 @@ async fn encode_owner(
             "skipped_llm_error": report.skipped_llm_error,
             "skipped_dup": report.skipped_dup,
             "redacted": report.redacted,
+            // M43 on-write 横向对账计数（additive；关态恒 0）
+            "on_write_checked": report.on_write_checked,
+            "on_write_superseded": report.on_write_superseded,
+            "on_write_flagged": report.on_write_flagged,
+            "on_write_errors": report.on_write_errors,
         });
         lt.store
             .append_event(&NewEvent {

@@ -9,7 +9,13 @@
 //! R-M18-3），逐条交 LLM 提炼为 episodic 记忆（M30 起自动批准生效：
 //! 直接 active + 逐条 `memories.approved` 事件审计，人工面收窄至
 //! /review——spec §B1/B3），落捕获者本人的 `personal:<owner>` 库；幂等
-//! 判重按 sources 中的内容寻址指针（裁定 R-M2-3）。
+//! 判重按 sources 中的内容寻址指针（裁定 R-M2-3）。M43（spec 薄弱点②）
+//! 起 encode 每条新记忆入库后挂 on-write 横向对账钩子（audit_write 模块，
+//! DreamCfg `audit_on_write` 缺省开）：同 scope 近邻检索 + 智能门 + LLM
+//! 矛盾裁决——supersede 新代旧（旧条归档 + `memories.approved`
+//! pipeline=audit_on_write 事件）/ new_suspect 新条 conflict 进 /review
+//! （不拒新安全阀）；钩子失败计数跳过不阻断 encode 主路，false 时整体
+//! 短路零漂移。
 //! 纠错级（audit pass，M2-5）无水位、每轮独立随机抽查 active episodic 记忆，
 //! 对照 sources 指针所指 transcript 原文交 LLM 三分支仲裁（M30 起政策
 //! spec §B2，推翻 M2「contradictory → conflict 人工终审」）：
@@ -49,6 +55,7 @@
 //! 调度（周期触发）在 lingtai-serve 的 dream_sched。
 
 pub mod audit;
+pub mod audit_write;
 pub mod decay;
 pub mod encode;
 pub mod link;
@@ -57,6 +64,7 @@ pub mod profile;
 pub mod upgrade;
 
 pub use audit::{AUDIT_SYSTEM_PROMPT, AuditReport, audit_pass};
+pub use audit_write::{CROSS_CHECK_SYSTEM_PROMPT, Outcome, Verdict, cross_check};
 pub use decay::{DECAY_CURSOR_KEY, DecayReport, decay_pass};
 pub use encode::{ENCODE_SYSTEM_PROMPT, EncodeReport, encode_pass};
 pub use link::{LINK_SYSTEM_PROMPT, LinkReport, link_pass};

@@ -1,0 +1,552 @@
+//! on-write 横向对账（M43，spec 薄弱点②）：encode 每条新记忆入库后的
+//! 矛盾发现触发式治理——补「新旧记忆矛盾」的治理空缺（现有覆盖面：
+//! audit=纵向 vs 来源 transcript、merge=语义等价、upgrade=升格归并；
+//! 横向矛盾面零覆盖，矛盾发现此前靠 audit 采样运气）。
+//!
+//! 形状复用 M30 三分支仲裁语义（[`crate::audit`] 的同族先例），对照
+//! 对象不同：audit 纵向（记忆 vs 其来源原文），本模块横向（新记忆 vs
+//! 同 scope 既有记忆）。单条流程（[`cross_check`]）：
+//!
+//! 1. **近邻检索**：[`Lingtai::hybrid_search`]（查询 = 新条
+//!    title+body——[`crate::encode::search_text`] 与嵌入文本同形状；
+//!    filter = 同 scope 精确 + active）召回 `N+1` 条后**剔除新条自身**
+//!    （刚 add 的 id 必居 BM25 榜首——完美词面匹配），余下截断到
+//!    [`CROSS_CHECK_NEIGHBORS`]；命中行回表取全文（检索只给 id/分/片段）；
+//! 2. **智能门**（R-M43-2）：top-1 检索分低于 [`SCORE_GATE`]（含无近邻）
+//!    → 零 LLM 调用直接返回 [`Outcome::Gated`]（成本门 + 精度门，稳态
+//!    安静不计数）；
+//! 3. **LLM 对账**（[`CROSS_CHECK_SYSTEM_PROMPT`]）：新记忆 vs 近邻逐对，
+//!    输出 JSON verdict + 一句依据 + 矛盾对象序号（[`parse_verdict`]，
+//!    沿 audit 的裁决解析容错——围栏/闲聊包裹均可提取）；
+//! 4. **动作**（R-M43-1 安全语义——**不拒新**，capture 事实不被 LLM
+//!    单方面否决）：
+//!    - **supersede**（新代旧）：旧条 `set_status(Archived, "dream",
+//!      "audit_write: superseded by <新条id>")`（软删可回滚）+
+//!      `memories.approved` 事件（M30 §B1 自动批准通道：actor=dream、
+//!      pipeline=audit_on_write、reason 带 successor id；memory_id=旧条
+//!      ——被治理对象，详情页版本历史即回滚导航）；新条不动；
+//!    - **new_suspect**（新疑）：新条照常在场但置 conflict 进 `/review`
+//!      （安全阀保持人工可见；落款指向矛盾旧条——/review 的矛盾原因行）；
+//!    - **consistent / coexist / unverifiable**：不动作（unverifiable 是
+//!      横向对账的诚实不裁，conflict 状态保留给 new_suspect 与 decay
+//!      硬提议——与 audit 的 unverifiable→conflict 分工不同：纵向对账
+//!      查无原文属证据链断裂，横向两造俱在只是裁不动，不动更安全）。
+//!
+//! 失败语义（与 audit 整轮 `Err` 的**有意差异**，M43 裁定）：钩子挂在
+//! encode 主路内（每条 add 成功后），整轮 `Err` 会丢 encode 产出——
+//! 横向对账是增益件非正确性前置，故任何失败（LLM 4xx/5xx/**连接不可达**、
+//! 解析失败、动作落库失败、检索失败）一律计数跳过
+//! （`EncodeReport::on_write_errors`），encode 主路照常推进水位。audit
+//! 的「不可达 → 整轮 Err」在本模块退化为单条 skip：不可达若发生在轮首，
+//! encode 自身的 LLM 调用会先失败并保持水位（既有语义不受扰）。
+//!
+//! `audit_on_write = false`（DreamCfg 键，缺省 true——R-M43-3 有意行为
+//! 变更）时钩子在 encode 侧整体短路，encode 路径逐字节零漂移。
+//!
+//! M11（R-M11-1）脱敏面：输入侧（新条与近邻的 title/body）+ 产出侧
+//! （reason 只进调试日志）同过滤，命中经 `redacted` 出参计入 encode
+//! 报告（与编码级同一报告面）。
+
+use anyhow::Context as _;
+use lingtai_core::Lingtai;
+use lingtai_core::llm::ChatClient;
+use lingtai_core::model::{Memory, MemoryStatus, NewEvent};
+use lingtai_core::redact::redact_text;
+
+use lingtai_core::APPROVED_EVENT_KIND;
+
+use crate::encode::{search_text, strip_code_fence};
+
+/// 横向对账 system prompt（沿 [`crate::audit::AUDIT_SYSTEM_PROMPT`] 的
+/// 形状改造：对象 = 新记忆 vs 同库近邻逐对，输出 JSON verdict + 理由 +
+/// 矛盾对象序号）。
+pub const CROSS_CHECK_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆对账员。一条新记忆刚入库，给你这条新记忆和从同库检出的若干条既有记忆，判断新旧之间是否存在事实矛盾（同一主题上陈述相反或互斥，而非等价重复或视角差异）。
+verdict 取值：consistent（既有记忆与新记忆不冲突）/ coexist（相关但皆真：视角或时间尺度不同，不构成矛盾）/ supersede（新记忆正确而某条既有记忆陈述过时或有误，已被新记忆取代）/ new_suspect（新记忆可疑：与更可信的既有记忆矛盾）/ unverifiable（依据不足无法判定）。
+supersede 时必须附 old 字段：被取代的既有记忆的序号（neighbors 数组的 1 起序号）；new_suspect 时可附 old 字段指明矛盾对象。
+输出：仅一个 JSON 对象 {\"verdict\": \"...\", \"reason\": \"一句话依据\", \"old\": 序号（supersede 必附，new_suspect 可附，其余省略）}，无其他文字。";
+
+/// 近邻检索条数 N（plan Task 1：N=5 常量起步——对账 prompt 的 neighbors
+/// 数组上限；检索 limit = N+1，新条自身剔除后仍可满 N）。
+pub const CROSS_CHECK_NEIGHBORS: usize = 5;
+
+/// 智能门阈值（R-M43-2）：top-1 检索分低于此值（含无近邻）→ 零 LLM 调用。
+///
+/// 分数域论证（缺省值报告论证的常量锚）：`hybrid_search` 的融合分在
+/// 向量部署（embedder 在场）是 RRF(k=60) 域——单路贡献 `1/(60+rank)`：
+/// 双路 rank-1 = 2/61 ≈ 0.0328、单路 rank-1 = 1/61 ≈ 0.0164、召回窗
+/// （缺省 30）内单路地板 ≈ 0.0111。0.03 ≈ 双路 rank ≤5（2/65 ≈ 0.0308）
+/// ——「两路检索都把该近邻排在前列」的双信号强相似，恰好放行双路
+/// rank-1 而拦下单路命中（未回填向量的旧条 / 纯词面撞词）。纯 BM25
+/// 部署（无 embedder，dream 测试族即此形态）分数域 = 原始 BM25 分：
+/// 实测高频 token 单命中 ≈ 3·0.5/(N+0.5)（N=全库条数）——0.03 ≈ N≈50
+/// 全库共享一词的单命中水平，门在该形态拦「撞一个常用词」级的弱重叠；
+/// 真实主题重叠（≥2 实词）分数高 2-3 个数量级照过，由 LLM 终裁——门
+/// 退化为成本门，精度门不伤（不动作 verdict 无副作用）。
+/// serve 缺省 recency 加权（factor ≤ 1.1）不改变边界判定。
+const SCORE_GATE: f32 = 0.03;
+
+/// 单次对账裁决的 max_tokens（一个 verdict 对象 + 一句依据，与 audit
+/// 同额）。
+const CROSS_CHECK_MAX_TOKENS: u32 = 1024;
+
+/// 状态翻转落款（[`Lingtai::set_status`] 含索引同步）的 reason 前缀
+/// （人工排查可 grep；LLM 依据不进版本链——M30 落款即判重锚惯例）。
+const REASON_PREFIX: &str = "audit_write: ";
+
+/// 对账裁决（plan Task 1 接口形状；动作语义见模块文档）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// 既有记忆与新记忆不冲突——不动。
+    Consistent,
+    /// 相关但皆真（视角/时间尺度不同）——双 active 不动。
+    Coexist,
+    /// 新代旧：旧条陈述过时或有误——archived + `memories.approved`
+    /// 事件（pipeline=audit_on_write）。
+    SupersedeOld { old_id: String },
+    /// 新疑：新条可疑——conflict 进 /review（plan 形状为裸 NewSuspect，
+    /// 此处 additive 携带矛盾旧条 id 供 /review 落款导航，LLM 指不出
+    /// 则 None）。
+    NewSuspect { old_id: Option<String> },
+    /// 依据不足无法判定——不动作（诚实不裁）。
+    Unverifiable,
+}
+
+/// 单条对账的结局（encode 侧据此计数；无 `Err` 变体——钩子失败一律
+/// 计数跳过，见模块文档的失败语义）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// 裁决落定且动作已执行（consistent/coexist/unverifiable 亦属
+    /// 「对账过」——计 `on_write_checked`）。
+    Decided(Verdict),
+    /// 无近邻或 top-1 分低于智能门——零 LLM 调用（稳态安静，不计数）。
+    Gated,
+    /// LLM 调用失败（HTTP 4xx/5xx/连接不可达）——计数跳过。
+    LlmError,
+    /// 裁决输出不可解析（坏 JSON / 未知 verdict / old 序号越界或缺席）
+    /// ——计数跳过。
+    ParseFail,
+    /// 动作落库失败（archived/conflict 置位）——计数跳过（双方保持
+    /// 原状态，warn 留 grep 痕）。
+    ActionError,
+    /// 近邻检索/回表失败（底账或索引读失败）——计数跳过。
+    RetrievalError,
+}
+
+/// 单条新记忆的横向对账（encode 钩子入口；直接可用作测试/工具面）。
+/// `redact`（M11）：true = 送 LLM 的新旧 title/body 与产出 reason 先
+/// 脱敏，命中数经 `redacted` 出参累计（调用方并入 encode 报告）；false
+/// = 直通。永不返回 `Err`——失败分类见 [`Outcome`]（encode 主路优先）。
+pub async fn cross_check(
+    lt: &Lingtai,
+    chat: &ChatClient,
+    new: &Memory,
+    redact: bool,
+    redacted: &mut usize,
+) -> Outcome {
+    // 1. 近邻检索：同 scope 精确 + active；N+1 召回（新条自身占一槽）
+    let filter = lingtai_core::index::MemFilter {
+        scope: Some(new.scope.clone()),
+        status: Some(MemoryStatus::Active),
+        ..lingtai_core::index::MemFilter::default()
+    };
+    let hits = match lt
+        .hybrid_search(&search_text(new), &filter, CROSS_CHECK_NEIGHBORS + 1)
+        .await
+    {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!(memory_id = %new.id, error = %e,
+                "dream audit_write: neighbor retrieval failed; skip cross-check");
+            return Outcome::RetrievalError;
+        }
+    };
+    // 剔除新条自身（刚 add 的 id 必居词面榜首），截断到 N
+    let mut hits: Vec<_> = hits.into_iter().filter(|h| h.id != new.id).collect();
+    hits.truncate(CROSS_CHECK_NEIGHBORS);
+    // 2. 智能门（含无近邻）：top-1 分不足 → 零 LLM 调用
+    if hits.first().is_none_or(|h| h.score < SCORE_GATE) {
+        tracing::debug!(memory_id = %new.id, "dream audit_write: below similarity gate; skip");
+        return Outcome::Gated;
+    }
+    // 命中行回表取全文（检索只给 id/分/片段；行缺/状态漂移防御性丢弃）
+    let mut neighbors: Vec<Memory> = Vec::with_capacity(hits.len());
+    for h in &hits {
+        match lt.store.get_memory(&h.id).await {
+            Ok(Some(m)) if m.status == MemoryStatus::Active => neighbors.push(m),
+            Ok(_) => {
+                tracing::debug!(memory_id = %h.id,
+                    "dream audit_write: neighbor vanished before fetch; drop");
+            }
+            Err(e) => {
+                tracing::warn!(memory_id = %new.id, neighbor_id = %h.id, error = %e,
+                    "dream audit_write: neighbor fetch failed; skip cross-check");
+                return Outcome::RetrievalError;
+            }
+        }
+    }
+    if neighbors.is_empty() {
+        return Outcome::Gated;
+    }
+
+    // 输入侧脱敏（M11）：新条与近邻的 title/body 送 LLM 前过滤
+    let mut rn = 0usize;
+    let new_title = redact_opt(&new.title, redact, &mut rn);
+    let new_body = redact_str(&new.body, redact, &mut rn);
+    let neighbor_payload: Vec<serde_json::Value> = neighbors
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            serde_json::json!({
+                "index": i + 1,
+                "title": redact_opt(&m.title, redact, &mut rn),
+                "body": redact_str(&m.body, redact, &mut rn),
+                "type": m.type_.as_str(),
+                "created_at": m.created_at,
+            })
+        })
+        .collect();
+    *redacted += rn;
+    let user = serde_json::json!({
+        "new_memory": {
+            "title": new_title,
+            "body": new_body,
+            "type": new.type_.as_str(),
+        },
+        "neighbors": neighbor_payload,
+    });
+    let raw = match chat
+        .complete(
+            CROSS_CHECK_SYSTEM_PROMPT,
+            &user.to_string(),
+            CROSS_CHECK_MAX_TOKENS,
+        )
+        .await
+    {
+        Ok(raw) => raw,
+        Err(e) => {
+            // 含连接不可达：单条 skip 不 Err（encode 主路优先——与 audit
+            // 整轮 Err 的差异锚，见模块文档）
+            tracing::warn!(memory_id = %new.id, error = %e,
+                "dream audit_write: chat call failed; skip cross-check (encode continues)");
+            return Outcome::LlmError;
+        }
+    };
+    let parsed = match parse_verdict(&raw, &neighbors) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(memory_id = %new.id, error = %e,
+                "dream audit_write: LLM verdict not parseable; skip cross-check");
+            return Outcome::ParseFail;
+        }
+    };
+    // 产出侧脱敏（M11，B 批②沿袭）：reason 只进调试日志，同样过滤
+    let (llm_reason, r2) = if redact {
+        redact_text(&parsed.reason)
+    } else {
+        (parsed.reason.clone(), 0)
+    };
+    *redacted += r2;
+
+    match &parsed.verdict {
+        Verdict::SupersedeOld { old_id } => {
+            // 新代旧：旧条版本链快照后归档（软删可回滚），落款指向新条
+            let reason = format!("{REASON_PREFIX}superseded by {}", new.id);
+            if let Err(e) = lt
+                .set_status(old_id, MemoryStatus::Archived, "dream", &reason)
+                .await
+            {
+                tracing::warn!(memory_id = %new.id, old_id = %old_id, error = %e,
+                    "dream audit_write: archive of superseded old failed; skip \
+                     (both stay active)");
+                return Outcome::ActionError;
+            }
+            // M30 §B1 自动批准审计事件：memory_id=旧条（被治理对象——
+            // 详情页版本历史即回滚导航），reason 带 successor id。事件
+            // 失败不阻断（沿 dream 容错惯例）
+            if let Err(e) = lt
+                .store
+                .append_event(&NewEvent {
+                    kind: APPROVED_EVENT_KIND.to_string(),
+                    actor: "dream".to_string(),
+                    payload: serde_json::json!({
+                        "memory_id": old_id,
+                        "pipeline": "audit_on_write",
+                        "reason": format!("auto: superseded by {}", new.id),
+                    }),
+                })
+                .await
+            {
+                tracing::warn!(memory_id = %old_id, error = %e,
+                    "dream audit_write: append memories.approved failed; \
+                     cross-check continues");
+            }
+            tracing::debug!(memory_id = %new.id, old_id = %old_id, llm_reason = %llm_reason,
+                "dream audit_write: supersede; old archived");
+        }
+        Verdict::NewSuspect { old_id } => {
+            // 新疑：新条 conflict 进 /review（不拒新——条目在场，人工
+            // 裁决安全阀），落款指向矛盾旧条
+            let reason = match old_id.as_deref() {
+                Some(o) => format!("{REASON_PREFIX}suspect contradiction vs {o}"),
+                None => format!("{REASON_PREFIX}suspected contradiction, needs human review"),
+            };
+            if let Err(e) = lt
+                .set_status(&new.id, MemoryStatus::Conflict, "dream", &reason)
+                .await
+            {
+                tracing::warn!(memory_id = %new.id, error = %e,
+                    "dream audit_write: conflict flag of suspect new failed; skip");
+                return Outcome::ActionError;
+            }
+            tracing::debug!(memory_id = %new.id, llm_reason = %llm_reason,
+                "dream audit_write: new suspect; flagged conflict for human review");
+        }
+        Verdict::Consistent | Verdict::Coexist | Verdict::Unverifiable => {
+            tracing::debug!(memory_id = %new.id, verdict = ?parsed.verdict,
+                llm_reason = %llm_reason,
+                "dream audit_write: no action verdict");
+        }
+    }
+    Outcome::Decided(parsed.verdict)
+}
+
+/// LLM 裁决输出的形状（reason/old 缺省容忍：reason 空串、old None——
+/// supersede 缺 old 由 [`parse_verdict`] 判失败）。
+#[derive(serde::Deserialize)]
+struct RawVerdict {
+    verdict: String,
+    #[serde(default)]
+    reason: String,
+    /// 矛盾对象序号（1 起）：数字或字符串形态都收（LLM 常回 `"2"` 形），
+    /// 显式 null 容忍为缺省。
+    #[serde(default)]
+    old: Option<serde_json::Value>,
+}
+
+/// 解析后的裁决（verdict 已解析到近邻 id；reason 仅进日志）。
+#[derive(Debug)]
+struct ParsedVerdict {
+    verdict: Verdict,
+    reason: String,
+}
+
+/// 解析裁决 JSON：先提取 JSON 载荷切片（复用 [`strip_code_fence`]——
+/// 容忍围栏与前后闲聊），再校验 verdict 取值与 old 序号（1 起、须落在
+/// 近邻面内——supersede 缺 old / 序号越界均为解析失败，不误伤记忆也
+/// 不误裁）。
+fn parse_verdict(raw: &str, neighbors: &[Memory]) -> anyhow::Result<ParsedVerdict> {
+    let v: RawVerdict = serde_json::from_str(strip_code_fence(raw))
+        .context("LLM output is not a cross-check verdict JSON object")?;
+    let resolve = |old: Option<&serde_json::Value>| -> anyhow::Result<Option<String>> {
+        old.map(|j| {
+            let idx = j
+                .as_u64()
+                .or_else(|| j.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                .context("old field is not a neighbor index")? as usize;
+            let m = neighbors
+                .get(
+                    idx.checked_sub(1)
+                        .context("old index is 1-based; 0 is out of range")?,
+                )
+                .context("old index out of neighbors range")?;
+            Ok(m.id.clone())
+        })
+        .transpose()
+    };
+    let verdict = match v.verdict.as_str() {
+        "consistent" => Verdict::Consistent,
+        "coexist" => Verdict::Coexist,
+        "supersede" => Verdict::SupersedeOld {
+            old_id: resolve(v.old.as_ref())?.context("supersede verdict requires the old field")?,
+        },
+        "new_suspect" => Verdict::NewSuspect {
+            old_id: resolve(v.old.as_ref())?,
+        },
+        "unverifiable" => Verdict::Unverifiable,
+        other => anyhow::bail!("unknown verdict: {other:?}"),
+    };
+    Ok(ParsedVerdict {
+        verdict,
+        reason: v.reason,
+    })
+}
+
+/// 输入侧脱敏的可选标题形态（None 序列化为 null，与 audit 请求体一致）。
+fn redact_opt(s: &Option<String>, redact: bool, n: &mut usize) -> Option<String> {
+    match (redact, s) {
+        (true, Some(t)) => {
+            let (out, k) = redact_text(t);
+            *n += k;
+            Some(out)
+        }
+        (_, v) => v.clone(),
+    }
+}
+
+/// 输入侧脱敏的正文形态。
+fn redact_str(s: &str, redact: bool, n: &mut usize) -> String {
+    if redact {
+        let (out, k) = redact_text(s);
+        *n += k;
+        out
+    } else {
+        s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lingtai_core::model::MemoryType;
+
+    fn mem(id: &str, body: &str) -> Memory {
+        Memory {
+            id: id.into(),
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some("t".into()),
+            body: body.into(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+            created_at: "2026-11-15T00:00:00.000000000Z".into(),
+            modified_at: "2026-11-15T00:00:00.000000000Z".into(),
+            last_accessed_at: None,
+        }
+    }
+
+    #[test]
+    fn system_prompt_constant_locked() {
+        // 常量在位（沿 audit prompt 形状改造）；关键措辞抽样锁定
+        assert!(CROSS_CHECK_SYSTEM_PROMPT.starts_with("你是 LingTai 灵台的记忆对账员"));
+        assert!(CROSS_CHECK_SYSTEM_PROMPT.contains("consistent（既有记忆与新记忆不冲突）"));
+        assert!(
+            CROSS_CHECK_SYSTEM_PROMPT
+                .contains("coexist（相关但皆真：视角或时间尺度不同，不构成矛盾）")
+        );
+        assert!(
+            CROSS_CHECK_SYSTEM_PROMPT
+                .contains("supersede（新记忆正确而某条既有记忆陈述过时或有误，已被新记忆取代）")
+        );
+        assert!(
+            CROSS_CHECK_SYSTEM_PROMPT.contains("new_suspect（新记忆可疑：与更可信的既有记忆矛盾）")
+        );
+        assert!(CROSS_CHECK_SYSTEM_PROMPT.contains("unverifiable（依据不足无法判定）"));
+        assert!(CROSS_CHECK_SYSTEM_PROMPT.contains("neighbors 数组的 1 起序号"));
+        assert!(CROSS_CHECK_SYSTEM_PROMPT.contains("仅一个 JSON 对象"));
+        assert!(CROSS_CHECK_SYSTEM_PROMPT.contains(
+            r#"{"verdict": "...", "reason": "一句话依据", "old": 序号（supersede 必附，new_suspect 可附，其余省略）}"#
+        ));
+    }
+
+    /// 智能门缺省值的分数域锚（R-M43-2「缺省值报告论证」的可执行面）：
+    /// RRF(k=60) 域内 0.03 放行双路 rank-1（2/61）、拦下单路 rank-1
+    /// （1/61）——「两路共识」判据；N=5 起步（plan 指定）。
+    #[test]
+    fn score_gate_sits_between_dual_and_single_rank_one() {
+        let dual_rank1 = 2.0f32 / (60.0 + 1.0);
+        let single_rank1 = 1.0f32 / (60.0 + 1.0);
+        assert!(
+            dual_rank1 > SCORE_GATE,
+            "双路 rank-1 ({dual_rank1:.4}) 须过门"
+        );
+        assert!(
+            single_rank1 < SCORE_GATE,
+            "单路 rank-1 ({single_rank1:.4}) 须被拦"
+        );
+        assert_eq!(CROSS_CHECK_NEIGHBORS, 5, "N=5 常量起步（plan Task 1）");
+    }
+
+    /// old 序号解析：数字与字符串形态都收、1 起映射到近邻 id。
+    #[test]
+    fn parse_verdict_resolves_old_index_to_neighbor_id() {
+        let neighbors = vec![mem("01a", "旧一"), mem("01b", "旧二")];
+        let v = parse_verdict(
+            r#"{"verdict":"supersede","reason":"矛盾","old":2}"#,
+            &neighbors,
+        )
+        .unwrap();
+        assert_eq!(
+            v.verdict,
+            Verdict::SupersedeOld {
+                old_id: "01b".into()
+            }
+        );
+        // 字符串形态（LLM 常见回 `"2"`）
+        let v = parse_verdict(
+            r#"{"verdict":"new_suspect","reason":"可疑","old":"1"}"#,
+            &neighbors,
+        )
+        .unwrap();
+        assert_eq!(
+            v.verdict,
+            Verdict::NewSuspect {
+                old_id: Some("01a".into())
+            }
+        );
+        // new_suspect 缺 old / 显式 null → None（安全阀不依赖该字段）
+        for raw in [
+            r#"{"verdict":"new_suspect","reason":"可疑"}"#,
+            r#"{"verdict":"new_suspect","reason":"可疑","old":null}"#,
+        ] {
+            assert_eq!(
+                parse_verdict(raw, &neighbors).unwrap().verdict,
+                Verdict::NewSuspect { old_id: None },
+                "new_suspect 缺 old 容忍：{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_verdict_accepts_bare_fenced_and_chitchat() {
+        let neighbors = vec![mem("01a", "旧")];
+        let v = parse_verdict(r#"{"verdict":"consistent","reason":"无冲突"}"#, &neighbors).unwrap();
+        assert_eq!(v.verdict, Verdict::Consistent);
+        // ```json 围栏 + 尾随 ```
+        let fenced = parse_verdict(
+            "```json\n{\"verdict\":\"coexist\",\"reason\":\"皆真\"}\n```",
+            &neighbors,
+        )
+        .unwrap();
+        assert_eq!(fenced.verdict, Verdict::Coexist);
+        // 围栏前后夹闲聊（T4-M1 提取法共用）
+        let chatty = "裁决如下：\n```json\n{\"verdict\":\"unverifiable\",\"reason\":\"不足\"}\n```\n请复核。";
+        assert_eq!(
+            parse_verdict(chatty, &neighbors).unwrap().verdict,
+            Verdict::Unverifiable
+        );
+        // reason 缺省容忍为空串
+        assert_eq!(
+            parse_verdict(r#"{"verdict":"consistent"}"#, &neighbors)
+                .unwrap()
+                .reason,
+            ""
+        );
+    }
+
+    /// 坏输出分类：坏 JSON / 未知 verdict / supersede 缺 old / 序号越界
+    /// （0 与超界）/ old 非法形态——均为解析失败（不误伤记忆也不误裁）。
+    #[test]
+    fn parse_verdict_rejects_bad_output_shapes() {
+        let neighbors = vec![mem("01a", "旧")];
+        let e = parse_verdict("not json", &neighbors).unwrap_err();
+        assert!(e.to_string().contains("not a cross-check verdict"), "{e:#}");
+        let e = parse_verdict(r#"{"verdict":"bogus"}"#, &neighbors).unwrap_err();
+        assert!(e.to_string().contains("unknown verdict"), "{e:#}");
+        let e = parse_verdict(r#"{"verdict":"supersede","reason":"r"}"#, &neighbors).unwrap_err();
+        assert!(e.to_string().contains("requires the old field"), "{e:#}");
+        for raw in [
+            r#"{"verdict":"supersede","old":0}"#,
+            r#"{"verdict":"supersede","old":2}"#,
+            r#"{"verdict":"supersede","old":"x"}"#,
+        ] {
+            assert!(
+                parse_verdict(raw, &neighbors).is_err(),
+                "越界/非法 old 序号按解析失败计：{raw}"
+            );
+        }
+        // verdict 非字符串（类型错）同样解析失败
+        assert!(parse_verdict(r#"{"verdict":1}"#, &neighbors).is_err());
+    }
+}

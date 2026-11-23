@@ -1,10 +1,12 @@
-//! dream 调度器（M2-4/M2-5/M5-T2/M5-T3/M7/M12-TB/M21）：周期触发编码级
+//! dream 调度器（M2-4/M2-5/M5-T2/M5-T3/M7/M12-TB/M21/M43）：周期触发编码级
 //! [`lingtai_dream::encode_pass`]、纠错级 [`lingtai_dream::audit_pass`]、
 //! 升级级 [`lingtai_dream::upgrade_pass`]、归并级
 //! [`lingtai_dream::merge_pass`]、画像级 [`lingtai_dream::profile_pass`]、
 //! 衰减级 [`lingtai_dream::decay_pass`] 与链接级
 //! [`lingtai_dream::link_pass`]（encode → audit → upgrade → merge →
-//! profile → decay → link 同轮先后执行；audit 无水位、每轮独立抽查
+//! profile → decay → link 同轮先后执行；M43 起 encode 每条新记忆入库后
+//! 挂 on-write 横向对账钩子——`audit_on_write` 缺省开，encode_pass 内逐条
+//! 调用，计数并入 encode 轮日志/事件；audit 无水位、每轮独立抽查
 //! `audit_sample` 条；upgrade 无水位、每轮取最近 `upgrade_scan` 条
 //! active episodic 窗口；merge 无水位、每轮取最近 `merge_scan` 条
 //! active 记忆窗口；profile 逐 owner（M18 Task 4）、以 dream_state
@@ -59,6 +61,7 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
     let lt = Arc::clone(&state.lt);
     let default_user = cfg.dream.default_user.clone();
     let audit_sample = cfg.dream.audit_sample;
+    let audit_on_write = cfg.dream.audit_on_write;
     let upgrade_scan = cfg.dream.upgrade_scan;
     let merge_scan = cfg.dream.merge_scan;
     let decay_soft_days = cfg.dream.decay_soft_days;
@@ -103,6 +106,7 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
             schedule_secs,
             default_user = %default_user,
             audit_sample,
+            audit_on_write,
             upgrade_scan,
             merge_scan,
             decay_soft_days,
@@ -128,6 +132,7 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                     &default_user,
                     ENCODE_BATCH,
                     redact,
+                    audit_on_write,
                 )
                 .await
                 {
@@ -140,6 +145,11 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                         // M40（M38 T2 concern）：单次 parse 重试的调度层观测
                         //——字段 additive，既有字段与消息串不动
                         parse_retried = rep.parse_retried,
+                        // M43：on-write 横向对账计数（additive；关态恒 0）
+                        on_write_checked = rep.on_write_checked,
+                        on_write_superseded = rep.on_write_superseded,
+                        on_write_flagged = rep.on_write_flagged,
+                        on_write_errors = rep.on_write_errors,
                         "dream encode pass done"
                     ),
                     Ok(_) => {} // 水位之后无新 transcript：安静

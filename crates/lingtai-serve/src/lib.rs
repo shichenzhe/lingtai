@@ -118,6 +118,8 @@ impl Default for GenCfg {
 /// `invalidate_on_rewrite`（会话回退软失效联动开关，缺省开——false =
 /// Rewrite 三态判定仍返回但不联动，见 spec §12.10-4）。M21 起接 `link`
 ///（链接级第七位参数，见 [`LinkCfg`]——整段缺省时链接级照跑缺省参数）。
+/// M43 起接 `audit_on_write`（on-write 横向对账开关，缺省开——encode
+/// 每条新记忆入库后的同 scope 矛盾裁决，见 lingtai-dream audit_write）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default)]
 pub struct DreamCfg {
@@ -162,6 +164,14 @@ pub struct DreamCfg {
     /// 在案——spec §12.10-4 铁则例外裁定；既有测试与七脚本不覆盖
     /// Rewrite 重报场景，零漂移照绿为证）。
     pub invalidate_on_rewrite: bool,
+    /// on-write 横向对账开关（M43，spec 薄弱点②）：true = encode 每条
+    /// 新记忆入库后同轮横向对账（同 scope 近邻检索 → 智能门 → LLM 矛盾
+    /// 裁决——supersede 旧条归档 + `memories.approved`
+    /// pipeline=audit_on_write 事件 / new_suspect 新条 conflict 进
+    /// /review 安全阀，见 lingtai-dream audit_write 模块）；false = 钩子
+    /// 整体短路（encode 路径逐字节零漂移）。**缺省 true**（R-M43-3 有意
+    /// 行为变更，用户授权链：薄弱点②推进——台账记翻案锚与成本 caveat）。
+    pub audit_on_write: bool,
     /// 链接级参数（M21，spec §12.17）：`[dream.link]` 两键
     /// （[`LinkCfg`]）——整段缺省时链接级**照跑缺省参数**（行为可关的
     /// 语义在参数自身：top_n=0 关闭；降级铁则见 LinkCfg 字段注）。
@@ -665,6 +675,7 @@ impl Default for DreamCfg {
             redact: true,
             profile: true,
             invalidate_on_rewrite: true,
+            audit_on_write: true,
             link: LinkCfg::default(),
         }
     }
@@ -2338,6 +2349,32 @@ mod tests {
         assert!(
             !cfg.dream.invalidate_on_rewrite,
             "显式 false = 判定仍返回但不联动"
+        );
+    }
+
+    // ---- M43（spec 薄弱点②）：[dream] audit_on_write 两态 ----
+
+    /// 缺省 true（R-M43-3 有意行为变更——用户授权链：薄弱点②推进，台账
+    /// 记翻案锚与成本 caveat）；段缺失/键缺失 → 缺省；显式 false 生效
+    /// （= encode 钩子整体短路，路径逐字节零漂移）。
+    #[test]
+    fn config_dream_audit_on_write_two_states() {
+        assert!(
+            ServeConfig::default().dream.audit_on_write,
+            "缺省开（on-write 横向对账）"
+        );
+        // 段缺失 → 缺省 true（serde(default)，与既有段语义一致）
+        let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
+        assert!(cfg.dream.audit_on_write, "段缺失 → 缺省开");
+        // 部分键：本键缺失 → 缺省；其余 dream 键不受扰
+        let cfg = parse_cfg("[dream]\naudit_sample = 5\n");
+        assert!(cfg.dream.audit_on_write);
+        assert_eq!(cfg.dream.audit_sample, 5);
+        // 显式关
+        let cfg = parse_cfg("[dream]\naudit_on_write = false\n");
+        assert!(
+            !cfg.dream.audit_on_write,
+            "显式 false = encode 钩子整体短路（零漂移）"
         );
     }
 

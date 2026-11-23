@@ -1068,7 +1068,7 @@ async fn audit_resolves_configured_default_user_scope_to_default_owner() {
         r#"[{"title":"选型 pnpm","body":"本仓库统一用 pnpm 管理依赖。","tags":["工程"],"type":"episodic"}]"#,
     )
     .await;
-    let erep = lingtai_dream::encode_pass(Arc::clone(&lt), &chat_e, "accept", 20, false)
+    let erep = lingtai_dream::encode_pass(Arc::clone(&lt), &chat_e, "accept", 20, false, false)
         .await
         .unwrap();
     assert_eq!(erep.memories_created, 1);

@@ -1,0 +1,510 @@
+//! on-write 横向对账（M43，cross_check）行为测试：wiremock 假 chat 与
+//! tempdir 库（sqlite 纯 BM25 检索路——dream 测试族无 embedder 先例），
+//! 覆盖六面：①矛盾对 supersede（旧条 archived + `memories.approved`
+//! pipeline=audit_on_write 事件 + 落款带新条 id）②coexist/consistent
+//! 不动作 ③new_suspect 新条 conflict 进 /review（conflict 状态面）④智能
+//! 门（无近邻 / 低相似 top-1 分不足）零 LLM 调用 ⑤`audit_on_write=false`
+//! 钩子短路的 encode 集成面在 tests/encode.rs（零漂移锁）⑥失败分类
+//! （HTTP 5xx / 整轮不可达 / 坏 JSON / old 序号越界 → 计数跳过不阻断，
+//! 与 audit 整轮 Err 的差异锚）。另锁：近邻排除新条自身、检索限同 scope
+//! + active、请求形状（prompt 逐字 + user JSON）。
+
+use std::sync::Arc;
+
+use lingtai_core::Lingtai;
+use lingtai_core::llm::{ChatCfg, ChatClient};
+use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+use lingtai_dream::audit_write::{CROSS_CHECK_SYSTEM_PROMPT, Outcome, Verdict, cross_check};
+use serde_json::json;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// 假 chat：对 `/chat/completions` 恒回 `assistant_content`（200）。
+/// 不设 expect 次数：门下/无近邻轮次不触达 LLM，drop 校验不得因此报错。
+async fn chat_returning(assistant_content: &str) -> (MockServer, ChatClient) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant", "content": assistant_content}}]
+        })))
+        .mount(&server)
+        .await;
+    let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
+    (server, chat)
+}
+
+fn chat_cfg(base: &str) -> ChatCfg {
+    ChatCfg {
+        base_url: base.to_string(),
+        model: "test-chat-model".to_string(),
+        api_key: None,
+        enable_thinking: None,
+    }
+}
+
+/// 整轮不可达路径：端口 1 属特权端口且在临时端口范围之外，直连必拒绝。
+/// `with_no_proxy` 直连避免系统代理把"连接被拒"改写成 HTTP 502。
+fn dead_chat() -> ChatClient {
+    ChatClient::new(&chat_cfg("http://127.0.0.1:1/v1"))
+        .unwrap()
+        .with_no_proxy()
+        .unwrap()
+}
+
+/// 一条 active 记忆（scope 参数化——横向对账按同 scope 检索）。
+async fn active_memory(
+    lt: &Lingtai,
+    scope: &str,
+    title: &str,
+    body: &str,
+) -> lingtai_core::model::Memory {
+    lt.add(NewMemory {
+        type_: MemoryType::Episodic,
+        scope: scope.into(),
+        title: Some(title.into()),
+        body: body.into(),
+        confidence: 0.8,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec!["lt:t:mac-1:s-x:0123456789abcdef".into()],
+    })
+    .await
+    .unwrap()
+}
+
+/// 直查 memory_versions（version_no, actor, reason）：archived/conflict
+/// 落款断言用（沿 audit 测试同款只读连接，路径按 open 约定
+/// `<data_dir>/lingtai.db`）。
+fn versions_of(data_dir: &std::path::Path, memory_id: &str) -> Vec<(i64, String, String)> {
+    let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT version_no, actor, reason FROM memory_versions
+             WHERE memory_id = ?1 ORDER BY version_no ASC",
+        )
+        .unwrap();
+    stmt.query_map([memory_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+}
+
+/// 直查 events 表的 memories.approved payload（沿 audit/encode 测试同款；
+/// list_recent_events 不回 payload，需逐条 payload 断言）。
+fn approved_payloads(data_dir: &std::path::Path) -> Vec<serde_json::Value> {
+    let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT payload FROM events WHERE kind = 'memories.approved' ORDER BY id ASC")
+        .unwrap();
+    stmt.query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .into_iter()
+        .map(|p| serde_json::from_str(&p).unwrap())
+        .collect()
+}
+
+/// 从捕获请求解析 user JSON（messages[1]）。
+fn user_json_of(req: &wiremock::Request) -> serde_json::Value {
+    let body: serde_json::Value = req.body_json().expect("json body");
+    serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap()
+}
+
+const SCOPE: &str = "personal:hjx";
+
+/// ① 矛盾对（同 scope 新旧矛盾）→ SupersedeOld：旧条 archived（落款
+/// `audit_write: superseded by <新条id>`）+ `memories.approved` 事件
+/// （actor=dream，pipeline=audit_on_write，reason 带 successor id——沿
+/// M30 §B1 形态）+ 新条不动（active）。请求形状：system prompt 逐字 +
+/// user JSON {new_memory, neighbors}。
+#[tokio::test]
+async fn contradiction_supersedes_old_archives_and_appends_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let old = active_memory(&lt, SCOPE, "选型 pnpm", "本仓库统一用 pnpm 管理依赖。").await;
+    let new = active_memory(
+        &lt,
+        SCOPE,
+        "选型 npm",
+        "本仓库统一用 npm 管理依赖，不再用 pnpm。",
+    )
+    .await;
+
+    let (server, chat) = chat_returning(
+        r#"{"verdict":"supersede","reason":"旧记忆称统一用 pnpm，新记忆纠正为 npm，同一主题陈述相反","old":1}"#,
+    )
+    .await;
+
+    let outcome = cross_check(&lt, &chat, &new, false, &mut 0).await;
+    assert_eq!(
+        outcome,
+        Outcome::Decided(Verdict::SupersedeOld {
+            old_id: old.id.clone()
+        }),
+        "矛盾对 → supersede 裁决，old_id 指向近邻旧条"
+    );
+
+    // 旧条 archived（软删可回滚），落款带新条 id（人工排查 grep 锚）
+    let got = lt.store.get_memory(&old.id).await.unwrap().unwrap();
+    assert_eq!(got.status, MemoryStatus::Archived, "旧条被新代旧归档");
+    assert_eq!(got.body, old.body, "旧条正文不动（仅状态位）");
+    let versions = versions_of(dir.path(), &old.id);
+    assert_eq!(versions.len(), 1, "归档落一条版本快照");
+    assert_eq!(versions[0].1, "dream");
+    assert_eq!(
+        versions[0].2,
+        format!("audit_write: superseded by {}", new.id),
+        "固定落款（LLM 依据不进版本链——M30 落款惯例）"
+    );
+
+    // 新条不动：仍 active、不落版本
+    let got = lt.store.get_memory(&new.id).await.unwrap().unwrap();
+    assert_eq!(got.status, MemoryStatus::Active);
+    assert!(versions_of(dir.path(), &new.id).is_empty());
+
+    // memories.approved 事件：actor=dream、pipeline=audit_on_write、
+    // memory_id=旧条（被治理对象，详情页版本历史即回滚导航）、reason 带
+    // successor（新条）id
+    let payloads = approved_payloads(dir.path());
+    assert_eq!(payloads.len(), 1, "supersede 落一条 approved 事件");
+    assert_eq!(
+        payloads[0],
+        json!({
+            "memory_id": old.id,
+            "pipeline": "audit_on_write",
+            "reason": format!("auto: superseded by {}", new.id),
+        })
+    );
+
+    // 请求形状：system=CROSS_CHECK_SYSTEM_PROMPT（逐字）；user=JSON
+    // {new_memory:{title,body}, neighbors:[{index,title,body}]}
+    let reqs = server.received_requests().await.expect("captured requests");
+    assert_eq!(reqs.len(), 1, "一次对账调用");
+    let body: serde_json::Value = reqs[0].body_json().expect("json body");
+    assert_eq!(body["messages"][0]["role"], "system");
+    assert_eq!(
+        body["messages"][0]["content"].as_str(),
+        Some(CROSS_CHECK_SYSTEM_PROMPT)
+    );
+    let user = user_json_of(&reqs[0]);
+    assert_eq!(user["new_memory"]["title"], json!("选型 npm"));
+    assert_eq!(
+        user["new_memory"]["body"],
+        json!("本仓库统一用 npm 管理依赖，不再用 pnpm。")
+    );
+    assert_eq!(user["neighbors"].as_array().unwrap().len(), 1);
+    assert_eq!(user["neighbors"][0]["index"], json!(1));
+    assert_eq!(
+        user["neighbors"][0]["body"],
+        json!("本仓库统一用 pnpm 管理依赖。")
+    );
+}
+
+/// ① 伴生：新条 body 与旧条高度相似时，检索榜首是新条自身（BM25 完美
+/// 匹配）——近邻面必须剔除新条 id（否则把新条自己当矛盾对象归档）。
+#[tokio::test]
+async fn neighbor_retrieval_excludes_the_new_memory_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let old = active_memory(&lt, SCOPE, "选型", "本仓库统一用 pnpm 管理依赖。").await;
+    // 新条与旧条仅一词之差——自身必然 BM25 榜首
+    let new = active_memory(&lt, SCOPE, "选型", "本仓库统一用 npm 管理依赖。").await;
+
+    let (server, chat) = chat_returning(
+        r#"{"verdict":"supersede","reason":"pnpm 与 npm 矛盾，新记忆正确","old":1}"#,
+    )
+    .await;
+    let outcome = cross_check(&lt, &chat, &new, false, &mut 0).await;
+    assert_eq!(
+        outcome,
+        Outcome::Decided(Verdict::SupersedeOld {
+            old_id: old.id.clone()
+        })
+    );
+
+    // 送审 neighbors 只含旧条（新条自身被剔除）：old=1 解析到旧条
+    let reqs = server.received_requests().await.expect("captured requests");
+    let user = user_json_of(&reqs[0]);
+    let neighbors = user["neighbors"].as_array().unwrap();
+    assert_eq!(neighbors.len(), 1, "近邻面不含新条自身");
+    assert_eq!(neighbors[0]["body"], json!("本仓库统一用 pnpm 管理依赖。"));
+    // 新条仍 active（不得自我归档）
+    assert_eq!(
+        lt.store.get_memory(&new.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
+}
+
+/// ② coexist / consistent：不动作（双 active、不落版本、不落事件）。
+#[tokio::test]
+async fn coexist_and_consistent_leave_both_active_no_action() {
+    for verdict in ["coexist", "consistent"] {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        let old = active_memory(&lt, SCOPE, "选型", "本仓库统一用 pnpm 管理依赖。").await;
+        let new = active_memory(&lt, SCOPE, "改选", "本仓库统一用 npm 管理依赖。").await;
+
+        let (server, chat) =
+            chat_returning(&format!(r#"{{"verdict":"{verdict}","reason":"依据"}}"#)).await;
+        let outcome = cross_check(&lt, &chat, &new, false, &mut 0).await;
+        assert_eq!(
+            outcome,
+            Outcome::Decided(match verdict {
+                "coexist" => Verdict::Coexist,
+                _ => Verdict::Consistent,
+            }),
+            "{verdict} 裁决"
+        );
+        assert_eq!(
+            lt.store.get_memory(&old.id).await.unwrap().unwrap().status,
+            MemoryStatus::Active,
+            "{verdict}：旧条不动"
+        );
+        assert_eq!(
+            lt.store.get_memory(&new.id).await.unwrap().unwrap().status,
+            MemoryStatus::Active,
+            "{verdict}：新条不动"
+        );
+        assert!(
+            versions_of(dir.path(), &old.id).is_empty(),
+            "{verdict}：不落版本"
+        );
+        assert!(
+            approved_payloads(dir.path()).is_empty(),
+            "{verdict}：不落 approved 事件"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+/// ③ 新疑（new_suspect）：新条照常在场（R-M43-1 不拒新）但置 conflict
+/// 进 /review（conflict 状态面——/review 收 conflict），落款指向矛盾旧条；
+/// 旧条不动。
+#[tokio::test]
+async fn new_suspect_flags_new_conflict_visible_in_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let old = active_memory(&lt, SCOPE, "选型 pnpm", "本仓库统一用 pnpm 管理依赖。").await;
+    let new = active_memory(&lt, SCOPE, "选型 npm", "本仓库统一用 npm 管理依赖。").await;
+
+    let (_s, chat) =
+        chat_returning(r#"{"verdict":"new_suspect","reason":"旧记忆更可信，新记忆可疑","old":1}"#)
+            .await;
+    let outcome = cross_check(&lt, &chat, &new, false, &mut 0).await;
+    assert_eq!(
+        outcome,
+        Outcome::Decided(Verdict::NewSuspect {
+            old_id: Some(old.id.clone())
+        })
+    );
+
+    // 新条 conflict（/review 面按 conflict 状态收口），落款带旧条 id
+    let got = lt.store.get_memory(&new.id).await.unwrap().unwrap();
+    assert_eq!(
+        got.status,
+        MemoryStatus::Conflict,
+        "新疑 → conflict 进 /review"
+    );
+    let versions = versions_of(dir.path(), &new.id);
+    assert_eq!((versions.len(), versions[0].1.as_str()), (1, "dream"));
+    assert_eq!(
+        versions[0].2,
+        format!("audit_write: suspect contradiction vs {}", old.id),
+        "落款指向矛盾旧条（/review 的矛盾原因行）"
+    );
+    // 旧条不动；无 supersede 事件（未自动治理——人审安全阀）
+    assert_eq!(
+        lt.store.get_memory(&old.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
+    assert!(approved_payloads(dir.path()).is_empty());
+
+    // /review 可见面 = conflict 状态列表含新条
+    let conflicts = lt
+        .store
+        .list_memories(None, Some(&MemoryStatus::Conflict), None, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].id, new.id);
+}
+
+/// ③ 伴生：new_suspect 无 old 字段（LLM 指不出矛盾对象）→ 仍置 conflict，
+/// 落款退通用文案（安全阀不依赖 LLM 给全字段）。
+#[tokio::test]
+async fn new_suspect_without_old_still_flags_generic_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    active_memory(&lt, SCOPE, "选型 pnpm", "本仓库统一用 pnpm 管理依赖。").await;
+    let new = active_memory(&lt, SCOPE, "选型 npm", "本仓库统一用 npm 管理依赖。").await;
+
+    let (_s, chat) = chat_returning(r#"{"verdict":"new_suspect","reason":"可疑"}"#).await;
+    let outcome = cross_check(&lt, &chat, &new, false, &mut 0).await;
+    assert_eq!(
+        outcome,
+        Outcome::Decided(Verdict::NewSuspect { old_id: None })
+    );
+    assert_eq!(
+        lt.store.get_memory(&new.id).await.unwrap().unwrap().status,
+        MemoryStatus::Conflict
+    );
+    assert_eq!(
+        versions_of(dir.path(), &new.id)[0].2,
+        "audit_write: suspected contradiction, needs human review"
+    );
+}
+
+/// ④ 智能门（R-M43-2）——无近邻（异 scope 不串检 / 库空）→ 零 LLM 调用。
+#[tokio::test]
+async fn no_neighbors_gates_without_llm_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // 异 scope 旧条：横向对账限同 scope，不得串检
+    active_memory(
+        &lt,
+        "personal:other",
+        "选型 pnpm",
+        "本仓库统一用 pnpm 管理依赖。",
+    )
+    .await;
+    // 无 lexical 重叠的新条（同 scope，但检不出近邻）
+    let new = active_memory(&lt, SCOPE, "无关", "周一站会改到下午三点。").await;
+
+    let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
+    let outcome = cross_check(&lt, &chat, &new, false, &mut 0).await;
+    assert_eq!(outcome, Outcome::Gated, "无近邻 → 门下（零 LLM 调用）");
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert_eq!(
+        lt.store.get_memory(&new.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
+}
+
+/// ④ 智能门——低相似（近邻在场但 top-1 检索分不足）：全库共享一个高频
+/// token（idf → 0，单命中分被压到门限之下）→ 门下零 LLM 调用。
+/// sqlite 纯 BM25 路（dream 测试族无 embedder）：实测单 token 单命中分
+/// ≈ 3·0.5/(N+0.5)（N=全库条数，本测试 N=81 含新条）≈ 0.018 < 0.03。
+#[tokio::test]
+async fn low_similarity_top1_gates_without_llm_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // 80 条同 scope 旧条共享 "alpha"（每条一次）——高频 token 的 idf 压低
+    // 单命中分到门限之下（实测校准见测试头注释）
+    for i in 0..80 {
+        active_memory(
+            &lt,
+            SCOPE,
+            &format!("note {i}"),
+            &format!("alpha record number {i}"),
+        )
+        .await;
+    }
+    let new = active_memory(&lt, SCOPE, "fresh", "alpha brand new unrelated topic").await;
+
+    let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
+    let outcome = cross_check(&lt, &chat, &new, false, &mut 0).await;
+    assert_eq!(
+        outcome,
+        Outcome::Gated,
+        "低相似 top-1 → 门下（零 LLM 调用）"
+    );
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "门下不得触达 LLM"
+    );
+    assert_eq!(
+        lt.store.get_memory(&new.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
+}
+
+/// ⑥ 失败分类——HTTP 5xx：LlmError 计数跳过（不 Err、不动记忆）；
+/// ChatClient 不可达：同 skip（与 audit 整轮 Err 的差异锚——钩子在
+/// encode 主路内，整轮 Err 会丢 encode 产出）；坏 JSON：ParseFail；
+/// supersede 缺 old / old 序号越界：ParseFail 不动作。
+#[tokio::test]
+async fn failure_classes_skip_without_blocking_or_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let old = active_memory(&lt, SCOPE, "选型 pnpm", "本仓库统一用 pnpm 管理依赖。").await;
+    let new = active_memory(&lt, SCOPE, "选型 npm", "本仓库统一用 npm 管理依赖。").await;
+
+    // HTTP 5xx → LlmError，记忆不动
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("upstream boom"))
+        .mount(&server)
+        .await;
+    let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
+    assert_eq!(
+        cross_check(&lt, &chat, &new, false, &mut 0).await,
+        Outcome::LlmError
+    );
+    assert_eq!(
+        lt.store.get_memory(&old.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
+
+    // 不可达（连接被拒）→ 同 LlmError skip（不是 Err）
+    let dead = dead_chat();
+    assert_eq!(
+        cross_check(&lt, &dead, &new, false, &mut 0).await,
+        Outcome::LlmError,
+        "不可达在 on-write 钩子是单条 skip（encode 主路优先）"
+    );
+
+    // 坏 JSON → ParseFail
+    let (_s, chat) = chat_returning("这不是 JSON 对象（坏输出演示）").await;
+    assert_eq!(
+        cross_check(&lt, &chat, &new, false, &mut 0).await,
+        Outcome::ParseFail
+    );
+
+    // supersede 缺 old 字段 / old 序号越界（0 与 99）→ ParseFail 不动作
+    for raw in [
+        r#"{"verdict":"supersede","reason":"矛盾"}"#,
+        r#"{"verdict":"supersede","reason":"矛盾","old":0}"#,
+        r#"{"verdict":"supersede","reason":"矛盾","old":99}"#,
+    ] {
+        let (_s, chat) = chat_returning(raw).await;
+        assert_eq!(
+            cross_check(&lt, &chat, &new, false, &mut 0).await,
+            Outcome::ParseFail,
+            "坏 old 序号按解析失败计：{raw}"
+        );
+    }
+
+    // 全部失败路走完后：双 active、零版本、零 approved 事件
+    for id in [&old.id, &new.id] {
+        let got = lt.store.get_memory(id).await.unwrap().unwrap();
+        assert_eq!(got.status, MemoryStatus::Active);
+        assert!(versions_of(dir.path(), id).is_empty());
+    }
+    assert!(approved_payloads(dir.path()).is_empty());
+}
+
+/// unverifiable：依据不足 → 不动作（仅计数——横向对账的"诚实不裁"，
+/// conflict 安全阀保留给 new_suspect）。
+#[tokio::test]
+async fn unverifiable_takes_no_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let old = active_memory(&lt, SCOPE, "选型 pnpm", "本仓库统一用 pnpm 管理依赖。").await;
+    let new = active_memory(&lt, SCOPE, "选型 npm", "本仓库统一用 npm 管理依赖。").await;
+
+    let (_s, chat) = chat_returning(r#"{"verdict":"unverifiable","reason":"依据不足"}"#).await;
+    assert_eq!(
+        cross_check(&lt, &chat, &new, false, &mut 0).await,
+        Outcome::Decided(Verdict::Unverifiable)
+    );
+    for id in [&old.id, &new.id] {
+        assert_eq!(
+            lt.store.get_memory(id).await.unwrap().unwrap().status,
+            MemoryStatus::Active
+        );
+        assert!(versions_of(dir.path(), id).is_empty());
+    }
+}

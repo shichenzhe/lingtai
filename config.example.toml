@@ -146,6 +146,17 @@ keep = 24
 #                           # AuthContext{user:"default"} 的 personal_default()
 #                           # 先胜〔M9-T3 doctrine〕，具名身份落本人库）。
 # audit_sample = 20         # 纠错级每轮随机抽查的 active episodic 条数（0 = 关闭）
+# audit_on_write = true     # M43：on-write 横向对账——encode 每条新记忆入库后
+#                           # 对照同 scope 既有记忆找矛盾（近邻检索 + 智能门 +
+#                           # LLM 裁决）：supersede = 旧条归档（落款 superseded
+#                           # by <新条id>，软删可回滚）+ memories.approved
+#                           # pipeline=audit_on_write 事件；new_suspect = 新条
+#                           # 置 conflict 进 /review 人工裁决（不拒新）。
+#                           # 失败一律计数跳过不阻断 encode 主路（轮日志
+#                           # on_write_* 观测）；false = 钩子整体短路
+#                           # （encode 路径逐字节零漂移）；缺省 true（有意
+#                           # 行为变更，每条新记忆 +1 次检索 + 门过后 +1 次
+#                           # LLM 调用的成本 caveat）。
 # upgrade_scan = 2000       # 升级级每轮扫描的最近 active episodic 窗口条数
 #                           # （M5；0 = 关闭升级级含批准对账）
 # merge_scan = 1000         # 归并级每轮扫描的最近 active 记忆窗口条数
