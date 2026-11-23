@@ -61,8 +61,12 @@
 //! 后交 LLM 单条判定，值得且高置信 → `project:<project>` 双活晋升（原件
 //! 不动，confidence 0.5 + `memories.approved` pipeline=promote 事件 +
 //! M43 on-write 对账钩子）；低置信 → pending 提议；不值得 → 否决 memo
-//! （编辑后 hash 失配可重判）。L2 泛化相（personal→team，project_team
-//! 归属解析）Task 3 填。
+//! （编辑后 hash 失配可重判）。L2 泛化相（project→team，R-M44-4/6）
+//! 同轮紧随：两段 `project:<slug>` 候选经 project_team 归属映射（无映射
+//! 跳过）+ 同形防重三路后，携等价簇信号（其它项目近余弦记忆，仅判定
+//! 输入零写入）交泛化判定器，org_level 且高置信 → `team:<name>` 双活
+//! 泛化（sources = 候选 + 簇成员各一条 `lt:generalize:` 指针）；低置信
+//! → pending；不泛化 → `gv:` memo。
 //! 调度（周期触发）在 lingtai-serve 的 dream_sched。
 
 pub mod audit;
@@ -82,5 +86,7 @@ pub use encode::{ENCODE_SYSTEM_PROMPT, EncodeReport, encode_pass};
 pub use link::{LINK_SYSTEM_PROMPT, LinkReport, link_pass};
 pub use merge::{MERGE_SYSTEM_PROMPT, MergeReport, merge_pass};
 pub use profile::{PROFILE_SYSTEM_PROMPT, ProfileReport, profile_pass};
-pub use promote::{L1Rep, L2Rep, PROMOTE_SYSTEM_PROMPT, PromoteReport, promote_pass};
+pub use promote::{
+    GENERALIZE_SYSTEM_PROMPT, L1Rep, L2Rep, PROMOTE_SYSTEM_PROMPT, PromoteReport, promote_pass,
+};
 pub use upgrade::{UPGRADE_SYSTEM_PROMPT, UpgradeReport, upgrade_pass};

@@ -1,13 +1,18 @@
-//! 晋升级（promote_pass L1，M44 spec Part C，R-M44-2/3/7）行为测试：
-//! wiremock 假 chat + tempdir 库（sqlite，dream 测试族无 embedder 先例），
-//! 覆盖路由表全臂——①高置信晋升（active + `lt:promote:` 指针 +
+//! 晋升级（promote_pass L1+L2，M44 spec Part C，R-M44-2/3/4/6/7）行为
+//! 测试：wiremock 假 chat + tempdir 库（sqlite，dream 测试族无 embedder
+//! 先例），覆盖路由表全臂——①高置信晋升（active + `lt:promote:` 指针 +
 //! `memories.approved` pipeline=promote 事件 + `dream.promote` 事件形状 +
 //! 原件双活不动）②低置信 pending 提议（无 approved 事件）③判不值得 →
 //! 内容寻址否决 memo（二轮 memo 命中零 LLM）④无 ACL 行资格门拦截
 //! （零写入零 LLM）⑤二轮指针防重全 skip ⑥目标库 knn 前置查重（零 LLM）
 //! ⑦失败语义（不可达整轮 Err / HTTP 5xx 计数跳过 / 坏 JSON 计数跳过且
-//! 不写 memo——下轮重试成功）。另锁请求形状（system prompt 逐字 +
-//! user JSON {project, memory{id,title,body}}）。
+//! 不写 memo——下轮重试成功）⑧chat 缺席整轮 skip。另锁请求形状（system
+//! prompt 逐字 + user JSON {project, memory{id,title,body}}）。
+//! L2 泛化相（⑨-⑬）：⑨双项目等价簇 + 双映射 + org_level 高置信 →
+//! team:eng 一条 active 泛化件（sources 含候选与等价件两条
+//! `lt:generalize:` 指针；等价件零触达；二轮全 skip）⑩无映射 →
+//! no_team_mapping 计数（零 LLM）⑪目标 team 库前置查重拦截（零 LLM）
+//! ⑫低置信 → pending 提议 ⑬!org_level → `gv:` memo（二轮全 skip）。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -18,7 +23,9 @@ use lingtai_core::llm::{ChatCfg, ChatClient, EmbedCfg};
 use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
 use lingtai_core::vector::Embedder;
 use lingtai_dream::encode::content_hash16;
-use lingtai_dream::promote::{PROMOTE_SYSTEM_PROMPT, promote_memo_key};
+use lingtai_dream::promote::{
+    GENERALIZE_SYSTEM_PROMPT, PROMOTE_SYSTEM_PROMPT, generalize_memo_key, promote_memo_key,
+};
 use lingtai_dream::promote_pass;
 use serde_json::json;
 use wiremock::matchers::{method, path};
@@ -102,6 +109,18 @@ async fn add_semantic(lt: &Lingtai, scope: &str, title: &str, body: &str) -> Mem
 /// FNV-1a）——e2e 侧重算 memo 键断言内容寻址形态。
 fn memo_key_of(m: &Memory) -> String {
     promote_memo_key(
+        &m.id,
+        &content_hash16(&format!(
+            "{}\n\n{}",
+            m.title.as_deref().unwrap_or(""),
+            m.body
+        )),
+    )
+}
+
+/// L2 泛化否决 memo 键同式（`gv:` 前缀）。
+fn gv_memo_key_of(m: &Memory) -> String {
+    generalize_memo_key(
         &m.id,
         &content_hash16(&format!(
             "{}\n\n{}",
@@ -241,7 +260,7 @@ async fn high_conf_promotes_active_pointer_and_events() {
         json!({"memory_id": p.id, "pipeline": "promote", "reason": "auto: promote"})
     );
 
-    // dream.promote 事件：owners + l1 计数 + l2 全零（Task 3 前形态）
+    // dream.promote 事件：owners + l1 计数 + l2 零计数（无 project 候选）
     let dp = dream_promote_payloads(dir.path());
     assert_eq!(dp.len(), 1, "非全零轮单条事件");
     assert_eq!(dp[0]["owners"], json!(["alice"]), "送判 owner 去重集");
@@ -250,11 +269,7 @@ async fn high_conf_promotes_active_pointer_and_events() {
     assert_eq!(dp[0]["l1"]["pending_proposed"], json!(0));
     assert_eq!(dp[0]["l1"]["declined"], json!(0));
     assert_eq!(dp[0]["l1"]["skipped_not_member"], json!(0));
-    assert_eq!(
-        dp[0]["l2"]["candidates"],
-        json!(0),
-        "l2 恒零（Task 3 前形态）"
-    );
+    assert_eq!(dp[0]["l2"]["candidates"], json!(0), "无 project 候选");
     assert_eq!(dp[0]["l2"]["generalized"], json!(0));
 
     // 请求形状：system prompt 逐字；user JSON {project, memory{id,title,body}}
@@ -771,6 +786,7 @@ async fn chat_absent_skips_whole_round_zero_writes() {
     .unwrap();
     assert_eq!(rep.skipped_reason.as_deref(), Some("no chat"));
     assert_eq!(rep.l1, lingtai_dream::L1Rep::default(), "skip 态全零");
+    assert_eq!(rep.l2, lingtai_dream::L2Rep::default(), "skip 态全零");
     assert!(
         memories_in(&lt, "project:lingtai", &MemoryStatus::Active)
             .await
@@ -778,4 +794,449 @@ async fn chat_absent_skips_whole_round_zero_writes() {
     );
     assert!(approved_payloads(dir.path()).is_empty());
     assert!(dream_promote_payloads(dir.path()).is_empty(), "零事件");
+}
+
+/// ⑨ L2 泛化主路径（R-M44-4/6）：project:lingtai 与 project:mcp-gateway
+/// 各一条近余弦（cos ≈ 0.995 ≥ dedup_sim）等价记忆 + 双双映射 team:eng
+/// + wiremock 回 org_level 高置信 → team:eng 落**一条** active 泛化件，
+/// sources 含候选与等价件两条 `lt:generalize:` 指针；请求形状
+/// {team, memory, equivalents}；等价件零触达（原位 active + 零版本快照
+/// ——R-M44-6 簇仅信号）；approved 事件 pipeline=generalize；二轮全
+/// skip（双指针防重）。
+#[tokio::test]
+async fn l2_generalizes_equivalent_project_memories_to_team() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    attach_embedder(&lt).await;
+    lt.store
+        .set_project_team("lingtai", "team:eng")
+        .await
+        .unwrap();
+    lt.store
+        .set_project_team("mcp-gateway", "team:eng")
+        .await
+        .unwrap();
+    let a = add_semantic(
+        &lt,
+        "project:lingtai",
+        "限流治理",
+        "对外接口统一按令牌桶限流，突发上限两倍且秒级收敛。",
+    )
+    .await;
+    lt.store.upsert_vector(&a.id, 2, &[1.0, 0.0]).await.unwrap();
+    let b = add_semantic(
+        &lt,
+        "project:mcp-gateway",
+        "限流治理等价",
+        "网关对外接口统一按令牌桶限流，突发上限两倍并秒级收敛。",
+    )
+    .await;
+    lt.store
+        .upsert_vector(&b.id, 2, &[0.99, 0.1])
+        .await
+        .unwrap();
+
+    let (server, chat) =
+        chat_returning(r#"{"org_level": true, "confidence": 0.9, "reason": "跨项目通用"}"#).await;
+    let rep = promote_pass(
+        Arc::clone(&lt),
+        Some(chat.clone()),
+        20,
+        CONF_FLOOR,
+        CONF_FLOOR,
+        DEDUP_SIM,
+        false,
+    )
+    .await
+    .unwrap();
+    // 两候选：先处理者泛化，后者被多指针防重拦截
+    assert_eq!(
+        (
+            rep.l2.candidates,
+            rep.l2.generalized,
+            rep.l2.skipped_promoted
+        ),
+        (2, 1, 1),
+        "一等价对只泛化一次"
+    );
+    assert_eq!(rep.l1.candidates, 0, "无 personal 候选——L1 零漂移");
+    assert_eq!(rep.skipped_reason, None);
+
+    // team:eng 一条 active 泛化件：逐字复制判定候选 + 双指针 sources +
+    // confidence 0.5（recent 序 modified_at DESC——先处理者二选一，按
+    // 请求捕获定位后统一断言）
+    let team_mems = memories_in(&lt, "team:eng", &MemoryStatus::Active).await;
+    assert_eq!(team_mems.len(), 1, "等价对只落一条");
+    let g = &team_mems[0];
+    let mut want = vec![
+        format!("lt:generalize:{}", a.id),
+        format!("lt:generalize:{}", b.id),
+    ];
+    let mut got = g.sources.clone();
+    want.sort();
+    got.sort();
+    assert_eq!(got, want, "候选 + 等价簇成员各一条指针");
+    assert!((g.confidence - 0.5).abs() < 1e-9, "confidence 固定 0.5");
+
+    // 请求形状：一次判定调用；system prompt 逐字；user JSON 三键
+    let reqs = server.received_requests().await.expect("captured requests");
+    assert_eq!(reqs.len(), 1, "第二候选指针防重——仅一次判定调用");
+    let body: serde_json::Value = reqs[0].body_json().expect("json body");
+    assert_eq!(
+        body["messages"][0]["content"].as_str(),
+        Some(GENERALIZE_SYSTEM_PROMPT)
+    );
+    let user = user_json_of(&reqs[0]);
+    assert_eq!(
+        user["team"],
+        json!("team:eng"),
+        "team 全形 scope 入 payload"
+    );
+    let judged_id = user["memory"]["id"].as_str().unwrap().to_string();
+    let (cand, equiv, equiv_project) = if judged_id == a.id {
+        (&a, &b, "mcp-gateway")
+    } else {
+        (&b, &a, "lingtai")
+    };
+    assert_eq!(g.title, cand.title, "title 逐字复制判定候选");
+    assert_eq!(g.body, cand.body, "body 逐字复制判定候选");
+    assert_eq!(g.tags, cand.tags, "tags 逐字复制判定候选");
+    let eqs = user["equivalents"].as_array().expect("equivalents array");
+    assert_eq!(eqs.len(), 1, "等价簇恰一条（另一 project 的近余弦）");
+    assert_eq!(eqs[0]["project"], json!(equiv_project));
+    assert_eq!(eqs[0]["title"], json!(equiv.title));
+    assert_eq!(eqs[0]["body"], json!(equiv.body));
+
+    // 等价件零触达（R-M44-6：簇仅信号——不动不标不归并）
+    for orig in [&a, &b] {
+        let o = lt.store.get_memory(&orig.id).await.unwrap().unwrap();
+        assert_eq!(o.status, MemoryStatus::Active, "原件原位 active");
+        assert!(versions_of(dir.path(), &orig.id).is_empty(), "零版本快照");
+    }
+
+    // approved 事件（pipeline=generalize）+ dream.promote 事件 l2 计数
+    let ap = approved_payloads(dir.path());
+    assert_eq!(ap.len(), 1);
+    assert_eq!(
+        ap[0],
+        json!({"memory_id": g.id, "pipeline": "generalize", "reason": "auto: generalize"})
+    );
+    let dp = dream_promote_payloads(dir.path());
+    assert_eq!(dp.len(), 1, "非全零轮单条事件");
+    assert_eq!(dp[0]["owners"], json!([]), "L2 候选无 owner 段");
+    assert_eq!(dp[0]["l2"]["candidates"], json!(2));
+    assert_eq!(dp[0]["l2"]["generalized"], json!(1));
+    assert_eq!(dp[0]["l2"]["skipped_promoted"], json!(1));
+    assert_eq!(dp[0]["l2"]["no_team_mapping"], json!(0));
+
+    // 二轮：两候选都命中指针防重（sources 多指针）——零新增 LLM 调用
+    let rep2 = promote_pass(
+        Arc::clone(&lt),
+        Some(chat),
+        20,
+        CONF_FLOOR,
+        CONF_FLOOR,
+        DEDUP_SIM,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            rep2.l2.candidates,
+            rep2.l2.skipped_promoted,
+            rep2.l2.generalized
+        ),
+        (2, 2, 0),
+        "二轮双指针防重全 skip"
+    );
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        1,
+        "二轮零 LLM 调用"
+    );
+    assert_eq!(
+        memories_in(&lt, "team:eng", &MemoryStatus::Active)
+            .await
+            .len(),
+        1,
+        "不重复泛化"
+    );
+    assert_eq!(approved_payloads(dir.path()).len(), 1, "approved 不重复");
+}
+
+/// ⑩ 无归属映射：project:other 的候选 → no_team_mapping 计数（事件
+/// 断言）、零 LLM 调用、零写入（不判不强造目标）。
+#[tokio::test]
+async fn l2_no_team_mapping_skips_without_llm() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    add_semantic(
+        &lt,
+        "project:other",
+        "孤儿项目",
+        "未登记归属映射的项目知识，不进入任何团队库。",
+    )
+    .await;
+
+    let (server, chat) = chat_returning(r#"{"org_level": true, "confidence": 0.9}"#).await;
+    let rep = promote_pass(
+        Arc::clone(&lt),
+        Some(chat),
+        20,
+        CONF_FLOOR,
+        CONF_FLOOR,
+        DEDUP_SIM,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            rep.l2.candidates,
+            rep.l2.no_team_mapping,
+            rep.l2.generalized
+        ),
+        (1, 1, 0),
+        "无映射 → no_team_mapping"
+    );
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "映射门在 LLM 前——零调用"
+    );
+    assert!(
+        lt.store
+            .list_memories(None, None, Some("team:*"), 10, 0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "零写入（team: 前缀全空）"
+    );
+    let dp = dream_promote_payloads(dir.path());
+    assert_eq!(dp.len(), 1);
+    assert_eq!(dp[0]["l2"]["no_team_mapping"], json!(1));
+    assert_eq!(dp[0]["l2"]["generalized"], json!(0));
+}
+
+/// ⑪ 目标 team 库前置查重（L2 防重③）：team:eng 已有高余弦 active（knn
+/// top-1 ≥ dedup_sim）→ deduped 拦截、零 LLM 调用（断言调用数）、零
+/// 写入。dims=2 + mock embedder（门开的前提）。
+#[tokio::test]
+async fn l2_team_library_near_duplicate_dedups_without_llm() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    attach_embedder(&lt).await;
+    lt.store
+        .set_project_team("lingtai", "team:eng")
+        .await
+        .unwrap();
+    // 目标 team 库既有条（active semantic，向量与候选近同向：余弦 ~0.995）
+    let existing = add_semantic(
+        &lt,
+        "team:eng",
+        "既有规范",
+        "对外接口统一限流的既定团队规范条目。",
+    )
+    .await;
+    lt.store
+        .upsert_vector(&existing.id, 2, &[0.99, 0.1])
+        .await
+        .unwrap();
+    let orig = add_semantic(
+        &lt,
+        "project:lingtai",
+        "候选治理",
+        "对外接口限流方案的复盘结论与参数整理。",
+    )
+    .await;
+    lt.store
+        .upsert_vector(&orig.id, 2, &[1.0, 0.0])
+        .await
+        .unwrap();
+
+    let (server, chat) = chat_returning(r#"{"org_level": true, "confidence": 0.9}"#).await;
+    let rep = promote_pass(
+        Arc::clone(&lt),
+        Some(chat),
+        20,
+        CONF_FLOOR,
+        CONF_FLOOR,
+        DEDUP_SIM,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (rep.l2.candidates, rep.l2.deduped, rep.l2.generalized),
+        (1, 1, 0),
+        "目标 team 库近重复 → deduped"
+    );
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "查重门在 LLM 前——零调用"
+    );
+    let actives = memories_in(&lt, "team:eng", &MemoryStatus::Active).await;
+    assert_eq!(actives.len(), 1, "零新写入");
+    assert_eq!(actives[0].id, existing.id);
+}
+
+/// ⑫ 低置信（org_level 而 confidence < floor）：team scope 同形 pending
+/// 提议——无 approved 事件；事件 l2.pending_proposed 计数。
+#[tokio::test]
+async fn l2_low_conf_proposes_pending_without_approved_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    lt.store
+        .set_project_team("lingtai", "team:eng")
+        .await
+        .unwrap();
+    add_semantic(
+        &lt,
+        "project:lingtai",
+        "值班经验",
+        "值班时先看告警聚合再看慢查询，按 Runbook 逐项排查。",
+    )
+    .await;
+
+    let (server, chat) =
+        chat_returning(r#"{"org_level": true, "confidence": 0.3, "reason": "通用但拿不准"}"#).await;
+    let rep = promote_pass(
+        Arc::clone(&lt),
+        Some(chat),
+        20,
+        CONF_FLOOR,
+        CONF_FLOOR,
+        DEDUP_SIM,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            rep.l2.candidates,
+            rep.l2.pending_proposed,
+            rep.l2.generalized
+        ),
+        (1, 1, 0),
+        "org_level 而低置信 → pending 提议"
+    );
+    let pending = memories_in(&lt, "team:eng", &MemoryStatus::Pending).await;
+    assert_eq!(pending.len(), 1);
+    // pending 条的指针指向 project 原件（id 不同——新条是复制件）
+    let orig = lt
+        .store
+        .list_memories(
+            None,
+            Some(&MemoryStatus::Active),
+            Some("project:lingtai"),
+            10,
+            0,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(
+        pending[0].sources,
+        vec![format!("lt:generalize:{}", orig.id)]
+    );
+    assert!(
+        memories_in(&lt, "team:eng", &MemoryStatus::Active)
+            .await
+            .is_empty()
+    );
+    assert!(
+        approved_payloads(dir.path()).is_empty(),
+        "pending 不落 approved"
+    );
+    let dp = dream_promote_payloads(dir.path());
+    assert_eq!(dp.len(), 1);
+    assert_eq!(dp[0]["l2"]["pending_proposed"], json!(1));
+    assert_eq!(dp[0]["l2"]["generalized"], json!(0));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+/// ⑬ !org_level：declined + 内容寻址 `gv:<id>:<hash16>` memo（键形态 +
+/// 值 "1"）；二轮 memo 命中 → declined 计数、零新增 LLM 调用、零写入。
+#[tokio::test]
+async fn l2_not_org_level_declines_with_memo_second_round_skips() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    lt.store
+        .set_project_team("lingtai", "team:eng")
+        .await
+        .unwrap();
+    let orig = add_semantic(
+        &lt,
+        "project:lingtai",
+        "单项目惯例",
+        "本项目内部目录结构的命名惯例说明，仅此项目适用。",
+    )
+    .await;
+
+    let (server, chat) =
+        chat_returning(r#"{"org_level": false, "confidence": 0.9, "reason": "仅单项目适用"}"#)
+            .await;
+    let rep = promote_pass(
+        Arc::clone(&lt),
+        Some(chat.clone()),
+        20,
+        CONF_FLOOR,
+        CONF_FLOOR,
+        DEDUP_SIM,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (rep.l2.candidates, rep.l2.declined, rep.l2.generalized),
+        (1, 1, 0)
+    );
+    assert!(
+        memories_in(&lt, "team:eng", &MemoryStatus::Active)
+            .await
+            .is_empty(),
+        "判不泛化零写入"
+    );
+    assert!(approved_payloads(dir.path()).is_empty());
+
+    // 泛化否决 memo 在场（gv: 键形态 + 值 "1"）
+    let key = gv_memo_key_of(&orig);
+    assert!(
+        key.starts_with(&format!("gv:{}:", orig.id)),
+        "gv: 键形态：{key}"
+    );
+    assert_eq!(
+        lt.store.get_dream_state(&key).await.unwrap().as_deref(),
+        Some("1"),
+        "泛化否决 memo 落库"
+    );
+
+    // 二轮：memo 命中 → declined 计数、零新增 LLM 调用
+    let rep2 = promote_pass(
+        Arc::clone(&lt),
+        Some(chat),
+        20,
+        CONF_FLOOR,
+        CONF_FLOOR,
+        DEDUP_SIM,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (rep2.l2.candidates, rep2.l2.declined),
+        (1, 1),
+        "memo 命中计 declined"
+    );
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        1,
+        "二轮零 LLM 调用（memo 防重）"
+    );
+    assert!(
+        memories_in(&lt, "team:eng", &MemoryStatus::Active)
+            .await
+            .is_empty()
+    );
 }

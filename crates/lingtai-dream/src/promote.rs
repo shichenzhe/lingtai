@@ -1,15 +1,16 @@
-//! 晋升级（promote pass，M44 第八位，spec Part C；R-M44-2/3/7）：
-//! personal → project 的知识晋升——三段子库 `personal:<owner>:<project>`
-//! 近窗 active 的 semantic/procedural 记忆逐条经 LLM 判定「值不值得进
-//! 该项目的共享知识库」，值得且高置信 → `project:<project>` 落新条
-//! **active**（`memories.approved` 事件 pipeline=promote）；值得但低置信
-//! → 同形 **pending** 提议（进 /review，无 approved 事件）；不值得 → 写
-//! 否决 memo。**双活铁则（R-M44-3）**：原件永不改动——无 set_status/
+//! 晋升级（promote pass，M44 第八位，spec Part C；R-M44-2/3/4/6/7）：
+//! personal → project 的知识晋升（L1 相）与 project → team 的跨项目
+//! 泛化（L2 相）——三段子库 `personal:<owner>:<project>` 近窗 active 的
+//! semantic/procedural 记忆逐条经 LLM 判定「值不值得进该项目的共享知识
+//! 库」，值得且高置信 → `project:<project>` 落新条 **active**
+//! （`memories.approved` 事件 pipeline=promote）；值得但低置信 → 同形
+//! **pending** 提议（进 /review，无 approved 事件）；不值得 → 写否决
+//! memo。**双活铁则（R-M44-3）**：原件永不改动——无 set_status/
 //! update 调用，个人库记忆晋升后原位保留，删原件不级联（指针 source
 //! 仍可溯源）。
 //!
-//! 一轮流程（L1 相 = personal→project；L2 相 = personal→team 泛化，
-//! Task 3 填——本任务 [`L2Rep`] 恒零存根）：
+//! 一轮流程（L1 相 = personal→project；L2 相 = project→team 泛化
+//! （R-M44-4），同轮紧随 L1——共用同一 recent 快照与 chat/嵌入设施）：
 //!
 //! 1. **候选**：`list_memories`（modified_at DESC）近窗 `scan` 条内
 //!    active 的三段 personal + semantic/procedural 型（[`l1_candidate`]，
@@ -39,9 +40,40 @@
 //!    不得以未批准内容触发对账归档）。新条 spawn 后台嵌入（R-M2-7
 //!    同款：不串行等嵌入，缺行由 backfill 补齐）。
 //! 6. **事件**：非全零轮落单条 `dream.promote`（actor=dream，payload
-//!    `{owners, l1, l2}`——owners = 本轮送判候选的 owner 去重升序集；
-//!    l2 本任务恒零）。stats 五键冻结面零触碰（/api/stats 只读五种
-//!    既有 kind，R-M21-4 同教义）。
+//!    `{owners, l1, l2}`——owners = 本轮 L1 送判候选的 owner 去重升序
+//!    集，L2 候选无 owner 段不入）。stats 五键冻结面零触碰（/api/stats
+//!    只读五种既有 kind，R-M21-4 同教义）。
+//!
+//! L2 相（project → team 泛化，R-M44-4；L1 循环后同轮跑）：
+//!
+//! 1. **候选**：同一 recent 快照内**两段精确** `project:<slug>` 的
+//!    active semantic/procedural 记忆（[`l2_candidate`]——L1 本轮产物
+//!    落库在快照后，下轮才入窗；三段子 scope 不回流）。
+//! 2. **目标解析**：`project_team` 归属表（migration v12，Task 1 DAO）
+//!    slug → `team:<name>` 全形 scope；无映射 → `no_team_mapping`
+//!    跳过（不判不强造目标）。
+//! 3. **防重三路（同 L1 形）**：①已泛化指针——sources 前缀
+//!    `lt:generalize:<id>` 任一命中 → `skipped_promoted`（候选与等价
+//!    簇成员都挂指针，簇成员跨轮不重复泛化）；②泛化否决 memo
+//!    `gv:<id>:<hash16>`（[`generalize_memo_key`]，内容寻址同
+//!    `pv:`——编辑后 hash 失配可重判）→ `declined`；③目标 team 库
+//!    knn 前置查重（top-1 余弦 ≥ `dedup_sim`，scope 精确 + active）
+//!    → `deduped`（候选无向量或未配 embedder 时跳过本路）。
+//! 4. **等价簇（R-M44-6 豁免）**：其它 `project:` scope 记忆中与候选
+//!    余弦 ≥ `dedup_sim` 者（内存全量比对 recent + get_all_vectors，
+//!    link 先例；缺向量无从比对即空簇）——**只作判定器输入信号，
+//!    零写入**：等价件不动、不标、不归并（豁免正来自「晋升是复制不
+//!    是搬运」的双活铁则——等价关系不产生对原件的任何触达）。
+//! 5. **判定**（[`GENERALIZE_SYSTEM_PROMPT`] 单条送判）：user payload
+//!    `{"team": "<team scope>", "memory": {...}, "equivalents":
+//!    [{"project","title","body"}...]}`——title/body 同过脱敏截断；
+//!    独立 [`parse_judge_l2`] 读 `org_level`（字段名与 L1 的
+//!    worth_sharing 分途）。
+//! 6. **路由**：org_level 且 confidence ≥ `conf_floor_l2` → team scope
+//!    落新条 **active**（sources = 候选自身 + 等价簇成员各一条
+//!    `lt:generalize:<id>` 指针；`memories.approved` 事件
+//!    pipeline=generalize + on-write 对账钩子，仅 Active 挂）；低于
+//!    水位 → **pending** 提议（无事件）；!org_level → `gv:` memo。
 //!
 //! 失败语义（沿编码级）：chat 缺席 → 整轮 skip（`skipped_reason =
 //! "no chat"`，零写入零报错——link 无 embedder 同款降级铁则）；
@@ -59,6 +91,7 @@ use lingtai_core::backend::{AclRow, KnnFilter, Role};
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewEvent, NewMemory};
 use lingtai_core::redact::redact_text;
+use lingtai_core::vector::cosine;
 
 use lingtai_core::APPROVED_EVENT_KIND;
 
@@ -69,6 +102,12 @@ use crate::encode::{content_hash16, is_unreachable, strip_code_fence, truncate_c
 /// reason 三键）。
 pub const PROMOTE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的项目晋升判定器。给你一条候选记忆与目标项目名，判断它是否值得进入该项目的共享知识库——项目里任何人（不只是本人）都该知道才值得共享；个人偏好、单人临时经验、尚不确定的猜测不值得。
 输出：仅一个 JSON 对象 {\"worth_sharing\": true, \"confidence\": 0.85, \"reason\": \"一句话依据\"}，无其他文字。confidence 取 0 到 1。";
+
+/// 泛化相 system prompt（L2 判定器，brief M44 Task 3 逐字常量——输出
+/// 形状 spec Part C 指定：仅一个 JSON 对象，org_level/confidence/
+/// reason 三键；与 L1 判定器字段名分途）。
+pub const GENERALIZE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的组织级泛化判定器。给你一条项目共享知识（可能附带其它项目中的等价知识），判断它是否跨项目通用、应该进入团队级共享库。仅单项目适用、或尚不确定的不要泛化。
+输出：仅一个 JSON 对象 {\"org_level\": true, \"confidence\": 0.9, \"reason\": \"一句话依据\"}，无其他文字。confidence 取 0 到 1。";
 
 /// 单条判定的 max_tokens（一个判定对象 + 一句依据）。
 const PROMOTE_MAX_TOKENS: u32 = 512;
@@ -89,8 +128,11 @@ pub fn promote_memo_key(id: &str, hash16: &str) -> String {
     format!("pv:{id}:{hash16}")
 }
 
-/// dream_state 泛化 memo 键（L2 相，Task 3 消费；与 `pv:` 同族前缀隔离
-/// ——`gv:` = generalized verdict）。本任务仅落键形态，无写入方。
+/// dream_state 泛化否决 memo 键（L2 相，R-M44-7 同族内容寻址）：`gv:
+/// <id>:<hash16>` → 值恒 "1"（在位即否决；重判由 hash 失配达成——
+/// 原件编辑后 hash 变自动解锁，与 `pv:` 同语义）。前缀隔离：`gv:` =
+/// generalized verdict，防重①的指针前缀是 `lt:generalize:`（ULID 定长
+/// 不互扰）。
 pub fn generalize_memo_key(id: &str, hash16: &str) -> String {
     format!("gv:{id}:{hash16}")
 }
@@ -118,29 +160,27 @@ pub struct L1Rep {
     pub skipped_parse_fail: u64,
 }
 
-/// L2 相（personal→team 泛化，M44 Task 3 填充语义）的计数存根——本
-/// 任务恒零：L2 相未实现，事件 payload 的 `l2` 子对象由
-/// [`L2Rep::default`] 构造（全零）。字段面按 L1 同族预置，Task 3 落地
-/// 时按 spec 终形调整。
+/// L2 相（project→team 泛化，R-M44-4/6）一轮计数（事件 payload 的
+/// `l2` 子对象同形）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct L2Rep {
-    /// 进入 L2 处理的候选数。
+    /// 进入 L2 处理的两段 project semantic/procedural 候选数（守卫前）。
     pub candidates: u64,
-    /// 泛化落地 active 的条数。
+    /// 高置信泛化落地 active 的条数。
     pub generalized: u64,
-    /// 低置信 pending 提议数。
+    /// 低置信（org_level 而 confidence < conf_floor_l2）pending 提议数。
     pub pending_proposed: u64,
-    /// 判不泛化（含 memo 命中）条数。
+    /// 判不泛化（含 `gv:` memo 命中的重扫轮）条数。
     pub declined: u64,
-    /// 目标团队库前置查重命中条数。
+    /// 目标团队库前置查重命中（knn top-1 ≥ dedup_sim）条数。
     pub deduped: u64,
     /// 无 project_team 归属映射跳过条数。
-    pub skipped_no_team: u64,
-    /// 已泛化指针命中条数。
+    pub no_team_mapping: u64,
+    /// 已泛化指针命中条数（候选自身或作为簇成员被先行泛化）。
     pub skipped_promoted: u64,
-    /// LLM 调用失败跳过条数。
+    /// LLM 调用失败（HTTP 4xx/5xx）跳过条数。
     pub skipped_llm_error: u64,
-    /// 判定输出不可解析跳过条数。
+    /// 判定输出不可解析跳过条数（无 memo，下轮重试）。
     pub skipped_parse_fail: u64,
 }
 
@@ -149,13 +189,15 @@ pub struct L2Rep {
 pub struct PromoteReport {
     /// L1 相（personal→project）计数。
     pub l1: L1Rep,
-    /// L2 相（personal→team 泛化，Task 3）计数——本任务恒零。
+    /// L2 相（project→team 泛化）计数。
     pub l2: L2Rep,
     /// 整轮 skip 原因（目前唯一取值 "no chat"）；正常轮 None。
     pub skipped_reason: Option<String>,
 }
 
-/// LLM 判定的受控形态（reason 仅日志——见 [`parse_judge`]）。
+/// LLM 判定的受控形态（reason 仅日志——见 [`parse_judge`]）。L1/L2 两
+/// 判定器共用：L1 语义下 `worth` 携带 `worth_sharing`，L2 语义下携带
+/// `org_level`（[`parse_judge_l2`]）——布尔 + 置信的裁决面同形。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Judge {
     pub worth: bool,
@@ -181,6 +223,29 @@ fn parse_judge(raw: &str) -> anyhow::Result<Judge> {
     }
     Ok(Judge {
         worth: v.worth_sharing,
+        confidence: v.confidence.clamp(0.0, 1.0),
+    })
+}
+
+/// 解析 L2 泛化判定 JSON（与 [`parse_judge`] 字段名分途：读 `org_level`
+/// 而非 worth_sharing——L1 判定器的字段名不吃，缺键即 Err）；余同形：
+/// 围栏/闲聊提取、confidence 钳 [0,1]、reason 截断后仅进调试日志。
+fn parse_judge_l2(raw: &str) -> anyhow::Result<Judge> {
+    #[derive(serde::Deserialize)]
+    struct Raw {
+        org_level: bool,
+        confidence: f64,
+        #[serde(default)]
+        reason: Option<String>,
+    }
+    let v: Raw = serde_json::from_str(strip_code_fence(raw))
+        .context("LLM output is not a generalize judge object")?;
+    if let Some(r) = v.reason.as_deref() {
+        tracing::debug!(reason = %truncate_chars(r.trim(), MAX_REASON_CHARS),
+            "dream promote: generalize judge reason");
+    }
+    Ok(Judge {
+        worth: v.org_level,
         confidence: v.confidence.clamp(0.0, 1.0),
     })
 }
@@ -216,6 +281,24 @@ fn split_personal_project(scope: &str) -> (String, String) {
     )
 }
 
+/// L2 候选门（R-M44-4）：两段精确 `project:<slug>` + semantic/procedural
+/// 型。三段（L1 产物的个人子 scope）不回流；episodic/user/feedback 不
+/// 泛化；personal/team 库不经此相（team 是本相的**目标**不是候选）。
+fn l2_candidate(m: &Memory) -> bool {
+    m.scope.starts_with("project:")
+        && m.scope.split(':').count() == 2
+        && matches!(m.type_, MemoryType::Semantic | MemoryType::Procedural)
+}
+
+/// 两段 project scope → slug（[`l2_candidate`] 已保证形状；空 slug 退
+/// 空串——映射查无此键按 no_team_mapping 处理，不毒化整轮）。
+fn project_slug_of(scope: &str) -> String {
+    scope
+        .strip_prefix("project:")
+        .unwrap_or_default()
+        .to_string()
+}
+
 /// 记忆 title+body 的内容寻址 hash16（FNV-1a 64，复用 core 的
 /// [`content_hash16`]——跨进程/跨编译版本稳定）：否决 memo 的键成分，
 /// 原件编辑（title/body 任一变化）→ hash 变 → memo 失配可重判。
@@ -237,9 +320,10 @@ enum JudgeOutcome {
     ParseFail(anyhow::Error),
 }
 
-/// 单条送判：拼 user payload（`{"project": slug, "memory": {id,title,
-/// body}}`——title/body 先脱敏后截断）→ `chat.complete` → [`parse_judge`]。
-async fn judge(chat: &ChatClient, project: &str, m: &Memory, redact: bool) -> JudgeOutcome {
+/// 判定 payload 的 title/body 净化（L1/L2 两判定器共用）：先脱敏
+/// （M11，`redact` 开关）后截断（120/480 chars，编码级 A1 裁定同序：
+/// 脱敏标记不吃截断预算）。
+fn sanitize_for_judge(m: &Memory, redact: bool) -> (Option<String>, String) {
     let (title, body) = if redact {
         (
             m.title.as_deref().map(|t| redact_text(t).0),
@@ -248,8 +332,16 @@ async fn judge(chat: &ChatClient, project: &str, m: &Memory, redact: bool) -> Ju
     } else {
         (m.title.clone(), m.body.clone())
     };
-    let title = title.as_deref().map(|t| truncate_chars(t, MAX_TITLE_CHARS));
-    let body = truncate_chars(&body, MAX_BODY_CHARS);
+    (
+        title.map(|t| truncate_chars(&t, MAX_TITLE_CHARS).to_string()),
+        truncate_chars(&body, MAX_BODY_CHARS).to_string(),
+    )
+}
+
+/// 单条送判：拼 user payload（`{"project": slug, "memory": {id,title,
+/// body}}`——title/body 先脱敏后截断）→ `chat.complete` → [`parse_judge`]。
+async fn judge(chat: &ChatClient, project: &str, m: &Memory, redact: bool) -> JudgeOutcome {
+    let (title, body) = sanitize_for_judge(m, redact);
     let payload = serde_json::json!({
         "project": project,
         "memory": {"id": m.id, "title": title, "body": body},
@@ -263,6 +355,51 @@ async fn judge(chat: &ChatClient, project: &str, m: &Memory, redact: bool) -> Ju
         .await
     {
         Ok(raw) => match parse_judge(&raw) {
+            Ok(j) => JudgeOutcome::Decided(j),
+            Err(e) => JudgeOutcome::ParseFail(e),
+        },
+        Err(e) => JudgeOutcome::LlmError(e),
+    }
+}
+
+/// L2 单条送判：拼 user payload（`{"team": <scope>, "memory": {id,
+/// title, body}, "equivalents": [{project,title,body}...]}`——候选与
+/// 等价摘要同过 [`sanitize_for_judge`] 脱敏截断；equivalents 只携带
+/// 溯源无关的 project/title/body，不带 id）→ `chat.complete` →
+/// [`parse_judge_l2`]。
+async fn judge_l2(
+    chat: &ChatClient,
+    team: &str,
+    m: &Memory,
+    equivalents: &[&Memory],
+    redact: bool,
+) -> JudgeOutcome {
+    let (title, body) = sanitize_for_judge(m, redact);
+    let equivalents: Vec<serde_json::Value> = equivalents
+        .iter()
+        .map(|e| {
+            let (t, b) = sanitize_for_judge(e, redact);
+            serde_json::json!({
+                "project": project_slug_of(&e.scope),
+                "title": t,
+                "body": b,
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "team": team,
+        "memory": {"id": m.id, "title": title, "body": body},
+        "equivalents": equivalents,
+    });
+    match chat
+        .complete(
+            GENERALIZE_SYSTEM_PROMPT,
+            &payload.to_string(),
+            PROMOTE_MAX_TOKENS,
+        )
+        .await
+    {
+        Ok(raw) => match parse_judge_l2(&raw) {
             Ok(j) => JudgeOutcome::Decided(j),
             Err(e) => JudgeOutcome::ParseFail(e),
         },
@@ -297,7 +434,8 @@ fn l1_payload(l1: &L1Rep) -> serde_json::Value {
     })
 }
 
-/// 事件 payload 的 l2 子对象（本任务恒零——Task 3 前 [`L2Rep`] 存根）。
+/// 事件 payload 的 l2 子对象（键序即 [`L2Rep`] 字段序，与 l1 同面全键
+/// 镜像——Task 2 事件形）。
 fn l2_payload(l2: &L2Rep) -> serde_json::Value {
     serde_json::json!({
         "candidates": l2.candidates,
@@ -305,18 +443,20 @@ fn l2_payload(l2: &L2Rep) -> serde_json::Value {
         "pending_proposed": l2.pending_proposed,
         "declined": l2.declined,
         "deduped": l2.deduped,
-        "skipped_no_team": l2.skipped_no_team,
+        "no_team_mapping": l2.no_team_mapping,
         "skipped_promoted": l2.skipped_promoted,
         "skipped_llm_error": l2.skipped_llm_error,
         "skipped_parse_fail": l2.skipped_parse_fail,
     })
 }
 
-/// 单轮晋升（M44 第八位）：近窗候选逐条「资格门 → 防重三路 → LLM 判定
-/// → 路由写入」；非全零轮落单条 `dream.promote` 事件。返回 `Err` 仅当
-/// ChatClient 整轮不可达或底账读写失败；chat 缺席整轮 skip
-/// （`skipped_reason = "no chat"`，零写入零报错）。原件永不改动（双活，
-/// R-M44-3）。`conf_floor_l2` 为 L2 相（Task 3）参数——本任务占位不消费。
+/// 单轮晋升（M44 第八位）：L1 相近窗候选逐条「资格门 → 防重三路 → LLM
+/// 判定 → 路由写入」，L2 相（project→team 泛化）同轮紧随——目标解析 →
+/// 防重三路 → 等价簇信号 → LLM 判定 → 路由写入；非全零轮落单条
+/// `dream.promote` 事件。返回 `Err` 仅当 ChatClient 整轮不可达或底账
+/// 读写失败；chat 缺席整轮 skip（`skipped_reason = "no chat"`，零写入
+/// 零报错）。原件永不改动（双活，R-M44-3——L2 的等价簇成员同样零触达，
+/// R-M44-6）。
 pub async fn promote_pass(
     lt: Arc<Lingtai>,
     chat: Option<ChatClient>,
@@ -333,8 +473,6 @@ pub async fn promote_pass(
         report.skipped_reason = Some("no chat".into());
         return Ok(report);
     };
-    // L2 相（Task 3）消费的阈值——本任务占位引用防未用告警
-    let _ = conf_floor_l2;
 
     // 近窗候选快照（modified_at DESC，scan 条）+ ACL/向量全量（个人规模
     // 全表拉取，link/profile 先例）
@@ -515,6 +653,195 @@ pub async fn promote_pass(
         tracing::debug!(memory_id = %mem.id, source_id = %m.id,
             status = mem.status.as_str(),
             "dream promote: memory routed");
+    }
+
+    // ---- L2 相（project→team 泛化，R-M44-4/6）：同轮紧随 L1，共用
+    // recent 快照（L1 本轮落库的 project 条不在快照内——下轮才入窗，
+    // 天然错峰不重复判定）----
+    // 归属映射：project slug → team scope（v12 project_team，Task 1 DAO；
+    // 全表拉取建内存索引——行量 = 项目数，个人规模先例）
+    let mapping: HashMap<String, String> = lt
+        .store
+        .list_project_team()
+        .await?
+        .into_iter()
+        .map(|r| (r.project, r.team))
+        .collect();
+    for m in recent.iter().filter(|m| l2_candidate(m)) {
+        report.l2.candidates += 1;
+        // 目标解析：无映射跳过（不判不强造目标）
+        let Some(team) = mapping.get(&project_slug_of(&m.scope)) else {
+            report.l2.no_team_mapping += 1;
+            continue;
+        };
+        // 防重①：已泛化指针（候选或作为簇成员被先行泛化——sources 多
+        // 指针使两者都命中）
+        if !lt
+            .store
+            .memories_by_source_prefix(&format!("lt:generalize:{}", m.id))
+            .await?
+            .is_empty()
+        {
+            report.l2.skipped_promoted += 1;
+            continue;
+        }
+        // 防重②：泛化否决 memo（gv: 内容寻址——编辑后 hash 变可重判）
+        let hash16 = content_hash16_of(m);
+        if lt
+            .store
+            .get_dream_state(&generalize_memo_key(&m.id, &hash16))
+            .await?
+            .is_some()
+        {
+            report.l2.declined += 1;
+            continue;
+        }
+        // 防重③：目标 team 库前置查重（候选有向量且配了 embedder 才比对）
+        if has_embedder {
+            if let Some(v) = vec_by_id.get(&m.id) {
+                if let Ok(hits) = lt
+                    .store
+                    .knn(
+                        v,
+                        1,
+                        &KnnFilter {
+                            type_: None,
+                            scope: Some(team.clone()),
+                            statuses: vec![MemoryStatus::Active],
+                        },
+                    )
+                    .await
+                {
+                    if hits
+                        .first()
+                        .is_some_and(|(_, s)| f64::from(*s) >= dedup_sim)
+                    {
+                        report.l2.deduped += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        // 等价簇（R-M44-6 豁免）：其它 project scope 的近余弦记忆——仅作
+        // 判定器输入信号，零写入（不动不标不归并；内存全量比对，link
+        // 先例；缺向量无从比对即空簇）
+        let equivalents: Vec<&Memory> = recent
+            .iter()
+            .filter(|o| o.scope.starts_with("project:") && o.scope != m.scope)
+            .filter(|o| {
+                matches!(
+                    (vec_by_id.get(&o.id), vec_by_id.get(&m.id)),
+                    (Some(a), Some(b)) if f64::from(cosine(a, b)) >= dedup_sim
+                )
+            })
+            .collect();
+        // LLM 判定（单条，payload 带 team + memory + equivalents 摘要）
+        let j = match judge_l2(&chat, team, m, &equivalents, redact).await {
+            JudgeOutcome::Decided(j) => j,
+            JudgeOutcome::LlmError(e) => {
+                if is_unreachable(&e) {
+                    // 整轮不可达：Err 返回（同 L1——无水位下轮重扫同窗）
+                    anyhow::bail!(
+                        "dream promote L2 round aborted at memory {}: chat unreachable: {e:#}",
+                        m.id
+                    );
+                }
+                tracing::warn!(memory_id = %m.id, error = %e,
+                    "dream promote L2: chat call failed; skip memory");
+                report.l2.skipped_llm_error += 1;
+                continue;
+            }
+            JudgeOutcome::ParseFail(e) => {
+                // 不写 memo（坏输出是模型问题非内容问题），下轮重试
+                tracing::warn!(memory_id = %m.id, error = %e,
+                    "dream promote L2: generalize judge output not parseable; skip memory \
+                     (no memo; retried next round)");
+                report.l2.skipped_parse_fail += 1;
+                continue;
+            }
+        };
+        if !j.worth {
+            // 泛化否决 memo：同内容不再送判（编辑后 hash 失配自动解锁）
+            lt.store
+                .set_dream_state(&generalize_memo_key(&m.id, &hash16), "1")
+                .await?;
+            report.l2.declined += 1;
+            continue;
+        }
+        // 路由：高置信 active / 低置信 pending；sources = 候选自身 + 等价
+        // 簇成员各一条 lt:generalize: 指针（簇成员经防重①不再重复泛化）；
+        // type/title/body/tags 逐字复制候选原件（双活同 L1）
+        let status = if j.confidence >= conf_floor_l2 {
+            MemoryStatus::Active
+        } else {
+            MemoryStatus::Pending
+        };
+        let generalized_active = status == MemoryStatus::Active;
+        let mut sources = vec![format!("lt:generalize:{}", m.id)];
+        sources.extend(
+            equivalents
+                .iter()
+                .map(|e| format!("lt:generalize:{}", e.id)),
+        );
+        let new = NewMemory {
+            type_: m.type_.clone(),
+            scope: team.clone(),
+            title: m.title.clone(),
+            body: m.body.clone(),
+            confidence: 0.5,
+            status,
+            tags: m.tags.clone(),
+            sources,
+        };
+        let mem = lt.add(new).await?;
+        // 后台嵌入（fire-and-forget，同 L1：embedder 未配置时空转）
+        let lt_e = Arc::clone(&lt);
+        let mid = mem.id.clone();
+        rt.spawn(async move {
+            if let Err(e) = lt_e.embed_memory(&mid).await {
+                tracing::warn!(memory_id = %mid, error = %e,
+                    "dream promote L2: spawned embed failed; backfill will cover");
+            }
+        });
+        if generalized_active {
+            // M30 §B1 自动批准审计事件（pipeline=generalize）；失败不阻断
+            if let Err(e) = lt
+                .store
+                .append_event(&NewEvent {
+                    kind: APPROVED_EVENT_KIND.to_string(),
+                    actor: "dream".to_string(),
+                    payload: serde_json::json!({
+                        "memory_id": mem.id,
+                        "pipeline": "generalize",
+                        "reason": "auto: generalize",
+                    }),
+                })
+                .await
+            {
+                tracing::warn!(memory_id = %mem.id, error = %e,
+                    "dream promote L2: append memories.approved failed; generalize continues");
+            }
+            report.l2.generalized += 1;
+            // M43 on-write 横向对账钩子（仅 Active 泛化挂，同 L1；失败
+            // 计数跳过不阻断）
+            let mut redacted = 0usize;
+            match crate::audit_write::cross_check(lt.as_ref(), &chat, &mem, redact, &mut redacted)
+                .await
+            {
+                crate::audit_write::Outcome::Decided(_) | crate::audit_write::Outcome::Gated => {}
+                _ => {
+                    cross_check_errors += 1;
+                    tracing::warn!(memory_id = %mem.id,
+                        "dream promote L2: on-write cross-check failed; counted and skipped \
+                         (never blocks)");
+                }
+            }
+        } else {
+            report.l2.pending_proposed += 1;
+        }
+        tracing::debug!(memory_id = %mem.id, source_id = %m.id,
+            status = mem.status.as_str(),
+            "dream promote L2: memory routed");
     }
     if cross_check_errors > 0 {
         tracing::warn!(
@@ -713,12 +1040,106 @@ mod tests {
         );
     }
 
-    /// 报告缺省全零 + L2 存根形态（Task 3 前恒零）。
+    /// 报告缺省全零（L1/L2 两相；chat 缺席整轮 skip 的缺省形态）。
     #[test]
-    fn report_defaults_all_zero_l2_stub() {
+    fn report_defaults_all_zero() {
         let r = PromoteReport::default();
         assert_eq!(r.l1, L1Rep::default());
         assert_eq!(r.l2, L2Rep::default());
         assert!(r.skipped_reason.is_none());
+    }
+
+    /// L2 判定器 prompt 常量锁（brief M44 Task 3 逐字——org_level 三键
+    /// 输出形状）。
+    #[test]
+    fn generalize_prompt_locked() {
+        assert!(GENERALIZE_SYSTEM_PROMPT.starts_with("你是 LingTai 灵台的组织级泛化判定器"));
+        assert!(GENERALIZE_SYSTEM_PROMPT.contains("org_level"));
+        assert!(GENERALIZE_SYSTEM_PROMPT.contains("仅一个 JSON 对象"));
+    }
+
+    /// parse_judge_l2 分途解析：读 org_level（L1 的 worth_sharing 字段名
+    /// 不吃）、围栏/闲聊容忍、confidence 钳 [0,1]、reason 缺省容忍。
+    #[test]
+    fn parse_judge_l2_reads_org_level_fenced_and_clamps() {
+        let j =
+            parse_judge_l2(r#"```json {"org_level": true, "confidence": 1.7, "reason": "r"} ```"#)
+                .unwrap();
+        assert!(j.worth && (j.confidence - 1.0).abs() < 1e-9, "钳上界");
+        let j = parse_judge_l2(r#"{"org_level": false, "confidence": -0.3}"#).unwrap();
+        assert!(!j.worth && (j.confidence - 0.0).abs() < 1e-9, "钳下界");
+        let chatty =
+            "泛化判定如下：\n```json\n{\"org_level\": true, \"confidence\": 0.6}\n```\n以上。";
+        let j = parse_judge_l2(chatty).unwrap();
+        assert!(j.worth && (j.confidence - 0.6).abs() < 1e-9);
+    }
+
+    /// parse_judge_l2 坏输出与字段分途：非 JSON / org_level 类型错 /
+    /// 缺 org_level（L1 字段名 worth_sharing 不吃——分途锁）→ Err。
+    #[test]
+    fn parse_judge_l2_rejects_bad_json_and_l1_field_name() {
+        assert!(parse_judge_l2("not json").is_err(), "非 JSON → Err");
+        assert!(
+            parse_judge_l2(r#"{"org_level": "yes", "confidence": 0.5}"#).is_err(),
+            "org_level 类型错 → Err"
+        );
+        assert!(
+            parse_judge_l2(r#"{"worth_sharing": true, "confidence": 0.9}"#).is_err(),
+            "缺 org_level（L1 字段名分途）→ Err"
+        );
+        assert!(
+            parse_judge_l2(r#"{"confidence": 0.5}"#).is_err(),
+            "缺 org_level → Err"
+        );
+    }
+
+    /// L2 候选门（R-M44-4）：两段精确 project + semantic/procedural——
+    /// 三段畸形、episodic/user/feedback 型、personal/team scope 不入。
+    #[test]
+    fn l2_candidate_gate() {
+        assert!(l2_candidate(&mem(
+            "02a",
+            "project:lingtai",
+            MemoryType::Semantic
+        )));
+        assert!(l2_candidate(&mem(
+            "02b",
+            "project:lingtai",
+            MemoryType::Procedural
+        )));
+        assert!(
+            !l2_candidate(&mem("02c", "project:lingtai:x", MemoryType::Semantic)),
+            "三段畸形不入（L1 三段子产物不回流）"
+        );
+        assert!(
+            !l2_candidate(&mem("02d", "project:lingtai", MemoryType::Episodic)),
+            "episodic 不泛化"
+        );
+        assert!(
+            !l2_candidate(&mem("02e", "project:lingtai", MemoryType::User)),
+            "user 画像件不泛化"
+        );
+        assert!(
+            !l2_candidate(&mem("02f", "project:lingtai", MemoryType::Feedback)),
+            "feedback 不泛化"
+        );
+        assert!(
+            !l2_candidate(&mem("02g", "personal:alice:lingtai", MemoryType::Semantic)),
+            "personal 是 L1 相地盘"
+        );
+        assert!(
+            !l2_candidate(&mem("02h", "team:eng", MemoryType::Semantic)),
+            "team 库自身不回流"
+        );
+    }
+
+    #[test]
+    fn project_slug_of_segments() {
+        assert_eq!(project_slug_of("project:lingtai"), "lingtai");
+        assert_eq!(
+            project_slug_of("project:"),
+            "",
+            "空 slug 退空串——按无映射处理不毒化整轮"
+        );
     }
 }
