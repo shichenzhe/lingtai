@@ -950,7 +950,10 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     }
     async fn get_memory(&self, id: &str) -> anyhow::Result<Option<lingtai_core::model::Memory>> {
         if id == self.poison_memory_id {
-            anyhow::bail!("injected read failure (poison memory row)");
+            // 两层链（真实 sqlite 失败的形态——rusqlite 根因在链尾）：
+            // entry 消息必须完整透传因果链（M41 T1 评审 Med）
+            return Err(anyhow::anyhow!("injected read failure (poison memory row)")
+                .context("sqlite read memories"));
         }
         lingtai_core::backend::StoreBackend::get_memory(self.inner.as_ref(), id).await
     }
@@ -1107,7 +1110,11 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         session_id: &str,
     ) -> anyhow::Result<Option<lingtai_core::model::TranscriptRecord>> {
         if session_id == self.poison_session {
-            anyhow::bail!("injected read failure (poison transcript session)");
+            // 两层链（同上——根因在链尾，entry 消息须全链透传）
+            return Err(
+                anyhow::anyhow!("injected read failure (poison transcript session)")
+                    .context("sqlite read transcripts"),
+            );
         }
         lingtai_core::backend::StoreBackend::latest_transcript_for(
             self.inner.as_ref(),
@@ -1443,9 +1450,11 @@ async fn direct_mem_source_store_failure_isolated_as_error_entry() {
     let v = serde_json::to_value(&r).unwrap();
     let e0 = &v["sources"][0];
     let err = e0["error"].as_str().unwrap();
+    // M41 T1 评审 Med：完整因果链透传——context 层与根因层都得在场
+    //（`to_string()` 只剩最外层 context 即丢根因）
     assert!(
-        err.contains("injected read failure"),
-        "error 消息携带底账读失败归因: {err}"
+        err.contains("sqlite read transcripts") && err.contains("injected read failure"),
+        "error 消息携带完整 anyhow 链（context + 根因）: {err}"
     );
     let mut keys: Vec<&str> = e0.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
@@ -1477,9 +1486,10 @@ async fn direct_mem_source_lte_store_failure_isolated_as_error_entry() {
     assert_eq!(r.sources[0].pointer, format!("lt:e:{poison_id}"));
     let v = serde_json::to_value(&r).unwrap();
     let err = v["sources"][0]["error"].as_str().unwrap();
+    // M41 T1 评审 Med：完整因果链透传（context + 根因，同 lt:t: 分径）
     assert!(
-        err.contains("injected read failure"),
-        "error 消息携带底账读失败归因: {err}"
+        err.contains("sqlite read memories") && err.contains("injected read failure"),
+        "error 消息携带完整 anyhow 链（context + 根因）: {err}"
     );
     assert_eq!(r.sources[1].kind, "memory");
     assert_eq!(r.sources[1].id.as_deref(), Some(orig.id.as_str()));

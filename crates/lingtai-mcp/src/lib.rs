@@ -174,8 +174,9 @@ pub struct MemoryBrief {
 /// - `kind="error"`（回溯基础设施失败隔离，M41 新）：`{kind, pointer,
 ///   error}`——该指针的回溯在基础设施层失败（传输错 / 5xx / 解码漂移 /
 ///   direct 面底账读失败），按指针折成 error entry 不炸整聚合（其余
-///   entries 照常返回，聚合整体成功）；error 为底层失败消息透传（携带
-///   上游状态码与响应体）。**不携带 status**（回溯失败非指针解析结果）
+///   entries 照常返回，聚合整体成功）；error 为完整 anyhow 因果链折平
+///   （`{e:#}`——携带上游状态码/响应体与链尾根因，T1 评审 Med）。
+///   **不携带 status**（回溯失败非指针解析结果）
 ///   与 content；403 越权不落此形态（仍硬 Err——M34 doctrine 不吞越权
 ///   信号）、404 仍 missing（R-M41-1 二分不动）。
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
@@ -321,9 +322,10 @@ impl SourceEntry {
     }
 
     /// kind="error"（M41，R-M41-1）回溯基础设施失败构造：`msg` 为底层失败
-    /// 消息透传（携带上游状态码/响应体或 direct 面底账读失败归因）。
-    /// status 置空串（wire 缺席——失败非指针解析结果）；不携带 content /
-    /// truncated / note（无从谈起）。
+    /// 的**完整 anyhow 因果链**（调用方以 `{e:#}` 交替格式折平——最外层
+    /// context 之下的根因〔connection refused / serde 语法错 / rusqlite
+    /// 错误等〕一并进 entry，T1 评审 Med）。status 置空串（wire 缺席——
+    /// 失败非指针解析结果）；不携带 content / truncated / note（无从谈起）。
     pub(crate) fn trace_error(pointer: &str, msg: &str) -> Self {
         Self {
             kind: "error".to_string(),

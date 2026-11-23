@@ -370,7 +370,10 @@ impl RestBackend {
                     Some(owner) => match self.trace_pointer(ptr, owner).await {
                         Ok(entry) => entry,
                         Err(PointerFailure::Infra(e)) => {
-                            SourceEntry::trace_error(ptr, &e.to_string())
+                            // {e:#} 全链透传（T1 评审 Med）：context 层
+                            // 之下的根因（connection refused / serde
+                            // 语法错等）必须进 entry 消息
+                            SourceEntry::trace_error(ptr, &format!("{e:#}"))
                         }
                         Err(PointerFailure::Fatal(e)) => return Err(e),
                     },
@@ -386,7 +389,10 @@ impl RestBackend {
                 match self.get_graded(tid).await {
                     Ok(Some(row)) => SourceEntry::memory(ptr, &row),
                     Ok(None) => SourceEntry::memory_missing(ptr, NOTE_MEMORY_MISSING),
-                    Err(PointerFailure::Infra(e)) => SourceEntry::trace_error(ptr, &e.to_string()),
+                    // {e:#} 全链透传（同 lt:t: 分径——根因进 entry 消息）
+                    Err(PointerFailure::Infra(e)) => {
+                        SourceEntry::trace_error(ptr, &format!("{e:#}"))
+                    }
                     Err(PointerFailure::Fatal(e)) => return Err(e),
                 }
             } else {

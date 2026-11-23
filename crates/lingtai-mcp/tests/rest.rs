@@ -1025,6 +1025,55 @@ async fn rest_mem_source_decode_drift_isolated_as_error_entry() {
     );
 }
 
+/// （M41 T1 评审 Med）error entry 消息保留**完整 anyhow 因果链**：解码
+/// 失败的最外层 context（decode …）与根因（serde 缺必填字段等）都得在场
+/// ——`to_string()` 只剩最外层 context 会丢根因，须以 `{e:#}` 交替格式
+/// 全链透传。
+#[tokio::test]
+async fn rest_mem_source_error_entry_carries_root_cause_chain() {
+    let server = MockServer::start().await;
+    let ptr = "lt:t:mac-r:s-r:2222222222222222";
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-41r"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(mem_json(
+            "m-41r",
+            "personal:default",
+            &[ptr],
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 200 + 合法 JSON 但缺必填 `status` 字段 → reqwest 解码失败，根因是
+    // serde 的 missing field 错误（链尾）
+    Mock::given(method("GET"))
+        .and(path(format!("/api/transcripts/{}", enc(ptr))))
+        .and(query_param("owner", "default"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "truncated": false
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let r = b
+        .source("m-41r")
+        .await
+        .unwrap()
+        .expect("解码失败不炸整聚合");
+    assert_eq!(r.sources.len(), 1);
+    assert_eq!(r.sources[0].kind, "error");
+    let v = serde_json::to_value(&r).unwrap();
+    let err = v["sources"][0]["error"].as_str().unwrap();
+    assert!(
+        err.contains("decode") && err.contains("missing field `status`"),
+        "error 消息携带完整 anyhow 链（context 层 decode + serde 根因）: {err}"
+    );
+}
+
 /// lt:e: 分径同款：子取原件 5xx → error entry，另一条正常 lt:e: →
 /// kind=memory 条目并存（不递归口径不变）。
 #[tokio::test]

@@ -235,8 +235,9 @@ impl MemoryBackend for DirectBackend {
                         Ok(PointerResolution::Missing) => SourceEntry::missing(ptr, NOTE_MISSING),
                         // M41：底账读失败 = 进程内回溯的基础设施失败 →
                         // error entry 按指针隔离（Err 恒基础设施类——
-                        // resolve_pointer 契约，无越权信号面）
-                        Err(e) => SourceEntry::trace_error(ptr, &e.to_string()),
+                        // resolve_pointer 契约，无越权信号面）；{e:#}
+                        // 全链透传（T1 评审 Med——rusqlite 根因进 entry）
+                        Err(e) => SourceEntry::trace_error(ptr, &format!("{e:#}")),
                     },
                     None => SourceEntry::missing(ptr, non_personal_note(&m.scope)),
                 }
@@ -248,8 +249,9 @@ impl MemoryBackend for DirectBackend {
                 match self.lt.get(tid).await {
                     Ok(Some(row)) => SourceEntry::memory(ptr, &to_dto(&row)),
                     Ok(None) => SourceEntry::memory_missing(ptr, NOTE_MEMORY_MISSING),
-                    // M41：底账读失败 → error entry 按指针隔离（同上）
-                    Err(e) => SourceEntry::trace_error(ptr, &e.to_string()),
+                    // M41：底账读失败 → error entry 按指针隔离（同上，
+                    // {e:#} 全链透传）
+                    Err(e) => SourceEntry::trace_error(ptr, &format!("{e:#}")),
                 }
             } else {
                 continue;
