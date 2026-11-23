@@ -120,7 +120,10 @@ impl Default for NewMemory {
 impl NewMemory {
     /// 校验规则：
     /// - body 去除首尾空白后非空；
-    /// - scope 形如 `personal:<非空>` 或 `team:<非空>`；
+    /// - scope 形如 `personal:<非空>`、`team:<非空>` 或 `project:<非空>`
+    ///   （M44 spec Part C：project 共享库与 team 同语义——design §4.1
+    ///   「其它（`project:<x>` 等）：同 team 语义」；晋升级 promote 的
+    ///   落点。三段子 scope 由 split_once 天然放行，R-M32-4）；
     /// - confidence ∈ [0.0, 1.0]；
     /// - type_ 为 Semantic/Procedural 时 body（去空白）≥ 10 字符。
     pub fn validate(&self) -> Result<(), CoreError> {
@@ -132,7 +135,7 @@ impl NewMemory {
         }
         if !Self::is_valid_scope(&self.scope) {
             return Err(CoreError::Invalid(format!(
-                "scope must be personal:<user> or team:<team>, got {:?}",
+                "scope must be personal:<user>, team:<team> or project:<project>, got {:?}",
                 self.scope
             )));
         }
@@ -156,7 +159,9 @@ impl NewMemory {
 
     fn is_valid_scope(scope: &str) -> bool {
         match scope.split_once(':') {
-            Some(("personal", unit)) | Some(("team", unit)) => !unit.is_empty(),
+            Some(("personal", unit)) | Some(("team", unit)) | Some(("project", unit)) => {
+                !unit.is_empty()
+            }
             _ => false,
         }
     }
@@ -268,7 +273,30 @@ mod tests {
             tags: vec![],
             sources: vec![],
         };
-        assert!(matches!(m.validate(), Err(CoreError::Invalid(_)))); // scope 必须是 personal:<u> 或 team:<t>，非空
+        assert!(matches!(m.validate(), Err(CoreError::Invalid(_)))); // scope 必须是 personal:<u> / team:<t> / project:<p>，非空
+    }
+
+    /// M44（spec Part C）：`project:<name>` 与 team 同语义的共享 scope
+    /// ——promote pass 的晋升落点；空段仍拒（`project:` 畸形）。
+    #[test]
+    fn new_memory_accepts_project_scope_m44() {
+        let base = |scope: &str| NewMemory {
+            type_: MemoryType::Semantic,
+            scope: scope.into(),
+            title: Some("选型".into()),
+            body: "连接池耗尽用 pgbouncer 缓解。".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        };
+        assert!(base("project:lingtai").validate().is_ok());
+        assert!(
+            base("personal:alice:lingtai").validate().is_ok(),
+            "三段子 scope 天然放行（R-M32-4）"
+        );
+        assert!(base("project:").validate().is_err(), "空段仍拒");
+        assert!(base("project").validate().is_err(), "无冒号仍拒");
     }
 
     #[test]

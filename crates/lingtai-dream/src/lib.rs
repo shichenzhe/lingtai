@@ -52,6 +52,17 @@
 //! 记忆 memory↔memory 无向边生产——两阶段（候选纯规则 knn + LLM 确认
 //! 降级链：chat 缺席降规则边 weight 0.5，无 embedder 整体 skip），边经
 //! canonical 归一 + `replace_edges` 触达端全换落库（见 link 模块文档）。
+//! 晋升级（promote pass，M44 第八位，spec Part C）：无水位、每轮取最近
+//! active 记忆窗口（modified_at DESC，`scan` 条）里的三段
+//! `personal:<owner>:<project>` semantic/procedural 候选，经 ACL 资格门
+//! （`(project:<project>, owner)` 行角色 writer|admin——reader/无行不晋，
+//! 超管旁路不获资格，R-M44-2）+ 防重三路（已晋升指针 `lt:promote:<id>` /
+//! 否决 memo `pv:<id>:<hash16>` 内容寻址 / 目标库 knn 前置查重，R-M44-7）
+//! 后交 LLM 单条判定，值得且高置信 → `project:<project>` 双活晋升（原件
+//! 不动，confidence 0.5 + `memories.approved` pipeline=promote 事件 +
+//! M43 on-write 对账钩子）；低置信 → pending 提议；不值得 → 否决 memo
+//! （编辑后 hash 失配可重判）。L2 泛化相（personal→team，project_team
+//! 归属解析）Task 3 填。
 //! 调度（周期触发）在 lingtai-serve 的 dream_sched。
 
 pub mod audit;
@@ -61,6 +72,7 @@ pub mod encode;
 pub mod link;
 pub mod merge;
 pub mod profile;
+pub mod promote;
 pub mod upgrade;
 
 pub use audit::{AUDIT_SYSTEM_PROMPT, AuditReport, audit_pass};
@@ -70,4 +82,5 @@ pub use encode::{ENCODE_SYSTEM_PROMPT, EncodeReport, encode_pass};
 pub use link::{LINK_SYSTEM_PROMPT, LinkReport, link_pass};
 pub use merge::{MERGE_SYSTEM_PROMPT, MergeReport, merge_pass};
 pub use profile::{PROFILE_SYSTEM_PROMPT, ProfileReport, profile_pass};
+pub use promote::{L1Rep, L2Rep, PROMOTE_SYSTEM_PROMPT, PromoteReport, promote_pass};
 pub use upgrade::{UPGRADE_SYSTEM_PROMPT, UpgradeReport, upgrade_pass};
