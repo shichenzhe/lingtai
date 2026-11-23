@@ -65,11 +65,11 @@ trap 'mark "TERMINATED (SIGTERM)"; exit 143' TERM
 : "${LINGTAI_TEST_NEO4J_URI:=neo4j://neo4j:lingtai-neo4j@127.0.0.1:17687}"
 export LINGTAI_TEST_PG_DSN LINGTAI_TEST_PGSEARCH_DSN LINGTAI_TEST_AGE_DSN LINGTAI_TEST_NEO4J_URI
 
-echo "== 1) workspace 测试（双 DSN：PG 15432 / PGSEARCH 15433 / AGE 15434 / NEO4J 17687；--all-targets 口径）==" | tee -a "$LOG"
-seg "1 workspace" cargo test --workspace --all-targets
+echo "== 1) workspace 测试（双 DSN：PG 15432 / PGSEARCH 15433 / AGE 15434 / NEO4J 17687；--all-targets 口径；--show-output 使 skip-warn 进日志——libtest 默认捕获会吞掉通过用例的 stderr，grep 降级信号才有效〔M42-T4 评审 Med-1〕）==" | tee -a "$LOG"
+seg "1 workspace" cargo test --workspace --all-targets -- --show-output
 
 echo "== 2) example 单测（--examples 独立段——plain workspace 不跑 example 单测，M19 教训）==" | tee -a "$LOG"
-seg "2 examples" cargo test -p lingtai-cli --examples
+seg "2 examples" cargo test -p lingtai-cli --examples -- --show-output
 
 echo "== 3) clippy（--workspace --all-targets，-D warnings）==" | tee -a "$LOG"
 seg "3 clippy" cargo clippy --workspace --all-targets -- -D warnings
