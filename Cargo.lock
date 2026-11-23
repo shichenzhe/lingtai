@@ -1838,6 +1838,7 @@ dependencies = [
  "form_urlencoded",
  "lingtai-core",
  "lingtai-dream",
+ "lingtai-ingest",
  "lingtai-mcp",
  "rand 0.9.5",
  "reqwest",
