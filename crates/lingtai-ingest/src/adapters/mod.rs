@@ -2,4 +2,5 @@
 //! 坏行跳过——切段/脱敏归 [`crate::extract`] 公共层。
 
 pub mod claude_code;
+pub mod opencode;
 pub mod pi;
