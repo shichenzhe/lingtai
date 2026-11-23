@@ -195,6 +195,78 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
     assert_eq!(rep2.memories_created, 0);
 }
 
+/// M39（纯 AI 流水线 T3 入口）：encode 直产 user/feedback 型——wiremock
+/// 回带 `type` 的数组 → 各型落库（M30 Active 批准通道不变，R-M39-4）；
+/// 非法 type（乱串）保守落 episodic。按 type 过滤直查 memories 表即
+/// T2 readout 的产出分布查询路径。
+#[tokio::test]
+async fn encode_emits_user_and_feedback_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    upsert(
+        &lt,
+        "s-type",
+        r#"[{"role":"user","content":"以后都用 pnpm；周报精简点"}]"#,
+    )
+    .await;
+
+    let (_server, chat) = chat_returning(
+        r#"[
+        {"title":"偏好 pnpm","body":"用户表达偏好：本仓库统一用 pnpm。","tags":["偏好"],"type":"user"},
+        {"title":"周报精简","body":"用户反馈周报太长，要精简。","tags":["反馈"],"type":"feedback"},
+        {"title":"锁冲突坑","body":"tantivy 索引被旧实例占用时 open 报锁冲突。","tags":["检索"],"type":"乱串"}
+    ]"#,
+    )
+    .await;
+
+    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false)
+        .await
+        .unwrap();
+    assert_eq!(rep.memories_created, 3);
+
+    // 落库核验（type 过滤直查）：user/feedback 各一条 active，乱串落 episodic
+    let users = lt
+        .store
+        .list_memories(
+            Some(&MemoryType::User),
+            Some(&MemoryStatus::Active),
+            Some("personal:default"),
+            10,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(users.len(), 1, "user 型一条");
+    assert!(users[0].body.contains("pnpm"));
+
+    let feedback = lt
+        .store
+        .list_memories(
+            Some(&MemoryType::Feedback),
+            Some(&MemoryStatus::Active),
+            Some("personal:default"),
+            10,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(feedback.len(), 1, "feedback 型一条");
+    assert!(feedback[0].body.contains("周报"));
+
+    let episodic = lt
+        .store
+        .list_memories(
+            Some(&MemoryType::Episodic),
+            Some(&MemoryStatus::Active),
+            Some("personal:default"),
+            10,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(episodic.len(), 1, "非法 type（乱串）保守落 episodic 一条");
+}
+
 #[tokio::test]
 async fn encode_is_idempotent_by_transcript_source() {
     // R-M2-3：同 transcript（重置水位模拟重跑）→ skipped_dup，不新建

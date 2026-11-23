@@ -1,5 +1,6 @@
-//! 编码级（encode pass，brief M2-4）：水位驱动的 transcripts → episodic
-//! 提炼。
+//! 编码级（encode pass，brief M2-4）：水位驱动的 transcripts → 记忆提炼
+//! （M39 前 episodic 单型；M39 起 LLM 自报 `type` 经 [`item_type`] 白名单
+//! 直产 user/feedback——纯 AI 流水线 T3 入口，缺省/非法保守落 episodic）。
 //!
 //! 一轮流程（M18，spec §12.14 起逐 owner）：owners 集 = transcripts 表
 //! DISTINCT owner（[`StoreBackend::transcript_owners`]，确定性排序）→
@@ -55,12 +56,15 @@ use lingtai_core::APPROVED_EVENT_KIND;
 /// 编码级 system prompt（逐字常量，brief M2-4 指定；M32 spec §A1-2 增补
 /// 可选 `project` 字段指引——增补段之后勿改动措辞；M35 T2 评审第二刀
 /// 增补输出形态澄清——Qwen3.6 实测被 project 指引诱发输出顶层
-/// `{"project", "data"}` 包裹对象，prompt 侧预防 + parse 侧容错双管）。
+/// `{"project", "data"}` 包裹对象，prompt 侧预防 + parse 侧容错双管；
+/// M39 增补 type 三值指引——encode 直产 user/feedback 型打通纯 AI 流水线
+/// T3 入口，映射白名单见 [`item_type`]）。
 pub const ENCODE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆编码器。从一段编码 Agent 的会话流水（JSONL）中提炼值得长期记住的隐性经验。
 只提炼：明确的决策与选型理由、新发现的长效约束/规则、踩坑与根因、用户表达的偏好、敲定的固定流程。
 不要记录：易变事实（当前坐标/临时状态/文件当前内容）、寒暄、单次查询结果、可以从代码推导的信息。
 输出：仅一个 JSON 数组（裸数组，不得包裹在任何对象里），无其他文字。每元素 {\"title\": \"简短标题(<=20字)\", \"body\": \"一两句完整陈述，剥离单次场景\", \"tags\": [\"主题\"], \"type\": \"episodic\"}。
 若能从 transcript 判断当前项目名，输出 project 字段：短标识符（slug 形态，无空格无冒号，如 lingtai、mcp-gateway）；判断不出则省略该字段，不要虚构。project 是数组元素内的字段，不要输出顶层包裹对象（如 {\"project\": \"...\", \"data\": [...]}）。
+type 字段取值指引：用户表达的偏好或稳定工作方式 → \"user\"；用户或流程给出的明确反馈结论 → \"feedback\"；其余（事件/决策/坑/约束）→ \"episodic\"；拿不准一律输出 \"episodic\"。
 没有值得记的内容时输出 []。";
 
 /// pre-M18 的全局编码水位键（**遗留**，R-M18-4 迁移源）：M18 起活跃键为
@@ -184,8 +188,9 @@ pub struct EncodeReport {
     pub redacted: usize,
 }
 
-/// LLM 单条输出的元素形状（title/tags/project 可缺省；wire 里的 "type" 键
-/// 按约定恒为 "episodic"，入库类型由本层固定，故不反序列化该字段）。
+/// LLM 单条输出的元素形状（title/tags/project/type 可缺省；wire 的
+/// "type" 键 M39 起反序列化并经 [`item_type`] 白名单映射——"user"/
+/// "feedback" 放行直产，其余保守落 episodic）。
 #[derive(serde::Deserialize)]
 struct RawItem {
     #[serde(default)]
@@ -200,6 +205,13 @@ struct RawItem {
     /// 该 transcript 编码永久丢失；Option 化把 null 容忍为缺省。
     #[serde(default)]
     project: Option<String>,
+    /// M39（纯 AI 流水线 T3 入口）：LLM 自报的记忆类型，白名单映射见
+    /// [`item_type`]——"user"/"feedback" 放行；"semantic"/"procedural" 不
+    /// 开放（升格/流程归纳是 upgrade/人工面语义，encode 直产会绕过升格
+    /// 治理）；非法/缺失/null 保守落 episodic。Option 形同 project：显式
+    /// null 容忍为缺省。
+    #[serde(default, rename = "type")]
+    type_: Option<String>,
 }
 
 /// M32（spec §A1-2）子 scope 项目段合法性：trim 后非空、不含 `:`
@@ -212,6 +224,22 @@ fn valid_project(project: &str) -> Option<&str> {
         None
     } else {
         Some(p)
+    }
+}
+
+/// M39（纯 AI 流水线 T3 入口）：wire `type` 键 → 入库 [`MemoryType`] 的
+/// 白名单映射：`"user"`（用户表达的偏好/稳定工作方式）→ User、
+/// `"feedback"`（用户或流程给出的明确反馈结论）→ Feedback；**其余一切**
+/// ——显式 `"episodic"`（照落原位）、`"semantic"`/`"procedural"`（不开放：
+/// 升格/流程归纳是 upgrade/人工面语义，encode 直产会绕过升格治理）、
+/// 大小写/空白不匹配、乱串、缺失——保守落 Episodic（零漂移：pre-M39
+/// 行为不变）。精确匹配不 trim：宽容面只放宽到白名单两值，不放宽匹配
+/// 规则（`" user"` 落 episodic 是保守方向）。
+fn item_type(raw: Option<&str>) -> MemoryType {
+    match raw {
+        Some("user") => MemoryType::User,
+        Some("feedback") => MemoryType::Feedback,
+        _ => MemoryType::Episodic,
     }
 }
 
@@ -520,7 +548,8 @@ async fn encode_owner(
                     }
                 });
                 tracing::debug!(memory_id = %mem.id, transcript_id = %t.id, owner,
-                    "dream encode: episodic memory created");
+                    mem_type = mem.type_.as_str(),
+                    "dream encode: memory created");
             }
             report.memories_created += created;
             // 编码成功（含空数组产出）：推进该会话"最近已编码"哈希水位
@@ -596,6 +625,10 @@ fn transcript_source(t: &TranscriptRecord) -> String {
 /// slug 时作为**缺省**应用到未自带（合法）project 的元素——元素级优先。
 /// 无 `data` 键 / `data` 非数组的对象**仍报错**（静默吞错形态会连真正的
 /// 坏输出一起吞成空列表——parse_fail 的可观测性是水位推进语义的前提）。
+///
+/// M39（纯 AI 流水线 T3 入口）：元素 `type` 键经 [`item_type`] 白名单
+/// 映射——user/feedback 直产对应型（status 沿用 M30 Active，R-M39-4），
+/// 非法/缺失保守落 episodic（pre-M39 行为零漂移）。
 fn parse_items(raw: &str, scope: &str, source: &str) -> anyhow::Result<Vec<NewMemory>> {
     let v: serde_json::Value = serde_json::from_str(strip_code_fence(raw))
         .context("LLM output is not a JSON array of memory items")?;
@@ -641,7 +674,9 @@ fn parse_items(raw: &str, scope: &str, source: &str) -> anyhow::Result<Vec<NewMe
             None => scope.to_string(),
         };
         let m = NewMemory {
-            type_: MemoryType::Episodic,
+            // M39: LLM 自报 type 白名单映射（user/feedback 放行，其余
+            // 保守 episodic）——pre-M39 恒 Episodic
+            type_: item_type(it.type_.as_deref()),
             scope: item_scope,
             title,
             body: it.body.trim().to_string(),
@@ -722,6 +757,17 @@ mod tests {
         assert!(ENCODE_SYSTEM_PROMPT.contains("不要输出顶层包裹对象"));
         assert!(ENCODE_SYSTEM_PROMPT.contains("裸数组"));
         assert!(ENCODE_SYSTEM_PROMPT.contains("不得包裹在任何对象里"));
+    }
+
+    /// M39（纯 AI 流水线 T3 入口）：prompt 增补段含 type 三值指引——
+    /// "user"/"feedback"/"episodic" 三值字面 + 「拿不准一律 episodic」
+    /// 保守句在位（指引放增补段，输出格式行的既有句式不动）。
+    #[test]
+    fn system_prompt_contains_type_value_guidance() {
+        for v in ["\"user\"", "\"feedback\"", "\"episodic\""] {
+            assert!(ENCODE_SYSTEM_PROMPT.contains(v), "type 指引应含 {v} 字面");
+        }
+        assert!(ENCODE_SYSTEM_PROMPT.contains("拿不准"), "保守缺省句在位");
     }
 
     #[test]
@@ -967,6 +1013,82 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].scope, base);
         assert_eq!(items[1].scope, "personal:hjx:lingtai");
+    }
+
+    // ---- M39：encode 直产 user/feedback 型（type 白名单 + 缺省 episodic）----
+
+    /// （M39）type 白名单映射纯函数锁：`"user"`→User、`"feedback"`→Feedback，
+    /// 其余一切——显式 `"episodic"`（照落原位）、`"semantic"`/`"procedural"`
+    /// （不开放：升格/流程归纳是 upgrade/人工面语义，encode 直产会绕过
+    /// 升格治理）、大小写/空白不匹配、乱串、缺失——保守落 Episodic
+    /// （零漂移：pre-M39 行为不变）。
+    #[test]
+    fn item_type_whitelist_maps_and_defaults_to_episodic() {
+        assert_eq!(item_type(Some("user")), MemoryType::User);
+        assert_eq!(item_type(Some("feedback")), MemoryType::Feedback);
+        for raw in [
+            Some("episodic"),
+            Some("semantic"),
+            Some("procedural"),
+            Some("User"),
+            Some(" user"),
+            Some("乱串"),
+            None,
+        ] {
+            assert_eq!(
+                item_type(raw),
+                MemoryType::Episodic,
+                "非白名单值 {raw:?} 必须保守落 episodic"
+            );
+        }
+    }
+
+    /// （M39）wire `type` 键经白名单映射入库：user/feedback 放行对应型，
+    /// "episodic" 照落原位；status 沿用 M30 Active（R-M39-4：扩型不新开
+    /// 批准通道）。
+    #[test]
+    fn parse_items_maps_wire_type_to_user_and_feedback() {
+        let scope = "personal:hjx";
+        let source = "lt:t:mac-1:s-1:01jd";
+        let items = parse_items(
+            r#"[
+            {"body":"用户表达偏好：统一用 pnpm。","type":"user"},
+            {"body":"用户反馈：周报太长，要精简。","type":"feedback"},
+            {"body":"tantivy 索引被旧实例占用会报锁冲突。","type":"episodic"}
+        ]"#,
+            scope,
+            source,
+        )
+        .unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].type_, MemoryType::User);
+        assert_eq!(items[1].type_, MemoryType::Feedback);
+        assert_eq!(items[2].type_, MemoryType::Episodic);
+        // R-M39-4：扩型沿用 M30 自动批准通道——status 不因 type 变化
+        assert_eq!(items[0].status, MemoryStatus::Active);
+        assert_eq!(items[1].status, MemoryStatus::Active);
+    }
+
+    /// （M39）非法值（"semantic"/"procedural"/乱串）/ 缺失 / 显式 null →
+    /// 全部保守落 episodic（现状锁的显式面；既有测试不改全过是辅证）。
+    #[test]
+    fn parse_items_illegal_or_missing_type_falls_back_to_episodic() {
+        let scope = "personal:hjx";
+        let source = "lt:t:mac-1:s-1:01jd";
+        for raw in [
+            r#"[{"body":"统一用 pnpm。","type":"semantic"}]"#,
+            r#"[{"body":"统一用 pnpm。","type":"procedural"}]"#,
+            r#"[{"body":"统一用 pnpm。","type":"乱串"}]"#,
+            r#"[{"body":"统一用 pnpm。"}]"#,
+            r#"[{"body":"统一用 pnpm。","type":null}]"#,
+        ] {
+            let items = parse_items(raw, scope, source).unwrap();
+            assert_eq!(
+                items[0].type_,
+                MemoryType::Episodic,
+                "非法/缺失 type 必须保守落 episodic：{raw}"
+            );
+        }
     }
 
     /// （M32，R-M32-2）owner_of_scope_str 三段兼容：`personal:<owner>:<project>`
