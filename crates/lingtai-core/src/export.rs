@@ -105,7 +105,8 @@ fn transcript_owner_dir(owner: &str) -> Option<String> {
 }
 
 /// 单条 transcript 的 Markdown：frontmatter + 原文（截断可选）。
-fn transcript_md(t: &TranscriptRecord, max_chars: usize) -> String {
+/// （pub 供 serve UI 导出复用——单文件流式下载逐条嵌同款口径。）
+pub fn transcript_md(t: &TranscriptRecord, max_chars: usize) -> String {
     let total = t.content.chars().count();
     let truncated = max_chars > 0 && total > max_chars;
     let body: String = if truncated {
@@ -130,7 +131,8 @@ fn transcript_md(t: &TranscriptRecord, max_chars: usize) -> String {
 }
 
 /// 展示标签：非空 title 优先，否则 body 前 20 字（按字符截断）。
-pub(crate) fn label(m: &Memory) -> String {
+/// （pub 供 serve UI 导出复用。）
+pub fn label(m: &Memory) -> String {
     m.title
         .as_deref()
         .map(str::trim)
@@ -150,7 +152,8 @@ fn scope_dir(scope: &str) -> Option<String> {
 }
 
 /// 单条记忆的 Markdown 文件内容：frontmatter + 空行 + body。
-fn memory_md(m: &Memory) -> String {
+/// （pub 供 serve UI 导出复用——单文件流式下载逐条嵌同款口径。）
+pub fn memory_md(m: &Memory) -> String {
     let tags = serde_json::to_string(&m.tags).unwrap_or_else(|_| "[]".to_string());
     let sources = serde_json::to_string(&m.sources).unwrap_or_else(|_| "[]".to_string());
     format!(
