@@ -38,9 +38,10 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Row};
 
 use crate::backend::{
-    AclRow, Edge, GenCacheRow, KnnFilter, NewEdge, ReplaceKind, Role, ScopeSel, ScopeView,
-    StatsCounts, StoreBackend, TimeRange, TranscriptUpsert, UserRecord, VersionRow, canonical_edge,
-    ensure_acl_input, ensure_edge_hops, ensure_edge_input, ensure_edge_scopes, ensure_user_exists,
+    AclRow, Edge, GenCacheRow, KnnFilter, NewEdge, ProjectTeamRow, ReplaceKind, Role, ScopeSel,
+    ScopeView, StatsCounts, StoreBackend, TimeRange, TranscriptUpsert, UserRecord, VersionRow,
+    canonical_edge, ensure_acl_input, ensure_edge_hops, ensure_edge_input, ensure_edge_scopes,
+    ensure_user_exists,
 };
 use crate::index::{MemFilter, SearchHit};
 use crate::model::{
@@ -53,8 +54,10 @@ use crate::sqlite::{SnapshotRow, illegal_archived_msg, memory_snapshot_json, new
 /// PG 专属 pg_search 索引（SQLite user_version 不经过 9）；v10（M18，
 /// spec §12.14）transcripts owner 列——与 SQLite 同号，两后端自此重新
 /// 对齐（此前约束 PG ≥ SQLite 仍成立）；v11（M21，spec §12.17）
-/// memory_edges 边表（无向边 canonical 存储序，与 SQLite 同号同构）。
-pub const SCHEMA_VERSION: i64 = 11;
+/// memory_edges 边表（无向边 canonical 存储序，与 SQLite 同号同构）；
+/// v12（M44，spec Part C）project_team 归属表（TEXT 列与 SQLite 同形，
+/// R-M44-5）。
+pub const SCHEMA_VERSION: i64 = 12;
 
 /// M20（R-M20-3）：serve 单写者守卫的 session advisory lock key。
 /// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用
@@ -290,11 +293,27 @@ const MIGRATE_V11: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_edges_dst ON memory_edges(dst_id)",
 ];
 
+/// v12（M44，spec Part C，与 SQLite `MIGRATE_V12` 语义等价）：项目→团队
+/// 归属表——project slug 主键 + team 目标 scope 全形（校验在 serve 写入
+/// 面收口）。时间列 TEXT RFC3339（与 SQLite 同形——行形状跨后端一致，
+/// gen_cache/users 先例；不取 TIMESTAMPTZ 以保 modified_at 字典序比较
+/// 的双后端同口径）。纯增量表：缺省世界无映射行，promote L2 全程零候选
+/// （零漂移）。`IF NOT EXISTS` 幂等（迁移链步与自愈重放共用，见
+/// [`migrate`]）。
+const MIGRATE_V12: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS project_team (
+      project     TEXT PRIMARY KEY,
+      team        TEXT NOT NULL,
+      created_at  TEXT NOT NULL,
+      modified_at TEXT NOT NULL
+    )",
+];
+
 /// 迁移步列表：`(版本, 语句集)`，按序逐版套用；每版一个事务
 /// （DDL + INSERT INTO schema_migrations 同事务，中途崩溃可安全重跑）。
 /// v9 语句集随 BM25 模式分叉（tantivy 逃生舱空集但仍记账，R-M16-1）；
 /// v10（M18）transcripts owner——与 SQLite 同号；v11（M21）memory_edges
-/// ——与 SQLite 同号同构。
+/// ——与 SQLite 同号同构；v12（M44）project_team——与 SQLite 同号同形。
 fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
     let collect = |stmts: &[&str]| stmts.iter().map(|s| (*s).to_string()).collect();
     // v10 = 列步 + 索引步（常量拆分供自愈按列探针裁剪复用，同版整跑）
@@ -314,6 +333,7 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
         (9, migrate_v9_sqls(bm25)),
         (10, v10),
         (11, collect(MIGRATE_V11)),
+        (12, collect(MIGRATE_V12)),
     ]
 }
 
@@ -589,12 +609,14 @@ impl PgStore {
 
     /// 测试置零（R-M3-7）：清全部数据表，RESTART IDENTITY CASCADE。
     /// M21：memory_edges 入列（边行是测试数据——不清会跨用例残留，
-    /// edges_for 的去重边集断言会被污染）。
+    /// edges_for 的去重边集断言会被污染）。M44：project_team 入列
+    /// （归属映射行同属测试数据——不清会跨用例残留，list 的全量
+    /// 断言会被污染）。
     #[cfg(test)]
     pub(crate) async fn truncate_for_test(&self) -> anyhow::Result<()> {
         sqlx::query(
             "TRUNCATE memories, memory_versions, transcripts, events, dream_state, \
-             memory_vectors, scope_acl, gen_cache, users, memory_edges \
+             memory_vectors, scope_acl, gen_cache, users, memory_edges, project_team \
              RESTART IDENTITY CASCADE",
         )
         .execute(&self.pool)
@@ -950,6 +972,29 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
             tx.commit()
                 .await
                 .context("commit self-heal recreate memory_edges (v11)")?;
+        }
+    }
+    // M44：project_team 自愈（M10-TA4 教义）：`schema_migrations` 已记 v12
+    // 但 `project_team` 缺失（DROP 后重启）→ info 日志 + 补建**空表**
+    // （MIGRATE_V12 幂等 DDL——单语句原子，无须事务包裹，scope_acl 先例）。
+    // 映射行不恢复：归属是配置数据、自证不能（空表后由管理面按需重配，
+    // users 同教义）。
+    if current >= 12 {
+        let present: Option<String> = sqlx::query("SELECT to_regclass('project_team')::text")
+            .fetch_one(pool)
+            .await
+            .context("check project_team presence")?
+            .try_get(0)
+            .context("check project_team presence")?;
+        if present.is_none() {
+            tracing::info!(
+                "project_team 表缺失（schema_migrations 已记 v12）：自愈补建空归属表，\
+                 既有映射不恢复、按需重配（M44）"
+            );
+            sqlx::query(MIGRATE_V12[0])
+                .execute(pool)
+                .await
+                .context("self-heal recreate project_team")?;
         }
     }
     // M16（spec §12.12-5）自愈教义扩展：pg_search 模式 connect 时校验
@@ -1705,6 +1750,67 @@ impl StoreBackend for PgStore {
             .execute(&self.pool)
             .await
             .context("delete acl")?;
+        Ok(())
+    }
+
+    // ---- M44（spec Part C）：project_team DAO（与 SQLite 同形同口径） ----
+
+    /// 全部归属行，按 `project` 升序（M44，与 SQLite 同形）。`COLLATE "C"`
+    /// 显式字节序（`list_acl`/`list_users` 同先例——PG 缺省排序随库 locale
+    /// 走，显式 C 序使两后端对同一行集给同一顺序）。
+    async fn list_project_team(&self) -> anyhow::Result<Vec<ProjectTeamRow>> {
+        let rows = sqlx::query(
+            "SELECT project, team, created_at, modified_at FROM project_team \
+             ORDER BY project COLLATE \"C\" ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("list project_team")?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let project: String = r.try_get(0).context("decode project_team project")?;
+            let team: String = r.try_get(1).context("decode project_team team")?;
+            let created_at: String = r.try_get(2).context("decode project_team created_at")?;
+            let modified_at: String = r.try_get(3).context("decode project_team modified_at")?;
+            out.push(ProjectTeamRow {
+                project,
+                team,
+                created_at,
+                modified_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// 归属行 UPSERT（M44）：同 `project` 覆盖 `team`；`created_at` 首插定、
+    /// `modified_at` 每写刷新（时间串 Rust 侧生成纳秒定宽 RFC3339，与
+    /// SQLite 同形——`set_gen_cache` 的 updated_at 同先例）。slug/scope
+    /// 全形校验不在 DAO（serve 写入面收口，users 先例）。
+    async fn set_project_team(&self, project: &str, team: &str) -> anyhow::Result<()> {
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        sqlx::query(
+            "INSERT INTO project_team (project, team, created_at, modified_at)
+             VALUES ($1, $2, $3, $3)
+             ON CONFLICT (project) DO UPDATE SET
+               team = excluded.team,
+               modified_at = excluded.modified_at",
+        )
+        .bind(project)
+        .bind(team)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .context("set project_team")?;
+        Ok(())
+    }
+
+    /// 删归属行（M44）；行不存在 → Ok 空转（幂等，与 SQLite 同口径）。
+    async fn delete_project_team(&self, project: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM project_team WHERE project = $1")
+            .bind(project)
+            .execute(&self.pool)
+            .await
+            .context("delete project_team")?;
         Ok(())
     }
 
@@ -7295,7 +7401,7 @@ mod dual_tests {
         }
         let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
             .await
-            .expect("空库 connect 应建全链 v1..v11");
+            .expect("空库 connect 应建全链 v1..v12");
         let versions: Vec<i64> =
             sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&s.pool)
@@ -7306,10 +7412,11 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
             "逐版记账（v7 = gen_cache；v8 = users；v9 = pg_search 索引——\
              tantivy 逃生舱跳过 DDL 但照记 9，R-M16-1；v10 = transcripts \
-             owner 列，M18；v11 = memory_edges 边表，M21）"
+             owner 列，M18；v11 = memory_edges 边表，M21；v12 = project_team \
+             归属表，M44）"
         );
         let m = s.add_memory(&nm("全链迁移后的首条记忆")).await.unwrap();
         s.upsert_vector(&m.id, 2, &[0.99, 0.1]).await.unwrap();

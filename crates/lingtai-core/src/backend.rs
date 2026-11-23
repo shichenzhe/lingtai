@@ -69,6 +69,19 @@ pub struct AclRow {
     pub role: Role,
 }
 
+/// project_team 行（M44，spec Part C）：项目 slug → 团队 scope 的归属映射，
+/// L2 泛化的目标解析源。created_at 首插定、modified_at 随 UPSERT 刷新
+///（行形状与 gen_cache 同为两后端 TEXT RFC3339）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectTeamRow {
+    /// 项目 slug（valid_project 同口径，校验在 serve 写入面收口）。
+    pub project: String,
+    /// 目标 scope 全形 `team:<name>`（两段）。
+    pub team: String,
+    pub created_at: String,
+    pub modified_at: String,
+}
+
 /// 行级可见性视图（M10-TA，R-M10-1）：某用户对记忆行的可见性上下文。
 ///
 /// 可见谓词统一为 **(非 personal scope) ∪ (personal:\<me\>) ∪ (显式 ACL 行)**
@@ -934,6 +947,23 @@ pub trait StoreBackend: Send + Sync {
     /// 删 ACL 行（M9-T2）：行不存在 → `Ok(())` 空转（幂等——REST/UI 的
     /// DELETE 语义同 204 不区分存在性）。
     async fn delete_acl(&self, scope: &str, user: &str) -> anyhow::Result<()>;
+
+    // ---- M44（spec Part C）：project_team DAO（项目归属映射；两后端同形） ----
+
+    /// 项目归属全量列表（M44，只读），按 `project` 升序——两后端同形
+    /// （确定性排序，`list_acl`/`list_users` 同先例；L2 泛化的目标解析源
+    /// 与管理面列表都吃稳定序）。空表 = 无归属映射（缺省世界无映射行，
+    /// promote L2 全程零候选——零漂移）。
+    async fn list_project_team(&self) -> anyhow::Result<Vec<ProjectTeamRow>>;
+
+    /// 归属行 UPSERT（M44）：同 `project` 覆盖 `team`；`created_at` 首插定、
+    /// `modified_at` 随每次 UPSERT 刷新（gen_cache 的 updated_at 同语义）。
+    /// slug / scope 全形校验不在 DAO（serve 写入面收口，users 先例）。
+    async fn set_project_team(&self, project: &str, team: &str) -> anyhow::Result<()>;
+
+    /// 删归属行（M44）：行不存在 → `Ok(())` 空转（幂等——同
+    /// [`Self::delete_acl`] 的 DELETE 语义，不区分存在性）。
+    async fn delete_project_team(&self, project: &str) -> anyhow::Result<()>;
 
     // ---- M15（spec §12.11-3）：users 表 DAO（账号入库；两后端同形） ----
 

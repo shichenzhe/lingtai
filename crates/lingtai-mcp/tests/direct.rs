@@ -1242,6 +1242,20 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     async fn delete_acl(&self, scope: &str, user: &str) -> anyhow::Result<()> {
         lingtai_core::backend::StoreBackend::delete_acl(self.inner.as_ref(), scope, user).await
     }
+    // M44：trait 扩口（编译期强制补齐）——转发即可
+    async fn list_project_team(
+        &self,
+    ) -> anyhow::Result<Vec<lingtai_core::backend::ProjectTeamRow>> {
+        lingtai_core::backend::StoreBackend::list_project_team(self.inner.as_ref()).await
+    }
+    async fn set_project_team(&self, project: &str, team: &str) -> anyhow::Result<()> {
+        lingtai_core::backend::StoreBackend::set_project_team(self.inner.as_ref(), project, team)
+            .await
+    }
+    async fn delete_project_team(&self, project: &str) -> anyhow::Result<()> {
+        lingtai_core::backend::StoreBackend::delete_project_team(self.inner.as_ref(), project)
+            .await
+    }
     async fn find_user_by_token_hash(
         &self,
         token_hash: &str,

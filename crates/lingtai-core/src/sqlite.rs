@@ -22,8 +22,8 @@ use anyhow::Context as _;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::backend::{
-    AclRow, Edge, GenCacheRow, NewEdge, ReplaceKind, Role, ScopeSel, ScopeView, StatsCounts,
-    StoreBackend, TimeRange, TranscriptUpsert, UserRecord, VersionRow, canonical_edge,
+    AclRow, Edge, GenCacheRow, NewEdge, ProjectTeamRow, ReplaceKind, Role, ScopeSel, ScopeView,
+    StatsCounts, StoreBackend, TimeRange, TranscriptUpsert, UserRecord, VersionRow, canonical_edge,
     ensure_acl_input, ensure_edge_hops, ensure_edge_input, ensure_edge_scopes, ensure_user_exists,
 };
 use crate::model::{
@@ -79,8 +79,9 @@ const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tag
 /// pg_search 索引（SQLite 跳号、`user_version` 不经过 9）；v10（M18，
 /// spec §12.14）transcripts owner 列——两后端版本号自此重新对齐为 10；
 /// v11（M21，spec §12.17）memory_edges 边表（无向边 canonical 存储序，
-/// R-M21-1）。
-pub const SCHEMA_VERSION: i64 = 11;
+/// R-M21-1）；v12（M44，spec Part C）project_team 归属表（项目 slug →
+/// 团队 scope 映射，R-M44-5）。
+pub const SCHEMA_VERSION: i64 = 12;
 
 /// 缺省向量维度（R-M3-6：bge-m3 口径 1024）。sqlite-vec vec0 表按
 /// open 时的 dims 建（[`SqliteStore::open_with_dims`]）；既有表的维度
@@ -255,6 +256,19 @@ CREATE TABLE IF NOT EXISTS memory_edges (
 CREATE INDEX IF NOT EXISTS idx_edges_dst ON memory_edges(dst_id);
 ";
 
+/// v12 迁移（M44，spec Part C，与 PG `MIGRATE_V12` 语义等价）：项目→团队
+/// 归属表——project slug 主键 + team 目标 scope 全形（校验在 serve 写入
+/// 面收口）。纯增量表：缺省世界无映射行，promote L2 全程零候选（零漂移）。
+/// `IF NOT EXISTS` 幂等（迁移链步与自愈重放共用）。
+const MIGRATE_V12: &str = "
+CREATE TABLE IF NOT EXISTS project_team (
+  project     TEXT PRIMARY KEY,
+  team        TEXT NOT NULL,
+  created_at  TEXT NOT NULL,
+  modified_at TEXT NOT NULL
+);
+";
+
 /// SQLite 底账（[`StoreBackend`] 实现）。单连接 + Mutex 串行化访问；
 /// 句柄可廉价克隆（[`Arc`] 共享同一连接），trait 桥接以此把工作移进
 /// 阻塞线程池。
@@ -413,7 +427,8 @@ impl SqliteStore {
     /// 向量迁 sqlite-vec vec0 虚拟表；v6：scope_acl 权限表；v7：gen_cache
     /// 生成物缓存表；v8：users 用户账号表；v10：transcripts owner 列 +
     /// 唯一索引换代为 (owner, machine, session_id)——v9 为 PG 专属
-    /// pg_search，SQLite 跳号；v11：memory_edges 边表（M21 无向边）），
+    /// pg_search，SQLite 跳号；v11：memory_edges 边表（M21 无向边）；
+    /// v12：project_team 归属表（M44 项目→团队映射）），
     /// 最后把版本推进到
     /// [`SCHEMA_VERSION`]。dims 取 [`DEFAULT_DIMS`]（1024）。
     pub fn open(path: &Path) -> anyhow::Result<SqliteStore> {
@@ -572,6 +587,19 @@ impl SqliteStore {
                     return Err(e);
                 }
             }
+        }
+        if version < 12 {
+            // M44（spec Part C）：project_team 归属表（项目 slug → 团队 scope）
+            conn.execute_batch(MIGRATE_V12)
+                .context("migrate to v12 (project_team)")?;
+        } else if !table_exists(&conn, "project_team")? {
+            // M44 自愈（M10-TA4 教义）：表缺失 → info + 补建空表；映射行按需重配
+            tracing::info!(
+                "project_team 表缺失（user_version=12 已记账）：自愈补建空归属表，\
+                 既有映射不恢复、按需重配（M44）"
+            );
+            conn.execute_batch(MIGRATE_V12)
+                .context("self-heal recreate project_team")?;
         }
         let dims = resolve_vec_dims(&conn, dims)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -1320,6 +1348,53 @@ impl SqliteStore {
         conn.execute(
             "DELETE FROM scope_acl WHERE scope = ?1 AND \"user\" = ?2",
             params![scope, user],
+        )?;
+        Ok(())
+    }
+
+    // ---- M44（spec Part C）：project_team DAO（v12 表；与 PG 实现等价，双后端参数化测试） ----
+
+    /// 全部归属行，按 `project` 升序（确定性，与 PG 同形——BINARY 序）。
+    pub(crate) fn list_project_team(&self) -> anyhow::Result<Vec<ProjectTeamRow>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT project, team, created_at, modified_at FROM project_team \
+             ORDER BY project ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ProjectTeamRow {
+                project: r.get(0)?,
+                team: r.get(1)?,
+                created_at: r.get(2)?,
+                modified_at: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 归属行 UPSERT：同 `project` 覆盖 `team`；`created_at` 首插定、
+    /// `modified_at` 每写刷新（纳秒定宽 RFC3339 串，与 PG 同形——
+    /// `set_gen_cache` 的 updated_at 同语义）。slug/scope 全形校验不在
+    /// DAO（serve 写入面收口，users 先例）。
+    pub(crate) fn set_project_team(&self, project: &str, team: &str) -> anyhow::Result<()> {
+        let conn = self.inner.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO project_team (project, team, created_at, modified_at)
+             VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(project) DO UPDATE SET
+               team = excluded.team,
+               modified_at = excluded.modified_at",
+            params![project, team, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// 删归属行；行不存在 → Ok 空转（幂等）。
+    pub(crate) fn delete_project_team(&self, project: &str) -> anyhow::Result<()> {
+        let conn = self.inner.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM project_team WHERE project = ?1",
+            params![project],
         )?;
         Ok(())
     }
@@ -2332,6 +2407,26 @@ impl StoreBackend for SqliteStore {
         let scope = scope.to_string();
         let user = user.to_string();
         on_blocking_pool(move || store.delete_acl(&scope, &user)).await
+    }
+
+    // ---- M44（spec Part C）：project_team DAO trait 桥（阻塞池转发，同 ACL 先例） ----
+
+    async fn list_project_team(&self) -> anyhow::Result<Vec<ProjectTeamRow>> {
+        let store = self.clone();
+        on_blocking_pool(move || store.list_project_team()).await
+    }
+
+    async fn set_project_team(&self, project: &str, team: &str) -> anyhow::Result<()> {
+        let store = self.clone();
+        let project = project.to_string();
+        let team = team.to_string();
+        on_blocking_pool(move || store.set_project_team(&project, &team)).await
+    }
+
+    async fn delete_project_team(&self, project: &str) -> anyhow::Result<()> {
+        let store = self.clone();
+        let project = project.to_string();
+        on_blocking_pool(move || store.delete_project_team(&project)).await
     }
 
     // ---- M15：users DAO trait 桥（阻塞池转发，同 ACL 先例） ----
