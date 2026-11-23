@@ -141,7 +141,10 @@ keep = 24
 #                           # 不受此键影响；缺省 "default"。
 #                           # M41 起 serve 侧缺省写点同源消费本键：/mcp 直连
 #                           # mem_add 与 REST /api/memories 无 scope 的回填
-#                           # 落 personal:<default_user>（缺省不变）。
+#                           # 落 personal:<default_user>（缺省不变；REST 面
+#                           # 仅**无鉴权部署**成立——单 token 态
+#                           # AuthContext{user:"default"} 的 personal_default()
+#                           # 先胜〔M9-T3 doctrine〕，具名身份落本人库）。
 # audit_sample = 20         # 纠错级每轮随机抽查的 active episodic 条数（0 = 关闭）
 # upgrade_scan = 2000       # 升级级每轮扫描的最近 active episodic 窗口条数
 #                           # （M5；0 = 关闭升级级含批准对账）
