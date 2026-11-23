@@ -800,7 +800,9 @@ impl Lingtai {
     }
 
     /// 记忆的嵌入文本：title + 空行 + body（无标题即 body）。
-    fn embed_text(m: &Memory) -> String {
+    /// （M43 T1 fix1 起 pub：dream audit_write 的对账查询向量同此形态
+    /// 现场重嵌入——查询与库内存量向量同域，knn 才有效。）
+    pub fn embed_text(m: &Memory) -> String {
         match m.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
             Some(t) => format!("{t}\n\n{}", m.body),
             None => m.body.clone(),
@@ -883,6 +885,26 @@ impl Lingtai {
             .ok_or_else(|| anyhow!("embeddings response empty for memory {id}"))?;
         self.store.upsert_vector(id, vec.len(), &vec).await?;
         Ok(())
+    }
+
+    /// （M43 T1 fix1）现场嵌入一段文本返回查询向量：dream audit_write
+    /// 对账近邻检索的查询路——`text` 须为 [`Self::embed_text`] 形态
+    /// （与库内存量向量同域，knn 余弦才有意义）。embedder 为 `None`
+    /// 时 `Ok(None)`（调用方门控跳过——与 link 级「无 embedder 整级
+    /// skip」同语义）；嵌入调用失败返回 `Err`（检索前提失败）。
+    pub async fn embed_query(&self, text: &str) -> anyhow::Result<Option<Vec<f32>>> {
+        let embedder = self.embedder.read().unwrap().clone();
+        let Some(embedder) = embedder else {
+            return Ok(None);
+        };
+        embedder
+            .0
+            .embed(&[text])
+            .await?
+            .into_iter()
+            .next()
+            .map(Some)
+            .ok_or_else(|| anyhow!("embeddings response empty for query embedding"))
     }
 
     /// 混合检索（M2-9 新查询面；同步 [`Self::search`] 为 M1 契约原样保留）：
