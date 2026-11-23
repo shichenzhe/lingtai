@@ -1794,6 +1794,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "lingtai-ingest"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "dirs",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "lingtai-mcp"
 version = "0.1.0"
 dependencies = [

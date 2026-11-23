@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/lingtai-core", "crates/lingtai-mcp", "crates/lingtai-serve", "crates/lingtai-cli", "crates/lingtai-dream"]
+members = ["crates/lingtai-core", "crates/lingtai-mcp", "crates/lingtai-serve", "crates/lingtai-cli", "crates/lingtai-dream", "crates/lingtai-ingest"]
 
 [workspace.package]
 edition = "2024"
