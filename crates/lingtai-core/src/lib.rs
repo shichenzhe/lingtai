@@ -660,7 +660,9 @@ impl Lingtai {
 
     /// 注入 type 路由权重（M36，spec §A3，`[search.type_weights]`；缺省
     /// [`TypeWeights::default`] = 全 1 identity，检索行为逐字节零漂移）。
-    /// 值域校验（正浮点 / 非法 type 名拒）在 serve 解析面——core setter
+    /// 作用面 = 混合排序段 + 纯 BM25 降级路（M37 贯通——两降级态
+    /// embedder 缺席/嵌入失败同经 [`Self::reweight_hits`]）。值域校验
+    /// （正浮点 / 非法 type 名拒）在 serve 解析面——core setter
     /// 是信任注入，与 [`Self::set_road_weights`] 的「serve 校验 NaN /
     /// core 面不重复判」分工同口径。
     pub fn set_type_weights(&self, w: TypeWeights) {
@@ -1542,7 +1544,10 @@ impl Lingtai {
     /// 缺失/0）；元数据加载失败 → warn 降级为不加权（检索绝不因加权
     /// 元数据缺失而失败——降级铁则）。`pure_ctx` 为行过滤前的
     /// (bm25_rank, 原始分) 快照（M11 explain：排名反映 BM25 路真实序，
-    /// 被滤条目不出现）。
+    /// 被滤条目不出现）。M37（M36 终审 L-1）起 type_weights 非 identity
+    /// 时同样生效——`final = bm25 × (1+b+cw) × w_type`（与 hybrid 加权
+    /// 段恒等式同构），早退门相应扩展（须 search_weights 与 type_weights
+    /// 双 identity 才短路）；identity 时逐字节零漂移。
     async fn reweight_hits(
         &self,
         mut hits: Vec<SearchHit>,
@@ -1551,6 +1556,8 @@ impl Lingtai {
         explain: bool,
     ) -> Vec<SearchHit> {
         let weights = *self.search_weights.read().unwrap();
+        // type 读快照与 search_weights 同款拿法（hybrid 加权段同构）
+        let tw = *self.type_weights.read().unwrap();
         if hits.is_empty() {
             return hits;
         }
@@ -1558,6 +1565,8 @@ impl Lingtai {
             if !explain {
                 return;
             }
+            // 已知限制：降级路 explain 不含 type 因子——与 hybrid 段同款
+            //（HitExplain 无 w_type 项，explain parts 只呈 b/cw）
             h.explain = Some(HitExplain {
                 bm25_rank: Some(rank),
                 vec_rank: None,
@@ -1568,7 +1577,11 @@ impl Lingtai {
                 final_score: h.score,
             });
         };
-        if weights.all_disabled() {
+        // 早退门补 `tw.is_identity()`（M37，与 hybrid 段门条件同构）：type
+        // 非 identity 时不得早退——否则配置了 type_weights 的部署在降级
+        // 态（embedder 缺席/嵌入失败）静默失去 type routing；双 identity
+        // 时早退路径原样（零漂移硬门）
+        if weights.all_disabled() && tw.is_identity() {
             for (i, h) in hits.iter_mut().enumerate() {
                 let (rank, rrf) = pure_ctx
                     .get(&h.id)
@@ -1591,6 +1604,15 @@ impl Lingtai {
                         .copied()
                         .unwrap_or(((i + 1) as u32, h.score));
                     h.score = rrf * (1.0 + b.unwrap_or(0.0) + cw);
+                    // type 路由第三因子（M37 贯通降级路，hybrid 加权段
+                    // 同构）：`1.0 + b + cw` 乘完后再乘 w_type——final =
+                    // bm25 × (1+b+cw) × w_type；行缺项（by_id 无该 id——
+                    // 索引与底账瞬时漂移）按 1 兜底（identity，不惩罚不
+                    // 放大）；identity 全 1 时 ×1.0 IEEE 精确（逐字节
+                    // 零漂移）
+                    h.score *= by_id
+                        .get(h.id.as_str())
+                        .map_or(1.0, |m| tw.of(&m.type_) as f32);
                     attach(h, rank, rrf, b, cw);
                 }
                 // 降序稳定重排：平手保持 BM25 序
@@ -1604,6 +1626,9 @@ impl Lingtai {
             Err(e) => {
                 tracing::warn!(error = %e,
                     "weighted ranking metadata unavailable; keeping BM25 order");
+                // by_id 整体不可得 → type 因子一并降级（recency 同口径：
+                // type_ 只能来自候选元数据，检索绝不因加权元数据缺失而
+                // 失败——降级铁则）
                 for (i, h) in hits.iter_mut().enumerate() {
                     let (rank, rrf) = pure_ctx
                         .get(&h.id)
@@ -4410,6 +4435,228 @@ mod hybrid_tests {
             );
             assert_eq!(format!("{:?}", p.explain), format!("{:?}", i.explain));
         }
+    }
+
+    // ---- M37（M36 终审 L-1）：纯 BM25 降级路 type 因子贯通 ----
+
+    /// 纯 BM25 type 语料正文（同 pure_bm25_window_lifts_out_of_page_
+    /// candidate 的严格序语料）：A「连接耗尽」×3 = BM25 强命中、B ×1 =
+    /// 弱命中——词频/长度差出严格 A > B（分比 ~1.6），semantic ×2.5 足以
+    /// 反超。
+    const TYPE_TF3_BODY: &str =
+        "连接耗尽连接耗尽连接耗尽占位占位占位占位占位占位占位占位占位占位占位占位占位占位占位";
+    const TYPE_TF1_BODY: &str = "连接耗尽占位占位占位占位占位占位占位占位占位占位占位占位占位占位占位占位占位占位占位占位占位";
+
+    /// 纯 BM25 type 语料（embedder 缺席——降级态之一）：A = episodic
+    /// BM25 强命中、B = semantic 弱命中 → 缺省（identity）A 严格在前；
+    /// semantic 提权后 B 反超。conf 同 0.9、均未访问；core 门面缺省
+    /// search_weights 全 0——本组用例的 type 因子独立于 search_weights。
+    async fn pure_bm25_type_seed() -> (Lingtai, tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let mut ma = sem(None, TYPE_TF3_BODY, "personal:hjx");
+        ma.type_ = MemoryType::Episodic;
+        let mb = sem(None, TYPE_TF1_BODY, "personal:hjx");
+        let a = lt.add(ma).await.unwrap();
+        let b = lt.add(mb).await.unwrap();
+        (lt, dir, a.id, b.id)
+    }
+
+    /// ① 纯 BM25 路 type 提权（embedder 缺席态）：semantic ×2.5 后弱命中
+    /// B 反超强命中 A——type 因子贯通降级路（search_weights 全 0 下
+    /// final = bm25 × w_type）；A（episodic，w=1）分值位级不动。
+    /// 缺省（未注入）：A 前，分值 = 原始 BM25 分（现状序）。
+    #[tokio::test]
+    async fn pure_bm25_type_weights_promote_target_type_rows() {
+        // 语料前提：BM25 严格 A > B（非平手——type 因子的观察窗）
+        let (lt, _dir, a_id, b_id) = pure_bm25_type_seed().await;
+        assert_eq!(
+            lt.search("连接", &MemFilter::default(), 10)
+                .unwrap()
+                .iter()
+                .map(|h| h.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![a_id.as_str(), b_id.as_str()],
+            "前置：BM25 严格 A > B"
+        );
+        // 缺省（未注入 = identity）：强命中 A 在前，原始 BM25 分
+        let hits = lt
+            .hybrid_search("连接", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec![a_id.as_str(), b_id.as_str()],
+            "缺省 identity：强命中 A 严格在前（现状序）"
+        );
+        let (raw_a, raw_b) = (hits[0].score, hits[1].score);
+
+        // 同实例第二跑（search_weights 全 0 → touch 回写不影响读数；索引
+        // 不变 → BM25 分逐位同）：semantic ×2.5 → B 反超，A 位级不动
+        lt.set_type_weights(crate::vector::TypeWeights {
+            semantic: 2.5,
+            ..Default::default()
+        });
+        let hits = lt
+            .hybrid_search("连接", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec![b_id.as_str(), a_id.as_str()],
+            "semantic ×2.5：弱命中 B 反超强命中 A（降级路 type routing 生效）"
+        );
+        approx_f32(hits[0].score, raw_b * 2.5);
+        assert_eq!(
+            hits[1].score.to_bits(),
+            raw_a.to_bits(),
+            "episodic w=1：×1.0 位级不动（零漂移）"
+        );
+    }
+
+    /// ② identity 零漂移（硬门，纯 BM25 路）：显式全 1 = 缺省逐字节一致
+    /// （含 explain 诊断面与 all_disabled 早退路径——早退门补
+    /// `tw.is_identity()` 后 identity 态原样短路）；search_weights 开
+    /// （0.1/0/τ30）+ type identity 时「循环内乘 1」位级精确，与只开
+    /// search_weights 的对照实例逐位一致。
+    #[tokio::test]
+    async fn pure_bm25_type_weights_identity_is_byte_identical() {
+        // 同实例两跑（search_weights 全 0：recency 因子关，touch 回写
+        // 不影响第二跑读数）：缺省 vs 显式全 1——两态都走 all_disabled
+        // 早退门
+        let (lt, _dir, _, _) = pure_bm25_type_seed().await;
+        let before = lt
+            .hybrid_search_explain("连接", &MemFilter::default(), None, 10)
+            .await
+            .unwrap();
+        lt.set_type_weights(crate::vector::TypeWeights::default());
+        let after = lt
+            .hybrid_search_explain("连接", &MemFilter::default(), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(before.hits.len(), after.hits.len());
+        for (b, a) in before.hits.iter().zip(after.hits.iter()) {
+            assert_eq!(b.id, a.id);
+            assert_eq!(
+                b.score.to_bits(),
+                a.score.to_bits(),
+                "identity 早退门原样短路（weights 全 0 态，零漂移硬门）"
+            );
+            assert_eq!(format!("{:?}", b.explain), format!("{:?}", a.explain));
+        }
+
+        // search_weights 开 + type identity：与只开 search_weights 的
+        // 对照实例逐位一致（两实例语料同构——同位次同行，位级比分）
+        let w = crate::vector::SearchWeights {
+            recency_weight: 0.1,
+            confidence_weight: 0.0,
+            recency_tau_days: 30.0,
+        };
+        let (lt_plain, _d1, _, _) = pure_bm25_type_seed().await;
+        lt_plain.set_search_weights(w);
+        let plain = lt_plain
+            .hybrid_search_explain("连接", &MemFilter::default(), None, 10)
+            .await
+            .unwrap();
+        let (lt_id, _d2, _, _) = pure_bm25_type_seed().await;
+        lt_id.set_search_weights(w);
+        lt_id.set_type_weights(crate::vector::TypeWeights::default());
+        let ident = lt_id
+            .hybrid_search_explain("连接", &MemFilter::default(), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(plain.hits.len(), ident.hits.len());
+        for (p, i) in plain.hits.iter().zip(ident.hits.iter()) {
+            assert_eq!(
+                p.score.to_bits(),
+                i.score.to_bits(),
+                "identity 进加权分支 ×1 精确"
+            );
+            assert_eq!(format!("{:?}", p.explain), format!("{:?}", i.explain));
+        }
+    }
+
+    /// ③ 早退门扩展（嵌入失败降级态）：search_weights 全 disabled +
+    /// type_weights 非 identity → 不早退、仍走加权分支——semantic 提权
+    /// 生效（修复前门只看 search_weights：配置了 type_weights 的部署在
+    /// 降级态静默失去 type routing）。
+    #[tokio::test]
+    async fn pure_bm25_embed_failure_type_weights_no_early_exit() {
+        let (lt, _dir, a_id, b_id) = pure_bm25_type_seed().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("embed boom"))
+            .mount(&server)
+            .await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        // search_weights 保持门面缺省全 0——只有 type 因子在场
+        lt.set_type_weights(crate::vector::TypeWeights {
+            semantic: 2.5,
+            ..Default::default()
+        });
+        let hits = lt
+            .hybrid_search("连接", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec![b_id.as_str(), a_id.as_str()],
+            "嵌入失败降级 + search_weights 全 0 + type 非 identity：不早退，semantic 提权生效"
+        );
+    }
+
+    /// ④ Err 分支（load_candidates 失败）：by_id 整体不可得 → type 因子
+    /// 一并降级（recency 同口径）——序回原始 BM25 序、检索 Ok 不 panic。
+    /// 对照组（fail_list 关）：同配置下 semantic 提权翻序，证明降级确因
+    /// 元数据不可用而非配置未生效。
+    #[tokio::test]
+    async fn reweight_metadata_failure_degrades_type_factor_with_recency() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let inner =
+            crate::sqlite::SqliteStore::open_with_dims(&dir.path().join("lingtai.db"), 2).unwrap();
+        let inject = std::sync::Arc::new(TouchFail {
+            inner: std::sync::Arc::new(inner),
+            fail_list: AtomicBool::new(false),
+            knn_ks: Default::default(),
+        });
+        let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
+            .await
+            .unwrap();
+        let mut ma = sem(None, TYPE_TF3_BODY, "personal:hjx");
+        ma.type_ = MemoryType::Episodic;
+        let mb = sem(None, TYPE_TF1_BODY, "personal:hjx");
+        let a = lt.add(ma).await.unwrap();
+        let b = lt.add(mb).await.unwrap();
+        // 只有 type 因子在场（search_weights 门面缺省全 0）
+        lt.set_type_weights(crate::vector::TypeWeights {
+            semantic: 2.5,
+            ..Default::default()
+        });
+
+        // 对照：元数据可用 → type 提权翻序，B 排前
+        let weighted = lt
+            .hybrid_search("连接", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(weighted[0].id, b.id, "对照组：type 提权应把 B 排前");
+
+        // 注入：list_memories 恒 Err → type 因子随元数据一并降级，
+        // 序 = 原始 BM25 序（与同步 search 两态一致），检索 Ok 不 panic
+        inject.fail_list.store(true, Ordering::Relaxed);
+        let degraded = lt
+            .hybrid_search("连接", &MemFilter::default(), 10)
+            .await
+            .expect("元数据加载失败不得让检索失败");
+        let sync = lt.search("连接", &MemFilter::default(), 10).unwrap();
+        assert_eq!(
+            degraded.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            sync.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            "降级序 = 原始 BM25 序（type 因子不生效——recency 同口径降级）"
+        );
+        assert_eq!(degraded[0].id, a.id, "A（BM25 第 1 名）回到首位");
     }
 
     #[tokio::test]
