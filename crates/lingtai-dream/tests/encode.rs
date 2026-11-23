@@ -244,6 +244,101 @@ async fn bad_json_counts_parse_fail_and_advances() {
     );
 }
 
+/// tracing 缓冲 writer（merge/upgrade 测试同款手法）：线程局部默认
+/// subscriber + `#[tokio::test]` 单线程 runtime，poll 与断言同线程，
+/// await 期间的 warn 事件照进缓冲。
+#[derive(Clone)]
+struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for SharedBuf {
+    type Writer = SharedBuf;
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// M37 T3：parse-fail warn 追加 raw_head（输出体前 200 chars，UTF-8
+/// 边界安全截断）——M35 v4 自举的 10% parse fail 无输出体可查，形态
+/// 漂移细节无从确证；此观测面为 R-M37-1 容错键名扩展收集实证样本。
+/// 250 字坏输出：前 200 字（甲）入日志、第 201 字起（乙）不入。
+#[tokio::test]
+async fn parse_fail_warn_carries_raw_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    upsert(&lt, "s-1", "内容").await;
+
+    // 坏输出：纯文本无 JSON 定界符 → parse fail。前 200 字「甲」+
+    // 尾 50 字「乙」——head 界内/界外标记字（error 链 Display 不含
+    // 原文，两标记字只能来自 raw_head 本身）
+    let bad = format!("{}{}", "甲".repeat(200), "乙".repeat(50));
+    let (_s, chat) = chat_returning(&bad).await;
+
+    let buf = SharedBuf(Default::default());
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(sub);
+
+    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false)
+        .await
+        .unwrap();
+    drop(_guard);
+    assert_eq!(rep.skipped_parse_fail, 1);
+
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains("raw_head"),
+        "parse-fail warn 应带 raw_head：{log}"
+    );
+    assert!(log.contains("甲"), "raw_head 应含前 200 字界内标记：{log}");
+    assert!(!log.contains("乙"), "raw_head 不得越过 200 字界：{log}");
+}
+
+/// M37 T3 硬门：成功路径日志零变化——raw_head 只属于 parse-fail 分支，
+/// 成功编码轮的日志不得出现该字段。
+#[tokio::test]
+async fn success_path_logs_no_raw_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    upsert(&lt, "s-1", r#"[{"role":"user","content":"定下来用 pnpm"}]"#).await;
+
+    let (_s, chat) = chat_returning(
+        r#"[{"title":"选型敲定 pnpm","body":"本仓库统一用 pnpm 管理依赖。","tags":["工程"]}]"#,
+    )
+    .await;
+
+    let buf = SharedBuf(Default::default());
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(sub);
+
+    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false)
+        .await
+        .unwrap();
+    drop(_guard);
+    assert_eq!(rep.memories_created, 1);
+    assert_eq!(rep.skipped_parse_fail, 0);
+
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        !log.contains("raw_head"),
+        "成功路径日志零变化（无 raw_head）：{log}"
+    );
+}
+
 #[tokio::test]
 async fn llm_5xx_advances_but_unreachable_aborts_round() {
     let dir = tempfile::tempdir().unwrap();

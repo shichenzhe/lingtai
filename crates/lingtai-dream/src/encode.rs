@@ -147,6 +147,13 @@ pub use lingtai_core::tpointer::content_hash16;
 /// 单条 transcript 送 LLM 前的 content 截断上限（chars，按字符边界）。
 const MAX_CONTENT_CHARS: usize = 24_000;
 
+/// parse-fail warn 携带的输出体前缀长度（chars，M37 T3 观测面补齐）：
+/// M35 v4 自举 10% parse fail 时 serve warn 无输出体，形态漂移细节无从
+/// 确证——先落前 200 chars 收集实证样本，R-M37-1 容错键名扩展递延到
+/// 有样本后再定（盲改键名违反「先确认无坑再动」）。截断与主链 24k
+/// 同走 [`truncate_chars`]（char_indices 边界安全，不劈多字节）。
+const RAW_HEAD_CHARS: usize = 200;
+
 /// 编码级 LLM 调用的 max_tokens（提炼输出上限，非截断输入）。
 /// M35 修正 4096→16384：真实开发语料长段（24k chars 输入）的 memory
 /// 数组输出实测可达 ~9.4k chars（Qwen3.6 实验finish=length 截断→parse
@@ -451,7 +458,12 @@ async fn encode_owner(
                 last_processed = Some(t.id.as_str());
             }
             Err(e) => {
+                // R-M37-2 脱敏面：raw_head 是脱敏链下游的观测——encode 输入
+                // transcript 已过 serve redact（缺省 true），此处落的是脱敏后
+                // 文本；redact=false 部署的日志暴露属部署方裁定。前 200 chars
+                // 与主链 24k 同走 truncate_chars（char_indices 边界安全）。
                 tracing::warn!(transcript_id = %t.id, owner, error = %e,
+                    raw_head = %truncate_chars(&raw, RAW_HEAD_CHARS),
                     "dream encode: LLM output not a valid memory array; skip transcript \
                      (watermark advances)");
                 report.skipped_parse_fail += 1;
@@ -939,6 +951,39 @@ mod tests {
         assert_eq!(truncate_chars("字字字", 2), "字字");
         assert_eq!(truncate_chars("abc", 10), "abc");
         assert_eq!(truncate_chars("", 5), "");
+    }
+
+    /// M37 T3：raw_head 截断常量在 200 chars 处的 UTF-8 边界锁——
+    /// 250 字中文串截后恰 200 字符且是原串字节前缀（截点必在字符边界，
+    /// 不劈多字节）；混排串（199 ASCII + 中文尾巴）验证边界按字符而非
+    /// 字节计（字节 200 处会劈开汉字）；ASCII 恰 200；短串原样。
+    #[test]
+    fn raw_head_truncation_locks_utf8_boundary_at_200() {
+        // 纯中文 250 字（每字 3 bytes，总 750 bytes）：200 chars 边界
+        // 在字节 600 处——恰为整字边界
+        let cjk = "记".repeat(250);
+        let head = truncate_chars(&cjk, RAW_HEAD_CHARS);
+        assert_eq!(head.chars().count(), 200);
+        assert!(cjk.starts_with(head), "head 必须是原串字节前缀");
+        assert!(cjk.is_char_boundary(head.len()), "不得劈开多字节字符");
+        assert_eq!(head.len(), 600);
+
+        // 混排：199 ASCII 后接中文——第 200 字符是一个完整汉字（3 bytes），
+        // 截断点在 199+3=202 字节处，而非字节 200 处（那会劈半个汉字）
+        let mixed = format!("{}忆梦境编码", "a".repeat(199));
+        let head = truncate_chars(&mixed, RAW_HEAD_CHARS);
+        assert_eq!(head.chars().count(), 200);
+        assert!(mixed.is_char_boundary(head.len()), "混排截点不劈多字节");
+        assert_eq!(head.len(), 202, "第 200 字符取整汉字而非字节劈半");
+        assert!(head.ends_with('忆'));
+
+        // ASCII 恰 200：无多字节，字节数即字符数
+        let ascii = "x".repeat(250);
+        assert_eq!(truncate_chars(&ascii, RAW_HEAD_CHARS).len(), 200);
+
+        // 短串（≤200 字符）原样返回
+        let short = "短串原样";
+        assert_eq!(truncate_chars(short, RAW_HEAD_CHARS), short);
     }
 
     /// （M14，R-M14-4）source 内容寻址：`lt:t:<machine>:<session_id>:<hash16>`
