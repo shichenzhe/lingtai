@@ -142,3 +142,6 @@ keep = 24
 #                        # 双重闸：本键 true 且 [llm.chat] 在场才生效，缺任一
 #                        # 即关不报错；开启后向量路仍用原查询，改写失败回落
 #                        # 原查询；explain=1 顶层附 rewritten_query
+# mmr_lambda = 0.0          # MMR 多样性重排 λ（M44）：缺省 0.0 = opt-in，
+#                           #   0/负/超1/NaN 启动校验拒；读数与全文注释
+#                           #   见 config.example.toml [search] 同键
