@@ -238,7 +238,7 @@ watch_scope = "personal:default"       # `lingtai watch` 同步的 scope
 | `lingtai watch` | `--dir`（缺省 `[client] memory_dir`）、`--debounce-ms`（缺省 2000）、`--pull-secs`（缺省 30） | auto memory 目录跨机双向同步（走 REST，见下专节） |
 | `lingtai pull` | `--out`（缺省 `[client] shared_cache_dir`，再缺省 `~/.lingtai/shared-cache`） | 共享记忆 OKF 文件树拉取（离线检索兜底，见下专节） |
 | `lingtai import` | `<AGENT>`（必填）、`--path`、`--since <RFC3339>`、`--limit <N>`、`--dry-run` | Agent session 历史导入（多 Agent 采集，走 REST `POST /api/capture`；幂等可重放；见下专节） |
-| `lingtai eval` | `--suite`（缺省 synth-zh-100，与 `--dataset-file` 互斥）、`--dataset-file`、`--k`（缺省 5,20）、`--embedding-url/--embedding-model`（成对）、`--json`、`--seed`（42）、`--adopt`、`--data-dir`、`--warmup-secs`、`--qa-judge`、`--qa-context-date`、`--qa-bootstrap-context`、`--qa-per-query`；env `LINGTAI_EVAL_EXTRA_TOML` | 检索质量评测（自起临时 serve，不碰真实库），见「检索质量评测」节 |
+| `lingtai eval` | `--suite`（缺省 synth-zh-100，与 `--dataset-file` 互斥）、`--dataset-file`、`--k`（缺省 5,20）、`--embedding-url/--embedding-model`（成对）、`--json`、`--seed`（42）、`--adopt`、`--data-dir`、`--warmup-secs`、`--pg-dsn`（与 `--data-dir` 互斥）、`--qa-judge`、`--qa-context-date`、`--qa-bootstrap-context`、`--qa-per-query`；env `LINGTAI_EVAL_EXTRA_TOML` | 检索质量评测（自起临时 serve，不碰真实库），见「检索质量评测」节 |
 
 `--type` 取值：`episodic | semantic | procedural | feedback | user`。
 
@@ -606,6 +606,14 @@ LINGTAI_EVAL_EXTRA_TOML=$'[search]\nrrf_k = 600\n' \
 ```
 
 ②`--warmup-secs <N>` 播种后以 8 个均匀样本轮询 `GET /api/graph` 汇总边数（5s 间隔，连续两个间隔持平 = converged，或 N 秒上限 timeout，两态都继续评测）——图路实验（依赖 link pass 产边）配短调度 dream 时才有意义；③播种/异质化并发 8，打分循环保持串行（recency 回写时序性，跨臂可比性要求打分序列可复现）；④`[llm.chat] enable_thinking = false` 关思考提速（omlx Qwen3 系实测 10×+）——eval LLM 臂（查询改写 / dream / 图路产边 / QA 生成与判分都吃 chat）经同款 env 注入整段，与 `--data-dir`/`--warmup-secs` 组合即 LLM 臂工作流。
+
+**PG 形态评测（`--pg-dsn`，2026-11-25）**：临时 serve 起在 postgres 后端（dsn 原样透传、`max_pool = 2`、`bm25_backend` 缺省 pg_search 主路径——逃生舱臂不经 `LINGTAI_EVAL_EXTRA_TOML` 配 `[storage.postgres]`，会整表替换丢 dsn）；与 `--data-dir` 互斥（sqlite 目录语义不并存）。**空库起步铁律**：每次评测要求空库（非空即明确报错——ids 播种序无法从非空库恢复），多臂对比每臂独立 database（`CREATE DATABASE lingtai_eval_arm1/arm2 …`，与 sqlite 的 `cp -r` 副本同语义——recency 回写互污）；M20 advisory lock 是实例级：评测期间该 PG 实例上不得有其他 lingtai serve（跨 database 也互斥 fail-fast）。生产日志评测集的 PG 克隆示例（dev-pipeline 数据，端点按环境换）：
+
+```bash
+docker exec lingtai-pg17-all psql -U lingtai -d postgres -c "CREATE DATABASE lingtai_eval"
+LINGTAI_EVAL_EXTRA_TOML=$'[llm.embedding]\nbase_url = "http://127.0.0.1:8002/v1"\nmodel = "bge-m3-mlx-8bit"\napi_key = "…"\n' \
+  lingtai eval --dataset-file /tmp/devqa-m43.json --pg-dsn postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_eval --json
+```
 
 **外部基准数据集（M19，`--dataset-file`）**：LOCOMO / LongMemEval 形态——检索质量首次有外部锚点：synth 套件是构造数据、考相对回归；公开基准的读数可与论文/他人方案横比。schema：`{"memories":[{"id","title?","body","tags?"}],"queries":[{"q","gold":[memory-id],"subset?","answer?"}]}`（重复 id / 悬空 gold / 空 gold / 坏 JSON 确定性带位置报错，非法数据不进管线；subset 缺省 `all`，自定义子集名只计入 `all` 分列——词法/改写二分是 synth 专属构造）。与 `--suite` 互斥，缺省两不给 = synth。转换脚本离线一次性（转换器零网络；LOCOMO 取官方 `data/locomo10.json`——GitHub `snap-research/locomo`，QA evidence → gold 不造假、category → subset 官方代码消歧；LongMemEval 取 HF `xiaowu0162/longmemeval-cleaned` 的 oracle 版，gold 优先轮级 `has_answer: true` 证据、退化整会话轮）：
 
