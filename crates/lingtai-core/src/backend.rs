@@ -11,8 +11,8 @@
 use std::path::Path;
 
 use crate::model::{
-    CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
-    TranscriptRecord,
+    CoreError, HandoffRecord, HandoffStatus, Memory, MemoryStatus, MemoryType, NewEvent,
+    NewHandoff, NewMemory, NewTranscript, TranscriptRecord,
 };
 
 /// 版本链行：`(version_no, actor, reason, at)`（reason 可空）。
@@ -594,6 +594,116 @@ pub(crate) fn ensure_edge_scopes(
     Ok(())
 }
 
+// ---- M46：handoffs 交接单共用校验（两后端同口径，ensure_edge_input 先例） ----
+
+/// 机器/代理身份的"视为相同"判定（M46 同工作位判定原语）：两侧相等 →
+/// 相同；任一侧 `None`（未声明）→ 视为相同（放行判定从严只能靠两侧
+/// **同时在场且不等**才能证明"确实换了工作位"）。
+pub(crate) fn handoff_identity_eq(a: &Option<String>, b: &Option<String>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x == y,
+        _ => true,
+    }
+}
+
+/// username 形态白名单（M46 redirect 面）：`^[a-z0-9][a-z0-9_-]{0,31}$`
+/// ——小写字母/数字开头，可含连字符与下划线，至多 32 字符。与 serve
+/// `auth::valid_username` 逐字同口径（依赖方向 serve → core，core 不能
+/// 反向引用，故此处收口 DAO 面校验的副本；serve 面另有同形测试矩阵）。
+pub(crate) fn valid_username_shape(u: &str) -> bool {
+    let mut chars = u.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit() => {}
+        _ => return false,
+    }
+    let mut len = 1usize;
+    for c in chars {
+        if !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_') {
+            return false;
+        }
+        len += 1;
+        if len > 32 {
+            return false;
+        }
+    }
+    true
+}
+
+/// `create_handoff` 写入入参校验（M46，两后端共用等价口径）。同函数内
+/// 收口（全部 [`CoreError::Invalid`]）：
+/// - from/to 身份非空（serve 鉴权面填装，防御直连的空身份行）；
+/// - **同工作位拒绝**：`from_user == to_user` 且 machine/agent 均未
+///   "明确换新"（[`handoff_identity_eq`]）——同人跨机/跨代理才可交接；
+/// - `note` 须为对象且四键齐（state/decisions/next_steps/pitfalls；
+///   键值形态不校验——空串合法，交由 serve 产出面把关）；
+/// - `session_refs` 须为数组，每项 machine/session_id 非空白字符串
+///   （放行查询的命中键）；空数组合法（无会话授权的纯交接）；
+/// - `docs` 须为数组，每项 name 非空白字符串（path/content 可缺省）；
+///   空数组合法。
+pub(crate) fn ensure_handoff_input(h: &NewHandoff) -> Result<(), CoreError> {
+    if h.from_user.trim().is_empty() {
+        return Err(CoreError::Invalid(
+            "handoff from_user must not be empty".to_string(),
+        ));
+    }
+    if h.to_user.trim().is_empty() {
+        return Err(CoreError::Invalid(
+            "handoff to_user must not be empty".to_string(),
+        ));
+    }
+    if h.from_user == h.to_user
+        && handoff_identity_eq(&h.from_machine, &h.to_machine)
+        && handoff_identity_eq(&h.from_agent, &h.to_agent)
+    {
+        return Err(CoreError::Invalid(format!(
+            "handoff 同工作位拒绝：from/to 均为 {:?} 且 machine/agent 未明确换新\
+             （跨用户或同人跨机/跨代理才可交接）",
+            h.from_user
+        )));
+    }
+    if !h.note.is_object() {
+        return Err(CoreError::Invalid(
+            "handoff note 须为对象（{state, decisions, next_steps, pitfalls} 四键齐）".to_string(),
+        ));
+    }
+    for key in ["state", "decisions", "next_steps", "pitfalls"] {
+        if h.note.get(key).is_none() {
+            return Err(CoreError::Invalid(format!(
+                "handoff note 缺键 {key:?}（四键 state/decisions/next_steps/pitfalls 须齐）"
+            )));
+        }
+    }
+    let refs = h.session_refs.as_array().ok_or_else(|| {
+        CoreError::Invalid("handoff session_refs 须为数组（[{machine, session_id}]）".to_string())
+    })?;
+    for (i, r) in refs.iter().enumerate() {
+        let machine = r.get("machine").and_then(serde_json::Value::as_str);
+        let session_id = r.get("session_id").and_then(serde_json::Value::as_str);
+        if machine.map(str::trim).unwrap_or("").is_empty() {
+            return Err(CoreError::Invalid(format!(
+                "handoff session_refs[{i}] machine 须为非空白字符串"
+            )));
+        }
+        if session_id.map(str::trim).unwrap_or("").is_empty() {
+            return Err(CoreError::Invalid(format!(
+                "handoff session_refs[{i}] session_id 须为非空白字符串"
+            )));
+        }
+    }
+    let docs = h.docs.as_array().ok_or_else(|| {
+        CoreError::Invalid("handoff docs 须为数组（[{name, path?, content}]）".to_string())
+    })?;
+    for (i, d) in docs.iter().enumerate() {
+        let name = d.get("name").and_then(serde_json::Value::as_str);
+        if name.map(str::trim).unwrap_or("").is_empty() {
+            return Err(CoreError::Invalid(format!(
+                "handoff docs[{i}] name 须为非空白字符串（path/content 可缺省）"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// 存储后端（M3：SQLite 内置缺省 / PG 团队部署约定）。
 ///
 /// 语义约定随方法逐字保留自 SQLite 版：ID 小写 ULID；时间戳 RFC3339 UTC
@@ -948,6 +1058,84 @@ pub trait StoreBackend: Send + Sync {
     /// 空集。`/review` 自动批准观测段（`memories.approved` 回放）的读取口；
     /// payload 解码失败（历史脏行）按错误上抛（fail-closed，不静默截断）。
     async fn list_events_by_kind(&self, kind: &str, limit: u32) -> anyhow::Result<Vec<Event>>;
+
+    // ---- M46：handoffs 交接单 DAO（跨用户会话交接通道；两后端同形） ----
+
+    /// 建交接单（M46）：id（小写 ULID）与 `created_at` 服务端生成；初态
+    /// `pending`。写入校验 [`ensure_handoff_input`]（同工作位 / note 四键
+    /// 齐 / session_refs 与 docs 形态，全部 `CoreError::Invalid`——serve
+    /// 面转 400）；`parent_handoff_id` 有值时目标行必须在场（悬空 →
+    /// `Invalid`）。身份非空校验同在（serve 鉴权面填装，防御直连）。
+    async fn create_handoff(&self, h: &NewHandoff) -> anyhow::Result<HandoffRecord>;
+
+    /// 按 id 原样读取交接单；未命中 → `None`。JSON 列解析失败（历史脏行
+    /// / 手工改动）→ `CoreError::Invalid`（数据损坏显式化，row_to_memory
+    /// 同先例）。
+    async fn get_handoff(&self, id: &str) -> anyhow::Result<Option<HandoffRecord>>;
+
+    /// 某用户的交接单列表（M46）：`direction` = `"in"`（收件箱，
+    /// `to_user = user`）| `"out"`（发件箱，`from_user = user`）| `"all"`
+    /// （两向并集）；其他值 → `CoreError::Invalid`。`statuses` 为状态
+    /// 过滤集（空切片 = 不过滤）。确定性排序 `created_at DESC, id ASC`
+    /// （最新在前，两后端同形——`list_recent_events` 同先例）。超管全量
+    /// 走 [`StoreBackend::list_handoffs_all`]，不在本方法加旁路。
+    async fn list_handoffs(
+        &self,
+        user: &str,
+        direction: &str,
+        statuses: &[HandoffStatus],
+    ) -> anyhow::Result<Vec<HandoffRecord>>;
+
+    /// 全量交接单列表（M46 超管面）：无 user 过滤，`statuses` 语义同
+    /// [`StoreBackend::list_handoffs`]（空切片 = 不过滤）；排序同形。
+    /// 调用方（serve）负责超管鉴权——DAO 不做权限判定。
+    async fn list_handoffs_all(
+        &self,
+        statuses: &[HandoffStatus],
+    ) -> anyhow::Result<Vec<HandoffRecord>>;
+
+    /// 状态机转移（M46）：`pending → accepted → done` 与
+    /// `pending/accepted → cancelled` 之外一律 `CoreError::Invalid`
+    /// （含同态重复与终态再动；serve 面转 409）。行不存在 →
+    /// `CoreError::NotFound`。`accepted` 封 `accepted_at`、
+    /// `done`/`cancelled` 封 `closed_at`（时间戳为转移时刻，服务端生成
+    /// ——客户端不可声明）；终态列一次性写入不随读刷新。条件 UPDATE
+    /// 原子判定（`WHERE status = 转移前值`——并发侧写命中 0 行同样按
+    /// `Invalid` 拒绝，内存 set_status 的 archived 守卫同思路）。
+    /// `actor` 为调用方身份（serve 鉴权后传入）；底账表无 actor 列，
+    /// 本层不落库（审计面由 serve 的事件流决定）。
+    async fn set_handoff_status(
+        &self,
+        id: &str,
+        to: HandoffStatus,
+        actor: &str,
+    ) -> anyhow::Result<HandoffRecord>;
+
+    /// 重定向（M46）：改派受赠人——仅 `pending`/`accepted` 可改（终态 →
+    /// `Invalid`）；行不存在 → `CoreError::NotFound`。`new_to_user` 过
+    /// username 形态白名单（[`valid_username_shape`]，非法 → `Invalid`）；
+    /// 改写 `to_user` 并**清空** `to_machine`/`to_agent`（原受赠人的机器
+    /// /代理提示对新受赠人不再成立）。`actor` 同
+    /// [`StoreBackend::set_handoff_status`]（不落库）。
+    async fn redirect_handoff(
+        &self,
+        id: &str,
+        new_to_user: &str,
+        actor: &str,
+    ) -> anyhow::Result<HandoffRecord>;
+
+    /// 会话放行查询（M46，Task 5 交接通道的判权原语）：存在**活跃单**
+    /// （pending/accepted）满足 `to_user = to_user` 且
+    /// `from_user = row_owner` 且 `session_refs` 中某项的
+    /// `{machine, session_id}` 与入参命中 → true。单条 EXISTS 谓词，
+    /// 只读无副作用。
+    async fn handoff_reachable(
+        &self,
+        to_user: &str,
+        row_owner: &str,
+        machine: &str,
+        session_id: &str,
+    ) -> anyhow::Result<bool>;
 
     /// scope ACL 全量列表（M9-T2，只读），按 `(scope, user)` 升序——两后端
     /// 同形（确定性排序，`GET /api/acl` 与 UI `/acl` 列表、serve 侧

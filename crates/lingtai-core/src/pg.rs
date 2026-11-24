@@ -45,8 +45,8 @@ use crate::backend::{
 };
 use crate::index::{MemFilter, SearchHit};
 use crate::model::{
-    CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
-    TranscriptRecord,
+    CoreError, HandoffRecord, HandoffStatus, Memory, MemoryStatus, MemoryType, NewEvent,
+    NewHandoff, NewMemory, NewTranscript, TranscriptRecord,
 };
 use crate::sqlite::{SnapshotRow, illegal_archived_msg, memory_snapshot_json, new_ulid};
 
@@ -2787,6 +2787,74 @@ impl StoreBackend for PgStore {
                 .then_with(|| a.id.cmp(&b.id))
         });
         Ok(Some(hits))
+    }
+
+    // ---- M46：handoffs 交接单 DAO —— Task 1 编译占位，Task 2 落 PG 实现 ----
+    //
+    // Task 1（M46，sqlite 侧）给 [`StoreBackend`] 扩了 7 个交接单方法且
+    // 沿 M15/M21 先例**无默认实现**（漏报编译期失败教义）；PG 同形实现 +
+    // v13 迁移（schema_migrations 记账 + `to_regclass` 探针自愈）+ 双后端
+    // 等价测试由 M46 Task 2 落地。todo!() 是显式未实现哨兵：命中即炸，
+    // 不留静默错误返回的窗口（PG 部署在 Task 2 前不可达 handoff 面——
+    // serve 路由同为后续 task 接线）。
+
+    /// M46 Task 2 接手：PG 建交接单（sqlite 同形）。
+    async fn create_handoff(&self, _h: &NewHandoff) -> anyhow::Result<HandoffRecord> {
+        todo!("M46 Task 2: PG handoffs create（sqlite 同形）")
+    }
+
+    /// M46 Task 2 接手：PG 按 id 读交接单。
+    async fn get_handoff(&self, _id: &str) -> anyhow::Result<Option<HandoffRecord>> {
+        todo!("M46 Task 2: PG handoffs get（sqlite 同形）")
+    }
+
+    /// M46 Task 2 接手：PG 用户向交接单列表。
+    async fn list_handoffs(
+        &self,
+        _user: &str,
+        _direction: &str,
+        _statuses: &[HandoffStatus],
+    ) -> anyhow::Result<Vec<HandoffRecord>> {
+        todo!("M46 Task 2: PG handoffs list（sqlite 同形）")
+    }
+
+    /// M46 Task 2 接手：PG 全量交接单列表（超管面）。
+    async fn list_handoffs_all(
+        &self,
+        _statuses: &[HandoffStatus],
+    ) -> anyhow::Result<Vec<HandoffRecord>> {
+        todo!("M46 Task 2: PG handoffs list_all（sqlite 同形）")
+    }
+
+    /// M46 Task 2 接手：PG 状态机转移。
+    async fn set_handoff_status(
+        &self,
+        _id: &str,
+        _to: HandoffStatus,
+        _actor: &str,
+    ) -> anyhow::Result<HandoffRecord> {
+        todo!("M46 Task 2: PG handoffs set_status（sqlite 同形）")
+    }
+
+    /// M46 Task 2 接手：PG 重定向。
+    async fn redirect_handoff(
+        &self,
+        _id: &str,
+        _new_to_user: &str,
+        _actor: &str,
+    ) -> anyhow::Result<HandoffRecord> {
+        todo!("M46 Task 2: PG handoffs redirect（sqlite 同形）")
+    }
+
+    /// M46 Task 2 接手：PG 会话放行查询（Task 5 判权原语）。
+    async fn handoff_reachable(
+        &self,
+        _to_user: &str,
+        _row_owner: &str,
+        _machine: &str,
+        _session_id: &str,
+    ) -> anyhow::Result<bool> {
+        todo!("M46 Task 2: PG handoff_reachable（sqlite 同形）")
     }
 }
 

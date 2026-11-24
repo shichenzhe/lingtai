@@ -212,6 +212,96 @@ pub struct NewEvent {
     pub payload: serde_json::Value,
 }
 
+// ---- M46：handoffs 交接单（跨用户会话交接通道） ----
+
+/// 交接单状态（M46）：`pending`（待受赠人接手）→ `accepted`（已接手）
+/// → `done`（完成收权）；`pending`/`accepted` 亦可 → `cancelled`（撤单）。
+/// 状态机在 [`crate::backend::StoreBackend::set_handoff_status`] 收口：
+/// 其余转移（含同态重复、终态再动）一律拒绝。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffStatus {
+    /// 待接手（初态）。
+    Pending,
+    /// 已接手，工作中。
+    Accepted,
+    /// 完成收权（终态）。
+    Done,
+    /// 撤单（终态）。
+    Cancelled,
+}
+
+impl HandoffStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HandoffStatus::Pending => "pending",
+            HandoffStatus::Accepted => "accepted",
+            HandoffStatus::Done => "done",
+            HandoffStatus::Cancelled => "cancelled",
+        }
+    }
+
+    /// 精确等值四态解析（配对 [`HandoffStatus::as_str`]）；未知值 →
+    /// `None`（DAO 读面把 `None` 映射为数据损坏 `Invalid`，tags/sources
+    /// JSON 同先例）。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "pending" => Some(HandoffStatus::Pending),
+            "accepted" => Some(HandoffStatus::Accepted),
+            "done" => Some(HandoffStatus::Done),
+            "cancelled" => Some(HandoffStatus::Cancelled),
+            _ => None,
+        }
+    }
+}
+
+/// 待写入的交接单（M46）。id / created_at 由存储层生成（小写 ULID +
+/// RFC3339 纳秒定宽）；`from_*` / `to_*` 身份由 serve 鉴权面填装（发起人
+/// 为呈递 token 身份，受赠人来自请求体）。JSON 列以 serde_json 序列化
+/// TEXT 存储：
+/// - `note`：交接说明，四键齐 `{state, decisions, next_steps, pitfalls}`；
+/// - `docs`：随单文档 `[{name, path?, content}]`（每项 name 非空）；
+/// - `memory_snapshots`：随单记忆快照（形态由 serve 产出面定）；
+/// - `session_refs`：授权会话引用 `[{machine, session_id}]`（每项两键
+///   非空——`handoff_reachable` 放行查询的命中键）。
+#[derive(Debug, Clone)]
+pub struct NewHandoff {
+    pub from_user: String,
+    pub from_machine: Option<String>,
+    pub from_agent: Option<String>,
+    pub to_user: String,
+    pub to_machine: Option<String>,
+    pub to_agent: Option<String>,
+    pub note: serde_json::Value,
+    pub docs: serde_json::Value,
+    pub memory_snapshots: serde_json::Value,
+    pub session_refs: serde_json::Value,
+    /// 父交接单（续交链）；悬空引用在建单面拒绝。
+    pub parent_handoff_id: Option<String>,
+}
+
+/// 已持久化的交接单（M46）。`status`/时间戳由存储层维护：accepted 封
+/// `accepted_at`、done/cancelled 封 `closed_at`（终态时间戳一次性，不
+/// 随读刷新）。
+#[derive(Debug, Clone)]
+pub struct HandoffRecord {
+    pub id: String,
+    pub from_user: String,
+    pub from_machine: Option<String>,
+    pub from_agent: Option<String>,
+    pub to_user: String,
+    pub to_machine: Option<String>,
+    pub to_agent: Option<String>,
+    pub note: serde_json::Value,
+    pub docs: serde_json::Value,
+    pub memory_snapshots: serde_json::Value,
+    pub session_refs: serde_json::Value,
+    pub parent_handoff_id: Option<String>,
+    pub status: HandoffStatus,
+    pub created_at: String,
+    pub accepted_at: Option<String>,
+    pub closed_at: Option<String>,
+}
+
 /// lingtai-core 统一错误类型。
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
