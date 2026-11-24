@@ -9730,10 +9730,18 @@ mod dual_tests {
     }
 
     /// M16 F4（task-A review）：pg_search 扩展缺失分支的容器级锚定——
-    /// 15432（pgvector 镜像：vector 在、pg_search 控制文件不存在）+
+    /// 原 15432（pgvector 镜像：vector 在、pg_search 控制文件不存在）+
     /// 缺省 `Bm25Backend::PgSearch` connect → 三形态部署指引文案报错
     /// （不静默回退）。镜像 R-M3-3 vector 用例；错误发生在 migrate 之前，
     /// 不对共享库留任何副作用。
+    ///
+    /// 2026-11-24 布局修订（单容器三库 @15436）：环境守卫**前置到 connect
+    /// 之前**——先经维护库（`postgres` 库）独立连接查 `pg_available_extensions`
+    /// 再决定跳过。原实现 connect 成功后才查，在 pg_search 全局可用的实例
+    /// （lingtai-pg17-all 三合一）上会以 PgSearch 模式完成整套迁移，把
+    /// `idx_memories_bm25` 留在 tantivy 逃生舱库（lingtai_tantivy）里，
+    /// 污染 `pgsearch_index_created_and_self_heals` 尾段的「逃生舱不建
+    /// 索引」对照断言（实测假红）。前置探测不触业务库，跳过即零副作用。
     #[tokio::test]
     async fn pg_connect_fails_without_pg_search_extension() {
         let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
@@ -9741,23 +9749,32 @@ mod dual_tests {
             return;
         };
         let _g = PG_GUARD.lock().await;
-        let err = match PgStore::connect(&dsn, 2, Bm25Backend::PgSearch).await {
-            // 环境本身带 pg_search（如误指 paradedb 镜像）则该分支不可复现，
-            // 如实跳过——用例只在「vector 在、pg_search 缺」的服务端生效。
-            Ok(s) => {
+        // 前置环境守卫：维护库连接探测 pg_search 可用性（不触业务库——
+        // 单容器三库布局下 tantivy 库不容 PgSearch 模式 connect 副作用）。
+        {
+            let admin = match dsn.rfind('/') {
+                Some(i) => format!("{}/postgres", &dsn[..i]),
+                None => panic!("LINGTAI_TEST_PG_DSN 非预期 URL 形：{dsn}"),
+            };
+            if let Ok(pool) = sqlx::PgPool::connect(&admin).await {
                 let has: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM pg_available_extensions WHERE name = 'pg_search'",
                 )
-                .fetch_one(&s.pool)
+                .fetch_one(&pool)
                 .await
                 .unwrap_or(0);
                 if has > 0 {
-                    eprintln!("skip-warn: 测试服务端自带 pg_search，缺失分支不可复现");
+                    eprintln!(
+                        "skip-warn: 测试服务端自带 pg_search（pg17-all 三合一布局），\
+                         缺失分支不可复现且不做污染性 connect"
+                    );
                     return;
                 }
-                panic!("无 pg_search 扩展的库在缺省模式下必须 connect 报错");
             }
+        }
+        let err = match PgStore::connect(&dsn, 2, Bm25Backend::PgSearch).await {
             Err(e) => e,
+            Ok(_) => panic!("无 pg_search 扩展的库在缺省模式下必须 connect 报错"),
         };
         let msg = format!("{err:#}");
         assert!(
