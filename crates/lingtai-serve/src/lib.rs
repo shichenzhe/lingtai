@@ -682,7 +682,8 @@ fn validate_search_edge_weight_floor(cfg: &ServeConfig) -> anyhow::Result<()> {
 fn validate_search_mmr_lambda(cfg: &ServeConfig) -> anyhow::Result<()> {
     let l = cfg.search.mmr_lambda;
     anyhow::ensure!(
-        !(l < 0.0 || l > 1.0 || l.is_nan()),
+        // RangeInclusive::contains 对 NaN 天然不命中（PartialOrd）——ensure 照常触发
+        (0.0..=1.0).contains(&l),
         "[search] mmr_lambda = {l} 非法：值域 [0,1]\
          （0 = 关闭缺省；λ = 相关度 vs 多样性权衡（两项均 cosine），\
          1 = 纯语义相关序）；负值/超一/NaN 属配置错误，请修正后重启"
