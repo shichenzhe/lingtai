@@ -79,8 +79,17 @@ pub struct MemSearchResponse {
     /// 检索命中（至多 20 条，形状/排序与 M47 前逐项一致）。
     pub hits: Vec<MemoryDto>,
     /// 实体图谱独立上下文块（空集 → 键缺席；见类型注）。
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub graph_hits: Vec<GraphHitDto>,
+    ///
+    /// **Option 形态是 schema requiredness 语义**（M47 T3 review Med）：
+    /// rmcp 0.6.4 从返回类型自动生成 tools/list 的 `outputSchema`，
+    /// schemars 对非 Option 字段一律标 required——`skip_serializing_if`
+    /// 不影响 schema。非 Option 时 disabled/无匹配/无锚态的实例是
+    /// `{"hits":[...]}`（无 graph_hits 键）而 schema 声明 required，
+    /// 严格做 structuredContent schema 校验的 MCP 客户端会在缺省部署
+    /// 的每次 mem_search 上判违例。`Option`（+ `default`）即标非
+    /// required；实例面 None 与空集路径同语义（内部逻辑零变）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_hits: Option<Vec<GraphHitDto>>,
 }
 
 /// 新增记忆请求（`mem_add` 工具与 `MemoryBackend::add` 的入参契约）。

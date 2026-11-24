@@ -1816,7 +1816,7 @@ async fn direct_search_graph_hits_three_states() {
         .search("postgresql", None, Some("personal:hjx".into()))
         .await
         .unwrap();
-    assert!(out.graph_hits.is_empty(), "disabled 恒空图");
+    assert!(out.graph_hits.is_none(), "disabled 恒空图（键缺席语义）");
 
     // 态二：enabled 无匹配——空图
     lt.set_entity_graph_query(true, 1);
@@ -1824,7 +1824,7 @@ async fn direct_search_graph_hits_three_states() {
         .search("zzz不匹配", None, Some("personal:hjx".into()))
         .await
         .unwrap();
-    assert!(out.graph_hits.is_empty());
+    assert!(out.graph_hits.is_none(), "无匹配空图（None）");
 
     // 态三：enabled 有匹配——线性化五字段（src_status=pending 如实）
     let out = b
@@ -1833,19 +1833,19 @@ async fn direct_search_graph_hits_three_states() {
         .unwrap();
     assert_eq!(
         out.graph_hits,
-        vec![GraphHitDto {
+        Some(vec![GraphHitDto {
             src_name: "lingtai".into(),
             predicate: "依赖".into(),
             dst_name: "postgresql".into(),
             source_memory_id: m.id.clone(),
             src_status: "pending".into(),
-        }],
+        }]),
         "整 token 含实体名（token⊃name）+ 五字段全形"
     );
 
     // scope 锚定：无 scope / 前缀星 / team → 空图（R-M47-5）
     for scope in [None, Some("personal:hjx*".into()), Some("team:eng".into())] {
         let out = b.search("postgresql", None, scope).await.unwrap();
-        assert!(out.graph_hits.is_empty(), "无锚/前缀星/team 空图");
+        assert!(out.graph_hits.is_none(), "无锚/前缀星/team 空图（None）");
     }
 }

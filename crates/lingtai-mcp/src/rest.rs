@@ -531,14 +531,15 @@ impl MemoryBackend for RestBackend {
     ) -> Result<MemSearchResponse> {
         // M47 T3：graph_hits 由 serve 端算（配置在服务端），本面纯中继
         // REST `/api/search` 的 additive 键——键缺席（旧服务端/disabled/
-        // 无锚/无匹配）解码为空集，mem_search wire 同态缺席。
+        // 无锚/无匹配）解码为空集，mem_search wire 同态缺席。空 → None
+        // （review Med）：实例键缺席与 outputSchema 非 required 声明一致。
         let resp = self
             .search_fetch_graded(query, type_.as_deref(), scope.as_deref(), 20)
             .await
             .map_err(Into::<anyhow::Error>::into)?;
         Ok(MemSearchResponse {
             hits: resp.hits,
-            graph_hits: resp.graph_hits,
+            graph_hits: (!resp.graph_hits.is_empty()).then_some(resp.graph_hits),
         })
     }
 

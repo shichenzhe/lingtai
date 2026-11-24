@@ -1499,16 +1499,14 @@ async fn rest_search_relays_graph_hits_additive() {
         .await
         .unwrap();
     assert_eq!(out.hits.len(), 1);
-    assert_eq!(out.graph_hits.len(), 1, "服务端键中继");
-    assert_eq!(out.graph_hits[0].src_name, "lingtai");
-    assert_eq!(out.graph_hits[0].predicate, "依赖");
-    assert_eq!(out.graph_hits[0].dst_name, "postgresql");
-    assert_eq!(out.graph_hits[0].src_status, "active");
+    let gh = out.graph_hits.as_ref().expect("服务端键中继");
+    assert_eq!(gh.len(), 1);
+    assert_eq!(gh[0].src_name, "lingtai");
+    assert_eq!(gh[0].predicate, "依赖");
+    assert_eq!(gh[0].dst_name, "postgresql");
+    assert_eq!(gh[0].src_status, "active");
 
     let out = b.search("nomatch", None, None).await.unwrap();
     assert!(out.hits.is_empty());
-    assert!(
-        out.graph_hits.is_empty(),
-        "键缺席 → 空集（additive 不破旧）"
-    );
+    assert!(out.graph_hits.is_none(), "键缺席 → None（additive 不破旧）");
 }

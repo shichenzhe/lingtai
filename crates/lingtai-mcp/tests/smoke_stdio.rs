@@ -65,6 +65,31 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
         "mem_search 不得残留 type_ 参数: {search_s}"
     );
     assert!(search_s["properties"].get("scope").is_some());
+    // M47 T3 review Med：mem_search 的 outputSchema requiredness——
+    // rmcp 从返回类型自动生成（schemars），graph_hits 须为**非 required**
+    // 的 Option 形态（disabled/无匹配/无锚态实例键缺席不违自家 schema，
+    // 严格 structuredContent 校验的 MCP 客户端不判违例）；hits 恒 required。
+    let search_tool = tools.tools.iter().find(|t| t.name == "mem_search").unwrap();
+    let out_schema = serde_json::to_value(
+        search_tool
+            .output_schema
+            .as_ref()
+            .expect("mem_search outputSchema 在场（rmcp 返回类型生成）"),
+    )
+    .unwrap();
+    let required = out_schema["required"].as_array().expect("required 数组");
+    assert!(
+        required.iter().any(|r| r == "hits"),
+        "hits 恒 required: {out_schema}"
+    );
+    assert!(
+        !required.iter().any(|r| r == "graph_hits"),
+        "graph_hits 非 required（缺省态键缺席不违例）: {out_schema}"
+    );
+    assert!(
+        out_schema["properties"]["graph_hits"].is_object(),
+        "graph_hits 属性在场（可选键）: {out_schema}"
+    );
     // mem_source 入参契约：{id: string}（记忆 id）
     let source_s = schema_of("mem_source");
     assert!(

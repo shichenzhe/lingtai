@@ -214,9 +214,11 @@ impl MemoryBackend for DirectBackend {
                     .collect(),
                 None => Vec::new(),
             };
+        // 空 → None（M47 T3 review Med）：键缺席实例与 outputSchema 的
+        // 非 required 声明一致（Option 形态，见 MemSearchResponse 注）
         Ok(MemSearchResponse {
             hits: out,
-            graph_hits,
+            graph_hits: (!graph_hits.is_empty()).then_some(graph_hits),
         })
     }
 
