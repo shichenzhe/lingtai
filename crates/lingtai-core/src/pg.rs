@@ -7250,6 +7250,18 @@ mod dual_tests {
                 .unwrap();
             assert_eq!(dup.len(), 1, "[{name}] 重复 id 首现去重");
 
+            // 交错重复 [A,B,A]：首现位次语义——A 首位、B 次位，第三 A
+            // 去重不重复返回（双后端同断言）
+            let il = b
+                .vectors_for(&[m1.id.clone(), m2.id.clone(), m1.id.clone()])
+                .await
+                .unwrap();
+            assert_eq!(
+                il.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+                vec![m1.id.as_str(), m2.id.as_str()],
+                "[{name}] 交错重复按首现位次去重（第三 A 不重复返回）"
+            );
+
             // 与 get_all_vectors 同 id 向量逐位一致（to_bits 逐字节锁）
             let all = b.get_all_vectors().await.unwrap();
             let all_by_id: std::collections::HashMap<&str, &[f32]> = all

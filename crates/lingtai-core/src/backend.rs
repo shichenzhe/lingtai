@@ -861,7 +861,11 @@ pub trait StoreBackend: Send + Sync {
     /// [`Self::get_all_vectors`] 同 id 条目同一存储行、同一解码路径，
     /// 逐位一致（等价换读的零漂移前提）。消费点：MMR 选择段窗内候选
     /// 向量批取（M44 §12.40 递延——每查询 O(库向量量) 全表读治成
-    /// O(窗内候选数)）。
+    /// O(窗内候选数)）。规模上限：sqlite 轨动态 IN 占位受
+    /// SQLITE_MAX_VARIABLE_NUMBER（编译缺省 999）钳制——超限集整批
+    /// 返回 Err（明确失败，不静默截断）；现消费点窗上限 =
+    /// BM25_WEIGHT_WINDOW_CAP（200）远低于界无暴露，未来直接调用方传
+    /// 大集需自行分批。PG 轨 `= ANY($1)` 数组无此界。
     async fn vectors_for(&self, ids: &[String]) -> anyhow::Result<Vec<(String, Vec<f32>)>>;
 
     /// KNN 余弦近邻（M3-3，R-M4-1 扩 filter）：`query_vec` 对库内向量取
