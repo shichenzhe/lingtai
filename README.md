@@ -97,10 +97,11 @@ PreCompact 输出契约（M7 起，2026-11 实查 code.claude.com/docs/en/hooks 
 | `lingtai index` | `--scope <SCOPE>`（缺省 `personal:default`）、`--max-lines <N>`（缺省 200） | 打印 scope 索引视图（MEMORY.md 列表文本，原文无前后缀） |
 | `lingtai export` | `--out <DIR>`（缺省 `./export`）、`--data-dir <DIR>`（缺省 `./data`）、`--with-transcripts`、`--transcript-max-chars <N>`（缺省 24000，`0` 不截断） | 直连数据目录导出 Markdown（不走 REST）；sqlite 专属——缺 `lingtai.db` 报错退出，PG 逃生舱 = pg_dump（R-M3-10）；缺省只导记忆层，`--with-transcripts` 追加 T0 原文（`transcripts/<owner>/<id>.md`） |
 | `lingtai gen` | `--target <agents-md\|cursor-rules>`（必填）、`--out <PATH>`、`--scope <SCOPE>`、`--project <SLUG>`（M44，仅 agents-md 生效，缺省 `$PWD` 目录名） | 从 active 记忆生成 Agent 规则文件（走 REST，见下节） |
-| `lingtai config` | `init` / `show` / `set <KEY> <VALUE>` | 客户端配置管理（key：`server_url`、`gateway_bind`、`memory_dir`、`watch_scope`、`default_user`、`auth_token`，写 `[client]` section；`auth_token` 在 show 输出中脱敏为尾 4 位） |
+| `lingtai config` | `init` / `show` / `set <KEY> <VALUE>` | 客户端配置管理（key：`server_url`、`gateway_bind`、`memory_dir`、`shared_cache_dir`、`watch_scope`、`default_user`、`auth_token`，写 `[client]` section；`auth_token` 在 show 输出中脱敏为尾 4 位） |
 | `lingtai doctor` | | 连通性检测：GET `/api/index` + POST `/mcp` initialize 握手（均携带已配置 token），表格输出 OK/FAIL + 后端显示一行（`x-lingtai-storage` 头，M4）+ 鉴权探测一行（M8：401 时提示配置 `LINGTAI_TOKEN`/`[client] auth_token` 或 token 被拒）；任一检查失败退出码 1 |
 | `lingtai embed` | `--batch <N>`（缺省 32）、`--config <PATH>`（全局） | 向量嵌入回填：REST 调 `POST /api/admin/embed-backfill`（服务端持有 embedder，CLI 保持远程消费方），stdout 一行摘要 |
 | `lingtai watch` | `--dir <PATH>`（缺省 `[client] memory_dir`）、`--debounce-ms <N>`（缺省 2000）、`--pull-secs <N>`（缺省 30） | auto memory 目录跨机双向同步（走 REST，见下节） |
+| `lingtai pull` | `--out <PATH>`（缺省 `[client] shared_cache_dir`，再缺省 `~/.lingtai/shared-cache`） | 共享记忆 OKF 文件树拉取（离线检索兜底，spec 2026-11-24）：REST 拉全部可见 active 记忆，过滤 `personal:` 前缀后按 scope-first 树落盘（两级 MEMORY.md 索引 + manifest.toml 快照元信息）；`lt:profile:` 画像单键渲染 `profile.md`；原子落盘（临时目录 rename 换入，失败不产生半树）；非空无 manifest 的目录拒绝 |
 | `lingtai import` | `<AGENT>`（必填）、`--path <ROOT>`（覆盖默认扫描根）、`--since <RFC3339>`（mtime 过滤）、`--limit <N>`、`--dry-run`（零请求只打印摘要）、`--config <PATH>`（全局） | Agent session 历史导入（多 Agent 采集，走 REST `POST /api/capture`）：切段/脱敏/时间保真由 lingtai-ingest 公共层统一施加，幂等可重放（同键 exact 替换无版本污染）；stdout 一行摘要（会话/段/请求/跳过/脱敏命中/at 范围）。已实现 7 家：`claude-code` / `pi` / `opencode` / `codex` / `gemini-cli` / `cursor` / `trae`；`qoder` / `qwen-office` / `doubao-work` / `workbuddy` / `deepseek-harness` 暂未支持（等待格式样本，非零退出指路） |
 | `lingtai eval` | `--suite <NAME>`（缺省 `synth-zh-100`；与 `--dataset-file` 互斥）、`--dataset-file <PATH>`（M19 外部基准数据集 JSON，见「检索质量评测」节）、`--k <LIST>`（逗号分隔，缺省 `5,20`）、`--embedding-url <URL>` + `--embedding-model <M>`（成对可选）、`--json`、`--seed <N>`（缺省 42）、`--adopt <N>`（缺省 0；M17 采纳注入——gold 前 N 条 GET 触访问时间戳，recency A/B 度量用）、`--data-dir <PATH>`（M28 预热库跨臂复用，见「eval 执行效率」段）、`--warmup-secs <N>`（缺省 0；M28 图边集收敛等待上限秒）、`--qa-judge`（M29 LLM-as-judge QA 评测层：检索 top-5 上下文 → chat 生成 → judge 0/1 打分；需数据集 queries 带 answer + env 的 `[llm.chat]` 段，见「QA-judge 评测层」节）；env `LINGTAI_EVAL_EXTRA_TOML`（可选，追加进临时 serve 配置——调优 A/B 用，LLM 臂 `[llm.chat]` 注入同此） | 检索质量评测：自起临时 serve（tempdir + 随机端口 + 结束全清，sqlite 态，不碰真实库），seeded 确定性数据集（词法簇 + 改写簇，跨 scope 播种）或外部基准数据集（LOCOMO/LongMemEval 转换产物），输出 recall@k / MRR 两子集分列表格或 JSON（见「检索质量评测」节） |
 
@@ -144,6 +145,16 @@ lingtai watch --dir /path/to/dir --debounce-ms 2000 --pull-secs 30
 - **守护行为**：启动先做一次全量对齐（**先 pull 后 push**——pull 自带时间仲裁，离线机器的旧文件不会在仲裁前盲推覆盖服务端较新内容；本地较新的内容随后由 push 扫描推上去，与 watcher 注册无缝衔接）；此后文件变更经 notify 防抖（`--debounce-ms`）触发 push，每 `--pull-secs` 秒 pull 一轮服务端更新。单次 push/pull 失败仅 warn，下一轮重试。
 - **删除不传播**：本地删文件不会删服务端条目（记忆"只翻转不删除"的既有语义；不再需要的条目走审核端点置 archived）。同理，条目被审核置 archived 后，对应文件的后续编辑不会自动生效（upsert 保持条目 archived 状态、pull 只拉 active——保持人工归档决定，需要恢复走审核端点/回滚）。
 - **写入门禁交互（M12）**：服务端配 `[governance] require_approval` 命中 `watch_scope` 时，watch push 的新条目落 `pending` 待审（响应 `status` 键如实反映）——此时 pull 拉不到该条（pull 只拉 active），文件侧与服务端暂时不一致属预期，`/review` 批准后下一轮 pull 落盘对齐。
+
+### `lingtai pull`：共享记忆 OKF 本地缓存（离线兜底）
+
+服务端在线时预热的**共享记忆本地文件副本**——`lingtai serve` 不可用时 Agent 以纯文件方式（Read/Grep）检索兜底（spec `2026-11-24-lingtai-offline-shared-cache-design.md`）。纯 REST 消费方，不直连数据目录：
+
+- **拉取面**：`GET /api/memories?status=active` 无 scope 全量（M10 行级可见谓词收口）→ 客户端过滤 `personal:` 前缀（含显式 ACL 分享面）→ 全五类 + `lt:profile:` 画像，active-only。
+- **树组织（scope-first）**：scope 段直映目录（`team:eng:proj` → `team/eng/proj/`），单条文件 `<type>/<ULID>.md`（frontmatter：id/type/scope/status/title/tags/modified_at + 尾行 `> 来源: <id>` 可回查），画像单键 `profile.md`；每 scope 一份 `MEMORY.md` 子索引（按 type 分节）+ 根 `MEMORY.md` 总索引 + `manifest.toml`（generated_at/server_url/identity/计数——副本新鲜度的唯一事实）。scope 段非法或命中保留字（五 type 名 + 三个文件名）跳过并 warn。
+- **原子与幂等**：内存组装整树 → 同父临时目录 → rename 换入；重跑即重建（服务端消失的条目本地文件随之消失——快照视图语义，区别于 watch 的"删除不传播"）；非空无 manifest 的目录报错拒绝（防误删用户文件）。
+- **watch 叠加（可选）**：`lingtai config set shared_cache_dir <DIR>` 显式配置后，`lingtai watch` 启动对齐后与每 `--pull-secs` 周期顺带刷该目录（纯单向，push 面不变）；未配置 = 零漂移。
+- **离线语义（只读兜底）**：检索走文件树；写操作 fail-fast（无本地暂存队列——离线写回传需第二套冲突仲裁，不做）；personal 面 auto memory 本就经 watch 双向同步覆盖。
 
 ### 多 Agent session 采集（`lingtai import` + `[ingest]`）
 
