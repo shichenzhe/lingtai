@@ -70,7 +70,11 @@ pub struct IngestCfg {
 
 impl Default for IngestCfg {
     fn default() -> Self {
-        Self { agents: vec![], interval_secs: 300, quiet_secs: 120 }
+        Self {
+            agents: vec![],
+            interval_secs: 300,
+            quiet_secs: 120,
+        }
     }
 }
 
@@ -504,6 +508,15 @@ pub struct SearchCfg {
     /// （[`TypeWeightsCfg`] / [`PositiveF64`]）；注入形态
     /// [`SearchCfg::type_weights`]。
     pub type_weights: Option<TypeWeightsCfg>,
+    /// MMR 多样性选择 λ（M44 T1，spec §12.21，`[search] mmr_lambda`）：
+    /// 缺省 0 = 关闭（检索路径逐字节零漂移——M12 教训：读数出来前不动
+    /// 生产缺省，评测臂经 `LINGTAI_EVAL_EXTRA_TOML` 显式开）；> 0 时
+    /// hybrid 管线在截断前对加权窗 `min(200, limit×4)` 做 MMR 选择出
+    /// limit 条（cross-topic 第二主题不再被同簇挤出 top-N）。λ = 相关度
+    /// vs 多样性权衡（1 = 纯相关原序）。值域 [0,1]：<0 / >1 / NaN 启动
+    /// 校验明确报错（[`validate_search_mmr_lambda`]）；注入形态
+    /// [`SearchCfg::mmr_lambda`]。
+    pub mmr_lambda: f64,
 }
 
 impl Default for SearchCfg {
@@ -523,6 +536,7 @@ impl Default for SearchCfg {
             query_rewrite_roads: RewriteRoads::Bm25,
             hybrid_recall: 30,
             type_weights: None,
+            mmr_lambda: 0.0,
         }
     }
 }
@@ -599,6 +613,17 @@ impl SearchCfg {
             user: t.user.map_or(1.0, |p| p.0),
         }
     }
+
+    /// MMR 多样性选择 λ 注入形态（M44 T1；钳 [0,1]——与 core
+    /// [`Lingtai::set_mmr_lambda`] 同口径；NaN → 0，`f64::clamp` 对
+    /// NaN 传播 NaN 的防御面）。
+    pub fn mmr_lambda(&self) -> f64 {
+        if self.mmr_lambda.is_finite() {
+            self.mmr_lambda.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
 }
 
 /// 图路边 weight 门槛校验（M22，spec §12.18，R-M22-2；`run()` 启动消费）：
@@ -613,6 +638,22 @@ fn validate_search_edge_weight_floor(cfg: &ServeConfig) -> anyhow::Result<()> {
         "[search] edge_weight_floor = {f} 非法：值域 [0,1]\
          （0 = 不过滤缺省；> 1 等价图路全关——合法）；负值/NaN 属配置错误，\
          请修正后重启"
+    );
+    Ok(())
+}
+
+/// MMR 多样性选择 λ 校验（M44 T1，spec §12.21；`run()` 启动消费）：值域
+/// [0,1]——0 = 关闭（缺省零漂移）、(0,1) = 相关度 vs 多样性权衡、
+/// 1 = 纯相关原序；<0 / >1 / NaN 属配置错误，启动明确报错
+/// （[`validate_search_edge_weight_floor`] 先例——文案含键名与值域指引
+/// 自助修复）。
+fn validate_search_mmr_lambda(cfg: &ServeConfig) -> anyhow::Result<()> {
+    let l = cfg.search.mmr_lambda;
+    anyhow::ensure!(
+        !(l < 0.0 || l > 1.0 || l.is_nan()),
+        "[search] mmr_lambda = {l} 非法：值域 [0,1]\
+         （0 = 关闭缺省；λ = 相关度 vs 多样性权衡，1 = 纯相关原序）；\
+         负值/超一/NaN 属配置错误，请修正后重启"
     );
     Ok(())
 }
@@ -1352,6 +1393,18 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
             "search graph edge weight floor enabled (M22): edges below floor contribute no neighbors"
         );
     }
+    // MMR 多样性选择（M44 T1，[search] mmr_lambda）：缺省 0 = 关闭
+    //（检索路径逐字节零漂移）；> 0 时 hybrid 管线在截断前对加权窗做
+    // MMR 选择（cross-topic 第二主题不再被同簇挤出 top-N）；<0 / >1 /
+    // NaN 启动校验明确报错（配置错误不得静默铁则）
+    validate_search_mmr_lambda(&cfg)?;
+    lt.set_mmr_lambda(cfg.search.mmr_lambda());
+    if cfg.search.mmr_lambda() > 0.0 {
+        tracing::info!(
+            mmr_lambda = cfg.search.mmr_lambda(),
+            "search MMR diversity enabled (M44): weighted window re-selected by maximal marginal relevance before truncation"
+        );
+    }
     // 查询改写（M17，[search] query_rewrite）：双重闸——开关开且 [llm.chat]
     // 在场才注入；chat 缺失单次 warn（配置意图未满足，能力关闭不报错）。
     wire_query_rewriter(&lt, &cfg);
@@ -2031,6 +2084,7 @@ mod tests {
                 query_rewrite_roads: RewriteRoads::Bm25,
                 hybrid_recall: 30,
                 type_weights: None,
+                mmr_lambda: 0.0,
             },
             "缺省 = 0.1/0/τ30（M12 校准落定：冻结兼容域内最优）"
         );
@@ -2193,6 +2247,53 @@ mod tests {
             format!("{err:#}").contains("vec_road_weight"),
             "vec 键 NaN 同报错"
         );
+    }
+
+    /// MMR 多样性选择 λ `[search] mmr_lambda`（M44 T1，spec §12.21）：
+    /// 缺省 0 = 关闭（检索路径逐字节零漂移）；显式覆盖生效（eval A/B 经
+    /// `LINGTAI_EVAL_EXTRA_TOML` 注入）；注入形态钳 [0,1]（与 core
+    /// [`Lingtai::set_mmr_lambda`] 同口径）；<0 / >1 / NaN 属配置错误，
+    /// 启动校验明确报错（[`validate_search_mmr_lambda`]，`run()` 消费
+    /// ——文案含键名与值域指引自助修复）。
+    #[test]
+    fn config_search_mmr_lambda_default_off_overridable_and_validated() {
+        assert_eq!(
+            ServeConfig::default().search.mmr_lambda,
+            0.0,
+            "缺省 0 = MMR 关闭（零漂移铁则）"
+        );
+        // 段缺失 → 缺省（serde(default)）
+        let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
+        assert_eq!(cfg.search.mmr_lambda(), 0.0);
+        assert!(validate_search_mmr_lambda(&cfg).is_ok());
+        // 显式覆盖（纸上验证 λ=0.7 有效零回退）
+        let cfg = parse_cfg("[search]\nmmr_lambda = 0.7\n");
+        assert_eq!(cfg.search.mmr_lambda(), 0.7);
+        assert!(validate_search_mmr_lambda(&cfg).is_ok());
+        // 边界值合法：1 = 纯相关原序
+        let cfg = parse_cfg("[search]\nmmr_lambda = 1.0\n");
+        assert_eq!(cfg.search.mmr_lambda(), 1.0);
+        assert!(validate_search_mmr_lambda(&cfg).is_ok());
+        // 注入形态钳 [0,1]（配置错误按关闭/饱和处理——防御直连面）
+        let cfg = parse_cfg("[search]\nmmr_lambda = -0.1\n");
+        assert_eq!(cfg.search.mmr_lambda(), 0.0);
+        let cfg = parse_cfg("[search]\nmmr_lambda = 1.5\n");
+        assert_eq!(cfg.search.mmr_lambda(), 1.0);
+        // <0 / >1：启动校验明确报错（文案含键名与值域，指引自助修复）
+        let cfg = parse_cfg("[search]\nmmr_lambda = -0.1\n");
+        let err = validate_search_mmr_lambda(&cfg).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("mmr_lambda"), "{msg}");
+        assert!(msg.contains("[0,1]"), "{msg}");
+        let cfg = parse_cfg("[search]\nmmr_lambda = 1.5\n");
+        let err = validate_search_mmr_lambda(&cfg).unwrap_err();
+        assert!(format!("{err:#}").contains("mmr_lambda"), "超一同报错");
+        // NaN：TOML nan 字面量可解析为 f64 NaN → 同为启动校验拦截面
+        let cfg = parse_cfg("[search]\nmmr_lambda = nan\n");
+        assert!(cfg.search.mmr_lambda.is_nan());
+        assert_eq!(cfg.search.mmr_lambda(), 0.0, "NaN 注入形态钳 0");
+        let err = validate_search_mmr_lambda(&cfg).unwrap_err();
+        assert!(format!("{err:#}").contains("mmr_lambda"), "NaN 同报错");
     }
 
     /// M27 校准三键 `[search] rerank_context` / `query_rewrite_roads` /

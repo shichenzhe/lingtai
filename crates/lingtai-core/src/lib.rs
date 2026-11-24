@@ -19,6 +19,7 @@ pub mod export;
 pub mod graph;
 pub mod index;
 pub mod llm;
+pub mod mmr;
 pub mod model;
 pub mod pg;
 pub mod reasons;
@@ -169,6 +170,15 @@ pub struct Lingtai {
     /// R-M22-2 纯门不缩放）。serve 启动注入（<0/NaN 在 serve 配置校验
     /// 面明确报错；core 侧钳 0 防御，同 [`Self::set_graph_weight`] 款）。
     edge_weight_floor: RwLock<f64>,
+    /// MMR 多样性选择 λ（M44 T1，spec §12.21，`[search] mmr_lambda`）：
+    /// 缺省 0 = 整段短路（检索路径逐字节不变——零漂移铁门）；大于 0 时
+    /// hybrid 管线尾段（rerank 后、截断前）对加权窗
+    /// （min(BM25_WEIGHT_WINDOW_CAP, limit×4)）做 MMR 选择出 limit 条
+    /// （[`mmr::select`]——相关度取窗内最大分归一的加权融合分，多样性
+    /// 取候选向量两两 cosine；cross-topic 第二主题不再被同簇挤出
+    /// top-N）。无 embedder 的纯 BM25 降级路不走该段（短路零漂移）。
+    /// serve 启动注入；core setter 钳 [0,1] 防御直连调用方。
+    mmr_lambda: RwLock<f64>,
     /// M14（spec §12.10-4）：Rewrite 重捕获的软失效联动开关，缺省 **true**
     /// （serve `[dream] invalidate_on_rewrite` 缺省一致；缺省行为变化经
     /// 用户显式批准，spec §12.10-4）。serve 启动按配置注入；capture 两面
@@ -309,6 +319,7 @@ impl Lingtai {
             hybrid_recall: RwLock::new(HYBRID_RECALL),
             graph_weight: RwLock::new(0.0),
             edge_weight_floor: RwLock::new(0.0),
+            mmr_lambda: RwLock::new(0.0),
             invalidate_on_rewrite: std::sync::atomic::AtomicBool::new(true),
             // M23：图谱查询面缺省 RelationalGraph（挂本 store——表即图，
             // 零新 SQL 零漂移；age 配置时由 open 链替换）
@@ -737,6 +748,21 @@ impl Lingtai {
     /// 调制图路贡献需 M21 图路 A/B 矩阵证据，M12 教训，R-M22-2 递延）。
     pub fn set_edge_weight_floor(&self, floor: f64) {
         *self.edge_weight_floor.write().unwrap() = floor.max(0.0);
+    }
+
+    /// 注入 MMR 多样性选择 λ（M44 T1，`[search] mmr_lambda`；缺省 0 =
+    /// 整段短路，检索路径逐字节零漂移）。钳 [0,1]：λ 语义 = 相关度 vs
+    /// 多样性权衡（1 = 纯相关原序），界外属配置错误按关闭/饱和处理；
+    /// NaN → 0（`f64::clamp` 对 NaN 传播 NaN，防御直连调用方——serve
+    /// 配置校验面对 <0 / >1 / NaN 先行明确报错，与
+    /// [`Lingtai::set_edge_weight_floor`] 同款分工）。
+    pub fn set_mmr_lambda(&self, lambda: f64) {
+        let l = if lambda.is_finite() {
+            lambda.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        *self.mmr_lambda.write().unwrap() = l;
     }
 
     /// 替换图谱查询面后端（M23，spec §12.19）：serve open 链
@@ -1416,6 +1442,68 @@ impl Lingtai {
                     Err(e) => {
                         tracing::warn!(error = %e, "rerank failed; keeping fused order")
                     }
+                }
+            }
+        }
+        // ---- M44 T1（spec §12.21）：MMR 多样性选择段（rerank 后、截断前）----
+        // 门：mmr_lambda > 0（缺省 0 整段短路——零向量读取零重排，检索
+        // 路径逐字节不变，零漂移铁门）且加权序长于 limit（否则无选择面，
+        // select 对池 ≤ k 保输入序）。本段位于 embedder 在场分支的管线
+        // 尾段——embedder 缺席/嵌入失败的纯 BM25 降级路根本不走这里
+        //（无 embedder 形态 MMR 短路零漂移）。候选窗 = 加权序前
+        // min(BM25_WEIGHT_WINDOW_CAP, limit×4) 条（4× 余量：limit 内全
+        // 同簇时窗外异簇仍可入选；上限沿 M6-B1 钳制教义）。候选向量：
+        // knn 路只回 (id, score) 不回向量，走 store 既有向量读面
+        // get_all_vectors 后内存过滤到窗（最小面选型，O(库向量量) 成本
+        // 由 λ 缺省关承担——开启属显式选型，报告论证）；读取失败仅 warn
+        // 保持加权序（rerank 失败同款铁则——多样性是序增益件非正确性
+        // 路径）。无向量行/维度漂移的候选不参与选择，落选者一律按原
+        // 加权序补尾：MMR 只重排呈现序不丢候选，截断语义仍由 limit 承担
+        let mmr_lambda = *self.mmr_lambda.read().unwrap();
+        if mmr_lambda > 0.0 && order.len() > limit {
+            let window = BM25_WEIGHT_WINDOW_CAP.min(limit.saturating_mul(4));
+            match self.store.get_all_vectors().await {
+                Ok(all) => {
+                    let vec_by_id: HashMap<String, Vec<f32>> = all
+                        .into_iter()
+                        .filter(|(_, _, v)| v.len() == qvec.len())
+                        .map(|(id, _, v)| (id, v))
+                        .collect();
+                    let cands: Vec<(String, f32, Vec<f32>)> = order
+                        .iter()
+                        .take(window)
+                        .filter_map(|id| {
+                            vec_by_id.get(id).map(|v| {
+                                (
+                                    id.clone(),
+                                    score_by_id.get(id).copied().unwrap_or(0.0),
+                                    v.clone(),
+                                )
+                            })
+                        })
+                        .collect();
+                    if cands.len() > limit {
+                        let sel = mmr::select(&cands, &qvec, limit, mmr_lambda as f32);
+                        let mut seen = std::collections::HashSet::with_capacity(sel.len());
+                        let mut reordered: Vec<String> = sel
+                            .into_iter()
+                            .map(|i| {
+                                seen.insert(cands[i].0.as_str());
+                                cands[i].0.clone()
+                            })
+                            .collect();
+                        // 落选/无向量/窗外候选按原加权序补尾
+                        reordered.extend(
+                            order
+                                .iter()
+                                .filter(|id| !seen.contains(id.as_str()))
+                                .cloned(),
+                        );
+                        order = reordered;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "MMR vector fetch failed; keeping weighted order");
                 }
             }
         }
@@ -3455,6 +3543,180 @@ mod hybrid_tests {
                 "槽位 41：窗 max(40, 41) = 41 入窗，confidence 加权上位浮现"
             );
         }
+    }
+
+    // ---- M44 T1：MMR 多样性选择段（管线三态：开/关/降级）----
+
+    /// 双主题语料（M44 读数实证的 cross-topic 形态）：A 簇五条向量互相
+    /// 近似（cosine≈0.999）且对查询近，B 簇两条互相重合、与 A 簇远
+    /// （cosine≈0.74）、对查询次近。查询与全部正文**零字符重叠**（BM25
+    /// 路空 → 融合序 = 纯向量路 rank 序：A1..A5 → B1 → B2），无 MMR 时
+    /// B 簇整体被同簇挤出 top-5。
+    const MMR_QUERY: &str = "正交双题探测问句";
+    const MMR_A_BODY: &str = "甲簇同向近邻载荷样例";
+    const MMR_B_BODY: &str = "乙簇同向近邻载荷样例";
+
+    async fn seed_two_topic_corpus(lt: &Lingtai) -> (Vec<String>, Vec<String>) {
+        // 依插入序对查询 [0.95, 0.15] 的 cosine 递减（向量路 rank =
+        // 插入序，融合序 = a_ids 原序——断言可读）
+        let a_vecs: [[f32; 2]; 5] = [
+            [0.95, 0.09],
+            [0.96, 0.08],
+            [0.97, 0.07],
+            [0.98, 0.06],
+            [0.99, 0.05],
+        ];
+        let mut a_ids = Vec::with_capacity(a_vecs.len());
+        for v in a_vecs {
+            let m = lt.add(sem(None, MMR_A_BODY, "personal:hjx")).await.unwrap();
+            lt.store.upsert_vector(&m.id, 2, &v).await.unwrap();
+            a_ids.push(m.id);
+        }
+        let mut b_ids = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let m = lt.add(sem(None, MMR_B_BODY, "personal:hjx")).await.unwrap();
+            lt.store.upsert_vector(&m.id, 2, &[0.7, 0.7]).await.unwrap();
+            b_ids.push(m.id);
+        }
+        (a_ids, b_ids)
+    }
+
+    /// 假 embeddings：只应答 MMR 双主题查询（[0.95, 0.15]——近 A 簇）。
+    async fn mmr_query_embedding_server() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .and(body_json(json!({
+                "model": "test-embed-model",
+                "input": [MMR_QUERY],
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"index": 0, "embedding": [0.95, 0.15]}]
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// ② 零漂移锁：`mmr_lambda = 0`（缺省/显式）输出与关态逐字节同序；
+    /// 开过 λ>0 再退回 0，输出仍逐字节回到关态（λ 可完全退场，不留痕）。
+    #[tokio::test]
+    async fn mmr_lambda_zero_off_state_is_byte_identical() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let (a_ids, _b_ids) = seed_two_topic_corpus(&lt).await;
+        let server = mmr_query_embedding_server().await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        // 显式 λ=0（= 缺省关态）：纯相关度序，A 簇霸占 top-5
+        lt.set_mmr_lambda(0.0);
+        let off = lt
+            .hybrid_search(MMR_QUERY, &MemFilter::default(), 5)
+            .await
+            .unwrap();
+        assert_eq!(
+            off.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+            a_ids,
+            "λ=0 关态 = 纯相关度序（同簇霸占 top-5）"
+        );
+        // 开一轮 λ>0 再退回 0：逐字节回到关态（零漂移锁）
+        lt.set_mmr_lambda(0.7);
+        let _on = lt
+            .hybrid_search(MMR_QUERY, &MemFilter::default(), 5)
+            .await
+            .unwrap();
+        lt.set_mmr_lambda(0.0);
+        let off2 = lt
+            .hybrid_search(MMR_QUERY, &MemFilter::default(), 5)
+            .await
+            .unwrap();
+        assert_eq!(
+            format!("{off:?}"),
+            format!("{off2:?}"),
+            "λ 退场后逐字节同序"
+        );
+    }
+
+    /// ③ λ>0 双主题场景：MMR 选择段使第二主题代表入 top-5——首条仍纯
+    /// 相关度 argmax（A1），第二条换异簇 B1（近重复 A2 被多样性惩罚
+    /// 压后），随后同簇按相关度补位；全序确定性锁定。
+    #[tokio::test]
+    async fn mmr_lambda_positive_admits_second_topic() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let (a_ids, b_ids) = seed_two_topic_corpus(&lt).await;
+        let server = mmr_query_embedding_server().await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        // 前置（读数实证回放）：λ=0 第二主题被同簇挤出 top-5
+        let off = lt
+            .hybrid_search(MMR_QUERY, &MemFilter::default(), 5)
+            .await
+            .unwrap();
+        assert!(
+            !off.iter().any(|h| b_ids.contains(&h.id)),
+            "λ=0：B 簇整体在 top-5 外"
+        );
+
+        // λ=0.7：B1 入 top-5（位 2），序确定性锁定
+        lt.set_mmr_lambda(0.7);
+        let on = lt
+            .hybrid_search(MMR_QUERY, &MemFilter::default(), 5)
+            .await
+            .unwrap();
+        assert_eq!(
+            on.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+            vec![
+                a_ids[0].clone(),
+                b_ids[0].clone(),
+                a_ids[1].clone(),
+                a_ids[2].clone(),
+                a_ids[3].clone(),
+            ],
+            "A1（argmax 相关度）→ B1（异簇入窗）→ A2 → A3 → A4"
+        );
+    }
+
+    /// ④ 无 embedder 纯 BM25 形态：λ>0 与 λ=0 输出逐字节同序（MMR 段
+    /// 只在 embedder 在场的管线尾段，降级路根本不走）；向量行在场与否
+    /// 无关（短路门是 embedder 在场性，不是「无向量」）。
+    #[tokio::test]
+    async fn mmr_no_embedder_form_short_circuits_zero_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let m1 = lt
+            .add(sem(None, "连接池上限调优语句甲", "personal:hjx"))
+            .await
+            .unwrap();
+        let m2 = lt
+            .add(sem(None, "连接池上限调优语句乙", "personal:hjx"))
+            .await
+            .unwrap();
+        lt.store
+            .upsert_vector(&m1.id, 2, &[0.99, 0.05])
+            .await
+            .unwrap();
+        lt.store
+            .upsert_vector(&m2.id, 2, &[0.7, 0.7])
+            .await
+            .unwrap();
+
+        lt.set_mmr_lambda(0.7);
+        let on = lt
+            .hybrid_search("连接池 调优", &MemFilter::default(), 5)
+            .await
+            .unwrap();
+        lt.set_mmr_lambda(0.0);
+        let off = lt
+            .hybrid_search("连接池 调优", &MemFilter::default(), 5)
+            .await
+            .unwrap();
+        assert!(!on.is_empty(), "语料可检索（防空集空比较）");
+        assert_eq!(
+            format!("{on:?}"),
+            format!("{off:?}"),
+            "纯 BM25 降级路 MMR 短路零漂移"
+        );
     }
 
     #[tokio::test]
