@@ -336,11 +336,32 @@ mod tests {
     #[tokio::test]
     async fn unsupported_agent_is_error() {
         let base = reqwest::Url::parse("http://127.0.0.1:1").unwrap();
-        let err = run_import("qoder", None, None, None, true, &base)
+        // qoder 2026-11-24 已支持（翻转前用其作样例）；现取仍为 stub 的家
+        let err = run_import("doubao-work", None, None, None, true, &base)
             .await
             .unwrap_err()
             .to_string();
         assert!(err.contains("暂未支持"), "{err}");
+    }
+
+    /// qoder 已支持：--path 指不存在路径报"不存在"指引错，**不含**
+    /// "暂未支持"（语义翻转锁定；显式 path 避开真根环境依赖）。
+    #[tokio::test]
+    async fn qoder_now_supported_with_missing_roots_hint() {
+        let base = reqwest::Url::parse("http://127.0.0.1:1").unwrap();
+        let err = run_import(
+            "qoder",
+            Some(PathBuf::from("/nonexistent/qoder-nowhere")),
+            None,
+            None,
+            true,
+            &base,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(!err.contains("暂未支持"), "qoder 已支持：{err}");
+        assert!(err.contains("不存在"), "{err}");
     }
 
     #[tokio::test]

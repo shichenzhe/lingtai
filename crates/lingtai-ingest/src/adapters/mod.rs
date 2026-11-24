@@ -7,5 +7,6 @@ pub mod deepseek_harness;
 pub mod gemini_cli;
 pub mod opencode;
 pub mod pi;
+pub mod qoder;
 pub mod vscdb;
 pub mod workbuddy;

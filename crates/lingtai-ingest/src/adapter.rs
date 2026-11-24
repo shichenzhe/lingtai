@@ -95,6 +95,7 @@ pub fn registry(name: &str) -> anyhow::Result<Arc<dyn AgentAdapter>> {
         "deepseek-harness" => Ok(Arc::new(
             crate::adapters::deepseek_harness::DeepseekHarnessAdapter,
         )),
+        "qoder" => Ok(Arc::new(crate::adapters::qoder::QoderAdapter::default())),
         other if supported_agents().contains(&other) => {
             anyhow::bail!("{UNSUPPORTED_MSG}：{other}（spec §5.4，等格式样本后补 adapter）")
         }
@@ -117,11 +118,11 @@ mod tests {
         }
     }
 
-    /// 3 家 stub（spec §5.4，等格式样本；workbuddy/deepseek-harness 已
-    /// 落地 2026-11-24）：注册名已知、报"等待样本"文案。
+    /// 2 家 stub（spec §5.4，等格式样本；workbuddy/deepseek-harness/
+    /// qoder 已落地 2026-11-24）：注册名已知、报"等待样本"文案。
     #[test]
     fn stubs_error_with_waiting_message() {
-        for name in ["qoder", "qwen-office", "doubao-work"] {
+        for name in ["qwen-office", "doubao-work"] {
             let err = err_of(registry(name));
             assert!(err.contains(UNSUPPORTED_MSG), "{name}: {err}");
             assert!(supported_agents().contains(&name), "{name} 应在清单中列出");
@@ -134,10 +135,12 @@ mod tests {
         let err = err_of(registry("nope"));
         assert!(err.contains("unknown agent"), "{err}");
         // 已知 stub 名：等待样本错误（Task 9 保持；实现家入表后此处逐家翻转）
-        let err = err_of(registry("qoder"));
+        let err = err_of(registry("doubao-work"));
         assert!(err.contains(UNSUPPORTED_MSG), "{err}");
-        // claude-code 已实现（Task 3 翻转）；其余实现家入表后逐家在此翻转
+        // claude-code 已实现（Task 3 翻转）；qoder 2026-11-24 翻转；
+        // 其余实现家入表后逐家在此翻转
         assert!(registry("claude-code").is_ok());
+        assert!(registry("qoder").is_ok());
         assert_eq!(supported_agents().len(), 12);
     }
 }
