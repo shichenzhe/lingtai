@@ -549,7 +549,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 *M31 收口同步（2026-11-22，T0 原文回溯——指针解析原语下沉 core `tpointer` + REST `GET /api/transcripts/{id}` 双语义端点 + MCP `mem_source` 五件套与 `mem_get` additive `sources_readable` 键，spec §12.27）。*
 
-*M44 收口同步（2026-11-24，项目晋升——project_team 归属表（migration v12）+ dream 第八位 promote pass（L1 personal→project 晋升 / L2 project→team 泛化：资格门 + 三路防重 + 置信路由 + 双活铁则）+ REST `/api/project-team` 三端点与 `/project-team` 管理页 + encode 目录名 fallback（parse 层消费 transcripts.project 列）+ mem_source 指针族扩展 `lt:promote:`/`lt:generalize:` + gen `--project` 项目共享两节，spec `2026-11-23-lingtai-m44-project-promotion`）。*
+*M44 收口同步（2026-11-24，项目晋升——project_team 归属表（migration v12）+ dream 第八位 promote pass（L1 personal→project 晋升 / L2 project→team 泛化：资格门 + 三路防重 + 置信路由 + 双活铁则）+ REST `/api/project-team` 三端点与 `/project-team` 管理页 + encode 目录名 fallback（parse 层消费 transcripts.project 列）+ mem_source 指针族扩展 `lt:promote:`/`lt:generalize:` + gen `--project` 项目共享两节，spec §12.41〔独立 spec `2026-11-23-lingtai-m44-project-promotion`；与 §12.40 MMR 线同窗并行，R-M44-N 裁定号两线独立命名空间〕）。*
 
 ---
 
