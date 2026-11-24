@@ -594,6 +594,143 @@ pub(crate) fn ensure_edge_scopes(
     Ok(())
 }
 
+// ---- M46（spec 2026-11-24 实体图谱）：实体-关系图行形态与校验 ----
+
+/// `entities` 行（M46，spec §2.1）：实体-关系图的**节点**——人/项目/
+/// 技术/模块/决策主题等抽取面名词。`name` 为**规范化形态**（大小写
+/// 折叠，[`normalize_entity_name`]）——存储即归一、查询同归一（写入与
+/// 匹配两侧共用同一判定源，[`canonical_edge`] 的先例）；`type` 可空
+/// （抽取 prompt 不保证分类，None = 未分类）；`(scope, name)` 唯一
+/// ——同 scope 同规范化名至多一行（幂等合并的库级不变量，M18 scope
+/// 纪律：跨 scope 同名是不同实体行）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entity {
+    pub id: String,
+    /// 规范化名（存储即归一形态；原始大小写形态不保留——消费面按需经
+    /// `source_memory_id` 回读原文，本层只存合并键）。
+    pub name: String,
+    pub scope: String,
+    /// 实体类型（人/项目/技术……；None = 未分类）。
+    pub type_: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// `entity_relations` 行（M46，spec §2.1）：**有向**类型化三元组
+/// `subject → predicate → object`。**不做 canonical 方向折叠**（与
+/// [`Edge`] 的无向 canonical 存储序有意相左——关系语义携带方向载荷，
+/// 「A 迁移到 B」与「B 迁移到 A」是两条不同事实，spec §2.1 明确）；
+/// `(src_id, dst_id, predicate, source_memory_id)` 主键——同源同谓同对
+/// 幂等（重复抽取不重复建边）；`source_memory_id` **溯源**（lingtai
+/// 特色：审计/消歧翻案依赖，Mem0 无此）；`scope` 冗余列供邻接遍历
+/// 逐步过滤（M18：跨 scope 实体不可作中介）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Relation {
+    pub src_id: String,
+    pub dst_id: String,
+    /// 短动词/介词短语形态的关系谓词（抽取 prompt 约束）。
+    pub predicate: String,
+    /// 溯源记忆 id（三元组的证据行——审计下钻与消费面的状态标注源）。
+    pub source_memory_id: String,
+    pub scope: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// 实体名规范化（M46 起步口径，spec §2.1）：**大小写折叠**（Unicode
+/// `to_lowercase`——ASCII 域内即 ASCII 折叠，CJK 恒等），其余归一
+/// （trim/空白折叠/NFKC/别名表）**递延**——消歧最难面从简起步，质量
+/// 读数后再议（spec §2.2 实体合并裁定）。写入
+/// （[`StoreBackend::upsert_entity`]）与查询
+/// （[`StoreBackend::entities_for`]）两侧共用本函数，防两侧归一漂移。
+pub fn normalize_entity_name(name: &str) -> String {
+    name.to_lowercase()
+}
+
+/// 实体图谱面的 scope 入参校验（两后端共用等价口径——[`ensure_acl_input`]
+/// 先例）：scope 非空白（空 scope 无租户语义，严格式拒绝——R-FU-2 空
+/// 参数同口径；读写两面共用）。
+pub(crate) fn ensure_scope_input(scope: &str) -> Result<(), CoreError> {
+    if scope.trim().is_empty() {
+        return Err(CoreError::Invalid(
+            "entity graph scope must not be empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// `upsert_entity` 写入入参校验（两后端共用）：归一名非空白（空名实体
+/// 无合并意义）+ scope 非空白（[`ensure_scope_input`]）。
+pub(crate) fn ensure_entity_input(name: &str, scope: &str) -> Result<(), CoreError> {
+    ensure_scope_input(scope)?;
+    if name.trim().is_empty() {
+        return Err(CoreError::Invalid(
+            "entity name must not be empty (after normalization)".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// `insert_relation` 写入入参校验（两后端共用——[`ensure_edge_input`]
+/// 先例）：无自环（src == dst 的自指三元组是抽取伪影，拒绝）、predicate
+/// 非空白（空谓词的三元组无语义）。
+pub(crate) fn ensure_relation_input(
+    src_id: &str,
+    dst_id: &str,
+    predicate: &str,
+) -> Result<(), CoreError> {
+    if src_id == dst_id {
+        return Err(CoreError::Invalid(format!(
+            "relation self-loop on entity {src_id} 拒绝（三元组两端须为不同实体）"
+        )));
+    }
+    if predicate.trim().is_empty() {
+        return Err(CoreError::Invalid(
+            "relation predicate must not be empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// 关系三方 scope 一致性校验（M46，M18 租户口径——[`ensure_edge_scopes`]
+/// 先例的两端实体 + 溯源记忆扩展）：`entity_scope_of` / `memory_scope_of`
+/// 为调用方在**同一事务/连接**上预取的 id → scope 查询闭包；任一方不在
+/// 场 → 明确报错（悬空关系/悬空溯源拒绝——防绕过 scope 纪律写暗数据）；
+/// 任一方 scope 与关系声明的 `scope` 不一致 → 拒绝，**错误文案含两侧
+/// scope 值**（M18 口径）。
+pub(crate) fn ensure_relation_scopes(
+    src_id: &str,
+    dst_id: &str,
+    source_memory_id: &str,
+    scope: &str,
+    entity_scope_of: impl Fn(&str) -> Option<String>,
+    memory_scope_of: impl Fn(&str) -> Option<String>,
+) -> Result<(), CoreError> {
+    for (side, id) in [("src", src_id), ("dst", dst_id)] {
+        let es = entity_scope_of(id).ok_or_else(|| {
+            CoreError::Invalid(format!(
+                "relation {side} 实体 {id} 不存在（关系两端须为在场实体，拒绝悬空关系）"
+            ))
+        })?;
+        if es != scope {
+            return Err(CoreError::Invalid(format!(
+                "relation ({src_id} → {dst_id}) 跨 scope 拒绝：{side} 实体 scope 不一致\
+                 （{scope} vs {es}，M18 租户口径）"
+            )));
+        }
+    }
+    let ms = memory_scope_of(source_memory_id).ok_or_else(|| {
+        CoreError::Invalid(format!(
+            "relation 溯源记忆 {source_memory_id} 不存在（关系须溯源到在场记忆）"
+        ))
+    })?;
+    if ms != scope {
+        return Err(CoreError::Invalid(format!(
+            "relation ({src_id} → {dst_id}) 溯源跨 scope 拒绝：\
+             source_memory scope 不一致（{scope} vs {ms}，M18 租户口径）"
+        )));
+    }
+    Ok(())
+}
+
 /// 存储后端（M3：SQLite 内置缺省 / PG 团队部署约定）。
 ///
 /// 语义约定随方法逐字保留自 SQLite 版：ID 小写 ULID；时间戳 RFC3339 UTC
@@ -1072,6 +1209,71 @@ pub trait StoreBackend: Send + Sync {
     /// 本口**——边是底账事实，状态是视图维度（R-M21-5）。
     async fn delete_edges_touching(&self, id: &str) -> anyhow::Result<u64>;
 
+    // ---- M46（spec 2026-11-24 实体图谱）：entities / entity_relations DAO
+    //（v14 两表；三法形态沿 memory_edges 先例——查询/写入/邻接遍历） ----
+
+    /// 实体 UPSERT（M46，spec §2.2）：`name` 经 [`normalize_entity_name`]
+    /// 归一后落库（存储即规范化形态）；同 `(scope, name)` 幂等——命中
+    /// 既有行返回**既有 id**（created_at 不动），`type` 按 NULL 填充单调
+    /// 升级（既有 NULL 采纳新值、已有值不覆盖）。跨 scope 同名 = 不同
+    /// 实体行（M18）。返回行 id（小写 ULID）。入参校验
+    /// [`ensure_entity_input`]（归一名非空白、scope 非空白）。
+    async fn upsert_entity(
+        &self,
+        name: &str,
+        scope: &str,
+        type_: Option<&str>,
+    ) -> anyhow::Result<String>;
+
+    /// scope 内实体查询（M46）：`names = None` → 该 scope 全部实体；
+    /// `Some(names)` → 仅规范化名命中者（入参名经 [`normalize_entity_name`]
+    /// 归一后匹配——与写入同口径，防两侧归一漂移）；空名集 → 空集
+    /// （不触库）。按 `(name, id)` 升序确定性返回（PG 侧 `COLLATE "C"`
+    /// 与 SQLite BINARY 序对齐，`list_acl` 同先例）；他 scope 实体不可见
+    /// （M18 查询过滤口径）。
+    async fn entities_for(
+        &self,
+        scope: &str,
+        names: Option<&[String]>,
+    ) -> anyhow::Result<Vec<Entity>>;
+
+    /// 关系写入（M46，spec §2.1）：有向三元组 + 溯源。同 `(src_id, dst_id,
+    /// predicate, source_memory_id)` 幂等（主键 DO NOTHING——重复抽取
+    /// 不重复建边；同谓同对不同溯源、同对同源不同谓均为不同行）。单事务
+    /// 内先做入参校验（[`ensure_relation_input`]：无自环、predicate 非空）
+    /// 与三方 scope 校验（[`ensure_relation_scopes`]：两端实体与溯源记忆
+    /// 均须在场且 scope 与声明一致——M18 租户口径，文案含两侧 scope），
+    /// 校验不过零写入。方向**不做 canonical 折叠**——「A→B」与「B→A」
+    /// 是不同事实。
+    async fn insert_relation(
+        &self,
+        src_id: &str,
+        dst_id: &str,
+        predicate: &str,
+        source_memory_id: &str,
+        scope: &str,
+    ) -> anyhow::Result<()>;
+
+    /// 实体邻接关系查询（M46，spec §2.3）：以 `ids` 为种子集，取图距离
+    /// ≤ `hops` 的关系子图。**邻接发现按无向**（匹配实体可能居于关系
+    /// 宾语位——只顺方向展开会漏「谁迁到了它」的入边；发现面与
+    /// [`Self::edges_for`] 同构），**返回行保持有向三元组**（方向语义
+    /// 不折叠）。scope 过滤逐步下推（walk 的每一跳都在 scope 内——跨
+    /// scope 实体不可作中介，M18）；递归 CTE 形态与 [`Self::edges_for`]
+    /// 同构（UNION 行级去重消环 + `depth < hops` 钳制终止）；`hops ∈
+    /// 1..=2` 越界明确报错（[`ensure_edge_hops`] 复用——2 跳钳制是深链
+    /// 爆炸防线）；空种子集 → 空集（不触库，零漂移）。关系是抽取面
+    /// 底账事实：source_memory 的逻辑状态不过滤（消费面按溯源自行标注，
+    /// spec §2.3——与 memory_edges「边是底账事实」同口径）。按
+    /// `(src_id, dst_id, predicate, source_memory_id)` 升序确定性返回
+    /// （主键全列，两后端同形）。
+    async fn relations_from_entities(
+        &self,
+        scope: &str,
+        ids: &[String],
+        hops: u32,
+    ) -> anyhow::Result<Vec<Relation>>;
+
     /// 导出独立快照到 `dst`（SQLite 为 `VACUUM INTO` 产物；PG 侧为
     /// pg_dump 产物，T2）。M6-B2 起两步原子写：先落 `<dst>.tmp` 再
     /// rename 到 `dst`（强退至多留 .tmp 残留，正式名要么完整要么不
@@ -1241,6 +1443,144 @@ mod tests {
         assert!(err.to_string().contains("不存在"), "{err}");
         let err = ensure_edge_scopes("01a", &[ne("01nope")], lookup).unwrap_err();
         assert!(err.to_string().contains("不存在"), "{err}");
+    }
+
+    // ---- M46（spec 2026-11-24 实体图谱）：规范化与校验纯函数 ----
+
+    /// 规范化 = 大小写折叠（Unicode `to_lowercase`）：ASCII 折叠、带音符
+    /// 折叠、CJK 恒等；**不触空白**（trim/空白折叠递延——归一起步口径，
+    /// spec §2.2）；入参不可变（新分配返回）。双后端 DAO 行为等价由
+    /// pg.rs dual_tests 的 entity 用例锁定（写入/查询共用本源）。
+    #[test]
+    fn normalize_entity_name_folds_case_only() {
+        assert_eq!(normalize_entity_name("PostgreSQL"), "postgresql");
+        assert_eq!(normalize_entity_name("ALICE"), "alice");
+        assert_eq!(normalize_entity_name("Alice"), "alice");
+        assert_eq!(normalize_entity_name("Café"), "café", "带音符折叠");
+        assert_eq!(
+            normalize_entity_name("张三"),
+            "张三",
+            "CJK 恒等（无大小写）"
+        );
+        // 只折叠不改空白：前后空白保留（归一面递延，空白形态是不同名）
+        assert_eq!(normalize_entity_name(" spaced "), " spaced ");
+        assert_eq!(normalize_entity_name(""), "");
+    }
+
+    /// ensure_entity_input / ensure_scope_input 域：空白名（含纯空白——
+    /// 折叠不动空白）与空白 scope 拒绝；合法（含 CJK/带空白名）放行。
+    #[test]
+    fn ensure_entity_and_scope_input_domain() {
+        assert!(ensure_entity_input("postgresql", "personal:hjx").is_ok());
+        assert!(ensure_entity_input("张三", "team:eng").is_ok());
+        assert!(ensure_entity_input(" spaced ", "personal:hjx").is_ok());
+        for bad_name in ["", "  ", "\t"] {
+            let err = ensure_entity_input(bad_name, "personal:hjx").unwrap_err();
+            assert!(
+                matches!(err, CoreError::Invalid(_)),
+                "{bad_name:?} 应 Invalid：{err:?}"
+            );
+            assert!(
+                err.to_string().contains("entity name"),
+                "文案点名 entity name：{err}"
+            );
+        }
+        for bad_scope in ["", "  "] {
+            let err = ensure_entity_input("x", bad_scope).unwrap_err();
+            assert!(
+                matches!(err, CoreError::Invalid(_)),
+                "{bad_scope:?} 应 Invalid：{err:?}"
+            );
+            assert!(err.to_string().contains("scope"), "文案点名 scope：{err}");
+        }
+        // 读面共用同源：空白 scope 同口径拒绝
+        assert!(ensure_scope_input("personal:hjx").is_ok());
+        assert!(ensure_scope_input(" ").is_err());
+    }
+
+    /// ensure_relation_input 域：自环拒绝（文案 self-loop）；空/纯空白
+    /// predicate 拒绝（文案 predicate）；合法（两端不同 + 非空谓词）放行。
+    #[test]
+    fn ensure_relation_input_domain() {
+        assert!(ensure_relation_input("01a", "01b", "负责").is_ok());
+        assert!(ensure_relation_input("01a", "01b", "  works on  ").is_ok());
+        let err = ensure_relation_input("01a", "01a", "负责").unwrap_err();
+        assert!(matches!(err, CoreError::Invalid(_)), "{err:?}");
+        assert!(err.to_string().contains("self-loop"), "{err}");
+        for bad_pred in ["", "  "] {
+            let err = ensure_relation_input("01a", "01b", bad_pred).unwrap_err();
+            assert!(
+                matches!(err, CoreError::Invalid(_)),
+                "{bad_pred:?} 应 Invalid：{err:?}"
+            );
+            assert!(
+                err.to_string().contains("predicate"),
+                "文案点名 predicate：{err}"
+            );
+        }
+    }
+
+    /// 三方 scope 校验全矩阵（R-M18 口径）：两端实体 + 溯源记忆同 scope
+    /// 放行；任一实体缺失 → 不存在；任一实体跨 scope → 拒绝且文案含
+    /// 两侧 scope；溯源缺失/跨 scope 同口径（文案点名溯源）。
+    #[test]
+    fn ensure_relation_scopes_matrix() {
+        let mut entities = std::collections::HashMap::new();
+        entities.insert("e1".to_string(), "personal:hjx".to_string());
+        entities.insert("e2".to_string(), "personal:hjx".to_string());
+        entities.insert("e9".to_string(), "team:eng".to_string());
+        let entity_scope = |id: &str| entities.get(id).cloned();
+        let mut memories = std::collections::HashMap::new();
+        memories.insert("m1".to_string(), "personal:hjx".to_string());
+        memories.insert("m9".to_string(), "team:eng".to_string());
+        let memory_scope = |id: &str| memories.get(id).cloned();
+
+        // 合法：三方同 scope
+        assert!(
+            ensure_relation_scopes("e1", "e2", "m1", "personal:hjx", entity_scope, memory_scope)
+                .is_ok()
+        );
+        // 悬空端点：src / dst 缺失
+        for (src, dst) in [("nope", "e2"), ("e1", "nope")] {
+            let err =
+                ensure_relation_scopes(src, dst, "m1", "personal:hjx", entity_scope, memory_scope)
+                    .unwrap_err();
+            assert!(matches!(err, CoreError::Invalid(_)), "{err:?}");
+            assert!(err.to_string().contains("不存在"), "{err}");
+        }
+        // 跨 scope 端点：文案含两侧 scope（M18 口径）
+        for (src, dst) in [("e1", "e9"), ("e9", "e1")] {
+            let err =
+                ensure_relation_scopes(src, dst, "m1", "personal:hjx", entity_scope, memory_scope)
+                    .unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("跨 scope"), "{msg}");
+            assert!(
+                msg.contains("personal:hjx") && msg.contains("team:eng"),
+                "文案含两侧 scope：{msg}"
+            );
+        }
+        // 溯源缺失
+        let err = ensure_relation_scopes(
+            "e1",
+            "e2",
+            "nope",
+            "personal:hjx",
+            entity_scope,
+            memory_scope,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("不存在"), "{err}");
+        // 溯源跨 scope：文案点名溯源 + 两侧 scope
+        let err =
+            ensure_relation_scopes("e1", "e2", "m9", "personal:hjx", entity_scope, memory_scope)
+                .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("溯源"), "文案点名溯源面：{msg}");
+        assert!(
+            msg.contains("personal:hjx") && msg.contains("team:eng"),
+            "文案含两侧 scope：{msg}"
+        );
     }
 
     // ---- M14（spec §12.10-1，R-M14-1）：替换三态纯字节判定 ----

@@ -1346,6 +1346,55 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     async fn delete_edges_touching(&self, id: &str) -> anyhow::Result<u64> {
         lingtai_core::backend::StoreBackend::delete_edges_touching(self.inner.as_ref(), id).await
     }
+    // M46：trait 扩口（编译期强制补齐）——转发即可
+    async fn upsert_entity(
+        &self,
+        name: &str,
+        scope: &str,
+        type_: Option<&str>,
+    ) -> anyhow::Result<String> {
+        lingtai_core::backend::StoreBackend::upsert_entity(self.inner.as_ref(), name, scope, type_)
+            .await
+    }
+    async fn entities_for(
+        &self,
+        scope: &str,
+        names: Option<&[String]>,
+    ) -> anyhow::Result<Vec<lingtai_core::backend::Entity>> {
+        lingtai_core::backend::StoreBackend::entities_for(self.inner.as_ref(), scope, names).await
+    }
+    async fn insert_relation(
+        &self,
+        src_id: &str,
+        dst_id: &str,
+        predicate: &str,
+        source_memory_id: &str,
+        scope: &str,
+    ) -> anyhow::Result<()> {
+        lingtai_core::backend::StoreBackend::insert_relation(
+            self.inner.as_ref(),
+            src_id,
+            dst_id,
+            predicate,
+            source_memory_id,
+            scope,
+        )
+        .await
+    }
+    async fn relations_from_entities(
+        &self,
+        scope: &str,
+        ids: &[String],
+        hops: u32,
+    ) -> anyhow::Result<Vec<lingtai_core::backend::Relation>> {
+        lingtai_core::backend::StoreBackend::relations_from_entities(
+            self.inner.as_ref(),
+            scope,
+            ids,
+            hops,
+        )
+        .await
+    }
     async fn snapshot_to(&self, dst: &Path) -> anyhow::Result<()> {
         lingtai_core::backend::StoreBackend::snapshot_to(self.inner.as_ref(), dst).await
     }

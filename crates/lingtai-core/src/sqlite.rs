@@ -22,9 +22,11 @@ use anyhow::Context as _;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::backend::{
-    AclRow, Edge, GenCacheRow, NewEdge, ProjectTeamRow, ReplaceKind, Role, ScopeSel, ScopeView,
-    StatsCounts, StoreBackend, TimeRange, TranscriptUpsert, UserRecord, VersionRow, canonical_edge,
-    ensure_acl_input, ensure_edge_hops, ensure_edge_input, ensure_edge_scopes, ensure_user_exists,
+    AclRow, Edge, Entity, GenCacheRow, NewEdge, ProjectTeamRow, Relation, ReplaceKind, Role,
+    ScopeSel, ScopeView, StatsCounts, StoreBackend, TimeRange, TranscriptUpsert, UserRecord,
+    VersionRow, canonical_edge, ensure_acl_input, ensure_edge_hops, ensure_edge_input,
+    ensure_edge_scopes, ensure_entity_input, ensure_relation_input, ensure_relation_scopes,
+    ensure_scope_input, ensure_user_exists, normalize_entity_name,
 };
 use crate::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
@@ -80,8 +82,11 @@ const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tag
 /// spec §12.14）transcripts owner 列——两后端版本号自此重新对齐为 10；
 /// v11（M21，spec §12.17）memory_edges 边表（无向边 canonical 存储序，
 /// R-M21-1）；v12（M44，spec Part C）project_team 归属表（项目 slug →
-/// 团队 scope 映射，R-M44-5）。
-pub const SCHEMA_VERSION: i64 = 12;
+/// 团队 scope 映射，R-M44-5）；v14（M46，spec 2026-11-24 实体图谱）
+/// entities + entity_relations 两表（**v13 为并行里程碑 M46-handoff 的
+/// handoffs 表预留号**——本链自 v12 直升 v14，沿 `version < N` 链式判定
+/// 跳号无害）。
+pub const SCHEMA_VERSION: i64 = 14;
 
 /// 缺省向量维度（R-M3-6：bge-m3 口径 1024）。sqlite-vec vec0 表按
 /// open 时的 dims 建（[`SqliteStore::open_with_dims`]）；既有表的维度
@@ -269,6 +274,39 @@ CREATE TABLE IF NOT EXISTS project_team (
 );
 ";
 
+/// v14 迁移（M46，spec 2026-11-24 实体图谱，与 PG `MIGRATE_V14` 语义
+/// 等价；**v13 为并行里程碑 M46-handoff 的 handoffs 表预留号**——本链
+/// v12 直升 v14）：实体-关系两表——`entities`（`(scope, name)` 唯一：
+/// 规范化名幂等合并的库级不变量；name 存归一形态、type 可空）+
+/// `entity_relations`（**有向**三元组：`(src_id, dst_id, predicate,
+/// source_memory_id)` 主键——同源同谓同对幂等，**不做 canonical 方向
+/// 折叠**〔与 memory_edges 有意相左：关系语义携带方向载荷，spec §2.1〕；
+/// source_memory_id 溯源；scope 冗余列供邻接遍历逐步过滤）+
+/// `idx_entity_relations_dst`（dst 侧索引——邻接双向发现走索引，PK 吃
+/// src 侧）。纯增量表：缺省世界无实体数据，既有路径零查询变化（零漂移
+/// ——entity pass 是唯一写者，T2 前无产者）。`IF NOT EXISTS` 幂等（迁移
+/// 链步与自愈重放共用）。
+const MIGRATE_V14: &str = "
+CREATE TABLE IF NOT EXISTS entities (
+  id          TEXT PRIMARY KEY,
+  name        TEXT NOT NULL,
+  scope       TEXT NOT NULL,
+  type        TEXT,
+  created_at  TEXT NOT NULL,
+  UNIQUE (scope, name)
+);
+CREATE TABLE IF NOT EXISTS entity_relations (
+  src_id           TEXT NOT NULL,
+  dst_id           TEXT NOT NULL,
+  predicate        TEXT NOT NULL,
+  source_memory_id TEXT NOT NULL,
+  scope            TEXT NOT NULL,
+  created_at       TEXT NOT NULL,
+  PRIMARY KEY (src_id, dst_id, predicate, source_memory_id)
+);
+CREATE INDEX IF NOT EXISTS idx_entity_relations_dst ON entity_relations(dst_id);
+";
+
 /// SQLite 底账（[`StoreBackend`] 实现）。单连接 + Mutex 串行化访问；
 /// 句柄可廉价克隆（[`Arc`] 共享同一连接），trait 桥接以此把工作移进
 /// 阻塞线程池。
@@ -428,7 +466,9 @@ impl SqliteStore {
     /// 生成物缓存表；v8：users 用户账号表；v10：transcripts owner 列 +
     /// 唯一索引换代为 (owner, machine, session_id)——v9 为 PG 专属
     /// pg_search，SQLite 跳号；v11：memory_edges 边表（M21 无向边）；
-    /// v12：project_team 归属表（M44 项目→团队映射）），
+    /// v12：project_team 归属表（M44 项目→团队映射）；v14：实体图谱
+    /// 两表 entities + entity_relations（M46 实体-关系图——v13 为并行
+    /// 里程碑 handoffs 预留号，本链 v12 直升 v14）），
     /// 最后把版本推进到
     /// [`SCHEMA_VERSION`]。dims 取 [`DEFAULT_DIMS`]（1024）。
     pub fn open(path: &Path) -> anyhow::Result<SqliteStore> {
@@ -600,6 +640,51 @@ impl SqliteStore {
             );
             conn.execute_batch(MIGRATE_V12)
                 .context("self-heal recreate project_team")?;
+        }
+        if version < 14 {
+            // M46（spec 2026-11-24）：实体图谱两表（entities +
+            // entity_relations）。单事务包裹（建表 + 索引同事务——
+            // execute_batch 逐句 autocommit，中断会让索引搁浅，
+            // [`migrate_v10`] 同房式；v13 为并行里程碑 handoffs 预留号）
+            conn.execute_batch("BEGIN")?;
+            let mig = || -> anyhow::Result<()> {
+                conn.execute_batch(MIGRATE_V14)
+                    .context("migrate to v14 (entities + entity_relations)")
+            };
+            match mig() {
+                Ok(()) => conn
+                    .execute_batch("COMMIT")
+                    .context("commit v14 migration (entity graph)")?,
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(e);
+                }
+            }
+        } else if !table_exists(&conn, "entities")? || !table_exists(&conn, "entity_relations")? {
+            // M46 自愈（M10-TA4 教义）：`user_version=14` 已记账但任一实体
+            // 表缺失（DROP 后重启——误删或手工清理）→ info 日志 + **单事务**
+            // 重放 v14（两表 + 索引同批提交——v11 memory_edges 同房式：分句
+            // autocommit 中断会让表探针见在场即跳过、姊妹表/索引永不补建）。
+            // 实体/关系数据不恢复：抽取产物可再生——entity pass 重扫重建
+            //（表是结构，三元组是可再生产物）。
+            tracing::info!(
+                "entities/entity_relations 表缺失（user_version=14 已记账）：\
+                 自愈补建空表，既有实体/关系不恢复、entity pass 重扫可重建（M46）"
+            );
+            conn.execute_batch("BEGIN")?;
+            let heal = || -> anyhow::Result<()> {
+                conn.execute_batch(MIGRATE_V14)
+                    .context("self-heal recreate entity graph tables (v14)")
+            };
+            match heal() {
+                Ok(()) => conn
+                    .execute_batch("COMMIT")
+                    .context("commit self-heal recreate entity graph tables (v14)")?,
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(e);
+                }
+            }
         }
         let dims = resolve_vec_dims(&conn, dims)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -1992,6 +2077,184 @@ impl SqliteStore {
         u64::try_from(n).context("edges deleted count overflow")
     }
 
+    // ---- M46（spec 2026-11-24）：实体图谱 DAO（trait 面 docs 见
+    // [`StoreBackend::upsert_entity`] 等四法；与 pg.rs 语义等价，dual_tests
+    // 参数化锁定） ----
+
+    /// 实体 UPSERT：归一（[`normalize_entity_name`]）→ 校验 → INSERT
+    /// ON CONFLICT (scope, name) DO UPDATE（type NULL 填充单调：既有
+    /// NULL 采纳新值、已有值不覆盖）→ 同锁内回读 id（conflict 分支的
+    /// 落库 id 是既有行 id——SELECT 是唯一诚实源；不用 RETURNING：须
+    /// SQLite 3.35+，回读避免抬高下限）。
+    pub(crate) fn upsert_entity(
+        &self,
+        name: &str,
+        scope: &str,
+        type_: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let name = normalize_entity_name(name);
+        ensure_entity_input(&name, scope).map_err(anyhow::Error::new)?;
+        let conn = self.inner.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO entities (id, name, scope, type, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (scope, name)
+               DO UPDATE SET type = COALESCE(entities.type, excluded.type)",
+            params![new_ulid(), name, scope, type_, now_rfc3339()],
+        )
+        .context("upsert entity (M46)")?;
+        conn.query_row(
+            "SELECT id FROM entities WHERE scope = ?1 AND name = ?2",
+            params![scope, name],
+            |r| r.get(0),
+        )
+        .context("read back entity id (upsert_entity)")
+    }
+
+    /// scope 内实体查询：`names = None` → 全量；`Some` → 归一后动态 IN
+    /// 匹配（入参名与写入同归一——防两侧漂移）；`(name, id)` 升序（BINARY
+    /// 字节序，与 PG `COLLATE "C"` 对齐）；空名集 → 空集（不触库）。
+    pub(crate) fn entities_for(
+        &self,
+        scope: &str,
+        names: Option<&[String]>,
+    ) -> anyhow::Result<Vec<Entity>> {
+        ensure_scope_input(scope).map_err(anyhow::Error::new)?;
+        let conn = self.inner.conn.lock().unwrap();
+        match names {
+            None => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, name, scope, type, created_at FROM entities
+                     WHERE scope = ?1 ORDER BY name ASC, id ASC",
+                )?;
+                let rows = stmt.query_map(params![scope], row_to_entity)?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            }
+            Some([]) => Ok(Vec::new()),
+            Some(names) => {
+                let normalized: Vec<String> =
+                    names.iter().map(|n| normalize_entity_name(n)).collect();
+                let placeholders = vec!["?"; normalized.len()].join(",");
+                let sql = format!(
+                    "SELECT id, name, scope, type, created_at FROM entities
+                     WHERE scope = ? AND name IN ({placeholders})
+                     ORDER BY name ASC, id ASC"
+                );
+                // 绑定序：scope + 归一名集（占位出现序）
+                let mut bind: Vec<&str> = Vec::with_capacity(1 + normalized.len());
+                bind.push(scope);
+                bind.extend(normalized.iter().map(String::as_str));
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(bind), row_to_entity)?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            }
+        }
+    }
+
+    /// 关系写入：单事务内三方 scope 校验（实体两端 + 溯源记忆——与写入
+    /// 同事务，校验失败整体回滚；本连接 Mutex 串行进程内并发，跨进程由
+    /// SQLite 库级写锁兜底，[`Self::replace_edges`] 同口径的诚实边界）→
+    /// INSERT OR IGNORE（四元主键幂等——重复抽取不重复建边）。
+    pub(crate) fn insert_relation(
+        &self,
+        src_id: &str,
+        dst_id: &str,
+        predicate: &str,
+        source_memory_id: &str,
+        scope: &str,
+    ) -> anyhow::Result<()> {
+        ensure_relation_input(src_id, dst_id, predicate).map_err(anyhow::Error::new)?;
+        ensure_scope_input(scope).map_err(anyhow::Error::new)?;
+        let mut conn = self.inner.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let e_scopes = fetch_entity_scope_map(&tx, &[src_id, dst_id])?;
+        let m_scope: Option<String> = tx
+            .query_row(
+                "SELECT scope FROM memories WHERE id = ?1",
+                params![source_memory_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .context("fetch source memory scope (insert_relation)")?;
+        ensure_relation_scopes(
+            src_id,
+            dst_id,
+            source_memory_id,
+            scope,
+            |id| e_scopes.get(id).cloned(),
+            |_| m_scope.clone(),
+        )
+        .map_err(anyhow::Error::new)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO entity_relations
+             (src_id, dst_id, predicate, source_memory_id, scope, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                src_id,
+                dst_id,
+                predicate,
+                source_memory_id,
+                scope,
+                now_rfc3339()
+            ],
+        )
+        .context("insert relation (M46)")?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 实体邻接关系查询：递归 CTE 下推（[`Self::edges_for`] 同构——seed
+    /// 双侧 IN 动态占位、walk 从走行边两侧端点扩展、`depth < hops` 钳制
+    /// 终止、末端 JOIN 回表 DISTINCT 去重）。差异面：① scope 过滤**逐步
+    /// 下推**（seed / walk / 末端三处 `scope = ?`——跨 scope 实体不可作
+    /// 中介，M18）；② 行负载含 predicate / source_memory_id / scope
+    /// （四元主键全列排序）；③ 有向行不折叠（邻接发现无向、返回保持
+    /// 方向）。hops 已归一 1..=2（u32 字面内插，无注入面）；空种子集
+    /// 不触库（零漂移）。
+    pub(crate) fn relations_from_entities(
+        &self,
+        scope: &str,
+        ids: &[String],
+        hops: u32,
+    ) -> anyhow::Result<Vec<Relation>> {
+        ensure_edge_hops(hops).map_err(anyhow::Error::new)?;
+        ensure_scope_input(scope).map_err(anyhow::Error::new)?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let sql = format!(
+            "WITH RECURSIVE seed(a, b) AS (
+               SELECT src_id, dst_id FROM entity_relations
+               WHERE scope = ? AND (src_id IN ({placeholders}) OR dst_id IN ({placeholders}))
+             ), walk(a, b, depth) AS (
+               SELECT a, b, 1 FROM seed
+               UNION
+               SELECT e.src_id, e.dst_id, w.depth + 1
+               FROM entity_relations e JOIN walk w
+                 ON e.src_id IN (w.a, w.b) OR e.dst_id IN (w.a, w.b)
+               WHERE e.scope = ? AND w.depth < {hops}
+             )
+             SELECT DISTINCT er.src_id, er.dst_id, er.predicate,
+               er.source_memory_id, er.scope, er.created_at
+             FROM walk JOIN entity_relations er
+               ON er.src_id = walk.a AND er.dst_id = walk.b AND er.scope = ?
+             ORDER BY er.src_id, er.dst_id, er.predicate, er.source_memory_id"
+        );
+        // 绑定序（占位出现序）：seed scope + src 侧 IN 全量 + dst 侧 IN
+        // 全量 + walk scope + 末端 scope
+        let mut bind: Vec<&str> = Vec::with_capacity(3 + ids.len() * 2);
+        bind.push(scope);
+        bind.extend(ids.iter().map(String::as_str));
+        bind.extend(ids.iter().map(String::as_str));
+        bind.push(scope);
+        bind.push(scope);
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind), row_to_relation)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// 追加事件（payload 序列化为 JSON 字符串），返回生成的 ULID id。
     pub(crate) fn append_event(&self, e: &NewEvent) -> anyhow::Result<String> {
         let id = new_ulid();
@@ -2666,6 +2929,64 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.delete_edges_touching(&id)).await
     }
 
+    // ---- M46（spec 2026-11-24）：实体图谱四法桥接 ----
+
+    async fn upsert_entity(
+        &self,
+        name: &str,
+        scope: &str,
+        type_: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let store = self.clone();
+        let name = name.to_string();
+        let scope = scope.to_string();
+        let type_ = type_.map(str::to_string);
+        on_blocking_pool(move || store.upsert_entity(&name, &scope, type_.as_deref())).await
+    }
+
+    async fn entities_for(
+        &self,
+        scope: &str,
+        names: Option<&[String]>,
+    ) -> anyhow::Result<Vec<Entity>> {
+        let store = self.clone();
+        let scope = scope.to_string();
+        let names = names.map(<[String]>::to_vec);
+        on_blocking_pool(move || store.entities_for(&scope, names.as_deref())).await
+    }
+
+    async fn insert_relation(
+        &self,
+        src_id: &str,
+        dst_id: &str,
+        predicate: &str,
+        source_memory_id: &str,
+        scope: &str,
+    ) -> anyhow::Result<()> {
+        let store = self.clone();
+        let src_id = src_id.to_string();
+        let dst_id = dst_id.to_string();
+        let predicate = predicate.to_string();
+        let source_memory_id = source_memory_id.to_string();
+        let scope = scope.to_string();
+        on_blocking_pool(move || {
+            store.insert_relation(&src_id, &dst_id, &predicate, &source_memory_id, &scope)
+        })
+        .await
+    }
+
+    async fn relations_from_entities(
+        &self,
+        scope: &str,
+        ids: &[String],
+        hops: u32,
+    ) -> anyhow::Result<Vec<Relation>> {
+        let store = self.clone();
+        let scope = scope.to_string();
+        let ids = ids.to_vec();
+        on_blocking_pool(move || store.relations_from_entities(&scope, &ids, hops)).await
+    }
+
     async fn snapshot_to(&self, dst: &Path) -> anyhow::Result<()> {
         let store = self.clone();
         let dst = dst.to_path_buf();
@@ -2714,6 +3035,69 @@ fn row_to_edge(r: &rusqlite::Row<'_>) -> rusqlite::Result<Edge> {
         reason: r.get(3)?,
         created_at,
     })
+}
+
+/// entities 行 → [`Entity`]（M46；列序与 [`SqliteStore::entities_for`] 的
+/// SELECT 对应）。created_at TEXT RFC3339 → `DateTime<Utc>`：自产物解析
+/// 必成，坏行按转换错误上抛不静默（fail-closed，[`row_to_edge`] 同口径）。
+fn row_to_entity(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entity> {
+    let created: String = r.get(4)?;
+    let created_at = chrono::DateTime::parse_from_rfc3339(&created)
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
+        })?
+        .with_timezone(&chrono::Utc);
+    Ok(Entity {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        scope: r.get(2)?,
+        type_: r.get(3)?,
+        created_at,
+    })
+}
+
+/// entity_relations 行 → [`Relation`]（M46；列序与
+/// [`SqliteStore::relations_from_entities`] 的 SELECT 对应；created_at
+/// 解析口径同 [`row_to_edge`]）。
+fn row_to_relation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Relation> {
+    let created: String = r.get(5)?;
+    let created_at = chrono::DateTime::parse_from_rfc3339(&created)
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
+        })?
+        .with_timezone(&chrono::Utc);
+    Ok(Relation {
+        src_id: r.get(0)?,
+        dst_id: r.get(1)?,
+        predicate: r.get(2)?,
+        source_memory_id: r.get(3)?,
+        scope: r.get(4)?,
+        created_at,
+    })
+}
+
+/// 批量预取实体 id → scope 映射（M46，[`SqliteStore::insert_relation`]
+/// 的三方 scope 校验输入；[`fetch_scope_map`] 的 entities 版——单条 IN
+/// 查询防 N+1）。空集空 map。
+fn fetch_entity_scope_map(
+    conn: &Connection,
+    ids: &[&str],
+) -> anyhow::Result<std::collections::HashMap<String, String>> {
+    if ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let placeholders = vec!["?"; ids.len()].join(",");
+    let sql = format!("SELECT id, scope FROM entities WHERE id IN ({placeholders})");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(ids), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut map = std::collections::HashMap::with_capacity(ids.len());
+    for row in rows {
+        let (id, scope): (String, String) = row?;
+        map.insert(id, scope);
+    }
+    Ok(map)
 }
 
 /// 批量预取 id → scope 映射（M21，[`SqliteStore::replace_edges`] 的端点
@@ -3292,6 +3676,58 @@ mod tests {
         assert_eq!(
             (got[0].src_id.as_str(), got[0].dst_id.as_str()),
             (cs.as_str(), cd.as_str())
+        );
+    }
+
+    /// M46 ⑧ 迁移自愈：`user_version=14` 已记账但实体两表被 DROP →
+    /// 重开单事务补建（两表 + idx_entity_relations_dst 同批）；版本不
+    /// 重拨；补建后 DAO 可写（空表重建，既有实体/关系不恢复——教义同
+    /// memory_edges：表是结构，抽取产物可重扫重建）。
+    #[test]
+    fn v14_self_heal_recreates_dropped_entity_tables() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        {
+            let s = SqliteStore::open(f.path()).unwrap();
+            let v: i64 = {
+                let c = s.inner.conn.lock().unwrap();
+                c.query_row("PRAGMA user_version", [], |r| r.get(0))
+                    .unwrap()
+            };
+            assert_eq!(v, SCHEMA_VERSION, "前置：新库直开即 v14");
+            let c = s.inner.conn.lock().unwrap();
+            c.execute_batch("DROP TABLE entity_relations; DROP TABLE entities;")
+                .unwrap();
+        }
+        let s2 = SqliteStore::open(f.path()).unwrap();
+        {
+            let c = s2.inner.conn.lock().unwrap();
+            let n: i64 = c
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE name IN \
+                     ('entities', 'entity_relations', 'idx_entity_relations_dst')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 3, "自愈应补建两表与索引");
+            let v: i64 = c
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, SCHEMA_VERSION, "自愈不得重拨版本");
+        }
+        // 补建后 DAO 可写可读（空表形态：实体幂等 + 关系 + 邻接读回）
+        let m = s2.add_memory(&nm("自愈后实体源")).unwrap();
+        let e = s2.upsert_entity("Healed", "personal:hjx", None).unwrap();
+        let e2 = s2.upsert_entity("Entity", "personal:hjx", None).unwrap();
+        s2.insert_relation(&e, &e2, "测试", &m.id, "personal:hjx")
+            .unwrap();
+        let got = s2
+            .relations_from_entities("personal:hjx", std::slice::from_ref(&e), 1)
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0].src_id.as_str(), got[0].dst_id.as_str()),
+            (e.as_str(), e2.as_str())
         );
     }
 
