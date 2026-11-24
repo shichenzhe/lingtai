@@ -1164,6 +1164,10 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {
         lingtai_core::backend::StoreBackend::get_all_vectors(self.inner.as_ref()).await
     }
+    // M45 T1：trait 扩口（编译期强制补齐）——转发即可
+    async fn vectors_for(&self, ids: &[String]) -> anyhow::Result<Vec<(String, Vec<f32>)>> {
+        lingtai_core::backend::StoreBackend::vectors_for(self.inner.as_ref(), ids).await
+    }
     async fn knn(
         &self,
         query_vec: &[f32],

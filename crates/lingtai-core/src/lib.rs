@@ -1459,8 +1459,10 @@ impl Lingtai {
         // cos(qvec, cand)，div = 候选两两 cos——spec 公式同域，λ 与纸上
         // 标定同语义；融合分不进 MMR 打分，cands 元组携带仅为窗截取后
         // 的接口保真）。候选向量：knn 路只回 (id, score) 不回向量，走
-        // store 既有向量读面 get_all_vectors 后内存过滤到窗（最小面选型，
-        // O(库向量量) 成本由 λ 缺省关承担——开启属显式选型，报告论证）；
+        // vectors_for(窗内候选 ids) 批取（M45 T1 治 O(库向量量) 全表读
+        // 为 O(窗内候选数)——批口与全量读同 id 向量逐位一致，等价换读
+        // 零漂移）；缺向量 id 静默缺席（R-M45-2，与「无向量候选压尾」
+        // 防御同口径）。
         // 读取失败仅 warn 保持加权序（rerank 失败同款铁则——多样性是序
         // 增益件非正确性路径）。无向量行/维度漂移的候选不参与选择，落选
         // 者一律按原加权序补尾：MMR 只重排呈现序不丢候选，截断语义仍由
@@ -1468,12 +1470,12 @@ impl Lingtai {
         let mmr_lambda = *self.mmr_lambda.read().unwrap();
         if mmr_lambda > 0.0 && order.len() > limit {
             let window = BM25_WEIGHT_WINDOW_CAP.min(limit.saturating_mul(4));
-            match self.store.get_all_vectors().await {
-                Ok(all) => {
-                    let vec_by_id: HashMap<String, Vec<f32>> = all
+            let window_ids: Vec<String> = order.iter().take(window).cloned().collect();
+            match self.store.vectors_for(&window_ids).await {
+                Ok(pairs) => {
+                    let vec_by_id: HashMap<String, Vec<f32>> = pairs
                         .into_iter()
-                        .filter(|(_, _, v)| v.len() == qvec.len())
-                        .map(|(id, _, v)| (id, v))
+                        .filter(|(_, v)| v.len() == qvec.len())
                         .collect();
                     let cands: Vec<(String, f32, Vec<f32>)> = order
                         .iter()
@@ -3457,6 +3459,8 @@ mod hybrid_tests {
                 inner: std::sync::Arc::new(inner),
                 fail_list: std::sync::atomic::AtomicBool::new(false),
                 knn_ks: Default::default(),
+                vectors_for_ids: Default::default(),
+                get_all_vectors_calls: Default::default(),
             });
             let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
                 .await
@@ -3731,6 +3735,83 @@ mod hybrid_tests {
             format!("{on:?}"),
             format!("{off:?}"),
             "纯 BM25 降级路 MMR 短路零漂移"
+        );
+    }
+
+    /// ⑤ M45 T1 效率锚：MMR 段向量读面 = **窗内候选数**（vectors_for
+    /// 批口），get_all_vectors 全表读退役（TouchFail 双记录面实证——
+    /// 每查询 O(库向量量) 治成 O(窗内候选数)）。窗 = min(CAP, limit×4)，
+    /// 12 条候选 + limit=2 → 窗 8；截断语义仍由 limit 承担。
+    #[tokio::test]
+    async fn mmr_vector_read_surface_is_window_not_full_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner =
+            crate::sqlite::SqliteStore::open_with_dims(&dir.path().join("lingtai.db"), 2).unwrap();
+        let inject = std::sync::Arc::new(TouchFail {
+            inner: std::sync::Arc::new(inner),
+            fail_list: std::sync::atomic::AtomicBool::new(false),
+            knn_ks: Default::default(),
+            vectors_for_ids: Default::default(),
+            get_all_vectors_calls: Default::default(),
+        });
+        let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
+            .await
+            .unwrap();
+        // 12 条同题语料（BM25 与向量双路召回 → 融合序 12 条 > limit=2，
+        // MMR 门开）；向量对查询 [1,0] 逐条微张角（窗内打分面非退化）
+        for i in 0..12 {
+            let m = lt
+                .add(sem(
+                    None,
+                    &format!("连接池调优载荷样例第{i:02}号"),
+                    "personal:hjx",
+                ))
+                .await
+                .unwrap();
+            let a = (20.0f32 + i as f32 * 0.5).to_radians();
+            lt.store
+                .upsert_vector(&m.id, 2, &[a.cos(), a.sin()])
+                .await
+                .unwrap();
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data": [{"index": 0, "embedding": [1.0, 0.0]}]})),
+            )
+            .mount(&server)
+            .await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        lt.set_mmr_lambda(0.7);
+        let hits = lt
+            .hybrid_search("连接池 调优", &MemFilter::default(), 2)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2, "limit 截断语义不变");
+        // 全表读退役：MMR 段不再触 get_all_vectors
+        assert_eq!(
+            inject
+                .get_all_vectors_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "get_all_vectors 全表读退役（M45）"
+        );
+        // 读面 = 窗内候选数：单次批取，ids 恰为 min(CAP, limit×4) = 8 条
+        let calls = inject.vectors_for_ids.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "单次批取");
+        let window = crate::BM25_WEIGHT_WINDOW_CAP.min(2_usize.saturating_mul(4));
+        assert_eq!(
+            calls[0].len(),
+            window,
+            "读面 = 窗内候选数 min(CAP, limit×4) = 8，而非 12 条全量"
+        );
+        let mut uniq = std::collections::HashSet::new();
+        assert!(
+            calls[0].iter().all(|id| uniq.insert(id.as_str())),
+            "窗 ids 无重复"
         );
     }
 
@@ -4946,6 +5027,8 @@ mod hybrid_tests {
             inner: std::sync::Arc::new(inner),
             fail_list: AtomicBool::new(false),
             knn_ks: Default::default(),
+            vectors_for_ids: Default::default(),
+            get_all_vectors_calls: Default::default(),
         });
         let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
             .await
@@ -5145,6 +5228,8 @@ mod hybrid_tests {
             inner: std::sync::Arc::new(inner),
             fail_list: AtomicBool::new(false),
             knn_ks: Default::default(),
+            vectors_for_ids: Default::default(),
+            get_all_vectors_calls: Default::default(),
         });
         let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
             .await
@@ -5250,6 +5335,8 @@ mod hybrid_tests {
                 inner: std::sync::Arc::new(inner),
                 fail_list: std::sync::atomic::AtomicBool::new(false),
                 knn_ks: Default::default(),
+                vectors_for_ids: Default::default(),
+                get_all_vectors_calls: Default::default(),
             }),
         )
         .await
@@ -7099,12 +7186,15 @@ mod hybrid_tests {
     /// 铁则测试）；list_memories 受 `fail_list` 开关控制（M6-B1 reweight
     /// 元数据降级测试——开关闭合后恒 Err，闭合前正常以供 open 装配与
     /// 对照组）。knn_ranged 逐调用记录 k（M27 W1 召回窗测试的观察面——
-    /// 融合路 knn 下推的 k 即两路 over-fetch 窗宽）。其余全量转发 sqlite
-    /// 后端。
+    /// 融合路 knn 下推的 k 即两路 over-fetch 窗宽）；vectors_for 逐调用
+    /// 记录批取 id 集、get_all_vectors 逐调用计数（M45 T1 MMR 段读面
+    /// 实证——批口窗读 vs 全表读退役）。其余全量转发 sqlite 后端。
     struct TouchFail {
         inner: std::sync::Arc<crate::sqlite::SqliteStore>,
         fail_list: std::sync::atomic::AtomicBool,
         knn_ks: std::sync::Mutex<Vec<usize>>,
+        vectors_for_ids: std::sync::Mutex<Vec<Vec<String>>>,
+        get_all_vectors_calls: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -7463,7 +7553,15 @@ mod hybrid_tests {
                 .await
         }
         async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {
+            self.get_all_vectors_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             crate::backend::StoreBackend::get_all_vectors(self.inner.as_ref()).await
+        }
+        // M45 T1：trait 扩口（编译期强制补齐）——转发 + 批取 id 集记录
+        //（MMR 段读面观察面）
+        async fn vectors_for(&self, ids: &[String]) -> anyhow::Result<Vec<(String, Vec<f32>)>> {
+            self.vectors_for_ids.lock().unwrap().push(ids.to_vec());
+            crate::backend::StoreBackend::vectors_for(self.inner.as_ref(), ids).await
         }
         async fn knn(
             &self,

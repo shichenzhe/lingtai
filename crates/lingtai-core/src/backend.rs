@@ -850,8 +850,19 @@ pub trait StoreBackend: Send + Sync {
     /// 生产检索走 [`Self::knn`] 引擎下推、backfill 扫描走
     /// [`Self::memories_without_vector`]；本方法的现存调用方是 dream
     /// 升级级聚类批量取窗口成员向量（M5-T2）与跨后端一致性断言的
-    /// 直读检查。
+    /// 直读检查（M45 起检索面 MMR 段改走 [`Self::vectors_for`] 批口——
+    /// 窗内候选读面，全表读退役）。
     async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>>;
+
+    /// 按 id 批量取向量行 `(id, vec)`（M45 T1，R-M45-2）：**按输入序**
+    /// 返回有向量行的条目；无向量行/坏行的 id 静默缺席（与 MMR 段
+    /// 「无向量候选压尾」防御口径衔接——缺席即落选补尾，不阻断检索）；
+    /// 重复 id 按首现去重；空 ids 不触库。向量体与
+    /// [`Self::get_all_vectors`] 同 id 条目同一存储行、同一解码路径，
+    /// 逐位一致（等价换读的零漂移前提）。消费点：MMR 选择段窗内候选
+    /// 向量批取（M44 §12.40 递延——每查询 O(库向量量) 全表读治成
+    /// O(窗内候选数)）。
+    async fn vectors_for(&self, ids: &[String]) -> anyhow::Result<Vec<(String, Vec<f32>)>>;
 
     /// KNN 余弦近邻（M3-3，R-M4-1 扩 filter）：`query_vec` 对库内向量取
     /// top-k，返回 `(memory_id, cosine_score)` 按 score 降序（同分 id 升序，
