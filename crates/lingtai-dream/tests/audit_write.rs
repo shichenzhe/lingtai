@@ -1,23 +1,34 @@
-//! on-write 横向对账（M43，cross_check）行为测试：wiremock 假 chat 与
-//! tempdir 库（sqlite 纯 BM25 检索路——dream 测试族无 embedder 先例），
-//! 覆盖六面：①矛盾对 supersede（旧条 archived + `memories.approved`
-//! pipeline=audit_on_write 事件 + 落款带新条 id）②coexist/consistent
-//! 不动作 ③new_suspect 新条 conflict 进 /review（conflict 状态面）④智能
-//! 门（无近邻 / 低相似 top-1 分不足）零 LLM 调用 ⑤`audit_on_write=false`
-//! 钩子短路的 encode 集成面在 tests/encode.rs（零漂移锁）⑥失败分类
-//! （HTTP 5xx / 整轮不可达 / 坏 JSON / old 序号越界 → 计数跳过不阻断，
-//! 与 audit 整轮 Err 的差异锚）。另锁：近邻排除新条自身、检索限同 scope
-//! + active、请求形状（prompt 逐字 + user JSON）。
-
-use std::sync::Arc;
+//! on-write 横向对账（M43，cross_check）行为测试。检索路自 T1 fix1 起
+//! 是**纯向量 knn**：基建 = 2 维向量库（`open_with_dims`）+ wiremock 假
+//! `/embeddings` 端点（对账查询向量）+ 挂 embedder，旧条向量由用例
+//! `upsert_vector` 直接种入（title+\n\n+body 的 embed_text 域由查询侧
+//! 断言锁）。覆盖面：①矛盾对 supersede（旧条 archived +
+//! `memories.approved` pipeline=audit_on_write 事件 + 落款带新条 id）
+//! ②coexist/consistent 不动作 ③new_suspect 新条 conflict 进 /review
+//! （conflict 状态面）④智能门（无近邻 / 低相似 top-1 余弦 < 0.35 /
+//! 无 embedder 部署）零 LLM 调用 ⑤`audit_on_write=false` 钩子短路的
+//! encode 集成面在 tests/encode.rs（零漂移锁）⑥失败分类（对账 chat
+//! HTTP 5xx / 整轮不可达 / 坏 JSON / old 序号越界 → 计数跳过不阻断；
+//! **查询嵌入 5xx → RetrievalError**——检索前提失败，与 audit 整轮
+//! Err 的差异锚）。另锁：近邻排除新条自身、knn 限同 scope（异 scope
+//! 向量恒等也不串检）、查询向量 embed_text 同域、请求形状（prompt
+//! 逐字 + user JSON）。
 
 use lingtai_core::Lingtai;
-use lingtai_core::llm::{ChatCfg, ChatClient};
+use lingtai_core::llm::{ChatCfg, ChatClient, EmbedCfg};
 use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+use lingtai_core::vector::Embedder;
 use lingtai_dream::audit_write::{CROSS_CHECK_SYSTEM_PROMPT, Outcome, Verdict, cross_check};
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// 对账查询向量（假 embeddings 对任意输入恒回）——2 维平面第一象限。
+const Q: [f32; 2] = [0.95, 0.15];
+/// 语义相关旧条向量（cos ≈ 0.998 ≫ 0.35 门）。
+const NEAR: [f32; 2] = [0.99, 0.1];
+/// 无关旧条向量（cos ≈ 0.256 < 0.35 门）。
+const FAR: [f32; 2] = [0.1, 0.99];
 
 /// 假 chat：对 `/chat/completions` 恒回 `assistant_content`（200）。
 /// 不设 expect 次数：门下/无近邻轮次不触达 LLM，drop 校验不得因此报错。
@@ -50,6 +61,46 @@ fn dead_chat() -> ChatClient {
         .unwrap()
         .with_no_proxy()
         .unwrap()
+}
+
+/// 假 embeddings：对 `/embeddings` 恒回 `vec`（对账查询向量——
+/// cross_check 只嵌查询一处，单条响应即可）。
+async fn embeddings_returning(vec: [f32; 2]) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"index": 0, "embedding": vec}]
+        })))
+        .mount(&server)
+        .await;
+    server
+}
+
+fn embedder_for(base: &str) -> Embedder {
+    Embedder::new(&EmbedCfg {
+        base_url: base.to_string(),
+        model: "test-embed-model".to_string(),
+        api_key: None,
+        dims: None,
+    })
+    .unwrap()
+}
+
+/// knn 检索基建（T1 fix1）：2 维向量库 + 假 `/embeddings`（查询向量 =
+/// `query_vec`）+ 挂 embedder。返回 (门面, embeddings server)——server
+/// 须存活至断言完（wiremock drop 即关停）。
+async fn knn_harness(dir: &std::path::Path, query_vec: [f32; 2]) -> (Lingtai, MockServer) {
+    let lt = Lingtai::open_with_dims(dir, 2).unwrap();
+    let server = embeddings_returning(query_vec).await;
+    lt.set_embedder(Some(embedder_for(&server.uri())));
+    (lt, server)
+}
+
+/// 旧条向量直种（2 维与库同维——嵌入文本域由查询侧断言锁，这里只造
+/// 余弦几何）。
+async fn seed_vector(lt: &Lingtai, id: &str, v: [f32; 2]) {
+    lt.store.upsert_vector(id, 2, &v).await.unwrap();
 }
 
 /// 一条 active 记忆（scope 参数化——横向对账按同 scope 检索）。
@@ -118,12 +169,14 @@ const SCOPE: &str = "personal:hjx";
 /// `audit_write: superseded by <新条id>`）+ `memories.approved` 事件
 /// （actor=dream，pipeline=audit_on_write，reason 带 successor id——沿
 /// M30 §B1 形态）+ 新条不动（active）。请求形状：system prompt 逐字 +
-/// user JSON {new_memory, neighbors}。
+/// user JSON {new_memory, neighbors} + 查询向量 embed_text 同域
+/// （title+\n\n+body——与库内存量向量同域，knn 才有效）。
 #[tokio::test]
 async fn contradiction_supersedes_old_archives_and_appends_event() {
     let dir = tempfile::tempdir().unwrap();
-    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let (lt, embed_server) = knn_harness(dir.path(), Q).await;
     let old = active_memory(&lt, SCOPE, "选型 pnpm", "本仓库统一用 pnpm 管理依赖。").await;
+    seed_vector(&lt, &old.id, NEAR).await;
     let new = active_memory(
         &lt,
         SCOPE,
@@ -178,6 +231,17 @@ async fn contradiction_supersedes_old_archives_and_appends_event() {
         })
     );
 
+    // 查询向量同域锁：恰一次查询嵌入，input[0] = 新条 embed_text 形态
+    // （title+\n\n+body——库内存量向量即此形态嵌入）
+    let embs = embed_server.received_requests().await.expect("captured");
+    assert_eq!(embs.len(), 1, "对账恰一次查询嵌入");
+    let ebody: serde_json::Value = embs[0].body_json().expect("json body");
+    assert_eq!(
+        ebody["input"][0],
+        json!("选型 npm\n\n本仓库统一用 npm 管理依赖，不再用 pnpm。"),
+        "查询向量必须用 embed_text 形态（与库内向量同域）"
+    );
+
     // 请求形状：system=CROSS_CHECK_SYSTEM_PROMPT（逐字）；user=JSON
     // {new_memory:{title,body}, neighbors:[{index,title,body}]}
     let reqs = server.received_requests().await.expect("captured requests");
@@ -202,15 +266,18 @@ async fn contradiction_supersedes_old_archives_and_appends_event() {
     );
 }
 
-/// ① 伴生：新条 body 与旧条高度相似时，检索榜首是新条自身（BM25 完美
-/// 匹配）——近邻面必须剔除新条 id（否则把新条自己当矛盾对象归档）。
+/// ① 伴生：新条向量已落库时（encode 的后台嵌入与对账并发——竞态窗）
+/// 自身余弦恒 1.0 必居 knn 榜首——近邻面必须剔除新条 id（否则把新条
+/// 自己当矛盾对象归档）。
 #[tokio::test]
 async fn neighbor_retrieval_excludes_the_new_memory_itself() {
     let dir = tempfile::tempdir().unwrap();
-    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let (lt, _embed_server) = knn_harness(dir.path(), Q).await;
     let old = active_memory(&lt, SCOPE, "选型", "本仓库统一用 pnpm 管理依赖。").await;
-    // 新条与旧条仅一词之差——自身必然 BM25 榜首
+    seed_vector(&lt, &old.id, NEAR).await;
+    // 新条向量 = 查询向量（自身余弦 1.0，knn 榜首）
     let new = active_memory(&lt, SCOPE, "选型", "本仓库统一用 npm 管理依赖。").await;
+    seed_vector(&lt, &new.id, Q).await;
 
     let (server, chat) = chat_returning(
         r#"{"verdict":"supersede","reason":"pnpm 与 npm 矛盾，新记忆正确","old":1}"#,
@@ -242,8 +309,9 @@ async fn neighbor_retrieval_excludes_the_new_memory_itself() {
 async fn coexist_and_consistent_leave_both_active_no_action() {
     for verdict in ["coexist", "consistent"] {
         let dir = tempfile::tempdir().unwrap();
-        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        let (lt, _embed_server) = knn_harness(dir.path(), Q).await;
         let old = active_memory(&lt, SCOPE, "选型", "本仓库统一用 pnpm 管理依赖。").await;
+        seed_vector(&lt, &old.id, NEAR).await;
         let new = active_memory(&lt, SCOPE, "改选", "本仓库统一用 npm 管理依赖。").await;
 
         let (server, chat) =
@@ -285,8 +353,9 @@ async fn coexist_and_consistent_leave_both_active_no_action() {
 #[tokio::test]
 async fn new_suspect_flags_new_conflict_visible_in_review() {
     let dir = tempfile::tempdir().unwrap();
-    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let (lt, _embed_server) = knn_harness(dir.path(), Q).await;
     let old = active_memory(&lt, SCOPE, "选型 pnpm", "本仓库统一用 pnpm 管理依赖。").await;
+    seed_vector(&lt, &old.id, NEAR).await;
     let new = active_memory(&lt, SCOPE, "选型 npm", "本仓库统一用 npm 管理依赖。").await;
 
     let (_s, chat) =
@@ -336,8 +405,9 @@ async fn new_suspect_flags_new_conflict_visible_in_review() {
 #[tokio::test]
 async fn new_suspect_without_old_still_flags_generic_reason() {
     let dir = tempfile::tempdir().unwrap();
-    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    active_memory(&lt, SCOPE, "选型 pnpm", "本仓库统一用 pnpm 管理依赖。").await;
+    let (lt, _embed_server) = knn_harness(dir.path(), Q).await;
+    let old = active_memory(&lt, SCOPE, "选型 pnpm", "本仓库统一用 pnpm 管理依赖。").await;
+    seed_vector(&lt, &old.id, NEAR).await;
     let new = active_memory(&lt, SCOPE, "选型 npm", "本仓库统一用 npm 管理依赖。").await;
 
     let (_s, chat) = chat_returning(r#"{"verdict":"new_suspect","reason":"可疑"}"#).await;
@@ -356,20 +426,22 @@ async fn new_suspect_without_old_still_flags_generic_reason() {
     );
 }
 
-/// ④ 智能门（R-M43-2）——无近邻（异 scope 不串检 / 库空）→ 零 LLM 调用。
+/// ④ 智能门（R-M43-2）——无近邻（异 scope 不串检）→ 零 LLM 调用。
+/// 异 scope 旧条向量与查询向量**恒等**（余弦 1.0）：若 scope 下推失效
+/// 必过门触 LLM——本测试即 scope 隔离的活性锁。
 #[tokio::test]
 async fn no_neighbors_gates_without_llm_call() {
     let dir = tempfile::tempdir().unwrap();
-    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    // 异 scope 旧条：横向对账限同 scope，不得串检
-    active_memory(
+    let (lt, embed_server) = knn_harness(dir.path(), Q).await;
+    // 异 scope 旧条：knn filter 同 scope 精确下推，不得串检
+    let other = active_memory(
         &lt,
         "personal:other",
         "选型 pnpm",
         "本仓库统一用 pnpm 管理依赖。",
     )
     .await;
-    // 无 lexical 重叠的新条（同 scope，但检不出近邻）
+    seed_vector(&lt, &other.id, Q).await; // 与查询恒等——串检即穿门
     let new = active_memory(&lt, SCOPE, "无关", "周一站会改到下午三点。").await;
 
     let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
@@ -377,42 +449,43 @@ async fn no_neighbors_gates_without_llm_call() {
     assert_eq!(outcome, Outcome::Gated, "无近邻 → 门下（零 LLM 调用）");
     assert!(server.received_requests().await.unwrap().is_empty());
     assert_eq!(
+        embed_server.received_requests().await.unwrap().len(),
+        1,
+        "检索照跑（查询嵌入发生过）——门下是因为无近邻，不是检索缺席"
+    );
+    assert_eq!(
         lt.store.get_memory(&new.id).await.unwrap().unwrap().status,
         MemoryStatus::Active
     );
 }
 
-/// ④ 智能门——低相似（近邻在场但 top-1 检索分不足）：全库共享一个高频
-/// token（idf → 0，单命中分被压到门限之下）→ 门下零 LLM 调用。
-/// sqlite 纯 BM25 路（dream 测试族无 embedder）：实测单 token 单命中分
-/// ≈ 3·0.5/(N+0.5)（N=全库条数，本测试 N=81 含新条）≈ 0.018 < 0.03。
+/// ④ 智能门——低相似（近邻在场但 top-1 余弦 < 0.35）：无关旧条向量
+/// （cos ≈ 0.256）→ 门下零 LLM 调用（knn 命中后的分数语义——T1 fix1
+/// 换域锚：门拦的是余弦域弱相似，不是 RRF 融合分）。
 #[tokio::test]
 async fn low_similarity_top1_gates_without_llm_call() {
     let dir = tempfile::tempdir().unwrap();
-    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    // 80 条同 scope 旧条共享 "alpha"（每条一次）——高频 token 的 idf 压低
-    // 单命中分到门限之下（实测校准见测试头注释）
-    for i in 0..80 {
-        active_memory(
-            &lt,
-            SCOPE,
-            &format!("note {i}"),
-            &format!("alpha record number {i}"),
-        )
-        .await;
-    }
-    let new = active_memory(&lt, SCOPE, "fresh", "alpha brand new unrelated topic").await;
+    let (lt, embed_server) = knn_harness(dir.path(), Q).await;
+    // 无关旧条（同 scope、有余量词面重叠——词面近邻但语义正交）
+    let old = active_memory(&lt, SCOPE, "排期", "本周专注前端构建工具链。").await;
+    seed_vector(&lt, &old.id, FAR).await;
+    let new = active_memory(&lt, SCOPE, "选型", "本仓库统一用 npm 管理依赖。").await;
 
     let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
     let outcome = cross_check(&lt, &chat, &new, false, &mut 0).await;
     assert_eq!(
         outcome,
         Outcome::Gated,
-        "低相似 top-1 → 门下（零 LLM 调用）"
+        "低相似 top-1（余弦 < 0.35）→ 门下（零 LLM 调用）"
     );
     assert!(
         server.received_requests().await.unwrap().is_empty(),
         "门下不得触达 LLM"
+    );
+    assert_eq!(
+        embed_server.received_requests().await.unwrap().len(),
+        1,
+        "knn 照跑（命中后门上分数）——不是检索失败"
     );
     assert_eq!(
         lt.store.get_memory(&new.id).await.unwrap().unwrap().status,
@@ -420,15 +493,142 @@ async fn low_similarity_top1_gates_without_llm_call() {
     );
 }
 
-/// ⑥ 失败分类——HTTP 5xx：LlmError 计数跳过（不 Err、不动记忆）；
-/// ChatClient 不可达：同 skip（与 audit 整轮 Err 的差异锚——钩子在
-/// encode 主路内，整轮 Err 会丢 encode 产出）；坏 JSON：ParseFail；
-/// supersede 缺 old / old 序号越界：ParseFail 不动作。
+/// ④ 伴生（re-review Med）：Pending 旧条不参与对账——knn filter 仅
+/// Active。歧视性形态：6 条 Pending 向量对查询的余弦全部高于真相关
+/// Active 旧条（挤占 N+1=6 召回窗），若 filter 收 Pending 则 Active 被
+/// 挤出 rank 窗 → 门下零 LLM（覆盖面回退）；Active-only 下照常对账。
+#[tokio::test]
+async fn pending_crowd_does_not_push_active_out_of_recall_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lt, _embed_server) = knn_harness(dir.path(), Q).await;
+    // 6 条 Pending：向量对 Q 的余弦全部 > cos(Q, NEAR) ≈ 0.9984
+    // （k = N+1 = 6——恰好挤满召回窗）
+    let crowd = [
+        [0.96, 0.15],
+        [0.958, 0.15],
+        [0.956, 0.15],
+        [0.954, 0.15],
+        [0.952, 0.15],
+        [0.95, 0.16],
+    ];
+    for (i, v) in crowd.iter().enumerate() {
+        let p = lt
+            .add(NewMemory {
+                type_: MemoryType::Episodic,
+                scope: SCOPE.into(),
+                title: Some(format!("待复核 {i}")),
+                body: format!("待复核事项 {i}：本仓库构建工具链。"),
+                confidence: 0.8,
+                status: MemoryStatus::Pending,
+                tags: vec![],
+                sources: vec![],
+            })
+            .await
+            .unwrap();
+        seed_vector(&lt, &p.id, *v).await;
+    }
+    let old = active_memory(&lt, SCOPE, "选型 pnpm", "本仓库统一用 pnpm 管理依赖。").await;
+    seed_vector(&lt, &old.id, NEAR).await;
+    let new = active_memory(&lt, SCOPE, "选型 npm", "本仓库统一用 npm 管理依赖。").await;
+
+    let (server, chat) = chat_returning(
+        r#"{"verdict":"supersede","reason":"旧记忆称 pnpm，新记忆纠正为 npm","old":1}"#,
+    )
+    .await;
+    let outcome = cross_check(&lt, &chat, &new, false, &mut 0).await;
+    assert_eq!(
+        outcome,
+        Outcome::Decided(Verdict::SupersedeOld {
+            old_id: old.id.clone()
+        }),
+        "Active 旧条不被 Pending 挤出召回窗——对账照常触达"
+    );
+    // 送审 neighbors 只含 Active 旧条（Pending 不进对账面）
+    let reqs = server.received_requests().await.expect("captured requests");
+    let user = user_json_of(&reqs[0]);
+    let neighbors = user["neighbors"].as_array().unwrap();
+    assert_eq!(neighbors.len(), 1, "Pending 旧条不进送审面");
+    assert_eq!(neighbors[0]["body"], json!("本仓库统一用 pnpm 管理依赖。"));
+}
+
+/// ④ 智能门——无 embedder 部署（无 `[llm.embedding]`）→ `Outcome::Gated`
+/// 返回（与 link 级「无 embedder 整级 skip」同语义）：近邻向量在场也不
+/// 检索（无查询向量源），零 LLM 调用零写入。
+#[tokio::test]
+async fn no_embedder_gates_without_llm_call() {
+    let dir = tempfile::tempdir().unwrap();
+    // 不挂 embedder（近邻向量在场——证明门来自 embedder 缺席而非无近邻）
+    let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+    let old = active_memory(&lt, SCOPE, "选型 pnpm", "本仓库统一用 pnpm 管理依赖。").await;
+    seed_vector(&lt, &old.id, NEAR).await;
+    let new = active_memory(&lt, SCOPE, "选型 npm", "本仓库统一用 npm 管理依赖。").await;
+
+    let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
+    let outcome = cross_check(&lt, &chat, &new, false, &mut 0).await;
+    assert_eq!(
+        outcome,
+        Outcome::Gated,
+        "无 embedder → Gated（检索前提缺席，与 link 级整级 skip 同语义）"
+    );
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "零 LLM 调用"
+    );
+    for id in [&old.id, &new.id] {
+        assert_eq!(
+            lt.store.get_memory(id).await.unwrap().unwrap().status,
+            MemoryStatus::Active
+        );
+    }
+}
+
+/// ⑥ 失败分类——查询嵌入 HTTP 5xx：检索前提失败 → `RetrievalError`
+/// 计数跳过（不 Err、不触达对账 LLM、不动记忆）。
+#[tokio::test]
+async fn embed_http_5xx_counts_retrieval_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("embed upstream boom"))
+        .mount(&server)
+        .await;
+    lt.set_embedder(Some(embedder_for(&server.uri())));
+    let old = active_memory(&lt, SCOPE, "选型 pnpm", "本仓库统一用 pnpm 管理依赖。").await;
+    seed_vector(&lt, &old.id, NEAR).await;
+    let new = active_memory(&lt, SCOPE, "选型 npm", "本仓库统一用 npm 管理依赖。").await;
+
+    let (chat_server, chat) =
+        chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
+    assert_eq!(
+        cross_check(&lt, &chat, &new, false, &mut 0).await,
+        Outcome::RetrievalError,
+        "嵌入失败 = 检索前提失败（归既有 RetrievalError 分类）"
+    );
+    assert!(
+        chat_server.received_requests().await.unwrap().is_empty(),
+        "嵌入失败不触达对账 LLM"
+    );
+    for id in [&old.id, &new.id] {
+        assert_eq!(
+            lt.store.get_memory(id).await.unwrap().unwrap().status,
+            MemoryStatus::Active
+        );
+    }
+    assert!(versions_of(dir.path(), &new.id).is_empty());
+}
+
+/// ⑥ 失败分类——对账 LLM 面：HTTP 5xx → LlmError 计数跳过（不 Err、
+/// 不动记忆）；ChatClient 不可达 → 同 skip（与 audit 整轮 Err 的差异锚
+/// ——钩子在 encode 主路内，整轮 Err 会丢 encode 产出）；坏 JSON →
+/// ParseFail；supersede 缺 old / old 序号越界 → ParseFail 不动作。
 #[tokio::test]
 async fn failure_classes_skip_without_blocking_or_actions() {
     let dir = tempfile::tempdir().unwrap();
-    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let (lt, _embed_server) = knn_harness(dir.path(), Q).await;
     let old = active_memory(&lt, SCOPE, "选型 pnpm", "本仓库统一用 pnpm 管理依赖。").await;
+    seed_vector(&lt, &old.id, NEAR).await;
     let new = active_memory(&lt, SCOPE, "选型 npm", "本仓库统一用 npm 管理依赖。").await;
 
     // HTTP 5xx → LlmError，记忆不动
@@ -491,8 +691,9 @@ async fn failure_classes_skip_without_blocking_or_actions() {
 #[tokio::test]
 async fn unverifiable_takes_no_action() {
     let dir = tempfile::tempdir().unwrap();
-    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let (lt, _embed_server) = knn_harness(dir.path(), Q).await;
     let old = active_memory(&lt, SCOPE, "选型 pnpm", "本仓库统一用 pnpm 管理依赖。").await;
+    seed_vector(&lt, &old.id, NEAR).await;
     let new = active_memory(&lt, SCOPE, "选型 npm", "本仓库统一用 npm 管理依赖。").await;
 
     let (_s, chat) = chat_returning(r#"{"verdict":"unverifiable","reason":"依据不足"}"#).await;

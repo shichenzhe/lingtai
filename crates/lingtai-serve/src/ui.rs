@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{Extension, Form, Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use lingtai_core::Lingtai;
@@ -86,6 +86,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/ui/users/{username}/disable", post(ui_users_disable))
         .route("/ui/users/{username}/enable", post(ui_users_enable))
         .route("/ui/users/{username}/delete", post(ui_users_delete))
+        .route("/ui/export", get(export_page))
+        .route("/ui/export/download", get(export_download))
 }
 
 /// 顶部导航是否附管理链接（`/acl` 治理 + `/users` 账号 + `/project-team`
@@ -1997,6 +1999,149 @@ async fn ui_users_delete(
     let actor = users_actor(auth.as_deref());
     crate::api::audit_user_event(&st, crate::api::USER_EVENT_DELETED, &actor, &username).await;
     Redirect::to("/users").into_response()
+}
+
+// ---- UI 导出（`/ui/export` 页 + `/ui/export/download` 单文件下载） ----
+
+/// 下载端点查询串（表单 GET）：`scope` 前缀过滤（缺省全部）、
+/// `with_transcripts` 真值形（"1"/"on"/"true"）、`max_chars` 截断上限
+/// （缺省沿 core 24k 口径，0 = 不截断）。
+#[derive(Deserialize)]
+struct ExportQuery {
+    scope: Option<String>,
+    with_transcripts: Option<String>,
+    max_chars: Option<usize>,
+}
+
+/// 导出页/下载端点的门：超管（users 页同款门——UI 是管理面，自助导出
+/// 走 CLI/REST；transcripts 原文的隐私边界〔spec §12.27 A4〕在 admin
+/// 视角下不扩面：admin 本就是全库管理面）。
+fn export_denied(auth: Option<&AuthContext>) -> bool {
+    crate::auth::user_management_denied(auth).is_some()
+}
+
+fn export_forbidden_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Html(page(
+            "无权限 · 灵台",
+            "<h1>403 · 需要管理员权限</h1>\n             <p>数据导出仅限超管（users 表 <code>is_admin</code> 账号，\n             或 bootstrap token 持有者）。自助导出可用 <code>lingtai export</code> CLI。</p>\n             <p><a href=\"/\">← 返回搜索</a></p>",
+        )),
+    )
+        .into_response()
+}
+
+/// 导出选项页（零 JS 纯表单，GET 提交直达下载端点触发浏览器下载）。
+async fn export_page(
+    State(_st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    if export_denied(auth.as_deref()) {
+        return export_forbidden_response();
+    }
+    Html(page(
+        "数据导出 · 灵台",
+        &format!(
+            "<h1>数据导出</h1>\n\
+             <p>导出为单文件 Markdown（记忆层全状态逐条 + 可选 transcripts 原文，\n\
+             逐条 frontmatter 口径与 <code>lingtai export</code> CLI 一致）。</p>\n\
+             <form method=\"get\" action=\"/ui/export/download\">\n\
+             <label>scope 前缀过滤（缺省全部，如 <code>personal:alice</code>）\n\
+             <input type=\"text\" name=\"scope\" placeholder=\"personal:alice\"></label><br>\n\
+             <label><input type=\"checkbox\" name=\"with_transcripts\" value=\"1\"> 追加 transcripts 原文（T0）</label><br>\n\
+             <label>transcripts 截断上限（chars，0 = 不截断）\n\
+             <input type=\"number\" name=\"max_chars\" value=\"{}\" min=\"0\"></label><br>\n\
+             <button type=\"submit\">导出下载</button>\n\
+             </form>",
+            lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS
+        ),
+    ))
+    .into_response()
+}
+
+/// 下载端点：`text/markdown` 附件流式（内存拼装——管理员单次操作，库级
+/// 数据量峰值可接受；流式分块优化递延）。
+async fn export_download(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Query(q): Query<ExportQuery>,
+) -> Response {
+    if export_denied(auth.as_deref()) {
+        return export_forbidden_response();
+    }
+    let scope = q.scope.as_deref().filter(|s| !s.trim().is_empty());
+    let with_t0 = q
+        .with_transcripts
+        .as_deref()
+        .is_some_and(|v| matches!(v, "1" | "on" | "true" | "yes"));
+    let max_chars = q
+        .max_chars
+        .unwrap_or(lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS);
+
+    let mems = match st
+        .lt
+        .store
+        .list_memories(None, None, scope, u32::MAX, 0)
+        .await
+    {
+        Ok(m) => m,
+        Err(e) => return crate::api::error_response(e),
+    };
+    let transcripts = if with_t0 {
+        match st.lt.store.unprocessed_transcripts(None, u32::MAX).await {
+            Ok(t) => t,
+            Err(e) => return crate::api::error_response(e),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let now = chrono::Utc::now();
+    let mut md = format!(
+        "# lingtai export\n\n\
+         - generated: {}\n\
+         - scope filter: {}\n\
+         - memories: {} rows（全状态）\n\
+         - transcripts: {} rows{}\n\n\
+         ## memories\n\n",
+        now.to_rfc3339(),
+        scope.unwrap_or("(all)"),
+        mems.len(),
+        transcripts.len(),
+        if with_t0 { "" } else { "（未含）" }
+    );
+    for m in &mems {
+        // 标题行防换行破坏结构（Content-Type 是 text/markdown，无 XSS 面）
+        let title = lingtai_core::export::label(m).replace(['\n', '\r'], " ");
+        md.push_str(&format!(
+            "### {} · {}\n\n{}\n\n---\n\n",
+            m.id,
+            title,
+            lingtai_core::export::memory_md(m)
+        ));
+    }
+    if with_t0 {
+        md.push_str("## transcripts\n\n");
+        for t in &transcripts {
+            md.push_str(&format!(
+                "### {} · owner={}\n\n{}\n\n---\n\n",
+                t.id,
+                t.owner,
+                lingtai_core::export::transcript_md(t, max_chars)
+            ));
+        }
+    }
+
+    let filename = format!("lingtai-export-{}.md", now.format("%Y%m%d-%H%M%S"));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{filename}\""),
+        )
+        .body(axum::body::Body::from(md))
+        .unwrap()
 }
 
 #[cfg(test)]

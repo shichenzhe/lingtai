@@ -101,6 +101,7 @@ PreCompact 输出契约（M7 起，2026-11 实查 code.claude.com/docs/en/hooks 
 | `lingtai doctor` | | 连通性检测：GET `/api/index` + POST `/mcp` initialize 握手（均携带已配置 token），表格输出 OK/FAIL + 后端显示一行（`x-lingtai-storage` 头，M4）+ 鉴权探测一行（M8：401 时提示配置 `LINGTAI_TOKEN`/`[client] auth_token` 或 token 被拒）；任一检查失败退出码 1 |
 | `lingtai embed` | `--batch <N>`（缺省 32）、`--config <PATH>`（全局） | 向量嵌入回填：REST 调 `POST /api/admin/embed-backfill`（服务端持有 embedder，CLI 保持远程消费方），stdout 一行摘要 |
 | `lingtai watch` | `--dir <PATH>`（缺省 `[client] memory_dir`）、`--debounce-ms <N>`（缺省 2000）、`--pull-secs <N>`（缺省 30） | auto memory 目录跨机双向同步（走 REST，见下节） |
+| `lingtai import` | `<AGENT>`（必填）、`--path <ROOT>`（覆盖默认扫描根）、`--since <RFC3339>`（mtime 过滤）、`--limit <N>`、`--dry-run`（零请求只打印摘要）、`--config <PATH>`（全局） | Agent session 历史导入（多 Agent 采集，走 REST `POST /api/capture`）：切段/脱敏/时间保真由 lingtai-ingest 公共层统一施加，幂等可重放（同键 exact 替换无版本污染）；stdout 一行摘要（会话/段/请求/跳过/脱敏命中/at 范围）。已实现 7 家：`claude-code` / `pi` / `opencode` / `codex` / `gemini-cli` / `cursor` / `trae`；`qoder` / `qwen-office` / `doubao-work` / `workbuddy` / `deepseek-harness` 暂未支持（等待格式样本，非零退出指路） |
 | `lingtai eval` | `--suite <NAME>`（缺省 `synth-zh-100`；与 `--dataset-file` 互斥）、`--dataset-file <PATH>`（M19 外部基准数据集 JSON，见「检索质量评测」节）、`--k <LIST>`（逗号分隔，缺省 `5,20`）、`--embedding-url <URL>` + `--embedding-model <M>`（成对可选）、`--json`、`--seed <N>`（缺省 42）、`--adopt <N>`（缺省 0；M17 采纳注入——gold 前 N 条 GET 触访问时间戳，recency A/B 度量用）、`--data-dir <PATH>`（M28 预热库跨臂复用，见「eval 执行效率」段）、`--warmup-secs <N>`（缺省 0；M28 图边集收敛等待上限秒）、`--qa-judge`（M29 LLM-as-judge QA 评测层：检索 top-5 上下文 → chat 生成 → judge 0/1 打分；需数据集 queries 带 answer + env 的 `[llm.chat]` 段，见「QA-judge 评测层」节）；env `LINGTAI_EVAL_EXTRA_TOML`（可选，追加进临时 serve 配置——调优 A/B 用，LLM 臂 `[llm.chat]` 注入同此） | 检索质量评测：自起临时 serve（tempdir + 随机端口 + 结束全清，sqlite 态，不碰真实库），seeded 确定性数据集（词法簇 + 改写簇，跨 scope 播种）或外部基准数据集（LOCOMO/LongMemEval 转换产物），输出 recall@k / MRR 两子集分列表格或 JSON（见「检索质量评测」节） |
 
 `--type` 取值：`episodic | semantic | procedural | feedback | user`。
@@ -144,6 +145,42 @@ lingtai watch --dir /path/to/dir --debounce-ms 2000 --pull-secs 30
 - **删除不传播**：本地删文件不会删服务端条目（记忆"只翻转不删除"的既有语义；不再需要的条目走审核端点置 archived）。同理，条目被审核置 archived 后，对应文件的后续编辑不会自动生效（upsert 保持条目 archived 状态、pull 只拉 active——保持人工归档决定，需要恢复走审核端点/回滚）。
 - **写入门禁交互（M12）**：服务端配 `[governance] require_approval` 命中 `watch_scope` 时，watch push 的新条目落 `pending` 待审（响应 `status` 键如实反映）——此时 pull 拉不到该条（pull 只拉 active），文件侧与服务端暂时不一致属预期，`/review` 批准后下一轮 pull 落盘对齐。
 
+### 多 Agent session 采集（`lingtai import` + `[ingest]`）
+
+多 Agent 会话原始数据采集分两条路，**同键幂等收敛**（去重键 `(owner, machine, session_id)` upsert，内容一致判 exact 替换无版本污染，重复导入/多路并发都安全）：
+
+1. **首次历史导入**：`lingtai import <agent>`（CLI 走 REST `POST /api/capture`，与 session-end hook 同端点）：
+
+```bash
+lingtai import pi --dry-run          # 先看摘要：会话/段/跳过/脱敏命中/at 范围（零请求）
+lingtai import pi                    # 真跑；幂等可重放
+lingtai import claude-code --limit 5 --since 2026-11-01T00:00:00Z
+lingtai import opencode --path /path/to/other/machine/data   # 导别机数据
+```
+
+2. **持续增量采集**：serve 内置 `ingest_sched` 调度器（配置节 `[ingest]`），定时扫描各 Agent 存储目录，会话文件**静默后**（mtime 距今 > `quiet_secs` 且 (mtime,size) 与水位不同）自动入库；与 Claude Code session-end hook 并行不冲突（hook 抓即时，调度抓漏网与其余 Agent）。水位复用 `dream_state` kv（键前缀 `ingest:`），稳态安静（全零轮不落事件），有动作轮落 `events` 表 `kind="ingest.scan"`：
+
+```toml
+[ingest]
+agents = ["claude-code", "pi", "opencode"]   # 空 = 不启动调度（缺省）
+interval_secs = 300                            # 扫描间隔（缺省）
+quiet_secs = 120                               # 会话静默判定（缺省）
+```
+
+**支持矩阵**（12 家；spec `docs/superpowers/specs/2026-11-23-multi-agent-ingest-design.md` §5.4）：
+
+| Agent | 默认扫描根（macOS） | 形态 | 状态 |
+|---|---|---|---|
+| claude-code | `~/.claude/projects/**/*.jsonl` | JSONL 事件流 | ✅ 实测 |
+| pi | `~/.pi/agent/sessions/<cwd>/*.jsonl` | JSONL 事件流 v3 | ✅ 实测 |
+| opencode | `~/.local/share/opencode/opencode.db` | SQLite 三表（只读） | ✅ 实测 |
+| codex | `~/.codex/sessions/**/rollout-*.jsonl` | JSONL rollout | fixture（待实机） |
+| gemini-cli | `~/.gemini/tmp/<hash>/`（最大 json） | JSON history | fixture（待实机） |
+| cursor / trae | `~/Library/Application Support/{Cursor,Trae}/User/workspaceStorage/<hash>/state.vscdb` | SQLite ItemTable 宽键扫描 | fixture（待实机） |
+| qoder / qwen-office / doubao-work / workbuddy / deepseek-harness | — | 未知 | 等待格式样本（报错指路） |
+
+**公共规则**（lingtai-ingest `extract.rs`，自 M35 convert_devlog 提升）：30min 时间窗 / 20 条消息切段；`session_id = <key>-w<NNN>`；`at` = 窗首消息原 timestamp（时间保真，绝不用墙钟；IDE 库无逐消息时间时 mtime 兜底）；`[U]/[A]` 角色前缀拼接；24k chars 截断；内置凭据脱敏正则组**必过滤无开关**（命中计数进摘要）；`machine` 统一 `hostname -s`。SQLite 源一律只读打开；坏文件逐因计数跳过不静默。
+
 ## 配置参考
 
 **serve 配置**（`lingtai serve --config`；全部键可缺省，见 `config.example.toml`）：
@@ -160,6 +197,11 @@ bind = "0.0.0.0:8420"     # 监听地址
 backend = "sqlite"        # 存储后端（M3-4）：sqlite（缺省）| postgres（团队部署）
 data_dir = "./data"       # sqlite 库/tantivy 索引/快照目录（postgres 时承载快照；
                           # tantivy 逃生舱时仍承载索引缓存——见「PostgreSQL 团队部署」节）
+
+# [ingest]                                      # 增量采集调度（多 Agent 采集节）；整段缺省 = agents 空 = 不调度
+# agents = ["claude-code", "pi", "opencode"]    # 启用的 Agent（registry 按名解析）
+# interval_secs = 300                           # 扫描间隔（秒，缺省 300）
+# quiet_secs = 120                              # 会话静默判定（秒，缺省 120；mtime 距今不足不采）
 
 # [storage.postgres]                          # 仅 backend = "postgres" 时消费
 # dsn = "postgresql://user:pass@host:5432/lingtai"  # 必填：缺失或连不上启动即报错，不回退 sqlite
@@ -254,6 +296,19 @@ default_user = "default"  # owner=="default"（未鉴权/单 token 部署的恒�
                            # 具名 owner 恒落 personal:<owner> 不受此键影响，
                            # 水位键恒按原始 owner 命名空间（缺省 "default"）
 audit_sample = 20         # 纠错级每轮随机抽查条数（0 = 关闭纠错级）
+audit_on_write = true     # M43：on-write 横向对账——encode 每条新记忆入库后
+                           # 对照同 scope 既有记忆找矛盾（纯向量 knn 近邻 top-5
+                           # + 余弦智能门 0.35〔与 [dream.link] sim_floor 同域，
+                           # M21 校准〕+ LLM 裁决五值 verdict）：supersede_old
+                           # = 旧条归档（reason 落款 superseded by <新条id>，
+                           # M30 §B1 自动批准，软删可回滚）+ memories.approved
+                           # pipeline=audit_on_write 事件；new_suspect = 新条
+                           # conflict 进 /review 人工裁决（不拒新）；其余
+                           # verdict 不动作。失败计数跳过不阻断 encode 主路
+                           # （轮日志 on_write_* 观测）；false = 钩子整体短路
+                           # （encode 行为零漂移——关态事件 payload 仍带四个
+                           # on_write_*: 0 additive 计数键）；缺省 true（有意
+                           # 行为变更——矛盾发现从 audit 采样运气改为写入即查）
 upgrade_scan = 2000       # 升级级每轮扫描的最近 active episodic 窗口（0 = 关闭升级级）
 merge_scan = 1000         # 归并级每轮扫描的最近 active 记忆窗口（0 = 关闭归并级）
 decay_soft_days = 90      # 衰减级软降阈值（天，M7）：unaccessed 超此天数 →
@@ -1210,6 +1265,8 @@ curl -X DELETE -H "Authorization: Bearer <超管token>" \
 
 Web UI `/acl` 页（顶部导航「ACL」链接，与「用户」`/users` 同屏，仅超管可见）：现有授权列表 + 逐行删除 + 新增/更新表单（303 PRG、零 JS，XSS 转义沿用）。非超管访问管理面 → 403（`{"error":"forbidden for scope acl as admin"}`）；无鉴权模式下管理面同既有端点开放（内网信任态）。
 
+Web UI `/ui/export` 数据导出页（仅超管，users 页同款门）：scope 前缀过滤 + 可选 transcripts 原文（T0）+ 截断上限的纯表单（零 JS），GET 提交直达 `/ui/export/download` 触发浏览器下载——单文件 Markdown（`text/markdown` 附件），逐条内容与 `lingtai export` CLI 的 frontmatter 口径完全一致（`memory_md`/`transcript_md` 同源复用），截断行标 `truncated`/`chars_total` 不静默。管理员视角全库导出（admin 本就是全库管理面，A4 隐私边界不扩面）；成员自助导出走 CLI（本地直读）或 REST `/api/memories`。
+
 **开鉴权/调整权限前先审计**：对已运行实例开启多用户鉴权、或调整用户/ACL 前，先 `GET /api/acl` 过一遍全量授权行——确认没有意外授权（他人遗留的 writer/admin 行、拼错的 scope）。PUT 覆盖/DELETE 均幂等，可安全清理；无鉴权模式下该端点同样可读（信任态），升级前审计不留窗口。
 
 **配方示例**：
@@ -1287,3 +1344,12 @@ require_approval = ["team:*"]   # 团队库的新写入一律待审；personal:*
 6. **晋升管道的三前提**（缺一则对应相空转，不报错）：`[llm.chat]` 在场（判定器；缺席晋升级整轮 skip）；encode 项目打标在产三段子 scope（LLM 判不出时 M44 目录名 fallback 兜底——hooks 上报的 `$PWD` 目录名是合法 slug 即可）；L2 另需 project_team 映射行。运维观测走 `dream.promote` 事件（`events_tail`）与 `/review` 待审段（低置信 pending 提议）。见「项目晋升（promote）」节。
 7. **watch 与门禁交互**：成员机 `lingtai watch` 的 `watch_scope` 指本人三段子 scope（如 `personal:alice:lingtai`——与 Claude Code autoMemoryDirectory 同目录配对）；push 命中 require_approval 模式的新条目落 **pending**、pull 只拉 **active**——批准前文件侧与服务端暂不一致属预期，`/review` 批准后下一轮 pull 落盘对齐（详见「lingtai watch」节的门禁交互注记）。
 
+## 多 Agent 采集验收口径（`lingtai import` + `[ingest]`；spec 2026-11-23）
+
+- [ ] `lingtai import claude-code --limit 3 --dry-run`：真数据摘要合理（会话/段/时间范围），脱敏计数如实（有凭据语料时 > 0）
+- [ ] `lingtai import pi --limit 3 --dry-run` / `lingtai import opencode --dry-run`：真数据跑通
+- [ ] `lingtai import qoder` → 非零退出 + "该 Agent 暂未支持，等待格式样本"
+- [ ] 重复执行同一 import 两遍（真跑）：第二遍 requests=段数（exact 替换），`memory_versions` 行数不膨胀
+- [ ] `[ingest] agents=["claude-code"] interval_secs=2 quiet_secs=0` 起 serve（root 覆盖面见 ingest_sched 测试）：新写一个 jsonl 进扫描目录并静默后，≤2 轮内 `events` 表出现 `ingest.scan` 且 `transcripts` 新增
+- [ ] 进行中文件（mtime 持续更新）不被采集（`quiet_secs` 判定）
+- [ ] `GET /api/l0` 摘要包含新导入 agent 的会话内容线索

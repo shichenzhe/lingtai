@@ -1771,6 +1771,36 @@ async fn parse_fail_retry_llm_error_classifies_and_advances() {
 
 // ---- M43（on-write 横向对账）：encode 钩子接线 + 零漂移锁 ----
 
+/// 对账近邻几何（T1 fix1 起 knn 检索路）：查询向量 / 语义相关旧条向量
+/// （cos ≈ 0.998 ≫ 0.35 门）。
+const Q: [f32; 2] = [0.95, 0.15];
+const NEAR: [f32; 2] = [0.99, 0.1];
+
+/// 假 embeddings（T1 fix1）：对 `/embeddings` 恒回 `vec`。与 chat 分立
+/// server——chat 请求计数断言不含嵌入调用（encode 的后台嵌入与对账
+/// 查询嵌入都打到本 server，恒回同向量无妨）。
+async fn embeddings_returning(vec: [f32; 2]) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"index": 0, "embedding": vec}]
+        })))
+        .mount(&server)
+        .await;
+    server
+}
+
+fn embedder_for(base: &str) -> lingtai_core::vector::Embedder {
+    lingtai_core::vector::Embedder::new(&lingtai_core::llm::EmbedCfg {
+        base_url: base.to_string(),
+        model: "test-embed-model".to_string(),
+        api_key: None,
+        dims: None,
+    })
+    .unwrap()
+}
+
 /// 直查 memory_versions 的 reason（M43 落款断言用，沿 audit 测试同款
 /// 只读连接）。
 fn version_reasons(data_dir: &std::path::Path, memory_id: &str) -> Vec<String> {
@@ -1865,8 +1895,12 @@ async fn audit_on_write_false_short_circuits_hook_zero_drift() {
 #[tokio::test]
 async fn audit_on_write_hook_supersedes_contradicting_old() {
     let dir = tempfile::tempdir().unwrap();
-    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // T1 fix1：对账走 knn——2 维库 + 假 embeddings + 旧条向量种入
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let embed_server = embeddings_returning(Q).await;
+    lt.set_embedder(Some(embedder_for(&embed_server.uri())));
     let old = preset_old(&lt, "本仓库统一用 pnpm 管理依赖。").await;
+    lt.store.upsert_vector(&old.id, 2, &NEAR).await.unwrap();
     upsert(
         &lt,
         "s-1",
@@ -1952,8 +1986,12 @@ async fn audit_on_write_hook_supersedes_contradicting_old() {
 #[tokio::test]
 async fn audit_on_write_hook_llm_failure_skips_and_encodes() {
     let dir = tempfile::tempdir().unwrap();
-    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // T1 fix1：对账走 knn——2 维库 + 假 embeddings + 旧条向量种入
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let embed_server = embeddings_returning(Q).await;
+    lt.set_embedder(Some(embedder_for(&embed_server.uri())));
     let old = preset_old(&lt, "本仓库统一用 pnpm 管理依赖。").await;
+    lt.store.upsert_vector(&old.id, 2, &NEAR).await.unwrap();
     let t = upsert(
         &lt,
         "s-1",

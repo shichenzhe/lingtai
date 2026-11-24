@@ -1,0 +1,254 @@
+//! Claude Code adapter（行为自 M35 `convert_devlog` 等价迁移，spec §5.4）。
+//!
+//! 源：`~/.claude/projects/<项目目录编码>/*.jsonl`，逐行 JSON 事件流——
+//! 只取 `type` ∈ {user, assistant} 行的 `message.content` 文本（string 直取；
+//! parts 数组只取 `type=="text"` 的 part——thinking/tool_use/tool_result/
+//! mcp_* 剥离）；`timestamp` 必需（RFC3339 原串保真透传）；空文本跳过。
+//! project = 文件父目录名（Claude Code 的项目目录即编码后的 cwd）。
+
+use std::path::Path;
+
+use anyhow::Result;
+
+use crate::adapter::{AgentAdapter, RawSegment, Role, SessionFile};
+
+/// Claude Code 适配器。
+pub struct ClaudeCodeAdapter;
+
+impl AgentAdapter for ClaudeCodeAdapter {
+    fn agent(&self) -> &'static str {
+        "claude-code"
+    }
+
+    fn default_roots(&self) -> Vec<std::path::PathBuf> {
+        dirs::home_dir()
+            .map(|h| h.join(".claude/projects"))
+            .into_iter()
+            .collect()
+    }
+
+    fn list_sessions(
+        &self,
+        root: &Path,
+        since: Option<std::time::SystemTime>,
+    ) -> Result<Vec<SessionFile>> {
+        list_jsonl_dir(root, since)
+    }
+
+    fn parse(&self, file: &SessionFile) -> Result<Vec<RawSegment>> {
+        let project = file.project.clone().unwrap_or_else(|| {
+            file.path
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "claude-code".to_string())
+        });
+        let session_key = file
+            .path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "session".to_string());
+        let raw = std::fs::read_to_string(&file.path)?;
+        let mut messages = Vec::new();
+        for line in raw.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue; // 坏行跳过（计数面归编排层日志）
+            };
+            let ty = v.get("type").and_then(serde_json::Value::as_str);
+            let role = match ty {
+                Some("user") => Role::User,
+                Some("assistant") => Role::Assistant,
+                _ => continue, // attachment/api-request/queue-operation/summary 等
+            };
+            let Some(ts) = v.get("timestamp").and_then(serde_json::Value::as_str) else {
+                continue; // 缺 timestamp：时间保真链断，跳过不猜
+            };
+            let content = v
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let text = extract_text(&content);
+            if text.trim().is_empty() {
+                continue;
+            }
+            messages.push((role, text, ts.to_string()));
+        }
+        Ok(vec![RawSegment {
+            session_key,
+            project,
+            messages,
+        }])
+    }
+}
+
+/// `message.content` → 纯文本：string 直取；parts 数组只取 `type=="text"`
+/// 的 `text` 字段（多 part 换行拼接）。
+fn extract_text(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| {
+                if p.get("type").and_then(serde_json::Value::as_str) == Some("text") {
+                    p.get("text").and_then(serde_json::Value::as_str)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<&str>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// 目录 → 会话文件清单（`.jsonl` 过滤、路径字典序、mtime/size 就绪）。
+/// 兼容两层：root 直接含 .jsonl（指到项目目录）或 root 含项目子目录再含
+/// .jsonl（root = projects 根——project 取子目录名）。目录缺失 = 空扫描
+/// 非错误（root 候选逐个试，缺席属常态）。
+pub(crate) fn list_jsonl_dir(
+    root: &Path,
+    since: Option<std::time::SystemTime>,
+) -> Result<Vec<SessionFile>> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return Ok(out);
+    };
+    for e in rd.filter_map(|e| e.ok()) {
+        let p = e.path();
+        if p.is_dir() {
+            // 项目子目录一层：内层 .jsonl 计入（project = 子目录名）
+            if let Ok(inner) = std::fs::read_dir(&p) {
+                for ie in inner.filter_map(|ie| ie.ok()) {
+                    if let Some(f) = jsonl_entry(&ie.path(), p.file_name(), since) {
+                        out.push(f);
+                    }
+                }
+            }
+        } else if let Some(f) = jsonl_entry(&p, None, since) {
+            out.push(f);
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path)); // 路径字典序 = 确定性会话序
+    Ok(out)
+}
+
+/// 单路径 → SessionFile（非 .jsonl / since 之外 / 取不到元数据 → None）。
+fn jsonl_entry(
+    p: &Path,
+    project_dir: Option<&std::ffi::OsStr>,
+    since: Option<std::time::SystemTime>,
+) -> Option<SessionFile> {
+    if !p.is_file() || p.extension().and_then(|x| x.to_str()) != Some("jsonl") {
+        return None;
+    }
+    let md = std::fs::metadata(p).ok()?;
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Some(s) = since {
+        let m = std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime);
+        if m < s {
+            return None;
+        }
+    }
+    Some(SessionFile {
+        path: p.to_path_buf(),
+        project: project_dir.map(|n| n.to_string_lossy().into_owned()),
+        mtime_secs: mtime,
+        size: md.len(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::registry;
+    use std::sync::Arc;
+
+    /// 最小 jsonl 行集（自 convert_devlog tests 原样迁移）：user string
+    /// content / assistant parts（text + thinking + tool_use + tool_result +
+    /// mcp_tool_use）/ 非 user|assistant 行 / 空文本行——只留 2 条文本消息。
+    const MINI: &str = r#"{"type":"queue-operation","timestamp":"2026-11-15T02:10:05.016Z"}
+{"type":"user","timestamp":"2026-11-15T02:10:05.100Z","message":{"role":"user","content":"客户端存在的意义是什么？"}}
+{"type":"assistant","timestamp":"2026-11-15T02:10:09.500Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"内部推理应剥离"},{"type":"text","text":"分层记忆的检索入口。"},{"type":"tool_use","name":"Bash","input":{"command":"ls"}},{"type":"tool_result","content":"文件列表"},{"type":"mcp_tool_use","name":"graph"}]}}
+{"type":"user","timestamp":"2026-11-15T02:11:00.000Z","message":{"role":"user","content":[{"type":"text","text":"   "}]}}
+{"type":"summary","timestamp":"2026-11-15T02:12:00.000Z","summary":"会话摘要行不入语料"}
+{"type":"user","message":{"role":"user","content":"缺 timestamp 应跳过"}}
+not-json-at-all
+"#;
+
+    #[test]
+    fn parses_text_only_and_strips_tool_thinking_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj-x");
+        std::fs::create_dir_all(&proj).unwrap();
+        let p = proj.join("sess-a.jsonl");
+        std::fs::write(&p, MINI).unwrap();
+        let ad: Arc<dyn AgentAdapter> = Arc::new(ClaudeCodeAdapter);
+        let files = ad.list_sessions(dir.path(), None).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, p);
+        let segs = ad.parse(&files[0]).unwrap();
+        assert_eq!(segs.len(), 1, "单文件单段");
+        assert_eq!(segs[0].session_key, "sess-a");
+        assert_eq!(segs[0].project, "proj-x", "project = 父目录名");
+        assert_eq!(segs[0].messages.len(), 2, "只留 2 条非空文本消息");
+        assert_eq!(
+            segs[0].messages[0],
+            (
+                Role::User,
+                "客户端存在的意义是什么？".into(),
+                "2026-11-15T02:10:05.100Z".into()
+            )
+        );
+        assert_eq!(
+            segs[0].messages[1],
+            (
+                Role::Assistant,
+                "分层记忆的检索入口。".into(),
+                "2026-11-15T02:10:09.500Z".into()
+            ),
+            "thinking/tool_use/tool_result/mcp_tool_use 全剥离，只留 text part"
+        );
+    }
+
+    #[test]
+    fn default_roots_point_at_claude_projects() {
+        let ad: Arc<dyn AgentAdapter> = Arc::new(ClaudeCodeAdapter);
+        assert!(
+            ad.default_roots()
+                .iter()
+                .any(|p| p.ends_with(".claude/projects"))
+        );
+    }
+
+    #[test]
+    fn missing_root_is_empty_scan_and_since_filters() {
+        let ad: Arc<dyn AgentAdapter> = Arc::new(ClaudeCodeAdapter);
+        let files = ad
+            .list_sessions(std::path::Path::new("/nonexistent/nowhere"), None)
+            .unwrap();
+        assert!(files.is_empty(), "缺目录 = 空扫描非错误");
+        // since 过滤：未来时刻全滤掉
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.jsonl"), "{}").unwrap();
+        let future = Some(std::time::SystemTime::now() + std::time::Duration::from_secs(3600));
+        assert!(ad.list_sessions(dir.path(), future).unwrap().is_empty());
+        let past = Some(std::time::SystemTime::now() - std::time::Duration::from_secs(3600));
+        assert_eq!(ad.list_sessions(dir.path(), past).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn registry_serves_claude_code() {
+        let ad = registry("claude-code").unwrap();
+        assert_eq!(ad.agent(), "claude-code");
+    }
+}

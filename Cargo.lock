@@ -1732,6 +1732,7 @@ dependencies = [
  "csv",
  "dirs",
  "lingtai-core",
+ "lingtai-ingest",
  "lingtai-mcp",
  "lingtai-serve",
  "notify",
@@ -1794,6 +1795,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "lingtai-ingest"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "dirs",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "lingtai-mcp"
 version = "0.1.0"
 dependencies = [
@@ -1823,6 +1838,7 @@ dependencies = [
  "form_urlencoded",
  "lingtai-core",
  "lingtai-dream",
+ "lingtai-ingest",
  "lingtai-mcp",
  "rand 0.9.5",
  "reqwest",

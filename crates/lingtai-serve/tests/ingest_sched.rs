@@ -1,0 +1,181 @@
+//! ingest 调度器测试（spec §7）：静默后采集入库 + 水位推进 + 事件落账；
+//! 进行中（未静默）不采；agents 空 = 不 spawn。
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use lingtai_core::Lingtai;
+use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_serve::AppState;
+use lingtai_serve::IngestCfg;
+use lingtai_serve::ingest_sched::spawn_with_roots;
+
+const MINI: &str = r#"{"type":"user","timestamp":"2026-11-15T02:10:05.100Z","message":{"role":"user","content":"调度器测试问题"}}
+{"type":"assistant","timestamp":"2026-11-15T02:10:09.500Z","message":{"role":"assistant","content":[{"type":"text","text":"调度器测试回答。"}]}}
+"#;
+
+fn test_state(dir: &std::path::Path) -> AppState {
+    let lt = Arc::new(Lingtai::open_with_dims(dir, 2).unwrap());
+    let backend = Arc::new(DirectBackend::with_defaults(lt.clone()));
+    AppState {
+        lt,
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:default".into(),
+        },
+        governance: lingtai_serve::governance::GovernanceGate::default(),
+        l0: lingtai_serve::l0::GenState::default(),
+    }
+}
+
+/// mtime 设到过去（touch -t；不引 filetime 依赖）。
+fn age_file(path: &std::path::Path) {
+    let _ = std::process::Command::new("touch")
+        .arg("-t")
+        .arg("202011231200")
+        .arg(path)
+        .status();
+}
+
+async fn ingest_events(lt: &Lingtai) -> i64 {
+    // events 表近窗直查（判"新增"足够）
+    lt.store
+        .list_recent_events(30)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, kind, _, _)| kind == "ingest.scan")
+        .count() as i64
+}
+
+#[tokio::test]
+async fn quiet_file_imports_once_advances_watermark_then_silent() {
+    let data = tempfile::tempdir().unwrap();
+    let st = test_state(data.path());
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("s1.jsonl"), MINI).unwrap();
+    age_file(&root.path().join("s1.jsonl"));
+
+    let mut roots = HashMap::new();
+    roots.insert("claude-code".to_string(), vec![root.path().to_path_buf()]);
+    let cfg = IngestCfg {
+        agents: vec!["claude-code".into()],
+        interval_secs: 1,
+        quiet_secs: 0,
+    };
+    let h = spawn_with_roots(st.clone(), &cfg, roots.clone());
+
+    // 两轮窗口（interval 1s + 首 tick 立即）
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    h.abort();
+
+    // 段已入库：transcripts 含 s1-w001（agent=claude-code，at 保真）
+    let rows = st
+        .lt
+        .store
+        .recent_session_transcripts("default", 10)
+        .await
+        .unwrap();
+    let hit = rows.iter().find(|r| r.session_id == "s1-w001");
+    let hit = hit.expect("段 s1-w001 应已入库");
+    assert_eq!(hit.agent, "claude-code");
+    assert!(
+        hit.at.starts_with("2026-11-15T02:10:05"),
+        "at 时间保真：{}",
+        hit.at
+    );
+    // 水位已写
+    let wm = st
+        .lt
+        .store
+        .get_dream_state(&format!(
+            "ingest:claude-code:{}",
+            root.path().join("s1.jsonl").display()
+        ))
+        .await
+        .unwrap();
+    assert!(wm.is_some(), "水位键已写");
+
+    // 第二轮全零（水位命中）→ 事件数不增：重新起 1 轮验证
+    let before = ingest_events(&st.lt).await;
+    let h2 = spawn_with_roots(st.clone(), &cfg, roots);
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    h2.abort();
+    let after = ingest_events(&st.lt).await;
+    assert_eq!(
+        before, after,
+        "稳态安静：水位命中的轮不新增事件（{before} -> {after}）"
+    );
+    assert!(before >= 1, "首轮动作轮有事件");
+}
+
+#[tokio::test]
+async fn fresh_file_waits_for_quiet() {
+    let data = tempfile::tempdir().unwrap();
+    let st = test_state(data.path());
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("s2.jsonl"), MINI).unwrap();
+    // 不 age：mtime = 现在；quiet_secs=3600 → 恒判定"进行中"
+
+    let mut roots = HashMap::new();
+    roots.insert("claude-code".to_string(), vec![root.path().to_path_buf()]);
+    let cfg = IngestCfg {
+        agents: vec!["claude-code".into()],
+        interval_secs: 1,
+        quiet_secs: 3600,
+    };
+    let h = spawn_with_roots(st.clone(), &cfg, roots);
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    h.abort();
+
+    let rows = st
+        .lt
+        .store
+        .recent_session_transcripts("default", 10)
+        .await
+        .unwrap();
+    assert!(
+        rows.iter().all(|r| r.session_id != "s2-w001"),
+        "未静默文件不被采集：{:?}",
+        rows.iter()
+            .map(|r| r.session_id.clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn empty_agents_never_spawns() {
+    let data = tempfile::tempdir().unwrap();
+    let st = test_state(data.path());
+    let cfg = IngestCfg::default();
+    let h = spawn_with_roots(st.clone(), &cfg, HashMap::new());
+    // trivial 任务立即完成（不进循环）
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(h.is_finished(), "agents 空 = 不进入循环");
+    let rows = st
+        .lt
+        .store
+        .recent_session_transcripts("default", 10)
+        .await
+        .unwrap();
+    assert!(rows.is_empty());
+}
+
+#[test]
+fn ingest_cfg_defaults_and_toml_parse() {
+    let cfg: IngestCfg = toml::from_str("").unwrap();
+    assert!(cfg.agents.is_empty());
+    assert_eq!(cfg.interval_secs, 300);
+    assert_eq!(cfg.quiet_secs, 120);
+    let cfg: IngestCfg =
+        toml::from_str("agents = [\"pi\", \"opencode\"]\ninterval_secs = 2\nquiet_secs = 0\n")
+            .unwrap();
+    assert_eq!(cfg.agents, vec!["pi", "opencode"]);
+    assert_eq!(cfg.interval_secs, 2);
+    assert_eq!(cfg.quiet_secs, 0);
+    // 整段并入 ServeConfig：缺省可解析（旧配置零漂移）
+    let sc: lingtai_serve::ServeConfig =
+        toml::from_str("[server]\nbind = \"0.0.0.0:8420\"\n").unwrap();
+    assert!(sc.ingest.agents.is_empty());
+}

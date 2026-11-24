@@ -7,12 +7,24 @@
 //! 对象不同：audit 纵向（记忆 vs 其来源原文），本模块横向（新记忆 vs
 //! 同 scope 既有记忆）。单条流程（[`cross_check`]）：
 //!
-//! 1. **近邻检索**：[`Lingtai::hybrid_search`]（查询 = 新条
-//!    title+body——[`crate::encode::search_text`] 与嵌入文本同形状；
-//!    filter = 同 scope 精确 + active）召回 `N+1` 条后**剔除新条自身**
-//!    （刚 add 的 id 必居 BM25 榜首——完美词面匹配），余下截断到
-//!    [`CROSS_CHECK_NEIGHBORS`]；命中行回表取全文（检索只给 id/分/片段）；
-//! 2. **智能门**（R-M43-2）：top-1 检索分低于 [`SCORE_GATE`]（含无近邻）
+//! 1. **近邻检索**（T1 fix1：纯向量 knn——原 hybrid_search 路把新条
+//!    body 原文当查询串，查询引擎 DSL 对 `personal:` 前缀 / `[` 范围
+//!    语法等特殊字符敏感而炸，347 段全量自举 209 次
+//!    `neighbor retrieval failed` 的根因；且矛盾对词面常不重叠
+//!    （「改用 MySQL」vs「统一用 PostgreSQL」），BM25 贡献本为零、
+//!    e2e 实证全靠向量路命中）：查询向量 = 新条 [`Lingtai::embed_text`]
+//!    （title+空行+body——与库内存量向量同域）经 [`Lingtai::embed_query`]
+//!    现场重嵌入，`store.knn` filter = 同 scope 精确 + 仅 Active
+//!    （re-review Med：Pending 不参与对账——其向量会占满召回槽把真
+//!    相关 Active 挤出 rank 窗，覆盖面回退；与回表防御口径对齐）
+//!    召回 `N+1` 条后**剔除新条自身**
+//!    （encode 的后台嵌入与对账并发，自身向量可能已落库——余弦恒 1.0
+//!    必居榜首），余下截断到 [`CROSS_CHECK_NEIGHBORS`]；命中行回表取
+//!    全文（knn 只给 id/余弦分）；无 embedder 部署（无 `[llm.embedding]`）
+//!    → 无查询向量源，[`Outcome::Gated`] 返回（与 link 级「无 embedder
+//!    整级 skip」同语义，单次 warn 可 grep）；嵌入调用失败 →
+//!    [`Outcome::RetrievalError`]（检索前提失败，归既有分类）；
+//! 2. **智能门**（R-M43-2）：top-1 余弦低于 [`SCORE_GATE`]（含无近邻）
 //!    → 零 LLM 调用直接返回 [`Outcome::Gated`]（成本门 + 精度门，稳态
 //!    安静不计数）；
 //! 3. **LLM 对账**（[`CROSS_CHECK_SYSTEM_PROMPT`]）：新记忆 vs 近邻逐对，
@@ -49,13 +61,14 @@
 
 use anyhow::Context as _;
 use lingtai_core::Lingtai;
+use lingtai_core::backend::KnnFilter;
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{Memory, MemoryStatus, NewEvent};
 use lingtai_core::redact::redact_text;
 
 use lingtai_core::APPROVED_EVENT_KIND;
 
-use crate::encode::{search_text, strip_code_fence};
+use crate::encode::strip_code_fence;
 
 /// 横向对账 system prompt（沿 [`crate::audit::AUDIT_SYSTEM_PROMPT`] 的
 /// 形状改造：对象 = 新记忆 vs 同库近邻逐对，输出 JSON verdict + 理由 +
@@ -69,21 +82,19 @@ supersede 时必须附 old 字段：被取代的既有记忆的序号（neighbor
 /// 数组上限；检索 limit = N+1，新条自身剔除后仍可满 N）。
 pub const CROSS_CHECK_NEIGHBORS: usize = 5;
 
-/// 智能门阈值（R-M43-2）：top-1 检索分低于此值（含无近邻）→ 零 LLM 调用。
+/// 智能门阈值（R-M43-2；T1 fix1 换域）：top-1 近邻余弦低于此值（含无
+/// 近邻）→ 零 LLM 调用。
 ///
-/// 分数域论证（缺省值报告论证的常量锚）：`hybrid_search` 的融合分在
-/// 向量部署（embedder 在场）是 RRF(k=60) 域——单路贡献 `1/(60+rank)`：
-/// 双路 rank-1 = 2/61 ≈ 0.0328、单路 rank-1 = 1/61 ≈ 0.0164、召回窗
-/// （缺省 30）内单路地板 ≈ 0.0111。0.03 ≈ 双路 rank ≤5（2/65 ≈ 0.0308）
-/// ——「两路检索都把该近邻排在前列」的双信号强相似，恰好放行双路
-/// rank-1 而拦下单路命中（未回填向量的旧条 / 纯词面撞词）。纯 BM25
-/// 部署（无 embedder，dream 测试族即此形态）分数域 = 原始 BM25 分：
-/// 实测高频 token 单命中 ≈ 3·0.5/(N+0.5)（N=全库条数）——0.03 ≈ N≈50
-/// 全库共享一词的单命中水平，门在该形态拦「撞一个常用词」级的弱重叠；
-/// 真实主题重叠（≥2 实词）分数高 2-3 个数量级照过，由 LLM 终裁——门
-/// 退化为成本门，精度门不伤（不动作 verdict 无副作用）。
-/// serve 缺省 recency 加权（factor ≤ 1.1）不改变边界判定。
-const SCORE_GATE: f32 = 0.03;
+/// 分数域论证（缺省值报告论证的常量锚）：knn 检索路（T1 fix1 起）的
+/// top-1 分是**余弦相似度**（[-1,1] 域）——与 link 级 `sim_floor`
+/// （M21 校准的「语义相关成边」门槛，serve 缺省 0.35）**同值同域**：
+/// 对账门语义 =「语义相关才值得 LLM 看矛盾」，与成边门槛同一判据。
+/// 门松方向安全：门放行多花的是一次 LLM 调用，是否矛盾由 LLM 终裁
+/// 兜底（误放行不产动作）；门紧方向的代价才是漏检（矛盾对零覆盖）
+/// ——故不另立值，直接复用已校准的松侧门槛。余弦域内语义相关对
+/// （近平行向量）≳ 0.9、无关对（近正交）≈ 0，0.35 居中偏松即所求。
+/// 后续按真实流量标定微调。
+const SCORE_GATE: f32 = 0.35;
 
 /// 单次对账裁决的 max_tokens（一个 verdict 对象 + 一句依据，与 audit
 /// 同额）。
@@ -118,7 +129,8 @@ pub enum Outcome {
     /// 裁决落定且动作已执行（consistent/coexist/unverifiable 亦属
     /// 「对账过」——计 `on_write_checked`）。
     Decided(Verdict),
-    /// 无近邻或 top-1 分低于智能门——零 LLM 调用（稳态安静，不计数）。
+    /// 无近邻、top-1 余弦低于智能门、或无 embedder 部署（无查询向量源
+    /// ——T1 fix1）——零 LLM 调用（稳态安静，不计数）。
     Gated,
     /// LLM 调用失败（HTTP 4xx/5xx/连接不可达）——计数跳过。
     LlmError,
@@ -132,6 +144,18 @@ pub enum Outcome {
     RetrievalError,
 }
 
+/// 无 embedder 的单次 warn（进程生命周期只提示一次，与 link 级
+/// `warn_no_embedder_once` 同风格——稳态不刷屏，可 grep）。
+fn warn_no_embedder_once() {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            "dream audit_write 空转：未配置 llm.embedding（无对账近邻检索源，\
+             逐条 Gated；单次提示，配置后重启生效）"
+        );
+    }
+}
+
 /// 单条新记忆的横向对账（encode 钩子入口；直接可用作测试/工具面）。
 /// `redact`（M11）：true = 送 LLM 的新旧 title/body 与产出 reason 先
 /// 脱敏，命中数经 `redacted` 出参累计（调用方并入 encode 报告）；false
@@ -143,14 +167,34 @@ pub async fn cross_check(
     redact: bool,
     redacted: &mut usize,
 ) -> Outcome {
-    // 1. 近邻检索：同 scope 精确 + active；N+1 召回（新条自身占一槽）
-    let filter = lingtai_core::index::MemFilter {
+    // 1. 近邻检索（T1 fix1：纯向量 knn）：查询向量 = 新条嵌入文本
+    //    （与库内存量向量同域）现场重嵌入；knn 过滤同 scope 精确 +
+    //    active（re-review Med：仅 Active 参与对账——filter 收 Pending
+    //    会让 Pending 向量占满召回槽把真相关 Active 挤出 rank 窗，
+    //    覆盖面回退；回表防御口径同此对齐）
+    let qvec = match lt.embed_query(&Lingtai::embed_text(new)).await {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            // 无 embedder 部署 = 无查询向量源：Gated（与 link 级「无
+            // embedder 整级 skip」同语义；单次 warn 可 grep）
+            warn_no_embedder_once();
+            return Outcome::Gated;
+        }
+        Err(e) => {
+            // 嵌入失败 = 检索前提失败（归既有分类）
+            tracing::warn!(memory_id = %new.id, error = format!("{e:#}"),
+                "dream audit_write: query embedding failed; skip cross-check");
+            return Outcome::RetrievalError;
+        }
+    };
+    let knn_filter = KnnFilter {
+        type_: None,
         scope: Some(new.scope.clone()),
-        status: Some(MemoryStatus::Active),
-        ..lingtai_core::index::MemFilter::default()
+        statuses: vec![MemoryStatus::Active],
     };
     let hits = match lt
-        .hybrid_search(&search_text(new), &filter, CROSS_CHECK_NEIGHBORS + 1)
+        .store
+        .knn(&qvec, CROSS_CHECK_NEIGHBORS + 1, &knn_filter)
         .await
     {
         Ok(h) => h,
@@ -160,25 +204,26 @@ pub async fn cross_check(
             return Outcome::RetrievalError;
         }
     };
-    // 剔除新条自身（刚 add 的 id 必居词面榜首），截断到 N
-    let mut hits: Vec<_> = hits.into_iter().filter(|h| h.id != new.id).collect();
+    // 剔除新条自身（encode 的后台嵌入与对账并发，自身向量可能已落库
+    // ——余弦恒 1.0 必居榜首），截断到 N
+    let mut hits: Vec<_> = hits.into_iter().filter(|(id, _)| id != &new.id).collect();
     hits.truncate(CROSS_CHECK_NEIGHBORS);
-    // 2. 智能门（含无近邻）：top-1 分不足 → 零 LLM 调用
-    if hits.first().is_none_or(|h| h.score < SCORE_GATE) {
+    // 2. 智能门（含无近邻）：top-1 余弦不足 → 零 LLM 调用
+    if hits.first().is_none_or(|(_, score)| *score < SCORE_GATE) {
         tracing::debug!(memory_id = %new.id, "dream audit_write: below similarity gate; skip");
         return Outcome::Gated;
     }
-    // 命中行回表取全文（检索只给 id/分/片段；行缺/状态漂移防御性丢弃）
+    // 命中行回表取全文（knn 只给 id/余弦分；行缺/状态漂移防御性丢弃）
     let mut neighbors: Vec<Memory> = Vec::with_capacity(hits.len());
-    for h in &hits {
-        match lt.store.get_memory(&h.id).await {
+    for (id, _) in &hits {
+        match lt.store.get_memory(id).await {
             Ok(Some(m)) if m.status == MemoryStatus::Active => neighbors.push(m),
             Ok(_) => {
-                tracing::debug!(memory_id = %h.id,
+                tracing::debug!(memory_id = %id,
                     "dream audit_write: neighbor vanished before fetch; drop");
             }
             Err(e) => {
-                tracing::warn!(memory_id = %new.id, neighbor_id = %h.id, error = %e,
+                tracing::warn!(memory_id = %new.id, neighbor_id = %id, error = %e,
                     "dream audit_write: neighbor fetch failed; skip cross-check");
                 return Outcome::RetrievalError;
             }
@@ -440,21 +485,21 @@ mod tests {
         ));
     }
 
-    /// 智能门缺省值的分数域锚（R-M43-2「缺省值报告论证」的可执行面）：
-    /// RRF(k=60) 域内 0.03 放行双路 rank-1（2/61）、拦下单路 rank-1
-    /// （1/61）——「两路共识」判据；N=5 起步（plan 指定）。
+    /// 智能门缺省值的分数域锚（R-M43-2「缺省值报告论证」的可执行面；
+    /// T1 fix1 换域后）：knn 检索路的 top-1 分是**余弦相似度**——0.35
+    /// 与 link 级 `sim_floor`（M21 校准的「语义相关成边」门槛，serve
+    /// 缺省 0.35）同值同域；域内锚：语义相关对（近平行向量）远在门上、
+    /// 无关对（近正交向量）远在门下。N=5 起步（plan 指定）。
     #[test]
-    fn score_gate_sits_between_dual_and_single_rank_one() {
-        let dual_rank1 = 2.0f32 / (60.0 + 1.0);
-        let single_rank1 = 1.0f32 / (60.0 + 1.0);
-        assert!(
-            dual_rank1 > SCORE_GATE,
-            "双路 rank-1 ({dual_rank1:.4}) 须过门"
+    fn score_gate_is_cosine_domain_link_sim_floor_value() {
+        assert_eq!(
+            SCORE_GATE, 0.35,
+            "与 link 级 sim_floor 同值同域（M21 校准的语义相关门槛）"
         );
-        assert!(
-            single_rank1 < SCORE_GATE,
-            "单路 rank-1 ({single_rank1:.4}) 须被拦"
-        );
+        let related = lingtai_core::vector::cosine(&[0.95, 0.15], &[0.99, 0.1]);
+        let unrelated = lingtai_core::vector::cosine(&[0.95, 0.15], &[0.1, 0.99]);
+        assert!(related > SCORE_GATE, "语义相关对（cos={related:.4}）须过门");
+        assert!(unrelated < SCORE_GATE, "无关对（cos={unrelated:.4}）须被拦");
         assert_eq!(CROSS_CHECK_NEIGHBORS, 5, "N=5 常量起步（plan Task 1）");
     }
 
