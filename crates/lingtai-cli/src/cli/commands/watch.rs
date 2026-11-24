@@ -90,10 +90,11 @@ fn title_of(body: &str, rel: &str) -> String {
         .unwrap_or_else(|| rel.to_string())
 }
 
-/// `GET /api/memories?status=active&scope=&limit=200&offset=<N>`（type 不传
-/// ——过滤只看 sources 前缀）→ Dto 列表单页。offset 供 pull 分页翻页
-/// （T-B5/T10-M2）；push 侧固定第 0 页（列表窗口外盲推由服务端 R-M2-15
-/// 终审仲裁兜底）。
+/// `GET /api/memories?status=active&scope=<S>&limit=200&offset=<N>`（type 不
+/// 传——过滤只看 sources 前缀）→ Dto 列表单页。scope 为 `Option<&str>`：
+/// None 时该查询参数整个不传 → 服务端跨全部 scope（M10 行级可见谓词收口）。
+/// offset 供 pull 分页翻页（T-B5/T10-M2）；push 侧固定第 0 页（列表窗口外
+/// 盲推由服务端 R-M2-15 终审仲裁兜底）。
 async fn list_active(
     client: &reqwest::Client,
     base: &reqwest::Url,

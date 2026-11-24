@@ -24,11 +24,15 @@ pub(crate) fn is_shared_scope(scope: &str) -> bool {
 }
 
 /// scope → 相对目录：`team:eng:proj` → `team/eng/proj`。
-/// 任一段为空 / 含 `/` `\` `\0` / 命中保留字 → None（调用方跳过并 warn）。
+/// 任一段为空 / 为 `.` 或 `..` / 含 `/` `\` `\0` / 命中保留字 → None（调用方
+/// 跳过并 warn；`.`/`..` 段会拼出越出缓存根的 rel，触发 write_tree_atomic
+/// 包含性检查整树 bail 而非逐条跳过，违背 spec A1——源头拒）。
 pub(crate) fn scope_dir(scope: &str) -> Option<String> {
     let mut parts = Vec::new();
     for seg in scope.split(':') {
         if seg.is_empty()
+            || seg == "."
+            || seg == ".."
             || seg.contains(['/', '\\', '\0'])
             || TYPE_DIRS.contains(&seg)
             || RESERVED_FILES.contains(&seg)
@@ -50,19 +54,32 @@ pub(crate) fn display_title(m: &MemoryDto) -> String {
     m.title.clone().unwrap_or_else(|| m.body.chars().take(30).collect())
 }
 
-/// YAML 安全双引号串：单行化（换行 → 空格）+ 转义 `\` 与 `"`。
+/// YAML 安全双引号串：单行化（换行 → 空格）+ 转义 `\`、`"` 与 C0 控制字符
+/// （`\uXXXX` 四位十六进制大写——TOML basic string 与 YAML 双引号串均认）。
 fn yaml_str(s: &str) -> String {
+    use std::fmt::Write as _;
     let one_line = s.replace(['\r', '\n'], " ");
-    format!("\"{}\"", one_line.replace('\\', "\\\\").replace('"', "\\\""))
+    let escaped = one_line.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut out = String::with_capacity(escaped.len() + 2);
+    out.push('"');
+    for c in escaped.chars() {
+        if ('\u{0000}'..='\u{001F}').contains(&c) {
+            let _ = write!(out, "\\u{:04X}", c as u32);
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('"');
+    out
 }
 
-fn entry_rel(m: &MemoryDto) -> Option<String> {
-    let dir = scope_dir(&m.scope)?;
-    Some(if is_profile_entry(m) {
+/// dir 已由调用方（build_tree）经 scope_dir 验证，此处只拼条目相对路径。
+fn entry_rel(dir: &str, m: &MemoryDto) -> String {
+    if is_profile_entry(m) {
         format!("{dir}/profile.md")
     } else {
         format!("{dir}/{}/{}.md", m.type_, m.id)
-    })
+    }
 }
 
 fn entry_content(m: &MemoryDto) -> String {
@@ -109,7 +126,7 @@ pub(crate) fn build_tree(entries: &[MemoryDto], meta: &PullMeta) -> Vec<(String,
             tracing::warn!(scope = %m.scope, id = %m.id, "pull: scope 段非法或命中保留字，跳过");
             continue;
         };
-        let Some(rel) = entry_rel(m) else { continue };
+        let rel = entry_rel(&dir, m);
         files.insert(rel.clone(), entry_content(m));
         let e = scopes.entry(m.scope.clone()).or_insert((dir.clone(), 0));
         // profile 条目同 scope 只计一次（后写覆盖文件，计数不重复）
@@ -204,7 +221,9 @@ pub(crate) fn write_tree_atomic(root: &std::path::Path, files: &[(String, String
     let old = parent.join(format!(".lingtai-pull-old-{tag}-{unique}"));
     let cleanup = |d: &std::path::Path| {
         if d.exists() {
-            let _ = std::fs::remove_dir_all(d);
+            if let Err(e) = std::fs::remove_dir_all(d) {
+                tracing::warn!(path = %d.display(), error = %e, "pull: 清理目录失败，残留待人工清理");
+            }
         }
     };
     // 1) 全量写 tmp（任何失败 → 清 tmp 返回 Err，root 未动）。
@@ -378,7 +397,9 @@ mod tests {
         let files = build_tree(
             &[dto("E", "semantic", "team:eng:semantic", None, "x"), // 保留字段
               dto("F", "semantic", "team:en/g", None, "x"),          // 路径非法字符
-              dto("G", "semantic", "team::x", None, "x")],           // 空段
+              dto("G", "semantic", "team::x", None, "x"),            // 空段
+              dto("H", "semantic", "team:..", None, "x"),            // ParentDir 段
+              dto("I", "semantic", "team:eng:.", None, "x")],        // CurDir 段
             &meta(),
         );
         // 全部跳过：只剩根索引与 manifest（空 scopes 表）
@@ -408,8 +429,10 @@ mod tests {
         let files = build_tree(std::slice::from_ref(&no_title), &meta());
         let (_, idx) = files.iter().find(|(p, _)| p == "team/eng/MEMORY.md").unwrap();
         assert!(idx.starts_with("# team:eng（1 条）\n\n## semantic（1 条）\n\n"));
-        assert!(idx.contains(&format!("- [{}]({})\n",
-            display_title(&no_title), "semantic/N1.md")));
+        // 期望值用字面量而非 display_title 自证：正文 28 字符，30 字截断
+        // 窗口覆盖全文，字面量即前 30 字符
+        assert!(idx.contains(
+            "- [无标题条目的正文超过三十个字符用于截断展示口径的断言——](semantic/N1.md)\n"));
     }
 
     #[test]
@@ -638,6 +661,7 @@ mod tests {
         // 服务端不可达：Err 且旧树原样（spec B4）
         let dead = reqwest::Url::parse("http://127.0.0.1:1").unwrap();
         assert!(refresh_shared_cache(&client, &dead, &root, &m).await.is_err());
+        assert!(root.join(format!("team/eng/semantic/{kept}.md")).is_file(), "死链后旧树不变");
 
         // 变更：归档 gone + 追加 new → 重拉 → gone 文件消失、new 出现
         lt.set_status(&gone, MemoryStatus::Archived, "test", "e2e").await.unwrap();
