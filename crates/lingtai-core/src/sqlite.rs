@@ -3049,10 +3049,8 @@ impl StoreBackend for SqliteStore {
         let id = id.to_string();
         let new_to_user = new_to_user.to_string();
         let actor = actor.to_string();
-        on_blocking_pool(move || {
-            store.redirect_handoff(&id, &new_to_user, expect_status, &actor)
-        })
-        .await
+        on_blocking_pool(move || store.redirect_handoff(&id, &new_to_user, expect_status, &actor))
+            .await
     }
 
     async fn handoff_reachable(
