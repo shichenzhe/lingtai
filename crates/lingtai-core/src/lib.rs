@@ -170,7 +170,7 @@ pub struct Lingtai {
     /// R-M22-2 纯门不缩放）。serve 启动注入（<0/NaN 在 serve 配置校验
     /// 面明确报错；core 侧钳 0 防御，同 [`Self::set_graph_weight`] 款）。
     edge_weight_floor: RwLock<f64>,
-    /// MMR 多样性选择 λ（M44 T1，spec §12.21，`[search] mmr_lambda`）：
+    /// MMR 多样性选择 λ（M44 T1，spec §12.40，`[search] mmr_lambda`）：
     /// 缺省 0 = 整段短路（检索路径逐字节不变——零漂移铁门）；大于 0 时
     /// hybrid 管线尾段（rerank 后、截断前）对加权窗
     /// （min(BM25_WEIGHT_WINDOW_CAP, limit×4)）做 MMR 选择出 limit 条
@@ -1447,7 +1447,7 @@ impl Lingtai {
                 }
             }
         }
-        // ---- M44 T1（spec §12.21）：MMR 多样性选择段（rerank 后、截断前）----
+        // ---- M44 T1（spec §12.40）：MMR 多样性选择段（rerank 后、截断前）----
         // 门：mmr_lambda > 0（缺省 0 整段短路——零向量读取零重排，检索
         // 路径逐字节不变，零漂移铁门）且加权序长于 limit（否则无选择面，
         // select 对池 ≤ k 保输入序）。本段位于 embedder 在场分支的管线

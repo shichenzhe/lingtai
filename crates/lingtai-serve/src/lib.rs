@@ -508,7 +508,7 @@ pub struct SearchCfg {
     /// （[`TypeWeightsCfg`] / [`PositiveF64`]）；注入形态
     /// [`SearchCfg::type_weights`]。
     pub type_weights: Option<TypeWeightsCfg>,
-    /// MMR 多样性选择 λ（M44 T1，spec §12.21，`[search] mmr_lambda`）：
+    /// MMR 多样性选择 λ（M44 T1，spec §12.40，`[search] mmr_lambda`）：
     /// 缺省 0 = 关闭（检索路径逐字节零漂移——M12 教训：读数出来前不动
     /// 生产缺省，评测臂经 `LINGTAI_EVAL_EXTRA_TOML` 显式开）；> 0 时
     /// hybrid 管线在截断前对加权窗 `min(200, limit×4)` 做 MMR 选择出
@@ -643,7 +643,7 @@ fn validate_search_edge_weight_floor(cfg: &ServeConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// MMR 多样性选择 λ 校验（M44 T1，spec §12.21；`run()` 启动消费）：值域
+/// MMR 多样性选择 λ 校验（M44 T1，spec §12.40；`run()` 启动消费）：值域
 /// [0,1]——0 = 关闭（缺省零漂移）、(0,1) = 相关度 vs 多样性权衡（两项均
 /// cosine 同域——spec 公式）、1 = 纯语义相关序 cos 降序；<0 / >1 / NaN
 /// 属配置错误，启动明确报错（[`validate_search_edge_weight_floor`] 先例
@@ -2250,7 +2250,7 @@ mod tests {
         );
     }
 
-    /// MMR 多样性选择 λ `[search] mmr_lambda`（M44 T1，spec §12.21）：
+    /// MMR 多样性选择 λ `[search] mmr_lambda`（M44 T1，spec §12.40）：
     /// 缺省 0 = 关闭（检索路径逐字节零漂移）；显式覆盖生效（eval A/B 经
     /// `LINGTAI_EVAL_EXTRA_TOML` 注入）；注入形态钳 [0,1]（与 core
     /// [`Lingtai::set_mmr_lambda`] 同口径）；<0 / >1 / NaN 属配置错误，

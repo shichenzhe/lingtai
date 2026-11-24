@@ -1,11 +1,11 @@
-//! MMR（Maximal Marginal Relevance）多样性选择（M44 T1，spec §12.21）。
+//! MMR（Maximal Marginal Relevance）多样性选择（M44 T1，spec §12.40）。
 //!
 //! 动机（读数实证）：cross-topic 多主题查询下，同簇（近重复）候选按
 //! 相关度霸占 top-N，第二主题的代表条目被挤出窗外——纯相关度排序的
 //! 固有缺陷。MMR 在选择段逐条贪心取「相关度 − 与已选集最大相似度」
 //! 的边际最大者，同簇第二条因多样性惩罚让位给异簇条目。
 //!
-//! 数学形态（Carbonell & Goldstein 1998，spec §12.21 公式，**两项同域**）：
+//! 数学形态（Carbonell & Goldstein 1998，spec §12.40 公式，**两项同域**）：
 //!
 //! ```text
 //! MMR(i) = λ·cos(q, v_i) − (1−λ)·max_{j∈S} cos(v_i, v_j)
