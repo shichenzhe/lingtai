@@ -178,9 +178,84 @@ pub(crate) fn build_tree(entries: &[MemoryDto], meta: &PullMeta) -> Vec<(String,
     files.into_iter().collect()
 }
 
+/// 原子落盘：非空无 manifest 的目录拒绝（防误删用户文件）；写入同父临时
+/// 目录 → 旧树换名 → 换入 → 删旧（窗口最小）；失败清理临时目录、尽力回滚。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn write_tree_atomic(root: &std::path::Path, files: &[(String, String)]) -> anyhow::Result<()> {
+    use anyhow::Context;
+    if root.exists() {
+        let nonempty = std::fs::read_dir(root)
+            .with_context(|| format!("read {}", root.display()))?
+            .next()
+            .is_some();
+        if nonempty && !root.join("manifest.toml").exists() {
+            anyhow::bail!(
+                "目标目录 {} 非空且无 manifest.toml（疑似非 lingtai 管理的目录），\
+                 请换 --out 指定空目录或专用目录",
+                root.display()
+            );
+        }
+    }
+    let unique = format!("{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0));
+    let tag = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "root".into());
+    let parent = root.parent().map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    std::fs::create_dir_all(&parent).with_context(|| format!("create {}", parent.display()))?;
+    let tmp = parent.join(format!(".lingtai-pull-tmp-{tag}-{unique}"));
+    let old = parent.join(format!(".lingtai-pull-old-{tag}-{unique}"));
+    let cleanup = |d: &std::path::Path| {
+        if d.exists() {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    };
+    // 1) 全量写 tmp（任何失败 → 清 tmp 返回 Err，root 未动）。
+    //    包含性检查：rel 禁绝对路径与 `..` 段（防上游脏数据越出缓存根写文件，
+    //    与 watch is_safe_rel 同教义）。不用 canonicalize+starts_with：
+    //    Path::starts_with 逐组件字面比较、不归一化 `..`，拦不住 `../x`。
+    let write_all = || -> anyhow::Result<()> {
+        for (rel, content) in files {
+            let rel_path = std::path::Path::new(rel);
+            if rel_path.is_absolute()
+                || rel_path.components().any(|c| c == std::path::Component::ParentDir)
+            {
+                anyhow::bail!("rel 越出缓存根: {rel}");
+            }
+            let p = tmp.join(rel);
+            if let Some(dir) = p.parent() {
+                std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+            }
+            std::fs::write(&p, content).with_context(|| format!("write {}", p.display()))?;
+        }
+        Ok(())
+    };
+    if let Err(e) = write_all() {
+        cleanup(&tmp);
+        return Err(e);
+    }
+    // 2) 换入：root → old，tmp → root；第二步失败回滚 old → root
+    let had_old = root.exists();
+    if had_old {
+        if let Err(e) = std::fs::rename(root, &old) {
+            cleanup(&tmp);
+            return Err(e).with_context(|| format!("rename {} → {}", root.display(), old.display()));
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, root) {
+        if had_old {
+            std::fs::rename(&old, root).ok(); // 尽力回滚
+        }
+        cleanup(&tmp);
+        return Err(e).with_context(|| format!("rename {} → {}", tmp.display(), root.display()));
+    }
+    cleanup(&old);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::path::PathBuf;
 
     fn dto(id: &str, type_: &str, scope: &str, title: Option<&str>, body: &str) -> MemoryDto {
         MemoryDto {
@@ -283,5 +358,80 @@ mod tests {
         let man = files.iter().find(|(p, _)| p == "manifest.toml").unwrap().1.clone();
         assert!(man.starts_with("generated_at = \"2026-11-24T12:00:00+08:00\"\nserver_url = \"http://127.0.0.1:8420\"\nidentity = \"default\"\ntotal = 3\n\n[scopes]\n"));
         assert!(man.contains("\"team:eng\" = 2\n") && man.contains("\"project:lingtai\" = 1\n"));
+    }
+
+    fn tmp_root(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir()
+            .join(format!("lingtai-pull-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn tree(files: &[(&str, &str)]) -> Vec<(String, String)> {
+        files.iter().map(|(p, c)| (p.to_string(), c.to_string())).collect()
+    }
+
+    #[test]
+    fn writes_files_and_creates_root() {
+        let root = tmp_root("write");
+        let files = tree(&[("manifest.toml", "total = 1\n"), ("team/eng/semantic/A.md", "x")]);
+        write_tree_atomic(&root, &files).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("team/eng/semantic/A.md")).unwrap(), "x");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rebuild_removes_stale_files() {
+        let root = tmp_root("rebuild");
+        write_tree_atomic(&root, &tree(&[("manifest.toml", "v1\n"), ("old/x.md", "1")])).unwrap();
+        write_tree_atomic(&root, &tree(&[("manifest.toml", "v2\n"), ("new/y.md", "2")])).unwrap();
+        assert!(!root.join("old/x.md").exists(), "视图重建：旧条目文件消失");
+        assert!(root.join("new/y.md").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_nonempty_dir_without_manifest() {
+        let root = tmp_root("reject");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("用户手放.txt"), "x").unwrap();
+        let err = write_tree_atomic(&root, &tree(&[("manifest.toml", "m\n")])).unwrap_err();
+        assert!(err.to_string().contains("manifest"), "拒绝文案指明换目录");
+        assert!(root.join("用户手放.txt").exists(), "不动用户文件");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn failure_leaves_no_partial_tree() {
+        let root = tmp_root("atomic");
+        // NUL 路径让写入失败（EINVAL），断言失败后 root 不存在、无 tmp 残留
+        let files = tree(&[("manifest.toml", "m\n"), ("bad/\0x.md", "y")]);
+        assert!(write_tree_atomic(&root, &files).is_err());
+        assert!(!root.exists(), "不产生半棵树");
+        let leftovers: Vec<_> = std::fs::read_dir(root.parent().unwrap()).unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".lingtai-pull-tmp-lingtai-pull-test-atomic")
+                || n.starts_with(".lingtai-pull-old-lingtai-pull-test-atomic"))
+            .collect();
+        assert!(leftovers.is_empty(), "临时目录清理：{leftovers:?}");
+    }
+
+    #[test]
+    fn rejects_rel_escaping_cache_root() {
+        let root = tmp_root("escape");
+        let parent = root.parent().unwrap().to_path_buf();
+        let files = tree(&[("manifest.toml", "m\n"), ("../escape.md", "x")]);
+        assert!(write_tree_atomic(&root, &files).is_err(), "越界 rel 拒绝");
+        assert!(!parent.join("escape.md").exists(), "tmp 同级无 escape 文件");
+        assert!(!root.join("escape.md").exists(), "root 内无 escape 文件");
+        assert!(!root.exists(), "失败不落半棵树");
+        let leftovers: Vec<_> = std::fs::read_dir(&parent).unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".lingtai-pull-tmp-lingtai-pull-test-escape")
+                || n.starts_with(".lingtai-pull-old-lingtai-pull-test-escape"))
+            .collect();
+        assert!(leftovers.is_empty(), "临时目录清理：{leftovers:?}");
     }
 }
