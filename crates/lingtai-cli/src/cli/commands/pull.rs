@@ -563,4 +563,44 @@ mod tests {
         assert!(root.join("team/eng/semantic").is_dir(), "旧树不变");
         std::fs::remove_dir_all(&root).unwrap();
     }
+
+    /// Task 5：watch 叠加周期刷共享缓存（shared_cache_dir 非空启用）——
+    /// daemon 起真 serve，短 pull 周期，等两轮断言缓存树出现。
+    #[tokio::test]
+    async fn watch_daemon_refreshes_shared_cache_when_configured() {
+        use crate::cli::commands::watch::{run_daemon_with, SharedCacheRefresher};
+        let data = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let memdir = tempfile::tempdir().unwrap();
+        seed(&lt, MemoryType::Semantic, "team:eng", "1").await;
+        let base = spawn_serve(Arc::clone(&lt)).await;
+        let root = tmp_root("watch");
+        // tokio::spawn 要求 'static：dir/shared 先 owned 再 async move 进块
+        // （watch.rs daemon 测试同款；断言与 brief 逐字一致）
+        let dir_buf = memdir.path().to_path_buf();
+        let shared = SharedCacheRefresher { root: root.clone(), meta: meta() };
+        let handle = tokio::spawn(async move {
+            run_daemon_with(
+                reqwest::Client::new(),
+                base,
+                &dir_buf,
+                "personal:hjx",
+                60_000, // push 防抖拉长：本测试只关心 pull 面
+                1,      // 1s pull 周期 → 启动对齐即刷一轮
+                Some(shared),
+            )
+            .await
+        });
+        // 启动对齐后即有第一轮；轮询最多 5s 等树出现（CI 慢机容忍）
+        for _ in 0..50 {
+            if root.join("team/eng/semantic").is_dir() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        handle.abort();
+        assert!(root.join("team/eng/semantic").is_dir(), "watch 叠加刷出共享缓存树");
+        assert!(root.join("manifest.toml").is_file());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

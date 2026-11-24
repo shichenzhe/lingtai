@@ -349,9 +349,18 @@ pub async fn pull_once(
     Ok(rep)
 }
 
+/// watch 叠加刷共享缓存的注入件（spec 2026-11-24 Part C）：root + manifest 元信息。
+pub(crate) struct SharedCacheRefresher {
+    pub root: std::path::PathBuf,
+    pub meta: crate::cli::commands::pull::PullMeta,
+}
+
 /// 常驻守护的可注入变体：notify(debounce) 触发 push + interval(pull_secs)
 /// 调 pull_once + ctrl-c 优雅退出；client/base 由调用方给出（CLI `execute`
 /// 与测试共用，服务端定位统一链 `LINGTAI_URL` env > 配置 > 默认）。
+/// `shared`（Task 5）：Some 时叠加周期刷共享缓存（OKF 兜底，纯单向——
+/// 只读服务端写缓存树，push 面绝不读共享缓存目录）；刷新失败仅 warn
+/// 不阻塞主循环。
 pub(crate) async fn run_daemon_with(
     client: reqwest::Client,
     base: reqwest::Url,
@@ -359,6 +368,7 @@ pub(crate) async fn run_daemon_with(
     scope: &str,
     debounce_ms: u64,
     pull_secs: u64,
+    shared: Option<SharedCacheRefresher>,
 ) -> Result<()> {
     use notify::RecursiveMode;
     use notify_debouncer_full::{DebounceEventResult, new_debouncer};
@@ -412,6 +422,15 @@ pub(crate) async fn run_daemon_with(
     // 初始 pull 已完成：重置 interval，避免首拍立即到期与刚才的 pull 重复
     pull.reset();
 
+    // Task 5：共享缓存首轮（启动对齐之后、select 循环之前）——失败仅 warn，
+    // 周期轮照常重试
+    if let Some(sh) = shared.as_ref() {
+        if let Err(e) = crate::cli::commands::pull::refresh_shared_cache(
+            &client, &base, &sh.root, &sh.meta).await {
+            tracing::warn!(error = %e, "watch shared-cache refresh failed; retry next cycle");
+        }
+    }
+
     tracing::info!(dir = %dir.display(), scope = %scope,
         debounce_ms = debounce_ms, pull_secs = pull_secs,
         "lingtai watch started (push on change, pull on interval; ctrl-c to stop)");
@@ -429,6 +448,13 @@ pub(crate) async fn run_daemon_with(
                     }
                     Ok(_) => {}
                     Err(e) => tracing::warn!(error = %e, "watch pull failed; retry next cycle"),
+                }
+                // Task 5：pull 周期轮之后同款刷共享缓存（失败仅 warn 不阻塞）
+                if let Some(sh) = shared.as_ref() {
+                    if let Err(e) = crate::cli::commands::pull::refresh_shared_cache(
+                        &client, &base, &sh.root, &sh.meta).await {
+                        tracing::warn!(error = %e, "watch shared-cache refresh failed; retry next cycle");
+                    }
                 }
             }
             Some(events) = rx.recv() => {
@@ -549,10 +575,25 @@ pub fn execute(
         .default_headers(lingtai_mcp::auth_headers(c.effective_auth_token()))
         .build()
         .context("构造 HTTP 客户端失败")?;
+    // spec Part C：[client] shared_cache_dir 显式非空 → 叠加启用（serde 缺省
+    // 空串 = 未配置，零漂移）
+    let shared = if c.shared_cache_dir.trim().is_empty() {
+        None
+    } else {
+        Some(crate::cli::commands::watch::SharedCacheRefresher {
+            root: std::path::PathBuf::from(c.shared_cache_dir.trim()),
+            meta: crate::cli::commands::pull::PullMeta {
+                generated_at: chrono::Utc::now().to_rfc3339(),
+                server_url: c.server_url.clone(),
+                identity: c.default_user.clone(),
+            },
+        })
+    };
     println!(
-        "watch：{} ↔ {}（scope {scope}；push 防抖 {debounce_ms}ms，pull 间隔 {pull_secs}s；ctrl-c 退出）",
+        "watch：{} ↔ {}（scope {scope}；push 防抖 {debounce_ms}ms，pull 间隔 {pull_secs}s；ctrl-c 退出）（共享缓存：{}）",
         dir.display(),
-        base
+        base,
+        if shared.is_some() { "开" } else { "关" }
     );
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(run_daemon_with(
@@ -562,6 +603,7 @@ pub fn execute(
         &scope,
         debounce_ms,
         pull_secs,
+        shared,
     ))
 }
 
@@ -1126,7 +1168,7 @@ mod tests {
         let dir_buf = memdir.path().to_path_buf();
         let base_buf = base.clone();
         let daemon = tokio::spawn(async move {
-            run_daemon_with(http(), base_buf, &dir_buf, SCOPE, 300, 1).await
+            run_daemon_with(http(), base_buf, &dir_buf, SCOPE, 300, 1, None).await
         });
 
         write_file(
@@ -1184,7 +1226,7 @@ mod tests {
         let dir_buf = memdir.path().to_path_buf();
         let base_buf = base.clone();
         let daemon = tokio::spawn(async move {
-            run_daemon_with(http(), base_buf, &dir_buf, SCOPE, 300, 1).await
+            run_daemon_with(http(), base_buf, &dir_buf, SCOPE, 300, 1, None).await
         });
 
         // deadline 轮询：本地文件应被初始 pull 更新为服务端新内容
