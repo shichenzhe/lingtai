@@ -203,17 +203,29 @@ impl MemoryBackend for DirectBackend {
         // REST `/api/search` 同口径）→ 门面 `search_graph_hits`（enabled
         // 门 + personal 门 + hops 在门面内收口；配置槽 serve 启动注入，
         // 本面不持副本）。独立上下文块，不融合不重排（R-M47-2）。
-        let graph_hits: Vec<GraphHitDto> =
-            match lingtai_core::graph_hits_anchor(filter.scope.as_deref()) {
-                Some(scope) => self
-                    .lt
-                    .search_graph_hits(query, &scope, self.lt.entity_graph_hops())
-                    .await?
-                    .iter()
-                    .map(GraphHitDto::from)
-                    .collect(),
-                None => Vec::new(),
-            };
+        let graph_hits: Vec<GraphHitDto> = match lingtai_core::graph_hits_anchor(
+            filter.scope.as_deref(),
+        ) {
+            Some(scope) => match self
+                .lt
+                .search_graph_hits(query, &scope, self.lt.entity_graph_hops())
+                .await
+            {
+                Ok(gh) => gh.iter().map(GraphHitDto::from).collect(),
+                // M47 终审 A-1 fail-open：存储抖动只丢块（None）不上
+                // 抛——工具不因独立上下文块的存储错而整错（主检索
+                // 照常）；warn 可 grep 计数（`{e:#}` 因果链，与 REST
+                // /api/search 同文——单点 grep 双面）
+                Err(e) => {
+                    tracing::warn!(
+                        error = %format!("{e:#}"),
+                        "graph_hits block dropped on storage error (M47 A-1 fail-open); search continues"
+                    );
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
         // 空 → None（M47 T3 review Med）：键缺席实例与 outputSchema 的
         // 非 required 声明一致（Option 形态，见 MemSearchResponse 注）
         Ok(MemSearchResponse {

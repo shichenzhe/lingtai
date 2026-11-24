@@ -1849,3 +1849,118 @@ async fn direct_search_graph_hits_three_states() {
         assert!(out.graph_hits.is_none(), "无锚/前缀星/team 空图（None）");
     }
 }
+
+/// 捕获 tracing 输出的共享缓冲（MakeWriter）——serve.rs 测试 SharedBuf
+/// 先例的形态照搬（M47 A-1：direct 面首次需要日志断言）。
+#[derive(Clone)]
+struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// M47 终审 A-1：mem_search 的 graph_hits 存储抖动 **fail-open**（direct
+/// 面）——坏库态注入（第二 rusqlite 连接 `DROP TABLE entities`）后
+/// `search_graph_hits` 恒 Err，而主检索面（tantivy 召回 + get 回填）不触
+/// 该表。断言三联：工具成功（`?` 不上抛）、主检索 hits 在场、
+/// graph_hits None（丢块）+ warn 痕迹可 grep（`{e:#}` 链尾根因在场，
+/// 与 REST 面同文——单点 grep 双面计数）。对照组（注入前 Some）锚
+/// setup 真出块。
+#[tokio::test]
+async fn direct_search_graph_hits_storage_error_fails_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "default");
+
+    // 语料：记忆 + lingtai→依赖→postgresql（溯源）
+    let m = b
+        .add(AddMemoryRequest {
+            type_: "semantic".into(),
+            body: "lingtai 的存储依赖 postgresql。".into(),
+            title: None,
+            scope: Some("personal:hjx".into()),
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    let a = lt
+        .store
+        .upsert_entity("lingtai", "personal:hjx", None)
+        .await
+        .unwrap();
+    let p = lt
+        .store
+        .upsert_entity("postgresql", "personal:hjx", None)
+        .await
+        .unwrap();
+    lt.store
+        .insert_relation(&a, &p, "依赖", &m.id, "personal:hjx")
+        .await
+        .unwrap();
+    lt.set_entity_graph_query(true, 1);
+
+    // 对照组：库完好时出块（锚定 setup 真出块，防非锚定空集假绿）
+    let out = b
+        .search("postgresql", None, Some("personal:hjx".into()))
+        .await
+        .unwrap();
+    assert!(
+        out.graph_hits.is_some(),
+        "对照组：注入前出块：{:?}",
+        out.graph_hits
+    );
+    assert!(
+        out.hits.iter().any(|h| h.id == m.id),
+        "对照组：主检索命中在场"
+    );
+
+    // 坏库态注入：实体表消失（存储抖动的坏库形态）——graph 面必 Err，
+    // 主检索面不触该表
+    let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+    conn.execute("DROP TABLE entities", []).unwrap();
+    drop(conn);
+
+    // warn 捕获：线程局部默认 subscriber（直连调用在本线程 poll，warn
+    // 必经捕获面；不装全局，免全套件并行串扰）
+    let buf = LogBuf(Default::default());
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::dispatcher::set_default(&tracing::Dispatch::new(sub));
+
+    let out = b
+        .search("postgresql", None, Some("personal:hjx".into()))
+        .await
+        .expect("存储抖动只丢块：工具不 Err");
+    assert!(
+        out.hits.iter().any(|h| h.id == m.id),
+        "主检索命中不受图面拖垮：{:?}",
+        out.hits
+    );
+    assert!(out.graph_hits.is_none(), "存储错丢块（None）");
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains("graph_hits"),
+        "warn 可 grep（块名计数面）：{log}"
+    );
+    assert!(log.contains("WARN"), "级别为 WARN：{log}");
+    assert!(
+        log.contains("no such table"),
+        "{{e:#}} 因果链尾根因在场：{log}"
+    );
+}

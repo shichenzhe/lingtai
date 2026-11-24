@@ -354,21 +354,32 @@ async fn search(
     // enabled` 且 scope 可锚定（**精确 personal**——[`graph_hits_anchor`]
     // 单点：前缀星/无 scope 无锚；team/project 由门面 personal 门收口
     // R-M47-5）时尝试实体匹配 → 子图线性化。独立上下文块：不融合不
-    // 重排不注入命中序（R-M47-2 核心裁定）；空集（关/无锚/team/无匹配）
-    // 键不出现——`skip_serializing_if` 空语义，既有响应形状零漂移。
-    // hops 取门面槽（serve 启动按 `[dream.entity_graph] hops` 钳后注入）。
-    let graph_dtos: Vec<lingtai_mcp::GraphHitDto> =
-        match lingtai_core::graph_hits_anchor(p.scope.as_deref()) {
-            Some(scope) => match lt
-                .search_graph_hits(&q, &scope, lt.entity_graph_hops())
-                .await
-            {
-                // fail-closed：存储错不静默吞（500 面，与主检索同口径）
-                Ok(gh) => gh.iter().map(lingtai_mcp::GraphHitDto::from).collect(),
-                Err(e) => return error_response(e),
-            },
-            None => Vec::new(),
-        };
+    // 重排不注入命中序（R-M47-2 核心裁定）；空集（关/无锚/team/无匹配/
+    // 存储错丢块）键不出现——`skip_serializing_if` 空语义，既有响应形状
+    // 零漂移。hops 取门面槽（serve 启动按 `[dream.entity_graph] hops` 钳后
+    // 注入）。
+    let graph_dtos: Vec<lingtai_mcp::GraphHitDto> = match lingtai_core::graph_hits_anchor(
+        p.scope.as_deref(),
+    ) {
+        Some(scope) => match lt
+            .search_graph_hits(&q, &scope, lt.entity_graph_hops())
+            .await
+        {
+            Ok(gh) => gh.iter().map(lingtai_mcp::GraphHitDto::from).collect(),
+            // M47 终审 A-1 fail-open：graph_hits 是独立上下文块——存储
+            // 抖动只丢块（键缺席，与空集同形），不拖垮主检索（未消费
+            // 该块的调用方零损失）；warn 可 grep 计数（`{e:#}` 因果链，
+            // 与 MCP direct 面同文——单点 grep 双面）
+            Err(e) => {
+                tracing::warn!(
+                    error = %format!("{e:#}"),
+                    "graph_hits block dropped on storage error (M47 A-1 fail-open); search continues"
+                );
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
     let graph_value = if graph_dtos.is_empty() {
         None
     } else {

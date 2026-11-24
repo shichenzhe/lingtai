@@ -4822,3 +4822,108 @@ async fn search_graph_hits_wire_three_states() {
     assert_eq!(gh.len(), 2, "hops=2 追加一跳（postgresql→pgbouncer）：{v}");
     assert!(gh.iter().any(|h| h["dst_name"] == "pgbouncer"));
 }
+
+/// M47 终审 A-1：graph_hits 存储抖动 **fail-open**——坏库态注入（第二
+/// rusqlite 连接 `DROP TABLE entities`，`count` 先例的跨连接直改库形态）
+/// 后 `search_graph_hits` 的 `entities_for` 恒 Err（真实 SQL 失败根因
+/// "no such table"），而主检索面（tantivy 召回 + hits 逐 id 回填
+/// get_memory）不触该表。断言三联：主检索 200 且 hits 在场（未消费该
+/// 块的调用方零损失）、graph_hits 键缺席（丢块 = 空集同形）、warn 痕迹
+/// 可 grep（计数面，`{e:#}` 因果链尾根因在场）。对照组（注入前键在场）
+/// 锚 setup 真出块，防非锚定空集假绿。
+#[tokio::test]
+async fn search_graph_hits_storage_error_fails_open() {
+    let dir = DataDir::new();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // 语料：active 记忆 + lingtai→依赖→postgresql（溯源 = 该记忆）
+    let mem = lt
+        .add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: None,
+            body: "lingtai 的存储依赖 postgresql。".into(),
+            confidence: 0.9,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    let a = lt
+        .store
+        .upsert_entity("lingtai", "personal:hjx", None)
+        .await
+        .unwrap();
+    let b = lt
+        .store
+        .upsert_entity("postgresql", "personal:hjx", None)
+        .await
+        .unwrap();
+    lt.store
+        .insert_relation(&a, &b, "依赖", &mem.id, "personal:hjx")
+        .await
+        .unwrap();
+    lt.set_entity_graph_query(true, 1);
+
+    let backend = Arc::new(DirectBackend::new(
+        Arc::clone(&lt),
+        "personal:hjx",
+        "default",
+    ));
+    let app = build_router(AppState {
+        lt: Arc::clone(&lt),
+        governance: lingtai_serve::governance::GovernanceGate::default(),
+        l0: lingtai_serve::l0::GenState::default(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:hjx".into(),
+        },
+    });
+
+    // 对照组：库完好时键在场（锚定 setup 真出块）
+    let resp = get(&app, "/api/search?q=postgresql&scope=personal:hjx").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert!(
+        v["graph_hits"].as_array().is_some(),
+        "对照组：注入前 graph_hits 在场：{v}"
+    );
+
+    // 坏库态注入：实体表消失（存储抖动的坏库形态）——graph 面必 Err，
+    // 主检索面不触该表
+    let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+    conn.execute("DROP TABLE entities", []).unwrap();
+    drop(conn);
+
+    // warn 捕获：线程局部默认 subscriber（oneshot 在本线程 poll，handler
+    // 内 warn 必经捕获面——`capture_llm_log` 的 SharedBuf 先例；不装
+    // 全局，免全套件并行串扰）
+    let buf = SharedBuf(Default::default());
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::dispatcher::set_default(&tracing::Dispatch::new(sub));
+
+    let resp = get(&app, "/api/search?q=postgresql&scope=personal:hjx").await;
+    assert_eq!(resp.status(), StatusCode::OK, "存储抖动只丢块不 500");
+    let v = json_body(resp).await;
+    assert!(
+        v["hits"].as_array().is_some_and(|h| !h.is_empty()),
+        "主检索命中不受图面拖垮：{v}"
+    );
+    assert!(
+        v.get("graph_hits").is_none(),
+        "存储错丢块（键缺席，与空集同形）：{v}"
+    );
+    let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        out.contains("graph_hits"),
+        "warn 可 grep（块名计数面）：{out}"
+    );
+    assert!(out.contains("WARN"), "级别为 WARN：{out}");
+    assert!(
+        out.contains("no such table"),
+        "{{e:#}} 因果链尾根因在场：{out}"
+    );
+}
