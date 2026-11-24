@@ -2,7 +2,7 @@
 //! 纯函数层：过滤/路径映射/画像识别/索引/manifest 全在内存完成，
 //! 落盘原子性由 [`write_tree_atomic`]（Task 3）负责。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use lingtai_mcp::MemoryDto;
 
@@ -96,6 +96,10 @@ pub(crate) fn build_tree(entries: &[MemoryDto], meta: &PullMeta) -> Vec<(String,
     let mut scopes: BTreeMap<String, (String, usize)> = BTreeMap::new();
     // (scope, dir) → type → 条目展示行
     let mut index_rows: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    // 已计数的 profile scope（T4 审查 Minor 收口）：同 scope 多条 lt:profile:
+    // 条目后写胜只剩一个 profile.md，逐条 +1 会虚高 total——重复条目不再
+    // 递增计数（文件仍后写覆盖）
+    let mut counted_profiles = HashSet::new();
 
     for m in sorted {
         if !is_shared_scope(&m.scope) {
@@ -108,7 +112,15 @@ pub(crate) fn build_tree(entries: &[MemoryDto], meta: &PullMeta) -> Vec<(String,
         let Some(rel) = entry_rel(m) else { continue };
         files.insert(rel.clone(), entry_content(m));
         let e = scopes.entry(m.scope.clone()).or_insert((dir.clone(), 0));
-        e.1 += 1;
+        // profile 条目同 scope 只计一次（后写覆盖文件，计数不重复）
+        let count_this = if is_profile_entry(m) {
+            counted_profiles.insert(m.scope.clone())
+        } else {
+            true
+        };
+        if count_this {
+            e.1 += 1;
+        }
         // 索引行链接用 scope 相对路径（spec A3：`- [标题](<type>/<ULID>.md)`），
         // 索引文件与条目同目录，根前缀会让链接失效
         let link = if is_profile_entry(m) {
@@ -491,6 +503,28 @@ mod tests {
                 || n.starts_with(".lingtai-pull-old-lingtai-pull-test-escape"))
             .collect();
         assert!(leftovers.is_empty(), "临时目录清理：{leftovers:?}");
+    }
+
+    /// T4 审查 Minor 收口：同 scope 两条 sources 含 `lt:profile:` 的 user
+    /// 条目 → 后写胜只剩一个 profile.md，计数只计 1（此前逐条 +1 虚高
+    /// total）。纯函数断言（refresh_shared_cache 的 n 即本树 .md 计数）。
+    #[test]
+    fn profile_scope_dedup_counts_once() {
+        let mut a = dto("PA", "user", "team:eng", Some("画像甲"), "画像正文甲");
+        a.sources = vec!["lt:profile:team:eng".into()];
+        let mut b = dto("PB", "user", "team:eng", Some("画像乙"), "画像正文乙");
+        b.sources = vec!["lt:profile:team:eng".into()];
+        let files = build_tree(&[a, b], &meta());
+        let man = files.iter().find(|(p, _)| p == "manifest.toml").unwrap().1.clone();
+        assert!(man.contains("total = 1\n"), "manifest total 只计 1：{man}");
+        assert!(man.contains("\"team:eng\" = 1\n"), "scope 计数只计 1：{man}");
+        // refresh_shared_cache 的返回值口径：非 MEMORY.md 的 .md 条目数 = 1
+        let n = files.iter().filter(|(p, _)| p.ends_with(".md")
+            && *p != "MEMORY.md" && !p.ends_with("/MEMORY.md")).count();
+        assert_eq!(n, 1);
+        // 文件仍后写覆盖（排序后 id 大者 PB 胜）
+        let (_, c) = files.iter().find(|(p, _)| p == "team/eng/profile.md").unwrap();
+        assert!(c.contains("画像正文乙"), "文件仍后写覆盖：{c}");
     }
 
     // ---- 集成：refresh_shared_cache（真 serve，watch tests 同款基建）----
