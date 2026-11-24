@@ -811,13 +811,14 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for SharedBuf {
     }
 }
 
-/// Important-1（fix round 1）：BM25 退化路径把 title+\n\n+body 直接喂
-/// QueryParser（严格解析）——正文含 `error:` 前缀（未知字段）或不成对
-/// 引号时该成员 search 报 Err。修复语义：坏文本成员单点孤立（warn + 不
-/// 进交叉对），其余成员照常聚类进 LLM，整轮 Ok——坏文本常驻最近窗口
-/// （无水位）也不得让升级级每 tick 持续失败。
+/// Important-1（fix round 1；M45 语义更新）：BM25 退化路径把 title+\n\n+body
+/// 直接喂查询引擎——正文含 `error:` 前缀（未知字段）或不成对引号时，
+/// M45 前 [`Lingtai::bm25_search`] 严格解析报 Err、成员单点孤立；M45 起
+/// 该入口 DSL 安全化（lenient 挽救），坏文本成员查询不再 Err（词项无
+/// 重叠 → 零近邻、不进交叉对/独簇被丢弃），其余成员照常聚类进 LLM，
+/// 整轮 Ok 且**不再产生孤立 warn**（孤立路保留给真 IO/引擎错误）。
 #[tokio::test]
-async fn bm25_fallback_skips_member_with_unparseable_query_text() {
+async fn bm25_fallback_salvages_member_with_unparseable_query_text() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
     let t1 = upsert_transcript(&lt, "s-1", "会话一").await;
@@ -878,11 +879,12 @@ async fn bm25_fallback_skips_member_with_unparseable_query_text() {
     assert_eq!(sources, expect, "坏文本成员不得进提议 sources");
     assert!(!sources.contains(&format!("lt:e:{}", bad.id)));
 
-    // warn 可见：含成员 id 与"孤立"处置说明
+    // M45 锁：DSL 炸类坏文本不再走孤立路——无 isolated warn（该 warn
+    // 只剩真 IO/引擎错误的失败语义；DSL 类已在 bm25_search 入口根治）
     let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
     assert!(
-        log.contains(&bad.id) && log.contains("isolated"),
-        "应有坏成员孤立 warn（含 id）：{log}"
+        !log.contains("isolated"),
+        "DSL 炸类坏文本不得再触发孤立 warn（M45 根治锁）：{log}"
     );
 
     // 重跑幂等：坏文本常驻窗口，第二轮仍 Ok 且不再产出——M30 下 a/b 已被

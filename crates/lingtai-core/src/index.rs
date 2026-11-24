@@ -284,7 +284,42 @@ impl Indexer {
     /// （M11，R-M11-2：RegexQuery 整 term 匹配 `前缀.*`——与列表 SQL 的
     /// substr 逐字节前缀同语义）；status 仅 Active 与 Pending 可见：
     /// 显式给定时用之，否则 must 为 active OR pending），返回前 `limit` 条。
+    /// 查询解析为**严格**语义：DSL 语法错误（字段前缀/不成对引号/范围
+    /// 括号——见 [`is_query_syntax_error`]）原样上抛（REST 面 400 的
+    /// 语义源）。body 原文等不可信查询串走 [`Self::search_lenient`]。
     pub fn search(&self, q: &str, f: &MemFilter, limit: usize) -> Result<Vec<SearchHit>> {
+        self.search_impl(q, f, limit, false)
+    }
+
+    /// BM25 检索的 DSL 安全口（M45，R-M45-1）：与 [`Self::search`] 同一
+    /// 实现，唯一差异在查询解析——严格解析失败（tantivy
+    /// `QueryParserError`，M43 实证 209 次 `neighbor retrieval failed`
+    /// 的根因：`error:`/`personal:` 字段前缀、`[` 范围语法、不成对引号、
+    /// 裸布尔词）时回落 tantivy 自带的 lenient 解析（坏子句摘除为
+    /// match-nothing，合法子句原样保留），不再 Err。
+    ///
+    /// 零漂移边界（R-M45-1「只治炸不换语义」）：能被严格口解析的查询
+    /// 走与 [`Self::search`] 完全相同的代码路径（strict-first），命中集
+    /// 逐字节一致（直通锁测试锚）；只有本来就会 Err 的查询改变行为
+    /// （Err → Ok 空/部分命中，清洗后整体为空 → 低召回可接受）。
+    /// 消费面：[`crate::Lingtai::bm25_search`]（dream merge 退化路 /
+    /// upgrade 主路的 body 原文相似检索）——REST 检索面继续走严格
+    /// [`Self::search`]（用户键入查询的 400 契约不动）。
+    pub fn search_lenient(&self, q: &str, f: &MemFilter, limit: usize) -> Result<Vec<SearchHit>> {
+        self.search_impl(q, f, limit, true)
+    }
+
+    /// 严格/lenient 两口共用的检索实现（M45 收口）：`lenient=false` 时
+    /// 解析错误原样上抛（= 既有 [`Self::search`] 行为逐字节保持）；
+    /// `lenient=true` 时严格解析 Err 才回落 `parse_query_lenient`
+    /// （恒返回查询——错误仅报告不中断），IO/schema 类错误仍原样上抛。
+    fn search_impl(
+        &self,
+        q: &str,
+        f: &MemFilter,
+        limit: usize,
+        lenient: bool,
+    ) -> Result<Vec<SearchHit>> {
         // scope 前缀归一（M11）：纯星（空前缀）在此拒绝（Invalid → REST 400）
         let scope_sel = crate::backend::ScopeSel::parse_opt(f.scope.as_deref())?;
         // status 规则：conflict/archived 对任何查询不可见（显式过滤也返回空）。
@@ -308,8 +343,32 @@ impl Indexer {
         let mut parser =
             QueryParser::for_index(&self.index, vec![self.title_field, self.body_field]);
         parser.set_field_boost(self.title_field, 2.0);
-        let text_query = parser.parse_query(q)?;
+        let text_query = match parser.parse_query(q) {
+            Ok(query) => query,
+            Err(e) if lenient => {
+                // M45：DSL 炸 → lenient 挽救（坏子句 match-nothing，合法
+                // 子句保留）。debug 级观测：M43 实证坏 body 占比高（209/770），
+                // warn 会刷屏；失败语义（消费面单点跳过 warn）不归本层。
+                let (salvaged, errs) = parser.parse_query_lenient(q);
+                tracing::debug!(
+                    query = %q,
+                    strict_error = %e,
+                    salvaged_errors = errs.len(),
+                    "bm25 query salvaged (M45 DSL cure)"
+                );
+                salvaged
+            }
+            Err(e) => return Err(e.into()),
+        };
 
+        let reader = self.index.reader()?;
+        let searcher = reader.searcher();
+        // snippet 只用文本查询部分生成高亮（filter 子句不参与）——与
+        // text_query 同一解析产物（原实现的两次独立解析结果恒等，收成
+        // 单次；lenient 口的 snippet 亦用挽救后的查询，坏子句无 term
+        // 即无高亮，不再单独 Err）。
+        let snippet_gen =
+            SnippetGenerator::create(&searcher, text_query.as_ref(), self.body_field)?;
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, text_query)];
         if let Some(type_) = &f.type_ {
             clauses.push((
@@ -331,12 +390,6 @@ impl Indexer {
         }
         clauses.push((Occur::Must, status_query));
         let query = BooleanQuery::new(clauses);
-
-        let reader = self.index.reader()?;
-        let searcher = reader.searcher();
-        // snippet 只用文本查询部分生成高亮（filter 子句不参与）。
-        let snippet_query = parser.parse_query(q)?;
-        let snippet_gen = SnippetGenerator::create(&searcher, &snippet_query, self.body_field)?;
         let top = searcher.search(&query, &TopDocs::with_limit(limit))?;
         let mut hits = Vec::with_capacity(top.len());
         for (score, doc_addr) in top {
@@ -372,6 +425,12 @@ impl Indexer {
     /// 空格本身作为 token 的污染陷阱（查询串直传 `|||` 会使含空格 body
     /// 全命中）。空串/纯空白 → 空 token 数组（调用方短路为 0 命中——
     /// 与 tantivy 空查询语义对齐）。
+    ///
+    /// M45（R-M45-1 裁定）：本层**不做** token 清洗——pg_search 通道的
+    /// `|||` 数组元素经容器实证（15433）按**字面 term** 匹配（`连*`/
+    /// `title:连接`/`"连接"` 均不解释、不报错），无独立查询 DSL 解析面，
+    /// DSL 炸只存在于本地 tantivy 严格解析口（[`Self::search_lenient`]
+    /// 承接）。字面量语义由 pg.rs 的 DSL token 回归用例锁定。
     pub fn tokenize_query(&self, q: &str) -> Vec<String> {
         let mut out = Vec::new();
         for seg in self.jieba.cut(q, true) {
@@ -749,5 +808,120 @@ mod tests {
         }
         // 切非空（纯标点经 HMM 可能保留标点 token，但空白串恒空——只锚定后者）
         assert!(!ix.tokenize_query("记忆").is_empty());
+    }
+
+    // ---- M45（R-M45-1）：DSL 炸样本的安全检索口 search_lenient ----
+
+    /// M43 实证错误样本（209 次 neighbor retrieval failed 的根因锚）：
+    /// 严格 [`Indexer::search`] 对字段前缀（`error:`/`personal:`/`team:`/
+    /// 未注册字段）、范围括号 `[`、不成对引号、裸布尔词一律 Err；
+    /// [`Indexer::search_lenient`] 同串不再 Err（Ok 空/部分命中）。
+    #[test]
+    fn search_lenient_cures_dsl_breakage_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let ix = Indexer::create(dir.path()).unwrap();
+        ix.rebuild(&[
+            m(
+                "01",
+                "统一使用 pnpm 安装依赖",
+                MemoryType::Semantic,
+                MemoryStatus::Active,
+            ),
+            m(
+                "02",
+                "连接失败时的重试手册",
+                MemoryType::Procedural,
+                MemoryStatus::Active,
+            ),
+        ])
+        .unwrap();
+        let samples = [
+            "error: 连接失败",        // M43 实证：FieldDoesNotExist
+            "personal:hjx",           // M43 实证：字段语法
+            "team:eng 前缀词",        // M43 实证：字段语法（词间有空格）
+            "[bracket 范围语法",      // M43 实证：Range query need field
+            "say \"hello 不成对引号", // 不成对引号
+            "\"",                     // 孤立引号（REST 400 样本）
+            "AND",                    // 裸布尔词（REST 400 样本）
+            "nonexistent:foo",        // 未注册字段（M43 实证 FieldDoesNotExist 形态）
+        ];
+        for q in samples {
+            assert!(
+                ix.search(q, &MemFilter::default(), 10).is_err(),
+                "严格口对本样本应 Err（M43 根因锚，防止样本失效）：{q:?}"
+            );
+            let hits = ix
+                .search_lenient(q, &MemFilter::default(), 10)
+                .unwrap_or_else(|e| panic!("lenient 口不得 Err：{q:?} -> {e:#}"));
+            assert!(hits.len() <= 2, "命中数不得超过索引规模：{q:?}");
+        }
+        // 部分召回锚：坏片段（personal:hjx）旁的合法词（pnpm）仍命中——
+        // lenient 挽救只摘除炸的子句，不拖垮整查询
+        let hits = ix
+            .search_lenient("pnpm personal:hjx", &MemFilter::default(), 10)
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.id == "01"),
+            "坏字段片段不得拖垮合法词召回：{:?}",
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>()
+        );
+        // 全坏查询（只剩炸片段）→ Ok 空（低召回可接受，R-M45-1）
+        assert!(
+            ix.search_lenient("personal:hjx", &MemFilter::default(), 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// R-M45-1 直通锁：合法查询（能被严格口解析的）在 lenient 口命中集
+    /// 逐字节一致（id/score/snippet 全等）——strict-first 形态保证零漂移。
+    #[test]
+    fn search_lenient_zero_drift_on_valid_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let ix = Indexer::create(dir.path()).unwrap();
+        ix.rebuild(&[
+            m(
+                "01",
+                "统一使用 pnpm 安装依赖",
+                MemoryType::Semantic,
+                MemoryStatus::Active,
+            ),
+            m(
+                "02",
+                "连接失败时的重试手册",
+                MemoryType::Procedural,
+                MemoryStatus::Active,
+            ),
+        ])
+        .unwrap();
+        // 覆盖：中英混排 / 无空格多词（短语查询走位置索引）/ 引号短语 /
+        // 显式布尔 DSL / 字段限定 DSL（title 为已注册字段——合法，
+        // 与未注册字段的炸形态相对）
+        for q in [
+            "pnpm 依赖",
+            "安装依赖",
+            "连接 失败",
+            "\"安装依赖\"",
+            "pnpm AND 依赖",
+            "重试手册",
+            "title:规则",
+        ] {
+            let strict = ix.search(q, &MemFilter::default(), 10).unwrap();
+            let lenient = ix.search_lenient(q, &MemFilter::default(), 10).unwrap();
+            let shape = |hs: &[SearchHit]| {
+                hs.iter()
+                    .map(|h| (h.id.clone(), h.score.to_bits(), h.snippet.clone()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                shape(&strict),
+                shape(&lenient),
+                "合法查询两口须逐字节一致（R-M45-1 直通锁）：{q:?}"
+            );
+            assert!(
+                !strict.is_empty(),
+                "样本本身应有命中（锁样本有效性）：{q:?}"
+            );
+        }
     }
 }

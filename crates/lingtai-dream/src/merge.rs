@@ -447,7 +447,9 @@ async fn neighbor_pairs(lt: &Lingtai, window: &[Memory]) -> anyhow::Result<Vec<(
                         .map(|h| h.id)
                         .collect(),
                     Err(e) => {
-                        // 坏查询文本成员单点孤立（warn），不上抛整轮
+                        // 坏查询文本成员单点孤立（warn），不上抛整轮。
+                        // M45 起 DSL 炸类已在 [`Lingtai::bm25_search`] 入口
+                        // lenient 挽救根治，本 Err 路只剩真 IO/引擎错误。
                         tracing::warn!(memory_id = %m.id, error = %e,
                                 "dream merge: bm25 fallback search failed on member text; \
                                  treating member as isolated for this round");

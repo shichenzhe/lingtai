@@ -483,12 +483,12 @@ async fn cluster_candidates(
         let mut tops: Vec<Vec<(usize, f32)>> = Vec::with_capacity(n);
         for m in candidates {
             // 检索量取全窗：先过滤回批内再截前 N，窗口外命中不占 top-N 槽。
-            // 单成员查询 Err（QueryParser 严格解析：正文含 `error:` 前缀 →
-            // 未知字段 FieldDoesNotExist、不成对 `"` 等）→ 该成员按孤立点
-            // 处理（空 top → 不进交叉对、独簇被丢弃），**不上抛整轮**——
-            // 坏文本常驻最近窗口（无水位），上抛会让升级级每 tick 持续
-            // 失败、提议全停（fix Important-1：单点跳过，非连接/底账错误
-            // 不整轮 Err）。
+            // 单成员查询 Err → 该成员按孤立点处理（空 top → 不进交叉对、
+            // 独簇被丢弃），**不上抛整轮**——坏文本常驻最近窗口（无水位），
+            // 上抛会让升级级每 tick 持续失败、提议全停（fix Important-1：
+            // 单点跳过，非连接/底账错误不整轮 Err）。M45 起 DSL 炸类
+            // （`error:` 前缀/不成对引号等）已在 [`Lingtai::bm25_search`]
+            // 入口 lenient 挽救根治，本 Err 路只剩真 IO/引擎错误。
             // M16：走 async 通道形态（pg_search 形态下同步 M1 契约口为空
             // tantivy——dream 的检索语义须路由引擎内置通道；sqlite/逃生舱
             // 下与同步口逐字节一致）

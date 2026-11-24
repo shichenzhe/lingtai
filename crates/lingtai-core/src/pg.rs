@@ -9144,6 +9144,65 @@ mod dual_tests {
         );
     }
 
+    /// M45（R-M45-1 旁锚）：pg_search 引擎通道的 token 传法**无独立 DSL
+    /// 解析面**——`|||` 数组元素按字面 term 匹配（容器实证 15433：`连*`/
+    /// `title:连接`/`"连接"` 均不解释不报错），M43 的 DSL 炸只存在于本地
+    /// tantivy 严格解析口。本用例锁该字面量语义：DSL 语法字符承载 token
+    /// 恒 Ok（空或字面命中），防未来换 `|||` 形态时引入解析面而回归。
+    #[tokio::test]
+    async fn pgsearch_bm25_dsl_bearing_tokens_never_error() {
+        let Some((pgs, _g)) = pgsearch_only().await else {
+            eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，DSL token 字面量锁跳过");
+            return;
+        };
+        let anchor = pgs
+            .add_memory(&m16m(
+                "连接耗尽时的排查与重试手册",
+                MemoryType::Semantic,
+                MemoryStatus::Active,
+                "team:eng",
+                None,
+            ))
+            .await
+            .unwrap();
+        // M43 实证 DSL 炸样本的 token 形态（jieba 切分产物含独立标点与
+        // 字段前缀词）——字面量语义下不炸：Ok(Some(空)) 或字面命中
+        for tokens in [
+            vec![":".to_string()],
+            vec!["\"".to_string()],
+            vec!["[".to_string()],
+            vec!["personal:hjx".to_string()],
+            vec!["error".to_string(), ":".to_string(), "连接".to_string()],
+            vec!["AND".to_string()],
+        ] {
+            let hits = pgs
+                .bm25_search(&tokens, &MemFilter::default(), 10)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("pg_search 通道 DSL token 不得 Err：{tokens:?} -> {e:#}")
+                })
+                .expect("pg_search Some");
+            assert!(
+                hits.iter().all(|h| h.id == anchor.id),
+                "字面量语义：至多命中字面锚点行：{tokens:?}"
+            );
+        }
+        // 字面命中对照：混着独立 `:` token 的合法词仍按字面召回锚点行
+        let hits = pgs
+            .bm25_search(
+                &["error".to_string(), ":".to_string(), "连接".to_string()],
+                &MemFilter::default(),
+                10,
+            )
+            .await
+            .unwrap()
+            .expect("pg_search Some");
+        assert!(
+            hits.iter().any(|h| h.id == anchor.id),
+            "坏 token 不得拖垮字面合法词召回（`连接` 命中锚点行）"
+        );
+    }
+
     /// 空 token 数组 → `Some(vec![])`（0 命中短路，与 tantivy 空查询
     /// 语义对齐）；有行有词时非空对照。
     #[tokio::test]

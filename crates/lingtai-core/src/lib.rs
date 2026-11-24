@@ -611,13 +611,20 @@ impl Lingtai {
     /// 逐字节一致）。消费方是 dream upgrade/merge 的相似检索（pg_search
     /// 形态下 tantivy 不被查询——同步 M1 契约口在该形态为空索引，dream
     /// 的检索语义须走本口）；hybrid 面两分路内部同源。
+    ///
+    /// M45（R-M45-1）：本口是 **body 原文查询的安全入口**——tantivy
+    /// 回落轨改走 [`crate::index::Indexer::search_lenient`]（DSL 炸样本
+    /// 严格解析 Err 时 lenient 挽救：坏子句摘除、合法子句保留），M43
+    /// 实证 209 次 `neighbor retrieval failed` 的同类根因（merge 退化路 /
+    /// upgrade 主路）单点关死。REST 检索面（hybrid/pure）与同步契约口
+    /// [`Self::search`] 不受波及（用户键入查询的严格 400 语义不动）。
     pub async fn bm25_search(
         &self,
         q: &str,
         f: &MemFilter,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
-        self.bm25_channel(q, f, limit).await
+        self.bm25_channel(q, f, limit, true).await
     }
 
     /// BM25 分路（M16，spec §12.12-2，单一接线点）：`bm25_native` 后端先走
@@ -627,14 +634,31 @@ impl Lingtai {
     /// tantivy 逃生舱 / 未覆写）回落本地 tantivy [`Indexer::search`]——既有
     /// 语义逐字节保持（含查询语法错误 → 400 的错误路径）。两消费面（hybrid
     /// 融合路的 BM25 分路 / 纯 BM25 降级路）同源本口。
-    async fn bm25_channel(&self, q: &str, f: &MemFilter, limit: usize) -> Result<Vec<SearchHit>> {
+    ///
+    /// `salvage`（M45，R-M45-1）：tantivy 回落轨的 DSL 炸开关——`true`
+    /// （[`Self::bm25_search`]，dream 的 body 原文相似检索）严格解析 Err
+    /// 时回落 [`Indexer::search_lenient`]；`false`（hybrid/pure 两路）
+    /// 保持严格 [`Indexer::search`]（REST 400 契约源）。引擎内置轨不受
+    /// 开关影响：`|||` 数组元素按字面 term 匹配（M45 容器实证，无 DSL
+    /// 解析面），本就无炸可言。
+    async fn bm25_channel(
+        &self,
+        q: &str,
+        f: &MemFilter,
+        limit: usize,
+        salvage: bool,
+    ) -> Result<Vec<SearchHit>> {
         if self.store.bm25_native() {
             let tokens = self.index.tokenize_query(q);
             if let Some(hits) = self.store.bm25_search(&tokens, f, limit.max(1)).await? {
                 return Ok(hits);
             }
         }
-        self.index.search(q, f, limit.max(1))
+        if salvage {
+            self.index.search_lenient(q, f, limit.max(1))
+        } else {
+            self.index.search(q, f, limit.max(1))
+        }
     }
 
     // ---- M2-9：向量召回 + RRF 融合 + 条件 rerank ----
@@ -1096,7 +1120,7 @@ impl Lingtai {
         // M17 起本路吃 LLM 改写产物（[`Self::rewrite_for_bm25`]）
         let rewritten = self.rewrite_for_bm25(q).await;
         let q_bm25 = rewritten.clone().unwrap_or_else(|| q.to_string());
-        let mut bm25 = self.bm25_channel(&q_bm25, f, recall).await?;
+        let mut bm25 = self.bm25_channel(&q_bm25, f, recall, false).await?;
         // 分路排名快照（1 起；explain 分解用，无请求时零成本）。键持
         // String（M13：随后的融合前时间过滤需 &mut bm25，借用不得跨越）
         let bm25_rank: HashMap<String, u32> = if explain {
@@ -1594,7 +1618,7 @@ impl Lingtai {
         let window = BM25_WEIGHT_WINDOW_CAP.min(limit.max(hybrid_recall).saturating_mul(mult));
         // M16：纯 BM25 降级路同经 [`Self::bm25_channel`] 分路（pg_search
         // 形态下 tantivy 为空索引，不走引擎通道会零命中）
-        let mut hits = self.bm25_channel(q, f, window).await?;
+        let mut hits = self.bm25_channel(q, f, window, false).await?;
         // 行过滤前快照（explain 用）：BM25 路真排名（1 起）与原始分
         let pure_ctx: HashMap<String, (u32, f32)> = if explain {
             hits.iter()
@@ -2021,6 +2045,52 @@ mod tests {
         // limit=0 在入口被钳为 1：断言不 panic（命中 0 或 1 均可）
         let clamped = lt.search("pnpm", &MemFilter::default(), 0).unwrap();
         assert!(clamped.len() <= 1);
+    }
+
+    /// M45（R-M45-1）：bm25_search（dream merge/upgrade 的相似检索口）
+    /// 对 DSL 炸查询不再 Err——M43 实证 209 次 `neighbor retrieval failed`
+    /// 的同类根因（body 原文当查询串触发查询引擎 DSL 炸）在本入口单点关死；
+    /// 同步契约口 [`Lingtai::search`] 保持严格（REST 400 语义源不动）。
+    #[tokio::test]
+    async fn bm25_search_salvages_dsl_broken_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let m1 = lt.add(nm("统一使用 pnpm 安装依赖")).await.unwrap();
+
+        // M43 实证样本 + search_text 形态（title+\n\n+body）的 body 原文查询
+        for q in [
+            "error: 连接失败重试手册",
+            "personal:hjx 的偏好 [v2]",
+            "他说 \"你好",
+            "构建约定\n\n统一使用 pnpm 安装依赖",
+            "\"",
+            "AND",
+        ] {
+            let hits = lt
+                .bm25_search(q, &MemFilter::default(), 10)
+                .await
+                .unwrap_or_else(|e| panic!("bm25_search 不得 Err（M45 单点关死）：{q:?} -> {e:#}"));
+            assert!(hits.len() <= 1, "命中数不得超过库规模：{q:?}");
+        }
+        // 部分召回锚：search_text 形态（合法词 + 无 DSL 炸字符）命中本体
+        let hits = lt
+            .bm25_search(
+                "构建约定\n\n统一使用 pnpm 安装依赖",
+                &MemFilter::default(),
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.id == m1.id),
+            "合法词面查询仍须命中：{:?}",
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>()
+        );
+        // 同步契约口保持严格（孤立引号仍 Err → API 层 400 语义源不动）
+        assert!(
+            lt.search("\"", &MemFilter::default(), 10).is_err(),
+            "同步 search 契约口不得被本改动波及"
+        );
     }
 
     #[tokio::test]
