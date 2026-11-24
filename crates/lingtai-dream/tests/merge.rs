@@ -1091,12 +1091,13 @@ async fn bm25_fallback_salvages_member_with_unparseable_query_text() {
         format!("merge: superseded by {}", b.id)
     );
 
-    // M45 锁：DSL 炸类坏文本不再走孤立路——无 isolated warn（该 warn
-    // 只剩真 IO/引擎错误的失败语义；DSL 类已在 bm25_search 入口根治）
+    // M45 锁（review 收窄）：DSL 炸类坏文本不再孤立——坏成员 id 与
+    // "isolated" 措辞不得同现（只断言本成员，不否定整段日志的无关
+    // isolated 用词；该 warn 只剩真 IO/引擎错误的失败语义）
     let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
     assert!(
-        !log.contains("isolated"),
-        "DSL 炸类坏文本不得再触发孤立 warn（M45 根治锁）：{log}"
+        !(log.contains(&bad.id) && log.contains("isolated")),
+        "DSL 炸类坏成员不得再触发孤立 warn（M45 根治锁）：{log}"
     );
 
     // 重跑幂等：坏文本常驻窗口，第二轮仍 Ok（a 已 archived 退出窗口，
