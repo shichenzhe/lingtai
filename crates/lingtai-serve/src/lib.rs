@@ -513,7 +513,8 @@ pub struct SearchCfg {
     /// 生产缺省，评测臂经 `LINGTAI_EVAL_EXTRA_TOML` 显式开）；> 0 时
     /// hybrid 管线在截断前对加权窗 `min(200, limit×4)` 做 MMR 选择出
     /// limit 条（cross-topic 第二主题不再被同簇挤出 top-N）。λ = 相关度
-    /// vs 多样性权衡（1 = 纯相关原序）。值域 [0,1]：<0 / >1 / NaN 启动
+    /// vs 多样性权衡（两项均 cosine 同域——spec 公式，1 = 纯语义相关序
+    /// cos 降序；T2 读数驱动返工口径）。值域 [0,1]：<0 / >1 / NaN 启动
     /// 校验明确报错（[`validate_search_mmr_lambda`]）；注入形态
     /// [`SearchCfg::mmr_lambda`]。
     pub mmr_lambda: f64,
@@ -643,17 +644,17 @@ fn validate_search_edge_weight_floor(cfg: &ServeConfig) -> anyhow::Result<()> {
 }
 
 /// MMR 多样性选择 λ 校验（M44 T1，spec §12.21；`run()` 启动消费）：值域
-/// [0,1]——0 = 关闭（缺省零漂移）、(0,1) = 相关度 vs 多样性权衡、
-/// 1 = 纯相关原序；<0 / >1 / NaN 属配置错误，启动明确报错
-/// （[`validate_search_edge_weight_floor`] 先例——文案含键名与值域指引
-/// 自助修复）。
+/// [0,1]——0 = 关闭（缺省零漂移）、(0,1) = 相关度 vs 多样性权衡（两项均
+/// cosine 同域——spec 公式）、1 = 纯语义相关序 cos 降序；<0 / >1 / NaN
+/// 属配置错误，启动明确报错（[`validate_search_edge_weight_floor`] 先例
+/// ——文案含键名与值域指引自助修复）。
 fn validate_search_mmr_lambda(cfg: &ServeConfig) -> anyhow::Result<()> {
     let l = cfg.search.mmr_lambda;
     anyhow::ensure!(
         !(l < 0.0 || l > 1.0 || l.is_nan()),
         "[search] mmr_lambda = {l} 非法：值域 [0,1]\
-         （0 = 关闭缺省；λ = 相关度 vs 多样性权衡，1 = 纯相关原序）；\
-         负值/超一/NaN 属配置错误，请修正后重启"
+         （0 = 关闭缺省；λ = 相关度 vs 多样性权衡（两项均 cosine），\
+         1 = 纯语义相关序）；负值/超一/NaN 属配置错误，请修正后重启"
     );
     Ok(())
 }
@@ -2270,7 +2271,7 @@ mod tests {
         let cfg = parse_cfg("[search]\nmmr_lambda = 0.7\n");
         assert_eq!(cfg.search.mmr_lambda(), 0.7);
         assert!(validate_search_mmr_lambda(&cfg).is_ok());
-        // 边界值合法：1 = 纯相关原序
+        // 边界值合法：1 = 纯语义相关序（cos 降序）
         let cfg = parse_cfg("[search]\nmmr_lambda = 1.0\n");
         assert_eq!(cfg.search.mmr_lambda(), 1.0);
         assert!(validate_search_mmr_lambda(&cfg).is_ok());

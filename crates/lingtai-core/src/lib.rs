@@ -174,10 +174,11 @@ pub struct Lingtai {
     /// 缺省 0 = 整段短路（检索路径逐字节不变——零漂移铁门）；大于 0 时
     /// hybrid 管线尾段（rerank 后、截断前）对加权窗
     /// （min(BM25_WEIGHT_WINDOW_CAP, limit×4)）做 MMR 选择出 limit 条
-    /// （[`mmr::select`]——相关度取窗内最大分归一的加权融合分，多样性
-    /// 取候选向量两两 cosine；cross-topic 第二主题不再被同簇挤出
-    /// top-N）。无 embedder 的纯 BM25 降级路不走该段（短路零漂移）。
-    /// serve 启动注入；core setter 钳 [0,1] 防御直连调用方。
+    /// （[`mmr::select`]——相关度与多样性均取 cosine（spec 公式两项
+    /// 同域，λ 与纸上标定同语义——T2 读数驱动返工）；cross-topic
+    /// 第二主题不再被同簇挤出 top-N）。无 embedder 的纯 BM25 降级路
+    /// 不走该段（短路零漂移）。serve 启动注入；core setter 钳 [0,1]
+    /// 防御直连调用方。
     mmr_lambda: RwLock<f64>,
     /// M14（spec §12.10-4）：Rewrite 重捕获的软失效联动开关，缺省 **true**
     /// （serve `[dream] invalidate_on_rewrite` 缺省一致；缺省行为变化经
@@ -752,7 +753,8 @@ impl Lingtai {
 
     /// 注入 MMR 多样性选择 λ（M44 T1，`[search] mmr_lambda`；缺省 0 =
     /// 整段短路，检索路径逐字节零漂移）。钳 [0,1]：λ 语义 = 相关度 vs
-    /// 多样性权衡（1 = 纯相关原序），界外属配置错误按关闭/饱和处理；
+    /// 多样性权衡（两项均 cosine 同域——1 = 纯语义相关序 cos 降序，
+    /// T2 返工口径），界外属配置错误按关闭/饱和处理；
     /// NaN → 0（`f64::clamp` 对 NaN 传播 NaN，防御直连调用方——serve
     /// 配置校验面对 <0 / >1 / NaN 先行明确报错，与
     /// [`Lingtai::set_edge_weight_floor`] 同款分工）。
@@ -1450,15 +1452,19 @@ impl Lingtai {
         // 路径逐字节不变，零漂移铁门）且加权序长于 limit（否则无选择面，
         // select 对池 ≤ k 保输入序）。本段位于 embedder 在场分支的管线
         // 尾段——embedder 缺席/嵌入失败的纯 BM25 降级路根本不走这里
-        //（无 embedder 形态 MMR 短路零漂移）。候选窗 = 加权序前
-        // min(BM25_WEIGHT_WINDOW_CAP, limit×4) 条（4× 余量：limit 内全
-        // 同簇时窗外异簇仍可入选；上限沿 M6-B1 钳制教义）。候选向量：
-        // knn 路只回 (id, score) 不回向量，走 store 既有向量读面
-        // get_all_vectors 后内存过滤到窗（最小面选型，O(库向量量) 成本
-        // 由 λ 缺省关承担——开启属显式选型，报告论证）；读取失败仅 warn
-        // 保持加权序（rerank 失败同款铁则——多样性是序增益件非正确性
-        // 路径）。无向量行/维度漂移的候选不参与选择，落选者一律按原
-        // 加权序补尾：MMR 只重排呈现序不丢候选，截断语义仍由 limit 承担
+        //（无 embedder 形态 MMR 短路零漂移）。**分工（T2 读数驱动返工）：
+        // 候选窗截取用融合序**（窗 = 加权 top min(BM25_WEIGHT_WINDOW_CAP,
+        // limit×4) 条——4× 余量：limit 内全同簇时窗外异簇仍可入选；上限
+        // 沿 M6-B1 钳制教义），**窗内 MMR 打分两项均 cosine**（rel =
+        // cos(qvec, cand)，div = 候选两两 cos——spec 公式同域，λ 与纸上
+        // 标定同语义；融合分不进 MMR 打分，cands 元组携带仅为窗截取后
+        // 的接口保真）。候选向量：knn 路只回 (id, score) 不回向量，走
+        // store 既有向量读面 get_all_vectors 后内存过滤到窗（最小面选型，
+        // O(库向量量) 成本由 λ 缺省关承担——开启属显式选型，报告论证）；
+        // 读取失败仅 warn 保持加权序（rerank 失败同款铁则——多样性是序
+        // 增益件非正确性路径）。无向量行/维度漂移的候选不参与选择，落选
+        // 者一律按原加权序补尾：MMR 只重排呈现序不丢候选，截断语义仍由
+        // limit 承担
         let mmr_lambda = *self.mmr_lambda.read().unwrap();
         if mmr_lambda > 0.0 && order.len() > limit {
             let window = BM25_WEIGHT_WINDOW_CAP.min(limit.saturating_mul(4));
@@ -3547,24 +3553,29 @@ mod hybrid_tests {
 
     // ---- M44 T1：MMR 多样性选择段（管线三态：开/关/降级）----
 
-    /// 双主题语料（M44 读数实证的 cross-topic 形态）：A 簇五条向量互相
-    /// 近似（cosine≈0.999）且对查询近，B 簇两条互相重合、与 A 簇远
-    /// （cosine≈0.74）、对查询次近。查询与全部正文**零字符重叠**（BM25
-    /// 路空 → 融合序 = 纯向量路 rank 序：A1..A5 → B1 → B2），无 MMR 时
-    /// B 簇整体被同簇挤出 top-5。
+    /// 双主题语料（M44 读数实证的 cross-topic 形态，T2 返工后按 spec
+    /// 公式（两项均 cosine）重设几何）：查询 q=[1,0]；A 簇五条在 q 一侧
+    /// 张角 20°–22°（互相 cosine≥0.999，对 q cosine 0.940→0.927 依
+    /// 插入序递减）；B 簇两条互相重合、在 q **另一侧**张角 35°（对 q
+    /// cosine 0.819，与 A 簇夹角 55°–57° → cosine 0.55–0.57）。纯相关
+    /// 序（cos 或融合序同序——查询与全部正文零字符重叠，BM25 路空，
+    /// 融合序 = 纯向量路 rank 序）A1..A5 全部高于 B → 无 MMR 时 B 簇
+    /// 整体被同簇挤出 top-5；λ=0.7 下 0.7·Δrel(0.083) < 0.3·Δsim(0.43)
+    /// → B1 第二条入窗（spec 公式的均衡点，T1 语料在旧 rel 形态下
+    /// 构造、新公式下 B 的 rel 差不可越——故重设）。
     const MMR_QUERY: &str = "正交双题探测问句";
     const MMR_A_BODY: &str = "甲簇同向近邻载荷样例";
     const MMR_B_BODY: &str = "乙簇同向近邻载荷样例";
 
     async fn seed_two_topic_corpus(lt: &Lingtai) -> (Vec<String>, Vec<String>) {
-        // 依插入序对查询 [0.95, 0.15] 的 cosine 递减（向量路 rank =
-        // 插入序，融合序 = a_ids 原序——断言可读）
+        // 依插入序对查询 [1, 0] 的 cosine 递减（张角 20°→22°，单位向量
+        // 近似——向量路 rank = 插入序，融合序 = a_ids 原序，断言可读）
         let a_vecs: [[f32; 2]; 5] = [
-            [0.95, 0.09],
-            [0.96, 0.08],
-            [0.97, 0.07],
-            [0.98, 0.06],
-            [0.99, 0.05],
+            [0.93969, 0.34202], // 20.0°
+            [0.93667, 0.35021], // 20.5°
+            [0.93358, 0.35837], // 21.0°
+            [0.93042, 0.36650], // 21.5°
+            [0.92718, 0.37461], // 22.0°
         ];
         let mut a_ids = Vec::with_capacity(a_vecs.len());
         for v in a_vecs {
@@ -3575,13 +3586,17 @@ mod hybrid_tests {
         let mut b_ids = Vec::with_capacity(2);
         for _ in 0..2 {
             let m = lt.add(sem(None, MMR_B_BODY, "personal:hjx")).await.unwrap();
-            lt.store.upsert_vector(&m.id, 2, &[0.7, 0.7]).await.unwrap();
+            // 张角 −35°（q 另一侧）：与 A 簇夹角 55°–57°，远簇
+            lt.store
+                .upsert_vector(&m.id, 2, &[0.81915, -0.57358])
+                .await
+                .unwrap();
             b_ids.push(m.id);
         }
         (a_ids, b_ids)
     }
 
-    /// 假 embeddings：只应答 MMR 双主题查询（[0.95, 0.15]——近 A 簇）。
+    /// 假 embeddings：只应答 MMR 双主题查询（[1, 0]——A/B 簇张角平分线）。
     async fn mmr_query_embedding_server() -> MockServer {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -3591,7 +3606,7 @@ mod hybrid_tests {
                 "input": [MMR_QUERY],
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "data": [{"index": 0, "embedding": [0.95, 0.15]}]
+                "data": [{"index": 0, "embedding": [1.0, 0.0]}]
             })))
             .mount(&server)
             .await;
