@@ -556,6 +556,20 @@ LINGTAI_EVAL_EXTRA_TOML=$'[search]\ngraph_weight = 0.5\n\n[dream]\nschedule_secs
 
 **运维注记（先回填向量，再开图路）**：无向量屏障语义下，**向量缺行时屏障上方的已处理记忆每轮重扫**——已获 LLM 确认的种子每轮重复 LLM 确认调用与 `dream.link` 事件落库（边本身幂等全换不重复，但 LLM 开销与事件条数随轮次累积）。存量库升级到 M21 后先回填向量（`lingtai embed`，或 `POST /api/admin/embed-backfill`——add 内联嵌入失败漏掉的行由此补齐），屏障消失后重复扫描停，再开 `[search] graph_weight` 收图路收益。另有**升级首扫 LLM 突发**：`[dream.link]` 缺省 `top_n = 8` 即开——chat 与 embedding 同时在场的存量部署升级后**首个 dream 轮**会对全量存量候选跑一遍 LLM 确认（幂等一次性，此后水位接管）；不接受该一次性开销可将 `[dream.link] top_n` 置 `0`（零候选 = link pass 空转关停，边表维持现状）。
 
+## 实体图谱（M47：entities/entity_relations + dream entity pass + graph_hits 消费块）
+
+**与 M21 记忆图谱的本质分工**：M21 边回答「这条记忆与哪条相似」（memory↔memory，检索加权第三路——已判负关闭态）；实体图谱回答「实体在全部记忆里的关系网」（实体节点 + 类型化有向关系，Mem0 graph 方式的 lingtai 形态）——**不做检索重排**，以 `graph_hits` 独立上下文块返回，融合在消费方（agent 自己拼 prompt）。
+
+**图模型（迁移 v14）**：`entities`（`(scope, name)` 唯一，name 规范化=小写折叠，type 可空）+ `entity_relations`（四元主键 `(src_id, dst_id, predicate, source_memory_id)` 有向不折叠，predicate ≤4 词）。**每条关系带 `source_memory_id` 溯源**（lingtai 特色——审计与消歧翻案的依据）+ 溯源记忆状态标注（`src_status`：active/pending/archived/conflict——实体面不滤状态，消费方自行判断证据新鲜度）。scope 纪律同 M18（实体/关系挂 owner scope，跨 scope 不可见）。
+
+**产图（dream entity pass，link 之后同轮）**：`[dream.entity_graph] enabled`（**缺省 false**——逐记忆一次 LLM 抽取调用，成本闸门须显式开启；`hops` 查询面参数钳 1..=2）。水位 `ent:o:<owner>` 首扫全量、增量只扫新 active；LLM 抽三元组（归一名/≤4 词谓词/空数组正常/8 实体上限四约束）+ M17 清洗（坏 JSON/空名/自环/悬空端点剔除计数）；规范化名精确匹配合并（**消歧从简起步**——别名/模糊合并递延）；幂等重抽零重复行。**升级首扫 LLM 突发**同 link 教训：存量库开启后首轮对全量 active 逐条抽取（幂等一次性）——347 段 devlog 库实测 ≈2.9 秒/条。
+
+**消费（`graph_hits` 独立块）**：REST `GET /api/search?scope=personal:<owner>` 响应 additive 键 `graph_hits`（enabled 且查询 token 与实体名互相包含匹配命中时出现——无 scope 参数的请求无锚不出现，这是「实体图是 scope 资产」的锚定语义）；条目 `{"src_name","predicate","dst_name","source_memory_id","src_status"}`——线性化关系陈述（`sdd —使用→ progress.md` 形态）+ 溯源下钻。**MCP `mem_search` 返回包络演进（Breaking，R-M47-6）**：结构化输出从裸数组改为 `{"hits": [...], "graph_hits": [...]?}` 对象——数组顶层无法 additive 挂键，包络是参照 Mem0（results+graph_results）的唯一通路；工具名/参数名/hits 条目形状逐项不动，**外部数组索引式消费者需按 `.hits` 迁移**（outputSchema 已声明 graph_hits 非 required——严格校验客户端在 disabled 缺省态不违例）。
+
+**不做（形态纪律，R-M47-2）**：图路加权重排（M21 死因不复用）/ 结果集注入 / 服务端兜底触发——「弱结果时用图」是消费方策略，服务端恒返回有匹配就填。
+
+**读数（devlog 库 748 条回填实测，2026-11-24）**：2607 实体 / 2447 关系 / 0 LLM 失败 / 417 invalid 清洗剔除；**人审 20 条随机关系 85% 合理**（≥80% 门过——瑕疵形态：字段名实体化〔vec/pending〕、撞名泛化〔t2〕、个别幻觉，收口径是 prompt 迭代面）；B 类全 miss 查询找回：2/2 条经 graph_hits 带回 gold 实体圈（8/26 条关系陈述）。team/project scope 恒空图（R-M47-5 递延——owners 仅 personal 持有者，扩展与 M32 晋升体系联动）。
+
 ## 图谱查询面（M23 适配层 + /api/graph + SVG 邻域页；M24 Neo4j 第三实现）
 
 M21 边表之上的**图谱查询/展示面**（spec §12.19/§12.20）：`GET /api/graph` 邻域查询（REST JSON）+ `GET /graph` SVG 邻域页（零 JS 服务端渲染）+ 图引擎适配层（`GraphBackend` trait 三法）——**三实现**：RelationalGraph（缺省，既有递归 CTE）/ AgeGraph（M23，Apache AGE openCypher）/ **Neo4jGraph（M24，专业图数据库首例——M23「接专业图库 = 加实现」承诺的兑现实例，见下「专业图数据库扩展点」）**。**缺省零漂移**：不配置任何新键时行为与 M22 完全一致——既有检索图路（`edges_for` 直调）零触碰，图引擎面只服务新查询/展示 API（R-M23-6）；边由 dream link pass 生产（见上节），查询面消费现成边表。

@@ -212,7 +212,7 @@ keep = 24
 #                           # 目标库 knn top-1 余弦 ≥ 此值 → deduped 跳过
 #                           # （不重写等价内容）；缺省 0.6；钳 [0,1]，NaN
 #                           # 启动报错
-# [dream.entity_graph]      # M46（spec 2026-11-24 实体图谱）：实体级 pass
+# [dream.entity_graph]      # M47（spec 2026-11-24 实体图谱）：实体级 pass
 #                           # ——link 之后同轮，水位后新 active 记忆逐条 LLM
 #                           # 抽「实体-谓词-实体」三元组，规范化合并落
 #                           # entities/entity_relations 两表（Mem0 方式 +
