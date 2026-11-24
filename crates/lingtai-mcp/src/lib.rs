@@ -35,6 +35,63 @@ pub struct MemoryDto {
     pub modified_at: String,
 }
 
+// ---- M47 T3（spec 2026-11-24 实体图谱）：mem_search 的 graph_hits 块 ----
+
+/// graph_hits 单条（M47 T3，spec §2.3）：实体锚定子图线性化的有向
+/// 三元组行 + 溯源。wire 五键（snake_case，与 core
+/// [`lingtai_core::GraphHit`] 同名投影）：`src_name → predicate →
+/// dst_name` 为关系本体（规范化名，大小写折叠形态）；`source_memory_id`
+/// 是下钻锚（mem_get / mem_source）；`src_status` = 溯源记忆**当前**
+/// 状态（active/pending/conflict/archived；行已物理清理 → `"missing"`
+/// 防御形态）——archived/conflict 如实标注由消费方自行裁量，实体面
+/// **不滤状态**（关系是抽取面底账事实）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct GraphHitDto {
+    pub src_name: String,
+    pub predicate: String,
+    pub dst_name: String,
+    pub source_memory_id: String,
+    pub src_status: String,
+}
+
+impl From<&lingtai_core::GraphHit> for GraphHitDto {
+    fn from(h: &lingtai_core::GraphHit) -> Self {
+        Self {
+            src_name: h.src_name.clone(),
+            predicate: h.predicate.clone(),
+            dst_name: h.dst_name.clone(),
+            source_memory_id: h.source_memory_id.clone(),
+            src_status: h.src_status.clone(),
+        }
+    }
+}
+
+/// `mem_search` 响应包络（M47 T3）：`{hits: [...], graph_hits?}`。
+/// `graph_hits` 为 **additive 键**——`[dream.entity_graph]` disabled /
+/// scope 无锚（team/project/前缀星/无 scope）/ 实体无匹配时空集，
+/// 键缺席（`skip_serializing_if`）；`hits` 条目形状与排序不变。
+/// **包络演进注记**：M47 前本工具结构化输出是裸 `Vec<MemoryDto>`
+/// 数组；数组顶层无法 additive 挂键，经包络对象化（工具名/参数名/
+/// hits 条目形状不动——M11 冻结面）——数组索引式旧消费者需按
+/// `.hits` 适配（对外公告归 M47 文档面）。
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
+pub struct MemSearchResponse {
+    /// 检索命中（至多 20 条，形状/排序与 M47 前逐项一致）。
+    pub hits: Vec<MemoryDto>,
+    /// 实体图谱独立上下文块（空集 → 键缺席；见类型注）。
+    ///
+    /// **Option 形态是 schema requiredness 语义**（M47 T3 review Med）：
+    /// rmcp 0.6.4 从返回类型自动生成 tools/list 的 `outputSchema`，
+    /// schemars 对非 Option 字段一律标 required——`skip_serializing_if`
+    /// 不影响 schema。非 Option 时 disabled/无匹配/无锚态的实例是
+    /// `{"hits":[...]}`（无 graph_hits 键）而 schema 声明 required，
+    /// 严格做 structuredContent schema 校验的 MCP 客户端会在缺省部署
+    /// 的每次 mem_search 上判违例。`Option`（+ `default`）即标非
+    /// required；实例面 None 与空集路径同语义（内部逻辑零变）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_hits: Option<Vec<GraphHitDto>>,
+}
+
 /// 新增记忆请求（`mem_add` 工具与 `MemoryBackend::add` 的入参契约）。
 /// wire 键统一 `type`（REST `POST /api/memories` 的 JSON 键；Rust 字段名保留 `type_`）。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -393,12 +450,16 @@ pub struct MemGetResponse {
 /// 记忆后端契约。
 #[async_trait::async_trait]
 pub trait MemoryBackend: Send + Sync {
+    /// 全文检索（M47 T3 起返回 [`MemSearchResponse`] 包络：`hits` +
+    /// additive `graph_hits` 块——direct 面经
+    /// [`Lingtai::search_graph_hits`] 现算，rest 面中继 REST `/api/search`
+    /// 的同名键；disabled / 无锚 / 无匹配 → 空集，键缺席）。
     async fn search(
         &self,
         query: &str,
         type_: Option<String>,
         scope: Option<String>,
-    ) -> anyhow::Result<Vec<MemoryDto>>;
+    ) -> anyhow::Result<MemSearchResponse>;
     async fn get(&self, id: &str) -> anyhow::Result<Option<MemoryDto>>;
     async fn add(&self, req: AddMemoryRequest) -> anyhow::Result<MemoryDto>;
     async fn capture(&self, ev: CaptureEvent) -> anyhow::Result<()>;
@@ -496,14 +557,15 @@ struct MemCaptureParams {
 #[tool_router(router = tool_router)]
 impl MemServer {
     /// 全文检索记忆（BM25 + 中文分词），至多 20 条，可按 type/scope 过滤。
+    /// M47 T3 起响应为 `{hits, graph_hits?}` 包络（见 [`MemSearchResponse`]）。
     #[tool(
         name = "mem_search",
-        description = "Full-text search over memories (BM25 + Chinese tokenization). Optional type (episodic|semantic|procedural|feedback|user) and scope filters. Returns up to 20 memories."
+        description = "Full-text search over memories (BM25 + Chinese tokenization). Optional type (episodic|semantic|procedural|feedback|user) and scope filters. Returns {hits: [up to 20 memories], graph_hits?}: graph_hits is an independent entity-graph context block — linearized triples {src_name, predicate, dst_name, source_memory_id, src_status} from the subgraph anchored on entities whose names match query tokens (exact personal scope only; src_status is the source memory's current status — archived/conflict included for your judgment). Present only when the entity graph is enabled and matched; drill into source_memory_id with mem_get/mem_source."
     )]
     async fn mem_search(
         &self,
         params: Parameters<MemSearchParams>,
-    ) -> Result<Json<Vec<MemoryDto>>, ErrorData> {
+    ) -> Result<Json<MemSearchResponse>, ErrorData> {
         let p = params.0;
         self.backend
             .search(&p.query, p.type_, p.scope)

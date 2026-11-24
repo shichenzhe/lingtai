@@ -54,7 +54,7 @@ async fn rest_backend_search_and_add() {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
     };
-    assert_eq!(b.search("x", None, None).await.unwrap().len(), 1);
+    assert_eq!(b.search("x", None, None).await.unwrap().hits.len(), 1);
     let dto = b
         .add(AddMemoryRequest {
             type_: "episodic".into(),
@@ -1452,4 +1452,61 @@ fn auth_headers_empty_when_no_token_and_never_leak_plaintext_in_default() {
         hs.get("x-lingtai-token").unwrap().to_str().unwrap(),
         "tok-m8"
     );
+}
+
+// ---- M47 T3（spec 2026-11-24）：mem_search graph_hits additive（rest 面中继）----
+
+/// rest 面 = REST `/api/search` 响应的 graph_hits 键中继：服务端出键 →
+/// 透传；旧服务端/无匹配（键缺席）→ 空（wire additive 不破既有）。
+#[tokio::test]
+async fn rest_search_relays_graph_hits_additive() {
+    let server = MockServer::start().await;
+    // 服务端带 graph_hits（enabled + 有匹配的 serve 形态）
+    Mock::given(method("GET"))
+        .and(path("/api/search"))
+        .and(query_param("q", "postgresql"))
+        .and(query_param("scope", "personal:hjx"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "hits": [dto_json("01GRAPHGRAPHGRAPHGRAPH000001")],
+            "graph_hits": [{
+                "src_name": "lingtai",
+                "predicate": "依赖",
+                "dst_name": "postgresql",
+                "source_memory_id": "01MEMEMEMEMEMEMEMEMEMEMEMEMEM1",
+                "src_status": "active"
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 旧形态：无 graph_hits 键（disabled / 无匹配 / 旧版 serve）
+    Mock::given(method("GET"))
+        .and(path("/api/search"))
+        .and(query_param("q", "nomatch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "hits": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let out = b
+        .search("postgresql", None, Some("personal:hjx".into()))
+        .await
+        .unwrap();
+    assert_eq!(out.hits.len(), 1);
+    let gh = out.graph_hits.as_ref().expect("服务端键中继");
+    assert_eq!(gh.len(), 1);
+    assert_eq!(gh[0].src_name, "lingtai");
+    assert_eq!(gh[0].predicate, "依赖");
+    assert_eq!(gh[0].dst_name, "postgresql");
+    assert_eq!(gh[0].src_status, "active");
+
+    let out = b.search("nomatch", None, None).await.unwrap();
+    assert!(out.hits.is_empty());
+    assert!(out.graph_hits.is_none(), "键缺席 → None（additive 不破旧）");
 }

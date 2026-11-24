@@ -1,12 +1,15 @@
-//! dream 调度器（M2-4/M2-5/M5-T2/M5-T3/M7/M12-TB/M21/M43/M44）：周期触发编码级
+//! dream 调度器（M2-4/M2-5/M5-T2/M5-T3/M7/M12-TB/M21/M43/M44/M46）：周期触发编码级
 //! [`lingtai_dream::encode_pass`]、纠错级 [`lingtai_dream::audit_pass`]、
 //! 升级级 [`lingtai_dream::upgrade_pass`]、归并级
 //! [`lingtai_dream::merge_pass`]、画像级 [`lingtai_dream::profile_pass`]、
 //! 衰减级 [`lingtai_dream::decay_pass`]、链接级
-//! [`lingtai_dream::link_pass`] 与晋升级 [`lingtai_dream::promote_pass`]
+//! [`lingtai_dream::link_pass`]、实体级 [`lingtai_dream::entity_pass`]
+//!（M46，spec 2026-11-24 实体图谱——水位后新 active 记忆的 LLM 三元组
+//! 抽取 + 规范化合并落 entities/entity_relations；enabled 缺省关）与
+//! 晋升级 [`lingtai_dream::promote_pass`]
 //!（M44 第八位，L1 personal→project 晋升 + L2 project→team 泛化；
-//! encode → audit → upgrade → merge → profile → decay → link → promote
-//! 同轮先后执行；M43 起 encode 每条新记忆入库后
+//! encode → audit → upgrade → merge → profile → decay → link → entity
+//! → promote 同轮先后执行；M43 起 encode 每条新记忆入库后
 //! 挂 on-write 横向对账钩子——`audit_on_write` 缺省开，encode_pass 内逐条
 //! 调用，计数并入 encode 轮日志/事件；audit 无水位、每轮独立抽查
 //! `audit_sample` 条；upgrade 无水位、每轮取最近 `upgrade_scan` 条
@@ -28,10 +31,14 @@
 //! 仅当无 chat 且衰减级两参全 0 时调度器才起一次 warn 后直接返回（进程生命
 //! 周期内配置不变，不进入循环，绝不刷屏）。链接级（M21 第七位）与衰减
 //! 级同为无 chat 也照跑的 pass：chat 缺席降级纯规则边（weight 0.5），
-//! embedder 缺席整体 skip（pass 内单次 warn，稳态安静）。晋升级
+//! embedder 缺席整体 skip（pass 内单次 warn，稳态安静）。实体级（M46）
+//! 与晋升级同口径：`enabled = false`（缺省）或 chat 缺席均 pass 内部
+//! 自 skip（`skipped_reason = "disabled"` / `"no chat"`，skip 态不出
+//! info 日志，稳态安静）；接线在 `if let Some(chat)` 门外（link 之后），
+//! 开关自持。晋升级
 //! （M44 第八位）在 chat 缺席时 pass 内部自 skip（`skipped_reason =
 //! "no chat"`，单次 warn——不出 info 日志，稳态安静）；promote 接线在
-//! `if let Some(chat)` 门外（link 之后），开关自持。轮失败
+//! `if let Some(chat)` 门外（entity 之后），开关自持。轮失败
 //! （ChatClient 整轮不可达）→ warn，encode 水位不动，下一 tick 重试同一批；
 //! audit/upgrade/merge 无状态，下轮重新独立抽样/重扫窗口；profile 输入
 //! 水位只在归纳落定后推进（失败轮下轮重试同输入）；decay 游标
@@ -78,6 +85,11 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
     let profile = cfg.dream.profile;
     let link_top_n = cfg.dream.link.top_n;
     let link_sim_floor = cfg.dream.link.sim_floor;
+    // M46（spec 2026-11-24）：实体图谱两键——enabled 缺省关（逐记忆
+    // LLM 成本闸门）；hops 为 T3 查询面参数（此处接线 + 启动日志可见，
+    // 钳 1..=2）
+    let entity_graph_enabled = cfg.dream.entity_graph.enabled;
+    let entity_graph_hops = cfg.dream.entity_graph_hops();
     // M44（spec §2.2）：晋升级五键——三浮点钳 [0,1]（NaN 由 run() 启动
     // 校验拦截，road_weights 先例）
     let promote = cfg.dream.promote;
@@ -129,6 +141,8 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
             profile,
             link_top_n,
             link_sim_floor,
+            entity_graph_enabled,
+            entity_graph_hops,
             promote,
             promote_scan,
             promote_confidence_floor,
@@ -313,7 +327,40 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                     "dream link pass failed; watermark unchanged; retry same window next tick"
                 ),
             }
-            // 晋升级（M44 第八位，spec §2.1）：link 之后收尾（晋升/泛化消费
+            // 实体级（M46，spec 2026-11-24 实体图谱）：link 之后同轮——
+            // 水位后新 active 记忆的 LLM 三元组抽取 + 规范化合并落
+            // entities/entity_relations（消费 T1 四法）。置于
+            // `if let Some(chat)` 门外——enabled=false / chat 缺席均 pass
+            // 内部自 skip（skipped_reason="disabled"/"no chat"，零写入零
+            // 报错不出 info 日志——稳态安静，promote 同款）；缺省关 =
+            // 逐记忆 LLM 成本闸门须显式开启。稳态轮（水位后无新 active
+            // 记忆）安静。
+            match lingtai_dream::entity_pass(
+                Arc::clone(&lt),
+                chat.as_ref().map(|c| (**c).clone()),
+                entity_graph_enabled,
+            )
+            .await
+            {
+                Ok(rep) if entity_touched(&rep) => tracing::info!(
+                    owners = rep.owners,
+                    memories_scanned = rep.memories_scanned,
+                    entities_created = rep.entities_created,
+                    entities_merged = rep.entities_merged,
+                    relations_created = rep.relations_created,
+                    no_relations = rep.no_relations,
+                    skipped_llm_error = rep.skipped_llm_error,
+                    skipped_parse_fail = rep.skipped_parse_fail,
+                    skipped_invalid = rep.skipped_invalid,
+                    "dream entity pass done"
+                ),
+                Ok(_) => {} // 稳态（无新 active 记忆）/ skip（disabled/no chat）：安静
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "dream entity pass failed; watermark unchanged; retry same window next tick"
+                ),
+            }
+            // 晋升级（M44 第八位，spec §2.1）：link/entity 之后收尾（晋升/泛化消费
             // 的是已编码稳定记忆集；原件双活不动，R-M44-3）。置于
             // `if let Some(chat)` 门外——chat 缺席 pass 内部自 skip
             //（skipped_reason="no chat"，零写入零报错不出 info 日志——
@@ -397,6 +444,15 @@ fn link_touched(rep: &lingtai_dream::LinkReport) -> bool {
     rep.candidates > 0
 }
 
+/// 实体级本轮是否实际做过事（M46）：扫到过记忆才算（memories_scanned
+/// 非零 ⟺ 其余计数桶必有非零——每条被扫记忆必落入 created/merged/
+/// no_relations/skipped_* 之一）；skip 态（disabled / no chat）与稳态轮
+/// （水位后无新 active 记忆）不出 info 日志（稳态安静，事件侧同判定
+/// ——pass 内部非全零轮才落 dream.entity）。
+fn entity_touched(rep: &lingtai_dream::EntityReport) -> bool {
+    rep.memories_scanned > 0
+}
+
 /// 晋升级本轮是否实际做过事（M44）：l1/l2 任一动作计数桶非零才算
 /// （含守卫前候选、资格门/查重/指针跳过与 failed-LLM 轮的
 /// skipped_llm_error/skipped_parse_fail——可见性优先）；skip 态
@@ -427,8 +483,31 @@ fn promote_touched(rep: &lingtai_dream::PromoteReport) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::promote_touched;
-    use lingtai_dream::{L1Rep, L2Rep, PromoteReport};
+    use super::{entity_touched, promote_touched};
+    use lingtai_dream::{EntityReport, L1Rep, L2Rep, PromoteReport};
+
+    /// M46 实体级 touched 判定：全零报告与 skip 态（disabled / no chat
+    /// ——pass 内部自跳过）不出 info 日志（稳态安静，M6 同口径）。
+    #[test]
+    fn entity_touched_zero_and_skip_stay_quiet() {
+        assert!(!entity_touched(&EntityReport::default()));
+        for reason in ["disabled", "no chat"] {
+            assert!(!entity_touched(&EntityReport {
+                skipped_reason: Some(reason.into()),
+                ..EntityReport::default()
+            }));
+        }
+    }
+
+    /// memories_scanned > 0 即 touched（每条被扫记忆必落入 created/
+    /// merged/no_relations/skipped_* 之一——单谓词覆盖全计数面）。
+    #[test]
+    fn entity_touched_scanned_memories_fire() {
+        assert!(entity_touched(&EntityReport {
+            memories_scanned: 1,
+            ..EntityReport::default()
+        }));
+    }
 
     /// M44 晋升级 touched 判定：全零报告与 skip 态（no chat——pass 内部
     /// 自跳过）不出 info 日志（稳态安静，M6 同口径）。

@@ -101,6 +101,57 @@ pub struct ExplainOutcome {
     pub rewritten_query: Option<String>,
 }
 
+// ---- M47 T3（spec 2026-11-24 实体图谱）：graph_hits 消费面 ----
+
+/// graph_hits 实体匹配的最小参与长度（M47 C-3 终审收窄）：token 与
+/// 实体名（均归一化后）`chars().count()` 达本值才参与互相包含判定。
+/// 论证：「BM25 与向量的融合结论」类查询的单字 token（「与」「的」）
+/// 与单字实体名的互含是宽匹配噪声主源（终审 C-3 实测 60 条宽块的
+/// 归因——单字 token 与实体名互含把无关节点全量锚定）；而 devlog
+/// 语料中文单字实体（「钱」「债」级语义）无实例、英文单字母实体同
+/// ——2 字符地板对真实命中面零损（中文实体起步即双字词，英文缩写
+/// 起步即双字母）。字符数按 Unicode scalar 计（`chars().count()`），
+/// 与中英文混排形态一致（`len()` 字节数会把单汉字当 3，口径漂移）。
+const MIN_MATCH_CHARS: usize = 2;
+
+/// 实体图谱消费面的单条线性化三元组（M47 T3，spec §2.3）：
+/// `src_name → predicate → dst_name` + 溯源。`src_status` = 溯源记忆
+/// **当前**逻辑状态（active/pending/conflict/archived；行已物理清理 →
+/// `"missing"` 防御形态）——archived/conflict 如实标注给消费方自行裁量，
+/// 实体面**不滤状态**（关系是抽取面底账事实，T1 口径）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphHit {
+    /// 关系主语实体规范化名（大小写折叠形态，存储即归一）。
+    pub src_name: String,
+    /// 短动词/介词短语关系谓词。
+    pub predicate: String,
+    /// 关系宾语实体规范化名。
+    pub dst_name: String,
+    /// 溯源记忆 id（消费方下钻锚：mem_get/mem_source）。
+    pub source_memory_id: String,
+    /// 溯源记忆当前状态（见类型注）。
+    pub src_status: String,
+}
+
+/// graph_hits 的 scope 锚定判定（M47 T3，REST/MCP 两消费面共用单点）：
+/// 入参 = 检索请求的原始 scope 参数（`Option`，可携带尾星前缀语法）。
+/// **仅精确 scope 锚定**——尾星前缀（`personal:hjx*` 跨多 scope，实体
+/// 图谱的 store 面是单 scope 精确查询，前缀扩面递延）/ 纯星（解析错，
+/// 检索主面已先行 400，此处防御性无锚不重复报错）/ 无 scope（跨库检索
+/// 无单一 scope 可锚）→ None → 恒空图。personal 之外的 team/project
+/// 精确 scope 由此放行、由 [`Lingtai::search_graph_hits`] 的 personal
+/// 门收口（R-M47-5 递延裁定——锚定性与政策性两道判定分层单点）。
+pub fn graph_hits_anchor(scope: Option<&str>) -> Option<String> {
+    match scope {
+        None => None,
+        Some(raw) => match crate::backend::ScopeSel::parse(raw) {
+            Ok(crate::backend::ScopeSel::Exact(s)) => Some(s),
+            Ok(crate::backend::ScopeSel::Prefix(_)) => None,
+            Err(_) => None,
+        },
+    }
+}
+
 /// 核心门面。
 pub struct Lingtai {
     pub store: Arc<dyn StoreBackend>,
@@ -199,6 +250,15 @@ pub struct Lingtai {
     /// （[`Lingtai::replace_edges`] 直通 store）。读取克隆快照，不跨
     /// await 持锁。
     edge_mirror: RwLock<Option<Arc<dyn graph::EdgeMirrorHook>>>,
+    /// 实体图谱查询面参数（M47 T3，spec 2026-11-24）：`(enabled, hops)`
+    /// ——`[dream.entity_graph]` 的消费侧快照（产图侧 T2 已接线同键）。
+    /// 缺省 `(false, 1)` = graph_hits 恒空（REST/MCP wire 键不出现，
+    /// 零漂移）；serve 启动经 [`Self::set_entity_graph_query`] 注入，
+    /// REST `/api/search` 与 MCP mem_search 两面同读本槽（配置单点，
+    /// 不各自持配置副本）。hops 消费时钳 `1..=2`（0 → 1、>2 → 2——
+    /// T1 `ensure_edge_hops` / serve `DreamCfg::entity_graph_hops` 同
+    /// 口径）。读取时克隆快照，不跨 await 持锁。
+    entity_graph: RwLock<(bool, u32)>,
 }
 
 impl Lingtai {
@@ -328,6 +388,9 @@ impl Lingtai {
             // M24：边镜像缺省 None（neo4j 配置时由 open 链注入——纯表写
             // 路径零额外动作零漂移）
             edge_mirror: RwLock::new(None),
+            // M47 T3：实体图谱查询面缺省关（enabled=false——[dream.entity_graph]
+            // 缺省一致的零漂移态；serve 启动按配置注入）
+            entity_graph: RwLock::new((false, 1)),
         })
     }
 
@@ -636,11 +699,14 @@ impl Lingtai {
     /// 融合路的 BM25 分路 / 纯 BM25 降级路）同源本口。
     ///
     /// `salvage`（M45，R-M45-1）：tantivy 回落轨的 DSL 炸开关——`true`
-    /// （[`Self::bm25_search`]，dream 的 body 原文相似检索）严格解析 Err
-    /// 时回落 [`Indexer::search_lenient`]；`false`（hybrid/pure 两路）
-    /// 保持严格 [`Indexer::search`]（REST 400 契约源）。引擎内置轨不受
-    /// 开关影响：`|||` 数组元素按字面 term 匹配（M45 容器实证，无 DSL
-    /// 解析面），本就无炸可言。
+    /// 严格解析 Err 时回落 [`Indexer::search_lenient`]；`false` 保持严格
+    /// [`Indexer::search`]。`true` 的两消费面：[`Self::bm25_search`]
+    /// （dream 的 body 原文相似检索——不可信机器输入）与 hybrid 面的
+    /// **LLM 改写产物**消费点（M45 ticket，判据 [`llm_rewrite_salvage`]
+    /// ——机器产物无 UX 契约）；`false`：用户键入查询字面（改写器缺席/
+    /// 改写失败回落）——REST 400 契约源。引擎内置轨不受开关影响：
+    /// `|||` 数组元素按字面 term 匹配（M45 容器实证，无 DSL 解析面），
+    /// 本就无炸可言。
     async fn bm25_channel(
         &self,
         q: &str,
@@ -849,6 +915,154 @@ impl Lingtai {
     ) -> Result<graph::SubGraph> {
         let backend = self.graph.read().unwrap().clone();
         backend.graph_neighborhood(seed, hops, only_scope).await
+    }
+
+    /// 实体图谱查询面参数注入（M47 T3，`[dream.entity_graph]`）：serve
+    /// 启动单点注入（enabled + hops 两键；hops 钳 `1..=2` 收边——与
+    /// [`crate::backend::StoreBackend::relations_from_entities`] 的
+    /// `ensure_edge_hops` 同口径，防直连调用方越界）。缺省 `(false, 1)`
+    /// = 查询面关（graph_hits 恒空，wire 零漂移）。
+    pub fn set_entity_graph_query(&self, enabled: bool, hops: u32) {
+        *self.entity_graph.write().unwrap() = (enabled, hops.clamp(1, 2));
+    }
+
+    /// 实体图谱查询面开关读数（M47 T3）：serve/MCP 两消费面的「恒尝试
+    /// 匹配」门（false = 不出 [`Self::search_graph_hits`] 调用，键不出现）。
+    pub fn entity_graph_enabled(&self) -> bool {
+        self.entity_graph.read().unwrap().0
+    }
+
+    /// 实体图谱 hops 读数（M47 T3，钳后形态）：消费面缺省跳数值——
+    /// REST `/api/search` 与 MCP mem_search 传本值进
+    /// [`Self::search_graph_hits`]（显式 hops 入参留给 eval/测试臂扫参）。
+    pub fn entity_graph_hops(&self) -> u32 {
+        self.entity_graph.read().unwrap().1.clamp(1, 2)
+    }
+
+    /// **graph_hits 消费面**（M47 T3，spec §2.3——Mem0 方式的 lingtai
+    /// 适配）：查询串 → 实体锚定 → 子图线性化，产出独立上下文块
+    /// （**不做**服务端融合/重排/注入/兜底触发——R-M47-2 核心裁定：
+    /// graph_hits 是给消费方的独立证据块，「弱结果兜底」是消费方策略）。
+    ///
+    /// 管线：
+    /// 1. **门**：`[dream.entity_graph] enabled`（[`Self::entity_graph`]
+    ///    槽，缺省关 → 恒空）+ scope 须为 **personal 前缀**（team/project
+    ///    恒空图——R-M47-5 递延裁定：抽取面 T2 仅 personal 持有者，消费
+    ///    面同口径不扩面）；
+    /// 2. **查询实体匹配**（起步形态，R-M47-2：查询侧 LLM 抽取递延）：
+    ///    查询按空白切 token、逐 token
+    ///    [`crate::backend::normalize_entity_name`] 归一（与存储侧同
+    ///    归一源防漂移），与 scope 内实体名**互相包含**判定——
+    ///    token 含实体名（无空格中文整 token 如「怎么部署lingtai」内含
+    ///    实体名）或实体名含 token（「pg」命中「pgbouncer」）。互含
+    ///    双向召回优先，但有**长度门**（M47 C-3）：token 与实体名均须
+    ///    ≥ [`MIN_MATCH_CHARS`] 字符——单字 token（「与」「的」）与
+    ///    单字实体名的互含是宽匹配噪声主源（终审 60 条宽块归因），
+    ///    门后由消费方按 `src_status`/溯源自行裁量，精度读数后再收口径；
+    /// 3. **子图**：命中实体 id 集为种子，
+    ///    [`StoreBackend::relations_from_entities`]（邻接发现无向、返回
+    ///    保持有向三元组；hops 钳 `1..=2`）；
+    /// 4. **线性化**：实体 id → 规范化名（scope 全实体单查建表），
+    ///    逐关系产 [`GraphHit`]；`src_status` 经溯源记忆 id 回查当前
+    ///    状态（**不滤** archived/conflict——关系是底账事实，状态标注
+    ///    给消费方判；行已物理清理 → 防御形态 `"missing"`）。输出序
+    ///    = store 主键确定性序。
+    ///
+    /// 空 token / 无命中实体 / 无关系 → 空集（合法空态，不出键）。
+    /// 存储/查询失败原样上抛（fail-closed，不静默吞错降级）。
+    pub async fn search_graph_hits(
+        &self,
+        q: &str,
+        scope: &str,
+        hops: u32,
+    ) -> Result<Vec<GraphHit>> {
+        // 门一：配置开关（缺省关——不触库零成本）
+        if !self.entity_graph_enabled() {
+            return Ok(Vec::new());
+        }
+        // 门二：personal 前缀（R-M47-5——team/project 恒空图；前缀星/
+        // 无 scope 由消费面 [`graph_hits_anchor`] 先行收口，此处对直连
+        // 调用方防御性同判）
+        if !scope.starts_with("personal:") {
+            return Ok(Vec::new());
+        }
+        // 查询 token 化 + 归一（与存储侧同归一源）
+        let tokens: Vec<String> = q
+            .split_whitespace()
+            .map(crate::backend::normalize_entity_name)
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        // scope 全实体单查（id→名建表与匹配共用——实体表是 scope 内
+        // 有界集，起步形态不做名侧预筛）
+        let entities = self.store.entities_for(scope, None).await?;
+        if entities.is_empty() {
+            return Ok(Vec::new());
+        }
+        // 互含匹配 + 双长度门（M47 C-3）：token 与实体名（存储即归一
+        // 形态）均须 ≥ [`MIN_MATCH_CHARS`] 字符——单字 token 与单字
+        // 实体名的互含是宽匹配噪声主源（终审 60 条宽块归因），两侧
+        // 同门（只拦一侧拦不住「与」==实体「与」的精确相等形态）
+        let matched: Vec<String> = entities
+            .iter()
+            .filter(|e| {
+                e.name.chars().count() >= MIN_MATCH_CHARS
+                    && tokens.iter().any(|t| {
+                        t.chars().count() >= MIN_MATCH_CHARS
+                            && (e.name.contains(t.as_str()) || t.contains(e.name.as_str()))
+                    })
+            })
+            .map(|e| e.id.clone())
+            .collect();
+        if matched.is_empty() {
+            return Ok(Vec::new());
+        }
+        let relations = self
+            .store
+            .relations_from_entities(scope, &matched, hops.clamp(1, 2))
+            .await?;
+        if relations.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names: HashMap<&str, &str> = entities
+            .iter()
+            .map(|e| (e.id.as_str(), e.name.as_str()))
+            .collect();
+        // 溯源状态缓存（同源多关系去重回查）
+        let mut status_cache: HashMap<String, String> = HashMap::new();
+        let mut hits = Vec::with_capacity(relations.len());
+        for rel in relations {
+            // 两端必在 scope 实体集内（邻接逐步下推，T1 口径）——查不
+            // 到名是防御面，跳过该行不炸整块
+            let (Some(src_name), Some(dst_name)) = (
+                names.get(rel.src_id.as_str()),
+                names.get(rel.dst_id.as_str()),
+            ) else {
+                continue;
+            };
+            let src_status = if let Some(s) = status_cache.get(&rel.source_memory_id) {
+                s.clone()
+            } else {
+                let s = self
+                    .store
+                    .get_memory(&rel.source_memory_id)
+                    .await?
+                    .map(|m| m.status.as_str().to_string())
+                    .unwrap_or_else(|| "missing".to_string());
+                status_cache.insert(rel.source_memory_id.clone(), s.clone());
+                s
+            };
+            hits.push(GraphHit {
+                src_name: src_name.to_string(),
+                predicate: rel.predicate.clone(),
+                dst_name: dst_name.to_string(),
+                source_memory_id: rel.source_memory_id.clone(),
+                src_status,
+            });
+        }
+        Ok(hits)
     }
 
     /// 记忆的嵌入文本：title + 空行 + body（无标题即 body）。
@@ -1105,22 +1319,35 @@ impl Lingtai {
         let Some(embedder) = self.embedder.read().unwrap().clone() else {
             // 向量召回关闭：等价纯 BM25 + 同样加权（M5-T1 一致性；候选窗
             // 对称 + 钳制 M6-B1，两降级态共用同一实现）——M17 起 BM25 路
-            // 先经改写器（None = 改写器缺席，原查询直通零 LLM 调用）
+            // 先经改写器（None = 改写器缺席，原查询直通零 LLM 调用）；
+            // M45 ticket：真改写产物对 BM25 通道开 lenient（判据
+            // [`llm_rewrite_salvage`]），用户原始查询字面仍严格
             let rewritten = self.rewrite_for_bm25(q).await;
             let qb = rewritten.clone().unwrap_or_else(|| q.to_string());
             let hits = self
-                .pure_bm25_weighted(&qb, f, view, limit, explain)
+                .pure_bm25_weighted(
+                    &qb,
+                    f,
+                    view,
+                    limit,
+                    explain,
+                    llm_rewrite_salvage(&rewritten, q),
+                )
                 .await?;
             return Ok((hits, rewritten));
         };
 
-        // BM25 路（查询语法错误原样上抛 → API 层 400 语义不变）：M16 起
-        // 先问 backend 引擎内置通道（pg_search），None 回落本地 tantivy
-        //（[`Self::bm25_channel`]——sqlite 全链路 / PG tantivy 逃生舱零漂移）；
-        // M17 起本路吃 LLM 改写产物（[`Self::rewrite_for_bm25`]）
+        // BM25 路（M16 起先问 backend 引擎内置通道（pg_search），None 回落
+        // 本地 tantivy——[`Self::bm25_channel`]：sqlite 全链路 / PG tantivy
+        // 逃生舱零漂移；M17 起本路吃 LLM 改写产物
+        // （[`Self::rewrite_for_bm25`]））：M45 ticket——产物是机器输出
+        // （无 UX 契约），DSL 炸字符走 lenient 挽救不 Err；用户原始查询
+        // 字面（改写器缺席/改写失败回落）仍严格 → API 层 400 语义不变
+        // （判据 [`llm_rewrite_salvage`]）
         let rewritten = self.rewrite_for_bm25(q).await;
         let q_bm25 = rewritten.clone().unwrap_or_else(|| q.to_string());
-        let mut bm25 = self.bm25_channel(&q_bm25, f, recall, false).await?;
+        let bm25_salvage = llm_rewrite_salvage(&rewritten, q);
+        let mut bm25 = self.bm25_channel(&q_bm25, f, recall, bm25_salvage).await?;
         // 分路排名快照（1 起；explain 分解用，无请求时零成本）。键持
         // String（M13：随后的融合前时间过滤需 &mut bm25，借用不得跨越）
         let bm25_rank: HashMap<String, u32> = if explain {
@@ -1149,7 +1376,7 @@ impl Lingtai {
             Err(e) => {
                 tracing::warn!(error = %e, "query embedding failed; hybrid search degrades to BM25");
                 let hits = self
-                    .pure_bm25_weighted(&q_bm25, f, view, limit, explain)
+                    .pure_bm25_weighted(&q_bm25, f, view, limit, explain, bm25_salvage)
                     .await?;
                 return Ok((hits, rewritten));
             }
@@ -1612,6 +1839,11 @@ impl Lingtai {
     /// 序即 BM25 序、截断后与旧行为一致（limit ≤ 上限时逐位不变）。
     /// explain 分解（M11）：rrf = 原始 BM25 分、bm25_rank 取行过滤前
     /// 的窗口序（被滤条目不出现，A3）。
+    ///
+    /// `salvage`（M45 ticket）：BM25 通道 DSL 炸开关的传导——两调用点
+    /// （embedder 缺席 / 嵌入失败降级）消费的查询可能是 LLM 改写产物
+    /// （机器输出，lenient 挽救）或用户原始查询字面（严格 400 契约），
+    /// 判据 [`llm_rewrite_salvage`] 由调用方算好传入。
     async fn pure_bm25_weighted(
         &self,
         q: &str,
@@ -1619,6 +1851,7 @@ impl Lingtai {
         view: Option<&ScopeView>,
         limit: usize,
         explain: bool,
+        salvage: bool,
     ) -> Result<Vec<SearchHit>> {
         // 融合前过滤在场（M13）：行级 ACL 或时间区间任一在场即 3× 倍率
         // （M10-TA2 over-fetch 与融合路同倍率，CAP 钳制防全表）；召回
@@ -1632,8 +1865,9 @@ impl Lingtai {
         let hybrid_recall = *self.hybrid_recall.read().unwrap();
         let window = BM25_WEIGHT_WINDOW_CAP.min(limit.max(hybrid_recall).saturating_mul(mult));
         // M16：纯 BM25 降级路同经 [`Self::bm25_channel`] 分路（pg_search
-        // 形态下 tantivy 为空索引，不走引擎通道会零命中）
-        let mut hits = self.bm25_channel(q, f, window, false).await?;
+        // 形态下 tantivy 为空索引，不走引擎通道会零命中）；salvage 开关
+        // 由调用方按查询来源（改写产物/用户字面）判定传入（M45 ticket）
+        let mut hits = self.bm25_channel(q, f, window, salvage).await?;
         // 行过滤前快照（explain 用）：BM25 路真排名（1 起）与原始分
         let pure_ctx: HashMap<String, (u32, f32)> = if explain {
             hits.iter()
@@ -2019,6 +2253,16 @@ fn clean_rewrite(raw: &str) -> Option<String> {
     } else {
         (!folded.is_empty()).then_some(folded)
     }
+}
+
+/// hybrid 面改写产物消费点的 salvage 判定（M45 ticket）：LLM 改写产物是
+/// 机器输出（无 UX 契约），DSL 炸字符（`error:` 字段前缀/孤立引号——
+/// M43/M45 实证形态）交给 lenient 挽救而非 Err 上抛。判定面精确到
+/// 「真改写产物」：`Some` 且不等于原查询——`None`（改写器缺席）与回落
+/// 串 == 原查询（[`clean_rewrite`] 清空 / chat 调用失败的降级路）消费的
+/// 都是**用户键入**查询字面，严格 400 契约（REST 面语义源）不动。
+fn llm_rewrite_salvage(rewritten: &Option<String>, original: &str) -> bool {
+    rewritten.as_deref().is_some_and(|r| r != original)
 }
 
 #[cfg(test)]
@@ -2719,6 +2963,130 @@ mod tests {
             .await
             .unwrap();
         assert!(!hits.is_empty(), "改写失败须回落原查询，检索不得失败");
+    }
+
+    /// M45 ticket：hybrid 面改写产物 DSL 400 暴露——LLM 改写产物是机器
+    /// 输出（无 UX 契约），`error:` 字段前缀/孤立引号等 DSL 炸字符不得让
+    /// hybrid 检索 Err（接入 M45 T2 的 lenient 挽救：坏子句摘除、合法
+    /// 子句保留）。embedder 缺席早退路（[`Lingtai::pure_bm25_weighted`]
+    /// 传导）先行——主路见下测。
+    #[tokio::test]
+    async fn query_rewrite_dsl_product_salvaged_pure_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let m1 = lt.add(nm("统一使用 pnpm 安装依赖")).await.unwrap();
+        // M43/M45 实证同款 DSL 炸形态，经 clean_rewrite 后仍炸（首尾无
+        // 引号壳、孤立引号在正文中间——清洗不波及）
+        for product in ["error: pnpm 安装", "部署 \"未闭合引号"] {
+            let server = wiremock::MockServer::start().await;
+            rewrite_mock(&server, product).await;
+            lt.set_query_rewriter(Some(rewriter_for(&server.uri())));
+            lt.hybrid_search("生产环境怎么配依赖", &MemFilter::default(), 5)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "改写产物 DSL 炸不得让 hybrid 检索 Err（M45 ticket）：{product:?} -> {e:#}"
+                    )
+                });
+        }
+        // 部分召回锚：`error:` 坏子句 lenient 摘除后合法词面仍命中本体
+        let server = wiremock::MockServer::start().await;
+        rewrite_mock(&server, "error: pnpm 安装").await;
+        lt.set_query_rewriter(Some(rewriter_for(&server.uri())));
+        let hits = lt
+            .hybrid_search("生产环境怎么配依赖", &MemFilter::default(), 5)
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.id == m1.id),
+            "lenient 挽救后合法词面应仍命中：{:?}",
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    /// M45 ticket 主路（embedder 在场，两路融合）：改写产物 DSL 炸时
+    /// BM25 通道走 lenient（不 Err），向量路照常融合。
+    #[tokio::test]
+    async fn query_rewrite_dsl_product_salvaged_hybrid_path() {
+        use crate::llm::EmbedCfg;
+        use crate::vector::Embedder;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let m1 = lt.add(nm("统一使用 pnpm 安装依赖")).await.unwrap();
+        // 任意查询嵌入 mock（POST /embeddings 恒回 2 维向量；rewrite_both
+        // 缺省 false——嵌入输入是原查询，与改写产物无关）
+        let embed_server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"index": 0, "embedding": [0.5, 0.5]}]
+            })))
+            .mount(&embed_server)
+            .await;
+        lt.set_embedder(Some(
+            Embedder::new(&EmbedCfg {
+                base_url: embed_server.uri(),
+                model: "test-embed-model".into(),
+                api_key: None,
+                dims: None,
+            })
+            .unwrap(),
+        ));
+        let server = wiremock::MockServer::start().await;
+        rewrite_mock(&server, "error: pnpm 安装").await;
+        lt.set_query_rewriter(Some(rewriter_for(&server.uri())));
+        let hits = lt
+            .hybrid_search("生产环境怎么配依赖", &MemFilter::default(), 5)
+            .await
+            .unwrap_or_else(|e| {
+                panic!("主路改写产物 DSL 炸不得让 hybrid 检索 Err（M45 ticket）：{e:#}")
+            });
+        assert!(
+            hits.iter().any(|h| h.id == m1.id),
+            "lenient 挽救后合法词面应仍命中（向量路零向量库，命中来自 BM25 路）：{:?}",
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    /// 语义边界（M45 ticket）：改写失败回落原查询时消费的是**用户键入**
+    /// 查询字面——严格 400 契约不动（不得因改写器在场而放宽）。
+    #[tokio::test]
+    async fn query_rewrite_fallback_keeps_strict_400_contract() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, ResponseTemplate};
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        lt.add(nm("统一使用 pnpm 安装依赖")).await.unwrap();
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        lt.set_query_rewriter(Some(rewriter_for(&server.uri())));
+        assert!(
+            lt.hybrid_search("\"", &MemFilter::default(), 5)
+                .await
+                .is_err(),
+            "回落串 = 用户原始查询，严格面不得放宽（REST 400 语义源）"
+        );
+    }
+
+    /// 语义边界（M45 ticket）：改写器缺席（rewritten = None）时 BM25 路
+    /// 消费用户原始查询——严格 400 契约不动。
+    #[tokio::test]
+    async fn user_query_dsl_keeps_strict_400_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        lt.add(nm("统一使用 pnpm 安装依赖")).await.unwrap();
+        assert!(
+            lt.hybrid_search("\"", &MemFilter::default(), 5)
+                .await
+                .is_err(),
+            "用户原始查询 DSL 炸 → Err（API 层 400 语义源），本改动不得波及"
+        );
     }
 
     /// 清洗规则表驱动锁定（M17 纯函数 [`clean_rewrite`]）：trim/剥引号/
@@ -7744,6 +8112,56 @@ mod hybrid_tests {
         async fn delete_edges_touching(&self, id: &str) -> anyhow::Result<u64> {
             crate::backend::StoreBackend::delete_edges_touching(self.inner.as_ref(), id).await
         }
+        // M46：trait 扩口（编译期强制补齐）——转发即可，实体图谱语义由
+        // 内层 sqlite 后端承担
+        async fn upsert_entity(
+            &self,
+            name: &str,
+            scope: &str,
+            type_: Option<&str>,
+        ) -> anyhow::Result<String> {
+            crate::backend::StoreBackend::upsert_entity(self.inner.as_ref(), name, scope, type_)
+                .await
+        }
+        async fn entities_for(
+            &self,
+            scope: &str,
+            names: Option<&[String]>,
+        ) -> anyhow::Result<Vec<crate::backend::Entity>> {
+            crate::backend::StoreBackend::entities_for(self.inner.as_ref(), scope, names).await
+        }
+        async fn insert_relation(
+            &self,
+            src_id: &str,
+            dst_id: &str,
+            predicate: &str,
+            source_memory_id: &str,
+            scope: &str,
+        ) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::insert_relation(
+                self.inner.as_ref(),
+                src_id,
+                dst_id,
+                predicate,
+                source_memory_id,
+                scope,
+            )
+            .await
+        }
+        async fn relations_from_entities(
+            &self,
+            scope: &str,
+            ids: &[String],
+            hops: u32,
+        ) -> anyhow::Result<Vec<crate::backend::Relation>> {
+            crate::backend::StoreBackend::relations_from_entities(
+                self.inner.as_ref(),
+                scope,
+                ids,
+                hops,
+            )
+            .await
+        }
         async fn upsert_vector(
             &self,
             memory_id: &str,
@@ -7841,5 +8259,445 @@ mod hybrid_tests {
         async fn touch_accessed(&self, _ids: &[String]) -> anyhow::Result<()> {
             anyhow::bail!("touch boom (injected failure)")
         }
+    }
+}
+
+#[cfg(test)]
+mod graph_hits_tests {
+    use super::{GraphHit, Lingtai, graph_hits_anchor};
+    use crate::model::{MemoryStatus, MemoryType, NewMemory};
+
+    const SCOPE: &str = "personal:hjx";
+
+    fn sem(body: &str) -> NewMemory {
+        NewMemory {
+            type_: MemoryType::Semantic,
+            scope: SCOPE.into(),
+            title: None,
+            body: body.into(),
+            confidence: 0.9,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        }
+    }
+
+    /// 两节点一关系的最小图：lingtai →依赖→ postgresql（溯源 = active 记忆）。
+    async fn seed_two_node(lt: &Lingtai) -> String {
+        let m = lt
+            .add(sem("lingtai 的存储依赖 postgresql。"))
+            .await
+            .unwrap();
+        let a = lt
+            .store
+            .upsert_entity("lingtai", SCOPE, Some("project"))
+            .await
+            .unwrap();
+        let b = lt
+            .store
+            .upsert_entity("PostgreSQL", SCOPE, None)
+            .await
+            .unwrap();
+        lt.store
+            .insert_relation(&a, &b, "依赖", &m.id, SCOPE)
+            .await
+            .unwrap();
+        m.id
+    }
+
+    /// 匹配 + 线性化 + 状态标注（含 archived 不滤）：
+    /// - 查询 token 命中实体名（双向包含的 name⊃token 侧：查询 "pg"
+    ///   命中实体 "pgbouncer" 由 hops 用例覆盖，本例锁 token 原文命中与
+    ///   token⊃name（中文无空格整 token 含实体名）两侧）；
+    /// - GraphHit 五字段全形 + 归一（查询大写 PostgreSQL 仍命中折叠名）；
+    /// - 溯源记忆 archived 后命中仍在、src_status 如实标注。
+    #[tokio::test]
+    async fn graph_hits_matching_linearization_and_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let mem_id = seed_two_node(&lt).await;
+        lt.set_entity_graph_query(true, 1);
+
+        // token 原文命中（查询词 == 实体名）+ 大小写折叠
+        let hits = lt.search_graph_hits("PostgreSQL", SCOPE, 1).await.unwrap();
+        assert_eq!(
+            hits,
+            vec![GraphHit {
+                src_name: "lingtai".into(),
+                predicate: "依赖".into(),
+                dst_name: "postgresql".into(),
+                source_memory_id: mem_id.clone(),
+                src_status: "active".into(),
+            }],
+            "线性化五字段全形（实体名折叠、谓词、溯源 id、active 状态）"
+        );
+
+        // token ⊃ name：无空格中文混合 token 内含实体名
+        let hits = lt
+            .search_graph_hits("怎么部署lingtai服务", SCOPE, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.len(),
+            1,
+            "整 token 含实体名（互相包含的 token⊃name 侧）"
+        );
+
+        // 状态流转不滤：溯源记忆 archived 后命中仍在、src_status 标注
+        //（pending 先测——archived 是终态，回 pending 走 rollback 面不重测）
+        lt.set_status(&mem_id, MemoryStatus::Pending, "t", "重审")
+            .await
+            .unwrap();
+        let hits = lt.search_graph_hits("postgresql", SCOPE, 1).await.unwrap();
+        assert_eq!(hits[0].src_status, "pending");
+        lt.set_status(&mem_id, MemoryStatus::Archived, "t", "审")
+            .await
+            .unwrap();
+        let hits = lt.search_graph_hits("postgresql", SCOPE, 1).await.unwrap();
+        assert_eq!(hits.len(), 1, "实体面不滤状态（archived 如实呈现）");
+        assert_eq!(hits[0].src_status, "archived");
+    }
+
+    /// hops 语义（1 跳 vs 2 跳子图差）：alpha→beta→gamma 链上以 alpha
+    /// 锚定——hops=1 只取直接边；hops=2 追加 beta 的出边；0/越界钳
+    /// 制到 [1,2]（与 T1 `ensure_edge_hops`/serve `entity_graph_hops`
+    /// 同口径，消费面预钳防各自为政）。顺带锁 name⊃token 方向（查询
+    /// "pg" 命中实体 "pgbouncer"——实体名含查询词）。
+    #[tokio::test]
+    async fn graph_hits_hops_semantics_and_reverse_containment() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let m1 = lt.add(sem("alpha 迁移到 beta。")).await.unwrap();
+        let m2 = lt.add(sem("beta 又被 gamma 替代。")).await.unwrap();
+        let mut ids = Vec::new();
+        for name in ["alpha", "beta", "gamma", "pgbouncer"] {
+            ids.push(lt.store.upsert_entity(name, SCOPE, None).await.unwrap());
+        }
+        lt.store
+            .insert_relation(&ids[0], &ids[1], "迁移到", &m1.id, SCOPE)
+            .await
+            .unwrap();
+        lt.store
+            .insert_relation(&ids[1], &ids[2], "被替代", &m2.id, SCOPE)
+            .await
+            .unwrap();
+        lt.set_entity_graph_query(true, 2);
+
+        let one = lt.search_graph_hits("alpha", SCOPE, 1).await.unwrap();
+        assert_eq!(one.len(), 1, "1 跳只有直接边 alpha→beta");
+        assert_eq!(one[0].dst_name, "beta");
+
+        let two = lt.search_graph_hits("alpha", SCOPE, 2).await.unwrap();
+        assert_eq!(two.len(), 2, "2 跳追加 beta→gamma");
+        assert!(two.iter().any(|h| h.dst_name == "gamma"));
+
+        // 钳制：0 → 1、99 → 2（不报错，收边语义）
+        assert_eq!(
+            lt.search_graph_hits("alpha", SCOPE, 0).await.unwrap().len(),
+            1,
+            "hops=0 钳 1"
+        );
+        assert_eq!(
+            lt.search_graph_hits("alpha", SCOPE, 99)
+                .await
+                .unwrap()
+                .len(),
+            2,
+            "hops=99 钳 2"
+        );
+
+        // name ⊃ token：查询 "pg" 命中实体 "pgbouncer"（无关系 → 空图，
+        // 但不报错——锚定实体无邻接是合法空态）
+        assert!(
+            lt.search_graph_hits("pg", SCOPE, 2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// 长度门（M47 C-3）：参与互含的 token 与实体名（均归一化后）
+    /// `chars().count() >= 2`。三侧锁定：
+    /// - ① 单字 token 不命中任何实体名——「与」（「参与度」含之）与
+    ///   「a」（「apple」含之）旧口径 name⊃token 命中，门后不锚定；
+    /// - ② 单字实体名不参与互含——长 token 内含单字名（「钱包设计」⊃
+    ///   「钱」、「rust语言」⊃「r」）旧口径 token⊃name 命中，门后不锚定；
+    /// - ③ ≥2 字符两侧匹配不变——「向量的融合结论」整 token 仍内含
+    ///   「向量」命中（token⊃name 合法侧，块非空）。
+    ///
+    /// 每个实体都挂边（环拓扑）保证断言区分度：空图结论只能来自门，
+    /// 不可能来自「锚定实体无邻接」的合法空态。
+    #[tokio::test]
+    async fn graph_hits_length_gate_single_char_sides() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let m = lt.add(sem("参与度与apple的钱包正文。")).await.unwrap();
+        let mut ids = Vec::new();
+        for name in ["参与度", "apple", "钱", "r", "向量"] {
+            ids.push(lt.store.upsert_entity(name, SCOPE, None).await.unwrap());
+        }
+        for i in 0..ids.len() {
+            let dst = ids[(i + 1) % ids.len()].clone();
+            lt.store
+                .insert_relation(&ids[i], &dst, "关联", &m.id, SCOPE)
+                .await
+                .unwrap();
+        }
+        lt.set_entity_graph_query(true, 1);
+
+        // ① 单字 token：含该字的实体名不再命中
+        assert!(
+            lt.search_graph_hits("与", SCOPE, 1)
+                .await
+                .unwrap()
+                .is_empty(),
+            "单字 token「与」不命中含它的实体名「参与度」"
+        );
+        assert!(
+            lt.search_graph_hits("a", SCOPE, 1)
+                .await
+                .unwrap()
+                .is_empty(),
+            "单字母 token「a」不命中含它的实体名「apple」"
+        );
+        assert!(
+            lt.search_graph_hits("与 a", SCOPE, 1)
+                .await
+                .unwrap()
+                .is_empty(),
+            "纯单字 token 查询整体空"
+        );
+
+        // ② 单字实体名：长 token 内含单字名不再命中
+        assert!(
+            lt.search_graph_hits("钱包设计", SCOPE, 1)
+                .await
+                .unwrap()
+                .is_empty(),
+            "单字实体名「钱」不参与互含（token⊃name 侧拦）"
+        );
+        assert!(
+            lt.search_graph_hits("rust语言", SCOPE, 1)
+                .await
+                .unwrap()
+                .is_empty(),
+            "单字母实体名「r」不参与互含（token⊃name 侧拦）"
+        );
+
+        // ③ ≥2 字符匹配不变：整 token 内含「向量」仍命中（环拓扑下
+        //    无向邻接入边 r→向量 + 出边 向量→参与度 恰 2 条——单字
+        //    实体 r 作为邻接端点在场是子图遍历语义，门只拦锚定不拦
+        //    邻居端点）
+        let hits = lt
+            .search_graph_hits("向量的融合结论", SCOPE, 1)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2, "≥2 字符互含不受门影响（token⊃name 合法侧）");
+        assert!(
+            hits.iter()
+                .all(|h| h.src_name == "向量" || h.dst_name == "向量")
+        );
+    }
+
+    /// 宽块回归（M47 C-3 终审 60 条宽块归因——「BM25 与向量的融合结论」
+    /// 类查询形态）：单字 token（「与」）与单字实体名（「的」「论」嵌长
+    /// token）是宽匹配噪声主源，门后块尺寸收敛——同图同查询，锚定集从
+    /// 全部 6 实体（6 边全出）收敛到 3 个 ≥2 字符实体（2 条边），且块内
+    /// 无单字实体端点；纯单字 token 查询（「与 的 论」= 与/的/论 实体名
+    /// 精确相等形态）恒空。
+    #[tokio::test]
+    async fn graph_hits_length_gate_wide_block_convergence() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let m = lt.add(sem("bm25 与 向量 的 融合 结论。")).await.unwrap();
+        let mut legit = Vec::new();
+        for name in ["bm25", "向量", "融合结论"] {
+            legit.push(lt.store.upsert_entity(name, SCOPE, None).await.unwrap());
+        }
+        lt.store
+            .insert_relation(&legit[0], &legit[1], "融合", &m.id, SCOPE)
+            .await
+            .unwrap();
+        lt.store
+            .insert_relation(&legit[1], &legit[2], "得出", &m.id, SCOPE)
+            .await
+            .unwrap();
+        // 噪声分量：单字实体自有边（与门判断无关的独立连通分量——
+        // 无门口径下被单字 token/嵌名锚定连带出块）
+        let mut noise = Vec::new();
+        for name in ["与", "的", "论"] {
+            noise.push(lt.store.upsert_entity(name, SCOPE, None).await.unwrap());
+        }
+        lt.store
+            .insert_relation(&noise[0], &noise[1], "关联", &m.id, SCOPE)
+            .await
+            .unwrap();
+        lt.store
+            .insert_relation(&noise[1], &noise[2], "关联", &m.id, SCOPE)
+            .await
+            .unwrap();
+        lt.set_entity_graph_query(true, 1);
+
+        // 「X 与 Y 的结论」形态：token = [bm25, 与, 向量的融合结论]
+        //（「与」单字被拦；「的」「论」单字实体名嵌长 token 被拦；
+        //  bm25/向量/融合结论 三个 ≥2 字符锚定照常）
+        let hits = lt
+            .search_graph_hits("bm25 与 向量的融合结论", SCOPE, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.len(),
+            2,
+            "块尺寸收敛：仅 ≥2 字符实体锚定（无门口径 6 实体 6 边全出）"
+        );
+        for h in &hits {
+            assert!(
+                h.src_name.chars().count() >= 2 && h.dst_name.chars().count() >= 2,
+                "宽块内无单字实体端点：{h:?}"
+            );
+        }
+
+        // 纯单字 token 查询：与/的/论 实体名精确相等也拦（门判两侧，
+        // 不是只判 token 侧）
+        assert!(
+            lt.search_graph_hits("与 的 论", SCOPE, 1)
+                .await
+                .unwrap()
+                .is_empty(),
+            "单字实体名即便 token 精确相等也不出块"
+        );
+    }
+
+    /// 三态门 + scope 语义：disabled 恒空（不触图）；team/project scope
+    /// 恒空（R-M47-5 递延裁定——抽取面仅 personal 持有者，消费面同口径
+    /// 不扩面）；无匹配/空查询恒空。
+    #[tokio::test]
+    async fn graph_hits_disabled_team_scope_and_empty_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        seed_two_node(&lt).await;
+
+        // disabled（缺省）：有数据也恒空
+        assert!(
+            lt.search_graph_hits("postgresql", SCOPE, 1)
+                .await
+                .unwrap()
+                .is_empty(),
+            "缺省关（[dream.entity_graph] enabled=false）恒空图"
+        );
+
+        lt.set_entity_graph_query(true, 1);
+
+        // team scope：直接落图的 team 行（绕过 dream 抽取面）也不出图
+        let tm = lt
+            .add(NewMemory {
+                scope: "team:eng".into(),
+                body: "团队库正文足够长咯。".into(),
+                ..sem("占位")
+            })
+            .await
+            .unwrap();
+        let ta = lt
+            .store
+            .upsert_entity("teamapi", "team:eng", None)
+            .await
+            .unwrap();
+        let tb = lt
+            .store
+            .upsert_entity("teamdb", "team:eng", None)
+            .await
+            .unwrap();
+        lt.store
+            .insert_relation(&ta, &tb, "调用", &tm.id, "team:eng")
+            .await
+            .unwrap();
+        assert!(
+            lt.search_graph_hits("teamapi", "team:eng", 1)
+                .await
+                .unwrap()
+                .is_empty(),
+            "team scope 恒空图（R-M47-5）"
+        );
+
+        // 无匹配 / 空白查询 / 他 personal scope（无数据）
+        assert!(
+            lt.search_graph_hits("zzz不匹配词", SCOPE, 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            lt.search_graph_hits("   ", SCOPE, 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(lt.search_graph_hits("", SCOPE, 1).await.unwrap().is_empty());
+        assert!(
+            lt.search_graph_hits("postgresql", "personal:alice", 1)
+                .await
+                .unwrap()
+                .is_empty(),
+            "scope 隔离：他 personal 库不可见（M18）"
+        );
+
+        // scope 隔离再证：alice 库有同名实体也不串
+        let am = lt
+            .add(NewMemory {
+                scope: "personal:alice".into(),
+                body: "alice 库的同名实体正文呀。".into(),
+                ..sem("占位")
+            })
+            .await
+            .unwrap();
+        let aa = lt
+            .store
+            .upsert_entity("postgresql", "personal:alice", None)
+            .await
+            .unwrap();
+        let ab = lt
+            .store
+            .upsert_entity("sqlite", "personal:alice", None)
+            .await
+            .unwrap();
+        lt.store
+            .insert_relation(&aa, &ab, "迁移到", &am.id, "personal:alice")
+            .await
+            .unwrap();
+        let mine = lt.search_graph_hits("postgresql", SCOPE, 1).await.unwrap();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].source_memory_id, mem_id_of(&lt, SCOPE).await);
+    }
+
+    async fn mem_id_of(lt: &Lingtai, scope: &str) -> String {
+        lt.store
+            .list_memories(None, None, Some(scope), 10, 0)
+            .await
+            .unwrap()
+            .first()
+            .unwrap()
+            .id
+            .clone()
+    }
+
+    /// scope 锚定判定（纯函数）：精确 → Some；尾星前缀/无 scope/纯星 → None。
+    #[test]
+    fn graph_hits_anchor_exact_only() {
+        assert_eq!(graph_hits_anchor(None), None);
+        assert_eq!(
+            graph_hits_anchor(Some("personal:hjx")),
+            Some("personal:hjx".to_string())
+        );
+        assert_eq!(
+            graph_hits_anchor(Some("team:eng")),
+            Some("team:eng".to_string()),
+            "锚定层只判精确性；personal 门在 search_graph_hits 内（分层单点）"
+        );
+        assert_eq!(
+            graph_hits_anchor(Some("personal:hjx*")),
+            None,
+            "尾星前缀无锚"
+        );
+        assert_eq!(graph_hits_anchor(Some("*")), None, "纯星防御性无锚");
     }
 }

@@ -38,10 +38,11 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Row};
 
 use crate::backend::{
-    AclRow, Edge, GenCacheRow, KnnFilter, NewEdge, ProjectTeamRow, ReplaceKind, Role, ScopeSel,
-    ScopeView, StatsCounts, StoreBackend, TimeRange, TranscriptUpsert, UserRecord, VersionRow,
-    canonical_edge, ensure_acl_input, ensure_edge_hops, ensure_edge_input, ensure_edge_scopes,
-    ensure_user_exists,
+    AclRow, Edge, Entity, GenCacheRow, KnnFilter, NewEdge, ProjectTeamRow, Relation, ReplaceKind,
+    Role, ScopeSel, ScopeView, StatsCounts, StoreBackend, TimeRange, TranscriptUpsert, UserRecord,
+    VersionRow, canonical_edge, ensure_acl_input, ensure_edge_hops, ensure_edge_input,
+    ensure_edge_scopes, ensure_entity_input, ensure_relation_input, ensure_relation_scopes,
+    ensure_scope_input, ensure_user_exists, normalize_entity_name,
 };
 use crate::index::{MemFilter, SearchHit};
 use crate::model::{
@@ -56,8 +57,10 @@ use crate::sqlite::{SnapshotRow, illegal_archived_msg, memory_snapshot_json, new
 /// 对齐（此前约束 PG ≥ SQLite 仍成立）；v11（M21，spec §12.17）
 /// memory_edges 边表（无向边 canonical 存储序，与 SQLite 同号同构）；
 /// v12（M44，spec Part C）project_team 归属表（TEXT 列与 SQLite 同形，
-/// R-M44-5）。
-pub const SCHEMA_VERSION: i64 = 12;
+/// R-M44-5）；v14（M46，spec 2026-11-24 实体图谱）entities +
+/// entity_relations 两表（**v13 为并行里程碑 M46-handoff 的 handoffs 表
+/// 预留号**——本链 v12 直升 v14，`current >= version` 链式判定跳号无害）。
+pub const SCHEMA_VERSION: i64 = 14;
 
 /// M20（R-M20-3）：serve 单写者守卫的 session advisory lock key。
 /// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用
@@ -307,11 +310,47 @@ const MIGRATE_V12: &[&str] = &["CREATE TABLE IF NOT EXISTS project_team (
       modified_at TEXT NOT NULL
     )"];
 
+/// v14（M46，spec 2026-11-24 实体图谱，与 SQLite `MIGRATE_V14` 语义
+/// 等价；**v13 为并行里程碑 M46-handoff 的 handoffs 表预留号**——本链
+/// v12 直升 v14）：实体-关系两表——`entities`（`(scope, name)` 唯一：
+/// 规范化名幂等合并的库级不变量；name 存归一形态、type 可空）+
+/// `entity_relations`（**有向**三元组：`(src_id, dst_id, predicate,
+/// source_memory_id)` 主键——同源同谓同对幂等，**不做 canonical 方向
+/// 折叠**〔与 memory_edges 有意相左：关系语义携带方向载荷，spec §2.1〕；
+/// source_memory_id 溯源；scope 冗余列供邻接遍历逐步过滤）+
+/// `idx_entity_relations_dst`（dst 侧索引——邻接双向发现走索引，PK 吃
+/// src 侧）。`created_at` TIMESTAMPTZ（读回经 [`Entity`]/[`Relation`]
+/// 归一 `DateTime<Utc>`，memory_edges 同口径）。纯增量表：缺省世界无
+/// 实体数据零查询变化（零漂移）。`IF NOT EXISTS` 幂等（迁移链步与自愈
+/// 重放共用，见 [`migrate`]）。
+const MIGRATE_V14: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS entities (
+      id         TEXT PRIMARY KEY,
+      name       TEXT NOT NULL,
+      scope      TEXT NOT NULL,
+      type       TEXT,
+      created_at TIMESTAMPTZ NOT NULL,
+      UNIQUE (scope, name)
+    )",
+    "CREATE TABLE IF NOT EXISTS entity_relations (
+      src_id           TEXT NOT NULL,
+      dst_id           TEXT NOT NULL,
+      predicate        TEXT NOT NULL,
+      source_memory_id TEXT NOT NULL,
+      scope            TEXT NOT NULL,
+      created_at       TIMESTAMPTZ NOT NULL,
+      PRIMARY KEY (src_id, dst_id, predicate, source_memory_id)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_entity_relations_dst ON entity_relations(dst_id)",
+];
+
 /// 迁移步列表：`(版本, 语句集)`，按序逐版套用；每版一个事务
 /// （DDL + INSERT INTO schema_migrations 同事务，中途崩溃可安全重跑）。
 /// v9 语句集随 BM25 模式分叉（tantivy 逃生舱空集但仍记账，R-M16-1）；
 /// v10（M18）transcripts owner——与 SQLite 同号；v11（M21）memory_edges
-/// ——与 SQLite 同号同构；v12（M44）project_team——与 SQLite 同号同形。
+/// ——与 SQLite 同号同构；v12（M44）project_team——与 SQLite 同号同形；
+/// v14（M46）实体图谱两表——与 SQLite 同号同构（v13 为并行里程碑
+/// handoffs 预留号）。
 fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
     let collect = |stmts: &[&str]| stmts.iter().map(|s| (*s).to_string()).collect();
     // v10 = 列步 + 索引步（常量拆分供自愈按列探针裁剪复用，同版整跑）
@@ -332,6 +371,7 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
         (10, v10),
         (11, collect(MIGRATE_V11)),
         (12, collect(MIGRATE_V12)),
+        (14, collect(MIGRATE_V14)),
     ]
 }
 
@@ -609,13 +649,15 @@ impl PgStore {
     /// M21：memory_edges 入列（边行是测试数据——不清会跨用例残留，
     /// edges_for 的去重边集断言会被污染）。M44：project_team 入列
     /// （归属映射行同属测试数据——不清会跨用例残留，list 的全量
-    /// 断言会被污染）。
+    /// 断言会被污染）。M46：entities / entity_relations 入列（实体与
+    /// 关系行同属测试数据——不清会跨用例残留，entities_for 的全量与
+    /// relations_from_entities 的去重断言会被污染）。
     #[cfg(test)]
     pub(crate) async fn truncate_for_test(&self) -> anyhow::Result<()> {
         sqlx::query(
             "TRUNCATE memories, memory_versions, transcripts, events, dream_state, \
-             memory_vectors, scope_acl, gen_cache, users, memory_edges, project_team \
-             RESTART IDENTITY CASCADE",
+             memory_vectors, scope_acl, gen_cache, users, memory_edges, project_team, \
+             entities, entity_relations RESTART IDENTITY CASCADE",
         )
         .execute(&self.pool)
         .await
@@ -995,6 +1037,45 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
                 .context("self-heal recreate project_team")?;
         }
     }
+    // M46：实体图谱两表自愈（M10-TA4 教义）：`schema_migrations` 已记
+    // v14 但 entities / entity_relations 任一缺失（DROP 后重启）→ info
+    // 日志 + **单事务**重放 v14（两表 + 索引同批——v11 memory_edges 同
+    // 房式：分条 autocommit 中断会让表探针见在场即跳过、姊妹表/索引永不
+    // 补建）。实体/关系数据不恢复：抽取产物可再生——entity pass 重扫
+    // 重建（表是结构，三元组是可再生产物）。
+    if current >= 14 {
+        let entities: Option<String> = sqlx::query("SELECT to_regclass('entities')::text")
+            .fetch_one(pool)
+            .await
+            .context("check entities presence")?
+            .try_get(0)
+            .context("check entities presence")?;
+        let relations: Option<String> = sqlx::query("SELECT to_regclass('entity_relations')::text")
+            .fetch_one(pool)
+            .await
+            .context("check entity_relations presence")?
+            .try_get(0)
+            .context("check entity_relations presence")?;
+        if entities.is_none() || relations.is_none() {
+            tracing::info!(
+                "entities/entity_relations 表缺失（schema_migrations 已记 v14）：\
+                 单事务自愈补建空表，既有实体/关系不恢复、entity pass 重扫可重建（M46）"
+            );
+            let mut tx = pool
+                .begin()
+                .await
+                .context("begin tx for self-heal recreate entity graph tables (v14)")?;
+            for stmt in MIGRATE_V14 {
+                sqlx::query(stmt)
+                    .execute(&mut *tx)
+                    .await
+                    .context("self-heal recreate entity graph tables (v14)")?;
+            }
+            tx.commit()
+                .await
+                .context("commit self-heal recreate entity graph tables (v14)")?;
+        }
+    }
     // M16（spec §12.12-5）自愈教义扩展：pg_search 模式 connect 时校验
     // `idx_memories_bm25` 存在（pg_indexes），缺失即 `CREATE INDEX IF NOT
     // EXISTS` 重建——索引为 BM25 通道硬依赖（缺失会使 bm25_search 全部
@@ -1047,6 +1128,32 @@ impl PgStore {
             is_admin: r.try_get(1).context("decode user is_admin")?,
             created_at: r.try_get(2).context("decode user created_at")?,
             disabled_at: r.try_get(3).context("decode user disabled_at")?,
+        })
+    }
+
+    /// entities 行 → [`Entity`]（M46；列序与 [`PgStore::entities_for`] /
+    /// UPSERT RETURNING 对应；created_at TIMESTAMPTZ 原生 `DateTime<Utc>`）。
+    fn row_to_entity(r: &sqlx::postgres::PgRow) -> anyhow::Result<Entity> {
+        Ok(Entity {
+            id: r.try_get(0).context("decode entity id")?,
+            name: r.try_get(1).context("decode entity name")?,
+            scope: r.try_get(2).context("decode entity scope")?,
+            type_: r.try_get(3).context("decode entity type")?,
+            created_at: r.try_get(4).context("decode entity created_at")?,
+        })
+    }
+
+    /// entity_relations 行 → [`Relation`]（M46；列序与
+    /// [`PgStore::relations_from_entities`] 对应；created_at TIMESTAMPTZ
+    /// 原生 `DateTime<Utc>`）。
+    fn row_to_relation(r: &sqlx::postgres::PgRow) -> anyhow::Result<Relation> {
+        Ok(Relation {
+            src_id: r.try_get(0).context("decode relation src_id")?,
+            dst_id: r.try_get(1).context("decode relation dst_id")?,
+            predicate: r.try_get(2).context("decode relation predicate")?,
+            source_memory_id: r.try_get(3).context("decode relation source_memory_id")?,
+            scope: r.try_get(4).context("decode relation scope")?,
+            created_at: r.try_get(5).context("decode relation created_at")?,
         })
     }
 
@@ -2124,6 +2231,200 @@ impl StoreBackend for PgStore {
             .await
             .context("delete edges touching memory")?;
         Ok(res.rows_affected())
+    }
+
+    // ---- M46（spec 2026-11-24 实体图谱）：entities / entity_relations
+    // DAO（trait 面 docs 见 [`StoreBackend::upsert_entity`] 等四法；与
+    // sqlite.rs 语义等价，dual_tests 参数化锁定） ----
+
+    /// 实体 UPSERT（M46）：归一（[`normalize_entity_name`]）→ 校验 →
+    /// 单语句 UPSERT + `RETURNING id`（conflict 分支返回**既有行 id**；
+    /// type NULL 填充单调：既有 NULL 采纳新值、已有值不覆盖——
+    /// `COALESCE(entities.type, EXCLUDED.type)`）。
+    async fn upsert_entity(
+        &self,
+        name: &str,
+        scope: &str,
+        type_: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let name = normalize_entity_name(name);
+        ensure_entity_input(&name, scope).map_err(anyhow::Error::new)?;
+        let id: String = sqlx::query(
+            "INSERT INTO entities (id, name, scope, type, created_at)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (scope, name)
+               DO UPDATE SET type = COALESCE(entities.type, EXCLUDED.type)
+             RETURNING id",
+        )
+        .bind(new_ulid())
+        .bind(&name)
+        .bind(scope)
+        .bind(type_)
+        .bind(Utc::now())
+        .fetch_one(&self.pool)
+        .await
+        .context("upsert entity (M46)")?
+        .try_get(0)
+        .context("decode upserted entity id")?;
+        Ok(id)
+    }
+
+    /// scope 内实体查询（M46）：`names = None` → 全量；`Some` → 归一后
+    /// `= ANY($2)` 文本数组匹配（[`Self::edges_for`] 种子集同构；入参名
+    /// 与写入同归一）；空名集 → 空集（不触库）。`name COLLATE "C"` 升序
+    /// （与 SQLite BINARY 序对齐——`list_acl` 先例：PG 缺省排序随库
+    /// locale 走，非 ASCII 名两后端会分歧），id 作确定性次序。
+    async fn entities_for(
+        &self,
+        scope: &str,
+        names: Option<&[String]>,
+    ) -> anyhow::Result<Vec<Entity>> {
+        ensure_scope_input(scope).map_err(anyhow::Error::new)?;
+        let rows = match names {
+            None => sqlx::query(
+                "SELECT id, name, scope, type, created_at FROM entities
+                 WHERE scope = $1 ORDER BY name COLLATE \"C\" ASC, id ASC",
+            )
+            .bind(scope)
+            .fetch_all(&self.pool)
+            .await
+            .context("entities_for (all)")?,
+            Some([]) => return Ok(Vec::new()),
+            Some(names) => {
+                let normalized: Vec<String> =
+                    names.iter().map(|n| normalize_entity_name(n)).collect();
+                sqlx::query(
+                    "SELECT id, name, scope, type, created_at FROM entities
+                     WHERE scope = $1 AND name = ANY($2)
+                     ORDER BY name COLLATE \"C\" ASC, id ASC",
+                )
+                .bind(scope)
+                .bind(normalized)
+                .fetch_all(&self.pool)
+                .await
+                .context("entities_for (by names)")?
+            }
+        };
+        rows.iter().map(PgStore::row_to_entity).collect()
+    }
+
+    /// 关系写入（M46）：单事务内三方 scope 校验（实体两端 + 溯源记忆——
+    /// READ COMMITTED 逐语句快照的并发边界与 [`Self::replace_edges`]
+    /// 同口径：全库无生产 DELETE 路径 + M20 serve 单写者守卫）→ INSERT
+    /// ON CONFLICT 四元主键 DO NOTHING（同源同谓同对幂等——重复抽取
+    /// 不重复建边）。校验不过整批回滚零写入。
+    async fn insert_relation(
+        &self,
+        src_id: &str,
+        dst_id: &str,
+        predicate: &str,
+        source_memory_id: &str,
+        scope: &str,
+    ) -> anyhow::Result<()> {
+        ensure_relation_input(src_id, dst_id, predicate).map_err(anyhow::Error::new)?;
+        ensure_scope_input(scope).map_err(anyhow::Error::new)?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("begin tx for insert_relation")?;
+        // 三方 scope 预取（实体单条 ANY 查询 + 记忆单点——与写入同事务，
+        // 校验失败整批回滚）
+        let e_rows = sqlx::query("SELECT id, scope FROM entities WHERE id = ANY($1)")
+            .bind(vec![src_id.to_string(), dst_id.to_string()])
+            .fetch_all(&mut *tx)
+            .await
+            .context("fetch relation endpoint entity scopes")?;
+        let mut e_scopes = std::collections::HashMap::with_capacity(2);
+        for r in &e_rows {
+            let id: String = r.try_get(0).context("decode entity id")?;
+            let s: String = r.try_get(1).context("decode entity scope")?;
+            e_scopes.insert(id, s);
+        }
+        let m_scope: Option<String> = sqlx::query("SELECT scope FROM memories WHERE id = $1")
+            .bind(source_memory_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .context("fetch source memory scope (insert_relation)")?
+            .map(|r| r.try_get(0))
+            .transpose()
+            .context("decode source memory scope")?;
+        ensure_relation_scopes(
+            src_id,
+            dst_id,
+            source_memory_id,
+            scope,
+            |id| e_scopes.get(id).cloned(),
+            |_| m_scope.clone(),
+        )
+        .map_err(anyhow::Error::new)?;
+        sqlx::query(
+            "INSERT INTO entity_relations
+             (src_id, dst_id, predicate, source_memory_id, scope, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (src_id, dst_id, predicate, source_memory_id) DO NOTHING",
+        )
+        .bind(src_id)
+        .bind(dst_id)
+        .bind(predicate)
+        .bind(source_memory_id)
+        .bind(scope)
+        .bind(Utc::now())
+        .execute(&mut *tx)
+        .await
+        .context("insert relation (M46)")?;
+        tx.commit().await.context("commit insert_relation")?;
+        Ok(())
+    }
+
+    /// 实体邻接关系查询（M46）：递归 CTE 下推（[`Self::edges_for`] 同构
+    /// ——seed `= ANY($1)` 双侧、walk 两侧端点扩展、`depth < hops` 钳制
+    /// 终止、末端 JOIN 回表 DISTINCT 去重）。差异面：① scope 过滤**逐步
+    /// 下推**（三处 `$2`——跨 scope 实体不可作中介，M18）；② 行负载含
+    /// predicate / source_memory_id / scope，四元主键全列排序（predicate
+    /// `COLLATE "C"`——id 列恒 ASCII 无歧义，谓词文本列按字节序与
+    /// SQLite BINARY 对齐）；③ 有向行不折叠（邻接发现无向、返回保持
+    /// 方向）。hops 已归一 1..=2（u32 字面内插，无注入面）；空种子集
+    /// 不触库（零漂移）。TIMESTAMPTZ 读回原生 `DateTime<Utc>`。
+    async fn relations_from_entities(
+        &self,
+        scope: &str,
+        ids: &[String],
+        hops: u32,
+    ) -> anyhow::Result<Vec<Relation>> {
+        ensure_edge_hops(hops).map_err(anyhow::Error::new)?;
+        ensure_scope_input(scope).map_err(anyhow::Error::new)?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "WITH RECURSIVE seed(a, b) AS (
+               SELECT src_id, dst_id FROM entity_relations
+               WHERE scope = $2 AND (src_id = ANY($1) OR dst_id = ANY($1))
+             ), walk(a, b, depth) AS (
+               SELECT a, b, 1 FROM seed
+               UNION
+               SELECT e.src_id, e.dst_id, w.depth + 1
+               FROM entity_relations e JOIN walk w
+                 ON e.src_id IN (w.a, w.b) OR e.dst_id IN (w.a, w.b)
+               WHERE e.scope = $2 AND w.depth < {hops}
+             )
+             SELECT * FROM (
+               SELECT DISTINCT er.src_id, er.dst_id, er.predicate,
+                 er.source_memory_id, er.scope, er.created_at
+               FROM walk JOIN entity_relations er
+                 ON er.src_id = walk.a AND er.dst_id = walk.b AND er.scope = $2
+             ) sub
+             ORDER BY sub.src_id, sub.dst_id, sub.predicate COLLATE \"C\",
+               sub.source_memory_id"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(ids.to_vec())
+            .bind(scope)
+            .fetch_all(&self.pool)
+            .await
+            .context("relations_from_entities (recursive walk)")?;
+        rows.iter().map(PgStore::row_to_relation).collect()
     }
 
     /// 向量行 UPSERT（同 memory_id 整行覆盖）。dim 与 vec 长度不符拒绝
@@ -5973,6 +6274,396 @@ mod dual_tests {
         }
     }
 
+    // ---- M46（spec 2026-11-24 实体图谱）：四法双后端等价（迁移 v14；
+    // normalize/ensure 纯函数表测在 backend.rs） ----
+
+    /// M46 ② 实体 UPSERT 幂等 + 规范化合并：同 scope 同名（任意大小写
+    /// 形态）→ 同一 id、单行（`entities` 行数经全量读锚定）；type NULL
+    /// 填充单调（既有 NULL 采纳新值、已有值不覆盖）；created_at 首插定
+    /// 贴 now；跨 scope 同名 = 不同实体行（M18）；`entities_for` 两形态
+    /// （None 全量 / Some(names) 归一命中）+ scope 过滤 + `(name, id)`
+    /// 升序 + 空名集空集；空入参拒绝（空名/空白 scope）。
+    #[tokio::test]
+    async fn entities_upsert_idempotent_and_normalized() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            // 幂等 + 大小写折叠：三种大小写形态 → 同一实体
+            let id1 = b
+                .upsert_entity("PostgreSQL", "personal:hjx", Some("technology"))
+                .await
+                .unwrap();
+            let id2 = b
+                .upsert_entity("postgresql", "personal:hjx", None)
+                .await
+                .unwrap();
+            let id3 = b
+                .upsert_entity("POSTGRESQL", "personal:hjx", Some("db"))
+                .await
+                .unwrap();
+            assert_eq!(id1, id2, "[{name}] 规范化名幂等：同 scope 同名同 id");
+            assert_eq!(id1, id3, "[{name}] 大小写折叠合并为同一实体");
+            // 跨 scope 同名：不同实体行（M18）
+            let other = b
+                .upsert_entity("PostgreSQL", "team:eng", None)
+                .await
+                .unwrap();
+            assert_ne!(id1, other, "[{name}] 跨 scope 同名是不同实体行");
+            // 全量读：单行、存归一形态、type 首值保持
+            let all = b.entities_for("personal:hjx", None).await.unwrap();
+            assert_eq!(all.len(), 1, "[{name}] 幂等后单行");
+            assert_eq!(all[0].id, id1);
+            assert_eq!(all[0].name, "postgresql", "[{name}] 存储即归一形态");
+            assert_eq!(
+                all[0].type_.as_deref(),
+                Some("technology"),
+                "[{name}] type 首值保持（再次 upsert 不覆盖）"
+            );
+            assert_eq!(all[0].scope, "personal:hjx");
+            // created_at 贴 now（首插时刻，幂等重放不刷新）
+            let delta = (Utc::now() - all[0].created_at).num_seconds().abs();
+            assert!(delta < 86_400, "[{name}] created_at 贴 now（得 {delta}s）");
+            // NULL 填充：先无 type，后补采纳
+            let z = b.upsert_entity("Zed", "personal:hjx", None).await.unwrap();
+            b.upsert_entity("ZED", "personal:hjx", Some("editor"))
+                .await
+                .unwrap();
+            let got = b
+                .entities_for("personal:hjx", Some(&["zed".to_string()]))
+                .await
+                .unwrap();
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].id, z);
+            assert_eq!(
+                got[0].type_.as_deref(),
+                Some("editor"),
+                "[{name}] NULL type 填充采纳新值"
+            );
+            // 既有值不覆盖：PostgreSQL 三次 upsert 后仍是 technology
+            let pg = b
+                .entities_for("personal:hjx", Some(&["PostgreSQL".to_string()]))
+                .await
+                .unwrap();
+            assert_eq!(pg.len(), 1, "[{name}] 查询入参名归一后命中");
+            assert_eq!(pg[0].type_.as_deref(), Some("technology"));
+            // Some(names) 多名命中 + (name, id) 升序（ASCII 名两后端同序）
+            let two = b
+                .entities_for(
+                    "personal:hjx",
+                    Some(&["POSTGRESQL".to_string(), "zed".to_string()]),
+                )
+                .await
+                .unwrap();
+            assert_eq!(two.len(), 2, "[{name}] 入参名归一后命中");
+            assert_eq!(two[0].name, "postgresql", "[{name}] (name, id) 升序");
+            assert_eq!(two[1].name, "zed");
+            // 未命中空集；空名集空集（不触库）
+            assert!(
+                b.entities_for("personal:hjx", Some(&["nope".to_string()]))
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 未命中空集"
+            );
+            assert!(
+                b.entities_for("personal:hjx", Some(&[]))
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 空名集空集"
+            );
+            // scope 过滤：他 scope 实体不可见
+            let team = b.entities_for("team:eng", None).await.unwrap();
+            assert_eq!(team.len(), 1, "[{name}] scope 过滤：只见本 scope 实体");
+            assert_eq!(team[0].id, other);
+            // 空入参拒绝：空名/纯空白名（归一不动空白）与空白 scope
+            for bad_name in ["", "  "] {
+                let err = b
+                    .upsert_entity(bad_name, "personal:hjx", None)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    format!("{err:#}").contains("entity name"),
+                    "[{name}] 空名拒绝：{err:#}"
+                );
+            }
+            let err = b.upsert_entity("x", "  ", None).await.unwrap_err();
+            assert!(
+                format!("{err:#}").contains("scope"),
+                "[{name}] 空 scope 拒绝：{err:#}"
+            );
+        }
+    }
+
+    /// M46 ③ 关系写入幂等 + 有向不折叠 + 邻接遍历：同 (src, dst,
+    /// predicate, source_memory_id) 重复不重建；同对不同谓词、同谓同对
+    /// 不同溯源均为不同行（四元主键）；反向 (dst → src) 是不同事实（无
+    /// canonical 折叠）；邻接发现无向（种子居宾语位命中入边）、返回行
+    /// 保持有向；hops 1..=2 钳制；scope 过滤（walk 不借道他 scope）；
+    /// 主键全列升序确定性。
+    #[tokio::test]
+    async fn relations_directed_idempotent_and_walk() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            // 链 alice —负责→ billing —迁移到→ cloud —依赖→ database（溯源 m1）
+            let m1 = b.add_memory(&nm("三元组源甲")).await.unwrap();
+            let a = b
+                .upsert_entity("Alice", "personal:hjx", None)
+                .await
+                .unwrap();
+            let bi = b
+                .upsert_entity("Billing", "personal:hjx", None)
+                .await
+                .unwrap();
+            let c = b
+                .upsert_entity("Cloud", "personal:hjx", None)
+                .await
+                .unwrap();
+            let d = b
+                .upsert_entity("Database", "personal:hjx", None)
+                .await
+                .unwrap();
+            b.insert_relation(&a, &bi, "负责", &m1.id, "personal:hjx")
+                .await
+                .unwrap();
+            b.insert_relation(&bi, &c, "迁移到", &m1.id, "personal:hjx")
+                .await
+                .unwrap();
+            b.insert_relation(&c, &d, "依赖", &m1.id, "personal:hjx")
+                .await
+                .unwrap();
+            // 幂等：同四元重复 → 不重建
+            b.insert_relation(&a, &bi, "负责", &m1.id, "personal:hjx")
+                .await
+                .unwrap();
+            let one = b
+                .relations_from_entities("personal:hjx", std::slice::from_ref(&a), 1)
+                .await
+                .unwrap();
+            assert_eq!(one.len(), 1, "[{name}] 同源同谓同对幂等（不重复建边）");
+            assert_eq!(one[0].predicate, "负责");
+            assert_eq!(one[0].source_memory_id, m1.id);
+            assert_eq!(one[0].scope, "personal:hjx");
+            // 同对不同谓词共存（四元主键含 predicate）
+            b.insert_relation(&a, &bi, "维护", &m1.id, "personal:hjx")
+                .await
+                .unwrap();
+            let one2 = b
+                .relations_from_entities("personal:hjx", std::slice::from_ref(&a), 1)
+                .await
+                .unwrap();
+            assert_eq!(one2.len(), 2, "[{name}] 同对不同 predicate 共存");
+            // hops=2：A 出发 = 直接 2 条 + 跨跳 (billing→cloud)；(cloud→
+            // database) 三跳外被钳制排除
+            let two = b
+                .relations_from_entities("personal:hjx", std::slice::from_ref(&a), 2)
+                .await
+                .unwrap();
+            assert_eq!(two.len(), 3, "[{name}] 2 跳 = 直接 2 + 跨跳 1");
+            assert!(
+                two.iter()
+                    .any(|r| r.src_id == bi && r.dst_id == c && r.predicate == "迁移到"),
+                "[{name}] 2 跳跨两跳取到 (billing→cloud)"
+            );
+            assert!(
+                !two.iter().any(|r| r.src_id == c && r.dst_id == d),
+                "[{name}] 三跳外边被 2 跳钳制排除"
+            );
+            // 有向不折叠 + 邻接发现无向：写 (database→alice 被管理于)，
+            // 种子 database 的 1 跳 = 出边 1 + 入边 (cloud→database) 1
+            let m2 = b.add_memory(&nm("三元组源乙")).await.unwrap();
+            b.insert_relation(&d, &a, "被管理于", &m2.id, "personal:hjx")
+                .await
+                .unwrap();
+            let from_d = b
+                .relations_from_entities("personal:hjx", std::slice::from_ref(&d), 1)
+                .await
+                .unwrap();
+            assert_eq!(from_d.len(), 2, "[{name}] 邻接发现含入边（种子居宾语位）");
+            assert!(
+                from_d
+                    .iter()
+                    .any(|r| r.src_id == d && r.dst_id == a && r.predicate == "被管理于"),
+                "[{name}] 出边行方向保持"
+            );
+            assert!(
+                from_d.iter().any(|r| r.src_id == c && r.dst_id == d),
+                "[{name}] 入边行方向保持（不折叠为反向）"
+            );
+            // 同谓同对不同溯源共存（溯源是主键一维）
+            let m3 = b.add_memory(&nm("三元组源丙")).await.unwrap();
+            b.insert_relation(&a, &bi, "负责", &m3.id, "personal:hjx")
+                .await
+                .unwrap();
+            let one3 = b
+                .relations_from_entities("personal:hjx", std::slice::from_ref(&a), 1)
+                .await
+                .unwrap();
+            // a 的 1 跳 = 出边三形态（负责/m1、维护/m1、负责/m3）+ 入边
+            // （database→a 被管理于/m2——种子居宾语位同样命中）
+            assert_eq!(
+                one3.len(),
+                4,
+                "[{name}] 同谓同对不同溯源共存（出边 3 + 入边 1）"
+            );
+            assert!(
+                one3.iter()
+                    .any(|r| r.predicate == "负责" && r.source_memory_id == m3.id),
+                "[{name}] 新溯源行在场"
+            );
+            // 确定性排序：主键全列 (src, dst, predicate, source) 升序
+            //（「维护」<「负责」UTF-8 字节序——两后端 COLLATE "C" / BINARY
+            // 同判；同谓词按溯源 id 升序）
+            let mut sorted = one3.clone();
+            sorted.sort_by(|x, y| {
+                (&x.src_id, &x.dst_id, &x.predicate, &x.source_memory_id).cmp(&(
+                    &y.src_id,
+                    &y.dst_id,
+                    &y.predicate,
+                    &y.source_memory_id,
+                ))
+            });
+            assert_eq!(one3, sorted, "[{name}] 返回已按主键全列升序");
+            // scope 过滤：他 scope 关系不可见，walk 亦不借道他 scope 实体
+            let m4 = b
+                .add_memory(&nm_scope("他域三元组源", "team:eng"))
+                .await
+                .unwrap();
+            let ta = b.upsert_entity("Alice", "team:eng", None).await.unwrap();
+            let tb = b.upsert_entity("Billing", "team:eng", None).await.unwrap();
+            b.insert_relation(&ta, &tb, "负责", &m4.id, "team:eng")
+                .await
+                .unwrap();
+            let team = b
+                .relations_from_entities("team:eng", std::slice::from_ref(&ta), 2)
+                .await
+                .unwrap();
+            assert_eq!(team.len(), 1, "[{name}] 他 scope 只见自己域的关系");
+            assert_eq!(team[0].source_memory_id, m4.id);
+            let mine = b
+                .relations_from_entities("personal:hjx", std::slice::from_ref(&a), 2)
+                .await
+                .unwrap();
+            assert!(
+                mine.iter().all(|r| r.scope == "personal:hjx"),
+                "[{name}] personal 域查询不含 team 域关系（scope 过滤）"
+            );
+            // hops 域：0/3 拒绝（文案含 1..=2 域与实际值）；空种子集空集
+            for bad in [0u32, 3, 99] {
+                let err = b
+                    .relations_from_entities("personal:hjx", std::slice::from_ref(&a), bad)
+                    .await
+                    .unwrap_err();
+                let msg = format!("{err:#}");
+                assert!(msg.contains("1..=2"), "[{name}] hops={bad} 文案含域：{msg}");
+                assert!(
+                    msg.contains(&bad.to_string()),
+                    "[{name}] 文案含实际值：{msg}"
+                );
+            }
+            assert!(
+                b.relations_from_entities("personal:hjx", &[], 1)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 空种子集空集（不触库）"
+            );
+        }
+    }
+
+    /// M46 ⑥ 关系写入校验（两后端同口径）：悬空端点（实体不在场）拒绝；
+    /// 跨 scope 端点 / 跨 scope 溯源拒绝（文案含两侧 scope，M18 口径）；
+    /// 溯源记忆不在场拒绝；空 predicate / 自环拒绝；拒绝后零写入。
+    #[tokio::test]
+    async fn relations_reject_cross_scope_dangling_and_bad_input() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let m = b.add_memory(&nm("关系校验源")).await.unwrap();
+            let e = b.upsert_entity("Mine", "personal:hjx", None).await.unwrap();
+            let e2 = b
+                .upsert_entity("Mine2", "personal:hjx", None)
+                .await
+                .unwrap();
+            let other_e = b.upsert_entity("Theirs", "team:eng", None).await.unwrap();
+            // 悬空 dst / src
+            let err = b
+                .insert_relation(&e, "01NOPE", "负责", &m.id, "personal:hjx")
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("不存在"),
+                "[{name}] 悬空 dst 拒绝：{err:#}"
+            );
+            let err = b
+                .insert_relation("01NOPE", &e2, "负责", &m.id, "personal:hjx")
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("不存在"),
+                "[{name}] 悬空 src 拒绝：{err:#}"
+            );
+            // 跨 scope dst：文案含两端 scope
+            let err = b
+                .insert_relation(&e, &other_e, "负责", &m.id, "personal:hjx")
+                .await
+                .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("personal:hjx") && msg.contains("team:eng"),
+                "[{name}] 文案含两端 scope：{msg}"
+            );
+            assert!(msg.contains("跨 scope"), "[{name}] 拒绝语义明确：{msg}");
+            // 跨 scope 溯源：文案点名溯源面 + 两侧 scope
+            let m_other = b
+                .add_memory(&nm_scope("他域溯源", "team:eng"))
+                .await
+                .unwrap();
+            let err = b
+                .insert_relation(&e, &e2, "负责", &m_other.id, "personal:hjx")
+                .await
+                .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("溯源"), "[{name}] 溯源跨 scope 点名：{msg}");
+            assert!(
+                msg.contains("personal:hjx") && msg.contains("team:eng"),
+                "[{name}] 文案含两侧 scope：{msg}"
+            );
+            // 溯源不在场
+            let err = b
+                .insert_relation(&e, &e2, "负责", "01NOPE", "personal:hjx")
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("不存在"),
+                "[{name}] 悬空溯源拒绝：{err:#}"
+            );
+            // 空 predicate / 自环
+            let err = b
+                .insert_relation(&e, &e2, "  ", &m.id, "personal:hjx")
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("predicate"),
+                "[{name}] 空 predicate 拒绝：{err:#}"
+            );
+            let err = b
+                .insert_relation(&e, &e, "负责", &m.id, "personal:hjx")
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("self-loop"),
+                "[{name}] 自环拒绝：{err:#}"
+            );
+            // 拒绝后零写入（2 跳扫两端仍空）
+            assert!(
+                b.relations_from_entities("personal:hjx", &[e.clone(), e2.clone()], 2)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 全部拒绝后零写入"
+            );
+        }
+    }
+
     /// ⑦（PG 面镜像，sqlite 侧见 sqlite.rs `edges_cascade_zero_residue_
     /// after_physical_delete`）：物理清理记忆后 `delete_edges_touching`
     /// 触联零残留——返回行数精确、无残留（pg 直查计数锚定）。物理删经
@@ -6096,6 +6787,87 @@ mod dual_tests {
         assert_eq!(
             (got[0].src_id.as_str(), got[0].dst_id.as_str()),
             (cs.as_str(), cd.as_str())
+        );
+    }
+
+    /// M46 ⑨（PG 面镜像，sqlite 侧见 sqlite.rs `v14_self_heal_
+    /// recreates_dropped_entity_tables`）：`schema_migrations` 已记 v14
+    /// 但实体两表被 DROP → 重连单事务自愈补建（两表 + 索引）；版本账
+    /// 不重记；补建后 DAO 可写。
+    #[tokio::test]
+    async fn pg_v14_self_heal_recreates_dropped_entity_tables() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，v14 实体表自愈用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        s.truncate_for_test().await.unwrap();
+        sqlx::query("DROP TABLE entity_relations")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE entities")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        drop(s);
+        let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        for obj in ["entities", "entity_relations", "idx_entity_relations_dst"] {
+            let n: i64 = if obj == "idx_entity_relations_dst" {
+                sqlx::query("SELECT COUNT(*) FROM pg_indexes WHERE indexname = $1")
+                    .bind(obj)
+                    .fetch_one(&s2.pool)
+                    .await
+                    .unwrap()
+                    .try_get(0)
+                    .unwrap()
+            } else {
+                sqlx::query("SELECT COUNT(*) FROM to_regclass($1)")
+                    .bind(obj)
+                    .fetch_one(&s2.pool)
+                    .await
+                    .unwrap()
+                    .try_get(0)
+                    .unwrap()
+            };
+            assert_eq!(n, 1, "自愈应补建 {obj}");
+        }
+        // 版本账不重记（v14 单行）
+        let recorded: i64 =
+            sqlx::query("SELECT COUNT(*) FROM schema_migrations WHERE version = $1")
+                .bind(14)
+                .fetch_one(&s2.pool)
+                .await
+                .unwrap()
+                .try_get(0)
+                .unwrap();
+        assert_eq!(recorded, 1, "自愈不得重记版本账");
+        // 补建后 DAO 可写（空表形态：实体幂等 + 关系写入 + 邻接读回）
+        let m = s2.add_memory(&nm("pg 实体自愈源")).await.unwrap();
+        let e = s2
+            .upsert_entity("Healed", "personal:hjx", None)
+            .await
+            .unwrap();
+        let e2 = s2
+            .upsert_entity("Entity", "personal:hjx", None)
+            .await
+            .unwrap();
+        s2.insert_relation(&e, &e2, "测试", &m.id, "personal:hjx")
+            .await
+            .unwrap();
+        let got = s2
+            .relations_from_entities("personal:hjx", std::slice::from_ref(&e), 1)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0].src_id.as_str(), got[0].dst_id.as_str()),
+            (e.as_str(), e2.as_str())
         );
     }
 
@@ -7521,7 +8293,7 @@ mod dual_tests {
         }
         let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
             .await
-            .expect("空库 connect 应建全链 v1..v12");
+            .expect("空库 connect 应建全链 v1..v12/v14（v13 为并行里程碑预留号）");
         let versions: Vec<i64> =
             sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&s.pool)
@@ -7532,11 +8304,12 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14],
             "逐版记账（v7 = gen_cache；v8 = users；v9 = pg_search 索引——\
              tantivy 逃生舱跳过 DDL 但照记 9，R-M16-1；v10 = transcripts \
              owner 列，M18；v11 = memory_edges 边表，M21；v12 = project_team \
-             归属表，M44）"
+             归属表，M44；v14 = 实体图谱两表，M46——v13 为并行里程碑 \
+             M46-handoff 的 handoffs 预留号，本链跳号）"
         );
         let m = s.add_memory(&nm("全链迁移后的首条记忆")).await.unwrap();
         s.upsert_vector(&m.id, 2, &[0.99, 0.1]).await.unwrap();
@@ -8253,8 +9026,8 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            (1..=SCHEMA_VERSION).collect::<Vec<_>>(),
-            "自愈不得改写版本账"
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14],
+            "自愈不得改写版本账（v13 为并行里程碑 M46-handoff 预留号，本链跳号）"
         );
     }
 
@@ -8317,8 +9090,8 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            (1..=SCHEMA_VERSION).collect::<Vec<_>>(),
-            "自愈不得改写版本账"
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14],
+            "自愈不得改写版本账（v13 为并行里程碑 M46-handoff 预留号，本链跳号）"
         );
     }
 

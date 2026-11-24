@@ -66,13 +66,22 @@
 //! 跳过）+ 同形防重三路后，携等价簇信号（其它项目近余弦记忆，仅判定
 //! 输入零写入）交泛化判定器，org_level 且高置信 → `team:<name>` 双活
 //! 泛化（sources = 候选 + 簇成员各一条 `lt:generalize:` 指针）；低置信
-//! → pending；不泛化 → `gv:` memo。
+//! → pending；不泛化 → `gv:` memo。实体级（entity pass，M46，spec
+//! 2026-11-24 实体图谱，dream 序列 link 之后同轮）：水位（`ent:o:<owner>`
+//! 逐 owner）驱动的新 **active** 记忆三元组抽取——LLM 逐条抽 `实体-谓词-实体`（prompt
+//! 约束：实体名规范化小写、短谓词、空数组正常、每记忆 8 实体上限；
+//! M17 清洗纪律：坏 JSON 计数跳过、超长截断、悬空/自环剔除），经
+//! `upsert_entity`（(scope, 归一名) 幂等合并）+ `insert_relation`（四元
+//! 主键幂等 + 溯源记忆）落实体-关系图（Mem0 方式，lingtai 加溯源与
+//! scope 纪律；`enabled=false` 缺省整体 skip——逐记忆 LLM 成本闸门，
+//! 见 entity 模块文档）。
 //! 调度（周期触发）在 lingtai-serve 的 dream_sched。
 
 pub mod audit;
 pub mod audit_write;
 pub mod decay;
 pub mod encode;
+pub mod entity;
 pub mod link;
 pub mod merge;
 pub mod profile;
@@ -83,6 +92,7 @@ pub use audit::{AUDIT_SYSTEM_PROMPT, AuditReport, audit_pass};
 pub use audit_write::{CROSS_CHECK_SYSTEM_PROMPT, Outcome, Verdict, cross_check};
 pub use decay::{DECAY_CURSOR_KEY, DecayReport, decay_pass};
 pub use encode::{ENCODE_SYSTEM_PROMPT, EncodeReport, encode_pass};
+pub use entity::{ENTITY_SYSTEM_PROMPT, EntityReport, entity_pass};
 pub use link::{LINK_SYSTEM_PROMPT, LinkReport, link_pass};
 pub use merge::{MERGE_SYSTEM_PROMPT, MergeReport, merge_pass};
 pub use profile::{PROFILE_SYSTEM_PROMPT, ProfileReport, profile_pass};

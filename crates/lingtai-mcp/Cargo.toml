@@ -22,3 +22,6 @@ tracing.workspace = true
 tempfile.workspace = true
 rusqlite.workspace = true
 wiremock = "0.6"
+# M47 A-1：direct 面 fail-open 测试的 warn 痕迹捕获（serve 测试 SharedBuf
+# 先例同款 fmt writer）
+tracing-subscriber.workspace = true
