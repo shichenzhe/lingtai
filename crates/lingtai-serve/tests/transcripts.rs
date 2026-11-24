@@ -14,7 +14,9 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
 use lingtai_core::Lingtai;
-use lingtai_core::model::{NewTranscript, TranscriptRecord};
+use lingtai_core::model::{
+    HandoffRecord, HandoffStatus, NewHandoff, NewTranscript, TranscriptRecord,
+};
 use lingtai_core::tpointer::content_hash16;
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_serve::auth::AuthIdentities;
@@ -564,6 +566,314 @@ async fn transcript_max_chars_clamps_and_marks_truncated() {
     .await;
     assert_eq!(body["content"].as_str().unwrap().chars().count(), 10);
     assert_eq!(body["truncated"], true);
+}
+
+// ---- M46 Task 5：handoff 窄放行（唯一既有安全面开孔） ----
+
+/// 建单体夹具（store 直建——交接单 REST 面由 handoffs.rs 覆盖，此处聚焦
+/// transcript_view 判权）：note 四键齐，session_refs 单项命中
+/// {machine, session}。from_machine 标注发起机（同工作位校验的合法形）。
+async fn seed_handoff(
+    lt: &Lingtai,
+    from: &str,
+    to: &str,
+    machine: &str,
+    session: &str,
+) -> HandoffRecord {
+    lt.store
+        .create_handoff(&NewHandoff {
+            from_user: from.into(),
+            from_machine: Some(machine.into()),
+            from_agent: Some("claude-code".into()),
+            to_user: to.into(),
+            to_machine: None,
+            to_agent: None,
+            note: serde_json::json!({
+                "state": "s", "decisions": "d", "next_steps": "n", "pitfalls": "p"
+            }),
+            docs: serde_json::json!([]),
+            memory_snapshots: serde_json::json!([]),
+            session_refs: serde_json::json!([{"machine": machine, "session_id": session}]),
+            parent_handoff_id: None,
+        })
+        .await
+        .unwrap()
+}
+
+/// M46 Task 5：handoff 窄放行——`owner == me` 不变式的 additive 例外。
+/// 活跃交接单（pending/accepted）to=请求者 且 from=行 owner 且
+/// session_refs 命中行的 {machine, session_id} → 放行（行 id 径与指针径
+/// 同款；M31 既有断言零漂移由既有用例锁定）。反：无单 404（行 id + 指针
+/// 双径）/ 局外人 404 / C3 跨 owner 单拒（单 from ≠ 行 owner）/ 非本人
+/// missing 不分层（防探测）/ done 收权 404；正：accepted 态放行、多单
+/// OR（第二张活跃单续命）、旧格式指针守卫 OR 窄放行（me/非 me 双形）、
+/// M14 Rewrite 会话键免疫（重捕获换行 id 后按键仍命中，exact/changed
+/// 双面探针）。
+#[tokio::test]
+async fn transcript_view_handoff_narrow_allowance() {
+    let data = DataDir::new();
+    let st = state_with(data.path());
+    let lt = Arc::clone(&st.lt);
+    let alice_content = "alice 的交接原文。";
+    let alice_row = upsert_owner(&lt, "alice", "mac-1", "s-h1", alice_content).await;
+    let carol_row = upsert_owner(&lt, "carol", "mac-2", "s-c1", "carol 的私有原文。").await;
+    let app = build_router_with_identities(
+        st,
+        Some(AuthIdentities::db_backed(
+            Some("tok-tr-m46-bootstrap".into()),
+            lt.clone(),
+        )),
+    );
+    let tok_alice = create_user_token(&app, "tok-tr-m46-bootstrap", "alice").await;
+    let tok_bob = create_user_token(&app, "tok-tr-m46-bootstrap", "bob").await;
+    let tok_carol = create_user_token(&app, "tok-tr-m46-bootstrap", "carol").await;
+    let alice_ptr = format!("lt:t:mac-1:s-h1:{}", content_hash16(alice_content));
+
+    // 反：无单 bob 直读 alice 行 → 404（owner==me 不变式，窄放行前基线）
+    let (status, body) = get(
+        &app,
+        &format!("/api/transcripts/{}", alice_row.id),
+        Some(&tok_bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    // 反（指针径同款）：bob 携 alice 会话指针 ?owner=alice → 404（防探测）
+    let (status, _) = get(
+        &app,
+        &format!("/api/transcripts/{}?owner=alice", enc(&alice_ptr)),
+        Some(&tok_bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "无单指针径应 404");
+    // 反（非本人 missing 不分层）：bob 携不存在会话的指针 → 404（非 200
+    // missing——无单者不得凭 missing/404 差异探测他人会话）；对照：alice
+    // 本人携同指针 → 200 missing（M31 语义零漂移）
+    let ghost_ptr = format!("lt:t:mac-1:s-none:{}", content_hash16("任意"));
+    let (status, _) = get(
+        &app,
+        &format!("/api/transcripts/{}?owner=alice", enc(&ghost_ptr)),
+        Some(&tok_bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "非本人 missing → 404 防探测");
+    let (status, body) = get(
+        &app,
+        &format!("/api/transcripts/{}?owner=alice", enc(&ghost_ptr)),
+        Some(&tok_alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "本人 missing 分层零漂移：{body}");
+    assert_eq!(body["status"], "missing", "{body}");
+
+    // 建：alice → bob 交接单引用 {mac-1, s-h1}
+    let h1 = seed_handoff(&lt, "alice", "bob", "mac-1", "s-h1").await;
+
+    // 正：bob 直读 alice 行 → 200 exact
+    let (status, body) = get(
+        &app,
+        &format!("/api/transcripts/{}", alice_row.id),
+        Some(&tok_bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "exact", "{body}");
+    assert_eq!(body["owner"], "alice", "{body}");
+    assert_eq!(body["content"], alice_content, "{body}");
+    // 正：bob 指针径 ?owner=alice → 200 exact（M31 语义 additive 例外）
+    let (status, body) = get(
+        &app,
+        &format!("/api/transcripts/{}?owner=alice", enc(&alice_ptr)),
+        Some(&tok_bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "exact", "{body}");
+    assert_eq!(body["content"], alice_content, "{body}");
+    // 正（旧格式指针双形）：bob 携 owner=alice（非 me 探针径）与
+    // owner=bob（me 路径 + 旧格式回表行 owner=alice → 行级守卫 OR 窄放
+    // 行）均 → 200 exact
+    let date = alice_row.at.split('T').next().unwrap_or("");
+    let legacy = format!("lt:t:{}:{}:{}", alice_row.machine, date, alice_row.id);
+    for owner in ["alice", "bob"] {
+        let (status, body) = get(
+            &app,
+            &format!("/api/transcripts/{}?owner={owner}", enc(&legacy)),
+            Some(&tok_bob),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "旧格式指针 owner={owner}：{body}");
+        assert_eq!(body["status"], "exact", "owner={owner}");
+    }
+
+    // 反（局外人）：carol 直读 alice 行 → 404（放行只授予单的 to_user）
+    let (status, _) = get(
+        &app,
+        &format!("/api/transcripts/{}", alice_row.id),
+        Some(&tok_carol),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "局外人 carol 应 404");
+
+    // 反（C3 不变式）：alice 建单引用 carol 会话（单 from=alice ≠ 行
+    // owner=carol）→ bob 下钻 404（行 id 径 + 指针径同拒）
+    let _ = seed_handoff(&lt, "alice", "bob", "mac-2", "s-c1").await;
+    let (status, _) = get(
+        &app,
+        &format!("/api/transcripts/{}", carol_row.id),
+        Some(&tok_bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "C3：单 from ≠ 行 owner 拒");
+    let carol_ptr = format!("lt:t:mac-2:s-c1:{}", content_hash16("carol 的私有原文。"));
+    let (status, _) = get(
+        &app,
+        &format!("/api/transcripts/{}?owner=carol", enc(&carol_ptr)),
+        Some(&tok_bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "C3 指针径同拒");
+
+    // 多单 OR：第二张活跃单引用同行；第一张 done 后仍 200（EXISTS OR）
+    let h2 = seed_handoff(&lt, "alice", "bob", "mac-1", "s-h1").await;
+    lt.store
+        .set_handoff_status(&h1.id, HandoffStatus::Accepted, "bob")
+        .await
+        .unwrap();
+    lt.store
+        .set_handoff_status(&h1.id, HandoffStatus::Done, "alice")
+        .await
+        .unwrap();
+    let (status, body) = get(
+        &app,
+        &format!("/api/transcripts/{}", alice_row.id),
+        Some(&tok_bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "第二张活跃单续命：{body}");
+
+    // M14 Rewrite 会话键免疫：alice 同 owner 同会话重捕获（先删后插换行
+    // id，旧行不在）→ 放行按键不按行 id 仍命中；exact/changed 双面探针
+    let v2_content = "alice 的交接原文 v2（重捕获）。";
+    let v2 = upsert_owner(&lt, "alice", "mac-1", "s-h1", v2_content).await;
+    assert_ne!(v2.id, alice_row.id, "重捕获换行 id");
+    let (status, body) = get(&app, &format!("/api/transcripts/{}", v2.id), Some(&tok_bob)).await;
+    assert_eq!(status, StatusCode::OK, "会话键免疫——新行按键命中：{body}");
+    assert_eq!(body["status"], "exact", "{body}");
+    let (status, _) = get(
+        &app,
+        &format!("/api/transcripts/{}", alice_row.id),
+        Some(&tok_bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "旧行已被替换，行 id 失效");
+    let stale_ptr = format!("lt:t:mac-1:s-h1:{}", content_hash16(alice_content));
+    let (status, body) = get(
+        &app,
+        &format!("/api/transcripts/{}?owner=alice", enc(&stale_ptr)),
+        Some(&tok_bob),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "旧哈希指针 → changed（窄放行探针在 changed 径同款）：{body}"
+    );
+    assert_eq!(body["status"], "changed", "{body}");
+    assert_eq!(body["content"], v2_content, "当前内容如实返回：{body}");
+    assert_eq!(body["id"], v2.id, "当前行（重捕获后的新 ULID）：{body}");
+    assert_eq!(
+        body["pointer_hash"],
+        content_hash16(alice_content),
+        "附带指针旧哈希：{body}"
+    );
+    let fresh_ptr = format!("lt:t:mac-1:s-h1:{}", content_hash16(v2_content));
+    let (status, body) = get(
+        &app,
+        &format!("/api/transcripts/{}?owner=alice", enc(&fresh_ptr)),
+        Some(&tok_bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "exact", "{body}");
+    assert_eq!(body["id"], v2.id, "{body}");
+
+    // accepted 态放行（活跃单含 accepted——h2 accept 后仍 200）
+    lt.store
+        .set_handoff_status(&h2.id, HandoffStatus::Accepted, "bob")
+        .await
+        .unwrap();
+    let (status, _) = get(&app, &format!("/api/transcripts/{}", v2.id), Some(&tok_bob)).await;
+    assert_eq!(status, StatusCode::OK, "accepted 态仍放行");
+    // done 收权：h2 → done 后 bob 直读 / 指针径 → 404（活跃单集不再含）
+    lt.store
+        .set_handoff_status(&h2.id, HandoffStatus::Done, "alice")
+        .await
+        .unwrap();
+    let (status, _) = get(&app, &format!("/api/transcripts/{}", v2.id), Some(&tok_bob)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "done 收权");
+    let (status, _) = get(
+        &app,
+        &format!("/api/transcripts/{}?owner=alice", enc(&fresh_ptr)),
+        Some(&tok_bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "done 收权指针径同收");
+}
+
+/// M46 Task 5 fail-closed：`handoff_reachable` 查询失败（Err）→ 按不放
+/// 行处理（404，服务端 warn）——注入面：直连 rusqlite drop handoffs 表
+/// （transcripts 表完好，get_transcript/resolve 照常可达；probe 查询报
+/// no such table）。故障态从严：拒绝合法请求而不放行越权读。
+#[tokio::test]
+async fn transcript_view_handoff_reachable_err_fail_closed() {
+    let data = DataDir::new();
+    let st = state_with(data.path());
+    let lt = Arc::clone(&st.lt);
+    let content = "alice 原文。";
+    let alice_row = upsert_owner(&lt, "alice", "mac-1", "s-err", content).await;
+    let app = build_router_with_identities(
+        st,
+        Some(AuthIdentities::db_backed(
+            Some("tok-tr-err-bootstrap".into()),
+            lt.clone(),
+        )),
+    );
+    let tok_bob = create_user_token(&app, "tok-tr-err-bootstrap", "bob").await;
+    let _ = seed_handoff(&lt, "alice", "bob", "mac-1", "s-err").await;
+    // 正向对照：单在场 → 200
+    let (status, body) = get(
+        &app,
+        &format!("/api/transcripts/{}", alice_row.id),
+        Some(&tok_bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "注入前放行：{body}");
+    // 注入 reachable Err：handoffs 表直 drop（store 连接独立的 WAL 读不
+    // 受影响，transcripts 读面照常）
+    {
+        let c = rusqlite::Connection::open(data.path().join("lingtai.db")).unwrap();
+        c.execute("DROP TABLE handoffs", []).unwrap();
+    }
+    // 行仍可读（get_transcript 不涉 handoffs）但 probe Err → fail-closed 404
+    let (status, body) = get(
+        &app,
+        &format!("/api/transcripts/{}", alice_row.id),
+        Some(&tok_bob),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "reachable Err 按不放行：{body}"
+    );
+    let ptr = format!("lt:t:mac-1:s-err:{}", content_hash16(content));
+    let (status, _) = get(
+        &app,
+        &format!("/api/transcripts/{}?owner=alice", enc(&ptr)),
+        Some(&tok_bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "指针径 fail-closed 同款");
 }
 
 // ---- M35（devpipeline Task 2 评审 F7）：capture 可选 at 的 REST wire ----

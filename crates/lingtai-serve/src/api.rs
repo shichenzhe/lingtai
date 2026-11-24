@@ -1423,6 +1423,41 @@ fn transcript_not_found(id: &str) -> Response {
         .into_response()
 }
 
+/// M46 Task 5 窄放行探针（fail-closed）：活跃交接单（pending/accepted）
+/// `to_user = me` 且 `from_user = row_owner` 且 `session_refs` 命中行的
+/// `{machine, session_id}` → true。这是 `owner == me` 租户不变式的唯一
+/// additive 例外（交接通道的判权原语——行 id 径与指针径同款消费）。
+/// store 查询失败（Err）→ warn + false：**按不放行处理**——安全面开孔
+/// 从窄，故障态宁可拒绝合法请求也不放行越权读（404 与无行同文案，不
+/// 泄漏故障成因）。
+async fn handoff_grants_transcript(
+    st: &Arc<AppState>,
+    me: &str,
+    row_owner: &str,
+    machine: &str,
+    session_id: &str,
+) -> bool {
+    match st
+        .lt
+        .store
+        .handoff_reachable(me, row_owner, machine, session_id)
+        .await
+    {
+        Ok(hit) => hit,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                me,
+                row_owner,
+                machine,
+                session_id,
+                "handoff_reachable 查询失败，按不放行处理（fail-closed）"
+            );
+            false
+        }
+    }
+}
+
 /// `GET /api/transcripts/{id}`（M31，spec §A4-1）：Agent 回溯 T0 原文——
 /// `:id` 双语义：
 ///
@@ -1438,6 +1473,21 @@ fn transcript_not_found(id: &str) -> Response {
 ///   再叠**行级守卫**：Exact/Changed 的在场行 owner 必须 == 请求者
 ///   （resolve_pointer 的旧格式/残形回落按行 id 回表不做 owner 过滤——
 ///   T1 audit 级合同；租户收口在端点层，不过 → 404 与无行同义）。
+///
+/// M46 Task 5 窄放行（唯一既有安全面开孔）：以上 `owner == me` 门的
+/// **additive 例外**——活跃交接单（pending/accepted）to=请求者 且
+/// from=行 owner 且 session_refs 命中行的 `{machine, session_id}`
+/// （[`StoreBackend::handoff_reachable`]）→ 放行，行 id 径与指针径同款：
+///
+/// - 行 id 径：`row.owner == me || handoff_reachable(me, row.owner,
+///   row.machine, row.session_id)`（探针 Err → 不放行 fail-closed）；
+/// - 指针径：非本人 owner 的早退 404 改为**解析后探针**——先 resolve
+///   拿行的实值（machine/session_id/owner），探针通过则继续三态流程；
+///   行级守卫同扩 `OR reachable`（row_owner 实参 = 行的 owner——旧格式
+///   回表行跨 owner 时以行实值为准，交接单 from_user 必须对位行主）；
+///   **missing 分层仍仅限本人 owner**——非本人 owner 解析无行 → 404
+///   （防探测不变式：无单者不得凭 missing/404 差异探测他人会话，探针
+///   失败/不通过对 exact/changed/missing 一律既有 404 文案）。
 ///
 /// 授权面 = 已认证全局门（`/api/l0` 同款：中间件 401 已拒未认证；无鉴权
 /// 模式直通）。owner 口径沿 M18 身份链（token 用户名；未鉴权/无鉴权模式
@@ -1471,49 +1521,84 @@ async fn transcript_view(
             )
                 .into_response();
         };
-        if ptr_owner != me {
-            return transcript_not_found(&id);
-        }
         return match resolve_pointer(&*st.lt.store, &id, ptr_owner).await {
-            // 行级守卫（T2 评审 Major-1）：resolve_pointer 的旧格式/残形
-            // 回落按末段行 id 回表**不做 owner 过滤**（T1 audit 级合同，
-            // core 侧不改）——端点层的租户收口在此： Exact/Changed 的
-            // 在场行 owner 必须 == 请求者，不过 → 404 与无行同文案同码
-            //（新格式 Changed 经 latest_transcript_for 本就 owner 范围，
-            // 守卫为防御纵深——core 解析面漂移时端点不裸奔）
-            Ok(PointerResolution::Exact(row)) if row.owner == me => (
-                StatusCode::OK,
-                Json(TranscriptDto::of_row("exact", &row, max_chars)),
-            )
-                .into_response(),
+            // 行级守卫（T2 评审 Major-1）+ M46 窄放行：resolve_pointer 的
+            // 旧格式/残形回落按末段行 id 回表**不做 owner 过滤**（T1 audit
+            // 级合同，core 侧不改）——端点层的租户收口在此：Exact/Changed
+            // 的在场行 owner 必须 == 请求者，或活跃交接单会话键命中
+            // （row_owner 实参 = 行的 owner：交接单 from_user 必须对位
+            // 行主）——不过 → 404 与无行同文案同码
+            Ok(PointerResolution::Exact(row)) => {
+                if row.owner == me
+                    || handoff_grants_transcript(
+                        &st,
+                        &me,
+                        &row.owner,
+                        &row.machine,
+                        &row.session_id,
+                    )
+                    .await
+                {
+                    (
+                        StatusCode::OK,
+                        Json(TranscriptDto::of_row("exact", &row, max_chars)),
+                    )
+                        .into_response()
+                } else {
+                    transcript_not_found(&id)
+                }
+            }
             Ok(PointerResolution::Changed {
                 current,
                 pointer_hash,
-            }) if current.owner == me => {
-                let mut dto = TranscriptDto::of_row("changed", &current, max_chars);
-                dto.pointer_hash = Some(pointer_hash);
-                (StatusCode::OK, Json(dto)).into_response()
+            }) => {
+                if current.owner == me
+                    || handoff_grants_transcript(
+                        &st,
+                        &me,
+                        &current.owner,
+                        &current.machine,
+                        &current.session_id,
+                    )
+                    .await
+                {
+                    let mut dto = TranscriptDto::of_row("changed", &current, max_chars);
+                    dto.pointer_hash = Some(pointer_hash);
+                    (StatusCode::OK, Json(dto)).into_response()
+                } else {
+                    transcript_not_found(&id)
+                }
             }
-            // 在场行 owner 非本人（旧格式/残形回落的跨租户行）：同 404
-            Ok(PointerResolution::Exact(_) | PointerResolution::Changed { .. }) => {
-                transcript_not_found(&id)
-            }
-            // 指针解析无行：端点可达、内容缺席——200 missing（非 404）
-            Ok(PointerResolution::Missing) => {
+            // 指针解析无行：端点可达、内容缺席——200 missing（非 404）。
+            // **missing 分层仅限本人 owner**（R-M31-3 语义零漂移）：非本人
+            // owner 落 404 同义（防探测——解析无行即无 machine/session_id
+            // 可探针，无单者不得凭 missing/404 差异探测他人会话）
+            Ok(PointerResolution::Missing) if ptr_owner == me => {
                 (StatusCode::OK, Json(TranscriptDto::missing())).into_response()
             }
+            // 他人 owner + 解析无行 / 探针不通过的跨租户行：同 404
+            Ok(_) => transcript_not_found(&id),
             Err(e) => error_response(e),
         };
     }
-    // 行 id 路径：直读 + 行 owner 门（match guard 不过 → 落 404 分支：
-    // 他人行与无行同文案同码，不区分不泄漏）
+    // 行 id 路径：直读 + 行 owner 门（M46 窄放行 OR 活跃交接单会话键命中
+    // ——guard 不过 → 落 404 分支：他人行与无行同文案同码，不区分不泄漏）
     match st.lt.store.get_transcript(&id).await {
-        Ok(Some(row)) if row.owner == me => (
-            StatusCode::OK,
-            Json(TranscriptDto::of_row("exact", &row, max_chars)),
-        )
-            .into_response(),
-        Ok(_) => transcript_not_found(&id),
+        Ok(Some(row)) => {
+            if row.owner == me
+                || handoff_grants_transcript(&st, &me, &row.owner, &row.machine, &row.session_id)
+                    .await
+            {
+                (
+                    StatusCode::OK,
+                    Json(TranscriptDto::of_row("exact", &row, max_chars)),
+                )
+                    .into_response()
+            } else {
+                transcript_not_found(&id)
+            }
+        }
+        Ok(None) => transcript_not_found(&id),
         Err(e) => error_response(e),
     }
 }
