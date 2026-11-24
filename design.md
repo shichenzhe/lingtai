@@ -2,7 +2,7 @@
 
 > **本文档定位**：M1→M28 二十八个里程碑落地后的**实现现状全景**（截至 2026-11-21）。历史演进与逐项裁决见 `docs/superpowers/specs/2026-11-15-agent-memory-hub-design.md`（权威 spec，含 §12.1–12.24 各里程碑修订）与 `.superpowers/sdd/*/progress.md`（SDD 账本）；本文档回答"系统现在长什么样、怎么部署怎么用、哪些边界是冻结的"。
 >
-> **快速数字**：5 个 crate + 1 个集成目录；10 张核心表 + 向量表 + 边表 + PG 侧 bm25 索引（migrations v1..v12，M44 增 project_team 入计）；REST 23 API 路由 + 20 UI 路由 + MCP 5 工具；CLI 13 个顶层子命令（config 另含 3 个子命令）；dream 8 个 pass；图引擎适配层 3 实现（Relational / AGE / Neo4j）；1116 个测试通过（37 suites + examples 39）/ 10 个验收脚本全绿。
+> **快速数字**：6 个 crate（M44 并行线增 lingtai-ingest）+ 1 个集成目录；10 张核心表 + 向量表 + 边表 + PG 侧 bm25 索引（migrations v1..v12，M44 增 project_team 入计）；REST 23 API 路由 + 22 UI 路由 + MCP 5 工具；CLI 14 个顶层子命令（config 另含 3 个子命令，M44 并行线增 import）；dream 8 个 pass；图引擎适配层 3 实现（Relational / AGE / Neo4j）；1085 个测试通过（41 suites，cargo test --workspace 2026-11-24 实跑口径）/ 11 个验收脚本全绿。
 
 ---
 
