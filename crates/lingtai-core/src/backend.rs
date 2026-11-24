@@ -1128,7 +1128,9 @@ pub trait StoreBackend: Send + Sync {
     /// （pending/accepted）满足 `to_user = to_user` 且
     /// `from_user = row_owner` 且 `session_refs` 中某项的
     /// `{machine, session_id}` 与入参命中 → true。单条 EXISTS 谓词，
-    /// 只读无副作用。
+    /// 只读无副作用。`session_refs` 形态脏行（历史脏数据：整列非数组 /
+    /// 数组内混入非对象元素）按不命中计（→ false，不报错）——两后端
+    /// 防御谓词对称（R-M46-3-2；合法行元素全为对象，行为零变更）。
     async fn handoff_reachable(
         &self,
         to_user: &str,

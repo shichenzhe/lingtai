@@ -64,7 +64,8 @@ use lingtai_core::backend::{Role, ScopeSel, ScopeView, TimeRange};
 use lingtai_core::graph::SubGraph;
 use lingtai_core::index::MemFilter;
 use lingtai_core::model::{
-    CoreError, Memory, MemoryStatus, MemoryType, NewMemory, TranscriptRecord,
+    CoreError, HandoffRecord, HandoffStatus, Memory, MemoryStatus, MemoryType, NewHandoff,
+    NewMemory, TranscriptRecord,
 };
 use lingtai_core::tpointer::{PointerResolution, resolve_pointer};
 use lingtai_dream::encode::{DEFAULT_OWNER, truncate_chars};
@@ -100,6 +101,12 @@ pub fn router() -> Router<Arc<AppState>> {
         // M31（spec §A4-1）：T0 回溯读端点——`:id` 双语义（ULID 行 id 直读
         // / URL 编码 `lt:t:` 指针串，owner 门 M18 身份链口径）
         .route("/api/transcripts/{id}", get(transcript_view))
+        // M46（spec handoffs）：交接单 REST 面——建单（from_user 强制 =
+        // 请求者）/ 列表（direction + status 过滤，超管全量）/ 详情
+        // （from/to/超管可读，越权 404 同义）。状态机转移端点与
+        // handoff.* 审计事件由 Task 4 统一接。
+        .route("/api/handoffs", post(handoff_create).get(handoff_list))
+        .route("/api/handoffs/{id}", get(handoff_detail))
         // M9-T2：scope ACL 管理端点（仅超管，v1 简化裁定）
         .route("/api/acl", get(acl_list))
         .route(
@@ -144,9 +151,21 @@ pub(crate) async fn storage_header_mw(
 /// anyhow 错误 → (状态码, JSON body)。UI 复用同一映射。
 /// - `CoreError::Invalid`（调用方输入问题）→ 400，`NotFound` → 404；
 /// - tantivy 查询语法错误（用户 q 非法，如 `"` 或裸 `AND`）→ 400；
+/// - rusqlite 行转换失败（`FromSqlConversionFailure`）内芯的 CoreError
+///   同表映射（R-M46-3-1 二次探——见 [`rusqlite_conv_core_error`]）；
 /// - 其余 → 500：body 只给通用文案（细节记入服务端日志，不向客户端外泄）。
 pub(crate) fn error_response(e: anyhow::Error) -> Response {
-    let (status, msg) = match e.downcast_ref::<CoreError>() {
+    // R-M46-3-1（F2 收口）：主 downcast 未命中时对 rusqlite 行转换失败
+    // 外壳做二次探——sqlite 行读面把数据损坏包成
+    // `rusqlite::Error::FromSqlConversionFailure(_, _, Box<dyn Error>)`
+    // （sqlite.rs `from_sql_conv`），anyhow 主 downcast 只见 rusqlite 外壳
+    // 不见内芯。命中 → 与主路径同表映射（handoff 读面损坏 JSON → 400
+    // 而非 500；row_to_memory tags/sources 同形态受益）；未命中 → 原样
+    // 落回默认 500 臂（存量行为零变更）。
+    let core = e
+        .downcast_ref::<CoreError>()
+        .or_else(|| rusqlite_conv_core_error(&e));
+    let (status, msg) = match core {
         Some(CoreError::Invalid(m)) => (StatusCode::BAD_REQUEST, m.clone()),
         Some(CoreError::NotFound(m)) => (StatusCode::NOT_FOUND, m.clone()),
         // 状态机拒绝（archived 守卫，T-C4）：store 层原子判负的过期/非法写
@@ -163,6 +182,19 @@ pub(crate) fn error_response(e: anyhow::Error) -> Response {
         }
     };
     (status, Json(serde_json::json!({ "error": msg }))).into_response()
+}
+
+/// `rusqlite::Error::FromSqlConversionFailure` 内芯的 CoreError 二次探
+/// （R-M46-3-1）：外壳类型是 rusqlite::Error 时向内一层（`Box<dyn Error>`
+/// 的 [`std::error::Error::downcast_ref`]）。仅行转换失败面（损坏 JSON
+/// / 坏枚举值——sqlite.rs `from_sql_conv` 的唯一打包口）可达。
+fn rusqlite_conv_core_error(e: &anyhow::Error) -> Option<&CoreError> {
+    match e.downcast_ref::<rusqlite::Error>() {
+        Some(rusqlite::Error::FromSqlConversionFailure(_, _, inner)) => {
+            inner.downcast_ref::<CoreError>()
+        }
+        _ => None,
+    }
 }
 
 /// 构造请求授权门（M9-T3）：无鉴权态信任放行；有身份取一次 ACL 快照
@@ -1474,6 +1506,289 @@ async fn transcript_view(
         )
             .into_response(),
         Ok(_) => transcript_not_found(&id),
+        Err(e) => error_response(e),
+    }
+}
+
+// ---- M46：交接单 REST 面（建单/列表/详情；状态机转移端点由 Task 4 接） ----
+
+/// 交接单 wire 形态（M46）：`HandoffRecord` → JSON。note/docs/
+/// memory_snapshots/session_refs 是透传 JSON 值（store 原样往返），
+/// 静态 struct 反而失真——组装式 `serde_json::Value`（`TranscriptDto`
+/// 的组合同先例）。两个变体：
+/// - [`HandoffDto::of_record`] 详情全量（docs/memory_snapshots 原文整附）
+///   ——Task 4 状态机转移响应同款消费；
+/// - [`HandoffDto::of_record_list`] 列表瘦身——docs/memory_snapshots
+///   全文不出现，以 `docs_count`/`memory_count` 计数键替代（列表面不拖
+///   全文；断言面 `body`/`content` 键随数组整体缺席）。
+pub(crate) struct HandoffDto;
+
+/// 计数键（列表瘦身）：JSON 数组的元素数；非数组形态（脏行防御）计 0。
+fn json_len(v: &serde_json::Value) -> usize {
+    v.as_array().map_or(0, Vec::len)
+}
+
+impl HandoffDto {
+    /// 两变体公共字段（身份四元组 + note/session_refs 透传 + 状态机
+    /// 时间戳；docs/memory_snapshots 由变体各自决定全文或计数）。
+    fn base(r: &HandoffRecord) -> serde_json::Value {
+        serde_json::json!({
+            "id": r.id,
+            "from_user": r.from_user,
+            "from_machine": r.from_machine,
+            "from_agent": r.from_agent,
+            "to_user": r.to_user,
+            "to_machine": r.to_machine,
+            "to_agent": r.to_agent,
+            "note": r.note,
+            "session_refs": r.session_refs,
+            "parent_handoff_id": r.parent_handoff_id,
+            "status": r.status.as_str(),
+            "created_at": r.created_at,
+            "accepted_at": r.accepted_at,
+            "closed_at": r.closed_at,
+        })
+    }
+
+    /// 详情全量（M46）：docs/memory_snapshots 原文整附。`declined`
+    /// additive 键由 [`handoff_detail`] 自 events 回查后注入（建单/转移
+    /// 响应不附——Task 4 的响应形态自理）。
+    pub(crate) fn of_record(r: &HandoffRecord) -> serde_json::Value {
+        let mut v = Self::base(r);
+        v["docs"] = r.docs.clone();
+        v["memory_snapshots"] = r.memory_snapshots.clone();
+        v
+    }
+
+    /// 列表瘦身变体（M46）：docs/memory_snapshots 数组整体缺席，
+    /// `docs_count`/`memory_count` 计数键替代。
+    pub(crate) fn of_record_list(r: &HandoffRecord) -> serde_json::Value {
+        let mut v = Self::base(r);
+        v["docs_count"] = serde_json::json!(json_len(&r.docs));
+        v["memory_count"] = serde_json::json!(json_len(&r.memory_snapshots));
+        v
+    }
+}
+
+/// 404（无行 / 越权同文案同码，M18 行级口径——越权 ≠ 不存在，存在性
+/// 不泄露；transcript_not_found 先例）。
+fn handoff_not_found(id: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({ "error": format!("handoff {id} not found") })),
+    )
+        .into_response()
+}
+
+/// 详情 `declined` additive 键的事件 kind（M46）：Task 4 状态机端点
+/// 拒收时落库（本 task 只读回查——事件未落 → 响应键 null）。
+const HANDOFF_DECLINED_EVENT: &str = "handoff.declined";
+
+/// `handoff.declined` 回查窗口（[`StoreBackend::list_events_by_kind`]
+/// 限窗，新→旧扫描）：store 无按 payload.id 的窄查询，加一个需动两
+/// 后端+等价套——复用按 kind 的既有读取面是简者（200 条窗口对拒收
+/// 事件密度是宽裕上限，首条 payload.id 命中即该单最近一次拒收）。
+const HANDOFF_DECLINED_SCAN: u32 = 200;
+
+/// 最近一条该单的拒收事件 → `{reason, at}`（M46 详情 additive 键）：
+/// events 表按 kind 取最近 [`HANDOFF_DECLINED_SCAN`] 条
+/// （`at DESC, id ASC`），首个 `payload.id == 单 id` 的事件（各单只看
+/// 自己的；kind 不同 / payload.id 不同的事件不入）。payload 缺 reason
+/// 键的历史事件按缺键容忍（reason → null）。
+async fn handoff_declined(
+    st: &Arc<AppState>,
+    id: &str,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let events = st
+        .lt
+        .store
+        .list_events_by_kind(HANDOFF_DECLINED_EVENT, HANDOFF_DECLINED_SCAN)
+        .await?;
+    Ok(events
+        .into_iter()
+        .find(|ev| ev.payload.get("id").and_then(serde_json::Value::as_str) == Some(id))
+        .map(|ev| {
+            serde_json::json!({
+                "reason": ev
+                    .payload
+                    .get("reason")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
+                "at": ev.at,
+            })
+        }))
+}
+
+/// POST /api/handoffs 建单入参（M46）：`from_user` **不在形态里**——
+/// 服务端强制 = 请求者（capture 的 owner 忽略先例：body 同名字段静默
+/// 忽略，客户端不可声明租户）；`from_machine`/`from_agent` 由 body
+/// 显式给（发起侧机器/代理标注是客户端自述，服务端不自动填）。四个
+/// JSON 列缺位 → Null → store 写入校验拒绝（[`CoreError::Invalid`] →
+/// 400，文案指路）；`to_user` 缺位 → 空串 → store 身份非空校验拒
+/// （400，错误形态统一走 [`error_response`] JSON）。
+#[derive(Deserialize)]
+struct HandoffCreateRequest {
+    #[serde(default)]
+    from_machine: Option<String>,
+    #[serde(default)]
+    from_agent: Option<String>,
+    #[serde(default)]
+    to_user: Option<String>,
+    #[serde(default)]
+    to_machine: Option<String>,
+    #[serde(default)]
+    to_agent: Option<String>,
+    #[serde(default)]
+    note: serde_json::Value,
+    #[serde(default)]
+    docs: serde_json::Value,
+    #[serde(default)]
+    memory_snapshots: serde_json::Value,
+    #[serde(default)]
+    session_refs: serde_json::Value,
+    /// 续交链父单（悬空引用 store 建单面拒绝 → 400）。
+    #[serde(default)]
+    parent_handoff_id: Option<String>,
+}
+
+/// `POST /api/handoffs`（M46）：建交接单。身份沿 M18 身份链
+/// （token 用户名；未鉴权/无鉴权模式恒 [`DEFAULT_OWNER`]，与
+/// transcript_view 同源）；from_user 强制 = 请求者。store 写入校验
+/// （同工作位 / note 四键齐 / docs 与 session_refs 形态 / parent 在场）
+/// 未过 → [`CoreError::Invalid`] → 400。审计事件 `handoff.created` 由
+/// Task 4 统一接（本端点不落事件）。201 + 详情全量 DTO。
+async fn handoff_create(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Json(req): Json<HandoffCreateRequest>,
+) -> Response {
+    let me = auth
+        .map(|e| e.0.user)
+        .unwrap_or_else(|| DEFAULT_OWNER.to_string());
+    let nh = NewHandoff {
+        from_user: me,
+        from_machine: req.from_machine,
+        from_agent: req.from_agent,
+        to_user: req.to_user.unwrap_or_default(),
+        to_machine: req.to_machine,
+        to_agent: req.to_agent,
+        note: req.note,
+        docs: req.docs,
+        memory_snapshots: req.memory_snapshots,
+        session_refs: req.session_refs,
+        parent_handoff_id: req.parent_handoff_id,
+    };
+    match st.lt.store.create_handoff(&nh).await {
+        Ok(rec) => (StatusCode::CREATED, Json(HandoffDto::of_record(&rec))).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// GET /api/handoffs 查询参数（M46）。
+#[derive(Deserialize)]
+struct HandoffListQuery {
+    /// `in`（收件箱，to_user=me）/ `out`（发件箱，from_user=me）/
+    /// `all`（两向并集，缺省）——非法值 store 校验拒（400）；超管全量
+    /// 形态下无方向过滤（list_handoffs_all 无 user 维度）。
+    #[serde(default)]
+    direction: Option<String>,
+    /// 逗号分隔多值状态过滤（缺省 `pending,accepted`——两态是"在手
+    /// 工作集"的口径；done/cancelled 要显式要）。未知值 → 400。
+    #[serde(default)]
+    status: Option<String>,
+}
+
+/// `?status=` 逗号多值解析（M46）：缺省/空值 → `pending,accepted`；
+/// 空白段跳过；未知值 → [`CoreError::Invalid`]（400，四态白名单指路）。
+fn parse_handoff_statuses(spec: Option<&str>) -> Result<Vec<HandoffStatus>, CoreError> {
+    let Some(spec) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(vec![HandoffStatus::Pending, HandoffStatus::Accepted]);
+    };
+    spec.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            HandoffStatus::parse(s).ok_or_else(|| {
+                CoreError::Invalid(format!(
+                    "status {s:?} 非法（pending | accepted | done | cancelled，逗号分隔多值）"
+                ))
+            })
+        })
+        .collect()
+}
+
+/// `GET /api/handoffs`（M46）：交接单列表。**己方单** = `from_user==me
+/// OR to_user==me`（direction 过滤方向；缺省 all）；**超管**
+/// （[`AuthContext`] 的 `is_super`——users 面先例，DB `is_admin` 进身份
+/// 时已归一）走 `list_handoffs_all` 全量（direction 无意义不参与）；
+/// 无鉴权信任态同超管全量（`management_denied` 的 None 放行同源）。
+/// 响应 = 瘦身 DTO 数组（[`HandoffDto::of_record_list`]——全文以计数键
+/// 替代），确定性排序 `created_at DESC, id ASC`（store 面）。
+async fn handoff_list(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Query(q): Query<HandoffListQuery>,
+) -> Response {
+    let statuses = match parse_handoff_statuses(q.status.as_deref()) {
+        Ok(s) => s,
+        Err(e) => return error_response(anyhow::Error::new(e)),
+    };
+    let direction = q
+        .direction
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("all");
+    let result = match auth.as_deref() {
+        // 无鉴权信任态 / 超管 → 全量（DAO 无 user 维度，direction 不参与）
+        None | Some(AuthContext { is_super: true, .. }) => {
+            st.lt.store.list_handoffs_all(&statuses).await
+        }
+        Some(ctx) => {
+            st.lt
+                .store
+                .list_handoffs(&ctx.user, direction, &statuses)
+                .await
+        }
+    };
+    match result {
+        Ok(rows) => {
+            let dtos: Vec<serde_json::Value> =
+                rows.iter().map(HandoffDto::of_record_list).collect();
+            (StatusCode::OK, Json(dtos)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// `GET /api/handoffs/{id}`（M46）：交接单详情。**from/to/超管可读**
+/// （`from_user==me OR to_user==me OR is_super`；无鉴权信任态同超管）；
+/// 越权 404 与无行同文案同码（存在性不泄露，transcript_not_found 先例
+/// ——M18 行级口径）。响应 = 全量 DTO（[`HandoffDto::of_record`]，docs/
+/// memory_snapshots 原文整附）+ additive 键 `declined`：自 events 回查
+/// 最近一条 `handoff.declined` 且 payload.id==该单的事件（`{reason, at}`
+/// 或 null——见 [`handoff_declined`]）。读面损坏 JSON（历史脏行）→
+/// [`CoreError::Invalid`] → 400（R-M46-3-1 二次探）。
+async fn handoff_detail(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path(id): Path<String>,
+) -> Response {
+    let (me, is_super) = match auth {
+        Some(Extension(ctx)) => (ctx.user, ctx.is_super),
+        None => (DEFAULT_OWNER.to_string(), true),
+    };
+    match st.lt.store.get_handoff(&id).await {
+        Ok(Some(rec)) if is_super || rec.from_user == me || rec.to_user == me => {
+            let mut dto = HandoffDto::of_record(&rec);
+            match handoff_declined(&st, &id).await {
+                Ok(d) => dto["declined"] = d.unwrap_or(serde_json::Value::Null),
+                Err(e) => return error_response(e),
+            }
+            (StatusCode::OK, Json(dto)).into_response()
+        }
+        // 无行 / 越权（from/to/超管门槛不过）→ 同 404，不区分不泄漏
+        Ok(_) => handoff_not_found(&id),
         Err(e) => error_response(e),
     }
 }

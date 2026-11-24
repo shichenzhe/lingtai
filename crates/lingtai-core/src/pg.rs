@@ -3132,7 +3132,12 @@ impl StoreBackend for PgStore {
     /// 活跃单（pending/accepted）to_user/from_user 与入参对位且
     /// session_refs 某项 `{machine, session_id}` 命中。JSON 列 TEXT 存，
     /// `::jsonb` 转换仅在查询内（brief 给定的 `jsonb_array_elements` SQL
-    /// ——sqlite json_each 的 PG 等价）。
+    /// ——sqlite json_each 的 PG 等价）。脏行防御（R-M46-3-2，与 sqlite
+    /// 的 `je.type` 守卫对称）：`jsonb_typeof(je.value)='object'` 谓词
+    /// 把非对象元素挡在 `->>` 提取之外；外层 CASE 守卫整列**非数组**
+    /// 的脏行（`jsonb_array_elements` 原样会报 cannot extract——CASE 作
+    /// 函数实参求值序确定，WHERE 项序不保证；非数组 → NULL 实参 → 空集
+    /// → false）。
     async fn handoff_reachable(
         &self,
         to_user: &str,
@@ -3145,8 +3150,11 @@ impl StoreBackend for PgStore {
                SELECT 1 FROM handoffs h
                WHERE h.status IN ('pending', 'accepted')
                  AND h.to_user = $1 AND h.from_user = $2
-                 AND EXISTS (SELECT 1 FROM jsonb_array_elements(h.session_refs::jsonb) je
-                             WHERE je->>'machine' = $3 AND je->>'session_id' = $4)
+                 AND EXISTS (SELECT 1 FROM jsonb_array_elements(
+                               CASE WHEN jsonb_typeof(h.session_refs::jsonb) = 'array'
+                                    THEN h.session_refs::jsonb END) je
+                             WHERE jsonb_typeof(je.value) = 'object'
+                               AND je->>'machine' = $3 AND je->>'session_id' = $4)
              )",
         )
         .bind(to_user)

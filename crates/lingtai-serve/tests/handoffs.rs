@@ -1,0 +1,528 @@
+//! M46 Task 3 交接单 REST 面集成测试（oneshot 驱动真实 router；tempdir
+//! 作 data_dir；身份源 = bootstrap 超管 + users 表，common::authed_test_app
+//! 生产形态；建号沿 acl.rs `create_user_via_api` 先例——生产同一条链路）。
+//!
+//! 覆盖：
+//! - POST /api/handoffs：201 + 全量 DTO（id/status=pending/from=请求者）；
+//!   body 同名字段 from_user 忽略（capture 的 owner 忽略先例——客户端
+//!   不可声明租户）；同工作位 400；缺 to_user / note 缺键 400（store
+//!   写入校验 CoreError::Invalid → 400）。
+//! - GET /api/handoffs：direction（in/out/all，缺省 all）+ status（逗号
+//!   多值，缺省 pending,accepted）过滤；非法值 400；非超管只看己方
+//!   （from==me OR to==me）；超管全量（AuthContext.is_super，users 面
+//!   先例）；无鉴权信任态全量（management_denied 的 None 放行同源）；
+//!   列表瘦身（docs/memory_snapshots 全文不出现——docs_count/
+//!   memory_count 计数键替代）。
+//! - GET /api/handoffs/{id}：from/to/超管可读；越权 404 与无行同码同
+//!   文案（存在性不泄露——transcript_not_found 先例）；详情全量（docs/
+//!   memory_snapshots 原文）+ additive 键 `declined`（events 表回查最近
+//!   一条 kind='handoff.declined' 且 payload.id==该单——`list_events_by_kind`
+//!   限窗扫描，store 无现成按 id 的窄查询，取实现简者）。
+//! - R-M46-3-1（F2 收口）：损坏 JSON 行读面 → 400 而非 500（rusqlite
+//!   FromSqlConversionFailure 内嵌 CoreError 二次探；row_to_memory
+//!   tags/sources 同形态受益，存量行为零变更）。
+//!
+//! PG 等价（handoff_reachable 脏行防御谓词，R-M46-3-2）在 lingtai-core
+//! tests/handoffs.rs 双臂等价套锁定；本文件走 sqlite 生产全链。
+
+mod common;
+
+use common::authed_test_app;
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use lingtai_core::Lingtai;
+use lingtai_core::backend::StoreBackend;
+use lingtai_core::model::NewEvent;
+use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_serve::{AppState, build_router};
+use tower::ServiceExt;
+
+/// bootstrap 超管 token（[server] auth_token 的等价入参）。
+const BOOTSTRAP: &str = "tok-m46-bootstrap";
+
+/// 测试数据目录守卫（tests/users.rs 同款：tantivy 收尾线程异步，小步
+/// 重试清理）。
+struct DataDir {
+    inner: Option<tempfile::TempDir>,
+}
+
+impl DataDir {
+    fn new() -> DataDir {
+        DataDir {
+            inner: Some(tempfile::tempdir().unwrap()),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.inner.as_ref().unwrap().path()
+    }
+}
+
+impl Drop for DataDir {
+    fn drop(&mut self) {
+        let p = self.inner.take().unwrap().keep();
+        for attempt in 0..40 {
+            match std::fs::remove_dir_all(&p) {
+                Ok(()) => return,
+                Err(e) if attempt == 39 => {
+                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            }
+        }
+    }
+}
+
+/// 以 bootstrap 超管经 `POST /api/users` 建号取 token（acl.rs:78 同款
+/// helper——生产链路，token 服务端生成一次性可见）。
+async fn create_user_via_api(app: &axum::Router, username: &str, is_admin: bool) -> String {
+    let resp = bearer(
+        app,
+        BOOTSTRAP,
+        "POST",
+        "/api/users",
+        &format!(r#"{{"username":"{username}","is_admin":{is_admin}}}"#),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "bootstrap 建号 {username} 应 201"
+    );
+    json_body(resp).await["token"]
+        .as_str()
+        .expect("建号响应应含 token")
+        .to_string()
+}
+
+/// 四账号夹具：alice/bob/carol（普通）+ root（is_admin 超管）——交接单
+/// 三方叙事（发起人/受赠人/局外人）+ 超管旁路。
+#[allow(clippy::type_complexity)]
+async fn multi_app(dir: &Path) -> (axum::Router, Arc<Lingtai>, String, String, String, String) {
+    let (app, lt) = authed_test_app(dir, BOOTSTRAP);
+    let alice = create_user_via_api(&app, "alice", false).await;
+    let bob = create_user_via_api(&app, "bob", false).await;
+    let carol = create_user_via_api(&app, "carol", false).await;
+    let root = create_user_via_api(&app, "root", true).await;
+    (app, lt, alice, bob, carol, root)
+}
+
+/// 任意 method + 头（owned）+ body 的请求（acl.rs 同款 AsRef 泛型形）。
+async fn req<A: AsRef<str>, B: AsRef<str>>(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    headers: &[(A, B)],
+    body: &str,
+) -> axum::http::Response<Body> {
+    let mut b = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        b = b.header(k.as_ref(), v.as_ref());
+    }
+    app.clone()
+        .oneshot(b.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap()
+}
+
+/// Bearer 鉴权 + JSON body 请求（body 非空补 content-type）。
+async fn bearer(
+    app: &axum::Router,
+    token: &str,
+    method: &str,
+    uri: &str,
+    body: &str,
+) -> axum::http::Response<Body> {
+    let mut headers = vec![("authorization", format!("Bearer {token}"))];
+    if !body.is_empty() {
+        headers.push(("content-type", "application/json".to_string()));
+    }
+    req(app, method, uri, &headers, body).await
+}
+
+async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn body_string(resp: axum::http::Response<Body>) -> String {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+/// 建单体（alice 视角的合法形态）：四 JSON 列齐全——docs 带 content、
+/// memory_snapshots 带 body、session_refs 带 mac-1/abc 授权对。
+/// `extra_from_user` = true 时塞入 body 同名字段 from_user（应被忽略）。
+fn handoff_body(to: &str, extra_from_user: bool) -> String {
+    let from_user_field = if extra_from_user {
+        r#""from_user":"root","#
+    } else {
+        ""
+    };
+    format!(
+        r##"{{{from_user_field}"to_user":"{to}","from_machine":"mac-1","from_agent":"claude-code","note":{{"state":"ctx","decisions":"d","next_steps":"n","pitfalls":"p"}},"docs":[{{"name":"spec.md","path":"docs/spec.md","content":"# spec content"}}],"memory_snapshots":[{{"id":"01X","type":"semantic","title":"t","body":"memory body"}}],"session_refs":[{{"machine":"mac-1","session_id":"abc"}}]}}"##
+    )
+}
+
+/// 同工作位建单体：to_user = 请求者本人且 machine 标注相同（agent 均
+/// 未声明）——store 校验拒绝（跨用户或同人跨机/跨代理才可交接）。
+fn same_desk_body() -> String {
+    r#"{"to_user":"alice","from_machine":"mac-1","to_machine":"mac-1","note":{"state":"s","decisions":"d","next_steps":"n","pitfalls":"p"},"docs":[],"memory_snapshots":[],"session_refs":[]}"#.to_string()
+}
+
+// ---- POST /api/handoffs + GET /api/handoffs + GET /api/handoffs/{id} 全链 ----
+
+#[tokio::test]
+async fn handoff_create_list_detail_flow() {
+    let dir = DataDir::new();
+    let (app, _lt, alice, bob, carol, root) = multi_app(dir.path()).await;
+
+    // alice 建单 → 201 + 全量 DTO（id/status=pending/from=请求者）
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        "/api/handoffs",
+        &handoff_body("bob", false),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED, "建单应 201");
+    let v = json_body(resp).await;
+    let id = v["id"].as_str().expect("响应应含 id").to_string();
+    assert!(!id.is_empty());
+    assert_eq!(v["status"], "pending", "初态 pending");
+    assert_eq!(v["from_user"], "alice", "from_user 强制 = 请求者");
+    assert_eq!(v["to_user"], "bob");
+    assert_eq!(
+        v["docs"][0]["content"], "# spec content",
+        "详情全量含 docs 原文"
+    );
+    assert_eq!(
+        v["memory_snapshots"][0]["body"], "memory body",
+        "详情全量含 memory_snapshots 原文"
+    );
+    assert_eq!(v["session_refs"][0]["machine"], "mac-1");
+
+    // carol（局外人）详情 → 404；与幽灵 id 同码同文案（存在性不泄露——
+    // 文案含 id 本身，按 id 归一后逐字比对）
+    let resp = bearer(&app, &carol, "GET", &format!("/api/handoffs/{id}"), "").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "越权 404");
+    let stranger_404 = body_string(resp).await.replace(&id, "{id}");
+    let resp = bearer(&app, &carol, "GET", "/api/handoffs/01NOHANDOFFGHOSTID", "").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_string(resp)
+            .await
+            .replace("01NOHANDOFFGHOSTID", "{id}"),
+        stranger_404,
+        "越权与无行同文案同码（存在性不泄露）"
+    );
+
+    // 同工作位 400（store 写入校验）
+    let resp = bearer(&app, &alice, "POST", "/api/handoffs", &same_desk_body()).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "同工作位拒绝");
+    // 缺 to_user → 400（身份空 → store Invalid）
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        "/api/handoffs",
+        r#"{"note":{"state":"s","decisions":"d","next_steps":"n","pitfalls":"p"}}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "缺 to_user 拒绝");
+    // note 缺键 → 400（四键齐校验）
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        "/api/handoffs",
+        r#"{"to_user":"bob","note":{"state":"s","decisions":"d","next_steps":"n"}}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "note 缺键拒绝");
+
+    // body 同名字段 from_user 忽略：塞 "from_user":"root" 进不来——
+    // 强制 = 请求者 alice（capture 的 owner 忽略先例）
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        "/api/handoffs",
+        &handoff_body("bob", true),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let v2 = json_body(resp).await;
+    assert_eq!(v2["from_user"], "alice", "body from_user 字段被忽略");
+
+    // bob GET 列表 ?direction=in → 两单都在（收件箱）；?direction=out → 空
+    let resp = bearer(&app, &bob, "GET", "/api/handoffs?direction=in", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let inbox = json_body(resp).await;
+    let inbox = inbox.as_array().expect("列表响应为数组");
+    assert_eq!(inbox.len(), 2, "bob 收件箱 = alice 发来的两单");
+    // 列表瘦身：docs/memory_snapshots 全文不出现，计数键替代
+    let item = &inbox[0];
+    assert!(item.get("docs").is_none(), "列表项不含 docs 全文");
+    assert!(
+        item.get("memory_snapshots").is_none(),
+        "列表项不含 memory_snapshots 全文"
+    );
+    assert_eq!(item["docs_count"], 1);
+    assert_eq!(item["memory_count"], 1);
+    let item_s = serde_json::to_string(item).unwrap();
+    assert!(
+        !item_s.contains("spec content"),
+        "docs.content 全文不得出现在列表"
+    );
+    assert!(
+        !item_s.contains("memory body"),
+        "memory_snapshots.body 全文不得出现在列表"
+    );
+    assert_eq!(item["status"], "pending");
+    assert_eq!(item["from_user"], "alice");
+
+    let resp = bearer(&app, &bob, "GET", "/api/handoffs?direction=out", "").await;
+    let out = json_body(resp).await;
+    assert_eq!(out.as_array().unwrap().len(), 0, "bob 发件箱为空");
+
+    // alice GET 列表 ?direction=out → 两单（发件箱）
+    let resp = bearer(&app, &alice, "GET", "/api/handoffs?direction=out", "").await;
+    let out = json_body(resp).await;
+    assert_eq!(out.as_array().unwrap().len(), 2, "alice 发件箱两单");
+
+    // root（is_admin）GET 列表 → 全量（direction 缺省 all；超管旁路方向）
+    let resp = bearer(&app, &root, "GET", "/api/handoffs", "").await;
+    let all = json_body(resp).await;
+    assert_eq!(all.as_array().unwrap().len(), 2, "超管全量");
+
+    // root 详情 → 200（超管旁路 from/to 门槛）
+    let resp = bearer(&app, &root, "GET", &format!("/api/handoffs/{id}"), "").await;
+    assert_eq!(resp.status(), StatusCode::OK, "超管可读任意单");
+
+    // bob 详情 → 200 全量：docs/memory_snapshots 原文 + declined null（未拒收）
+    let resp = bearer(&app, &bob, "GET", &format!("/api/handoffs/{id}"), "").await;
+    assert_eq!(resp.status(), StatusCode::OK, "受赠人可读");
+    let detail = json_body(resp).await;
+    assert_eq!(detail["docs"][0]["content"], "# spec content");
+    assert_eq!(detail["memory_snapshots"][0]["body"], "memory body");
+    assert_eq!(
+        detail["declined"],
+        serde_json::Value::Null,
+        "未拒收 declined=null"
+    );
+    assert_eq!(detail["accepted_at"], serde_json::Value::Null);
+
+    // status 过滤：缺省 pending,accepted（两单都在）；done 单集 → 空；
+    // 多值逗号分隔合法
+    let resp = bearer(
+        &app,
+        &bob,
+        "GET",
+        "/api/handoffs?direction=in&status=done",
+        "",
+    )
+    .await;
+    let done_only = json_body(resp).await;
+    assert_eq!(done_only.as_array().unwrap().len(), 0, "无 done 单");
+    let resp = bearer(
+        &app,
+        &bob,
+        "GET",
+        "/api/handoffs?direction=in&status=pending,done",
+        "",
+    )
+    .await;
+    let multi = json_body(resp).await;
+    assert_eq!(multi.as_array().unwrap().len(), 2, "逗号多值过滤");
+
+    // 非法 direction / status → 400（store direction 校验 / serve 解析）
+    let resp = bearer(&app, &bob, "GET", "/api/handoffs?direction=sideways", "").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "direction 非法值");
+    let resp = bearer(&app, &bob, "GET", "/api/handoffs?status=bogus", "").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "status 非法值");
+}
+
+// ---- declined additive 键：events 回查最近一条该单的 handoff.declined ----
+
+#[tokio::test]
+async fn handoff_detail_declined_event_latest_match() {
+    let dir = DataDir::new();
+    let (app, lt, alice, bob, _carol, _root) = multi_app(dir.path()).await;
+
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        "/api/handoffs",
+        &handoff_body("bob", false),
+    )
+    .await;
+    let h1 = json_body(resp).await["id"].as_str().unwrap().to_string();
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        "/api/handoffs",
+        &handoff_body("bob", false),
+    )
+    .await;
+    let h2 = json_body(resp).await["id"].as_str().unwrap().to_string();
+
+    // 事件未落 → 两单 declined 均 null
+    let resp = bearer(&app, &bob, "GET", &format!("/api/handoffs/{h1}"), "").await;
+    assert_eq!(json_body(resp).await["declined"], serde_json::Value::Null);
+
+    // 注入事件：h1 的拒收（先）→ h2 的拒收（后，更新）→ 干扰事件
+    // （kind 不同 / payload.id 不同均不入 h1 的回查）
+    for (hid, reason, kind) in [
+        (&h1, "schema drift", "handoff.declined"),
+        (&h2, "wrong scope", "handoff.declined"),
+        (&h1, "noise", "handoff.created"),
+        (&h2, "older noise", "handoff.declined_other_id"),
+    ] {
+        let e = NewEvent {
+            kind: kind.to_string(),
+            actor: "bob".to_string(),
+            payload: serde_json::json!({ "id": hid, "reason": reason }),
+        };
+        StoreBackend::append_event(&*lt.store, &e).await.unwrap();
+    }
+
+    // h1 详情 → declined = 自己那条（reason= schema drift），不是 h2 的
+    // 更新事件，也不吃 kind 不同 / payload.id 不同的事件
+    let resp = bearer(&app, &bob, "GET", &format!("/api/handoffs/{h1}"), "").await;
+    let d1 = json_body(resp).await["declined"].clone();
+    assert_eq!(d1["reason"], "schema drift", "回查命中该单自己的拒收事件");
+    assert!(
+        d1["at"].as_str().map(|s| !s.is_empty()).unwrap_or(false),
+        "declined.at 来自事件 at（RFC3339 非空）"
+    );
+    // h2 详情 → 自己那条（reason= wrong scope）
+    let resp = bearer(&app, &bob, "GET", &format!("/api/handoffs/{h2}"), "").await;
+    let d2 = json_body(resp).await["declined"].clone();
+    assert_eq!(d2["reason"], "wrong scope", "各单回查各自的最近拒收");
+}
+
+// ---- R-M46-3-1：损坏 JSON 行读面 400（FromSqlConversionFailure 二次探） ----
+
+#[tokio::test]
+async fn handoff_corrupt_json_read_returns_400() {
+    let dir = DataDir::new();
+    let (app, _lt, alice, _bob, _carol, _root) = multi_app(dir.path()).await;
+
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        "/api/handoffs",
+        &handoff_body("bob", false),
+    )
+    .await;
+    let id = json_body(resp).await["id"].as_str().unwrap().to_string();
+
+    // 注入脏行：rusqlite 直改 note 列（store 落盘后二连接 UPDATE——
+    // dream_sched.rs:624 先例；DAO 无写坏口，历史脏行/手工改动路径）
+    {
+        let c = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+        c.execute(
+            "UPDATE handoffs SET note = '{bad json' WHERE id = ?1",
+            rusqlite::params![id],
+        )
+        .unwrap();
+    }
+
+    // alice GET 详情 → 400（损坏 JSON 显式化——修复前 500）
+    let resp = bearer(&app, &alice, "GET", &format!("/api/handoffs/{id}"), "").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "损坏 JSON 读面应 400 而非 500（R-M46-3-1 二次探）"
+    );
+    let v = json_body(resp).await;
+    assert!(
+        v["error"].as_str().unwrap().contains("bad note json"),
+        "错误链含定位（bad note json）：{}",
+        v["error"]
+    );
+
+    // 列表读面同形受益（list_handoffs 同一 row_to_handoff 转换失败面）
+    let resp = bearer(&app, &alice, "GET", "/api/handoffs", "").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "列表读面同 400");
+}
+
+// ---- 无鉴权信任态：全量读 + from_user=default 建单 ----
+
+#[tokio::test]
+async fn handoff_trust_mode_no_auth() {
+    let dir = DataDir::new();
+    let (app, lt, alice, _bob, _carol, _root) = multi_app(dir.path()).await;
+
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        "/api/handoffs",
+        &handoff_body("bob", false),
+    )
+    .await;
+    let id = json_body(resp).await["id"].as_str().unwrap().to_string();
+
+    // 无鉴权 router（同一 state 摘身份中间件——build_router 直通形态）
+    let state = AppState {
+        lt: Arc::clone(&lt),
+        governance: lingtai_serve::governance::GovernanceGate::default(),
+        l0: lingtai_serve::l0::GenState::default(),
+        mcp: MemServer {
+            backend: Arc::new(DirectBackend::with_defaults(Arc::clone(&lt))),
+            default_scope: "personal:default".into(),
+        },
+    };
+    let no_auth = build_router(state);
+
+    // 信任态列表 → 全量（management_denied 的 None 放行同源）
+    let resp = req(
+        &no_auth,
+        "GET",
+        "/api/handoffs",
+        &[] as &[(&str, String)],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let list = json_body(resp).await;
+    assert_eq!(list.as_array().unwrap().len(), 1, "信任态全量可见");
+
+    // 信任态详情 → 200（超管旁路）
+    let resp = req(
+        &no_auth,
+        "GET",
+        &format!("/api/handoffs/{id}"),
+        &[] as &[(&str, String)],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "信任态详情可读");
+
+    // 信任态建单 → from_user = DEFAULT_OWNER "default"
+    let resp = req(
+        &no_auth,
+        "POST",
+        "/api/handoffs",
+        &[("content-type", "application/json".to_string())],
+        &handoff_body("bob", false),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let v = json_body(resp).await;
+    assert_eq!(v["from_user"], "default", "无鉴权态身份恒 DEFAULT_OWNER");
+}

@@ -1981,7 +1981,14 @@ impl SqliteStore {
 
     /// 会话放行查询（Task 5 判权原语）：单条 EXISTS——活跃单
     /// （pending/accepted）to_user/from_user 与入参对位且
-    /// session_refs 某项 `{machine, session_id}` 命中。
+    /// session_refs 某项 `{machine, session_id}` 命中。脏行防御
+    /// （R-M46-3-2，与 pg.rs 的 `jsonb_typeof` 谓词对称）：非对象元素
+    /// 不参与命中——`je.type` 是 json_each 的元素类型列（免二次解析），
+    /// CASE 作 json_extract 的**实参**求值序确定（WHERE 项序不保证；
+    /// TEXT 标量元素的裸词值喂 json_extract 会 malformed JSON 报错，
+    /// 实参级守卫使其恒 NULL 提取 → 不命中不报错）。整列非数组的脏行
+    /// 由 json_each 自身逐值产出（标量/对象键值均非 'object' 元素），
+    /// 同被守卫过滤。
     pub(crate) fn handoff_reachable(
         &self,
         to_user: &str,
@@ -1995,8 +2002,10 @@ impl SqliteStore {
                SELECT 1 FROM handoffs h, json_each(h.session_refs) je
                WHERE h.status IN ('pending', 'accepted')
                  AND h.to_user = ?1 AND h.from_user = ?2
-                 AND json_extract(je.value, '$.machine') = ?3
-                 AND json_extract(je.value, '$.session_id') = ?4
+                 AND json_extract(CASE WHEN je.type = 'object' THEN je.value END,
+                                  '$.machine') = ?3
+                 AND json_extract(CASE WHEN je.type = 'object' THEN je.value END,
+                                  '$.session_id') = ?4
              )",
             params![to_user, row_owner, machine, session_id],
             |r| r.get(0),

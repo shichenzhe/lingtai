@@ -339,6 +339,66 @@ async fn assert_corrupt_note_fails_loudly(sb: &dyn StoreBackend, id: &str) {
     );
 }
 
+// ---- R-M46-3-2：reachable 脏行对称（session_refs 形态脏行 → false 不报错） ----
+
+/// 脏行注入值（session_refs 列直改——DAO 无写坏口，历史脏行/手工改动
+/// 路径的直写模拟，corrupt note 同款）：
+/// - MIXED：对象元素在前、尾随非对象元素（数字/字符串）——干净键仍须
+///   命中（谓词不误伤）；
+/// - PURE：数组里只有非对象元素；
+/// - NONARRAY：整列非数组（标量）——sqlite json_each 单行标量提取 NULL；
+///   PG `jsonb_array_elements` 原样会报 cannot extract（守卫谓词收口为
+///   false）。
+const DIRTY_MIXED_REFS: &str = r#"[{"machine":"mac-1","session_id":"abc"}, 42, "oops"]"#;
+const DIRTY_PURE_REFS: &str = r#"[42]"#;
+const DIRTY_NONARRAY_REFS: &str = r#"42"#;
+
+/// 三张脏行靶单（建单走 DAO 合法形态，注入在后）：mixed（alice→bob）/
+/// pure（alice→carol）/ nonarray（alice→dave）——to_user 各异使
+/// reachable 断言逐行隔离。
+async fn create_dirty_targets(sb: &dyn StoreBackend) -> (String, String, String) {
+    let mixed = sb.create_handoff(&nh_cross_user()).await.unwrap().id;
+    let pure = sb
+        .create_handoff(&nh_minimal("alice", "carol"))
+        .await
+        .unwrap()
+        .id;
+    let nonarray = sb
+        .create_handoff(&nh_minimal("alice", "dave"))
+        .await
+        .unwrap()
+        .id;
+    (mixed, pure, nonarray)
+}
+
+/// 脏行对称断言（两臂逐字同形）：reachable 全路径不报错——干净键仍
+/// true（谓词不误伤），脏元素/脏列各键 false。
+async fn assert_reachable_dirty_rows_no_error(sb: &dyn StoreBackend) {
+    // mixed 行的对象元素仍命中（防御谓词不误伤干净键）
+    assert!(
+        sb.handoff_reachable("bob", "alice", "mac-1", "abc")
+            .await
+            .unwrap()
+    );
+    // 各脏行非命中键 → false 不报错（nonarray 行是 PG 修复前会报
+    // cannot extract elements 的那条）
+    assert!(
+        !sb.handoff_reachable("bob", "alice", "mac-2", "abc")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !sb.handoff_reachable("carol", "alice", "mac-1", "abc")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !sb.handoff_reachable("dave", "alice", "mac-1", "abc")
+            .await
+            .unwrap()
+    );
+}
+
 // ---- PG 臂夹具 ----
 
 /// PG 臂 setup（project_team.rs 先例 + handoffs 无 DAO 删除口的适配）：
@@ -461,4 +521,58 @@ async fn handoff_corrupt_note_json_fails_loudly_pg() {
         .unwrap();
     pool.close().await;
     assert_corrupt_note_fails_loudly(&store, &h.id).await;
+}
+
+/// 脏行注入（sqlite 臂）：rusqlite 直改 session_refs 列（store 落盘后
+/// 二连接 UPDATE——corrupt note 同款路径）。
+#[tokio::test]
+async fn handoff_reachable_dirty_rows_no_error_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let store = lingtai_core::sqlite::SqliteStore::open(&path).unwrap();
+    let (mixed, pure, nonarray) = create_dirty_targets(&store).await;
+    drop(store);
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        for (refs, id) in [
+            (DIRTY_MIXED_REFS, &mixed),
+            (DIRTY_PURE_REFS, &pure),
+            (DIRTY_NONARRAY_REFS, &nonarray),
+        ] {
+            c.execute(
+                "UPDATE handoffs SET session_refs = ?1 WHERE id = ?2",
+                rusqlite::params![refs, id],
+            )
+            .unwrap();
+        }
+    }
+    let store2 = lingtai_core::sqlite::SqliteStore::open(&path).unwrap();
+    assert_reachable_dirty_rows_no_error(&store2).await;
+}
+
+/// 脏行注入（PG 臂）：直连池 UPDATE 同款路径。
+#[tokio::test]
+async fn handoff_reachable_dirty_rows_no_error_pg() {
+    let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，handoffs PG reachable 脏行用例跳过");
+        return;
+    };
+    let _g = PG_GUARD.lock().await;
+    let store = pg_arm(&dsn).await;
+    let (mixed, pure, nonarray) = create_dirty_targets(&store).await;
+    let pool = sqlx::PgPool::connect(&dsn).await.expect("脏行注入用直连池");
+    for (refs, id) in [
+        (DIRTY_MIXED_REFS, &mixed),
+        (DIRTY_PURE_REFS, &pure),
+        (DIRTY_NONARRAY_REFS, &nonarray),
+    ] {
+        sqlx::query("UPDATE handoffs SET session_refs = $1 WHERE id = $2")
+            .bind(refs)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    pool.close().await;
+    assert_reachable_dirty_rows_no_error(&store).await;
 }
