@@ -1,0 +1,464 @@
+//! handoffs DAO 双后端等价用例（M46 Task 2）：同一行为断言函数分别对
+//! `SqliteStore` / `PgStore` 断言——语义、状态机、错误映射、排序约定
+//! 两后端同形是本任务核心交付。断言集 = Task 1 sqlite 内测（sqlite.rs
+//! tests 模块）的行为全集：CRUD 全链（建单初态 pending、服务端 ULID/
+//! created_at）+ 状态机（pending→accepted→done、同态重复拒）+ 同工作位
+//! 拒 / 同人跨机放行 + done 收权后活跃过滤不含 + direction 非法拒 +
+//! `created_at DESC, id ASC` 排序 + reachable 正反四元 + redirect 改派
+//! （清 to_machine/agent）+ cancelled 封 closed_at + 终态再动拒 +
+//! username 白名单拒 + parent 悬空/在场 + get 往返（JSON 列完整）+
+//! 超管全量（空切片 = 不过滤）+ 损坏 note JSON 显式报错。
+//!
+//! PG 臂沿 `LINGTAI_TEST_PG_DSN` env 门控先例（project_team.rs /
+//! pg.rs dual_tests 的 skip-warn 模式）：未设 → 跳过并告警，默认路径
+//! 零依赖 PG；sqlite 用例无条件跑（临时目录隔离）。dims=2 + tantivy
+//! 逃生舱与既有 PG 夹具同口径（15432 pgvector 容器无 pg_search）。
+//! handoffs 无 DAO 删除口（交接单底账只进不出），PG 臂 pre-clean 用
+//! 直连池 `DELETE FROM handoffs`（测试专用，断言集与 sqlite 侧逐字
+//! 同形的前提）。
+
+use lingtai_core::backend::StoreBackend;
+use lingtai_core::model::{CoreError, HandoffStatus, NewHandoff};
+
+/// PG 臂串行锁（R-M3-7 单测试库）：tokio Mutex 跨 await 持有，handoffs
+/// 的 pre-clean/断言窗口互不交叠（PG 测试库共享，残留互踩防）。
+static PG_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+// ---- 夹具（Task 1 同款形态：struct 字面量逐字段可调） ----
+
+/// note 四键齐全值（get 往返的 JSON 完整性锚）。
+fn note_full() -> serde_json::Value {
+    serde_json::json!({"state":"s","decisions":"d","next_steps":"n","pitfalls":"p"})
+}
+
+/// note 四键齐空值（校验只看键在，不看值）。
+fn note_empty() -> serde_json::Value {
+    serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""})
+}
+
+/// 跨用户主单夹具：alice → bob，machine/agent 标注齐全，三 JSON 列
+/// 非空形态（docs 带 name/path/content、memory_snapshots 带快照体、
+/// session_refs 带 mac-1/abc 授权对）。
+fn nh_cross_user() -> NewHandoff {
+    NewHandoff {
+        from_user: "alice".into(),
+        from_machine: Some("mac-1".into()),
+        from_agent: Some("claude-code".into()),
+        to_user: "bob".into(),
+        to_machine: None,
+        to_agent: None,
+        note: note_full(),
+        docs: serde_json::json!([{"name":"spec.md","path":"docs/spec.md","content":"# spec"}]),
+        memory_snapshots: serde_json::json!([{"id":"01X","type":"semantic","title":"t","body":"b","src_scope":"personal:alice"}]),
+        session_refs: serde_json::json!([{"machine":"mac-1","session_id":"abc"}]),
+        parent_handoff_id: None,
+    }
+}
+
+/// 最小单夹具：四 JSON 列空形态（note 四键齐、其余 `[]`）、无身份标注。
+fn nh_minimal(from: &str, to: &str) -> NewHandoff {
+    NewHandoff {
+        from_user: from.into(),
+        from_machine: None,
+        from_agent: None,
+        to_user: to.into(),
+        to_machine: None,
+        to_agent: None,
+        note: note_empty(),
+        docs: serde_json::json!([]),
+        memory_snapshots: serde_json::json!([]),
+        session_refs: serde_json::json!([]),
+        parent_handoff_id: None,
+    }
+}
+
+// ---- 共享行为断言函数（两臂逐字同形调用） ----
+
+/// 断言 `CoreError::Invalid`（dao 面 anyhow::Result——downcast 先例）。
+fn assert_invalid(err: anyhow::Error, what: &str) {
+    assert!(
+        matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+        "{what} 应 Invalid：{err:#}"
+    );
+}
+
+/// Task 1 `handoff_v13_migration_and_crud` 等价体（迁移面由 pg.rs 内测
+/// 与 connect 链覆盖，此处验 CRUD/状态机/同工作位/方向过滤/收权/排序）。
+async fn assert_crud_state_machine_lists(sb: &dyn StoreBackend) {
+    // 建单：跨用户，服务端 id/created_at、pending 初态
+    let h = sb.create_handoff(&nh_cross_user()).await.unwrap();
+    assert_eq!(h.status, HandoffStatus::Pending);
+    assert!(!h.id.is_empty());
+    assert!(!h.created_at.is_empty());
+    // 状态机：pending → accepted，封 accepted_at 不封 closed_at
+    let h2 = sb
+        .set_handoff_status(&h.id, HandoffStatus::Accepted, "bob")
+        .await
+        .unwrap();
+    assert_eq!(h2.status, HandoffStatus::Accepted);
+    assert!(h2.accepted_at.is_some());
+    assert!(h2.closed_at.is_none(), "accepted 不封 closed_at");
+    // 非法转移：accepted → accepted 同态重复拒（Invalid）
+    let err = sb
+        .set_handoff_status(&h.id, HandoffStatus::Accepted, "bob")
+        .await
+        .unwrap_err();
+    assert_invalid(err, "同态重复转移");
+    // 同工作位 400（Invalid）
+    let err = sb
+        .create_handoff(&NewHandoff {
+            from_user: "alice".into(),
+            from_machine: Some("mac-1".into()),
+            from_agent: None,
+            to_user: "alice".into(),
+            to_machine: Some("mac-1".into()),
+            to_agent: None,
+            ..nh_minimal("alice", "alice")
+        })
+        .await
+        .unwrap_err();
+    assert_invalid(err, "同工作位建单");
+    // 同人跨机合法（machine 不同）
+    let cross_machine = sb
+        .create_handoff(&NewHandoff {
+            from_machine: Some("mac-1".into()),
+            to_machine: Some("mac-2".into()),
+            ..nh_minimal("alice", "alice")
+        })
+        .await
+        .unwrap();
+    // direction 非法值拒（Invalid）
+    let err = sb
+        .list_handoffs("alice", "sideways", &[])
+        .await
+        .unwrap_err();
+    assert_invalid(err, "direction 非法值");
+    // 列表方向 + 活跃 status 过滤（alice 的 outbox 同时含同人跨机单）
+    let inbox = sb
+        .list_handoffs(
+            "bob",
+            "in",
+            &[HandoffStatus::Pending, HandoffStatus::Accepted],
+        )
+        .await
+        .unwrap();
+    assert_eq!(inbox.len(), 1);
+    let out = sb
+        .list_handoffs(
+            "alice",
+            "out",
+            &[HandoffStatus::Pending, HandoffStatus::Accepted],
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.len(), 2, "跨用户单 + 同人跨机单都在 alice 的 outbox");
+    assert!(out.iter().any(|r| r.id == h.id));
+    // done 收权后活跃过滤不含（并封 closed_at）
+    let h3 = sb
+        .set_handoff_status(&h.id, HandoffStatus::Done, "alice")
+        .await
+        .unwrap();
+    assert_eq!(h3.status, HandoffStatus::Done);
+    assert!(h3.closed_at.is_some());
+    let inbox2 = sb
+        .list_handoffs(
+            "bob",
+            "in",
+            &[HandoffStatus::Pending, HandoffStatus::Accepted],
+        )
+        .await
+        .unwrap();
+    assert!(inbox2.is_empty());
+    // 排序约定 `created_at DESC, id ASC`（最新在前）：时间戳严格递增
+    // （10ms 间隔）下全量 outbox 三单按新→旧排列
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let newer = sb
+        .create_handoff(&nh_minimal("alice", "bob"))
+        .await
+        .unwrap();
+    let out_all = sb.list_handoffs("alice", "out", &[]).await.unwrap();
+    assert_eq!(out_all.len(), 3, "无状态过滤 = 全状态（done 也在）");
+    assert_eq!(out_all[0].id, newer.id, "created_at DESC 最新在前");
+    assert_eq!(out_all[1].id, cross_machine.id);
+    assert_eq!(out_all[2].id, h.id, "最旧的 done 单排最后");
+}
+
+/// Task 1 `handoff_reachable_positive_and_negative_gates` 等价体：活跃
+/// 单四元全中 → true；任一不匹配或单已终态（done 收权）→ false。
+async fn assert_reachable_gates(sb: &dyn StoreBackend) {
+    let h = sb.create_handoff(&nh_cross_user()).await.unwrap();
+    // 活跃单 + 四元全中
+    assert!(
+        sb.handoff_reachable("bob", "alice", "mac-1", "abc")
+            .await
+            .unwrap()
+    );
+    // to_user 不匹配（非受赠人）
+    assert!(
+        !sb.handoff_reachable("carol", "alice", "mac-1", "abc")
+            .await
+            .unwrap()
+    );
+    // from_user 不匹配（row_owner 非发起人）
+    assert!(
+        !sb.handoff_reachable("bob", "carol", "mac-1", "abc")
+            .await
+            .unwrap()
+    );
+    // session_refs 元组不命中（machine / session_id 各自不中）
+    assert!(
+        !sb.handoff_reachable("bob", "alice", "mac-2", "abc")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !sb.handoff_reachable("bob", "alice", "mac-1", "xyz")
+            .await
+            .unwrap()
+    );
+    // done 收权后不再放行（状态机：pending→accepted→done 两步走）
+    sb.set_handoff_status(&h.id, HandoffStatus::Accepted, "bob")
+        .await
+        .unwrap();
+    sb.set_handoff_status(&h.id, HandoffStatus::Done, "alice")
+        .await
+        .unwrap();
+    assert!(
+        !sb.handoff_reachable("bob", "alice", "mac-1", "abc")
+            .await
+            .unwrap()
+    );
+}
+
+/// Task 1 `handoff_redirect_cancel_all_and_parent_guards` 等价体：
+/// parent 悬空/在场 → get 往返（JSON 列完整）→ "all" 方向并集 →
+/// 超管全量（空切片 = 不过滤 + 状态过滤）→ redirect 改派（清
+/// to_machine/agent）→ cancelled 封 closed_at → 终态再动拒 →
+/// username 白名单拒 → get 未命中 None。
+async fn assert_redirect_cancel_all_parent(sb: &dyn StoreBackend) {
+    let mut h = nh_cross_user();
+    h.to_machine = Some("mac-9".into());
+    let h = sb.create_handoff(&h).await.unwrap();
+    // parent 悬空拒绝
+    let err = sb
+        .create_handoff(&NewHandoff {
+            from_user: "bob".into(),
+            to_user: "carol".into(),
+            parent_handoff_id: Some("ghost".into()),
+            ..nh_minimal("bob", "carol")
+        })
+        .await
+        .unwrap_err();
+    assert_invalid(err, "parent 悬空");
+    // parent 在场 → 续交链合法（bob 再交 carol）
+    let child = sb
+        .create_handoff(&NewHandoff {
+            from_user: "bob".into(),
+            to_user: "carol".into(),
+            parent_handoff_id: Some(h.id.clone()),
+            ..nh_minimal("bob", "carol")
+        })
+        .await
+        .unwrap();
+    assert_eq!(child.parent_handoff_id.as_deref(), Some(h.id.as_str()));
+    // get 往返：JSON 列完整
+    let got = sb.get_handoff(&h.id).await.unwrap().unwrap();
+    assert_eq!(got.note, h.note);
+    assert_eq!(got.session_refs, h.session_refs);
+    assert_eq!(got.to_machine.as_deref(), Some("mac-9"));
+    // get 未命中 → None
+    assert!(sb.get_handoff("ghost").await.unwrap().is_none());
+    // "all" 方向：bob 两向并集 = 收件箱 h + 发件箱 child
+    let all = sb
+        .list_handoffs("bob", "all", &[HandoffStatus::Pending])
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 2, "all = in ∪ out");
+    // 超管全量：空切片 = 不过滤，两单都在；状态过滤同语义
+    let everything = sb.list_handoffs_all(&[]).await.unwrap();
+    assert_eq!(everything.len(), 2);
+    let pendings = sb
+        .list_handoffs_all(&[HandoffStatus::Pending])
+        .await
+        .unwrap();
+    assert_eq!(pendings.len(), 2);
+    // redirect 改派：to_user 换新、to_machine/to_agent 清空
+    let redirected = sb.redirect_handoff(&h.id, "carol", "bob").await.unwrap();
+    assert_eq!(redirected.to_user, "carol");
+    assert_eq!(redirected.to_machine, None);
+    assert_eq!(redirected.to_agent, None);
+    assert_eq!(
+        sb.list_handoffs("carol", "in", &[HandoffStatus::Pending])
+            .await
+            .unwrap()
+            .len(),
+        2,
+        "carol 收件箱 = 改派单 + 续交单"
+    );
+    // cancelled：pending → cancelled 合法并封 closed_at（未接手不留 accepted_at）
+    let cancelled = sb
+        .set_handoff_status(&child.id, HandoffStatus::Cancelled, "bob")
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status, HandoffStatus::Cancelled);
+    assert!(cancelled.closed_at.is_some());
+    assert!(
+        cancelled.accepted_at.is_none(),
+        "未接手撤单不留 accepted_at"
+    );
+    // 终态再动一律拒：cancelled → accepted / cancelled 都 Invalid
+    for to in [HandoffStatus::Accepted, HandoffStatus::Cancelled] {
+        let err = sb
+            .set_handoff_status(&child.id, to, "bob")
+            .await
+            .unwrap_err();
+        assert_invalid(err, &format!("终态 → {to:?}"));
+    }
+    let err = sb
+        .redirect_handoff(&child.id, "dave", "bob")
+        .await
+        .unwrap_err();
+    assert_invalid(err, "终态 redirect");
+    // redirect username 白名单（大写拒——同 serve auth::valid_username 口径）
+    let err = sb
+        .redirect_handoff(&h.id, "Carol", "bob")
+        .await
+        .unwrap_err();
+    assert_invalid(err, "username 白名单外");
+}
+
+/// 损坏 note 读面断言（corruption 写入方式两臂各异，读取行为同形）：
+/// 解析失败显式报错，错误链含定位（`bad note json`——sqlite from_sql_conv
+/// / PG CoreError::Invalid 同文案）。
+async fn assert_corrupt_note_fails_loudly(sb: &dyn StoreBackend, id: &str) {
+    let err = sb.get_handoff(id).await.unwrap_err();
+    let chain = format!("{err:#}");
+    assert!(
+        chain.contains("bad note json"),
+        "损坏 note 应显式报错（得 {chain}）"
+    );
+}
+
+// ---- PG 臂夹具 ----
+
+/// PG 臂 setup（project_team.rs 先例 + handoffs 无 DAO 删除口的适配）：
+/// `PgStore::connect`（迁移链随连推进/自愈）+ 直连池 `DELETE FROM
+/// handoffs` pre-clean（跨用例残留清零——断言集与 sqlite 臂逐字同形的
+/// 前提；handoffs 底账 DAO 只进不出，直连 DELETE 仅测试专用）。
+async fn pg_arm(dsn: &str) -> lingtai_core::pg::PgStore {
+    let store = lingtai_core::pg::PgStore::connect(dsn, 2, lingtai_core::pg::Bm25Backend::Tantivy)
+        .await
+        .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
+    let pool = sqlx::PgPool::connect(dsn).await.expect("pre-clean 直连池");
+    sqlx::query("DELETE FROM handoffs")
+        .execute(&pool)
+        .await
+        .expect("pre-clean DELETE handoffs");
+    pool.close().await;
+    store
+}
+
+// ---- sqlite 臂（无条件跑，临时目录隔离） ----
+
+#[tokio::test]
+async fn handoff_crud_state_machine_lists_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = lingtai_core::sqlite::SqliteStore::open(&dir.path().join("t.db")).unwrap();
+    assert_crud_state_machine_lists(&store).await;
+}
+
+#[tokio::test]
+async fn handoff_reachable_positive_and_negative_gates_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = lingtai_core::sqlite::SqliteStore::open(&dir.path().join("t.db")).unwrap();
+    assert_reachable_gates(&store).await;
+}
+
+#[tokio::test]
+async fn handoff_redirect_cancel_all_parent_guards_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = lingtai_core::sqlite::SqliteStore::open(&dir.path().join("t.db")).unwrap();
+    assert_redirect_cancel_all_parent(&store).await;
+}
+
+/// 损坏 note 注入（sqlite 臂）：store 落盘后经 rusqlite 直连改坏列——
+/// DAO 无写坏口，历史脏行/手工改动路径的直写模拟（Task 1 内测同款）。
+#[tokio::test]
+async fn handoff_corrupt_note_json_fails_loudly_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let store = lingtai_core::sqlite::SqliteStore::open(&path).unwrap();
+    let h = store
+        .create_handoff(&nh_minimal("alice", "bob"))
+        .await
+        .unwrap();
+    drop(store);
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute(
+            "UPDATE handoffs SET note = '{bad json' WHERE id = ?1",
+            rusqlite::params![h.id],
+        )
+        .unwrap();
+    }
+    let store2 = lingtai_core::sqlite::SqliteStore::open(&path).unwrap();
+    assert_corrupt_note_fails_loudly(&store2, &h.id).await;
+}
+
+// ---- PG 臂（LINGTAI_TEST_PG_DSN 门控，未设 skip-warn） ----
+
+#[tokio::test]
+async fn handoff_crud_state_machine_lists_pg() {
+    let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，handoffs PG CRUD 用例跳过");
+        return;
+    };
+    let _g = PG_GUARD.lock().await;
+    let store = pg_arm(&dsn).await;
+    assert_crud_state_machine_lists(&store).await;
+}
+
+#[tokio::test]
+async fn handoff_reachable_positive_and_negative_gates_pg() {
+    let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，handoffs PG reachable 用例跳过");
+        return;
+    };
+    let _g = PG_GUARD.lock().await;
+    let store = pg_arm(&dsn).await;
+    assert_reachable_gates(&store).await;
+}
+
+#[tokio::test]
+async fn handoff_redirect_cancel_all_parent_guards_pg() {
+    let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，handoffs PG redirect 用例跳过");
+        return;
+    };
+    let _g = PG_GUARD.lock().await;
+    let store = pg_arm(&dsn).await;
+    assert_redirect_cancel_all_parent(&store).await;
+}
+
+/// 损坏 note 注入（PG 臂）：直连池 UPDATE 改坏列（同一脏行路径）。
+#[tokio::test]
+async fn handoff_corrupt_note_json_fails_loudly_pg() {
+    let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，handoffs PG 损坏 JSON 用例跳过");
+        return;
+    };
+    let _g = PG_GUARD.lock().await;
+    let store = pg_arm(&dsn).await;
+    let h = store
+        .create_handoff(&nh_minimal("alice", "bob"))
+        .await
+        .unwrap();
+    let pool = sqlx::PgPool::connect(&dsn).await.expect("注入用直连池");
+    sqlx::query("UPDATE handoffs SET note = '{bad json' WHERE id = $1")
+        .bind(&h.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    assert_corrupt_note_fails_loudly(&store, &h.id).await;
+}

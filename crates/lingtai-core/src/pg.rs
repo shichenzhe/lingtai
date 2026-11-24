@@ -41,7 +41,7 @@ use crate::backend::{
     AclRow, Edge, GenCacheRow, KnnFilter, NewEdge, ProjectTeamRow, ReplaceKind, Role, ScopeSel,
     ScopeView, StatsCounts, StoreBackend, TimeRange, TranscriptUpsert, UserRecord, VersionRow,
     canonical_edge, ensure_acl_input, ensure_edge_hops, ensure_edge_input, ensure_edge_scopes,
-    ensure_user_exists,
+    ensure_handoff_input, ensure_user_exists, valid_username_shape,
 };
 use crate::index::{MemFilter, SearchHit};
 use crate::model::{
@@ -56,8 +56,9 @@ use crate::sqlite::{SnapshotRow, illegal_archived_msg, memory_snapshot_json, new
 /// 对齐（此前约束 PG ≥ SQLite 仍成立）；v11（M21，spec §12.17）
 /// memory_edges 边表（无向边 canonical 存储序，与 SQLite 同号同构）；
 /// v12（M44，spec Part C）project_team 归属表（TEXT 列与 SQLite 同形，
-/// R-M44-5）。
-pub const SCHEMA_VERSION: i64 = 12;
+/// R-M44-5）；v13（M46）handoffs 交接单表（跨用户会话交接通道，JSON
+/// 列 TEXT 与 SQLite 同形，`::jsonb` 转换仅出现在查询内）。
+pub const SCHEMA_VERSION: i64 = 13;
 
 /// M20（R-M20-3）：serve 单写者守卫的 session advisory lock key。
 /// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用
@@ -307,11 +308,47 @@ const MIGRATE_V12: &[&str] = &["CREATE TABLE IF NOT EXISTS project_team (
       modified_at TEXT NOT NULL
     )"];
 
+/// v13（M46，与 SQLite `MIGRATE_V13` 语义等价）：handoffs 交接单表——
+/// 跨用户会话交接通道的底账（brief DDL 原文）：id 小写 ULID 主键、
+/// from/to 两侧身份（machine/agent 可缺省）、四个 JSON 列
+/// （note/docs/memory_snapshots/session_refs，缺省 `[]`——PG 侧 TEXT
+/// 存，`::jsonb` 转换仅出现在查询内（`handoff_reachable`），与 SQLite
+/// json_each 存取同形）、`parent_handoff_id` 自引用（续交链，悬空在
+/// DAO 面拒绝，FK 作库级兜底）、status 与三时间戳（created_at 必落，
+/// accepted_at/closed_at 终态封存）。收件箱/发件箱双索引
+/// (`(to_user, status)` / `(from_user, status)`)：列表方向扫与放行查询
+/// 的活跃单谓词都吃序。纯增量表：缺省世界无交接单，既有路径零查询变化
+/// （零漂移）。`IF NOT EXISTS` 幂等（迁移链步与自愈重放共用，见
+/// [`migrate`]）。
+const MIGRATE_V13: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS handoffs (
+      id TEXT PRIMARY KEY,
+      from_user TEXT NOT NULL,
+      from_machine TEXT,
+      from_agent TEXT,
+      to_user TEXT NOT NULL,
+      to_machine TEXT,
+      to_agent TEXT,
+      note TEXT NOT NULL,
+      docs TEXT NOT NULL DEFAULT '[]',
+      memory_snapshots TEXT NOT NULL DEFAULT '[]',
+      session_refs TEXT NOT NULL DEFAULT '[]',
+      parent_handoff_id TEXT REFERENCES handoffs(id),
+      status TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      accepted_at TEXT,
+      closed_at TEXT
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_handoffs_inbox  ON handoffs(to_user, status)",
+    "CREATE INDEX IF NOT EXISTS idx_handoffs_outbox ON handoffs(from_user, status)",
+];
+
 /// 迁移步列表：`(版本, 语句集)`，按序逐版套用；每版一个事务
 /// （DDL + INSERT INTO schema_migrations 同事务，中途崩溃可安全重跑）。
 /// v9 语句集随 BM25 模式分叉（tantivy 逃生舱空集但仍记账，R-M16-1）；
 /// v10（M18）transcripts owner——与 SQLite 同号；v11（M21）memory_edges
-/// ——与 SQLite 同号同构；v12（M44）project_team——与 SQLite 同号同形。
+/// ——与 SQLite 同号同构；v12（M44）project_team——与 SQLite 同号同形；
+/// v13（M46）handoffs——与 SQLite 同号同形。
 fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
     let collect = |stmts: &[&str]| stmts.iter().map(|s| (*s).to_string()).collect();
     // v10 = 列步 + 索引步（常量拆分供自愈按列探针裁剪复用，同版整跑）
@@ -332,6 +369,7 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
         (10, v10),
         (11, collect(MIGRATE_V11)),
         (12, collect(MIGRATE_V12)),
+        (13, collect(MIGRATE_V13)),
     ]
 }
 
@@ -609,13 +647,14 @@ impl PgStore {
     /// M21：memory_edges 入列（边行是测试数据——不清会跨用例残留，
     /// edges_for 的去重边集断言会被污染）。M44：project_team 入列
     /// （归属映射行同属测试数据——不清会跨用例残留，list 的全量
-    /// 断言会被污染）。
+    /// 断言会被污染）。M46：handoffs 入列（交接单行同属测试数据——
+    /// 列表/放行断言同会跨用例残留）。
     #[cfg(test)]
     pub(crate) async fn truncate_for_test(&self) -> anyhow::Result<()> {
         sqlx::query(
             "TRUNCATE memories, memory_versions, transcripts, events, dream_state, \
-             memory_vectors, scope_acl, gen_cache, users, memory_edges, project_team \
-             RESTART IDENTITY CASCADE",
+             memory_vectors, scope_acl, gen_cache, users, memory_edges, project_team, \
+             handoffs RESTART IDENTITY CASCADE",
         )
         .execute(&self.pool)
         .await
@@ -993,6 +1032,40 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
                 .execute(pool)
                 .await
                 .context("self-heal recreate project_team")?;
+        }
+    }
+    // M46：handoffs 自愈（M10-TA4 教义）：`schema_migrations` 已记 v13
+    // 但 `handoffs` 缺失（DROP 后重启——交接单表被误删或手工清理）→
+    // info 日志 + **单事务**重放 v13（表 + 两索引同事务提交——M4-C
+    // 先例逐字适用，M46 sqlite 侧同房式：分条 autocommit 中断会让下次
+    // connect 的表探针见在场即跳过自愈，idx_handoffs_* 永搁）。交接单
+    // 不恢复：活跃单丢失即放行失效——受赠人侧重新发起交接即可（表是
+    // 结构，单是可再生产物，sqlite 自愈同教义）；handoffs DAO 随即可用。
+    if current >= 13 {
+        let present: Option<String> = sqlx::query("SELECT to_regclass('handoffs')::text")
+            .fetch_one(pool)
+            .await
+            .context("check handoffs presence")?
+            .try_get(0)
+            .context("check handoffs presence")?;
+        if present.is_none() {
+            tracing::info!(
+                "handoffs 表缺失（schema_migrations 已记 v13）：单事务自愈补建\
+                 空交接单表，既有交接单不恢复、按需重发（M46）"
+            );
+            let mut tx = pool
+                .begin()
+                .await
+                .context("begin tx for self-heal recreate handoffs (v13)")?;
+            for stmt in MIGRATE_V13 {
+                sqlx::query(stmt)
+                    .execute(&mut *tx)
+                    .await
+                    .context("self-heal recreate handoffs (v13)")?;
+            }
+            tx.commit()
+                .await
+                .context("commit self-heal recreate handoffs (v13)")?;
         }
     }
     // M16（spec §12.12-5）自愈教义扩展：pg_search 模式 connect 时校验
@@ -2789,73 +2862,386 @@ impl StoreBackend for PgStore {
         Ok(Some(hits))
     }
 
-    // ---- M46：handoffs 交接单 DAO —— Task 1 编译占位，Task 2 落 PG 实现 ----
-    //
-    // Task 1（M46，sqlite 侧）给 [`StoreBackend`] 扩了 7 个交接单方法且
-    // 沿 M15/M21 先例**无默认实现**（漏报编译期失败教义）；PG 同形实现 +
-    // v13 迁移（schema_migrations 记账 + `to_regclass` 探针自愈）+ 双后端
-    // 等价测试由 M46 Task 2 落地。todo!() 是显式未实现哨兵：命中即炸，
-    // 不留静默错误返回的窗口（PG 部署在 Task 2 前不可达 handoff 面——
-    // serve 路由同为后续 task 接线）。
+    // ---- M46：handoffs 交接单 DAO（v13 表；sqlite 同形，双后端等价） ----
 
-    /// M46 Task 2 接手：PG 建交接单（sqlite 同形）。
-    async fn create_handoff(&self, _h: &NewHandoff) -> anyhow::Result<HandoffRecord> {
-        todo!("M46 Task 2: PG handoffs create（sqlite 同形）")
+    /// PG 建交接单（sqlite 同形）：服务端生成小写 ULID id 与 `created_at`
+    /// （纳秒定宽 RFC3339），初态 `pending`。写入校验
+    /// [`ensure_handoff_input`]（backend.rs 两后端共用）；`parent_handoff_id`
+    /// 有值时目标行必须在场（悬空 → `Invalid`——先查后插，FK 约束作库级
+    /// 兜底；交接单无删除口、parent 行不消失，检查后间隙仅理论存在）。
+    async fn create_handoff(&self, h: &NewHandoff) -> anyhow::Result<HandoffRecord> {
+        ensure_handoff_input(h)?;
+        let id = new_ulid();
+        let now = ts_str(&Utc::now());
+        if let Some(pid) = &h.parent_handoff_id {
+            let present = sqlx::query("SELECT 1 FROM handoffs WHERE id = $1")
+                .bind(pid)
+                .fetch_optional(&self.pool)
+                .await
+                .context("check handoff parent presence")?;
+            if present.is_none() {
+                return Err(CoreError::Invalid(format!(
+                    "handoff parent {pid} 不存在（parent 悬空拒绝）"
+                ))
+                .into());
+            }
+        }
+        sqlx::query(
+            "INSERT INTO handoffs (id, from_user, from_machine, from_agent, to_user, \
+                 to_machine, to_agent, note, docs, memory_snapshots, session_refs, \
+                 parent_handoff_id, status, created_at, accepted_at, closed_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'pending', $13, NULL, NULL)",
+        )
+        .bind(&id)
+        .bind(&h.from_user)
+        .bind(&h.from_machine)
+        .bind(&h.from_agent)
+        .bind(&h.to_user)
+        .bind(&h.to_machine)
+        .bind(&h.to_agent)
+        .bind(serde_json::to_string(&h.note)?)
+        .bind(serde_json::to_string(&h.docs)?)
+        .bind(serde_json::to_string(&h.memory_snapshots)?)
+        .bind(serde_json::to_string(&h.session_refs)?)
+        .bind(&h.parent_handoff_id)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .context("insert handoff")?;
+        Ok(HandoffRecord {
+            id,
+            from_user: h.from_user.clone(),
+            from_machine: h.from_machine.clone(),
+            from_agent: h.from_agent.clone(),
+            to_user: h.to_user.clone(),
+            to_machine: h.to_machine.clone(),
+            to_agent: h.to_agent.clone(),
+            note: h.note.clone(),
+            docs: h.docs.clone(),
+            memory_snapshots: h.memory_snapshots.clone(),
+            session_refs: h.session_refs.clone(),
+            parent_handoff_id: h.parent_handoff_id.clone(),
+            status: HandoffStatus::Pending,
+            created_at: now,
+            accepted_at: None,
+            closed_at: None,
+        })
     }
 
-    /// M46 Task 2 接手：PG 按 id 读交接单。
-    async fn get_handoff(&self, _id: &str) -> anyhow::Result<Option<HandoffRecord>> {
-        todo!("M46 Task 2: PG handoffs get（sqlite 同形）")
+    /// PG 按 id 原样读交接单（sqlite 同形）：JSON 列解析失败 → 数据损坏
+    /// `CoreError::Invalid`（tags/sources 先例——[`row_to_handoff`]）。
+    async fn get_handoff(&self, id: &str) -> anyhow::Result<Option<HandoffRecord>> {
+        let row = sqlx::query(&format!(
+            "SELECT {HANDOFF_COLS} FROM handoffs WHERE id = $1"
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("get handoff")?;
+        row.map(|r| row_to_handoff(&r)).transpose()
     }
 
-    /// M46 Task 2 接手：PG 用户向交接单列表。
+    /// PG 用户向交接单列表（sqlite 同形）：方向过滤（[`handoff_direction_sql`]
+    /// ）+ 状态过滤（[`handoff_status_pg_sql`]），确定性排序
+    /// `created_at DESC, id ASC`——`COLLATE "C"` 显式字节序（list_project_team
+    /// 先例：PG 缺省排序随库 locale 走，显式 C 序使两后端对同一行集给同一
+    /// 顺序，与 SQLite BINARY 同口径）。
     async fn list_handoffs(
         &self,
-        _user: &str,
-        _direction: &str,
-        _statuses: &[HandoffStatus],
+        user: &str,
+        direction: &str,
+        statuses: &[HandoffStatus],
     ) -> anyhow::Result<Vec<HandoffRecord>> {
-        todo!("M46 Task 2: PG handoffs list（sqlite 同形）")
+        let dir_sql = handoff_direction_sql(direction)?;
+        let status_sql = handoff_status_pg_sql(statuses, 2);
+        let sql = format!(
+            "SELECT {HANDOFF_COLS} FROM handoffs WHERE {dir_sql}{status_sql} \
+             ORDER BY created_at COLLATE \"C\" DESC, id COLLATE \"C\" ASC"
+        );
+        let mut q = sqlx::query(&sql).bind(user);
+        for s in statuses {
+            q = q.bind(s.as_str());
+        }
+        let rows = q.fetch_all(&self.pool).await.context("list handoffs")?;
+        rows.iter().map(row_to_handoff).collect()
     }
 
-    /// M46 Task 2 接手：PG 全量交接单列表（超管面）。
+    /// PG 全量交接单列表（超管面，sqlite 同形）：无 user 过滤，状态过滤
+    /// 与排序同 [`Self::list_handoffs`]。调用方（serve）负责超管鉴权。
     async fn list_handoffs_all(
         &self,
-        _statuses: &[HandoffStatus],
+        statuses: &[HandoffStatus],
     ) -> anyhow::Result<Vec<HandoffRecord>> {
-        todo!("M46 Task 2: PG handoffs list_all（sqlite 同形）")
+        let status_sql = handoff_status_pg_sql(statuses, 1);
+        // 状态过滤缺位时去掉前导 AND
+        let where_sql = if status_sql.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " WHERE{}",
+                status_sql.strip_prefix(" AND").unwrap_or(&status_sql)
+            )
+        };
+        let sql = format!(
+            "SELECT {HANDOFF_COLS} FROM handoffs{where_sql} \
+             ORDER BY created_at COLLATE \"C\" DESC, id COLLATE \"C\" ASC"
+        );
+        let mut q = sqlx::query(&sql);
+        for s in statuses {
+            q = q.bind(s.as_str());
+        }
+        let rows = q.fetch_all(&self.pool).await.context("list handoffs all")?;
+        rows.iter().map(row_to_handoff).collect()
     }
 
-    /// M46 Task 2 接手：PG 状态机转移。
+    /// PG 状态机转移（sqlite 同形）：先读现态（缺行 → `CoreError::NotFound`），
+    /// 非法转移 → `CoreError::Invalid`（serve 转 409）；再条件 UPDATE
+    /// （`WHERE status = 转移前值`）原子判定并发侧写，accepted 封
+    /// accepted_at、done/cancelled 封 closed_at。`actor` 不落库（表无
+    /// actor 列，审计面由 serve 的事件流决定）。
     async fn set_handoff_status(
         &self,
-        _id: &str,
-        _to: HandoffStatus,
+        id: &str,
+        to: HandoffStatus,
         _actor: &str,
     ) -> anyhow::Result<HandoffRecord> {
-        todo!("M46 Task 2: PG handoffs set_status（sqlite 同形）")
+        let now = ts_str(&Utc::now());
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("begin tx for set_handoff_status")?;
+        let cur_s: String = sqlx::query("SELECT status FROM handoffs WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .context("read handoff status")?
+            .ok_or_else(|| CoreError::NotFound(format!("handoff {id}")))?
+            .try_get(0)
+            .context("decode handoff status")?;
+        let cur = HandoffStatus::parse(&cur_s)
+            .ok_or_else(|| CoreError::Invalid(format!("bad handoff status: {cur_s}")))?;
+        if !handoff_transition_legal(cur, to) {
+            return Err(CoreError::Invalid(format!(
+                "handoff {id} 状态机拒绝：{} → {} 非法转移\
+                 （pending→accepted→done；pending/accepted→cancelled）",
+                cur.as_str(),
+                to.as_str()
+            ))
+            .into());
+        }
+        let n = sqlx::query(
+            "UPDATE handoffs SET status = $2::text, \
+               accepted_at = CASE WHEN $2::text = 'accepted' THEN $3::text ELSE accepted_at END, \
+               closed_at = CASE WHEN $2::text IN ('done', 'cancelled') THEN $3::text \
+                                ELSE closed_at END \
+             WHERE id = $1::text AND status = $4::text",
+        )
+        .bind(id)
+        .bind(to.as_str())
+        .bind(&now)
+        .bind(&cur_s)
+        .execute(&mut *tx)
+        .await
+        .context("guarded handoff status update")?
+        .rows_affected();
+        if n == 0 {
+            // 存在性已由前置 SELECT 判定——0 行命中只可能是并发改写拦下
+            return Err(
+                CoreError::Invalid(format!("handoff {id} 状态已并发变化，转移未生效")).into(),
+            );
+        }
+        let row = sqlx::query(&format!(
+            "SELECT {HANDOFF_COLS} FROM handoffs WHERE id = $1"
+        ))
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .context("read updated handoff")?;
+        let updated = row_to_handoff(&row)?;
+        tx.commit().await.context("commit set_handoff_status")?;
+        Ok(updated)
     }
 
-    /// M46 Task 2 接手：PG 重定向。
+    /// PG 重定向（sqlite 同形）：`new_to_user` 过 username 形态白名单
+    /// （[`valid_username_shape`]，非法 → `Invalid`）；仅 pending/accepted
+    /// 可改（终态 → `Invalid`，缺行 → `NotFound`）；改写 to_user 并清空
+    /// to_machine/to_agent（原受赠人的机器/代理提示对新受赠人不再成立）。
     async fn redirect_handoff(
         &self,
-        _id: &str,
-        _new_to_user: &str,
+        id: &str,
+        new_to_user: &str,
         _actor: &str,
     ) -> anyhow::Result<HandoffRecord> {
-        todo!("M46 Task 2: PG handoffs redirect（sqlite 同形）")
+        if !valid_username_shape(new_to_user) {
+            return Err(CoreError::Invalid(format!(
+                "redirect 目标 username {new_to_user:?} 非法：须匹配白名单 \
+                 ^[a-z0-9][a-z0-9_-]{{0,31}}$（小写字母/数字开头，可含连字符与下划线，至多 32 字符）"
+            ))
+            .into());
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("begin tx for redirect_handoff")?;
+        let cur_s: String = sqlx::query("SELECT status FROM handoffs WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .context("read handoff status")?
+            .ok_or_else(|| CoreError::NotFound(format!("handoff {id}")))?
+            .try_get(0)
+            .context("decode handoff status")?;
+        if cur_s != "pending" && cur_s != "accepted" {
+            return Err(CoreError::Invalid(format!(
+                "handoff {id} 已终态（{cur_s}），不可 redirect（仅 pending/accepted）"
+            ))
+            .into());
+        }
+        let n = sqlx::query(
+            "UPDATE handoffs SET to_user = $2::text, to_machine = NULL, to_agent = NULL \
+             WHERE id = $1::text AND status = $3::text",
+        )
+        .bind(id)
+        .bind(new_to_user)
+        .bind(&cur_s)
+        .execute(&mut *tx)
+        .await
+        .context("guarded handoff redirect")?
+        .rows_affected();
+        if n == 0 {
+            return Err(CoreError::Invalid(format!(
+                "handoff {id} 状态已并发变化，redirect 未生效"
+            ))
+            .into());
+        }
+        let row = sqlx::query(&format!(
+            "SELECT {HANDOFF_COLS} FROM handoffs WHERE id = $1"
+        ))
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .context("read redirected handoff")?;
+        let updated = row_to_handoff(&row)?;
+        tx.commit().await.context("commit redirect_handoff")?;
+        Ok(updated)
     }
 
-    /// M46 Task 2 接手：PG 会话放行查询（Task 5 判权原语）。
+    /// PG 会话放行查询（Task 5 判权原语，sqlite 同形）：单条 EXISTS——
+    /// 活跃单（pending/accepted）to_user/from_user 与入参对位且
+    /// session_refs 某项 `{machine, session_id}` 命中。JSON 列 TEXT 存，
+    /// `::jsonb` 转换仅在查询内（brief 给定的 `jsonb_array_elements` SQL
+    /// ——sqlite json_each 的 PG 等价）。
     async fn handoff_reachable(
         &self,
-        _to_user: &str,
-        _row_owner: &str,
-        _machine: &str,
-        _session_id: &str,
+        to_user: &str,
+        row_owner: &str,
+        machine: &str,
+        session_id: &str,
     ) -> anyhow::Result<bool> {
-        todo!("M46 Task 2: PG handoff_reachable（sqlite 同形）")
+        let hit: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+               SELECT 1 FROM handoffs h
+               WHERE h.status IN ('pending', 'accepted')
+                 AND h.to_user = $1 AND h.from_user = $2
+                 AND EXISTS (SELECT 1 FROM jsonb_array_elements(h.session_refs::jsonb) je
+                             WHERE je->>'machine' = $3 AND je->>'session_id' = $4)
+             )",
+        )
+        .bind(to_user)
+        .bind(row_owner)
+        .bind(machine)
+        .bind(session_id)
+        .fetch_one(&self.pool)
+        .await
+        .context("handoff_reachable")?;
+        Ok(hit)
     }
+}
+
+/// handoffs 表查询列（顺序与 [`row_to_handoff`] 取列对应，sqlite
+/// `HANDOFF_COLS` 同形）。
+const HANDOFF_COLS: &str = "id, from_user, from_machine, from_agent, to_user, \
+     to_machine, to_agent, note, docs, memory_snapshots, session_refs, \
+     parent_handoff_id, status, created_at, accepted_at, closed_at";
+
+/// 行 → [`HandoffRecord`]（sqlite 同名 fn 同形）：四个 JSON TEXT 列解析
+/// 失败 → 数据损坏 `CoreError::Invalid`（tags/sources 先例）；status 坏值
+/// 同 `Invalid`。
+fn row_to_handoff(r: &sqlx::postgres::PgRow) -> anyhow::Result<HandoffRecord> {
+    let status_s: String = r.try_get(12).context("decode handoffs.status")?;
+    let status = HandoffStatus::parse(&status_s)
+        .ok_or_else(|| CoreError::Invalid(format!("bad handoff status: {status_s}")))?;
+    let parse_json = |idx: usize, col: &'static str| -> anyhow::Result<serde_json::Value> {
+        let s: String = r
+            .try_get(idx)
+            .with_context(|| format!("decode handoffs.{col}"))?;
+        serde_json::from_str(&s)
+            .map_err(|e| CoreError::Invalid(format!("bad {col} json: {e}")).into())
+    };
+    Ok(HandoffRecord {
+        id: r.try_get(0).context("decode handoffs.id")?,
+        from_user: r.try_get(1).context("decode handoffs.from_user")?,
+        from_machine: r.try_get(2).context("decode handoffs.from_machine")?,
+        from_agent: r.try_get(3).context("decode handoffs.from_agent")?,
+        to_user: r.try_get(4).context("decode handoffs.to_user")?,
+        to_machine: r.try_get(5).context("decode handoffs.to_machine")?,
+        to_agent: r.try_get(6).context("decode handoffs.to_agent")?,
+        note: parse_json(7, "note")?,
+        docs: parse_json(8, "docs")?,
+        memory_snapshots: parse_json(9, "memory_snapshots")?,
+        session_refs: parse_json(10, "session_refs")?,
+        parent_handoff_id: r.try_get(11).context("decode handoffs.parent_handoff_id")?,
+        status,
+        created_at: r.try_get(13).context("decode handoffs.created_at")?,
+        accepted_at: r.try_get(14).context("decode handoffs.accepted_at")?,
+        closed_at: r.try_get(15).context("decode handoffs.closed_at")?,
+    })
+}
+
+/// 状态机转移合法性（M46，与 sqlite 侧同名 fn 逐字同形——契约源 =
+/// backend.rs trait 文档）：`pending → accepted → done` 与
+/// `pending/accepted → cancelled`；其余（含同态重复、终态再动）一律拒绝
+/// （建单面/redirect 的终态判定同源）。
+fn handoff_transition_legal(from: HandoffStatus, to: HandoffStatus) -> bool {
+    matches!(
+        (from, to),
+        (HandoffStatus::Pending, HandoffStatus::Accepted)
+            | (HandoffStatus::Accepted, HandoffStatus::Done)
+            | (HandoffStatus::Pending, HandoffStatus::Cancelled)
+            | (HandoffStatus::Accepted, HandoffStatus::Cancelled)
+    )
+}
+
+/// 方向过滤片段（sqlite 同名 fn 同形）：`in`（收件箱）/ `out`（发件箱）/
+/// `all`（两向并集）；其他值 → `CoreError::Invalid`（serve 面转 400）。
+fn handoff_direction_sql(direction: &str) -> anyhow::Result<&'static str> {
+    match direction {
+        "in" => Ok("to_user = $1"),
+        "out" => Ok("from_user = $1"),
+        "all" => Ok("(to_user = $1 OR from_user = $1)"),
+        other => Err(CoreError::Invalid(format!(
+            "list_handoffs direction {other:?} 非法（in | out | all）"
+        ))
+        .into()),
+    }
+}
+
+/// 状态过滤片段（sqlite `handoff_status_sql` 同形，占位换 PG `$k`）：
+/// 编号占位从 `start` 起连续铺开（空切片 = 不过滤——返回空片段）；占位
+/// 与绑定序严格同构（PG 扩展协议占位稠密要求，list_memories_inner 同注记）。
+fn handoff_status_pg_sql(statuses: &[HandoffStatus], start: usize) -> String {
+    if statuses.is_empty() {
+        return String::new();
+    }
+    let placeholders = statuses
+        .iter()
+        .enumerate()
+        .map(|(i, _)| format!("${}", start + i))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(" AND status IN ({placeholders})")
 }
 
 /// 事务内把记忆旧行整体 JSON 快照写入 memory_versions（version_no = 既有
@@ -6167,6 +6553,77 @@ mod dual_tests {
         );
     }
 
+    /// ⑨（M46，sqlite 侧见 sqlite.rs `handoff_v13_selfheal_rebuilds_empty_
+    /// table` 的 PG 镜像）：`schema_migrations` 已记 v13 但 handoffs 被
+    /// DROP → 重连单事务自愈补建（表 + 两索引同事务提交）；版本账不重记；
+    /// 补建后 DAO 可写（建单初态 pending）。
+    #[tokio::test]
+    async fn pg_v13_self_heal_recreates_dropped_handoffs_table() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，v13 交接单表自愈用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        s.truncate_for_test().await.unwrap();
+        sqlx::query("DROP TABLE handoffs")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        drop(s);
+        let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        // 表 + 两索引同批在场（表探针口径与 migrate 自愈一致）
+        let present: Option<String> = sqlx::query("SELECT to_regclass('handoffs')::text")
+            .fetch_one(&s2.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert!(present.is_some(), "自愈应补建 handoffs 表");
+        let idx: i64 = sqlx::query(
+            "SELECT COUNT(*) FROM pg_indexes WHERE indexname IN \
+             ('idx_handoffs_inbox', 'idx_handoffs_outbox')",
+        )
+        .fetch_one(&s2.pool)
+        .await
+        .unwrap()
+        .try_get(0)
+        .unwrap();
+        assert_eq!(idx, 2, "两索引应同批补建");
+        // 版本账不重记（v13 单行）
+        let recorded: i64 =
+            sqlx::query("SELECT COUNT(*) FROM schema_migrations WHERE version = $1")
+                .bind(13)
+                .fetch_one(&s2.pool)
+                .await
+                .unwrap()
+                .try_get(0)
+                .unwrap();
+        assert_eq!(recorded, 1, "自愈不得重记版本账");
+        // 补建后 DAO 可写（空表形态）：建单初态 pending
+        let h = s2
+            .create_handoff(&NewHandoff {
+                from_user: "alice".into(),
+                from_machine: None,
+                from_agent: None,
+                to_user: "bob".into(),
+                to_machine: None,
+                to_agent: None,
+                note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
+                docs: serde_json::json!([]),
+                memory_snapshots: serde_json::json!([]),
+                session_refs: serde_json::json!([]),
+                parent_handoff_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(h.status, HandoffStatus::Pending);
+    }
+
     /// ⑧ 双后端等价（M21 图路，R-M16-7 口径）：同数据（语义语料 + 边）同
     /// 查询——weight 缺省 0 → 邻居不浮现（零漂移双后端同证）；> 0 → 邻居
     /// 经图路浮现，两后端命中集一致（A 召回 + B 图路邻居），B 的图路
@@ -7589,7 +8046,7 @@ mod dual_tests {
         }
         let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
             .await
-            .expect("空库 connect 应建全链 v1..v12");
+            .expect("空库 connect 应建全链 v1..v13");
         let versions: Vec<i64> =
             sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&s.pool)
@@ -7600,11 +8057,11 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
             "逐版记账（v7 = gen_cache；v8 = users；v9 = pg_search 索引——\
              tantivy 逃生舱跳过 DDL 但照记 9，R-M16-1；v10 = transcripts \
              owner 列，M18；v11 = memory_edges 边表，M21；v12 = project_team \
-             归属表，M44）"
+             归属表，M44；v13 = handoffs 交接单表，M46）"
         );
         let m = s.add_memory(&nm("全链迁移后的首条记忆")).await.unwrap();
         s.upsert_vector(&m.id, 2, &[0.99, 0.1]).await.unwrap();
