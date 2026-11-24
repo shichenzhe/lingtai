@@ -1536,6 +1536,22 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
             "search MMR diversity enabled (M44): weighted window re-selected by maximal marginal relevance before truncation"
         );
     }
+    // 实体图谱查询面（M47 T3，spec 2026-11-24）：`[dream.entity_graph]`
+    // 的消费侧注入（enabled 门 + hops——与产图侧 T2 同键同源，钳后
+    // 形态经 [`DreamCfg::entity_graph_hops`]）。REST `/api/search` 与
+    // MCP mem_search 两面同读门面槽 [`Lingtai::set_entity_graph_query`]
+    // （配置单点，不各自持副本）；缺省关 = graph_hits 键恒不出现
+    // （两 wire 零漂移）。
+    lt.set_entity_graph_query(
+        cfg.dream.entity_graph.enabled,
+        cfg.dream.entity_graph_hops(),
+    );
+    if cfg.dream.entity_graph.enabled {
+        tracing::info!(
+            hops = cfg.dream.entity_graph_hops(),
+            "entity graph hits enabled (M47): entity-anchored searches append graph_hits block (independent context, no fusion/rerank)"
+        );
+    }
     // 查询改写（M17，[search] query_rewrite）：双重闸——开关开且 [llm.chat]
     // 在场才注入；chat 缺失单次 warn（配置意图未满足，能力关闭不报错）。
     wire_query_rewriter(&lt, &cfg);

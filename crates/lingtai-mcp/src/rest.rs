@@ -27,9 +27,9 @@ use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 
 use crate::{
-    AddMemoryRequest, CaptureEvent, MemoryBackend, MemoryBrief, MemoryDto, MemorySourceResponse,
-    NOTE_ENDPOINT_404, NOTE_MEMORY_MISSING, NOTE_MISSING, SourceEntry, memory_pointer_id,
-    non_personal_note, owner_of_scope,
+    AddMemoryRequest, CaptureEvent, GraphHitDto, MemSearchResponse, MemoryBackend, MemoryBrief,
+    MemoryDto, MemorySourceResponse, NOTE_ENDPOINT_404, NOTE_MEMORY_MISSING, NOTE_MISSING,
+    SourceEntry, memory_pointer_id, non_personal_note, owner_of_scope,
 };
 
 /// REST 后端：`base` 指向 lingtai-serve 根（如 `http://127.0.0.1:8420`）。
@@ -40,10 +40,14 @@ pub struct RestBackend {
     pub auth_token: Option<String>,
 }
 
-/// `/api/search` 的响应形状（serve 端固定 `{"hits": [...]}`）。
+/// `/api/search` 的响应形状（serve 端固定 `{"hits": [...]}`；M47 T3 起
+/// enabled 且实体锚定命中时 additive 附 `graph_hits`——键缺席 = 空集，
+/// [`serde(default)`] 容忍旧版 serve / disabled / 无匹配三形态）。
 #[derive(serde::Deserialize)]
 struct SearchResponse {
     hits: Vec<MemoryDto>,
+    #[serde(default)]
+    graph_hits: Vec<GraphHitDto>,
 }
 
 /// `/api/transcripts/{id}`（T2 端点）的响应形状：wire 以 T2 实现为准
@@ -444,6 +448,22 @@ impl RestBackend {
         scope: Option<&str>,
         limit: usize,
     ) -> std::result::Result<Vec<MemoryDto>, SearchError> {
+        Ok(self
+            .search_fetch_graded(query, type_, scope, limit)
+            .await?
+            .hits)
+    }
+
+    /// `/api/search` 的取数本体（两 trait/CLI 口共用单点）：GET + 解码
+    /// 完整响应（`hits` + M47 T3 additive `graph_hits`——键缺席解码为
+    /// 空集，旧服务端零破坏）。
+    async fn search_fetch_graded(
+        &self,
+        query: &str,
+        type_: Option<&str>,
+        scope: Option<&str>,
+        limit: usize,
+    ) -> std::result::Result<SearchResponse, SearchError> {
         let mut url = self
             .base
             .join("/api/search")
@@ -471,12 +491,10 @@ impl RestBackend {
             let (status, body) = read_err(resp).await;
             return Err(SearchError::Http { status, body });
         }
-        let parsed = resp
-            .json::<SearchResponse>()
+        resp.json::<SearchResponse>()
             .await
             .context("decode /api/search response")
-            .map_err(SearchError::Transport)?;
-        Ok(parsed.hits)
+            .map_err(SearchError::Transport)
     }
 
     /// scope 索引视图（MEMORY.md 列表文本）。GET `/api/index?scope=&max_lines=`。
@@ -510,9 +528,18 @@ impl MemoryBackend for RestBackend {
         query: &str,
         type_: Option<String>,
         scope: Option<String>,
-    ) -> Result<Vec<MemoryDto>> {
-        self.search_with_limit(query, type_.as_deref(), scope.as_deref(), 20)
+    ) -> Result<MemSearchResponse> {
+        // M47 T3：graph_hits 由 serve 端算（配置在服务端），本面纯中继
+        // REST `/api/search` 的 additive 键——键缺席（旧服务端/disabled/
+        // 无锚/无匹配）解码为空集，mem_search wire 同态缺席。
+        let resp = self
+            .search_fetch_graded(query, type_.as_deref(), scope.as_deref(), 20)
             .await
+            .map_err(Into::<anyhow::Error>::into)?;
+        Ok(MemSearchResponse {
+            hits: resp.hits,
+            graph_hits: resp.graph_hits,
+        })
     }
 
     async fn get(&self, id: &str) -> Result<Option<MemoryDto>> {

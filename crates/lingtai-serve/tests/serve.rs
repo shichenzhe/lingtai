@@ -4672,3 +4672,153 @@ async fn run_wiring_search_mmr_lambda_orders_diversity() {
         .collect();
     assert_eq!(pre, vec![1, 6, 2, 3, 4], "位移观测（pre → 呈现位）：{body}");
 }
+
+// ---- M47 T3（spec 2026-11-24 实体图谱）：/api/search 的 graph_hits additive 块 ----
+
+/// graph_hits wire 三态 + scope 语义：disabled 键不出现（响应形状零漂移）/
+/// enabled 无匹配不出现 / enabled 有匹配出现且五字段形态对；team scope
+/// （R-M47-5 恒空图）、前缀星、无 scope 均不出现；explain=1 分支同附。
+#[tokio::test]
+async fn search_graph_hits_wire_three_states() {
+    let dir = DataDir::new();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // 语料：active 记忆 + lingtai→依赖→postgresql 关系（溯源 = 该记忆）
+    let mem = lt
+        .add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: None,
+            body: "lingtai 的存储依赖 postgresql。".into(),
+            confidence: 0.9,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    let a = lt
+        .store
+        .upsert_entity("lingtai", "personal:hjx", None)
+        .await
+        .unwrap();
+    let b = lt
+        .store
+        .upsert_entity("postgresql", "personal:hjx", None)
+        .await
+        .unwrap();
+    lt.store
+        .insert_relation(&a, &b, "依赖", &mem.id, "personal:hjx")
+        .await
+        .unwrap();
+
+    let backend = Arc::new(DirectBackend::new(
+        Arc::clone(&lt),
+        "personal:hjx",
+        "default",
+    ));
+    let app = build_router(AppState {
+        lt: Arc::clone(&lt),
+        governance: lingtai_serve::governance::GovernanceGate::default(),
+        l0: lingtai_serve::l0::GenState::default(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:hjx".into(),
+        },
+    });
+
+    // 态一：disabled（缺省）——图在库中键也不出现（响应形状零漂移）
+    let resp = get(&app, "/api/search?q=postgresql&scope=personal:hjx").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert!(v.get("graph_hits").is_none(), "disabled 键不出现：{v}");
+
+    // 态二：enabled 无匹配——键不出现
+    lt.set_entity_graph_query(true, 1);
+    let resp = get(
+        &app,
+        "/api/search?q=zzz%E4%B8%8D%E5%8C%B9%E9%85%8D&scope=personal:hjx",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert!(v.get("graph_hits").is_none(), "enabled 无匹配键不出现：{v}");
+
+    // 态三：enabled 有匹配——键出现，五字段线性化形态
+    let resp = get(&app, "/api/search?q=PostgreSQL&scope=personal:hjx").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    let gh = v["graph_hits"].as_array().expect("有匹配键出现");
+    assert_eq!(gh.len(), 1, "{v}");
+    assert_eq!(gh[0]["src_name"], "lingtai");
+    assert_eq!(gh[0]["predicate"], "依赖");
+    assert_eq!(gh[0]["dst_name"], "postgresql");
+    assert_eq!(gh[0]["source_memory_id"], mem.id);
+    assert_eq!(gh[0]["src_status"], "active");
+
+    // scope 语义：无 scope（跨库无锚）/ 前缀星（多 scope 扩面递延）/
+    // team scope（R-M47-5 恒空图）→ 键不出现
+    for uri in [
+        "/api/search?q=postgresql",
+        "/api/search?q=postgresql&scope=personal%3Ahjx%2A",
+        "/api/search?q=lingtai&scope=team%3Aeng",
+    ] {
+        let resp = get(&app, uri).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        let v = json_body(resp).await;
+        assert!(
+            v.get("graph_hits").is_none(),
+            "无锚/team/前缀星不出键（{uri}）：{v}"
+        );
+    }
+
+    // explain=1 分支同附（additive 键在两响应分支一致）
+    let resp = get(
+        &app,
+        "/api/search?q=postgresql&scope=personal:hjx&explain=1",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(
+        v["graph_hits"].as_array().expect("explain 分支同附").len(),
+        1,
+        "{v}"
+    );
+
+    // hops 语义（wire 面）：配置 hops=2 时链式子图扩一跳
+    let m2 = lt
+        .add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: None,
+            body: "postgresql 又被 pgbouncer 前置代理。".into(),
+            confidence: 0.9,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    let c = lt
+        .store
+        .upsert_entity("pgbouncer", "personal:hjx", None)
+        .await
+        .unwrap();
+    lt.store
+        .insert_relation(&b, &c, "被代理", &m2.id, "personal:hjx")
+        .await
+        .unwrap();
+    let resp = get(&app, "/api/search?q=lingtai&scope=personal:hjx").await;
+    let v = json_body(resp).await;
+    assert_eq!(
+        v["graph_hits"].as_array().unwrap().len(),
+        1,
+        "hops=1 只取 lingtai 的直接边"
+    );
+    lt.set_entity_graph_query(true, 2);
+    let resp = get(&app, "/api/search?q=lingtai&scope=personal:hjx").await;
+    let v = json_body(resp).await;
+    let gh = v["graph_hits"].as_array().unwrap();
+    assert_eq!(gh.len(), 2, "hops=2 追加一跳（postgresql→pgbouncer）：{v}");
+    assert!(gh.iter().any(|h| h["dst_name"] == "pgbouncer"));
+}

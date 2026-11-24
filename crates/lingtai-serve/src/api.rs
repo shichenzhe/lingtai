@@ -350,6 +350,34 @@ async fn search(
         Ok(v) => v,
         Err(e) => return error_response(e),
     };
+    // M47 T3（spec 2026-11-24）：graph_hits additive 块——`[dream.entity_graph]
+    // enabled` 且 scope 可锚定（**精确 personal**——[`graph_hits_anchor`]
+    // 单点：前缀星/无 scope 无锚；team/project 由门面 personal 门收口
+    // R-M47-5）时尝试实体匹配 → 子图线性化。独立上下文块：不融合不
+    // 重排不注入命中序（R-M47-2 核心裁定）；空集（关/无锚/team/无匹配）
+    // 键不出现——`skip_serializing_if` 空语义，既有响应形状零漂移。
+    // hops 取门面槽（serve 启动按 `[dream.entity_graph] hops` 钳后注入）。
+    let graph_dtos: Vec<lingtai_mcp::GraphHitDto> =
+        match lingtai_core::graph_hits_anchor(p.scope.as_deref()) {
+            Some(scope) => match lt
+                .search_graph_hits(&q, &scope, lt.entity_graph_hops())
+                .await
+            {
+                // fail-closed：存储错不静默吞（500 面，与主检索同口径）
+                Ok(gh) => gh.iter().map(lingtai_mcp::GraphHitDto::from).collect(),
+                Err(e) => return error_response(e),
+            },
+            None => Vec::new(),
+        };
+    let graph_value = if graph_dtos.is_empty() {
+        None
+    } else {
+        // 纯 String 字段 DTO 序列化无现实失败面；失败按 500 呈错不静默丢块
+        match serde_json::to_value(&graph_dtos) {
+            Ok(v) => Some(v),
+            Err(e) => return error_response(e.into()),
+        }
+    };
     if !explain {
         // 无 explain 参数：响应形状零变化（R-M11-3）——与既有路径逐字节
         // 同构（Dto 直接序列化，不经 Value 转手）
@@ -364,7 +392,13 @@ async fn search(
         }
         .await;
         return match res {
-            Ok(hits) => (StatusCode::OK, Json(serde_json::json!({ "hits": hits }))).into_response(),
+            Ok(hits) => {
+                let mut body = serde_json::json!({ "hits": hits });
+                if let Some(v) = graph_value {
+                    body.as_object_mut().unwrap().insert("graph_hits".into(), v);
+                }
+                (StatusCode::OK, Json(body)).into_response()
+            }
             Err(e) => error_response(e),
         };
     }
@@ -396,6 +430,11 @@ async fn search(
                     "rewritten_query".into(),
                     serde_json::Value::String(rq.clone()),
                 );
+            }
+            // M47 T3：graph_hits 在 explain 分支同附（additive 键在两响应
+            // 分支一致——explain 只是命中条目附分解，不改变块语义）
+            if let Some(v) = graph_value {
+                body.as_object_mut().unwrap().insert("graph_hits".into(), v);
             }
             (StatusCode::OK, Json(body)).into_response()
         }

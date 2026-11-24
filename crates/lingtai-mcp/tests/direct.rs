@@ -26,7 +26,7 @@ async fn direct_backend_crud() {
         .await
         .unwrap();
     assert_eq!(m.status, "pending");
-    let found = b.search("export 校验", None, None).await.unwrap();
+    let found = b.search("export 校验", None, None).await.unwrap().hits;
     assert!(found.iter().any(|x| x.id == m.id));
     let got = b.get(&m.id).await.unwrap().unwrap();
     assert_eq!(got.body, "发布前跑 lingtai export 校验");
@@ -261,7 +261,7 @@ async fn direct_search_uses_hybrid_vector_recall() {
     lt.set_embedder(Some(embedder_for(&server.uri())));
 
     let b = DirectBackend::new(lt, "personal:hjx", "default");
-    let found = b.search("连接经常耗尽", None, None).await.unwrap();
+    let found = b.search("连接经常耗尽", None, None).await.unwrap().hits;
     assert!(
         found.iter().any(|x| x.id == a.id),
         "mem_search 走 hybrid：与 REST 一致经向量路召回 A"
@@ -1768,4 +1768,84 @@ async fn direct_capture_owner_field_scopes_transcript() {
             .any(|(_, kind, actor, _)| kind == "hook" && actor == "agent"),
         "actor 位不动（owner 与 actor 正交，现状锁）：{events:?}"
     );
+}
+
+// ---- M47 T3（spec 2026-11-24 实体图谱）：mem_search 的 graph_hits additive 块（direct 面）----
+
+/// direct 面三态 + scope 锚定：disabled 空图 / enabled 无匹配空图 /
+/// enabled 有匹配出 [`GraphHitDto`] 集；scope 缺省（无锚）与前缀星不
+/// 出块；team scope 恒空（R-M47-5）。
+#[tokio::test]
+async fn direct_search_graph_hits_three_states() {
+    use lingtai_mcp::GraphHitDto;
+
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "default");
+
+    // 语料：active 记忆 + lingtai→依赖→postgresql（溯源）
+    let m = b
+        .add(AddMemoryRequest {
+            type_: "semantic".into(),
+            body: "lingtai 的存储依赖 postgresql。".into(),
+            title: None,
+            scope: Some("personal:hjx".into()),
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    // mem_add 恒 pending；实体面不滤状态，溯源状态如实标注（pending 也建图）
+    let a = lt
+        .store
+        .upsert_entity("lingtai", "personal:hjx", None)
+        .await
+        .unwrap();
+    let p = lt
+        .store
+        .upsert_entity("postgresql", "personal:hjx", None)
+        .await
+        .unwrap();
+    lt.store
+        .insert_relation(&a, &p, "依赖", &m.id, "personal:hjx")
+        .await
+        .unwrap();
+
+    // 态一：disabled（缺省）——空图
+    let out = b
+        .search("postgresql", None, Some("personal:hjx".into()))
+        .await
+        .unwrap();
+    assert!(out.graph_hits.is_empty(), "disabled 恒空图");
+
+    // 态二：enabled 无匹配——空图
+    lt.set_entity_graph_query(true, 1);
+    let out = b
+        .search("zzz不匹配", None, Some("personal:hjx".into()))
+        .await
+        .unwrap();
+    assert!(out.graph_hits.is_empty());
+
+    // 态三：enabled 有匹配——线性化五字段（src_status=pending 如实）
+    let out = b
+        .search("怎么部署PostgreSQL", None, Some("personal:hjx".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        out.graph_hits,
+        vec![GraphHitDto {
+            src_name: "lingtai".into(),
+            predicate: "依赖".into(),
+            dst_name: "postgresql".into(),
+            source_memory_id: m.id.clone(),
+            src_status: "pending".into(),
+        }],
+        "整 token 含实体名（token⊃name）+ 五字段全形"
+    );
+
+    // scope 锚定：无 scope / 前缀星 / team → 空图（R-M47-5）
+    for scope in [None, Some("personal:hjx*".into()), Some("team:eng".into())] {
+        let out = b.search("postgresql", None, scope).await.unwrap();
+        assert!(out.graph_hits.is_empty(), "无锚/前缀星/team 空图");
+    }
 }

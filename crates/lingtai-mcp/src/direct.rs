@@ -29,9 +29,9 @@ use lingtai_core::model::{
 use lingtai_core::tpointer::{PointerResolution, resolve_pointer};
 
 use crate::{
-    AddMemoryRequest, CaptureEvent, MemoryBackend, MemoryBrief, MemoryDto, MemorySourceResponse,
-    NOTE_MEMORY_MISSING, NOTE_MISSING, SourceEntry, memory_pointer_id, non_personal_note,
-    owner_of_scope,
+    AddMemoryRequest, CaptureEvent, GraphHitDto, MemSearchResponse, MemoryBackend, MemoryBrief,
+    MemoryDto, MemorySourceResponse, NOTE_MEMORY_MISSING, NOTE_MISSING, SourceEntry,
+    memory_pointer_id, non_personal_note, owner_of_scope,
 };
 
 /// 直连 core 的后端。
@@ -178,7 +178,7 @@ impl MemoryBackend for DirectBackend {
         query: &str,
         type_: Option<String>,
         scope: Option<String>,
-    ) -> Result<Vec<MemoryDto>> {
+    ) -> Result<MemSearchResponse> {
         let type_ = type_.map(|t| MemoryType::from_str(&t)).transpose()?;
         let filter = MemFilter {
             type_,
@@ -198,7 +198,26 @@ impl MemoryBackend for DirectBackend {
                 out.push(dto);
             }
         }
-        Ok(out)
+        // M47 T3（spec 2026-11-24）：graph_hits additive 块——scope 锚定
+        // （精确 personal，[`lingtai_core::graph_hits_anchor`] 单点，与
+        // REST `/api/search` 同口径）→ 门面 `search_graph_hits`（enabled
+        // 门 + personal 门 + hops 在门面内收口；配置槽 serve 启动注入，
+        // 本面不持副本）。独立上下文块，不融合不重排（R-M47-2）。
+        let graph_hits: Vec<GraphHitDto> =
+            match lingtai_core::graph_hits_anchor(filter.scope.as_deref()) {
+                Some(scope) => self
+                    .lt
+                    .search_graph_hits(query, &scope, self.lt.entity_graph_hops())
+                    .await?
+                    .iter()
+                    .map(GraphHitDto::from)
+                    .collect(),
+                None => Vec::new(),
+            };
+        Ok(MemSearchResponse {
+            hits: out,
+            graph_hits,
+        })
     }
 
     async fn get(&self, id: &str) -> Result<Option<MemoryDto>> {

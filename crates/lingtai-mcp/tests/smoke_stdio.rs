@@ -189,13 +189,18 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
         })
         .await?;
     let found_v = found.structured_content.expect("mem_search 结构化输出");
+    // M47 T3 起 mem_search 包络 {hits, graph_hits?}（hits 条目形状不变）
     assert!(
-        found_v
+        found_v["hits"]
             .as_array()
             .unwrap()
             .iter()
             .any(|x| x["id"] == serde_json::json!(id)),
         "检索应命中刚新增的记忆: {found_v}"
+    );
+    assert!(
+        found_v.get("graph_hits").is_none(),
+        "disabled（缺省）graph_hits 键缺席: {found_v}"
     );
 
     // mem_capture：kind=hook → "ok"；缺字段 transcript → Err 而非 panic；未知工具 → Err
@@ -297,7 +302,7 @@ async fn mem_search_scope_prefix_passthrough_over_wire() -> anyhow::Result<()> {
         .await?;
     assert!(!found.is_error.unwrap_or(false));
     let v = found.structured_content.expect("mem_search 结构化输出");
-    let hits = v.as_array().expect("hits 数组");
+    let hits = v["hits"].as_array().expect("hits 数组");
     assert_eq!(hits.len(), 2, "前缀只收口子树：{hits:?}");
     for h in hits {
         let scope = h["scope"].as_str().unwrap();
@@ -320,7 +325,7 @@ async fn mem_search_scope_prefix_passthrough_over_wire() -> anyhow::Result<()> {
         })
         .await?;
     let v = found.structured_content.expect("mem_search 结构化输出");
-    assert_eq!(v.as_array().unwrap().len(), 4);
+    assert_eq!(v["hits"].as_array().unwrap().len(), 4);
 
     // 纯星 `*` → 工具错误（invalid_params，不是 panic / 空结果）
     let bad = client
@@ -330,6 +335,99 @@ async fn mem_search_scope_prefix_passthrough_over_wire() -> anyhow::Result<()> {
         })
         .await;
     assert!(bad.is_err(), "纯星应回工具错误：{bad:?}");
+
+    client.cancel().await?;
+    server_handle.await??;
+    Ok(())
+}
+
+// ---- M47 T3（spec 2026-11-24 实体图谱）：mem_search graph_hits wire 三态 ----
+
+/// MCP 结构化输出端到端：响应包络 `{hits, graph_hits?}`——disabled 键
+/// 缺席 / enabled 无匹配缺席 / enabled 有匹配在场且五字段形态对。
+/// （包络自 M47 前的裸数组演进：hits 条目形状不变、工具/参数名不动
+/// ——M11 冻结面；graph_hits 为 additive 键。）
+#[tokio::test]
+async fn mem_search_graph_hits_wire_three_states() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let lt = Arc::new(Lingtai::open(dir.path())?);
+    let backend = Arc::new(DirectBackend::new(
+        Arc::clone(&lt),
+        "personal:hjx",
+        "default",
+    ));
+    let server = MemServer::new(backend, "personal:hjx");
+
+    // 实体图语料：lingtai →依赖→ postgresql（溯源 = 该记忆）
+    let m = server
+        .backend
+        .add(serde_json::from_value(serde_json::json!({
+            "type": "semantic",
+            "body": "lingtai 的存储依赖 postgresql。",
+            "scope": "personal:hjx",
+        }))?)
+        .await?;
+    let a = lt
+        .store
+        .upsert_entity("lingtai", "personal:hjx", None)
+        .await?;
+    let p = lt
+        .store
+        .upsert_entity("postgresql", "personal:hjx", None)
+        .await?;
+    lt.store
+        .insert_relation(&a, &p, "依赖", &m.id, "personal:hjx")
+        .await?;
+
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server_handle = tokio::spawn(async move {
+        server.serve(server_transport).await?.waiting().await?;
+        anyhow::Ok(())
+    });
+    let client = ().serve(client_transport).await?;
+
+    let call = |q: &str, scope: Option<&str>| {
+        let mut a = serde_json::json!({ "query": q });
+        if let Some(s) = scope {
+            a["scope"] = serde_json::json!(s);
+        }
+        client.call_tool(CallToolRequestParam {
+            name: "mem_search".into(),
+            arguments: args(a),
+        })
+    };
+
+    // 态一：disabled（缺省）——{hits} 两键包络、graph_hits 缺席
+    let found = call("postgresql", Some("personal:hjx")).await?;
+    assert!(!found.is_error.unwrap_or(false));
+    let v = found.structured_content.expect("mem_search 结构化输出");
+    assert!(v["hits"].is_array(), "包络 hits 数组：{v}");
+    assert!(v.get("graph_hits").is_none(), "disabled 键缺席：{v}");
+
+    // 态二：enabled 无匹配——仍缺席
+    lt.set_entity_graph_query(true, 1);
+    let found = call("zzz不匹配", Some("personal:hjx")).await?;
+    let v = found.structured_content.expect("mem_search 结构化输出");
+    assert!(v.get("graph_hits").is_none(), "无匹配键缺席：{v}");
+
+    // 态三：enabled 有匹配——在场且五字段形态对
+    let found = call("PostgreSQL", Some("personal:hjx")).await?;
+    let v = found.structured_content.expect("mem_search 结构化输出");
+    let gh = v["graph_hits"].as_array().expect("有匹配键在场");
+    assert_eq!(gh.len(), 1, "{v}");
+    assert_eq!(gh[0]["src_name"], "lingtai");
+    assert_eq!(gh[0]["predicate"], "依赖");
+    assert_eq!(gh[0]["dst_name"], "postgresql");
+    assert_eq!(gh[0]["source_memory_id"], m.id);
+    assert_eq!(
+        gh[0]["src_status"], "pending",
+        "mem_add 恒 pending，如实标注"
+    );
+
+    // 无 scope（跨库无锚）→ 键缺席
+    let found = call("postgresql", None).await?;
+    let v = found.structured_content.expect("mem_search 结构化输出");
+    assert!(v.get("graph_hits").is_none(), "无锚键缺席：{v}");
 
     client.cancel().await?;
     server_handle.await??;
