@@ -28,7 +28,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 
 # 里程碑验收（端到端锁行为，见「冻结契约」）
-scripts/accept-m1.sh                          # 各 accept-m<N>.sh 对应里程碑
+scripts/accept-m46.sh                        # 活跃面 m3/m30/m31/m32/m44/m46 + 公共骨架 lib.sh；早期 m1-m9 已归档 scripts/archive/（R-SCRPT-1）
 ```
 
 ### 测试环境与陷阱
@@ -76,7 +76,7 @@ scripts/accept-m1.sh                          # 各 accept-m<N>.sh 对应里程�
 
 ## 冻结契约（动任何东西前必读 design.md §17）
 
-- `scripts/accept-m1.sh` **永冻结**（用户契约）；accept-m2..m9 / m30+ **房冻**——修改须控制器显式授权并记 SDD 账本（修订处在脚本内注释标记 R-XX-N）。
+- `scripts/accept-m1.sh` **永冻结**（用户契约；R-SCRPT-1 归档至 `scripts/archive/`，身份保留）；accept-m2..m9 / m30+ **房冻**——修改须控制器显式授权并记 SDD 账本（修订处在脚本内注释标记 R-XX-N）；`scripts/lib.sh`（公共骨架，R-SCRPT-1 建立）**同房冻**——被全部保留面 accept source。
 - `config.example.toml` **零生效键**：只许注释（测试 `example_config_effective_keys_frozen` 锁定）；sed 目标串 `8420` / `./data` / `interval_secs = 300` 不可触碰。
 - **MCP wire 稳定**：工具签名/参数形状不变，新能力走 REST-only 可选参数或 additive 键（已记破例：R-M47-6 mem_search 返回包络 breaking，见上表 lingtai-mcp 行）。
 - **零漂移铁则**：单 token / 无鉴权 + 缺省配置 = 既有行为零漂移；全部既有测试 + 验收脚本不改照绿是每批门槛。

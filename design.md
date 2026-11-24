@@ -2,7 +2,7 @@
 
 > **本文档定位**：LingTai 全部里程碑（M1→M47）落地后的**实现现状全景**，按架构面组织、与当前代码一致（2026-11-25 口径）。历史演进与逐项裁决见 `docs/specs/2026-11-15-agent-memory-hub-design.md`（权威 spec，含 §12.1–12.43 逐里程碑修订账）与 `.superpowers/sdd/*/progress.md`（SDD 账本，R-XX-N 裁决链）；本文档回答"系统现在长什么样、怎么部署怎么用、哪些边界是冻结的"。
 >
-> **快速数字**：6 crate + 1 集成目录；13 张核心表（含边表与实体图谱两表；另有向量存储与 PG 侧 bm25 索引在核心表外，migrations v1..v14）；REST 30 route 项（36 个 method handler）+ 22 UI 路由 + MCP 5 工具；CLI 15 个顶层子命令（config 另含 3 个子命令）；dream 十 pass（9 个 pass 函数 + encode 内挂 on-write 审计钩子）；图引擎适配层 3 实现（Relational / AGE / Neo4j）；1085 个测试通过（41 suites，cargo test --workspace 2026-11-24 实跑口径）/ 12 个验收脚本全绿。
+> **快速数字**：6 crate + 1 集成目录；13 张核心表（含边表与实体图谱两表；另有向量存储与 PG 侧 bm25 索引在核心表外，migrations v1..v14）；REST 30 route 项（36 个 method handler）+ 22 UI 路由 + MCP 5 工具；CLI 15 个顶层子命令（config 另含 3 个子命令）；dream 十 pass（9 个 pass 函数 + encode 内挂 on-write 审计钩子）；图引擎适配层 3 实现（Relational / AGE / Neo4j）；1085 个测试通过（41 suites，cargo test --workspace 2026-11-24 实跑口径）/ 验收脚本 12 个全绿（2026-11-25 R-SCRPT-1 精简：早期 6 个归档 `scripts/archive/`，活跃 6 个 + 公共骨架 `scripts/lib.sh` 在 `scripts/`）。
 
 ---
 
@@ -610,7 +610,7 @@ stdio（DirectBackend 进程内直调 core）与 http（RestBackend→REST，被
 
 ## 17. 冻结契约与兼容铁则（动任何东西前必读）
 
-1. **`scripts/accept-m1.sh` 永冻结**（用户契约）；accept-m2..m9 与 **accept-m30 起新增的各验收脚本** **房冻**——修改须控制器显式授权并记 SDD 账本（修订处在脚本内注释标记 R-XX-N；R-M10-5 先例唯一例外）。历史修订要点（详见脚本内注释与 spec）：m9 三角色账号供给随 M15 账号入库改 bootstrap+建号（三角色行为断言原样保留）；m3 段 B 的 PG 目标切 pg_search 主路径 + 追加灾备冒烟 + 跨后端断言标注集合级；m2/m5/m7 政策性断言随 M30 自动批准政策修订（m5 段 2/3 改自动批准 + 等价即并，断言强度不降反增）；m2 「不进 /review 待审段」断言随观测段收窄为待审段切片。
+1. **`scripts/accept-m1.sh` 永冻结**（用户契约）；accept-m2..m9 与 **accept-m30 起新增的各验收脚本** **房冻**——修改须控制器显式授权并记 SDD 账本（修订处在脚本内注释标记 R-XX-N；R-M10-5 先例唯一例外）。**R-SCRPT-1（2026-11-25 用户裁定「测试脚本合并去重精简」）**：accept-m1（永冻结身份保留）与 m2/m5/m7/m8/m9 归档至 `scripts/archive/`（内容零改动，仅 cd 基准上移一级保持可跑；早期面已被 cargo e2e 大半覆盖）；m3/m30/m31/m32/m44/m46 保留在 `scripts/` 并库化去重——公共骨架函数上收 `scripts/lib.sh`（**lib.sh 自身房冻**：被全部保留面 source，修改视同修改所有验收脚本）。历史修订要点（详见脚本内注释与 spec）：m9 三角色账号供给随 M15 账号入库改 bootstrap+建号（三角色行为断言原样保留）；m3 段 B 的 PG 目标切 pg_search 主路径 + 追加灾备冒烟 + 跨后端断言标注集合级；m2/m5/m7 政策性断言随 M30 自动批准政策修订（m5 段 2/3 改自动批准 + 等价即并，断言强度不降反增）；m2 「不进 /review 待审段」断言随观测段收窄为待审段切片。
 2. **`config.example.toml` 零生效键**：只许注释（`example_config_effective_keys_frozen` 测试锁定）；sed 目标串 `8420` / `./data` / `interval_secs = 300` 不可触碰。
 3. **MCP wire 稳定**：工具签名/参数形状不变（新能力走 REST-only 可选参数——explain、since/until 先例——或 scope 值内语法）。已授权扩展面：M31 新增第五件 `mem_source(id)` 与 `mem_get` 的 additive `sources_readable` 键（spec §A4-3，非破例是明示授权）；M47 `mem_search` 返回包络对象化 `{hits, graph_hits?}`（R-M47-6 记档破例——工具名/参数名/hits 条目形状不动，数组顶层无法 additive 挂键，旧索引式消费者按 `.hits` 适配，公告归 M47 文档面）。
 4. **M1 行为契约**（accept-m1 锁定）：工具语义、save 返回 ULID（stdout 末行）、审核缺省等。
@@ -621,7 +621,7 @@ stdio（DirectBackend 进程内直调 core）与 http（RestBackend→REST，被
 
 - **全量口径（2026-11-24 实跑）**：1085 个测试通过 / 41 suites（cargo test --workspace --all-targets；含 PG 真库参数化等价）。标准入口 `scripts/test-all.sh` 四段：① workspace 测试（`--all-targets`——plain `cargo test` 不执行 example 单测，M19 教训）② `-p lingtai-cli --examples` 独立段 ③ clippy -D warnings ④ fmt --check；日志 tee `target/test-all.log`，尾行 `== test-all EXIT rc=N ==` 完成标记；fail-fast 带段名。关键性质：双后端逐测试等价、恒等式锁定（explain/recall）、行为级断言（wiremock 请求体/计数、库行级、版本链行数、逐字节输出比对）。
 - **测试容器矩阵（2026-11-24 起单容器三库，§14 有全景）**：`lingtai-pg17-all` @15436 三路 database——`LINGTAI_TEST_PG_DSN`→lingtai_tantivy（逃生舱夹具）/ `LINGTAI_TEST_PGSEARCH_DSN`→lingtai_test（pg_search 主路径）/ `LINGTAI_TEST_AGE_DSN`→lingtai_age（AGE 图）+ Neo4j `LINGTAI_TEST_NEO4J_URI` @17687 承载三图实现等价矩阵。容器未起时 PG/图用例**静默降级** skip（测试数不变——全绿 ≠ 双后端真跑了，跑前 `docker --context colima-dev ps` 确认）。M15 起 serve 多用户夹具全部走 DB 建号（生产同链路）。lingtai-cli watch daemon deadline 两例为负载敏感用例（高压偶发超时台账在案）。
-- **12 个验收脚本**（`scripts/`，端到端锁行为；房冻规约见 §17）：accept-m1/m2/m3/m5/m7/m8/m9（房冻）+ accept-m30（四管道自动批准 + audit 三分支 + /review 观测面全链）+ accept-m31（T0 原文回溯全链——REST 双语义 + MCP mem_source + 多用户 owner 门）+ accept-m32（组织批——encode 项目打标 + 团队画像 + gen 项目分组）+ accept-m44（晋升级 L1/L2 全链——授权面/三臂/泛化/events 白盒/MCP 三前缀冒烟/gen 项目节）+ accept-m46（交接单全链——跨用户状态机/越权对照/同人两例与 gen 注入路由/零漂移对照）。m3 挂 `LINGTAI_ACCEPT_PG_DSN`（指向 15436），段 B 含灾备冒烟；其余 sqlite 单后端。另有 cleanup-tmp.sh（残留清理）与 devlog-bootstrap.sh（自举链）。
+- **验收脚本 12 个**（端到端锁行为；房冻规约见 §17；R-SCRPT-1 后布局：早期 6 个在 `scripts/archive/`，活跃 6 个 + 公共骨架在 `scripts/`）：**活跃面**——accept-m3（双后端存储抽象，挂 `LINGTAI_ACCEPT_PG_DSN` 指向 15436，段 B 含灾备冒烟）+ accept-m30（四管道自动批准 + audit 三分支 + /review 观测面全链）+ accept-m31（T0 原文回溯全链——REST 双语义 + MCP mem_source + 多用户 owner 门）+ accept-m32（组织批——encode 项目打标 + 团队画像 + gen 项目分组）+ accept-m44（晋升级 L1/L2 全链——授权面/三臂/泛化/events 白盒/MCP 三前缀冒烟/gen 项目节）+ accept-m46（交接单全链——跨用户状态机/越权对照/同人两例与 gen 注入路由/零漂移对照），公共骨架 `scripts/lib.sh`（free_port/fixed_or_free/wait_http/wait_for/hash16/urlencode/fetch/pass/fail；超时次数经 `WAIT_HTTP_TRIES`/`WAIT_FOR_TRIES` 调，调用点零改动）；**归档面**——accept-m1（M1 基线契约，永冻结身份保留）与 m2/m5/m7/m8/m9（早期里程碑面，功能已被 test-all 的 cargo e2e 大半覆盖，内容零改动）。另有 cleanup-tmp.sh（残留清理）与 devlog-bootstrap.sh（自举链）。
 - **SDD 流程**（superpowers:subagent-driven-development）：每任务实现者→审查者→修复回合（≤5）→整分支终审；裁决链（R-XX-N）全部记 `.superpowers/sdd/<plan>/progress.md`——本文档任何条目的"为什么"都在那里。
 - 流程备忘：全量测试跨进程共享 PG 测试库会互 truncate 制造假失败——全量应排队执行。
 

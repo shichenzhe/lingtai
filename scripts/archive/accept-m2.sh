@@ -20,7 +20,7 @@
 # §0 工具链门禁（T-C2）：fmt --check 与 clippy -D warnings 先于功能段跑——
 #       风格/静态告警不清零，后面的功能验收没有意义（fails fast，信息带 §0）。
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 BIN="$PWD/target/debug/lingtai"
 WORK=$(mktemp -d)
 

@@ -878,12 +878,12 @@ require_approval = ["team:*", "project:*"]   # 共享库的新写入一律待审
 
 ### 里程碑验收脚本（冻结口径）
 
-`scripts/` 下 12 个 accept 脚本端到端锁行为：accept-m1 / m2 / m3 / m5 / m7 / m8 / m9（房冻）+ accept-m30 / m31 / m32 / m44 / m46。另有 `cleanup-tmp.sh`（验收残留清理，见文末）与 `devlog-bootstrap.sh`（自举语料流水线——把本仓开发会话经 ingest 采集 → dream 全链跑真 → 生成 devqa 评测集，评测节「真实语料四臂」读数的复现入口）。冻结与修订规则见文末「冻结契约说明」。
+验收脚本 12 个端到端锁行为（R-SCRPT-1 精简布局）：**活跃面** `scripts/` 下 accept-m3 / m30 / m31 / m32 / m44 / m46 + 公共骨架 `scripts/lib.sh`（free_port/wait_http/wait_for 等骨架函数收编，超时次数经 `WAIT_HTTP_TRIES`/`WAIT_FOR_TRIES` 调）；**归档面** `scripts/archive/` 下 accept-m1（永冻结身份保留）/ m2 / m5 / m7 / m8 / m9（早期里程碑面，功能已被 test-all 的 cargo e2e 大半覆盖；内容零改动，cd 基准上移一级保持可跑）。另有 `scripts/cleanup-tmp.sh`（验收残留清理，见文末）与 `scripts/devlog-bootstrap.sh`（自举语料流水线——把本仓开发会话经 ingest 采集 → dream 全链跑真 → 生成 devqa 评测集，评测节「真实语料四臂」读数的复现入口）。冻结与修订规则见文末「冻结契约说明」。
 
 #### M1 验收口径
 
 ```bash
-bash scripts/accept-m1.sh
+bash scripts/archive/accept-m1.sh
 ```
 
 脚本覆盖（固定使用 18420/8421 端口与 mktemp 临时数据目录，不触碰 `./data`）：
@@ -905,7 +905,7 @@ bash scripts/accept-m1.sh
 #### M2 验收口径
 
 ```bash
-bash scripts/accept-m2.sh
+bash scripts/archive/accept-m2.sh
 ```
 
 四段全绿输出 `ALL PASS`（serve 与假 LLM stub 均随机端口 + mktemp 数据目录）。spec §10 M2 验收四条的映射（「四类工具同库读写」由 MCP/REST/UI/gen 四类消费方共同覆盖）：
@@ -954,7 +954,7 @@ bash scripts/accept-m3.sh
 #### M5 验收口径（检索加权与 dream 升级/归并）
 
 ```bash
-bash scripts/accept-m5.sh
+bash scripts/archive/accept-m5.sh
 ```
 
 sqlite 单后端即可（双后端等价已由 accept-m3 锁定）。stub 按 system prompt 分派四种固定回执；`[search]` 三键与升级/归并窗口全部吃缺省值（验收的就是缺省行为）；`audit_sample = 0`（纠错级不掺和）。
@@ -977,7 +977,7 @@ sqlite 单后端即可（双后端等价已由 accept-m3 锁定）。stub 按 sy
 #### M7 验收口径（生命周期 + 运营 + 压缩注入）
 
 ```bash
-bash scripts/accept-m7.sh
+bash scripts/archive/accept-m7.sh
 ```
 
 sqlite 单后端；无 LLM stub（衰减级纯规则）。三项能力概述见上文各节（衰减级 / 运营统计 / PreCompact 注入）。
@@ -999,7 +999,7 @@ sqlite 单后端；无 LLM stub（衰减级纯规则）。三项能力概述见�
 #### M8 验收口径（Token 鉴权 + 衰减扫描水位）
 
 ```bash
-bash scripts/accept-m8.sh
+bash scripts/archive/accept-m8.sh
 ```
 
 sqlite 单后端；CLI 一律 `--config` 沙箱配置 + `LINGTAI_URL=` 置空，隔离宿主机 env 与 `~/.lingtai/config.toml`。
@@ -1057,7 +1057,7 @@ $ scripts/cleanup-tmp.sh --yes <path>...        # 只删所列路径（须为扫
 
 动任何冻结物前必读 design.md §17；要点：
 
-- `scripts/accept-m1.sh` **永冻结**（用户契约）；accept-m2..m9 / m30+ **房冻**——修改须控制器显式授权并记 SDD 账本（修订处在脚本内注释标记 R-XX-N）。本 README 的验收描述与脚本行为一致，描述错误同样误导验收。
+- `scripts/accept-m1.sh` **永冻结**（用户契约；R-SCRPT-1 归档至 `scripts/archive/`，身份保留）；accept-m2..m9 / m30+ **房冻**——修改须控制器显式授权并记 SDD 账本（修订处在脚本内注释标记 R-XX-N）；`scripts/lib.sh`（公共骨架）同房冻。本 README 的验收描述与脚本行为一致，描述错误同样误导验收。
 - `config.example.toml` **零生效键**：只许注释（测试 `example_config_effective_keys_frozen` 锁定）；sed 目标串 `8420` / `./data` / `interval_secs = 300` 不可触碰。
 - **MCP wire 稳定**：工具签名/参数形状不变，新能力走 REST-only 可选参数或 additive 键。已记破例：R-M47-6 `mem_search` 返回包络 breaking（裸数组 → `{"hits", "graph_hits"?}`）。
 - **零漂移铁则**：单 token / 无鉴权 + 缺省配置 = 既有行为零漂移；全部既有测试 + 验收脚本不改照绿是每批门槛。

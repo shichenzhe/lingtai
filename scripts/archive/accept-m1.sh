@@ -7,7 +7,7 @@
 #   4) export + 备份恢复   export 出 <id>.md；最新快照覆盖 lingtai.db（清 WAL/SHM）重启后可读
 # 说明：固定使用端口 18420/8421 与 mktemp 数据目录，不触碰 ./data。
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 BIN="$PWD/target/debug/lingtai"
 WORK=$(mktemp -d)
 PORT=18420

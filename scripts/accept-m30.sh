@@ -60,54 +60,10 @@ cargo fmt --all -- --check \
 cargo clippy --workspace --all-targets -- -D warnings \
   || { echo "FAIL(0 工具链门禁): clippy 存在告警（清零后重试）"; exit 1; }
 
-# 随机挑一个空闲 TCP 端口：curl 探测，rc=7（连接被拒）= 无人监听 = 空闲
-free_port() {
-  local p rc
-  for _ in $(seq 20); do
-    p=$((RANDOM % 20000 + 25000))
-    set +e
-    curl -s -o /dev/null --connect-timeout 1 --max-time 2 "http://127.0.0.1:$p/"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 7 ]; then echo "$p"; return 0; fi
-  done
-  return 1
-}
-
-# 固定口优先（被占则随机）：$1=首选端口 → stdout=可用端口
-fixed_or_free() {
-  local p=$1 rc
-  set +e
-  curl -s -o /dev/null --connect-timeout 1 --max-time 2 "http://127.0.0.1:$p/"
-  rc=$?
-  set -e
-  if [ "$rc" -eq 7 ]; then echo "$p"; else free_port; fi
-}
-
-# 就绪等待：GET 探活拿到任意 HTTP 响应即就绪（serve 200 / stub 501 均可）
-wait_http() { # $1=URL $2=日志文件（超时时打印尾部）
-  local i
-  for i in $(seq 50); do
-    curl -s -o /dev/null --connect-timeout 1 "$1" && return 0
-    sleep 0.2
-  done
-  echo "（$1 十秒内未就绪；日志尾部：）" >&2
-  tail -5 "$2" >&2 2>/dev/null || true
-  return 1
-}
-
-# 轮询等待断言成立（dream 异步节奏，慢机留余量）：$1=段落名 $2=描述
-# $3=判定函数名（退出 0 = 条件成立）；0.3s 间隔至多 55 次（≈16.5s），
-# schedule_secs=1 下正常 1-2 轮内成立。
-wait_for() {
-  local seg=$1 desc=$2 fn=$3 i
-  for i in $(seq 55); do
-    if "$fn"; then return 0; fi
-    sleep 0.3
-  done
-  echo "FAIL($seg): ${desc}（≈16.5s 内未成立）"
-  exit 1
-}
+# 骨架函数（free_port/fixed_or_free/wait_http/wait_for）上收 scripts/lib.sh
+# （R-SCRPT-1 库化去重，2026-11-25：本地实现删除，行为面等价；超时
+# 文案从「十秒/≈16.5s」改由次数推导「10s/55 次×0.3s」——非断言面）。
+source scripts/lib.sh
 
 cargo build -q -p lingtai-cli
 

@@ -49,35 +49,13 @@ cleanup() { # 杀尽子进程并回收（回收避免 bash 退出时打 Terminat
 }
 trap cleanup EXIT
 
+# 骨架函数（free_port/wait_http/hash16/urlencode/fetch/pass/fail）上收
+# scripts/lib.sh（R-SCRPT-1 库化去重，2026-11-25：本地实现删除，行为面
+# 等价——fetch 上收 accept-m31 超集版〔token 空时不带 header〕，本脚本
+# 调用点恒传非空 token 故等价；超时文案从「十秒」改由次数推导「10s」
+# ——非断言面）。PASS 计数器仍由本脚本初始化（lib 的 pass 递增之）。
+source scripts/lib.sh
 PASS=0
-pass() { PASS=$((PASS + 1)); echo "  PASS[$PASS] $1"; }
-fail() { echo "FAIL($1): $2"; exit 1; }
-
-# 随机挑一个空闲 TCP 端口：curl 探测，rc=7（连接被拒）= 无人监听 = 空闲
-free_port() {
-  local p rc
-  for _ in $(seq 20); do
-    p=$((RANDOM % 20000 + 25000))
-    set +e
-    curl -s -o /dev/null --connect-timeout 1 --max-time 2 "http://127.0.0.1:$p/"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 7 ]; then echo "$p"; return 0; fi
-  done
-  return 1
-}
-
-# 就绪等待：GET 探活拿到任意 HTTP 响应即就绪（200/401/302 均可）
-wait_http() { # $1=URL $2=日志文件（超时时打印尾部）
-  local i
-  for i in $(seq 50); do
-    curl -s -o /dev/null --connect-timeout 1 "$1" && return 0
-    sleep 0.2
-  done
-  echo "（$1 十秒内未就绪；日志尾部：）" >&2
-  tail -5 "$2" >&2 2>/dev/null || true
-  return 1
-}
 
 cargo build -q -p lingtai-cli \
   || { echo "FAIL(准备): cargo build 失败"; exit 1; }
@@ -86,25 +64,12 @@ command -v python3 >/dev/null 2>&1 \
   || { echo "FAIL(准备): 缺 python3（JSON 造数 / 断言 / 白盒直查依赖）"; exit 1; }
 
 # ---- 小工具（沿 accept-m31）：哈希 / URL 编码 / 白盒行 id / 造数 / 取回 ----
+# hash16 / urlencode / fetch 已上收 scripts/lib.sh（R-SCRPT-1）。
 
-# FNV-1a 64（16 位定宽小写 hex）——与 core content_hash16 同算法
-# （自证：foobar → 85944171f73967e8，core 单测同向量）
-hash16() {
-  python3 -c '
-import sys
-h = 0xcbf29ce484222325
-for b in sys.argv[1].encode("utf-8"):
-    h ^= b
-    h = (h * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
-print(f"{h:016x}")' "$1"
-}
+# hash16 与 core content_hash16 同算法（自证：foobar → 85944171f73967e8，
+# core 单测同向量）
 [ "$(hash16 foobar)" = "85944171f73967e8" ] \
   || { echo "FAIL(准备): hash16 与 core content_hash16 算法不符（自证向量失败）"; exit 1; }
-
-# 指针串整体 URL 编码（`:` → %3A——指针进路径段的家法）
-urlencode() {
-  python3 -c 'import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"
-}
 
 # transcript 行 id 白盒直查（capture 恒 204 无体，行 id 只在库内；owner 过滤
 # 收口到单行——同 (owner, machine, session) 恒恰一行）
@@ -137,10 +102,8 @@ capture() { # $1=machine $2=session $3=content $4=token $5=失败段落标签
   [ "$code" = "204" ] || { echo "FAIL($5): capture $1/$2 非 204（得 $code）"; exit 1; }
 }
 
-# GET 取回断言统一入口：body 落 outfile、stdout 回 HTTP code
-fetch() { # $1=url $2=outfile $3=token → stdout=code
-  curl -s -o "$2" -w '%{http_code}' -H "authorization: Bearer $3" "$1"
-}
+# GET 取回断言统一入口（fetch）已上收 scripts/lib.sh（R-SCRPT-1，m31
+# 超集版：token 空时不带 header——本脚本调用点恒传非空 token，等价）。
 # POST JSON：body 落 $WORK/resp.json、stdout 回 HTTP code
 post_json() { # $1=url $2=bodyfile $3=token → stdout=code
   curl -s -o "$WORK/resp.json" -w '%{http_code}' -X POST "$1" \

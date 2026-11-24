@@ -58,41 +58,10 @@ cargo fmt --all -- --check \
 cargo clippy --workspace --all-targets -- -D warnings \
   || { echo "FAIL(0 工具链门禁): clippy 存在告警（清零后重试）"; exit 1; }
 
-# 随机挑一个空闲 TCP 端口：curl 探测，rc=7（连接被拒）= 无人监听 = 空闲
-free_port() {
-  local p rc
-  for _ in $(seq 20); do
-    p=$((RANDOM % 20000 + 25000))
-    set +e
-    curl -s -o /dev/null --connect-timeout 1 --max-time 2 "http://127.0.0.1:$p/"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 7 ]; then echo "$p"; return 0; fi
-  done
-  return 1
-}
-
-# 固定口优先（被占则随机）：$1=首选端口 → stdout=可用端口
-fixed_or_free() {
-  local p=$1 rc
-  set +e
-  curl -s -o /dev/null --connect-timeout 1 --max-time 2 "http://127.0.0.1:$p/"
-  rc=$?
-  set -e
-  if [ "$rc" -eq 7 ]; then echo "$p"; else free_port; fi
-}
-
-# 就绪等待：GET 探活拿到任意 HTTP 响应即就绪（200/401/302 均可）
-wait_http() { # $1=URL $2=日志文件（超时时打印尾部）
-  local i
-  for i in $(seq 50); do
-    curl -s -o /dev/null --connect-timeout 1 "$1" && return 0
-    sleep 0.2
-  done
-  echo "（$1 十秒内未就绪；日志尾部：）" >&2
-  tail -5 "$2" >&2 2>/dev/null || true
-  return 1
-}
+# 骨架函数（free_port/fixed_or_free/wait_http）上收 scripts/lib.sh
+# （R-SCRPT-1 库化去重，2026-11-25：本地实现删除，行为面等价；超时
+# 文案从「十秒」改由次数推导「10s」——非断言面）。
+source scripts/lib.sh
 
 cargo build -q -p lingtai-cli
 
@@ -100,25 +69,12 @@ command -v python3 >/dev/null 2>&1 \
   || { echo "FAIL(准备): 缺 python3（白盒行 id 直查 / JSON 造数 / 断言依赖）"; exit 1; }
 
 # ---- 小工具：哈希 / URL 编码 / 白盒行 id / capture 造数 / 取回断言 ----
+# hash16 / urlencode / fetch 已上收 scripts/lib.sh（R-SCRPT-1）。
 
-# FNV-1a 64（16 位定宽小写 hex）——与 core tpointer::content_hash16 同算法
-# （自证：foobar → 85944171f73967e8，core 单测同向量）
-hash16() {
-  python3 -c '
-import sys
-h = 0xcbf29ce484222325
-for b in sys.argv[1].encode("utf-8"):
-    h ^= b
-    h = (h * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
-print(f"{h:016x}")' "$1"
-}
+# hash16 与 core content_hash16 同算法（自证：foobar → 85944171f73967e8，
+# core 单测同向量）
 [ "$(hash16 foobar)" = "85944171f73967e8" ] \
   || { echo "FAIL(准备): hash16 与 core content_hash16 算法不符（自证向量失败）"; exit 1; }
-
-# 指针串整体 URL 编码（`:` → %3A——指针进路径段的家法）
-urlencode() {
-  python3 -c 'import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"
-}
 
 # transcript 行 id 白盒直查（capture 恒 204 无体，行 id 只在库内；owner 过滤
 # 收口到单行——upsert 后同 (owner, machine, session) 恒恰一行）
@@ -156,14 +112,8 @@ capture() { # $1=machine $2=session $3=content [$4=bearer token] → 非 204 即
   [ "$code" = "204" ] || { echo "FAIL(准备): capture $2 非 204（得 $code）"; exit 1; }
 }
 
-# 取回断言统一入口：body 落 outfile、stdout 回 HTTP code（token 可空）
-fetch() { # $1=url $2=outfile $3=token(可空) → stdout=code
-  if [ -n "${3:-}" ]; then
-    curl -s -o "$2" -w '%{http_code}' -H "authorization: Bearer $3" "$1"
-  else
-    curl -s -o "$2" -w '%{http_code}' "$1"
-  fi
-}
+# fetch（取回断言统一入口：body 落 outfile、stdout 回 HTTP code，token 可空）
+# 已上收 scripts/lib.sh（R-SCRPT-1，本脚本即原始超集版）。
 
 # ============ 准备：无鉴权 serve A（owner 恒 default，主战场）============
 cat > "$WORK/serve-a.toml.in" <<EOF
