@@ -23,12 +23,12 @@ use lingtai_mcp::MemoryDto;
 use serde::Deserialize;
 
 /// push/pull 单请求整体超时。
-const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// pull 列表拉取上限（与 gen 的 LIST_LIMIT 同口径）。
-const LIST_LIMIT: usize = 200;
+pub(crate) const LIST_LIMIT: usize = 200;
 /// pull 翻页轮数上限（M4-A4，FU-B 递延清偿）：对忽略 offset 的旧/异常
 /// 服务端封顶 32 轮即停 + warn——同页重复更早拦截（见 [`list_all_active`]）。
-const MAX_PULL_PAGES: usize = 32;
+pub(crate) const MAX_PULL_PAGES: usize = 32;
 /// watch push 固定 tag。
 const AUTO_TAG: &str = "auto-memory";
 /// watch 条目的 source 前缀（`lt:file:<相对路径>`）。
@@ -97,14 +97,17 @@ fn title_of(body: &str, rel: &str) -> String {
 async fn list_active(
     client: &reqwest::Client,
     base: &reqwest::Url,
-    scope: &str,
+    scope: Option<&str>,
     offset: usize,
 ) -> Result<Vec<MemoryDto>> {
     let mut url = base.join("/api/memories").context("join /api/memories")?;
     {
         let mut q = url.query_pairs_mut();
         q.append_pair("status", "active");
-        q.append_pair("scope", scope);
+        // scope=None：参数整个不传 → 服务端跨全部 scope（M10 行级可见谓词收口）
+        if let Some(s) = scope {
+            q.append_pair("scope", s);
+        }
         q.append_pair("limit", &LIST_LIMIT.to_string());
         q.append_pair("offset", &offset.to_string());
     }
@@ -132,10 +135,10 @@ async fn list_active(
 /// 停止。两态均 warn 留痕后**停止翻页**（不重试、不补拉——服务端分页
 /// 行为异常须人工排查，M4-C 措辞修正：旧说法"下轮补齐"不成立，稳定
 /// 排序下封顶截断的尾部条目每轮都拉不到）。
-async fn list_all_active(
+pub(crate) async fn list_all_active(
     client: &reqwest::Client,
     base: &reqwest::Url,
-    scope: &str,
+    scope: Option<&str>,
 ) -> Result<Vec<MemoryDto>> {
     let mut entries = Vec::new();
     let mut offset = 0usize;
@@ -226,7 +229,7 @@ pub async fn push_file(
     // mtime）且内容不同 → 本地输：跳过上传仅 warn（离线期间的旧文件
     // 绝不覆盖他机已推送的新内容）。单页列表（第 0 页）：窗口外条目由
     // 服务端 R-M2-15 终审仲裁兜底
-    let entries = list_active(client, base, scope, 0).await?;
+    let entries = list_active(client, base, Some(scope), 0).await?;
     if let Some(m) = entries
         .iter()
         .find(|m| m.sources.iter().any(|s| s == &source))
@@ -291,7 +294,7 @@ pub async fn pull_once(
     dir: &Path,
     scope: &str,
 ) -> Result<PullReport> {
-    let entries = list_all_active(client, base, scope).await?;
+    let entries = list_all_active(client, base, Some(scope)).await?;
     let mut rep = PullReport::default();
     for m in &entries {
         let Some(rel) = rel_of_entry(m) else { continue };
@@ -1313,7 +1316,7 @@ mod tests {
         let base = spawn_degenerate_list_server("repeat").await;
         let entries = tokio::time::timeout(
             Duration::from_secs(10),
-            list_all_active(&http(), &base, SCOPE),
+            list_all_active(&http(), &base, Some(SCOPE)),
         )
         .await
         .expect("同页重复必须有限返回，不得无限翻页")
@@ -1333,7 +1336,7 @@ mod tests {
         let base = spawn_degenerate_list_server("endless").await;
         let entries = tokio::time::timeout(
             Duration::from_secs(10),
-            list_all_active(&http(), &base, SCOPE),
+            list_all_active(&http(), &base, Some(SCOPE)),
         )
         .await
         .expect("恒满页也必须封顶返回，不得无限翻页")
@@ -1354,6 +1357,37 @@ mod tests {
                 "第 {page} 页首条应已拉到"
             );
         }
+    }
+
+    /// Task1（OKF 兜底）：scope=None 不带 scope 参数 → 跨全部 scope 返回
+    /// （personal + team 都回，服务端无鉴权态无行级收口）；Some(x) 现行为零漂移。
+    #[tokio::test]
+    async fn list_all_active_none_scope_spans_all_scopes() {
+        let data = DataDir::new();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let base = spawn_serve(Arc::clone(&lt)).await;
+        // 播种：personal 1 条 + team 1 条（复用 seed_file_memory 的 scope 参数化——
+        // 其 scope 硬编码 personal:hjx，本测试直接用 lt.add 播 team 条）
+        lt.add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "team:eng".into(),
+            title: Some("t".into()),
+            // brief 原文 "b" 触发 core 校验（semantic body ≥10 字符），
+            // 等价放宽为 10 字符——类型与断言均按 brief 逐字保留
+            body: "b".repeat(10),
+            confidence: 0.6,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+        seed_file_memory(&lt, "memories/a.md", "x").await;
+        let client = http();
+        let all = list_all_active(&client, &base, None).await.unwrap();
+        assert_eq!(all.len(), 2, "无 scope 应跨 personal+team 全量");
+        let one = list_all_active(&client, &base, Some(SCOPE)).await.unwrap();
+        assert_eq!(one.len(), 1, "Some(scope) 仍按 scope 过滤（零漂移）");
     }
 
     // ---- 纯函数 ----
