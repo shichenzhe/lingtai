@@ -1132,7 +1132,10 @@ mod tests {
             "# 守护标题\n守护正文内容。\n",
         );
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        // deadline 24s（2026-11-24 flaky 判别：单跑 7s 贴原 8s 上限、组合跑
+        // 抖过界、低载基线 2s——8s 对多会话并发负载机器过紧，3 倍余量宽容化；
+        // 测的是收敛性非竞速，宽容不弱化断言语义）
+        let deadline = std::time::Instant::now() + Duration::from_secs(24);
         loop {
             let ids = lt
                 .store
@@ -1182,7 +1185,8 @@ mod tests {
         });
 
         // deadline 轮询：本地文件应被初始 pull 更新为服务端新内容
-        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        // （24s 宽容化——同上：多会话并发负载下 8s 过紧，M44 期间 flaky 判别定案）
+        let deadline = std::time::Instant::now() + Duration::from_secs(24);
         loop {
             if read_file(memdir.path(), "memories/stale.md").contains("服务端新内容") {
                 break;
