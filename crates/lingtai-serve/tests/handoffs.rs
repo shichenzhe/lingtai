@@ -30,6 +30,8 @@
 //!   （不重复落事件）；
 //! - redirect：pending 态 from|超管、accepted 态仅超管（from → 403）；
 //!   to_user 变更 + to_machine/to_agent 清空；old_to/new_to 入审计；
+//!   目标 username 形态非法 → 400（R-M46-4-1：serve 侧 valid_username
+//!   前置校验，store 白名单为防御纵深）；
 //! - decline：仅 to 且 pending（单保持 pending）；reason 可缺省/空串，
 //!   落详情 declined 键（Task 3 回查 × Task 4 落事件打通）；
 //! - 越权 carol 全动作 404（与无行同码同文案，存在性不泄露）；幽灵 id
@@ -759,8 +761,10 @@ async fn handoff_action_state_machine_and_permissions() {
         "accepted 态超管 redirect 应 200"
     );
     assert_eq!(json_body(resp).await["to_user"], "carol");
-    // redirect 目标 username 形态非法（store 校验）→ 409（动作面 Invalid
-    // 统一判 409 口径——非 400 通用表）
+    // redirect 目标 username 形态非法 → 400（R-M46-4-1 携带项：serve 侧
+    // `auth::valid_username` 前置校验，调 store 之前——修正"缺 to_user 键
+    // 400 / 键在形态坏 409"的内部不一致，body 输入问题统一 400 通用表；
+    // store 侧白名单仍是防御纵深）
     let resp = bearer(
         &app,
         &alice,
@@ -771,8 +775,8 @@ async fn handoff_action_state_machine_and_permissions() {
     .await;
     assert_eq!(
         resp.status(),
-        StatusCode::CONFLICT,
-        "redirect 目标形态非法应 409"
+        StatusCode::BAD_REQUEST,
+        "redirect 目标形态非法应 400（serve 前置校验）"
     );
 
     // ===== decline：仅 to 且 pending；单保持 pending；reason 落详情 declined =====

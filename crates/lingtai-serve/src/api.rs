@@ -2040,9 +2040,12 @@ async fn handoff_cancel(
     }
 }
 
-/// POST /api/handoffs/{id}/redirect 请求体：`to_user` 必填（username
-/// 形态校验 store 侧 [`StoreBackend::redirect_handoff`] 已有——非法按
-/// 动作面口径 → 409）。
+/// POST /api/handoffs/{id}/redirect 请求体：`to_user` 必填。username
+/// 形态白名单**serve 侧前置校验**（R-M46-4-1：[`auth::valid_username`]
+/// 形态错 → 400 [`error_response`] 通用表，在调 store 之前——修正"缺
+/// to_user 键 400 / 键在形态坏 409"的内部不一致，body 输入问题统一
+/// 400；store 侧 [`StoreBackend::redirect_handoff`] 白名单保留为防御
+/// 纵深）。
 #[derive(Deserialize)]
 struct HandoffRedirectRequest {
     to_user: String,
@@ -2073,6 +2076,15 @@ fn handoff_body_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, C
 /// 409（状态冲突优先于角色判定——store 同文案拒）。改写 to_user 并清空
 /// to_machine/to_agent（原受赠人的机器/代理提示对新受赠人不再成立，
 /// store 侧已实现）。审计 `handoff.redirected`（old_to/new_to）。
+///
+/// R-M46-4-2：期望态 CAS——store `redirect_handoff` 按**授权判定所读
+/// 状态**（`rec.status`）条件 UPDATE（`AND status = expect`）：授权读值
+/// 与写时状态不符（并发 accept 翻态后 from 绕过"accepted 仅超管"授权
+/// 窗 / 并发改派翻态）→ 0 行命中 → `Invalid` → 409，客户端重读重判。
+/// `old_to` 沿授权读值（CAS 保证读时状态 = 写时状态；同态并发改派的
+/// old_to 漂移面由"改派不改状态、事件记录授权所见值"口径兜底——事件
+/// 轨迹不失真的实现简者）。
+/// 目标 username 形态**serve 侧前置校验**（R-M46-4-1）→ 形态错 400。
 async fn handoff_redirect(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -2106,11 +2118,23 @@ async fn handoff_redirect(
         Ok(r) => r,
         Err(e) => return error_response(anyhow::Error::new(e)),
     };
+    // R-M46-4-1：目标 username 形态 serve 侧前置校验（调 store 之前）——
+    // body 输入问题 → 400 通用表（与缺 to_user 键 400 同形态，消除
+    // "键在形态坏走 409"的动作面内部不一致）
+    if !crate::auth::valid_username(&req.to_user) {
+        return error_response(anyhow::Error::new(CoreError::Invalid(format!(
+            "redirect 目标 username {:?} 非法：须匹配白名单 \
+             ^[a-z0-9][a-z0-9_-]{{0,31}}$（小写字母/数字开头，可含连字符与下划线，至多 32 字符）",
+            req.to_user
+        ))));
+    }
     let old_to = rec.to_user.clone();
+    // 期望态 = 授权判定所读状态（pending-redirect / accepted-redirect 各
+    // 传对应期望态）——store 条件 UPDATE CAS 收口并发翻态竞窗
     match st
         .lt
         .store
-        .redirect_handoff(&id, &req.to_user, &actor)
+        .redirect_handoff(&id, &req.to_user, rec.status, &actor)
         .await
     {
         Ok(updated) => {
