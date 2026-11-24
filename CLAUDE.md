@@ -1,0 +1,87 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## 项目定位
+
+LingTai（灵台）是自托管的 Agent 记忆中枢服务（Rust workspace，6 crates，edition 2024 / Rust 1.85）：以可插拔存储后端（缺省 SQLite 单机零配置；团队部署 PostgreSQL 三件套）为唯一事实源沉淀记忆与会话底账，经 MCP/REST 供 Claude Code、Codex、Cursor 等客户端检索写入。五层架构：L0 底账（存储）→ L1 服务（serve）→ L2 提炼（dream）→ L3 适配（MCP/hooks）→ L4 治理。
+
+**注意仓库边界**：本目录（`lingtai/`）是 git 仓库根；父目录 `../` 不是 git 仓库但持有权威 spec（`../docs/superpowers/specs/`）与部分 SDD 账本（`../.superpowers/sdd/`）。
+
+## 常用命令
+
+```bash
+# 构建与冒烟
+cargo build --release
+./target/release/lingtai serve                # REST + MCP(http) + Web UI，bind 0.0.0.0:8420
+./target/release/lingtai doctor               # 连通性自检（REST + MCP 握手，失败退出码 1）
+
+# 全量验证（标准入口，四段：workspace 测试 / examples / clippy / fmt）
+scripts/test-all.sh                           # 日志落 target/test-all.log，尾行 `== test-all EXIT rc=N ==` 是完成标记
+
+# 单测（标准 cargo 方式）
+cargo test -p lingtai-core <test_name>
+cargo test -p lingtai-serve --lib             # 单 crate
+
+# Lint
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+
+# 里程碑验收（端到端锁行为，见「冻结契约」）
+scripts/accept-m1.sh                          # 各 accept-m<N>.sh 对应里程碑
+```
+
+### 测试环境与陷阱
+
+- **PG/图引擎真库测试**依赖容器（colima dev profile），DSN 缺省值已内置于 test-all.sh——**单容器三库矩阵（2026-11-24 起）**：`lingtai-pg17-all`（PG17 三合一 age+pg_search+vector）@15436 一个实例承载三路 database——`LINGTAI_TEST_PG_DSN`→`/lingtai_tantivy`（tantivy 逃生舱路径）、`LINGTAI_TEST_PGSEARCH_DSN`→`/lingtai_test`（pg_search 主路径）、`LINGTAI_TEST_AGE_DSN`→`/lingtai_age`（AGE 图引擎，库上已 `CREATE EXTENSION age` + `create_graph('lingtai')`）；`LINGTAI_TEST_NEO4J_URI`@17687（独立 Neo4j 容器）。实例级引导（`lingtai_ro` 角色 / `lingtai_noext` / `lingtai_test_restore` 库）容器重建后须重做（机器级步骤见项目记忆 lingtai-pg-test-env）。容器环境定义在 `environments/pg17-all/`。
+- **容器未起时用例静默降级**（skip-warn 只跑 sqlite，测试数不变）——全绿 ≠ 双后端真跑了。跑前用 `docker --context colima-dev ps` 确认容器活着。
+- **全量测试跨进程共享 PG 测试库会互 truncate 制造假失败**——全量应排队执行，勿并行。
+- **plain `cargo test --workspace` 不执行 example 单测**（只编译；M19 教训）——全量口径必须 `--all-targets`。
+- `LINGTAI_TEST_PG_RESTORE_DSN` 勿配只读用户（快照 restore 用例会 42501 红）。
+
+## 架构
+
+### Crate 拓扑（依赖方向：core ← dream/ingest/mcp ← serve/cli）
+
+| Crate | 职责 |
+|---|---|
+| `lingtai-core` | 领域内核，无 axum 依赖面：`backend.rs`（StoreBackend async trait 契约）、`sqlite.rs`/`pg.rs`（双后端实现，逐测试行为等价）、`graph.rs`（GraphBackend 适配层三实现：Relational 递归 CTE / AGE / Neo4j）、`index.rs`（tantivy BM25 + jieba）、`vector.rs`（Embedder/Reranker 注入 + RRF 融合）、`model.rs`（类型/状态机）、`llm.rs`、`redact.rs`、`tpointer.rs`（`lt:t:` 等指针解析原语）、`export.rs`（Markdown 逃生舱） |
+| `lingtai-dream` | L2 离线提炼十 pass：encode（transcripts→episodic，内挂 audit_write 矛盾钩子 M43）/ audit（矛盾审计）/ upgrade / merge / profile / decay / link（记忆边）/ entity（M47 实体三元组抽取）/ promote（M44：personal→project 晋升 / project→team 泛化） |
+| `lingtai-mcp` | MCP 工具五件套 mem_search / mem_get / mem_add / mem_capture / mem_source；direct（serve 进程内直调 core）与 rest（local 网关转发）两形态同 schema；mem_search 返回 M47 起为包络 `{"hits", "graph_hits"?}`（R-M47-6 breaking，graph_hits 为实体图谱独立上下文块） |
+| `lingtai-serve` | axum：REST `/api` + MCP `/mcp` + Web UI（零 JS）+ 备份 + dream/ingest 调度 + auth（token/多用户）+ governance |
+| `lingtai-cli` | 二进制 `lingtai`：serve / local / save / search / get / index / export / gen / embed / watch / import / pull / eval / config / doctor（15 子命令） |
+| `lingtai-ingest` | 多 Agent 会话采集适配层（`adapters/`：claude-code / pi / opencode / codex / gemini-cli / cursor / trae 等），切段/脱敏/时间保真公共层 |
+
+### 关键结构决策
+
+- **serve 是唯一写入点**；`lingtai local` 是每台机器的 stdio MCP 网关（默认 127.0.0.1:8421）反代 serve。REST save / MCP mem_add 恒落 pending 待审（M30 政策），dream 四管道自动批准直 active（安全网 = 版本链可回滚 + events 审计）。
+- **双后端等价铁则**：同一套行为语义在 SQLite 与 PG 上逐测试等价。PG 形态 BM25 缺省走 pg_search（内置），tantivy 是逃生舱；图谱面与存储面正交（sqlite + Neo4j 合法，sqlite + age 拒绝）。
+- **PG 单写者守卫**（M20/M25）：session advisory lock 启动强制 + 守卫连接周期探活，失联/失锁 fail-closed 退出。
+- **transcripts 按 `(owner, machine, session_id)` upsert**，Rewrite 触发旧 source 记忆软失效联动（置 conflict 不删除）；owner 由 token 解析，租户不可客户端声明。
+- **指针族**：`lt:t:`（transcript T0 原文）、`lt:e:`（encode 簇）、`lt:promote:`/`lt:generalize:`（M44 晋升/泛化），消费面 = REST `GET /api/transcripts/:id`（双语义）+ MCP `mem_source`。
+
+### 运行时配置
+
+- 服务端：`config.example.toml`（本地）/ `config.server.example.toml`（团队 PG）；`[llm.*]` 全部可选——未配置 = 能力关闭不报错（降级铁则：检索退化纯 BM25、L0/gen 降级省段）。
+- 客户端：`LINGTAI_URL` / `LINGTAI_TOKEN` 环境变量 > `~/.lingtai/config.toml` > 内置默认。
+- Claude Code 接入物在 `integrations/claude-code/`（hooks 三脚本 + settings 模板 + CLAUDE-memory.md 记忆规范）。
+
+## 文档权威序（冲突时从左到右优先）
+
+1. **spec**：`../docs/superpowers/specs/`（权威条款，§12.x 为各里程碑修订记录）
+2. **design.md**：实现现状全景（20 节；§16 配置全参考、§17 冻结契约、§18 测试体系、§20 已知边界）——**每个里程碑完成时须滚动更新**
+3. **README.md**：使用手册（CLI 参考 / 配置参考 / 各特性专节 / 验收口径）
+
+**「为什么」的账本**在 `.superpowers/sdd/<plan>/progress.md`（SDD 流程：实现者→审查者→修复回合→整分支终审；裁决链 R-XX-N 全记录）。外层 `../.superpowers/sdd/` 也有部分计划的账本。
+
+## 冻结契约（动任何东西前必读 design.md §17）
+
+- `scripts/accept-m1.sh` **永冻结**（用户契约）；accept-m2..m9 / m30+ **房冻**——修改须控制器显式授权并记 SDD 账本（修订处在脚本内注释标记 R-XX-N）。
+- `config.example.toml` **零生效键**：只许注释（测试 `example_config_effective_keys_frozen` 锁定）；sed 目标串 `8420` / `./data` / `interval_secs = 300` 不可触碰。
+- **MCP wire 稳定**：工具签名/参数形状不变，新能力走 REST-only 可选参数或 additive 键（已记破例：R-M47-6 mem_search 返回包络 breaking，见上表 lingtai-mcp 行）。
+- **零漂移铁则**：单 token / 无鉴权 + 缺省配置 = 既有行为零漂移；全部既有测试 + 验收脚本不改照绿是每批门槛。
+- `/api/stats` dream 段恒五键（accept-m7 冻结断言）。
+
+## 语言
+
+与用户交流、提交信息、文档、代码注释均使用中文（沿仓库现状）；技术术语与代码标识符保持原文。

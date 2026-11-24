@@ -1,0 +1,20 @@
+services:
+  pg17-all:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: lingtai-pg17-all:latest
+    container_name: lingtai-pg17-all
+    environment:
+      POSTGRES_USER: lingtai
+      POSTGRES_PASSWORD: lingtai
+      POSTGRES_DB: lingtai_test
+    ports:
+      - "127.0.0.1:15436:5432"
+    # pg_search 0.15+ 需预载；AGE 由会话 LOAD（lingtai after_connect 处理）
+    command: ["postgres", "-c", "shared_preload_libraries=pg_search"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lingtai -d lingtai_test"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
