@@ -103,6 +103,17 @@ pub struct ExplainOutcome {
 
 // ---- M47 T3（spec 2026-11-24 实体图谱）：graph_hits 消费面 ----
 
+/// graph_hits 实体匹配的最小参与长度（M47 C-3 终审收窄）：token 与
+/// 实体名（均归一化后）`chars().count()` 达本值才参与互相包含判定。
+/// 论证：「BM25 与向量的融合结论」类查询的单字 token（「与」「的」）
+/// 与单字实体名的互含是宽匹配噪声主源（终审 C-3 实测 60 条宽块的
+/// 归因——单字 token 与实体名互含把无关节点全量锚定）；而 devlog
+/// 语料中文单字实体（「钱」「债」级语义）无实例、英文单字母实体同
+/// ——2 字符地板对真实命中面零损（中文实体起步即双字词，英文缩写
+/// 起步即双字母）。字符数按 Unicode scalar 计（`chars().count()`），
+/// 与中英文混排形态一致（`len()` 字节数会把单汉字当 3，口径漂移）。
+const MIN_MATCH_CHARS: usize = 2;
+
 /// 实体图谱消费面的单条线性化三元组（M47 T3，spec §2.3）：
 /// `src_name → predicate → dst_name` + 溯源。`src_status` = 溯源记忆
 /// **当前**逻辑状态（active/pending/conflict/archived；行已物理清理 →
@@ -940,9 +951,11 @@ impl Lingtai {
     ///    [`crate::backend::normalize_entity_name`] 归一（与存储侧同
     ///    归一源防漂移），与 scope 内实体名**互相包含**判定——
     ///    token 含实体名（无空格中文整 token 如「怎么部署lingtai」内含
-    ///    实体名）或实体名含 token（「pg」命中「pgbouncer」）。子串
-    ///    互含是双向召回优先的最小形态：短实体名嵌长词的噪声面由
-    ///    消费方按 `src_status`/溯源自行裁量，精度读数后再收口径；
+    ///    实体名）或实体名含 token（「pg」命中「pgbouncer」）。互含
+    ///    双向召回优先，但有**长度门**（M47 C-3）：token 与实体名均须
+    ///    ≥ [`MIN_MATCH_CHARS`] 字符——单字 token（「与」「的」）与
+    ///    单字实体名的互含是宽匹配噪声主源（终审 60 条宽块归因），
+    ///    门后由消费方按 `src_status`/溯源自行裁量，精度读数后再收口径；
     /// 3. **子图**：命中实体 id 集为种子，
     ///    [`StoreBackend::relations_from_entities`]（邻接发现无向、返回
     ///    保持有向三元组；hops 钳 `1..=2`）；
@@ -985,12 +998,18 @@ impl Lingtai {
         if entities.is_empty() {
             return Ok(Vec::new());
         }
+        // 互含匹配 + 双长度门（M47 C-3）：token 与实体名（存储即归一
+        // 形态）均须 ≥ [`MIN_MATCH_CHARS`] 字符——单字 token 与单字
+        // 实体名的互含是宽匹配噪声主源（终审 60 条宽块归因），两侧
+        // 同门（只拦一侧拦不住「与」==实体「与」的精确相等形态）
         let matched: Vec<String> = entities
             .iter()
             .filter(|e| {
-                tokens
-                    .iter()
-                    .any(|t| e.name.contains(t.as_str()) || t.contains(e.name.as_str()))
+                e.name.chars().count() >= MIN_MATCH_CHARS
+                    && tokens.iter().any(|t| {
+                        t.chars().count() >= MIN_MATCH_CHARS
+                            && (e.name.contains(t.as_str()) || t.contains(e.name.as_str()))
+                    })
             })
             .map(|e| e.id.clone())
             .collect();
@@ -8237,6 +8256,158 @@ mod graph_hits_tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    /// 长度门（M47 C-3）：参与互含的 token 与实体名（均归一化后）
+    /// `chars().count() >= 2`。三侧锁定：
+    /// - ① 单字 token 不命中任何实体名——「与」（「参与度」含之）与
+    ///   「a」（「apple」含之）旧口径 name⊃token 命中，门后不锚定；
+    /// - ② 单字实体名不参与互含——长 token 内含单字名（「钱包设计」⊃
+    ///   「钱」、「rust语言」⊃「r」）旧口径 token⊃name 命中，门后不锚定；
+    /// - ③ ≥2 字符两侧匹配不变——「向量的融合结论」整 token 仍内含
+    ///   「向量」命中（token⊃name 合法侧，块非空）。
+    ///
+    /// 每个实体都挂边（环拓扑）保证断言区分度：空图结论只能来自门，
+    /// 不可能来自「锚定实体无邻接」的合法空态。
+    #[tokio::test]
+    async fn graph_hits_length_gate_single_char_sides() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let m = lt.add(sem("参与度与apple的钱包正文。")).await.unwrap();
+        let mut ids = Vec::new();
+        for name in ["参与度", "apple", "钱", "r", "向量"] {
+            ids.push(lt.store.upsert_entity(name, SCOPE, None).await.unwrap());
+        }
+        for i in 0..ids.len() {
+            let dst = ids[(i + 1) % ids.len()].clone();
+            lt.store
+                .insert_relation(&ids[i], &dst, "关联", &m.id, SCOPE)
+                .await
+                .unwrap();
+        }
+        lt.set_entity_graph_query(true, 1);
+
+        // ① 单字 token：含该字的实体名不再命中
+        assert!(
+            lt.search_graph_hits("与", SCOPE, 1)
+                .await
+                .unwrap()
+                .is_empty(),
+            "单字 token「与」不命中含它的实体名「参与度」"
+        );
+        assert!(
+            lt.search_graph_hits("a", SCOPE, 1)
+                .await
+                .unwrap()
+                .is_empty(),
+            "单字母 token「a」不命中含它的实体名「apple」"
+        );
+        assert!(
+            lt.search_graph_hits("与 a", SCOPE, 1)
+                .await
+                .unwrap()
+                .is_empty(),
+            "纯单字 token 查询整体空"
+        );
+
+        // ② 单字实体名：长 token 内含单字名不再命中
+        assert!(
+            lt.search_graph_hits("钱包设计", SCOPE, 1)
+                .await
+                .unwrap()
+                .is_empty(),
+            "单字实体名「钱」不参与互含（token⊃name 侧拦）"
+        );
+        assert!(
+            lt.search_graph_hits("rust语言", SCOPE, 1)
+                .await
+                .unwrap()
+                .is_empty(),
+            "单字母实体名「r」不参与互含（token⊃name 侧拦）"
+        );
+
+        // ③ ≥2 字符匹配不变：整 token 内含「向量」仍命中（环拓扑下
+        //    无向邻接入边 r→向量 + 出边 向量→参与度 恰 2 条——单字
+        //    实体 r 作为邻接端点在场是子图遍历语义，门只拦锚定不拦
+        //    邻居端点）
+        let hits = lt
+            .search_graph_hits("向量的融合结论", SCOPE, 1)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2, "≥2 字符互含不受门影响（token⊃name 合法侧）");
+        assert!(
+            hits.iter()
+                .all(|h| h.src_name == "向量" || h.dst_name == "向量")
+        );
+    }
+
+    /// 宽块回归（M47 C-3 终审 60 条宽块归因——「BM25 与向量的融合结论」
+    /// 类查询形态）：单字 token（「与」）与单字实体名（「的」「论」嵌长
+    /// token）是宽匹配噪声主源，门后块尺寸收敛——同图同查询，锚定集从
+    /// 全部 6 实体（6 边全出）收敛到 3 个 ≥2 字符实体（2 条边），且块内
+    /// 无单字实体端点；纯单字 token 查询（「与 的 论」= 与/的/论 实体名
+    /// 精确相等形态）恒空。
+    #[tokio::test]
+    async fn graph_hits_length_gate_wide_block_convergence() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let m = lt.add(sem("bm25 与 向量 的 融合 结论。")).await.unwrap();
+        let mut legit = Vec::new();
+        for name in ["bm25", "向量", "融合结论"] {
+            legit.push(lt.store.upsert_entity(name, SCOPE, None).await.unwrap());
+        }
+        lt.store
+            .insert_relation(&legit[0], &legit[1], "融合", &m.id, SCOPE)
+            .await
+            .unwrap();
+        lt.store
+            .insert_relation(&legit[1], &legit[2], "得出", &m.id, SCOPE)
+            .await
+            .unwrap();
+        // 噪声分量：单字实体自有边（与门判断无关的独立连通分量——
+        // 无门口径下被单字 token/嵌名锚定连带出块）
+        let mut noise = Vec::new();
+        for name in ["与", "的", "论"] {
+            noise.push(lt.store.upsert_entity(name, SCOPE, None).await.unwrap());
+        }
+        lt.store
+            .insert_relation(&noise[0], &noise[1], "关联", &m.id, SCOPE)
+            .await
+            .unwrap();
+        lt.store
+            .insert_relation(&noise[1], &noise[2], "关联", &m.id, SCOPE)
+            .await
+            .unwrap();
+        lt.set_entity_graph_query(true, 1);
+
+        // 「X 与 Y 的结论」形态：token = [bm25, 与, 向量的融合结论]
+        //（「与」单字被拦；「的」「论」单字实体名嵌长 token 被拦；
+        //  bm25/向量/融合结论 三个 ≥2 字符锚定照常）
+        let hits = lt
+            .search_graph_hits("bm25 与 向量的融合结论", SCOPE, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.len(),
+            2,
+            "块尺寸收敛：仅 ≥2 字符实体锚定（无门口径 6 实体 6 边全出）"
+        );
+        for h in &hits {
+            assert!(
+                h.src_name.chars().count() >= 2 && h.dst_name.chars().count() >= 2,
+                "宽块内无单字实体端点：{h:?}"
+            );
+        }
+
+        // 纯单字 token 查询：与/的/论 实体名精确相等也拦（门判两侧，
+        // 不是只判 token 侧）
+        assert!(
+            lt.search_graph_hits("与 的 论", SCOPE, 1)
+                .await
+                .unwrap()
+                .is_empty(),
+            "单字实体名即便 token 精确相等也不出块"
         );
     }
 
