@@ -3,7 +3,6 @@
 //! 落盘原子性由 [`write_tree_atomic`]（Task 3）负责。
 
 use std::collections::BTreeMap;
-use std::cmp::Reverse;
 
 use lingtai_mcp::MemoryDto;
 
@@ -153,16 +152,12 @@ pub(crate) fn build_tree(entries: &[MemoryDto], meta: &PullMeta) -> Vec<(String,
         files.insert(format!("{dir}/MEMORY.md"), body);
     }
 
-    // 根索引：scope 行按（条数降序，scope 字典序）——测试 7 断言口径
-    // （team:eng(2 条) 先于 project:lingtai(1 条)；稳定排序保平局字典序）
-    let mut root_rows: Vec<(&String, &String, usize)> =
-        scopes.iter().map(|(s, (d, n))| (s, d, *n)).collect();
-    root_rows.sort_by_key(|&(_, _, n)| Reverse(n));
+    // 根索引：BTreeMap 迭代即 scope 字典序（spec A3 裁定口径）
     let mut root = format!(
         "# LingTai 共享记忆本地副本\n\n> 快照时间：{}（见 manifest.toml）——lingtai serve 不可用时的检索 fallback\n\n",
         meta.generated_at
     );
-    for (scope, dir, count) in &root_rows {
+    for (scope, (dir, count)) in &scopes {
         root.push_str(&format!("- {scope}（{count} 条）→ {dir}/MEMORY.md\n"));
     }
     files.insert("MEMORY.md".into(), root);
@@ -283,7 +278,7 @@ mod tests {
         let root = files.iter().find(|(p, _)| p == "MEMORY.md").unwrap().1.clone();
         let pos_eng = root.find("team:eng（2 条）→ team/eng/MEMORY.md").unwrap();
         let pos_proj = root.find("project:lingtai（1 条）→ project/lingtai/MEMORY.md").unwrap();
-        assert!(pos_eng < pos_proj, "scope 字典序");
+        assert!(pos_proj < pos_eng, "scope 字典序");
         assert!(root.contains("2026-11-24T12:00:00+08:00"), "快照时间行");
         let man = files.iter().find(|(p, _)| p == "manifest.toml").unwrap().1.clone();
         assert!(man.starts_with("generated_at = \"2026-11-24T12:00:00+08:00\"\nserver_url = \"http://127.0.0.1:8420\"\nidentity = \"default\"\ntotal = 3\n\n[scopes]\n"));
