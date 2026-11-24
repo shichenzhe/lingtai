@@ -7,30 +7,24 @@ use std::collections::BTreeMap;
 use lingtai_mcp::MemoryDto;
 
 /// 五类 type 的子目录名，兼作 scope 段保留字（防子 scope 与 type 目录撞名）。
-// Task 4（pull 命令主体）消费本模块接口；bin 构建下暂无调用方，测试构建全可达
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const TYPE_DIRS: [&str; 5] =
     ["semantic", "procedural", "episodic", "feedback", "user"];
 /// 文件名保留字（同上防撞）。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const RESERVED_FILES: [&str; 3] = ["MEMORY.md", "profile.md", "manifest.toml"];
 
 /// 拉取元信息（manifest 素材）。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct PullMeta {
     pub generated_at: String, // RFC3339（客户端本地时钟）
     pub server_url: String,
     pub identity: String, // default_user，不落 token
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn is_shared_scope(scope: &str) -> bool {
     !scope.starts_with("personal:")
 }
 
 /// scope → 相对目录：`team:eng:proj` → `team/eng/proj`。
 /// 任一段为空 / 含 `/` `\` `\0` / 命中保留字 → None（调用方跳过并 warn）。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn scope_dir(scope: &str) -> Option<String> {
     let mut parts = Vec::new();
     for seg in scope.split(':') {
@@ -47,25 +41,21 @@ pub(crate) fn scope_dir(scope: &str) -> Option<String> {
 }
 
 /// 画像派生单键：user 型且 sources 含 `lt:profile:` 前缀（与 dream 测试同口径）。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn is_profile_entry(m: &MemoryDto) -> bool {
     m.type_ == "user" && m.sources.iter().any(|s| s.starts_with("lt:profile:"))
 }
 
 /// 展示标题：无标题条目取正文前 30 字符（search 表格同口径）。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn display_title(m: &MemoryDto) -> String {
     m.title.clone().unwrap_or_else(|| m.body.chars().take(30).collect())
 }
 
 /// YAML 安全双引号串：单行化（换行 → 空格）+ 转义 `\` 与 `"`。
-#[cfg_attr(not(test), allow(dead_code))]
 fn yaml_str(s: &str) -> String {
     let one_line = s.replace(['\r', '\n'], " ");
     format!("\"{}\"", one_line.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn entry_rel(m: &MemoryDto) -> Option<String> {
     let dir = scope_dir(&m.scope)?;
     Some(if is_profile_entry(m) {
@@ -75,7 +65,6 @@ fn entry_rel(m: &MemoryDto) -> Option<String> {
     })
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn entry_content(m: &MemoryDto) -> String {
     let tags = m.tags.iter().map(|t| yaml_str(t)).collect::<Vec<_>>().join(", ");
     format!(
@@ -95,7 +84,6 @@ fn entry_content(m: &MemoryDto) -> String {
 /// 组装整棵 OKF 树（相对路径 → 内容，BTreeMap 迭代即字典序稳定）。
 /// 跳过的 scope（路径非法/保留字）逐条 tracing::warn，不进树、不计数；
 /// personal 前缀等非共享 scope 直接过滤（共享副本不含个人记忆）。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_tree(entries: &[MemoryDto], meta: &PullMeta) -> Vec<(String, String)> {
     // 确定性排序：同 scope 同 type 按 id（profile 覆盖语义 = 同 scope 后写胜，
     // 排序保证唯一结果）
@@ -180,7 +168,6 @@ pub(crate) fn build_tree(entries: &[MemoryDto], meta: &PullMeta) -> Vec<(String,
 
 /// 原子落盘：非空无 manifest 的目录拒绝（防误删用户文件）；写入同父临时
 /// 目录 → 旧树换名 → 换入 → 删旧（窗口最小）；失败清理临时目录、尽力回滚。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn write_tree_atomic(root: &std::path::Path, files: &[(String, String)]) -> anyhow::Result<()> {
     use anyhow::Context;
     if root.exists() {
@@ -209,14 +196,17 @@ pub(crate) fn write_tree_atomic(root: &std::path::Path, files: &[(String, String
         }
     };
     // 1) 全量写 tmp（任何失败 → 清 tmp 返回 Err，root 未动）。
-    //    包含性检查：rel 禁绝对路径与 `..` 段（防上游脏数据越出缓存根写文件，
-    //    与 watch is_safe_rel 同教义）。不用 canonicalize+starts_with：
-    //    Path::starts_with 逐组件字面比较、不归一化 `..`，拦不住 `../x`。
+    //    包含性检查：rel 的每个路径组件必须是 Normal——CurDir（`.`）、
+    //    ParentDir（`..`）、RootDir（绝对路径）、Prefix（Windows 盘符）一并
+    //    拒（防上游脏数据越出缓存根写文件，与 watch is_safe_rel 同教义）。
+    //    不用 canonicalize+starts_with：Path::starts_with 逐组件字面比较、
+    //    不归一化 `..`，拦不住 `../x`。
     let write_all = || -> anyhow::Result<()> {
         for (rel, content) in files {
             let rel_path = std::path::Path::new(rel);
-            if rel_path.is_absolute()
-                || rel_path.components().any(|c| c == std::path::Component::ParentDir)
+            if !rel_path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
             {
                 anyhow::bail!("rel 越出缓存根: {rel}");
             }
@@ -242,7 +232,15 @@ pub(crate) fn write_tree_atomic(root: &std::path::Path, files: &[(String, String
     }
     if let Err(e) = std::fs::rename(&tmp, root) {
         if had_old {
-            std::fs::rename(&old, root).ok(); // 尽力回滚
+            // 尽力回滚 old → root；失败 warn 指出 old 残留路径（并发窗口的
+            // 败者可见，人工核对后清理）
+            if let Err(rb) = std::fs::rename(&old, root) {
+                tracing::warn!(
+                    path = %old.display(),
+                    error = %rb,
+                    "pull: rename 回滚失败，old 目录残留待人工清理"
+                );
+            }
         }
         cleanup(&tmp);
         return Err(e).with_context(|| format!("rename {} → {}", tmp.display(), root.display()));
@@ -251,11 +249,71 @@ pub(crate) fn write_tree_atomic(root: &std::path::Path, files: &[(String, String
     Ok(())
 }
 
+/// 拉全量 → 过滤组装 → 原子落盘（watch 叠加与 CLI execute 共用）。
+pub(crate) async fn refresh_shared_cache(
+    client: &reqwest::Client,
+    base: &reqwest::Url,
+    root: &std::path::Path,
+    meta: &PullMeta,
+) -> anyhow::Result<usize> {
+    let all = crate::cli::commands::watch::list_all_active(client, base, None).await?;
+    let shared: Vec<lingtai_mcp::MemoryDto> =
+        all.into_iter().filter(|m| is_shared_scope(&m.scope)).collect();
+    let files = build_tree(&shared, meta);
+    let n = files.iter().filter(|(p, _)| p.ends_with(".md") && *p != "MEMORY.md" && !p.ends_with("/MEMORY.md"))
+        .count();
+    write_tree_atomic(root, &files)?;
+    Ok(n)
+}
+
+/// `--out` > `[client] shared_cache_dir`（非空）> `~/.lingtai/shared-cache`。
+fn cache_root(out: Option<std::path::PathBuf>, c: &crate::config::settings::ClientSettings)
+    -> anyhow::Result<std::path::PathBuf> {
+    if let Some(o) = out {
+        return Ok(o);
+    }
+    if !c.shared_cache_dir.trim().is_empty() {
+        return Ok(std::path::PathBuf::from(c.shared_cache_dir.trim()));
+    }
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("HOME 未设置，无法定位缺省缓存目录；用 --out 显式指定"))?;
+    Ok(home.join(".lingtai").join("shared-cache"))
+}
+
+pub fn execute(
+    out: Option<std::path::PathBuf>,
+    settings_path: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let c = crate::config::settings::resolve_client(settings_path)?;
+    let root = cache_root(out, &c)?;
+    let base = reqwest::Url::parse(&c.server_url)
+        .with_context(|| format!("invalid server_url {:?}", c.server_url))?;
+    let client = reqwest::Client::builder()
+        .timeout(crate::cli::commands::watch::HTTP_TIMEOUT)
+        .default_headers(lingtai_mcp::auth_headers(c.effective_auth_token()))
+        .build()
+        .context("构造 HTTP 客户端失败")?;
+    let meta = PullMeta {
+        generated_at: chrono::Utc::now().to_rfc3339(),
+        server_url: c.server_url.clone(),
+        identity: c.default_user.clone(),
+    };
+    let rt = tokio::runtime::Runtime::new()?;
+    let n = rt.block_on(refresh_shared_cache(&client, &base, &root, &meta))?;
+    println!("pull：{n} 条共享记忆 → {}", root.display());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use lingtai_core::Lingtai;
+    use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     fn dto(id: &str, type_: &str, scope: &str, title: Option<&str>, body: &str) -> MemoryDto {
         MemoryDto {
@@ -433,5 +491,76 @@ mod tests {
                 || n.starts_with(".lingtai-pull-old-lingtai-pull-test-escape"))
             .collect();
         assert!(leftovers.is_empty(), "临时目录清理：{leftovers:?}");
+    }
+
+    // ---- 集成：refresh_shared_cache（真 serve，watch tests 同款基建）----
+
+    async fn spawn_serve(lt: Arc<Lingtai>) -> reqwest::Url {
+        use lingtai_mcp::{DirectBackend, MemServer};
+        use lingtai_serve::{AppState, build_router};
+        let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
+        let app = build_router(AppState {
+            lt,
+            governance: lingtai_serve::governance::GovernanceGate::default(),
+            l0: lingtai_serve::l0::GenState::default(),
+            mcp: MemServer { backend, default_scope: "personal:default".into() },
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        reqwest::Url::parse(&format!("http://{addr}")).unwrap()
+    }
+
+    async fn seed(lt: &Lingtai, type_: MemoryType, scope: &str, id_tag: &str) {
+        // body ≥10 chars：lingtai-core 对 semantic 校验最小长度（brief 夹具
+        // "b-{id_tag}" 仅 3 字符会被服务端拒收——断言不变，夹具补足）
+        lt.add(NewMemory {
+            type_,
+            scope: scope.into(),
+            title: Some(format!("t-{id_tag}")),
+            body: format!("b-{id_tag}-shared"),
+            confidence: 0.6,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_pulls_shared_scopes_into_tree() {
+        let data = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let base = spawn_serve(Arc::clone(&lt)).await;
+        seed(&lt, MemoryType::Semantic, "team:eng", "1").await;
+        seed(&lt, MemoryType::Semantic, "project:lingtai", "2").await;
+        seed(&lt, MemoryType::Episodic, "personal:hjx", "3").await; // 被过滤
+        let root = tmp_root("refresh");
+        let m = meta();
+        let n = refresh_shared_cache(
+            &reqwest::Client::new(), &base, &root, &m).await.unwrap();
+        assert_eq!(n, 2, "personal 过滤后 2 条");
+        assert!(root.join("team/eng/semantic").is_dir());
+        assert!(root.join("project/lingtai/MEMORY.md").is_file());
+        assert!(!root.join("personal").exists());
+        assert!(root.join("manifest.toml").is_file());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_failure_keeps_old_tree() {
+        let data = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        seed(&lt, MemoryType::Semantic, "team:eng", "1").await;
+        let base = spawn_serve(Arc::clone(&lt)).await;
+        let root = tmp_root("fail");
+        let m = meta();
+        refresh_shared_cache(&reqwest::Client::new(), &base, &root, &m).await.unwrap();
+        // 指向无人监听端口 → Err 且旧树原样
+        let dead = reqwest::Url::parse("http://127.0.0.1:1").unwrap();
+        assert!(refresh_shared_cache(&reqwest::Client::new(), &dead, &root, &m).await.is_err());
+        assert!(root.join("team/eng/semantic").is_dir(), "旧树不变");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

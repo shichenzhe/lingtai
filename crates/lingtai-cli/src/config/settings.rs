@@ -53,6 +53,11 @@ pub struct ClientSettings {
     /// 兼容）；生效优先级 `LINGTAI_TOKEN` env > 本键（见 [`resolve_client`]）
     #[serde(default)]
     pub auth_token: String,
+    /// `lingtai pull` 的共享缓存根目录（空 = 未显式配置——pull 落缺省
+    /// ~/.lingtai/shared-cache；**非空时 watch 叠加刷新启用**，spec
+    /// 2026-11-24 Part C）
+    #[serde(default)]
+    pub shared_cache_dir: String,
 }
 
 impl Default for ClientSettings {
@@ -64,6 +69,7 @@ impl Default for ClientSettings {
             watch_scope: default_watch_scope(),
             default_user: default_default_user(),
             auth_token: String::new(),
+            shared_cache_dir: String::new(),
         }
     }
 }
@@ -189,8 +195,9 @@ impl Settings {
             ("client", "watch_scope") => self.client.watch_scope = value.to_string(),
             ("client", "default_user") => self.client.default_user = value.to_string(),
             ("client", "auth_token") => self.client.auth_token = value.to_string(),
+            ("client", "shared_cache_dir") => self.client.shared_cache_dir = value.to_string(),
             _ => anyhow::bail!(
-                "未知配置项: {}.{}, 可选: server_url, gateway_bind, memory_dir, watch_scope, default_user, auth_token",
+                "未知配置项: {}.{}, 可选: server_url, gateway_bind, memory_dir, watch_scope, default_user, auth_token, shared_cache_dir",
                 section,
                 key
             ),
@@ -203,7 +210,7 @@ impl Settings {
     pub fn display(&self, section: &str) -> String {
         match section {
             "client" => format!(
-                "[client]\n  server_url = {}\n  gateway_bind = {}\n  memory_dir = {}\n  watch_scope = {}\n  default_user = {}\n  auth_token = {}",
+                "[client]\n  server_url = {}\n  gateway_bind = {}\n  memory_dir = {}\n  watch_scope = {}\n  default_user = {}\n  auth_token = {}\n  shared_cache_dir = {}",
                 self.client.server_url,
                 self.client.gateway_bind,
                 if self.client.memory_dir.is_empty() {
@@ -217,6 +224,11 @@ impl Settings {
                     "(未设置)".to_string()
                 } else {
                     mask_secret(&self.client.auth_token)
+                },
+                if self.client.shared_cache_dir.is_empty() {
+                    "(未设置)"
+                } else {
+                    &self.client.shared_cache_dir
                 },
             ),
             _ => format!("[{}]\n  (未知 section)", section),

@@ -82,6 +82,9 @@ fn main() -> anyhow::Result<()> {
             )?;
             println!("{}", root.display());
         }
+        Command::Pull { out } => {
+            cli::commands::pull::execute(out, cli.config.as_deref())?
+        }
         Command::Gen {
             target,
             out,

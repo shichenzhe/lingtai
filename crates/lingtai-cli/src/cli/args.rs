@@ -151,6 +151,13 @@ pub enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// 共享记忆 OKF 文件树拉取（离线检索兜底；--out 缺省 [client]
+    ///   shared_cache_dir，再缺省 ~/.lingtai/shared-cache）
+    Pull {
+        /// 输出根目录
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// auto memory 目录跨机双向同步（push 文件变更 / pull 服务端更新）
     Watch {
         /// 同步目录（缺省取 [client] memory_dir；两者皆空报错）
