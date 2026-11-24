@@ -1492,6 +1492,11 @@ impl Lingtai {
         // 者一律按原加权序补尾：MMR 只重排呈现序不丢候选，截断语义仍由
         // limit 承担
         let mmr_lambda = *self.mmr_lambda.read().unwrap();
+        // M45 T3：MMR 前加权序排名快照（explain 用，无请求零成本）——
+        // 选择段实际执行（cands.len() > limit 且向量批读成功）时填充；
+        // 呈现序被 MMR 重排后，HitExplain::pre_mmr_rank 与最终呈现位
+        // 对照即位移观测
+        let mut mmr_pre_rank: HashMap<String, u32> = HashMap::new();
         if mmr_lambda > 0.0 && order.len() > limit {
             let window = BM25_WEIGHT_WINDOW_CAP.min(limit.saturating_mul(4));
             let window_ids: Vec<String> = order.iter().take(window).cloned().collect();
@@ -1515,6 +1520,14 @@ impl Lingtai {
                         })
                         .collect();
                     if cands.len() > limit {
+                        // 快照取选择段执行前（= MMR 重排前）的加权序排名
+                        if explain {
+                            mmr_pre_rank = order
+                                .iter()
+                                .enumerate()
+                                .map(|(i, id)| (id.clone(), (i + 1) as u32))
+                                .collect();
+                        }
                         let sel = mmr::select(&cands, &qvec, limit, mmr_lambda as f32);
                         let mut seen = std::collections::HashSet::with_capacity(sel.len());
                         let mut reordered: Vec<String> = sel
@@ -1545,7 +1558,8 @@ impl Lingtai {
         // 纯向量命中的条目取正文前 100 字作纯文本摘要；explain 请求时附
         // 分路贡献分解（M11，R-M11-3——恒等式 final = rrf×(1+boost?+cw)×
         // type_w?，权重关/候选缺项时因子按缺失/0/1 形态如实呈现——M40
-        // 起 type 项入分解，未开/identity 时键不出现零漂移）
+        // 起 type 项入分解，未开/identity 时键不出现零漂移；M45 起
+        // pre_mmr_rank 述 MMR 序位移，选择段执行时在场，不进恒等式）
         let bm25_by_id: HashMap<&str, &SearchHit> =
             bm25.iter().map(|h| (h.id.as_str(), h)).collect();
         let mut hits = Vec::with_capacity(order.len());
@@ -1566,6 +1580,7 @@ impl Lingtai {
                 recency_boost: explain_parts.get(id).and_then(|(b, _, _)| *b),
                 confidence_w: explain_parts.get(id).map(|(_, cw, _)| *cw).unwrap_or(0.0),
                 type_w: explain_parts.get(id).and_then(|(_, _, tw)| *tw),
+                pre_mmr_rank: mmr_pre_rank.get(id.as_str()).copied(),
                 final_score: score,
             });
             hits.push(SearchHit {
@@ -1735,6 +1750,9 @@ impl Lingtai {
                 recency_boost: b,
                 confidence_w: cw,
                 type_w,
+                // M45 T3：降级路 MMR 结构性缺席（无 embedder 即无 MMR 段）
+                // ——恒 None 键不出现（与 hybrid 路字段同构收口）
+                pre_mmr_rank: None,
                 final_score: h.score,
             });
         };
@@ -3883,6 +3901,119 @@ mod hybrid_tests {
             calls[0].iter().all(|id| uniq.insert(id.as_str())),
             "窗 ids 无重复"
         );
+    }
+
+    /// ⑥ M45 T3：MMR 观测进 explain——选择段实际执行时每命中附
+    /// `pre_mmr_rank`（MMR 前加权序排名，1 起；rerank 后、选择段前快照），
+    /// 与最终呈现位（hits 数组序）对照即 MMR 位移。③ 同语料同几何
+    /// （λ=0.7）：全序 [A1,B1,A2,A3,A4] × pre [1,6,2,3,4]——B1 呈现位
+    /// 2 / pre 6 = 异簇上位的位移证据；A1 首条纯相关 argmax 原位。
+    #[tokio::test]
+    async fn mmr_explain_pre_mmr_rank_observes_displacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let (a_ids, b_ids) = seed_two_topic_corpus(&lt).await;
+        let server = mmr_query_embedding_server().await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        lt.set_mmr_lambda(0.7);
+        let out = lt
+            .hybrid_search_explain(MMR_QUERY, &MemFilter::default(), None, 5)
+            .await
+            .unwrap();
+        assert_eq!(
+            out.hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+            vec![
+                a_ids[0].clone(),
+                b_ids[0].clone(),
+                a_ids[1].clone(),
+                a_ids[2].clone(),
+                a_ids[3].clone(),
+            ],
+            "③ 同款全序（A1→B1→A2→A3→A4）"
+        );
+        let pre: Vec<Option<u32>> = out
+            .hits
+            .iter()
+            .map(|h| h.explain.as_ref().and_then(|e| e.pre_mmr_rank))
+            .collect();
+        assert_eq!(
+            pre,
+            vec![Some(1), Some(6), Some(2), Some(3), Some(4)],
+            "pre_mmr_rank = MMR 前加权序排名（B1 pre 6 → 呈现位 2 的位移）"
+        );
+    }
+
+    /// ⑦ M45 T3 零漂移锁：`pre_mmr_rank` 仅在选择段实际执行时在场——
+    /// λ=0（缺省关）、λ>0 但无选择面（加权序 ≤ limit，选择段短路）、无
+    /// embedder 纯 BM25 降级路（MMR 结构性缺席，attach 同构 None）三态
+    /// 全 None（wire 键不出现——type_w 同款 additive 形态）。
+    #[tokio::test]
+    async fn mmr_explain_pre_mmr_rank_absent_off_noop_and_degraded() {
+        // λ=0：字段缺席（选择段门不开）
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+            let _ = seed_two_topic_corpus(&lt).await;
+            let server = mmr_query_embedding_server().await;
+            lt.set_embedder(Some(embedder_for(&server.uri())));
+            lt.set_mmr_lambda(0.0);
+            let out = lt
+                .hybrid_search_explain(MMR_QUERY, &MemFilter::default(), None, 5)
+                .await
+                .unwrap();
+            assert!(!out.hits.is_empty(), "语料可检索（防空集空比较）");
+            assert!(
+                out.hits
+                    .iter()
+                    .all(|h| h.explain.as_ref().unwrap().pre_mmr_rank.is_none()),
+                "λ=0 → pre_mmr_rank 缺席（键不出现）"
+            );
+        }
+        // λ>0 无选择面（limit ≥ 加权序长）：选择段短路，字段缺席
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+            let _ = seed_two_topic_corpus(&lt).await;
+            let server = mmr_query_embedding_server().await;
+            lt.set_embedder(Some(embedder_for(&server.uri())));
+            lt.set_mmr_lambda(0.7);
+            let out = lt
+                .hybrid_search_explain(MMR_QUERY, &MemFilter::default(), None, 10)
+                .await
+                .unwrap();
+            assert_eq!(out.hits.len(), 7, "7 条全回（limit 10 截断前）");
+            assert!(
+                out.hits
+                    .iter()
+                    .all(|h| h.explain.as_ref().unwrap().pre_mmr_rank.is_none()),
+                "无选择面（加权序 ≤ limit）→ pre_mmr_rank 缺席"
+            );
+        }
+        // 无 embedder 降级路：MMR 段不在该管线上，attach 恒 None（同构）
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open(dir.path()).unwrap();
+            lt.add(sem(
+                Some("包管理"),
+                "统一使用 pnpm 安装依赖，禁止混用 npm",
+                "personal:hjx",
+            ))
+            .await
+            .unwrap();
+            lt.set_mmr_lambda(0.7);
+            let out = lt
+                .hybrid_search_explain("pnpm 依赖", &MemFilter::default(), None, 5)
+                .await
+                .unwrap();
+            assert!(!out.hits.is_empty(), "语料可检索（防空集空比较）");
+            assert!(
+                out.hits
+                    .iter()
+                    .all(|h| h.explain.as_ref().unwrap().pre_mmr_rank.is_none()),
+                "纯 BM25 降级路 → pre_mmr_rank 缺席（MMR 结构性缺席）"
+            );
+        }
     }
 
     #[tokio::test]

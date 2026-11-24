@@ -97,6 +97,8 @@ pub struct SearchHit {
 /// `final = rrf × (1 + recency_boost? + confidence_w) × type_w`
 /// （`recency_boost` 缺失即 0、`type_w` 缺失即 1——因子关闭/从未访问/
 /// identity 时字段不出现，与加权公式一致；M40 起 type 项入分解）。
+/// M45 起 [`Self::pre_mmr_rank`] 述 MMR 序位移（选择段执行时的重排前
+/// 排名——不进恒等式，与呈现位对照即位移）。
 /// 降级路字段缺失形态（R-M11-3）：无 embedder（纯 BM25 路）→ `vec_rank`
 /// 缺失；从未访问 → `recency_boost` 缺失；被 over-fetch/行过滤滤掉的
 /// 条目不出现（explain 只在最终返回集上组装）。
@@ -130,6 +132,15 @@ pub struct HitExplain {
     /// 随 recency 一并降级缺失（分数未乘，恒等式两侧一致）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub type_w: Option<f32>,
+    /// MMR 选择前排名（M45 T3，`[search] mmr_lambda`）：1 起加权序
+    /// （rerank 后、MMR 选择段前）排名——呈现序被 MMR 多样化重排时，
+    /// 与最终呈现位（hits 数组序）对照即位移观测（如 pre 6 → 呈现位 2
+    /// = 异簇上位）。仅 MMR 选择段实际执行时在场；λ=0（缺省关）/无
+    /// 选择面（加权序 ≤ limit）/向量批读失败降级/纯 BM25 降级路（无
+    /// embedder，MMR 结构性缺席）→ None（键不出现——type_w 同款
+    /// wire additive 零漂移）。字段只述序位移，不进分数恒等式。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_mmr_rank: Option<u32>,
     /// 最终分（= 命中的 score）。
     #[serde(rename = "final")]
     pub final_score: f32,
