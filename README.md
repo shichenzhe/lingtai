@@ -4,7 +4,7 @@
 
 LingTai 是面向个人与团队的 Agent 记忆中枢服务（Rust workspace，6 crates）：以可插拔存储后端（**缺省 SQLite** 单机零配置；团队部署可切 PostgreSQL 三件套——事实表 + pgvector 向量 + pg_search BM25）为唯一事实源沉淀记忆与会话底账（transcripts），经 MCP/REST 统一供 Claude Code、Codex、Cursor 等客户端检索与写入；会话只注入 ≤200 行记忆索引，细节由 Agent 按需深读。
 
-本文是**使用手册**：怎么装、怎么接、怎么配、怎么用、怎么验。设计原理与逐里程碑修订账见 [design.md](design.md)（实现现状全景，§16 配置全参考 / §17 冻结契约 / §18 测试体系）；权威条款在 spec（`../docs/superpowers/specs/`）；「为什么」的裁决链账本在 `.superpowers/sdd/<plan>/progress.md`。
+本文是**使用手册**：怎么装、怎么接、怎么配、怎么用、怎么验。设计原理与逐里程碑修订账见 [design.md](design.md)（实现现状全景，§16 配置全参考 / §17 冻结契约 / §18 测试体系）；现行权威 spec 在 `docs/specs/`；「为什么」的裁决链账本在 `.superpowers/sdd/<plan>/progress.md`。
 
 > 本文按 main 分支代码现状编写（2026-11-25，M46 交接通道 + M47 实体图谱落地后）。关键数字：**CLI 15 子命令 · REST 30 路由 · MCP 工具五件套 · dream 十级 pass · 存储迁移 v1..v14 · 多 Agent 采集 10 实现 + 2 stub**。
 
@@ -283,7 +283,7 @@ lingtai watch                                                    # 前台常驻�
 
 ### `lingtai pull`：共享记忆 OKF 本地缓存（离线兜底）
 
-服务端在线时预热的**共享记忆本地文件副本**——serve 不可用时 Agent 以纯文件方式（Read/Grep）检索兜底（spec `../docs/superpowers/specs/archive/2026-11-24-lingtai-offline-shared-cache-design.md`）：
+服务端在线时预热的**共享记忆本地文件副本**——serve 不可用时 Agent 以纯文件方式（Read/Grep）检索兜底：
 
 - 拉取 `GET /api/memories?status=active` 全量（行级可见谓词收口）→ 过滤 `personal:` 前缀 → 全五类 + 画像落树。
 - **树组织（scope-first）**：scope 段直映目录（`team:eng:proj` → `team/eng/proj/`），单条文件 `<type>/<ULID>.md`（frontmatter + 尾行来源 id），画像单键 `profile.md`；每 scope 一份 `MEMORY.md` 子索引 + 根总索引 + `manifest.toml`（副本新鲜度的唯一事实）。
@@ -312,7 +312,7 @@ interval_secs = 300                            # 扫描间隔（缺省）
 quiet_secs = 120                               # 会话静默判定（缺省）
 ```
 
-**支持矩阵**（10 实现 + 2 stub；spec `../docs/superpowers/specs/archive/2026-11-23-multi-agent-ingest-design.md`）：
+**支持矩阵**（10 实现 + 2 stub）：
 
 | Agent | 默认扫描根（macOS） | 形态 | 状态 |
 |---|---|---|---|
@@ -1029,7 +1029,7 @@ sqlite 单后端；CLI 一律 `--config` 沙箱配置 + `LINGTAI_URL=` 置空，
 - **accept-m44**（六段）：晋升级全链——授权面（/api/acl + /api/project-team + UI）→ L1 三臂（高置信 active / 低置信 pending / 判否 memo）→ L2 泛化（等价簇信号 + team 落点）→ 双活原件不动 → mem_source 记忆指针族 → gen 项目共享两节。
 - **accept-m46**（五段）：交接单端到端——建号 alice/bob/carol → 跨用户全链（建单 → 列表瘦身 → accept → 下钻放行 → done 收权）→ 状态机/越权对照（409/403/404 分明 + C3 防洗白）→ 同人两例（machine 差异单 + gen `--machine` 注入路由命中/不命中）→ 零漂移对照（无单用户 gen 输出与基准 diff 为空）。
 
-### 多 Agent 采集验收清单（spec `../docs/superpowers/specs/archive/2026-11-23-multi-agent-ingest-design.md`）
+### 多 Agent 采集验收清单
 
 - [ ] `lingtai import claude-code --limit 3 --dry-run`：真数据摘要合理（会话/段/时间范围），脱敏计数如实
 - [ ] `lingtai import pi --limit 3 --dry-run` / `lingtai import opencode --dry-run`：真数据跑通

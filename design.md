@@ -1,6 +1,6 @@
 # LingTai（灵台）实现方案全景 — design.md
 
-> **本文档定位**：LingTai 全部里程碑（M1→M47）落地后的**实现现状全景**，按架构面组织、与当前代码一致（2026-11-25 口径）。历史演进与逐项裁决见 `../docs/superpowers/specs/2026-11-15-agent-memory-hub-design.md`（权威 spec，含 §12.1–12.43 逐里程碑修订账）与 `.superpowers/sdd/*/progress.md`（SDD 账本，R-XX-N 裁决链）；本文档回答"系统现在长什么样、怎么部署怎么用、哪些边界是冻结的"。
+> **本文档定位**：LingTai 全部里程碑（M1→M47）落地后的**实现现状全景**，按架构面组织、与当前代码一致（2026-11-25 口径）。历史演进与逐项裁决见 `docs/specs/2026-11-15-agent-memory-hub-design.md`（权威 spec，含 §12.1–12.43 逐里程碑修订账）与 `.superpowers/sdd/*/progress.md`（SDD 账本，R-XX-N 裁决链）；本文档回答"系统现在长什么样、怎么部署怎么用、哪些边界是冻结的"。
 >
 > **快速数字**：6 crate + 1 集成目录；13 张核心表（含边表与实体图谱两表；另有向量存储与 PG 侧 bm25 索引在核心表外，migrations v1..v14）；REST 30 route 项（36 个 method handler）+ 22 UI 路由 + MCP 5 工具；CLI 15 个顶层子命令（config 另含 3 个子命令）；dream 十 pass（9 个 pass 函数 + encode 内挂 on-write 审计钩子）；图引擎适配层 3 实现（Relational / AGE / Neo4j）；1085 个测试通过（41 suites，cargo test --workspace 2026-11-24 实跑口径）/ 12 个验收脚本全绿。
 

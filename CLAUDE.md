@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 LingTai（灵台）是自托管的 Agent 记忆中枢服务（Rust workspace，6 crates，edition 2024 / Rust 1.85）：以可插拔存储后端（缺省 SQLite 单机零配置；团队部署 PostgreSQL 三件套）为唯一事实源沉淀记忆与会话底账，经 MCP/REST 供 Claude Code、Codex、Cursor 等客户端检索写入。五层架构：L0 底账（存储）→ L1 服务（serve）→ L2 提炼（dream）→ L3 适配（MCP/hooks）→ L4 治理。
 
-**注意仓库边界**：本目录（`lingtai/`）是 git 仓库根；父目录 `../` 不是 git 仓库但持有权威 spec（`../docs/superpowers/specs/`）与部分 SDD 账本（`../.superpowers/sdd/`）。
+**注意仓库边界**：本目录（`lingtai/`）是 git 仓库根，自持全部权威文档——spec 在 `docs/specs/`、SDD 账本在 `.superpowers/sdd/`；父目录 `../` 仅为本仓库的宿主目录，不放任何文档。
 
 ## 常用命令
 
@@ -68,7 +68,7 @@ scripts/accept-m1.sh                          # 各 accept-m<N>.sh 对应里程�
 
 ## 文档权威序（冲突时从左到右优先）
 
-1. **spec**：`../docs/superpowers/specs/`（权威条款，§12.x 为各里程碑修订记录）
+1. **spec**：`docs/specs/`（现行权威 spec 四件：主 spec 汇总 / 记忆分层 / M46 handoff / M47 实体图谱；§12.x 为各里程碑修订记录）
 2. **design.md**：实现现状全景（20 节；§16 配置全参考、§17 冻结契约、§18 测试体系、§20 已知边界）——**每个里程碑完成时须滚动更新**
 3. **README.md**：使用手册（CLI 参考 / 配置参考 / 各特性专节 / 验收口径）
 
