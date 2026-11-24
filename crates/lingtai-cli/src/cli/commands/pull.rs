@@ -405,7 +405,7 @@ mod tests {
     #[test]
     fn scope_index_lists_by_type_with_relative_links() {
         let no_title = dto("N1", "semantic", "team:eng", None, "无标题条目的正文超过三十个字符用于截断展示口径的断言——");
-        let files = build_tree(&[no_title.clone()], &meta());
+        let files = build_tree(std::slice::from_ref(&no_title), &meta());
         let (_, idx) = files.iter().find(|(p, _)| p == "team/eng/MEMORY.md").unwrap();
         assert!(idx.starts_with("# team:eng（1 条）\n\n## semantic（1 条）\n\n"));
         assert!(idx.contains(&format!("- [{}]({})\n",
@@ -562,6 +562,26 @@ mod tests {
         .unwrap();
     }
 
+    /// 播种并返回新条目 ULID（id 由服务端生成）。
+    async fn seed_ret_id(lt: &Lingtai, type_: MemoryType, scope: &str, tag: &str) -> String {
+        // body ≥10 chars：core 对 semantic/procedural 校验最小长度（brief 夹具
+        // "b-{tag}" 会被服务端拒收——断言不动，夹具补足；沿 seed 同款后缀，
+        // "new" 等短 tag 也保底 ≥10）
+        lt.add(NewMemory {
+            type_,
+            scope: scope.into(),
+            title: Some(format!("t-{tag}")),
+            body: format!("b-{tag}-shared"),
+            confidence: 0.6,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap()
+        .id
+    }
+
     #[tokio::test]
     async fn refresh_pulls_shared_scopes_into_tree() {
         let data = tempfile::tempdir().unwrap();
@@ -595,6 +615,39 @@ mod tests {
         let dead = reqwest::Url::parse("http://127.0.0.1:1").unwrap();
         assert!(refresh_shared_cache(&reqwest::Client::new(), &dead, &root, &m).await.is_err());
         assert!(root.join("team/eng/semantic").is_dir(), "旧树不变");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// spec F2 端到端：播种 → 拉取 → 断言 → 服务端不可达报错旧树不变 →
+    /// 变更（追加 + 归档）→ 重拉 → 更新且归档条目消失。
+    #[tokio::test]
+    async fn e2e_pull_snapshot_lifecycle() {
+        let data = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let base = spawn_serve(Arc::clone(&lt)).await;
+        let kept = seed_ret_id(&lt, MemoryType::Semantic, "team:eng", "keep").await;
+        let gone = seed_ret_id(&lt, MemoryType::Semantic, "team:eng", "gone").await;
+        let root = tmp_root("e2e");
+        let m = meta();
+        let client = reqwest::Client::new();
+
+        let n = refresh_shared_cache(&client, &base, &root, &m).await.unwrap();
+        assert_eq!(n, 2);
+        assert!(root.join(format!("team/eng/semantic/{gone}.md")).is_file());
+
+        // 服务端不可达：Err 且旧树原样（spec B4）
+        let dead = reqwest::Url::parse("http://127.0.0.1:1").unwrap();
+        assert!(refresh_shared_cache(&client, &dead, &root, &m).await.is_err());
+
+        // 变更：归档 gone + 追加 new → 重拉 → gone 文件消失、new 出现
+        lt.set_status(&gone, MemoryStatus::Archived, "test", "e2e").await.unwrap();
+        let _new = seed_ret_id(&lt, MemoryType::Procedural, "team:eng", "new").await;
+        let _ = kept; // kept 全程存活
+        let n2 = refresh_shared_cache(&client, &base, &root, &m).await.unwrap();
+        assert_eq!(n2, 2, "归档 1 追加 1");
+        assert!(!root.join(format!("team/eng/semantic/{gone}.md")).exists(),
+            "视图重建：归档条目文件消失");
+        assert!(root.join(format!("team/eng/procedural/{_new}.md")).is_file());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
