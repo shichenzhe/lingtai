@@ -699,11 +699,14 @@ impl Lingtai {
     /// 融合路的 BM25 分路 / 纯 BM25 降级路）同源本口。
     ///
     /// `salvage`（M45，R-M45-1）：tantivy 回落轨的 DSL 炸开关——`true`
-    /// （[`Self::bm25_search`]，dream 的 body 原文相似检索）严格解析 Err
-    /// 时回落 [`Indexer::search_lenient`]；`false`（hybrid/pure 两路）
-    /// 保持严格 [`Indexer::search`]（REST 400 契约源）。引擎内置轨不受
-    /// 开关影响：`|||` 数组元素按字面 term 匹配（M45 容器实证，无 DSL
-    /// 解析面），本就无炸可言。
+    /// 严格解析 Err 时回落 [`Indexer::search_lenient`]；`false` 保持严格
+    /// [`Indexer::search`]。`true` 的两消费面：[`Self::bm25_search`]
+    /// （dream 的 body 原文相似检索——不可信机器输入）与 hybrid 面的
+    /// **LLM 改写产物**消费点（M45 ticket，判据 [`llm_rewrite_salvage`]
+    /// ——机器产物无 UX 契约）；`false`：用户键入查询字面（改写器缺席/
+    /// 改写失败回落）——REST 400 契约源。引擎内置轨不受开关影响：
+    /// `|||` 数组元素按字面 term 匹配（M45 容器实证，无 DSL 解析面），
+    /// 本就无炸可言。
     async fn bm25_channel(
         &self,
         q: &str,
@@ -1316,22 +1319,35 @@ impl Lingtai {
         let Some(embedder) = self.embedder.read().unwrap().clone() else {
             // 向量召回关闭：等价纯 BM25 + 同样加权（M5-T1 一致性；候选窗
             // 对称 + 钳制 M6-B1，两降级态共用同一实现）——M17 起 BM25 路
-            // 先经改写器（None = 改写器缺席，原查询直通零 LLM 调用）
+            // 先经改写器（None = 改写器缺席，原查询直通零 LLM 调用）；
+            // M45 ticket：真改写产物对 BM25 通道开 lenient（判据
+            // [`llm_rewrite_salvage`]），用户原始查询字面仍严格
             let rewritten = self.rewrite_for_bm25(q).await;
             let qb = rewritten.clone().unwrap_or_else(|| q.to_string());
             let hits = self
-                .pure_bm25_weighted(&qb, f, view, limit, explain)
+                .pure_bm25_weighted(
+                    &qb,
+                    f,
+                    view,
+                    limit,
+                    explain,
+                    llm_rewrite_salvage(&rewritten, q),
+                )
                 .await?;
             return Ok((hits, rewritten));
         };
 
-        // BM25 路（查询语法错误原样上抛 → API 层 400 语义不变）：M16 起
-        // 先问 backend 引擎内置通道（pg_search），None 回落本地 tantivy
-        //（[`Self::bm25_channel`]——sqlite 全链路 / PG tantivy 逃生舱零漂移）；
-        // M17 起本路吃 LLM 改写产物（[`Self::rewrite_for_bm25`]）
+        // BM25 路（M16 起先问 backend 引擎内置通道（pg_search），None 回落
+        // 本地 tantivy——[`Self::bm25_channel`]：sqlite 全链路 / PG tantivy
+        // 逃生舱零漂移；M17 起本路吃 LLM 改写产物
+        // （[`Self::rewrite_for_bm25`]））：M45 ticket——产物是机器输出
+        // （无 UX 契约），DSL 炸字符走 lenient 挽救不 Err；用户原始查询
+        // 字面（改写器缺席/改写失败回落）仍严格 → API 层 400 语义不变
+        // （判据 [`llm_rewrite_salvage`]）
         let rewritten = self.rewrite_for_bm25(q).await;
         let q_bm25 = rewritten.clone().unwrap_or_else(|| q.to_string());
-        let mut bm25 = self.bm25_channel(&q_bm25, f, recall, false).await?;
+        let bm25_salvage = llm_rewrite_salvage(&rewritten, q);
+        let mut bm25 = self.bm25_channel(&q_bm25, f, recall, bm25_salvage).await?;
         // 分路排名快照（1 起；explain 分解用，无请求时零成本）。键持
         // String（M13：随后的融合前时间过滤需 &mut bm25，借用不得跨越）
         let bm25_rank: HashMap<String, u32> = if explain {
@@ -1360,7 +1376,7 @@ impl Lingtai {
             Err(e) => {
                 tracing::warn!(error = %e, "query embedding failed; hybrid search degrades to BM25");
                 let hits = self
-                    .pure_bm25_weighted(&q_bm25, f, view, limit, explain)
+                    .pure_bm25_weighted(&q_bm25, f, view, limit, explain, bm25_salvage)
                     .await?;
                 return Ok((hits, rewritten));
             }
@@ -1823,6 +1839,11 @@ impl Lingtai {
     /// 序即 BM25 序、截断后与旧行为一致（limit ≤ 上限时逐位不变）。
     /// explain 分解（M11）：rrf = 原始 BM25 分、bm25_rank 取行过滤前
     /// 的窗口序（被滤条目不出现，A3）。
+    ///
+    /// `salvage`（M45 ticket）：BM25 通道 DSL 炸开关的传导——两调用点
+    /// （embedder 缺席 / 嵌入失败降级）消费的查询可能是 LLM 改写产物
+    /// （机器输出，lenient 挽救）或用户原始查询字面（严格 400 契约），
+    /// 判据 [`llm_rewrite_salvage`] 由调用方算好传入。
     async fn pure_bm25_weighted(
         &self,
         q: &str,
@@ -1830,6 +1851,7 @@ impl Lingtai {
         view: Option<&ScopeView>,
         limit: usize,
         explain: bool,
+        salvage: bool,
     ) -> Result<Vec<SearchHit>> {
         // 融合前过滤在场（M13）：行级 ACL 或时间区间任一在场即 3× 倍率
         // （M10-TA2 over-fetch 与融合路同倍率，CAP 钳制防全表）；召回
@@ -1843,8 +1865,9 @@ impl Lingtai {
         let hybrid_recall = *self.hybrid_recall.read().unwrap();
         let window = BM25_WEIGHT_WINDOW_CAP.min(limit.max(hybrid_recall).saturating_mul(mult));
         // M16：纯 BM25 降级路同经 [`Self::bm25_channel`] 分路（pg_search
-        // 形态下 tantivy 为空索引，不走引擎通道会零命中）
-        let mut hits = self.bm25_channel(q, f, window, false).await?;
+        // 形态下 tantivy 为空索引，不走引擎通道会零命中）；salvage 开关
+        // 由调用方按查询来源（改写产物/用户字面）判定传入（M45 ticket）
+        let mut hits = self.bm25_channel(q, f, window, salvage).await?;
         // 行过滤前快照（explain 用）：BM25 路真排名（1 起）与原始分
         let pure_ctx: HashMap<String, (u32, f32)> = if explain {
             hits.iter()
@@ -2230,6 +2253,16 @@ fn clean_rewrite(raw: &str) -> Option<String> {
     } else {
         (!folded.is_empty()).then_some(folded)
     }
+}
+
+/// hybrid 面改写产物消费点的 salvage 判定（M45 ticket）：LLM 改写产物是
+/// 机器输出（无 UX 契约），DSL 炸字符（`error:` 字段前缀/孤立引号——
+/// M43/M45 实证形态）交给 lenient 挽救而非 Err 上抛。判定面精确到
+/// 「真改写产物」：`Some` 且不等于原查询——`None`（改写器缺席）与回落
+/// 串 == 原查询（[`clean_rewrite`] 清空 / chat 调用失败的降级路）消费的
+/// 都是**用户键入**查询字面，严格 400 契约（REST 面语义源）不动。
+fn llm_rewrite_salvage(rewritten: &Option<String>, original: &str) -> bool {
+    rewritten.as_deref().is_some_and(|r| r != original)
 }
 
 #[cfg(test)]
@@ -2930,6 +2963,130 @@ mod tests {
             .await
             .unwrap();
         assert!(!hits.is_empty(), "改写失败须回落原查询，检索不得失败");
+    }
+
+    /// M45 ticket：hybrid 面改写产物 DSL 400 暴露——LLM 改写产物是机器
+    /// 输出（无 UX 契约），`error:` 字段前缀/孤立引号等 DSL 炸字符不得让
+    /// hybrid 检索 Err（接入 M45 T2 的 lenient 挽救：坏子句摘除、合法
+    /// 子句保留）。embedder 缺席早退路（[`Lingtai::pure_bm25_weighted`]
+    /// 传导）先行——主路见下测。
+    #[tokio::test]
+    async fn query_rewrite_dsl_product_salvaged_pure_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let m1 = lt.add(nm("统一使用 pnpm 安装依赖")).await.unwrap();
+        // M43/M45 实证同款 DSL 炸形态，经 clean_rewrite 后仍炸（首尾无
+        // 引号壳、孤立引号在正文中间——清洗不波及）
+        for product in ["error: pnpm 安装", "部署 \"未闭合引号"] {
+            let server = wiremock::MockServer::start().await;
+            rewrite_mock(&server, product).await;
+            lt.set_query_rewriter(Some(rewriter_for(&server.uri())));
+            lt.hybrid_search("生产环境怎么配依赖", &MemFilter::default(), 5)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "改写产物 DSL 炸不得让 hybrid 检索 Err（M45 ticket）：{product:?} -> {e:#}"
+                    )
+                });
+        }
+        // 部分召回锚：`error:` 坏子句 lenient 摘除后合法词面仍命中本体
+        let server = wiremock::MockServer::start().await;
+        rewrite_mock(&server, "error: pnpm 安装").await;
+        lt.set_query_rewriter(Some(rewriter_for(&server.uri())));
+        let hits = lt
+            .hybrid_search("生产环境怎么配依赖", &MemFilter::default(), 5)
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.id == m1.id),
+            "lenient 挽救后合法词面应仍命中：{:?}",
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    /// M45 ticket 主路（embedder 在场，两路融合）：改写产物 DSL 炸时
+    /// BM25 通道走 lenient（不 Err），向量路照常融合。
+    #[tokio::test]
+    async fn query_rewrite_dsl_product_salvaged_hybrid_path() {
+        use crate::llm::EmbedCfg;
+        use crate::vector::Embedder;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let m1 = lt.add(nm("统一使用 pnpm 安装依赖")).await.unwrap();
+        // 任意查询嵌入 mock（POST /embeddings 恒回 2 维向量；rewrite_both
+        // 缺省 false——嵌入输入是原查询，与改写产物无关）
+        let embed_server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"index": 0, "embedding": [0.5, 0.5]}]
+            })))
+            .mount(&embed_server)
+            .await;
+        lt.set_embedder(Some(
+            Embedder::new(&EmbedCfg {
+                base_url: embed_server.uri(),
+                model: "test-embed-model".into(),
+                api_key: None,
+                dims: None,
+            })
+            .unwrap(),
+        ));
+        let server = wiremock::MockServer::start().await;
+        rewrite_mock(&server, "error: pnpm 安装").await;
+        lt.set_query_rewriter(Some(rewriter_for(&server.uri())));
+        let hits = lt
+            .hybrid_search("生产环境怎么配依赖", &MemFilter::default(), 5)
+            .await
+            .unwrap_or_else(|e| {
+                panic!("主路改写产物 DSL 炸不得让 hybrid 检索 Err（M45 ticket）：{e:#}")
+            });
+        assert!(
+            hits.iter().any(|h| h.id == m1.id),
+            "lenient 挽救后合法词面应仍命中（向量路零向量库，命中来自 BM25 路）：{:?}",
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    /// 语义边界（M45 ticket）：改写失败回落原查询时消费的是**用户键入**
+    /// 查询字面——严格 400 契约不动（不得因改写器在场而放宽）。
+    #[tokio::test]
+    async fn query_rewrite_fallback_keeps_strict_400_contract() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, ResponseTemplate};
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        lt.add(nm("统一使用 pnpm 安装依赖")).await.unwrap();
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        lt.set_query_rewriter(Some(rewriter_for(&server.uri())));
+        assert!(
+            lt.hybrid_search("\"", &MemFilter::default(), 5)
+                .await
+                .is_err(),
+            "回落串 = 用户原始查询，严格面不得放宽（REST 400 语义源）"
+        );
+    }
+
+    /// 语义边界（M45 ticket）：改写器缺席（rewritten = None）时 BM25 路
+    /// 消费用户原始查询——严格 400 契约不动。
+    #[tokio::test]
+    async fn user_query_dsl_keeps_strict_400_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        lt.add(nm("统一使用 pnpm 安装依赖")).await.unwrap();
+        assert!(
+            lt.hybrid_search("\"", &MemFilter::default(), 5)
+                .await
+                .is_err(),
+            "用户原始查询 DSL 炸 → Err（API 层 400 语义源），本改动不得波及"
+        );
     }
 
     /// 清洗规则表驱动锁定（M17 纯函数 [`clean_rewrite`]）：trim/剥引号/
