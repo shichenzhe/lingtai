@@ -820,6 +820,49 @@ async fn transcript_view_handoff_narrow_allowance() {
     assert_eq!(status, StatusCode::NOT_FOUND, "done 收权指针径同收");
 }
 
+/// R-M46-5-1 锁定（正断）：旧格式指针的 `?owner=` 参数失配（owner=alice
+/// ≠ 请求者 bob）但**行 owner == 请求者**（末段行 id 指向 bob 自己的行）
+/// → 仍 200 exact——行级守卫以行实值为准，owner 参数是解析提示非授权
+/// 原语（旧格式回表不做 owner 过滤是 T1 audit 级合同，命中行实值后走
+/// `row.owner == me` 正门，参数失配不影响判权；跨租户旁门由
+/// transcript_legacy_pointer_cross_owner_404 反向锁定）。
+#[tokio::test]
+async fn transcript_legacy_pointer_owner_param_mismatch_row_owner_me_200() {
+    let data = DataDir::new();
+    let st = state_with(data.path());
+    let lt = Arc::clone(&st.lt);
+    let content = "bob 自己的会话原文。";
+    let bob_row = upsert_owner(&lt, "bob", "mac-1", "bob-s2", content).await;
+    let app = build_router_with_identities(
+        st,
+        Some(AuthIdentities::db_backed(
+            Some("tok-tr-legacy-mm-bootstrap".into()),
+            lt.clone(),
+        )),
+    );
+    let tok_bob = create_user_token(&app, "tok-tr-legacy-mm-bootstrap", "bob").await;
+    let date = bob_row.at.split('T').next().unwrap_or("");
+    let legacy = format!("lt:t:{}:{}:{}", bob_row.machine, date, bob_row.id);
+
+    // bob 携旧格式指针（末段 = 自己的行 id）+ ?owner=alice（参数失配）
+    // → 200 exact（行级守卫以行实值为准：row.owner==bob==请求者）
+    let (status, body) = get(
+        &app,
+        &format!("/api/transcripts/{}?owner=alice", enc(&legacy)),
+        Some(&tok_bob),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "owner 参数失配不影响行级判权：{body}"
+    );
+    assert_eq!(body["status"], "exact", "{body}");
+    assert_eq!(body["id"], bob_row.id, "{body}");
+    assert_eq!(body["owner"], "bob", "{body}");
+    assert_eq!(body["content"], content, "{body}");
+}
+
 /// M46 Task 5 fail-closed：`handoff_reachable` 查询失败（Err）→ 按不放
 /// 行处理（404，服务端 warn）——注入面：直连 rusqlite drop handoffs 表
 /// （transcripts 表完好，get_transcript/resolve 照常可达；probe 查询报
