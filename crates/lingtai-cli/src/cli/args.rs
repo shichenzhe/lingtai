@@ -119,6 +119,16 @@ pub enum Command {
         /// 缺省 basename $PWD，与 hooks session-end 的 project 列同口径）
         #[arg(long)]
         project: Option<String>,
+        /// 交接单注入路由键 machine（M46 spec §5；仅 agents-md 生效）：
+        /// 交接单段只注入 to_machine 为 NULL（单未限定=恒匹配）或等于
+        /// 本值的单；缺省 None=不限定路由（不做隐式 hostname 探测——
+        /// 避免 hostname 漂移破坏路由可复现性）
+        #[arg(long)]
+        machine: Option<String>,
+        /// 交接单注入路由键 agent（M46 spec §5）：同 --machine，作用于
+        /// to_agent
+        #[arg(long)]
+        agent: Option<String>,
     },
     /// 客户端配置管理（写 ~/.lingtai/config.toml 的 [client] section）
     Config {
@@ -363,6 +373,10 @@ mod tests {
             "team:eng",
             "--project",
             "lingtai",
+            "--machine",
+            "mac-1",
+            "--agent",
+            "claude-code",
         ])
         .unwrap();
         match cli.command {
@@ -371,12 +385,26 @@ mod tests {
                 out,
                 scope,
                 project,
+                machine,
+                agent,
             } => {
                 assert!(matches!(target, GenTarget::CursorRules));
                 assert_eq!(out, Some(PathBuf::from("/tmp/rules")));
                 assert_eq!(scope.as_deref(), Some("team:eng"));
                 // M44（spec Part D-1）：--project 显式 slug 绑定
                 assert_eq!(project.as_deref(), Some("lingtai"));
+                // M46（spec §5）：--machine/--agent 注入路由键绑定
+                assert_eq!(machine.as_deref(), Some("mac-1"));
+                assert_eq!(agent.as_deref(), Some("claude-code"));
+            }
+            other => panic!("应解析为 Gen，实际 {other:?}"),
+        }
+        // 缺省 None = 不限定路由（M46 零漂移缺省——无隐式 hostname 探测）
+        let cli = Cli::try_parse_from(["lingtai", "gen", "--target", "agents-md"]).unwrap();
+        match cli.command {
+            Command::Gen { machine, agent, .. } => {
+                assert_eq!(machine, None);
+                assert_eq!(agent, None);
             }
             other => panic!("应解析为 Gen，实际 {other:?}"),
         }

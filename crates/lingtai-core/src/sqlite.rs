@@ -25,12 +25,13 @@ use crate::backend::{
     AclRow, Edge, Entity, GenCacheRow, NewEdge, ProjectTeamRow, Relation, ReplaceKind, Role,
     ScopeSel, ScopeView, StatsCounts, StoreBackend, TimeRange, TranscriptUpsert, UserRecord,
     VersionRow, canonical_edge, ensure_acl_input, ensure_edge_hops, ensure_edge_input,
-    ensure_edge_scopes, ensure_entity_input, ensure_relation_input, ensure_relation_scopes,
-    ensure_scope_input, ensure_user_exists, normalize_entity_name,
+    ensure_edge_scopes, ensure_entity_input, ensure_handoff_input, ensure_relation_input,
+    ensure_relation_scopes, ensure_scope_input, ensure_user_exists, normalize_entity_name,
+    valid_username_shape,
 };
 use crate::model::{
-    CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
-    TranscriptRecord,
+    CoreError, HandoffRecord, HandoffStatus, Memory, MemoryStatus, MemoryType, NewEvent,
+    NewHandoff, NewMemory, NewTranscript, TranscriptRecord,
 };
 
 /// 建表 DDL（spec §5.1 原文）。
@@ -82,10 +83,11 @@ const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tag
 /// spec §12.14）transcripts owner 列——两后端版本号自此重新对齐为 10；
 /// v11（M21，spec §12.17）memory_edges 边表（无向边 canonical 存储序，
 /// R-M21-1）；v12（M44，spec Part C）project_team 归属表（项目 slug →
-/// 团队 scope 映射，R-M44-5）；v14（M46，spec 2026-11-24 实体图谱）
-/// entities + entity_relations 两表（**v13 为并行里程碑 M46-handoff 的
-/// handoffs 表预留号**——本链自 v12 直升 v14，沿 `version < N` 链式判定
-/// 跳号无害）。
+/// 团队 scope 映射，R-M44-5）；v13（M46-handoff，2026-11-24 合并落地）
+/// handoffs 交接单表（跨用户会话交接通道，活跃单放行查询吃 (to_user,
+/// status) / (from_user, status) 双索引——原预留号位本合并兑现）；v14
+/// （M46，spec 2026-11-24 实体图谱）entities + entity_relations 两表
+/// （沿 `version < N` 链式判定序贯推进）。
 pub const SCHEMA_VERSION: i64 = 14;
 
 /// 缺省向量维度（R-M3-6：bge-m3 口径 1024）。sqlite-vec vec0 表按
@@ -274,9 +276,41 @@ CREATE TABLE IF NOT EXISTS project_team (
 );
 ";
 
+/// v13 迁移（M46，与 PG `MIGRATE_V13` 语义等价）：handoffs 交接单表——
+/// 跨用户会话交接通道的底账（brief DDL 原文）：id 小写 ULID 主键、
+/// from/to 两侧身份（machine/agent 可缺省）、四个 JSON TEXT 列
+/// （note/docs/memory_snapshots/session_refs，缺省 `[]`）、
+/// `parent_handoff_id` 自引用（续交链，悬空在 DAO 面拒绝）、status 与
+/// 三时间戳（created_at 必落，accepted_at/closed_at 终态封存）。
+/// 收件箱/发件箱双索引（`(to_user, status)` / `(from_user, status)`）：
+/// 列表方向扫与放行查询的活跃单谓词都吃序。纯增量表：缺省世界无交接
+/// 单，既有路径零查询变化（零漂移）。`IF NOT EXISTS` 幂等（迁移链步与
+/// 自愈重放共用）。
+const MIGRATE_V13: &str = "
+CREATE TABLE IF NOT EXISTS handoffs (
+  id TEXT PRIMARY KEY,
+  from_user TEXT NOT NULL,
+  from_machine TEXT,
+  from_agent TEXT,
+  to_user TEXT NOT NULL,
+  to_machine TEXT,
+  to_agent TEXT,
+  note TEXT NOT NULL,
+  docs TEXT NOT NULL DEFAULT '[]',
+  memory_snapshots TEXT NOT NULL DEFAULT '[]',
+  session_refs TEXT NOT NULL DEFAULT '[]',
+  parent_handoff_id TEXT REFERENCES handoffs(id),
+  status TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  accepted_at TEXT,
+  closed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_handoffs_inbox  ON handoffs(to_user, status);
+CREATE INDEX IF NOT EXISTS idx_handoffs_outbox ON handoffs(from_user, status);
+";
+
 /// v14 迁移（M46，spec 2026-11-24 实体图谱，与 PG `MIGRATE_V14` 语义
-/// 等价；**v13 为并行里程碑 M46-handoff 的 handoffs 表预留号**——本链
-/// v12 直升 v14）：实体-关系两表——`entities`（`(scope, name)` 唯一：
+/// 等价）：实体-关系两表——`entities`（`(scope, name)` 唯一：
 /// 规范化名幂等合并的库级不变量；name 存归一形态、type 可空）+
 /// `entity_relations`（**有向**三元组：`(src_id, dst_id, predicate,
 /// source_memory_id)` 主键——同源同谓同对幂等，**不做 canonical 方向
@@ -466,9 +500,9 @@ impl SqliteStore {
     /// 生成物缓存表；v8：users 用户账号表；v10：transcripts owner 列 +
     /// 唯一索引换代为 (owner, machine, session_id)——v9 为 PG 专属
     /// pg_search，SQLite 跳号；v11：memory_edges 边表（M21 无向边）；
-    /// v12：project_team 归属表（M44 项目→团队映射）；v14：实体图谱
-    /// 两表 entities + entity_relations（M46 实体-关系图——v13 为并行
-    /// 里程碑 handoffs 预留号，本链 v12 直升 v14）），
+    /// v12：project_team 归属表（M44 项目→团队映射）；v13：handoffs
+    /// 交接单表（M46 跨用户会话交接通道）；v14：实体图谱两表 entities +
+    /// entity_relations（M46 实体-关系图）），
     /// 最后把版本推进到
     /// [`SCHEMA_VERSION`]。dims 取 [`DEFAULT_DIMS`]（1024）。
     pub fn open(path: &Path) -> anyhow::Result<SqliteStore> {
@@ -641,11 +675,57 @@ impl SqliteStore {
             conn.execute_batch(MIGRATE_V12)
                 .context("self-heal recreate project_team")?;
         }
+        if version < 13 {
+            // M46：handoffs 交接单表（跨用户会话交接通道）。单事务包裹
+            // （建表 + 两索引同事务——execute_batch 逐句 autocommit，中断
+            // 会让索引搁浅，[`migrate_v10`] 同房式）
+            conn.execute_batch("BEGIN")?;
+            let mig = || -> anyhow::Result<()> {
+                conn.execute_batch(MIGRATE_V13)
+                    .context("migrate to v13 (handoffs)")
+            };
+            match mig() {
+                Ok(()) => conn
+                    .execute_batch("COMMIT")
+                    .context("commit v13 migration (handoffs)")?,
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(e);
+                }
+            }
+        } else if !table_exists(&conn, "handoffs")? {
+            // M46：handoffs 自愈（M10-TA4 教义）：`user_version=13` 已记账
+            // 但表缺失（DROP 后重启——交接单表被误删或手工清理）→ info
+            // 日志 + 补建**空表**（MIGRATE_V13 幂等 DDL，表 + 两索引同
+            // 事务）。交接单不恢复：活跃单丢失即放行失效——受赠人侧重新
+            // 发起交接即可（表是结构，单是可再生产物）；handoffs DAO 随
+            // 即可用。单事务包裹（v11 自愈同房式，T1 评审 Minor-1：建表
+            // 后建索引前中断会让下次 open 的表探针见在场即跳过自愈，
+            // idx_handoffs_* 永搁）。
+            tracing::info!(
+                "handoffs 表缺失（user_version=13 已记账）：自愈补建空交接单表，\
+                 既有交接单不恢复、按需重发（M46）"
+            );
+            conn.execute_batch("BEGIN")?;
+            let heal = || -> anyhow::Result<()> {
+                conn.execute_batch(MIGRATE_V13)
+                    .context("self-heal recreate handoffs (v13)")
+            };
+            match heal() {
+                Ok(()) => conn
+                    .execute_batch("COMMIT")
+                    .context("commit self-heal recreate handoffs (v13)")?,
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(e);
+                }
+            }
+        }
         if version < 14 {
             // M46（spec 2026-11-24）：实体图谱两表（entities +
             // entity_relations）。单事务包裹（建表 + 索引同事务——
             // execute_batch 逐句 autocommit，中断会让索引搁浅，
-            // [`migrate_v10`] 同房式；v13 为并行里程碑 handoffs 预留号）
+            // [`migrate_v10`] 同房式）
             conn.execute_batch("BEGIN")?;
             let mig = || -> anyhow::Result<()> {
                 conn.execute_batch(MIGRATE_V14)
@@ -1656,6 +1736,377 @@ impl SqliteStore {
             .execute(sql, params![username, extra])
             .context("update users row")?;
         Ok(n)
+    }
+
+    // ---- M46：handoffs DAO（v13 表；与 PG 实现等价，双后端同形） ----
+
+    /// handoffs 表查询列（顺序与 [`SqliteStore::row_to_handoff`] 对应）。
+    const HANDOFF_COLS: &str = "id, from_user, from_machine, from_agent, to_user, \
+         to_machine, to_agent, note, docs, memory_snapshots, session_refs, \
+         parent_handoff_id, status, created_at, accepted_at, closed_at";
+
+    /// 行 → [`HandoffRecord`]：四个 JSON TEXT 列解析失败 → 数据损坏
+    /// `CoreError::Invalid`（tags/sources 先例，[`from_sql_conv`] 包装）；
+    /// status 坏值同 `Invalid`。
+    fn row_to_handoff(r: &rusqlite::Row<'_>) -> rusqlite::Result<HandoffRecord> {
+        let status_s: String = r.get(12)?;
+        let status = HandoffStatus::parse(&status_s).ok_or_else(|| {
+            from_sql_conv(
+                12,
+                CoreError::Invalid(format!("bad handoff status: {status_s}")),
+            )
+        })?;
+        let parse_json =
+            |idx: usize, col: &str, s: String| -> rusqlite::Result<serde_json::Value> {
+                serde_json::from_str(&s).map_err(|e| {
+                    from_sql_conv(idx, CoreError::Invalid(format!("bad {col} json: {e}")))
+                })
+            };
+        let note_s: String = r.get(7)?;
+        let docs_s: String = r.get(8)?;
+        let snapshots_s: String = r.get(9)?;
+        let refs_s: String = r.get(10)?;
+        Ok(HandoffRecord {
+            id: r.get(0)?,
+            from_user: r.get(1)?,
+            from_machine: r.get(2)?,
+            from_agent: r.get(3)?,
+            to_user: r.get(4)?,
+            to_machine: r.get(5)?,
+            to_agent: r.get(6)?,
+            note: parse_json(7, "note", note_s)?,
+            docs: parse_json(8, "docs", docs_s)?,
+            memory_snapshots: parse_json(9, "memory_snapshots", snapshots_s)?,
+            session_refs: parse_json(10, "session_refs", refs_s)?,
+            parent_handoff_id: r.get(11)?,
+            status,
+            created_at: r.get(13)?,
+            accepted_at: r.get(14)?,
+            closed_at: r.get(15)?,
+        })
+    }
+
+    /// 状态机转移合法性（M46）：`pending → accepted → done` 与
+    /// `pending/accepted → cancelled`；其余（含同态重复、终态再动）
+    /// 一律拒绝（建单面/redirect 的终态判定同源）。
+    fn handoff_transition_legal(from: HandoffStatus, to: HandoffStatus) -> bool {
+        matches!(
+            (from, to),
+            (HandoffStatus::Pending, HandoffStatus::Accepted)
+                | (HandoffStatus::Accepted, HandoffStatus::Done)
+                | (HandoffStatus::Pending, HandoffStatus::Cancelled)
+                | (HandoffStatus::Accepted, HandoffStatus::Cancelled)
+        )
+    }
+
+    /// 建交接单：服务端生成小写 ULID id 与 `created_at`（纳秒定宽
+    /// RFC3339），初态 `pending`。写入校验 [`ensure_handoff_input`]；
+    /// `parent_handoff_id` 有值时目标行必须在场（悬空 → `Invalid`——
+    /// 同锁内先查后插，单连接 Mutex 串行无竞态窗口）。
+    pub(crate) fn create_handoff(&self, h: &NewHandoff) -> anyhow::Result<HandoffRecord> {
+        ensure_handoff_input(h)?;
+        let id = new_ulid();
+        let now = now_rfc3339();
+        let conn = self.inner.conn.lock().unwrap();
+        if let Some(pid) = &h.parent_handoff_id {
+            let present: Option<i64> = conn
+                .query_row("SELECT 1 FROM handoffs WHERE id = ?1", params![pid], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if present.is_none() {
+                return Err(CoreError::Invalid(format!(
+                    "handoff parent {pid} 不存在（parent 悬空拒绝）"
+                ))
+                .into());
+            }
+        }
+        conn.execute(
+            "INSERT INTO handoffs (id, from_user, from_machine, from_agent, to_user, \
+                 to_machine, to_agent, note, docs, memory_snapshots, session_refs, \
+                 parent_handoff_id, status, created_at, accepted_at, closed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'pending', ?13, NULL, NULL)",
+            params![
+                id,
+                h.from_user,
+                h.from_machine,
+                h.from_agent,
+                h.to_user,
+                h.to_machine,
+                h.to_agent,
+                serde_json::to_string(&h.note)?,
+                serde_json::to_string(&h.docs)?,
+                serde_json::to_string(&h.memory_snapshots)?,
+                serde_json::to_string(&h.session_refs)?,
+                h.parent_handoff_id,
+                now,
+            ],
+        )?;
+        Ok(HandoffRecord {
+            id,
+            from_user: h.from_user.clone(),
+            from_machine: h.from_machine.clone(),
+            from_agent: h.from_agent.clone(),
+            to_user: h.to_user.clone(),
+            to_machine: h.to_machine.clone(),
+            to_agent: h.to_agent.clone(),
+            note: h.note.clone(),
+            docs: h.docs.clone(),
+            memory_snapshots: h.memory_snapshots.clone(),
+            session_refs: h.session_refs.clone(),
+            parent_handoff_id: h.parent_handoff_id.clone(),
+            status: HandoffStatus::Pending,
+            created_at: now,
+            accepted_at: None,
+            closed_at: None,
+        })
+    }
+
+    /// 按 id 原样读（无副作用）；未命中 → None。
+    pub(crate) fn get_handoff(&self, id: &str) -> anyhow::Result<Option<HandoffRecord>> {
+        let conn = self.inner.conn.lock().unwrap();
+        conn.query_row(
+            &format!("SELECT {} FROM handoffs WHERE id = ?1", Self::HANDOFF_COLS),
+            params![id],
+            Self::row_to_handoff,
+        )
+        .optional()
+        .map_err(anyhow::Error::from)
+    }
+
+    /// 方向过滤片段：`in`（收件箱）/ `out`（发件箱）/ `all`（两向并集）；
+    /// 其他值 → `CoreError::Invalid`（serve 面转 400）。
+    fn handoff_direction_sql(direction: &str) -> anyhow::Result<&'static str> {
+        match direction {
+            "in" => Ok("to_user = ?1"),
+            "out" => Ok("from_user = ?1"),
+            "all" => Ok("(to_user = ?1 OR from_user = ?1)"),
+            other => Err(CoreError::Invalid(format!(
+                "list_handoffs direction {other:?} 非法（in | out | all）"
+            ))
+            .into()),
+        }
+    }
+
+    /// 状态过滤片段：`?k` 编号占位从 `start` 起连续铺开（空切片 = 不过滤
+    /// ——返回空片段）；占位与绑定序严格同构（[`rusqlite::params_from_iter`]）。
+    fn handoff_status_sql(statuses: &[HandoffStatus], start: usize) -> String {
+        if statuses.is_empty() {
+            return String::new();
+        }
+        let placeholders = statuses
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("?{}", start + i))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" AND status IN ({placeholders})")
+    }
+
+    /// 交接单列表（M46）：方向过滤（[`Self::handoff_direction_sql`]）+
+    /// 状态过滤（[`Self::handoff_status_sql`]），确定性排序
+    /// `created_at DESC, id ASC`（最新在前，`list_recent_events` 同先例）。
+    pub(crate) fn list_handoffs(
+        &self,
+        user: &str,
+        direction: &str,
+        statuses: &[HandoffStatus],
+    ) -> anyhow::Result<Vec<HandoffRecord>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let dir_sql = Self::handoff_direction_sql(direction)?;
+        let status_sql = Self::handoff_status_sql(statuses, 2);
+        let sql = format!(
+            "SELECT {} FROM handoffs WHERE {dir_sql}{status_sql} \
+             ORDER BY created_at DESC, id ASC",
+            Self::HANDOFF_COLS
+        );
+        let mut args = vec![user.to_string()];
+        args.extend(statuses.iter().map(|s| s.as_str().to_string()));
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), Self::row_to_handoff)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 全量列表（超管面）：无 user 过滤，状态过滤与排序同 [`Self::list_handoffs`]。
+    pub(crate) fn list_handoffs_all(
+        &self,
+        statuses: &[HandoffStatus],
+    ) -> anyhow::Result<Vec<HandoffRecord>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let status_sql = Self::handoff_status_sql(statuses, 1);
+        // 状态过滤缺位时去掉前导 AND
+        let where_sql = if status_sql.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " WHERE{}",
+                status_sql.strip_prefix(" AND").unwrap_or(&status_sql)
+            )
+        };
+        let sql = format!(
+            "SELECT {} FROM handoffs{where_sql} ORDER BY created_at DESC, id ASC",
+            Self::HANDOFF_COLS
+        );
+        let args: Vec<String> = statuses.iter().map(|s| s.as_str().to_string()).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), Self::row_to_handoff)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 状态机转移：先读现态（缺行 → `CoreError::NotFound`），非法转移 →
+    /// `CoreError::Invalid`（serve 转 409）；再条件 UPDATE（`WHERE
+    /// status = 转移前值`）原子判定并发侧写，accepted 封 accepted_at、
+    /// done/cancelled 封 closed_at。`actor` 不落库（表无 actor 列，审计
+    /// 面由 serve 的事件流决定）。
+    pub(crate) fn set_handoff_status(
+        &self,
+        id: &str,
+        to: HandoffStatus,
+        _actor: &str,
+    ) -> anyhow::Result<HandoffRecord> {
+        let now = now_rfc3339();
+        let mut conn = self.inner.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let cur_s: String = tx
+            .query_row(
+                "SELECT status FROM handoffs WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("handoff {id}")))?;
+        let cur = HandoffStatus::parse(&cur_s)
+            .ok_or_else(|| CoreError::Invalid(format!("bad handoff status: {cur_s}")))?;
+        if !Self::handoff_transition_legal(cur, to) {
+            return Err(CoreError::Invalid(format!(
+                "handoff {id} 状态机拒绝：{} → {} 非法转移\
+                 （pending→accepted→done；pending/accepted→cancelled）",
+                cur.as_str(),
+                to.as_str()
+            ))
+            .into());
+        }
+        let n = tx.execute(
+            "UPDATE handoffs SET status = ?2,
+               accepted_at = CASE WHEN ?2 = 'accepted' THEN ?3 ELSE accepted_at END,
+               closed_at = CASE WHEN ?2 IN ('done', 'cancelled') THEN ?3 ELSE closed_at END
+             WHERE id = ?1 AND status = ?4",
+            params![id, to.as_str(), now, cur_s],
+        )?;
+        if n == 0 {
+            // 存在性已由前置 SELECT 判定——0 行命中只可能是并发改写拦下
+            return Err(
+                CoreError::Invalid(format!("handoff {id} 状态已并发变化，转移未生效")).into(),
+            );
+        }
+        let updated = tx.query_row(
+            &format!("SELECT {} FROM handoffs WHERE id = ?1", Self::HANDOFF_COLS),
+            params![id],
+            Self::row_to_handoff,
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// 重定向：`new_to_user` 过 username 形态白名单（非法 → `Invalid`）；
+    /// 仅 pending/accepted 可改（终态 → `Invalid`，缺行 → `NotFound`）；
+    /// 改写 to_user 并清空 to_machine/to_agent（原受赠人的机器/代理提示
+    /// 对新受赠人不再成立）。R-M46-4-2：`expect_status` 期望态 CAS——
+    /// 当前态 ≠ 期望态（并发 accept 翻态 / 并发改派）→ 条件 UPDATE
+    /// `AND status = expect` 0 行命中 → `Invalid`（serve 转 409，客户端
+    /// 重读重判）；终态判定先行（沿用"已终态不可 redirect"专项文案）。
+    pub(crate) fn redirect_handoff(
+        &self,
+        id: &str,
+        new_to_user: &str,
+        expect_status: HandoffStatus,
+        _actor: &str,
+    ) -> anyhow::Result<HandoffRecord> {
+        if !valid_username_shape(new_to_user) {
+            return Err(CoreError::Invalid(format!(
+                "redirect 目标 username {new_to_user:?} 非法：须匹配白名单 \
+                 ^[a-z0-9][a-z0-9_-]{{0,31}}$（小写字母/数字开头，可含连字符与下划线，至多 32 字符）"
+            ))
+            .into());
+        }
+        let mut conn = self.inner.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let cur_s: String = tx
+            .query_row(
+                "SELECT status FROM handoffs WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("handoff {id}")))?;
+        if cur_s != "pending" && cur_s != "accepted" {
+            return Err(CoreError::Invalid(format!(
+                "handoff {id} 已终态（{cur_s}），不可 redirect（仅 pending/accepted）"
+            ))
+            .into());
+        }
+        if cur_s != expect_status.as_str() {
+            // CAS 预检：期望态与当前态不符 = 读值已陈旧（并发翻态）——
+            // set_handoff_status 的并发语义同形（事务 + 连接锁下预检
+            // 即终判；WHERE 守卫仍兜底防路径内漂移）
+            return Err(CoreError::Invalid(format!(
+                "handoff {id} 状态已并发变化（期望 {}，实际 {cur_s}），redirect 未生效",
+                expect_status.as_str()
+            ))
+            .into());
+        }
+        let n = tx.execute(
+            "UPDATE handoffs SET to_user = ?2, to_machine = NULL, to_agent = NULL
+             WHERE id = ?1 AND status = ?3",
+            params![id, new_to_user, expect_status.as_str()],
+        )?;
+        if n == 0 {
+            return Err(CoreError::Invalid(format!(
+                "handoff {id} 状态已并发变化，redirect 未生效"
+            ))
+            .into());
+        }
+        let updated = tx.query_row(
+            &format!("SELECT {} FROM handoffs WHERE id = ?1", Self::HANDOFF_COLS),
+            params![id],
+            Self::row_to_handoff,
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// 会话放行查询（Task 5 判权原语）：单条 EXISTS——活跃单
+    /// （pending/accepted）to_user/from_user 与入参对位且
+    /// session_refs 某项 `{machine, session_id}` 命中。脏行防御
+    /// （R-M46-3-2，与 pg.rs 的 `jsonb_typeof` 谓词对称）：非对象元素
+    /// 不参与命中——`je.type` 是 json_each 的元素类型列（免二次解析），
+    /// CASE 作 json_extract 的**实参**求值序确定（WHERE 项序不保证；
+    /// TEXT 标量元素的裸词值喂 json_extract 会 malformed JSON 报错，
+    /// 实参级守卫使其恒 NULL 提取 → 不命中不报错）。整列非数组的脏行
+    /// 由 json_each 自身逐值产出（标量/对象键值均非 'object' 元素），
+    /// 同被守卫过滤。
+    pub(crate) fn handoff_reachable(
+        &self,
+        to_user: &str,
+        row_owner: &str,
+        machine: &str,
+        session_id: &str,
+    ) -> anyhow::Result<bool> {
+        let conn = self.inner.conn.lock().unwrap();
+        let hit: i64 = conn.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM handoffs h, json_each(h.session_refs) je
+               WHERE h.status IN ('pending', 'accepted')
+                 AND h.to_user = ?1 AND h.from_user = ?2
+                 AND json_extract(CASE WHEN je.type = 'object' THEN je.value END,
+                                  '$.machine') = ?3
+                 AND json_extract(CASE WHEN je.type = 'object' THEN je.value END,
+                                  '$.session_id') = ?4
+             )",
+            params![to_user, row_owner, machine, session_id],
+            |r| r.get(0),
+        )?;
+        Ok(hit != 0)
     }
 
     // ---- M2-9→M3-3：向量缓存 DAO（v5 起落 sqlite-vec vec0 表 mem_vec） ----
@@ -2797,6 +3248,87 @@ impl StoreBackend for SqliteStore {
         let store = self.clone();
         let username = username.to_string();
         on_blocking_pool(move || store.delete_user_cascade_guard_last_admin(&username)).await
+    }
+
+    // ---- M46：handoffs DAO trait 桥（阻塞池转发，同 users 先例） ----
+
+    async fn create_handoff(&self, h: &NewHandoff) -> anyhow::Result<HandoffRecord> {
+        let store = self.clone();
+        let h = h.clone();
+        on_blocking_pool(move || store.create_handoff(&h)).await
+    }
+
+    async fn get_handoff(&self, id: &str) -> anyhow::Result<Option<HandoffRecord>> {
+        let store = self.clone();
+        let id = id.to_string();
+        on_blocking_pool(move || store.get_handoff(&id)).await
+    }
+
+    async fn list_handoffs(
+        &self,
+        user: &str,
+        direction: &str,
+        statuses: &[HandoffStatus],
+    ) -> anyhow::Result<Vec<HandoffRecord>> {
+        let store = self.clone();
+        let user = user.to_string();
+        let direction = direction.to_string();
+        let statuses = statuses.to_vec();
+        on_blocking_pool(move || store.list_handoffs(&user, &direction, &statuses)).await
+    }
+
+    async fn list_handoffs_all(
+        &self,
+        statuses: &[HandoffStatus],
+    ) -> anyhow::Result<Vec<HandoffRecord>> {
+        let store = self.clone();
+        let statuses = statuses.to_vec();
+        on_blocking_pool(move || store.list_handoffs_all(&statuses)).await
+    }
+
+    async fn set_handoff_status(
+        &self,
+        id: &str,
+        to: HandoffStatus,
+        actor: &str,
+    ) -> anyhow::Result<HandoffRecord> {
+        let store = self.clone();
+        let id = id.to_string();
+        let actor = actor.to_string();
+        on_blocking_pool(move || store.set_handoff_status(&id, to, &actor)).await
+    }
+
+    async fn redirect_handoff(
+        &self,
+        id: &str,
+        new_to_user: &str,
+        expect_status: HandoffStatus,
+        actor: &str,
+    ) -> anyhow::Result<HandoffRecord> {
+        let store = self.clone();
+        let id = id.to_string();
+        let new_to_user = new_to_user.to_string();
+        let actor = actor.to_string();
+        on_blocking_pool(move || store.redirect_handoff(&id, &new_to_user, expect_status, &actor))
+            .await
+    }
+
+    async fn handoff_reachable(
+        &self,
+        to_user: &str,
+        row_owner: &str,
+        machine: &str,
+        session_id: &str,
+    ) -> anyhow::Result<bool> {
+        let store = self.clone();
+        let to_user = to_user.to_string();
+        let row_owner = row_owner.to_string();
+        let machine = machine.to_string();
+        let session_id = session_id.to_string();
+        on_blocking_pool(move || {
+            store.handoff_reachable(&to_user, &row_owner, &machine, &session_id)
+        })
+        .await
     }
 
     async fn upsert_vector(&self, memory_id: &str, dim: usize, vec: &[f32]) -> anyhow::Result<()> {
@@ -6031,5 +6563,498 @@ mod tests {
         let snap = dir.path().join("snap.db");
         backend.snapshot_to(&snap).await.unwrap();
         assert!(snap.is_file(), "快照文件应落盘");
+    }
+
+    // ---- M46（Task 1）：handoffs 交接单——v13 迁移 + CRUD 全链 + 自愈 + reachable ----
+
+    /// M46 主链路：v13 迁移（经 [`crate::Lingtai::open`] 全链路建库）→
+    /// 建单（服务端 ULID/created_at、pending 初态）→ accepted（封
+    /// accepted_at）→ 同态重复转移拒绝（Invalid）→ 同工作位拒绝 →
+    /// 同人跨机放行 → in/out 方向 + 活跃 status 过滤 → done 收权后活跃
+    /// 过滤不含（并封 closed_at）。
+    ///
+    /// （brief 测试草稿的两处编译面适配：`Lingtai::open` 为同步构造，
+    /// 不带 `.await`；CoreError 断言走 `downcast_ref` 先例——DAO 面为
+    /// anyhow::Result，语义与草稿逐字一致。）
+    #[tokio::test]
+    async fn handoff_v13_migration_and_crud() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = crate::Lingtai::open(dir.path()).unwrap();
+        // 建单：跨用户
+        let h = lt
+            .store
+            .create_handoff(&NewHandoff {
+                from_user: "alice".into(),
+                from_machine: Some("mac-1".into()),
+                from_agent: Some("claude-code".into()),
+                to_user: "bob".into(),
+                to_machine: None,
+                to_agent: None,
+                note: serde_json::json!({"state":"s","decisions":"d","next_steps":"n","pitfalls":"p"}),
+                docs: serde_json::json!([{"name":"spec.md","path":"docs/spec.md","content":"# spec"}]),
+                memory_snapshots: serde_json::json!([{"id":"01X","type":"semantic","title":"t","body":"b","src_scope":"personal:alice"}]),
+                session_refs: serde_json::json!([{"machine":"mac-1","session_id":"abc"}]),
+                parent_handoff_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(h.status, HandoffStatus::Pending);
+        assert!(!h.id.is_empty());
+        assert!(!h.created_at.is_empty());
+        // 状态机
+        let h2 = lt
+            .store
+            .set_handoff_status(&h.id, HandoffStatus::Accepted, "bob")
+            .await
+            .unwrap();
+        assert_eq!(h2.status, HandoffStatus::Accepted);
+        assert!(h2.accepted_at.is_some());
+        assert!(h2.closed_at.is_none(), "accepted 不封 closed_at");
+        // 非法转移：pending 才能接受 → accepted→accepted 拒（Invalid）
+        let err = lt
+            .store
+            .set_handoff_status(&h.id, HandoffStatus::Accepted, "bob")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+            "同态重复转移应 Invalid：{err:#}"
+        );
+        // 同工作位 400（Invalid）
+        let err = lt
+            .store
+            .create_handoff(&NewHandoff {
+                from_user: "alice".into(),
+                from_machine: Some("mac-1".into()),
+                from_agent: None,
+                to_user: "alice".into(),
+                to_machine: Some("mac-1".into()),
+                to_agent: None,
+                note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
+                docs: serde_json::json!([]),
+                memory_snapshots: serde_json::json!([]),
+                session_refs: serde_json::json!([]),
+                parent_handoff_id: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+            "同工作位建单应 Invalid：{err:#}"
+        );
+        // 同人跨机合法（machine 不同）
+        lt.store
+            .create_handoff(&NewHandoff {
+                from_user: "alice".into(),
+                from_machine: Some("mac-1".into()),
+                from_agent: None,
+                to_user: "alice".into(),
+                to_machine: Some("mac-2".into()),
+                to_agent: None,
+                note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
+                docs: serde_json::json!([]),
+                memory_snapshots: serde_json::json!([]),
+                session_refs: serde_json::json!([]),
+                parent_handoff_id: None,
+            })
+            .await
+            .unwrap();
+        // 列表方向 + status 过滤（alice 的 outbox 同时含同人跨机单——
+        // brief 草稿预期 1 漏计了该单，正确实现下应为 2）
+        let inbox = lt
+            .store
+            .list_handoffs(
+                "bob",
+                "in",
+                &[HandoffStatus::Pending, HandoffStatus::Accepted],
+            )
+            .await
+            .unwrap();
+        assert_eq!(inbox.len(), 1);
+        let out = lt
+            .store
+            .list_handoffs(
+                "alice",
+                "out",
+                &[HandoffStatus::Pending, HandoffStatus::Accepted],
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.len(), 2, "跨用户单 + 同人跨机单都在 alice 的 outbox");
+        assert!(out.iter().any(|r| r.id == h.id));
+        // done 收权后活跃过滤不含（并封 closed_at）
+        let h3 = lt
+            .store
+            .set_handoff_status(&h.id, HandoffStatus::Done, "alice")
+            .await
+            .unwrap();
+        assert_eq!(h3.status, HandoffStatus::Done);
+        assert!(h3.closed_at.is_some());
+        let inbox2 = lt
+            .store
+            .list_handoffs(
+                "bob",
+                "in",
+                &[HandoffStatus::Pending, HandoffStatus::Accepted],
+            )
+            .await
+            .unwrap();
+        assert!(inbox2.is_empty());
+    }
+
+    /// M46 迁移自愈：`user_version=13` 已记账但 handoffs 被 DROP → 重开
+    /// info 日志 + 补建（表 + 两索引同事务）；版本不重拨；补建后 DAO 可写
+    /// （空表重建——教义同 memory_edges/scope_acl 先例）。
+    #[tokio::test]
+    async fn handoff_v13_selfheal_rebuilds_empty_table() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        {
+            let s = SqliteStore::open(f.path()).unwrap();
+            let v: i64 = {
+                let c = s.inner.conn.lock().unwrap();
+                c.query_row("PRAGMA user_version", [], |r| r.get(0))
+                    .unwrap()
+            };
+            assert_eq!(v, SCHEMA_VERSION, "前置：新库直开即 v13");
+            let c = s.inner.conn.lock().unwrap();
+            c.execute_batch("DROP TABLE handoffs;").unwrap();
+        }
+        let s2 = SqliteStore::open(f.path()).unwrap();
+        {
+            let c = s2.inner.conn.lock().unwrap();
+            let n: i64 = c
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='handoffs'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "自愈应补建 handoffs 表");
+            let idx: i64 = c
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN \
+                     ('idx_handoffs_inbox', 'idx_handoffs_outbox')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(idx, 2, "两索引应同批补建");
+            let rows: i64 = c
+                .query_row("SELECT count(*) FROM handoffs", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rows, 0, "空表重建（既有交接单不恢复）");
+            let v: i64 = c
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, SCHEMA_VERSION, "自愈不得重拨版本");
+        }
+        // 补建后 DAO 可用（同步 DAO 直用——concrete store 上固有方法
+        // 优先于 trait 方法，add_memory 自愈用例同形态）：建单初态 pending
+        let h = s2
+            .create_handoff(&NewHandoff {
+                from_user: "alice".into(),
+                from_machine: None,
+                from_agent: None,
+                to_user: "bob".into(),
+                to_machine: None,
+                to_agent: None,
+                note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
+                docs: serde_json::json!([]),
+                memory_snapshots: serde_json::json!([]),
+                session_refs: serde_json::json!([]),
+                parent_handoff_id: None,
+            })
+            .unwrap();
+        assert_eq!(h.status, HandoffStatus::Pending);
+    }
+
+    /// M46 放行查询（Task 5 消费）：活跃单（pending/accepted）+
+    /// to_user/from_user/machine/session_id 四元全中 → true；任一不匹配
+    /// 或单已终态（done 收权）→ false。
+    #[tokio::test]
+    async fn handoff_reachable_positive_and_negative_gates() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = crate::Lingtai::open(dir.path()).unwrap();
+        let h = lt
+            .store
+            .create_handoff(&NewHandoff {
+                from_user: "alice".into(),
+                from_machine: Some("mac-1".into()),
+                from_agent: None,
+                to_user: "bob".into(),
+                to_machine: None,
+                to_agent: None,
+                note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
+                docs: serde_json::json!([]),
+                memory_snapshots: serde_json::json!([]),
+                session_refs: serde_json::json!([{"machine":"mac-1","session_id":"abc"}]),
+                parent_handoff_id: None,
+            })
+            .await
+            .unwrap();
+        // 活跃单 + 四元全中
+        assert!(
+            lt.store
+                .handoff_reachable("bob", "alice", "mac-1", "abc")
+                .await
+                .unwrap()
+        );
+        // to_user 不匹配（非受赠人）
+        assert!(
+            !lt.store
+                .handoff_reachable("carol", "alice", "mac-1", "abc")
+                .await
+                .unwrap()
+        );
+        // from_user 不匹配（row_owner 非发起人）
+        assert!(
+            !lt.store
+                .handoff_reachable("bob", "carol", "mac-1", "abc")
+                .await
+                .unwrap()
+        );
+        // session_refs 三元不命中（machine / session_id 各自不中）
+        assert!(
+            !lt.store
+                .handoff_reachable("bob", "alice", "mac-2", "abc")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !lt.store
+                .handoff_reachable("bob", "alice", "mac-1", "xyz")
+                .await
+                .unwrap()
+        );
+        // done 收权后不再放行（状态机：pending→accepted→done 两步走）
+        lt.store
+            .set_handoff_status(&h.id, HandoffStatus::Accepted, "bob")
+            .await
+            .unwrap();
+        lt.store
+            .set_handoff_status(&h.id, HandoffStatus::Done, "alice")
+            .await
+            .unwrap();
+        assert!(
+            !lt.store
+                .handoff_reachable("bob", "alice", "mac-1", "abc")
+                .await
+                .unwrap()
+        );
+    }
+
+    /// M46 补充面（Task 3/5/6 依赖的签名面）：parent 悬空拒绝 → parent
+    /// 在场续交链合法 → get 往返（JSON 列完整）→ "all" 方向两向并集 →
+    /// 超管全量（空切片 = 不过滤）→ redirect 改派（清 to_machine/agent）
+    /// → cancelled 封 closed_at → 终态 redirect 拒 → username 白名单拒。
+    #[tokio::test]
+    async fn handoff_redirect_cancel_all_and_parent_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = crate::Lingtai::open(dir.path()).unwrap();
+        let h = lt
+            .store
+            .create_handoff(&NewHandoff {
+                from_user: "alice".into(),
+                from_machine: Some("mac-1".into()),
+                from_agent: None,
+                to_user: "bob".into(),
+                to_machine: Some("mac-9".into()),
+                to_agent: None,
+                note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
+                docs: serde_json::json!([]),
+                memory_snapshots: serde_json::json!([]),
+                session_refs: serde_json::json!([{"machine":"mac-1","session_id":"abc"}]),
+                parent_handoff_id: None,
+            })
+            .await
+            .unwrap();
+        // parent 悬空拒绝
+        let err = lt
+            .store
+            .create_handoff(&NewHandoff {
+                from_user: "bob".into(),
+                from_machine: None,
+                from_agent: None,
+                to_user: "carol".into(),
+                to_machine: None,
+                to_agent: None,
+                note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
+                docs: serde_json::json!([]),
+                memory_snapshots: serde_json::json!([]),
+                session_refs: serde_json::json!([]),
+                parent_handoff_id: Some("ghost".into()),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+            "parent 悬空应 Invalid：{err:#}"
+        );
+        // parent 在场 → 续交链合法（bob 再交 carol）
+        let child = lt
+            .store
+            .create_handoff(&NewHandoff {
+                from_user: "bob".into(),
+                from_machine: None,
+                from_agent: None,
+                to_user: "carol".into(),
+                to_machine: None,
+                to_agent: None,
+                note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
+                docs: serde_json::json!([]),
+                memory_snapshots: serde_json::json!([]),
+                session_refs: serde_json::json!([]),
+                parent_handoff_id: Some(h.id.clone()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(child.parent_handoff_id.as_deref(), Some(h.id.as_str()));
+        // get 往返：JSON 列完整
+        let got = lt.store.get_handoff(&h.id).await.unwrap().unwrap();
+        assert_eq!(got.note, h.note);
+        assert_eq!(got.session_refs, h.session_refs);
+        assert_eq!(got.to_machine.as_deref(), Some("mac-9"));
+        // "all" 方向：bob 两向并集 = 收件箱 h + 发件箱 child
+        let all = lt
+            .store
+            .list_handoffs("bob", "all", &[HandoffStatus::Pending])
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 2, "all = in ∪ out");
+        // 超管全量：空切片 = 不过滤，两单都在
+        let everything = lt.store.list_handoffs_all(&[]).await.unwrap();
+        assert_eq!(everything.len(), 2);
+        // redirect 改派：to_user 换新、to_machine/to_agent 清空（R-M46-4-2：
+        // expect 态 CAS——serve 按"授权判定时所读状态"传期望态）
+        let redirected = lt
+            .store
+            .redirect_handoff(&h.id, "carol", HandoffStatus::Pending, "bob")
+            .await
+            .unwrap();
+        assert_eq!(redirected.to_user, "carol");
+        assert_eq!(redirected.to_machine, None);
+        assert_eq!(redirected.to_agent, None);
+        assert!(
+            lt.store
+                .list_handoffs("carol", "in", &[HandoffStatus::Pending])
+                .await
+                .unwrap()
+                .len()
+                == 2,
+            "carol 收件箱 = 改派单 + 续交单"
+        );
+        // cancelled：pending → cancelled 合法并封 closed_at
+        let cancelled = lt
+            .store
+            .set_handoff_status(&child.id, HandoffStatus::Cancelled, "bob")
+            .await
+            .unwrap();
+        assert_eq!(cancelled.status, HandoffStatus::Cancelled);
+        assert!(cancelled.closed_at.is_some());
+        assert!(
+            cancelled.accepted_at.is_none(),
+            "未接手撤单不留 accepted_at"
+        );
+        // 终态再动一律拒：cancelled → accepted / redirect 都 Invalid
+        for to in [HandoffStatus::Accepted, HandoffStatus::Cancelled] {
+            let err = lt
+                .store
+                .set_handoff_status(&child.id, to, "bob")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+                "终态 → {to:?} 应 Invalid：{err:#}"
+            );
+        }
+        let err = lt
+            .store
+            .redirect_handoff(&child.id, "dave", HandoffStatus::Pending, "bob")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+            "终态 redirect 应 Invalid：{err:#}"
+        );
+        // R-M46-4-2 CAS 拒绝用例（并发语义模拟）：期望态与当前态不符 →
+        // Invalid（0 行命中——serve 转 409，客户端重读重判）
+        let err = lt
+            .store
+            .redirect_handoff(&h.id, "dave", HandoffStatus::Accepted, "bob")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+            "CAS 拒绝：期望 accepted 实际 pending 应 Invalid：{err:#}"
+        );
+        lt.store
+            .set_handoff_status(&h.id, HandoffStatus::Accepted, "bob")
+            .await
+            .unwrap();
+        let err = lt
+            .store
+            .redirect_handoff(&h.id, "dave", HandoffStatus::Pending, "bob")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+            "CAS 拒绝：期望 pending 实际 accepted（并发 accept 翻态后旧读值）\
+             应 Invalid：{err:#}"
+        );
+        // CAS 命中：expect=accepted 与当前一致 → 改派成功
+        let accepted_redirect = lt
+            .store
+            .redirect_handoff(&h.id, "dave", HandoffStatus::Accepted, "bob")
+            .await
+            .unwrap();
+        assert_eq!(accepted_redirect.to_user, "dave");
+        // redirect username 白名单（大写拒——同 serve auth::valid_username 口径）
+        let err = lt
+            .store
+            .redirect_handoff(&h.id, "Carol", HandoffStatus::Accepted, "bob")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+            "username 白名单外应 Invalid：{err:#}"
+        );
+    }
+
+    /// M46 数据损坏显式化：note JSON 列被手工改坏 → 读面明确报错
+    /// （解析失败映射 `CoreError::Invalid`——`from_sql_conv` 包装，
+    /// 经 rusqlite FromSqlConversionFailure 上抛；错误链含定位信息）。
+    #[tokio::test]
+    async fn handoff_corrupt_note_json_fails_loudly() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let s = SqliteStore::open(f.path()).unwrap();
+        let h = s
+            .create_handoff(&NewHandoff {
+                from_user: "alice".into(),
+                from_machine: None,
+                from_agent: None,
+                to_user: "bob".into(),
+                to_machine: None,
+                to_agent: None,
+                note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
+                docs: serde_json::json!([]),
+                memory_snapshots: serde_json::json!([]),
+                session_refs: serde_json::json!([]),
+                parent_handoff_id: None,
+            })
+            .unwrap();
+        {
+            let c = s.inner.conn.lock().unwrap();
+            c.execute(
+                "UPDATE handoffs SET note = '{bad json' WHERE id = ?1",
+                params![h.id],
+            )
+            .unwrap();
+        }
+        let err = s.get_handoff(&h.id).unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("bad note json"),
+            "损坏 note 应显式报错（得 {chain}）"
+        );
     }
 }

@@ -1407,6 +1407,82 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     fn bm25_native(&self) -> bool {
         lingtai_core::backend::StoreBackend::bm25_native(self.inner.as_ref())
     }
+    // ---- M46：handoffs 交接单（trait 扩口补转发——Task 1 trait 扩 7 方法
+    // 无默认实现，本测试夹具全量转发真实 sqlite 后端，TraceFail 毒针只注
+    // 转录/记忆读面，handoff 面无注入需求） ----
+    async fn create_handoff(
+        &self,
+        h: &lingtai_core::model::NewHandoff,
+    ) -> anyhow::Result<lingtai_core::model::HandoffRecord> {
+        lingtai_core::backend::StoreBackend::create_handoff(self.inner.as_ref(), h).await
+    }
+    async fn get_handoff(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<lingtai_core::model::HandoffRecord>> {
+        lingtai_core::backend::StoreBackend::get_handoff(self.inner.as_ref(), id).await
+    }
+    async fn list_handoffs(
+        &self,
+        user: &str,
+        direction: &str,
+        statuses: &[lingtai_core::model::HandoffStatus],
+    ) -> anyhow::Result<Vec<lingtai_core::model::HandoffRecord>> {
+        lingtai_core::backend::StoreBackend::list_handoffs(
+            self.inner.as_ref(),
+            user,
+            direction,
+            statuses,
+        )
+        .await
+    }
+    async fn list_handoffs_all(
+        &self,
+        statuses: &[lingtai_core::model::HandoffStatus],
+    ) -> anyhow::Result<Vec<lingtai_core::model::HandoffRecord>> {
+        lingtai_core::backend::StoreBackend::list_handoffs_all(self.inner.as_ref(), statuses).await
+    }
+    async fn set_handoff_status(
+        &self,
+        id: &str,
+        to: lingtai_core::model::HandoffStatus,
+        actor: &str,
+    ) -> anyhow::Result<lingtai_core::model::HandoffRecord> {
+        lingtai_core::backend::StoreBackend::set_handoff_status(self.inner.as_ref(), id, to, actor)
+            .await
+    }
+    async fn redirect_handoff(
+        &self,
+        id: &str,
+        new_to_user: &str,
+        expect_status: lingtai_core::model::HandoffStatus,
+        actor: &str,
+    ) -> anyhow::Result<lingtai_core::model::HandoffRecord> {
+        lingtai_core::backend::StoreBackend::redirect_handoff(
+            self.inner.as_ref(),
+            id,
+            new_to_user,
+            expect_status,
+            actor,
+        )
+        .await
+    }
+    async fn handoff_reachable(
+        &self,
+        to_user: &str,
+        row_owner: &str,
+        machine: &str,
+        session_id: &str,
+    ) -> anyhow::Result<bool> {
+        lingtai_core::backend::StoreBackend::handoff_reachable(
+            self.inner.as_ref(),
+            to_user,
+            row_owner,
+            machine,
+            session_id,
+        )
+        .await
+    }
 }
 
 /// 真实 sqlite 后端 + 注入包装的 Lingtai（index 落独立目录避锁重叠）。

@@ -8089,6 +8089,81 @@ mod hybrid_tests {
             )
             .await
         }
+        // M46：trait 扩口（编译期强制补齐）——转发即可，交接单语义由
+        // 内层 sqlite 后端承担（本 mock 只注入 touch/list 两类失败）
+        async fn create_handoff(
+            &self,
+            h: &crate::model::NewHandoff,
+        ) -> anyhow::Result<crate::model::HandoffRecord> {
+            crate::backend::StoreBackend::create_handoff(self.inner.as_ref(), h).await
+        }
+        async fn get_handoff(
+            &self,
+            id: &str,
+        ) -> anyhow::Result<Option<crate::model::HandoffRecord>> {
+            crate::backend::StoreBackend::get_handoff(self.inner.as_ref(), id).await
+        }
+        async fn list_handoffs(
+            &self,
+            user: &str,
+            direction: &str,
+            statuses: &[crate::model::HandoffStatus],
+        ) -> anyhow::Result<Vec<crate::model::HandoffRecord>> {
+            crate::backend::StoreBackend::list_handoffs(
+                self.inner.as_ref(),
+                user,
+                direction,
+                statuses,
+            )
+            .await
+        }
+        async fn list_handoffs_all(
+            &self,
+            statuses: &[crate::model::HandoffStatus],
+        ) -> anyhow::Result<Vec<crate::model::HandoffRecord>> {
+            crate::backend::StoreBackend::list_handoffs_all(self.inner.as_ref(), statuses).await
+        }
+        async fn set_handoff_status(
+            &self,
+            id: &str,
+            to: crate::model::HandoffStatus,
+            actor: &str,
+        ) -> anyhow::Result<crate::model::HandoffRecord> {
+            crate::backend::StoreBackend::set_handoff_status(self.inner.as_ref(), id, to, actor)
+                .await
+        }
+        async fn redirect_handoff(
+            &self,
+            id: &str,
+            new_to_user: &str,
+            expect_status: crate::model::HandoffStatus,
+            actor: &str,
+        ) -> anyhow::Result<crate::model::HandoffRecord> {
+            crate::backend::StoreBackend::redirect_handoff(
+                self.inner.as_ref(),
+                id,
+                new_to_user,
+                expect_status,
+                actor,
+            )
+            .await
+        }
+        async fn handoff_reachable(
+            &self,
+            to_user: &str,
+            row_owner: &str,
+            machine: &str,
+            session_id: &str,
+        ) -> anyhow::Result<bool> {
+            crate::backend::StoreBackend::handoff_reachable(
+                self.inner.as_ref(),
+                to_user,
+                row_owner,
+                machine,
+                session_id,
+            )
+            .await
+        }
         // M21：trait 扩口（编译期强制补齐）——转发即可，边语义由内层
         // sqlite 后端承担（本 mock 只注入 touch/list 两类失败）
         async fn edges_for(
