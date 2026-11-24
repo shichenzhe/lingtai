@@ -8,6 +8,7 @@ pub mod r#gen;
 pub mod import;
 pub mod index;
 pub mod local;
+pub mod pull;
 pub mod memories;
 pub mod serve;
 pub mod watch;
