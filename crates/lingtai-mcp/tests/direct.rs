@@ -1406,12 +1406,14 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         &self,
         id: &str,
         new_to_user: &str,
+        expect_status: lingtai_core::model::HandoffStatus,
         actor: &str,
     ) -> anyhow::Result<lingtai_core::model::HandoffRecord> {
         lingtai_core::backend::StoreBackend::redirect_handoff(
             self.inner.as_ref(),
             id,
             new_to_user,
+            expect_status,
             actor,
         )
         .await

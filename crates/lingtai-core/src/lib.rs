@@ -7768,12 +7768,14 @@ mod hybrid_tests {
             &self,
             id: &str,
             new_to_user: &str,
+            expect_status: crate::model::HandoffStatus,
             actor: &str,
         ) -> anyhow::Result<crate::model::HandoffRecord> {
             crate::backend::StoreBackend::redirect_handoff(
                 self.inner.as_ref(),
                 id,
                 new_to_user,
+                expect_status,
                 actor,
             )
             .await

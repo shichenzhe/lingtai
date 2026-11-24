@@ -282,8 +282,12 @@ async fn assert_redirect_cancel_all_parent(sb: &dyn StoreBackend) {
         .await
         .unwrap();
     assert_eq!(pendings.len(), 2);
-    // redirect 改派：to_user 换新、to_machine/to_agent 清空
-    let redirected = sb.redirect_handoff(&h.id, "carol", "bob").await.unwrap();
+    // redirect 改派：to_user 换新、to_machine/to_agent 清空（R-M46-4-2：
+    // expect 态 CAS——serve 按"授权判定时所读状态"传期望态）
+    let redirected = sb
+        .redirect_handoff(&h.id, "carol", HandoffStatus::Pending, "bob")
+        .await
+        .unwrap();
     assert_eq!(redirected.to_user, "carol");
     assert_eq!(redirected.to_machine, None);
     assert_eq!(redirected.to_agent, None);
@@ -315,13 +319,38 @@ async fn assert_redirect_cancel_all_parent(sb: &dyn StoreBackend) {
         assert_invalid(err, &format!("终态 → {to:?}"));
     }
     let err = sb
-        .redirect_handoff(&child.id, "dave", "bob")
+        .redirect_handoff(&child.id, "dave", HandoffStatus::Pending, "bob")
         .await
         .unwrap_err();
     assert_invalid(err, "终态 redirect");
+    // R-M46-4-2 CAS 拒绝用例（并发语义模拟）：期望态与当前态不符 →
+    // Invalid（0 行命中——serve 转 409，客户端重读重判）
+    // - 期望 accepted 实际 pending（当前单尚未被接手）
+    let err = sb
+        .redirect_handoff(&h.id, "dave", HandoffStatus::Accepted, "bob")
+        .await
+        .unwrap_err();
+    assert_invalid(err, "CAS 拒绝：期望 accepted 实际 pending");
+    // - 期望 pending 实际 accepted（并发 accept 翻态后旧读值的 redirect
+    //   被拦——from 绕过"accepted 仅超管"授权窗的竞窗收口）
+    sb.set_handoff_status(&h.id, HandoffStatus::Accepted, "bob")
+        .await
+        .unwrap();
+    let err = sb
+        .redirect_handoff(&h.id, "dave", HandoffStatus::Pending, "bob")
+        .await
+        .unwrap_err();
+    assert_invalid(err, "CAS 拒绝：期望 pending 实际 accepted");
+    // CAS 命中：expect=accepted 与当前一致 → 改派成功（accepted 态
+    // redirect 的 store 路径）
+    let accepted_redirect = sb
+        .redirect_handoff(&h.id, "dave", HandoffStatus::Accepted, "bob")
+        .await
+        .unwrap();
+    assert_eq!(accepted_redirect.to_user, "dave");
     // redirect username 白名单（大写拒——同 serve auth::valid_username 口径）
     let err = sb
-        .redirect_handoff(&h.id, "Carol", "bob")
+        .redirect_handoff(&h.id, "Carol", HandoffStatus::Accepted, "bob")
         .await
         .unwrap_err();
     assert_invalid(err, "username 白名单外");

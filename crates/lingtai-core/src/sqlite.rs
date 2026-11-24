@@ -1929,11 +1929,15 @@ impl SqliteStore {
     /// 重定向：`new_to_user` 过 username 形态白名单（非法 → `Invalid`）；
     /// 仅 pending/accepted 可改（终态 → `Invalid`，缺行 → `NotFound`）；
     /// 改写 to_user 并清空 to_machine/to_agent（原受赠人的机器/代理提示
-    /// 对新受赠人不再成立）。
+    /// 对新受赠人不再成立）。R-M46-4-2：`expect_status` 期望态 CAS——
+    /// 当前态 ≠ 期望态（并发 accept 翻态 / 并发改派）→ 条件 UPDATE
+    /// `AND status = expect` 0 行命中 → `Invalid`（serve 转 409，客户端
+    /// 重读重判）；终态判定先行（沿用"已终态不可 redirect"专项文案）。
     pub(crate) fn redirect_handoff(
         &self,
         id: &str,
         new_to_user: &str,
+        expect_status: HandoffStatus,
         _actor: &str,
     ) -> anyhow::Result<HandoffRecord> {
         if !valid_username_shape(new_to_user) {
@@ -1959,10 +1963,20 @@ impl SqliteStore {
             ))
             .into());
         }
+        if cur_s != expect_status.as_str() {
+            // CAS 预检：期望态与当前态不符 = 读值已陈旧（并发翻态）——
+            // set_handoff_status 的并发语义同形（事务 + 连接锁下预检
+            // 即终判；WHERE 守卫仍兜底防路径内漂移）
+            return Err(CoreError::Invalid(format!(
+                "handoff {id} 状态已并发变化（期望 {}，实际 {cur_s}），redirect 未生效",
+                expect_status.as_str()
+            ))
+            .into());
+        }
         let n = tx.execute(
             "UPDATE handoffs SET to_user = ?2, to_machine = NULL, to_agent = NULL
              WHERE id = ?1 AND status = ?3",
-            params![id, new_to_user, cur_s],
+            params![id, new_to_user, expect_status.as_str()],
         )?;
         if n == 0 {
             return Err(CoreError::Invalid(format!(
@@ -3028,13 +3042,17 @@ impl StoreBackend for SqliteStore {
         &self,
         id: &str,
         new_to_user: &str,
+        expect_status: HandoffStatus,
         actor: &str,
     ) -> anyhow::Result<HandoffRecord> {
         let store = self.clone();
         let id = id.to_string();
         let new_to_user = new_to_user.to_string();
         let actor = actor.to_string();
-        on_blocking_pool(move || store.redirect_handoff(&id, &new_to_user, &actor)).await
+        on_blocking_pool(move || {
+            store.redirect_handoff(&id, &new_to_user, expect_status, &actor)
+        })
+        .await
     }
 
     async fn handoff_reachable(
@@ -6475,10 +6493,11 @@ mod tests {
         // 超管全量：空切片 = 不过滤，两单都在
         let everything = lt.store.list_handoffs_all(&[]).await.unwrap();
         assert_eq!(everything.len(), 2);
-        // redirect 改派：to_user 换新、to_machine/to_agent 清空
+        // redirect 改派：to_user 换新、to_machine/to_agent 清空（R-M46-4-2：
+        // expect 态 CAS——serve 按"授权判定时所读状态"传期望态）
         let redirected = lt
             .store
-            .redirect_handoff(&h.id, "carol", "bob")
+            .redirect_handoff(&h.id, "carol", HandoffStatus::Pending, "bob")
             .await
             .unwrap();
         assert_eq!(redirected.to_user, "carol");
@@ -6519,17 +6538,49 @@ mod tests {
         }
         let err = lt
             .store
-            .redirect_handoff(&child.id, "dave", "bob")
+            .redirect_handoff(&child.id, "dave", HandoffStatus::Pending, "bob")
             .await
             .unwrap_err();
         assert!(
             matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
             "终态 redirect 应 Invalid：{err:#}"
         );
+        // R-M46-4-2 CAS 拒绝用例（并发语义模拟）：期望态与当前态不符 →
+        // Invalid（0 行命中——serve 转 409，客户端重读重判）
+        let err = lt
+            .store
+            .redirect_handoff(&h.id, "dave", HandoffStatus::Accepted, "bob")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+            "CAS 拒绝：期望 accepted 实际 pending 应 Invalid：{err:#}"
+        );
+        lt.store
+            .set_handoff_status(&h.id, HandoffStatus::Accepted, "bob")
+            .await
+            .unwrap();
+        let err = lt
+            .store
+            .redirect_handoff(&h.id, "dave", HandoffStatus::Pending, "bob")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+            "CAS 拒绝：期望 pending 实际 accepted（并发 accept 翻态后旧读值）\
+             应 Invalid：{err:#}"
+        );
+        // CAS 命中：expect=accepted 与当前一致 → 改派成功
+        let accepted_redirect = lt
+            .store
+            .redirect_handoff(&h.id, "dave", HandoffStatus::Accepted, "bob")
+            .await
+            .unwrap();
+        assert_eq!(accepted_redirect.to_user, "dave");
         // redirect username 白名单（大写拒——同 serve auth::valid_username 口径）
         let err = lt
             .store
-            .redirect_handoff(&h.id, "Carol", "bob")
+            .redirect_handoff(&h.id, "Carol", HandoffStatus::Accepted, "bob")
             .await
             .unwrap_err();
         assert!(

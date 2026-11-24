@@ -3067,10 +3067,15 @@ impl StoreBackend for PgStore {
     /// （[`valid_username_shape`]，非法 → `Invalid`）；仅 pending/accepted
     /// 可改（终态 → `Invalid`，缺行 → `NotFound`）；改写 to_user 并清空
     /// to_machine/to_agent（原受赠人的机器/代理提示对新受赠人不再成立）。
+    /// R-M46-4-2：`expect_status` 期望态 CAS——当前态 ≠ 期望态 → 预检 /
+    /// 条件 UPDATE `AND status = expect` 0 行命中 → `Invalid`（serve 转
+    /// 409，客户端重读重判）；PG READ COMMITTED 下预检与 UPDATE 间的
+    /// 并发翻态由 WHERE 守卫拦下（EvalPlanQual 重评最新行版本）。
     async fn redirect_handoff(
         &self,
         id: &str,
         new_to_user: &str,
+        expect_status: HandoffStatus,
         _actor: &str,
     ) -> anyhow::Result<HandoffRecord> {
         if !valid_username_shape(new_to_user) {
@@ -3099,13 +3104,21 @@ impl StoreBackend for PgStore {
             ))
             .into());
         }
+        if cur_s != expect_status.as_str() {
+            // CAS 预检：期望态与当前态不符 = 读值已陈旧（并发翻态）
+            return Err(CoreError::Invalid(format!(
+                "handoff {id} 状态已并发变化（期望 {}，实际 {cur_s}），redirect 未生效",
+                expect_status.as_str()
+            ))
+            .into());
+        }
         let n = sqlx::query(
             "UPDATE handoffs SET to_user = $2::text, to_machine = NULL, to_agent = NULL \
              WHERE id = $1::text AND status = $3::text",
         )
         .bind(id)
         .bind(new_to_user)
-        .bind(&cur_s)
+        .bind(expect_status.as_str())
         .execute(&mut *tx)
         .await
         .context("guarded handoff redirect")?

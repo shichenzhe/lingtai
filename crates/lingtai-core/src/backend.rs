@@ -1117,10 +1117,19 @@ pub trait StoreBackend: Send + Sync {
     /// 改写 `to_user` 并**清空** `to_machine`/`to_agent`（原受赠人的机器
     /// /代理提示对新受赠人不再成立）。`actor` 同
     /// [`StoreBackend::set_handoff_status`]（不落库）。
+    ///
+    /// R-M46-4-2：`expect_status` 期望态 CAS——调用方（serve）传其授权
+    /// 判定所依据的行状态（pending-redirect 传 `Pending`、accepted-redirect
+    /// 传 `Accepted`），条件 UPDATE 加 `AND status = expect`（沿
+    /// [`StoreBackend::set_handoff_status`] 的 CAS 形态）：读值与写时状态
+    /// 不符（并发 accept 翻态 / 并发改派翻态）→ 0 行命中 →
+    /// `CoreError::Invalid`（serve 转 409，客户端重读重判）——收口"并发
+    /// accept 翻态后 from 绕过 accepted 仅超管授权窗"的竞窗。
     async fn redirect_handoff(
         &self,
         id: &str,
         new_to_user: &str,
+        expect_status: HandoffStatus,
         actor: &str,
     ) -> anyhow::Result<HandoffRecord>;
 
