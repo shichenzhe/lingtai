@@ -20,7 +20,10 @@
 //!    pass 签名无 redact 开关，link 同款保守恒脱敏）+ 截断（title 120 /
 //!    body 480）→ [`ENTITY_SYSTEM_PROMPT`]（约束：实体名规范化小写
 //!    〔与 [`normalize_entity_name`] 口径一致〕、predicate ≤4 词短动词/
-//!    介词短语、无关系输出空数组、每记忆实体数上限 8 防爆炸）→ 输出
+//!    介词短语、无关系输出空数组、每记忆实体数上限 8 防爆炸、实体限
+//!    名词性独立对象〔字段名/参数名/状态值/锚点号/纯数值不抽〕、名须
+//!    具体自含〔裸短缩写撞名泛化防治〕——后两则 M47 C-1 人审瑕疵反推）
+//!    → 输出
 //!    JSON 对象 `{"entities":[{"name","type"}],"relations":
 //!    [{"src","predicate","dst"}]}`。
 //! 3. **清洗**（M17/M21 纪律）：先 [`strip_code_fence`] 提取载荷（容忍
@@ -71,11 +74,15 @@ use crate::encode::{
 };
 
 /// 实体级 system prompt（中文常量；输出形状 spec §2.1 指定——实体/关系
-/// 双数组 JSON 对象）。约束四则：实体名规范化小写（与
+/// 双数组 JSON 对象）。约束六则：实体名规范化小写（与
 /// [`normalize_entity_name`] 口径一致）、predicate 短动词/介词短语
-/// （≤4 词）、无关系输出空数组、每记忆实体数上限 8。
+/// （≤4 词）、无关系输出空数组、每记忆实体数上限 8、实体限名词性独立
+/// 对象（字段名/参数名/状态值/测试锚点号/纯数值不抽——M47 C-1 字段
+/// 实体化防治）、实体名具体自含（裸短缩写撞名泛化防治——M47 C-1）。
 pub const ENTITY_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的实体抽取器。给你一条记忆（标题与正文），从中抽取实体及实体间关系，供知识图谱使用。
 实体是记忆里提到的具体名词：人、组织、项目、技术、模块、地点、决策主题等；实体名用规范化小写形式（如 PostgreSQL 记作 postgresql），不要用代词。
+实体必须是名词性的概念、事物、人物、项目、技术这类独立对象，不是文本里的技术性记号：字段名、参数名、状态值（如 vec、pending）、测试锚点号（如 m2:175）、纯数值（如 365）一律不抽。
+实体名要具体自含：脱离这条记忆也能辨识所指；避免 t2 这类多里程碑撞名的裸短缩写，优先用完整名或带上下文限定（如 M42 T2 记作 m42 t2，而不是裸 t2）。
 关系谓词用不超过 4 个词的短动词或介词短语（如 使用、迁移到、负责、位于）。
 只依据给出的记忆抽取，不得臆造；没有值得记录的关系就输出空数组，不要硬造。
 每条记忆最多抽取 8 个实体，只取最重要的。
@@ -521,7 +528,7 @@ mod tests {
 
     #[test]
     fn system_prompt_constant_locked() {
-        // 常量关键措辞抽样锁定（brief 四约束 + 输出形状）
+        // 常量关键措辞抽样锁定（brief 四约束 + M47 C-1 两防线 + 输出形状）
         assert!(ENTITY_SYSTEM_PROMPT.starts_with("你是 LingTai 灵台的实体抽取器"));
         assert!(
             ENTITY_SYSTEM_PROMPT.contains("规范化小写"),
@@ -533,6 +540,20 @@ mod tests {
             ENTITY_SYSTEM_PROMPT.contains("最多抽取 8 个实体"),
             "防爆上限"
         );
+        // M47 C-1 防线一：字段实体化——名词性独立对象排除技术性记号
+        //（人审反推：vec/pending/m2:175/365 被当实体抽）
+        assert!(ENTITY_SYSTEM_PROMPT.contains("名词性"), "实体须名词性对象");
+        assert!(ENTITY_SYSTEM_PROMPT.contains("字段名"), "字段名不抽");
+        assert!(ENTITY_SYSTEM_PROMPT.contains("参数名"), "参数名不抽");
+        assert!(ENTITY_SYSTEM_PROMPT.contains("状态值"), "状态值不抽");
+        assert!(ENTITY_SYSTEM_PROMPT.contains("m2:175"), "锚点号示例锁定");
+        assert!(ENTITY_SYSTEM_PROMPT.contains("纯数值"), "数值类排除");
+        assert!(ENTITY_SYSTEM_PROMPT.contains("365"), "数值示例锁定");
+        // M47 C-1 防线二：撞名泛化——名须具体自含，裸短缩写让位带限定全名
+        //（人审反推：t2 跨里程碑撞名合并）
+        assert!(ENTITY_SYSTEM_PROMPT.contains("具体自含"), "自含性约束");
+        assert!(ENTITY_SYSTEM_PROMPT.contains("裸短缩写"), "短缩写排除");
+        assert!(ENTITY_SYSTEM_PROMPT.contains("m42 t2"), "带限定名示例锁定");
         assert!(ENTITY_SYSTEM_PROMPT.contains("仅一个 JSON 对象"));
         assert!(
             ENTITY_SYSTEM_PROMPT
