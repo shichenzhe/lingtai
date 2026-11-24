@@ -21,6 +21,16 @@
 //!   一类清单，追加在既有节之后；双空列表或拉取失败（warn 省段不阻塞，
 //!   L0 同款降级）→ 不追加任何字节（零漂移）。**cursor-rules 目标不做
 //!   项目拉取、不加该两节**。
+//!   M46（spec §5）起 agents-md 再追加 `## 发给我的活跃交接单` 段——
+//!   `GET /api/handoffs?direction=in&status=pending,accepted` 拉收件箱
+//!   活跃单，按 `--machine`/`--agent` 路由过滤（`(to_machine IS NULL OR
+//!   == --machine) AND (to_agent IS NULL OR == --agent)`，单侧 NULL =
+//!   该维不限定恒匹配；参数缺省 None=不限定路由，无隐式 hostname 探测
+//!   ——避免 hostname 漂移破坏路由可复现性），docs 名单经详情端点逐单
+//!   补拉；空集或拉取失败（warn 省段不阻塞，L0 同款降级）→ 不追加任何
+//!   字节（零漂移）。无鉴权信任态服务端列表全量（direction 不参与）→
+//!   客户端按 trust 身份（M18 身份链 default）收窄 to_user。
+//!   **cursor-rules 目标不拉交接单、不加该段**。
 //! - cursor-rules：每条一文件 `<out>/lingtai-<id>.md`（frontmatter 仅
 //!   `description` 一键，无 paths 无 triggers）；0 条不建目录。
 //! - 服务端定位与 doctor 同链：`resolve_client`（`LINGTAI_URL` env >
@@ -45,12 +55,20 @@ const LIST_LIMIT: usize = 200;
 /// limit=200 的响应体大于 doctor 的探活请求，放宽到 10s）。
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// 无鉴权信任态的 me（M46 交接单段 trust 收窄用）：M18 身份链 serve 处
+/// 理器未鉴权分支恒 `lingtai_dream::encode::DEFAULT_OWNER`（"default"）
+/// ——gen 只走 REST 不直连 dream，本地同值常量并对齐注释（改值须两处
+/// 同步）。
+const TRUST_MODE_ME: &str = "default";
+
 /// gen 子命令入口：解析服务端地址后走 [`run`]。
 pub fn execute(
     target: GenTarget,
     out: Option<PathBuf>,
     scope: Option<String>,
     project: Option<String>,
+    machine: Option<String>,
+    agent: Option<String>,
     settings_path: Option<&Path>,
 ) -> Result<()> {
     let client = resolve_client(settings_path)?;
@@ -63,6 +81,8 @@ pub fn execute(
         out,
         scope.as_deref(),
         project.as_deref(),
+        machine.as_deref(),
+        agent.as_deref(),
         &base,
         auth.as_deref(),
     ))
@@ -87,17 +107,27 @@ fn truncation_warning(semantic_len: usize, procedural_len: usize) -> Option<Stri
 }
 
 /// 拉取 + 渲染 + 落盘 + stdout 汇总（execute 与测试共用；`base` 指向 serve 根；
-/// `auth` 为可选鉴权 token——M8-T2 经 default_headers 注入全部请求）。
+/// `auth` 为可选鉴权 token——M8-T2 经 default_headers 注入全部请求；
+/// `machine`/`agent` 为交接单注入路由键（M46 spec §5，缺省 None=不限定
+/// 路由——空白值归一为缺省，无隐式 hostname 探测）。8 参系 M44 形态的
+/// additive 尾扩（路由键与 scope/project 同层的扁平 CLI 旗标直传；聚合
+/// 成 struct 只挪动 13 处测试调用点，无行为收益——allow 就地记因）。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     target: GenTarget,
     out: Option<PathBuf>,
     scope: Option<&str>,
     project: Option<&str>,
+    machine: Option<&str>,
+    agent: Option<&str>,
     base: &reqwest::Url,
     auth: Option<&str>,
 ) -> Result<()> {
     // 空白 scope 视为省略（跨全部 scope）——绝不把空串发给端点（400 语义）
     let scope = scope.map(str::trim).filter(|s| !s.is_empty());
+    // 路由键空白同 scope 口径归一（显式空串 = 不限定）
+    let machine = machine.map(str::trim).filter(|s| !s.is_empty());
+    let agent = agent.map(str::trim).filter(|s| !s.is_empty());
     let http = reqwest::Client::builder()
         .timeout(HTTP_TIMEOUT)
         .default_headers(lingtai_mcp::auth_headers(auth))
@@ -132,6 +162,18 @@ pub(crate) async fn run(
                     None
                 }
             };
+            // M46（spec §5）：交接单段——best-effort 拉取（L0/项目段同款
+            // 降级：失败 warn 省段不阻塞其余段）；无鉴权信任态服务端列表
+            // 全量（direction 不参与），客户端按 trust 身份收窄 to_user
+            let trust_me = auth.is_none().then_some(TRUST_MODE_ME);
+            let handoffs = match fetch_handoff_digests(&http, base, machine, agent, trust_me).await
+            {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("提示：交接单段不可用（{e:#}），本次生成不含该段");
+                    Vec::new()
+                }
+            };
             let path = out.unwrap_or_else(|| PathBuf::from(DEFAULT_AGENTS_MD));
             std::fs::write(
                 &path,
@@ -147,6 +189,7 @@ pub(crate) async fn run(
                             p.procedural.as_slice(),
                         )
                     }),
+                    &handoffs,
                 ),
             )
             .with_context(|| format!("写 {} 失败", path.display()))?;
@@ -262,6 +305,216 @@ async fn fetch_project_shared(
     }))
 }
 
+// ---- M46（spec §5）：agents-md 交接单注入段 ----
+
+/// 交接单渲染视图（M46 spec §5）：gen 经 REST 拉取的列表/详情 DTO 投影
+/// 出的最小渲染面——与存储层 `HandoffRecord` 分离（渲染视图 vs 存储记录，
+/// plan 类型一致性裁定）。note 四字段取字符串原值（缺键/非字符串 → 空串，
+/// 渲染层「（无）」占位）；行宽截断与空白归一在渲染层（与 M32/M44 标题
+/// 归一同一防线位置）。
+pub(crate) struct HandoffDigest {
+    /// 单据 id（ULID）——accept/done 等动作面的引用键
+    pub(crate) id: String,
+    /// 发起人工作位标注（`alice@mac-1/claude-code` 形态；machine/agent
+    /// 缺省段省略——`alice` / `alice@mac-1` / `alice/claude-code`）
+    pub(crate) from: String,
+    /// note 四字段摘要：state / decisions / next_steps / pitfalls
+    pub(crate) state: String,
+    pub(crate) decisions: String,
+    pub(crate) next_steps: String,
+    pub(crate) pitfalls: String,
+    /// 随单文档 name 名单（列表瘦身 DTO 无 docs——经详情端点补拉）
+    pub(crate) docs: Vec<String>,
+    /// 可下钻会话数（session_refs 数组长度；非数组形态计 0——脏行防御）
+    pub(crate) sessions: usize,
+}
+
+/// `GET /api/handoffs` 列表瘦身 DTO 的消费面：只取渲染/路由所需键。
+/// docs/memory_snapshots 在列表形态以 docs_count 计数键替代且数组整体
+/// 缺席——docs 名单走详情端点补拉；未知/additive 键 serde 缺省容忍。
+#[derive(serde::Deserialize)]
+struct HandoffListRow {
+    id: String,
+    from_user: String,
+    from_machine: Option<String>,
+    from_agent: Option<String>,
+    to_user: String,
+    to_machine: Option<String>,
+    to_agent: Option<String>,
+    note: serde_json::Value,
+    session_refs: serde_json::Value,
+}
+
+/// `GET /api/handoffs/{id}` 详情全量 DTO 的消费面：只取 docs（name 名单）。
+#[derive(serde::Deserialize)]
+struct HandoffDetail {
+    docs: serde_json::Value,
+}
+
+/// `GET /api/handoffs?direction=in&status=pending,accepted` → 收件箱活跃
+/// 单瘦身列表（M46）。status 双态显式传参（不依赖端点缺省漂移）；
+/// direction=in 鉴权态由服务端按 to_user=me 收窄，无鉴权信任态服务端
+/// 全量（direction 不参与）——信任态收窄由调用方客户端侧补（[`run`]）。
+async fn fetch_handoff_list(
+    http: &reqwest::Client,
+    base: &reqwest::Url,
+) -> Result<Vec<HandoffListRow>> {
+    let mut url = base.join("/api/handoffs").context("join /api/handoffs")?;
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("direction", "in");
+        q.append_pair("status", "pending,accepted");
+    }
+    let resp = http.get(url).send().await.context("GET /api/handoffs")?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        bail!("GET /api/handoffs failed: {status}: {body}");
+    }
+    resp.json::<Vec<HandoffListRow>>()
+        .await
+        .context("decode /api/handoffs response")
+}
+
+/// `GET /api/handoffs/{id}` → 随单文档 name 名单（M46：列表瘦身 DTO 无
+/// docs 数组——名单必须逐单下钻一跳详情）。id 形态防御同
+/// write_cursor_rules（ULID 不得含路径段——服务端异常数据不得越出
+/// /api/handoffs 前缀）。
+async fn fetch_handoff_docs(
+    http: &reqwest::Client,
+    base: &reqwest::Url,
+    id: &str,
+) -> Result<Vec<String>> {
+    if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") {
+        bail!("非法交接单 id（不能作 URL 路径段）: {id:?}");
+    }
+    let url = base
+        .join(&format!("/api/handoffs/{id}"))
+        .context("join /api/handoffs/{id}")?;
+    let resp = http
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("GET /api/handoffs/{id}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        bail!("GET /api/handoffs/{id} failed: {status}: {body}");
+    }
+    let detail = resp
+        .json::<HandoffDetail>()
+        .await
+        .with_context(|| format!("decode /api/handoffs/{id} response"))?;
+    Ok(detail
+        .docs
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|d| {
+                    d.get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// 注入路由判定（M46 spec §5）：`(to_machine IS NULL OR == --machine) AND
+/// (to_agent IS NULL OR == --agent)`——单侧 NULL = 该维不限定（恒匹配）；
+/// 参数 None = 该维不限定路由（恒匹配）。双方有值才精确等值。
+fn handoff_route_matches(
+    to_machine: Option<&str>,
+    to_agent: Option<&str>,
+    machine: Option<&str>,
+    agent: Option<&str>,
+) -> bool {
+    let dim = |to: Option<&str>, want: Option<&str>| match (to, want) {
+        (_, None) => true,
+        (None, Some(_)) => true,
+        (Some(t), Some(w)) => t == w,
+    };
+    dim(to_machine, machine) && dim(to_agent, agent)
+}
+
+/// 列表行 + 详情 docs 名单 → 渲染视图（M46）。from 工作位标注按
+/// `user@machine/agent` 组装（缺省段省略；空白段视为缺省）；note 四字段
+/// 取字符串原值（缺键/非字符串 → 空串——建单面四键齐约束仅覆盖合法行，
+/// 脏行防御）；可下钻会话数 = session_refs 数组长度（非数组形态计 0）。
+fn handoff_digest(row: &HandoffListRow, docs: Vec<String>) -> HandoffDigest {
+    fn field(note: &serde_json::Value, key: &str) -> String {
+        note.get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    }
+    fn seg(v: &Option<String>) -> Option<&str> {
+        v.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+    let mut from = row.from_user.clone();
+    if let Some(m) = seg(&row.from_machine) {
+        from.push('@');
+        from.push_str(m);
+    }
+    if let Some(a) = seg(&row.from_agent) {
+        from.push('/');
+        from.push_str(a);
+    }
+    HandoffDigest {
+        id: row.id.clone(),
+        from,
+        state: field(&row.note, "state"),
+        decisions: field(&row.note, "decisions"),
+        next_steps: field(&row.note, "next_steps"),
+        pitfalls: field(&row.note, "pitfalls"),
+        docs,
+        sessions: row.session_refs.as_array().map_or(0, Vec::len),
+    }
+}
+
+/// 交接单段拉取编排（M46 spec §5）：收件箱活跃单列表 → 路由过滤
+/// （--machine/--agent，[`handoff_route_matches`]）→ 无鉴权信任态按
+/// trust 身份收窄（serve 未鉴权分支恒 DEFAULT_OWNER——信任态服务端列表
+/// 全量、direction 不参与；鉴权态服务端已按 direction=in 收窄到
+/// to_user=me，CLI 无 token→user 反解不复判；超管鉴权态同全量形态，
+/// 段义即"发给我的"，其余收件人的单不在此复判）→ 逐单下钻详情补 docs
+/// 名单（单笔失败 warn 省该单不阻塞其余单；列表本身失败由调用方降级
+/// 省段）。
+async fn fetch_handoff_digests(
+    http: &reqwest::Client,
+    base: &reqwest::Url,
+    machine: Option<&str>,
+    agent: Option<&str>,
+    trust_me: Option<&str>,
+) -> Result<Vec<HandoffDigest>> {
+    let rows = fetch_handoff_list(http, base).await?;
+    let mut digests = Vec::new();
+    for row in &rows {
+        if !handoff_route_matches(
+            row.to_machine.as_deref(),
+            row.to_agent.as_deref(),
+            machine,
+            agent,
+        ) {
+            continue;
+        }
+        if let Some(me) = trust_me {
+            if row.to_user != me {
+                continue;
+            }
+        }
+        let docs = match fetch_handoff_docs(http, base, &row.id).await {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("提示：交接单 {} 详情不可用（{e:#}），本单省略", row.id);
+                continue;
+            }
+        };
+        digests.push(handoff_digest(row, docs));
+    }
+    Ok(digests)
+}
+
 /// agents-md 全文：头部 + 元信息行 + L0 段（可选，M13-TB）+ 规则/流程
 /// 两分节（空节写「（无）」）+ 项目共享两节（可选，M44 spec Part D-1）。
 /// `l0` 为 None 或空摘要时**不追加任何字节**——与 M13 前的输出逐字节
@@ -272,12 +525,20 @@ async fn fetch_project_shared(
 /// `## 项目共享规则：<slug>（semantic）` / `## 项目共享流程：<slug>`
 /// `（procedural）` 两节（经 [`section`]→[`section_of`]，与既有节同一
 /// 渲染形状；slug 进 `## ` 层级行按 T-B6a 归一——仅展示，不改拉取键）。
+/// M46（spec §5）起 `handoffs` 非空时在项目共享两节之后追加
+/// `## 发给我的活跃交接单` 段（每单：from 工作位标注标题 + 单据 id +
+/// note 四字段摘要 + docs 名单 + 可下钻会话数）；空切片不追加任何字节
+/// （缺省零漂移铁则）。行内值防线同 T-B6a：from/note 字段/docs name
+/// 来自对端用户，进 `### ` 层级行与列表行前一律空白归一（换行会把后续
+/// 行"提升"出结构伪造节标题）；note 字段另按 [`HANDOFF_FIELD_MAX_CHARS`]
+/// 截断行宽（spec「各截断合理行宽」）。
 pub(crate) fn render_agents_md(
     semantic: &[MemoryDto],
     procedural: &[MemoryDto],
     scope: Option<&str>,
     l0: Option<&L0Summary>,
     project: Option<(&str, &[MemoryDto], &[MemoryDto])>,
+    handoffs: &[HandoffDigest],
 ) -> String {
     let mut md = String::new();
     md.push_str("# LingTai Agent Memories\n");
@@ -302,6 +563,35 @@ pub(crate) fn render_agents_md(
             &format!("## 项目共享流程：{display}（procedural）"),
             proc,
         ));
+    }
+    // M46（spec §5）：交接单注入段——M44 project 段之后追加；空切片
+    // 零追加（缺省零漂移铁则）。行内值一律经 inline_norm/handoff_field
+    // 归一（T-B6a 防线：对端用户内容不得伪造行/节结构）
+    if !handoffs.is_empty() {
+        md.push_str("\n## 发给我的活跃交接单\n");
+        for d in handoffs {
+            md.push_str(&format!("\n### {}\n", inline_norm(&d.from)));
+            md.push_str(&format!("\n- 单据: {}\n", d.id));
+            for (label, value) in [
+                ("state", d.state.as_str()),
+                ("decisions", d.decisions.as_str()),
+                ("next_steps", d.next_steps.as_str()),
+                ("pitfalls", d.pitfalls.as_str()),
+            ] {
+                md.push_str(&format!("- {label}: {}\n", handoff_field(value)));
+            }
+            let docs = if d.docs.is_empty() {
+                "（无）".to_string()
+            } else {
+                d.docs
+                    .iter()
+                    .map(|n| inline_norm(n))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            };
+            md.push_str(&format!("- 随单文档: {docs}\n"));
+            md.push_str(&format!("- 可下钻会话: {} 个\n", d.sessions));
+        }
     }
     md
 }
@@ -445,13 +735,40 @@ fn display_title(m: &MemoryDto) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// note 四字段摘要的行宽上限（chars，M46 spec §5「各截断合理行宽」）：
+/// 80 列是 agents-md 消费终端的常规行宽。
+const HANDOFF_FIELD_MAX_CHARS: usize = 80;
+
+/// 行内值空白归一（T-B6a 同款：换行/连续空白 → 单空格——对端用户内容
+/// 不得携带换行进产物伪造行结构）。
+fn inline_norm(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// note 四字段摘要行（M46 spec §5）：空白归一先行 + chars 计截断
+/// （display_title 的 30 字同口径计数单位），超长加省略号；空白值
+/// （缺键/非字符串/纯空白）→「（无）」占位。
+fn handoff_field(v: &str) -> String {
+    let norm = inline_norm(v);
+    if norm.is_empty() {
+        return "（无）".to_string();
+    }
+    let mut s: String = norm.chars().take(HANDOFF_FIELD_MAX_CHARS).collect();
+    if norm.chars().count() > HANDOFF_FIELD_MAX_CHARS {
+        s.push('…');
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use lingtai_core::Lingtai;
     use lingtai_core::llm::{ChatCfg, ChatClient};
     use lingtai_core::model::Memory;
-    use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory, NewTranscript};
+    use lingtai_core::model::{
+        HandoffRecord, MemoryStatus, MemoryType, NewHandoff, NewMemory, NewTranscript,
+    };
     use lingtai_mcp::{DirectBackend, MemServer};
     use lingtai_serve::l0::GenState;
     use lingtai_serve::{AppState, build_router};
@@ -582,6 +899,8 @@ mod tests {
             Some(out.clone()),
             None,
             None,
+            None,
+            None,
             &base,
             None,
         )
@@ -640,6 +959,8 @@ mod tests {
             Some(rules.clone()),
             None,
             None,
+            None,
+            None,
             &base,
             None,
         )
@@ -693,6 +1014,8 @@ mod tests {
             Some(out.clone()),
             Some("team:eng"),
             None,
+            None,
+            None,
             &base,
             None,
         )
@@ -727,6 +1050,8 @@ mod tests {
             Some(agents.clone()),
             None,
             None,
+            None,
+            None,
             &base,
             None,
         )
@@ -747,6 +1072,8 @@ mod tests {
         run(
             GenTarget::CursorRules,
             Some(rules.clone()),
+            None,
+            None,
             None,
             None,
             &base,
@@ -789,7 +1116,7 @@ mod tests {
             None,
             "没有标题的长正文，前 30 字作为展示标题使用。",
         );
-        let md = render_agents_md(&[m], &[], None, None, None);
+        let md = render_agents_md(&[m], &[], None, None, None, &[]);
         assert!(
             md.contains("### 没有标题的长正文，前 30 字作为展示标题使用。"),
             "{md}"
@@ -860,7 +1187,7 @@ mod tests {
                 "lingtai 项目的语义记忆正文二。",
             ),
         ];
-        let md = render_agents_md(&sem, &[], None, None, None);
+        let md = render_agents_md(&sem, &[], None, None, None, &[]);
         // M32: 项目分组小节出现（标题形态沿既有 `## ` 节标题风格）
         assert!(
             md.contains("## 项目：lingtai"),
@@ -889,7 +1216,7 @@ mod tests {
             Some("两段条目"),
             "两段 scope 的语义记忆正文。",
         );
-        let md2 = render_agents_md(std::slice::from_ref(&two_seg), &[], None, None, None);
+        let md2 = render_agents_md(std::slice::from_ref(&two_seg), &[], None, None, None, &[]);
         assert!(md2.contains("### 两段条目"), "{md2}");
         assert!(
             !md2.contains("## 项目："),
@@ -904,7 +1231,7 @@ mod tests {
             Some("畸形段"),
             "scope 第三段含换行的语义记忆正文。",
         );
-        let md3 = render_agents_md(std::slice::from_ref(&evil), &[], None, None, None);
+        let md3 = render_agents_md(std::slice::from_ref(&evil), &[], None, None, None, &[]);
         assert!(md3.contains("## 项目：bad ## 伪造节"), "{md3}");
         assert!(
             !md3.contains("## 项目：bad\n"),
@@ -927,7 +1254,7 @@ mod tests {
             Some("流程乙"),
             "不带项目段的流程记忆正文乙。",
         );
-        let md = render_agents_md(&[s], &[p], Some("personal:hjx"), None, None);
+        let md = render_agents_md(&[s], &[p], Some("personal:hjx"), None, None, &[]);
         // M32: 无 project 段输出逐字节不变
         assert_eq!(
             md,
@@ -978,6 +1305,7 @@ mod tests {
                 std::slice::from_ref(&ps),
                 std::slice::from_ref(&pp),
             )),
+            &[],
         );
         // 两节标题（带 slug）出现且排在规则/流程节之后
         let sem_at = md.find("## 规则（semantic）").unwrap();
@@ -1026,7 +1354,8 @@ mod tests {
                 std::slice::from_ref(&p),
                 Some("personal:hjx"),
                 None,
-                None
+                None,
+                &[]
             ),
             golden,
             "project=None 时输出逐字节不变"
@@ -1037,7 +1366,8 @@ mod tests {
                 std::slice::from_ref(&p),
                 Some("personal:hjx"),
                 None,
-                Some(("lingtai", &[], &[]))
+                Some(("lingtai", &[], &[])),
+                &[]
             ),
             golden,
             "Some 但双空列表同样零追加"
@@ -1077,6 +1407,8 @@ mod tests {
             Some(out.clone()),
             None,
             Some("lingtai"),
+            None,
+            None,
             &base,
             None,
         )
@@ -1125,6 +1457,8 @@ mod tests {
             Some(out.clone()),
             None,
             Some("lingtai"),
+            None,
+            None,
             &base,
             None,
         )
@@ -1176,7 +1510,7 @@ mod tests {
             Some("标题第一行\n标题第二行\r\n标题第三行"),
             "正文内容超过十个字符。",
         );
-        let md = render_agents_md(std::slice::from_ref(&m), &[], None, None, None);
+        let md = render_agents_md(std::slice::from_ref(&m), &[], None, None, None, &[]);
         assert!(md.contains("### 标题第一行 标题第二行 标题第三行"), "{md}");
         assert!(!md.contains("标题第一行\n"), "标题行内不得残留换行：{md}");
 
@@ -1196,7 +1530,7 @@ mod tests {
             None,
             "首行标题\n\n次行内容也算进前三十个字符里了呀",
         );
-        let md2 = render_agents_md(&[m2], &[], None, None, None);
+        let md2 = render_agents_md(&[m2], &[], None, None, None, &[]);
         assert!(
             md2.contains("### 首行标题 次行内容也算进前三十个字符里了呀"),
             "{md2}"
@@ -1341,6 +1675,8 @@ mod tests {
             Some(out.clone()),
             None,
             None,
+            None,
+            None,
             &base,
             None,
         )
@@ -1362,6 +1698,8 @@ mod tests {
         run(
             GenTarget::CursorRules,
             Some(rules.clone()),
+            None,
+            None,
             None,
             None,
             &base,
@@ -1413,6 +1751,8 @@ mod tests {
             Some(out.clone()),
             None,
             None,
+            None,
+            None,
             &base,
             None,
         )
@@ -1435,6 +1775,8 @@ mod tests {
         run(
             GenTarget::AgentsMd,
             Some(out.clone()),
+            None,
+            None,
             None,
             None,
             &base_off,
@@ -1461,6 +1803,8 @@ mod tests {
             Some(out.clone()),
             None,
             None,
+            None,
+            None,
             &base,
             None,
         )
@@ -1485,7 +1829,7 @@ mod tests {
         let l0 = L0Summary {
             summary: "  摘要正文。\n".into(),
         };
-        let md = render_agents_md(std::slice::from_ref(&m), &[], None, Some(&l0), None);
+        let md = render_agents_md(std::slice::from_ref(&m), &[], None, Some(&l0), None, &[]);
         assert!(
             md.contains("## 最近会话摘要（L0·未经审核）\n\n摘要正文。\n"),
             "{md}"
@@ -1494,7 +1838,375 @@ mod tests {
         let blank = L0Summary {
             summary: "   ".into(),
         };
-        let md = render_agents_md(&[m], &[], None, Some(&blank), None);
+        let md = render_agents_md(&[m], &[], None, Some(&blank), None, &[]);
         assert!(!md.contains("L0"), "空白摘要不得出段：{md}");
+    }
+
+    // ---- M46（spec §5）：agents-md 交接单注入段 ----
+
+    /// 交接单渲染视图夹具（渲染层直接构造——拉取/路由面由 run 级测试覆盖）。
+    fn digest(
+        id: &str,
+        from: &str,
+        state: &str,
+        docs: Vec<&str>,
+        sessions: usize,
+    ) -> HandoffDigest {
+        HandoffDigest {
+            id: id.into(),
+            from: from.into(),
+            state: state.into(),
+            decisions: "决策已定。".into(),
+            next_steps: "下一步明确。".into(),
+            pitfalls: "别动旧表。".into(),
+            docs: docs.into_iter().map(str::to_string).collect(),
+            sessions,
+        }
+    }
+
+    /// 零漂移锚点（spec §5 硬断言）：handoffs 空切片与 M44 golden 逐字节
+    /// 一致——无活跃单不追加任何字节（缺省零漂移铁则）。
+    #[test]
+    fn agents_md_handoff_section_empty_slice_is_byte_identical() {
+        let s = dto(
+            "01AAAAAAAAAAAAAAAAAAAAAAAA",
+            Some("规则甲"),
+            "不带项目段的语义记忆正文甲。",
+        );
+        let p = dto(
+            "01BBBBBBBBBBBBBBBBBBBBBBBB",
+            Some("流程乙"),
+            "不带项目段的流程记忆正文乙。",
+        );
+        let golden = "# LingTai Agent Memories\n> scope: personal:hjx ｜ 共 2 条\n\
+             \n## 规则（semantic）\n\n### 规则甲\n\n不带项目段的语义记忆正文甲。\n\
+             \n> 来源: 01AAAAAAAAAAAAAAAAAAAAAAAA\n\
+             \n## 流程（procedural）\n\n### 流程乙\n\n不带项目段的流程记忆正文乙。\n\
+             \n> 来源: 01BBBBBBBBBBBBBBBBBBBBBBBB\n";
+        assert_eq!(
+            render_agents_md(
+                std::slice::from_ref(&s),
+                std::slice::from_ref(&p),
+                Some("personal:hjx"),
+                None,
+                None,
+                &[],
+            ),
+            golden,
+            "handoffs 空切片零追加"
+        );
+    }
+
+    /// 非空渲染（spec §5 单据列）：段标题 + from 工作位标注 + 单据 id +
+    /// note 四字段摘要 + docs 名单 + 可下钻会话数，且段排在 M44 项目共享
+    /// 两节之后。
+    #[test]
+    fn agents_md_renders_active_handoff_section_after_project_sections() {
+        let ps = dto_scope(
+            "project:lingtai",
+            "01CCCCCCCCCCCCCCCCCCCCCCCC",
+            Some("项目共享规则"),
+            "项目共享的语义记忆正文。",
+        );
+        let d = digest(
+            "01HX0000000000000000000000",
+            "alice@mac-1",
+            "迁移做到一半。",
+            vec!["api-notes.md", "runbook.md"],
+            2,
+        );
+        let md = render_agents_md(
+            &[],
+            &[],
+            None,
+            None,
+            Some(("lingtai", std::slice::from_ref(&ps), &[])),
+            std::slice::from_ref(&d),
+        );
+        assert!(md.contains("## 发给我的活跃交接单"), "{md}");
+        assert!(md.contains("### alice@mac-1"), "from 工作位标注：{md}");
+        assert!(md.contains("- 单据: 01HX0000000000000000000000"), "{md}");
+        assert!(md.contains("- state: 迁移做到一半。"), "{md}");
+        assert!(md.contains("- decisions: 决策已定。"), "{md}");
+        assert!(md.contains("- next_steps: 下一步明确。"), "{md}");
+        assert!(md.contains("- pitfalls: 别动旧表。"), "{md}");
+        assert!(md.contains("- 随单文档: api-notes.md、runbook.md"), "{md}");
+        assert!(md.contains("- 可下钻会话: 2 个"), "{md}");
+        // 排序：交接单段在 M44 项目共享段之后
+        let ps_at = md
+            .find("## 项目共享规则：lingtai（semantic）")
+            .unwrap_or_else(|| panic!("缺项目共享段：\n{md}"));
+        let h_at = md
+            .find("## 发给我的活跃交接单")
+            .unwrap_or_else(|| panic!("缺交接单段：\n{md}"));
+        assert!(ps_at < h_at, "交接单段在项目共享段之后：\n{md}");
+    }
+
+    /// 行内值防线（T-B6a 同款）+ 行宽截断：note 字段与 from/docs name 的
+    /// 换行/连续空白归一单空格（对端用户内容不得伪造节标题与行结构），
+    /// note 字段超 80 chars 截断加省略号，空白值「（无）」占位，会话数 0
+    /// 照实渲染。
+    #[test]
+    fn handoff_section_normalizes_and_truncates_field_lines() {
+        let evil = HandoffDigest {
+            id: "01HX0000000000000000000000".into(),
+            from: "alice\n## 伪造节".into(),
+            state: "状态一行\n## 伪造节二".into(),
+            decisions: "很长的字段值。".repeat(20),
+            next_steps: "  ".into(),
+            pitfalls: "别动旧表。".into(),
+            docs: vec!["doc\nname".into()],
+            sessions: 0,
+        };
+        let md = render_agents_md(&[], &[], None, None, None, std::slice::from_ref(&evil));
+        // 标题行内换行归一：不产生伪造节标题行
+        assert!(md.contains("### alice ## 伪造节"), "{md}");
+        assert!(!md.contains("### alice\n"), "标题行内不得残留换行：{md}");
+        assert!(
+            !md.contains("\n## 伪造节二"),
+            "字段换行不得伪造节标题：{md}"
+        );
+        assert!(md.contains("- state: 状态一行 ## 伪造节二"), "{md}");
+        // 行宽截断：140 chars → 80 chars + 省略号
+        let field = md
+            .lines()
+            .find(|l| l.starts_with("- decisions: "))
+            .unwrap()
+            .strip_prefix("- decisions: ")
+            .unwrap();
+        assert_eq!(field.chars().count(), 81, "80 chars + 省略号：{field}");
+        assert!(field.ends_with('…'), "超长加省略号：{field}");
+        // 空白值占位
+        assert!(md.contains("- next_steps: （无）"), "{md}");
+        // docs name 换行归一 + 会话数 0 照实
+        assert!(md.contains("- 随单文档: doc name"), "{md}");
+        assert!(md.contains("- 可下钻会话: 0 个"), "{md}");
+    }
+
+    /// 交接单建单体夹具（run 级路由矩阵用）：from 侧 alice/carol 等
+    /// `@mac-a/claude-code` 工作位，note 四键齐，docs 单项，session_refs
+    /// 单项（可下钻会话数 1）。to_user 显式（信任态 me 收窄断言用）。
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_handoff_row(
+        lt: &Lingtai,
+        from_user: &str,
+        to_user: &str,
+        to_machine: Option<&str>,
+        to_agent: Option<&str>,
+        doc_name: &str,
+    ) -> HandoffRecord {
+        lt.store
+            .create_handoff(&NewHandoff {
+                from_user: from_user.into(),
+                from_machine: Some("mac-a".into()),
+                from_agent: Some("claude-code".into()),
+                to_user: to_user.into(),
+                to_machine: to_machine.map(str::to_string),
+                to_agent: to_agent.map(str::to_string),
+                note: serde_json::json!({
+                    "state": "现状。", "decisions": "决策。",
+                    "next_steps": "下一步。", "pitfalls": "坑。"
+                }),
+                docs: serde_json::json!([{ "name": doc_name }]),
+                memory_snapshots: serde_json::json!([]),
+                session_refs: serde_json::json!([{ "machine": "mac-a", "session_id": "s-1" }]),
+                parent_handoff_id: None,
+            })
+            .await
+            .unwrap()
+    }
+
+    /// 路由矩阵（M46 spec §8 注入路由矩阵）：--machine/--agent 精确等值
+    /// 命中、to_machine/to_agent NULL 通配（单未限定恒匹配）、缺省 None
+    /// 命中全部、AND 组合语义；无鉴权信任态按 trust 身份（default）收窄
+    /// ——他人收件单不注入。
+    #[tokio::test]
+    async fn agents_md_run_routes_handoffs_by_machine_and_agent() {
+        let data = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        seed(&lt).await;
+        let h_b = seed_handoff_row(&lt, "alice", "default", Some("mac-b"), None, "doc-b.md").await;
+        let h_a = seed_handoff_row(&lt, "alice", "default", Some("mac-a"), None, "doc-a.md").await;
+        let h_codex =
+            seed_handoff_row(&lt, "carol", "default", None, Some("codex"), "doc-codex.md").await;
+        let h_cc = seed_handoff_row(
+            &lt,
+            "carol",
+            "default",
+            Some("mac-b"),
+            Some("claude-code"),
+            "doc-cc.md",
+        )
+        .await;
+        let h_null = seed_handoff_row(&lt, "dave", "default", None, None, "doc-null.md").await;
+        // 信任态 me 收窄：to_user=other 的单任何路由都不注入
+        let h_other = seed_handoff_row(&lt, "erin", "other", None, None, "doc-other.md").await;
+        let base = spawn_serve(lt).await;
+        let out = |name: &str| data.path().join(name);
+        let bill = |h: &HandoffRecord| format!("- 单据: {}", h.id);
+
+        // 缺省 None/None → 命中全部（本人单）；段标题与渲染形状在位
+        run(
+            GenTarget::AgentsMd,
+            Some(out("all.md")),
+            None,
+            None,
+            None,
+            None,
+            &base,
+            None,
+        )
+        .await
+        .unwrap();
+        let md = std::fs::read_to_string(out("all.md")).unwrap();
+        assert!(md.contains("## 发给我的活跃交接单"), "{md}");
+        assert!(md.contains("### alice@mac-a/claude-code"), "{md}");
+        for h in [&h_b, &h_a, &h_codex, &h_cc, &h_null] {
+            assert!(md.contains(&bill(h)), "缺单据行：\n{md}");
+        }
+        for name in [
+            "doc-a.md",
+            "doc-b.md",
+            "doc-codex.md",
+            "doc-cc.md",
+            "doc-null.md",
+        ] {
+            assert!(md.contains(name), "缺 docs 名单 {name}：\n{md}");
+        }
+        assert!(md.contains("- 可下钻会话: 1 个"), "{md}");
+        assert!(!md.contains(&h_other.id), "信任态他人收件单不注入：\n{md}");
+        assert!(!md.contains("doc-other.md"), "{md}");
+
+        // --machine=mac-b：命中 h_b/h_cc（精确等值）+ h_codex/h_null
+        // （to_machine NULL 通配）；h_a（mac-a）不命中不注入
+        run(
+            GenTarget::AgentsMd,
+            Some(out("mb.md")),
+            None,
+            None,
+            Some("mac-b"),
+            None,
+            &base,
+            None,
+        )
+        .await
+        .unwrap();
+        let md = std::fs::read_to_string(out("mb.md")).unwrap();
+        for h in [&h_b, &h_cc, &h_codex, &h_null] {
+            assert!(md.contains(&bill(h)), "machine=mac-b 应命中：\n{md}");
+        }
+        assert!(
+            !md.contains(&h_a.id),
+            "machine=mac-b 不命中 mac-a 单：\n{md}"
+        );
+
+        // --machine=mac-a：h_b（mac-b）不命中不注入；NULL 通配单照常
+        run(
+            GenTarget::AgentsMd,
+            Some(out("ma.md")),
+            None,
+            None,
+            Some("mac-a"),
+            None,
+            &base,
+            None,
+        )
+        .await
+        .unwrap();
+        let md = std::fs::read_to_string(out("ma.md")).unwrap();
+        assert!(md.contains(&bill(&h_a)), "{md}");
+        assert!(md.contains(&bill(&h_null)), "{md}");
+        assert!(
+            !md.contains(&h_b.id),
+            "machine=mac-a 不命中 mac-b 单：\n{md}"
+        );
+        assert!(!md.contains(&h_cc.id), "{md}");
+
+        // --agent=codex：h_cc（claude-code）不命中不注入；to_agent NULL
+        // 通配单（h_b/h_a/h_null）照常命中
+        run(
+            GenTarget::AgentsMd,
+            Some(out("ac.md")),
+            None,
+            None,
+            None,
+            Some("codex"),
+            &base,
+            None,
+        )
+        .await
+        .unwrap();
+        let md = std::fs::read_to_string(out("ac.md")).unwrap();
+        assert!(md.contains(&bill(&h_codex)), "{md}");
+        assert!(
+            !md.contains(&h_cc.id),
+            "agent=codex 不命中 claude-code 单：\n{md}"
+        );
+
+        // AND 组合：--machine=mac-b --agent=codex → h_b（agent NULL 通配）
+        // 与 h_codex（machine NULL 通配）命中；h_a（machine 失配）与
+        // h_cc（agent 失配）均不注入
+        run(
+            GenTarget::AgentsMd,
+            Some(out("both.md")),
+            None,
+            None,
+            Some("mac-b"),
+            Some("codex"),
+            &base,
+            None,
+        )
+        .await
+        .unwrap();
+        let md = std::fs::read_to_string(out("both.md")).unwrap();
+        for h in [&h_b, &h_codex, &h_null] {
+            assert!(md.contains(&bill(h)), "AND 组合应命中：\n{md}");
+        }
+        for h in [&h_a, &h_cc] {
+            assert!(!md.contains(&h.id), "AND 组合不应命中：\n{md}");
+        }
+    }
+
+    /// 降级路径（L0/项目段同款）：交接单列表拉取失败（5xx）→ 省段不阻塞
+    /// 其余段，run() 返回 Ok（输出与无活跃单时逐字节一致）。
+    #[tokio::test]
+    async fn agents_md_handoffs_degrade_on_fetch_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/handoffs"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/memories"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/l0"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let base = reqwest::Url::parse(&server.uri()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("AGENTS.md");
+        run(
+            GenTarget::AgentsMd,
+            Some(out.clone()),
+            None,
+            None,
+            None,
+            None,
+            &base,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "# LingTai Agent Memories\n> scope: all scopes ｜ 共 0 条\n\
+             \n## 规则（semantic）\n\n（无）\n\n## 流程（procedural）\n\n（无）\n",
+            "交接单段拉取失败 → 省段，输出与无活跃单时逐字节一致"
+        );
     }
 }
