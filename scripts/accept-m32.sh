@@ -275,19 +275,24 @@ grep -q "dream scheduler started" "$WORK/serve.log" \
   || { echo "FAIL(准备): 启动日志缺『dream scheduler started』"; tail -8 "$WORK/serve.log" >&2; exit 1; }
 
 # 触发面：三条 transcript（带 project 产出 / 无 project / 非法 project 防呆）
-capture() { # $1=session 标识 $2=内容
+# R-M44-E2 修订（2026-11-24，M44 目录名 fallback——LLM 无/非法 project 时
+# 回落 transcript 行 project 列）：capture 增 $3=project 列参数（缺省 lingtai），
+# base/bad 臂传空串——保「无 project → 两段 base / 非法防呆 → base」锚点
+# 意图不变（否则两臂经目录名 fallback 合法落三段，锚点失义）。修订授权 =
+# spec `2026-11-23-lingtai-m44-project-promotion` Part E②（R-M10-5 程序）。
+capture() { # $1=session 标识 $2=内容 $3=project 列（缺省 lingtai）
   local code
   code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/capture" \
     -H 'content-type: application/json' \
-    -d "{\"kind\":\"transcript\",\"payload\":{\"machine\":\"m32-accept\",\"project\":\"lingtai\",\"session_id\":\"m32-$1\",\"agent\":\"claude-code\",\"content\":\"$2\"}}")
+    -d "{\"kind\":\"transcript\",\"payload\":{\"machine\":\"m32-accept\",\"project\":\"${3-lingtai}\",\"session_id\":\"m32-$1\",\"agent\":\"claude-code\",\"content\":\"$2\"}}")
   [ "$code" = "204" ] || { echo "FAIL(准备): capture $1 非 204（得 $code）"; exit 1; }
 }
 
 # ============ 段 1：encode 项目打标（三段子 scope 落库 + 尾星检索）============
 echo "== 1) encode 打标（project → personal:accept:lingtai 子 scope + 尾星检索三面）=="
 capture proj "会话流水：lingtai 项目的部署验收讨论。语料锚点 m32proj。"
-capture base "会话流水：闲聊与临时查询，无从判断项目。语料锚点 m32base。"
-capture bad "会话流水：讨论畸形防呆路径。语料锚点 m32bad。"
+capture base "会话流水：闲聊与临时查询，无从判断项目。语料锚点 m32base。" ""
+capture bad "会话流水：讨论畸形防呆路径。语料锚点 m32bad。" ""
 
 proj_active() { # m32proj 条目 active 在场（M30 自动批准——零人工直接 active）
   [ -n "$(id_by_anchor episodic active m32proj)" ]
