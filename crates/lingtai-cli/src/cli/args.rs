@@ -223,6 +223,15 @@ pub enum Command {
         /// 收敛；0=不等待）
         #[arg(long, default_value_t = 0)]
         warmup_secs: u64,
+        /// PG 评测库 DSN（2026-11-25 PG 形态评测）：eval 临时 serve 起在
+        /// postgres 后端（[storage.postgres] dsn=此值，bm25 缺省 pg_search、
+        /// max_pool=2）。**与 --data-dir 互斥**（sqlite 目录语义不并存）。
+        /// 每次评测要求**空库**（非空即报错——多臂对比每臂独立 database，
+        /// 如 lingtai_eval_arm1/arm2）；播种/打分全走 REST 后端无关。
+        /// 注意 M20 advisory lock 是实例级：评测期间该 PG 实例上不得有
+        /// 其他 lingtai serve（跨 database 也互斥 fail-fast）。
+        #[arg(long, conflicts_with = "data_dir")]
+        pg_dsn: Option<String>,
         /// LLM-as-judge QA 评测层（M29：检索 top-5 上下文 → chat 生成 →
         /// judge 0/1 打分，报告加 qa_judge 块；需数据集 queries 带 answer
         /// 与 LINGTAI_EVAL_EXTRA_TOML 的 [llm.chat] 段；缺省关=零漂移）。
@@ -568,6 +577,7 @@ mod tests {
                 adopt,
                 data_dir,
                 warmup_secs,
+                pg_dsn: _,
                 qa_judge,
                 qa_context_date,
                 qa_bootstrap_context,
@@ -634,6 +644,7 @@ mod tests {
                 adopt,
                 data_dir,
                 warmup_secs,
+                pg_dsn: _,
                 qa_judge,
                 qa_context_date,
                 qa_bootstrap_context,

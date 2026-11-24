@@ -82,9 +82,7 @@ fn main() -> anyhow::Result<()> {
             )?;
             println!("{}", root.display());
         }
-        Command::Pull { out } => {
-            cli::commands::pull::execute(out, cli.config.as_deref())?
-        }
+        Command::Pull { out } => cli::commands::pull::execute(out, cli.config.as_deref())?,
         Command::Gen {
             target,
             out,
@@ -145,6 +143,7 @@ fn main() -> anyhow::Result<()> {
             adopt,
             data_dir,
             warmup_secs,
+            pg_dsn,
             qa_judge,
             qa_context_date,
             qa_bootstrap_context,
@@ -160,6 +159,7 @@ fn main() -> anyhow::Result<()> {
             adopt,
             data_dir,
             warmup_secs,
+            pg_dsn,
             qa_judge,
             qa_context_date,
             qa_bootstrap_context,

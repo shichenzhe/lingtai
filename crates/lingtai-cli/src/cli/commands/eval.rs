@@ -271,6 +271,7 @@ pub fn execute(
     adopt: u32,
     data_dir: Option<PathBuf>,
     warmup_secs: u64,
+    pg_dsn: Option<String>,
     qa_judge: bool,
     qa_context_date: bool,
     qa_bootstrap_context: bool,
@@ -343,6 +344,7 @@ pub fn execute(
         adopt,
         data_dir.as_deref(),
         warmup_secs,
+        pg_dsn.as_deref(),
         qa.as_ref(),
     ))?;
     if json {
@@ -1177,7 +1179,7 @@ fn toml_str(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// 临时 serve 配置（sqlite 态；`--embedding-*` 成对给出时注入
+/// 临时 serve 配置（缺省 sqlite 态；`--embedding-*` 成对给出时注入
 /// `[llm.embedding]`——dims 缺省 1024（bge-m3 口径）；dream 无 chat
 /// 天然不跑，备份/调度间隔放大到不干扰评测）。**调优逃生舱**：环境变量
 /// `LINGTAI_EVAL_EXTRA_TOML` 非空时原样追加进临时配置（如注入改写过的
@@ -1185,11 +1187,36 @@ fn toml_str(s: &str) -> String {
 /// env；坏 TOML 由 serve 启动失败暴露，就绪超时错误带日志尾部）。
 /// recency 段的 A/B 需配 `--adopt N`（gold 采纳注入访问历史）方有差异
 /// 可读。
-fn serve_toml(data_dir: &std::path::Path, port: u16, embedding: Option<(&str, &str)>) -> String {
+///
+/// **PG 形态（`--pg-dsn`，2026-11-25）**：`pg_dsn` 给出时 storage 段换
+/// postgres（dsn 原样透传、`max_pool = 2`——M20 起守卫连接恒占 1 条，
+/// 业务可用 = max_pool − 1 = 1，评测串行打分足够；`bm25_backend` 不写 =
+/// 缺省 pg_search 主路径——逃生舱臂可经 `LINGTAI_EVAL_EXTRA_TOML` 注入
+/// `[storage.postgres]` 覆盖？**否**——TOML 后写覆盖表级键，但 dsn 是
+/// 本函数先写，extra 的同表键会整表替换导致 dsn 丢失——故 extra 里不
+/// 要放 `[storage.postgres]` 段，逃生舱臂暂不经 extra 配置）。data_dir
+/// 仍写（postgres 后端不消费，仅供 serve 内部日志/快照路径落临时态）。
+fn serve_toml(
+    data_dir: &std::path::Path,
+    port: u16,
+    embedding: Option<(&str, &str)>,
+    pg_dsn: Option<&str>,
+) -> String {
+    let storage = match pg_dsn {
+        None => format!(
+            "[storage]\nbackend = \"sqlite\"\ndata_dir = {}\n",
+            toml_str(&data_dir.display().to_string())
+        ),
+        Some(dsn) => format!(
+            "[storage]\nbackend = \"postgres\"\ndata_dir = {}\n\n\
+             [storage.postgres]\ndsn = {}\nmax_pool = 2\n",
+            toml_str(&data_dir.display().to_string()),
+            toml_str(dsn)
+        ),
+    };
     let mut s = format!(
-        "[server]\nbind = \"127.0.0.1:{port}\"\n\n[storage]\nbackend = \"sqlite\"\ndata_dir = {}\n\n\
-         [backup]\nstrategy = \"snapshot\"\ninterval_secs = 86400\nkeep = 2\n",
-        toml_str(&data_dir.display().to_string())
+        "[server]\nbind = \"127.0.0.1:{port}\"\n\n{storage}\n\
+         [backup]\nstrategy = \"snapshot\"\ninterval_secs = 86400\nkeep = 2\n"
     );
     if let Some((url, model)) = embedding {
         s.push_str(&format!(
@@ -1308,6 +1335,7 @@ async fn eval_body(
     adopt: u32,
     data_dir: Option<&Path>,
     warmup_secs: u64,
+    pg_dsn: Option<&str>,
     qa: Option<&QaChat>,
 ) -> Result<EvalReport> {
     // QA-judge 前置守卫（M29）：有效 answer 为 0 才拒（不进管线——
@@ -1315,6 +1343,24 @@ async fn eval_body(
     // 缺 answer 查询在循环内按查询跳过 QA 链
     if qa.is_some() {
         ensure_qa_answers(dataset)?;
+    }
+    // PG 形态空库守卫（--pg-dsn，2026-11-25）：评测库必须**空库起步**——
+    // PG 的持久性由库天然承载（无 sqlite --data-dir 的 seed-map 文件
+    // 机制），复用判定退化为「非空即拒」：ids 播种序无法从非空库恢复
+    // （gold 映射依赖请求序），非空重播会叠加语料错位打分。多臂对比
+    // = 每臂独立 database（CREATE DATABASE lingtai_eval_arm1/arm2 …），
+    // 与 sqlite 的 cp -r 副本铁律同语义（recency 回写互污）。stats
+    // 不可读时放行（守卫尽力而为，真 serve 恒有 /api/stats）。
+    if pg_dsn.is_some() {
+        if let Some(n) = memory_count(backend).await {
+            if n > 0 {
+                bail!(
+                    "PG 评测库非空（{n} 条记忆）——评测需空库起步：多臂对比每臂独立\
+                     database（DROP/CREATE 或换新库名），共享库会叠加语料且 recency\
+                     回写互污（同 sqlite 的 cp -r 铁律）"
+                );
+            }
+        }
     }
     // 播种/复用分派（M28 --data-dir）。播种（scope 四槽轮转；add 内联
     // 嵌入——embedding 态下向量即时就位；外部数据集的 title/tags 透传，
@@ -1966,6 +2012,7 @@ async fn run_eval(
     adopt: u32,
     data_dir: Option<&Path>,
     warmup_secs: u64,
+    pg_dsn: Option<&str>,
     qa: Option<&QaChat>,
 ) -> Result<EvalReport> {
     let bin: PathBuf = std::env::current_exe().context("定位 lingtai 二进制")?;
@@ -1978,6 +2025,7 @@ async fn run_eval(
         adopt,
         data_dir,
         warmup_secs,
+        pg_dsn,
         qa,
     )
     .await
@@ -1996,24 +2044,29 @@ async fn run_eval_with_bin(
     adopt: u32,
     data_dir: Option<&Path>,
     warmup_secs: u64,
+    pg_dsn: Option<&str>,
     qa: Option<&QaChat>,
 ) -> Result<EvalReport> {
     let work = tempfile::tempdir()?;
     // M28 --data-dir 分派：给出时数据目录 = 该路径（不存在先建；跑完不删
     // ——cfg/log 仍走临时 work 照删，仅持久库不删）；缺省 work/data 临时
-    // 态随 work 全清（零漂移）。
-    let data_root = match data_dir {
-        Some(p) => {
+    // 态随 work 全清（零漂移）。**PG 形态（--pg-dsn，2026-11-25）**：库
+    // 即 DSN 所指（持久性由 PG 库天然承载），serve 数据目录用临时态——
+    // 评测库的生命周期与 sqlite --data-dir 不同，复用语义见 eval_body 的
+    // PG 空库守卫（每臂独立 database）。
+    let data_root = match (&data_dir, &pg_dsn) {
+        (Some(p), _) => {
             std::fs::create_dir_all(p)
                 .with_context(|| format!("创建 --data-dir 失败（{}）", p.display()))?;
             p.to_path_buf()
         }
-        None => work.path().join("data"),
+        (None, Some(_)) => work.path().join("data"),
+        (None, None) => work.path().join("data"),
     };
     let port = free_port()?;
     let cfg_path = work.path().join("eval-serve.toml");
     let log_path = work.path().join("serve.log");
-    std::fs::write(&cfg_path, serve_toml(&data_root, port, embedding))?;
+    std::fs::write(&cfg_path, serve_toml(&data_root, port, embedding, pg_dsn))?;
 
     let mut child = tokio::process::Command::new(bin)
         .args(["serve", "--config"])
@@ -2053,6 +2106,7 @@ async fn run_eval_with_bin(
         adopt,
         data_dir,
         warmup_secs,
+        pg_dsn,
         qa,
     )
     .await;
@@ -2289,7 +2343,7 @@ mod tests {
     #[test]
     fn serve_toml_shape_with_and_without_embedding() {
         use std::path::Path;
-        let bare = serve_toml(Path::new("/tmp/x y/data"), 18420, None);
+        let bare = serve_toml(Path::new("/tmp/x y/data"), 18420, None, None);
         assert!(bare.contains("bind = \"127.0.0.1:18420\""));
         assert!(bare.contains("backend = \"sqlite\""));
         assert!(!bare.contains("[llm.embedding]"), "缺省纯 BM25 态");
@@ -2297,10 +2351,33 @@ mod tests {
             Path::new("/tmp/d"),
             1,
             Some(("http://127.0.0.1:9999/v1", "bge-m3")),
+            None,
         );
         assert!(emb.contains("[llm.embedding]"));
         assert!(emb.contains("base_url = \"http://127.0.0.1:9999/v1\""));
         assert!(emb.contains("model = \"bge-m3\""));
+    }
+
+    /// PG 形态（--pg-dsn，2026-11-25）：storage 段切 postgres、dsn 原样
+    /// 透传、max_pool=2（守卫占 1 业务 1）、bm25_backend 不写 = 缺省
+    /// pg_search 主路径；sqlite 形态逐字节不受影响（同参 None 走旧路）。
+    #[test]
+    fn serve_toml_pg_shape() {
+        use std::path::Path;
+        let pg = serve_toml(
+            Path::new("/tmp/d"),
+            2,
+            None,
+            Some("postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_eval"),
+        );
+        assert!(pg.contains("backend = \"postgres\""), "PG 后端");
+        assert!(pg.contains("dsn = \"postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_eval\""));
+        assert!(pg.contains("max_pool = 2"), "守卫 1 + 业务 1");
+        assert!(!pg.contains("bm25_backend"), "不写 = 缺省 pg_search 主路径");
+        // 互斥由 clap conflicts_with 保证；此处校验 sqlite 缺省位未受染
+        let still_sqlite = serve_toml(Path::new("/tmp/d"), 3, None, None);
+        assert!(still_sqlite.contains("backend = \"sqlite\""));
+        assert!(!still_sqlite.contains("[storage.postgres]"));
     }
 
     #[test]
@@ -2315,18 +2392,18 @@ mod tests {
         // ——要读先接管守卫或改用探针键
         let _guard = EnvRestore::new("LINGTAI_EVAL_EXTRA_TOML");
         unsafe { std::env::set_var("LINGTAI_EVAL_EXTRA_TOML", "[search]\nrecency_weight = 0\n") };
-        let s = serve_toml(Path::new("/tmp/d"), 2, None);
+        let s = serve_toml(Path::new("/tmp/d"), 2, None, None);
         assert!(
             s.contains("[search]\nrecency_weight = 0"),
             "env 段原样追加：{s}"
         );
         // 未设 → 不追加
         unsafe { std::env::remove_var("LINGTAI_EVAL_EXTRA_TOML") };
-        let bare = serve_toml(Path::new("/tmp/d"), 3, None);
+        let bare = serve_toml(Path::new("/tmp/d"), 3, None, None);
         assert_eq!(bare.matches("[search]").count(), 0);
         // 纯空白 → 不追加
         unsafe { std::env::set_var("LINGTAI_EVAL_EXTRA_TOML", "   ") };
-        let blank = serve_toml(Path::new("/tmp/d"), 4, None);
+        let blank = serve_toml(Path::new("/tmp/d"), 4, None, None);
         assert_eq!(blank.matches("[search]").count(), 0, "纯空白不追加");
     }
 
@@ -2843,6 +2920,7 @@ mod tests {
                 None,
                 0,
                 None,
+                None,
             ))
             .unwrap();
         // M19 正式化：外部路径 suite 置 "external"（回归 synth 语义——
@@ -2978,6 +3056,7 @@ mod tests {
                 0,
                 None,
                 0,
+                None,
                 None,
             ))
             .unwrap();
@@ -3245,6 +3324,43 @@ mod tests {
         }
     }
 
+    /// PG 空库守卫（--pg-dsn，2026-11-25）：pg_dsn 给出且库非空
+    /// （/api/stats memories.total > 0）→ 明确报错（多臂每库独立语义），
+    /// 不播种不异质化零 POST——与 sqlite --data-dir 的空库守卫同族。
+    #[test]
+    fn pg_dsn_nonempty_store_rejected() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_n(4);
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 3).await; // stats 非零 = 非空库
+            let err = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                Some("postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_eval"),
+                None,
+            )
+            .await
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("PG 评测库非空") && msg.contains("3 条记忆"),
+                "空库守卫文案：{msg}"
+            );
+        });
+    }
+
     /// 测①（M28 --data-dir）：临时目录首跑 = 全量播种（POST 数 = 语料数），
     /// 并写 eval-seed-map.json；同目录二跑 = 零新增 POST/PATCH（复用跳过
     /// 播种/adopt/异质化三段）、GET /api/search 照常到达（打分不受影响），
@@ -3275,6 +3391,7 @@ mod tests {
                 0,
                 Some(dir.path()),
                 0,
+                None,
                 None,
             )
             .await
@@ -3308,6 +3425,7 @@ mod tests {
                 2,
                 Some(dir.path()),
                 0,
+                None,
                 None,
             )
             .await
@@ -3373,6 +3491,7 @@ mod tests {
                 Some(dir.path()),
                 0,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -3427,6 +3546,7 @@ mod tests {
                 None,
                 30,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -3479,6 +3599,7 @@ mod tests {
                 None,
                 11,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -3530,6 +3651,7 @@ mod tests {
                 0,
                 None,
                 12, // budget：r0/r1 各睡 5s 后 r2 判 10+5>12 → timeout
+                None,
                 None,
             )
             .await
@@ -3700,6 +3822,7 @@ mod tests {
                 Some(dir.path()),
                 0,
                 None,
+                None,
             )
             .await
             .unwrap_err();
@@ -3742,6 +3865,7 @@ mod tests {
                 0,
                 Some(dir.path()),
                 0,
+                None,
                 None,
             )
             .await
@@ -3798,6 +3922,7 @@ mod tests {
                 0,
                 Some(dir.path()),
                 0,
+                None,
                 None,
             )
             .await
@@ -3942,6 +4067,7 @@ mod tests {
                 0,
                 None,
                 0,
+                None,
                 Some(&qa),
             )
             .await
@@ -4021,6 +4147,7 @@ mod tests {
                 0,
                 None,
                 0,
+                None,
                 Some(&qa_chat(&server)),
             )
             .await
@@ -4058,6 +4185,7 @@ mod tests {
                 0,
                 None,
                 0,
+                None,
                 Some(&qa_chat(&server)),
             )
             .await
@@ -4106,6 +4234,7 @@ mod tests {
                 0,
                 None,
                 0,
+                None,
                 Some(&qa_chat(&server)),
             )
             .await
@@ -4159,6 +4288,7 @@ mod tests {
                 0,
                 None,
                 0,
+                None,
                 None,
             )
             .await
@@ -4329,6 +4459,7 @@ mod tests {
                 0,
                 None,
                 0,
+                None,
                 Some(&qa_chat(&server)), // context_date 关（缺省）
             )
             .await
@@ -4476,6 +4607,7 @@ mod tests {
                 0,
                 None,
                 0,
+                None,
                 Some(&qa_chat_opts(&server, true, false, false)), // M33 旗标开
             )
             .await
@@ -4550,6 +4682,7 @@ mod tests {
                 0,
                 None,
                 0,
+                None,
                 Some(&qa_chat_opts(&server, true, false, false)),
             )
             .await
@@ -4591,6 +4724,7 @@ mod tests {
                 0,
                 None,
                 0,
+                None,
                 Some(&qa_chat_opts(&server, true, false, false)),
             )
             .await
@@ -4646,6 +4780,7 @@ mod tests {
                 0,
                 None,
                 0,
+                None,
                 Some(&qa_chat_opts(&server, true, false, false)),
             )
             .await
@@ -4775,6 +4910,7 @@ mod tests {
                 0,
                 None,
                 0,
+                None,
                 Some(&qa_chat_opts(&server, false, true, false)), // M36 旗标开
             )
             .await
@@ -4885,6 +5021,7 @@ mod tests {
                 0,
                 None,
                 0,
+                None,
                 Some(&qa_chat(&server)), // bootstrap 关（缺省）
             )
             .await
@@ -4956,6 +5093,7 @@ mod tests {
                 0,
                 None,
                 0,
+                None,
                 Some(&qa_chat_opts(&server, true, true, false)), // 两旗标同开
             )
             .await
@@ -5113,6 +5251,7 @@ mod tests {
                 None,
                 0,
                 // M38 双开形态：--qa-judge --qa-per-query（per_query 旋钮开）
+                None,
                 Some(&qa_chat_opts(&server, false, false, true)),
             )
             .await
@@ -5193,6 +5332,7 @@ mod tests {
                 0,
                 None,
                 0,
+                None,
                 Some(&qa_chat(&server)), // 仅 --qa-judge（per_query 旋钮缺省关）
             )
             .await
@@ -5229,6 +5369,7 @@ mod tests {
             0,
             None,
             0,
+            None,  // --pg-dsn 未给（sqlite 形态）
             false, // --qa-judge 关
             false,
             false,
