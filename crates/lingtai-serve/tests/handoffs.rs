@@ -1,8 +1,8 @@
-//! M46 Task 3 交接单 REST 面集成测试（oneshot 驱动真实 router；tempdir
+//! M46 Task 3+4 交接单 REST 面集成测试（oneshot 驱动真实 router；tempdir
 //! 作 data_dir；身份源 = bootstrap 超管 + users 表，common::authed_test_app
 //! 生产形态；建号沿 acl.rs `create_user_via_api` 先例——生产同一条链路）。
 //!
-//! 覆盖：
+//! 覆盖（Task 3）：
 //! - POST /api/handoffs：201 + 全量 DTO（id/status=pending/from=请求者）；
 //!   body 同名字段 from_user 忽略（capture 的 owner 忽略先例——客户端
 //!   不可声明租户）；同工作位 400；缺 to_user / note 缺键 400（store
@@ -21,6 +21,22 @@
 //! - R-M46-3-1（F2 收口）：损坏 JSON 行读面 → 400 而非 500（rusqlite
 //!   FromSqlConversionFailure 内嵌 CoreError 二次探；row_to_memory
 //!   tags/sources 同形态受益，存量行为零变更）。
+//!
+//! 覆盖（Task 4，动作端点 + 六类审计）：
+//! - POST /api/handoffs/{id}/accept：仅 to（from → 403）；重复 accept →
+//!   409（状态机冲突，动作面 Invalid 统一判 409 不走 400 通用表）；
+//! - done：to|from|超管 三方且当前 accepted（pending 态 → 409）；
+//! - cancel：from|超管 任意在手游态；已 cancelled 再 cancel → 204 幂等
+//!   （不重复落事件）；
+//! - redirect：pending 态 from|超管、accepted 态仅超管（from → 403）；
+//!   to_user 变更 + to_machine/to_agent 清空；old_to/new_to 入审计；
+//! - decline：仅 to 且 pending（单保持 pending）；reason 可缺省/空串，
+//!   落详情 declined 键（Task 3 回查 × Task 4 落事件打通）；
+//! - 越权 carol 全动作 404（与无行同码同文案，存在性不泄露）；幽灵 id
+//!   404；六类 handoff.* 事件 payload 只含标识不含快照内容、actor =
+//!   human:<user>；
+//! - direction 校验统一（携带项）：超管分支不再静默忽略非法值
+//!   （?direction=sideways → 400）。
 //!
 //! PG 等价（handoff_reachable 脏行防御谓词，R-M46-3-2）在 lingtai-core
 //! tests/handoffs.rs 双臂等价套锁定；本文件走 sqlite 生产全链。
@@ -525,4 +541,486 @@ async fn handoff_trust_mode_no_auth() {
     assert_eq!(resp.status(), StatusCode::CREATED);
     let v = json_body(resp).await;
     assert_eq!(v["from_user"], "default", "无鉴权态身份恒 DEFAULT_OWNER");
+}
+
+// ---- M46 Task 4：动作端点（accept/done/cancel/redirect/decline）+ 审计 ----
+
+/// 建单 helper（夹具）：token 用户建单给 `to`，返回单 id。
+async fn create_handoff(app: &axum::Router, token: &str, to: &str) -> String {
+    let resp = bearer(
+        app,
+        token,
+        "POST",
+        "/api/handoffs",
+        &handoff_body(to, false),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED, "夹具建单应 201");
+    json_body(resp).await["id"]
+        .as_str()
+        .expect("建单响应应含 id")
+        .to_string()
+}
+
+/// 建单体（显式 to_machine/to_agent 变体）：验证 redirect 清空语义——
+/// 初值非空才有"清空"可断言。
+fn handoff_body_targeted(to: &str, to_machine: &str, to_agent: &str) -> String {
+    format!(
+        r#"{{"to_user":"{to}","to_machine":"{to_machine}","to_agent":"{to_agent}","from_machine":"mac-1","from_agent":"claude-code","note":{{"state":"s","decisions":"d","next_steps":"n","pitfalls":"p"}},"docs":[],"memory_snapshots":[],"session_refs":[]}}"#
+    )
+}
+
+/// 动作端点状态机 × 权限矩阵全链（brief Step 1 用例全量）：
+/// accept 仅 to / done 三方且 accepted / redirect 分态分角色 /
+/// decline 仅 to 且 pending（单保持 pending）/ cancel 幂等 204 /
+/// 越权 carol 全动作 404 / 六类 handoff.* 审计事件 payload 只含标识。
+#[tokio::test]
+async fn handoff_action_state_machine_and_permissions() {
+    let dir = DataDir::new();
+    let (app, lt, alice, bob, carol, root) = multi_app(dir.path()).await;
+
+    // ===== accept：仅 to；非法态 409；越权 404 =====
+    let h1 = create_handoff(&app, &alice, "bob").await;
+    // carol（局外人）全动作 → 404（可见性门外 = 与无行同码，存在性不泄露）
+    for action in ["accept", "done", "cancel", "redirect", "decline"] {
+        let resp = bearer(
+            &app,
+            &carol,
+            "POST",
+            &format!("/api/handoffs/{h1}/{action}"),
+            "{}",
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "carol {action} 越权应 404"
+        );
+    }
+    // alice（from）accept → 403（已认证、可见，但不持 accept 角色）
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        &format!("/api/handoffs/{h1}/accept"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "from accept 应 403");
+    // bob（to）accept → 200 + accepted + accepted_at 落
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{h1}/accept"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "to accept 应 200");
+    let v = json_body(resp).await;
+    assert_eq!(v["status"], "accepted", "accept 后状态翻转");
+    assert!(
+        v["accepted_at"]
+            .as_str()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false),
+        "accept 落 accepted_at"
+    );
+    // 重复 accept → 409（状态机冲突，手动 CONFLICT 不走 400 通用表）
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{h1}/accept"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "重复 accept 应 409");
+
+    // ===== done：to|from|超管 三方且当前 accepted；pending 态 → 409 =====
+    let h2 = create_handoff(&app, &alice, "bob").await;
+    let resp = bearer(&app, &bob, "POST", &format!("/api/handoffs/{h2}/done"), "").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "pending 态 done 应 409"
+    );
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{h2}/accept"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "夹具 accept");
+    // to（bob）done → 200 + done + closed_at 落
+    let resp = bearer(&app, &bob, "POST", &format!("/api/handoffs/{h2}/done"), "").await;
+    assert_eq!(resp.status(), StatusCode::OK, "to done 应 200");
+    let v = json_body(resp).await;
+    assert_eq!(v["status"], "done");
+    assert!(
+        v["closed_at"]
+            .as_str()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false),
+        "done 落 closed_at"
+    );
+    // from（alice）/ 超管（root）done → 200（各起一单：bob accept，他人 done）
+    for (tok, label) in [(&alice, "from"), (&root, "超管")] {
+        let h = create_handoff(&app, &alice, "bob").await;
+        let resp = bearer(&app, &bob, "POST", &format!("/api/handoffs/{h}/accept"), "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = bearer(&app, tok, "POST", &format!("/api/handoffs/{h}/done"), "").await;
+        assert_eq!(resp.status(), StatusCode::OK, "{label} done 应 200");
+    }
+
+    // ===== redirect：pending 态 from|超管；accepted 态仅超管 =====
+    // 初值带 to_machine/to_agent（清空语义要有非空初值可断言）
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        "/api/handoffs",
+        &handoff_body_targeted("bob", "mac-9", "codex"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let h3 = json_body(resp).await["id"].as_str().unwrap().to_string();
+    // pending 态：alice（from）改派 → 200；to_user 变更 + to_machine/to_agent 清空
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        &format!("/api/handoffs/{h3}/redirect"),
+        r#"{"to_user":"carol"}"#,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "pending 态 from redirect 应 200"
+    );
+    let v = json_body(resp).await;
+    assert_eq!(v["to_user"], "carol", "redirect 后 to_user 变更");
+    assert_eq!(v["to_machine"], serde_json::Value::Null, "to_machine 清空");
+    assert_eq!(v["to_agent"], serde_json::Value::Null, "to_agent 清空");
+    assert_eq!(v["status"], "pending", "redirect 不改状态");
+    // pending 态：to（bob，原受赠人）redirect → 403（角色 = from|超管）
+    let h3b = create_handoff(&app, &alice, "bob").await;
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{h3b}/redirect"),
+        r#"{"to_user":"carol"}"#,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "pending 态 to redirect 应 403"
+    );
+    // accepted 态：bob accept 后 alice（from）redirect → 403、root → 200
+    let h4 = create_handoff(&app, &alice, "bob").await;
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{h4}/accept"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        &format!("/api/handoffs/{h4}/redirect"),
+        r#"{"to_user":"carol"}"#,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "accepted 态 from redirect 应 403"
+    );
+    let resp = bearer(
+        &app,
+        &root,
+        "POST",
+        &format!("/api/handoffs/{h4}/redirect"),
+        r#"{"to_user":"carol"}"#,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "accepted 态超管 redirect 应 200"
+    );
+    assert_eq!(json_body(resp).await["to_user"], "carol");
+    // redirect 目标 username 形态非法（store 校验）→ 409（动作面 Invalid
+    // 统一判 409 口径——非 400 通用表）
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        &format!("/api/handoffs/{h3}/redirect"),
+        r#"{"to_user":"BAD"}"#,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "redirect 目标形态非法应 409"
+    );
+
+    // ===== decline：仅 to 且 pending；单保持 pending；reason 落详情 declined =====
+    let h5 = create_handoff(&app, &alice, "bob").await;
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        &format!("/api/handoffs/{h5}/decline"),
+        r#"{"reason":"nope"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "from decline 应 403");
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{h5}/decline"),
+        r#"{"reason":"需要会话上下文交接"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "to decline 应 200");
+    let v = json_body(resp).await;
+    assert_eq!(v["status"], "pending", "decline 单保持 pending");
+    // 详情 declined 键打通（Task 3 的 events 回查 × Task 4 的落事件）
+    let resp = bearer(&app, &bob, "GET", &format!("/api/handoffs/{h5}"), "").await;
+    let d = json_body(resp).await["declined"].clone();
+    assert_eq!(
+        d["reason"], "需要会话上下文交接",
+        "decline reason 落详情 declined 键"
+    );
+    assert!(
+        d["at"].as_str().map(|s| !s.is_empty()).unwrap_or(false),
+        "declined.at 非空（RFC3339）"
+    );
+    // accepted 态 decline → 409
+    let h6 = create_handoff(&app, &alice, "bob").await;
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{h6}/accept"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{h6}/decline"),
+        r#"{"reason":"late"}"#,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "accepted 态 decline 应 409"
+    );
+    // reason 缺键 → 200（可缺省，payload reason=null，详情回查容忍缺键）
+    let h7 = create_handoff(&app, &alice, "bob").await;
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{h7}/decline"),
+        "{}",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "reason 缺键 decline 应 200");
+    let resp = bearer(&app, &bob, "GET", &format!("/api/handoffs/{h7}"), "").await;
+    let d = json_body(resp).await["declined"].clone();
+    assert_eq!(d["reason"], serde_json::Value::Null, "缺 reason → null");
+
+    // ===== cancel：from|超管 任意在手游态；幂等 204 =====
+    let h8 = create_handoff(&app, &alice, "bob").await;
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{h8}/cancel"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "to cancel 应 403");
+    // from（alice）pending 态 cancel → 200
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        &format!("/api/handoffs/{h8}/cancel"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "from cancel 应 200");
+    let v = json_body(resp).await;
+    assert_eq!(v["status"], "cancelled");
+    assert!(
+        v["closed_at"]
+            .as_str()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false),
+        "cancel 落 closed_at"
+    );
+    // 已 cancelled 再 cancel → 204 幂等（空体）
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        &format!("/api/handoffs/{h8}/cancel"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT, "cancel 幂等应 204");
+    // accepted 态 cancel：bob accept 后 alice 撤 → 200
+    let h9 = create_handoff(&app, &alice, "bob").await;
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{h9}/accept"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        &format!("/api/handoffs/{h9}/cancel"),
+        "",
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "accepted 态 from cancel 应 200"
+    );
+    // 超管 cancel → 200
+    let h10 = create_handoff(&app, &alice, "bob").await;
+    let resp = bearer(
+        &app,
+        &root,
+        "POST",
+        &format!("/api/handoffs/{h10}/cancel"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "超管 cancel 应 200");
+
+    // 幽灵 id → 404（无行与越权同码）
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        "/api/handoffs/01NOHANDOFFGHOSTID/accept",
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "无行 accept 应 404");
+
+    // ===== 六类审计事件核对（list_events_by_kind 新→旧）=====
+    // payload 只含标识三件套（id/from_user/to_user），快照内容（note/
+    // docs/memory_snapshots）不进事件；actor = human:<user>（R-M9-5）。
+    let created = StoreBackend::list_events_by_kind(&*lt.store, "handoff.created", 200)
+        .await
+        .unwrap();
+    let ev = created
+        .iter()
+        .find(|e| e.payload["id"] == h1)
+        .expect("h1 应有 handoff.created 事件");
+    assert_eq!(ev.payload["from_user"], "alice");
+    assert_eq!(ev.payload["to_user"], "bob");
+    assert_eq!(ev.actor, "human:alice", "created actor = 发起人");
+    let payload_s = serde_json::to_string(&ev.payload).unwrap();
+    assert!(!payload_s.contains("spec content"), "docs 快照不进事件");
+    assert!(
+        !payload_s.contains("memory body"),
+        "memory_snapshots 不进事件"
+    );
+    assert!(ev.payload.get("note").is_none(), "note 不进事件");
+
+    let accepted = StoreBackend::list_events_by_kind(&*lt.store, "handoff.accepted", 200)
+        .await
+        .unwrap();
+    let ev = accepted
+        .iter()
+        .find(|e| e.payload["id"] == h1)
+        .expect("h1 应有 handoff.accepted 事件");
+    assert_eq!(ev.actor, "human:bob", "accepted actor = 受赠人");
+
+    let done = StoreBackend::list_events_by_kind(&*lt.store, "handoff.done", 200)
+        .await
+        .unwrap();
+    assert_eq!(done.len(), 3, "done 事件三条（to/from/超管各一单）");
+
+    let redirected = StoreBackend::list_events_by_kind(&*lt.store, "handoff.redirected", 200)
+        .await
+        .unwrap();
+    let ev = redirected
+        .iter()
+        .find(|e| e.payload["id"] == h3)
+        .expect("h3 应有 handoff.redirected 事件");
+    assert_eq!(ev.payload["old_to"], "bob", "redirected 记 old_to");
+    assert_eq!(ev.payload["new_to"], "carol", "redirected 记 new_to");
+    assert_eq!(ev.actor, "human:alice");
+
+    let cancelled = StoreBackend::list_events_by_kind(&*lt.store, "handoff.cancelled", 200)
+        .await
+        .unwrap();
+    assert_eq!(
+        cancelled.len(),
+        3,
+        "cancelled 事件三条（h8/h9/h10）——幂等 204 不重复落"
+    );
+
+    let declined = StoreBackend::list_events_by_kind(&*lt.store, "handoff.declined", 200)
+        .await
+        .unwrap();
+    assert_eq!(
+        declined.len(),
+        2,
+        "declined 事件两条（h5 带 reason / h7 缺键）"
+    );
+    let ev = declined
+        .iter()
+        .find(|e| e.payload["id"] == h5)
+        .expect("h5 应有 handoff.declined 事件");
+    assert_eq!(ev.payload["reason"], "需要会话上下文交接");
+    assert_eq!(ev.actor, "human:bob");
+}
+
+// ---- direction 校验统一（携带项）：超管分支不再静默忽略非法值 ----
+
+#[tokio::test]
+async fn handoff_list_super_direction_validated() {
+    let dir = DataDir::new();
+    let (app, _lt, _alice, _bob, _carol, root) = multi_app(dir.path()).await;
+
+    // 超管 ?direction=sideways → 400（此前超管走 list_handoffs_all 静默
+    // 忽略 direction——收口为非法一律 400）
+    let resp = bearer(&app, &root, "GET", "/api/handoffs?direction=sideways", "").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "超管非法 direction 应 400"
+    );
+    // 合法值照常放行（超管 in/out 不参与过滤仍全量，但不再静默吃掉非法值）
+    let resp = bearer(&app, &root, "GET", "/api/handoffs?direction=in", "").await;
+    assert_eq!(resp.status(), StatusCode::OK, "超管合法 direction 照常 200");
 }
