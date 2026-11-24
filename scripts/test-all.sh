@@ -19,19 +19,28 @@
 # 的显式提醒段 + 双保险（即使有人日后把段 1 改回 plain，example 单测
 # 仍进门）。
 #
-# 双 DSN 缺省值（本机双容器矩阵，colima dev profile）可 env 覆盖——沿
-# 既有环境变量名，已 export 的值优先：
-#   LINGTAI_TEST_PG_DSN        缺省 pgvector @15432（tantivy 逃生舱路径）
-#   LINGTAI_TEST_PGSEARCH_DSN  缺省 paradedb @15433（pg_search 主路径）
-#   LINGTAI_TEST_AGE_DSN       缺省 AGE @15434（图引擎）
+# DSN 缺省值（2026-11-24 起**单容器三库矩阵**：lingtai-pg17-all @15436
+# ——PG17 三合一 age+pg_search+vector 同实例，三矩阵以 database 隔离，
+# 替代此前 15432/15433/15434 三容器布局）可 env 覆盖——沿既有环境变量名，
+# 已 export 的值优先：
+#   LINGTAI_TEST_PG_DSN        缺省 @15436/lingtai_tantivy（tantivy 逃生舱路径）
+#   LINGTAI_TEST_PGSEARCH_DSN  缺省 @15436/lingtai_test（pg_search 主路径）
+#   LINGTAI_TEST_AGE_DSN       缺省 @15436/lingtai_age（AGE 图引擎）
 #   LINGTAI_TEST_NEO4J_URI     缺省 neo4j @17687（Bolt）
 # 注意：
 #   1. 容器未起时对应 PG/图用例**静默降级**（skip-warn 只跑 sqlite，
 #      测试数不变）——全段过 ≠ 双后端真跑了；跑前确认容器活着
-#      （docker --context colima-dev ps，四容器 15432/15433/15434/17687）。
+#      （docker --context colima-dev ps——PG 面 = lingtai-pg17-all @15436 +
+#      neo4j @17687 两容器；实例级引导〔lingtai_ro 角色 / lingtai_noext /
+#      lingtai_test_restore 库 / lingtai_age 建 age 扩展与图〕容器重建后
+#      须重做，机器级步骤见项目记忆 lingtai-pg-test-env）。
 #   2. LINGTAI_TEST_PG_RESTORE_DSN 勿配只读用户（lingtai_ro 会在快照
 #      restore 用例 42501 红，T2 评审 Info-2）——不配即从主 DSN 派生
 #      owner 用户，缺省即可，无需设置。
+#   3. 三库严格分立勿混指：tantivy 库（lingtai_tantivy）上不容 PgSearch
+#      模式 connect（会建 idx_memories_bm25 污染「逃生舱不建索引」对照
+#      断言——pg_connect_fails_without_pg_search 已前置守卫跳过，但任何
+#      手动 PgSearch 模式连接仍会污染，污染后 drop+create 重置该库即可）。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -58,14 +67,14 @@ trap 'rc=$?; mark "EXIT rc=$rc (log: $LOG)"' EXIT
 trap 'mark "INTERRUPTED (SIGINT)"; exit 130' INT
 trap 'mark "TERMINATED (SIGTERM)"; exit 143' TERM
 
-# 双 DSN 缺省（:= 未设或为空才落缺省——env 已 export 的覆盖值优先）
-: "${LINGTAI_TEST_PG_DSN:=postgres://lingtai:lingtai@127.0.0.1:15432/lingtai_test}"
-: "${LINGTAI_TEST_PGSEARCH_DSN:=postgres://lingtai:lingtai@127.0.0.1:15433/lingtai_test}"
-: "${LINGTAI_TEST_AGE_DSN:=postgres://lingtai:lingtai@127.0.0.1:15434/lingtai_test}"
+# DSN 缺省（:= 未设或为空才落缺省——env 已 export 的覆盖值优先）
+: "${LINGTAI_TEST_PG_DSN:=postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_tantivy}"
+: "${LINGTAI_TEST_PGSEARCH_DSN:=postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_test}"
+: "${LINGTAI_TEST_AGE_DSN:=postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_age}"
 : "${LINGTAI_TEST_NEO4J_URI:=neo4j://neo4j:lingtai-neo4j@127.0.0.1:17687}"
 export LINGTAI_TEST_PG_DSN LINGTAI_TEST_PGSEARCH_DSN LINGTAI_TEST_AGE_DSN LINGTAI_TEST_NEO4J_URI
 
-echo "== 1) workspace 测试（双 DSN：PG 15432 / PGSEARCH 15433 / AGE 15434 / NEO4J 17687；--all-targets 口径；--show-output 使 skip-warn 进日志——libtest 默认捕获会吞掉通过用例的 stderr，grep 降级信号才有效〔M42-T4 评审 Med-1〕）==" | tee -a "$LOG"
+echo "== 1) workspace 测试（单容器三库：PG-逃生舱 15436/lingtai_tantivy / PGSEARCH 15436/lingtai_test / AGE 15436/lingtai_age / NEO4J 17687；--all-targets 口径；--show-output 使 skip-warn 进日志——libtest 默认捕获会吞掉通过用例的 stderr，grep 降级信号才有效〔M42-T4 评审 Med-1〕）==" | tee -a "$LOG"
 seg "1 workspace" cargo test --workspace --all-targets -- --show-output
 
 echo "== 2) example 单测（--examples 独立段——plain workspace 不跑 example 单测，M19 教训）==" | tee -a "$LOG"

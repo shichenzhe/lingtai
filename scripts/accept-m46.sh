@@ -490,8 +490,10 @@ grep -q "### alice@mac-1" "$WORK/gen-mac2/AGENTS.md" \
 pass "gen --machine=mac-2 命中注入（交接单段 + 单据 id + from 标注）"
 
 # gen --machine=mac-1：to_machine=mac-2 ≠ mac-1 → 不命中（grep 反断）
-genrun "$WORK/gen-mac1" "$TOK_ALICE" --machine=mac-1 \
-  || fail "4 同人" "gen --machine=mac-1 跑失败（$(tail -3 "$WORK/gen.log" 2>/dev/null)）"
+if genrun "$WORK/gen-mac1" "$TOK_ALICE" --machine=mac-1 \
+  && [ -f "$WORK/gen-mac1/AGENTS.md" ]; then :; else
+  fail "4 同人" "gen --machine=mac-1 跑失败（$(tail -3 "$WORK/gen.log" 2>/dev/null)）"
+fi
 if grep -q "发给我的活跃交接单" "$WORK/gen-mac1/AGENTS.md"; then
   fail "4 同人" "gen --machine=mac-1 不得命中（to_machine=mac-2 ≠ mac-1）"
 fi

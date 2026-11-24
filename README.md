@@ -666,7 +666,7 @@ password = "<长随机串>"
 
 **连接预算（DBA 面）**：`graph_backend = "age"` 时进程总连接 = `max_pool` + 2（AGE 专用小池 max 2 独立计量，与 M20 守卫连接语义并列）——PG 侧 `max_connections` 预算按此口径估。
 
-本地测试容器（`lingtai-age-test` @127.0.0.1:15434，env `LINGTAI_TEST_AGE_DSN`）：DockerHub 不可达环境走 GitHub 源码编译引导（pgvector:pg16 基镜像 + AGE `PG16/v1.5.0-rc0` make install；一次性引导产物在开发机 `/tmp/age-build/`，机器级步骤见项目记忆 `lingtai-pg-test-env`）。
+本地 AGE 测试（2026-11-24 起）：`lingtai-pg17-all` @127.0.0.1:15436 的 `lingtai_age` 库（env `LINGTAI_TEST_AGE_DSN`，缺省已内置于 `scripts/test-all.sh`；AGE 1.7.0，库上预建 `age` 扩展与 `lingtai` 图）。该容器为 PG17 三合一（age + pg_search + vector，compose 定义在 `environments/pg17-all/`，构建含 GitHub 源码编译 AGE——DockerHub 不可达环境的引导路径；机器级步骤见项目记忆 `lingtai-pg-test-env`）。
 
 ### Neo4j 部署注记（M24）
 
@@ -969,11 +969,12 @@ bash scripts/accept-m2.sh
 ```bash
 # PG 段可选：挂 LINGTAI_ACCEPT_PG_DSN（独立于 cargo 测试的 LINGTAI_TEST_PG_DSN，
 # 验收自建独立库，不碰共享测试库）；未设只 SKIP 不 FAIL（R-M3-4）。
-# M16（R-M16-2 修订）：目标环境为带 pg_search 的 PG 服务端——pgsearch 容器
-# （paradedb @15433）为例；缺省 bm25 配置（= 真实缺省 pg_search 主路径）。
-# tantivy 逃生舱路径由 cargo 测试矩阵承载（15432 pgvector 容器，
+# M16（R-M16-2 修订）：目标环境为带 pg_search 的 PG 服务端——2026-11-24 起
+# 指向单容器三库矩阵的 lingtai-pg17-all @15436（PG17 三合一，缺省 bm25 配置
+# = 真实缺省 pg_search 主路径）。
+# tantivy 逃生舱路径由 cargo 测试矩阵承载（15436/lingtai_tantivy 库，
 # LINGTAI_TEST_PG_DSN），验收脚本不再覆盖。
-export LINGTAI_ACCEPT_PG_DSN='postgres://lingtai:lingtai@127.0.0.1:15433/lingtai_test'
+export LINGTAI_ACCEPT_PG_DSN='postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_test'
 bash scripts/accept-m3.sh
 ```
 

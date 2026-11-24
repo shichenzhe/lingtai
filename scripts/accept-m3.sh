@@ -20,10 +20,12 @@
 #                             生成 ULID/写入时刻，且 PG 微秒/SQLite 纳秒精度差，
 #                             T3 已记录）；另比对 scope 列表归一化集合
 # M16（spec §12.12-7，R-M16-2 修订）：段 B 的 PG 目标环境切 pgsearch 容器
-#       （paradedb @15433，PG 服务端带 pg_search + pgvector），serve 配置不写
+#       （PG 服务端带 pg_search + pgvector；**2026-11-24 布局修订**：目标为
+#       lingtai-pg17-all @15436——单容器三库矩阵的 pg_search 主路径库
+#       lingtai_test），serve 配置不写
 #       bm25_backend 键（缺省配置 = 真实缺省 pg_search 主路径——验收的就是
 #       缺省行为）；tantivy 逃生舱路径（无 pg_search 的 PG）由 cargo 测试矩阵
-#       承载（15432 pgvector 容器的既有夹具全部显式 bm25_backend="tantivy"，
+#       承载（15436/lingtai_tantivy 库的既有夹具全部显式 bm25_backend="tantivy"，
 #       LINGTAI_TEST_PG_DSN 门），本脚本不再覆盖。跨后端 BM25 口径（R-M16-3
 #       集合级）：段 A/B 的 search 断言均为命中存在性（grep id），不比较跨后端
 #       排序/分数——跨后端 BM25 分数体系不同（pg_search 无字段 boost、jieba
@@ -266,8 +268,8 @@ else
   echo "== B) PG 后端核心链（backend = \"postgres\"，独立库 ${PG_DB}）=="
   # 自建独立库（同 pid 重跑先清残留）+ pgvector 扩展（R-M3-3 部署前提；
   # serve 连接侧的 CREATE EXTENSION IF NOT EXISTS 为双保险）。
-  # M16（R-M16-2 修订）：本段目标环境为 pgsearch 容器（PG 服务端带
-  # pg_search + pgvector，如 paradedb @15433）；pg_search 扩展与 bm25 索引
+  # M16（R-M16-2 修订；2026-11-24 布局修订）：本段目标环境为带 pg_search
+  # 的 PG 服务端（lingtai-pg17-all @15436）；pg_search 扩展与 bm25 索引
   # （migration v9）由 serve 连接侧自建（connect 教义：CREATE EXTENSION +
   # 迁移 + 自愈校验），脚本无须预建。stderr 落文件：DROP IF EXISTS 的良性
   # NOTICE 不刷屏，失败时才回显。
@@ -292,7 +294,7 @@ dsn = "$APP_DSN"
 # M16（spec §12.12-5，R-M16-2 修订）：bm25_backend 键整个不写——缺省配置 =
 # 真实缺省 pg_search 主路径（connect 自建 pg_search 扩展 + bm25 索引，
 # 启动 extversion ≥ 0.25 代际门）；tantivy 逃生舱路径由 cargo 测试矩阵
-# （LINGTAI_TEST_PG_DSN @15432 的显式 tantivy 夹具）承载，本脚本不覆盖
+# （LINGTAI_TEST_PG_DSN @15436/lingtai_tantivy 的显式 tantivy 夹具）承载，本脚本不覆盖
 
 [backup]
 strategy = "snapshot"
