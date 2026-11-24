@@ -7,3 +7,4 @@ pub mod gemini_cli;
 pub mod opencode;
 pub mod pi;
 pub mod vscdb;
+pub mod workbuddy;
