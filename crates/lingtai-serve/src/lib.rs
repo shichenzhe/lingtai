@@ -151,7 +151,9 @@ impl Default for GenCfg {
 /// `promote_confidence_floor`/`generalize_confidence_floor`/
 /// `promote_dedup_sim`——第八位 pass 的总开关/扫描窗/L1、L2 人审阈与
 /// 前置查重下限，见字段注；缺省开的零漂移由 ACL 资格门保证——无
-/// project ACL 行的部署晋升级全程零动作，spec §2.1）。
+/// project ACL 行的部署晋升级全程零动作，spec §2.1）。M46 起接
+/// `entity_graph`（实体图谱段 [`EntityGraphCfg`]——link 之后同轮的
+/// 三元组抽取 pass；**缺省关**：逐记忆 LLM 调用的成本闸门须显式开启）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default)]
 pub struct DreamCfg {
@@ -234,6 +236,12 @@ pub struct DreamCfg {
     /// （[`LinkCfg`]）——整段缺省时链接级**照跑缺省参数**（行为可关的
     /// 语义在参数自身：top_n=0 关闭；降级铁则见 LinkCfg 字段注）。
     pub link: LinkCfg,
+    /// 实体图谱参数（M46，spec 2026-11-24）：`[dream.entity_graph]` 两键
+    /// （[`EntityGraphCfg`]）——link 之后同轮的三元组抽取 pass。
+    /// **缺省关**（enabled=false）：实体抽取逐记忆一次 LLM 调用，
+    /// 成本闸门须显式开启（对照：promote 缺省开靠 ACL 门零漂移——
+    /// 本 pass 无等价资格门，缺省开即对全部水位后新 active 记忆收费）。
+    pub entity_graph: EntityGraphCfg,
 }
 
 /// `[dream.link]`（M21，spec §12.17，R-M21-2）：dream 第七位链接级的
@@ -258,6 +266,37 @@ impl Default for LinkCfg {
         Self {
             top_n: 8,
             sim_floor: 0.35,
+        }
+    }
+}
+
+/// `[dream.entity_graph]`（M46，spec 2026-11-24 实体图谱）：link 之后
+/// 同轮的三元组抽取 pass 参数。**缺省关**——实体抽取逐记忆一次 LLM
+/// 调用，无 promote 式 ACL 等价资格门兜底，缺省开即对全部水位后新
+/// active 记忆收费，故成本闸门须显式开启；开启后无 `[llm.chat]` 时
+/// pass 内部自 skip（`skipped_reason = "no chat"`，单次 warn 稳态安静）。
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct EntityGraphCfg {
+    /// 实体图谱总开关：true = link 之后同轮跑
+    /// [`lingtai_dream::entity_pass`]（水位后新 active 记忆的 LLM 三元组
+    /// 抽取 + 规范化合并落 entities/entity_relations 两表）；false = 整体
+    /// skip（`skipped_reason = "disabled"`，零写入零 LLM 零报错——安静
+    /// 态，不消费水位：重新启用后从上次水位续扫，不丢存量）。
+    /// **缺省 false**。
+    pub enabled: bool,
+    /// 实体邻接遍历跳数上限（消费面参数——T3 查询 API 消费，T2 仅
+    /// 接线）：以命中实体为种子取图距离 ≤ hops 的关系子图。**缺省 1**
+    ///（直接邻居）；消费时钳 `1..=2`（0 → 1、>2 → 2——2 跳钳制是
+    /// 深链爆炸防线，T1 `ensure_edge_hops` 同口径）。
+    pub hops: u32,
+}
+
+impl Default for EntityGraphCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hops: 1,
         }
     }
 }
@@ -806,11 +845,22 @@ impl Default for DreamCfg {
             generalize_confidence_floor: 0.8,
             promote_dedup_sim: 0.6,
             link: LinkCfg::default(),
+            // M46（spec 2026-11-24）：实体图谱缺省关（enabled=false，
+            // 成本闸门显式开启）+ hops=1
+            entity_graph: EntityGraphCfg::default(),
         }
     }
 }
 
 impl DreamCfg {
+    /// 实体图谱 hops 注入形态（M46；T3 查询面消费）：钳 `1..=2`——
+    /// 0 → 1（配置错误收边到最小跳数）、>2 → 2（2 跳钳制是深链爆炸
+    /// 防线，T1 [`lingtai_core::backend::StoreBackend::relations_from_entities`]
+    /// 的 `ensure_edge_hops` 同口径——此处预钳避免消费面各自为政）。
+    pub fn entity_graph_hops(&self) -> u32 {
+        self.entity_graph.hops.clamp(1, 2)
+    }
+
     /// 晋升级三浮点键注入形态（M44，spec §2.2；`dream_sched` 消费）：
     /// 钳 [0,1]——负值→0（floor 收紧到全人审/dedup 全拦截方向的保守
     /// 收边）、>1→1（floor 放宽到全直批），沿 [`SearchCfg::road_weights`]
@@ -2657,6 +2707,42 @@ mod tests {
         // promote_scan 负值/非整数：usize 解析直接拒（配置错误明确报错）
         assert!(toml::from_str::<ServeConfig>("[dream]\npromote_scan = -5\n").is_err());
         assert!(toml::from_str::<ServeConfig>("[dream]\npromote_scan = 1.5\n").is_err());
+    }
+
+    // ---- M46（spec 2026-11-24）：[dream.entity_graph] 两键 ----
+
+    /// M46 实体图谱配置面：`enabled`（**缺省 false**——逐记忆 LLM 成本
+    /// 闸门须显式开启，无 promote 式 ACL 门兜底）/ `hops`（缺省 1，
+    /// T3 查询面消费参数——消费时钳 `1..=2`：0→1、>2→2，
+    /// [`DreamCfg::entity_graph_hops`]；负值/非整数由 TOML→serde 的 u32
+    /// 解析直接拒绝，`promote_scan` 先例）。
+    #[test]
+    fn config_dream_entity_graph_defaults_override_and_clamp() {
+        // 缺省形态锁：关 + hops 1
+        let d = ServeConfig::default().dream;
+        assert!(!d.entity_graph.enabled, "缺省关（成本闸门）");
+        assert_eq!(d.entity_graph.hops, 1);
+        assert_eq!(d.entity_graph_hops(), 1);
+        // 段缺失 → 缺省（serde(default)）
+        let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
+        assert!(!cfg.dream.entity_graph.enabled);
+        assert_eq!(cfg.dream.entity_graph_hops(), 1);
+        // 显式开启 + 越界 hops
+        let cfg = parse_cfg("[dream.entity_graph]\nenabled = true\nhops = 5\n");
+        assert!(cfg.dream.entity_graph.enabled);
+        assert_eq!(cfg.dream.entity_graph.hops, 5, "原始值透传存储");
+        assert_eq!(cfg.dream.entity_graph_hops(), 2, ">2 钳 2（深链爆炸防线）");
+        let cfg = parse_cfg("[dream.entity_graph]\nhops = 0\n");
+        assert_eq!(cfg.dream.entity_graph_hops(), 1, "0 钳 1（最小跳数收边）");
+        let cfg = parse_cfg("[dream.entity_graph]\nhops = 2\n");
+        assert_eq!(cfg.dream.entity_graph_hops(), 2, "值域内原样");
+        // 负值/非整数：u32 解析直接拒（配置错误明确报错）
+        assert!(toml::from_str::<ServeConfig>("[dream.entity_graph]\nhops = -1\n").is_err());
+        assert!(toml::from_str::<ServeConfig>("[dream.entity_graph]\nhops = 1.5\n").is_err());
+        // 与 [dream] 平级键互不扰（部分段缺省）
+        let cfg = parse_cfg("[dream]\naudit_sample = 5\n[dream.entity_graph]\nenabled = true\n");
+        assert!(cfg.dream.entity_graph.enabled);
+        assert_eq!(cfg.dream.audit_sample, 5);
     }
 
     // ---- 冻结契约：config.example.toml 零生效键 ----
