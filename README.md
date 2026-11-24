@@ -178,7 +178,8 @@ quiet_secs = 120                               # 会话静默判定（缺省）
 | gemini-cli | `~/.gemini/tmp/<hash>/`（最大 json） | JSON history | fixture（待实机） |
 | cursor / trae | `~/Library/Application Support/{Cursor,Trae}/User/workspaceStorage/<hash>/state.vscdb` | SQLite ItemTable 宽键扫描 | fixture（待实机） |
 | workbuddy | `~/.workbuddy/projects/**/*.jsonl` + `~/.codebuddy/projects/**/*.jsonl`（双根，引擎兼容两套 config 目录名） | JSONL（Claude Code 同构假设：目录布局实证同构；行结构按引擎对标假设，待真样本校正） | 落地（待实测） |
-| qoder / qwen-office / doubao-work / deepseek-harness | — | 未知 | 等待格式样本（报错指路） |
+| deepseek-harness | `~/.dsh/sessions/<折叠路径>/<session-id>/session.v4.jsonl.zstd` | **zstd 多 frame 追加流** JSONL 事件（`user/message` 按 `source.kind=="user"` 滤框架注入、`assistant/message` 正文在 `data.message.content` 取 text 剥 reasoning；epoch 毫秒转 RFC3339） | ✅ 实测（真样本逆向：2 会话 4 消息） |
+| qoder / qwen-office / doubao-work | — | 未知 | 等待格式样本（报错指路） |
 
 **公共规则**（lingtai-ingest `extract.rs`，自 M35 convert_devlog 提升）：30min 时间窗 / 20 条消息切段；`session_id = <key>-w<NNN>`；`at` = 窗首消息原 timestamp（时间保真，绝不用墙钟；IDE 库无逐消息时间时 mtime 兜底）；`[U]/[A]` 角色前缀拼接；24k chars 截断；内置凭据脱敏正则组**必过滤无开关**（命中计数进摘要）；`machine` 统一 `hostname -s`。SQLite 源一律只读打开；坏文件逐因计数跳过不静默。
 

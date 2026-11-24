@@ -92,6 +92,9 @@ pub fn registry(name: &str) -> anyhow::Result<Arc<dyn AgentAdapter>> {
         "workbuddy" => Ok(Arc::new(
             crate::adapters::workbuddy::WorkBuddyAdapter::default(),
         )),
+        "deepseek-harness" => Ok(Arc::new(
+            crate::adapters::deepseek_harness::DeepseekHarnessAdapter,
+        )),
         other if supported_agents().contains(&other) => {
             anyhow::bail!("{UNSUPPORTED_MSG}：{other}（spec §5.4，等格式样本后补 adapter）")
         }
@@ -114,11 +117,11 @@ mod tests {
         }
     }
 
-    /// 4 家 stub（spec §5.4，等格式样本；workbuddy 已落地 2026-11-24）：
-    /// 注册名已知、报"等待样本"文案。
+    /// 3 家 stub（spec §5.4，等格式样本；workbuddy/deepseek-harness 已
+    /// 落地 2026-11-24）：注册名已知、报"等待样本"文案。
     #[test]
     fn stubs_error_with_waiting_message() {
-        for name in ["qoder", "qwen-office", "doubao-work", "deepseek-harness"] {
+        for name in ["qoder", "qwen-office", "doubao-work"] {
             let err = err_of(registry(name));
             assert!(err.contains(UNSUPPORTED_MSG), "{name}: {err}");
             assert!(supported_agents().contains(&name), "{name} 应在清单中列出");

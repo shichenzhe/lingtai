@@ -42,6 +42,9 @@ async-trait = "0.1"
 neo4rs = "0.8"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "json"] }
 rmcp = { version = "0.6", features = ["server", "client", "transport-child-process", "transport-io", "transport-streamable-http-server"] }
+# deepseek-harness 采集（M-ingest）：会话正文 session.v4.jsonl.zstd——纯 Rust
+# zstd 解压器（无 C 绑定、只读方向即 ingest 全部需求）
+ruzstd = "0.7"
 lingtai-core = { path = "crates/lingtai-core" }
 lingtai-dream = { path = "crates/lingtai-dream" }
 lingtai-mcp = { path = "crates/lingtai-mcp" }
