@@ -21,8 +21,9 @@
 //!   extensions（T2/T3 消费——scope ACL 判定与 actor 审计的输入）；
 //!   单 token 模式同样注入（user "default"，恒超管——现状行为零漂移）。
 //!   username 白名单（[`valid_username`]）沿用；[`role_for`] 按 R-M9-3
-//!   矩阵判 scope 角色（T3 执行面消费）；M9-T3 起 [`ScopeGuard`]
-//!   以"每请求一次 ACL 快照"逐 handler 判定（403 = [`Denial`]），actor
+//!   矩阵 + M48 五层序判 scope 角色（T3 执行面消费）；M9-T3 起
+//!   [`ScopeGuard`] 以"每请求一次快照"（M48 起三份：ACL + 本人成员行 +
+//!   private 根集合）逐 handler 判定（403 = [`Denial`]），actor
 //!   审计走 [`ScopeGuard::actor`]（`human:<user>`）。
 //! - **通道与协议面**（R-M8-3）：/mcp streamable-http 客户端走 header
 //!   （Bearer/X-Lingtai-Token，cookie 不适用）；cookie 是 UI 专属。
@@ -316,18 +317,28 @@ pub fn forbidden(scope: &str, role_needed: &str) -> Response {
         .into_response()
 }
 
-/// scope 角色判定（M9-T2 核心件，R-M9-3 全矩阵；T3 执行面全 handler 消费）：
+/// scope 角色判定（M9-T2 核心件，R-M9-3 全矩阵；T3 执行面全 handler 消费；
+/// M48 五层序升级，spec §2.1）：
 ///
 /// 1. **超管旁路**：`is_super` 恒 [`lingtai_core::backend::Role::Admin`]（任何 scope、任何 ACL
 ///    数据——显式行也不降权）；
 /// 2. **显式行覆盖默认**：`(scope, auth.user)` 精确命中的 ACL 行直接生效
-///    （提权/降权/跨 personal 分享皆可）；
-/// 3. **无行默认**：`personal:<user>` → 仅本人 [`lingtai_core::backend::Role::Admin`]，其余用户
-///    [`lingtai_core::backend::Role::None`]（私有）；`team:*` 及其余非 personal 前缀的共享 scope →
-///    已认证 [`lingtai_core::backend::Role::Reader`]。
+///    （提权/降权/跨 personal 分享皆可；行 > 成员 > 档位，R-M9-6 保留）；
+/// 3. **成员默认子树继承**（M48 新，spec R-M48-3）：scope 落在本人任一成员
+///    根 `team:<name>` 子树内（精确或冒号后继）→ 成员行角色——继承语义
+///    从成员关系来；
+/// 4. **personal 判主**（M32，spec §A1-2）：三段子 scope
+///    `personal:<owner>:<project>` 归首段 owner——本人 admin、他人 None
+///    （私有，口径不变）；
+/// 5. **private 兜底 / internal reader**（M48 新）：两段根 ∈ private 根
+///    集合 → None；其余共享 scope 已认证 Reader（internal 兜底 = 现状
+///    零漂移）。private 兜底只作用非 personal——personal 私有由第 4 层
+///    判主，不叠档位。
 ///
-/// 纯函数（无 IO）：调用方先取 ACL 快照
-/// （[`lingtai_core::backend::StoreBackend::list_acl`]）再判定；
+/// 纯函数（无 IO）：调用方先取三份快照（ACL / 本人成员行 / private 根
+/// 集合——[`lingtai_core::backend::StoreBackend::list_acl`] /
+/// [`lingtai_core::backend::StoreBackend::list_team_members`] /
+/// [`lingtai_core::backend::StoreBackend::list_scope_meta`]）再判定；
 /// 单 token 兼容态恒走 1（表空 + 超管全权 = 现状零漂移）。
 ///
 /// 放置裁定：本 crate 而非 lingtai-core——判定输入 [`AuthContext`] 是
@@ -337,26 +348,40 @@ pub fn role_for(
     auth: &AuthContext,
     scope: &str,
     acl: &[lingtai_core::backend::AclRow],
+    memberships: &[lingtai_core::backend::TeamMemberRow],
+    private_roots: &[String],
 ) -> lingtai_core::backend::Role {
-    use lingtai_core::backend::Role;
+    use lingtai_core::backend::{Role, two_seg_root};
     if auth.is_super {
         return Role::Admin;
     }
     if let Some(row) = acl.iter().find(|r| r.scope == scope && r.user == auth.user) {
         return row.role;
     }
-    // M32（spec §A1-2）：三段子 scope `personal:<owner>:<project>` 归首段
-    // owner——本人 admin、他人 None（两段输入首段即整段，行为零漂移；
-    // 取整段会令 owner 本人对自己项目子 scope 拿 Role::None）
+    // M48(spec §2.1 第 3 层):成员默认——scope 落在本人任一成员根子树内
+    // → 成员角色(子树继承;继承语义从成员关系来,spec R-M48-3)
+    if let Some(m) = memberships.iter().find(|m| {
+        m.user == auth.user && (scope == m.team || scope.starts_with(&format!("{}:", m.team)))
+    }) {
+        return m.role;
+    }
+    // M32(spec §A1-2):三段子 scope personal:<owner>:<project> 归首段 owner
+    // ——本人 admin、他人 None(口径不变)
     match scope
         .strip_prefix("personal:")
         .and_then(|rest| rest.split(':').next())
     {
-        // personal scope 无行默认私有：仅本人 admin，其余无任何权限
         Some(user) if user == auth.user => Role::Admin,
         Some(_) => Role::None,
-        // team:* 及其余共享 scope：已认证 reader（显式行可提权/降权）
-        None => Role::Reader,
+        // M48(spec §2.1 第 5 层):private 根兜底 None;其余共享 scope
+        // 已认证 reader(internal 兜底 = 现状零漂移)
+        None => {
+            if private_roots.iter().any(|r| *r == two_seg_root(scope)) {
+                Role::None
+            } else {
+                Role::Reader
+            }
+        }
     }
 }
 
@@ -372,6 +397,22 @@ pub fn acl_management_denied(auth: Option<&AuthContext>) -> Option<Response> {
 /// 鉴权模式非超管 → 403。
 pub fn user_management_denied(auth: Option<&AuthContext>) -> Option<Response> {
     management_denied(auth, "users")
+}
+
+/// 团队成员管理权限门（M48，spec §5：**仅超管**可管 team_members 名单——
+/// 名单是授权数据，决定 team:<name> 子树的可见主体；同
+/// [`acl_management_denied`] 的 v1 简化口径）。无鉴权模式 = 信任态放行；
+/// 鉴权模式非超管 → 403（face="teams"）。
+pub fn team_management_denied(auth: Option<&AuthContext>) -> Option<Response> {
+    management_denied(auth, "teams")
+}
+
+/// scope_meta 档位管理权限门（M48，spec §4/§5：**仅超管**可设共享 scope 根
+/// 档位——档位决定共享子树的可见面，天花板四收口的写入面；同
+/// [`acl_management_denied`] 的 v1 简化口径）。无鉴权模式 = 信任态放行；
+/// 鉴权模式非超管 → 403（face="scope-meta"）。
+pub fn scope_meta_management_denied(auth: Option<&AuthContext>) -> Option<Response> {
+    management_denied(auth, "scope-meta")
 }
 
 /// 管理面权限门公共底座：无身份（无鉴权信任态）放行；超管放行；其余 403
@@ -401,18 +442,28 @@ impl Denial {
     }
 }
 
-/// 单请求授权门（M9-T3 执行面核心件）：构造时取**一次** ACL 快照，请求内
-/// 逐 scope 判定复用同一快照（T2 concern 5——upsert 等多 scope 检查不重复
-/// 拉表）；超管跳过快照（[`role_for`] 恒 admin，省一次 IO——单 token 兼容
-/// 态零额外开销）。
+/// 单请求授权门（M9-T3 执行面核心件；M48 三快照升级）：构造时取**一次**
+/// 三份快照（ACL 全量 + 本人成员行 + private 根集合），请求内逐 scope 判定
+/// 复用同一快照（T2 concern 5——upsert 等多 scope 检查不重复拉表）；超管
+/// 跳过快照（[`role_for`] 恒 admin，省 IO——单 token 兼容态零额外开销）。
 ///
-/// 判定语义全部委托 [`role_for`]（R-M9-3 矩阵）；无鉴权模式（无身份注入，
-/// `identities = None`）恒放行——M1 起现状零漂移。actor 审计（R-M9-5）：
-/// [`ScopeGuard::actor`] 有身份返回 `human:<user>`，无鉴权态返回 None 由
-/// 调用方回退既有来源（`x-lingtai-actor` 头 / UI 表单字段 / 固定 actor）。
+/// 快照口径（T4 审查移交硬要求）：成员行**按请求者本人过滤**——
+/// [`lingtai_core::backend::ScopeView::is_visible`] 的成员通道不查 user，
+/// 快照必须已是本人行，否则普通用户会经他人成员根越权可见；private 根
+/// 集合取 `visibility == Private` 行的 scope（两段根全形，写侧契约收口）。
+///
+/// 判定语义全部委托 [`role_for`]（R-M9-3 矩阵 + M48 五层序）；无鉴权模式
+/// （无身份注入，`identities = None`）恒放行——M1 起现状零漂移。actor 审计
+/// （R-M9-5）：[`ScopeGuard::actor`] 有身份返回 `human:<user>`，无鉴权态
+/// 返回 None 由调用方回退既有来源（`x-lingtai-actor` 头 / UI 表单字段 /
+/// 固定 actor）。
 pub struct ScopeGuard {
     auth: Option<AuthContext>,
     acl: Vec<lingtai_core::backend::AclRow>,
+    /// 本人成员行快照（M48）：成员默认子树继承输入——按请求者过滤后的行。
+    memberships: Vec<lingtai_core::backend::TeamMemberRow>,
+    /// private 根集合快照（M48）：档位收紧输入（两段根全形）。
+    private_roots: Vec<String>,
 }
 
 impl ScopeGuard {
@@ -421,25 +472,50 @@ impl ScopeGuard {
         Self {
             auth: None,
             acl: Vec::new(),
+            memberships: Vec::new(),
+            private_roots: Vec::new(),
         }
     }
 
     /// 从请求身份构造：`auth = None`（无鉴权）→ 信任态；超管 → 空快照
-    /// （恒旁路）；普通用户 → 取 ACL 快照一次。
+    /// （恒旁路）；普通用户 → 取三份快照一次（list_acl + list_team_members
+    /// 按本人过滤 + list_scope_meta 过滤 private——与既有 list_acl 快照
+    /// 复用模式同构）。
     pub async fn for_identity(
         lt: &lingtai_core::Lingtai,
         auth: Option<AuthContext>,
     ) -> anyhow::Result<Self> {
+        use lingtai_core::backend::{StoreBackend, Visibility};
         match auth {
             None => Ok(Self::trusted()),
             Some(ctx) if ctx.is_super => Ok(Self {
                 auth: Some(ctx),
                 acl: Vec::new(),
+                memberships: Vec::new(),
+                private_roots: Vec::new(),
             }),
-            Some(ctx) => Ok(Self {
-                acl: lingtai_core::backend::StoreBackend::list_acl(&*lt.store).await?,
-                auth: Some(ctx),
-            }),
+            Some(ctx) => {
+                // 三快照一次取值(M48);成员行按本人过滤(T4 硬要求——
+                // is_visible 成员通道不查 user,过滤必须在快照构造收口)
+                let acl = StoreBackend::list_acl(&*lt.store).await?;
+                let memberships = StoreBackend::list_team_members(&*lt.store)
+                    .await?
+                    .into_iter()
+                    .filter(|m| m.user == ctx.user)
+                    .collect();
+                let private_roots = StoreBackend::list_scope_meta(&*lt.store)
+                    .await?
+                    .into_iter()
+                    .filter(|r| r.visibility == Visibility::Private)
+                    .map(|r| r.scope)
+                    .collect();
+                Ok(Self {
+                    auth: Some(ctx),
+                    acl,
+                    memberships,
+                    private_roots,
+                })
+            }
         }
     }
 
@@ -448,7 +524,14 @@ impl ScopeGuard {
     /// Writer < Admin）以 `>=` 比较。
     pub fn denied(&self, scope: &str, needed: lingtai_core::backend::Role) -> Option<Denial> {
         let ctx = self.auth.as_ref()?;
-        if role_for(ctx, scope, &self.acl) >= needed {
+        if role_for(
+            ctx,
+            scope,
+            &self.acl,
+            &self.memberships,
+            &self.private_roots,
+        ) >= needed
+        {
             None
         } else {
             Some(Denial {
@@ -480,20 +563,26 @@ impl ScopeGuard {
         self.auth.as_ref().map(|c| format!("personal:{}", c.user))
     }
 
-    /// 行级可见性视图（M10-TA，R-M10-1）：**普通用户** → 其 user + 本请求
-    /// 已取的 ACL 快照（复用同一份——不重复拉表）；**超管 → None**
-    /// （谓词=全可见，与 [`role_for`] 的超管旁路同口径）；**无鉴权态 →
-    /// None**（现状零漂移）。消费方：跨库列表的 SQL 谓词版
-    /// （`list_memories_visible`）与跨库检索的融合后内存谓词版
-    /// （`hybrid_search_visible`）——两版语义一致（core 双后端参数化测试）。
+    /// 行级可见性视图（M10-TA，R-M10-1；M48 三快照直传）：**普通用户** →
+    /// 其 user + 本请求已取的三快照（ACL / 本人成员行 / private 根集合
+    /// ——复用同一份，与 [`ScopeGuard::denied`] 判定同源同快照，不重复拉
+    /// 表）；**超管 → None**（谓词=全可见，与 [`role_for`] 的超管旁路同
+    /// 口径）；**无鉴权态 → None**（现状零漂移）。消费方：跨库列表的
+    /// SQL 谓词版（`list_memories_visible`）与跨库检索的融合后内存谓词版
+    /// （`hybrid_search_visible`）与图/UI 面的内存谓词
+    /// （`apply_graph_row_visibility`）——语义一致。
     pub fn scope_view(&self) -> Option<lingtai_core::backend::ScopeView> {
         let ctx = self.auth.as_ref()?;
         if ctx.is_super {
             return None;
         }
+        // M48 接真:成员/档位通道输入 = 构造时按本人过滤的成员行快照与
+        // private 根集合(Task 3 临时空快照态就此收口)
         Some(lingtai_core::backend::ScopeView::new(
             ctx.user.clone(),
             self.acl.clone(),
+            self.memberships.clone(),
+            self.private_roots.clone(),
         ))
     }
 }
@@ -1038,7 +1127,7 @@ mod tests {
         // 超管旁路：任何 scope、任何 ACL 数据恒 admin
         for scope in ["personal:alice", "personal:bob", "team:eng", "global:x"] {
             assert_eq!(
-                role_for(&ctx("root", true), scope, &empty),
+                role_for(&ctx("root", true), scope, &empty, &[], &[]),
                 Role::Admin,
                 "超管对 {scope} 恒 admin（无行）"
             );
@@ -1047,7 +1136,9 @@ mod tests {
             role_for(
                 &ctx("root", true),
                 "personal:root",
-                &[row("personal:root", "root", Role::Reader)]
+                &[row("personal:root", "root", Role::Reader)],
+                &[],
+                &[]
             ),
             Role::Admin,
             "超管旁路显式行（不被降权）"
@@ -1055,11 +1146,11 @@ mod tests {
 
         // personal 无行：仅本人 admin，其余 None（私有）
         assert_eq!(
-            role_for(&ctx("alice", false), "personal:alice", &empty),
+            role_for(&ctx("alice", false), "personal:alice", &empty, &[], &[]),
             Role::Admin
         );
         assert_eq!(
-            role_for(&ctx("bob", false), "personal:alice", &empty),
+            role_for(&ctx("bob", false), "personal:alice", &empty, &[], &[]),
             Role::None,
             "他人 personal scope 无行 → 无任何权限"
         );
@@ -1067,24 +1158,36 @@ mod tests {
         // M32: 项目打标（spec §A1-2）——三段子 scope personal:<owner>:<project>
         // 归首段 owner：本人 admin、他人 None（两段语义沿首段自然保持）
         assert_eq!(
-            role_for(&ctx("alice", false), "personal:alice:lingtai", &empty),
+            role_for(
+                &ctx("alice", false),
+                "personal:alice:lingtai",
+                &empty,
+                &[],
+                &[]
+            ),
             Role::Admin,
             "本人项目子 scope → admin（首段 == 本人）"
         );
         assert_eq!(
-            role_for(&ctx("bob", false), "personal:alice:lingtai", &empty),
+            role_for(
+                &ctx("bob", false),
+                "personal:alice:lingtai",
+                &empty,
+                &[],
+                &[]
+            ),
             Role::None,
             "他人项目子 scope 无行 → None"
         );
 
         // team 无行：已认证 reader
         assert_eq!(
-            role_for(&ctx("bob", false), "team:eng", &empty),
+            role_for(&ctx("bob", false), "team:eng", &empty, &[], &[]),
             Role::Reader
         );
         // 非 personal 前缀的其余共享 scope 同 team 口径（已认证 reader）
         assert_eq!(
-            role_for(&ctx("bob", false), "global:x", &empty),
+            role_for(&ctx("bob", false), "global:x", &empty, &[], &[]),
             Role::Reader
         );
 
@@ -1093,7 +1196,9 @@ mod tests {
             role_for(
                 &ctx("bob", false),
                 "team:eng",
-                &[row("team:eng", "bob", Role::Writer)]
+                &[row("team:eng", "bob", Role::Writer)],
+                &[],
+                &[]
             ),
             Role::Writer,
             "team 提权 writer"
@@ -1102,7 +1207,9 @@ mod tests {
             role_for(
                 &ctx("bob", false),
                 "team:eng",
-                &[row("team:eng", "bob", Role::Admin)]
+                &[row("team:eng", "bob", Role::Admin)],
+                &[],
+                &[]
             ),
             Role::Admin,
             "team 提权 admin"
@@ -1111,7 +1218,9 @@ mod tests {
             role_for(
                 &ctx("alice", false),
                 "personal:alice",
-                &[row("personal:alice", "alice", Role::Reader)]
+                &[row("personal:alice", "alice", Role::Reader)],
+                &[],
+                &[]
             ),
             Role::Reader,
             "显式行可降权本人（覆盖 personal 默认 admin）"
@@ -1120,7 +1229,9 @@ mod tests {
             role_for(
                 &ctx("bob", false),
                 "personal:alice",
-                &[row("personal:alice", "bob", Role::Reader)]
+                &[row("personal:alice", "bob", Role::Reader)],
+                &[],
+                &[]
             ),
             Role::Reader,
             "personal scope 可显式分享（默认 None 被行覆盖）"
@@ -1134,7 +1245,9 @@ mod tests {
                 &[
                     row("team:ops", "bob", Role::Admin),
                     row("team:eng", "alice", Role::Admin),
-                ]
+                ],
+                &[],
+                &[]
             ),
             Role::Reader,
             "非本 (scope,user) 的行不参与判定"
@@ -1153,7 +1266,10 @@ mod tests {
         let ids = AuthIdentities::single_super(TOKEN.into());
         let ctx = ids.resolve(TOKEN).await.unwrap();
         assert!(ctx.is_super);
-        assert_eq!(role_for(&ctx, "personal:default", &[]), Role::Admin);
+        assert_eq!(
+            role_for(&ctx, "personal:default", &[], &[], &[]),
+            Role::Admin
+        );
     }
 
     // ---- M15：凭证原语 ----

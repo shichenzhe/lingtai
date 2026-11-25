@@ -82,59 +82,177 @@ pub struct ProjectTeamRow {
     pub modified_at: String,
 }
 
-/// 行级可见性视图（M10-TA，R-M10-1）：某用户对记忆行的可见性上下文。
+/// team_members 行(M48,spec §1):成员实体——`(team, user)` 主键 + 角色。
+/// `team` 为全形两段根 `team:<name>`(与 `ProjectTeamRow::team` 同形);
+/// 名单是授权数据,写侧白名单校验在 serve 写入面收口(users/project_team 先例)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamMemberRow {
+    pub team: String,
+    pub user: String,
+    pub role: Role,
+    pub created_at: String,
+    pub modified_at: String,
+}
+
+/// scope_meta 行(M48,spec §1):共享 scope 根档位——库开放度。
+/// `scope` 为两段根 `team:<name>` / `project:<slug>`(personal:* 拒绝)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeMetaRow {
+    pub scope: String,
+    pub visibility: Visibility,
+    pub created_at: String,
+    pub modified_at: String,
+}
+
+/// 可见性档位(M48):internal = 已认证可读(现状缺省);private = 仅成员/
+/// 显式行/根主。开放度偏序 internal > private(天花板比较,spec §4)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    Private,
+    Internal,
+}
+
+impl Visibility {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Internal => "internal",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, CoreError> {
+        match s {
+            "private" => Ok(Self::Private),
+            "internal" => Ok(Self::Internal),
+            other => Err(CoreError::Invalid(format!(
+                "unknown visibility: {other} (allowed: private | internal)"
+            ))),
+        }
+    }
+
+    /// 开放度比较:self 比 other 更开放(R-M48-4 天花板:project 档位
+    /// more_open_than 所属 team 档位 → 违例)。
+    pub fn more_open_than(&self, other: &Self) -> bool {
+        matches!((self, other), (Self::Internal, Self::Private))
+    }
+}
+
+/// scope 的两段根(冒号前两段;不足两段整段返回):`team:eng:lingtai`
+/// → `team:eng`,`project:x` → `project:x`。is_visible 内存谓词与 serve
+/// role_for 兜底共用(两处同口径)。
+pub fn two_seg_root(scope: &str) -> String {
+    let mut segs = scope.split(':');
+    let a = segs.next().unwrap_or_default();
+    match segs.next() {
+        Some(b) => format!("{a}:{b}"),
+        None => a.to_string(),
+    }
+}
+
+/// 行级可见性视图（M10-TA，R-M10-1；M48 四通道扩展）：某用户对记忆行的
+/// 可见性上下文。
 ///
-/// 可见谓词统一为 **(非 personal scope) ∪ (personal:\<me\>) ∪ (显式 ACL 行)**
-/// （显式行覆盖 personal 默认私有——R-M9-6 行>默认；行角色必 ≥ reader，
-/// 故行存在即可见）。两个消费面同一语义：
+/// 可见谓词统一为 **四通道判定树**（spec §2.2，与 SQL 版同语义）：
+/// ① **personal 通道**（不变）：`personal:<me>` 判主（三段子树取首段
+///    owner——M32）或显式 ACL 行（显式行覆盖 personal 默认私有——R-M9-6
+///    行 > 默认；行角色必 ≥ reader，故行存在即可见）；
+/// ② **显式 ACL 行**精确命中 → 可见（行 > 档位，R-M9-6 保留）；
+/// ③ **成员通道**（M48）：scope 落在本人任一成员根 `team:<name>` 子树内；
+/// ④ **档位收紧**（M48）：两段根 ∈ private 根集合 → 不可见；
+/// ⑤ 其余可见（internal 兜底 = 现状）。
+/// 两个消费面同一语义：
 /// - **SQL 版**（[`StoreBackend::list_memories_visible`]，列表端点）：
-///   谓词下推进 WHERE（`substr(scope, 1, 9) <> 'personal:' OR
-///   scope = :me OR scope IN (SELECT scope FROM scope_acl WHERE
-///   "user" = :me)`——前缀匹配取 substr 等值而非 LIKE：SQLite LIKE 对
-///   ASCII 大小写不敏感会把 `Personal:alice` 误判私有，substr 等值两后端
-///   同为逐字节精确比较，与内存版 `strip_prefix` 同口径，M10-B），
-///   分页窗口在过滤后的行集上取（分页精确）；ACL 判定走库内子查询。
+///   同语义谓词下推进 WHERE（ACL 判定走库内子查询；成员/档位通道走库内
+///   team_members/scope_meta 子查询；private 收紧为 NOT EXISTS 反连接，
+///   外层列限定 `memories.scope`——子查询内裸 `scope` 会被 m.scope 遮蔽），
+///   分页窗口在过滤后的行集上取（分页精确）；
 /// - **内存版**（检索融合后的行过滤，[`crate::Lingtai::hybrid_search_visible`]）：
-///   以构造时携带的 ACL 快照逐条判定（与 SQL 子查询同语义——双后端
+///   以构造时携带的 ACL/成员/档位快照逐条判定（与 SQL 子查询同语义——双后端
 ///   参数化等价测试锁定）。
+///
+/// 等价前提（两通道判定的同构条件）：④ 内存版按两段根比对、SQL 版以
+/// **substr 字节序等值**做子树反连接（根前缀等值 + 后随分隔符 `:` 单字符；
+/// 与内存版/personal 通道 M10-B 同口径）——两者在 scope_meta 行为两段根
+/// 全形时逐点重合（行契约见 [`ScopeMetaRow`]）；且根白名单 `%` 非法
+/// （通配符）与冒号、`_` 合法——子树匹配非 LIKE，通配符语义不适用
+/// （实证背景：`_` 根在 LIKE 单字符通配下会过匹配异团队根 fail-open，
+/// R-M48 审查裁定 fix round 改 substr 口径；serve 写入面收口，行契约见
+/// [`TeamMemberRow`]）。
 ///
 /// 超管与无鉴权模式**不构造本视图**（调用方视图取值返回 None 走全可见
 /// 原路径——单 token/无鉴权行为零漂移）。
 #[derive(Debug, Clone)]
 pub struct ScopeView {
-    /// 视角用户（`[auth] tokens` 解析出的 username；`personal:<me>` 判主）。
+    /// 视角用户(`[auth] tokens` 解析出的 username;`personal:<me>` 判主)。
     pub user: String,
-    /// ACL 快照（内存谓词的行授权输入；SQL 版不消费——走库内子查询）。
+    /// ACL 快照(内存谓词的行授权输入;SQL 版不消费——走库内子查询)。
     acl: Vec<AclRow>,
+    /// 本人成员行快照(M48):成员通道输入;role 在 is_visible 不消费
+    /// (可见性不分角色),role_for/is_member 消费。
+    memberships: Vec<TeamMemberRow>,
+    /// private 根集合快照(M48):档位收紧输入(两段根全形)。
+    private_roots: Vec<String>,
 }
 
 impl ScopeView {
-    /// 以用户名 + ACL 快照构造（快照由调用方每请求取一次——serve 侧
-    /// `ScopeGuard` 的复用模式）。
-    pub fn new(user: impl Into<String>, acl: Vec<AclRow>) -> Self {
+    /// 构造(M48 四参):快照由调用方每请求取一次——serve 侧 ScopeGuard
+    /// 的复用模式(超管/无鉴权不构造本视图,语义不变)。
+    pub fn new(
+        user: impl Into<String>,
+        acl: Vec<AclRow>,
+        memberships: Vec<TeamMemberRow>,
+        private_roots: Vec<String>,
+    ) -> Self {
         Self {
             user: user.into(),
             acl,
+            memberships,
+            private_roots,
         }
     }
 
-    /// 内存可见谓词（与 SQL 版语义一致）：非 `personal:` 前缀 → 可见；
-    /// `personal:<me>` → 可见；其余 personal → 仅显式 ACL 行（任意可
-    /// 存储角色 ≥ reader）可见。M32（spec §A1-2）：三段子 scope
-    /// `personal:<owner>:<project>` 取**首段** owner 判主——本人项目
-    /// 子树可见、他人不可见（两段输入首段即整段，行为零漂移）。
+    /// 内存可见谓词(M48 四通道,spec §2.2;与 SQL 版同语义):
+    /// ① personal 通道(不变):首段判主或显式行;
+    /// ② 显式 ACL 行精确命中 → 可见(行 > 档位,R-M9-6 保留);
+    /// ③ 成员通道(新):scope 落在本人任一成员根子树内;
+    /// ④ 档位收紧(新):两段根 ∈ private 集合 → 不可见;
+    /// ⑤ 否则可见(internal 兜底 = 现状)。
     pub fn is_visible(&self, scope: &str) -> bool {
-        match scope.strip_prefix("personal:") {
-            None => true,
-            Some(rest) => {
-                let user = rest.split(':').next().unwrap_or_default();
-                user == self.user
-                    || self
-                        .acl
-                        .iter()
-                        .any(|r| r.scope == scope && r.user == self.user)
-            }
+        if let Some(rest) = scope.strip_prefix("personal:") {
+            let owner = rest.split(':').next().unwrap_or_default();
+            return owner == self.user
+                || self
+                    .acl
+                    .iter()
+                    .any(|r| r.scope == scope && r.user == self.user);
         }
+        if self
+            .acl
+            .iter()
+            .any(|r| r.scope == scope && r.user == self.user)
+        {
+            return true;
+        }
+        if self
+            .memberships
+            .iter()
+            .any(|m| scope == m.team || scope.starts_with(&format!("{}:", m.team)))
+        {
+            return true;
+        }
+        let root = crate::backend::two_seg_root(scope);
+        // (brief 原稿 iter().any(|r| *r == root) 触发 clippy manual_contains
+        // ——-D warnings 硬门槛,contains 语义恒等改写)
+        !self.private_roots.contains(&root)
+    }
+
+    /// private 根是否在飞（M48 §3 检索扩窗缓解）：非空 = 档位收紧过滤
+    /// 将作用于检索候选池（融合后行过滤按 private 根剔除子树行）。检索
+    /// 窗宽分支消费（lib.rs 融合路 prefilter / 纯 BM25 降级路 mult 两处
+    /// "过滤在飞"触发面）——字段私有，读面以访问器收口（构造经
+    /// [`ScopeView::new`]，同款分工）。
+    pub fn private_roots_in_flight(&self) -> bool {
+        !self.private_roots.is_empty()
     }
 }
 
@@ -897,12 +1015,17 @@ pub trait StoreBackend: Send + Sync {
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>>;
 
-    /// 行级可见列表（M10-TA1，R-M10-1）：语义同 [`Self::list_memories`]
-    /// 加可见性谓词（见 [`ScopeView`]——`(substr(scope, 1, 9) <> 'personal:')
-    /// OR (scope = personal:<me>) OR (显式 ACL 行)`）下推进 SQL WHERE，
-    /// **LIMIT/OFFSET 分页窗口在谓词过滤后的行集上取**（分页精确——
-    /// R-M10-1 列表过滤在 SQL 谓词的裁定落点）。调用方对超管/无鉴权
-    /// 走 [`Self::list_memories`]（全可见，不构造视图）。
+    /// 行级可见列表（M10-TA1，R-M10-1；M48 四通道下推）：语义同
+    /// [`Self::list_memories`] 加可见性谓词（见 [`ScopeView`] 四通道判定树
+    /// ——① `scope = personal:<me>` 精确/冒号子树 ∪ ② 显式 ACL 行 ∪
+    /// ③ team_members 成员根子树 ∪ ④ 非 personal 且不在 scope_meta
+    /// private 根子树内）下推进 SQL WHERE，**LIMIT/OFFSET 分页窗口在谓词
+    /// 过滤后的行集上取**（分页精确——R-M10-1 列表过滤在 SQL 谓词的裁定
+    /// 落点）。子树匹配用 substr 字节序等值（根前缀等值 + 后随分隔符
+    /// `:` 单字符；R-M48 审查裁定 fix-1——根白名单 `_` 合法，LIKE 单字符
+    /// 通配会过匹配异团队根 fail-open，substr 等值下通配符语义整体不适用；
+    /// `%` 与冒号被白名单禁除，写入面收口见 [`TeamMemberRow`]）。调用方
+    /// 对超管/无鉴权走 [`Self::list_memories`]（全可见，不构造视图）。
     async fn list_memories_visible(
         &self,
         type_: Option<&MemoryType>,
@@ -1298,6 +1421,28 @@ pub trait StoreBackend: Send + Sync {
     /// 删 ACL 行（M9-T2）：行不存在 → `Ok(())` 空转（幂等——REST/UI 的
     /// DELETE 语义同 204 不区分存在性）。
     async fn delete_acl(&self, scope: &str, user: &str) -> anyhow::Result<()>;
+
+    /// 团队成员全量(M48):管理面清单与 serve 快照共用(GET /api/teams、
+    /// ScopeGuard——serve 侧按 user 过滤,同 `list_acl()` 快照模式)。
+    /// team 升序确定性返回。
+    async fn list_team_members(&self) -> anyhow::Result<Vec<TeamMemberRow>>;
+
+    /// 成员行 UPSERT(M48):同 `(team, user)` 覆盖 role;created_at 首插
+    /// 定、modified_at 每写刷新。白名单校验在 serve 写入面收口(ACL 同口径)。
+    async fn upsert_team_member(&self, team: &str, user: &str, role: Role) -> anyhow::Result<()>;
+
+    /// 删成员行;行不存在 → Ok 空转(幂等,与 delete_acl 同口径)。
+    async fn delete_team_member(&self, team: &str, user: &str) -> anyhow::Result<()>;
+
+    /// scope_meta 全量(M48):档位快照 + 管理面清单共用;scope 升序。
+    async fn list_scope_meta(&self) -> anyhow::Result<Vec<ScopeMetaRow>>;
+
+    /// 档位行 UPSERT(M48):同 scope 覆盖 visibility。天花板校验在 serve
+    /// 写入面收口(spec §4 三收口点),DAO 不判。
+    async fn upsert_scope_meta(&self, scope: &str, visibility: Visibility) -> anyhow::Result<()>;
+
+    /// 删档位行 = 回缺省 internal;行不存在 → Ok 空转(幂等)。
+    async fn delete_scope_meta(&self, scope: &str) -> anyhow::Result<()>;
 
     // ---- M44（spec Part C）：project_team DAO（项目归属映射；两后端同形） ----
 
@@ -1887,6 +2032,8 @@ mod tests {
                 row("personal:alice", "bob", Role::Reader),
                 row("team:eng", "carol", Role::Writer),
             ],
+            Vec::new(),
+            Vec::new(),
         );
         // 非 personal 前缀（team/global/裸名/近似前缀）→ 可见
         for scope in ["team:eng", "global:x", "anything", "personality:x"] {
@@ -1905,7 +2052,12 @@ mod tests {
             "显式行覆盖 personal 默认私有"
         );
         // 行只对 (scope, user) 精确命中生效：他人行不授权我
-        let others_row = ScopeView::new("bob", vec![row("personal:carol", "alice", Role::Admin)]);
+        let others_row = ScopeView::new(
+            "bob",
+            vec![row("personal:carol", "alice", Role::Admin)],
+            Vec::new(),
+            Vec::new(),
+        );
         assert!(!others_row.is_visible("personal:carol"), "他人行不授权我");
         // 前缀边界：personal: 后为空 ≠ personal:bob
         assert!(

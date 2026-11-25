@@ -13,6 +13,10 @@
 //! `POST /api/users` 建号（token 服务端生成一次性取回），旧
 //! `AuthIdentities::multi` 静态表退役——断言面不变。
 
+// M48 两个矩阵用例复用公共夹具（tests/common/mod.rs `authed_test_app`——
+// graph.rs 同款消费）。
+mod common;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -20,7 +24,7 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
 use lingtai_core::Lingtai;
-use lingtai_core::backend::Role;
+use lingtai_core::backend::{NewEdge, Role, Visibility};
 use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_serve::auth::AuthIdentities;
@@ -556,6 +560,528 @@ async fn matrix_admin_team_scope_full_power() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
+}
+
+// ---- M48：成员默认子树继承 + private 收紧（spec §2.1 五层序执行面） ----
+
+/// M48 成员继承矩阵：reader/writer/admin ×（根，三段子树）× private/internal。
+/// 造数：team:eng 成员 carol=writer；team:eng 根与三段子树 team:eng:lingtai
+/// 记忆各一条；personal:alice:proj 对照一条；team:eng 设 private（档位收紧
+/// ——成员通道在第 3 层、档位只兜第 5 层，成员不受影响）。
+/// 断言：carol 对根与子树 role=Writer（读通/写通，admin 面 403 锁精确
+/// 档位）；carol 跨库列表/检索可见命中成员通道（他人 personal 不外溢）；
+/// 非成员 dave 对 private 后的 team:eng 子树 role=None（403）+ 跨库不可见；
+/// 超管旁路恒通。
+#[tokio::test]
+async fn matrix_m48_member_subtree_inheritance() {
+    let dir = DataDir::new();
+    let (app, lt) = common::authed_test_app(dir.path(), BOOTSTRAP);
+
+    // 造数：成员行 + 档位行（DAO 直落——serve 写入面校验属后续任务管辖）
+    lt.store
+        .upsert_team_member("team:eng", "carol", Role::Writer)
+        .await
+        .unwrap();
+    lt.store
+        .upsert_scope_meta("team:eng", Visibility::Private)
+        .await
+        .unwrap();
+    let root_id = seed_mem(
+        &lt,
+        "team:eng",
+        "丁锚成员继承根正文，内容互异以稳定词法",
+        MemoryStatus::Active,
+    )
+    .await;
+    let sub_id = seed_mem(
+        &lt,
+        "team:eng:lingtai",
+        "丁锚成员继承子树正文，内容互异以稳定词法",
+        MemoryStatus::Active,
+    )
+    .await;
+    let proj_id = seed_mem(
+        &lt,
+        "personal:alice:proj",
+        "丁锚他人项目对照正文，内容互异以稳定词法",
+        MemoryStatus::Active,
+    )
+    .await;
+
+    // 建号（生产链路）：carol=成员 / dave=非成员
+    let carol = create_user_via_api(&app, "carol", false).await;
+    let dave = create_user_via_api(&app, "dave", false).await;
+
+    // carol（成员通道第 3 层）：根与三段子树均 Writer——读通（≥Reader）
+    for scope in ["team:eng", "team:eng:lingtai"] {
+        let resp = req(
+            &app,
+            "GET",
+            &format!("/api/memories?scope={scope}"),
+            &auth(&carol),
+            "",
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "成员对 {scope} 读通（子树继承）"
+        );
+    }
+    // 写通（≥Writer）——根与三段子树各一笔
+    let resp = req(
+        &app,
+        "POST",
+        "/api/memories",
+        &auth_json(&carol),
+        r#"{"type":"semantic","body":"成员根写入正文，内容互异以稳定词法","scope":"team:eng"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED, "成员对根 Writer 写通");
+    let resp = req(
+        &app,
+        "POST",
+        "/api/memories",
+        &auth_json(&carol),
+        r#"{"type":"semantic","body":"成员子树写入正文，内容互异以稳定词法","scope":"team:eng:lingtai"}"#,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "成员对三段子树 Writer 写通（继承）"
+    );
+    // admin 面 403 → role 恰为 Writer（非 Admin）
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/api/memories/{sub_id}/status"),
+        &auth_json(&carol),
+        r#"{"status":"archived"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(
+        body_string(resp).await.contains("as admin"),
+        "成员档位 admin 面 403（role 恰 Writer）"
+    );
+
+    // carol 跨库列表/检索（scope_view 命中成员通道）：根与子树可见，
+    // 他人 personal 不因成员身份外溢（层序对照：成员通道救不了 personal）
+    let resp = req(&app, "GET", "/api/memories?limit=100", &auth(&carol), "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(body.contains(&root_id), "成员根条目跨库可见：{root_id}");
+    assert!(
+        body.contains(&sub_id),
+        "成员子树条目跨库可见（成员通道）：{sub_id}"
+    );
+    assert!(
+        !body.contains(&proj_id),
+        "他人 personal 条目不因成员身份可见"
+    );
+    let resp = req(&app, "GET", "/api/search?q=丁锚", &auth(&carol), "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let hits: Vec<String> = v["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        hits.contains(&root_id) && hits.contains(&sub_id),
+        "成员根/子树检索可见（成员通道）：{hits:?}"
+    );
+    assert!(!hits.contains(&proj_id), "他人 personal 条目检索不浮现");
+
+    // dave（非成员）：private 收紧第 5 层 → role=None——根与子树同收紧
+    // （子树两段根 = team:eng）
+    for scope in ["team:eng", "team:eng:lingtai"] {
+        let resp = req(
+            &app,
+            "GET",
+            &format!("/api/memories?scope={scope}"),
+            &auth(&dave),
+            "",
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "private 后 {scope} 对非成员 403"
+        );
+        assert!(
+            body_string(resp)
+                .await
+                .contains(&format!("forbidden for scope {scope} as reader")),
+            "role=None 落 forbidden 体（{scope}）"
+        );
+    }
+    // 单条读同门
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/api/memories/{root_id}"),
+        &auth(&dave),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    // 跨库列表/检索不可见（空集非 403——全局门照通）
+    let resp = req(&app, "GET", "/api/memories?limit=100", &auth(&dave), "").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "跨库列表全局门通（空集非 403）"
+    );
+    let body = body_string(resp).await;
+    assert!(!body.contains(&root_id), "private 根条目对非成员不可见");
+    assert!(!body.contains(&sub_id), "private 子树条目对非成员不可见");
+    let resp = req(&app, "GET", "/api/search?q=丁锚", &auth(&dave), "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let hits: Vec<String> = v["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        !hits.contains(&root_id) && !hits.contains(&sub_id),
+        "private 子树条目检索不浮现：{hits:?}"
+    );
+
+    // 超管旁路：private 根与子树恒通（恒 Admin）
+    for scope in ["team:eng", "team:eng:lingtai"] {
+        let resp = req(
+            &app,
+            "GET",
+            &format!("/api/memories?scope={scope}"),
+            &auth(BOOTSTRAP),
+            "",
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "超管对 private {scope} 旁路恒通"
+        );
+    }
+}
+
+/// M48 private 收紧 × 显式行开缝 × 超管旁路 × 无鉴权零漂移 × graph 面档位
+/// （spec §2.1 第 5 层 + R-M9-6 行 > 档位）。造数：project:x 记忆两条
+/// （px 主体 + px2 邻居）+ 档位 project:x=private + 显式行
+/// (project:x, carol, reader)；team:open 锚点 + 可见邻居各一条（internal
+/// 对照）；漂移边 锚点–px 直插（绕过写入校验——graph 行级 fail-closed 面）。
+/// 断言：非成员 dave 列表/检索均不见（空集非 403）；carol 显式行开缝可见
+/// 且 role 恰 Reader（写 403 as writer）；超管恒可见恒 Admin；无鉴权态全
+/// 可见（零漂移）；graph 面 /api/graph 邻域不含 private 后节点
+/// （graph_api_acl_denied_and_row_level_fail_closed 同款口径加档位断言）。
+#[tokio::test]
+async fn matrix_m48_private_tightening_and_row_override() {
+    let dir = DataDir::new();
+    let (app, lt) = common::authed_test_app(dir.path(), BOOTSTRAP);
+
+    // 造数：档位行 + 显式行（行 > 档位——开缝）
+    lt.store
+        .upsert_scope_meta("project:x", Visibility::Private)
+        .await
+        .unwrap();
+    lt.store
+        .set_acl("project:x", "carol", Role::Reader)
+        .await
+        .unwrap();
+    let px = seed_mem(
+        &lt,
+        "project:x",
+        "戊锚档位收紧主体正文，内容互异以稳定词法",
+        MemoryStatus::Active,
+    )
+    .await;
+    let px2 = seed_mem(
+        &lt,
+        "project:x",
+        "戊锚档位收紧邻居正文，内容互异以稳定词法",
+        MemoryStatus::Active,
+    )
+    .await;
+    let s = seed_mem(
+        &lt,
+        "team:open",
+        "戊锚开放锚点正文，内容互异以稳定词法",
+        MemoryStatus::Active,
+    )
+    .await;
+    let a = seed_mem(
+        &lt,
+        "team:open",
+        "戊锚开放邻居正文，内容互异以稳定词法",
+        MemoryStatus::Active,
+    )
+    .await;
+    // 同 scope 合法边 px–px2（px 邻域含 px2——carol/超管 graph 对照）
+    lt.store
+        .replace_edges(
+            &px,
+            &[NewEdge {
+                dst_id: px2.clone(),
+                weight: 0.6,
+                reason: "rule:knn".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    // 合法边 s–a（先换边集后插漂移边——replace_edges 清触达 src 全部边）
+    lt.store
+        .replace_edges(
+            &s,
+            &[NewEdge {
+                dst_id: a.clone(),
+                weight: 0.8,
+                reason: "rule:knn".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    // 漂移边 s–px 直插（graph_api_acl_denied_and_row_level_fail_closed 同款：
+    // 绕过 ensure_edge_scopes——行级 fail-closed 面的真实威胁形态）
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+        let (x, y) = if s < px {
+            (s.clone(), px.clone())
+        } else {
+            (px.clone(), s.clone())
+        };
+        conn.execute(
+            "INSERT INTO memory_edges (src_id, dst_id, weight, reason, created_at) \
+             VALUES (?1, ?2, 0.9, 'drift:cross-scope', '2026-01-01T00:00:00Z')",
+            rusqlite::params![x, y],
+        )
+        .unwrap();
+    }
+
+    let carol = create_user_via_api(&app, "carol", false).await;
+    let dave = create_user_via_api(&app, "dave", false).await;
+
+    // 非成员 dave：跨库列表/检索均不见（空集非 403）；internal 根对照可见
+    let resp = req(&app, "GET", "/api/memories?limit=100", &auth(&dave), "").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "跨库列表全局门通（空集非 403）"
+    );
+    let body = body_string(resp).await;
+    assert!(!body.contains(&px), "private project:x 主体对非成员不可见");
+    assert!(!body.contains(&px2), "private project:x 邻居对非成员不可见");
+    assert!(body.contains(&s), "internal 根 team:open 对照可见");
+    let resp = req(&app, "GET", "/api/search?q=戊锚", &auth(&dave), "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let hits: Vec<String> = v["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        !hits.contains(&px) && !hits.contains(&px2),
+        "private 条目检索不浮现：{hits:?}"
+    );
+    assert!(hits.contains(&s), "internal 根检索对照可见");
+    // scope 级：project:x 对非成员 403（private → None）
+    let resp = req(
+        &app,
+        "GET",
+        "/api/memories?scope=project:x",
+        &auth(&dave),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(
+        body_string(resp)
+            .await
+            .contains("forbidden for scope project:x as reader"),
+        "role=None 落 forbidden 体"
+    );
+
+    // carol 显式行开缝：scope 读通 + 单条读通；写 403 as writer（role 恰 Reader）
+    let resp = req(
+        &app,
+        "GET",
+        "/api/memories?scope=project:x",
+        &auth(&carol),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "显式行开缝：reader 门通");
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/api/memories/{px}"),
+        &auth(&carol),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = req(
+        &app,
+        "POST",
+        "/api/memories",
+        &auth_json(&carol),
+        r#"{"type":"semantic","body":"越权写入正文，内容互异以稳定词法","scope":"project:x"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(
+        body_string(resp)
+            .await
+            .contains("forbidden for scope project:x as writer"),
+        "显式行 reader：写面 403"
+    );
+    // 跨库列表：开缝可见
+    let resp = req(&app, "GET", "/api/memories?limit=100", &auth(&carol), "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(
+        body.contains(&px) && body.contains(&px2),
+        "显式行开缝跨库可见"
+    );
+
+    // 超管旁路：恒可见恒 Admin（scope 读通 + writer 面 PATCH 通）
+    let resp = req(
+        &app,
+        "GET",
+        "/api/memories?scope=project:x",
+        &auth(BOOTSTRAP),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "超管 private 旁路");
+    let resp = req(
+        &app,
+        "PATCH",
+        &format!("/api/memories/{px}"),
+        &auth_json(BOOTSTRAP),
+        r#"{"title":"超管接管标题"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "超管恒 Admin（writer 面通）");
+
+    // 无鉴权态全可见（零漂移）：同一数据面挂无鉴权 router（视图不构造）
+    let state = AppState {
+        lt: Arc::clone(&lt),
+        governance: lingtai_serve::governance::GovernanceGate::default(),
+        l0: lingtai_serve::l0::GenState::default(),
+        mcp: MemServer {
+            backend: Arc::new(DirectBackend::with_defaults(Arc::clone(&lt))),
+            default_scope: "personal:default".into(),
+        },
+    };
+    let app2 = build_router(state);
+    let resp = req(&app2, "GET", "/api/memories?limit=100", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(
+        body.contains(&px) && body.contains(&px2) && body.contains(&s),
+        "无鉴权态全可见（现状零漂移）"
+    );
+
+    // graph 面（apply_graph_row_visibility 吃同一视图）：private 后
+    // /api/graph 邻域不含 project:x 节点——scope 门 + 行级第二道加档位断言
+    // dave：scope 级 private 403（档位门先行）
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/api/graph?seed={px}&scope=project:x"),
+        &auth(&dave),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(
+        body_string(resp)
+            .await
+            .contains("forbidden for scope project:x as reader"),
+        "graph scope 门同口径 403"
+    );
+    // dave：team:open 邻域——漂移边在库，px 节点与其边不得外泄（逐边核）
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/api/graph?seed={s}&scope=team:open"),
+        &auth(&dave),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let node_ids: Vec<String> = v["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        node_ids.contains(&s) && node_ids.contains(&a),
+        "锚点邻域照常（种子 + 可见邻居）：{node_ids:?}"
+    );
+    assert!(!node_ids.contains(&px), "private 节点不外泄（行级第二道）");
+    for e in v["edges"].as_array().unwrap() {
+        let (src, dst) = (
+            e["src"].as_str().unwrap().to_string(),
+            e["dst"].as_str().unwrap().to_string(),
+        );
+        assert!(src != px && dst != px, "不可见节点的边不外泄：{src}–{dst}");
+    }
+    // carol：显式行开缝——project:x 邻域 200 含 px/px2
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/api/graph?seed={px}&scope=project:x"),
+        &auth(&carol),
+        "",
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "显式行开缝：graph reader 门通"
+    );
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let node_ids: Vec<String> = v["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        node_ids.contains(&px) && node_ids.contains(&px2),
+        "开缝后邻域含主体与邻居：{node_ids:?}"
+    );
+    // 超管：旁路恒通
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/api/graph?seed={px}&scope=project:x"),
+        &auth(BOOTSTRAP),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let node_ids: Vec<String> = v["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        node_ids.contains(&px) && node_ids.contains(&px2),
+        "超管邻域全见"
+    );
 }
 
 // ---- 默认策略：无 ACL 行（eve）team=reader；personal 私有跨用户 403 ----

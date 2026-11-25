@@ -1208,7 +1208,10 @@ impl Lingtai {
     /// CAP 时返回条数随窗，正常查询面 limit ≤ CAP 不受影响）。候选元数据
     /// 加载失败 → `Err`（fail-closed：无法判定可见性时不得放行未过滤
     /// 结果）。超管/无鉴权调用方走 [`Self::hybrid_search`]（不构造视图，
-    /// 行为零漂移）。
+    /// 行为零漂移）。M48 §3 扩窗缓解：private 根在飞
+    /// （[`ScopeView::private_roots_in_flight`]）时可见性谓词视同"过滤
+    /// 在飞"，两路窗口按既有倍数/上限加宽补偿（R-M48-5 tantivy 组合
+    /// 下推 deferred 的过渡方案——view 在场即触发，恒等承载）。
     pub async fn hybrid_search_visible(
         &self,
         q: &str,
@@ -1255,8 +1258,15 @@ impl Lingtai {
         // recall 与纯 BM25 路同口径）；无过滤维持召回槽位原值。召回
         // 槽位（M27 W1，`[search] hybrid_recall`）缺省 [`HYBRID_RECALL`]
         // = 30 = 现状逐字节零漂移。
+        // M48 §3 扩窗缓解（R-M48-5 tantivy 组合下推 deferred 的过渡
+        // 方案）：private 根在飞 = 档位收紧对候选池的过滤在飞，视同本
+        // 触发面（与 scope/时间过滤同款倍数/上限，不发明新参数）。锚点
+        // 读证：view 在场（M10-TA2 行级 ACL）本就覆盖本条件——子句为
+        // 触发面自明的恒等并入（行为零变化），并使触发面对 M48 语义
+        // grep 可见。
         let time = f.time.as_ref().filter(|t| !t.is_empty());
-        let prefilter = view.is_some() || time.is_some();
+        let private_in_flight = view.is_some_and(|v| v.private_roots_in_flight());
+        let prefilter = view.is_some() || private_in_flight || time.is_some();
         let hybrid_recall = *self.hybrid_recall.read().unwrap();
         let recall = if prefilter {
             BM25_WEIGHT_WINDOW_CAP.min(hybrid_recall.max(limit.saturating_mul(3)))
@@ -1684,7 +1694,9 @@ impl Lingtai {
     /// 失败两态共用（T9-M2 两态行为一致）——拉足候选窗
     /// `min(BM25_WEIGHT_WINDOW_CAP, max(limit, hybrid_recall 槽位) × mult)`
     /// （mult：行级 ACL 或时间区间任一在场时 3×——M10-TA2 over-fetch
-    /// 与融合路同倍率，M13 沿用；召回槽位 M27 W1 起可配，缺省
+    /// 与融合路同倍率，M13 沿用；M48 §3 扩窗缓解：private 根在飞视同
+    /// "过滤在飞"触发同款倍率/上限，R-M48-5 deferred 的过渡方案——view
+    /// 在场即覆盖，恒等承载；召回槽位 M27 W1 起可配，缺省
     /// [`HYBRID_RECALL`] = 30；CAP 钳制防全表）→ **融合前过滤**
     /// （行级可见谓词的内存版 + created_at 时间区间（M13，tantivy 无该
     /// 字段——候选元数据逐条判）；两者都需候选元数据，加载失败 → `Err`
@@ -1711,9 +1723,12 @@ impl Lingtai {
     ) -> Result<Vec<SearchHit>> {
         // 融合前过滤在场（M13）：行级 ACL 或时间区间任一在场即 3× 倍率
         // （M10-TA2 over-fetch 与融合路同倍率，CAP 钳制防全表）；召回
-        // 槽位（M27 W1）缺省 30 = 改前逐字节零漂移
+        // 槽位（M27 W1）缺省 30 = 改前逐字节零漂移。M48 §3 扩窗缓解
+        // （R-M48-5 deferred 的过渡方案）：private 根在飞视同过滤在飞，
+        // 同款倍率/上限——view 在场本就覆盖（恒等子句，触发面自明）。
         let time = f.time.as_ref().filter(|t| !t.is_empty());
-        let mult = if view.is_some() || time.is_some() {
+        let private_in_flight = view.is_some_and(|v| v.private_roots_in_flight());
+        let mult = if view.is_some() || private_in_flight || time.is_some() {
             3
         } else {
             1
@@ -3786,7 +3801,7 @@ mod hybrid_tests {
                 .mount(&server)
                 .await;
             lt.set_embedder(Some(embedder_for(&server.uri())));
-            let view = crate::backend::ScopeView::new("bob", Vec::new());
+            let view = crate::backend::ScopeView::new("bob", Vec::new(), Vec::new(), Vec::new());
 
             let _ = lt
                 .hybrid_search_visible("窗位", &MemFilter::default(), &view, 10)
@@ -5791,7 +5806,7 @@ mod hybrid_tests {
 
     // ---- M10-TA2：行级可见检索（融合后内存谓词，R-M10-1 与 SQL 版同语义） ----
 
-    use crate::backend::{AclRow as ViewAclRow, Role as ViewRole, ScopeView};
+    use crate::backend::{AclRow as ViewAclRow, Role, Role as ViewRole, ScopeView, TeamMemberRow};
 
     /// 播种跨库可见性语料：alice 私有×2（其一显式分享给 bob）、bob 本人×1、
     /// carol 私有×1、team×1、global×1——全部含查询锚点「甲锚」。
@@ -5822,7 +5837,7 @@ mod hybrid_tests {
     }
 
     fn bob_view(acl: Vec<ViewAclRow>) -> ScopeView {
-        ScopeView::new("bob", acl)
+        ScopeView::new("bob", acl, Vec::new(), Vec::new())
     }
 
     /// 纯 BM25 路（embedder None）：bob 视角检索只见 (非 personal) ∪
@@ -5895,7 +5910,7 @@ mod hybrid_tests {
                 .unwrap();
             visible_ids.push(m.id);
         }
-        let view = ScopeView::new("bob", Vec::new());
+        let view = ScopeView::new("bob", Vec::new(), Vec::new(), Vec::new());
 
         let hits = lt
             .hybrid_search_visible("乙锚", &MemFilter::default(), &view, 10)
@@ -5906,6 +5921,79 @@ mod hybrid_tests {
         for id in &visible_ids {
             assert!(got.contains(&id.as_str()), "可见条目 {id} 不得被挤出窗口");
         }
+    }
+
+    /// 扩窗缓解（M48 spec §3，R-M48-5 tantivy 组合下推 deferred 的过渡
+    /// 方案）：private 根在飞时可见性谓词视同"过滤在飞"——两路窗口按
+    /// 既有倍数/上限加宽（融合路 `min(CAP, max(召回槽位, 3×limit))` /
+    /// 纯 BM25 路 `min(CAP, max(limit, 召回槽位)×3)`）。40 条
+    /// team:eng（private 根子树）行在先插入 + 5 条 personal:bob 行命中
+    /// 同一锚：未加宽的召回槽位窗（30）会被 private 行占满截断（同分
+    /// 并列按文档序 = 插入序），加宽后纯 BM25 窗 90 ≥ 45 条全入窗 →
+    /// 过滤后 5 条可见行全数返回（不被 private 行挤占）。空 private 根
+    /// 快照对照：team 行回 internal 兜底全可见，行为零漂移。
+    #[tokio::test]
+    async fn hybrid_widens_windows_when_private_roots_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        for i in 0..40 {
+            lt.add(sem(
+                None,
+                &format!("丙锚私有填充编号{i:02}，内容互异"),
+                "team:eng",
+            ))
+            .await
+            .unwrap();
+        }
+        let mut visible_ids = Vec::new();
+        for i in 0..5 {
+            let m = lt
+                .add(sem(
+                    None,
+                    &format!("丙锚可见正文编号{i:02}，内容互异"),
+                    "personal:bob",
+                ))
+                .await
+                .unwrap();
+            visible_ids.push(m.id);
+        }
+        let private_view =
+            ScopeView::new("bob", Vec::new(), Vec::new(), vec!["team:eng".to_string()]);
+
+        let hits = lt
+            .hybrid_search_visible("丙锚", &MemFilter::default(), &private_view, 10)
+            .await
+            .unwrap();
+        let got: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(
+            hits.len(),
+            5,
+            "可见行全集全数返回（不被 private 行挤占截断）"
+        );
+        for id in &visible_ids {
+            assert!(got.contains(&id.as_str()), "可见条目 {id} 不得被挤出窗口");
+        }
+        for h in &hits {
+            let m = lt.get(&h.id).await.unwrap().unwrap();
+            assert!(!m.scope.starts_with("team:eng"), "private 根子树行不得外泄");
+        }
+
+        // 空快照对照（零漂移）：private 根集合为空 = 档位收紧不在飞
+        // ——team 行回 internal 兜底全可见，触发面与 M48 前一致。
+        let empty_view = ScopeView::new("bob", Vec::new(), Vec::new(), Vec::new());
+        assert!(
+            empty_view.is_visible("team:eng"),
+            "空档位快照 = internal 兜底全可见"
+        );
+        let all = lt
+            .hybrid_search_visible("丙锚", &MemFilter::default(), &empty_view, 50)
+            .await
+            .unwrap();
+        assert_eq!(
+            all.len(),
+            45,
+            "空 private 根快照：45 条语料全可见（零漂移）"
+        );
     }
 
     /// 融合路 recall CAP（M10-B，沿 M6-B1 纯 BM25 路教义）：行过滤在场时
@@ -5928,7 +6016,7 @@ mod hybrid_tests {
         }
         let server = query_embedding_server().await;
         lt.set_embedder(Some(embedder_for(&server.uri())));
-        let view = ScopeView::new("bob", Vec::new());
+        let view = ScopeView::new("bob", Vec::new(), Vec::new(), Vec::new());
         let hits = lt
             .hybrid_search_visible(QUERY, &MemFilter::default(), &view, 1000)
             .await
@@ -5977,7 +6065,7 @@ mod hybrid_tests {
         );
 
         // bob 视角：向量路召回的 alice 条目被行过滤收口；bob 的 BM25 命中保留
-        let view = ScopeView::new("bob", Vec::new());
+        let view = ScopeView::new("bob", Vec::new(), Vec::new(), Vec::new());
         let hits = lt
             .hybrid_search_visible(QUERY, &MemFilter::default(), &view, 10)
             .await
@@ -5997,7 +6085,12 @@ mod hybrid_tests {
             .set_acl("personal:alice", "bob", ViewRole::Reader)
             .await
             .unwrap();
-        let view = ScopeView::new("bob", lt.store.list_acl().await.unwrap());
+        let view = ScopeView::new(
+            "bob",
+            lt.store.list_acl().await.unwrap(),
+            Vec::new(),
+            Vec::new(),
+        );
         let hits = lt
             .hybrid_search_visible(QUERY, &MemFilter::default(), &view, 10)
             .await
@@ -6006,6 +6099,60 @@ mod hybrid_tests {
             hits.iter().any(|h| h.id == alice_only.id),
             "显式 ACL 行授权的条目应可见"
         );
+    }
+
+    // ---- M48：成员/档位四通道内存谓词（spec §2.2 判定树，与 SQL 版同语义） ----
+
+    fn bob_view_m48(
+        acl: Vec<ViewAclRow>,
+        memberships: Vec<TeamMemberRow>,
+        private_roots: Vec<String>,
+    ) -> ScopeView {
+        ScopeView::new("bob", acl, memberships, private_roots)
+    }
+
+    #[tokio::test]
+    async fn scope_view_m48_member_and_private_channels() {
+        let member = |team: &str, role: Role| TeamMemberRow {
+            team: team.into(),
+            user: "bob".into(),
+            role,
+            created_at: String::new(),
+            modified_at: String::new(),
+        };
+        // ③ 成员通道：成员根精确与三段子树均可见
+        // （brief 笔误修正：原稿第三参为 vec![] 却断言 engops 不可见——与
+        // spec §2.2 判定树矛盾〔internal 兜底 = 空档位下可见〕；补 private
+        // 根 "team:engops" 后断言才有判别力：成员根不裸前缀误开 + 档位收紧）
+        let v = bob_view_m48(
+            vec![],
+            vec![member("team:eng", Role::Reader)],
+            vec!["team:engops".into()],
+        );
+        assert!(v.is_visible("team:eng"));
+        assert!(v.is_visible("team:eng:lingtai"));
+        assert!(!v.is_visible("team:engops")); // 前缀 != 子树（冒号分隔）
+        // ④ 档位收紧：非成员 private 根及子树不可见
+        let v = bob_view_m48(vec![], vec![], vec!["project:x".into()]);
+        assert!(!v.is_visible("project:x"));
+        assert!(v.is_visible("team:eng:lingtai")); // 非 private 根不受影响
+        // ② 行 > 档位：private 根上的显式行仍开缝
+        let v = bob_view_m48(
+            vec![ViewAclRow {
+                scope: "project:x".into(),
+                user: "bob".into(),
+                role: Role::Reader,
+            }],
+            vec![],
+            vec!["project:x".into()],
+        );
+        assert!(v.is_visible("project:x"));
+        // ⑤ internal 兜底 + personal 通道不受档位影响
+        let v = bob_view_m48(vec![], vec![], vec!["team:eng".into()]);
+        assert!(v.is_visible("project:other"));
+        assert!(!v.is_visible("personal:alice"));
+        // personal 三段子树首段判主（M32 不变）：bob 不可见 alice 子树
+        assert!(!v.is_visible("personal:alice:lingtai"));
     }
 
     // ---- M11（R-M11-2）：scope 尾星前缀——hybrid 检索面（含行级 ACL 组合） ----
@@ -6070,7 +6217,7 @@ mod hybrid_tests {
 
         // 行级 ACL 组合（preflight A2）：bob 视角 `team:*`——team 子树可见
         // 全数返回（前缀扩候选 + 非 personal 逐行放行）
-        let view = crate::backend::ScopeView::new("bob", Vec::new());
+        let view = crate::backend::ScopeView::new("bob", Vec::new(), Vec::new(), Vec::new());
         let f = MemFilter {
             scope: Some("team:*".into()),
             ..MemFilter::default()
@@ -6585,7 +6732,7 @@ mod hybrid_tests {
         assert_eq!(got_cst, got_z, "+08:00 与 Z 同时刻同结果集");
 
         // 行级 ACL（bob 视角）+ since：乙(personal:alice) 不可见
-        let view = ScopeView::new("bob", Vec::new());
+        let view = ScopeView::new("bob", Vec::new(), Vec::new(), Vec::new());
         let f = MemFilter {
             time: TimeRange::parse_opt(Some(mid.created_at.as_str()), None).unwrap(),
             ..MemFilter::default()
@@ -7148,6 +7295,37 @@ mod hybrid_tests {
         }
         async fn delete_project_team(&self, project: &str) -> anyhow::Result<()> {
             crate::backend::StoreBackend::delete_project_team(self.inner.as_ref(), project).await
+        }
+        // M48：trait 扩口（编译期强制补齐）——转发即可（本 mock 只注入
+        // touch/list 两类失败）
+        async fn list_team_members(&self) -> anyhow::Result<Vec<crate::backend::TeamMemberRow>> {
+            crate::backend::StoreBackend::list_team_members(self.inner.as_ref()).await
+        }
+        async fn upsert_team_member(
+            &self,
+            team: &str,
+            user: &str,
+            role: crate::backend::Role,
+        ) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::upsert_team_member(self.inner.as_ref(), team, user, role)
+                .await
+        }
+        async fn delete_team_member(&self, team: &str, user: &str) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::delete_team_member(self.inner.as_ref(), team, user).await
+        }
+        async fn list_scope_meta(&self) -> anyhow::Result<Vec<crate::backend::ScopeMetaRow>> {
+            crate::backend::StoreBackend::list_scope_meta(self.inner.as_ref()).await
+        }
+        async fn upsert_scope_meta(
+            &self,
+            scope: &str,
+            visibility: crate::backend::Visibility,
+        ) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::upsert_scope_meta(self.inner.as_ref(), scope, visibility)
+                .await
+        }
+        async fn delete_scope_meta(&self, scope: &str) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::delete_scope_meta(self.inner.as_ref(), scope).await
         }
         // M15：users DAO trait 扩口（编译期强制补齐）——纯转发，本 mock 只
         // 注入 touch/list 两类失败

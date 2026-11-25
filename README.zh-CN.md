@@ -51,7 +51,7 @@ export LINGTAI_URL=http://127.0.0.1:8420
 2. **Hooks**：把三处 hook 命令中的 `/path/to` 替换为本仓库实际路径；可选 env：`LINGTAI_USER`（索引 scope）/ `LINGTAI_URL` / `LINGTAI_TOKEN`（serve 开鉴权时的凭证）。
 3. **记忆规范**：把 `CLAUDE-memory.md` 并入项目 `CLAUDE.md`（先检索后回答、semantic 需两个独立场景验证等铁则）。
 
-其他 MCP 客户端（Codex CLI / Cursor / Gemini CLI 等）：见 **docs/integrations.zh-CN.md** 的客户端全景与通用 MCP 两形态接入（stdio 网关 / http 端点）——任意支持 MCP 的客户端均可接入。
+Claude Code / Codex / Cursor 一行接入：`lingtai install claude-code|codex|cursor`（对称卸载 `lingtai uninstall`；写入落点见 **docs/integrations.zh-CN.md** §4.6）。其他 MCP 客户端（Gemini CLI 等）：客户端全景与通用 MCP 两形态接入（stdio 网关 / http 端点）见 **docs/integrations.zh-CN.md**——任意支持 MCP 的客户端均可接入。
 
 ## 文档
 
@@ -61,7 +61,7 @@ export LINGTAI_URL=http://127.0.0.1:8420
 |---|---|
 | README.zh-CN.md（本文） | 入口：装 / 起 / 接三步 + 特性一览 + 测试入口 |
 | docs/architecture.zh-CN.md | 架构全景：五层 / 数据模型 / 检索管线 / dream 十级 pass / 记忆与实体图谱 / 交接 / 晋升 / 安全治理 / 已知边界 |
-| docs/api.zh-CN.md | REST 30 路由全参考 + MCP wire + CLI 15 子命令全表 + 溯源指针族 |
+| docs/api.zh-CN.md | REST 35 路由全参考 + MCP wire + CLI 17 子命令全表 + 溯源指针族 |
 | docs/configuration.zh-CN.md | 配置全参考（服务端 / 客户端 / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]`） |
 | docs/deployment.zh-CN.md | 部署形态：SQLite / PG 三件套三形态 / 单写者守卫 / 快照灾备 / 图引擎 |
 | docs/integrations.zh-CN.md | 客户端全景（MCP 两形态接入）+ 多 Agent 采集支持矩阵 + Claude Code 深度集成与 hooks + watch / pull 消费面 |

@@ -4,7 +4,7 @@
 
 > **本文档定位**：LingTai 的架构全景——数据模型、Scope 与认证、检索子系统、Dream 离线管道、写入治理、安全面与已知边界，实现现状与当前代码一致（2026-11-25 口径）。API 面见 `docs/api.md`；部署与存储运维见 `docs/deployment.md`；冻结契约（stats 五键 / MCP wire / 零漂移铁则）条款权威在 `docs/frozen-contracts.md`；过程产出记录（历史 spec）在 `docs/specs/`。「为什么」的逐项裁决在 `.superpowers/sdd/<plan>/progress.md`。
 >
-> **快速数字**：6 crate + 1 集成目录；13 张核心表（含边表与实体图谱两表；另有向量存储与 PG 侧 bm25 索引在核心表外，migrations v1..v14）；REST 30 route 项（36 个 method handler）+ 22 UI 路由 + MCP 5 工具；CLI 15 个顶层子命令（config 另含 3 个子命令）；dream 十 pass（9 个 pass 函数 + encode 内挂 on-write 审计钩子）；图引擎适配层 3 实现（Relational / AGE / Neo4j）。
+> **快速数字**：6 crate + 1 集成目录；15 张核心表（含边表、实体图谱两表与 M48 成员/档位两表；另有向量存储与 PG 侧 bm25 索引在核心表外，migrations v1..v15）；REST 35 route 项（43 个 method handler）+ 26 UI 路由 + MCP 5 工具；CLI 17 个顶层子命令（config 另含 3 个子命令）；dream 十 pass（9 个 pass 函数 + encode 内挂 on-write 审计钩子）；图引擎适配层 3 实现（Relational / AGE / Neo4j）。
 
 ---
 
@@ -29,7 +29,7 @@ lingtai/
 ├── crates/
 │   ├── lingtai-core     # 存储抽象 + 领域内核（无 axum 依赖面）
 │   │   ├── backend.rs   #   StoreBackend async trait（23+ 方法）+ TimeRange/ScopeSel/Role 等
-│   │   ├── sqlite.rs    #   rusqlite + on_blocking_pool；PRAGMA user_version 迁移账（v1..v14）
+│   │   ├── sqlite.rs    #   rusqlite + on_blocking_pool；PRAGMA user_version 迁移账（v1..v15）
 │   │   ├── pg.rs        #   sqlx（无宏）；schema_migrations 迁移账；pgvector HNSW
 │   │   │                #   + pg_search BM25（pdb.jieba/预分词数组查询/TopK 下推
 │   │   │                #   + Rust tiebreak；tantivy 逃生舱同文件分叉）
@@ -62,7 +62,7 @@ lingtai/
 │   ├── lingtai-serve    # axum：REST + /mcp streamable-http + 零 JS UI + auth +
 │   │                    #   备份调度 + dream_sched（十 pass）/ ingest_sched（增量采集）
 │   │                    #   + governance + l0
-│   └── lingtai-cli      # lingtai 二进制（15 顶层子命令 + config 3 子命令）
+│   └── lingtai-cli      # lingtai 二进制（17 顶层子命令 + config 3 子命令）
 ├── integrations/claude-code/   # hooks：session-start / session-end / precompact
 │                               #   + settings.example.json + CLAUDE-memory.md
 ├── environments/pg17-all/      # 测试容器 compose（PG17 三合一 age+pg_search+vector）
@@ -94,7 +94,7 @@ serve 缺省端口 **8420**；local 网关 **8421**。watch 的 `interval_secs` 
 
 ## 3. 数据模型
 
-### 3.1 十三张核心表（SQLite DDL 权威形态，PG 同形）
+### 3.1 十五张核心表（SQLite DDL 权威形态，PG 同形）
 
 ```sql
 memories (
@@ -200,11 +200,23 @@ entity_relations (                -- v14：实体图谱有向边（三元组）
   -- 有向不折叠方向（与 memory_edges 相左：关系语义携带方向载荷）；
   -- + idx_entity_relations_dst(dst_id) 邻接双向发现
 );
+team_members (                    -- v15：团队成员（成员实体，M48）
+  team TEXT NOT NULL,             -- 全形两段根 `team:<name>`（与 project_team.team 同形）
+  "user" TEXT NOT NULL,           -- users 表用户名
+  role TEXT NOT NULL CHECK (role IN ('reader','writer','admin')),
+  created_at TEXT NOT NULL, modified_at TEXT NOT NULL,
+  PRIMARY KEY (team, "user")      -- + idx_team_members_user("user")（取本人成员快照）
+);
+scope_meta (                      -- v15：共享 scope 根档位（库开放度，M48）
+  scope TEXT PRIMARY KEY,         -- 两段根：team:<name> / project:<slug>（personal:* 拒绝）
+  visibility TEXT NOT NULL CHECK (visibility IN ('private','internal')),
+  created_at TEXT NOT NULL, modified_at TEXT NOT NULL
+);
 ```
 
 向量存储（不在核心表内）：SQLite 侧 `mem_vec` vec0 虚表（v5 迁移建，维度=open 时锁定的 DEFAULT_DIMS=1024，bge-m3 口径）；PG 侧 `memory_vectors`（v4）+ HNSW 索引。PG 侧另有全文索引（v9，pg_search 专属）：`idx_memories_bm25 ON memories USING bm25 ((id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba), type, scope, status, created_at)`——`id::pdb.literal` 为 tiebreaker，过滤列一次配齐（paradedb 每表仅一个 bm25 索引）；tantivy 逃生舱模式跳过 DDL 但版本账照记 9（中途切 pg_search 由 connect 自愈补建）。
 
-### 3.2 迁移账 v1..v14
+### 3.2 迁移账 v1..v15
 
 | 版本 | 内容 |
 |---|---|
@@ -222,8 +234,9 @@ entity_relations (                -- v14：实体图谱有向边（三元组）
 | v12 | project_team 归属表（项目→团队映射，promote L2 解析源） |
 | v13 | handoffs 交接单表 + 收/发件箱双索引（跨用户会话交接通道） |
 | v14 | entities + entity_relations 实体图谱两表（有向三元组 + 溯源） |
+| v15 | team_members 成员实体 + scope_meta 档位（M48；成员子树继承 + GitLab 式天花板） |
 
-SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手写迁移）。**自愈教义**：connect/open 时版本账 ≥N 而表/列/索引缺失 → info 日志 + 单事务幂等补建（数据不恢复）：v6/v7/v11/v13/v14 表探针缺失即建表+索引同事务重放（v8 users 空表由 bootstrap 超管重建账号；v11 边表空后由 link pass 重扫重建；v13 交接单不恢复——活跃单丢失即放行失效，受赠人重新要单）；v9 pg_search 形态校验 `idx_memories_bm25` 缺失即重建（BM25 通道硬依赖；tantivy 逃生舱不探测）；v10 列探针见 owner 列缺失或两索引任缺即单事务重放（列缺才 ALTER、索引恒跑，防"半愈"态）。前向守卫：user_version > SCHEMA_VERSION 拒绝打开。
+SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手写迁移）。**自愈教义**：connect/open 时版本账 ≥N 而表/列/索引缺失 → info 日志 + 单事务幂等补建（数据不恢复）：v6/v7/v11/v13/v14/v15 表探针缺失即建表+索引同事务重放（v8 users 空表由 bootstrap 超管重建账号；v11 边表空后由 link pass 重扫重建；v13 交接单不恢复——活跃单丢失即放行失效，受赠人重新要单；v15 成员行/档位行丢失不恢复——重授 / 回缺省 internal，档位行丢失回落 internal 是向开放方向回退，属可接受的自愈语义）；v9 pg_search 形态校验 `idx_memories_bm25` 缺失即重建（BM25 通道硬依赖；tantivy 逃生舱不探测）；v10 列探针见 owner 列缺失或两索引任缺即单事务重放（列缺才 ALTER、索引恒跑，防"半愈"态）。前向守卫：user_version > SCHEMA_VERSION 拒绝打开。
 
 ### 3.3 记忆状态机与生命周期
 
@@ -250,26 +263,65 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 - 其它（`project:<x>` 等）：同 team 语义。
 - 超管（users 表 `is_admin` 行 / bootstrap auth_token 的 "default"）旁路一切 scope ACL。
 - **第三段项目子 scope**：`team:<组>:<项目>` / `personal:<owner>:<项目>`——`validate` 的 split_once 天然放行（零机制改动），检索面用尾星前缀语法按段过滤子树（`?scope=personal:alice*`）。产侧打标：encode prompt 判（可选 `project` 字段，slug 形态，判断不出省略不虚构）+ upgrade 继承簇成员第三段（多成员取字典序最小）；消费侧 gen agents-md 按 project 分组小节。**可见性/权限判主归首段 owner**（`personal:bob2` 非子 scope——冒号定界），SQL 谓词与内存版同口径。**ACL 精确口径**：ACL 行不继承子树——持 `personal:alice` base 行者对 `personal:alice:lingtai` 子树仍不可见（scope_acl 精确等值命中，fail-closed）；分享子树是显式 `set_acl(personal:xxx:proj)` 动作（自动继承会把授权静默扩散到未来所有 project 子树）。
+- **共享根档位（scope_meta，M48）**：共享 scope 的两段根（`team:<name>` / `project:<slug>`）持开放度档位 `private | internal`，**缺行 = internal 缺省**（= 现状零漂移）。档位收紧"非成员已认证用户"的读兜底——private 根子树对非成员不可见（表达为空集而非 403），internal 根照旧认证 reader 默认。**三段子跟随根**：`team:<组>:<项目>` 子 scope 不持独立档位，可见性判主 = 所属两段根的档位。**成员子树继承**（team_members）：成员行 `(team:<name>, user, role)` 使该根子树对成员可见（继承语义从成员关系来）——**显式行 > 成员行 > 档位**：private 根上的成员与显式 ACL 行照常可见（有意授权保留开缝，fail-closed 例外语义不变）。**personal:* 拒设档位**（写入面 400）——personal 私有语义独立，不入档位面。根名走 username 同款白名单 `^[a-z0-9][a-z0-9_-]{0,31}$`（无冒号 = 保证两段根；`_` 合法——子树匹配走 substr 字节序等值非 LIKE，通配符语义不适用）。
 
 ### 4.2 行级过滤谓词（跨库读收口）
 
-列表/检索在 SQL 层注入（SQLite LIKE / PG 等价）：
+列表/检索在 SQL 层注入（两后端同款形态；子树匹配走 **substr 字节序等值**而非 LIKE——`_` 是 LIKE 单字符通配符且白名单合法（`a_b`），`LIKE 'team:foo_bar:%'` 会过匹配 `team:fooXbar` 子树；substr 等值逐字节，通配符语义不适用，与 personal 通道 M10-B 同口径）：
 
 ```sql
-(scope NOT LIKE 'personal:%'
- OR scope = :me
- OR scope IN (SELECT scope FROM scope_acl WHERE "user" = :me))
+(scope = :personal_me                                            -- ① personal 精确/子树（M32 三段归首段）
+ OR (substr(scope, 1, length(:personal_me)) = :personal_me
+     AND substr(scope, length(:personal_me) + 1, 1) = ':')
+ OR scope IN (SELECT scope FROM scope_acl WHERE "user" = :me)    -- ② 显式 ACL 行（行 > 档位）
+ OR EXISTS (SELECT 1 FROM team_members t WHERE t."user" = :me    -- ③ 成员通道（M48）
+            AND (scope = t.team
+                 OR (substr(scope, 1, length(t.team)) = t.team
+                     AND substr(scope, length(t.team) + 1, 1) = ':')))
+ OR (substr(scope, 1, 9) <> 'personal:'                          -- ④ 非 personal 兜底
+     AND NOT EXISTS (SELECT 1 FROM scope_meta m                  --    private 收紧（M48）
+                     WHERE m.visibility = 'private'
+                       AND (memories.scope = m.scope
+                            OR (substr(memories.scope, 1, length(m.scope)) = m.scope
+                                AND substr(memories.scope, length(m.scope) + 1, 1) = ':')))))
 ```
 
-要点：超管跳过；无鉴权模式跳过（=现状全可见）；**显式 ACL 行覆盖 personal 默认**（IN 子句即覆盖路径）；SQLite 的 LIKE 对 ASCII 默认大小写不敏感——因此用 `substr(scope,1,:n)=:p` 字节精确比较规避陷阱。hybrid 检索两路（BM25/knn）over-fetch 后在融合前用同语义内存谓词过滤。
+要点：超管跳过；无鉴权模式跳过（= 现状全可见）；四通道判定树——① personal 首段判主或显式行（M32 不变）② 显式 ACL 行精确命中可见（**行 > 档位**，R-M9-6 保留）③ 成员根精确 ∪ 冒号子树（M48）④ 非 personal scope 落 private 根集合 → 不可见（档位收紧，M48），否则可见（internal 兜底 = 现状）。隔离表达为**不可见（空集）而非 403**（403 只在写 face 与管理面）。hybrid 检索两路（BM25/knn）over-fetch 后在融合前用同语义内存谓词过滤（`ScopeView::is_visible` 与 SQL 版同构判定；SQL/内存两表达 × sqlite/pg 两后端参数化测试锁定四路等价）。
 
 ### 4.3 scope 前缀语法
 
 `?scope=team:eng*` 尾星 = 前缀递归（命中 `team:eng`、`team:engops`...）；无尾星 = 精确等值。空星/纯星 → 400。REST 列表/检索、MCP `mem_search` 的 scope 参数同语法（值内语法，不动 wire）。
 
-### 4.4 ACL 管理
+### 4.4 ACL 与管理面
 
 `/api/acl`（GET 列表 / PUT·DELETE `/api/acl/{scope}`）**仅超管**（v1 简化裁定）。UI `/acl` 页同权。
+
+M48 管理面（全 additive，全超管，与 /api/acl、/api/users 同口径；无鉴权信任态放行同既有管理面）：
+
+| 端点 | 语义 |
+|---|---|
+| `GET /api/teams` | 团队根聚合（distinct：team_members 根 ∪ scope_meta 的 team: 根，升序），行 `{team, members, visibility}`（缺行 = internal） |
+| `GET /api/teams/{team}/members` | 成员列表（`(team, user)` 升序直传） |
+| `PUT /api/teams/{team}/members/{user}` body `{role}` | UPSERT 成员（首个成员隐式建团；200 回读行 DTO；写侧白名单收口：team 根名与 user 名走 username 白名单同口径） |
+| `DELETE /api/teams/{team}/members/{user}` | 删行（幂等 204） |
+| `GET /api/scope-meta` | 全量档位行（scope 升序直传） |
+| `PUT /api/scope-meta/{scope}` body `{visibility}` | 设档（200 回 `{scope, visibility}`；天花板校验见下，违例 409） |
+| `DELETE /api/scope-meta/{scope}` | 删行 = 回缺省 internal（幂等 204；project 侧视同调档 internal 校验） |
+| `PUT /api/project-team/{project}`（M44 既有挂点） | 挂/改映射（天花板收口点 3） |
+
+- **权限门**：两个 403 face——`"teams"`（成员面）/ `"scope-meta"`（档位面），`management_denied` 底座复用，403 形状同源（`{"error":"forbidden for scope <face> as admin"}`）。
+- **天花板四收口（GitLab 式单调，R-M48-4）**：不变式 = 经 project_team 映射的 project 档位 **≤** 所属 team 档位（开放度偏序 internal > private）。**两侧写入都校验**，违规 **409** + 响应体列违例明细，**不级联、不静默改写**：
+
+| # | 写入点 | 校验 |
+|---|---|---|
+| 1 | `PUT /api/scope-meta/project:x` 调档 | 查映射 team，目标档位比 team 更开放 → 409（点名映射） |
+| 2 | `PUT /api/scope-meta/team:eng` 收紧 private | 反查映射到该 team 的 project，存在更开放（internal）行 → 409（列须先收紧清单） |
+| 3 | `PUT /api/project-team/{project}` 挂新映射 | 目标 team private 且该 project 档位更开放 → 409 |
+| 4 | `DELETE /api/scope-meta/project:x`（回缺省 internal） | **视同调档 internal 校验**——删除使库面回落缺省，同为可能破坏不变式的写入点（team 侧删除免——回落 internal 恒不违例） |
+
+- 409 形状：`{"error": "ceiling violation: project visibility must not exceed mapped team (spec §4)", "violations": [{"project": "<slug>", "team": "team:<name>"}, ...]}`。边界：无映射 project 无天花板自由设档；personal:* 拒设（400）；显式 ACL 行 > 档位；promote 链上 internal → private 是收紧方向恒合法（倒挂态从根上不可出现）。
+- **UI（零 JS）**：`/teams` 页——成员名册 + 档位设置表单 + 天花板 409 明细展示；三个 form 写路径与 REST 同套校验（绕过面收口），303 PRG。
+- **审计事件族**：`team.member_added` / `team.member_removed` / `team.member_role_changed` / `scope_meta.visibility_changed`（payload 最小化：target team/user/visibility；失败仅 warn 不阻断主操作）；project_team 事件沿用 `project.team.set`。`/api/stats` 冻结五键零触碰（新 kind 只经 events/events_tail 回放）。
 
 ## 5. 认证（三形态，逐级增强，向后兼容）
 
@@ -327,7 +379,7 @@ query ──┬─> BM25 分路（单一接线点 Lingtai::bm25_channel）──
 ```
 
 - **BM25 分路（单一接线点）**：`StoreBackend` 增 `bm25_native() -> bool` 与 `bm25_search(query_tokens, filter, cap)`——**None = 无内置通道，门面回落本地 tantivy**（sqlite 恒 false / PG 逃生舱）；**Some = 后端承担**（pg_search 形态）；**Err = 错误通道**，SQL 失败原样上抛 fail-closed，不吞错降级。查询串先经 `Indexer::tokenize_query` 预分词（与索引侧 jieba-rs 同源）；pg_search 侧预融合过滤（status/scope 尾星/type/created_at/行级 ACL）全部 SQL WHERE 下推；空 token 数组 = 0 命中；pg_search 形态下 tantivy 写入全部跳过，dream 相似检索改道 `Lingtai::bm25_search`。**跨后端等价口径（集合级）**：同数据同查询命中 id 集合等价；BM25 分数与排序不要求逐位一致（RRF 只取 rank）。pg_search 形态无高亮，snippet 回落 `excerpt_plain`（正文前 100 字）。
-- **over-fetch CAP** = `min(200, max(recall, 3×limit))`（recall = 两路召回槽位，`[search] hybrid_recall` 缺省 30；无过滤分支裸槽位）：scope/时间过滤在途时两路扩窗，过滤在融合前做，截断语义与行级收口教义一致。
+- **over-fetch CAP** = `min(200, max(recall, 3×limit))`（recall = 两路召回槽位，`[search] hybrid_recall` 缺省 30；无过滤分支裸槽位）：scope/时间过滤在途时两路扩窗，过滤在融合前做，截断语义与行级收口教义一致。M48 起 **private 根在飞**（scope_meta 存在 private 行）时可见性谓词视同"过滤在飞"，两路（融合路 + 纯 BM25 降级路）窗口按同款倍数/上限加宽补偿——private 覆盖语料占比越小窗口越宽，补到 limit 满为准（与 M13 既有 view 触发面恒等并入：view 在场本就触发，行为零新增）。**deferred（R-M48-5）**：tantivy 组合下推（请求时从快照组合布尔过滤推进索引查询，与 pg_search SQL 下推架构对称，零物化）是后续优化路径——触发条件：private 部署占比高到扩窗不够用时立项。
 - 降级：无 `[llm.embedding]` → 纯 BM25；无 reranker → 不精排；向量维度须与模型一致（`dims` 缺省 1024）。
 - **explain**：`/api/search?explain=1` 每条命中附 `{bm25_rank?, vec_rank?, rrf, recency_boost?, confidence_w, final}`（降级路缺哪路字段就缺失；恒等式测试锁定）。REST-only 可选参数。
 -**检索图路——已废弃**（2026-11-25）：真实语料 A/B 判负（MRR -19.4%，0.1/0.3 同伤与权重无关——第三路 RRF 本身污染排序；link 边是同主题弱共识非同 gold 等价）。`graph_weight`/`edge_weight_floor`/`rrf_add_road`/explain `graph_rank` 已移除；spec §12.17/12.18 废止。边层保留（memory_edges、link pass、`/api/graph`、AGE/Neo4j 投影）——图路从不独占的共享设施。
@@ -369,7 +421,7 @@ query ──┬─> BM25 分路（单一接线点 Lingtai::bm25_channel）──
 | **decay** | 软衰减：`decay_soft_days=90` 未访问 → confidence ×0.9（地板 0.1）；硬提议：`decay_hard_days=180` 且 confidence<0.2 → conflict 提议人工裁决（**永不自动归档**——全系统唯一 DELETE 类人审口）；user/feedback 型豁免 | `decay_cursor` 水位；事件 payload 附 soft_decayed/hard_proposed 明细列表（各截断 100+溢出计数） |
 | **link** | memory↔memory 无向边生产（记忆边图谱面的边源——由 `/api/graph` 与图引擎投影消费）：两阶段——knn 规则候选（top_n=8、余弦 ≥sim_floor=0.35，可见行）→ `[llm.chat]` 在场 LLM 判 related/weight/reason，缺席/块失败/条目非法降级规则边（weight 恒 0.5、reason `rule:knn`）；无 embedder 整 pass skip；canonical 序 + `replace_edges` 触达端全换幂等；跨 scope 拒绝；事件 `dream.link` 逐 owner 一条 | `lk:o:<owner>` 逐 owner 水位（首扫全量）；**无向量屏障**——水位只推到首个无向量新记忆前（防 encode 同 tick 嵌入竞态永久跳过），屏障上方已处理行每轮重扫（运维：先 embed backfill——link pass 依赖向量） |
 | **entity**（第八位，link 后同轮） | 新 active 记忆逐条 LLM 抽「实体-谓词-实体」三元组 → 实体名规范化（大小写折叠）+ 已有实体优先复用合并落 entities/entity_relations（**每条关系带 source_memory_id 溯源**——Mem0 无此，lingtai 特色；有向三元组不折叠方向；scope 纪律同全库口径，跨 scope 不可见）。异步产图不阻 add 主路（Mem0 是 add 时同步抽——dream 异步形态与 encode/link 同哲学）；别名/模糊合并递延（起步精确匹配）。`[dream.entity_graph] enabled` 缺省 **false**（成本闸门——逐记忆一次 LLM 调用，读数后议缺省）；无 chat pass 内自 skip；事件 `dream.entity` | `ent:o:<owner>` 水位（首扫全量回填存量——水位零起）；同记忆重抽不重复建实体（UNIQUE(scope,name) 幂等合并） |
-| **promote**（第九位，entity 后同轮收尾） | **L1 personal→project 晋升 + L2 project→team 泛化（同轮紧随）**：近窗（`promote_scan=500`，无水位）active 三段 personal semantic/procedural 逐条「资格门（scope_acl `(project:<slug>, owner)` 行 writer\|admin 才可晋——reader 观察/无行不晋/超管旁路不获资格）→ 防重三路（`lt:promote:<id>` 指针 / `pv:<id>:<hash16>` 内容寻址否决 memo〔编辑救回〕/ 目标库 knn top-1 ≥ `promote_dedup_sim=0.6`）→ LLM 判 worth_sharing+confidence」：≥ `promote_confidence_floor=0.7` → `project:<slug>` 新条 **active**（逐字复制、confidence 0.5、`memories.approved` + on-write 对账钩子）；低置信 → **pending** 进 /review；!worth → `pv:` memo。L2：两段 project 候选经 **project_team 归属表（v12）**解析 team 目标（无映射跳过），等价簇只作判定信号**零写入**，org_level+confidence ≥ `generalize_confidence_floor=0.8`（比 L1 严）→ team scope active（sources = 候选+簇成员各一条 `lt:generalize:<id>`）；**双活铁则**：原件永不改动、删原件不级联（`mem_source` 可溯源）。事件 `dream.promote` 非全零轮一条 | 无水位（三路防重担幂等——chat 不可达整轮 Err 下轮重扫同窗不丢不重）；`pv:`/`gv:` 内容寻址 memo（title+body FNV-1a——原件编辑 hash 失配自动解锁重判）；单条 LLM 失败计数跳过（解析失败不写 memo）；**结构性零资格短路**：无任何 `project:` ≥Writer ACL 行且映射空 → 扫描前全零轮提前返回（缺省部署稳态安静） |
+| **promote**（第九位，entity 后同轮收尾） | **L1 personal→project 晋升 + L2 project→team 泛化（同轮紧随）**：近窗（`promote_scan=500`，无水位）active 三段 personal semantic/procedural 逐条「资格门（`is_member` 四参：scope_acl `(project:<slug>, owner)` 显式行 writer\|admin **或**成员默认 ≥Writer——M48 四参扩，成员默认子树资格；reader 观察/无行且无成员行不晋/超管旁路不获资格。成员默认通道当前生产消费方为零：L1 目标 `project:<slug>` 不落 team 子树故不命中，L2 相无资格门——M44 设计，授权载体 = project_team 映射管理面；纯函数测试锁定，属 R2/L4 前瞻基建）→ 防重三路（`lt:promote:<id>` 指针 / `pv:<id>:<hash16>` 内容寻址否决 memo〔编辑救回〕/ 目标库 knn top-1 ≥ `promote_dedup_sim=0.6`）→ LLM 判 worth_sharing+confidence」：≥ `promote_confidence_floor=0.7` → `project:<slug>` 新条 **active**（逐字复制、confidence 0.5、`memories.approved` + on-write 对账钩子）；低置信 → **pending** 进 /review；!worth → `pv:` memo。L2：两段 project 候选经 **project_team 归属表（v12）**解析 team 目标（无映射跳过），等价簇只作判定信号**零写入**，org_level+confidence ≥ `generalize_confidence_floor=0.8`（比 L1 严）→ team scope active（sources = 候选+簇成员各一条 `lt:generalize:<id>`）；**双活铁则**：原件永不改动、删原件不级联（`mem_source` 可溯源）。事件 `dream.promote` 非全零轮一条 | 无水位（三路防重担幂等——chat 不可达整轮 Err 下轮重扫同窗不丢不重）；`pv:`/`gv:` 内容寻址 memo（title+body FNV-1a——原件编辑 hash 失配自动解锁重判）；单条 LLM 失败计数跳过（解析失败不写 memo）；**结构性零资格短路**：无任何 `project:` ≥Writer ACL 行且映射空 → 扫描前全零轮提前返回（缺省部署稳态安静） |
 
 - `/api/stats` 的 dream 段恒五键（encode/audit/upgrade/merge/decay——accept-m7 冻结断言锁定），各取该 kind **最新一条**事件 payload——encode 级逐 owner 落多条事件后，该段显示**最近处理 owner** 的报告（调度层才消费聚合报告；payload additive `owner` 键标识归属，全量经 events_tail/events 表回放可见）；`dream.profile`、`dream.link`、`dream.entity`、`dream.promote` 经 events_tail 可见（stats 五键冻结不含）。
 - 关停开关：`[dream] profile = false` 跳过画像级；`audit_sample/upgrade_scan/merge_scan` 为 0 时对应级关闭；`[dream.link] top_n = 0` 关闭链接级；`promote = false` 或 `promote_scan = 0` 关闭晋升级；`[dream.entity_graph] enabled = false`（缺省）整体短路——重新启用从上次水位续扫不丢存量。三浮点键（promote_confidence_floor/generalize_confidence_floor/promote_dedup_sim）消费时钳 [0,1]，NaN 启动校验报错。

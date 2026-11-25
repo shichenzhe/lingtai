@@ -51,7 +51,7 @@ Integration assets live in `integrations/claude-code/` (three hook scripts + set
 2. **Hooks**: replace `/path/to` in the three hook commands with the actual path of this repository; optional env: `LINGTAI_USER` (index scope) / `LINGTAI_URL` / `LINGTAI_TOKEN` (credentials when serve runs with auth enabled).
 3. **Memory spec**: merge `CLAUDE-memory.md` into the project `CLAUDE.md` (iron rules such as retrieve-before-answer, and semantic memories requiring validation in two independent scenarios).
 
-Other MCP clients (Codex CLI / Cursor / Gemini CLI / ...): see **docs/integrations.md** for the client panorama and the two generic MCP connection forms (stdio gateway / http endpoint) — any MCP-capable client works.
+One-liner wiring for Claude Code / Codex / Cursor: `lingtai install claude-code|codex|cursor` (symmetric `lingtai uninstall`; what gets written → **docs/integrations.md** §4.6). Other MCP clients (Gemini CLI / ...): the client panorama and the two generic MCP connection forms (stdio gateway / http endpoint) are in **docs/integrations.md** — any MCP-capable client works.
 
 ## Documentation
 
@@ -61,7 +61,7 @@ Documentation authority order: the docs/ section (factual authority — the code
 |---|---|
 | README.md (this file) | Entry point: install / run / connect in three steps + feature overview + testing entry |
 | docs/architecture.md | Architecture panorama: five layers / data model / retrieval pipeline / dream ten passes / memory & entity graph / handoff / promotion / security governance / known boundaries |
-| docs/api.md | Full reference of all 30 REST routes + MCP wire + full table of 15 CLI subcommands + provenance pointer family |
+| docs/api.md | Full reference of all 35 REST routes + MCP wire + full table of 17 CLI subcommands + provenance pointer family |
 | docs/configuration.md | Full configuration reference (server / client / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]`) |
 | docs/deployment.md | Deployment topologies: SQLite / PG trio in three forms / single-writer guard / snapshot disaster recovery / graph engine |
 | docs/integrations.md | Client panorama (MCP access, two forms) + multi-Agent ingestion support matrix + Claude Code deep integration and hooks + watch / pull consumption surface |

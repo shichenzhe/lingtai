@@ -1,0 +1,1246 @@
+//! install/uninstall：一键接入 AI Agent 客户端。六个 writer 内核（codex
+//! TOML 段操作 / cursor JSON merge / claude-code 全套）+ `run` 编排（按目标
+//! 分发、打印动作行与"下一步"提示）；`execute` 为薄壳（解析 HOME 与当前
+//! 可执行文件路径后注入编排内核，单测用 tempdir 直调 `run`）。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+
+use crate::cli::args::InstallTarget;
+
+/// CLI 入口薄壳：解析真实用户主目录与当前可执行文件路径后调编排内核
+/// （home/exe 注入，编排逻辑可测）。
+pub fn execute(target: InstallTarget, uninstall: bool) -> Result<()> {
+    let home = dirs::home_dir().context("无法获取用户主目录")?;
+    let exe = std::env::current_exe().context("无法定位 lingtai 可执行文件")?;
+    run(&home, &exe, target, uninstall)
+}
+
+/// 编排内核（home/exe 注入，单测用 tempdir）：install 按目标调
+/// install_<target> 并逐行打印动作 + 尾部"下一步"提示；uninstall 调
+/// uninstall_<target>，动作行为空打印幂等无操作提示。
+pub(crate) fn run(
+    home: &Path,
+    exe_path: &Path,
+    target: InstallTarget,
+    uninstall: bool,
+) -> Result<()> {
+    let label = match target {
+        InstallTarget::ClaudeCode => "claude-code",
+        InstallTarget::Codex => "codex",
+        InstallTarget::Cursor => "cursor",
+    };
+    let lines = match (target, uninstall) {
+        (InstallTarget::ClaudeCode, false) => install_claude_code(home, exe_path)?,
+        (InstallTarget::Codex, false) => install_codex(home, exe_path)?,
+        (InstallTarget::Cursor, false) => install_cursor(home, exe_path)?,
+        (InstallTarget::ClaudeCode, true) => uninstall_claude_code(home)?,
+        (InstallTarget::Codex, true) => uninstall_codex(home)?,
+        (InstallTarget::Cursor, true) => uninstall_cursor(home)?,
+    };
+    if uninstall {
+        println!("已移除 {label} 接入:");
+    } else {
+        println!("已接入 {label}:");
+    }
+    if uninstall && lines.is_empty() {
+        println!("（无已安装内容，幂等无操作）");
+    } else {
+        for l in &lines {
+            println!("{l}");
+        }
+    }
+    if !uninstall {
+        println!("下一步:");
+        println!("  重启客户端生效；lingtai doctor 验证服务端连通。");
+        println!(
+            "  若尚未配置服务端地址: lingtai config init && lingtai config set server_url <serve 地址>"
+        );
+    }
+    Ok(())
+}
+
+const CODEX_SECTION_HEADER: &str = "[mcp_servers.lingtai]";
+
+fn codex_config_path(home: &Path) -> PathBuf {
+    home.join(".codex/config.toml")
+}
+
+fn cursor_mcp_path(home: &Path) -> PathBuf {
+    home.join(".cursor/mcp.json")
+}
+
+/// TOML 基本字符串转义：仅处理路径场景现实会出现的反斜杠与双引号（控制
+/// 字符不在此列），保证拼接出的 command 值恒为合法 TOML 字符串字面量。
+fn toml_escape_basic(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// 读文本文件；不存在返回空串（其余 IO 错误带路径上下文上抛）。
+fn read_or_empty(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("读取 {} 失败", path.display()))),
+    }
+}
+
+/// 确保父目录存在后写文本文件。
+fn write_text(path: &Path, text: &str) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("创建目录 {} 失败", dir.display()))?;
+    }
+    fs::write(path, text).with_context(|| format!("写入 {} 失败", path.display()))?;
+    Ok(())
+}
+
+/// 提取段头行的表名：兼容 `[表]` / `[[数组表]]` / 表名两侧空白 / 行尾注释
+/// （首个 `]` 之后只许空白或 `#` 注释）。非段头行（段体内以 `[` 起头的
+/// 续行、全行注释、`]` 后跟其他内容的畸形行）返回 None。
+fn section_header_name(line: &str) -> Option<&str> {
+    let t = line.trim();
+    if !t.starts_with('[') {
+        return None;
+    }
+    let end = t.rfind(']')?;
+    // `]` 之后除空白外只认行尾注释，如 `[seg]  # 说明`
+    let tail = t[end + 1..].trim();
+    if !tail.is_empty() && !tail.starts_with('#') {
+        return None;
+    }
+    let inner = &t[..=end];
+    let inner = inner.strip_prefix('[')?.strip_suffix(']')?;
+    // 兼容数组表 [[name]]：再剥一层
+    let inner = inner.strip_prefix('[').unwrap_or(inner);
+    let inner = inner.strip_suffix(']').unwrap_or(inner);
+    let name = inner.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some(name)
+}
+
+/// name 是否为 base 段的子表段头（形如 `base.xxx`；`base` 本身与前缀近似
+/// 名如 `base2` 均不算）。
+fn is_subtable_name(name: &str, base: &str) -> bool {
+    name.strip_prefix(base)
+        .is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// 定位 TOML 文件中某段头行的字节范围 [段头行起, 下一非子表段头行首或 EOF)。
+/// 段头匹配 = `[` `]` 之间内容 trim 归一后比较（`[ mcp_servers.lingtai ]` 是
+/// TOML 合法写法——严格字面等值会误判段不存在而 append 重复段使 TOML 非法；
+/// 按段名归一比较，段名前缀近似如 `mcp_servers.lingtai2` 仍不会误命中）；
+/// 段体终点 = 段头行之后首个"非本段子表"的段头行行首字节偏移——本段子表
+/// `[header.xxx]` 属同段范围一并吞入（替换/删除须覆盖子表），或 text.len()。
+fn toml_section_span(text: &str, header: &str) -> Option<(usize, usize)> {
+    let base = section_header_name(header)?;
+    let mut offset = 0usize;
+    let mut start: Option<usize> = None;
+    // split_inclusive 保留 '\n'：字节偏移逐行累加，CRLF 与无尾换行天然兼容
+    for line in text.split_inclusive('\n') {
+        if let Some(s) = start {
+            if let Some(name) = section_header_name(line) {
+                if !is_subtable_name(name, base) {
+                    return Some((s, offset));
+                }
+            }
+        } else if section_header_name(line) == Some(base) {
+            start = Some(offset);
+        }
+        offset += line.len();
+    }
+    start.map(|s| (s, text.len()))
+}
+
+/// 写 ~/.codex/config.toml 的 [mcp_servers.lingtai] 段（文本级：文件存在
+/// 则替换同段（含子表范围），否则追加；文件不存在则新建）。返回动作描述行。
+pub(crate) fn install_codex(home: &Path, exe_path: &Path) -> Result<Vec<String>> {
+    let path = codex_config_path(home);
+    let existing = read_or_empty(&path)?;
+    let section = format!(
+        "{}\ncommand = \"{}\"\nargs = [\"local\"]\n",
+        CODEX_SECTION_HEADER,
+        toml_escape_basic(&exe_path.display().to_string())
+    );
+    let new_text = match toml_section_span(&existing, CODEX_SECTION_HEADER) {
+        // 同段已存在：整体替换（含子表）；段体终点前的空行已随 span 一并
+        // 移除，与下一段之间补回恰好一个空行
+        Some((start, end)) => {
+            let mut text = String::with_capacity(existing.len() + section.len() + 1);
+            text.push_str(&existing[..start]);
+            text.push_str(&section);
+            if end < existing.len() {
+                text.push('\n');
+            }
+            text.push_str(&existing[end..]);
+            text
+        }
+        // 同段不存在：尾部空行归一为恰好一个空行作段间分隔后追加（空文件不补）
+        None => {
+            let mut text = existing;
+            while text.ends_with("\n\n") {
+                text.pop();
+            }
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&section);
+            text
+        }
+    };
+    write_text(&path, &new_text)?;
+    Ok(vec![format!(
+        "  ✓ MCP 注册 → {} ([mcp_servers.lingtai], stdio: lingtai local)",
+        path.display()
+    )])
+}
+
+/// 写 ~/.cursor/mcp.json 的 mcpServers.lingtai（JSON merge；不存在则新建
+/// {"mcpServers":{...}}）。返回动作描述行。
+pub(crate) fn install_cursor(home: &Path, exe_path: &Path) -> Result<Vec<String>> {
+    let path = cursor_mcp_path(home);
+    let mut v: serde_json::Value = match fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str(&raw).with_context(|| {
+            format!(
+                "解析 {} 失败（JSON 损坏，请手工修复后重试）",
+                path.display()
+            )
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => {
+            return Err(anyhow::Error::new(e).context(format!("读取 {} 失败", path.display())));
+        }
+    };
+    // merge 只认对象形态：顶层或 mcpServers 非对象时拒绝写入（防静默破坏）
+    if !v.is_object() {
+        bail!("{} 顶层不是 JSON 对象，拒绝 merge 写入", path.display());
+    }
+    if !v.get("mcpServers").is_none_or(|s| s.is_object()) {
+        bail!(
+            "{} 的 mcpServers 不是 JSON 对象，拒绝 merge 写入",
+            path.display()
+        );
+    }
+    v["mcpServers"]["lingtai"] = serde_json::json!({
+        "command": exe_path.display().to_string(),
+        "args": ["local"],
+    });
+    let mut out = serde_json::to_string_pretty(&v)
+        .with_context(|| format!("序列化 {} 失败", path.display()))?;
+    out.push('\n');
+    write_text(&path, &out)?;
+    Ok(vec![format!(
+        "  ✓ MCP 注册 → {} (mcpServers.lingtai, stdio: lingtai local)",
+        path.display()
+    )])
+}
+
+/// 删 ~/.codex/config.toml 的 [mcp_servers.lingtai] 段（含子表；段不存在
+/// = 幂等无操作，不重写文件）。返回动作描述行。
+pub(crate) fn uninstall_codex(home: &Path) -> Result<Vec<String>> {
+    let path = codex_config_path(home);
+    let existing = read_or_empty(&path)?;
+    let Some((start, end)) = toml_section_span(&existing, CODEX_SECTION_HEADER) else {
+        return Ok(vec![]);
+    };
+    let mut new_text = String::with_capacity(existing.len());
+    new_text.push_str(&existing[..start]);
+    new_text.push_str(&existing[end..]);
+    // 段尾紧随的空行已随 span 吞掉；段头前的分隔空行若成了文件尾残留，
+    // 收口为单换行（防 install/uninstall 反复循环时空行累积）
+    while new_text.ends_with("\n\n") {
+        new_text.pop();
+    }
+    write_text(&path, &new_text)?;
+    Ok(vec![format!(
+        "  − MCP 注销 ← {} ([mcp_servers.lingtai])",
+        path.display()
+    )])
+}
+
+/// 删 ~/.cursor/mcp.json 的 mcpServers.lingtai 键（键不存在 = 幂等无操作；
+/// mcpServers 删空后保留空对象）。返回动作描述行。
+pub(crate) fn uninstall_cursor(home: &Path) -> Result<Vec<String>> {
+    let path = cursor_mcp_path(home);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => {
+            return Err(anyhow::Error::new(e).context(format!("读取 {} 失败", path.display())));
+        }
+    };
+    let mut v: serde_json::Value = serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "解析 {} 失败（JSON 损坏，请手工修复后重试）",
+            path.display()
+        )
+    })?;
+    // 仅删键不删容器：mcpServers 删空后保留空对象
+    let removed = v
+        .get_mut("mcpServers")
+        .and_then(serde_json::Value::as_object_mut)
+        .is_some_and(|servers| servers.remove("lingtai").is_some());
+    if !removed {
+        return Ok(vec![]); // 键不存在 = 幂等无操作（不重写文件）
+    }
+    let mut out = serde_json::to_string_pretty(&v)
+        .with_context(|| format!("序列化 {} 失败", path.display()))?;
+    out.push('\n');
+    write_text(&path, &out)?;
+    Ok(vec![format!(
+        "  − MCP 注销 ← {} (mcpServers.lingtai)",
+        path.display()
+    )])
+}
+
+// ---- claude-code：hooks 内嵌 + MCP/hooks 配置 merge + 记忆规范段 ----
+
+const HOOK_SESSION_START: &str =
+    include_str!("../../../../../integrations/claude-code/hooks/session-start.sh");
+const HOOK_SESSION_END: &str =
+    include_str!("../../../../../integrations/claude-code/hooks/session-end.sh");
+const HOOK_PRECOMPACT: &str =
+    include_str!("../../../../../integrations/claude-code/hooks/precompact.sh");
+const MEMORY_SPEC: &str = include_str!("../../../../../integrations/claude-code/CLAUDE-memory.md");
+const MEMORY_SPEC_MARKER_START: &str = "<!-- lingtai:memory-spec -->";
+const MEMORY_SPEC_MARKER_END: &str = "<!-- /lingtai:memory-spec -->";
+
+/// hooks 三脚本：(文件名, 内嵌源)。install 逐字节落盘。
+const CLAUDE_HOOK_SCRIPTS: [(&str, &str); 3] = [
+    ("session-start.sh", HOOK_SESSION_START),
+    ("session-end.sh", HOOK_SESSION_END),
+    ("precompact.sh", HOOK_PRECOMPACT),
+];
+
+/// hooks settings.json 三事件：(事件键, 脚本名, matcher)。install 注入与
+/// uninstall 过滤共用此表，保证两侧动的是同一组事件键。
+const CLAUDE_HOOK_EVENTS: [(&str, &str, Option<&str>); 3] = [
+    ("SessionStart", "session-start.sh", None),
+    ("SessionEnd", "session-end.sh", None),
+    ("PreCompact", "precompact.sh", Some("manual|auto")),
+];
+
+fn claude_json_path(home: &Path) -> PathBuf {
+    home.join(".claude.json")
+}
+
+fn claude_settings_path(home: &Path) -> PathBuf {
+    home.join(".claude/settings.json")
+}
+
+fn claude_md_path(home: &Path) -> PathBuf {
+    home.join(".claude/CLAUDE.md")
+}
+
+fn claude_hooks_dir(home: &Path) -> PathBuf {
+    home.join(".lingtai/hooks")
+}
+
+/// 谓词用路径前缀：hooks 目录串 + 尾随分隔符。install merge 与 uninstall
+/// 过滤经此同源构造，避免两侧手拼漂移；尾随 `/` 保证不误伤同名前缀目录
+/// （如用户自建 `.lingtai/hooks2/`）。
+fn claude_hooks_prefix(home: &Path) -> String {
+    format!("{}/", claude_hooks_dir(home).display())
+}
+
+/// 单条内层 hook 是否为我们的条目：取 command，剥掉可选的 `bash ` 前缀后
+/// 比对路径部分是否以 `<hooks_dir>/` 开头（前缀含尾随分隔符，见
+/// claude_hooks_prefix）。我们写入的 command 形如 `bash <hooks_dir>/<脚本>.sh`，
+/// 若按整条 command 串做前缀比对则永不命中（幂等与卸载全失效），故谓词
+/// 作用在剥离解释器前缀后的路径段上。install 的 merge 与 uninstall 的过滤
+/// 共用此谓词（同源，两侧判定一致）。
+fn hook_command_is_ours(hook: &serde_json::Value, hooks_dir_prefix: &str) -> bool {
+    hook.get("command")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|cmd| {
+            cmd.strip_prefix("bash ")
+                .unwrap_or(cmd)
+                .starts_with(hooks_dir_prefix)
+        })
+}
+
+/// 就地剥离 wrapper 数组中各 wrapper 内层的我们的条目；剥空的 wrapper 整个
+/// 丢弃，非空 wrapper 保留（用户条目与 matcher 等外围字段原样）。返回是否
+/// 有改动。install merge 与 uninstall 过滤共用。
+fn strip_ours_from_hook_wrappers(arr: &mut Vec<serde_json::Value>, hooks_dir_prefix: &str) -> bool {
+    let mut changed = false;
+    arr.retain_mut(|wrapper| {
+        let Some(inner) = wrapper.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
+            return true; // 无内层 hooks 数组的 wrapper 与我们无关，原样保留
+        };
+        let before = inner.len();
+        inner.retain(|h| !hook_command_is_ours(h, hooks_dir_prefix));
+        changed |= inner.len() != before;
+        !inner.is_empty() // 剥空 = 纯我们的 wrapper，整个丢弃
+    });
+    changed
+}
+
+/// 在 text[start..] 中定位结束标记；缺失则报"标记段未闭合"错（带文件路径
+/// 上下文）——静默跳过会让 install 追加双段、uninstall 永不收敛。
+fn find_marker_end(text: &str, start: usize, path: &Path) -> Result<usize> {
+    text[start..]
+        .find(MEMORY_SPEC_MARKER_END)
+        .map(|rel| start + rel)
+        .with_context(|| {
+            format!(
+                "{} 的 {} 标记段未闭合（缺 {}），请手工修复后重试",
+                path.display(),
+                MEMORY_SPEC_MARKER_START,
+                MEMORY_SPEC_MARKER_END
+            )
+        })
+}
+
+/// 删除 text 中全部完整 marker 段（起至结束标记止，含两 marker 行 + 段尾
+/// 紧随换行；删段后文件尾残留的分隔空行收口为单换行防装卸循环累积）。
+/// 存在未闭合起始标记时报错。返回 (新文本, 是否删过段)。install 的
+/// "清空旧段再追加一段"与 uninstall 的"删段"共用——install 恒收敛为恰一段，
+/// 不做逐段替换（多段旧文件会残留多段输出）。
+fn strip_marker_sections(text: &str, path: &Path) -> Result<(String, bool)> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut removed = false;
+    loop {
+        let Some(s) = rest.find(MEMORY_SPEC_MARKER_START) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..s]);
+        let e = find_marker_end(rest, s, path)?;
+        let mut e = e + MEMORY_SPEC_MARKER_END.len();
+        if rest[e..].starts_with('\n') {
+            e += 1; // 段尾紧随换行一并删除
+        }
+        rest = &rest[e..];
+        removed = true;
+    }
+    if removed {
+        while out.ends_with("\n\n") {
+            out.pop();
+        }
+    }
+    Ok((out, removed))
+}
+
+/// 写 hooks 三脚本到 ~/.lingtai/hooks/*.sh（0755，内容 = 仓库 integrations/
+/// claude-code/hooks/ 逐字节），注册 ~/.claude.json mcpServers.lingtai
+/// （stdio），merge ~/.claude/settings.json hooks 三段（幂等），替换
+/// ~/.claude/CLAUDE.md 的 marker 段。返回动作描述行。
+pub(crate) fn install_claude_code(home: &Path, exe_path: &Path) -> Result<Vec<String>> {
+    let mut lines = Vec::new();
+
+    // 1) hooks 三脚本逐字节落盘（unix 0755；非 unix 不设位）
+    let hooks_dir = claude_hooks_dir(home);
+    fs::create_dir_all(&hooks_dir)
+        .with_context(|| format!("创建目录 {} 失败", hooks_dir.display()))?;
+    for (name, src) in CLAUDE_HOOK_SCRIPTS {
+        let script_path = hooks_dir.join(name);
+        fs::write(&script_path, src)
+            .with_context(|| format!("写入 {} 失败", script_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
+                .with_context(|| format!("设置权限 {} 失败", script_path.display()))?;
+        }
+        lines.push(format!("  ✓ Hooks 脚本 → {}", script_path.display()));
+    }
+
+    // 2) ~/.claude.json：注册 mcpServers.lingtai（stdio）。此文件可能是
+    //    Claude Code 的巨大状态文件，只动这一个键，其余内容 round-trip 保留
+    let cj_path = claude_json_path(home);
+    let mut cj: serde_json::Value = match fs::read_to_string(&cj_path) {
+        Ok(raw) => serde_json::from_str(&raw).with_context(|| {
+            format!(
+                "解析 {} 失败（JSON 损坏，请手工修复后重试）",
+                cj_path.display()
+            )
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => {
+            return Err(anyhow::Error::new(e).context(format!("读取 {} 失败", cj_path.display())));
+        }
+    };
+    // merge 只认对象形态：顶层或 mcpServers 非对象时拒绝写入（防静默破坏）
+    if !cj.is_object() {
+        bail!("{} 顶层不是 JSON 对象，拒绝 merge 写入", cj_path.display());
+    }
+    if !cj.get("mcpServers").is_none_or(|s| s.is_object()) {
+        bail!(
+            "{} 的 mcpServers 不是 JSON 对象，拒绝 merge 写入",
+            cj_path.display()
+        );
+    }
+    cj["mcpServers"]["lingtai"] = serde_json::json!({
+        "command": exe_path.display().to_string(),
+        "args": ["local"],
+    });
+    let mut out = serde_json::to_string_pretty(&cj)
+        .with_context(|| format!("序列化 {} 失败", cj_path.display()))?;
+    out.push('\n');
+    write_text(&cj_path, &out)?;
+    lines.push(format!(
+        "  ✓ MCP 注册 → {} (mcpServers.lingtai, stdio: lingtai local)",
+        cj_path.display()
+    ));
+
+    // 3) ~/.claude/settings.json：hooks 三事件 merge——先剥同段内我们的旧
+    //    条目（剥空 wrapper 丢弃、用户条目保留）再追加我们的 wrapper，幂等
+    let sj_path = claude_settings_path(home);
+    let mut sj: serde_json::Value = match fs::read_to_string(&sj_path) {
+        Ok(raw) => serde_json::from_str(&raw).with_context(|| {
+            format!(
+                "解析 {} 失败（JSON 损坏，请手工修复后重试）",
+                sj_path.display()
+            )
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => {
+            return Err(anyhow::Error::new(e).context(format!("读取 {} 失败", sj_path.display())));
+        }
+    };
+    if !sj.is_object() {
+        bail!("{} 顶层不是 JSON 对象，拒绝 merge 写入", sj_path.display());
+    }
+    if !sj.get("hooks").is_none_or(|h| h.is_object()) {
+        bail!(
+            "{} 的 hooks 不是 JSON 对象，拒绝 merge 写入",
+            sj_path.display()
+        );
+    }
+    if sj.get("hooks").is_none() {
+        sj["hooks"] = serde_json::json!({});
+    }
+    let hooks_obj = sj.get_mut("hooks").unwrap().as_object_mut().unwrap();
+    let hooks_prefix = claude_hooks_prefix(home);
+    for (event, script, matcher) in CLAUDE_HOOK_EVENTS {
+        let command = format!("bash {}", hooks_dir.join(script).display());
+        let mut wrapper = serde_json::json!({
+            "hooks": [{ "type": "command", "command": command }],
+        });
+        if let Some(m) = matcher {
+            wrapper["matcher"] = serde_json::json!(m);
+        }
+        if hooks_obj.contains_key(event) {
+            let arr = hooks_obj
+                .get_mut(event)
+                .unwrap()
+                .as_array_mut()
+                .with_context(|| {
+                    format!(
+                        "{} 的 hooks.{event} 不是 JSON 数组，拒绝 merge 写入",
+                        sj_path.display()
+                    )
+                })?;
+            strip_ours_from_hook_wrappers(arr, &hooks_prefix);
+            arr.push(wrapper);
+        } else {
+            hooks_obj.insert(event.to_string(), serde_json::json!([wrapper]));
+        }
+    }
+    let mut out = serde_json::to_string_pretty(&sj)
+        .with_context(|| format!("序列化 {} 失败", sj_path.display()))?;
+    out.push('\n');
+    write_text(&sj_path, &out)?;
+    lines.push(format!(
+        "  ✓ Hooks 配置 → {} (SessionStart / SessionEnd / PreCompact merge)",
+        sj_path.display()
+    ));
+
+    // 4) ~/.claude/CLAUDE.md：marker 段收敛——含 marker 先清空全部旧段（未
+    //    闭合段报错），再统一走追加路径落恰一段（brief 公式
+    //    `\n{START}\n{SPEC}\n{END}\n`），幂等安装器语义 = 恒一段
+    let md_path = claude_md_path(home);
+    let existing = read_or_empty(&md_path)?;
+    let base = if existing.contains(MEMORY_SPEC_MARKER_START) {
+        strip_marker_sections(&existing, &md_path)?.0
+    } else {
+        existing
+    };
+    // 尾部空行归一为恰好一个空行作段间分隔后追加（空文件不补前导空行）
+    let mut new_md = base;
+    while new_md.ends_with("\n\n") {
+        new_md.pop();
+    }
+    if !new_md.is_empty() {
+        if !new_md.ends_with('\n') {
+            new_md.push('\n');
+        }
+        new_md.push('\n');
+    }
+    let block = format!("{MEMORY_SPEC_MARKER_START}\n{MEMORY_SPEC}\n{MEMORY_SPEC_MARKER_END}");
+    new_md.push_str(&block);
+    new_md.push('\n');
+    write_text(&md_path, &new_md)?;
+    lines.push(format!("  ✓ 记忆规范 → {} (marker 段)", md_path.display()));
+
+    Ok(lines)
+}
+
+/// 删 ~/.claude.json 的 mcpServers.lingtai 键。文件缺失/键缺失/mcpServers
+/// 非对象 = 幂等无操作（不重写文件）；JSON 解析失败报错带路径上下文。
+fn uninstall_claude_mcp(home: &Path) -> Result<Option<String>> {
+    let path = claude_json_path(home);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(anyhow::Error::new(e).context(format!("读取 {} 失败", path.display())));
+        }
+    };
+    let mut v: serde_json::Value = serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "解析 {} 失败（JSON 损坏，请手工修复后重试）",
+            path.display()
+        )
+    })?;
+    // 仅删键不删容器：mcpServers 删空后保留空对象
+    let removed = v
+        .get_mut("mcpServers")
+        .and_then(serde_json::Value::as_object_mut)
+        .is_some_and(|servers| servers.remove("lingtai").is_some());
+    if !removed {
+        return Ok(None);
+    }
+    let mut out = serde_json::to_string_pretty(&v)
+        .with_context(|| format!("序列化 {} 失败", path.display()))?;
+    out.push('\n');
+    write_text(&path, &out)?;
+    Ok(Some(format!(
+        "  − MCP 注销 ← {} (mcpServers.lingtai)",
+        path.display()
+    )))
+}
+
+/// 过滤 ~/.claude/settings.json hooks 三事件中我们的内层条目（与 install
+/// merge 同一谓词同源；剥空 wrapper 丢弃；过滤后空数组保留）。文件缺失/
+/// 无我们的条目 = 幂等无操作（不重写文件）。
+fn uninstall_claude_hooks_settings(home: &Path) -> Result<Option<String>> {
+    let path = claude_settings_path(home);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(anyhow::Error::new(e).context(format!("读取 {} 失败", path.display())));
+        }
+    };
+    let mut v: serde_json::Value = serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "解析 {} 失败（JSON 损坏，请手工修复后重试）",
+            path.display()
+        )
+    })?;
+    let hooks_prefix = claude_hooks_prefix(home);
+    let mut changed = false;
+    if let Some(events) = v.get_mut("hooks").and_then(|h| h.as_object_mut()) {
+        for (event, _, _) in CLAUDE_HOOK_EVENTS {
+            if let Some(arr) = events.get_mut(event).and_then(|x| x.as_array_mut()) {
+                changed |= strip_ours_from_hook_wrappers(arr, &hooks_prefix);
+            }
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    let mut out = serde_json::to_string_pretty(&v)
+        .with_context(|| format!("序列化 {} 失败", path.display()))?;
+    out.push('\n');
+    write_text(&path, &out)?;
+    Ok(Some(format!(
+        "  − Hooks 配置 ← {} (三事件中我们的条目已过滤)",
+        path.display()
+    )))
+}
+
+/// 删 ~/.claude/CLAUDE.md 的 marker 段（与 install 清空旧段共用
+/// strip_marker_sections：含段尾紧随换行；文件尾残留分隔空行收口为单换行）。
+/// 文件缺失/无 marker 段 = 幂等无操作（不重写文件）。
+fn uninstall_claude_md(home: &Path) -> Result<Option<String>> {
+    let path = claude_md_path(home);
+    let existing = read_or_empty(&path)?;
+    let (out, removed) = strip_marker_sections(&existing, &path)?;
+    if !removed {
+        return Ok(None);
+    }
+    write_text(&path, &out)?;
+    Ok(Some(format!(
+        "  − 记忆规范段 ← {} (marker 段已删除)",
+        path.display()
+    )))
+}
+
+/// 删 ~/.lingtai/hooks 目录（含三脚本）。不存在 = 幂等无操作。
+fn uninstall_claude_hooks_dir(home: &Path) -> Result<Option<String>> {
+    let dir = claude_hooks_dir(home);
+    match fs::remove_dir_all(&dir) {
+        Ok(()) => Ok(Some(format!("  − Hooks 脚本目录 ← {}", dir.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("删除 {} 失败", dir.display()))),
+    }
+}
+
+/// 对称移除：.claude.json mcpServers.lingtai 键、settings.json hooks 三段
+/// 中我们的条目、CLAUDE.md marker 段、~/.lingtai/hooks/ 目录。返回动作描述行。
+pub(crate) fn uninstall_claude_code(home: &Path) -> Result<Vec<String>> {
+    let mut lines = Vec::new();
+    for line in [
+        uninstall_claude_mcp(home)?,
+        uninstall_claude_hooks_settings(home)?,
+        uninstall_claude_md(home)?,
+        uninstall_claude_hooks_dir(home)?,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        lines.push(line);
+    }
+    Ok(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn td() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().to_path_buf();
+        (d, home)
+    }
+
+    const EXE: &str = "/usr/local/bin/lingtai";
+
+    // ---- codex：TOML 段操作 ----
+
+    #[test]
+    fn codex_install_creates_config_when_absent() {
+        let (_d, home) = td();
+        let lines = install_codex(&home, Path::new(EXE)).unwrap();
+        let text = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        assert!(text.contains(
+            "[mcp_servers.lingtai]\ncommand = \"/usr/local/bin/lingtai\"\nargs = [\"local\"]"
+        ));
+        assert!(!lines.is_empty());
+    }
+
+    #[test]
+    fn codex_install_appends_after_existing_sections_and_keeps_comments() {
+        let (_d, home) = td();
+        let p = home.join(".codex/config.toml");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(
+            &p,
+            "# 我的 codex 配置\nmodel = \"gpt-5\"\n\n[mcp_servers.other]\ncommand = \"foo\"\n",
+        )
+        .unwrap();
+        install_codex(&home, Path::new(EXE)).unwrap();
+        let text = fs::read_to_string(&p).unwrap();
+        // 既有内容逐字节保留
+        assert!(text.starts_with("# 我的 codex 配置\nmodel = \"gpt-5\""));
+        assert!(text.contains("[mcp_servers.other]\ncommand = \"foo\""));
+        assert!(text.contains("[mcp_servers.lingtai]\ncommand = \"/usr/local/bin/lingtai\""));
+    }
+
+    #[test]
+    fn codex_install_replaces_existing_lingtai_section_including_subtables() {
+        let (_d, home) = td();
+        let p = home.join(".codex/config.toml");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, "[mcp_servers.lingtai]\ncommand = \"old\"\nargs = [\"x\"]\n[mcp_servers.lingtai.env]\nFOO = \"1\"\n\n[mcp_servers.other]\ncommand = \"keep\"\n").unwrap();
+        install_codex(&home, Path::new(EXE)).unwrap();
+        let text = fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("old"), "旧段应被整体替换: {text}");
+        assert!(
+            !text.contains("[mcp_servers.lingtai.env]"),
+            "旧子表一并替换: {text}"
+        );
+        assert!(
+            text.contains("[mcp_servers.other]\ncommand = \"keep\""),
+            "其他段不动: {text}"
+        );
+        assert!(
+            text.matches("[mcp_servers.lingtai]\n").count() == 1,
+            "恰一段: {text}"
+        );
+    }
+
+    #[test]
+    fn codex_install_is_idempotent() {
+        let (_d, home) = td();
+        install_codex(&home, Path::new(EXE)).unwrap();
+        install_codex(&home, Path::new(EXE)).unwrap();
+        let text = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        assert!(text.matches("[mcp_servers.lingtai]").count() == 1);
+    }
+
+    #[test]
+    fn codex_uninstall_removes_section_and_is_idempotent() {
+        let (_d, home) = td();
+        install_codex(&home, Path::new(EXE)).unwrap();
+        let lines = uninstall_codex(&home).unwrap();
+        let text = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        assert!(!text.contains("mcp_servers.lingtai"), "段应删净: {text}");
+        assert!(!lines.is_empty());
+        // 再卸载 = 幂等无操作
+        uninstall_codex(&home).unwrap();
+        let text2 = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        assert_eq!(text, text2);
+    }
+
+    #[test]
+    fn codex_uninstall_keeps_other_sections() {
+        let (_d, home) = td();
+        let p = home.join(".codex/config.toml");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(
+            &p,
+            "[mcp_servers.lingtai]\ncommand = \"x\"\n\n[mcp_servers.other]\ncommand = \"keep\"\n",
+        )
+        .unwrap();
+        uninstall_codex(&home).unwrap();
+        let text = fs::read_to_string(&p).unwrap();
+        assert!(text.contains("[mcp_servers.other]\ncommand = \"keep\""));
+        assert!(!text.contains("lingtai"));
+    }
+
+    #[test]
+    fn codex_install_replaces_spaced_section_header() {
+        // 控制器裁定（Task 2 审查 parked 发现 6）：`[ mcp_servers.lingtai ]`
+        // 是 TOML 合法空格写法——段头匹配须按 `[` `]` 之间内容 trim 归一，
+        // 否则 install 误判段不存在而 append 重复段使 TOML 非法
+        let (_d, home) = td();
+        let p = home.join(".codex/config.toml");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(
+            &p,
+            "[ mcp_servers.lingtai ]\ncommand = \"old\"\n\n[mcp_servers.other]\ncommand = \"keep\"\n",
+        )
+        .unwrap();
+        install_codex(&home, Path::new(EXE)).unwrap();
+        let text = fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("old"), "带空格旧段应被整体替换: {text}");
+        assert!(
+            text.matches("mcp_servers.lingtai").count() == 1,
+            "恰一段（带空格段头被归一命中替换）: {text}"
+        );
+        assert!(
+            text.contains("[mcp_servers.other]\ncommand = \"keep\""),
+            "其他段不动: {text}"
+        );
+    }
+
+    // ---- cursor：JSON merge ----
+
+    #[test]
+    fn cursor_install_creates_mcp_json_when_absent() {
+        let (_d, home) = td();
+        install_cursor(&home, Path::new(EXE)).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".cursor/mcp.json")).unwrap())
+                .unwrap();
+        assert_eq!(v["mcpServers"]["lingtai"]["command"], EXE);
+        assert_eq!(v["mcpServers"]["lingtai"]["args"][0], "local");
+    }
+
+    #[test]
+    fn cursor_install_merges_keeps_existing_servers() {
+        let (_d, home) = td();
+        let p = home.join(".cursor/mcp.json");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, r#"{"mcpServers": {"other": {"command": "foo"}}}"#).unwrap();
+        install_cursor(&home, Path::new(EXE)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(
+            v["mcpServers"]["other"]["command"], "foo",
+            "既有 server 保留"
+        );
+        assert_eq!(v["mcpServers"]["lingtai"]["command"], EXE);
+    }
+
+    #[test]
+    fn cursor_uninstall_removes_key_and_is_idempotent() {
+        let (_d, home) = td();
+        install_cursor(&home, Path::new(EXE)).unwrap();
+        uninstall_cursor(&home).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".cursor/mcp.json")).unwrap())
+                .unwrap();
+        assert!(v["mcpServers"].get("lingtai").is_none());
+        // 再卸载幂等（文件不存在也不报错）
+        uninstall_cursor(&home).unwrap();
+    }
+
+    #[test]
+    fn cursor_uninstall_absent_file_is_noop() {
+        let (_d, home) = td();
+        uninstall_cursor(&home).unwrap(); // 不报错即幂等
+    }
+
+    // ---- claude-code：全套 ----
+
+    fn claude_hooks_paths(home: &Path) -> [PathBuf; 3] {
+        [
+            home.join(".lingtai/hooks/session-start.sh"),
+            home.join(".lingtai/hooks/session-end.sh"),
+            home.join(".lingtai/hooks/precompact.sh"),
+        ]
+    }
+
+    #[test]
+    fn claude_code_install_writes_hooks_mcp_settings_and_spec() {
+        let (_d, home) = td();
+        let lines = install_claude_code(&home, Path::new(EXE)).unwrap();
+        // hooks 三脚本逐字节 = 内嵌源，0755
+        for (p, src) in claude_hooks_paths(&home).iter().zip([
+            HOOK_SESSION_START,
+            HOOK_SESSION_END,
+            HOOK_PRECOMPACT,
+        ]) {
+            assert_eq!(fs::read_to_string(p).unwrap(), src);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(fs::metadata(p).unwrap().permissions().mode() & 0o777, 0o755);
+            }
+        }
+        // .claude.json mcpServers.lingtai（stdio）
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
+        assert_eq!(v["mcpServers"]["lingtai"]["command"], EXE);
+        assert_eq!(v["mcpServers"]["lingtai"]["args"][0], "local");
+        // settings.json hooks 三段
+        let s: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
+                .unwrap();
+        let cmd0 = s["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(cmd0.ends_with("/.lingtai/hooks/session-start.sh"), "{cmd0}");
+        assert!(s["hooks"]["PreCompact"][0]["matcher"] == "manual|auto");
+        // CLAUDE.md marker 段
+        let md = fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap();
+        assert!(md.contains(MEMORY_SPEC_MARKER_START) && md.contains(MEMORY_SPEC_MARKER_END));
+        assert!(md.contains("## LingTai 记忆规范"));
+        assert!(lines.len() >= 4, "至少四条动作行: {lines:?}");
+    }
+
+    #[test]
+    fn claude_code_install_merges_into_existing_user_config() {
+        let (_d, home) = td();
+        let cj = home.join(".claude.json");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(
+            &cj,
+            r#"{"projects": {"/w": {"a": 1}}, "mcpServers": {"other": {"command": "foo"}}}"#,
+        )
+        .unwrap();
+        let sj = home.join(".claude/settings.json");
+        fs::write(
+            &sj,
+            r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo user-own"}]}]}, "model": "opus"}"#,
+        )
+        .unwrap();
+        let md = home.join(".claude/CLAUDE.md");
+        fs::write(&md, "# 我的规则\n- 永远用中文\n").unwrap();
+
+        install_claude_code(&home, Path::new(EXE)).unwrap();
+
+        let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cj).unwrap()).unwrap();
+        assert_eq!(v["projects"]["/w"]["a"], 1, "projects 状态保留");
+        assert_eq!(v["mcpServers"]["other"]["command"], "foo", "既有 MCP 保留");
+        let s: serde_json::Value = serde_json::from_str(&fs::read_to_string(&sj).unwrap()).unwrap();
+        assert_eq!(s["model"], "opus");
+        let starts = s["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(starts.len(), 2, "用户既有条目 + 我们的条目");
+        assert!(
+            starts
+                .iter()
+                .any(|w| w["hooks"][0]["command"] == "echo user-own")
+        );
+        let md2 = fs::read_to_string(&md).unwrap();
+        assert!(md2.starts_with("# 我的规则"), "用户原文在前");
+        assert!(md2.contains("永远用中文"));
+    }
+
+    #[test]
+    fn claude_code_install_is_idempotent() {
+        let (_d, home) = td();
+        install_claude_code(&home, Path::new(EXE)).unwrap();
+        install_claude_code(&home, Path::new(EXE)).unwrap();
+        let s: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            s["hooks"]["SessionStart"].as_array().unwrap().len(),
+            1,
+            "不重复追加"
+        );
+        let md = fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap();
+        assert_eq!(
+            md.matches(MEMORY_SPEC_MARKER_START).count(),
+            1,
+            "marker 段恰一段"
+        );
+    }
+
+    #[test]
+    fn claude_code_install_replaces_stale_marker_section() {
+        let (_d, home) = td();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(
+            home.join(".claude/CLAUDE.md"),
+            "前文\n<!-- lingtai:memory-spec -->\n旧版规范\n<!-- /lingtai:memory-spec -->\n后文\n",
+        )
+        .unwrap();
+        install_claude_code(&home, Path::new(EXE)).unwrap();
+        let md = fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap();
+        assert!(md.contains("前文") && md.contains("后文"));
+        assert!(!md.contains("旧版规范"), "旧段内容应被替换");
+        assert!(md.contains("## LingTai 记忆规范"));
+        assert_eq!(md.matches(MEMORY_SPEC_MARKER_START).count(), 1);
+    }
+
+    #[test]
+    fn claude_code_uninstall_restores_state() {
+        let (_d, home) = td();
+        let cj = home.join(".claude.json");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(&cj, r#"{"mcpServers": {"other": {"command": "foo"}}}"#).unwrap();
+        install_claude_code(&home, Path::new(EXE)).unwrap();
+        uninstall_claude_code(&home).unwrap();
+        // mcpServers.lingtai 删净、other 保留
+        let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cj).unwrap()).unwrap();
+        assert!(v["mcpServers"].get("lingtai").is_none());
+        assert_eq!(v["mcpServers"]["other"]["command"], "foo");
+        // hooks 我们的条目删净、用户条目保留
+        let s: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
+                .unwrap();
+        let starts = s["hooks"]["SessionStart"].as_array().unwrap();
+        assert!(starts.iter().all(|w| {
+            w["hooks"][0]["command"]
+                != format!(
+                    "bash {}",
+                    home.join(".lingtai/hooks/session-start.sh").display()
+                )
+        }));
+        // marker 段删净
+        let md = fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap();
+        assert!(!md.contains(MEMORY_SPEC_MARKER_START));
+        // hooks 脚本目录删除
+        assert!(!home.join(".lingtai/hooks").exists());
+        // 再卸载幂等
+        uninstall_claude_code(&home).unwrap();
+    }
+
+    #[test]
+    fn claude_code_uninstall_keeps_mixed_hook_wrappers() {
+        // wrapper 内层混合（用户条目 + 我们的条目同 wrapper）：只删我们的内条目，
+        // wrapper 保留（过滤后非空）
+        let (_d, home) = td();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        let ours = format!(
+            "bash {}",
+            home.join(".lingtai/hooks/session-start.sh").display()
+        );
+        fs::write(
+            home.join(".claude/settings.json"),
+            format!(
+                r#"{{"hooks": {{"SessionStart": [{{"hooks": [{{"type": "command", "command": "echo mine"}}, {{"type": "command", "command": "{ours}"}}]}}]}}}}"#
+            ),
+        )
+        .unwrap();
+        install_claude_code(&home, Path::new(EXE)).unwrap(); // 先删后加逻辑会先移除我们的旧条目
+        uninstall_claude_code(&home).unwrap();
+        let s: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
+                .unwrap();
+        let starts = s["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(
+            starts[0]["hooks"][0]["command"], "echo mine",
+            "用户条目保留"
+        );
+    }
+
+    // ---- claude-code：边界情况（Task 3 实现补充锁定） ----
+
+    #[test]
+    fn claude_code_install_bails_on_unclosed_marker_section() {
+        // 有起始标记无结束标记：报错带路径上下文（静默追加会造成双段且卸载永不收敛）
+        let (_d, home) = td();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(
+            home.join(".claude/CLAUDE.md"),
+            "前文\n<!-- lingtai:memory-spec -->\n残段\n",
+        )
+        .unwrap();
+        let err = install_claude_code(&home, Path::new(EXE)).unwrap_err();
+        assert!(err.to_string().contains("未闭合"), "{err}");
+    }
+
+    #[test]
+    fn claude_code_install_rejects_non_array_hook_event() {
+        // settings.json 事件值不是数组：拒绝 merge（防静默破坏用户配置）
+        let (_d, home) = td();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(
+            home.join(".claude/settings.json"),
+            r#"{"hooks": {"SessionStart": "mine"}}"#,
+        )
+        .unwrap();
+        let err = install_claude_code(&home, Path::new(EXE)).unwrap_err();
+        assert!(err.to_string().contains("SessionStart"), "{err}");
+    }
+
+    #[test]
+    fn claude_code_uninstall_absent_everything_is_noop() {
+        // 裸 home（四类目标全不存在）：卸载无操作不报错、无动作行
+        let (_d, home) = td();
+        let lines = uninstall_claude_code(&home).unwrap();
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn claude_code_install_converges_multiple_marker_sections_to_one() {
+        // 旧文件存在两段完整 marker 段：install 收敛为恰一段（先清全部旧段
+        // 再追加一段，不做逐段替换），前后文保留
+        let (_d, home) = td();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(
+            home.join(".claude/CLAUDE.md"),
+            "前文\n<!-- lingtai:memory-spec -->\n旧段甲\n<!-- /lingtai:memory-spec -->\n中段\n<!-- lingtai:memory-spec -->\n旧段乙\n<!-- /lingtai:memory-spec -->\n后文\n",
+        )
+        .unwrap();
+        install_claude_code(&home, Path::new(EXE)).unwrap();
+        let md = fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap();
+        assert!(md.contains("前文") && md.contains("中段") && md.contains("后文"));
+        assert!(
+            !md.contains("旧段甲") && !md.contains("旧段乙"),
+            "两段旧内容全清: {md}"
+        );
+        assert!(md.contains("## LingTai 记忆规范"));
+        assert_eq!(
+            md.matches(MEMORY_SPEC_MARKER_START).count(),
+            1,
+            "恒收敛恰一段: {md}"
+        );
+        assert_eq!(md.matches(MEMORY_SPEC_MARKER_END).count(), 1);
+    }
+
+    #[test]
+    fn claude_code_hook_filter_spares_prefix_sibling_dir() {
+        // 同名前缀目录 hooks2 的用户自建条目不是我们的：谓词前缀含尾随
+        // 分隔符，install merge 与 uninstall 过滤都不触碰
+        let (_d, home) = td();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        let theirs = format!("bash {}", home.join(".lingtai/hooks2/own.sh").display());
+        fs::write(
+            home.join(".claude/settings.json"),
+            format!(
+                r#"{{"hooks": {{"SessionStart": [{{"hooks": [{{"type": "command", "command": "{theirs}"}}]}}]}}}}"#
+            ),
+        )
+        .unwrap();
+        install_claude_code(&home, Path::new(EXE)).unwrap();
+        uninstall_claude_code(&home).unwrap();
+        let s: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
+                .unwrap();
+        let starts = s["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(starts.len(), 1, "我们的条目已删、hooks2 条目保留: {s}");
+        assert_eq!(
+            starts[0]["hooks"][0]["command"],
+            serde_json::json!(theirs),
+            "hooks2 条目原样保留"
+        );
+    }
+
+    // ---- 编排（run 分发 + 文案） ----
+
+    #[test]
+    fn run_dispatches_install_per_target_and_prints_summary() {
+        let (_d, home) = td();
+        // 编排走 println!——不捕获输出（stdout 是数据通道约定：install 是
+        // 动作命令，非数据通道，直接打印）；这里只断言落盘副作用齐全
+        run(&home, Path::new(EXE), InstallTarget::Codex, false).unwrap();
+        assert!(home.join(".codex/config.toml").exists());
+        run(&home, Path::new(EXE), InstallTarget::Cursor, false).unwrap();
+        assert!(home.join(".cursor/mcp.json").exists());
+        run(&home, Path::new(EXE), InstallTarget::ClaudeCode, false).unwrap();
+        assert!(home.join(".claude.json").exists());
+        assert!(home.join(".claude/settings.json").exists());
+        assert!(home.join(".lingtai/hooks/session-start.sh").exists());
+    }
+
+    #[test]
+    fn run_uninstall_removes_all_targets() {
+        let (_d, home) = td();
+        for t in [
+            InstallTarget::ClaudeCode,
+            InstallTarget::Codex,
+            InstallTarget::Cursor,
+        ] {
+            run(&home, Path::new(EXE), t, false).unwrap();
+        }
+        for t in [
+            InstallTarget::ClaudeCode,
+            InstallTarget::Codex,
+            InstallTarget::Cursor,
+        ] {
+            run(&home, Path::new(EXE), t, true).unwrap();
+        }
+        assert!(
+            !home.join(".claude.json").exists() || {
+                let v: serde_json::Value =
+                    serde_json::from_str(&fs::read_to_string(home.join(".claude.json")).unwrap())
+                        .unwrap();
+                v["mcpServers"].get("lingtai").is_none()
+            }
+        );
+        assert!(
+            !home.join(".codex/config.toml").exists()
+                || !fs::read_to_string(home.join(".codex/config.toml"))
+                    .unwrap()
+                    .contains("mcp_servers.lingtai")
+        );
+        assert!(
+            !home.join(".cursor/mcp.json").exists() || {
+                let v: serde_json::Value = serde_json::from_str(
+                    &fs::read_to_string(home.join(".cursor/mcp.json")).unwrap(),
+                )
+                .unwrap();
+                v["mcpServers"].get("lingtai").is_none()
+            }
+        );
+        assert!(!home.join(".lingtai/hooks").exists());
+    }
+
+    #[test]
+    fn run_uninstall_bare_home_is_noop_for_all_targets() {
+        // 裸 home 卸载三目标：空动作行走"幂等无操作"文案分支（stdout 文案
+        // 按约定不捕获——零落盘 + 不报错即本测试断言面）
+        let (_d, home) = td();
+        for t in [
+            InstallTarget::ClaudeCode,
+            InstallTarget::Codex,
+            InstallTarget::Cursor,
+        ] {
+            run(&home, Path::new(EXE), t, true).unwrap();
+        }
+        // 全程零落盘（连空容器目录/文件都不写）
+        assert!(!home.join(".codex").exists());
+        assert!(!home.join(".cursor").exists());
+        assert!(!home.join(".claude").exists());
+        assert!(!home.join(".claude.json").exists());
+        assert!(!home.join(".lingtai").exists());
+    }
+}

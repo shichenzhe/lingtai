@@ -968,7 +968,7 @@ git add -A && git commit -m "feat(serve): M48 团队成员管理端点四路由 
 
 ---
 
-### Task 7: REST scope-meta 端点 + 天花板三收口
+### Task 7: REST scope-meta 端点 + 天花板四收口
 
 **Files:**
 - Modify: `crates/lingtai-serve/src/api.rs`(校验 + handlers ×3 + `ceiling_violations` + `project_team_put` 挂点)
@@ -1050,8 +1050,8 @@ fn ceiling_too_open(violations: &[(String, String)]) -> Response {
 
 - `PUT /api/scope-meta/{scope}` body `{visibility}`:门(`management_denied(auth, "scope-meta")`)→ `scope_meta_validate` → 天花板:scope 为 `project:*` 时 `ceiling_violations(st, Some((&s, v)), None)`;为 `team:*` 时 `ceiling_violations(st, None, Some((&s, v)))`——非空 → 409;通过 → `upsert_scope_meta` → 200 回 `{scope, visibility}` → 审计 `scope_meta.visibility_changed`;
 - `GET /api/scope-meta`:门 → `list_scope_meta()` → `[{scope, visibility}]`;
-- `DELETE /api/scope-meta/{scope}`:门 → `delete_scope_meta` → 204(回缺省;删除本身不触天花板——删除使档位**更开放**,但缺省 internal 与映射 team 的 private 冲突由下一次 PUT 校验兜住;此边界记入 docs,验收不含);
-- `project_team_put`(既有 handler):UPSERT 之前追加 `ceiling_violations(st, Some((&project, vis_of(project))), Some((&team, vis_of(team))))`(两侧均取现值,project 无行 = internal 缺省)——非空 → 409(spec §4 收口点 3)。
+- `PUT /api/project-team/{project}`(既有 handler):UPSERT 之前追加 `ceiling_violations(st, Some((&project, vis_of(project))), Some((&team, vis_of(team))))`(两侧均取现值,project 无行 = internal 缺省)——非空 → 409(spec §4 收口点 3);
+- `DELETE /api/scope-meta/{scope}`:门 → **scope 为 `project:*` 时先 `ceiling_violations(st, Some((&s, Visibility::Internal)), None)`——非空 → 409**(spec §4 收口点 4:删除使库面回落缺省 internal,视同调档校验;team 侧删除回落 internal 恒不违例,免校验)→ 通过 → `delete_scope_meta` → 204。
 
 - [ ] **Step 3: 追加 409 矩阵测试(tests/teams.rs)**
 
@@ -1066,6 +1066,10 @@ fn ceiling_too_open(violations: &[(String, String)]) -> Response {
     // 6. PUT scope-meta/personal:alice private → 400(personal 拒设)
     // 7. 非超管 PUT scope-meta → 403(face = scope-meta)
     // 8. 审计流含 scope_meta.visibility_changed
+    // 9. team:eng private 态 DELETE scope-meta/project:x → 409(收口点 4:
+    //    删除回缺省亦受天花板);team:eng internal 态 DELETE → 204 幂等
+    // 10. team:eng private 态 DELETE scope-meta/team:eng → 204(team 回落
+    //     internal 恒不违例,免校验)
 ```
 
 - [ ] **Step 4: 跑测试**
@@ -1077,7 +1081,7 @@ Expected: PASS
 
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings && cargo fmt --all
-git add -A && git commit -m "feat(serve): M48 scope-meta 档位端点 + 天花板三收口 409(R-M48-4 两侧校验)"
+git add -A && git commit -m "feat(serve): M48 scope-meta 档位端点 + 天花板四收口 409(R-M48-4 两侧校验 + DELETE 收口)"
 ```
 
 ---

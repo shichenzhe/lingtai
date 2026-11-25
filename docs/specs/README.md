@@ -10,7 +10,7 @@
 | `2026-11-21-memory-tier-alignment-and-autoapproval.md` | T0-T3 记忆分层对齐 + 自动批准政策 | M30-M32 批次 |
 | `2026-11-24-lingtai-m46-handoff-design.md` | 跨用户会话交接通道（实施期修正迁移号 v12→v13） | M46（2026-11-25 合并 main 0283fc7） |
 | `2026-11-24-lingtai-m47-entity-graph-design.md` | 实体图谱（v14 + entity pass + mem_search 包络） | M47（2026-11-24 合并 main db538a7） |
-| `2026-11-25-lingtai-m48-team-visibility-design.md` | 团队成员实体 + scope 可见性档位（v15 + scope_meta + GitLab 天花板） | M48（设计批准，待实施） |
+| `2026-11-25-lingtai-m48-team-visibility-design.md` | 团队成员实体 + scope 可见性档位（v15 + scope_meta + GitLab 天花板） | M48（2026-11-25 实施完成，分支 m48-team-visibility） |
 
 ## 已清理的历史文档
 

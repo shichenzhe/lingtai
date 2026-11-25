@@ -60,7 +60,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use lingtai_core::Lingtai;
-use lingtai_core::backend::{Role, ScopeSel, ScopeView, TimeRange};
+use lingtai_core::backend::{Role, ScopeSel, ScopeView, TimeRange, Visibility};
 use lingtai_core::graph::SubGraph;
 use lingtai_core::index::MemFilter;
 use lingtai_core::model::{
@@ -73,7 +73,10 @@ use lingtai_mcp::{AddMemoryRequest, CaptureEvent, MemoryDto, capture_event};
 use serde::Deserialize;
 
 use crate::AppState;
-use crate::auth::{AuthContext, ScopeGuard, acl_management_denied};
+use crate::auth::{
+    AuthContext, ScopeGuard, acl_management_denied, scope_meta_management_denied,
+    team_management_denied,
+};
 
 /// `/api/*` 响应头名（M4-B3 / R-M4-2）：`x-lingtai-storage: sqlite|postgres`。
 pub(crate) const STORAGE_HEADER: &str = "x-lingtai-storage";
@@ -127,6 +130,22 @@ pub fn router() -> Router<Arc<AppState>> {
         .route(
             "/api/project-team/{project}",
             axum::routing::put(project_team_put).delete(project_team_delete),
+        )
+        // M48（spec §5）：团队成员管理端点（仅超管，/api/acl 同款门——
+        // team_members 名单是授权数据，决定 team:<name> 子树的可见主体）
+        .route("/api/teams", get(teams_list))
+        .route("/api/teams/{team}/members", get(team_members_list))
+        .route(
+            "/api/teams/{team}/members/{user}",
+            axum::routing::put(team_member_put).delete(team_member_delete),
+        )
+        // M48（spec §4/§5）：scope_meta 档位端点（仅超管，face="scope-meta"）
+        // ——天花板四收口的写入面（收口点 1/2 PUT 调档、收口点 4 DELETE 回落）
+        // + 管理面清单
+        .route("/api/scope-meta", get(scope_meta_list))
+        .route(
+            "/api/scope-meta/{scope}",
+            axum::routing::put(scope_meta_put).delete(scope_meta_delete),
         )
         // M15（spec §12.11-3）：用户账号管理端点（仅超管；无鉴权模式同
         // 既有管理面口径开放——信任态）。create/reset 的 token **一次性**
@@ -2647,6 +2666,39 @@ async fn project_team_put(
                 .into_response();
         }
     };
+    // 天花板收口点 3（spec §4，R-M48-4）：挂/改映射前双侧校验，两侧均取库内
+    // 现值（project 无行 = internal 缺省），违例 409 列明细，不静默改写：
+    // ①既有映射全量扫（库面倒挂存量防御——brief 收口口径）；
+    // ②目标对直判——新映射不在库面，①扫不到，是 spec「目标 team private 且
+    //   该 project 档位更开放 → 409」的唯一防线（PF-1 教义：不变式在每个
+    //   可能破坏它的写入点收口）。
+    // DAO 的 project 是裸 slug，override/查表统一 project:{slug} 全形与
+    // scope_meta 行对齐（[`ceiling_violations`] 同口径）。
+    let proj_scope = format!("project:{project}");
+    let metas = match st.lt.store.list_scope_meta().await {
+        Ok(m) => m,
+        Err(e) => return error_response(e),
+    };
+    let vis_of = |scope: &str| {
+        metas
+            .iter()
+            .find(|m| m.scope == scope)
+            .map(|m| m.visibility)
+            .unwrap_or(Visibility::Internal)
+    };
+    let (pv, tv) = (vis_of(&proj_scope), vis_of(&team));
+    let mut violations =
+        match ceiling_violations(&st, Some((&proj_scope, pv)), Some((&team, tv))).await {
+            Ok(vs) => vs,
+            Err(e) => return error_response(e),
+        };
+    // 目标对违例且未被①点名（既有映射重挂场景①已列）时补入
+    if pv.more_open_than(&tv) && !violations.iter().any(|(p, t)| p == &project && t == &team) {
+        violations.push((project.clone(), team.clone()));
+    }
+    if !violations.is_empty() {
+        return ceiling_too_open(&violations);
+    }
     match st.lt.store.set_project_team(&project, &team).await {
         Ok(()) => {
             // 主写已提交：事件是审计旁路（失败仅 warn，同 audit_user_event）
@@ -2724,6 +2776,521 @@ pub(crate) async fn audit_project_team_event(
     };
     if let Err(err) = lingtai_core::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
         tracing::warn!(kind, error = %err, "project_team 审计事件落库失败（主操作已提交）");
+    }
+}
+
+// ---- M48（spec §5）：团队成员管理端点（仅超管，/api/acl 同款门） ----
+
+/// team_members 审计事件三类（actor=请求者身份；payload 最小化含 team/user
+/// ——added/changed 另带 role，removed 不带——行已删，无角色可记）。
+pub(crate) const TEAM_EVENT_MEMBER_ADDED: &str = "team.member_added";
+pub(crate) const TEAM_EVENT_MEMBER_REMOVED: &str = "team.member_removed";
+pub(crate) const TEAM_EVENT_MEMBER_ROLE_CHANGED: &str = "team.member_role_changed";
+
+/// 团队根 wire 形态（GET /api/teams 聚合行）。
+#[derive(serde::Serialize)]
+struct TeamSummaryDto {
+    team: String,
+    members: usize,
+    visibility: &'static str, // scope_meta 缺行 = internal（缺省档）
+}
+
+/// team_members 行 wire 形态（字段序 team/user/role/created_at/modified_at，
+/// 与 DAO 行同源）。
+#[derive(serde::Serialize)]
+struct TeamMemberDto {
+    team: String,
+    user: String,
+    role: &'static str,
+    created_at: String,
+    modified_at: String,
+}
+
+/// team_members 写入入参归一校验（沿 [`acl_set_validate`] 形态）：team 全形
+/// 两段 `team:<name>` + name/user 走 username 白名单同口径 + role 解析；
+/// 用户可读错误消息（REST 400 体同源）。
+///
+/// **写侧白名单是 `personal:alice` 形态成员行的唯一防线**（M48 移交硬要求）：
+/// role_for 第三层成员通道不做前缀校验——若放过非 `team:` 前缀的成员行，
+/// 成员默认会在 personal 判主前命中他人 personal 子树（越权）。team 根名
+/// 白名单与 user 名同口径（[`crate::auth::valid_username`]）——白名单禁
+/// `%`（通配符）与冒号；`_` 合法——子树匹配走 substr 字节序等值（非
+/// LIKE），通配符语义不适用（与 personal 通道 M10-B 同口径）。
+pub(crate) fn team_member_validate(
+    team: &str,
+    user: &str,
+    role: &str,
+) -> Result<(String, String, Role), String> {
+    let t = team.trim().to_string();
+    if !t.starts_with("team:")
+        || !crate::auth::valid_username(t.strip_prefix("team:").unwrap_or(""))
+    {
+        return Err(format!(
+            "team {team:?} 非法：team:<name> 两段根，name 走 \
+             ^[a-z0-9][a-z0-9_-]{{0,31}}$ 白名单"
+        ));
+    }
+    let u = user.trim().to_string();
+    if !crate::auth::valid_username(&u) {
+        return Err(format!(
+            "user {user:?} 非法：走 ^[a-z0-9][a-z0-9_-]{{0,31}}$ 白名单"
+        ));
+    }
+    let r = Role::from_str(role.trim()).map_err(|e| e.to_string())?;
+    Ok((t, u, r))
+}
+
+/// team_members 审计事件落库（payload `{team, user[, role]}`；失败仅 warn
+/// 不阻断管理操作——[`audit_project_team_event`] 同款审计旁路口径）。REST
+/// PUT/DELETE 端点共用。
+pub(crate) async fn audit_team_event(
+    st: &Arc<AppState>,
+    kind: &str,
+    actor: &str,
+    team: &str,
+    user: &str,
+    role: Option<&str>,
+) {
+    let mut payload = serde_json::json!({ "team": team, "user": user });
+    if let Some(r) = role {
+        payload["role"] = serde_json::json!(r);
+    }
+    let e = lingtai_core::model::NewEvent {
+        kind: kind.to_string(),
+        actor: actor.to_string(),
+        payload,
+    };
+    if let Err(err) = lingtai_core::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
+        tracing::warn!(kind, error = %err, "team 审计事件落库失败（主操作已提交）");
+    }
+}
+
+/// GET /api/teams：团队根聚合（team_members 成员行 ∪ scope_meta 的 `team:`
+/// 根，distinct 升序）；members = 该根成员行数，visibility = scope_meta 档位
+/// （缺行 = internal 缺省档）。`project:` 根不属于团队面，不进本列表。
+async fn teams_list(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    if let Some(denied) = team_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    match (
+        st.lt.store.list_team_members().await,
+        st.lt.store.list_scope_meta().await,
+    ) {
+        (Ok(members), Ok(metas)) => {
+            // 根集合：成员行根 ∪ scope_meta 的 team: 根（member DAO 行
+            // 已是两段全形，白名单收口见 team_member_validate）
+            let mut roots: Vec<String> = members.iter().map(|r| r.team.clone()).collect();
+            roots.extend(
+                metas
+                    .iter()
+                    .map(|m| m.scope.clone())
+                    .filter(|s| s.starts_with("team:")),
+            );
+            roots.sort();
+            roots.dedup();
+            let dtos: Vec<TeamSummaryDto> = roots
+                .iter()
+                .map(|root| TeamSummaryDto {
+                    team: root.clone(),
+                    members: members.iter().filter(|r| &r.team == root).count(),
+                    visibility: metas
+                        .iter()
+                        .find(|m| &m.scope == root)
+                        .map(|m| m.visibility.as_str())
+                        .unwrap_or("internal"), // scope_meta 缺行 = internal 缺省档
+                })
+                .collect();
+            (StatusCode::OK, Json(dtos)).into_response()
+        }
+        (Err(e), _) | (_, Err(e)) => error_response(e),
+    }
+}
+
+/// GET /api/teams/{team}/members：单团队成员行（DAO `(team, user)` 升序，
+/// 同序直传——project_team_list 先例）；team 不做白名单校验（纯读面，任意
+/// 形态查不到行 = 空列表）。
+async fn team_members_list(
+    State(st): State<Arc<AppState>>,
+    Path(team): Path<String>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    if let Some(denied) = team_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    match st.lt.store.list_team_members().await {
+        Ok(rows) => {
+            let dtos: Vec<TeamMemberDto> = rows
+                .iter()
+                .filter(|r| r.team == team)
+                .map(|r| TeamMemberDto {
+                    team: r.team.clone(),
+                    user: r.user.clone(),
+                    role: r.role.as_str(),
+                    created_at: r.created_at.clone(),
+                    modified_at: r.modified_at.clone(),
+                })
+                .collect();
+            (StatusCode::OK, Json(dtos)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// PUT /api/teams/{team}/members/{user} body `{role}`：UPSERT 成员行后 200
+/// 回读行 DTO（`created_at`/`modified_at` 库内定——回读取实，
+/// project_team_put 同语义）；审计 added/changed 二分判定用**写前**
+/// `list_team_members()` 查一次——同 `(team, user)` 既有行 =
+/// `member_role_changed`，否则 `member_added`。
+#[derive(Deserialize)]
+struct PutTeamMemberRequest {
+    role: String,
+}
+
+async fn team_member_put(
+    State(st): State<Arc<AppState>>,
+    Path((team, user)): Path<(String, String)>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Json(req): Json<PutTeamMemberRequest>,
+) -> Response {
+    if let Some(denied) = team_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let (team, user, role) = match team_member_validate(&team, &user, &req.role) {
+        Ok(v) => v,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
+    // 写前查一次：既有行 → 角色变更，否则新增（审计事件二分判定）
+    let existed = matches!(
+        st.lt.store.list_team_members().await,
+        Ok(rows) if rows.iter().any(|r| r.team == team && r.user == user)
+    );
+    let role_str = role.as_str(); // upsert 按值消费 Role，审计串先取
+    match st.lt.store.upsert_team_member(&team, &user, role).await {
+        Ok(()) => {
+            // 主写已提交：事件是审计旁路（失败仅 warn，同 audit_user_event）
+            let actor = user_mgmt_actor(&auth, &headers);
+            let kind = if existed {
+                TEAM_EVENT_MEMBER_ROLE_CHANGED
+            } else {
+                TEAM_EVENT_MEMBER_ADDED
+            };
+            audit_team_event(&st, kind, &actor, &team, &user, Some(role_str)).await;
+            // 回读组装响应（UPSERT 刚落行，list 必含该 (team, user)）
+            let row = st
+                .lt
+                .store
+                .list_team_members()
+                .await
+                .ok()
+                .and_then(|rows| rows.into_iter().find(|r| r.team == team && r.user == user));
+            match row {
+                Some(r) => (
+                    StatusCode::OK,
+                    Json(TeamMemberDto {
+                        team: r.team,
+                        user: r.user,
+                        role: r.role.as_str(),
+                        created_at: r.created_at,
+                        modified_at: r.modified_at,
+                    }),
+                )
+                    .into_response(),
+                None => error_response(anyhow::anyhow!(
+                    "team_members 行回读缺失（写入刚成功）：{team}/{user}"
+                )),
+            }
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// DELETE /api/teams/{team}/members/{user}：删行；行不存在同 204（幂等，
+/// acl_delete/project_team_delete 同口径——Ok 即审计 `team.member_removed`）。
+async fn team_member_delete(
+    State(st): State<Arc<AppState>>,
+    Path((team, user)): Path<(String, String)>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(denied) = team_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let (team, user) = (team.trim().to_string(), user.trim().to_string());
+    match st.lt.store.delete_team_member(&team, &user).await {
+        Ok(()) => {
+            let actor = user_mgmt_actor(&auth, &headers);
+            audit_team_event(&st, TEAM_EVENT_MEMBER_REMOVED, &actor, &team, &user, None).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+// ---- M48（spec §4/§5）：scope_meta 档位端点 + 天花板四收口（R-M48-4，仅超管） ----
+
+/// scope_meta 审计事件（actor=请求者身份；payload 最小化 {scope, visibility}——
+/// spec §5 口径，team.* 事件同型）。
+pub(crate) const SCOPE_META_EVENT_VISIBILITY_CHANGED: &str = "scope_meta.visibility_changed";
+
+/// scope_meta 写入校验：两段根形态 + team/project 前缀 + name 白名单；
+/// personal:* 拒绝（400）——personal 私有语义独立不可改档（spec §4）。
+/// name 白名单即通配符禁令：`%` 非法（通配符）——子树匹配走 substr 字节序
+/// 等值（T6 修复轮，spec §2.2），通配符语义不适用（与成员通道 M10-B 同口径）；
+/// `_` 合法。M48 移交硬要求（T5 Minor-2）：Private 行若存三段 scope，
+/// `two_seg_root` 比对会静默失效——故此处 enforce 两段根全形。
+pub(crate) fn scope_meta_validate(
+    scope: &str,
+    visibility: &str,
+) -> Result<(String, Visibility), String> {
+    let s = scope.trim().to_string();
+    if s.starts_with("personal:") {
+        return Err(format!(
+            "scope {scope:?} 非法：personal scope 不参与档位(spec §4)"
+        ));
+    }
+    let segs: Vec<&str> = s.split(':').collect();
+    if segs.len() != 2
+        || segs.iter().any(|x| x.is_empty())
+        || (segs[0] != "team" && segs[0] != "project")
+        || !segs[1]
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+        || segs[1].is_empty()
+        || segs[1].chars().count() > 31
+    {
+        return Err(format!(
+            "scope {scope:?} 非法：须为两段根 team:<name> / project:<slug>"
+        ));
+    }
+    let v = Visibility::parse(visibility)
+        .map_err(|_| format!("visibility {visibility:?} 非法 (allowed: private | internal)"))?;
+    Ok((s, v))
+}
+
+/// 天花板违例判定（M48 R-M48-4，spec §4）：对每个相关映射，project 侧
+/// 生效档位 > team 侧生效档位 → 违例。override 传 Some((scope, 目标档))
+/// 表示该侧以目标档替换现值（None = 库内现值；缺行 = internal 缺省）。
+///
+/// 违例元组沿 DAO 行原样回传（project 为裸 slug，team 为两段全形）——409
+/// 明细与 /api/project-team 管理面同一身份口径。比对注意：DAO 的
+/// [`lingtai_core::backend::ProjectTeamRow`] project 是裸 slug，而
+/// scope_meta 行与 override scope 是两段全形——查表与 override 匹配前统一
+/// `project:{slug}` 全形（brief 原稿直接以 m.project 查 metas，裸 slug 永不
+/// 命中 = 四收口静默失效 + 私有 team 恒误报，计划缺陷；M44 行契约为准）。
+/// `pub(crate)`：REST 四收口端点之外，UI 面同判复用（Task 8 `/teams` meta
+/// 表单 + `/project-team/set` 绕过面收口——UI 写点与 REST 同套判定）。
+pub(crate) async fn ceiling_violations(
+    st: &Arc<AppState>,
+    project_override: Option<(&str, Visibility)>,
+    team_override: Option<(&str, Visibility)>,
+) -> anyhow::Result<Vec<(String, String)>> {
+    use lingtai_core::backend::StoreBackend;
+    let maps = StoreBackend::list_project_team(&*st.lt.store).await?;
+    let metas = StoreBackend::list_scope_meta(&*st.lt.store).await?;
+    let vis = |scope: &str| {
+        metas
+            .iter()
+            .find(|m| m.scope == scope)
+            .map(|m| m.visibility)
+            .unwrap_or(Visibility::Internal)
+    };
+    let mut out = Vec::new();
+    for m in maps {
+        let proj_scope = format!("project:{}", m.project);
+        let pv = match &project_override {
+            Some((s, v)) if *s == proj_scope => *v,
+            _ => vis(&proj_scope),
+        };
+        let tv = match &team_override {
+            Some((s, v)) if *s == m.team => *v,
+            _ => vis(&m.team),
+        };
+        if pv.more_open_than(&tv) {
+            out.push((m.project, m.team));
+        }
+    }
+    Ok(out)
+}
+
+/// 天花板 409 响应体（spec §4：违规 409 + 响应体列违例明细，不级联、
+/// 不静默改写——violations 逐项 {project, team}）。
+fn ceiling_too_open(violations: &[(String, String)]) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": "ceiling violation: project visibility must not exceed mapped team (spec §4)",
+            "violations": violations.iter().map(|(p, t)| serde_json::json!({"project": p, "team": t})).collect::<Vec<_>>(),
+        })),
+    )
+        .into_response()
+}
+
+/// scope_meta 行 wire 形态（GET /api/scope-meta 清单行；字段序
+/// scope/visibility）。
+#[derive(serde::Serialize)]
+struct ScopeMetaDto {
+    scope: String,
+    visibility: &'static str,
+}
+
+/// GET /api/scope-meta：全量档位行（scope 升序，DAO 同序直传——
+/// project_team_list 同款）。
+async fn scope_meta_list(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    if let Some(denied) = scope_meta_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    match st.lt.store.list_scope_meta().await {
+        Ok(rows) => {
+            let dtos: Vec<ScopeMetaDto> = rows
+                .iter()
+                .map(|r| ScopeMetaDto {
+                    scope: r.scope.clone(),
+                    visibility: r.visibility.as_str(),
+                })
+                .collect();
+            (StatusCode::OK, Json(dtos)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// PUT /api/scope-meta/{scope} body `{visibility}`：设档——spec §4 收口点 1
+/// （`project:*` 调档查映射 team）/ 收口点 2（`team:*` 收紧反查映射
+/// project），违例 409 列明细；通过 → UPSERT → 200 回 `{scope, visibility}`
+/// → 审计 `scope_meta.visibility_changed`。
+#[derive(Deserialize)]
+struct PutScopeMetaRequest {
+    visibility: String,
+}
+
+async fn scope_meta_put(
+    State(st): State<Arc<AppState>>,
+    Path(scope): Path<String>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Json(req): Json<PutScopeMetaRequest>,
+) -> Response {
+    if let Some(denied) = scope_meta_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let (s, v) = match scope_meta_validate(&scope, &req.visibility) {
+        Ok(v) => v,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
+    // 天花板（R-M48-4，spec §4 收口点 1/2）：本侧以目标档、映射对侧以库内
+    // 现值（缺行 = internal 缺省）参与判定——project 调档查所属 team，
+    // team 收紧反查映射 project
+    let violations = if s.starts_with("project:") {
+        ceiling_violations(&st, Some((&s, v)), None).await
+    } else {
+        ceiling_violations(&st, None, Some((&s, v))).await
+    };
+    match violations {
+        Ok(vs) if !vs.is_empty() => return ceiling_too_open(&vs),
+        Ok(_) => {}
+        Err(e) => return error_response(e),
+    }
+    match st.lt.store.upsert_scope_meta(&s, v).await {
+        Ok(()) => {
+            // 主写已提交：事件是审计旁路（失败仅 warn，同 audit_user_event）
+            let actor = user_mgmt_actor(&auth, &headers);
+            audit_scope_meta_event(
+                &st,
+                SCOPE_META_EVENT_VISIBILITY_CHANGED,
+                &actor,
+                &s,
+                v.as_str(),
+            )
+            .await;
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "scope": s, "visibility": v.as_str() })),
+            )
+                .into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// DELETE /api/scope-meta/{scope}：删行 = 回缺省 internal；行不存在同 204
+/// （幂等，delete_acl/project_team_delete 同口径）。spec §4 收口点 4
+/// （PF-1 控制器裁定）：`project:*` 删除使库面回落缺省，视同调档 internal
+/// 校验——非空 → 409；team 侧删除回落 internal 恒不违例，免校验。删除
+/// 成功落审计 `scope_meta.visibility_changed`（删后生效档位即 internal，
+/// payload 语义准确——行有无同 204 幂等，二者均成立；复用既有 kind 不
+/// 新增事件族，final-fix 裁定）。
+async fn scope_meta_delete(
+    State(st): State<Arc<AppState>>,
+    Path(scope): Path<String>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(denied) = scope_meta_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let s = scope.trim().to_string();
+    if s.starts_with("project:") {
+        match ceiling_violations(&st, Some((&s, Visibility::Internal)), None).await {
+            Ok(vs) if !vs.is_empty() => return ceiling_too_open(&vs),
+            Ok(_) => {}
+            Err(e) => return error_response(e),
+        }
+    }
+    match st.lt.store.delete_scope_meta(&s).await {
+        Ok(()) => {
+            // 主写已提交：事件是审计旁路（失败仅 warn，与 PUT 同款）；
+            // 删除即生效档位回落 internal（幂等路径行不存在亦然）
+            let actor = user_mgmt_actor(&auth, &headers);
+            audit_scope_meta_event(
+                &st,
+                SCOPE_META_EVENT_VISIBILITY_CHANGED,
+                &actor,
+                &s,
+                Visibility::Internal.as_str(),
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// scope_meta 审计事件落库（payload `{scope, visibility}` 最小化——spec §5
+/// 口径；失败仅 warn 不阻断管理操作——[`audit_project_team_event`] 同款
+/// 审计旁路口径）。REST PUT/DELETE 端点消费（DELETE 落生效档位 internal）。
+pub(crate) async fn audit_scope_meta_event(
+    st: &Arc<AppState>,
+    kind: &str,
+    actor: &str,
+    scope: &str,
+    visibility: &str,
+) {
+    let e = lingtai_core::model::NewEvent {
+        kind: kind.to_string(),
+        actor: actor.to_string(),
+        payload: serde_json::json!({ "scope": scope, "visibility": visibility }),
+    };
+    if let Err(err) = lingtai_core::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
+        tracing::warn!(kind, error = %err, "scope_meta 审计事件落库失败（主操作已提交）");
     }
 }
 

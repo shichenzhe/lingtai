@@ -90,7 +90,7 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use lingtai_core::Lingtai;
-use lingtai_core::backend::{AclRow, KnnFilter, Role};
+use lingtai_core::backend::{AclRow, KnnFilter, Role, TeamMemberRow};
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewEvent, NewMemory};
 use lingtai_core::redact::redact_text;
@@ -253,13 +253,23 @@ fn parse_judge_l2(raw: &str) -> anyhow::Result<Judge> {
     })
 }
 
-/// 资格门纯函数（R-M44-2）：`(scope, user)` 精确命中的 ACL 行且角色
-/// ≥ writer（派生序即权限序——repo 判定惯例）才可晋。reader = 观察
-/// 者不晋；无行不晋——调用方只喂原始 ACL 行，超管旁路不进本判定
-/// （共享是成员的授权行为，与 serve 视图的越权判定两层正交）。
-fn is_member(acl: &[AclRow], scope: &str, user: &str) -> bool {
-    acl.iter()
+/// 资格门纯函数(R-M44-2 + M48 扩,spec §6):显式 ACL 行 ≥Writer,
+/// 或成员默认 ≥Writer(目标落在本人在 team_members 的某根子树内——
+/// M44「共享是成员的授权行为」在成员实体上的真载体;L2 目标 team:<name>
+/// 恰为成员根,L1 目标 project:<slug> 不在 team 子树故不受影响)。
+/// 超管旁路不进本判定(调用方只喂原始行,与 serve 视图两层正交,口径不变)。
+fn is_member(acl: &[AclRow], memberships: &[TeamMemberRow], scope: &str, user: &str) -> bool {
+    if acl
+        .iter()
         .any(|r| r.scope == scope && r.user == user && r.role >= Role::Writer)
+    {
+        return true;
+    }
+    memberships.iter().any(|m| {
+        m.user == user
+            && m.role >= Role::Writer
+            && (scope == m.team || scope.starts_with(&format!("{}:", m.team)))
+    })
 }
 
 /// L1 候选门（R-M44-3）：三段 `personal:<owner>:<project>` +
@@ -487,10 +497,12 @@ pub async fn promote_pass(
         return Ok(report);
     };
 
-    // ACL 全量 + L2 归属映射（个人规模全表拉取，link/profile 先例）：
-    // 映射 v12 project_team（Task 1 DAO），slug → `team:<name>` 全形
-    // scope，内存索引——行量 = 项目数。
+    // ACL 全量 + 成员份全量 + L2 归属映射（个人规模全表拉取，link/profile
+    // 先例）：映射 v12 project_team（Task 1 DAO），slug → `team:<name>` 全形
+    // scope，内存索引——行量 = 项目数；成员份 v15 team_members（M48 Task 1
+    // DAO）——资格门成员默认通道的轮级快照，逐条判定共用（非逐条取值）。
     let acl: Vec<AclRow> = lt.store.list_acl().await?;
+    let memberships: Vec<TeamMemberRow> = lt.store.list_team_members().await?;
     let mapping: HashMap<String, String> = lt
         .store
         .list_project_team()
@@ -532,7 +544,7 @@ pub async fn promote_pass(
         let (owner, project) = split_personal_project(&m.scope);
         let target = format!("project:{project}");
         // 资格门（R-M44-2）：writer|admin 才可晋（reader/无行/超管旁路均不获资格）
-        if !is_member(&acl, &target, &owner) {
+        if !is_member(&acl, &memberships, &target, &owner) {
             report.l1.skipped_not_member += 1;
             continue;
         }
@@ -897,7 +909,7 @@ pub async fn promote_pass(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtai_core::backend::{AclRow, Role};
+    use lingtai_core::backend::{AclRow, Role, TeamMemberRow};
 
     fn mem(id: &str, scope: &str, type_: MemoryType) -> Memory {
         Memory {
@@ -948,25 +960,98 @@ mod tests {
         };
         assert!(is_member(
             &[rows("alice", Role::Writer)],
+            &[],
             "project:lingtai",
             "alice"
         ));
         assert!(is_member(
             &[rows("alice", Role::Admin)],
+            &[],
             "project:lingtai",
             "alice"
         ));
         assert!(
-            !is_member(&[rows("carol", Role::Reader)], "project:lingtai", "carol"),
+            !is_member(
+                &[rows("carol", Role::Reader)],
+                &[],
+                "project:lingtai",
+                "carol"
+            ),
             "reader = 观察者不晋升（R-M44-2）"
         );
         assert!(
-            !is_member(&[], "project:lingtai", "alice"),
+            !is_member(&[], &[], "project:lingtai", "alice"),
             "无行不晋（超管旁路不获资格）"
         );
         assert!(
-            !is_member(&[rows("alice", Role::Writer)], "project:other", "alice"),
+            !is_member(
+                &[rows("alice", Role::Writer)],
+                &[],
+                "project:other",
+                "alice"
+            ),
             "scope 精确匹配"
+        );
+    }
+
+    /// 成员默认资格（M48,spec §6）:显式 ACL 行缺席时,本人 team_members
+    /// 行 ≥Writer 且目标落在成员根子树(team:<name> 精确或 team:<name>:
+    /// 子树)→ 晋;reader 成员不晋;project 目标不在 team 子树(L1 零漂移);
+    /// 显式行独立生效;他人成员行不越。
+    #[test]
+    fn membership_default_grants_subtree_qualification() {
+        let row = |team: &str, u: &str, r: Role| TeamMemberRow {
+            team: team.into(),
+            user: u.into(),
+            role: r,
+            created_at: "2026-11-25T00:00:00.000000000Z".into(),
+            modified_at: "2026-11-25T00:00:00.000000000Z".into(),
+        };
+        let memberships = [row("team:eng", "alice", Role::Writer)];
+        // 1. 成员默认:成员根精确命中
+        assert!(
+            is_member(&[], &memberships, "team:eng", "alice"),
+            "成员根 team:<name> 精确命中"
+        );
+        // 2. 成员子树:根下子 scope 命中;project 目标不受影响(L1 零漂移)
+        assert!(
+            is_member(&[], &memberships, "team:eng:sub", "alice"),
+            "成员根子树命中"
+        );
+        assert!(
+            !is_member(&[], &memberships, "project:x", "alice"),
+            "project 目标不在 team 子树——L1 零漂移"
+        );
+        // 3. reader 成员不晋
+        assert!(
+            !is_member(
+                &[],
+                &[row("team:eng", "alice", Role::Reader)],
+                "team:eng",
+                "alice"
+            ),
+            "成员 reader = 观察者不晋"
+        );
+        // 4. 显式行仍独立生效:无成员份,ACL 行 (project:x, alice, writer) 即可
+        assert!(is_member(
+            &[AclRow {
+                scope: "project:x".into(),
+                user: "alice".into(),
+                role: Role::Writer,
+            }],
+            &[],
+            "project:x",
+            "alice"
+        ));
+        // 5. 他人成员行不越:user=bob 的行,判 alice 不命中
+        assert!(
+            !is_member(
+                &[],
+                &[row("team:eng", "bob", Role::Writer)],
+                "team:eng",
+                "alice"
+            ),
+            "成员默认只认本人行"
         );
     }
 

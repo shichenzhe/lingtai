@@ -75,15 +75,19 @@ is_visible(scope):
   否则 → 可见                                                   ← internal 兜底(= 现状)
 ```
 
-SQL 版在现状形状上增量两条通道(personal 通道与显式行通道不变,M10/M32):
+SQL 版在现状形状上增量两条通道(personal 通道与显式行通道不变,M10/M32)。子树匹配用 **substr 字节序等值**(与 personal 通道 M10-B 同口径)而**不用 LIKE**——`_` 是 LIKE 单字符通配符且白名单合法(`a_b`),`LIKE 'team:foo_bar:%'` 会过匹配 `team:fooXbar` 子树(2026-11-25 SDD 裁定,审查实证);substr 等值逐字节,通配符语义不适用:
 
 ```sql
 OR EXISTS (SELECT 1 FROM team_members t
            WHERE t."user" = :me
-             AND (memories.scope = t.team OR memories.scope LIKE t.team || ':%'))   -- 成员通道
+             AND (memories.scope = t.team
+                  OR (substr(memories.scope, 1, length(t.team)) = t.team
+                      AND substr(memories.scope, length(t.team) + 1, 1) = ':')))    -- 成员通道
 OR NOT EXISTS (SELECT 1 FROM scope_meta m
                WHERE m.visibility = 'private'
-                 AND (memories.scope = m.scope OR memories.scope LIKE m.scope || ':%'))  -- 非 private 兜底
+                 AND (memories.scope = m.scope
+                      OR (substr(memories.scope, 1, length(m.scope)) = m.scope
+                          AND substr(memories.scope, length(m.scope) + 1, 1) = ':')))  -- 非 private 兜底
 ```
 
 用 EXISTS 反连接做 private 收紧——**不需要 SQL 侧根提取表达式**(SQLite 无 split_part),两后端同写法。内存版以快照前缀比对同构判定。**四路等价**锁定:两表达(SQL/内存)× 两后端(sqlite/pg)参数化测试。
@@ -113,13 +117,14 @@ OR NOT EXISTS (SELECT 1 FROM scope_meta m
 
 **不变式**:经 `project_team` 映射的 project 档位 **≤** 所属 team 档位(开放度偏序 internal > private,即 project 不得比团队更开放)。
 
-**三个收口点**(全部 serve 写入面收口,校验是 HTTP 写入面的口径——与 valid_project 同惯例,backend.rs:77;违规 **409** + 响应体列违例明细,**不级联、不静默改写**):
+**四个收口点**(全部 serve 写入面收口,校验是 HTTP 写入面的口径——与 valid_project 同惯例,backend.rs:77;违规 **409** + 响应体列违例明细,**不级联、不静默改写**):
 
 | # | 写入 | 校验 |
 |---|---|---|
 | 1 | `PUT /api/scope-meta/project:x` 调档 | 查 `project_team:x` 映射的 team;目标档位比 team 更开放 → 409(点名映射) |
 | 2 | `PUT /api/scope-meta/team:eng` 收紧 private | 反查映射到 `team:eng` 的 project;存在更开放(internal)行 → 409(列须先收紧清单) |
 | 3 | `PUT /api/project-team/{project}` 挂新映射(api.rs:2630) | 目标 team private 且该 project 档位更开放 → 409 |
+| 4 | `DELETE /api/scope-meta/project:x`(回缺省 internal) | 视同调档 internal 校验——删除使库面回落缺省,同为可能破坏不变式的写入点(2026-11-25 控制器裁定补立,R-M48-4 收口完整性) |
 
 **边界**:无映射 project 无天花板自由设档;personal:* 拒设(400);显式 ACL 行 > 档位(有意授权保留开缝,fail-closed 例外语义不变);**信息流单调性**:promote 链上 internal → private 是收紧方向恒合法,倒挂态从根上不可出现。成本:两张小表 PK/索引直达,单请求内完成,无新缓存。
 
@@ -142,10 +147,11 @@ OR NOT EXISTS (SELECT 1 FROM scope_meta m
 
 ## 6. promote 资格门扩展(唯一语义变化,单列)
 
-`is_member(acl, scope, user)`(promote.rs:260)→ `is_member(acl, member_roots, scope, user)`:显式 ACL 行 ≥Writer **或** 成员默认 ≥Writer(前缀命中)。
+`is_member(acl, scope, user)`(promote.rs:260)→ `is_member(acl, memberships, scope, user)`:显式 ACL 行 ≥Writer **或** 成员默认 ≥Writer(前缀命中)。
 
-- **L2**(project→team)目标 `team:<name>` 恰是成员根 → 团队 writer/admin 成员天然获泛化资格——M44"共享是成员的授权行为而非管理员的行政行为"(promote.rs:22-25)的意图,在成员实体落地后才有了真载体;
-- **L1**(personal→project)目标 `project:<slug>` **不在 team 子树内** → 成员默认不命中,行为零变化;
+**L2 现状修正(2026-11-25 SDD 裁定,实现期核实)**:M44 的 L2 相(project→team)**从设计起无资格门**——授权载体 = `project_team` 映射管理面(R-M44-5,仅超管可挂),全 workspace 仅 promote.rs:535(L1)一处 `is_member` 调用;Memory 在 L2 循环无 owner 字段可判。故成员默认通道的当前生产消费方为**零**,由纯函数测试锁定,属 R2(委派管理)/L4 接线的前瞻基建;为 L2 现加门 = 新语义面且必翻红既有零 ACL 集成用例(`l2_generalizes`),超出 M48 范围,不做。
+
+- **L1**(personal→project)目标 `project:<slug>` 不在 team 子树内 → 成员默认不命中,行为零变化;
 - 实现:promote 逐 owner 循环内多取一份本人成员行传入纯函数;测试自 promote.rs:943 扩。
 
 ## 7. 零变化清单
