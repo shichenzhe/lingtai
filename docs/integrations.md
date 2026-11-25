@@ -34,7 +34,7 @@ Two connection forms cover every MCP client (pick whichever matches the client's
 
 ### 4.2 Claude Code deep integration (`integrations/claude-code/`)
 
-Claude Code is the deepest-integrated client: it currently ships the **complete integration assets** (MCP settings template + the three hook scripts + the memory spec), wired in by manual copy — the three-step setup below is the authority for the setup manual (for the full MCP wire picture see [docs/api.md](api.md)). Directory contents: `hooks/` (three scripts) + `settings.example.json` + `CLAUDE-memory.md`.
+Claude Code is the deepest-integrated client: it ships the **complete integration assets** (MCP settings template + the three hook scripts + the memory spec); `lingtai install claude-code` (§4.6) wires them in automatically, and the three manual steps below are the manual way (for the full MCP wire picture see [docs/api.md](api.md)). Directory contents: `hooks/` (three scripts) + `settings.example.json` + `CLAUDE-memory.md`.
 
 1. **MCP**: copy the `mcpServers.lingtai` block from `settings.example.json` into your project (or `~/.claude/settings.json`); point `env.LINGTAI_URL` at the serve address.
 2. **Hooks**: in the settings template's three hook commands, replace `/path/to` with this repository's actual path; optional env vars are listed on each script's line below (`LINGTAI_USER` / `LINGTAI_URL` / `LINGTAI_TOKEN`).
@@ -60,12 +60,18 @@ Agent usage guidelines to merge into the project `CLAUDE.md` (per the file's cur
 - The 【LingTai 记忆索引】 injected into new sessions is only a catalog — drill into details with `mem_get`; before context compaction (/compact or automatic compaction) the index is injected again — if clues go missing after compaction, recover them with `mem_search` instead of inventing them.
 - When the server is unreachable (MCP call failure / `lingtai doctor` FAIL), fall back to the local copy of shared memory: first read the master index at `<shared_cache_dir>/MEMORY.md`, locate the scope, then read the subdirectory `MEMORY.md`, or Grep the tree directly (frontmatter scope/type/tags all work as grep anchors). The copy is a snapshot as of `manifest.toml`'s `generated_at`; label it truthfully when citing; while offline, write operations are unavailable (tell the user honestly; never fabricate a successful write).
 
-### 4.6 Quick-setup commands (**Planned — not yet implemented**)
+### 4.6 Quick-setup commands (`lingtai install` / `lingtai uninstall`)
 
-To match mainstream onboarding ergonomics (`claude mcp add` one-liners / Cursor deeplinks / community curl|bash installers), a `lingtai install <agent>` subcommand is planned — it writes the corresponding client config automatically:
+`lingtai install <target>` wires a client up in one shot — it writes the client-side integration assets (MCP registration / hooks / memory spec) automatically; `lingtai uninstall <target>` removes exactly what install wrote. Three targets:
 
-- `claude-code`: register the MCP server + the hook paths + a prompt to merge the memory spec;
-- `codex`: write the `[mcp_servers.lingtai]` section into `~/.codex/config.toml`;
-- `cursor`: write `~/.cursor/mcp.json`;
+| target | What install writes |
+|---|---|
+| `claude-code` | MCP registration `~/.claude.json` (`mcpServers.lingtai`) + the three hook scripts `~/.lingtai/hooks/` (`session-start.sh` / `session-end.sh` / `precompact.sh`, 0755) + hooks wiring `~/.claude/settings.json` (SessionStart / SessionEnd / PreCompact merge) + memory spec `~/.claude/CLAUDE.md` (marker section) |
+| `codex` | the `[mcp_servers.lingtai]` section in `~/.codex/config.toml` |
+| `cursor` | the `mcpServers.lingtai` key in `~/.cursor/mcp.json` |
 
-with a symmetric `lingtai uninstall <agent>`. **Planned — not yet implemented**; until it lands, use the manual steps above.
+Form: all three targets register the **stdio gateway** `lingtai local` — `command` is the absolute path of the lingtai binary install runs under (client launch needs no PATH lookup), `args = ["local"]`; nothing credential-bearing is written into the client config — credentials stay converged in `~/.lingtai/config.toml` (read by the `local` gateway and the CLI surface).
+
+Semantics: re-running install is idempotent (existing sections / keys are replaced in place, hook entries converge to exactly one entry of ours, the memory-spec marker section converges to exactly one block; a corrupt client-config JSON or an unclosed marker section errors out instead of writing); uninstall is symmetric and touches nothing beyond install's own writes — nothing installed means an idempotent no-op. After install: restart the client to take effect, then `lingtai doctor` verifies server connectivity (`lingtai config init` + `lingtai config set server_url <serve address>` first if the server address is not configured yet).
+
+§4.1–4.2 above remain the manual way (pick them when you need custom paths / partial wiring).

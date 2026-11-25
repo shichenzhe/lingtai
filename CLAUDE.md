@@ -49,7 +49,7 @@ scripts/accept-m3.sh                           # 唯一活跃验收：PG serve �
 | `lingtai-dream` | L2 离线提炼十 pass：encode（transcripts→episodic，内挂 audit_write 矛盾钩子 M43）/ audit（矛盾审计）/ upgrade / merge / profile / decay / link（记忆边）/ entity（M47 实体三元组抽取）/ promote（M44：personal→project 晋升 / project→team 泛化） |
 | `lingtai-mcp` | MCP 工具五件套 mem_search / mem_get / mem_add / mem_capture / mem_source；direct（serve 进程内直调 core）与 rest（local 网关转发）两形态同 schema；mem_search 返回 M47 起为包络 `{"hits", "graph_hits"?}`（R-M47-6 breaking，graph_hits 为实体图谱独立上下文块） |
 | `lingtai-serve` | axum：REST `/api` + MCP `/mcp` + Web UI（零 JS）+ 备份 + dream/ingest 调度 + auth（token/多用户）+ governance |
-| `lingtai-cli` | 二进制 `lingtai`：serve / local / save / search / get / index / export / gen / embed / watch / import / pull / eval / config / doctor（15 子命令） |
+| `lingtai-cli` | 二进制 `lingtai`：serve / local / save / search / get / index / export / gen / embed / watch / import / pull / eval / config / doctor / install / uninstall（17 子命令） |
 | `lingtai-ingest` | 多 Agent 会话采集适配层（`adapters/`：claude-code / pi / opencode / codex / gemini-cli / cursor / trae 等），切段/脱敏/时间保真公共层 |
 
 ### 关键结构决策

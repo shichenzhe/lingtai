@@ -34,7 +34,7 @@ lingtai 经 MCP 可接入**任意支持 MCP 的 Agent 客户端**——Claude Co
 
 ### 4.2 Claude Code 深度集成（`integrations/claude-code/`）
 
-Claude Code 是集成最深的客户端：目前提供**完整集成物**（MCP settings 模板 + hooks 三脚本 + 记忆规范），手动复制接入——下述三步即接入手册权威（MCP wire 全貌见 [docs/api.md](api.md)）。目录实况：`hooks/`（三脚本）+ `settings.example.json` + `CLAUDE-memory.md`。
+Claude Code 是集成最深的客户端：提供**完整集成物**（MCP settings 模板 + hooks 三脚本 + 记忆规范）；`lingtai install claude-code`（§4.6）自动接线，下述三步为手动方式（MCP wire 全貌见 [docs/api.md](api.md)）。目录实况：`hooks/`（三脚本）+ `settings.example.json` + `CLAUDE-memory.md`。
 
 1. **MCP**：把 `settings.example.json` 的 `mcpServers.lingtai` 复制进项目（或 `~/.claude/settings.json`）；`env.LINGTAI_URL` 指向 serve 地址。
 2. **Hooks**：把 settings 模板三处 hook 命令中的 `/path/to` 替换为本仓库实际路径；可选 env 见下方各脚本行（`LINGTAI_USER` / `LINGTAI_URL` / `LINGTAI_TOKEN`）。
@@ -60,12 +60,18 @@ Claude Code 是集成最深的客户端：目前提供**完整集成物**（MCP 
 - 新会话注入的【LingTai 记忆索引】只是目录，细节用 `mem_get` 深读；上下文压缩（/compact 或自动压缩）前会再次注入该索引——压缩后若发现线索丢失，以 `mem_search` 找回而非臆造。
 - 服务端不可达时（MCP 调用失败 / `lingtai doctor` FAIL）fallback 到共享记忆本地副本：先读 `<shared_cache_dir>/MEMORY.md` 总索引，按 scope 定位后读子目录 `MEMORY.md`，或直接 Grep 该树（frontmatter 的 scope/type/tags 均可作 grep 锚点）。副本为 `manifest.toml` 的 `generated_at` 时刻快照，引用时如实标注；离线期间写操作不可用（如实告知用户，不臆造写入成功）。
 
-### 4.6 快捷接入命令（**规划中，尚未实现**）
+### 4.6 快捷接入命令（`lingtai install` / `lingtai uninstall`）
 
-对齐主流接入体验（`claude mcp add` 一行命令 / Cursor deeplink / 社区 curl|bash 通用安装器），规划 `lingtai install <agent>` 子命令——自动写入对应客户端配置：
+`lingtai install <target>` 一键接入对应客户端——自动写入客户端侧集成物（MCP 注册 / hooks / 记忆规范）；`lingtai uninstall <target>` 对称卸载，只移除 install 写入的内容。三个 target：
 
-- `claude-code`：注册 MCP server + hooks 路径 + 提示并入记忆规范；
-- `codex`：写 `~/.codex/config.toml` 的 `[mcp_servers.lingtai]` 段；
-- `cursor`：写 `~/.cursor/mcp.json`；
+| target | install 写入落点 |
+|---|---|
+| `claude-code` | MCP 注册 `~/.claude.json`（`mcpServers.lingtai`）+ hooks 三脚本 `~/.lingtai/hooks/`（`session-start.sh` / `session-end.sh` / `precompact.sh`，0755）+ hooks 配置 `~/.claude/settings.json`（SessionStart / SessionEnd / PreCompact merge）+ 记忆规范 `~/.claude/CLAUDE.md`（marker 段） |
+| `codex` | `~/.codex/config.toml` 的 `[mcp_servers.lingtai]` 段 |
+| `cursor` | `~/.cursor/mcp.json` 的 `mcpServers.lingtai` 键 |
 
-并配对称的 `lingtai uninstall <agent>`。**规划中，尚未实现**——落地前请用上述手动步骤。
+形态：三 target 注册的都是 **stdio 网关** `lingtai local`——`command` 为 install 运行时 lingtai 二进制的绝对路径（客户端拉起不依赖 PATH），`args = ["local"]`；写入的客户端配置不含任何凭证，凭证收敛在 `~/.lingtai/config.toml`（由 `local` 网关与 CLI 面读取）。
+
+语义：install 重跑幂等（同段/键整体替换、hooks 条目收敛为恰一组、记忆规范 marker 段恒恰一段；客户端配置 JSON 损坏或 marker 段未闭合时报错拒写）；uninstall 对称移除 install 写入物——不动用户其他配置，无已安装内容即幂等无操作。装完重启客户端生效，`lingtai doctor` 验证服务端连通（未配置服务端地址先 `lingtai config init` + `lingtai config set server_url <serve 地址>`）。
+
+§4.1–4.2 为手动方式（需要自定义路径 / 只接部分面时选用）。
