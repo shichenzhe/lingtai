@@ -1,5 +1,16 @@
 # M49(spec §4):集群栈——nginx + api ×2 + worker ×1 + paradedb
 # (自带 pg_search + pgvector;Neo4j 可选 profile)
+x-lingtai-base: &lingtai-base      # YAML 扩展字段(x- 前缀顶层键不被当服务拉起):同镜像同配置,role 是唯一分叉
+  build:
+    context: ../..
+    dockerfile: environments/cluster/Dockerfile
+  image: lingtai-cluster:latest
+  volumes:
+    - ./server-config.toml:/app/config.toml:ro
+  depends_on:
+    db:
+      condition: service_healthy
+
 services:
   db:
     image: paradedb/paradedb:latest
@@ -15,17 +26,6 @@ services:
       interval: 5s
       timeout: 3s
       retries: 12
-
-  lingtai-base: &lingtai-base       # YAML 锚:同镜像同配置,role 是唯一分叉
-    build:
-      context: ../..
-      dockerfile: environments/cluster/Dockerfile
-    image: lingtai-cluster:latest
-    volumes:
-      - ./server-config.toml:/app/config.toml:ro
-    depends_on:
-      db:
-        condition: service_healthy
 
   lingtai-api-1:
     <<: *lingtai-base
