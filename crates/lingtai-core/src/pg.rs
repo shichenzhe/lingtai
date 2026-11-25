@@ -9219,7 +9219,7 @@ mod dual_tests {
     // ---- PG 独有：迁移双轨 / 维度 / pg_dump 恢复 ----
 
     /// schema_migrations 双轨等价：空库（drop schema 模拟）connect 建全链
-    /// v1..v4 并逐版记账；重连幂等（版本不重跑、数据不动）。
+    /// v1..v15 并逐版记账；重连幂等（版本不重跑、数据不动）。
     #[tokio::test]
     async fn pg_migrates_fresh_schema_and_reconnect_idempotent() {
         let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
@@ -9241,7 +9241,7 @@ mod dual_tests {
         }
         let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
             .await
-            .expect("空库 connect 应建全链 v1..v14（v13 = handoffs，M46-handoff 合并落地）");
+            .expect("空库 connect 应建全链 v1..v15（v14 = 实体图谱两表，M46；v15 = team_members + scope_meta，M48）");
         let versions: Vec<i64> =
             sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&s.pool)
@@ -9252,12 +9252,13 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
             "逐版记账（v7 = gen_cache；v8 = users；v9 = pg_search 索引——\
              tantivy 逃生舱跳过 DDL 但照记 9，R-M16-1；v10 = transcripts \
              owner 列，M18；v11 = memory_edges 边表，M21；v12 = project_team \
              归属表，M44；v13 = handoffs 交接单表，M46-handoff（2026-11-24 \
-             合并落地）；v14 = 实体图谱两表，M46）"
+             合并落地）；v14 = 实体图谱两表，M46；v15 = team_members + \
+             scope_meta，M48）"
         );
         let m = s.add_memory(&nm("全链迁移后的首条记忆")).await.unwrap();
         s.upsert_vector(&m.id, 2, &[0.99, 0.1]).await.unwrap();
@@ -9974,8 +9975,9 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
-            "自愈不得改写版本账（v13 = handoffs，M46-handoff 合并落地）"
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            "自愈不得改写版本账（v14 = 实体图谱两表，M46；v15 = team_members \
+             + scope_meta，M48）"
         );
     }
 
@@ -10038,8 +10040,9 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
-            "自愈不得改写版本账（v13 = handoffs，M46-handoff 合并落地）"
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            "自愈不得改写版本账（v14 = 实体图谱两表，M46；v15 = team_members \
+             + scope_meta，M48）"
         );
     }
 
