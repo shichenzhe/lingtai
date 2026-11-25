@@ -7149,6 +7149,37 @@ mod hybrid_tests {
         async fn delete_project_team(&self, project: &str) -> anyhow::Result<()> {
             crate::backend::StoreBackend::delete_project_team(self.inner.as_ref(), project).await
         }
+        // M48：trait 扩口（编译期强制补齐）——转发即可（本 mock 只注入
+        // touch/list 两类失败）
+        async fn list_team_members(&self) -> anyhow::Result<Vec<crate::backend::TeamMemberRow>> {
+            crate::backend::StoreBackend::list_team_members(self.inner.as_ref()).await
+        }
+        async fn upsert_team_member(
+            &self,
+            team: &str,
+            user: &str,
+            role: crate::backend::Role,
+        ) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::upsert_team_member(self.inner.as_ref(), team, user, role)
+                .await
+        }
+        async fn delete_team_member(&self, team: &str, user: &str) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::delete_team_member(self.inner.as_ref(), team, user).await
+        }
+        async fn list_scope_meta(&self) -> anyhow::Result<Vec<crate::backend::ScopeMetaRow>> {
+            crate::backend::StoreBackend::list_scope_meta(self.inner.as_ref()).await
+        }
+        async fn upsert_scope_meta(
+            &self,
+            scope: &str,
+            visibility: crate::backend::Visibility,
+        ) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::upsert_scope_meta(self.inner.as_ref(), scope, visibility)
+                .await
+        }
+        async fn delete_scope_meta(&self, scope: &str) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::delete_scope_meta(self.inner.as_ref(), scope).await
+        }
         // M15：users DAO trait 扩口（编译期强制补齐）——纯转发，本 mock 只
         // 注入 touch/list 两类失败
         async fn find_user_by_token_hash(

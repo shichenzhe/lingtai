@@ -39,11 +39,11 @@ use sqlx::{PgPool, Postgres, Row};
 
 use crate::backend::{
     AclRow, Edge, Entity, GenCacheRow, KnnFilter, NewEdge, ProjectTeamRow, Relation, ReplaceKind,
-    Role, ScopeSel, ScopeView, StatsCounts, StoreBackend, TimeRange, TranscriptUpsert, UserRecord,
-    VersionRow, canonical_edge, ensure_acl_input, ensure_edge_hops, ensure_edge_input,
-    ensure_edge_scopes, ensure_entity_input, ensure_handoff_input, ensure_relation_input,
-    ensure_relation_scopes, ensure_scope_input, ensure_user_exists, normalize_entity_name,
-    valid_username_shape,
+    Role, ScopeMetaRow, ScopeSel, ScopeView, StatsCounts, StoreBackend, TeamMemberRow, TimeRange,
+    TranscriptUpsert, UserRecord, VersionRow, Visibility, canonical_edge, ensure_acl_input,
+    ensure_edge_hops, ensure_edge_input, ensure_edge_scopes, ensure_entity_input,
+    ensure_handoff_input, ensure_relation_input, ensure_relation_scopes, ensure_scope_input,
+    ensure_user_exists, normalize_entity_name, valid_username_shape,
 };
 use crate::index::{MemFilter, SearchHit};
 use crate::model::{
@@ -1990,6 +1990,50 @@ impl StoreBackend for PgStore {
             .await
             .context("delete project_team")?;
         Ok(())
+    }
+
+    // ---- M48(spec §1)：team_members + scope_meta DAO —— Task 1 编译占位，Task 2 落 PG 实现 ----
+    //
+    // Task 1（M48，sqlite 侧）给 [`StoreBackend`] 扩了 6 个成员/档位方法且
+    // 沿 M15/M21/M46 先例**无默认实现**（漏报编译期失败教义）；PG 同形实现
+    // + v15 迁移（schema_migrations 记账 + 探针自愈）+ 双后端等价测试由
+    // M48 Task 2 落地。todo!() 是显式未实现哨兵：命中即炸，不留静默错误
+    // 返回的窗口（PG 部署在 Task 2 前不可达成员/档位面——serve 路由同为
+    // 后续 task 接线）。
+
+    /// M48 Task 2 接手：PG 团队成员全量（sqlite 同形，COLLATE "C" 升序）。
+    async fn list_team_members(&self) -> anyhow::Result<Vec<TeamMemberRow>> {
+        todo!("M48 Task 2: PG team_members list（sqlite 同形）")
+    }
+
+    /// M48 Task 2 接手：PG 成员行 UPSERT（sqlite 同形）。
+    async fn upsert_team_member(
+        &self,
+        _team: &str,
+        _user: &str,
+        _role: Role,
+    ) -> anyhow::Result<()> {
+        todo!("M48 Task 2: PG team_members upsert（sqlite 同形）")
+    }
+
+    /// M48 Task 2 接手：PG 删成员行（sqlite 同形，幂等空转）。
+    async fn delete_team_member(&self, _team: &str, _user: &str) -> anyhow::Result<()> {
+        todo!("M48 Task 2: PG team_members delete（sqlite 同形）")
+    }
+
+    /// M48 Task 2 接手：PG 档位全量（sqlite 同形，scope 升序）。
+    async fn list_scope_meta(&self) -> anyhow::Result<Vec<ScopeMetaRow>> {
+        todo!("M48 Task 2: PG scope_meta list（sqlite 同形）")
+    }
+
+    /// M48 Task 2 接手：PG 档位行 UPSERT（sqlite 同形）。
+    async fn upsert_scope_meta(&self, _scope: &str, _visibility: Visibility) -> anyhow::Result<()> {
+        todo!("M48 Task 2: PG scope_meta upsert（sqlite 同形）")
+    }
+
+    /// M48 Task 2 接手：PG 删档位行（sqlite 同形，回缺省 internal）。
+    async fn delete_scope_meta(&self, _scope: &str) -> anyhow::Result<()> {
+        todo!("M48 Task 2: PG scope_meta delete（sqlite 同形）")
     }
 
     // ---- M15（spec §12.11-3）：users DAO（与 SQLite 同形同口径） ----

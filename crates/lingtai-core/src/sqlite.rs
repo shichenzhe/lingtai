@@ -23,11 +23,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::backend::{
     AclRow, Edge, Entity, GenCacheRow, NewEdge, ProjectTeamRow, Relation, ReplaceKind, Role,
-    ScopeSel, ScopeView, StatsCounts, StoreBackend, TimeRange, TranscriptUpsert, UserRecord,
-    VersionRow, canonical_edge, ensure_acl_input, ensure_edge_hops, ensure_edge_input,
-    ensure_edge_scopes, ensure_entity_input, ensure_handoff_input, ensure_relation_input,
-    ensure_relation_scopes, ensure_scope_input, ensure_user_exists, normalize_entity_name,
-    valid_username_shape,
+    ScopeMetaRow, ScopeSel, ScopeView, StatsCounts, StoreBackend, TeamMemberRow, TimeRange,
+    TranscriptUpsert, UserRecord, VersionRow, Visibility, canonical_edge, ensure_acl_input,
+    ensure_edge_hops, ensure_edge_input, ensure_edge_scopes, ensure_entity_input,
+    ensure_handoff_input, ensure_relation_input, ensure_relation_scopes, ensure_scope_input,
+    ensure_user_exists, normalize_entity_name, valid_username_shape,
 };
 use crate::model::{
     CoreError, HandoffRecord, HandoffStatus, Memory, MemoryStatus, MemoryType, NewEvent,
@@ -87,8 +87,10 @@ const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tag
 /// handoffs 交接单表（跨用户会话交接通道，活跃单放行查询吃 (to_user,
 /// status) / (from_user, status) 双索引——原预留号位本合并兑现）；v14
 /// （M46，spec 2026-11-24 实体图谱）entities + entity_relations 两表
-/// （沿 `version < N` 链式判定序贯推进）。
-pub const SCHEMA_VERSION: i64 = 14;
+/// （沿 `version < N` 链式判定序贯推进）；v15（M48，spec 2026-11-25
+/// 团队成员实体与 scope 可见性档位）team_members + scope_meta 两表
+///（成员实体 `(team, user)` 主键 + 共享 scope 根开放度档位）。
+pub const SCHEMA_VERSION: i64 = 15;
 
 /// 缺省向量维度（R-M3-6：bge-m3 口径 1024）。sqlite-vec vec0 表按
 /// open 时的 dims 建（[`SqliteStore::open_with_dims`]）；既有表的维度
@@ -339,6 +341,27 @@ CREATE TABLE IF NOT EXISTS entity_relations (
   PRIMARY KEY (src_id, dst_id, predicate, source_memory_id)
 );
 CREATE INDEX IF NOT EXISTS idx_entity_relations_dst ON entity_relations(dst_id);
+";
+
+/// v15 迁移(M48,spec §1,与 PG `MIGRATE_V15` 语义等价):成员实体 +
+/// 档位两表。纯增量:空表态非 personal scope 恒 internal 可见 = 现状
+/// (零漂移)。`IF NOT EXISTS` 幂等(迁移链步与自愈重放共用)。
+const MIGRATE_V15: &str = "
+CREATE TABLE IF NOT EXISTS team_members (
+  team       TEXT NOT NULL,
+  \"user\"   TEXT NOT NULL,
+  role       TEXT NOT NULL CHECK (role IN ('reader','writer','admin')),
+  created_at TEXT NOT NULL,
+  modified_at TEXT NOT NULL,
+  PRIMARY KEY (team, \"user\")
+);
+CREATE INDEX IF NOT EXISTS idx_team_members_user ON team_members(\"user\");
+CREATE TABLE IF NOT EXISTS scope_meta (
+  scope       TEXT PRIMARY KEY,
+  visibility  TEXT NOT NULL CHECK (visibility IN ('private','internal')),
+  created_at  TEXT NOT NULL,
+  modified_at TEXT NOT NULL
+);
 ";
 
 /// SQLite 底账（[`StoreBackend`] 实现）。单连接 + Mutex 串行化访问；
@@ -765,6 +788,21 @@ impl SqliteStore {
                     return Err(e);
                 }
             }
+        }
+        if version < 15 {
+            // M48(spec §1):team_members + scope_meta 两表
+            conn.execute_batch(MIGRATE_V15)
+                .context("migrate to v15 (team_members + scope_meta)")?;
+        } else if !table_exists(&conn, "team_members")? || !table_exists(&conn, "scope_meta")? {
+            // M48 自愈(M10-TA4 教义):表缺失 → info + 补建空表;成员行
+            // 丢失重授、档位行丢失回缺省 internal(向开放方向回退,语义
+            // 安全,与 v8 空表重建 bootstrap 账号同族)
+            tracing::info!(
+                "team_members/scope_meta 表缺失(user_version=15 已记账):\
+                 自愈补建空表(M48)"
+            );
+            conn.execute_batch(MIGRATE_V15)
+                .context("self-heal recreate v15 tables")?;
         }
         let dims = resolve_vec_dims(&conn, dims)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -1561,6 +1599,101 @@ impl SqliteStore {
             "DELETE FROM project_team WHERE project = ?1",
             params![project],
         )?;
+        Ok(())
+    }
+
+    // ---- M48(spec §1):team_members + scope_meta DAO(v15 表;与 PG 实现等价) ----
+
+    /// 全部成员行,team 升序(确定性,与 PG 同形——BINARY 序)。
+    pub(crate) fn list_team_members(&self) -> anyhow::Result<Vec<TeamMemberRow>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT team, \"user\", role, created_at, modified_at FROM team_members \
+             ORDER BY team ASC, \"user\" ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let role: String = r.get(2)?;
+            Ok(TeamMemberRow {
+                team: r.get(0)?,
+                user: r.get(1)?,
+                role: Role::from_str(&role).map_err(|e| from_sql_conv(2, e))?,
+                created_at: r.get(3)?,
+                modified_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 成员行 UPSERT:created_at 首插定、modified_at 每写刷新。
+    pub(crate) fn upsert_team_member(
+        &self,
+        team: &str,
+        user: &str,
+        role: Role,
+    ) -> anyhow::Result<()> {
+        let conn = self.inner.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO team_members (team, \"user\", role, created_at, modified_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(team, \"user\") DO UPDATE SET
+               role = excluded.role,
+               modified_at = excluded.modified_at",
+            params![team, user, role.as_str(), now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// 删成员行;行不存在 → Ok 空转(幂等)。
+    pub(crate) fn delete_team_member(&self, team: &str, user: &str) -> anyhow::Result<()> {
+        let conn = self.inner.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM team_members WHERE team = ?1 AND \"user\" = ?2",
+            params![team, user],
+        )?;
+        Ok(())
+    }
+
+    /// 全部档位行,scope 升序。
+    pub(crate) fn list_scope_meta(&self) -> anyhow::Result<Vec<ScopeMetaRow>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT scope, visibility, created_at, modified_at FROM scope_meta \
+             ORDER BY scope ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let visibility: String = r.get(1)?;
+            Ok(ScopeMetaRow {
+                scope: r.get(0)?,
+                visibility: Visibility::parse(&visibility).map_err(|e| from_sql_conv(1, e))?,
+                created_at: r.get(2)?,
+                modified_at: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 档位行 UPSERT。
+    pub(crate) fn upsert_scope_meta(
+        &self,
+        scope: &str,
+        visibility: Visibility,
+    ) -> anyhow::Result<()> {
+        let conn = self.inner.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO scope_meta (scope, visibility, created_at, modified_at)
+             VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(scope) DO UPDATE SET
+               visibility = excluded.visibility,
+               modified_at = excluded.modified_at",
+            params![scope, visibility.as_str(), now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// 删档位行(= 回缺省 internal);行不存在 → Ok 空转(幂等)。
+    pub(crate) fn delete_scope_meta(&self, scope: &str) -> anyhow::Result<()> {
+        let conn = self.inner.conn.lock().unwrap();
+        conn.execute("DELETE FROM scope_meta WHERE scope = ?1", params![scope])?;
         Ok(())
     }
 
@@ -3180,6 +3313,44 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.delete_project_team(&project)).await
     }
 
+    // ---- M48(spec §1):team_members + scope_meta DAO trait 桥(阻塞池转发,同 project_team 先例) ----
+
+    async fn list_team_members(&self) -> anyhow::Result<Vec<TeamMemberRow>> {
+        let store = self.clone();
+        on_blocking_pool(move || store.list_team_members()).await
+    }
+
+    async fn upsert_team_member(&self, team: &str, user: &str, role: Role) -> anyhow::Result<()> {
+        let store = self.clone();
+        let team = team.to_string();
+        let user = user.to_string();
+        on_blocking_pool(move || store.upsert_team_member(&team, &user, role)).await
+    }
+
+    async fn delete_team_member(&self, team: &str, user: &str) -> anyhow::Result<()> {
+        let store = self.clone();
+        let team = team.to_string();
+        let user = user.to_string();
+        on_blocking_pool(move || store.delete_team_member(&team, &user)).await
+    }
+
+    async fn list_scope_meta(&self) -> anyhow::Result<Vec<ScopeMetaRow>> {
+        let store = self.clone();
+        on_blocking_pool(move || store.list_scope_meta()).await
+    }
+
+    async fn upsert_scope_meta(&self, scope: &str, visibility: Visibility) -> anyhow::Result<()> {
+        let store = self.clone();
+        let scope = scope.to_string();
+        on_blocking_pool(move || store.upsert_scope_meta(&scope, visibility)).await
+    }
+
+    async fn delete_scope_meta(&self, scope: &str) -> anyhow::Result<()> {
+        let store = self.clone();
+        let scope = scope.to_string();
+        on_blocking_pool(move || store.delete_scope_meta(&scope)).await
+    }
+
     // ---- M15：users DAO trait 桥（阻塞池转发，同 ACL 先例） ----
 
     async fn find_user_by_token_hash(
@@ -4723,6 +4894,68 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(version, SCHEMA_VERSION, "v5 库重开应迁移到 v6");
+    }
+
+    // ---- M48(spec §1):team_members + scope_meta(v15 迁移 + DAO + 自愈) ----
+
+    /// v15 迁移 + M48 DAO 全链（trait 对象走 async 桥——
+    /// acl_roundtrip_and_migration_v6 同区同族）：成员 UPSERT 覆盖 +
+    /// team/user 升序确定性 + 删除幂等；档位 UPSERT 覆盖 + 删除（回缺省
+    /// internal）；`user_version=15` 已记账但表被 DROP → 重开自愈补建
+    /// **空表**（档位行不恢复、成员表不受牵连——M10-TA4 教义）。
+    #[tokio::test]
+    async fn v15_team_members_scope_meta_roundtrip_and_selfheal() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt: std::sync::Arc<dyn StoreBackend> =
+            Arc::new(SqliteStore::open(&dir.path().join("t.sqlite")).unwrap());
+        // 成员 UPSERT 覆盖 + 全量升序 + 删除幂等
+        lt.upsert_team_member("team:eng", "bob", Role::Writer)
+            .await
+            .unwrap();
+        lt.upsert_team_member("team:eng", "bob", Role::Admin)
+            .await
+            .unwrap();
+        lt.upsert_team_member("team:eng", "alice", Role::Reader)
+            .await
+            .unwrap();
+        let rows = lt.list_team_members().await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].user, "alice");
+        assert_eq!(rows[1].role, Role::Admin);
+        assert_ne!(rows[1].created_at, rows[1].modified_at); // 首插定 vs 每写刷新
+        lt.delete_team_member("team:eng", "ghost").await.unwrap(); // 幂等空转
+        // 档位 UPSERT 覆盖 + 删除（回缺省）
+        lt.upsert_scope_meta("team:eng", Visibility::Private)
+            .await
+            .unwrap();
+        lt.upsert_scope_meta("team:eng", Visibility::Internal)
+            .await
+            .unwrap();
+        assert_eq!(
+            lt.list_scope_meta().await.unwrap()[0].visibility,
+            Visibility::Internal
+        );
+        lt.delete_scope_meta("team:eng").await.unwrap();
+        assert!(lt.list_scope_meta().await.unwrap().is_empty());
+        // 自愈：DROP 后重开补建空表
+        lt.upsert_scope_meta("project:x", Visibility::Private)
+            .await
+            .unwrap();
+        drop(lt);
+        let path = dir.path().join("t.sqlite");
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute("DROP TABLE scope_meta", []).unwrap();
+        drop(raw);
+        let lt2: std::sync::Arc<dyn StoreBackend> = Arc::new(SqliteStore::open(&path).unwrap());
+        assert!(lt2.list_scope_meta().await.unwrap().is_empty());
+        assert_eq!(lt2.list_team_members().await.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn two_seg_root_three_forms() {
+        assert_eq!(crate::backend::two_seg_root("team:eng:lingtai"), "team:eng");
+        assert_eq!(crate::backend::two_seg_root("project:x"), "project:x");
+        assert_eq!(crate::backend::two_seg_root("team:eng"), "team:eng");
     }
 
     /// M13-TB：gen_cache 迁移 v7 + 自愈 + 幂等重放——v6 库重开推进到 v7、

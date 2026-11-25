@@ -82,6 +82,73 @@ pub struct ProjectTeamRow {
     pub modified_at: String,
 }
 
+/// team_members 行(M48,spec §1):成员实体——`(team, user)` 主键 + 角色。
+/// `team` 为全形两段根 `team:<name>`(与 `ProjectTeamRow::team` 同形);
+/// 名单是授权数据,写侧白名单校验在 serve 写入面收口(users/project_team 先例)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamMemberRow {
+    pub team: String,
+    pub user: String,
+    pub role: Role,
+    pub created_at: String,
+    pub modified_at: String,
+}
+
+/// scope_meta 行(M48,spec §1):共享 scope 根档位——库开放度。
+/// `scope` 为两段根 `team:<name>` / `project:<slug>`(personal:* 拒绝)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeMetaRow {
+    pub scope: String,
+    pub visibility: Visibility,
+    pub created_at: String,
+    pub modified_at: String,
+}
+
+/// 可见性档位(M48):internal = 已认证可读(现状缺省);private = 仅成员/
+/// 显式行/根主。开放度偏序 internal > private(天花板比较,spec §4)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    Private,
+    Internal,
+}
+
+impl Visibility {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Internal => "internal",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, CoreError> {
+        match s {
+            "private" => Ok(Self::Private),
+            "internal" => Ok(Self::Internal),
+            other => Err(CoreError::Invalid(format!(
+                "unknown visibility: {other} (allowed: private | internal)"
+            ))),
+        }
+    }
+
+    /// 开放度比较:self 比 other 更开放(R-M48-4 天花板:project 档位
+    /// more_open_than 所属 team 档位 → 违例)。
+    pub fn more_open_than(&self, other: &Self) -> bool {
+        matches!((self, other), (Self::Internal, Self::Private))
+    }
+}
+
+/// scope 的两段根(冒号前两段;不足两段整段返回):`team:eng:lingtai`
+/// → `team:eng`,`project:x` → `project:x`。is_visible 内存谓词与 serve
+/// role_for 兜底共用(两处同口径)。
+pub fn two_seg_root(scope: &str) -> String {
+    let mut segs = scope.split(':');
+    let a = segs.next().unwrap_or_default();
+    match segs.next() {
+        Some(b) => format!("{a}:{b}"),
+        None => a.to_string(),
+    }
+}
+
 /// 行级可见性视图（M10-TA，R-M10-1）：某用户对记忆行的可见性上下文。
 ///
 /// 可见谓词统一为 **(非 personal scope) ∪ (personal:\<me\>) ∪ (显式 ACL 行)**
@@ -1298,6 +1365,28 @@ pub trait StoreBackend: Send + Sync {
     /// 删 ACL 行（M9-T2）：行不存在 → `Ok(())` 空转（幂等——REST/UI 的
     /// DELETE 语义同 204 不区分存在性）。
     async fn delete_acl(&self, scope: &str, user: &str) -> anyhow::Result<()>;
+
+    /// 团队成员全量(M48):管理面清单与 serve 快照共用(GET /api/teams、
+    /// ScopeGuard——serve 侧按 user 过滤,同 `list_acl()` 快照模式)。
+    /// team 升序确定性返回。
+    async fn list_team_members(&self) -> anyhow::Result<Vec<TeamMemberRow>>;
+
+    /// 成员行 UPSERT(M48):同 `(team, user)` 覆盖 role;created_at 首插
+    /// 定、modified_at 每写刷新。白名单校验在 serve 写入面收口(ACL 同口径)。
+    async fn upsert_team_member(&self, team: &str, user: &str, role: Role) -> anyhow::Result<()>;
+
+    /// 删成员行;行不存在 → Ok 空转(幂等,与 delete_acl 同口径)。
+    async fn delete_team_member(&self, team: &str, user: &str) -> anyhow::Result<()>;
+
+    /// scope_meta 全量(M48):档位快照 + 管理面清单共用;scope 升序。
+    async fn list_scope_meta(&self) -> anyhow::Result<Vec<ScopeMetaRow>>;
+
+    /// 档位行 UPSERT(M48):同 scope 覆盖 visibility。天花板校验在 serve
+    /// 写入面收口(spec §4 三收口点),DAO 不判。
+    async fn upsert_scope_meta(&self, scope: &str, visibility: Visibility) -> anyhow::Result<()>;
+
+    /// 删档位行 = 回缺省 internal;行不存在 → Ok 空转(幂等)。
+    async fn delete_scope_meta(&self, scope: &str) -> anyhow::Result<()>;
 
     // ---- M44（spec Part C）：project_team DAO（项目归属映射；两后端同形） ----
 
