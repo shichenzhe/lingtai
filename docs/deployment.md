@@ -1,60 +1,62 @@
-# 部署与运维（deployment）
+# Deployment & Operations (deployment)
 
-> **定位**：本文件是 LingTai 存储运维与部署形态的权威文档——备份与灾备、PG 三件套部署、图引擎适配层、PG 单写者守卫、DSN 安全与 doctor、export/清理运维面，以及单机/团队两种部署形态与待人工验收清单。配置键参考见 [configuration.md](configuration.md)；测试容器环境见 [testing.md](testing.md)。
+English | [简体中文](deployment.zh-CN.md)
 
-## 1. 备份与灾备
+> **Scope**: This document is the authoritative reference for LingTai's storage operations and deployment topologies — backup and disaster recovery, the PG trio deployment, the graph-engine adapter layer, the PG single-writer guard, DSN security and doctor, the export/cleanup operations surface, plus the single-machine/team deployment topologies and the pending-manual-acceptance checklist. For the configuration key reference see [configuration.md](configuration.md); for the test container environment see [testing.md](testing.md).
 
-- **备份**：`[backup] strategy="snapshot" interval_secs=300 keep=24`——SQLite 文件快照滚动保留；PG 走 `pg_dump -Fc`（密码经 **PGPASSWORD env** 不进 argv；pg_dump 路径可经 PG_DUMP_BIN 覆盖；缺失启动 warn）。快照两后端同走**临时名 + rename 原子写**（强退/断电至多留 `.tmp` 残留——正式名要么完整要么不在）。**pg_search 形态灾备**：dump 产物内嵌 bm25 索引 DDL 与扩展项——恢复目标库必须具备 pg_search ≥ 0.25 + `shared_preload_libraries='pg_search'`（否则 restore 建索引处硬失败，正确拦下"恢复到跑不了 BM25 的库"）；paradedb 镜像全新库 restore 的 `schema "paradedb" already exists` 为已知良性 ignore。恢复链路有验收冒烟（accept-m3 段 B：dump → 全新库 restore → connect → bm25 命中；脚本体系见 [testing.md](testing.md)）。
+## 1. Backup and disaster recovery
 
-## 2. PostgreSQL 三件套部署
+- **Backup**: `[backup] strategy="snapshot" interval_secs=300 keep=24` — SQLite file snapshots kept on a rolling basis; PG goes through `pg_dump -Fc` (the password travels via the **PGPASSWORD env**, never argv; the pg_dump path can be overridden with PG_DUMP_BIN; a missing binary logs a startup warning). Snapshots on both backends use a **temp name + atomic rename write** (a hard kill/power cut leaves at most a `.tmp` residue — the final name is either fully written or absent). **pg_search-mode disaster recovery**: the dump embeds bm25 index DDL and extension items — the restore target database must have pg_search ≥ 0.25 + `shared_preload_libraries='pg_search'` (otherwise restore hard-fails at the index-creation step, correctly blocking "restore into a database that cannot run BM25"); the `schema "paradedb" already exists` error when restoring into a fresh database on the paradedb image is a known-benign ignore. The restore path has an acceptance smoke (accept-m3 stage B: dump → restore into a fresh database → connect → bm25 hit; for the script system see [testing.md](testing.md)).
 
-- **PG 三件套部署**：三形态——paradedb 官方镜像（自带 pg_search+pgvector+preload）/ 既有 PG 装 deb/rpm/pkg（PG15+，`shared_preload_libraries='pg_search'` 必需）/ 托管 PG 无法 preload → `bm25_backend="tantivy"` 逃生舱。connect 教义：`CREATE EXTENSION IF NOT EXISTS pg_search` + extversion ≥ 0.25 代际门（R-M16-6）+ v9 索引自愈。部署形态全景见本文 §7；团队模板 `config.server.example.toml` 的键位说明见 [configuration.md](configuration.md)。
+## 2. PostgreSQL trio deployment
 
-最小 PG 配置（dsn 缺失 / 连不上启动**明确报错，绝不回退 sqlite**）：
+- **PG trio deployment**: three forms — the official paradedb image (ships pg_search+pgvector+preload) / existing PG plus deb/rpm/pkg packages (PG15+, `shared_preload_libraries='pg_search'` required) / managed PG without preload → the `bm25_backend="tantivy"` escape hatch. Connect doctrine: `CREATE EXTENSION IF NOT EXISTS pg_search` + the extversion ≥ 0.25 generation gate (R-M16-6) + v9 index self-healing. For the full deployment-topology picture see §7 of this document; for the key map of the team template `config.server.example.toml` see [configuration.md](configuration.md).
+
+Minimal PG configuration (missing dsn / unreachable at startup = explicit error, never a silent fallback to sqlite):
 
 ```toml
 [storage]
 backend = "postgres"
-data_dir = "./data"            # pg_search 模式下仅承载快照目录
+data_dir = "./data"            # in pg_search mode this only holds the snapshot directory
 
 [storage.postgres]
 dsn = "postgresql://user:pass@host:5432/lingtai"
-max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显式逃生舱
+max_pool = 8                   # bm25_backend defaults to pg_search; "tantivy" = explicit escape hatch
 ```
 
-## 3. 图引擎适配层（GraphBackend）
+## 3. Graph engine adapter layer (GraphBackend)
 
-- **图引擎适配层**：`GraphBackend` 独立 trait（`graph_neighborhood` / `sync_edges` / `rebuild_graph` 三法）三实现——**RelationalGraph**（递归 CTE，双后端通用，缺省零漂移）、**AgeGraph**（Apache AGE openCypher，PG 同库同事务强一致镜像；openCypher 无参数绑定——字符串值经 `cypher_escape` 转义拼接，seed id 走白名单）、**Neo4jGraph**（neo4rs bolt 原生 `$param` 绑定——注入结构性闭死；跨服务**最终一致**：边写经 `EdgeMirrorHook` 追写镜像，失败 warn + 计数不回滚，启动 rebuild 全量收敛；hops 钳 1..=2 白名单两条字面语句分派）。**memory_edges 表恒为事实源**：图引擎只作查询面镜像，节点元数据实时自 memories 表装配；检索融合路径零触碰。**图/存储后端解耦**：权威键 `[storage.graph] graph_backend`（未设回落 `[storage.postgres] graph_backend`），`"neo4j"` 与存储正交（sqlite/PG + Neo4j 均合法；sqlite+age 启动拒绝——同库同事务前提），`[storage.graph.neo4j] {uri,user,password}` 三键必填。三实现同数据同查询集合一致由真容器用例锁定（容器矩阵见 [testing.md](testing.md)）。
+- **Graph engine adapter layer**: `GraphBackend` is an independent trait (three methods: `graph_neighborhood` / `sync_edges` / `rebuild_graph`) with three implementations — **RelationalGraph** (recursive CTE, common to both backends, default with zero drift), **AgeGraph** (Apache AGE openCypher, strong-consistency mirror in the same PG database and transaction; openCypher has no parameter binding — string values are escaped and concatenated via `cypher_escape`, and seed ids go through a whitelist), **Neo4jGraph** (neo4rs bolt native `$param` binding — injection structurally closed; cross-service **eventual consistency**: edge writes are mirrored via `EdgeMirrorHook`, failures log a warn + counter without rolling back, and a startup rebuild converges the full set; hops clamped to 1..=2 with dispatch across two whitelisted literal statements). **The memory_edges table is always the source of truth**: graph engines serve only as a query-surface mirror, node metadata is assembled live from the memories table, and the retrieval fusion path is untouched. **Graph/storage backend decoupling**: the authoritative key is `[storage.graph] graph_backend` (falls back to `[storage.postgres] graph_backend` when unset); `"neo4j"` is orthogonal to storage (sqlite/PG + Neo4j are both legal; sqlite+age is rejected at startup — same-database same-transaction premise); the three keys `{uri,user,password}` under `[storage.graph.neo4j]` are all required. Same-data same-query-set consistency across the three implementations is locked by real-container cases (container matrix in [testing.md](testing.md)).
 
-## 4. PG 单写者守卫
+## 4. PG single-writer guard
 
-- **PG 单写者守卫**：PG 形态 connect 成功 = 已取 session advisory lock（专用守卫连接长持）；同库第二实例启动 fail-fast 明确报错——「一库一 serve」由机器级互斥强制（守卫恒占 max_pool 1 条）。**周期探活**：serve 启动 spawn 周期任务（缺省 30s，`guard_probe_secs` 可配，0 = 关闭）经守卫连接自检 `pg_locks` 锁持有（既探活又验锁在，探针 10s 超时封顶），失联/失锁/超时 → `error!` + `exit(1)` fail-closed（宁可停服不可双写）；成功静默零日志。部署注记：勿对 lingtai 角色开 `idle_session_timeout`（静默掐守卫 = split-brain 窗口）。SQLite 形态零触碰（tantivy 文件锁）。
+- **PG single-writer guard**: in PG mode, a successful connect = the session advisory lock has been taken (held long-term on a dedicated guard connection); a second instance on the same database fail-fasts with an explicit error — "one database, one serve" is enforced at machine level (the guard permanently occupies one of max_pool). **Periodic liveness probing**: serve startup spawns a periodic task (default 30s, configurable via `guard_probe_secs`, 0 = off) that self-checks lock holding in `pg_locks` over the guard connection (probing both liveness and that the lock is held; the probe caps at a 10s timeout); lost connection / lost lock / timeout → `error!` + `exit(1)` fail-closed (stopping the service beats dual writers); on success it stays silent with zero logs. Deployment note: do not enable `idle_session_timeout` for the lingtai role (silently killing the guard = a split-brain window). SQLite mode is untouched (tantivy file lock).
 
-## 5. DSN 安全与 doctor
+## 5. DSN security and doctor
 
-- **DSN 安全**：日志/错误链全程 `redact_dsn`；`strip_dsn_password` 用于展示。
-- **doctor**：探测 serve 健康（连通/索引/鉴权三态行；黑洞地址 5s 超时判 FAIL 不挂起）。
+- **DSN security**: `redact_dsn` throughout the log/error chain; `strip_dsn_password` for display.
+- **doctor**: probes serve health (connectivity/index/auth as three-state rows; black-hole addresses hit a 5s timeout and report FAIL instead of hanging).
 
-## 6. export 与残留清理
+## 6. export and residue cleanup
 
-- **export**：Markdown 逃生舱（按 scope/status 导出记忆层；`--with-transcripts` opt-in 追加 T0 原文——`--transcript-max-chars` 缺省 24000 沿 dream 24k 口径、0 不截断，截断行标 `truncated`/`chars_total` 不静默；本地直读 = 文件系统权限即授权）。UI 侧 `/ui/export` 页 + `/ui/export/download` 单文件下载（逐条口径与 CLI 同源复用）。
-- **cleanup-tmp.sh**（已归档 `scripts/archive/`，R-SCRPT-2）：残留清理（dry-run 缺省；`--yes <path>` + `--count N` 锁 + 24h 年龄保护）。
+- **export**: the Markdown escape hatch (exports the memory tier by scope/status; `--with-transcripts` opts in to appending T0 originals — `--transcript-max-chars` defaults to 24000 following the dream 24k convention, 0 means no truncation, and truncated lines are marked with `truncated`/`chars_total` rather than silently cut; local direct read = filesystem permission is the authorization). UI side: the `/ui/export` page + `/ui/export/download` single-file download (per-item semantics shared with and reused from the CLI).
+- **cleanup-tmp.sh** (archived under `scripts/archive/`, R-SCRPT-2): residue cleanup (dry-run by default; `--yes <path>` + a `--count N` lock + 24h age protection).
 
-## 7. 部署形态
+## 7. Deployment topologies
 
-**形态 A 单机**：`lingtai serve`（sqlite）+ Claude Code hooks 指本机（接入物见 [integrations.md](integrations.md)）；`lingtai local` 8421 网关可选。
+**Topology A — single machine**: `lingtai serve` (sqlite) + Claude Code hooks pointing at the local machine (integration artifacts in [integrations.md](integrations.md)); the `lingtai local` 8421 gateway is optional.
 
-**形态 B 团队**：服务器 PG 三件套（事实表 + pgvector + pg_search——paradedb 镜像 / deb+rpm+pkg + preload / 托管 PG 走 tantivy 逃生舱，见本文 §2），`config.server.example.toml` 模板；成员配 `~/.lingtai/config.toml`（server_url+token）+ watch 同步（见 [integrations.md](integrations.md)）；管理员用 UI 审核/ACL。同一 PG 库只跑一个 serve 实例（session advisory lock 启动强制，第二实例明确报错退出——见本文 §4 单写者守卫）。多团队 runbook 按序：建号 → 成员持本人 token 走 local 网关 → 开门禁（`[governance] require_approval`）→ 落 ACL → project-team 映射。
+**Topology B — team**: server-side PG trio (fact tables + pgvector + pg_search — paradedb image / deb+rpm+pkg + preload / managed PG via the tantivy escape hatch, see §2 of this document), the `config.server.example.toml` template; members configure `~/.lingtai/config.toml` (server_url+token) + watch sync (see [integrations.md](integrations.md)); admins use the UI for review/ACL. Only one serve instance runs per PG database (enforced at startup by the session advisory lock; a second instance errors out explicitly — see §4, the single-writer guard, of this document). Multi-team runbook in order: create accounts → members use their own token through the local gateway → enable the write gate (`[governance] require_approval`) → apply ACLs → project-team mapping.
 
-## 8. 待人工验收清单
+## 8. Pending manual acceptance checklist
 
-**待人工验收**（需真实环境；本清单为权威完整面，README 验收速览链接至此）：
+**Pending manual acceptance** (requires real environments; this list is the authoritative complete surface — the README acceptance quick-view links here):
 
-- 双机 watch 同步；
-- Claude Code 全链路（SessionEnd→transcripts→dream→review→gen + PreCompact 三项）；
-- 真实 PG 服务器部署（含 pg_search 三形态之一 + pg_dump 备份恢复演练——恢复目标库须具备 pg_search + preload）；
-- 多用户三角色走查；
-- 内网 vLLM/Embedding/Reranker 实探（reranker 形状探测定 `format` 取值——tei/cohere 双形态在管，其余形状仍不进管线）；
-- 图引擎部署实探（AGE 扩展安装 + `graph_backend="age"`，或独立 Neo4j 实例 + `[storage.graph] graph_backend="neo4j"`——三实现同查询面）；
-- LOCOMO/LongMemEval 真基线实跑（转换命令链见 [testing.md](testing.md) eval 外部基准节）；
-- 多 Agent 采集实机矩阵（fixture 落地的 adapter 待真机验证——见 [integrations.md](integrations.md)）。
+- Two-machine watch sync;
+- Claude Code full chain (SessionEnd→transcripts→dream→review→gen + the three PreCompact items);
+- Real PG server deployment (including one of the three pg_search forms + a pg_dump backup/restore drill — the restore target database must have pg_search + preload);
+- Multi-user three-role walkthrough;
+- On-prem vLLM/Embedding/Reranker live probing (reranker shape probing determines the `format` value — the tei/cohere dual forms are managed; other shapes still stay out of the pipeline);
+- Graph engine deployment live probing (AGE extension install + `graph_backend="age"`, or a standalone Neo4j instance + `[storage.graph] graph_backend="neo4j"` — the same query surface across all three implementations);
+- LOCOMO/LongMemEval real baseline runs (conversion command chain in [testing.md](testing.md), the eval external-benchmark section);
+- Multi-Agent ingestion live-machine matrix (fixture-landed adapters pending real-machine verification — see [integrations.md](integrations.md)).

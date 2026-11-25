@@ -1,137 +1,140 @@
-# 配置参考（configuration）
+# Configuration Reference (configuration)
 
-本文是 lingtai **全部节/键/缺省的权威参考**（服务端 + 客户端）。示例文件约定：
+English | [简体中文](configuration.zh-CN.md)
 
-- **`config.example.toml` 是唯一示例源**（本地单机形态）；团队 PG 部署模板另见 `config.server.example.toml`。
-- **零生效键铁则**：`config.example.toml` 全部键只以注释示例存在、零生效键（`example_config_effective_keys_frozen` 测试锁定）——铁则本体见 [docs/frozen-contracts.md](frozen-contracts.md)。
-- 降级铁则：`[llm.*]` 全部可选——未配置 = 能力关闭不报错（检索退化纯 BM25、L0/gen 降级省段）。
-- 部署形态与运维背景见 [docs/deployment.md](deployment.md)；架构背景见 [docs/architecture.md](architecture.md)。
+This document is the **authoritative reference for every section/key/default** of lingtai (server + client). Example-file conventions:
 
-## 1. 服务器（[server]）
+- **`config.example.toml` is the single example source** (local single-machine form); for the team PG deployment template see `config.server.example.toml`.
+- **Zero-effective-key invariant**: every key in `config.example.toml` exists only as a commented example, zero effective keys (locked by the `example_config_effective_keys_frozen` test) — the invariant itself is in [docs/frozen-contracts.md](frozen-contracts.md).
+- Degradation rule: all of `[llm.*]` is optional — unconfigured = capability off, never an error (retrieval degrades to pure BM25, L0/gen degrades by skipping segments).
+- For deployment forms and operations background see [docs/deployment.md](deployment.md); for architecture background see [docs/architecture.md](architecture.md).
 
-| 节.键 | 缺省 | 说明 |
+## 1. Server ([server])
+
+| Section.key | Default | Description |
 |---|---|---|
-| `server.bind` | `0.0.0.0:8420` | 监听 |
-| `server.auth_token` | 无 | bootstrap 超管（可选；users 表多用户的管理通道） |
-| `[auth]`（任意形态，含空段） | — | **已移除（M15）**：出现即启动报错附迁移指引；账号走 users 表 |
+| `server.bind` | `0.0.0.0:8420` | Listen address |
+| `server.auth_token` | none | Bootstrap super admin (optional; the management channel for users-table multi-user mode) |
+| `[auth]` (any form, including an empty section) | — | **Removed (M15)**: presence fails startup with migration guidance; accounts live in the users table |
 
-最小定制示例（完整注释字典见冻结的 `config.example.toml`——该文件零生效键）：
+Minimal customization example (for the full commented dictionary see the frozen `config.example.toml` — that file has zero effective keys):
 
 ```toml
 [server]
 bind = "0.0.0.0:8420"
-# auth_token = "<长随机串>"   # Token 鉴权：缺省不写 = 关闭；写入非空值 = 开启（bootstrap 超管通道）
-#                             # 生成建议 openssl rand -hex 32；多用户账号由超管经 POST /api/users 建号入库
+# auth_token = "<long random string>"   # Token auth: omit by default = off; a non-empty value = on (bootstrap super-admin channel)
+#                                       # Generation suggestion: openssl rand -hex 32; multi-user accounts are created by the super admin via POST /api/users
 ```
 
-## 2. 存储（[storage] / [storage.postgres] / [storage.graph]）
+## 2. Storage ([storage] / [storage.postgres] / [storage.graph])
 
-| 节.键 | 缺省 | 说明 |
+| Section.key | Default | Description |
 |---|---|---|
-| `storage.data_dir` | `./data` | SQLite 目录/索引/快照 |
-| `storage.backend` | `sqlite` | `postgres` 时须 `[storage.postgres] dsn`（缺失/连不上启动报错**不回退**）+ `max_pool=8` |
-| `storage.postgres.bm25_backend` | `pg_search` | BM25 通道：`pg_search`（内置，需 ≥ 0.25 + preload）/ `tantivy`（逃生舱）；未知值启动报错 |
-| `storage.postgres.graph_backend` | `relational` | 图谱查询面引擎（**回落键**）：`relational` / `age`（PG 专用，需 `CREATE EXTENSION age`）/ `neo4j`（参数在 `[storage.graph.neo4j]`） |
-| `storage.postgres.guard_probe_secs` | 30 | 守卫连接 split-brain 探活周期秒；失联/失锁/超时 → fail-closed 退出；**0=关**。见 [docs/deployment.md](deployment.md) |
-| `storage.graph.graph_backend` | 无（回落 postgres 键） | **权威键**（两键同设以本键为准）；`neo4j` 与存储后端正交（sqlite/PG + Neo4j 合法，sqlite+age 启动拒绝） |
-| `storage.graph.neo4j.uri/user/password` | 无 | `graph_backend = "neo4j"` 时三键必填（缺任一启动指名报错） |
+| `storage.data_dir` | `./data` | SQLite directory/index/snapshots |
+| `storage.backend` | `sqlite` | With `postgres`, `[storage.postgres] dsn` is required (missing/unreachable fails startup, **no fallback**) + `max_pool=8` |
+| `storage.postgres.bm25_backend` | `pg_search` | BM25 channel: `pg_search` (built-in, requires ≥ 0.25 + preload) / `tantivy` (escape hatch); unknown values fail startup |
+| `storage.postgres.graph_backend` | `relational` | Graph query-surface engine (**fallback key**): `relational` / `age` (PG-only, requires `CREATE EXTENSION age`) / `neo4j` (parameters in `[storage.graph.neo4j]`) |
+| `storage.postgres.guard_probe_secs` | 30 | Guard-connection split-brain probe interval in seconds; lost connection/lost lock/timeout → fail-closed exit; **0=off**. See [docs/deployment.md](deployment.md) |
+| `storage.graph.graph_backend` | none (falls back to the postgres key) | **Authoritative key** (when both keys are set this one wins); `neo4j` is orthogonal to the storage backend (sqlite/PG + Neo4j is legal, sqlite+age is rejected at startup) |
+| `storage.graph.neo4j.uri/user/password` | none | All three keys are required when `graph_backend = "neo4j"` (any missing one fails startup with the key named) |
 
-## 3. 备份（[backup]）
+## 3. Backup ([backup])
 
-| 节.键 | 缺省 | 说明 |
+| Section.key | Default | Description |
 |---|---|---|
-| `backup.strategy/interval_secs/keep` | `snapshot/300/24` | 快照滚动 |
+| `backup.strategy/interval_secs/keep` | `snapshot/300/24` | Rolling snapshots |
 
-## 4. LLM 能力（[llm.chat] / [llm.embedding] / [llm.reranker]）
+## 4. LLM capabilities ([llm.chat] / [llm.embedding] / [llm.reranker])
 
-| 节.键 | 缺省 | 说明 |
+| Section.key | Default | Description |
 |---|---|---|
-| `llm.chat.base_url/model/api_key` | 无=能力关 | OpenAI 兼容；eval `--qa-judge` 同源消费 |
-| `llm.chat.enable_thinking` | 不发送 | 思考模式开关透传——关思考实测大幅提速；缺省请求体零漂移 |
-| `llm.embedding.base_url/model/api_key/dims` | 无=纯 BM25 | dims 缺省 1024 |
-| `llm.reranker.base_url/api_key/format/model` | 无=不精排 | 双形态：`format` 缺省 `"tei"` / `"cohere"`；`model` 仅 cohere 形态透传；未知 format 启动明确报错 |
+| `llm.chat.base_url/model/api_key` | none = capability off | OpenAI-compatible; consumed from the same source by eval `--qa-judge` |
+| `llm.chat.enable_thinking` | not sent | Thinking-mode switch passed through — disabling thinking is measurably much faster; the default request body has zero drift |
+| `llm.embedding.base_url/model/api_key/dims` | none = pure BM25 | dims defaults to 1024 |
+| `llm.reranker.base_url/api_key/format/model` | none = no re-ranking | Dual forms: `format` defaults `"tei"` / `"cohere"`; `model` is passed through only in the cohere form; an unknown format fails startup with an explicit error |
 
-## 5. dream 离线固化（[dream] / [dream.link] / [dream.entity_graph]）
+## 5. dream offline consolidation ([dream] / [dream.link] / [dream.entity_graph])
 
-| 节.键 | 缺省 | 说明 |
+| Section.key | Default | Description |
 |---|---|---|
-| `dream.schedule_secs` | 3600 | 调度间隔 |
-| `dream.default_user` | `default` | owner=="default" 的 dream 落库映射用户（encode 落点/audit 反解/profile 聚合三处同源映射） |
-| `dream.audit_sample` | 20 | 0=关 |
-| `dream.upgrade_scan` | 2000 | 0=关（含批准对账） |
-| `dream.merge_scan` | 1000 | 0=关 |
-| `dream.decay_soft_days` | 90 | ×0.9 地板 0.1；0=关软级 |
-| `dream.decay_hard_days` | 180 | 且 conf<0.2 → conflict 提议；两参全 0=整级关 |
-| `dream.redact` | true | LLM 管道双重过滤开关 |
-| `dream.audit_on_write` | true | M43 on-write 矛盾钩子开关 |
-| `dream.profile` | true | 画像级开关 |
-| `dream.invalidate_on_rewrite` | true | M14 会话回退软失效联动——Rewrite 重捕获时旧 source 记忆批量置 conflict（软失效不删除，可人工回滚）；false = 三态判定仍返回但不联动 |
-| `dream.promote` | true | 晋升级总开关（false=整体短路；缺省零漂移由 ACL 资格门保证） |
-| `dream.promote_scan` | 500 | 每轮候选上限（无水位近窗；0=关） |
-| `dream.promote_confidence_floor` | 0.7 | L1 低置信人审阈 |
-| `dream.generalize_confidence_floor` | 0.8 | L2 泛化人审阈（比 L1 严） |
-| `dream.promote_dedup_sim` | 0.6 | 目标库前置查重下限（L1/L2 共用） |
-| `dream.entity_graph.enabled` | **false** | M47 实体图谱总开关（成本闸门；false=整体 skip 不消费水位，重新启用从水位续扫） |
-| `dream.entity_graph.hops` | 1 | 实体邻接遍历跳数上限（查询面参数；钳 1..=2 防深链爆炸） |
-| `dream.link.top_n` | 8 | 链接级 knn 候选邻居数；0=关该级 |
-| `dream.link.sim_floor` | 0.35 | 链接级候选余弦下限 |
+| `dream.schedule_secs` | 3600 | Scheduling interval |
+| `dream.default_user` | `default` | The user that dream rows with owner=="default" map to (one same-source mapping used in three places: encode landing / audit reverse-resolution / profile aggregation) |
+| `dream.audit_sample` | 20 | 0=off |
+| `dream.upgrade_scan` | 2000 | 0=off (includes approval reconciliation) |
+| `dream.merge_scan` | 1000 | 0=off |
+| `dream.decay_soft_days` | 90 | ×0.9 with floor 0.1; 0=soft tier off |
+| `dream.decay_hard_days` | 180 | and conf<0.2 → conflict proposal; both params 0 = the whole tier off |
+| `dream.redact` | true | LLM pipeline double-filtering switch |
+| `dream.audit_on_write` | true | M43 on-write contradiction hook switch |
+| `dream.profile` | true | Profile-level switch |
+| `dream.invalidate_on_rewrite` | true | M14 session-rollback soft-invalidation linkage — when Rewrite re-captures, old source memories are batch-set to conflict (soft-invalidation never deletes, manual rollback possible); false = the three-state verdict is still returned but no linkage |
+| `dream.promote` | true | Promotion-tier master switch (false = short-circuits the whole tier; default zero drift is guaranteed by the ACL eligibility gate) |
+| `dream.promote_scan` | 500 | Per-round candidate cap (near-window, no watermark; 0=off) |
+| `dream.promote_confidence_floor` | 0.7 | L1 low-confidence human-review threshold |
+| `dream.generalize_confidence_floor` | 0.8 | L2 generalization human-review threshold (stricter than L1) |
+| `dream.promote_dedup_sim` | 0.6 | Pre-write dedup similarity floor against the target store (shared by L1/L2) |
+| `dream.entity_graph.enabled` | **false** | M47 entity-graph master switch (cost gate; false = skip entirely without consuming the watermark, re-enabling resumes scanning from the watermark) |
+| `dream.entity_graph.hops` | 1 | Entity adjacency traversal hop cap (query-surface parameter; clamped to 1..=2 to prevent deep-chain explosion) |
+| `dream.link.top_n` | 8 | Link-tier knn candidate neighbor count; 0=that tier off |
+| `dream.link.sim_floor` | 0.35 | Link-tier candidate cosine floor |
 
-## 6. 写入门禁（[governance]）
+## 6. Write gate ([governance])
 
-| 节.键 | 缺省 | 说明 |
+| Section.key | Default | Description |
 |---|---|---|
-| `governance.require_approval` | `[]`=直通 | scope 前缀门禁列表 |
+| `governance.require_approval` | `[]` = pass-through | Scope-prefix gate list |
 
-## 7. 生成物（[gen]）
+## 7. Generated artifacts ([gen])
 
-| 节.键 | 缺省 | 说明 |
+| Section.key | Default | Description |
 |---|---|---|
-| `gen.l0` | true | L0 端点开关（false→404） |
-| `gen.l0_sessions` | 8 | 输入窗口 |
-| `gen.l0_lines` | 15 | 产出行数上限 |
+| `gen.l0` | true | L0 endpoint switch (false→404) |
+| `gen.l0_sessions` | 8 | Input window |
+| `gen.l0_lines` | 15 | Output line cap |
 
-## 8. 增量采集（[ingest]）
+## 8. Incremental ingestion ([ingest])
 
-| 节.键 | 缺省 | 说明 |
+| Section.key | Default | Description |
 |---|---|---|
-| `ingest.agents` | `[]` | 启用的 adapter 名（空 = 不 spawn 采集调度） |
-| `ingest.interval_secs` | 300 | 扫描间隔（钳 ≥1） |
-| `ingest.quiet_secs` | 120 | 会话静默判定（mtime 距今超过才算写完） |
+| `ingest.agents` | `[]` | Enabled adapter names (empty = no ingestion scheduler spawned) |
+| `ingest.interval_secs` | 300 | Scan interval (clamped ≥1) |
+| `ingest.quiet_secs` | 120 | Session quiet-period determination (mtime must be this far in the past before a session counts as finished writing) |
 
-## 9. 检索参数（[search] / [search.type_weights]）
+## 9. Retrieval parameters ([search] / [search.type_weights])
 
-| 节.键 | 缺省 | 说明 |
+| Section.key | Default | Description |
 |---|---|---|
 | `search.recency_weight` | 0.1 | w_r |
-| `search.confidence_weight` | 0.0 | w_c（实测有害因子） |
+| `search.confidence_weight` | 0.0 | w_c (measured to be a harmful factor) |
 | `search.recency_tau_days` | 30 | τ |
-| `search.rrf_k` | 60 | RRF 常数（0 钳 1） |
-| `search.query_rewrite` | false | BM25 路查询改写（双重闸：需 `[llm.chat]`；失败回落原查询） |
-| `search.graph_weight` | 0.0 | 检索图路开关——**值仅开关语义：>0 即开，不缩放贡献**；0=整体短路零漂移 |
-| `search.edge_weight_floor` | 0.0 | 图路边级门槛——0=不过滤、>0 首道淘汰 weight<floor 的边；**>1 合法=图路等价全关** |
-| `search.rerank_top` | 20 | 精排窗口（0 钳 1） |
-| `search.bm25_road_weight` | 1.0 | RRF BM25 路权重（0=该路零贡献；负值钳 0；NaN 报错；inf 合法） |
-| `search.vec_road_weight` | 1.0 | RRF 向量路权重（图路第三路恒不加权） |
-| `search.rerank_context` | `plain` | 精排文本上下文：`plain` / `meta`（追加日期+tags）；未知值解析即报错 |
-| `search.query_rewrite_roads` | `bm25` | 查询改写喂哪几路：`bm25` / `both` |
-| `search.hybrid_recall` | 30 | 两路召回条数（0 钳 1；over-fetch 窗受 CAP 200 钳制） |
-| `search.mmr_lambda` | 0.0 | MMR 多样性重排 λ：>0 时对精排/加权窗做 MMR 选择出 limit 条；缺省关（R-M45-3） |
-| `search.type_weights.<type>` | 无子表=全 1 | M36 type 路由权重：五 type 显式键，混合排序段逐行乘 w_type；0 = 不合法（解析拒） |
+| `search.rrf_k` | 60 | RRF constant (0 clamped to 1) |
+| `search.query_rewrite` | false | BM25-road query rewrite (double gate: requires `[llm.chat]`; on failure falls back to the original query) |
+| `search.graph_weight` | 0.0 | Retrieval graph-road switch — **the value is switch-semantics only: >0 turns it on without scaling the contribution**; 0 = short-circuits entirely, zero drift |
+| `search.edge_weight_floor` | 0.0 | Graph-road edge-level threshold — 0=no filtering, >0 eliminates edges with weight<floor at the first gate; **>1 is legal = equivalent to the graph road fully off** |
+| `search.rerank_top` | 20 | Re-ranking window (0 clamped to 1) |
+| `search.bm25_road_weight` | 1.0 | RRF BM25-road weight (0 = zero contribution from that road; negatives clamped to 0; NaN errors; inf is legal) |
+| `search.vec_road_weight` | 1.0 | RRF vector-road weight (the graph road as third road is never weighted) |
+| `search.rerank_context` | `plain` | Re-ranking text context: `plain` / `meta` (appends date+tags); unknown values error at parse time |
+| `search.query_rewrite_roads` | `bm25` | Which roads the query rewrite feeds: `bm25` / `both` |
+| `search.hybrid_recall` | 30 | Recall count for the two roads (0 clamped to 1; the over-fetch window is capped at CAP 200) |
+| `search.mmr_lambda` | 0.0 | MMR diversity re-ranking λ: when >0, MMR selection picks limit items from the re-ranking/weighted window; off by default (R-M45-3) |
+| `search.type_weights.<type>` | no sub-table = all 1 | M36 type routing weights: five explicit type keys, the hybrid ranking segment multiplies each row by w_type; 0 = invalid (rejected at parse) |
 
-## 10. 客户端（~/.lingtai/config.toml，[client]）
+## 10. Client (~/.lingtai/config.toml, [client])
 
-客户端配置优先级：`LINGTAI_URL` / `LINGTAI_TOKEN` 环境变量 > `~/.lingtai/config.toml` > 内置默认。`lingtai config init` 建骨架、`config set` 逐键改写。
+Client config precedence: `LINGTAI_URL` / `LINGTAI_TOKEN` environment variables > `~/.lingtai/config.toml` > built-in defaults. `lingtai config init` creates the skeleton, `config set` rewrites key by key.
 
-| 节.键 | 缺省 | 说明 |
+| Section.key | Default | Description |
 |---|---|---|
-| `client.server_url` | 内置默认 | serve 根地址（REST `/api` 与 MCP `/mcp` 同源） |
-| `client.gateway_bind` | 内置默认 | `lingtai local` 的 http 反代监听地址（缺省 127.0.0.1:8421） |
-| `client.auth_token` | 空=不发送 | serve 鉴权 token（生效优先级 `LINGTAI_TOKEN` env > 本键） |
-| `client.memory_dir` | 空=未启用 | `lingtai watch` 的 auto memory 同步根目录（与 Claude Code 的 autoMemoryDirectory 指向同一目录） |
-| `client.watch_scope` | 内置默认 | `lingtai watch` 同步的 scope |
-| `client.default_user` | `default` | MCP 缺省落点的用户段：`lingtai local` 网关 mem_add 无 scope 时落 `personal:<default_user>`——与上游 serve `[dream] default_user` 对齐 |
-| `client.shared_cache_dir` | 空=缺省路径 | `lingtai pull` 的共享缓存根目录（空 = 落 `~/.lingtai/shared-cache`；**非空时 watch 叠加刷新启用**） |
+| `client.server_url` | built-in default | serve root address (REST `/api` and MCP `/mcp` same origin) |
+| `client.gateway_bind` | built-in default | The http reverse-proxy listen address for `lingtai local` (default 127.0.0.1:8421) |
+| `client.auth_token` | empty = not sent | The serve auth token (effective precedence `LINGTAI_TOKEN` env > this key) |
+| `client.memory_dir` | empty = not enabled | The auto memory sync root directory for `lingtai watch` (points at the same directory as Claude Code's autoMemoryDirectory) |
+| `client.watch_scope` | built-in default | The scope `lingtai watch` syncs |
+| `client.default_user` | `default` | The user segment of the MCP default landing: when the `lingtai local` gateway's mem_add has no scope it lands on `personal:<default_user>` — aligned with the upstream serve `[dream] default_user` |
+| `client.shared_cache_dir` | empty = default path | The shared cache root directory for `lingtai pull` (empty = lands at `~/.lingtai/shared-cache`; **when non-empty, watch overlay refresh is enabled**) |
 
 ---
 
-服务端缺省 sqlite；**团队部署模板 `config.server.example.toml`**（PG 三件套前提：服务端装 pgvector + 缺省模式下 pg_search（≥ 0.25 + `shared_preload_libraries`，三形态部署见 [docs/deployment.md](deployment.md) / README），缺失启动报错；部署机 PATH 有 pg_dump，缺失 warn）。
+The server defaults to sqlite; **team deployment template `config.server.example.toml`** (PG trio prerequisites: the server has pgvector installed + pg_search in the default schema (≥ 0.25 + `shared_preload_libraries`; the three deployment forms are in [docs/deployment.md](deployment.md) / README) — missing → startup error; the deployment machine's PATH has pg_dump — missing → warn).
+

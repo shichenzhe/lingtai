@@ -1,0 +1,79 @@
+# LingTai 灵台
+
+[English](README.md) | 简体中文
+
+> 灵台清明，万念有序。
+
+自托管的 Agent 记忆中枢服务（Rust workspace）：以可插拔存储后端（**缺省 SQLite** 单机零配置；团队部署切 PostgreSQL 三件套——事实表 + pgvector 向量 + pg_search BM25）为唯一事实源沉淀记忆与会话底账，经 MCP / REST 统一供 Claude Code、Codex、Cursor 等客户端检索与写入；会话只注入 ≤200 行记忆索引，细节由 Agent 按需深读。
+
+## 特性
+
+- **交接通道（M46）**：跨用户 / 跨机 / 跨 Agent 的会话交接单——自包含 bundle + 可下钻会话原文 + gen 注入
+- **实体图谱（M47）**：dream 从记忆抽「实体-谓词-实体」三元组图，检索结果附 `graph_hits` 独立上下文块
+- **多 Agent 采集**：10 家 Agent 会话原始数据导入（+ 2 stub），切段 / 脱敏 / 时间保真公共层
+- **记忆分层（M30-M32）**：dream 十级 pass 离线固化（encode / audit / upgrade / merge / profile / decay / link / entity / promote），LLM 产出自动批准生效
+- **项目晋升（M44）**：personal → project → team 两级共享知识晋升（双活、指针可溯源）
+- **混合检索 + rerank**：BM25 + 向量两路 RRF 融合，条件精排 / MMR / 查询改写——未配置时零漂移
+
+各特性详情按下方文档地图进对应板块。
+
+## Quickstart
+
+### 1. 装
+
+```bash
+cargo build --release          # 产物 ./target/release/lingtai（Rust 1.85+）
+```
+
+### 2. 起（SQLite 零配置即用）
+
+```bash
+./target/release/lingtai serve    # 缺省 bind 0.0.0.0:8420、数据目录 ./data；REST /api + MCP /mcp + Web UI（零 JS）
+./target/release/lingtai doctor   # 连通性自检（REST /api/index + MCP /mcp initialize 握手；任一失败退出码 1）
+```
+
+另开终端冒烟：
+
+```bash
+export LINGTAI_URL=http://127.0.0.1:8420
+./target/release/lingtai save "用户偏好 TOML 配置而非 YAML" --type semantic --title "配置格式偏好" --tags prefs
+./target/release/lingtai search "配置偏好"   # save 恒落 pending，search 结果 STATUS=pending 属正常
+./target/release/lingtai get <ULID>          # ULID 取自 save 末行 / search 表格 id 列
+```
+
+浏览器打开 `http://127.0.0.1:8420/` 即 Web UI（`/` 搜索、`/review` 审核、`/stats`、`/acl`、`/users`、`/graph`，全部零 JS）；客户端寻址可落盘免每次 export：`lingtai config set server_url http://127.0.0.1:8420`。REST 路由 / MCP wire / CLI 全参考 → **docs/api.zh-CN.md**；配置全参考 → **docs/configuration.zh-CN.md**；团队 PG 模板 `config.server.example.toml` 与部署形态 → **docs/deployment.zh-CN.md**。
+
+### 3. 接入 Claude Code
+
+接入物在 `integrations/claude-code/`（hooks 三脚本 + settings 模板 + 记忆规范；详情与陷阱 → **docs/integrations.zh-CN.md**）：
+
+1. **MCP**：把 `settings.example.json` 的 `mcpServers.lingtai` 复制进项目（或 `~/.claude/settings.json`）；`env.LINGTAI_URL` 指向 serve 地址。
+2. **Hooks**：把三处 hook 命令中的 `/path/to` 替换为本仓库实际路径；可选 env：`LINGTAI_USER`（索引 scope）/ `LINGTAI_URL` / `LINGTAI_TOKEN`（serve 开鉴权时的凭证）。
+3. **记忆规范**：把 `CLAUDE-memory.md` 并入项目 `CLAUDE.md`（先检索后回答、semantic 需两个独立场景验证等铁则）。
+
+## 文档
+
+文档权威序：docs/ 板块（以代码为准的事实权威）> 本 README；`docs/specs/` 与 `.superpowers/sdd/` 为过程产出记录（历史档案，不作现行事实源）。
+
+| 文档 | 内容 |
+|---|---|
+| README.zh-CN.md（本文） | 入口：装 / 起 / 接三步 + 特性一览 + 测试入口 |
+| docs/architecture.zh-CN.md | 架构全景：五层 / 数据模型 / 检索管线 / dream 十级 pass / 记忆与实体图谱 / 交接 / 晋升 / 安全治理 / 已知边界 |
+| docs/api.zh-CN.md | REST 30 路由全参考 + MCP wire + CLI 15 子命令全表 + 溯源指针族 |
+| docs/configuration.zh-CN.md | 配置全参考（服务端 / 客户端 / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]`） |
+| docs/deployment.zh-CN.md | 部署形态：SQLite / PG 三件套三形态 / 单写者守卫 / 快照灾备 / 图引擎 |
+| docs/integrations.zh-CN.md | 多 Agent 采集支持矩阵 + Claude Code 接入三步与 hooks + watch / pull 消费面 |
+| docs/testing.zh-CN.md | 测试体系 / 容器矩阵 / 测试陷阱 / accept 验收 / eval 评测 |
+| docs/frozen-contracts.zh-CN.md | 冻结契约条款全文（accept 脚本冻结 / config 零生效键 / MCP wire 稳定 / 零漂移铁则 / stats 五键） |
+| `docs/specs/`（四件） | 过程产出记录（历史档案）：主 spec 汇总 / 记忆分层与自动批准 / M46 交接通道 / M47 实体图谱——不作现行事实源，现行方案见 docs/ 板块 |
+
+「为什么」的账本（R-XX-N 裁决链全记录）：`.superpowers/sdd/<plan>/progress.md`。
+
+## 测试
+
+```bash
+scripts/test-all.sh   # 标准入口四段 fail-fast：workspace 测试（--all-targets）/ examples / clippy / fmt
+                      # 日志落 target/test-all.log，尾行 `== test-all EXIT rc=N ==` 是完成标记
+```
+
+PG / 图引擎真库用例依赖容器矩阵（单容器三库 `lingtai-pg17-all` @15436 + Neo4j @17687，DSN 缺省值已内置于脚本）；**容器未起时用例静默降级只跑 sqlite——全绿 ≠ 双后端真跑了**。测试陷阱、accept-m3 验收与 eval 评测全貌 → **docs/testing.zh-CN.md**。

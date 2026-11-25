@@ -1,45 +1,47 @@
-# 服务接口全景（api）
+# Service Interface Panorama (api)
 
-本文是 lingtai 对外接口的**全景参考**：REST 路由表、MCP 工具、Web UI 路由与 CLI 子命令。架构背景（五层拓扑、数据模型、写入治理）见 [docs/architecture.md](architecture.md)；接入手册见 [docs/integrations.md](integrations.md)；CLI 参数细节即本文 §5；MCP wire 的扩展授权口径见 [docs/frozen-contracts.md](frozen-contracts.md)。
+English | [简体中文](api.zh-CN.md)
 
-**接口契约地位**：权限矩阵与错误码语义（401/403/404/409/422 严格区分——401 未认证 / 403 越权 / 404 存在性不泄露 / 409 状态机冲突 / 422 请求体不合法）是接口契约，逐行如下表，不得凭记忆改写。
+This document is the **panoramic reference** for lingtai's external interfaces: the REST route table, MCP tools, Web UI routes, and CLI subcommands. For architecture background (five-layer topology, data model, write governance) see [docs/architecture.md](architecture.md); for the integration handbook see [docs/integrations.md](integrations.md); CLI parameter details are §5 of this document; for the MCP wire extension-authorization policy see [docs/frozen-contracts.md](frozen-contracts.md).
 
-## 1. REST（30 route 项 / 36 个 method handler，role 矩阵在 api.rs）
+**Interface-contract status**: The permission matrix and error-code semantics (401/403/404/409/422 strictly distinguished — 401 unauthenticated / 403 unauthorized access / 404 no existence leak / 409 state-machine conflict / 422 invalid request body) are an interface contract, line by line in the table below; do not rewrite it from memory.
 
-| 路由 | 方法 | 权限 |
+## 1. REST (30 route entries / 36 method handlers, role matrix in api.rs)
+
+| Route | Method | Permission |
 |---|---|---|
-| `/api/search` | GET | 已认证 reader+（?q/&limit/&offset/&scope=（含尾星）/&status/&since/&until/&explain=1；M47 起 additive `graph_hits` 键） |
-| `/api/memories` | GET/POST | list（全过滤参数）· save（恒 pending） |
-| `/api/memories/upsert-by-source` | POST | writer+（mtime 仲裁，响应含 skipped_stale；新 source 受门禁） |
-| `/api/memories/{id}` | GET/PATCH | 读 · 编辑（版本链） |
-| `/api/memories/{id}/status` | POST | admin+（审核裁决） |
-| `/api/memories/{id}/versions` | GET | 读 |
+| `/api/search` | GET | Authenticated reader+ (?q/&limit/&offset/&scope= (incl. trailing star)/&status/&since/&until/&explain=1; since M47 an additive `graph_hits` key) |
+| `/api/memories` | GET/POST | list (all filter params) · save (always pending) |
+| `/api/memories/upsert-by-source` | POST | writer+ (mtime arbitration, response includes skipped_stale; new sources subject to the write gate) |
+| `/api/memories/{id}` | GET/PATCH | read · edit (version chain) |
+| `/api/memories/{id}/status` | POST | admin+ (review adjudication) |
+| `/api/memories/{id}/versions` | GET | read |
 | `/api/memories/{id}/rollback/{version_no}` | POST | admin+ |
-| `/api/capture` | POST | writer+（transcripts/事件；transcripts 落请求者名下 owner——未鉴权/单 token 恒 "default"，payload owner 字段忽略） |
-| `/api/index` | GET | 读（索引视图） |
-| `/api/graph` | GET | 读（图谱邻域查询 ?seed=&hops=1\|2&scope=——ACL 同 index_view + 行级 fail-closed 两道；seed 悬空 404 / hops 越界或非数字 400；additive REST-only） |
-| `/api/admin/embed-backfill` | POST | 超管（向量回填） |
-| `/api/stats` | GET | 已认证 |
-| `/api/l0` | GET | 已认证（[gen] l0=false → 404） |
-| `/api/transcripts/{id}` | GET | 已认证（T0 原文回溯，双语义：`:id` = ULID 行 id 直读（行 owner 门）或 URL 编码 `lt:t:` 指针（`?owner=` 必带且 == 请求者，缺/空 400；两代指针分径——新格式哈希门控 exact/changed / 旧格式行 id 回表；无行 200+missing 与 404 分层）；`?max_chars=` 钳 [1,24000] 缺省 24000；**M46 起窄放行**见下文第 2 节；原文未脱敏——本人租户限制是安全边界） |
-| `/api/handoffs` | POST/GET | 已认证（建单 from_user=请求者强制，工作位校验：from==to 须 machine/agent 至少一项差异否则 400；列表 `?direction=in\|out\|all` + `?status=` 缺省活跃单，超管全量；响应不含 bundle 全文） |
-| `/api/handoffs/{id}` | GET | from/to/超管可读（全量 bundle；越权 404——存在性不泄露；additive `declined` 键） |
-| `/api/handoffs/{id}/accept` | POST | 仅 to（非 pending 409） |
-| `/api/handoffs/{id}/done` | POST | to + from + 超管（非 accepted 409；from 关单=收回读权的正当场景） |
-| `/api/handoffs/{id}/cancel` | POST | from + 超管（任意态；幂等：cancelled 再 cancel 204） |
-| `/api/handoffs/{id}/redirect` | POST | pending 态 from+超管 / accepted 态仅超管（body `{to_user}` 改单不换 id；to 方不可原地改道——脱手走 decline/forward） |
-| `/api/handoffs/{id}/decline` | POST | 仅 to 且 pending（body `{reason}`；单保持 pending 归 from 处置，不自动 cancel） |
-| `/api/acl`、`/api/acl/{scope}` | GET / PUT·DELETE | **仅超管** |
-| `/api/project-team`、`/api/project-team/{project}` | GET / PUT·DELETE | **仅超管**（项目归属映射：PUT UPSERT body `{team}` 回读行 DTO / DELETE 幂等 204；promote L2 的目标解析表） |
-| `/api/users`、`/api/users/{u}/…` | GET/POST · POST reset-token/disable/enable · DELETE | **仅超管**（建/重置一次性返回 token；最后超管行禁删——单语句条件判定） |
-| `/mcp` | POST | streamable-http MCP（多用户模式仅超管直连；非 `/api` REST 面，不计入 30 route 项——lib.rs `route_service` 挂载） |
+| `/api/capture` | POST | writer+ (transcripts/events; transcripts land under the requester's owner — unauthenticated/single-token is always "default", the payload owner field is ignored) |
+| `/api/index` | GET | read (index view) |
+| `/api/graph` | GET | read (graph neighborhood query ?seed=&hops=1\|2&scope= — ACL same as index_view plus row-level fail-closed, two gates; dangling seed 404 / hops out of range or non-numeric 400; additive REST-only) |
+| `/api/admin/embed-backfill` | POST | Super admin (vector backfill) |
+| `/api/stats` | GET | Authenticated |
+| `/api/l0` | GET | Authenticated ([gen] l0=false → 404) |
+| `/api/transcripts/{id}` | GET | Authenticated (T0 raw-transcript traceback, dual semantics: `:id` = ULID row id direct read (row owner gate) or URL-encoded `lt:t:` pointer (`?owner=` mandatory and == requester, missing/empty 400; the two pointer generations take separate paths — new format hash-gated exact/changed / old format resolves back to the row id; missing row 200+missing vs 404 tiered); `?max_chars=` clamped to [1,24000], default 24000; **M46 narrow allowance** see §2 below; raw transcripts are not redacted — the own-tenant restriction is the security boundary) |
+| `/api/handoffs` | POST/GET | Authenticated (note creation forces from_user=requester, workstation validation: from==to requires at least one machine/agent difference else 400; listing `?direction=in\|out\|all` + `?status=` defaults to active notes, super admin sees all; the response excludes the full bundle) |
+| `/api/handoffs/{id}` | GET | readable by from/to/super admin (full bundle; unauthorized access 404 — no existence leak; additive `declined` key) |
+| `/api/handoffs/{id}/accept` | POST | to only (non-pending 409) |
+| `/api/handoffs/{id}/done` | POST | to + from + super admin (non-accepted 409; from closing a note = the legitimate revoke-access scenario) |
+| `/api/handoffs/{id}/cancel` | POST | from + super admin (any state; idempotent: cancel on cancelled → 204) |
+| `/api/handoffs/{id}/redirect` | POST | pending state from+super admin / accepted state super admin only (body `{to_user}` rewrites the note without changing its id; the to party cannot redirect in place — onward routing goes through decline/forward) |
+| `/api/handoffs/{id}/decline` | POST | to only and pending (body `{reason}`; the note stays pending under from's disposal, no auto-cancel) |
+| `/api/acl`, `/api/acl/{scope}` | GET / PUT·DELETE | **Super admin only** |
+| `/api/project-team`, `/api/project-team/{project}` | GET / PUT·DELETE | **Super admin only** (project-ownership mapping: PUT UPSERT body `{team}` returns the row DTO / DELETE idempotent 204; the target-resolution table for promote L2) |
+| `/api/users`, `/api/users/{u}/…` | GET/POST · POST reset-token/disable/enable · DELETE | **Super admin only** (create/reset return the token once; the last super-admin row cannot be deleted — single-statement conditional) |
+| `/mcp` | POST | streamable-http MCP (multi-user mode super-admin direct connection only; not part of the `/api` REST surface, not counted in the 30 route entries — mounted by lib.rs `route_service`) |
 
-## 2. 交接单通道与 transcripts 窄放行（M46）
+## 2. Handoff-note channel and the transcripts narrow allowance (M46)
 
-交接单是**独立通道**（新表 + 新端点 + 单播语义），与记忆体系（promote/审核/检索/ACL）完全解耦，唯一交点是建单时读 from 的记忆/会话。核心设计约束：
+The handoff note is an **independent channel** (new table + new endpoints + unicast semantics), fully decoupled from the memory system (promote/review/retrieval/ACL); the only intersection is reading from's memories/transcripts at note creation. Core design constraints:
 
-- **自包含 bundle**：docs 与 memory_snapshots 均为**定稿快照**内联提交（服务端禁代取——代取会绕过 from 的行级可见性）；建单后不可编辑（无 PATCH），改内容 = cancel 重开；forward 靠快照复制传递，原文指针不随链传递。
-- **放行不变式 `owner == from_user`**：交接通道只能搬运 from 自己的 transcripts——无此不变式则交接单是越权泄露管道。`GET /api/transcripts/{id}` 行级守卫扩展（两径同款）：
+- **Self-contained bundle**: docs and memory_snapshots are both inlined as **finalized snapshots** at submission (the server must not fetch on the recipient's behalf — doing so would bypass from's row-level visibility); the note is immutable after creation (no PATCH), changing content = cancel and re-open; forward propagates via snapshot copy, and the transcript pointer does not travel down the chain.
+- **Allowance invariant `owner == from_user`**: the handoff channel can only carry from's own transcripts — without this invariant the handoff note would be an unauthorized-disclosure pipeline. `GET /api/transcripts/{id}` row-level guard extension (same for both paths):
 
 ```sql
 -- 既有：row.owner = :me
@@ -51,55 +53,57 @@ EXISTS (SELECT 1 FROM handoffs h
           AND json_contains(h.session_refs, :machine, :session_id))
 ```
 
-- `lt:t:` 指针的 `?owner=` 参数随之放宽为 `owner != 请求者` 当且仅当上述放行成立；放行不成立的既有语义逐字节不变。多张活跃单引用同会话：EXISTS 天然 OR；done/cancel 即刻收权。session_refs 存 `(machine, session_id)` 键而非行 id——**免疫 Rewrite**（同会话重捕获换行 id 后按键回查仍命中）。
-- **状态机**：`pending ──accept(to)──> accepted ──done(to|from|超管)──> done`；decline（仅 to，保持 pending 归 from 处置）/ redirect（pending 改 to_user 单据不换 id；accepted 仅超管）/ cancel（from/超管任意态）；forward = 建新单 + parent_handoff_id 指回原单。
-- **场景覆盖**：跨用户接力（单播授权 + 收权完整）；同人跨机器 / 同机跨 agent（无跨人授权，owner==me 恒放行——功能收敛为**起点快照 + 定向注入**，machine/agent 是注入路由键）；跨库/跨服务器不适用（库内实体）。
-- **影子库防线**：handoffs 无版本链、无检索面、不进 dream/检索/export——防演化成第二记忆库。v1 REST-only（无 MCP 工具、无 UI 页——留后手）。
+- The `lt:t:` pointer's `?owner=` parameter is correspondingly relaxed to `owner != requester` if and only if the above allowance holds; when the allowance does not hold, the existing semantics are byte-for-byte unchanged. Multiple active notes referencing the same session: EXISTS is naturally OR; done/cancel revokes access immediately. session_refs stores the `(machine, session_id)` key rather than row ids — **immune to Rewrite** (re-capture of the same session swaps row ids, but lookup by key still hits).
+- **State machine**: `pending ──accept(to)──> accepted ──done(to|from|super admin)──> done`; decline (to only, the note stays pending under from's disposal) / redirect (pending rewrites to_user without changing the note id; accepted super admin only) / cancel (from/super admin, any state); forward = create a new note + parent_handoff_id pointing back to the original note.
+- **Scenario coverage**: cross-user relay (unicast authorization + complete revoke access); same person across machines / same machine across agents (no cross-person authorization, owner==me always allowed — the feature converges to **starting-point snapshot + targeted injection**, with machine/agent as the injection routing keys); cross-database/cross-server not applicable (entities live inside one database).
+- **Shadow-ledger defense**: handoffs have no version chain, no retrieval surface, and never enter dream/retrieval/export — preventing evolution into a second memory store. v1 is REST-only (no MCP tools, no UI pages — options kept in reserve).
 
-## 3. MCP 工具（5 个，wire 冻结——additive 键为明示授权扩展面，破例记档见 docs/frozen-contracts.md）
+## 3. MCP tools (5, wire frozen — additive keys are the explicitly authorized extension surface; recorded exceptions in docs/frozen-contracts.md)
 
-`mem_search(query, type?, scope?)`（scope 支持尾星前缀值语法；无时间参数；**M47 起返回包络 `{hits, graph_hits?}`**——`hits` 条目形状与排序不变，`graph_hits` 为实体图谱独立上下文块：命中实体的 1-2 跳关系子图线性化文本，每条 `src_name → predicate → dst_name` + `source_memory_id` 下钻锚 + `src_status` 溯源记忆当前状态；disabled / scope 无锚 / 实体无匹配时键缺席）、`mem_get(id)`（additive `sources_readable` 键——存在可下钻指针（`lt:t:` 或记忆指针族 `lt:e:`/`lt:promote:`/`lt:generalize:` 任一）→ true）、`mem_add`（恒 pending）、`mem_capture(kind, payload?)`（会话流水归档，经 core 门面单点）、`mem_source(id)`（聚合回溯：`lt:t:` 指针 T0 原文 + 记忆指针族三前缀按 id 回表——status ∈ exact/changed（+note）/missing；未命中 → null）。
+`mem_search(query, type?, scope?)` (scope supports the trailing-star prefix-value syntax; no time parameters; **since M47 returns the envelope `{hits, graph_hits?}`** — `hits` entry shape and ordering unchanged, `graph_hits` is an independent entity-graph context block: linearized text of the matched entities' 1-2 hop relation subgraph, each line `src_name → predicate → dst_name` + a `source_memory_id` drill-down anchor + `src_status` for the current status of the source memory; the key is absent when disabled / scope has no anchor / no entity match), `mem_get(id)` (additive `sources_readable` key — true when a drill-down-able pointer exists (`lt:t:` or any of the memory pointer family `lt:e:`/`lt:promote:`/`lt:generalize:`)), `mem_add` (always pending), `mem_capture(kind, payload?)` (session-stream archiving, single entry point via the core facade), `mem_source(id)` (aggregated traceback: `lt:t:` pointer to the T0 raw transcript + the memory pointer family's three prefixes resolved back by id — status ∈ exact/changed (+note)/missing; no hit → null).
 
-stdio（DirectBackend 进程内直调 core）与 http（RestBackend→REST，被 REST 全部治理语义覆盖）双传输同工具面；指针解析原语单点在 core `tpointer`。实体图谱查询侧起步用关键词/规范化名子串匹配（LLM 抽查询实体递延）；**不做**图路加权重排、结果集注入、兜底触发——graph_hits 是独立上下文块，怎么用由消费方决定（避开 M21 死因：图信号与向量信号同排序冗余竞争）。
+stdio (DirectBackend in-process direct call into core) and http (RestBackend→REST, covered by all REST governance semantics) are dual transports over the same tool surface; the pointer-resolution primitive is single-sourced in core `tpointer`. The entity-graph query side starts with keyword/normalized-name substring matching (LLM extraction of query entities deferred); it does **not** do graph-road weighted re-ranking, result-set injection, or fallback triggering — graph_hits is an independent context block and how to use it is the consumer's decision (avoiding M21's cause of death: graph signals competing redundantly with vector signals inside one ranking).
 
-`sources` 携带的溯源指针族（五前缀；解析原语在 core `tpointer`）：
+The provenance pointer family carried by `sources` (five prefixes; resolution primitive in core `tpointer`):
 
-| 指针 | 指向 | 产侧 |
+| Pointer | Points to | Producer |
 |---|---|---|
-| `lt:t:<machine>:<session_id>:<hash16>` | transcript 原文行（T0；内容寻址） | capture 上传 |
-| `lt:e:<id>` | 升格簇的 episodic 原件 | dream upgrade |
-| `lt:file:<相对路径>` | watch 同步的源文件 | watch push |
-| `lt:profile:<user>` | 画像件的聚合输入库 | dream profile |
-| `lt:promote:<原id>` / `lt:generalize:<原id>` | 晋升/泛化的原件 | dream promote（M44） |
+| `lt:t:<machine>:<session_id>:<hash16>` | transcript raw-text row (T0; content-addressed) | capture upload |
+| `lt:e:<id>` | the episodic originals of an upgraded cluster | dream upgrade |
+| `lt:file:<relative path>` | source files synced by watch | watch push |
+| `lt:profile:<user>` | the aggregation input corpus of profile artifacts | dream profile |
+| `lt:promote:<original id>` / `lt:generalize:<original id>` | the originals of promotion/generalization | dream promote (M44) |
 
-`mem_source` / `GET /api/transcripts/{id}` 消费 `lt:t:`；记忆指针族按 id 回表仅认 `lt:e:` / `lt:promote:` / `lt:generalize:` 三前缀（archived 放行、不递归）——`lt:file:` / `lt:profile:` 只作 sources 数据面，不经指针解析回表。
+`mem_source` / `GET /api/transcripts/{id}` consume `lt:t:`; the memory pointer family resolves back by id accepting only the three prefixes `lt:e:` / `lt:promote:` / `lt:generalize:` (archived allowed, no recursion) — `lt:file:` / `lt:profile:` exist only as the sources data plane and never go through pointer resolution back to the store.
 
-**M47 包络破例注记**：MCP wire 稳定铁则（工具签名/参数形状不变）下，`mem_search` 返回包络是已记档的授权破例（R-M47-6，见 [docs/frozen-contracts.md](frozen-contracts.md)）——工具名/参数名/hits 条目形状不动，数组顶层无法 additive 挂键，旧索引式消费者按 `.hits` 适配。
+**M47 envelope exception note**: Under the MCP wire stability invariant (tool signatures/parameter shapes unchanged), the `mem_search` return envelope is a recorded, authorized exception (R-M47-6, see [docs/frozen-contracts.md](frozen-contracts.md)) — tool names/parameter names/hits entry shape untouched; a top-level array cannot take additive keys, so legacy index-style consumers adapt via `.hits`.
 
-## 4. Web UI（零 JS，html_escape 全覆盖，22 路由）
+## 4. Web UI (zero JS, html_escape full coverage, 22 routes)
 
-`/`（home）、`/review`（审核队列——含 promote 低置信 pending 提议 + 「自动批准（dream）」观测段）、`/stats`、`/acl`、`/users`（账号管理，token 一次性显示）、`/project-team`（项目归属管理，303 PRG）、`/memories/{id}`（详情）、`/graph`（SVG 邻域页：种子居中两环辐射、边深浅映射 weight、节点点击换种子——种子本体 reader 门）+ `/ui/export` 与 `/ui/export/download`（超管门，逐条口径与 CLI 同源）+ 12 个 POST（edit/status/rollback/acl-set/acl-delete/users-create/users-reset-token/users-disable/users-enable/users-delete/project-team-set/project-team-delete）+ `/login`（提示页——仅鉴权开启时入路由，不计入 ui::router 的 22 项）。管理入口顶部导航仅超管可见（无鉴权信任态同屏）。
+`/` (home), `/review` (review queue — includes promote low-confidence pending proposals + an "auto-approval (dream)" observation section), `/stats`, `/acl`, `/users` (account management, token shown once), `/project-team` (project-ownership management, 303 PRG), `/memories/{id}` (detail), `/graph` (SVG neighborhood page: seed centered with two rings radiating out, edge shading maps weight, clicking a node re-seeds — the seed itself is reader-gated) + `/ui/export` and `/ui/export/download` (super-admin gate, per-item semantics same source as the CLI) + 12 POST routes (edit/status/rollback/acl-set/acl-delete/users-create/users-reset-token/users-disable/users-enable/users-delete/project-team-set/project-team-delete) + `/login` (notice page — enters routing only when auth is enabled, not counted in ui::router's 22 entries). The top navigation of the admin entry points is visible to super admins only (with no auth the trusted state is on the same screen).
 
-## 5. CLI（15 顶层子命令 + config 3 子命令）
+## 5. CLI (15 top-level subcommands + 3 config subcommands)
 
-二进制 `lingtai`（`crates/lingtai-cli`）。全局选项：`-l/--log-level <error|warn|info|debug|trace>`（缺省 warn——日志走 stderr，stdout 是数据通道）与 `--config <PATH>`（客户端配置路径覆盖；serve/local 另带同名 `--config` 且语义不同——serve 是服务端 TOML、local 是网关客户端配置，以子命令为准）。
+Binary `lingtai` (`crates/lingtai-cli`). Global options: `-l/--log-level <error|warn|info|debug|trace>` (default warn — logs go to stderr, stdout is the data channel) and `--config <PATH>` (client config path override; serve/local additionally carry a same-named `--config` with different semantics — serve's is the server-side TOML, local's is the gateway client config; the subcommand governs).
 
-| 子命令 | 职责 / 关键旗标 |
+| Subcommand | Duty / key flags |
 |---|---|
-| `serve` | 启动 REST / MCP(http) / Web UI 服务端（`--config` 为服务端 TOML；缺省 bind `0.0.0.0:8420`、`./data`） |
-| `local` | 每台机器的 stdio MCP 网关 + `/mcp` http 反代（缺省 `127.0.0.1:8421`），统一转发 serve |
-| `save <TEXT>` | 写入记忆（恒 pending 待审；`--type` / `--title` / `--scope` / `--tags`；成功时末行打印 ULID） |
-| `search <QUERY>` | 检索（`--type` / `--scope` / `--limit` 缺省 20 / `--csv` / `--json`；默认表格输出含 id 列） |
-| `get <ID>` | 按 ULID 读单条记忆，打印 JSON；未命中退出码 1 |
-| `index` | 打印 scope 索引视图（MEMORY.md 列表文本；`--scope` 缺省 `personal:default`、`--max-lines` 缺省 200） |
-| `export` | Markdown 逃生舱：直连数据目录导出、不走 REST（sqlite 专属——PG 逃生舱 = pg_dump；`--with-transcripts` 追加 T0 原文） |
-| `gen` | 生成物：`--target agents-md \| cursor-rules` 必填（语义见 [docs/architecture.md](architecture.md) 生成物节）；`--project` / `--machine` / `--agent` 注入路由 |
-| `config` | 客户端配置管理：`init` 建骨架 / `show` 查看 / `set <KEY> <VALUE>`（auth_token 展示尾 4 位脱敏） |
-| `doctor` | 连通性自检：REST /api/index + MCP /mcp initialize 握手，任一失败退出码 1 |
-| `embed` | 向量回填（REST 调 `POST /api/admin/embed-backfill`，服务端持有 embedder；幂等；`--batch` 缺省 32） |
-| `import <AGENT>` | Agent session 历史导入（`--path` / `--since` / `--limit` / `--dry-run`；幂等可重放，走 `POST /api/capture`；支持矩阵见 [docs/integrations.md](integrations.md)） |
-| `pull` | 共享记忆 OKF 文件树拉取——离线检索兜底（快照视图语义；`--out` 缺省 `[client] shared_cache_dir` → `~/.lingtai/shared-cache`） |
-| `watch` | auto memory 目录跨机双向同步（`--dir` / `--debounce-ms` 缺省 2000 / `--pull-secs` 缺省 30；启动先 pull 后 push） |
-| `eval` | 检索质量评测（自起临时 serve 不碰真实库；recall@k / MRR；全套旗标见 [docs/testing.md](testing.md)） |
+| `serve` | Starts the REST / MCP(http) / Web UI server (`--config` is the server-side TOML; defaults bind `0.0.0.0:8420`, `./data`) |
+| `local` | Per-machine stdio MCP gateway + `/mcp` http reverse proxy (default `127.0.0.1:8421`), forwarding uniformly to serve |
+| `save <TEXT>` | Writes a memory (always pending review; `--type` / `--title` / `--scope` / `--tags`; on success prints the ULID on the last line) |
+| `search <QUERY>` | Retrieval (`--type` / `--scope` / `--limit` default 20 / `--csv` / `--json`; default table output includes the id column) |
+| `get <ID>` | Reads one memory by ULID, prints JSON; a miss exits with code 1 |
+| `index` | Prints the scope index view (MEMORY.md list text; `--scope` default `personal:default`, `--max-lines` default 200) |
+| `export` | Markdown escape hatch: exports by connecting directly to the data directory, bypassing REST (sqlite only — the PG escape hatch is pg_dump; `--with-transcripts` appends T0 raw transcripts) |
+| `gen` | Generated artifacts: `--target agents-md \| cursor-rules` required (semantics in the generated-artifacts section of [docs/architecture.md](architecture.md)); `--project` / `--machine` / `--agent` are the injection routing keys |
+| `config` | Client config management: `init` creates the skeleton / `show` displays it / `set <KEY> <VALUE>` (auth_token shows only the last 4 digits, redacted) |
+| `doctor` | Connectivity self-check: REST /api/index + MCP /mcp initialize handshake; any failure exits with code 1 |
+| `embed` | Vector backfill (calls `POST /api/admin/embed-backfill` over REST, the server holds the embedder; idempotent; `--batch` default 32) |
+| `import <AGENT>` | Agent session history import (`--path` / `--since` / `--limit` / `--dry-run`; idempotent and replayable, goes through `POST /api/capture`; support matrix in [docs/integrations.md](integrations.md)) |
+| `pull` | Pulls the shared-memory OKF file tree — offline retrieval fallback (snapshot-view semantics; `--out` defaults to `[client] shared_cache_dir` → `~/.lingtai/shared-cache`) |
+| `watch` | Cross-machine bidirectional sync of the auto memory directory (`--dir` / `--debounce-ms` default 2000 / `--pull-secs` default 30; on startup pull first, then push) |
+| `eval` | Retrieval quality evaluation (spawns a temporary serve without touching the real store; recall@k / MRR; full flag set in [docs/testing.md](testing.md)) |
 
-`--type` 取值五件：`episodic | semantic | procedural | feedback | user`。`config` 三个子命令见上表行。客户端配置 `~/.lingtai/config.toml`（`[client]` 七键：server_url/gateway_bind/auth_token/memory_dir/shared_cache_dir/watch_scope/default_user——键表见 [docs/configuration.md](configuration.md)）。
+`--type` takes five values: `episodic | semantic | procedural | feedback | user`. The three `config` subcommands are in the table row above. Client config lives at `~/.lingtai/config.toml` (`[client]` seven keys: server_url/gateway_bind/auth_token/memory_dir/shared_cache_dir/watch_scope/default_user — key table in [docs/configuration.md](configuration.md)).
+
+

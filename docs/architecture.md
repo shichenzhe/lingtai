@@ -1,26 +1,28 @@
-# LingTai 架构全景
+# LingTai Architecture Overview
 
-> **本文档定位**：LingTai 的架构全景——数据模型、Scope 与认证、检索子系统、Dream 离线管道、写入治理、安全面与已知边界，实现现状与当前代码一致（2026-11-25 口径）。API 面见 `docs/api.md`；部署与存储运维见 `docs/deployment.md`；冻结契约（stats 五键 / MCP wire / 零漂移铁则）条款权威在 `docs/frozen-contracts.md`；过程产出记录（历史 spec）在 `docs/specs/`。「为什么」的逐项裁决（R-XX-N）在 `.superpowers/sdd/<plan>/progress.md`。
+English | [简体中文](architecture.zh-CN.md)
+
+> **About this document**: The architecture panorama of LingTai — data model, scope and authentication, retrieval subsystem, Dream offline pipeline, write governance, security posture, and known boundaries. Implementation status matches the current code (state as of 2026-11-25). For the API surface see `docs/api.md`; for deployment and storage operations see `docs/deployment.md`; the authoritative clauses of the frozen contracts (stats five keys / MCP wire / zero-drift rule) live in `docs/frozen-contracts.md`; process output records (historical specs) live in `docs/specs/`. Per-item "why" rulings (R-XX-N) are recorded in `.superpowers/sdd/<plan>/progress.md`.
 >
-> **快速数字**：6 crate + 1 集成目录；13 张核心表（含边表与实体图谱两表；另有向量存储与 PG 侧 bm25 索引在核心表外，migrations v1..v14）；REST 30 route 项（36 个 method handler）+ 22 UI 路由 + MCP 5 工具；CLI 15 个顶层子命令（config 另含 3 个子命令）；dream 十 pass（9 个 pass 函数 + encode 内挂 on-write 审计钩子）；图引擎适配层 3 实现（Relational / AGE / Neo4j）。
+> **Quick numbers**: 6 crates + 1 integration directory; 13 core tables (including the edge table and the two entity-graph tables; vector storage and the PG-side bm25 index sit outside the core tables; migrations v1..v14); REST 30 route entries (36 method handlers) + 22 UI routes + MCP 5 tools; CLI 15 top-level subcommands (`config` carries 3 subcommands of its own); dream ten passes (9 pass functions + the encode built-in on-write audit hook); graph-engine adapter with 3 implementations (Relational / AGE / Neo4j).
 
 ---
 
-## 1. 项目定位与设计原则
+## 1. Project Positioning and Design Principles
 
-LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨电脑、跨 Agent 共享上下文/记忆/经验，团队内部按 scope 共享。Agent 经 MCP 接入读写；人经 Web UI（零 JS）与 REST 审核治理；LLM 全部走**自部署**端点（vLLM/OpenAI 兼容 chat、Embedding、TEI 形状 Reranker 分别独立配置），零外部 SaaS 依赖。
+LingTai is a **self-hosted (intranet-first) Agent memory hub**: an individual shares context/memory/experience across machines and across Agents; a team shares by scope internally. Agents read and write over MCP; humans review and govern via the Web UI (zero JS) and REST; all LLM calls go to **self-deployed** endpoints (vLLM / OpenAI-compatible chat, Embedding, and TEI-shaped Reranker are each configured independently), with zero external SaaS dependencies.
 
-设计原则（推导自早期痛点，M1 立项时确立）：
+Design principles (derived from early pain points, established at M1 kickoff):
 
-1. **底账可审计**——记忆全部落库可追溯，版本链可回滚，一切动作进 events 审计流。
-2. **人工质控收窄至 DELETE 类**（M30 起政策）——REST save / MCP `mem_add` 恒 pending（R-M30-11）；dream 管道自动批准直接 active（安全网 = 版本链可回滚 + 事件可回放，见 §7）；upsert-by-source 新 source 分支仍为唯一直落 active 的其余写入面（受 require_approval 门禁收口，见 §8）。
-3. **逃生舱**——Markdown 导出 + 纯 SQLite 单文件，任何时候数据不属于系统。
-4. **降级铁则**——LLM 未配置 = 能力关闭不报错；检索在无向量态退化为纯 BM25；L0 摘要在端点不可用时 gen 照常出其余段。
-5. **双后端等价**——同一套行为语义在 SQLite 与 PostgreSQL 上逐测试等价（含检索、过滤、迁移）。
+1. **Auditable ledger** — every memory lands in the store traceably, the version chain supports rollback, and every action enters the events audit stream.
+2. **Human quality control narrowed to DELETE-class** (policy since M30) — REST save / MCP `mem_add` always land pending (R-M30-11); dream pipeline outputs are auto-approved straight to active (safety net = rollback-able version chain + replayable events, see §7); the upsert-by-source new-source branch remains the only other write surface landing active directly (gated by require_approval, see §8).
+3. **Escape hatch** — Markdown export + plain single-file SQLite; at any moment the data does not belong to the system.
+4. **Degradation rule** — LLM unconfigured = capability off, never an error; retrieval degrades to pure BM25 in the vectorless state; when the endpoint is unavailable, L0 summarization drops that segment while gen still emits the rest.
+5. **Dual-backend equivalence** — one set of behavioral semantics, test-by-test equivalent on SQLite and PostgreSQL (retrieval, filtering, and migration included).
 
-## 2. 总体架构
+## 2. Overall Architecture
 
-### 2.1 Workspace 拓扑
+### 2.1 Workspace Topology
 
 ```
 lingtai/
@@ -70,29 +72,29 @@ lingtai/
 └── config.server.example.toml  # PG 团队部署模板
 ```
 
-### 2.2 运行模式与端口
+### 2.2 Runtime Modes and Ports
 
-| 模式 | 命令 | 存储 | 说明 |
+| Mode | Command | Storage | Description |
 |---|---|---|---|
-| 单机 serve | `lingtai serve` | 缺省 SQLite（`data_dir`） | 全功能本机跑 |
-| 团队 serve | `lingtai serve --config server.toml` | `[storage] backend="postgres"` | 三件套：事实表 + pgvector + pg_search BM25；pg_dump 备份 |
-| 本地网关 | `lingtai local` | 纯 REST 客户端 | **8421** 挂 streamable-http MCP（RestBackend 同 stdio 面），Claude Code 本机接入点；不做存储 |
-| 双机同步 | `lingtai watch` | 本地 SQLite ↔ serve | 定时 pull+push 对账同步 |
+| Standalone serve | `lingtai serve` | default SQLite (`data_dir`) | Full-featured, runs on one machine |
+| Team serve | `lingtai serve --config server.toml` | `[storage] backend="postgres"` | The trio: fact tables + pgvector + pg_search BM25; pg_dump backups |
+| Local gateway | `lingtai local` | pure REST client | **8421** serves streamable-http MCP (RestBackend, same stdio surface); the local integration point for Claude Code; performs no storage |
+| Two-machine sync | `lingtai watch` | local SQLite ↔ serve | Scheduled pull+push reconciliation sync |
 
-serve 缺省端口 **8420**；local 网关 **8421**。watch 的 `interval_secs` 客户端配置。
+serve defaults to port **8420**; the local gateway to **8421**. watch's `interval_secs` is client-side configuration.
 
-### 2.3 技术选型（为什么）
+### 2.3 Technology Choices (Why)
 
-- **rusqlite + sqlite-vec 0.1.9**：单机零配置；vec0 虚表（MATCH/k 语法、无 OR REPLACE、不能 ORDER BY distance、零向量须 NULL——这些限制都已内化到实现）。
-- **sqlx + pgvector（pg16, HNSW, `<=>` 余弦）**：团队规模 + SQL 下推过滤（scope/ACL/时间全部推进 WHERE）。
-- **PG 形态 BM25 = pg_search（ParadeDB）**：memories 数据与全文索引同库（`USING bm25` 索引 + pdb.jieba 分词，与 tantivy 侧 jieba-rs 同源词典）；查询走 Rust 预分词 token 数组 + `|||`（OR）规避空格 token 陷阱，TopK 下推 + Rust 侧 (score, id) tiebreak。tantivy 保留于 **sqlite 全链路**（行为零变化）与 **PG tantivy 逃生舱**（`bm25_backend="tantivy"`，无法 preload 的托管 PG）；R-M3-1"BM25 恒 tantivy"于 PG 形态退役（SQLite 形态保留）。查询侧 tantivy 的**空格分块**语义照旧（规避 QueryParser 短语语义——整句自然语言会零命中）。
-- **axum + 零 JS UI**：审核页不需要前端构建链；html_escape 全覆盖。
-- **图引擎适配层（M23/M24）**：`GraphBackend` trait 三实现——缺省 Relational（递归 CTE，双后端零依赖）、Apache AGE（PG 同库同事务强一致镜像）、Neo4j（neo4rs bolt 原生参数绑定，跨服务最终一致镜像）；memory_edges 表恒为事实源，图引擎只作查询面/展示面镜像——检索融合路径零触碰（换图引擎不改检索行为）。详见 docs/deployment.md。
-- **tokio 全异步**；rusqlite 经 `on_blocking_pool` 隔离。
+- **rusqlite + sqlite-vec 0.1.9**: zero-config standalone; vec0 virtual tables (MATCH/k syntax, no OR REPLACE, cannot ORDER BY distance, zero vectors must be NULL — all of these limitations are already internalized in the implementation).
+- **sqlx + pgvector (pg16, HNSW, `<=>` cosine)**: team scale + SQL push-down filtering (scope/ACL/time all go into WHERE).
+- **PG-mode BM25 = pg_search (ParadeDB)**: the memories data and the full-text index share one database (`USING bm25` index + pdb.jieba tokenization, same dictionary lineage as jieba-rs on the tantivy side); queries use Rust-pre-tokenized token arrays + `|||` (OR) to sidestep the whitespace-token trap, TopK push-down + Rust-side (score, id) tiebreak. tantivy is retained for the **sqlite full pipeline** (zero behavior change) and the **PG tantivy escape hatch** (`bm25_backend="tantivy"`, for managed PG that cannot preload); R-M3-1 "BM25 always tantivy" is retired in PG mode (retained in SQLite mode). The query-side tantivy **whitespace chunking** semantics stay as-is (dodging QueryParser phrase semantics — whole natural-language sentences would zero-hit).
+- **axum + zero-JS UI**: the review pages need no frontend build chain; html_escape covers everything.
+- **Graph-engine adapter (M23/M24)**: the `GraphBackend` trait has three implementations — default Relational (recursive CTE, zero dependencies on both backends), Apache AGE (same-database, same-transaction strongly-consistent mirror on PG), Neo4j (neo4rs bolt native parameter binding, cross-service eventually-consistent mirror); the memory_edges table is always the source of truth, graph engines only mirror the query/display surface — the retrieval fusion path is untouched (switching graph engines does not change retrieval behavior). See docs/deployment.md for details.
+- **tokio fully async**; rusqlite isolated via `on_blocking_pool`.
 
-## 3. 数据模型
+## 3. Data Model
 
-### 3.1 十三张核心表（SQLite DDL 权威形态，PG 同形）
+### 3.1 The Thirteen Core Tables (SQLite DDL authoritative form; PG mirrors the shape)
 
 ```sql
 memories (
@@ -200,30 +202,30 @@ entity_relations (                -- v14：实体图谱有向边（三元组）
 );
 ```
 
-向量存储（不在核心表内）：SQLite 侧 `mem_vec` vec0 虚表（v5 迁移建，维度=open 时锁定的 DEFAULT_DIMS=1024，bge-m3 口径）；PG 侧 `memory_vectors`（v4）+ HNSW 索引。PG 侧另有全文索引（v9，pg_search 专属）：`idx_memories_bm25 ON memories USING bm25 ((id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba), type, scope, status, created_at)`——`id::pdb.literal` 为 tiebreaker，过滤列一次配齐（paradedb 每表仅一个 bm25 索引）；tantivy 逃生舱模式跳过 DDL 但版本账照记 9（R-M16-1，中途切 pg_search 由 connect 自愈补建）。
+Vector storage (outside the core tables): on the SQLite side a `mem_vec` vec0 virtual table (created by migration v5; dims = DEFAULT_DIMS=1024 locked at open, the bge-m3 convention); on the PG side `memory_vectors` (v4) + an HNSW index. The PG side also carries a full-text index (v9, pg_search-specific): `idx_memories_bm25 ON memories USING bm25 ((id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba), type, scope, status, created_at)` — `id::pdb.literal` serves as the tiebreaker and the filter columns are configured in one pass (paradedb allows only one bm25 index per table); tantivy escape-hatch mode skips the DDL but still records version 9 (R-M16-1; a mid-flight switch to pg_search is self-healed and rebuilt by connect).
 
-### 3.2 迁移账 v1..v14
+### 3.2 Migration Ledger v1..v14
 
-| 版本 | 内容 |
+| Version | Content |
 |---|---|
-| v1 | 四张核心表（memories/memory_versions/transcripts/events） |
-| v2 | transcripts 按 (machine, session_id) 去重 + 唯一索引（清偿 M1 裁定债） |
-| v3 | dream_state 水位表 |
-| v4 | PG memory_vectors + pgvector 扩展/索引 |
-| v5 | SQLite mem_vec vec0 虚表 |
+| v1 | Four core tables (memories/memory_versions/transcripts/events) |
+| v2 | transcripts dedup by (machine, session_id) + unique index (paying down the M1 ruling debt) |
+| v3 | dream_state watermark table |
+| v4 | PG memory_vectors + pgvector extension/index |
+| v5 | SQLite mem_vec vec0 virtual table |
 | v6 | scope_acl |
 | v7 | gen_cache |
-| v8 | users（账号入库） |
-| v9 | PG 专属 pg_search bm25 索引（仅 pg_search 模式执行 DDL，tantivy 逃生舱空集照记账，R-M16-1） |
-| v10 | transcripts 加 owner 列 + 唯一索引换代 `(owner, machine, session_id)` + `(owner, at DESC)` 索引（租户隔离；两后端版本号自此重新对齐，SQLite `user_version` 8→10 跳过 PG 专属 v9） |
-| v11 | memory_edges 边表 + `idx_edges_dst`（图谱化；无向边 canonical 存储序 + weight CHECK） |
-| v12 | project_team 归属表（项目→团队映射，promote L2 解析源） |
-| v13 | handoffs 交接单表 + 收/发件箱双索引（跨用户会话交接通道） |
-| v14 | entities + entity_relations 实体图谱两表（有向三元组 + 溯源） |
+| v8 | users (accounts into the database) |
+| v9 | PG-specific pg_search bm25 index (DDL executed only in pg_search mode; the tantivy escape hatch records the version with an empty set, R-M16-1) |
+| v10 | transcripts gains the owner column + unique-index generational change to `(owner, machine, session_id)` + an `(owner, at DESC)` index (tenant isolation; the two backends' version numbers re-align from here — SQLite `user_version` 8→10 skips the PG-specific v9) |
+| v11 | memory_edges edge table + `idx_edges_dst` (graph-ification; undirected edges in canonical storage order + weight CHECK) |
+| v12 | project_team ownership table (project→team mapping; the resolution source for promote L2) |
+| v13 | handoffs handoff-note table + inbox/outbox dual indexes (the cross-user session handoff channel) |
+| v14 | entities + entity_relations, the two entity-graph tables (directed triples + provenance) |
 
-SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手写迁移）。**自愈教义**：connect/open 时版本账 ≥N 而表/列/索引缺失 → info 日志 + 单事务幂等补建（数据不恢复）：v6/v7/v11/v13/v14 表探针缺失即建表+索引同事务重放（v8 users 空表由 bootstrap 超管重建账号；v11 边表空后由 link pass 重扫重建；v13 交接单不恢复——活跃单丢失即放行失效，受赠人重新要单）；v9 pg_search 形态校验 `idx_memories_bm25` 缺失即重建（BM25 通道硬依赖；tantivy 逃生舱不探测）；v10 列探针见 owner 列缺失或两索引任缺即单事务重放（列缺才 ALTER、索引恒跑，防"半愈"态）。前向守卫：user_version > SCHEMA_VERSION 拒绝打开。
+SQLite uses `PRAGMA user_version`, PG uses the `schema_migrations` table (no macros, hand-written migrations). **Self-healing doctrine**: at connect/open, if the version ledger is ≥N but a table/column/index is missing → info log + idempotent rebuild in a single transaction (data is not recovered): v6/v7/v11/v13/v14 rebuild a probe-missing table together with its indexes in one replayed transaction (an empty v8 users table gets the bootstrap super-admin account rebuilt; an emptied v11 edge table is rebuilt by the link pass rescan; v13 handoff notes are not recovered — lost active notes void the release, and recipients request a new note); in v9 pg_search mode, a missing `idx_memories_bm25` is verified and rebuilt (hard dependency of the BM25 channel; the tantivy escape hatch is not probed); the v10 column probe replays in a single transaction whenever the owner column is missing or either index is missing (ALTER only when the column is missing, indexes always run — guarding against a "half-healed" state). Forward guard: user_version > SCHEMA_VERSION refuses to open.
 
-### 3.3 记忆状态机与生命周期
+### 3.3 Memory State Machine and Lifecycle
 
 ```
             ┌────────── human 批准（/review 或 POST status）──────────┐
@@ -235,23 +237,23 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
               └───────────────────── 版本链 rollback 可回任意快照 ──┘ └─ 人工归档 ──> archived
 ```
 
-- **机器写入的生效口径**：REST save / MCP `mem_add` 恒 pending（R-M30-11）；dream 管道自动批准直接 active（版本链可回滚 + `memories.approved` 事件可回放兜底）；upsert-by-source 新 source 分支仍为唯一直落 active 的其余写入面（受 §8 require_approval 门禁收口，未命中门时直落）。
-- 每次编辑（PATCH）、状态翻转（status）、回滚（rollback）都追加 memory_versions 快照；actor 记录身份（`human:<user>` / `dream` / `sync:<machine>`）。
-- user/feedback 型永不参与 decay（画像原料的稳定性保证）。
+- **Effectiveness semantics for machine writes**: REST save / MCP `mem_add` always land pending (R-M30-11); dream pipeline outputs are auto-approved straight to active (rollback-able version chain + replayable `memories.approved` events as the safety net); the upsert-by-source new-source branch remains the only other write surface landing active directly (gated by the §8 require_approval gate; lands directly when the gate does not match).
+- Every edit (PATCH), status flip (status), and rollback (rollback) appends a memory_versions snapshot; actor records the identity (`human:<user>` / `dream` / `sync:<machine>`).
+- user/feedback types never enter decay (the stability guarantee for profile raw material).
 
-## 4. Scope 与访问控制
+## 4. Scope and Access Control
 
-### 4.1 scope 命名空间
+### 4.1 scope Namespaces
 
-- `personal:<user>`：**私有默认**——仅本人（及超管）可见可写；显式 ACL 行可开放。
-- `team:<name>`：**认证读者默认**——任何已认证用户可读；写需 writer/admin。
-- 其它（`project:<x>` 等）：同 team 语义。
-- 超管（users 表 `is_admin` 行 / bootstrap auth_token 的 "default"）旁路一切 scope ACL。
-- **第三段项目子 scope（M32）**：`team:<组>:<项目>` / `personal:<owner>:<项目>`——`validate` 的 split_once 天然放行（零机制改动），检索面用 M11 尾星前缀按段过滤子树（`?scope=personal:alice*`）。产侧打标：encode prompt 判（可选 `project` 字段，slug 形态，判断不出省略不虚构）+ upgrade 继承簇成员第三段（多成员取字典序最小）；消费侧 gen agents-md 按 project 分组小节。**可见性/权限判主归首段 owner**（`personal:bob2` 非子 scope——冒号定界），SQL 谓词与内存版同口径。**ACL 精确口径**：ACL 行不继承子树——持 `personal:alice` base 行者对 `personal:alice:lingtai` 子树仍不可见（scope_acl 精确等值命中，fail-closed）；分享子树是显式 `set_acl(personal:xxx:proj)` 动作（自动继承会把授权静默扩散到未来所有 project 子树）。
+- `personal:<user>`: **private by default** — visible and writable only by the owner (and the super-admin); explicit ACL rows can open it up.
+- `team:<name>`: **authenticated-reader by default** — any authenticated user can read; writing requires writer/admin.
+- Others (`project:<x>` etc.): the same semantics as team.
+- The super-admin (an `is_admin` row in users / the bootstrap auth_token's "default") bypasses all scope ACLs.
+- **Third-segment project sub-scopes (M32)**: `team:<group>:<project>` / `personal:<owner>:<project>` — `validate`'s split_once naturally lets them through (zero mechanism change); retrieval filters the subtree by segment with the M11 trailing-star prefix (`?scope=personal:alice*`). Producer-side tagging: the encode prompt judges an optional `project` field (slug form; omitted when undecidable, never fabricated) + upgrade inherits the third segment from cluster members (multiple members take the lexicographically smallest); consumer side: gen agents-md groups sections by project. **Visibility/permission is adjudicated by the first-segment owner** (`personal:bob2` is not a sub-scope — colon-delimited); the SQL predicate matches the in-memory version exactly. **ACL exact-match semantics**: ACL rows do not inherit into subtrees — a holder of a `personal:alice` base row still cannot see the `personal:alice:lingtai` subtree (scope_acl hits on exact equality, fail-closed); sharing a subtree is an explicit `set_acl(personal:xxx:proj)` action (automatic inheritance would silently spread the grant to all future project subtrees).
 
-### 4.2 行级过滤谓词（跨库读收口，M10）
+### 4.2 Row-Level Filter Predicate (cross-ledger read gating, M10)
 
-列表/检索在 SQL 层注入（SQLite LIKE / PG 等价）：
+List/search inject at the SQL layer (SQLite LIKE / PG equivalent):
 
 ```sql
 (scope NOT LIKE 'personal:%'
@@ -259,35 +261,35 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
  OR scope IN (SELECT scope FROM scope_acl WHERE "user" = :me))
 ```
 
-要点：超管跳过；无鉴权模式跳过（=现状全可见）；**显式 ACL 行覆盖 personal 默认**（IN 子句即覆盖路径）；SQLite 的 LIKE 对 ASCII 默认大小写不敏感——因此用 `substr(scope,1,:n)=:p` 字节精确比较规避陷阱。hybrid 检索两路（BM25/knn）over-fetch 后在融合前用同语义内存谓词过滤。
+Key points: the super-admin skips; no-auth mode skips (= status quo, everything visible); **explicit ACL rows override the personal default** (the IN clause is the override path); SQLite's LIKE is ASCII case-insensitive by default — hence `substr(scope,1,:n)=:p` byte-exact comparison to dodge the trap. Hybrid retrieval over-fetches on both roads (BM25/knn) and applies the same-semantics in-memory predicate before fusion.
 
-### 4.3 scope 前缀语法（M11）
+### 4.3 scope Prefix Syntax (M11)
 
-`?scope=team:eng*` 尾星 = 前缀递归（命中 `team:eng`、`team:engops`...）；无尾星 = 精确等值。空星/纯星 → 400。REST 列表/检索、MCP `mem_search` 的 scope 参数同语法（值内语法，不动 wire）。
+`?scope=team:eng*` with a trailing star = recursive prefix (matches `team:eng`, `team:engops`...); no trailing star = exact equality. Empty star / pure star → 400. REST list/search and the MCP `mem_search` scope parameter share the same syntax (syntax inside the value, wire untouched).
 
-### 4.4 ACL 管理
+### 4.4 ACL Management
 
-`/api/acl`（GET 列表 / PUT·DELETE `/api/acl/{scope}`）**仅超管**（v1 简化裁定）。UI `/acl` 页同权。
+`/api/acl` (GET list / PUT·DELETE `/api/acl/{scope}`) is **super-admin only** (v1 simplification ruling). The UI `/acl` page carries the same authority.
 
-## 5. 认证（三形态，逐级增强，向后兼容）
+## 5. Authentication (Three Modes, Progressive, Backward Compatible)
 
-| 形态 | 身份来源 | 身份 |
+| Mode | Identity source | Identity |
 |---|---|---|
-| 无鉴权（缺省） | 不写 auth 键 | 全开放（内网信任期；x-lingtai-actor 头仅作显示名） |
-| bootstrap 单 token | `[server] auth_token = "..."` | 恒映射超管 **"default"**（常量时间比较，不落库） |
-| 多用户（M15 起入库） | users 表（超管经 `POST /api/users` / UI `/users` 建号；`[auth]` 配置段已移除——出现即启动报错附迁移指引） | token → `sha256` 等值查 → username；`is_admin` = 超管旁路；禁用行即时失效 |
+| No auth (default) | no auth key configured | Fully open (intranet trust period; the x-lingtai-actor header is a display name only) |
+| Bootstrap single token | `[server] auth_token = "..."` | Always maps to the super-admin **"default"** (constant-time comparison, never stored) |
+| Multi-user (in the DB since M15) | users table (the super-admin creates accounts via `POST /api/users` / UI `/users`; the `[auth]` config section has been removed — its presence fails startup with migration guidance attached) | token → `sha256` equality lookup → username; `is_admin` = super-admin bypass; disabled rows invalidate immediately |
 
-- **三通道**：`Authorization: Bearer <t>` / `X-Lingtai-Token: <t>` 头；浏览器任意页 `?token=<t>` 一次即换 **HttpOnly SameSite=Lax** cookie。
-- bootstrap token 比较走**常量时间**（XOR fold），users 表路径是 sha256 等值查（空呈递早退省探测）；同 token 双源撞值启动 **warn 不炸**（bootstrap 优先，2^256 理论不可达）；空串 auth_token 启动报错（配置错误不得静默）。
-- username 白名单 `^[a-z0-9][a-z0-9_-]{0,31}$`（禁冒号——scope 定界符）；保留名 `default` 不可建；bootstrap token 白名单 `[A-Za-z0-9-._~+/=]`（用户 token 服务端生成恒 hex，天然合规）。
-- **401（未认证）/ 403（已认证无权）** 语义严格区分。
-- 凭据生效时机：bootstrap 改配置重启；用户 token 建/重置/禁用/启用**即时生效**（无重启）。
-- 管理面：`/api/users` 六端点 + UI `/users` 页，仅超管；建/重置的 token 一次性返回（明文不落库/日志/事件）；最后超管行 disable/delete 单语句条件拒绝（409，enable 例外恒放行）；五类 `user.*` 审计事件（payload 只含目标 username）。
-- **/mcp 直连**：多用户模式下**仅超管**（普通用户直连 /mcp 会以超管身份绕过 ACL——封死，403）；普通用户 Agent 走 local 网关（8421，持该用户 token 的 REST 身份）或 REST。
+- **Three channels**: `Authorization: Bearer <t>` / `X-Lingtai-Token: <t>` headers; hitting `?token=<t>` once on any browser page exchanges it for an **HttpOnly SameSite=Lax** cookie.
+- Bootstrap token comparison is **constant-time** (XOR fold); the users-table path is a sha256 equality lookup (empty credentials early-return, skipping the probe); the same token hitting both sources logs a **warn at startup, not a crash** (bootstrap wins; 2^256 is theoretically unreachable); an empty-string auth_token fails startup (config errors must not be silent).
+- The username whitelist is `^[a-z0-9][a-z0-9_-]{0,31}$` (no colons — the scope delimiter); the reserved name `default` cannot be created; the bootstrap token whitelist is `[A-Za-z0-9-._~+/=]` (user tokens are server-generated and always hex, naturally compliant).
+- **401 (unauthenticated) / 403 (authenticated, unauthorized)** are strictly distinguished.
+- Credential effective timing: bootstrap requires a config change + restart; user tokens take effect **immediately** on create/reset/disable/enable (no restart).
+- Management surface: the six `/api/users` endpoints + the UI `/users` page, super-admin only; tokens from create/reset are returned once (plaintext never stored/logged/evented); disabling/deleting the last super-admin row is rejected by a single conditional statement (409; enable is the exception and is always allowed); five `user.*` audit event kinds (the payload carries only the target username).
+- **/mcp direct connection**: in multi-user mode, **super-admin only** (a normal user connecting directly to /mcp would bypass ACLs under super-admin identity — sealed, 403); normal-user Agents go through the local gateway (8421, REST identity holding that user's token) or REST.
 
-## 6. 检索子系统（hybrid）
+## 6. Retrieval Subsystem (hybrid)
 
-### 6.1 流水线（`Lingtai::hybrid_search`）
+### 6.1 Pipeline (`Lingtai::hybrid_search`)
 
 ```
 query ──┬─> BM25 分路（单一接线点 Lingtai::bm25_channel）──候选 ids─┐
@@ -326,133 +328,133 @@ query ──┬─> BM25 分路（单一接线点 Lingtai::bm25_channel）──
               截断 limit 返回
 ```
 
-- **BM25 分路（单一接线点）**：`StoreBackend` 增 `bm25_native() -> bool` 与 `bm25_search(query_tokens, filter, cap)`——**None = 无内置通道，门面回落本地 tantivy**（sqlite 恒 false / PG 逃生舱）；**Some = 后端承担**（pg_search 形态）；**Err = 错误通道**，SQL 失败原样上抛 fail-closed，不吞错降级。查询串先经 `Indexer::tokenize_query` 预分词（与索引侧 jieba-rs 同源）；pg_search 侧预融合过滤（status/scope 尾星/type/created_at/行级 ACL）全部 SQL WHERE 下推；空 token 数组 = 0 命中；pg_search 形态下 tantivy 写入全部跳过，dream 相似检索改道 `Lingtai::bm25_search`。**跨后端等价口径（R-M16-3 集合级）**：同数据同查询命中 id 集合等价；BM25 分数与排序不要求逐位一致（RRF 只取 rank）。pg_search 形态无高亮，snippet 回落 `excerpt_plain`（正文前 100 字）。
-- **over-fetch CAP** = `min(200, max(recall, 3×limit))`（recall = 两路召回槽位，`[search] hybrid_recall` 缺省 30；无过滤分支裸槽位）：scope/时间过滤在途时两路扩窗，过滤在融合前做，截断语义与 M10 教义一致。
-- 降级：无 `[llm.embedding]` → 纯 BM25（图路无种子同步关）；无 reranker → 不精排；向量维度须与模型一致（`dims` 缺省 1024）。
-- **explain**：`/api/search?explain=1` 每条命中附 `{bm25_rank?, vec_rank?, graph_rank?, rrf, recency_boost?, confidence_w, final}`（降级路缺哪路字段就缺失；恒等式测试锁定）。REST-only 可选参数。
-- **检索图路**：`[search] graph_weight` 缺省 0 = 图路段整体短路（synth-zh-100 图路开臂实测**负收益**——r@5 0.835→0.740，knn 自举边在合成语料上是噪声放大器；缺省关由此实证背书，台账 SDD M26）；**值仅开关语义——>0 即开，值不缩放贡献**（连续缩放无 eval 证据，M12 教训）。开启时对命中集取 1 跳邻居（`edges_for` 递归 CTE 下推，双后端等价），按「最高 ranked 端点 rank+1」派生 rank 排成第三路叠加（已在两路召回中者分数累加不重复占槽）；**浮现 fail-closed**——邻居须过行级 ACL + 时间谓词 + 候选在场。**边级门槛**：`[search] edge_weight_floor`（缺省 0.0 = 不过滤）与 `graph_weight` 两门串联——过滤链**首道**淘汰 weight < floor 的边；值域 [0,1]，> 1 合法 = 图路等价全关；纯门不缩放。边表空 = 等价关闭；纯 BM25 降级路无图路。explain additive `graph_rank`。边由 dream link pass 生产——收益正读数依赖先产边（运维：先 embed backfill 再开图路）。
-- **type 路由权重（M36）**：`[search.type_weights]` 五 type 显式键（缺省无子表 = identity 全 1 零漂移），混合排序段（rerank 前）逐行乘 w_type——精排窗按加权序取，精排语义相关性不被 type 扭曲；0/≤0/NaN/inf/非法 type 名 TOML 解析即拒。评测臂经 `LINGTAI_EVAL_EXTRA_TOML` 显式开。
+- **BM25 road (single wiring point)**: `StoreBackend` gains `bm25_native() -> bool` and `bm25_search(query_tokens, filter, cap)` — **None = no built-in channel, the facade falls back to local tantivy** (sqlite always false / the PG escape hatch); **Some = backend-owned** (pg_search mode); **Err = error channel**, SQL failures propagate as-is fail-closed, never swallowed into degraded service. Query strings are pre-tokenized via `Indexer::tokenize_query` (same jieba-rs lineage as the indexing side); in pg_search mode the pre-fusion filters (status/scope trailing star/type/created_at/row-level ACL) all push down into SQL WHERE; an empty token array = 0 hits; in pg_search mode all tantivy writes are skipped and dream similarity searches reroute to `Lingtai::bm25_search`. **Cross-backend equivalence criterion (R-M16-3, set-level)**: the same data under the same query yields equivalent hit-id sets; BM25 scores and ordering need not match bit-for-bit (RRF only takes rank). pg_search mode has no highlighting; the snippet falls back to `excerpt_plain` (first 100 characters of the body).
+- **over-fetch CAP** = `min(200, max(recall, 3×limit))` (recall = the two roads' recall slots, `[search] hybrid_recall` default 30; the unfiltered branch uses bare slots): while scope/time filters are in flight both roads widen their windows, filtering happens before fusion, and truncation semantics stay consistent with the M10 doctrine.
+- Degradation: no `[llm.embedding]` → pure BM25 (graph-road seeds go off in sync); no reranker → no reranking; vector dims must match the model (`dims` default 1024).
+- **explain**: `/api/search?explain=1` attaches `{bm25_rank?, vec_rank?, graph_rank?, rrf, recency_boost?, confidence_w, final}` to each hit (fields for missing roads are simply absent; identity tests lock this in). REST-only optional parameter.
+- **Retrieval graph road**: `[search] graph_weight` default 0 = the graph road short-circuits entirely (the synth-zh-100 graph-road arm measured a **negative gain** — r@5 0.835→0.740; knn-bootstrap edges are noise amplifiers on synthetic corpora; the default-off is empirically backed, ledger SDD M26); **the value is switch-semantics only — >0 turns it on, the value does not scale contributions** (no eval evidence for continuous scaling, the M12 lesson). When enabled, take the 1-hop neighbors of the hit set (`edges_for` recursive CTE push-down, equivalent on both backends), derive ranks by "highest ranked endpoint's rank + 1", and overlay them as a third road (hits already recalled on the two roads get score accumulation without occupying an extra slot); **emergence is fail-closed** — neighbors must pass the row-level ACL + time predicates + candidate presence. **Edge-level gate**: `[search] edge_weight_floor` (default 0.0 = no filtering) chained in series with `graph_weight` — the first gate in the filter chain eliminates edges with weight < floor; value range [0,1], > 1 is legal = the graph road is effectively fully off; a pure gate, no scaling. An empty edge table = equivalent to off; the pure-BM25 degraded road has no graph road. explain gains the additive `graph_rank`. Edges are produced by the dream link pass — positive-gain readings depend on producing edges first (ops: run the embed backfill before enabling the graph road).
+- **type routing weights (M36)**: `[search.type_weights]` takes explicit keys for the five types (default: no sub-table = identity all-1, zero drift); the hybrid ordering stage (before rerank) multiplies each row by w_type — the rerank window is taken in weighted order, so rerank's semantic relevance is not distorted by type; 0 / ≤0 / NaN / inf / illegal type names are rejected at TOML parse. Eval arms enable it explicitly via `LINGTAI_EVAL_EXTRA_TOML`.
 
-### 6.2 参数与校准缺省
+### 6.2 Parameters and Calibrated Defaults
 
-`[search]`：`recency_weight=0.1`、`confidence_weight=0.0`、`recency_tau_days=30`、`rrf_k=60`、`graph_weight=0.0`、`edge_weight_floor=0.0`、`mmr_lambda=0.0`（M44 MMR 多样性重排）、`bm25_road_weight=1.0`/`vec_road_weight=1.0`、`rerank_context="plain"`、`query_rewrite=false`、`query_rewrite_roads="bm25"`、`hybrid_recall=30`、`rerank_top=20`、`[search.type_weights]` 无子表。
+`[search]`: `recency_weight=0.1`, `confidence_weight=0.0`, `recency_tau_days=30`, `rrf_k=60`, `graph_weight=0.0`, `edge_weight_floor=0.0`, `mmr_lambda=0.0` (M44 MMR diversity rerank), `bm25_road_weight=1.0` / `vec_road_weight=1.0`, `rerank_context="plain"`, `query_rewrite=false`, `query_rewrite_roads="bm25"`, `hybrid_recall=30`, `rerank_top=20`, no `[search.type_weights]` sub-table.
 
-校准结论（synth-zh-100 / seed 42 实测 + M27 A 组 LOCOMO 实验，README 调优指南有全表）：
-- 权重全关（0/0）是 eval 全局最优，但冻结的 accept-m5 §1 断言"缺省 recency 加权在位"→ 取冻结兼容域内最优 **0.1/0**（R-M12-5）。
-- **w_c 是实测有害因子**（0.1 即压词法 recall@5 至 ~0.84）；k×权重存在交互（k=600 + 0.2/0.2 时 R@5 塌到 ~0.41）。改参数用 eval 同 seed A/B（`LINGTAI_EVAL_EXTRA_TOML` 注入）。
-- M27 A 组实证：hybrid_recall 30→100 双臂负收益（缺省 30 获实证背书）；rerank_top 20→50 零差异；MMR λ=0.9 有读数但缺省仍 0（R-M45-3 终裁——读数出来前不动生产缺省）。
+Calibration conclusions (synth-zh-100 / seed 42 measured + the M27 group-A LOCOMO experiments; the README tuning guide holds the full tables):
+- All weights off (0/0) is the eval global optimum, but the frozen accept-m5 §1 asserts "default recency weighting in place" → take the optimum inside the freeze-compatible domain, **0.1/0** (R-M12-5).
+- **w_c is a measured harmful factor** (0.1 alone pushes lexical recall@5 down to ~0.84); k×weight interactions exist (at k=600 + 0.2/0.2, R@5 collapses to ~0.41). Change parameters with same-seed eval A/B (injected via `LINGTAI_EVAL_EXTRA_TOML`).
+- M27 group-A findings: hybrid_recall 30→100 is a negative gain in both arms (the default 30 is empirically backed); rerank_top 20→50 makes zero difference; MMR λ=0.9 shows a reading but the default stays 0 (R-M45-3 final ruling — production defaults stay untouched until readings land).
 
-### 6.3 时间过滤（M13）
+### 6.3 Time Filtering (M13)
 
-- `GET /api/memories` 与 `GET /api/search` 可选 `since` / `until`：RFC3339 **必须带时区**，非法/无时区 → 400；**闭区间**；作用列 **created_at**（记忆形成时间——modified_at 受审核/touch 干扰，非业务时间）。
-- 时区归一：入参归一到 UTC 定宽串再参数化绑定（全程参数化，无注入面）；+08:00 与 Z 同时刻同结果（双后端实测）。
-- 亚 µs 边缘：PG timestamptz 编码截断到 µs，SQLite ns 字典序精确 → since 侧 PG 绑定层**向上取整到下一 µs**，两后端、两路（knn/BM25）同判（代价是亚 µs 滑窗内行被一致排除，契约文档注明）。
-- MCP `mem_search` **不加**时间参数（wire 冻结，沿 explain 的 REST-only 先例）。
+- `GET /api/memories` and `GET /api/search` accept optional `since` / `until`: RFC3339 **must carry a timezone**; illegal or timezone-less → 400; **closed interval**; target column **created_at** (memory formation time — modified_at is polluted by review/touch and is not business time).
+- Timezone normalization: inputs normalize to UTC fixed-width strings before parameterized binding (parameterized throughout, no injection surface); +08:00 and Z at the same instant yield the same result (measured on both backends).
+- Sub-µs edge: PG timestamptz encoding truncates to µs while SQLite ns lexicographic order is exact → on the since side the PG binding layer **rounds up to the next µs**; both backends and both roads (knn/BM25) judge identically (the cost is that rows inside the sub-µs sliding window are consistently excluded; noted in the contract documentation).
+- MCP `mem_search` does **not** take time parameters (wire frozen, following the explain REST-only precedent).
 
-## 7. Dream 离线固化管道（十 pass，`lingtai-dream`）
+## 7. Dream Offline Consolidation Pipeline (ten passes, `lingtai-dream`)
 
-调度（`dream_sched`，`[dream] schedule_secs = 3600` 缺省）同轮顺序：encode → audit → upgrade → merge → profile → decay → link → entity → promote（9 个 pass 函数 + **audit_write**：encode 内挂 on-write 钩子，非独立 pass 位）。无 `[llm.chat]` 时 LLM 级自动跳过（启动单次 warn 不刷屏）；decay 纯规则照常；link 无 chat 降级规则边照跑（需 embedder）；promote/entity 无 chat 时 pass 内部自 skip。**redact 默认开**（`[dream] redact = true`）：LLM 输入侧 + 产出 body 双重过滤；false=直通——link 对 LLM 输入恒脱敏不受此开关（保守偏差）；promote 判定输入过本开关（先脱敏后截断 120/480 chars）。
+Scheduling (`dream_sched`, `[dream] schedule_secs = 3600` default) runs one round in the order: encode → audit → upgrade → merge → profile → decay → link → entity → promote (9 pass functions + **audit_write**: an on-write hook built into encode, not an independent pass slot). Without `[llm.chat]`, LLM-level stages auto-skip (one startup warn, not a flood); decay is pure rules and runs as usual; link without chat degrades to rule edges and still runs (needs an embedder); promote/entity self-skip inside the pass when chat is absent. **redact defaults on** (`[dream] redact = true`): double filtering on the LLM input side and the produced body; false = pass-through — link always redacts LLM input regardless of this switch (conservative bias); promote's judgment input goes through this switch (redact first, then truncate at 120/480 chars).
 
-**自动批准政策（M30 起，裁定溯源记 SDD 账本）**：四管道产出**零人工直接生效**——encode/upgrade/profile 产新条直接 active + 逐条 `memories.approved` 审计事件（payload 带 pipeline / `auto:` 前缀 reason；`/review` 页「自动批准（dream）」段回放最近 20 条）；merge 等价即并（早入者软删归档、不产新批准）；audit 三分支仲裁。人工质控收窄至 DELETE 类（decay 硬提议）与 unverifiable 兜底——安全网 = 版本链可回滚 + 事件可回放；`/review` 队列 = decay 硬提议 + unverifiable + 存量未裁行。confidence 降为遥测字段；REST save / MCP mem_add 恒 pending 不动（R-M30-11）。
+**Auto-approval policy (since M30, ruling provenance recorded in the SDD ledger)**: the four pipelines' outputs take effect **with zero human touch** — encode/upgrade/profile produce new entries directly active + per-entry `memories.approved` audit events (the payload carries the pipeline / an `auto:`-prefixed reason; the `/review` page's "Auto-approved (dream)" section replays the latest 20); merge merges on equivalence (the earlier entry is soft-deleted to archive, no new approval produced); audit arbitrates via three branches. Human quality control narrows to DELETE-class (decay hard proposals) and the unverifiable fallback — the safety net = the rollback-able version chain + replayable events; the `/review` queue = decay hard proposals + unverifiable + legacy unadjudicated rows. confidence becomes a telemetry field; REST save / MCP mem_add stay always-pending, unchanged (R-M30-11).
 
-| pass | 干什么 | 幂等/水位手法 |
+| pass | What it does | Idempotency / watermark technique |
 |---|---|---|
-| **encode** | **逐 owner**：owners = transcripts DISTINCT owner（字典序确定性），各 owner 的 transcripts → LLM 编码为 **active episodic** 记忆（自动批准）；scope 经 `scope_of_owner` 映射：owner=="default" → `personal:<default_user>`，具名 → `personal:<owner>`；**产侧项目打标（M32）**：prompt 判可选 `project`（slug），合法 → 三段子 scope `personal:<owner>:<project>`，无/非法 → base 两段零漂移；判重命中面 = base 精确 ∪ `base:` 子树；输入超长按字符截断 24k | 逐 owner 游标 `enc:o:<owner>`（本窗零本人行时推到窗尾——防饥饿 R-M18-9）；判重**内容寻址化**：source = `lt:t:<machine>:<session_id>:<hash16>`（FNV-1a 64），`enc:o:<owner>:t:<machine>:<session_id>` 记该会话最近已编码哈希——同会话重捕获同内容（Unchanged）整条 NOOP 零 LLM；同哈希跳过 + `memories_by_source` 双保险；哈希水位只在编码成功（含空产出）时推进 |
-| **audit_write（on-write 钩子，M43）** | encode 每条新记忆入库后同 scope 近邻 + LLM 矛盾裁决：supersede → 新代旧（新条 active + 旧条归档）/ new_suspect → conflict 进 /review；失败跳过不阻断 encode 主路 | 无水位；`[dream] audit_on_write` 缺省开 |
-| **audit** | 每轮随机抽查 `audit_sample=20` 条 active episodic 对照底账纠错（hallucination 防线——M30 后唯一主动质控面）；两代指针分径：旧格式按行 id 回表；新格式走**哈希门控**——owner 从记忆 scope 反解，取该 owner 会话最新行，行内容哈希 == 指针 hash16（原文逐字节在场）才对照，不等/查无行优雅跳过计 `skipped_no_transcript`（防伪矛盾）；非 personal scope 新格式指针计 `skipped_non_personal`。**三分支仲裁**：contradictory+correction → 新代旧；contradictory 无 correction → 作废旧条（不产新条）；coexist → 双 active 不动；unverifiable → conflict 兜底进 /review。`conflicts` 计数拆 `superseded`/`coexist`/`unverifiable` 三键 | 无水位：每轮 `random_active_episodic`（`ORDER BY RANDOM()`）独立抽样（状态改变后自然退出抽样池） |
-| **upgrade** | episodic → semantic 提炼：LLM 判可泛化 → semantic 提议直接 active（**提议 scope 继承簇成员 project 段**——多成员不一致取字典序最小）+ `lt:e:<源id>` 指针入 sources + **同轮对账归档**原 episodic（`upgraded to <id>` 落款；type-guard：仅 episodic 被归档） | `lt:e:` 指针；对账扫描只认 semantic 型 + lt:e: 前缀（`lt:profile:` 不入扫描）；`ug:` false 簇记忆化（成员集不变 10 轮不重送） |
-| **merge** | 等价对检测 → **等价即并**：早入者版本链快照后归档（软删可回滚不算 DELETE 类）、晚入者保持 active；`dream.merge` 事件 `merged` 计数 | `nm:`/`mj:` memoization + `generation:watermark` 双因素防"修改后复活"；判重锚 = 早入者链 `merge: superseded by` 落款 |
-| **profile** | 逐 owner（∪team）：owners = transcripts DISTINCT owner ∪ memories personal 持有者 ∪ **team scope 持有者**（`team:` 前缀库取前两段，子 scope 归首段 team）；personal 轮聚合本人库、team 轮聚合 `team:<name>` 主库 ∪ `team:<name>:*` 子树（隐私边界：不含成员 personal 库）的 **user/feedback 型 active** 记忆（排除画像件自身防自引用）→ LLM 中文归纳 → `lt:profile:<该库用户段>` 单键 upsert 的 **active user 型画像**（自动批准；内容不变 no-op；同 id 版本链可回滚——update 分支不落 approved 事件；逐 owner 一条 `dream.profile` 事件） | `pf:o:<owner>` 输入水位（max modified_at——状态翻转也推进水位）；team owner 直入 `pf:o:team:<name>` 命名空间；memo 仅在归纳落定后写（失败轮重试） |
-| **decay** | 软衰减：`decay_soft_days=90` 未访问 → confidence ×0.9（地板 0.1）；硬提议：`decay_hard_days=180` 且 confidence<0.2 → conflict 提议人工裁决（**永不自动归档**——全系统唯一 DELETE 类人审口）；user/feedback 型豁免 | `decay_cursor` 水位；事件 payload 附 soft_decayed/hard_proposed 明细列表（各截断 100+溢出计数） |
-| **link** | memory↔memory 无向边生产（检索图路第三路边源，§6.1）：两阶段——knn 规则候选（top_n=8、余弦 ≥sim_floor=0.35，可见行）→ `[llm.chat]` 在场 LLM 判 related/weight/reason，缺席/块失败/条目非法降级规则边（weight 恒 0.5、reason `rule:knn`）；无 embedder 整 pass skip；canonical 序 + `replace_edges` 触达端全换幂等；跨 scope 拒绝（R-M21-5）；事件 `dream.link` 逐 owner 一条 | `lk:o:<owner>` 逐 owner 水位（首扫全量）；**无向量屏障**——水位只推到首个无向量新记忆前（防 encode 同 tick 嵌入竞态永久跳过），屏障上方已处理行每轮重扫（运维：先 embed backfill 再开图路） |
-| **entity**（M47，第八位，link 后同轮） | 新 active 记忆逐条 LLM 抽「实体-谓词-实体」三元组 → 实体名规范化（大小写折叠）+ 已有实体优先复用合并落 entities/entity_relations（**每条关系带 source_memory_id 溯源**——Mem0 无此，lingtai 特色；有向三元组不折叠方向；scope 纪律同 M18，跨 scope 不可见）。异步产图不阻 add 主路（Mem0 是 add 时同步抽——dream 异步形态与 encode/link 同哲学）；别名/模糊合并递延（起步精确匹配）。`[dream.entity_graph] enabled` 缺省 **false**（成本闸门——逐记忆一次 LLM 调用，读数后议缺省）；无 chat pass 内自 skip；事件 `dream.entity` | `ent:o:<owner>` 水位（首扫全量回填存量——水位零起）；同记忆重抽不重复建实体（UNIQUE(scope,name) 幂等合并） |
-| **promote**（M44，第九位，entity 后同轮收尾） | **L1 personal→project 晋升 + L2 project→team 泛化（同轮紧随）**：近窗（`promote_scan=500`，无水位）active 三段 personal semantic/procedural 逐条「资格门（scope_acl `(project:<slug>, owner)` 行 writer\|admin 才可晋——reader 观察/无行不晋/超管旁路不获资格 R-M44-2）→ 防重三路（`lt:promote:<id>` 指针 / `pv:<id>:<hash16>` 内容寻址否决 memo〔编辑救回〕/ 目标库 knn top-1 ≥ `promote_dedup_sim=0.6`）→ LLM 判 worth_sharing+confidence」：≥ `promote_confidence_floor=0.7` → `project:<slug>` 新条 **active**（逐字复制、confidence 0.5、`memories.approved` + M43 on-write 对账钩子）；低置信 → **pending** 进 /review；!worth → `pv:` memo。L2：两段 project 候选经 **project_team 归属表（v12）**解析 team 目标（无映射跳过），等价簇只作判定信号**零写入**（R-M44-6），org_level+confidence ≥ `generalize_confidence_floor=0.8`（比 L1 严）→ team scope active（sources = 候选+簇成员各一条 `lt:generalize:<id>`）；**双活铁则（R-M44-3）**：原件永不改动、删原件不级联（`mem_source` 可溯源）。事件 `dream.promote` 非全零轮一条 | 无水位（三路防重担幂等——chat 不可达整轮 Err 下轮重扫同窗不丢不重）；`pv:`/`gv:` 内容寻址 memo（title+body FNV-1a——原件编辑 hash 失配自动解锁重判）；单条 LLM 失败计数跳过（解析失败不写 memo）；**结构性零资格短路（R-M44-9）**：无任何 `project:` ≥Writer ACL 行且映射空 → 扫描前全零轮提前返回（缺省部署稳态安静） |
+| **encode** | **Per-owner**: owners = transcripts DISTINCT owner (lexicographic determinism); each owner's transcripts → LLM-encoded into **active episodic** memories (auto-approved); scope mapped via `scope_of_owner`: owner=="default" → `personal:<default_user>`, named → `personal:<owner>`; **producer-side project tagging (M32)**: the prompt judges an optional `project` (slug); valid → three-segment sub-scope `personal:<owner>:<project>`, absent/invalid → the base two segments, zero drift; dedup hit surface = base exact ∪ the `base:` subtree; over-long input truncated by characters at 24k | Per-owner cursor `enc:o:<owner>` (when this window holds zero rows for the owner, push to the window end — anti-starvation R-M18-9); dedup is **content-addressed**: source = `lt:t:<machine>:<session_id>:<hash16>` (FNV-1a 64), and `enc:o:<owner>:t:<machine>:<session_id>` records the session's most recently encoded hash — re-capturing the same session with the same content (Unchanged) is a whole-entry NOOP with zero LLM calls; a same-hash hit skips + the `memories_by_source` double check; the hash watermark advances only when encoding succeeds (including empty output) |
+| **audit_write (on-write hook, M43)** | After each new memory from encode lands: same-scope near neighbors + LLM contradiction adjudication — supersede → the new replaces the old (new entry active + old entry archived) / new_suspect → conflict into /review; failures skip without blocking the encode main road | No watermark; `[dream] audit_on_write` defaults on |
+| **audit** | Each round randomly samples `audit_sample=20` active episodic entries and cross-checks them against the ledger for correction (the hallucination defense line — the only proactive quality-control surface after M30); two pointer generations take separate paths: the old format looks rows up by row id; the new format goes through **hash gating** — the owner is reverse-derived from the memory's scope, the latest row of that owner's session is taken, and the cross-check happens only when the row content hash == the pointer's hash16 (the original text present byte-for-byte); on mismatch or a missing row it skips gracefully and counts `skipped_no_transcript` (guarding against fabricated contradictions); new-format pointers on non-personal scopes count `skipped_non_personal`. **Three-branch arbitration**: contradictory+correction → the new replaces the old; contradictory without correction → void the old entry (no new entry produced); coexist → both stay active untouched; unverifiable → conflict fallback into /review. The `conflicts` counter splits into the three keys `superseded`/`coexist`/`unverifiable` | No watermark: each round `random_active_episodic` (`ORDER BY RANDOM()`) samples independently (entries whose state changed naturally exit the sampling pool) |
+| **upgrade** | episodic → semantic distillation: the LLM judges generalizable → the semantic proposal lands directly active (**the proposal scope inherits the cluster members' project segment** — inconsistent members take the lexicographically smallest) + the `lt:e:<source-id>` pointer into sources + **same-round reconciliation archives** the original episodic (signed `upgraded to <id>`; type-guard: only episodic gets archived) | `lt:e:` pointers; the reconciliation scan recognizes only semantic type + the lt:e: prefix (`lt:profile:` stays out of the scan); `ug:` false-cluster memoization (no resubmission for 10 rounds while the member set is unchanged) |
+| **merge** | Equivalent-pair detection → **merge on equivalence**: the earlier entry snapshots into the version chain then archives (soft delete is rollback-able and does not count as DELETE-class), the later entry stays active; the `dream.merge` event's `merged` counter | `nm:`/`mj:` memoization + the `generation:watermark` dual factors guard against "revival after edit"; the dedup anchor = the earlier entry's chain `merge: superseded by` signature |
+| **profile** | Per-owner (∪team): owners = transcripts DISTINCT owner ∪ memories' personal holders ∪ **team-scope holders** (a `team:`-prefixed ledger contributes its first two segments; sub-scopes roll up to the first-segment team); personal rounds aggregate the owner's own ledger, team rounds aggregate the `team:<name>` main ledger ∪ the `team:<name>:*` subtree (privacy boundary: members' personal ledgers excluded) for **user/feedback-type active** memories (profile entries themselves excluded to prevent self-reference) → LLM summarization in Chinese → an **active user-type profile** upserted under the single key `lt:profile:<that ledger's user segment>` (auto-approved; no-op when content is unchanged; the same id's version chain is rollback-able — the update branch emits no approved event; one `dream.profile` event per owner) | `pf:o:<owner>` input watermark (max modified_at — status flips advance the watermark too); team owners go straight into the `pf:o:team:<name>` namespace; the memo is written only after the summarization settles (failed rounds retry) |
+| **decay** | Soft decay: `decay_soft_days=90` unvisited → confidence ×0.9 (floor 0.1); hard proposal: `decay_hard_days=180` and confidence<0.2 → a conflict proposal for human adjudication (**never auto-archives** — the system-wide sole DELETE-class human-review gate); user/feedback types exempt | `decay_cursor` watermark; the event payload carries the soft_decayed/hard_proposed detail lists (each truncated at 100 + an overflow count) |
+| **link** | memory↔memory undirected edge production (the edge source for the retrieval graph road, §6.1): two stages — knn rule candidates (top_n=8, cosine ≥ sim_floor=0.35, visible rows) → with `[llm.chat]` present an LLM judges related/weight/reason; when absent, on blocked failures, or on illegal entries it degrades to rule edges (weight fixed at 0.5, reason `rule:knn`); no embedder → the whole pass skips; canonical order + `replace_edges` full-swap per touched endpoint for idempotency; cross-scope refused (R-M21-5); one `dream.link` event per owner | `lk:o:<owner>` per-owner watermark (the first scan is a full sweep); **no-vector barrier** — the watermark only advances up to the first vectorless new memory (guarding against encode's same-tick embedding race causing permanent skips); rows above the barrier are rescanned every round (ops: run the embed backfill before enabling the graph road) |
+| **entity** (M47, eighth position, same round after link) | For each new active memory, the LLM extracts "entity-predicate-entity" triples → entity names normalized (case folding) + existing entities preferentially reused and merged into entities/entity_relations (**every relation carries source_memory_id provenance** — Mem0 lacks this, a LingTai differentiator; directed triples do not fold direction; scope discipline same as M18, invisible across scopes). Asynchronous graph production does not block the add main road (Mem0 extracts synchronously at add time — the dream async form shares the encode/link philosophy); alias/fuzzy merging deferred (exact matching to start). `[dream.entity_graph] enabled` defaults **false** (a cost gate — one LLM call per memory; the default is revisited once readings land); self-skips inside the pass without chat; event `dream.entity` | `ent:o:<owner>` watermark (the first sweep backfills the stock at full — the watermark starts from zero); re-extracting the same memory does not duplicate entities (UNIQUE(scope,name) idempotent merge) |
+| **promote** (M44, ninth position, same-round finale after entity) | **L1 personal→project promotion + L2 project→team generalization (immediately following in the same round)**: a near window (`promote_scan=500`, no watermark) of active three-segment personal semantic/procedural entries, each through "eligibility gate (a scope_acl `(project:<slug>, owner)` row with writer\|admin is required to promote — readers observe / no row means no promotion / the super-admin bypass earns no eligibility, R-M44-2) → triple dedup defense (`lt:promote:<id>` pointer / `pv:<id>:<hash16>` content-addressed veto memo〔editing rescues〕/ target-ledger knn top-1 ≥ `promote_dedup_sim=0.6`) → the LLM judges worth_sharing + confidence": ≥ `promote_confidence_floor=0.7` → a `project:<slug>` new entry **active** (verbatim copy, confidence 0.5, `memories.approved` + the M43 on-write reconciliation hook); low confidence → **pending** into /review; !worth → a `pv:` memo. L2: two-segment project candidates resolve the team target via the **project_team ownership table (v12)** (skip when unmapped); the equivalent cluster serves only as a judgment signal with **zero writes** (R-M44-6); org_level+confidence ≥ `generalize_confidence_floor=0.8` (stricter than L1) → team-scope active (sources = one `lt:generalize:<id>` each for the candidate + cluster members); **dual-alive invariant (R-M44-3)**: originals are never modified, and deleting the original does not cascade (`mem_source` traces provenance). One `dream.promote` event per non-all-zero round | No watermark (the triple dedup defense carries the idempotency — when chat is unreachable the whole round returns Err and the next round rescans the same window, neither losing nor duplicating); `pv:`/`gv:` content-addressed memos (title+body FNV-1a — editing the original breaks the hash match and auto-unlocks re-judgment); single-entry LLM failures count and skip (parse failures write no memo); **structural zero-eligibility short-circuit (R-M44-9)**: no `project:` ACL rows at writer-or-above and an empty mapping → an early return before scanning on an all-zero round (a quiet steady state on default deployments) |
 
-- `/api/stats` 的 dream 段恒五键（encode/audit/upgrade/merge/decay——accept-m7 冻结断言锁定），各取该 kind **最新一条**事件 payload——encode 级逐 owner 落多条事件后，该段显示**最近处理 owner** 的报告（调度层才消费聚合报告；payload additive `owner` 键标识归属，全量经 events_tail/events 表回放可见）；`dream.profile`、`dream.link`、`dream.entity`、`dream.promote` 经 events_tail 可见（stats 五键冻结不含）。
-- 关停开关：`[dream] profile = false` 跳过画像级；`audit_sample/upgrade_scan/merge_scan` 为 0 时对应级关闭；`[dream.link] top_n = 0` 关闭链接级；`promote = false` 或 `promote_scan = 0` 关闭晋升级；`[dream.entity_graph] enabled = false`（缺省）整体短路——重新启用从上次水位续扫不丢存量。三浮点键（promote_confidence_floor/generalize_confidence_floor/promote_dedup_sim）消费时钳 [0,1]，NaN 启动校验报错。
+- The dream segment of `/api/stats` always carries exactly five keys (encode/audit/upgrade/merge/decay — locked by the accept-m7 frozen assertion), each taking the **latest** event payload of that kind — once encode-level per-owner events multiply, the segment shows the report of the **most recently processed owner** (only the scheduling layer consumes the aggregated report; the payload's additive `owner` key marks attribution, and the full set is replayable via events_tail/the events table); `dream.profile`, `dream.link`, `dream.entity`, `dream.promote` are visible via events_tail (outside the frozen stats five keys).
+- Kill switches: `[dream] profile = false` skips the profile stage; `audit_sample`/`upgrade_scan`/`merge_scan` at 0 disables the corresponding stage; `[dream.link] top_n = 0` disables the link stage; `promote = false` or `promote_scan = 0` disables the promote stage; `[dream.entity_graph] enabled = false` (the default) short-circuits the whole stage — re-enabling resumes from the last watermark without losing stock. The three float keys (promote_confidence_floor/generalize_confidence_floor/promote_dedup_sim) clamp to [0,1] at consumption; NaN fails startup validation with an error.
 
-## 8. 写入路径与治理
+## 8. Write Paths and Governance
 
-### 8.1 写入面全景（谁能写、落什么状态）
+### 8.1 Write-Surface Panorama (who writes, landing in which state)
 
-| 入口 | 落点 |
+| Entry | Landing |
 |---|---|
-| REST `POST /api/memories`（save） | 恒 **pending**（审核契约；accept-m5 锁定） |
-| MCP `mem_add`（直连 / 网关） | 恒 **pending**（direct.rs 硬编码） |
-| dream encode/upgrade/profile/audit 产出 | **直接 active**（自动批准政策——四管道零人工生效 + `memories.approved` 事件；merge 等价即并归档早入者） |
-| dream entity pass | 产 **entities/entity_relations 两表行**（非记忆写入；实体面不滤记忆状态——关系是抽取面底账事实，archived/conflict 溯源记忆由消费方自行裁量） |
-| M43 on-write 钩子（encode 内） | supersede → 新条 active + 旧条归档；new_suspect → conflict 进 /review |
-| REST `POST /api/memories/upsert-by-source` **新 source 分支** | **唯一可直落 active 的写入面**（watch 同步的 mtime 仲裁语义所需）——被 require_approval 门禁收口（见下） |
-| 同端点 update 分支 / `PATCH`（编辑既有） | 保持旧状态（编辑走版本链可回滚，不设门——R-M12-2） |
-| `POST /{id}/status` / rollback | 人工裁决动作本身 |
-| UI 表单 | 全部是编辑/裁决/回滚（无新建表单） |
-| `POST /api/capture` / MCP `mem_capture` | transcripts/事件（非记忆写入）；同经 core 门面 `capture_transcript` 单点——三态判定 + Rewrite 且 `[dream] invalidate_on_rewrite`（缺省 true）时旧 source 记忆**软失效**置 conflict（`memories.invalidated` 事件审计，REST/MCP direct 两面行为一致；REST 恒 204、MCP 回 "ok" 不变） |
+| REST `POST /api/memories` (save) | Always **pending** (the review contract; locked by accept-m5) |
+| MCP `mem_add` (direct / gateway) | Always **pending** (hardcoded in direct.rs) |
+| dream encode/upgrade/profile/audit output | **Directly active** (the auto-approval policy — the four pipelines take effect with zero human touch + `memories.approved` events; merge archives the earlier entry on equivalence-merge) |
+| dream entity pass | Produces **entities/entity_relations two-table rows** (not memory writes; the entity surface does not filter memory status — relations are ledger facts of the extraction surface, and archived/conflict provenance memories are weighed by the consumer) |
+| The M43 on-write hook (inside encode) | supersede → the new entry active + the old entry archived; new_suspect → conflict into /review |
+| REST `POST /api/memories/upsert-by-source` **new-source branch** | **The only write surface that may land active directly** (required by watch sync's mtime arbitration semantics) — gated by require_approval (see below) |
+| The same endpoint's update branch / `PATCH` (edit existing) | Keeps the old state (edits are rollback-able via the version chain, no gate — R-M12-2) |
+| `POST /{id}/status` / rollback | Human adjudication actions themselves |
+| UI forms | All of them edit/adjudicate/rollback (no create form) |
+| `POST /api/capture` / MCP `mem_capture` | transcripts/events (not memory writes); both go through the core facade `capture_transcript` as a single point — three-state adjudication (Unchanged/Growth/Rewrite, pure byte comparison) + on Rewrite with `[dream] invalidate_on_rewrite` (default true), old-source memories are **soft-invalidated** to conflict (`memories.invalidated` event audit; behavior identical on the REST and MCP direct sides; REST always 204, MCP replies "ok" unchanged) |
 
-### 8.2 require_approval 写入门禁（M12）
+### 8.2 The require_approval Write Gate (M12)
 
 ```toml
 [governance]
 require_approval = ["team:*"]   # scope 前缀列表；缺省空 = 现状直通（零漂移）
 ```
 
-- 前缀语义与检索尾星一致（`team:*` 命中 `team:eng`）；空串/纯星条目**启动报错**。
-- 命中的**新写入**（功能落点 = upsert-by-source 新 source / watch push）落 **pending** 进人工审核——防投毒：团队 scope 的同步写入不再免审。
-- **超管同受门**（治理开关不分身份）；REST save/MCP mem_add 本就恒 pending（门禁对它们是语义冗余）。
-- watch 命中门禁：push 落 pending，pull 只拉 active → 批准前暂不同步（治理预期行为）。
-- 旁路矩阵（13 入口逐一验证）：无旁路、无过度——全库生产代码唯一 `MemoryStatus::Active` 新建点就是被门的 upsert 分支；dream 系统写入不经 REST、不受用户门禁波及，用户也无路径借 dream 绕过。
+- Prefix semantics match retrieval's trailing star (`team:*` matches `team:eng`); empty-string/pure-star entries **fail startup**.
+- Matched **new writes** (functional landing spots = upsert-by-source new-source / watch push) land **pending** for human review — anti-poisoning: team-scope sync writes are no longer review-exempt.
+- **The super-admin is equally gated** (governance switches do not discriminate by identity); REST save / MCP mem_add are pending anyway (the gate is semantically redundant for them).
+- watch hitting the gate: push lands pending, pull only pulls active → no sync before approval (the expected governance behavior).
+- Bypass matrix (13 entries verified one by one): no bypass and no over-reach — the only `MemoryStatus::Active` creation point in all production code is the gated upsert branch; dream system writes bypass REST and are untouched by user gates, and users have no path to borrow dream as a bypass.
 
-### 8.3 审计
+### 8.3 Audit
 
-events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦截等全量记录（kind/actor/payload/at）；`/api/stats` 与 UI `/stats`、`/review` 消费。
+The events table is append-only: dream passes, review actions, ACL changes, gate interceptions — all fully recorded (kind/actor/payload/at); consumed by `/api/stats` and the UI `/stats`, `/review`.
 
-## 9. L0 会话摘要层（M13）
+## 9. The L0 Session Summary Layer (M13)
 
-未经审核的**最近会话滚动摘要**——gen 输出的最底层上下文（与审核层明确区分）：
+The **rolling summary of recent sessions** that has not been reviewed — the bottommost context layer of gen output (clearly distinguished from the review layer):
 
-- `GET /api/l0`（已认证全局门，reader+；`[gen] l0=false` → 404）：返回 `{summary, sessions, generated_at, cached}`。
-- 输入：**owner 口径**——窗口按请求者身份过滤（owner = token 用户名；未鉴权/无鉴权模式恒 `"default"`；与 `[dream] default_user` 配置无关——L0 是底账视图不是记忆库视图）取**本人**最近 `l0_sessions=8` 个会话——(owner, machine, session_id) 去重、at 降序，他人行不进窗口不占名额；本人零行返回空摘要形态。
-- 管道：输入 redact → 中文 system prompt（常量）→ LLM ≤ `l0_lines=15` 行 → 产出再 redact + 行数钳制。
-- 缓存（gen_cache 表）：指纹 = 所选 N 行 (id,content) 的 FNV-1a 哈希 + N（同会话重捕获变指纹触发重算；at 不参与——免疫时钟扰动）；命中直接回放不触 LLM。
-- LLM 失败端点**如实 503**（chat 未配置/上游错/空产出三路）；gen 侧降级省段不阻塞。
-- cache_key 服务端常量派生（`l0:o=<owner>:s=8:l=15`），query 参数注入全忽略，POST 405。
+- `GET /api/l0` (an authenticated global gate, reader+; `[gen] l0=false` → 404): returns `{summary, sessions, generated_at, cached}`.
+- Input: **owner-based scoping** — the window filters by the requester's identity (owner = the token's username; no-auth mode is always `"default"`; unrelated to the `[dream] default_user` config — L0 is a ledger view, not a memory-store view), taking the requester's own most recent `l0_sessions=8` sessions — deduped by (owner, machine, session_id), at descending; other people's rows neither enter the window nor occupy slots; zero own rows returns the empty-summary shape.
+- Pipeline: input redact → a Chinese system prompt (constant) → the LLM ≤ `l0_lines=15` lines → the output redacted again + the line count clamped.
+- Cache (the gen_cache table): fingerprint = the FNV-1a hash of the selected N rows' (id,content) + N (re-capturing the same session changes the fingerprint and triggers a recompute; at does not participate — immune to clock perturbation); on a hit it replays directly without touching the LLM.
+- On LLM failure the endpoint **reports 503 honestly** (three paths: chat unconfigured / upstream error / empty output); the gen side drops the segment and does not block.
+- cache_key is server-side constant-derived (`l0:o=<owner>:s=8:l=15`); query-parameter injection is fully ignored; POST is 405.
 
-## 10. 生成物（`lingtai gen`）
+## 10. Generated Artifacts (`lingtai gen`)
 
-CLI gen 经 REST 拉取生成（agents-md 缺省 `./AGENTS.md`；cursor-rules 缺省 `./.cursor/rules/`）：
+CLI gen pulls and generates over REST (agents-md defaults to `./AGENTS.md`; cursor-rules defaults to `./.cursor/rules/`):
 
-- **agents-md**：元信息 + `## 最近会话摘要（L0·未经审核）` 段（L0 可用时）+ 语义/流程记忆清单（拉 `/api/memories?type=semantic|procedural&scope=`）+ **项目共享两节（M44）**：`--project <slug>` 拉 `scope=project:<slug>` 的 semantic/procedural 追加项目共享段（缺省 basename $PWD，与 hooks session-end 的 project 列同口径）+ **`## 发给我的活跃交接单` 段（M46）**：拉 `GET /api/handoffs?direction=in&status=pending,accepted` 收件箱，按**注入路由键**过滤——`to_machine` 为 NULL 或 == `--machine` 且 `to_agent` 为 NULL 或 == `--agent` 才注入（NULL = 不限定；`--machine`/`--agent` 缺省 None = 不限定路由，**不做隐式 hostname 探测**——hostname 漂移会破坏路由可复现性）；每单列 from 工作位标注 / note 四字段摘要 / docs 名单 / 可下钻会话数 / 单据 id。
-- **cursor-rules**：每条 active 记忆一个 `.cursor/rules/` 文件（不含 L0/项目共享/交接单段，连请求都不发）。
-- **零漂移硬断言**：无活跃单时 agents-md 输出逐字节不变；gen 参数缺省时既有行为逐字节不变（冻结契约「兼容铁则」门槛，条款见 docs/frozen-contracts.md）。
-- 拉取有 LIST_LIMIT 上限，命中出 stderr 截断警告（不阻塞）。无缓存失效问题：agents-md 实时生成，gen_cache 仅 L0。
+- **agents-md**: meta info + a `## Recent Session Summary (L0 · unreviewed)` section (when L0 is available) + semantic/procedural memory listings (pulling `/api/memories?type=semantic|procedural&scope=`) + **two project-sharing sections (M44)**: `--project <slug>` pulls `scope=project:<slug>` semantic/procedural and appends a project-shared section (defaulting to the basename of $PWD, the same gauge as the hooks session-end project column) + **a `## Active handoff notes addressed to me` section (M46)**: pulls `GET /api/handoffs?direction=in&status=pending,accepted` (the inbox) and filters by the **injection routing keys** — a note is injected only when `to_machine` is NULL or == `--machine` and `to_agent` is NULL or == `--agent` (NULL = unrestricted; `--machine`/`--agent` default to None = unrestricted routing, **no implicit hostname probing** — hostname drift would break routing reproducibility); each note lists the from-workstation annotation / a four-field note summary / the docs roster / the count of drill-down-able sessions / the note's id.
+- **cursor-rules**: one `.cursor/rules/` file per active memory (no L0/project-share/handoff sections; those requests are not even sent).
+- **Zero-drift hard assertions**: with no active notes, the agents-md output is byte-for-byte unchanged; with gen parameters defaulted, the existing behavior is byte-for-byte unchanged (the frozen contract's "compatibility rule" threshold; clauses in docs/frozen-contracts.md).
+- Pulls carry a LIST_LIMIT cap; on a hit, a stderr truncation warning appears (non-blocking). No cache-invalidation concerns: agents-md is generated live; gen_cache is L0-only.
 
-## 11. 安全面
+## 11. Security Posture
 
-### 11.1 redact 模式库（redact.rs，16+ 模式）
+### 11.1 The redact Pattern Library (redact.rs, 16+ patterns)
 
-连接串（postgres/mysql/redis 等 user:pass@）、api_key 赋值族（含 password=）、Bearer、JWT（eyJ...）、`sk-`、`AIza[0-9A-Za-z_-]{35}`、`AKIA...`、`gh*`/`glpat`、`xox[abprse]`（Slack）、**无 scheme 凭据对** `user:pass@host`、**截断 PEM 块**（BEGIN 无 END；行长守卫 {1,4096}）。命中替换 `[REDACTED:<kind>]` 并计数。
+Connection strings (postgres/mysql/redis etc. user:pass@), the api_key assignment family (incl. password=), Bearer, JWT (eyJ...), `sk-`, `AIza[0-9A-Za-z_-]{35}`, `AKIA...`, `gh*`/`glpat`, `xox[abprse]` (Slack), **scheme-less credential pairs** `user:pass@host`, **truncated PEM blocks** (BEGIN without END; line-length guard {1,4096}). Hits are replaced with `[REDACTED:<kind>]` and counted.
 
-**已知漏检面（README 声明）**：泛化赋值键、低熵 token、拆分变形、IPv6 userinfo；保守误吃面：`mailto:`、Windows 路径 `C:\Users\foo@bar.com`。静态正则的边界如实文档化，不做虚假承诺。
+**Known miss surface (declared in the README)**: generalized assignment keys, low-entropy tokens, split mutations, IPv6 userinfo; the conservative false-positive surface: `mailto:`, Windows paths `C:\Users\foo@bar.com`. The boundaries of static regexes are documented honestly — no false promises.
 
-### 11.2 其它
+### 11.2 Others
 
-- 密钥不进日志/argv（pg_dump、DSN 见 docs/deployment.md）；LLM api_key 仅进客户端构造。
-- L0/dream 的 LLM 输入侧 redact 是底账链路的唯一防线（L0 元数据 machine/session_id/agent 不滤——与 dream 同口径，非凭据类）。
-- UI html_escape 全覆盖；SQL 全程参数化绑定（含时间过滤边界归一串）。
-- transcripts 原文未脱敏，租户隔离（owner 门 + 交接单窄放行不变式 owner==from_user）是其安全边界。
+- Secrets never enter logs/argv (pg_dump, DSNs — see docs/deployment.md); the LLM api_key enters only the client constructor.
+- The LLM-input-side redact of L0/dream is the sole defense line of the ledger chain (L0 metadata machine/session_id/agent is not filtered — the same gauge as dream, non-credential class).
+- UI html_escape covers everything; SQL is parameterized throughout (including the time-filter boundary-normalized strings).
+- transcripts raw text is not redacted; tenant isolation (the owner gate + the handoff-note narrow-release invariant owner==from_user) is its security boundary.
 
-## 12. 已知边界与远期路线
+## 12. Known Boundaries and Long-Term Roadmap
 
-**已知边界**（均有测试或文档锁定，改动需过对应门槛）：
+**Known boundaries** (each locked by tests or documentation; changes must clear the corresponding threshold):
 
-- over-fetch 截断语义（§6.1——极端同分挤占下界内项仍可能被截）；redact 漏检面（§11.1）；L0 owner 口径与"未经审核"定位（§9）；亚 µs 时间滑窗（§6.3）；reranker 其余形状端点不进管线（tei/cohere 双形态在管）。
-- transcripts 租户隔离固有边界——**default_user 撞名**（配置为具名 owner 同名值时同落 `personal:alice`，audit 反解恒取 default、画像单键后写覆盖——版本链留痕可回滚）与 **/mcp 共享 default 租户**（直挂面无逐请求身份，采集恒落 default，其 rewrite 联动跨库全量命中——直挂面仅超管故撞键面窄）。
-- pg_search 形态：TopK 两列 (score,id) 下推 0.27.0 不支持（tiebreak 在 Rust 侧）；pdb.jieba 把空格作 token（查询侧必须预分词数组，已内化）；paradedb 每表单 bm25 索引（加列须 DROP+CREATE）；extversion ≥ 0.25 代际门；并发首连迁移/自愈 CREATE INDEX 竞态 fail-closed 可重试（根除留 pg_advisory_lock 候选）；跨后端 BM25 分数/排序不逐位可比（集合级口径——tantivy title×2 boost / pdb.jieba 子词召回面 / snippet 无高亮三项差异，README「跨后端已知差异」节）。
-- 记忆图谱（M21/M23/M24 面）：边 `weight` 按 weight 缩放贡献仍无 eval 证据（门式消费已闭合，缩放递延矩阵实跑）；类型化边（`kind` 列）递延；link pass 无向量屏障期已处理行每轮重扫（运维：先 embed backfill）；图路真基线 eval 矩阵实跑挂人工待办；检索融合路不做结果注入的边界保持（显式图查询走 `/api/graph` 独立面）。
-- 实体图谱（M47 面）：实体合并起步精确匹配（规范化名），别名/模糊合并递延（`entity_aliases` 表 additive 远期——质量读数后再议）；查询侧实体识别起步用关键词/规范化名子串匹配（LLM 抽查询实体递延）；实体图不进检索排序（graph_hits 是独立上下文块——形态纪律）；AGE/Neo4j 镜像递延（起步 SQLite/PG 邻接表为事实源）；验收门：人审实体准确率 ≥80% 起步。
-- 交接单（M46 面）：通知被动性——接收方不开会话不知有单（主动推送是独立子系统）；跨库/跨服务器交接不适用（库内实体）；co-from / 多接收人不做（一对多 = 多张单）；原文未脱敏责任边界 = 交接双方信任 + from 对所交接内容负全责。
+- over-fetch truncation semantics (§6.1 — under extreme score ties, in-window items may still be truncated); the redact miss surface (§11.1); the L0 owner-based scoping and its "unreviewed" positioning (§9); the sub-µs time sliding window (§6.3); other reranker shapes are not in the pipeline (the tei/cohere dual forms are in).
+- transcripts tenant-isolation inherent boundaries — **default_user name collision** (when configured to a named owner's same-name value, both land in `personal:alice`; audit reverse-derivation always takes default; the profile's single key is later-write-overwrites — the version chain keeps the trail, rollback-able) and **the /mcp shared default tenant** (the direct-mount surface has no per-request identity; capture always lands in default, and its rewrite linkage hits across ledgers at full breadth — the direct-mount surface is super-admin only, so the collision surface is narrow).
+- pg_search mode: TopK two-column (score,id) push-down is unsupported at 0.27.0 (tiebreak on the Rust side); pdb.jieba treats spaces as tokens (the query side must use pre-tokenized arrays — internalized); paradedb allows a single bm25 index per table (adding columns requires DROP+CREATE); the extversion ≥ 0.25 generational gate; concurrent first-connect migration/self-heal CREATE INDEX races fail-closed and are retryable (eradication deferred to a pg_advisory_lock candidate); cross-backend BM25 scores/ordering are not bit-comparable (the set-level criterion — tantivy's title×2 boost / pdb.jieba's subword recall surface / no snippet highlighting, three differences; the README's "cross-backend known differences" section).
+- Memory graph (the M21/M23/M24 surface): scaling edge contributions by `weight` still lacks eval evidence (gate-style consumption is closed; scaling deferred pending a real matrix run); typed edges (a `kind` column) deferred; during the link pass's no-vector barrier period, processed rows are rescanned every round (ops: run the embed backfill first); the graph road's true-baseline eval matrix run is a human to-do; the retrieval fusion road keeps its no-result-injection boundary (explicit graph queries go through the separate `/api/graph` surface).
+- Entity graph (the M47 surface): entity merging starts with exact matching (normalized names); alias/fuzzy merging deferred (an `entity_aliases` table as an additive long-term item — revisit after quality readings); query-side entity recognition starts with keyword/normalized-name substring matching (LLM extraction of query entities deferred); the entity graph does not enter retrieval ranking (graph_hits is an independent context block — form discipline); AGE/Neo4j mirroring deferred (SQLite/PG adjacency tables as the source of truth to start); acceptance gate: human-reviewed entity accuracy ≥80% to start.
+- Handoff notes (the M46 surface): notification passivity — a recipient who never opens a session does not know a note exists (active push is a separate subsystem); cross-ledger/cross-server handoffs not applicable (in-ledger entities); co-from / multiple recipients not supported (one-to-many = multiple notes); raw text is not redacted — the responsibility boundary = mutual trust between the two parties + the sender bears full responsibility for what is handed off.
 
-**远期候选**：多模态记忆；skill/resource 统一上下文包；MCP 会话层每工具身份；stats UI 下钻；gen --all-scopes；迁移外套 pg_advisory_lock 根除并发首连竞态；更强嵌入模型选型（A 组实证缺失 gold 双路 top-100 都进不了——嵌入模型召回极限是 r@20 天花板本质路径）；交接单主动推送（webhook/IM）；实体别名/模糊合并与图引擎镜像（读数后议）；typed `kind` 记忆边。
+**Long-term candidates**: multimodal memory; skill/resource unified context packages; per-tool identity at the MCP session layer; stats UI drill-down; gen --all-scopes; wrapping migrations in pg_advisory_lock to eradicate the concurrent first-connect race; stronger embedding-model selection (the group-A evidence gap: gold items do not make the top-100 on either road — the embedding model's recall ceiling is the essential path behind the r@20 cap); handoff-note active push (webhook/IM); entity alias/fuzzy merging and graph-engine mirroring (revisit after readings); typed `kind` memory edges.
 
 ---
 
-*维护约定：本文档随里程碑滚动更新（每个 M 完成时同步对应架构面），与代码不一致处一律以代码为准；README 为入口速览、冲突时以本文档为准。「为什么」的逐项裁决（R-XX-N）在 `.superpowers/sdd/<plan>/progress.md`，逐里程碑修订账在 `docs/specs/` 主 spec §12（过程产出记录）。*
+*Maintenance convention: this document rolls forward with each milestone (the corresponding architecture surface is synced when each M completes); wherever it disagrees with the code, the code prevails; README is the entry-point quick view and yields to this document on conflict. Per-item "why" rulings (R-XX-N) live in `.superpowers/sdd/<plan>/progress.md`; the per-milestone revision ledger lives in the main spec's §12 under `docs/specs/` (process output records).*
