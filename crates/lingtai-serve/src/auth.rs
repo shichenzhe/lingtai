@@ -407,6 +407,14 @@ pub fn team_management_denied(auth: Option<&AuthContext>) -> Option<Response> {
     management_denied(auth, "teams")
 }
 
+/// scope_meta 档位管理权限门（M48，spec §4/§5：**仅超管**可设共享 scope 根
+/// 档位——档位决定共享子树的可见面，天花板四收口的写入面；同
+/// [`acl_management_denied`] 的 v1 简化口径）。无鉴权模式 = 信任态放行；
+/// 鉴权模式非超管 → 403（face="scope-meta"）。
+pub fn scope_meta_management_denied(auth: Option<&AuthContext>) -> Option<Response> {
+    management_denied(auth, "scope-meta")
+}
+
 /// 管理面权限门公共底座：无身份（无鉴权信任态）放行；超管放行；其余 403
 /// （`{"error":"forbidden for scope <面> as admin"}`——与 scope ACL 的
 /// 403 形状同源）。

@@ -21,6 +21,14 @@
 //! 6. actor 断言：事件 actor = `human:<超管用户名>`（bootstrap token 恒
 //!    映射 SUPER_USER "default"）。
 //!
+//! Task 7 追加（brief Step 3 断言矩阵 1-10，scope_meta 端点 + 天花板四收口）：
+//! 矩阵 1+8 PUT/GET 回环与 `scope_meta.visibility_changed` 审计；2+3 收口点 1
+//! （PUT project 调档查映射 team，409 点名 slug）+ 收紧恒合法；4+5 收口点 2
+//! （PUT team 收紧反查映射 project，409 只列违例者）+ 收口点 3 放行；6+校验
+//! 锁两段根全形/personal 拒设/白名单；7 非超管三路由 403（face=scope-meta）；
+//! 9+10 收口点 4（DELETE project 行视同调档 internal 校验；team 侧免校验）；
+//! 收口点 3 目标对（挂新映射目标 team private 且 project 更开放 → 409）。
+//!
 //! 聚合/幂等 DAO 语义的双后端（PG）等价在 lingtai-core 参数化用例锁定；
 //! 本文件走 sqlite 生产全链。
 
@@ -398,4 +406,467 @@ async fn teams_list_aggregate_union_distinct_and_internal_default() {
             .any(|t| t["team"].as_str().unwrap_or("").starts_with("project:")),
         "project: 根不入团队列表：{v}"
     );
+}
+
+// ---- 断言矩阵 1 + 8：PUT 回显 / GET 清单 / 审计 scope_meta.visibility_changed ----
+
+#[tokio::test]
+async fn scope_meta_put_get_roundtrip_and_audit_changed() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    // 1. 无映射前提 PUT team:eng private → 200 回 {scope, visibility}
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/scope-meta/team:eng",
+        r#"{"visibility":"private"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "无映射自由设档应 200");
+    let v = json_body(resp).await;
+    assert_eq!(v["scope"], "team:eng");
+    assert_eq!(v["visibility"], "private");
+
+    // 无映射 project 自由设档（spec §4 边界）→ 200
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/scope-meta/project:demo",
+        r#"{"visibility":"internal"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // GET 清单：scope 升序（DAO 同序直传，project_team_list 同款）
+    let resp = bearer(&app, BOOTSTRAP, "GET", "/api/scope-meta", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    let arr = v.as_array().expect("数组");
+    assert_eq!(arr.len(), 2, "恰两行：{v}");
+    assert_eq!(arr[0]["scope"], "project:demo");
+    assert_eq!(arr[0]["visibility"], "internal");
+    assert_eq!(arr[1]["scope"], "team:eng");
+    assert_eq!(arr[1]["visibility"], "private");
+
+    // 8. 审计流含 scope_meta.visibility_changed（每次 PUT 一条；at 降序 =
+    //    最新在前）；payload 最小化 {scope, visibility}；actor = 超管
+    let events = StoreBackend::list_events_by_kind(&*lt.store, "scope_meta.visibility_changed", 10)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 2, "两次 PUT 各一条：{events:?}");
+    assert!(
+        events.iter().all(|e| e.actor == "human:default"),
+        "actor = bootstrap 超管"
+    );
+    assert_eq!(
+        events[0].payload,
+        serde_json::json!({ "scope": "project:demo", "visibility": "internal" })
+    );
+    assert_eq!(
+        events[1].payload,
+        serde_json::json!({ "scope": "team:eng", "visibility": "private" })
+    );
+}
+
+// ---- 断言矩阵 2 + 3：PUT project 调档查映射 team（收口点 1）+ 收紧恒合法 ----
+
+#[tokio::test]
+async fn scope_meta_project_ceiling_409_and_tighten_ok() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    // 造数：project_team 映射 x→team:eng（DAO 裸 slug）+ project:x = private
+    // （一致态——PUT team private 的「无冲突前提」）
+    StoreBackend::set_project_team(&*lt.store, "x", "team:eng")
+        .await
+        .unwrap();
+    StoreBackend::upsert_scope_meta(&*lt.store, "project:x", Visibility::Private)
+        .await
+        .unwrap();
+
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/scope-meta/team:eng",
+        r#"{"visibility":"private"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "一致态收 team 应 200");
+
+    // 2. PUT project:x internal → 409（映射 team:eng 已 private，调更开放档）
+    //    violations 恰点名 x/team:eng（DAO 裸 slug 身份口径）
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/scope-meta/project:x",
+        r#"{"visibility":"internal"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "调档超天花板应 409");
+    let v = json_body(resp).await;
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ceiling violation"),
+        "409 体 error 文案：{v}"
+    );
+    assert_eq!(
+        v["violations"],
+        serde_json::json!([{ "project": "x", "team": "team:eng" }]),
+        "违例明细恰点名 x/team:eng：{v}"
+    );
+
+    // 3. PUT project:x private → 200（收紧恒合法）
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/scope-meta/project:x",
+        r#"{"visibility":"private"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "收紧恒合法");
+
+    // 409 无副作用：project:x 档位行仍 private
+    let resp = bearer(&app, BOOTSTRAP, "GET", "/api/scope-meta", "").await;
+    let v = json_body(resp).await;
+    let row = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["scope"] == "project:x")
+        .expect("project:x 行在");
+    assert_eq!(row["visibility"], "private", "409 不改档");
+}
+
+// ---- 断言矩阵 4 + 5：PUT team 收紧反查映射 project（收口点 2）/
+//      project_team_put 挂点放行（收口点 3） ----
+
+#[tokio::test]
+async fn scope_meta_team_ceiling_409_and_project_team_put_pass() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    // 造数：映射 x→team:eng + project:x private；收 team:eng private 再还原
+    // internal（matrix 4「还原 team:eng internal」前提）
+    StoreBackend::set_project_team(&*lt.store, "x", "team:eng")
+        .await
+        .unwrap();
+    StoreBackend::upsert_scope_meta(&*lt.store, "project:x", Visibility::Private)
+        .await
+        .unwrap();
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/scope-meta/team:eng",
+        r#"{"visibility":"private"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "前置：一致态收 team");
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/scope-meta/team:eng",
+        r#"{"visibility":"internal"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "还原 team:eng internal");
+
+    // 4. team:eng internal 态挂新映射 y→team:eng → 200（收口点 3 放行）
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/project-team/y",
+        r#"{"team":"team:eng"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "internal 态挂映射放行");
+
+    // 重收 team:eng private → 409（收口点 2：反查映射，project:y internal
+    // 缺省 > private；project:x 已 private 不列——明细恰列 y）
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/scope-meta/team:eng",
+        r#"{"visibility":"private"}"#,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "收紧撞更开放 project 应 409"
+    );
+    let v = json_body(resp).await;
+    assert_eq!(
+        v["violations"],
+        serde_json::json!([{ "project": "y", "team": "team:eng" }]),
+        "违例明细恰列 y：{v}"
+    );
+
+    // 5. 还原 team:eng internal；PUT project-team z→team:eng → 200（收口点 3 放行）
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/scope-meta/team:eng",
+        r#"{"visibility":"internal"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/project-team/z",
+        r#"{"team":"team:eng"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "internal 态挂映射放行");
+}
+
+// ---- 断言矩阵 6 + 校验锁：两段根全形 / personal 拒设 / 白名单 400 ----
+
+#[tokio::test]
+async fn scope_meta_validate_rejects_400() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    // personal:alice（personal 拒设——私有语义独立不可改档，spec §4）/
+    // team:eng:sub 三段非两段根 / team: 空名段 / project: 空 slug 段 /
+    // foo:bar 前缀白名单外 / team:En%g（大写 + % 通配符非法字符——wire 端
+    // %25 编码，handler 收到解码后的 %）/ visibility 名目非法
+    for (uri, body) in [
+        (
+            "/api/scope-meta/personal:alice",
+            r#"{"visibility":"private"}"#,
+        ),
+        (
+            "/api/scope-meta/team:eng:sub",
+            r#"{"visibility":"private"}"#,
+        ),
+        ("/api/scope-meta/team:", r#"{"visibility":"private"}"#),
+        ("/api/scope-meta/project:", r#"{"visibility":"private"}"#),
+        ("/api/scope-meta/foo:bar", r#"{"visibility":"private"}"#),
+        ("/api/scope-meta/team:En%25g", r#"{"visibility":"private"}"#),
+        ("/api/scope-meta/team:eng", r#"{"visibility":"public"}"#),
+    ] {
+        let resp = bearer(&app, BOOTSTRAP, "PUT", uri, body).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let v = json_body(resp).await;
+        assert!(
+            v["error"].as_str().unwrap_or_default().contains("非法"),
+            "错误体含非法说明：{v}"
+        );
+    }
+
+    // 400 无副作用：行不落、审计不落
+    let resp = bearer(&app, BOOTSTRAP, "GET", "/api/scope-meta", "").await;
+    let v = json_body(resp).await;
+    assert_eq!(v.as_array().unwrap().len(), 0, "400 不落行");
+    let events = StoreBackend::list_events_by_kind(&*lt.store, "scope_meta.visibility_changed", 10)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 0, "400 不落审计");
+
+    // name 白名单边界：32 字符拒（count > 31）/ 31 字符收（上限内放行）
+    let too_long = format!("/api/scope-meta/team:{}", "a".repeat(32));
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        &too_long,
+        r#"{"visibility":"private"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "name 32 字符应 400");
+    let ok31 = format!("/api/scope-meta/team:{}", "a".repeat(31));
+    let resp = bearer(&app, BOOTSTRAP, "PUT", &ok31, r#"{"visibility":"private"}"#).await;
+    assert_eq!(resp.status(), StatusCode::OK, "name 31 字符上限内应 200");
+
+    let resp = bearer(&app, BOOTSTRAP, "GET", "/api/scope-meta", "").await;
+    let v = json_body(resp).await;
+    let arr = v.as_array().unwrap();
+    assert_eq!(arr.len(), 1, "恰一行（31 字符档位行）：{v}");
+    assert_eq!(arr[0]["scope"], format!("team:{}", "a".repeat(31)));
+    let events = StoreBackend::list_events_by_kind(&*lt.store, "scope_meta.visibility_changed", 10)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1, "合法 PUT 恰落一条审计");
+}
+
+// ---- 断言矩阵 7：非超管三路由全 403（face=scope-meta 形状） ----
+
+#[tokio::test]
+async fn scope_meta_non_super_forbidden_three_routes() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let tok = create_user_via_api(&app, "oliver").await;
+
+    // 三路由全 403，同一形状（management_denied 底座 forbidden(face,"admin")）
+    for (method, uri, body) in [
+        ("GET", "/api/scope-meta", ""),
+        (
+            "PUT",
+            "/api/scope-meta/team:eng",
+            r#"{"visibility":"private"}"#,
+        ),
+        ("DELETE", "/api/scope-meta/team:eng", ""),
+    ] {
+        let resp = bearer(&app, &tok, method, uri, body).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+        let v = json_body(resp).await;
+        assert_eq!(
+            v["error"], "forbidden for scope scope-meta as admin",
+            "403 体 face=scope-meta 形状"
+        );
+    }
+}
+
+// ---- 断言矩阵 9 + 10：DELETE project 行视同调档 internal 校验（收口点 4）/
+//      team 侧删除免校验 ----
+
+#[tokio::test]
+async fn scope_meta_delete_ceiling_project_side_and_team_side_free() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    // 造数：映射 x→team:eng + project:x private；收 team:eng private（一致态）
+    StoreBackend::set_project_team(&*lt.store, "x", "team:eng")
+        .await
+        .unwrap();
+    StoreBackend::upsert_scope_meta(&*lt.store, "project:x", Visibility::Private)
+        .await
+        .unwrap();
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/scope-meta/team:eng",
+        r#"{"visibility":"private"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "前置：一致态收 team");
+
+    // 9a. team:eng private 态 DELETE scope-meta/project:x → 409（收口点 4：
+    //     删除使库面回落缺省 internal，视同调档 internal 校验；明细点名 x）
+    let resp = bearer(&app, BOOTSTRAP, "DELETE", "/api/scope-meta/project:x", "").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "删除回落撞天花板应 409"
+    );
+    let v = json_body(resp).await;
+    assert_eq!(
+        v["violations"],
+        serde_json::json!([{ "project": "x", "team": "team:eng" }]),
+        "违例明细恰点名 x/team:eng：{v}"
+    );
+
+    // 409 无副作用：project:x 行仍在（private）
+    let resp = bearer(&app, BOOTSTRAP, "GET", "/api/scope-meta", "").await;
+    let v = json_body(resp).await;
+    let row = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["scope"] == "project:x")
+        .expect("409 不删行");
+    assert_eq!(row["visibility"], "private");
+
+    // 10. team:eng private 态 DELETE scope-meta/team:eng → 204（team 侧回落
+    //     internal 恒不违例，免校验）
+    let resp = bearer(&app, BOOTSTRAP, "DELETE", "/api/scope-meta/team:eng", "").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT, "team 侧删除免校验");
+    let resp = bearer(&app, BOOTSTRAP, "GET", "/api/scope-meta", "").await;
+    let v = json_body(resp).await;
+    let arr = v.as_array().unwrap();
+    assert_eq!(arr.len(), 1, "team:eng 行已删、project:x 行仍在：{v}");
+    assert_eq!(arr[0]["scope"], "project:x");
+
+    // 9b. 还原 team:eng internal 显式行；DELETE project:x → 204；再删 → 204
+    //     幂等（行不存在同 204，delete_acl 同口径）
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/scope-meta/team:eng",
+        r#"{"visibility":"internal"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "还原 team:eng internal");
+    let resp = bearer(&app, BOOTSTRAP, "DELETE", "/api/scope-meta/project:x", "").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT, "internal 态删除放行");
+    let resp = bearer(&app, BOOTSTRAP, "DELETE", "/api/scope-meta/project:x", "").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT, "再删同 204 幂等");
+    let resp = bearer(&app, BOOTSTRAP, "GET", "/api/scope-meta", "").await;
+    let v = json_body(resp).await;
+    assert_eq!(v.as_array().unwrap().len(), 1, "仅剩 team:eng 显式行：{v}");
+}
+
+// ---- 收口点 3 目标对：挂新映射目标 team private 且 project 更开放 → 409 ----
+
+#[tokio::test]
+async fn project_team_put_new_mapping_ceiling_409() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    // 造数：仅 team:eng private（无映射——收口点 2 对空映射集放行）
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/scope-meta/team:eng",
+        r#"{"visibility":"private"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "无映射收 team 应 200");
+
+    // 挂新映射 x→team:eng：project:x 无行 = internal 缺省 > private → 409
+    // （目标对直判——新映射不在库面，既有映射扫描扫不到，spec §4 收口点 3
+    // 「目标 team private 且该 project 档位更开放 → 409」的唯一防线）
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/project-team/x",
+        r#"{"team":"team:eng"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "新映射倒挂应 409");
+    let v = json_body(resp).await;
+    assert_eq!(
+        v["violations"],
+        serde_json::json!([{ "project": "x", "team": "team:eng" }]),
+        "违例明细恰点名 x/team:eng：{v}"
+    );
+
+    // 收紧 project:x private 后放行（private ≤ private）
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/scope-meta/project:x",
+        r#"{"visibility":"private"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "收紧恒合法");
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/project-team/x",
+        r#"{"team":"team:eng"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "一致态挂映射放行");
 }
