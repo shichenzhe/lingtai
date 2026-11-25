@@ -1317,10 +1317,11 @@ async fn mount_neo4j(lt: &Lingtai, neo4j: lingtai_core::graph::Neo4jGraph) -> an
 }
 
 /// 启动存储能力日志（M3-4）：一行 `storage=<backend> vectors=<引擎>`；
-/// postgres 时顺带探 pg_dump 可用性（缺失单次 warn"快照不可用"——
-/// 备份循环此后逐轮跳过并记 error，快照产物依赖 pg_dump）。M49
-/// （spec §2）：守卫日志行按角色分派——持锁角色（all/worker）报
-/// advisory lock 已取得（附 role）；api 副本报无守卫读扩容形态一行。
+/// postgres 时调度器持有者顺带探 pg_dump 可用性（缺失单次 warn"快照不可
+/// 用"——备份循环此后逐轮跳过并记 error，快照产物依赖 pg_dump；api 副本
+/// 不跑备份循环，不探不打——M49 收口）。M49（spec §2）：守卫日志行按
+/// 角色分派——持锁角色（all/worker）报 advisory lock 已取得（附 role）；
+/// api 副本报无守卫读扩容形态一行。
 pub fn log_storage_capabilities(kind: StorageKind, role: ServerRole) {
     tracing::info!("{}", storage_capability_line(kind));
     if let StorageKind::Postgres = kind {
@@ -1337,7 +1338,9 @@ pub fn log_storage_capabilities(kind: StorageKind, role: ServerRole) {
                 "lingtai-serve api 副本(无守卫无调度器,读扩容形态)"
             );
         }
-        if !pg_dump_available() {
+        // M49：pg_dump 缺失 warn 只对跑备份循环的角色有意义（api 不跑，
+        // 不该见此 warn）
+        if role.runs_schedulers() && !pg_dump_available() {
             tracing::warn!(
                 "快照不可用：pg_dump 不在 PATH（可安装 postgresql 客户端或设 PG_DUMP_BIN 指路；\
                  备份循环将逐轮跳过）"
@@ -1666,9 +1669,20 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
             default_scope,
         },
     };
-    let lt_for_backup = Arc::clone(&state.lt);
-    dream_sched::spawn_dream_scheduler(state.clone(), &cfg);
-    ingest_sched::spawn_ingest_scheduler(state.clone(), &cfg);
+    // M49(spec §1)：三调度器归调度器持有者(all/worker)；api 副本零后台
+    // 任务(真·无状态,dream/ingest/backup 全收口 worker)
+    if cfg.server.role.runs_schedulers() {
+        dream_sched::spawn_dream_scheduler(state.clone(), &cfg);
+        ingest_sched::spawn_ingest_scheduler(state.clone(), &cfg);
+        // backup 循环同归本块：lt clone 只在跑调度器时发生（api 路径不
+        // clone）——spawn 必须在 state 移入 build_router 之前，故从原
+        // listener bind 之后上移至此。
+        tokio::spawn(backup::backup_loop(
+            Arc::clone(&state.lt),
+            cfg.backup.interval_secs,
+            cfg.backup.keep,
+        ));
+    }
     let app = build_router_with_identities(state, identities);
 
     let listener = tokio::net::TcpListener::bind(&cfg.server.bind)
@@ -1677,6 +1691,7 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
     tracing::info!(
         addr = %cfg.server.bind,
         data_dir = %cfg.storage.data_dir,
+        role = role_name(cfg.server.role),
         "lingtai-serve listening (REST /api, UI /, MCP /mcp)"
     );
     // 启动提示（M4-C1）：优雅退出语义一行（-l info 起可见）
@@ -1685,11 +1700,6 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
         "graceful shutdown armed: SIGINT/SIGTERM 停止接入新请求，在途请求排空（超时强退）；\
          排空期内第二信号立即退出"
     );
-    tokio::spawn(backup::backup_loop(
-        lt_for_backup,
-        cfg.backup.interval_secs,
-        cfg.backup.keep,
-    ));
     // 优雅退出接线（M4-C1 + M6-B3）：信号经 watch 广播给两方——axum 的
     // graceful shutdown 触发器（停 accept、排空在途）与 run() 自己的
     // 排空窗口计时。**超时只罩信号后的排空段**，不罩正常服务期（首版
