@@ -491,9 +491,14 @@ impl ScopeGuard {
         if ctx.is_super {
             return None;
         }
+        // 临时空快照 = 现状语义(M48 成员/档位通道暂无输入,谓词行为与
+        // 二通道版逐点一致);M48 语义由 Task 5 接上——届时在此每请求取
+        // list_team_members/scope_meta 快照传入。
         Some(lingtai_core::backend::ScopeView::new(
             ctx.user.clone(),
             self.acl.clone(),
+            Vec::new(),
+            Vec::new(),
         ))
     }
 }

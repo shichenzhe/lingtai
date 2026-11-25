@@ -6288,7 +6288,7 @@ mod tests {
             .unwrap();
         }
 
-        let view = ScopeView::new("bob", Vec::new());
+        let view = ScopeView::new("bob", Vec::new(), Vec::new(), Vec::new());
         let vis = s
             .list_memories_visible(None, None, None, &view, 10, 0)
             .unwrap();
@@ -6311,7 +6311,7 @@ mod tests {
             );
         }
         // 对照：小写态本人可见（alice 视角，无 ACL 行）
-        let alice = ScopeView::new("alice", Vec::new());
+        let alice = ScopeView::new("alice", Vec::new(), Vec::new(), Vec::new());
         let a_vis = s
             .list_memories_visible(None, None, None, &alice, 10, 0)
             .unwrap();
@@ -6466,7 +6466,7 @@ mod tests {
 
         // 可见列表 + 前缀组合：bob 视角 `personal:*`——前缀扩候选到两条
         // personal，行级谓词逐行照判 → 只见 personal:bob
-        let view = ScopeView::new("bob", vec![]);
+        let view = ScopeView::new("bob", vec![], Vec::new(), Vec::new());
         let got = s
             .list_memories_visible(None, None, Some("personal:*"), &view, 100, 0)
             .unwrap();
@@ -6675,7 +6675,7 @@ mod tests {
         assert_eq!(tags_of(&got), vec!["e"]);
 
         // 行级 ACL（bob 视角，无显式行）+ since：c(personal:alice)不可见
-        let view = ScopeView::new("bob", vec![]);
+        let view = ScopeView::new("bob", vec![], Vec::new(), Vec::new());
         let got = s
             .list_memories_ranged(None, None, None, Some(&view), Some(&r), 100, 0)
             .unwrap();

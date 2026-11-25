@@ -3786,7 +3786,7 @@ mod hybrid_tests {
                 .mount(&server)
                 .await;
             lt.set_embedder(Some(embedder_for(&server.uri())));
-            let view = crate::backend::ScopeView::new("bob", Vec::new());
+            let view = crate::backend::ScopeView::new("bob", Vec::new(), Vec::new(), Vec::new());
 
             let _ = lt
                 .hybrid_search_visible("窗位", &MemFilter::default(), &view, 10)
@@ -5791,7 +5791,7 @@ mod hybrid_tests {
 
     // ---- M10-TA2：行级可见检索（融合后内存谓词，R-M10-1 与 SQL 版同语义） ----
 
-    use crate::backend::{AclRow as ViewAclRow, Role as ViewRole, ScopeView};
+    use crate::backend::{AclRow as ViewAclRow, Role, Role as ViewRole, ScopeView, TeamMemberRow};
 
     /// 播种跨库可见性语料：alice 私有×2（其一显式分享给 bob）、bob 本人×1、
     /// carol 私有×1、team×1、global×1——全部含查询锚点「甲锚」。
@@ -5822,7 +5822,7 @@ mod hybrid_tests {
     }
 
     fn bob_view(acl: Vec<ViewAclRow>) -> ScopeView {
-        ScopeView::new("bob", acl)
+        ScopeView::new("bob", acl, Vec::new(), Vec::new())
     }
 
     /// 纯 BM25 路（embedder None）：bob 视角检索只见 (非 personal) ∪
@@ -5895,7 +5895,7 @@ mod hybrid_tests {
                 .unwrap();
             visible_ids.push(m.id);
         }
-        let view = ScopeView::new("bob", Vec::new());
+        let view = ScopeView::new("bob", Vec::new(), Vec::new(), Vec::new());
 
         let hits = lt
             .hybrid_search_visible("乙锚", &MemFilter::default(), &view, 10)
@@ -5928,7 +5928,7 @@ mod hybrid_tests {
         }
         let server = query_embedding_server().await;
         lt.set_embedder(Some(embedder_for(&server.uri())));
-        let view = ScopeView::new("bob", Vec::new());
+        let view = ScopeView::new("bob", Vec::new(), Vec::new(), Vec::new());
         let hits = lt
             .hybrid_search_visible(QUERY, &MemFilter::default(), &view, 1000)
             .await
@@ -5977,7 +5977,7 @@ mod hybrid_tests {
         );
 
         // bob 视角：向量路召回的 alice 条目被行过滤收口；bob 的 BM25 命中保留
-        let view = ScopeView::new("bob", Vec::new());
+        let view = ScopeView::new("bob", Vec::new(), Vec::new(), Vec::new());
         let hits = lt
             .hybrid_search_visible(QUERY, &MemFilter::default(), &view, 10)
             .await
@@ -5997,7 +5997,12 @@ mod hybrid_tests {
             .set_acl("personal:alice", "bob", ViewRole::Reader)
             .await
             .unwrap();
-        let view = ScopeView::new("bob", lt.store.list_acl().await.unwrap());
+        let view = ScopeView::new(
+            "bob",
+            lt.store.list_acl().await.unwrap(),
+            Vec::new(),
+            Vec::new(),
+        );
         let hits = lt
             .hybrid_search_visible(QUERY, &MemFilter::default(), &view, 10)
             .await
@@ -6006,6 +6011,60 @@ mod hybrid_tests {
             hits.iter().any(|h| h.id == alice_only.id),
             "显式 ACL 行授权的条目应可见"
         );
+    }
+
+    // ---- M48：成员/档位四通道内存谓词（spec §2.2 判定树，与 SQL 版同语义） ----
+
+    fn bob_view_m48(
+        acl: Vec<ViewAclRow>,
+        memberships: Vec<TeamMemberRow>,
+        private_roots: Vec<String>,
+    ) -> ScopeView {
+        ScopeView::new("bob", acl, memberships, private_roots)
+    }
+
+    #[tokio::test]
+    async fn scope_view_m48_member_and_private_channels() {
+        let member = |team: &str, role: Role| TeamMemberRow {
+            team: team.into(),
+            user: "bob".into(),
+            role,
+            created_at: String::new(),
+            modified_at: String::new(),
+        };
+        // ③ 成员通道：成员根精确与三段子树均可见
+        // （brief 笔误修正：原稿第三参为 vec![] 却断言 engops 不可见——与
+        // spec §2.2 判定树矛盾〔internal 兜底 = 空档位下可见〕；补 private
+        // 根 "team:engops" 后断言才有判别力：成员根不裸前缀误开 + 档位收紧）
+        let v = bob_view_m48(
+            vec![],
+            vec![member("team:eng", Role::Reader)],
+            vec!["team:engops".into()],
+        );
+        assert!(v.is_visible("team:eng"));
+        assert!(v.is_visible("team:eng:lingtai"));
+        assert!(!v.is_visible("team:engops")); // 前缀 != 子树（冒号分隔）
+        // ④ 档位收紧：非成员 private 根及子树不可见
+        let v = bob_view_m48(vec![], vec![], vec!["project:x".into()]);
+        assert!(!v.is_visible("project:x"));
+        assert!(v.is_visible("team:eng:lingtai")); // 非 private 根不受影响
+        // ② 行 > 档位：private 根上的显式行仍开缝
+        let v = bob_view_m48(
+            vec![ViewAclRow {
+                scope: "project:x".into(),
+                user: "bob".into(),
+                role: Role::Reader,
+            }],
+            vec![],
+            vec!["project:x".into()],
+        );
+        assert!(v.is_visible("project:x"));
+        // ⑤ internal 兜底 + personal 通道不受档位影响
+        let v = bob_view_m48(vec![], vec![], vec!["team:eng".into()]);
+        assert!(v.is_visible("project:other"));
+        assert!(!v.is_visible("personal:alice"));
+        // personal 三段子树首段判主（M32 不变）：bob 不可见 alice 子树
+        assert!(!v.is_visible("personal:alice:lingtai"));
     }
 
     // ---- M11（R-M11-2）：scope 尾星前缀——hybrid 检索面（含行级 ACL 组合） ----
@@ -6070,7 +6129,7 @@ mod hybrid_tests {
 
         // 行级 ACL 组合（preflight A2）：bob 视角 `team:*`——team 子树可见
         // 全数返回（前缀扩候选 + 非 personal 逐行放行）
-        let view = crate::backend::ScopeView::new("bob", Vec::new());
+        let view = crate::backend::ScopeView::new("bob", Vec::new(), Vec::new(), Vec::new());
         let f = MemFilter {
             scope: Some("team:*".into()),
             ..MemFilter::default()
@@ -6585,7 +6644,7 @@ mod hybrid_tests {
         assert_eq!(got_cst, got_z, "+08:00 与 Z 同时刻同结果集");
 
         // 行级 ACL（bob 视角）+ since：乙(personal:alice) 不可见
-        let view = ScopeView::new("bob", Vec::new());
+        let view = ScopeView::new("bob", Vec::new(), Vec::new(), Vec::new());
         let f = MemFilter {
             time: TimeRange::parse_opt(Some(mid.created_at.as_str()), None).unwrap(),
             ..MemFilter::default()

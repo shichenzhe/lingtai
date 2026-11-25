@@ -7969,7 +7969,7 @@ mod dual_tests {
             // bob 视角：可见 = alice×2（显式行）+ 本人 + 本人项目子 scope
             // + team + global = 6 行；carol 的 personal（含其项目子树）无行
             // → 不可见
-            let view = ScopeView::new("bob", b.list_acl().await.unwrap());
+            let view = ScopeView::new("bob", b.list_acl().await.unwrap(), Vec::new(), Vec::new());
             let all = b
                 .list_memories_visible(None, None, None, &view, 100, 0)
                 .await
@@ -8046,7 +8046,8 @@ mod dual_tests {
             // alice 视角（无 bob 行）：bob 的 personal（含项目子树）不可见，
             // 可见 = 本人×2 + 本人项目子 scope（M32 三段归首段 owner）+ team
             // + global = 5 行
-            let alice_view = ScopeView::new("alice", b.list_acl().await.unwrap());
+            let alice_view =
+                ScopeView::new("alice", b.list_acl().await.unwrap(), Vec::new(), Vec::new());
             let a_all = b
                 .list_memories_visible(None, None, None, &alice_view, 100, 0)
                 .await
@@ -8150,7 +8151,7 @@ mod dual_tests {
 
             // 可见列表 + 前缀组合（preflight A2）：bob 视角 `personal:*`
             // ——前缀扩候选到 alice+bob，行级照判只见本人
-            let view = ScopeView::new("bob", b.list_acl().await.unwrap());
+            let view = ScopeView::new("bob", b.list_acl().await.unwrap(), Vec::new(), Vec::new());
             let got = b
                 .list_memories_visible(None, None, Some("personal:*"), &view, 100, 0)
                 .await
@@ -8348,7 +8349,7 @@ mod dual_tests {
                 .unwrap();
             assert!(got.is_empty(), "[{name}] 前缀 + Active + 时间 AND");
             // 组合：行级 ACL（bob 视角）+ since → c(personal:alice) 不可见
-            let view = ScopeView::new("bob", b.list_acl().await.unwrap());
+            let view = ScopeView::new("bob", b.list_acl().await.unwrap(), Vec::new(), Vec::new());
             let got = b
                 .list_memories_ranged(None, None, None, Some(&view), Some(&r), 100, 0)
                 .await
@@ -9609,7 +9610,7 @@ mod dual_tests {
             .await
             .unwrap();
 
-        let view = crate::backend::ScopeView::new("bob", Vec::new());
+        let view = crate::backend::ScopeView::new("bob", Vec::new(), Vec::new(), Vec::new());
         let vis = s
             .list_memories_visible(None, None, None, &view, 10, 0)
             .await
@@ -9633,7 +9634,7 @@ mod dual_tests {
             );
         }
         // 对照：小写态本人可见（alice 视角，无 ACL 行）
-        let alice = crate::backend::ScopeView::new("alice", Vec::new());
+        let alice = crate::backend::ScopeView::new("alice", Vec::new(), Vec::new(), Vec::new());
         let a_vis = s
             .list_memories_visible(None, None, None, &alice, 10, 0)
             .await

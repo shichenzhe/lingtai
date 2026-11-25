@@ -149,59 +149,91 @@ pub fn two_seg_root(scope: &str) -> String {
     }
 }
 
-/// 行级可见性视图（M10-TA，R-M10-1）：某用户对记忆行的可见性上下文。
+/// 行级可见性视图（M10-TA，R-M10-1；M48 四通道扩展）：某用户对记忆行的
+/// 可见性上下文。
 ///
-/// 可见谓词统一为 **(非 personal scope) ∪ (personal:\<me\>) ∪ (显式 ACL 行)**
-/// （显式行覆盖 personal 默认私有——R-M9-6 行>默认；行角色必 ≥ reader，
-/// 故行存在即可见）。两个消费面同一语义：
+/// 可见谓词统一为 **四通道判定树**（spec §2.2，与 SQL 版同语义）：
+/// ① **personal 通道**（不变）：`personal:<me>` 判主（三段子树取首段
+///    owner——M32）或显式 ACL 行（显式行覆盖 personal 默认私有——R-M9-6
+///    行 > 默认；行角色必 ≥ reader，故行存在即可见）；
+/// ② **显式 ACL 行**精确命中 → 可见（行 > 档位，R-M9-6 保留）；
+/// ③ **成员通道**（M48）：scope 落在本人任一成员根 `team:<name>` 子树内；
+/// ④ **档位收紧**（M48）：两段根 ∈ private 根集合 → 不可见；
+/// ⑤ 其余可见（internal 兜底 = 现状）。
+/// 两个消费面同一语义：
 /// - **SQL 版**（[`StoreBackend::list_memories_visible`]，列表端点）：
-///   谓词下推进 WHERE（`substr(scope, 1, 9) <> 'personal:' OR
-///   scope = :me OR scope IN (SELECT scope FROM scope_acl WHERE
-///   "user" = :me)`——前缀匹配取 substr 等值而非 LIKE：SQLite LIKE 对
-///   ASCII 大小写不敏感会把 `Personal:alice` 误判私有，substr 等值两后端
-///   同为逐字节精确比较，与内存版 `strip_prefix` 同口径，M10-B），
-///   分页窗口在过滤后的行集上取（分页精确）；ACL 判定走库内子查询。
+///   同语义谓词下推进 WHERE（ACL 判定走库内子查询；成员/档位通道走库内
+///   team_members/scope_meta 子查询），
+///   分页窗口在过滤后的行集上取（分页精确）；
 /// - **内存版**（检索融合后的行过滤，[`crate::Lingtai::hybrid_search_visible`]）：
-///   以构造时携带的 ACL 快照逐条判定（与 SQL 子查询同语义——双后端
+///   以构造时携带的 ACL/成员/档位快照逐条判定（与 SQL 子查询同语义——双后端
 ///   参数化等价测试锁定）。
 ///
 /// 超管与无鉴权模式**不构造本视图**（调用方视图取值返回 None 走全可见
 /// 原路径——单 token/无鉴权行为零漂移）。
 #[derive(Debug, Clone)]
 pub struct ScopeView {
-    /// 视角用户（`[auth] tokens` 解析出的 username；`personal:<me>` 判主）。
+    /// 视角用户(`[auth] tokens` 解析出的 username;`personal:<me>` 判主)。
     pub user: String,
-    /// ACL 快照（内存谓词的行授权输入；SQL 版不消费——走库内子查询）。
+    /// ACL 快照(内存谓词的行授权输入;SQL 版不消费——走库内子查询)。
     acl: Vec<AclRow>,
+    /// 本人成员行快照(M48):成员通道输入;role 在 is_visible 不消费
+    /// (可见性不分角色),role_for/is_member 消费。
+    memberships: Vec<TeamMemberRow>,
+    /// private 根集合快照(M48):档位收紧输入(两段根全形)。
+    private_roots: Vec<String>,
 }
 
 impl ScopeView {
-    /// 以用户名 + ACL 快照构造（快照由调用方每请求取一次——serve 侧
-    /// `ScopeGuard` 的复用模式）。
-    pub fn new(user: impl Into<String>, acl: Vec<AclRow>) -> Self {
+    /// 构造(M48 四参):快照由调用方每请求取一次——serve 侧 ScopeGuard
+    /// 的复用模式(超管/无鉴权不构造本视图,语义不变)。
+    pub fn new(
+        user: impl Into<String>,
+        acl: Vec<AclRow>,
+        memberships: Vec<TeamMemberRow>,
+        private_roots: Vec<String>,
+    ) -> Self {
         Self {
             user: user.into(),
             acl,
+            memberships,
+            private_roots,
         }
     }
 
-    /// 内存可见谓词（与 SQL 版语义一致）：非 `personal:` 前缀 → 可见；
-    /// `personal:<me>` → 可见；其余 personal → 仅显式 ACL 行（任意可
-    /// 存储角色 ≥ reader）可见。M32（spec §A1-2）：三段子 scope
-    /// `personal:<owner>:<project>` 取**首段** owner 判主——本人项目
-    /// 子树可见、他人不可见（两段输入首段即整段，行为零漂移）。
+    /// 内存可见谓词(M48 四通道,spec §2.2;与 SQL 版同语义):
+    /// ① personal 通道(不变):首段判主或显式行;
+    /// ② 显式 ACL 行精确命中 → 可见(行 > 档位,R-M9-6 保留);
+    /// ③ 成员通道(新):scope 落在本人任一成员根子树内;
+    /// ④ 档位收紧(新):两段根 ∈ private 集合 → 不可见;
+    /// ⑤ 否则可见(internal 兜底 = 现状)。
     pub fn is_visible(&self, scope: &str) -> bool {
-        match scope.strip_prefix("personal:") {
-            None => true,
-            Some(rest) => {
-                let user = rest.split(':').next().unwrap_or_default();
-                user == self.user
-                    || self
-                        .acl
-                        .iter()
-                        .any(|r| r.scope == scope && r.user == self.user)
-            }
+        if let Some(rest) = scope.strip_prefix("personal:") {
+            let owner = rest.split(':').next().unwrap_or_default();
+            return owner == self.user
+                || self
+                    .acl
+                    .iter()
+                    .any(|r| r.scope == scope && r.user == self.user);
         }
+        if self
+            .acl
+            .iter()
+            .any(|r| r.scope == scope && r.user == self.user)
+        {
+            return true;
+        }
+        if self
+            .memberships
+            .iter()
+            .any(|m| scope == m.team || scope.starts_with(&format!("{}:", m.team)))
+        {
+            return true;
+        }
+        let root = crate::backend::two_seg_root(scope);
+        // (brief 原稿 iter().any(|r| *r == root) 触发 clippy manual_contains
+        // ——-D warnings 硬门槛,contains 语义恒等改写)
+        !self.private_roots.contains(&root)
     }
 }
 
@@ -1976,6 +2008,8 @@ mod tests {
                 row("personal:alice", "bob", Role::Reader),
                 row("team:eng", "carol", Role::Writer),
             ],
+            Vec::new(),
+            Vec::new(),
         );
         // 非 personal 前缀（team/global/裸名/近似前缀）→ 可见
         for scope in ["team:eng", "global:x", "anything", "personality:x"] {
@@ -1994,7 +2028,12 @@ mod tests {
             "显式行覆盖 personal 默认私有"
         );
         // 行只对 (scope, user) 精确命中生效：他人行不授权我
-        let others_row = ScopeView::new("bob", vec![row("personal:carol", "alice", Role::Admin)]);
+        let others_row = ScopeView::new(
+            "bob",
+            vec![row("personal:carol", "alice", Role::Admin)],
+            Vec::new(),
+            Vec::new(),
+        );
         assert!(!others_row.is_visible("personal:carol"), "他人行不授权我");
         // 前缀边界：personal: 后为空 ≠ personal:bob
         assert!(
