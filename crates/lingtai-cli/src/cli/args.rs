@@ -145,8 +145,8 @@ pub enum Command {
     },
     /// Agent session 历史导入（多 Agent 采集，spec 2026-11-23；--dry-run 只打印摘要）
     Import {
-        /// Agent 名（claude-code / pi / opencode / codex / gemini-cli / cursor / trae；
-        ///   qoder 等其余注册名暂未支持）
+        /// Agent 名（claude-code / pi / opencode / codex / gemini-cli / cursor / trae /
+        ///   qoder 等已实现面；仍为 stub 的注册名报"暂未支持"——支持矩阵见 README）
         agent: String,
         /// 覆盖默认扫描根（缺省用该 Agent 实测默认根中存在者）
         #[arg(long)]

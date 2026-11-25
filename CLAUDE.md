@@ -28,7 +28,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 
 # 里程碑验收（端到端锁行为，见「冻结契约」）
-scripts/accept-m46.sh                        # 活跃面 m3/m30/m31/m32/m44/m46 + 公共骨架 lib.sh；早期 m1-m9 已归档 scripts/archive/（R-SCRPT-1）
+scripts/accept-m3.sh                           # 唯一活跃验收：PG serve 端到端（cargo 补不上的面）；其余 11 个验收 + cleanup-tmp 归档 scripts/archive/（R-SCRPT-1/2 两轮精简）
 ```
 
 ### 测试环境与陷阱
@@ -69,14 +69,14 @@ scripts/accept-m46.sh                        # 活跃面 m3/m30/m31/m32/m44/m46 
 ## 文档权威序（冲突时从左到右优先）
 
 1. **spec**：`docs/specs/`（现行权威 spec 四件：主 spec 汇总 / 记忆分层 / M46 handoff / M47 实体图谱；§12.x 为各里程碑修订记录）
-2. **design.md**：实现现状全景（20 节；§16 配置全参考、§17 冻结契约、§18 测试体系、§20 已知边界）——**每个里程碑完成时须滚动更新**
-3. **README.md**：使用手册（CLI 参考 / 配置参考 / 各特性专节 / 验收口径）
+2. **docs/** 板块：architecture.md（架构全景/数据模型/十 pass/安全/已知边界）/ api.md（30 路由 + MCP 五件套）/ configuration.md（配置全参考）/ testing.md（评测/验收/容器矩阵）/ deployment.md（存储运维/部署形态）/ integrations.md（同步/采集/Claude Code 接入）/ frozen-contracts.md（冻结契约条款权威）——**每个里程碑完成时须滚动更新对应板块**
+3. **README.md**：入口使用手册（Quickstart / CLI 速查 / 文档地图）
 
-**「为什么」的账本**在 `.superpowers/sdd/<plan>/progress.md`（SDD 流程：实现者→审查者→修复回合→整分支终审；裁决链 R-XX-N 全记录）。外层 `../.superpowers/sdd/` 也有部分计划的账本。
+**「为什么」的账本**在 `.superpowers/sdd/<plan>/progress.md`（SDD 流程：实现者→审查者→修复回合→整分支终审；裁决链 R-XX-N 全记录）。
 
-## 冻结契约（动任何东西前必读 design.md §17）
+## 冻结契约（速览；条款唯一权威 = docs/frozen-contracts.md）
 
-- `scripts/accept-m1.sh` **永冻结**（用户契约；R-SCRPT-1 归档至 `scripts/archive/`，身份保留）；accept-m2..m9 / m30+ **房冻**——修改须控制器显式授权并记 SDD 账本（修订处在脚本内注释标记 R-XX-N）；`scripts/lib.sh`（公共骨架，R-SCRPT-1 建立）**同房冻**——被全部保留面 accept source。
+- `scripts/accept-m1.sh` **永冻结**（用户契约；R-SCRPT-1 归档至 `scripts/archive/`，身份保留）；accept-m2..m9 / m30+ **房冻**——修改须控制器显式授权并记 SDD 账本（修订处在脚本内注释标记 R-XX-N）；`scripts/lib.sh`（公共骨架，R-SCRPT-1 建立）**同房冻**。R-SCRPT-2（2026-11-25 用户裁定二轮精简）：日常验收面收口至 accept-m3（PG serve 端到端——cargo e2e 唯一补不上的面），m30/m31/m32/m44/m46 与 cleanup-tmp 亦归档（cargo 覆盖充分：dream 十 pass 专测 + mcp wire 三件 + handoffs/promote/project_team + cli real-serve e2e）；归档脚本内容零改动，复跑直接 `bash scripts/archive/accept-m<N>.sh`。
 - `config.example.toml` **零生效键**：只许注释（测试 `example_config_effective_keys_frozen` 锁定）；sed 目标串 `8420` / `./data` / `interval_secs = 300` 不可触碰。
 - **MCP wire 稳定**：工具签名/参数形状不变，新能力走 REST-only 可选参数或 additive 键（已记破例：R-M47-6 mem_search 返回包络 breaking，见上表 lingtai-mcp 行）。
 - **零漂移铁则**：单 token / 无鉴权 + 缺省配置 = 既有行为零漂移；全部既有测试 + 验收脚本不改照绿是每批门槛。

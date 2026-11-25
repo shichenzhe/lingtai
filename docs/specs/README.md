@@ -1,6 +1,6 @@
 # LingTai 权威 spec（现行）
 
-本目录自持 LingTai 的现行权威 spec（2026-11-25 起从仓库外迁入并纳入版本控制）。**历史演进已收敛**：全部里程碑（M1→M47）落地后，现行方案全景以仓库根 [design.md](../../design.md) 为准（按架构面组织、与代码一致）；各里程碑的裁决史在本目录主 spec §12 修订账与 `.superpowers/sdd/<plan>/progress.md`（SDD 账本）。
+本目录自持 LingTai 的现行权威 spec（2026-11-25 起从仓库外迁入并纳入版本控制）。**历史演进已收敛**：全部里程碑（M1→M47）落地后，现行方案全景以仓库内 [architecture.md](../architecture.md) 为准（按架构面组织、与代码一致）；各里程碑的裁决史在本目录主 spec §12 修订账与 `.superpowers/sdd/<plan>/progress.md`（SDD 账本）。
 
 ## 现行 spec 清单（四件）
 
@@ -13,4 +13,4 @@
 
 ## 已清理的历史文档
 
-已实现吸收或被推翻的 spec（原 specs/archive/ 5 件）与 52 份已执行实施计划（plans/）已于 2026-11-25 按用户裁定清理，不再保留；其执行记录在 SDD 账本，行为面在 design.md 与代码。历史会话如需追溯，git 历史与本目录主 spec §12 账为准。
+已实现吸收或被推翻的 spec（原 specs/archive/ 5 件）与 52 份已执行实施计划（plans/）已于 2026-11-25 按用户裁定清理，不再保留；其执行记录在 SDD 账本，行为面在 docs/ 板块与代码。历史会话如需追溯，git 历史与本目录主 spec §12 账为准。
