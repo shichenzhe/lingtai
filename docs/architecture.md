@@ -4,7 +4,7 @@ English | [简体中文](architecture.zh-CN.md)
 
 > **About this document**: The architecture panorama of LingTai — data model, scope and authentication, retrieval subsystem, Dream offline pipeline, write governance, security posture, and known boundaries. Implementation status matches the current code (state as of 2026-11-25). For the API surface see `docs/api.md`; for deployment and storage operations see `docs/deployment.md`; the authoritative clauses of the frozen contracts (stats five keys / MCP wire / zero-drift rule) live in `docs/frozen-contracts.md`; process output records (historical specs) live in `docs/specs/`. Per-item "why" rulings are recorded in `.superpowers/sdd/<plan>/progress.md`.
 >
-> **Quick numbers**: 6 crates + 1 integration directory; 13 core tables (including the edge table and the two entity-graph tables; vector storage and the PG-side bm25 index sit outside the core tables; migrations v1..v14); REST 30 route entries (36 method handlers) + 22 UI routes + MCP 5 tools; CLI 17 top-level subcommands (`config` carries 3 subcommands of its own); dream ten passes (9 pass functions + the encode built-in on-write audit hook); graph-engine adapter with 3 implementations (Relational / AGE / Neo4j).
+> **Quick numbers**: 6 crates + 1 integration directory; 15 core tables (including the edge table, the two entity-graph tables, and the two M48 membership/tier tables; vector storage and the PG-side bm25 index sit outside the core tables; migrations v1..v15); REST 35 route entries (43 method handlers) + 26 UI routes + MCP 5 tools; CLI 17 top-level subcommands (`config` carries 3 subcommands of its own); dream ten passes (9 pass functions + the encode built-in on-write audit hook); graph-engine adapter with 3 implementations (Relational / AGE / Neo4j).
 
 ---
 
@@ -29,7 +29,7 @@ lingtai/
 ├── crates/
 │   ├── lingtai-core     # 存储抽象 + 领域内核（无 axum 依赖面）
 │   │   ├── backend.rs   #   StoreBackend async trait（23+ 方法）+ TimeRange/ScopeSel/Role 等
-│   │   ├── sqlite.rs    #   rusqlite + on_blocking_pool；PRAGMA user_version 迁移账（v1..v14）
+│   │   ├── sqlite.rs    #   rusqlite + on_blocking_pool；PRAGMA user_version 迁移账（v1..v15）
 │   │   ├── pg.rs        #   sqlx（无宏）；schema_migrations 迁移账；pgvector HNSW
 │   │   │                #   + pg_search BM25（pdb.jieba/预分词数组查询/TopK 下推
 │   │   │                #   + Rust tiebreak；tantivy 逃生舱同文件分叉）
@@ -94,7 +94,7 @@ serve defaults to port **8420**; the local gateway to **8421**. watch's `interva
 
 ## 3. Data Model
 
-### 3.1 The Thirteen Core Tables (SQLite DDL authoritative form; PG mirrors the shape)
+### 3.1 The Fifteen Core Tables (SQLite DDL authoritative form; PG mirrors the shape)
 
 ```sql
 memories (
@@ -200,11 +200,23 @@ entity_relations (                -- v14：实体图谱有向边（三元组）
   -- 有向不折叠方向（与 memory_edges 相左：关系语义携带方向载荷）；
   -- + idx_entity_relations_dst(dst_id) 邻接双向发现
 );
+team_members (                    -- v15：团队成员（成员实体，M48）
+  team TEXT NOT NULL,             -- 全形两段根 `team:<name>`（与 project_team.team 同形）
+  "user" TEXT NOT NULL,           -- users 表用户名
+  role TEXT NOT NULL CHECK (role IN ('reader','writer','admin')),
+  created_at TEXT NOT NULL, modified_at TEXT NOT NULL,
+  PRIMARY KEY (team, "user")      -- + idx_team_members_user("user")（取本人成员快照）
+);
+scope_meta (                      -- v15：共享 scope 根档位（库开放度，M48）
+  scope TEXT PRIMARY KEY,         -- 两段根：team:<name> / project:<slug>（personal:* 拒绝）
+  visibility TEXT NOT NULL CHECK (visibility IN ('private','internal')),
+  created_at TEXT NOT NULL, modified_at TEXT NOT NULL
+);
 ```
 
 Vector storage (outside the core tables): on the SQLite side a `mem_vec` vec0 virtual table (created by migration v5; dims = DEFAULT_DIMS=1024 locked at open, the bge-m3 convention); on the PG side `memory_vectors` (v4) + an HNSW index. The PG side also carries a full-text index (v9, pg_search-specific): `idx_memories_bm25 ON memories USING bm25 ((id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba), type, scope, status, created_at)` — `id::pdb.literal` serves as the tiebreaker and the filter columns are configured in one pass (paradedb allows only one bm25 index per table); tantivy escape-hatch mode skips the DDL but still records version 9 (a mid-flight switch to pg_search is self-healed and rebuilt by connect).
 
-### 3.2 Migration Ledger v1..v14
+### 3.2 Migration Ledger v1..v15
 
 | Version | Content |
 |---|---|
@@ -222,8 +234,9 @@ Vector storage (outside the core tables): on the SQLite side a `mem_vec` vec0 vi
 | v12 | project_team ownership table (project→team mapping; the resolution source for promote L2) |
 | v13 | handoffs handoff-note table + inbox/outbox dual indexes (the cross-user session handoff channel) |
 | v14 | entities + entity_relations, the two entity-graph tables (directed triples + provenance) |
+| v15 | team_members member entity + scope_meta visibility tiers (M48; member subtree inheritance + the GitLab-style ceiling) |
 
-SQLite uses `PRAGMA user_version`, PG uses the `schema_migrations` table (no macros, hand-written migrations). **Self-healing doctrine**: at connect/open, if the version ledger is ≥N but a table/column/index is missing → info log + idempotent rebuild in a single transaction (data is not recovered): v6/v7/v11/v13/v14 rebuild a probe-missing table together with its indexes in one replayed transaction (an empty v8 users table gets the bootstrap super-admin account rebuilt; an emptied v11 edge table is rebuilt by the link pass rescan; v13 handoff notes are not recovered — lost active notes void the release, and recipients request a new note); in v9 pg_search mode, a missing `idx_memories_bm25` is verified and rebuilt (hard dependency of the BM25 channel; the tantivy escape hatch is not probed); the v10 column probe replays in a single transaction whenever the owner column is missing or either index is missing (ALTER only when the column is missing, indexes always run — guarding against a "half-healed" state). Forward guard: user_version > SCHEMA_VERSION refuses to open.
+SQLite uses `PRAGMA user_version`, PG uses the `schema_migrations` table (no macros, hand-written migrations). **Self-healing doctrine**: at connect/open, if the version ledger is ≥N but a table/column/index is missing → info log + idempotent rebuild in a single transaction (data is not recovered): v6/v7/v11/v13/v14/v15 rebuild a probe-missing table together with its indexes in one replayed transaction (an empty v8 users table gets the bootstrap super-admin account rebuilt; an emptied v11 edge table is rebuilt by the link pass rescan; v13 handoff notes are not recovered — lost active notes void the release, and recipients request a new note; lost v15 membership/tier rows are not recovered — re-grant / fall back to the default internal, a lost tier row falling back to internal is a drift toward openness, an acceptable self-heal semantic); in v9 pg_search mode, a missing `idx_memories_bm25` is verified and rebuilt (hard dependency of the BM25 channel; the tantivy escape hatch is not probed); the v10 column probe replays in a single transaction whenever the owner column is missing or either index is missing (ALTER only when the column is missing, indexes always run — guarding against a "half-healed" state). Forward guard: user_version > SCHEMA_VERSION refuses to open.
 
 ### 3.3 Memory State Machine and Lifecycle
 
@@ -250,26 +263,65 @@ SQLite uses `PRAGMA user_version`, PG uses the `schema_migrations` table (no mac
 - Others (`project:<x>` etc.): the same semantics as team.
 - The super-admin (an `is_admin` row in users / the bootstrap auth_token's "default") bypasses all scope ACLs.
 - **Third-segment project sub-scopes**: `team:<group>:<project>` / `personal:<owner>:<project>` — `validate`'s split_once naturally lets them through (zero mechanism change); retrieval filters the subtree by segment with the trailing-star prefix (`?scope=personal:alice*`). Producer-side tagging: the encode prompt judges an optional `project` field (slug form; omitted when undecidable, never fabricated) + upgrade inherits the third segment from cluster members (multiple members take the lexicographically smallest); consumer side: gen agents-md groups sections by project. **Visibility/permission is adjudicated by the first-segment owner** (`personal:bob2` is not a sub-scope — colon-delimited); the SQL predicate matches the in-memory version exactly. **ACL exact-match semantics**: ACL rows do not inherit into subtrees — a holder of a `personal:alice` base row still cannot see the `personal:alice:lingtai` subtree (scope_acl hits on exact equality, fail-closed); sharing a subtree is an explicit `set_acl(personal:xxx:proj)` action (automatic inheritance would silently spread the grant to all future project subtrees).
+- **Shared-root visibility tiers (scope_meta, M48)**: the two-segment roots of shared scopes (`team:<name>` / `project:<slug>`) carry an openness tier `private | internal`; a **missing row = the internal default** (= the status quo, zero drift). The tier tightens the read fallback for non-member authenticated users — a private root's subtree is invisible to non-members (expressed as an empty set, not a 403); internal roots keep the authenticated-reader default. **Third-segment sub-scopes follow the root**: `team:<group>:<project>` carries no independent tier — visibility is adjudicated by the owning two-segment root's tier. **Member subtree inheritance** (team_members): a member row `(team:<name>, user, role)` makes that root's subtree visible to the member (inheritance semantics come from membership) — **explicit row > member row > tier**: members and explicit ACL rows on a private root stay visible (intentional grants keep the crack open, fail-closed exception semantics unchanged). **`personal:*` is rejected from tiers** (400 at the write surface) — personal privacy semantics are independent and never enter the tier face. Root names follow the username whitelist `^[a-z0-9][a-z0-9_-]{0,31}$` (no colon = guarantees a two-segment root; `_` is legal — subtree matching uses substr byte-exact equality, not LIKE, so wildcard semantics never apply).
 
 ### 4.2 Row-Level Filter Predicate (cross-ledger read gating)
 
-List/search inject at the SQL layer (SQLite LIKE / PG equivalent):
+List/search inject at the SQL layer (identical shape on both backends; subtree matching uses **substr byte-exact equality**, not LIKE — `_` is a single-character LIKE wildcard and whitelist-legal (`a_b`), so `LIKE 'team:foo_bar:%'` would over-match the `team:fooXbar` subtree; substr equality is byte-exact and wildcard semantics never apply, the same gauge as the personal channel's M10-B ruling):
 
 ```sql
-(scope NOT LIKE 'personal:%'
- OR scope = :me
- OR scope IN (SELECT scope FROM scope_acl WHERE "user" = :me))
+(scope = :personal_me                                            -- ① personal exact/subtree (M32: third segment follows the owner)
+ OR (substr(scope, 1, length(:personal_me)) = :personal_me
+     AND substr(scope, length(:personal_me) + 1, 1) = ':')
+ OR scope IN (SELECT scope FROM scope_acl WHERE "user" = :me)    -- ② explicit ACL row (row > tier)
+ OR EXISTS (SELECT 1 FROM team_members t WHERE t."user" = :me    -- ③ member channel (M48)
+            AND (scope = t.team
+                 OR (substr(scope, 1, length(t.team)) = t.team
+                     AND substr(scope, length(t.team) + 1, 1) = ':')))
+ OR (substr(scope, 1, 9) <> 'personal:'                          -- ④ non-personal fallback
+     AND NOT EXISTS (SELECT 1 FROM scope_meta m                  --    private tightening (M48)
+                     WHERE m.visibility = 'private'
+                       AND (memories.scope = m.scope
+                            OR (substr(memories.scope, 1, length(m.scope)) = m.scope
+                                AND substr(memories.scope, length(m.scope) + 1, 1) = ':')))))
 ```
 
-Key points: the super-admin skips; no-auth mode skips (= status quo, everything visible); **explicit ACL rows override the personal default** (the IN clause is the override path); SQLite's LIKE is ASCII case-insensitive by default — hence `substr(scope,1,:n)=:p` byte-exact comparison to dodge the trap. Hybrid retrieval over-fetches on both roads (BM25/knn) and applies the same-semantics in-memory predicate before fusion.
+Key points: the super-admin skips; no-auth mode skips (= status quo, everything visible); the four-channel decision tree — ① personal first-segment adjudication or explicit row (M32, unchanged) ② an exact explicit ACL row hit is visible (**row > tier**, R-M9-6 preserved) ③ member root exact ∪ colon-subtree (M48) ④ a non-personal scope whose two-segment root is in the private-root set → invisible (tier tightening, M48), otherwise visible (internal fallback = the status quo). Isolation is expressed as **invisible (empty set), not 403** (403 lives only on write faces and the management surface). Hybrid retrieval over-fetches on both roads (BM25/knn) and applies the same-semantics in-memory predicate before fusion (`ScopeView::is_visible` is the isomorphic decision tree; the SQL/in-memory two expressions × sqlite/pg two backends are locked four-way equivalent by parameterized tests).
 
 ### 4.3 scope Prefix Syntax
 
 `?scope=team:eng*` with a trailing star = recursive prefix (matches `team:eng`, `team:engops`...); no trailing star = exact equality. Empty star / pure star → 400. REST list/search and the MCP `mem_search` scope parameter share the same syntax (syntax inside the value, wire untouched).
 
-### 4.4 ACL Management
+### 4.4 ACL and the Management Surface
 
 `/api/acl` (GET list / PUT·DELETE `/api/acl/{scope}`) is **super-admin only** (v1 simplification ruling). The UI `/acl` page carries the same authority.
+
+M48 management surface (all additive, all super-admin, the same gauge as /api/acl and /api/users; the no-auth trust state passes through like every existing management face):
+
+| Endpoint | Semantics |
+|---|---|
+| `GET /api/teams` | Team-root aggregation (distinct: team_members roots ∪ scope_meta's `team:` roots, ascending), rows `{team, members, visibility}` (missing row = internal) |
+| `GET /api/teams/{team}/members` | Member list (`(team, user)` ascending, passed through in DAO order) |
+| `PUT /api/teams/{team}/members/{user}` body `{role}` | UPSERT member (the first member implicitly creates the team; 200 returns the row DTO; write-side whitelist gate: team root name and user name follow the username whitelist) |
+| `DELETE /api/teams/{team}/members/{user}` | Delete row (idempotent 204) |
+| `GET /api/scope-meta` | All tier rows (scope ascending, passed through in DAO order) |
+| `PUT /api/scope-meta/{scope}` body `{visibility}` | Set tier (200 returns `{scope, visibility}`; ceiling-validated, violations 409) |
+| `DELETE /api/scope-meta/{scope}` | Delete row = back to the default internal (idempotent 204; the project side is validated as a tier-change to internal) |
+| `PUT /api/project-team/{project}` (existing M44 mount) | Attach/rewrite the mapping (ceiling collection point 3) |
+
+- **Permission gates**: two 403 faces — `"teams"` (the member face) / `"scope-meta"` (the tier face), reusing the `management_denied` base, 403 bodies same-source (`{"error":"forbidden for scope <face> as admin"}`).
+- **The ceiling's four collection points (GitLab-style monotonicity, R-M48-4)**: invariant = a mapped project's tier must be **≤** its team's tier (openness partial order internal > private). **Both sides of every write are validated**; violations answer **409** with the violating details in the body, **no cascade, no silent rewrite**:
+
+| # | Write point | Validation |
+|---|---|---|
+| 1 | `PUT /api/scope-meta/project:x` tier change | Look up the mapped team; a target tier more open than the team → 409 (naming the mapping) |
+| 2 | `PUT /api/scope-meta/team:eng` tighten to private | Reverse-look-up projects mapped to the team; any more open (internal) row → 409 (listing what must tighten first) |
+| 3 | `PUT /api/project-team/{project}` attach a new mapping | Target team private and the project tier more open → 409 |
+| 4 | `DELETE /api/scope-meta/project:x` (back to the default internal) | **Validated as a tier-change to internal** — deletion drops the ledger face back to the default, equally a write point that can break the invariant (team-side deletion is exempt — falling back to internal can never violate) |
+
+- 409 shape: `{"error": "ceiling violation: project visibility must not exceed mapped team (spec §4)", "violations": [{"project": "<slug>", "team": "team:<name>"}, ...]}`. Boundaries: an unmapped project sets tiers freely (no ceiling); `personal:*` is rejected (400); explicit ACL rows override tiers; on the promote chain internal → private is the tightening direction and always legal (an inverted state cannot exist from the root).
+- **UI (zero JS)**: the `/teams` page — member roster + tier-setting forms + ceiling-409 detail display; the three form write paths run the same validation as REST (bypass face sealed), 303 PRG.
+- **Audit event family**: `team.member_added` / `team.member_removed` / `team.member_role_changed` / `scope_meta.visibility_changed` (minimal payloads: target team/user/visibility; failures warn only and never block the main operation); project_team events reuse `project.team.set`. The frozen `/api/stats` five keys are untouched (new kinds replay via events/events_tail only).
 
 ## 5. Authentication (Three Modes, Progressive, Backward Compatible)
 
@@ -327,7 +379,7 @@ query ──┬─> BM25 分路（单一接线点 Lingtai::bm25_channel）──
 ```
 
 - **BM25 road (single wiring point)**: `StoreBackend` gains `bm25_native() -> bool` and `bm25_search(query_tokens, filter, cap)` — **None = no built-in channel, the facade falls back to local tantivy** (sqlite always false / the PG escape hatch); **Some = backend-owned** (pg_search mode); **Err = error channel**, SQL failures propagate as-is fail-closed, never swallowed into degraded service. Query strings are pre-tokenized via `Indexer::tokenize_query` (same jieba-rs lineage as the indexing side); in pg_search mode the pre-fusion filters (status/scope trailing star/type/created_at/row-level ACL) all push down into SQL WHERE; an empty token array = 0 hits; in pg_search mode all tantivy writes are skipped and dream similarity searches reroute to `Lingtai::bm25_search`. **Cross-backend equivalence criterion (set-level)**: the same data under the same query yields equivalent hit-id sets; BM25 scores and ordering need not match bit-for-bit (RRF only takes rank). pg_search mode has no highlighting; the snippet falls back to `excerpt_plain` (first 100 characters of the body).
-- **over-fetch CAP** = `min(200, max(recall, 3×limit))` (recall = the two roads' recall slots, `[search] hybrid_recall` default 30; the unfiltered branch uses bare slots): while scope/time filters are in flight both roads widen their windows, filtering happens before fusion, and truncation semantics stay consistent with the row-level-gate doctrine.
+- **over-fetch CAP** = `min(200, max(recall, 3×limit))` (recall = the two roads' recall slots, `[search] hybrid_recall` default 30; the unfiltered branch uses bare slots): while scope/time filters are in flight both roads widen their windows, filtering happens before fusion, and truncation semantics stay consistent with the row-level-gate doctrine. From M48, when **private roots are in flight** (scope_meta holds private rows) the visibility predicate counts as a filter in flight and both roads (the fusion road and the pure-BM25 degraded road) widen their windows by the same multiplier/cap — the smaller the visible subset's share, the wider the window, widening until `limit` fills (an identity merge into the existing M13 view trigger: a view in scope already triggered widening, zero new behavior). **Deferred (R-M48-5)**: tantivy boolean-filter composition push-down (composing per-request boolean filters from snapshots into the index query — architecturally symmetric to the pg_search SQL push-down, zero materialization) is the later optimization path; trigger condition: private deployments' coverage share grows past what widening can compensate.
 - Degradation: no `[llm.embedding]` → pure BM25; no reranker → no reranking; vector dims must match the model (`dims` default 1024).
 - **explain**: `/api/search?explain=1` attaches `{bm25_rank?, vec_rank?, rrf, recency_boost?, confidence_w, final}` to each hit (fields for missing roads are simply absent; identity tests lock this in). REST-only optional parameter.
 - **Retrieval graph road — removed** (2026-11-25): the real-corpus A/B measured a uniform negative gain (MRR -19.4% at both w=0.1/0.3 — weight-independent: the third RRF road itself pollutes ranking; dream-link edges are same-topic weak consensus, not same-gold equivalence). `graph_weight`/`edge_weight_floor`/`rrf_add_road`/explain `graph_rank` removed; spec §12.17/12.18 repealed. The edge layer stays (`memory_edges`, link pass, `/api/graph`, AGE/Neo4j projections) — shared infrastructure this road never owned exclusively.
@@ -369,7 +421,7 @@ Scheduling (`dream_sched`, `[dream] schedule_secs = 3600` default) runs one roun
 | **decay** | Soft decay: `decay_soft_days=90` unvisited → confidence ×0.9 (floor 0.1); hard proposal: `decay_hard_days=180` and confidence<0.2 → a conflict proposal for human adjudication (**never auto-archives** — the system-wide sole DELETE-class human-review gate); user/feedback types exempt | `decay_cursor` watermark; the event payload carries the soft_decayed/hard_proposed detail lists (each truncated at 100 + an overflow count) |
 | **link** | memory↔memory undirected edge production (the edge source for the memory-edge graph surface — consumed by `/api/graph` and the graph-engine projections): two stages — knn rule candidates (top_n=8, cosine ≥ sim_floor=0.35, visible rows) → with `[llm.chat]` present an LLM judges related/weight/reason; when absent, on blocked failures, or on illegal entries it degrades to rule edges (weight fixed at 0.5, reason `rule:knn`); no embedder → the whole pass skips; canonical order + `replace_edges` full-swap per touched endpoint for idempotency; cross-scope refused; one `dream.link` event per owner | `lk:o:<owner>` per-owner watermark (the first scan is a full sweep); **no-vector barrier** — the watermark only advances up to the first vectorless new memory (guarding against encode's same-tick embedding race causing permanent skips); rows above the barrier are rescanned every round (ops: run the embed backfill first — the link pass needs vectors) |
 | **entity** (eighth position, same round after link) | For each new active memory, the LLM extracts "entity-predicate-entity" triples → entity names normalized (case folding) + existing entities preferentially reused and merged into entities/entity_relations (**every relation carries source_memory_id provenance** — Mem0 lacks this, a LingTai differentiator; directed triples do not fold direction; scope discipline as everywhere else — invisible across scopes). Asynchronous graph production does not block the add main road (Mem0 extracts synchronously at add time — the dream async form shares the encode/link philosophy); alias/fuzzy merging deferred (exact matching to start). `[dream.entity_graph] enabled` defaults **false** (a cost gate — one LLM call per memory; the default is revisited once readings land); self-skips inside the pass without chat; event `dream.entity` | `ent:o:<owner>` watermark (the first sweep backfills the stock at full — the watermark starts from zero); re-extracting the same memory does not duplicate entities (UNIQUE(scope,name) idempotent merge) |
-| **promote** (ninth position, same-round finale after entity) | **L1 personal→project promotion + L2 project→team generalization (immediately following in the same round)**: a near window (`promote_scan=500`, no watermark) of active three-segment personal semantic/procedural entries, each through "eligibility gate (a scope_acl `(project:<slug>, owner)` row with writer\|admin is required to promote — readers observe / no row means no promotion / the super-admin bypass earns no eligibility) → triple dedup defense (`lt:promote:<id>` pointer / `pv:<id>:<hash16>` content-addressed veto memo〔editing rescues〕/ target-ledger knn top-1 ≥ `promote_dedup_sim=0.6`) → the LLM judges worth_sharing + confidence": ≥ `promote_confidence_floor=0.7` → a `project:<slug>` new entry **active** (verbatim copy, confidence 0.5, `memories.approved` + the on-write reconciliation hook); low confidence → **pending** into /review; !worth → a `pv:` memo. L2: two-segment project candidates resolve the team target via the **project_team ownership table (v12)** (skip when unmapped); the equivalent cluster serves only as a judgment signal with **zero writes**; org_level+confidence ≥ `generalize_confidence_floor=0.8` (stricter than L1) → team-scope active (sources = one `lt:generalize:<id>` each for the candidate + cluster members); **dual-alive invariant**: originals are never modified, and deleting the original does not cascade (`mem_source` traces provenance). One `dream.promote` event per non-all-zero round | No watermark (the triple dedup defense carries the idempotency — when chat is unreachable the whole round returns Err and the next round rescans the same window, neither losing nor duplicating); `pv:`/`gv:` content-addressed memos (title+body FNV-1a — editing the original breaks the hash match and auto-unlocks re-judgment); single-entry LLM failures count and skip (parse failures write no memo); **structural zero-eligibility short-circuit**: no `project:` ACL rows at writer-or-above and an empty mapping → an early return before scanning on an all-zero round (a quiet steady state on default deployments) |
+| **promote** (ninth position, same-round finale after entity) | **L1 personal→project promotion + L2 project→team generalization (immediately following in the same round)**: a near window (`promote_scan=500`, no watermark) of active three-segment personal semantic/procedural entries, each through "eligibility gate (the four-parameter `is_member`: an explicit scope_acl `(project:<slug>, owner)` row with writer\|admin **or** member-default ≥Writer — the M48 four-parameter extension adds subtree eligibility via membership; readers observe / no row and no membership means no promotion / the super-admin bypass earns no eligibility. The member-default channel has zero production consumers today: L1 targets `project:<slug>`, which never sits inside a `team:` root subtree, so it cannot hit; the L2 phase carries no eligibility gate — M44 design, the authorization carrier is the project_team mapping admin surface; locked by pure-function tests as forward infrastructure for R2/L4) → triple dedup defense (`lt:promote:<id>` pointer / `pv:<id>:<hash16>` content-addressed veto memo〔editing rescues〕/ target-ledger knn top-1 ≥ `promote_dedup_sim=0.6`) → the LLM judges worth_sharing + confidence": ≥ `promote_confidence_floor=0.7` → a `project:<slug>` new entry **active** (verbatim copy, confidence 0.5, `memories.approved` + the on-write reconciliation hook); low confidence → **pending** into /review; !worth → a `pv:` memo. L2: two-segment project candidates resolve the team target via the **project_team ownership table (v12)** (skip when unmapped); the equivalent cluster serves only as a judgment signal with **zero writes**; org_level+confidence ≥ `generalize_confidence_floor=0.8` (stricter than L1) → team-scope active (sources = one `lt:generalize:<id>` each for the candidate + cluster members); **dual-alive invariant**: originals are never modified, and deleting the original does not cascade (`mem_source` traces provenance). One `dream.promote` event per non-all-zero round | No watermark (the triple dedup defense carries the idempotency — when chat is unreachable the whole round returns Err and the next round rescans the same window, neither losing nor duplicating); `pv:`/`gv:` content-addressed memos (title+body FNV-1a — editing the original breaks the hash match and auto-unlocks re-judgment); single-entry LLM failures count and skip (parse failures write no memo); **structural zero-eligibility short-circuit**: no `project:` ACL rows at writer-or-above and an empty mapping → an early return before scanning on an all-zero round (a quiet steady state on default deployments) |
 
 - The dream segment of `/api/stats` always carries exactly five keys (encode/audit/upgrade/merge/decay — locked by the accept-m7 frozen assertion), each taking the **latest** event payload of that kind — once encode-level per-owner events multiply, the segment shows the report of the **most recently processed owner** (only the scheduling layer consumes the aggregated report; the payload's additive `owner` key marks attribution, and the full set is replayable via events_tail/the events table); `dream.profile`, `dream.link`, `dream.entity`, `dream.promote` are visible via events_tail (outside the frozen stats five keys).
 - Kill switches: `[dream] profile = false` skips the profile stage; `audit_sample`/`upgrade_scan`/`merge_scan` at 0 disables the corresponding stage; `[dream.link] top_n = 0` disables the link stage; `promote = false` or `promote_scan = 0` disables the promote stage; `[dream.entity_graph] enabled = false` (the default) short-circuits the whole stage — re-enabling resumes from the last watermark without losing stock. The three float keys (promote_confidence_floor/generalize_confidence_floor/promote_dedup_sim) clamp to [0,1] at consumption; NaN fails startup validation with an error.

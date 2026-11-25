@@ -6,7 +6,7 @@ This document is the **panoramic reference** for lingtai's external interfaces: 
 
 **Interface-contract status**: The permission matrix and error-code semantics (401/403/404/409/422 strictly distinguished — 401 unauthenticated / 403 unauthorized access / 404 no existence leak / 409 state-machine conflict / 422 invalid request body) are an interface contract, line by line in the table below; do not rewrite it from memory.
 
-## 1. REST (30 route entries / 36 method handlers, role matrix in api.rs)
+## 1. REST (35 route entries / 43 method handlers, role matrix in api.rs)
 
 | Route | Method | Permission |
 |---|---|---|
@@ -32,9 +32,23 @@ This document is the **panoramic reference** for lingtai's external interfaces: 
 | `/api/handoffs/{id}/redirect` | POST | pending state from+super admin / accepted state super admin only (body `{to_user}` rewrites the note without changing its id; the to party cannot redirect in place — onward routing goes through decline/forward) |
 | `/api/handoffs/{id}/decline` | POST | to only and pending (body `{reason}`; the note stays pending under from's disposal, no auto-cancel) |
 | `/api/acl`, `/api/acl/{scope}` | GET / PUT·DELETE | **Super admin only** |
-| `/api/project-team`, `/api/project-team/{project}` | GET / PUT·DELETE | **Super admin only** (project-ownership mapping: PUT UPSERT body `{team}` returns the row DTO / DELETE idempotent 204; the target-resolution table for promote L2) |
+| `/api/project-team`, `/api/project-team/{project}` | GET / PUT·DELETE | **Super admin only** (project-ownership mapping: PUT UPSERT body `{team}` returns the row DTO / DELETE idempotent 204; the target-resolution table for promote L2; PUT carries the GitLab-style ceiling validation — a private target team with a more open project tier → 409, shape below) |
+| `/api/teams`, `/api/teams/{team}/members`, `/api/teams/{team}/members/{user}` | GET · GET / PUT·DELETE | **Super admin only** (403 face `teams`; team-root aggregation `{team, members, visibility}` — a missing tier row reads internal / member rows `{team, user, role, created_at, modified_at}` ascending / PUT body `{role}` UPSERT returns the row DTO — the first member implicitly creates the team / DELETE idempotent 204; audit `team.member_added` / `team.member_role_changed` / `team.member_removed`) |
+| `/api/scope-meta`, `/api/scope-meta/{scope}` | GET / PUT·DELETE | **Super admin only** (403 face `scope-meta`; visibility-tier rows `{scope, visibility}` ascending / PUT body `{visibility}` upserts and returns `{scope, visibility}` — ceiling-validated, violations 409 with details / DELETE drops the row = back to the default internal, the project side validated as a tier-change to internal, idempotent 204; audit `scope_meta.visibility_changed`) |
 | `/api/users`, `/api/users/{u}/…` | GET/POST · POST reset-token/disable/enable · DELETE | **Super admin only** (create/reset return the token once; the last super-admin row cannot be deleted — single-statement conditional) |
-| `/mcp` | POST | streamable-http MCP (multi-user mode super-admin direct connection only; not part of the `/api` REST surface, not counted in the 30 route entries — mounted by lib.rs `route_service`) |
+| `/mcp` | POST | streamable-http MCP (multi-user mode super-admin direct connection only; not part of the `/api` REST surface, not counted in the 35 route entries — mounted by lib.rs `route_service`) |
+
+**M48 ceiling 409 shape** — shared by all four ceiling write points (`PUT /api/scope-meta/{project:…}` tier change / `PUT /api/scope-meta/{team:…}` tightening / `PUT /api/project-team/{project}` attach / `DELETE /api/scope-meta/{project:…}` falling back to internal; the team side's DELETE is exempt — falling back to internal can never violate):
+
+```json
+HTTP/1.1 409 Conflict
+{
+  "error": "ceiling violation: project visibility must not exceed mapped team (spec §4)",
+  "violations": [ { "project": "<slug>", "team": "team:<name>" } ]
+}
+```
+
+The invariant: a mapped project's tier must not be more open than its team's (internal > private); the body lists each violating `(project, team)` pair; no cascade, no silent rewrite. Validation errors answer 400 `{"error": ...}`: a scope that is not a two-segment `team:<name>` / `project:<slug>` root (whitelist `^[a-z0-9][a-z0-9_-]{0,31}$`), `personal:*` (personal privacy sits outside the tier face), or a `visibility` / `role` value outside `private|internal` / `reader|writer|admin`.
 
 ## 2. Handoff-note channel and the transcripts narrow allowance
 
@@ -78,9 +92,9 @@ The provenance pointer family carried by `sources` (five prefixes; resolution pr
 
 **mem_search envelope exception note**: Under the MCP wire stability invariant (tool signatures/parameter shapes unchanged), the `mem_search` return envelope is a recorded, authorized exception (see [docs/frozen-contracts.md](frozen-contracts.md)) — tool names/parameter names/hits entry shape untouched; a top-level array cannot take additive keys, so legacy index-style consumers adapt via `.hits`.
 
-## 4. Web UI (zero JS, html_escape full coverage, 22 routes)
+## 4. Web UI (zero JS, html_escape full coverage, 26 routes)
 
-`/` (home), `/review` (review queue — includes promote low-confidence pending proposals + an "auto-approval (dream)" observation section), `/stats`, `/acl`, `/users` (account management, token shown once), `/project-team` (project-ownership management, 303 PRG), `/memories/{id}` (detail), `/graph` (SVG neighborhood page: seed centered with two rings radiating out, edge shading maps weight, clicking a node re-seeds — the seed itself is reader-gated) + `/ui/export` and `/ui/export/download` (super-admin gate, per-item semantics same source as the CLI) + 12 POST routes (edit/status/rollback/acl-set/acl-delete/users-create/users-reset-token/users-disable/users-enable/users-delete/project-team-set/project-team-delete) + `/login` (notice page — enters routing only when auth is enabled, not counted in ui::router's 22 entries). The top navigation of the admin entry points is visible to super admins only (with no auth the trusted state is on the same screen).
+`/` (home), `/review` (review queue — includes promote low-confidence pending proposals + an "auto-approval (dream)" observation section), `/stats`, `/acl`, `/users` (account management, token shown once), `/project-team` (project-ownership management, 303 PRG), `/teams` (team management — member roster + visibility-tier forms + ceiling-409 detail display, 303 PRG), `/memories/{id}` (detail), `/graph` (SVG neighborhood page: seed centered with two rings radiating out, edge shading maps weight, clicking a node re-seeds — the seed itself is reader-gated) + `/ui/export` and `/ui/export/download` (super-admin gate, per-item semantics same source as the CLI) + 15 POST routes (edit/status/rollback/acl-set/acl-delete/users-create/users-reset-token/users-disable/users-enable/users-delete/project-team-set/project-team-delete/teams-set/teams-delete/teams-meta) + `/login` (notice page — enters routing only when auth is enabled, not counted in ui::router's 26 entries). The top navigation of the admin entry points is visible to super admins only (with no auth the trusted state is on the same screen).
 
 ## 5. CLI (17 top-level subcommands + 3 config subcommands)
 
