@@ -301,6 +301,25 @@ impl Default for EntityGraphCfg {
     }
 }
 
+/// M49(spec §1)：服务角色。缺省 all = 单机/单实例现状零漂移；
+/// api = 无状态读扩容副本（不取守卫、不 spawn 三调度器）；
+/// worker = 调度器持有者（当前行为同 all，预留将来分化枚举空间）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServerRole {
+    #[default]
+    All,
+    Api,
+    Worker,
+}
+
+impl ServerRole {
+    /// 是否持守卫跑后台调度（advisory lock + dream/ingest/backup）。
+    pub fn runs_schedulers(self) -> bool {
+        !matches!(self, ServerRole::Api)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default)]
 pub struct ServerCfg {
@@ -309,6 +328,10 @@ pub struct ServerCfg {
     /// 成本，现状兼容）；`Some(非空)` = 全端点鉴权（REST `/api/*`、MCP
     /// `/mcp`、UI——见 [`crate::auth`]）。空串视为配置错误（启动报错）。
     pub auth_token: Option<String>,
+    /// 服务角色（M49，spec §1）：`"all"`（缺省，零漂移）| `"api"`（读扩
+    /// 容副本，不跑后台调度）| `"worker"`；`LINGTAI_ROLE` env 覆盖之
+    /// （优先级 env > toml，沿客户端 LINGTAI_URL 同序惯例）。
+    pub role: ServerRole,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -738,6 +761,7 @@ impl Default for ServerCfg {
         Self {
             bind: "0.0.0.0:8420".into(),
             auth_token: None,
+            role: ServerRole::All,
         }
     }
 }
@@ -1373,6 +1397,22 @@ fn wire_query_rewriter(lt: &Lingtai, cfg: &ServeConfig) {
     }
 }
 
+/// M49(spec §1)：LINGTAI_ROLE env 覆盖 toml（优先级 env > toml，沿客户端
+/// LINGTAI_URL 同序惯例）。非法值明确报错不静默（未知取值拒绝铁则）。
+fn apply_role_env_override(cfg: &mut ServeConfig, v: Option<&str>) -> anyhow::Result<()> {
+    let Some(v) = v else { return Ok(()) };
+    if v.is_empty() {
+        return Ok(());
+    }
+    cfg.server.role = match v {
+        "all" => ServerRole::All,
+        "api" => ServerRole::Api,
+        "worker" => ServerRole::Worker,
+        other => anyhow::bail!("LINGTAI_ROLE 取值非法：{other}（合法值 all / api / worker）"),
+    };
+    Ok(())
+}
+
 /// 启动服务：按 `[storage]` 工厂开门面（缺省 sqlite / postgres 显式，
 /// M3-4）→ 组装 router → `axum::serve`；后台 `tokio::spawn` 备份循环与
 /// dream 调度器（未配置 llm.chat 时 LLM 五级单次 warn 后跳过、衰减级
@@ -1382,7 +1422,8 @@ fn wire_query_rewriter(lt: &Lingtai, cfg: &ServeConfig) {
 /// 排空完成或超时后 `run` 返回，进程以退出码 0 结束。排空期内第二个
 /// SIGINT/SIGTERM → warn + 立即退出（M6-B3，见 [`shutdown_sequence`]
 /// ——冻结验收脚本只发一次信号，不受影响）。
-pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
+pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
+    apply_role_env_override(&mut cfg, std::env::var("LINGTAI_ROLE").ok().as_deref())?;
     if cfg.backup.strategy != "snapshot" {
         tracing::warn!(
             strategy = %cfg.backup.strategy,
@@ -1779,6 +1820,63 @@ mod tests {
              guard_probe_secs = 15\n",
         );
         assert_eq!(cfg.storage.postgres.guard_probe_secs, 15);
+    }
+
+    // —— M49(spec §1)：role 三值 + env 覆盖 ——
+
+    /// 缺省 all 零漂移：不带 role 键的 TOML 解析为 All。
+    #[test]
+    fn server_role_defaults_to_all() {
+        let cfg: ServeConfig = toml::from_str("").unwrap();
+        assert_eq!(cfg.server.role, ServerRole::All);
+    }
+
+    /// 三值解析（lowercase serde）。
+    #[test]
+    fn server_role_parses_three_values() {
+        for (s, r) in [
+            ("all", ServerRole::All),
+            ("api", ServerRole::Api),
+            ("worker", ServerRole::Worker),
+        ] {
+            let cfg: ServeConfig = toml::from_str(&format!("[server]\nrole = \"{s}\"\n")).unwrap();
+            assert_eq!(cfg.server.role, r);
+        }
+    }
+
+    /// 未知取值 serde 层直接拒绝（沿 RerankContext 先例，不静默回退）。
+    #[test]
+    fn server_role_unknown_rejected() {
+        let r: Result<ServeConfig, _> = toml::from_str("[server]\nrole = \"standby\"\n");
+        assert!(r.is_err());
+    }
+
+    /// 调度器归属：all/worker 持调度，api 不持。
+    #[test]
+    fn server_role_runs_schedulers_matrix() {
+        assert!(ServerRole::All.runs_schedulers());
+        assert!(ServerRole::Worker.runs_schedulers());
+        assert!(!ServerRole::Api.runs_schedulers());
+    }
+
+    /// env 覆盖优先级 env > toml（spec §1）；非法值明确报错；None/空串不覆盖。
+    #[test]
+    fn apply_role_env_override_matrix() {
+        let mut cfg = ServeConfig::default();
+        apply_role_env_override(&mut cfg, Some("api")).unwrap();
+        assert_eq!(cfg.server.role, ServerRole::Api);
+        // env > toml：toml 已写 worker，env api 覆盖之
+        let mut cfg: ServeConfig = toml::from_str("[server]\nrole = \"worker\"\n").unwrap();
+        apply_role_env_override(&mut cfg, Some("api")).unwrap();
+        assert_eq!(cfg.server.role, ServerRole::Api);
+        // None / 空串：不覆盖
+        let mut cfg: ServeConfig = toml::from_str("[server]\nrole = \"worker\"\n").unwrap();
+        apply_role_env_override(&mut cfg, None).unwrap();
+        apply_role_env_override(&mut cfg, Some("")).unwrap();
+        assert_eq!(cfg.server.role, ServerRole::Worker);
+        // 非法值
+        let mut cfg = ServeConfig::default();
+        assert!(apply_role_env_override(&mut cfg, Some("nope")).is_err());
     }
 
     /// 未知 bm25_backend → 工厂启动报错（不静默回退；dsn 给假值即可——
