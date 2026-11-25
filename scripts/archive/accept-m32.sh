@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+#〔R-SCRPT-2 2026-11-25 用户裁定二轮精简：归档至 scripts/archive/（cargo e2e 覆盖充分面退出日常验证，内容零改动仅 cd 基准上移；复跑直接 bash 本路径）〕
 # LingTai M32 验收：组织批——encode 产侧项目打标（spec 2026-11-21-memory-
 # tier-alignment-and-autoapproval §A1-2 三段子 scope）+ 团队画像（§A2
 # team owner 归纳）+ gen 项目分组冒烟（§A1-3）。
@@ -36,7 +37,7 @@
 # §0 工具链门禁（沿 accept-m5/m9/m30）：fmt --check 与 clippy -D warnings
 #       先于功能段跑——风格/静态告警不清零，后面的功能验收没有意义。
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 BIN="$PWD/target/debug/lingtai"
 WORK=$(mktemp -d)
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+#〔R-SCRPT-2 2026-11-25 用户裁定二轮精简：归档至 scripts/archive/（cargo e2e 覆盖充分面退出日常验证，内容零改动仅 cd 基准上移；复跑直接 bash 本路径）〕
 # LingTai M44 验收：晋升级 promote_pass（L1 personal→project 晋升 + L2
 # project→team 泛化，spec 2026-11-23-lingtai-m44-project-promotion Part C，
 # R-M44-2/3/4/6/7）+ 管理面三件（/api/acl、/api/project-team、/project-team
@@ -56,7 +57,7 @@
 #       -D warnings 先于功能段跑——风格/静态告警不清零，后面的功能验收
 #       没有意义。
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 BIN="$PWD/target/debug/lingtai"
 WORK=$(mktemp -d)
 

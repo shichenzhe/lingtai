@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+#〔R-SCRPT-2 2026-11-25 用户裁定二轮精简：归档至 scripts/archive/（cargo e2e 覆盖充分面退出日常验证，内容零改动仅 cd 基准上移；复跑直接 bash 本路径）〕
 # LingTai M2 验收：对应 spec §10 M2 标准（Task 11）。
 # 四段全绿输出 ALL PASS、退出码 0；任一失败立即退出且信息带段落名。
 #   1) T+1 管道      python3 假 LLM stub（R-M2-13）+ dream 调度（schedule_secs=1）：

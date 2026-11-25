@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+#〔R-SCRPT-2 2026-11-25 用户裁定二轮精简：归档至 scripts/archive/（cargo e2e 覆盖充分面退出日常验证，内容零改动仅 cd 基准上移；复跑直接 bash 本路径）〕
 # LingTai M5 验收：检索加权 + dream 升级/归并两级（Task 4；裁定 R-M5-8：四段
 # sqlite 单后端即可——双后端等价已由 accept-m3 锁定，不设 PG 段）。
 # 四段全绿输出 ALL PASS、退出码 0；任一失败立即退出且信息带段落名。

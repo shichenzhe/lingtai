@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+#〔R-SCRPT-2 2026-11-25 用户裁定二轮精简：归档至 scripts/archive/（cargo e2e 覆盖充分面退出日常验证，内容零改动仅 cd 基准上移；复跑直接 bash 本路径）〕
 # LingTai M31 验收：T0 原文回溯——REST GET /api/transcripts/:id 双语义端点
 # + MCP mem_source 五件套（spec 2026-11-21-memory-tier-alignment-and-autoapproval
 # §A4 / 主 spec §12.27，R-M31-1..6）。
@@ -40,7 +41,7 @@
 # §0 工具链门禁（沿 accept-m5/m9/m30）：fmt --check 与 clippy -D warnings
 #       先于功能段跑——风格/静态告警不清零，后面的功能验收没有意义。
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 BIN="$PWD/target/debug/lingtai"
 WORK=$(mktemp -d)
 

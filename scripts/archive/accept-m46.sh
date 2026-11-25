@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+#〔R-SCRPT-2 2026-11-25 用户裁定二轮精简：归档至 scripts/archive/（cargo e2e 覆盖充分面退出日常验证，内容零改动仅 cd 基准上移；复跑直接 bash 本路径）〕
 # LingTai M46 验收：交接单（handoffs）端到端——跨用户全链 + 状态机/越权
 # 对照 + 同人两例与 gen --machine 注入路由 + 零漂移对照（spec handoffs /
 # §5，Task 1-6 已落的 REST/CLI 面）。五段全绿输出 ALL PASS、退出码 0；
@@ -37,7 +38,7 @@
 # 指针形态沿 accept-m31：capture 恒 204 无体，行 id 经 sqlite 白盒直查，
 # 新格式指针哈希 = FNV-1a 64（python 复算并以标准向量自证）。
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 BIN="$PWD/target/debug/lingtai"
 WORK=$(mktemp -d)
 

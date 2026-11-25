@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+#〔R-SCRPT-2 2026-11-25 用户裁定二轮精简：归档至 scripts/archive/（cargo e2e 覆盖充分面退出日常验证，内容零改动仅 cd 基准上移；复跑直接 bash 本路径）〕
 # LingTai M1 验收：对应 spec §10 M1 标准（Task 10）。
 # 四段全绿输出 ALL PASS、退出码 0；任一失败立即退出且信息带段落名。
 #   1) 双客户端共享        serve 起库 → A 机 save → A/B 机（不同 cwd）search + /api/index + UI 两页

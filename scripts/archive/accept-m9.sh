@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+#〔R-SCRPT-2 2026-11-25 用户裁定二轮精简：归档至 scripts/archive/（cargo e2e 覆盖充分面退出日常验证，内容零改动仅 cd 基准上移；复跑直接 bash 本路径）〕
 # LingTai M9 验收：多用户治理全链（身份 + scope ACL + 直挂 /mcp 硬化）。
 # 五段全绿输出 ALL PASS、退出码 0；任一失败立即退出且信息带段落名。
 # sqlite 单后端（沿 R-M5-8/R-M7/R-M8 裁定口径：双后端等价已由 accept-m3

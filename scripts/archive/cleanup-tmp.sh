@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+#〔R-SCRPT-2 2026-11-25 用户裁定二轮精简：归档至 scripts/archive/（cargo e2e 覆盖充分面退出日常验证，内容零改动仅 cd 基准上移；复跑直接 bash 本路径）〕
 # LingTai: 列出 / 清理 TMPDIR 与 /tmp 中的验收冒烟残留目录（M8-T3 建立；
 # M8-T4 按 T3 评审 P2-1/P2-2/P3-3/P3-5 + Minor-1 硬化）。
 #

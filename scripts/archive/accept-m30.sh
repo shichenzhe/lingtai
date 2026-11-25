@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+#〔R-SCRPT-2 2026-11-25 用户裁定二轮精简：归档至 scripts/archive/（cargo e2e 覆盖充分面退出日常验证，内容零改动仅 cd 基准上移；复跑直接 bash 本路径）〕
 # LingTai M30 验收：四管道自动批准 + audit 三分支仲裁 + /review 观测面
 # （spec 2026-11-21-memory-tier-alignment-and-autoapproval Part B，R-M30-1..12）。
 # 五段全绿输出 ALL PASS、退出码 0；任一失败立即退出且信息带段落名。
@@ -41,7 +42,7 @@
 # §0 工具链门禁（沿 accept-m5/m9）：fmt --check 与 clippy -D warnings
 #       先于功能段跑——风格/静态告警不清零，后面的功能验收没有意义。
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 BIN="$PWD/target/debug/lingtai"
 WORK=$(mktemp -d)
 
