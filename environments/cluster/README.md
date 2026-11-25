@@ -46,9 +46,9 @@ docker compose -f environments/cluster/docker-compose.yml down
 先 api 逐个替换,worker 最后:
 
 ```bash
-docker compose up -d --no-deps --build lingtai-api-1
-docker compose up -d --no-deps --build lingtai-api-2
-docker compose up -d --no-deps --build lingtai-worker
+docker compose -f environments/cluster/docker-compose.yml up -d --no-deps --build lingtai-api-1
+docker compose -f environments/cluster/docker-compose.yml up -d --no-deps --build lingtai-api-2
+docker compose -f environments/cluster/docker-compose.yml up -d --no-deps --build lingtai-worker
 ```
 
 worker 持单写者守卫锁,先动 api 保持读扩容面在线,worker 收尾换版。

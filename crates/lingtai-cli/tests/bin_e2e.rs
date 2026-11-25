@@ -665,6 +665,28 @@ async fn cluster_roles_two_process_e2e() {
         "api 检索应命中 ② 写入的记忆 {id}：{hits}"
     );
 
+    // spec §6 矩阵收口：api 副本 /api/stats dream 段恒五键（accept-m7
+    // 冻结口径 encode/audit/upgrade/merge/decay；api 只读共享库——键形
+    // 不变，该级未跑过则值为 null，worker 停不停都该齐）
+    let stats: serde_json::Value = reqwest::get(format!("http://127.0.0.1:{api_port}/api/stats"))
+        .await
+        .expect("worker 停后 api 应继续服务 /api/stats")
+        .json()
+        .await
+        .expect("/api/stats 应返回 JSON");
+    let mut dream_keys: Vec<&str> = stats["dream"]
+        .as_object()
+        .expect("/api/stats dream 段应为对象")
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
+    dream_keys.sort_unstable();
+    assert_eq!(
+        dream_keys,
+        vec!["audit", "decay", "encode", "merge", "upgrade"],
+        "dream 段恒五键（accept-m7 冻结口径）：{stats}"
+    );
+
     // 清理：api 进程 + 连接池 + 临时库（DROP FORCE 掐断残余连接；临时目录
     // 由 tempdir Drop 自动回收）
     let _ = api.0.kill().await;
