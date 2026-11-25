@@ -113,13 +113,14 @@ OR NOT EXISTS (SELECT 1 FROM scope_meta m
 
 **不变式**:经 `project_team` 映射的 project 档位 **≤** 所属 team 档位(开放度偏序 internal > private,即 project 不得比团队更开放)。
 
-**三个收口点**(全部 serve 写入面收口,校验是 HTTP 写入面的口径——与 valid_project 同惯例,backend.rs:77;违规 **409** + 响应体列违例明细,**不级联、不静默改写**):
+**四个收口点**(全部 serve 写入面收口,校验是 HTTP 写入面的口径——与 valid_project 同惯例,backend.rs:77;违规 **409** + 响应体列违例明细,**不级联、不静默改写**):
 
 | # | 写入 | 校验 |
 |---|---|---|
 | 1 | `PUT /api/scope-meta/project:x` 调档 | 查 `project_team:x` 映射的 team;目标档位比 team 更开放 → 409(点名映射) |
 | 2 | `PUT /api/scope-meta/team:eng` 收紧 private | 反查映射到 `team:eng` 的 project;存在更开放(internal)行 → 409(列须先收紧清单) |
 | 3 | `PUT /api/project-team/{project}` 挂新映射(api.rs:2630) | 目标 team private 且该 project 档位更开放 → 409 |
+| 4 | `DELETE /api/scope-meta/project:x`(回缺省 internal) | 视同调档 internal 校验——删除使库面回落缺省,同为可能破坏不变式的写入点(2026-11-25 控制器裁定补立,R-M48-4 收口完整性) |
 
 **边界**:无映射 project 无天花板自由设档;personal:* 拒设(400);显式 ACL 行 > 档位(有意授权保留开缝,fail-closed 例外语义不变);**信息流单调性**:promote 链上 internal → private 是收紧方向恒合法,倒挂态从根上不可出现。成本:两张小表 PK/索引直达,单请求内完成,无新缓存。
 
