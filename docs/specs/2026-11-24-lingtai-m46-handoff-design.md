@@ -3,7 +3,7 @@
 **状态**：已落地（2026-11-25 合并 main 0283fc7；实施期修正：迁移号 v12→v13）
 **日期**：2026-11-24
 **适用范围**：lingtai（跨 crate：core/serve/cli）
-**前置阅读**：design.md §3（数据模型）、§4（scope/ACL）、§11（服务接口）、§17（冻结契约）
+**前置阅读**：../architecture.md §3（数据模型）、§4（scope/ACL）、../api.md（服务接口）、../frozen-contracts.md（冻结契约）——design.md 已于 2026-11-25 拆分为 docs/ 板块
 
 ---
 

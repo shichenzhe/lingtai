@@ -6,7 +6,7 @@
 
 | 文件 | 主题 | 状态 |
 |---|---|---|
-| `2026-11-15-agent-memory-hub-design.md` | **主 spec**：M1-M29 记忆中枢主体设计 + §12 逐里程碑修订账（M30-M47 续记） | 已落地；现行方案以 design.md 为全景，本文件为条款细节权威 |
+| `2026-11-15-agent-memory-hub-design.md` | **主 spec**：M1-M29 记忆中枢主体设计 + §12 逐里程碑修订账（M30-M47 续记） | 已落地；现行方案以 docs/architecture.md 为全景，本文件为条款细节权威 |
 | `2026-11-21-memory-tier-alignment-and-autoapproval.md` | T0-T3 记忆分层对齐 + 自动批准政策（M30-M32 批次权威） | 已履行关闭 |
 | `2026-11-24-lingtai-m46-handoff-design.md` | 跨用户会话交接通道（handoffs 表 / 8 端点 / transcripts 窄放行 / gen 注入；实施期修正迁移号 v12→v13） | 已落地（2026-11-25 合并 main 0283fc7） |
 | `2026-11-24-lingtai-m47-entity-graph-design.md` | 实体图谱（entities/entity_relations v14 + entity pass + mem_search 包络） | 已落地（2026-11-24 合并 main db538a7） |
