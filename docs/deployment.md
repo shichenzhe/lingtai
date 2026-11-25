@@ -4,11 +4,23 @@
 
 ## 1. 备份与灾备
 
-- **备份**：`[backup] strategy="snapshot" interval_secs=300 keep=24`——SQLite 文件快照滚动保留；PG 走 `pg_dump -Fc`（密码经 **PGPASSWORD env** 不进 argv；pg_dump 路径可经 PG_DUMP_BIN 覆盖；缺失启动 warn）。**pg_search 形态灾备**：dump 产物内嵌 bm25 索引 DDL 与扩展项——恢复目标库必须具备 pg_search ≥ 0.25 + `shared_preload_libraries='pg_search'`（否则 restore 建索引处硬失败，正确拦下"恢复到跑不了 BM25 的库"）；paradedb 镜像全新库 restore 的 `schema "paradedb" already exists` 为已知良性 ignore。恢复链路有验收冒烟（accept-m3 段 B：dump → 全新库 restore → connect → bm25 命中；脚本体系见 [testing.md](testing.md)）。
+- **备份**：`[backup] strategy="snapshot" interval_secs=300 keep=24`——SQLite 文件快照滚动保留；PG 走 `pg_dump -Fc`（密码经 **PGPASSWORD env** 不进 argv；pg_dump 路径可经 PG_DUMP_BIN 覆盖；缺失启动 warn）。快照两后端同走**临时名 + rename 原子写**（强退/断电至多留 `.tmp` 残留——正式名要么完整要么不在）。**pg_search 形态灾备**：dump 产物内嵌 bm25 索引 DDL 与扩展项——恢复目标库必须具备 pg_search ≥ 0.25 + `shared_preload_libraries='pg_search'`（否则 restore 建索引处硬失败，正确拦下"恢复到跑不了 BM25 的库"）；paradedb 镜像全新库 restore 的 `schema "paradedb" already exists` 为已知良性 ignore。恢复链路有验收冒烟（accept-m3 段 B：dump → 全新库 restore → connect → bm25 命中；脚本体系见 [testing.md](testing.md)）。
 
 ## 2. PostgreSQL 三件套部署
 
 - **PG 三件套部署**：三形态——paradedb 官方镜像（自带 pg_search+pgvector+preload）/ 既有 PG 装 deb/rpm/pkg（PG15+，`shared_preload_libraries='pg_search'` 必需）/ 托管 PG 无法 preload → `bm25_backend="tantivy"` 逃生舱。connect 教义：`CREATE EXTENSION IF NOT EXISTS pg_search` + extversion ≥ 0.25 代际门（R-M16-6）+ v9 索引自愈。部署形态全景见本文 §7；团队模板 `config.server.example.toml` 的键位说明见 [configuration.md](configuration.md)。
+
+最小 PG 配置（dsn 缺失 / 连不上启动**明确报错，绝不回退 sqlite**）：
+
+```toml
+[storage]
+backend = "postgres"
+data_dir = "./data"            # pg_search 模式下仅承载快照目录
+
+[storage.postgres]
+dsn = "postgresql://user:pass@host:5432/lingtai"
+max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显式逃生舱
+```
 
 ## 3. 图引擎适配层（GraphBackend）
 
@@ -32,7 +44,7 @@
 
 **形态 A 单机**：`lingtai serve`（sqlite）+ Claude Code hooks 指本机（接入物见 [integrations.md](integrations.md)）；`lingtai local` 8421 网关可选。
 
-**形态 B 团队**：服务器 PG 三件套（事实表 + pgvector + pg_search——paradedb 镜像 / deb+rpm+pkg + preload / 托管 PG 走 tantivy 逃生舱，见本文 §2），`config.server.example.toml` 模板；成员配 `~/.lingtai/config.toml`（server_url+token）+ watch 同步（见 [integrations.md](integrations.md)）；管理员用 UI 审核/ACL。同一 PG 库只跑一个 serve 实例（session advisory lock 启动强制，第二实例明确报错退出——见本文 §4 单写者守卫）。
+**形态 B 团队**：服务器 PG 三件套（事实表 + pgvector + pg_search——paradedb 镜像 / deb+rpm+pkg + preload / 托管 PG 走 tantivy 逃生舱，见本文 §2），`config.server.example.toml` 模板；成员配 `~/.lingtai/config.toml`（server_url+token）+ watch 同步（见 [integrations.md](integrations.md)）；管理员用 UI 审核/ACL。同一 PG 库只跑一个 serve 实例（session advisory lock 启动强制，第二实例明确报错退出——见本文 §4 单写者守卫）。多团队 runbook 按序：建号 → 成员持本人 token 走 local 网关 → 开门禁（`[governance] require_approval`）→ 落 ACL → project-team 映射。
 
 ## 8. 待人工验收清单
 

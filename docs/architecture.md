@@ -330,7 +330,7 @@ query ──┬─> BM25 分路（单一接线点 Lingtai::bm25_channel）──
 - **over-fetch CAP** = `min(200, max(recall, 3×limit))`（recall = 两路召回槽位，`[search] hybrid_recall` 缺省 30；无过滤分支裸槽位）：scope/时间过滤在途时两路扩窗，过滤在融合前做，截断语义与 M10 教义一致。
 - 降级：无 `[llm.embedding]` → 纯 BM25（图路无种子同步关）；无 reranker → 不精排；向量维度须与模型一致（`dims` 缺省 1024）。
 - **explain**：`/api/search?explain=1` 每条命中附 `{bm25_rank?, vec_rank?, graph_rank?, rrf, recency_boost?, confidence_w, final}`（降级路缺哪路字段就缺失；恒等式测试锁定）。REST-only 可选参数。
-- **检索图路**：`[search] graph_weight` 缺省 0 = 图路段整体短路；**值仅开关语义——>0 即开，值不缩放贡献**（连续缩放无 eval 证据，M12 教训）。开启时对命中集取 1 跳邻居（`edges_for` 递归 CTE 下推，双后端等价），按「最高 ranked 端点 rank+1」派生 rank 排成第三路叠加（已在两路召回中者分数累加不重复占槽）；**浮现 fail-closed**——邻居须过行级 ACL + 时间谓词 + 候选在场。**边级门槛**：`[search] edge_weight_floor`（缺省 0.0 = 不过滤）与 `graph_weight` 两门串联——过滤链**首道**淘汰 weight < floor 的边；值域 [0,1]，> 1 合法 = 图路等价全关；纯门不缩放。边表空 = 等价关闭；纯 BM25 降级路无图路。explain additive `graph_rank`。边由 dream link pass 生产——收益正读数依赖先产边（运维：先 embed backfill 再开图路）。
+- **检索图路**：`[search] graph_weight` 缺省 0 = 图路段整体短路（synth-zh-100 图路开臂实测**负收益**——r@5 0.835→0.740，knn 自举边在合成语料上是噪声放大器；缺省关由此实证背书，台账 SDD M26）；**值仅开关语义——>0 即开，值不缩放贡献**（连续缩放无 eval 证据，M12 教训）。开启时对命中集取 1 跳邻居（`edges_for` 递归 CTE 下推，双后端等价），按「最高 ranked 端点 rank+1」派生 rank 排成第三路叠加（已在两路召回中者分数累加不重复占槽）；**浮现 fail-closed**——邻居须过行级 ACL + 时间谓词 + 候选在场。**边级门槛**：`[search] edge_weight_floor`（缺省 0.0 = 不过滤）与 `graph_weight` 两门串联——过滤链**首道**淘汰 weight < floor 的边；值域 [0,1]，> 1 合法 = 图路等价全关；纯门不缩放。边表空 = 等价关闭；纯 BM25 降级路无图路。explain additive `graph_rank`。边由 dream link pass 生产——收益正读数依赖先产边（运维：先 embed backfill 再开图路）。
 - **type 路由权重（M36）**：`[search.type_weights]` 五 type 显式键（缺省无子表 = identity 全 1 零漂移），混合排序段（rerank 前）逐行乘 w_type——精排窗按加权序取，精排语义相关性不被 type 扭曲；0/≤0/NaN/inf/非法 type 名 TOML 解析即拒。评测臂经 `LINGTAI_EVAL_EXTRA_TOML` 显式开。
 
 ### 6.2 参数与校准缺省

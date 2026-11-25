@@ -4,11 +4,11 @@
 
 ## 1. watch 同步
 
-- **watch**：定时 pull（`/api/memories?status=active`，分页）+ push（upsert-by-source，mtime 仲裁：服务器较新 → `skipped_stale` 跳过）；**初始对齐 pull-then-push**（防旧本地覆盖新服务器）；auto memory 目录文件事件防抖触发 push / 定时 pull。命中 require_approval 时 push 落 pending（写入治理见 [architecture.md](architecture.md)）。配置 `shared_cache_dir` 后顺带刷 OKF 共享树。
+- **watch**：定时 pull（`/api/memories?status=active`，分页）+ push（upsert-by-source，mtime 仲裁：服务器较新 → `skipped_stale` 跳过）；**初始对齐 pull-then-push**（防旧本地覆盖新服务器）；auto memory 目录文件事件防抖触发 push / 定时 pull；**删除不传播**（Remove 事件跳过——文件删除只发生在本地）。命中 require_approval 时 push 落 pending（写入治理见 [architecture.md](architecture.md)）。配置 `shared_cache_dir` 后顺带刷 OKF 共享树。
 
 ## 2. 离线共享缓存（`lingtai pull`）
 
-- **离线共享缓存（`lingtai pull`）**：从 serve 拉共享记忆 OKF 文件树落 `shared_cache_dir`（MEMORY.md / profile.md / manifest.toml；原子落盘 + manifest），断网时本地树兜底检索。
+- **离线共享缓存（`lingtai pull`）**：从 serve 拉共享记忆 OKF 文件树落 `shared_cache_dir`（MEMORY.md / profile.md / manifest.toml；原子落盘 + manifest），断网时本地树兜底检索。**快照视图语义**（服务端消失本地随之消失）；**非空且无 manifest 的目录拒绝覆盖**（防误删用户文件）。
 
 ## 3. 多 Agent 会话采集（`lingtai-ingest`）
 
@@ -17,15 +17,23 @@
   - serve `ingest_sched`：增量调度（`[ingest]` agents/interval_secs=300/quiet_secs=120；`agents` 空 = 不 spawn；水位复用 dream_state `ingest:<agent>:<path>` 键；事件 `ingest.scan`）；
   - session-end hook：Claude Code 会话结束上报（见本文 §4）。
 
+  各家 adapter 带实测**默认扫描根**（`default_roots()`，缺省用存在者；全缺时 `import` 报错列出默认根，用 `--path <root>` 指定）；SQLite 形态源一律**只读打开**（缺表/缺库 = 空扫描非错误）。
+
 ## 4. Claude Code 接入物（`integrations/claude-code/`）
 
 目录实况：`hooks/`（三脚本）+ `settings.example.json` + `CLAUDE-memory.md`。
 
+**三步接入**（接入手册权威即本节；MCP wire 全貌见 [docs/api.md](api.md)）：
+
+1. **MCP**：把 `settings.example.json` 的 `mcpServers.lingtai` 复制进项目（或 `~/.claude/settings.json`）；`env.LINGTAI_URL` 指向 serve 地址。
+2. **Hooks**：把 settings 模板三处 hook 命令中的 `/path/to` 替换为本仓库实际路径；可选 env 见下方各脚本行（`LINGTAI_USER` / `LINGTAI_URL` / `LINGTAI_TOKEN`）。
+3. **记忆规范**：把 `CLAUDE-memory.md` 并入项目 `CLAUDE.md`——先检索后回答、semantic 需两个独立场景验证等铁则见 §4.3。
+
 ### 4.1 hooks 三脚本
 
-- **`hooks/session-start.sh`**：拉 gen（agents-md，含交接单注入段）注入会话起点（`--machine`/`--agent` 同源上报）；LINGTAI_USER 定 scope。
-- **`hooks/session-end.sh`**：上报 transcripts（SessionEnd → capture）。
-- **`hooks/precompact.sh`**：明文 stdout 输出压缩前上下文提示（**Claude Code PreCompact 契约**：不支持 additionalContext；`{` 开头输出会被 JSON 解析无回退——故恒明文）；自截断 120 行 / 9500 字符（10k 限制内）。
+- **`hooks/session-start.sh`**：注入 `lingtai index` 记忆索引（≤200 行目录视图，细节由 Agent 经 MCP 按需深读）；`LINGTAI_USER` 定 scope（缺省 `personal:default`）；lingtai 缺失 / 失败 / 空索引均静默退出 0，绝不阻塞会话。
+- **`hooks/session-end.sh`**：读 stdin JSON 的 `transcript_path` / `session_id`，经 curl 直连 `POST /api/capture` 归档底账（不走 CLI——`LINGTAI_URL` 上报地址、`LINGTAI_TOKEN` 显式带凭证，serve 未开鉴权则不注入）。
+- **`hooks/precompact.sh`**：明文 stdout 输出压缩前上下文提示（**Claude Code PreCompact 契约**：不支持 additionalContext；`{` 开头输出会被 JSON 解析无回退——故恒明文；官方每 hook 注入上限 **10000 字符**，超限保留前 10k + 追加官方截断标记）；自截断 120 行 / 9500 字符（留官方计法余量）；lingtai 缺失 / 失败 / 空索引静默退出 0，绝不阻塞压缩（R-M7-4）。
 
 ### 4.2 settings 模板（`settings.example.json`）
 
@@ -34,7 +42,7 @@
 
 ### 4.3 记忆规范（`CLAUDE-memory.md`）
 
-随 gen 注入 / 会话引用的使用规范（按文件现行内容）：
+并入项目 `CLAUDE.md` 的 Agent 使用规范（按文件现行内容）：
 
 - 会话启动检索：直接 `mem_search` 全类型混合检索（M36 终局裁定 A3-1 type 路由判负，不按 type 分轮；配置 reranker 时命中自动重排，episodic 与 semantic 同池参与）；需要过程细节/出处时 `mem_source` 顺指针下钻——semantic 的 `lt:e:` 条目到情景原件（可再下钻），episodic 的 `lt:t:` 条目到 transcript 原文。
 - 涉及既往工作/偏好/教训的问题，先 `mem_search` 检索再回答；用户说"记住这条 / 以后都这样"时调 `mem_add`（type 按 episodic=单次事件、procedural=固定流程、semantic=已验证规律选择；未经两个独立场景验证不得标 semantic）。

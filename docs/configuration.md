@@ -15,6 +15,15 @@
 | `server.auth_token` | 无 | bootstrap 超管（可选；users 表多用户的管理通道） |
 | `[auth]`（任意形态，含空段） | — | **已移除（M15）**：出现即启动报错附迁移指引；账号走 users 表 |
 
+最小定制示例（完整注释字典见冻结的 `config.example.toml`——该文件零生效键）：
+
+```toml
+[server]
+bind = "0.0.0.0:8420"
+# auth_token = "<长随机串>"   # Token 鉴权：缺省不写 = 关闭；写入非空值 = 开启（bootstrap 超管通道）
+#                             # 生成建议 openssl rand -hex 32；多用户账号由超管经 POST /api/users 建号入库
+```
+
 ## 2. 存储（[storage] / [storage.postgres] / [storage.graph]）
 
 | 节.键 | 缺省 | 说明 |

@@ -1,6 +1,6 @@
 # 服务接口全景（api）
 
-本文是 lingtai 对外接口的**全景参考**：REST 路由表、MCP 工具、Web UI 路由与 CLI 子命令。架构背景（五层拓扑、数据模型、写入治理）见 [docs/architecture.md](architecture.md)；CLI 子命令的详细用法与接入手册见 [README.md](../README.md)；MCP wire 的扩展授权口径见 [docs/frozen-contracts.md](frozen-contracts.md)。
+本文是 lingtai 对外接口的**全景参考**：REST 路由表、MCP 工具、Web UI 路由与 CLI 子命令。架构背景（五层拓扑、数据模型、写入治理）见 [docs/architecture.md](architecture.md)；接入手册见 [docs/integrations.md](integrations.md)；CLI 参数细节即本文 §5；MCP wire 的扩展授权口径见 [docs/frozen-contracts.md](frozen-contracts.md)。
 
 **接口契约地位**：权限矩阵与错误码语义（401/403/404/409/422 严格区分——401 未认证 / 403 越权 / 404 存在性不泄露 / 409 状态机冲突 / 422 请求体不合法）是接口契约，逐行如下表，不得凭记忆改写。
 
@@ -62,6 +62,18 @@ EXISTS (SELECT 1 FROM handoffs h
 
 stdio（DirectBackend 进程内直调 core）与 http（RestBackend→REST，被 REST 全部治理语义覆盖）双传输同工具面；指针解析原语单点在 core `tpointer`。实体图谱查询侧起步用关键词/规范化名子串匹配（LLM 抽查询实体递延）；**不做**图路加权重排、结果集注入、兜底触发——graph_hits 是独立上下文块，怎么用由消费方决定（避开 M21 死因：图信号与向量信号同排序冗余竞争）。
 
+`sources` 携带的溯源指针族（五前缀；解析原语在 core `tpointer`）：
+
+| 指针 | 指向 | 产侧 |
+|---|---|---|
+| `lt:t:<machine>:<session_id>:<hash16>` | transcript 原文行（T0；内容寻址） | capture 上传 |
+| `lt:e:<id>` | 升格簇的 episodic 原件 | dream upgrade |
+| `lt:file:<相对路径>` | watch 同步的源文件 | watch push |
+| `lt:profile:<user>` | 画像件的聚合输入库 | dream profile |
+| `lt:promote:<原id>` / `lt:generalize:<原id>` | 晋升/泛化的原件 | dream promote（M44） |
+
+`mem_source` / `GET /api/transcripts/{id}` 消费 `lt:t:`；记忆指针族按 id 回表仅认 `lt:e:` / `lt:promote:` / `lt:generalize:` 三前缀（archived 放行、不递归）——`lt:file:` / `lt:profile:` 只作 sources 数据面，不经指针解析回表。
+
 **M47 包络破例注记**：MCP wire 稳定铁则（工具签名/参数形状不变）下，`mem_search` 返回包络是已记档的授权破例（R-M47-6，见 [docs/frozen-contracts.md](frozen-contracts.md)）——工具名/参数名/hits 条目形状不动，数组顶层无法 additive 挂键，旧索引式消费者按 `.hits` 适配。
 
 ## 4. Web UI（零 JS，html_escape 全覆盖，22 路由）
@@ -70,24 +82,24 @@ stdio（DirectBackend 进程内直调 core）与 http（RestBackend→REST，被
 
 ## 5. CLI（15 顶层子命令 + config 3 子命令）
 
-详细用法（各子命令旗标、示例、输出形态）见 [README.md](../README.md) 的 CLI 参考节；此处仅全景速查：
+二进制 `lingtai`（`crates/lingtai-cli`）。全局选项：`-l/--log-level <error|warn|info|debug|trace>`（缺省 warn——日志走 stderr，stdout 是数据通道）与 `--config <PATH>`（客户端配置路径覆盖；serve/local 另带同名 `--config` 且语义不同——serve 是服务端 TOML、local 是网关客户端配置，以子命令为准）。
 
 | 子命令 | 职责 / 关键旗标 |
 |---|---|
-| `serve` | REST + MCP(http) + Web UI 服务端 |
-| `local` | 每台机器的 stdio MCP 网关（8421 反代 serve） |
-| `save` | 写入记忆（恒 pending 待审） |
-| `search` | 检索（表格/CSV/JSON 三态输出） |
-| `get` | 按 id 读记忆 |
-| `index` | 索引视图 |
-| `export` | Markdown 导出（`--with-transcripts` 追加 T0 原文） |
-| `gen` | 生成物（`--project`/`--machine`/`--agent`；语义见 [docs/architecture.md](architecture.md) 生成物节） |
-| `config` | 子命令 `init` 建骨架 / `show` 查看 / `set` 设 server_url·gateway_bind… |
-| `doctor` | 连通性自检：REST /api/index + MCP /mcp initialize，失败退出码 1 |
-| `embed` | 向量回填（`--batch` 缺省 32） |
-| `import` | Agent session 历史导入（--path/--since/--limit/--dry-run） |
-| `pull` | 共享记忆 OKF 文件树拉取——离线检索兜底（`--out` 缺省 `[client] shared_cache_dir` → `~/.lingtai/shared-cache`） |
-| `watch` | 跨机双向同步 |
-| `eval` | 检索质量评测（全套旗标，见 [docs/testing.md](testing.md)） |
+| `serve` | 启动 REST / MCP(http) / Web UI 服务端（`--config` 为服务端 TOML；缺省 bind `0.0.0.0:8420`、`./data`） |
+| `local` | 每台机器的 stdio MCP 网关 + `/mcp` http 反代（缺省 `127.0.0.1:8421`），统一转发 serve |
+| `save <TEXT>` | 写入记忆（恒 pending 待审；`--type` / `--title` / `--scope` / `--tags`；成功时末行打印 ULID） |
+| `search <QUERY>` | 检索（`--type` / `--scope` / `--limit` 缺省 20 / `--csv` / `--json`；默认表格输出含 id 列） |
+| `get <ID>` | 按 ULID 读单条记忆，打印 JSON；未命中退出码 1 |
+| `index` | 打印 scope 索引视图（MEMORY.md 列表文本；`--scope` 缺省 `personal:default`、`--max-lines` 缺省 200） |
+| `export` | Markdown 逃生舱：直连数据目录导出、不走 REST（sqlite 专属——PG 逃生舱 = pg_dump；`--with-transcripts` 追加 T0 原文） |
+| `gen` | 生成物：`--target agents-md \| cursor-rules` 必填（语义见 [docs/architecture.md](architecture.md) 生成物节）；`--project` / `--machine` / `--agent` 注入路由 |
+| `config` | 客户端配置管理：`init` 建骨架 / `show` 查看 / `set <KEY> <VALUE>`（auth_token 展示尾 4 位脱敏） |
+| `doctor` | 连通性自检：REST /api/index + MCP /mcp initialize 握手，任一失败退出码 1 |
+| `embed` | 向量回填（REST 调 `POST /api/admin/embed-backfill`，服务端持有 embedder；幂等；`--batch` 缺省 32） |
+| `import <AGENT>` | Agent session 历史导入（`--path` / `--since` / `--limit` / `--dry-run`；幂等可重放，走 `POST /api/capture`；支持矩阵见 [docs/integrations.md](integrations.md)） |
+| `pull` | 共享记忆 OKF 文件树拉取——离线检索兜底（快照视图语义；`--out` 缺省 `[client] shared_cache_dir` → `~/.lingtai/shared-cache`） |
+| `watch` | auto memory 目录跨机双向同步（`--dir` / `--debounce-ms` 缺省 2000 / `--pull-secs` 缺省 30；启动先 pull 后 push） |
+| `eval` | 检索质量评测（自起临时 serve 不碰真实库；recall@k / MRR；全套旗标见 [docs/testing.md](testing.md)） |
 
-`config` 三个子命令：`init` / `show` / `set`（见上表行）。全局旗标：`--log-level`（缺省 warn）/ `--config`。客户端配置 `~/.lingtai/config.toml`（`[client]` 七键：server_url/gateway_bind/auth_token/memory_dir/shared_cache_dir/watch_scope/default_user——键表见 [docs/configuration.md](configuration.md)）。
+`--type` 取值五件：`episodic | semantic | procedural | feedback | user`。`config` 三个子命令见上表行。客户端配置 `~/.lingtai/config.toml`（`[client]` 七键：server_url/gateway_bind/auth_token/memory_dir/shared_cache_dir/watch_scope/default_user——键表见 [docs/configuration.md](configuration.md)）。
