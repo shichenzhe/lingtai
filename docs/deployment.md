@@ -2,7 +2,7 @@
 
 English | [简体中文](deployment.zh-CN.md)
 
-> **Scope**: This document is the authoritative reference for LingTai's storage operations and deployment topologies — backup and disaster recovery, the PG trio deployment, the graph-engine adapter layer, the PG single-writer guard, DSN security and doctor, the export/cleanup operations surface, plus the single-machine/team deployment topologies and the pending-manual-acceptance checklist. For the configuration key reference see [configuration.md](configuration.md); for the test container environment see [testing.md](testing.md).
+> **Scope**: This document is the authoritative reference for LingTai's storage operations and deployment topologies — backup and disaster recovery, the PG trio deployment, the graph-engine adapter layer, the PG single-writer guard, DSN security and doctor, the export/cleanup operations surface, plus the single-machine/team/cluster deployment topologies and the pending-manual-acceptance checklist. For the configuration key reference see [configuration.md](configuration.md); for the test container environment see [testing.md](testing.md).
 
 ## 1. Backup and disaster recovery
 
@@ -30,7 +30,7 @@ max_pool = 8                   # bm25_backend defaults to pg_search; "tantivy" =
 
 ## 4. PG single-writer guard
 
-- **PG single-writer guard**: in PG mode, a successful connect = the session advisory lock has been taken (held long-term on a dedicated guard connection); a second instance on the same database fail-fasts with an explicit error — "one database, one serve" is enforced at machine level (the guard permanently occupies one of max_pool). **Periodic liveness probing**: serve startup spawns a periodic task (default 30s, configurable via `guard_probe_secs`, 0 = off) that self-checks lock holding in `pg_locks` over the guard connection (probing both liveness and that the lock is held; the probe caps at a 10s timeout); lost connection / lost lock / timeout → `error!` + `exit(1)` fail-closed (stopping the service beats dual writers); on success it stays silent with zero logs. Deployment note: do not enable `idle_session_timeout` for the lingtai role (silently killing the guard = a split-brain window). SQLite mode is untouched (tantivy file lock).
+- **PG single-writer guard**: in PG mode, a successful connect = the session advisory lock has been taken (held long-term on a dedicated guard connection); a second lock-seeking instance on the same database fail-fasts with an explicit error — enforced at machine level (M49 demotes the semantics from "one database, one serve" to "one database, one scheduler holder": `role=api` replicas connect unguarded and coexist with the lock holder, see §7 Topology C; the guard permanently occupies one of max_pool). **Periodic liveness probing**: serve startup spawns a periodic task (default 30s, configurable via `guard_probe_secs`, 0 = off) that self-checks lock holding in `pg_locks` over the guard connection (probing both liveness and that the lock is held; the probe caps at a 10s timeout); lost connection / lost lock / timeout → `error!` + `exit(1)` fail-closed (stopping the service beats dual writers); on success it stays silent with zero logs. Deployment note: do not enable `idle_session_timeout` for the lingtai role (silently killing the guard = a split-brain window). SQLite mode is untouched (tantivy file lock).
 
 ## 5. DSN security and doctor
 
@@ -48,6 +48,36 @@ max_pool = 8                   # bm25_backend defaults to pg_search; "tantivy" =
 
 **Topology B — team**: server-side PG trio (fact tables + pgvector + pg_search — paradedb image / deb+rpm+pkg + preload / managed PG via the tantivy escape hatch, see §2 of this document), the `config.server.example.toml` template; members configure `~/.lingtai/config.toml` (server_url+token) + watch sync (see [integrations.md](integrations.md)); admins use the UI for review/ACL. Only one serve instance runs per PG database (enforced at startup by the session advisory lock; a second instance errors out explicitly — see §4, the single-writer guard, of this document). Multi-team runbook in order: create accounts → members use their own token through the local gateway → enable the write gate (`[governance] require_approval`) → apply ACLs → project-team mapping.
 
+**Topology C — cluster (M49; read/concurrency scaling)**: the "stateless api replicas × N + singleton worker" paradigm (industry-isomorphic: GitLab web+Sidekiq / Mastodon / Django+Celery) on top of Topology B's PG trio — the shared PG stays the single source of truth and background scheduling converges into the one worker. The role key is `[server] role` (`all` / `api` / `worker`, default `all`; the `LINGTAI_ROLE` env overrides the toml per container — env > toml, the only divergence point of one shared image and config; an unknown value fails startup explicitly):
+
+| role | HTTP face (REST/MCP/UI/auth) | guard (advisory lock) | three schedulers (dream/ingest/backup) |
+|---|---|---|---|
+| `all` (default) | yes | yes — fail-fast when the lock is unavailable | yes |
+| `api` | yes | no — no lock taken, no guard connection | not spawned |
+| `worker` | yes | yes, same as all | yes, same as all |
+
+`all` and `worker` are behaviorally equivalent today (the two names are semantic self-documentation — single machine vs cluster scheduler holder — reserving room for future worker specialization); the worker keeps its HTTP face (doctor probes any role unchanged; the LB routes only the api services into its upstream, and a worker briefly taking traffic is harmless since it is a full-featured instance). The guard's mutual exclusion is demoted as of M49 from "one database, one serve" to **"one database, one scheduler holder"**: `api` connects via the unguarded path (no lock, no guard connection) and coexists with the lock-holding worker, while a second `worker`/`all` instance on the same database still fails fast (M20). Startup validation (fail-fast): cluster roles are PG-only (`api`/`worker` + `backend=sqlite` is rejected — sqlite files lock under multi-process sharing); `api` + `bm25_backend="tantivy"` is rejected with the error pointing at pg_search — **the tantivy escape hatch (managed-PG scenario) has no read-scaling capability** (worker tantivy is legal: a singleton local index is exactly the current behavior).
+
+The reference stack ships in `environments/cluster/` (docker-compose, same style as the test-container environment):
+
+```
+nginx (:8420 public entry; round-robin upstream over the two api services, no stickiness — tokens carry no session state)
+ ├─ lingtai-api ×2 (replica count adjustable)  LINGTAI_ROLE=api     anonymous /data volume (api runs no backup loop)
+ └─ lingtai-worker ×1                          LINGTAI_ROLE=worker  restart: always; worker-snapshots volume (backup is
+                                                                       worker-exclusive, zero snapshot contention on api)
+                                                                       + ingestion-source mounts as needed (ingest adapters
+                                                                       read session files, so the sources must reach the worker)
+db (paradedb image — the PG trio self-contained) + neo4j (optional service, --profile graph)
+```
+
+Deployment rulings:
+
+- **worker stays at exactly 1 replica (R-M49-3)**: two workers fail-fast into a restart loop (a restart storm) — not an HA lever. Worker availability = `restart: always` + the api plane surviving independently (a down worker stops scheduling while api replicas keep serving reads and online writes; dream artifacts wait for the worker to come back; startup/doctor/smoke steps and rolling-upgrade commands live in `environments/cluster/README.md`).
+- **PG connection budget**: N × api `max_pool` + worker `max_pool` + the guard's 1 connection ≤ PG `max_connections` — rescale in server.toml as the replica count changes.
+- **Rolling upgrade order**: api replicas one by one first, the worker last (an interrupted dream round is acceptable — the watermark keys resume on the next run).
+- **Member onboarding is zero-change**: `server_url` points at the nginx address; watch and the `lingtai local` gateway are unchanged (see [integrations.md](integrations.md)).
+- nginx hardening note: MCP streamable-http long connections (SSE) — if idle connections drop at the nginx default of 60s, set `proxy_read_timeout` as needed.
+
 ## 8. Pending manual acceptance checklist
 
 **Pending manual acceptance** (requires real environments; this list is the authoritative complete surface — the README acceptance quick-view links here):
@@ -55,6 +85,7 @@ max_pool = 8                   # bm25_backend defaults to pg_search; "tantivy" =
 - Two-machine watch sync;
 - Claude Code full chain (SessionEnd→transcripts→dream→review→gen + the three PreCompact items);
 - Real PG server deployment (including one of the three pg_search forms + a pg_dump backup/restore drill — the restore target database must have pg_search + preload);
+- Cluster compose live smoke (`environments/cluster/`: stack up → `lingtai doctor` through the nginx entry; both api containers' logs show zero scheduler lines; the worker log shows the guard lock line plus `role=worker`; killing one api container leaves the other still serving);
 - Multi-user three-role walkthrough;
 - On-prem vLLM/Embedding/Reranker live probing (reranker shape probing determines the `format` value — the tei/cohere dual forms are managed; other shapes still stay out of the pipeline);
 - Graph engine deployment live probing (AGE extension install + `graph_backend="age"`, or a standalone Neo4j instance + `[storage.graph] graph_backend="neo4j"` — the same query surface across all three implementations);

@@ -2,7 +2,7 @@
 
 中文 | [English](deployment.md)
 
-> **定位**：本文件是 LingTai 存储运维与部署形态的权威文档——备份与灾备、PG 三件套部署、图引擎适配层、PG 单写者守卫、DSN 安全与 doctor、export/清理运维面，以及单机/团队两种部署形态与待人工验收清单。配置键参考见 [configuration.md](configuration.md)；测试容器环境见 [testing.md](testing.md)。
+> **定位**：本文件是 LingTai 存储运维与部署形态的权威文档——备份与灾备、PG 三件套部署、图引擎适配层、PG 单写者守卫、DSN 安全与 doctor、export/清理运维面，以及单机/团队/集群三种部署形态与待人工验收清单。配置键参考见 [configuration.md](configuration.md)；测试容器环境见 [testing.md](testing.md)。
 
 ## 1. 备份与灾备
 
@@ -30,7 +30,7 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 
 ## 4. PG 单写者守卫
 
-- **PG 单写者守卫**：PG 形态 connect 成功 = 已取 session advisory lock（专用守卫连接长持）；同库第二实例启动 fail-fast 明确报错——「一库一 serve」由机器级互斥强制（守卫恒占 max_pool 1 条）。**周期探活**：serve 启动 spawn 周期任务（缺省 30s，`guard_probe_secs` 可配，0 = 关闭）经守卫连接自检 `pg_locks` 锁持有（既探活又验锁在，探针 10s 超时封顶），失联/失锁/超时 → `error!` + `exit(1)` fail-closed（宁可停服不可双写）；成功静默零日志。部署注记：勿对 lingtai 角色开 `idle_session_timeout`（静默掐守卫 = split-brain 窗口）。SQLite 形态零触碰（tantivy 文件锁）。
+- **PG 单写者守卫**：PG 形态 connect 成功 = 已取 session advisory lock（专用守卫连接长持）；同库第二个抢锁实例启动 fail-fast 明确报错——机器级互斥强制（M49 起语义自「一库一 serve」降位为「一库一调度器持有者」：`role=api` 副本走无守卫连接可与持锁者并存，见 §7 形态 C；守卫恒占 max_pool 1 条）。**周期探活**：serve 启动 spawn 周期任务（缺省 30s，`guard_probe_secs` 可配，0 = 关闭）经守卫连接自检 `pg_locks` 锁持有（既探活又验锁在，探针 10s 超时封顶），失联/失锁/超时 → `error!` + `exit(1)` fail-closed（宁可停服不可双写）；成功静默零日志。部署注记：勿对 lingtai 角色开 `idle_session_timeout`（静默掐守卫 = split-brain 窗口）。SQLite 形态零触碰（tantivy 文件锁）。
 
 ## 5. DSN 安全与 doctor
 
@@ -48,6 +48,35 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 
 **形态 B 团队**：服务器 PG 三件套（事实表 + pgvector + pg_search——paradedb 镜像 / deb+rpm+pkg + preload / 托管 PG 走 tantivy 逃生舱，见本文 §2），`config.server.example.toml` 模板；成员配 `~/.lingtai/config.toml`（server_url+token）+ watch 同步（见 [integrations.md](integrations.md)）；管理员用 UI 审核/ACL。同一 PG 库只跑一个 serve 实例（session advisory lock 启动强制，第二实例明确报错退出——见本文 §4 单写者守卫）。多团队 runbook 按序：建号 → 成员持本人 token 走 local 网关 → 开门禁（`[governance] require_approval`）→ 落 ACL → project-team 映射。
 
+**形态 C 集群（M49；读/并发扩容）**：「无状态 api 副本 × N + 单例 worker」范式（业界同构：GitLab web+Sidekiq / Mastodon / Django+Celery），落在形态 B 的 PG 三件套之上——共享 PG 恒为唯一事实源，后台调度任务收口到唯一 worker。角色键 `[server] role`（`all` / `api` / `worker`，缺省 `all`；`LINGTAI_ROLE` env 按容器覆盖 toml——env > toml，同镜像同配置的唯一分叉点；未知值启动明确报错）：
+
+| role | HTTP 面（REST/MCP/UI/auth） | 守卫（advisory lock） | 三调度器（dream/ingest/backup） |
+|---|---|---|---|
+| `all`（缺省） | ✅ | ✅ 拿不到 fail-fast | ✅ |
+| `api` | ✅ | ❌ 不取锁不占守卫连接 | ❌ 不 spawn |
+| `worker` | ✅ | ✅ 同 all | ✅ 同 all |
+
+`all` 与 `worker` 当前行为等价（双名 = 语义自文档——单机 vs 集群调度器持有者——并预留将来 worker 分化枚举空间）；worker 保留 HTTP 面（doctor 零改动可探任何角色；LB 只把 api 服务指进 upstream，worker 短暂接流亦无害——它本就是全功能实例）。守卫互斥 M49 起自「一库一 serve」降位为**「一库一调度器持有者」**：`api` 走无守卫连接路径（不持锁不占守卫连接），可与持锁 worker 并存；同库第二个 `worker`/`all` 实例照旧 fail-fast（M20）。启动校验（fail-fast）：集群角色仅支持 PG（`api`/`worker` + `backend=sqlite` 启动拒绝——sqlite 文件多进程共享会锁竞争）；`api` + `bm25_backend="tantivy"` 启动拒绝、报错文案指路 pg_search——**tantivy 逃生舱（托管 PG 场景）无读扩容能力**（worker 用 tantivy 合法：单例本地索引 = 现行为）。
+
+参考栈交付于 `environments/cluster/`（docker-compose，与测试容器环境同风格）：
+
+```
+nginx（:8420 对外；轮询 upstream 两 api 服务，无粘性——token 无会话状态）
+ ├─ lingtai-api ×2（副本数可调）  LINGTAI_ROLE=api     匿名卷 /data 兜底（api 不跑备份循环）
+ └─ lingtai-worker ×1            LINGTAI_ROLE=worker  restart: always；worker-snapshots 快照卷（backup 专属
+                                                                  worker，api 零快照竞争）+ 多 Agent 采集源路径按需
+                                                                  挂载（ingest adapters 读会话文件，源须进 worker）
+db（paradedb 镜像——PG 三件套自包含）+ neo4j（可选服务，--profile graph）
+```
+
+部署裁定：
+
+- **worker 恒 1 副本（R-M49-3）**：双 worker 会 fail-fast 重启循环（重启风暴）——不是 HA 手段。worker 可用性 = `restart: always` + api 面独立存活（worker 挂掉调度停但 api 副本继续服务读/在线写，dream 产物等 worker 拉起；起停 / doctor / 冒烟三步与滚动升级命令见 `environments/cluster/README.md`）。
+- **PG 连接预算**：N × api `max_pool` + worker `max_pool` + 守卫 1 条 ≤ PG `max_connections`——按副本数在 server.toml 调整。
+- **滚动升级顺序**：先 api 逐个，worker 最后（dream 轮中断可接受——水位键下次续跑）。
+- **成员接入零变化**：`server_url` 指 nginx 地址，watch / `lingtai local` 网关照旧（见 [integrations.md](integrations.md)）。
+- nginx 加固注记：MCP streamable-http 长连接（SSE）如遇 60s 空闲断（nginx 缺省 `proxy_read_timeout` 60s），按需设 `proxy_read_timeout`。
+
 ## 8. 待人工验收清单
 
 **待人工验收**（需真实环境；本清单为权威完整面，README 验收速览链接至此）：
@@ -55,6 +84,7 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 - 双机 watch 同步；
 - Claude Code 全链路（SessionEnd→transcripts→dream→review→gen + PreCompact 三项）；
 - 真实 PG 服务器部署（含 pg_search 三形态之一 + pg_dump 备份恢复演练——恢复目标库须具备 pg_search + preload）；
+- 集群 compose 实机冒烟（`environments/cluster/`：起栈 → 经 nginx 入口 `lingtai doctor`；两 api 容器日志零调度行；worker 日志有守卫持锁行与 `role=worker`；kill 一个 api 容器后另一 api 继续服务）；
 - 多用户三角色走查；
 - 内网 vLLM/Embedding/Reranker 实探（reranker 形状探测定 `format` 取值——tei/cohere 双形态在管，其余形状仍不进管线）；
 - 图引擎部署实探（AGE 扩展安装 + `graph_backend="age"`，或独立 Neo4j 实例 + `[storage.graph] graph_backend="neo4j"`——三实现同查询面）；
