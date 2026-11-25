@@ -75,15 +75,19 @@ is_visible(scope):
   否则 → 可见                                                   ← internal 兜底(= 现状)
 ```
 
-SQL 版在现状形状上增量两条通道(personal 通道与显式行通道不变,M10/M32):
+SQL 版在现状形状上增量两条通道(personal 通道与显式行通道不变,M10/M32)。子树匹配用 **substr 字节序等值**(与 personal 通道 M10-B 同口径)而**不用 LIKE**——`_` 是 LIKE 单字符通配符且白名单合法(`a_b`),`LIKE 'team:foo_bar:%'` 会过匹配 `team:fooXbar` 子树(2026-11-25 SDD 裁定,审查实证);substr 等值逐字节,通配符语义不适用:
 
 ```sql
 OR EXISTS (SELECT 1 FROM team_members t
            WHERE t."user" = :me
-             AND (memories.scope = t.team OR memories.scope LIKE t.team || ':%'))   -- 成员通道
+             AND (memories.scope = t.team
+                  OR (substr(memories.scope, 1, length(t.team)) = t.team
+                      AND substr(memories.scope, length(t.team) + 1, 1) = ':')))    -- 成员通道
 OR NOT EXISTS (SELECT 1 FROM scope_meta m
                WHERE m.visibility = 'private'
-                 AND (memories.scope = m.scope OR memories.scope LIKE m.scope || ':%'))  -- 非 private 兜底
+                 AND (memories.scope = m.scope
+                      OR (substr(memories.scope, 1, length(m.scope)) = m.scope
+                          AND substr(memories.scope, length(m.scope) + 1, 1) = ':')))  -- 非 private 兜底
 ```
 
 用 EXISTS 反连接做 private 收紧——**不需要 SQL 侧根提取表达式**(SQLite 无 split_part),两后端同写法。内存版以快照前缀比对同构判定。**四路等价**锁定:两表达(SQL/内存)× 两后端(sqlite/pg)参数化测试。
