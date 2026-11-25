@@ -753,13 +753,15 @@ impl PgStore {
     /// 子查询全走 $8），无注入面（preflight A1）；分页窗口在过滤后的行集
     /// 上取（分页精确，R-M10-1）。
     ///
-    /// LIKE 安全前提（M48）：③④ 的子树匹配用 `scope LIKE root || ':%'`——
-    /// 前提是根白名单无 `%`/`_` 通配符（team_members.team / scope_meta.scope
-    /// 写入面契约，serve 写入面收口；行契约见 [`TeamMemberRow`] /
-    /// [`ScopeMetaRow`]：均为两段根全形——档位行的两段根形态同时保证
-    /// SQL 子树判定与内存版 `two_seg_root` 判定同构，sqlite 侧同式）。
-    /// team/project 根名写入面白名单强制小写；SQLite LIKE 对 ASCII 大小写
-    /// 不敏感而 PG 敏感——小写契约是两后端 ③④ 通道子树匹配同语义的前提。
+    /// 子树匹配安全前提（M48；R-M48 审查裁定 fix-1）：③④ 的子树匹配用
+    /// substr 字节序等值（根前缀等值 + 后随分隔符 `:` 单字符，与 personal
+    /// 通道 M10-B 同口径）——根白名单 `_` 合法（valid_username 放行），若
+    /// 走 LIKE 则 `_` 单字符通配会过匹配异团队根（fail-open 越权可见），
+    /// substr 等值下通配符语义整体不适用；`%` 与冒号被白名单禁除
+    ///（team_members.team / scope_meta.scope 写入面契约，serve 写入面收口；
+    /// 行契约见 [`TeamMemberRow`] / [`ScopeMetaRow`]：均为两段根全形——档位
+    /// 行的两段根形态同时保证 SQL 子树判定与内存版 `two_seg_root` 判定
+    /// 同构，sqlite 侧同式）。personal 通道判主
     ///
     /// M11（R-M11-2）：scope 可携带尾星前缀（`team:eng*`）——前缀分支
     /// `substr(scope, 1, $6::int) = $7::text`（$6 = 前缀字符窗宽、$7 =
@@ -809,10 +811,14 @@ impl PgStore {
                        AND substr(scope, length($9::text) + 1, 1) = ':') \
                    OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = $8::text) \
                    OR EXISTS (SELECT 1 FROM team_members t WHERE t.\"user\" = $8::text \
-                              AND (scope = t.team OR scope LIKE t.team || ':%')) \
+                              AND (scope = t.team \
+                                   OR (substr(scope, 1, length(t.team)) = t.team \
+                                       AND substr(scope, length(t.team) + 1, 1) = ':'))) \
                    OR (substr(scope, 1, 9) <> 'personal:' \
                        AND NOT EXISTS (SELECT 1 FROM scope_meta m WHERE m.visibility = 'private' \
-                                       AND (memories.scope = m.scope OR memories.scope LIKE m.scope || ':%'))))",
+                                       AND (memories.scope = m.scope \
+                                            OR (substr(memories.scope, 1, length(m.scope)) = m.scope \
+                                                AND substr(memories.scope, length(m.scope) + 1, 1) = ':')))))",
                 Some(v.user.clone()),
                 Some(format!("personal:{}", v.user)),
             ),
@@ -6673,6 +6679,89 @@ mod dual_tests {
                 sql_d2,
                 ids(&["team:eng:lingtai"]),
                 "[{name}] dave：project:x 经档位收紧（快照与库内子查询同判）"
+            );
+        }
+    }
+
+    /// 行级可见谓词 `_` 根隔离（M48 审查裁定，R-M48 fix-1）：成员根含 `_`
+    ///（白名单合法——valid_username 放行）时，旧 LIKE 形态
+    /// `scope LIKE t.team || ':%'` 的 `_` 单字符通配会**过匹配**异团队根
+    ///（fail-open 越权可见）；substr 字节序等值形态通配符语义整体免疫
+    ///（与 personal 通道 M10-B 同口径）。判别场景：成员 bob∈team:foo_bar；
+    /// 异团队根 `team:fooXbar` 收紧 private（档位行）——**该档位行是判别
+    /// 前提**：无档位行时 ⑤ internal 兜底本就令两行双可见，恰见断言在
+    /// 新旧两形态恒假（修复指令草图「无档位行」按此修正，账见
+    /// task-6-report fix-1 节）。断言：bob 视图 SQL 版
+    ///（[`StoreBackend::list_memories_ranged`]）与内存版
+    ///（[`Lingtai::hybrid_search_visible`]）命中恰 {team:foo_bar:x}，不含
+    /// team:fooXbar:y——旧 LIKE 形态 SQL 侧过匹配 → RED，substr 形态
+    /// GREEN 且两路同集合。
+    #[tokio::test]
+    async fn visible_predicate_underscore_root_isolation() {
+        let h = harness().await;
+        use crate::backend::two_seg_root;
+        for (name, b) in &h.cases {
+            // 记忆面挂在 Lingtai 下（写入同进底账与索引——内存检索路要
+            // BM25 候选；锚点与 m48_visible_ids 的查询词对齐）
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+                .await
+                .unwrap();
+
+            // 造数：两条记忆全含锚点，scope 落在相邻团队根（`_` 与相邻
+            // 字符构成 LIKE 单字符通配的过匹配靶面）
+            let mut id_of = std::collections::HashMap::new();
+            for (i, sc) in ["team:foo_bar:x", "team:fooXbar:y"].iter().enumerate() {
+                let mut m = nm(&format!("甲锚M48下划线根正文编号{i:02}"));
+                m.scope = (*sc).to_string();
+                m.status = MemoryStatus::Active;
+                let mem = lt.add(m).await.unwrap();
+                id_of.insert(*sc, mem.id);
+            }
+
+            // 权限行：成员 bob∈team:foo_bar（白名单合法的 `_` 根）+ 异团队
+            // 根 private 收紧（判别前提，见本用例 doc）
+            b.upsert_team_member("team:foo_bar", "bob", Role::Reader)
+                .await
+                .unwrap();
+            b.upsert_scope_meta("team:fooXbar", Visibility::Private)
+                .await
+                .unwrap();
+
+            // bob 视图快照（库内派生，同构 serve 侧每请求取数）
+            let acl = b.list_acl().await.unwrap();
+            let bob_members: Vec<TeamMemberRow> = b
+                .list_team_members()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.user == "bob")
+                .collect();
+            let private_roots: Vec<String> = b
+                .list_scope_meta()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.visibility == Visibility::Private)
+                .map(|r| two_seg_root(&r.scope))
+                .collect();
+            let bob_view = ScopeView::new("bob", acl, bob_members, private_roots);
+
+            let (sql_ids, mem_ids) = m48_visible_ids(b, &lt, &bob_view).await;
+            let foo_bar_id = id_of["team:foo_bar:x"].clone();
+            let foreign_id = id_of["team:fooXbar:y"].clone();
+            assert_eq!(
+                sql_ids, mem_ids,
+                "[{name}] `_` 根隔离：SQL 版与内存版逐 id 相等"
+            );
+            assert_eq!(
+                sql_ids,
+                vec![foo_bar_id],
+                "[{name}] bob 恰见本团队根行；异团队 private 行不可见"
+            );
+            assert!(
+                !mem_ids.contains(&foreign_id),
+                "[{name}] 异团队行必须不可见（LIKE `_` 通配过匹配 = fail-open）"
             );
         }
     }

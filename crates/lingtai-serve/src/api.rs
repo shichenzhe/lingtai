@@ -2769,9 +2769,9 @@ struct TeamMemberDto {
 /// **写侧白名单是 `personal:alice` 形态成员行的唯一防线**（M48 移交硬要求）：
 /// role_for 第三层成员通道不做前缀校验——若放过非 `team:` 前缀的成员行，
 /// 成员默认会在 personal 判主前命中他人 personal 子树（越权）。team 根名
-/// 白名单与 user 名同口径（[`crate::auth::valid_username`]）——无冒号保两段
-/// 根、无 `%`/`_` 保 LIKE 前缀安全、强制小写保两后端 ③④ 通道子树匹配同
-/// 语义（SQLite LIKE 对 ASCII 大小写不敏感而 PG 敏感）。
+/// 白名单与 user 名同口径（[`crate::auth::valid_username`]）——白名单禁
+/// `%`（通配符）与冒号；`_` 合法——子树匹配走 substr 字节序等值（非
+/// LIKE），通配符语义不适用（与 personal 通道 M10-B 同口径）。
 pub(crate) fn team_member_validate(
     team: &str,
     user: &str,

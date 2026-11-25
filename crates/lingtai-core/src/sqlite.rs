@@ -1027,13 +1027,15 @@ impl SqliteStore {
     /// 本人/显式行通道先判不受档位影响）；⑤ 其余可见（internal 兜底 =
     /// 现状）。
     ///
-    /// LIKE 安全前提（M48）：③④ 的子树匹配用 `scope LIKE root || ':%'`——
-    /// 前提是根白名单无 `%`/`_` 通配符（team_members.team / scope_meta.scope
-    /// 写入面契约，serve 写入面收口；行契约见 [`TeamMemberRow`] /
-    /// [`ScopeMetaRow`]：均为两段根全形——档位行的两段根形态同时保证
-    /// SQL 子树判定与内存版 `two_seg_root` 判定同构）。team/project 根名
-    /// 写入面白名单强制小写；SQLite LIKE 对 ASCII 大小写不敏感而 PG 敏感
-    /// ——小写契约是两后端 ③④ 通道子树匹配同语义的前提。personal 通道判主
+    /// 子树匹配安全前提（M48；R-M48 审查裁定 fix-1）：③④ 的子树匹配用
+    /// substr 字节序等值（根前缀等值 + 后随分隔符 `:` 单字符，与 personal
+    /// 通道 M10-B 同口径）——根白名单 `_` 合法（valid_username 放行），若
+    /// 走 LIKE 则 `_` 单字符通配会过匹配异团队根（fail-open 越权可见），
+    /// substr 等值下通配符语义整体不适用；`%` 与冒号被白名单禁除
+    ///（team_members.team / scope_meta.scope 写入面契约，serve 写入面收口；
+    /// 行契约见 [`TeamMemberRow`] / [`ScopeMetaRow`]：均为两段根全形——档位
+    /// 行的两段根形态同时保证 SQL 子树判定与内存版 `two_seg_root` 判定
+    /// 同构）。personal 通道判主
     /// 仍用 substr 等值比较（M10-B，A 递延必修）：SQLite 的 LIKE 对 ASCII
     /// 大小写不敏感，`NOT LIKE 'personal:%'` 会把 `Personal:alice` 等混合
     /// 大小写 scope 误判为私有过度收口；substr 等值在两后端同为逐字节
@@ -1093,10 +1095,14 @@ impl SqliteStore {
                        AND substr(scope, length(?7) + 1, 1) = ':') \
                    OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = ?6) \
                    OR EXISTS (SELECT 1 FROM team_members t WHERE t.\"user\" = ?6 \
-                              AND (scope = t.team OR scope LIKE t.team || ':%')) \
+                              AND (scope = t.team \
+                                   OR (substr(scope, 1, length(t.team)) = t.team \
+                                       AND substr(scope, length(t.team) + 1, 1) = ':'))) \
                    OR (substr(scope, 1, 9) <> 'personal:' \
                        AND NOT EXISTS (SELECT 1 FROM scope_meta m WHERE m.visibility = 'private' \
-                                       AND (memories.scope = m.scope OR memories.scope LIKE m.scope || ':%'))))",
+                                       AND (memories.scope = m.scope \
+                                            OR (substr(memories.scope, 1, length(m.scope)) = m.scope \
+                                                AND substr(memories.scope, length(m.scope) + 1, 1) = ':')))))",
                 Some(v.user.clone()),
                 Some(format!("personal:{}", v.user)),
             ),
