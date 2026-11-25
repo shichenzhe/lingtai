@@ -22,8 +22,9 @@ docker compose -f environments/cluster/docker-compose.yml build
 # 1. 起栈
 docker compose -f environments/cluster/docker-compose.yml up -d
 
-# 2. doctor 自检(经 nginx 负载均衡入口)
-lingtai doctor --url http://127.0.0.1:8420
+# 2. doctor 自检(经 nginx 负载均衡入口;doctor 无 --url 参数,
+#    URL 走 LINGTAI_URL env > 客户端配置,缺省即 http://127.0.0.1:8420)
+LINGTAI_URL=http://127.0.0.1:8420 lingtai doctor
 #   或 curl http://127.0.0.1:8420/api/index
 
 # 3. 停栈
