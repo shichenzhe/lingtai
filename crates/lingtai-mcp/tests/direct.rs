@@ -1246,6 +1246,46 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     async fn delete_acl(&self, scope: &str, user: &str) -> anyhow::Result<()> {
         lingtai_core::backend::StoreBackend::delete_acl(self.inner.as_ref(), scope, user).await
     }
+    // M48：trait 扩口（编译期强制补齐）——转发即可
+    async fn list_team_members(&self) -> anyhow::Result<Vec<lingtai_core::backend::TeamMemberRow>> {
+        lingtai_core::backend::StoreBackend::list_team_members(self.inner.as_ref()).await
+    }
+    async fn upsert_team_member(
+        &self,
+        team: &str,
+        user: &str,
+        role: lingtai_core::backend::Role,
+    ) -> anyhow::Result<()> {
+        lingtai_core::backend::StoreBackend::upsert_team_member(
+            self.inner.as_ref(),
+            team,
+            user,
+            role,
+        )
+        .await
+    }
+    async fn delete_team_member(&self, team: &str, user: &str) -> anyhow::Result<()> {
+        lingtai_core::backend::StoreBackend::delete_team_member(self.inner.as_ref(), team, user)
+            .await
+    }
+    async fn list_scope_meta(&self) -> anyhow::Result<Vec<lingtai_core::backend::ScopeMetaRow>> {
+        lingtai_core::backend::StoreBackend::list_scope_meta(self.inner.as_ref()).await
+    }
+    async fn upsert_scope_meta(
+        &self,
+        scope: &str,
+        visibility: lingtai_core::backend::Visibility,
+    ) -> anyhow::Result<()> {
+        lingtai_core::backend::StoreBackend::upsert_scope_meta(
+            self.inner.as_ref(),
+            scope,
+            visibility,
+        )
+        .await
+    }
+    async fn delete_scope_meta(&self, scope: &str) -> anyhow::Result<()> {
+        lingtai_core::backend::StoreBackend::delete_scope_meta(self.inner.as_ref(), scope).await
+    }
     // M44：trait 扩口（编译期强制补齐）——转发即可
     async fn list_project_team(
         &self,
