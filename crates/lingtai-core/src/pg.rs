@@ -737,15 +737,27 @@ impl PgStore {
         Ok(())
     }
 
-    /// 列表实现（trait 两入口共用）：可见性谓词（Some 时）拼进 WHERE——
-    /// `$6` = username（ACL 子查询）、`$7` = `personal:<username>`（本人库
-    /// 判主：精确命中两段，或 `personal:<me>:` 冒号后继 = M32 三段项目
-    /// 子 scope 归首段 owner，spec §A1-2）；personal 前缀匹配用 `substr(scope, 1, 9) <> 'personal:'`
-    /// 等值比较（M10-B，与 SQLite 版同式）：PG 的 LIKE 虽大小写敏感，
-    /// 统一 substr 等值使两后端谓词文本逐字对齐（逐字节精确比较——与
-    /// 内存版 `strip_prefix` 同口径，双后端语料测试锁定）；全程参数化，
-    /// 无注入面（preflight A1）；分页窗口在过滤后的行集上取（分页精确，
-    /// R-M10-1）。
+    /// 列表实现（trait 两入口共用）：可见性谓词（Some 时）拼进 WHERE
+    /// （M48 四通道，spec §2.2，与 SQLite 版同式同语义）——`$8` =
+    /// username、`$9` = `personal:<username>`（本人库判主：精确命中两段，
+    /// 或 `personal:<me>:` 冒号后继 = M32 三段项目子 scope 归首段 owner，
+    /// spec §A1-2）。四通道：① 本人 personal 精确/子树；② 显式 ACL 行
+    /// 精确命中（行 > 档位，R-M9-6）；③ 成员通道（team_members 子查询，
+    /// scope 落在本人任一成员根子树）；④ 档位收紧（scope_meta private
+    /// 反连接——`substr(scope, 1, 9) <> 'personal:'` 收紧 personal 豁免，
+    /// 本人/显式行通道先判不受档位影响）；⑤ 其余可见（internal 兜底 =
+    /// 现状）。personal 前缀匹配用 `substr(scope, 1, 9) <> 'personal:'`
+    /// 等值比较（M10-B，与 SQLite 版同式）：统一 substr 等值使两后端谓词
+    /// 文本逐字对齐（逐字节精确比较——与内存版 `strip_prefix` 同口径，
+    /// 双后端语料测试锁定）；全程参数化（谓词零新绑定参数——两条 EXISTS
+    /// 子查询全走 $8），无注入面（preflight A1）；分页窗口在过滤后的行集
+    /// 上取（分页精确，R-M10-1）。
+    ///
+    /// LIKE 安全前提（M48）：③④ 的子树匹配用 `scope LIKE root || ':%'`——
+    /// 前提是根白名单无 `%`/`_` 通配符（team_members.team / scope_meta.scope
+    /// 写入面契约，serve 写入面收口；行契约见 [`TeamMemberRow`] /
+    /// [`ScopeMetaRow`]：均为两段根全形——档位行的两段根形态同时保证
+    /// SQL 子树判定与内存版 `two_seg_root` 判定同构，sqlite 侧同式）。
     ///
     /// M11（R-M11-2）：scope 可携带尾星前缀（`team:eng*`）——前缀分支
     /// `substr(scope, 1, $6::int) = $7::text`（$6 = 前缀字符窗宽、$7 =
@@ -777,16 +789,28 @@ impl PgStore {
             }
         };
         // 可见性片段恒引用 $8（user）/ $9（personal:<me>）；无视图中性占位。
-        // M32（spec §A1-2）：三段子 scope personal:<owner>:<project> 归首段
-        // owner——精确命中（两段）∪ 前缀等值 + 后继字符 `:`（本人项目子树；
-        // substr 等值逐字节，与内存版 ScopeView::is_visible 同口径，sqlite 侧
-        // 同式）
+        // M48 四通道（spec §2.2，与 SQLite 版逐子句对齐）：① 本人 personal
+        // 精确/子树（M32 三段子 scope 归首段 owner——substr 等值逐字节，
+        // `personal:bob2` 不误命中 `personal:bob`，分隔符必须是冒号）；
+        // ② 显式 ACL 行精确命中（行 > 档位）；③ 成员通道（team_members
+        // 子查询，成员根精确 ∪ 冒号子树）；④ 档位收紧（scope_meta private
+        // 反连接，personal 豁免）。零新绑定参数：两条 EXISTS 子查询全走
+        // $8/$9，$1..$11 恒定绑定序不变。④ 的外层列必须限定
+        // `memories.scope`——brief 原稿的裸 `scope` 在子查询内被 m.scope
+        // 遮蔽（SQL 名字解析最内层优先），令 `scope = m.scope` 恒真、通道
+        // 死效（等价测试红锁定）；team_members 无 scope 列不受遮蔽，照
+        // brief 裸写
         let (vis_frag, user_v, personal_v) = match view {
             Some(v) => (
-                " AND (substr(scope, 1, 9) <> 'personal:' OR scope = $9::text \
+                " AND (scope = $9::text \
                    OR (substr(scope, 1, length($9::text)) = $9::text \
                        AND substr(scope, length($9::text) + 1, 1) = ':') \
-                   OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = $8::text))",
+                   OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = $8::text) \
+                   OR EXISTS (SELECT 1 FROM team_members t WHERE t.\"user\" = $8::text \
+                              AND (scope = t.team OR scope LIKE t.team || ':%')) \
+                   OR (substr(scope, 1, 9) <> 'personal:' \
+                       AND NOT EXISTS (SELECT 1 FROM scope_meta m WHERE m.visibility = 'private' \
+                                       AND (memories.scope = m.scope OR memories.scope LIKE m.scope || ':%'))))",
                 Some(v.user.clone()),
                 Some(format!("personal:{}", v.user)),
             ),
@@ -6475,6 +6499,178 @@ mod dual_tests {
                 scope_keys2,
                 vec!["team:alpha".to_string()],
                 "[{name}] 删后档位行收缩"
+            );
+        }
+    }
+
+    // ---- M48：行级可见谓词四通道 SQL 下推（两后端 list_memories_ranged） ----
+
+    /// 单视图双表达取命中 id 集（升序返回，便于集合相等断言）：SQL 版
+    /// [`StoreBackend::list_memories_ranged`]（谓词下推 WHERE）∪ 内存版
+    /// [`Lingtai::hybrid_search_visible`]（融合后逐行 [`ScopeView::is_visible`]，
+    /// 同 filter 同 limit）。
+    async fn m48_visible_ids(
+        b: &Arc<dyn StoreBackend>,
+        lt: &Lingtai,
+        view: &ScopeView,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut sql_ids: Vec<String> = b
+            .list_memories_ranged(None, None, None, Some(view), None, 100, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        sql_ids.sort();
+        let mut mem_ids: Vec<String> = lt
+            .hybrid_search_visible("甲锚", &MemFilter::default(), view, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        mem_ids.sort();
+        (sql_ids, mem_ids)
+    }
+
+    /// 行级可见谓词四通道双后端 × 双表达等价（M48，spec §2.2）：造数
+    /// alice 三条记忆（personal:alice / team:eng:lingtai / project:x）+ bob
+    /// 一条（personal:bob，全部含查询锚点「甲锚」），成员行 bob∈team:eng
+    /// （reader）、档位行 project:x=private、显式 ACL 行 (project:x, carol,
+    /// reader)——每库跑两遍（SQL 版 ∪ 内存版），四路命中 id 集合逐路相等：
+    /// - alice 视图：{personal:alice, team:eng:lingtai}（非成员，project:x
+    ///   被档位收紧；非成员共享根 internal 兜底照旧可见）；
+    /// - bob 视图：{personal:bob, team:eng:lingtai}（成员子树开通道）；
+    /// - carol 视图：{team:eng:lingtai, project:x}——brief 断言矩阵的
+    ///   `{project:x}` 为「显式行开缝 private 库」的判别高亮：project:x 对
+    ///   alice/bob 收紧、独 carol 经显式行可见（行 > 档位，R-M9-6）；完整
+    ///   命中集还含非成员共享根的 internal 兜底行（spec §2.2 判定树 ⑤，
+    ///   与 T3 内存谓词同构——档位只收紧 private 根子树，不开除其他共享行）；
+    /// - 空快照视图（无成员无档位）= 共享 scope 全可见（零漂移对照，design
+    ///   §2.4：三表空态 NOT EXISTS 恒真 = 现状 M32 二通道行为）。
+    ///
+    /// 视图快照由库内派生（与 serve 侧每请求快照同构，Task 5 接线目标）：
+    /// ACL 全量（is_visible 内部按 r.user 过滤）、成员行按本人过滤（③ 通道
+    /// 不查 user）、private 根 = 档位行两段根全形（[`two_seg_root`]）。
+    #[tokio::test]
+    async fn visible_predicate_m48_equivalent_across_backends_and_expressions() {
+        let h = harness().await;
+        use crate::backend::two_seg_root;
+        for (name, b) in &h.cases {
+            // 记忆面挂在 Lingtai 下（写入同时进底账与 tantivy 索引——内存
+            // 检索路需要 BM25 候选；底账行与 SQL 路同一事实源）
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+                .await
+                .unwrap();
+
+            // 造数（两库同序）：四条记忆全部含锚点
+            let mut id_of = std::collections::HashMap::new();
+            for (i, sc) in [
+                "personal:alice",
+                "team:eng:lingtai",
+                "project:x",
+                "personal:bob",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let mut m = nm(&format!("甲锚M48谓词正文编号{i:02}，内容互异"));
+                m.scope = (*sc).to_string();
+                m.status = MemoryStatus::Active;
+                let mem = lt.add(m).await.unwrap();
+                id_of.insert(*sc, mem.id);
+            }
+            let ids = |scopes: &[&str]| -> Vec<String> {
+                let mut v: Vec<String> = scopes.iter().map(|s| id_of[*s].clone()).collect();
+                v.sort();
+                v
+            };
+
+            // 阶段一（零漂移对照）：成员/档位/ACL 三表全空——空快照视图下
+            // 四路相等 = 共享 scope 全可见（他人 personal 照 M32 基线不可见，
+            // 非 M48 收口面）；空表 NOT EXISTS 恒真，谓词不漂移
+            let empty_view = ScopeView::new("dave", Vec::new(), Vec::new(), Vec::new());
+            let (sql_d, mem_d) = m48_visible_ids(b, &lt, &empty_view).await;
+            assert_eq!(
+                sql_d, mem_d,
+                "[{name}] 零漂移对照：SQL 版与内存版逐 id 相等"
+            );
+            assert_eq!(
+                sql_d,
+                ids(&["team:eng:lingtai", "project:x"]),
+                "[{name}] 空表态 = 共享 scope 全可见（design §2.4 零漂移）"
+            );
+
+            // 阶段二：权限行三件（成员 / 档位 / 显式行）
+            b.upsert_team_member("team:eng", "bob", Role::Reader)
+                .await
+                .unwrap();
+            b.upsert_scope_meta("project:x", Visibility::Private)
+                .await
+                .unwrap();
+            b.set_acl("project:x", "carol", Role::Reader).await.unwrap();
+
+            // 三份视图快照（库内派生，同构 serve 侧取数方式）
+            let acl = b.list_acl().await.unwrap();
+            let members_of = |user: &str, rows: Vec<TeamMemberRow>| -> Vec<TeamMemberRow> {
+                rows.into_iter().filter(|r| r.user == user).collect()
+            };
+            let all_members = b.list_team_members().await.unwrap();
+            let alice_members = members_of("alice", all_members.clone());
+            let bob_members = members_of("bob", all_members.clone());
+            let carol_members = members_of("carol", all_members.clone());
+            let dave_members = members_of("dave", all_members);
+            let private_roots: Vec<String> = b
+                .list_scope_meta()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.visibility == Visibility::Private)
+                .map(|r| two_seg_root(&r.scope))
+                .collect();
+
+            // alice 视图：本人库 + internal 兜底共享根；project:x 档位收紧
+            let alice_view =
+                ScopeView::new("alice", acl.clone(), alice_members, private_roots.clone());
+            let (sql_a, mem_a) = m48_visible_ids(b, &lt, &alice_view).await;
+            assert_eq!(sql_a, mem_a, "[{name}] alice 视图：SQL 版与内存版相等");
+            assert_eq!(
+                sql_a,
+                ids(&["personal:alice", "team:eng:lingtai"]),
+                "[{name}] alice：project:x 收紧（非成员无通道开缝）"
+            );
+
+            // bob 视图：成员通道子树命中 team:eng:lingtai
+            let bob_view = ScopeView::new("bob", acl.clone(), bob_members, private_roots.clone());
+            let (sql_b, mem_b) = m48_visible_ids(b, &lt, &bob_view).await;
+            assert_eq!(sql_b, mem_b, "[{name}] bob 视图：SQL 版与内存版相等");
+            assert_eq!(
+                sql_b,
+                ids(&["personal:bob", "team:eng:lingtai"]),
+                "[{name}] bob：成员子树可见 + project:x 收紧"
+            );
+
+            // carol 视图：显式行开缝 private 库（行 > 档位）+ internal 兜底
+            let carol_view =
+                ScopeView::new("carol", acl.clone(), carol_members, private_roots.clone());
+            let (sql_c, mem_c) = m48_visible_ids(b, &lt, &carol_view).await;
+            assert_eq!(sql_c, mem_c, "[{name}] carol 视图：SQL 版与内存版相等");
+            assert_eq!(
+                sql_c,
+                ids(&["team:eng:lingtai", "project:x"]),
+                "[{name}] carol：project:x 显式行开缝（alice/bob 不可见对照）"
+            );
+
+            // 无行用户（dave）在已播种档位库上：档位快照非空 → project:x
+            // 收紧，SQL 子查询与内存快照同一答案（快照派生一致性延伸）
+            let dave_view = ScopeView::new("dave", acl.clone(), dave_members, private_roots);
+            let (sql_d2, mem_d2) = m48_visible_ids(b, &lt, &dave_view).await;
+            assert_eq!(sql_d2, mem_d2, "[{name}] dave 视图：SQL 版与内存版相等");
+            assert_eq!(
+                sql_d2,
+                ids(&["team:eng:lingtai"]),
+                "[{name}] dave：project:x 经档位收紧（快照与库内子查询同判）"
             );
         }
     }

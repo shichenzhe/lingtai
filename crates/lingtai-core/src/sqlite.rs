@@ -1016,15 +1016,27 @@ impl SqliteStore {
     /// 列表实现（全入口共用：`list_memories` / `list_memories_visible` /
     /// trait `list_memories_ranged`）。
     ///
-    /// 可见性谓词（view = Some 时）拼进 WHERE——`?6` = username（ACL 子
-    /// 查询）、`?7` = `personal:<username>`（本人库判主：精确命中两段，或
+    /// 可见性谓词（view = Some 时）拼进 WHERE（M48 四通道，spec §2.2，
+    /// 与内存版 [`ScopeView::is_visible`] 同语义）——`?6` = username、
+    /// `?7` = `personal:<username>`（本人库判主：精确命中两段，或
     /// `personal:<me>:` 冒号后继 = M32 三段项目子 scope 归首段 owner，
-    /// spec §A1-2）；personal 前缀
-    /// 匹配用 `substr(scope, 1, 9) <> 'personal:'` 等值比较（M10-B，A 递延
-    /// 必修）：SQLite 的 LIKE 对 ASCII 大小写不敏感，`NOT LIKE 'personal:%'`
-    /// 会把 `Personal:alice` 等混合大小写 scope 误判为私有过度收口；substr
-    /// 等值在两后端同为逐字节精确比较，双后端语料测试锁定。全程参数化，
-    /// 无注入面（preflight A1）。
+    /// spec §A1-2）。四通道：① 本人 personal 精确/子树；② 显式 ACL 行
+    /// 精确命中（行 > 档位，R-M9-6）；③ 成员通道（team_members 子查询，
+    /// scope 落在本人任一成员根子树）；④ 档位收紧（scope_meta private
+    /// 反连接——`substr(scope, 1, 9) <> 'personal:'` 收紧 personal 豁免，
+    /// 本人/显式行通道先判不受档位影响）；⑤ 其余可见（internal 兜底 =
+    /// 现状）。
+    ///
+    /// LIKE 安全前提（M48）：③④ 的子树匹配用 `scope LIKE root || ':%'`——
+    /// 前提是根白名单无 `%`/`_` 通配符（team_members.team / scope_meta.scope
+    /// 写入面契约，serve 写入面收口；行契约见 [`TeamMemberRow`] /
+    /// [`ScopeMetaRow`]：均为两段根全形——档位行的两段根形态同时保证
+    /// SQL 子树判定与内存版 `two_seg_root` 判定同构）。personal 通道判主
+    /// 仍用 substr 等值比较（M10-B，A 递延必修）：SQLite 的 LIKE 对 ASCII
+    /// 大小写不敏感，`NOT LIKE 'personal:%'` 会把 `Personal:alice` 等混合
+    /// 大小写 scope 误判为私有过度收口；substr 等值在两后端同为逐字节
+    /// 精确比较，双后端语料测试锁定。全程参数化（谓词零新绑定参数——
+    /// 两条 EXISTS 子查询全走 ?6），无注入面（preflight A1）。
     ///
     /// M11（R-M11-2）：scope 可携带尾星前缀语法（`team:eng*`）——前缀分支
     /// 走 `substr(scope, 1, ?8) = ?9`（?8 = 前缀字符窗宽、?9 = 前缀；
@@ -1060,18 +1072,29 @@ impl SqliteStore {
             _ => "(?3 IS NULL OR scope = ?3) AND (?8 IS NULL AND ?9 IS NULL)",
         };
         // 可见性片段恒引用 ?6（user）/ ?7（personal:<me>）；无视图时
-        // 中性占位（绑 NULL 恒真）。M32（spec §A1-2）：三段子 scope
-        // `personal:<owner>:<project>` 归首段 owner——`scope = ?7` 精确
-        // 命中（两段）∪ `substr(scope, 1, length(?7)) = ?7` 且后继字符为
-        // `:`（本人项目子树；substr 等值逐字节，与内存版
-        // [`ScopeView::is_visible`] 同口径——`personal:bob2` 不误命中
-        // `personal:bob`，分隔符必须是冒号）
+        // 中性占位（绑 NULL 恒真）。M48 四通道（spec §2.2，与内存版
+        // [`ScopeView::is_visible`] 同语义）：① 本人 personal 精确/子树
+        // （M32 三段子 scope 归首段 owner——substr 等值逐字节，
+        // `personal:bob2` 不误命中 `personal:bob`，分隔符必须是冒号）；
+        // ② 显式 ACL 行精确命中（行 > 档位）；③ 成员通道（team_members
+        // 子查询，成员根精确 ∪ 冒号子树）；④ 档位收紧（scope_meta private
+        // 反连接，personal 豁免）。零新绑定参数：两条 EXISTS 子查询全走
+        // ?6/?7，?1..?11 恒定绑定序不变。④ 的外层列必须限定
+        // `memories.scope`——brief 原稿的裸 `scope` 在子查询内被 m.scope
+        // 遮蔽（SQL 名字解析最内层优先），令 `scope = m.scope` 恒真、通道
+        // 死效（等价测试红锁定）；team_members 无 scope 列不受遮蔽，照
+        // brief 裸写
         let (vis_frag, user_v, personal_v) = match view {
             Some(v) => (
-                " AND (substr(scope, 1, 9) <> 'personal:' OR scope = ?7 \
+                " AND (scope = ?7 \
                    OR (substr(scope, 1, length(?7)) = ?7 \
                        AND substr(scope, length(?7) + 1, 1) = ':') \
-                   OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = ?6))",
+                   OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = ?6) \
+                   OR EXISTS (SELECT 1 FROM team_members t WHERE t.\"user\" = ?6 \
+                              AND (scope = t.team OR scope LIKE t.team || ':%')) \
+                   OR (substr(scope, 1, 9) <> 'personal:' \
+                       AND NOT EXISTS (SELECT 1 FROM scope_meta m WHERE m.visibility = 'private' \
+                                       AND (memories.scope = m.scope OR memories.scope LIKE m.scope || ':%'))))",
                 Some(v.user.clone()),
                 Some(format!("personal:{}", v.user)),
             ),

@@ -163,11 +163,18 @@ pub fn two_seg_root(scope: &str) -> String {
 /// 两个消费面同一语义：
 /// - **SQL 版**（[`StoreBackend::list_memories_visible`]，列表端点）：
 ///   同语义谓词下推进 WHERE（ACL 判定走库内子查询；成员/档位通道走库内
-///   team_members/scope_meta 子查询），
+///   team_members/scope_meta 子查询；private 收紧为 NOT EXISTS 反连接，
+///   外层列限定 `memories.scope`——子查询内裸 `scope` 会被 m.scope 遮蔽），
 ///   分页窗口在过滤后的行集上取（分页精确）；
 /// - **内存版**（检索融合后的行过滤，[`crate::Lingtai::hybrid_search_visible`]）：
 ///   以构造时携带的 ACL/成员/档位快照逐条判定（与 SQL 子查询同语义——双后端
 ///   参数化等价测试锁定）。
+///
+/// 等价前提（两通道判定的同构条件）：④ 内存版按两段根比对、SQL 版按
+/// `scope = m.scope OR scope LIKE m.scope || ':%'` 子树反连接——两者在
+/// scope_meta 行为两段根全形时逐点重合（行契约见 [`ScopeMetaRow`]）；
+/// 且根白名单无 `%`/`_` 通配符（LIKE 子树匹配安全前提，serve 写入面收口，
+/// 行契约见 [`TeamMemberRow`]）。
 ///
 /// 超管与无鉴权模式**不构造本视图**（调用方视图取值返回 None 走全可见
 /// 原路径——单 token/无鉴权行为零漂移）。
@@ -996,12 +1003,15 @@ pub trait StoreBackend: Send + Sync {
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>>;
 
-    /// 行级可见列表（M10-TA1，R-M10-1）：语义同 [`Self::list_memories`]
-    /// 加可见性谓词（见 [`ScopeView`]——`(substr(scope, 1, 9) <> 'personal:')
-    /// OR (scope = personal:<me>) OR (显式 ACL 行)`）下推进 SQL WHERE，
-    /// **LIMIT/OFFSET 分页窗口在谓词过滤后的行集上取**（分页精确——
-    /// R-M10-1 列表过滤在 SQL 谓词的裁定落点）。调用方对超管/无鉴权
-    /// 走 [`Self::list_memories`]（全可见，不构造视图）。
+    /// 行级可见列表（M10-TA1，R-M10-1；M48 四通道下推）：语义同
+    /// [`Self::list_memories`] 加可见性谓词（见 [`ScopeView`] 四通道判定树
+    /// ——① `scope = personal:<me>` 精确/冒号子树 ∪ ② 显式 ACL 行 ∪
+    /// ③ team_members 成员根子树 ∪ ④ 非 personal 且不在 scope_meta
+    /// private 根子树内）下推进 SQL WHERE，**LIMIT/OFFSET 分页窗口在谓词
+    /// 过滤后的行集上取**（分页精确——R-M10-1 列表过滤在 SQL 谓词的裁定
+    /// 落点）。子树匹配用 `LIKE root || ':%'`，安全前提 = 根白名单无
+    /// `%`/`_` 通配符（写入面收口，见 [`TeamMemberRow`]）。调用方对超管/
+    /// 无鉴权走 [`Self::list_memories`]（全可见，不构造视图）。
     async fn list_memories_visible(
         &self,
         type_: Option<&MemoryType>,
