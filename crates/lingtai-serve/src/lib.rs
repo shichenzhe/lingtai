@@ -407,7 +407,8 @@ pub struct PostgresCfg {
     /// 失败或锁不在 → `error!` + `exit(1)` fail-closed（宁可停服不可
     /// 双写）；成功静默零日志（可观察面不变——缺省开启为 M25 有意的
     /// 语义修订，README/design 由 Task 2 承接）。0 = 关闭逃生舱（回
-    /// M20 行为：split-brain 风险由部署侧自查承担）。
+    /// M20 行为：split-brain 风险由部署侧自查承担）。M49（spec §2）：
+    /// api 角色不持守卫连接，不 spawn 探活——本键对其不生效。
     pub guard_probe_secs: u32,
 }
 
@@ -1193,18 +1194,34 @@ pub async fn open_lingtai(cfg: &ServeConfig) -> anyhow::Result<(Arc<Lingtai>, St
             // store 边写同步钩子注入 + 启动 rebuild）；neo4j = 跨服务镜像
             //（attach 明确报错 R-M24-2 + 门面镜像槽 + 启动 rebuild 收敛）；
             // relational 缺省：零额外动作零漂移
-            let store = PgStore::connect_with_pool(dsn, dims, pg.max_pool, bm25).await?;
+            // M49（spec §2）：守卫降位——api 角色走 unguarded（不持锁不占
+            // 守卫连接，同库可与持锁 worker 并存）；all/worker 照旧持锁
+            // （advisory lock 语义 = 一库一调度器持有者，M20 fail-fast
+            // 不回归）
+            let store = if cfg.server.role.runs_schedulers() {
+                PgStore::connect_with_pool(dsn, dims, pg.max_pool, bm25).await?
+            } else {
+                PgStore::connect_with_pool_unguarded(dsn, dims, pg.max_pool, bm25).await?
+            };
             // M25（spec §12.21，R-M25-1/2/4）：守卫连接 split-brain 探活
             // ——周期经守卫连接自身跑锁持有自检；失败/失锁 → 生产闭包
             // error! + exit(1) fail-closed（宁可停服不可双写；测试注入
             // 面在 lingtai-core pg 用例）。guard_probe_secs=0 → 不 spawn
-            //（逃生舱，回 M20 行为）；成功静默零日志。图后端三分派分支
-            // 共用，故置于 match 之前注入。
-            let on_fail: lingtai_core::pg::GuardProbeFail = Arc::new(|msg: &str| {
-                tracing::error!("{msg}");
-                std::process::exit(1);
-            });
-            let _probe = store.spawn_guard_probe(pg.guard_probe_secs, on_fail);
+            //（逃生舱，回 M20 行为）；成功静默零日志。M49（spec §2）：
+            // api 角色不持守卫连接，不 spawn 探活（core 侧对 None 形态
+            // 亦短路——双保险）。图后端三分派分支共用，故置于 match
+            // 之前注入。
+            let _probe = if cfg.server.role.runs_schedulers() {
+                store.spawn_guard_probe(
+                    pg.guard_probe_secs,
+                    Arc::new(|msg: &str| {
+                        tracing::error!("{msg}");
+                        std::process::exit(1);
+                    }),
+                )
+            } else {
+                None
+            };
             match graph_kind {
                 lingtai_core::graph::GraphBackendKind::Relational => {}
                 lingtai_core::graph::GraphBackendKind::Age => {
@@ -1301,15 +1318,25 @@ async fn mount_neo4j(lt: &Lingtai, neo4j: lingtai_core::graph::Neo4jGraph) -> an
 
 /// 启动存储能力日志（M3-4）：一行 `storage=<backend> vectors=<引擎>`；
 /// postgres 时顺带探 pg_dump 可用性（缺失单次 warn"快照不可用"——
-/// 备份循环此后逐轮跳过并记 error，快照产物依赖 pg_dump）。
-pub fn log_storage_capabilities(kind: StorageKind) {
+/// 备份循环此后逐轮跳过并记 error，快照产物依赖 pg_dump）。M49
+/// （spec §2）：守卫日志行按角色分派——持锁角色（all/worker）报
+/// advisory lock 已取得（附 role）；api 副本报无守卫读扩容形态一行。
+pub fn log_storage_capabilities(kind: StorageKind, role: ServerRole) {
     tracing::info!("{}", storage_capability_line(kind));
     if let StorageKind::Postgres = kind {
         // M20：本函数在 open_lingtai 成功之后调用——PG 分支此时守卫
         // advisory lock 已取得（PgStore::connect 语义），info 一行如实
         // 报告（auth enabled 行同类：能力日志，分支 only，零漂移面
-        // 多一行）。
-        tracing::info!("{}", guard_lock_line());
+        // 多一行）。M49（spec §2）：仅持锁角色（runs_schedulers）打
+        // 守卫行；api 角色走 unguarded connect，改打无守卫行。
+        if role.runs_schedulers() {
+            tracing::info!("{}", guard_lock_line(role));
+        } else {
+            tracing::info!(
+                role = "api",
+                "lingtai-serve api 副本(无守卫无调度器,读扩容形态)"
+            );
+        }
         if !pg_dump_available() {
             tracing::warn!(
                 "快照不可用：pg_dump 不在 PATH（可安装 postgresql 客户端或设 PG_DUMP_BIN 指路；\
@@ -1334,10 +1361,12 @@ fn storage_capability_line(kind: StorageKind) -> String {
 /// M20 单写者守卫日志行（内容单测锁定）：PG 分支在 open_lingtai 成功
 /// （= 守卫 advisory lock 已取得）后打一行——key 直接消费 core 常量
 /// [`lingtai_core::pg::SERVE_GUARD_ADVISORY_KEY`]，与锁实现同源不漂移。
-fn guard_lock_line() -> String {
+/// M49（spec §2）：附 role——持锁角色 = 调度器持有者（worker/all 可辨）。
+fn guard_lock_line(role: ServerRole) -> String {
     format!(
-        "advisory lock acquired (key {:#x})",
-        lingtai_core::pg::SERVE_GUARD_ADVISORY_KEY
+        "advisory lock acquired (key {:#x}, role={})",
+        lingtai_core::pg::SERVE_GUARD_ADVISORY_KEY,
+        role_name(role)
     )
 }
 
@@ -1481,7 +1510,8 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
     }
     log_llm_capabilities(&cfg);
     let (lt, kind) = open_lingtai(&cfg).await?;
-    log_storage_capabilities(kind);
+    // M49（spec §2）：守卫日志行按角色分派（api 无守卫行）
+    log_storage_capabilities(kind, cfg.server.role);
     // Token 鉴权（M8-T1 / M15）：开 → 能力日志一行（info）；关 → 不打
     // （现状兼容）；空串 = 配置错误，明确报错退出；[auth] 段出现（M15 已
     // 移除）→ 报错附迁移指引；开启态 = bootstrap 超管 + users 表双源
@@ -3090,12 +3120,17 @@ mod tests {
     }
 
     /// M20 守卫日志行内容锁定：字面量断言（非同源 format! 重放）——
-    /// core 换 key 而忘改文案/反之，此测试即红。
+    /// core 换 key 而忘改文案/反之，此测试即红。M49：行附 role
+    /// （spec §2 持锁角色 = 调度器持有者，worker/all 可辨）。
     #[test]
     fn guard_lock_line_locks_key_hex() {
         assert_eq!(
-            guard_lock_line(),
-            "advisory lock acquired (key 0x4c494e4754410014)"
+            guard_lock_line(ServerRole::All),
+            "advisory lock acquired (key 0x4c494e4754410014, role=all)"
+        );
+        assert_eq!(
+            guard_lock_line(ServerRole::Worker),
+            "advisory lock acquired (key 0x4c494e4754410014, role=worker)"
         );
     }
 
