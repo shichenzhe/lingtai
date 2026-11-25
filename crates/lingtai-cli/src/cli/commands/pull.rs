@@ -7,8 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use lingtai_mcp::MemoryDto;
 
 /// 五类 type 的子目录名，兼作 scope 段保留字（防子 scope 与 type 目录撞名）。
-pub(crate) const TYPE_DIRS: [&str; 5] =
-    ["semantic", "procedural", "episodic", "feedback", "user"];
+pub(crate) const TYPE_DIRS: [&str; 5] = ["semantic", "procedural", "episodic", "feedback", "user"];
 /// 文件名保留字（同上防撞）。
 pub(crate) const RESERVED_FILES: [&str; 3] = ["MEMORY.md", "profile.md", "manifest.toml"];
 
@@ -51,7 +50,9 @@ pub(crate) fn is_profile_entry(m: &MemoryDto) -> bool {
 
 /// 展示标题：无标题条目取正文前 30 字符（search 表格同口径）。
 pub(crate) fn display_title(m: &MemoryDto) -> String {
-    m.title.clone().unwrap_or_else(|| m.body.chars().take(30).collect())
+    m.title
+        .clone()
+        .unwrap_or_else(|| m.body.chars().take(30).collect())
 }
 
 /// YAML 安全双引号串：单行化（换行 → 空格）+ 转义 `\`、`"` 与 C0 控制字符
@@ -83,7 +84,12 @@ fn entry_rel(dir: &str, m: &MemoryDto) -> String {
 }
 
 fn entry_content(m: &MemoryDto) -> String {
-    let tags = m.tags.iter().map(|t| yaml_str(t)).collect::<Vec<_>>().join(", ");
+    let tags = m
+        .tags
+        .iter()
+        .map(|t| yaml_str(t))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
         "---\nid: {}\ntype: {}\nscope: {}\nstatus: {}\ntitle: {}\ntags: [{}]\nmodified_at: {}\n---\n\n{}\n\n> 来源: {}\n",
         yaml_str(&m.id),
@@ -148,7 +154,11 @@ pub(crate) fn build_tree(entries: &[MemoryDto], meta: &PullMeta) -> Vec<(String,
         index_rows
             .entry(m.scope.clone())
             .or_default()
-            .entry(if is_profile_entry(m) { "profile".to_string() } else { m.type_.clone() })
+            .entry(if is_profile_entry(m) {
+                "profile".to_string()
+            } else {
+                m.type_.clone()
+            })
             .or_default()
             .push(format!("- [{}]({})", display_title(m), link));
     }
@@ -197,7 +207,10 @@ pub(crate) fn build_tree(entries: &[MemoryDto], meta: &PullMeta) -> Vec<(String,
 
 /// 原子落盘：非空无 manifest 的目录拒绝（防误删用户文件）；写入同父临时
 /// 目录 → 旧树换名 → 换入 → 删旧（窗口最小）；失败清理临时目录、尽力回滚。
-pub(crate) fn write_tree_atomic(root: &std::path::Path, files: &[(String, String)]) -> anyhow::Result<()> {
+pub(crate) fn write_tree_atomic(
+    root: &std::path::Path,
+    files: &[(String, String)],
+) -> anyhow::Result<()> {
     use anyhow::Context;
     if root.exists() {
         let nonempty = std::fs::read_dir(root)
@@ -212,9 +225,18 @@ pub(crate) fn write_tree_atomic(root: &std::path::Path, files: &[(String, String
             );
         }
     }
-    let unique = format!("{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0));
-    let tag = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "root".into());
-    let parent = root.parent().map(std::path::Path::to_path_buf)
+    let unique = format!(
+        "{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+    let tag = root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "root".into());
+    let parent = root
+        .parent()
+        .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| std::path::PathBuf::from("."));
     std::fs::create_dir_all(&parent).with_context(|| format!("create {}", parent.display()))?;
     let tmp = parent.join(format!(".lingtai-pull-tmp-{tag}-{unique}"));
@@ -243,7 +265,8 @@ pub(crate) fn write_tree_atomic(root: &std::path::Path, files: &[(String, String
             }
             let p = tmp.join(rel);
             if let Some(dir) = p.parent() {
-                std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("create {}", dir.display()))?;
             }
             std::fs::write(&p, content).with_context(|| format!("write {}", p.display()))?;
         }
@@ -258,7 +281,8 @@ pub(crate) fn write_tree_atomic(root: &std::path::Path, files: &[(String, String
     if had_old {
         if let Err(e) = std::fs::rename(root, &old) {
             cleanup(&tmp);
-            return Err(e).with_context(|| format!("rename {} → {}", root.display(), old.display()));
+            return Err(e)
+                .with_context(|| format!("rename {} → {}", root.display(), old.display()));
         }
     }
     if let Err(e) = std::fs::rename(&tmp, root) {
@@ -288,18 +312,24 @@ pub(crate) async fn refresh_shared_cache(
     meta: &PullMeta,
 ) -> anyhow::Result<usize> {
     let all = crate::cli::commands::watch::list_all_active(client, base, None).await?;
-    let shared: Vec<lingtai_mcp::MemoryDto> =
-        all.into_iter().filter(|m| is_shared_scope(&m.scope)).collect();
+    let shared: Vec<lingtai_mcp::MemoryDto> = all
+        .into_iter()
+        .filter(|m| is_shared_scope(&m.scope))
+        .collect();
     let files = build_tree(&shared, meta);
-    let n = files.iter().filter(|(p, _)| p.ends_with(".md") && *p != "MEMORY.md" && !p.ends_with("/MEMORY.md"))
+    let n = files
+        .iter()
+        .filter(|(p, _)| p.ends_with(".md") && *p != "MEMORY.md" && !p.ends_with("/MEMORY.md"))
         .count();
     write_tree_atomic(root, &files)?;
     Ok(n)
 }
 
 /// `--out` > `[client] shared_cache_dir`（非空）> `~/.lingtai/shared-cache`。
-fn cache_root(out: Option<std::path::PathBuf>, c: &crate::config::settings::ClientSettings)
-    -> anyhow::Result<std::path::PathBuf> {
+fn cache_root(
+    out: Option<std::path::PathBuf>,
+    c: &crate::config::settings::ClientSettings,
+) -> anyhow::Result<std::path::PathBuf> {
     if let Some(o) = out {
         return Ok(o);
     }
@@ -376,9 +406,11 @@ mod tests {
     #[test]
     fn personal_scopes_filtered_out() {
         let files = build_tree(
-            &[dto("A", "semantic", "personal:hjx", None, "x"),
-              dto("B", "semantic", "personal:alice:proj", None, "x"),
-              dto("C", "semantic", "team:eng", None, "x")],
+            &[
+                dto("A", "semantic", "personal:hjx", None, "x"),
+                dto("B", "semantic", "personal:alice:proj", None, "x"),
+                dto("C", "semantic", "team:eng", None, "x"),
+            ],
             &meta(),
         );
         assert!(paths(&files).contains(&"team/eng/semantic/C.md"));
@@ -387,7 +419,10 @@ mod tests {
 
     #[test]
     fn three_segment_scope_maps_nested_dir() {
-        let files = build_tree(&[dto("D", "procedural", "team:eng:proj", Some("流程"), "b")], &meta());
+        let files = build_tree(
+            &[dto("D", "procedural", "team:eng:proj", Some("流程"), "b")],
+            &meta(),
+        );
         assert!(paths(&files).contains(&"team/eng/proj/procedural/D.md"));
         assert!(paths(&files).contains(&"team/eng/proj/MEMORY.md"));
     }
@@ -395,11 +430,13 @@ mod tests {
     #[test]
     fn reserved_and_unsafe_scope_segments_skipped() {
         let files = build_tree(
-            &[dto("E", "semantic", "team:eng:semantic", None, "x"), // 保留字段
-              dto("F", "semantic", "team:en/g", None, "x"),          // 路径非法字符
-              dto("G", "semantic", "team::x", None, "x"),            // 空段
-              dto("H", "semantic", "team:..", None, "x"),            // ParentDir 段
-              dto("I", "semantic", "team:eng:.", None, "x")],        // CurDir 段
+            &[
+                dto("E", "semantic", "team:eng:semantic", None, "x"), // 保留字段
+                dto("F", "semantic", "team:en/g", None, "x"),         // 路径非法字符
+                dto("G", "semantic", "team::x", None, "x"),           // 空段
+                dto("H", "semantic", "team:..", None, "x"),           // ParentDir 段
+                dto("I", "semantic", "team:eng:.", None, "x"),
+            ], // CurDir 段
             &meta(),
         );
         // 全部跳过：只剩根索引与 manifest（空 scopes 表）
@@ -418,66 +455,113 @@ mod tests {
 
     #[test]
     fn entry_content_has_frontmatter_and_source_line() {
-        let files = build_tree(&[dto("C1", "semantic", "team:eng", Some("标题"), "正文")], &meta());
-        let (_, c) = files.iter().find(|(p, _)| p == "team/eng/semantic/C1.md").unwrap();
+        let files = build_tree(
+            &[dto("C1", "semantic", "team:eng", Some("标题"), "正文")],
+            &meta(),
+        );
+        let (_, c) = files
+            .iter()
+            .find(|(p, _)| p == "team/eng/semantic/C1.md")
+            .unwrap();
         assert!(c.starts_with("---\nid: \"C1\"\ntype: \"semantic\"\nscope: \"team:eng\"\nstatus: \"active\"\ntitle: \"标题\"\ntags: [\"rust\"]\nmodified_at: \"2026-11-24T00:00:00+08:00\"\n---\n\n正文\n\n> 来源: C1\n"));
     }
 
     #[test]
     fn scope_index_lists_by_type_with_relative_links() {
-        let no_title = dto("N1", "semantic", "team:eng", None, "无标题条目的正文超过三十个字符用于截断展示口径的断言——");
+        let no_title = dto(
+            "N1",
+            "semantic",
+            "team:eng",
+            None,
+            "无标题条目的正文超过三十个字符用于截断展示口径的断言——",
+        );
         let files = build_tree(std::slice::from_ref(&no_title), &meta());
-        let (_, idx) = files.iter().find(|(p, _)| p == "team/eng/MEMORY.md").unwrap();
+        let (_, idx) = files
+            .iter()
+            .find(|(p, _)| p == "team/eng/MEMORY.md")
+            .unwrap();
         assert!(idx.starts_with("# team:eng（1 条）\n\n## semantic（1 条）\n\n"));
         // 期望值用字面量而非 display_title 自证：正文 28 字符，30 字截断
         // 窗口覆盖全文，字面量即前 30 字符
         assert!(idx.contains(
-            "- [无标题条目的正文超过三十个字符用于截断展示口径的断言——](semantic/N1.md)\n"));
+            "- [无标题条目的正文超过三十个字符用于截断展示口径的断言——](semantic/N1.md)\n"
+        ));
     }
 
     #[test]
     fn root_index_sorted_with_counts_and_manifest() {
         let files = build_tree(
-            &[dto("A", "semantic", "project:lingtai", None, "x"),
-              dto("B", "semantic", "team:eng", None, "x"),
-              dto("C", "semantic", "team:eng", None, "x")],
+            &[
+                dto("A", "semantic", "project:lingtai", None, "x"),
+                dto("B", "semantic", "team:eng", None, "x"),
+                dto("C", "semantic", "team:eng", None, "x"),
+            ],
             &meta(),
         );
-        let root = files.iter().find(|(p, _)| p == "MEMORY.md").unwrap().1.clone();
+        let root = files
+            .iter()
+            .find(|(p, _)| p == "MEMORY.md")
+            .unwrap()
+            .1
+            .clone();
         let pos_eng = root.find("team:eng（2 条）→ team/eng/MEMORY.md").unwrap();
-        let pos_proj = root.find("project:lingtai（1 条）→ project/lingtai/MEMORY.md").unwrap();
+        let pos_proj = root
+            .find("project:lingtai（1 条）→ project/lingtai/MEMORY.md")
+            .unwrap();
         assert!(pos_proj < pos_eng, "scope 字典序");
         assert!(root.contains("2026-11-24T12:00:00+08:00"), "快照时间行");
-        let man = files.iter().find(|(p, _)| p == "manifest.toml").unwrap().1.clone();
+        let man = files
+            .iter()
+            .find(|(p, _)| p == "manifest.toml")
+            .unwrap()
+            .1
+            .clone();
         assert!(man.starts_with("generated_at = \"2026-11-24T12:00:00+08:00\"\nserver_url = \"http://127.0.0.1:8420\"\nidentity = \"default\"\ntotal = 3\n\n[scopes]\n"));
         assert!(man.contains("\"team:eng\" = 2\n") && man.contains("\"project:lingtai\" = 1\n"));
     }
 
     fn tmp_root(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir()
-            .join(format!("lingtai-pull-test-{tag}-{}", std::process::id()));
+        let d =
+            std::env::temp_dir().join(format!("lingtai-pull-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
     }
 
     fn tree(files: &[(&str, &str)]) -> Vec<(String, String)> {
-        files.iter().map(|(p, c)| (p.to_string(), c.to_string())).collect()
+        files
+            .iter()
+            .map(|(p, c)| (p.to_string(), c.to_string()))
+            .collect()
     }
 
     #[test]
     fn writes_files_and_creates_root() {
         let root = tmp_root("write");
-        let files = tree(&[("manifest.toml", "total = 1\n"), ("team/eng/semantic/A.md", "x")]);
+        let files = tree(&[
+            ("manifest.toml", "total = 1\n"),
+            ("team/eng/semantic/A.md", "x"),
+        ]);
         write_tree_atomic(&root, &files).unwrap();
-        assert_eq!(std::fs::read_to_string(root.join("team/eng/semantic/A.md")).unwrap(), "x");
+        assert_eq!(
+            std::fs::read_to_string(root.join("team/eng/semantic/A.md")).unwrap(),
+            "x"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn rebuild_removes_stale_files() {
         let root = tmp_root("rebuild");
-        write_tree_atomic(&root, &tree(&[("manifest.toml", "v1\n"), ("old/x.md", "1")])).unwrap();
-        write_tree_atomic(&root, &tree(&[("manifest.toml", "v2\n"), ("new/y.md", "2")])).unwrap();
+        write_tree_atomic(
+            &root,
+            &tree(&[("manifest.toml", "v1\n"), ("old/x.md", "1")]),
+        )
+        .unwrap();
+        write_tree_atomic(
+            &root,
+            &tree(&[("manifest.toml", "v2\n"), ("new/y.md", "2")]),
+        )
+        .unwrap();
         assert!(!root.join("old/x.md").exists(), "视图重建：旧条目文件消失");
         assert!(root.join("new/y.md").exists());
         std::fs::remove_dir_all(&root).unwrap();
@@ -501,11 +585,14 @@ mod tests {
         let files = tree(&[("manifest.toml", "m\n"), ("bad/\0x.md", "y")]);
         assert!(write_tree_atomic(&root, &files).is_err());
         assert!(!root.exists(), "不产生半棵树");
-        let leftovers: Vec<_> = std::fs::read_dir(root.parent().unwrap()).unwrap()
+        let leftovers: Vec<_> = std::fs::read_dir(root.parent().unwrap())
+            .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with(".lingtai-pull-tmp-lingtai-pull-test-atomic")
-                || n.starts_with(".lingtai-pull-old-lingtai-pull-test-atomic"))
+            .filter(|n| {
+                n.starts_with(".lingtai-pull-tmp-lingtai-pull-test-atomic")
+                    || n.starts_with(".lingtai-pull-old-lingtai-pull-test-atomic")
+            })
             .collect();
         assert!(leftovers.is_empty(), "临时目录清理：{leftovers:?}");
     }
@@ -519,11 +606,14 @@ mod tests {
         assert!(!parent.join("escape.md").exists(), "tmp 同级无 escape 文件");
         assert!(!root.join("escape.md").exists(), "root 内无 escape 文件");
         assert!(!root.exists(), "失败不落半棵树");
-        let leftovers: Vec<_> = std::fs::read_dir(&parent).unwrap()
+        let leftovers: Vec<_> = std::fs::read_dir(&parent)
+            .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with(".lingtai-pull-tmp-lingtai-pull-test-escape")
-                || n.starts_with(".lingtai-pull-old-lingtai-pull-test-escape"))
+            .filter(|n| {
+                n.starts_with(".lingtai-pull-tmp-lingtai-pull-test-escape")
+                    || n.starts_with(".lingtai-pull-old-lingtai-pull-test-escape")
+            })
             .collect();
         assert!(leftovers.is_empty(), "临时目录清理：{leftovers:?}");
     }
@@ -538,15 +628,28 @@ mod tests {
         let mut b = dto("PB", "user", "team:eng", Some("画像乙"), "画像正文乙");
         b.sources = vec!["lt:profile:team:eng".into()];
         let files = build_tree(&[a, b], &meta());
-        let man = files.iter().find(|(p, _)| p == "manifest.toml").unwrap().1.clone();
+        let man = files
+            .iter()
+            .find(|(p, _)| p == "manifest.toml")
+            .unwrap()
+            .1
+            .clone();
         assert!(man.contains("total = 1\n"), "manifest total 只计 1：{man}");
-        assert!(man.contains("\"team:eng\" = 1\n"), "scope 计数只计 1：{man}");
+        assert!(
+            man.contains("\"team:eng\" = 1\n"),
+            "scope 计数只计 1：{man}"
+        );
         // refresh_shared_cache 的返回值口径：非 MEMORY.md 的 .md 条目数 = 1
-        let n = files.iter().filter(|(p, _)| p.ends_with(".md")
-            && *p != "MEMORY.md" && !p.ends_with("/MEMORY.md")).count();
+        let n = files
+            .iter()
+            .filter(|(p, _)| p.ends_with(".md") && *p != "MEMORY.md" && !p.ends_with("/MEMORY.md"))
+            .count();
         assert_eq!(n, 1);
         // 文件仍后写覆盖（排序后 id 大者 PB 胜）
-        let (_, c) = files.iter().find(|(p, _)| p == "team/eng/profile.md").unwrap();
+        let (_, c) = files
+            .iter()
+            .find(|(p, _)| p == "team/eng/profile.md")
+            .unwrap();
         assert!(c.contains("画像正文乙"), "文件仍后写覆盖：{c}");
     }
 
@@ -560,11 +663,16 @@ mod tests {
             lt,
             governance: lingtai_serve::governance::GovernanceGate::default(),
             l0: lingtai_serve::l0::GenState::default(),
-            mcp: MemServer { backend, default_scope: "personal:default".into() },
+            mcp: MemServer {
+                backend,
+                default_scope: "personal:default".into(),
+            },
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
         reqwest::Url::parse(&format!("http://{addr}")).unwrap()
     }
 
@@ -615,8 +723,9 @@ mod tests {
         seed(&lt, MemoryType::Episodic, "personal:hjx", "3").await; // 被过滤
         let root = tmp_root("refresh");
         let m = meta();
-        let n = refresh_shared_cache(
-            &reqwest::Client::new(), &base, &root, &m).await.unwrap();
+        let n = refresh_shared_cache(&reqwest::Client::new(), &base, &root, &m)
+            .await
+            .unwrap();
         assert_eq!(n, 2, "personal 过滤后 2 条");
         assert!(root.join("team/eng/semantic").is_dir());
         assert!(root.join("project/lingtai/MEMORY.md").is_file());
@@ -633,10 +742,16 @@ mod tests {
         let base = spawn_serve(Arc::clone(&lt)).await;
         let root = tmp_root("fail");
         let m = meta();
-        refresh_shared_cache(&reqwest::Client::new(), &base, &root, &m).await.unwrap();
+        refresh_shared_cache(&reqwest::Client::new(), &base, &root, &m)
+            .await
+            .unwrap();
         // 指向无人监听端口 → Err 且旧树原样
         let dead = reqwest::Url::parse("http://127.0.0.1:1").unwrap();
-        assert!(refresh_shared_cache(&reqwest::Client::new(), &dead, &root, &m).await.is_err());
+        assert!(
+            refresh_shared_cache(&reqwest::Client::new(), &dead, &root, &m)
+                .await
+                .is_err()
+        );
         assert!(root.join("team/eng/semantic").is_dir(), "旧树不变");
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -654,24 +769,42 @@ mod tests {
         let m = meta();
         let client = reqwest::Client::new();
 
-        let n = refresh_shared_cache(&client, &base, &root, &m).await.unwrap();
+        let n = refresh_shared_cache(&client, &base, &root, &m)
+            .await
+            .unwrap();
         assert_eq!(n, 2);
         assert!(root.join(format!("team/eng/semantic/{gone}.md")).is_file());
 
         // 服务端不可达：Err 且旧树原样（spec B4）
         let dead = reqwest::Url::parse("http://127.0.0.1:1").unwrap();
-        assert!(refresh_shared_cache(&client, &dead, &root, &m).await.is_err());
-        assert!(root.join(format!("team/eng/semantic/{kept}.md")).is_file(), "死链后旧树不变");
+        assert!(
+            refresh_shared_cache(&client, &dead, &root, &m)
+                .await
+                .is_err()
+        );
+        assert!(
+            root.join(format!("team/eng/semantic/{kept}.md")).is_file(),
+            "死链后旧树不变"
+        );
 
         // 变更：归档 gone + 追加 new → 重拉 → gone 文件消失、new 出现
-        lt.set_status(&gone, MemoryStatus::Archived, "test", "e2e").await.unwrap();
+        lt.set_status(&gone, MemoryStatus::Archived, "test", "e2e")
+            .await
+            .unwrap();
         let _new = seed_ret_id(&lt, MemoryType::Procedural, "team:eng", "new").await;
         let _ = kept; // kept 全程存活
-        let n2 = refresh_shared_cache(&client, &base, &root, &m).await.unwrap();
+        let n2 = refresh_shared_cache(&client, &base, &root, &m)
+            .await
+            .unwrap();
         assert_eq!(n2, 2, "归档 1 追加 1");
-        assert!(!root.join(format!("team/eng/semantic/{gone}.md")).exists(),
-            "视图重建：归档条目文件消失");
-        assert!(root.join(format!("team/eng/procedural/{_new}.md")).is_file());
+        assert!(
+            !root.join(format!("team/eng/semantic/{gone}.md")).exists(),
+            "视图重建：归档条目文件消失"
+        );
+        assert!(
+            root.join(format!("team/eng/procedural/{_new}.md"))
+                .is_file()
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -679,7 +812,7 @@ mod tests {
     /// daemon 起真 serve，短 pull 周期，等两轮断言缓存树出现。
     #[tokio::test]
     async fn watch_daemon_refreshes_shared_cache_when_configured() {
-        use crate::cli::commands::watch::{run_daemon_with, SharedCacheRefresher};
+        use crate::cli::commands::watch::{SharedCacheRefresher, run_daemon_with};
         let data = tempfile::tempdir().unwrap();
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
         let memdir = tempfile::tempdir().unwrap();
@@ -689,7 +822,10 @@ mod tests {
         // tokio::spawn 要求 'static：dir/shared 先 owned 再 async move 进块
         // （watch.rs daemon 测试同款；断言与 brief 逐字一致）
         let dir_buf = memdir.path().to_path_buf();
-        let shared = SharedCacheRefresher { root: root.clone(), meta: meta() };
+        let shared = SharedCacheRefresher {
+            root: root.clone(),
+            meta: meta(),
+        };
         let handle = tokio::spawn(async move {
             run_daemon_with(
                 reqwest::Client::new(),
@@ -710,7 +846,10 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         handle.abort();
-        assert!(root.join("team/eng/semantic").is_dir(), "watch 叠加刷出共享缓存树");
+        assert!(
+            root.join("team/eng/semantic").is_dir(),
+            "watch 叠加刷出共享缓存树"
+        );
         assert!(root.join("manifest.toml").is_file());
         std::fs::remove_dir_all(&root).unwrap();
     }
