@@ -251,14 +251,17 @@ keep = 24
 # l0_lines = 15             # 产出行数上限（缺省 15；system prompt 约束 +
 #                           # 服务端行数钳制）
 
-# 检索参数（M5 加权 + M12 rrf_k + M21 graph_weight + M22 edge_weight_floor +
-# M26 rerank_top + M27 校准四键〔W2 路权/W6 精排上下文/W3 改写双路/W1 召回窗〕+
+# 检索参数（M5 加权 + M12 rrf_k + M26 rerank_top + M27 校准四键〔W2 路权/W6 精排上下文/W3 改写双路/W1 召回窗〕+
 # M36 type_weights〔spec §A3 type 路由〕；
 # 整段可省——冻结契约：
 # 本文件零新增生效键，只注释示例）。M12 校准落定缺省 = 0.1/0/τ30 + rrf_k 60（eval 全局最优
 # 0/0 与冻结 accept-m5 §1「缺省加权在位」验收冲突，冻结兼容域内取最优；
 # w_c 是实测有害因子（0.1 即压词法 R@5 至 0.839），R-M5-3 的 0.2/0.2
 # 温和缺省退役——实测表见 README「检索质量评测」节的调优指南）。
+#〔R-GRAPH-AB 2026-11-25：M21 检索图路（graph_weight）与 M22 边门槛
+#  （edge_weight_floor）两键已废弃移除——真实语料 A/B 判负（MRR -19.4%
+#   且与权重无关，弱共识邻居挤强命中；spec §12.17/12.18 废止）。曾配
+#   此两键的部署删除该两行即可。〕
 # [search]
 # recency_weight = 0.1      # recency 加权强度 w_r（0 = 关 recency 因子）
 # confidence_weight = 0.0   # confidence 加权强度 w_c（0 = 关 confidence 因子）
@@ -269,31 +272,6 @@ keep = 24
 #                           #   非零加权组合时杠杆放大（k=600+0.2/0.2 实测
 #                           #   R@5 塌到 0.412）；0 钳 1；改值用 eval 同
 #                           #   seed A/B——LINGTAI_EVAL_EXTRA_TOML 注入本段）
-# graph_weight = 0.0        # 检索图路（M21）：> 0 时 RRF 融合后叠加两路
-#                           #   命中记忆的 1 跳邻居第三路——邻居按「最高
-#                           #   ranked 端点 rank+1」派生 rank，浮现
-#                           #   fail-closed 过行级 ACL 与时间谓词（不可见
-#                           #   邻居不贡献不外泄不占槽）；缺省 0 = 图路
-#                           #   关闭，检索路径逐字节不变。值仅开关语义
-#                           #   （>0 即开）：0.01 与 100.0 行为相同——值不
-#                           #   进融合公式（RRF 1/(k+rank) 各路同构，连续
-#                           #   缩放无 eval 证据支持，M12 教训），改值即
-#                           #   换门不换强度。边由 dream link pass 产出
-#                           #   （[dream] 调度），收益正读数依赖先产边；
-#                           #   eval 同 seed A/B——LINGTAI_EVAL_EXTRA_TOML
-#                           #   注入本键（无证据不进生产缺省，M12 教训）
-# edge_weight_floor = 0.0    # 图路边 weight 门槛（M22）：值域 [0,1]，>1 等价图路
-#                           #   全关；纯门不缩放（缩放需矩阵证据，递延）；
-#                           #   缺省 0 = 不过滤（图路现状逐字节零漂移）；
-#                           #   > 0 时图路过滤链首道边级淘汰——weight <
-#                           #   floor 的边不贡献邻居（被淘汰邻居不进
-#                           #   explain graph_by_id，口径同其它被滤项）；
-#                           #   边 weight ∈ (0,1]（表级 CHECK），floor=1.0
-#                           #   即仅满权边贡献、floor=1.01 全部淘汰（=
-#                           #   图路全关，合法语义）。负值/NaN 启动明确
-#                           #   报错（配置错误不得静默）；缩放语义（weight
-#                           #   连续调制图路贡献）需 M21 图路 A/B 矩阵
-#                           #   证据再议（M12 教训：无证据不调参）。
 # rerank_top = 20           # 精排窗口（M26 follow-up）：融合序前 N 条送
 #                           #   reranker。缺省 20 = 历史现状零漂移；0 钳 1。
 #                           #   A 组实证 20→50 零差异（r@20 0.7160→0.7165

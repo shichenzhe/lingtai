@@ -110,16 +110,8 @@ pub struct HitExplain {
     /// 向量路排名（1 起；无 embedder/不在向量召回窗 → None）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vec_rank: Option<u32>,
-    /// RRF 融合分（纯 BM25 降级路 = 原始 BM25 分；M21 起图路开时含图路
-    /// 贡献——分解见 [`Self::graph_rank`]）。
+    /// RRF 融合分（纯 BM25 降级路 = 原始 BM25 分）。
     pub rrf: f32,
-    /// 图路派生排名（M21，`[search] graph_weight`，R-M21-3）：邻居按
-    /// 「其最高 ranked 端点的两路最优序位 + 1」派生；该值决定图路 id
-    /// 列表次序，实际 RRF 贡献 = `1/(k + 图路列表序位)`（同 rrf 各路
-    /// 口径，序位由派生 rank 排序得出）。图路关（缺省 0）或该条目无
-    /// 边证据 → None（键隔离：缺省世界响应形状零变化）。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub graph_rank: Option<u32>,
     /// recency 加成 `w_r·exp(-days/τ)`（因子关/从未访问 → None）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recency_boost: Option<f32>,
