@@ -147,10 +147,11 @@ OR NOT EXISTS (SELECT 1 FROM scope_meta m
 
 ## 6. promote 资格门扩展(唯一语义变化,单列)
 
-`is_member(acl, scope, user)`(promote.rs:260)→ `is_member(acl, member_roots, scope, user)`:显式 ACL 行 ≥Writer **或** 成员默认 ≥Writer(前缀命中)。
+`is_member(acl, scope, user)`(promote.rs:260)→ `is_member(acl, memberships, scope, user)`:显式 ACL 行 ≥Writer **或** 成员默认 ≥Writer(前缀命中)。
 
-- **L2**(project→team)目标 `team:<name>` 恰是成员根 → 团队 writer/admin 成员天然获泛化资格——M44"共享是成员的授权行为而非管理员的行政行为"(promote.rs:22-25)的意图,在成员实体落地后才有了真载体;
-- **L1**(personal→project)目标 `project:<slug>` **不在 team 子树内** → 成员默认不命中,行为零变化;
+**L2 现状修正(2026-11-25 SDD 裁定,实现期核实)**:M44 的 L2 相(project→team)**从设计起无资格门**——授权载体 = `project_team` 映射管理面(R-M44-5,仅超管可挂),全 workspace 仅 promote.rs:535(L1)一处 `is_member` 调用;Memory 在 L2 循环无 owner 字段可判。故成员默认通道的当前生产消费方为**零**,由纯函数测试锁定,属 R2(委派管理)/L4 接线的前瞻基建;为 L2 现加门 = 新语义面且必翻红既有零 ACL 集成用例(`l2_generalizes`),超出 M48 范围,不做。
+
+- **L1**(personal→project)目标 `project:<slug>` 不在 team 子树内 → 成员默认不命中,行为零变化;
 - 实现:promote 逐 owner 循环内多取一份本人成员行传入纯函数;测试自 promote.rs:943 扩。
 
 ## 7. 零变化清单
