@@ -10,7 +10,7 @@
 
 | 路由 | 方法 | 权限 |
 |---|---|---|
-| `/api/search` | GET | 已认证 reader+（?q/&limit/&offset/&scope=（含尾星）/&status/&since/&until/&explain=1；M47 起 additive `graph_hits` 键） |
+| `/api/search` | GET | 已认证 reader+（?q/&limit/&offset/&scope=（含尾星）/&status/&since/&until/&explain=1；additive `graph_hits` 键） |
 | `/api/memories` | GET/POST | list（全过滤参数）· save（恒 pending） |
 | `/api/memories/upsert-by-source` | POST | writer+（mtime 仲裁，响应含 skipped_stale；新 source 受门禁） |
 | `/api/memories/{id}` | GET/PATCH | 读 · 编辑（版本链） |
@@ -23,7 +23,7 @@
 | `/api/admin/embed-backfill` | POST | 超管（向量回填） |
 | `/api/stats` | GET | 已认证 |
 | `/api/l0` | GET | 已认证（[gen] l0=false → 404） |
-| `/api/transcripts/{id}` | GET | 已认证（T0 原文回溯，双语义：`:id` = ULID 行 id 直读（行 owner 门）或 URL 编码 `lt:t:` 指针（`?owner=` 必带且 == 请求者，缺/空 400；两代指针分径——新格式哈希门控 exact/changed / 旧格式行 id 回表；无行 200+missing 与 404 分层）；`?max_chars=` 钳 [1,24000] 缺省 24000；**M46 起窄放行**见下文第 2 节；原文未脱敏——本人租户限制是安全边界） |
+| `/api/transcripts/{id}` | GET | 已认证（T0 原文回溯，双语义：`:id` = ULID 行 id 直读（行 owner 门）或 URL 编码 `lt:t:` 指针（`?owner=` 必带且 == 请求者，缺/空 400；两代指针分径——新格式哈希门控 exact/changed / 旧格式行 id 回表；无行 200+missing 与 404 分层）；`?max_chars=` 钳 [1,24000] 缺省 24000；**交接单窄放行**见下文第 2 节；原文未脱敏——本人租户限制是安全边界） |
 | `/api/handoffs` | POST/GET | 已认证（建单 from_user=请求者强制，工作位校验：from==to 须 machine/agent 至少一项差异否则 400；列表 `?direction=in\|out\|all` + `?status=` 缺省活跃单，超管全量；响应不含 bundle 全文） |
 | `/api/handoffs/{id}` | GET | from/to/超管可读（全量 bundle；越权 404——存在性不泄露；additive `declined` 键） |
 | `/api/handoffs/{id}/accept` | POST | 仅 to（非 pending 409） |
@@ -36,7 +36,7 @@
 | `/api/users`、`/api/users/{u}/…` | GET/POST · POST reset-token/disable/enable · DELETE | **仅超管**（建/重置一次性返回 token；最后超管行禁删——单语句条件判定） |
 | `/mcp` | POST | streamable-http MCP（多用户模式仅超管直连；非 `/api` REST 面，不计入 30 route 项——lib.rs `route_service` 挂载） |
 
-## 2. 交接单通道与 transcripts 窄放行（M46）
+## 2. 交接单通道与 transcripts 窄放行
 
 交接单是**独立通道**（新表 + 新端点 + 单播语义），与记忆体系（promote/审核/检索/ACL）完全解耦，唯一交点是建单时读 from 的记忆/会话。核心设计约束：
 
@@ -60,9 +60,9 @@ EXISTS (SELECT 1 FROM handoffs h
 
 ## 3. MCP 工具（5 个，wire 冻结——additive 键为明示授权扩展面，破例记档见 docs/frozen-contracts.md）
 
-`mem_search(query, type?, scope?)`（scope 支持尾星前缀值语法；无时间参数；**M47 起返回包络 `{hits, graph_hits?}`**——`hits` 条目形状与排序不变，`graph_hits` 为实体图谱独立上下文块：命中实体的 1-2 跳关系子图线性化文本，每条 `src_name → predicate → dst_name` + `source_memory_id` 下钻锚 + `src_status` 溯源记忆当前状态；disabled / scope 无锚 / 实体无匹配时键缺席）、`mem_get(id)`（additive `sources_readable` 键——存在可下钻指针（`lt:t:` 或记忆指针族 `lt:e:`/`lt:promote:`/`lt:generalize:` 任一）→ true）、`mem_add`（恒 pending）、`mem_capture(kind, payload?)`（会话流水归档，经 core 门面单点）、`mem_source(id)`（聚合回溯：`lt:t:` 指针 T0 原文 + 记忆指针族三前缀按 id 回表——status ∈ exact/changed（+note）/missing；未命中 → null）。
+`mem_search(query, type?, scope?)`（scope 支持尾星前缀值语法；无时间参数；**返回包络 `{hits, graph_hits?}`**——`hits` 条目形状与排序不变，`graph_hits` 为实体图谱独立上下文块：命中实体的 1-2 跳关系子图线性化文本，每条 `src_name → predicate → dst_name` + `source_memory_id` 下钻锚 + `src_status` 溯源记忆当前状态；disabled / scope 无锚 / 实体无匹配时键缺席）、`mem_get(id)`（additive `sources_readable` 键——存在可下钻指针（`lt:t:` 或记忆指针族 `lt:e:`/`lt:promote:`/`lt:generalize:` 任一）→ true）、`mem_add`（恒 pending）、`mem_capture(kind, payload?)`（会话流水归档，经 core 门面单点）、`mem_source(id)`（聚合回溯：`lt:t:` 指针 T0 原文 + 记忆指针族三前缀按 id 回表——status ∈ exact/changed（+note）/missing；未命中 → null）。
 
-stdio（DirectBackend 进程内直调 core）与 http（RestBackend→REST，被 REST 全部治理语义覆盖）双传输同工具面；指针解析原语单点在 core `tpointer`。实体图谱查询侧起步用关键词/规范化名子串匹配（LLM 抽查询实体递延）；**不做**图路加权重排、结果集注入、兜底触发——graph_hits 是独立上下文块，怎么用由消费方决定（避开 M21 死因：图信号与向量信号同排序冗余竞争）。
+stdio（DirectBackend 进程内直调 core）与 http（RestBackend→REST，被 REST 全部治理语义覆盖）双传输同工具面；指针解析原语单点在 core `tpointer`。实体图谱查询侧起步用关键词/规范化名子串匹配（LLM 抽查询实体递延）；**不做**图路加权重排、结果集注入、兜底触发——graph_hits 是独立上下文块，怎么用由消费方决定（避开检索图路〔已废止〕当年的死因：图信号与向量信号同排序冗余竞争）。
 
 `sources` 携带的溯源指针族（五前缀；解析原语在 core `tpointer`）：
 
@@ -72,11 +72,11 @@ stdio（DirectBackend 进程内直调 core）与 http（RestBackend→REST，被
 | `lt:e:<id>` | 升格簇的 episodic 原件 | dream upgrade |
 | `lt:file:<相对路径>` | watch 同步的源文件 | watch push |
 | `lt:profile:<user>` | 画像件的聚合输入库 | dream profile |
-| `lt:promote:<原id>` / `lt:generalize:<原id>` | 晋升/泛化的原件 | dream promote（M44） |
+| `lt:promote:<原id>` / `lt:generalize:<原id>` | 晋升/泛化的原件 | dream promote |
 
 `mem_source` / `GET /api/transcripts/{id}` 消费 `lt:t:`；记忆指针族按 id 回表仅认 `lt:e:` / `lt:promote:` / `lt:generalize:` 三前缀（archived 放行、不递归）——`lt:file:` / `lt:profile:` 只作 sources 数据面，不经指针解析回表。
 
-**M47 包络破例注记**：MCP wire 稳定铁则（工具签名/参数形状不变）下，`mem_search` 返回包络是已记档的授权破例（R-M47-6，见 [docs/frozen-contracts.md](frozen-contracts.md)）——工具名/参数名/hits 条目形状不动，数组顶层无法 additive 挂键，旧索引式消费者按 `.hits` 适配。
+**mem_search 包络破例注记**：MCP wire 稳定铁则（工具签名/参数形状不变）下，`mem_search` 返回包络是已记档的授权破例（见 [docs/frozen-contracts.md](frozen-contracts.md)）——工具名/参数名/hits 条目形状不动，数组顶层无法 additive 挂键，旧索引式消费者按 `.hits` 适配。
 
 ## 4. Web UI（零 JS，html_escape 全覆盖，22 路由）
 

@@ -8,11 +8,11 @@ Self-hosted Agent memory hub service (Rust workspace): memories and the session 
 
 ## Features
 
-- **Handoff channel (M46)**: cross-user / cross-machine / cross-Agent session handoff notes — self-contained bundle + drillable session transcripts + gen injection
-- **Entity graph (M47)**: dream extracts an entity-predicate-entity triple graph from memories; retrieval results attach an independent `graph_hits` context block
+- **Handoff channel**: cross-user / cross-machine / cross-Agent session handoff notes — self-contained bundle + drillable session transcripts + gen injection
+- **Entity graph**: dream extracts an entity-predicate-entity triple graph from memories; retrieval results attach an independent `graph_hits` context block
 - **Multi-Agent ingestion**: raw session data import from 10 Agent products (+ 2 stubs), with a common layer for segmentation / redaction / time fidelity
-- **Memory tiering (M30-M32)**: dream's ten-pass offline consolidation (encode / audit / upgrade / merge / profile / decay / link / entity / promote), with LLM output taking effect via auto-approval
-- **Project promotion (M44)**: two-tier promotion of shared knowledge, personal → project → team (dual-alive — copy, never move; traceable via pointers)
+- **Memory tiering**: dream's ten-pass offline consolidation (encode / audit / upgrade / merge / profile / decay / link / entity / promote), with LLM output taking effect via auto-approval
+- **Project promotion**: two-tier promotion of shared knowledge, personal → project → team (dual-alive — copy, never move; traceable via pointers)
 - **Hybrid retrieval + rerank**: two-way RRF fusion of BM25 + vector, conditional rerank / MMR / query rewrite — zero drift when unconfigured
 
 For details on each feature, follow the documentation map below into the corresponding section.
@@ -51,6 +51,8 @@ Integration assets live in `integrations/claude-code/` (three hook scripts + set
 2. **Hooks**: replace `/path/to` in the three hook commands with the actual path of this repository; optional env: `LINGTAI_USER` (index scope) / `LINGTAI_URL` / `LINGTAI_TOKEN` (credentials when serve runs with auth enabled).
 3. **Memory spec**: merge `CLAUDE-memory.md` into the project `CLAUDE.md` (iron rules such as retrieve-before-answer, and semantic memories requiring validation in two independent scenarios).
 
+Other MCP clients (Codex CLI / Cursor / Gemini CLI / ...): see **docs/integrations.md** for the client panorama and the two generic MCP connection forms (stdio gateway / http endpoint) — any MCP-capable client works.
+
 ## Documentation
 
 Documentation authority order: the docs/ section (factual authority — the code prevails) > this README; `docs/specs/` and `.superpowers/sdd/` are process-output records (historical archives, not the current source of truth).
@@ -62,12 +64,12 @@ Documentation authority order: the docs/ section (factual authority — the code
 | docs/api.md | Full reference of all 30 REST routes + MCP wire + full table of 15 CLI subcommands + provenance pointer family |
 | docs/configuration.md | Full configuration reference (server / client / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]`) |
 | docs/deployment.md | Deployment topologies: SQLite / PG trio in three forms / single-writer guard / snapshot disaster recovery / graph engine |
-| docs/integrations.md | Multi-Agent ingestion support matrix + Claude Code three-step integration and hooks + watch / pull consumption surface |
+| docs/integrations.md | Client panorama (MCP access, two forms) + multi-Agent ingestion support matrix + Claude Code deep integration and hooks + watch / pull consumption surface |
 | docs/testing.md | Testing system / container matrix / testing pitfalls / accept acceptance / eval benchmarking |
 | docs/frozen-contracts.md | Frozen contract clauses in full (accept script freeze / config zero-effective keys / MCP wire stability / zero-drift invariant / stats five keys) |
-| `docs/specs/` (four files) | Process-output records (historical archives): main spec summary / memory tiering & auto-approval / M46 handoff channel / M47 entity graph — not the current source of truth; for current designs see the docs/ section |
+| `docs/specs/` (four files) | Process-output records (historical archives): main spec summary / memory tiering & auto-approval / handoff channel / entity graph — not the current source of truth; for current designs see the docs/ section |
 
-The "why" ledger (complete R-XX-N adjudication chain): `.superpowers/sdd/<plan>/progress.md`.
+The "why" ledger (complete adjudication chain): `.superpowers/sdd/<plan>/progress.md`.
 
 ## Testing
 

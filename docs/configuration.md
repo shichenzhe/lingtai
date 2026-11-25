@@ -15,7 +15,7 @@ This document is the **authoritative reference for every section/key/default** o
 |---|---|---|
 | `server.bind` | `0.0.0.0:8420` | Listen address |
 | `server.auth_token` | none | Bootstrap super admin (optional; the management channel for users-table multi-user mode) |
-| `[auth]` (any form, including an empty section) | — | **Removed (M15)**: presence fails startup with migration guidance; accounts live in the users table |
+| `[auth]` (any form, including an empty section) | — | **Removed**: presence fails startup with migration guidance; accounts live in the users table |
 
 Minimal customization example (for the full commented dictionary see the frozen `config.example.toml` — that file has zero effective keys):
 
@@ -65,15 +65,15 @@ bind = "0.0.0.0:8420"
 | `dream.decay_soft_days` | 90 | ×0.9 with floor 0.1; 0=soft tier off |
 | `dream.decay_hard_days` | 180 | and conf<0.2 → conflict proposal; both params 0 = the whole tier off |
 | `dream.redact` | true | LLM pipeline double-filtering switch |
-| `dream.audit_on_write` | true | M43 on-write contradiction hook switch |
+| `dream.audit_on_write` | true | On-write audit contradiction hook switch |
 | `dream.profile` | true | Profile-level switch |
-| `dream.invalidate_on_rewrite` | true | M14 session-rollback soft-invalidation linkage — when Rewrite re-captures, old source memories are batch-set to conflict (soft-invalidation never deletes, manual rollback possible); false = the three-state verdict is still returned but no linkage |
+| `dream.invalidate_on_rewrite` | true | Session-rollback soft-invalidation linkage — when Rewrite re-captures, old source memories are batch-set to conflict (soft-invalidation never deletes, manual rollback possible); false = the three-state verdict is still returned but no linkage |
 | `dream.promote` | true | Promotion-tier master switch (false = short-circuits the whole tier; default zero drift is guaranteed by the ACL eligibility gate) |
 | `dream.promote_scan` | 500 | Per-round candidate cap (near-window, no watermark; 0=off) |
 | `dream.promote_confidence_floor` | 0.7 | L1 low-confidence human-review threshold |
 | `dream.generalize_confidence_floor` | 0.8 | L2 generalization human-review threshold (stricter than L1) |
 | `dream.promote_dedup_sim` | 0.6 | Pre-write dedup similarity floor against the target store (shared by L1/L2) |
-| `dream.entity_graph.enabled` | **false** | M47 entity-graph master switch (cost gate; false = skip entirely without consuming the watermark, re-enabling resumes scanning from the watermark) |
+| `dream.entity_graph.enabled` | **false** | Entity-graph master switch (cost gate; false = skip entirely without consuming the watermark, re-enabling resumes scanning from the watermark) |
 | `dream.entity_graph.hops` | 1 | Entity adjacency traversal hop cap (query-surface parameter; clamped to 1..=2 to prevent deep-chain explosion) |
 | `dream.link.top_n` | 8 | Link-tier knn candidate neighbor count; 0=that tier off |
 | `dream.link.sim_floor` | 0.35 | Link-tier candidate cosine floor |
@@ -109,16 +109,15 @@ bind = "0.0.0.0:8420"
 | `search.recency_tau_days` | 30 | τ |
 | `search.rrf_k` | 60 | RRF constant (0 clamped to 1) |
 | `search.query_rewrite` | false | BM25-road query rewrite (double gate: requires `[llm.chat]`; on failure falls back to the original query) |
-| `search.graph_weight` | 0.0 | Retrieval graph-road switch — **the value is switch-semantics only: >0 turns it on without scaling the contribution**; 0 = short-circuits entirely, zero drift |
-| `search.edge_weight_floor` | 0.0 | Graph-road edge-level threshold — 0=no filtering, >0 eliminates edges with weight<floor at the first gate; **>1 is legal = equivalent to the graph road fully off** |
+| ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **Removed 2026-11-25**: the retrieval graph road was repealed after the real-corpus A/B measured a uniform negative gain (MRR -19.4%, weight-independent). Deployments that still set these keys get a TOML unknown-key error on restart — delete the two lines |
 | `search.rerank_top` | 20 | Re-ranking window (0 clamped to 1) |
 | `search.bm25_road_weight` | 1.0 | RRF BM25-road weight (0 = zero contribution from that road; negatives clamped to 0; NaN errors; inf is legal) |
-| `search.vec_road_weight` | 1.0 | RRF vector-road weight (the graph road as third road is never weighted) |
+| `search.vec_road_weight` | 1.0 | RRF vector-road weight |
 | `search.rerank_context` | `plain` | Re-ranking text context: `plain` / `meta` (appends date+tags); unknown values error at parse time |
 | `search.query_rewrite_roads` | `bm25` | Which roads the query rewrite feeds: `bm25` / `both` |
 | `search.hybrid_recall` | 30 | Recall count for the two roads (0 clamped to 1; the over-fetch window is capped at CAP 200) |
-| `search.mmr_lambda` | 0.0 | MMR diversity re-ranking λ: when >0, MMR selection picks limit items from the re-ranking/weighted window; off by default (R-M45-3) |
-| `search.type_weights.<type>` | no sub-table = all 1 | M36 type routing weights: five explicit type keys, the hybrid ranking segment multiplies each row by w_type; 0 = invalid (rejected at parse) |
+| `search.mmr_lambda` | 0.0 | MMR diversity re-ranking λ: when >0, MMR selection picks limit items from the re-ranking/weighted window; off by default |
+| `search.type_weights.<type>` | no sub-table = all 1 | Type routing weights: five explicit type keys, the hybrid ranking segment multiplies each row by w_type; 0 = invalid (rejected at parse) |
 
 ## 10. Client (~/.lingtai/config.toml, [client])
 

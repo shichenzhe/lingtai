@@ -10,7 +10,7 @@ English | [简体中文](deployment.zh-CN.md)
 
 ## 2. PostgreSQL trio deployment
 
-- **PG trio deployment**: three forms — the official paradedb image (ships pg_search+pgvector+preload) / existing PG plus deb/rpm/pkg packages (PG15+, `shared_preload_libraries='pg_search'` required) / managed PG without preload → the `bm25_backend="tantivy"` escape hatch. Connect doctrine: `CREATE EXTENSION IF NOT EXISTS pg_search` + the extversion ≥ 0.25 generation gate (R-M16-6) + v9 index self-healing. For the full deployment-topology picture see §7 of this document; for the key map of the team template `config.server.example.toml` see [configuration.md](configuration.md).
+- **PG trio deployment**: three forms — the official paradedb image (ships pg_search+pgvector+preload) / existing PG plus deb/rpm/pkg packages (PG15+, `shared_preload_libraries='pg_search'` required) / managed PG without preload → the `bm25_backend="tantivy"` escape hatch. Connect doctrine: `CREATE EXTENSION IF NOT EXISTS pg_search` + the extversion ≥ 0.25 generation gate + v9 index self-healing. For the full deployment-topology picture see §7 of this document; for the key map of the team template `config.server.example.toml` see [configuration.md](configuration.md).
 
 Minimal PG configuration (missing dsn / unreachable at startup = explicit error, never a silent fallback to sqlite):
 
@@ -40,7 +40,7 @@ max_pool = 8                   # bm25_backend defaults to pg_search; "tantivy" =
 ## 6. export and residue cleanup
 
 - **export**: the Markdown escape hatch (exports the memory tier by scope/status; `--with-transcripts` opts in to appending T0 originals — `--transcript-max-chars` defaults to 24000 following the dream 24k convention, 0 means no truncation, and truncated lines are marked with `truncated`/`chars_total` rather than silently cut; local direct read = filesystem permission is the authorization). UI side: the `/ui/export` page + `/ui/export/download` single-file download (per-item semantics shared with and reused from the CLI).
-- **cleanup-tmp.sh** (archived under `scripts/archive/`, R-SCRPT-2): residue cleanup (dry-run by default; `--yes <path>` + a `--count N` lock + 24h age protection).
+- **cleanup-tmp.sh** (archived under `scripts/archive/` per the two-round script-consolidation rulings): residue cleanup (dry-run by default; `--yes <path>` + a `--count N` lock + 24h age protection).
 
 ## 7. Deployment topologies
 

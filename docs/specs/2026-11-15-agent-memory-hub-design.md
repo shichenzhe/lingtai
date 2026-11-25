@@ -618,3 +618,13 @@ L0 事实源升级为**可插拔双后端**，四根支柱：
 **读数（devlog 库回填实测）**：748 条扫描 → 2607 实体 / 2447 关系 / 0 LLM 失败 / 417 invalid 清洗；**人审 85%（20 条随机、点估计——n=20 的 95%CI [64%,95%]，统计强度薄弱引用须带此限定；≥80% 门**——瑕疵形态字段实体化/撞名泛化/个别幻觉，prompt 收口径是迭代面）；B 类全 miss 查询找回 2/2（graph_hits 带回 gold 实体圈）；成本 ≈2.9 秒/条（首扫一次性，增量只对新记忆）。team/project scope 恒空图（R-M47-5 递延）。
 
 **实施**：`0a1784c`（T1 存储 v14）/ `d5b8c29`（T2 entity pass）/ `e76fa47`（T3 消费面）/ `772956b`（T3 review Med：outputSchema requiredness）+ docs commit；三 task scoped review 全 PASS。让号注记：立项时号 M46，与并行 handoff 线撞号后用户裁定 A 让号为 M47（R-M47-4——分支早期名 m46-entity-graph 与 commit 0a1784c/d5b8c29 的 message 含旧号，历史保真不改写）。同窗递延：R-M47-7（m43-reg 副本上全 pass 开启时前序 pass 阻塞轮循环 + 副本状态漂移——回填以配置隔离绕过，机理待诊与 M47 正交）；匹配口径收窄（长度门/前缀锚定/查询侧 LLM 抽取）；additive 块 fail-closed 与主检索耦合的降级面。
+
+### 12.44 R-GRAPH-AB 修订：M21 检索图路废弃（2026-11-25，用户裁定「清理 M21 无用代码和文档」——§12.17/§12.18 条款废止）
+
+**判负证据**（真实语料 A/B，v4 devlog 冻结库 1342 记忆 + 8565 link 边、混合形态、219 LLM 派生查询）：`graph_weight=0.1` 与 `0.3` **同伤**——MRR 0.8531→0.6880/0.6888（-19.4%）、R@5 0.9725→0.9450，与权重无关 = 第三路 RRF 本身污染排序（link 边是「同主题」弱共识非「同 gold」等价，联想价值已被 R@20 召回并集〔基线 0.99〕覆盖）——与 A 组召回窗扩大判负同模式（弱共识挤强命中）。R-M22-2 递延的 A/B 矩阵兑现，答案为负。
+
+**废止面**：`[search]` `graph_weight`/`edge_weight_floor` 两键、hybrid_search 图路段、`rrf_add_road`、explain `graph_rank` 键、图路专属测试 17+2 个、`dream/tests/link.rs` 图路消费段（降级为产边+读回数据层闭环）；曾配该两键的部署重启时 TOML 报 unknown key，按文案删除即可。
+
+**保留面（共享设施，图路之外的消费方在）**：`memory_edges` 数据层 / dream link pass / `GET /api/graph`（M23）/ graph.rs 三实现（AGE/Neo4j 投影，用户裁定保留）/ M47 实体图谱（`entities_for`/`relations_from_entities` 独立实现，零依赖被废代码）。M47 graph_hits 的「独立上下文块不进排序」设计正是本判负的教训吸收。
+
+**过程发现**（实现事实，随废入档）：图路只在完整混合形态生效——纯 BM25 降级路（embedder-None）early-return 在图路段之前；不配 `[llm.embedding]` 时库内有向量也不加载。

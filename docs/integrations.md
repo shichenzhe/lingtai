@@ -2,7 +2,7 @@
 
 English | [简体中文](integrations.zh-CN.md)
 
-> **Purpose**: This file is the authoritative document for LingTai's sync and ingestion integration surface — watch sync, the offline shared cache (`lingtai pull`), multi-Agent session ingestion (`lingtai-ingest`), and the Claude Code integration assets (the three hook scripts / the settings template / the memory guidelines). Integration asset sources live in `integrations/claude-code/` (hooks in its `hooks/` subdirectory).
+> **Purpose**: This file is the authoritative document for LingTai's sync and ingestion integration surface — watch sync, the offline shared cache (`lingtai pull`), multi-Agent session ingestion (`lingtai-ingest`), and the Agent-client access surface (the MCP client panorama + the Claude Code integration assets: the three hook scripts / the settings template / the memory guidelines). Integration asset sources live in `integrations/claude-code/` (hooks in its `hooks/` subdirectory).
 
 ## 1. watch sync
 
@@ -21,32 +21,51 @@ English | [简体中文](integrations.zh-CN.md)
 
   Each adapter ships measured **default scan roots** (`default_roots()`, defaulting to whichever exist; when none exist, `import` errors out and lists the default roots — specify one with `--path <root>`); SQLite-shaped sources are always opened **read-only** (missing table / missing database = an empty scan, not an error).
 
-## 4. Claude Code integration assets (`integrations/claude-code/`)
+## 4. Agent client access (MCP)
 
-Directory contents: `hooks/` (three scripts) + `settings.example.json` + `CLAUDE-memory.md`.
+LingTai connects to **any MCP-capable Agent client** — Claude Code, Codex CLI, Cursor, OpenCode, Gemini CLI, Windsurf, VS Code, and more. On top of MCP, the ingestion side separately supports session-history import from 12 Agent products (10 implemented adapters + 2 stubs — see §3).
 
-**Three-step setup** (this section is the authority for the setup manual; for the full MCP wire picture see [docs/api.md](api.md)):
+### 4.1 Generic MCP access (any client)
+
+Two connection forms cover every MCP client (pick whichever matches the client's config shape):
+
+- **stdio gateway form**: register an `mcpServers.lingtai` entry (JSON-shaped client config) / an `[mcp_servers.lingtai]` section (TOML-shaped) whose launch command is `lingtai local` — the per-machine stdio MCP gateway (default `127.0.0.1:8421`) that forwards uniformly to serve;
+- **http form**: point the client at the serve endpoint `http://<host>:8420/mcp` (streamable-http MCP; in multi-user mode direct `/mcp` connection is super-admin only — normal users go through the local gateway holding that user's token, see [architecture.md](architecture.md) §5).
+
+### 4.2 Claude Code deep integration (`integrations/claude-code/`)
+
+Claude Code is the deepest-integrated client: it currently ships the **complete integration assets** (MCP settings template + the three hook scripts + the memory spec), wired in by manual copy — the three-step setup below is the authority for the setup manual (for the full MCP wire picture see [docs/api.md](api.md)). Directory contents: `hooks/` (three scripts) + `settings.example.json` + `CLAUDE-memory.md`.
 
 1. **MCP**: copy the `mcpServers.lingtai` block from `settings.example.json` into your project (or `~/.claude/settings.json`); point `env.LINGTAI_URL` at the serve address.
 2. **Hooks**: in the settings template's three hook commands, replace `/path/to` with this repository's actual path; optional env vars are listed on each script's line below (`LINGTAI_USER` / `LINGTAI_URL` / `LINGTAI_TOKEN`).
-3. **Memory guidelines**: merge `CLAUDE-memory.md` into your project `CLAUDE.md` — the iron rules such as retrieve-before-answer and semantic-requires-two-independent-scenarios are in §4.3.
+3. **Memory guidelines**: merge `CLAUDE-memory.md` into your project `CLAUDE.md` — the iron rules such as retrieve-before-answer and semantic-requires-two-independent-scenarios are in §4.5.
 
-### 4.1 The three hook scripts
+### 4.3 The three hook scripts
 
 - **`hooks/session-start.sh`**: injects the `lingtai index` memory index (a catalog view of ≤200 lines; the Agent drills into details on demand over MCP); `LINGTAI_USER` selects the scope (default `personal:default`); lingtai missing / failing / empty index all exit 0 silently — it never blocks the session.
 - **`hooks/session-end.sh`**: reads `transcript_path` / `session_id` from stdin JSON and archives the session ledger via curl straight to `POST /api/capture` (not via the CLI — `LINGTAI_URL` is the report address; `LINGTAI_TOKEN` carries credentials explicitly; when serve runs without auth, none is injected).
-- **`hooks/precompact.sh`**: prints a plain-text pre-compaction context hint to stdout (**Claude Code PreCompact contract**: additionalContext is not supported; output beginning with `{` gets JSON-parsed with no fallback — hence always plain text; the official per-hook injection cap is **10000 characters**, and the over-limit case keeps the first 10k + appends the official truncation marker); self-truncates at 120 lines / 9500 characters (leaving headroom under the official counting); lingtai missing / failing / empty index exits 0 silently — it never blocks compaction (R-M7-4).
+- **`hooks/precompact.sh`**: prints a plain-text pre-compaction context hint to stdout (**Claude Code PreCompact contract**: additionalContext is not supported; output beginning with `{` gets JSON-parsed with no fallback — hence always plain text; the official per-hook injection cap is **10000 characters**, and the over-limit case keeps the first 10k + appends the official truncation marker); self-truncates at 120 lines / 9500 characters (leaving headroom under the official counting); lingtai missing / failing / empty index exits 0 silently — it never blocks compaction.
 
-### 4.2 The settings template (`settings.example.json`)
+### 4.4 The settings template (`settings.example.json`)
 
 - `mcpServers.lingtai`: command `lingtai` + args `local` (the per-machine stdio MCP gateway); env sets `LINGTAI_URL` (the token is injected via `LINGTAI_TOKEN` — env takes precedence over `[client] auth_token` in `~/.lingtai/config.toml`; when serve runs without auth, configure nothing and send nothing; comment keys inside the template must be deleted once used).
 - The three hook templates: `SessionStart` / `SessionEnd` wire up their corresponding scripts directly; `PreCompact` carries `matcher: "manual|auto"` — both compaction trigger modes pass through precompact.sh.
 
-### 4.3 The memory guidelines (`CLAUDE-memory.md`)
+### 4.5 The memory guidelines (`CLAUDE-memory.md`)
 
 Agent usage guidelines to merge into the project `CLAUDE.md` (per the file's current content):
 
-- Session-start retrieval: go straight to `mem_search` hybrid retrieval across all types (M36's final ruling A3-1 declared type routing the loser — no per-type rounds; with a reranker configured, hits are reranked automatically, with episodic and semantic participating in the same pool); when process details / provenance are needed, `mem_source` drills down along the pointer — semantic's `lt:e:` entries lead to the episodic originals (drill-down can continue), episodic's `lt:t:` entries lead to the raw transcript text.
+- Session-start retrieval: go straight to `mem_search` hybrid retrieval across all types (type routing was evaluated and dropped — no per-type rounds; with a reranker configured, hits are reranked automatically, with episodic and semantic participating in the same pool); when process details / provenance are needed, `mem_source` drills down along the pointer — semantic's `lt:e:` entries lead to the episodic originals (drill-down can continue), episodic's `lt:t:` entries lead to the raw transcript text.
 - For questions touching past work / preferences / lessons learned, run `mem_search` before answering; when the user says "remember this / always do it this way from now on", call `mem_add` (pick the type by: episodic = one-off event, procedural = fixed procedure, semantic = verified pattern; never tag semantic without validation across two independent scenarios).
 - The 【LingTai 记忆索引】 injected into new sessions is only a catalog — drill into details with `mem_get`; before context compaction (/compact or automatic compaction) the index is injected again — if clues go missing after compaction, recover them with `mem_search` instead of inventing them.
 - When the server is unreachable (MCP call failure / `lingtai doctor` FAIL), fall back to the local copy of shared memory: first read the master index at `<shared_cache_dir>/MEMORY.md`, locate the scope, then read the subdirectory `MEMORY.md`, or Grep the tree directly (frontmatter scope/type/tags all work as grep anchors). The copy is a snapshot as of `manifest.toml`'s `generated_at`; label it truthfully when citing; while offline, write operations are unavailable (tell the user honestly; never fabricate a successful write).
+
+### 4.6 Quick-setup commands (**Planned — not yet implemented**)
+
+To match mainstream onboarding ergonomics (`claude mcp add` one-liners / Cursor deeplinks / community curl|bash installers), a `lingtai install <agent>` subcommand is planned — it writes the corresponding client config automatically:
+
+- `claude-code`: register the MCP server + the hook paths + a prompt to merge the memory spec;
+- `codex`: write the `[mcp_servers.lingtai]` section into `~/.codex/config.toml`;
+- `cursor`: write `~/.cursor/mcp.json`;
+
+with a symmetric `lingtai uninstall <agent>`. **Planned — not yet implemented**; until it lands, use the manual steps above.

@@ -2,7 +2,7 @@
 
 [English](integrations.md) | 简体中文
 
-> **定位**：本文件是 LingTai 同步采集集成面的权威文档——watch 同步、离线共享缓存（`lingtai pull`）、多 Agent 会话采集（`lingtai-ingest`）与 Claude Code 接入物（hooks 三脚本 / settings 模板 / 记忆规范）。接入物源码在 `integrations/claude-code/`（hooks 在其 `hooks/` 子目录）。
+> **定位**：本文件是 LingTai 同步采集集成面的权威文档——watch 同步、离线共享缓存（`lingtai pull`）、多 Agent 会话采集（`lingtai-ingest`）与 Agent 客户端接入面（MCP 客户端全景 + Claude Code 接入物：hooks 三脚本 / settings 模板 / 记忆规范）。接入物源码在 `integrations/claude-code/`（hooks 在其 `hooks/` 子目录）。
 
 ## 1. watch 同步
 
@@ -21,32 +21,51 @@
 
   各家 adapter 带实测**默认扫描根**（`default_roots()`，缺省用存在者；全缺时 `import` 报错列出默认根，用 `--path <root>` 指定）；SQLite 形态源一律**只读打开**（缺表/缺库 = 空扫描非错误）。
 
-## 4. Claude Code 接入物（`integrations/claude-code/`）
+## 4. Agent 客户端接入（MCP）
 
-目录实况：`hooks/`（三脚本）+ `settings.example.json` + `CLAUDE-memory.md`。
+lingtai 经 MCP 可接入**任意支持 MCP 的 Agent 客户端**——Claude Code、Codex CLI、Cursor、OpenCode、Gemini CLI、Windsurf、VS Code 等。MCP 之外，采集面另支持 12 家 Agent 会话历史导入（10 家实现 adapter + 2 stub——见 §3）。
 
-**三步接入**（接入手册权威即本节；MCP wire 全貌见 [docs/api.md](api.md)）：
+### 4.1 通用 MCP 接入（任意客户端）
+
+两种接入形态覆盖一切 MCP 客户端（按客户端配置形态任选）：
+
+- **stdio 网关形态**：JSON 形客户端注册 `mcpServers.lingtai` 条目 / TOML 形客户端注册 `[mcp_servers.lingtai]` 段，启动命令为 `lingtai local`——每台机器的 stdio MCP 网关（缺省 `127.0.0.1:8421`），统一转发 serve；
+- **http 形态**：指向 serve 端点 `http://<host>:8420/mcp`（streamable-http MCP；多用户模式直连 `/mcp` 仅超管——普通用户走持本人 token 的 local 网关，见 [architecture.md](architecture.md) §5）。
+
+### 4.2 Claude Code 深度集成（`integrations/claude-code/`）
+
+Claude Code 是集成最深的客户端：目前提供**完整集成物**（MCP settings 模板 + hooks 三脚本 + 记忆规范），手动复制接入——下述三步即接入手册权威（MCP wire 全貌见 [docs/api.md](api.md)）。目录实况：`hooks/`（三脚本）+ `settings.example.json` + `CLAUDE-memory.md`。
 
 1. **MCP**：把 `settings.example.json` 的 `mcpServers.lingtai` 复制进项目（或 `~/.claude/settings.json`）；`env.LINGTAI_URL` 指向 serve 地址。
 2. **Hooks**：把 settings 模板三处 hook 命令中的 `/path/to` 替换为本仓库实际路径；可选 env 见下方各脚本行（`LINGTAI_USER` / `LINGTAI_URL` / `LINGTAI_TOKEN`）。
-3. **记忆规范**：把 `CLAUDE-memory.md` 并入项目 `CLAUDE.md`——先检索后回答、semantic 需两个独立场景验证等铁则见 §4.3。
+3. **记忆规范**：把 `CLAUDE-memory.md` 并入项目 `CLAUDE.md`——先检索后回答、semantic 需两个独立场景验证等铁则见 §4.5。
 
-### 4.1 hooks 三脚本
+### 4.3 hooks 三脚本
 
 - **`hooks/session-start.sh`**：注入 `lingtai index` 记忆索引（≤200 行目录视图，细节由 Agent 经 MCP 按需深读）；`LINGTAI_USER` 定 scope（缺省 `personal:default`）；lingtai 缺失 / 失败 / 空索引均静默退出 0，绝不阻塞会话。
 - **`hooks/session-end.sh`**：读 stdin JSON 的 `transcript_path` / `session_id`，经 curl 直连 `POST /api/capture` 归档底账（不走 CLI——`LINGTAI_URL` 上报地址、`LINGTAI_TOKEN` 显式带凭证，serve 未开鉴权则不注入）。
-- **`hooks/precompact.sh`**：明文 stdout 输出压缩前上下文提示（**Claude Code PreCompact 契约**：不支持 additionalContext；`{` 开头输出会被 JSON 解析无回退——故恒明文；官方每 hook 注入上限 **10000 字符**，超限保留前 10k + 追加官方截断标记）；自截断 120 行 / 9500 字符（留官方计法余量）；lingtai 缺失 / 失败 / 空索引静默退出 0，绝不阻塞压缩（R-M7-4）。
+- **`hooks/precompact.sh`**：明文 stdout 输出压缩前上下文提示（**Claude Code PreCompact 契约**：不支持 additionalContext；`{` 开头输出会被 JSON 解析无回退——故恒明文；官方每 hook 注入上限 **10000 字符**，超限保留前 10k + 追加官方截断标记）；自截断 120 行 / 9500 字符（留官方计法余量）；lingtai 缺失 / 失败 / 空索引静默退出 0，绝不阻塞压缩。
 
-### 4.2 settings 模板（`settings.example.json`）
+### 4.4 settings 模板（`settings.example.json`）
 
 - `mcpServers.lingtai`：command `lingtai` + args `local`（每台机器的 stdio MCP 网关），env 注 `LINGTAI_URL`（token 经 `LINGTAI_TOKEN` 注入——env 优先于 `~/.lingtai/config.toml` 的 `[client] auth_token`，serve 未开鉴权则不配置不发送；模板内注释键用后须删）。
 - 三 hook 模板：`SessionStart` / `SessionEnd` 直接挂对应脚本；`PreCompact` 带 `matcher: "manual|auto"`——两种压缩触发方式都过 precompact.sh。
 
-### 4.3 记忆规范（`CLAUDE-memory.md`）
+### 4.5 记忆规范（`CLAUDE-memory.md`）
 
 并入项目 `CLAUDE.md` 的 Agent 使用规范（按文件现行内容）：
 
-- 会话启动检索：直接 `mem_search` 全类型混合检索（M36 终局裁定 A3-1 type 路由判负，不按 type 分轮；配置 reranker 时命中自动重排，episodic 与 semantic 同池参与）；需要过程细节/出处时 `mem_source` 顺指针下钻——semantic 的 `lt:e:` 条目到情景原件（可再下钻），episodic 的 `lt:t:` 条目到 transcript 原文。
+- 会话启动检索：直接 `mem_search` 全类型混合检索（type 路由经评测判负淘汰，不按 type 分轮；配置 reranker 时命中自动重排，episodic 与 semantic 同池参与）；需要过程细节/出处时 `mem_source` 顺指针下钻——semantic 的 `lt:e:` 条目到情景原件（可再下钻），episodic 的 `lt:t:` 条目到 transcript 原文。
 - 涉及既往工作/偏好/教训的问题，先 `mem_search` 检索再回答；用户说"记住这条 / 以后都这样"时调 `mem_add`（type 按 episodic=单次事件、procedural=固定流程、semantic=已验证规律选择；未经两个独立场景验证不得标 semantic）。
 - 新会话注入的【LingTai 记忆索引】只是目录，细节用 `mem_get` 深读；上下文压缩（/compact 或自动压缩）前会再次注入该索引——压缩后若发现线索丢失，以 `mem_search` 找回而非臆造。
 - 服务端不可达时（MCP 调用失败 / `lingtai doctor` FAIL）fallback 到共享记忆本地副本：先读 `<shared_cache_dir>/MEMORY.md` 总索引，按 scope 定位后读子目录 `MEMORY.md`，或直接 Grep 该树（frontmatter 的 scope/type/tags 均可作 grep 锚点）。副本为 `manifest.toml` 的 `generated_at` 时刻快照，引用时如实标注；离线期间写操作不可用（如实告知用户，不臆造写入成功）。
+
+### 4.6 快捷接入命令（**规划中，尚未实现**）
+
+对齐主流接入体验（`claude mcp add` 一行命令 / Cursor deeplink / 社区 curl|bash 通用安装器），规划 `lingtai install <agent>` 子命令——自动写入对应客户端配置：
+
+- `claude-code`：注册 MCP server + hooks 路径 + 提示并入记忆规范；
+- `codex`：写 `~/.codex/config.toml` 的 `[mcp_servers.lingtai]` 段；
+- `cursor`：写 `~/.cursor/mcp.json`；
+
+并配对称的 `lingtai uninstall <agent>`。**规划中，尚未实现**——落地前请用上述手动步骤。
