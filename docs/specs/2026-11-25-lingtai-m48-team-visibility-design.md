@@ -1,6 +1,6 @@
 # LingTai M48:团队成员实体与 scope 可见性档位(team_members + scope_meta)
 
-**状态**:设计已批准(用户 2026-11-25 会话逐节确认 §0-§6;spec 终审中)
+**状态**:已批准实施(用户 2026-11-25 会话逐节确认 §0-§6 并终审通过 spec)
 **日期**:2026-11-25
 **适用范围**:lingtai(跨 crate:core / serve / dream;cli 与 mcp 零改动)
 **前置阅读**:../architecture.md §3(数据模型)/ §4(scope/ACL)/ §5(认证)、../api.md、../frozen-contracts.md
