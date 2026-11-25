@@ -1,0 +1,21 @@
+# environments/cluster/server-config.toml —— 集群共享配置模板
+# role 由各服务 env 注入(LINGTAI_ROLE > toml,M49 spec §1),此处不写死
+[server]
+bind = "0.0.0.0:8420"
+# auth_token = "..."            # 集群务必开鉴权(成员 token 走 users 表)
+
+[storage]
+backend = "postgres"
+data_dir = "/data"
+
+[storage.postgres]
+dsn = "postgresql://lingtai:lingtai@db:5432/lingtai"
+max_pool = 8                     # api 副本数 × 此值 + worker 8 + 守卫 1 ≤ PG max_connections
+
+[dream]
+schedule_secs = 3600
+
+[backup]
+strategy = "snapshot"
+interval_secs = 300
+keep = 24
