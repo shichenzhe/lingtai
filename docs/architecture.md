@@ -4,7 +4,7 @@ English | [简体中文](architecture.zh-CN.md)
 
 > **About this document**: The architecture panorama of LingTai — data model, scope and authentication, retrieval subsystem, Dream offline pipeline, write governance, security posture, and known boundaries. Implementation status matches the current code (state as of 2026-11-25). For the API surface see `docs/api.md`; for deployment and storage operations see `docs/deployment.md`; the authoritative clauses of the frozen contracts (stats five keys / MCP wire / zero-drift rule) live in `docs/frozen-contracts.md`; process output records (historical specs) live in `docs/specs/`. Per-item "why" rulings are recorded in `.superpowers/sdd/<plan>/progress.md`.
 >
-> **Quick numbers**: 6 crates + 1 integration directory; 13 core tables (including the edge table and the two entity-graph tables; vector storage and the PG-side bm25 index sit outside the core tables; migrations v1..v14); REST 30 route entries (36 method handlers) + 22 UI routes + MCP 5 tools; CLI 15 top-level subcommands (`config` carries 3 subcommands of its own); dream ten passes (9 pass functions + the encode built-in on-write audit hook); graph-engine adapter with 3 implementations (Relational / AGE / Neo4j).
+> **Quick numbers**: 6 crates + 1 integration directory; 13 core tables (including the edge table and the two entity-graph tables; vector storage and the PG-side bm25 index sit outside the core tables; migrations v1..v14); REST 30 route entries (36 method handlers) + 22 UI routes + MCP 5 tools; CLI 17 top-level subcommands (`config` carries 3 subcommands of its own); dream ten passes (9 pass functions + the encode built-in on-write audit hook); graph-engine adapter with 3 implementations (Relational / AGE / Neo4j).
 
 ---
 
@@ -62,7 +62,7 @@ lingtai/
 │   ├── lingtai-serve    # axum：REST + /mcp streamable-http + 零 JS UI + auth +
 │   │                    #   备份调度 + dream_sched（十 pass）/ ingest_sched（增量采集）
 │   │                    #   + governance + l0
-│   └── lingtai-cli      # lingtai 二进制（15 顶层子命令 + config 3 子命令）
+│   └── lingtai-cli      # lingtai 二进制（17 顶层子命令 + config 3 子命令）
 ├── integrations/claude-code/   # hooks：session-start / session-end / precompact
 │                               #   + settings.example.json + CLAUDE-memory.md
 ├── environments/pg17-all/      # 测试容器 compose（PG17 三合一 age+pg_search+vector）
