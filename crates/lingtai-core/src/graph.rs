@@ -754,9 +754,10 @@ mod graph_tests {
     use crate::pg::PgStore;
     use crate::sqlite::SqliteStore;
 
-    /// AGE 容器（lingtai-age-test @15434）用例串行锁：与 15432/15433 容器
-    /// 互为独立库，独立锁即可（dual_tests 先例）。
-    static AGE_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    // AGE 用例不再持有独立锁：2026-11-25 单容器三库矩阵下 AgeHarness 的
+    // `PgStore::connect`（LINGTAI_TEST_AGE_DSN → lingtai_age）与 tantivy /
+    // pgsearch 套同实例取同一把 M20 守卫 key，`pg_locks` 计数跨库可见——
+    // 统一改取 crate::pg::tests_pg_guard（PG_GUARD），三套互相串行。
 
     fn nm(body: &str, scope: &str) -> NewMemory {
         NewMemory {
@@ -833,7 +834,7 @@ mod graph_tests {
             eprintln!("skip-warn: LINGTAI_TEST_AGE_DSN 未设置，AGE 用例跳过");
             return None;
         };
-        let g = AGE_GUARD.lock().await;
+        let g = crate::pg::tests_pg_guard().lock().await;
         let pg = PgStore::connect(&dsn, 2, crate::pg::Bm25Backend::Tantivy)
             .await
             .expect("LINGTAI_TEST_AGE_DSN 已设但连接失败");
@@ -1547,8 +1548,9 @@ mod graph_tests {
 
     // ---- M24（spec §12.20）：Neo4jGraph 第三实现 ----
 
-    /// Neo4j 容器（lingtai-neo4j-test @17687）用例串行锁：与 PG/AGE 容器
-    /// 互为独立服务，独立锁即可（AGE_GUARD 先例）。
+    /// Neo4j 容器（lingtai-neo4j-test @17687）用例串行锁：Neo4j 独立
+    /// server（无 PG advisory key 面）、夹具存储面用 sqlite——与 PG 三库
+    /// 测试套无共享实例，独立锁即可。
     static NEO4J_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// `LINGTAI_TEST_NEO4J_URI`（`neo4j://user:pass@host:port`）→ attach
