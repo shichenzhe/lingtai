@@ -577,12 +577,16 @@ impl PgStore {
                 .context("pg_try_advisory_lock 执行失败（M20 serve 守卫）")?;
             if !locked {
                 // 持锁方诊断（best-effort）：pg_stat_activity 可见性受角色权限
-                // 限制，取不到不影响主错误文案（明确报错铁则优先）
+                // 限制，取不到不影响主错误文案（明确报错铁则优先）。
+                // 库过滤（a.datname）：pg_locks 实例级视图，单容器三库矩阵
+                // 下它库同键守卫行同样可见——不过滤会把非阻塞方的它库
+                // 持锁会话误列进诊断文案。
                 let holders = sqlx::query(
                     "SELECT a.pid, coalesce(a.client_addr::text, '?') \
                      FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
                      WHERE l.locktype = 'advisory' AND l.objsubid = 1 \
-                   AND (l.classid::bigint << 32 | l.objid::bigint) = $1",
+                   AND (l.classid::bigint << 32 | l.objid::bigint) = $1 \
+                   AND a.datname = current_database()",
                 )
                 .bind(SERVE_GUARD_ADVISORY_KEY)
                 .fetch_all(&mut *guard)
@@ -634,8 +638,9 @@ impl PgStore {
     /// 同连接探活才能发现 TCP 半开，借池连接探活测的是别的连接）跑锁
     /// 持有自检（M20 持锁诊断同款探针谓词）：
     /// `SELECT 1 FROM pg_locks WHERE locktype='advisory' AND objsubid=1
-    /// AND (classid::bigint<<32|objid::bigint)=$1`——既探活又验证锁还在
-    /// （连接活但锁被清的极端态同覆盖）。探针查询以
+    /// AND (classid::bigint<<32|objid::bigint)=$1 AND 库过滤`——既探活又
+    /// 验证锁还在（连接活但锁被清的极端态同覆盖；库过滤防它库同键行
+    /// 遮蔽失锁判定——pg_locks 实例级视图）。探针查询以
     /// `tokio::time::timeout` 10s 封顶（T1 评审 Minor-1）：黑洞分区
     /// （包静默丢弃无 RST/FIN）下查询永不返回——超时 = 失败，与查询
     /// Err 同路交 `on_fail`，fail-closed 不被挂起。查询 Err、超时
@@ -684,7 +689,9 @@ impl PgStore {
                         sqlx::query_scalar::<_, i32>(
                             "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
                              AND objsubid = 1 \
-                             AND (classid::bigint << 32 | objid::bigint) = $1",
+                             AND (classid::bigint << 32 | objid::bigint) = $1 \
+                             AND database = (SELECT oid FROM pg_database \
+                                             WHERE datname = current_database())",
                         )
                         .bind(SERVE_GUARD_ADVISORY_KEY)
                         // 双解引用：MutexGuard → PoolConnection →（DerefMut）
@@ -8967,10 +8974,16 @@ mod dual_tests {
         s.truncate_for_test().await.unwrap();
 
         // 前置实证：connect 成功 = 守卫 session 真持锁（pg_locks 可见，
-        // i64 单参形态 classid:objid = key 高 32 位:低 32 位、objsubid = 1）
+        // i64 单参形态 classid:objid = key 高 32 位:低 32 位、objsubid = 1）。
+        // 库过滤：pg_locks 为实例级视图——单容器三库矩阵（2026-11-24 起）
+        // 下它库（pgsearch/AGE 夹具，各自独立互斥锁）同键守卫行同样可见，
+        // 不过滤则并行跑用例时计数虚高（held=2 假红）；advisory 行的
+        // database 列 = 取锁会话所在库 OID，按当前库收口。
         let held: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
-             AND objsubid = 1 AND (classid::bigint << 32 | objid::bigint) = $1",
+             AND objsubid = 1 AND (classid::bigint << 32 | objid::bigint) = $1 \
+             AND database = (SELECT oid FROM pg_database \
+                             WHERE datname = current_database())",
         )
         .bind(SERVE_GUARD_ADVISORY_KEY)
         .fetch_one(&s.pool)
@@ -9103,12 +9116,13 @@ mod dual_tests {
     }
 
     /// 守卫会话 pid（经池连接查 pg_locks×pg_stat_activity——M20 持锁
-    /// 诊断 SQL 同款谓词；pid 列 int4）。
+    /// 诊断 SQL 同款谓词 + 库过滤；pid 列 int4）。
     async fn guard_pid(s: &PgStore) -> i32 {
         sqlx::query_scalar(
             "SELECT a.pid FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
              WHERE l.locktype = 'advisory' AND l.objsubid = 1 \
-             AND (l.classid::bigint << 32 | l.objid::bigint) = $1",
+             AND (l.classid::bigint << 32 | l.objid::bigint) = $1 \
+             AND a.datname = current_database()",
         )
         .bind(SERVE_GUARD_ADVISORY_KEY)
         .fetch_one(&s.pool)
