@@ -29,6 +29,12 @@
 //! 9+10 收口点 4（DELETE project 行视同调档 internal 校验；team 侧免校验）；
 //! 收口点 3 目标对（挂新映射目标 team private 且 project 更开放 → 409）。
 //!
+//! Task 8 追加（UI /teams 页零 JS + ui_project_team_set 天花板绕过面闭合）：
+//! 非超管四路由 403 / 超管 200 含成员表+档位表+三 form / POST set 303 回跳
+//! 成员落地（审计 added/changed 二分 + removed）/ POST meta 违例态 409 页含
+//! 违例明细不落库 / ui_project_team_set 倒挂映射 409 且行未落（R-M48-4 UI
+//! 绕过面闭合——此前直调 set_project_team 无校验）。
+//!
 //! 聚合/幂等 DAO 语义的双后端（PG）等价在 lingtai-core 参数化用例锁定；
 //! 本文件走 sqlite 生产全链。
 
@@ -39,7 +45,7 @@ use std::path::Path;
 
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use lingtai_core::backend::{Role, StoreBackend, Visibility};
 use tower::ServiceExt;
 
@@ -869,4 +875,442 @@ async fn project_team_put_new_mapping_ceiling_409() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK, "一致态挂映射放行");
+}
+
+// ---- Task 8：UI /teams 页（零 JS）+ ui_project_team_set 天花板绕过面闭合 ----
+//
+// 断言面（brief Step 3 + 移交收口）：非超管四路由 403 / 超管 200 含成员表
+// （team_members）+ 档位表 + 三 form / POST set 303 回跳且成员落地（含审计
+// added/changed 二分）/ POST meta 违例态 409 页含违例明细（不落库）/
+// ui_project_team_set 倒挂映射 409 且行未落（R-M48-4 UI 绕过面闭合）。
+
+/// 响应体字符串（acl.rs `body_string` 同款——UI 断言面用）。
+async fn body_string(resp: axum::http::Response<Body>) -> String {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+/// cookie GET（UI 页面读取——cookie 是 UI 专属凭证，acl.rs UI 用例同款）。
+async fn cookie_get(app: &axum::Router, token: &str, uri: &str) -> axum::http::Response<Body> {
+    req(
+        app,
+        "GET",
+        uri,
+        &[("cookie".to_string(), format!("lingtai_auth={token}"))],
+        "",
+    )
+    .await
+}
+
+/// cookie + form POST（UI 表单写路径，`application/x-www-form-urlencoded`
+/// ——axum Form 提取器要求；acl.rs UI 用例同款）。
+async fn form_post(
+    app: &axum::Router,
+    token: &str,
+    uri: &str,
+    body: &str,
+) -> axum::http::Response<Body> {
+    req(
+        app,
+        "POST",
+        uri,
+        &[
+            ("cookie".to_string(), format!("lingtai_auth={token}")),
+            (
+                "content-type".to_string(),
+                "application/x-www-form-urlencoded".to_string(),
+            ),
+        ],
+        body,
+    )
+    .await
+}
+
+/// 断言面 1：非超管四路由全 403（GET /teams + 三 POST——UI 静态 403 页，
+/// 与 REST JSON 403 同判不同皮）；副作用零。
+#[tokio::test]
+async fn teams_ui_non_super_forbidden_all_four_routes() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let tok = create_user_via_api(&app, "oliver").await;
+
+    // GET /teams → 403 HTML 页（非超管直达同样拦下）
+    let resp = cookie_get(&app, &tok, "/teams").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "非超管 GET /teams 应 403"
+    );
+    let html = body_string(resp).await;
+    assert!(html.contains("403"), "403 页形态：{html}");
+    assert!(html.contains("团队管理权限"), "403 页说明团队管理面");
+
+    // 三 POST 全 403（门在 Form 提取之后、写之前——acl UI 同位）
+    for (uri, body) in [
+        ("/ui/teams/set", "team=team:eng&user=carol&role=reader"),
+        ("/ui/teams/delete", "team=team:eng&user=carol"),
+        ("/ui/teams/meta", "scope=team:eng&visibility=private"),
+    ] {
+        let resp = form_post(&app, &tok, uri, body).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "非超管 POST {uri} 应 403"
+        );
+    }
+
+    // 副作用零：成员行不落
+    let resp = bearer(&app, BOOTSTRAP, "GET", "/api/teams/team:eng/members", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v.as_array().unwrap().len(), 0, "403 不落行");
+}
+
+/// 断言面 2：超管 GET /teams → 200 含成员表（team_members）+ 档位表 +
+/// 三 form（三 action 与字段名在位）。
+#[tokio::test]
+async fn teams_ui_super_page_tables_and_three_forms() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    // DAO 直落造数：成员行 team:eng/carol + 档位行 team:eng private
+    StoreBackend::upsert_team_member(&*lt.store, "team:eng", "carol", Role::Writer)
+        .await
+        .unwrap();
+    StoreBackend::upsert_scope_meta(&*lt.store, "team:eng", Visibility::Private)
+        .await
+        .unwrap();
+
+    let resp = cookie_get(&app, BOOTSTRAP, "/teams").await;
+    assert_eq!(resp.status(), StatusCode::OK, "超管 GET /teams 应 200");
+    let html = body_string(resp).await;
+    // 成员表：段标题 + 表头 + 行回显（DAO 行已 trim 形态原样呈现）
+    assert!(html.contains("team_members"), "成员表段在位：{html}");
+    assert!(
+        html.contains("<th>team</th>")
+            && html.contains("<th>user</th>")
+            && html.contains("<th>role</th>"),
+        "成员表三列骨架：{html}"
+    );
+    assert!(
+        html.contains("<td>team:eng</td>")
+            && html.contains("<td>carol</td>")
+            && html.contains("writer"),
+        "成员行回显：{html}"
+    );
+    // 档位表：表头 + 行回显
+    assert!(
+        html.contains("<th>scope</th>") && html.contains("<th>visibility</th>"),
+        "档位表骨架：{html}"
+    );
+    assert!(html.contains("private"), "档位行回显");
+    // 三 form：action + 字段名
+    assert!(
+        html.contains("action=\"/ui/teams/set\""),
+        "set 成员表单在位"
+    );
+    assert!(
+        html.contains("action=\"/ui/teams/delete\""),
+        "delete 成员表单在位"
+    );
+    assert!(html.contains("action=\"/ui/teams/meta\""), "设档位表单在位");
+    assert!(
+        html.contains("name=\"team\"")
+            && html.contains("name=\"user\"")
+            && html.contains("name=\"role\"")
+            && html.contains("name=\"scope\"")
+            && html.contains("name=\"visibility\""),
+        "三 form 字段在位：{html}"
+    );
+}
+
+/// 断言面 3：POST /ui/teams/set → 303 回跳 /teams 且成员落地；再 set 改角色
+/// → 审计 added/changed 各恰一条（actor = human:default，REST team_member_put
+/// 同款写前查二分判定）；校验负例 400 横幅不落行；delete → 303 行消 +
+/// removed 审计。
+#[tokio::test]
+async fn teams_ui_set_member_prg_persist_audit_and_delete() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    // set：303 PRG 回 /teams
+    let resp = form_post(
+        &app,
+        BOOTSTRAP,
+        "/ui/teams/set",
+        "team=team:eng&user=carol&role=writer",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "PRG：303 回 /teams");
+    assert_eq!(
+        resp.headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/teams")
+    );
+
+    // 成员落地（REST 面回读）
+    let resp = bearer(&app, BOOTSTRAP, "GET", "/api/teams/team:eng/members", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v.as_array().unwrap().len(), 1, "UI set 成员落地：{v}");
+    assert_eq!(v[0]["user"], "carol");
+    assert_eq!(v[0]["role"], "writer");
+
+    // 再 set 同 (team, user) 改角色 → changed（UPSERT 覆盖）
+    let resp = form_post(
+        &app,
+        BOOTSTRAP,
+        "/ui/teams/set",
+        "team=team:eng&user=carol&role=admin",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let resp = bearer(&app, BOOTSTRAP, "GET", "/api/teams/team:eng/members", "").await;
+    let v = json_body(resp).await;
+    assert_eq!(v[0]["role"], "admin", "UPSERT 覆盖角色：{v}");
+
+    // 校验负例：personal 前缀成员行（写侧唯一防线）→ 400 横幅，不落行
+    let resp = form_post(
+        &app,
+        BOOTSTRAP,
+        "/ui/teams/set",
+        "team=personal:alice&user=carol&role=reader",
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "team 形态非法应 400 横幅"
+    );
+    let html = body_string(resp).await;
+    assert!(html.contains("操作失败"), "校验失败以横幅呈现");
+    assert!(
+        html.contains("action=\"/ui/teams/set\""),
+        "400 重渲染 /teams 页（表单在位）"
+    );
+
+    // 审计：added 一条（首个 set）、changed 一条（第二个 set）、负例不落
+    let added = StoreBackend::list_events_by_kind(&*lt.store, "team.member_added", 10)
+        .await
+        .unwrap();
+    assert_eq!(added.len(), 1, "恰一条 member_added：{added:?}");
+    assert_eq!(added[0].actor, "human:default", "actor = bootstrap 超管");
+    assert_eq!(
+        added[0].payload,
+        serde_json::json!({ "team": "team:eng", "user": "carol", "role": "writer" })
+    );
+    let changed = StoreBackend::list_events_by_kind(&*lt.store, "team.member_role_changed", 10)
+        .await
+        .unwrap();
+    assert_eq!(changed.len(), 1, "恰一条 member_role_changed：{changed:?}");
+    assert_eq!(changed[0].actor, "human:default");
+    assert_eq!(
+        changed[0].payload,
+        serde_json::json!({ "team": "team:eng", "user": "carol", "role": "admin" })
+    );
+
+    // delete：303 回跳 + 行消 + removed 审计
+    let resp = form_post(
+        &app,
+        BOOTSTRAP,
+        "/ui/teams/delete",
+        "team=team:eng&user=carol",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        resp.headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/teams")
+    );
+    let resp = bearer(&app, BOOTSTRAP, "GET", "/api/teams/team:eng/members", "").await;
+    let v = json_body(resp).await;
+    assert_eq!(v.as_array().unwrap().len(), 0, "UI delete 后行消");
+    let removed = StoreBackend::list_events_by_kind(&*lt.store, "team.member_removed", 10)
+        .await
+        .unwrap();
+    assert_eq!(removed.len(), 1, "恰一条 member_removed：{removed:?}");
+    assert_eq!(removed[0].actor, "human:default");
+    assert_eq!(
+        removed[0].payload,
+        serde_json::json!({ "team": "team:eng", "user": "carol" })
+    );
+}
+
+/// 断言面 4：POST /ui/teams/meta 违例态 → 409 页含违例明细表（行 =
+/// project/team），档位不落库；合法设档 → 303 落行 + 审计。
+#[tokio::test]
+async fn teams_ui_meta_ceiling_409_render_no_write_then_legal_303() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    // 造数：映射 x→team:eng（REST PUT 生产链路，internal 态放行）；
+    // project:x 无行 = internal 缺省
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/project-team/x",
+        r#"{"team":"team:eng"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "前置：挂映射放行");
+
+    // 违例态：team:eng 收 private → 反查映射 project:x（internal > private）→ 409
+    let resp = form_post(
+        &app,
+        BOOTSTRAP,
+        "/ui/teams/meta",
+        "scope=team:eng&visibility=private",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "UI 设档撞天花板应 409");
+    let html = body_string(resp).await;
+    assert!(html.contains("天花板违例"), "409 页含违例明细段：{html}");
+    assert!(
+        html.contains("<td>x</td>") && html.contains("<td>team:eng</td>"),
+        "违例明细行 = project/team：{html}"
+    );
+    assert!(
+        html.contains("action=\"/ui/teams/meta\""),
+        "409 重渲染 /teams 页（表单在位）"
+    );
+
+    // 不落库：scope_meta 清单空
+    let resp = bearer(&app, BOOTSTRAP, "GET", "/api/scope-meta", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v.as_array().unwrap().len(), 0, "409 不落档位行：{v}");
+
+    // 合法态：project:x 收 private（收紧恒合法）→ 303；行落 + 审计
+    let resp = form_post(
+        &app,
+        BOOTSTRAP,
+        "/ui/teams/meta",
+        "scope=project:x&visibility=private",
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::SEE_OTHER,
+        "合法设档 PRG：303 回 /teams"
+    );
+    assert_eq!(
+        resp.headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/teams")
+    );
+    let resp = bearer(&app, BOOTSTRAP, "GET", "/api/scope-meta", "").await;
+    let v = json_body(resp).await;
+    let arr = v.as_array().unwrap();
+    assert_eq!(arr.len(), 1, "合法设档落一行：{v}");
+    assert_eq!(arr[0]["scope"], "project:x");
+    assert_eq!(arr[0]["visibility"], "private");
+    let events = StoreBackend::list_events_by_kind(&*lt.store, "scope_meta.visibility_changed", 10)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1, "合法设档恰一条审计：{events:?}");
+    assert_eq!(events[0].actor, "human:default", "actor = bootstrap 超管");
+    assert_eq!(
+        events[0].payload,
+        serde_json::json!({ "scope": "project:x", "visibility": "private" })
+    );
+}
+
+/// 绕过面闭合（R-M48-4 移交收口）：UI POST /project-team/set 倒挂映射
+/// → 409 且映射行未落库；合法映射 → 303 正常落地（此前 UI 表单直调
+/// set_project_team 无天花板校验 = 超管经 UI 绕过 REST 收口点 3）。
+#[tokio::test]
+async fn ui_project_team_set_ceiling_bypass_closed() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    // 造数：team:eng private（无映射——收口点 2 对空映射集放行）
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/scope-meta/team:eng",
+        r#"{"visibility":"private"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "前置：收 team private");
+
+    // 倒挂：project:x 无行 = internal 缺省 > team:eng private → 409
+    let resp = form_post(
+        &app,
+        BOOTSTRAP,
+        "/project-team/set",
+        "project=x&team=team:eng",
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "UI 挂倒挂映射应 409（绕过面闭合）"
+    );
+    let html = body_string(resp).await;
+    assert!(html.contains("天花板违例"), "409 页含违例明细段：{html}");
+    assert!(
+        html.contains("<td>x</td>") && html.contains("<td>team:eng</td>"),
+        "违例明细行：{html}"
+    );
+    assert!(
+        html.contains("action=\"/project-team/set\""),
+        "409 重渲染本页（表单在位）"
+    );
+
+    // 行未落库
+    let resp = bearer(&app, BOOTSTRAP, "GET", "/api/project-team", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_string(resp).await, "[]", "409 不落映射行");
+
+    // 合法映射：先收 project:x private（UI meta 表单），再挂 → 303 落地
+    let resp = form_post(
+        &app,
+        BOOTSTRAP,
+        "/ui/teams/meta",
+        "scope=project:x&visibility=private",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "收紧恒合法");
+    let resp = form_post(
+        &app,
+        BOOTSTRAP,
+        "/project-team/set",
+        "project=x&team=team:eng",
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::SEE_OTHER,
+        "一致态挂映射 PRG 正常"
+    );
+    assert_eq!(
+        resp.headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/project-team")
+    );
+    let resp = bearer(&app, BOOTSTRAP, "GET", "/api/project-team", "").await;
+    let v = json_body(resp).await;
+    let arr = v.as_array().unwrap();
+    assert_eq!(arr.len(), 1, "合法映射落地：{v}");
+    assert_eq!(arr[0]["project"], "x");
+    assert_eq!(arr[0]["team"], "team:eng");
+
+    // 既有行同值重挂（一致态）仍 303：既有映射扫描不误伤
+    let resp = form_post(
+        &app,
+        BOOTSTRAP,
+        "/project-team/set",
+        "project=x&team=team:eng",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "同值重挂放行");
 }

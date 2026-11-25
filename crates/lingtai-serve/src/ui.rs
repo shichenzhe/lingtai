@@ -17,6 +17,11 @@
 //! M44 Task 6 起项目归属页 `/project-team`（超管可视：project_team 表
 //! 列表 + set 表单 + 行删除，303 PRG、零 JS；门与 REST `/api/project-team`
 //! 同套 `acl_management_denied`，见 [`project_team_page`]）。
+//! M48 Task 8 起团队管理页 `/teams`（超管可视：team_members 成员表 +
+//! scope_meta 档位表 + 三表单 set/delete/meta，303 PRG、零 JS；门与 REST
+//! `/api/teams*`/`/api/scope-meta*` 同套 `team_management_denied`/
+//! `scope_meta_management_denied`，见 [`teams_page`]；天花板违例以 409
+//! 明细页呈现——UI 写点与 REST 四收口同判）。
 //! M9-T3 起执行面：读页走已认证全局门（跨库搜索/队列/统计，同 REST
 //! 口径——README 治理节）；详情页读 = reader、编辑表单 = writer、状态
 //! 翻转/回滚 = admin，全部按条目 scope 精确判（403 HTML 页
@@ -37,7 +42,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use lingtai_core::Lingtai;
-use lingtai_core::backend::{Event, Role, VersionRow};
+use lingtai_core::backend::{Event, Role, VersionRow, Visibility};
 use lingtai_core::graph::{GraphEdge, GraphNode, SubGraph};
 use lingtai_core::index::{MemFilter, SearchHit};
 use lingtai_core::model::{Memory, MemoryStatus, NewMemory};
@@ -70,6 +75,12 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/project-team", get(project_team_page))
         .route("/project-team/set", post(ui_project_team_set))
         .route("/project-team/delete", post(ui_project_team_delete))
+        // M48 Task 8（spec §5）：团队成员名册 + 档位管理页 + 写路径（与
+        // /acl、/project-team 同位挂法）
+        .route("/teams", get(teams_page))
+        .route("/ui/teams/set", post(ui_teams_set))
+        .route("/ui/teams/delete", post(ui_teams_delete))
+        .route("/ui/teams/meta", post(ui_teams_meta))
         .route("/memories/{id}", get(detail))
         // M23（spec §12.19，R-M23-4）：SVG 邻域页（additive——既有路由零触碰）
         .route("/graph", get(graph_page))
@@ -91,9 +102,9 @@ pub fn router() -> Router<Arc<AppState>> {
 }
 
 /// 顶部导航是否附管理链接（`/acl` 治理 + `/users` 账号 + `/project-team`
-/// 项目归属，M9-T2/M15/M44）：无鉴权模式（无身份注入）恒显示——内网
-/// 信任态，与管理端点同口径开放；鉴权模式仅超管（非超管不见入口，
-/// 直达由页内权限门 403）。
+/// 项目归属 + `/teams` 团队管理，M9-T2/M15/M44/M48）：无鉴权模式（无身份
+/// 注入）恒显示——内网信任态，与管理端点同口径开放；鉴权模式仅超管
+/// （非超管不见入口，直达由页内权限门 403）。
 pub(crate) fn nav_admin_links(auth: Option<&AuthContext>) -> bool {
     auth.map(|c| c.is_super).unwrap_or(true)
 }
@@ -183,11 +194,11 @@ pub(crate) fn page(title: &str, body: &str) -> String {
 }
 
 /// 页面骨架（完整形态）：`admin_nav` 时顶部导航附 `/acl` 治理、`/users`
-/// 账号管理与 `/project-team` 项目归属链接（取值见 [`nav_admin_links`]
-/// ——超管或无鉴权信任态）。
+/// 账号管理、`/project-team` 项目归属与 `/teams` 团队管理链接（取值见
+/// [`nav_admin_links`]——超管或无鉴权信任态）。
 pub(crate) fn page_with_admin(title: &str, body: &str, admin_nav: bool) -> String {
     let admin = if admin_nav {
-        "<a href=\"/acl\">ACL</a><a href=\"/users\">用户</a><a href=\"/project-team\">项目</a>"
+        "<a href=\"/acl\">ACL</a><a href=\"/users\">用户</a><a href=\"/project-team\">项目</a><a href=\"/teams\">团队</a>"
     } else {
         ""
     };
@@ -1516,7 +1527,7 @@ async fn project_team_page(
     if crate::auth::acl_management_denied(auth.as_deref()).is_some() {
         return project_team_forbidden_response();
     }
-    project_team_page_response(&st, auth.as_deref(), None).await
+    project_team_page_response(&st, auth.as_deref(), None, &[]).await
 }
 
 /// 403 页（UI 面的项目归属管理拒绝；与 REST 的 JSON 403 同判不同皮）。
@@ -1531,13 +1542,16 @@ fn project_team_forbidden_response() -> Response {
         .into_response()
 }
 
-/// /project-team 页渲染（GET 与 POST 校验失败横幅共用，[`acl_page_response`]
-/// 同形态）：现有归属表（project/team/modified_at，逐行删除表单）+
-/// 新增/更新表单（project/team）。所有动态文本经 [`html_escape`]。
+/// /project-team 页渲染（GET 与 POST 校验失败/天花板违例共用，
+/// [`acl_page_response`] 同形态）：现有归属表（project/team/modified_at，
+/// 逐行删除表单）+ 新增/更新表单（project/team）。violations 非空 =
+/// 天花板 409 形态（违例明细表 行=project/team，M48 R-M48-4 UI 收口——
+/// 不落库重渲染）。所有动态文本经 [`html_escape`]。
 async fn project_team_page_response(
     st: &Arc<AppState>,
     auth: Option<&AuthContext>,
     error: Option<&str>,
+    violations: &[(String, String)],
 ) -> Response {
     let rows = match st.lt.store.list_project_team().await {
         Ok(r) => r,
@@ -1570,6 +1584,22 @@ async fn project_team_page_response(
     if !rows.is_empty() {
         table.push_str("</table>\n");
     }
+    // 天花板违例明细（409 形态：行 = project/team，DAO 裸 slug × 两段全形）
+    let mut viol = String::new();
+    if !violations.is_empty() {
+        viol.push_str(
+            "<h2>天花板违例明细（project 档位不得超过映射 team，本次未落库）</h2>\n\
+             <table class=\"fields\">\n<tr><th>project</th><th>team</th></tr>\n",
+        );
+        for (p, t) in violations {
+            viol.push_str(&format!(
+                "<tr><td>{p}</td><td>{t}</td></tr>\n",
+                p = html_escape(p),
+                t = html_escape(t),
+            ));
+        }
+        viol.push_str("</table>\n");
+    }
     let form = "<h2>新增 / 更新归属</h2>\n\
 <form class=\"edit\" method=\"post\" action=\"/project-team/set\">\n\
 <label>project（slug：非空 / 无冒号 / ≤64 chars）<input type=\"text\" name=\"project\" required></label>\n\
@@ -1577,8 +1607,10 @@ async fn project_team_page_response(
 <button type=\"submit\">保存</button>\n</form>\n\
 <p class=\"meta\">同 project 再次保存即覆盖目标团队。该映射是 L2 泛化的\
 目标解析源（项目 slug → 团队 scope）；校验与 REST PUT 同口径。</p>\n";
-    let body = format!("{banner}<h1>项目归属（project_team）</h1>\n{table}{form}");
-    let code = if error.is_some() {
+    let body = format!("{banner}<h1>项目归属（project_team）</h1>\n{table}{viol}{form}");
+    let code = if !violations.is_empty() {
+        StatusCode::CONFLICT
+    } else if error.is_some() {
         StatusCode::BAD_REQUEST
     } else {
         StatusCode::OK
@@ -1604,8 +1636,10 @@ struct ProjectTeamSetForm {
 
 /// POST /project-team/set：新增/更新一行（PRG——成功 303 回本页，校验
 /// 失败 400 + 横幅重渲染）。校验与 REST PUT 同口径
-/// （[`crate::api::project_team_validate`]）；审计 `project.team.set`
-/// （actor 沿 [`users_actor`] 口径：有身份 `human:<user>`、无鉴权 `human:ui`）。
+/// （[`crate::api::project_team_validate`]）；天花板收口点 3 与 REST PUT
+/// 同判（R-M48-4 UI 绕过面闭合——违例 409 明细重渲染，不落库）；审计
+/// `project.team.set`（actor 沿 [`users_actor`] 口径：有身份 `human:<user>`、
+/// 无鉴权 `human:ui`）。
 async fn ui_project_team_set(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -1615,22 +1649,65 @@ async fn ui_project_team_set(
         return project_team_forbidden_response();
     }
     match crate::api::project_team_validate(&f.project, &f.team) {
-        Ok((project, team)) => match st.lt.store.set_project_team(&project, &team).await {
-            Ok(()) => {
-                let actor = users_actor(auth.as_deref());
-                crate::api::audit_project_team_event(
-                    &st,
-                    crate::api::PROJECT_TEAM_EVENT_SET,
-                    &actor,
-                    &project,
-                    Some(&team),
-                )
-                .await;
-                Redirect::to("/project-team").into_response()
+        Ok((project, team)) => {
+            // 天花板收口点 3（R-M48-4 移交收口，M48 Task 8）：UI 表单此前
+            // 直调 set_project_team 无校验——超管经 UI 可挂倒挂映射绕过
+            // REST 收口。与 REST project_team_put（api.rs 同名注释块）同判：
+            // 挂/改映射前双侧现值校验（两侧均取库内现值，project 无行 =
+            // internal 缺省），违例 409 明细重渲染、不落库。DAO 的 project
+            // 是裸 slug，override/查表统一 project:{slug} 全形与 scope_meta
+            // 行对齐（T7 slug 归一语义），违例明细裸 slug（DAO 行身份口径）。
+            let proj_scope = format!("project:{project}");
+            let metas = match st.lt.store.list_scope_meta().await {
+                Ok(m) => m,
+                Err(e) => return crate::api::error_response(e),
+            };
+            let vis_of = |scope: &str| {
+                metas
+                    .iter()
+                    .find(|m| m.scope == scope)
+                    .map(|m| m.visibility)
+                    .unwrap_or(Visibility::Internal)
+            };
+            let (pv, tv) = (vis_of(&proj_scope), vis_of(&team));
+            let mut violations = match crate::api::ceiling_violations(
+                &st,
+                Some((&proj_scope, pv)),
+                Some((&team, tv)),
+            )
+            .await
+            {
+                Ok(vs) => vs,
+                Err(e) => return crate::api::error_response(e),
+            };
+            // 目标对违例且未被既有映射扫描点名时补入——新映射不在库面，
+            // ①扫不到，是 spec §4「目标 team private 且该 project 档位更
+            // 开放 → 409」的唯一防线（REST project_team_put 同款目标对直判）
+            if pv.more_open_than(&tv)
+                && !violations.iter().any(|(p, t)| p == &project && t == &team)
+            {
+                violations.push((project.clone(), team.clone()));
             }
-            Err(e) => crate::api::error_response(e),
-        },
-        Err(msg) => project_team_page_response(&st, auth.as_deref(), Some(&msg)).await,
+            if !violations.is_empty() {
+                return project_team_page_response(&st, auth.as_deref(), None, &violations).await;
+            }
+            match st.lt.store.set_project_team(&project, &team).await {
+                Ok(()) => {
+                    let actor = users_actor(auth.as_deref());
+                    crate::api::audit_project_team_event(
+                        &st,
+                        crate::api::PROJECT_TEAM_EVENT_SET,
+                        &actor,
+                        &project,
+                        Some(&team),
+                    )
+                    .await;
+                    Redirect::to("/project-team").into_response()
+                }
+                Err(e) => crate::api::error_response(e),
+            }
+        }
+        Err(msg) => project_team_page_response(&st, auth.as_deref(), Some(&msg), &[]).await,
     }
 }
 
@@ -1652,7 +1729,8 @@ async fn ui_project_team_delete(
     }
     let project = f.project.trim().to_string();
     if project.is_empty() {
-        return project_team_page_response(&st, auth.as_deref(), Some("project 不能为空")).await;
+        return project_team_page_response(&st, auth.as_deref(), Some("project 不能为空"), &[])
+            .await;
     }
     match st.lt.store.delete_project_team(&project).await {
         Ok(()) => {
@@ -1666,6 +1744,320 @@ async fn ui_project_team_delete(
             )
             .await;
             Redirect::to("/project-team").into_response()
+        }
+        Err(e) => crate::api::error_response(e),
+    }
+}
+
+// ---- M48 Task 8：/teams 团队管理页（超管可视；零 JS；303 PRG） ----
+
+/// GET /teams：团队成员名册（team_members）+ 共享 scope 档位（scope_meta）
+/// 加三表单（set 成员 / delete 成员 / 设档位）。权限门同 REST `/api/teams*`
+///（`team_management_denied`——仅超管；无鉴权信任态放行），非超管 403 页
+///（导航不给出入口，直达者同样拦下）。页面是管理面，只判超管、不取
+/// [`ScopeGuard::scope_view`]（无 scope 级可见性语义可判）。
+async fn teams_page(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    if crate::auth::team_management_denied(auth.as_deref()).is_some() {
+        return teams_forbidden_response();
+    }
+    teams_page_response(&st, auth.as_deref(), None, &[]).await
+}
+
+/// 403 页（UI 面的团队管理拒绝；与 REST 的 JSON 403 同判不同皮——
+/// [`acl_forbidden_response`] 同型静态页；成员名册与档位管理同一超管门，
+/// 页面共用一张 403 皮）。
+fn teams_forbidden_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Html(page(
+            "无权限 · 灵台",
+            "<h1>403 · 需要团队管理权限</h1>\n             <p>团队成员名册与共享 scope 档位管理仅限超管（users 表 <code>is_admin</code> 账号，\n             或 bootstrap token 持有者）。</p>\n             <p><a href=\"/\">← 返回搜索</a></p>",
+        )),
+    )
+        .into_response()
+}
+
+/// /teams 页渲染（GET 与 POST 校验失败/天花板违例共用，[`acl_page_response`]
+/// 同形态）：成员表（team/user/role）+ 档位表（scope/visibility）+ 三表单
+///（[`TeamMemberForm`]/[`TeamMemberDeleteForm`]/[`ScopeMetaForm`] 对应）。
+/// violations 非空 = 天花板 409 形态（违例明细表 行=project/team——REST
+/// `ceiling_too_open` 的 violations 同源，UI 皮）。所有动态文本经
+/// [`html_escape`]。
+async fn teams_page_response(
+    st: &Arc<AppState>,
+    auth: Option<&AuthContext>,
+    error: Option<&str>,
+    violations: &[(String, String)],
+) -> Response {
+    let members = match st.lt.store.list_team_members().await {
+        Ok(r) => r,
+        Err(e) => return crate::api::error_response(e),
+    };
+    let metas = match st.lt.store.list_scope_meta().await {
+        Ok(r) => r,
+        Err(e) => return crate::api::error_response(e),
+    };
+    let banner = match error {
+        Some(msg) => format!("<p class=\"error\">操作失败：{}</p>\n", html_escape(msg)),
+        None => String::new(),
+    };
+    // 成员表（DAO (team, user) 升序直传——REST GET /api/teams/{team}/members 同序）
+    let mut member_table = String::from(
+        "<h2>成员名册（team_members）</h2>\n<table class=\"fields\">\n\
+         <tr><th>team</th><th>user</th><th>role</th></tr>\n",
+    );
+    if members.is_empty() {
+        member_table = String::from(
+            "<h2>成员名册（team_members）</h2>\n<p class=\"meta\">暂无成员行——team:&lt;name&gt; 子树无成员默认授权。</p>\n",
+        );
+    }
+    for m in &members {
+        member_table.push_str(&format!(
+            "<tr><td>{team}</td><td>{user}</td><td>{role}</td></tr>\n",
+            team = html_escape(&m.team),
+            user = html_escape(&m.user),
+            role = html_escape(m.role.as_str()),
+        ));
+    }
+    if !members.is_empty() {
+        member_table.push_str("</table>\n");
+    }
+    // 档位表（scope 升序直传；缺行 = internal 缺省档，不占行）
+    let mut meta_table = String::from(
+        "<h2>共享 scope 档位（scope_meta）</h2>\n<table class=\"fields\">\n\
+         <tr><th>scope</th><th>visibility</th></tr>\n",
+    );
+    if metas.is_empty() {
+        meta_table = String::from(
+            "<h2>共享 scope 档位（scope_meta）</h2>\n<p class=\"meta\">暂无档位行——共享 scope 根均走 internal 缺省档。</p>\n",
+        );
+    }
+    for m in &metas {
+        meta_table.push_str(&format!(
+            "<tr><td>{scope}</td><td>{vis}</td></tr>\n",
+            scope = html_escape(&m.scope),
+            vis = html_escape(m.visibility.as_str()),
+        ));
+    }
+    if !metas.is_empty() {
+        meta_table.push_str("</table>\n");
+    }
+    // 天花板违例明细（409 形态：行 = project/team，DAO 裸 slug × 两段全形）
+    let mut viol = String::new();
+    if !violations.is_empty() {
+        viol.push_str(
+            "<h2>天花板违例明细（project 档位不得超过映射 team，本次未落库）</h2>\n\
+             <table class=\"fields\">\n<tr><th>project</th><th>team</th></tr>\n",
+        );
+        for (p, t) in violations {
+            viol.push_str(&format!(
+                "<tr><td>{p}</td><td>{t}</td></tr>\n",
+                p = html_escape(p),
+                t = html_escape(t),
+            ));
+        }
+        viol.push_str("</table>\n");
+    }
+    let forms = "<h2>新增 / 更新成员</h2>\n\
+<form class=\"edit\" method=\"post\" action=\"/ui/teams/set\">\n\
+<label>team（如 team:eng——两段 team:&lt;name&gt;，name 走白名单）<input type=\"text\" name=\"team\" required></label>\n\
+<label>user（白名单 [a-z0-9][a-z0-9_-]{0,31}）<input type=\"text\" name=\"user\" required></label>\n\
+<label>role<select name=\"role\">\n\
+<option value=\"reader\">reader（读 / 检索）</option>\n\
+<option value=\"writer\">writer（reader + 写入）</option>\n\
+<option value=\"admin\">admin（writer + 管理）</option>\n\
+</select></label>\n\
+<button type=\"submit\">保存</button>\n</form>\n\
+<h2>删除成员</h2>\n\
+<form class=\"edit\" method=\"post\" action=\"/ui/teams/delete\">\n\
+<label>team（如 team:eng）<input type=\"text\" name=\"team\" required></label>\n\
+<label>user<input type=\"text\" name=\"user\" required></label>\n\
+<button type=\"submit\">删除</button>\n</form>\n\
+<h2>设共享 scope 档位</h2>\n\
+<form class=\"edit\" method=\"post\" action=\"/ui/teams/meta\">\n\
+<label>scope（两段根：team:&lt;name&gt; / project:&lt;slug&gt;；personal:* 不参与档位）<input type=\"text\" name=\"scope\" required></label>\n\
+<label>visibility<select name=\"visibility\">\n\
+<option value=\"internal\">internal（已认证可读，缺省档）</option>\n\
+<option value=\"private\">private（仅成员 / 显式行，更收紧）</option>\n\
+</select></label>\n\
+<button type=\"submit\">保存</button>\n</form>\n\
+<p class=\"meta\">档位即天花板（spec §4）：映射 project 的档位不得超过其映射\
+team——违例 409 拒写（REST 四收口同判）。scope_meta 缺行 = internal 缺省档；\
+成员行决定 team:&lt;name&gt; 子树的默认可见主体（role_for 第三层成员通道）。</p>\n";
+    let body =
+        format!("{banner}<h1>团队管理（teams）</h1>\n{member_table}{meta_table}{viol}{forms}");
+    let code = if !violations.is_empty() {
+        StatusCode::CONFLICT
+    } else if error.is_some() {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::OK
+    };
+    (
+        code,
+        Html(page_with_admin(
+            "团队管理 · 灵台",
+            &body,
+            nav_admin_links(auth),
+        )),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct TeamMemberForm {
+    #[serde(default)]
+    team: String,
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    role: String,
+}
+
+/// POST /ui/teams/set：UPSERT 成员行（PRG——成功 303 回 /teams，校验失败
+/// 400 + 横幅重渲染）。校验与 REST PUT 同口径
+///（[`crate::api::team_member_validate`]——写侧白名单是 `personal:alice`
+/// 形态成员行的唯一防线）；审计 added/changed 二分判定用写前
+/// `list_team_members()` 查一次（REST team_member_put 同款）；actor 沿
+/// [`users_actor`] 口径（= [`ScopeGuard::actor`] 有身份形态 `human:<user>`
+/// ——token 解析为准防伪造（R-M9-5）；无鉴权态回退 UI 表单惯例 `human:ui`）。
+async fn ui_teams_set(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Form(f): Form<TeamMemberForm>,
+) -> Response {
+    if crate::auth::team_management_denied(auth.as_deref()).is_some() {
+        return teams_forbidden_response();
+    }
+    let (team, user, role) = match crate::api::team_member_validate(&f.team, &f.user, &f.role) {
+        Ok(v) => v,
+        Err(msg) => return teams_page_response(&st, auth.as_deref(), Some(&msg), &[]).await,
+    };
+    // 写前查一次：既有行 → 角色变更，否则新增（审计事件二分判定，REST 同款）
+    let existed = matches!(
+        st.lt.store.list_team_members().await,
+        Ok(rows) if rows.iter().any(|r| r.team == team && r.user == user)
+    );
+    let role_str = role.as_str(); // upsert 按值消费 Role，审计串先取
+    match st.lt.store.upsert_team_member(&team, &user, role).await {
+        Ok(()) => {
+            // 主写已提交：事件是审计旁路（失败仅 warn，同 REST 端点）
+            let actor = users_actor(auth.as_deref());
+            let kind = if existed {
+                crate::api::TEAM_EVENT_MEMBER_ROLE_CHANGED
+            } else {
+                crate::api::TEAM_EVENT_MEMBER_ADDED
+            };
+            crate::api::audit_team_event(&st, kind, &actor, &team, &user, Some(role_str)).await;
+            Redirect::to("/teams").into_response()
+        }
+        Err(e) => crate::api::error_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct TeamMemberDeleteForm {
+    #[serde(default)]
+    team: String,
+    #[serde(default)]
+    user: String,
+}
+
+/// POST /ui/teams/delete：删成员行（幂等——缺行同 303）；PRG 回 /teams；
+/// 审计 `team.member_removed`（Ok 即审计，REST team_member_delete 同口径
+/// ——行不存在不特判）。team/user 不做白名单校验（纯删面，任意形态查不到
+/// 行 = 幂等空删）；空字段 400 横幅重渲染。actor 口径同 [`ui_teams_set`]。
+async fn ui_teams_delete(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Form(f): Form<TeamMemberDeleteForm>,
+) -> Response {
+    if crate::auth::team_management_denied(auth.as_deref()).is_some() {
+        return teams_forbidden_response();
+    }
+    let (team, user) = (f.team.trim().to_string(), f.user.trim().to_string());
+    if team.is_empty() || user.is_empty() {
+        return teams_page_response(&st, auth.as_deref(), Some("team 与 user 均不能为空"), &[])
+            .await;
+    }
+    match st.lt.store.delete_team_member(&team, &user).await {
+        Ok(()) => {
+            let actor = users_actor(auth.as_deref());
+            crate::api::audit_team_event(
+                &st,
+                crate::api::TEAM_EVENT_MEMBER_REMOVED,
+                &actor,
+                &team,
+                &user,
+                None,
+            )
+            .await;
+            Redirect::to("/teams").into_response()
+        }
+        Err(e) => crate::api::error_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ScopeMetaForm {
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    visibility: String,
+}
+
+/// POST /ui/teams/meta：设共享 scope 档位（PRG——成功 303 回 /teams，校验
+/// 失败 400 + 横幅重渲染）。校验与 REST PUT 同口径
+///（[`crate::api::scope_meta_validate`]——personal:* 拒设、两段根全形）；
+/// 天花板（R-M48-4，spec §4 收口点 1/2）与 REST scope_meta_put 同判
+///（[`crate::api::ceiling_violations`]）——违例 409 渲染 /teams 页 +
+/// 违例明细表（行 = project/team），**不落库**（UI 面与 REST 409 同判
+/// 不同皮）；审计 `scope_meta.visibility_changed`。actor 口径同
+/// [`ui_teams_set`]。
+async fn ui_teams_meta(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Form(f): Form<ScopeMetaForm>,
+) -> Response {
+    if crate::auth::scope_meta_management_denied(auth.as_deref()).is_some() {
+        return teams_forbidden_response();
+    }
+    let (s, v) = match crate::api::scope_meta_validate(&f.scope, &f.visibility) {
+        Ok(v) => v,
+        Err(msg) => return teams_page_response(&st, auth.as_deref(), Some(&msg), &[]).await,
+    };
+    // 天花板（R-M48-4，spec §4 收口点 1/2）：本侧以目标档、映射对侧以库内
+    // 现值（缺行 = internal 缺省）参与判定——project 调档查所属 team，
+    // team 收紧反查映射 project（REST scope_meta_put 同判）
+    let violations = if s.starts_with("project:") {
+        crate::api::ceiling_violations(&st, Some((&s, v)), None).await
+    } else {
+        crate::api::ceiling_violations(&st, None, Some((&s, v))).await
+    };
+    match violations {
+        Ok(vs) if !vs.is_empty() => {
+            // 409：/teams 页 + 违例明细表重渲染，不落库（UI 皮）
+            return teams_page_response(&st, auth.as_deref(), None, &vs).await;
+        }
+        Ok(_) => {}
+        Err(e) => return crate::api::error_response(e),
+    }
+    match st.lt.store.upsert_scope_meta(&s, v).await {
+        Ok(()) => {
+            // 主写已提交：事件是审计旁路（失败仅 warn，同 REST 端点）
+            let actor = users_actor(auth.as_deref());
+            crate::api::audit_scope_meta_event(
+                &st,
+                crate::api::SCOPE_META_EVENT_VISIBILITY_CHANGED,
+                &actor,
+                &s,
+                v.as_str(),
+            )
+            .await;
+            Redirect::to("/teams").into_response()
         }
         Err(e) => crate::api::error_response(e),
     }

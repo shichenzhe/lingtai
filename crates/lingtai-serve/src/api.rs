@@ -3087,7 +3087,9 @@ pub(crate) fn scope_meta_validate(
 /// scope_meta 行与 override scope 是两段全形——查表与 override 匹配前统一
 /// `project:{slug}` 全形（brief 原稿直接以 m.project 查 metas，裸 slug 永不
 /// 命中 = 四收口静默失效 + 私有 team 恒误报，计划缺陷；M44 行契约为准）。
-async fn ceiling_violations(
+/// `pub(crate)`：REST 四收口端点之外，UI 面同判复用（Task 8 `/teams` meta
+/// 表单 + `/project-team/set` 绕过面收口——UI 写点与 REST 同套判定）。
+pub(crate) async fn ceiling_violations(
     st: &Arc<AppState>,
     project_override: Option<(&str, Visibility)>,
     team_override: Option<(&str, Visibility)>,
