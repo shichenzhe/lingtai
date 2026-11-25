@@ -1010,8 +1010,10 @@ pub trait StoreBackend: Send + Sync {
     /// private 根子树内）下推进 SQL WHERE，**LIMIT/OFFSET 分页窗口在谓词
     /// 过滤后的行集上取**（分页精确——R-M10-1 列表过滤在 SQL 谓词的裁定
     /// 落点）。子树匹配用 `LIKE root || ':%'`，安全前提 = 根白名单无
-    /// `%`/`_` 通配符（写入面收口，见 [`TeamMemberRow`]）。调用方对超管/
-    /// 无鉴权走 [`Self::list_memories`]（全可见，不构造视图）。
+    /// `%`/`_` 通配符（写入面收口，见 [`TeamMemberRow`]）。team/project
+    /// 根名写入面白名单强制小写；SQLite LIKE 对 ASCII 大小写不敏感而 PG
+    /// 敏感——小写契约是两后端 ③④ 通道子树匹配同语义的前提。调用方对
+    /// 超管/无鉴权走 [`Self::list_memories`]（全可见，不构造视图）。
     async fn list_memories_visible(
         &self,
         type_: Option<&MemoryType>,

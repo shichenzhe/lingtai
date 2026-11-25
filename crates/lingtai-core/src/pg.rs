@@ -758,6 +758,8 @@ impl PgStore {
     /// 写入面契约，serve 写入面收口；行契约见 [`TeamMemberRow`] /
     /// [`ScopeMetaRow`]：均为两段根全形——档位行的两段根形态同时保证
     /// SQL 子树判定与内存版 `two_seg_root` 判定同构，sqlite 侧同式）。
+    /// team/project 根名写入面白名单强制小写；SQLite LIKE 对 ASCII 大小写
+    /// 不敏感而 PG 敏感——小写契约是两后端 ③④ 通道子树匹配同语义的前提。
     ///
     /// M11（R-M11-2）：scope 可携带尾星前缀（`team:eng*`）——前缀分支
     /// `substr(scope, 1, $6::int) = $7::text`（$6 = 前缀字符窗宽、$7 =

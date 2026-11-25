@@ -73,7 +73,7 @@ use lingtai_mcp::{AddMemoryRequest, CaptureEvent, MemoryDto, capture_event};
 use serde::Deserialize;
 
 use crate::AppState;
-use crate::auth::{AuthContext, ScopeGuard, acl_management_denied};
+use crate::auth::{AuthContext, ScopeGuard, acl_management_denied, team_management_denied};
 
 /// `/api/*` 响应头名（M4-B3 / R-M4-2）：`x-lingtai-storage: sqlite|postgres`。
 pub(crate) const STORAGE_HEADER: &str = "x-lingtai-storage";
@@ -127,6 +127,14 @@ pub fn router() -> Router<Arc<AppState>> {
         .route(
             "/api/project-team/{project}",
             axum::routing::put(project_team_put).delete(project_team_delete),
+        )
+        // M48（spec §5）：团队成员管理端点（仅超管，/api/acl 同款门——
+        // team_members 名单是授权数据，决定 team:<name> 子树的可见主体）
+        .route("/api/teams", get(teams_list))
+        .route("/api/teams/{team}/members", get(team_members_list))
+        .route(
+            "/api/teams/{team}/members/{user}",
+            axum::routing::put(team_member_put).delete(team_member_delete),
         )
         // M15（spec §12.11-3）：用户账号管理端点（仅超管；无鉴权模式同
         // 既有管理面口径开放——信任态）。create/reset 的 token **一次性**
@@ -2724,6 +2732,263 @@ pub(crate) async fn audit_project_team_event(
     };
     if let Err(err) = lingtai_core::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
         tracing::warn!(kind, error = %err, "project_team 审计事件落库失败（主操作已提交）");
+    }
+}
+
+// ---- M48（spec §5）：团队成员管理端点（仅超管，/api/acl 同款门） ----
+
+/// team_members 审计事件三类（actor=请求者身份；payload 最小化含 team/user
+/// ——added/changed 另带 role，removed 不带——行已删，无角色可记）。
+pub(crate) const TEAM_EVENT_MEMBER_ADDED: &str = "team.member_added";
+pub(crate) const TEAM_EVENT_MEMBER_REMOVED: &str = "team.member_removed";
+pub(crate) const TEAM_EVENT_MEMBER_ROLE_CHANGED: &str = "team.member_role_changed";
+
+/// 团队根 wire 形态（GET /api/teams 聚合行）。
+#[derive(serde::Serialize)]
+struct TeamSummaryDto {
+    team: String,
+    members: usize,
+    visibility: &'static str, // scope_meta 缺行 = internal（缺省档）
+}
+
+/// team_members 行 wire 形态（字段序 team/user/role/created_at/modified_at，
+/// 与 DAO 行同源）。
+#[derive(serde::Serialize)]
+struct TeamMemberDto {
+    team: String,
+    user: String,
+    role: &'static str,
+    created_at: String,
+    modified_at: String,
+}
+
+/// team_members 写入入参归一校验（沿 [`acl_set_validate`] 形态）：team 全形
+/// 两段 `team:<name>` + name/user 走 username 白名单同口径 + role 解析；
+/// 用户可读错误消息（REST 400 体同源）。
+///
+/// **写侧白名单是 `personal:alice` 形态成员行的唯一防线**（M48 移交硬要求）：
+/// role_for 第三层成员通道不做前缀校验——若放过非 `team:` 前缀的成员行，
+/// 成员默认会在 personal 判主前命中他人 personal 子树（越权）。team 根名
+/// 白名单与 user 名同口径（[`crate::auth::valid_username`]）——无冒号保两段
+/// 根、无 `%`/`_` 保 LIKE 前缀安全、强制小写保两后端 ③④ 通道子树匹配同
+/// 语义（SQLite LIKE 对 ASCII 大小写不敏感而 PG 敏感）。
+pub(crate) fn team_member_validate(
+    team: &str,
+    user: &str,
+    role: &str,
+) -> Result<(String, String, Role), String> {
+    let t = team.trim().to_string();
+    if !t.starts_with("team:")
+        || !crate::auth::valid_username(t.strip_prefix("team:").unwrap_or(""))
+    {
+        return Err(format!(
+            "team {team:?} 非法：team:<name> 两段根，name 走 \
+             ^[a-z0-9][a-z0-9_-]{{0,31}}$ 白名单"
+        ));
+    }
+    let u = user.trim().to_string();
+    if !crate::auth::valid_username(&u) {
+        return Err(format!(
+            "user {user:?} 非法：走 ^[a-z0-9][a-z0-9_-]{{0,31}}$ 白名单"
+        ));
+    }
+    let r = Role::from_str(role.trim()).map_err(|e| e.to_string())?;
+    Ok((t, u, r))
+}
+
+/// team_members 审计事件落库（payload `{team, user[, role]}`；失败仅 warn
+/// 不阻断管理操作——[`audit_project_team_event`] 同款审计旁路口径）。REST
+/// PUT/DELETE 端点共用。
+pub(crate) async fn audit_team_event(
+    st: &Arc<AppState>,
+    kind: &str,
+    actor: &str,
+    team: &str,
+    user: &str,
+    role: Option<&str>,
+) {
+    let mut payload = serde_json::json!({ "team": team, "user": user });
+    if let Some(r) = role {
+        payload["role"] = serde_json::json!(r);
+    }
+    let e = lingtai_core::model::NewEvent {
+        kind: kind.to_string(),
+        actor: actor.to_string(),
+        payload,
+    };
+    if let Err(err) = lingtai_core::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
+        tracing::warn!(kind, error = %err, "team 审计事件落库失败（主操作已提交）");
+    }
+}
+
+/// GET /api/teams：团队根聚合（team_members 成员行 ∪ scope_meta 的 `team:`
+/// 根，distinct 升序）；members = 该根成员行数，visibility = scope_meta 档位
+/// （缺行 = internal 缺省档）。`project:` 根不属于团队面，不进本列表。
+async fn teams_list(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    if let Some(denied) = team_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    match (
+        st.lt.store.list_team_members().await,
+        st.lt.store.list_scope_meta().await,
+    ) {
+        (Ok(members), Ok(metas)) => {
+            // 根集合：成员行根 ∪ scope_meta 的 team: 根（member DAO 行
+            // 已是两段全形，白名单收口见 team_member_validate）
+            let mut roots: Vec<String> = members.iter().map(|r| r.team.clone()).collect();
+            roots.extend(
+                metas
+                    .iter()
+                    .map(|m| m.scope.clone())
+                    .filter(|s| s.starts_with("team:")),
+            );
+            roots.sort();
+            roots.dedup();
+            let dtos: Vec<TeamSummaryDto> = roots
+                .iter()
+                .map(|root| TeamSummaryDto {
+                    team: root.clone(),
+                    members: members.iter().filter(|r| &r.team == root).count(),
+                    visibility: metas
+                        .iter()
+                        .find(|m| &m.scope == root)
+                        .map(|m| m.visibility.as_str())
+                        .unwrap_or("internal"), // scope_meta 缺行 = internal 缺省档
+                })
+                .collect();
+            (StatusCode::OK, Json(dtos)).into_response()
+        }
+        (Err(e), _) | (_, Err(e)) => error_response(e),
+    }
+}
+
+/// GET /api/teams/{team}/members：单团队成员行（DAO `(team, user)` 升序，
+/// 同序直传——project_team_list 先例）；team 不做白名单校验（纯读面，任意
+/// 形态查不到行 = 空列表）。
+async fn team_members_list(
+    State(st): State<Arc<AppState>>,
+    Path(team): Path<String>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    if let Some(denied) = team_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    match st.lt.store.list_team_members().await {
+        Ok(rows) => {
+            let dtos: Vec<TeamMemberDto> = rows
+                .iter()
+                .filter(|r| r.team == team)
+                .map(|r| TeamMemberDto {
+                    team: r.team.clone(),
+                    user: r.user.clone(),
+                    role: r.role.as_str(),
+                    created_at: r.created_at.clone(),
+                    modified_at: r.modified_at.clone(),
+                })
+                .collect();
+            (StatusCode::OK, Json(dtos)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// PUT /api/teams/{team}/members/{user} body `{role}`：UPSERT 成员行后 200
+/// 回读行 DTO（`created_at`/`modified_at` 库内定——回读取实，
+/// project_team_put 同语义）；审计 added/changed 二分判定用**写前**
+/// `list_team_members()` 查一次——同 `(team, user)` 既有行 =
+/// `member_role_changed`，否则 `member_added`。
+#[derive(Deserialize)]
+struct PutTeamMemberRequest {
+    role: String,
+}
+
+async fn team_member_put(
+    State(st): State<Arc<AppState>>,
+    Path((team, user)): Path<(String, String)>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Json(req): Json<PutTeamMemberRequest>,
+) -> Response {
+    if let Some(denied) = team_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let (team, user, role) = match team_member_validate(&team, &user, &req.role) {
+        Ok(v) => v,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
+    // 写前查一次：既有行 → 角色变更，否则新增（审计事件二分判定）
+    let existed = matches!(
+        st.lt.store.list_team_members().await,
+        Ok(rows) if rows.iter().any(|r| r.team == team && r.user == user)
+    );
+    let role_str = role.as_str(); // upsert 按值消费 Role，审计串先取
+    match st.lt.store.upsert_team_member(&team, &user, role).await {
+        Ok(()) => {
+            // 主写已提交：事件是审计旁路（失败仅 warn，同 audit_user_event）
+            let actor = user_mgmt_actor(&auth, &headers);
+            let kind = if existed {
+                TEAM_EVENT_MEMBER_ROLE_CHANGED
+            } else {
+                TEAM_EVENT_MEMBER_ADDED
+            };
+            audit_team_event(&st, kind, &actor, &team, &user, Some(role_str)).await;
+            // 回读组装响应（UPSERT 刚落行，list 必含该 (team, user)）
+            let row = st
+                .lt
+                .store
+                .list_team_members()
+                .await
+                .ok()
+                .and_then(|rows| rows.into_iter().find(|r| r.team == team && r.user == user));
+            match row {
+                Some(r) => (
+                    StatusCode::OK,
+                    Json(TeamMemberDto {
+                        team: r.team,
+                        user: r.user,
+                        role: r.role.as_str(),
+                        created_at: r.created_at,
+                        modified_at: r.modified_at,
+                    }),
+                )
+                    .into_response(),
+                None => error_response(anyhow::anyhow!(
+                    "team_members 行回读缺失（写入刚成功）：{team}/{user}"
+                )),
+            }
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// DELETE /api/teams/{team}/members/{user}：删行；行不存在同 204（幂等，
+/// acl_delete/project_team_delete 同口径——Ok 即审计 `team.member_removed`）。
+async fn team_member_delete(
+    State(st): State<Arc<AppState>>,
+    Path((team, user)): Path<(String, String)>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(denied) = team_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let (team, user) = (team.trim().to_string(), user.trim().to_string());
+    match st.lt.store.delete_team_member(&team, &user).await {
+        Ok(()) => {
+            let actor = user_mgmt_actor(&auth, &headers);
+            audit_team_event(&st, TEAM_EVENT_MEMBER_REMOVED, &actor, &team, &user, None).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => error_response(e),
     }
 }
 
