@@ -798,19 +798,25 @@ mod graph_tests {
         _dir: tempfile::TempDir,
     }
 
-    async fn relational_harness() -> RelHarness {
+    async fn relational_harness(take_pg_guard: bool) -> RelHarness {
         let dir = tempfile::tempdir().unwrap();
         let sqlite = SqliteStore::open_with_dims(&dir.path().join("lingtai.db"), 2).unwrap();
         let mut cases = vec![("sqlite", Arc::new(sqlite) as Arc<dyn StoreBackend>)];
         let mut guard = None;
         if let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") {
-            let g = crate::pg::tests_pg_guard().lock().await;
+            // take_pg_guard = false：调用方已持 PG_GUARD 护住（组合用例先取
+            // 锁再串两 harness——tokio Mutex 不可重入，重入即永久死锁）
+            let g = if take_pg_guard {
+                Some(crate::pg::tests_pg_guard().lock().await)
+            } else {
+                None
+            };
             let pg = PgStore::connect(&dsn, 2, crate::pg::Bm25Backend::Tantivy)
                 .await
                 .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
             pg.truncate_for_test().await.expect("truncate PG 测试表");
             cases.push(("pg", Arc::new(pg) as Arc<dyn StoreBackend>));
-            guard = Some(g);
+            guard = g;
         } else {
             eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，RelationalGraph 用例仅跑 sqlite");
         }
@@ -826,15 +832,20 @@ mod graph_tests {
     struct AgeHarness {
         pg: PgStore,
         age: AgeGraph,
-        _guard: tokio::sync::MutexGuard<'static, ()>,
+        _guard: Option<tokio::sync::MutexGuard<'static, ()>>,
     }
 
-    async fn age_harness() -> Option<AgeHarness> {
+    async fn age_harness(take_pg_guard: bool) -> Option<AgeHarness> {
         let Ok(dsn) = std::env::var("LINGTAI_TEST_AGE_DSN") else {
             eprintln!("skip-warn: LINGTAI_TEST_AGE_DSN 未设置，AGE 用例跳过");
             return None;
         };
-        let g = crate::pg::tests_pg_guard().lock().await;
+        // take_pg_guard = false：调用方已持 PG_GUARD（组合用例防重入死锁）
+        let g = if take_pg_guard {
+            Some(crate::pg::tests_pg_guard().lock().await)
+        } else {
+            None
+        };
         let pg = PgStore::connect(&dsn, 2, crate::pg::Bm25Backend::Tantivy)
             .await
             .expect("LINGTAI_TEST_AGE_DSN 已设但连接失败");
@@ -930,7 +941,7 @@ mod graph_tests {
     /// only_scope 过滤、hops 域、空种子、sync/rebuild 零动作）。
     #[tokio::test]
     async fn relational_neighborhood_matches_edges_for_semantics() {
-        let h = relational_harness().await;
+        let h = relational_harness(true).await;
         for (name, b) in &h.cases {
             let g = RelationalGraph::new(b.clone());
             // personal 链 m0-m1-m2-m3（累积邻域构造：后写带回边）+
@@ -1074,7 +1085,9 @@ mod graph_tests {
     /// MERGE 幂等）。
     #[tokio::test]
     async fn age_roundtrip_sync_and_neighborhood() {
-        let Some(h) = age_harness().await else { return };
+        let Some(h) = age_harness(true).await else {
+            return;
+        };
         let (pg, age) = (&h.pg, &h.age);
         let mut ms = Vec::new();
         for i in 0..3 {
@@ -1206,7 +1219,9 @@ mod graph_tests {
     /// 读表对照逐字节相等）。
     #[tokio::test]
     async fn age_rebuild_equals_table() {
-        let Some(h) = age_harness().await else { return };
+        let Some(h) = age_harness(true).await else {
+            return;
+        };
         let (pg, age) = (&h.pg, &h.age);
         let mut ms = Vec::new();
         for i in 0..3 {
@@ -1298,12 +1313,15 @@ mod graph_tests {
     /// 三态，id 归一到 fixture 位序后逐字段比较）。
     #[tokio::test]
     async fn two_impls_subgraph_equivalent() {
-        let h = relational_harness().await;
+        // 组合用例：同线程串 relational + age 两 harness——先整体持 PG_GUARD
+        // 再传 false（tokio Mutex 不可重入，双 harness 各自拿锁即永久死锁）
+        let _g = crate::pg::tests_pg_guard().lock().await;
+        let h = relational_harness(false).await;
         let Some(rel_pg) = h.cases.iter().find(|c| c.0 == "pg").map(|c| c.1.clone()) else {
             eprintln!("skip-warn: 15432 缺席，等价用例跳过");
             return;
         };
-        let Some(ah) = age_harness().await else {
+        let Some(ah) = age_harness(false).await else {
             return;
         };
         let rel = RelationalGraph::new(rel_pg.clone());
@@ -1378,7 +1396,9 @@ mod graph_tests {
     /// （图不残留被拒端点）。
     #[tokio::test]
     async fn replace_edges_syncs_age_graph_in_same_transaction() {
-        let Some(h) = age_harness().await else { return };
+        let Some(h) = age_harness(true).await else {
+            return;
+        };
         let (pg, age) = (&h.pg, &h.age);
         pg.set_edge_sync(Arc::new(age.clone()));
         let mut ms = Vec::new();
@@ -1469,7 +1489,9 @@ mod graph_tests {
     /// 修复的端到端背书）。
     #[tokio::test]
     async fn age_dollar_literal_reason_roundtrip() {
-        let Some(h) = age_harness().await else { return };
+        let Some(h) = age_harness(true).await else {
+            return;
+        };
         let (pg, age) = (&h.pg, &h.age);
         let mut ms = Vec::new();
         for i in 0..3 {
@@ -1892,7 +1914,10 @@ mod graph_tests {
     /// scope 态，id 归一到 fixture 位序后逐字段比较）。
     #[tokio::test]
     async fn three_impls_subgraph_equivalent() {
-        let h = relational_harness().await;
+        // 组合用例：同线程串 relational + age 两 harness——先整体持 PG_GUARD
+        // 再传 false（tokio Mutex 不可重入，双 harness 各自拿锁即永久死锁）
+        let _g = crate::pg::tests_pg_guard().lock().await;
+        let h = relational_harness(false).await;
         let Some(rel_pg) = h.cases.iter().find(|c| c.0 == "pg").map(|c| c.1.clone()) else {
             eprintln!("skip-warn: 15432 缺席，三实现等价用例跳过");
             return;
@@ -1901,7 +1926,7 @@ mod graph_tests {
             eprintln!("skip-warn: LINGTAI_TEST_NEO4J_URI 未设置，三实现等价用例跳过");
             return;
         };
-        let Some(ah) = age_harness().await else {
+        let Some(ah) = age_harness(false).await else {
             eprintln!("skip-warn: 15434 缺席，三实现等价用例跳过");
             return;
         };
