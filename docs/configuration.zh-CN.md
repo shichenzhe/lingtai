@@ -15,7 +15,7 @@
 |---|---|---|
 | `server.bind` | `0.0.0.0:8420` | 监听 |
 | `server.auth_token` | 无 | bootstrap 超管（可选；users 表多用户的管理通道） |
-| `[auth]`（任意形态，含空段） | — | **已移除（M15）**：出现即启动报错附迁移指引；账号走 users 表 |
+| `[auth]`（任意形态，含空段） | — | **已移除**：出现即启动报错附迁移指引；账号走 users 表 |
 
 最小定制示例（完整注释字典见冻结的 `config.example.toml`——该文件零生效键）：
 
@@ -65,15 +65,15 @@ bind = "0.0.0.0:8420"
 | `dream.decay_soft_days` | 90 | ×0.9 地板 0.1；0=关软级 |
 | `dream.decay_hard_days` | 180 | 且 conf<0.2 → conflict 提议；两参全 0=整级关 |
 | `dream.redact` | true | LLM 管道双重过滤开关 |
-| `dream.audit_on_write` | true | M43 on-write 矛盾钩子开关 |
+| `dream.audit_on_write` | true | on-write audit 矛盾钩子开关 |
 | `dream.profile` | true | 画像级开关 |
-| `dream.invalidate_on_rewrite` | true | M14 会话回退软失效联动——Rewrite 重捕获时旧 source 记忆批量置 conflict（软失效不删除，可人工回滚）；false = 三态判定仍返回但不联动 |
+| `dream.invalidate_on_rewrite` | true | 会话回退软失效联动——Rewrite 重捕获时旧 source 记忆批量置 conflict（软失效不删除，可人工回滚）；false = 三态判定仍返回但不联动 |
 | `dream.promote` | true | 晋升级总开关（false=整体短路；缺省零漂移由 ACL 资格门保证） |
 | `dream.promote_scan` | 500 | 每轮候选上限（无水位近窗；0=关） |
 | `dream.promote_confidence_floor` | 0.7 | L1 低置信人审阈 |
 | `dream.generalize_confidence_floor` | 0.8 | L2 泛化人审阈（比 L1 严） |
 | `dream.promote_dedup_sim` | 0.6 | 目标库前置查重下限（L1/L2 共用） |
-| `dream.entity_graph.enabled` | **false** | M47 实体图谱总开关（成本闸门；false=整体 skip 不消费水位，重新启用从水位续扫） |
+| `dream.entity_graph.enabled` | **false** | 实体图谱总开关（成本闸门；false=整体 skip 不消费水位，重新启用从水位续扫） |
 | `dream.entity_graph.hops` | 1 | 实体邻接遍历跳数上限（查询面参数；钳 1..=2 防深链爆炸） |
 | `dream.link.top_n` | 8 | 链接级 knn 候选邻居数；0=关该级 |
 | `dream.link.sim_floor` | 0.35 | 链接级候选余弦下限 |
@@ -109,16 +109,15 @@ bind = "0.0.0.0:8420"
 | `search.recency_tau_days` | 30 | τ |
 | `search.rrf_k` | 60 | RRF 常数（0 钳 1） |
 | `search.query_rewrite` | false | BM25 路查询改写（双重闸：需 `[llm.chat]`；失败回落原查询） |
-| `search.graph_weight` | 0.0 | 检索图路开关——**值仅开关语义：>0 即开，不缩放贡献**；0=整体短路零漂移 |
-| `search.edge_weight_floor` | 0.0 | 图路边级门槛——0=不过滤、>0 首道淘汰 weight<floor 的边；**>1 合法=图路等价全关** |
+| ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **2026-11-25 已移除**：检索图路经真实语料 A/B 判负废弃（MRR -19.4%，与权重无关）。仍配此两键的部署重启时 TOML 报 unknown key——删除该两行即可 |
 | `search.rerank_top` | 20 | 精排窗口（0 钳 1） |
 | `search.bm25_road_weight` | 1.0 | RRF BM25 路权重（0=该路零贡献；负值钳 0；NaN 报错；inf 合法） |
-| `search.vec_road_weight` | 1.0 | RRF 向量路权重（图路第三路恒不加权） |
+| `search.vec_road_weight` | 1.0 | RRF 向量路权重 |
 | `search.rerank_context` | `plain` | 精排文本上下文：`plain` / `meta`（追加日期+tags）；未知值解析即报错 |
 | `search.query_rewrite_roads` | `bm25` | 查询改写喂哪几路：`bm25` / `both` |
 | `search.hybrid_recall` | 30 | 两路召回条数（0 钳 1；over-fetch 窗受 CAP 200 钳制） |
-| `search.mmr_lambda` | 0.0 | MMR 多样性重排 λ：>0 时对精排/加权窗做 MMR 选择出 limit 条；缺省关（R-M45-3） |
-| `search.type_weights.<type>` | 无子表=全 1 | M36 type 路由权重：五 type 显式键，混合排序段逐行乘 w_type；0 = 不合法（解析拒） |
+| `search.mmr_lambda` | 0.0 | MMR 多样性重排 λ：>0 时对精排/加权窗做 MMR 选择出 limit 条；缺省关 |
+| `search.type_weights.<type>` | 无子表=全 1 | type 路由权重：五 type 显式键，混合排序段逐行乘 w_type；0 = 不合法（解析拒） |
 
 ## 10. 客户端（~/.lingtai/config.toml，[client]）
 

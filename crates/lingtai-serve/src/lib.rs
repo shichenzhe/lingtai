@@ -529,22 +529,6 @@ pub struct SearchCfg {
     /// `[llm.chat]` 改写（向量路不变）；缺省 false = 行为零漂移。chat 未
     /// 配置时恒关（启动单次 warn——降级铁则不报错不阻断）。
     pub query_rewrite: bool,
-    /// 检索图路权重（M21，spec §12.17）：> 0 时 RRF 融合后叠加两路命中
-    /// 集的 1 跳邻居第三路（邻居 rank = 最高 ranked 端点 + 1 派生；浮现
-    /// fail-closed 过行级 ACL/时间谓词——不可见邻居不贡献不外泄）；缺省
-    /// 0 = 图路关闭（检索路径逐字节不变，零额外查询）。收益依赖 dream
-    /// link pass 先产边；eval 同 seed A/B 经 `LINGTAI_EVAL_EXTRA_TOML`
-    /// 注入本键（M12 教训：无证据不进生产缺省）。
-    pub graph_weight: f64,
-    /// 图路边 weight 门槛（M22，spec §12.18，R-M22-2）：值域 [0,1]——
-    /// 缺省 0.0 = 不过滤（图路现状逐字节零漂移）；> 0 时图路过滤链首道
-    /// 边级淘汰 weight < floor 的边（不贡献邻居、不进 explain
-    /// graph_by_id）；**>1 合法**（语义 = 图路全关——所有边 weight ≤ 1
-    /// 恒 < floor，README 明写）。纯门不缩放：weight 连续调制图路贡献
-    /// 需 M21 图路 A/B 矩阵证据（M12 教训），递延。<0 / NaN 由
-    /// [`validate_search_edge_weight_floor`] 启动明确报错（配置错误不得
-    /// 静默）。
-    pub edge_weight_floor: f64,
     /// reranker 精排窗口（`[search] rerank_top`）：融合序前 N 条送精排。
     /// 缺省 20 = M2-9 现状逐字节零漂移；0 钳 1（core
     /// [`Lingtai::set_rerank_top`]）。LOCOMO 实证 r@20 与窗口同界即窗外
@@ -600,8 +584,6 @@ impl Default for SearchCfg {
             bm25_road_weight: 1.0,
             vec_road_weight: 1.0,
             query_rewrite: false,
-            graph_weight: 0.0,
-            edge_weight_floor: 0.0,
             rerank_top: 20,
             rerank_context: RerankContext::Plain,
             query_rewrite_roads: RewriteRoads::Bm25,
@@ -629,9 +611,8 @@ impl SearchCfg {
     }
 
     /// RRF 两路权重注入形态 `(w_bm25, w_vec)`（M27 W2；负值钳 0——
-    /// 配置错误按该路零贡献处理，与 [`SearchCfg::weights`] /
-    /// [`SearchCfg::graph_weight`] 同口径；NaN 由启动校验
-    /// [`validate_search_road_weights`] 拦截）。
+    /// 配置错误按该路零贡献处理，与 [`SearchCfg::weights`] 同口径；
+    /// NaN 由启动校验 [`validate_search_road_weights`] 拦截）。
     pub fn road_weights(&self) -> (f32, f32) {
         (
             self.bm25_road_weight.max(0.0) as f32,
@@ -663,12 +644,6 @@ impl SearchCfg {
         self.hybrid_recall.max(1)
     }
 
-    /// 检索图路权重注入形态（负值钳 0——配置错误按关闭处理，与
-    /// [`SearchCfg::weights`] 的负值钳 0 同口径）。
-    pub fn graph_weight(&self) -> f64 {
-        self.graph_weight.max(0.0)
-    }
-
     /// type 路由权重注入形态（M36，spec §A3）：None 或未给键槽位 → 1
     /// （identity）；值域已由解析面校验（正浮点），此处直接透传（缺省
     /// identity = 检索行为零漂移）。
@@ -697,26 +672,10 @@ impl SearchCfg {
     }
 }
 
-/// 图路边 weight 门槛校验（M22，spec §12.18，R-M22-2；`run()` 启动消费）：
-/// 值域 [0,1]——0 = 不过滤（缺省零漂移）、>0 = 边级淘汰 weight < floor
-/// 的边；**>1 合法**（语义 = 图路全关，README 明写）；<0 与 NaN 属配置
-/// 错误，启动明确报错（[`effective_auth_token`] 校验先例——配置错误
-/// 不得静默，文案含键名与值域指引自助修复）。
-fn validate_search_edge_weight_floor(cfg: &ServeConfig) -> anyhow::Result<()> {
-    let f = cfg.search.edge_weight_floor;
-    anyhow::ensure!(
-        !(f < 0.0 || f.is_nan()),
-        "[search] edge_weight_floor = {f} 非法：值域 [0,1]\
-         （0 = 不过滤缺省；> 1 等价图路全关——合法）；负值/NaN 属配置错误，\
-         请修正后重启"
-    );
-    Ok(())
-}
-
 /// MMR 多样性选择 λ 校验（M44 T1，spec §12.40；`run()` 启动消费）：值域
 /// [0,1]——0 = 关闭（缺省零漂移）、(0,1) = 相关度 vs 多样性权衡（两项均
 /// cosine 同域——spec 公式）、1 = 纯语义相关序 cos 降序；<0 / >1 / NaN
-/// 属配置错误，启动明确报错（[`validate_search_edge_weight_floor`] 先例
+/// 属配置错误，启动明确报错（[`effective_auth_token`] 校验先例
 /// ——文案含键名与值域指引自助修复）。
 fn validate_search_mmr_lambda(cfg: &ServeConfig) -> anyhow::Result<()> {
     let l = cfg.search.mmr_lambda;
@@ -732,7 +691,7 @@ fn validate_search_mmr_lambda(cfg: &ServeConfig) -> anyhow::Result<()> {
 
 /// RRF 两路权重校验（M27 W2，`[search] bm25/vec_road_weight`；`run()`
 /// 启动消费）：NaN 属配置错误，启动明确报错
-/// （[`validate_search_edge_weight_floor`] 先例——文案含键名与值域指引
+/// （[`effective_auth_token`] 校验先例——文案含键名与值域指引
 /// 自助修复）；负值不在此拦（钳 0 = 该路零贡献，语义明确——0 合法）。
 fn validate_search_road_weights(cfg: &ServeConfig) -> anyhow::Result<()> {
     for (key, v) in [
@@ -1499,31 +1458,13 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     // 召回窗（M27 W1，[search] hybrid_recall）：缺省 30 = 现状零漂移
     //（A 组实证扩窗双臂负收益，收编为可配键）；0 钳 1
     lt.set_hybrid_recall(cfg.search.hybrid_recall());
-    // 检索图路（M21，[search] graph_weight）：缺省 0 = 关闭（零额外查询，
-    // 检索路径逐字节不变）；> 0 时融合后叠加 1 跳邻居第三路（fail-closed
-    // 谓词把门；eval A/B 经 LINGTAI_EVAL_EXTRA_TOML 注入本键）
-    lt.set_graph_weight(cfg.search.graph_weight());
-    if cfg.search.graph_weight() > 0.0 {
-        tracing::info!(
-            graph_weight = cfg.search.graph_weight(),
-            "search graph road enabled (M21): 1-hop neighbors join RRF fusion, fail-closed"
-        );
-    }
-    // 图路边 weight 门槛（M22，[search] edge_weight_floor）：缺省 0 =
-    // 不过滤（图路现状逐字节零漂移）；<0/NaN 启动校验明确报错（配置
-    // 错误不得静默）；> 0 时 weight < floor 的边不贡献邻居（图路过滤链
-    // 首道——纯门不缩放，R-M22-2）
-    validate_search_edge_weight_floor(&cfg)?;
+    // M21 检索图路已废弃（R-GRAPH-AB，2026-11-25：A/B 判负 MRR -19.4%
+    // 且与权重无关；spec §12.17/12.18 废止）——[search] graph_weight /
+    // edge_weight_floor 两键随之移除（曾配该两键的部署重启时 TOML 将
+    // 报 unknown key，按报错文案删除即可）。
     // RRF 两路权重（M27 W2）：NaN 属配置错误，启动明确报错（负值不拦——
     // 钳 0 = 该路零贡献，语义明确）
     validate_search_road_weights(&cfg)?;
-    lt.set_edge_weight_floor(cfg.search.edge_weight_floor);
-    if cfg.search.edge_weight_floor > 0.0 {
-        tracing::info!(
-            edge_weight_floor = cfg.search.edge_weight_floor,
-            "search graph edge weight floor enabled (M22): edges below floor contribute no neighbors"
-        );
-    }
     // MMR 多样性选择（M44 T1，[search] mmr_lambda）：缺省 0 = 关闭
     //（检索路径逐字节零漂移）；> 0 时 hybrid 管线在截断前对加权窗做
     // MMR 选择（cross-topic 第二主题不再被同簇挤出 top-N）；<0 / >1 /
@@ -2229,8 +2170,6 @@ mod tests {
                 bm25_road_weight: 1.0,
                 vec_road_weight: 1.0,
                 query_rewrite: false,
-                graph_weight: 0.0,
-                edge_weight_floor: 0.0,
                 rerank_top: 20,
                 rerank_context: RerankContext::Plain,
                 query_rewrite_roads: RewriteRoads::Bm25,
@@ -2291,70 +2230,6 @@ mod tests {
         // 负值 / 非整数：反序列化拒绝（配置错误明确报错）
         assert!(toml::from_str::<ServeConfig>("[search]\nrrf_k = -5\n").is_err());
         assert!(toml::from_str::<ServeConfig>("[search]\nrrf_k = 1.5\n").is_err());
-    }
-
-    /// 检索图路权重 `[search] graph_weight`（M21，spec §12.17）：缺省 0 =
-    /// 图路关闭（检索路径逐字节不变——零额外查询）；> 0 时 RRF 融合后
-    /// 叠加两路命中集的 1 跳邻居第三路（邻居浮现 fail-closed 过行级
-    /// ACL/时间谓词）；负值钳 0（配置错误按关闭处理）。eval 同 seed A/B
-    /// 经 `LINGTAI_EVAL_EXTRA_TOML` 注入本键。
-    #[test]
-    fn config_search_graph_weight_default_off_overridable() {
-        assert_eq!(
-            ServeConfig::default().search.graph_weight,
-            0.0,
-            "缺省 0 = 图路关闭（零漂移铁则）"
-        );
-        // 段缺失 → 缺省（serde(default)）
-        let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
-        assert_eq!(cfg.search.graph_weight(), 0.0);
-        // 显式覆盖（eval A/B 通路）
-        let cfg = parse_cfg("[search]\ngraph_weight = 0.5\n");
-        assert_eq!(cfg.search.graph_weight(), 0.5);
-        // 负值钳 0（> 0 才是开启门）
-        let cfg = parse_cfg("[search]\ngraph_weight = -1\n");
-        assert_eq!(cfg.search.graph_weight(), 0.0);
-    }
-
-    /// 图路边 weight 门槛 `[search] edge_weight_floor`（M22，spec §12.18，
-    /// R-M22-2）：缺省 0.0 = 不过滤（图路现状逐字节零漂移）；显式覆盖
-    /// 生效；**>1 合法**（语义 = 图路全关——所有边 weight ≤ 1 恒 < floor，
-    /// README 明写口径）；<0 / NaN 属配置错误，启动校验明确报错
-    /// （[`validate_search_edge_weight_floor`]，`run()` 消费——配置错误
-    /// 不得静默铁则）。
-    #[test]
-    fn config_search_edge_weight_floor_default_overridable_and_validated() {
-        assert_eq!(
-            ServeConfig::default().search.edge_weight_floor,
-            0.0,
-            "缺省 0 = 不过滤（零漂移铁则）"
-        );
-        // 段缺失 → 缺省（serde(default)）
-        let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
-        assert_eq!(cfg.search.edge_weight_floor, 0.0);
-        assert!(validate_search_edge_weight_floor(&cfg).is_ok());
-        // 显式覆盖（边级淘汰通路）
-        let cfg = parse_cfg("[search]\nedge_weight_floor = 0.7\n");
-        assert_eq!(cfg.search.edge_weight_floor, 0.7);
-        assert!(validate_search_edge_weight_floor(&cfg).is_ok());
-        // >1 合法（语义 = 图路全关）
-        let cfg = parse_cfg("[search]\nedge_weight_floor = 1.5\n");
-        assert_eq!(cfg.search.edge_weight_floor, 1.5);
-        assert!(validate_search_edge_weight_floor(&cfg).is_ok());
-        // <0：启动校验明确报错（文案含键名与值域，指引自助修复）
-        let cfg = parse_cfg("[search]\nedge_weight_floor = -0.1\n");
-        let err = validate_search_edge_weight_floor(&cfg).unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("edge_weight_floor"), "{msg}");
-        assert!(msg.contains("[0,1]"), "{msg}");
-        // NaN：TOML nan 字面量可解析为 f64 NaN → 同为启动校验拦截面
-        let cfg = parse_cfg("[search]\nedge_weight_floor = nan\n");
-        assert!(cfg.search.edge_weight_floor.is_nan());
-        let err = validate_search_edge_weight_floor(&cfg).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("edge_weight_floor"),
-            "NaN 同报错"
-        );
     }
 
     /// RRF 两路权重 `[search] bm25_road_weight` / `vec_road_weight`

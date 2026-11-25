@@ -10,7 +10,7 @@
 
 ## 2. PostgreSQL 三件套部署
 
-- **PG 三件套部署**：三形态——paradedb 官方镜像（自带 pg_search+pgvector+preload）/ 既有 PG 装 deb/rpm/pkg（PG15+，`shared_preload_libraries='pg_search'` 必需）/ 托管 PG 无法 preload → `bm25_backend="tantivy"` 逃生舱。connect 教义：`CREATE EXTENSION IF NOT EXISTS pg_search` + extversion ≥ 0.25 代际门（R-M16-6）+ v9 索引自愈。部署形态全景见本文 §7；团队模板 `config.server.example.toml` 的键位说明见 [configuration.md](configuration.md)。
+- **PG 三件套部署**：三形态——paradedb 官方镜像（自带 pg_search+pgvector+preload）/ 既有 PG 装 deb/rpm/pkg（PG15+，`shared_preload_libraries='pg_search'` 必需）/ 托管 PG 无法 preload → `bm25_backend="tantivy"` 逃生舱。connect 教义：`CREATE EXTENSION IF NOT EXISTS pg_search` + extversion ≥ 0.25 代际门 + v9 索引自愈。部署形态全景见本文 §7；团队模板 `config.server.example.toml` 的键位说明见 [configuration.md](configuration.md)。
 
 最小 PG 配置（dsn 缺失 / 连不上启动**明确报错，绝不回退 sqlite**）：
 
@@ -40,7 +40,7 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 ## 6. export 与残留清理
 
 - **export**：Markdown 逃生舱（按 scope/status 导出记忆层；`--with-transcripts` opt-in 追加 T0 原文——`--transcript-max-chars` 缺省 24000 沿 dream 24k 口径、0 不截断，截断行标 `truncated`/`chars_total` 不静默；本地直读 = 文件系统权限即授权）。UI 侧 `/ui/export` 页 + `/ui/export/download` 单文件下载（逐条口径与 CLI 同源复用）。
-- **cleanup-tmp.sh**（已归档 `scripts/archive/`，R-SCRPT-2）：残留清理（dry-run 缺省；`--yes <path>` + `--count N` 锁 + 24h 年龄保护）。
+- **cleanup-tmp.sh**（已归档 `scripts/archive/`——随两轮脚本精简裁定）：残留清理（dry-run 缺省；`--yes <path>` + `--count N` 锁 + 24h 年龄保护）。
 
 ## 7. 部署形态
 

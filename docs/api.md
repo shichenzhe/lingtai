@@ -10,7 +10,7 @@ This document is the **panoramic reference** for lingtai's external interfaces: 
 
 | Route | Method | Permission |
 |---|---|---|
-| `/api/search` | GET | Authenticated reader+ (?q/&limit/&offset/&scope= (incl. trailing star)/&status/&since/&until/&explain=1; since M47 an additive `graph_hits` key) |
+| `/api/search` | GET | Authenticated reader+ (?q/&limit/&offset/&scope= (incl. trailing star)/&status/&since/&until/&explain=1; an additive `graph_hits` key) |
 | `/api/memories` | GET/POST | list (all filter params) · save (always pending) |
 | `/api/memories/upsert-by-source` | POST | writer+ (mtime arbitration, response includes skipped_stale; new sources subject to the write gate) |
 | `/api/memories/{id}` | GET/PATCH | read · edit (version chain) |
@@ -23,7 +23,7 @@ This document is the **panoramic reference** for lingtai's external interfaces: 
 | `/api/admin/embed-backfill` | POST | Super admin (vector backfill) |
 | `/api/stats` | GET | Authenticated |
 | `/api/l0` | GET | Authenticated ([gen] l0=false → 404) |
-| `/api/transcripts/{id}` | GET | Authenticated (T0 raw-transcript traceback, dual semantics: `:id` = ULID row id direct read (row owner gate) or URL-encoded `lt:t:` pointer (`?owner=` mandatory and == requester, missing/empty 400; the two pointer generations take separate paths — new format hash-gated exact/changed / old format resolves back to the row id; missing row 200+missing vs 404 tiered); `?max_chars=` clamped to [1,24000], default 24000; **M46 narrow allowance** see §2 below; raw transcripts are not redacted — the own-tenant restriction is the security boundary) |
+| `/api/transcripts/{id}` | GET | Authenticated (T0 raw-transcript traceback, dual semantics: `:id` = ULID row id direct read (row owner gate) or URL-encoded `lt:t:` pointer (`?owner=` mandatory and == requester, missing/empty 400; the two pointer generations take separate paths — new format hash-gated exact/changed / old format resolves back to the row id; missing row 200+missing vs 404 tiered); `?max_chars=` clamped to [1,24000], default 24000; **handoff-note narrow allowance** (see §2 below); raw transcripts are not redacted — the own-tenant restriction is the security boundary) |
 | `/api/handoffs` | POST/GET | Authenticated (note creation forces from_user=requester, workstation validation: from==to requires at least one machine/agent difference else 400; listing `?direction=in\|out\|all` + `?status=` defaults to active notes, super admin sees all; the response excludes the full bundle) |
 | `/api/handoffs/{id}` | GET | readable by from/to/super admin (full bundle; unauthorized access 404 — no existence leak; additive `declined` key) |
 | `/api/handoffs/{id}/accept` | POST | to only (non-pending 409) |
@@ -36,7 +36,7 @@ This document is the **panoramic reference** for lingtai's external interfaces: 
 | `/api/users`, `/api/users/{u}/…` | GET/POST · POST reset-token/disable/enable · DELETE | **Super admin only** (create/reset return the token once; the last super-admin row cannot be deleted — single-statement conditional) |
 | `/mcp` | POST | streamable-http MCP (multi-user mode super-admin direct connection only; not part of the `/api` REST surface, not counted in the 30 route entries — mounted by lib.rs `route_service`) |
 
-## 2. Handoff-note channel and the transcripts narrow allowance (M46)
+## 2. Handoff-note channel and the transcripts narrow allowance
 
 The handoff note is an **independent channel** (new table + new endpoints + unicast semantics), fully decoupled from the memory system (promote/review/retrieval/ACL); the only intersection is reading from's memories/transcripts at note creation. Core design constraints:
 
@@ -60,9 +60,9 @@ EXISTS (SELECT 1 FROM handoffs h
 
 ## 3. MCP tools (5, wire frozen — additive keys are the explicitly authorized extension surface; recorded exceptions in docs/frozen-contracts.md)
 
-`mem_search(query, type?, scope?)` (scope supports the trailing-star prefix-value syntax; no time parameters; **since M47 returns the envelope `{hits, graph_hits?}`** — `hits` entry shape and ordering unchanged, `graph_hits` is an independent entity-graph context block: linearized text of the matched entities' 1-2 hop relation subgraph, each line `src_name → predicate → dst_name` + a `source_memory_id` drill-down anchor + `src_status` for the current status of the source memory; the key is absent when disabled / scope has no anchor / no entity match), `mem_get(id)` (additive `sources_readable` key — true when a drill-down-able pointer exists (`lt:t:` or any of the memory pointer family `lt:e:`/`lt:promote:`/`lt:generalize:`)), `mem_add` (always pending), `mem_capture(kind, payload?)` (session-stream archiving, single entry point via the core facade), `mem_source(id)` (aggregated traceback: `lt:t:` pointer to the T0 raw transcript + the memory pointer family's three prefixes resolved back by id — status ∈ exact/changed (+note)/missing; no hit → null).
+`mem_search(query, type?, scope?)` (scope supports the trailing-star prefix-value syntax; no time parameters; **returns the envelope `{hits, graph_hits?}`** — `hits` entry shape and ordering unchanged, `graph_hits` is an independent entity-graph context block: linearized text of the matched entities' 1-2 hop relation subgraph, each line `src_name → predicate → dst_name` + a `source_memory_id` drill-down anchor + `src_status` for the current status of the source memory; the key is absent when disabled / scope has no anchor / no entity match), `mem_get(id)` (additive `sources_readable` key — true when a drill-down-able pointer exists (`lt:t:` or any of the memory pointer family `lt:e:`/`lt:promote:`/`lt:generalize:`)), `mem_add` (always pending), `mem_capture(kind, payload?)` (session-stream archiving, single entry point via the core facade), `mem_source(id)` (aggregated traceback: `lt:t:` pointer to the T0 raw transcript + the memory pointer family's three prefixes resolved back by id — status ∈ exact/changed (+note)/missing; no hit → null).
 
-stdio (DirectBackend in-process direct call into core) and http (RestBackend→REST, covered by all REST governance semantics) are dual transports over the same tool surface; the pointer-resolution primitive is single-sourced in core `tpointer`. The entity-graph query side starts with keyword/normalized-name substring matching (LLM extraction of query entities deferred); it does **not** do graph-road weighted re-ranking, result-set injection, or fallback triggering — graph_hits is an independent context block and how to use it is the consumer's decision (avoiding M21's cause of death: graph signals competing redundantly with vector signals inside one ranking).
+stdio (DirectBackend in-process direct call into core) and http (RestBackend→REST, covered by all REST governance semantics) are dual transports over the same tool surface; the pointer-resolution primitive is single-sourced in core `tpointer`. The entity-graph query side starts with keyword/normalized-name substring matching (LLM extraction of query entities deferred); it does **not** do graph-road weighted re-ranking, result-set injection, or fallback triggering — graph_hits is an independent context block and how to use it is the consumer's decision (avoiding the retired retrieval graph road's failure mode: graph signals competing redundantly with vector signals inside one ranking).
 
 The provenance pointer family carried by `sources` (five prefixes; resolution primitive in core `tpointer`):
 
@@ -72,11 +72,11 @@ The provenance pointer family carried by `sources` (five prefixes; resolution pr
 | `lt:e:<id>` | the episodic originals of an upgraded cluster | dream upgrade |
 | `lt:file:<relative path>` | source files synced by watch | watch push |
 | `lt:profile:<user>` | the aggregation input corpus of profile artifacts | dream profile |
-| `lt:promote:<original id>` / `lt:generalize:<original id>` | the originals of promotion/generalization | dream promote (M44) |
+| `lt:promote:<original id>` / `lt:generalize:<original id>` | the originals of promotion/generalization | dream promote |
 
 `mem_source` / `GET /api/transcripts/{id}` consume `lt:t:`; the memory pointer family resolves back by id accepting only the three prefixes `lt:e:` / `lt:promote:` / `lt:generalize:` (archived allowed, no recursion) — `lt:file:` / `lt:profile:` exist only as the sources data plane and never go through pointer resolution back to the store.
 
-**M47 envelope exception note**: Under the MCP wire stability invariant (tool signatures/parameter shapes unchanged), the `mem_search` return envelope is a recorded, authorized exception (R-M47-6, see [docs/frozen-contracts.md](frozen-contracts.md)) — tool names/parameter names/hits entry shape untouched; a top-level array cannot take additive keys, so legacy index-style consumers adapt via `.hits`.
+**mem_search envelope exception note**: Under the MCP wire stability invariant (tool signatures/parameter shapes unchanged), the `mem_search` return envelope is a recorded, authorized exception (see [docs/frozen-contracts.md](frozen-contracts.md)) — tool names/parameter names/hits entry shape untouched; a top-level array cannot take additive keys, so legacy index-style consumers adapt via `.hits`.
 
 ## 4. Web UI (zero JS, html_escape full coverage, 22 routes)
 
