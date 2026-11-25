@@ -1137,6 +1137,10 @@ pub async fn open_lingtai(cfg: &ServeConfig) -> anyhow::Result<(Arc<Lingtai>, St
             .as_deref()
             .unwrap_or(&cfg.storage.postgres.graph_backend),
     )?;
+    // M49(spec §3)：集群角色校验第 1 刀（storage 分派前，sqlite 形态
+    // bm25 传 None）——role ∈ {api, worker} 仅支持 PG；PG 分支 bm25
+    // 解析后二次调用（幂等无害），补第 2 刀 api 禁 tantivy。
+    validate_cluster_role(cfg, None)?;
     let lt = match kind {
         StorageKind::Sqlite => match graph_kind {
             lingtai_core::graph::GraphBackendKind::Relational => {
@@ -1182,6 +1186,9 @@ pub async fn open_lingtai(cfg: &ServeConfig) -> anyhow::Result<(Arc<Lingtai>, St
             // serve/cli 两入口同源经本工厂收口——cli 的 serve 子命令读同
             // 形 TOML 后走 [`crate::run`] → 本函数）
             let bm25 = lingtai_core::pg::Bm25Backend::parse(&pg.bm25_backend)?;
+            // M49(spec §3)第 2 刀：api 禁 tantivy（分派前已查过 sqlite 面，
+            // 函数幂等——all+PG 二次调用无害）。
+            validate_cluster_role(cfg, Some(bm25))?;
             // M23/M24 图后端分派：age = 同库同事务钩子（AgeGraph 挂载 +
             // store 边写同步钩子注入 + 启动 rebuild）；neo4j = 跨服务镜像
             //（attach 明确报错 R-M24-2 + 门面镜像槽 + 启动 rebuild 收敛）；
@@ -1410,6 +1417,48 @@ fn apply_role_env_override(cfg: &mut ServeConfig, v: Option<&str>) -> anyhow::Re
         "worker" => ServerRole::Worker,
         other => anyhow::bail!("LINGTAI_ROLE 取值非法：{other}（合法值 all / api / worker）"),
     };
+    Ok(())
+}
+
+/// M49(spec §1)：role 字面量（启动日志与报错文案共用）。
+pub fn role_name(role: ServerRole) -> &'static str {
+    match role {
+        ServerRole::All => "all",
+        ServerRole::Api => "api",
+        ServerRole::Worker => "worker",
+    }
+}
+
+/// M49(spec §3)：集群角色启动校验（fail-fast，明确报错不静默）。
+/// ① role ∈ {api, worker} 仅支持 PG（sqlite 文件多进程共享锁竞争，
+///    守卫不覆盖；单机保持缺省 role = "all" 即现状）；
+/// ② role = api 禁 tantivy 逃生舱（本地文件索引多副本读写都漂移），
+///    worker 单例本地索引 = 现行为合法。
+fn validate_cluster_role(
+    cfg: &ServeConfig,
+    bm25: Option<lingtai_core::pg::Bm25Backend>,
+) -> anyhow::Result<()> {
+    use lingtai_core::pg::Bm25Backend;
+    if cfg.server.role != ServerRole::All {
+        anyhow::ensure!(
+            cfg.storage.backend == "postgres",
+            "server.role = \"{}\" 仅支持 storage.backend = \"postgres\"\
+             (sqlite 文件多进程共享会锁竞争，单写者守卫不覆盖 sqlite;\
+             单机部署请保持缺省 role = \"all\")",
+            role_name(cfg.server.role),
+        );
+    }
+    if cfg.server.role == ServerRole::Api {
+        if let Some(Bm25Backend::Tantivy) = bm25 {
+            anyhow::bail!(
+                "server.role = \"api\" 与 bm25_backend = \"tantivy\" 互斥\
+                 (本地文件索引多副本读写都漂移)——api 副本请用 pg_search\
+                 (paradedb 镜像 / deb+rpm+pkg + preload,见 deployment §2);\
+                 托管 PG 无法 preload 的 tantivy 逃生舱场景无读扩容能力,\
+                 保持单实例 role = \"all\""
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1877,6 +1926,44 @@ mod tests {
         // 非法值
         let mut cfg = ServeConfig::default();
         assert!(apply_role_env_override(&mut cfg, Some("nope")).is_err());
+    }
+
+    /// M49(spec §3)：集群角色仅 PG；api 禁 tantivy(本地索引多副本漂移)。
+    #[test]
+    fn validate_cluster_role_rejects_sqlite_cluster_roles() {
+        for role in ["api", "worker"] {
+            let cfg: ServeConfig = toml::from_str(&format!(
+                "[server]\nrole = \"{role}\"\n[storage]\nbackend = \"sqlite\"\n"
+            ))
+            .unwrap();
+            let err = validate_cluster_role(&cfg, None).unwrap_err();
+            assert!(err.to_string().contains("仅支持"), "文案应明示仅 PG:{err}");
+        }
+        // all + sqlite:合法(现状)
+        let cfg: ServeConfig = toml::from_str("[storage]\nbackend = \"sqlite\"\n").unwrap();
+        assert!(validate_cluster_role(&cfg, None).is_ok());
+    }
+
+    #[test]
+    fn validate_cluster_role_rejects_api_tantivy() {
+        let cfg: ServeConfig = toml::from_str(
+            "[server]\nrole = \"api\"\n[storage]\nbackend = \"postgres\"\n\
+             [storage.postgres]\ndsn = \"postgresql://x/y\"\nbm25_backend = \"tantivy\"\n",
+        )
+        .unwrap();
+        let bm25 = lingtai_core::pg::Bm25Backend::parse("tantivy").unwrap();
+        let err = validate_cluster_role(&cfg, Some(bm25)).unwrap_err();
+        assert!(
+            err.to_string().contains("pg_search"),
+            "文案应指路 pg_search:{err}"
+        );
+        // worker + tantivy:合法(单例本地索引 = 现行为)
+        let cfg: ServeConfig = toml::from_str(
+            "[server]\nrole = \"worker\"\n[storage]\nbackend = \"postgres\"\n\
+             [storage.postgres]\ndsn = \"postgresql://x/y\"\nbm25_backend = \"tantivy\"\n",
+        )
+        .unwrap();
+        assert!(validate_cluster_role(&cfg, Some(bm25)).is_ok());
     }
 
     /// 未知 bm25_backend → 工厂启动报错（不静默回退；dsn 给假值即可——
