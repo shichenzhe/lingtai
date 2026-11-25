@@ -7757,14 +7757,17 @@ mod dual_tests {
             .await
             .unwrap();
         for obj in ["team_members", "scope_meta"] {
-            let n: i64 = sqlx::query("SELECT COUNT(*) FROM to_regclass($1)")
+            // to_regclass 是标量函数——`SELECT COUNT(*) FROM to_regclass(...)`
+            // 恒产一行（缺表时为 NULL 值行）恒真不可证伪（审查 Important-1）；
+            // 存在性判定取 `to_regclass($1) IS NOT NULL` 的 bool 值
+            let present: bool = sqlx::query("SELECT to_regclass($1) IS NOT NULL")
                 .bind(obj)
                 .fetch_one(&s2.pool)
                 .await
                 .unwrap()
                 .try_get(0)
                 .unwrap();
-            assert_eq!(n, 1, "自愈应补建 {obj}");
+            assert!(present, "自愈应补建 {obj}");
         }
         let idx: i64 = sqlx::query(
             "SELECT COUNT(*) FROM pg_indexes WHERE indexname = 'idx_team_members_user'",
