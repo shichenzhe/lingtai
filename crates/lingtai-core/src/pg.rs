@@ -62,8 +62,9 @@ use crate::sqlite::{SnapshotRow, illegal_archived_msg, memory_snapshot_json, new
 /// （跨用户会话交接通道，JSON 列 TEXT 与 SQLite 同形，`::jsonb` 转换仅
 /// 出现在查询内——原预留号位本合并兑现）；v14（M46，spec 2026-11-24
 /// 实体图谱）entities + entity_relations 两表（`current >= version`
-/// 链式判定序贯推进）。
-pub const SCHEMA_VERSION: i64 = 14;
+/// 链式判定序贯推进）；v15（M48，spec §1）team_members + scope_meta
+/// 两表（成员实体与共享 scope 档位，与 SQLite 同号同形）。
+pub const SCHEMA_VERSION: i64 = 15;
 
 /// M20（R-M20-3）：serve 单写者守卫的 session advisory lock key。
 /// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用
@@ -381,13 +382,40 @@ const MIGRATE_V14: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_entity_relations_dst ON entity_relations(dst_id)",
 ];
 
+/// v15（M48，spec §1，与 SQLite `MIGRATE_V15` 语义等价）：成员实体 + 档位
+/// 两表——`team_members`（`(team, "user")` 主键 + role CHECK 约束，
+/// `idx_team_members_user` 供按成员侧反查）+ `scope_meta`（scope 主键 +
+/// visibility CHECK 约束）。时间列 TEXT RFC3339（照 [`MIGRATE_V12`]
+/// project_team 先例——行形状跨后端一致，SQLite 同列 TEXT 同形，两后端
+/// `TeamMemberRow`/`ScopeMetaRow` 字段级同口径）。纯增量表：缺省世界
+/// 空表态非 personal scope 恒 internal 可见 = 现状（零漂移）。`IF NOT
+/// EXISTS` 幂等（迁移链步与自愈重放共用，见 [`migrate`]）。
+const MIGRATE_V15: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS team_members (
+      team        TEXT NOT NULL,
+      \"user\"    TEXT NOT NULL,
+      role        TEXT NOT NULL CHECK (role IN ('reader','writer','admin')),
+      created_at  TEXT NOT NULL,
+      modified_at TEXT NOT NULL,
+      PRIMARY KEY (team, \"user\")
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_team_members_user ON team_members(\"user\")",
+    "CREATE TABLE IF NOT EXISTS scope_meta (
+      scope       TEXT PRIMARY KEY,
+      visibility  TEXT NOT NULL CHECK (visibility IN ('private','internal')),
+      created_at  TEXT NOT NULL,
+      modified_at TEXT NOT NULL
+    )",
+];
+
 /// 迁移步列表：`(版本, 语句集)`，按序逐版套用；每版一个事务
 /// （DDL + INSERT INTO schema_migrations 同事务，中途崩溃可安全重跑）。
 /// v9 语句集随 BM25 模式分叉（tantivy 逃生舱空集但仍记账，R-M16-1）；
 /// v10（M18）transcripts owner——与 SQLite 同号；v11（M21）memory_edges
 /// ——与 SQLite 同号同构；v12（M44）project_team——与 SQLite 同号同形；
 /// v13（M46）handoffs——与 SQLite 同号同形；v14（M46）实体图谱两表
-/// ——与 SQLite 同号同构。
+/// ——与 SQLite 同号同构；v15（M48）team_members + scope_meta——
+/// 与 SQLite 同号同形。
 fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
     let collect = |stmts: &[&str]| stmts.iter().map(|s| (*s).to_string()).collect();
     // v10 = 列步 + 索引步（常量拆分供自愈按列探针裁剪复用，同版整跑）
@@ -410,6 +438,7 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
         (12, collect(MIGRATE_V12)),
         (13, collect(MIGRATE_V13)),
         (14, collect(MIGRATE_V14)),
+        (15, collect(MIGRATE_V15)),
     ]
 }
 
@@ -690,13 +719,17 @@ impl PgStore {
     /// 断言会被污染）。M46：handoffs 入列（交接单行同属测试数据——
     /// 列表/放行断言同会跨用例残留）；entities / entity_relations 入列
     /// （实体与关系行同属测试数据——不清会跨用例残留，entities_for 的
-    /// 全量与 relations_from_entities 的去重断言会被污染）。
+    /// 全量与 relations_from_entities 的去重断言会被污染）。M48：
+    /// team_members / scope_meta 入列（成员与档位行同属测试数据——不清
+    /// 会跨用例残留，list_team_members/list_scope_meta 的全量断言会被
+    /// 污染）。
     #[cfg(test)]
     pub(crate) async fn truncate_for_test(&self) -> anyhow::Result<()> {
         sqlx::query(
             "TRUNCATE memories, memory_versions, transcripts, events, dream_state, \
              memory_vectors, scope_acl, gen_cache, users, memory_edges, project_team, \
-             handoffs, entities, entity_relations RESTART IDENTITY CASCADE",
+             handoffs, entities, entity_relations, team_members, scope_meta \
+             RESTART IDENTITY CASCADE",
         )
         .execute(&self.pool)
         .await
@@ -1147,6 +1180,46 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
             tx.commit()
                 .await
                 .context("commit self-heal recreate entity graph tables (v14)")?;
+        }
+    }
+    // M48：team_members + scope_meta 自愈（M10-TA4 教义，v14 实体图谱同
+    // 房式）：`schema_migrations` 已记 v15 但两表任一缺失（DROP 后重启）
+    // → info 日志 + **单事务**重放 v15（两表 + 索引同批——分条 autocommit
+    // 中断会让表探针见在场即跳过、姊妹表/索引永不补建，v13/v14 先例逐字
+    // 适用）。数据不恢复（sqlite Step 4 同文案）：成员行丢失重授、档位行
+    // 丢失回缺省 internal（向开放方向回退，语义安全，与 v8 空表重建
+    // bootstrap 账号同族）；两 DAO 随即可用。
+    if current >= 15 {
+        let team_members: Option<String> = sqlx::query("SELECT to_regclass('team_members')::text")
+            .fetch_one(pool)
+            .await
+            .context("check team_members presence")?
+            .try_get(0)
+            .context("check team_members presence")?;
+        let scope_meta: Option<String> = sqlx::query("SELECT to_regclass('scope_meta')::text")
+            .fetch_one(pool)
+            .await
+            .context("check scope_meta presence")?
+            .try_get(0)
+            .context("check scope_meta presence")?;
+        if team_members.is_none() || scope_meta.is_none() {
+            tracing::info!(
+                "team_members/scope_meta 表缺失（schema_migrations 已记 v15）：\
+                 单事务自愈补建空表，成员行丢失重授、档位行回缺省 internal（M48）"
+            );
+            let mut tx = pool
+                .begin()
+                .await
+                .context("begin tx for self-heal recreate v15 tables")?;
+            for stmt in MIGRATE_V15 {
+                sqlx::query(stmt)
+                    .execute(&mut *tx)
+                    .await
+                    .context("self-heal recreate v15 tables")?;
+            }
+            tx.commit()
+                .await
+                .context("commit self-heal recreate v15 tables")?;
         }
     }
     // M16（spec §12.12-5）自愈教义扩展：pg_search 模式 connect 时校验
@@ -1992,48 +2065,135 @@ impl StoreBackend for PgStore {
         Ok(())
     }
 
-    // ---- M48(spec §1)：team_members + scope_meta DAO —— Task 1 编译占位，Task 2 落 PG 实现 ----
-    //
-    // Task 1（M48，sqlite 侧）给 [`StoreBackend`] 扩了 6 个成员/档位方法且
-    // 沿 M15/M21/M46 先例**无默认实现**（漏报编译期失败教义）；PG 同形实现
-    // + v15 迁移（schema_migrations 记账 + 探针自愈）+ 双后端等价测试由
-    // M48 Task 2 落地。todo!() 是显式未实现哨兵：命中即炸，不留静默错误
-    // 返回的窗口（PG 部署在 Task 2 前不可达成员/档位面——serve 路由同为
-    // 后续 task 接线）。
+    // ---- M48（spec §1）：team_members + scope_meta DAO（与 SQLite 同形同口径） ----
 
-    /// M48 Task 2 接手：PG 团队成员全量（sqlite 同形，COLLATE "C" 升序）。
+    /// 全部成员行，按 `(team, "user")` 升序（M48，与 SQLite 同形）。
+    /// `COLLATE "C"` 显式字节序（`list_acl`/`list_project_team` 同先例——
+    /// PG 缺省排序随库 locale 走，显式 C 序使两后端对同一行集给同一顺序，
+    /// 对齐 SQLite BINARY 序）。
     async fn list_team_members(&self) -> anyhow::Result<Vec<TeamMemberRow>> {
-        todo!("M48 Task 2: PG team_members list（sqlite 同形）")
+        let rows = sqlx::query(
+            "SELECT team, \"user\", role, created_at, modified_at FROM team_members \
+             ORDER BY team COLLATE \"C\" ASC, \"user\" COLLATE \"C\" ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("list team members")?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let team: String = r.try_get(0).context("decode team_members team")?;
+            let user: String = r.try_get(1).context("decode team_members user")?;
+            let role: String = r.try_get(2).context("decode team_members role")?;
+            let created_at: String = r.try_get(3).context("decode team_members created_at")?;
+            let modified_at: String = r.try_get(4).context("decode team_members modified_at")?;
+            // CHECK 约束保证取值合法；此处失败即库被绕过直写——明确报错
+            let role = Role::from_str(&role)
+                .map_err(|e| anyhow::anyhow!("team_members 行 ({team},{user}) 角色非法：{e}"))?;
+            out.push(TeamMemberRow {
+                team,
+                user,
+                role,
+                created_at,
+                modified_at,
+            });
+        }
+        Ok(out)
     }
 
-    /// M48 Task 2 接手：PG 成员行 UPSERT（sqlite 同形）。
-    async fn upsert_team_member(
-        &self,
-        _team: &str,
-        _user: &str,
-        _role: Role,
-    ) -> anyhow::Result<()> {
-        todo!("M48 Task 2: PG team_members upsert（sqlite 同形）")
+    /// 成员行 UPSERT（M48）：同 `(team, "user")` 覆盖 role；`created_at`
+    /// 首插定、`modified_at` 每写刷新（时间串 Rust 侧生成纳秒定宽
+    /// RFC3339，与 SQLite 同形——`set_project_team` 同先例）。名单是授权
+    /// 数据，写侧白名单校验不在 DAO（serve 写入面收口，users/project_team
+    /// 先例）。
+    async fn upsert_team_member(&self, team: &str, user: &str, role: Role) -> anyhow::Result<()> {
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        sqlx::query(
+            "INSERT INTO team_members (team, \"user\", role, created_at, modified_at)
+             VALUES ($1, $2, $3, $4, $4)
+             ON CONFLICT (team, \"user\") DO UPDATE SET
+               role = excluded.role,
+               modified_at = excluded.modified_at",
+        )
+        .bind(team)
+        .bind(user)
+        .bind(role.as_str())
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .context("upsert team member")?;
+        Ok(())
     }
 
-    /// M48 Task 2 接手：PG 删成员行（sqlite 同形，幂等空转）。
-    async fn delete_team_member(&self, _team: &str, _user: &str) -> anyhow::Result<()> {
-        todo!("M48 Task 2: PG team_members delete（sqlite 同形）")
+    /// 删成员行（M48）；行不存在 → Ok 空转（幂等，与 SQLite 同口径）。
+    async fn delete_team_member(&self, team: &str, user: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM team_members WHERE team = $1 AND \"user\" = $2")
+            .bind(team)
+            .bind(user)
+            .execute(&self.pool)
+            .await
+            .context("delete team member")?;
+        Ok(())
     }
 
-    /// M48 Task 2 接手：PG 档位全量（sqlite 同形，scope 升序）。
+    /// 全部档位行，按 `scope` 升序（M48，与 SQLite 同形）。
+    /// `COLLATE "C"` 显式字节序（`list_team_members` 同先例）。
     async fn list_scope_meta(&self) -> anyhow::Result<Vec<ScopeMetaRow>> {
-        todo!("M48 Task 2: PG scope_meta list（sqlite 同形）")
+        let rows = sqlx::query(
+            "SELECT scope, visibility, created_at, modified_at FROM scope_meta \
+             ORDER BY scope COLLATE \"C\" ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("list scope meta")?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let scope: String = r.try_get(0).context("decode scope_meta scope")?;
+            let visibility: String = r.try_get(1).context("decode scope_meta visibility")?;
+            let created_at: String = r.try_get(2).context("decode scope_meta created_at")?;
+            let modified_at: String = r.try_get(3).context("decode scope_meta modified_at")?;
+            // CHECK 约束保证取值合法；此处失败即库被绕过直写——明确报错
+            let visibility = Visibility::parse(&visibility)
+                .map_err(|e| anyhow::anyhow!("scope_meta 行 ({scope}) 档位非法：{e}"))?;
+            out.push(ScopeMetaRow {
+                scope,
+                visibility,
+                created_at,
+                modified_at,
+            });
+        }
+        Ok(out)
     }
 
-    /// M48 Task 2 接手：PG 档位行 UPSERT（sqlite 同形）。
-    async fn upsert_scope_meta(&self, _scope: &str, _visibility: Visibility) -> anyhow::Result<()> {
-        todo!("M48 Task 2: PG scope_meta upsert（sqlite 同形）")
+    /// 档位行 UPSERT（M48）：同 `scope` 覆盖 visibility；`created_at`
+    /// 首插定、`modified_at` 每写刷新（`upsert_team_member` 同先例）。
+    /// 天花板校验不在 DAO（serve 写入面收口，spec §4 三收口点）。
+    async fn upsert_scope_meta(&self, scope: &str, visibility: Visibility) -> anyhow::Result<()> {
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        sqlx::query(
+            "INSERT INTO scope_meta (scope, visibility, created_at, modified_at)
+             VALUES ($1, $2, $3, $3)
+             ON CONFLICT (scope) DO UPDATE SET
+               visibility = excluded.visibility,
+               modified_at = excluded.modified_at",
+        )
+        .bind(scope)
+        .bind(visibility.as_str())
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .context("upsert scope meta")?;
+        Ok(())
     }
 
-    /// M48 Task 2 接手：PG 删档位行（sqlite 同形，回缺省 internal）。
-    async fn delete_scope_meta(&self, _scope: &str) -> anyhow::Result<()> {
-        todo!("M48 Task 2: PG scope_meta delete（sqlite 同形）")
+    /// 删档位行 = 回缺省 internal（M48）；行不存在 → Ok 空转（幂等，与
+    /// SQLite 同口径）。
+    async fn delete_scope_meta(&self, scope: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM scope_meta WHERE scope = $1")
+            .bind(scope)
+            .execute(&self.pool)
+            .await
+            .context("delete scope meta")?;
+        Ok(())
     }
 
     // ---- M15（spec §12.11-3）：users DAO（与 SQLite 同形同口径） ----
@@ -6215,6 +6375,110 @@ mod dual_tests {
         }
     }
 
+    // ---- M48：team_members + scope_meta 双后端等价（迁移 v15 + DAO） ----
+
+    /// 成员/档位 DAO 双后端等价（M48）：list 空 → upsert 两成员（覆盖一次）
+    /// + 两档位 → list（team/scope 升序）→ delete ghost 幂等 → list 同形。
+    /// 行集字段级相等断言（created_at/modified_at 两后端各自生成、按既有
+    /// 等价测试惯例忽略——TEXT RFC3339 同形口径见 [`MIGRATE_V15`]）。
+    #[tokio::test]
+    async fn team_members_scope_meta_equivalent_across_backends() {
+        let h = harness().await;
+        use crate::backend::{Role, TeamMemberRow, Visibility};
+        for (name, b) in &h.cases {
+            assert!(
+                b.list_team_members().await.unwrap().is_empty(),
+                "[{name}] 初始应无成员行"
+            );
+            assert!(
+                b.list_scope_meta().await.unwrap().is_empty(),
+                "[{name}] 初始应无档位行"
+            );
+
+            // upsert 两成员（覆盖一次）+ 两档位
+            b.upsert_team_member("team:alpha", "alice", Role::Reader)
+                .await
+                .unwrap();
+            b.upsert_team_member("team:alpha", "bob", Role::Writer)
+                .await
+                .unwrap();
+            b.upsert_team_member("team:alpha", "alice", Role::Admin)
+                .await
+                .unwrap(); // UPSERT：同 (team,user) 覆盖 role
+            b.upsert_scope_meta("project:beta", Visibility::Internal)
+                .await
+                .unwrap();
+            b.upsert_scope_meta("team:alpha", Visibility::Private)
+                .await
+                .unwrap();
+
+            // list：team 升序 / scope 升序（两后端同形——PG COLLATE "C" vs
+            // SQLite BINARY）；时间戳除外按惯例忽略
+            let members = b.list_team_members().await.unwrap();
+            let member_keys: Vec<(String, String, Role)> = members
+                .iter()
+                .map(|r: &TeamMemberRow| (r.team.clone(), r.user.clone(), r.role))
+                .collect();
+            assert_eq!(
+                member_keys,
+                vec![
+                    ("team:alpha".into(), "alice".into(), Role::Admin),
+                    ("team:alpha".into(), "bob".into(), Role::Writer),
+                ],
+                "[{name}] 成员行 (team, user, role) 升序 + 覆盖生效"
+            );
+            let scopes = b.list_scope_meta().await.unwrap();
+            let scope_keys: Vec<(String, Visibility)> = scopes
+                .iter()
+                .map(|r| (r.scope.clone(), r.visibility))
+                .collect();
+            assert_eq!(
+                scope_keys,
+                vec![
+                    ("project:beta".into(), Visibility::Internal),
+                    ("team:alpha".into(), Visibility::Private),
+                ],
+                "[{name}] 档位行 (scope, visibility) 升序"
+            );
+
+            // delete 幂等：缺行 Ok 空转（ghost 行不存在）
+            b.delete_team_member("team:ghost", "ghost").await.unwrap();
+            b.delete_scope_meta("project:ghost").await.unwrap();
+            let members2 = b.list_team_members().await.unwrap();
+            assert_eq!(members2.len(), 2, "[{name}] ghost 删除不影响既有行");
+            let scopes2 = b.list_scope_meta().await.unwrap();
+            assert_eq!(scopes2.len(), 2, "[{name}] ghost 删除不影响既有行");
+
+            // 真删一行 → list 收缩（字段级往返闭环）
+            b.delete_team_member("team:alpha", "bob").await.unwrap();
+            b.delete_scope_meta("project:beta").await.unwrap();
+            let member_keys2: Vec<(String, String)> = b
+                .list_team_members()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.team, r.user))
+                .collect();
+            assert_eq!(
+                member_keys2,
+                vec![("team:alpha".to_string(), "alice".to_string())],
+                "[{name}] 删后成员行收缩"
+            );
+            let scope_keys2: Vec<String> = b
+                .list_scope_meta()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.scope)
+                .collect();
+            assert_eq!(
+                scope_keys2,
+                vec!["team:alpha".to_string()],
+                "[{name}] 删后档位行收缩"
+            );
+        }
+    }
+
     // ---- M15：users DAO 双后端等价（迁移 v8 + 认证过滤 + 级联清理） ----
 
     /// users DAO 双后端等价：create → find_by_token_hash（disabled 过滤）→
@@ -7463,6 +7727,77 @@ mod dual_tests {
             (got[0].src_id.as_str(), got[0].dst_id.as_str()),
             (e.as_str(), e2.as_str())
         );
+    }
+
+    /// M48（PG 面镜像，sqlite 侧见 sqlite.rs `v15_team_members_scope_meta_
+    /// roundtrip_and_selfheal`）：`schema_migrations` 已记 v15 但成员/档位
+    /// 两表被 DROP → 重连单事务自愈补建（两表 + 索引）；版本账不重记；
+    /// 补建后 DAO 可写。
+    #[tokio::test]
+    async fn pg_v15_self_heal_recreates_dropped_tables() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，v15 成员/档位表自愈用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        s.truncate_for_test().await.unwrap();
+        sqlx::query("DROP TABLE team_members")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE scope_meta")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        drop(s);
+        let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        for obj in ["team_members", "scope_meta"] {
+            let n: i64 = sqlx::query("SELECT COUNT(*) FROM to_regclass($1)")
+                .bind(obj)
+                .fetch_one(&s2.pool)
+                .await
+                .unwrap()
+                .try_get(0)
+                .unwrap();
+            assert_eq!(n, 1, "自愈应补建 {obj}");
+        }
+        let idx: i64 = sqlx::query(
+            "SELECT COUNT(*) FROM pg_indexes WHERE indexname = 'idx_team_members_user'",
+        )
+        .fetch_one(&s2.pool)
+        .await
+        .unwrap()
+        .try_get(0)
+        .unwrap();
+        assert_eq!(idx, 1, "自愈应补建 idx_team_members_user");
+        // 版本账不重记（v15 单行）
+        let recorded: i64 =
+            sqlx::query("SELECT COUNT(*) FROM schema_migrations WHERE version = $1")
+                .bind(15)
+                .fetch_one(&s2.pool)
+                .await
+                .unwrap()
+                .try_get(0)
+                .unwrap();
+        assert_eq!(recorded, 1, "自愈不得重记版本账");
+        // 补建后 DAO 可写（空表形态：成员 + 档位写入读回）
+        s2.upsert_team_member("team:heal", "alice", Role::Admin)
+            .await
+            .unwrap();
+        s2.upsert_scope_meta("team:heal", Visibility::Internal)
+            .await
+            .unwrap();
+        let members = s2.list_team_members().await.unwrap();
+        assert_eq!(members.len(), 1, "自愈补建后成员可写");
+        assert_eq!(members[0].role, Role::Admin);
+        let scopes = s2.list_scope_meta().await.unwrap();
+        assert_eq!(scopes.len(), 1, "自愈补建后档位可写");
+        assert_eq!(scopes[0].visibility, Visibility::Internal);
     }
 
     // ---- M13-TB：L0 输入窗口 + gen_cache DAO（双后端等价，迁移 v7） ----
