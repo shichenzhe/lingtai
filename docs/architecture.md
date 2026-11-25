@@ -1,6 +1,6 @@
 # LingTai 架构全景
 
-> **本文档定位**：LingTai 的架构全景——数据模型、Scope 与认证、检索子系统、Dream 离线管道、写入治理、安全面与已知边界，实现现状与当前代码一致（2026-11-25 口径）。API 面见 `docs/api.md`；部署与存储运维见 `docs/deployment.md`；冻结契约（stats 五键 / MCP wire / 零漂移铁则）条款权威在 `docs/frozen-contracts.md`；现行 spec 见 `docs/specs/`。「为什么」的逐项裁决（R-XX-N）在 `.superpowers/sdd/<plan>/progress.md`。
+> **本文档定位**：LingTai 的架构全景——数据模型、Scope 与认证、检索子系统、Dream 离线管道、写入治理、安全面与已知边界，实现现状与当前代码一致（2026-11-25 口径）。API 面见 `docs/api.md`；部署与存储运维见 `docs/deployment.md`；冻结契约（stats 五键 / MCP wire / 零漂移铁则）条款权威在 `docs/frozen-contracts.md`；过程产出记录（历史 spec）在 `docs/specs/`。「为什么」的逐项裁决（R-XX-N）在 `.superpowers/sdd/<plan>/progress.md`。
 >
 > **快速数字**：6 crate + 1 集成目录；13 张核心表（含边表与实体图谱两表；另有向量存储与 PG 侧 bm25 索引在核心表外，migrations v1..v14）；REST 30 route 项（36 个 method handler）+ 22 UI 路由 + MCP 5 工具；CLI 15 个顶层子命令（config 另含 3 个子命令）；dream 十 pass（9 个 pass 函数 + encode 内挂 on-write 审计钩子）；图引擎适配层 3 实现（Relational / AGE / Neo4j）。
 
@@ -10,7 +10,7 @@
 
 LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨电脑、跨 Agent 共享上下文/记忆/经验，团队内部按 scope 共享。Agent 经 MCP 接入读写；人经 Web UI（零 JS）与 REST 审核治理；LLM 全部走**自部署**端点（vLLM/OpenAI 兼容 chat、Embedding、TEI 形状 Reranker 分别独立配置），零外部 SaaS 依赖。
 
-设计原则（推导自痛点，见 spec §2）：
+设计原则（推导自早期痛点，M1 立项时确立）：
 
 1. **底账可审计**——记忆全部落库可追溯，版本链可回滚，一切动作进 events 审计流。
 2. **人工质控收窄至 DELETE 类**（M30 起政策）——REST save / MCP `mem_add` 恒 pending（R-M30-11）；dream 管道自动批准直接 active（安全网 = 版本链可回滚 + 事件可回放，见 §7）；upsert-by-source 新 source 分支仍为唯一直落 active 的其余写入面（受 require_approval 门禁收口，见 §8）。
@@ -353,7 +353,7 @@ query ──┬─> BM25 分路（单一接线点 Lingtai::bm25_channel）──
 
 调度（`dream_sched`，`[dream] schedule_secs = 3600` 缺省）同轮顺序：encode → audit → upgrade → merge → profile → decay → link → entity → promote（9 个 pass 函数 + **audit_write**：encode 内挂 on-write 钩子，非独立 pass 位）。无 `[llm.chat]` 时 LLM 级自动跳过（启动单次 warn 不刷屏）；decay 纯规则照常；link 无 chat 降级规则边照跑（需 embedder）；promote/entity 无 chat 时 pass 内部自 skip。**redact 默认开**（`[dream] redact = true`）：LLM 输入侧 + 产出 body 双重过滤；false=直通——link 对 LLM 输入恒脱敏不受此开关（保守偏差）；promote 判定输入过本开关（先脱敏后截断 120/480 chars）。
 
-**自动批准政策（M30，spec `2026-11-21-memory-tier-alignment-and-autoapproval` Part B）**：四管道产出**零人工直接生效**——encode/upgrade/profile 产新条直接 active + 逐条 `memories.approved` 审计事件（payload 带 pipeline / `auto:` 前缀 reason；`/review` 页「自动批准（dream）」段回放最近 20 条）；merge 等价即并（早入者软删归档、不产新批准）；audit 三分支仲裁。人工质控收窄至 DELETE 类（decay 硬提议）与 unverifiable 兜底——安全网 = 版本链可回滚 + 事件可回放；`/review` 队列 = decay 硬提议 + unverifiable + 存量未裁行。confidence 降为遥测字段；REST save / MCP mem_add 恒 pending 不动（R-M30-11）。
+**自动批准政策（M30 起，裁定溯源记 SDD 账本）**：四管道产出**零人工直接生效**——encode/upgrade/profile 产新条直接 active + 逐条 `memories.approved` 审计事件（payload 带 pipeline / `auto:` 前缀 reason；`/review` 页「自动批准（dream）」段回放最近 20 条）；merge 等价即并（早入者软删归档、不产新批准）；audit 三分支仲裁。人工质控收窄至 DELETE 类（decay 硬提议）与 unverifiable 兜底——安全网 = 版本链可回滚 + 事件可回放；`/review` 队列 = decay 硬提议 + unverifiable + 存量未裁行。confidence 降为遥测字段；REST save / MCP mem_add 恒 pending 不动（R-M30-11）。
 
 | pass | 干什么 | 幂等/水位手法 |
 |---|---|---|
@@ -455,4 +455,4 @@ CLI gen 经 REST 拉取生成（agents-md 缺省 `./AGENTS.md`；cursor-rules �
 
 ---
 
-*维护约定：本文档随里程碑滚动更新（每个 M 完成时同步对应架构面）；与 spec/README 冲突时以 spec 权威条款为准。「为什么」的逐项裁决（R-XX-N）在 `.superpowers/sdd/<plan>/progress.md`，逐里程碑修订账在 spec §12.1–12.43。*
+*维护约定：本文档随里程碑滚动更新（每个 M 完成时同步对应架构面），与代码不一致处一律以代码为准；README 为入口速览、冲突时以本文档为准。「为什么」的逐项裁决（R-XX-N）在 `.superpowers/sdd/<plan>/progress.md`，逐里程碑修订账在 `docs/specs/` 主 spec §12（过程产出记录）。*

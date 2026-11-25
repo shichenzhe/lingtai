@@ -1,6 +1,6 @@
 # 服务接口全景（api）
 
-本文是 lingtai 对外接口的**全景参考**：REST 路由表、MCP 工具、Web UI 路由与 CLI 子命令。架构背景（五层拓扑、数据模型、写入治理）见 [docs/architecture.md](architecture.md)；CLI 子命令的详细用法与接入手册见 [README.md](../README.md)；MCP wire 的扩展授权口径见 [docs/specs/](specs/)（主 spec §A4-3）。
+本文是 lingtai 对外接口的**全景参考**：REST 路由表、MCP 工具、Web UI 路由与 CLI 子命令。架构背景（五层拓扑、数据模型、写入治理）见 [docs/architecture.md](architecture.md)；CLI 子命令的详细用法与接入手册见 [README.md](../README.md)；MCP wire 的扩展授权口径见 [docs/frozen-contracts.md](frozen-contracts.md)。
 
 **接口契约地位**：权限矩阵与错误码语义（401/403/404/409/422 严格区分——401 未认证 / 403 越权 / 404 存在性不泄露 / 409 状态机冲突 / 422 请求体不合法）是接口契约，逐行如下表，不得凭记忆改写。
 
@@ -56,7 +56,7 @@ EXISTS (SELECT 1 FROM handoffs h
 - **场景覆盖**：跨用户接力（单播授权 + 收权完整）；同人跨机器 / 同机跨 agent（无跨人授权，owner==me 恒放行——功能收敛为**起点快照 + 定向注入**，machine/agent 是注入路由键）；跨库/跨服务器不适用（库内实体）。
 - **影子库防线**：handoffs 无版本链、无检索面、不进 dream/检索/export——防演化成第二记忆库。v1 REST-only（无 MCP 工具、无 UI 页——留后手）。
 
-## 3. MCP 工具（5 个，wire 冻结——additive 键授权口径见 docs/specs/ 主 spec §A4-3）
+## 3. MCP 工具（5 个，wire 冻结——additive 键为明示授权扩展面，破例记档见 docs/frozen-contracts.md）
 
 `mem_search(query, type?, scope?)`（scope 支持尾星前缀值语法；无时间参数；**M47 起返回包络 `{hits, graph_hits?}`**——`hits` 条目形状与排序不变，`graph_hits` 为实体图谱独立上下文块：命中实体的 1-2 跳关系子图线性化文本，每条 `src_name → predicate → dst_name` + `source_memory_id` 下钻锚 + `src_status` 溯源记忆当前状态；disabled / scope 无锚 / 实体无匹配时键缺席）、`mem_get(id)`（additive `sources_readable` 键——存在可下钻指针（`lt:t:` 或记忆指针族 `lt:e:`/`lt:promote:`/`lt:generalize:` 任一）→ true）、`mem_add`（恒 pending）、`mem_capture(kind, payload?)`（会话流水归档，经 core 门面单点）、`mem_source(id)`（聚合回溯：`lt:t:` 指针 T0 原文 + 记忆指针族三前缀按 id 回表——status ∈ exact/changed（+note）/missing；未命中 → null）。
 

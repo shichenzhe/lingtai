@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 LingTai（灵台）是自托管的 Agent 记忆中枢服务（Rust workspace，6 crates，edition 2024 / Rust 1.85）：以可插拔存储后端（缺省 SQLite 单机零配置；团队部署 PostgreSQL 三件套）为唯一事实源沉淀记忆与会话底账，经 MCP/REST 供 Claude Code、Codex、Cursor 等客户端检索写入。五层架构：L0 底账（存储）→ L1 服务（serve）→ L2 提炼（dream）→ L3 适配（MCP/hooks）→ L4 治理。
 
-**注意仓库边界**：本目录（`lingtai/`）是 git 仓库根，自持全部权威文档——spec 在 `docs/specs/`、SDD 账本在 `.superpowers/sdd/`；父目录 `../` 仅为本仓库的宿主目录，不放任何文档。
+**注意仓库边界**：本目录（`lingtai/`）是 git 仓库根，自持全部文档——docs/ 板块与 README 为现行事实权威（以代码为准），`docs/specs/` 与 `.superpowers/sdd/` 为过程产出记录；父目录 `../` 仅为本仓库的宿主目录，不放任何文档。
 
 ## 常用命令
 
@@ -68,9 +68,9 @@ scripts/accept-m3.sh                           # 唯一活跃验收：PG serve �
 
 ## 文档权威序（冲突时从左到右优先）
 
-1. **spec**：`docs/specs/`（现行权威 spec 四件：主 spec 汇总 / 记忆分层 / M46 handoff / M47 实体图谱；§12.x 为各里程碑修订记录）
-2. **docs/** 板块：architecture.md（架构全景/数据模型/十 pass/安全/已知边界）/ api.md（30 路由 + MCP 五件套）/ configuration.md（配置全参考）/ testing.md（评测/验收/容器矩阵）/ deployment.md（存储运维/部署形态）/ integrations.md（同步/采集/Claude Code 接入）/ frozen-contracts.md（冻结契约条款权威）——**每个里程碑完成时须滚动更新对应板块**
-3. **README.md**：入口使用手册（Quickstart / CLI 速查 / 文档地图）
+1. **docs/ 板块**（事实权威，以代码为准）：architecture.md（架构全景/数据模型/十 pass/安全/已知边界）/ api.md（30 路由 + MCP 五件套）/ configuration.md（配置全参考）/ testing.md（评测/验收/容器矩阵）/ deployment.md（存储运维/部署形态）/ integrations.md（同步/采集/Claude Code 接入）/ frozen-contracts.md（冻结契约条款权威）——**每个里程碑完成时须滚动更新对应板块**
+2. **README.md**：入口使用手册（Quickstart / CLI 速查 / 文档地图）
+3. `docs/specs/`（四件）与 `.superpowers/sdd/` 账本为**过程产出记录**（历史档案，不作现行事实源；冲突时以 docs/ 板块与代码为准）
 
 **「为什么」的账本**在 `.superpowers/sdd/<plan>/progress.md`（SDD 流程：实现者→审查者→修复回合→整分支终审；裁决链 R-XX-N 全记录）。
 

@@ -30,7 +30,7 @@ Workspace 六 crate（依赖方向 core ← dream/ingest/mcp ← serve/cli）：
 
 关键数字（main @ 257fb2d，2026-11-25）：**CLI 15 子命令 · REST 30 路由 · MCP 工具五件套 · dream 十级 pass（9 个 pass 函数 + encode 内挂 audit_write 钩子）· 存储迁移 v1..v14 · 多 Agent 采集 10 实现 + 2 stub**。
 
-本文是**使用手册（入口）**：怎么装、怎么接、怎么配、怎么用、怎么验——每个话题给最小可用信息 + 指针，详情由 docs/ 七板块承接。文档权威序：spec（`docs/specs/`）> docs/ 板块 > 本 README；「为什么」的裁决链账本在 `.superpowers/sdd/<plan>/progress.md`。
+本文是**使用手册（入口）**：怎么装、怎么接、怎么配、怎么用、怎么验——每个话题给最小可用信息 + 指针，详情由 docs/ 七板块承接。文档权威序：docs/ 板块（以代码为准的事实权威）> 本 README；`docs/specs/` 与 `.superpowers/sdd/` 为过程产出记录（历史档案，不作现行事实源）。
 
 ## Quickstart
 
@@ -264,5 +264,5 @@ scripts/test-all.sh   # 标准入口四段 fail-fast：workspace 测试（--all-
 | docs/integrations.md | 多 Agent 采集支持矩阵 + Claude Code 接入 + gen / watch / pull 消费面 |
 | docs/testing.md | 测试体系 / 容器矩阵 / 测试陷阱 / accept 验收 / eval 评测 |
 | docs/frozen-contracts.md | 冻结契约条款全文 |
-| `docs/specs/`（四件） | 现行权威 spec：主 spec 汇总（2026-11-15）/ 记忆分层与自动批准（2026-11-21）/ M46 交接通道（2026-11-24）/ M47 实体图谱（2026-11-24） |
+| `docs/specs/`（四件） | 过程产出记录（历史档案）：主 spec 汇总（2026-11-15）/ 记忆分层与自动批准（2026-11-21）/ M46 交接通道（2026-11-24）/ M47 实体图谱（2026-11-24）——不作现行事实源，现行方案见 docs/ 板块 |
 | `.superpowers/sdd/<plan>/progress.md` | SDD 账本（R-XX-N 裁决链全记录，「为什么」的账） |
