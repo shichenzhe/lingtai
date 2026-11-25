@@ -41,3 +41,7 @@ regex.workspace = true
 # M35 devpipeline：generate_devqa example 直读 sqlite 语料库（只读镜像，
 # example/test 专用，主二进制不引入）
 rusqlite.workspace = true
+# M49 集群双进程 e2e：临时库自建自清理（DROP IF EXISTS FORCE + CREATE，
+# 沿 lingtai-serve 工厂 PG 用例建库先例；sqlx 已在 workspace 依赖图内，
+# 不引入新外部 crate）
+sqlx.workspace = true
