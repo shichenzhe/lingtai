@@ -3234,11 +3234,15 @@ async fn scope_meta_put(
 /// DELETE /api/scope-meta/{scope}：删行 = 回缺省 internal；行不存在同 204
 /// （幂等，delete_acl/project_team_delete 同口径）。spec §4 收口点 4
 /// （PF-1 控制器裁定）：`project:*` 删除使库面回落缺省，视同调档 internal
-/// 校验——非空 → 409；team 侧删除回落 internal 恒不违例，免校验。
+/// 校验——非空 → 409；team 侧删除回落 internal 恒不违例，免校验。删除
+/// 成功落审计 `scope_meta.visibility_changed`（删后生效档位即 internal，
+/// payload 语义准确——行有无同 204 幂等，二者均成立；复用既有 kind 不
+/// 新增事件族，final-fix 裁定）。
 async fn scope_meta_delete(
     State(st): State<Arc<AppState>>,
     Path(scope): Path<String>,
     auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
 ) -> Response {
     if let Some(denied) = scope_meta_management_denied(auth.as_deref()) {
         return denied;
@@ -3252,14 +3256,27 @@ async fn scope_meta_delete(
         }
     }
     match st.lt.store.delete_scope_meta(&s).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            // 主写已提交：事件是审计旁路（失败仅 warn，与 PUT 同款）；
+            // 删除即生效档位回落 internal（幂等路径行不存在亦然）
+            let actor = user_mgmt_actor(&auth, &headers);
+            audit_scope_meta_event(
+                &st,
+                SCOPE_META_EVENT_VISIBILITY_CHANGED,
+                &actor,
+                &s,
+                Visibility::Internal.as_str(),
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => error_response(e),
     }
 }
 
 /// scope_meta 审计事件落库（payload `{scope, visibility}` 最小化——spec §5
 /// 口径；失败仅 warn 不阻断管理操作——[`audit_project_team_event`] 同款
-/// 审计旁路口径）。REST PUT 端点消费（DELETE = 回缺省，不落事件）。
+/// 审计旁路口径）。REST PUT/DELETE 端点消费（DELETE 落生效档位 internal）。
 pub(crate) async fn audit_scope_meta_event(
     st: &Arc<AppState>,
     kind: &str,

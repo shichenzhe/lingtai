@@ -819,6 +819,55 @@ async fn scope_meta_delete_ceiling_project_side_and_team_side_free() {
     assert_eq!(v.as_array().unwrap().len(), 1, "仅剩 team:eng 显式行：{v}");
 }
 
+// ---- final-fix：DELETE 档位行落审计（删行使生效档位回落 internal = 语义
+//      变化须留痕，R-M48 终审修复；复用既有 kind 不新增事件族） ----
+
+#[tokio::test]
+async fn scope_meta_delete_audits_visibility_changed_internal() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    // 造数：team:eng 设 private（PUT 自落一条 private 事件）
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/scope-meta/team:eng",
+        r#"{"visibility":"private"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "前置：设 private");
+
+    // DELETE private 档位行 → 204：生效档位回落 internal，落审计
+    let resp = bearer(&app, BOOTSTRAP, "DELETE", "/api/scope-meta/team:eng", "").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT, "删除成功");
+
+    // 审计流（at 降序 = 最新在前）：DELETE 落 scope_meta.visibility_changed
+    // 且 payload {scope, visibility:"internal"}（与 PUT 事件同族同型）
+    let events = StoreBackend::list_events_by_kind(&*lt.store, "scope_meta.visibility_changed", 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        events.len(),
+        2,
+        "PUT private + DELETE internal 各一条：{events:?}"
+    );
+    assert_eq!(
+        events[0].payload,
+        serde_json::json!({ "scope": "team:eng", "visibility": "internal" }),
+        "DELETE 落 internal 生效档位：{events:?}"
+    );
+    assert_eq!(
+        events[1].payload,
+        serde_json::json!({ "scope": "team:eng", "visibility": "private" }),
+        "前置 PUT 落 private：{events:?}"
+    );
+    assert!(
+        events.iter().all(|e| e.actor == "human:default"),
+        "actor = bootstrap 超管"
+    );
+}
+
 // ---- 收口点 3 目标对：挂新映射目标 team private 且 project 更开放 → 409 ----
 
 #[tokio::test]
