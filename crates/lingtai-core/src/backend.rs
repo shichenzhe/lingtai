@@ -242,6 +242,15 @@ impl ScopeView {
         // ——-D warnings 硬门槛,contains 语义恒等改写)
         !self.private_roots.contains(&root)
     }
+
+    /// private 根是否在飞（M48 §3 检索扩窗缓解）：非空 = 档位收紧过滤
+    /// 将作用于检索候选池（融合后行过滤按 private 根剔除子树行）。检索
+    /// 窗宽分支消费（lib.rs 融合路 prefilter / 纯 BM25 降级路 mult 两处
+    /// "过滤在飞"触发面）——字段私有，读面以访问器收口（构造经
+    /// [`ScopeView::new`]，同款分工）。
+    pub fn private_roots_in_flight(&self) -> bool {
+        !self.private_roots.is_empty()
+    }
 }
 
 /// ACL 写入入参校验（两后端共用，保证等价口径）：scope/user 非空白、
