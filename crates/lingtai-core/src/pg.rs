@@ -4712,7 +4712,8 @@ mod dual_tests {
     ///
     /// M16：本容器的既有 PG 夹具全部显式 `bm25_backend = "tantivy"`
     ///（逃生舱 = M16 前现状——该容器无 pg_search，既有断言不动应全绿）；
-    /// pg_search 主路径用例走 [`pgsearch_only`]（15433 容器，
+    /// pg_search 主路径用例走 [`pgsearch_only`]（单容器三库矩阵下 =
+    /// `lingtai-pg17-all` @15436 的 lingtai_test 库，
     /// `LINGTAI_TEST_PGSEARCH_DSN` skip-if-missing 门）。
     struct Harness {
         cases: Vec<(&'static str, Arc<dyn StoreBackend>)>,
@@ -10611,8 +10612,9 @@ mod dual_tests {
         assert_eq!(redact_dsn("lingtai_test"), "lingtai_test");
     }
 
-    // ---- M16（spec §12.12-4/7）：pg_search 主路径（lingtai-pgsearch-test
-    //      @15433，LINGTAI_TEST_PGSEARCH_DSN skip-if-missing 门） ----
+    // ---- M16（spec §12.12-4/7）：pg_search 主路径（单容器三库矩阵下 =
+    //      lingtai-pg17-all @15436 /lingtai_test，LINGTAI_TEST_PGSEARCH_DSN
+    //      skip-if-missing 门） ----
 
     /// 语料行（过滤矩阵/命中集用）：字段全显式（不复用 `nm` 的缺省——
     /// 矩阵需要交错分布）。

@@ -96,9 +96,12 @@ fn write_text(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// 提取段头行的表名：兼容 `[表]` / `[[数组表]]` / 表名两侧空白 / 行尾注释
-/// （首个 `]` 之后只许空白或 `#` 注释）。非段头行（段体内以 `[` 起头的
-/// 续行、全行注释、`]` 后跟其他内容的畸形行）返回 None。
+/// 提取段头行的表名：兼容 `[表]` / `[[数组表]]` / 表名两侧空白 / 行尾注释。
+/// 实现按**行内最后一个 `]`**（rfind）定位闭合——支持 `[[...]]` 归一，代价是
+/// 已知偏窄边界：行尾注释内含 `]` 的段头行（如 `[seg] # see [x]`）提取出的
+/// 段名错乱 → 判定非段头 → install 走 append 产生重复段（错误在 codex 解析
+/// 时即时可见，手改该行即可）。非段头行（段体内以 `[` 起头的续行、全行注释、
+/// `]` 后跟其他内容的畸形行）返回 None。
 fn section_header_name(line: &str) -> Option<&str> {
     let t = line.trim();
     if !t.starts_with('[') {
@@ -359,9 +362,13 @@ fn hook_command_is_ours(hook: &serde_json::Value, hooks_dir_prefix: &str) -> boo
     hook.get("command")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|cmd| {
-            cmd.strip_prefix("bash ")
-                .unwrap_or(cmd)
-                .starts_with(hooks_dir_prefix)
+            let path = cmd.strip_prefix("bash ").unwrap_or(cmd);
+            // 绝对路径形态（install 写出）直接前缀匹配；波浪号/相对手写
+            // 形态（用户自行配置）按特征目录段识别——`.lingtai/hooks/`
+            // 前带 `/` 锚定目录边界（`.lingtai` 目录名为本项目专属，
+            // 不误伤同名前缀目录如 `hooks2`）。命中即视为 lingtai 接入物：
+            // install 不重复追加、uninstall 一并清退。
+            path.starts_with(hooks_dir_prefix) || path.contains("/.lingtai/hooks/")
         })
 }
 
@@ -1161,6 +1168,39 @@ mod tests {
             starts[0]["hooks"][0]["command"],
             serde_json::json!(theirs),
             "hooks2 条目原样保留"
+        );
+    }
+
+    #[test]
+    fn claude_code_hook_filter_covers_tilde_form_entries() {
+        // 波浪号手写形态（bash ~/.lingtai/hooks/x.sh）也是 lingtai 接入物：
+        // install 不在其后再追加重复执行条目，uninstall 一并清退（特征目录
+        // 段 /.lingtai/hooks/ 锚定目录边界，非绝对路径前缀）
+        let (_d, home) = td();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(
+            home.join(".claude/settings.json"),
+            r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "bash ~/.lingtai/hooks/session-start.sh"}]}]}}"#,
+        )
+        .unwrap();
+        install_claude_code(&home, Path::new(EXE)).unwrap();
+        let s: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
+                .unwrap();
+        let starts = s["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(
+            starts.len(),
+            1,
+            "波浪号条目命中谓词，install 不重复追加: {s}"
+        );
+        uninstall_claude_code(&home).unwrap();
+        let s: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            s["hooks"]["SessionStart"].as_array().unwrap().len(),
+            0,
+            "uninstall 一并清退波浪号条目"
         );
     }
 
