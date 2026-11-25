@@ -299,11 +299,19 @@ fn claude_hooks_dir(home: &Path) -> PathBuf {
     home.join(".lingtai/hooks")
 }
 
+/// 谓词用路径前缀：hooks 目录串 + 尾随分隔符。install merge 与 uninstall
+/// 过滤经此同源构造，避免两侧手拼漂移；尾随 `/` 保证不误伤同名前缀目录
+/// （如用户自建 `.lingtai/hooks2/`）。
+fn claude_hooks_prefix(home: &Path) -> String {
+    format!("{}/", claude_hooks_dir(home).display())
+}
+
 /// 单条内层 hook 是否为我们的条目：取 command，剥掉可选的 `bash ` 前缀后
-/// 比对路径部分是否以 `<hooks_dir>` 开头。我们写入的 command 形如
-/// `bash <hooks_dir>/<脚本>.sh`，若按整条 command 串做前缀比对则永不命中
-/// （幂等与卸载全失效），故谓词作用在剥离解释器前缀后的路径段上。
-/// install 的 merge 与 uninstall 的过滤共用此谓词（同源，两侧判定一致）。
+/// 比对路径部分是否以 `<hooks_dir>/` 开头（前缀含尾随分隔符，见
+/// claude_hooks_prefix）。我们写入的 command 形如 `bash <hooks_dir>/<脚本>.sh`，
+/// 若按整条 command 串做前缀比对则永不命中（幂等与卸载全失效），故谓词
+/// 作用在剥离解释器前缀后的路径段上。install 的 merge 与 uninstall 的过滤
+/// 共用此谓词（同源，两侧判定一致）。
 fn hook_command_is_ours(hook: &serde_json::Value, hooks_dir_prefix: &str) -> bool {
     hook.get("command")
         .and_then(serde_json::Value::as_str)
@@ -347,21 +355,35 @@ fn find_marker_end(text: &str, start: usize, path: &Path) -> Result<usize> {
         })
 }
 
-/// 将 text 中全部完整 marker 段（起至结束标记止，含两 marker 行）替换为
-/// new_block；段尾紧随换行不在替换范围内（留在原文中作分隔）。
-fn replace_marker_sections(text: &str, new_block: &str, path: &Path) -> Result<String> {
-    let mut out = String::with_capacity(text.len() + new_block.len() + 1);
+/// 删除 text 中全部完整 marker 段（起至结束标记止，含两 marker 行 + 段尾
+/// 紧随换行；删段后文件尾残留的分隔空行收口为单换行防装卸循环累积）。
+/// 存在未闭合起始标记时报错。返回 (新文本, 是否删过段)。install 的
+/// "清空旧段再追加一段"与 uninstall 的"删段"共用——install 恒收敛为恰一段，
+/// 不做逐段替换（多段旧文件会残留多段输出）。
+fn strip_marker_sections(text: &str, path: &Path) -> Result<(String, bool)> {
+    let mut out = String::with_capacity(text.len());
     let mut rest = text;
+    let mut removed = false;
     loop {
         let Some(s) = rest.find(MEMORY_SPEC_MARKER_START) else {
             out.push_str(rest);
-            return Ok(out);
+            break;
         };
         out.push_str(&rest[..s]);
         let e = find_marker_end(rest, s, path)?;
-        out.push_str(new_block);
-        rest = &rest[e + MEMORY_SPEC_MARKER_END.len()..];
+        let mut e = e + MEMORY_SPEC_MARKER_END.len();
+        if rest[e..].starts_with('\n') {
+            e += 1; // 段尾紧随换行一并删除
+        }
+        rest = &rest[e..];
+        removed = true;
     }
+    if removed {
+        while out.ends_with("\n\n") {
+            out.pop();
+        }
+    }
+    Ok((out, removed))
 }
 
 /// 写 hooks 三脚本到 ~/.lingtai/hooks/*.sh（0755，内容 = 仓库 integrations/
@@ -455,7 +477,7 @@ pub(crate) fn install_claude_code(home: &Path, exe_path: &Path) -> Result<Vec<St
         sj["hooks"] = serde_json::json!({});
     }
     let hooks_obj = sj.get_mut("hooks").unwrap().as_object_mut().unwrap();
-    let hooks_prefix = hooks_dir.display().to_string();
+    let hooks_prefix = claude_hooks_prefix(home);
     for (event, script, matcher) in CLAUDE_HOOK_EVENTS {
         let command = format!("bash {}", hooks_dir.join(script).display());
         let mut wrapper = serde_json::json!({
@@ -490,32 +512,30 @@ pub(crate) fn install_claude_code(home: &Path, exe_path: &Path) -> Result<Vec<St
         sj_path.display()
     ));
 
-    // 4) ~/.claude/CLAUDE.md：marker 段——含 marker 则段内整体替换（含两
-    //    marker 行），不含则尾部追加（brief 公式 `\n{START}\n{SPEC}\n{END}\n`）
+    // 4) ~/.claude/CLAUDE.md：marker 段收敛——含 marker 先清空全部旧段（未
+    //    闭合段报错），再统一走追加路径落恰一段（brief 公式
+    //    `\n{START}\n{SPEC}\n{END}\n`），幂等安装器语义 = 恒一段
     let md_path = claude_md_path(home);
     let existing = read_or_empty(&md_path)?;
-    let block = format!("{MEMORY_SPEC_MARKER_START}\n{MEMORY_SPEC}\n{MEMORY_SPEC_MARKER_END}");
-    let mut new_md = if existing.contains(MEMORY_SPEC_MARKER_START) {
-        replace_marker_sections(&existing, &block, &md_path)?
+    let base = if existing.contains(MEMORY_SPEC_MARKER_START) {
+        strip_marker_sections(&existing, &md_path)?.0
     } else {
-        // 尾部空行归一为恰好一个空行作段间分隔后追加（空文件不补前导空行）
-        let mut text = existing;
-        while text.ends_with("\n\n") {
-            text.pop();
-        }
-        if !text.is_empty() {
-            if !text.ends_with('\n') {
-                text.push('\n');
-            }
-            text.push('\n');
-        }
-        text.push_str(&block);
-        text.push('\n');
-        text
+        existing
     };
-    if !new_md.is_empty() && !new_md.ends_with('\n') {
+    // 尾部空行归一为恰好一个空行作段间分隔后追加（空文件不补前导空行）
+    let mut new_md = base;
+    while new_md.ends_with("\n\n") {
+        new_md.pop();
+    }
+    if !new_md.is_empty() {
+        if !new_md.ends_with('\n') {
+            new_md.push('\n');
+        }
         new_md.push('\n');
     }
+    let block = format!("{MEMORY_SPEC_MARKER_START}\n{MEMORY_SPEC}\n{MEMORY_SPEC_MARKER_END}");
+    new_md.push_str(&block);
+    new_md.push('\n');
     write_text(&md_path, &new_md)?;
     lines.push(format!("  ✓ 记忆规范 → {} (marker 段)", md_path.display()));
 
@@ -575,7 +595,7 @@ fn uninstall_claude_hooks_settings(home: &Path) -> Result<Option<String>> {
             path.display()
         )
     })?;
-    let hooks_prefix = claude_hooks_dir(home).display().to_string();
+    let hooks_prefix = claude_hooks_prefix(home);
     let mut changed = false;
     if let Some(events) = v.get_mut("hooks").and_then(|h| h.as_object_mut()) {
         for (event, _, _) in CLAUDE_HOOK_EVENTS {
@@ -597,34 +617,15 @@ fn uninstall_claude_hooks_settings(home: &Path) -> Result<Option<String>> {
     )))
 }
 
-/// 删 ~/.claude/CLAUDE.md 的 marker 段（含段尾紧随换行；段头前的分隔空行
-/// 若成了文件尾残留，收口为单换行防 install/uninstall 反复循环累积）。
+/// 删 ~/.claude/CLAUDE.md 的 marker 段（与 install 清空旧段共用
+/// strip_marker_sections：含段尾紧随换行；文件尾残留分隔空行收口为单换行）。
 /// 文件缺失/无 marker 段 = 幂等无操作（不重写文件）。
 fn uninstall_claude_md(home: &Path) -> Result<Option<String>> {
     let path = claude_md_path(home);
     let existing = read_or_empty(&path)?;
-    let mut out = String::with_capacity(existing.len());
-    let mut rest = existing.as_str();
-    let mut removed = false;
-    loop {
-        let Some(s) = rest.find(MEMORY_SPEC_MARKER_START) else {
-            out.push_str(rest);
-            break;
-        };
-        out.push_str(&rest[..s]);
-        let e = find_marker_end(rest, s, &path)?;
-        let mut e = e + MEMORY_SPEC_MARKER_END.len();
-        if rest[e..].starts_with('\n') {
-            e += 1; // 段尾紧随换行一并删除
-        }
-        rest = &rest[e..];
-        removed = true;
-    }
+    let (out, removed) = strip_marker_sections(&existing, &path)?;
     if !removed {
         return Ok(None);
-    }
-    while out.ends_with("\n\n") {
-        out.pop();
     }
     write_text(&path, &out)?;
     Ok(Some(format!(
@@ -1039,5 +1040,60 @@ mod tests {
         let (_d, home) = td();
         let lines = uninstall_claude_code(&home).unwrap();
         assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn claude_code_install_converges_multiple_marker_sections_to_one() {
+        // 旧文件存在两段完整 marker 段：install 收敛为恰一段（先清全部旧段
+        // 再追加一段，不做逐段替换），前后文保留
+        let (_d, home) = td();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(
+            home.join(".claude/CLAUDE.md"),
+            "前文\n<!-- lingtai:memory-spec -->\n旧段甲\n<!-- /lingtai:memory-spec -->\n中段\n<!-- lingtai:memory-spec -->\n旧段乙\n<!-- /lingtai:memory-spec -->\n后文\n",
+        )
+        .unwrap();
+        install_claude_code(&home, Path::new(EXE)).unwrap();
+        let md = fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap();
+        assert!(md.contains("前文") && md.contains("中段") && md.contains("后文"));
+        assert!(
+            !md.contains("旧段甲") && !md.contains("旧段乙"),
+            "两段旧内容全清: {md}"
+        );
+        assert!(md.contains("## LingTai 记忆规范"));
+        assert_eq!(
+            md.matches(MEMORY_SPEC_MARKER_START).count(),
+            1,
+            "恒收敛恰一段: {md}"
+        );
+        assert_eq!(md.matches(MEMORY_SPEC_MARKER_END).count(), 1);
+    }
+
+    #[test]
+    fn claude_code_hook_filter_spares_prefix_sibling_dir() {
+        // 同名前缀目录 hooks2 的用户自建条目不是我们的：谓词前缀含尾随
+        // 分隔符，install merge 与 uninstall 过滤都不触碰
+        let (_d, home) = td();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        let theirs = format!("bash {}", home.join(".lingtai/hooks2/own.sh").display());
+        fs::write(
+            home.join(".claude/settings.json"),
+            format!(
+                r#"{{"hooks": {{"SessionStart": [{{"hooks": [{{"type": "command", "command": "{theirs}"}}]}}]}}}}"#
+            ),
+        )
+        .unwrap();
+        install_claude_code(&home, Path::new(EXE)).unwrap();
+        uninstall_claude_code(&home).unwrap();
+        let s: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
+                .unwrap();
+        let starts = s["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(starts.len(), 1, "我们的条目已删、hooks2 条目保留: {s}");
+        assert_eq!(
+            starts[0]["hooks"][0]["command"],
+            serde_json::json!(theirs),
+            "hooks2 条目原样保留"
+        );
     }
 }
