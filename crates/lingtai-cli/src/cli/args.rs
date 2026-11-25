@@ -14,7 +14,7 @@ pub struct Cli {
     #[arg(short, long, global = true, value_enum, default_value = "warn")]
     pub log_level: LogLevel,
 
-    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml；save/search/get/index/gen/embed/local/doctor/config 生效）
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml；save/search/get/index/gen/embed/local/doctor/config 生效；install/uninstall 不读客户端配置（纯接线动作））
     ///
     /// 注意：serve/local 子命令另带同名 --config 且语义不同——serve 的是服务端 TOML
     /// （[server]/[storage]/[backup]），local 的是网关客户端配置文件；跟在子命令后的
@@ -266,6 +266,19 @@ pub enum Command {
         #[arg(long)]
         qa_per_query: bool,
     },
+    /// 一键接入 AI Agent 客户端（写 MCP 注册/hooks/记忆规范；stdio 形态，
+    /// 凭证收敛在 ~/.lingtai/config.toml 不落第三方配置）
+    Install {
+        /// 目标客户端（claude-code 全套 / codex / cursor）
+        #[arg(value_enum)]
+        target: InstallTarget,
+    },
+    /// 移除 install 写入的接入物（对称卸载；不动用户其他配置）
+    Uninstall {
+        /// 目标客户端
+        #[arg(value_enum)]
+        target: InstallTarget,
+    },
 }
 
 /// config 子命令（key 不带 section 前缀，固定写 [client] section）
@@ -297,6 +310,20 @@ pub enum GenTarget {
     /// Cursor rules 目录（每条 active 记忆一文件 lingtai-<id>.md）
     #[value(name = "cursor-rules")]
     CursorRules,
+}
+
+/// install/uninstall 的目标客户端（flag 值是对外契约）。
+#[derive(Debug, clap::ValueEnum, Clone)]
+pub enum InstallTarget {
+    /// Claude Code 全套：MCP + hooks 三脚本 + 记忆规范
+    #[value(name = "claude-code")]
+    ClaudeCode,
+    /// Codex：MCP（~/.codex/config.toml [mcp_servers.lingtai]）
+    #[value(name = "codex")]
+    Codex,
+    /// Cursor：MCP（~/.cursor/mcp.json）
+    #[value(name = "cursor")]
+    Cursor,
 }
 
 impl From<LogLevel> for tracing::Level {
@@ -672,5 +699,35 @@ mod tests {
             }
             other => panic!("应解析为 Eval，实际 {other:?}"),
         }
+    }
+
+    #[test]
+    fn install_uninstall_targets_parse() {
+        for (verb, expected_uninstall) in [("install", false), ("uninstall", true)] {
+            for (name, which) in [
+                ("claude-code", InstallTarget::ClaudeCode),
+                ("codex", InstallTarget::Codex),
+                ("cursor", InstallTarget::Cursor),
+            ] {
+                let cli = Cli::try_parse_from(["lingtai", verb, name]).unwrap();
+                match cli.command {
+                    Command::Install { target } if !expected_uninstall => {
+                        assert!(
+                            matches!(target, w if std::mem::discriminant(&w) == std::mem::discriminant(&which))
+                        )
+                    }
+                    Command::Uninstall { target } if expected_uninstall => {
+                        assert!(
+                            matches!(target, w if std::mem::discriminant(&w) == std::mem::discriminant(&which))
+                        )
+                    }
+                    other => panic!("{verb} {name} 应解析对应臂，实际 {other:?}"),
+                }
+            }
+        }
+        // 未知 target 拒绝（ValueEnum 列举合法值）
+        assert!(Cli::try_parse_from(["lingtai", "install", "gemini-cli"]).is_err());
+        // target 缺失拒绝
+        assert!(Cli::try_parse_from(["lingtai", "install"]).is_err());
     }
 }

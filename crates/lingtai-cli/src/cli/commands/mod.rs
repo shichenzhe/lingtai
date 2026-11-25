@@ -7,6 +7,7 @@ pub mod export;
 pub mod r#gen;
 pub mod import;
 pub mod index;
+pub mod install;
 pub mod local;
 pub mod memories;
 pub mod pull;

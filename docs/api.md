@@ -82,7 +82,7 @@ The provenance pointer family carried by `sources` (five prefixes; resolution pr
 
 `/` (home), `/review` (review queue — includes promote low-confidence pending proposals + an "auto-approval (dream)" observation section), `/stats`, `/acl`, `/users` (account management, token shown once), `/project-team` (project-ownership management, 303 PRG), `/memories/{id}` (detail), `/graph` (SVG neighborhood page: seed centered with two rings radiating out, edge shading maps weight, clicking a node re-seeds — the seed itself is reader-gated) + `/ui/export` and `/ui/export/download` (super-admin gate, per-item semantics same source as the CLI) + 12 POST routes (edit/status/rollback/acl-set/acl-delete/users-create/users-reset-token/users-disable/users-enable/users-delete/project-team-set/project-team-delete) + `/login` (notice page — enters routing only when auth is enabled, not counted in ui::router's 22 entries). The top navigation of the admin entry points is visible to super admins only (with no auth the trusted state is on the same screen).
 
-## 5. CLI (15 top-level subcommands + 3 config subcommands)
+## 5. CLI (17 top-level subcommands + 3 config subcommands)
 
 Binary `lingtai` (`crates/lingtai-cli`). Global options: `-l/--log-level <error|warn|info|debug|trace>` (default warn — logs go to stderr, stdout is the data channel) and `--config <PATH>` (client config path override; serve/local additionally carry a same-named `--config` with different semantics — serve's is the server-side TOML, local's is the gateway client config; the subcommand governs).
 
@@ -103,6 +103,8 @@ Binary `lingtai` (`crates/lingtai-cli`). Global options: `-l/--log-level <error|
 | `pull` | Pulls the shared-memory OKF file tree — offline retrieval fallback (snapshot-view semantics; `--out` defaults to `[client] shared_cache_dir` → `~/.lingtai/shared-cache`) |
 | `watch` | Cross-machine bidirectional sync of the auto memory directory (`--dir` / `--debounce-ms` default 2000 / `--pull-secs` default 30; on startup pull first, then push) |
 | `eval` | Retrieval quality evaluation (spawns a temporary serve without touching the real store; recall@k / MRR; full flag set in [docs/testing.md](testing.md)) |
+| `install <TARGET>` | One-shot client wiring (`claude-code`: MCP registration `~/.claude.json` + hook scripts `~/.lingtai/hooks/` + hooks wiring `~/.claude/settings.json` + memory spec `~/.claude/CLAUDE.md` marker section; `codex`: `[mcp_servers.lingtai]` in `~/.codex/config.toml`; `cursor`: `mcpServers.lingtai` in `~/.cursor/mcp.json`) — stdio `lingtai local` with the binary's absolute path, credentials stay in `~/.lingtai/config.toml`; does not read client config (pure wiring); idempotent; landing points in [docs/integrations.md](integrations.md) §4.6 |
+| `uninstall <TARGET>` | Symmetric teardown — removes exactly what `install` wrote (user's other configuration untouched; nothing installed = idempotent no-op) |
 
 `--type` takes five values: `episodic | semantic | procedural | feedback | user`. The three `config` subcommands are in the table row above. Client config lives at `~/.lingtai/config.toml` (`[client]` seven keys: server_url/gateway_bind/auth_token/memory_dir/shared_cache_dir/watch_scope/default_user — key table in [docs/configuration.md](configuration.md)).
 

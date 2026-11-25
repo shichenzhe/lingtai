@@ -82,7 +82,7 @@ stdio（DirectBackend 进程内直调 core）与 http（RestBackend→REST，被
 
 `/`（home）、`/review`（审核队列——含 promote 低置信 pending 提议 + 「自动批准（dream）」观测段）、`/stats`、`/acl`、`/users`（账号管理，token 一次性显示）、`/project-team`（项目归属管理，303 PRG）、`/memories/{id}`（详情）、`/graph`（SVG 邻域页：种子居中两环辐射、边深浅映射 weight、节点点击换种子——种子本体 reader 门）+ `/ui/export` 与 `/ui/export/download`（超管门，逐条口径与 CLI 同源）+ 12 个 POST（edit/status/rollback/acl-set/acl-delete/users-create/users-reset-token/users-disable/users-enable/users-delete/project-team-set/project-team-delete）+ `/login`（提示页——仅鉴权开启时入路由，不计入 ui::router 的 22 项）。管理入口顶部导航仅超管可见（无鉴权信任态同屏）。
 
-## 5. CLI（15 顶层子命令 + config 3 子命令）
+## 5. CLI（17 顶层子命令 + config 3 子命令）
 
 二进制 `lingtai`（`crates/lingtai-cli`）。全局选项：`-l/--log-level <error|warn|info|debug|trace>`（缺省 warn——日志走 stderr，stdout 是数据通道）与 `--config <PATH>`（客户端配置路径覆盖；serve/local 另带同名 `--config` 且语义不同——serve 是服务端 TOML、local 是网关客户端配置，以子命令为准）。
 
@@ -103,5 +103,7 @@ stdio（DirectBackend 进程内直调 core）与 http（RestBackend→REST，被
 | `pull` | 共享记忆 OKF 文件树拉取——离线检索兜底（快照视图语义；`--out` 缺省 `[client] shared_cache_dir` → `~/.lingtai/shared-cache`） |
 | `watch` | auto memory 目录跨机双向同步（`--dir` / `--debounce-ms` 缺省 2000 / `--pull-secs` 缺省 30；启动先 pull 后 push） |
 | `eval` | 检索质量评测（自起临时 serve 不碰真实库；recall@k / MRR；全套旗标见 [docs/testing.md](testing.md)） |
+| `install <TARGET>` | 一键接入客户端（`claude-code`：MCP 注册 `~/.claude.json` + hooks 三脚本 `~/.lingtai/hooks/` + hooks 配置 `~/.claude/settings.json` + 记忆规范 `~/.claude/CLAUDE.md` marker 段；`codex`：`~/.codex/config.toml` 的 `[mcp_servers.lingtai]`；`cursor`：`~/.cursor/mcp.json` 的 `mcpServers.lingtai`）——stdio `lingtai local`、写入二进制绝对路径，凭证收敛 `~/.lingtai/config.toml`；不读客户端配置（纯接线动作）；幂等；落点清单见 [docs/integrations.md](integrations.md) §4.6 |
+| `uninstall <TARGET>` | 对称卸载——只移除 `install` 写入的内容（不动用户其他配置；无已安装内容即幂等无操作） |
 
 `--type` 取值五件：`episodic | semantic | procedural | feedback | user`。`config` 三个子命令见上表行。客户端配置 `~/.lingtai/config.toml`（`[client]` 七键：server_url/gateway_bind/auth_token/memory_dir/shared_cache_dir/watch_scope/default_user——键表见 [docs/configuration.md](configuration.md)）。

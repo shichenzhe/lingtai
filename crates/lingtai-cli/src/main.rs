@@ -165,6 +165,8 @@ fn main() -> anyhow::Result<()> {
             qa_bootstrap_context,
             qa_per_query,
         )?,
+        Command::Install { target } => cli::commands::install::execute(target, false)?,
+        Command::Uninstall { target } => cli::commands::install::execute(target, true)?,
     }
     Ok(())
 }

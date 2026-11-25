@@ -4424,8 +4424,8 @@ pub(crate) async fn age_wipe_graph(pool: &PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// dual_tests 的 15432 串行锁复用（graph_tests 的 relational 夹具与
-/// dual_tests 触达同一测试库——同一把锁）。
+/// dual_tests 的 PG 测试串行锁复用（graph_tests 的 relational / AGE 夹具
+/// 与 dual_tests 触达同一实例的测试库——统一同一把锁）。
 #[cfg(test)]
 pub(crate) fn tests_pg_guard() -> &'static tokio::sync::Mutex<()> {
     &dual_tests::PG_GUARD
@@ -4501,15 +4501,18 @@ mod dual_tests {
     use std::sync::Arc;
 
     /// PG 用例串行锁（R-M3-7 单测试库）：tokio Mutex 跨 await 持有，
-    /// 所有触达 lingtai_test 的测试先取锁再 TRUNCATE，杜绝并行互踩。
+    /// 所有触达 PG 测试库的测试先取锁再 TRUNCATE，杜绝并行互踩。
     /// （M23 起 pub(crate)：graph_tests 的 relational 夹具触达同一库，
     /// 经 [`tests_pg_guard`] 复用同一把锁。）
+    ///
+    /// 2026-11-25 单容器三库矩阵统一锁面：`PgStore::connect` 无条件取
+    /// `SERVE_GUARD_ADVISORY_KEY`（M20 实例级单写者语义），而三套测试库
+    /// （lingtai_tantivy / lingtai_test / lingtai_age）合住同一 PG 实例
+    /// 后，`pg_locks` 计数跨库可见——pgsearch / AGE 套各自独立锁并发时，
+    /// M20 守卫断言（`count == 1`，集群口径）被他库同 key 锁假红。故
+    /// pgsearch 与 AGE 夹具一律改取本锁（[`tests_pg_guard`]），与 tantivy
+    /// 套互相串行。
     pub(crate) static PG_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    /// pg_search 容器（lingtai-pgsearch-test @15433）用例串行锁：与
-    /// `LINGTAI_TEST_PG_DSN` 的 15432 容器互为独立库，独立锁即可
-    /// （M16 双容器矩阵：pgvector 容器验逃生舱 / pgsearch 容器验主路径）。
-    static PGSEARCH_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// 双后端用例集：sqlite 恒在（临时目录隔离，可并行）；pg 仅当
     /// `LINGTAI_TEST_PG_DSN` 已设（未设 → skip-warn，默认路径零依赖 PG）。
@@ -4563,13 +4566,14 @@ mod dual_tests {
         Some((store, g))
     }
 
-    /// pg_search 主路径用例的 setup（M16，spec §12.12-7）：lingtai-pgsearch
-    /// -test 容器（paradedb v0.27.0 @15433），`LINGTAI_TEST_PGSEARCH_DSN`
-    /// skip-if-missing 门（仿 [`pg_only`] 模式——未设 → None，用例跳过
-    /// PG 侧断言）。连接固定 `Bm25Backend::PgSearch`（缺省主路径）。
+    /// pg_search 主路径用例的 setup（M16，spec §12.12-7）：`LINGTAI_TEST_PGSEARCH_DSN`
+    /// skip-if-missing 门（未设 → None，用例跳过 PG 侧断言）。连接固定
+    /// `Bm25Backend::PgSearch`（缺省主路径）。串行锁取 [`PG_GUARD`]
+    /// （与 tantivy 套同一把）——2026-11-25 单容器三库合并后 connect 所取
+    /// M20 守卫 key 跨库可见，独立锁并发会令 M20 守卫断言假红。
     async fn pgsearch_only() -> Option<(PgStore, tokio::sync::MutexGuard<'static, ()>)> {
         let dsn = std::env::var("LINGTAI_TEST_PGSEARCH_DSN").ok()?;
-        let g = PGSEARCH_GUARD.lock().await;
+        let g = PG_GUARD.lock().await;
         let store = PgStore::connect(&dsn, 2, Bm25Backend::PgSearch)
             .await
             .expect("LINGTAI_TEST_PGSEARCH_DSN 已设但连接失败");
@@ -10635,7 +10639,7 @@ mod dual_tests {
     #[tokio::test]
     async fn pgsearch_index_created_and_self_heals() {
         if let Ok(dsn) = std::env::var("LINGTAI_TEST_PGSEARCH_DSN") {
-            let _g = PGSEARCH_GUARD.lock().await;
+            let _g = PG_GUARD.lock().await;
             let s = PgStore::connect(&dsn, 2, Bm25Backend::PgSearch)
                 .await
                 .unwrap();
