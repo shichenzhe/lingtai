@@ -1129,6 +1129,7 @@ async fn users_tokens_list_revoke_idempotent_and_reset_semantics() {
         "alice",
         &sha256_hex_of(&tok_b),
         "login",
+        None,
     )
     .await
     .unwrap();
@@ -1550,6 +1551,7 @@ async fn users_ui_tokens_subpage_list_revoke_and_reset() {
         "alice",
         &sha256_hex_of(&tok_b),
         "login",
+        None,
     )
     .await
     .unwrap();
@@ -1641,6 +1643,37 @@ async fn users_ui_tokens_subpage_list_revoke_and_reset() {
             .status(),
         StatusCode::NOT_FOUND
     );
+}
+
+/// 令牌子页「到期」列（M54 Task 2）：表头加「到期」；永久行渲染 `—`、
+/// TTL 行如实渲染 RFC3339 串（html_escape 照旧——RFC3339 无 HTML 特殊
+/// 字符，转义是纵深防御）。无新操作面。
+#[tokio::test]
+async fn users_ui_tokens_subpage_shows_expiry_column() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    // 首枚（建号）永久 + 第二枚带到期（DAO 直发——REST 无签发面）
+    let _tok_a = create_user_via_api(&app, "alice", false).await;
+    let _id_b = lingtai_core::backend::StoreBackend::issue_token(
+        &*lt.store,
+        "alice",
+        &sha256_hex_of(&"c".repeat(64)),
+        "login",
+        Some("2027-06-30T12:00:00.000000000Z"),
+    )
+    .await
+    .unwrap();
+
+    let resp = req(&app, "GET", "/users/alice/tokens", &ui_root(), "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_string(resp).await;
+    assert!(html.contains("<th>到期</th>"), "表头含到期列：{html:.300}");
+    assert!(html.contains("<td>—</td>"), "永久行渲染 —：{html:.300}");
+    assert!(
+        html.contains("<td>2027-06-30T12:00:00.000000000Z</td>"),
+        "TTL 行如实渲染到期串：{html:.300}"
+    );
+    assert!(!html.contains("<script"), "零 JS 铁则");
 }
 
 /// 非超管对 /users 新面全 403：令牌子页读 + set-admin / 吊销写点

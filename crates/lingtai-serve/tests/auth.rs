@@ -16,7 +16,8 @@ use axum::http::{StatusCode, header};
 use lingtai_core::Lingtai;
 use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
 use lingtai_mcp::{DirectBackend, MemServer};
-use lingtai_serve::{AppState, build_router, build_router_with_auth};
+use lingtai_serve::auth::AuthIdentities;
+use lingtai_serve::{AppState, build_router, build_router_with_auth, build_router_with_identities};
 use tower::ServiceExt;
 
 /// 测试期望 token（15 字符——⑤等长错串只改末位）。
@@ -433,6 +434,30 @@ async fn auth_on_token_query_exchange() {
         .await
         .status(),
         StatusCode::UNAUTHORIZED
+    );
+}
+
+// ---- SEC-3（M54 Task 3）：cookie_secure 开 → 换发流 cookie 追加 Secure ----
+
+/// `?token=` 换 cookie 流在 cookie_secure 开启时 Set-Cookie 尾追
+/// `; Secure`（缺省关闭面由上方 `auth_on_token_query_exchange` 的逐字节
+/// 断言锁——无 Secure 即零漂移）。
+#[tokio::test]
+async fn auth_on_token_query_exchange_secure_cookie_when_configured() {
+    let dir = DataDir::new();
+    let app = build_router_with_identities(
+        test_state(dir.path()),
+        Some(AuthIdentities::single_super(TOKEN.to_string()).with_cookie_secure(true)),
+    );
+
+    let resp = req(&app, "GET", &format!("/?token={TOKEN}"), &[], "").await;
+    assert_eq!(resp.status(), StatusCode::FOUND, "有效 token 换 cookie 302");
+    assert_eq!(
+        resp.headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("lingtai_auth={TOKEN}; HttpOnly; SameSite=Lax; Path=/; Secure").as_str()),
+        "cookie_secure 开 → Set-Cookie 尾追 ; Secure"
     );
 }
 

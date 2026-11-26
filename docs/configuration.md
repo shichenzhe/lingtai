@@ -16,6 +16,7 @@ This document is the **authoritative reference for every section/key/default** o
 | `server.bind` | `0.0.0.0:8420` | Listen address |
 | `server.auth_token` | none | Bootstrap super admin (optional; the management channel for users-table multi-user mode) |
 | `server.role` | `all` | Cluster role: `all` (default, zero drift) / `api` (stateless read-scaling replica — no guard lock, no scheduler spawn) / `worker` (scheduler holder, behaviorally same as all); the `LINGTAI_ROLE` env overrides (env > toml; unset/empty = no override, unknown value fails startup); cluster roles are PG-only, and `api` rejects `bm25_backend="tantivy"`. See [docs/deployment.md](deployment.md) §7 Topology C |
+| `server.cookie_secure` | false | Login-cookie Secure flag (M54 SEC-3): `true` appends `Secure` to the login cookie (`?token=` exchange and `/login` form, both flows) — for HTTPS (TLS-terminated / reverse-proxied) deployments; plain HTTP must not enable it (browsers reject Secure cookies and login breaks). See [docs/deployment.md](deployment.md) §5 |
 | `[auth]` (legacy keys such as tokens/admins) | — | **Removed (M15)**: rejected at the TOML **parse layer** with the offending key named; accounts live in the users table |
 | `[auth]` empty section (no ldap sub-key) | — | **Removed (M15)**: the only form that still reaches startup — fails startup with migration guidance attached |
 | `[auth.ldap]` | section absent = off (zero drift) | **LDAP identity source (M50)** — key table below; two binding forms, pick exactly one |
@@ -54,6 +55,8 @@ The whole section is optional — absent = the LDAP login capability is off, exi
 6. Orphan `service_password` without `service_dn` → error (the password only pairs with a service account DN).
 
 LDAP login behavior (pipeline, JIT, multi-token) is in [docs/architecture.md](architecture.md) §5; the login surfaces in [docs/api.md](api.md).
+
+**Token TTL (M54 SEC-1) — optional per login, no global default**: `POST /api/auth/login` takes an additive body key `expires_in_secs` (u64; 0/absent = permanent) and the CLI passes it through as `lingtai login --ttl-secs <N>`; values are clamped server-side to 60..31_536_000 (1 minute..365 days) without a 400. The issued token's expiry lands in `user_tokens.expires_at` (migration v17) and is enforced at authentication — an expired token answers 401 the same as an unknown one; JIT account creation honors the TTL too (the first token carries the requested expiry). Long-lived credentials such as the watch daemon's stay permanent by default — the deliberately absent global TTL default prevents auto-expiring them (spec ruling R-M54-2). The `reset-token` management action keeps issuing a permanent token (reset = fresh start).
 
 ## 2. Storage ([storage] / [storage.postgres] / [storage.graph])
 

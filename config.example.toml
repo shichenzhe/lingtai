@@ -11,6 +11,13 @@ bind = "0.0.0.0:8420"
 # openssl rand -hex 32；空串启动报错（配置错误不得静默）。详见 README 安全节。
 # auth_token = "change-me-openssl-rand-hex-32"
 
+# 登录 cookie Secure 标记（M54，整键可选——冻结契约：本文件零新增生效
+# 键，只注释示例）：HTTPS（TLS 终结/反代）部署写 true → 浏览器登录
+# cookie（?token= 换发与 /login 表单两流）追加 Secure（仅经 HTTPS 发送）；
+# 缺省不写 = 不追加（内网 HTTP 形态零漂移）。纯 HTTP 勿开——浏览器会
+# 拒收 Secure cookie 导致登录失效。详见 docs/deployment.md。
+# cookie_secure = true
+
 # 多用户账号（M9 起曾以 [auth] tokens/admins 配置段承载——**M15 已移除**：
 # 任何 [auth] 段（含空段）都会让 serve 启动报错）。账号现入库（users 表，
 # 迁移 v8），由 bootstrap 超管经管理接口统一创建与分配：

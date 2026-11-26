@@ -16,6 +16,7 @@
 | `server.bind` | `0.0.0.0:8420` | 监听 |
 | `server.auth_token` | 无 | bootstrap 超管（可选；users 表多用户的管理通道） |
 | `server.role` | `all` | 集群角色：`all`（缺省，零漂移）/ `api`（无状态读扩容副本——不持守卫锁、不 spawn 调度器）/ `worker`（调度器持有者，行为同 all）；`LINGTAI_ROLE` env 覆盖（env > toml；未设/空串不覆盖，未知值启动报错）；集群角色仅 PG，`api` 拒绝 `bm25_backend="tantivy"`。见 [docs/deployment.md](deployment.md) §7 形态 C |
+| `server.cookie_secure` | false | 登录 cookie Secure 标记（M54 SEC-3）：`true` 时登录 cookie（`?token=` 换发与 `/login` 表单两流）追加 `Secure`——HTTPS（TLS 终结/反代）部署用；纯 HTTP 勿开（浏览器拒收 Secure cookie，登录失效）。见 [docs/deployment.md](deployment.md) §5 |
 | `[auth]`（tokens/admins 等旧键） | — | **已移除（M15）**：TOML **解析层**即拒、报错指名键；账号走 users 表 |
 | `[auth]` 空段（无 ldap 子键） | — | **已移除（M15）**：唯一能走到启动检查的形态——启动报错附迁移指引 |
 | `[auth.ldap]` | 段缺失 = 关（零漂移） | **LDAP 身份源（M50）**——键表见下；绑定形态二选一 |
@@ -54,6 +55,8 @@ bind = "0.0.0.0:8420"
 6. 孤儿 `service_password`（无 `service_dn`）→ 报错（密码只与服务账号 DN 成对使用）。
 
 LDAP 登录行为（管道/JIT/多 token）见 [docs/architecture.md](architecture.md) §5；登录三面见 [docs/api.md](api.md)。
+
+**token TTL（M54 SEC-1）——按次登录可选，无全局缺省**：`POST /api/auth/login` 带 additive body 键 `expires_in_secs`（u64；0/缺省 = 永久），CLI 以 `lingtai login --ttl-secs <N>` 透传；取值服务端钳 60..31_536_000（1 分钟..365 天），不回 400。签出 token 的到期落 `user_tokens.expires_at`（迁移 v17），认证时强制——过期 token 与未知 token 同答 401；JIT 建号首枚同样尊重 TTL（带请求的到期）。watch 守护进程这类长寿命凭证缺省恒永久——**刻意不做全局 TTL 缺省**，避免自动过期它们（spec 裁定 R-M54-2）；管理动作 `reset-token` 恒发永久 token（重置 = 重新开始）。
 
 ## 2. 存储（[storage] / [storage.postgres] / [storage.graph]）
 

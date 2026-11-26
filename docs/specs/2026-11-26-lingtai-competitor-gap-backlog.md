@@ -111,9 +111,11 @@
 
 ---
 
-## 安全加固（SEC，独立于功能差距；2026-11-26 管理员判定路径安全审查产出）
+## 安全加固（SEC，独立于功能差距；2026-11-26 管理员判定路径安全审查产出）→ 已全部落地 M54
 
 > 审查结论背景：管理员判定**机制本体经逐路径核查无问题**——32 字节 CSPRNG token（`auth.rs:597`）、明文不落库（sha256 等值查，R-M15-1）、bootstrap 恒时全表比较不短路（`auth.rs:166-176`）、三通道时序不泄露、DB 读失败 fail-closed 401、身份每请求现查（`is_admin` 变更即时生效无缓存窗口）、管理门统一收口 `management_denied`（`auth.rs:421-427`）、/mcp 直连非超管 403、最后超管锁死单语句原子（`sqlite.rs:1866-1890`）、审计 payload 只含 username。**以下四项是凭证生命周期与传输面的周边隐患**，与功能差距线正交，可独立领取。
+>
+> **已领取并完成**：M54 · 分支 `m54-security-hardening`（2026-11-26 领取并完成；spec：`docs/specs/2026-11-26-lingtai-m54-security-hardening-design.md`）。四项落点：**SEC-1** token TTL = v17 `user_tokens.expires_at` + login `expires_in_secs` body 键 + CLI `--ttl-secs` + 令牌子页到期列（T1 `b8c49ff` + T2 `3609831`/`6c126c5`）；**SEC-2** 无鉴权非回环启动警告 + **SEC-3** `[server] cookie_secure`（T3 `0831be7`）；**SEC-4** `environments/cluster/nginx.conf` log_format `$uri` 配方（serve 静态测试锁定）+ deployment「凭证与日志面」小节（T4 本提交）。全部 additive 零漂移。
 
 ### SEC-1 token TTL / 过期策略
 
@@ -150,7 +152,7 @@
 ## 并行推进建议（2026-11-26 基准）
 
 - **四线并行基准（2026-11-26，三线已完成）**：M50（LDAP/多 token，**已合并 main** 2026-11-26）‖ GAP-2（M51 自编辑，**已合并 main**）‖ GAP-3（M52 反馈信号，**已合并 main**）——剩 GAP-5（transcripts 检索）无共享面可立即开工。M50 已落 `users` 表迁移 v16，GAP-7 等 per-user 面项的前置已满足。
-- **SEC 节全部小项、与功能线正交可随时插入**：SEC-2/3/4 不动 schema 可即做；SEC-1 排 M50 后（`user_tokens` 同表两轮迁移）。
+- **SEC 节全部小项、与功能线正交可随时插入**：SEC-2/3/4 不动 schema 可即做；SEC-1 排 M50 后（`user_tokens` 同表两轮迁移）——**已全部落地 M54**（2026-11-26 领取并完成，分支 `m54-security-hardening`，四项落点见 SEC 节回标）。
 - **GAP-1（skill 产物化）单独一会话**：交叉面最大（gen/dream/记忆模型），先 brainstorming 裁定工件形态再排实现。
 - **需先过定位裁定**：GAP-8（文档摄取边界）、T-5（SDK 是否做）。
 - 每条开工时在本文件条目处标注里程碑号与分支名，避免双会话撞条目。

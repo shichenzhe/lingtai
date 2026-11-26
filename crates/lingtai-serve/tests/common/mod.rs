@@ -78,6 +78,21 @@ pub(crate) fn ldap_verifier_test_app(
     ldap: lingtai_serve::LdapCfg,
     verifier: std::sync::Arc<dyn lingtai_serve::ldap::LdapVerifier>,
 ) -> (axum::Router, Arc<Lingtai>) {
+    ldap_verifier_test_app_with(dir, bootstrap_token, ldap, verifier, false)
+}
+
+/// [`ldap_verifier_test_app`] 的 cookie_secure 位变体（M54 Task 3
+/// SEC-3）：身份表加开 cookie Secure 位（生产 `run()` 由
+/// `[server] cookie_secure` 同源开）——表单登录流 Set-Cookie 追加
+/// `; Secure` 断言用（tests/ldap_login.rs 消费）。
+#[allow(dead_code)]
+pub(crate) fn ldap_verifier_test_app_with(
+    dir: &Path,
+    bootstrap_token: &str,
+    ldap: lingtai_serve::LdapCfg,
+    verifier: std::sync::Arc<dyn lingtai_serve::ldap::LdapVerifier>,
+    cookie_secure: bool,
+) -> (axum::Router, Arc<Lingtai>) {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
     let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
     let state = AppState {
@@ -91,7 +106,8 @@ pub(crate) fn ldap_verifier_test_app(
         ldap: Some(ldap),
         ldap_verifier: Some(verifier),
     };
-    let ids =
-        AuthIdentities::db_backed(Some(bootstrap_token.into()), Arc::clone(&lt)).with_ldap_login();
+    let ids = AuthIdentities::db_backed(Some(bootstrap_token.into()), Arc::clone(&lt))
+        .with_ldap_login()
+        .with_cookie_secure(cookie_secure);
     (build_router_with_identities(state, Some(ids)), lt)
 }

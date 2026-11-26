@@ -24,12 +24,17 @@
 //!    `user_tokens`（明文 token 永不落库，R-M15-1 沿袭），label 记请求
 //!    值（缺省 "login"；Task 8 CLI 传 hostname 标签；入口 clamp 128
 //!    字符——审计与行同吃截断值）；审计 `user.ldap_login` +
-//!    `user.token_issued`。
+//!    `user.token_issued`。M54 Task 2 起 body 可选键 `expires_in_secs`
+//!    （u64；0/缺省 = 永久——R-M54-2 只做按次登录可选）带 TTL 签发：
+//!    钳 60..31_536_000（不 400，文档明示钳制）后换算 RFC3339 到期串，
+//!    既有用户入 `issue_token`、JIT 建号首枚入 `create_user`（spec §1
+//!    勘误：JIT 同样尊重 TTL——用户显式带 TTL 登录不得静默拿永久
+//!    token）；审计键记实际生效的 TTL。
 //!
 //! 安全铁则（M50 spec §6）：密码三不进——不进日志、不进审计事件
-//! payload（payload 只含 username + label）、不进错误消息（503 通用
-//! 文案）；失败登录不记审计事件（暴力破解审计归 LDAP 服务器日志，
-//! 边界如实记录，不做虚假承诺）。
+//! payload（payload 只含 username + label [+ 生效时的 expires_in_secs]）、
+//! 不进错误消息（503 通用文案）；失败登录不记审计事件（暴力破解审计归
+//! LDAP 服务器日志，边界如实记录，不做虚假承诺）。
 
 use std::sync::Arc;
 
@@ -57,6 +62,33 @@ pub(crate) const USER_EVENT_TOKEN_ISSUED: &str = "user.token_issued";
 /// 与事件体。
 const LABEL_MAX_CHARS: usize = 128;
 
+/// TTL 下界（秒）：1 分钟——小于此值钳到此（R-M54-2/计划裁定：钳制
+/// 不 400，api.md/帮助文案明示；减少 CLI 侧分支）。
+const TTL_MIN_SECS: u64 = 60;
+/// TTL 上界（秒）：365 天（31_536_000）——超过钳到此（防手滑签出
+/// 「名义 TTL、事实长寿命」的令牌）。
+const TTL_MAX_SECS: u64 = 31_536_000;
+
+/// 请求 TTL（秒）→ 生效 TTL：**0 = 永久（None）**；非 0 钳
+/// [`TTL_MIN_SECS`]..[`TTL_MAX_SECS`]。钳制发生在换算到期串之前——
+/// 行、审计与后续 REST 文档描述都吃同一个生效值。
+fn effective_ttl(ttl_secs: u64) -> Option<u64> {
+    match ttl_secs {
+        0 => None,
+        n => Some(n.clamp(TTL_MIN_SECS, TTL_MAX_SECS)),
+    }
+}
+
+/// 生效 TTL → RFC3339 UTC 到期串（复刻 core `now_rfc3339` 生成式：
+/// 固定 9 位纳秒 + `Z` 后缀——定长串字典序即时间序，与 `created_at`/
+/// 认证过滤的 `now` 同格式同精度，勿引新格式）。基点 = 签发时刻
+/// now（非请求到达时刻——与 `issue_token` 内部落的 created_at 至多
+/// 微秒级错位，对分钟粒度 TTL 无影响）。
+fn expires_at_rfc3339(ttl_secs: u64) -> String {
+    (chrono::Utc::now() + chrono::Duration::seconds(ttl_secs as i64))
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
 /// login 管道拒绝原因（REST 映射：NotConfigured→404 / BadRequest→400 /
 /// InvalidCredentials→401 / Unreachable→503 / Disabled→403）。
 pub(crate) enum LoginDenied {
@@ -74,22 +106,38 @@ pub(crate) enum LoginDenied {
     Disabled,
 }
 
-/// login 审计事件落库（payload 只含 username + label——密码三不进之
-/// 审计面；actor = 登录者本人 `human:<username>`——免鉴权端点无操作者
-/// 身份，身份即登录主体；失败仅 warn 不阻断——审计是旁路，主写已提交）。
-async fn login_audit(st: &AppState, kind: &str, username: &str, label: &str) {
+/// login 审计事件落库（payload 只含 username + label [+ 生效 TTL 时的
+/// `expires_in_secs`，M54 additive——**钳后有效值**，且仅当签出的 token
+/// 真带到期才记（None/0/缺省不带键）：不为永久令牌记虚值]——密码
+/// 三不进之审计面；actor = 登录者本人 `human:<username>`——免鉴权端点
+/// 无操作者身份，身份即登录主体；失败仅 warn 不阻断——审计是旁路，主写
+/// 已提交）。
+async fn login_audit(
+    st: &AppState,
+    kind: &str,
+    username: &str,
+    label: &str,
+    ttl_secs: Option<u64>,
+) {
+    let mut payload = serde_json::json!({ "username": username, "label": label });
+    if let Some(secs) = ttl_secs {
+        payload["expires_in_secs"] = serde_json::json!(secs);
+    }
     let e = lingtai_core::model::NewEvent {
         kind: kind.to_string(),
         actor: format!("human:{username}"),
-        payload: serde_json::json!({ "username": username, "label": label }),
+        payload,
     };
     if let Err(err) = lingtai_core::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
         tracing::warn!(kind, error = %err, "login 审计事件落库失败（主操作已提交）");
     }
 }
 
-/// login 核心管道（spec §1；REST 壳 [`login_rest`] / UI 表单（Task 7）
-/// 共用——三面单一实现）：成功返回 `(token 明文, 是否 JIT 建号)`。
+/// login 核心管道（spec §1；REST 壳 [`login_rest`] / UI 表单
+/// （[`crate::auth::login_submit`]）共用——三面单一实现）：成功返回
+/// `(token 明文, 是否 JIT 建号)`。`ttl_secs`（M54 Task 2）：0 = 永久
+/// （缺省零漂移），非 0 经 [`effective_ttl`] 钳制后换算到期串——REST 壳
+/// 透传 body 可选键，UI 表单流恒 0（表单无 TTL 输入位）。
 ///
 /// 明文 token 只进返回值（REST 一次性响应 / UI 一次性 Set-Cookie），库里
 /// 只落 sha256 hex；密码只进 [`crate::ldap::LdapVerifier::verify`] 的协议
@@ -99,6 +147,7 @@ pub(crate) async fn login_core(
     username: &str,
     password: &str,
     label: &str,
+    ttl_secs: u64,
 ) -> Result<(String, bool), LoginDenied> {
     // label clamp（管道开头——三面单一入口）：审计事件与 user_tokens 行
     // 都吃 clamp 后的值（char 边界安全，不劈多字节）
@@ -126,6 +175,11 @@ pub(crate) async fn login_core(
         }
     }
     // 5. users 表三分支：disabled / JIT 建号 / 继续发 token
+    // TTL 生效值与到期串在分支前算好（两分支同吃）：JIT 首枚经
+    // create_user（spec §1 勘误：JIT 同样尊重 TTL）、既有用户经
+    // issue_token——镜像形态、同一到期串
+    let ttl = effective_ttl(ttl_secs);
+    let expires_at = ttl.map(expires_at_rfc3339);
     let token = generate_user_token();
     let hash = crate::auth::sha256_hex(&token);
     let mut created = false;
@@ -136,11 +190,16 @@ pub(crate) async fn login_core(
     match st.lt.store.get_user(&username).await {
         Ok(Some(u)) if u.disabled_at.is_some() => return Err(LoginDenied::Disabled),
         Ok(Some(_)) => {}
-        Ok(None) => match st.lt.store.create_user(&username, &hash, false).await {
+        Ok(None) => match st
+            .lt
+            .store
+            .create_user(&username, &hash, false, expires_at.as_deref())
+            .await
+        {
             Ok(()) => {
                 created = true;
                 token_in_db = true;
-                login_audit(st, crate::api::USER_EVENT_CREATED, &username, label).await;
+                login_audit(st, crate::api::USER_EVENT_CREATED, &username, label, None).await;
             }
             Err(e) => {
                 // JIT 竞态（并发同 username 首登，极窄窗）：对手已建号 →
@@ -163,25 +222,38 @@ pub(crate) async fn login_core(
             return Err(LoginDenied::Unreachable);
         }
     }
-    // 6. 发 token（既有用户与竞态败者；JIT 成功路径首枚已随建号落）
+    // 6. 发 token（既有用户与竞态败者；JIT 成功路径首枚已随建号落——
+    // spec §1 勘误：JIT 首枚同样带 TTL（create_user 镜像 issue_token
+    // 形态），两分支同一到期串）
     if !token_in_db {
-        if let Err(e) = st.lt.store.issue_token(&username, &hash, label).await {
+        if let Err(e) = st
+            .lt
+            .store
+            .issue_token(&username, &hash, label, expires_at.as_deref())
+            .await
+        {
             tracing::error!(error = %e, "login: token 签发失败（存储层，将 503）");
             return Err(LoginDenied::Unreachable);
         }
     }
-    login_audit(st, USER_EVENT_LDAP_LOGIN, &username, label).await;
-    login_audit(st, USER_EVENT_TOKEN_ISSUED, &username, label).await;
+    login_audit(st, USER_EVENT_LDAP_LOGIN, &username, label, None).await;
+    // 审计 TTL 键记实际生效面（钳后值）——两分支（JIT/既有用户）的
+    // token 都真带到期，不为永久令牌（None）记虚值（疑虑 2 裁定沿袭）
+    login_audit(st, USER_EVENT_TOKEN_ISSUED, &username, label, ttl).await;
     Ok((token, created))
 }
 
 /// `POST /api/auth/login` 入参（`label` 可缺省——空白/缺省 → "login"；
-/// Task 8 CLI 传 hostname 标签）。
+/// Task 8 CLI 传 hostname 标签；M54 Task 2 加 `expires_in_secs`（u64
+/// 可选——0/缺省 = 永久；非 u64 形态（负数/字符串）serde 拒收 422，
+/// additive 键不影响既有三键 body）。非 0 时钳 60..31_536_000（不 400，
+/// R-M54-2/计划裁定：文档明示钳制，响应不回显钳后值）。
 #[derive(Deserialize)]
 pub(crate) struct LoginRequest {
     username: String,
     password: String,
     label: Option<String>,
+    expires_in_secs: Option<u64>,
 }
 
 /// 200 响应（`{username, token, created}`——token 唯一一次可见，
@@ -221,6 +293,7 @@ pub(crate) async fn login_rest(
         username,
         password,
         label: label_opt,
+        expires_in_secs,
     } = req;
     // label 缺省/空白 → "login"（CLI Task 8 传 hostname 标签）
     let label = label_opt
@@ -229,10 +302,13 @@ pub(crate) async fn login_rest(
         .filter(|s| !s.is_empty())
         .unwrap_or("login")
         .to_string();
+    // TTL：缺省/0 → 0（= 永久，管道内 effective_ttl 收口）——REST-only
+    // additive 键（MCP wire 不动）
+    let ttl_secs = expires_in_secs.unwrap_or(0);
     // 与管道同口径 trim（core 内建号/审计用的是 trim 后值——响应回显
     // 不带边界空白）
     let username = username.trim().to_string();
-    match login_core(&st, &username, &password, &label).await {
+    match login_core(&st, &username, &password, &label, ttl_secs).await {
         Ok((token, created)) => (
             StatusCode::OK,
             Json(LoginGranted {

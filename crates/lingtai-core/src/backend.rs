@@ -561,9 +561,9 @@ pub struct UserRecord {
     pub disabled_at: Option<String>,
 }
 
-/// `user_tokens` 行（M50，spec §2，v16 表）——**不含 `token_hash`**（沿
-/// [`UserRecord`] 同口径：hash 是凭证机密面，列表/管理面永不外泄；结构体
-/// 没有 hash 字段 = 编译期锁死泄漏面）。id 是吊销的定向键。
+/// `user_tokens` 行（M50，spec §2，v16 表；M54 v17 增到期列）——**不含
+/// `token_hash`**（沿 [`UserRecord`] 同口径：hash 是凭证机密面，列表/管理面
+/// 永不外泄；结构体没有 hash 字段 = 编译期锁死泄漏面）。id 是吊销的定向键。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenRecord {
     /// 行 id（SQLite `INTEGER PRIMARY KEY` / PG `BIGSERIAL`；两后端 i64 同形）。
@@ -573,6 +573,11 @@ pub struct TokenRecord {
     pub label: String,
     /// RFC3339 签发时间。
     pub created_at: String,
+    /// RFC3339 UTC 到期时间（M54 SEC-1，v17 列；None = 永久）。与
+    /// `created_at` 同格式同精度（固定 9 位纳秒定长）——同格式 RFC3339
+    /// UTC 串的差异只落在数字位，**字典序即时间序**，过滤比较按字符串序
+    /// 进行（now 由 Rust 侧现算绑定，不落 DB 时钟——双后端无时区漂移面）。
+    pub expires_at: Option<String>,
 }
 
 /// M14 替换三态（spec §12.10-1，R-M14-1）：同 (machine, session_id)
@@ -1585,8 +1590,12 @@ pub trait StoreBackend: Send + Sync {
 
     /// token_hash 等值查用户（认证路径）：v16 起 `user_tokens` 等值查 JOIN
     /// `users`（`disabled_at IS NULL` 过滤——禁用即该用户**全部** token 齐失效，
-    /// 多 token 下语义自然升级）；未命中（含禁用行）→ `None`。hash 是
-    /// sha256(token) hex，调用方（serve 中间件）对呈递 token 现算后查表。
+    /// 多 token 下语义自然升级）；M54（v17）起 JOIN 另加
+    /// `(expires_at IS NULL OR expires_at > now)` 过滤——过期即与未知 token
+    /// 同语义（None → REST 401，不新增变体）；未命中（含禁用/过期行）→
+    /// `None`。hash 是 sha256(token) hex，调用方（serve 中间件）对呈递
+    /// token 现算后查表；now 由实现侧 Rust 现算 RFC3339 UTC 串绑定传参
+    /// （不落 DB 时钟）。
     async fn find_user_by_token_hash(&self, token_hash: &str)
     -> anyhow::Result<Option<UserRecord>>;
 
@@ -1600,22 +1609,33 @@ pub trait StoreBackend: Send + Sync {
     /// 建用户（username 主键兜底）+ 首枚令牌（label=`"created"`，同事务/同锁
     /// 原子）；token_hash 唯一索引兜底——重复由调用方前置 get_user 判 409，
     /// 库级约束为并发兜底。username 白名单与 token 形态校验在 serve 写入面
-    /// 收口（API 是唯一写者）。
+    /// 收口（API 是唯一写者）。M54（spec §1 勘误，协调器裁定 2026-11-26）
+    /// 增 `expires_at: Option<&str>`（镜像 [`Self::issue_token`] 形态）：
+    /// JIT 建号首枚**同样尊重 TTL**——用户显式带 TTL 登录却拿永久 token
+    /// 是静默降级安全语义；`None` = 永久（管理员建号/无 TTL 登录零漂移）；
+    /// 到期串由调用方用与 DAO 同源的 RFC3339 工具现算，钳制与换算归
+    /// REST/CLI 层。
     async fn create_user(
         &self,
         username: &str,
         token_hash: &str,
         is_admin: bool,
+        expires_at: Option<&str>,
     ) -> anyhow::Result<()>;
 
-    /// 签发一枚令牌（M50，spec §2）：hash 入 `user_tokens`（明文 token 永不
-    /// 落库，R-M15-1 沿袭）；用户不存在 → `CoreError::NotFound`（REST 404）。
-    /// 返回新行 id（吊销的定向键）。
+    /// 签发一枚令牌（M50，spec §2；M54 增可选 TTL）：hash 入 `user_tokens`
+    /// （明文 token 永不落库，R-M15-1 沿袭）；`expires_at` = RFC3339 UTC
+    /// 到期串（**None = 永久**，缺省零漂移——R-M54-2 只做按次登录可选，
+    /// 不做服务端全局缺省 TTL；到期串由调用方用与 DAO 同源的 RFC3339
+    /// 工具现算，`expires_in_secs` 的钳制与换算归 REST/CLI 层）；用户不
+    /// 存在 → `CoreError::NotFound`（REST 404）。返回新行 id（吊销的
+    /// 定向键）。
     async fn issue_token(
         &self,
         username: &str,
         token_hash: &str,
         label: &str,
+        expires_at: Option<&str>,
     ) -> anyhow::Result<i64>;
 
     /// 用户令牌列表（M50）：按 id 升序（确定性，两后端同形——签发序）；

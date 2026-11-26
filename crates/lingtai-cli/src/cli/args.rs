@@ -272,6 +272,10 @@ pub enum Command {
         /// 换发令牌的标签（缺省 hostname -s；审计事件与令牌列表展示用）
         #[arg(long)]
         label: Option<String>,
+        /// 令牌有效期秒数（M54：缺省 = 永久；服务端钳 60..31536000
+        /// 即 1 分钟..365 天，超界取边界值不报错）
+        #[arg(long)]
+        ttl_secs: Option<u64>,
     },
     /// 一键接入 AI Agent 客户端（写 MCP 注册/hooks/记忆规范；stdio 形态，
     /// 凭证收敛在 ~/.lingtai/config.toml 不落第三方配置）
@@ -710,18 +714,30 @@ mod tests {
 
     #[test]
     fn login_flags_parse() {
-        // 缺省：无 --label（运行时取 hostname -s）
+        // 缺省：无 --label（运行时取 hostname -s）、无 --ttl-secs（= 永久）
         let cli = Cli::try_parse_from(["lingtai", "login"]).unwrap();
         match cli.command {
-            Command::Login { label } => assert_eq!(label, None),
+            Command::Login { label, ttl_secs } => {
+                assert_eq!(label, None);
+                assert_eq!(ttl_secs, None, "缺省无 TTL（永久）");
+            }
             other => panic!("应解析为 Login，实际 {other:?}"),
         }
         // 显式 --label
         let cli = Cli::try_parse_from(["lingtai", "login", "--label", "mac-x"]).unwrap();
         match cli.command {
-            Command::Login { label } => assert_eq!(label.as_deref(), Some("mac-x")),
+            Command::Login { label, .. } => assert_eq!(label.as_deref(), Some("mac-x")),
             other => panic!("应解析为 Login，实际 {other:?}"),
         }
+        // M54 Task 2：显式 --ttl-secs（u64；0 = 与缺省同义——服务端永久）
+        let cli = Cli::try_parse_from(["lingtai", "login", "--ttl-secs", "60"]).unwrap();
+        match cli.command {
+            Command::Login { ttl_secs, .. } => assert_eq!(ttl_secs, Some(60)),
+            other => panic!("应解析为 Login，实际 {other:?}"),
+        }
+        // TTL 非法形态拒绝（负数不是 u64——防「-1 溢成巨值」类手滑）
+        assert!(Cli::try_parse_from(["lingtai", "login", "--ttl-secs", "-1"]).is_err());
+        assert!(Cli::try_parse_from(["lingtai", "login", "--ttl-secs", "abc"]).is_err());
         // 密码不做命令行参数（三不进之 argv 面）：带位置参数应拒绝
         assert!(Cli::try_parse_from(["lingtai", "login", "pw"]).is_err());
     }
