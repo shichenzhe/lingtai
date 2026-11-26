@@ -1,7 +1,8 @@
 //! rmcp 协议层冒烟（in-process，duplex 字节流与 stdio 同构）：
-//! list_tools 7 个固定工具名 + mem_add → mem_search 往返 + 错误路径不 panic。
+//! list_tools 8 个固定工具名 + mem_add → mem_search 往返 + 错误路径不 panic。
 //! M31 起：mem_get 附 sources_readable 键（§A4-3）+ mem_source 五件套在列（§A4-2）。
-//! M51 起：mem_edit / mem_deprecate 提案两件在列（七件套）。
+//! M51 起：mem_edit / mem_deprecate 提案两件在列。
+//! M52 起：mem_feedback 检索反馈信号在列（八件套）。
 
 use std::sync::Arc;
 
@@ -28,12 +29,13 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     });
     let client = ().serve(client_transport).await?;
 
-    // 七个工具名固定（跨任务契约；M31 第五件 mem_source——spec §A4-2；
-    // M51 第六/七件 mem_edit/mem_deprecate 提案面）
+    // 八个工具名固定（跨任务契约；M31 第五件 mem_source——spec §A4-2；
+    // M51 第六/七件 mem_edit/mem_deprecate 提案面；M52 第八件 mem_feedback
+    // 检索反馈信号）
     let tools = client.list_tools(Default::default()).await?;
     let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
     names.sort();
-    assert_eq!(tools.tools.len(), 7, "七件套总数锁死：{names:?}");
+    assert_eq!(tools.tools.len(), 8, "八件套总数锁死：{names:?}");
     assert_eq!(
         names,
         vec![
@@ -41,6 +43,7 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
             "mem_capture",
             "mem_deprecate",
             "mem_edit",
+            "mem_feedback",
             "mem_get",
             "mem_search",
             "mem_source"
@@ -630,6 +633,100 @@ async fn mem_edit_mem_deprecate_wire_roundtrip() -> anyhow::Result<()> {
     assert!(
         no_reason.is_err(),
         "缺 reason 必须返回错误而非 panic: {no_reason:?}"
+    );
+
+    client.cancel().await?;
+    server_handle.await??;
+    Ok(())
+}
+
+// ---- M52：mem_feedback 检索反馈信号 wire 往返（八件套） ----
+
+/// MCP wire 端到端（M52）：mem_add（scope 显式 personal:default——owner 门
+/// 对齐，沿 M51 用例形态）→ mem_feedback adopted（带 query）→ 正文 "ok"
+/// （String 返回形态，沿 mem_capture 的 content text 断言）；非法 signal →
+/// invalid_params（core 枚举校验经 err_data 映射）；缺 memory_id → rmcp
+/// 反序列化 invalid_params。落库回读面在 tests/direct.rs（本面只锁 wire）。
+#[tokio::test]
+async fn mem_feedback_wire_roundtrip() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let lt = Arc::new(Lingtai::open(dir.path())?);
+    let backend = Arc::new(DirectBackend::new(
+        Arc::clone(&lt),
+        "personal:hjx",
+        "default",
+    ));
+    let server = MemServer::new(backend, "personal:hjx");
+
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server_handle = tokio::spawn(async move {
+        server.serve(server_transport).await?.waiting().await?;
+        anyhow::Ok(())
+    });
+    let client = ().serve(client_transport).await?;
+
+    let added = client
+        .call_tool(CallToolRequestParam {
+            name: "mem_add".into(),
+            arguments: args(serde_json::json!({
+                "type": "episodic",
+                "body": "反馈目标记忆正文",
+                "scope": "personal:default",
+            })),
+        })
+        .await?;
+    assert_ne!(added.is_error, Some(true));
+    let target_id = added.structured_content.expect("mem_add 结构化输出")["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    // 1) mem_feedback 往返：adopted + query → "ok"（content text）
+    let fb = client
+        .call_tool(CallToolRequestParam {
+            name: "mem_feedback".into(),
+            arguments: args(serde_json::json!({
+                "memory_id": target_id,
+                "signal": "adopted",
+                "query": "怎么部署 lingtai",
+            })),
+        })
+        .await?;
+    assert_ne!(fb.is_error, Some(true));
+    assert_eq!(
+        fb.content
+            .first()
+            .and_then(|c| c.raw.as_text())
+            .map(|t| t.text.as_str()),
+        Some("ok"),
+        "mem_feedback 返回 \"ok\"（String 正文形态）"
+    );
+
+    // 2) 非法 signal → 工具错误（core 枚举校验 → invalid_params，非 panic）
+    let bad_signal = client
+        .call_tool(CallToolRequestParam {
+            name: "mem_feedback".into(),
+            arguments: args(serde_json::json!({
+                "memory_id": target_id,
+                "signal": "meh",
+            })),
+        })
+        .await;
+    assert!(
+        bad_signal.is_err(),
+        "非法 signal 必须返回错误而非 panic: {bad_signal:?}"
+    );
+
+    // 3) 缺 memory_id（serde 必填缺键）→ rmcp 层 invalid_params
+    let no_id = client
+        .call_tool(CallToolRequestParam {
+            name: "mem_feedback".into(),
+            arguments: args(serde_json::json!({"signal": "adopted"})),
+        })
+        .await;
+    assert!(
+        no_id.is_err(),
+        "缺 memory_id 必须返回错误而非 panic: {no_id:?}"
     );
 
     client.cancel().await?;

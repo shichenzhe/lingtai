@@ -319,6 +319,18 @@ impl MemoryBackend for DirectBackend {
         Ok(to_dto(&m))
     }
 
+    /// （M52）检索反馈信号：门序同提案两件（取目标 → not found → owner
+    /// 门——复用 [`Self::ensure_operator_scope`]，feedback 是信号非内容写
+    /// 但同照 owner 门防跨库探测）→ 门面 [`Lingtai::feedback`] 单点落
+    /// events（actor="agent"——MCP 面 actor 恒 agent；枚举校验/在场兜底
+    /// 在门面）。
+    async fn feedback(&self, memory_id: &str, signal: &str, query: Option<&str>) -> Result<()> {
+        let m = self.lt.get(memory_id).await?;
+        let m = m.ok_or_else(|| CoreError::Invalid(format!("memory {memory_id} not found")))?;
+        self.ensure_operator_scope(memory_id, &m.scope)?;
+        self.lt.feedback(memory_id, signal, query, "agent").await
+    }
+
     /// （M31 spec §A4-2；M34 扩 lt:e:；M44 扩 lt:promote:/lt:generalize:；
     /// M41 毒指针隔离）mem_source 进程内解析：`get_memory` → 逐指针分径
     /// ——`lt:t:` 走 [`resolve_pointer`]（两代指针分径在 core 单点）；

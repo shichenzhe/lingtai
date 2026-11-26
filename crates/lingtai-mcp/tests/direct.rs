@@ -2322,3 +2322,81 @@ async fn direct_propose_deprecate_owner_gate_and_apply() {
     let target = b.get(&mine.id).await.unwrap().unwrap();
     assert_eq!(target.status, "conflict", "批准后目标软失效置 conflict");
 }
+
+// ---- M52：检索反馈信号（feedback 直连面） ----
+
+/// direct 面 feedback 全链：owner 门三态（personal 异主拒 / team 放行 /
+/// 本主放行）+ 落库回读（list_events_by_kind 断言 kind=memory.feedback、
+/// actor="agent"——MCP 面 actor 恒 agent、payload 三键）+ 目标缺失 →
+/// Err 消息含 "not found"。
+#[tokio::test]
+async fn direct_feedback_owner_gate_and_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b: Arc<dyn MemoryBackend> = Arc::new(DirectBackend::new(lt.clone(), "personal:op", "op"));
+
+    let mk_target = |scope: &str| NewMemory {
+        type_: MemoryType::Episodic,
+        scope: scope.to_string(),
+        title: None,
+        body: "反馈目标记忆正文。".into(),
+        confidence: 0.8,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+    };
+    let other = lt.add(mk_target("personal:other")).await.unwrap();
+    let team = lt.add(mk_target("team:eng")).await.unwrap();
+    let mine = lt.add(mk_target("personal:op")).await.unwrap();
+
+    // 1) personal:other 目标 → Err（owner 门拒绝——异主反馈不受理）
+    let refused = b.feedback(&other.id, "adopted", None).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("outside operator scope"),
+        "personal 异主目标须被 owner 门拒绝: {refused}"
+    );
+
+    // 2) team:eng 目标 → Ok（trusted-operator 放行）
+    b.feedback(&team.id, "rejected", None).await.unwrap();
+
+    // 3) personal:op 目标 → Ok（本主放行，带 query）
+    b.feedback(&mine.id, "adopted", Some("怎么部署 lingtai"))
+        .await
+        .unwrap();
+
+    // 落库回读：kind/actor/payload 三键（次序无关断言——at 同秒时 id 序
+    // 不保证调用序）
+    let evs = lt
+        .store
+        .list_events_by_kind(lingtai_core::EVENT_MEMORY_FEEDBACK, 10)
+        .await
+        .unwrap();
+    assert_eq!(evs.len(), 2, "owner 门拒的一条不落库");
+    for e in &evs {
+        assert_eq!(e.kind, lingtai_core::EVENT_MEMORY_FEEDBACK);
+        assert_eq!(e.actor, "agent", "MCP 面 actor 恒 agent: {e:?}");
+    }
+    let mine_ev = evs
+        .iter()
+        .find(|e| e.payload["memory_id"] == mine.id)
+        .expect("本主目标事件在场");
+    assert_eq!(mine_ev.payload["signal"], "adopted");
+    assert_eq!(mine_ev.payload["query"], "怎么部署 lingtai");
+    let team_ev = evs
+        .iter()
+        .find(|e| e.payload["memory_id"] == team.id)
+        .expect("team 目标事件在场");
+    assert_eq!(team_ev.payload["signal"], "rejected");
+    assert_eq!(
+        team_ev.payload["query"],
+        serde_json::Value::Null,
+        "缺省 query → null 键在场"
+    );
+
+    // 4) 目标缺失 → Err（not found——invalid_params，对 agent 是入参问题）
+    let missing = b.feedback("01NOPE", "adopted", None).await.unwrap_err();
+    assert!(
+        missing.to_string().contains("not found"),
+        "目标缺失须报 not found: {missing}"
+    );
+}

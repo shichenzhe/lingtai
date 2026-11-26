@@ -1608,3 +1608,55 @@ async fn rest_backend_propose_forwards_two_endpoints() {
 
     server.verify().await;
 }
+
+// ---- M52：feedback 中继（wiremock 契约锁定） ----
+
+/// RestBackend feedback 中继：POST `/api/feedback` ← body_json 精确三键
+/// `{"memory_id","signal","query"}`（Option→null，与 add 的精确匹配先例
+/// 一致——缺省 query 序列化为 null 键在场）；200 → Ok(())；404 → Err
+/// 消息含上游状态码。
+#[tokio::test]
+async fn rest_backend_feedback_forwards_endpoint() {
+    let server = MockServer::start().await;
+    // 200（体不消费——中继只看状态码，serve 端实际回 {"recorded":true}）
+    Mock::given(method("POST"))
+        .and(path("/api/feedback"))
+        .and(body_json(serde_json::json!({
+            "memory_id": "01TARGETX", "signal": "adopted", "query": null
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "recorded": true
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 404（目标缺失）→ Err 含状态码（不静默吞）
+    Mock::given(method("POST"))
+        .and(path("/api/feedback"))
+        .and(body_json(serde_json::json!({
+            "memory_id": "01NOPE", "signal": "adopted", "query": null
+        })))
+        .respond_with(
+            ResponseTemplate::new(404)
+                .set_body_json(serde_json::json!({"error": "memory 01NOPE not found"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    // 成功中继：缺省 query → null 键在场（精确体匹配已锁）
+    b.feedback("01TARGETX", "adopted", None).await.unwrap();
+
+    // 404 → Err 携带上游状态码
+    let err = b.feedback("01NOPE", "adopted", None).await.unwrap_err();
+    assert!(
+        err.to_string().contains("404"),
+        "错误应携带上游状态码: {err}"
+    );
+
+    server.verify().await;
+}

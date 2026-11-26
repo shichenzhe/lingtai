@@ -630,6 +630,30 @@ impl MemoryBackend for RestBackend {
             .context("decode deprecate-proposal response")
     }
 
+    /// （M52）反馈信号中继：POST `/api/feedback`，体 = `{"memory_id",
+    /// "signal", "query"}` 三键（Option→null 键在场——serve 端同 schema）。
+    /// 非 2xx 处置同 add（Err 消息携带上游状态码与响应体）；200 体不
+    /// 消费（中继只看状态码）。
+    async fn feedback(&self, memory_id: &str, signal: &str, query: Option<&str>) -> Result<()> {
+        let url = self
+            .base
+            .join("/api/feedback")
+            .context("join /api/feedback")?;
+        let resp = self
+            .http()
+            .post(url)
+            .json(&serde_json::json!({ "memory_id": memory_id, "signal": signal, "query": query }))
+            .send()
+            .await
+            .context("POST /api/feedback")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let (_, body) = read_err(resp).await;
+            bail!("POST /api/feedback failed: {status}: {body}");
+        }
+        Ok(())
+    }
+
     async fn capture(&self, ev: CaptureEvent) -> Result<()> {
         let url = self
             .base

@@ -2,9 +2,10 @@
 //!
 //! - [`MemoryBackend`] 是跨边界记忆契约：`DirectBackend`（direct.rs）直连 lingtai-core；
 //!   `RestBackend`（rest.rs）基于同一 trait 走 lingtai-serve 的 HTTP API。
-//! - [`MemServer`] 用 rmcp 把七个固定工具（`mem_search`/`mem_get`/`mem_add`/
+//! - [`MemServer`] 用 rmcp 把八个固定工具（`mem_search`/`mem_get`/`mem_add`/
 //!   `mem_capture`/`mem_source`——M31 起第五件，spec §A4-2；`mem_edit`/
-//!   `mem_deprecate`——M51 起提案两件）暴露为 MCP 工具；
+//!   `mem_deprecate`——M51 起提案两件；`mem_feedback`——M52 起检索反馈
+//!   信号）暴露为 MCP 工具；
 //!   工具名与参数名是跨任务契约，禁止变更。
 //! - 工具错误一律返回 `Err`（JSON-RPC error），不允许 panic；输入反序列化失败由
 //!   rmcp 层转 `invalid_params`。
@@ -498,6 +499,13 @@ pub trait MemoryBackend: Send + Sync {
     ) -> anyhow::Result<MemoryDto>;
     /// （M51）deprecate 提案：reason 兼提案 body；批准后目标置 conflict。
     async fn propose_deprecate(&self, target_id: &str, reason: &str) -> anyhow::Result<MemoryDto>;
+    /// （M52）检索反馈信号：events additive 落库（agent 高频反馈源）。
+    async fn feedback(
+        &self,
+        memory_id: &str,
+        signal: &str,
+        query: Option<&str>,
+    ) -> anyhow::Result<()>;
 }
 
 /// anyhow 错误 → MCP 错误：core 的校验错误（CoreError::Invalid）映射为 invalid_params
@@ -511,9 +519,10 @@ fn err_data(e: anyhow::Error) -> ErrorData {
     }
 }
 
-/// MCP 工具服务器：把 [`MemoryBackend`] 暴露为七个固定工具（M31 起含
-/// mem_source；M51 起含提案两件 mem_edit/mem_deprecate）。默认 scope 由
-/// `default_scope` 字段承担（mem_add 未传 scope 时在此回填）。
+/// MCP 工具服务器：把 [`MemoryBackend`] 暴露为八个固定工具（M31 起含
+/// mem_source；M51 起含提案两件 mem_edit/mem_deprecate；M52 起含
+/// mem_feedback）。默认 scope 由 `default_scope` 字段承担（mem_add 未传
+/// scope 时在此回填）。
 pub struct MemServer {
     pub backend: std::sync::Arc<dyn MemoryBackend>,
     pub default_scope: String,
@@ -590,6 +599,15 @@ struct MemEditParams {
 struct MemDeprecateParams {
     id: String,
     reason: String,
+}
+
+/// mem_feedback 入参（M52）：signal 二元枚举。
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct MemFeedbackParams {
+    memory_id: String,
+    signal: String,
+    #[serde(default)]
+    query: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -728,6 +746,23 @@ impl MemServer {
             .map_err(err_data)
     }
 
+    /// 反馈检索信号（M52）：adopted=该命中被采纳/rejected=无用。
+    #[tool(
+        name = "mem_feedback",
+        description = "Report whether a memory hit was useful for your task: signal \"adopted\" (you used/trusted it) or \"rejected\" (it was useless or wrong). Pass the original query when available — it powers retrieval-quality analytics. Input is the memory id from mem_search/mem_get. Returns \"ok\"."
+    )]
+    async fn mem_feedback(
+        &self,
+        params: Parameters<MemFeedbackParams>,
+    ) -> Result<String, ErrorData> {
+        let p = params.0;
+        self.backend
+            .feedback(&p.memory_id, &p.signal, p.query.as_deref())
+            .await
+            .map(|()| "ok".to_string())
+            .map_err(err_data)
+    }
+
     /// 采集事件；kind="transcript" 时 payload 须含 machine/project/session_id/agent/content。
     #[tool(
         name = "mem_capture",
@@ -761,7 +796,7 @@ impl ServerHandler for MemServer {
                 website_url: None,
             },
             instructions: Some(
-                "LingTai memory server: search, get, add, propose edits and deprecations (gated), capture events and trace memory sources back to transcripts.".into(),
+                "LingTai memory server: search, get, add, propose edits and deprecations (gated), capture events, trace memory sources back to transcripts, and report feedback on memory hits (adopted/rejected).".into(),
             ),
         }
     }
