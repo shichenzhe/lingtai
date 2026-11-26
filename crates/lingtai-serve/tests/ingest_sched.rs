@@ -26,6 +26,8 @@ fn test_state(dir: &std::path::Path) -> AppState {
         },
         governance: lingtai_serve::governance::GovernanceGate::default(),
         l0: lingtai_serve::l0::GenState::default(),
+        ldap: None,
+        ldap_verifier: None,
     }
 }
 

@@ -26,6 +26,8 @@ pub(crate) fn authed_test_app(dir: &Path, bootstrap_token: &str) -> (axum::Route
             backend,
             default_scope: "personal:default".into(),
         },
+        ldap: None,
+        ldap_verifier: None,
     };
     let ids = AuthIdentities::db_backed(Some(bootstrap_token.into()), Arc::clone(&lt));
     (build_router_with_identities(state, Some(ids)), lt)

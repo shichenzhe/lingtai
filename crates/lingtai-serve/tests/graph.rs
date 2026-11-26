@@ -80,6 +80,8 @@ fn graph_state(dir: &Path) -> AppState {
             backend,
             default_scope: "personal:default".into(),
         },
+        ldap: None,
+        ldap_verifier: None,
     }
 }
 

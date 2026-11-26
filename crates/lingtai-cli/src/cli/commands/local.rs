@@ -181,6 +181,8 @@ mod tests {
                 backend: Arc::new(DirectBackend::with_defaults(lt)),
                 default_scope: "personal:default".into(),
             },
+            ldap: None,
+            ldap_verifier: None,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -229,6 +231,8 @@ mod tests {
                 backend,
                 default_scope: "personal:default".into(),
             },
+            ldap: None,
+            ldap_verifier: None,
         };
         // db_backed 与 AppState 共享同一 Arc<Lingtai>——建号后即时可解析
         let ids_arc = Arc::clone(&state.lt);
@@ -539,6 +543,8 @@ mod tests {
                 backend,
                 default_scope: "personal:accept".into(),
             },
+            ldap: None,
+            ldap_verifier: None,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -668,6 +674,8 @@ mod tests {
                     backend: Arc::new(DirectBackend::with_defaults(lt)),
                     default_scope: "personal:default".into(),
                 },
+                ldap: None,
+                ldap_verifier: None,
             },
             Some("tok-gw-single".into()),
         );

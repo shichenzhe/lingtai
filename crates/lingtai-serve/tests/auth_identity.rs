@@ -69,6 +69,8 @@ fn test_state(dir: &Path) -> AppState {
             backend,
             default_scope: "personal:hjx".into(),
         },
+        ldap: None,
+        ldap_verifier: None,
     }
 }
 

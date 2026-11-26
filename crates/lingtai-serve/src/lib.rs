@@ -18,6 +18,7 @@ pub mod dream_sched;
 pub mod governance;
 pub mod ingest_sched;
 pub mod l0;
+pub mod ldap;
 pub mod ui;
 
 use std::path::PathBuf;
@@ -915,13 +916,21 @@ impl DreamCfg {
 /// 组装态：core 门面 + MCP 工具服务器（DirectBackend 直连）+ 写入门禁
 /// （M12：`[governance] require_approval` 编译后的匹配器；缺省空门 =
 /// 恒 false 直通，见 [`governance`]）+ 生成物运行态（M13-TB：`[gen]`
-/// 装配产物，`/api/l0` 消费，见 [`l0::GenState`]）。字段名 `l0`（非
-/// `gen`——Rust 2024 保留字）。
+/// 装配产物，`/api/l0` 消费，见 [`l0::GenState`]）+ LDAP 验证器（M50
+/// Task 3：`[auth.ldap]` 装配产物，Task 4 认证管道消费，见
+/// [`ldap`]）。字段名 `l0`（非 `gen`——Rust 2024 保留字）。
 pub struct AppState {
     pub lt: Arc<Lingtai>,
     pub mcp: MemServer,
     pub governance: governance::GovernanceGate,
     pub l0: l0::GenState,
+    /// LDAP 身份源配置快照（M50 Task 3；`None` = `[auth.ldap]` 未配，
+    /// 现状零漂移）。生产由 `run()` 从 `ServeConfig` 装填。
+    pub ldap: Option<LdapCfg>,
+    /// LDAP 验证器（M50 Task 3：生产 = [`ldap::Ldap3Verifier`]，`run()`
+    /// 构造；测试注入口子——Task 4 认证管道单测填
+    /// [`ldap::MockVerifier`]）。`None` = 未配 `[auth.ldap]`。
+    pub ldap_verifier: Option<Arc<dyn ldap::LdapVerifier>>,
 }
 
 impl Clone for AppState {
@@ -934,6 +943,8 @@ impl Clone for AppState {
             },
             governance: self.governance.clone(),
             l0: self.l0.clone(),
+            ldap: self.ldap.clone(),
+            ldap_verifier: self.ldap_verifier.clone(),
         }
     }
 }
@@ -1076,9 +1087,10 @@ fn valid_auth_token_charset(t: &str) -> bool {
 ///    地址是最糟状态，不得静默当关闭处理）；
 /// 2. `dn_template` 与 service 形态键（`service_dn`/`service_password`/
 ///    `user_base`/`user_filter` 任一）同配——直绑与搜索两形态二选一；
-/// 3. service 形态键在场但缺 `user_base` 或 `user_filter`（搜索四键
-///    同进同出——缺基 DN 或过滤器无法定位用户 DN）；
-/// 4. `ldaps://` 且 `starttls = true`（ldaps 连接建立时已完成 TLS
+/// 3. service 形态键在场但缺 `user_base` 或 `user_filter`（两者是搜索
+///    定位用户 DN 的必备键；service_dn/service_password 可缺省——匿名
+///    bind/search 形态有意允许，小修①，M50 Task 3）；
+/// 4. `ldaps://`（大小写不敏感，小修②）且 `starttls = true`（ldaps 连接建立时已完成 TLS
 ///    封装，再发 STARTTLS 属双重封装冗余且多数服务器将拒）。
 fn validate_ldap(cfg: &LdapCfg) -> Result<(), String> {
     if cfg.url.is_empty() {
@@ -1108,15 +1120,24 @@ fn validate_ldap(cfg: &LdapCfg) -> Result<(), String> {
             .map(|(key, _)| *key)
             .collect();
         if !missing.is_empty() {
+            // 小修①（M50 Task 3 审查带下）：只强制 user_base/user_filter
+            // （搜索定位用户 DN 的必备键）；service_dn/service_password
+            // 可缺省——匿名搜索形态有意允许（user_base + filter 无
+            // service_dn 可跑匿名 search、service_dn 无 password 可匿名
+            // 服务 bind，两键配则同配）。文案不再称 service 四键
+            // 「同进同出/缺一不可」。
             return Err(format!(
-                "[auth.ldap] service 搜索形态不完整（缺 {missing:?}）：\
-                 service_dn/service_password/user_base/user_filter 四键\
-                 同进同出——service 形态按 user_base + user_filter 定位\
-                 用户 DN，缺一不可；请补齐后重启"
+                "[auth.ldap] service 搜索形态缺 {missing:?}：\
+                 user_base 与 user_filter 是搜索定位用户 DN 的必备键，\
+                 两者不可缺；service_dn/service_password 可缺省（匿名\
+                 bind/search 形态，两键需同配为服务账号）；请补齐后重启"
             ));
         }
     }
-    if cfg.url.starts_with("ldaps://") && cfg.starttls {
+    if cfg.url.to_ascii_lowercase().starts_with("ldaps://") && cfg.starttls {
+        // 小修②（M50 Task 3 审查带下）：scheme 判断大小写不敏感——
+        // RFC 3986 scheme 大小写不敏感，`LDAPS://` 此前逃逸本条校验
+        //（ldap3/url 解析侧 scheme 归一小写，校验侧同口径）
         return Err(
             "[auth.ldap] url 为 ldaps:// 且 starttls = true：ldaps 在连接\
              建立时已完成 TLS 封装，再发 STARTTLS 属双重封装冗余（多数\
@@ -1782,6 +1803,17 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
         default_scope.clone(),
         dream_owner(&cfg),
     ));
+    // M50 Task 3：[auth.ldap] 验证器装配——配置已过 validate_ldap 四条
+    //（effective_auth_identities 于上方先行，未过即启动报错），这里
+    // 构造生产 ldap3 验证器挂 AppState（Task 4 认证管道消费；测试经
+    // ldap_verifier 字段注入 Mock）。未配段 = 双 None，现状零漂移。
+    let (ldap_cfg, ldap_verifier) = match cfg.auth.as_ref().and_then(|a| a.ldap.as_ref()) {
+        Some(ldap) => (
+            Some(ldap.clone()),
+            Some(Arc::new(ldap::Ldap3Verifier::new(ldap)?) as Arc<dyn ldap::LdapVerifier>),
+        ),
+        None => (None, None),
+    };
     let state = AppState {
         lt,
         governance,
@@ -1790,6 +1822,8 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
             backend,
             default_scope,
         },
+        ldap: ldap_cfg,
+        ldap_verifier,
     };
     // M49(spec §1)：三调度器归调度器持有者(all/worker)；api 副本零后台
     // 任务(真·无状态,dream/ingest/backup 全收口 worker)
@@ -3179,6 +3213,8 @@ mod tests {
                     backend,
                     default_scope: "personal:default".into(),
                 },
+                ldap: None,
+                ldap_verifier: None,
             });
             let resp = app
                 .oneshot(
@@ -3457,6 +3493,71 @@ mod tests {
         assert!(
             validate_ldap(&ldap_of(
                 "[auth.ldap]\nurl = \"ldap://ldap.example.com\"\nstarttls = true\n\
+             dn_template = \"uid={login},dc=example,dc=com\"\n",
+            ))
+            .is_ok()
+        );
+    }
+
+    /// 小修①（M50 Task 3 审查带下，裁定已定）：第③条如实化——只强制
+    /// `user_base`/`user_filter`（搜索定位用户 DN 的必备键）；匿名搜索
+    /// 形态有意允许：`user_base` + `user_filter` 无 `service_dn` 可跑
+    /// 匿名 search、`service_dn` 无 `service_password` 可匿名服务 bind
+    /// （两键配则同配）。报错文案不再宣称 service 四键「同进同出/
+    /// 缺一不可」。
+    #[test]
+    fn validate_ldap_allows_anonymous_search_forms() {
+        // 匿名 search：user_base + user_filter，无 service_dn/password
+        assert!(
+            validate_ldap(&ldap_of(
+                "[auth.ldap]\nurl = \"ldap://ldap.example.com\"\n\
+                 user_base = \"ou=people,dc=example,dc=com\"\n\
+                 user_filter = \"(uid={login})\"\n",
+            ))
+            .is_ok(),
+            "匿名 search 形态有意允许"
+        );
+        // 匿名服务 bind：service_dn 无 service_password
+        assert!(
+            validate_ldap(&ldap_of(
+                "[auth.ldap]\nurl = \"ldap://ldap.example.com\"\n\
+                 service_dn = \"cn=lingtai,ou=apps,dc=example,dc=com\"\n\
+                 user_base = \"ou=people,dc=example,dc=com\"\n\
+                 user_filter = \"(uid={login})\"\n",
+            ))
+            .is_ok(),
+            "service_dn 无 password 可匿名服务 bind"
+        );
+        // 缺 user_base 的报错如实：指名必备键，不再称 service 四键
+        // 「同进同出/缺一不可」
+        let err = validate_ldap(&ldap_of(
+            "[auth.ldap]\nurl = \"ldap://ldap.example.com\"\n\
+             service_dn = \"cn=lingtai,ou=apps,dc=example,dc=com\"\n\
+             user_filter = \"(uid={login})\"\n",
+        ))
+        .unwrap_err();
+        assert!(err.contains("user_base"), "报错指名缺失键：{err}");
+        assert!(
+            !err.contains("同进同出") && !err.contains("缺一不可"),
+            "不再误称 service 四键缺一不可：{err}"
+        );
+    }
+
+    /// 小修②（M50 Task 3 审查带下）：`ldaps://` 前缀判断大小写不敏感
+    /// ——URL scheme 按 RFC 3986 大小写不敏感，`LDAPS://` 此前逃逸
+    /// 第④条校验（ldap3/url 解析侧 scheme 归一小写，校验侧须同口径）。
+    #[test]
+    fn validate_ldap_ldaps_check_is_case_insensitive() {
+        let err = validate_ldap(&ldap_of(
+            "[auth.ldap]\nurl = \"LDAPS://ldap.example.com:636\"\nstarttls = true\n\
+             dn_template = \"uid={login},dc=example,dc=com\"\n",
+        ))
+        .unwrap_err();
+        assert!(err.contains("ldaps"), "④ 大写 scheme 同拒：{err}");
+        // 对照：大写 LDAPS 不开 starttls 合法
+        assert!(
+            validate_ldap(&ldap_of(
+                "[auth.ldap]\nurl = \"LDAPS://ldap.example.com:636\"\n\
              dn_template = \"uid={login},dc=example,dc=com\"\n",
             ))
             .is_ok()

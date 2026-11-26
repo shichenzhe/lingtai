@@ -70,6 +70,8 @@ fn test_state(dir: &Path) -> AppState {
             backend,
             default_scope: "personal:hjx".into(),
         },
+        ldap: None,
+        ldap_verifier: None,
     }
 }
 
@@ -1583,6 +1585,8 @@ fn ui_state(dir: &Path) -> (Arc<Lingtai>, axum::Router) {
             backend,
             default_scope: "personal:hjx".into(),
         },
+        ldap: None,
+        ldap_verifier: None,
     });
     (lt, app)
 }
@@ -2304,6 +2308,8 @@ fn state_with_embedder(dir: &Path, embedder: Option<Embedder>) -> (Arc<Lingtai>,
             backend,
             default_scope: "personal:hjx".into(),
         },
+        ldap: None,
+        ldap_verifier: None,
     });
     (lt, app)
 }
@@ -3133,6 +3139,8 @@ async fn patch_and_status_guard_archived_atomically() {
             backend,
             default_scope: "personal:hjx".into(),
         },
+        ldap: None,
+        ldap_verifier: None,
     });
 
     let resp = post_json(
@@ -4724,6 +4732,8 @@ async fn search_graph_hits_wire_three_states() {
             backend,
             default_scope: "personal:hjx".into(),
         },
+        ldap: None,
+        ldap_verifier: None,
     });
 
     // 态一：disabled（缺省）——图在库中键也不出现（响应形状零漂移）
@@ -4878,6 +4888,8 @@ async fn search_graph_hits_storage_error_fails_open() {
             backend,
             default_scope: "personal:hjx".into(),
         },
+        ldap: None,
+        ldap_verifier: None,
     });
 
     // 对照组：库完好时键在场（锚定 setup 真出块）

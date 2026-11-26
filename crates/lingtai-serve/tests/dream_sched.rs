@@ -32,6 +32,8 @@ fn test_state_with_dims(dir: &std::path::Path, dims: usize) -> AppState {
             backend,
             default_scope: "personal:default".into(),
         },
+        ldap: None,
+        ldap_verifier: None,
     }
 }
 

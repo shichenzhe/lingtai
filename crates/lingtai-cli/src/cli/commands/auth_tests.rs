@@ -46,6 +46,8 @@ fn spawn_authed_serve(rt: &tokio::runtime::Runtime, data: &Path) -> String {
                     backend,
                     default_scope: "personal:default".into(),
                 },
+                ldap: None,
+                ldap_verifier: None,
             },
             Some(TOK.into()),
         );
