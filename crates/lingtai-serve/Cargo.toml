@@ -27,6 +27,10 @@ form_urlencoded = "1.2"
 # hex 查表（R-M15-1：明文永不落库）
 rand.workspace = true
 sha2.workspace = true
+# M50 Task 3：LdapVerifier 抽象（async trait）+ ldap3 生产实现
+# （rustls 栈；feature 裁定见根 Cargo.toml 注释）
+async-trait.workspace = true
+ldap3.workspace = true
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

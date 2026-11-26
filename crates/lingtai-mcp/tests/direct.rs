@@ -1373,13 +1373,44 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         )
         .await
     }
-    async fn set_user_token_hash(&self, username: &str, token_hash: &str) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::set_user_token_hash(
+    async fn reset_user_token(&self, username: &str, token_hash: &str) -> anyhow::Result<()> {
+        lingtai_core::backend::StoreBackend::reset_user_token(
             self.inner.as_ref(),
             username,
             token_hash,
         )
         .await
+    }
+    // M50：trait 扩口（编译期强制补齐）——转发即可
+    async fn issue_token(
+        &self,
+        username: &str,
+        token_hash: &str,
+        label: &str,
+    ) -> anyhow::Result<i64> {
+        lingtai_core::backend::StoreBackend::issue_token(
+            self.inner.as_ref(),
+            username,
+            token_hash,
+            label,
+        )
+        .await
+    }
+    async fn list_tokens(
+        &self,
+        username: &str,
+    ) -> anyhow::Result<Vec<lingtai_core::backend::TokenRecord>> {
+        lingtai_core::backend::StoreBackend::list_tokens(self.inner.as_ref(), username).await
+    }
+    async fn revoke_token(&self, username: &str, id: i64) -> anyhow::Result<u64> {
+        lingtai_core::backend::StoreBackend::revoke_token(self.inner.as_ref(), username, id).await
+    }
+    async fn revoke_all_tokens(&self, username: &str) -> anyhow::Result<u64> {
+        lingtai_core::backend::StoreBackend::revoke_all_tokens(self.inner.as_ref(), username).await
+    }
+    async fn set_user_admin(&self, username: &str, is_admin: bool) -> anyhow::Result<bool> {
+        lingtai_core::backend::StoreBackend::set_user_admin(self.inner.as_ref(), username, is_admin)
+            .await
     }
     async fn set_user_disabled(&self, username: &str, disabled: bool) -> anyhow::Result<()> {
         lingtai_core::backend::StoreBackend::set_user_disabled(

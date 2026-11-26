@@ -547,7 +547,8 @@ pub struct Event {
 /// `users` 行（M15，spec §12.11-1，v8 表）——**不含 `token_hash`**：管理面
 /// （列表/详情）与认证查询的返回都只消费身份与状态字段；hash 是凭证等价物
 /// （高熵 token 的 sha256），除认证等值匹配外不向任何调用方外泄（R-M15-1：
-/// 明文 token 永不落库，hash 也不出门）。
+/// 明文 token 永不落库，hash 也不出门）。M50（v16）起 hash 迁 `user_tokens`
+/// 多 token 表（见 [`TokenRecord`]），本结构不含 hash 的口径不变。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserRecord {
     /// 用户名（主键；白名单 `^[a-z0-9][a-z0-9_-]{0,31}$` 在 serve 写入面收口）。
@@ -558,6 +559,20 @@ pub struct UserRecord {
     pub created_at: String,
     /// RFC3339 软禁用时间（None = 启用中；禁用即认证失效）。
     pub disabled_at: Option<String>,
+}
+
+/// `user_tokens` 行（M50，spec §2，v16 表）——**不含 `token_hash`**（沿
+/// [`UserRecord`] 同口径：hash 是凭证机密面，列表/管理面永不外泄；结构体
+/// 没有 hash 字段 = 编译期锁死泄漏面）。id 是吊销的定向键。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenRecord {
+    /// 行 id（SQLite `INTEGER PRIMARY KEY` / PG `BIGSERIAL`；两后端 i64 同形）。
+    pub id: i64,
+    /// 令牌标签（人读用途面：LDAP 登录带 label、CLI 缺省 `hostname -s`；
+    /// 固定形态：迁移行 `"migrated"`、reset 行 `"reset"`、建号行 `"created"`）。
+    pub label: String,
+    /// RFC3339 签发时间。
+    pub created_at: String,
 }
 
 /// M14 替换三态（spec §12.10-1，R-M14-1）：同 (machine, session_id)
@@ -1497,10 +1512,12 @@ pub trait StoreBackend: Send + Sync {
     async fn delete_project_team(&self, project: &str) -> anyhow::Result<()>;
 
     // ---- M15（spec §12.11-3）：users 表 DAO（账号入库；两后端同形） ----
+    // ---- M50（spec §2，v16）：token 面迁 user_tokens 多 token 表 ----
 
-    /// token_hash 等值查用户（认证路径）：`disabled_at IS NULL` 过滤——
-    /// 禁用即凭证失效；未命中（含禁用行）→ `None`。hash 是 sha256(token)
-    /// hex，调用方（serve 中间件）对呈递 token 现算后查表。
+    /// token_hash 等值查用户（认证路径）：v16 起 `user_tokens` 等值查 JOIN
+    /// `users`（`disabled_at IS NULL` 过滤——禁用即该用户**全部** token 齐失效，
+    /// 多 token 下语义自然升级）；未命中（含禁用行）→ `None`。hash 是
+    /// sha256(token) hex，调用方（serve 中间件）对呈递 token 现算后查表。
     async fn find_user_by_token_hash(&self, token_hash: &str)
     -> anyhow::Result<Option<UserRecord>>;
 
@@ -1511,8 +1528,10 @@ pub trait StoreBackend: Send + Sync {
     /// `COLLATE "C"` 与 SQLite BINARY 序对齐，`list_acl` 同先例）。
     async fn list_users(&self) -> anyhow::Result<Vec<UserRecord>>;
 
-    /// 建用户（username 主键、token_hash 唯一索引兜底）；username 白名单
-    /// 与 token 形态校验在 serve 写入面收口（API 是唯一写者）。
+    /// 建用户（username 主键兜底）+ 首枚令牌（label=`"created"`，同事务/同锁
+    /// 原子）；token_hash 唯一索引兜底——重复由调用方前置 get_user 判 409，
+    /// 库级约束为并发兜底。username 白名单与 token 形态校验在 serve 写入面
+    /// 收口（API 是唯一写者）。
     async fn create_user(
         &self,
         username: &str,
@@ -1520,9 +1539,42 @@ pub trait StoreBackend: Send + Sync {
         is_admin: bool,
     ) -> anyhow::Result<()>;
 
-    /// 重置 token hash（旧凭证即失效——等值查询换新 hash）；用户不存在 →
-    /// `CoreError::NotFound`（REST 404）。
-    async fn set_user_token_hash(&self, username: &str, token_hash: &str) -> anyhow::Result<()>;
+    /// 签发一枚令牌（M50，spec §2）：hash 入 `user_tokens`（明文 token 永不
+    /// 落库，R-M15-1 沿袭）；用户不存在 → `CoreError::NotFound`（REST 404）。
+    /// 返回新行 id（吊销的定向键）。
+    async fn issue_token(
+        &self,
+        username: &str,
+        token_hash: &str,
+        label: &str,
+    ) -> anyhow::Result<i64>;
+
+    /// 用户令牌列表（M50）：按 id 升序（确定性，两后端同形——签发序）；
+    /// [`TokenRecord`] 不含 hash。用户不存在 → 空集（404 由调用方前置
+    /// get_user 区分，list_users 同口径）。
+    async fn list_tokens(&self, username: &str) -> anyhow::Result<Vec<TokenRecord>>;
+
+    /// 吊销一枚令牌（M50）：`DELETE ... WHERE username AND id`——username
+    /// 定域（不可跨用户吊销他人令牌）；返回删除行数（幂等：行不存在再删
+    /// = 0，REST 204 对称 teams DELETE 先例）。
+    async fn revoke_token(&self, username: &str, id: i64) -> anyhow::Result<u64>;
+
+    /// 吊销用户全部令牌（M50）：返回删除行数（无令牌/用户不存在 → 0，
+    /// 空集语义；reset_user_token 内部复用）。
+    async fn revoke_all_tokens(&self, username: &str) -> anyhow::Result<u64>;
+
+    /// 重置 token（M50，R-M50-I2：替代 v15 的单列 set_user_token_hash——
+    /// trait 面已移除）：吊销全部旧令牌 + **同锁/同事务**签发一枚
+    /// label=`"reset"` 的新令牌（「重置 = 核弹」心智在多 token 下保持）；
+    /// 用户不存在 → `CoreError::NotFound`（REST 404）。
+    async fn reset_user_token(&self, username: &str, token_hash: &str) -> anyhow::Result<()>;
+
+    /// 升降超管位（M50）：单语句条件 UPDATE——**降级（false）需存在其他
+    /// 超管行**（最后超管锁死，R-M15-4 同族；判定与写入同语句，
+    /// [`StoreBackend::disable_user_guard_last_admin`] 同房式），升级恒放行；
+    /// 返回是否生效（false = 锁死拒绝或行不存在，调用方以前置
+    /// [`StoreBackend::get_user`] 区分 404 与 409）。
+    async fn set_user_admin(&self, username: &str, is_admin: bool) -> anyhow::Result<bool>;
 
     /// 软禁用/启用（`disabled=true` 落当前时间戳；false 置 NULL）；用户
     /// 不存在 → `CoreError::NotFound`。**最后超管锁死保护**：disable 走
@@ -1530,8 +1582,9 @@ pub trait StoreBackend: Send + Sync {
     /// R-M15-4）；本方法保留给 enable（恢复路径恒放行）与测试往返。
     async fn set_user_disabled(&self, username: &str, disabled: bool) -> anyhow::Result<()>;
 
-    /// 物理删用户行 + **级联清理** `scope_acl` 同名 `user` 行（同事务/同锁
-    /// 原子完成）；memories/events 软数据不动（R-M15-5）。返回 users 行删除
+    /// 物理删用户行 + **级联清理** `user_tokens` 与 `scope_acl` 同名行
+    /// （v16 起令牌行先行清理——FK 顺序保证；同事务/同锁原子完成）；
+    /// memories/events 软数据不动（R-M15-5）。返回 users 行删除
     /// 数（0 = 用户不存在 → `CoreError::NotFound`）。
     async fn delete_user_cascade(&self, username: &str) -> anyhow::Result<u64>;
 
@@ -1553,8 +1606,11 @@ pub trait StoreBackend: Send + Sync {
     /// 行并发则行锁串行化，后到者重估谓词失败。
     async fn disable_user_guard_last_admin(&self, username: &str) -> anyhow::Result<bool>;
 
-    /// 锁死保护版级联删除（同上单语句条件 DELETE + 同事务/同锁的
-    /// `scope_acl` 级联清理；true = 已删除，false = 锁死或行已消失）。
+    /// 锁死保护版级联删除（同上 guard 谓词；v16 起因 user_tokens FK 要求
+    /// 子行先行，单语句条件删除改为**行锁/同锁前置判定** + 同事务/同锁的
+    /// `user_tokens`/`scope_acl` 级联清理 + users 删——同目标行串行化，
+    /// 跨行计数窗与 disable 版同性质；true = 已删除，false = 锁死或行
+    /// 已消失）。
     async fn delete_user_cascade_guard_last_admin(&self, username: &str) -> anyhow::Result<bool>;
 
     // ---- M21（spec §12.17，R-M21-1/5/6）：memory_edges DAO ----

@@ -16,7 +16,9 @@
 | `server.bind` | `0.0.0.0:8420` | 监听 |
 | `server.auth_token` | 无 | bootstrap 超管（可选；users 表多用户的管理通道） |
 | `server.role` | `all` | 集群角色：`all`（缺省，零漂移）/ `api`（无状态读扩容副本——不持守卫锁、不 spawn 调度器）/ `worker`（调度器持有者，行为同 all）；`LINGTAI_ROLE` env 覆盖（env > toml；未设/空串不覆盖，未知值启动报错）；集群角色仅 PG，`api` 拒绝 `bm25_backend="tantivy"`。见 [docs/deployment.md](deployment.md) §7 形态 C |
-| `[auth]`（任意形态，含空段） | — | **已移除**：出现即启动报错附迁移指引；账号走 users 表 |
+| `[auth]`（tokens/admins 等旧键） | — | **已移除（M15）**：TOML **解析层**即拒、报错指名键；账号走 users 表 |
+| `[auth]` 空段（无 ldap 子键） | — | **已移除（M15）**：唯一能走到启动检查的形态——启动报错附迁移指引 |
+| `[auth.ldap]` | 段缺失 = 关（零漂移） | **LDAP 身份源（M50）**——键表见下；绑定形态二选一 |
 
 最小定制示例（完整注释字典见冻结的 `config.example.toml`——该文件零生效键）：
 
@@ -26,6 +28,32 @@ bind = "0.0.0.0:8420"
 # auth_token = "<长随机串>"   # Token 鉴权：缺省不写 = 关闭；写入非空值 = 开启（bootstrap 超管通道）
 #                             # 生成建议 openssl rand -hex 32；多用户账号由超管经 POST /api/users 建号入库
 ```
+
+### 1a. LDAP 身份源（[auth.ldap]，M50）
+
+整段可选——段缺失 = LDAP 登录能力关闭、既有行为逐字节不变（零漂移：`/api/auth/login` 恒 404；`/login` 保持提示页，POST 无凭证落既有 401、带有效凭证 404）。`[auth]` 段内仅 `ldap` 子键合法（其余键 TOML 解析层即拒）。示例文件整段保持注释形态（零生效键铁则）。绑定形态二选一：**直绑**（只配 `dn_template`）或**搜索**（`user_base`+`user_filter` 必备，服务账号可选）。
+
+| 节.键 | 缺省 | 说明 |
+|---|---|---|
+| `auth.ldap.url` | `""`（空串） | LDAP 服务器 `ldap://host:389` 或 `ldaps://host:636`（连接即 TLS）；段在场而 url 空启动报错（规则 1） |
+| `auth.ldap.starttls` | false | 明文端口上协商 STARTTLS；与 `ldaps://` 互斥（规则 4） |
+| `auth.ldap.timeout_secs` | 5 | 连接/绑定/搜索超时秒（每登录新建连接，无池化） |
+| `auth.ldap.dn_template` | 无 | 直绑形态：用户 DN 模板，`{login}` 占位（如 `uid={login},ou=people,dc=example,dc=com`）——免服务账号 |
+| `auth.ldap.service_dn` | 无 | 搜索形态：预绑定的服务账号 DN；无 `service_password` 合法（匿名服务 bind），配置时与之间配 |
+| `auth.ldap.service_password` | 无 | 服务账号密码；在场而无 `service_dn` 启动报错（规则 6——孤儿键属配置残迹） |
+| `auth.ldap.user_base` | 无 | 用户搜索基 DN（搜索形态必备，规则 3） |
+| `auth.ldap.user_filter` | 无 | 用户搜索过滤器，`{login}` 占位，如 `(&(objectClass=person)(uid={login}))`（搜索形态必备，规则 3） |
+
+**启动校验六条（fail-fast——配置错误不得静默；空串 `auth_token` 先例）**：
+
+1. 段在场而 `url` 空 → 报错（配了段却没给服务器地址是最糟状态，不得静默当关闭）；
+2. `dn_template` 与 service 形态键（`service_dn`/`service_password`/`user_base`/`user_filter` 任一）同配 → 报错（直绑与搜索二选一）；
+3. service 形态缺 `user_base` 或 `user_filter` → 报错（两者是定位用户 DN 的必备键；`service_dn`/`service_password` 可缺省——匿名 bind/search 形态有意允许）；
+4. `ldaps://`（大小写不敏感）+ `starttls = true` → 报错（双重 TLS 封装，多数服务器将拒）；
+5. 绑定形态一个都没配（只配 `url`）→ 报错（无从定位用户 DN——每次登录恒 Unreachable，启动即拒优于运行期排障）；
+6. 孤儿 `service_password`（无 `service_dn`）→ 报错（密码只与服务账号 DN 成对使用）。
+
+LDAP 登录行为（管道/JIT/多 token）见 [docs/architecture.md](architecture.md) §5；登录三面见 [docs/api.md](api.md)。
 
 ## 2. 存储（[storage] / [storage.postgres] / [storage.graph]）
 

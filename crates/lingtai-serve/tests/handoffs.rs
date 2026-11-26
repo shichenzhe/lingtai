@@ -504,6 +504,8 @@ async fn handoff_trust_mode_no_auth() {
             backend: Arc::new(DirectBackend::with_defaults(Arc::clone(&lt))),
             default_scope: "personal:default".into(),
         },
+        ldap: None,
+        ldap_verifier: None,
     };
     let no_auth = build_router(state);
 

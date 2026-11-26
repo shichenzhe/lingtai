@@ -243,7 +243,8 @@ impl Settings {
 
 /// 敏感值脱敏（M8-T2，[client] auth_token）：尾 4 位保留（核对用），
 /// 其余打码；长度 ≤4 全打码（短值尾 4 位即全值，不得露明文）。
-fn mask_secret(v: &str) -> String {
+/// M50 Task 8 起 login 确认行同源复用（token=…<尾4位> 展示口径一致）。
+pub(crate) fn mask_secret(v: &str) -> String {
     let chars: Vec<char> = v.trim().chars().collect();
     if chars.len() > 4 {
         let tail: String = chars[chars.len() - 4..].iter().collect();

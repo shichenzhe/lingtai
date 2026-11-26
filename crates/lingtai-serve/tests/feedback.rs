@@ -347,6 +347,9 @@ async fn no_auth_actor_falls_back_to_header() {
             backend,
             default_scope: "personal:default".into(),
         },
+        // M50 AppState 新增字段（[auth.ldap] 未配 = None，现状零漂移）
+        ldap: None,
+        ldap_verifier: None,
     };
     let app = build_router(state);
 

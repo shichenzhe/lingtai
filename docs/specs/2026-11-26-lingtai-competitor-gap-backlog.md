@@ -12,7 +12,7 @@
 
 ## 已立项
 
-**M50 LDAP 认证 + 多 token**（原 GAP-4「SSO/SCIM」的落地形态）——spec 已写：`docs/specs/2026-11-26-lingtai-m50-ldap-auth-design.md`（用户裁定：三面全做 / 多 token 并存 v16 / 超管在后台 `/users` 页由默认管理员分配；LDAP 组映射、SCIM、OIDC/SAML 为否决/递延项）。待建 `m50-ldap-auth` 分支实施。
+**M50 LDAP 认证 + 多 token**（原 GAP-4「SSO/SCIM」的落地形态）——spec：`docs/specs/2026-11-26-lingtai-m50-ldap-auth-design.md`（用户裁定：三面全做 / 多 token 并存 v16 / 超管在后台 `/users` 页由默认管理员分配；LDAP 组映射、SCIM、OIDC/SAML 为否决/递延项）。**已合并 main**（2026-11-26，分支 `m50-ldap-auth`：login 管道三面 + JIT 建号 + v16 user_tokens + PATCH is_admin + 令牌子页 + `[auth.ldap]` 校验六条 + openldap 容器矩阵 + 文档滚动；test-all 四段全绿）。
 
 ---
 
@@ -28,7 +28,7 @@
 
 ### GAP-2 Agent 自编辑记忆（MCP 面补 update/deprecate）
 
-> **已领取**：M51 · 分支 `m51-agent-self-edit`（2026-11-26 领取；spec：`docs/specs/2026-11-26-lingtai-m51-agent-self-edit-design.md`）
+> **已领取并完成**：M51 · 分支 `m51-agent-self-edit`（2026-11-26 领取并合并 main；spec：`docs/specs/2026-11-26-lingtai-m51-agent-self-edit-design.md`）
 
 - **业界背景**：Claude 官方 memory tool 六命令（view/create/str_replace/insert/delete/rename，客户端本地文件）；Letta self-editing memory（核心范式）；OpenMemory MCP 有 `delete_all_memories`；mem0 MCP 有 get/update/delete——**让 Agent 自己治理记忆**是共识能力。
 - **灵台现状（已核实）**：MCP 五工具 add-only（mem_search/mem_get/mem_add/mem_capture/mem_source）——Agent 只能堆积不能整理；REST PATCH 与 status 裁决是 admin+ 门槛，Agent 够不着。
@@ -38,7 +38,7 @@
 
 ### GAP-3 在线反馈信号 + 使用分析
 
-> **已领取**：M52 · 分支 `m52-feedback-signals`（2026-11-26 领取；spec：`docs/specs/2026-11-26-lingtai-m52-feedback-signals-design.md`）
+> **已领取并完成**：M52 · 分支 `m52-feedback-signals`（2026-11-26 领取并合并 main；spec：`docs/specs/2026-11-26-lingtai-m52-feedback-signals-design.md`）
 
 - **业界背景**：Mem0 有 feedback 机制参与排序与 decay；Cognee Cloud 有 **memory coverage**（按 agent 提问给记忆覆盖打分、找缺口）+ analytics/activity 页；Mem0/Letta ADE/Zep 全有 dashboard 分析。灵台调研七家中六家有分析面。
 - **灵台现状（已核实）**：检索质量闭环**零用户信号**——REST 面无任何反馈端点（grep 无 feedback 命中）；`/api/stats` 五键冻结无下钻（自家远期已列「stats UI 下钻」）；eval 是离线 harness（自起临时 serve 不碰真库），线上无 telemetry。
@@ -133,8 +133,8 @@
 
 ### SEC-4 `?token=` 的日志面收口
 
-- **隐患**：`?token=` 是浏览器登录官方姿势，query string 落**服务端 access log + 形态 C nginx 日志**（nginx 缺省完整记 query——灵台自带部署样例就会把超管 token 记进日志文件）；浏览器历史/书签同面。redirect 剥参只救地址栏救不了日志。M50 表单登录落地后**人类**自然弃用此姿势（额外安全红利），但程序化/ bookmarked 用法仍在。
-- **落点线索**：`environments/cluster/` nginx 样例加日志脱敏（`map $args` 或 log_format 规避 `token=` 值）；deployment 文档明示该面与缓解；M50 后 README/登录页引导人类走 `/login`。
+- **隐患**：`?token=` 是浏览器登录官方姿势，query string 落**服务端 access log + 形态 C nginx 日志**（nginx 缺省完整记 query——灵台自带部署样例就会把超管 token 记进日志文件）；浏览器历史/书签同面。redirect 剥参只救地址栏救不了日志。**M50 表单登录已落地**（2026-11-26：`/login` 表单 + CLI `lingtai login`）——人类用户迁移到 `/login` 的红利已可兑现，但程序化/bookmarked 用法仍在。
+- **落点线索**：`environments/cluster/` nginx 样例加日志脱敏（`map $args` 或 log_format 规避 `token=` 值）；deployment 文档明示该面与缓解；README/登录页引导人类走 `/login`（M50 后可启动）。
 - **量级**：小（文档+样例为主）。
 
 ### 记录在案、暂不动工（低危观察项）
@@ -147,7 +147,7 @@
 
 ## 并行推进建议（2026-11-26 基准）
 
-- **可立即四线并行**（无共享面）：M50（LDAP/多 token，含 users 表与 auth 面）‖ GAP-2（MCP 工具 additive）‖ GAP-3（events/反馈端点）‖ GAP-5（transcripts 检索）。注意 M50 动 `users` 表迁移 v16，GAP-7 等 per-user 面项排其后。
+- **四线并行基准（2026-11-26，三线已完成）**：M50（LDAP/多 token，**已合并 main** 2026-11-26）‖ GAP-2（M51 自编辑，**已合并 main**）‖ GAP-3（M52 反馈信号，**已合并 main**）——剩 GAP-5（transcripts 检索）无共享面可立即开工。M50 已落 `users` 表迁移 v16，GAP-7 等 per-user 面项的前置已满足。
 - **SEC 节全部小项、与功能线正交可随时插入**：SEC-2/3/4 不动 schema 可即做；SEC-1 排 M50 后（`user_tokens` 同表两轮迁移）。
 - **GAP-1（skill 产物化）单独一会话**：交叉面最大（gen/dream/记忆模型），先 brainstorming 裁定工件形态再排实现。
 - **需先过定位裁定**：GAP-8（文档摄取边界）、T-5（SDK 是否做）。

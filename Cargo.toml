@@ -45,6 +45,11 @@ rmcp = { version = "0.6", features = ["server", "client", "transport-child-proce
 # deepseek-harness 采集（M-ingest）：会话正文 session.v4.jsonl.zstd——纯 Rust
 # zstd 解压器（无 C 绑定、只读方向即 ingest 全部需求）
 ruzstd = "0.7"
+# M50 Task 3：LDAP 验证（Ldap3Verifier）——rustls 栈（复用 rmcp/reqwest
+# 树内既有 rustls 0.23 + ring 0.17，零新增 crypto provider）；0.12 起
+# tls-rustls 必须搭配 provider feature，故用 tls-rustls-ring（含
+# tls-rustls）；关 default = 去 sync + native-tls
+ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-ring"] }
 lingtai-core = { path = "crates/lingtai-core" }
 lingtai-dream = { path = "crates/lingtai-dream" }
 lingtai-mcp = { path = "crates/lingtai-mcp" }

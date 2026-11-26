@@ -72,6 +72,8 @@ fn state_with_gate(dir: &Path, patterns: &[&str]) -> AppState {
             backend,
             default_scope: "personal:hjx".into(),
         },
+        ldap: None,
+        ldap_verifier: None,
     }
 }
 

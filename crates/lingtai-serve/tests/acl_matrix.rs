@@ -92,6 +92,8 @@ async fn seeded_state(dir: &Path) -> AppState {
             backend,
             default_scope: "team:x".into(),
         },
+        ldap: None,
+        ldap_verifier: None,
     }
 }
 
@@ -979,6 +981,8 @@ async fn matrix_m48_private_tightening_and_row_override() {
             backend: Arc::new(DirectBackend::with_defaults(Arc::clone(&lt))),
             default_scope: "personal:default".into(),
         },
+        ldap: None,
+        ldap_verifier: None,
     };
     let app2 = build_router(state);
     let resp = req(&app2, "GET", "/api/memories?limit=100", &[], "").await;
@@ -1375,6 +1379,8 @@ async fn actor_header_still_effective_in_no_auth_mode() {
             backend,
             default_scope: "personal:hjx".into(),
         },
+        ldap: None,
+        ldap_verifier: None,
     });
 
     // 带头 → 头生效；无头 → 既有缺省 human:anonymous；upsert → watch；

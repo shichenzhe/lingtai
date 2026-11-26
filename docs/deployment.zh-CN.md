@@ -46,7 +46,7 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 
 **形态 A 单机**：`lingtai serve`（sqlite）+ Claude Code hooks 指本机（接入物见 [integrations.md](integrations.md)）；`lingtai local` 8421 网关可选。
 
-**形态 B 团队**：服务器 PG 三件套（事实表 + pgvector + pg_search——paradedb 镜像 / deb+rpm+pkg + preload / 托管 PG 走 tantivy 逃生舱，见本文 §2），`config.server.example.toml` 模板；成员配 `~/.lingtai/config.toml`（server_url+token）+ watch 同步（见 [integrations.md](integrations.md)）；管理员用 UI 审核/ACL。同一 PG 库只跑一个 serve 实例（session advisory lock 启动强制，第二实例明确报错退出——见本文 §4 单写者守卫）。多团队 runbook 按序：建号 → 成员持本人 token 走 local 网关 → 开门禁（`[governance] require_approval`）→ 落 ACL → project-team 映射。
+**形态 B 团队**：服务器 PG 三件套（事实表 + pgvector + pg_search——paradedb 镜像 / deb+rpm+pkg + preload / 托管 PG 走 tantivy 逃生舱，见本文 §2），`config.server.example.toml` 模板；成员配 `~/.lingtai/config.toml`（server_url+token）+ watch 同步（见 [integrations.md](integrations.md)）；管理员用 UI 审核/ACL。同一 PG 库只跑一个 serve 实例（session advisory lock 启动强制，第二实例明确报错退出——见本文 §4 单写者守卫）。多团队 runbook 按序：建号 → 成员持本人 token 走 local 网关 → 开门禁（`[governance] require_approval`）→ 落 ACL → project-team 映射。**接企业 LDAP/AD 时（M50）**：服务端配置加 `[auth.ldap]` 段（键表与启动校验六条见 [configuration.md](configuration.md) §1a；直绑 `dn_template` 或服务账号搜索，目录允许哪种形态问目录管理员），账号流随之倒转——成员**自助接入**：每台机器 `lingtai login`（用户名+密码 → JIT 建号，恒非超管，token 落本机 `[client] auth_token`），替代管理员「建号 → 发 token」的逐人循环；token 多枚并存（v16 `user_tokens`——一机一枚，`/users` 页可单枚吊销）；超管只能由既有超管在 `/users` 页授予（PATCH is_admin）——LDAP 登录路径本身不提供任何提权；禁用账号（登录 403）与吊销即时生效。
 
 **形态 C 集群（集群角色拆分；读/并发扩容）**：「无状态 api 副本 × N + 单例 worker」范式（业界同构：GitLab web+Sidekiq / Mastodon / Django+Celery），落在形态 B 的 PG 三件套之上——共享 PG 恒为唯一事实源，后台调度任务收口到唯一 worker。角色键 `[server] role`（`all` / `api` / `worker`，缺省 `all`；`LINGTAI_ROLE` env 按容器覆盖 toml——env > toml，同镜像同配置的唯一分叉点；未知值启动明确报错）：
 
@@ -86,6 +86,7 @@ db（paradedb 镜像——PG 三件套自包含）+ neo4j（可选服务，--pro
 - 真实 PG 服务器部署（含 pg_search 三形态之一 + pg_dump 备份恢复演练——恢复目标库须具备 pg_search + preload）；
 - 集群 compose 实机冒烟（`environments/cluster/`：起栈 → 经 nginx 入口 `lingtai doctor`；两 api 容器日志零调度行；worker 日志有守卫持锁行与 `role=worker`；kill 一个 api 容器后另一 api 继续服务）；
 - 多用户三角色走查；
+- 真企业 LDAP/AD 接入（M50）：三面真跑通一次登录——REST `POST /api/auth/login`、`/login` 网页表单、CLI `lingtai login`（容器矩阵只覆盖 osixia/openldap；组映射/SCIM/OIDC 为已记档非目标）；
 - 内网 vLLM/Embedding/Reranker 实探（reranker 形状探测定 `format` 取值——tei/cohere 双形态在管，其余形状仍不进管线）；
 - 图引擎部署实探（AGE 扩展安装 + `graph_backend="age"`，或独立 Neo4j 实例 + `[storage.graph] graph_backend="neo4j"`——三实现同查询面）；
 - LOCOMO/LongMemEval 真基线实跑（转换命令链见 [testing.md](testing.md) eval 外部基准节）；

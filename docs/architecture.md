@@ -4,7 +4,7 @@ English | [简体中文](architecture.zh-CN.md)
 
 > **About this document**: The architecture panorama of LingTai — data model, scope and authentication, retrieval subsystem, Dream offline pipeline, write governance, security posture, and known boundaries. Implementation status matches the current code (state as of 2026-11-25). For the API surface see `docs/api.md`; for deployment and storage operations see `docs/deployment.md`; the authoritative clauses of the frozen contracts (stats five keys / MCP wire / zero-drift rule) live in `docs/frozen-contracts.md`; process output records (historical specs) live in `docs/specs/`. Per-item "why" rulings are recorded in `.superpowers/sdd/<plan>/progress.md`.
 >
-> **Quick numbers**: 6 crates + 1 integration directory; 15 core tables (including the edge table, the two entity-graph tables, and the two membership/tier tables; vector storage and the PG-side bm25 index sit outside the core tables; migrations v1..v15); REST 39 route entries (47 method handlers) + 26 UI routes + MCP 8 tools; CLI 17 top-level subcommands (`config` carries 3 subcommands of its own); dream ten passes (9 pass functions + the encode built-in on-write audit hook); graph-engine adapter with 3 implementations (Relational / AGE / Neo4j).
+> **Quick numbers**: 6 crates + 1 integration directory; 16 core tables (including the edge table, the two entity-graph tables, the two membership/tier tables, and the multi-token table; vector storage and the PG-side bm25 index sit outside the core tables; migrations v1..v16); REST 42 route entries (51 method handlers) + 29 UI routes + MCP 8 tools; CLI 18 top-level subcommands (`config` carries 3 subcommands of its own); dream ten passes (9 pass functions + the encode built-in on-write audit hook); graph-engine adapter with 3 implementations (Relational / AGE / Neo4j).
 
 ---
 
@@ -29,7 +29,7 @@ lingtai/
 ├── crates/
 │   ├── lingtai-core     # 存储抽象 + 领域内核（无 axum 依赖面）
 │   │   ├── backend.rs   #   StoreBackend async trait（23+ 方法）+ TimeRange/ScopeSel/Role 等
-│   │   ├── sqlite.rs    #   rusqlite + on_blocking_pool；PRAGMA user_version 迁移账（v1..v15）
+│   │   ├── sqlite.rs    #   rusqlite + on_blocking_pool；PRAGMA user_version 迁移账（v1..v16）
 │   │   ├── pg.rs        #   sqlx（无宏）；schema_migrations 迁移账；pgvector HNSW
 │   │   │                #   + pg_search BM25（pdb.jieba/预分词数组查询/TopK 下推
 │   │   │                #   + Rust tiebreak；tantivy 逃生舱同文件分叉）
@@ -98,7 +98,7 @@ serve defaults to port **8420**; the local gateway to **8421**. watch's `interva
 
 ## 3. Data Model
 
-### 3.1 The Fifteen Core Tables (SQLite DDL authoritative form; PG mirrors the shape)
+### 3.1 The Sixteen Core Tables (SQLite DDL authoritative form; PG mirrors the shape)
 
 ```sql
 memories (
@@ -156,12 +156,19 @@ gen_cache (                       -- v7：服务端生成物缓存（当前仅 L
   fingerprint TEXT NOT NULL,      -- FNV-1a 64：所选 N 行 (id,content) 哈希 + N
   updated_at TEXT NOT NULL
 );
-users (                           -- v8：用户账号（token 只存 sha256 hex）
+users (                           -- v8：用户账号（M50 v16 起 token 外移 user_tokens）
   username TEXT PRIMARY KEY,      -- 白名单 ^[a-z0-9][a-z0-9_-]{0,31}$（API 写入面收口）
-  token_hash TEXT NOT NULL UNIQUE,-- sha256(token) hex——等值查表即安全查表；明文永不落库
-  is_admin BOOLEAN NOT NULL,      -- 全局超管（旁路一切 scope ACL）
+  is_admin BOOLEAN NOT NULL,      -- 全局超管（旁路一切 scope ACL；PATCH /api/users/{u} 可改——最后超管锁死）
   created_at TEXT NOT NULL,
-  disabled_at TEXT                -- 软禁用（非空即认证失效；行保留可再启用）
+  disabled_at TEXT                -- 软禁用（非空即认证失效；行保留可再启用——禁用用户全部 token 齐失效）
+);
+user_tokens (                     -- v16：多 token 并存（一台机器一枚，互不踢）
+  id INTEGER PRIMARY KEY,         -- sqlite rowid / PG bigserial（单枚吊销的定向键）
+  username TEXT NOT NULL REFERENCES users(username),
+  token_hash TEXT NOT NULL UNIQUE,-- sha256(token) hex——等值查表即安全查表；明文永不落库（v8 迁入首行 label='migrated'）
+  label TEXT NOT NULL,            -- 人读用途面（"login@macbook" / migrated / reset / created；入口钳 128 字符）
+  created_at TEXT NOT NULL
+  -- idx_user_tokens_username(username)：认证 JOIN 与按用户吊销
 );
 memory_edges (                    -- v11：memory↔memory 无向边（canonical 存储序）
   src_id TEXT NOT NULL,           -- 写入前两端 id 字典序排序、小者为 src（防双向重复边）
@@ -220,7 +227,7 @@ scope_meta (                      -- v15：共享 scope 根档位（库开放度
 
 Vector storage (outside the core tables): on the SQLite side a `mem_vec` vec0 virtual table (created by migration v5; dims = DEFAULT_DIMS=1024 locked at open, the bge-m3 convention); on the PG side `memory_vectors` (v4) + an HNSW index. The PG side also carries a full-text index (v9, pg_search-specific): `idx_memories_bm25 ON memories USING bm25 ((id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba), type, scope, status, created_at)` — `id::pdb.literal` serves as the tiebreaker and the filter columns are configured in one pass (paradedb allows only one bm25 index per table); tantivy escape-hatch mode skips the DDL but still records version 9 (a mid-flight switch to pg_search is self-healed and rebuilt by connect).
 
-### 3.2 Migration Ledger v1..v15
+### 3.2 Migration Ledger v1..v16
 
 | Version | Content |
 |---|---|
@@ -239,8 +246,9 @@ Vector storage (outside the core tables): on the SQLite side a `mem_vec` vec0 vi
 | v13 | handoffs handoff-note table + inbox/outbox dual indexes (the cross-user session handoff channel) |
 | v14 | entities + entity_relations, the two entity-graph tables (directed triples + provenance) |
 | v15 | team_members member entity + scope_meta visibility tiers (member subtree inheritance + the GitLab-style ceiling) |
+| v16 | user_tokens multi-token table — the users.token_hash single column moves in as the first row (label='migrated') then the column is dropped (SQLite goes through a table rebuild: an inline-UNIQUE column cannot be DROPped); the auth equality lookup becomes user_tokens JOIN users (old tokens upgrade imperceptibly) |
 
-SQLite uses `PRAGMA user_version`, PG uses the `schema_migrations` table (no macros, hand-written migrations). **Self-healing doctrine**: at connect/open, if the version ledger is ≥N but a table/column/index is missing → info log + idempotent rebuild in a single transaction (data is not recovered): v6/v7/v11/v13/v14/v15 rebuild a probe-missing table together with its indexes in one replayed transaction (an empty v8 users table gets the bootstrap super-admin account rebuilt; an emptied v11 edge table is rebuilt by the link pass rescan; v13 handoff notes are not recovered — lost active notes void the release, and recipients request a new note; lost v15 membership/tier rows are not recovered — re-grant / fall back to the default internal, a lost tier row falling back to internal is a drift toward openness, an acceptable self-heal semantic); in v9 pg_search mode, a missing `idx_memories_bm25` is verified and rebuilt (hard dependency of the BM25 channel; the tantivy escape hatch is not probed); the v10 column probe replays in a single transaction whenever the owner column is missing or either index is missing (ALTER only when the column is missing, indexes always run — guarding against a "half-healed" state). Forward guard: user_version > SCHEMA_VERSION refuses to open.
+SQLite uses `PRAGMA user_version`, PG uses the `schema_migrations` table (no macros, hand-written migrations). **Self-healing doctrine**: at connect/open, if the version ledger is ≥N but a table/column/index is missing → info log + idempotent rebuild in a single transaction (data is not recovered): v6/v7/v11/v13/v14/v15 rebuild a probe-missing table together with its indexes in one replayed transaction (an empty v8 users table gets the bootstrap super-admin account rebuilt; an emptied v11 edge table is rebuilt by the link pass rescan; v13 handoff notes are not recovered — lost active notes void the release, and recipients request a new note; lost v15 membership/tier rows are not recovered — re-grant / fall back to the default internal, a lost tier row falling back to internal is a drift toward openness, an acceptable self-heal semantic; a v16 probe-missing user_tokens table — or a residual users.token_hash column — replays the v16 step to converge the shape, tokens themselves are not recovered: affected users log in again / get a token re-issued, same family as the v8 empty-table rebuild); in v9 pg_search mode, a missing `idx_memories_bm25` is verified and rebuilt (hard dependency of the BM25 channel; the tantivy escape hatch is not probed); the v10 column probe replays in a single transaction whenever the owner column is missing or either index is missing (ALTER only when the column is missing, indexes always run — guarding against a "half-healed" state). Forward guard: user_version > SCHEMA_VERSION refuses to open.
 
 ### 3.3 Memory State Machine and Lifecycle
 
@@ -327,20 +335,24 @@ The membership & tier management surface (all additive, all super-admin, the sam
 - **UI (zero JS)**: the `/teams` page — member roster + tier-setting forms + ceiling-409 detail display; the three form write paths run the same validation as REST (bypass face sealed), 303 PRG.
 - **Audit event family**: `team.member_added` / `team.member_removed` / `team.member_role_changed` / `scope_meta.visibility_changed` (minimal payloads: target team/user/visibility; failures warn only and never block the main operation); project_team events reuse `project.team.set`. The frozen `/api/stats` five keys are untouched (new kinds replay via events/events_tail only).
 
-## 5. Authentication (Three Modes, Progressive, Backward Compatible)
+## 5. Authentication (Four Modes, Progressive, Backward Compatible)
 
 | Mode | Identity source | Identity |
 |---|---|---|
 | No auth (default) | no auth key configured | Fully open (intranet trust period; the x-lingtai-actor header is a display name only) |
 | Bootstrap single token | `[server] auth_token = "..."` | Always maps to the super-admin **"default"** (constant-time comparison, never stored) |
-| Multi-user (accounts in the users table) | users table (the super-admin creates accounts via `POST /api/users` / UI `/users`; the `[auth]` config section has been removed — its presence fails startup with migration guidance attached) | token → `sha256` equality lookup → username; `is_admin` = super-admin bypass; disabled rows invalidate immediately |
+| Multi-user (accounts in the users table) | users table (the super-admin creates accounts via `POST /api/users` / UI `/users`; the legacy `[auth]` config section was removed in M15 — legacy keys such as `tokens`/`admins` are rejected at the TOML parse layer, and an `[auth]` section without the ldap sub-key — i.e. an empty section — still fails startup with migration guidance attached) | token → `sha256` equality lookup on **user_tokens** (v16, JOIN users with `disabled_at IS NULL`) → username; `is_admin` = super-admin bypass; disabled rows invalidate immediately (all of that user's tokens at once) |
+| LDAP login (M50) | enterprise LDAP/AD (`[auth.ldap]`, dual bind forms: direct-bind `dn_template` or service-account search `user_base`+`user_filter`) | username+password → LDAP bind verification → **JIT account creation** (never super-admin) or an existing same-name account → a token is issued into user_tokens; identity authority rests with the LDAP password — no source distinction |
 
 - **Three channels**: `Authorization: Bearer <t>` / `X-Lingtai-Token: <t>` headers; hitting `?token=<t>` once on any browser page exchanges it for an **HttpOnly SameSite=Lax** cookie.
-- Bootstrap token comparison is **constant-time** (XOR fold); the users-table path is a sha256 equality lookup (empty credentials early-return, skipping the probe); the same token hitting both sources logs a **warn at startup, not a crash** (bootstrap wins; 2^256 is theoretically unreachable); an empty-string auth_token fails startup (config errors must not be silent).
+- Bootstrap token comparison is **constant-time** (XOR fold); the users-table path is a sha256 equality lookup on user_tokens (empty credentials early-return, skipping the probe); the same token hitting both sources logs a **warn at startup, not a crash** (bootstrap wins; 2^256 is theoretically unreachable); an empty-string auth_token fails startup (config errors must not be silent).
 - The username whitelist is `^[a-z0-9][a-z0-9_-]{0,31}$` (no colons — the scope delimiter); the reserved name `default` cannot be created; the bootstrap token whitelist is `[A-Za-z0-9-._~+/=]` (user tokens are server-generated and always hex, naturally compliant).
 - **401 (unauthenticated) / 403 (authenticated, unauthorized)** are strictly distinguished.
-- Credential effective timing: bootstrap requires a config change + restart; user tokens take effect **immediately** on create/reset/disable/enable (no restart).
-- Management surface: the six `/api/users` endpoints + the UI `/users` page, super-admin only; tokens from create/reset are returned once (plaintext never stored/logged/evented); disabling/deleting the last super-admin row is rejected by a single conditional statement (409; enable is the exception and is always allowed); five `user.*` audit event kinds (the payload carries only the target username).
+- Credential effective timing: bootstrap requires a config change + restart; user tokens take effect **immediately** on create/issue/revoke/disable/enable (no restart); `reset-token` = revoke **all** of that user's tokens + issue one new (the "reset = nuke" mental model holds under multi-token).
+- **Multi-token semantics (v16)**: one row per token in user_tokens, each labeled (login label / `migrated` / `reset` / `created`, clamped at 128 chars) — one person, multiple machines, each machine logs in and holds its own token, none kicks another; single-token revocation is targeted by row id, idempotent 204; a deleted user's rows are cascade-cleaned before the users row (hand-written three-statement order, both backends).
+- **The login pipeline is implemented once, shared by three faces** (REST `POST /api/auth/login` / Web UI `/login` form / CLI `lingtai login` over REST): the auth middleware admits these login endpoints **unauthenticated** while `[auth.ldap]` is configured (a gated open bit — one holds no token before logging in; unconfigured, the middleware answers `POST /api/auth/login` 404 outright, while `POST /login` without credentials falls to the non-GET 401 arm — 404 only for a valid-credentialed request that reaches the handler; with auth off entirely, `/login` is not mounted); unconfigured `[auth.ldap]` → 404 (capability not exposed — zero drift); missing body fields 422; username whitelist/reserved-name 400 (checked before the LDAP call); wrong credentials 401; upstream unreachable/timeout 503 (honest upstream errors); disabled account 403 (no auto-reenable); pass → JIT creation (audited `user.created`) or continue; token 32-byte hex, sha256 into user_tokens, audited `user.ldap_login` + `user.token_issued`. With `[auth.ldap]` configured, GET `/login` renders a username+password form (zero JS; success sets the auth cookie + 302 `/`); unconfigured, the page is byte-for-byte the M8 notice page, and POST is answered per caller — no credentials → the existing 401, valid credentials → 404 at the handler; the existing `?token=` exchange flow is unchanged (two UI login paths coexist). CLI `lingtai login [--label]` reads the password hidden (or `LINGTAI_PASSWORD`), writes the token to `[client] auth_token`, prints only the last 4 digits.
+- Password handling (LDAP): never into logs, never into argv, never into audit payloads or error bodies (503 carries a generic message); **failed logins emit no audit event** — brute-force auditing belongs to the LDAP server's logs (an honestly recorded boundary); each login opens one fresh LDAP connection, used and dropped (no pool), timeout default 5s.
+- Management surface: the nine `/api/users` method endpoints (list/create/reset-token/disable/enable/delete/PATCH is_admin/tokens list/token revoke) + the UI `/users` page, super-admin only; tokens from create/reset/login are returned or cookie-set once (plaintext never stored/logged/evented); disabling/deleting the last super-admin row is rejected by a single conditional statement (409; enable is the exception and is always allowed; PATCH demoting the last super-admin including oneself → 409, same single-statement lock); nine `user.*` audit event kinds — created/token_reset/disabled/enabled/deleted/role_changed/token_revoked carry the target username (+ role_changed adds is_admin, token_revoked adds the row id); the login pair ldap_login/token_issued carries username + machine label (never a password).
 - **/mcp direct connection**: in multi-user mode, **super-admin only** (a normal user connecting directly to /mcp would bypass ACLs under super-admin identity — sealed, 403); normal-user Agents go through the local gateway (8421, REST identity holding that user's token) or REST.
 
 ## 6. Retrieval Subsystem (hybrid)
@@ -465,7 +477,7 @@ require_approval = ["team:*"]   # scope 前缀列表；缺省空 = 现状直通�
 
 ### 8.3 Audit
 
-The events table is append-only: dream passes, review actions, ACL changes, gate interceptions — all fully recorded (kind/actor/payload/at); consumed by `/api/stats` and the UI `/stats`, `/review`.
+The events table is append-only: dream passes, review actions, ACL changes, gate interceptions, user lifecycle and login events — all fully recorded (kind/actor/payload/at); consumed by `/api/stats` and the UI `/stats`, `/review`. The user face carries nine `user.*` kinds (created / token_reset / disabled / enabled / deleted / role_changed / token_revoked / ldap_login / token_issued — M50 adds the last four; payload = target username, role_changed appends is_admin, token_revoked appends the row id, the login pair appends the machine label; **failed logins emit nothing** — brute-force auditing belongs to the LDAP server, see §5); tokens themselves never appear in any payload.
 
 **The feedback signal flow (M52)**: retrieval quality closes its loop on the events stream — collection is `POST /api/feedback` / MCP `mem_feedback`, landing **additively** as `memory.feedback` event rows (payload `{memory_id, signal: adopted|rejected, query?}` — zero migrations, the `/api/stats` five-key freeze untouched); the drill-down is `GET /api/feedback/summary` (per-memory net-negative-first aggregation). The consumption side is deliberately deferred to phase two (spec §0 R-M52-7): decay/merge do not read feedback weights yet — with zero collected signal stock, wiring decay to feedback is meaningless (accumulate first); the phase-two sketch is a `feedback_net = adopted − rejected` decay-factor input alongside `last_accessed_at`/`confidence`.
 

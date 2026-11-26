@@ -1,0 +1,820 @@
+//! M50 Task 4 LDAP login 集成测试（MockVerifier 注入 AppState；生产
+//! router 全链 oneshot；tempdir 作 data_dir；身份源 = bootstrap 超管 +
+//! users 表——`AuthIdentities::db_backed` 生产形态）。
+//!
+//! 覆盖面（brief 十项语义）：JIT 建号 200+created=true（发出 token 走
+//! `/api/index` 认证通过）/ 同名（管理员预建）created=false / disabled
+//! 403 / 白名单与 `default` 400（先于 LDAP——不触外呼）/ 缺字段 422 /
+//! 凭据错 401 / Unreachable 503（细节不外泄）/ **未配置恒 404**（畸形
+//! body 与带凭证请求同 404——管道序）/ 审计三事件形状（payload 含
+//! username+label，无密码无 token；actor=登录者本人）/ 中间件放行位
+//!（配置态 POST /login 放行至表单 handler；未配置态 POST /login 无凭证
+//! 落回既有 401、带有效凭证 404——Task 7 UI 面同口径）。
+//!
+//! M50 Task 7 加 UI /login 面：未配置态 GET /login **逐字节**零漂移
+//!（golden 快照）/ 配置态表单 + POST 302+Set-Cookie + 密码卫生。
+
+mod common;
+
+use common::{authed_test_app, ldap_test_app};
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use lingtai_serve::LdapCfg;
+use lingtai_serve::ldap::{LdapError, MockVerifier};
+use tower::ServiceExt;
+
+/// bootstrap 超管 token（[server] auth_token 的等价入参）。
+const BOOTSTRAP: &str = "tok-m50-ldap-test";
+/// 既有用户身份探针用的固定端点路径。
+const PROBE: &str = "/api/index";
+
+/// 测试数据目录守卫（同 tests/users.rs：tantivy 收尾线程异步，小步重试清理）。
+struct DataDir {
+    inner: Option<tempfile::TempDir>,
+}
+
+impl DataDir {
+    fn new() -> DataDir {
+        DataDir {
+            inner: Some(tempfile::tempdir().unwrap()),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.inner.as_ref().unwrap().path()
+    }
+}
+
+impl Drop for DataDir {
+    fn drop(&mut self) {
+        let p = self.inner.take().unwrap().keep();
+        for attempt in 0..40 {
+            match std::fs::remove_dir_all(&p) {
+                Ok(()) => return,
+                Err(e) if attempt == 39 => {
+                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            }
+        }
+    }
+}
+
+/// 任意 method + 头（owned，免生命周期纠缠）+ body 的请求。
+async fn req(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    headers: &[(String, String)],
+    body: &str,
+) -> axum::http::Response<Body> {
+    let mut b = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        b = b.header(k.as_str(), v.as_str());
+    }
+    app.clone()
+        .oneshot(b.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap()
+}
+
+/// JSON body 请求头（axum Json 提取器要求 content-type）。
+fn json_headers() -> Vec<(String, String)> {
+    vec![("content-type".to_string(), "application/json".to_string())]
+}
+
+/// Bearer 探针（既有 token 认证面回归）。
+async fn bearer_probe(app: &axum::Router, token: &str) -> StatusCode {
+    req(
+        app,
+        "GET",
+        PROBE,
+        &[("authorization".to_string(), format!("Bearer {token}"))],
+        "",
+    )
+    .await
+    .status()
+}
+
+/// POST /api/auth/login（JSON body）。
+async fn login(app: &axum::Router, body: &str) -> axum::http::Response<Body> {
+    req(app, "POST", "/api/auth/login", &json_headers(), body).await
+}
+
+/// 响应体原样字节（HTML 断言面）。
+async fn body_string(resp: axum::http::Response<Body>) -> String {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+/// UI 表单 POST 头（form-urlencoded）。
+fn form_headers() -> Vec<(String, String)> {
+    vec![(
+        "content-type".to_string(),
+        "application/x-www-form-urlencoded".to_string(),
+    )]
+}
+
+/// 装配配置态 app（直绑形态配置 + 默认放行 Mock；测试侧共享 Arc 可
+/// script/recorded）。
+fn configured_app(dir: &Path) -> (axum::Router, Arc<lingtai_core::Lingtai>, Arc<MockVerifier>) {
+    let mock = Arc::new(MockVerifier::new());
+    let ldap = LdapCfg {
+        url: "ldap://ldap.example.com:389".into(),
+        dn_template: Some("uid={login},ou=people,dc=example,dc=com".into()),
+        ..LdapCfg::default()
+    };
+    let (app, lt) = ldap_test_app(dir, BOOTSTRAP, ldap, Arc::clone(&mock));
+    (app, lt, mock)
+}
+
+/// 以 bootstrap 超管建号拿 token（tests/users.rs 同链路）。
+async fn create_user_via_api(app: &axum::Router, username: &str) -> String {
+    let resp = req(
+        app,
+        "POST",
+        "/api/users",
+        &[
+            ("authorization".to_string(), format!("Bearer {BOOTSTRAP}")),
+            ("content-type".to_string(), "application/json".to_string()),
+        ],
+        &format!(r#"{{"username":"{username}"}}"#),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "bootstrap 建号 {username} 应 201"
+    );
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    v["token"].as_str().expect("建号响应应含 token").to_string()
+}
+
+async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+// ---- 管道主干：JIT 建号 + token 换发 + 认证通过 ----
+
+/// JIT：LDAP 验证通过 → 建号（恒非超管）+ 换发 token；200
+/// `{username, token, created:true}`；发出的 token 走 `/api/index`
+/// 认证通过（多 token 表 → 中间件 DB 源全链）；label 缺省 "login"
+///（审计事件 payload 侧断言）。
+#[tokio::test]
+async fn jit_login_creates_user_and_token_authenticates() {
+    let dir = DataDir::new();
+    let (app, lt, mock) = configured_app(dir.path());
+
+    let resp = login(&app, r#"{"username":"alice","password":"pw-hush-1"}"#).await;
+    assert_eq!(resp.status(), StatusCode::OK, "JIT 首登应 200");
+    let v = json_body(resp).await;
+    assert_eq!(v["username"], "alice");
+    assert_eq!(
+        v["created"],
+        serde_json::json!(true),
+        "JIT 建号 created=true"
+    );
+    let token = v["token"].as_str().expect("应含 token").to_string();
+    assert_eq!(token.len(), 64, "服务端生成 64 hex（generate_user_token）");
+
+    // 建号形态：非超管、未禁用
+    let u = lingtai_core::backend::StoreBackend::get_user(&*lt.store, "alice")
+        .await
+        .unwrap()
+        .expect("JIT 应建号");
+    assert!(!u.is_admin, "JIT 建号恒非超管（R-M50-3：登录路径不提权）");
+    assert!(u.disabled_at.is_none());
+
+    // 发出的 token 走认证面：通过；无凭证仍 401
+    assert_eq!(
+        bearer_probe(&app, &token).await,
+        StatusCode::OK,
+        "login 换发 token 应通过认证"
+    );
+    assert_eq!(
+        req(&app, "GET", PROBE, &[], "").await.status(),
+        StatusCode::UNAUTHORIZED,
+        "无凭证照旧 401"
+    );
+
+    // Mock 收到的是验证面输入（username 原样；密码只进协议报文/不进日志）
+    assert_eq!(
+        mock.recorded(),
+        vec![("alice".to_string(), "pw-hush-1".to_string())],
+        "verify 收到 (username, password)"
+    );
+
+    // label 缺省 "login"：token_issued 事件 payload 侧
+    let payloads = lingtai_core::backend::StoreBackend::latest_event_payloads(
+        &*lt.store,
+        &["user.token_issued".to_string()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        payloads[0].1.as_ref().unwrap()["label"],
+        "login",
+        "label 缺省 login"
+    );
+}
+
+/// 同名（管理员预建）登录：created=false；新 token 与建号 token 并存
+/// （多 token 语义——互不踢）；label 入 user_tokens 行。
+#[tokio::test]
+async fn existing_user_login_created_false_and_label_recorded() {
+    let dir = DataDir::new();
+    let (app, lt, _mock) = configured_app(dir.path());
+
+    let admin_tok = create_user_via_api(&app, "bob").await;
+    let resp = login(
+        &app,
+        r#"{"username":"bob","password":"pw2","label":"cli@macbook"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(
+        v["created"],
+        serde_json::json!(false),
+        "预建号 created=false"
+    );
+    let login_tok = v["token"].as_str().unwrap().to_string();
+    assert_ne!(login_tok, admin_tok, "换发新 token");
+
+    // 双 token 并存：各自认证通过；行 label 如实（建号 "created" / 登录
+    // label 入 issue_token）
+    assert_eq!(bearer_probe(&app, &admin_tok).await, StatusCode::OK);
+    assert_eq!(bearer_probe(&app, &login_tok).await, StatusCode::OK);
+    let toks = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, "bob")
+        .await
+        .unwrap();
+    let labels: Vec<&str> = toks.iter().map(|t| t.label.as_str()).collect();
+    assert_eq!(labels, vec!["created", "cli@macbook"], "label 逐行如实");
+}
+
+/// disabled 用户：LDAP 验证通过仍 403（拒登不自动恢复）；不发新 token；
+/// 禁用即既有 token 全失效（认证面 JOIN 过滤）。
+#[tokio::test]
+async fn disabled_user_login_denied_403() {
+    let dir = DataDir::new();
+    let (app, lt, _mock) = configured_app(dir.path());
+
+    let made_tok = create_user_via_api(&app, "carol").await;
+    let resp = req(
+        &app,
+        "POST",
+        "/api/users/carol/disable",
+        &[("authorization".to_string(), format!("Bearer {BOOTSTRAP}"))],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "预置禁用");
+
+    let resp = login(&app, r#"{"username":"carol","password":"pw3"}"#).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "disabled 拒登 403");
+    let toks = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, "carol")
+        .await
+        .unwrap();
+    assert_eq!(toks.len(), 1, "拒登不发新 token（仅建号首枚在表）");
+    assert_eq!(
+        bearer_probe(&app, &made_tok).await,
+        StatusCode::UNAUTHORIZED,
+        "禁用即全部 token 认证失效"
+    );
+}
+
+/// 白名单与保留名：非法 username / "default" → 400，且**先于 LDAP**
+///（verify 未被调用——组织外输入不触外呼）。
+#[tokio::test]
+async fn invalid_username_and_default_rejected_400_before_ldap() {
+    let dir = DataDir::new();
+    let (app, _lt, mock) = configured_app(dir.path());
+
+    for bad in ["Alice", "a:b", "-lead", "也有中文", "default"] {
+        let body = format!(r#"{{"username":"{bad}","password":"pw"}}"#);
+        let resp = login(&app, &body).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{bad:?} 应 400");
+    }
+    assert!(
+        mock.recorded().is_empty(),
+        "白名单先于 verify：非法输入不触 LDAP：{:?}",
+        mock.recorded()
+    );
+}
+
+/// 缺字段：serde 拒收 → 422（username/password 任一缺失）。
+#[tokio::test]
+async fn missing_fields_422() {
+    let dir = DataDir::new();
+    let (app, _lt, _mock) = configured_app(dir.path());
+
+    for body in [
+        r#"{}"#,
+        r#"{"username":"alice"}"#,
+        r#"{"password":"pw"}"#,
+        "not-json",
+    ] {
+        let resp = login(&app, body).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{body} 应 422"
+        );
+    }
+}
+
+/// 凭据错：401；不建号、不发 token、不记审计。
+#[tokio::test]
+async fn invalid_credentials_401_no_side_effects() {
+    let dir = DataDir::new();
+    let (app, lt, mock) = configured_app(dir.path());
+    mock.script(Err(LdapError::InvalidCredentials));
+
+    let resp = login(&app, r#"{"username":"mallory","password":"wrong"}"#).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "凭据错 401");
+    assert!(
+        lingtai_core::backend::StoreBackend::get_user(&*lt.store, "mallory")
+            .await
+            .unwrap()
+            .is_none(),
+        "验证未过不建号"
+    );
+    let events = lingtai_core::backend::StoreBackend::list_recent_events(&*lt.store, 10)
+        .await
+        .unwrap();
+    assert!(
+        events.is_empty(),
+        "失败登录不记审计事件（spec §6）：{events:?}"
+    );
+}
+
+/// 上游不可达：503；响应体通用文案（细节只进日志，不外泄内文）。
+#[tokio::test]
+async fn unreachable_503_generic_body() {
+    let dir = DataDir::new();
+    let (app, lt, mock) = configured_app(dir.path());
+    mock.script(Err(LdapError::Unreachable(
+        "ldap://ldap.example.com:389 connection refused (secret-detail)".into(),
+    )));
+
+    let resp = login(&app, r#"{"username":"dave","password":"pw5"}"#).await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "上游错 503");
+    let v = json_body(resp).await;
+    let body = v.to_string();
+    assert!(
+        !body.contains("secret-detail") && !body.contains("connection refused"),
+        "503 通用文案，细节不外泄：{body}"
+    );
+    assert!(
+        lingtai_core::backend::StoreBackend::get_user(&*lt.store, "dave")
+            .await
+            .unwrap()
+            .is_none(),
+        "验证未过不建号"
+    );
+}
+
+/// 未配置（零漂移铁则）：`/api/auth/login` 恒 404——无凭证/畸形 body/
+/// 带有效凭证三形态皆 404（中间件面与 handler 面双兜；管道序：未配置
+/// 优先于缺字段 422）。`POST /login` 落回既有 401（Task 7 前无表单
+/// handler，现状行为不动）。
+#[tokio::test]
+async fn unconfigured_login_always_404() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    let resp = login(&app, r#"{"username":"alice","password":"pw"}"#).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "未配置：合法 body 404"
+    );
+    let resp = login(&app, "garbage-not-json").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "未配置：畸形 body 也 404（未配置优先于 422）"
+    );
+    let resp = req(
+        &app,
+        "POST",
+        "/api/auth/login",
+        &[
+            ("authorization".to_string(), format!("Bearer {BOOTSTRAP}")),
+            ("content-type".to_string(), "application/json".to_string()),
+        ],
+        r#"{"username":"alice","password":"pw"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "未配置：带凭证也 404");
+    let resp = req(
+        &app,
+        "POST",
+        "/login",
+        &[(
+            "content-type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        )],
+        "username=alice&password=pw",
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "POST /login 未配置落回既有 401"
+    );
+}
+
+/// 审计三事件形状：JIT 登录 → user.created + user.ldap_login +
+/// user.token_issued；payload 含 username + label，不含密码与 token；
+/// actor = 登录者本人 `human:<username>`。
+#[tokio::test]
+async fn login_audit_events_shape() {
+    let dir = DataDir::new();
+    let (app, lt, _mock) = configured_app(dir.path());
+
+    let resp = login(
+        &app,
+        r#"{"username":"erin","password":"pw-hush-9","label":"login@web"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let token = json_body(resp).await["token"].as_str().unwrap().to_string();
+
+    let payloads = lingtai_core::backend::StoreBackend::latest_event_payloads(
+        &*lt.store,
+        &[
+            "user.created".to_string(),
+            "user.ldap_login".to_string(),
+            "user.token_issued".to_string(),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(payloads.len(), 3, "三事件齐落：{payloads:?}");
+    for (kind, payload) in &payloads {
+        let p = payload.as_ref().expect("{kind} 应有 payload");
+        assert_eq!(p["username"], "erin", "{kind} payload 含 username");
+        assert_eq!(p["label"], "login@web", "{kind} payload 含 label");
+        assert!(
+            !p.to_string().contains("pw-hush-9"),
+            "{kind} payload 不含密码"
+        );
+        assert!(!p.to_string().contains(&token), "{kind} payload 不含 token");
+        assert!(
+            p.get("password").is_none() && p.get("token").is_none(),
+            "{kind} payload 只含 username/label"
+        );
+    }
+    // actor：登录者本人（免鉴权端点无操作者身份——身份即登录主体）
+    let events = lingtai_core::backend::StoreBackend::list_recent_events(&*lt.store, 10)
+        .await
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|(_id, _kind, actor, _at)| actor == "human:erin"),
+        "审计 actor 应为登录者 human:erin：{events:?}"
+    );
+}
+
+/// 中间件放行位（M50 Task 4；Task 7 起 handler 已落地）：配置态
+/// POST /login 免鉴权放行至表单 handler（默认放行 Mock → 302 + Set-Cookie
+/// ——管道细节在 `login_form_flow_*` 锁）；GET /api/auth/login 非公开面
+/// 照旧 401（放行仅限 POST）。
+#[tokio::test]
+async fn login_middleware_gates_post_login_route() {
+    let dir = DataDir::new();
+    let (app, _lt, _mock) = configured_app(dir.path());
+
+    let resp = req(
+        &app,
+        "POST",
+        "/login",
+        &[(
+            "content-type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        )],
+        "username=alice&password=pw",
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FOUND,
+        "配置态 POST /login 放行至表单 handler（Task 7 落地 → 302 回首页）"
+    );
+    assert!(
+        resp.headers().get(axum::http::header::SET_COOKIE).is_some(),
+        "登录成功下发 Set-Cookie"
+    );
+    let resp = req(&app, "GET", "/api/auth/login", &[], "").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "GET 非公开面：放行仅限 POST"
+    );
+}
+
+// ---- M50 Task 7：UI /login 面（条件表单 + POST 管道 + 未配置零漂移） ----
+
+/// 未配置态 GET /login：响应体与 M8 起的静态提示页**逐字节相等**（零漂移
+/// 断言——golden 快照钉死整页字节；后续任何触碰 /login 渲染路径的改动
+/// 若影响未配置态，本用例即红）。
+#[tokio::test]
+async fn unconfigured_login_page_bytes_unchanged() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    let resp = req(&app, "GET", "/login", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    if body != GOLDEN_LOGIN_PAGE {
+        // 排障面：实际字节落盘比对（golden 更新须走有意识的快照修订）
+        std::fs::write("/tmp/lingtai-login-actual.html", &body).ok();
+    }
+    assert_eq!(
+        body, GOLDEN_LOGIN_PAGE,
+        "未配置态 /login 逐字节零漂移（实际体已落 /tmp/lingtai-login-actual.html）"
+    );
+}
+
+/// golden 快照（捕获于 Task 7 落地前的未配置态响应）。
+const GOLDEN_LOGIN_PAGE: &str = r##"<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 · 灵台</title><style>
+:root { color-scheme: light dark; }
+body { font: 15px/1.6 system-ui, "PingFang SC", sans-serif; margin: 2rem auto; max-width: 46rem; padding: 0 1rem; }
+nav.top { font-size: .85rem; margin-bottom: 1.5rem; }
+nav.top a { margin-inline-end: .75rem; }
+form { display: flex; gap: .5rem; margin: 1rem 0 1.5rem; }
+input[name=q] { flex: 1; padding: .45rem .6rem; }
+form.edit { display: grid; gap: .6rem; align-items: start; }
+form.edit label { display: grid; gap: .25rem; }
+form.edit input, form.edit textarea { font: inherit; padding: .45rem .6rem; box-sizing: border-box; width: 100%; max-width: 32rem; }
+form.inline { display: inline-flex; margin: 0; }
+p.error { border: 1px solid color-mix(in srgb, currentColor 35%, transparent); padding: .6rem .8rem; }
+p.ok-token { border: 1px solid color-mix(in srgb, currentColor 35%, transparent); padding: .6rem .8rem; }
+p.ok-token code { word-break: break-all; }
+h2 { margin-top: 2rem; }
+.hits { list-style: none; padding: 0; }
+.hits li { border-block-end: 1px solid color-mix(in srgb, currentColor 15%, transparent); padding: .8rem 0; }
+.hits a.title { font-weight: 600; text-decoration: none; }
+.meta { color: color-mix(in srgb, currentColor 60%, transparent); font-size: .85rem; display: block; }
+.snippet { margin: .3rem 0 0; }
+table.fields { border-collapse: collapse; margin: 1rem 0; }
+table.fields th, table.fields td { border: 1px solid color-mix(in srgb, currentColor 25%, transparent); padding: .3rem .6rem; text-align: left; vertical-align: top; }
+table.fields th { width: 8rem; }
+pre.body { white-space: pre-wrap; background: color-mix(in srgb, currentColor 6%, transparent); padding: .8rem; }
+</style>
+</head>
+<body>
+<nav class="top"><a href="/">搜索</a><a href="/review">审核队列</a><a href="/stats">统计</a></nav>
+<h1>登录 · 灵台</h1>
+<p>本服务已开启 Token 鉴权。token 由管理员分配（部署配置 <code>[server]</code> 段 <code>auth_token</code> 的 bootstrap 超管，或管理员经用户管理接口创建账号时一次性分发的个人 token），请向管理员获取。</p>
+<h2>浏览器（Web UI）</h2>
+<p>在任意页面地址后追加 <code>?token=&lt;token&gt;</code> 访问（如 <code>/?token=&lt;token&gt;</code>）：验证通过即换取登录 cookie（HttpOnly）并自动跳回原页面，本会话内无需再带。</p>
+<h2>程序化访问（REST / MCP）</h2>
+<p>请求头携带以下任一：</p>
+<ul>
+<li><code>Authorization: Bearer &lt;token&gt;</code></li>
+<li><code>X-Lingtai-Token: &lt;token&gt;</code></li>
+</ul>
+
+</body>
+</html>
+"##;
+
+/// ldap 配置态：GET /login 渲染表单（零 JS 纯 form）；POST 正确凭证 →
+/// 302 `/` + Set-Cookie（HttpOnly/SameSite=Lax/Path=/；label="web" 入
+/// 令牌行与审计）；cookie 即刻过认证；错凭证 → 401 页含错误消息且
+/// **不含所呈密码**（不回填）；未配置态带有效凭证 POST → 404（与
+/// /api/auth/login 同口径）。
+#[tokio::test]
+async fn login_form_flow_success_wrong_creds_and_unconfigured_404() {
+    let dir = DataDir::new();
+    // 预建号（首枚 label="created"）——web 登录走「既有用户发 token」分支，
+    // 令牌行 label 如实记 "web"
+    let (app, lt, mock) = configured_app(dir.path());
+    let _made = create_user_via_api(&app, "zoe").await;
+
+    // GET：表单在位（method/action/两输入位/密码型输入；无脚本）
+    let resp = req(&app, "GET", "/login", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_string(resp).await;
+    assert!(html.contains("<form"), "表单在位：{html:.200}");
+    assert!(html.contains("action=\"/login\""), "POST 回 /login");
+    assert!(
+        html.contains("name=\"username\"") && html.contains("name=\"password\""),
+        "username/password 输入位在位"
+    );
+    assert!(html.contains("type=\"password\""), "密码位遮蔽");
+    assert!(!html.contains("<script"), "零 JS 铁则");
+
+    // POST 正确凭证：302 / + Set-Cookie；cookie 通道即刻可用
+    let resp = req(
+        &app,
+        "POST",
+        "/login",
+        &form_headers(),
+        "username=zoe&password=pw-right-7",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FOUND, "登录成功 302 回首页");
+    assert_eq!(
+        resp.headers()
+            .get(axum::http::header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/")
+    );
+    let cookie = resp
+        .headers()
+        .get(axum::http::header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("应下发 Set-Cookie")
+        .to_string();
+    let token = cookie
+        .strip_prefix("lingtai_auth=")
+        .and_then(|r| r.strip_suffix("; HttpOnly; SameSite=Lax; Path=/"))
+        .expect("cookie 形态：值 + HttpOnly/SameSite=Lax/Path=/")
+        .to_string();
+    assert_eq!(token.len(), 64, "cookie 值 = 换发的 64 hex token");
+    let resp = req(
+        &app,
+        "GET",
+        "/",
+        &[("cookie".to_string(), format!("lingtai_auth={token}"))],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "cookie 通道即刻过认证");
+
+    // label="web"：令牌行第二枚 + token_issued 审计 payload
+    let toks = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, "zoe")
+        .await
+        .unwrap();
+    let labels: Vec<&str> = toks.iter().map(|t| t.label.as_str()).collect();
+    assert_eq!(labels, vec!["created", "web"], "web 表单登录 label=web");
+    let events = lingtai_core::backend::StoreBackend::list_events_by_kind(
+        &*lt.store,
+        "user.token_issued",
+        5,
+    )
+    .await
+    .unwrap();
+    assert_eq!(events.last().unwrap().payload["label"], "web");
+
+    // 错凭证：401 页含错误消息、不含所呈密码、表单重渲染在位
+    mock.script(Err(LdapError::InvalidCredentials));
+    let resp = req(
+        &app,
+        "POST",
+        "/login",
+        &form_headers(),
+        "username=zoe&password=pw-wrong-9",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "凭据错 401");
+    let html = body_string(resp).await;
+    assert!(html.contains("登录失败"), "错误横幅在位：{html:.200}");
+    assert!(!html.contains("pw-wrong-9"), "所呈密码不得出现在页面");
+    assert!(
+        html.contains("name=\"password\"") && html.contains("action=\"/login\""),
+        "失败重渲染表单在位（不回填）"
+    );
+    assert!(!html.contains("value=\"pw-wrong-9\""), "不回填密码");
+
+    // 未配置态：带有效凭证 POST /login → 404（中间件放行 bootstrap 凭证
+    // → handler NotConfigured → 404，与 /api/auth/login 同口径）
+    let dir2 = DataDir::new();
+    let (app0, _lt0) = authed_test_app(dir2.path(), BOOTSTRAP);
+    let resp = req(
+        &app0,
+        "POST",
+        "/login",
+        &[
+            ("authorization".to_string(), format!("Bearer {BOOTSTRAP}")),
+            (
+                "content-type".to_string(),
+                "application/x-www-form-urlencoded".to_string(),
+            ),
+        ],
+        "username=zoe&password=pw",
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "未配置态带凭证 POST /login → 404（能力不暴露）"
+    );
+}
+
+/// 终审 Minor-2 / T7-⑤：UI 表单失败三分支直测（REST 面已锁，此处补
+/// UI 壳映射）——**BadRequest**（坏 username，白名单先于 LDAP 外呼）→
+/// 400、**Unreachable**（Mock 编程上游不可达）→ 503、**Disabled**
+/// （Mock 放行 + 预置禁用用户）→ 403。三臂各自带对应中文错误横幅，
+/// 页面一律**不含所呈密码**（不回填）；失败重渲染表单在位。
+#[tokio::test]
+async fn login_form_flow_denied_arms_badrequest_unreachable_disabled() {
+    let dir = DataDir::new();
+    let (app, _lt, mock) = configured_app(dir.path());
+    // 预置禁用用户（Disabled 臂素材：LDAP 验证通过仍拒登）
+    let _made = create_user_via_api(&app, "guard").await;
+    let resp = req(
+        &app,
+        "POST",
+        "/api/users/guard/disable",
+        &[("authorization".to_string(), format!("Bearer {BOOTSTRAP}"))],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "预置禁用");
+
+    // 臂一 BadRequest：坏 username（大写不过白名单）→ 400 + 白名单横幅；
+    // 白名单先于 verify——不触 LDAP 外呼
+    let resp = req(
+        &app,
+        "POST",
+        "/login",
+        &form_headers(),
+        "username=Alice&password=pw-arm1-hush",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "坏 username 400");
+    let html = body_string(resp).await;
+    assert!(
+        html.contains("登录失败：") && html.contains("非法"),
+        "白名单错误横幅在位：{html:.200}"
+    );
+    assert!(!html.contains("pw-arm1-hush"), "所呈密码不得出现在页面");
+    assert!(
+        html.contains("action=\"/login\"") && html.contains("type=\"password\""),
+        "失败重渲染表单在位（不回填）"
+    );
+    assert!(
+        mock.recorded().is_empty(),
+        "白名单先于 verify：不触 LDAP：{:?}",
+        mock.recorded()
+    );
+
+    // 臂二 Unreachable：Mock 编程上游不可达 → 503 + 通用横幅（细节只进
+    // 日志，不外泄内文）
+    mock.script(Err(LdapError::Unreachable(
+        "ldap://ldap.example.com:389 connection refused (secret-arm2)".into(),
+    )));
+    let resp = req(
+        &app,
+        "POST",
+        "/login",
+        &form_headers(),
+        "username=guard&password=pw-arm2-hush",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "上游错 503");
+    let html = body_string(resp).await;
+    assert!(
+        html.contains("登录暂不可用（上游不可达）"),
+        "503 通用横幅在位：{html:.200}"
+    );
+    assert!(!html.contains("pw-arm2-hush"), "所呈密码不得出现在页面");
+    assert!(
+        !html.contains("secret-arm2") && !html.contains("connection refused"),
+        "上游细节不外泄：{html:.200}"
+    );
+
+    // 臂三 Disabled：Mock 放行（脚本耗尽恒 Ok）+ 用户已禁用 → 403 +
+    // 禁用横幅（LDAP 验证通过仍拒登不自动恢复）
+    let resp = req(
+        &app,
+        "POST",
+        "/login",
+        &form_headers(),
+        "username=guard&password=pw-arm3-hush",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "禁用拒登 403");
+    let html = body_string(resp).await;
+    assert!(
+        html.contains("账号已被禁用，请联系管理员"),
+        "禁用横幅在位：{html:.200}"
+    );
+    assert!(!html.contains("pw-arm3-hush"), "所呈密码不得出现在页面");
+    assert!(
+        html.contains("action=\"/login\"") && html.contains("type=\"password\""),
+        "失败重渲染表单在位（不回填）"
+    );
+}

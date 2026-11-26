@@ -28,6 +28,34 @@ bind = "0.0.0.0:8420"
 # 配置中的 [auth] 段。完整 runbook 与安全说明见 README「安全：Token 鉴权」
 # 节的用户管理小节。
 
+# LDAP 身份源（M50，整段可选——冻结契约：本文件零生效键，只注释示例；
+# 段内仅允许 ldap 子键，其余键 TOML 解析即拒）：两种绑定形态二选一——
+#   直绑：只配 dn_template（{login} 占位，匿名免服务账号）；
+#   搜索：删 dn_template，配 user_base/user_filter（必备）+
+#         service_dn/service_password（可选服务账号，配则两键同配；
+#         匿名 bind/search 形态有意允许）。
+# 启动校验六条（配置错误不得静默）：url 空 / 两形态同配 / 搜索形态缺
+# base 或 filter / ldaps:// 且 starttls 同开（双重 TLS 封装）/ 绑定形态
+# 必选一（只配 url 拒）/ 孤儿 service_password（无 service_dn 拒）。
+# [auth.ldap]
+# url = "ldap://ldap.example.com:389"    # 必填：ldap://host:389 或
+#                                        # ldaps://host:636（后者连接即 TLS，
+#                                        # 不可再开 starttls）
+# starttls = false                       # 可选：明文端口上协商 STARTTLS
+#                                        # （缺省 false）
+# timeout_secs = 5                       # 可选：连接/搜索超时秒（缺省 5）
+# ---- 形态一：直绑（二选一）----
+# dn_template = "uid={login},ou=people,dc=example,dc=com"
+#                                        # {login} 占位替换登录名后直接
+#                                        # 作为绑定 DN（免服务账号）
+# ---- 形态二：服务账号搜索（base+filter 必备，服务账号可选）----
+# service_dn = "cn=lingtai,ou=apps,dc=example,dc=com"
+#                                        # 先以此服务账号绑定
+# service_password = "change-me"         # 服务账号密码
+# user_base = "ou=people,dc=example,dc=com"
+#                                        # 用户搜索基 DN
+# user_filter = "(uid={login})"          # 用户搜索过滤器（{login} 占位）
+
 [storage]
 data_dir = "./data"
 # 存储后端（M3-4）：缺省 sqlite（单机零配置）；团队部署可选 postgres。

@@ -20,6 +20,8 @@ fn test_state(dir: &std::path::Path) -> AppState {
             backend,
             default_scope: "personal:default".into(),
         },
+        ldap: None,
+        ldap_verifier: None,
     }
 }
 

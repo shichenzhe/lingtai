@@ -16,7 +16,9 @@ This document is the **authoritative reference for every section/key/default** o
 | `server.bind` | `0.0.0.0:8420` | Listen address |
 | `server.auth_token` | none | Bootstrap super admin (optional; the management channel for users-table multi-user mode) |
 | `server.role` | `all` | Cluster role: `all` (default, zero drift) / `api` (stateless read-scaling replica — no guard lock, no scheduler spawn) / `worker` (scheduler holder, behaviorally same as all); the `LINGTAI_ROLE` env overrides (env > toml; unset/empty = no override, unknown value fails startup); cluster roles are PG-only, and `api` rejects `bm25_backend="tantivy"`. See [docs/deployment.md](deployment.md) §7 Topology C |
-| `[auth]` (any form, including an empty section) | — | **Removed**: presence fails startup with migration guidance; accounts live in the users table |
+| `[auth]` (legacy keys such as tokens/admins) | — | **Removed (M15)**: rejected at the TOML **parse layer** with the offending key named; accounts live in the users table |
+| `[auth]` empty section (no ldap sub-key) | — | **Removed (M15)**: the only form that still reaches startup — fails startup with migration guidance attached |
+| `[auth.ldap]` | section absent = off (zero drift) | **LDAP identity source (M50)** — key table below; two binding forms, pick exactly one |
 
 Minimal customization example (for the full commented dictionary see the frozen `config.example.toml` — that file has zero effective keys):
 
@@ -26,6 +28,32 @@ bind = "0.0.0.0:8420"
 # auth_token = "<long random string>"   # Token auth: omit by default = off; a non-empty value = on (bootstrap super-admin channel)
 #                                       # Generation suggestion: openssl rand -hex 32; multi-user accounts are created by the super admin via POST /api/users
 ```
+
+### 1a. LDAP identity source ([auth.ldap], M50)
+
+The whole section is optional — absent = the LDAP login capability is off, existing behavior byte-for-byte (zero drift: `/api/auth/login` stays 404; `/login` stays the notice page — POST gets the existing 401 without credentials, 404 with valid credentials). Only the `ldap` sub-key is legal inside `[auth]` (anything else is rejected at the TOML parse layer). The example file keeps this entire block commented (zero-effective-key invariant). Two binding forms, exactly one: **direct bind** (`dn_template` only) or **search** (`user_base`+`user_filter` mandatory, service account optional).
+
+| Section.key | Default | Description |
+|---|---|---|
+| `auth.ldap.url` | `""` (empty) | LDAP server `ldap://host:389` or `ldaps://host:636` (TLS on connect); section present but url empty fails startup (rule 1) |
+| `auth.ldap.starttls` | false | STARTTLS negotiation on the plaintext port; mutually exclusive with `ldaps://` (rule 4) |
+| `auth.ldap.timeout_secs` | 5 | connect/bind/search timeout (a fresh connection per login, no pool) |
+| `auth.ldap.dn_template` | none | Direct-bind form: user DN template with the `{login}` placeholder (e.g. `uid={login},ou=people,dc=example,dc=com`) — no service account needed |
+| `auth.ldap.service_dn` | none | Search form: service account DN for the pre-bind; legal without `service_password` (anonymous service bind), pairs with it when set |
+| `auth.ldap.service_password` | none | Service account password; present without `service_dn` fails startup (rule 6 — an orphan key is a config leftover) |
+| `auth.ldap.user_base` | none | Search base DN (mandatory in the search form, rule 3) |
+| `auth.ldap.user_filter` | none | Search filter with the `{login}` placeholder, e.g. `(&(objectClass=person)(uid={login}))` (mandatory in the search form, rule 3) |
+
+**Startup validation, six rules (fail-fast — config errors must not be silent; the empty-string `auth_token` precedent)**:
+
+1. Section present but `url` empty → error (configuring the section without a server address is the worst state — must not be silently treated as off);
+2. `dn_template` together with any service-form key (`service_dn`/`service_password`/`user_base`/`user_filter`) → error (direct bind and search are mutually exclusive);
+3. Service form missing `user_base` or `user_filter` → error (the two are mandatory for locating the user DN; `service_dn`/`service_password` are optional — anonymous bind/search is a deliberately allowed form);
+4. `ldaps://` (case-insensitive) + `starttls = true` → error (double TLS wrapping; most servers reject it);
+5. No binding form at all (only `url`) → error (no way to locate the user DN — every login would be Unreachable; fail fast at startup);
+6. Orphan `service_password` without `service_dn` → error (the password only pairs with a service account DN).
+
+LDAP login behavior (pipeline, JIT, multi-token) is in [docs/architecture.md](architecture.md) §5; the login surfaces in [docs/api.md](api.md).
 
 ## 2. Storage ([storage] / [storage.postgres] / [storage.graph])
 

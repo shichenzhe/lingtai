@@ -27,11 +27,14 @@
 #   LINGTAI_TEST_PGSEARCH_DSN  缺省 @15436/lingtai_test（pg_search 主路径）
 #   LINGTAI_TEST_AGE_DSN       缺省 @15436/lingtai_age（AGE 图引擎）
 #   LINGTAI_TEST_NEO4J_URI     缺省 neo4j @17687（Bolt）
+#   LINGTAI_TEST_LDAP_URL      缺省 openldap @1389（M50 LDAP 真库矩阵）
 # 注意：
-#   1. 容器未起时对应 PG/图用例**静默降级**（skip-warn 只跑 sqlite，
+#   1. 容器未起时对应 PG/图/LDAP 用例**静默降级**（skip-warn 只跑 sqlite，
 #      测试数不变）——全段过 ≠ 双后端真跑了；跑前确认容器活着
 #      （docker --context colima-dev ps——PG 面 = lingtai-pg17-all @15436 +
-#      neo4j @17687 两容器；实例级引导〔lingtai_ro 角色 / lingtai_noext /
+#      neo4j @17687 两容器；LDAP 面 = lingtai-openldap-test @1389，**非常驻**
+#      ——测试矩阵惯例跑前起跑完 down，起停见 environments/ldap/README.md；
+#      实例级引导〔lingtai_ro 角色 / lingtai_noext /
 #      lingtai_test_restore 库 / lingtai_age 建 age 扩展与图〕容器重建后
 #      须重做，机器级步骤见项目记忆 lingtai-pg-test-env）。
 #   2. LINGTAI_TEST_PG_RESTORE_DSN 勿配只读用户（lingtai_ro 会在快照
@@ -72,9 +75,10 @@ trap 'mark "TERMINATED (SIGTERM)"; exit 143' TERM
 : "${LINGTAI_TEST_PGSEARCH_DSN:=postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_test}"
 : "${LINGTAI_TEST_AGE_DSN:=postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_age}"
 : "${LINGTAI_TEST_NEO4J_URI:=neo4j://neo4j:lingtai-neo4j@127.0.0.1:17687}"
-export LINGTAI_TEST_PG_DSN LINGTAI_TEST_PGSEARCH_DSN LINGTAI_TEST_AGE_DSN LINGTAI_TEST_NEO4J_URI
+: "${LINGTAI_TEST_LDAP_URL:=ldap://127.0.0.1:1389}"
+export LINGTAI_TEST_PG_DSN LINGTAI_TEST_PGSEARCH_DSN LINGTAI_TEST_AGE_DSN LINGTAI_TEST_NEO4J_URI LINGTAI_TEST_LDAP_URL
 
-echo "== 1) workspace 测试（单容器三库：PG-逃生舱 15436/lingtai_tantivy / PGSEARCH 15436/lingtai_test / AGE 15436/lingtai_age / NEO4J 17687；--all-targets 口径；--show-output 使 skip-warn 进日志——libtest 默认捕获会吞掉通过用例的 stderr，grep 降级信号才有效〔M42-T4 评审 Med-1〕）==" | tee -a "$LOG"
+echo "== 1) workspace 测试（单容器三库：PG-逃生舱 15436/lingtai_tantivy / PGSEARCH 15436/lingtai_test / AGE 15436/lingtai_age / NEO4J 17687 / LDAP 1389（非常驻，未起即静默降级）；--all-targets 口径；--show-output 使 skip-warn 进日志——libtest 默认捕获会吞掉通过用例的 stderr，grep 降级信号才有效〔M42-T4 评审 Med-1〕）==" | tee -a "$LOG"
 seg "1 workspace" cargo test --workspace --all-targets -- --show-output
 
 echo "== 2) example 单测（--examples 独立段——plain workspace 不跑 example 单测，M19 教训）==" | tee -a "$LOG"

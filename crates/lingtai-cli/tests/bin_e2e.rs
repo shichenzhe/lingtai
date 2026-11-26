@@ -10,7 +10,12 @@
 //! - M49（spec §6）：api + worker 双进程同库 e2e——worker 持锁起 / api
 //!   无守卫并存（LINGTAI_ROLE env 覆盖 toml 同验）/ api 写入落库 /
 //!   第二 worker fail-fast / worker 停后 api 读面独立（PG 容器依赖，
-//!   skip-warn 降级）。
+//!   skip-warn 降级）；
+//! - M50（Task 9）：LDAP 真库全链 e2e——真 openldap 容器 + real-serve
+//!   （sqlite tempdir + [auth.ldap] 直绑）+ 真 `lingtai login` 子进程
+//!   （LINGTAI_PASSWORD 非交互）：退出码 0 / auth_token 落盘 / token 调
+//!   /api/search 200 / 底账 JIT 建号行与 user.ldap_login、
+//!   user.token_issued 审计事件（容器未起 skip-warn 降级）。
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -697,4 +702,197 @@ async fn cluster_roles_two_process_e2e() {
         .await
         .unwrap();
     admin.close().await;
+}
+
+// ---- M50（Task 9）：LDAP 真库全链 e2e（真容器 + real-serve + 真 CLI）----
+
+/// 就绪探测（ldap 配置态）：`GET /login` 是公开页（Task 7——ldap 已配置
+/// 为登录表单，恒 200）。不用 M49 的 `/api/index` 200 口径：本用例 serve
+/// 配了 `[server] auth_token`（鉴权在场才有「token → 200」的断言力），
+/// 无凭证请求 `/api/*` 是 401。探测预算 = 100 次 ×（单次 2s 超时 + 200ms
+/// 间隔）——最坏 ~220s、连接拒绝即刻返回时 ~20s；预算内未就绪返回 false。
+async fn wait_login_page_ready(port: u16) -> bool {
+    for _ in 0..100 {
+        if let Ok(Ok(r)) = tokio::time::timeout(Duration::from_secs(2), async {
+            reqwest::get(format!("http://127.0.0.1:{port}/login")).await
+        })
+        .await
+        {
+            if r.status().as_u16() == 200 {
+                return true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    false
+}
+
+/// M50（Task 9）LDAP 真库全链：tempdir 起 `lingtai serve`（**sqlite** 数据
+/// 目录——M20 实例级互斥铁则：e2e 不碰 PG 矩阵；`[auth.ldap]` 直绑指真
+/// openldap 容器）→ 子进程 `lingtai login`（`LINGTAI_PASSWORD` 非交互 +
+/// stdin 喂用户名 + `--config` 指 tempdir 客户端配置——**绝不动
+/// ~/.lingtai**）→ 断言链：
+/// ① 退出码 0 + stdout 确认行（尾 4 位脱敏，与落盘 token 一致）且不回显
+///    密码（密码三不进）；
+/// ② 客户端配置 `auth_token` 落盘（明文全量——R-M15-1 口径，0600 权限归
+///    `Settings::save_to` 既有路径）；
+/// ③ 无 token `/api/search` 401（鉴权在场）→ 换发 token `/api/search`
+///    200（JIT 用户 token 经 users 表 DB 身份源认证）；
+/// ④ SIGTERM 优雅退出后直查 sqlite 底账：`users` 表 JIT 建号行（非超管）+
+///    `user.ldap_login` / `user.token_issued` 审计事件（payload username +
+///    label）。
+/// 容器未起（`LINGTAI_TEST_LDAP_URL` 未设或空白）skip-warn 降级。
+#[tokio::test]
+async fn ldap_login_container_e2e() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let ldap_url = std::env::var("LINGTAI_TEST_LDAP_URL")
+        .ok()
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty());
+    let Some(ldap_url) = ldap_url else {
+        eprintln!("skip-warn: LINGTAI_TEST_LDAP_URL 未设置，LDAP 容器 e2e 跳过");
+        return;
+    };
+
+    let port = free_port().await;
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    // 服务端配置：sqlite（backend 缺省）+ 鉴权在场 + [auth.ldap] 直绑指
+    // 真容器。{{login}} 是 format! 转义——落盘后即 dn_template 的 {login} 占位
+    let cfg = dir.path().join("serve.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[server]\nbind = \"127.0.0.1:{port}\"\nauth_token = \"boot-ldap-e2e\"\n\n\
+             [storage]\ndata_dir = \"{}\"\n\n\
+             [backup]\nstrategy = \"snapshot\"\ninterval_secs = 3600\nkeep = 2\n\n\
+             [auth.ldap]\nurl = \"{ldap_url}\"\n\
+             dn_template = \"uid={{login}},ou=people,dc=lingtai,dc=test\"\n",
+            data_dir.display()
+        ),
+    )
+    .unwrap();
+    let log = dir.path().join("serve.log");
+    let mut serve = KillOnDrop(
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_lingtai"))
+            .args(["-l", "info", "serve", "--config"])
+            .arg(&cfg)
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .expect("spawn lingtai serve"),
+    );
+    if !wait_login_page_ready(port).await {
+        panic!(
+            "serve 探测 100 次未就绪（最坏预算 ~220s）；日志：{}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+    }
+
+    // ①② 真 CLI login：--config 指 tempdir（首登机器骨架起步语义），
+    // username 走 stdin（可见读），密码走 env 非交互通道（不进 argv）。
+    // tokio Command + 30s timeout 罩 wait（:629 先例形态）——login 卡死
+    // （如交互读挂起）时 fail 而非 hang 整个测试
+    let client_cfg = dir.path().join("client.toml");
+    let mut login = tokio::process::Command::new(env!("CARGO_BIN_EXE_lingtai"))
+        .args(["--config"])
+        .arg(&client_cfg)
+        .args(["login", "--label", "e2e-ldap"])
+        .env("LINGTAI_PASSWORD", "alicepass")
+        .env("LINGTAI_URL", format!("http://127.0.0.1:{port}"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn lingtai login");
+    {
+        let mut stdin = login.stdin.take().expect("login stdin");
+        stdin.write_all(b"alice\n").await.expect("喂用户名");
+    }
+    let out = tokio::time::timeout(Duration::from_secs(30), login.wait_with_output())
+        .await
+        .expect("lingtai login 30s 内未完成（防挂死——fail 而非 hang）")
+        .expect("wait lingtai login");
+    assert!(
+        out.status.success(),
+        "login 应退出码 0；stderr：{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("login ok: alice label=e2e-ldap"),
+        "stdout 应有确认行：{stdout}"
+    );
+    assert!(
+        !stdout.contains("alicepass"),
+        "stdout 不得回显密码（密码三不进）：{stdout}"
+    );
+
+    // 客户端配置 token 落盘（明文全量）；确认行尾 4 位与之一致
+    let raw = std::fs::read_to_string(&client_cfg).expect("auth_token 应落盘");
+    let parsed: toml::Value = toml::from_str(&raw).expect("client.toml 应为合法 TOML");
+    let token = parsed["client"]["auth_token"]
+        .as_str()
+        .expect("[client].auth_token 落盘")
+        .to_string();
+    assert!(!token.is_empty(), "换发 token 非空");
+    let tail4 = &token[token.len() - 4..];
+    assert!(
+        stdout.contains(&format!("token=****{tail4}")),
+        "确认行尾 4 位脱敏应与落盘 token 一致：{stdout}"
+    );
+
+    // ③ 无 token 401（鉴权在场，200 不是无鉴权态放水）→ 换发 token 200
+    let r = reqwest::get(format!("http://127.0.0.1:{port}/api/search?q=e2e"))
+        .await
+        .expect("无 token 请求应到达");
+    assert_eq!(r.status().as_u16(), 401, "无 token 应 401");
+    let r = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/api/search?q=e2e"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("带 token 请求应到达");
+    assert_eq!(r.status().as_u16(), 200, "换发 token 调 /api/search 应 200");
+
+    // ④ 停 serve（优雅退出，锁释放）后直查 sqlite 底账
+    let kill = std::process::Command::new("kill")
+        .arg("-TERM")
+        .arg(serve.0.id().expect("serve pid").to_string())
+        .status()
+        .expect("kill -TERM serve");
+    assert!(kill.success(), "kill -TERM 应成功发出");
+    let status = tokio::time::timeout(Duration::from_secs(15), serve.0.wait())
+        .await
+        .expect("serve 15s 内未退出")
+        .expect("wait serve 失败");
+    assert!(status.success(), "SIGTERM 优雅退出应为 0：{status:?}");
+
+    use lingtai_core::backend::StoreBackend;
+    let lt = Lingtai::open(&data_dir).expect("打开 e2e 数据目录");
+    let alice = StoreBackend::get_user(&*lt.store, "alice")
+        .await
+        .expect("users 表读取")
+        .expect("JIT 建号行应落库");
+    assert_eq!(alice.username, "alice");
+    assert!(!alice.is_admin, "JIT 建号恒非超管");
+    let payloads = StoreBackend::latest_event_payloads(
+        &*lt.store,
+        &[
+            "user.ldap_login".to_string(),
+            "user.token_issued".to_string(),
+        ],
+    )
+    .await
+    .expect("审计事件读取");
+    assert_eq!(payloads.len(), 2, "两审计事件齐落：{payloads:?}");
+    for (kind, payload) in &payloads {
+        let p = payload
+            .as_ref()
+            .unwrap_or_else(|| panic!("{kind} 应有 payload"));
+        assert_eq!(p["username"], "alice", "{kind} payload 含 username");
+        assert_eq!(p["label"], "e2e-ldap", "{kind} label 应记 CLI 传入值");
+        assert!(!p.to_string().contains("alicepass"), "{kind} 不含密码");
+    }
 }

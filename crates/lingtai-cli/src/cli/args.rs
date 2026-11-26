@@ -14,7 +14,7 @@ pub struct Cli {
     #[arg(short, long, global = true, value_enum, default_value = "warn")]
     pub log_level: LogLevel,
 
-    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml；save/search/get/index/gen/embed/local/doctor/config 生效；install/uninstall 不读客户端配置（纯接线动作））
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml；save/search/get/index/gen/embed/local/doctor/config/login 生效；install/uninstall 不读客户端配置（纯接线动作））
     ///
     /// 注意：serve/local 子命令另带同名 --config 且语义不同——serve 的是服务端 TOML
     /// （[server]/[storage]/[backup]），local 的是网关客户端配置文件；跟在子命令后的
@@ -265,6 +265,13 @@ pub enum Command {
         /// --qa-judge 同给（单独给报错——per_query 是 QA 链逐查询分数）
         #[arg(long)]
         qa_per_query: bool,
+    },
+    /// LDAP 登录换发 token 并落盘客户端配置（M50 Task 8：交互读用户名
+    ///   （可见）与密码（隐藏）；密码优先 LINGTAI_PASSWORD env 非交互注入）
+    Login {
+        /// 换发令牌的标签（缺省 hostname -s；审计事件与令牌列表展示用）
+        #[arg(long)]
+        label: Option<String>,
     },
     /// 一键接入 AI Agent 客户端（写 MCP 注册/hooks/记忆规范；stdio 形态，
     /// 凭证收敛在 ~/.lingtai/config.toml 不落第三方配置）
@@ -699,6 +706,24 @@ mod tests {
             }
             other => panic!("应解析为 Eval，实际 {other:?}"),
         }
+    }
+
+    #[test]
+    fn login_flags_parse() {
+        // 缺省：无 --label（运行时取 hostname -s）
+        let cli = Cli::try_parse_from(["lingtai", "login"]).unwrap();
+        match cli.command {
+            Command::Login { label } => assert_eq!(label, None),
+            other => panic!("应解析为 Login，实际 {other:?}"),
+        }
+        // 显式 --label
+        let cli = Cli::try_parse_from(["lingtai", "login", "--label", "mac-x"]).unwrap();
+        match cli.command {
+            Command::Login { label } => assert_eq!(label.as_deref(), Some("mac-x")),
+            other => panic!("应解析为 Login，实际 {other:?}"),
+        }
+        // 密码不做命令行参数（三不进之 argv 面）：带位置参数应拒绝
+        assert!(Cli::try_parse_from(["lingtai", "login", "pw"]).is_err());
     }
 
     #[test]

@@ -11,6 +11,9 @@
 //! M15 Task B 起账号管理页 `/users`（超管可视：users 表列表 + 建号表单 +
 //! 重置/禁用/启用/删除；token 创建/重置后在结果页**一次性**显示——不走
 //! 303（重定向即丢），再次 GET 不可复得；锁死/校验失败以横幅重渲染）；
+//! M50 Task 7 起行内扩「设为/撤销超管」表单（REST PATCH 同 DAO 同审计）
+//! 与令牌管理子页 `/users/{u}/tokens`（label/created_at 列表、行级吊销
+//! 与重置换发；吊销 303 PRG 回子页）；
 //! M23 起 SVG 邻域页 `/graph`（R-M23-4：服务端渲染 SVG——种子居中辐射
 //! 布局、边深浅映射 weight、reason 悬停提示、节点 href 点击=新种子；
 //! 纯 SVG 零 JS，门与 `/api/graph` 同套，见 [`graph_page`]）；
@@ -71,6 +74,9 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/stats", get(stats))
         .route("/acl", get(acl_page))
         .route("/users", get(users_page))
+        // M50 Task 7（spec §3）：令牌管理子页（超管门；label/created_at
+        // 列表 + 行级吊销 + 重置换发表单）
+        .route("/users/{username}/tokens", get(user_tokens_page))
         // M44 Task 6（spec Part C，R-M44-5）：项目归属管理页 + 写路径
         .route("/project-team", get(project_team_page))
         .route("/project-team/set", post(ui_project_team_set))
@@ -93,6 +99,13 @@ pub fn router() -> Router<Arc<AppState>> {
         .route(
             "/ui/users/{username}/reset-token",
             post(ui_users_reset_token),
+        )
+        // M50 Task 7（spec §3）：设/撤超管表单 + 令牌行级吊销（均超管门，
+        // 对称 ui_users_disable 先例；set-admin 与 REST PATCH 同 DAO 同审计）
+        .route("/ui/users/{username}/set-admin", post(ui_users_set_admin))
+        .route(
+            "/ui/users/{username}/tokens/{id}/revoke",
+            post(ui_users_token_revoke),
         )
         .route("/ui/users/{username}/disable", post(ui_users_disable))
         .route("/ui/users/{username}/enable", post(ui_users_enable))
@@ -2066,8 +2079,9 @@ async fn ui_teams_meta(
 // ---- M15 Task B：/users 账号管理页（超管可视；零 JS；token 一次性显示） ----
 
 /// GET /users：账号列表（username/角色/created/状态）+ 建号表单 + 行内
-/// 重置/禁用/启用/删除。权限门同 REST（仅超管；无鉴权信任态放行），
-/// 非超管 403 页（导航不给出入口，直达者同样拦下）。
+/// 令牌子页入口/设撤超管/重置/禁用/启用/删除（M50 Task 7 起行内扩两面）。
+/// 权限门同 REST（仅超管；无鉴权信任态放行），非超管 403 页（导航不给
+/// 出入口，直达者同样拦下）。
 async fn users_page(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -2146,11 +2160,33 @@ async fn users_page_response(
             ("启用中", inline("disable", "禁用"))
         };
         let role = if u.is_admin { "超管" } else { "普通" };
+        // M50 Task 7：行级「设为/撤销超管」表单（is_admin 隐藏位随当前角色
+        // 取反——POST /ui/users/{u}/set-admin，REST PATCH 同 DAO 同审计）
+        // + 令牌管理子页入口
+        let (flip_val, flip_label) = if u.is_admin {
+            ("false", "撤销超管")
+        } else {
+            ("true", "设为超管")
+        };
+        let set_admin = format!(
+            "<form class=\"inline\" method=\"post\" action=\"/ui/users/{u}/set-admin\">\n\
+             <input type=\"hidden\" name=\"is_admin\" value=\"{v}\">\n\
+             <button type=\"submit\">{label}</button>\n</form>\n",
+            u = html_escape(&u.username),
+            v = flip_val,
+            label = flip_label,
+        );
+        let tokens_link = format!(
+            "<a href=\"/users/{u}/tokens\">令牌</a>\n",
+            u = html_escape(&u.username),
+        );
         table.push_str(&format!(
             "<tr><td>{}</td><td>{role}</td><td>{}</td><td>{state}</td>\n\
-             <td>{}{}{}</td></tr>\n",
+             <td>{}{}{}{}{}</td></tr>\n",
             html_escape(&u.username),
             html_escape(&u.created_at),
+            tokens_link,
+            set_admin,
             inline("reset-token", "重置 token"),
             flip,
             inline("delete", "删除"),
@@ -2284,12 +2320,193 @@ async fn ui_users_reset_token(
     }
     let token = crate::auth::generate_user_token();
     let hash = crate::auth::sha256_hex(&token);
-    if let Err(e) = st.lt.store.set_user_token_hash(&username, &hash).await {
+    if let Err(e) = st.lt.store.reset_user_token(&username, &hash).await {
         return crate::api::error_response(e);
     }
     let actor = users_actor(auth.as_deref());
     crate::api::audit_user_event(&st, crate::api::USER_EVENT_TOKEN_RESET, &actor, &username).await;
     users_page_response(&st, auth.as_deref(), None, Some((&username, &token))).await
+}
+
+/// POST /ui/users/{u}/set-admin 的表单位（M50 Task 7）：隐藏 input 的
+/// 固定两值——非法值 400 横幅收口（不猜真意；REST PATCH 的 serde bool
+/// 拒收同语义异皮）。
+#[derive(Deserialize)]
+struct SetAdminForm {
+    #[serde(default)]
+    is_admin: String,
+}
+
+/// POST /ui/users/{u}/set-admin（M50 Task 7）：设/撤超管——与 REST
+/// `PATCH /api/users/{u} {is_admin}` 同口径消费
+/// [`lingtai_core::backend::StoreBackend::set_user_admin`]（最后超管
+/// 单语句锁死）；缺用户 404 横幅；锁死拒绝 → 409 横幅重渲染（角色不变）；
+/// 成功 303 PRG 回 /users；审计 `user.role_changed`（payload = username +
+/// is_admin，REST 同款 [`crate::api::audit_user_event_payload`]）。
+async fn ui_users_set_admin(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path(username): Path<String>,
+    Form(f): Form<SetAdminForm>,
+) -> Response {
+    if crate::auth::user_management_denied(auth.as_deref()).is_some() {
+        return users_forbidden_response();
+    }
+    let is_admin = match f.is_admin.as_str() {
+        "true" => true,
+        "false" => false,
+        other => {
+            return users_page_response(
+                &st,
+                auth.as_deref(),
+                Some((
+                    StatusCode::BAD_REQUEST,
+                    format!("is_admin 字段须为 true/false（收到 {other:?}）"),
+                )),
+                None,
+            )
+            .await;
+        }
+    };
+    // 前置读只负责 404（锁死与否由单语句的生效判定——disable/delete 同款）
+    if let Some(resp) = users_target_missing(&st, auth.as_deref(), &username).await {
+        return resp;
+    }
+    let applied = match st.lt.store.set_user_admin(&username, is_admin).await {
+        Ok(b) => b,
+        Err(e) => return crate::api::error_response(e),
+    };
+    if !applied {
+        return users_page_response(
+            &st,
+            auth.as_deref(),
+            Some((
+                StatusCode::CONFLICT,
+                format!(
+                    "拒绝移除最后一个超管账号 {username:?}（降级需存在其他超管行——\
+                     请先创建第二个超管）"
+                ),
+            )),
+            None,
+        )
+        .await;
+    }
+    let actor = users_actor(auth.as_deref());
+    crate::api::audit_user_event_payload(
+        &st,
+        crate::api::USER_EVENT_ROLE_CHANGED,
+        &actor,
+        serde_json::json!({ "username": username, "is_admin": is_admin }),
+    )
+    .await;
+    Redirect::to("/users").into_response()
+}
+
+/// GET /users/{u}/tokens（M50 Task 7）：令牌管理子页（超管门）——
+/// (label, created_at) 列表 + 行级吊销表单（[`ui_users_token_revoke`]）
+/// +「重置全部并换发」表单（**复用** [`ui_users_reset_token`] 动作——新
+/// token 一次性横幅沿 /users 页先例）；缺用户以 /users 页 404 横幅呈现
+/// （[`users_target_missing`] 先例）。列表源
+/// [`lingtai_core::backend::TokenRecord`] 无 hash 字段——明文/hash 永不
+/// 上页（R-M15-1 编译期锁死）。
+async fn user_tokens_page(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path(username): Path<String>,
+) -> Response {
+    if crate::auth::user_management_denied(auth.as_deref()).is_some() {
+        return users_forbidden_response();
+    }
+    if let Some(resp) = users_target_missing(&st, auth.as_deref(), &username).await {
+        return resp;
+    }
+    let rows = match st.lt.store.list_tokens(&username).await {
+        Ok(r) => r,
+        Err(e) => return crate::api::error_response(e),
+    };
+    let mut table = String::from(
+        "<h2>令牌列表</h2>\n<table class=\"fields\">\n\
+         <tr><th>label</th><th>签发时间</th><th>操作</th></tr>\n",
+    );
+    if rows.is_empty() {
+        table = String::from(
+            "<h2>令牌列表</h2>\n<p class=\"meta\">暂无令牌——建号/重置/登录签发后此处可见\n\
+             （label 记来源：建号 \"created\"、重置 \"reset\"、登录记请求标签如 \"web\"）。</p>\n",
+        );
+    }
+    for t in &rows {
+        let revoke = format!(
+            "<form class=\"inline\" method=\"post\" action=\"/ui/users/{u}/tokens/{id}/revoke\">\n\
+             <button type=\"submit\">吊销</button>\n</form>\n",
+            u = html_escape(&username),
+            id = t.id,
+        );
+        table.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td>\n<td>{}</td></tr>\n",
+            html_escape(&t.label),
+            html_escape(&t.created_at),
+            revoke,
+        ));
+    }
+    if !rows.is_empty() {
+        table.push_str("</table>\n");
+    }
+    let reset = format!(
+        "<h2>重置全部并换发</h2>\n\
+         <form class=\"inline\" method=\"post\" action=\"/ui/users/{u}/reset-token\">\n\
+         <button type=\"submit\">重置全部并换发</button>\n</form>\n\
+         <p class=\"meta\">重置 = 该账号现有令牌<strong>全部失效</strong>并换发新 token\n\
+         （结果页一次性显示——明文不落库；错过只能再重置）。</p>\n",
+        u = html_escape(&username),
+    );
+    let body = format!(
+        "<h1>令牌 · {u}</h1>\n<p class=\"meta\"><a href=\"/users\">← 返回账号列表</a></p>\n\
+         {table}{reset}",
+        u = html_escape(&username),
+    );
+    (
+        StatusCode::OK,
+        Html(page_with_admin(
+            &format!("令牌 · {username} · 灵台"),
+            &body,
+            nav_admin_links(auth.as_deref()),
+        )),
+    )
+        .into_response()
+}
+
+/// POST /ui/users/{u}/tokens/{id}/revoke（M50 Task 7）：吊销一枚——幂等
+/// （行不存在再点 = 无操作，REST DELETE 204 同语义）；username 定域
+/// （DAO `WHERE username AND id` 双键）；成功 303 PRG 回子页；审计
+/// `user.token_revoked`（payload = username + id，**仅实际删行时落**——
+/// REST 同款）。非数字 id 由 Path 提取器拒收 400。
+async fn ui_users_token_revoke(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path((username, id)): Path<(String, i64)>,
+) -> Response {
+    if crate::auth::user_management_denied(auth.as_deref()).is_some() {
+        return users_forbidden_response();
+    }
+    if let Some(resp) = users_target_missing(&st, auth.as_deref(), &username).await {
+        return resp;
+    }
+    let revoked = match st.lt.store.revoke_token(&username, id).await {
+        Ok(n) => n,
+        Err(e) => return crate::api::error_response(e),
+    };
+    if revoked > 0 {
+        let actor = users_actor(auth.as_deref());
+        crate::api::audit_user_event_payload(
+            &st,
+            crate::api::USER_EVENT_TOKEN_REVOKED,
+            &actor,
+            serde_json::json!({ "username": username, "id": id }),
+        )
+        .await;
+    }
+    // username 已过存在性检查——库内行必经白名单/管道校验，URL 安全
+    Redirect::to(&format!("/users/{username}/tokens")).into_response()
 }
 
 /// POST /ui/users/{u}/disable：软禁用（最后超管锁死由 core 单语句判定，
