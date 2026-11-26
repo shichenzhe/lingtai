@@ -1540,12 +1540,18 @@ pub trait StoreBackend: Send + Sync {
     /// 建用户（username 主键兜底）+ 首枚令牌（label=`"created"`，同事务/同锁
     /// 原子）；token_hash 唯一索引兜底——重复由调用方前置 get_user 判 409，
     /// 库级约束为并发兜底。username 白名单与 token 形态校验在 serve 写入面
-    /// 收口（API 是唯一写者）。
+    /// 收口（API 是唯一写者）。M54（spec §1 勘误，协调器裁定 2026-11-26）
+    /// 增 `expires_at: Option<&str>`（镜像 [`Self::issue_token`] 形态）：
+    /// JIT 建号首枚**同样尊重 TTL**——用户显式带 TTL 登录却拿永久 token
+    /// 是静默降级安全语义；`None` = 永久（管理员建号/无 TTL 登录零漂移）；
+    /// 到期串由调用方用与 DAO 同源的 RFC3339 工具现算，钳制与换算归
+    /// REST/CLI 层。
     async fn create_user(
         &self,
         username: &str,
         token_hash: &str,
         is_admin: bool,
+        expires_at: Option<&str>,
     ) -> anyhow::Result<()>;
 
     /// 签发一枚令牌（M50，spec §2；M54 增可选 TTL）：hash 入 `user_tokens`

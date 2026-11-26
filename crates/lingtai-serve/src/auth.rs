@@ -1046,6 +1046,7 @@ mod tests {
                 name,
                 &sha256_hex(token),
                 is_admin,
+                None,
             )
             .await
             .unwrap();
@@ -1117,7 +1118,7 @@ mod tests {
         let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
         std::mem::forget(dir); // Lingtai（tantivy 收尾线程）存活期覆盖目录
         lt.store
-            .create_user("empty-hash", &sha256_hex(""), false)
+            .create_user("empty-hash", &sha256_hex(""), false, None)
             .await
             .unwrap();
         let ids = AuthIdentities::db_backed(None, lt);

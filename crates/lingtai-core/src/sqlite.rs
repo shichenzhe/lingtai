@@ -2118,12 +2118,15 @@ impl SqliteStore {
     /// token_hash 唯一索引兜底——重复由调用方前置 get_user 判 409，库级
     /// 约束为并发兜底）。单事务两步（令牌 INSERT 撞 UNIQUE 时 users 行
     /// 一并回滚——与 PG 同语义）；首枚 label="created"（区分迁移
-    /// "migrated" 与 reset 行）。
+    /// "migrated" 与 reset 行）。M54（spec §1 勘误）：`expires_at`
+    /// Some = 首枚带 TTL（JIT 登录尊重 TTL——镜像 issue_token 形态），
+    /// None = 永久（缺省零漂移）。
     pub(crate) fn create_user(
         &self,
         username: &str,
         token_hash: &str,
         is_admin: bool,
+        expires_at: Option<&str>,
     ) -> anyhow::Result<()> {
         let conn = self.inner.conn.lock().unwrap();
         conn.execute_batch("BEGIN")?;
@@ -2135,9 +2138,9 @@ impl SqliteStore {
             )
             .context("insert user")?;
             conn.execute(
-                "INSERT INTO user_tokens (username, token_hash, label, created_at)
-                 VALUES (?1, ?2, 'created', ?3)",
-                params![username, token_hash, now_rfc3339()],
+                "INSERT INTO user_tokens (username, token_hash, label, created_at, expires_at)
+                 VALUES (?1, ?2, 'created', ?3, ?4)",
+                params![username, token_hash, now_rfc3339(), expires_at],
             )
             .context("insert first user token")?;
             Ok(())
@@ -3920,11 +3923,16 @@ impl StoreBackend for SqliteStore {
         username: &str,
         token_hash: &str,
         is_admin: bool,
+        expires_at: Option<&str>,
     ) -> anyhow::Result<()> {
         let store = self.clone();
         let username = username.to_string();
         let token_hash = token_hash.to_string();
-        on_blocking_pool(move || store.create_user(&username, &token_hash, is_admin)).await
+        let expires_at = expires_at.map(str::to_string);
+        on_blocking_pool(move || {
+            store.create_user(&username, &token_hash, is_admin, expires_at.as_deref())
+        })
+        .await
     }
 
     async fn issue_token(
@@ -5668,8 +5676,8 @@ mod tests {
         assert!(s.list_users().unwrap().is_empty());
 
         // 建号：普通 + 超管
-        s.create_user("alice", "hash-alice", false).unwrap();
-        s.create_user("root", "hash-root", true).unwrap();
+        s.create_user("alice", "hash-alice", false, None).unwrap();
+        s.create_user("root", "hash-root", true, None).unwrap();
         assert_eq!(s.count_admin_users().unwrap(), 1, "仅 root 是超管");
 
         // find_by_token_hash：命中 / 未命中
@@ -5746,7 +5754,7 @@ mod tests {
         );
 
         // 唯一索引兜底：同 token_hash 二次入库被库级约束拒绝
-        let dup = s.create_user("carol", "hash-root", false);
+        let dup = s.create_user("carol", "hash-root", false, None);
         assert!(dup.is_err(), "token_hash UNIQUE 应拒绝重复");
     }
 
@@ -5762,8 +5770,8 @@ mod tests {
         assert!(!s.disable_user_guard_last_admin("root").unwrap());
         assert!(!s.delete_user_cascade_guard_last_admin("root").unwrap());
 
-        s.create_user("root", "hash-root", true).unwrap();
-        s.create_user("alice", "hash-alice", false).unwrap();
+        s.create_user("root", "hash-root", true, None).unwrap();
+        s.create_user("alice", "hash-alice", false, None).unwrap();
         s.set_acl("team:eng", "alice", crate::backend::Role::Writer)
             .unwrap();
         // 唯一超管行：disable / delete 均 false 且无副作用
@@ -5788,7 +5796,7 @@ mod tests {
 
         // 第二超管在账 → root 可禁；root 的 is_admin 行在账 → root2 可删；
         // 随后 root 成唯一（已禁用）超管行 → 仍锁（计数含禁用行）
-        s.create_user("root2", "hash-root2", true).unwrap();
+        s.create_user("root2", "hash-root2", true, None).unwrap();
         assert!(
             s.disable_user_guard_last_admin("root").unwrap(),
             "第二超管在账，root 可禁"
@@ -5828,7 +5836,7 @@ mod tests {
         let db = dir.path().join("lingtai.db");
         {
             let s = SqliteStore::open_with_dims(&db, 2).unwrap();
-            s.create_user("alice", "hash-alice", false).unwrap();
+            s.create_user("alice", "hash-alice", false, None).unwrap();
             assert_eq!(s.list_users().unwrap().len(), 1, "前置：行已落");
             drop(s);
         }
@@ -5847,7 +5855,7 @@ mod tests {
             s2.list_users().unwrap().is_empty(),
             "自愈补建的是空表（账号不恢复）"
         );
-        s2.create_user("bob", "hash-bob", false).unwrap();
+        s2.create_user("bob", "hash-bob", false, None).unwrap();
         assert_eq!(s2.list_users().unwrap().len(), 1, "DAO 随即可用");
         drop(s2);
         let s3 = SqliteStore::open_with_dims(&db, 2).unwrap();
@@ -5879,7 +5887,7 @@ mod tests {
     #[test]
     fn user_tokens_issue_list_revoke_roundtrip() {
         let s = tmp_store();
-        s.create_user("alice", "hash-created", false).unwrap();
+        s.create_user("alice", "hash-created", false, None).unwrap();
         // 缺用户签发 → NotFound（REST 404 同口径）
         assert!(matches!(
             s.issue_token("ghost", "hash-x", "a", None)
@@ -5917,7 +5925,7 @@ mod tests {
         assert_eq!(s.revoke_token("alice", id1).unwrap(), 0, "幂等空转");
 
         // username 定域：bob 名义吊不动 alice 的行
-        s.create_user("bob", "hash-bob", false).unwrap();
+        s.create_user("bob", "hash-bob", false, None).unwrap();
         assert_eq!(s.revoke_token("bob", id2).unwrap(), 0, "跨用户吊销定向拒绝");
         assert!(s.find_user_by_token_hash("hash-b").unwrap().is_some());
     }
@@ -5928,7 +5936,7 @@ mod tests {
     #[test]
     fn user_tokens_reset_and_revoke_all() {
         let s = tmp_store();
-        s.create_user("alice", "hash-0", false).unwrap();
+        s.create_user("alice", "hash-0", false, None).unwrap();
         s.issue_token("alice", "hash-1", "a", None).unwrap();
         s.issue_token("alice", "hash-2", "b", None).unwrap();
         assert_eq!(s.list_tokens("alice").unwrap().len(), 3);
@@ -5973,7 +5981,7 @@ mod tests {
         ));
 
         // UNIQUE 兜底：他人已占的 hash 二次签发被库级约束拒绝
-        s.create_user("carol", "hash-carol", false).unwrap();
+        s.create_user("carol", "hash-carol", false, None).unwrap();
         assert!(
             s.issue_token("alice", "hash-carol", "dup", None).is_err(),
             "token_hash UNIQUE 应拒绝重复"
@@ -5987,8 +5995,8 @@ mod tests {
     #[test]
     fn user_tokens_admin_disable_and_delete_cascade() {
         let s = tmp_store();
-        s.create_user("alice", "hash-alice", false).unwrap();
-        s.create_user("root", "hash-root", true).unwrap();
+        s.create_user("alice", "hash-alice", false, None).unwrap();
+        s.create_user("root", "hash-root", true, None).unwrap();
 
         // 唯一超管降级锁死：root 是唯一 is_admin 行
         assert!(
@@ -6004,7 +6012,7 @@ mod tests {
         );
 
         // 二号超管在账 → 降一号放行
-        s.create_user("root2", "hash-root2", true).unwrap();
+        s.create_user("root2", "hash-root2", true, None).unwrap();
         assert!(
             s.set_user_admin("root", false).unwrap(),
             "二号在账，降 root 放行"
@@ -6136,7 +6144,7 @@ mod tests {
         let db = dir.path().join("lingtai.db");
         {
             let s = SqliteStore::open_with_dims(&db, 2).unwrap();
-            s.create_user("alice", "hash-alice", false).unwrap();
+            s.create_user("alice", "hash-alice", false, None).unwrap();
             assert_eq!(s.list_tokens("alice").unwrap().len(), 1, "前置：令牌行已落");
             drop(s);
         }
@@ -6170,7 +6178,7 @@ mod tests {
             dt.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
         };
         let s = tmp_store();
-        s.create_user("alice", "hash-created", false).unwrap();
+        s.create_user("alice", "hash-created", false, None).unwrap();
         s.issue_token(
             "alice",
             "hash-future",
@@ -6211,7 +6219,59 @@ mod tests {
         );
         assert!(
             s.find_user_by_token_hash("hash-created").unwrap().is_some(),
-            "建号首枚恒永久（JIT create_user 不带 TTL）"
+            "建号首枚（create_user None）恒永久"
+        );
+    }
+
+    /// M54（spec §1 勘误，协调器裁定 2026-11-26）：`create_user` 增
+    /// `expires_at`（镜像 issue_token 形态）——JIT 建号首枚同样尊重
+    /// TTL。Some：首枚行带到期（原样回读）、过期后认证 None（401 语义）；
+    /// None：恒永久（缺省零漂移）。
+    #[test]
+    fn user_tokens_create_user_respects_ttl() {
+        let rfc = |dt: chrono::DateTime<chrono::Utc>| {
+            dt.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+        };
+        let s = tmp_store();
+        s.create_user(
+            "vera",
+            "hash-jit-ttl",
+            false,
+            Some(&rfc(chrono::Utc::now() + chrono::Duration::hours(1))),
+        )
+        .unwrap();
+        s.create_user("walt", "hash-jit-forever", false, None)
+            .unwrap();
+        let toks = s.list_tokens("vera").unwrap();
+        assert_eq!(toks.len(), 1);
+        assert_eq!(toks[0].label, "created", "首枚 label 固定");
+        assert!(
+            toks[0].expires_at.is_some(),
+            "JIT + TTL 首枚应带到期（spec §1 勘误）"
+        );
+        assert!(
+            s.find_user_by_token_hash("hash-jit-ttl").unwrap().is_some(),
+            "未到期照常认证"
+        );
+        // 时间伪造过期：直改行到期串为过去时（与 v17 过滤同一面）
+        {
+            let conn = s.inner.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE user_tokens SET expires_at = '2000-01-01T00:00:00.000000000Z' \
+                 WHERE username = 'vera'",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(
+            s.find_user_by_token_hash("hash-jit-ttl").unwrap().is_none(),
+            "过期后 = 未知 token 同语义（401）"
+        );
+        assert!(
+            s.find_user_by_token_hash("hash-jit-forever")
+                .unwrap()
+                .is_some(),
+            "create_user None 首枚恒永久（缺省零漂移）"
         );
     }
 
@@ -6223,13 +6283,16 @@ mod tests {
         let exp = (chrono::Utc::now() + chrono::Duration::hours(1))
             .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
         let s = tmp_store();
-        s.create_user("alice", "hash-0", false).unwrap();
+        s.create_user("alice", "hash-0", false, None).unwrap();
         s.issue_token("alice", "hash-1", "a", Some(&exp)).unwrap();
         s.issue_token("alice", "hash-2", "b", None).unwrap();
         let toks = s.list_tokens("alice").unwrap();
         assert_eq!(toks.len(), 3, "建号首枚 + 追加两枚");
         assert_eq!(toks[0].label, "created");
-        assert_eq!(toks[0].expires_at, None, "建号首枚（JIT）恒永久");
+        assert_eq!(
+            toks[0].expires_at, None,
+            "建号首枚（create_user None）恒永久"
+        );
         assert_eq!(
             toks[1].expires_at.as_deref(),
             Some(exp.as_str()),
@@ -6335,7 +6398,7 @@ mod tests {
         let db = dir.path().join("lingtai.db");
         {
             let s = SqliteStore::open_with_dims(&db, 2).unwrap();
-            s.create_user("alice", "hash-alice", false).unwrap();
+            s.create_user("alice", "hash-alice", false, None).unwrap();
             drop(s);
         }
         {

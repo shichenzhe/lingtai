@@ -871,15 +871,19 @@ async fn login_ttl_clamped_at_60_secs_min_and_365_days_max() {
     );
 }
 
-/// 边界锁定（spec §1 签发面）：JIT 建号 + TTL 请求 → 首枚仍恒永久
-/// （`create_user` 原子首枚无 TTL 面——「JIT `create_user` 首枚恒 NULL」）；
-/// 审计 `user.token_issued` **不带** `expires_in_secs`——审计键只记实际
-/// 生效的 TTL，不为永久令牌记虚值（安全审计面不得误导）。
+/// 边界修正（spec §1 勘误，协调器裁定 2026-11-26）：JIT + TTL 首枚
+/// **同样尊重 TTL**——`create_user` 扩 `expires_at` 参数（镜像
+/// `issue_token` 形态）。JIT + 3600：首枚（label="created"）带到期
+/// ≈ now+3600、窗口内可用；审计 `user.token_issued` **带** TTL 键
+/// （实际生效——疑虑 2 裁定沿袭）；时间伪造过期（直连 sqlite UPDATE
+/// 过去时）→ 同 token 401。JIT 无 TTL：首枚恒永久 + 审计不带键
+/// （老断言的另一半保留——无 TTL 登录零漂移）。
 #[tokio::test]
-async fn jit_login_with_ttl_first_token_stays_permanent_per_spec() {
+async fn jit_login_with_ttl_first_token_respects_ttl() {
     let dir = DataDir::new();
     let (app, lt, _mock) = configured_app(dir.path());
 
+    // JIT + TTL：首枚带到期（≈ now+3600）、窗口内可用、审计带键
     let resp = login(
         &app,
         r#"{"username":"vera","password":"pw-hush-4","expires_in_secs":3600}"#,
@@ -893,17 +897,67 @@ async fn jit_login_with_ttl_first_token_stays_permanent_per_spec() {
     assert_eq!(
         bearer_probe(&app, &tok).await,
         StatusCode::OK,
-        "JIT 首登 token 可用"
+        "JIT 首登 token 窗口内可用"
     );
     let rows = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, "vera")
         .await
         .unwrap();
     assert_eq!(rows.len(), 1, "JIT 首登单枚（建号原子首枚）");
+    assert_eq!(rows[0].label, "created", "首枚 label 固定 created");
+    let exp = rows[0]
+        .expires_at
+        .clone()
+        .expect("JIT + TTL 首枚应带到期（spec §1 勘误）");
+    let delta = chrono::DateTime::parse_from_rfc3339(&exp)
+        .expect("expires_at 应为合法 RFC3339")
+        .signed_duration_since(chrono::Utc::now());
+    assert!(
+        (3595..=3600).contains(&delta.num_seconds()),
+        "首枚到期 ≈ now+3600（实际 {exp}）"
+    );
+    assert_ttl_key(&lt, "vera", true, "JIT+TTL 首枚实际生效——审计应带键").await;
+    let payloads = lingtai_core::backend::StoreBackend::latest_event_payloads(
+        &*lt.store,
+        &["user.token_issued".to_string()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        payloads[0].1.as_ref().unwrap()["expires_in_secs"],
+        serde_json::json!(3600),
+        "审计记钳后有效值"
+    );
+
+    // 时间伪造过期：直连 sqlite UPDATE 首枚行过去时 → 同 token 401
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+        let n = conn
+            .execute(
+                "UPDATE user_tokens SET expires_at = '2000-01-01T00:00:00.000000000Z' \
+                 WHERE username = 'vera'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(n, 1, "应恰更新首枚行");
+    }
+    assert_eq!(
+        bearer_probe(&app, &tok).await,
+        StatusCode::UNAUTHORIZED,
+        "过期后同 token 401（v17 认证过滤）"
+    );
+
+    // JIT 无 TTL（另一用户）：首枚恒永久 + 审计不带键（零漂移）
+    let resp = login(&app, r#"{"username":"walt","password":"pw-hush-5"}"#).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let rows = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, "walt")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
     assert!(
         rows[0].expires_at.is_none(),
-        "JIT 首枚恒永久（spec §1：create_user 首枚恒 NULL）"
+        "JIT 无 TTL 首枚恒永久（缺省零漂移）"
     );
-    assert_ttl_key(&lt, "vera", false, "永久首枚不带 TTL 审计键").await;
+    assert_ttl_key(&lt, "walt", false, "无 TTL 登录审计不带键").await;
 }
 
 /// 最新 `user.token_issued` payload 是否含 `expires_in_secs` 键的断言面。

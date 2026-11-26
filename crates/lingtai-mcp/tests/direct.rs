@@ -1364,12 +1364,14 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         username: &str,
         token_hash: &str,
         is_admin: bool,
+        expires_at: Option<&str>,
     ) -> anyhow::Result<()> {
         lingtai_core::backend::StoreBackend::create_user(
             self.inner.as_ref(),
             username,
             token_hash,
             is_admin,
+            expires_at,
         )
         .await
     }

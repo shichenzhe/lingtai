@@ -26,9 +26,10 @@
 //!    字符——审计与行同吃截断值）；审计 `user.ldap_login` +
 //!    `user.token_issued`。M54 Task 2 起 body 可选键 `expires_in_secs`
 //!    （u64；0/缺省 = 永久——R-M54-2 只做按次登录可选）带 TTL 签发：
-//!    钳 60..31_536_000（不 400，文档明示钳制）后换算 RFC3339 到期串入
-//!    `issue_token`；JIT 建号分支首枚随 `create_user` 原子落、恒永久
-//!    （spec §1 签发面边界），审计键只记实际生效的 TTL。
+//!    钳 60..31_536_000（不 400，文档明示钳制）后换算 RFC3339 到期串，
+//!    既有用户入 `issue_token`、JIT 建号首枚入 `create_user`（spec §1
+//!    勘误：JIT 同样尊重 TTL——用户显式带 TTL 登录不得静默拿永久
+//!    token）；审计键记实际生效的 TTL。
 //!
 //! 安全铁则（M50 spec §6）：密码三不进——不进日志、不进审计事件
 //! payload（payload 只含 username + label [+ 生效时的 expires_in_secs]）、
@@ -107,7 +108,7 @@ pub(crate) enum LoginDenied {
 
 /// login 审计事件落库（payload 只含 username + label [+ 生效 TTL 时的
 /// `expires_in_secs`，M54 additive——**钳后有效值**，且仅当签出的 token
-/// 真带到期才记：JIT 首枚恒永久（spec §1），不为永久令牌记虚值]——密码
+/// 真带到期才记（None/0/缺省不带键）：不为永久令牌记虚值]——密码
 /// 三不进之审计面；actor = 登录者本人 `human:<username>`——免鉴权端点
 /// 无操作者身份，身份即登录主体；失败仅 warn 不阻断——审计是旁路，主写
 /// 已提交）。
@@ -174,6 +175,11 @@ pub(crate) async fn login_core(
         }
     }
     // 5. users 表三分支：disabled / JIT 建号 / 继续发 token
+    // TTL 生效值与到期串在分支前算好（两分支同吃）：JIT 首枚经
+    // create_user（spec §1 勘误：JIT 同样尊重 TTL）、既有用户经
+    // issue_token——镜像形态、同一到期串
+    let ttl = effective_ttl(ttl_secs);
+    let expires_at = ttl.map(expires_at_rfc3339);
     let token = generate_user_token();
     let hash = crate::auth::sha256_hex(&token);
     let mut created = false;
@@ -184,7 +190,12 @@ pub(crate) async fn login_core(
     match st.lt.store.get_user(&username).await {
         Ok(Some(u)) if u.disabled_at.is_some() => return Err(LoginDenied::Disabled),
         Ok(Some(_)) => {}
-        Ok(None) => match st.lt.store.create_user(&username, &hash, false).await {
+        Ok(None) => match st
+            .lt
+            .store
+            .create_user(&username, &hash, false, expires_at.as_deref())
+            .await
+        {
             Ok(()) => {
                 created = true;
                 token_in_db = true;
@@ -212,12 +223,9 @@ pub(crate) async fn login_core(
         }
     }
     // 6. 发 token（既有用户与竞态败者；JIT 成功路径首枚已随建号落——
-    // spec §1 签发面边界：JIT 首枚恒永久，`create_user` 原子首枚无 TTL 面）
-    // M54 Task 2：TTL 接线——钳制换算 RFC3339 到期串入 `issue_token`
-    //（0/缺省 → None = 永久，零漂移）
-    let ttl = effective_ttl(ttl_secs);
+    // spec §1 勘误：JIT 首枚同样带 TTL（create_user 镜像 issue_token
+    // 形态），两分支同一到期串）
     if !token_in_db {
-        let expires_at = ttl.map(expires_at_rfc3339);
         if let Err(e) = st
             .lt
             .store
@@ -229,16 +237,9 @@ pub(crate) async fn login_core(
         }
     }
     login_audit(st, USER_EVENT_LDAP_LOGIN, &username, label, None).await;
-    // 审计 TTL 键只记**实际生效**面（钳后值）：JIT 首枚恒永久 → 不记键
-    //（不为永久令牌记虚值——安全审计面不得误导）
-    login_audit(
-        st,
-        USER_EVENT_TOKEN_ISSUED,
-        &username,
-        label,
-        if token_in_db { None } else { ttl },
-    )
-    .await;
+    // 审计 TTL 键记实际生效面（钳后值）——两分支（JIT/既有用户）的
+    // token 都真带到期，不为永久令牌（None）记虚值（疑虑 2 裁定沿袭）
+    login_audit(st, USER_EVENT_TOKEN_ISSUED, &username, label, ttl).await;
     Ok((token, created))
 }
 

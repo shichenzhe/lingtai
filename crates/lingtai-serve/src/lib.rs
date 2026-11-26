@@ -3737,11 +3737,11 @@ mod tests {
         let mut cfg = ServeConfig::default();
         cfg.server.auth_token = Some("tok-boot".into());
         lt.store
-            .create_user("alice", &auth::sha256_hex("tok-alice"), false)
+            .create_user("alice", &auth::sha256_hex("tok-alice"), false, None)
             .await
             .unwrap();
         lt.store
-            .create_user("root-u", &auth::sha256_hex("tok-root"), true)
+            .create_user("root-u", &auth::sha256_hex("tok-root"), true, None)
             .await
             .unwrap();
         let ids = effective_auth_identities(&cfg, &lt).await.unwrap().unwrap();
@@ -3765,7 +3765,7 @@ mod tests {
 
         // 撞值：用户 token 与 bootstrap 相同 → 启动不炸，认证 bootstrap 优先
         lt.store
-            .create_user("clash", &auth::sha256_hex("tok-boot"), true)
+            .create_user("clash", &auth::sha256_hex("tok-boot"), true, None)
             .await
             .unwrap();
         let ids = effective_auth_identities(&cfg, &lt).await.unwrap().unwrap();

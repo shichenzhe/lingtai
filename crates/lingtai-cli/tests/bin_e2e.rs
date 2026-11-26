@@ -914,8 +914,8 @@ async fn ldap_login_container_e2e() {
 /// ③ 测试内直连 sqlite 把该行 `expires_at` UPDATE 为过去时（时间伪造
 ///    过期——不等真实 60s）→ 同 token `/api/search` 401（v17 认证过滤
 ///    生效；与未知 token 同语义）。
-/// 预建号走既有用户分支（`issue_token` 签发面——TTL 接线点；JIT 首枚恒
-/// 永久是 spec §1 边界，另由 ldap_login.rs 单测锁定）。
+/// 预建号走既有用户分支（`issue_token` 签发面）；JIT + TTL 首枚同样
+/// 尊重 TTL 的面由 ldap_login.rs 单测锁定（spec §1 勘误）。
 #[tokio::test]
 async fn login_ttl_full_chain_e2e() {
     use lingtai_mcp::{DirectBackend, MemServer};

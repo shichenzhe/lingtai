@@ -2293,11 +2293,17 @@ async fn ui_users_create(
         Ok(None) => {}
         Err(e) => return crate::api::error_response(e),
     }
-    // 服务端生成 token：明文只进本响应（一次性），库里只落 sha256 hex
+    // 服务端生成 token：明文只进本响应（一次性），库里只落 sha256 hex；
+    // 管理员建号无 TTL 面 → None = 首枚永久（缺省零漂移）
     let token = crate::auth::generate_user_token();
     let hash = crate::auth::sha256_hex(&token);
     let is_admin = !f.is_admin.trim().is_empty(); // 勾选框：on / 缺省空
-    if let Err(e) = st.lt.store.create_user(&username, &hash, is_admin).await {
+    if let Err(e) = st
+        .lt
+        .store
+        .create_user(&username, &hash, is_admin, None)
+        .await
+    {
         return crate::api::error_response(e);
     }
     let actor = users_actor(auth.as_deref());

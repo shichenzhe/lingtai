@@ -18,7 +18,7 @@
 
 - **v17 迁移（双后端同形）**：`ALTER TABLE user_tokens ADD COLUMN expires_at TEXT`（NULL = 永久）。`TokenRecord` 增 `expires_at: Option<String>`（RFC3339 UTC，与 created_at 同格式——字符串序可比）。
 - **认证过滤**：`find_user_by_token_hash` 的 JOIN 加 `(t.expires_at IS NULL OR t.expires_at > <now_rfc3339>)`——过期即 401（与未知 token 同语义，不新增 401 变体）。
-- **签发面**：`issue_token` 增参数 `expires_at: Option<&str>`（workspace 内部 API，M50 引入无外部消费方）；`reset_user_token` 恒 NULL（管理员重置 = 新永久 token，现状零漂移）；JIT `create_user` 首枚恒 NULL。
+- **签发面**：`issue_token` 增参数 `expires_at: Option<&str>`（workspace 内部 API，M50 引入无外部消费方）；`reset_user_token` 恒 NULL（管理员重置 = 新永久 token，现状零漂移）；JIT 建号首枚**同样尊重 TTL**（`create_user` 扩 `expires_at: Option<&str>` 参数，镜像 `issue_token` 形态——workspace 内部 API，M50 引入无外部消费方）。〔勘误 2026-11-26 协调器裁定：原文「JIT `create_user` 首枚恒 NULL」与 SEC-1 泄漏收口目标相悖——用户显式 `--ttl-secs` 却拿永久 token 是静默降级安全语义；修正为 JIT 尊重 TTL，`None` 调用点（管理员建号/无 TTL 登录）零漂移不变。〕
 - **REST**：`POST /api/auth/login` body additive 可选键 `expires_in_secs: u64`（钳 60..31_536_000 即 1 分钟..365 天；缺省/0 = 永久）——MCP wire 不动（REST-only additive）。
 - **CLI**：`lingtai login --ttl-secs <N>`（缺省 = 永久；透传 `expires_in_secs`）。
 - **UI**：令牌子页列表加「到期」列（`—`/时间）；无新操作面。
@@ -46,7 +46,7 @@
 ## 6. 测试矩阵
 
 - **v17 迁移**：旧库（v16）升级无感——既有 token 照常认证、`expires_at` 恒 NULL（双后端）。
-- **TTL 语义**：签发带 TTL → 过期前认证通过 / 时间伪造过期后 401；永久 token 不受影响；`expires_in_secs` 边界钳制（<60 → 400 或钳 60——**裁定：钳 60 并在响应/文档明示，不 400**，减少 CLI 侧分支）；reset/JIT 恒永久；审计 payload 键。
+- **TTL 语义**：签发带 TTL → 过期前认证通过 / 时间伪造过期后 401；永久 token 不受影响；`expires_in_secs` 边界钳制（<60 → 400 或钳 60——**裁定：钳 60 并在响应/文档明示，不 400**，减少 CLI 侧分支）；reset 恒永久、JIT 尊重 TTL（勘误同上）；审计 payload 键。
 - **SEC-2**：无鉴权+0.0.0.0 → 捕获 stderr/warn 断言（实现层用可测 hook 或直接函数级单测判定式）；auth_token 在场 → 无警；127.0.0.1 → 无警。
 - **SEC-3**：false → cookie 串无 Secure；true → 有（复用 M50 cookie 形态断言先例）。
 - **SEC-4**：样例 conf 静态断言（`$uri` 在 log_format、`$request` 不在）或文档 grep——轻量即可。

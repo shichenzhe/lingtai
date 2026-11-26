@@ -2824,12 +2824,15 @@ impl StoreBackend for PgStore {
     /// 令牌 INSERT 撞 UNIQUE 时 users 行一并回滚）；username 主键 /
     /// token_hash 唯一索引兜底——重复由调用方前置 get_user 判 409，库级
     /// 约束为并发兜底。首枚 label="created"（区分迁移 "migrated" 与
-    /// reset 行）。
+    /// reset 行）。M54（spec §1 勘误）：`expires_at` Some = 首枚带 TTL
+    /// （JIT 登录尊重 TTL——镜像 issue_token 形态），None = 永久（缺省
+    /// 零漂移）。
     async fn create_user(
         &self,
         username: &str,
         token_hash: &str,
         is_admin: bool,
+        expires_at: Option<&str>,
     ) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
         let mut tx = self
@@ -2848,12 +2851,13 @@ impl StoreBackend for PgStore {
         .await
         .context("insert user")?;
         sqlx::query(
-            "INSERT INTO user_tokens (username, token_hash, label, created_at)
-             VALUES ($1, $2, 'created', $3)",
+            "INSERT INTO user_tokens (username, token_hash, label, created_at, expires_at)
+             VALUES ($1, $2, 'created', $3, $4)",
         )
         .bind(username)
         .bind(token_hash)
         .bind(&now)
+        .bind(expires_at)
         .execute(&mut *tx)
         .await
         .context("insert first user token")?;
@@ -7978,8 +7982,12 @@ mod dual_tests {
                 b.list_users().await.unwrap().is_empty(),
                 "[{name}] 初始应无用户"
             );
-            b.create_user("alice", "hash-alice", false).await.unwrap();
-            b.create_user("root", "hash-root", true).await.unwrap();
+            b.create_user("alice", "hash-alice", false, None)
+                .await
+                .unwrap();
+            b.create_user("root", "hash-root", true, None)
+                .await
+                .unwrap();
 
             // 认证查询：命中/未命中 + is_admin 语义
             let alice = b
@@ -8111,8 +8119,12 @@ mod dual_tests {
                 "[{name}] 缺行 delete 应 0 行"
             );
 
-            b.create_user("root", "hash-root", true).await.unwrap();
-            b.create_user("alice", "hash-alice", false).await.unwrap();
+            b.create_user("root", "hash-root", true, None)
+                .await
+                .unwrap();
+            b.create_user("alice", "hash-alice", false, None)
+                .await
+                .unwrap();
             b.set_acl("team:eng", "alice", Role::Writer).await.unwrap();
             // 唯一超管行：两动作均拒且无副作用
             assert!(
@@ -8148,7 +8160,9 @@ mod dual_tests {
 
             // 第二超管在账：root 可禁、root2 可删；root 成唯一（已禁用）
             // 超管行后仍锁（计数含禁用行）
-            b.create_user("root2", "hash-root2", true).await.unwrap();
+            b.create_user("root2", "hash-root2", true, None)
+                .await
+                .unwrap();
             assert!(
                 b.disable_user_guard_last_admin("root").await.unwrap(),
                 "[{name}] 第二超管在账可禁 root"
@@ -8194,7 +8208,9 @@ mod dual_tests {
         let h = harness().await;
         for (name, b) in &h.cases {
             // issue/list/revoke 往返 + 多 token 并存
-            b.create_user("alice", "hash-created", false).await.unwrap();
+            b.create_user("alice", "hash-created", false, None)
+                .await
+                .unwrap();
             assert!(
                 matches!(
                     b.issue_token("ghost", "hash-x", "a", None)
@@ -8239,7 +8255,7 @@ mod dual_tests {
                 0,
                 "[{name}] 幂等 0"
             );
-            b.create_user("bob", "hash-bob", false).await.unwrap();
+            b.create_user("bob", "hash-bob", false, None).await.unwrap();
             assert_eq!(
                 b.revoke_token("bob", id2).await.unwrap(),
                 0,
@@ -8288,7 +8304,9 @@ mod dual_tests {
             );
 
             // set_user_admin：唯一超管降级锁死 / 二号在账放行 / 升级恒放行
-            b.create_user("root", "hash-root", true).await.unwrap();
+            b.create_user("root", "hash-root", true, None)
+                .await
+                .unwrap();
             assert!(
                 !b.set_user_admin("root", false).await.unwrap(),
                 "[{name}] 唯一超管降级被锁"
@@ -8301,7 +8319,9 @@ mod dual_tests {
                     .is_admin,
                 "[{name}] 拒绝即无副作用"
             );
-            b.create_user("root2", "hash-root2", true).await.unwrap();
+            b.create_user("root2", "hash-root2", true, None)
+                .await
+                .unwrap();
             assert!(
                 b.set_user_admin("root", false).await.unwrap(),
                 "[{name}] 二号在账，降 root 放行"
@@ -8362,7 +8382,8 @@ mod dual_tests {
     /// M54（SEC-1，v17）：token TTL 双后端等价——带 TTL 签发（未到期照常 /
     /// 已过期 None = 401 语义 / 到期即失效 `>` 严格）；None 永久与建号首枚
     /// 不受影响；list 带 expires_at（Some 原样回读、None NULL）；reset 行
-    /// 恒永久（与 sqlite 单测逐断言同口径）。
+    /// 恒永久；create_user + TTL（spec §1 勘误：JIT 首枚同样尊重 TTL；
+    /// 与 sqlite 单测逐断言同口径）。
     #[tokio::test]
     async fn user_tokens_ttl_equivalent_across_backends() {
         let rfc =
@@ -8370,7 +8391,9 @@ mod dual_tests {
         let h = harness().await;
         for (name, b) in &h.cases {
             let exp = rfc(Utc::now() + chrono::Duration::hours(1));
-            b.create_user("alice", "hash-created", false).await.unwrap();
+            b.create_user("alice", "hash-created", false, None)
+                .await
+                .unwrap();
             b.issue_token("alice", "hash-future", "f", Some(&exp))
                 .await
                 .unwrap();
@@ -8424,7 +8447,7 @@ mod dual_tests {
                     .await
                     .unwrap()
                     .is_some(),
-                "[{name}] 建号首枚恒永久（JIT create_user 不带 TTL）"
+                "[{name}] 建号首枚（create_user None）恒永久"
             );
 
             // list：expires_at 如实（Some 原样回读 / None NULL）
@@ -8447,6 +8470,59 @@ mod dual_tests {
             assert!(
                 b.find_user_by_token_hash("hash-r").await.unwrap().is_some(),
                 "[{name}] reset 新枚可用"
+            );
+
+            // spec §1 勘误（协调器裁定 2026-11-26）：create_user 增
+            // expires_at（镜像 issue_token）——JIT 建号首枚同样尊重 TTL。
+            // Some：首枚带到期、未到期认证通过、过期（过去时串）→ None；
+            // None：恒永久（与 sqlite 单测 user_tokens_create_user_respects_ttl
+            // 逐断言同口径）
+            b.create_user(
+                "vera",
+                "hash-jit-future",
+                false,
+                Some(&rfc(Utc::now() + chrono::Duration::hours(1))),
+            )
+            .await
+            .unwrap();
+            b.create_user(
+                "walt",
+                "hash-jit-past",
+                false,
+                Some(&rfc(Utc::now() - chrono::Duration::seconds(1))),
+            )
+            .await
+            .unwrap();
+            let toks = b.list_tokens("vera").await.unwrap();
+            assert_eq!(toks.len(), 1, "[{name}] JIT 单枚");
+            assert_eq!(toks[0].label, "created", "[{name}] 首枚 label 固定");
+            assert!(
+                toks[0].expires_at.is_some(),
+                "[{name}] JIT + TTL 首枚应带到期"
+            );
+            assert!(
+                b.find_user_by_token_hash("hash-jit-future")
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "[{name}] JIT 未到期照常认证"
+            );
+            assert!(
+                b.find_user_by_token_hash("hash-jit-past")
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "[{name}] JIT 已过期 = 401 语义"
+            );
+            b.create_user("walt2", "hash-jit-forever", false, None)
+                .await
+                .unwrap();
+            assert!(
+                b.find_user_by_token_hash("hash-jit-forever")
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "[{name}] create_user None 首枚恒永久（缺省零漂移）"
             );
         }
     }
@@ -11883,7 +11959,9 @@ mod dual_tests {
                 .await
                 .unwrap();
             s.truncate_for_test().await.expect("truncate PG 测试表");
-            s.create_user("alice", "hash-alice", false).await.unwrap();
+            s.create_user("alice", "hash-alice", false, None)
+                .await
+                .unwrap();
             assert_eq!(s.list_users().await.unwrap().len(), 1, "前置：行已落");
             assert_eq!(
                 s.list_tokens("alice").await.unwrap().len(),
@@ -11914,7 +11992,9 @@ mod dual_tests {
             s2.list_tokens("alice").await.unwrap().is_empty(),
             "令牌行不恢复"
         );
-        s2.create_user("bob", "hash-bob", false).await.unwrap();
+        s2.create_user("bob", "hash-bob", false, None)
+            .await
+            .unwrap();
         assert_eq!(s2.list_users().await.unwrap().len(), 1, "DAO 随即可用");
         // 收敛断言：users 回 v16 形态（无 token_hash 列——非 v8 重放残态）
         let gone: Option<String> = sqlx::query(
