@@ -4,7 +4,7 @@
 
 > **本文档定位**：LingTai 的架构全景——数据模型、Scope 与认证、检索子系统、Dream 离线管道、写入治理、安全面与已知边界，实现现状与当前代码一致（2026-11-25 口径）。API 面见 `docs/api.md`；部署与存储运维见 `docs/deployment.md`；冻结契约（stats 五键 / MCP wire / 零漂移铁则）条款权威在 `docs/frozen-contracts.md`；过程产出记录（历史 spec）在 `docs/specs/`。「为什么」的逐项裁决在 `.superpowers/sdd/<plan>/progress.md`。
 >
-> **快速数字**：6 crate + 1 集成目录；15 张核心表（含边表、实体图谱两表与成员/档位两表；另有向量存储与 PG 侧 bm25 索引在核心表外，migrations v1..v15）；REST 37 route 项（45 个 method handler）+ 26 UI 路由 + MCP 7 工具；CLI 17 个顶层子命令（config 另含 3 个子命令）；dream 十 pass（9 个 pass 函数 + encode 内挂 on-write 审计钩子）；图引擎适配层 3 实现（Relational / AGE / Neo4j）。
+> **快速数字**：6 crate + 1 集成目录；15 张核心表（含边表、实体图谱两表与成员/档位两表；另有向量存储与 PG 侧 bm25 索引在核心表外，migrations v1..v15）；REST 39 route 项（47 个 method handler）+ 26 UI 路由 + MCP 8 工具；CLI 17 个顶层子命令（config 另含 3 个子命令）；dream 十 pass（9 个 pass 函数 + encode 内挂 on-write 审计钩子）；图引擎适配层 3 实现（Relational / AGE / Neo4j）。
 
 ---
 
@@ -58,8 +58,9 @@ lingtai/
 │   │                    #   promote（enc:o:/ug:/nm:/mj:/pf:o:/lk:o:/ent:o:/pv:/gv:/
 │   │                    #   lt:e:/lt:profile:/lt:promote:/lt:generalize: 指针与水位键）
 │   ├── lingtai-mcp      # MCP 双传输：DirectBackend(stdio) / RestBackend(http)
-│   │                    #   工具七件套 mem_search/mem_get/mem_add/mem_capture/
-│   │                    #   mem_source/mem_edit/mem_deprecate（后两者过门禁提案）
+│   │                    #   工具八件套 mem_search/mem_get/mem_add/mem_capture/
+│   │                    #   mem_source/mem_edit/mem_deprecate/mem_feedback
+│   │                    #   （mem_edit/mem_deprecate 过门禁提案；mem_feedback 反馈信号）
 │   ├── lingtai-serve    # axum：REST + /mcp streamable-http + 零 JS UI + auth +
 │   │                    #   备份调度 + dream_sched（十 pass）/ ingest_sched（增量采集）
 │   │                    #   + governance + l0；集群角色分派：role=api 无状态副本
@@ -465,6 +466,8 @@ require_approval = ["team:*"]   # scope 前缀列表；缺省空 = 现状直通�
 ### 8.3 审计
 
 events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦截等全量记录（kind/actor/payload/at）；`/api/stats` 与 UI `/stats`、`/review` 消费。
+
+**反馈信号流（M52）**：检索质量闭环落在 events 流上——采集面 = `POST /api/feedback` / MCP `mem_feedback`，**additive** 落 `memory.feedback` 事件行（payload `{memory_id, signal: adopted|rejected, query?}`——零迁移，`/api/stats` 五键冻结不动）；下钻面 = `GET /api/feedback/summary`（per-memory 净负优先聚合）。消费侧递延二期（spec §0 R-M52-7）：decay/merge 暂不读反馈权重——采集零数据时联动无意义（先攒数）；二期草图是在 `last_accessed_at`/`confidence` 旁加 `feedback_net = adopted − rejected` 衰减因子输入。
 
 ## 9. L0 会话摘要层
 

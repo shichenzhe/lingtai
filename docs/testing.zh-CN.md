@@ -20,6 +20,7 @@
 
 - **全量口径（2026-11-24 实跑）**：1085 个测试通过 / 41 suites（cargo test --workspace --all-targets；含 PG 真库参数化等价）。标准入口 `scripts/test-all.sh` 四段：① workspace 测试（`--all-targets`——plain `cargo test` 不执行 example 单测，早期教训）② `-p lingtai-cli --examples` 独立段 ③ clippy -D warnings ④ fmt --check；日志 tee `target/test-all.log`，尾行 `== test-all EXIT rc=N ==` 完成标记（SIGINT/SIGTERM 也打标记后退出——日志尾无 EXIT 行 = 进程被静默终止，须排查而不是当成功）；fail-fast 带段名。关键性质：双后端逐测试等价、恒等式锁定（explain/recall）、行为级断言（wiremock 请求体/计数、库行级、版本链行数、逐字节输出比对）。
 - **提案族等价（M51）**：PG 真库参数化等价矩阵同载提案族——propose 校验链（缺目标 / 目标非 active / 提案嵌套提案 / 单开提案互斥 / 成功形态逐字段）、apply 单事务（edit：版本链快照+全量改写+提案归档；deprecate：目标置 conflict）、驳回零副作用、目标 archived 双拒（propose 与 apply 均拒）。
+- **反馈族测试（M52）**：core 门面（枚举校验 / 缺目标 NotFound / 事件行形态——kind、payload 三键含 query 缺省 null、actor）+ serve 路由族（采集门与错误码矩阵、reader 门 403、无鉴权 actor 回落 `x-lingtai-actor`、summary 聚合正确性：计票 / 净负排序 / 时间窗 / scope 前缀 / limit 截断 / 可见性过滤）+ MCP wire（tools/list 第八件在列、direct 面 owner 门三态带事件回读、rest 中继 wiremock 契约锁定）；事件写入本身走既有双后端 `append_event` 公共路径——无新 SQL 面。
 
 ## 3. 验收脚本体系（两轮脚本精简后布局）
 

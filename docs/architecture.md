@@ -4,7 +4,7 @@ English | [简体中文](architecture.zh-CN.md)
 
 > **About this document**: The architecture panorama of LingTai — data model, scope and authentication, retrieval subsystem, Dream offline pipeline, write governance, security posture, and known boundaries. Implementation status matches the current code (state as of 2026-11-25). For the API surface see `docs/api.md`; for deployment and storage operations see `docs/deployment.md`; the authoritative clauses of the frozen contracts (stats five keys / MCP wire / zero-drift rule) live in `docs/frozen-contracts.md`; process output records (historical specs) live in `docs/specs/`. Per-item "why" rulings are recorded in `.superpowers/sdd/<plan>/progress.md`.
 >
-> **Quick numbers**: 6 crates + 1 integration directory; 15 core tables (including the edge table, the two entity-graph tables, and the two membership/tier tables; vector storage and the PG-side bm25 index sit outside the core tables; migrations v1..v15); REST 37 route entries (45 method handlers) + 26 UI routes + MCP 7 tools; CLI 17 top-level subcommands (`config` carries 3 subcommands of its own); dream ten passes (9 pass functions + the encode built-in on-write audit hook); graph-engine adapter with 3 implementations (Relational / AGE / Neo4j).
+> **Quick numbers**: 6 crates + 1 integration directory; 15 core tables (including the edge table, the two entity-graph tables, and the two membership/tier tables; vector storage and the PG-side bm25 index sit outside the core tables; migrations v1..v15); REST 39 route entries (47 method handlers) + 26 UI routes + MCP 8 tools; CLI 17 top-level subcommands (`config` carries 3 subcommands of its own); dream ten passes (9 pass functions + the encode built-in on-write audit hook); graph-engine adapter with 3 implementations (Relational / AGE / Neo4j).
 
 ---
 
@@ -58,8 +58,9 @@ lingtai/
 │   │                    #   promote（enc:o:/ug:/nm:/mj:/pf:o:/lk:o:/ent:o:/pv:/gv:/
 │   │                    #   lt:e:/lt:profile:/lt:promote:/lt:generalize: 指针与水位键）
 │   ├── lingtai-mcp      # MCP 双传输：DirectBackend(stdio) / RestBackend(http)
-│   │                    #   工具七件套 mem_search/mem_get/mem_add/mem_capture/
-│   │                    #   mem_source/mem_edit/mem_deprecate（后两者过门禁提案）
+│   │                    #   工具八件套 mem_search/mem_get/mem_add/mem_capture/
+│   │                    #   mem_source/mem_edit/mem_deprecate/mem_feedback
+│   │                    #   （mem_edit/mem_deprecate 过门禁提案；mem_feedback 反馈信号）
 │   ├── lingtai-serve    # axum：REST + /mcp streamable-http + 零 JS UI + auth +
 │   │                    #   备份调度 + dream_sched（十 pass）/ ingest_sched（增量采集）
 │   │                    #   + governance + l0；集群角色分派：role=api 无状态副本
@@ -465,6 +466,8 @@ require_approval = ["team:*"]   # scope 前缀列表；缺省空 = 现状直通�
 ### 8.3 Audit
 
 The events table is append-only: dream passes, review actions, ACL changes, gate interceptions — all fully recorded (kind/actor/payload/at); consumed by `/api/stats` and the UI `/stats`, `/review`.
+
+**The feedback signal flow (M52)**: retrieval quality closes its loop on the events stream — collection is `POST /api/feedback` / MCP `mem_feedback`, landing **additively** as `memory.feedback` event rows (payload `{memory_id, signal: adopted|rejected, query?}` — zero migrations, the `/api/stats` five-key freeze untouched); the drill-down is `GET /api/feedback/summary` (per-memory net-negative-first aggregation). The consumption side is deliberately deferred to phase two (spec §0 R-M52-7): decay/merge do not read feedback weights yet — with zero collected signal stock, wiring decay to feedback is meaningless (accumulate first); the phase-two sketch is a `feedback_net = adopted − rejected` decay-factor input alongside `last_accessed_at`/`confidence`.
 
 ## 9. The L0 Session Summary Layer
 
