@@ -1032,6 +1032,20 @@ pub(crate) fn ensure_handoff_input(h: &NewHandoff) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// （M56，spec §1）per-user 导出投影的结果束：`personal:<username>`
+/// scope 的全部记忆行 + `owner = username` 的全部 transcripts。行类型
+/// 复用既有 DAO 读面（[`crate::model::Memory`] / [`crate::model::TranscriptRecord`]
+/// ——全字段，指针消费面所需的 id/machine/session_id 元数据在列）；
+/// serve 导出端点（jsonl/md 双格式）的拼装底座。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportBundle {
+    /// `personal:<u>` 根/子树的**全 status** 行（含 conflict/archived/
+    /// pending——数据主体有权拿到全部）。
+    pub memories: Vec<Memory>,
+    /// `owner = <u>` 的全部转录行（全字段含 content）。
+    pub transcripts: Vec<TranscriptRecord>,
+}
+
 /// 存储后端（M3：SQLite 内置缺省 / PG 团队部署约定）。
 ///
 /// 语义约定随方法逐字保留自 SQLite 版：ID 小写 ULID；时间戳 RFC3339 UTC
@@ -1256,6 +1270,18 @@ pub trait StoreBackend: Send + Sync {
     /// 扫描的驱动面（owners 集 = 有转录行的捕获者）。空表 → 空集（调用
     /// 方单次 warn 后空转）。
     async fn transcript_owners(&self) -> anyhow::Result<Vec<String>>;
+
+    /// （M56，spec §1）per-user 导出投影（GDPR Art.20 可携带权的数据面
+    /// 底座，见 [`ExportBundle`]）：memories = `personal:<username>` 的
+    /// **全部 status** 行（含 conflict/archived/pending——数据主体有权
+    /// 拿到全部；判主口径与 [`ScopeView`] personal 通道同式：两段精确 ∪
+    /// 冒号后继子树——`personal:u1` 不误收 `personal:u11`，M32 三段子
+    /// scope 归首段 owner）；transcripts = `owner = username` 全部行。
+    /// 共享 scope（team:/project:）与他人数据零混入（R-M56-5 导出面同
+    /// 裁定）。无分页——导出是全量快照；排序取各表既有列表确定性序
+    /// （`modified_at DESC, id ASC` / `at DESC, id ASC`），导出可复现。
+    /// 用户无任何行 → 空 bundle（不报错——存在性 404 在 serve 面）。
+    async fn export_user_data(&self, username: &str) -> anyhow::Result<ExportBundle>;
 
     /// 随机抽取 `n` 条 active 的 episodic 记忆（`ORDER BY RANDOM() LIMIT n`）。
     async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>>;

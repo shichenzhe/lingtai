@@ -7396,6 +7396,12 @@ mod hybrid_tests {
         async fn transcript_owners(&self) -> anyhow::Result<Vec<String>> {
             crate::backend::StoreBackend::transcript_owners(self.inner.as_ref()).await
         }
+        async fn export_user_data(
+            &self,
+            username: &str,
+        ) -> anyhow::Result<crate::backend::ExportBundle> {
+            crate::backend::StoreBackend::export_user_data(self.inner.as_ref(), username).await
+        }
         async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
             crate::backend::StoreBackend::random_active_episodic(self.inner.as_ref(), n).await
         }

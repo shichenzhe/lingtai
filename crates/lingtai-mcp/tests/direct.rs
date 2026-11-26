@@ -1126,6 +1126,12 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     async fn transcript_owners(&self) -> anyhow::Result<Vec<String>> {
         lingtai_core::backend::StoreBackend::transcript_owners(self.inner.as_ref()).await
     }
+    async fn export_user_data(
+        &self,
+        username: &str,
+    ) -> anyhow::Result<lingtai_core::backend::ExportBundle> {
+        lingtai_core::backend::StoreBackend::export_user_data(self.inner.as_ref(), username).await
+    }
     async fn random_active_episodic(
         &self,
         n: u32,

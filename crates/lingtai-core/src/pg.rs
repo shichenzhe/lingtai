@@ -38,10 +38,10 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Row};
 
 use crate::backend::{
-    AclRow, Edge, Entity, GenCacheRow, KnnFilter, NewEdge, ProjectTeamRow, Relation, ReplaceKind,
-    Role, ScopeMetaRow, ScopeSel, ScopeView, StatsCounts, StoreBackend, TeamMemberRow, TimeRange,
-    TokenRecord, TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow,
-    Visibility, canonical_edge, ensure_acl_input, ensure_edge_hops, ensure_edge_input,
+    AclRow, Edge, Entity, ExportBundle, GenCacheRow, KnnFilter, NewEdge, ProjectTeamRow, Relation,
+    ReplaceKind, Role, ScopeMetaRow, ScopeSel, ScopeView, StatsCounts, StoreBackend, TeamMemberRow,
+    TimeRange, TokenRecord, TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord,
+    VersionRow, Visibility, canonical_edge, ensure_acl_input, ensure_edge_hops, ensure_edge_input,
     ensure_edge_scopes, ensure_entity_input, ensure_handoff_input, ensure_relation_input,
     ensure_relation_scopes, ensure_scope_input, ensure_user_exists, escape_like,
     normalize_entity_name, valid_username_shape,
@@ -2325,6 +2325,51 @@ impl StoreBackend for PgStore {
         rows.iter()
             .map(|r| r.try_get("owner").context("decode transcripts.owner"))
             .collect()
+    }
+
+    /// （M56，spec §1）per-user 导出投影（trait 文档同语义）：memories =
+    /// `personal:<username>` **全 status**；transcripts = owner 等值。判主
+    /// 谓词与 SQLite 版**逐字对齐**（M48 personal 通道同式 substr 等值
+    /// ——根前缀等值 + 后随分隔符 `:` 单字符，`personal:u1` 不误收
+    /// `personal:u11`；不走 ILIKE——substr 等值逐字节精确，两后端谓词
+    /// 文本同构，`length`/`substr` 均按字符与 SQLite 同口径）。排序同
+    /// 既有列表确定性序；`at` 读回经 [`ts_str`] 归一成与 SQLite 同形的
+    /// RFC3339 定长串（[`row_to_transcript`] 既有口径）。
+    async fn export_user_data(&self, username: &str) -> anyhow::Result<ExportBundle> {
+        let personal = format!("personal:{username}");
+        let memory_rows = sqlx::query(&format!(
+            "SELECT {MEMORY_COLS} FROM memories
+             WHERE (scope = $1::text
+                    OR (substr(scope, 1, length($1::text)) = $1::text
+                        AND substr(scope, length($1::text) + 1, 1) = ':'))
+             ORDER BY modified_at DESC, id ASC"
+        ))
+        .bind(&personal)
+        .fetch_all(&self.pool)
+        .await
+        .context("export user memories")?;
+        let memories = memory_rows
+            .iter()
+            .map(row_to_memory)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let transcript_rows = sqlx::query(
+            "SELECT id, machine, project, session_id, agent, content, at, owner
+             FROM transcripts
+             WHERE owner = $1::text
+             ORDER BY at DESC, id ASC",
+        )
+        .bind(username)
+        .fetch_all(&self.pool)
+        .await
+        .context("export user transcripts")?;
+        let transcripts = transcript_rows
+            .iter()
+            .map(row_to_transcript)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(ExportBundle {
+            memories,
+            transcripts,
+        })
     }
 
     /// 随机抽取 `n` 条 active 的 episodic 记忆（`ORDER BY RANDOM() LIMIT n`）。
@@ -10312,6 +10357,111 @@ mod dual_tests {
             let short = by("s-short");
             assert_eq!(short.excerpt, "短内容", "[{name}] 短内容 excerpt 原样");
             assert_eq!(short.content_len, 3, "[{name}] 短内容 content_len = 字符数");
+        }
+    }
+
+    // ---- M56 Task 1：export_user_data——per-user 导出投影 ----
+
+    /// （M56 Task 1，spec §1/§6）导出投影双后端等价：personal 判主收
+    /// **全 status**（四态各一）+ 冒号子树 5 行恰收；他人（u2 / 前缀
+    /// 边界 u11——裸前缀会把 `personal:u11` 误收）与共享 scope
+    /// （team:/project:）零混入；transcripts owner 等值恰一行；空用户
+    /// 空 bundle。与 sqlite inline 同族用例逐断言等价。
+    #[tokio::test]
+    async fn export_user_data_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let mem = |body: &str, status: MemoryStatus, scope: &str| {
+                let mut m = nm(body);
+                m.status = status;
+                m.scope = scope.into();
+                m
+            };
+            let m_active = b
+                .add_memory(&mem("u1 active", MemoryStatus::Active, "personal:u1"))
+                .await
+                .unwrap();
+            let m_pending = b
+                .add_memory(&mem("u1 pending", MemoryStatus::Pending, "personal:u1"))
+                .await
+                .unwrap();
+            let m_conflict = b
+                .add_memory(&mem("u1 conflict", MemoryStatus::Conflict, "personal:u1"))
+                .await
+                .unwrap();
+            let m_archived = b
+                .add_memory(&mem("u1 archived", MemoryStatus::Archived, "personal:u1"))
+                .await
+                .unwrap();
+            let m_subtree = b
+                .add_memory(&mem("u1 子树", MemoryStatus::Active, "personal:u1:proj"))
+                .await
+                .unwrap();
+            b.add_memory(&mem("u2 私有", MemoryStatus::Active, "personal:u2"))
+                .await
+                .unwrap();
+            b.add_memory(&mem("前缀边界他人", MemoryStatus::Active, "personal:u11"))
+                .await
+                .unwrap();
+            b.add_memory(&mem("团队共享", MemoryStatus::Active, "team:eng"))
+                .await
+                .unwrap();
+            b.add_memory(&mem("项目共享", MemoryStatus::Active, "project:lingtai"))
+                .await
+                .unwrap();
+            b.upsert_transcript(&nt_owner("u1", "s-u1", "u1 会话内容"))
+                .await
+                .unwrap();
+            b.upsert_transcript(&nt_owner("u2", "s-u2", "u2 会话内容"))
+                .await
+                .unwrap();
+
+            let bundle = b.export_user_data("u1").await.unwrap();
+            let mut got: Vec<&str> = bundle.memories.iter().map(|m| m.id.as_str()).collect();
+            got.sort_unstable();
+            let mut want = vec![
+                m_active.id.as_str(),
+                m_pending.id.as_str(),
+                m_conflict.id.as_str(),
+                m_archived.id.as_str(),
+                m_subtree.id.as_str(),
+            ];
+            want.sort_unstable();
+            assert_eq!(
+                got, want,
+                "[{name}] 恰收四态 + 子树 5 行（他人/共享/前缀边界零混入）"
+            );
+            assert!(
+                bundle
+                    .memories
+                    .iter()
+                    .all(|m| m.scope == "personal:u1" || m.scope == "personal:u1:proj"),
+                "[{name}] 幸存行 scope 全在 personal:u1 根/子树"
+            );
+            for st in [
+                MemoryStatus::Active,
+                MemoryStatus::Pending,
+                MemoryStatus::Conflict,
+                MemoryStatus::Archived,
+            ] {
+                assert!(
+                    bundle.memories.iter().any(|m| m.status == st),
+                    "[{name}] 全 status 口径：{st:?} 在列"
+                );
+            }
+            assert_eq!(
+                bundle.transcripts.len(),
+                1,
+                "[{name}] transcripts 恰 owner=u1 一行"
+            );
+            assert_eq!(bundle.transcripts[0].owner, "u1", "[{name}]");
+            assert_eq!(bundle.transcripts[0].content, "u1 会话内容", "[{name}]");
+
+            let empty = b.export_user_data("nobody").await.unwrap();
+            assert!(
+                empty.memories.is_empty() && empty.transcripts.is_empty(),
+                "[{name}] 空用户 = 空 bundle"
+            );
         }
     }
 
