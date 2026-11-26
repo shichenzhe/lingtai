@@ -165,6 +165,13 @@ pub fn router() -> Router<Arc<AppState>> {
             "/api/users/{username}",
             axum::routing::patch(users_set_admin).delete(users_delete),
         )
+        // M50 Task 6（spec §3）：令牌列表/单枚吊销（label/created_at 面，
+        // 无 hash；吊销幂等 204）
+        .route("/api/users/{username}/tokens", get(users_tokens_list))
+        .route(
+            "/api/users/{username}/tokens/{id}",
+            axum::routing::delete(users_token_revoke),
+        )
         // M50 Task 4：LDAP login 免鉴权公开端点——管道在 [`crate::login`]
         // 一处实现（REST 本壳 / UI 表单 Task 7 / CLI Task 8 经 REST 三面
         // 共用）；未配置 [auth.ldap] 恒 404（中间件放行位与 handler 双面
@@ -3320,6 +3327,9 @@ pub(crate) const USER_EVENT_DELETED: &str = "user.deleted";
 /// M50 Task 5（spec §3）：角色变更审计——payload 含 username + is_admin
 /// （目标账号 + 变更后角色；仍无 token 面）。
 pub(crate) const USER_EVENT_ROLE_CHANGED: &str = "user.role_changed";
+/// M50 Task 6（spec §3）：令牌吊销审计——payload 含 username + id
+/// （定向吊销键；token 明文/hash 永不进事件）。
+pub(crate) const USER_EVENT_TOKEN_REVOKED: &str = "user.token_revoked";
 
 /// 用户 wire 形态（列表/状态变更响应；**无 token_hash**——hash 是凭证
 /// 等价物，不出管理面，R-M15-1）。
@@ -3354,6 +3364,26 @@ pub(crate) struct UserTokenDto {
 pub(crate) struct UserRoleDto {
     username: String,
     is_admin: bool,
+}
+
+/// 令牌 wire 形态（M50，spec §3）：`{id, label, created_at}`——源
+/// [`lingtai_core::backend::TokenRecord`] 无 hash 字段 = 编译期锁死泄漏面
+/// （明文 token 库里本就没有，R-M15-1 沿袭）；id 是吊销的定向键。
+#[derive(serde::Serialize)]
+pub(crate) struct TokenDto {
+    id: i64,
+    label: String,
+    created_at: String,
+}
+
+impl TokenDto {
+    fn of(t: &lingtai_core::backend::TokenRecord) -> Self {
+        Self {
+            id: t.id,
+            label: t.label.clone(),
+            created_at: t.created_at.clone(),
+        }
+    }
 }
 
 /// 建号入参校验（REST POST；UI 建号表单同口径消费）：trim + username
@@ -3690,6 +3720,65 @@ async fn users_set_admin(
         }),
     )
         .into_response()
+}
+
+/// GET /api/users/{u}/tokens（M50，spec §3）：用户令牌列表——仅超管；
+/// 404 用户不存在（前置 [`get_user`]，404 存在性口径沿 users 面先例）；
+/// `[{id, label, created_at}]`（id 升序 = 签发序；无 token 明文——库里
+/// 本就没有，[`TokenDto`] 无 hash 面）。
+async fn users_tokens_list(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path(username): Path<String>,
+) -> Response {
+    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    if let Err(resp) = get_target_user(&st, &username).await {
+        return resp;
+    }
+    match st.lt.store.list_tokens(&username).await {
+        Ok(rows) => {
+            let dtos: Vec<TokenDto> = rows.iter().map(TokenDto::of).collect();
+            (StatusCode::OK, Json(dtos)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// DELETE /api/users/{u}/tokens/{id}（M50，spec §3）：吊销一枚——仅超管；
+/// **幂等 204**（对称 teams DELETE 先例：行不存在再删 = 无操作）；
+/// username 定域（DAO `WHERE username AND id` 双键——不可跨用户吊销他人
+/// 令牌）；审计 `user.token_revoked`（payload = username + id；**仅实际
+/// 删行时落**——幂等再删不重复记事件，审计如实）。缺用户 404（存在性
+/// 先于 id 语义——404 口径沿 users 面先例）。
+async fn users_token_revoke(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Path((username, id)): Path<(String, i64)>,
+) -> Response {
+    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    if let Err(resp) = get_target_user(&st, &username).await {
+        return resp;
+    }
+    let revoked = match st.lt.store.revoke_token(&username, id).await {
+        Ok(n) => n,
+        Err(e) => return error_response(e),
+    };
+    if revoked > 0 {
+        let actor = user_mgmt_actor(&auth, &headers);
+        audit_user_event_payload(
+            &st,
+            USER_EVENT_TOKEN_REVOKED,
+            &actor,
+            serde_json::json!({ "username": username, "id": id }),
+        )
+        .await;
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 /// `core::Memory` → 跨边界 DTO（与 lingtai-mcp DirectBackend 的投影一致）。

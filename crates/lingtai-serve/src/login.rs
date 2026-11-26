@@ -22,8 +22,9 @@
 //!    管理员预建号的主人同样可 LDAP 登录换发新 token，不区分来源）；
 //! 6. 发 token：`generate_user_token`（32 字节 hex）sha256 入
 //!    `user_tokens`（明文 token 永不落库，R-M15-1 沿袭），label 记请求
-//!    值（缺省 "login"；Task 8 CLI 传 hostname 标签）；审计
-//!    `user.ldap_login` + `user.token_issued`。
+//!    值（缺省 "login"；Task 8 CLI 传 hostname 标签；入口 clamp 128
+//!    字符——审计与行同吃截断值）；审计 `user.ldap_login` +
+//!    `user.token_issued`。
 //!
 //! 安全铁则（M50 spec §6）：密码三不进——不进日志、不进审计事件
 //! payload（payload 只含 username + label）、不进错误消息（503 通用
@@ -49,6 +50,12 @@ use crate::ldap::LdapError;
 /// [`crate::api::USER_EVENT_CREATED`]（与建号管理面同 kind）。
 pub(crate) const USER_EVENT_LDAP_LOGIN: &str = "user.ldap_login";
 pub(crate) const USER_EVENT_TOKEN_ISSUED: &str = "user.token_issued";
+
+/// label 字符上限（M50 Task 6 审查带下小修）：超长截断（128 字符，
+/// char 边界安全）——审计事件与 user_tokens 行都吃 clamp 后的值；
+/// CLI hostname / 表单自由文本远短于此，防御恶意超长输入撑爆行宽
+/// 与事件体。
+const LABEL_MAX_CHARS: usize = 128;
 
 /// login 管道拒绝原因（REST 映射：NotConfigured→404 / BadRequest→400 /
 /// InvalidCredentials→401 / Unreachable→503 / Disabled→403）。
@@ -93,6 +100,9 @@ pub(crate) async fn login_core(
     password: &str,
     label: &str,
 ) -> Result<(String, bool), LoginDenied> {
+    // label clamp（管道开头——三面单一入口）：审计事件与 user_tokens 行
+    // 都吃 clamp 后的值（char 边界安全，不劈多字节）
+    let label = lingtai_dream::encode::truncate_chars(label, LABEL_MAX_CHARS);
     // 1. 未配置 → 404（验证器是管道的操作性依赖；配置快照与验证器在
     //    run() 同源装配、测试同源注入，二者不同时缺席）
     let Some(verifier) = st.ldap_verifier.as_ref() else {

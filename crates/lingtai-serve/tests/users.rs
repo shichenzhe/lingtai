@@ -13,12 +13,15 @@
 
 mod common;
 
-use common::authed_test_app;
+use common::{authed_test_app, ldap_test_app};
 use std::path::Path;
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{StatusCode, header};
+use lingtai_serve::LdapCfg;
+use lingtai_serve::ldap::MockVerifier;
 use tower::ServiceExt;
 
 /// bootstrap 超管 token（[server] auth_token 的等价入参）。
@@ -1095,4 +1098,293 @@ async fn bootstrap_channel_still_super_and_multitenancy_via_db() {
         StatusCode::FORBIDDEN,
         "超管直挂 /mcp 不被 403"
     );
+}
+
+// ---- M50 Task 6：tokens 列表/单枚吊销 + reset 全量换发 + label clamp ----
+
+/// sha256 hex（DAO 直发第二枚 token 的入参形态——与库内存储口径一致）。
+fn sha256_hex_of(s: &str) -> String {
+    use sha2::Digest as _;
+    let d = sha2::Sha256::digest(s.as_bytes());
+    d.iter().fold(String::new(), |mut acc, b| {
+        use std::fmt::Write as _;
+        let _ = write!(acc, "{b:02x}");
+        acc
+    })
+}
+
+/// 双 token 全链：列表（id 升序、恰三键无 hash 面）/ 吊销单枚另一枚照常 /
+/// 幂等 204 / username 定域（跨用户吊销 = 无操作）/ reset 旧枚全失效新枚
+/// 可用且列表收口单条 "reset" / 缺用户两形态 404。
+#[tokio::test]
+async fn users_tokens_list_revoke_idempotent_and_reset_semantics() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let tok_a = create_user_via_api(&app, "alice", false).await;
+    let _bob_tok = create_user_via_api(&app, "bob", false).await;
+    // 第二枚经 DAO 直发（REST 无签发面——login 管道的签发在 ldap_login.rs 锁）
+    let tok_b = "b".repeat(64);
+    let id_b = lingtai_core::backend::StoreBackend::issue_token(
+        &*lt.store,
+        "alice",
+        &sha256_hex_of(&tok_b),
+        "login",
+    )
+    .await
+    .unwrap();
+
+    // 列表：两枚 id 升序（签发序）；首枚 label="created"（建号原子首枚）、
+    // 次枚 "login"；每行恰 {id, label, created_at} 三键——无 hash 面
+    let v = json_body(bearer(&app, BOOTSTRAP, "GET", "/api/users/alice/tokens", "").await).await;
+    let arr = v.as_array().unwrap();
+    assert_eq!(arr.len(), 2, "双 token 并存：{v}");
+    let id_a = arr[0]["id"].as_i64().unwrap();
+    assert!(id_a < id_b, "id 升序（签发序）");
+    assert_eq!(arr[0]["label"], serde_json::json!("created"));
+    assert_eq!(arr[1]["label"], serde_json::json!("login"));
+    assert_eq!(arr[1]["id"], serde_json::json!(id_b));
+    for t in arr {
+        let mut keys: Vec<&str> = t.as_object().unwrap().keys().map(|s| s.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec!["created_at", "id", "label"],
+            "恰三键——无 token/hash 面"
+        );
+        assert!(
+            t["created_at"].as_str().is_some_and(|s| !s.is_empty()),
+            "created_at 非空"
+        );
+    }
+    // 两枚都活着（认证面）
+    assert_eq!(
+        bearer(&app, &tok_a, "GET", PROBE, "").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        bearer(&app, &tok_b, "GET", PROBE, "").await.status(),
+        StatusCode::OK
+    );
+
+    // 吊销首枚：204；tok_a 即 401、tok_b 照常（多 token 互不踢）
+    assert_eq!(
+        bearer(
+            &app,
+            BOOTSTRAP,
+            "DELETE",
+            &format!("/api/users/alice/tokens/{id_a}"),
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        bearer(&app, &tok_a, "GET", PROBE, "").await.status(),
+        StatusCode::UNAUTHORIZED,
+        "被吊销枚即 401"
+    );
+    assert_eq!(
+        bearer(&app, &tok_b, "GET", PROBE, "").await.status(),
+        StatusCode::OK,
+        "另一枚照常"
+    );
+
+    // 幂等：再删同一 id → 204（行不存在再删 = 无操作）
+    assert_eq!(
+        bearer(
+            &app,
+            BOOTSTRAP,
+            "DELETE",
+            &format!("/api/users/alice/tokens/{id_a}"),
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT,
+        "幂等再删 204"
+    );
+
+    // username 定域：拿 bob 名下不存在的 id 删 → 204 无操作（不可跨用户
+    // 吊销他人令牌——DAO WHERE 双键）
+    assert_eq!(
+        bearer(
+            &app,
+            BOOTSTRAP,
+            "DELETE",
+            &format!("/api/users/bob/tokens/{id_b}"),
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT,
+        "跨用户吊销 = 无操作"
+    );
+    assert_eq!(
+        bearer(&app, &tok_b, "GET", PROBE, "").await.status(),
+        StatusCode::OK,
+        "alice 的枚不受 bob 名下吊销影响"
+    );
+
+    // reset（语义微调收口）：旧枚全失效（「重置 = 核弹」）、新枚可用；
+    // 列表收口单条 label="reset"
+    let resp = bearer(&app, BOOTSTRAP, "POST", "/api/users/alice/reset-token", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["username"], "alice");
+    let tok_new = v["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        bearer(&app, &tok_b, "GET", PROBE, "").await.status(),
+        StatusCode::UNAUTHORIZED,
+        "reset 后旧枚全失效"
+    );
+    assert_eq!(
+        bearer(&app, &tok_new, "GET", PROBE, "").await.status(),
+        StatusCode::OK,
+        "新枚可用"
+    );
+    let v = json_body(bearer(&app, BOOTSTRAP, "GET", "/api/users/alice/tokens", "").await).await;
+    let arr = v.as_array().unwrap();
+    assert_eq!(arr.len(), 1, "reset 后列表收口单条：{v}");
+    assert_eq!(arr[0]["label"], serde_json::json!("reset"));
+
+    // 缺用户：GET / DELETE 两形态 404
+    assert_eq!(
+        bearer(&app, BOOTSTRAP, "GET", "/api/users/ghost/tokens", "")
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        bearer(&app, BOOTSTRAP, "DELETE", "/api/users/ghost/tokens/1", "")
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// 权限门与审计形状：两端点非超管 403 / 未认证 401；`user.token_revoked`
+/// payload = {username, id}（actor = 操作超管；无 token 面）；幂等再删
+/// 不重复记事件。
+#[tokio::test]
+async fn users_tokens_gates_and_revoked_audit_shape() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let tok_a = create_user_via_api(&app, "alice", false).await;
+    let user_tok = create_user_via_api(&app, "norman", false).await;
+
+    // 未认证 401 / 非超管 403（两端点）
+    for (method, uri) in [
+        ("GET", "/api/users/alice/tokens"),
+        ("DELETE", "/api/users/alice/tokens/1"),
+    ] {
+        assert_eq!(
+            req(&app, method, uri, &[], "").await.status(),
+            StatusCode::UNAUTHORIZED,
+            "未认证 {method} {uri} 应 401"
+        );
+        assert_eq!(
+            bearer(&app, &user_tok, method, uri, "").await.status(),
+            StatusCode::FORBIDDEN,
+            "非超管 {method} {uri} 应 403"
+        );
+    }
+
+    // 审计：实际吊销一发落事件；幂等再删不重复记
+    let v = json_body(bearer(&app, BOOTSTRAP, "GET", "/api/users/alice/tokens", "").await).await;
+    let id = v[0]["id"].as_i64().unwrap();
+    bearer(
+        &app,
+        BOOTSTRAP,
+        "DELETE",
+        &format!("/api/users/alice/tokens/{id}"),
+        "",
+    )
+    .await;
+    bearer(
+        &app,
+        BOOTSTRAP,
+        "DELETE",
+        &format!("/api/users/alice/tokens/{id}"),
+        "",
+    )
+    .await;
+
+    let events = lingtai_core::backend::StoreBackend::list_events_by_kind(
+        &*lt.store,
+        "user.token_revoked",
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        events.len(),
+        1,
+        "实际吊销一发；幂等再删不重复记审计：{events:?}"
+    );
+    assert_eq!(
+        events[0].payload,
+        serde_json::json!({ "username": "alice", "id": id }),
+        "payload = username + id"
+    );
+    assert_eq!(events[0].actor, "human:default", "actor = 操作超管");
+    assert!(
+        !events[0].payload.to_string().contains(&tok_a),
+        "payload 不得含 token 明文"
+    );
+}
+
+/// label clamp（128 字符，审查带下小修）：超长截断——审计事件与
+/// user_tokens 行都吃 clamp 后的值（既有用户分支：请求 label 进行与事件）。
+#[tokio::test]
+async fn login_label_clamped_to_128_chars() {
+    let dir = DataDir::new();
+    let mock = Arc::new(MockVerifier::new());
+    let ldap = LdapCfg {
+        url: "ldap://ldap.example.com:389".into(),
+        dn_template: Some("uid={login},ou=people,dc=example,dc=com".into()),
+        ..LdapCfg::default()
+    };
+    let (app, lt) = ldap_test_app(dir.path(), BOOTSTRAP, ldap, Arc::clone(&mock));
+    // 管理员预建号（首枚 label="created"）→ login 走「既有用户发 token」
+    // 分支：请求 label 进 user_tokens 行与审计（JIT 分支首枚 label 固定
+    // "created"，不吃请求 label）
+    let _ = create_user_via_api(&app, "alice", false).await;
+    let long_label = "L".repeat(200);
+    let resp = req(
+        &app,
+        "POST",
+        "/api/auth/login",
+        &[("content-type".to_string(), "application/json".to_string())],
+        &format!(r#"{{"username":"alice","password":"pw","label":"{long_label}"}}"#),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let clamped = "L".repeat(128);
+
+    // user_tokens 行：列表第二枚 label 恰为前 128 字符
+    let v = json_body(bearer(&app, BOOTSTRAP, "GET", "/api/users/alice/tokens", "").await).await;
+    let labels: Vec<&str> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        labels,
+        vec!["created", clamped.as_str()],
+        "行 label = clamp 后值（128 字符截断）"
+    );
+
+    // 审计：token_issued 事件 payload 的 label 同为 clamp 后值
+    let events = lingtai_core::backend::StoreBackend::list_events_by_kind(
+        &*lt.store,
+        "user.token_issued",
+        5,
+    )
+    .await
+    .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].payload["label"], serde_json::json!(&clamped));
+    assert_eq!(events[0].payload["username"], serde_json::json!("alice"));
 }
