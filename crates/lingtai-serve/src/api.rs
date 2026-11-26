@@ -66,7 +66,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use lingtai_core::Lingtai;
-use lingtai_core::backend::{Role, ScopeSel, ScopeView, TimeRange, Visibility};
+use lingtai_core::backend::{Role, ScopeSel, ScopeView, TimeRange, TranscriptFilter, Visibility};
 use lingtai_core::graph::SubGraph;
 use lingtai_core::index::MemFilter;
 use lingtai_core::model::{
@@ -115,7 +115,10 @@ pub fn router() -> Router<Arc<AppState>> {
         // 同款 reader+；`[gen] l0 = false` 时处理器内出 404）
         .route("/api/l0", get(crate::l0::view))
         // M31（spec §A4-1）：T0 回溯读端点——`:id` 双语义（ULID 行 id 直读
-        // / URL 编码 `lt:t:` 指针串，owner 门 M18 身份链口径）
+        // / URL 编码 `lt:t:` 指针串，owner 门 M18 身份链口径）；M53 起与
+        // 列表端点 `/api/transcripts`（摘要 + 过滤栈）共存（静态段与参数
+        // 段不同路径，axum 路由合法并存）
+        .route("/api/transcripts", get(list_transcripts))
         .route("/api/transcripts/{id}", get(transcript_view))
         // M46（spec handoffs）：交接单 REST 面——建单（from_user 强制 =
         // 请求者）/ 列表（direction + status 过滤，超管全量；direction
@@ -1534,6 +1537,104 @@ async fn graph_view(
 struct GraphResponseDto {
     nodes: Vec<GraphNodeDto>,
     edges: Vec<GraphEdgeDto>,
+}
+
+// ---- M53（spec §13）：GET /api/transcripts 底账列表/检索端点 ----
+
+/// `GET /api/transcripts` 查询参数（M53，spec §13）：等值过滤×4 +
+/// `q` 子串 + `since`/`until` 时间闭区间 + `limit`/`offset` 分页。
+#[derive(Deserialize)]
+struct TranscriptListQuery {
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    machine: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    since: Option<String>,
+    #[serde(default)]
+    until: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+    #[serde(default)]
+    offset: Option<u32>,
+}
+
+/// `GET /api/transcripts`（M53，spec §13）：底账列表/检索——`q` 缺省纯
+/// 过滤列表，`q` 在场 content 子串包含（通配符按字面）。**普通用户
+/// owner 硬门**：服务端强制 `owner=本人`（入参无视——沿 M18「租户不可
+/// 客户端声明」；判定分支与 [`list_memories`] 的行级可见谓词同源：
+/// [`ScopeGuard::scope_view`] 为 `Some` 即普通用户，`None` 即超管/无
+/// 鉴权）；超管/无鉴权 `owner` 入参可用（缺省全量）。摘要投影（excerpt
+/// 前 200 字符 + content_len 字符数——content 不出库），全文经
+/// `/api/transcripts/{id}` 下钻。裸数组响应，`at DESC`（同 at 并列
+/// id ASC，分页确定性）；`limit` 钳 [1,100] 缺省 20。
+async fn list_transcripts(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Query(p): Query<TranscriptListQuery>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    // 空串守卫（七参统一口径沿 /api/search / list_memories 文案：显式
+    // 拒绝而非静默忽略——调用方拼错参数能立即发现；q 不做滤空，守卫后
+    // 原样传入）
+    for (name, v) in [
+        ("owner", &p.owner),
+        ("machine", &p.machine),
+        ("session_id", &p.session_id),
+        ("project", &p.project),
+        ("q", &p.q),
+        ("since", &p.since),
+        ("until", &p.until),
+    ] {
+        if v.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "parameter `{name}` must not be empty; omit it to disable the filter"
+                    )
+                })),
+            )
+                .into_response();
+        }
+    }
+    // M13 同款：since/until 时间闭区间（作用 at，RFC3339 带时区）——
+    // 非法/无时区 → Invalid → 400；None/None 折叠 None（无谓词零漂移）
+    let range = match TimeRange::parse_opt(p.since.as_deref(), p.until.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return error_response(anyhow::Error::new(e)),
+    };
+    // owner 硬门（M53）：普通用户 = 有身份且非超管（scope_view() Some
+    // 分支——与 list_memories 行级可见谓词同一判定源）→ 强制 owner=本人
+    //（入参无视）；超管/无鉴权（scope_view() None，全可见口径）→ 入参
+    // owner 可用。
+    let owner = match guard.scope_view() {
+        Some(view) => Some(view.user),
+        None => p.owner,
+    };
+    let filter = TranscriptFilter {
+        owner,
+        machine: p.machine,
+        session_id: p.session_id,
+        project: p.project,
+        query: p.q,
+        range,
+    };
+    let limit = p.limit.unwrap_or(20).clamp(1, 100);
+    let offset = p.offset.unwrap_or(0);
+    match st.lt.store.list_transcripts(&filter, limit, offset).await {
+        Ok(rows) => (StatusCode::OK, Json(rows)).into_response(),
+        Err(e) => error_response(e),
+    }
 }
 
 // ---- M31（spec §A4-1）：GET /api/transcripts/{id} T0 回溯读端点 ----

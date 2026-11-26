@@ -614,6 +614,59 @@ pub struct TranscriptUpsert {
     pub replaced: Option<(TranscriptRecord, ReplaceKind)>,
 }
 
+/// （M53，spec §13）transcripts 列表过滤栈：等值×4（owner/machine/
+/// session_id/project）+ `query` 子串 + `at` 闭区间（[`TimeRange`]）。
+/// 全 `None` 不参与过滤（恒真）；`query` 为**原始子串**（大小写不敏感
+/// 口径由两后端 LIKE/ILIKE 天然对齐，ASCII 域锁定），通配符按字面——
+/// 转义在实现内经 [`escape_like`] 单点收口（`%`/`_`/`\` 前加 `\` +
+/// `ESCAPE '\'`，两后端共用同一事实源）；空串 `query` 视同缺省。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TranscriptFilter {
+    pub owner: Option<String>,
+    pub machine: Option<String>,
+    pub session_id: Option<String>,
+    pub project: Option<String>,
+    pub query: Option<String>,
+    pub range: Option<TimeRange>,
+}
+
+/// （M53，spec §13）transcripts 摘要投影行——content 不出库：`excerpt`
+/// = 前 200 字符、`content_len` = 字符数（两后端 substr/length 均按
+/// 字符非字节，中文同口径）；`at` 为库内归一 RFC3339 UTC 串（与
+/// [`TranscriptRecord::at`] 同形）。全文经
+/// [`StoreBackend::get_transcript`] 下钻。
+///
+/// `Serialize`（M53 Task 2）：serve `GET /api/transcripts` 的裸数组响应
+/// 直投本投影（字段名原样——id/owner/machine/project/session_id/agent/
+/// at/excerpt/content_len）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct TranscriptSummary {
+    pub id: String,
+    pub owner: String,
+    pub machine: String,
+    pub project: String,
+    pub session_id: String,
+    pub agent: String,
+    pub at: String,
+    pub excerpt: String,
+    pub content_len: i64,
+}
+
+/// （M53）LIKE 子串匹配的字面转义（单一事实源，sqlite `LIKE` / pg
+/// `ILIKE` 共用）：`%`/`_`/`\` 前加 `\`，配合 `ESCAPE '\'` 使三者按
+/// 字面匹配——否则 `%`/`_` 是通配符（过匹配），PG 侧 `\` 还是缺省
+/// 转义符（欠匹配），两后端在三种字符上口径漂移。
+pub fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for c in s.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// `memory_edges` 行（M21，spec §12.17，R-M21-1）：memory↔memory 的
 /// **无类型加权无向边**——`(src_id, dst_id)` 主键按 canonical 存储序
 /// （字典序小者为 src，[`canonical_edge`]——防 A→B/B→A 双向重复，任意
@@ -1249,6 +1302,22 @@ pub trait StoreBackend: Send + Sync {
         owner: &str,
         limit: u32,
     ) -> anyhow::Result<Vec<TranscriptRecord>>;
+
+    /// （M53，spec §13）transcripts 列表/检索：过滤栈（[`TranscriptFilter`]
+    /// ——等值×4 + `query` 子串 + `at` 闭区间）+ `at DESC, id ASC` 确定性
+    /// 排序 + `LIMIT/OFFSET` 窗口在全部谓词后的行集上取（分页精确，
+    /// R-M10-1 同裁定）。摘要投影 SQL 侧完成（content 不出库，见
+    /// [`TranscriptSummary`]）。`query` 子串匹配：sqlite `LIKE` / pg
+    /// `ILIKE`，ASCII 大小写不敏感口径天然一致，通配符经
+    /// [`escape_like`] 按字面。时间界：sqlite TEXT 列字典序（库内归一
+    /// 形态）；pg TIMESTAMPTZ 原生时刻比较（[`TimeRange::since_dt`]/
+    /// [`TimeRange::until_dt`] 绑定，与 `list_memories_ranged` 同口径）。
+    async fn list_transcripts(
+        &self,
+        filter: &TranscriptFilter,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<TranscriptSummary>>;
 
     /// 读 `gen_cache` 行（v7 表，M13-TB）：按 `cache_key` 精确读；缺行 =
     /// `None`（缓存未命中）。行是纯缓存（表缺失/行丢失由调用方重算兜底）。

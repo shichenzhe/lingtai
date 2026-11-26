@@ -1178,6 +1178,21 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         )
         .await
     }
+    // M53：trait 扩口（编译期强制补齐）——转发即可
+    async fn list_transcripts(
+        &self,
+        filter: &lingtai_core::backend::TranscriptFilter,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<lingtai_core::backend::TranscriptSummary>> {
+        lingtai_core::backend::StoreBackend::list_transcripts(
+            self.inner.as_ref(),
+            filter,
+            limit,
+            offset,
+        )
+        .await
+    }
     async fn get_gen_cache(
         &self,
         cache_key: &str,
