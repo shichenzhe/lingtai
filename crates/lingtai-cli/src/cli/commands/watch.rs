@@ -655,9 +655,16 @@ mod tests {
         }
     }
 
+    /// 测试 HTTP 客户端：显式 `.no_proxy()`——本模块 serve 全部是本机
+    /// 127.0.0.1:0 临时端口，回环直连才是正路；缺省构建会走 reqwest 的
+    /// 系统代理发现（macOS SystemConfiguration，Clash 等设了系统代理即
+    /// 命中），进程首个 client 构建实测 13-15s 同步阻塞，且该阻塞发生在
+    /// daemon 任务内（current-thread runtime）会连带饿死测试自身的
+    /// deadline 轮询（2026-11-26 插桩判别，M49 后全量态连红根因之一）。
     fn http() -> reqwest::Client {
         reqwest::Client::builder()
             .timeout(HTTP_TIMEOUT)
+            .no_proxy()
             .build()
             .unwrap()
     }
@@ -1180,10 +1187,12 @@ mod tests {
             "# 守护标题\n守护正文内容。\n",
         );
 
-        // deadline 24s（2026-11-24 flaky 判别：单跑 7s 贴原 8s 上限、组合跑
-        // 抖过界、低载基线 2s——8s 对多会话并发负载机器过紧，3 倍余量宽容化；
-        // 测的是收敛性非竞速，宽容不弱化断言语义）
-        let deadline = std::time::Instant::now() + Duration::from_secs(24);
+        // deadline 60s（2026-11-26 二次宽容化：本机 fseventsd 流注册延迟
+        // 环境漂移——空目录实测 ~8s〔M44 时低载基线 2s〕，全量并行下
+        // tantivy/tmpfile I/O 风暴进一步放大至 ~18-25s，24s 旧值必击穿；
+        // 观测最差 25.9s × 2 余量定 60s。测的是收敛性非竞速，宽容不弱化
+        // 断言语义）
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
             let ids = lt
                 .store
@@ -1232,9 +1241,10 @@ mod tests {
             run_daemon_with(http(), base_buf, &dir_buf, SCOPE, 300, 1, None).await
         });
 
-        // deadline 轮询：本地文件应被初始 pull 更新为服务端新内容
-        // （24s 宽容化——同上：多会话并发负载下 8s 过紧，M44 期间 flaky 判别定案）
-        let deadline = std::time::Instant::now() + Duration::from_secs(24);
+        // deadline 60s（2026-11-26 二次宽容化，同 daemon_smoke：fseventsd
+        // 流注册延迟环境漂移——全量并行下观测最差 25.9s，24s 旧值必击穿，
+        // 60s = 观测最差 × 2 余量；测的是收敛性非竞速，宽容不弱化断言语义）
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
             if read_file(memdir.path(), "memories/stale.md").contains("服务端新内容") {
                 break;
