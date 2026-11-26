@@ -6,7 +6,7 @@
 
 **接口契约地位**：权限矩阵与错误码语义（401/403/404/409/422 严格区分——401 未认证 / 403 越权 / 404 存在性不泄露 / 409 状态机冲突 / 422 请求体不合法）是接口契约，逐行如下表，不得凭记忆改写。
 
-## 1. REST（39 route 项 / 47 个 method handler，role 矩阵在 api.rs + feedback.rs）
+## 1. REST（40 route 项 / 48 个 method handler，role 矩阵在 api.rs + feedback.rs）
 
 | 路由 | 方法 | 权限 |
 |---|---|---|
@@ -25,6 +25,7 @@
 | `/api/admin/embed-backfill` | POST | 超管（向量回填） |
 | `/api/stats` | GET | 已认证 |
 | `/api/l0` | GET | 已认证（[gen] l0=false → 404） |
+| `/api/transcripts` | GET | 已认证（底账列表/检索，M53——九可选参数、owner 硬门、裸数组摘要投影；见下 transcripts 检索端点注记） |
 | `/api/transcripts/{id}` | GET | 已认证（T0 原文回溯，双语义：`:id` = ULID 行 id 直读（行 owner 门）或 URL 编码 `lt:t:` 指针（`?owner=` 必带且 == 请求者，缺/空 400；两代指针分径——新格式哈希门控 exact/changed / 旧格式行 id 回表；无行 200+missing 与 404 分层）；`?max_chars=` 钳 [1,24000] 缺省 24000；**交接单窄放行**见下文第 2 节；原文未脱敏——本人租户限制是安全边界） |
 | `/api/handoffs` | POST/GET | 已认证（建单 from_user=请求者强制，工作位校验：from==to 须 machine/agent 至少一项差异否则 400；列表 `?direction=in\|out\|all` + `?status=` 缺省活跃单，超管全量；响应不含 bundle 全文） |
 | `/api/handoffs/{id}` | GET | from/to/超管可读（全量 bundle；越权 404——存在性不泄露；additive `declined` 键） |
@@ -40,7 +41,7 @@
 | `/api/users`、`/api/users/{u}/…` | GET/POST · POST reset-token/disable/enable · DELETE | **仅超管**（建/重置一次性返回 token；最后超管行禁删——单语句条件判定） |
 | `/api/feedback` | POST | 目标记忆 scope 的 reader（检索反馈信号采集——见下反馈两端点注记） |
 | `/api/feedback/summary` | GET | 已认证（聚合下钻；普通用户按行级可见性过滤、超管/无鉴权全量——`/api/search` 同款 ScopeView 口径） |
-| `/mcp` | POST | streamable-http MCP（多用户模式仅超管直连；非 `/api` REST 面，不计入 39 route 项——lib.rs `route_service` 挂载） |
+| `/mcp` | POST | streamable-http MCP（多用户模式仅超管直连；非 `/api` REST 面，不计入 40 route 项——lib.rs `route_service` 挂载） |
 
 **档位天花板 409 形状**——四个天花板写入点共用（`PUT /api/scope-meta/{project:…}` 调档 / `PUT /api/scope-meta/{team:…}` 收紧 / `PUT /api/project-team/{project}` 挂映射 / `DELETE /api/scope-meta/{project:…}` 回落 internal；team 侧 DELETE 免——回落 internal 恒不违例）：
 
@@ -57,6 +58,8 @@ HTTP/1.1 409 Conflict
 **提案两端点（M51）**——`POST /api/memories/{id}/edit-proposal` body `{body?, title?, tags?, confidence?}`（至少一项内容字段）与 `POST /api/memories/{id}/deprecate-proposal` body `{reason}`（必填）创建独立 **pending 提案行**而不动目标：提案行落 pending、`sources` 携 `lt:edit:<目标id>` / `lt:deprecate:<目标id>` 溯源指针，评审期目标行照常检索服务；两端点 200 回提案行 DTO。门 = 目标 scope 的 Writer（get→denied 顺序，同 PATCH）；actor = guard 身份，缺失回落 `x-lingtai-actor` 头。错误映射沿既有 `error_response`：400 请求不合法（patch 全空 / reason 缺失 / 目标已有 open 提案 / 提案嵌套提案）、403 越权、404 目标不存在、422 非法状态（目标非 active / 提案非 pending）。批准与驳回**不加新端点**——既有 `POST /api/memories/{id}/status`（Admin 门不变）与 UI 状态按钮经 core 门面分支自动获得 apply 语义：edit 提案批准 = 单事务改写目标行（先版本链快照）；deprecate 提案批准 = 目标置 conflict；驳回只归档提案行，目标不动。
 
 **反馈信号两端点（M52）**——`POST /api/feedback` body `{memory_id, signal, query?}` 采集检索质量信号：`signal` 二元枚举 `"adopted" | "rejected"`（他值 / 缺键 / 坏 JSON 一律 400）；门 = **目标记忆 scope 的 Reader**（能读即可评——反馈是信号不是内容写，不做 scope 校验会让任意人探测 memory_id 存在性），门序 body 400 → 枚举 400 → 目标不存在 404 → reader 403；成功 200 `{"recorded": true}`；actor = guard 身份回落 `x-lingtai-actor` 头；**非幂等**（信号流天然可重复——重发如实计票）。信号 additive 落 events 行（kind `memory.feedback`、payload `{memory_id, signal, query}`，query 缺省序列化为 null）——`/api/stats` 五键冻结不动。`GET /api/feedback/summary?scope=&since=&until=&limit=` 为下钻面：回 `{total, adopted, rejected, memories: [{memory_id, title?, scope, adopted, rejected, last_signal_at}]}`。两遍法聚合：按 kind 拉取事件（FETCH_CAP=10000 量级护栏——超量级旧信号出窗截断，SQL GROUP BY 二期）→ 内存 `at` 窗过滤（since/until RFC3339 闭区间，`/api/search` 同口径）→ per-memory 计票 → `memories_by_ids` 回查记忆行 → scope **前缀**过滤 + 行级 ScopeView 可见性过滤（不可见/物理缺席记忆的信号从行列表**与三总量**中剔除——防侧信道）→ **净负优先排序**（`rejected − adopted` 差值降序、同差按 `last_signal_at` 降序——最需治理的记忆排前）→ `limit` 截断（缺省 50、上限 500；总量在截断前求和，不随截断收敛）。
+
+**transcripts 列表/检索端点（M53）**——`GET /api/transcripts?owner=&machine=&session_id=&project=&q=&since=&until=&limit=&offset=` 开仓会话底账读面（此前仅按 id / `lt:t:` 指针直取）：九个可选参数——等值过滤×4（owner/machine/session_id/project）+ `q` content 子串 + `since`/`until` 闭区间（RFC3339 必带时区，作用 `at` 列；非法 → 400）+ `limit`/`offset` 分页（`limit` 钳 [1,100] 缺省 20、`offset` 缺省 0；窗口在全部谓词过滤后的行集上取——R-M10-1 同口径）。**owner 硬门**：普通用户（多用户态非超管）服务端强制 `owner=本人`——入参 owner 静默无视（沿 M18「租户不可客户端声明」教义；transcripts 无 team/project 共享语义，比 memories 的 ScopeView 更硬）；超管/无鉴权 owner 入参可用（过滤任意 owner），缺省全量。**空串守卫**：七个字符串参数（owner/machine/session_id/project/q/since/until）任一显式传空/纯空白 → 400（沿 `/api/search` 守卫文案——拼错参数立即暴露而非静默忽略；q 同入守卫）。`q` 匹配 = 子串包含、通配符按字面（`%`/`_`/`\` 经 core `escape_like` 单点转义；sqlite `LIKE` / pg `ILIKE`，ASCII 大小写不敏感天然对齐）。响应为摘要投影行的**裸数组** `{id, owner, machine, project, session_id, agent, at, excerpt, content_len}`——`excerpt` = content 前 200 字符、`content_len` = 字符数（双后端均按字符非字节——中文同口径）；**本面 content 不出库**，全文经零改动的 `GET /api/transcripts/{id}` 下钻。排序 `at DESC, id ASC`（同 `at` 并列确定）。已知边界（如实记）：LIKE 子串无相关性排序（命中按 `at` 倒序）；v1 content 无索引（带 q 的查询全表扫——单机底账量级可接受；FTS 升级递延见 spec §6）。
 
 ## 2. 交接单通道与 transcripts 窄放行
 

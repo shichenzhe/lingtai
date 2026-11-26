@@ -4,7 +4,7 @@
 
 > **本文档定位**：LingTai 的架构全景——数据模型、Scope 与认证、检索子系统、Dream 离线管道、写入治理、安全面与已知边界，实现现状与当前代码一致（2026-11-25 口径）。API 面见 `docs/api.md`；部署与存储运维见 `docs/deployment.md`；冻结契约（stats 五键 / MCP wire / 零漂移铁则）条款权威在 `docs/frozen-contracts.md`；过程产出记录（历史 spec）在 `docs/specs/`。「为什么」的逐项裁决在 `.superpowers/sdd/<plan>/progress.md`。
 >
-> **快速数字**：6 crate + 1 集成目录；15 张核心表（含边表、实体图谱两表与成员/档位两表；另有向量存储与 PG 侧 bm25 索引在核心表外，migrations v1..v15）；REST 39 route 项（47 个 method handler）+ 26 UI 路由 + MCP 8 工具；CLI 17 个顶层子命令（config 另含 3 个子命令）；dream 十 pass（9 个 pass 函数 + encode 内挂 on-write 审计钩子）；图引擎适配层 3 实现（Relational / AGE / Neo4j）。
+> **快速数字**：6 crate + 1 集成目录；15 张核心表（含边表、实体图谱两表与成员/档位两表；另有向量存储与 PG 侧 bm25 索引在核心表外，migrations v1..v15）；REST 40 route 项（48 个 method handler）+ 26 UI 路由 + MCP 8 工具；CLI 17 个顶层子命令（config 另含 3 个子命令）；dream 十 pass（9 个 pass 函数 + encode 内挂 on-write 审计钩子）；图引擎适配层 3 实现（Relational / AGE / Neo4j）。
 
 ---
 
@@ -131,6 +131,8 @@ transcripts (                     -- Agent 会话原文（dream encode 的原料
   -- 触发旧 source 记忆软失效联动（置 conflict 不删除，行为细节见 §8.1 capture 行；
   -- 具名 owner 只失效本人库，default 共享租户保持全量命中）
   -- owner 列即 L0 摘要的过滤维度（§9：本人最近 N 会话）
+  -- 读面（M53）：GET /api/transcripts 列表/检索——owner 硬门 + 等值×4 +
+  -- q 子串 + 时间窗 + 摘要投影（content 不出库），全文经 {id} 端点下钻
 );
 events (                          -- 审计流（append-only）
   id TEXT PRIMARY KEY, kind TEXT, actor TEXT, payload TEXT, at TEXT NOT NULL

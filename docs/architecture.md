@@ -4,7 +4,7 @@ English | [简体中文](architecture.zh-CN.md)
 
 > **About this document**: The architecture panorama of LingTai — data model, scope and authentication, retrieval subsystem, Dream offline pipeline, write governance, security posture, and known boundaries. Implementation status matches the current code (state as of 2026-11-25). For the API surface see `docs/api.md`; for deployment and storage operations see `docs/deployment.md`; the authoritative clauses of the frozen contracts (stats five keys / MCP wire / zero-drift rule) live in `docs/frozen-contracts.md`; process output records (historical specs) live in `docs/specs/`. Per-item "why" rulings are recorded in `.superpowers/sdd/<plan>/progress.md`.
 >
-> **Quick numbers**: 6 crates + 1 integration directory; 15 core tables (including the edge table, the two entity-graph tables, and the two membership/tier tables; vector storage and the PG-side bm25 index sit outside the core tables; migrations v1..v15); REST 39 route entries (47 method handlers) + 26 UI routes + MCP 8 tools; CLI 17 top-level subcommands (`config` carries 3 subcommands of its own); dream ten passes (9 pass functions + the encode built-in on-write audit hook); graph-engine adapter with 3 implementations (Relational / AGE / Neo4j).
+> **Quick numbers**: 6 crates + 1 integration directory; 15 core tables (including the edge table, the two entity-graph tables, and the two membership/tier tables; vector storage and the PG-side bm25 index sit outside the core tables; migrations v1..v15); REST 40 route entries (48 method handlers) + 26 UI routes + MCP 8 tools; CLI 17 top-level subcommands (`config` carries 3 subcommands of its own); dream ten passes (9 pass functions + the encode built-in on-write audit hook); graph-engine adapter with 3 implementations (Relational / AGE / Neo4j).
 
 ---
 
@@ -131,6 +131,8 @@ transcripts (                     -- Agent 会话原文（dream encode 的原料
   -- 触发旧 source 记忆软失效联动（置 conflict 不删除，行为细节见 §8.1 capture 行；
   -- 具名 owner 只失效本人库，default 共享租户保持全量命中）
   -- owner 列即 L0 摘要的过滤维度（§9：本人最近 N 会话）
+  -- 读面（M53）：GET /api/transcripts 列表/检索——owner 硬门 + 等值×4 +
+  -- q 子串 + 时间窗 + 摘要投影（content 不出库），全文经 {id} 端点下钻
 );
 events (                          -- 审计流（append-only）
   id TEXT PRIMARY KEY, kind TEXT, actor TEXT, payload TEXT, at TEXT NOT NULL

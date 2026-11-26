@@ -57,7 +57,7 @@ async fn list_transcripts(&self, filter: &TranscriptFilter, limit: u32, offset: 
 - **门与 owner 收口**（serve handler）：
   - guard_of → 普通用户（guard 有身份非超管）：`filter.owner = Some(guard.user)` **强制覆盖**（入参 owner 无视——不报错不提示，静默收权，沿 transcripts owner 教义）；
   - 超管/无鉴权：owner 入参可用，缺省全量。
-- 参数校验：since/until 空串 → 400（沿 /api/search 守卫文案）；limit/offset 非法负数 → serde 层 400；q 空串视为缺省（trim 后空→None）。
+- 参数校验：since/until 空串 → 400（沿 /api/search 守卫文案）；limit/offset 非法负数 → serde 层 400；q 空串与其余六参统一 400（守卫口径——控制器修正折入：q 不再视为缺省）。
 - 响应：`200` **裸数组** `[TranscriptSummary…]`（沿 `GET /api/memories` 既有列表惯例——裸 `Json(dtos)` 无包络无回显；分页参数由调用方自持）。
 - 既有 `GET /api/transcripts/{id}`（双语义下钻）零改动。
 
