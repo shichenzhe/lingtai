@@ -9,6 +9,7 @@ pub mod import;
 pub mod index;
 pub mod install;
 pub mod local;
+pub mod login;
 pub mod memories;
 pub mod pull;
 pub mod serve;

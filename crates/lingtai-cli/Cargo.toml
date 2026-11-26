@@ -31,6 +31,9 @@ lingtai-mcp.workspace = true
 lingtai-core.workspace = true
 lingtai-ingest.workspace = true
 tempfile.workspace = true
+# M50 Task 8：login 子命令的密码隐藏读（TTY 无回显；非交互走
+# LINGTAI_PASSWORD env，密码绝不进 argv）
+rpassword = "7"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
