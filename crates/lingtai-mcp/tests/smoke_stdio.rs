@@ -1,6 +1,7 @@
 //! rmcp 协议层冒烟（in-process，duplex 字节流与 stdio 同构）：
-//! list_tools 5 个固定工具名 + mem_add → mem_search 往返 + 错误路径不 panic。
+//! list_tools 7 个固定工具名 + mem_add → mem_search 往返 + 错误路径不 panic。
 //! M31 起：mem_get 附 sources_readable 键（§A4-3）+ mem_source 五件套在列（§A4-2）。
+//! M51 起：mem_edit / mem_deprecate 提案两件在列（七件套）。
 
 use std::sync::Arc;
 
@@ -27,15 +28,19 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     });
     let client = ().serve(client_transport).await?;
 
-    // 五个工具名固定（跨任务契约；M31 第五件 mem_source——spec §A4-2）
+    // 七个工具名固定（跨任务契约；M31 第五件 mem_source——spec §A4-2；
+    // M51 第六/七件 mem_edit/mem_deprecate 提案面）
     let tools = client.list_tools(Default::default()).await?;
     let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
     names.sort();
+    assert_eq!(tools.tools.len(), 7, "七件套总数锁死：{names:?}");
     assert_eq!(
         names,
         vec![
             "mem_add",
             "mem_capture",
+            "mem_deprecate",
+            "mem_edit",
             "mem_get",
             "mem_search",
             "mem_source"
@@ -453,6 +458,179 @@ async fn mem_search_graph_hits_wire_three_states() -> anyhow::Result<()> {
     let found = call("postgresql", None).await?;
     let v = found.structured_content.expect("mem_search 结构化输出");
     assert!(v.get("graph_hits").is_none(), "无锚键缺席：{v}");
+
+    client.cancel().await?;
+    server_handle.await??;
+    Ok(())
+}
+
+// ---- M51：mem_edit / mem_deprecate 提案两工具 wire 往返（七件套） ----
+
+/// MCP wire 端到端（M51）：mem_add（恒 pending）→ 经 `lt` 底层
+/// `set_status` 置 active（smoke 面无 set_status 工具通道，照 M47 语料
+/// 形态走门面）→ mem_edit / mem_deprecate 各自独立目标往返（提案单开
+/// 互斥——同目标 edit 与 deprecate 同锁，store 层校验链）+ 两错误路径
+/// （mem_edit 全空 patch 工具层 invalid_params / mem_deprecate 缺 reason
+/// rmcp 反序列化 invalid_params——沿文件既有 `is_err()` 断言形态）。
+/// 目标选 episodic：提案行继承目标类型，9 字符 patch body 不触
+/// semantic/procedural ≥10 校验。
+#[tokio::test]
+async fn mem_edit_mem_deprecate_wire_roundtrip() -> anyhow::Result<()> {
+    use lingtai_core::model::MemoryStatus;
+
+    let dir = tempfile::tempdir()?;
+    let lt = Arc::new(Lingtai::open(dir.path())?);
+    let backend = Arc::new(DirectBackend::new(
+        Arc::clone(&lt),
+        "personal:hjx",
+        "default",
+    ));
+    let server = MemServer::new(backend, "personal:hjx");
+
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server_handle = tokio::spawn(async move {
+        server.serve(server_transport).await?.waiting().await?;
+        anyhow::Ok(())
+    });
+    let client = ().serve(client_transport).await?;
+
+    // 目标一（edit 用）：mem_add wire 形态（沿既有测试）→ pending → 置 active。
+    // scope 显式 personal:default——与 DirectBackend 构造 owner 段对齐
+    // （R-M51-7 owner 自查门：personal:* 目标 owner 段须等于配置 owner；
+    // 沿文件的 `DirectBackend::new(lt, "personal:hjx", "default")` 形态里
+    // 第二参是 default_scope、第三参才是 owner，MemServer 缺省回填
+    // personal:hjx 会被门拒）
+    let added = client
+        .call_tool(CallToolRequestParam {
+            name: "mem_add".into(),
+            arguments: args(serde_json::json!({
+                "type": "episodic",
+                "body": "编辑目标原文",
+                "scope": "personal:default",
+            })),
+        })
+        .await?;
+    assert_ne!(added.is_error, Some(true));
+    let target_id = added.structured_content.expect("mem_add 结构化输出")["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    lt.set_status(
+        &target_id,
+        MemoryStatus::Active,
+        "human:hjx",
+        "smoke 置 active",
+    )
+    .await?;
+
+    // 1) mem_edit 往返：提案行 status=pending、sources[0] 前缀 lt:edit:；
+    //    目标行评审期零改动（gated）
+    let edited = client
+        .call_tool(CallToolRequestParam {
+            name: "mem_edit".into(),
+            arguments: args(serde_json::json!({
+                "id": target_id,
+                "body": "新正文至少十个汉字",
+            })),
+        })
+        .await?;
+    assert_ne!(edited.is_error, Some(true));
+    let proposal = edited.structured_content.expect("mem_edit 结构化输出");
+    assert_eq!(proposal["status"], "pending");
+    assert_eq!(
+        proposal["type"], "episodic",
+        "提案行继承目标类型: {proposal}"
+    );
+    let sources = proposal["sources"].as_array().expect("sources 数组");
+    assert_eq!(sources.len(), 1);
+    assert!(
+        sources[0].as_str().unwrap().starts_with("lt:edit:"),
+        "sources[0] 前缀 lt:edit: : {sources:?}"
+    );
+
+    let got = client
+        .call_tool(CallToolRequestParam {
+            name: "mem_get".into(),
+            arguments: args(serde_json::json!({"id": target_id})),
+        })
+        .await?;
+    let got_v = got.structured_content.expect("mem_get 结构化输出");
+    assert_eq!(got_v["body"], "编辑目标原文", "目标行评审期零改动: {got_v}");
+
+    // 2) mem_edit 只传 id（全空 patch）→ 工具层 invalid_params
+    let empty_patch = client
+        .call_tool(CallToolRequestParam {
+            name: "mem_edit".into(),
+            arguments: args(serde_json::json!({"id": target_id})),
+        })
+        .await;
+    assert!(
+        empty_patch.is_err(),
+        "全空 patch 必须返回错误而非 panic: {empty_patch:?}"
+    );
+
+    // 目标二（deprecate 用）：edit 与 deprecate 同锁互斥，另起目标
+    let added_b = client
+        .call_tool(CallToolRequestParam {
+            name: "mem_add".into(),
+            arguments: args(serde_json::json!({
+                "type": "episodic",
+                "body": "废弃目标原文",
+                "scope": "personal:default",
+            })),
+        })
+        .await?;
+    assert_ne!(added_b.is_error, Some(true));
+    let target_b = added_b.structured_content.expect("mem_add 结构化输出")["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    lt.set_status(
+        &target_b,
+        MemoryStatus::Active,
+        "human:hjx",
+        "smoke 置 active",
+    )
+    .await?;
+
+    // 3) mem_deprecate 往返：reason 兼提案 body；提案行 status=pending、
+    //    sources[0] 前缀 lt:deprecate:
+    let deprecated = client
+        .call_tool(CallToolRequestParam {
+            name: "mem_deprecate".into(),
+            arguments: args(serde_json::json!({
+                "id": target_b,
+                "reason": "过时理由至少一句话吧",
+            })),
+        })
+        .await?;
+    assert_ne!(deprecated.is_error, Some(true));
+    let proposal_b = deprecated
+        .structured_content
+        .expect("mem_deprecate 结构化输出");
+    assert_eq!(proposal_b["status"], "pending");
+    assert_eq!(
+        proposal_b["body"], "过时理由至少一句话吧",
+        "reason 兼提案 body: {proposal_b}"
+    );
+    let sources_b = proposal_b["sources"].as_array().expect("sources 数组");
+    assert_eq!(sources_b.len(), 1);
+    assert!(
+        sources_b[0].as_str().unwrap().starts_with("lt:deprecate:"),
+        "sources[0] 前缀 lt:deprecate: : {sources_b:?}"
+    );
+
+    // 4) mem_deprecate 缺 reason → invalid_params（reason 必填）
+    let no_reason = client
+        .call_tool(CallToolRequestParam {
+            name: "mem_deprecate".into(),
+            arguments: args(serde_json::json!({"id": target_b})),
+        })
+        .await;
+    assert!(
+        no_reason.is_err(),
+        "缺 reason 必须返回错误而非 panic: {no_reason:?}"
+    );
 
     client.cancel().await?;
     server_handle.await??;

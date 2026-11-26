@@ -2,8 +2,9 @@
 //!
 //! - [`MemoryBackend`] 是跨边界记忆契约：`DirectBackend`（direct.rs）直连 lingtai-core；
 //!   `RestBackend`（rest.rs）基于同一 trait 走 lingtai-serve 的 HTTP API。
-//! - [`MemServer`] 用 rmcp 把五个固定工具（`mem_search`/`mem_get`/`mem_add`/
-//!   `mem_capture`/`mem_source`——M31 起第五件，spec §A4-2）暴露为 MCP 工具；
+//! - [`MemServer`] 用 rmcp 把七个固定工具（`mem_search`/`mem_get`/`mem_add`/
+//!   `mem_capture`/`mem_source`——M31 起第五件，spec §A4-2；`mem_edit`/
+//!   `mem_deprecate`——M51 起提案两件）暴露为 MCP 工具；
 //!   工具名与参数名是跨任务契约，禁止变更。
 //! - 工具错误一律返回 `Err`（JSON-RPC error），不允许 panic；输入反序列化失败由
 //!   rmcp 层转 `invalid_params`。
@@ -510,9 +511,9 @@ fn err_data(e: anyhow::Error) -> ErrorData {
     }
 }
 
-/// MCP 工具服务器：把 [`MemoryBackend`] 暴露为五个固定工具（M31 起含
-/// mem_source）。默认 scope 由 `default_scope` 字段承担（mem_add 未传
-/// scope 时在此回填）。
+/// MCP 工具服务器：把 [`MemoryBackend`] 暴露为七个固定工具（M31 起含
+/// mem_source；M51 起含提案两件 mem_edit/mem_deprecate）。默认 scope 由
+/// `default_scope` 字段承担（mem_add 未传 scope 时在此回填）。
 pub struct MemServer {
     pub backend: std::sync::Arc<dyn MemoryBackend>,
     pub default_scope: String,
@@ -567,6 +568,28 @@ struct MemAddParams {
     tags: Option<Vec<String>>,
     #[serde(default)]
     sources: Option<Vec<String>>,
+}
+
+/// mem_edit 入参（M51）：PATCH 式四字段全 Option，至少一项（工具层校验
+/// 后 invalid_params）；wire 参数名即契约。
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct MemEditParams {
+    id: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    confidence: Option<f64>,
+}
+
+/// mem_deprecate 入参（M51）：reason 必填（提案 body 兼审计 payload）。
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct MemDeprecateParams {
+    id: String,
+    reason: String,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -657,6 +680,54 @@ impl MemServer {
         self.backend.add(req).await.map(Json).map_err(err_data)
     }
 
+    /// 提案编辑（M51）：产 pending 提案行，目标不动；人批后生效。
+    #[tool(
+        name = "mem_edit",
+        description = "Propose an edit to an existing memory (gated: the memory is NOT modified until a human reviewer approves). Provide at least one of body/title/tags/confidence — they replace the memory's current values, omitted fields stay. Returns the created proposal (status=pending) linked to the target via an `lt:edit:` source pointer; trace with mem_source. Do not propose on pending/archived/conflict memories or on other proposals."
+    )]
+    async fn mem_edit(
+        &self,
+        params: Parameters<MemEditParams>,
+    ) -> Result<Json<MemoryDto>, ErrorData> {
+        let p = params.0;
+        if p.body.is_none() && p.title.is_none() && p.tags.is_none() && p.confidence.is_none() {
+            return Err(ErrorData::invalid_params(
+                "at least one of body/title/tags/confidence is required",
+                None,
+            ));
+        }
+        self.backend
+            .propose_edit(
+                &p.id,
+                ProposalPatch {
+                    title: p.title,
+                    body: p.body,
+                    tags: p.tags,
+                    confidence: p.confidence,
+                },
+            )
+            .await
+            .map(Json)
+            .map_err(err_data)
+    }
+
+    /// 提案废弃（M51）：产 pending 提案行；人批后目标置 conflict 软失效。
+    #[tool(
+        name = "mem_deprecate",
+        description = "Propose deprecating an existing memory as outdated/wrong (gated: takes effect only after human approval; the memory then becomes conflict — excluded from search but traceable). reason is required and becomes the proposal text a human reads. Returns the created proposal (status=pending) linked via an `lt:deprecate:` source pointer."
+    )]
+    async fn mem_deprecate(
+        &self,
+        params: Parameters<MemDeprecateParams>,
+    ) -> Result<Json<MemoryDto>, ErrorData> {
+        let p = params.0;
+        self.backend
+            .propose_deprecate(&p.id, &p.reason)
+            .await
+            .map(Json)
+            .map_err(err_data)
+    }
+
     /// 采集事件；kind="transcript" 时 payload 须含 machine/project/session_id/agent/content。
     #[tool(
         name = "mem_capture",
@@ -690,7 +761,7 @@ impl ServerHandler for MemServer {
                 website_url: None,
             },
             instructions: Some(
-                "LingTai memory server: search, get, add memories, capture events and trace memory sources back to transcripts.".into(),
+                "LingTai memory server: search, get, add, propose edits and deprecations (gated), capture events and trace memory sources back to transcripts.".into(),
             ),
         }
     }
