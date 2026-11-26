@@ -1898,7 +1898,9 @@ async fn graph_edge_total(backend: &RestBackend, ids: &[String]) -> Result<u64> 
             .append_pair("seed", id)
             .append_pair("hops", "1")
             .append_pair("scope", SCOPES[idx % SCOPES.len()]);
-        let resp = reqwest::Client::new()
+        let resp = lingtai_core::http::lingtai_client()
+            .build()
+            .unwrap()
             .get(url)
             .send()
             .await
@@ -1966,7 +1968,9 @@ async fn patch_confidence(backend: &RestBackend, id: &str, confidence: f64) -> R
         .base
         .join(&format!("/api/memories/{id}"))
         .with_context(|| format!("join /api/memories/{id}"))?;
-    let resp = reqwest::Client::new()
+    let resp = lingtai_core::http::lingtai_client()
+        .build()
+        .unwrap()
         .patch(url)
         .json(&serde_json::json!({ "confidence": confidence }))
         .send()

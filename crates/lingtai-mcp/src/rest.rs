@@ -128,9 +128,12 @@ impl From<SearchError> for anyhow::Error {
 }
 
 /// 每次调用新建短生命周期客户端（M1 CLI 用量下无须连接池配置）；
-/// token 配置时经 `default_headers` 统一注入（M8-T2）。
+/// token 配置时经 `default_headers` 统一注入（M8-T2）；恒 no_proxy——
+/// local 网关/CLI 转发目标恒为本机 serve（自有面直连，见
+/// `lingtai_core::http::lingtai_client`），系统代理劫持回环只会带来
+/// 启动停顿与断链面。
 fn client_for(token: Option<&str>) -> reqwest::Client {
-    reqwest::Client::builder()
+    lingtai_core::http::lingtai_client()
         .default_headers(auth_headers(token))
         .build()
         .expect("reqwest client build")

@@ -20,10 +20,11 @@ use crate::output::formatter::format_table;
 /// （挂死的 serve / 经慢代理的黑洞端口）必须在此时限内判 FAIL，不得挂起。
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// doctor 专用 HTTP 客户端（两项检测共用）：整体超时（连接→响应体读完）
-/// + 鉴权头注入（M8-T2：token 配置时两项检测都带凭证）。
+/// doctor 专用 HTTP 客户端（两项检测共用）：恒 no_proxy（自有面直连，
+/// 防系统代理把连通性自检劫持成慢代理停顿/黑洞）+ 整体超时（连接→响应
+/// 体读完）+ 鉴权头注入（M8-T2：token 配置时两项检测都带凭证）。
 fn http_client(auth: Option<&str>) -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    Ok(lingtai_core::http::lingtai_client()
         .timeout(HTTP_TIMEOUT)
         .default_headers(lingtai_mcp::auth_headers(auth))
         .build()?)

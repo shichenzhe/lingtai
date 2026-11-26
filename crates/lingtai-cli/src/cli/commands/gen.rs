@@ -128,7 +128,7 @@ pub(crate) async fn run(
     // 路由键空白同 scope 口径归一（显式空串 = 不限定）
     let machine = machine.map(str::trim).filter(|s| !s.is_empty());
     let agent = agent.map(str::trim).filter(|s| !s.is_empty());
-    let http = reqwest::Client::builder()
+    let http = lingtai_core::http::lingtai_client()
         .timeout(HTTP_TIMEOUT)
         .default_headers(lingtai_mcp::auth_headers(auth))
         .build()

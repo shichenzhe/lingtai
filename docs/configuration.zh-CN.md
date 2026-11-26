@@ -134,6 +134,8 @@ bind = "0.0.0.0:8420"
 | `client.default_user` | `default` | MCP 缺省落点的用户段：`lingtai local` 网关 mem_add 无 scope 时落 `personal:<default_user>`——与上游 serve `[dream] default_user` 对齐 |
 | `client.shared_cache_dir` | 空=缺省路径 | `lingtai pull` 的共享缓存根目录（空 = 落 `~/.lingtai/shared-cache`；**非空时 watch 叠加刷新启用**） |
 
+客户端网络行为：对 lingtai 自有面（serve / `lingtai local` 网关 / REST，地址恒为本机或内网）的请求恒直连、不走系统代理（Clash 等系统代理劫持回环流量只会带来启动停顿与断链面）；用户配置的外部 LLM/嵌入/重排端点（`[llm.*]`）保留系统代理（公司网络可能依赖代理出公网）。
+
 ---
 
 服务端缺省 sqlite；**团队部署模板 `config.server.example.toml`**（PG 三件套前提：服务端装 pgvector + 缺省模式下 pg_search（≥ 0.25 + `shared_preload_libraries`，三形态部署见 [docs/deployment.md](deployment.md) / README），缺失启动报错；部署机 PATH 有 pg_dump，缺失 warn）。

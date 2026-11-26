@@ -351,7 +351,7 @@ pub fn execute(
     let root = cache_root(out, &c)?;
     let base = reqwest::Url::parse(&c.server_url)
         .with_context(|| format!("invalid server_url {:?}", c.server_url))?;
-    let client = reqwest::Client::builder()
+    let client = lingtai_core::http::lingtai_client()
         .timeout(crate::cli::commands::watch::HTTP_TIMEOUT)
         .default_headers(lingtai_mcp::auth_headers(c.effective_auth_token()))
         .build()
@@ -723,9 +723,14 @@ mod tests {
         seed(&lt, MemoryType::Episodic, "personal:hjx", "3").await; // 被过滤
         let root = tmp_root("refresh");
         let m = meta();
-        let n = refresh_shared_cache(&reqwest::Client::new(), &base, &root, &m)
-            .await
-            .unwrap();
+        let n = refresh_shared_cache(
+            &lingtai_core::http::lingtai_client().build().unwrap(),
+            &base,
+            &root,
+            &m,
+        )
+        .await
+        .unwrap();
         assert_eq!(n, 2, "personal 过滤后 2 条");
         assert!(root.join("team/eng/semantic").is_dir());
         assert!(root.join("project/lingtai/MEMORY.md").is_file());
@@ -742,15 +747,25 @@ mod tests {
         let base = spawn_serve(Arc::clone(&lt)).await;
         let root = tmp_root("fail");
         let m = meta();
-        refresh_shared_cache(&reqwest::Client::new(), &base, &root, &m)
-            .await
-            .unwrap();
+        refresh_shared_cache(
+            &lingtai_core::http::lingtai_client().build().unwrap(),
+            &base,
+            &root,
+            &m,
+        )
+        .await
+        .unwrap();
         // 指向无人监听端口 → Err 且旧树原样
         let dead = reqwest::Url::parse("http://127.0.0.1:1").unwrap();
         assert!(
-            refresh_shared_cache(&reqwest::Client::new(), &dead, &root, &m)
-                .await
-                .is_err()
+            refresh_shared_cache(
+                &lingtai_core::http::lingtai_client().build().unwrap(),
+                &dead,
+                &root,
+                &m
+            )
+            .await
+            .is_err()
         );
         assert!(root.join("team/eng/semantic").is_dir(), "旧树不变");
         std::fs::remove_dir_all(&root).unwrap();
@@ -767,7 +782,7 @@ mod tests {
         let gone = seed_ret_id(&lt, MemoryType::Semantic, "team:eng", "gone").await;
         let root = tmp_root("e2e");
         let m = meta();
-        let client = reqwest::Client::new();
+        let client = lingtai_core::http::lingtai_client().build().unwrap();
 
         let n = refresh_shared_cache(&client, &base, &root, &m)
             .await
@@ -828,7 +843,7 @@ mod tests {
         };
         let handle = tokio::spawn(async move {
             run_daemon_with(
-                reqwest::Client::new(),
+                lingtai_core::http::lingtai_client().build().unwrap(),
                 base,
                 &dir_buf,
                 "personal:hjx",

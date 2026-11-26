@@ -134,6 +134,8 @@ Client config precedence: `LINGTAI_URL` / `LINGTAI_TOKEN` environment variables 
 | `client.default_user` | `default` | The user segment of the MCP default landing: when the `lingtai local` gateway's mem_add has no scope it lands on `personal:<default_user>` — aligned with the upstream serve `[dream] default_user` |
 | `client.shared_cache_dir` | empty = default path | The shared cache root directory for `lingtai pull` (empty = lands at `~/.lingtai/shared-cache`; **when non-empty, watch overlay refresh is enabled**) |
 
+Client HTTP behaviour: requests to lingtai's own face (serve / `lingtai local` gateway / REST — addresses are always loopback or LAN) always connect directly, bypassing the system proxy (a system proxy such as Clash hijacking loopback traffic only adds start-up stalls and link breakage). User-configured external LLM/embedding/reranker endpoints (`[llm.*]`) keep the system proxy (a corporate network may depend on it for outbound access).
+
 ---
 
 The server defaults to sqlite; **team deployment template `config.server.example.toml`** (PG trio prerequisites: the server has pgvector installed + pg_search in the default schema (≥ 0.25 + `shared_preload_libraries`; the three deployment forms are in [docs/deployment.md](deployment.md) / README) — missing → startup error; the deployment machine's PATH has pg_dump — missing → warn).

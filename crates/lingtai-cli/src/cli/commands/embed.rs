@@ -51,7 +51,7 @@ pub(crate) async fn run(
         .join("/api/admin/embed-backfill")
         .context("join /api/admin/embed-backfill")?;
     url.set_query(Some(&format!("batch={}", batch.max(1))));
-    let http = reqwest::Client::builder()
+    let http = lingtai_core::http::lingtai_client()
         .timeout(HTTP_TIMEOUT)
         .default_headers(lingtai_mcp::auth_headers(auth))
         .build()

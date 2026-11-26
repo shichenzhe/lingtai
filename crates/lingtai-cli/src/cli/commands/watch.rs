@@ -573,7 +573,7 @@ pub fn execute(
         .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", c.server_url))?;
     // M8-T2：[client] auth_token（LINGTAI_TOKEN env 优先）经 default_headers
     // 注入 push/pull 全部请求；未配置 = 不发送（鉴权关闭态现状兼容）
-    let client = reqwest::Client::builder()
+    let client = lingtai_core::http::lingtai_client()
         .timeout(HTTP_TIMEOUT)
         .default_headers(lingtai_mcp::auth_headers(c.effective_auth_token()))
         .build()
@@ -785,8 +785,8 @@ mod tests {
         });
         let base = reqwest::Url::parse(&format!("http://{addr}")).unwrap();
 
-        // 与 execute 同款构造：timeout + default_headers(auth_headers(token))
-        let authed = reqwest::Client::builder()
+        // 与 execute 同款构造：no_proxy（自有面直连）+ timeout + default_headers
+        let authed = lingtai_core::http::lingtai_client()
             .timeout(HTTP_TIMEOUT)
             .default_headers(lingtai_mcp::auth_headers(Some(TOK)))
             .build()
