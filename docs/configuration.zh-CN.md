@@ -15,7 +15,7 @@
 |---|---|---|
 | `server.bind` | `0.0.0.0:8420` | 监听 |
 | `server.auth_token` | 无 | bootstrap 超管（可选；users 表多用户的管理通道） |
-| `server.role` | `all` | 集群角色（M49）：`all`（缺省，零漂移）/ `api`（无状态读扩容副本——不持守卫锁、不 spawn 调度器）/ `worker`（调度器持有者，行为同 all）；`LINGTAI_ROLE` env 覆盖（env > toml；未设/空串不覆盖，未知值启动报错）；集群角色仅 PG，`api` 拒绝 `bm25_backend="tantivy"`。见 [docs/deployment.md](deployment.md) §7 形态 C |
+| `server.role` | `all` | 集群角色：`all`（缺省，零漂移）/ `api`（无状态读扩容副本——不持守卫锁、不 spawn 调度器）/ `worker`（调度器持有者，行为同 all）；`LINGTAI_ROLE` env 覆盖（env > toml；未设/空串不覆盖，未知值启动报错）；集群角色仅 PG，`api` 拒绝 `bm25_backend="tantivy"`。见 [docs/deployment.md](deployment.md) §7 形态 C |
 | `[auth]`（任意形态，含空段） | — | **已移除**：出现即启动报错附迁移指引；账号走 users 表 |
 
 最小定制示例（完整注释字典见冻结的 `config.example.toml`——该文件零生效键）：

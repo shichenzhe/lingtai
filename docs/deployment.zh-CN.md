@@ -30,7 +30,7 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 
 ## 4. PG 单写者守卫
 
-- **PG 单写者守卫**：PG 形态 connect 成功 = 已取 session advisory lock（专用守卫连接长持）；同库第二个抢锁实例启动 fail-fast 明确报错——机器级互斥强制（M49 起语义自「一库一 serve」降位为「一库一调度器持有者」：`role=api` 副本走无守卫连接可与持锁者并存，见 §7 形态 C；守卫恒占 max_pool 1 条）。**周期探活**：serve 启动 spawn 周期任务（缺省 30s，`guard_probe_secs` 可配，0 = 关闭）经守卫连接自检 `pg_locks` 锁持有（既探活又验锁在，探针 10s 超时封顶），失联/失锁/超时 → `error!` + `exit(1)` fail-closed（宁可停服不可双写）；成功静默零日志。部署注记：勿对 lingtai 角色开 `idle_session_timeout`（静默掐守卫 = split-brain 窗口）。SQLite 形态零触碰（tantivy 文件锁）。
+- **PG 单写者守卫**：PG 形态 connect 成功 = 已取 session advisory lock（专用守卫连接长持）；同库第二个抢锁实例启动 fail-fast 明确报错——机器级互斥强制（集群角色拆分将语义自「一库一 serve」降位为「一库一调度器持有者」：`role=api` 副本走无守卫连接可与持锁者并存，见 §7 形态 C；守卫恒占 max_pool 1 条）。**周期探活**：serve 启动 spawn 周期任务（缺省 30s，`guard_probe_secs` 可配，0 = 关闭）经守卫连接自检 `pg_locks` 锁持有（既探活又验锁在，探针 10s 超时封顶），失联/失锁/超时 → `error!` + `exit(1)` fail-closed（宁可停服不可双写）；成功静默零日志。部署注记：勿对 lingtai 角色开 `idle_session_timeout`（静默掐守卫 = split-brain 窗口）。SQLite 形态零触碰（tantivy 文件锁）。
 
 ## 5. DSN 安全与 doctor
 
@@ -48,7 +48,7 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 
 **形态 B 团队**：服务器 PG 三件套（事实表 + pgvector + pg_search——paradedb 镜像 / deb+rpm+pkg + preload / 托管 PG 走 tantivy 逃生舱，见本文 §2），`config.server.example.toml` 模板；成员配 `~/.lingtai/config.toml`（server_url+token）+ watch 同步（见 [integrations.md](integrations.md)）；管理员用 UI 审核/ACL。同一 PG 库只跑一个 serve 实例（session advisory lock 启动强制，第二实例明确报错退出——见本文 §4 单写者守卫）。多团队 runbook 按序：建号 → 成员持本人 token 走 local 网关 → 开门禁（`[governance] require_approval`）→ 落 ACL → project-team 映射。
 
-**形态 C 集群（M49；读/并发扩容）**：「无状态 api 副本 × N + 单例 worker」范式（业界同构：GitLab web+Sidekiq / Mastodon / Django+Celery），落在形态 B 的 PG 三件套之上——共享 PG 恒为唯一事实源，后台调度任务收口到唯一 worker。角色键 `[server] role`（`all` / `api` / `worker`，缺省 `all`；`LINGTAI_ROLE` env 按容器覆盖 toml——env > toml，同镜像同配置的唯一分叉点；未知值启动明确报错）：
+**形态 C 集群（集群角色拆分；读/并发扩容）**：「无状态 api 副本 × N + 单例 worker」范式（业界同构：GitLab web+Sidekiq / Mastodon / Django+Celery），落在形态 B 的 PG 三件套之上——共享 PG 恒为唯一事实源，后台调度任务收口到唯一 worker。角色键 `[server] role`（`all` / `api` / `worker`，缺省 `all`；`LINGTAI_ROLE` env 按容器覆盖 toml——env > toml，同镜像同配置的唯一分叉点；未知值启动明确报错）：
 
 | role | HTTP 面（REST/MCP/UI/auth） | 守卫（advisory lock） | 三调度器（dream/ingest/backup） |
 |---|---|---|---|
@@ -56,7 +56,7 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 | `api` | ✅ | ❌ 不取锁不占守卫连接 | ❌ 不 spawn |
 | `worker` | ✅ | ✅ 同 all | ✅ 同 all |
 
-`all` 与 `worker` 当前行为等价（双名 = 语义自文档——单机 vs 集群调度器持有者——并预留将来 worker 分化枚举空间）；worker 保留 HTTP 面（doctor 零改动可探任何角色；LB 只把 api 服务指进 upstream，worker 短暂接流亦无害——它本就是全功能实例）。守卫互斥 M49 起自「一库一 serve」降位为**「一库一调度器持有者」**：`api` 走无守卫连接路径（不持锁不占守卫连接），可与持锁 worker 并存；同库第二个 `worker`/`all` 实例照旧 fail-fast（M20）。启动校验（fail-fast）：集群角色仅支持 PG（`api`/`worker` + `backend=sqlite` 启动拒绝——sqlite 文件多进程共享会锁竞争）；`api` + `bm25_backend="tantivy"` 启动拒绝、报错文案指路 pg_search——**tantivy 逃生舱（托管 PG 场景）无读扩容能力**（worker 用 tantivy 合法：单例本地索引 = 现行为）。
+`all` 与 `worker` 当前行为等价（双名 = 语义自文档——单机 vs 集群调度器持有者——并预留将来 worker 分化枚举空间）；worker 保留 HTTP 面（doctor 零改动可探任何角色；LB 只把 api 服务指进 upstream，worker 短暂接流亦无害——它本就是全功能实例）。守卫互斥随集群角色拆分自「一库一 serve」降位为**「一库一调度器持有者」**：`api` 走无守卫连接路径（不持锁不占守卫连接），可与持锁 worker 并存；同库第二个 `worker`/`all` 实例照旧 fail-fast。启动校验（fail-fast）：集群角色仅支持 PG（`api`/`worker` + `backend=sqlite` 启动拒绝——sqlite 文件多进程共享会锁竞争）；`api` + `bm25_backend="tantivy"` 启动拒绝、报错文案指路 pg_search——**tantivy 逃生舱（托管 PG 场景）无读扩容能力**（worker 用 tantivy 合法：单例本地索引 = 现行为）。
 
 参考栈交付于 `environments/cluster/`（docker-compose，与测试容器环境同风格）：
 
@@ -71,7 +71,7 @@ db（paradedb 镜像——PG 三件套自包含）+ neo4j（可选服务，--pro
 
 部署裁定：
 
-- **worker 恒 1 副本（R-M49-3）**：双 worker 会 fail-fast 重启循环（重启风暴）——不是 HA 手段。worker 可用性 = `restart: always` + api 面独立存活（worker 挂掉调度停但 api 副本继续服务读/在线写，dream 产物等 worker 拉起；起停 / doctor / 冒烟三步与滚动升级命令见 `environments/cluster/README.md`）。
+- **worker 恒 1 副本**：双 worker 会 fail-fast 重启循环（重启风暴）——不是 HA 手段。worker 可用性 = `restart: always` + api 面独立存活（worker 挂掉调度停但 api 副本继续服务读/在线写，dream 产物等 worker 拉起；起停 / doctor / 冒烟三步与滚动升级命令见 `environments/cluster/README.md`）。
 - **PG 连接预算**：N × api `max_pool` + worker `max_pool` + 守卫 1 条 ≤ PG `max_connections`——按副本数在 server.toml 调整。
 - **滚动升级顺序**：先 api 逐个，worker 最后（dream 轮中断可接受——水位键下次续跑）。
 - **成员接入零变化**：`server_url` 指 nginx 地址，watch / `lingtai local` 网关照旧（见 [integrations.md](integrations.md)）。

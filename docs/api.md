@@ -38,7 +38,7 @@ This document is the **panoramic reference** for lingtai's external interfaces: 
 | `/api/users`, `/api/users/{u}/…` | GET/POST · POST reset-token/disable/enable · DELETE | **Super admin only** (create/reset return the token once; the last super-admin row cannot be deleted — single-statement conditional) |
 | `/mcp` | POST | streamable-http MCP (multi-user mode super-admin direct connection only; not part of the `/api` REST surface, not counted in the 35 route entries — mounted by lib.rs `route_service`) |
 
-**M48 ceiling 409 shape** — shared by all four ceiling write points (`PUT /api/scope-meta/{project:…}` tier change / `PUT /api/scope-meta/{team:…}` tightening / `PUT /api/project-team/{project}` attach / `DELETE /api/scope-meta/{project:…}` falling back to internal; the team side's DELETE is exempt — falling back to internal can never violate):
+**Tier-ceiling 409 shape** — shared by all four ceiling write points (`PUT /api/scope-meta/{project:…}` tier change / `PUT /api/scope-meta/{team:…}` tightening / `PUT /api/project-team/{project}` attach / `DELETE /api/scope-meta/{project:…}` falling back to internal; the team side's DELETE is exempt — falling back to internal can never violate):
 
 ```json
 HTTP/1.1 409 Conflict

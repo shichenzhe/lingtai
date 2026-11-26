@@ -15,7 +15,7 @@ This document is the **authoritative reference for every section/key/default** o
 |---|---|---|
 | `server.bind` | `0.0.0.0:8420` | Listen address |
 | `server.auth_token` | none | Bootstrap super admin (optional; the management channel for users-table multi-user mode) |
-| `server.role` | `all` | Cluster role (M49): `all` (default, zero drift) / `api` (stateless read-scaling replica — no guard lock, no scheduler spawn) / `worker` (scheduler holder, behaviorally same as all); the `LINGTAI_ROLE` env overrides (env > toml; unset/empty = no override, unknown value fails startup); cluster roles are PG-only, and `api` rejects `bm25_backend="tantivy"`. See [docs/deployment.md](deployment.md) §7 Topology C |
+| `server.role` | `all` | Cluster role: `all` (default, zero drift) / `api` (stateless read-scaling replica — no guard lock, no scheduler spawn) / `worker` (scheduler holder, behaviorally same as all); the `LINGTAI_ROLE` env overrides (env > toml; unset/empty = no override, unknown value fails startup); cluster roles are PG-only, and `api` rejects `bm25_backend="tantivy"`. See [docs/deployment.md](deployment.md) §7 Topology C |
 | `[auth]` (any form, including an empty section) | — | **Removed**: presence fails startup with migration guidance; accounts live in the users table |
 
 Minimal customization example (for the full commented dictionary see the frozen `config.example.toml` — that file has zero effective keys):
