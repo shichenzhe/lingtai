@@ -1129,6 +1129,7 @@ async fn users_tokens_list_revoke_idempotent_and_reset_semantics() {
         "alice",
         &sha256_hex_of(&tok_b),
         "login",
+        None,
     )
     .await
     .unwrap();
@@ -1550,6 +1551,7 @@ async fn users_ui_tokens_subpage_list_revoke_and_reset() {
         "alice",
         &sha256_hex_of(&tok_b),
         "login",
+        None,
     )
     .await
     .unwrap();

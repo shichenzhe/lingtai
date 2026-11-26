@@ -68,8 +68,11 @@ use crate::sqlite::{SnapshotRow, illegal_archived_msg, memory_snapshot_json, new
 /// 两表（成员实体与共享 scope 档位，与 SQLite 同号同形）；v16（M50，
 /// spec §2）user_tokens 多 token 表——users.token_hash 单列搬为首行
 /// （label='migrated'）后 DROP COLUMN（PG 索引随列自动回收），与 SQLite
-/// 同号同形（id 用 BIGSERIAL）。
-pub const SCHEMA_VERSION: i64 = 16;
+/// 同号同形（id 用 BIGSERIAL）；v17（M54，spec §1 SEC-1）user_tokens
+/// 加 expires_at 到期列（TEXT RFC3339，NULL = 永久——`ADD COLUMN IF
+/// NOT EXISTS` 幂等，纯加列存量行不动、零漂移；与 SQLite 同号同形，
+/// 链后专段见 [`migrate`] 的 v17 段）。
+pub const SCHEMA_VERSION: i64 = 17;
 
 /// M20（R-M20-3）：serve 单写者守卫的 session advisory lock key。
 /// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用
@@ -482,6 +485,13 @@ async fn migrate_v16_stmts(pool: &PgPool) -> anyhow::Result<Vec<String>> {
     Ok(stmts)
 }
 
+/// v17（M54，spec §1 SEC-1，与 SQLite `migrate_v17` 语义等价）：
+/// user_tokens 加 `expires_at TEXT`（NULL = 永久——R-M54-2 只做按次登录
+/// 可选 TTL，不做服务端全局缺省；纯加列，存量行不动、零漂移）。值由
+/// 签发面写入（RFC3339 UTC 串，与 created_at 同格式同精度）。PG 有
+/// `ADD COLUMN IF NOT EXISTS` 天然幂等（迁移链步与自愈重放同语句）。
+const MIGRATE_V17: &str = "ALTER TABLE user_tokens ADD COLUMN IF NOT EXISTS expires_at TEXT";
+
 /// 迁移步列表：`(版本, 语句集)`，按序逐版套用；每版一个事务
 /// （DDL + INSERT INTO schema_migrations 同事务，中途崩溃可安全重跑）。
 /// v9 语句集随 BM25 模式分叉（tantivy 逃生舱空集但仍记账，R-M16-1）；
@@ -489,9 +499,11 @@ async fn migrate_v16_stmts(pool: &PgPool) -> anyhow::Result<Vec<String>> {
 /// ——与 SQLite 同号同构；v12（M44）project_team——与 SQLite 同号同形；
 /// v13（M46）handoffs——与 SQLite 同号同形；v14（M46）实体图谱两表
 /// ——与 SQLite 同号同构；v15（M48）team_members + scope_meta——
-/// 与 SQLite 同号同形。v16（M50）user_tokens **不在本表**：带态语句集
-/// （数据搬运按 users.token_hash 探针裁剪），由 [`migrate_v16_stmts`]
-/// 在链后专段执行（同每版一事务 + 记账纪律）。
+/// 与 SQLite 同号同形。v16（M50）user_tokens 与 v17（M54）
+/// user_tokens.expires_at **不在本表**：v16 带态语句集（数据搬运按
+/// users.token_hash 探针裁剪），由 [`migrate_v16_stmts`] 在链后专段
+/// 执行；v17 语句幂等但同样走链后专段（探针自愈面统一，[`MIGRATE_V17`]）
+/// ——两者同持「每版一事务 + 记账」纪律。
 fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
     let collect = |stmts: &[&str]| stmts.iter().map(|s| (*s).to_string()).collect();
     // v10 = 列步 + 索引步（常量拆分供自愈按列探针裁剪复用，同版整跑）
@@ -1126,6 +1138,50 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
             tx.commit().await.context("commit migration v16")?;
         }
     }
+    // M54（spec §1 SEC-1）：v17——user_tokens.expires_at TTL 列（NULL =
+    // 永久）。沿 v16 的「链后专段」形态（M50 先例）：语句本身幂等
+    //（`ADD COLUMN IF NOT EXISTS`），探针只为自愈判定与 info 日志面；
+    // 每版一事务 + 记账纪律与链同。触发面二合一：① 正向链步
+    //（current < 17）；② 自愈——current >= 17 但列缺失（DBA DROP COLUMN
+    // 残态 / v16 自愈重放 MIGRATE_V16_DDL 建出的无列表形——两段序贯
+    // 收敛，纯加列不触行）。探针在 v16 段之后跑：user_tokens 表缺席态
+    // 已由上方 v16 段收敛（CREATE TABLE IF NOT EXISTS 先行），此处
+    // `'user_tokens'::regclass` 不抛 relation does not exist（v16 段的
+    // users 探针同注意面）。
+    {
+        let expires_missing: Option<String> = sqlx::query(
+            "SELECT attname FROM pg_attribute \
+             WHERE attrelid = 'user_tokens'::regclass AND attname = 'expires_at' \
+               AND attnum > 0 AND NOT attisdropped",
+        )
+        .fetch_optional(pool)
+        .await
+        .context("check user_tokens.expires_at presence (v17)")?
+        .map(|r| r.try_get(0))
+        .transpose()
+        .context("check user_tokens.expires_at presence (v17)")?;
+        if current < 17 || expires_missing.is_none() {
+            if current >= 17 {
+                tracing::info!(
+                    "user_tokens.expires_at 列缺失（schema_migrations 已记 v17）：\
+                     自愈补列，行数据不动（M54）"
+                );
+            }
+            let mut tx = pool.begin().await.context("begin tx for migration v17")?;
+            sqlx::query(MIGRATE_V17)
+                .execute(&mut *tx)
+                .await
+                .context("apply migration v17 (user_tokens.expires_at)")?;
+            sqlx::query(
+                "INSERT INTO schema_migrations (version) VALUES (17) \
+                 ON CONFLICT (version) DO NOTHING",
+            )
+            .execute(&mut *tx)
+            .await
+            .context("record migration v17")?;
+            tx.commit().await.context("commit migration v17")?;
+        }
+    }
     // M4-A1 向量表自愈（M3 终审 Minor-1）：`schema_migrations` 已记 v4/v5 但
     // `memory_vectors` 缺失（README「换模型重建向量表」路径 DROP 表后重启）
     // → info 日志 + 按当前 dims 补建空表与 HNSW 索引（原样重放 v4/v5 的
@@ -1517,12 +1573,13 @@ impl PgStore {
 
     /// user_tokens 行 → [`TokenRecord`]（M50；列序与 [`PgStore`] 的
     /// list_tokens 一致，RFC3339 TEXT 直读；不含 token_hash——凭证机密
-    /// 面不出 DAO）。
+    /// 面不出 DAO）。M54（v17）起含 expires_at（NULL = 永久）。
     fn row_to_token(r: &sqlx::postgres::PgRow) -> anyhow::Result<TokenRecord> {
         Ok(TokenRecord {
             id: r.try_get(0).context("decode token id")?,
             label: r.try_get(1).context("decode token label")?,
             created_at: r.try_get(2).context("decode token created_at")?,
+            expires_at: r.try_get(3).context("decode token expires_at")?,
         })
     }
 
@@ -2711,8 +2768,15 @@ impl StoreBackend for PgStore {
 
     /// token_hash 等值查（认证路径，v16 起改 JOIN）：`user_tokens` 等值命中
     /// 后 JOIN `users` 取身份，`disabled_at IS NULL` 过滤——禁用即该用户
-    /// **全部** token 齐失效（多 token 下语义自然升级）；未命中（含禁用
-    /// 行）→ None。
+    /// **全部** token 齐失效（多 token 下语义自然升级）；M54（v17）起另加
+    /// `(t.expires_at IS NULL OR t.expires_at > $2)` 过滤——过期即与未知
+    /// token 同语义（None → REST 401，不新增变体）。「now」由 Rust 侧
+    /// 现算 RFC3339 UTC 串**绑定传参**（不落 DB 时钟 `now()`——双后端
+    /// 无时区/精度漂移面，TEXT 与 TEXT 同型比较）；与 created_at 同格式
+    /// 同精度（固定 9 位纳秒定长），同格式 RFC3339 UTC 串的差异只落在
+    /// 数字位，**字典序即时间序**——SQL 字符串比较即时间比较（`>` 严格：
+    /// 到期瞬间不再放行；差异位均为数字，任何常规 collation 下数字序
+    /// 一致）。未命中（含禁用/过期行）→ None。
     async fn find_user_by_token_hash(
         &self,
         token_hash: &str,
@@ -2720,9 +2784,11 @@ impl StoreBackend for PgStore {
         let row = sqlx::query(
             "SELECT u.username, u.is_admin, u.created_at, u.disabled_at
                FROM user_tokens t JOIN users u ON u.username = t.username
-              WHERE t.token_hash = $1 AND u.disabled_at IS NULL",
+              WHERE t.token_hash = $1 AND u.disabled_at IS NULL
+                AND (t.expires_at IS NULL OR t.expires_at > $2)",
         )
         .bind(token_hash)
+        .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
         .fetch_optional(&self.pool)
         .await
         .context("find user by token hash")?;
@@ -2795,8 +2861,11 @@ impl StoreBackend for PgStore {
         Ok(())
     }
 
-    /// 签发一枚令牌（M50）：hash 入 user_tokens（明文永不落库）；用户不
-    /// 存在 → NotFound（同事务先判）。返回新行 id（RETURNING）。
+    /// 签发一枚令牌（M50；M54 增可选 TTL）：hash 入 user_tokens（明文
+    /// 永不落库）；`expires_at` = RFC3339 UTC 到期串（None = 永久——
+    /// 缺省零漂移，R-M54-2 按次登录可选；到期串由调用方用与 DAO 同源
+    /// 的 RFC3339 工具现算，钳制与换算归 REST/CLI 层）；用户不存在 →
+    /// NotFound（同事务先判）。返回新行 id（RETURNING）。
     ///
     /// 竞窗（终审 Task1-②，已知接受）：READ COMMITTED 下 COUNT→INSERT
     /// 之间可有并发删用户提交——失败以 username 外键 FK 违例响亮落面而
@@ -2806,6 +2875,7 @@ impl StoreBackend for PgStore {
         username: &str,
         token_hash: &str,
         label: &str,
+        expires_at: Option<&str>,
     ) -> anyhow::Result<i64> {
         let mut tx = self
             .pool
@@ -2821,13 +2891,14 @@ impl StoreBackend for PgStore {
             .context("check user exists for issue token")?;
         ensure_user_exists(n as usize, username)?;
         let id: i64 = sqlx::query(
-            "INSERT INTO user_tokens (username, token_hash, label, created_at)
-             VALUES ($1, $2, $3, $4) RETURNING id",
+            "INSERT INTO user_tokens (username, token_hash, label, created_at, expires_at)
+             VALUES ($1, $2, $3, $4, $5) RETURNING id",
         )
         .bind(username)
         .bind(token_hash)
         .bind(label)
         .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+        .bind(expires_at)
         .fetch_one(&mut *tx)
         .await
         .context("insert user token")?
@@ -2837,11 +2908,13 @@ impl StoreBackend for PgStore {
         Ok(id)
     }
 
-    /// 用户令牌列表：id 升序（= 签发序，两后端同形）；用户不存在 → 空集
+    /// 用户令牌列表：id 升序（= 签发序，两后端同形）；`expires_at` 如实
+    /// （Some = RFC3339 到期串 / None = 永久）；用户不存在 → 空集
     /// （404 归调用方前置 get_user）。
     async fn list_tokens(&self, username: &str) -> anyhow::Result<Vec<TokenRecord>> {
         let rows = sqlx::query(
-            "SELECT id, label, created_at FROM user_tokens WHERE username = $1 ORDER BY id ASC",
+            "SELECT id, label, created_at, expires_at FROM user_tokens
+              WHERE username = $1 ORDER BY id ASC",
         )
         .bind(username)
         .fetch_all(&self.pool)
@@ -8124,7 +8197,7 @@ mod dual_tests {
             b.create_user("alice", "hash-created", false).await.unwrap();
             assert!(
                 matches!(
-                    b.issue_token("ghost", "hash-x", "a")
+                    b.issue_token("ghost", "hash-x", "a", None)
                         .await
                         .unwrap_err()
                         .downcast_ref::<CoreError>(),
@@ -8132,8 +8205,8 @@ mod dual_tests {
                 ),
                 "[{name}] 缺用户签发应 NotFound"
             );
-            let id1 = b.issue_token("alice", "hash-a", "a").await.unwrap();
-            let id2 = b.issue_token("alice", "hash-b", "b").await.unwrap();
+            let id1 = b.issue_token("alice", "hash-a", "a", None).await.unwrap();
+            let id2 = b.issue_token("alice", "hash-b", "b", None).await.unwrap();
             assert!(id2 > id1, "[{name}] 自增 id（升序 = 签发序）");
             let toks = b.list_tokens("alice").await.unwrap();
             assert_eq!(
@@ -8208,7 +8281,9 @@ mod dual_tests {
                 "[{name}] 缺用户 reset 应 NotFound"
             );
             assert!(
-                b.issue_token("alice", "hash-bob", "dup").await.is_err(),
+                b.issue_token("alice", "hash-bob", "dup", None)
+                    .await
+                    .is_err(),
                 "[{name}] token_hash UNIQUE 拒绝重复"
             );
 
@@ -8257,7 +8332,7 @@ mod dual_tests {
             );
 
             // disable：该用户全部 token 齐失效（认证 JOIN 过滤）；行保留
-            b.issue_token("alice", "hash-a2", "a").await.unwrap();
+            b.issue_token("alice", "hash-a2", "a", None).await.unwrap();
             b.set_user_disabled("alice", true).await.unwrap();
             for hh in ["hash-new", "hash-a2"] {
                 assert!(
@@ -8280,6 +8355,98 @@ mod dual_tests {
             assert!(
                 b.get_user("alice").await.unwrap().is_none(),
                 "[{name}] 物理删"
+            );
+        }
+    }
+
+    /// M54（SEC-1，v17）：token TTL 双后端等价——带 TTL 签发（未到期照常 /
+    /// 已过期 None = 401 语义 / 到期即失效 `>` 严格）；None 永久与建号首枚
+    /// 不受影响；list 带 expires_at（Some 原样回读、None NULL）；reset 行
+    /// 恒永久（与 sqlite 单测逐断言同口径）。
+    #[tokio::test]
+    async fn user_tokens_ttl_equivalent_across_backends() {
+        let rfc =
+            |dt: chrono::DateTime<Utc>| dt.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let exp = rfc(Utc::now() + chrono::Duration::hours(1));
+            b.create_user("alice", "hash-created", false).await.unwrap();
+            b.issue_token("alice", "hash-future", "f", Some(&exp))
+                .await
+                .unwrap();
+            b.issue_token(
+                "alice",
+                "hash-past",
+                "p",
+                Some(&rfc(Utc::now() - chrono::Duration::seconds(1))),
+            )
+            .await
+            .unwrap();
+            b.issue_token("alice", "hash-now", "n", Some(&rfc(Utc::now())))
+                .await
+                .unwrap();
+            b.issue_token("alice", "hash-forever", "x", None)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                b.find_user_by_token_hash("hash-future")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .username,
+                "alice",
+                "[{name}] 未到期照常认证"
+            );
+            assert!(
+                b.find_user_by_token_hash("hash-past")
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "[{name}] 已过期 = 未知 token 同语义（401）"
+            );
+            assert!(
+                b.find_user_by_token_hash("hash-now")
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "[{name}] 到期即失效（`>` 严格）"
+            );
+            assert!(
+                b.find_user_by_token_hash("hash-forever")
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "[{name}] 永久（NULL）不受影响"
+            );
+            assert!(
+                b.find_user_by_token_hash("hash-created")
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "[{name}] 建号首枚恒永久（JIT create_user 不带 TTL）"
+            );
+
+            // list：expires_at 如实（Some 原样回读 / None NULL）
+            let toks = b.list_tokens("alice").await.unwrap();
+            assert_eq!(toks.len(), 5, "[{name}] 建号首枚 + 追加四枚");
+            assert_eq!(toks[0].expires_at, None, "[{name}] 建号首枚恒 NULL");
+            assert_eq!(
+                toks[1].expires_at.as_deref(),
+                Some(exp.as_str()),
+                "[{name}] TTL 串原样回读"
+            );
+            assert_eq!(toks[4].expires_at, None, "[{name}] None 恒 NULL");
+
+            // reset：换发行恒永久（零漂移）
+            b.reset_user_token("alice", "hash-r").await.unwrap();
+            let toks = b.list_tokens("alice").await.unwrap();
+            assert_eq!(toks.len(), 1, "[{name}] reset 收口单行");
+            assert_eq!(toks[0].label, "reset");
+            assert_eq!(toks[0].expires_at, None, "[{name}] reset 行恒永久");
+            assert!(
+                b.find_user_by_token_hash("hash-r").await.unwrap().is_some(),
+                "[{name}] reset 新枚可用"
             );
         }
     }
@@ -8374,7 +8541,10 @@ mod dual_tests {
         .expect("check users.token_hash dropped");
         assert!(gone.is_none(), "users 已无 token_hash 列");
         // 升级后签发/吊销照常
-        let id = store.issue_token("legacy", "hash-new", "a").await.unwrap();
+        let id = store
+            .issue_token("legacy", "hash-new", "a", None)
+            .await
+            .unwrap();
         assert_eq!(store.revoke_token("legacy", id).await.unwrap(), 1);
         assert!(
             store
@@ -8384,6 +8554,111 @@ mod dual_tests {
                 .is_some()
         );
         // 收尾：清 legacy 行（令牌行级联同删），不污染后续用例
+        assert_eq!(
+            store.delete_user_cascade("legacy").await.unwrap(),
+            1,
+            "收尾清理 legacy"
+        );
+    }
+
+    /// v16→v17 迁移无感（PG 臂，`LINGTAI_TEST_PG_DSN` 门控）：手术回 v16
+    /// 形态（DROP expires_at 列、抹掉版本账 17 行——链后专段重入安全）+
+    /// legacy 令牌行 → `PgStore::connect` 触发 v17 → 旧 token 照常认证、
+    /// 存量行 expires_at 恒 NULL（永久）；升级后带 TTL 签发/过期过滤照常；
+    /// 收尾级联删 legacy 行不污染后续用例。
+    #[tokio::test]
+    async fn user_tokens_migration_v16_to_v17_pg() {
+        let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，user_tokens v17 迁移 PG 用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        // 手术连接（不取 M20 守卫——只做 DDL 手术；与正式 connect 串行于
+        // PG_GUARD 之下，无并发面）
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&dsn)
+            .await
+            .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
+        // ① 回 v16 结构：expires_at 可在场/缺席（首跑/重跑），版本账抹 17
+        // 后由链后专段重放；user_tokens 表本身由前置测试形态保证在场
+        //（harness/迁移用例共用同一测试库）
+        sqlx::query("ALTER TABLE user_tokens DROP COLUMN IF EXISTS expires_at")
+            .execute(&pool)
+            .await
+            .expect("drop expires_at for v16 shape");
+        sqlx::query("DELETE FROM schema_migrations WHERE version >= 17")
+            .execute(&pool)
+            .await
+            .expect("roll back schema_migrations to v16");
+        // ② v16 形态数据：无 expires_at 列的令牌行（重跑先清残留）
+        sqlx::query("DELETE FROM users WHERE username = 'legacy'")
+            .execute(&pool)
+            .await
+            .expect("clean legacy row from previous run");
+        sqlx::query(
+            "INSERT INTO users (username, is_admin, created_at, disabled_at)
+             VALUES ('legacy', false, '2026-01-01T00:00:00Z', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert legacy user");
+        sqlx::query(
+            "INSERT INTO user_tokens (username, token_hash, label, created_at)
+             VALUES ('legacy', 'hash-legacy', 'migrated', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert v16-shape legacy token");
+        pool.close().await;
+
+        // ③ connect 触发 v17（版本账 16 → 链后专段推进 17：补列 + 记账）
+        let store = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .expect("connect 应推进 v17 迁移");
+        let u = store
+            .find_user_by_token_hash("hash-legacy")
+            .await
+            .unwrap()
+            .expect("旧 token 迁移后照常认证（无感）");
+        assert_eq!(u.username, "legacy");
+        let toks = store.list_tokens("legacy").await.unwrap();
+        assert_eq!(toks.len(), 1);
+        assert_eq!(toks[0].label, "migrated");
+        assert_eq!(
+            toks[0].expires_at, None,
+            "存量行 expires_at 恒 NULL（永久）"
+        );
+        // 升级后带 TTL 签发/过期过滤照常
+        let exp = (Utc::now() + chrono::Duration::hours(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let past = (Utc::now() - chrono::Duration::seconds(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        store
+            .issue_token("legacy", "hash-ttl", "t", Some(&exp))
+            .await
+            .unwrap();
+        store
+            .issue_token("legacy", "hash-dead", "d", Some(&past))
+            .await
+            .unwrap();
+        assert!(
+            store
+                .find_user_by_token_hash("hash-ttl")
+                .await
+                .unwrap()
+                .is_some(),
+            "升级后 TTL 签发照常（未到期）"
+        );
+        assert!(
+            store
+                .find_user_by_token_hash("hash-dead")
+                .await
+                .unwrap()
+                .is_none(),
+            "升级后过期过滤照常"
+        );
+        // 收尾：清 legacy 行（令牌行级联同删）
         assert_eq!(
             store.delete_user_cascade("legacy").await.unwrap(),
             1,
@@ -10716,7 +10991,7 @@ mod dual_tests {
     // ---- PG 独有：迁移双轨 / 维度 / pg_dump 恢复 ----
 
     /// schema_migrations 双轨等价：空库（drop schema 模拟）connect 建全链
-    /// v1..v16 并逐版记账；重连幂等（版本不重跑、数据不动）。
+    /// v1..v17 并逐版记账；重连幂等（版本不重跑、数据不动）。
     #[tokio::test]
     async fn pg_migrates_fresh_schema_and_reconnect_idempotent() {
         let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
@@ -10738,7 +11013,7 @@ mod dual_tests {
         }
         let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
             .await
-            .expect("空库 connect 应建全链 v1..v16（v15 = team_members + scope_meta，M48；v16 = user_tokens 多 token 表，M50）");
+            .expect("空库 connect 应建全链 v1..v17（v15 = team_members + scope_meta，M48；v16 = user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL 列，M54）");
         let versions: Vec<i64> =
             sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&s.pool)
@@ -10749,13 +11024,14 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
             "逐版记账（v7 = gen_cache；v8 = users；v9 = pg_search 索引——\
              tantivy 逃生舱跳过 DDL 但照记 9，R-M16-1；v10 = transcripts \
              owner 列，M18；v11 = memory_edges 边表，M21；v12 = project_team \
              归属表，M44；v13 = handoffs 交接单表，M46-handoff（2026-11-24 \
              合并落地）；v14 = 实体图谱两表，M46；v15 = team_members + \
-             scope_meta，M48；v16 = user_tokens 多 token 表，M50）"
+             scope_meta，M48；v16 = user_tokens 多 token 表，M50；\
+             v17 = user_tokens.expires_at TTL 列，M54）"
         );
         let m = s.add_memory(&nm("全链迁移后的首条记忆")).await.unwrap();
         s.upsert_vector(&m.id, 2, &[0.99, 0.1]).await.unwrap();
@@ -11515,9 +11791,10 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
             "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
-             user_tokens 多 token 表，M50）"
+             user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL \
+             列，M54）"
         );
     }
 
@@ -11580,9 +11857,10 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
             "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
-             user_tokens 多 token 表，M50）"
+             user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL \
+             列，M54）"
         );
     }
 
@@ -11675,7 +11953,7 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
             "自愈不得改写版本账"
         );
     }

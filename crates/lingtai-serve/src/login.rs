@@ -164,8 +164,10 @@ pub(crate) async fn login_core(
         }
     }
     // 6. 发 token（既有用户与竞态败者；JIT 成功路径首枚已随建号落）
+    // M54 Task 1：TTL 参数机械传 None（登录管道 expires_in_secs 接线归
+    // Task 2 REST/CLI 面，本 task 零漂移）
     if !token_in_db {
-        if let Err(e) = st.lt.store.issue_token(&username, &hash, label).await {
+        if let Err(e) = st.lt.store.issue_token(&username, &hash, label, None).await {
             tracing::error!(error = %e, "login: token 签发失败（存储层，将 503）");
             return Err(LoginDenied::Unreachable);
         }

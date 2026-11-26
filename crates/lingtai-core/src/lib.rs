@@ -7560,12 +7560,14 @@ mod hybrid_tests {
             username: &str,
             token_hash: &str,
             label: &str,
+            expires_at: Option<&str>,
         ) -> anyhow::Result<i64> {
             crate::backend::StoreBackend::issue_token(
                 self.inner.as_ref(),
                 username,
                 token_hash,
                 label,
+                expires_at,
             )
             .await
         }
