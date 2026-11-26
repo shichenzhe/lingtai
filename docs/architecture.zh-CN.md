@@ -4,7 +4,7 @@
 
 > **本文档定位**：LingTai 的架构全景——数据模型、Scope 与认证、检索子系统、Dream 离线管道、写入治理、安全面与已知边界，实现现状与当前代码一致（2026-11-25 口径）。API 面见 `docs/api.md`；部署与存储运维见 `docs/deployment.md`；冻结契约（stats 五键 / MCP wire / 零漂移铁则）条款权威在 `docs/frozen-contracts.md`；过程产出记录（历史 spec）在 `docs/specs/`。「为什么」的逐项裁决在 `.superpowers/sdd/<plan>/progress.md`。
 >
-> **快速数字**：6 crate + 1 集成目录；15 张核心表（含边表、实体图谱两表与成员/档位两表；另有向量存储与 PG 侧 bm25 索引在核心表外，migrations v1..v15）；REST 35 route 项（43 个 method handler）+ 26 UI 路由 + MCP 5 工具；CLI 17 个顶层子命令（config 另含 3 个子命令）；dream 十 pass（9 个 pass 函数 + encode 内挂 on-write 审计钩子）；图引擎适配层 3 实现（Relational / AGE / Neo4j）。
+> **快速数字**：6 crate + 1 集成目录；15 张核心表（含边表、实体图谱两表与成员/档位两表；另有向量存储与 PG 侧 bm25 索引在核心表外，migrations v1..v15）；REST 37 route 项（45 个 method handler）+ 26 UI 路由 + MCP 7 工具；CLI 17 个顶层子命令（config 另含 3 个子命令）；dream 十 pass（9 个 pass 函数 + encode 内挂 on-write 审计钩子）；图引擎适配层 3 实现（Relational / AGE / Neo4j）。
 
 ---
 
@@ -58,7 +58,8 @@ lingtai/
 │   │                    #   promote（enc:o:/ug:/nm:/mj:/pf:o:/lk:o:/ent:o:/pv:/gv:/
 │   │                    #   lt:e:/lt:profile:/lt:promote:/lt:generalize: 指针与水位键）
 │   ├── lingtai-mcp      # MCP 双传输：DirectBackend(stdio) / RestBackend(http)
-│   │                    #   工具五件套 mem_search/mem_get/mem_add/mem_capture/mem_source
+│   │                    #   工具七件套 mem_search/mem_get/mem_add/mem_capture/
+│   │                    #   mem_source/mem_edit/mem_deprecate（后两者过门禁提案）
 │   ├── lingtai-serve    # axum：REST + /mcp streamable-http + 零 JS UI + auth +
 │   │                    #   备份调度 + dream_sched（十 pass）/ ingest_sched（增量采集）
 │   │                    #   + governance + l0；集群角色分派：role=api 无状态副本
@@ -441,9 +442,12 @@ query ──┬─> BM25 分路（单一接线点 Lingtai::bm25_channel）──
 | on-write audit 钩子（encode 内） | supersede → 新条 active + 旧条归档；new_suspect → conflict 进 /review |
 | REST `POST /api/memories/upsert-by-source` **新 source 分支** | **唯一可直落 active 的写入面**（watch 同步的 mtime 仲裁语义所需）——被 require_approval 门禁收口（见下） |
 | 同端点 update 分支 / `PATCH`（编辑既有） | 保持旧状态（编辑走版本链可回滚，不设门） |
+| MCP `mem_edit` / `mem_deprecate` + REST edit-proposal / deprecate-proposal | 创建独立 **pending 提案行**（全内容快照；`sources` 携指向目标的 `lt:edit:` / `lt:deprecate:` 指针）——提案 open 期间目标行零改动；提案行不可检索（pending 过滤既有覆盖），与一切 pending 写入同口径 |
 | `POST /{id}/status` / rollback | 人工裁决动作本身 |
 | UI 表单 | 全部是编辑/裁决/回滚（无新建表单） |
 | `POST /api/capture` / MCP `mem_capture` | transcripts/事件（非记忆写入）；同经 core 门面 `capture_transcript` 单点——三态判定 + Rewrite 且 `[dream] invalidate_on_rewrite`（缺省 true）时旧 source 记忆**软失效**置 conflict（`memories.invalidated` 事件审计，REST/MCP direct 两面行为一致；REST 恒 204、MCP 回 "ok" 不变） |
+
+**过门禁自编辑形态（M51）**：agent 整理/修订记忆只走提案——`mem_edit` / `mem_deprecate`（MCP）与 REST 提案两端点创建 pending 提案行（提案 → 人审 → 生效）；批准仍走唯一裁决面（`POST /{id}/status` / UI 状态按钮，Admin 门不变），core 门面在该处检测提案行并**单事务** apply（edit：先版本链快照再全量改写 + 重嵌；deprecate：目标置 conflict——「过时勿信但可追溯」；提案行同事务归档；驳回只归档提案行，目标不动）。每目标同时至多一条 open 提案（edit/deprecate 不分）；审计事件 `memory.edit_proposed` / `memory.deprecate_proposed` / `memory.edit_applied` / `memory.deprecate_applied` 记录提案生命周期，不含记忆正文。信任边界（如实记）：direct 面 team/project 目标操作员可提案（trusted-operator 教义——批准门仍在 Admin）；personal 目标有镜像 mem_source 的 owner 自查门。
 
 ### 8.2 require_approval 写入门禁
 

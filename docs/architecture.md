@@ -4,7 +4,7 @@ English | [简体中文](architecture.zh-CN.md)
 
 > **About this document**: The architecture panorama of LingTai — data model, scope and authentication, retrieval subsystem, Dream offline pipeline, write governance, security posture, and known boundaries. Implementation status matches the current code (state as of 2026-11-25). For the API surface see `docs/api.md`; for deployment and storage operations see `docs/deployment.md`; the authoritative clauses of the frozen contracts (stats five keys / MCP wire / zero-drift rule) live in `docs/frozen-contracts.md`; process output records (historical specs) live in `docs/specs/`. Per-item "why" rulings are recorded in `.superpowers/sdd/<plan>/progress.md`.
 >
-> **Quick numbers**: 6 crates + 1 integration directory; 15 core tables (including the edge table, the two entity-graph tables, and the two membership/tier tables; vector storage and the PG-side bm25 index sit outside the core tables; migrations v1..v15); REST 35 route entries (43 method handlers) + 26 UI routes + MCP 5 tools; CLI 17 top-level subcommands (`config` carries 3 subcommands of its own); dream ten passes (9 pass functions + the encode built-in on-write audit hook); graph-engine adapter with 3 implementations (Relational / AGE / Neo4j).
+> **Quick numbers**: 6 crates + 1 integration directory; 15 core tables (including the edge table, the two entity-graph tables, and the two membership/tier tables; vector storage and the PG-side bm25 index sit outside the core tables; migrations v1..v15); REST 37 route entries (45 method handlers) + 26 UI routes + MCP 7 tools; CLI 17 top-level subcommands (`config` carries 3 subcommands of its own); dream ten passes (9 pass functions + the encode built-in on-write audit hook); graph-engine adapter with 3 implementations (Relational / AGE / Neo4j).
 
 ---
 
@@ -58,7 +58,8 @@ lingtai/
 │   │                    #   promote（enc:o:/ug:/nm:/mj:/pf:o:/lk:o:/ent:o:/pv:/gv:/
 │   │                    #   lt:e:/lt:profile:/lt:promote:/lt:generalize: 指针与水位键）
 │   ├── lingtai-mcp      # MCP 双传输：DirectBackend(stdio) / RestBackend(http)
-│   │                    #   工具五件套 mem_search/mem_get/mem_add/mem_capture/mem_source
+│   │                    #   工具七件套 mem_search/mem_get/mem_add/mem_capture/
+│   │                    #   mem_source/mem_edit/mem_deprecate（后两者过门禁提案）
 │   ├── lingtai-serve    # axum：REST + /mcp streamable-http + 零 JS UI + auth +
 │   │                    #   备份调度 + dream_sched（十 pass）/ ingest_sched（增量采集）
 │   │                    #   + governance + l0；集群角色分派：role=api 无状态副本
@@ -441,9 +442,12 @@ Scheduling (`dream_sched`, `[dream] schedule_secs = 3600` default) runs one roun
 | The on-write audit hook (inside encode) | supersede → the new entry active + the old entry archived; new_suspect → conflict into /review |
 | REST `POST /api/memories/upsert-by-source` **new-source branch** | **The only write surface that may land active directly** (required by watch sync's mtime arbitration semantics) — gated by require_approval (see below) |
 | The same endpoint's update branch / `PATCH` (edit existing) | Keeps the old state (edits are rollback-able via the version chain, no gate) |
+| MCP `mem_edit` / `mem_deprecate` + REST edit-proposal / deprecate-proposal | Creates an independent **pending proposal row** (full-content snapshot; `sources` carries `lt:edit:` / `lt:deprecate:` pointers to the target) — the target row is untouched while the proposal is open; proposal rows are not retrievable (the pending filter covers them), same as any pending write |
 | `POST /{id}/status` / rollback | Human adjudication actions themselves |
 | UI forms | All of them edit/adjudicate/rollback (no create form) |
 | `POST /api/capture` / MCP `mem_capture` | transcripts/events (not memory writes); both go through the core facade `capture_transcript` as a single point — three-state adjudication (Unchanged/Growth/Rewrite, pure byte comparison) + on Rewrite with `[dream] invalidate_on_rewrite` (default true), old-source memories are **soft-invalidated** to conflict (`memories.invalidated` event audit; behavior identical on the REST and MCP direct sides; REST always 204, MCP replies "ok" unchanged) |
+
+**The gated self-edit form (M51)**: agents organize/edit memories only by proposal — `mem_edit` / `mem_deprecate` (MCP) and the REST proposal endpoints create a pending proposal row (proposal → human review → effect); approval still flows through the single adjudication face (`POST /{id}/status` / the UI status button, Admin gate unchanged), where the core facade detects a proposal row and applies it in **one transaction** (edit: version-chain snapshot then full-content rewrite + re-embed; deprecate: target to conflict — "outdated but traceable"; the proposal row archives in the same transaction; rejection archives the proposal row only, the target untouched). At most one open proposal per target (edit/deprecate alike); audit events `memory.edit_proposed` / `memory.deprecate_proposed` / `memory.edit_applied` / `memory.deprecate_applied` record the proposal lifecycle without memory bodies. Trust boundary (declared): on the direct face, team/project-scope targets are proposable by the operator (the trusted-operator doctrine — the approval gate stays Admin); personal targets carry an owner self-check mirroring mem_source.
 
 ### 8.2 The require_approval Write Gate
 

@@ -6,7 +6,7 @@
 
 **接口契约地位**：权限矩阵与错误码语义（401/403/404/409/422 严格区分——401 未认证 / 403 越权 / 404 存在性不泄露 / 409 状态机冲突 / 422 请求体不合法）是接口契约，逐行如下表，不得凭记忆改写。
 
-## 1. REST（35 route 项 / 43 个 method handler，role 矩阵在 api.rs）
+## 1. REST（37 route 项 / 45 个 method handler，role 矩阵在 api.rs）
 
 | 路由 | 方法 | 权限 |
 |---|---|---|
@@ -17,6 +17,8 @@
 | `/api/memories/{id}/status` | POST | admin+（审核裁决） |
 | `/api/memories/{id}/versions` | GET | 读 |
 | `/api/memories/{id}/rollback/{version_no}` | POST | admin+ |
+| `/api/memories/{id}/edit-proposal` | POST | 目标 scope 的 writer+（过门禁编辑提案——见下提案两端点注记） |
+| `/api/memories/{id}/deprecate-proposal` | POST | 目标 scope 的 writer+（过门禁弃用提案） |
 | `/api/capture` | POST | writer+（transcripts/事件；transcripts 落请求者名下 owner——未鉴权/单 token 恒 "default"，payload owner 字段忽略） |
 | `/api/index` | GET | 读（索引视图） |
 | `/api/graph` | GET | 读（图谱邻域查询 ?seed=&hops=1\|2&scope=——ACL 同 index_view + 行级 fail-closed 两道；seed 悬空 404 / hops 越界或非数字 400；additive REST-only） |
@@ -36,7 +38,7 @@
 | `/api/teams`、`/api/teams/{team}/members`、`/api/teams/{team}/members/{user}` | GET · GET / PUT·DELETE | **仅超管**（403 face `teams`；团队根聚合 `{team, members, visibility}`——档位缺行读 internal / 成员行 `{team, user, role, created_at, modified_at}` 升序 / PUT body `{role}` UPSERT 回读行 DTO——首个成员隐式建团 / DELETE 幂等 204；审计 `team.member_added` / `team.member_role_changed` / `team.member_removed`） |
 | `/api/scope-meta`、`/api/scope-meta/{scope}` | GET / PUT·DELETE | **仅超管**（403 face `scope-meta`；档位行 `{scope, visibility}` 升序 / PUT body `{visibility}` UPSERT 回 `{scope, visibility}`——天花板校验，违例 409 列明细 / DELETE 删行 = 回缺省 internal，project 侧视同调档 internal 校验，幂等 204；审计 `scope_meta.visibility_changed`） |
 | `/api/users`、`/api/users/{u}/…` | GET/POST · POST reset-token/disable/enable · DELETE | **仅超管**（建/重置一次性返回 token；最后超管行禁删——单语句条件判定） |
-| `/mcp` | POST | streamable-http MCP（多用户模式仅超管直连；非 `/api` REST 面，不计入 35 route 项——lib.rs `route_service` 挂载） |
+| `/mcp` | POST | streamable-http MCP（多用户模式仅超管直连；非 `/api` REST 面，不计入 37 route 项——lib.rs `route_service` 挂载） |
 
 **档位天花板 409 形状**——四个天花板写入点共用（`PUT /api/scope-meta/{project:…}` 调档 / `PUT /api/scope-meta/{team:…}` 收紧 / `PUT /api/project-team/{project}` 挂映射 / `DELETE /api/scope-meta/{project:…}` 回落 internal；team 侧 DELETE 免——回落 internal 恒不违例）：
 
@@ -49,6 +51,8 @@ HTTP/1.1 409 Conflict
 ```
 
 不变式：经映射的 project 档位不得比所属 team 更开放（internal > private）；响应体逐项列出违例 `(project, team)` 对；不级联、不静默改写。校验失败答 400 `{"error": ...}`：scope 非 `team:<name>` / `project:<slug>` 两段根（白名单 `^[a-z0-9][a-z0-9_-]{0,31}$`）、`personal:*`（personal 私有语义不入档位面）、`visibility` / `role` 值超出 `private|internal` / `reader|writer|admin`。
+
+**提案两端点（M51）**——`POST /api/memories/{id}/edit-proposal` body `{body?, title?, tags?, confidence?}`（至少一项内容字段）与 `POST /api/memories/{id}/deprecate-proposal` body `{reason}`（必填）创建独立 **pending 提案行**而不动目标：提案行落 pending、`sources` 携 `lt:edit:<目标id>` / `lt:deprecate:<目标id>` 溯源指针，评审期目标行照常检索服务；两端点 200 回提案行 DTO。门 = 目标 scope 的 Writer（get→denied 顺序，同 PATCH）；actor = guard 身份，缺失回落 `x-lingtai-actor` 头。错误映射沿既有 `error_response`：400 请求不合法（patch 全空 / reason 缺失 / 目标已有 open 提案 / 提案嵌套提案）、403 越权、404 目标不存在、422 非法状态（目标非 active / 提案非 pending）。批准与驳回**不加新端点**——既有 `POST /api/memories/{id}/status`（Admin 门不变）与 UI 状态按钮经 core 门面分支自动获得 apply 语义：edit 提案批准 = 单事务改写目标行（先版本链快照）；deprecate 提案批准 = 目标置 conflict；驳回只归档提案行，目标不动。
 
 ## 2. 交接单通道与 transcripts 窄放行
 
@@ -72,13 +76,13 @@ EXISTS (SELECT 1 FROM handoffs h
 - **场景覆盖**：跨用户接力（单播授权 + 收权完整）；同人跨机器 / 同机跨 agent（无跨人授权，owner==me 恒放行——功能收敛为**起点快照 + 定向注入**，machine/agent 是注入路由键）；跨库/跨服务器不适用（库内实体）。
 - **影子库防线**：handoffs 无版本链、无检索面、不进 dream/检索/export——防演化成第二记忆库。v1 REST-only（无 MCP 工具、无 UI 页——留后手）。
 
-## 3. MCP 工具（5 个，wire 冻结——additive 键为明示授权扩展面，破例记档见 docs/frozen-contracts.md）
+## 3. MCP 工具（7 个，wire 冻结——additive 键为明示授权扩展面，破例记档见 docs/frozen-contracts.md）
 
-`mem_search(query, type?, scope?)`（scope 支持尾星前缀值语法；无时间参数；**返回包络 `{hits, graph_hits?}`**——`hits` 条目形状与排序不变，`graph_hits` 为实体图谱独立上下文块：命中实体的 1-2 跳关系子图线性化文本，每条 `src_name → predicate → dst_name` + `source_memory_id` 下钻锚 + `src_status` 溯源记忆当前状态；disabled / scope 无锚 / 实体无匹配时键缺席）、`mem_get(id)`（additive `sources_readable` 键——存在可下钻指针（`lt:t:` 或记忆指针族 `lt:e:`/`lt:promote:`/`lt:generalize:` 任一）→ true）、`mem_add`（恒 pending）、`mem_capture(kind, payload?)`（会话流水归档，经 core 门面单点）、`mem_source(id)`（聚合回溯：`lt:t:` 指针 T0 原文 + 记忆指针族三前缀按 id 回表——status ∈ exact/changed（+note）/missing；未命中 → null）。
+`mem_search(query, type?, scope?)`（scope 支持尾星前缀值语法；无时间参数；**返回包络 `{hits, graph_hits?}`**——`hits` 条目形状与排序不变，`graph_hits` 为实体图谱独立上下文块：命中实体的 1-2 跳关系子图线性化文本，每条 `src_name → predicate → dst_name` + `source_memory_id` 下钻锚 + `src_status` 溯源记忆当前状态；disabled / scope 无锚 / 实体无匹配时键缺席）、`mem_get(id)`（additive `sources_readable` 键——存在可下钻指针（`lt:t:` 或记忆指针族 `lt:e:`/`lt:promote:`/`lt:generalize:`/`lt:edit:`/`lt:deprecate:` 任一）→ true）、`mem_add`（恒 pending）、`mem_capture(kind, payload?)`（会话流水归档，经 core 门面单点）、`mem_source(id)`（聚合回溯：`lt:t:` 指针 T0 原文 + 记忆指针族五前缀按 id 回表——status ∈ exact/changed（+note）/missing；未命中 → null）、`mem_edit(id, body?/title?/tags?/confidence?)`（过门禁编辑提案——至少一项内容字段，未传字段继承目标现值；返回创建的提案行 status=pending、`sources` 携 `lt:edit:<目标id>`；人批经 status 面前目标行不动）、`mem_deprecate(id, reason)`（过门禁弃用提案——reason 必填，即评审人读到的提案文本；批准后目标置 conflict，退出检索但可溯源；提案行经 `lt:deprecate:<目标id>` 回链目标）。
 
 stdio（DirectBackend 进程内直调 core）与 http（RestBackend→REST，被 REST 全部治理语义覆盖）双传输同工具面；指针解析原语单点在 core `tpointer`。实体图谱查询侧起步用关键词/规范化名子串匹配（LLM 抽查询实体递延）；**不做**图路加权重排、结果集注入、兜底触发——graph_hits 是独立上下文块，怎么用由消费方决定（避开检索图路〔已废止〕当年的死因：图信号与向量信号同排序冗余竞争）。
 
-`sources` 携带的溯源指针族（五前缀；解析原语在 core `tpointer`）：
+`sources` 携带的溯源指针族（六前缀；解析原语在 core `tpointer`）：
 
 | 指针 | 指向 | 产侧 |
 |---|---|---|
@@ -87,8 +91,9 @@ stdio（DirectBackend 进程内直调 core）与 http（RestBackend→REST，被
 | `lt:file:<相对路径>` | watch 同步的源文件 | watch push |
 | `lt:profile:<user>` | 画像件的聚合输入库 | dream profile |
 | `lt:promote:<原id>` / `lt:generalize:<原id>` | 晋升/泛化的原件 | dream promote |
+| `lt:edit:<id>` / `lt:deprecate:<id>` | edit / deprecate 提案的目标原件 | agent 提案（M51，经 mem_edit / mem_deprecate） |
 
-`mem_source` / `GET /api/transcripts/{id}` 消费 `lt:t:`；记忆指针族按 id 回表仅认 `lt:e:` / `lt:promote:` / `lt:generalize:` 三前缀（archived 放行、不递归）——`lt:file:` / `lt:profile:` 只作 sources 数据面，不经指针解析回表。
+`mem_source` / `GET /api/transcripts/{id}` 消费 `lt:t:`；记忆指针族按 id 回表仅认 `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:edit:` / `lt:deprecate:` 五前缀（archived 放行、不递归）——`lt:file:` / `lt:profile:` 只作 sources 数据面，不经指针解析回表。
 
 **mem_search 包络破例注记**：MCP wire 稳定铁则（工具签名/参数形状不变）下，`mem_search` 返回包络是已记档的授权破例（见 [docs/frozen-contracts.md](frozen-contracts.md)）——工具名/参数名/hits 条目形状不动，数组顶层无法 additive 挂键，旧索引式消费者按 `.hits` 适配。
 

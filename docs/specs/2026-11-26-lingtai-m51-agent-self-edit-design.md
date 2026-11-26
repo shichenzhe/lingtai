@@ -1,6 +1,6 @@
 # M51 Agent 自编辑记忆（MCP 七件套：mem_edit / mem_deprecate 过门禁提案）
 
-> 状态：设计档（2026-11-26 领取竞品差距清单 GAP-2；裁定沿清单落点线索 + 业界成熟方案，按监督会话执行原则「不逐项请示、先确认无坑再动」自裁，全部裁定记录于 §0，可回溯推翻）。
+> 状态：设计档（2026-11-26 领取竞品差距清单 GAP-2；裁定沿清单落点线索 + 业界成熟方案，按监督会话执行原则「不逐项请示、先确认无坑再动」自裁，全部裁定记录于 §0，可回溯推翻）。已实施（分支 m51-agent-self-edit，2026-11-26）。
 > 动机：业界自编辑记忆已成共识能力（Claude memory tool 六命令 / Letta self-editing / mem0 MCP update-delete）；灵台 MCP 面 add-only——Agent 只能堆积不能整理，记忆质量演进缺 Agent 视角信号。灵台差异点 = 自编辑**过门禁**（提案 → 人审 → 生效），别家无等价物。
 
 ## 0. 范围与裁定
@@ -137,7 +137,7 @@ async fn propose_deprecate(&self, target_id: &str, reason: &str) -> anyhow::Resu
 | `POST /api/memories/{id}/deprecate-proposal` | 同上 | body `{reason}`（必填）→ `lt.propose_deprecate` → 200 提案 Dto |
 
 - actor = `guard.actor()`，缺失回落 `x-lingtai-actor` 头（沿 PATCH 既有）；reason 缺省 `"edit proposal via REST"` / `"deprecation proposal via REST"`。
-- 错误映射照既有 `error_response`：NotFound→404、IllegalTransition→422、Invalid→422。
+- 错误映射照 serve 既有 `error_response` 映射表实况（api.rs:202-206）：NotFound→404、IllegalTransition→422、Invalid→400。
 - 批准/驳回**不加新端点**：既有 `POST /api/memories/{id}/status`（Admin 门不变）与 UI 状态按钮经门面分支自动获得 apply 语义。
 
 ## 6. 零漂移与已知边界

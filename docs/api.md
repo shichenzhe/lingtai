@@ -6,7 +6,7 @@ This document is the **panoramic reference** for lingtai's external interfaces: 
 
 **Interface-contract status**: The permission matrix and error-code semantics (401/403/404/409/422 strictly distinguished — 401 unauthenticated / 403 unauthorized access / 404 no existence leak / 409 state-machine conflict / 422 invalid request body) are an interface contract, line by line in the table below; do not rewrite it from memory.
 
-## 1. REST (35 route entries / 43 method handlers, role matrix in api.rs)
+## 1. REST (37 route entries / 45 method handlers, role matrix in api.rs)
 
 | Route | Method | Permission |
 |---|---|---|
@@ -17,6 +17,8 @@ This document is the **panoramic reference** for lingtai's external interfaces: 
 | `/api/memories/{id}/status` | POST | admin+ (review adjudication) |
 | `/api/memories/{id}/versions` | GET | read |
 | `/api/memories/{id}/rollback/{version_no}` | POST | admin+ |
+| `/api/memories/{id}/edit-proposal` | POST | writer+ on target scope (gated edit proposal — see the proposal-endpoints note below) |
+| `/api/memories/{id}/deprecate-proposal` | POST | writer+ on target scope (gated deprecation proposal) |
 | `/api/capture` | POST | writer+ (transcripts/events; transcripts land under the requester's owner — unauthenticated/single-token is always "default", the payload owner field is ignored) |
 | `/api/index` | GET | read (index view) |
 | `/api/graph` | GET | read (graph neighborhood query ?seed=&hops=1\|2&scope= — ACL same as index_view plus row-level fail-closed, two gates; dangling seed 404 / hops out of range or non-numeric 400; additive REST-only) |
@@ -36,7 +38,7 @@ This document is the **panoramic reference** for lingtai's external interfaces: 
 | `/api/teams`, `/api/teams/{team}/members`, `/api/teams/{team}/members/{user}` | GET · GET / PUT·DELETE | **Super admin only** (403 face `teams`; team-root aggregation `{team, members, visibility}` — a missing tier row reads internal / member rows `{team, user, role, created_at, modified_at}` ascending / PUT body `{role}` UPSERT returns the row DTO — the first member implicitly creates the team / DELETE idempotent 204; audit `team.member_added` / `team.member_role_changed` / `team.member_removed`) |
 | `/api/scope-meta`, `/api/scope-meta/{scope}` | GET / PUT·DELETE | **Super admin only** (403 face `scope-meta`; visibility-tier rows `{scope, visibility}` ascending / PUT body `{visibility}` upserts and returns `{scope, visibility}` — ceiling-validated, violations 409 with details / DELETE drops the row = back to the default internal, the project side validated as a tier-change to internal, idempotent 204; audit `scope_meta.visibility_changed`) |
 | `/api/users`, `/api/users/{u}/…` | GET/POST · POST reset-token/disable/enable · DELETE | **Super admin only** (create/reset return the token once; the last super-admin row cannot be deleted — single-statement conditional) |
-| `/mcp` | POST | streamable-http MCP (multi-user mode super-admin direct connection only; not part of the `/api` REST surface, not counted in the 35 route entries — mounted by lib.rs `route_service`) |
+| `/mcp` | POST | streamable-http MCP (multi-user mode super-admin direct connection only; not part of the `/api` REST surface, not counted in the 37 route entries — mounted by lib.rs `route_service`) |
 
 **Tier-ceiling 409 shape** — shared by all four ceiling write points (`PUT /api/scope-meta/{project:…}` tier change / `PUT /api/scope-meta/{team:…}` tightening / `PUT /api/project-team/{project}` attach / `DELETE /api/scope-meta/{project:…}` falling back to internal; the team side's DELETE is exempt — falling back to internal can never violate):
 
@@ -49,6 +51,8 @@ HTTP/1.1 409 Conflict
 ```
 
 The invariant: a mapped project's tier must not be more open than its team's (internal > private); the body lists each violating `(project, team)` pair; no cascade, no silent rewrite. Validation errors answer 400 `{"error": ...}`: a scope that is not a two-segment `team:<name>` / `project:<slug>` root (whitelist `^[a-z0-9][a-z0-9_-]{0,31}$`), `personal:*` (personal privacy sits outside the tier face), or a `visibility` / `role` value outside `private|internal` / `reader|writer|admin`.
+
+**Proposal endpoints (M51)** — `POST /api/memories/{id}/edit-proposal` body `{body?, title?, tags?, confidence?}` (at least one content field) and `POST /api/memories/{id}/deprecate-proposal` body `{reason}` (required) create an independent **pending proposal row** instead of touching the target: the proposal lands pending with a provenance pointer `lt:edit:<target id>` / `lt:deprecate:<target id>` in `sources`, so the target keeps serving retrieval unchanged during review; both answer 200 with the proposal-row DTO. Gate = Writer on the target's scope (get→denied order, same as PATCH); actor = the guard identity, falling back to the `x-lingtai-actor` header. Errors follow the existing `error_response` mapping: 400 invalid request (empty patch / missing reason / an open proposal already exists on the target / proposal-on-proposal), 403 denied, 404 unknown id, 422 illegal transition (target not active / proposal not pending). Approval and rejection add **no new endpoint** — the existing `POST /api/memories/{id}/status` (Admin gate unchanged) and the UI status button acquire the apply semantics through the core-facade branch automatically: approving an edit proposal rewrites the target in one transaction (version-chain snapshot first); approving a deprecation moves the target to conflict; rejecting archives the proposal row only, the target untouched.
 
 ## 2. Handoff-note channel and the transcripts narrow allowance
 
@@ -72,13 +76,13 @@ EXISTS (SELECT 1 FROM handoffs h
 - **Scenario coverage**: cross-user relay (unicast authorization + complete revoke access); same person across machines / same machine across agents (no cross-person authorization, owner==me always allowed — the feature converges to **starting-point snapshot + targeted injection**, with machine/agent as the injection routing keys); cross-database/cross-server not applicable (entities live inside one database).
 - **Shadow-ledger defense**: handoffs have no version chain, no retrieval surface, and never enter dream/retrieval/export — preventing evolution into a second memory store. v1 is REST-only (no MCP tools, no UI pages — options kept in reserve).
 
-## 3. MCP tools (5, wire frozen — additive keys are the explicitly authorized extension surface; recorded exceptions in docs/frozen-contracts.md)
+## 3. MCP tools (7, wire frozen — additive keys are the explicitly authorized extension surface; recorded exceptions in docs/frozen-contracts.md)
 
-`mem_search(query, type?, scope?)` (scope supports the trailing-star prefix-value syntax; no time parameters; **returns the envelope `{hits, graph_hits?}`** — `hits` entry shape and ordering unchanged, `graph_hits` is an independent entity-graph context block: linearized text of the matched entities' 1-2 hop relation subgraph, each line `src_name → predicate → dst_name` + a `source_memory_id` drill-down anchor + `src_status` for the current status of the source memory; the key is absent when disabled / scope has no anchor / no entity match), `mem_get(id)` (additive `sources_readable` key — true when a drill-down-able pointer exists (`lt:t:` or any of the memory pointer family `lt:e:`/`lt:promote:`/`lt:generalize:`)), `mem_add` (always pending), `mem_capture(kind, payload?)` (session-stream archiving, single entry point via the core facade), `mem_source(id)` (aggregated traceback: `lt:t:` pointer to the T0 raw transcript + the memory pointer family's three prefixes resolved back by id — status ∈ exact/changed (+note)/missing; no hit → null).
+`mem_search(query, type?, scope?)` (scope supports the trailing-star prefix-value syntax; no time parameters; **returns the envelope `{hits, graph_hits?}`** — `hits` entry shape and ordering unchanged, `graph_hits` is an independent entity-graph context block: linearized text of the matched entities' 1-2 hop relation subgraph, each line `src_name → predicate → dst_name` + a `source_memory_id` drill-down anchor + `src_status` for the current status of the source memory; the key is absent when disabled / scope has no anchor / no entity match), `mem_get(id)` (additive `sources_readable` key — true when a drill-down-able pointer exists (`lt:t:` or any of the memory pointer family `lt:e:`/`lt:promote:`/`lt:generalize:`/`lt:edit:`/`lt:deprecate:`)), `mem_add` (always pending), `mem_capture(kind, payload?)` (session-stream archiving, single entry point via the core facade), `mem_source(id)` (aggregated traceback: `lt:t:` pointer to the T0 raw transcript + the memory pointer family's five prefixes resolved back by id — status ∈ exact/changed (+note)/missing; no hit → null), `mem_edit(id, body?/title?/tags?/confidence?)` (gated edit proposal — at least one content field required, omitted fields keep the target's current values; returns the created proposal row, status=pending, `sources` carrying `lt:edit:<target id>`; the target is not modified until a human approves via the status face), `mem_deprecate(id, reason)` (gated deprecation proposal — reason required, it becomes the proposal text a human reads; on approval the target moves to conflict, excluded from search but traceable; the proposal row links back via `lt:deprecate:<target id>`).
 
 stdio (DirectBackend in-process direct call into core) and http (RestBackend→REST, covered by all REST governance semantics) are dual transports over the same tool surface; the pointer-resolution primitive is single-sourced in core `tpointer`. The entity-graph query side starts with keyword/normalized-name substring matching (LLM extraction of query entities deferred); it does **not** do graph-road weighted re-ranking, result-set injection, or fallback triggering — graph_hits is an independent context block and how to use it is the consumer's decision (avoiding the retired retrieval graph road's failure mode: graph signals competing redundantly with vector signals inside one ranking).
 
-The provenance pointer family carried by `sources` (five prefixes; resolution primitive in core `tpointer`):
+The provenance pointer family carried by `sources` (six prefixes; resolution primitive in core `tpointer`):
 
 | Pointer | Points to | Producer |
 |---|---|---|
@@ -87,8 +91,9 @@ The provenance pointer family carried by `sources` (five prefixes; resolution pr
 | `lt:file:<relative path>` | source files synced by watch | watch push |
 | `lt:profile:<user>` | the aggregation input corpus of profile artifacts | dream profile |
 | `lt:promote:<original id>` / `lt:generalize:<original id>` | the originals of promotion/generalization | dream promote |
+| `lt:edit:<id>` / `lt:deprecate:<id>` | the target originals of edit / deprecation proposals | agent proposals (M51, via mem_edit / mem_deprecate) |
 
-`mem_source` / `GET /api/transcripts/{id}` consume `lt:t:`; the memory pointer family resolves back by id accepting only the three prefixes `lt:e:` / `lt:promote:` / `lt:generalize:` (archived allowed, no recursion) — `lt:file:` / `lt:profile:` exist only as the sources data plane and never go through pointer resolution back to the store.
+`mem_source` / `GET /api/transcripts/{id}` consume `lt:t:`; the memory pointer family resolves back by id accepting only the five prefixes `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:edit:` / `lt:deprecate:` (archived allowed, no recursion) — `lt:file:` / `lt:profile:` exist only as the sources data plane and never go through pointer resolution back to the store.
 
 **mem_search envelope exception note**: Under the MCP wire stability invariant (tool signatures/parameter shapes unchanged), the `mem_search` return envelope is a recorded, authorized exception (see [docs/frozen-contracts.md](frozen-contracts.md)) — tool names/parameter names/hits entry shape untouched; a top-level array cannot take additive keys, so legacy index-style consumers adapt via `.hits`.
 
