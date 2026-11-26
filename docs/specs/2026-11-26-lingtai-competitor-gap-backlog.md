@@ -20,7 +20,7 @@
 
 ### GAP-1 Skill 产物化（建议最大项，单独会话先行 brainstorming）
 
-> **已领取**：M55 · 分支 `m55-skill-artifacts`（2026-11-26 领取；spec：`docs/specs/2026-11-26-lingtai-m55-skill-artifacts-design.md`——v1 = gen 第三 target skill-md 分发面编译视图，治理全复用记忆流；dream 提炼 pass 递延）
+> **已合并 main**（15ef8cb，2026-11-27 协调会话串行合并，零冲突）：M55 · 分支 `m55-skill-artifacts` @d4ea667 终审 Ready（spec：`docs/specs/2026-11-26-lingtai-m55-skill-artifacts-design.md`——v1 = gen 第三 target skill-md 分发面编译视图，治理全复用记忆流；dream 提炼 pass 递延）——第一梯队 GAP-1..5 全部收口
 
 - **业界背景**：2025-2026「skill」成各家标配收敛方向——Zep v4 **Agent Skills**：从 agent 任务 trace 学习→编译为**版本化工件**（验证/审批/回滚/发布，经 MCP 或 SDK 读取）；Cognee **Skills**：过程性 playbook、dataset 作用域、可分享；Letta skills（习得与自生成）；SpecStory **Lore**（把历史会话挖成 Claude Code agent skills）；Claude Code / Codex 的 SKILL.md 生态（`/init` 已可生成、`/import` 跨牌迁移）。
 - **灵台现状**：procedural 记忆类型 + `lingtai gen --target agents-md` 输出的是**文本清单**——不是可分发、可版本化、可审批、可被客户端直接装载的执行资产。自家远期清单已列「skill/resource 统一上下文包」，但业界已从候选变标配，紧迫度上调。
