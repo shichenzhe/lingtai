@@ -58,7 +58,7 @@ Claude Code 是集成最深的客户端：提供**完整集成物**（MCP settin
 - 会话启动检索：直接 `mem_search` 全类型混合检索（type 路由经评测判负淘汰，不按 type 分轮；配置 reranker 时命中自动重排，episodic 与 semantic 同池参与）；需要过程细节/出处时 `mem_source` 顺指针下钻——semantic 的 `lt:e:` 条目到情景原件（可再下钻），episodic 的 `lt:t:` 条目到 transcript 原文。
 - 涉及既往工作/偏好/教训的问题，先 `mem_search` 检索再回答；用户说"记住这条 / 以后都这样"时调 `mem_add`（type 按 episodic=单次事件、procedural=固定流程、semantic=已验证规律选择；未经两个独立场景验证不得标 semantic）。
 - 发现既有记忆有误/过时，不要在其上堆积相矛盾的 `mem_add`——改为提案修正：`mem_edit(id, ...)`（body/title/tags/confidence 至少一项；未传字段继承目标现值）或 `mem_deprecate(id, reason)`（reason 必填）。两者只创建 **pending 提案**——提案过门禁靠人审，人工批准前记忆不被改动（批准走既有审核面；deprecate 批准后记忆置 conflict——退出检索但可溯源）。提案进度用 `mem_get` 回查提案行，目标原件经 `mem_source` 顺 `lt:edit:` / `lt:deprecate:` 指针回溯。
-- 检索命中的记忆在任务中实际被采纳（用到/采信）或判定无用/有误时，随手调 `mem_feedback(id, signal, query?)` 上报——`signal` 二元：`"adopted"`（命中被采纳）/ `"rejected"`（无用或不对）；判断即报、无需攒批，`query` 尽量带原查询（供检索质量分析）。
+- 检索命中的记忆在任务中实际被采纳（用到/采信）或判定无用/有误时，随手调 `mem_feedback(memory_id, signal, query?)` 上报——`signal` 二元：`"adopted"`（命中被采纳）/ `"rejected"`（无用或不对）；判断即报、无需攒批，`query` 尽量带原查询（供检索质量分析）。
 - 新会话注入的【LingTai 记忆索引】只是目录，细节用 `mem_get` 深读；上下文压缩（/compact 或自动压缩）前会再次注入该索引——压缩后若发现线索丢失，以 `mem_search` 找回而非臆造。
 - 服务端不可达时（MCP 调用失败 / `lingtai doctor` FAIL）fallback 到共享记忆本地副本：先读 `<shared_cache_dir>/MEMORY.md` 总索引，按 scope 定位后读子目录 `MEMORY.md`，或直接 Grep 该树（frontmatter 的 scope/type/tags 均可作 grep 锚点）。副本为 `manifest.toml` 的 `generated_at` 时刻快照，引用时如实标注；离线期间写操作不可用（如实告知用户，不臆造写入成功）。
 
