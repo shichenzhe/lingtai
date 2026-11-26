@@ -89,9 +89,7 @@ pub fn registry(name: &str) -> anyhow::Result<Arc<dyn AgentAdapter>> {
         "opencode" => Ok(Arc::new(crate::adapters::opencode::OpencodeAdapter)),
         "pi" => Ok(Arc::new(crate::adapters::pi::PiAdapter)),
         "trae" => Ok(Arc::new(crate::adapters::vscdb::TRAE)),
-        "workbuddy" => Ok(Arc::new(
-            crate::adapters::workbuddy::WorkBuddyAdapter::default(),
-        )),
+        "workbuddy" => Ok(Arc::new(crate::adapters::workbuddy::WorkBuddyAdapter)),
         "deepseek-harness" => Ok(Arc::new(
             crate::adapters::deepseek_harness::DeepseekHarnessAdapter,
         )),
