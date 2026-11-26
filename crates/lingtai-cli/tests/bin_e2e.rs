@@ -6,7 +6,11 @@
 //! - M4-C1：serve 收 SIGTERM 后优雅退出——在途慢请求（半发送头）被排空
 //!   服务完成为 200，进程退出码 0；
 //! - M6-B3：排空期内第二个 SIGINT/SIGTERM → warn 一句 + 立即退出（真进程
-//!   双信号，退出码 0）。
+//!   双信号，退出码 0）；
+//! - M49（spec §6）：api + worker 双进程同库 e2e——worker 持锁起 / api
+//!   无守卫并存（LINGTAI_ROLE env 覆盖 toml 同验）/ api 写入落库 /
+//!   第二 worker fail-fast / worker 停后 api 读面独立（PG 容器依赖，
+//!   skip-warn 降级）。
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -420,4 +424,277 @@ async fn serve_second_signal_exits_immediately_during_drain() {
         log.contains("second SIGINT/SIGTERM during drain"),
         "第二击应有立即退出 warn：{log}"
     );
+}
+
+// ---- M49（spec §6）：集群角色双进程 e2e（api + worker 同库）----
+
+/// 就绪探测：/api/index 给 200（与 M4-C1 / M6-B3 同一口径——api 与
+/// worker 两角色都起完整 HTTP 面）。20s 内未就绪返回 false。
+async fn wait_serve_ready(port: u16) -> bool {
+    for _ in 0..100 {
+        if let Ok(Ok(r)) = tokio::time::timeout(Duration::from_secs(2), async {
+            reqwest::get(format!("http://127.0.0.1:{port}/api/index")).await
+        })
+        .await
+        {
+            if r.status().as_u16() == 200 {
+                return true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    false
+}
+
+/// 空闲端口取号（bind :0 后释放；racy 窗口对本文件用例可接受——既有先例）。
+async fn free_port() -> u16 {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    l.local_addr().unwrap().port()
+}
+
+/// 进程清理守卫：断言失败（panic 展开）也先杀子进程，不泄漏常驻 serve。
+struct KillOnDrop(tokio::process::Child);
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.start_kill();
+    }
+}
+
+/// M49（spec §6）集群双进程行为锁定：api + worker 同库——
+/// ① worker 持锁起（守卫行 + 调度分派证据），api 不持锁可并存
+///    （toml 写 worker + `LINGTAI_ROLE=api` 覆盖：env 优先级若失守，
+///    api 会去抢守卫而 fail-fast，起不来即红）；
+/// ② api 写入落共享库（REST save 恒落 pending，M30 政策——直查 PG 证实）；
+/// ③ 第二 worker fail-fast（守卫互斥 = 一库一调度器持有者）；
+/// ④ worker 停（SIGTERM 优雅退出）后 api 读面独立存活，检索命中 ② 的写入。
+/// 独立临时库自建自清理（沿 lingtai-serve 工厂 PG 用例建库先例：admin 连
+/// base 库 DROP IF EXISTS FORCE + CREATE，空库由 connect 自建扩展与迁移）；
+/// 容器未起（DSN 未设）skip-warn 不挂。固定库名令上轮失败残留自愈（下次
+/// 运行开头 DROP 清场）。
+#[tokio::test]
+async fn cluster_roles_two_process_e2e() {
+    let Ok(base_dsn) = std::env::var("LINGTAI_TEST_PGSEARCH_DSN") else {
+        eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，集群双进程 e2e 跳过");
+        return;
+    };
+    // 独立临时库：lingtai_test 是全量共享库（他线亦可能动），e2e 自建
+    // lingtai_test_m49e 杜绝互踩（全量测试排队执行的仓库铁则内无并行面）。
+    let admin = sqlx::PgPool::connect(&base_dsn).await.unwrap();
+    let db = "lingtai_test_m49e";
+    sqlx::query(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE DATABASE {db}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let dsn = base_dsn
+        .rsplit_once('/')
+        .map(|(prefix, _)| format!("{prefix}/{db}"))
+        .expect("LINGTAI_TEST_PGSEARCH_DSN 非 URL 形");
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().display().to_string();
+    // 三个临时 toml（同库同 DSN，端口各异）：worker / api / 第二 worker。
+    // dream 调度关断（schedule_secs = 0）不污染断言——其关闭 info 行恰是
+    // 调度分派证据（api 副本零后台任务，不得出现）；backup 拉长间隔
+    // （worker 启动即打首份快照，api 不跑备份循环）。
+    let cfg_toml = |role: &str, port: u16| {
+        format!(
+            "[server]\nrole = \"{role}\"\nbind = \"127.0.0.1:{port}\"\n\n\
+             [storage]\nbackend = \"postgres\"\ndata_dir = \"{data_dir}\"\n\n\
+             [storage.postgres]\ndsn = \"{dsn}\"\nmax_pool = 4\n\n\
+             [dream]\nschedule_secs = 0\n\n\
+             [backup]\nstrategy = \"snapshot\"\ninterval_secs = 3600\nkeep = 2\n"
+        )
+    };
+    let (w1_port, api_port, w2_port) = (free_port().await, free_port().await, free_port().await);
+    let w1_cfg = dir.path().join("w1.toml");
+    std::fs::write(&w1_cfg, cfg_toml("worker", w1_port)).unwrap();
+    let w1_log = dir.path().join("w1.log");
+    let mut worker = KillOnDrop(
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_lingtai"))
+            .args(["-l", "info", "serve", "--config"])
+            .arg(&w1_cfg)
+            .stderr(std::fs::File::create(&w1_log).unwrap())
+            .spawn()
+            .expect("spawn worker"),
+    );
+    // ① worker 持锁起（调度器持有者）
+    if !wait_serve_ready(w1_port).await {
+        panic!(
+            "worker 20s 内未就绪；日志：{}",
+            std::fs::read_to_string(&w1_log).unwrap_or_default()
+        );
+    }
+    let w1_logs = std::fs::read_to_string(&w1_log).unwrap_or_default();
+    assert!(
+        w1_logs.contains("advisory lock acquired") && w1_logs.contains("role=worker"),
+        "worker 启动日志应有持锁行（M49 spec §2）：{w1_logs}"
+    );
+    assert!(
+        w1_logs.contains("dream 调度关闭"),
+        "worker 应走调度分派路径（schedule_secs=0 的关闭 info 行即证据）：{w1_logs}"
+    );
+
+    // ② api 副本起并存（不持锁不报错）。toml 故意写 worker：LINGTAI_ROLE
+    // env 覆盖若失守，本进程会去抢守卫而 fail-fast（端口永不动即红）。
+    let a1_cfg = dir.path().join("a1.toml");
+    std::fs::write(&a1_cfg, cfg_toml("worker", api_port)).unwrap();
+    let a1_log = dir.path().join("a1.log");
+    let mut api = KillOnDrop(
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_lingtai"))
+            .args(["-l", "info", "serve", "--config"])
+            .arg(&a1_cfg)
+            .env("LINGTAI_ROLE", "api")
+            .stderr(std::fs::File::create(&a1_log).unwrap())
+            .spawn()
+            .expect("spawn api"),
+    );
+    if !wait_serve_ready(api_port).await {
+        panic!(
+            "api 副本应不持锁与 worker 并存（LINGTAI_ROLE 覆盖 toml）；日志：{}",
+            std::fs::read_to_string(&a1_log).unwrap_or_default()
+        );
+    }
+    let a1_logs = std::fs::read_to_string(&a1_log).unwrap_or_default();
+    assert!(
+        a1_logs.contains("lingtai-serve api 副本"),
+        "api 启动日志应有无守卫行：{a1_logs}"
+    );
+    assert!(
+        !a1_logs.contains("advisory lock acquired"),
+        "api 副本不得持锁：{a1_logs}"
+    );
+    assert!(
+        !a1_logs.contains("dream 调度关闭"),
+        "api 副本零后台任务，不得 spawn dream 调度器：{a1_logs}"
+    );
+
+    // api 写入落库（REST save 恒落 pending，M30 政策）；stdout 末行纯 ULID
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_lingtai"))
+        .env("LINGTAI_URL", format!("http://127.0.0.1:{api_port}"))
+        .args([
+            "save",
+            "M49 双进程 e2e 标记",
+            "--type",
+            "semantic",
+            "--title",
+            "m49-e2e",
+            "--tags",
+            "m49",
+        ])
+        .output()
+        .expect("spawn lingtai save");
+    assert!(
+        out.status.success(),
+        "api save 应成功：{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let save_out = String::from_utf8_lossy(&out.stdout);
+    let id = save_out
+        .split_whitespace()
+        .last()
+        .unwrap_or_default()
+        .to_string();
+    assert!(!id.is_empty(), "save 末行应打印新记忆 ULID：{save_out}");
+    // 直查 PG 共享库：写入真实落库且恒 pending（worker 持锁不碍 api 写）
+    let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
+    let (status, title): (String, String) =
+        sqlx::query_as("SELECT status, coalesce(title, '') FROM memories WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .expect("api 写入应落共享库 memories 表");
+    assert_eq!(status, "pending", "REST save 恒落 pending（M30）：{status}");
+    assert_eq!(title, "m49-e2e", "title 应原样落库：{title}");
+
+    // ③ 第二 worker fail-fast（守卫互斥，退出码非 0 + 报错文案）。互斥若
+    // 失守 w2 会常驻服务——wait 加 30s 超时防挂死（fail 而非 hang）。
+    let w2_cfg = dir.path().join("w2.toml");
+    std::fs::write(&w2_cfg, cfg_toml("worker", w2_port)).unwrap();
+    let w2 = tokio::process::Command::new(env!("CARGO_BIN_EXE_lingtai"))
+        .args(["serve", "--config"])
+        .arg(&w2_cfg)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn 第二 worker");
+    let w2out = tokio::time::timeout(Duration::from_secs(30), w2.wait_with_output())
+        .await
+        .expect("第二 worker 30s 内未退出（互斥失守则会常驻服务）")
+        .expect("wait 第二 worker 失败");
+    assert!(
+        !w2out.status.success(),
+        "第二 worker 必须 fail-fast（一库一调度器持有者），实际 {:?}",
+        w2out.status
+    );
+    let err = String::from_utf8_lossy(&w2out.stderr);
+    assert!(
+        err.contains("调度器持有者") || err.contains("advisory"),
+        "报错应明示守卫互斥：{err}"
+    );
+
+    // ④ worker 停（SIGTERM 优雅退出），api 读面仍独立服务——检索命中 ②
+    // 写入的记忆（pending 属检索缺省可见集 active|pending）
+    let kill = std::process::Command::new("kill")
+        .arg("-TERM")
+        .arg(worker.0.id().expect("worker pid").to_string())
+        .status()
+        .expect("kill -TERM worker");
+    assert!(kill.success(), "kill -TERM 应成功发出");
+    let wstat = tokio::time::timeout(Duration::from_secs(15), worker.0.wait())
+        .await
+        .expect("worker 15s 内未退出")
+        .expect("wait worker 失败");
+    assert!(wstat.success(), "worker 优雅退出应为 0，实际 {wstat:?}");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_lingtai"))
+        .env("LINGTAI_URL", format!("http://127.0.0.1:{api_port}"))
+        .args(["search", "m49-e2e"])
+        .output()
+        .expect("spawn lingtai search");
+    assert!(
+        out.status.success(),
+        "worker 停后 api 应继续服务（读面独立）：{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let hits = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        hits.contains(&id),
+        "api 检索应命中 ② 写入的记忆 {id}：{hits}"
+    );
+
+    // spec §6 矩阵收口：api 副本 /api/stats dream 段恒五键（accept-m7
+    // 冻结口径 encode/audit/upgrade/merge/decay；api 只读共享库——键形
+    // 不变，该级未跑过则值为 null，worker 停不停都该齐）
+    let stats: serde_json::Value = reqwest::get(format!("http://127.0.0.1:{api_port}/api/stats"))
+        .await
+        .expect("worker 停后 api 应继续服务 /api/stats")
+        .json()
+        .await
+        .expect("/api/stats 应返回 JSON");
+    let mut dream_keys: Vec<&str> = stats["dream"]
+        .as_object()
+        .expect("/api/stats dream 段应为对象")
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
+    dream_keys.sort_unstable();
+    assert_eq!(
+        dream_keys,
+        vec!["audit", "decay", "encode", "merge", "upgrade"],
+        "dream 段恒五键（accept-m7 冻结口径）：{stats}"
+    );
+
+    // 清理：api 进程 + 连接池 + 临时库（DROP FORCE 掐断残余连接；临时目录
+    // 由 tempdir Drop 自动回收）
+    let _ = api.0.kill().await;
+    let _ = api.0.wait().await;
+    pool.close().await;
+    sqlx::query(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
 }

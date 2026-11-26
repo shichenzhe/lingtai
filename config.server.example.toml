@@ -18,6 +18,10 @@
 # backend=postgres 而 dsn 缺失/连不上 → 启动明确报错退出，绝不静默回退 sqlite。
 [server]
 bind = "0.0.0.0:8420"
+# 集群角色(M49):缺省 "all" = 单实例全功能;多副本部署时 api 副本设
+# "api"(无守卫无调度器,读扩容),调度器持有者设 "worker"(恒 1 副本);
+# 亦可用环境变量 LINGTAI_ROLE 覆盖(env > toml)。见 docs/deployment.md §7 形态 C。
+# role = "all"
 
 [storage]
 backend = "postgres"

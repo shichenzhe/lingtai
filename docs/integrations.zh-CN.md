@@ -6,7 +6,7 @@
 
 ## 1. watch 同步
 
-- **watch**：定时 pull（`/api/memories?status=active`，分页）+ push（upsert-by-source，mtime 仲裁：服务器较新 → `skipped_stale` 跳过）；**初始对齐 pull-then-push**（防旧本地覆盖新服务器）；auto memory 目录文件事件防抖触发 push / 定时 pull；**删除不传播**（Remove 事件跳过——文件删除只发生在本地）。命中 require_approval 时 push 落 pending（写入治理见 [architecture.md](architecture.md)）。配置 `shared_cache_dir` 后顺带刷 OKF 共享树。
+- **watch**：定时 pull（`/api/memories?status=active`，分页）+ push（upsert-by-source，mtime 仲裁：服务器较新 → `skipped_stale` 跳过）；**初始对齐 pull-then-push**（防旧本地覆盖新服务器）；auto memory 目录文件事件防抖触发 push / 定时 pull；**删除不传播**（Remove 事件跳过——文件删除只发生在本地）。命中 require_approval 时 push 落 pending（写入治理见 [architecture.md](architecture.md)）。配置 `shared_cache_dir` 后顺带刷 OKF 共享树。集群部署时（[deployment.md](deployment.md) §7 形态 C）成员侧 `server_url` / `LINGTAI_URL` 指 nginx 负载均衡地址即可——watch / `lingtai local` 网关照旧。
 
 ## 2. 离线共享缓存（`lingtai pull`）
 

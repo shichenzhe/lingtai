@@ -301,6 +301,25 @@ impl Default for EntityGraphCfg {
     }
 }
 
+/// M49(spec §1)：服务角色。缺省 all = 单机/单实例现状零漂移；
+/// api = 无状态读扩容副本（不取守卫、不 spawn 三调度器）；
+/// worker = 调度器持有者（当前行为同 all，预留将来分化枚举空间）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServerRole {
+    #[default]
+    All,
+    Api,
+    Worker,
+}
+
+impl ServerRole {
+    /// 是否持守卫跑后台调度（advisory lock + dream/ingest/backup）。
+    pub fn runs_schedulers(self) -> bool {
+        !matches!(self, ServerRole::Api)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default)]
 pub struct ServerCfg {
@@ -309,6 +328,10 @@ pub struct ServerCfg {
     /// 成本，现状兼容）；`Some(非空)` = 全端点鉴权（REST `/api/*`、MCP
     /// `/mcp`、UI——见 [`crate::auth`]）。空串视为配置错误（启动报错）。
     pub auth_token: Option<String>,
+    /// 服务角色（M49，spec §1）：`"all"`（缺省，零漂移）| `"api"`（读扩
+    /// 容副本，不跑后台调度）| `"worker"`；`LINGTAI_ROLE` env 覆盖之
+    /// （优先级 env > toml，沿客户端 LINGTAI_URL 同序惯例）。
+    pub role: ServerRole,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -384,7 +407,8 @@ pub struct PostgresCfg {
     /// 失败或锁不在 → `error!` + `exit(1)` fail-closed（宁可停服不可
     /// 双写）；成功静默零日志（可观察面不变——缺省开启为 M25 有意的
     /// 语义修订，README/design 由 Task 2 承接）。0 = 关闭逃生舱（回
-    /// M20 行为：split-brain 风险由部署侧自查承担）。
+    /// M20 行为：split-brain 风险由部署侧自查承担）。M49（spec §2）：
+    /// api 角色不持守卫连接，不 spawn 探活——本键对其不生效。
     pub guard_probe_secs: u32,
 }
 
@@ -738,6 +762,7 @@ impl Default for ServerCfg {
         Self {
             bind: "0.0.0.0:8420".into(),
             auth_token: None,
+            role: ServerRole::All,
         }
     }
 }
@@ -1113,6 +1138,10 @@ pub async fn open_lingtai(cfg: &ServeConfig) -> anyhow::Result<(Arc<Lingtai>, St
             .as_deref()
             .unwrap_or(&cfg.storage.postgres.graph_backend),
     )?;
+    // M49(spec §3)：集群角色校验第 1 刀（storage 分派前，sqlite 形态
+    // bm25 传 None）——role ∈ {api, worker} 仅支持 PG；PG 分支 bm25
+    // 解析后二次调用（幂等无害），补第 2 刀 api 禁 tantivy。
+    validate_cluster_role(cfg, None)?;
     let lt = match kind {
         StorageKind::Sqlite => match graph_kind {
             lingtai_core::graph::GraphBackendKind::Relational => {
@@ -1158,22 +1187,41 @@ pub async fn open_lingtai(cfg: &ServeConfig) -> anyhow::Result<(Arc<Lingtai>, St
             // serve/cli 两入口同源经本工厂收口——cli 的 serve 子命令读同
             // 形 TOML 后走 [`crate::run`] → 本函数）
             let bm25 = lingtai_core::pg::Bm25Backend::parse(&pg.bm25_backend)?;
+            // M49(spec §3)第 2 刀：api 禁 tantivy（分派前已查过 sqlite 面，
+            // 函数幂等——all+PG 二次调用无害）。
+            validate_cluster_role(cfg, Some(bm25))?;
             // M23/M24 图后端分派：age = 同库同事务钩子（AgeGraph 挂载 +
             // store 边写同步钩子注入 + 启动 rebuild）；neo4j = 跨服务镜像
             //（attach 明确报错 R-M24-2 + 门面镜像槽 + 启动 rebuild 收敛）；
             // relational 缺省：零额外动作零漂移
-            let store = PgStore::connect_with_pool(dsn, dims, pg.max_pool, bm25).await?;
+            // M49（spec §2）：守卫降位——api 角色走 unguarded（不持锁不占
+            // 守卫连接，同库可与持锁 worker 并存）；all/worker 照旧持锁
+            // （advisory lock 语义 = 一库一调度器持有者，M20 fail-fast
+            // 不回归）
+            let store = if cfg.server.role.runs_schedulers() {
+                PgStore::connect_with_pool(dsn, dims, pg.max_pool, bm25).await?
+            } else {
+                PgStore::connect_with_pool_unguarded(dsn, dims, pg.max_pool, bm25).await?
+            };
             // M25（spec §12.21，R-M25-1/2/4）：守卫连接 split-brain 探活
             // ——周期经守卫连接自身跑锁持有自检；失败/失锁 → 生产闭包
             // error! + exit(1) fail-closed（宁可停服不可双写；测试注入
             // 面在 lingtai-core pg 用例）。guard_probe_secs=0 → 不 spawn
-            //（逃生舱，回 M20 行为）；成功静默零日志。图后端三分派分支
-            // 共用，故置于 match 之前注入。
-            let on_fail: lingtai_core::pg::GuardProbeFail = Arc::new(|msg: &str| {
-                tracing::error!("{msg}");
-                std::process::exit(1);
-            });
-            let _probe = store.spawn_guard_probe(pg.guard_probe_secs, on_fail);
+            //（逃生舱，回 M20 行为）；成功静默零日志。M49（spec §2）：
+            // api 角色不持守卫连接，不 spawn 探活（core 侧对 None 形态
+            // 亦短路——双保险）。图后端三分派分支共用，故置于 match
+            // 之前注入。
+            let _probe = if cfg.server.role.runs_schedulers() {
+                store.spawn_guard_probe(
+                    pg.guard_probe_secs,
+                    Arc::new(|msg: &str| {
+                        tracing::error!("{msg}");
+                        std::process::exit(1);
+                    }),
+                )
+            } else {
+                None
+            };
             match graph_kind {
                 lingtai_core::graph::GraphBackendKind::Relational => {}
                 lingtai_core::graph::GraphBackendKind::Age => {
@@ -1269,17 +1317,30 @@ async fn mount_neo4j(lt: &Lingtai, neo4j: lingtai_core::graph::Neo4jGraph) -> an
 }
 
 /// 启动存储能力日志（M3-4）：一行 `storage=<backend> vectors=<引擎>`；
-/// postgres 时顺带探 pg_dump 可用性（缺失单次 warn"快照不可用"——
-/// 备份循环此后逐轮跳过并记 error，快照产物依赖 pg_dump）。
-pub fn log_storage_capabilities(kind: StorageKind) {
+/// postgres 时调度器持有者顺带探 pg_dump 可用性（缺失单次 warn"快照不可
+/// 用"——备份循环此后逐轮跳过并记 error，快照产物依赖 pg_dump；api 副本
+/// 不跑备份循环，不探不打——M49 收口）。M49（spec §2）：守卫日志行按
+/// 角色分派——持锁角色（all/worker）报 advisory lock 已取得（附 role）；
+/// api 副本报无守卫读扩容形态一行。
+pub fn log_storage_capabilities(kind: StorageKind, role: ServerRole) {
     tracing::info!("{}", storage_capability_line(kind));
     if let StorageKind::Postgres = kind {
         // M20：本函数在 open_lingtai 成功之后调用——PG 分支此时守卫
         // advisory lock 已取得（PgStore::connect 语义），info 一行如实
         // 报告（auth enabled 行同类：能力日志，分支 only，零漂移面
-        // 多一行）。
-        tracing::info!("{}", guard_lock_line());
-        if !pg_dump_available() {
+        // 多一行）。M49（spec §2）：仅持锁角色（runs_schedulers）打
+        // 守卫行；api 角色走 unguarded connect，改打无守卫行。
+        if role.runs_schedulers() {
+            tracing::info!("{}", guard_lock_line(role));
+        } else {
+            tracing::info!(
+                role = "api",
+                "lingtai-serve api 副本(无守卫无调度器,读扩容形态)"
+            );
+        }
+        // M49：pg_dump 缺失 warn 只对跑备份循环的角色有意义（api 不跑，
+        // 不该见此 warn）
+        if role.runs_schedulers() && !pg_dump_available() {
             tracing::warn!(
                 "快照不可用：pg_dump 不在 PATH（可安装 postgresql 客户端或设 PG_DUMP_BIN 指路；\
                  备份循环将逐轮跳过）"
@@ -1303,10 +1364,12 @@ fn storage_capability_line(kind: StorageKind) -> String {
 /// M20 单写者守卫日志行（内容单测锁定）：PG 分支在 open_lingtai 成功
 /// （= 守卫 advisory lock 已取得）后打一行——key 直接消费 core 常量
 /// [`lingtai_core::pg::SERVE_GUARD_ADVISORY_KEY`]，与锁实现同源不漂移。
-fn guard_lock_line() -> String {
+/// M49（spec §2）：附 role——持锁角色 = 调度器持有者（worker/all 可辨）。
+fn guard_lock_line(role: ServerRole) -> String {
     format!(
-        "advisory lock acquired (key {:#x})",
-        lingtai_core::pg::SERVE_GUARD_ADVISORY_KEY
+        "advisory lock acquired (key {:#x}, role={})",
+        lingtai_core::pg::SERVE_GUARD_ADVISORY_KEY,
+        role_name(role)
     )
 }
 
@@ -1373,6 +1436,64 @@ fn wire_query_rewriter(lt: &Lingtai, cfg: &ServeConfig) {
     }
 }
 
+/// M49(spec §1)：LINGTAI_ROLE env 覆盖 toml（优先级 env > toml，沿客户端
+/// LINGTAI_URL 同序惯例）。非法值明确报错不静默（未知取值拒绝铁则）。
+fn apply_role_env_override(cfg: &mut ServeConfig, v: Option<&str>) -> anyhow::Result<()> {
+    let Some(v) = v else { return Ok(()) };
+    if v.is_empty() {
+        return Ok(());
+    }
+    cfg.server.role = match v {
+        "all" => ServerRole::All,
+        "api" => ServerRole::Api,
+        "worker" => ServerRole::Worker,
+        other => anyhow::bail!("LINGTAI_ROLE 取值非法：{other}（合法值 all / api / worker）"),
+    };
+    Ok(())
+}
+
+/// M49(spec §1)：role 字面量（启动日志与报错文案共用）。
+pub fn role_name(role: ServerRole) -> &'static str {
+    match role {
+        ServerRole::All => "all",
+        ServerRole::Api => "api",
+        ServerRole::Worker => "worker",
+    }
+}
+
+/// M49(spec §3)：集群角色启动校验（fail-fast，明确报错不静默）。
+/// ① role ∈ {api, worker} 仅支持 PG（sqlite 文件多进程共享锁竞争，
+///    守卫不覆盖；单机保持缺省 role = "all" 即现状）；
+/// ② role = api 禁 tantivy 逃生舱（本地文件索引多副本读写都漂移），
+///    worker 单例本地索引 = 现行为合法。
+fn validate_cluster_role(
+    cfg: &ServeConfig,
+    bm25: Option<lingtai_core::pg::Bm25Backend>,
+) -> anyhow::Result<()> {
+    use lingtai_core::pg::Bm25Backend;
+    if cfg.server.role != ServerRole::All {
+        anyhow::ensure!(
+            cfg.storage.backend == "postgres",
+            "server.role = \"{}\" 仅支持 storage.backend = \"postgres\"\
+             (sqlite 文件多进程共享会锁竞争，单写者守卫不覆盖 sqlite;\
+             单机部署请保持缺省 role = \"all\")",
+            role_name(cfg.server.role),
+        );
+    }
+    if cfg.server.role == ServerRole::Api {
+        if let Some(Bm25Backend::Tantivy) = bm25 {
+            anyhow::bail!(
+                "server.role = \"api\" 与 bm25_backend = \"tantivy\" 互斥\
+                 (本地文件索引多副本读写都漂移)——api 副本请用 pg_search\
+                 (paradedb 镜像 / deb+rpm+pkg + preload,见 deployment §2);\
+                 托管 PG 无法 preload 的 tantivy 逃生舱场景无读扩容能力,\
+                 保持单实例 role = \"all\""
+            );
+        }
+    }
+    Ok(())
+}
+
 /// 启动服务：按 `[storage]` 工厂开门面（缺省 sqlite / postgres 显式，
 /// M3-4）→ 组装 router → `axum::serve`；后台 `tokio::spawn` 备份循环与
 /// dream 调度器（未配置 llm.chat 时 LLM 五级单次 warn 后跳过、衰减级
@@ -1382,7 +1503,8 @@ fn wire_query_rewriter(lt: &Lingtai, cfg: &ServeConfig) {
 /// 排空完成或超时后 `run` 返回，进程以退出码 0 结束。排空期内第二个
 /// SIGINT/SIGTERM → warn + 立即退出（M6-B3，见 [`shutdown_sequence`]
 /// ——冻结验收脚本只发一次信号，不受影响）。
-pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
+pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
+    apply_role_env_override(&mut cfg, std::env::var("LINGTAI_ROLE").ok().as_deref())?;
     if cfg.backup.strategy != "snapshot" {
         tracing::warn!(
             strategy = %cfg.backup.strategy,
@@ -1391,7 +1513,8 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     }
     log_llm_capabilities(&cfg);
     let (lt, kind) = open_lingtai(&cfg).await?;
-    log_storage_capabilities(kind);
+    // M49（spec §2）：守卫日志行按角色分派（api 无守卫行）
+    log_storage_capabilities(kind, cfg.server.role);
     // Token 鉴权（M8-T1 / M15）：开 → 能力日志一行（info）；关 → 不打
     // （现状兼容）；空串 = 配置错误，明确报错退出；[auth] 段出现（M15 已
     // 移除）→ 报错附迁移指引；开启态 = bootstrap 超管 + users 表双源
@@ -1546,9 +1669,20 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
             default_scope,
         },
     };
-    let lt_for_backup = Arc::clone(&state.lt);
-    dream_sched::spawn_dream_scheduler(state.clone(), &cfg);
-    ingest_sched::spawn_ingest_scheduler(state.clone(), &cfg);
+    // M49(spec §1)：三调度器归调度器持有者(all/worker)；api 副本零后台
+    // 任务(真·无状态,dream/ingest/backup 全收口 worker)
+    if cfg.server.role.runs_schedulers() {
+        dream_sched::spawn_dream_scheduler(state.clone(), &cfg);
+        ingest_sched::spawn_ingest_scheduler(state.clone(), &cfg);
+        // backup 循环同归本块：lt clone 只在跑调度器时发生（api 路径不
+        // clone）——spawn 必须在 state 移入 build_router 之前，故从原
+        // listener bind 之后上移至此。
+        tokio::spawn(backup::backup_loop(
+            Arc::clone(&state.lt),
+            cfg.backup.interval_secs,
+            cfg.backup.keep,
+        ));
+    }
     let app = build_router_with_identities(state, identities);
 
     let listener = tokio::net::TcpListener::bind(&cfg.server.bind)
@@ -1557,6 +1691,7 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     tracing::info!(
         addr = %cfg.server.bind,
         data_dir = %cfg.storage.data_dir,
+        role = role_name(cfg.server.role),
         "lingtai-serve listening (REST /api, UI /, MCP /mcp)"
     );
     // 启动提示（M4-C1）：优雅退出语义一行（-l info 起可见）
@@ -1565,11 +1700,6 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
         "graceful shutdown armed: SIGINT/SIGTERM 停止接入新请求，在途请求排空（超时强退）；\
          排空期内第二信号立即退出"
     );
-    tokio::spawn(backup::backup_loop(
-        lt_for_backup,
-        cfg.backup.interval_secs,
-        cfg.backup.keep,
-    ));
     // 优雅退出接线（M4-C1 + M6-B3）：信号经 watch 广播给两方——axum 的
     // graceful shutdown 触发器（停 accept、排空在途）与 run() 自己的
     // 排空窗口计时。**超时只罩信号后的排空段**，不罩正常服务期（首版
@@ -1779,6 +1909,101 @@ mod tests {
              guard_probe_secs = 15\n",
         );
         assert_eq!(cfg.storage.postgres.guard_probe_secs, 15);
+    }
+
+    // —— M49(spec §1)：role 三值 + env 覆盖 ——
+
+    /// 缺省 all 零漂移：不带 role 键的 TOML 解析为 All。
+    #[test]
+    fn server_role_defaults_to_all() {
+        let cfg: ServeConfig = toml::from_str("").unwrap();
+        assert_eq!(cfg.server.role, ServerRole::All);
+    }
+
+    /// 三值解析（lowercase serde）。
+    #[test]
+    fn server_role_parses_three_values() {
+        for (s, r) in [
+            ("all", ServerRole::All),
+            ("api", ServerRole::Api),
+            ("worker", ServerRole::Worker),
+        ] {
+            let cfg: ServeConfig = toml::from_str(&format!("[server]\nrole = \"{s}\"\n")).unwrap();
+            assert_eq!(cfg.server.role, r);
+        }
+    }
+
+    /// 未知取值 serde 层直接拒绝（沿 RerankContext 先例，不静默回退）。
+    #[test]
+    fn server_role_unknown_rejected() {
+        let r: Result<ServeConfig, _> = toml::from_str("[server]\nrole = \"standby\"\n");
+        assert!(r.is_err());
+    }
+
+    /// 调度器归属：all/worker 持调度，api 不持。
+    #[test]
+    fn server_role_runs_schedulers_matrix() {
+        assert!(ServerRole::All.runs_schedulers());
+        assert!(ServerRole::Worker.runs_schedulers());
+        assert!(!ServerRole::Api.runs_schedulers());
+    }
+
+    /// env 覆盖优先级 env > toml（spec §1）；非法值明确报错；None/空串不覆盖。
+    #[test]
+    fn apply_role_env_override_matrix() {
+        let mut cfg = ServeConfig::default();
+        apply_role_env_override(&mut cfg, Some("api")).unwrap();
+        assert_eq!(cfg.server.role, ServerRole::Api);
+        // env > toml：toml 已写 worker，env api 覆盖之
+        let mut cfg: ServeConfig = toml::from_str("[server]\nrole = \"worker\"\n").unwrap();
+        apply_role_env_override(&mut cfg, Some("api")).unwrap();
+        assert_eq!(cfg.server.role, ServerRole::Api);
+        // None / 空串：不覆盖
+        let mut cfg: ServeConfig = toml::from_str("[server]\nrole = \"worker\"\n").unwrap();
+        apply_role_env_override(&mut cfg, None).unwrap();
+        apply_role_env_override(&mut cfg, Some("")).unwrap();
+        assert_eq!(cfg.server.role, ServerRole::Worker);
+        // 非法值
+        let mut cfg = ServeConfig::default();
+        assert!(apply_role_env_override(&mut cfg, Some("nope")).is_err());
+    }
+
+    /// M49(spec §3)：集群角色仅 PG；api 禁 tantivy(本地索引多副本漂移)。
+    #[test]
+    fn validate_cluster_role_rejects_sqlite_cluster_roles() {
+        for role in ["api", "worker"] {
+            let cfg: ServeConfig = toml::from_str(&format!(
+                "[server]\nrole = \"{role}\"\n[storage]\nbackend = \"sqlite\"\n"
+            ))
+            .unwrap();
+            let err = validate_cluster_role(&cfg, None).unwrap_err();
+            assert!(err.to_string().contains("仅支持"), "文案应明示仅 PG:{err}");
+        }
+        // all + sqlite:合法(现状)
+        let cfg: ServeConfig = toml::from_str("[storage]\nbackend = \"sqlite\"\n").unwrap();
+        assert!(validate_cluster_role(&cfg, None).is_ok());
+    }
+
+    #[test]
+    fn validate_cluster_role_rejects_api_tantivy() {
+        let cfg: ServeConfig = toml::from_str(
+            "[server]\nrole = \"api\"\n[storage]\nbackend = \"postgres\"\n\
+             [storage.postgres]\ndsn = \"postgresql://x/y\"\nbm25_backend = \"tantivy\"\n",
+        )
+        .unwrap();
+        let bm25 = lingtai_core::pg::Bm25Backend::parse("tantivy").unwrap();
+        let err = validate_cluster_role(&cfg, Some(bm25)).unwrap_err();
+        assert!(
+            err.to_string().contains("pg_search"),
+            "文案应指路 pg_search:{err}"
+        );
+        // worker + tantivy:合法(单例本地索引 = 现行为)
+        let cfg: ServeConfig = toml::from_str(
+            "[server]\nrole = \"worker\"\n[storage]\nbackend = \"postgres\"\n\
+             [storage.postgres]\ndsn = \"postgresql://x/y\"\nbm25_backend = \"tantivy\"\n",
+        )
+        .unwrap();
+        assert!(validate_cluster_role(&cfg, Some(bm25)).is_ok());
     }
 
     /// 未知 bm25_backend → 工厂启动报错（不静默回退；dsn 给假值即可——
@@ -2905,12 +3130,17 @@ mod tests {
     }
 
     /// M20 守卫日志行内容锁定：字面量断言（非同源 format! 重放）——
-    /// core 换 key 而忘改文案/反之，此测试即红。
+    /// core 换 key 而忘改文案/反之，此测试即红。M49：行附 role
+    /// （spec §2 持锁角色 = 调度器持有者，worker/all 可辨）。
     #[test]
     fn guard_lock_line_locks_key_hex() {
         assert_eq!(
-            guard_lock_line(),
-            "advisory lock acquired (key 0x4c494e4754410014)"
+            guard_lock_line(ServerRole::All),
+            "advisory lock acquired (key 0x4c494e4754410014, role=all)"
+        );
+        assert_eq!(
+            guard_lock_line(ServerRole::Worker),
+            "advisory lock acquired (key 0x4c494e4754410014, role=worker)"
         );
     }
 

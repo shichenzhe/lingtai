@@ -24,7 +24,7 @@
 
 - 里程碑验收（端到端锁行为，冻结规约条款本体见 [frozen-contracts.md](frozen-contracts.md)）：**活跃验收面收口至 accept-m3 单脚本 + 公共骨架 lib.sh；archive/ 下归档 11 个验收脚本 + cleanup-tmp.sh（两轮脚本精简裁定，2026-11-25）**。
 - **活跃面**——`scripts/accept-m3.sh`（双后端存储抽象 serve 端到端，挂 `LINGTAI_ACCEPT_PG_DSN` 指向 15436，段 B 含灾备冒烟——PG serve 面是 cargo e2e 唯一补不上的缺口：cargo 的 serve e2e 全是 sqlite、`dual_tests` 只到 store 层）+ 公共骨架 `scripts/lib.sh`（free_port/wait_http/wait_for/hash16/urlencode/fetch/pass/fail；超时次数经 `WAIT_HTTP_TRIES`/`WAIT_FOR_TRIES` 调，调用点零改动）+ `test-all.sh`（全量四段）+ `devlog-bootstrap.sh`（自举链）。
-- **归档面**——`scripts/archive/` 下 11 个验收脚本（accept-m1〔基线契约，永冻结身份保留〕/m2/m5/m7/m8/m9/m30/m31/m32/m44/m46——内容零改动，头部有精简裁定标记，复跑直接 bash 路径）与 cleanup-tmp.sh（残留清理）。归档面的 cargo 覆盖：dream 十 pass 专测 13 文件、mcp wire 三件（direct/rest/smoke_stdio）、`tests/{handoffs,project_team}.rs`、cli real-serve e2e（auth_tests/doctor/embed/pull/watch/local 系列）；**已知缺口** = 全链串联视角（真 serve+调度器+stub LLM 的 bash 端到端，如 /review 观测 e2e、管理面 UI）退出日常验证面——见 frozen-contracts.md 条款 1 脚本精简条。
+- **归档面**——`scripts/archive/` 下 11 个验收脚本（accept-m1〔基线契约，永冻结身份保留〕/m2/m5/m7/m8/m9/m30/m31/m32/m44/m46——内容零改动，头部有精简裁定标记，复跑直接 bash 路径）与 cleanup-tmp.sh（残留清理）。归档面的 cargo 覆盖：dream 十 pass 专测 13 文件、mcp wire 三件（direct/rest/smoke_stdio）、`tests/{handoffs,project_team}.rs`、cli real-serve e2e（auth_tests/doctor/embed/pull/watch/local 系列；M49 新增 `bin_e2e.rs` 集群双进程用例 `cluster_roles_two_process_e2e`——同库 api+worker：并存、api 写入落库、第二 worker fail-fast、worker 停后 api 独立存活；依赖 PG 容器，容器未起 skip-warn 降级）；**已知缺口** = 全链串联视角（真 serve+调度器+stub LLM 的 bash 端到端，如 /review 观测 e2e、管理面 UI）退出日常验证面——见 frozen-contracts.md 条款 1 脚本精简条。
 
 ## 4. 测试容器矩阵与环境陷阱
 

@@ -6,7 +6,7 @@ English | [简体中文](integrations.zh-CN.md)
 
 ## 1. watch sync
 
-- **watch**: scheduled pull (`/api/memories?status=active`, paginated) + push (upsert-by-source, mtime arbitration: server newer → skip with `skipped_stale`); **initial alignment is pull-then-push** (prevents an older local copy from overwriting a newer server state); auto-memory directory file events trigger push with debounce / pull on a timer; **deletes do not propagate** (Remove events are skipped — file deletion only ever happens locally). When a require_approval hit occurs, push lands as pending (write governance: see [architecture.md](architecture.md)). When `shared_cache_dir` is configured, the OKF shared tree is refreshed along the way.
+- **watch**: scheduled pull (`/api/memories?status=active`, paginated) + push (upsert-by-source, mtime arbitration: server newer → skip with `skipped_stale`); **initial alignment is pull-then-push** (prevents an older local copy from overwriting a newer server state); auto-memory directory file events trigger push with debounce / pull on a timer; **deletes do not propagate** (Remove events are skipped — file deletion only ever happens locally). When a require_approval hit occurs, push lands as pending (write governance: see [architecture.md](architecture.md)). When `shared_cache_dir` is configured, the OKF shared tree is refreshed along the way. In a cluster deployment ([deployment.md](deployment.md) §7 Topology C) the member-side `server_url` / `LINGTAI_URL` simply points at the nginx load-balancer address — watch and the `lingtai local` gateway work unchanged.
 
 ## 2. Offline shared cache (`lingtai pull`)
 

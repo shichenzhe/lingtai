@@ -446,7 +446,9 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
 /// schema_migrations 逐版推进）；PgPool 天然 Clone/共享，连接由池管理。
 /// M20：connect 成功同时取 session 级 advisory lock（serve 单写者守卫，
 /// 见 [`SERVE_GUARD_ADVISORY_KEY`]）——锁绑下方专用守卫连接，随句柄
-/// 生命周期存续。
+/// 生命周期存续。M49（spec §2）：守卫语义降位为「一库一调度器持有者」
+/// （role = all/worker）；unguarded 入口
+/// （[`PgStore::connect_with_pool_unguarded`]）跳过取锁段（api 副本）。
 #[derive(Clone)]
 pub struct PgStore {
     pool: PgPool,
@@ -461,8 +463,10 @@ pub struct PgStore {
     /// UNLOCK，全靠 session 生命周期）。M25：内裹 tokio Mutex——探活
     /// 周期任务经 `&mut *guard` 独占借用同连接跑自检（业务路径零触碰，
     /// 探活自身经 interval 天然串行；connect 时一次性取锁与首拍探针同
-    /// 一互斥面）。
-    _guard: Arc<tokio::sync::Mutex<PoolConnection<Postgres>>>,
+    /// 一互斥面）。M49（spec §2）：`Option` 化——None = 不持锁形态
+    /// （api 角色 / 测试用，经 [`PgStore::connect_with_pool_unguarded`]
+    /// 进入），守卫连接与锁的绑定语义不变。
+    _guard: Option<Arc<tokio::sync::Mutex<PoolConnection<Postgres>>>>,
     /// 原始 DSN（pg_dump 快照用）。
     dsn: String,
     /// 向量维度（R-M3-6：connect 固定，v4 建表透传，upsert 校验）。
@@ -492,13 +496,41 @@ impl PgStore {
     /// pool 语义恒占 1 条，0/1 连接池无法服务任何业务查询）与 BM25 通道
     /// （M16：serve 的 `[storage.postgres] bm25_backend` 接线）。
     ///
-    /// M20 语义新增：成功返回 = 已取得 serve 单写者 session advisory
-    /// lock（先自愈后锁，R-M20-1）；锁被占 → Err（fail-fast，R-M20-2）。
+    /// M20 语义：成功返回 = 已取得 serve 单写者 session advisory lock
+    /// （先自愈后锁，R-M20-1）；锁被占 → Err（fail-fast，R-M20-2）。
+    /// M49 起守卫语义 = 「一库一调度器持有者」（role = all/worker）：
+    /// 第二持锁实例 fail-fast 照旧（M20）；api 副本走
+    /// [`PgStore::connect_with_pool_unguarded`]。
     pub async fn connect_with_pool(
         dsn: &str,
         dims: usize,
         max_pool: u32,
         bm25: Bm25Backend,
+    ) -> anyhow::Result<PgStore> {
+        Self::connect_with_pool_inner(dsn, dims, max_pool, bm25, true).await
+    }
+
+    /// M49（spec §2）：unguarded 形态——跳过 advisory lock 取锁段，其余
+    /// 路径（pg_search 代际门 / migrate / v9 自愈）与
+    /// [`PgStore::connect_with_pool`] 逐字节一致。serve `role = "api"`
+    /// 副本走此入口：不持锁不占守卫连接，同库可与 worker 并存。
+    pub async fn connect_with_pool_unguarded(
+        dsn: &str,
+        dims: usize,
+        max_pool: u32,
+        bm25: Bm25Backend,
+    ) -> anyhow::Result<PgStore> {
+        Self::connect_with_pool_inner(dsn, dims, max_pool, bm25, false).await
+    }
+
+    /// connect 族公共主体（M49：`take_guard` 只分岔守卫段——false 时
+    /// 跳过取锁段不占守卫连接，其余路径与 guarded 逐字节一致）。
+    async fn connect_with_pool_inner(
+        dsn: &str,
+        dims: usize,
+        max_pool: u32,
+        bm25: Bm25Backend,
+        take_guard: bool,
     ) -> anyhow::Result<PgStore> {
         anyhow::ensure!(
             (1..=16000).contains(&dims),
@@ -559,57 +591,70 @@ impl PgStore {
         // 从池取专用守卫连接执行 session 级 `pg_try_advisory_lock`。
         // 锁与守卫连接绑定（长持不借还，见结构体 guard 字段注记）；
         // false → fail-fast 明确报错（R-M20-2：不重试不自旋不静默）。
-        let mut guard = pool
-            .acquire()
-            .await
-            .context("acquire serve guard connection (M20)")?;
-        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-            .bind(SERVE_GUARD_ADVISORY_KEY)
-            .fetch_one(&mut *guard)
-            .await
-            .context("pg_try_advisory_lock 执行失败（M20 serve 守卫）")?;
-        if !locked {
-            // 持锁方诊断（best-effort）：pg_stat_activity 可见性受角色权限
-            // 限制，取不到不影响主错误文案（明确报错铁则优先）
-            let holders = sqlx::query(
-                "SELECT a.pid, coalesce(a.client_addr::text, '?') \
-                 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
-                 WHERE l.locktype = 'advisory' AND l.objsubid = 1 \
-                   AND (l.classid::bigint << 32 | l.objid::bigint) = $1",
-            )
-            .bind(SERVE_GUARD_ADVISORY_KEY)
-            .fetch_all(&mut *guard)
-            .await
-            .ok()
-            .map(|rows| {
-                rows.iter()
-                    .map(|r| {
-                        // pg_locks.pid / pg_stat_activity.pid 列类型为 int4
-                        // （i32）：以 i64 解码必失败被 unwrap_or 吞成 0，诊断
-                        // 恒失真——回归锁见守卫测试的 pid 非 0 断言
-                        let pid: i32 = r.try_get(0).unwrap_or(0);
-                        let addr: String = r.try_get(1).unwrap_or_else(|_| "?".into());
-                        format!("pid {pid}@{addr}")
-                    })
-                    .collect::<Vec<_>>()
-                    .join("，")
-            })
-            .unwrap_or_default();
-            let diag = if holders.is_empty() {
-                String::new()
-            } else {
-                format!("；持锁会话 {holders}")
-            };
-            anyhow::bail!(
-                "serve 单写者守卫失败（M20）：session advisory lock \
-                 {SERVE_GUARD_ADVISORY_KEY:#x} 被占——另一 serve 实例已持有此库；\
-                 如确需多实例，请各自使用独立 PG 库{diag}（R-M20-2：明确报错，\
-                 不重试不自旋）"
-            );
-        }
+        // M49（spec §2）：`take_guard = false`（api 角色经
+        // [`PgStore::connect_with_pool_unguarded`] 进入）整体跳过本段
+        // ——不取锁不占守卫连接，同库可与持锁调度器并存。
+        let guard = if take_guard {
+            let mut guard = pool
+                .acquire()
+                .await
+                .context("acquire serve guard connection (M20)")?;
+            let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+                .bind(SERVE_GUARD_ADVISORY_KEY)
+                .fetch_one(&mut *guard)
+                .await
+                .context("pg_try_advisory_lock 执行失败（M20 serve 守卫）")?;
+            if !locked {
+                // 持锁方诊断（best-effort）：pg_stat_activity 可见性受角色权限
+                // 限制，取不到不影响主错误文案（明确报错铁则优先）。
+                // 库过滤（a.datname）：pg_locks 实例级视图，单容器三库矩阵
+                // 下它库同键守卫行同样可见——不过滤会把非阻塞方的它库
+                // 持锁会话误列进诊断文案。
+                let holders = sqlx::query(
+                    "SELECT a.pid, coalesce(a.client_addr::text, '?') \
+                     FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+                     WHERE l.locktype = 'advisory' AND l.objsubid = 1 \
+                   AND (l.classid::bigint << 32 | l.objid::bigint) = $1 \
+                   AND a.datname = current_database()",
+                )
+                .bind(SERVE_GUARD_ADVISORY_KEY)
+                .fetch_all(&mut *guard)
+                .await
+                .ok()
+                .map(|rows| {
+                    rows.iter()
+                        .map(|r| {
+                            // pg_locks.pid / pg_stat_activity.pid 列类型为 int4
+                            // （i32）：以 i64 解码必失败被 unwrap_or 吞成 0，诊断
+                            // 恒失真——回归锁见守卫测试的 pid 非 0 断言
+                            let pid: i32 = r.try_get(0).unwrap_or(0);
+                            let addr: String = r.try_get(1).unwrap_or_else(|_| "?".into());
+                            format!("pid {pid}@{addr}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("，")
+                })
+                .unwrap_or_default();
+                let diag = if holders.is_empty() {
+                    String::new()
+                } else {
+                    format!("；持锁会话 {holders}")
+                };
+                anyhow::bail!(
+                    "serve 单写者守卫失败（M20；M49 起语义 = 一库一调度器持有者）：\
+                     session advisory lock {SERVE_GUARD_ADVISORY_KEY:#x} 被占——另一\
+                     调度器持有者（server.role = all/worker）已持有此库；api 副本\
+                     不持锁可并存（server.role = \"api\"），如确需多调度器实例，\
+                     请各自使用独立 PG 库{diag}（R-M20-2：明确报错，不重试不自旋）"
+                );
+            }
+            Some(Arc::new(tokio::sync::Mutex::new(guard)))
+        } else {
+            None
+        };
         Ok(PgStore {
             pool,
-            _guard: Arc::new(tokio::sync::Mutex::new(guard)),
+            _guard: guard,
             dsn: dsn.to_string(),
             dims,
             bm25,
@@ -622,8 +667,9 @@ impl PgStore {
     /// 同连接探活才能发现 TCP 半开，借池连接探活测的是别的连接）跑锁
     /// 持有自检（M20 持锁诊断同款探针谓词）：
     /// `SELECT 1 FROM pg_locks WHERE locktype='advisory' AND objsubid=1
-    /// AND (classid::bigint<<32|objid::bigint)=$1`——既探活又验证锁还在
-    /// （连接活但锁被清的极端态同覆盖）。探针查询以
+    /// AND (classid::bigint<<32|objid::bigint)=$1 AND 库过滤`——既探活又
+    /// 验证锁还在（连接活但锁被清的极端态同覆盖；库过滤防它库同键行
+    /// 遮蔽失锁判定——pg_locks 实例级视图）。探针查询以
     /// `tokio::time::timeout` 10s 封顶（T1 评审 Minor-1）：黑洞分区
     /// （包静默丢弃无 RST/FIN）下查询永不返回——超时 = 失败，与查询
     /// Err 同路交 `on_fail`，fail-closed 不被挂起。查询 Err、超时
@@ -635,8 +681,10 @@ impl PgStore {
     ///
     /// 周期用 `tokio::time::interval`（首拍立即——启动即验一次接线，
     /// 此后每 `secs` 一拍）；`secs = 0` → 不 spawn（serve
-    /// `guard_probe_secs` 逃生舱，回 M20 行为），返回 `None`。返回
-    /// `JoinHandle` 供测试 `abort` 自理生命周期（生产忽略——任务随
+    /// `guard_probe_secs` 逃生舱，回 M20 行为），返回 `None`。M49
+    /// （spec §2）：`_guard == None`（unguarded 形态）同样直接返回
+    /// `None`——不持锁无守卫可探（防御性；serve 层已按角色条件调用）。
+    /// 返回 `JoinHandle` 供测试 `abort` 自理生命周期（生产忽略——任务随
     /// 进程存续；serve 持句柄 drop 不取消 detached 任务）。
     pub fn spawn_guard_probe(
         &self,
@@ -646,7 +694,11 @@ impl PgStore {
         if secs == 0 {
             return None;
         }
-        let guard = Arc::clone(&self._guard);
+        let Some(guard) = self._guard.clone() else {
+            // M49：不持锁形态（api 角色）无守卫可探——不 spawn
+            // （防御性；serve 层已按角色条件调用）
+            return None;
+        };
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(u64::from(secs)));
         Some(tokio::spawn(async move {
             loop {
@@ -666,7 +718,9 @@ impl PgStore {
                         sqlx::query_scalar::<_, i32>(
                             "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
                              AND objsubid = 1 \
-                             AND (classid::bigint << 32 | objid::bigint) = $1",
+                             AND (classid::bigint << 32 | objid::bigint) = $1 \
+                             AND database = (SELECT oid FROM pg_database \
+                                             WHERE datname = current_database())",
                         )
                         .bind(SERVE_GUARD_ADVISORY_KEY)
                         // 双解引用：MutexGuard → PoolConnection →（DerefMut）
@@ -9596,10 +9650,16 @@ mod dual_tests {
         s.truncate_for_test().await.unwrap();
 
         // 前置实证：connect 成功 = 守卫 session 真持锁（pg_locks 可见，
-        // i64 单参形态 classid:objid = key 高 32 位:低 32 位、objsubid = 1）
+        // i64 单参形态 classid:objid = key 高 32 位:低 32 位、objsubid = 1）。
+        // 库过滤：pg_locks 为实例级视图——单容器三库矩阵（2026-11-24 起）
+        // 下它库（pgsearch/AGE 夹具，各自独立互斥锁）同键守卫行同样可见，
+        // 不过滤则并行跑用例时计数虚高（held=2 假红）；advisory 行的
+        // database 列 = 取锁会话所在库 OID，按当前库收口。
         let held: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
-             AND objsubid = 1 AND (classid::bigint << 32 | objid::bigint) = $1",
+             AND objsubid = 1 AND (classid::bigint << 32 | objid::bigint) = $1 \
+             AND database = (SELECT oid FROM pg_database \
+                             WHERE datname = current_database())",
         )
         .bind(SERVE_GUARD_ADVISORY_KEY)
         .fetch_one(&s.pool)
@@ -9629,8 +9689,12 @@ mod dual_tests {
             "应含守卫 key 十六进制 {SERVE_GUARD_ADVISORY_KEY:#x}：{msg}"
         );
         assert!(
-            msg.contains("另一 serve 实例已持有此库"),
-            "应说明锁被另一实例持有：{msg}"
+            msg.contains("另一调度器持有者"),
+            "应说明锁被另一调度器持有者持有（M49 降位语义）：{msg}"
+        );
+        assert!(
+            msg.contains("api 副本"),
+            "应说明 api 副本不持锁可并存（M49）：{msg}"
         );
         assert!(msg.contains("独立"), "应给多实例独立库指引：{msg}");
         // 持锁诊断回归锁：诊断在场时 pid 必为真实非 0 值（pg_locks.pid 列
@@ -9686,6 +9750,33 @@ mod dual_tests {
         drop(s3);
     }
 
+    /// M49（spec §2）：unguarded 连接不取守卫——同库可并存多个 unguarded
+    /// 句柄，且不阻碍后续 guarded 连接取锁；guarded 第二实例照旧 fail-fast
+    /// （M20 语义降位为「一库一调度器持有者」而非「一库一 serve」）。
+    #[tokio::test]
+    async fn pg_unguarded_connect_skips_advisory_lock() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，unguarded 用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let a = PgStore::connect_with_pool_unguarded(&dsn, 2, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        let b = PgStore::connect_with_pool_unguarded(&dsn, 2, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        // 两路 unguarded 并存后 guarded 仍可取锁（unguarded 不持锁
+        // 不占守卫连接——「不阻碍」实证）
+        let g = PgStore::connect_with_pool(&dsn, 2, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        // guarded 仍互斥：第二个 guarded 失败（既有 M20 行为不回归）
+        let g2 = PgStore::connect_with_pool(&dsn, 2, 2, Bm25Backend::Tantivy).await;
+        assert!(g2.is_err(), "第二 guarded 必须 fail-fast（M20 不回归）");
+        drop((a, b, g));
+    }
+
     // ---- M25（spec §12.21）：守卫连接 split-brain 探活 ----
 
     /// 探活失败回调的测试收集形态（R-M25-3：生产闭包 error! + exit(1)
@@ -9701,12 +9792,13 @@ mod dual_tests {
     }
 
     /// 守卫会话 pid（经池连接查 pg_locks×pg_stat_activity——M20 持锁
-    /// 诊断 SQL 同款谓词；pid 列 int4）。
+    /// 诊断 SQL 同款谓词 + 库过滤；pid 列 int4）。
     async fn guard_pid(s: &PgStore) -> i32 {
         sqlx::query_scalar(
             "SELECT a.pid FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
              WHERE l.locktype = 'advisory' AND l.objsubid = 1 \
-             AND (l.classid::bigint << 32 | l.objid::bigint) = $1",
+             AND (l.classid::bigint << 32 | l.objid::bigint) = $1 \
+             AND a.datname = current_database()",
         )
         .bind(SERVE_GUARD_ADVISORY_KEY)
         .fetch_one(&s.pool)
@@ -9825,7 +9917,12 @@ mod dual_tests {
         {
             // 独占借用守卫连接（探活任务的同一把锁——interval 拍间空闲，
             // 借用零竞争）：同会话解锁，构造连接活/锁无
-            let mut guard = s._guard.lock().await;
+            let mut guard = s
+                ._guard
+                .as_ref()
+                .expect("guarded connect 应持守卫（本用例前置）")
+                .lock()
+                .await;
             let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
                 .bind(SERVE_GUARD_ADVISORY_KEY)
                 .fetch_one(&mut **guard)
@@ -10416,7 +10513,7 @@ mod dual_tests {
         // fake 不 connect，守卫语义不参与本用例）
         let fake = PgStore {
             pool: s.pool.clone(),
-            _guard: Arc::clone(&s._guard),
+            _guard: s._guard.clone(),
             dsn: "postgres://lingtai:hunter2-secret@127.0.0.1:15432/lingtai_test".to_string(),
             dims: 2,
             bm25: Bm25Backend::Tantivy,

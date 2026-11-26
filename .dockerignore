@@ -1,0 +1,4 @@
+target/
+.git/
+data/
+environments/pg17-all/build/

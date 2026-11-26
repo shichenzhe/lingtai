@@ -61,7 +61,9 @@ lingtai/
 │   │                    #   工具五件套 mem_search/mem_get/mem_add/mem_capture/mem_source
 │   ├── lingtai-serve    # axum：REST + /mcp streamable-http + 零 JS UI + auth +
 │   │                    #   备份调度 + dream_sched（十 pass）/ ingest_sched（增量采集）
-│   │                    #   + governance + l0
+│   │                    #   + governance + l0；集群角色分派：role=api 无状态副本
+│   │                    #   ×N + worker 调度器持有者（守卫降位「一库一调度器
+│   │                    #   持有者」，api 不持锁可与持锁 worker 并存）
 │   └── lingtai-cli      # lingtai 二进制（17 顶层子命令 + config 3 子命令）
 ├── integrations/claude-code/   # hooks：session-start / session-end / precompact
 │                               #   + settings.example.json + CLAUDE-memory.md
