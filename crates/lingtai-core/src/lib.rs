@@ -7205,6 +7205,14 @@ mod hybrid_tests {
         async fn get_memory_quiet(&self, id: &str) -> anyhow::Result<Option<Memory>> {
             crate::backend::StoreBackend::get_memory_quiet(self.inner.as_ref(), id).await
         }
+        // M57 as-of 历史读（trait 义务——纯转发，毒针面只覆盖 touch/list）
+        async fn get_memory_as_of(
+            &self,
+            id: &str,
+            at: &str,
+        ) -> anyhow::Result<Option<(Memory, Option<i64>)>> {
+            crate::backend::StoreBackend::get_memory_as_of(self.inner.as_ref(), id, at).await
+        }
         async fn update_memory(
             &self,
             id: &str,

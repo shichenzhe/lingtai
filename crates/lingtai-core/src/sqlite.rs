@@ -25,10 +25,10 @@ use crate::backend::{
     AclRow, Edge, Entity, GenCacheRow, NewEdge, ProjectTeamRow, Relation, ReplaceKind, Role,
     ScopeMetaRow, ScopeSel, ScopeView, StatsCounts, StoreBackend, TeamMemberRow, TimeRange,
     TokenRecord, TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow,
-    Visibility, canonical_edge, ensure_acl_input, ensure_edge_hops, ensure_edge_input,
-    ensure_edge_scopes, ensure_entity_input, ensure_handoff_input, ensure_relation_input,
-    ensure_relation_scopes, ensure_scope_input, ensure_user_exists, escape_like,
-    normalize_entity_name, valid_username_shape,
+    Visibility, canonical_edge, ensure_acl_input, ensure_asof_input, ensure_edge_hops,
+    ensure_edge_input, ensure_edge_scopes, ensure_entity_input, ensure_handoff_input,
+    ensure_relation_input, ensure_relation_scopes, ensure_scope_input, ensure_user_exists,
+    escape_like, normalize_entity_name, valid_username_shape,
 };
 use crate::model::{
     CoreError, DEPRECATE_PROPOSAL_POINTER_PREFIX, EDIT_PROPOSAL_POINTER_PREFIX, HandoffRecord,
@@ -1265,6 +1265,47 @@ impl SqliteStore {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// （M57 Part B）as-of 历史读（sync 内核）：`SELECT snapshot, at,
+    /// version_no` 按 version_no 升序取链，第一条 `at > T` 的快照直取
+    /// （严格大于：T == at(vK) → v_{K+1}；T < at(v1) → v1 初态）；全部
+    /// `at <= T`（或空链）→ 当前行。RFC3339 纳秒定宽串：字典序 = 时间序
+    /// （[`now_rfc3339`] 同口径），免解析。quiet 纪律：当前行路径内联
+    /// [`SqliteStore::get_memory_quiet`] 的同款 SELECT（连接锁已持有，
+    /// 不自调 async 包装口——`list_versions` 同款锁纪律）。
+    pub(crate) fn get_memory_as_of(
+        &self,
+        id: &str,
+        at: &str,
+    ) -> anyhow::Result<Option<(Memory, Option<i64>)>> {
+        ensure_asof_input(id, at)?;
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT snapshot, at, version_no FROM memory_versions
+             WHERE memory_id = ?1 ORDER BY version_no ASC",
+        )?;
+        let rows: Vec<(String, String, i64)> = {
+            let mapped = stmt.query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        drop(stmt);
+        // version_no 升序扫描，命中即最老合格快照（快照 N = 第 N 次变更前
+        // 状态——at(vK) 时刻的第 K 次变更已发生，故取 v_{K+1}）
+        for (snap, snap_at, version_no) in &rows {
+            if snap_at.as_str() > at {
+                return parse_snapshot_full(snap).map(|m| Some((m, Some(*version_no))));
+            }
+        }
+        // 全部快照 at <= T（或空链）→ 当前行（quiet：内联同款 SELECT）
+        conn.query_row(
+            &format!("SELECT {MEMORY_COLS} FROM memories WHERE id = ?1"),
+            params![id],
+            row_to_memory,
+        )
+        .optional()
+        .map_err(Into::into)
+        .map(|m| m.map(|mem| (mem, None)))
     }
 
     /// 回滚到指定版本：同一事务内先把当前行快照入版本链（version_no 续增，
@@ -3601,6 +3642,19 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.get_memory_quiet(&id)).await
     }
 
+    /// （M57 Part B）as-of 历史读（trait 面）：转发同步实现
+    /// [`SqliteStore::get_memory_as_of`]（含当前行 quiet 语义契约）。
+    async fn get_memory_as_of(
+        &self,
+        id: &str,
+        at: &str,
+    ) -> anyhow::Result<Option<(Memory, Option<i64>)>> {
+        let store = self.clone();
+        let id = id.to_string();
+        let at = at.to_string();
+        on_blocking_pool(move || store.get_memory_as_of(&id, &at)).await
+    }
+
     async fn touch_accessed(&self, ids: &[String]) -> anyhow::Result<()> {
         let store = self.clone();
         let ids = ids.to_vec();
@@ -4626,6 +4680,53 @@ pub(crate) struct SnapshotRow {
     pub(crate) tags: Vec<String>,
     pub(crate) sources: Vec<String>,
     pub(crate) created_at: String,
+}
+
+/// [`memory_snapshot_json`] 产物的全量读取（M57 as-of 读用）：rollback 的
+/// [`SnapshotRow`] 只取 9 字段（id/modified_at/last_accessed_at 不参与
+/// 覆盖），as-of 需 12 键全行——独立全解析。必填键缺失或类型不符 →
+/// `Invalid`（防脏数据静默成空行）；title / last_accessed_at 为可空键
+/// （null 容忍 → None）；tags / sources 缺席容忍为空 Vec。type/status 走
+/// `from_str`（坏枚举串 → Invalid）。pub(crate)：pg.rs 复用——跨后端
+/// 逐字一致惯例。
+pub(crate) fn parse_snapshot_full(s: &str) -> anyhow::Result<Memory> {
+    let v: serde_json::Value = serde_json::from_str(s).with_context(|| "快照 JSON 解析失败")?;
+    let req = |k: &str| -> anyhow::Result<&str> {
+        v.get(k).and_then(serde_json::Value::as_str).ok_or_else(|| {
+            anyhow::Error::new(CoreError::Invalid(format!("快照缺必填键或非字符串：`{k}`")))
+        })
+    };
+    Ok(Memory {
+        id: req("id")?.to_string(),
+        type_: MemoryType::from_str(req("type")?)?,
+        scope: req("scope")?.to_string(),
+        title: v
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        body: req("body")?.to_string(),
+        confidence: v
+            .get("confidence")
+            .and_then(serde_json::Value::as_f64)
+            .ok_or_else(|| {
+                anyhow::Error::new(CoreError::Invalid(
+                    "快照缺必填键或非数值：`confidence`".to_string(),
+                ))
+            })?,
+        status: MemoryStatus::from_str(req("status")?)?,
+        tags: serde_json::from_value(v.get("tags").cloned().unwrap_or(serde_json::Value::Null))
+            .unwrap_or_default(),
+        sources: serde_json::from_value(
+            v.get("sources").cloned().unwrap_or(serde_json::Value::Null),
+        )
+        .unwrap_or_default(),
+        created_at: req("created_at")?.to_string(),
+        modified_at: req("modified_at")?.to_string(),
+        last_accessed_at: v
+            .get("last_accessed_at")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+    })
 }
 
 /// 行 → Memory（tags/sources 列为 JSON 字符串；type/status 坏值映射为 CoreError::Invalid）。
@@ -7491,6 +7592,202 @@ mod tests {
         );
         // 未知 id：quiet 同 get 语义 None
         assert!(s.get_memory_quiet("nope").unwrap().is_none());
+    }
+
+    /// （M57 Part B）`get_memory_as_of` 定界与边界：夹具 add → update 改
+    /// body → set_status 归档 → 稳态 update（archived→archived 放行），白盒
+    /// 把三条快照的 at 回拨到定宽串定值——区间语义（快照 N = 第 N 次变更
+    /// 前状态：`at(vK) <= T < at(vK+1)` → v_{K+1} 快照）/ 边界（T ==
+    /// at(vK) 原串 → 严格大于 → v_{K+1}）/ version_no 配对 / quiet /
+    /// 未知与空入参 / rollback 追加快照不打扰旧区间，逐项锁死。
+    #[test]
+    fn get_memory_as_of_intervals_and_boundaries() {
+        let s = tmp_store();
+        let m = s.add_memory(&nm("body-v1")).unwrap();
+        let m2 = s
+            .update_memory(&m.id, &nm("body-v2"), "human:hjx", "第一次改写")
+            .unwrap();
+        let m3 = s
+            .set_status(&m.id, MemoryStatus::Archived, "human:hjx", "归档")
+            .unwrap();
+        let mut u4 = nm("body-v4");
+        u4.status = MemoryStatus::Archived; // 稳态保持：archived→archived 放行
+        let m4 = s
+            .update_memory(&m.id, &u4, "human:hjx", "归档后修正")
+            .unwrap();
+
+        // 白盒回拨三条快照 at 到定值（区间边界确定化；定宽串同长度，
+        // 字典序 = 时间序）
+        let at1 = "2026-03-01T00:00:00.000000010Z";
+        let at2 = "2026-03-01T00:00:00.000000020Z";
+        let at3 = "2026-03-01T00:00:00.000000030Z";
+        {
+            let c = s.inner.conn.lock().unwrap();
+            for (vn, at) in [(1i64, at1), (2, at2), (3, at3)] {
+                c.execute(
+                    "UPDATE memory_versions SET at = ?1 WHERE memory_id = ?2 AND version_no = ?3",
+                    params![at, m.id, vn],
+                )
+                .unwrap();
+            }
+        }
+
+        // 1) T < at(v1) → v1 初态（add 返回原样 12 字段）+ version_no=1
+        let (got, vn) = s
+            .get_memory_as_of(&m.id, "2026-03-01T00:00:00.000000005Z")
+            .unwrap()
+            .unwrap();
+        assert_eq!(vn, Some(1));
+        assert_eq!(got, m, "T < at(v1) 应直取 v1 快照（add 时形态）");
+
+        // 2) at(v1) < T < at(v2) → v2 快照（第一次变更后、第二次前）
+        let (got, vn) = s
+            .get_memory_as_of(&m.id, "2026-03-01T00:00:00.000000015Z")
+            .unwrap()
+            .unwrap();
+        assert_eq!(vn, Some(2));
+        assert_eq!(got, m2, "区间 (at(v1), at(v2)) 应取 v2 快照");
+
+        // 3) at(v2) < T < at(v3) → v3 快照（第二次变更后、第三次前）
+        let (got, vn) = s
+            .get_memory_as_of(&m.id, "2026-03-01T00:00:00.000000025Z")
+            .unwrap()
+            .unwrap();
+        assert_eq!(vn, Some(3));
+        assert_eq!(got, m3, "区间 (at(v2), at(v3)) 应取 v3 快照");
+
+        // 4) T > at(末条) → 当前行（quiet 形态）+ version_no=None
+        let (got, vn) = s
+            .get_memory_as_of(&m.id, "2026-03-01T00:00:00.000000035Z")
+            .unwrap()
+            .unwrap();
+        assert_eq!(vn, None);
+        assert_eq!(got, s.get_memory_quiet(&m.id).unwrap().unwrap());
+        assert_eq!(got, m4);
+
+        // 5) 边界：T == at(vK) 原串 → v_{K+1}（严格大于语义，at 原串回查）
+        let (got, vn) = s.get_memory_as_of(&m.id, at1).unwrap().unwrap();
+        assert_eq!(vn, Some(2), "T == at(v1) → v2 形态");
+        assert_eq!(got, m2);
+        let (got, vn) = s.get_memory_as_of(&m.id, at2).unwrap().unwrap();
+        assert_eq!(vn, Some(3), "T == at(v2) → v3 形态");
+        assert_eq!(got, m3);
+        let (got, vn) = s.get_memory_as_of(&m.id, at3).unwrap().unwrap();
+        assert_eq!(vn, None, "T == at(末条) → 当前行（无 at > T 的快照）");
+        assert_eq!(got, m4);
+
+        // 7) 未知 id → None；空 id / 空 at / 纯空白 → Invalid
+        assert!(s.get_memory_as_of("nope", at1).unwrap().is_none());
+        for (id, at) in [("", at1), (&m.id, ""), ("  ", at1), (&m.id, "  ")] {
+            let err = s.get_memory_as_of(id, at).unwrap_err();
+            assert!(
+                matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+                "空入参应 Invalid（得 {err}）"
+            );
+        }
+
+        // 8) quiet：快照与当前行两路径都不触 last_accessed_at（预置早值比对）
+        {
+            let c = s.inner.conn.lock().unwrap();
+            c.execute(
+                "UPDATE memories SET last_accessed_at = '2020-01-01T00:00:00.000000000Z' \
+                 WHERE id = ?1",
+                params![m.id],
+            )
+            .unwrap();
+        }
+        let _ = s.get_memory_as_of(&m.id, at1).unwrap().unwrap(); // 快照路径
+        let _ = s.get_memory_as_of(&m.id, at3).unwrap().unwrap(); // 当前行路径
+        let q = s.get_memory_quiet(&m.id).unwrap().unwrap();
+        assert_eq!(
+            q.last_accessed_at.as_deref(),
+            Some("2020-01-01T00:00:00.000000000Z"),
+            "as-of 两路径均不得触 last_accessed_at"
+        );
+
+        // 6) rollback 追加快照不打扰旧区间：跨回滚 as-of 正确
+        // （v4 快照 = 回滚前当前行——quiet 步已置 last_accessed_at，以
+        // 回滚前实读行为对照，不以 m4 对照）
+        let pre_rollback = s.get_memory_quiet(&m.id).unwrap().unwrap();
+        let restored = s.rollback_memory(&m.id, 1, "human:hjx").unwrap();
+        assert_eq!(restored.body, "body-v1");
+        let (got, vn) = s
+            .get_memory_as_of(&m.id, "2026-03-01T00:00:00.000000005Z")
+            .unwrap()
+            .unwrap();
+        assert_eq!(vn, Some(1), "回滚后旧区间原样（v1 定界不动）");
+        assert_eq!(got, m);
+        // at(v3) 与 at(v4)=now 之间 → v4 快照（回滚前置态在链）
+        let (got, vn) = s
+            .get_memory_as_of(&m.id, "2026-06-01T00:00:00.000000000Z")
+            .unwrap()
+            .unwrap();
+        assert_eq!(vn, Some(4), "回滚前置态应为 v4 快照");
+        assert_eq!(got, pre_rollback);
+        // T >= at(v4)（远未来）→ 回滚后当前行
+        let (got, vn) = s
+            .get_memory_as_of(&m.id, "2999-01-01T00:00:00.000000000Z")
+            .unwrap()
+            .unwrap();
+        assert_eq!(vn, None);
+        assert_eq!(got.body, "body-v1");
+        assert_eq!(got.status, MemoryStatus::Pending, "回滚还原 v1 状态");
+    }
+
+    /// （M57）`parse_snapshot_full`：`memory_snapshot_json` 产出的 12 键
+    /// JSON → [`Memory`] 全字段往返（type/status 串 → enum；tags/sources
+    /// Vec；可空键 null 容忍）；必填键缺失 / 坏枚举串 → Invalid。
+    #[test]
+    fn parse_snapshot_full_roundtrips_twelve_keys() {
+        let m = Memory {
+            id: "01jtest00000000000000000000".into(),
+            type_: MemoryType::Semantic,
+            scope: "team:eng".into(),
+            title: Some("标题".into()),
+            body: "语义记忆正文".into(),
+            confidence: 0.875,
+            status: MemoryStatus::Active,
+            tags: vec!["a".into(), "b".into()],
+            sources: vec!["lt:t:abc".into()],
+            created_at: "2026-03-01T00:00:00.000000001Z".into(),
+            modified_at: "2026-03-02T00:00:00.000000002Z".into(),
+            last_accessed_at: Some("2026-03-03T00:00:00.000000003Z".into()),
+        };
+        let got = parse_snapshot_full(&memory_snapshot_json(&m).unwrap()).unwrap();
+        assert_eq!(got, m, "12 键全行往返");
+
+        // 可空键 null 容忍（title / last_accessed_at → None）
+        let mut bare = m.clone();
+        bare.title = None;
+        bare.last_accessed_at = None;
+        let got = parse_snapshot_full(&memory_snapshot_json(&bare).unwrap()).unwrap();
+        assert_eq!(got, bare, "可空键 null 容忍");
+
+        // 必填键缺失 → Invalid（防脏数据静默成空行）
+        let raw = memory_snapshot_json(&m).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let mut missing = v.as_object().unwrap().clone();
+        missing.remove("body");
+        let err = parse_snapshot_full(&serde_json::to_string(&missing).unwrap()).unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+            "缺必填键应 Invalid（得 {err}）"
+        );
+        // 坏枚举串 → Invalid（type/status 走 from_str）
+        let mut bad_type = v.as_object().unwrap().clone();
+        bad_type.insert("type".into(), serde_json::json!("nope"));
+        let err = parse_snapshot_full(&serde_json::to_string(&bad_type).unwrap()).unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+            "坏 type 串应 Invalid（得 {err}）"
+        );
+        let mut bad_status = v.as_object().unwrap().clone();
+        bad_status.insert("status".into(), serde_json::json!("nope"));
+        let err = parse_snapshot_full(&serde_json::to_string(&bad_status).unwrap()).unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+            "坏 status 串应 Invalid（得 {err}）"
+        );
     }
 
     #[test]

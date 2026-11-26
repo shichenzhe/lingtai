@@ -860,6 +860,19 @@ pub(crate) fn ensure_entity_input(name: &str, scope: &str) -> Result<(), CoreErr
     Ok(())
 }
 
+/// `get_memory_as_of` 入参校验（M57 Part B，两后端共用等价口径——
+/// [`ensure_scope_input`] 先例）：id 与 at 均非空白。at 的 RFC3339 归一
+/// 在 REST 层做（[`TimeRange::parse_opt`] 的 normalize_bound 口径）——
+/// store 层收已归一定宽串，此处只拒空（空参数严格式与 R-FU-2 同口径）。
+pub(crate) fn ensure_asof_input(id: &str, at: &str) -> Result<(), CoreError> {
+    if id.trim().is_empty() || at.trim().is_empty() {
+        return Err(CoreError::Invalid(
+            "as-of read requires non-empty id and at".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// `insert_relation` 写入入参校验（两后端共用——[`ensure_edge_input`]
 /// 先例）：无自环（src == dst 的自指三元组是抽取伪影，拒绝）、predicate
 /// 非空白（空谓词的三元组无语义）。
@@ -1051,6 +1064,22 @@ pub trait StoreBackend: Send + Sync {
     /// （REST set_status/rollback/versions 的预取不得污染 recency 信号——
     /// `set_status 不触 last_accessed_at` 是检索加权的既有不变量）。
     async fn get_memory_quiet(&self, id: &str) -> anyhow::Result<Option<Memory>>;
+
+    /// （M57 Part B）as-of 历史读：T 时刻的行形态（链上快照按 at 定界
+    /// 直取，不重放）。定界（快照 N 恒为第 N 次变更前状态，rollback 追加
+    /// 不改旧序）：`at >= 末条快照 at` → 当前行（quiet——不触
+    /// `last_accessed_at`）；否则第一条 `at > T` 的快照（严格大于：
+    /// T == at(vK) → v_{K+1} 形态；T < at(v1) → v1 初态），以快照 at 为
+    /// 权威序。返回二元组：快照命中 → `Some((Memory, Some(version_no)))`
+    /// （version_no 供 REST 面 as_of_version 键）；当前行 →
+    /// `Some((Memory, None))`；未知 id → `None`。盲区：confidence 的
+    /// decay 软级直写不进链（R-M7-1）；last_accessed_at 排除出语义
+    /// （快照偶然值如实带回）。
+    async fn get_memory_as_of(
+        &self,
+        id: &str,
+        at: &str,
+    ) -> anyhow::Result<Option<(Memory, Option<i64>)>>;
 
     /// 批量回写 `last_accessed_at = now`（M5-T1：检索命中路径的异步回写，
     /// `UPDATE ... WHERE id IN`；单条读取的刷新仍由 [`StoreBackend::get_memory`]

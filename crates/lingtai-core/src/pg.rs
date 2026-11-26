@@ -41,10 +41,10 @@ use crate::backend::{
     AclRow, Edge, Entity, GenCacheRow, KnnFilter, NewEdge, ProjectTeamRow, Relation, ReplaceKind,
     Role, ScopeMetaRow, ScopeSel, ScopeView, StatsCounts, StoreBackend, TeamMemberRow, TimeRange,
     TokenRecord, TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow,
-    Visibility, canonical_edge, ensure_acl_input, ensure_edge_hops, ensure_edge_input,
-    ensure_edge_scopes, ensure_entity_input, ensure_handoff_input, ensure_relation_input,
-    ensure_relation_scopes, ensure_scope_input, ensure_user_exists, escape_like,
-    normalize_entity_name, valid_username_shape,
+    Visibility, canonical_edge, ensure_acl_input, ensure_asof_input, ensure_edge_hops,
+    ensure_edge_input, ensure_edge_scopes, ensure_entity_input, ensure_handoff_input,
+    ensure_relation_input, ensure_relation_scopes, ensure_scope_input, ensure_user_exists,
+    escape_like, normalize_entity_name, valid_username_shape,
 };
 use crate::index::{MemFilter, SearchHit};
 use crate::model::{
@@ -53,7 +53,9 @@ use crate::model::{
     NewTranscript, ProposalKind, ProposalPatch, TranscriptRecord, is_proposal_memory,
     proposal_kind_of,
 };
-use crate::sqlite::{SnapshotRow, illegal_archived_msg, memory_snapshot_json, new_ulid};
+use crate::sqlite::{
+    SnapshotRow, illegal_archived_msg, memory_snapshot_json, new_ulid, parse_snapshot_full,
+};
 
 /// 当前 schema 版本（`schema_migrations` 最大已应用版本）。v9 为 M16 的
 /// PG 专属 pg_search 索引（SQLite user_version 不经过 9）；v10（M18，
@@ -1672,6 +1674,46 @@ impl StoreBackend for PgStore {
             .await
             .context("fetch memory (quiet)")?;
         row.map(|r| row_to_memory(&r)).transpose()
+    }
+
+    /// （M57 Part B）as-of 历史读（与 sqlite 侧逐语义等价）：快照 at 绑
+    /// `DateTime<Utc>` 原生时刻比较——入参 at 已归一（REST 层
+    /// normalize_bound 口径），sqlx µs 编码对**严格大于**下界是精确口径
+    /// （PG 侧快照 at 恒 µs 对齐：µs 对齐行与 ns 精确比较同判，floor
+    /// 绑定不放松界）。`at > $2 ORDER BY version_no LIMIT 1` 直取第一条
+    /// 合格快照；无合格快照（或空链）→ 当前行（quiet 同款 SELECT）。
+    /// 快照解析复用 [`parse_snapshot_full`]（跨后端逐字一致惯例）。
+    async fn get_memory_as_of(
+        &self,
+        id: &str,
+        at: &str,
+    ) -> anyhow::Result<Option<(Memory, Option<i64>)>> {
+        ensure_asof_input(id, at)?;
+        let t = chrono::DateTime::parse_from_rfc3339(at)
+            .with_context(|| format!("as-of at 参数解析失败：{at}"))?
+            .with_timezone(&Utc);
+        if let Some(r) = sqlx::query(
+            "SELECT snapshot, version_no FROM memory_versions
+             WHERE memory_id = $1 AND at > $2 ORDER BY version_no ASC LIMIT 1",
+        )
+        .bind(id)
+        .bind(t)
+        .fetch_optional(&self.pool)
+        .await
+        .context("fetch as-of version snapshot")?
+        {
+            let snap = r.try_get::<String, _>(0).context("decode as-of snapshot")?;
+            let version_no = r.try_get::<i64, _>(1).context("decode as-of version_no")?;
+            return parse_snapshot_full(&snap).map(|m| Some((m, Some(version_no))));
+        }
+        // 全部快照 at <= T（或空链）→ 当前行（quiet：get_memory_quiet 同款）
+        let row = sqlx::query(&format!("SELECT {MEMORY_COLS} FROM memories WHERE id = $1"))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .context("fetch memory (as-of current)")?;
+        row.map(|r| row_to_memory(&r).map(|m| (m, None)))
+            .transpose()
     }
 
     /// 批量回写 last_accessed_at = now（M5-T1 检索命中路径的异步回写；
@@ -7585,6 +7627,186 @@ mod dual_tests {
             // 回滚到不存在的版本 → NotFound（含版本号）
             let err = b.rollback_memory(&m.id, 99, "human:hjx").await.unwrap_err();
             assert!(err.to_string().contains("99"), "[{name}] {err:#}");
+        }
+    }
+
+    /// （M57 Part B）as-of 历史读双后端等价：夹具同 sqlite 内联款
+    /// （add → update 改 body → set_status 归档 → 稳态 update），黑盒以
+    /// `list_versions` 带回的 at 原串为界（±1ns 派生归一串）——区间语义
+    /// （快照 N = 第 N 次变更前状态：`at(vK) <= T < at(vK+1)` → v_{K+1}
+    /// 快照）/ 边界（T == at(vK) → 严格大于 → v_{K+1}）/ version_no 配对 /
+    /// quiet / 未知与空入参 / rollback 追加快照不打扰旧区间，两后端同判。
+    /// 夹具各变更间小睡 2ms：保证链 at 严格递增（区间界前提，前置断言）。
+    #[tokio::test]
+    async fn get_memory_as_of_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let nap = || async { tokio::time::sleep(std::time::Duration::from_millis(2)).await };
+            let m = b.add_memory(&nm("body-v1")).await.unwrap();
+            nap().await;
+            let m2 = b
+                .update_memory(&m.id, &nm("body-v2"), "human:hjx", "第一次改写")
+                .await
+                .unwrap();
+            nap().await;
+            let m3 = b
+                .set_status(&m.id, MemoryStatus::Archived, "human:hjx", "归档")
+                .await
+                .unwrap();
+            let mut u4 = nm("body-v4");
+            u4.status = MemoryStatus::Archived; // 稳态保持：archived→archived 放行
+            nap().await;
+            let m4 = b
+                .update_memory(&m.id, &u4, "human:hjx", "归档后修正")
+                .await
+                .unwrap();
+
+            let vs = b.list_versions(&m.id).await.unwrap();
+            assert_eq!(vs.len(), 3, "[{name}] 三次变更应落三条快照");
+            let at = |i: usize| vs[i].3.clone();
+            // 前提：链 at 严格递增（夹具小睡保证；塌平则区间界失义）
+            assert!(
+                at(0) < at(1) && at(1) < at(2),
+                "[{name}] 夹具 at 须严格递增：{:?}",
+                [at(0), at(1), at(2)]
+            );
+            // 归一串 ±1ns 派生（与 at 原串同定宽形态）
+            let ns = |s: &str, d: i64| {
+                (DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+                    + chrono::TimeDelta::nanoseconds(d))
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+            };
+
+            // 1) T < at(v1) → v1 初态（add 返回原样 12 字段）+ version_no=1
+            let (got, vn) = b
+                .get_memory_as_of(&m.id, &ns(&at(0), -1))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(vn, Some(1), "[{name}]");
+            assert_eq!(got, m, "[{name}] T < at(v1) 应直取 v1 快照");
+
+            // 2) at(v1) < T < at(v2) → v2 快照（第一次变更后、第二次前）
+            let (got, vn) = b
+                .get_memory_as_of(&m.id, &ns(&at(0), 1))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(vn, Some(2), "[{name}]");
+            assert_eq!(got, m2, "[{name}] 区间 (at(v1), at(v2)) 应取 v2 快照");
+
+            // 3) at(v2) < T < at(v3) → v3 快照（第二次变更后、第三次前）
+            let (got, vn) = b
+                .get_memory_as_of(&m.id, &ns(&at(1), 1))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(vn, Some(3), "[{name}]");
+            assert_eq!(got, m3, "[{name}] 区间 (at(v2), at(v3)) 应取 v3 快照");
+
+            // 4) T > at(末条) → 当前行（quiet 形态）+ version_no=None
+            let (got, vn) = b
+                .get_memory_as_of(&m.id, &ns(&at(2), 1))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(vn, None, "[{name}]");
+            assert_eq!(
+                got,
+                b.get_memory_quiet(&m.id).await.unwrap().unwrap(),
+                "[{name}] 当前行路径 = quiet 形态"
+            );
+            assert_eq!(got, m4, "[{name}]");
+
+            // 5) 边界：T == at(vK) 原串 → v_{K+1}（严格大于语义，at 原串回查）
+            let (got, vn) = b.get_memory_as_of(&m.id, &at(0)).await.unwrap().unwrap();
+            assert_eq!(
+                (vn, got == m2),
+                (Some(2), true),
+                "[{name}] T == at(v1) → v2"
+            );
+            let (got, vn) = b.get_memory_as_of(&m.id, &at(1)).await.unwrap().unwrap();
+            assert_eq!(
+                (vn, got == m3),
+                (Some(3), true),
+                "[{name}] T == at(v2) → v3"
+            );
+            let (got, vn) = b.get_memory_as_of(&m.id, &at(2)).await.unwrap().unwrap();
+            assert_eq!(
+                (vn, got == m4),
+                (None, true),
+                "[{name}] T == at(末条) → 当前行"
+            );
+
+            // 7) 未知 id → None；空 id / 空 at / 纯空白 → Invalid
+            assert!(
+                b.get_memory_as_of("nope", &at(0)).await.unwrap().is_none(),
+                "[{name}] 未知 id → None"
+            );
+            for (id, t) in [("", at(0).clone()), (m.id.as_str(), String::new())] {
+                let err = b.get_memory_as_of(id, &t).await.unwrap_err();
+                assert!(
+                    matches!(
+                        err.downcast_ref::<crate::model::CoreError>(),
+                        Some(crate::model::CoreError::Invalid(_))
+                    ),
+                    "[{name}] 空入参应 Invalid（得 {err}）"
+                );
+            }
+
+            // 8) quiet：快照与当前行两路径都不触 last_accessed_at（touch 后比对）
+            b.touch_accessed(std::slice::from_ref(&m.id)).await.unwrap();
+            let before = b.get_memory_quiet(&m.id).await.unwrap().unwrap();
+            assert!(
+                before.last_accessed_at.is_some(),
+                "[{name}] 前置：已置已知值"
+            );
+            let _ = b.get_memory_as_of(&m.id, &at(0)).await.unwrap().unwrap(); // 快照路径
+            let _ = b.get_memory_as_of(&m.id, &at(2)).await.unwrap().unwrap(); // 当前行路径
+            let after = b.get_memory_quiet(&m.id).await.unwrap().unwrap();
+            assert_eq!(
+                before.last_accessed_at, after.last_accessed_at,
+                "[{name}] as-of 两路径均不得触 last_accessed_at"
+            );
+
+            // 6) rollback 追加快照不打扰旧区间：跨回滚 as-of 正确
+            let pre_rollback = b.get_memory_quiet(&m.id).await.unwrap().unwrap();
+            nap().await;
+            let restored = b.rollback_memory(&m.id, 1, "human:hjx").await.unwrap();
+            assert_eq!(restored.body, "body-v1", "[{name}]");
+            assert_eq!(
+                b.list_versions(&m.id).await.unwrap().len(),
+                4,
+                "[{name}] rollback 前置态再快照一条"
+            );
+            let (got, vn) = b
+                .get_memory_as_of(&m.id, &ns(&at(0), -1))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(vn, Some(1), "[{name}] 回滚后旧区间原样");
+            assert_eq!(got, m, "[{name}]");
+            // at(末条旧快照) 与 at(v4)=now 之间 → v4 快照（回滚前置态在链）
+            let (got, vn) = b
+                .get_memory_as_of(&m.id, &ns(&at(2), 1))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(vn, Some(4), "[{name}] 回滚前置态应为 v4 快照");
+            assert_eq!(got, pre_rollback, "[{name}] v4 快照 = 回滚前当前行");
+            // T >= at(v4)（远未来）→ 回滚后当前行
+            let (got, vn) = b
+                .get_memory_as_of(&m.id, "2999-01-01T00:00:00.000000000Z")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(vn, None, "[{name}]");
+            assert_eq!(got.body, "body-v1", "[{name}]");
+            assert_eq!(
+                got.status,
+                MemoryStatus::Pending,
+                "[{name}] 回滚还原 v1 状态"
+            );
         }
     }
 

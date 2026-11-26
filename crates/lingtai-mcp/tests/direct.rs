@@ -911,6 +911,14 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     ) -> anyhow::Result<Option<lingtai_core::model::Memory>> {
         lingtai_core::backend::StoreBackend::get_memory_quiet(self.inner.as_ref(), id).await
     }
+    // M57 as-of 历史读（trait 义务——纯转发，毒针面只覆盖读路径）
+    async fn get_memory_as_of(
+        &self,
+        id: &str,
+        at: &str,
+    ) -> anyhow::Result<Option<(lingtai_core::model::Memory, Option<i64>)>> {
+        lingtai_core::backend::StoreBackend::get_memory_as_of(self.inner.as_ref(), id, at).await
+    }
     // M51 提案三方法（trait 义务——纯转发，毒针面只覆盖读路径）
     async fn propose_memory_edit(
         &self,
