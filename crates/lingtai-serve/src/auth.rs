@@ -5,7 +5,9 @@
 //! - **覆盖面**：挂在 [`crate::build_router_with_auth`] /
 //!   [`crate::build_router_with_identities`] 最外层——`/api/*`、
 //!   UI 全路由与 `/mcp`（`route_service` 挂载，layer 在其后加即覆盖）全走
-//!   本中间件；开启态唯一公开端点是 `/login` 提示页（零数据）。
+//!   本中间件；开启态公开端点：`/login` 提示页（零数据）+ ldap 已配置
+//!   时的 POST `/api/auth/login` / POST `/login`（M50 登录面，免鉴权
+//!   ——登录前无身份；未配置时 `/api/auth/login` 恒 404，能力不暴露）。
 //! - **三通道并列**（R-M8-2）：`Authorization: Bearer <t>` ==
 //!   `X-Lingtai-Token: <t>` == cookie `lingtai_auth=<t>`，任一命中即过；
 //!   三通道**都算完**才出结论（无优先级短路——时序不泄露命中的是哪个
@@ -81,6 +83,11 @@ pub struct AuthIdentities {
     /// → `AuthContext{user, is_admin}`。None = 纯静态表形态（单 token 兼容
     /// 路径——零 DB 依赖，M8 起行为零漂移）。
     store: Option<Arc<Lingtai>>,
+    /// LDAP login 免鉴权放行位（M50 Task 4）：`[auth.ldap]` 已配置 = true
+    /// ——生产由 `run()` 装配传入（ldap 段在场同源开），测试经
+    /// [`Self::with_ldap_login`] 注入。false = 未配置（现状零漂移：
+    /// 中间件对 `POST /api/auth/login` 出 404，能力不暴露）。
+    ldap_login_open: bool,
 }
 
 /// 手写 Debug（R-M15-1 凭证卫生）：token 值**不进 Debug 输出**（旧 derive
@@ -131,11 +138,13 @@ impl AuthIdentities {
             return Self {
                 entries: Vec::new(),
                 store: None,
+                ldap_login_open: false,
             };
         }
         Self {
             entries: vec![(token, SUPER_USER.to_string())],
             store: None,
+            ldap_login_open: false,
         }
     }
 
@@ -151,11 +160,20 @@ impl AuthIdentities {
             || Self {
                 entries: Vec::new(),
                 store: None,
+                ldap_login_open: false,
             },
             Self::single_super,
         );
         ids.store = Some(lt);
         ids
+    }
+
+    /// 开 LDAP login 免鉴权放行位（M50 Task 4，链式）：`[auth.ldap]` 在场
+    /// 时 `run()` 装配调用（测试同源注入）——中间件据此放行 POST
+    /// `/api/auth/login` 与 POST `/login`。缺省关（未配置 = 现状零漂移）。
+    pub fn with_ldap_login(mut self) -> Self {
+        self.ldap_login_open = true;
+        self
     }
 
     /// 静态表解析（bootstrap）：**全表比较完**才出结论（M8 恒时纪律——
@@ -248,6 +266,8 @@ pub(crate) async fn login_page() -> Response {
 /// extensions 再放行——唯一例外：`/mcp` 且身份非超管直接 403（M9-T4
 /// 直挂面=超管专用，见模块文档）。未通过按面分流——`/api/*`、`/mcp`
 /// 与一切非 GET → 401，UI GET → 302 `/login`（GET `/login` 本身放行）。
+/// M50 Task 4 起 ldap 已配置时 POST `/api/auth/login` / POST `/login`
+/// 免鉴权放行（登录前无身份；未配置时前者恒 404——能力不暴露）。
 pub(crate) async fn auth_mw(
     State(ids): State<AuthIdentities>,
     req: Request,
@@ -290,6 +310,22 @@ pub(crate) async fn auth_mw(
         let mut req = req;
         req.extensions_mut().insert(ctx);
         return next.run(req).await;
+    }
+
+    // M50 Task 4：login 免鉴权公开端点——登录前无身份可言（spec §3，
+    // 同 GET /login 提示页公开先例）。ldap 已配置（`ldap_login_open`）时
+    // POST `/api/auth/login`（REST，管道在 [`crate::login`]）与 POST
+    // `/login`（UI 表单，Task 7）放行——语义由各自 handler 收口；未配置
+    // 时 POST `/api/auth/login` 恒 404（能力不暴露，零漂移铁则——handler
+    // 的 NotConfigured 同语义，此处兜住无凭证请求），POST `/login` 落回
+    // 下方既有 401（Task 7 前无表单 handler，现状行为不动）。
+    if method == Method::POST && (path == "/api/auth/login" || path == "/login") {
+        if ids.ldap_login_open {
+            return next.run(req).await;
+        }
+        if path == "/api/auth/login" {
+            return StatusCode::NOT_FOUND.into_response();
+        }
     }
 
     // 未通过：/login 提示页公开（GET 且零数据）；/api/*、/mcp 与非 GET → 401；

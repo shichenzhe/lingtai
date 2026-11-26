@@ -4,6 +4,10 @@
 //! 超管 + users 表，[`lingtai_serve::auth::AuthIdentities::db_backed`]），
 //! 返回与 AppState 共享同一 `Arc<Lingtai>` 的带鉴权 router。bootstrap
 //! token 入参化（两消费点沿各自原值——纯重构零行为）。
+//!
+//! M50 Task 4 加 `ldap_test_app`：`authed_test_app` 同生产形态 + AppState
+//! 注入 `MockVerifier` 与 `[auth.ldap]` 配置快照 + 身份表开 ldap login
+//! 放行位（`run()` 装配的同构注入——tests/ldap_login.rs 消费）。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -30,5 +34,35 @@ pub(crate) fn authed_test_app(dir: &Path, bootstrap_token: &str) -> (axum::Route
         ldap_verifier: None,
     };
     let ids = AuthIdentities::db_backed(Some(bootstrap_token.into()), Arc::clone(&lt));
+    (build_router_with_identities(state, Some(ids)), lt)
+}
+
+/// LDAP login 测试 router（M50 Task 4）：[`authed_test_app`] 的生产形态
+/// + AppState 注入 `MockVerifier`（trait object 形态，`run()` 的
+/// `Ldap3Verifier` 同位）与 `[auth.ldap]` 配置快照 + 身份表开 ldap
+/// login 放行位（生产 `run()` 由 ldap 段在场同源开）。`verifier` 入参
+/// 共享 `Arc`——测试侧先 script 后断言 recorded。
+#[allow(clippy::type_complexity)]
+pub(crate) fn ldap_test_app(
+    dir: &Path,
+    bootstrap_token: &str,
+    ldap: lingtai_serve::LdapCfg,
+    verifier: std::sync::Arc<lingtai_serve::ldap::MockVerifier>,
+) -> (axum::Router, Arc<Lingtai>) {
+    let lt = Arc::new(Lingtai::open(dir).unwrap());
+    let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
+    let state = AppState {
+        lt: Arc::clone(&lt),
+        governance: lingtai_serve::governance::GovernanceGate::default(),
+        l0: lingtai_serve::l0::GenState::default(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:default".into(),
+        },
+        ldap: Some(ldap),
+        ldap_verifier: Some(verifier as std::sync::Arc<dyn lingtai_serve::ldap::LdapVerifier>),
+    };
+    let ids =
+        AuthIdentities::db_backed(Some(bootstrap_token.into()), Arc::clone(&lt)).with_ldap_login();
     (build_router_with_identities(state, Some(ids)), lt)
 }

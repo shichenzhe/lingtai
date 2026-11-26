@@ -13,8 +13,8 @@
 //! 密码三不进铁则（M50）：不进日志、不进 argv、不进错误消息——
 //! [`LdapError::Unreachable`] 的 String 只含连接层错误（ldap3 的
 //! `LdapError` Display 不含呈递凭证；bind 凭证走协议报文，不进错误
-//! 路径），本模块零 tracing 调用、零 panic 面（`{login}` 注入由 Task 4
-//! 管道序的白名单守，本层 `replace` 天然不 panic）。
+//! 路径），本模块零 tracing 调用、本层代码不 panic（`{login}` 注入由
+//! Task 4 管道序的白名单守，本层 `replace` 天然不 panic）。
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -36,7 +36,8 @@ pub enum LdapError {
     /// 不猜选账号）。
     InvalidCredentials,
     /// 服务器不可达/超时/其余错误。内文来自连接层错误串或结果码描述，
-    /// **不含密码或任何呈递凭证**（密码三不进铁则）。
+    /// 客户端侧不注入凭证（密码三不进铁则——服务器侧回文原样透传，
+    /// 不代其作承诺）。
     Unreachable(String),
 }
 
@@ -91,7 +92,7 @@ impl std::fmt::Debug for Ldap3Verifier {
 
 impl Ldap3Verifier {
     /// 由 [`LdapCfg`] 构造（`run()` 装配面在启动校验后调用）：
-    /// 构造期复跑 [`crate::validate_ldap`] 四条——未过校验的配置
+    /// 构造期复跑 [`crate::validate_ldap`] 六条——未过校验的配置
     /// 返回 `Err`（与启动报错同源同文案；防绕过启动装配直接构造的
     /// 编程错误）。`timeout_secs` 钳 ≥1（0 秒 = 恒超时的坏配置，
     /// `[ingest] interval_secs` 先例——消费点钳制不报错）。
@@ -307,7 +308,7 @@ mod tests {
         assert!(v.verify("u", "p").await.is_ok());
     }
 
-    /// `Ldap3Verifier::new` 构造期校验：四条未过各一例返回 Err（与
+    /// `Ldap3Verifier::new` 构造期校验：①至④未过各一例返回 Err（⑤⑥见 lib.rs 用例）（与
     /// [`crate::validate_ldap`] 同源——绕过启动装配直接构造是编程错误）。
     #[test]
     fn ldap3_verifier_new_rejects_unvalidated_configs() {

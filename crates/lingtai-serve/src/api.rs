@@ -43,6 +43,9 @@
 //! 级联清理）——仅超管（[`crate::auth::user_management_denied`]，无鉴权
 //! 信任态开放）；最后超管锁死保护（disable/delete 拒 409，R-M15-4）；
 //! 五类审计事件 `user.*`（payload 含目标 username 不含 token）。
+//! M50 Task 4 起：`POST /api/auth/login`（免鉴权公开端点——LDAP 验证 +
+//! JIT 建号 + token 换发；管道与审计常量在 [`crate::login`]，未配置
+//! `[auth.ldap]` 恒 404）。
 //!
 //! 错误 → 状态码映射：`CoreError::Invalid`（调用方输入问题）与查询语法错误
 //! → 400，`CoreError::NotFound` → 404，状态机非法转换（archived→其他）
@@ -155,6 +158,11 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/users/{username}/disable", post(users_disable))
         .route("/api/users/{username}/enable", post(users_enable))
         .route("/api/users/{username}", axum::routing::delete(users_delete))
+        // M50 Task 4：LDAP login 免鉴权公开端点——管道在 [`crate::login`]
+        // 一处实现（REST 本壳 / UI 表单 Task 7 / CLI Task 8 经 REST 三面
+        // 共用）；未配置 [auth.ldap] 恒 404（中间件放行位与 handler 双面
+        // 同语义，零漂移铁则）
+        .route("/api/auth/login", post(crate::login::login_rest))
 }
 
 /// M4-B3 中间件本体（挂在 [`crate::build_router`] 的 api 子路由上）：
