@@ -39,8 +39,8 @@ use anyhow::{Context, Result, anyhow};
 use crate::backend::{NewEdge, ReplaceKind, ScopeView, StoreBackend, TranscriptUpsert, VersionRow};
 use crate::index::{HitExplain, Indexer, MemFilter, SearchHit};
 use crate::model::{
-    Memory, MemoryStatus, NewEvent, NewMemory, NewTranscript, ProposalKind, ProposalPatch,
-    TranscriptRecord, proposal_kind_of,
+    CoreError, Memory, MemoryStatus, NewEvent, NewMemory, NewTranscript, ProposalKind,
+    ProposalPatch, TranscriptRecord, proposal_kind_of,
 };
 use crate::sqlite::SqliteStore;
 use crate::vector::{Embedder, Reranker, SearchWeights, TypeWeights, recency_boost, rrf_fuse};
@@ -87,6 +87,8 @@ pub const EVENT_MEMORY_EDIT_PROPOSED: &str = "memory.edit_proposed";
 pub const EVENT_MEMORY_EDIT_APPLIED: &str = "memory.edit_applied";
 pub const EVENT_MEMORY_DEPRECATE_PROPOSED: &str = "memory.deprecate_proposed";
 pub const EVENT_MEMORY_DEPRECATE_APPLIED: &str = "memory.deprecate_applied";
+/// （M52）检索反馈信号事件 kind（采集面唯一写入门面 `Lingtai::feedback`）。
+pub const EVENT_MEMORY_FEEDBACK: &str = "memory.feedback";
 /// 联动失效的系统身份（R-M14-2）：沿 human:/dream/sync: 惯例的 actor
 /// 常量——重捕获是 capture 子系统的机器行为，非人工编辑。
 const INVALIDATE_ACTOR: &str = "capture";
@@ -525,6 +527,40 @@ impl Lingtai {
         )
         .await;
         Ok(proposal)
+    }
+
+    /// （M52 spec §4）检索反馈信号：枚举校验 → 目标在场兜底 → events
+    /// 落库（additive，kind=memory.feedback）。采集失败如实 Err——反馈是
+    /// 本操作主目的（与 M51 审计 warn-not-fail 口径不同）。
+    pub async fn feedback(
+        &self,
+        memory_id: &str,
+        signal: &str,
+        query: Option<&str>,
+        actor: &str,
+    ) -> Result<()> {
+        if signal != "adopted" && signal != "rejected" {
+            return Err(CoreError::Invalid(format!(
+                "signal must be \"adopted\" or \"rejected\", got {signal:?}"
+            ))
+            .into());
+        }
+        if self.store.get_memory_quiet(memory_id).await?.is_none() {
+            return Err(CoreError::NotFound(format!("memory {memory_id}")).into());
+        }
+        let payload = serde_json::json!({
+            "memory_id": memory_id,
+            "signal": signal,
+            "query": query,
+        });
+        self.store
+            .append_event(&NewEvent {
+                kind: EVENT_MEMORY_FEEDBACK.to_string(),
+                actor: actor.to_string(),
+                payload,
+            })
+            .await?;
+        Ok(())
     }
 
     /// 审计事件写（失败仅 warn——提案/apply 已持久，审计是安全网非门闩；
