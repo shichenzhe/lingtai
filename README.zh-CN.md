@@ -64,7 +64,7 @@ Claude Code / Codex / Cursor 一行接入：`lingtai install claude-code|codex|c
 |---|---|
 | README.zh-CN.md（本文） | 入口：装 / 起 / 接三步 + 特性一览 + 测试入口 |
 | docs/architecture.zh-CN.md | 架构全景：五层 / 数据模型 / 检索管线 / dream 十级 pass / 记忆与实体图谱 / 交接 / 晋升 / 安全治理 / 已知边界 |
-| docs/api.zh-CN.md | REST 42 路由全参考 + MCP wire + CLI 18 子命令全表 + 溯源指针族 |
+| docs/api.zh-CN.md | REST 43 路由全参考 + MCP wire + CLI 18 子命令全表 + 溯源指针族 |
 | docs/configuration.zh-CN.md | 配置全参考（服务端 / 客户端 / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]`） |
 | docs/deployment.zh-CN.md | 部署形态：SQLite / PG 三件套三形态 / 单写者守卫 / 快照灾备 / 图引擎 |
 | docs/integrations.zh-CN.md | 客户端全景（MCP 两形态接入）+ 多 Agent 采集支持矩阵 + Claude Code 深度集成与 hooks + watch / pull 消费面 |

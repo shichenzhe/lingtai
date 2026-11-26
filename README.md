@@ -64,7 +64,7 @@ Documentation authority order: the docs/ section (factual authority — the code
 |---|---|
 | README.md (this file) | Entry point: install / run / connect in three steps + feature overview + testing entry |
 | docs/architecture.md | Architecture panorama: five layers / data model / retrieval pipeline / dream ten passes / memory & entity graph / handoff / promotion / security governance / known boundaries |
-| docs/api.md | Full reference of all 42 REST routes + MCP wire + full table of 18 CLI subcommands + provenance pointer family |
+| docs/api.md | Full reference of all 43 REST routes + MCP wire + full table of 18 CLI subcommands + provenance pointer family |
 | docs/configuration.md | Full configuration reference (server / client / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]`) |
 | docs/deployment.md | Deployment topologies: SQLite / PG trio in three forms / single-writer guard / snapshot disaster recovery / graph engine |
 | docs/integrations.md | Client panorama (MCP access, two forms) + multi-Agent ingestion support matrix + Claude Code deep integration and hooks + watch / pull consumption surface |

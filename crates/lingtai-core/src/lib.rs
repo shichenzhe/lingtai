@@ -7437,6 +7437,22 @@ mod hybrid_tests {
             )
             .await
         }
+        // M53：trait 扩口（编译期强制补齐）——转发即可（本 mock 只注入
+        // touch/list 两类失败）
+        async fn list_transcripts(
+            &self,
+            filter: &crate::backend::TranscriptFilter,
+            limit: u32,
+            offset: u32,
+        ) -> anyhow::Result<Vec<crate::backend::TranscriptSummary>> {
+            crate::backend::StoreBackend::list_transcripts(
+                self.inner.as_ref(),
+                filter,
+                limit,
+                offset,
+            )
+            .await
+        }
         async fn get_gen_cache(
             &self,
             cache_key: &str,
