@@ -39,7 +39,7 @@
 ## 2. store 层（StoreBackend +3 方法，双后端等价）
 
 ```rust
-/// 提案内容字段（全 Option；至少一项 Some 由调用方保证）。
+/// 提案内容字段（全 Option；至少一项 Some 由 store 校验）。
 pub struct ProposalPatch {
     pub title: Option<String>,
     pub body: Option<String>,
@@ -47,11 +47,11 @@ pub struct ProposalPatch {
     pub confidence: Option<f64>,
 }
 
-async fn propose_memory_edit(&self, target_id: &str, patch: &ProposalPatch,
-    actor: &str, reason: &str) -> anyhow::Result<Memory>;      // 返回提案行
+/// 提案创建是纯 INSERT（无版本快照）——无 actor/reason 落点，
+/// 审计事件在 core 门面（§3）补记。
+async fn propose_memory_edit(&self, target_id: &str, patch: &ProposalPatch) -> anyhow::Result<Memory>;
 
-async fn propose_memory_deprecation(&self, target_id: &str, reason: &str,
-    actor: &str) -> anyhow::Result<Memory>;                     // 返回提案行
+async fn propose_memory_deprecation(&self, target_id: &str, reason: &str) -> anyhow::Result<Memory>;
 
 async fn apply_memory_proposal(&self, proposal_id: &str,
     actor: &str, reason: &str) -> anyhow::Result<Memory>;       // 返回更新后的目标行
@@ -101,8 +101,9 @@ payload 只含 id/身份/reason，不含记忆正文（沿「审计 payload 只�
 
 ```jsonc
 // mem_edit 入参：至少一项内容字段，否则 invalid_params
-{ "id": "...", "body"?: "...", "title"?: "...", "tags"?: [...], "confidence"?: 0.0-1.0, "reason"?: "..." }
-// mem_deprecate 入参：reason 必填
+//（edit 提案的「理由」即提案内容本身，无独立 reason 落点——审计 reason 用面缺省常量）
+{ "id": "...", "body"?: "...", "title"?: "...", "tags"?: [...], "confidence"?: 0.0-1.0 }
+// mem_deprecate 入参：reason 必填（即提案行 body，同时进审计 payload）
 { "id": "...", "reason": "..." }
 // 两工具返回：提案行 MemoryDto（status=pending，sources 携新前缀指针）
 ```
@@ -119,7 +120,7 @@ async fn propose_deprecate(&self, target_id: &str, reason: &str) -> anyhow::Resu
 
 （`ProposalPatch` 即 §2 store 层类型，core 定义、mcp 复用——不另造第二形态。）
 
-- **DirectBackend**：owner 自查门（`personal:*` 目标 owner 段 ≠ self.owner → `CoreError::Invalid("memory <id> is outside operator scope")`，err_data 映射 invalid_params——对 agent 是参数选择问题）；team/project 放行；过门后调 `lt.propose_edit`/`lt.propose_deprecate`（actor 恒 `"agent"`，reason 缺省 `"edit proposal via MCP"` / 即入参 reason）。
+- **DirectBackend**：owner 自查门（`personal:*` 目标 owner 段 ≠ self.owner → `CoreError::Invalid("memory <id> is outside operator scope")`，err_data 映射 invalid_params——对 agent 是参数选择问题；目标缺 id → `Invalid("memory <id> not found")` 同映射）；team/project 放行；过门后调 `lt.propose_edit`/`lt.propose_deprecate`（actor 恒 `"agent"`，audit reason：edit 用缺省 `"edit proposal via MCP"`、deprecate 即入参 reason）。
 - **RestBackend**：纯中继 `POST /api/memories/{id}/edit-proposal` / `/deprecate-proposal`（沿 add 的转发模式：join URL → POST JSON → 非 2xx bail 消息带 status+body → 解码 MemoryDto）。
 
 ### 4.3 指针族扩族（lingtai-mcp/src/lib.rs）
