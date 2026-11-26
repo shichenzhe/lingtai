@@ -321,6 +321,10 @@ pub enum GenTarget {
     /// Cursor rules 目录（每条 active 记忆一文件 lingtai-<id>.md）
     #[value(name = "cursor-rules")]
     CursorRules,
+    /// skill 目录树（每条 active procedural 记忆一目录 lingtai-<id>/SKILL.md，
+    /// M55——agentskills.io 开放标准，Claude Code 等客户端直接装载）
+    #[value(name = "skill-md")]
+    SkillMd,
 }
 
 /// install/uninstall 的目标客户端（flag 值是对外契约）。
@@ -467,6 +471,22 @@ mod tests {
             Cli::try_parse_from(["lingtai", "gen", "--target", "bogus"]).is_err(),
             "未知 target 取值应拒绝"
         );
+    }
+
+    #[test]
+    fn gen_target_skill_md_parses() {
+        // M55：第三 target skill-md（flag 值是对外契约）——构造 argv → parse → 断言 target
+        let cli = Cli::try_parse_from(["lingtai", "gen", "--target", "skill-md"]).unwrap();
+        match cli.command {
+            Command::Gen { target, .. } => assert!(matches!(target, GenTarget::SkillMd)),
+            other => panic!("应解析为 Gen，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gen_target_skill_md_rejects_underscore_alias() {
+        // M55：bogus 值仍拒——`skill_md`（下划线形态）不在合法值域
+        assert!(Cli::try_parse_from(["lingtai", "gen", "--target", "skill_md"]).is_err());
     }
 
     #[test]

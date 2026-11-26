@@ -122,7 +122,7 @@ stdio（DirectBackend 进程内直调 core）与 http（RestBackend→REST，被
 | `get <ID>` | 按 ULID 读单条记忆，打印 JSON；未命中退出码 1 |
 | `index` | 打印 scope 索引视图（MEMORY.md 列表文本；`--scope` 缺省 `personal:default`、`--max-lines` 缺省 200） |
 | `export` | Markdown 逃生舱：直连数据目录导出、不走 REST（sqlite 专属——PG 逃生舱 = pg_dump；`--with-transcripts` 追加 T0 原文） |
-| `gen` | 生成物：`--target agents-md \| cursor-rules` 必填（语义见 [docs/architecture.md](architecture.md) 生成物节）；`--project` / `--machine` / `--agent` 注入路由 |
+| `gen` | 生成物：`--target agents-md \| cursor-rules \| skill-md` 必填（语义见 [docs/architecture.md](architecture.md) 生成物节）；`--out` 覆盖各 target 缺省输出路径（agents-md `./AGENTS.md` / cursor-rules `./.cursor/rules/` / skill-md `./.claude/skills`）；`--project` / `--machine` / `--agent` 注入路由 |
 | `config` | 客户端配置管理：`init` 建骨架 / `show` 查看 / `set <KEY> <VALUE>`（auth_token 展示尾 4 位脱敏） |
 | `doctor` | 连通性自检：REST /api/index + MCP /mcp initialize 握手，任一失败退出码 1 |
 | `embed` | 向量回填（REST 调 `POST /api/admin/embed-backfill`，服务端持有 embedder；幂等；`--batch` 缺省 32） |
@@ -135,3 +135,5 @@ stdio（DirectBackend 进程内直调 core）与 http（RestBackend→REST，被
 | `uninstall <TARGET>` | 对称卸载——只移除 `install` 写入的内容（不动用户其他配置；无已安装内容即幂等无操作） |
 
 `--type` 取值五件：`episodic | semantic | procedural | feedback | user`。`config` 三个子命令见上表行。客户端配置 `~/.lingtai/config.toml`（`[client]` 七键：server_url/gateway_bind/auth_token/memory_dir/shared_cache_dir/watch_scope/default_user——键表见 [docs/configuration.md](configuration.md)）。
+
+`gen --target skill-md`（M55）把 **active procedural 记忆**编译为 agentskills.io 兼容的 skill 目录树——每条记忆一目录 `<out>/lingtai-<id>/SKILL.md`（semantic 不入 skill 面：它是「是什么」不是「怎么做」）。SKILL.md frontmatter 恰规范必填两键——`name` = `lingtai-<id>`（小写 ULID 天然满足 `[a-z0-9-]` 合法域）、`description` = 标题行（title 在场取 title，缺席取 body 首行，空白归一）截 300 字符，过 YAML 引号转义防解析破坏与提示注入；正文沿 gen 条目惯例追加溯源尾注。缺省 `--out` = `./.claude/skills`（项目级 Claude Code skills 目录；用户级分发 `--out ~/.claude/skills`）；`--scope` 省略跨全部 scope。**先清后建**：写前清理 `lingtai-` 前缀旧目录（孤儿回收——非 lingtai 目录与 `lingtai-*.md` 文件不动），产物恒为当前 active 集快照，重跑 gen 即同步记忆变更/删除；0 条时 ghost 照清、零新建（沿 cursor-rules 空集惯例）。已知边界：`--scope` 省略含 personal 记忆落盘项目目录（`.claude/skills` 进 git 即暴露——用户 `--scope` 自限）；拉取上限 LIST_LIMIT=200（命中出 stderr 截断警告）；快照非订阅（记忆更新需重跑 gen）；gen 直投不脱敏（与既有两 target 同口径）。Claude Code 接入用例见 [docs/integrations.md](integrations.md) §4.2。

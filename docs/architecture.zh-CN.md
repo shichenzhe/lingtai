@@ -499,10 +499,11 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 ## 10. 生成物（`lingtai gen`）
 
-CLI gen 经 REST 拉取生成（agents-md 缺省 `./AGENTS.md`；cursor-rules 缺省 `./.cursor/rules/`）：
+CLI gen 经 REST 拉取生成（agents-md 缺省 `./AGENTS.md`；cursor-rules 缺省 `./.cursor/rules/`；skill-md 缺省 `./.claude/skills`——一次沉淀多端分发：agents-md 供通用 Agent 客户端、cursor-rules 供 Cursor、skill-md 供 Claude Code 及 agentskills.io 兼容生态）：
 
 - **agents-md**：元信息 + `## 最近会话摘要（L0·未经审核）` 段（L0 可用时）+ 语义/流程记忆清单（拉 `/api/memories?type=semantic|procedural&scope=`）+ **项目共享两节**：`--project <slug>` 拉 `scope=project:<slug>` 的 semantic/procedural 追加项目共享段（缺省 basename $PWD，与 hooks session-end 的 project 列同口径）+ **`## 发给我的活跃交接单` 段**：拉 `GET /api/handoffs?direction=in&status=pending,accepted` 收件箱，按**注入路由键**过滤——`to_machine` 为 NULL 或 == `--machine` 且 `to_agent` 为 NULL 或 == `--agent` 才注入（NULL = 不限定；`--machine`/`--agent` 缺省 None = 不限定路由，**不做隐式 hostname 探测**——hostname 漂移会破坏路由可复现性）；每单列 from 工作位标注 / note 四字段摘要 / docs 名单 / 可下钻会话数 / 单据 id。
 - **cursor-rules**：每条 active 记忆一个 `.cursor/rules/` 文件（不含 L0/项目共享/交接单段，连请求都不发）。
+- **skill-md**（M55）：每条 active **procedural** 记忆一个 skill 目录 `<out>/lingtai-<id>/SKILL.md`（semantic 不入 skill 面——是「是什么」不是「怎么做」）；frontmatter 恰 agentskills.io 开放标准必填两键 `name`（`lingtai-<id>`）/ `description`（标题行截 300 字符，YAML 引号转义防注入）。治理全复用记忆流：只拉 active（审批 = 既有 pending→active 门）、内容修订 = M51 提案流、版本化 = memory_versions。先清后建——`lingtai-` 前缀旧目录写前回收，产物恒为当前 active 集快照（重跑 gen 即同步；快照非订阅）；已知边界与 Claude Code 接入形态见 [docs/api.md](api.md) §5 与 [docs/integrations.md](integrations.md) §4.2。
 - **零漂移硬断言**：无活跃单时 agents-md 输出逐字节不变；gen 参数缺省时既有行为逐字节不变（冻结契约「兼容铁则」门槛，条款见 docs/frozen-contracts.md）。
 - 拉取有 LIST_LIMIT 上限，命中出 stderr 截断警告（不阻塞）。无缓存失效问题：agents-md 实时生成，gen_cache 仅 L0。
 
@@ -532,7 +533,7 @@ CLI gen 经 REST 拉取生成（agents-md 缺省 `./AGENTS.md`；cursor-rules �
 - 实体图谱：实体合并起步精确匹配（规范化名），别名/模糊合并递延（`entity_aliases` 表 additive 远期——质量读数后再议）；查询侧实体识别起步用关键词/规范化名子串匹配（LLM 抽查询实体递延）；实体图不进检索排序（graph_hits 是独立上下文块——形态纪律）；AGE/Neo4j 镜像递延（起步 SQLite/PG 邻接表为事实源）；验收门：人审实体准确率 ≥80% 起步。
 - 交接单：通知被动性——接收方不开会话不知有单（主动推送是独立子系统）；跨库/跨服务器交接不适用（库内实体）；co-from / 多接收人不做（一对多 = 多张单）；原文未脱敏责任边界 = 交接双方信任 + from 对所交接内容负全责。
 
-**远期候选**：多模态记忆；skill/resource 统一上下文包；MCP 会话层每工具身份；stats UI 下钻；gen --all-scopes；迁移外套 pg_advisory_lock 根除并发首连竞态；更强嵌入模型选型（A 组实证缺失 gold 双路 top-100 都进不了——嵌入模型召回极限是 r@20 天花板本质路径）；交接单主动推送（webhook/IM）；实体别名/模糊合并与图引擎镜像（读数后议）；typed `kind` 记忆边。
+**远期候选**：多模态记忆；MCP 会话层每工具身份；stats UI 下钻；gen --all-scopes；迁移外套 pg_advisory_lock 根除并发首连竞态；更强嵌入模型选型（A 组实证缺失 gold 双路 top-100 都进不了——嵌入模型召回极限是 r@20 天花板本质路径）；交接单主动推送（webhook/IM）；实体别名/模糊合并与图引擎镜像（读数后议）；typed `kind` 记忆边。
 
 ---
 
