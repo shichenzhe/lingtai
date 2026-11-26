@@ -441,7 +441,11 @@ impl TimeRange {
 /// `Invalid`。亚 µs 分量的处置不在本层（见 [`TimeRange::since_dt`] 的
 /// 绑定层取整——归一层保持 ns 精确使「since = 行 created_at 原串」的
 /// 闭区间惯例在 sqlite 亚 µs 行上仍然成立）。
-fn normalize_bound(field: &str, raw: &str) -> Result<String, CoreError> {
+///
+/// `pub`（M57 Part B）：REST `GET /api/memories/{id}?at=` 的归一复用本
+/// 口（`field` 传 `"at"` 使错误文案指向实参）——与 since/until 同一口径
+/// 单点收口，serve 不另立归一实现。
+pub fn normalize_bound(field: &str, raw: &str) -> Result<String, CoreError> {
     let t = chrono::DateTime::parse_from_rfc3339(raw).map_err(|e| {
         CoreError::Invalid(format!(
             "parameter `{field}` must be RFC3339 with a timezone offset \

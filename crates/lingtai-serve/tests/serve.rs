@@ -1418,6 +1418,305 @@ async fn rollback_endpoint_restores_and_snapshots_current() {
     assert!(resp.status().is_client_error());
 }
 
+// ---- M57 Part B：GET /api/memories/{id}?at=——as-of 历史读（additive） ----
+
+/// as-of 测试链夹具：add（v1 初态=原标题）→ PATCH×2 造两条快照（v1=原
+/// 标题 / v2=新标题），当前行=终标题。两次 PATCH 间隔 2ms 保证快照 at
+/// 严格递增。返回 (id, at1, at2)——atK 即 GET versions 第 K 条的 at 原串
+///（store 侧本就是归一定宽串，恒等回查即 T == at(vK) 边界用例）。
+async fn asof_chain(app: &axum::Router) -> (String, String, String) {
+    let id = add_memory_id(
+        app,
+        r#"{"type":"episodic","title":"原标题","body":"初态正文超过十字长度"}"#,
+    )
+    .await;
+    let resp = req_json(
+        app,
+        "PATCH",
+        &format!("/api/memories/{id}"),
+        r#"{"title":"新标题","body":"第一次改写后的正文长度充足"}"#,
+        Some("human:hjx"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(2)).await; // 快照 at 严格递增
+    let resp = req_json(
+        app,
+        "PATCH",
+        &format!("/api/memories/{id}"),
+        r#"{"title":"终标题","body":"第二次改写后的正文长度充足"}"#,
+        Some("human:hjx"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let vs = versions_of(app, &id).await;
+    let arr = vs.as_array().unwrap();
+    assert_eq!(arr.len(), 2, "两次 PATCH 应各留一条快照");
+    (
+        id,
+        arr[0]["at"].as_str().expect("v1 at 在场").to_string(),
+        arr[1]["at"].as_str().expect("v2 at 在场").to_string(),
+    )
+}
+
+/// 断言组 1：?at= 定界三区间 + 边界 + as_of/as_of_version 双键——快照
+/// 命中回 version_no；T == at(末条快照) 与远未来 → 当前行且 as_of_version
+/// 为 JSON null；as_of 回显归一 UTC 定宽串（含 +08:00 偏移形态归一）。
+#[tokio::test]
+async fn get_memory_asof_param_intervals_and_keys() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+    let (id, at1, at2) = asof_chain(&app).await;
+
+    // T < at(v1) → v1 初态：version_no=1、原标题
+    let resp = get(&app, &format!("/api/memories/{id}?at=2000-01-01T00:00:00Z")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["id"], id.as_str());
+    assert_eq!(v["title"], "原标题", "T < at(v1) → v1 初态");
+    assert_eq!(v["as_of_version"], 1, "快照命中回 version_no");
+    assert_eq!(
+        v["as_of"], "2000-01-01T00:00:00.000000000Z",
+        "as_of 回显归一 UTC 定宽串"
+    );
+
+    // +08:00 偏移形态 → 归一到同一 UTC 串（回显与定界同源）
+    let resp = get(
+        &app,
+        &format!("/api/memories/{id}?at=2000-01-01T08:00:00%2B08:00"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(
+        v["as_of"], "2000-01-01T00:00:00.000000000Z",
+        "偏移形态归一 UTC"
+    );
+    assert_eq!(v["as_of_version"], 1, "同一时刻定界不受入参时区影响");
+
+    // T == at(v1) 原串恒等回查 → 严格大于 → v2 形态
+    let resp = get(&app, &format!("/api/memories/{id}?at={at1}")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["as_of_version"], 2, "T == at(v1) → v2 形态（严格大于）");
+    assert_eq!(v["title"], "新标题");
+    assert_eq!(v["as_of"], at1.as_str(), "原串归一恒等回显");
+
+    // T == at(末条快照) → 当前行：as_of_version 为 JSON null
+    let resp = get(&app, &format!("/api/memories/{id}?at={at2}")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert!(v["as_of_version"].is_null(), "当前行 → as_of_version null");
+    assert_eq!(v["title"], "终标题", "T == at(末条) → 当前行形态");
+    assert_eq!(v["as_of"], at2.as_str());
+
+    // 远未来 → 当前行同上
+    let resp = get(&app, &format!("/api/memories/{id}?at=2999-01-01T00:00:00Z")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert!(v["as_of_version"].is_null());
+    assert_eq!(v["title"], "终标题");
+}
+
+/// 断言组 2：无 at（及无关查询参）→ 响应体不含 as_of/as_of_version 两键
+///（缺省零漂移——DTO 形态原样，双键只在 at 在场时组装）。
+#[tokio::test]
+async fn get_memory_no_at_omits_asof_keys() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+    let (id, _, _) = asof_chain(&app).await;
+
+    let resp = get(&app, &format!("/api/memories/{id}")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert!(v.get("as_of").is_none(), "无 at 不追加 as_of 键（零漂移）");
+    assert!(
+        v.get("as_of_version").is_none(),
+        "无 at 不追加 as_of_version 键（零漂移）"
+    );
+    assert_eq!(v["title"], "终标题", "DTO 其余形态原样");
+
+    // 无关查询参不被新增 Query 提取器拒绝（既有调用方兼容）
+    let resp = get(&app, &format!("/api/memories/{id}?foo=bar")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert!(v.get("as_of").is_none());
+}
+
+/// 断言组 3：at 校验 400 四形态——空串 / 纯空白（R-FU-2 严格式文案）、
+/// 非 RFC3339、缺时区（沿 since/until 的 normalize_bound 口径）。
+#[tokio::test]
+async fn get_memory_at_validation_400s() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+    let (id, _, _) = asof_chain(&app).await;
+
+    for (label, suffix) in [
+        ("空串", "?at="),
+        ("纯空白", "?at=%20%20"),
+        ("非 RFC3339", "?at=not-a-time"),
+        ("缺时区", "?at=2026-11-01T00:00:00"),
+    ] {
+        let resp = get(&app, &format!("/api/memories/{id}{suffix}")).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "at {label} 应 400");
+        let v = json_body(resp).await;
+        assert!(
+            v["error"].as_str().unwrap().contains("parameter `at`"),
+            "{label} 错误文案应指向 at 参数：{v}"
+        );
+    }
+    // 空串 → R-FU-2 严格式文案（与 since/until 同形）
+    let resp = get(&app, &format!("/api/memories/{id}?at=")).await;
+    let v = json_body(resp).await;
+    assert_eq!(
+        v["error"],
+        "parameter `at` must not be empty; omit it to disable the filter"
+    );
+    // 缺时区 → RFC3339 带时区强制文案（normalize_bound 同款）
+    let resp = get(&app, &format!("/api/memories/{id}?at=2026-11-01T00:00:00")).await;
+    let v = json_body(resp).await;
+    let msg = v["error"].as_str().unwrap();
+    assert!(
+        msg.contains("must be RFC3339 with a timezone offset"),
+        "缺时区文案：{msg}"
+    );
+}
+
+/// 断言组 4：未知 id 带 at → 404（沿既有 not found 文案）。
+#[tokio::test]
+async fn get_memory_asof_unknown_id_404() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+    let resp = get(
+        &app,
+        "/api/memories/01AAAAAAAAAAAAAAAAAAAAAAAA?at=2000-01-01T00:00:00Z",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let v = json_body(resp).await;
+    assert_eq!(
+        v["error"], "memory 01AAAAAAAAAAAAAAAAAAAAAAAA not found",
+        "404 文案沿既有形态"
+    );
+}
+
+/// 断言组 5：reader 门在 as-of 分支同判——跨 scope 普通读者带 at → 403
+///（在场条目越权，与无 at 现状同形态）；bootstrap 超管带 at 旁路 → 200
+/// + 双键（单条无快照链 → as-of 即当前行，null）。
+#[tokio::test]
+async fn get_memory_asof_reader_gate() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), "tok-m18-bootstrap");
+    // personal:carol 直落一条（门判定只看条目 scope；无鉴权链路外造数）
+    let m = lt
+        .add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:carol".into(),
+            title: Some("他人库条目标题".into()),
+            body: "跨 scope 读者门测试正文长度充足".into(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    let mallory = create_user_token(&app, "mallory").await;
+
+    // 现状锚：无 at 跨 scope → 403（既有门形态）
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/memories/{}", m.id))
+                .header(header::AUTHORIZATION, format!("Bearer {mallory}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "无 at 现状：跨 scope 403"
+    );
+
+    // 带 at 同判 403（as-of 分支不因历史读绕门）
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/memories/{}?at=2999-01-01T00:00:00Z", m.id))
+                .header(header::AUTHORIZATION, format!("Bearer {mallory}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "as-of 分支同门 403");
+
+    // 超管旁路 → 200 + 双键（当前行 null）
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/memories/{}?at=2999-01-01T00:00:00Z", m.id))
+                .header(
+                    header::AUTHORIZATION,
+                    "Bearer tok-m18-bootstrap".to_string(),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "超管旁路恒通");
+    let v = json_body(resp).await;
+    assert_eq!(v["id"], m.id.as_str());
+    assert!(v["as_of_version"].is_null(), "无快照链 as-of → 当前行 null");
+    assert_eq!(v["as_of"], "2999-01-01T00:00:00.000000000Z");
+}
+
+/// 断言组 6：quiet——带 at 读（快照命中/当前行两路）不触
+/// last_accessed_at；无 at 现状仍触（lt.get 的 recency 语义对照锚）。
+#[tokio::test]
+async fn get_memory_asof_quiet_no_recency_touch() {
+    let dir = DataDir::new();
+    let state = test_state(dir.path());
+    let lt = Arc::clone(&state.lt);
+    let app = build_router(state);
+    let (id, at1, _) = asof_chain(&app).await;
+
+    // 无 at 现状锚：lt.get 触 recency → last_accessed_at 由 None 落值
+    let resp = get(&app, &format!("/api/memories/{id}")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let touched = lingtai_core::backend::StoreBackend::get_memory_quiet(&*lt.store, &id)
+        .await
+        .unwrap()
+        .expect("行在场")
+        .last_accessed_at;
+    assert!(touched.is_some(), "无 at 现状触 recency（对照锚）");
+
+    // 带 at 两路（快照命中 + 当前行）后 last_accessed_at 原值不动
+    tokio::time::sleep(Duration::from_millis(5)).await; // 若误触即变值的观察窗
+    for suffix in [
+        format!("?at={at1}"),                   // 快照命中路
+        "?at=2999-01-01T00:00:00Z".to_string(), // 当前行路
+    ] {
+        let resp = get(&app, &format!("/api/memories/{id}{suffix}")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    let after = lingtai_core::backend::StoreBackend::get_memory_quiet(&*lt.store, &id)
+        .await
+        .unwrap()
+        .expect("行在场")
+        .last_accessed_at;
+    assert_eq!(
+        after, touched,
+        "as-of 两路径均 quiet——last_accessed_at 不动"
+    );
+}
+
 #[tokio::test]
 async fn list_memories_endpoint_filters_and_limit() {
     let dir = DataDir::new();

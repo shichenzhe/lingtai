@@ -66,7 +66,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use lingtai_core::Lingtai;
-use lingtai_core::backend::{Role, ScopeSel, ScopeView, TimeRange, TranscriptFilter, Visibility};
+use lingtai_core::backend::{
+    Role, ScopeSel, ScopeView, TimeRange, TranscriptFilter, Visibility, normalize_bound,
+};
 use lingtai_core::graph::SubGraph;
 use lingtai_core::index::MemFilter;
 use lingtai_core::model::{
@@ -547,30 +549,88 @@ async fn search(
     }
 }
 
-/// GET /api/memories/{id}：按条目 scope 精确判 reader（M9-T3）；不存在
-/// 仍 404（现状）——403 只对在场条目出（越权 ≠ 不存在）。
+/// GET /api/memories/{id} 查询参数（M57 Part B additive）：`at` 省略 =
+/// 现状当前行读（零漂移）；在场 → as-of 历史读。未知查询参沿 serde
+/// 缺省忽略——既有调用方不受新增提取器影响。
+#[derive(Deserialize)]
+struct GetMemoryQuery {
+    #[serde(default)]
+    at: Option<String>,
+}
+
+/// GET /api/memories/{id}（M57 起 additive `?at=`）：按条目 scope 精确判
+/// reader（M9-T3）；不存在仍 404（现状）——403 只对在场条目出（越权 ≠
+/// 不存在）。缺省（无 at）走 `lt.get` 触 recency——现状零漂移；at 在场
+/// → as-of 历史读（`get_memory_as_of`，quiet——历史读不触
+/// last_accessed_at，沿 versions 面惯例），响应在 DTO 之上 additive 组装
+/// `as_of`/`as_of_version` 两键（handler 层组装——MemoryDto 零改动，MCP
+/// 面恒不出现）。`as_of` 回显归一 UTC 串；`as_of_version`：命中链上
+/// 快照的 version_no，当前行 → JSON null。校验口径沿 since/until：空串/
+/// 纯空白 → 400（R-FU-2 严格式）；RFC3339 必须带时区（normalize_bound
+/// 单点复用，field 名指向实参 `at`）。
 async fn get_memory(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
     Path(id): Path<String>,
+    Query(p): Query<GetMemoryQuery>,
 ) -> Response {
     let guard = match guard_of(&st, auth).await {
         Ok(g) => g,
         Err(resp) => return resp,
     };
-    match st.lt.get(&id).await {
-        Ok(Some(m)) => {
-            if let Some(d) = guard.denied(&m.scope, Role::Reader) {
-                return d.rest();
-            }
-            (StatusCode::OK, Json(to_dto(&m))).into_response()
-        }
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": format!("memory {id} not found") })),
+    // at 空串严格式（R-FU-2 同口径）：过滤参数只有"省略 = 不过滤"一种
+    // 免过滤形态，纯空白同空串
+    if p.at.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "parameter `at` must not be empty; omit it to disable the filter"
+            })),
         )
-            .into_response(),
-        Err(e) => error_response(e),
+            .into_response();
+    }
+    match p.at.as_deref() {
+        // 缺省分支：现状零改动（lt.get 触 recency + 纯 DTO 响应）
+        None => match st.lt.get(&id).await {
+            Ok(Some(m)) => {
+                if let Some(d) = guard.denied(&m.scope, Role::Reader) {
+                    return d.rest();
+                }
+                (StatusCode::OK, Json(to_dto(&m))).into_response()
+            }
+            Ok(None) => (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("memory {id} not found") })),
+            )
+                .into_response(),
+            Err(e) => error_response(e),
+        },
+        // as-of 分支（M57）：归一 → store 直调（quiet）→ 门按命中形态的
+        // scope 判（快照 scope 可能与当前行相异——判所回数据）→ 双键组装
+        Some(raw) => {
+            let at = match normalize_bound("at", raw) {
+                Ok(t) => t,
+                Err(e) => return error_response(anyhow::Error::new(e)),
+            };
+            match st.lt.store.get_memory_as_of(&id, &at).await {
+                Ok(Some((m, version_no))) => {
+                    if let Some(d) = guard.denied(&m.scope, Role::Reader) {
+                        return d.rest();
+                    }
+                    let mut v = serde_json::to_value(to_dto(&m)).unwrap();
+                    v["as_of"] = serde_json::json!(at);
+                    // Option<i64> 序列化：Some(vn) → 数字；None → JSON null
+                    v["as_of_version"] = serde_json::json!(version_no);
+                    (StatusCode::OK, Json(v)).into_response()
+                }
+                Ok(None) => (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({ "error": format!("memory {id} not found") })),
+                )
+                    .into_response(),
+                Err(e) => error_response(e),
+            }
+        }
     }
 }
 
