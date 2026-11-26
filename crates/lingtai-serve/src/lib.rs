@@ -13,6 +13,7 @@ pub mod api;
 pub mod auth;
 pub mod backup;
 pub mod dream_sched;
+pub mod feedback;
 pub mod governance;
 pub mod ingest_sched;
 pub mod l0;

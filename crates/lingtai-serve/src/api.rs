@@ -162,6 +162,9 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/users/{username}/disable", post(users_disable))
         .route("/api/users/{username}/enable", post(users_enable))
         .route("/api/users/{username}", axum::routing::delete(users_delete))
+        // M52（spec §2）：反馈面子路由（/api/feedback + summary）——进 api
+        // 子路由树，storage 头中间件与既有 /api/* 同覆盖
+        .merge(crate::feedback::routes())
 }
 
 /// M4-B3 中间件本体（挂在 [`crate::build_router`] 的 api 子路由上）：
@@ -232,8 +235,8 @@ fn rusqlite_conv_core_error(e: &anyhow::Error) -> Option<&CoreError> {
 }
 
 /// 构造请求授权门（M9-T3）：无鉴权态信任放行；有身份取一次 ACL 快照
-/// （快照读失败按既有 500 面出）。
-async fn guard_of(
+/// （快照读失败按既有 500 面出）。M52 起 feedback.rs 同消费（pub(crate)）。
+pub(crate) async fn guard_of(
     st: &Arc<AppState>,
     auth: Option<Extension<AuthContext>>,
 ) -> Result<ScopeGuard, Response> {
@@ -585,7 +588,8 @@ async fn add_memory(
 /// `x-lingtai-actor` 头 → actor；缺省 "human:anonymous"。M9-T3（R-M9-5）
 /// 起仅**无鉴权模式**消费本函数（显示名）；有身份模式 actor 以 token 解析
 /// 为准（[`ScopeGuard::actor`] → `human:<user>`），头被忽略——防伪造。
-fn actor_of(headers: &HeaderMap) -> String {
+/// M52 起 feedback.rs 同消费（pub(crate)）。
+pub(crate) fn actor_of(headers: &HeaderMap) -> String {
     headers
         .get("x-lingtai-actor")
         .and_then(|v| v.to_str().ok())
