@@ -34,15 +34,30 @@
 //!    （src==dst 抽取伪影，T1 写入面同口径拒绝）/悬空端点（未在本记忆
 //!    实体集内）剔除同计。**空数组 = 正常**（无关系不报错，计
 //!    `no_relations` 可见性）。
-//! 4. **合并落库**（T1 四法）：实体名集先 [`StoreBackend::entities_for`]
-//!    探测既有行（created/merged 计数分账），逐条
-//!    [`StoreBackend::upsert_entity`]（同 scope 同归一名幂等复用既有 id，
-//!    type NULL 填充单调）；关系经端点名 → 实体 id 解析后
+//! 4. **合并落库**（T1 四法 + M57 二期三级判同）：新名先过三级判同——
+//!    ①精确命中 scope 内 canonical 名（现状路径原样，upsert 幂等复用
+//!    既有 id + type 补填）；②精确命中既有别名（[`StoreBackend::
+//!    list_entity_aliases`] 批量解析 → 复用 canonical id，不 upsert——
+//!    canonical 行由其原生轮定型）；③未命中者**批量单次 LLM 判同**
+//!    （[`DISAMBIG_SYSTEM_PROMPT`] 保守口径：明确同一现实对象才 same，
+//!    不确定/不同 → distinct）——same → [`StoreBackend::
+//!    link_entity_alias`] 落别名表（**canonical 名永不改**——保
+//!    UNIQUE(scope,name) 合并不变量与既有 id 稳定）+ 复用 id；distinct
+//!    → 否决 memo 记忆化（dream_state `ea:<owner>:<hash16>` 内容寻址，
+//!    沿 promote `pv:` 先例——待判集+既有名集不变不重送）→ upsert_entity
+//!    新建。created/merged 计数分账（exact/alias/same 命中计 merged）。
+//!    关系经端点名 → 实体 id 解析后
 //!    [`StoreBackend::insert_relation`]（`(src_id, dst_id, predicate,
 //!    source_memory_id)` 四元主键幂等——**同记忆重抽不重复建行**；计数
 //!    面是写入调用数，幂等重落在表上零重复行）。scope = 记忆自身的
 //!    scope（M18：跨 scope 同名是不同实体行）。方向不折叠（A→B 与 B→A
 //!    是不同事实，spec §2.1）。
+//!    **判同降级纪律**：待判集空或既有 canonical 名集空（冷启动——
+//!    same 平凡不可能）→ 零判同调用（与现状精确匹配路径零漂移）；判同
+//!    LLM 失败（HTTP 4xx/5xx）与坏 JSON → 计数跳过，待判整批走新建
+//!    （不丢数据）、不写 memo、不回退水位；不可达（连接错误）→ 整轮
+//!    `Err`（与抽取面同纪律）。**成本收敛**：判同只在非精确命中时发生
+//!    ——别名库丰富后稳态零 LLM 调用（same 落表即成级 ② 精确命中）。
 //! 5. **水位**（`ent:o:<owner>` 新键族，首扫全量）：值 = 本人 active 新
 //!    集最大 created_at。**逐条失败不回退**（编码级纪律）：单记忆
 //!    HTTP 4xx/5xx（`skipped_llm_error`）与坏 JSON（`skipped_parse_fail`）
@@ -69,8 +84,8 @@ use lingtai_core::model::{Memory, MemoryStatus, NewEvent};
 use lingtai_core::redact::redact_text;
 
 use crate::encode::{
-    DEFAULT_OWNER, is_unreachable, owner_of_scope_str, scope_of_owner, strip_code_fence,
-    truncate_chars,
+    DEFAULT_OWNER, content_hash16, is_unreachable, owner_of_scope_str, scope_of_owner,
+    strip_code_fence, truncate_chars,
 };
 
 /// 实体级 system prompt（中文常量；输出形状 spec §2.1 指定——实体/关系
@@ -87,6 +102,24 @@ pub const ENTITY_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的实体抽取器�
 只依据给出的记忆抽取，不得臆造；没有值得记录的关系就输出空数组，不要硬造。
 每条记忆最多抽取 8 个实体，只取最重要的。
 输出：仅一个 JSON 对象 {\"entities\": [{\"name\": \"postgresql\", \"type\": \"技术\"}], \"relations\": [{\"src\": \"lingtai\", \"predicate\": \"使用\", \"dst\": \"postgresql\"}]}，无其他文字。type 可省略，或用简短分类（人/组织/项目/技术/模块/地点/主题）。";
+
+/// 实体消歧判定 system prompt（M57 二期三级判同第 3 级，中文常量；输出
+/// 形状 spec §2 指定——same/distinct 双键单 JSON 对象）。判据铁则：
+/// **明确同一现实对象才 same**；不确定或不同 → distinct（保守口径——
+/// 误合污染图谱不可自动纠错 v1，错过的别名下一轮还有机会补判）。canonical
+/// 限既有清单（防臆造目标——写入面 link 对不存在目标必拒）。
+pub const DISAMBIG_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的实体消歧判定器。给你一批新抽取的实体名（candidates，可能带类型提示）和既有实体名清单（existing），判断每个新名是否与某个既有名指向同一个现实对象。
+只有明确认定两者是同一个现实对象才判 same（例如 postgres db 与 postgresql 指同一个数据库）；不确定、仅字面相似或判定是不同对象的，一律判 distinct。宁保守勿误合：把不同对象错误合并会污染图谱，而错过的别名下一轮还有机会补判。
+不要把字面相似但所指不同的名合并（如 apple 公司与 apple 水果）。
+same 的 canonical 必须取自 existing 清单，不得臆造；一个新名最多对应一个 canonical。
+输出：仅一个 JSON 对象 {\"same\": [{\"alias\": \"postgres db\", \"canonical\": \"postgresql\"}], \"distinct\": [\"nginx\"]}，无其他文字。alias 是 candidates 中的新名；distinct 是不与任何既有名相同的新名列表。";
+
+/// 判同调用的 max_tokens（单 JSON 小对象——名对清单，远小于抽取双数组）。
+const DISAMBIG_MAX_TOKENS: u32 = 1024;
+
+/// 判同输入既有名清单的总字符预算（沿 extraction_payload 的 body 480
+/// 同额——超长清单尾部丢弃，头部名优先：判同价值集中在高频近邻名）。
+const MAX_DISAMBIG_EXISTING_CHARS: usize = 480;
 
 /// 单记忆抽取调用的 max_tokens（双数组小对象，远小于 link 批量块）。
 const ENTITY_MAX_TOKENS: u32 = 2048;
@@ -115,6 +148,15 @@ pub fn entity_memo_key(owner: &str) -> String {
     format!("ent:o:{owner}")
 }
 
+/// dream_state 判同否决 memo 键（M57 二期，内容寻址）：`ea:<owner>:
+/// <hash16>` → 值 = 生效结论 JSON（`{"same":[...],"distinct":[...]}`，
+/// [`disambig_json`]）——命中时整批跳过 LLM 沿结论重放（link 幂等安全）。
+/// 沿 promote `pv:` 先例：待判集 + 既有名集不变不重送（hash 失配自动
+/// 解锁重判）；`ea:` 前缀独立命名空间，与既有键族不撞。
+pub fn entity_disambig_memo_key(owner: &str, hash16: &str) -> String {
+    format!("ea:{owner}:{hash16}")
+}
+
 /// 实体级一轮报告（聚合 = 各 owner 之和；`skipped_reason` 仅整轮 skip
 /// 态非 None——"disabled" / "no chat"）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -137,6 +179,14 @@ pub struct EntityReport {
     pub skipped_parse_fail: u64,
     /// 清洗剔除的条目数（坏实体/坏关系/超上限/自环/悬空端点/归一重名）。
     pub skipped_invalid: u64,
+    /// 经判同级（LLM 或 memo）落定结论的待判名数（M57 二期）。
+    pub disambiguated: u64,
+    /// 判同命中落表的别名链接数（link_entity_alias 成功，M57 二期）。
+    pub aliases_linked: u64,
+    /// 判同调用 HTTP 4xx/5xx 计数跳过（待判整批走新建，M57 二期）。
+    pub skipped_disambig_llm_error: u64,
+    /// 判同输出不可解析计数跳过（同上，不写 memo 下轮重试，M57 二期）。
+    pub skipped_disambig_parse_fail: u64,
     /// 整轮 skip 原因（"disabled" | "no chat"）；正常轮 None。
     pub skipped_reason: Option<String>,
 }
@@ -152,6 +202,10 @@ struct OwnerRep {
     skipped_llm_error: u64,
     skipped_parse_fail: u64,
     skipped_invalid: u64,
+    disambiguated: u64,
+    aliases_linked: u64,
+    skipped_disambig_llm_error: u64,
+    skipped_disambig_parse_fail: u64,
 }
 
 /// 清洗后的受控实体形态（name 已 trim + 归一 + 截断）。
@@ -220,6 +274,10 @@ pub async fn entity_pass(
         total.skipped_llm_error += rep.skipped_llm_error;
         total.skipped_parse_fail += rep.skipped_parse_fail;
         total.skipped_invalid += rep.skipped_invalid;
+        total.disambiguated += rep.disambiguated;
+        total.aliases_linked += rep.aliases_linked;
+        total.skipped_disambig_llm_error += rep.skipped_disambig_llm_error;
+        total.skipped_disambig_parse_fail += rep.skipped_disambig_parse_fail;
     }
     Ok(total)
 }
@@ -309,8 +367,9 @@ async fn entity_owner(
             // 空数组 = 正常（无关系不报错）：可见性计数
             report.no_relations += 1;
         }
-        // ---- 合并落库（T1 四法；scope = 记忆自身的 scope）----
-        // created/merged 分账：先探测既有行（归一名命中集）
+        // ---- 三级判同（M57 二期）+ 合并落库（T1 四法；scope = 记忆自身
+        // 的 scope）----
+        // 级 ① 精确命中 canonical：现状探测路径原样（归一名命中集）
         let names: Vec<String> = entities.iter().map(|e| e.name.clone()).collect();
         let existing: HashSet<String> = lt
             .store
@@ -319,17 +378,48 @@ async fn entity_owner(
             .into_iter()
             .map(|e| e.name)
             .collect();
+        // 级 ② 别名解析：未命中 canonical 者批量查既有别名表 → canonical id
+        let rest: Vec<String> = entities
+            .iter()
+            .filter(|e| !existing.contains(&e.name))
+            .map(|e| e.name.clone())
+            .collect();
+        let mut resolved: HashMap<String, String> = lt
+            .store
+            .list_entity_aliases(&scope, Some(&rest))
+            .await?
+            .into_iter()
+            .collect();
+        // 级 ③ LLM 批量判同：待判（未命中两者者）非空才送判（same 结果并
+        // 回 resolved 做 id 复用；失败整批走新建——不丢数据）
+        let pending: Vec<&CleanEntity> = entities
+            .iter()
+            .filter(|e| !existing.contains(&e.name) && !resolved.contains_key(&e.name))
+            .collect();
+        if !pending.is_empty() {
+            let same = disambiguate_step(lt, chat, owner, &scope, &pending, &mut report).await?;
+            resolved.extend(same);
+        }
+        // created/merged 分账落库：exact 命中 upsert 幂等复用（type 补填——
+        // 现状行为原样）；alias/same 命中直接复用 canonical id（不 upsert
+        // ——canonical 行由其原生轮定型，名永不改）；其余新建
         let mut id_by_name: HashMap<String, String> = HashMap::new();
         for e in &entities {
-            let id = lt
-                .store
-                .upsert_entity(&e.name, &scope, e.type_.as_deref())
-                .await?;
-            if existing.contains(&e.name) {
+            let id = if let Some(cid) = resolved.get(&e.name).cloned() {
                 report.entities_merged += 1;
+                cid
             } else {
-                report.entities_created += 1;
-            }
+                let id = lt
+                    .store
+                    .upsert_entity(&e.name, &scope, e.type_.as_deref())
+                    .await?;
+                if existing.contains(&e.name) {
+                    report.entities_merged += 1;
+                } else {
+                    report.entities_created += 1;
+                }
+                id
+            };
             id_by_name.entry(e.name.clone()).or_insert(id);
         }
         for r in &relations {
@@ -366,6 +456,9 @@ async fn entity_owner(
             "skipped_llm_error": report.skipped_llm_error,
             "skipped_parse_fail": report.skipped_parse_fail,
             "skipped_invalid": report.skipped_invalid,
+            // M57 二期 additive 两键（判同计数面）
+            "disambiguated": report.disambiguated,
+            "aliases_linked": report.aliases_linked,
         });
         lt.store
             .append_event(&NewEvent {
@@ -386,6 +479,275 @@ fn extraction_payload(m: &Memory) -> String {
     let title = title.as_deref().map(|t| truncate_chars(t, MAX_TITLE_CHARS));
     let body = truncate_chars(&body, MAX_BODY_CHARS);
     serde_json::json!({"title": title, "body": body}).to_string()
+}
+
+// ---- M57 二期：三级判同第 ③ 级（保守 LLM 批量判同 + 别名落表）----
+
+/// 判同结论（LLM 输出清洗后 / memo 重放的生效形态）：same 对 + 未覆盖
+/// 待判名保守并入的 distinct 名单（结论恒覆盖全部待判名——数据不丢）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DisambigResult {
+    /// 判 same 的 (alias, canonical 名) 对（alias ∈ 待判、canonical ∈ 既有
+    /// 名清单——防臆造，见 [`parse_disambig`]）。
+    same: Vec<(String, String)>,
+    /// 判 distinct（或未被结论覆盖）的待判名（走新建路径）。
+    distinct: Vec<String>,
+}
+
+/// 判同输出条目的宽松形状（逐条目解析——单条非法剔除不整体失败）。
+#[derive(serde::Deserialize)]
+struct RawPair {
+    alias: String,
+    canonical: String,
+}
+
+/// 单次判同调用的结局（错误面收口——沿 promote `JudgeOutcome` 先例：
+/// 不可达在调用方 bail 整轮，其余计数跳过）。
+enum DisambigOutcome {
+    /// 判定落定（含空结论——全批 distinct，保守正确）。
+    Done(DisambigResult),
+    /// chat 调用失败（HTTP 4xx/5xx；不可达由调用方 [`is_unreachable`]
+    /// 判定后 bail）。
+    LlmError(anyhow::Error),
+    /// 输出不可解析（整体非 JSON 对象）。
+    ParseFail(anyhow::Error),
+}
+
+/// 三级判同第 ③ 级内核（M57 二期，逐记忆一调）：待判名批量**单次** LLM
+/// 判同 + 否决 memo 记忆化。返回 same 映射（alias → canonical_id，已
+/// `link_entity_alias` 落表——canonical 名永不改）供主循环 id 复用；
+/// distinct 名不在此处理（主循环走 upsert 新建）。
+///
+/// 成本纪律：既有 canonical 名集空（冷启动）→ 零 LLM 直返（same 平凡
+/// 不可能，与现状精确匹配路径零漂移）；memo（`ea:<owner>:<hash16>`，
+/// 待判集+既有名集内容寻址）命中 → 整批跳过 LLM 沿结论重放（link 幂等
+/// 安全；结论解析失败当未命中重送——防御）。失败纪律（沿 entity pass
+/// 编码级）：不可达 → `Err`（调用方 bail 整轮，水位不动）；HTTP 4xx/5xx
+/// 与坏 JSON → 计数跳过（待判整批走新建，不丢数据），**不写 memo**
+/// （坏输出是模型问题非内容问题，下轮重试——promote 同款）。
+async fn disambiguate_step(
+    lt: &Lingtai,
+    chat: &ChatClient,
+    owner: &str,
+    scope: &str,
+    pending: &[&CleanEntity],
+    report: &mut OwnerRep,
+) -> anyhow::Result<HashMap<String, String>> {
+    // 既有 canonical (name, id) 全量：判同输入的既有名清单 + same 目标解析
+    let all: Vec<(String, String)> = lt
+        .store
+        .entities_for(scope, None)
+        .await?
+        .into_iter()
+        .map(|e| (e.name, e.id))
+        .collect();
+    if all.is_empty() {
+        return Ok(HashMap::new()); // 冷启动：无可判对象，零 LLM（现状零漂移）
+    }
+    let existing_names: Vec<String> = all.iter().map(|(n, _)| n.clone()).collect();
+    let memo_key =
+        entity_disambig_memo_key(owner, &content_hash16(&disambig_hash_input(pending, &all)));
+
+    // memo 命中 → 整批跳过 LLM 沿结论重放（解析失败当未命中重送）
+    let judged = match lt.store.get_dream_state(&memo_key).await? {
+        Some(cached) => parse_disambig(&cached, pending, &existing_names).ok(),
+        None => None,
+    };
+    let dr = match judged {
+        Some(dr) => dr,
+        None => match disambiguate_names(chat, pending, &existing_names).await {
+            DisambigOutcome::Done(dr) => {
+                // memo 记忆化（生效结论——same + 未覆盖名并入 distinct）
+                lt.store
+                    .set_dream_state(&memo_key, &disambig_json(&dr))
+                    .await?;
+                dr
+            }
+            DisambigOutcome::LlmError(e) => {
+                if is_unreachable(&e) {
+                    anyhow::bail!(
+                        "dream entity round aborted at owner {owner}: disambig chat \
+                         unreachable: {e:#}"
+                    );
+                }
+                tracing::warn!(owner, error = %e,
+                    "dream entity: disambig chat call failed; batch falls back to \
+                     new entities");
+                report.skipped_disambig_llm_error += 1;
+                return Ok(HashMap::new()); // 整批走新建（不丢数据），不回退水位
+            }
+            DisambigOutcome::ParseFail(e) => {
+                tracing::warn!(owner, error = %e,
+                    "dream entity: disambig output not parseable; batch falls back to \
+                     new entities (no memo; retried next round)");
+                report.skipped_disambig_parse_fail += 1;
+                return Ok(HashMap::new());
+            }
+        },
+    };
+
+    report.disambiguated += pending.len() as u64; // 结论恒覆盖全部待判名
+    let mut same_map: HashMap<String, String> = HashMap::new();
+    for (alias, canonical) in &dr.same {
+        let Some((_, cid)) = all.iter().find(|(n, _)| n == canonical) else {
+            continue; // 防御：清洗保证在清单内，到不了这里
+        };
+        match lt
+            .store
+            .link_entity_alias(cid, alias, scope, "dream.entity")
+            .await
+        {
+            Ok(()) => report.aliases_linked += 1,
+            Err(e) => {
+                // link 失败（如并发写撞校验）：计数外的保守降级——该别名走
+                // 新建（数据不丢），warn 可观测
+                tracing::warn!(owner, alias, canonical, error = %e,
+                    "dream entity: link_entity_alias failed; alias falls back to new \
+                     entity");
+                continue;
+            }
+        }
+        same_map.insert(alias.clone(), cid.clone());
+    }
+    Ok(same_map)
+}
+
+/// 单次判同 LLM 调用 + 解析（纯 chat 交互，不触 store）。
+async fn disambiguate_names(
+    chat: &ChatClient,
+    pending: &[&CleanEntity],
+    existing_names: &[String],
+) -> DisambigOutcome {
+    let user = disambig_payload(pending, existing_names);
+    match chat
+        .complete(DISAMBIG_SYSTEM_PROMPT, &user, DISAMBIG_MAX_TOKENS)
+        .await
+    {
+        Err(e) => DisambigOutcome::LlmError(e),
+        Ok(raw) => match parse_disambig(&raw, pending, existing_names) {
+            Ok(dr) => DisambigOutcome::Done(dr),
+            Err(e) => DisambigOutcome::ParseFail(e),
+        },
+    }
+}
+
+/// 解析并清洗判同输出（M17 纪律——逐条目剔除不整体失败）：先
+/// [`strip_code_fence`] 提取载荷（容忍围栏与前后闲聊），整体须为 JSON
+/// **对象**（否则 Err——调用方计数跳过）；`same`/`distinct` 键缺省/null/
+/// 型错容忍为空（空结论 = 全批 distinct，保守正确）。逐条目清洗：
+/// - same：alias/canonical trim 后非空、alias ∈ 待判集、canonical ∈
+///   既有名清单（防臆造——不在清单的目标 link 必拒）、重复 alias
+///   keep-first；不合规条目剔除（该名保守走新建）；
+/// - distinct：名 ∈ 待判集且未被 same 认领，不在待判集的忽略。
+///
+/// **未被结论覆盖的待判名保守并入 distinct**（数据不丢——走新建）。
+/// 返回生效结论（恒覆盖全部待判名）。memo 值重放共用此口径（结论本身
+/// 已覆盖完整，重放幂等）。
+fn parse_disambig(
+    raw: &str,
+    pending: &[&CleanEntity],
+    existing_names: &[String],
+) -> anyhow::Result<DisambigResult> {
+    let v: serde_json::Value = serde_json::from_str(strip_code_fence(raw))
+        .context("disambig output is not a JSON object")?;
+    let obj = v
+        .as_object()
+        .context("disambig output is not a JSON object")?;
+    let cand: HashSet<&str> = pending.iter().map(|e| e.name.as_str()).collect();
+    let existing: HashSet<&str> = existing_names.iter().map(|s| s.as_str()).collect();
+
+    let mut same: Vec<(String, String)> = Vec::new();
+    let mut claimed: HashSet<String> = HashSet::new();
+    if let Some(serde_json::Value::Array(arr)) = obj.get("same") {
+        for item in arr {
+            let Ok(p) = serde_json::from_value::<RawPair>(item.clone()) else {
+                continue; // 单条目解析失败：剔除不整体失败
+            };
+            let (a, c) = (p.alias.trim().to_string(), p.canonical.trim().to_string());
+            if a.is_empty()
+                || c.is_empty()
+                || !cand.contains(a.as_str())
+                || !existing.contains(c.as_str())
+                || !claimed.insert(a.clone())
+            {
+                continue; // 防臆造/重复认领：剔除后该名保守走新建
+            }
+            same.push((a, c));
+        }
+    }
+    let mut distinct: Vec<String> = Vec::new();
+    if let Some(serde_json::Value::Array(arr)) = obj.get("distinct") {
+        for item in arr {
+            let Some(s) = item.as_str() else { continue };
+            let s = s.trim();
+            if !s.is_empty() && cand.contains(s) && !claimed.contains(s) {
+                distinct.push(s.to_string());
+            }
+        }
+    }
+    // 未被结论覆盖的待判名保守并入 distinct（数据不丢；claimed = same
+    // 认领集，distinct 已含者不重复）
+    for e in pending {
+        if !claimed.contains(e.name.as_str()) && !distinct.contains(&e.name) {
+            distinct.push(e.name.clone());
+        }
+    }
+    Ok(DisambigResult { same, distinct })
+}
+
+/// 判同输入 payload（恒脱敏 + 截断，沿 [`extraction_payload`] 口径）：
+/// `{"candidates": [{"name","type"}], "existing": [名]}`——候选名截
+/// [`MAX_ENTITY_NAME_CHARS`]/type 截 [`MAX_TYPE_CHARS`]（清洗口径同额）；
+/// 既有名清单总预算 [`MAX_DISAMBIG_EXISTING_CHARS`]（body 同额——超预算
+/// 尾部丢弃，数组保持合法 JSON）。
+fn disambig_payload(pending: &[&CleanEntity], existing_names: &[String]) -> String {
+    let candidates: Vec<serde_json::Value> = pending
+        .iter()
+        .map(|e| {
+            let red_name = redact_text(&e.name);
+            let name = truncate_chars(&red_name.0, MAX_ENTITY_NAME_CHARS);
+            let type_ = e
+                .type_
+                .as_deref()
+                .map(|t| truncate_chars(&redact_text(t).0, MAX_TYPE_CHARS).to_string());
+            serde_json::json!({"name": name, "type": type_})
+        })
+        .collect();
+    let mut picked: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for n in existing_names {
+        let red = redact_text(n);
+        let piece = truncate_chars(&red.0, MAX_ENTITY_NAME_CHARS).to_string();
+        let cost = piece.chars().count() + 4; // 引号 + 分隔的均摊开销
+        if used + cost > MAX_DISAMBIG_EXISTING_CHARS {
+            break;
+        }
+        used += cost;
+        picked.push(piece);
+    }
+    serde_json::json!({"candidates": candidates, "existing": picked}).to_string()
+}
+
+/// memo hash 输入（确定性）：待判名集与既有名集各自**排序后** join（集合
+/// 序敏感、到达序不敏感——同集不同序同 hash），两段 `\n\n` 分隔（promote
+/// `content_hash16_of` 同形态；id 不入 hash——canonical 名是稳定判定源）。
+fn disambig_hash_input(pending: &[&CleanEntity], all: &[(String, String)]) -> String {
+    let mut cand: Vec<&str> = pending.iter().map(|e| e.name.as_str()).collect();
+    cand.sort_unstable();
+    let mut names: Vec<&str> = all.iter().map(|(n, _)| n.as_str()).collect();
+    names.sort_unstable();
+    format!("{}\n\n{}", cand.join("\n"), names.join("\n"))
+}
+
+/// memo 值序列化（生效结论 JSON——`parse_disambig` 可重放的同构形态）。
+fn disambig_json(dr: &DisambigResult) -> String {
+    serde_json::json!({
+        "same": dr.same.iter()
+            .map(|(a, c)| serde_json::json!({"alias": a, "canonical": c}))
+            .collect::<Vec<_>>(),
+        "distinct": dr.distinct,
+    })
+    .to_string()
 }
 
 /// LLM 输出条目的宽松形状（逐条目解析——M17 纪律：单条非法不整体失败；
@@ -733,5 +1095,203 @@ mod tests {
         m.title = None;
         let v: serde_json::Value = serde_json::from_str(&extraction_payload(&m)).unwrap();
         assert!(v["title"].is_null());
+    }
+
+    // ---- M57 二期：判同 prompt / memo 键 / 解析清洗 / payload（单元面）----
+
+    fn ce(name: &str, type_: Option<&str>) -> CleanEntity {
+        CleanEntity {
+            name: name.into(),
+            type_: type_.map(|t| t.into()),
+        }
+    }
+
+    /// 判同 prompt 关键措辞抽样锁定（brief 判据铁则 + 输出形状沿
+    /// ENTITY_SYSTEM_PROMPT 文案纪律）。
+    #[test]
+    fn disambig_prompt_constant_locked() {
+        assert!(DISAMBIG_SYSTEM_PROMPT.starts_with("你是 LingTai 灵台的实体消歧判定器"));
+        assert!(
+            DISAMBIG_SYSTEM_PROMPT.contains("同一个现实对象"),
+            "判据：明确同一才 same"
+        );
+        assert!(
+            DISAMBIG_SYSTEM_PROMPT.contains("不确定"),
+            "不确定 → distinct"
+        );
+        assert!(DISAMBIG_SYSTEM_PROMPT.contains("宁保守勿误合"), "保守口径");
+        assert!(
+            DISAMBIG_SYSTEM_PROMPT.contains("不得臆造"),
+            "canonical 限既有清单"
+        );
+        assert!(DISAMBIG_SYSTEM_PROMPT.contains("仅一个 JSON 对象"));
+        assert!(
+            DISAMBIG_SYSTEM_PROMPT
+                .contains(r#""same": [{"alias": "postgres db", "canonical": "postgresql"}]"#)
+        );
+        assert!(DISAMBIG_SYSTEM_PROMPT.contains(r#""distinct": ["nginx"]"#));
+    }
+
+    /// memo 键 `ea:<owner>:<hash16>`：沿 promote `pv:` 先例的 owner 命名
+    /// 空间形态；与既有 dream_state 键族（含本 pass 水位 `ent:o:`）不撞。
+    #[test]
+    fn disambig_memo_key_format_and_prefix_isolation() {
+        assert_eq!(
+            entity_disambig_memo_key("default", "0123456789abcdef"),
+            "ea:default:0123456789abcdef"
+        );
+        assert_ne!(
+            entity_disambig_memo_key("alice", "ab"),
+            entity_disambig_memo_key("bob", "ab"),
+            "逐 owner 隔离"
+        );
+        for prefix in [
+            "enc:o:", "pf:o:", "lk:o:", "ent:o:", "ug:", "nm:", "mj:", "pv:", "gv:",
+        ] {
+            assert!(!entity_disambig_memo_key("default", "0123456789abcdef").starts_with(prefix));
+        }
+    }
+
+    /// 判同输出解析：正常形态 + 围栏容忍 + alias/canonical 集内校验 +
+    /// 未覆盖待判名保守并入 distinct（数据不丢）。
+    #[test]
+    fn parse_disambig_normal_fenced_and_conservative_fill() {
+        let (a, b) = (ce("postgres db", Some("数据库")), ce("nginx", None));
+        let pending = [&a, &b];
+        let existing = vec!["postgresql".to_string(), "lingtai".to_string()];
+        // 围栏 + 闲聊容忍（strip_code_fence 复用）
+        let chatty = "判定完成：\n```json\n{\"same\":[{\"alias\":\"postgres db\",\
+                      \"canonical\":\"postgresql\"}],\"distinct\":[\"nginx\"]}\n```\n以上。";
+        let dr = parse_disambig(chatty, &pending, &existing).unwrap();
+        assert_eq!(dr.same, vec![("postgres db".into(), "postgresql".into())]);
+        assert_eq!(dr.distinct, vec!["nginx".to_string()]);
+
+        // 未覆盖名（distinct 列表漏了 nginx）→ 保守并入 distinct
+        let dr = parse_disambig(
+            r#"{"same":[{"alias":"postgres db","canonical":"postgresql"}],"distinct":[]}"#,
+            &pending,
+            &existing,
+        )
+        .unwrap();
+        assert_eq!(dr.distinct, vec!["nginx".to_string()], "未判名不丢——走新建");
+
+        // 键缺省 / null / 型错：容忍为空结论（整批 distinct——保守正确）
+        for raw in [
+            r#"{}"#,
+            r#"{"same":null,"distinct":null}"#,
+            r#"{"same":"x"}"#,
+        ] {
+            let dr = parse_disambig(raw, &pending, &existing).unwrap();
+            assert!(dr.same.is_empty());
+            assert_eq!(dr.distinct.len(), 2, "{raw}：全批保守 distinct");
+        }
+        // 整体非对象 → Err（parse_fail 由调用方计数）
+        assert!(parse_disambig("not json", &pending, &existing).is_err());
+        assert!(parse_disambig(r#"[{"alias":"x"}]"#, &pending, &existing).is_err());
+    }
+
+    /// 防臆造清洗：alias 不在待判集 / canonical 不在既有清单 / 坏条目 /
+    /// 重复 alias → 条目剔除（该名保守走新建），合法条目照常存活。
+    #[test]
+    fn parse_disambig_rejects_fabricated_and_duplicates() {
+        let (a, b) = (ce("postgres db", None), ce("nginx", None));
+        let pending = [&a, &b];
+        let existing = vec!["postgresql".to_string()];
+        let dr = parse_disambig(
+            r#"{"same":[
+                {"alias":"ghost name","canonical":"postgresql"},
+                {"alias":"postgres db","canonical":"fabricated target"},
+                {"alias":"postgres db","canonical":"postgresql"},
+                {"alias":"postgres db","canonical":"postgresql"},
+                {"alias":"","canonical":"postgresql"},
+                "坏条目"],
+               "distinct":["postgres db","不在待判集的名"]}"#,
+            &pending,
+            &existing,
+        )
+        .unwrap();
+        // 首条合法 same 存活（keep-first）；其余剔除
+        assert_eq!(dr.same, vec![("postgres db".into(), "postgresql".into())]);
+        // distinct 面的 "postgres db" 已是 same → 忽略；只剩 nginx
+        assert_eq!(dr.distinct, vec!["nginx".to_string()]);
+    }
+
+    /// 判同输入 payload：恒脱敏（extraction_payload 同款）+ 名/type 截断
+    /// （清洗口径 120/40）+ 既有名清单总预算 480 chars（body 同额）。
+    #[test]
+    fn disambig_payload_redacts_and_truncates() {
+        let (a, b) = (
+            ce(
+                &format!("含密钥 sk-live-abcdef1234567890 的{}", "长".repeat(300)),
+                Some(&"类".repeat(100)),
+            ),
+            ce("postgres db", None),
+        );
+        let pending = [&a, &b];
+        let mut existing: Vec<String> = (0..80).map(|i| format!("existing-entity-{i}")).collect();
+        existing.push("含密钥 sk-live-abcdef1234567890".into());
+        let s = disambig_payload(&pending, &existing);
+        assert!(!s.contains("sk-live-abcdef1234567890"), "恒脱敏");
+        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        let name = v["candidates"][0]["name"].as_str().unwrap();
+        assert_eq!(name.chars().count(), MAX_ENTITY_NAME_CHARS, "名截 120");
+        assert_eq!(
+            v["candidates"][0]["type"].as_str().unwrap().chars().count(),
+            MAX_TYPE_CHARS,
+            "type 截 40"
+        );
+        assert_eq!(v["candidates"][1]["name"], serde_json::json!("postgres db"));
+        // 清单预算截断：80+ 名只装下预算内前缀（远小于全量），数组仍合法
+        let picked = v["existing"].as_array().unwrap();
+        assert!(
+            picked.len() < existing.len(),
+            "超预算尾部丢弃（装下 {} / {}）",
+            picked.len(),
+            existing.len()
+        );
+        let total: usize = picked
+            .iter()
+            .map(|n| n.as_str().unwrap().chars().count() + 4)
+            .sum();
+        assert!(total <= MAX_DISAMBIG_EXISTING_CHARS, "总预算 480 不越界");
+        // type 缺省：null 形态（候选不带 type 信号）
+        assert!(v["candidates"][1]["type"].is_null());
+    }
+
+    /// memo hash 输入确定性：待判/既有两集**集合序**敏感、**到达序**不敏
+    /// 感（同集不同序同 hash；任一集变 → hash 变——集不变不重送的前提）。
+    #[test]
+    fn disambig_hash_input_set_semantics() {
+        let a = ce("nginx", None);
+        let b = ce("postgres db", None);
+        let ab = [&a, &b];
+        let ba = [&b, &a];
+        let all1 = vec![
+            ("postgresql".into(), "01A".into()),
+            ("lingtai".into(), "01B".into()),
+        ];
+        let all2 = vec![
+            ("lingtai".into(), "01B".into()),
+            ("postgresql".into(), "01A".into()),
+        ];
+        let h1 = content_hash16(&disambig_hash_input(&ab, &all1));
+        assert_eq!(
+            h1,
+            content_hash16(&disambig_hash_input(&ba, &all2)),
+            "集合同 → 同 hash"
+        );
+        let all3 = vec![("postgresql".into(), "01A".into())];
+        assert_ne!(
+            h1,
+            content_hash16(&disambig_hash_input(&ab, &all3)),
+            "既有名集变 → hash 变"
+        );
+        let n = ce("nginx", None);
+        let c = [&n];
+        assert_ne!(
+            h1,
+            content_hash16(&disambig_hash_input(&c, &all1)),
+            "待判集变 → hash 变"
+        );
     }
 }
