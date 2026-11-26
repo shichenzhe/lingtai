@@ -1,0 +1,41 @@
+# LingTai LDAP 测试矩阵 bootstrap（M50 Task 9）：osixia/openldap 2.x 启动导入
+# （路径与 env 见 docker-compose.yml 头注释）。基础后缀 dc=lingtai,dc=test
+# 由镜像按 OPENLDAP_BOOTSTRAP_SUFFIX 自建——本文件只加其下的 OU 与账号
+# （重复加基础条目会撞 already exists）。
+#
+# userPassword 用明文：这是公开的测试夹具（密码即文档），生产部署严禁
+# 明文落 ldif；OpenLDAP 对无 {scheme} 前缀的 userPassword 做字面比较，
+# simple bind 语义不变。
+#
+# 账号清单（lingtai-serve 真库用例 ldap_real.rs 与 CLI e2e 的契约）：
+#   uid=alice   ou=people  alicepass  直绑形态终端用户
+#   uid=bob     ou=people  bobpass    搜索形态终端用户
+#   cn=lingtai-svc ou=svc  svcpass    搜索形态服务账号（bind 后检索 people）
+
+dn: ou=people,dc=lingtai,dc=test
+objectClass: organizationalUnit
+ou: people
+
+dn: ou=svc,dc=lingtai,dc=test
+objectClass: organizationalUnit
+ou: svc
+
+dn: uid=alice,ou=people,dc=lingtai,dc=test
+objectClass: inetOrgPerson
+uid: alice
+cn: Alice Liddell
+sn: Liddell
+userPassword: alicepass
+
+dn: uid=bob,ou=people,dc=lingtai,dc=test
+objectClass: inetOrgPerson
+uid: bob
+cn: Bob Brown
+sn: Brown
+userPassword: bobpass
+
+dn: cn=lingtai-svc,ou=svc,dc=lingtai,dc=test
+objectClass: organizationalRole
+objectClass: simpleSecurityObject
+cn: lingtai-svc
+userPassword: svcpass

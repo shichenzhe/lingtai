@@ -8,6 +8,10 @@
 //! M50 Task 4 加 `ldap_test_app`：`authed_test_app` 同生产形态 + AppState
 //! 注入 `MockVerifier` 与 `[auth.ldap]` 配置快照 + 身份表开 ldap login
 //! 放行位（`run()` 装配的同构注入——tests/ldap_login.rs 消费）。
+//!
+//! M50 Task 9 加 `ldap_verifier_test_app`（`ldap_test_app` 的泛化底座，
+//! 验证器入参为 `Arc<dyn LdapVerifier>`）：真库用例 tests/ldap_real.rs 经
+//! 此注入生产 `Ldap3Verifier`（Mock 是其同位替身——夹具不关心实现）。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -19,6 +23,11 @@ use lingtai_serve::{AppState, build_router_with_identities};
 
 /// 带鉴权测试 router（tests/users.rs 同款生产形态）：`bootstrap_token`
 /// 即 serve `[server] auth_token` 的等价入参（建号通道的超管凭证）。
+///
+/// `#[allow(dead_code)]`：共享夹具模块按测试二进制各编译一份，消费是
+/// per-binary subset（ldap_real 只用 ldap 系夹具）——同
+/// [`ldap_test_app`] 的既有豁免理由。
+#[allow(dead_code)]
 pub(crate) fn authed_test_app(dir: &Path, bootstrap_token: &str) -> (axum::Router, Arc<Lingtai>) {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
     let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
@@ -54,6 +63,21 @@ pub(crate) fn ldap_test_app(
     ldap: lingtai_serve::LdapCfg,
     verifier: std::sync::Arc<lingtai_serve::ldap::MockVerifier>,
 ) -> (axum::Router, Arc<Lingtai>) {
+    ldap_verifier_test_app(dir, bootstrap_token, ldap, verifier)
+}
+
+/// [`ldap_test_app`] 的泛化底座（M50 Task 9）：验证器入参直接是
+/// `Arc<dyn LdapVerifier>`——真库用例（tests/ldap_real.rs）注入生产
+/// `Ldap3Verifier`，Mock 用例注入 `MockVerifier`，装配面一字不差。
+///
+/// `#[allow(dead_code)]` 同上（消费方是测试二进制 subset 的固有形态）。
+#[allow(dead_code)]
+pub(crate) fn ldap_verifier_test_app(
+    dir: &Path,
+    bootstrap_token: &str,
+    ldap: lingtai_serve::LdapCfg,
+    verifier: std::sync::Arc<dyn lingtai_serve::ldap::LdapVerifier>,
+) -> (axum::Router, Arc<Lingtai>) {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
     let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
     let state = AppState {
@@ -65,7 +89,7 @@ pub(crate) fn ldap_test_app(
             default_scope: "personal:default".into(),
         },
         ldap: Some(ldap),
-        ldap_verifier: Some(verifier as std::sync::Arc<dyn lingtai_serve::ldap::LdapVerifier>),
+        ldap_verifier: Some(verifier),
     };
     let ids =
         AuthIdentities::db_backed(Some(bootstrap_token.into()), Arc::clone(&lt)).with_ldap_login();

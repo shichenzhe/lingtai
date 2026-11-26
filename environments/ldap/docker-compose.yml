@@ -1,0 +1,45 @@
+# M50（Task 9）：LDAP 真库测试矩阵——osixia/openldap 单容器。
+#
+# ⚠️ 2.x 系与 1.x（网上旧文档主力）三处不兼容，实测定案：
+#   1. env 全换名：LDAP_DOMAIN/LDAP_ADMIN_PASSWORD 等 1.x 变量被静默忽略
+#      （后缀落回 dc=example,dc=org、root 密码随机生成），须用
+#      OPENLDAP_BOOTSTRAP_* 系；
+#   2. ldif 导入路径：/container/services/openldap-bootstrap/assets/ldif/
+#      data/custom/（1.x 的 /container/service/slapd/assets/config/
+#      bootstrap/ldif/custom/ 无效）；
+#   3. 监听端口缺省 ldap://:3890 / ldaps://:6360——显式 OPENLDAP_URLS
+#      钉回标准 389（宿主映射 1389:389 同 pg17-all「容器内标准端口」惯例）。
+#
+# bootstrap ldif 预置：ou=people 下 uid=alice / uid=bob（直绑与搜索形态的
+# 终端用户）+ ou=svc 下 cn=lingtai-svc（搜索形态服务账号）。
+# 数据不挂卷：down 即销毁容器文件系统 = 完整重置（下次 up 重导 ldif）——
+# 测试矩阵要的就是可重置性，勿加 named volume。
+# 起停 / 重置 / 冒烟见同目录 README.md；跑真库用例前先 up -d 等 healthy。
+services:
+  ldap:
+    image: osixia/openldap:2.6.15
+    container_name: lingtai-openldap-test
+    environment:
+      OPENLDAP_BOOTSTRAP_ORGANIZATION: "LingTai Test"
+      OPENLDAP_BOOTSTRAP_SUFFIX: "dc=lingtai,dc=test"
+      # 目录管理员 cn=admin,dc=lingtai,dc=test / admin 的 {SSHA} 形态
+      # （2.x 只认哈希入参；明文变量不存在——ensure_hashed_password 空
+      # 值即随机生成并打日志）。SSHA = sha1(密码+盐)，生成即固化可复用
+      OPENLDAP_BOOTSTRAP_DATA_ROOT_PASSWORD_HASHED: "{SSHA}UBz6FRbUjAtoT69tPTUcr9LFJjExA9FPcQDahg=="
+      # 明文 389 起栈（测试矩阵不启 TLS：LdapCfg 校验④只锁 ldaps+starttls
+      # 双重封装，明文 + starttls=false 是合法形态）
+      OPENLDAP_URLS: "ldap://:389"
+    volumes:
+      # 2.x 导入路径（见头注释②）：启动时自动并入 custom/ 下全部 ldif
+      - ./bootstrap.ldif:/container/services/openldap-bootstrap/assets/ldif/data/custom/lingtai.ldif:ro
+    ports:
+      - "127.0.0.1:1389:389"
+    healthcheck:
+      # 服务账号 bind + search 命中 alice = slapd 已起 + ldif 已导入 +
+      # 认证与检索面就绪（2.x 缺省 ACL 禁匿名读，探测必须带凭证；
+      # ldapsearch 零命中也退 0，grep numEntries 才是真断言）
+      test: ["CMD-SHELL", "ldapsearch -x -H ldap://localhost:389 -D cn=lingtai-svc,ou=svc,dc=lingtai,dc=test -w svcpass -b ou=people,dc=lingtai,dc=test '(uid=alice)' dn | grep -q 'numEntries: 1'"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
