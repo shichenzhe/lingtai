@@ -1074,17 +1074,27 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
             .context("check users presence (v16)")?
             .try_get(0)
             .context("check users presence (v16)")?;
-        let users_v15_shape: Option<String> = sqlx::query(
-            "SELECT attname FROM pg_attribute \
-             WHERE attrelid = 'users'::regclass AND attname = 'token_hash' \
-               AND attnum > 0 AND NOT attisdropped",
-        )
-        .fetch_optional(pool)
-        .await
-        .context("check users.token_hash presence (v16)")?
-        .map(|r| r.try_get(0))
-        .transpose()
-        .context("check users.token_hash presence (v16)")?;
+        // users.token_hash 列探针仅在 users 在场时执行（审查 Important-1）：
+        // `'users'::regclass` 在表缺席时**抛** relation does not exist
+        // （`to_regclass` 才 NULL 安全）——无条件执行会击穿链后 v8 users
+        // 自愈路径（连接在到达自愈前即报错），users 缺席态由触发条件里的
+        // `users_present.is_none()` 兜住（migrate_v16_stmts 内前置 MIGRATE_V8
+        // 重放收敛）。
+        let users_v15_shape: Option<String> = if users_present.is_some() {
+            sqlx::query(
+                "SELECT attname FROM pg_attribute \
+                 WHERE attrelid = 'users'::regclass AND attname = 'token_hash' \
+                   AND attnum > 0 AND NOT attisdropped",
+            )
+            .fetch_optional(pool)
+            .await
+            .context("check users.token_hash presence (v16)")?
+            .map(|r| r.try_get(0))
+            .transpose()
+            .context("check users.token_hash presence (v16)")?
+        } else {
+            None
+        };
         if current < 16
             || tokens_missing.is_none()
             || users_present.is_none()
@@ -10831,6 +10841,100 @@ mod dual_tests {
             vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
             "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
              user_tokens 多 token 表，M50）"
+        );
+    }
+
+    /// M15+M50：users 自愈——PG 臂（审查 Important-1 覆盖用例，与 sqlite
+    /// `open_self_heals_dropped_users` 同口径）：users/user_tokens 齐 DROP
+    /// （v16 起 FK 要求先删子表）→ 重连**不得**在 `'users'::regclass` 列
+    /// 探针上抛 relation does not exist，而是自愈收敛 v16 形态（v16 专段
+    /// 前置 MIGRATE_V8 重放建 v8 形态空表 + 搬运步收走 token_hash 列）；
+    /// 账号/令牌行不恢复（身份数据自证不能——空表后 bootstrap 重建，
+    /// M10-TA4 教义）；DAO 随即可用；重连幂等；版本账不动。
+    #[tokio::test]
+    async fn pg_self_heals_dropped_users() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，users 自愈 PG 用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        {
+            let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+                .await
+                .unwrap();
+            s.truncate_for_test().await.expect("truncate PG 测试表");
+            s.create_user("alice", "hash-alice", false).await.unwrap();
+            assert_eq!(s.list_users().await.unwrap().len(), 1, "前置：行已落");
+            assert_eq!(
+                s.list_tokens("alice").await.unwrap().len(),
+                1,
+                "前置：令牌行已落"
+            );
+            // FK 序齐 DROP（版本账不动——「表缺失但已记账」即自愈判定条件）
+            sqlx::query("DROP TABLE user_tokens")
+                .execute(&s.pool)
+                .await
+                .unwrap();
+            sqlx::query("DROP TABLE users")
+                .execute(&s.pool)
+                .await
+                .unwrap();
+        }
+
+        // 重连：users 缺席不得炸列探针，自愈收敛 v16 形态（空表——账号与
+        // 令牌行不恢复，重发即恢复）
+        let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .expect("users 表缺席时 connect 应走自愈而非列探针报错");
+        assert!(
+            s2.list_users().await.unwrap().is_empty(),
+            "自愈补建的是空表（账号不恢复）"
+        );
+        assert!(
+            s2.list_tokens("alice").await.unwrap().is_empty(),
+            "令牌行不恢复"
+        );
+        s2.create_user("bob", "hash-bob", false).await.unwrap();
+        assert_eq!(s2.list_users().await.unwrap().len(), 1, "DAO 随即可用");
+        // 收敛断言：users 回 v16 形态（无 token_hash 列——非 v8 重放残态）
+        let gone: Option<String> = sqlx::query(
+            "SELECT attname FROM pg_attribute \
+             WHERE attrelid = 'users'::regclass AND attname = 'token_hash' \
+               AND attnum > 0 AND NOT attisdropped",
+        )
+        .fetch_optional(&s2.pool)
+        .await
+        .unwrap()
+        .map(|r| r.try_get(0))
+        .transpose()
+        .unwrap();
+        assert!(
+            gone.is_none(),
+            "自愈收敛回 v16 形态（users 无 token_hash 列）"
+        );
+        drop(s2);
+
+        // 重连幂等（行保留）+ 版本账不动
+        let s3 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        assert_eq!(
+            s3.list_users().await.unwrap().len(),
+            1,
+            "重连幂等（行保留）"
+        );
+        let versions: Vec<i64> =
+            sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
+                .fetch_all(&s3.pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.try_get::<i64, _>(0).unwrap())
+                .collect();
+        assert_eq!(
+            versions,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            "自愈不得改写版本账"
         );
     }
 
