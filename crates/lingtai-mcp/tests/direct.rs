@@ -4,10 +4,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use lingtai_core::Lingtai;
-use lingtai_core::model::{MemoryStatus, MemoryType};
+use lingtai_core::model::{MemoryStatus, MemoryType, ProposalPatch};
 use lingtai_mcp::{
-    AddMemoryRequest, CaptureEvent, DirectBackend, MemoryBackend, MemoryDto, capture_event,
+    AddMemoryRequest, CaptureEvent, DirectBackend, MemServer, MemoryBackend, MemoryDto,
+    capture_event,
 };
+use rmcp::ServiceExt;
 
 #[tokio::test]
 async fn direct_backend_crud() {
@@ -908,6 +910,45 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         id: &str,
     ) -> anyhow::Result<Option<lingtai_core::model::Memory>> {
         lingtai_core::backend::StoreBackend::get_memory_quiet(self.inner.as_ref(), id).await
+    }
+    // M51 提案三方法（trait 义务——纯转发，毒针面只覆盖读路径）
+    async fn propose_memory_edit(
+        &self,
+        target_id: &str,
+        patch: &lingtai_core::model::ProposalPatch,
+    ) -> anyhow::Result<lingtai_core::model::Memory> {
+        lingtai_core::backend::StoreBackend::propose_memory_edit(
+            self.inner.as_ref(),
+            target_id,
+            patch,
+        )
+        .await
+    }
+    async fn propose_memory_deprecation(
+        &self,
+        target_id: &str,
+        reason: &str,
+    ) -> anyhow::Result<lingtai_core::model::Memory> {
+        lingtai_core::backend::StoreBackend::propose_memory_deprecation(
+            self.inner.as_ref(),
+            target_id,
+            reason,
+        )
+        .await
+    }
+    async fn apply_memory_proposal(
+        &self,
+        proposal_id: &str,
+        actor: &str,
+        reason: &str,
+    ) -> anyhow::Result<lingtai_core::model::Memory> {
+        lingtai_core::backend::StoreBackend::apply_memory_proposal(
+            self.inner.as_ref(),
+            proposal_id,
+            actor,
+            reason,
+        )
+        .await
     }
     async fn touch_accessed(&self, ids: &[String]) -> anyhow::Result<()> {
         lingtai_core::backend::StoreBackend::touch_accessed(self.inner.as_ref(), ids).await
@@ -2079,4 +2120,205 @@ async fn direct_search_graph_hits_storage_error_fails_open() {
         log.contains("no such table"),
         "{{e:#}} 因果链尾根因在场：{log}"
     );
+}
+
+// ---- M51：Agent 自编辑提案（propose_edit/propose_deprecate 直连面） ----
+
+/// direct 面 propose 全链：owner 门（personal 异主拒/team 放行）+ 提案
+/// 返回 Dto（pending + 指针）+ mem_get 提案行 sources_readable=true +
+/// mem_source 提案行回溯得目标行 + lt.set_status 批准后 get 得目标新内容。
+#[tokio::test]
+async fn direct_propose_edit_owner_gate_and_provenance() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // owner=op 的操作者身份（trusted-operator 门基准；经 Arc<dyn> 统一走
+    // trait 面——与 mem_get 工具面共用同一后端实例）
+    let b: Arc<dyn MemoryBackend> = Arc::new(DirectBackend::new(lt.clone(), "personal:op", "op"));
+
+    // 三条 active 目标行（底账直造——提案校验链要求目标 Active）
+    let mk_target = |scope: &str, body: &str| NewMemory {
+        type_: MemoryType::Episodic,
+        scope: scope.to_string(),
+        title: None,
+        body: body.to_string(),
+        confidence: 0.8,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+    };
+    let other = lt
+        .add(mk_target("personal:other", "异主记忆正文。"))
+        .await
+        .unwrap();
+    let team = lt
+        .add(mk_target("team:eng", "团队记忆正文。"))
+        .await
+        .unwrap();
+    let mine = lt
+        .add(mk_target("personal:op", "本人记忆原文。"))
+        .await
+        .unwrap();
+
+    // 1) personal:other 目标 → Err（owner 门拒绝——异主提案不受理）
+    let refused = b
+        .propose_edit(
+            &other.id,
+            ProposalPatch {
+                body: Some("越权修正。".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("outside operator scope"),
+        "personal 异主目标须被 owner 门拒绝: {refused}"
+    );
+
+    // 2) team:eng 目标 → Ok（trusted-operator 放行——非 personal scope
+    //    无 owner 段，门不触发）
+    let team_dto = b
+        .propose_edit(
+            &team.id,
+            ProposalPatch {
+                body: Some("团队记忆修正正文。".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(team_dto.status, "pending");
+    assert_eq!(team_dto.sources, vec![format!("lt:edit:{}", team.id)]);
+
+    // 3) personal:op 目标 → Ok；返回 Dto：pending + lt:edit: 指针 +
+    //    body 即 patch 后内容快照（目标行不动）
+    let dto = b
+        .propose_edit(
+            &mine.id,
+            ProposalPatch {
+                body: Some("本人记忆修正正文。".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(dto.status, "pending");
+    assert_eq!(dto.sources, vec![format!("lt:edit:{}", mine.id)]);
+    assert_eq!(dto.body, "本人记忆修正正文。", "提案行 body = patch 快照");
+    let unchanged = b.get(&mine.id).await.unwrap().unwrap();
+    assert_eq!(unchanged.body, "本人记忆原文。", "目标行不动");
+    assert_eq!(unchanged.status, "active");
+
+    // 4) mem_get 提案行 → sources_readable=true（指针族扩后提案行如实
+    //    提示可下钻——真 mem_get 工具面，in-process duplex 沿 tests/rest.rs 先例）
+    let ms = MemServer::new(b.clone(), "personal:op");
+    let (srv_tx, cli_tx) = tokio::io::duplex(4096);
+    let srv = tokio::spawn(async move {
+        ms.serve(srv_tx).await.unwrap().waiting().await.unwrap();
+    });
+    let client = ().serve(cli_tx).await.unwrap();
+    let got = client
+        .call_tool(rmcp::model::CallToolRequestParam {
+            name: "mem_get".into(),
+            arguments: Some(
+                serde_json::json!({ "id": dto.id })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        })
+        .await
+        .unwrap();
+    let v = got.structured_content.expect("mem_get 结构化输出");
+    assert_eq!(
+        v["sources_readable"], true,
+        "提案行 lt:edit: 指针在场 → 可下钻提示: {v}"
+    );
+    client.cancel().await.unwrap();
+    srv.await.unwrap();
+
+    // 5) mem_source 提案行 → 回溯目标行：kind=memory、id==目标、
+    //    pointer==lt:edit:<目标>
+    let r = b.source(&dto.id).await.unwrap().expect("提案行在场");
+    assert_eq!(r.sources.len(), 1);
+    let e = &r.sources[0];
+    assert_eq!(e.kind, "memory");
+    assert_eq!(e.pointer, format!("lt:edit:{}", mine.id));
+    assert_eq!(e.id.as_deref(), Some(mine.id.as_str()));
+    assert_eq!(e.status, "active", "目标行状态如实透出");
+
+    // 6) lt.set_status 批准（提案批准流门面单点）→ get 得目标新内容
+    lt.set_status(&dto.id, MemoryStatus::Active, "operator", "批准修正")
+        .await
+        .unwrap();
+    let applied = b.get(&mine.id).await.unwrap().unwrap();
+    assert_eq!(applied.body, "本人记忆修正正文。", "批准后目标内容改写");
+
+    // 7) 目标缺失 → Err（not found——invalid_params，对 agent 是入参问题）
+    let missing = b
+        .propose_edit(
+            "01NOPE",
+            ProposalPatch {
+                body: Some("x".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        missing.to_string().contains("not found"),
+        "目标缺失须报 not found: {missing}"
+    );
+}
+
+/// direct 面 propose_deprecate：owner 门同款拒异主；提案行 type=feedback +
+/// body=reason + sources=[lt:deprecate:<t>]；set_status 批准后目标置
+/// conflict（软失效语义——错误记忆永不删除）。
+#[tokio::test]
+async fn direct_propose_deprecate_owner_gate_and_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend::new(lt.clone(), "personal:op", "op");
+    let mk_target = |scope: &str| NewMemory {
+        type_: MemoryType::Episodic,
+        scope: scope.to_string(),
+        title: None,
+        body: "待废弃记忆正文。".into(),
+        confidence: 0.8,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+    };
+    let other = lt.add(mk_target("personal:other")).await.unwrap();
+    let mine = lt.add(mk_target("personal:op")).await.unwrap();
+
+    // personal 异主目标 → Err（owner 门拒绝）
+    let refused = b
+        .propose_deprecate(&other.id, "废弃理由")
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("outside operator scope"),
+        "personal 异主目标须被 owner 门拒绝: {refused}"
+    );
+
+    // personal:op 目标 → Ok：pending + type=feedback + body=reason +
+    // sources=[lt:deprecate:<t>]
+    let dto = b.propose_deprecate(&mine.id, "废弃理由").await.unwrap();
+    assert_eq!(dto.status, "pending");
+    assert_eq!(dto.type_, "feedback");
+    assert_eq!(dto.body, "废弃理由", "reason 兼提案 body");
+    assert_eq!(dto.sources, vec![format!("lt:deprecate:{}", mine.id)]);
+    assert_eq!(
+        b.get(&mine.id).await.unwrap().unwrap().status,
+        "active",
+        "提案不动目标行"
+    );
+
+    // set_status 批准 → 目标置 conflict（提案行归档）
+    lt.set_status(&dto.id, MemoryStatus::Active, "operator", "批准废弃")
+        .await
+        .unwrap();
+    let target = b.get(&mine.id).await.unwrap().unwrap();
+    assert_eq!(target.status, "conflict", "批准后目标软失效置 conflict");
 }

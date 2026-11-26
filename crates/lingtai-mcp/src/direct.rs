@@ -24,7 +24,7 @@ use anyhow::Result;
 use lingtai_core::Lingtai;
 use lingtai_core::index::MemFilter;
 use lingtai_core::model::{
-    CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
+    CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript, ProposalPatch,
 };
 use lingtai_core::tpointer::{PointerResolution, resolve_pointer};
 
@@ -78,6 +78,23 @@ impl DirectBackend {
     /// 同值零漂移）；测试缺省点用（M42：字面量手填收口）。
     pub fn with_defaults(lt: Arc<Lingtai>) -> Self {
         Self::new(lt, "personal:default", "default")
+    }
+
+    /// owner 自查门（R-M51-7，镜像 mem_source T2 门）：personal:* 目标
+    /// owner 段须等于配置 owner；team/project 放行（trusted-operator——
+    /// direct 面操作者身份来自部署配置，M41 同源语义）。拒绝经
+    /// [`CoreError::Invalid`]（err_data 映射 invalid_params——对 agent 是
+    /// 入参问题），不区分在场性不泄漏行内容。
+    fn ensure_operator_scope(&self, target_id: &str, scope: &str) -> Result<()> {
+        if let Some(owner) = owner_of_scope(scope) {
+            if owner != self.owner {
+                return Err(CoreError::Invalid(format!(
+                    "memory {target_id} is outside operator scope"
+                ))
+                .into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -268,6 +285,38 @@ impl MemoryBackend for DirectBackend {
         // trusted-operator，跨租户对称性恢复；鉴权门在 HTTP 层、身份不进
         // MCP 会话的现状不变，操作者身份来自部署配置而非会话传播）。
         capture_event(&self.lt, ev, "agent", &self.owner).await
+    }
+
+    /// （M51）edit 提案：先取目标行（缺失 → Invalid not found——
+    /// invalid_params，对 agent 是入参问题）→ owner 自查门 → 门面
+    /// [`Lingtai::propose_edit`] 单点落提案行（actor="agent"，reason 固定
+    /// ——提案动因由 MCP 工具语义自明）。目标行校验链（active / 非提案行
+    /// / 单开互斥）在 store 层单事务内。
+    async fn propose_edit(&self, target_id: &str, patch: ProposalPatch) -> Result<MemoryDto> {
+        let target = self.lt.get(target_id).await?;
+        let target =
+            target.ok_or_else(|| CoreError::Invalid(format!("memory {target_id} not found")))?;
+        self.ensure_operator_scope(target_id, &target.scope)?;
+        let m = self
+            .lt
+            .propose_edit(target_id, &patch, "agent", "edit proposal via MCP")
+            .await?;
+        Ok(to_dto(&m))
+    }
+
+    /// （M51）deprecate 提案：同 [`MemoryBackend::propose_edit`] 的门序
+    /// （取目标 → not found → owner 门）→ 门面
+    /// [`Lingtai::propose_deprecate`]——reason 兼提案 body。
+    async fn propose_deprecate(&self, target_id: &str, reason: &str) -> Result<MemoryDto> {
+        let target = self.lt.get(target_id).await?;
+        let target =
+            target.ok_or_else(|| CoreError::Invalid(format!("memory {target_id} not found")))?;
+        self.ensure_operator_scope(target_id, &target.scope)?;
+        let m = self
+            .lt
+            .propose_deprecate(target_id, reason, "agent")
+            .await?;
+        Ok(to_dto(&m))
     }
 
     /// （M31 spec §A4-2；M34 扩 lt:e:；M44 扩 lt:promote:/lt:generalize:；

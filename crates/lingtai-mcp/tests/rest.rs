@@ -1,6 +1,7 @@
 //! RestBackend 集成测试（TDD Step 1）：wiremock 模拟 lingtai-serve 的 `/api`
 //! 契约，锁定 URL/方法/查询参数与 404→None、5xx→Err 的错误约定。
 
+use lingtai_core::model::ProposalPatch;
 use lingtai_mcp::{AddMemoryRequest, CaptureEvent, MemoryBackend, RestBackend};
 use wiremock::matchers::{self, body_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1509,4 +1510,101 @@ async fn rest_search_relays_graph_hits_additive() {
     let out = b.search("nomatch", None, None).await.unwrap();
     assert!(out.hits.is_empty());
     assert!(out.graph_hits.is_none(), "键缺席 → None（additive 不破旧）");
+}
+
+// ---- M51：propose_edit/propose_deprecate 中继（wiremock 契约锁定） ----
+
+/// RestBackend 提案中继两端点：POST `/api/memories/{t}/edit-proposal` ←
+/// ProposalPatch 序列化（全键在场——Option→null，与 add 的精确匹配先例
+/// 一致）、POST `/api/memories/{t}/deprecate-proposal` ← `{"reason":...}`；
+/// 非 2xx → Err 消息携带上游状态码与响应体。
+#[tokio::test]
+async fn rest_backend_propose_forwards_two_endpoints() {
+    let server = MockServer::start().await;
+    let t = "01TARGETX";
+    // edit-proposal：请求体精确匹配（patch 仅 body 有值，其余键 null 在场）
+    Mock::given(method("POST"))
+        .and(path(format!("/api/memories/{t}/edit-proposal")))
+        .and(body_json(serde_json::json!({
+            "title": null, "body": "修正后的正文。", "tags": null, "confidence": null
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "01PROPOSEDIT01PROPOSEDIT01", "type": "episodic",
+            "scope": "personal:default", "title": "原题", "body": "修正后的正文。",
+            "confidence": 0.5, "status": "pending", "tags": [],
+            "sources": [format!("lt:edit:{t}")],
+            "modified_at": "2026-11-26T00:00:00Z"
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 同路径二次请求 → 422（开放提案互斥）→ Err 消息含状态码与响应体
+    Mock::given(method("POST"))
+        .and(path(format!("/api/memories/{t}/edit-proposal")))
+        .respond_with(ResponseTemplate::new(422).set_body_string("proposal conflict"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // deprecate-proposal：`{"reason": ...}` 单键体
+    Mock::given(method("POST"))
+        .and(path(format!("/api/memories/{t}/deprecate-proposal")))
+        .and(body_json(serde_json::json!({ "reason": "已过时" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "01PROPOSEDEP01PROPOSEDEP01", "type": "feedback",
+            "scope": "personal:default", "title": "deprecation proposal: 原题",
+            "body": "已过时", "confidence": 0.5, "status": "pending", "tags": [],
+            "sources": [format!("lt:deprecate:{t}")],
+            "modified_at": "2026-11-26T00:00:00Z"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    // edit 中继：提案 Dto 原样回传（pending + lt:edit: 指针）
+    let dto = b
+        .propose_edit(
+            t,
+            ProposalPatch {
+                body: Some("修正后的正文。".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(dto.status, "pending");
+    assert_eq!(dto.sources, vec![format!("lt:edit:{t}")]);
+
+    // 二连击 → 422 → Err 含上游状态码与响应体（不静默吞）
+    let err = b
+        .propose_edit(
+            t,
+            ProposalPatch {
+                body: Some("第二条修正。".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("422"),
+        "错误应携带上游状态码: {err}"
+    );
+    assert!(
+        err.to_string().contains("proposal conflict"),
+        "错误应携带上游响应体: {err}"
+    );
+
+    // deprecate 中继：提案 Dto 原样回传（pending + lt:deprecate: 指针）
+    let dto = b.propose_deprecate(t, "已过时").await.unwrap();
+    assert_eq!(dto.status, "pending");
+    assert_eq!(dto.type_, "feedback");
+    assert_eq!(dto.body, "已过时");
+    assert_eq!(dto.sources, vec![format!("lt:deprecate:{t}")]);
+
+    server.verify().await;
 }

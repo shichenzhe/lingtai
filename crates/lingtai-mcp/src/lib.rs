@@ -18,6 +18,8 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{ErrorData, Implementation, ServerCapabilities, ServerInfo};
 use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
 
+use lingtai_core::model::ProposalPatch;
+
 /// 记忆 DTO：`core::Memory` 的纯字符串投影，跨 backend 边界的稳定形状。
 /// wire 键统一 `type`（Rust 字段名保留 `type_`，serde rename）。
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -171,30 +173,41 @@ pub(crate) fn owner_of_scope(scope: &str) -> Option<&str> {
     lingtai_core::tpointer::owner_of_scope(scope)
 }
 
-/// sources 里是否存在可下钻指针（R-M34-5，M34 起；M44 扩三前缀族）：
-/// `lt:t:` transcript 指针或记忆指针族（`lt:e:` 簇指针 / `lt:promote:`
-/// L1 晋升指针 / `lt:generalize:` L2 泛化指针，R-M44-8）**任一在场** →
-/// true（mem_get 的 `sources_readable` 提示与 mem_source 的回溯范围共用
-/// 同一判定——语义 =「存在可下钻指针」；M44 起晋升/泛化件的单族指针
-/// 亦如实提示可下钻，两判定面同步三前缀）。
+/// sources 里是否存在可下钻指针（R-M34-5，M34 起；M44 扩三前缀族；M51
+/// 扩提案两族）：`lt:t:` transcript 指针或记忆指针族（`lt:e:` 簇指针 /
+/// `lt:promote:` L1 晋升指针 / `lt:generalize:` L2 泛化指针 / `lt:edit:`
+/// edit 提案指针 / `lt:deprecate:` deprecate 提案指针，R-M44-8、M51）**
+/// 任一在场** → true（mem_get 的 `sources_readable` 提示与 mem_source 的
+/// 回溯范围共用同一判定——语义 =「存在可下钻指针」；晋升/泛化/提案件的
+/// 单族指针亦如实提示可下钻，两判定面同步前缀集）。
 pub(crate) fn has_drilldown_pointer(sources: &[String]) -> bool {
     sources.iter().any(|s| {
         s.starts_with("lt:t:")
             || s.starts_with("lt:e:")
             || s.starts_with("lt:promote:")
             || s.starts_with("lt:generalize:")
+            || s.starts_with("lt:edit:")      // M51 提案
+            || s.starts_with("lt:deprecate:") // M51 提案
     })
 }
 
-/// （M44，R-M44-8）记忆指针 id 剥离：`lt:e:`（M34 簇指针）/
-/// `lt:promote:`（L1 晋升件→个人库原件）/ `lt:generalize:`（L2 泛化件→
-/// 项目库原件）三前缀族——M34 语义原样延展（archived 放行、不递归）。
-/// 空 id 残形 None（调用方 continue 跳过不进聚合）。
+/// （M44，R-M44-8；M51 扩提案两族）记忆指针 id 剥离：`lt:e:`（M34 簇
+/// 指针）/ `lt:promote:`（L1 晋升件→个人库原件）/ `lt:generalize:`（L2
+/// 泛化件→项目库原件）/ `lt:edit:`（M51 edit 提案行→目标原件）/
+/// `lt:deprecate:`（M51 deprecate 提案行→目标原件）五前缀族——M34 语义
+/// 原样延展（archived 放行、不递归）。空 id 残形 None（调用方 continue
+/// 跳过不进聚合）。
 pub(crate) fn memory_pointer_id(ptr: &str) -> Option<&str> {
-    ["lt:e:", "lt:promote:", "lt:generalize:"]
-        .iter()
-        .find_map(|p| ptr.strip_prefix(p))
-        .filter(|s| !s.is_empty())
+    [
+        "lt:e:",
+        "lt:promote:",
+        "lt:generalize:",
+        "lt:edit:",
+        "lt:deprecate:",
+    ]
+    .iter()
+    .find_map(|p| ptr.strip_prefix(p))
+    .filter(|s| !s.is_empty())
 }
 
 /// 非 personal scope 的 missing 说明（team 前缀给 R-M31-5 文案，其余给
@@ -475,6 +488,15 @@ pub trait MemoryBackend: Send + Sync {
     /// 底账读失败）折 kind=error entry 不炸聚合；403 越权仍硬 Err、404 仍
     /// missing（M34 二分 doctrine 不动）。
     async fn source(&self, id: &str) -> anyhow::Result<Option<MemorySourceResponse>>;
+    /// （M51）edit 提案：创建 pending 提案行（全内容快照），目标行不动
+    /// ——批准经 REST/UI set_status 门面分支单点生效（R-M51-3）。
+    async fn propose_edit(
+        &self,
+        target_id: &str,
+        patch: ProposalPatch,
+    ) -> anyhow::Result<MemoryDto>;
+    /// （M51）deprecate 提案：reason 兼提案 body；批准后目标置 conflict。
+    async fn propose_deprecate(&self, target_id: &str, reason: &str) -> anyhow::Result<MemoryDto>;
 }
 
 /// anyhow 错误 → MCP 错误：core 的校验错误（CoreError::Invalid）映射为 invalid_params
@@ -702,10 +724,12 @@ mod tests {
         assert_eq!(owner_of_scope("personal::proj"), None, "空首段 → None");
     }
 
-    /// sources_readable 判定三态（R-M34-5；M44 三前缀族，R-M44-8）：
-    /// `lt:t:` 在场 → true；仅记忆指针族（`lt:e:` 簇 / `lt:promote:`
-    /// 晋升 / `lt:generalize:` 泛化）在场 → true（单族指针亦如实提示
-    /// 可下钻——与 mem_source 回溯范围同判定）；四族皆无（lt:file:/
+    /// sources_readable 判定三态（R-M34-5；M44 三前缀族，R-M44-8；M51
+    /// 提案两族）：`lt:t:` 在场 → true；仅记忆指针族（`lt:e:` 簇 /
+    /// `lt:promote:` 晋升 / `lt:generalize:` 泛化）在场 → true（单族指针
+    /// 亦如实提示可下钻——与 mem_source 回溯范围同判定）；M51 起提案指针
+    /// `lt:edit:`/`lt:deprecate:` 在场 → true（提案行经 mem_get 即得
+    /// 可回溯提示，配 mem_source 回溯目标行）；各族皆无（lt:file:/
     /// chat:/空）→ false。
     #[test]
     fn has_drilldown_pointer_recognizes_both_pointer_kinds() {
@@ -733,17 +757,27 @@ mod tests {
             "lt:file:x.md",
             "lt:generalize:01GENGENGENGENGENGEN01"
         ])));
+        // M51 提案两族：lt:edit:/lt:deprecate: 任一在场 → true（提案行
+        // 单族指针即提示可下钻——Agent 据此 mem_source 回溯目标行）
+        assert!(has_drilldown_pointer(&srcs(&[
+            "lt:edit:01EDITEDITEDITEDITEDIT01"
+        ])));
+        assert!(has_drilldown_pointer(&srcs(&[
+            "lt:file:x.md",
+            "lt:deprecate:01DEPRDEPRDEPRDEPRDEPR01"
+        ])));
         assert!(!has_drilldown_pointer(&srcs(&["lt:file:x.md", "chat:42"])));
         assert!(!has_drilldown_pointer(&srcs(&[])));
     }
 
-    /// （M44，R-M44-8）memory_pointer_id 三前缀族剥离：`lt:e:` /
-    /// `lt:promote:` / `lt:generalize:` 均出 id；空 id 残形 → None（三前缀
+    /// （M44，R-M44-8；M51 扩五族）memory_pointer_id 五前缀族剥离：
+    /// `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:edit:`（M51 提案）/
+    /// `lt:deprecate:`（M51 提案）均出 id；空 id 残形 → None（五前缀
     /// 同款，调用方 continue 跳过不进聚合）；非记忆指针（lt:t:/lt:file:/
     /// chat:/裸串）→ None；近前缀 typo（lt:promot:/lt:generaliz:）→ None
     /// （不得误剥成半截 id 出查询）。
     #[test]
-    fn memory_pointer_id_strips_three_prefix_families() {
+    fn memory_pointer_id_strips_five_prefix_families() {
         assert_eq!(
             memory_pointer_id("lt:e:01ORIGORIGORIGORIGORIGORIG"),
             Some("01ORIGORIGORIGORIGORIGORIG")
@@ -756,10 +790,21 @@ mod tests {
             memory_pointer_id("lt:generalize:01GENGENGENGENGENGEN01"),
             Some("01GENGENGENGENGENGEN01")
         );
+        // M51 提案两族：出目标 id
+        assert_eq!(
+            memory_pointer_id("lt:edit:01EDITEDITEDITEDITEDIT01"),
+            Some("01EDITEDITEDITEDITEDIT01")
+        );
+        assert_eq!(
+            memory_pointer_id("lt:deprecate:01DEPRDEPRDEPRDEPRDEPR01"),
+            Some("01DEPRDEPRDEPRDEPRDEPR01")
+        );
         // 空 id 残形 → None
         assert_eq!(memory_pointer_id("lt:e:"), None);
         assert_eq!(memory_pointer_id("lt:promote:"), None);
         assert_eq!(memory_pointer_id("lt:generalize:"), None);
+        assert_eq!(memory_pointer_id("lt:edit:"), None);
+        assert_eq!(memory_pointer_id("lt:deprecate:"), None);
         // 非记忆指针 → None
         assert_eq!(memory_pointer_id("lt:t:mac-1:s-1:0123456789abcdef"), None);
         assert_eq!(memory_pointer_id("lt:file:x.md"), None);
@@ -768,6 +813,23 @@ mod tests {
         // 近前缀 typo → None（误剥半截 id 会出幽灵查询）
         assert_eq!(memory_pointer_id("lt:promot:01XX"), None);
         assert_eq!(memory_pointer_id("lt:generaliz:01XX"), None);
+    }
+
+    /// （M51）提案前缀两族进 memory_pointer_id：出 target id；空 id 残形
+    /// → None；近 typo（lt:edits:/lt:deprecation:）→ None。
+    #[test]
+    fn memory_pointer_id_strips_proposal_families() {
+        assert_eq!(
+            memory_pointer_id("lt:edit:01EDITEDITEDITEDITEDIT01"),
+            Some("01EDITEDITEDITEDITEDIT01")
+        );
+        assert_eq!(
+            memory_pointer_id("lt:deprecate:01DEPRDEPRDEPRDEPRDEPR01"),
+            Some("01DEPRDEPRDEPRDEPRDEPR01")
+        );
+        assert_eq!(memory_pointer_id("lt:edit:"), None);
+        assert_eq!(memory_pointer_id("lt:edits:01X"), None);
+        assert_eq!(memory_pointer_id("lt:deprecation:01X"), None);
     }
 
     /// 非 personal scope 的 note 分流（team 前缀给 R-M31-5 文案）。

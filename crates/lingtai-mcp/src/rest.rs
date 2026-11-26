@@ -26,6 +26,8 @@
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 
+use lingtai_core::model::ProposalPatch;
+
 use crate::{
     AddMemoryRequest, CaptureEvent, GraphHitDto, MemSearchResponse, MemoryBackend, MemoryBrief,
     MemoryDto, MemorySourceResponse, NOTE_ENDPOINT_404, NOTE_MEMORY_MISSING, NOTE_MISSING,
@@ -574,6 +576,58 @@ impl MemoryBackend for RestBackend {
             .await
             .context("decode POST /api/memories response")?;
         Ok(dto)
+    }
+
+    /// （M51）edit 提案中继：POST `/api/memories/{id}/edit-proposal`，体
+    /// = ProposalPatch 序列化（与 serve 端反序列化同 schema——URL 契约即
+    /// serve 侧提案端点）。非 2xx → Err 消息携带上游状态码与响应体（沿
+    /// add 的既有口径，不静默吞）。目标行校验链（active / 非提案行 /
+    /// 单开互斥 / not found）在服务端单事务内。
+    async fn propose_edit(&self, target_id: &str, patch: ProposalPatch) -> Result<MemoryDto> {
+        let url = self
+            .base
+            .join(&format!("/api/memories/{target_id}/edit-proposal"))
+            .context("join edit-proposal")?;
+        let resp = self
+            .http()
+            .post(url)
+            .json(&patch)
+            .send()
+            .await
+            .context("POST edit-proposal")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let (_, body) = read_err(resp).await;
+            bail!("POST /api/memories/{target_id}/edit-proposal failed: {status}: {body}");
+        }
+        resp.json::<MemoryDto>()
+            .await
+            .context("decode edit-proposal response")
+    }
+
+    /// （M51）deprecate 提案中继：POST `/api/memories/{id}/deprecate-proposal`，
+    /// 体 = `{"reason": ...}` 单键（reason 兼提案 body——serve 端同语义）。
+    /// 非 2xx 处置同上。
+    async fn propose_deprecate(&self, target_id: &str, reason: &str) -> Result<MemoryDto> {
+        let url = self
+            .base
+            .join(&format!("/api/memories/{target_id}/deprecate-proposal"))
+            .context("join deprecate-proposal")?;
+        let resp = self
+            .http()
+            .post(url)
+            .json(&serde_json::json!({ "reason": reason }))
+            .send()
+            .await
+            .context("POST deprecate-proposal")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let (_, body) = read_err(resp).await;
+            bail!("POST /api/memories/{target_id}/deprecate-proposal failed: {status}: {body}");
+        }
+        resp.json::<MemoryDto>()
+            .await
+            .context("decode deprecate-proposal response")
     }
 
     async fn capture(&self, ev: CaptureEvent) -> Result<()> {
