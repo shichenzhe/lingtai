@@ -40,6 +40,8 @@ Claude Code 是集成最深的客户端：提供**完整集成物**（MCP settin
 2. **Hooks**：把 settings 模板三处 hook 命令中的 `/path/to` 替换为本仓库实际路径；可选 env 见下方各脚本行（`LINGTAI_USER` / `LINGTAI_URL` / `LINGTAI_TOKEN`）。
 3. **记忆规范**：把 `CLAUDE-memory.md` 并入项目 `CLAUDE.md`——先检索后回答、semantic 需两个独立场景验证等铁则见 §4.5。
 
+**skill 分发（`lingtai gen --target skill-md`，M55）**：把 active procedural 记忆编译为 agentskills.io 兼容的 `lingtai-<id>/SKILL.md` 目录树，Claude Code（及 agentskills 生态）原生装载——同一批记忆的第三分发形态，与 agents-md（通用 Agent 客户端）/ cursor-rules（Cursor）并列（一次沉淀多端分发）。两种落盘形态：**项目级**——缺省 `--out` 落项目 `./.claude/skills`；**用户级**——`--out ~/.claude/skills`（跨项目的个人 skill 池）。产物是当前 active 集快照：记忆变更/删除后重跑 gen 即同步。暴露面提示：`--scope` 省略时拉取跨全部 scope——personal 记忆落盘项目目录后 `.claude/skills` 一进 git 即暴露，用 `--scope` 自限（项目级形态适合 `team:`/`project:` scope 记忆、用户级形态适合 personal）。完整形态与边界见 [docs/api.md](api.md) §5。
+
 ### 4.3 hooks 三脚本
 
 - **`hooks/session-start.sh`**：注入 `lingtai index` 记忆索引（≤200 行目录视图，细节由 Agent 经 MCP 按需深读）；`LINGTAI_USER` 定 scope（缺省 `personal:default`）；lingtai 缺失 / 失败 / 空索引均静默退出 0，绝不阻塞会话。
