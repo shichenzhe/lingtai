@@ -2506,4 +2506,218 @@ mod tests {
             "空集仍清 ghost"
         );
     }
+
+    // ===== M55 skill-md e2e（real-serve 形态，照抄上方 agents-md/cursor-rules 用例）=====
+
+    /// e2e 主线：审批门 + 类型面 + 逐字节渲染。
+    /// ① 产物目录恰 1 个 `lingtai-<id>/SKILL.md`（seed 语料的唯一 active
+    ///    procedural）；pending procedural 与 active semantic 的 id 均不在
+    ///    产物——审批门内建于拉取参数 `status=active`（spec R-M55-2），
+    ///    semantic 是「是什么」不入 skill 面（spec R-M55-1）。
+    /// ② 该 SKILL.md 与 render_skill_md(同源拉取的 DTO) 逐字节一致
+    ///    （拉取→渲染零丢失：字段经 wire 往返不变形）。
+    #[tokio::test]
+    async fn skill_md_e2e_active_procedural_only_and_byte_exact() {
+        let data = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let (s_team, s_personal, p_team, _s_pending, p_pending) = seed(&lt).await;
+        let base = spawn_serve(lt).await;
+
+        let skills = data.path().join(".claude").join("skills");
+        run(
+            GenTarget::SkillMd,
+            Some(skills.clone()),
+            None,
+            None,
+            None,
+            None,
+            &base,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // ① 产物根下恰 1 个目录 = active procedural 的 lingtai-<id>
+        let names: Vec<String> = std::fs::read_dir(&skills)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![format!("lingtai-{}", p_team.id)],
+            "恰 1 个 skill 目录"
+        );
+        assert!(
+            skills
+                .join(format!("lingtai-{}/SKILL.md", p_team.id))
+                .is_file()
+        );
+        // pending procedural 与 active semantic 的 id 均不得出现在产物
+        for bad in [
+            p_pending.id.as_str(),
+            s_team.id.as_str(),
+            s_personal.id.as_str(),
+        ] {
+            assert!(
+                !skills.join(format!("lingtai-{bad}")).exists(),
+                "id {bad} 不得出现在 skill 产物"
+            );
+        }
+        // ② 逐字节一致：同源拉取 DTO（run 同款 fetch_active）→ render_skill_md
+        let http = lingtai_core::http::lingtai_client().build().unwrap();
+        let dtos = fetch_active(&http, &base, "procedural", None)
+            .await
+            .unwrap();
+        let dto = dtos.iter().find(|d| d.id == p_team.id).unwrap();
+        let on_disk =
+            std::fs::read(skills.join(format!("lingtai-{}/SKILL.md", p_team.id))).unwrap();
+        assert_eq!(
+            on_disk,
+            render_skill_md(dto).as_bytes(),
+            "SKILL.md 应与 render_skill_md(DTO) 逐字节一致"
+        );
+    }
+
+    /// `--scope personal:a` 过滤：a/b 各播一条 active procedural →
+    /// 产物只含 a 的目录（scope 参数直传列表端点，b 被过滤）。
+    #[tokio::test]
+    async fn skill_md_e2e_scope_filter_limits_to_personal_a() {
+        let data = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let m_a = lt
+            .add(mem(
+                MemoryType::Procedural,
+                "personal:a",
+                "a 的发布流程",
+                "personal:a 的 active 流程记忆，scope 过滤后应保留在产物里。",
+                MemoryStatus::Active,
+            ))
+            .await
+            .unwrap();
+        let m_b = lt
+            .add(mem(
+                MemoryType::Procedural,
+                "personal:b",
+                "b 的发布流程",
+                "personal:b 的 active 流程记忆，应被 scope 过滤排除在产物外。",
+                MemoryStatus::Active,
+            ))
+            .await
+            .unwrap();
+        let base = spawn_serve(lt).await;
+
+        let skills = data.path().join("skills");
+        run(
+            GenTarget::SkillMd,
+            Some(skills.clone()),
+            Some("personal:a"),
+            None,
+            None,
+            None,
+            &base,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            skills
+                .join(format!("lingtai-{}/SKILL.md", m_a.id))
+                .is_file(),
+            "scope 内条目应产出"
+        );
+        assert!(
+            !skills.join(format!("lingtai-{}", m_b.id)).exists(),
+            "scope 外条目不得产出"
+        );
+        assert_eq!(
+            std::fs::read_dir(&skills).unwrap().count(),
+            1,
+            "产物只含 a 的目录"
+        );
+    }
+
+    /// 二次运行 ghost 清理：旧 id 翻 archived + 播新 id → 再 run →
+    /// 旧 `lingtai-*` 目录消失、新目录在场（write_skill_dirs 的清理面
+    /// 经 e2e 验证——防「幽灵 skill」）。
+    #[tokio::test]
+    async fn skill_md_e2e_second_run_cleans_ghost_dir() {
+        let data = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        let old = lt
+            .add(mem(
+                MemoryType::Procedural,
+                "team:eng",
+                "旧发布流程",
+                "第一次运行的 active 流程记忆，二次运行前翻 archived。",
+                MemoryStatus::Active,
+            ))
+            .await
+            .unwrap();
+        let base = spawn_serve(Arc::clone(&lt)).await;
+
+        let skills = data.path().join("skills");
+        run(
+            GenTarget::SkillMd,
+            Some(skills.clone()),
+            None,
+            None,
+            None,
+            None,
+            &base,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            skills
+                .join(format!("lingtai-{}/SKILL.md", old.id))
+                .is_file(),
+            "首次运行应产出旧目录"
+        );
+
+        // 改播：旧记忆翻 archived（离开 active 集）+ 新 id 入场
+        lt.set_status(
+            &old.id,
+            MemoryStatus::Archived,
+            "test",
+            "M55 e2e ghost 清理",
+        )
+        .await
+        .unwrap();
+        let new = lt
+            .add(mem(
+                MemoryType::Procedural,
+                "team:eng",
+                "新发布流程",
+                "第二次运行入场的 active 流程记忆，应在产物里。",
+                MemoryStatus::Active,
+            ))
+            .await
+            .unwrap();
+        run(
+            GenTarget::SkillMd,
+            Some(skills.clone()),
+            None,
+            None,
+            None,
+            None,
+            &base,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            !skills.join(format!("lingtai-{}", old.id)).exists(),
+            "旧目录应被清理"
+        );
+        assert!(
+            skills
+                .join(format!("lingtai-{}/SKILL.md", new.id))
+                .is_file(),
+            "新目录应在场"
+        );
+        assert_eq!(std::fs::read_dir(&skills).unwrap().count(), 1);
+    }
 }
