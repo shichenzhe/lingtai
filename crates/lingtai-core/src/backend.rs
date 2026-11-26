@@ -877,6 +877,44 @@ pub(crate) fn ensure_asof_input(id: &str, at: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// 别名名值校验（M57 Part A，两后端共用——link/resolve 共用口径）：
+/// 归一后非空白（空别名无解析意义；[`normalize_entity_name`] 不动空白，
+/// trim 判空与 [`ensure_entity_input`] 的 name 面同口径）。
+pub(crate) fn ensure_alias_name(alias: &str) -> Result<(), CoreError> {
+    if alias.trim().is_empty() {
+        return Err(CoreError::Invalid(
+            "entity alias must not be empty (after normalization)".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// `link_entity_alias` 写入入参校验（M57 Part A，R-M57-3，两后端共用——
+/// [`ensure_entity_input`] 惯例）：canonical_id / alias（归一后）/ source
+/// 均非空白 + scope 非空白（[`ensure_scope_input`]）。source 是写者标记
+/// （provenance-on-every-mapping 惯例——v1 唯一写者 dream.entity；空白
+/// 无溯源意义）。
+pub(crate) fn ensure_alias_input(
+    canonical_id: &str,
+    alias: &str,
+    scope: &str,
+    source: &str,
+) -> Result<(), CoreError> {
+    ensure_scope_input(scope)?;
+    ensure_alias_name(alias)?;
+    if canonical_id.trim().is_empty() {
+        return Err(CoreError::Invalid(
+            "canonical entity id must not be empty".to_string(),
+        ));
+    }
+    if source.trim().is_empty() {
+        return Err(CoreError::Invalid(
+            "alias source must not be empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// `insert_relation` 写入入参校验（两后端共用——[`ensure_edge_input`]
 /// 先例）：无自环（src == dst 的自指三元组是抽取伪影，拒绝）、predicate
 /// 非空白（空谓词的三元组无语义）。
@@ -1830,6 +1868,53 @@ pub trait StoreBackend: Send + Sync {
         ids: &[String],
         hops: u32,
     ) -> anyhow::Result<Vec<Relation>>;
+
+    // ---- M57 Part A（R-M57-3，spec 2026-11-27）：entity_aliases v18 三法
+    //（形态沿 M46 实体四法先例——写入/单点解析/清单） ----
+
+    /// 实体别名链接（M57 Part A，R-M57-3）：`alias` 经
+    /// [`normalize_entity_name`] 归一后落库（存储即归一形态——与 canonical
+    /// 名同口径，写入与查询两侧共用判定源防漂移）；`source` 为写者标记
+    /// （provenance 惯例，v1 唯一写者 dream.entity）。四步**单事务**
+    ///（sqlite conn 锁天然覆盖 / PG 事务块——校验不过零写入）：
+    /// ① canonical 存在性（同 scope——M18：跨 scope 实体不可作别名目标）；
+    /// ② alias 归一后不撞该 scope 任何 canonical 名（**别名与 canonical 名
+    /// 不相交**——别名指到两个实体的歧义消不掉；含自身目标名，自指同拒）；
+    /// ③ 幂等：同 `(scope, alias)` 已链**同目标** → no-op（不报错不重复
+    /// 行），已链**异目标** → Invalid；④ INSERT（小写 ULID id +
+    /// `now` 时间戳）。`UNIQUE(scope, alias)` 为库级兜底（跨 scope 同名
+    /// 别名是不同行，M18）。入参校验 [`ensure_alias_input`]（四参非空白）。
+    async fn link_entity_alias(
+        &self,
+        canonical_id: &str,
+        alias: &str,
+        scope: &str,
+        source: &str,
+    ) -> anyhow::Result<()>;
+
+    /// 别名解析（M57 Part A，R-M57-3）：`alias` 归一后单点查
+    /// `(scope, alias)` → 命中返回 canonical_id，未命中 None（消费面：
+    /// entity pass 消歧的精确命中级）。入参先归一（与写入同口径）；他
+    /// scope 别名不可见（M18 查询过滤口径）。空白入参 Invalid
+    /// （[`ensure_alias_name`] / [`ensure_scope_input`]）。
+    async fn resolve_entity_alias(
+        &self,
+        alias: &str,
+        scope: &str,
+    ) -> anyhow::Result<Option<String>>;
+
+    /// scope 内别名清单（M57 Part A，R-M57-3）：`(alias, canonical_id)`
+    /// 元组集。`names = None` → 该 scope 全量（search_graph_hits 候选名集
+    /// 扩展面——拉全量别名与现状全量拉实体同量级）；`Some(names)` → 入参
+    /// 归一后命中过滤（与写入同口径）；空名集 → 空集（不触库）。按
+    /// `(alias, canonical_id)` 升序确定性返回（PG `COLLATE "C"` 与 SQLite
+    /// BINARY 序对齐，[`Self::entities_for`] 同先例）；他 scope 别名不可见
+    /// （M18）。
+    async fn list_entity_aliases(
+        &self,
+        scope: &str,
+        names: Option<&[String]>,
+    ) -> anyhow::Result<Vec<(String, String)>>;
 
     /// 导出独立快照到 `dst`（SQLite 为 `VACUUM INTO` 产物；PG 侧为
     /// pg_dump 产物，T2）。M6-B2 起两步原子写：先落 `<dst>.tmp` 再

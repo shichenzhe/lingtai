@@ -7788,6 +7788,40 @@ mod hybrid_tests {
             )
             .await
         }
+        // M57 Part A：trait 扩口（编译期强制补齐）——转发即可，别名三法
+        // 语义由内层 sqlite 后端承担
+        async fn link_entity_alias(
+            &self,
+            canonical_id: &str,
+            alias: &str,
+            scope: &str,
+            source: &str,
+        ) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::link_entity_alias(
+                self.inner.as_ref(),
+                canonical_id,
+                alias,
+                scope,
+                source,
+            )
+            .await
+        }
+        async fn resolve_entity_alias(
+            &self,
+            alias: &str,
+            scope: &str,
+        ) -> anyhow::Result<Option<String>> {
+            crate::backend::StoreBackend::resolve_entity_alias(self.inner.as_ref(), alias, scope)
+                .await
+        }
+        async fn list_entity_aliases(
+            &self,
+            scope: &str,
+            names: Option<&[String]>,
+        ) -> anyhow::Result<Vec<(String, String)>> {
+            crate::backend::StoreBackend::list_entity_aliases(self.inner.as_ref(), scope, names)
+                .await
+        }
         async fn upsert_vector(
             &self,
             memory_id: &str,
