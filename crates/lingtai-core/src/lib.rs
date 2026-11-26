@@ -38,7 +38,10 @@ use anyhow::{Context, Result, anyhow};
 
 use crate::backend::{NewEdge, ReplaceKind, ScopeView, StoreBackend, TranscriptUpsert, VersionRow};
 use crate::index::{HitExplain, Indexer, MemFilter, SearchHit};
-use crate::model::{Memory, MemoryStatus, NewEvent, NewMemory, NewTranscript, TranscriptRecord};
+use crate::model::{
+    Memory, MemoryStatus, NewEvent, NewMemory, NewTranscript, ProposalKind, ProposalPatch,
+    TranscriptRecord, proposal_kind_of,
+};
 use crate::sqlite::SqliteStore;
 use crate::vector::{Embedder, Reranker, SearchWeights, TypeWeights, recency_boost, rrf_fuse};
 
@@ -79,6 +82,11 @@ const INVALIDATE_EVENT_KIND: &str = "memories.invalidated";
 /// events 表既有 `<域>.<动作>` 命名风格（dream.encode /
 /// memories.invalidated / …）。
 pub const APPROVED_EVENT_KIND: &str = "memories.approved";
+// ---- M51 提案审计事件 kind（core 单点收口；serve/dream 不另行定义）----
+pub const EVENT_MEMORY_EDIT_PROPOSED: &str = "memory.edit_proposed";
+pub const EVENT_MEMORY_EDIT_APPLIED: &str = "memory.edit_applied";
+pub const EVENT_MEMORY_DEPRECATE_PROPOSED: &str = "memory.deprecate_proposed";
+pub const EVENT_MEMORY_DEPRECATE_APPLIED: &str = "memory.deprecate_applied";
 /// 联动失效的系统身份（R-M14-2）：沿 human:/dream/sync: 惯例的 actor
 /// 常量——重捕获是 capture 子系统的机器行为，非人工编辑。
 const INVALIDATE_ACTOR: &str = "capture";
@@ -410,6 +418,8 @@ impl Lingtai {
 
     /// 翻转状态（错误记忆永不删除，只翻转）：store 落定后同步索引，
     /// conflict/archived 即时对检索不可见（R-M2-4）。
+    /// M51 R-M51-3：提案批准流单点——pending 提案行 × target=Active
+    /// 三条件齐才走 apply 分支（返回目标行）；其余转换走既有路径零漂移。
     pub async fn set_status(
         &self,
         id: &str,
@@ -417,6 +427,50 @@ impl Lingtai {
         actor: &str,
         reason: &str,
     ) -> Result<Memory> {
+        // （M51 R-M51-3）提案批准流单点：pending 提案行 × target=Active →
+        // 单事务 apply（返回目标行）；其余转换走既有路径零漂移。
+        if status == MemoryStatus::Active {
+            if let Some(p) = self.store.get_memory_quiet(id).await? {
+                if p.status == MemoryStatus::Pending {
+                    if let Some((kind, _)) = proposal_kind_of(&p.sources) {
+                        let apply_reason = match kind {
+                            ProposalKind::Edit => reasons::EDIT_PROPOSAL_APPLY,
+                            ProposalKind::Deprecate => reasons::DEPRECATE_PROPOSAL_APPLY,
+                        };
+                        let mem = self
+                            .store
+                            .apply_memory_proposal(id, actor, apply_reason)
+                            .await?;
+                        if kind == ProposalKind::Edit {
+                            // R-M2-7 对称落点：内容变更重嵌，失败仅 warn
+                            if let Err(e) = self.embed_memory(&mem.id).await {
+                                tracing::warn!(memory_id = %mem.id, error = %e,
+                                    "re-embed after proposal apply failed; vector stale until next backfill");
+                            }
+                            self.audit_event(
+                                EVENT_MEMORY_EDIT_APPLIED,
+                                actor,
+                                serde_json::json!({
+                                    "proposal_id": id, "target_id": mem.id, "actor": actor,
+                                }),
+                            )
+                            .await;
+                        } else {
+                            self.audit_event(
+                                EVENT_MEMORY_DEPRECATE_APPLIED,
+                                actor,
+                                serde_json::json!({
+                                    "proposal_id": id, "target_id": mem.id, "actor": actor,
+                                }),
+                            )
+                            .await;
+                        }
+                        self.sync_index(&mem);
+                        return Ok(mem);
+                    }
+                }
+            }
+        }
         let mem = self.store.set_status(id, status, actor, reason).await?;
         self.sync_index(&mem);
         Ok(mem)
@@ -428,6 +482,64 @@ impl Lingtai {
         let mem = self.store.rollback_memory(id, version_no, actor).await?;
         self.sync_index(&mem);
         Ok(mem)
+    }
+
+    /// （M51）edit 提案：store 落提案行 + 审计事件（失败仅 warn 不炸响应
+    /// ——提案已持久，如实返回；spec §3）。
+    pub async fn propose_edit(
+        &self,
+        target_id: &str,
+        patch: &ProposalPatch,
+        actor: &str,
+        reason: &str,
+    ) -> Result<Memory> {
+        let proposal = self.store.propose_memory_edit(target_id, patch).await?;
+        self.audit_event(
+            EVENT_MEMORY_EDIT_PROPOSED,
+            actor,
+            serde_json::json!({
+                "proposal_id": proposal.id, "target_id": target_id, "actor": actor, "reason": reason,
+            }),
+        )
+        .await;
+        Ok(proposal)
+    }
+
+    /// （M51）deprecate 提案：reason 兼作提案 body 与审计 payload。
+    pub async fn propose_deprecate(
+        &self,
+        target_id: &str,
+        reason: &str,
+        actor: &str,
+    ) -> Result<Memory> {
+        let proposal = self
+            .store
+            .propose_memory_deprecation(target_id, reason)
+            .await?;
+        self.audit_event(
+            EVENT_MEMORY_DEPRECATE_PROPOSED,
+            actor,
+            serde_json::json!({
+                "proposal_id": proposal.id, "target_id": target_id, "actor": actor, "reason": reason,
+            }),
+        )
+        .await;
+        Ok(proposal)
+    }
+
+    /// 审计事件写（失败仅 warn——提案/apply 已持久，审计是安全网非门闩；
+    /// 失败可 grep 计数）。async 形态（M51 裁定）：门面方法本就 async，
+    /// `futures::executor::block_on` 在 tokio 线程上有 panic 面——两调用点
+    /// 直接 `.await`。
+    async fn audit_event(&self, kind: &str, actor: &str, payload: serde_json::Value) {
+        let ev = NewEvent {
+            kind: kind.to_string(),
+            actor: actor.to_string(),
+            payload,
+        };
+        if let Err(e) = self.store.append_event(&ev).await {
+            tracing::warn!(kind = %kind, error = %e, "proposal audit event write failed");
+        }
     }
 
     /// 版本链（version_no, actor, reason, at），按 version_no 升序。
