@@ -37,11 +37,16 @@ pub(crate) fn authed_test_app(dir: &Path, bootstrap_token: &str) -> (axum::Route
     (build_router_with_identities(state, Some(ids)), lt)
 }
 
-/// LDAP login 测试 router（M50 Task 4）：[`authed_test_app`] 的生产形态
-/// + AppState 注入 `MockVerifier`（trait object 形态，`run()` 的
+/// LDAP login 测试 router（M50 Task 4）：[`authed_test_app`] 的生产形态，
+/// 加 AppState 注入 `MockVerifier`（trait object 形态，`run()` 的
 /// `Ldap3Verifier` 同位）与 `[auth.ldap]` 配置快照 + 身份表开 ldap
 /// login 放行位（生产 `run()` 由 ldap 段在场同源开）。`verifier` 入参
 /// 共享 `Arc`——测试侧先 script 后断言 recorded。
+///
+/// `#[allow(dead_code)]`：本模块按测试二进制各编译一份，消费方仅
+/// users / ldap_login 两 binary——其余 binary 视作死码（共享夹具模块的
+/// 固有形态；lingtai-cli `cfg_attr(not(test), allow(dead_code))` 同款豁免）。
+#[allow(dead_code)]
 #[allow(clippy::type_complexity)]
 pub(crate) fn ldap_test_app(
     dir: &Path,
