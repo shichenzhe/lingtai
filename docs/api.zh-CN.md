@@ -6,7 +6,7 @@
 
 **接口契约地位**：权限矩阵与错误码语义（401/403/404/409/422 严格区分——401 未认证 / 403 越权 / 404 存在性不泄露 / 409 状态机冲突 / 422 请求体不合法）是接口契约，逐行如下表，不得凭记忆改写。
 
-## 1. REST（35 route 项 / 43 个 method handler，role 矩阵在 api.rs）
+## 1. REST（38 route 项 / 47 个 method handler，role 矩阵在 api.rs）
 
 | 路由 | 方法 | 权限 |
 |---|---|---|
@@ -35,8 +35,9 @@
 | `/api/project-team`、`/api/project-team/{project}` | GET / PUT·DELETE | **仅超管**（项目归属映射：PUT UPSERT body `{team}` 回读行 DTO / DELETE 幂等 204；promote L2 的目标解析表；PUT 挂 GitLab 式天花板校验——目标 team private 且 project 档位更开放 → 409，形状见下） |
 | `/api/teams`、`/api/teams/{team}/members`、`/api/teams/{team}/members/{user}` | GET · GET / PUT·DELETE | **仅超管**（403 face `teams`；团队根聚合 `{team, members, visibility}`——档位缺行读 internal / 成员行 `{team, user, role, created_at, modified_at}` 升序 / PUT body `{role}` UPSERT 回读行 DTO——首个成员隐式建团 / DELETE 幂等 204；审计 `team.member_added` / `team.member_role_changed` / `team.member_removed`） |
 | `/api/scope-meta`、`/api/scope-meta/{scope}` | GET / PUT·DELETE | **仅超管**（403 face `scope-meta`；档位行 `{scope, visibility}` 升序 / PUT body `{visibility}` UPSERT 回 `{scope, visibility}`——天花板校验，违例 409 列明细 / DELETE 删行 = 回缺省 internal，project 侧视同调档 internal 校验，幂等 204；审计 `scope_meta.visibility_changed`） |
-| `/api/users`、`/api/users/{u}/…` | GET/POST · POST reset-token/disable/enable · DELETE | **仅超管**（建/重置一次性返回 token；最后超管行禁删——单语句条件判定） |
-| `/mcp` | POST | streamable-http MCP（多用户模式仅超管直连；非 `/api` REST 面，不计入 35 route 项——lib.rs `route_service` 挂载） |
+| `/api/users`、`/api/users/{u}/…` | GET/POST · POST reset-token/disable/enable · PATCH is_admin · DELETE · GET tokens · DELETE tokens/{id} | **仅超管**（建/重置/login 的 token 一次性返回或 cookie 落地；`PATCH {is_admin}` 翻超管位——把含自己在内的最后超管降级 → 409，单语句条件判定，审计 `user.role_changed`；`GET …/tokens` 列 `[{id, label, created_at}]` 升序——库里本就无 hash 可泄；`DELETE …/tokens/{id}` 单枚吊销，幂等 204，审计 `user.token_revoked`——仅实际删行时落；reset-token **吊销该用户全部 token 并发一枚新**（多 token 下「重置 = 核弹」心智保持成立，v16）；最后超管行禁删——单语句条件判定） |
+| `/api/auth/login` | POST | **免鉴权公开端点**——LDAP 登录（M50）：body `{username, password, label?}` → JIT 建号（恒非超管，审计 `user.created`）或既有同名号 → 发一枚 token 入 `user_tokens`（审计 `user.ldap_login` + `user.token_issued`）；200 `{username, token, created}`。错误码语义（管道序）：未配置 `[auth.ldap]` → **404**（能力不暴露、零漂移——畸形 body 也恒 404）；缺 username/password 或坏 body → **422**；username 不过白名单/保留名 → **400**（先于 LDAP 外呼）；凭据错 → **401**；账号禁用 → **403**（拒登不自动恢复）；LDAP 上游不可达/超时 → **503**（通用文案，细节只进服务端日志） |
+| `/mcp` | POST | streamable-http MCP（多用户模式仅超管直连；非 `/api` REST 面，不计入 38 route 项——lib.rs `route_service` 挂载） |
 
 **档位天花板 409 形状**——四个天花板写入点共用（`PUT /api/scope-meta/{project:…}` 调档 / `PUT /api/scope-meta/{team:…}` 收紧 / `PUT /api/project-team/{project}` 挂映射 / `DELETE /api/scope-meta/{project:…}` 回落 internal；team 侧 DELETE 免——回落 internal 恒不违例）：
 
@@ -92,11 +93,11 @@ stdio（DirectBackend 进程内直调 core）与 http（RestBackend→REST，被
 
 **mem_search 包络破例注记**：MCP wire 稳定铁则（工具签名/参数形状不变）下，`mem_search` 返回包络是已记档的授权破例（见 [docs/frozen-contracts.md](frozen-contracts.md)）——工具名/参数名/hits 条目形状不动，数组顶层无法 additive 挂键，旧索引式消费者按 `.hits` 适配。
 
-## 4. Web UI（零 JS，html_escape 全覆盖，26 路由）
+## 4. Web UI（零 JS，html_escape 全覆盖，29 路由）
 
-`/`（home）、`/review`（审核队列——含 promote 低置信 pending 提议 + 「自动批准（dream）」观测段）、`/stats`、`/acl`、`/users`（账号管理，token 一次性显示）、`/project-team`（项目归属管理，303 PRG）、`/teams`（团队管理——成员名册 + 档位表单 + 天花板 409 明细展示，303 PRG）、`/memories/{id}`（详情）、`/graph`（SVG 邻域页：种子居中两环辐射、边深浅映射 weight、节点点击换种子——种子本体 reader 门）+ `/ui/export` 与 `/ui/export/download`（超管门，逐条口径与 CLI 同源）+ 15 个 POST（edit/status/rollback/acl-set/acl-delete/users-create/users-reset-token/users-disable/users-enable/users-delete/project-team-set/project-team-delete/teams-set/teams-delete/teams-meta）+ `/login`（提示页——仅鉴权开启时入路由，不计入 ui::router 的 26 项）。管理入口顶部导航仅超管可见（无鉴权信任态同屏）。
+`/`（home）、`/review`（审核队列——含 promote 低置信 pending 提议 + 「自动批准（dream）」观测段）、`/stats`、`/acl`、`/users`（账号管理，token 一次性显示；每行带设/撤超管表单；per-user 令牌子页 `/users/{username}/tokens`——label/created_at 列表 + 行级吊销 + 重置换发，超管门）、`/project-team`（项目归属管理，303 PRG）、`/teams`（团队管理——成员名册 + 档位表单 + 天花板 409 明细展示，303 PRG）、`/memories/{id}`（详情）、`/graph`（SVG 邻域页：种子居中两环辐射、边深浅映射 weight、节点点击换种子——种子本体 reader 门）+ `/ui/export` 与 `/ui/export/download`（超管门，逐条口径与 CLI 同源）+ 17 个 POST（edit/status/rollback/acl-set/acl-delete/users-create/users-reset-token/users-set-admin/users-token-revoke/users-disable/users-enable/users-delete/project-team-set/project-team-delete/teams-set/teams-delete/teams-meta）+ `/login`（仅鉴权开启时入路由，不计入 ui::router 的 29 项：配置了 `[auth.ldap]` 时渲染用户名+密码表单、走与 REST 同一 login 管道——成功 Set-Cookie + 302 `/`，失败重渲染带错误消息不回填密码；未配置时逐字节保持提示页、POST 404；既有 `?token=` 换 cookie 流不变）。管理入口顶部导航仅超管可见（无鉴权信任态同屏）。
 
-## 5. CLI（17 顶层子命令 + config 3 子命令）
+## 5. CLI（18 顶层子命令 + config 3 子命令）
 
 二进制 `lingtai`（`crates/lingtai-cli`）。全局选项：`-l/--log-level <error|warn|info|debug|trace>`（缺省 warn——日志走 stderr，stdout 是数据通道）与 `--config <PATH>`（客户端配置路径覆盖；serve/local 另带同名 `--config` 且语义不同——serve 是服务端 TOML、local 是网关客户端配置，以子命令为准）。
 
@@ -117,6 +118,7 @@ stdio（DirectBackend 进程内直调 core）与 http（RestBackend→REST，被
 | `pull` | 共享记忆 OKF 文件树拉取——离线检索兜底（快照视图语义；`--out` 缺省 `[client] shared_cache_dir` → `~/.lingtai/shared-cache`） |
 | `watch` | auto memory 目录跨机双向同步（`--dir` / `--debounce-ms` 缺省 2000 / `--pull-secs` 缺省 30；启动先 pull 后 push） |
 | `eval` | 检索质量评测（自起临时 serve 不碰真实库；recall@k / MRR；全套旗标见 [docs/testing.md](testing.md)） |
+| `login` | LDAP 凭证换发（M50）：交互读用户名（可见）+ 密码（隐藏读，或 `LINGTAI_PASSWORD` env 走 CI——绝不进 argv）→ `POST /api/auth/login` → 换发 token 落盘 `[client] auth_token`（复用 `config set` 写入路径；配置文件不存在时骨架起步——首登机器无须先 `config init`）；`--label` 缺省 `hostname -s`；stdout 确认行只打 username/label/token 尾 4 位（绝不打完整 token）；任一失败（401/403/404/503/网络错）退出码 1、既有 token 不动 |
 | `install <TARGET>` | 一键接入客户端（`claude-code`：MCP 注册 `~/.claude.json` + hooks 三脚本 `~/.lingtai/hooks/` + hooks 配置 `~/.claude/settings.json` + 记忆规范 `~/.claude/CLAUDE.md` marker 段；`codex`：`~/.codex/config.toml` 的 `[mcp_servers.lingtai]`；`cursor`：`~/.cursor/mcp.json` 的 `mcpServers.lingtai`）——stdio `lingtai local`、写入二进制绝对路径，凭证收敛 `~/.lingtai/config.toml`；不读客户端配置（纯接线动作）；幂等；落点清单见 [docs/integrations.md](integrations.md) §4.6 |
 | `uninstall <TARGET>` | 对称卸载——只移除 `install` 写入的内容（不动用户其他配置；无已安装内容即幂等无操作） |
 

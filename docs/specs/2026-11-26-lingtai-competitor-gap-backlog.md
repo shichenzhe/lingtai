@@ -12,7 +12,7 @@
 
 ## 已立项
 
-**M50 LDAP 认证 + 多 token**（原 GAP-4「SSO/SCIM」的落地形态）——spec 已写：`docs/specs/2026-11-26-lingtai-m50-ldap-auth-design.md`（用户裁定：三面全做 / 多 token 并存 v16 / 超管在后台 `/users` 页由默认管理员分配；LDAP 组映射、SCIM、OIDC/SAML 为否决/递延项）。待建 `m50-ldap-auth` 分支实施。
+**M50 LDAP 认证 + 多 token**（原 GAP-4「SSO/SCIM」的落地形态）——spec：`docs/specs/2026-11-26-lingtai-m50-ldap-auth-design.md`（用户裁定：三面全做 / 多 token 并存 v16 / 超管在后台 `/users` 页由默认管理员分配；LDAP 组映射、SCIM、OIDC/SAML 为否决/递延项）。**已实施**：分支 `m50-ldap-auth`（T1-T10 全链完成——login 管道三面 + JIT 建号 + v16 user_tokens + PATCH is_admin + 令牌子页 + `[auth.ldap]` 校验六条 + openldap 容器矩阵 + 文档滚动；test-all 四段全绿），实现完成待终审合并。
 
 ---
 
@@ -129,8 +129,8 @@
 
 ### SEC-4 `?token=` 的日志面收口
 
-- **隐患**：`?token=` 是浏览器登录官方姿势，query string 落**服务端 access log + 形态 C nginx 日志**（nginx 缺省完整记 query——灵台自带部署样例就会把超管 token 记进日志文件）；浏览器历史/书签同面。redirect 剥参只救地址栏救不了日志。M50 表单登录落地后**人类**自然弃用此姿势（额外安全红利），但程序化/ bookmarked 用法仍在。
-- **落点线索**：`environments/cluster/` nginx 样例加日志脱敏（`map $args` 或 log_format 规避 `token=` 值）；deployment 文档明示该面与缓解；M50 后 README/登录页引导人类走 `/login`。
+- **隐患**：`?token=` 是浏览器登录官方姿势，query string 落**服务端 access log + 形态 C nginx 日志**（nginx 缺省完整记 query——灵台自带部署样例就会把超管 token 记进日志文件）；浏览器历史/书签同面。redirect 剥参只救地址栏救不了日志。**M50 表单登录已落地**（2026-11-26：`/login` 表单 + CLI `lingtai login`）——人类用户迁移到 `/login` 的红利已可兑现，但程序化/bookmarked 用法仍在。
+- **落点线索**：`environments/cluster/` nginx 样例加日志脱敏（`map $args` 或 log_format 规避 `token=` 值）；deployment 文档明示该面与缓解；README/登录页引导人类走 `/login`（M50 后可启动）。
 - **量级**：小（文档+样例为主）。
 
 ### 记录在案、暂不动工（低危观察项）

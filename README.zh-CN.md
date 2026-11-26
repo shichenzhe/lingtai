@@ -11,6 +11,7 @@
 - **交接通道**：跨用户 / 跨机 / 跨 Agent 的会话交接单——自包含 bundle + 可下钻会话原文 + gen 注入
 - **实体图谱**：dream 从记忆抽「实体-谓词-实体」三元组图，检索结果附 `graph_hits` 独立上下文块
 - **多 Agent 采集**：10 家 Agent 会话原始数据导入（+ 2 stub），切段 / 脱敏 / 时间保真公共层
+- **LDAP 登录 + 多 token**：企业 LDAP/AD 认证——REST / UI 表单 / CLI `lingtai login` 三面自助接入、JIT 建号；一机一枚 token，可单枚吊销（v16 `user_tokens`）
 - **记忆分层**：dream 十级 pass 离线固化（encode / audit / upgrade / merge / profile / decay / link / entity / promote），LLM 产出自动批准生效
 - **项目晋升**：personal → project → team 两级共享知识晋升（双活、指针可溯源）
 - **混合检索 + rerank**：BM25 + 向量两路 RRF 融合，条件精排 / MMR / 查询改写——未配置时零漂移
@@ -61,7 +62,7 @@ Claude Code / Codex / Cursor 一行接入：`lingtai install claude-code|codex|c
 |---|---|
 | README.zh-CN.md（本文） | 入口：装 / 起 / 接三步 + 特性一览 + 测试入口 |
 | docs/architecture.zh-CN.md | 架构全景：五层 / 数据模型 / 检索管线 / dream 十级 pass / 记忆与实体图谱 / 交接 / 晋升 / 安全治理 / 已知边界 |
-| docs/api.zh-CN.md | REST 35 路由全参考 + MCP wire + CLI 17 子命令全表 + 溯源指针族 |
+| docs/api.zh-CN.md | REST 38 路由全参考 + MCP wire + CLI 18 子命令全表 + 溯源指针族 |
 | docs/configuration.zh-CN.md | 配置全参考（服务端 / 客户端 / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]`） |
 | docs/deployment.zh-CN.md | 部署形态：SQLite / PG 三件套三形态 / 单写者守卫 / 快照灾备 / 图引擎 |
 | docs/integrations.zh-CN.md | 客户端全景（MCP 两形态接入）+ 多 Agent 采集支持矩阵 + Claude Code 深度集成与 hooks + watch / pull 消费面 |

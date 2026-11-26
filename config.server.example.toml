@@ -63,10 +63,12 @@ keep = 24
 # ---- 以下可选段与 config.example.toml 的注释示例一致，按需放开 ----
 
 # LDAP 身份源（M50，整段可选；段内仅允许 ldap 子键，其余键 TOML 解析即拒）：
-# 两种绑定形态二选一——直绑（只配 dn_template，{login} 占位）或服务账号
-# 搜索（service_dn/service_password/user_base/user_filter 四键同进同出）；
-# 启动校验四条：url 空 / 两形态同配 / 搜索缺 base 或 filter /
-# ldaps:// 且 starttls 同开。完整键说明见 config.example.toml 注释。
+# 两种绑定形态二选一——直绑（只配 dn_template，{login} 占位）或搜索
+# （user_base/user_filter 必备 + service_dn/service_password 可选服务账号，
+# 匿名 bind/search 形态有意允许）；启动校验六条：url 空 / 两形态同配 /
+# 搜索缺 base 或 filter / ldaps:// 且 starttls 同开 / 绑定形态必选一
+# （只配 url 拒）/ 孤儿 service_password（无 service_dn 拒）。
+# 完整键说明见 config.example.toml 注释。
 # [auth.ldap]
 # url = "ldap://ldap.example.com:389"
 # starttls = false                # 缺省 false；ldaps:// 下不可开

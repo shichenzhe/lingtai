@@ -48,8 +48,8 @@ scripts/accept-m3.sh                           # 唯一活跃验收：PG serve �
 | `lingtai-core` | 领域内核，无 axum 依赖面：`backend.rs`（StoreBackend async trait 契约）、`sqlite.rs`/`pg.rs`（双后端实现，逐测试行为等价）、`graph.rs`（GraphBackend 适配层三实现：Relational 递归 CTE / AGE / Neo4j）、`index.rs`（tantivy BM25 + jieba）、`vector.rs`（Embedder/Reranker 注入 + RRF 融合）、`model.rs`（类型/状态机）、`llm.rs`、`redact.rs`、`tpointer.rs`（`lt:t:` 等指针解析原语）、`export.rs`（Markdown 逃生舱） |
 | `lingtai-dream` | L2 离线提炼十 pass：encode（transcripts→episodic，内挂 audit_write 矛盾钩子 M43）/ audit（矛盾审计）/ upgrade / merge / profile / decay / link（记忆边）/ entity（M47 实体三元组抽取）/ promote（M44：personal→project 晋升 / project→team 泛化） |
 | `lingtai-mcp` | MCP 工具五件套 mem_search / mem_get / mem_add / mem_capture / mem_source；direct（serve 进程内直调 core）与 rest（local 网关转发）两形态同 schema；mem_search 返回 M47 起为包络 `{"hits", "graph_hits"?}`（R-M47-6 breaking，graph_hits 为实体图谱独立上下文块） |
-| `lingtai-serve` | axum：REST `/api` + MCP `/mcp` + Web UI（零 JS）+ 备份 + dream/ingest 调度 + auth（token/多用户）+ governance |
-| `lingtai-cli` | 二进制 `lingtai`：serve / local / save / search / get / index / export / gen / embed / watch / import / pull / eval / config / doctor / install / uninstall（17 子命令） |
+| `lingtai-serve` | axum：REST `/api` + MCP `/mcp` + Web UI（零 JS）+ 备份 + dream/ingest 调度 + auth（四形态：无鉴权 / bootstrap token / 多用户 users 表 / LDAP 登录〔M50，login 管道三面共用 + 多 token v16〕）+ governance |
+| `lingtai-cli` | 二进制 `lingtai`：serve / local / save / search / get / index / export / gen / embed / watch / import / pull / eval / login / config / doctor / install / uninstall（18 子命令） |
 | `lingtai-ingest` | 多 Agent 会话采集适配层（`adapters/`：claude-code / pi / opencode / codex / gemini-cli / cursor / trae 等），切段/脱敏/时间保真公共层 |
 
 ### 关键结构决策
@@ -68,7 +68,7 @@ scripts/accept-m3.sh                           # 唯一活跃验收：PG serve �
 
 ## 文档权威序（冲突时从左到右优先）
 
-1. **docs/ 板块**（事实权威，以代码为准）：architecture.md（架构全景/数据模型/十 pass/安全/已知边界）/ api.md（35 路由 + MCP 五件套）/ configuration.md（配置全参考）/ testing.md（评测/验收/容器矩阵）/ deployment.md（存储运维/部署形态）/ integrations.md（同步/采集/Claude Code 接入）/ frozen-contracts.md（冻结契约条款权威）——**每个里程碑完成时须滚动更新对应板块**
+1. **docs/ 板块**（事实权威，以代码为准）：architecture.md（架构全景/数据模型/十 pass/安全/已知边界）/ api.md（38 路由 + MCP 五件套）/ configuration.md（配置全参考）/ testing.md（评测/验收/容器矩阵）/ deployment.md（存储运维/部署形态）/ integrations.md（同步/采集/Claude Code 接入）/ frozen-contracts.md（冻结契约条款权威）——**每个里程碑完成时须滚动更新对应板块**
 2. **README.md**：入口（定位 / 特性速览 / Quickstart 三步 / 文档地图——CLI 速查与配置示例已移 docs/api.md、docs/configuration.md）
 3. `docs/specs/`（四件）与 `.superpowers/sdd/` 账本为**过程产出记录**（历史档案，不作现行事实源；冲突时以 docs/ 板块与代码为准）
 

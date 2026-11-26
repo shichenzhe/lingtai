@@ -72,6 +72,6 @@ Claude Code 是集成最深的客户端：提供**完整集成物**（MCP settin
 
 形态：三 target 注册的都是 **stdio 网关** `lingtai local`——`command` 为 install 运行时 lingtai 二进制的绝对路径（客户端拉起不依赖 PATH），`args = ["local"]`；写入的客户端配置不含任何凭证，凭证收敛在 `~/.lingtai/config.toml`（由 `local` 网关与 CLI 面读取）。
 
-语义：install 重跑幂等（同段/键整体替换、hooks 条目收敛为恰一组、记忆规范 marker 段恒恰一段；客户端配置 JSON 损坏或 marker 段未闭合时报错——报错前已完成的部分写入就地保留，单步各自幂等，重跑收敛）；uninstall 对称移除 install 写入物——不动用户其他配置，无已安装内容即幂等无操作。装完重启客户端生效，`lingtai doctor` 验证服务端连通（未配置服务端地址先 `lingtai config init` + `lingtai config set server_url <serve 地址>`）。
+语义：install 重跑幂等（同段/键整体替换、hooks 条目收敛为恰一组、记忆规范 marker 段恒恰一段；客户端配置 JSON 损坏或 marker 段未闭合时报错——报错前已完成的部分写入就地保留，单步各自幂等，重跑收敛）；uninstall 对称移除 install 写入物——不动用户其他配置，无已安装内容即幂等无操作。装完重启客户端生效，`lingtai doctor` 验证服务端连通（未配置服务端地址先 `lingtai config init` + `lingtai config set server_url <serve 地址>`）。服务端开了 LDAP（M50）时凭证半步同样自助：`lingtai login`（用户名+密码 → token 写入 `[client] auth_token`，文件不存在骨架起步）替代管理员发 token——install 接线，login 递凭证。
 
 §4.1–4.2 为手动方式（需要自定义路径 / 只接部分面时选用）。
