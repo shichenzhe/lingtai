@@ -65,7 +65,7 @@ use lingtai_core::graph::SubGraph;
 use lingtai_core::index::MemFilter;
 use lingtai_core::model::{
     CoreError, HandoffRecord, HandoffStatus, Memory, MemoryStatus, MemoryType, NewHandoff,
-    NewMemory, TranscriptRecord,
+    NewMemory, ProposalPatch, TranscriptRecord,
 };
 use lingtai_core::tpointer::{PointerResolution, resolve_pointer};
 use lingtai_dream::encode::{DEFAULT_OWNER, truncate_chars};
@@ -88,6 +88,13 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/memories/upsert-by-source", post(upsert_by_source))
         .route("/api/memories/{id}", get(get_memory).patch(patch_memory))
         .route("/api/memories/{id}/status", post(set_status))
+        // M51（spec §5）：Agent 自编辑提案 REST 面——提案行落库（pending 待
+        // 审，批准/驳回走既有 /status 面），写门 = Writer-on-目标scope
+        .route("/api/memories/{id}/edit-proposal", post(edit_proposal))
+        .route(
+            "/api/memories/{id}/deprecate-proposal",
+            post(deprecate_proposal),
+        )
         .route("/api/memories/{id}/versions", get(versions))
         .route("/api/memories/{id}/rollback/{version_no}", post(rollback))
         .route("/api/capture", post(capture))
@@ -668,6 +675,108 @@ async fn patch_memory(
             }
             (StatusCode::OK, Json(dto)).into_response()
         }
+        Err(e) => error_response(e),
+    }
+}
+
+/// POST /api/memories/{id}/edit-proposal（M51 spec §5）：{body?, title?,
+/// tags?, confidence?} 至少一项 → 门面 propose_edit → 200 提案 Dto。
+/// 门 = Writer-on-目标scope（沿 PATCH get→denied 顺序）；actor =
+/// guard.actor()，缺失回落 x-lingtai-actor 头（R-M51-7 rest 面=传输身份）。
+#[derive(Deserialize)]
+struct EditProposalRequest {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    confidence: Option<f64>,
+}
+
+async fn edit_proposal(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<EditProposalRequest>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let lt = Arc::clone(&st.lt);
+    let old = match lt.get(&id).await {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            return error_response(anyhow::Error::new(CoreError::NotFound(format!(
+                "memory {id}"
+            ))));
+        }
+        Err(e) => return error_response(e),
+    };
+    if let Some(d) = guard.denied(&old.scope, Role::Writer) {
+        return d.rest();
+    }
+    let actor = guard.actor().unwrap_or_else(|| actor_of(&headers));
+    let patch = ProposalPatch {
+        title: req.title,
+        body: req.body,
+        tags: req.tags,
+        confidence: req.confidence,
+    };
+    match lt
+        .propose_edit(&id, &patch, &actor, "edit proposal via REST")
+        .await
+    {
+        Ok(p) => (StatusCode::OK, Json(to_dto(&p))).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// POST /api/memories/{id}/deprecate-proposal（M51）：{reason} 必填。
+#[derive(Deserialize)]
+struct DeprecateProposalRequest {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn deprecate_proposal(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<DeprecateProposalRequest>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let reason = match req.reason.filter(|r| !r.trim().is_empty()) {
+        Some(r) => r,
+        None => {
+            return error_response(anyhow::Error::new(CoreError::Invalid(
+                "reason is required for deprecation proposals".to_string(),
+            )));
+        }
+    };
+    let lt = Arc::clone(&st.lt);
+    let old = match lt.get(&id).await {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            return error_response(anyhow::Error::new(CoreError::NotFound(format!(
+                "memory {id}"
+            ))));
+        }
+        Err(e) => return error_response(e),
+    };
+    if let Some(d) = guard.denied(&old.scope, Role::Writer) {
+        return d.rest();
+    }
+    let actor = guard.actor().unwrap_or_else(|| actor_of(&headers));
+    match lt.propose_deprecate(&id, &reason, &actor).await {
+        Ok(p) => (StatusCode::OK, Json(to_dto(&p))).into_response(),
         Err(e) => error_response(e),
     }
 }
