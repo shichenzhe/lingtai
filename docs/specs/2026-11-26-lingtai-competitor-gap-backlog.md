@@ -28,6 +28,8 @@
 
 ### GAP-2 Agent 自编辑记忆（MCP 面补 update/deprecate）
 
+> **已领取**：M51 · 分支 `m51-agent-self-edit`（2026-11-26 领取；spec：`docs/specs/2026-11-26-lingtai-m51-agent-self-edit-design.md`）
+
 - **业界背景**：Claude 官方 memory tool 六命令（view/create/str_replace/insert/delete/rename，客户端本地文件）；Letta self-editing memory（核心范式）；OpenMemory MCP 有 `delete_all_memories`；mem0 MCP 有 get/update/delete——**让 Agent 自己治理记忆**是共识能力。
 - **灵台现状（已核实）**：MCP 五工具 add-only（mem_search/mem_get/mem_add/mem_capture/mem_source）——Agent 只能堆积不能整理；REST PATCH 与 status 裁决是 admin+ 门槛，Agent 够不着。
 - **价值论证**：记忆堆积不治理会劣化检索质量（decay/merge 是服务端视角，Agent 视角的「这条过时了/这两条是一件事」补不上）。灵台治理严格恰是差异点——自编辑**过门禁**（产 pending 版本链提案，人审生效）反而是别家没有的形态。
