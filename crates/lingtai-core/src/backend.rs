@@ -620,7 +620,11 @@ pub struct TranscriptFilter {
 /// 字符非字节，中文同口径）；`at` 为库内归一 RFC3339 UTC 串（与
 /// [`TranscriptRecord::at`] 同形）。全文经
 /// [`StoreBackend::get_transcript`] 下钻。
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Serialize`（M53 Task 2）：serve `GET /api/transcripts` 的裸数组响应
+/// 直投本投影（字段名原样——id/owner/machine/project/session_id/agent/
+/// at/excerpt/content_len）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct TranscriptSummary {
     pub id: String,
     pub owner: String,
