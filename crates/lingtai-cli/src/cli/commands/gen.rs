@@ -49,6 +49,9 @@ use crate::config::settings::resolve_client;
 pub const DEFAULT_AGENTS_MD: &str = "AGENTS.md";
 /// cursor-rules 缺省输出目录（cwd 下）。
 pub const DEFAULT_CURSOR_RULES_DIR: &str = ".cursor/rules";
+/// skill-md 缺省输出目录（cwd 下项目级 Claude Code skills 目录；
+/// 用户级分发 `--out ~/.claude/skills` 由用户自定——M55 spec §1）。
+pub const DEFAULT_SKILLS_DIR: &str = ".claude/skills";
 /// 列表拉取上限（对外契约：与端点缺省 100 不同，gen 固定 200）。
 const LIST_LIMIT: usize = 200;
 /// 两次列表请求共用的整体超时（doctor 同款共享超时 Client 模式；
@@ -204,6 +207,22 @@ pub(crate) async fn run(
             }
             println!(
                 "共生成 {} 个规则文件（scope: {}）",
+                paths.len(),
+                scope.unwrap_or("all scopes")
+            );
+        }
+        GenTarget::SkillMd => {
+            // skill-md 只消费 procedural（semantic 是「是什么」不是「怎么做」，
+            // 不入 skill 面——spec R-M55-1）；拉取已在前（fetch_active 复用）
+            let dir = out
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_SKILLS_DIR));
+            let paths = write_skill_dirs(&procedural, &dir)?;
+            for p in &paths {
+                println!("{}", p.display());
+            }
+            println!(
+                "共生成 {} 个 skill（scope: {}）",
                 paths.len(),
                 scope.unwrap_or("all scopes")
             );
@@ -714,6 +733,103 @@ pub(crate) fn render_cursor_rule(m: &MemoryDto) -> String {
         "---\ndescription: {description}\n---\n\n# {title}\n\n{}\n",
         m.body.trim()
     )
+}
+
+/// （M55）procedural 记忆的标题行来源：title 在场取 title；缺席取 body
+/// 首行。换行/连续空白归一为单空格（display_title 同款注入防御口径）。
+/// **不截断**——description 才有 300 字符上限，正文标题保留自然长度
+/// （spec R-M55-3：截断仅施于 description）。
+fn headline(m: &MemoryDto) -> String {
+    let raw = match m.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => t.to_string(),
+        None => m.body.lines().next().unwrap_or("").trim().to_string(),
+    };
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// description 截断上限（字符数）：agentskills.io 规范建议 <500、
+/// frontmatter 总量上限 1024——取 300 留足 name+定界余量（spec R-M55-3）。
+const SKILL_DESCRIPTION_MAX_CHARS: usize = 300;
+
+/// （M55）SKILL.md description：headline 同源（title 优先/body 首行兜底）
+/// 截 300 字符。description 是客户端 skill 路由的触发依据。
+fn skill_description(m: &MemoryDto) -> String {
+    let h = headline(m);
+    let mut s: String = h.chars().take(SKILL_DESCRIPTION_MAX_CHARS).collect();
+    if h.chars().count() > SKILL_DESCRIPTION_MAX_CHARS {
+        s.push('…');
+    }
+    s
+}
+
+/// （M55）单条 procedural 记忆 → SKILL.md 全文。frontmatter 恰两键
+/// `name`/`description`（agentskills.io 开放标准必填集，扩展键 v1 不加）；
+/// name = `lingtai-<id>`（小写 ULID 天然满足 [a-z0-9-] 合法域）；正文 =
+/// 标题 + body + 溯源尾注（沿 gen 条目惯例）。body 在 frontmatter 之后，
+/// 内嵌 `---` 行无 YAML 定界语义，不额外转义（消费方只解析首块）。
+fn render_skill_md(m: &MemoryDto) -> String {
+    // description 过模板转义（R-M55-3a）：JSON 字符串是 YAML 双引号合法
+    // 子集——render_cursor_rule 同款先例；防原文破解析与提示注入。
+    // body 在 frontmatter 后无定界语义，不转义。
+    let desc = serde_json::to_string(&skill_description(m)).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "---\nname: lingtai-{id}\ndescription: {desc}\n---\n\n# {title}\n\n{body}\n\n> 来源: {id} ｜ scope: {scope} ｜ confidence: {conf}\n",
+        id = m.id,
+        title = headline(m),
+        body = m.body.trim(),
+        scope = m.scope,
+        conf = m.confidence,
+    )
+}
+
+/// （M55）skill-md 落盘：每条 procedural 记忆一目录 `lingtai-<id>/SKILL.md`。
+/// 先清理本命名空间旧目录（`lingtai-*` **目录**——注意与 cursor-rules 的
+/// 文件清理区分）防「幽灵 skill」；非 lingtai 前缀目录与 lingtai-*.md
+/// 文件不在清理面。id 防御：空/含路径分隔符/相对段/非 [a-z0-9]（name
+/// 合法域）一律 bail——服务端异常数据不得越出 --out。
+fn write_skill_dirs(procedural: &[MemoryDto], dir: &Path) -> Result<Vec<PathBuf>> {
+    if dir.is_dir() {
+        for entry in std::fs::read_dir(dir)
+            .with_context(|| format!("扫描 skill 目录 {} 失败", dir.display()))?
+        {
+            let path = entry?.path();
+            let stale = path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("lingtai-"));
+            if stale {
+                std::fs::remove_dir_all(&path)
+                    .with_context(|| format!("清理旧 skill 目录 {} 失败", path.display()))?;
+            }
+        }
+    }
+    if procedural.is_empty() {
+        return Ok(Vec::new());
+    }
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("创建 skill 目录 {} 失败", dir.display()))?;
+    let mut paths = Vec::with_capacity(procedural.len());
+    for m in procedural {
+        if m.id.is_empty()
+            || m.id.contains(['/', '\\'])
+            || m.id.contains("..")
+            || !m
+                .id
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        {
+            bail!("非法记忆 id（不能作 skill name）: {:?}", m.id);
+        }
+        let skill_dir = dir.join(format!("lingtai-{}", m.id));
+        std::fs::create_dir_all(&skill_dir)
+            .with_context(|| format!("创建 {} 失败", skill_dir.display()))?;
+        let path = skill_dir.join("SKILL.md");
+        std::fs::write(&path, render_skill_md(m))
+            .with_context(|| format!("写 {} 失败", path.display()))?;
+        paths.push(path);
+    }
+    Ok(paths)
 }
 
 /// 展示标题：非空 title 优先，否则 body 前 30 字（超长加省略号，
@@ -2209,6 +2325,185 @@ mod tests {
             "# LingTai Agent Memories\n> scope: all scopes ｜ 共 0 条\n\
              \n## 规则（semantic）\n\n（无）\n\n## 流程（procedural）\n\n（无）\n",
             "交接单段拉取失败 → 省段，输出与无活跃单时逐字节一致"
+        );
+    }
+
+    // ===== M55 skill-md：纯函数与落盘 =====
+
+    /// skill-md 用 Dto 夹具：纯函数/落盘测试不依赖 serve（直接构造 MemoryDto）。
+    fn skill_dto(id: &str, title: Option<&str>, body: &str) -> MemoryDto {
+        MemoryDto {
+            id: id.into(),
+            type_: "procedural".into(),
+            scope: "personal:default".into(),
+            title: title.map(Into::into),
+            body: body.into(),
+            confidence: 0.7,
+            status: "active".into(),
+            tags: vec![],
+            sources: vec![],
+            modified_at: "2026-11-26T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn skill_md_frontmatter_exactly_two_keys() {
+        let m = skill_dto(
+            "01jtest0000000000000000000",
+            Some("部署回滚流程"),
+            "正文内容",
+        );
+        let out = render_skill_md(&m);
+        // description 过 R-M55-3a 模板转义（JSON 双引号串——同 render_cursor_rule 先例）
+        assert!(out.starts_with(
+            "---\nname: lingtai-01jtest0000000000000000000\ndescription: \"部署回滚流程\"\n---\n"
+        ));
+        // 恰两键：首个 frontmatter 块（开头 `---\n` 到下一个 `\n---\n`）内只有 name/description 两行
+        let rest = &out[4..];
+        let fm_end = rest.find("\n---\n").expect("frontmatter 必闭合");
+        assert_eq!(rest[..fm_end].lines().count(), 2);
+    }
+
+    #[test]
+    fn skill_md_description_falls_back_to_body_headline() {
+        let m = skill_dto(
+            "01jabc00000000000000000000",
+            None,
+            "首行是流程要点\n第二行细节",
+        );
+        let out = render_skill_md(&m);
+        // 兜底 = body 首行；值在 YAML 引号形态内（R-M55-3a 转义）
+        assert!(out.contains("description: \"首行是流程要点\"\n"));
+    }
+
+    #[test]
+    fn skill_md_description_yaml_escaped() {
+        // R-M55-3a：原文含引号/反斜杠时引号转义保住 frontmatter 解析
+        let m = skill_dto(
+            "01jesc0000000000000000000",
+            Some("含 \"引号\" 与 \\ 反斜杠"),
+            "正文",
+        );
+        let out = render_skill_md(&m);
+        let desc_line = out
+            .lines()
+            .find(|l| l.starts_with("description: "))
+            .unwrap();
+        let v = desc_line.trim_start_matches("description: ");
+        assert!(v.starts_with('"') && v.ends_with('"'), "必须引号形态");
+        assert!(
+            v.contains("\\\"") && v.contains("\\\\"),
+            "引号与反斜杠须转义"
+        );
+        // frontmatter 恰两键不被原文破坏
+        let rest = &out[4..];
+        assert_eq!(rest[..rest.find("\n---\n").unwrap()].lines().count(), 2);
+    }
+
+    #[test]
+    fn skill_md_description_truncated_at_300_chars() {
+        let long_title = "长".repeat(400);
+        let m = skill_dto("01jlong0000000000000000000", Some(&long_title), "正文");
+        let out = render_skill_md(&m);
+        let desc_line = out
+            .lines()
+            .find(|l| l.starts_with("description: "))
+            .unwrap();
+        let v = desc_line.trim_start_matches("description: ");
+        // 引号 + 300 字符 + 省略号（R-M55-3a 转义 + 截断加 …）
+        assert!(v.starts_with('"') && v.chars().count() >= 302 && v.chars().count() <= 303);
+    }
+
+    #[test]
+    fn skill_md_title_absent_body_headline_not_truncated_for_heading() {
+        // 正文标题 = body 首行归一形态（不截 300——截断仅施于 description）
+        let long_first_line = "首".repeat(350);
+        let m = skill_dto(
+            "01jhead0000000000000000000",
+            None,
+            &format!("{long_first_line}\n次行"),
+        );
+        let out = render_skill_md(&m);
+        let heading = out.lines().find(|l| l.starts_with("# ")).unwrap();
+        assert_eq!(heading.trim_start_matches("# ").chars().count(), 350);
+    }
+
+    #[test]
+    fn skill_md_headline_whitespace_normalized() {
+        let m = skill_dto(
+            "01jnorm0000000000000000000",
+            None,
+            "  多个   空白\t与制表\n次行",
+        );
+        let out = render_skill_md(&m);
+        // 换行/连续空白 → 单空格（display_title 同款注入防御口径）
+        assert!(out.contains("# 多个 空白 与制表"));
+    }
+
+    #[test]
+    fn skill_md_provenance_footer() {
+        let m = skill_dto("01jprov0000000000000000000", Some("t"), "正文");
+        let out = render_skill_md(&m);
+        assert!(out.contains(
+            "> 来源: 01jprov0000000000000000000 ｜ scope: personal:default ｜ confidence: 0.7"
+        ));
+    }
+
+    #[test]
+    fn write_skill_dirs_creates_and_cleans_ghost() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".claude").join("skills");
+        // 预置：一个旧 ghost 目录 + 一个非 lingtai 目录 + 一个 lingtai-*.md 文件（不得误删文件）
+        std::fs::create_dir_all(dir.join("lingtai-01jold0000000000000000000")).unwrap();
+        std::fs::write(
+            dir.join("lingtai-01jold0000000000000000000/SKILL.md"),
+            "old",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("user-own-skill")).unwrap();
+        std::fs::write(dir.join("lingtai-01jfile00000000000000000.md"), "keep").unwrap();
+        let m = skill_dto("01jnew0000000000000000000", Some("t"), "正文");
+        let paths = write_skill_dirs(&[m], &dir).unwrap();
+        assert_eq!(paths.len(), 1);
+        assert!(
+            dir.join("lingtai-01jnew0000000000000000000/SKILL.md")
+                .is_file()
+        );
+        assert!(
+            !dir.join("lingtai-01jold0000000000000000000").exists(),
+            "ghost 目录应被清理"
+        );
+        assert!(
+            dir.join("user-own-skill").is_dir(),
+            "非 lingtai 前缀目录不动"
+        );
+        assert!(
+            dir.join("lingtai-01jfile00000000000000000.md").is_file(),
+            "lingtai-*.md 文件不在目录清理面"
+        );
+    }
+
+    #[test]
+    fn write_skill_dirs_rejects_hostile_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("skills");
+        for bad in ["", "a/b", "a\\b", "..", "UPPER01J000000000000000000X"] {
+            let m = skill_dto(bad, Some("t"), "正文");
+            assert!(write_skill_dirs(&[m], &dir).is_err(), "id={bad:?} 应被拒绝");
+        }
+        assert!(!dir.join("lingtai-..").exists());
+    }
+
+    #[test]
+    fn write_skill_dirs_empty_input_cleans_and_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("skills");
+        std::fs::create_dir_all(dir.join("lingtai-01jghost00000000000000000")).unwrap();
+        let paths = write_skill_dirs(&[], &dir).unwrap();
+        assert!(paths.is_empty());
+        assert!(
+            !dir.join("lingtai-01jghost00000000000000000").exists(),
+            "空集仍清 ghost"
         );
     }
 }
