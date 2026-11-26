@@ -118,9 +118,15 @@ pub(crate) async fn login(
     let url = base
         .join("/api/auth/login")
         .context("拼接 /api/auth/login 地址失败")?;
-    // 不带鉴权头：登录前无身份（免鉴权公开端点）；旧 token 与本请求无关
+    // 不带鉴权头：登录前无身份（免鉴权公开端点）；旧 token 与本请求无关。
+    // 直连裁定（审查 2026-11-26）：`.no_proxy()` 旁路系统代理——① 请求体携带
+    // username+password，过系统代理（clash 等）是凭证外泄面（密码三不进的
+    // 传输面延伸）；② 仓库前科：watch daemon 曾因系统代理劫持回环停顿
+    // 13-15s（51bd7dd 根因修复同面）；③ server_url 语义是内网 serve/nginx
+    // 地址，直连无损失。
     let http = reqwest::Client::builder()
         .timeout(HTTP_TIMEOUT)
+        .no_proxy()
         .build()
         .context("构造 HTTP 客户端失败")?;
     let resp = http
@@ -318,10 +324,9 @@ mod tests {
         }
     }
 
-    /// 网络错（不可达端口）：Err（退出码 1 面）。断言只锁「中文失败前缀 +
-    /// 不带密码」不断言具体成因——带系统代理（clash 等）的环境里「连接被
-    /// 拒」会被改写成 HTTP 502（embed/upgrade 测试同款注记），两种成因都
-    /// 是 Err（退出码 1）。
+    /// 网络错（不可达端口）：Err（退出码 1 面）。login 客户端已裁定直连
+    /// （`.no_proxy()`，见 [`login`] 注释）——成因稳定为连接拒绝 → 中文
+    /// transport 错误；断言锁「中文失败前缀 + 不带密码」。
     #[tokio::test]
     async fn unreachable_server_is_an_error() {
         // 先占一个随机端口再释放：该端口无人监听，连接必被拒（embed 先例）
@@ -333,6 +338,10 @@ mod tests {
         let e = login(&base, "alice", "pw", "mac-x").await.unwrap_err();
         let msg = format!("{e:#}");
         assert!(msg.contains("登录失败"), "{msg}");
+        assert!(
+            msg.contains("无法连接服务端"),
+            "直连后应为连接拒绝的中文 transport 错误：{msg}"
+        );
         assert!(!msg.contains("pw"), "错误消息不得携带密码：{msg}");
     }
 
