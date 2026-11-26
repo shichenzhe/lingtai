@@ -38,6 +38,8 @@
 
 ### GAP-3 在线反馈信号 + 使用分析
 
+> **已领取**：M52 · 分支 `m52-feedback-signals`（2026-11-26 领取；spec：`docs/specs/2026-11-26-lingtai-m52-feedback-signals-design.md`）
+
 - **业界背景**：Mem0 有 feedback 机制参与排序与 decay；Cognee Cloud 有 **memory coverage**（按 agent 提问给记忆覆盖打分、找缺口）+ analytics/activity 页；Mem0/Letta ADE/Zep 全有 dashboard 分析。灵台调研七家中六家有分析面。
 - **灵台现状（已核实）**：检索质量闭环**零用户信号**——REST 面无任何反馈端点（grep 无 feedback 命中）；`/api/stats` 五键冻结无下钻（自家远期已列「stats UI 下钻」）；eval 是离线 harness（自起临时 serve 不碰真库），线上无 telemetry。
 - **价值论证**：decay/merge/upgrade 全靠离线 heuristics，没有「哪条被采纳/哪条恒不命中/mem_get 下钻率」信号，记忆质量演进是开环。这也是 GAP-9 公共基准之外的**自有数据护栏**。
