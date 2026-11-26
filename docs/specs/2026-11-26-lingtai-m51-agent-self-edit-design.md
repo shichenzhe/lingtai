@@ -66,7 +66,7 @@ async fn apply_memory_proposal(&self, proposal_id: &str,
 
 **apply_memory_proposal 语义**（单事务，版本链账目完整）：
 1. 读提案行——缺 → `NotFound`；status ≠ Pending → `IllegalTransition`；
-2. sources 前缀解析 kind 与 target_id（双前缀都在场 → `Invalid`，防御脏数据）；
+2. sources 前缀解析 kind 与 target_id（无指针或双前缀脏数据 → `IllegalTransition`，防御口径）；
 3. 读目标行——缺 → `NotFound`；archived → `IllegalTransition`（提案行不动，评审人可见后自行驳回）；
 4. kind=edit：目标行先快照入版本链（version_no 递增），再 update 全内容字段（archived 条件守卫下沉 WHERE 原子判定，沿 update_memory 既有语义）；reason = 调用方传参（门面传 `reasons::EDIT_PROPOSAL_APPLY`）；
 5. kind=deprecate：目标行先快照，再置 `conflict` + modified_at（沿 set_status 既有语义）；reason = `reasons::DEPRECATE_PROPOSAL_APPLY`；

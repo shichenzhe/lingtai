@@ -1707,7 +1707,8 @@ impl StoreBackend for PgStore {
             .begin()
             .await
             .context("begin tx for propose_memory_edit")?;
-        let target = fetch_memory_tx(&mut tx, target_id)
+        // 目标行首读带 FOR UPDATE：并发双提案在目标行上串行化（R-M51-5）
+        let target = fetch_memory_tx_for_update(&mut tx, target_id)
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
         if target.status != MemoryStatus::Active {
@@ -1770,7 +1771,8 @@ impl StoreBackend for PgStore {
             .begin()
             .await
             .context("begin tx for propose_memory_deprecation")?;
-        let target = fetch_memory_tx(&mut tx, target_id)
+        // 目标行首读带 FOR UPDATE：并发双提案在目标行上串行化（R-M51-5）
+        let target = fetch_memory_tx_for_update(&mut tx, target_id)
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
         if target.status != MemoryStatus::Active {
@@ -4127,6 +4129,27 @@ async fn fetch_memory_tx(
         .fetch_optional(&mut **tx)
         .await
         .context("fetch memory in tx")?;
+    row.map(|r| row_to_memory(&r)).transpose()
+}
+
+/// [`fetch_memory_tx`] 的带锁变体（`FOR UPDATE`，镜像
+/// [`snapshot_old_version`] 的锁形态）：M51 propose 族对目标行的首读走
+/// 此形态——PG READ COMMITTED 下若无锁，两并发 propose 可同过 EXISTS
+/// 单开检查后各自 INSERT → 同目标双提案；行锁在 memory 行上串行化两
+/// 写方，败者阻塞至胜者提交后 EXISTS 必判中，恰一胜一败且与交错顺序
+/// 无关（R-M51-5「store 单事务校验原子拒后者」；SQLite 版由单连接
+/// 互斥天然保证）。
+async fn fetch_memory_tx_for_update(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: &str,
+) -> anyhow::Result<Option<Memory>> {
+    let row = sqlx::query(&format!(
+        "SELECT {MEMORY_COLS} FROM memories WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .context("lock and fetch memory in tx")?;
     row.map(|r| row_to_memory(&r)).transpose()
 }
 
@@ -6834,6 +6857,60 @@ mod dual_tests {
                 "[{name}]"
             );
         }
+    }
+
+    /// R-M51-5 终审补强（PG 双连接并发）：两并发 propose 打同一 active
+    /// 目标——目标行首读 FOR UPDATE 在行上串行化两写方，恰一胜一败，
+    /// 且结果与交错顺序无关（败者阻塞至胜者提交后，EXISTS 单开检查必
+    /// 判中 → Invalid "an open proposal already exists"）。tokio::join!
+    /// 两事务并发持两条池内连接（connect 缺省 max=4，守卫占 1 余 3）
+    /// 真实打到双连接；无 sleep、断言确定性结果。sqlite 侧由单连接互斥
+    /// 天然串行，顺序双提案互斥已由 `propose_edit_validation_matrix`
+    /// 覆盖，不重复建例。
+    #[tokio::test]
+    async fn propose_concurrent_dual_connection_single_winner() {
+        let Some((store, _g)) = pg_only().await else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，并发双提案用例跳过");
+            return;
+        };
+        let t = active_memory(&store, "personal:u1").await;
+        // patch 先落局部：join! 臂内的 &临时 会 E0716（future 借用跨 await）
+        let pa = patch_of("并发提案甲正文十个字以上");
+        let pb = patch_of("并发提案乙正文十个字以上");
+        let (ra, rb) = tokio::join!(
+            store.propose_memory_edit(&t.id, &pa),
+            store.propose_memory_edit(&t.id, &pb),
+        );
+        let (winner, loser) = match (ra, rb) {
+            (Ok(w), Err(l)) => (w, l),
+            (Err(l), Ok(w)) => (w, l),
+            _ => panic!("并发双提案应恰一胜一败"),
+        };
+        // 胜者：pending 提案行，sources 恰一根 lt:edit: 指针
+        assert_eq!(
+            winner.status,
+            MemoryStatus::Pending,
+            "胜者为 pending 提案行"
+        );
+        assert_eq!(
+            winner.sources,
+            vec![format!("{EDIT_PROPOSAL_POINTER_PREFIX}{}", t.id)],
+            "胜者提案行指针指向目标"
+        );
+        // 败者：Invalid 且消息含单开互斥文案
+        assert!(
+            matches!(
+                loser.downcast_ref::<CoreError>(),
+                Some(CoreError::Invalid(_))
+            ),
+            "败者应 Invalid，实际：{loser:?}"
+        );
+        assert!(
+            loser
+                .to_string()
+                .contains("an open proposal already exists"),
+            "败者消息应含单开互斥文案，实际：{loser}"
+        );
     }
 
     /// apply edit：目标行版本链 +1（reason=传参）、内容四字段落、sources
