@@ -56,6 +56,8 @@
 
 ### GAP-5 会话原文检索（transcripts 只写不查）
 
+> **已领取**：M53 · 分支 `m53-transcript-search`（2026-11-26 领取；spec：`docs/specs/2026-11-26-lingtai-m53-transcript-search-design.md`）
+
 - **业界背景**：Cursor **Conversation Search**（本地索引跨数千会话）；SpecStory `search` 对 sessions.db 全文检索；Codex thread 全文搜索（含 git 分支名）；Conductor 归档可恢复含聊天记录。
 - **灵台现状（已核实）**：transcripts 底账按 `(owner, machine, session_id)` upsert 沉淀，但 35 路由里只有按 id/`lt:t:` 指针直取——**无 list/search 端点**，会话底账是只写不查的暗仓（仅能经记忆指针下钻）。
 - **价值论证**：交接单/L0/encode 都吃 transcripts，但「上个月那个会话里聊了什么」这类原始回查无路径；采集了 12 家 Agent 的会话数据却不可搜，是存量价值浪费。
