@@ -24,10 +24,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::backend::{
     AclRow, Edge, Entity, GenCacheRow, NewEdge, ProjectTeamRow, Relation, ReplaceKind, Role,
     ScopeMetaRow, ScopeSel, ScopeView, StatsCounts, StoreBackend, TeamMemberRow, TimeRange,
-    TranscriptUpsert, UserRecord, VersionRow, Visibility, canonical_edge, ensure_acl_input,
-    ensure_edge_hops, ensure_edge_input, ensure_edge_scopes, ensure_entity_input,
-    ensure_handoff_input, ensure_relation_input, ensure_relation_scopes, ensure_scope_input,
-    ensure_user_exists, normalize_entity_name, valid_username_shape,
+    TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow, Visibility,
+    canonical_edge, ensure_acl_input, ensure_edge_hops, ensure_edge_input, ensure_edge_scopes,
+    ensure_entity_input, ensure_handoff_input, ensure_relation_input, ensure_relation_scopes,
+    ensure_scope_input, ensure_user_exists, escape_like, normalize_entity_name,
+    valid_username_shape,
 };
 use crate::model::{
     CoreError, DEPRECATE_PROPOSAL_POINTER_PREFIX, EDIT_PROPOSAL_POINTER_PREFIX, HandoffRecord,
@@ -1686,6 +1687,79 @@ impl SqliteStore {
              ORDER BY at DESC, id DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![owner, limit], row_to_transcript)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// （M53，spec §13）transcripts 列表/检索（trait 文档同语义）：
+    /// 动态 WHERE 拼接（在场谓词才进场，`list_handoffs` 同形态——占位
+    /// 与绑定序严格同构）；摘要投影 SQL 侧完成（`substr(content, 1, 200)`
+    /// / `length(content)` 按字符）。时间界 TEXT 列字典序（`at` 恒库内
+    /// 归一形态，字典序 = 时间序，`list_memories_ranged` 同口径）。
+    /// LIKE 对 ASCII 大小写不敏感（缺省 `case_sensitive_like` 关）。
+    pub(crate) fn list_transcripts(
+        &self,
+        f: &TranscriptFilter,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<TranscriptSummary>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut sql = String::from(
+            "SELECT id, owner, machine, project, session_id, agent, at, \
+             substr(content, 1, 200), length(content) FROM transcripts WHERE 1=1",
+        );
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        fn eq(
+            sql: &mut String,
+            args: &mut Vec<Box<dyn rusqlite::ToSql>>,
+            col: &str,
+            v: &Option<String>,
+        ) {
+            if let Some(v) = v {
+                sql.push_str(" AND ");
+                sql.push_str(col);
+                sql.push_str(" = ?");
+                args.push(Box::new(v.clone()));
+            }
+        }
+        eq(&mut sql, &mut args, "owner", &f.owner);
+        eq(&mut sql, &mut args, "machine", &f.machine);
+        eq(&mut sql, &mut args, "session_id", &f.session_id);
+        eq(&mut sql, &mut args, "project", &f.project);
+        // 空串 query 视同缺省（不参与过滤）
+        if let Some(q) = f.query.as_deref().filter(|q| !q.is_empty()) {
+            sql.push_str(" AND content LIKE ? ESCAPE '\\'");
+            args.push(Box::new(format!("%{}%", escape_like(q))));
+        }
+        if let Some(r) = &f.range {
+            if let Some(s) = &r.since {
+                sql.push_str(" AND at >= ?");
+                args.push(Box::new(s.clone()));
+            }
+            if let Some(u) = &r.until {
+                sql.push_str(" AND at <= ?");
+                args.push(Box::new(u.clone()));
+            }
+        }
+        sql.push_str(" ORDER BY at DESC, id ASC LIMIT ? OFFSET ?");
+        args.push(Box::new(limit));
+        args.push(Box::new(offset));
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(args.iter().map(|b| b.as_ref())),
+            |r| {
+                Ok(TranscriptSummary {
+                    id: r.get(0)?,
+                    owner: r.get(1)?,
+                    machine: r.get(2)?,
+                    project: r.get(3)?,
+                    session_id: r.get(4)?,
+                    agent: r.get(5)?,
+                    at: r.get(6)?,
+                    excerpt: r.get(7)?,
+                    content_len: r.get(8)?,
+                })
+            },
+        )?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -3505,6 +3579,19 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.recent_session_transcripts(&owner, limit)).await
     }
 
+    /// （M53，spec §13）transcripts 列表/检索：同步实现
+    /// [`SqliteStore::list_transcripts`] 的语义契约。
+    async fn list_transcripts(
+        &self,
+        filter: &TranscriptFilter,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<TranscriptSummary>> {
+        let store = self.clone();
+        let filter = filter.clone();
+        on_blocking_pool(move || store.list_transcripts(&filter, limit, offset)).await
+    }
+
     async fn get_gen_cache(&self, cache_key: &str) -> anyhow::Result<Option<GenCacheRow>> {
         let store = self.clone();
         let cache_key = cache_key.to_string();
@@ -4908,6 +4995,273 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    // ---- M53：list_transcripts——过滤栈 + q 子串 + 时间窗 + 分页 + 摘要投影 ----
+
+    /// （M53）全参转录夹具（过滤矩阵用——owner/machine/project/session_id
+    /// 全可控；nt 固定 default/mac1/p 三段不够用）。
+    fn nt_full(
+        owner: &str,
+        machine: &str,
+        project: &str,
+        session_id: &str,
+        content: &str,
+    ) -> NewTranscript {
+        NewTranscript {
+            owner: owner.into(),
+            machine: machine.into(),
+            project: project.into(),
+            session_id: session_id.into(),
+            agent: "claude-code".into(),
+            content: content.into(),
+        }
+    }
+
+    /// （M53，spec §13）list_transcripts 全断言组：① 过滤矩阵（等值×4 单独
+    /// 与组合）；② q 子串（命中/不命中、ASCII 大小写不敏感、`%`/`_`/`\`
+    /// 转义三态按字面）；③ 时间窗闭区间两界；④ 排序 at DESC + 同 at
+    /// id ASC；⑤ 分页翻页完整性；⑦ 空集。与 PG dual_tests 的同名用例
+    /// 逐断言等价。
+    #[test]
+    fn list_transcripts_filter_query_range_order_paging() {
+        let s = tmp_store();
+        // at 全部显式（时间可控）；r2/r3 同 at 锁并列 id ASC 确定性
+        let up =
+            |t: &NewTranscript, at: &str| s.upsert_transcript_tristate(t, Some(at)).unwrap().record;
+        let r1 = up(
+            &nt_full("default", "m1", "pA", "s1", "讨论 ABC 方案"),
+            "2026-03-01T10:00:00Z",
+        );
+        let r2 = up(
+            &nt_full("default", "m2", "pA", "s2", "进度 100% 完成"),
+            "2026-03-02T10:00:00Z",
+        );
+        let r3 = up(
+            &nt_full("default", "m1", "pB", "s3", "a_c 字面下划线"),
+            "2026-03-02T10:00:00Z",
+        );
+        let r4 = up(
+            &nt_full("bob", "m1", "pA", "s4", "bob 的私会话"),
+            "2026-03-03T10:00:00Z",
+        );
+        let r5 = up(
+            &nt_full("default", "m2", "pD", "s5", "纯度 100x 度量"),
+            "2026-03-04T10:00:00Z",
+        );
+        let r6 = up(
+            &nt_full("default", "m2", "pC", "s6", "abc 字面无下划线"),
+            "2026-03-05T10:00:00Z",
+        );
+        let r7 = up(
+            &nt_full("default", "m2", "pC", "s7", "路径 C:\\dir 文件"),
+            "2026-03-06T10:00:00Z",
+        );
+        let r8 = up(
+            &nt_full("default", "m2", "pC", "s8", "路径 C:dir 无反斜杠"),
+            "2026-03-07T10:00:00Z",
+        );
+
+        fn ids(rows: &[TranscriptSummary]) -> Vec<&str> {
+            rows.iter().map(|r| r.id.as_str()).collect()
+        }
+        let call = |f: &TranscriptFilter| s.list_transcripts(f, 50, 0).unwrap();
+        let base = || TranscriptFilter::default();
+        let flt = |owner: Option<&str>,
+                   machine: Option<&str>,
+                   session: Option<&str>,
+                   project: Option<&str>,
+                   query: Option<&str>| TranscriptFilter {
+            owner: owner.map(Into::into),
+            machine: machine.map(Into::into),
+            session_id: session.map(Into::into),
+            project: project.map(Into::into),
+            query: query.map(Into::into),
+            range: None,
+        };
+
+        // ⑦ 空集：无命中 owner → 空 vec
+        assert!(
+            call(&flt(Some("nobody"), None, None, None, None)).is_empty(),
+            "无命中过滤 → 空集"
+        );
+
+        // ④ 排序：at DESC；r2/r3 同 at → id ASC（并列确定性，ULID 生成
+        // 序不保证字典序，期望序按实际 id 排序算出）
+        let mut tie = [r2.id.clone(), r3.id.clone()];
+        tie.sort();
+        let full = call(&base());
+        assert_eq!(
+            ids(&full),
+            vec![
+                r8.id.as_str(),
+                r7.id.as_str(),
+                r6.id.as_str(),
+                r5.id.as_str(),
+                r4.id.as_str(),
+                tie[0].as_str(),
+                tie[1].as_str(),
+                r1.id.as_str(),
+            ],
+            "全量 = at DESC，同 at 并列按 id ASC"
+        );
+
+        // ① 过滤矩阵：等值×4 单独与组合命中
+        assert_eq!(
+            ids(&call(&flt(Some("bob"), None, None, None, None))),
+            vec![r4.id.as_str()],
+            "owner 过滤"
+        );
+        assert_eq!(
+            ids(&call(&flt(None, Some("m1"), None, None, None))),
+            vec![r4.id.as_str(), r3.id.as_str(), r1.id.as_str()],
+            "machine 过滤"
+        );
+        assert_eq!(
+            ids(&call(&flt(None, None, Some("s2"), None, None))),
+            vec![r2.id.as_str()],
+            "session_id 过滤"
+        );
+        assert_eq!(
+            ids(&call(&flt(None, None, None, Some("pB"), None))),
+            vec![r3.id.as_str()],
+            "project 过滤"
+        );
+        assert_eq!(
+            ids(&call(&flt(Some("default"), Some("m1"), None, None, None))),
+            vec![r3.id.as_str(), r1.id.as_str()],
+            "owner+machine 组合"
+        );
+
+        // ② q 子串：命中 / 不命中 / ASCII 大小写不敏感（双向）
+        assert_eq!(
+            ids(&call(&flt(None, None, None, None, Some("ABC")))),
+            vec![r6.id.as_str(), r1.id.as_str()],
+            "q=ABC 命中 content ABC（r1）与 abc（r6）——大小写不敏感（at DESC 序）"
+        );
+        assert_eq!(
+            ids(&call(&flt(None, None, None, None, Some("abc")))),
+            vec![r6.id.as_str(), r1.id.as_str()],
+            "q=abc 同上（反向：小写查大写）"
+        );
+        assert!(
+            call(&flt(None, None, None, None, Some("xyz"))).is_empty(),
+            "q 不命中 → 空集"
+        );
+
+        // ② 转义三态：`%` 按字面（q "100%" 只命中字面 "100%"，不当通配
+        assert_eq!(
+            ids(&call(&flt(None, None, None, None, Some("100%")))),
+            vec![r2.id.as_str()],
+            "q=100% 命中字面 100%（r5 的 100x 不命中——% 非通配）"
+        );
+        // ② `_` 按字面（q "a_c" 只匹配字面 a_c，不匹配 abc）
+        assert_eq!(
+            ids(&call(&flt(None, None, None, None, Some("a_c")))),
+            vec![r3.id.as_str()],
+            "q=a_c 只命中字面 a_c（r6 的 abc 不命中——_ 非单字符通配）"
+        );
+        // ② `\` 按字面（q 含反斜杠命中字面 C:\dir；未被吞成转义符）
+        assert_eq!(
+            ids(&call(&flt(None, None, None, None, Some("C:\\dir")))),
+            vec![r7.id.as_str()],
+            "q=C:\\dir 命中字面反斜杠（r8 的 C:dir 不命中）"
+        );
+
+        // ③ 时间窗闭区间：at == since / at == until 均命中
+        let win = TimeRange::parse_opt(Some("2026-03-02T10:00:00Z"), Some("2026-03-03T10:00:00Z"))
+            .unwrap()
+            .unwrap();
+        let rows = call(&TranscriptFilter {
+            range: Some(win),
+            ..base()
+        });
+        assert_eq!(
+            ids(&rows),
+            vec![r4.id.as_str(), tie[0].as_str(), tie[1].as_str(),],
+            "闭区间：r2/r3（at == since）与 r4（at == until）均命中"
+        );
+        let since_only = TimeRange::parse_opt(Some("2026-03-02T10:00:00Z"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ids(&call(&TranscriptFilter {
+                range: Some(since_only),
+                ..base()
+            }))
+            .len(),
+            7,
+            "仅下界：r1（at < since）排除，含 == since 的 r2/r3"
+        );
+        let until_only = TimeRange::parse_opt(None, Some("2026-03-01T10:00:00Z"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ids(&call(&TranscriptFilter {
+                range: Some(until_only),
+                ..base()
+            })),
+            vec![r1.id.as_str()],
+            "仅上界：只留 at <= until（r1 == until 命中）"
+        );
+
+        // ⑤ 分页：pC 三行（r8/r7/r6）limit 2 offset 0/2 翻页完整
+        let page1 = call(&flt(None, None, None, Some("pC"), None));
+        assert_eq!(page1.len(), 3, "pC 共三行");
+        let p1 = s
+            .list_transcripts(&flt(None, None, None, Some("pC"), None), 2, 0)
+            .unwrap();
+        let p2 = s
+            .list_transcripts(&flt(None, None, None, Some("pC"), None), 2, 2)
+            .unwrap();
+        assert_eq!(ids(&p1), &ids(&page1)[..2], "第一页 = 前两行");
+        assert_eq!(ids(&p2), &ids(&page1)[2..], "第二页 = 余下一行");
+        assert_eq!(p1.len() + p2.len(), 3, "翻页并集完整无重叠");
+    }
+
+    /// （M53）摘要投影：content 不出库——excerpt = 前 200 字符、
+    /// content_len = 字符数（中文按字符非字节）；短内容原样。
+    #[test]
+    fn list_transcripts_summary_projection() {
+        let s = tmp_store();
+        let long_en = "x".repeat(300);
+        let long_zh = "汉".repeat(300);
+        let up = |session: &str, content: &str, at: &str| {
+            s.upsert_transcript_tristate(&nt_full("default", "m1", "p", session, content), Some(at))
+                .unwrap()
+        };
+        up("s-en", &long_en, "2026-03-01T00:00:00Z");
+        up("s-zh", &long_zh, "2026-03-02T00:00:00Z");
+        up("s-short", "短内容", "2026-03-03T00:00:00Z");
+
+        let rows = s
+            .list_transcripts(&TranscriptFilter::default(), 10, 0)
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        let by = |session: &str| {
+            rows.iter()
+                .find(|r| r.session_id == session)
+                .unwrap_or_else(|| panic!("缺 {session} 行"))
+        };
+        let en = by("s-en");
+        assert_eq!(en.excerpt, "x".repeat(200), "ASCII excerpt = 前 200 字符");
+        assert_eq!(en.excerpt.len(), 200);
+        assert_eq!(en.content_len, 300, "content_len = 字符数");
+        let zh = by("s-zh");
+        assert_eq!(zh.excerpt, "汉".repeat(200), "中文 excerpt = 前 200 字符");
+        assert_eq!(zh.excerpt.chars().count(), 200, "中文按字符非字节");
+        assert_eq!(zh.content_len, 300, "300 个汉字 content_len == 300");
+        let short = by("s-short");
+        assert_eq!(short.excerpt, "短内容", "短内容 excerpt 原样");
+        assert_eq!(short.content_len, 3, "短内容 content_len = 字符数");
+    }
+
+    /// （M53）escape_like 单测：`%`/`_`/`\` 前加 `\`，其余（含中文）原样。
+    #[test]
+    fn escape_like_escapes_wildcards_and_backslash() {
+        assert_eq!(escape_like("100%_x\\"), "100\\%\\_x\\\\");
+        assert_eq!(escape_like("普通 abc"), "普通 abc");
+        assert_eq!(escape_like(""), "");
     }
 
     /// （M14，spec §12.10-2）前缀查询返回完整行（含 status，按 id 升序）；
