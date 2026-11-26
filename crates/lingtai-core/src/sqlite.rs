@@ -30,8 +30,10 @@ use crate::backend::{
     ensure_user_exists, normalize_entity_name, valid_username_shape,
 };
 use crate::model::{
-    CoreError, HandoffRecord, HandoffStatus, Memory, MemoryStatus, MemoryType, NewEvent,
-    NewHandoff, NewMemory, NewTranscript, TranscriptRecord,
+    CoreError, DEPRECATE_PROPOSAL_POINTER_PREFIX, EDIT_PROPOSAL_POINTER_PREFIX, HandoffRecord,
+    HandoffStatus, Memory, MemoryStatus, MemoryType, NewEvent, NewHandoff, NewMemory,
+    NewTranscript, ProposalKind, ProposalPatch, TranscriptRecord, is_proposal_memory,
+    proposal_kind_of,
 };
 
 /// 建表 DDL（spec §5.1 原文）。
@@ -818,42 +820,8 @@ impl SqliteStore {
     /// 新增记忆（先校验），生成 ULID id 与 created_at/modified_at；last_accessed_at 置 NULL。
     pub(crate) fn add_memory(&self, m: &NewMemory) -> anyhow::Result<Memory> {
         m.validate()?;
-        let id = new_ulid();
-        let now = now_rfc3339();
         let conn = self.inner.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO memories (id, type, scope, title, body, confidence, status, tags, \
-             sources, created_at, modified_at, last_accessed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL)",
-            params![
-                id,
-                m.type_.as_str(),
-                m.scope,
-                m.title,
-                m.body,
-                m.confidence,
-                m.status.as_str(),
-                serde_json::to_string(&m.tags)?,
-                serde_json::to_string(&m.sources)?,
-                now,
-                now
-            ],
-        )?;
-        drop(conn);
-        Ok(Memory {
-            id,
-            type_: m.type_.clone(),
-            scope: m.scope.clone(),
-            title: m.title.clone(),
-            body: m.body.clone(),
-            confidence: m.confidence,
-            status: m.status.clone(),
-            tags: m.tags.clone(),
-            sources: m.sources.clone(),
-            created_at: now.clone(),
-            modified_at: now,
-            last_accessed_at: None,
-        })
+        insert_memory_row(&conn, m)
     }
 
     /// 按 id 读取记忆；命中时顺带刷新 last_accessed_at（返回值含刷新后的时间）。
@@ -1221,6 +1189,222 @@ impl SqliteStore {
             fetch_memory(&tx, id)?.ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
         tx.commit()?;
         Ok(updated)
+    }
+
+    /// （M51 R-M51-1）edit 提案：单事务——读目标 → 校验（active /
+    /// 非提案行）→ 合并 patch 成提案 NewMemory（未传字段继承目标）→
+    /// validate → 单开提案检查（json_each 精确等值双前缀）→ 插提案行。
+    pub(crate) fn propose_memory_edit(
+        &self,
+        target_id: &str,
+        patch: &ProposalPatch,
+    ) -> anyhow::Result<Memory> {
+        if patch.is_empty() {
+            return Err(CoreError::Invalid(
+                "proposal must change at least one of title/body/tags/confidence".into(),
+            )
+            .into());
+        }
+        let mut conn = self.inner.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let target = fetch_memory(&tx, target_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
+        if target.status != MemoryStatus::Active {
+            return Err(CoreError::IllegalTransition(format!(
+                "proposals target active memories, got {} (memory {target_id})",
+                target.status.as_str()
+            ))
+            .into());
+        }
+        if is_proposal_memory(&target.sources) {
+            return Err(CoreError::Invalid(format!(
+                "cannot propose on a proposal row (memory {target_id})"
+            ))
+            .into());
+        }
+        let edit_ptr = format!("{EDIT_PROPOSAL_POINTER_PREFIX}{target_id}");
+        let dep_ptr = format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}{target_id}");
+        let open: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM memories m WHERE m.status = 'pending' \
+             AND EXISTS (SELECT 1 FROM json_each(m.sources) je WHERE je.value IN (?1, ?2)))",
+            params![edit_ptr, dep_ptr],
+            |r| r.get(0),
+        )?;
+        if open {
+            return Err(CoreError::Invalid(format!(
+                "an open proposal already exists for memory {target_id}"
+            ))
+            .into());
+        }
+        let proposal = NewMemory {
+            type_: target.type_.clone(),
+            scope: target.scope.clone(),
+            title: patch.title.clone().or_else(|| target.title.clone()),
+            body: patch.body.clone().unwrap_or_else(|| target.body.clone()),
+            confidence: patch.confidence.unwrap_or(target.confidence),
+            status: MemoryStatus::Pending,
+            tags: patch.tags.clone().unwrap_or_else(|| target.tags.clone()),
+            sources: vec![edit_ptr],
+        };
+        proposal.validate()?;
+        let row = insert_memory_row(&tx, &proposal)?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    /// （M51 R-M51-5）deprecate 提案：同 propose_memory_edit 的校验/互斥
+    /// 链，type=feedback、title 合成、body=reason、
+    /// sources=[lt:deprecate:<target>]。
+    pub(crate) fn propose_memory_deprecation(
+        &self,
+        target_id: &str,
+        reason: &str,
+    ) -> anyhow::Result<Memory> {
+        let mut conn = self.inner.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let target = fetch_memory(&tx, target_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
+        if target.status != MemoryStatus::Active {
+            return Err(CoreError::IllegalTransition(format!(
+                "proposals target active memories, got {} (memory {target_id})",
+                target.status.as_str()
+            ))
+            .into());
+        }
+        if is_proposal_memory(&target.sources) {
+            return Err(CoreError::Invalid(format!(
+                "cannot propose on a proposal row (memory {target_id})"
+            ))
+            .into());
+        }
+        let dep_ptr = format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}{target_id}");
+        let edit_ptr = format!("{EDIT_PROPOSAL_POINTER_PREFIX}{target_id}");
+        let open: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM memories m WHERE m.status = 'pending' \
+             AND EXISTS (SELECT 1 FROM json_each(m.sources) je WHERE je.value IN (?1, ?2)))",
+            params![edit_ptr, dep_ptr],
+            |r| r.get(0),
+        )?;
+        if open {
+            return Err(CoreError::Invalid(format!(
+                "an open proposal already exists for memory {target_id}"
+            ))
+            .into());
+        }
+        let label = target.title.as_deref().unwrap_or(target_id);
+        let proposal = NewMemory {
+            type_: MemoryType::Feedback,
+            scope: target.scope.clone(),
+            title: Some(format!("deprecation proposal: {label}")),
+            body: reason.to_string(),
+            confidence: 0.5,
+            status: MemoryStatus::Pending,
+            tags: vec![],
+            sources: vec![dep_ptr],
+        };
+        proposal.validate()?;
+        let row = insert_memory_row(&tx, &proposal)?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    /// （M51 R-M51-3/R-M51-4）批准 apply：单事务——提案 pending 校验 →
+    /// 指针解析 kind/target → 目标 archived 守卫 → edit：快照 + 整体改写
+    /// （sources 保目标自带，status 保持目标现状）/ deprecate：快照 + 置
+    /// conflict → 提案行快照 + 归档（reason="proposal applied"）→ 提交前
+    /// 统一重取目标行返回（两分支只落库，最简形态）。
+    pub(crate) fn apply_memory_proposal(
+        &self,
+        proposal_id: &str,
+        actor: &str,
+        reason: &str,
+    ) -> anyhow::Result<Memory> {
+        let now = now_rfc3339();
+        let mut conn = self.inner.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let proposal = fetch_memory(&tx, proposal_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {proposal_id}")))?;
+        if proposal.status != MemoryStatus::Pending {
+            return Err(CoreError::IllegalTransition(format!(
+                "proposal {proposal_id} is not pending (got {})",
+                proposal.status.as_str()
+            ))
+            .into());
+        }
+        let (kind, target_id) = proposal_kind_of(&proposal.sources).ok_or_else(|| {
+            anyhow::Error::new(CoreError::IllegalTransition(format!(
+                "memory {proposal_id} carries no proposal pointer"
+            )))
+        })?;
+        let target = fetch_memory(&tx, &target_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
+        // 目标 archived 守卫：提案批准只作用于未归档目标（归档行的唯一
+        // 复活正门是 rollback_memory）；edit 的改写 UPDATE 同款守卫下沉
+        // WHERE（T-C4 形态）作纵深防御。
+        if target.status == MemoryStatus::Archived {
+            return Err(CoreError::IllegalTransition(format!(
+                "proposals apply to active memories, got {} (memory {target_id})",
+                target.status.as_str()
+            ))
+            .into());
+        }
+        match kind {
+            ProposalKind::Edit => {
+                // 先快照旧行再整体改写（版本链账目完整）；sources 保目标
+                // 自带（不带提案指针），status 保持目标现状。
+                snapshot_old_version(&tx, &target_id, actor, reason, &now)?;
+                let n = tx.execute(
+                    "UPDATE memories SET type = ?1, scope = ?2, title = ?3, body = ?4, \
+                     confidence = ?5, status = ?6, tags = ?7, sources = ?8, modified_at = ?9 \
+                     WHERE id = ?10 AND NOT (status = 'archived' AND ?6 != 'archived')",
+                    params![
+                        proposal.type_.as_str(),
+                        target.scope,
+                        proposal.title,
+                        proposal.body,
+                        proposal.confidence,
+                        target.status.as_str(),
+                        serde_json::to_string(&proposal.tags)?,
+                        serde_json::to_string(&target.sources)?,
+                        now,
+                        target_id
+                    ],
+                )?;
+                if n == 0 {
+                    return Err(CoreError::IllegalTransition(illegal_archived_msg(
+                        &target_id,
+                        target.status.as_str(),
+                    ))
+                    .into());
+                }
+            }
+            ProposalKind::Deprecate => {
+                snapshot_old_version(&tx, &target_id, actor, reason, &now)?;
+                let n = tx.execute(
+                    "UPDATE memories SET status = 'conflict', modified_at = ?1 \
+                     WHERE id = ?2 AND status != 'archived'",
+                    params![now, target_id],
+                )?;
+                if n == 0 {
+                    return Err(CoreError::IllegalTransition(illegal_archived_msg(
+                        &target_id, "conflict",
+                    ))
+                    .into());
+                }
+            }
+        }
+        // 提案行归档：先快照后改（版本链账目完整）。连接互斥下归档守卫
+        // 不会判负（提案行已在同事务校验 pending）。
+        snapshot_old_version(&tx, proposal_id, actor, "proposal applied", &now)?;
+        tx.execute(
+            "UPDATE memories SET status = 'archived', modified_at = ?1 \
+             WHERE id = ?2 AND status != 'archived'",
+            params![now, proposal_id],
+        )?;
+        let final_target = fetch_memory(&tx, &target_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
+        tx.commit()?;
+        Ok(final_target)
     }
 
     /// 按 `(owner, machine, session_id)` 先删后插（同一事务，M18 起 upsert
@@ -3173,6 +3357,41 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.rollback_memory(&id, version_no, &actor)).await
     }
 
+    async fn propose_memory_edit(
+        &self,
+        target_id: &str,
+        patch: &ProposalPatch,
+    ) -> anyhow::Result<Memory> {
+        let store = self.clone();
+        let target_id = target_id.to_string();
+        let patch = patch.clone();
+        on_blocking_pool(move || store.propose_memory_edit(&target_id, &patch)).await
+    }
+
+    async fn propose_memory_deprecation(
+        &self,
+        target_id: &str,
+        reason: &str,
+    ) -> anyhow::Result<Memory> {
+        let store = self.clone();
+        let target_id = target_id.to_string();
+        let reason = reason.to_string();
+        on_blocking_pool(move || store.propose_memory_deprecation(&target_id, &reason)).await
+    }
+
+    async fn apply_memory_proposal(
+        &self,
+        proposal_id: &str,
+        actor: &str,
+        reason: &str,
+    ) -> anyhow::Result<Memory> {
+        let store = self.clone();
+        let proposal_id = proposal_id.to_string();
+        let actor = actor.to_string();
+        let reason = reason.to_string();
+        on_blocking_pool(move || store.apply_memory_proposal(&proposal_id, &actor, &reason)).await
+    }
+
     async fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
         let store = self.clone();
         let t = t.clone();
@@ -3738,6 +3957,47 @@ impl StoreBackend for SqliteStore {
     fn bm25_native(&self) -> bool {
         false
     }
+}
+
+/// INSERT 一行记忆并返回带 id/时间戳的 Memory（M51 自 add_memory 抽出
+/// 供提案行复用；调用方持锁形态自由——`&Connection` 对 `&Transaction`
+/// 皆可，Transaction Deref 到 Connection）。写入列与返回值同 add_memory
+/// 旧实现逐字节一致（零漂移）。
+pub(crate) fn insert_memory_row(conn: &Connection, m: &NewMemory) -> anyhow::Result<Memory> {
+    let id = new_ulid();
+    let now = now_rfc3339();
+    conn.execute(
+        "INSERT INTO memories (id, type, scope, title, body, confidence, status, tags, \
+         sources, created_at, modified_at, last_accessed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL)",
+        params![
+            id,
+            m.type_.as_str(),
+            m.scope,
+            m.title,
+            m.body,
+            m.confidence,
+            m.status.as_str(),
+            serde_json::to_string(&m.tags)?,
+            serde_json::to_string(&m.sources)?,
+            now,
+            now
+        ],
+    )?;
+    Ok(Memory {
+        id,
+        type_: m.type_.clone(),
+        scope: m.scope.clone(),
+        title: m.title.clone(),
+        body: m.body.clone(),
+        confidence: m.confidence,
+        status: m.status.clone(),
+        tags: m.tags.clone(),
+        sources: m.sources.clone(),
+        created_at: now.clone(),
+        modified_at: now,
+        last_accessed_at: None,
+    })
 }
 
 /// 事务内读取指定记忆行；不存在返回 None。
@@ -7319,6 +7579,304 @@ mod tests {
         assert!(
             chain.contains("bad note json"),
             "损坏 note 应显式报错（得 {chain}）"
+        );
+    }
+
+    // ---- M51 提案族（spec 2026-11-26 R-M51-1..6）----
+
+    fn patch_of(body: &str) -> ProposalPatch {
+        ProposalPatch {
+            title: None,
+            body: Some(body.to_string()),
+            tags: None,
+            confidence: None,
+        }
+    }
+
+    /// M51：active semantic 记忆夹具（提案目标行）。
+    fn active_memory(s: &SqliteStore, scope: &str) -> Memory {
+        s.add_memory(&NewMemory {
+            type_: MemoryType::Semantic,
+            scope: scope.into(),
+            title: None,
+            body: "原始正文至少十个字符以上".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .unwrap()
+    }
+
+    /// propose edit 成功形态：提案行 pending / 继承 type+scope+title /
+    /// body 换新 / sources 恰一根 lt:edit: 指针；目标行零改动。
+    #[test]
+    fn propose_edit_creates_pending_linked_row() {
+        let st = tmp_store();
+        let t = st
+            .add_memory(&NewMemory {
+                type_: MemoryType::Semantic,
+                scope: "personal:u1".into(),
+                title: Some("原题".into()),
+                body: "原始正文至少十个字符以上".into(),
+                confidence: 0.5,
+                status: MemoryStatus::Active,
+                tags: vec!["a".into()],
+                sources: vec![],
+            })
+            .unwrap();
+        let p = st
+            .propose_memory_edit(&t.id, &patch_of("提案正文也至少十个字符"))
+            .unwrap();
+        assert_eq!(p.status, MemoryStatus::Pending);
+        assert_eq!(p.type_, MemoryType::Semantic);
+        assert_eq!(p.scope, "personal:u1");
+        assert_eq!(p.title.as_deref(), Some("原题"));
+        assert_eq!(p.body, "提案正文也至少十个字符");
+        assert_eq!(
+            p.sources,
+            vec![format!("{EDIT_PROPOSAL_POINTER_PREFIX}{}", t.id)]
+        );
+        let after = st.get_memory_quiet(&t.id).unwrap().unwrap();
+        assert_eq!(after.body, "原始正文至少十个字符以上", "目标行评审期零改动");
+    }
+
+    /// 校验矩阵：缺目标 NotFound；目标非 active IllegalTransition；
+    /// 目标是提案行 Invalid；全空 patch Invalid；单开提案互斥 Invalid
+    ///（edit 与 deprecate 互斥同证）；semantic body <10 字符 Invalid。
+    #[test]
+    fn propose_edit_validation_matrix() {
+        let st = tmp_store();
+        let t = active_memory(&st, "personal:u1");
+        assert!(
+            matches!(
+                st.propose_memory_edit("01NOPE", &patch_of("x 至少十个字符哦")),
+                Err(e) if matches!(e.downcast_ref::<CoreError>(),
+                    Some(CoreError::NotFound(s)) if s == "memory 01NOPE")
+            ),
+            "缺目标 NotFound"
+        );
+        let pend = st
+            .add_memory(&NewMemory {
+                type_: MemoryType::Episodic,
+                scope: "personal:u1".into(),
+                title: None,
+                body: "待审行".into(),
+                confidence: 0.5,
+                status: MemoryStatus::Pending,
+                tags: vec![],
+                sources: vec![],
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                st.propose_memory_edit(&pend.id, &patch_of("x 至少十个字符哦")),
+                Err(e) if matches!(e.downcast_ref::<CoreError>(),
+                    Some(CoreError::IllegalTransition(_)))
+            ),
+            "目标非 active 拒"
+        );
+        assert!(
+            st.propose_memory_edit(&t.id, &ProposalPatch::default())
+                .is_err(),
+            "全空 patch 拒"
+        );
+        assert!(
+            st.propose_memory_edit(&t.id, &patch_of("短")).is_err(),
+            "semantic <10 chars 拒"
+        );
+        let p1 = st
+            .propose_memory_edit(&t.id, &patch_of("第一版提案正文十個字以上哦"))
+            .unwrap();
+        assert!(
+            st.propose_memory_edit(&t.id, &patch_of("第二版提案正文十個字以上哦"))
+                .is_err(),
+            "单开提案互斥"
+        );
+        assert!(
+            st.propose_memory_deprecation(&t.id, "也想废弃").is_err(),
+            "deprecate 与 edit 同锁互斥"
+        );
+        // 驳回后可再提案
+        st.set_status(&p1.id, MemoryStatus::Archived, "human:t", "驳回")
+            .unwrap();
+        assert!(
+            st.propose_memory_edit(&t.id, &patch_of("驳回后新提案十个字以上"))
+                .is_ok()
+        );
+    }
+
+    /// 目标 archived：propose 与 apply 双拒（IllegalTransition）。
+    #[test]
+    fn archived_target_rejected_on_propose_and_apply() {
+        let st = tmp_store();
+        let t = active_memory(&st, "personal:u1");
+        st.set_status(&t.id, MemoryStatus::Archived, "human:t", "归档")
+            .unwrap();
+        assert!(
+            matches!(
+                st.propose_memory_edit(&t.id, &patch_of("对归档行提案十个字以上")),
+                Err(e) if matches!(e.downcast_ref::<CoreError>(),
+                    Some(CoreError::IllegalTransition(_)))
+            ),
+            "archived 目标 propose 拒"
+        );
+        // 先提案后归档 → apply 拒且提案行不动
+        let t2 = active_memory(&st, "personal:u1");
+        let p = st
+            .propose_memory_edit(&t2.id, &patch_of("先提案后归档十个字以上"))
+            .unwrap();
+        st.set_status(&t2.id, MemoryStatus::Archived, "human:t", "归档")
+            .unwrap();
+        assert!(
+            matches!(
+                st.apply_memory_proposal(&p.id, "human:t", "批准"),
+                Err(e) if matches!(e.downcast_ref::<CoreError>(),
+                    Some(CoreError::IllegalTransition(_)))
+            ),
+            "archived 目标 apply 拒"
+        );
+        assert_eq!(
+            st.get_memory_quiet(&p.id).unwrap().unwrap().status,
+            MemoryStatus::Pending,
+            "提案行不动"
+        );
+    }
+
+    /// 提案行不可嵌套提案（目标 sources 含 lt:edit:/lt:deprecate: → Invalid）。
+    #[test]
+    fn cannot_propose_on_proposal_row() {
+        let st = tmp_store();
+        let t = active_memory(&st, "personal:u1");
+        let p = st
+            .propose_memory_edit(&t.id, &patch_of("提案正文十个汉字以上哦"))
+            .unwrap();
+        assert!(
+            st.propose_memory_edit(&p.id, &patch_of("对提案行提案十个字以上"))
+                .is_err()
+        );
+        assert!(
+            st.propose_memory_deprecation(&p.id, "对提案行废弃")
+                .is_err()
+        );
+    }
+
+    /// apply edit：目标行版本链 +1（reason=传参）、内容四字段落、sources
+    /// 保目标自带（不带提案指针）、提案行归档且归档快照 reason="proposal applied"。
+    #[test]
+    fn apply_edit_updates_target_and_archives_proposal() {
+        let st = tmp_store();
+        let t = st
+            .add_memory(&NewMemory {
+                type_: MemoryType::Semantic,
+                scope: "personal:u1".into(),
+                title: None,
+                body: "原始正文至少十个字符以上".into(),
+                confidence: 0.6,
+                status: MemoryStatus::Active,
+                tags: vec!["old".into()],
+                sources: vec!["lt:file:x.md".into()],
+            })
+            .unwrap();
+        let p = st
+            .propose_memory_edit(
+                &t.id,
+                &ProposalPatch {
+                    title: Some("新题".into()),
+                    body: Some("提案正文也是十个字以上".into()),
+                    tags: Some(vec!["new".into()]),
+                    confidence: Some(0.9),
+                },
+            )
+            .unwrap();
+        let updated = st
+            .apply_memory_proposal(&p.id, "human:rev", crate::reasons::EDIT_PROPOSAL_APPLY)
+            .unwrap();
+        assert_eq!(updated.id, t.id);
+        assert_eq!(updated.status, MemoryStatus::Active);
+        assert_eq!(updated.body, "提案正文也是十个字以上");
+        assert_eq!(updated.title.as_deref(), Some("新题"));
+        assert_eq!(updated.tags, vec!["new".to_string()]);
+        assert_eq!(updated.confidence, 0.9);
+        assert_eq!(
+            updated.sources,
+            vec!["lt:file:x.md".to_string()],
+            "sources 保目标自带"
+        );
+        let vs = st.list_versions(&t.id).unwrap();
+        assert_eq!(vs.len(), 1);
+        assert_eq!(vs[0].1, "human:rev");
+        let pv = st.list_versions(&p.id).unwrap();
+        assert_eq!(pv.len(), 1);
+        assert_eq!(
+            pv[0].2.as_deref(),
+            Some("proposal applied"),
+            "提案行归档快照"
+        );
+        assert_eq!(
+            st.get_memory_quiet(&p.id).unwrap().unwrap().status,
+            MemoryStatus::Archived
+        );
+    }
+
+    /// apply deprecate：目标置 conflict（软失效）+ 提案行归档；目标内容不变。
+    #[test]
+    fn apply_deprecate_sets_conflict() {
+        let st = tmp_store();
+        let t = active_memory(&st, "personal:u1");
+        let p = st
+            .propose_memory_deprecation(&t.id, "这条过时了：新版本已上线替代")
+            .unwrap();
+        assert_eq!(
+            p.type_,
+            MemoryType::Feedback,
+            "deprecate 提案 type=feedback"
+        );
+        assert!(p.body.contains("过时了"));
+        assert_eq!(p.sources, vec![format!("lt:deprecate:{}", t.id)]);
+        let updated = st
+            .apply_memory_proposal(&p.id, "human:rev", crate::reasons::DEPRECATE_PROPOSAL_APPLY)
+            .unwrap();
+        assert_eq!(updated.status, MemoryStatus::Conflict);
+        assert_eq!(updated.body, "原始正文至少十个字符以上", "内容不变");
+        assert_eq!(
+            st.get_memory_quiet(&p.id).unwrap().unwrap().status,
+            MemoryStatus::Archived
+        );
+    }
+
+    /// apply 防御：提案行非 pending / 无指针行 / 目标缺失 → 拒。
+    #[test]
+    fn apply_rejects_non_pending_pointerless_and_missing() {
+        let st = tmp_store();
+        let t = active_memory(&st, "personal:u1");
+        assert!(
+            matches!(
+                st.apply_memory_proposal(&t.id, "h", "r"),
+                Err(e) if matches!(e.downcast_ref::<CoreError>(),
+                    Some(CoreError::IllegalTransition(_)))
+            ),
+            "无指针普通行拒"
+        );
+        assert!(
+            matches!(
+                st.apply_memory_proposal("01NOPE", "h", "r"),
+                Err(e) if matches!(e.downcast_ref::<CoreError>(),
+                    Some(CoreError::NotFound(s)) if s == "memory 01NOPE")
+            ),
+            "提案缺失 NotFound"
+        );
+        let p = st
+            .propose_memory_edit(&t.id, &patch_of("提案正文十个汉字以上哦"))
+            .unwrap();
+        st.apply_memory_proposal(&p.id, "h", "r").unwrap();
+        assert!(
+            matches!(
+                st.apply_memory_proposal(&p.id, "h", "r"),
+                Err(e) if matches!(e.downcast_ref::<CoreError>(),
+                    Some(CoreError::IllegalTransition(_)))
+            ),
+            "已归档提案重放拒"
         );
     }
 }

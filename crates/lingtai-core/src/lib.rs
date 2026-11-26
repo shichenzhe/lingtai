@@ -3084,7 +3084,8 @@ mod hybrid_tests {
     use crate::index::{HitExplain, MemFilter};
     use crate::llm::{ChatCfg, ChatClient, EmbedCfg, RerankerCfg};
     use crate::model::{
-        Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript, TranscriptRecord,
+        Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript, ProposalPatch,
+        TranscriptRecord,
     };
     use crate::vector::{Embedder, Reranker};
     use serde_json::json;
@@ -7161,6 +7162,42 @@ mod hybrid_tests {
                 id,
                 version_no,
                 actor,
+            )
+            .await
+        }
+        // M51：trait 扩口（编译期强制补齐）——转发即可，提案校验链由内层
+        // 后端承担（本 mock 只注入 touch/list 两类失败）
+        async fn propose_memory_edit(
+            &self,
+            target_id: &str,
+            patch: &ProposalPatch,
+        ) -> anyhow::Result<Memory> {
+            crate::backend::StoreBackend::propose_memory_edit(self.inner.as_ref(), target_id, patch)
+                .await
+        }
+        async fn propose_memory_deprecation(
+            &self,
+            target_id: &str,
+            reason: &str,
+        ) -> anyhow::Result<Memory> {
+            crate::backend::StoreBackend::propose_memory_deprecation(
+                self.inner.as_ref(),
+                target_id,
+                reason,
+            )
+            .await
+        }
+        async fn apply_memory_proposal(
+            &self,
+            proposal_id: &str,
+            actor: &str,
+            reason: &str,
+        ) -> anyhow::Result<Memory> {
+            crate::backend::StoreBackend::apply_memory_proposal(
+                self.inner.as_ref(),
+                proposal_id,
+                actor,
+                reason,
             )
             .await
         }

@@ -47,8 +47,10 @@ use crate::backend::{
 };
 use crate::index::{MemFilter, SearchHit};
 use crate::model::{
-    CoreError, HandoffRecord, HandoffStatus, Memory, MemoryStatus, MemoryType, NewEvent,
-    NewHandoff, NewMemory, NewTranscript, TranscriptRecord,
+    CoreError, DEPRECATE_PROPOSAL_POINTER_PREFIX, EDIT_PROPOSAL_POINTER_PREFIX, HandoffRecord,
+    HandoffStatus, Memory, MemoryStatus, MemoryType, NewEvent, NewHandoff, NewMemory,
+    NewTranscript, ProposalKind, ProposalPatch, TranscriptRecord, is_proposal_memory,
+    proposal_kind_of,
 };
 use crate::sqlite::{SnapshotRow, illegal_archived_msg, memory_snapshot_json, new_ulid};
 
@@ -1684,6 +1686,265 @@ impl StoreBackend for PgStore {
         let updated = row_to_memory(&row)?;
         tx.commit().await.context("commit rollback")?;
         Ok(updated)
+    }
+
+    /// （M51 R-M51-1）edit 提案——SQLite 版逐步等价：单事务校验链（读目标
+    /// → active / 非提案行 → 合并 patch → validate → 单开提案 jsonb 精确
+    /// 双前缀检查 → INSERT pending 提案行）。
+    async fn propose_memory_edit(
+        &self,
+        target_id: &str,
+        patch: &ProposalPatch,
+    ) -> anyhow::Result<Memory> {
+        if patch.is_empty() {
+            return Err(CoreError::Invalid(
+                "proposal must change at least one of title/body/tags/confidence".into(),
+            )
+            .into());
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("begin tx for propose_memory_edit")?;
+        let target = fetch_memory_tx(&mut tx, target_id)
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
+        if target.status != MemoryStatus::Active {
+            return Err(CoreError::IllegalTransition(format!(
+                "proposals target active memories, got {} (memory {target_id})",
+                target.status.as_str()
+            ))
+            .into());
+        }
+        if is_proposal_memory(&target.sources) {
+            return Err(CoreError::Invalid(format!(
+                "cannot propose on a proposal row (memory {target_id})"
+            ))
+            .into());
+        }
+        let edit_ptr = format!("{EDIT_PROPOSAL_POINTER_PREFIX}{target_id}");
+        let dep_ptr = format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}{target_id}");
+        let open: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM memories m WHERE m.status = 'pending' \
+             AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(m.sources) AS je(val) \
+             WHERE je.val IN ($1, $2)))",
+        )
+        .bind(&edit_ptr)
+        .bind(&dep_ptr)
+        .fetch_one(&mut *tx)
+        .await
+        .context("check open proposal")?;
+        if open {
+            return Err(CoreError::Invalid(format!(
+                "an open proposal already exists for memory {target_id}"
+            ))
+            .into());
+        }
+        let proposal = NewMemory {
+            type_: target.type_.clone(),
+            scope: target.scope.clone(),
+            title: patch.title.clone().or_else(|| target.title.clone()),
+            body: patch.body.clone().unwrap_or_else(|| target.body.clone()),
+            confidence: patch.confidence.unwrap_or(target.confidence),
+            status: MemoryStatus::Pending,
+            tags: patch.tags.clone().unwrap_or_else(|| target.tags.clone()),
+            sources: vec![edit_ptr],
+        };
+        proposal.validate()?;
+        let row = insert_memory_tx(&mut tx, &proposal).await?;
+        tx.commit().await.context("commit propose_memory_edit")?;
+        Ok(row)
+    }
+
+    /// （M51 R-M51-5）deprecate 提案——同 propose_memory_edit 的校验/互斥
+    /// 链，type=feedback、title 合成、body=reason、
+    /// sources=[lt:deprecate:<target>]。
+    async fn propose_memory_deprecation(
+        &self,
+        target_id: &str,
+        reason: &str,
+    ) -> anyhow::Result<Memory> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("begin tx for propose_memory_deprecation")?;
+        let target = fetch_memory_tx(&mut tx, target_id)
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
+        if target.status != MemoryStatus::Active {
+            return Err(CoreError::IllegalTransition(format!(
+                "proposals target active memories, got {} (memory {target_id})",
+                target.status.as_str()
+            ))
+            .into());
+        }
+        if is_proposal_memory(&target.sources) {
+            return Err(CoreError::Invalid(format!(
+                "cannot propose on a proposal row (memory {target_id})"
+            ))
+            .into());
+        }
+        let dep_ptr = format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}{target_id}");
+        let edit_ptr = format!("{EDIT_PROPOSAL_POINTER_PREFIX}{target_id}");
+        let open: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM memories m WHERE m.status = 'pending' \
+             AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(m.sources) AS je(val) \
+             WHERE je.val IN ($1, $2)))",
+        )
+        .bind(&edit_ptr)
+        .bind(&dep_ptr)
+        .fetch_one(&mut *tx)
+        .await
+        .context("check open proposal")?;
+        if open {
+            return Err(CoreError::Invalid(format!(
+                "an open proposal already exists for memory {target_id}"
+            ))
+            .into());
+        }
+        let label = target.title.as_deref().unwrap_or(target_id);
+        let proposal = NewMemory {
+            type_: MemoryType::Feedback,
+            scope: target.scope.clone(),
+            title: Some(format!("deprecation proposal: {label}")),
+            body: reason.to_string(),
+            confidence: 0.5,
+            status: MemoryStatus::Pending,
+            tags: vec![],
+            sources: vec![dep_ptr],
+        };
+        proposal.validate()?;
+        let row = insert_memory_tx(&mut tx, &proposal).await?;
+        tx.commit()
+            .await
+            .context("commit propose_memory_deprecation")?;
+        Ok(row)
+    }
+
+    /// （M51 R-M51-3/R-M51-4）批准 apply——SQLite 版逐步等价：单事务（提案
+    /// pending 校验 → 指针解析 kind/target → 目标 archived 守卫 → edit：
+    /// 快照 + 整体改写（sources 保目标自带，status 保持目标现状）/
+    /// deprecate：快照 + 置 conflict → 提案行快照 + 归档（reason =
+    /// "proposal applied"）→ 提交前统一重取目标行返回）。
+    async fn apply_memory_proposal(
+        &self,
+        proposal_id: &str,
+        actor: &str,
+        reason: &str,
+    ) -> anyhow::Result<Memory> {
+        let now = Utc::now();
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("begin tx for apply_memory_proposal")?;
+        let proposal = fetch_memory_tx(&mut tx, proposal_id)
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {proposal_id}")))?;
+        if proposal.status != MemoryStatus::Pending {
+            return Err(CoreError::IllegalTransition(format!(
+                "proposal {proposal_id} is not pending (got {})",
+                proposal.status.as_str()
+            ))
+            .into());
+        }
+        let (kind, target_id) = proposal_kind_of(&proposal.sources).ok_or_else(|| {
+            anyhow::Error::new(CoreError::IllegalTransition(format!(
+                "memory {proposal_id} carries no proposal pointer"
+            )))
+        })?;
+        let target = fetch_memory_tx(&mut tx, &target_id)
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
+        // 目标 archived 守卫：提案批准只作用于未归档目标（归档行的唯一
+        // 复活正门是 rollback_memory）；两分支 UPDATE 的 WHERE 守卫（T-C4
+        // 形态）作纵深防御。
+        if target.status == MemoryStatus::Archived {
+            return Err(CoreError::IllegalTransition(format!(
+                "proposals apply to active memories, got {} (memory {target_id})",
+                target.status.as_str()
+            ))
+            .into());
+        }
+        match kind {
+            ProposalKind::Edit => {
+                // 先快照旧行再整体改写（版本链账目完整）；sources 保目标
+                // 自带（不带提案指针），status 保持目标现状。
+                snapshot_old_version(&mut tx, &target_id, actor, reason, now).await?;
+                let n = sqlx::query(
+                    "UPDATE memories SET type = $1, scope = $2, title = $3, body = $4, \
+                     confidence = $5, status = $6, tags = $7, sources = $8, modified_at = $9 \
+                     WHERE id = $10 AND NOT (status = 'archived' AND $6::text != 'archived')",
+                )
+                .bind(proposal.type_.as_str())
+                .bind(&target.scope)
+                .bind(&proposal.title)
+                .bind(&proposal.body)
+                .bind(proposal.confidence)
+                .bind(target.status.as_str())
+                .bind(Json(proposal.tags.clone()))
+                .bind(Json(target.sources.clone()))
+                .bind(now)
+                .bind(&target_id)
+                .execute(&mut *tx)
+                .await
+                .context("guarded apply edit")?
+                .rows_affected();
+                if n == 0 {
+                    return Err(CoreError::IllegalTransition(illegal_archived_msg(
+                        &target_id,
+                        target.status.as_str(),
+                    ))
+                    .into());
+                }
+            }
+            ProposalKind::Deprecate => {
+                snapshot_old_version(&mut tx, &target_id, actor, reason, now).await?;
+                let n = sqlx::query(
+                    "UPDATE memories SET status = 'conflict', modified_at = $1 \
+                     WHERE id = $2 AND status != 'archived'",
+                )
+                .bind(now)
+                .bind(&target_id)
+                .execute(&mut *tx)
+                .await
+                .context("guarded apply deprecate")?
+                .rows_affected();
+                if n == 0 {
+                    return Err(CoreError::IllegalTransition(illegal_archived_msg(
+                        &target_id, "conflict",
+                    ))
+                    .into());
+                }
+            }
+        }
+        // 提案行归档：先快照后改（版本链账目完整）。归档守卫判负 = 提案
+        // 行已被并发事务应用归档（池化连接下 pending 前置校验与本次写之间
+        // 的 TOCTOU）→ 与重放同口径拒绝。
+        snapshot_old_version(&mut tx, proposal_id, actor, "proposal applied", now).await?;
+        let n = sqlx::query(
+            "UPDATE memories SET status = 'archived', modified_at = $1 \
+             WHERE id = $2 AND status != 'archived'",
+        )
+        .bind(now)
+        .bind(proposal_id)
+        .execute(&mut *tx)
+        .await
+        .context("archive proposal row")?
+        .rows_affected();
+        if n == 0 {
+            return Err(CoreError::IllegalTransition(format!(
+                "proposal {proposal_id} is not pending (got archived)"
+            ))
+            .into());
+        }
+        let final_target = fetch_memory_tx(&mut tx, &target_id)
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
+        tx.commit().await.context("commit apply_memory_proposal")?;
+        Ok(final_target)
     }
 
     /// 按 `(owner, machine, session_id)` 先删后插（同一事务，M18 起 upsert
@@ -3854,6 +4115,49 @@ fn handoff_status_pg_sql(statuses: &[HandoffStatus], start: usize) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(" AND status IN ({placeholders})")
+}
+
+/// 事务内按 id 读取记忆行；不存在返回 None（M51 提案族复用）。
+async fn fetch_memory_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: &str,
+) -> anyhow::Result<Option<Memory>> {
+    let row = sqlx::query(&format!("SELECT {MEMORY_COLS} FROM memories WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await
+        .context("fetch memory in tx")?;
+    row.map(|r| row_to_memory(&r)).transpose()
+}
+
+/// 事务内 INSERT 一行记忆并返回带 id/时间戳的 Memory（M51 自 add_memory
+/// 抽出供提案行复用；id 经 new_ulid 生成，时间戳经 RETURNING 以库内归一
+/// 值返回——列与绑定同 add_memory 既有形态）。
+async fn insert_memory_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    m: &NewMemory,
+) -> anyhow::Result<Memory> {
+    let row = sqlx::query(&format!(
+        "INSERT INTO memories (id, type, scope, title, body, confidence, status, tags, \
+         sources, created_at, modified_at, last_accessed_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL)
+         RETURNING {MEMORY_COLS}"
+    ))
+    .bind(new_ulid())
+    .bind(m.type_.as_str())
+    .bind(&m.scope)
+    .bind(&m.title)
+    .bind(&m.body)
+    .bind(m.confidence)
+    .bind(m.status.as_str())
+    .bind(Json(m.tags.clone()))
+    .bind(Json(m.sources.clone()))
+    .bind(Utc::now())
+    .bind(Utc::now())
+    .fetch_one(&mut **tx)
+    .await
+    .context("insert memory in tx")?;
+    row_to_memory(&row)
 }
 
 /// 事务内把记忆旧行整体 JSON 快照写入 memory_versions（version_no = 既有
@@ -6315,6 +6619,359 @@ mod dual_tests {
                     Some(CoreError::NotFound(_))
                 ),
                 "[{name}]"
+            );
+        }
+    }
+
+    // ---- M51 提案族（spec 2026-11-26 R-M51-1..6；与 sqlite 六用例逐断言等价）----
+
+    fn patch_of(body: &str) -> ProposalPatch {
+        ProposalPatch {
+            title: None,
+            body: Some(body.to_string()),
+            tags: None,
+            confidence: None,
+        }
+    }
+
+    /// M51：active semantic 记忆夹具（提案目标行）。
+    async fn active_memory(b: &dyn StoreBackend, scope: &str) -> Memory {
+        b.add_memory(&NewMemory {
+            type_: MemoryType::Semantic,
+            scope: scope.into(),
+            title: None,
+            body: "原始正文至少十个字符以上".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap()
+    }
+
+    /// propose edit 成功形态：提案行 pending / 继承 type+scope+title /
+    /// body 换新 / sources 恰一根 lt:edit: 指针；目标行零改动。
+    #[tokio::test]
+    async fn propose_edit_creates_pending_linked_row() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let t = b
+                .add_memory(&NewMemory {
+                    type_: MemoryType::Semantic,
+                    scope: "personal:u1".into(),
+                    title: Some("原题".into()),
+                    body: "原始正文至少十个字符以上".into(),
+                    confidence: 0.5,
+                    status: MemoryStatus::Active,
+                    tags: vec!["a".into()],
+                    sources: vec![],
+                })
+                .await
+                .unwrap();
+            let p = b
+                .propose_memory_edit(&t.id, &patch_of("提案正文也至少十个字符"))
+                .await
+                .unwrap();
+            assert_eq!(p.status, MemoryStatus::Pending, "[{name}]");
+            assert_eq!(p.type_, MemoryType::Semantic, "[{name}]");
+            assert_eq!(p.scope, "personal:u1", "[{name}]");
+            assert_eq!(p.title.as_deref(), Some("原题"), "[{name}]");
+            assert_eq!(p.body, "提案正文也至少十个字符", "[{name}]");
+            assert_eq!(
+                p.sources,
+                vec![format!("{EDIT_PROPOSAL_POINTER_PREFIX}{}", t.id)],
+                "[{name}]"
+            );
+            let after = b.get_memory_quiet(&t.id).await.unwrap().unwrap();
+            assert_eq!(
+                after.body, "原始正文至少十个字符以上",
+                "[{name}] 目标行评审期零改动"
+            );
+        }
+    }
+
+    /// 校验矩阵：缺目标 NotFound；目标非 active IllegalTransition；
+    /// 目标是提案行 Invalid；全空 patch Invalid；单开提案互斥 Invalid
+    ///（edit 与 deprecate 互斥同证）；semantic body <10 字符 Invalid。
+    #[tokio::test]
+    async fn propose_edit_validation_matrix() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let t = active_memory(b.as_ref(), "personal:u1").await;
+            assert!(
+                matches!(
+                    b.propose_memory_edit("01NOPE", &patch_of("x 至少十个字符哦"))
+                        .await,
+                    Err(e) if matches!(e.downcast_ref::<CoreError>(),
+                        Some(CoreError::NotFound(s)) if s == "memory 01NOPE")
+                ),
+                "[{name}] 缺目标 NotFound"
+            );
+            let pend = b
+                .add_memory(&NewMemory {
+                    type_: MemoryType::Episodic,
+                    scope: "personal:u1".into(),
+                    title: None,
+                    body: "待审行".into(),
+                    confidence: 0.5,
+                    status: MemoryStatus::Pending,
+                    tags: vec![],
+                    sources: vec![],
+                })
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    b.propose_memory_edit(&pend.id, &patch_of("x 至少十个字符哦"))
+                        .await,
+                    Err(e) if matches!(e.downcast_ref::<CoreError>(),
+                        Some(CoreError::IllegalTransition(_)))
+                ),
+                "[{name}] 目标非 active 拒"
+            );
+            assert!(
+                b.propose_memory_edit(&t.id, &ProposalPatch::default())
+                    .await
+                    .is_err(),
+                "[{name}] 全空 patch 拒"
+            );
+            assert!(
+                b.propose_memory_edit(&t.id, &patch_of("短")).await.is_err(),
+                "[{name}] semantic <10 chars 拒"
+            );
+            let p1 = b
+                .propose_memory_edit(&t.id, &patch_of("第一版提案正文十個字以上哦"))
+                .await
+                .unwrap();
+            assert!(
+                b.propose_memory_edit(&t.id, &patch_of("第二版提案正文十個字以上哦"))
+                    .await
+                    .is_err(),
+                "[{name}] 单开提案互斥"
+            );
+            assert!(
+                b.propose_memory_deprecation(&t.id, "也想废弃")
+                    .await
+                    .is_err(),
+                "[{name}] deprecate 与 edit 同锁互斥"
+            );
+            // 驳回后可再提案
+            b.set_status(&p1.id, MemoryStatus::Archived, "human:t", "驳回")
+                .await
+                .unwrap();
+            assert!(
+                b.propose_memory_edit(&t.id, &patch_of("驳回后新提案十个字以上"))
+                    .await
+                    .is_ok()
+            );
+        }
+    }
+
+    /// 目标 archived：propose 与 apply 双拒（IllegalTransition）。
+    #[tokio::test]
+    async fn archived_target_rejected_on_propose_and_apply() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let t = active_memory(b.as_ref(), "personal:u1").await;
+            b.set_status(&t.id, MemoryStatus::Archived, "human:t", "归档")
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    b.propose_memory_edit(&t.id, &patch_of("对归档行提案十个字以上"))
+                        .await,
+                    Err(e) if matches!(e.downcast_ref::<CoreError>(),
+                        Some(CoreError::IllegalTransition(_)))
+                ),
+                "[{name}] archived 目标 propose 拒"
+            );
+            // 先提案后归档 → apply 拒且提案行不动
+            let t2 = active_memory(b.as_ref(), "personal:u1").await;
+            let p = b
+                .propose_memory_edit(&t2.id, &patch_of("先提案后归档十个字以上"))
+                .await
+                .unwrap();
+            b.set_status(&t2.id, MemoryStatus::Archived, "human:t", "归档")
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    b.apply_memory_proposal(&p.id, "human:t", "批准").await,
+                    Err(e) if matches!(e.downcast_ref::<CoreError>(),
+                        Some(CoreError::IllegalTransition(_)))
+                ),
+                "[{name}] archived 目标 apply 拒"
+            );
+            assert_eq!(
+                b.get_memory_quiet(&p.id).await.unwrap().unwrap().status,
+                MemoryStatus::Pending,
+                "[{name}] 提案行不动"
+            );
+        }
+    }
+
+    /// 提案行不可嵌套提案（目标 sources 含 lt:edit:/lt:deprecate: → Invalid）。
+    #[tokio::test]
+    async fn cannot_propose_on_proposal_row() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let t = active_memory(b.as_ref(), "personal:u1").await;
+            let p = b
+                .propose_memory_edit(&t.id, &patch_of("提案正文十个汉字以上哦"))
+                .await
+                .unwrap();
+            assert!(
+                b.propose_memory_edit(&p.id, &patch_of("对提案行提案十个字以上"))
+                    .await
+                    .is_err(),
+                "[{name}]"
+            );
+            assert!(
+                b.propose_memory_deprecation(&p.id, "对提案行废弃")
+                    .await
+                    .is_err(),
+                "[{name}]"
+            );
+        }
+    }
+
+    /// apply edit：目标行版本链 +1（reason=传参）、内容四字段落、sources
+    /// 保目标自带（不带提案指针）、提案行归档且归档快照 reason="proposal applied"。
+    #[tokio::test]
+    async fn apply_edit_updates_target_and_archives_proposal() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let t = b
+                .add_memory(&NewMemory {
+                    type_: MemoryType::Semantic,
+                    scope: "personal:u1".into(),
+                    title: None,
+                    body: "原始正文至少十个字符以上".into(),
+                    confidence: 0.6,
+                    status: MemoryStatus::Active,
+                    tags: vec!["old".into()],
+                    sources: vec!["lt:file:x.md".into()],
+                })
+                .await
+                .unwrap();
+            let p = b
+                .propose_memory_edit(
+                    &t.id,
+                    &ProposalPatch {
+                        title: Some("新题".into()),
+                        body: Some("提案正文也是十个字以上".into()),
+                        tags: Some(vec!["new".into()]),
+                        confidence: Some(0.9),
+                    },
+                )
+                .await
+                .unwrap();
+            let updated = b
+                .apply_memory_proposal(&p.id, "human:rev", crate::reasons::EDIT_PROPOSAL_APPLY)
+                .await
+                .unwrap();
+            assert_eq!(updated.id, t.id, "[{name}]");
+            assert_eq!(updated.status, MemoryStatus::Active, "[{name}]");
+            assert_eq!(updated.body, "提案正文也是十个字以上", "[{name}]");
+            assert_eq!(updated.title.as_deref(), Some("新题"), "[{name}]");
+            assert_eq!(updated.tags, vec!["new".to_string()], "[{name}]");
+            assert_eq!(updated.confidence, 0.9, "[{name}]");
+            assert_eq!(
+                updated.sources,
+                vec!["lt:file:x.md".to_string()],
+                "[{name}] sources 保目标自带"
+            );
+            let vs = b.list_versions(&t.id).await.unwrap();
+            assert_eq!(vs.len(), 1, "[{name}]");
+            assert_eq!(vs[0].1, "human:rev", "[{name}]");
+            let pv = b.list_versions(&p.id).await.unwrap();
+            assert_eq!(pv.len(), 1, "[{name}]");
+            assert_eq!(
+                pv[0].2.as_deref(),
+                Some("proposal applied"),
+                "[{name}] 提案行归档快照"
+            );
+            assert_eq!(
+                b.get_memory_quiet(&p.id).await.unwrap().unwrap().status,
+                MemoryStatus::Archived,
+                "[{name}]"
+            );
+        }
+    }
+
+    /// apply deprecate：目标置 conflict（软失效）+ 提案行归档；目标内容不变。
+    #[tokio::test]
+    async fn apply_deprecate_sets_conflict() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let t = active_memory(b.as_ref(), "personal:u1").await;
+            let p = b
+                .propose_memory_deprecation(&t.id, "这条过时了：新版本已上线替代")
+                .await
+                .unwrap();
+            assert_eq!(
+                p.type_,
+                MemoryType::Feedback,
+                "[{name}] deprecate 提案 type=feedback"
+            );
+            assert!(p.body.contains("过时了"), "[{name}]");
+            assert_eq!(
+                p.sources,
+                vec![format!("lt:deprecate:{}", t.id)],
+                "[{name}]"
+            );
+            let updated = b
+                .apply_memory_proposal(&p.id, "human:rev", crate::reasons::DEPRECATE_PROPOSAL_APPLY)
+                .await
+                .unwrap();
+            assert_eq!(updated.status, MemoryStatus::Conflict, "[{name}]");
+            assert_eq!(
+                updated.body, "原始正文至少十个字符以上",
+                "[{name}] 内容不变"
+            );
+            assert_eq!(
+                b.get_memory_quiet(&p.id).await.unwrap().unwrap().status,
+                MemoryStatus::Archived,
+                "[{name}]"
+            );
+        }
+    }
+
+    /// apply 防御：提案行非 pending / 无指针行 / 目标缺失 → 拒。
+    #[tokio::test]
+    async fn apply_rejects_non_pending_pointerless_and_missing() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let t = active_memory(b.as_ref(), "personal:u1").await;
+            assert!(
+                matches!(
+                    b.apply_memory_proposal(&t.id, "h", "r").await,
+                    Err(e) if matches!(e.downcast_ref::<CoreError>(),
+                        Some(CoreError::IllegalTransition(_)))
+                ),
+                "[{name}] 无指针普通行拒"
+            );
+            assert!(
+                matches!(
+                    b.apply_memory_proposal("01NOPE", "h", "r").await,
+                    Err(e) if matches!(e.downcast_ref::<CoreError>(),
+                        Some(CoreError::NotFound(s)) if s == "memory 01NOPE")
+                ),
+                "[{name}] 提案缺失 NotFound"
+            );
+            let p = b
+                .propose_memory_edit(&t.id, &patch_of("提案正文十个汉字以上哦"))
+                .await
+                .unwrap();
+            b.apply_memory_proposal(&p.id, "h", "r").await.unwrap();
+            assert!(
+                matches!(
+                    b.apply_memory_proposal(&p.id, "h", "r").await,
+                    Err(e) if matches!(e.downcast_ref::<CoreError>(),
+                        Some(CoreError::IllegalTransition(_)))
+                ),
+                "[{name}] 已归档提案重放拒"
             );
         }
     }

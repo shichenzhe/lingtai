@@ -12,7 +12,7 @@ use std::path::Path;
 
 use crate::model::{
     CoreError, HandoffRecord, HandoffStatus, Memory, MemoryStatus, MemoryType, NewEvent,
-    NewHandoff, NewMemory, NewTranscript, TranscriptRecord,
+    NewHandoff, NewMemory, NewTranscript, ProposalPatch, TranscriptRecord,
 };
 
 /// 版本链行：`(version_no, actor, reason, at)`（reason 可空）。
@@ -1075,6 +1075,41 @@ pub trait StoreBackend: Send + Sync {
         id: &str,
         version_no: i64,
         actor: &str,
+    ) -> anyhow::Result<Memory>;
+
+    /// （M51，spec R-M51-1）edit 提案：对 active 目标行单事务校验链——读
+    /// 目标（缺失 → NotFound）→ 非 active 拒（IllegalTransition）/ 提案行
+    /// 拒（Invalid）→ 合并 patch 成提案内容（未传字段继承目标）→ validate
+    /// → 单开提案互斥（同目标已存在 pending 的 edit/deprecate 提案 →
+    /// Invalid）→ 插入 pending 提案行（sources 恰一根 `lt:edit:<target>`
+    /// 指针）。目标行零改动；返回提案行。
+    async fn propose_memory_edit(
+        &self,
+        target_id: &str,
+        patch: &ProposalPatch,
+    ) -> anyhow::Result<Memory>;
+
+    /// （M51，spec R-M51-5）deprecate 提案：同 [`Self::propose_memory_edit`]
+    /// 的事务与校验/互斥语义；提案行 type=feedback、title 合成
+    /// `deprecation proposal: <label>`、body=reason、
+    /// sources=[`lt:deprecate:<target>`]。返回提案行。
+    async fn propose_memory_deprecation(
+        &self,
+        target_id: &str,
+        reason: &str,
+    ) -> anyhow::Result<Memory>;
+
+    /// （M51，spec R-M51-6）批准提案：单事务——提案 pending 校验（非
+    /// pending → IllegalTransition）→ sources 指针解析 kind/target（无指针
+    /// → IllegalTransition；目标缺失 → NotFound）→ 目标 archived 守卫 →
+    /// edit：快照 + 整体改写（sources 保目标自带，status 保持目标现状）/
+    /// deprecate：快照 + 置 conflict → 提案行快照 + 归档（快照 reason =
+    /// "proposal applied"）。返回**更新后的目标行**。
+    async fn apply_memory_proposal(
+        &self,
+        proposal_id: &str,
+        actor: &str,
+        reason: &str,
     ) -> anyhow::Result<Memory>;
 
     /// 按 `(owner, machine, session_id)` 先删后插（同一事务，M18 起 upsert
