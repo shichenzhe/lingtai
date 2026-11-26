@@ -15,7 +15,11 @@
 //!   （sqlite tempdir + [auth.ldap] 直绑）+ 真 `lingtai login` 子进程
 //!   （LINGTAI_PASSWORD 非交互）：退出码 0 / auth_token 落盘 / token 调
 //!   /api/search 200 / 底账 JIT 建号行与 user.ldap_login、
-//!   user.token_issued 审计事件（容器未起 skip-warn 降级）。
+//!   user.token_issued 审计事件（容器未起 skip-warn 降级）；
+//! - M54（Task 2）：TTL 全链 e2e——进程内真 serve（MockVerifier 注入，
+//!   TTL 语义与验证器实现无关）+ 真 `lingtai login --ttl-secs 60` 子进程：
+//!   窗口内 /api/search 200 → 直连 sqlite 把该行 expires_at 改过去时 →
+//!   同 token 401（v17 认证过滤生效）。
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -895,4 +899,162 @@ async fn ldap_login_container_e2e() {
         assert_eq!(p["label"], "e2e-ldap", "{kind} label 应记 CLI 传入值");
         assert!(!p.to_string().contains("alicepass"), "{kind} 不含密码");
     }
+}
+
+// ---- M54（Task 2）：TTL 全链 e2e（MockVerifier 真 serve + 真 CLI）----
+
+/// M54 Task 2 TTL 全链：进程内真 serve（`AppState` + MockVerifier 注入
+/// ——真 LDAP 容器归 [`ldap_login_container_e2e`]；TTL 语义与验证器实现
+/// 无关）+ 真 `lingtai login --ttl-secs 60` 子进程（`--config` 指
+/// tempdir——绝不动 ~/.lingtai；stdin 喂用户名、LINGTAI_PASSWORD 非交互）：
+/// ① 退出码 0 + auth_token 落盘 + 令牌行真带 expires_at（≈ now+60，
+///    `--ttl-secs` 旗标 → body `expires_in_secs` 键 → 管道钳制换算 →
+///    `issue_token` 到期串全链落地）；
+/// ② 换发 token 调 `/api/search` 200（TTL 窗口内认证通过）；
+/// ③ 测试内直连 sqlite 把该行 `expires_at` UPDATE 为过去时（时间伪造
+///    过期——不等真实 60s）→ 同 token `/api/search` 401（v17 认证过滤
+///    生效；与未知 token 同语义）。
+/// 预建号走既有用户分支（`issue_token` 签发面——TTL 接线点；JIT 首枚恒
+/// 永久是 spec §1 边界，另由 ldap_login.rs 单测锁定）。
+#[tokio::test]
+async fn login_ttl_full_chain_e2e() {
+    use lingtai_mcp::{DirectBackend, MemServer};
+    use lingtai_serve::LdapCfg;
+    use lingtai_serve::auth::AuthIdentities;
+    use lingtai_serve::ldap::{LdapVerifier, MockVerifier};
+    use lingtai_serve::{AppState, build_router_with_identities};
+    use std::sync::Arc;
+    use tokio::io::AsyncWriteExt as _;
+
+    const BOOT: &str = "boot-ttl-e2e";
+
+    let data = tempfile::tempdir().unwrap();
+    let verifier = Arc::new(MockVerifier::new());
+    // 真 listener serve（login.rs 单测 spawn_ldap_serve 同构装配——run()
+    // 的 Mock 同位注入形态）
+    let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+    let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
+    let state = AppState {
+        lt: Arc::clone(&lt),
+        governance: lingtai_serve::governance::GovernanceGate::default(),
+        l0: lingtai_serve::l0::GenState::default(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:default".into(),
+        },
+        ldap: Some(LdapCfg {
+            url: "ldap://ldap.example.com:389".into(),
+            dn_template: Some("uid={login},dc=example,dc=com".into()),
+            ..LdapCfg::default()
+        }),
+        ldap_verifier: Some(verifier as Arc<dyn LdapVerifier>),
+    };
+    let ids = AuthIdentities::db_backed(Some(BOOT.into()), Arc::clone(&lt)).with_ldap_login();
+    let app = build_router_with_identities(state, Some(ids));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    // 探测/断言共用直连客户端（.no_proxy()——watch daemon 前科：系统代理
+    // 劫持回环流量）
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+
+    // 预建号（bootstrap 超管）——走 issue_token 签发面
+    let r = http
+        .post(format!("{base}/api/users"))
+        .bearer_auth(BOOT)
+        .json(&serde_json::json!({ "username": "tina" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 201, "bootstrap 预建号应 201");
+
+    // ① 真 CLI login --ttl-secs 60：退出码 0 + token 落盘
+    let dir = tempfile::tempdir().unwrap();
+    let client_cfg = dir.path().join("client.toml");
+    let mut login = tokio::process::Command::new(env!("CARGO_BIN_EXE_lingtai"))
+        .args(["--config"])
+        .arg(&client_cfg)
+        .args(["login", "--label", "ttl-e2e", "--ttl-secs", "60"])
+        .env("LINGTAI_PASSWORD", "pw-ttl-e2e")
+        .env("LINGTAI_URL", &base)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn lingtai login");
+    {
+        let mut stdin = login.stdin.take().expect("login stdin");
+        stdin.write_all(b"tina\n").await.expect("喂用户名");
+    }
+    let out = tokio::time::timeout(Duration::from_secs(30), login.wait_with_output())
+        .await
+        .expect("lingtai login 30s 内未完成（防挂死）")
+        .expect("wait lingtai login");
+    assert!(
+        out.status.success(),
+        "login 应退出码 0；stderr：{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let raw = std::fs::read_to_string(&client_cfg).expect("auth_token 应落盘");
+    let parsed: toml::Value = toml::from_str(&raw).expect("client.toml 应为合法 TOML");
+    let token = parsed["client"]["auth_token"]
+        .as_str()
+        .expect("[client].auth_token 落盘")
+        .to_string();
+    assert!(!token.is_empty(), "换发 token 非空");
+
+    // ①b 令牌行真带到期（≈ now+60——签发面落地，非仅 200）
+    let rows = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, "tina")
+        .await
+        .unwrap();
+    let exp = rows
+        .iter()
+        .rev()
+        .find(|t| t.label == "ttl-e2e")
+        .expect("TTL 登录枚应在表")
+        .expires_at
+        .clone()
+        .expect("--ttl-secs 60 签发行应带 expires_at");
+    let delta = chrono::DateTime::parse_from_rfc3339(&exp)
+        .expect("expires_at 应为合法 RFC3339")
+        .signed_duration_since(chrono::Utc::now());
+    assert!(
+        (50..=60).contains(&delta.num_seconds()),
+        "到期 ≈ now+60（实际 {exp}）"
+    );
+
+    // ② TTL 窗口内：token 调 /api/search 200
+    let r = http
+        .get(format!("{base}/api/search?q=ttl"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status().as_u16(),
+        200,
+        "窗口内 token 调 /api/search 应 200"
+    );
+
+    // ③ 时间伪造过期：直连 sqlite UPDATE 过去时（WAL 并发写安全）→ 同
+    // token 401（认证 JOIN 过滤即时生效——无身份缓存）
+    let conn = rusqlite::Connection::open(data.path().join("lingtai.db")).unwrap();
+    let n = conn
+        .execute(
+            "UPDATE user_tokens SET expires_at = '2000-01-01T00:00:00.000000000Z' \
+             WHERE username = 'tina' AND label = 'ttl-e2e'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(n, 1, "应恰更新一行（label 定位 TTL 登录枚）");
+    drop(conn);
+    let r = http
+        .get(format!("{base}/api/search?q=ttl"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 401, "过期后同 token 应 401");
 }

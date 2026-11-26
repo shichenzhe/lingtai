@@ -12,8 +12,8 @@
 //! 重置/禁用/启用/删除；token 创建/重置后在结果页**一次性**显示——不走
 //! 303（重定向即丢），再次 GET 不可复得；锁死/校验失败以横幅重渲染）；
 //! M50 Task 7 起行内扩「设为/撤销超管」表单（REST PATCH 同 DAO 同审计）
-//! 与令牌管理子页 `/users/{u}/tokens`（label/created_at 列表、行级吊销
-//! 与重置换发；吊销 303 PRG 回子页）；
+//! 与令牌管理子页 `/users/{u}/tokens`（label/created_at/到期〔M54：
+//! `—`=永久 / RFC3339 串〕列表、行级吊销与重置换发；吊销 303 PRG 回子页）；
 //! M23 起 SVG 邻域页 `/graph`（R-M23-4：服务端渲染 SVG——种子居中辐射
 //! 布局、边深浅映射 weight、reason 悬停提示、节点 href 点击=新种子；
 //! 纯 SVG 零 JS，门与 `/api/graph` 同套，见 [`graph_page`]）；
@@ -2403,12 +2403,14 @@ async fn ui_users_set_admin(
 }
 
 /// GET /users/{u}/tokens（M50 Task 7）：令牌管理子页（超管门）——
-/// (label, created_at) 列表 + 行级吊销表单（[`ui_users_token_revoke`]）
+/// (label, created_at, 到期) 列表 + 行级吊销表单（[`ui_users_token_revoke`]）
 /// +「重置全部并换发」表单（**复用** [`ui_users_reset_token`] 动作——新
 /// token 一次性横幅沿 /users 页先例）；缺用户以 /users 页 404 横幅呈现
 /// （[`users_target_missing`] 先例）。列表源
 /// [`lingtai_core::backend::TokenRecord`] 无 hash 字段——明文/hash 永不
-/// 上页（R-M15-1 编译期锁死）。
+/// 上页（R-M15-1 编译期锁死）。「到期」列（M54 Task 2）：`expires_at`
+/// 缺省 NULL = 永久 → 渲染 `—`；TTL 行如实渲染 RFC3339 串（html_escape
+/// 照旧——只读列，无新操作面）。
 async fn user_tokens_page(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -2426,7 +2428,7 @@ async fn user_tokens_page(
     };
     let mut table = String::from(
         "<h2>令牌列表</h2>\n<table class=\"fields\">\n\
-         <tr><th>label</th><th>签发时间</th><th>操作</th></tr>\n",
+         <tr><th>label</th><th>签发时间</th><th>到期</th><th>操作</th></tr>\n",
     );
     if rows.is_empty() {
         table = String::from(
@@ -2441,10 +2443,16 @@ async fn user_tokens_page(
             u = html_escape(&username),
             id = t.id,
         );
+        // 到期：NULL = 永久 → `—`（em dash）；TTL 行如实串（转义纵深防御）
+        let expires = match t.expires_at.as_deref() {
+            Some(s) => html_escape(s),
+            None => "—".to_string(),
+        };
         table.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td>\n<td>{}</td></tr>\n",
+            "<tr><td>{}</td><td>{}</td><td>{}</td>\n<td>{}</td></tr>\n",
             html_escape(&t.label),
             html_escape(&t.created_at),
+            expires,
             revoke,
         ));
     }

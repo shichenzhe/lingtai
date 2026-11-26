@@ -133,8 +133,11 @@ fn main() -> anyhow::Result<()> {
             pull_secs,
         } => cli::commands::watch::execute(dir, debounce_ms, pull_secs, cli.config.as_deref())?,
         // M50 Task 8：LDAP 凭证换发 token 落盘 [client] auth_token（--config
-        // 双消费：server_url 定位 + auth_token 写入）
-        Command::Login { label } => cli::commands::login::execute(label, cli.config.as_deref())?,
+        // 双消费：server_url 定位 + auth_token 写入）；M54 加 --ttl-secs
+        // （缺省 = 永久）
+        Command::Login { label, ttl_secs } => {
+            cli::commands::login::execute(label, ttl_secs, cli.config.as_deref())?
+        }
         Command::Eval {
             suite,
             dataset_file,

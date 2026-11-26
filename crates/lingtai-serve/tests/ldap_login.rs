@@ -723,6 +723,239 @@ async fn login_form_flow_success_wrong_creds_and_unconfigured_404() {
     );
 }
 
+// ---- M54 Task 2：TTL 接线（`expires_in_secs` additive，R-M54-2）----
+
+/// TTL 主链：既有用户登录带 `expires_in_secs: 3600` → 令牌行带到期
+/// （≈ now+3600）且**窗口内认证通过**；审计 `user.token_issued` payload
+/// 增 `expires_in_secs`（additive 键），`user.ldap_login` 不带；缺省
+/// （不带键）与显式 0 → 永久行（expires_at NULL）且审计不带键。
+#[tokio::test]
+async fn login_ttl_issues_expiring_token_and_default_stays_permanent() {
+    let dir = DataDir::new();
+    let (app, lt, _mock) = configured_app(dir.path());
+    // 既有用户（管理员预建）——走 issue_token 签发面（TTL 接线点）
+    let _first = create_user_via_api(&app, "tina").await;
+
+    // 带键 3600：行带到期 ≈ now+3600；token 窗口内可用
+    let resp = login(
+        &app,
+        r#"{"username":"tina","password":"pw-hush-2","expires_in_secs":3600}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "带 TTL 键应 200");
+    let tok = json_body(resp).await["token"]
+        .as_str()
+        .expect("应含 token")
+        .to_string();
+    assert_eq!(
+        bearer_probe(&app, &tok).await,
+        StatusCode::OK,
+        "窗口内 token 可用"
+    );
+    let rows = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, "tina")
+        .await
+        .unwrap();
+    let exp = rows
+        .iter()
+        .find(|t| t.label == "login")
+        .expect("登录枚应在表")
+        .expires_at
+        .clone()
+        .expect("带键签发应落 expires_at");
+    let delta = chrono::DateTime::parse_from_rfc3339(&exp)
+        .expect("expires_at 应为合法 RFC3339")
+        .signed_duration_since(chrono::Utc::now());
+    assert!(
+        (3595..=3600).contains(&delta.num_seconds()),
+        "到期 ≈ now+3600（实际 {exp}）"
+    );
+    // 审计：token_issued 带钳后有效值；ldap_login 不带（键只属签发事件）
+    let payloads = lingtai_core::backend::StoreBackend::latest_event_payloads(
+        &*lt.store,
+        &[
+            "user.token_issued".to_string(),
+            "user.ldap_login".to_string(),
+        ],
+    )
+    .await
+    .unwrap();
+    for (kind, payload) in &payloads {
+        let p = payload.as_ref().expect("{kind} 应有 payload");
+        if kind == "user.token_issued" {
+            assert_eq!(
+                p["expires_in_secs"],
+                serde_json::json!(3600),
+                "token_issued 带生效 TTL 键"
+            );
+        } else {
+            assert!(
+                p.get("expires_in_secs").is_none(),
+                "ldap_login 不带 TTL 键：{p}"
+            );
+        }
+    }
+
+    // 缺省（不带键）：永久行 + 审计不带键
+    let resp = login(&app, r#"{"username":"tina","password":"pw-hush-2"}"#).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let rows = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, "tina")
+        .await
+        .unwrap();
+    let last = rows.last().unwrap();
+    assert!(last.expires_at.is_none(), "缺省键 = 永久（R-M54-2 零漂移）");
+    assert_ttl_key(&lt, "tina", false, "缺省不带 TTL 审计键").await;
+
+    // 显式 0：同缺省 = 永久（0/缺省同语义）
+    let resp = login(
+        &app,
+        r#"{"username":"tina","password":"pw-hush-2","expires_in_secs":0}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let rows = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, "tina")
+        .await
+        .unwrap();
+    assert!(
+        rows.last().unwrap().expires_at.is_none(),
+        "显式 0 = 永久（与缺省同语义）"
+    );
+    assert_ttl_key(&lt, "tina", false, "0 不带 TTL 审计键").await;
+}
+
+/// 钳制两边界（R-M54-2/计划裁定：钳制不 400，文档明示）：59 → 60；
+/// 40_000_000（> 365 天）→ 31_536_000。行到期差与审计键都吃钳后值。
+#[tokio::test]
+async fn login_ttl_clamped_at_60_secs_min_and_365_days_max() {
+    let dir = DataDir::new();
+    let (app, lt, _mock) = configured_app(dir.path());
+    let _first = create_user_via_api(&app, "ulla").await;
+
+    // < 60 → 钳 60：200（不拒绝），行到期 ≈ now+60，审计记 60
+    let resp = login(
+        &app,
+        r#"{"username":"ulla","password":"pw-hush-3","expires_in_secs":59}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "钳制而非 400");
+    assert_expiry_delta(&lt, "ulla", 55..=60).await;
+    let payloads = lingtai_core::backend::StoreBackend::latest_event_payloads(
+        &*lt.store,
+        &["user.token_issued".to_string()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        payloads[0].1.as_ref().unwrap()["expires_in_secs"],
+        serde_json::json!(60),
+        "审计记钳后有效值"
+    );
+
+    // > 365 天 → 钳 31_536_000：行到期 ≈ now+365d，审计记 31536000
+    let resp = login(
+        &app,
+        r#"{"username":"ulla","password":"pw-hush-3","expires_in_secs":40000000}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "上界同样钳制不拒绝");
+    assert_expiry_delta(&lt, "ulla", 31_535_990..=31_536_000).await;
+    let payloads = lingtai_core::backend::StoreBackend::latest_event_payloads(
+        &*lt.store,
+        &["user.token_issued".to_string()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        payloads[0].1.as_ref().unwrap()["expires_in_secs"],
+        serde_json::json!(31_536_000),
+        "上界钳后审计应记 31536000"
+    );
+}
+
+/// 边界锁定（spec §1 签发面）：JIT 建号 + TTL 请求 → 首枚仍恒永久
+/// （`create_user` 原子首枚无 TTL 面——「JIT `create_user` 首枚恒 NULL」）；
+/// 审计 `user.token_issued` **不带** `expires_in_secs`——审计键只记实际
+/// 生效的 TTL，不为永久令牌记虚值（安全审计面不得误导）。
+#[tokio::test]
+async fn jit_login_with_ttl_first_token_stays_permanent_per_spec() {
+    let dir = DataDir::new();
+    let (app, lt, _mock) = configured_app(dir.path());
+
+    let resp = login(
+        &app,
+        r#"{"username":"vera","password":"pw-hush-4","expires_in_secs":3600}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let tok = json_body(resp).await["token"]
+        .as_str()
+        .expect("应含 token")
+        .to_string();
+    assert_eq!(
+        bearer_probe(&app, &tok).await,
+        StatusCode::OK,
+        "JIT 首登 token 可用"
+    );
+    let rows = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, "vera")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "JIT 首登单枚（建号原子首枚）");
+    assert!(
+        rows[0].expires_at.is_none(),
+        "JIT 首枚恒永久（spec §1：create_user 首枚恒 NULL）"
+    );
+    assert_ttl_key(&lt, "vera", false, "永久首枚不带 TTL 审计键").await;
+}
+
+/// 最新 `user.token_issued` payload 是否含 `expires_in_secs` 键的断言面。
+async fn assert_ttl_key(
+    lt: &Arc<lingtai_core::Lingtai>,
+    username: &str,
+    expect_present: bool,
+    ctx: &str,
+) {
+    let payloads = lingtai_core::backend::StoreBackend::latest_event_payloads(
+        &*lt.store,
+        &["user.token_issued".to_string()],
+    )
+    .await
+    .unwrap();
+    let p = payloads[0]
+        .1
+        .as_ref()
+        .unwrap_or_else(|| panic!("{username} 应有 token_issued 事件"));
+    assert_eq!(
+        p.get("expires_in_secs").is_some(),
+        expect_present,
+        "{ctx}：{p}"
+    );
+}
+
+/// 最后一枚「login」标签行的 expires_at 与 now 的差（秒）落在预期区间。
+async fn assert_expiry_delta(
+    lt: &Arc<lingtai_core::Lingtai>,
+    username: &str,
+    expect_secs: std::ops::RangeInclusive<i64>,
+) {
+    let rows = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, username)
+        .await
+        .unwrap();
+    let exp = rows
+        .iter()
+        .rev()
+        .find(|t| t.label == "login")
+        .expect("应有一枚登录令牌")
+        .expires_at
+        .clone()
+        .expect("钳制签发仍应落 expires_at");
+    let delta = chrono::DateTime::parse_from_rfc3339(&exp)
+        .expect("expires_at 应为合法 RFC3339")
+        .signed_duration_since(chrono::Utc::now());
+    assert!(
+        expect_secs.contains(&delta.num_seconds()),
+        "到期差应落在 {expect_secs:?} 秒（实际 {exp}）"
+    );
+}
+
 /// 终审 Minor-2 / T7-⑤：UI 表单失败三分支直测（REST 面已锁，此处补
 /// UI 壳映射）——**BadRequest**（坏 username，白名单先于 LDAP 外呼）→
 /// 400、**Unreachable**（Mock 编程上游不可达）→ 503、**Disabled**

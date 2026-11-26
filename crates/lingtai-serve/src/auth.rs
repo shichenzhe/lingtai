@@ -334,7 +334,9 @@ pub(crate) async fn login_submit(
     };
     // 与 REST 壳同口径 trim（管道内建号/审计用 trim 后值）
     let username = f.username.trim().to_string();
-    match crate::login::login_core(&st, &username, &f.password, "web").await {
+    // 表单无 TTL 输入位 → 恒 0 = 永久（M54 Task 2：TTL 只做 REST/CLI
+    // 按次可选——R-M54-2）
+    match crate::login::login_core(&st, &username, &f.password, "web", 0).await {
         Ok((token, _created)) => login_success_response(&token),
         Err(crate::login::LoginDenied::NotConfigured) => StatusCode::NOT_FOUND.into_response(),
         Err(crate::login::LoginDenied::BadRequest(msg)) => {

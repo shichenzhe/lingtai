@@ -46,7 +46,13 @@ pub(crate) struct LoginGranted {
 }
 
 /// login 子命令入口：定位服务端 → 交互读凭证 → POST → 落盘 + stdout 确认行。
-pub fn execute(label: Option<String>, settings_path: Option<&Path>) -> Result<()> {
+/// `ttl_secs`（M54 Task 2）：`--ttl-secs` 直传（None/0 = 永久——与缺省
+/// 同义；服务端钳 60..31_536_000）。
+pub fn execute(
+    label: Option<String>,
+    ttl_secs: Option<u64>,
+    settings_path: Option<&Path>,
+) -> Result<()> {
     // 服务端定位先于交互（坏 server_url 早失败，不浪费用户一次密码输入）
     let client = resolve_client(settings_path)?;
     let base = reqwest::Url::parse(&client.server_url)
@@ -58,7 +64,7 @@ pub fn execute(label: Option<String>, settings_path: Option<&Path>) -> Result<()
             .context("读取密码失败（非交互环境请设置 LINGTAI_PASSWORD 环境变量）")?,
     };
     let label = resolve_label(label);
-    let line = login_and_store(&base, &username, &password, &label, settings_path)?;
+    let line = login_and_store(&base, &username, &password, &label, ttl_secs, settings_path)?;
     println!("{line}");
     Ok(())
 }
@@ -108,12 +114,15 @@ fn confirm_line(username: &str, label: &str, token: &str) -> String {
 
 /// POST `/api/auth/login`（HTTP 薄壳；execute 与测试共用）。已知失败面
 /// （401/403/404/503——服务端 login 管道拒绝映射的镜像）出可行动的中文
-/// 文案；其余非 2xx 透传状态码与响应体（截断防刷屏）。
+/// 文案；其余非 2xx 透传状态码与响应体（截断防刷屏）。`ttl_secs`
+/// （M54）：**>0 才带 body 键**（`expires_in_secs`）——None/0 不带键，
+/// wire 与 M50 三键形态逐字节同形（零漂移）。
 pub(crate) async fn login(
     base: &reqwest::Url,
     username: &str,
     password: &str,
     label: &str,
+    ttl_secs: Option<u64>,
 ) -> Result<LoginGranted> {
     let url = base
         .join("/api/auth/login")
@@ -129,13 +138,17 @@ pub(crate) async fn login(
         .no_proxy()
         .build()
         .context("构造 HTTP 客户端失败")?;
+    let mut body = serde_json::json!({
+        "username": username,
+        "password": password,
+        "label": label,
+    });
+    if let Some(secs) = ttl_secs.filter(|s| *s > 0) {
+        body["expires_in_secs"] = serde_json::json!(secs);
+    }
     let resp = http
         .post(url)
-        .json(&serde_json::json!({
-            "username": username,
-            "password": password,
-            "label": label,
-        }))
+        .json(&body)
         .send()
         .await
         .context("登录失败：无法连接服务端（POST /api/auth/login）")?;
@@ -184,10 +197,11 @@ pub(crate) fn login_and_store(
     username: &str,
     password: &str,
     label: &str,
+    ttl_secs: Option<u64>,
     settings_path: Option<&Path>,
 ) -> Result<String> {
     let rt = tokio::runtime::Runtime::new()?;
-    let granted = rt.block_on(login(base, username, password, label))?;
+    let granted = rt.block_on(login(base, username, password, label, ttl_secs))?;
     store_token(&granted.token, settings_path)?;
     Ok(confirm_line(&granted.username, label, &granted.token))
 }
@@ -276,7 +290,9 @@ mod tests {
             .mount(&server)
             .await;
         let base = reqwest::Url::parse(&server.uri()).unwrap();
-        let granted = login(&base, "alice", "pw-hush", "mac-x").await.unwrap();
+        let granted = login(&base, "alice", "pw-hush", "mac-x", None)
+            .await
+            .unwrap();
         assert_eq!(
             granted,
             LoginGranted {
@@ -286,6 +302,62 @@ mod tests {
             }
         );
         server.verify().await;
+    }
+
+    /// TTL 透传（M54 Task 2）：`--ttl-secs` > 0 → body 增第四键
+    /// `expires_in_secs`（wiremock 精确匹配锁透传值）；None 与显式 0 →
+    /// 不带键（与 M50 三键 body 逐字节同形——零漂移，「>0 才带键」保持
+    /// wire 干净）。两形态各起独立 mock server（匹配器互斥，混跑即红）。
+    #[tokio::test]
+    async fn login_ttl_secs_adds_body_key_only_when_positive() {
+        // Some(3600)：四键 body，expires_in_secs 直传
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/auth/login"))
+            .and(body_json(json!({
+                "username": "alice",
+                "password": "pw-hush",
+                "label": "mac-x",
+                "expires_in_secs": 3600,
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "username": "alice",
+                "token": "tok-ttl-1234",
+                "created": false,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let base = reqwest::Url::parse(&server.uri()).unwrap();
+        let granted = login(&base, "alice", "pw-hush", "mac-x", Some(3600))
+            .await
+            .unwrap();
+        assert_eq!(granted.token, "tok-ttl-1234");
+        server.verify().await;
+
+        // Some(0)（= 与缺省同义——永久）：不带键的三键 body
+        let server0 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/auth/login"))
+            .and(body_json(json!({
+                "username": "alice",
+                "password": "pw-hush",
+                "label": "mac-x",
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "username": "alice",
+                "token": "tok-zero-5678",
+                "created": false,
+            })))
+            .expect(1)
+            .mount(&server0)
+            .await;
+        let base0 = reqwest::Url::parse(&server0.uri()).unwrap();
+        let granted = login(&base0, "alice", "pw-hush", "mac-x", Some(0))
+            .await
+            .unwrap();
+        assert_eq!(granted.token, "tok-zero-5678");
+        server0.verify().await;
     }
 
     /// 已知失败面的专属中文映射（服务端 login 管道拒绝映射的镜像——四臂
@@ -315,7 +387,9 @@ mod tests {
                 .mount(&server)
                 .await;
             let base = reqwest::Url::parse(&server.uri()).unwrap();
-            let e = login(&base, "alice", "pw", "mac-x").await.unwrap_err();
+            let e = login(&base, "alice", "pw", "mac-x", None)
+                .await
+                .unwrap_err();
             let msg = e.to_string();
             assert!(
                 msg.contains(&status.to_string()),
@@ -340,7 +414,9 @@ mod tests {
             .mount(&server)
             .await;
         let base = reqwest::Url::parse(&server.uri()).unwrap();
-        let e = login(&base, "alice", "pw", "mac-x").await.unwrap_err();
+        let e = login(&base, "alice", "pw", "mac-x", None)
+            .await
+            .unwrap_err();
         let msg = e.to_string();
         assert!(msg.contains("500"), "透传状态码：{msg}");
         assert!(msg.contains("gate-500-boom-"), "响应体前缀透传：{msg}");
@@ -364,7 +440,9 @@ mod tests {
             l.local_addr().unwrap().port()
         };
         let base = reqwest::Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
-        let e = login(&base, "alice", "pw", "mac-x").await.unwrap_err();
+        let e = login(&base, "alice", "pw", "mac-x", None)
+            .await
+            .unwrap_err();
         let msg = format!("{e:#}");
         assert!(msg.contains("登录失败"), "{msg}");
         assert!(
@@ -412,7 +490,7 @@ mod tests {
         s.set("client", "server_url", "http://from-file:8420")
             .unwrap();
         s.save_to(&cfg).unwrap();
-        let line = login_and_store(&base, "alice", "pw", "mac-x", Some(&cfg)).unwrap();
+        let line = login_and_store(&base, "alice", "pw", "mac-x", None, Some(&cfg)).unwrap();
         assert_eq!(line, "login ok: alice label=mac-x token=****9abc");
         let back = Settings::load_from(&cfg).unwrap();
         assert_eq!(back.client.auth_token, "tok-store-9abc", "明文全量落盘");
@@ -423,7 +501,7 @@ mod tests {
 
         // 文件不存在（首登机器）：骨架起步，不要求先 config init
         let fresh = dir.path().join("fresh.toml");
-        let line = login_and_store(&base, "alice", "pw", "mac-x", Some(&fresh)).unwrap();
+        let line = login_and_store(&base, "alice", "pw", "mac-x", None, Some(&fresh)).unwrap();
         assert!(line.starts_with("login ok: alice label=mac-x token=****"));
         let back = Settings::load_from(&fresh).unwrap();
         assert_eq!(back.client.auth_token, "tok-store-9abc");
@@ -440,7 +518,7 @@ mod tests {
         let blocker = dir.path().join("blocker");
         std::fs::write(&blocker, "占位文件").unwrap();
         let bad = blocker.join("config.toml");
-        assert!(login_and_store(&base, "alice", "pw", "mac-x", Some(&bad)).is_err());
+        assert!(login_and_store(&base, "alice", "pw", "mac-x", None, Some(&bad)).is_err());
     }
 
     // ---- 真 serve 全链面（MockVerifier——非真 LDAP；真容器矩阵归 Task 9）----
@@ -495,7 +573,7 @@ mod tests {
 
         // 成功：确认行 + 落盘 + MockVerifier 收到的正是呈递凭证
         let cfg = cfg_dir.path().join("config.toml");
-        let line = login_and_store(&base, "alice", "pw-e2e", "mac-e2e", Some(&cfg)).unwrap();
+        let line = login_and_store(&base, "alice", "pw-e2e", "mac-e2e", None, Some(&cfg)).unwrap();
         let back = Settings::load_from(&cfg).unwrap();
         let tok = back.client.auth_token.clone();
         assert!(!tok.is_empty(), "JIT 建号应换发 token");
@@ -513,7 +591,7 @@ mod tests {
 
         // 401 臂：凭据错 → Err 含 401（退出码 1 面；config 不被覆写）
         verifier.script(Err(LdapError::InvalidCredentials));
-        let e = login_and_store(&base, "alice", "bad-pw", "mac-e2e", Some(&cfg)).unwrap_err();
+        let e = login_and_store(&base, "alice", "bad-pw", "mac-e2e", None, Some(&cfg)).unwrap_err();
         assert!(e.to_string().contains("401"), "{e}");
         assert_eq!(
             Settings::load_from(&cfg).unwrap().client.auth_token,
