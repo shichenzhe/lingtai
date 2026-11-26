@@ -3503,7 +3503,7 @@ async fn users_reset_token(
     }
     let token = crate::auth::generate_user_token();
     let hash = crate::auth::sha256_hex(&token);
-    if let Err(e) = st.lt.store.set_user_token_hash(&username, &hash).await {
+    if let Err(e) = st.lt.store.reset_user_token(&username, &hash).await {
         return error_response(e);
     }
     let actor = user_mgmt_actor(&auth, &headers);

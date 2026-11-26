@@ -406,8 +406,8 @@ async fn users_lifecycle_and_plaintext_never_stored() {
         "Set-Cookie 下发用户 token"
     );
 
-    // token 明文永不落库：直查 users 表——token_hash == sha256(token)，且
-    // 任何列都不含明文（整串/片段）
+    // token 明文永不落库：直查 user_tokens 表（M50 v16 起 hash 迁此）——
+    // token_hash == sha256(token)，且任何列都不含明文（整串/片段）
     let expect_hash = {
         use sha2::Digest as _;
         let d = sha2::Sha256::digest(tok_alice.as_bytes());
@@ -421,26 +421,38 @@ async fn users_lifecycle_and_plaintext_never_stored() {
         let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
         let (hash,): (String,) = conn
             .query_row(
-                "SELECT token_hash FROM users WHERE username = 'alice'",
+                "SELECT token_hash FROM user_tokens WHERE username = 'alice'",
                 [],
                 |r| Ok((r.get(0)?,)),
             )
             .unwrap();
         assert_eq!(hash, expect_hash, "库里只存 sha256(token) hex");
-        // 明文不出现：全表扫每行每列
+        // 明文不出现：令牌表全表扫每行每列（v16 起 hash 在 user_tokens，
+        // users 表已无 token_hash 列——列已删本身即更强保证）
         let mut stmt = conn
-            .prepare("SELECT username, token_hash FROM users")
+            .prepare("SELECT username, token_hash, label FROM user_tokens")
             .unwrap();
         let mut rows = stmt.query([]).unwrap();
         while let Some(r) = rows.next().unwrap() {
-            for i in 0..2 {
+            for i in 0..3 {
                 let v: String = r.get(i).unwrap();
                 assert!(
                     !v.contains(&tok_alice),
-                    "users 表任何列不得含 token 明文（列 {i} 命中）"
+                    "user_tokens 表任何列不得含 token 明文（列 {i} 命中）"
                 );
             }
         }
+        // users 表无 token_hash 列（v16 去列——PRAGMA 断言）
+        let mut stmt = conn.prepare("PRAGMA table_info(users)").unwrap();
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            !cols.contains(&"token_hash".to_string()),
+            "users 表已无 token_hash 列（v16）"
+        );
     }
 
     // reset：旧 token 401、新 token 可用；响应一次性返回新 token

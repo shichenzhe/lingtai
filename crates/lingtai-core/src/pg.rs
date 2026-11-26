@@ -40,8 +40,8 @@ use sqlx::{PgPool, Postgres, Row};
 use crate::backend::{
     AclRow, Edge, Entity, GenCacheRow, KnnFilter, NewEdge, ProjectTeamRow, Relation, ReplaceKind,
     Role, ScopeMetaRow, ScopeSel, ScopeView, StatsCounts, StoreBackend, TeamMemberRow, TimeRange,
-    TranscriptUpsert, UserRecord, VersionRow, Visibility, canonical_edge, ensure_acl_input,
-    ensure_edge_hops, ensure_edge_input, ensure_edge_scopes, ensure_entity_input,
+    TokenRecord, TranscriptUpsert, UserRecord, VersionRow, Visibility, canonical_edge,
+    ensure_acl_input, ensure_edge_hops, ensure_edge_input, ensure_edge_scopes, ensure_entity_input,
     ensure_handoff_input, ensure_relation_input, ensure_relation_scopes, ensure_scope_input,
     ensure_user_exists, normalize_entity_name, valid_username_shape,
 };
@@ -63,8 +63,11 @@ use crate::sqlite::{SnapshotRow, illegal_archived_msg, memory_snapshot_json, new
 /// 出现在查询内——原预留号位本合并兑现）；v14（M46，spec 2026-11-24
 /// 实体图谱）entities + entity_relations 两表（`current >= version`
 /// 链式判定序贯推进）；v15（M48，spec §1）team_members + scope_meta
-/// 两表（成员实体与共享 scope 档位，与 SQLite 同号同形）。
-pub const SCHEMA_VERSION: i64 = 15;
+/// 两表（成员实体与共享 scope 档位，与 SQLite 同号同形）；v16（M50，
+/// spec §2）user_tokens 多 token 表——users.token_hash 单列搬为首行
+/// （label='migrated'）后 DROP COLUMN（PG 索引随列自动回收），与 SQLite
+/// 同号同形（id 用 BIGSERIAL）。
+pub const SCHEMA_VERSION: i64 = 16;
 
 /// M20（R-M20-3）：serve 单写者守卫的 session advisory lock key。
 /// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用
@@ -408,6 +411,75 @@ const MIGRATE_V15: &[&str] = &[
     )",
 ];
 
+/// v16（M50，spec §2，与 SQLite `migrate_v16` 语义等价）：token 面外移
+/// user_tokens 多 token 表——id `BIGSERIAL`（与 SQLite `INTEGER PRIMARY
+/// KEY` 行为对齐：自增、吊销定向键）、username 外键、token_hash UNIQUE
+/// （sha256 hex，明文永不落库，R-M15-1 沿袭）、label 人读用途面、
+/// created_at TEXT RFC3339（行形状跨后端一致，v8 users 先例）。
+/// `idx_user_tokens_username` 吃认证 JOIN 与按用户吊销的 username 侧序。
+/// `IF NOT EXISTS` 幂等。
+const MIGRATE_V16_DDL: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS user_tokens (
+      id         BIGSERIAL PRIMARY KEY,
+      username   TEXT NOT NULL REFERENCES users(username),
+      token_hash TEXT NOT NULL UNIQUE,
+      label      TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_user_tokens_username ON user_tokens(username)",
+];
+
+/// v16 数据搬运步：users.token_hash 单列搬为 user_tokens 首行
+/// （label='migrated'，created_at 沿用 users 行值）+ users 去列（PG 的
+/// DROP COLUMN 自动回收列上索引/约束——含 v8 的 UNIQUE，无需先 DROP
+/// INDEX；与 SQLite 的重建表路线语义等价）。**带态语句**：仅
+/// [`migrate_v16_stmts`] 探针判定 users.token_hash 在场时纳入。
+const MIGRATE_V16_DATA: &[&str] = &[
+    "INSERT INTO user_tokens (username, token_hash, label, created_at)
+     SELECT username, token_hash, 'migrated', created_at FROM users WHERE token_hash IS NOT NULL",
+    "ALTER TABLE users DROP COLUMN token_hash",
+];
+
+/// v16 语句集（探针裁剪版——迁移链步与自愈重放共用，SQLite
+/// [`migrate_v16`] 的 `column_exists` 守卫同工）：幂等 DDL 恒入；数据
+/// 搬运步仅当 users.token_hash 在场（真 ≤v15 库）——列已删的重放面
+/// （版本账回退用例把 ledger 抹回 <16 后重跑链；或 v16 已应用后的自愈
+/// 重放）跳过，裸 SELECT 会炸且数据已搬过（令牌行不恢复，M10-TA4
+/// 教义）；users 表缺席时前置 MIGRATE_V8 重放（CREATE TABLE 的 FK 目标
+/// 必须在场——v8 自愈在链后此际未及补建；空表 0 行搬运，token_hash
+/// 列由 DROP COLUMN 收走，收敛回 v16 形态）。
+async fn migrate_v16_stmts(pool: &PgPool) -> anyhow::Result<Vec<String>> {
+    let users_present: Option<String> = sqlx::query("SELECT to_regclass('users')::text")
+        .fetch_one(pool)
+        .await
+        .context("check users presence (v16)")?
+        .try_get(0)
+        .context("check users presence (v16)")?;
+    let mut stmts: Vec<String> = MIGRATE_V16_DDL.iter().map(|s| (*s).to_string()).collect();
+    let users_present = users_present.is_some();
+    if !users_present {
+        stmts.insert(0, MIGRATE_V8.to_string());
+    }
+    if users_present {
+        let has_col: Option<String> = sqlx::query(
+            "SELECT attname FROM pg_attribute \
+             WHERE attrelid = 'users'::regclass AND attname = 'token_hash' \
+               AND attnum > 0 AND NOT attisdropped",
+        )
+        .fetch_optional(pool)
+        .await
+        .context("check users.token_hash presence (v16)")?
+        .map(|r| r.try_get(0))
+        .transpose()
+        .context("check users.token_hash presence (v16)")?;
+        if has_col.is_none() {
+            return Ok(stmts);
+        }
+    }
+    stmts.extend(MIGRATE_V16_DATA.iter().map(|s| (*s).to_string()));
+    Ok(stmts)
+}
+
 /// 迁移步列表：`(版本, 语句集)`，按序逐版套用；每版一个事务
 /// （DDL + INSERT INTO schema_migrations 同事务，中途崩溃可安全重跑）。
 /// v9 语句集随 BM25 模式分叉（tantivy 逃生舱空集但仍记账，R-M16-1）；
@@ -415,7 +487,9 @@ const MIGRATE_V15: &[&str] = &[
 /// ——与 SQLite 同号同构；v12（M44）project_team——与 SQLite 同号同形；
 /// v13（M46）handoffs——与 SQLite 同号同形；v14（M46）实体图谱两表
 /// ——与 SQLite 同号同构；v15（M48）team_members + scope_meta——
-/// 与 SQLite 同号同形。
+/// 与 SQLite 同号同形。v16（M50）user_tokens **不在本表**：带态语句集
+/// （数据搬运按 users.token_hash 探针裁剪），由 [`migrate_v16_stmts`]
+/// 在链后专段执行（同每版一事务 + 记账纪律）。
 fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
     let collect = |stmts: &[&str]| stmts.iter().map(|s| (*s).to_string()).collect();
     // v10 = 列步 + 索引步（常量拆分供自愈按列探针裁剪复用，同版整跑）
@@ -776,13 +850,16 @@ impl PgStore {
     /// 全量与 relations_from_entities 的去重断言会被污染）。M48：
     /// team_members / scope_meta 入列（成员与档位行同属测试数据——不清
     /// 会跨用例残留，list_team_members/list_scope_meta 的全量断言会被
-    /// 污染）。
+    /// 污染）。M50：user_tokens 入列（令牌行同属测试数据——不清会跨
+    /// 用例残留，list_tokens 的全量与 UNIQUE 兜底断言会被污染；
+    /// RESTART IDENTITY 同步归零 BIGSERIAL，issue_token 的 id 升序断言
+    /// 不被上轮残号顶偏）。
     #[cfg(test)]
     pub(crate) async fn truncate_for_test(&self) -> anyhow::Result<()> {
         sqlx::query(
             "TRUNCATE memories, memory_versions, transcripts, events, dream_state, \
              memory_vectors, scope_acl, gen_cache, users, memory_edges, project_team, \
-             handoffs, entities, entity_relations, team_members, scope_meta \
+             handoffs, entities, entity_relations, team_members, scope_meta, user_tokens \
              RESTART IDENTITY CASCADE",
         )
         .execute(&self.pool)
@@ -975,6 +1052,67 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
         tx.commit()
             .await
             .with_context(|| format!("commit migration v{version}"))?;
+    }
+    // M50（spec §2）：v16——token 面外移 user_tokens 多 token 表（带态
+    // 语句集，故在链后专段执行；每版一事务 + 记账纪律与上方链同）。
+    // 触发面三合一：① 正向链步（current < 16：真 ≤v15 库全量搬运去列，
+    // 旧 token 迁移无感）；② 自愈——表缺失（DROP 后重启，令牌行不恢复
+    // ——凭证数据自证不能，重发即恢复，M10-TA4 教义）；③ 自愈——users
+    // 仍带 token_hash 列（v8 自愈重放 MIGRATE_V8 建出的 v8 形态 / 版本账
+    // 回退用例的残态）→ 搬运收敛回 v16 形态。语句集按 [`migrate_v16_stmts`]
+    // 探针裁剪（列已删的重放面跳过数据步，只跑幂等 DDL）。
+    {
+        let tokens_missing: Option<String> = sqlx::query("SELECT to_regclass('user_tokens')::text")
+            .fetch_one(pool)
+            .await
+            .context("check user_tokens presence (v16)")?
+            .try_get(0)
+            .context("check user_tokens presence (v16)")?;
+        let users_present: Option<String> = sqlx::query("SELECT to_regclass('users')::text")
+            .fetch_one(pool)
+            .await
+            .context("check users presence (v16)")?
+            .try_get(0)
+            .context("check users presence (v16)")?;
+        let users_v15_shape: Option<String> = sqlx::query(
+            "SELECT attname FROM pg_attribute \
+             WHERE attrelid = 'users'::regclass AND attname = 'token_hash' \
+               AND attnum > 0 AND NOT attisdropped",
+        )
+        .fetch_optional(pool)
+        .await
+        .context("check users.token_hash presence (v16)")?
+        .map(|r| r.try_get(0))
+        .transpose()
+        .context("check users.token_hash presence (v16)")?;
+        if current < 16
+            || tokens_missing.is_none()
+            || users_present.is_none()
+            || users_v15_shape.is_some()
+        {
+            if current >= 16 {
+                tracing::info!(
+                    "user_tokens 表缺失或 users 带 token_hash 列（schema_migrations \
+                     已记 v16）：自愈重放 v16 收敛形态，既有令牌不恢复、重发即恢复（M50）"
+                );
+            }
+            let stmts = migrate_v16_stmts(pool).await?;
+            let mut tx = pool.begin().await.context("begin tx for migration v16")?;
+            for stmt in &stmts {
+                sqlx::query(stmt)
+                    .execute(&mut *tx)
+                    .await
+                    .context("apply migration v16 (user_tokens)")?;
+            }
+            sqlx::query(
+                "INSERT INTO schema_migrations (version) VALUES (16) \
+                 ON CONFLICT (version) DO NOTHING",
+            )
+            .execute(&mut *tx)
+            .await
+            .context("record migration v16")?;
+            tx.commit().await.context("commit migration v16")?;
+        }
     }
     // M4-A1 向量表自愈（M3 终审 Minor-1）：`schema_migrations` 已记 v4/v5 但
     // `memory_vectors` 缺失（README「换模型重建向量表」路径 DROP 表后重启）
@@ -1308,6 +1446,8 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
                 .context("commit self-heal recreate v15 tables")?;
         }
     }
+    // （M50 user_tokens 的表缺失 / users v15 形态自愈在链后 v16 专段
+    // 统一收口——见上方 migrate_v16_stmts 注释，不在此重复。）
     // M16（spec §12.12-5）自愈教义扩展：pg_search 模式 connect 时校验
     // `idx_memories_bm25` 存在（pg_indexes），缺失即 `CREATE INDEX IF NOT
     // EXISTS` 重建——索引为 BM25 通道硬依赖（缺失会使 bm25_search 全部
@@ -1360,6 +1500,17 @@ impl PgStore {
             is_admin: r.try_get(1).context("decode user is_admin")?,
             created_at: r.try_get(2).context("decode user created_at")?,
             disabled_at: r.try_get(3).context("decode user disabled_at")?,
+        })
+    }
+
+    /// user_tokens 行 → [`TokenRecord`]（M50；列序与 [`PgStore`] 的
+    /// list_tokens 一致，RFC3339 TEXT 直读；不含 token_hash——凭证机密
+    /// 面不出 DAO）。
+    fn row_to_token(r: &sqlx::postgres::PgRow) -> anyhow::Result<TokenRecord> {
+        Ok(TokenRecord {
+            id: r.try_get(0).context("decode token id")?,
+            label: r.try_get(1).context("decode token label")?,
+            created_at: r.try_get(2).context("decode token created_at")?,
         })
     }
 
@@ -2283,16 +2434,20 @@ impl StoreBackend for PgStore {
     }
 
     // ---- M15（spec §12.11-3）：users DAO（与 SQLite 同形同口径） ----
+    // ---- M50（spec §2，v16）：token 面迁 user_tokens，多 token DAO ----
 
-    /// token_hash 等值查（认证路径）：`disabled_at IS NULL` 过滤——禁用即
-    /// 凭证失效；未命中（含禁用行）→ None。
+    /// token_hash 等值查（认证路径，v16 起改 JOIN）：`user_tokens` 等值命中
+    /// 后 JOIN `users` 取身份，`disabled_at IS NULL` 过滤——禁用即该用户
+    /// **全部** token 齐失效（多 token 下语义自然升级）；未命中（含禁用
+    /// 行）→ None。
     async fn find_user_by_token_hash(
         &self,
         token_hash: &str,
     ) -> anyhow::Result<Option<UserRecord>> {
         let row = sqlx::query(
-            "SELECT username, is_admin, created_at, disabled_at FROM users
-             WHERE token_hash = $1 AND disabled_at IS NULL",
+            "SELECT u.username, u.is_admin, u.created_at, u.disabled_at
+               FROM user_tokens t JOIN users u ON u.username = t.username
+              WHERE t.token_hash = $1 AND u.disabled_at IS NULL",
         )
         .bind(token_hash)
         .fetch_optional(&self.pool)
@@ -2326,41 +2481,178 @@ impl StoreBackend for PgStore {
         rows.iter().map(Self::row_to_user).collect()
     }
 
-    /// 建用户（username 主键 / token_hash 唯一索引兜底——重复由调用方
-    /// 前置 get_user 判 409，库级约束为并发兜底）。
+    /// 建用户 + 首枚令牌（v16 起 token 面在 user_tokens；单事务原子——
+    /// 令牌 INSERT 撞 UNIQUE 时 users 行一并回滚）；username 主键 /
+    /// token_hash 唯一索引兜底——重复由调用方前置 get_user 判 409，库级
+    /// 约束为并发兜底。首枚 label="created"（区分迁移 "migrated" 与
+    /// reset 行）。
     async fn create_user(
         &self,
         username: &str,
         token_hash: &str,
         is_admin: bool,
     ) -> anyhow::Result<()> {
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("begin tx for create user")?;
         sqlx::query(
-            "INSERT INTO users (username, token_hash, is_admin, created_at, disabled_at)
-             VALUES ($1, $2, $3, $4, NULL)",
+            "INSERT INTO users (username, is_admin, created_at, disabled_at)
+             VALUES ($1, $2, $3, NULL)",
+        )
+        .bind(username)
+        .bind(is_admin)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .context("insert user")?;
+        sqlx::query(
+            "INSERT INTO user_tokens (username, token_hash, label, created_at)
+             VALUES ($1, $2, 'created', $3)",
         )
         .bind(username)
         .bind(token_hash)
-        .bind(is_admin)
-        .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
-        .execute(&self.pool)
+        .bind(&now)
+        .execute(&mut *tx)
         .await
-        .context("insert user")?;
+        .context("insert first user token")?;
+        tx.commit().await.context("commit create user")?;
         Ok(())
     }
 
-    /// 重置 token hash（旧凭证即失效）；用户不存在 → NotFound（404）。
-    async fn set_user_token_hash(&self, username: &str, token_hash: &str) -> anyhow::Result<()> {
-        let res = sqlx::query("UPDATE users SET token_hash = $2 WHERE username = $1")
+    /// 签发一枚令牌（M50）：hash 入 user_tokens（明文永不落库）；用户不
+    /// 存在 → NotFound（同事务先判）。返回新行 id（RETURNING）。
+    async fn issue_token(
+        &self,
+        username: &str,
+        token_hash: &str,
+        label: &str,
+    ) -> anyhow::Result<i64> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("begin tx for issue token")?;
+        let n: i64 = sqlx::query("SELECT COUNT(*) FROM users WHERE username = $1")
             .bind(username)
-            .bind(token_hash)
+            .fetch_one(&mut *tx)
+            .await
+            .context("check user exists for issue token")?
+            .try_get(0)
+            .context("check user exists for issue token")?;
+        ensure_user_exists(n as usize, username)?;
+        let id: i64 = sqlx::query(
+            "INSERT INTO user_tokens (username, token_hash, label, created_at)
+             VALUES ($1, $2, $3, $4) RETURNING id",
+        )
+        .bind(username)
+        .bind(token_hash)
+        .bind(label)
+        .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+        .fetch_one(&mut *tx)
+        .await
+        .context("insert user token")?
+        .try_get(0)
+        .context("decode user token id")?;
+        tx.commit().await.context("commit issue token")?;
+        Ok(id)
+    }
+
+    /// 用户令牌列表：id 升序（= 签发序，两后端同形）；用户不存在 → 空集
+    /// （404 归调用方前置 get_user）。
+    async fn list_tokens(&self, username: &str) -> anyhow::Result<Vec<TokenRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, label, created_at FROM user_tokens WHERE username = $1 ORDER BY id ASC",
+        )
+        .bind(username)
+        .fetch_all(&self.pool)
+        .await
+        .context("list user tokens")?;
+        rows.iter().map(Self::row_to_token).collect()
+    }
+
+    /// 吊销一枚令牌：username 定域（不可跨用户吊销）；返回删除行数
+    /// （幂等：行不存在 → 0）。
+    async fn revoke_token(&self, username: &str, id: i64) -> anyhow::Result<u64> {
+        let res = sqlx::query("DELETE FROM user_tokens WHERE username = $1 AND id = $2")
+            .bind(username)
+            .bind(id)
             .execute(&self.pool)
             .await
-            .context("set user token hash")?;
-        ensure_user_exists(res.rows_affected() as usize, username)
+            .context("revoke user token")?;
+        Ok(res.rows_affected())
+    }
+
+    /// 吊销用户全部令牌：返回删除行数（无令牌 → 0）。
+    async fn revoke_all_tokens(&self, username: &str) -> anyhow::Result<u64> {
+        let res = sqlx::query("DELETE FROM user_tokens WHERE username = $1")
+            .bind(username)
+            .execute(&self.pool)
+            .await
+            .context("revoke all user tokens")?;
+        Ok(res.rows_affected())
+    }
+
+    /// 重置 token（M50，R-M50-I2 替代 v15 单列 set_user_token_hash）：吊销
+    /// 全部旧令牌 + 同事务签发一枚 label="reset" 新令牌（「重置 = 核弹」
+    /// 心智在多 token 下保持）；用户不存在 → NotFound（404）。
+    async fn reset_user_token(&self, username: &str, token_hash: &str) -> anyhow::Result<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("begin tx for reset user token")?;
+        let n: i64 = sqlx::query("SELECT COUNT(*) FROM users WHERE username = $1")
+            .bind(username)
+            .fetch_one(&mut *tx)
+            .await
+            .context("check user exists for reset token")?
+            .try_get(0)
+            .context("check user exists for reset token")?;
+        ensure_user_exists(n as usize, username)?;
+        sqlx::query("DELETE FROM user_tokens WHERE username = $1")
+            .bind(username)
+            .execute(&mut *tx)
+            .await
+            .context("revoke all user tokens (reset)")?;
+        sqlx::query(
+            "INSERT INTO user_tokens (username, token_hash, label, created_at)
+             VALUES ($1, $2, 'reset', $3)",
+        )
+        .bind(username)
+        .bind(token_hash)
+        .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+        .execute(&mut *tx)
+        .await
+        .context("insert reset user token")?;
+        tx.commit().await.context("commit reset user token")?;
+        Ok(())
+    }
+
+    /// 升降超管位（M50）：单语句条件 UPDATE——降级需存在**其他**超管行
+    /// （最后超管锁死，R-M15-4 同族；判定与写入同语句，rows_affected 判
+    /// 定，[`PgStore::disable_user_guard_last_admin`] 同房式）；返回是否
+    /// 生效（false = 锁死拒绝或行不存在——调用方以前置 get_user 区分
+    /// 404 与 409）；升级恒放行。
+    async fn set_user_admin(&self, username: &str, is_admin: bool) -> anyhow::Result<bool> {
+        let res = sqlx::query(
+            "UPDATE users SET is_admin = $2 WHERE username = $1
+             AND ($2 OR (SELECT COUNT(*) FROM users WHERE is_admin AND username <> $1) > 0)",
+        )
+        .bind(username)
+        .bind(is_admin)
+        .execute(&self.pool)
+        .await
+        .context("set user admin guarded by last-admin lock")?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// 软禁用（true 落当前时间戳）/ 启用（false 置 NULL——Option 绑定）；
-    /// 用户不存在 → NotFound。最后超管锁死保护在 serve 层前置判定（R-M15-4）。
+    /// 用户不存在 → NotFound。禁用即该用户全部 token 齐失效（认证 JOIN
+    /// 过滤，v16 语义自然升级）。最后超管锁死保护在 serve 层前置判定
+    /// （R-M15-4）。
     async fn set_user_disabled(&self, username: &str, disabled: bool) -> anyhow::Result<()> {
         let ts = disabled.then(|| Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true));
         let res = sqlx::query("UPDATE users SET disabled_at = $2 WHERE username = $1")
@@ -2372,14 +2664,20 @@ impl StoreBackend for PgStore {
         ensure_user_exists(res.rows_affected() as usize, username)
     }
 
-    /// 物理删用户行 + 级联清理 scope_acl 同名 user 行（单事务原子）；
-    /// 返回 users 行删除数（0 = 不存在 → 调用方转 NotFound）。
+    /// 物理删用户行 + 级联清理 user_tokens / scope_acl 同名行（单事务
+    /// 原子；令牌行先行——FK 顺序保证）；返回 users 行删除数（0 = 不存在
+    /// → 调用方转 NotFound）。
     async fn delete_user_cascade(&self, username: &str) -> anyhow::Result<u64> {
         let mut tx = self
             .pool
             .begin()
             .await
             .context("begin tx for delete user cascade")?;
+        sqlx::query("DELETE FROM user_tokens WHERE username = $1")
+            .bind(username)
+            .execute(&mut *tx)
+            .await
+            .context("cascade delete user_tokens rows for user")?;
         sqlx::query("DELETE FROM scope_acl WHERE \"user\" = $1")
             .bind(username)
             .execute(&mut *tx)
@@ -2421,33 +2719,53 @@ impl StoreBackend for PgStore {
         Ok(res.rows_affected() > 0)
     }
 
-    /// 锁死保护版级联删除：条件 DELETE + 同事务 scope_acl 级联清理。
+    /// 锁死保护版级联删除（R-M15-4；v16 起形态调整）：`FOR UPDATE` 行锁
+    /// 前置判定 guard（行不存在 → false；锁死拒绝 → false）——v16 起
+    /// user_tokens FK 要求**子行先行**（先删 users 行会被外键拒绝），
+    /// 单语句条件删除不可行；行锁串行化同目标并发，跨行计数窗与
+    /// disable 版同性质（trait 文档）。通过后同事务子行清理 + users 删。
     async fn delete_user_cascade_guard_last_admin(&self, username: &str) -> anyhow::Result<bool> {
         let mut tx = self
             .pool
             .begin()
             .await
             .context("begin tx for guarded delete user cascade")?;
-        let res = sqlx::query(
-            "DELETE FROM users WHERE username = $1
-             AND (NOT is_admin OR (SELECT COUNT(*) FROM users WHERE is_admin) > 1)",
+        let ok: Option<bool> = sqlx::query(
+            "SELECT (NOT is_admin OR (SELECT COUNT(*) FROM users WHERE is_admin) > 1)
+               FROM users WHERE username = $1 FOR UPDATE",
         )
         .bind(username)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
-        .context("delete user guarded by last-admin lock")?;
-        let deleted = res.rows_affected() > 0;
-        if deleted {
-            sqlx::query("DELETE FROM scope_acl WHERE \"user\" = $1")
-                .bind(username)
-                .execute(&mut *tx)
+        .context("lock user row for guarded delete user cascade")?
+        .map(|r| r.try_get(0))
+        .transpose()
+        .context("lock user row for guarded delete user cascade")?;
+        if !matches!(ok, Some(true)) {
+            tx.commit()
                 .await
-                .context("cascade delete scope_acl rows for user")?;
+                .context("commit guarded delete user cascade (no-op)")?;
+            return Ok(false);
         }
+        sqlx::query("DELETE FROM user_tokens WHERE username = $1")
+            .bind(username)
+            .execute(&mut *tx)
+            .await
+            .context("cascade delete user_tokens rows for user")?;
+        sqlx::query("DELETE FROM scope_acl WHERE \"user\" = $1")
+            .bind(username)
+            .execute(&mut *tx)
+            .await
+            .context("cascade delete scope_acl rows for user")?;
+        sqlx::query("DELETE FROM users WHERE username = $1")
+            .bind(username)
+            .execute(&mut *tx)
+            .await
+            .context("delete user guarded by last-admin lock")?;
         tx.commit()
             .await
             .context("commit guarded delete user cascade")?;
-        Ok(deleted)
+        Ok(true)
     }
 
     // ---- M21（spec §12.17，R-M21-1/5/6）：memory_edges DAO（trait 面
@@ -6893,10 +7211,9 @@ mod dual_tests {
                 "[{name}] enable 恢复认证"
             );
 
-            // reset：旧 hash 未命中、新 hash 命中（旧 token 即失效）
-            b.set_user_token_hash("alice", "hash-alice-2")
-                .await
-                .unwrap();
+            // reset：旧 hash 未命中、新 hash 命中（旧 token 即失效——M50 起
+            // reset_user_token 吊销全部旧令牌 + 签发 label="reset" 新行）
+            b.reset_user_token("alice", "hash-alice-2").await.unwrap();
             assert!(
                 b.find_user_by_token_hash("hash-alice")
                     .await
@@ -6914,7 +7231,7 @@ mod dual_tests {
 
             // 缺用户：UPDATE → NotFound（两后端同口径，REST 404）
             for err in [
-                b.set_user_token_hash("ghost", "h").await.unwrap_err(),
+                b.reset_user_token("ghost", "h").await.unwrap_err(),
                 b.set_user_disabled("ghost", true).await.unwrap_err(),
             ] {
                 assert!(
@@ -7038,6 +7355,288 @@ mod dual_tests {
                 "[{name}] 同名 ACL 行级联清理"
             );
         }
+    }
+
+    // ---- M50（spec §2，v16）：user_tokens 多 token DAO 双后端等价 ----
+
+    /// user_tokens DAO 双后端等价：issue/list（id 升序 = 签发序）/revoke
+    /// （幂等、username 定域、互不踢）/reset（核弹 + label "reset"）/
+    /// set_user_admin（锁死单语句条件判定）/disable 全 token 齐失效/
+    /// delete 级联清令牌行；`TokenRecord` 无 hash 字段（编译期锁——
+    /// 与 sqlite 单测逐断言同口径）。
+    #[tokio::test]
+    async fn user_tokens_dao_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            // issue/list/revoke 往返 + 多 token 并存
+            b.create_user("alice", "hash-created", false).await.unwrap();
+            assert!(
+                matches!(
+                    b.issue_token("ghost", "hash-x", "a")
+                        .await
+                        .unwrap_err()
+                        .downcast_ref::<CoreError>(),
+                    Some(CoreError::NotFound(_))
+                ),
+                "[{name}] 缺用户签发应 NotFound"
+            );
+            let id1 = b.issue_token("alice", "hash-a", "a").await.unwrap();
+            let id2 = b.issue_token("alice", "hash-b", "b").await.unwrap();
+            assert!(id2 > id1, "[{name}] 自增 id（升序 = 签发序）");
+            let toks = b.list_tokens("alice").await.unwrap();
+            assert_eq!(
+                toks.iter().map(|t| t.label.as_str()).collect::<Vec<_>>(),
+                vec!["created", "a", "b"],
+                "[{name}] 建号首枚 + 两枚追加，id 升序"
+            );
+            for hh in ["hash-created", "hash-a", "hash-b"] {
+                assert_eq!(
+                    b.find_user_by_token_hash(hh)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .username,
+                    "alice",
+                    "[{name}] 多 token 并存认证各自命中（{hh}）"
+                );
+            }
+            assert_eq!(b.revoke_token("alice", id1).await.unwrap(), 1, "[{name}]");
+            assert!(
+                b.find_user_by_token_hash("hash-a").await.unwrap().is_none(),
+                "[{name}] 吊销即失效"
+            );
+            assert!(
+                b.find_user_by_token_hash("hash-b").await.unwrap().is_some(),
+                "[{name}] 另一枚照常（互不踢）"
+            );
+            assert_eq!(
+                b.revoke_token("alice", id1).await.unwrap(),
+                0,
+                "[{name}] 幂等 0"
+            );
+            b.create_user("bob", "hash-bob", false).await.unwrap();
+            assert_eq!(
+                b.revoke_token("bob", id2).await.unwrap(),
+                0,
+                "[{name}] 跨用户吊销定向拒绝"
+            );
+            assert!(
+                b.find_user_by_token_hash("hash-b").await.unwrap().is_some(),
+                "[{name}]"
+            );
+
+            // reset 核弹：旧令牌全失效、新 hash 生效、单行 label "reset"
+            b.reset_user_token("alice", "hash-new").await.unwrap();
+            for hh in ["hash-created", "hash-b"] {
+                assert!(
+                    b.find_user_by_token_hash(hh).await.unwrap().is_none(),
+                    "[{name}] reset 后旧 token 全失效（{hh}）"
+                );
+            }
+            assert_eq!(
+                b.find_user_by_token_hash("hash-new")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .username,
+                "alice",
+                "[{name}] 新 hash 生效"
+            );
+            let toks = b.list_tokens("alice").await.unwrap();
+            assert_eq!(toks.len(), 1, "[{name}] reset 后单行");
+            assert_eq!(toks[0].label, "reset", "[{name}]");
+            assert!(
+                matches!(
+                    b.reset_user_token("ghost", "h")
+                        .await
+                        .unwrap_err()
+                        .downcast_ref::<CoreError>(),
+                    Some(CoreError::NotFound(_))
+                ),
+                "[{name}] 缺用户 reset 应 NotFound"
+            );
+            assert!(
+                b.issue_token("alice", "hash-bob", "dup").await.is_err(),
+                "[{name}] token_hash UNIQUE 拒绝重复"
+            );
+
+            // set_user_admin：唯一超管降级锁死 / 二号在账放行 / 升级恒放行
+            b.create_user("root", "hash-root", true).await.unwrap();
+            assert!(
+                !b.set_user_admin("root", false).await.unwrap(),
+                "[{name}] 唯一超管降级被锁"
+            );
+            assert!(
+                b.find_user_by_token_hash("hash-root")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_admin,
+                "[{name}] 拒绝即无副作用"
+            );
+            b.create_user("root2", "hash-root2", true).await.unwrap();
+            assert!(
+                b.set_user_admin("root", false).await.unwrap(),
+                "[{name}] 二号在账，降 root 放行"
+            );
+            assert!(
+                !b.find_user_by_token_hash("hash-root")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_admin,
+                "[{name}] 降级生效（认证查询即见）"
+            );
+            assert!(
+                b.set_user_admin("alice", true).await.unwrap(),
+                "[{name}] 升级恒放行"
+            );
+            assert!(
+                b.find_user_by_token_hash("hash-new")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_admin,
+                "[{name}]"
+            );
+            assert!(
+                !b.set_user_admin("ghost", true).await.unwrap(),
+                "[{name}] 缺行 0 行（false）"
+            );
+
+            // disable：该用户全部 token 齐失效（认证 JOIN 过滤）；行保留
+            b.issue_token("alice", "hash-a2", "a").await.unwrap();
+            b.set_user_disabled("alice", true).await.unwrap();
+            for hh in ["hash-new", "hash-a2"] {
+                assert!(
+                    b.find_user_by_token_hash(hh).await.unwrap().is_none(),
+                    "[{name}] 禁用即全部 token 失效（{hh}）"
+                );
+            }
+            assert_eq!(
+                b.list_tokens("alice").await.unwrap().len(),
+                2,
+                "[{name}] 令牌行保留（失效在认证面）"
+            );
+
+            // delete_user_cascade：user_tokens 行随删
+            assert_eq!(b.delete_user_cascade("alice").await.unwrap(), 1, "[{name}]");
+            assert!(
+                b.list_tokens("alice").await.unwrap().is_empty(),
+                "[{name}] 级联清理令牌行"
+            );
+            assert!(
+                b.get_user("alice").await.unwrap().is_none(),
+                "[{name}] 物理删"
+            );
+        }
+    }
+
+    /// v15→v16 迁移无感（PG 臂，`LINGTAI_TEST_PG_DSN` 门控）：把共享测试库
+    /// 手术回 v15 形态（补回 users.token_hash 可空列、DROP user_tokens、
+    /// 抹掉版本账 16 行——正向链重入安全）后插 legacy 行，
+    /// `PgStore::connect` 触发 v16 → 旧 token 照常认证（label="migrated"）；
+    /// users.token_hash 列已删（pg_attribute 断言）；升级后签发/吊销照常；
+    /// 收尾级联删 legacy 行不污染后续用例。
+    #[tokio::test]
+    async fn user_tokens_migration_v15_to_v16_pg() {
+        let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，user_tokens v16 迁移 PG 用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        // 手术连接（不取 M20 守卫——只做 DDL 手术；与正式 connect 串行于
+        // PG_GUARD 之下，无并发面）
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&dsn)
+            .await
+            .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
+        // ① 回 v15 结构：user_tokens 可不存在（首次跑）/ 在场（重跑），
+        // 版本账抹 16 后由正向链重放
+        sqlx::query("DROP TABLE IF EXISTS user_tokens")
+            .execute(&pool)
+            .await
+            .expect("drop user_tokens for v15 shape");
+        let has_token_hash: Option<String> = sqlx::query(
+            "SELECT attname FROM pg_attribute \
+             WHERE attrelid = 'users'::regclass AND attname = 'token_hash' \
+               AND attnum > 0 AND NOT attisdropped",
+        )
+        .fetch_optional(&pool)
+        .await
+        .expect("check users.token_hash presence")
+        .map(|r| r.try_get(0))
+        .transpose()
+        .expect("check users.token_hash presence");
+        if has_token_hash.is_none() {
+            sqlx::query("ALTER TABLE users ADD COLUMN token_hash TEXT")
+                .execute(&pool)
+                .await
+                .expect("re-add users.token_hash for v15 shape");
+        }
+        sqlx::query("DELETE FROM schema_migrations WHERE version >= 16")
+            .execute(&pool)
+            .await
+            .expect("roll back schema_migrations to v15");
+        // ② v15 形态数据：单 token_hash 列的一行（重跑先清残留）
+        sqlx::query("DELETE FROM users WHERE username = 'legacy'")
+            .execute(&pool)
+            .await
+            .expect("clean legacy row from previous run");
+        sqlx::query(
+            "INSERT INTO users (username, token_hash, is_admin, created_at, disabled_at)
+             VALUES ('legacy', 'hash-legacy', false, '2026-01-01T00:00:00Z', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert v15-shape legacy user");
+        pool.close().await;
+
+        // ③ connect 触发 v16（版本账 15 → 正向链推进 16：DDL + 搬运 + 去列）
+        let store = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .expect("connect 应推进 v16 迁移");
+        let u = store
+            .find_user_by_token_hash("hash-legacy")
+            .await
+            .unwrap()
+            .expect("旧 token 迁移后照常认证（无感）");
+        assert_eq!(u.username, "legacy");
+        assert!(!u.is_admin);
+        let toks = store.list_tokens("legacy").await.unwrap();
+        assert_eq!(toks.len(), 1, "单列搬为首行");
+        assert_eq!(toks[0].label, "migrated", "迁移行 label 固定形态");
+        // users.token_hash 列已删（pg_attribute 断言——PRAGMA table_info 的
+        // PG 对应面）
+        let gone: Option<String> = sqlx::query(
+            "SELECT attname FROM pg_attribute \
+             WHERE attrelid = 'users'::regclass AND attname = 'token_hash' \
+               AND attnum > 0 AND NOT attisdropped",
+        )
+        .fetch_optional(&store.pool)
+        .await
+        .expect("check users.token_hash dropped")
+        .map(|r| r.try_get(0))
+        .transpose()
+        .expect("check users.token_hash dropped");
+        assert!(gone.is_none(), "users 已无 token_hash 列");
+        // 升级后签发/吊销照常
+        let id = store.issue_token("legacy", "hash-new", "a").await.unwrap();
+        assert_eq!(store.revoke_token("legacy", id).await.unwrap(), 1);
+        assert!(
+            store
+                .find_user_by_token_hash("hash-legacy")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // 收尾：清 legacy 行（令牌行级联同删），不污染后续用例
+        assert_eq!(
+            store.delete_user_cascade("legacy").await.unwrap(),
+            1,
+            "收尾清理 legacy"
+        );
     }
 
     // ---- M21（spec §12.17）：memory_edges 三法双后端等价（迁移 v11 +
@@ -9365,7 +9964,7 @@ mod dual_tests {
     // ---- PG 独有：迁移双轨 / 维度 / pg_dump 恢复 ----
 
     /// schema_migrations 双轨等价：空库（drop schema 模拟）connect 建全链
-    /// v1..v15 并逐版记账；重连幂等（版本不重跑、数据不动）。
+    /// v1..v16 并逐版记账；重连幂等（版本不重跑、数据不动）。
     #[tokio::test]
     async fn pg_migrates_fresh_schema_and_reconnect_idempotent() {
         let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
@@ -9387,7 +9986,7 @@ mod dual_tests {
         }
         let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
             .await
-            .expect("空库 connect 应建全链 v1..v15（v14 = 实体图谱两表，M46；v15 = team_members + scope_meta，M48）");
+            .expect("空库 connect 应建全链 v1..v16（v15 = team_members + scope_meta，M48；v16 = user_tokens 多 token 表，M50）");
         let versions: Vec<i64> =
             sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&s.pool)
@@ -9398,13 +9997,13 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
             "逐版记账（v7 = gen_cache；v8 = users；v9 = pg_search 索引——\
              tantivy 逃生舱跳过 DDL 但照记 9，R-M16-1；v10 = transcripts \
              owner 列，M18；v11 = memory_edges 边表，M21；v12 = project_team \
              归属表，M44；v13 = handoffs 交接单表，M46-handoff（2026-11-24 \
              合并落地）；v14 = 实体图谱两表，M46；v15 = team_members + \
-             scope_meta，M48）"
+             scope_meta，M48；v16 = user_tokens 多 token 表，M50）"
         );
         let m = s.add_memory(&nm("全链迁移后的首条记忆")).await.unwrap();
         s.upsert_vector(&m.id, 2, &[0.99, 0.1]).await.unwrap();
@@ -10164,9 +10763,9 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-            "自愈不得改写版本账（v14 = 实体图谱两表，M46；v15 = team_members \
-             + scope_meta，M48）"
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
+             user_tokens 多 token 表，M50）"
         );
     }
 
@@ -10229,9 +10828,9 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-            "自愈不得改写版本账（v14 = 实体图谱两表，M46；v15 = team_members \
-             + scope_meta，M48）"
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
+             user_tokens 多 token 表，M50）"
         );
     }
 
