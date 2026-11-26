@@ -2534,6 +2534,10 @@ impl StoreBackend for PgStore {
 
     /// 签发一枚令牌（M50）：hash 入 user_tokens（明文永不落库）；用户不
     /// 存在 → NotFound（同事务先判）。返回新行 id（RETURNING）。
+    ///
+    /// 竞窗（终审 Task1-②，已知接受）：READ COMMITTED 下 COUNT→INSERT
+    /// 之间可有并发删用户提交——失败以 username 外键 FK 违例响亮落面而
+    /// 非 NotFound，重登即可自愈；与 sqlite 同锁无窗不等价是已知接受。
     async fn issue_token(
         &self,
         username: &str,
@@ -2608,6 +2612,10 @@ impl StoreBackend for PgStore {
     /// 重置 token（M50，R-M50-I2 替代 v15 单列 set_user_token_hash）：吊销
     /// 全部旧令牌 + 同事务签发一枚 label="reset" 新令牌（「重置 = 核弹」
     /// 心智在多 token 下保持）；用户不存在 → NotFound（404）。
+    ///
+    /// 竞窗（终审 Task1-②，已知接受）：READ COMMITTED 下 COUNT→INSERT
+    /// 之间可有并发删用户提交——失败以 username 外键 FK 违例响亮落面而
+    /// 非 NotFound，重登即可自愈；与 sqlite 同锁无窗不等价是已知接受。
     async fn reset_user_token(&self, username: &str, token_hash: &str) -> anyhow::Result<()> {
         let mut tx = self
             .pool

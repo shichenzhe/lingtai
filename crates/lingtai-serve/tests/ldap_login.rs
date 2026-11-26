@@ -722,3 +722,99 @@ async fn login_form_flow_success_wrong_creds_and_unconfigured_404() {
         "未配置态带凭证 POST /login → 404（能力不暴露）"
     );
 }
+
+/// 终审 Minor-2 / T7-⑤：UI 表单失败三分支直测（REST 面已锁，此处补
+/// UI 壳映射）——**BadRequest**（坏 username，白名单先于 LDAP 外呼）→
+/// 400、**Unreachable**（Mock 编程上游不可达）→ 503、**Disabled**
+/// （Mock 放行 + 预置禁用用户）→ 403。三臂各自带对应中文错误横幅，
+/// 页面一律**不含所呈密码**（不回填）；失败重渲染表单在位。
+#[tokio::test]
+async fn login_form_flow_denied_arms_badrequest_unreachable_disabled() {
+    let dir = DataDir::new();
+    let (app, _lt, mock) = configured_app(dir.path());
+    // 预置禁用用户（Disabled 臂素材：LDAP 验证通过仍拒登）
+    let _made = create_user_via_api(&app, "guard").await;
+    let resp = req(
+        &app,
+        "POST",
+        "/api/users/guard/disable",
+        &[("authorization".to_string(), format!("Bearer {BOOTSTRAP}"))],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "预置禁用");
+
+    // 臂一 BadRequest：坏 username（大写不过白名单）→ 400 + 白名单横幅；
+    // 白名单先于 verify——不触 LDAP 外呼
+    let resp = req(
+        &app,
+        "POST",
+        "/login",
+        &form_headers(),
+        "username=Alice&password=pw-arm1-hush",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "坏 username 400");
+    let html = body_string(resp).await;
+    assert!(
+        html.contains("登录失败：") && html.contains("非法"),
+        "白名单错误横幅在位：{html:.200}"
+    );
+    assert!(!html.contains("pw-arm1-hush"), "所呈密码不得出现在页面");
+    assert!(
+        html.contains("action=\"/login\"") && html.contains("type=\"password\""),
+        "失败重渲染表单在位（不回填）"
+    );
+    assert!(
+        mock.recorded().is_empty(),
+        "白名单先于 verify：不触 LDAP：{:?}",
+        mock.recorded()
+    );
+
+    // 臂二 Unreachable：Mock 编程上游不可达 → 503 + 通用横幅（细节只进
+    // 日志，不外泄内文）
+    mock.script(Err(LdapError::Unreachable(
+        "ldap://ldap.example.com:389 connection refused (secret-arm2)".into(),
+    )));
+    let resp = req(
+        &app,
+        "POST",
+        "/login",
+        &form_headers(),
+        "username=guard&password=pw-arm2-hush",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "上游错 503");
+    let html = body_string(resp).await;
+    assert!(
+        html.contains("登录暂不可用（上游不可达）"),
+        "503 通用横幅在位：{html:.200}"
+    );
+    assert!(!html.contains("pw-arm2-hush"), "所呈密码不得出现在页面");
+    assert!(
+        !html.contains("secret-arm2") && !html.contains("connection refused"),
+        "上游细节不外泄：{html:.200}"
+    );
+
+    // 臂三 Disabled：Mock 放行（脚本耗尽恒 Ok）+ 用户已禁用 → 403 +
+    // 禁用横幅（LDAP 验证通过仍拒登不自动恢复）
+    let resp = req(
+        &app,
+        "POST",
+        "/login",
+        &form_headers(),
+        "username=guard&password=pw-arm3-hush",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "禁用拒登 403");
+    let html = body_string(resp).await;
+    assert!(
+        html.contains("账号已被禁用，请联系管理员"),
+        "禁用横幅在位：{html:.200}"
+    );
+    assert!(!html.contains("pw-arm3-hush"), "所呈密码不得出现在页面");
+    assert!(
+        html.contains("action=\"/login\"") && html.contains("type=\"password\""),
+        "失败重渲染表单在位（不回填）"
+    );
+}
