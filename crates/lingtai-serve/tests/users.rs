@@ -843,6 +843,209 @@ async fn users_delete_cascades_scope_acl_only_same_user_rows() {
     );
 }
 
+// ---- M50 Task 5：PATCH /api/users/{u} is_admin（仅超管；R-M50-I3 单语句锁死） ----
+
+/// 提升/降级成功回显（精确两键形状）+ 列表反映 + 缺用户 404 + 最后超管
+/// 自降 409 且 DB 未变 + 第二超管入账后锁死解除。
+#[tokio::test]
+async fn users_patch_is_admin_promote_demote_missing_and_last_admin_lock() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let _root_tok = create_user_via_api(&app, "root", true).await;
+    let _alice_tok = create_user_via_api(&app, "alice", false).await;
+
+    // 提升：200 + {username, is_admin} 回显（两键之外无余字段）
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PATCH",
+        "/api/users/alice",
+        r#"{"is_admin":true}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "提升应 200");
+    assert_eq!(
+        json_body(resp).await,
+        serde_json::json!({ "username": "alice", "is_admin": true }),
+        "响应回显 {{username, is_admin}}"
+    );
+
+    // 管理面读路径同源反映
+    let v = json_body(bearer(&app, BOOTSTRAP, "GET", "/api/users", "").await).await;
+    let alice = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["username"] == "alice")
+        .unwrap();
+    assert_eq!(alice["is_admin"], serde_json::json!(true), "列表反映提升");
+
+    // 降级（root 仍在账——非最后超管）：200 + 回显
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PATCH",
+        "/api/users/alice",
+        r#"{"is_admin":false}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "降级应 200");
+    assert_eq!(
+        json_body(resp).await,
+        serde_json::json!({ "username": "alice", "is_admin": false })
+    );
+
+    // 缺用户：404
+    assert_eq!(
+        bearer(
+            &app,
+            BOOTSTRAP,
+            "PATCH",
+            "/api/users/ghost",
+            r#"{"is_admin":true}"#,
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND,
+        "缺用户 PATCH 应 404"
+    );
+
+    // 最后超管自降：409 且 DB 未变（alice 已降回——root 成唯一超管行；
+    // bootstrap "default" 是配置身份不入 users 表，不参与锁死计数）
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PATCH",
+        "/api/users/root",
+        r#"{"is_admin":false}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "最后超管自降拒绝");
+    let v = json_body(bearer(&app, BOOTSTRAP, "GET", "/api/users", "").await).await;
+    let root = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["username"] == "root")
+        .unwrap();
+    assert_eq!(
+        root["is_admin"],
+        serde_json::json!(true),
+        "拒绝无副作用（DB 未变）"
+    );
+
+    // 第二超管入账后降 root 放行（锁死解除——enable/disable 同族语义）
+    let _second = create_user_via_api(&app, "root2", true).await;
+    assert_eq!(
+        bearer(
+            &app,
+            BOOTSTRAP,
+            "PATCH",
+            "/api/users/root",
+            r#"{"is_admin":false}"#,
+        )
+        .await
+        .status(),
+        StatusCode::OK,
+        "有第二超管在账时可降级"
+    );
+}
+
+/// 权限门与审计形状：非超管 403 / 未认证 401；`user.role_changed`
+/// payload = {username, is_admin}（无 token 面）；actor = 操作超管；
+/// 409 拒绝不落审计事件。
+#[tokio::test]
+async fn users_patch_is_admin_gates_and_audit_shape() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let _root_tok = create_user_via_api(&app, "root", true).await;
+    let user_tok = create_user_via_api(&app, "norman", false).await;
+
+    // 未认证 → 401（鉴权开态中间件拒）
+    assert_eq!(
+        req(
+            &app,
+            "PATCH",
+            "/api/users/norman",
+            &[],
+            r#"{"is_admin":true}"#
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    // 非超管 → 403
+    assert_eq!(
+        bearer(
+            &app,
+            &user_tok,
+            "PATCH",
+            "/api/users/norman",
+            r#"{"is_admin":true}"#,
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 超管两发生效（root 在账不触锁死）；再发一发 409（root 自降）
+    bearer(
+        &app,
+        BOOTSTRAP,
+        "PATCH",
+        "/api/users/norman",
+        r#"{"is_admin":true}"#,
+    )
+    .await;
+    bearer(
+        &app,
+        BOOTSTRAP,
+        "PATCH",
+        "/api/users/norman",
+        r#"{"is_admin":false}"#,
+    )
+    .await;
+    bearer(
+        &app,
+        BOOTSTRAP,
+        "PATCH",
+        "/api/users/root",
+        r#"{"is_admin":false}"#,
+    )
+    .await;
+
+    let events = lingtai_core::backend::StoreBackend::list_events_by_kind(
+        &*lt.store,
+        "user.role_changed",
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        events.len(),
+        2,
+        "两发生效事件（409 拒绝不落审计）：{events:?}"
+    );
+    // at 降序（id 升序次序）→ 首条是后发的降级
+    assert_eq!(
+        events[0].payload,
+        serde_json::json!({ "username": "norman", "is_admin": false }),
+        "降级事件 payload = username + is_admin"
+    );
+    assert_eq!(
+        events[1].payload,
+        serde_json::json!({ "username": "norman", "is_admin": true }),
+        "提升事件 payload = username + is_admin"
+    );
+    for e in &events {
+        assert_eq!(e.actor, "human:default", "actor = 操作超管");
+        assert!(
+            e.payload.get("token").is_none() && e.payload.get("token_hash").is_none(),
+            "payload 不得含 token/hash 面"
+        );
+    }
+}
+
 // ---- bootstrap 通道零漂移（R-M15-2）：恒超管 default、常量时间比较路径 ----
 
 #[tokio::test]

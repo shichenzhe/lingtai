@@ -46,6 +46,9 @@
 //! M50 Task 4 起：`POST /api/auth/login`（免鉴权公开端点——LDAP 验证 +
 //! JIT 建号 + token 换发；管道与审计常量在 [`crate::login`]，未配置
 //! `[auth.ldap]` 恒 404）。
+//! M50 Task 5/6 起：users 面扩 `PATCH /api/users/{u}` is_admin（最后超管
+//! 锁死同族，审计 `user.role_changed`）与令牌列表/单枚吊销端点
+//! （`{id, label, created_at}`——无 hash；审计 `user.token_revoked`）。
 //!
 //! 错误 → 状态码映射：`CoreError::Invalid`（调用方输入问题）与查询语法错误
 //! → 400，`CoreError::NotFound` → 404，状态机非法转换（archived→其他）
@@ -157,7 +160,11 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/users/{username}/reset-token", post(users_reset_token))
         .route("/api/users/{username}/disable", post(users_disable))
         .route("/api/users/{username}/enable", post(users_enable))
-        .route("/api/users/{username}", axum::routing::delete(users_delete))
+        // M50 Task 5（spec §3）：PATCH is_admin 挂既有项（get/delete 旁）
+        .route(
+            "/api/users/{username}",
+            axum::routing::patch(users_set_admin).delete(users_delete),
+        )
         // M50 Task 4：LDAP login 免鉴权公开端点——管道在 [`crate::login`]
         // 一处实现（REST 本壳 / UI 表单 Task 7 / CLI Task 8 经 REST 三面
         // 共用）；未配置 [auth.ldap] 恒 404（中间件放行位与 handler 双面
@@ -3310,6 +3317,9 @@ pub(crate) const USER_EVENT_TOKEN_RESET: &str = "user.token_reset";
 pub(crate) const USER_EVENT_DISABLED: &str = "user.disabled";
 pub(crate) const USER_EVENT_ENABLED: &str = "user.enabled";
 pub(crate) const USER_EVENT_DELETED: &str = "user.deleted";
+/// M50 Task 5（spec §3）：角色变更审计——payload 含 username + is_admin
+/// （目标账号 + 变更后角色；仍无 token 面）。
+pub(crate) const USER_EVENT_ROLE_CHANGED: &str = "user.role_changed";
 
 /// 用户 wire 形态（列表/状态变更响应；**无 token_hash**——hash 是凭证
 /// 等价物，不出管理面，R-M15-1）。
@@ -3337,6 +3347,13 @@ impl UserDto {
 pub(crate) struct UserTokenDto {
     username: String,
     token: String,
+}
+
+/// 角色变更响应（M50，spec §3：精确两键 `{username, is_admin}`）。
+#[derive(serde::Serialize)]
+pub(crate) struct UserRoleDto {
+    username: String,
+    is_admin: bool,
 }
 
 /// 建号入参校验（REST POST；UI 建号表单同口径消费）：trim + username
@@ -3373,10 +3390,23 @@ fn user_mgmt_actor(auth: &Option<Extension<AuthContext>>, headers: &HeaderMap) -
 /// 用户审计事件落库（payload 只含目标 username——token 明文永不进事件，
 /// R-M15-1；失败仅 warn 不阻断管理操作——事件是审计旁路，主写已提交）。
 pub(crate) async fn audit_user_event(st: &Arc<AppState>, kind: &str, actor: &str, username: &str) {
+    audit_user_event_payload(st, kind, actor, serde_json::json!({ "username": username })).await;
+}
+
+/// 用户审计事件落库（自定义 payload 面，M50 Task 5 起）：role_changed 等
+/// 事件的 payload 除 username 外携带操作参数（is_admin / id）——token
+/// 明文与 hash 仍永不进事件（R-M15-1）；失败仅 warn 不阻断——事件是
+/// 审计旁路，主写已提交（[`audit_user_event`] 同款旁路语义）。
+async fn audit_user_event_payload(
+    st: &Arc<AppState>,
+    kind: &str,
+    actor: &str,
+    payload: serde_json::Value,
+) {
     let e = lingtai_core::model::NewEvent {
         kind: kind.to_string(),
         actor: actor.to_string(),
-        payload: serde_json::json!({ "username": username }),
+        payload,
     };
     if let Err(err) = lingtai_core::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
         tracing::warn!(kind, error = %err, "用户审计事件落库失败（主操作已提交）");
@@ -3607,6 +3637,59 @@ async fn users_delete(
     let actor = user_mgmt_actor(&auth, &headers);
     audit_user_event(&st, USER_EVENT_DELETED, &actor, &username).await;
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// PATCH /api/users/{u} `{is_admin}`（M50，spec §3，R-M50-3 操作面）：
+/// 升降超管位——仅超管；缺 is_admin 字段 → 422（serde 拒收）；404 不
+/// 存在（前置 [`get_user`]）；**最后超管锁死**（单语句条件 UPDATE，
+/// R-M50-I3——降级需存在其他超管行，判定与写入同语句原子，
+/// [`lingtai_core::backend::StoreBackend::set_user_admin`] 返 false → 409，
+/// disable/delete 同族）；审计 `user.role_changed`（payload = username +
+/// is_admin）；200 回 `{username, is_admin}`。UI 表单
+/// `/ui/users/{username}/set-admin` 同口径消费（Task 7）。
+#[derive(Deserialize)]
+struct SetAdminRequest {
+    is_admin: bool,
+}
+
+async fn users_set_admin(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+    Json(req): Json<SetAdminRequest>,
+) -> Response {
+    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    // 前置读只负责 404（锁死与否由单语句的生效判定；前置读到语句之间行被
+    // 并发删除的窄窗按 409 收口——拒错侧不损安全，disable/delete 同款）
+    if let Err(resp) = get_target_user(&st, &username).await {
+        return resp;
+    }
+    let applied = match st.lt.store.set_user_admin(&username, req.is_admin).await {
+        Ok(b) => b,
+        Err(e) => return error_response(e),
+    };
+    if !applied {
+        return last_admin_locked_response(&username);
+    }
+    let actor = user_mgmt_actor(&auth, &headers);
+    audit_user_event_payload(
+        &st,
+        USER_EVENT_ROLE_CHANGED,
+        &actor,
+        serde_json::json!({ "username": username, "is_admin": req.is_admin }),
+    )
+    .await;
+    (
+        StatusCode::OK,
+        Json(UserRoleDto {
+            username,
+            is_admin: req.is_admin,
+        }),
+    )
+        .into_response()
 }
 
 /// `core::Memory` → 跨边界 DTO（与 lingtai-mcp DirectBackend 的投影一致）。
