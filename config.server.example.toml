@@ -23,6 +23,12 @@ bind = "0.0.0.0:8420"
 # 亦可用环境变量 LINGTAI_ROLE 覆盖(env > toml)。见 docs/deployment.md §7 形态 C。
 # role = "all"
 
+# 登录 cookie Secure 标记（M54，整键可选）：HTTPS 反代/TLS 终结部署写
+# true → 浏览器登录 cookie（?token= 换发与 /login 表单两流）追加 Secure
+#（仅经 HTTPS 发送）；缺省不写 = 不追加。纯 HTTP 勿开——浏览器会拒收
+# Secure cookie 导致登录失效。详见 docs/deployment.md。
+# cookie_secure = true
+
 [storage]
 backend = "postgres"
 data_dir = "./data"        # 库在 PG；pg_search 模式下 data_dir 只承载快照目录

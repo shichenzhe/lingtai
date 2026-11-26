@@ -723,6 +723,66 @@ async fn login_form_flow_success_wrong_creds_and_unconfigured_404() {
     );
 }
 
+// ---- SEC-3（M54 Task 3）：cookie_secure 开 → 表单登录流 cookie 追加 Secure ----
+
+/// `/login` 表单登录流在 cookie_secure 开启时 Set-Cookie 尾追 `; Secure`
+/// （与 `?token=` 换发流同款——单一 choke point `set_auth_cookie`；缺省
+/// 关闭面由上方 `login_form_flow_success_wrong_creds_and_unconfigured_404`
+/// 的 strip_suffix 形态断言锁，零漂移）。Mock 默认放行 → JIT 建号即登录。
+#[tokio::test]
+async fn login_form_flow_cookie_secure_appends_secure_flag() {
+    let dir = DataDir::new();
+    let mock = Arc::new(MockVerifier::new());
+    let ldap = LdapCfg {
+        url: "ldap://ldap.example.com:389".into(),
+        dn_template: Some("uid={login},ou=people,dc=example,dc=com".into()),
+        ..LdapCfg::default()
+    };
+    let (app, _lt) = common::ldap_verifier_test_app_with(
+        dir.path(),
+        BOOTSTRAP,
+        ldap,
+        Arc::clone(&mock) as Arc<dyn lingtai_serve::ldap::LdapVerifier>,
+        true,
+    );
+
+    let resp = req(
+        &app,
+        "POST",
+        "/login",
+        &form_headers(),
+        "username=zoe&password=pw-right-7",
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FOUND,
+        "Mock 默认放行 → 302 回首页"
+    );
+    let cookie = resp
+        .headers()
+        .get(axum::http::header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("应下发 Set-Cookie")
+        .to_string();
+    let token = cookie
+        .strip_prefix("lingtai_auth=")
+        .and_then(|r| r.strip_suffix("; HttpOnly; SameSite=Lax; Path=/; Secure"))
+        .expect("cookie 形态：值 + HttpOnly/SameSite=Lax/Path=/; Secure")
+        .to_string();
+    assert_eq!(token.len(), 64, "cookie 值 = 换发的 64 hex token");
+    // 换得的 cookie 即刻过认证（带 Secure 不影响服务端解析）
+    let resp = req(
+        &app,
+        "GET",
+        "/",
+        &[("cookie".to_string(), format!("lingtai_auth={token}"))],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "cookie 通道即刻过认证");
+}
+
 // ---- M54 Task 2：TTL 接线（`expires_in_secs` additive，R-M54-2）----
 
 /// TTL 主链：既有用户登录带 `expires_in_secs: 3600` → 令牌行带到期

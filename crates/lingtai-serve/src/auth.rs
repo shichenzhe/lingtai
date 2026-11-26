@@ -95,6 +95,12 @@ pub struct AuthIdentities {
     /// [`Self::with_ldap_login`] 注入。false = 未配置（现状零漂移：
     /// 中间件对 `POST /api/auth/login` 出 404，能力不暴露）。
     ldap_login_open: bool,
+    /// 登录 cookie Secure 位（M54 Task 3，SEC-3）：`[server]
+    /// cookie_secure = true` 时 `run()` 装配经 [`Self::with_cookie_secure`]
+    /// 开——`?token=` 换发流（中间件直读）与 `/login` 表单流（挂载面
+    /// 闭包经 [`Self::cookie_secure`] 捕获）同吃。缺省 false = cookie
+    /// 串逐字节不变（零漂移）。
+    cookie_secure: bool,
 }
 
 /// 手写 Debug（R-M15-1 凭证卫生）：token 值**不进 Debug 输出**（旧 derive
@@ -146,12 +152,14 @@ impl AuthIdentities {
                 entries: Vec::new(),
                 store: None,
                 ldap_login_open: false,
+                cookie_secure: false,
             };
         }
         Self {
             entries: vec![(token, SUPER_USER.to_string())],
             store: None,
             ldap_login_open: false,
+            cookie_secure: false,
         }
     }
 
@@ -168,6 +176,7 @@ impl AuthIdentities {
                 entries: Vec::new(),
                 store: None,
                 ldap_login_open: false,
+                cookie_secure: false,
             },
             Self::single_super,
         );
@@ -181,6 +190,23 @@ impl AuthIdentities {
     pub fn with_ldap_login(mut self) -> Self {
         self.ldap_login_open = true;
         self
+    }
+
+    /// 开登录 cookie Secure 位（M54 Task 3，SEC-3，链式）：`[server]
+    /// cookie_secure = true` 时 `run()` 装配调用（测试经
+    /// `build_router_with_identities` 同源注入）。缺省关（cookie 串不含
+    /// Secure，零漂移）。
+    pub fn with_cookie_secure(mut self, secure: bool) -> Self {
+        self.cookie_secure = secure;
+        self
+    }
+
+    /// 登录 cookie Secure 位读数（M54 Task 3）：挂载面
+    /// （`build_router_with_identities`）为 `/login` 表单流取值——表单
+    /// handler 的状态面是 `AppState`，而 cookie 配置单源在本身份表
+    /// （`?token=` 换发流由中间件直读同字段）。
+    pub(crate) fn cookie_secure(&self) -> bool {
+        self.cookie_secure
     }
 
     /// 静态表解析（bootstrap）：**全表比较完**才出结论（M8 恒时纪律——
@@ -317,9 +343,13 @@ pub(crate) struct LoginForm {
 /// `?token=` 换发流同参）+ 302 `/`；失败按态重渲染表单带错误横幅
 /// （不回填凭证）；**未配置 → 404**（先于表单解析判定——与
 /// `/api/auth/login` 同口径，能力不暴露；中间件已兜无凭证请求的 401）。
+///
+/// M54 Task 3 起 `cookie_secure` 经 [`login_route`] 闭包捕获传入（配置
+/// 单源在身份表——表单 handler 的状态面是 `AppState`，取不到身份表）。
 pub(crate) async fn login_submit(
-    State(st): State<Arc<crate::AppState>>,
+    st: Arc<crate::AppState>,
     form: Result<Form<LoginForm>, FormRejection>,
+    cookie_secure: bool,
 ) -> Response {
     // 1. 未配置 → 404（serde/表单拒收不参与——畸形 body 同 404，REST 壳
     //    同序：未配置优先于一切 body 语义）
@@ -337,7 +367,7 @@ pub(crate) async fn login_submit(
     // 表单无 TTL 输入位 → 恒 0 = 永久（M54 Task 2：TTL 只做 REST/CLI
     // 按次可选——R-M54-2）
     match crate::login::login_core(&st, &username, &f.password, "web", 0).await {
-        Ok((token, _created)) => login_success_response(&token),
+        Ok((token, _created)) => login_success_response(&token, cookie_secure),
         Err(crate::login::LoginDenied::NotConfigured) => StatusCode::NOT_FOUND.into_response(),
         Err(crate::login::LoginDenied::BadRequest(msg)) => {
             login_denied_page(StatusCode::BAD_REQUEST, &msg)
@@ -366,10 +396,25 @@ fn login_denied_page(code: StatusCode, msg: &str) -> Response {
 
 /// 登录成功：Set-Cookie + 302 `/`（cookie 参数与 `?token=` 换发流同款
 /// ——单一格式权威 [`set_auth_cookie`]）。
-fn login_success_response(token: &str) -> Response {
+fn login_success_response(token: &str, cookie_secure: bool) -> Response {
     let mut resp = found_redirect("/");
-    set_auth_cookie(&mut resp, token);
+    set_auth_cookie(&mut resp, token, cookie_secure);
     resp
+}
+
+/// `/login` 路由工厂（M50 Task 7 GET 条件渲染 + POST 表单壳；M54
+/// Task 3 起 POST 经闭包捕获 `cookie_secure`——配置单源在身份表
+/// [`AuthIdentities::cookie_secure`]，表单流与 `?token=` 换发流（中间件
+/// 直读）同吃同一开关）。挂载面见 `build_router_with_identities`。
+pub(crate) fn login_route(
+    cookie_secure: bool,
+) -> axum::routing::MethodRouter<Arc<crate::AppState>> {
+    axum::routing::get(login_page).post(
+        move |State(st): State<Arc<crate::AppState>>,
+              form: Result<Form<LoginForm>, FormRejection>| {
+            login_submit(st, form, cookie_secure)
+        },
+    )
 }
 
 /// 鉴权中间件本体（`from_fn_with_state` 挂载，state = token 身份表）。
@@ -398,7 +443,7 @@ pub(crate) async fn auth_mw(
             let split = split_token_query(query);
             if let Some(t) = split.token.as_deref() {
                 if ids.resolve(t).await.is_some() {
-                    return exchange_response(&path, split.rest.as_deref(), t);
+                    return exchange_response(&path, split.rest.as_deref(), t, ids.cookie_secure);
                 }
             }
         }
@@ -868,9 +913,10 @@ fn found_redirect(location: &str) -> Response {
     resp
 }
 
-/// `?token=` 有效命中：Set-Cookie（HttpOnly/SameSite=Lax/Path=/）+ 302 回
-/// 原路径（token 剥离；`/login` 命中则回首页——已登录不再停提示页）。
-fn exchange_response(path: &str, rest: Option<&str>, token: &str) -> Response {
+/// `?token=` 有效命中：Set-Cookie（HttpOnly/SameSite=Lax/Path=/，
+/// cookie_secure 开时尾追 Secure）+ 302 回原路径（token 剥离；
+/// `/login` 命中则回首页——已登录不再停提示页）。
+fn exchange_response(path: &str, rest: Option<&str>, token: &str, cookie_secure: bool) -> Response {
     let location = if path == "/login" {
         "/".to_string()
     } else {
@@ -880,16 +926,21 @@ fn exchange_response(path: &str, rest: Option<&str>, token: &str) -> Response {
         }
     };
     let mut resp = found_redirect(&location);
-    set_auth_cookie(&mut resp, token);
+    set_auth_cookie(&mut resp, token, cookie_secure);
     resp
 }
 
-/// 登录 cookie 下发（HttpOnly/SameSite=Lax/Path=/）：`?token=` 换发流与
-/// 表单登录流（M50 Task 7）共用——cookie 参数单一格式权威。token 由
-/// 服务端生成（64 hex，URL/Cookie 安全字符）或来自请求 URI 的百分号
-/// 转义 ASCII——from_str 失败仅剩防御位（warn 不阻断）。
-fn set_auth_cookie(resp: &mut Response, token: &str) {
-    let cookie = format!("{AUTH_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/");
+/// 登录 cookie 下发（HttpOnly/SameSite=Lax/Path=/；M54 Task 3 起
+/// `cookie_secure` 开时尾追 `; Secure`——仅 HTTPS 发送，缺省关时串
+/// 逐字节不变零漂移）：`?token=` 换发流与表单登录流（M50 Task 7）
+/// 共用——cookie 参数单一格式权威。token 由服务端生成（64 hex，
+/// URL/Cookie 安全字符）或来自请求 URI 的百分号转义 ASCII——from_str
+/// 失败仅剩防御位（warn 不阻断）。
+fn set_auth_cookie(resp: &mut Response, token: &str, secure: bool) {
+    let mut cookie = format!("{AUTH_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/");
+    if secure {
+        cookie.push_str("; Secure");
+    }
     match axum::http::HeaderValue::from_str(&cookie) {
         Ok(v) => {
             resp.headers_mut().insert(header::SET_COOKIE, v);

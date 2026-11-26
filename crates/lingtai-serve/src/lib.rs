@@ -387,6 +387,11 @@ pub struct ServerCfg {
     /// 成本，现状兼容）；`Some(非空)` = 全端点鉴权（REST `/api/*`、MCP
     /// `/mcp`、UI——见 [`crate::auth`]）。空串视为配置错误（启动报错）。
     pub auth_token: Option<String>,
+    /// 登录 cookie Secure 标记（M54 Task 3，SEC-3）：`true` = 浏览器登录
+    /// cookie（`?token=` 换发流与 `/login` 表单流）追加 `; Secure`（仅经
+    /// HTTPS 发送）；缺省 `false` = cookie 串逐字节不变（零漂移）。纯
+    /// HTTP 部署勿开——浏览器会拒收 Secure cookie 导致登录失效。
+    pub cookie_secure: bool,
     /// 服务角色（M49，spec §1）：`"all"`（缺省，零漂移）| `"api"`（读扩
     /// 容副本，不跑后台调度）| `"worker"`；`LINGTAI_ROLE` env 覆盖之
     /// （优先级 env > toml，沿客户端 LINGTAI_URL 同序惯例）。
@@ -821,6 +826,7 @@ impl Default for ServerCfg {
         Self {
             bind: "0.0.0.0:8420".into(),
             auth_token: None,
+            cookie_secure: false,
             role: ServerRole::All,
         }
     }
@@ -1013,15 +1019,19 @@ pub fn build_router_with_identities(
         .merge(ui::router())
         .route_service("/mcp", mcp);
     match identities {
-        Some(ids) => router
-            // M50 Task 7：GET 条件渲染（未配置 = M8 起静态提示页逐字节
-            // 零漂移 / 配置 = 表单）+ POST 表单壳（管道在 crate::login；
-            // 未配置态 handler 恒 404——与 /api/auth/login 同口径）
-            .route(
-                "/login",
-                axum::routing::get(auth::login_page).post(auth::login_submit),
-            )
-            .layer(axum::middleware::from_fn_with_state(ids, auth::auth_mw)),
+        Some(ids) => {
+            // M54 Task 3（SEC-3）：cookie_secure 随身份表走（`run()` 装配，
+            // 测试经 `with_cookie_secure` 同源注入）——/login 表单流经
+            // [`auth::login_route`] 闭包捕获（表单 handler 状态面是
+            // AppState，cookie 配置单源在身份表；换发流由中间件直读）
+            let cookie_secure = ids.cookie_secure();
+            router
+                // M50 Task 7：GET 条件渲染（未配置 = M8 起静态提示页逐字节
+                // 零漂移 / 配置 = 表单）+ POST 表单壳（管道在 crate::login；
+                // 未配置态 handler 恒 404——与 /api/auth/login 同口径）
+                .route("/login", auth::login_route(cookie_secure))
+                .layer(axum::middleware::from_fn_with_state(ids, auth::auth_mw))
+        }
         None => router,
     }
     .with_state(st)
@@ -1090,6 +1100,36 @@ fn effective_auth_token(cfg: &ServeConfig) -> anyhow::Result<Option<String>> {
 fn valid_auth_token_charset(t: &str) -> bool {
     t.chars()
         .all(|c| c.is_ascii_alphanumeric() || "-._~+/=".contains(c))
+}
+
+/// SEC-2 无鉴权 + 非 loopback 启动警告判定（M54 Task 3，`run()` 启动
+/// 消费；纯函数——单测友好，不抓真日志）：
+/// - `auth_token = None`（鉴权关闭）**且** bind host ∉ {`127.0.0.1`、
+///   `::1`、`localhost`} → `true`（该警）；
+/// - `auth_token` 在场（`Some`，含空串——空串在 `run()` 装配序里已先
+///   于本判定被 [`effective_auth_token`] 明确报错拦下）→ 恒 `false`：
+///   单 token、users 表多用户、LDAP 三形态都以 bootstrap
+///   `[server] auth_token` 在场为前提（[`effective_auth_identities`]
+///   装配序），判定只看本参数即覆盖全部已鉴权形态，不多看别的键；
+/// - bind host 解析：先 `SocketAddr` 直解（覆盖 `0.0.0.0:8420` /
+///   `127.0.0.1:8420` 与带方括号的 `[::1]:8420`）；失败再按 `host:port`
+///   字符串拆最后一段冒号（覆盖 `localhost:8420` 名字形态与无方括号
+///   `::1:8420`——名字比较 ASCII 大小写不敏感）；两路都失败（畸形
+///   bind，如缺端口/非 host:port 形态）按非 loopback 处理——保守方向
+///   宁警勿漏（畸形 bind 随后会在 TcpListener 处报错退出，但配置
+///   意图已不可信，警告先行不亏）。
+fn warn_open_bind(auth_token: Option<&str>, bind: &str) -> bool {
+    if auth_token.is_some() {
+        return false;
+    }
+    let host_is_loopback = if let Ok(addr) = bind.parse::<std::net::SocketAddr>() {
+        addr.ip().is_loopback()
+    } else if let Some((host, _port)) = bind.rsplit_once(':') {
+        host.eq_ignore_ascii_case("localhost") || host == "::1"
+    } else {
+        false
+    };
+    !host_is_loopback
 }
 
 /// LDAP 配置启动校验六条（M50 Task 2；`effective_auth_token` 校验先例
@@ -1704,6 +1744,21 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
     // （现状兼容）；空串 = 配置错误，明确报错退出；[auth] 段出现（M15 已
     // 移除）→ 报错附迁移指引；开启态 = bootstrap 超管 + users 表双源
     let identities = effective_auth_identities(&cfg, &lt).await?;
+    // SEC-2（M54 Task 3）：无鉴权 + 非 loopback bind → 启动 warn 一行
+    //（内网信任期定位说明 + 指路配置键与部署文档）。挂在 identities
+    // 装配之后、listener bind 之前：配置级警告（与上方「auth enabled」
+    // 能力日志同一装配面），bind 后续失败也能让运维看到该配置形态的
+    // 安全提示。缺省 bind 0.0.0.0 + 无鉴权会警——这是 SEC-2 的有意
+    // 行为（spec §5：全网卡无鉴权本就该警），不属漂移。
+    if warn_open_bind(cfg.server.auth_token.as_deref(), &cfg.server.bind) {
+        tracing::warn!(
+            bind = %cfg.server.bind,
+            "无鉴权且监听非回环地址：任何可达本机网络者均可读写全部记忆。\
+             无鉴权形态按内网信任期定位（仅在可信内网使用）；如需暴露给\
+             不可信网络，请配置 [server] auth_token（openssl rand -hex 32）\
+             或将 bind 改为回环地址，详见 docs/deployment.md"
+        );
+    }
     // 写入门禁（M12，spec §12.8-3）：条目解析失败的配置错误启动明确报错；
     // 空门 = 现状直通（零漂移），不开日志
     let governance = governance::GovernanceGate::build(&cfg.governance)?;
@@ -1863,6 +1918,11 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
         (Some(ids), true) => Some(ids.with_ldap_login()),
         (ids, _) => ids,
     };
+    // M54 Task 3（SEC-3）：[server] cookie_secure = true → 登录 cookie
+    // 追加 `; Secure`（`?token=` 换发流与 `/login` 表单流同吃——单一
+    // choke point `auth::set_auth_cookie`，配置随身份表走）。缺省
+    // false = cookie 串逐字节不变（零漂移）。
+    let identities = identities.map(|ids| ids.with_cookie_secure(cfg.server.cookie_secure));
     let state = AppState {
         lt,
         governance,
@@ -2516,6 +2576,65 @@ mod tests {
         let cfg = parse_cfg("[server]\nauth_token = \"tok-m8\"\n");
         assert_eq!(cfg.server.auth_token.as_deref(), Some("tok-m8"));
         assert_eq!(cfg.server.bind, "0.0.0.0:8420", "未给键取缺省");
+    }
+
+    /// SEC-3（M54 Task 3）：[server] cookie_secure 缺省 false（零漂移——
+    /// 未配置时登录 cookie 串无 Secure）；显式 true 生效。
+    #[test]
+    fn config_server_cookie_secure_optional() {
+        assert!(!ServeConfig::default().server.cookie_secure, "缺省 false");
+        assert!(
+            parse_cfg("[server]\ncookie_secure = true\n")
+                .server
+                .cookie_secure
+        );
+        assert!(
+            !parse_cfg("[server]\ncookie_secure = false\n")
+                .server
+                .cookie_secure
+        );
+    }
+
+    /// SEC-2（M54 Task 3）：无鉴权 + 非 loopback bind → 警（0.0.0.0 /
+    /// [::] / 内网 IP 皆非回环）；鉴权在场恒不警——单 token、users 表
+    /// 多用户、LDAP 三形态都以 bootstrap auth_token 在场为前提
+    /// （effective_auth_identities 装配序），判定只看本参数即覆盖全部
+    /// 已鉴权形态。
+    #[test]
+    fn warn_open_bind_no_auth_on_open_interface() {
+        assert!(warn_open_bind(None, "0.0.0.0:8420"), "无鉴权 + 全网卡应警");
+        assert!(warn_open_bind(None, "[::]:8420"), "IPv6 全地址应警");
+        assert!(
+            warn_open_bind(None, "192.168.1.10:8420"),
+            "内网非回环 IP 应警"
+        );
+        assert!(
+            !warn_open_bind(Some("tok-m8"), "0.0.0.0:8420"),
+            "鉴权在场不警"
+        );
+    }
+
+    /// SEC-2：loopback 三形态不警——SocketAddr 直解（127.0.0.1 / 带方括号
+    /// [::1]）与 host:port 名字拆分（localhost，ASCII 大小写不敏感；无
+    /// 方括号 ::1 同路）。
+    #[test]
+    fn warn_open_bind_loopback_forms_exempt() {
+        assert!(!warn_open_bind(None, "127.0.0.1:8420"));
+        assert!(!warn_open_bind(None, "[::1]:8420"));
+        assert!(!warn_open_bind(None, "localhost:8420"));
+        assert!(
+            !warn_open_bind(None, "LOCALHOST:8420"),
+            "名字比较大小写不敏感"
+        );
+        assert!(!warn_open_bind(None, "::1:8420"), "无方括号 IPv6 拆分形态");
+    }
+
+    /// SEC-2：畸形 bind 保守警（两路解析都失败按非 loopback——宁警勿漏）。
+    #[test]
+    fn warn_open_bind_malformed_conservative() {
+        assert!(warn_open_bind(None, "garbage"));
+        assert!(warn_open_bind(None, ""));
+        assert!(warn_open_bind(None, "foo:bar"), "非回环主机名保守警");
     }
 
     /// 生效值三态：None 放行、非空通过、空串明确报错（文案指引自助修复）。
