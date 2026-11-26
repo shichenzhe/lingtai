@@ -5,9 +5,19 @@
 //! - **覆盖面**：挂在 [`crate::build_router_with_auth`] /
 //!   [`crate::build_router_with_identities`] 最外层——`/api/*`、
 //!   UI 全路由与 `/mcp`（`route_service` 挂载，layer 在其后加即覆盖）全走
-//!   本中间件；开启态公开端点：`/login` 提示页（零数据）+ ldap 已配置
-//!   时的 POST `/api/auth/login` / POST `/login`（M50 登录面，免鉴权
-//!   ——登录前无身份；未配置时 `/api/auth/login` 恒 404，能力不暴露）。
+//!   本中间件；开启态公开端点：`/login` 页（零数据；ldap 已配置时为
+//!   表单，Task 7）+ ldap 已配置时的 POST `/api/auth/login` / POST
+//!   `/login`（M50 登录面，免鉴权——登录前无身份；未配置时恒 404/401，
+//!   能力不暴露）。
+//! - **UI login 流（M50 Task 7 起）**：GET 无凭证 → 302 `/login`；任意页
+//!   GET 带有效 `?token=<t>` → Set-Cookie（HttpOnly/SameSite=Lax/Path=/）+ 302 回
+//!   原路径（token 参数剥离，其余查询参数保留；cookie 值 = 呈递
+//!   的那枚 token——多用户下身份随 cookie 走）；POST 无凭证 → 401
+//!   （POST 不做换 cookie——表单/JSON body 不会被 302 重放）；`/login`
+//!   页本身公开——未配置态为静态提示页（M8 起逐字节零漂移），ldap
+//!   配置态为表单（POST 经 [`login_submit`] → [`crate::login::login_core`]
+//!   → Set-Cookie + 302 `/`；失败重渲染带横幅不回填密码；未配置态
+//!   handler 恒 404）。
 //! - **三通道并列**（R-M8-2）：`Authorization: Bearer <t>` ==
 //!   `X-Lingtai-Token: <t>` == cookie `lingtai_auth=<t>`，任一命中即过；
 //!   三通道**都算完**才出结论（无优先级短路——时序不泄露命中的是哪个
@@ -29,11 +39,6 @@
 //!   审计走 [`ScopeGuard::actor`]（`human:<user>`）。
 //! - **通道与协议面**（R-M8-3）：/mcp streamable-http 客户端走 header
 //!   （Bearer/X-Lingtai-Token，cookie 不适用）；cookie 是 UI 专属。
-//! - **UI login 流**：GET 无凭证 → 302 `/login`；任意页 GET 带有效
-//!   `?token=<t>` → Set-Cookie（HttpOnly/SameSite=Lax/Path=/）+ 302 回
-//!   原路径（token 参数剥离，其余查询参数保留；cookie 值 = 呈递的那枚
-//!   token——多用户下身份随 cookie 走）；POST 无凭证 → 401
-//!   （POST 不做换 cookie——表单/JSON body 不会被 302 重放）。
 //! - **403 语义**（M9-T1 定义，T3 落矩阵执行）：已认证但身份不具所需
 //!   角色 → [`forbidden`]（仅多用户模式可达——单 token 恒超管无 403 面）。
 //!   M9-T4 起直挂 `/mcp` 收敛为超管专用（T3 评审 Important 1 最小硬化）：
@@ -45,11 +50,13 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Request, State};
+use axum::extract::rejection::FormRejection;
+use axum::extract::{Form, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
 use lingtai_core::Lingtai;
+use serde::Deserialize;
 
 /// UI 登录 cookie 名（HttpOnly，浏览器侧不可读）。
 pub(crate) const AUTH_COOKIE: &str = "lingtai_auth";
@@ -252,9 +259,115 @@ const LOGIN_BODY: &str = "\
 <li><code>X-Lingtai-Token: &lt;token&gt;</code></li>\n\
 </ul>\n";
 
-/// `GET /login`：公开提示页（中间件对 GET /login 放行）。
-pub(crate) async fn login_page() -> Response {
-    Html(crate::ui::page(LOGIN_TITLE, LOGIN_BODY)).into_response()
+/// `GET /login`（公开——中间件对 GET /login 放行）：未配置 LDAP →
+/// 静态 [`LOGIN_BODY`] 提示页（**逐字节零漂移**——M8 起形态不动，
+/// golden 快照在 tests/ldap_login.rs 钉死）；已配置 → 登录表单
+/// （POST 回 `/login`，见 [`login_submit`]）。
+pub(crate) async fn login_page(State(st): State<Arc<crate::AppState>>) -> Response {
+    let body = if st.ldap_verifier.is_some() {
+        login_form_body(None)
+    } else {
+        LOGIN_BODY.to_string()
+    };
+    Html(crate::ui::page(LOGIN_TITLE, &body)).into_response()
+}
+
+/// ldap 表单态正文（M50 Task 7）：表单 POST 回 `/login`；`err` = 失败
+/// 横幅文案（动态文本经 [`crate::ui::html_escape`]）。失败重渲染**不回填**
+/// ——密码绝不回显（凭证卫生），username 一并不回填（减少回显面）。
+fn login_form_body(err: Option<&str>) -> String {
+    let banner = match err {
+        Some(msg) => format!(
+            "<p class=\"error\">登录失败：{}</p>\n",
+            crate::ui::html_escape(msg)
+        ),
+        None => String::new(),
+    };
+    format!(
+        "{banner}\
+         <h1>登录 · 灵台</h1>\n\
+         <p>本服务已开启 Token 鉴权并配置了 LDAP 登录。请输入账号密码；\
+         验证通过将换取登录 cookie（HttpOnly）并跳回首页。</p>\n\
+         <form class=\"edit\" method=\"post\" action=\"/login\">\n\
+         <label>username\n\
+         <input type=\"text\" name=\"username\" required autocomplete=\"username\"></label>\n\
+         <label>password\n\
+         <input type=\"password\" name=\"password\" required autocomplete=\"current-password\"></label>\n\
+         <button type=\"submit\">登录</button>\n</form>\n\
+         <p class=\"meta\">程序化访问（REST / MCP）不走表单：请求头携带 Bearer / \
+         X-Lingtai-Token，或经 <code>/api/auth/login</code> 换发。</p>\n"
+    )
+}
+
+/// `POST /login` 表单入参（M50 Task 7）：缺键容缺省空串——空值由管道
+/// 收口（username 白名单 400 / 空密码早拒 401），不依赖表单必填位。
+///（pub(crate)：handler [`login_submit`] 经 lib.rs 挂路由，签名可见性
+/// 同步——[`crate::login::LoginRequest`] 先例。）
+#[derive(Deserialize, Default)]
+pub(crate) struct LoginForm {
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+}
+
+/// `POST /login`（form-urlencoded；中间件 ldap 配置态放行）：表单壳——
+/// 管道在 [`crate::login::login_core`]（label = "web"，与 REST/CLI 三面
+/// 单一实现）。成功 Set-Cookie（HttpOnly/SameSite=Lax/Path=/，与
+/// `?token=` 换发流同参）+ 302 `/`；失败按态重渲染表单带错误横幅
+/// （不回填凭证）；**未配置 → 404**（先于表单解析判定——与
+/// `/api/auth/login` 同口径，能力不暴露；中间件已兜无凭证请求的 401）。
+pub(crate) async fn login_submit(
+    State(st): State<Arc<crate::AppState>>,
+    form: Result<Form<LoginForm>, FormRejection>,
+) -> Response {
+    // 1. 未配置 → 404（serde/表单拒收不参与——畸形 body 同 404，REST 壳
+    //    同序：未配置优先于一切 body 语义）
+    if st.ldap_verifier.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let f = match form {
+        Ok(Form(f)) => f,
+        Err(rej) => {
+            return login_denied_page(StatusCode::BAD_REQUEST, &format!("表单解析失败：{rej}"));
+        }
+    };
+    // 与 REST 壳同口径 trim（管道内建号/审计用 trim 后值）
+    let username = f.username.trim().to_string();
+    match crate::login::login_core(&st, &username, &f.password, "web").await {
+        Ok((token, _created)) => login_success_response(&token),
+        Err(crate::login::LoginDenied::NotConfigured) => StatusCode::NOT_FOUND.into_response(),
+        Err(crate::login::LoginDenied::BadRequest(msg)) => {
+            login_denied_page(StatusCode::BAD_REQUEST, &msg)
+        }
+        Err(crate::login::LoginDenied::InvalidCredentials) => {
+            login_denied_page(StatusCode::UNAUTHORIZED, "用户名或密码错误")
+        }
+        Err(crate::login::LoginDenied::Unreachable) => login_denied_page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "登录暂不可用（上游不可达），请稍后重试",
+        ),
+        Err(crate::login::LoginDenied::Disabled) => {
+            login_denied_page(StatusCode::FORBIDDEN, "账号已被禁用，请联系管理员")
+        }
+    }
+}
+
+/// 登录失败重渲染：表单页 + 错误横幅（状态码随拒绝原因；不回填凭证）。
+fn login_denied_page(code: StatusCode, msg: &str) -> Response {
+    (
+        code,
+        Html(crate::ui::page(LOGIN_TITLE, &login_form_body(Some(msg)))),
+    )
+        .into_response()
+}
+
+/// 登录成功：Set-Cookie + 302 `/`（cookie 参数与 `?token=` 换发流同款
+/// ——单一格式权威 [`set_auth_cookie`]）。
+fn login_success_response(token: &str) -> Response {
+    let mut resp = found_redirect("/");
+    set_auth_cookie(&mut resp, token);
+    resp
 }
 
 /// 鉴权中间件本体（`from_fn_with_state` 挂载，state = token 身份表）。
@@ -267,7 +380,8 @@ pub(crate) async fn login_page() -> Response {
 /// 直挂面=超管专用，见模块文档）。未通过按面分流——`/api/*`、`/mcp`
 /// 与一切非 GET → 401，UI GET → 302 `/login`（GET `/login` 本身放行）。
 /// M50 Task 4 起 ldap 已配置时 POST `/api/auth/login` / POST `/login`
-/// 免鉴权放行（登录前无身份；未配置时前者恒 404——能力不暴露）。
+/// 免鉴权放行（登录前无身份；未配置时 `/api/auth/login` 恒 404、
+/// `/login` 无凭证 401——带有效凭证穿到 handler 亦 404，能力不暴露）。
 pub(crate) async fn auth_mw(
     State(ids): State<AuthIdentities>,
     req: Request,
@@ -315,10 +429,11 @@ pub(crate) async fn auth_mw(
     // M50 Task 4：login 免鉴权公开端点——登录前无身份可言（spec §3，
     // 同 GET /login 提示页公开先例）。ldap 已配置（`ldap_login_open`）时
     // POST `/api/auth/login`（REST，管道在 [`crate::login`]）与 POST
-    // `/login`（UI 表单，Task 7）放行——语义由各自 handler 收口；未配置
-    // 时 POST `/api/auth/login` 恒 404（能力不暴露，零漂移铁则——handler
-    // 的 NotConfigured 同语义，此处兜住无凭证请求），POST `/login` 落回
-    // 下方既有 401（Task 7 前无表单 handler，现状行为不动）。
+    // `/login`（UI 表单）放行——语义由各自 handler 收口；未配置时两者
+    // 均不出登录面：`/api/auth/login` 恒 404（handler 的 NotConfigured
+    // 同语义，此处兜住无凭证请求），`/login` 无凭证落回下方既有 401
+    // （Task 7 起 handler 对带有效凭证穿到路由的请求回 404——与 REST
+    // 面同口径，能力不暴露）。
     if method == Method::POST && (path == "/api/auth/login" || path == "/login") {
         if ids.ldap_login_open {
             return next.run(req).await;
@@ -763,6 +878,15 @@ fn exchange_response(path: &str, rest: Option<&str>, token: &str) -> Response {
         }
     };
     let mut resp = found_redirect(&location);
+    set_auth_cookie(&mut resp, token);
+    resp
+}
+
+/// 登录 cookie 下发（HttpOnly/SameSite=Lax/Path=/）：`?token=` 换发流与
+/// 表单登录流（M50 Task 7）共用——cookie 参数单一格式权威。token 由
+/// 服务端生成（64 hex，URL/Cookie 安全字符）或来自请求 URI 的百分号
+/// 转义 ASCII——from_str 失败仅剩防御位（warn 不阻断）。
+fn set_auth_cookie(resp: &mut Response, token: &str) {
     let cookie = format!("{AUTH_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/");
     match axum::http::HeaderValue::from_str(&cookie) {
         Ok(v) => {
@@ -772,7 +896,6 @@ fn exchange_response(path: &str, rest: Option<&str>, token: &str) -> Response {
             "auth_token 含 Cookie 头非法字符，登录 cookie 无法下发——请改用 URL/Cookie 安全字符（如 hex）"
         ),
     }
-    resp
 }
 
 #[cfg(test)]

@@ -3426,8 +3426,10 @@ pub(crate) async fn audit_user_event(st: &Arc<AppState>, kind: &str, actor: &str
 /// 用户审计事件落库（自定义 payload 面，M50 Task 5 起）：role_changed 等
 /// 事件的 payload 除 username 外携带操作参数（is_admin / id）——token
 /// 明文与 hash 仍永不进事件（R-M15-1）；失败仅 warn 不阻断——事件是
-/// 审计旁路，主写已提交（[`audit_user_event`] 同款旁路语义）。
-async fn audit_user_event_payload(
+/// 审计旁路，主写已提交（[`audit_user_event`] 同款旁路语义）。M50
+/// Task 7 起 UI 表单面（ui.rs set-admin / 令牌吊销）同款复用——REST/UI
+/// 同审计形状。
+pub(crate) async fn audit_user_event_payload(
     st: &Arc<AppState>,
     kind: &str,
     actor: &str,

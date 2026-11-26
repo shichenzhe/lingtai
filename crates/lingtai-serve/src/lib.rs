@@ -1013,7 +1013,13 @@ pub fn build_router_with_identities(
         .route_service("/mcp", mcp);
     match identities {
         Some(ids) => router
-            .route("/login", axum::routing::get(auth::login_page))
+            // M50 Task 7：GET 条件渲染（未配置 = M8 起静态提示页逐字节
+            // 零漂移 / 配置 = 表单）+ POST 表单壳（管道在 crate::login；
+            // 未配置态 handler 恒 404——与 /api/auth/login 同口径）
+            .route(
+                "/login",
+                axum::routing::get(auth::login_page).post(auth::login_submit),
+            )
             .layer(axum::middleware::from_fn_with_state(ids, auth::auth_mw)),
         None => router,
     }
