@@ -1046,6 +1046,89 @@ pub struct ExportBundle {
     pub transcripts: Vec<TranscriptRecord>,
 }
 
+/// （M56，spec §2，R-M56-3）抹除档位：`Memories` = 记忆 + 版本链 +
+/// 向量 + 边 + personal 图谱；`Full` = 前者 + transcripts + handoffs。
+/// events 审计流两档**恒匿名化**（R-M56-1：append-only 契约不破——
+/// 物理删审计反而违约 GDPR Art.30 处理记录义务）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PurgeScope {
+    /// 记忆面抹除（个人图谱 + 版本链 + 向量 + 边）。
+    Memories,
+    /// 全量抹除（+ transcripts + handoffs）。
+    Full,
+}
+
+impl PurgeScope {
+    /// 串形态（tombstone payload 的 `scope` 键值 / REST body 值域）。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Memories => "memories",
+            Self::Full => "full",
+        }
+    }
+}
+
+/// （M56，spec §2）抹除计数：各 DELETE/UPDATE 的**实际受影响行数**（幂等
+/// 语义：重跑对空集操作全 0）。tombstone payload 的 `counts` 键与此同源
+/// 十键；serve 响应体直接序列化本结构面。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PurgeCounts {
+    /// 删的 memories 行数（personal 子树全 status）。
+    pub memories: u64,
+    /// 删的 memory_versions 行数。
+    pub versions: u64,
+    /// 删的向量行数（sqlite mem_vec / PG memory_vectors）。
+    pub vectors: u64,
+    /// 删的 memory_edges 行数（触达个人记忆集的边）。
+    pub edges: u64,
+    /// 删的 entities 行数（personal 子树）。
+    pub entities: u64,
+    /// 删的 entity_relations 行数（personal 子树）。
+    pub entity_relations: u64,
+    /// 删的 transcripts 行数（Full 档；Memories 档恒 0）。
+    pub transcripts: u64,
+    /// 删的 handoffs 行数（from/to 任一为本用户；Full 档）。
+    pub handoffs: u64,
+    /// events **实际改写**行数（actor 改写 ∪ 白名单 payload.username 改写
+    /// ；幂等计数语义：已是 purged 形态的行不重算、不计数——重跑为 0）。
+    pub events_anonymized: u64,
+    /// 幸存记忆（共享 scope，R-M56-5）版本链 actor 匿名化行数（档内已删
+    /// versions 不重复计）。
+    pub surviving_versions_anonymized: u64,
+}
+
+/// （M56，R-M56-5）匿名化标识：`human:purged:<sha256(username) 前 8 hex>`
+/// ——同人多事件同标识（确定性幂等）、不可逆、可区分（不同用户不同短
+/// 哈希；8 hex = 32 bit 标识面，用途是可区分性非抗碰撞性，spec §2 裁定
+/// 形态）。
+pub fn purged_actor(username: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(username.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("human:purged:{}", &hex[..8])
+}
+
+/// （M56，spec §2）events payload.username 白名单 kind 集：`user.*` 族
+/// 审计事件（payload = `{"username": <目标用户>, ...}`——目标用户名须随
+/// 抹除同改为 [`purged_actor`] 形态）；其余 kind（`memory.*` /
+/// `memories.*`）payload **不动**（memory_id/signal 等已是不可关联 ID）。
+pub const PURGE_PAYLOAD_KINDS: [&str; 9] = [
+    "user.created",
+    "user.token_reset",
+    "user.disabled",
+    "user.enabled",
+    "user.deleted",
+    "user.role_changed",
+    "user.token_revoked",
+    "user.token_issued",
+    "user.ldap_login",
+];
+
+/// （M56，spec §2）tombstone 事件 kind：purge 完成（事务提交前）落一条
+/// 自证「抹除发生过」（GDPR 处理记录），payload 携 `{scope, counts 十键,
+/// username_purged}`、actor = 操作超管（调用方注入）。幂等重跑再落一条。
+pub const EVENT_USER_PURGED: &str = "user.purged";
+
 /// 存储后端（M3：SQLite 内置缺省 / PG 团队部署约定）。
 ///
 /// 语义约定随方法逐字保留自 SQLite 版：ID 小写 ULID；时间戳 RFC3339 UTC
@@ -1282,6 +1365,44 @@ pub trait StoreBackend: Send + Sync {
     /// （`modified_at DESC, id ASC` / `at DESC, id ASC`），导出可复现。
     /// 用户无任何行 → 空 bundle（不报错——存在性 404 在 serve 面）。
     async fn export_user_data(&self, username: &str) -> anyhow::Result<ExportBundle>;
+
+    /// （M56，spec §2）per-user 分层抹除（GDPR 删除权的数据面底座）：
+    /// 物理删个人数据本体 + events 匿名化 + tombstone 自证（R-M56-1），
+    /// **单事务原子**（PG 单事务 / SQLite 同锁单事务，
+    /// [`Self::delete_user_cascade`] 先例）。**不动 users/user_tokens 行**
+    /// （R-M56-8：purge 与删号正交，「重置」语义——离职终态 = purge +
+    /// 既有 DELETE）。
+    ///
+    /// - 判主（R-M56-9）：`personal:<username>` 全 status，
+    ///   [`Self::export_user_data`] 同款 substr 前缀谓词（两段精确 ∪ 冒号
+    ///   后继子树——M32 三段子 scope 归首段 owner，`personal:u1` 不误收
+    ///   `personal:u11`）。
+    /// - 清理序守 FK（memory_versions/向量先于 memories——NO ACTION 外键
+    ///   下先删 memories 会被拒）；边按端点触达清（`src IN 集 OR dst IN
+    ///   集`——[`Self::delete_edges_touching`] 语义的集形式，单事务内
+    ///   一条语句）；图谱 entities/entity_relations 同判主清（共享 scope
+    ///   不动，R-M56-5 正面锁）。
+    /// - `Full` 档增量：transcripts `owner = u` + handoffs `from_user = u
+    ///   OR to_user = u`（from 是个人署名、to 是个人收件，双向归属全清）。
+    /// - 匿名化（两档恒做，幂等）：events `actor = 'human:<u>'` →
+    ///   [`purged_actor`] 形态；白名单 kind（[`PURGE_PAYLOAD_KINDS`]）的
+    ///   payload.username 键值同改（非对象 payload / 无该键跳过；其余键
+    ///   与其余 kind payload 不动）。**幂等计数语义**：
+    ///   `events_anonymized` 只计实际改写的行（actor 改写 ∪ payload 键
+    ///   改写；WHERE 不含「已是 purged 形态」支——重跑各支零命中、计数
+    ///   恒 0）。幸存记忆（共享 scope 未删）的版本链 `actor = 'human:<u>'`
+    ///   同款匿名化（`surviving_versions_anonymized`；档内已删 versions
+    ///   不重复计）。
+    /// - tombstone：事务末 INSERT 事件 [`EVENT_USER_PURGED`]（actor =
+    ///   `operator`——调用方传 `human:<admin>` 形态；payload =
+    ///   `{scope, counts 十键, username_purged}`）。**幂等重跑再落一条**
+    ///   、全计数 0（对空集操作）。
+    async fn purge_user_data(
+        &self,
+        username: &str,
+        scope: PurgeScope,
+        operator: &str,
+    ) -> anyhow::Result<PurgeCounts>;
 
     /// 随机抽取 `n` 条 active 的 episodic 记忆（`ORDER BY RANDOM() LIMIT n`）。
     async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>>;

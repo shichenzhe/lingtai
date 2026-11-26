@@ -7402,6 +7402,20 @@ mod hybrid_tests {
         ) -> anyhow::Result<crate::backend::ExportBundle> {
             crate::backend::StoreBackend::export_user_data(self.inner.as_ref(), username).await
         }
+        async fn purge_user_data(
+            &self,
+            username: &str,
+            scope: crate::backend::PurgeScope,
+            operator: &str,
+        ) -> anyhow::Result<crate::backend::PurgeCounts> {
+            crate::backend::StoreBackend::purge_user_data(
+                self.inner.as_ref(),
+                username,
+                scope,
+                operator,
+            )
+            .await
+        }
         async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
             crate::backend::StoreBackend::random_active_episodic(self.inner.as_ref(), n).await
         }

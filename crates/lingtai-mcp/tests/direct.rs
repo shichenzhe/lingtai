@@ -1132,6 +1132,20 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     ) -> anyhow::Result<lingtai_core::backend::ExportBundle> {
         lingtai_core::backend::StoreBackend::export_user_data(self.inner.as_ref(), username).await
     }
+    async fn purge_user_data(
+        &self,
+        username: &str,
+        scope: lingtai_core::backend::PurgeScope,
+        operator: &str,
+    ) -> anyhow::Result<lingtai_core::backend::PurgeCounts> {
+        lingtai_core::backend::StoreBackend::purge_user_data(
+            self.inner.as_ref(),
+            username,
+            scope,
+            operator,
+        )
+        .await
+    }
     async fn random_active_episodic(
         &self,
         n: u32,

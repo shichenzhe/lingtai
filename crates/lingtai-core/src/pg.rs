@@ -38,13 +38,14 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Row};
 
 use crate::backend::{
-    AclRow, Edge, Entity, ExportBundle, GenCacheRow, KnnFilter, NewEdge, ProjectTeamRow, Relation,
-    ReplaceKind, Role, ScopeMetaRow, ScopeSel, ScopeView, StatsCounts, StoreBackend, TeamMemberRow,
-    TimeRange, TokenRecord, TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord,
-    VersionRow, Visibility, canonical_edge, ensure_acl_input, ensure_edge_hops, ensure_edge_input,
+    AclRow, EVENT_USER_PURGED, Edge, Entity, ExportBundle, GenCacheRow, KnnFilter, NewEdge,
+    PURGE_PAYLOAD_KINDS, ProjectTeamRow, PurgeCounts, PurgeScope, Relation, ReplaceKind, Role,
+    ScopeMetaRow, ScopeSel, ScopeView, StatsCounts, StoreBackend, TeamMemberRow, TimeRange,
+    TokenRecord, TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow,
+    Visibility, canonical_edge, ensure_acl_input, ensure_edge_hops, ensure_edge_input,
     ensure_edge_scopes, ensure_entity_input, ensure_handoff_input, ensure_relation_input,
     ensure_relation_scopes, ensure_scope_input, ensure_user_exists, escape_like,
-    normalize_entity_name, valid_username_shape,
+    normalize_entity_name, purged_actor, valid_username_shape,
 };
 use crate::index::{MemFilter, SearchHit};
 use crate::model::{
@@ -1562,6 +1563,15 @@ fn extversion_at_least(ver: &str, want_ma: u32, want_mi: u32) -> bool {
 }
 
 impl PgStore {
+    /// （M56 Task 2，spec §2）`personal:<u>` 判主谓词（T1
+    /// [`PgStore::export_user_data`] 同式，与 SQLite 版**逐字对齐**——
+    /// `$1::text` 绑 `personal:<username>` 全形，substr 字节序等值不走
+    /// ILIKE）。多表复用（memories 子查询/直删、entities、
+    /// entity_relations）；[`Self::purge_user_data`] 消费。
+    const PERSONAL_PRED: &str = "(scope = $1::text
+        OR (substr(scope, 1, length($1::text)) = $1::text
+            AND substr(scope, length($1::text) + 1, 1) = ':'))";
+
     /// users 行 → [`UserRecord`]（M15；列序与各查询一致，RFC3339 TEXT 直读）。
     fn row_to_user(r: &sqlx::postgres::PgRow) -> anyhow::Result<UserRecord> {
         Ok(UserRecord {
@@ -2370,6 +2380,210 @@ impl StoreBackend for PgStore {
             memories,
             transcripts,
         })
+    }
+
+    /// （M56 Task 2，spec §2）per-user 分层抹除（trait 文档同语义）：
+    /// 单事务（[`PgStore::delete_user_cascade`] 先例）依 FK 序物理删
+    /// personal 子树（memory_versions → memory_vectors → memory_edges →
+    /// memories → 图谱两表）+ `Full` 档 transcripts/handoffs + events/
+    /// 幸存版本链匿名化 + tombstone。要点：
+    ///
+    /// - 子表 `IN (SELECT …)` 子查询形态（PG 无占位数上限）；
+    ///   memory_vectors 是普通表（FK REFERENCES memories——NO ACTION，
+    ///   向量行先删否则 memories 删除被拒）。
+    /// - events 匿名化 UPDATE 单语句 CASE 形态：WHERE 两析取支（actor
+    ///   等值 / 白名单 kind + payload.username 等值）各自保证至少一列
+    ///   实际改值，rows_affected = **实际改写行数**——幂等重跑两支零
+    ///   命中、计数恒 0（WHERE 刻意不含「actor 已是 purged 形态」支，
+    ///   含之会把已改写行再计一遍）。payload 是 JSONB（恒合法 JSON），
+    ///   `jsonb_typeof = 'object'` 守卫非对象行（数组/标量 `->>` 得
+    ///   NULL 不命中，实测无错路径）；改写用 `jsonb_set`（只动
+    ///   username 键，其余键原样）。
+    /// - tombstone 同事务末落（[`EVENT_USER_PURGED`]），payload 十键
+    ///   counts 与返回值同源。
+    async fn purge_user_data(
+        &self,
+        username: &str,
+        scope: PurgeScope,
+        operator: &str,
+    ) -> anyhow::Result<PurgeCounts> {
+        let human_actor = format!("human:{username}");
+        let purged = purged_actor(username);
+        let personal = format!("personal:{username}");
+        let kinds: Vec<String> = PURGE_PAYLOAD_KINDS.iter().map(|s| s.to_string()).collect();
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("begin tx for purge user data")?;
+        // ① memory_versions（FK 子行先行——NO ACTION 外键下先删 memories
+        //    会被拒；version 行随记忆集整链清）
+        let versions = sqlx::query(&format!(
+            "DELETE FROM memory_versions WHERE memory_id IN (
+               SELECT id FROM memories WHERE {})",
+            Self::PERSONAL_PRED
+        ))
+        .bind(&personal)
+        .execute(&mut *tx)
+        .await
+        .context("purge: delete memory_versions")?
+        .rows_affected();
+        // ② 向量（普通表——IN 子查询即可；FK 要求先于 memories）
+        let vectors = sqlx::query(&format!(
+            "DELETE FROM memory_vectors WHERE memory_id IN (
+               SELECT id FROM memories WHERE {})",
+            Self::PERSONAL_PRED
+        ))
+        .bind(&personal)
+        .execute(&mut *tx)
+        .await
+        .context("purge: delete memory_vectors")?
+        .rows_affected();
+        // ③ 边：触达个人记忆集即删（delete_edges_touching 的集形式）
+        let edges = sqlx::query(&format!(
+            "DELETE FROM memory_edges WHERE src_id IN (
+               SELECT id FROM memories WHERE {})
+               OR dst_id IN (
+               SELECT id FROM memories WHERE {})",
+            Self::PERSONAL_PRED,
+            Self::PERSONAL_PRED
+        ))
+        .bind(&personal)
+        .execute(&mut *tx)
+        .await
+        .context("purge: delete touching edges")?
+        .rows_affected();
+        // ④ memories（判主直删——全 status 无过滤）
+        let memories = sqlx::query(&format!(
+            "DELETE FROM memories WHERE {}",
+            Self::PERSONAL_PRED
+        ))
+        .bind(&personal)
+        .execute(&mut *tx)
+        .await
+        .context("purge: delete memories")?
+        .rows_affected();
+        // ⑤ 图谱：关系先行再实体；判主同谓词（子树同删），共享 scope
+        //    不动（R-M56-5）
+        let entity_relations = sqlx::query(&format!(
+            "DELETE FROM entity_relations WHERE {}",
+            Self::PERSONAL_PRED
+        ))
+        .bind(&personal)
+        .execute(&mut *tx)
+        .await
+        .context("purge: delete entity_relations")?
+        .rows_affected();
+        let entities = sqlx::query(&format!(
+            "DELETE FROM entities WHERE {}",
+            Self::PERSONAL_PRED
+        ))
+        .bind(&personal)
+        .execute(&mut *tx)
+        .await
+        .context("purge: delete entities")?
+        .rows_affected();
+        // ⑥ Full 档增量：transcripts（owner 等值）+ handoffs（from/to
+        //    双向归属全清）；Memories 档两表不动（R-M56-3）
+        let (transcripts, handoffs) = match scope {
+            PurgeScope::Memories => (0u64, 0u64),
+            PurgeScope::Full => {
+                let t = sqlx::query("DELETE FROM transcripts WHERE owner = $1::text")
+                    .bind(username)
+                    .execute(&mut *tx)
+                    .await
+                    .context("purge: delete transcripts (full)")?
+                    .rows_affected();
+                let h = sqlx::query(
+                    "DELETE FROM handoffs WHERE from_user = $1::text OR to_user = $1::text",
+                )
+                .bind(username)
+                .execute(&mut *tx)
+                .await
+                .context("purge: delete handoffs (full)")?
+                .rows_affected();
+                (t, h)
+            }
+        };
+        // ⑦ events 匿名化（两档恒做，幂等——单语句 CASE 形态见方法注；
+        //    白名单 kind 集 = ANY($4) 参数绑定，与 SQLite 版字面 IN 同集）
+        let events_anonymized = sqlx::query(
+            "UPDATE events SET
+               actor = CASE WHEN actor = $1::text THEN $2::text ELSE actor END,
+               payload = CASE WHEN kind = ANY($4)
+                                  AND jsonb_typeof(payload) = 'object'
+                                  AND payload->>'username' = $3::text
+                             THEN jsonb_set(payload, '{username}', to_jsonb($2::text))
+                             ELSE payload END
+             WHERE actor = $1::text
+                OR (kind = ANY($4)
+                    AND jsonb_typeof(payload) = 'object'
+                    AND payload->>'username' = $3::text)",
+        )
+        .bind(&human_actor)
+        .bind(&purged)
+        .bind(username)
+        .bind(&kinds)
+        .execute(&mut *tx)
+        .await
+        .context("purge: anonymize events")?
+        .rows_affected();
+        // ⑧ 幸存版本链匿名化：actor=human:<u> 且所属记忆在场（共享
+        //    scope 未删）——同款 purged 形态；已删版本①步清空、不重复计
+        let surviving_versions_anonymized = sqlx::query(
+            "UPDATE memory_versions SET actor = $2::text
+             WHERE actor = $1::text
+               AND EXISTS (SELECT 1 FROM memories
+                           WHERE memories.id = memory_versions.memory_id)",
+        )
+        .bind(&human_actor)
+        .bind(&purged)
+        .execute(&mut *tx)
+        .await
+        .context("purge: anonymize surviving versions")?
+        .rows_affected();
+        // ⑨ tombstone：同事务末落（提交即自证「抹除发生过」）
+        let counts = PurgeCounts {
+            memories,
+            versions,
+            vectors,
+            edges,
+            entities,
+            entity_relations,
+            transcripts,
+            handoffs,
+            events_anonymized,
+            surviving_versions_anonymized,
+        };
+        let tombstone = serde_json::json!({
+            "scope": scope.as_str(),
+            "counts": {
+                "memories": counts.memories,
+                "versions": counts.versions,
+                "vectors": counts.vectors,
+                "edges": counts.edges,
+                "entities": counts.entities,
+                "entity_relations": counts.entity_relations,
+                "transcripts": counts.transcripts,
+                "handoffs": counts.handoffs,
+                "events_anonymized": counts.events_anonymized,
+                "surviving_versions_anonymized": counts.surviving_versions_anonymized,
+            },
+            "username_purged": purged,
+        });
+        sqlx::query(
+            "INSERT INTO events (id, kind, actor, payload, at) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(new_ulid())
+        .bind(EVENT_USER_PURGED)
+        .bind(operator)
+        .bind(Json(tombstone))
+        .bind(Utc::now())
+        .execute(&mut *tx)
+        .await
+        .context("purge: insert tombstone")?;
+        tx.commit().await.context("commit purge user data")?;
+        Ok(counts)
     }
 
     /// 随机抽取 `n` 条 active 的 episodic 记忆（`ORDER BY RANDOM() LIMIT n`）。
@@ -10461,6 +10675,508 @@ mod dual_tests {
             assert!(
                 empty.memories.is_empty() && empty.transcripts.is_empty(),
                 "[{name}] 空用户 = 空 bundle"
+            );
+        }
+    }
+
+    // ---- M56 Task 2：purge_user_data——分层抹除 + 匿名化 + tombstone ----
+
+    /// M56 夹具：指定 scope/status 的记忆入参。
+    fn purge_mem(body: &str, status: MemoryStatus, scope: &str) -> NewMemory {
+        let mut m = nm(body);
+        m.status = status;
+        m.scope = scope.into();
+        m
+    }
+
+    /// M56 夹具：给在场记忆追加一版快照（版本行 actor = 入参——update 的
+    /// 快照语义：actor 是操作者）。
+    async fn purge_version(b: &Arc<dyn StoreBackend>, id: &str, scope: &str, actor: &str) {
+        let m = purge_mem("追加版本后的新行", MemoryStatus::Active, scope);
+        b.update_memory(id, &m, actor, "m56-test").await.unwrap();
+    }
+
+    /// M56 夹具：最小交接单（note 四键齐形态、其余 JSON 列空数组、无父单）。
+    fn purge_handoff(from: &str, to: &str) -> NewHandoff {
+        NewHandoff {
+            from_user: from.into(),
+            from_machine: None,
+            from_agent: None,
+            to_user: to.into(),
+            to_machine: None,
+            to_agent: None,
+            note: serde_json::json!({
+                "state": "m56 测试交接",
+                "decisions": [],
+                "next_steps": [],
+                "pitfalls": [],
+            }),
+            docs: serde_json::json!([]),
+            memory_snapshots: serde_json::json!([]),
+            session_refs: serde_json::json!([]),
+            parent_handoff_id: None,
+        }
+    }
+
+    /// （M56 Task 2，spec §2/§6）memories 档双后端等价：personal:<u1>
+    /// 行/versions/vectors 零残留（FK 序验证）；触碰 u1 记忆的边零残留、
+    /// 他人间边保留；图谱 personal 清（子树同删）、`team:t` 图谱与记忆
+    /// 行数不变（R-M56-5 正面锁）；transcripts 不动（R-M56-3）；
+    /// users/user_tokens 行不动（R-M56-8）；幸存共享记忆版本链匿名化；
+    /// tombstone counts 与实删数一致、actor=operator；purge 后常规读写
+    /// 不炸。与 sqlite inline 同族用例逐断言等价。
+    #[tokio::test]
+    async fn purge_user_data_memories_scope_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let m1 = b
+                .add_memory(&purge_mem("u1 主行", MemoryStatus::Active, "personal:u1"))
+                .await
+                .unwrap();
+            let m2 = b
+                .add_memory(&purge_mem("u1 次行", MemoryStatus::Active, "personal:u1"))
+                .await
+                .unwrap();
+            let m3 = b
+                .add_memory(&purge_mem(
+                    "u1 子树冲突",
+                    MemoryStatus::Conflict,
+                    "personal:u1:proj",
+                ))
+                .await
+                .unwrap();
+            let m11 = b
+                .add_memory(&purge_mem("u11 边界", MemoryStatus::Active, "personal:u11"))
+                .await
+                .unwrap();
+            let m4 = b
+                .add_memory(&purge_mem("u2 甲", MemoryStatus::Active, "personal:u2"))
+                .await
+                .unwrap();
+            let m5 = b
+                .add_memory(&purge_mem("u2 乙", MemoryStatus::Active, "personal:u2"))
+                .await
+                .unwrap();
+            let t1 = b
+                .add_memory(&purge_mem("团队一", MemoryStatus::Active, "team:t"))
+                .await
+                .unwrap();
+            let t2 = b
+                .add_memory(&purge_mem("团队二", MemoryStatus::Active, "team:t"))
+                .await
+                .unwrap();
+            purge_version(b, &m1.id, "personal:u1", "human:u1").await;
+            purge_version(b, &t1.id, "team:t", "human:u1").await;
+            purge_version(b, &m4.id, "personal:u2", "human:u2").await;
+            b.upsert_vector(&m1.id, 2, &[0.1, 0.9]).await.unwrap();
+            b.upsert_vector(&m3.id, 2, &[0.2, 0.8]).await.unwrap();
+            b.upsert_vector(&t1.id, 2, &[0.3, 0.7]).await.unwrap();
+            b.replace_edges(&m1.id, &[new_edge(&m2.id, 0.5)])
+                .await
+                .unwrap();
+            b.replace_edges(&m4.id, &[new_edge(&m5.id, 0.6)])
+                .await
+                .unwrap();
+            b.replace_edges(&t1.id, &[new_edge(&t2.id, 0.7)])
+                .await
+                .unwrap();
+            let e1 = b.upsert_entity("张三", "personal:u1", None).await.unwrap();
+            let e2 = b.upsert_entity("李四", "personal:u1", None).await.unwrap();
+            b.insert_relation(&e1, &e2, "协作", &m1.id, "personal:u1")
+                .await
+                .unwrap();
+            let e3 = b.upsert_entity("王五", "team:t", None).await.unwrap();
+            let e4 = b.upsert_entity("赵六", "team:t", None).await.unwrap();
+            b.insert_relation(&e3, &e4, "汇报", &t1.id, "team:t")
+                .await
+                .unwrap();
+            b.upsert_transcript(&nt_owner("u1", "s-u1", "u1 会话"))
+                .await
+                .unwrap();
+            b.upsert_transcript(&nt_owner("u2", "s-u2", "u2 会话"))
+                .await
+                .unwrap();
+            b.append_event(&NewEvent {
+                kind: "user.created".into(),
+                actor: "human:u1".into(),
+                payload: serde_json::json!({ "username": "u1" }),
+            })
+            .await
+            .unwrap();
+            b.append_event(&NewEvent {
+                kind: "user.created".into(),
+                actor: "human:admin".into(),
+                payload: serde_json::json!({ "username": "u1", "is_admin": false }),
+            })
+            .await
+            .unwrap();
+            b.append_event(&NewEvent {
+                kind: "memory.feedback".into(),
+                actor: "human:u1".into(),
+                payload: serde_json::json!({ "memory_id": t1.id, "signal": "adopted" }),
+            })
+            .await
+            .unwrap();
+            b.append_event(&NewEvent {
+                kind: "user.created".into(),
+                actor: "human:u2".into(),
+                payload: serde_json::json!({ "username": "u2" }),
+            })
+            .await
+            .unwrap();
+            b.create_user("u1", &"a".repeat(64), false, None)
+                .await
+                .unwrap();
+            b.create_user("u2", &"b".repeat(64), false, None)
+                .await
+                .unwrap();
+
+            let counts = b
+                .purge_user_data("u1", PurgeScope::Memories, "human:admin")
+                .await
+                .unwrap();
+            assert_eq!(
+                counts,
+                PurgeCounts {
+                    memories: 3,
+                    versions: 1,
+                    vectors: 2,
+                    edges: 1,
+                    entities: 2,
+                    entity_relations: 1,
+                    transcripts: 0,
+                    handoffs: 0,
+                    events_anonymized: 3,
+                    surviving_versions_anonymized: 1,
+                },
+                "[{name}] counts 与实删数一致（events 3 = actor 改写 2 + payload 键改写 1）"
+            );
+
+            let bundle = b.export_user_data("u1").await.unwrap();
+            assert!(
+                bundle.memories.is_empty(),
+                "[{name}] personal:<u1> 记忆零残留"
+            );
+            assert_eq!(
+                bundle.transcripts.len(),
+                1,
+                "[{name}] memories 档不动 transcripts"
+            );
+            assert_eq!(
+                b.export_user_data("u2").await.unwrap().memories.len(),
+                2,
+                "[{name}] 他人记忆不动"
+            );
+            assert!(
+                b.get_memory_quiet(&m11.id).await.unwrap().is_some(),
+                "[{name}] 前缀边界 personal:u11 不误删"
+            );
+            assert!(b.get_memory_quiet(&t1.id).await.unwrap().is_some());
+            assert!(b.get_memory_quiet(&t2.id).await.unwrap().is_some());
+            assert!(b.list_versions(&m1.id).await.unwrap().is_empty());
+            assert!(b.list_versions(&m2.id).await.unwrap().is_empty());
+            assert!(b.list_versions(&m3.id).await.unwrap().is_empty());
+            let tv = b.list_versions(&t1.id).await.unwrap();
+            assert_eq!(tv.len(), 1);
+            assert_eq!(
+                tv[0].1, "human:purged:bb82030d",
+                "[{name}] 幸存版本链 actor 匿名化"
+            );
+            assert_eq!(
+                b.list_versions(&m4.id).await.unwrap()[0].1,
+                "human:u2",
+                "[{name}] 他人版本链不动"
+            );
+            let vids: Vec<String> = b
+                .get_all_vectors()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .collect();
+            assert!(
+                !vids.contains(&m1.id) && !vids.contains(&m3.id),
+                "[{name}] u1 向量零残留"
+            );
+            assert!(vids.contains(&t1.id), "[{name}] team 向量保留");
+            assert!(
+                b.edges_for(&[m1.id.clone(), m2.id.clone()], 1)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 触达 u1 记忆的边零残留"
+            );
+            assert_eq!(
+                b.edges_for(&[m4.id.clone(), m5.id.clone()], 1)
+                    .await
+                    .unwrap()
+                    .len(),
+                1,
+                "[{name}] 他人间边保留"
+            );
+            assert_eq!(
+                b.edges_for(&[t1.id.clone(), t2.id.clone()], 1)
+                    .await
+                    .unwrap()
+                    .len(),
+                1,
+                "[{name}] team 边保留"
+            );
+            assert!(
+                b.entities_for("personal:u1", None)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] personal 实体零残留"
+            );
+            assert!(
+                b.relations_from_entities("personal:u1", &[e1.clone(), e2.clone()], 1)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] personal:<u1> entity_relations 零残留"
+            );
+            assert_eq!(
+                b.entities_for("team:t", None).await.unwrap().len(),
+                2,
+                "[{name}] team:t 实体不动"
+            );
+            assert_eq!(
+                b.relations_from_entities("team:t", &[e3.clone(), e4.clone()], 1)
+                    .await
+                    .unwrap()
+                    .len(),
+                1,
+                "[{name}] team:t 图谱不动"
+            );
+            let created = b.list_events_by_kind("user.created", 10).await.unwrap();
+            let u1_rows: Vec<_> = created
+                .iter()
+                .filter(|e| {
+                    e.payload.get("username").and_then(|v| v.as_str())
+                        == Some("human:purged:bb82030d")
+                })
+                .collect();
+            assert_eq!(
+                u1_rows.len(),
+                2,
+                "[{name}] u1 的 user.created 两行 payload.username 均改 purged 形态"
+            );
+            assert!(
+                u1_rows.iter().any(|e| e.actor == "human:purged:bb82030d"),
+                "[{name}] actor=human:u1 行 actor 同改"
+            );
+            assert!(
+                u1_rows.iter().any(|e| e.actor == "human:admin"),
+                "[{name}] actor=human:admin 行 actor 不动（payload.username 键判主）"
+            );
+            let admin_row = u1_rows
+                .iter()
+                .find(|e| e.actor == "human:admin")
+                .expect("[{name}] payload 带 is_admin 的行在场");
+            assert_eq!(
+                admin_row.payload.get("is_admin"),
+                Some(&serde_json::json!(false)),
+                "[{name}] 白名单改写只动 username 键（其余键原样）"
+            );
+            let fb = b.list_events_by_kind("memory.feedback", 10).await.unwrap();
+            assert_eq!(fb.len(), 1);
+            assert_eq!(fb[0].actor, "human:purged:bb82030d");
+            assert_eq!(
+                fb[0].payload.get("memory_id").and_then(|v| v.as_str()),
+                Some(t1.id.as_str()),
+                "[{name}] memory.feedback payload.memory_id 不动"
+            );
+            assert_eq!(
+                created.iter().filter(|e| e.actor == "human:u2").count(),
+                1,
+                "[{name}] 他人事件不动"
+            );
+            let ts = b.list_events_by_kind("user.purged", 10).await.unwrap();
+            assert_eq!(ts.len(), 1);
+            assert_eq!(
+                ts[0].actor, "human:admin",
+                "[{name}] tombstone actor = 操作超管"
+            );
+            assert_eq!(
+                ts[0].payload.get("scope"),
+                Some(&serde_json::json!("memories"))
+            );
+            assert_eq!(
+                ts[0].payload.get("username_purged"),
+                Some(&serde_json::json!("human:purged:bb82030d"))
+            );
+            assert_eq!(
+                ts[0].payload.get("counts"),
+                Some(&serde_json::json!({
+                    "memories": 3, "versions": 1, "vectors": 2, "edges": 1,
+                    "entities": 2, "entity_relations": 1,
+                    "transcripts": 0, "handoffs": 0,
+                    "events_anonymized": 3, "surviving_versions_anonymized": 1,
+                })),
+                "[{name}] tombstone counts 十键与实删数一致"
+            );
+            // FK 序验证：purge 后常规读写不炸
+            let _tid = b
+                .issue_token("u2", &"e".repeat(64), "post-purge", None)
+                .await
+                .unwrap();
+            let u = b
+                .find_user_by_token_hash(&"e".repeat(64))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(u.username, "u2");
+            let fresh = b
+                .add_memory(&purge_mem("purge 后新写", MemoryStatus::Active, "team:t"))
+                .await
+                .unwrap();
+            purge_version(b, &fresh.id, "team:t", "human:admin").await;
+            assert_eq!(
+                b.list_versions(&fresh.id).await.unwrap().len(),
+                1,
+                "[{name}] purge 后新写 + 版本快照照常"
+            );
+            assert!(
+                b.get_user("u1").await.unwrap().is_some(),
+                "[{name}] R-M56-8：users 行不动"
+            );
+            assert_eq!(
+                b.list_tokens("u1").await.unwrap().len(),
+                1,
+                "[{name}] R-M56-8：user_tokens 行不动"
+            );
+            assert!(
+                b.find_user_by_token_hash(&"a".repeat(64))
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+
+    /// （M56 Task 2，spec §2/§6）full 档双后端等价：+transcripts 恰
+    /// owner=u1 清（u2 不动）+handoffs 双向清（纯他人交接保留）；幂等
+    /// 重跑全计数 0、tombstone 再落、已是 purged 形态不重算。与 sqlite
+    /// inline 同族用例逐断言等价。
+    #[tokio::test]
+    async fn purge_user_data_full_scope_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            b.add_memory(&purge_mem("u1 唯一", MemoryStatus::Active, "personal:u1"))
+                .await
+                .unwrap();
+            b.add_memory(&purge_mem("u2 私有", MemoryStatus::Active, "personal:u2"))
+                .await
+                .unwrap();
+            let t1 = b
+                .add_memory(&purge_mem("团队宿主", MemoryStatus::Active, "team:t"))
+                .await
+                .unwrap();
+            purge_version(b, &t1.id, "team:t", "human:u1").await;
+            b.upsert_transcript(&nt_owner("u1", "s-u1", "u1 会话"))
+                .await
+                .unwrap();
+            b.upsert_transcript(&nt_owner("u2", "s-u2", "u2 会话"))
+                .await
+                .unwrap();
+            b.create_handoff(&purge_handoff("u1", "u2")).await.unwrap();
+            b.create_handoff(&purge_handoff("u2", "u1")).await.unwrap();
+            b.create_handoff(&purge_handoff("u2", "u3")).await.unwrap();
+            b.append_event(&NewEvent {
+                kind: "user.created".into(),
+                actor: "human:u1".into(),
+                payload: serde_json::json!({ "username": "u1" }),
+            })
+            .await
+            .unwrap();
+            b.create_user("u1", &"c".repeat(64), false, None)
+                .await
+                .unwrap();
+
+            let counts = b
+                .purge_user_data("u1", PurgeScope::Full, "human:admin")
+                .await
+                .unwrap();
+            assert_eq!(
+                counts,
+                PurgeCounts {
+                    memories: 1,
+                    transcripts: 1,
+                    handoffs: 2,
+                    events_anonymized: 1,
+                    surviving_versions_anonymized: 1,
+                    ..PurgeCounts::default()
+                },
+                "[{name}] full 档 = memories 档全部 + transcripts + handoffs（双向）"
+            );
+            let bundle = b.export_user_data("u1").await.unwrap();
+            assert!(
+                bundle.memories.is_empty() && bundle.transcripts.is_empty(),
+                "[{name}] full 档 u1 记忆与转录全清"
+            );
+            assert_eq!(
+                b.export_user_data("u2").await.unwrap().transcripts.len(),
+                1,
+                "[{name}] u2 transcripts 不动"
+            );
+            let all = b.list_handoffs_all(&[]).await.unwrap();
+            assert_eq!(all.len(), 1, "[{name}] 纯他人交接保留");
+            assert_eq!(
+                (all[0].from_user.as_str(), all[0].to_user.as_str()),
+                ("u2", "u3")
+            );
+            assert!(
+                b.list_handoffs("u1", "all", &[]).await.unwrap().is_empty(),
+                "[{name}] u1 双向交接全清"
+            );
+            let created = b.list_events_by_kind("user.created", 10).await.unwrap();
+            assert_eq!(
+                (
+                    created[0].actor.as_str(),
+                    created[0].payload.get("username")
+                ),
+                (
+                    "human:purged:bb82030d",
+                    Some(&serde_json::json!("human:purged:bb82030d"))
+                ),
+                "[{name}] actor 与 payload.username 双改"
+            );
+
+            let again = b
+                .purge_user_data("u1", PurgeScope::Full, "human:admin")
+                .await
+                .unwrap();
+            assert_eq!(
+                again,
+                PurgeCounts::default(),
+                "[{name}] 幂等重跑对空集操作 = 各计数全 0"
+            );
+            assert_eq!(
+                b.list_events_by_kind("user.purged", 10)
+                    .await
+                    .unwrap()
+                    .len(),
+                2,
+                "[{name}] 幂等重跑 tombstone 再落一条"
+            );
+            let created2 = b.list_events_by_kind("user.created", 10).await.unwrap();
+            assert_eq!(
+                created2[0].actor, "human:purged:bb82030d",
+                "[{name}] 已是 purged 形态不重算（幂等重跑后值稳定）"
+            );
+            assert_eq!(
+                created2[0].payload.get("username"),
+                Some(&serde_json::json!("human:purged:bb82030d"))
+            );
+            assert!(
+                b.get_user("u1").await.unwrap().is_some(),
+                "[{name}] R-M56-8：users 行不动"
+            );
+            assert_eq!(
+                b.list_tokens("u1").await.unwrap().len(),
+                1,
+                "[{name}] R-M56-8：user_tokens 行不动"
             );
         }
     }
