@@ -14,7 +14,7 @@
 | **R-M51-5 单开提案** | 每目标同时至多一条 open（status=pending）提案，edit/deprecate 不分——「一条一条过」评审纪律；并发双提案由 store 单事务校验原子拒后者 | 多开提案并行评审（陈旧全量快照互相覆盖、评审负担） |
 | **R-M51-6 零 schema 迁移** | 提案行 = 既有 memories 表、指针 = sources 列、conflict = 既有状态——不动 schema，与 M50 的 v16 users 表迁移零撞车（并行线安全） | 提案独立表 / 目标行加 proposed_* 列 |
 | **R-M51-7 门与身份** | direct 面：`personal:*` 目标 owner 段须等于配置 owner（镜像 mem_source T2 自查门），team/project 放行（trusted-operator 教义）；rest 面：新端点走既有 Writer-on-scope 守卫；**裁决权不变** = 按条目 scope Admin（M9-T3）；提案 actor 随面：direct 恒 `"agent"`（R-M18-1 actor 位不动），rest 面 = guard 身份 `human:<user>`（token 即人的身份，agent 经 local gateway 是人的委托——审计口径诚实于传输身份）；apply 版本链 actor = 裁决人 `human:<user>` | 提案 actor 全面恒 agent（rest 面无法区分真人脚本与 gateway 委托，不如如实记传输身份）；direct 面加 HTTP 式 ACL（该面无 AuthContext 是既有现状） |
-| **R-M51-8 v1 范围收口** | mem_edit 可改 body/title/tags/confidence（对齐 REST PATCH 四字段）；type 不可改（递延）；目标 status 限 active（pending/conflict/archived 拒）；reason：mem_deprecate 必填、mem_edit 可选（缺省实义默认沿 T6-M3） | mem_edit 改 type（身份漂移）；提案作用于非 active 行（pending 行已在评审、conflict 行归 dream audit pass 管） |
+| **R-M51-8 v1 范围收口** | mem_edit 可改 body/title/tags/confidence（对齐 REST PATCH 四字段）；type 不可改（递延）；目标 status 限 active（pending/conflict/archived 拒）；reason：仅 mem_deprecate 必填（提案 body 兼审计 payload）——mem_edit 无独立 reason 落点（audit reason 用面缺省常量，沿 T6-M3 实义默认口径） | mem_edit 改 type（身份漂移）；提案作用于非 active 行（pending 行已在评审、conflict 行归 dream audit pass 管） |
 
 **非目标（v1 明确不做）**：提案自动过期归档、批量提案、提案间合并/diff 视图（UI 增强）、MCP 面提案状态专查工具（mem_get 提案行 id 已可得 status）、GAP-3 反馈信号联动、edit 提案部分字段 diff 应用（提案恒全量快照）。
 
@@ -133,7 +133,7 @@ async fn propose_deprecate(&self, target_id: &str, reason: &str) -> anyhow::Resu
 
 | 端点 | 门 | 语义 |
 |---|---|---|
-| `POST /api/memories/{id}/edit-proposal` | Writer-on-目标scope（沿 PATCH get→denied 顺序） | body `{body?, title?, tags?, confidence?, reason?}`（至少一项内容字段）→ `lt.propose_edit` → 200 提案 Dto |
+| `POST /api/memories/{id}/edit-proposal` | Writer-on-目标scope（沿 PATCH get→denied 顺序） | body `{body?, title?, tags?, confidence?}`（至少一项内容字段）→ `lt.propose_edit` → 200 提案 Dto |
 | `POST /api/memories/{id}/deprecate-proposal` | 同上 | body `{reason}`（必填）→ `lt.propose_deprecate` → 200 提案 Dto |
 
 - actor = `guard.actor()`，缺失回落 `x-lingtai-actor` 头（沿 PATCH 既有）；reason 缺省 `"edit proposal via REST"` / `"deprecation proposal via REST"`。
