@@ -212,6 +212,74 @@ pub struct NewEvent {
     pub payload: serde_json::Value,
 }
 
+// ---- M51：Agent 自编辑提案（GAP-2，spec 2026-11-26）----
+
+/// edit 提案行 sources 指针前缀（联结语义沿 lt:promote:/lt:generalize:
+/// 先例——提案行 → 目标原件）。
+pub const EDIT_PROPOSAL_POINTER_PREFIX: &str = "lt:edit:";
+
+/// deprecate 提案行 sources 指针前缀。
+pub const DEPRECATE_PROPOSAL_POINTER_PREFIX: &str = "lt:deprecate:";
+
+/// 提案 kind（指针前缀唯一判定——R-M51-2）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProposalKind {
+    Edit,
+    Deprecate,
+}
+
+/// 提案内容字段（mem_edit PATCH 式四字段；全 Option，至少一项由
+/// store 层 `is_empty` 校验拒全空）。
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub struct ProposalPatch {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+}
+
+impl ProposalPatch {
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.body.is_none()
+            && self.tags.is_none()
+            && self.confidence.is_none()
+    }
+}
+
+/// sources → 提案 kind 与目标 id（R-M51-2：kind 唯一事实源）。无前缀 /
+/// 空 id 残形 / 双前缀脏数据 → None（apply 侧按 IllegalTransition 拒）。
+pub fn proposal_kind_of(sources: &[String]) -> Option<(ProposalKind, String)> {
+    let mut found: Option<(ProposalKind, String)> = None;
+    for s in sources {
+        let hit = s
+            .strip_prefix(EDIT_PROPOSAL_POINTER_PREFIX)
+            .filter(|id| !id.is_empty())
+            .map(|id| (ProposalKind::Edit, id.to_string()))
+            .or_else(|| {
+                s.strip_prefix(DEPRECATE_PROPOSAL_POINTER_PREFIX)
+                    .filter(|id| !id.is_empty())
+                    .map(|id| (ProposalKind::Deprecate, id.to_string()))
+            });
+        if hit.is_some() {
+            if found.is_some() {
+                return None; // 双前缀：脏数据防御
+            }
+            found = hit;
+        }
+    }
+    found
+}
+
+/// 是否提案行（目标行嵌套提案检查与门面批准分支共用）。
+pub fn is_proposal_memory(sources: &[String]) -> bool {
+    proposal_kind_of(sources).is_some()
+}
+
 // ---- M46：handoffs 交接单（跨用户会话交接通道） ----
 
 /// 交接单状态（M46）：`pending`（待受赠人接手）→ `accepted`（已接手）
@@ -482,5 +550,31 @@ mod tests {
         assert_eq!(m.status, MemoryStatus::Pending);
         assert_eq!(m.tags, Vec::<String>::new());
         assert_eq!(m.sources, Vec::<String>::new());
+    }
+
+    /// M51：提案 kind 解析——单前缀出 (kind, target_id)；无前缀/空 id 残形
+    /// /双前缀脏数据 → None。
+    #[test]
+    fn proposal_kind_of_parses_two_families() {
+        use super::*;
+        assert_eq!(
+            proposal_kind_of(&["lt:edit:01AB".to_string()]),
+            Some((ProposalKind::Edit, "01AB".to_string()))
+        );
+        assert_eq!(
+            proposal_kind_of(&["lt:file:x.md".to_string(), "lt:deprecate:01CD".to_string()]),
+            Some((ProposalKind::Deprecate, "01CD".to_string()))
+        );
+        // 无前缀 / 空 id 残形 / 近 typo → None
+        assert_eq!(proposal_kind_of(&["lt:e:01AB".to_string()]), None);
+        assert_eq!(proposal_kind_of(&["lt:edit:".to_string()]), None);
+        assert_eq!(proposal_kind_of(&["lt:edits:01AB".to_string()]), None);
+        // 双前缀脏数据 → None（apply 侧拒，防御性）
+        assert_eq!(
+            proposal_kind_of(&["lt:edit:01AB".to_string(), "lt:deprecate:01CD".to_string()]),
+            None
+        );
+        assert!(!is_proposal_memory(&[]));
+        assert!(is_proposal_memory(&["lt:edit:01AB".to_string()]));
     }
 }

@@ -28,10 +28,20 @@ pub fn watch_upsert(mtime: f64) -> String {
     format!("{WATCH_UPSERT_PREFIX} (file mtime {mtime})")
 }
 
+/// （M51）edit 提案批准 apply 落版本链的 reason——`edit` 前缀 →
+/// [`is_edit_reason`] 判编辑类（UI 矛盾原因展示正确跳过）。
+pub const EDIT_PROPOSAL_APPLY: &str = "edit proposal apply";
+
+/// （M51）deprecate 提案批准置 conflict 落版本链的 reason——非
+/// edit/watch 前缀，状态翻转语义照常展示。
+pub const DEPRECATE_PROPOSAL_APPLY: &str = "deprecate proposal apply";
+
 /// 版本链 reason 是否为**内容编辑类**快照（不携带状态语义）——UI 审核
 /// 展示用（矛盾原因向前跳过编辑快照，T7-M1）。前缀集即本模块登记的
 /// 编辑类 reason 全集：`EDIT_VIA_UI` / `EDIT_VIA_PATCH`（`edit` 前缀）
-/// 与 `watch_upsert(…)`；状态翻转与 rollback 快照不在此列。
+/// 与 `watch_upsert(…)`；状态翻转与 rollback 快照不在此列。M51 提案
+/// apply 同归属：[`EDIT_PROPOSAL_APPLY`] 沿 `edit` 前缀判编辑类；
+/// [`DEPRECATE_PROPOSAL_APPLY`] 无 edit/watch 前缀，不属编辑类。
 pub fn is_edit_reason(reason: &str) -> bool {
     reason.starts_with(EDIT_PREFIX) || reason.starts_with(WATCH_UPSERT_PREFIX)
 }
@@ -73,5 +83,21 @@ mod tests {
         ] {
             assert!(!is_edit_reason(r), "{r:?} 应判非编辑类");
         }
+    }
+
+    /// M51：提案 apply reason 两常量 wire 字面量 + 判定归属
+    ///（edit 前缀 → 编辑类；deprecate → 非编辑类状态语义）。
+    #[test]
+    fn m51_proposal_apply_constants() {
+        assert_eq!(EDIT_PROPOSAL_APPLY, "edit proposal apply");
+        assert_eq!(DEPRECATE_PROPOSAL_APPLY, "deprecate proposal apply");
+        assert!(
+            is_edit_reason(EDIT_PROPOSAL_APPLY),
+            "edit 提案 apply 判编辑类"
+        );
+        assert!(
+            !is_edit_reason(DEPRECATE_PROPOSAL_APPLY),
+            "deprecate apply 是状态翻转非编辑类"
+        );
     }
 }
