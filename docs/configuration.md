@@ -31,7 +31,7 @@ bind = "0.0.0.0:8420"
 
 ### 1a. LDAP identity source ([auth.ldap], M50)
 
-The whole section is optional — absent = the LDAP login capability is off, existing behavior byte-for-byte (zero drift: `/api/auth/login` and the `/login` form stay 404). Only the `ldap` sub-key is legal inside `[auth]` (anything else is rejected at the TOML parse layer). The example file keeps this entire block commented (zero-effective-key invariant). Two binding forms, exactly one: **direct bind** (`dn_template` only) or **search** (`user_base`+`user_filter` mandatory, service account optional).
+The whole section is optional — absent = the LDAP login capability is off, existing behavior byte-for-byte (zero drift: `/api/auth/login` stays 404; `/login` stays the notice page — POST gets the existing 401 without credentials, 404 with valid credentials). Only the `ldap` sub-key is legal inside `[auth]` (anything else is rejected at the TOML parse layer). The example file keeps this entire block commented (zero-effective-key invariant). Two binding forms, exactly one: **direct bind** (`dn_template` only) or **search** (`user_base`+`user_filter` mandatory, service account optional).
 
 | Section.key | Default | Description |
 |---|---|---|
