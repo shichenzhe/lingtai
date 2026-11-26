@@ -12426,6 +12426,72 @@ mod dual_tests {
         );
     }
 
+    /// M54（SEC-1，v17）：expires_at 列自愈——PG 臂（终审小修波 M-2，与
+    /// sqlite `open_self_heals_dropped_expires_at` 同口径）：版本账已记
+    /// v17 但列被 DROP → 重连探针补列（链后专段 ADD COLUMN IF NOT
+    /// EXISTS，幂等重放安全）；**行数据不动**（旧 token 照常认证，补列恒
+    /// NULL = 永久——只补结构不触行，与 v16 表自愈的「行不恢复」不同面）；
+    /// 版本账不动。
+    #[tokio::test]
+    async fn pg_self_heals_dropped_expires_at() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，expires_at 自愈 PG 用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        {
+            let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+                .await
+                .unwrap();
+            s.truncate_for_test().await.expect("truncate PG 测试表");
+            s.create_user("alice", "hash-alice", false, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                s.list_tokens("alice").await.unwrap().len(),
+                1,
+                "前置：令牌行已落"
+            );
+            // DROP 列（版本账不动——「列缺失但已记账」即 v17 链后专段
+            // 探针的判定条件）
+            sqlx::query("ALTER TABLE user_tokens DROP COLUMN expires_at")
+                .execute(&s.pool)
+                .await
+                .unwrap();
+        }
+
+        // 重连：列缺失但已记账 → 探针补列（而非把 column does not exist
+        // 留给首次认证 JOIN）
+        let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .expect("expires_at 列缺席时 connect 应走探针自愈而非报错");
+        assert!(
+            s2.find_user_by_token_hash("hash-alice")
+                .await
+                .unwrap()
+                .is_some(),
+            "自愈补列不丢行（旧 token 照常认证）"
+        );
+        let toks = s2.list_tokens("alice").await.unwrap();
+        assert_eq!(toks.len(), 1);
+        assert_eq!(toks[0].expires_at, None, "补列恒 NULL = 永久");
+        // 自愈不动版本账
+        let versions: Vec<i64> =
+            sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
+                .fetch_all(&s2.pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.try_get::<i64, _>(0).unwrap())
+                .collect();
+        assert_eq!(
+            versions,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+            "自愈不得改写版本账"
+        );
+        drop(s2);
+    }
+
     /// M13-TB：gen_cache 自愈（M10-TA4 教义）——`schema_migrations` 已记
     /// v7 但表被 DROP → 重连补建**空表**（缓存行不恢复——下一请求指纹
     /// 未命中即重算补齐）；DAO 随即可用；版本账不动。
