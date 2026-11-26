@@ -70,6 +70,8 @@ fn noauth_router(lt: &Arc<Lingtai>) -> axum::Router {
         lt: Arc::clone(lt),
         governance: lingtai_serve::governance::GovernanceGate::default(),
         l0: GenState::default(),
+        ldap: None,
+        ldap_verifier: None,
         mcp: MemServer {
             backend: Arc::new(DirectBackend::with_defaults(Arc::clone(lt))),
             default_scope: "personal:default".into(),
