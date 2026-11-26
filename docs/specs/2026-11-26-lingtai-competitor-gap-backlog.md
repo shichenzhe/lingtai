@@ -75,6 +75,8 @@
 
 ### GAP-7 per-user 数据导出/抹除（GDPR/离职清理）
 
+> **已领取**：M56 · 分支 `m56-user-purge`（2026-11-27 领取；spec：`docs/specs/2026-11-27-lingtai-m56-user-export-purge-design.md`——裁定 R-M56-1..8：分层抹除〔物理删本体 + events 匿名化 + tombstone〕/ export 双格式 jsonl|md / 两档 memories|full / export 超管|本人 + purge 仅超管 / 共享 scope 不删 + 幸存版本链 actor 匿名化 / 零 schema 迁移）
+
 - **业界背景**：Cognee 有 GDPR 姿态（柏林主体、DPO、数据主体工具）；托管平台均有审计/合规面。
 - **灵台现状（已核实）**：`DELETE /api/users` 只级联 scope_acl（M50 后加 user_tokens），**记忆/transcripts/events 全部留库**；export 是 sqlite 全库 markdown / PG 走 pg_dump，无 per-user 口径——成员离职或数据主体请求时无工具面。
 - **落点线索**：`GET /api/users/{u}/export`（记忆+transcripts 打包，脱敏口径对齐）+ 抹除端点（分档：仅记忆 / 含 transcripts / 含 events；与版本链/审计的保留义务要先裁定）。
