@@ -3,9 +3,11 @@
 //! + 快照备份循环
 //! + Token 鉴权中间件（M8：`[server] auth_token` 配置时全端点鉴权，
 //!   缺省关闭零旁路，见 [`auth`]；M15 起身份源迁库——bootstrap 超管 +
-//!   users 表（sha256 等值查）双源，`[auth]` 配置段已移除（出现即启动
-//!   报错，R-M15-3），通过即注入 [`auth::AuthContext`],
-//!   403 语义见 [`auth::forbidden`]）。
+//!   users 表（sha256 等值查）双源，`[auth]` 配置段曾整体移除（出现即启动
+//!   报错，R-M15-3），M50 起由 `[auth.ldap]` 复活为窄结构（R-M50-I1：
+//!   仅允许 ldap 子键——空段仍走 M15 报错，未知键解析层即拒；配置面见
+//!   [`AuthSection`]/[`LdapCfg`]，认证逻辑后续 task 接线），通过即注入
+//!   [`auth::AuthContext`], 403 语义见 [`auth::forbidden`]）。
 //!
 //! 日志初始化（tracing_subscriber）在 CLI 侧完成，本 crate 只发事件不 init。
 
@@ -37,9 +39,10 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 #[serde(default)]
 pub struct ServeConfig {
     pub server: ServerCfg,
-    /// `[auth]` 段存在性探测位（M15，R-M15-3）：段已移除——`Some` = 段
-    /// 出现（任意键值形态，含空段）→ 启动报错附迁移指引。
-    pub auth: Option<AuthSectionPresent>,
+    /// `[auth]` 段（M50 起由 `[auth.ldap]` 复活，R-M50-I1 窄结构）：
+    /// `None` = 段缺失（现状兼容）；`Some` 且 ldap 子段缺失（空段）→
+    /// M15 启动报错路径；`Some(ldap)` → [`validate_ldap`] 四条校验。
+    pub auth: Option<AuthSection>,
     pub storage: StorageCfg,
     pub backup: BackupCfg,
     pub llm: LlmCfg,
@@ -78,14 +81,63 @@ impl Default for IngestCfg {
     }
 }
 
-/// `[auth]` 段存在性探测（M15，R-M15-3）：段内键值形态被
-/// `IgnoredAny` 整体吞下（**不**在 TOML 解析层报错——报错时机与迁移指引
-/// 文案归启动层统一掌控），仅保留"段是否存在"一个比特。旧 `[auth]
+/// `[auth]` 段（M50，R-M50-I1 裁定：窄结构）：仅允许 `ldap` 子键——
+/// `deny_unknown_fields` 使旧键（tokens/admins 等）与任何未知键在 TOML
+/// 解析层即报错（M15 前为解析吞下 + 启动报错，报错时机前移且指名键）；
+/// 段出现而无 ldap 子键（唯一到达形态 = 空段）仍走 M15 启动报错路径
+/// （[`reject_removed_auth_section`]，文案与迁移指引不弱化）。旧 `[auth]
 /// tokens`/`admins` 的语义由 users 表 + `POST /api/users` 承接（不做自动
 /// 导入——账号由管理员显式重建，README 迁移 runbook）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Deserialize)]
-#[serde(transparent)]
-pub struct AuthSectionPresent(Option<serde::de::IgnoredAny>);
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthSection {
+    /// LDAP 身份源（M50 Task 2 配置面；认证逻辑后续 task 接线）。
+    pub ldap: Option<LdapCfg>,
+}
+
+/// LDAP 认证配置（`[auth.ldap]`，M50 Task 2）：两种绑定形态二选一——
+/// 直绑（`dn_template` 带 `{login}` 占位，匿名免服务账号）或服务账号
+/// 搜索（`service_dn`/`service_password` 先绑，再按 `user_base` +
+/// `user_filter`（`{login}` 占位）搜出用户 DN 后绑——四键同进同出，
+/// 由 [`validate_ldap`] 启动校验守）。全部键可缺省（`url` 缺省空串，
+/// 由校验①拦——配了段却没给服务器地址属配置错误，不得静默）。
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LdapCfg {
+    /// LDAP 服务器地址（`ldap://host:389` 或 `ldaps://host:636`）。
+    pub url: String,
+    /// 明文端口上协商 STARTTLS（缺省 false；`ldaps://` 下配 true 属
+    /// 双重封装，校验④拒）。
+    pub starttls: bool,
+    /// 连接/搜索超时秒（缺省 5）。
+    pub timeout_secs: u64,
+    /// 直绑形态：用户 DN 模板，`{login}` 占位（如
+    /// `uid={login},ou=people,dc=example,dc=com`）。
+    pub dn_template: Option<String>,
+    /// 服务账号搜索形态：绑定用服务账号 DN（搜索四键同进同出）。
+    pub service_dn: Option<String>,
+    /// 服务账号密码。
+    pub service_password: Option<String>,
+    /// 用户搜索基 DN（如 `ou=people,dc=example,dc=com`）。
+    pub user_base: Option<String>,
+    /// 用户搜索过滤器，`{login}` 占位（如 `(uid={login})`）。
+    pub user_filter: Option<String>,
+}
+
+impl Default for LdapCfg {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            starttls: false,
+            timeout_secs: 5,
+            dn_template: None,
+            service_dn: None,
+            service_password: None,
+            user_base: None,
+            user_filter: None,
+        }
+    }
+}
 
 /// LLM 能力配置（M2 起可选；降级铁则：段缺失=能力关闭，不报错）。
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
@@ -1017,11 +1069,73 @@ fn valid_auth_token_charset(t: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || "-._~+/=".contains(c))
 }
 
-/// `[auth]` 段移除的启动报错（M15，R-M15-3）：段出现（任意形态，含空段）
-/// 即拒——显式破坏经用户批准在案（R-M14-5 同类程序）；文案附迁移指引
-/// （不做自动导入：账号由 bootstrap 超管显式重建）。
+/// LDAP 配置启动校验四条（M50 Task 2；`effective_auth_token` 校验先例
+/// ——配置错误不得静默，文案含键名与修复指引自助；`run()` 经
+/// [`effective_auth_identities`] 消费，挂同一装配面）：
+/// 1. `url` 空（缺键取缺省空串——配了 `[auth.ldap]` 段却没给服务器
+///    地址是最糟状态，不得静默当关闭处理）；
+/// 2. `dn_template` 与 service 形态键（`service_dn`/`service_password`/
+///    `user_base`/`user_filter` 任一）同配——直绑与搜索两形态二选一；
+/// 3. service 形态键在场但缺 `user_base` 或 `user_filter`（搜索四键
+///    同进同出——缺基 DN 或过滤器无法定位用户 DN）；
+/// 4. `ldaps://` 且 `starttls = true`（ldaps 连接建立时已完成 TLS
+///    封装，再发 STARTTLS 属双重封装冗余且多数服务器将拒）。
+fn validate_ldap(cfg: &LdapCfg) -> Result<(), String> {
+    if cfg.url.is_empty() {
+        return Err("[auth.ldap] url 为空：配了 [auth.ldap] 段却未给服务器地址\
+             （缺键取缺省空串）——请配置 ldap://host:389 或 \
+             ldaps://host:636 后重启"
+            .into());
+    }
+    let service_keys = [
+        ("service_dn", cfg.service_dn.is_some()),
+        ("service_password", cfg.service_password.is_some()),
+        ("user_base", cfg.user_base.is_some()),
+        ("user_filter", cfg.user_filter.is_some()),
+    ];
+    let service_form = service_keys.iter().any(|(_, present)| *present);
+    if cfg.dn_template.is_some() && service_form {
+        return Err("[auth.ldap] dn_template 与 service 搜索形态键\
+             （service_dn/service_password/user_base/user_filter）同配：\
+             直绑与搜索两形态二选一——直绑只留 dn_template，搜索则删除\
+             dn_template 并配齐 service 四键；请修正后重启"
+            .into());
+    }
+    if service_form {
+        let missing: Vec<&str> = service_keys
+            .iter()
+            .filter(|(key, present)| !present && (*key == "user_base" || *key == "user_filter"))
+            .map(|(key, _)| *key)
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "[auth.ldap] service 搜索形态不完整（缺 {missing:?}）：\
+                 service_dn/service_password/user_base/user_filter 四键\
+                 同进同出——service 形态按 user_base + user_filter 定位\
+                 用户 DN，缺一不可；请补齐后重启"
+            ));
+        }
+    }
+    if cfg.url.starts_with("ldaps://") && cfg.starttls {
+        return Err(
+            "[auth.ldap] url 为 ldaps:// 且 starttls = true：ldaps 在连接\
+             建立时已完成 TLS 封装，再发 STARTTLS 属双重封装冗余（多数\
+             服务器将拒）。两选一：ldaps:// 配 starttls = false，或 \
+             ldap:// 配 starttls = true；请修正后重启"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// `[auth]` 段收窄后的启动报错（M15 R-M15-3 路径保持）：段出现而无
+/// ldap 子段（M50 后唯一到达形态 = 空段——其余键 TOML 解析层已拒，
+/// [`AuthSection`]）即拒——文案附迁移指引不弱化（显式破坏经用户批准
+/// 在案，R-M14-5 同类程序；不做自动导入：账号由 bootstrap 超管显式
+/// 重建）。`[auth.ldap]` 在场 = M50 合法新形态，本检查放行（合法性归
+/// [`validate_ldap`] 四条）。
 fn reject_removed_auth_section(cfg: &ServeConfig) -> anyhow::Result<()> {
-    if cfg.auth.is_some() {
+    if cfg.auth.as_ref().is_some_and(|a| a.ldap.is_none()) {
         anyhow::bail!(
             "[auth] 配置段已移除（M15）：用户账号迁入数据库 users 表，由管理员统一创建\
              与分配权限。请先以 [server] auth_token 的 bootstrap 超管登录，经 \
@@ -1035,8 +1149,12 @@ fn reject_removed_auth_section(cfg: &ServeConfig) -> anyhow::Result<()> {
 /// M15 身份源装配（`run()` 启动消费）：`[server] auth_token` = bootstrap
 /// 超管（[`auth::SUPER_USER`]，常量时间比较照旧——R-M15-2）+ users 表
 /// DB 身份源（sha256 等值查）——
-/// - `[auth]` 段出现 → **启动明确报错**（[`reject_removed_auth_section`]，
-///   R-M15-3；含迁移指引，不做自动导入）；
+/// - `[auth]` 段出现而无 ldap 子段（空段）→ **启动明确报错**
+///   （[`reject_removed_auth_section`]，R-M15-3；含迁移指引，不做自动
+///   导入）；旧 tokens/admins 等键 TOML 解析层即拒（M50，R-M50-I1）；
+/// - `[auth.ldap]` 在场 → [`validate_ldap`] 四条启动校验（挂
+///   `effective_auth_token` 先例旁——配置错误不得静默；认证逻辑后续
+///   task 接线，本面只收配置）；
 /// - `auth_token = None` → `None`（鉴权关闭，现状兼容——无鉴权模式零漂移）；
 /// - `auth_token = Some(非空)` → DB 双源形态；同 token 双源撞值（bootstrap
 ///   token 的 sha256 与某用户 token_hash 相同）→ **启动不炸**：warn 一行，
@@ -1047,6 +1165,10 @@ async fn effective_auth_identities(
     lt: &Arc<Lingtai>,
 ) -> anyhow::Result<Option<auth::AuthIdentities>> {
     reject_removed_auth_section(cfg)?;
+    // M50 Task 2：[auth.ldap] 配置面校验四条（配置错误不得静默铁则）
+    if let Some(ldap) = cfg.auth.as_ref().and_then(|a| a.ldap.as_ref()) {
+        validate_ldap(ldap).map_err(anyhow::Error::msg)?;
+    }
     // M8 半边原样复用：空串/字符集校验与单 token 能力日志行
     let bootstrap = effective_auth_token(cfg)?;
     if bootstrap.is_none() {
@@ -3144,11 +3266,13 @@ mod tests {
         );
     }
 
-    // ---- M15：[auth] 段移除（R-M15-3）+ DB 双源身份（R-M15-2） ----
+    // ---- M15：[auth] 段收窄（R-M15-3 → M50 R-M50-I1）+ DB 双源身份（R-M15-2） ----
 
-    /// `[auth]` 段存在性探测：段缺失 → `None`（现状兼容）；空段与任意
-    /// 键值形态（含旧 tokens/admins）→ `Some`——解析层不报错（报错时机
-    /// 与迁移指引文案归启动层统一掌控，见 [`reject_removed_auth_section`]）。
+    /// `[auth]` 段探测：段缺失 → `None`（现状兼容）；空段 →
+    /// `Some(AuthSection { ldap: None })`（仍触发 M15 启动报错，见
+    /// [`reject_removed_auth_section`]）；旧 tokens/admins 等键 → M50 起
+    /// `deny_unknown_fields` 在 TOML 解析层即拒（M50 前是解析吞下 +
+    /// 启动报错——现为解析即报错，更早且指名键）。
     #[test]
     fn config_auth_section_presence_detection() {
         assert_eq!(ServeConfig::default().auth, None);
@@ -3156,16 +3280,27 @@ mod tests {
         assert_eq!(cfg.auth, None, "段缺失 = None（现状兼容）");
         // 空段也算出现（[auth] 一行即触发启动报错）
         let cfg = parse_cfg("[auth]\n");
-        assert!(cfg.auth.is_some(), "空段 = 段出现");
-        // 旧形态完整段：解析吞下键值（IgnoredAny），只留存在性
-        let cfg = parse_cfg("[auth]\nadmins = [\"root\"]\n[auth.tokens]\ntok-alice = \"alice\"\n");
-        assert!(cfg.auth.is_some(), "旧 tokens/admins 形态 = 段出现");
+        assert_eq!(
+            cfg.auth,
+            Some(AuthSection { ldap: None }),
+            "空段 = 段出现（ldap 未配 → M15 路径）"
+        );
+        // 旧形态：未知键 TOML 解析层即拒（R-M50-I1 窄结构）
+        let err = toml::from_str::<ServeConfig>("[auth]\nadmins = [\"root\"]\n").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("admins"), "报错指名未知键：{msg}");
+        // 旧 [auth.tokens] 形态仍报错（零漂移——报错时机前移到解析层）
+        let err =
+            toml::from_str::<ServeConfig>("[auth.tokens]\ntok-alice = \"alice\"\n").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("tokens"), "旧 [auth.tokens] 解析即拒：{msg}");
     }
 
     /// `[auth]` 段启动报错（R-M15-3）：文案含迁移指引关键词——已移除声明、
     /// bootstrap 超管入口、POST /api/users 重建路径、UI /users 页（Task B
     /// 落地后该指引真实可走——启动指引文案自愈确认）、README 指引；段缺失
-    /// 时该检查静默通过（鉴权关态不受扰）。
+    /// 时该检查静默通过（鉴权关态不受扰）。M50 起 `[auth.ldap]` 在场 = 合法
+    /// 新形态，不再视为旧段残留（M15 报错只收空段）。
     #[test]
     fn reject_removed_auth_section_message_guides_migration() {
         let mut cfg = ServeConfig::default();
@@ -3173,7 +3308,7 @@ mod tests {
             reject_removed_auth_section(&cfg).is_ok(),
             "段缺失 = 现状兼容"
         );
-        cfg.auth = Some(AuthSectionPresent(None));
+        cfg.auth = Some(AuthSection { ldap: None });
         let msg = format!("{:#}", reject_removed_auth_section(&cfg).unwrap_err());
         for kw in [
             "[auth]",
@@ -3185,6 +3320,184 @@ mod tests {
         ] {
             assert!(msg.contains(kw), "报错应含指引关键词 {kw:?}：{msg}");
         }
+        // [auth.ldap] 在场 → M15 检查放行（ldap 合法性归 validate_ldap）
+        cfg.auth = Some(AuthSection {
+            ldap: Some(LdapCfg::default()),
+        });
+        assert!(
+            reject_removed_auth_section(&cfg).is_ok(),
+            "[auth.ldap] 在场 = 新合法形态，不触发 M15 报错"
+        );
+    }
+
+    // ---- M50 Task 2：[auth.ldap] 配置段解析 + 启动校验四条 ----
+
+    /// 直解 `[auth.ldap]` 段取 [`LdapCfg`]（测试三共用）。
+    fn ldap_of(toml: &str) -> LdapCfg {
+        parse_cfg(toml)
+            .auth
+            .expect("[auth] 段出现")
+            .ldap
+            .expect("[auth.ldap] 子段出现")
+    }
+
+    /// 合法直绑形态：最小段（url + dn_template）直解——其余键缺省
+    /// （starttls=false / timeout_secs=5 / service 形态四键全 None），
+    /// [`validate_ldap`] 放行。
+    #[test]
+    fn config_auth_ldap_direct_bind_form_parses() {
+        let ldap = ldap_of(
+            "[auth.ldap]\nurl = \"ldap://ldap.example.com:389\"\n\
+             dn_template = \"uid={login},ou=people,dc=example,dc=com\"\n",
+        );
+        assert_eq!(ldap.url, "ldap://ldap.example.com:389");
+        assert_eq!(
+            ldap.dn_template.as_deref(),
+            Some("uid={login},ou=people,dc=example,dc=com")
+        );
+        assert!(!ldap.starttls, "starttls 缺省 false");
+        assert_eq!(ldap.timeout_secs, 5, "timeout_secs 缺省 5");
+        assert_eq!(ldap.service_dn, None);
+        assert_eq!(ldap.service_password, None);
+        assert_eq!(ldap.user_base, None);
+        assert_eq!(ldap.user_filter, None);
+        assert!(validate_ldap(&ldap).is_ok(), "直绑最小形态合法");
+    }
+
+    /// 合法搜索形态：service 四键齐全 + starttls + 自定 timeout 直解放行；
+    /// dn_template 不配（两形态互斥由校验②守，见下一用例）。
+    #[test]
+    fn config_auth_ldap_search_form_parses() {
+        let ldap = ldap_of(
+            "[auth.ldap]\nurl = \"ldap://ldap.example.com:389\"\nstarttls = true\n\
+             timeout_secs = 10\nservice_dn = \"cn=lingtai,ou=apps,dc=example,dc=com\"\n\
+             service_password = \"change-me\"\nuser_base = \"ou=people,dc=example,dc=com\"\n\
+             user_filter = \"(uid={login})\"\n",
+        );
+        assert!(ldap.starttls);
+        assert_eq!(ldap.timeout_secs, 10);
+        assert_eq!(ldap.dn_template, None, "搜索形态不配 dn_template");
+        assert_eq!(
+            ldap.service_dn.as_deref(),
+            Some("cn=lingtai,ou=apps,dc=example,dc=com")
+        );
+        assert_eq!(ldap.service_password.as_deref(), Some("change-me"));
+        assert_eq!(
+            ldap.user_base.as_deref(),
+            Some("ou=people,dc=example,dc=com")
+        );
+        assert_eq!(ldap.user_filter.as_deref(), Some("(uid={login})"));
+        assert!(validate_ldap(&ldap).is_ok(), "搜索形态四键齐全合法");
+    }
+
+    /// 启动校验四条各一例（`toml::from_str::<ServeConfig>` 直解后
+    /// [`validate_ldap`] 拒；`effective_auth_token` 先例——配置错误不得
+    /// 静默，文案含键名与修复指引自助）：① url 空；② dn_template 与
+    /// service_* 同配；③ service 形态缺 base 或 filter；④ ldaps:// 且
+    /// starttls。
+    #[test]
+    fn validate_ldap_rejects_four_misconfigurations() {
+        // ① url 空（缺键取缺省空串；显式空串同罪）
+        let err = validate_ldap(&ldap_of(
+            "[auth.ldap]\ndn_template = \"uid={login},dc=example,dc=com\"\n",
+        ))
+        .unwrap_err();
+        assert!(err.contains("url"), "① 报错指名 url：{err}");
+        assert!(err.contains("空"), "① 报错说明空值：{err}");
+        let err = validate_ldap(&ldap_of(
+            "[auth.ldap]\nurl = \"\"\ndn_template = \"uid={login},dc=example,dc=com\"\n",
+        ))
+        .unwrap_err();
+        assert!(err.contains("url"), "① 显式空串同拒：{err}");
+
+        // ② dn_template 与 service_* 同配（两形态互斥）
+        let err = validate_ldap(&ldap_of(
+            "[auth.ldap]\nurl = \"ldap://ldap.example.com\"\n\
+             dn_template = \"uid={login},dc=example,dc=com\"\n\
+             service_dn = \"cn=lingtai,dc=example,dc=com\"\n\
+             service_password = \"change-me\"\nuser_base = \"ou=people,dc=example,dc=com\"\n\
+             user_filter = \"(uid={login})\"\n",
+        ))
+        .unwrap_err();
+        assert!(err.contains("dn_template"), "② 报错指名 dn_template：{err}");
+        assert!(err.contains("service"), "② 报错指名 service 形态：{err}");
+
+        // ③ service 形态缺 user_base / 缺 user_filter（三键同进同出）
+        let err = validate_ldap(&ldap_of(
+            "[auth.ldap]\nurl = \"ldap://ldap.example.com\"\n\
+             service_dn = \"cn=lingtai,dc=example,dc=com\"\n\
+             service_password = \"change-me\"\nuser_filter = \"(uid={login})\"\n",
+        ))
+        .unwrap_err();
+        assert!(err.contains("user_base"), "③ 缺 base 报错指名：{err}");
+        let err = validate_ldap(&ldap_of(
+            "[auth.ldap]\nurl = \"ldap://ldap.example.com\"\n\
+             service_dn = \"cn=lingtai,dc=example,dc=com\"\n\
+             service_password = \"change-me\"\nuser_base = \"ou=people,dc=example,dc=com\"\n",
+        ))
+        .unwrap_err();
+        assert!(err.contains("user_filter"), "③ 缺 filter 报错指名：{err}");
+
+        // ④ ldaps:// 且 starttls（TLS 双重封装冗余且多数服务器拒）
+        let err = validate_ldap(&ldap_of(
+            "[auth.ldap]\nurl = \"ldaps://ldap.example.com:636\"\nstarttls = true\n\
+             dn_template = \"uid={login},dc=example,dc=com\"\n",
+        ))
+        .unwrap_err();
+        assert!(err.contains("ldaps"), "④ 报错指名 ldaps：{err}");
+        assert!(err.contains("starttls"), "④ 报错指名 starttls：{err}");
+        // 边界对照：ldaps 不开 starttls、ldap:// 开 starttls 均合法
+        assert!(
+            validate_ldap(&ldap_of(
+                "[auth.ldap]\nurl = \"ldaps://ldap.example.com:636\"\n\
+             dn_template = \"uid={login},dc=example,dc=com\"\n",
+            ))
+            .is_ok()
+        );
+        assert!(
+            validate_ldap(&ldap_of(
+                "[auth.ldap]\nurl = \"ldap://ldap.example.com\"\nstarttls = true\n\
+             dn_template = \"uid={login},dc=example,dc=com\"\n",
+            ))
+            .is_ok()
+        );
+    }
+
+    /// `[auth.ldap]` 段内未知键解析即拒（`deny_unknown_fields`——拼写错误
+    /// 不得静默吞键，与 `[auth]` 段面同口径）。
+    #[test]
+    fn config_auth_ldap_unknown_key_rejected() {
+        let err = toml::from_str::<ServeConfig>("[auth.ldap]\nurl = \"ldap://x\"\nport = 389\n")
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("port"), "报错指名未知键：{msg}");
+    }
+
+    /// 启动装配面接线（[`effective_auth_identities`]，挂
+    /// `effective_auth_token` 先例旁）：`[auth.ldap]` 非法 → 启动明确报错
+    /// （四条文案透传）；合法 `[auth.ldap]` → M15 检查放行、无 auth_token
+    /// 时鉴权仍关（配置面与 token 身份装配正交——认证逻辑后续 task 接线）。
+    #[tokio::test]
+    async fn effective_auth_identities_validates_ldap_section_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        // 非法（① url 空）→ 启动明确报错
+        let cfg = parse_cfg("[auth.ldap]\ndn_template = \"uid={login},dc=x\"\n");
+        let err = effective_auth_identities(&cfg, &lt).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("url"), "四条校验文案须透传到启动报错：{msg}");
+        // 合法 → 放行（无 auth_token → 鉴权关，现状兼容）
+        let cfg = parse_cfg(
+            "[auth.ldap]\nurl = \"ldap://ldap.example.com\"\n\
+             dn_template = \"uid={login},dc=example,dc=com\"\n",
+        );
+        assert!(
+            effective_auth_identities(&cfg, &lt)
+                .await
+                .unwrap()
+                .is_none(),
+            "合法 [auth.ldap] 不触发 M15 报错；鉴权开关仍由 auth_token 决定"
+        );
     }
 
     /// DB 双源身份装配（R-M15-2）：无 auth_token → None（无鉴权零漂移）；
