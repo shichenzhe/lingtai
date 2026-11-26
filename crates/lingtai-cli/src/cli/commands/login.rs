@@ -288,8 +288,10 @@ mod tests {
         server.verify().await;
     }
 
-    /// 已知失败面的中文映射（服务端 login 管道拒绝映射的镜像）：401 凭据错 /
-    /// 404 未配置 LDAP / 503 上游不可达 / 其余（403 禁用）透传码与响应体。
+    /// 已知失败面的专属中文映射（服务端 login 管道拒绝映射的镜像——四臂
+    /// 均有专属文案）：401 凭据错 / 403 账号禁用 / 404 未配置 LDAP / 503
+    /// 上游不可达。needle 锁专属语义文案（删对应 arm 落 catch-all 即红）；
+    /// catch-all 臂另见 [`login_catchall_passes_status_and_truncated_body`]。
     #[tokio::test]
     async fn login_maps_known_failures_to_actionable_errors() {
         for (status, body, needle) in [
@@ -304,7 +306,7 @@ mod tests {
                 json!({"error": "login unavailable"}),
                 "LDAP 上游不可达",
             ),
-            (403, json!({"error": "account is disabled"}), "403"),
+            (403, json!({"error": "account is disabled"}), "账号已被禁用"),
         ] {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
@@ -322,6 +324,33 @@ mod tests {
             assert!(msg.contains(needle), "{status} 应含「{needle}」：{msg}");
             assert!(!msg.contains("pw"), "错误消息不得携带密码：{msg}");
         }
+    }
+
+    /// catch-all 臂（500 等无专属映射的状态）：透传状态码与响应体——body
+    /// 截断到 100 字符 + 省略号（防代理/网关错误页刷屏），超长尾巴不回显。
+    #[tokio::test]
+    async fn login_catchall_passes_status_and_truncated_body() {
+        let server = MockServer::start().await;
+        // 164 字符 body：「gate-500-boom-」14 字符前缀 + 150 个 x——截断后
+        // 恰为前缀 + 86 个 x（连续 x 第 87 个起不得出现）
+        let body = format!("gate-500-boom-{}", "x".repeat(150));
+        Mock::given(method("POST"))
+            .and(path("/api/auth/login"))
+            .respond_with(ResponseTemplate::new(500).set_body_string(body))
+            .mount(&server)
+            .await;
+        let base = reqwest::Url::parse(&server.uri()).unwrap();
+        let e = login(&base, "alice", "pw", "mac-x").await.unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("500"), "透传状态码：{msg}");
+        assert!(msg.contains("gate-500-boom-"), "响应体前缀透传：{msg}");
+        assert!(msg.contains(&"x".repeat(86)), "截窗内字符保留：{msg}");
+        assert!(
+            !msg.contains(&"x".repeat(87)),
+            "超长响应体必须截断（100 字符）：{msg}"
+        );
+        assert!(msg.contains('…'), "截断带省略号：{msg}");
+        assert!(!msg.contains("pw"), "错误消息不得携带密码：{msg}");
     }
 
     /// 网络错（不可达端口）：Err（退出码 1 面）。login 客户端已裁定直连
