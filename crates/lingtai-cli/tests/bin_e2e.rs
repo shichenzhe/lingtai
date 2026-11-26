@@ -709,7 +709,8 @@ async fn cluster_roles_two_process_e2e() {
 /// 就绪探测（ldap 配置态）：`GET /login` 是公开页（Task 7——ldap 已配置
 /// 为登录表单，恒 200）。不用 M49 的 `/api/index` 200 口径：本用例 serve
 /// 配了 `[server] auth_token`（鉴权在场才有「token → 200」的断言力），
-/// 无凭证请求 `/api/*` 是 401。20s 内未就绪返回 false。
+/// 无凭证请求 `/api/*` 是 401。探测预算 = 100 次 ×（单次 2s 超时 + 200ms
+/// 间隔）——最坏 ~220s、连接拒绝即刻返回时 ~20s；预算内未就绪返回 false。
 async fn wait_login_page_ready(port: u16) -> bool {
     for _ in 0..100 {
         if let Ok(Ok(r)) = tokio::time::timeout(Duration::from_secs(2), async {
@@ -743,7 +744,7 @@ async fn wait_login_page_ready(port: u16) -> bool {
 /// 容器未起（`LINGTAI_TEST_LDAP_URL` 未设或空白）skip-warn 降级。
 #[tokio::test]
 async fn ldap_login_container_e2e() {
-    use std::io::Write as _;
+    use tokio::io::AsyncWriteExt as _;
 
     let ldap_url = std::env::var("LINGTAI_TEST_LDAP_URL")
         .ok()
@@ -784,15 +785,17 @@ async fn ldap_login_container_e2e() {
     );
     if !wait_login_page_ready(port).await {
         panic!(
-            "serve 20s 内未就绪；日志：{}",
+            "serve 探测 100 次未就绪（最坏预算 ~220s）；日志：{}",
             std::fs::read_to_string(&log).unwrap_or_default()
         );
     }
 
     // ①② 真 CLI login：--config 指 tempdir（首登机器骨架起步语义），
-    // username 走 stdin（可见读），密码走 env 非交互通道（不进 argv）
+    // username 走 stdin（可见读），密码走 env 非交互通道（不进 argv）。
+    // tokio Command + 30s timeout 罩 wait（:629 先例形态）——login 卡死
+    // （如交互读挂起）时 fail 而非 hang 整个测试
     let client_cfg = dir.path().join("client.toml");
-    let mut login = std::process::Command::new(env!("CARGO_BIN_EXE_lingtai"))
+    let mut login = tokio::process::Command::new(env!("CARGO_BIN_EXE_lingtai"))
         .args(["--config"])
         .arg(&client_cfg)
         .args(["login", "--label", "e2e-ldap"])
@@ -805,9 +808,12 @@ async fn ldap_login_container_e2e() {
         .expect("spawn lingtai login");
     {
         let mut stdin = login.stdin.take().expect("login stdin");
-        stdin.write_all(b"alice\n").expect("喂用户名");
+        stdin.write_all(b"alice\n").await.expect("喂用户名");
     }
-    let out = login.wait_with_output().expect("wait lingtai login");
+    let out = tokio::time::timeout(Duration::from_secs(30), login.wait_with_output())
+        .await
+        .expect("lingtai login 30s 内未完成（防挂死——fail 而非 hang）")
+        .expect("wait lingtai login");
     assert!(
         out.status.success(),
         "login 应退出码 0；stderr：{}",
