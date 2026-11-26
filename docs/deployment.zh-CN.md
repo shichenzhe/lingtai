@@ -2,7 +2,7 @@
 
 中文 | [English](deployment.md)
 
-> **定位**：本文件是 LingTai 存储运维与部署形态的权威文档——备份与灾备、PG 三件套部署、图引擎适配层、PG 单写者守卫、DSN 安全与 doctor、export/清理运维面，以及单机/团队/集群三种部署形态与待人工验收清单。配置键参考见 [configuration.md](configuration.md)；测试容器环境见 [testing.md](testing.md)。
+> **定位**：本文件是 LingTai 存储运维与部署形态的权威文档——备份与灾备、PG 三件套部署、图引擎适配层、PG 单写者守卫、凭证与日志面安全（token/cookie/DSN）及 doctor、export/清理运维面，以及单机/团队/集群三种部署形态与待人工验收清单。配置键参考见 [configuration.md](configuration.md)；测试容器环境见 [testing.md](testing.md)。
 
 ## 1. 备份与灾备
 
@@ -32,8 +32,14 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 
 - **PG 单写者守卫**：PG 形态 connect 成功 = 已取 session advisory lock（专用守卫连接长持）；同库第二个抢锁实例启动 fail-fast 明确报错——机器级互斥强制（集群角色拆分将语义自「一库一 serve」降位为「一库一调度器持有者」：`role=api` 副本走无守卫连接可与持锁者并存，见 §7 形态 C；守卫恒占 max_pool 1 条）。**周期探活**：serve 启动 spawn 周期任务（缺省 30s，`guard_probe_secs` 可配，0 = 关闭）经守卫连接自检 `pg_locks` 锁持有（既探活又验锁在，探针 10s 超时封顶），失联/失锁/超时 → `error!` + `exit(1)` fail-closed（宁可停服不可双写）；成功静默零日志。部署注记：勿对 lingtai 角色开 `idle_session_timeout`（静默掐守卫 = split-brain 窗口）。SQLite 形态零触碰（tantivy 文件锁）。
 
-## 5. DSN 安全与 doctor
+## 5. 凭证与日志面安全及 doctor
 
+- **凭证与日志面（`?token=`，M54 SEC-4）**：在任意页面带 `?token=<t>` 命中一次换取 cookie 是浏览器登录的官方姿势，而 query string 的旅程远不止地址栏——**服务端 access log**（反向代理缺省 `combined` 格式完整记录请求行）与**浏览器历史/书签**都会留存明文 token；换发后的 redirect 剥参只救地址栏，救不了日志。缓解按杠杆排序：
+  - **日志不落 query string**：随仓 `environments/cluster/nginx.conf` 显式声明 `log_format`，以 `$uri`（归一化路径）替代 `$request`（完整请求行）——token 参数不进 access log（样例受 serve 静态测试锁定）；自管反代照抄同款配方——log_format 中不得出现 `$request`/`$args`。
+  - **凭证不走 URL**：配置 `[auth.ldap]` 后人类走 `/login` 表单或 CLI `lingtai login`（密码在 POST body / 隐藏读，永不进 URL）；`?token=` 留给程序化/书签用法。
+  - **压缩暴露窗口**：login 可选 TTL——REST body 键 `expires_in_secs` / CLI `lingtai login --ttl-secs`——签短寿命 token（服务端钳 60 秒..365 天；缺省 = 永久，零漂移）。见 [configuration.md](configuration.md) §1a。
+- **无鉴权启动警告（SEC-2）**：未配置 `auth_token` **且** bind 非回环（缺省 `0.0.0.0:8420` 即命中）时启动打一行 warn 指路 `[server] auth_token`——「内网信任期」定位的显性化：无鉴权亮全网卡就该有提示。配置鉴权（token 或 LDAP 块）或改回环监听即静默；三个已鉴权形态恒不警。
+- **cookie Secure 标记（SEC-3）**：TLS 终结在反代的部署设 `[server] cookie_secure = true`——登录 cookie（`?token=` 换发与 `/login` 表单两流）追加 `Secure`（仅经 HTTPS 发送）。纯 HTTP 勿开（浏览器拒收 Secure cookie，登录失效）。键参考见 [configuration.md](configuration.md) §1。
 - **DSN 安全**：日志/错误链全程 `redact_dsn`；`strip_dsn_password` 用于展示。
 - **doctor**：探测 serve 健康（连通/索引/鉴权三态行；黑洞地址 5s 超时判 FAIL 不挂起）。
 
@@ -75,7 +81,7 @@ db（paradedb 镜像——PG 三件套自包含）+ neo4j（可选服务，--pro
 - **PG 连接预算**：N × api `max_pool` + worker `max_pool` + 守卫 1 条 ≤ PG `max_connections`——按副本数在 server.toml 调整。
 - **滚动升级顺序**：先 api 逐个，worker 最后（dream 轮中断可接受——水位键下次续跑）。
 - **成员接入零变化**：`server_url` 指 nginx 地址，watch / `lingtai local` 网关照旧（见 [integrations.md](integrations.md)）。
-- nginx 加固注记：MCP streamable-http 长连接（SSE）如遇 60s 空闲断（nginx 缺省 `proxy_read_timeout` 60s），按需设 `proxy_read_timeout`。
+- nginx 加固注记：MCP streamable-http 长连接（SSE）如遇 60s 空闲断（nginx 缺省 `proxy_read_timeout` 60s），按需设 `proxy_read_timeout`；随仓 `environments/cluster/nginx.conf` 另带 M54 access log 配方（query string 不落日志——见本文 §5）。
 
 ## 8. 待人工验收清单
 

@@ -2,7 +2,7 @@
 
 English | [简体中文](deployment.zh-CN.md)
 
-> **Scope**: This document is the authoritative reference for LingTai's storage operations and deployment topologies — backup and disaster recovery, the PG trio deployment, the graph-engine adapter layer, the PG single-writer guard, DSN security and doctor, the export/cleanup operations surface, plus the single-machine/team/cluster deployment topologies and the pending-manual-acceptance checklist. For the configuration key reference see [configuration.md](configuration.md); for the test container environment see [testing.md](testing.md).
+> **Scope**: This document is the authoritative reference for LingTai's storage operations and deployment topologies — backup and disaster recovery, the PG trio deployment, the graph-engine adapter layer, the PG single-writer guard, credential/log-surface security (tokens, cookies, DSN) and doctor, the export/cleanup operations surface, plus the single-machine/team/cluster deployment topologies and the pending-manual-acceptance checklist. For the configuration key reference see [configuration.md](configuration.md); for the test container environment see [testing.md](testing.md).
 
 ## 1. Backup and disaster recovery
 
@@ -32,8 +32,14 @@ max_pool = 8                   # bm25_backend defaults to pg_search; "tantivy" =
 
 - **PG single-writer guard**: in PG mode, a successful connect = the session advisory lock has been taken (held long-term on a dedicated guard connection); a second lock-seeking instance on the same database fail-fasts with an explicit error — enforced at machine level (the cluster-role split demotes the semantics from "one database, one serve" to "one database, one scheduler holder": `role=api` replicas connect unguarded and coexist with the lock holder, see §7 Topology C; the guard permanently occupies one of max_pool). **Periodic liveness probing**: serve startup spawns a periodic task (default 30s, configurable via `guard_probe_secs`, 0 = off) that self-checks lock holding in `pg_locks` over the guard connection (probing both liveness and that the lock is held; the probe caps at a 10s timeout); lost connection / lost lock / timeout → `error!` + `exit(1)` fail-closed (stopping the service beats dual writers); on success it stays silent with zero logs. Deployment note: do not enable `idle_session_timeout` for the lingtai role (silently killing the guard = a split-brain window). SQLite mode is untouched (tantivy file lock).
 
-## 5. DSN security and doctor
+## 5. Credential/log-surface security and doctor
 
+- **Credentials and the log surface (`?token=`, M54 SEC-4)**: hitting any page with `?token=<t>` once to exchange it for a cookie is the official browser login gesture, and the query string travels further than the address bar — the **server-side access log** (a reverse proxy's default `combined` format records the full request line) and **browser history/bookmarks** all retain the plaintext token; the post-exchange redirect strips the parameter from the address bar but cannot scrub logs. Mitigations, in order of leverage:
+  - **Do not log query strings**: the shipped `environments/cluster/nginx.conf` declares its own `log_format` recording `$uri` (the normalized path) instead of `$request` (the full request line), so the token parameter never reaches the access log (locked by a static test on the sample); a self-managed reverse proxy should copy the same recipe — no `$request`/`$args` in the log_format.
+  - **Credentials out of the URL**: with `[auth.ldap]` configured, humans go through the `/login` web form or CLI `lingtai login` (the password travels in a POST body / hidden read, never a URL); `?token=` remains for programmatic/bookmarked use.
+  - **Bound the exposure window**: login accepts an optional TTL — REST body key `expires_in_secs` / CLI `lingtai login --ttl-secs` — issuing short-lived tokens (server-side clamp 60s..365d; default = permanent, zero drift). See [configuration.md](configuration.md) §1a.
+- **No-auth startup warning (SEC-2)**: with no `auth_token` configured **and** a non-loopback bind (the default `0.0.0.0:8420` qualifies), startup logs one warn line pointing at `[server] auth_token` — the "intranet trust period" positioning made visible: no-auth open on all NICs deserves a warning. Silence it by configuring auth (token or the LDAP block) or binding loopback; it never fires for the three authenticated forms.
+- **Cookie Secure flag (SEC-3)**: where TLS terminates at the reverse proxy, set `[server] cookie_secure = true` — the login cookie (`?token=` exchange and `/login` form, both flows) then carries `Secure` (sent over HTTPS only). Do not enable on plain HTTP (browsers reject Secure cookies and login breaks). Key reference in [configuration.md](configuration.md) §1.
 - **DSN security**: `redact_dsn` throughout the log/error chain; `strip_dsn_password` for display.
 - **doctor**: probes serve health (connectivity/index/auth as three-state rows; black-hole addresses hit a 5s timeout and report FAIL instead of hanging).
 
@@ -76,7 +82,7 @@ Deployment rulings:
 - **PG connection budget**: N × api `max_pool` + worker `max_pool` + the guard's 1 connection ≤ PG `max_connections` — rescale in server.toml as the replica count changes.
 - **Rolling upgrade order**: api replicas one by one first, the worker last (an interrupted dream round is acceptable — the watermark keys resume on the next run).
 - **Member onboarding is zero-change**: `server_url` points at the nginx address; watch and the `lingtai local` gateway are unchanged (see [integrations.md](integrations.md)).
-- nginx hardening note: MCP streamable-http long connections (SSE) — if idle connections drop at the nginx default of 60s, set `proxy_read_timeout` as needed.
+- nginx hardening note: MCP streamable-http long connections (SSE) — if idle connections drop at the nginx default of 60s, set `proxy_read_timeout` as needed; the shipped `environments/cluster/nginx.conf` also carries the M54 access-log recipe (query strings kept out of logs — see §5 of this document).
 
 ## 8. Pending manual acceptance checklist
 

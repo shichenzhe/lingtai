@@ -4,7 +4,7 @@
 
 > **本文档定位**：LingTai 的架构全景——数据模型、Scope 与认证、检索子系统、Dream 离线管道、写入治理、安全面与已知边界，实现现状与当前代码一致（2026-11-25 口径）。API 面见 `docs/api.md`；部署与存储运维见 `docs/deployment.md`；冻结契约（stats 五键 / MCP wire / 零漂移铁则）条款权威在 `docs/frozen-contracts.md`；过程产出记录（历史 spec）在 `docs/specs/`。「为什么」的逐项裁决在 `.superpowers/sdd/<plan>/progress.md`。
 >
-> **快速数字**：6 crate + 1 集成目录；16 张核心表（含边表、实体图谱两表、成员/档位两表与多 token 表；另有向量存储与 PG 侧 bm25 索引在核心表外，migrations v1..v16）；REST 43 route 项（52 个 method handler）+ 29 UI 路由 + MCP 8 工具；CLI 18 个顶层子命令（config 另含 3 个子命令）；dream 十 pass（9 个 pass 函数 + encode 内挂 on-write 审计钩子）；图引擎适配层 3 实现（Relational / AGE / Neo4j）。
+> **快速数字**：6 crate + 1 集成目录；16 张核心表（含边表、实体图谱两表、成员/档位两表与多 token 表；另有向量存储与 PG 侧 bm25 索引在核心表外，migrations v1..v17）；REST 43 route 项（52 个 method handler）+ 29 UI 路由 + MCP 8 工具；CLI 18 个顶层子命令（config 另含 3 个子命令）；dream 十 pass（9 个 pass 函数 + encode 内挂 on-write 审计钩子）；图引擎适配层 3 实现（Relational / AGE / Neo4j）。
 
 ---
 
@@ -29,7 +29,7 @@ lingtai/
 ├── crates/
 │   ├── lingtai-core     # 存储抽象 + 领域内核（无 axum 依赖面）
 │   │   ├── backend.rs   #   StoreBackend async trait（23+ 方法）+ TimeRange/ScopeSel/Role 等
-│   │   ├── sqlite.rs    #   rusqlite + on_blocking_pool；PRAGMA user_version 迁移账（v1..v16）
+│   │   ├── sqlite.rs    #   rusqlite + on_blocking_pool；PRAGMA user_version 迁移账（v1..v17）
 │   │   ├── pg.rs        #   sqlx（无宏）；schema_migrations 迁移账；pgvector HNSW
 │   │   │                #   + pg_search BM25（pdb.jieba/预分词数组查询/TopK 下推
 │   │   │                #   + Rust tiebreak；tantivy 逃生舱同文件分叉）
@@ -169,7 +169,8 @@ user_tokens (                     -- v16：多 token 并存（一台机器一枚
   username TEXT NOT NULL REFERENCES users(username),
   token_hash TEXT NOT NULL UNIQUE,-- sha256(token) hex——等值查表即安全查表；明文永不落库（v8 迁入首行 label='migrated'）
   label TEXT NOT NULL,            -- 人读用途面（"login@macbook" / migrated / reset / created；入口钳 128 字符）
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  expires_at TEXT                 -- v17（M54）：到期（RFC3339，NULL = 永久）；认证 JOIN 过滤 null-or-future
   -- idx_user_tokens_username(username)：认证 JOIN 与按用户吊销
 );
 memory_edges (                    -- v11：memory↔memory 无向边（canonical 存储序）
@@ -229,7 +230,7 @@ scope_meta (                      -- v15：共享 scope 根档位（库开放度
 
 向量存储（不在核心表内）：SQLite 侧 `mem_vec` vec0 虚表（v5 迁移建，维度=open 时锁定的 DEFAULT_DIMS=1024，bge-m3 口径）；PG 侧 `memory_vectors`（v4）+ HNSW 索引。PG 侧另有全文索引（v9，pg_search 专属）：`idx_memories_bm25 ON memories USING bm25 ((id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba), type, scope, status, created_at)`——`id::pdb.literal` 为 tiebreaker，过滤列一次配齐（paradedb 每表仅一个 bm25 索引）；tantivy 逃生舱模式跳过 DDL 但版本账照记 9（中途切 pg_search 由 connect 自愈补建）。
 
-### 3.2 迁移账 v1..v16
+### 3.2 迁移账 v1..v17
 
 | 版本 | 内容 |
 |---|---|
@@ -249,6 +250,7 @@ scope_meta (                      -- v15：共享 scope 根档位（库开放度
 | v14 | entities + entity_relations 实体图谱两表（有向三元组 + 溯源） |
 | v15 | team_members 成员实体 + scope_meta 档位（成员子树继承 + GitLab 式天花板） |
 | v16 | user_tokens 多 token 表——users.token_hash 单列搬入为首行（label='migrated'）后去列（SQLite 走重建表：内联 UNIQUE 列不可 DROP）；认证等值查改 user_tokens JOIN users（旧 token 升级无感） |
+| v17 | user_tokens 加 `expires_at` 到期列（TEXT RFC3339，NULL = 永久——纯加列 additive ALTER，存量行不动，双后端同形）；认证等值查 JOIN 增 `(expires_at IS NULL OR expires_at > now)`——过期 token 与未知 token 同答 401（M54 SEC-1：TTL 按 login 可选，无全局缺省） |
 
 SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手写迁移）。**自愈教义**：connect/open 时版本账 ≥N 而表/列/索引缺失 → info 日志 + 单事务幂等补建（数据不恢复）：v6/v7/v11/v13/v14/v15 表探针缺失即建表+索引同事务重放（v8 users 空表由 bootstrap 超管重建账号；v11 边表空后由 link pass 重扫重建；v13 交接单不恢复——活跃单丢失即放行失效，受赠人重新要单；v15 成员行/档位行丢失不恢复——重授 / 回缺省 internal，档位行丢失回落 internal 是向开放方向回退，属可接受的自愈语义；v16 user_tokens 表探针缺失或 users.token_hash 列残留 → 重放 v16 迁移步收敛形态，令牌本身不恢复——受影响用户重新 login / 重发 token 即恢复，与 v8 空表重建同族）；v9 pg_search 形态校验 `idx_memories_bm25` 缺失即重建（BM25 通道硬依赖；tantivy 逃生舱不探测）；v10 列探针见 owner 列缺失或两索引任缺即单事务重放（列缺才 ALTER、索引恒跑，防"半愈"态）。前向守卫：user_version > SCHEMA_VERSION 拒绝打开。
 
@@ -343,7 +345,7 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 |---|---|---|
 | 无鉴权（缺省） | 不写 auth 键 | 全开放（内网信任期；x-lingtai-actor 头仅作显示名） |
 | bootstrap 单 token | `[server] auth_token = "..."` | 恒映射超管 **"default"**（常量时间比较，不落库） |
-| 多用户（账号入库） | users 表（超管经 `POST /api/users` / UI `/users` 建号；M15 已移除旧 `[auth]` 配置段——tokens/admins 等旧键 TOML 解析层即拒，无 ldap 子键的 `[auth]` 段（唯一到达形态 = 空段）仍走启动报错附迁移指引） | token → **user_tokens**（v16）`sha256` 等值查 JOIN users（`disabled_at IS NULL`）→ username；`is_admin` = 超管旁路；禁用行即时失效（该用户全部 token 齐失效） |
+| 多用户（账号入库） | users 表（超管经 `POST /api/users` / UI `/users` 建号；M15 已移除旧 `[auth]` 配置段——tokens/admins 等旧键 TOML 解析层即拒，无 ldap 子键的 `[auth]` 段（唯一到达形态 = 空段）仍走启动报错附迁移指引） | token → **user_tokens**（v16）`sha256` 等值查 JOIN users（`disabled_at IS NULL`；v17 起另滤 `expires_at` 空或未过期）→ username；`is_admin` = 超管旁路；禁用行即时失效（该用户全部 token 齐失效） |
 | LDAP 登录（M50） | 企业 LDAP/AD（`[auth.ldap]`，直绑 `dn_template` / 服务账号搜索 `user_base`+`user_filter` 两形态） | username+密码 → LDAP bind 验证 → **JIT 建号**（恒非超管）或既有同名号 → 发一枚 token 入 user_tokens；身份权威归 LDAP 密码——不区分建号来源 |
 
 - **三通道**：`Authorization: Bearer <t>` / `X-Lingtai-Token: <t>` 头；浏览器任意页 `?token=<t>` 一次即换 **HttpOnly SameSite=Lax** cookie。
@@ -352,6 +354,7 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 - **401（未认证）/ 403（已认证无权）** 语义严格区分。
 - 凭据生效时机：bootstrap 改配置重启；用户 token 建/签发/吊销/禁用/启用**即时生效**（无重启）；`reset-token` = 吊销该用户**全部** token + 发一枚新（多 token 下「重置 = 核弹」心智保持成立）。
 - **多 token 语义（v16）**：user_tokens 一 token 一行、各带 label（login 标签 / `migrated` / `reset` / `created`，钳 128 字符）——一人多机各 login 各持一枚互不踢；单枚吊销按行 id 定向、幂等 204；删用户先级联清 user_tokens 再删 users 行（手工三语句序，双后端同形）。
+- **TTL 与传输面加固（M54）**：token TTL **按 login 可选**——`POST /api/auth/login` body 键 `expires_in_secs` / CLI `lingtai login --ttl-secs`（服务端钳 60 秒..365 天，缺省 = 永久、零漂移；JIT 建号首枚同样尊重）——落 `user_tokens.expires_at`（v17），认证时强制；reset-token 恒发永久 token。传输面：`[server] cookie_secure = true` 给登录 cookie 追加 `Secure`（HTTPS 反代部署；键见 [docs/configuration.md](configuration.md) §1）；无鉴权 + 非 loopback bind 启动警一行（缺省 `0.0.0.0:8420` 即命中——「内网信任期」定位显性化，已鉴权形态恒不警）；nginx access log 不落 `?token=` 的配方见 [docs/deployment.md](deployment.md) §5。
 - **login 管道一处实现三面共用**（REST `POST /api/auth/login` / Web UI `/login` 表单 / CLI `lingtai login` 经 REST）：鉴权中间件对这几个登录端点**免鉴权放行**（`[auth.ldap]` 已配置态的门控放行位——登录前本无 token 可呈递；未配置时中间件对 `POST /api/auth/login` 直接 404，而 `POST /login` 无凭证落非 GET 401 臂——404 只对带有效凭证穿到 handler 的请求成立；无鉴权态 `/login` 整个不挂载）；未配置 `[auth.ldap]` → 404（能力不暴露——零漂移）；body 缺字段 422；username 白名单/保留名 400（先于 LDAP 外呼）；凭据错 401；上游不可达/超时 503（上游错如实）；禁用号 403（拒登不自动恢复）；通过 → JIT 建号（审计 `user.created`）或继续；token 32 字节 hex、sha256 入 user_tokens，审计 `user.ldap_login` + `user.token_issued`。配置了 `[auth.ldap]` 时 GET `/login` 渲染用户名+密码表单（零 JS；成功 Set-Cookie + 302 `/`），未配置时该页逐字节为 M8 提示页、POST 按呈递分岔——无凭证落既有 401、带有效凭证穿到 handler 404；既有 `?token=` 换 cookie 流不变（两条 UI 登录路径并存）。CLI `lingtai login [--label]` 隐藏读密码（或 `LINGTAI_PASSWORD` env），token 写 `[client] auth_token`，stdout 只打尾 4 位。
 - 密码处理（LDAP 面）：不进日志、不进 argv、不进审计 payload 与错误体（503 通用文案）；**失败登录不记审计事件**——暴力破解审计归 LDAP 服务器日志（边界如实记录）；每登录新建一条 LDAP 连接用后即弃（无池化），超时缺省 5s。
 - 管理面：`/api/users` 九个 method 端点（list/create/reset-token/disable/enable/delete/PATCH is_admin/tokens 列表/单枚吊销）+ UI `/users` 页，仅超管；建/重置/login 的 token 一次性返回或 cookie 落地（明文不落库/日志/事件）；最后超管行 disable/delete 单语句条件拒绝（409，enable 例外恒放行；PATCH 把含自己在内的最后超管降级 → 409，同款单语句锁）；九类 `user.*` 审计事件——created/token_reset/disabled/enabled/deleted/role_changed/token_revoked 携目标 username（role_changed 附 is_admin、token_revoked 附行 id），登录对 ldap_login/token_issued 携 username + 机器 label（绝不含密码）。

@@ -10,7 +10,7 @@ nginx + lingtai api ×2 + worker ×1 + paradedb(PG,自带 pg_search + pgvector)�
 |---|---|
 | `Dockerfile` | lingtai 应用镜像(builder + 运行层两段) |
 | `server-config.toml` | 集群共享配置模板(role 不写死,由各服务 env 注入) |
-| `nginx.conf` | 轮询 upstream,无粘性(token 无会话状态) |
+| `nginx.conf` | 轮询 upstream,无粘性(token 无会话状态);log_format 记 `$uri` 不记 `$request`(M54 SEC-4:`?token=` 明文凭证不落 access log,见 docs/deployment.md §5) |
 | `docker-compose.yml` | 集群栈编排(worker 恒 1 副本;Neo4j 走 `--profile graph`) |
 
 ## 起停 / doctor / 冒烟三步

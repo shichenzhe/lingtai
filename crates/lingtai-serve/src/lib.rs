@@ -3251,6 +3251,50 @@ mod tests {
         assert!(cfg.storage.postgres.max_pool >= 1);
     }
 
+    /// M54 SEC-4 静态断言：集群形态 nginx 样例的 access log 不落 query
+    /// string。`?token=<t>` 是浏览器登录官方姿势，`$request`（完整请求
+    /// 行，含 query string）出现在 log_format = 明文 token 进日志文件。
+    /// 断言面精确到 **log_format 指令段**（自 `log_format` 起至 `;` 止）
+    /// ——`$request` 在别处出现不违规（如未来加 `proxy_set_header
+    /// X-Original-Request` 之类）；同因 `$args`/`$query_string` 一并禁
+    /// （三者是仅有的带 query string 的内建变量）。缺省 `combined`
+    /// 格式记 `$request`，故还断言 log_format 必须显式在场。
+    #[test]
+    fn cluster_nginx_log_format_omits_query_string() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../environments/cluster/nginx.conf"
+        );
+        let raw = std::fs::read_to_string(path).unwrap();
+        // 抽取每个 log_format 指令段（跨行安全：吃到分号为止）
+        let mut spans: Vec<&str> = Vec::new();
+        let mut rest = raw.as_str();
+        while let Some(i) = rest.find("log_format") {
+            let after = &rest[i..];
+            let end = after
+                .find(';')
+                .expect("environments/cluster/nginx.conf 的 log_format 指令须以 ; 结束");
+            spans.push(&after[..end]);
+            rest = &after[end..];
+        }
+        assert!(
+            !spans.is_empty(),
+            "nginx.conf 必须显式声明 log_format（缺省 combined 记 $request = 明文 token 落日志）"
+        );
+        for span in &spans {
+            assert!(
+                span.contains("$uri"),
+                "log_format 须记 $uri（归一化路径，不含 query string）：{span}"
+            );
+            for banned in ["$request", "$args", "$query_string"] {
+                assert!(
+                    !span.contains(banned),
+                    "log_format 不得记录带 query string 的变量 {banned}（?token= 明文凭证落日志）：{span}"
+                );
+            }
+        }
+    }
+
     // ---- 工厂：backend 分流与报错文案（R-M3-1：明确报错，不静默回退） ----
 
     /// 三态其三：backend=postgres 而 dsn 缺失 → 明确报错（不碰 PG 即可断言）。
