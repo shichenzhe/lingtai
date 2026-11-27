@@ -86,6 +86,8 @@
 
 ### GAP-8 文档/多模态摄取（会话外知识源）
 
+> **多模态子面已领取（2026-11-28）**：M70 · 分支 `m70-media-refs` · 领用会话 = 主推进会话（M67 线延续）——会话图片引用占位行（`[图片 sha256=<指纹> mime=…]`，本体留源 JSONL；覆盖顶层 + tool_result 内 image）；spec `docs/specs/2026-11-28-lingtai-m70-media-refs-design.md`。**文档摄取子面维持递延**（定位张力成立，未领）。
+
 - **业界背景**：Supermemory `/v3/add` 多模态（PDF/网页/图片/音频）+ 连接器（Notion/GDrive/S3/Gmail/GitHub/Crawler）；Mem0 图片/PDF；Zep v4 企业连接器矩阵（Drive/Slack/Notion/Gmail/Teams/SharePoint/Snowflake/Databricks）；Basic Memory 是 markdown 知识库形态。
 - **灵台现状**：只吃 agent 会话日志（ingest 10+2 家）+ 手工 save。**多模态是真实损失**：Claude Code 会话含大量截图，采集时全部丢弃（自家远期已列「多模态记忆」）。文档摄取则与「记忆底账 ≠ RAG 知识库」的定位有张力——**需先裁定边界再动工**。
 - **落点线索**：多模态起步 = transcripts 原文引用图片路径 + 检索面不解码；文档摄取若做，走 ingest adapter 家族新形态（非 dream 面）。
