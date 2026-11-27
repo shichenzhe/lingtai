@@ -83,6 +83,7 @@ LDAP login behavior (pipeline, JIT, multi-token) is in [docs/architecture.md](ar
 | `llm.chat.base_url/model/api_key` | none = capability off | OpenAI-compatible; consumed from the same source by eval `--qa-judge` |
 | `llm.chat.enable_thinking` | not sent | Thinking-mode switch passed through — disabling thinking is measurably much faster; the default request body has zero drift |
 | `llm.embedding.base_url/model/api_key/dims` | none = pure BM25 | dims defaults to 1024 |
+| `llm.embedding.query_prefix` (M67) | none = both faces bare text (zero drift) | query-side instruction prefix for instruction-aware embedders (e.g. Qwen3-Embedding `"Instruct: …\nQuery: "`) — applied only to retrieval/query embeddings ([`embed_queries`]); the document face (ingest/backfill) stays bare per the vendors' passage-side convention |
 | `llm.reranker.base_url/api_key/format/model` | none = no re-ranking | Dual forms: `format` defaults `"tei"` / `"cohere"`; `model` is passed through only in the cohere form; an unknown format fails startup with an explicit error |
 
 ## 5. dream offline consolidation ([dream] / [dream.link] / [dream.entity_graph])

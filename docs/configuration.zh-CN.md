@@ -83,6 +83,7 @@ LDAP 登录行为（管道/JIT/多 token）见 [docs/architecture.md](architectu
 | `llm.chat.base_url/model/api_key` | 无=能力关 | OpenAI 兼容；eval `--qa-judge` 同源消费 |
 | `llm.chat.enable_thinking` | 不发送 | 思考模式开关透传——关思考实测大幅提速；缺省请求体零漂移 |
 | `llm.embedding.base_url/model/api_key/dims` | 无=纯 BM25 | dims 缺省 1024 |
+| `llm.embedding.query_prefix`（M67） | 缺省不配 = 两面裸文本（零漂移） | instruction-aware 嵌入模型（如 Qwen3-Embedding `"Instruct: …\nQuery: "`）的 query 侧指令前缀——只作用于检索/查询嵌入（`embed_queries`）；文档面（播种/backfill）按官方 passage 侧口径恒裸文本 |
 | `llm.reranker.base_url/api_key/format/model` | 无=不精排 | 双形态：`format` 缺省 `"tei"` / `"cohere"`；`model` 仅 cohere 形态透传；未知 format 启动明确报错 |
 
 ## 5. dream 离线固化（[dream] / [dream.link] / [dream.entity_graph]）

@@ -180,3 +180,9 @@ keep = 24
 interval_secs = 10   # 投递轮询间隔（秒；钳 ≥1）
 batch = 100          # 单订阅单轮最大拉取事件数
 max_attempts = 5     # 单事件重投轮数上限（耗尽跳过 + webhook.skipped）
+
+# 嵌入查询面前缀（M67）：instruction-aware 嵌入模型（如 Qwen3-Embedding）
+# 的 query 侧指令前缀——只作用于检索/查询嵌入，文档面恒裸文本（官方
+# 口径 passage 侧不加）；缺省不配 = 两面同裸文本（零漂移）。
+# [llm.embedding]
+# query_prefix = "Instruct: Given a memory retrieval query, retrieve relevant memories\nQuery: "
