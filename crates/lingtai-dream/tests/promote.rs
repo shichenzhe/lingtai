@@ -86,6 +86,7 @@ async fn attach_embedder(lt: &Lingtai) -> MockServer {
             model: "test-embed-model".into(),
             api_key: None,
             dims: None,
+            query_prefix: None,
         })
         .unwrap(),
     ));

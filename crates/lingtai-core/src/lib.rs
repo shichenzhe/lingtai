@@ -1351,9 +1351,10 @@ impl Lingtai {
         let Some(embedder) = embedder else {
             return Ok(None);
         };
+        // M67：查询面走 embed_queries（query_prefix 只在查询侧拼接）
         embedder
             .0
-            .embed(&[text])
+            .embed_queries(&[text])
             .await?
             .into_iter()
             .next()
@@ -1632,9 +1633,11 @@ impl Lingtai {
         // 改写的 `q_bm25`（一次改写，两处 BM25 执行同查询——与
         // embedder-None 路口径一致）
         let rewrite_both = *self.rewrite_both.read().unwrap();
+        // M67：查询面走 embed_queries（query_prefix 只在查询侧拼接——
+        // 改写态查询与裸查询同走前缀面）
         let qvec = match embedder
             .0
-            .embed(&[if rewrite_both { q_bm25.as_str() } else { q }])
+            .embed_queries(&[if rewrite_both { q_bm25.as_str() } else { q }])
             .await
         {
             Ok(v) => v.into_iter().next().unwrap_or_default(),
@@ -3209,6 +3212,7 @@ mod tests {
                 model: "test-embed-model".into(),
                 api_key: None,
                 dims: None,
+                query_prefix: None,
             })
             .unwrap(),
         ));
@@ -3628,6 +3632,7 @@ mod hybrid_tests {
             model: "test-embed-model".to_string(),
             api_key: None,
             dims: None,
+            query_prefix: None,
         })
         .unwrap()
     }

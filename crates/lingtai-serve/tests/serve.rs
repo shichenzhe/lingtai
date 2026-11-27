@@ -1031,6 +1031,7 @@ fn llm_cfg(chat: bool, embedding: bool) -> ServeConfig {
             model: "bge-m3".into(),
             api_key: None,
             dims: None,
+            query_prefix: None,
         });
     }
     cfg
@@ -2606,6 +2607,7 @@ fn embedder_for(base: &str) -> Embedder {
         model: "test-embed-model".to_string(),
         api_key: None,
         dims: None,
+        query_prefix: None,
     })
     .unwrap()
 }
@@ -5397,6 +5399,7 @@ async fn run_wiring_search_mmr_lambda_orders_diversity() {
                 model: "test-embed".into(),
                 api_key: None,
                 dims: Some(2),
+                query_prefix: None,
             }),
             ..Default::default()
         },

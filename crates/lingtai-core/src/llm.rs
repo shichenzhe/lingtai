@@ -38,6 +38,13 @@ pub struct EmbedCfg {
     /// 一致，否则嵌入写入被维度守卫拒绝。
     #[serde(default)]
     pub dims: Option<usize>,
+    /// 查询面前缀（M67，R-M67-1）：instruction-aware 嵌入模型（如
+    /// Qwen3-Embedding）的 query 侧指令前缀——只作用于检索/查询嵌入
+    /// （[`EmbedClient::embed_queries`]），文档面 [`EmbedClient::embed`]
+    /// 恒裸文本（官方口径：passage 侧不加）。缺省 None = 两面同裸文本
+    /// （零漂移）。例：`"Instruct: 检索相关记忆\nQuery: "`。
+    #[serde(default)]
+    pub query_prefix: Option<String>,
 }
 
 /// reranker 配置（`[llm.reranker]`）。仅配置该段时启用精排（M2-9 条件
@@ -371,6 +378,21 @@ impl EmbedClient {
         }
         Ok(data.into_iter().map(|d| d.embedding).collect())
     }
+
+    /// 查询面嵌入（M67，R-M67-1）：配置了 `query_prefix` 时每条独立拼
+    /// 前缀后走 [`Self::embed`]（instruction-aware 模型的 query 侧指令
+    /// 口径）；缺省 None 直通（与文档面同请求，零漂移——wire 断言锁）。
+    /// 文档面（播种/backfill）不走本方法——前缀只在查询侧。
+    pub async fn embed_queries(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        match &self.cfg.query_prefix {
+            None => self.embed(texts).await,
+            Some(prefix) => {
+                let prefixed: Vec<String> = texts.iter().map(|t| format!("{prefix}{t}")).collect();
+                let refs: Vec<&str> = prefixed.iter().map(|s| s.as_str()).collect();
+                self.embed(&refs).await
+            }
+        }
+    }
 }
 
 /// `{base}/<path>` 拼接：容忍 base_url 末尾多余 `/`；path 段由调用方拼写。
@@ -400,6 +422,7 @@ mod tests {
             model: "test-embed-model".to_string(),
             api_key: None,
             dims: None,
+            query_prefix: None,
         }
     }
 
@@ -461,6 +484,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out, vec![vec![0.1, 0.2], vec![0.9, 0.8]]);
+    }
+
+    /// M67 R-M67-1：query_prefix 只作用于查询面——embed_queries 拼前缀
+    /// （每条独立拼），文档面 embed 裸文本不受配置影响（Qwen3-Embedding
+    /// 官方口径：Instruct/Query 前缀在 query 侧，passage 侧不加）。
+    #[tokio::test]
+    async fn embed_queries_prepends_prefix_per_text() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .and(body_json(json!({
+                "model": "test-embed-model",
+                "input": ["Instruct: 检索相关记忆\nQuery: 甲查询", "Instruct: 检索相关记忆\nQuery: 乙查询"],
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    {"index": 0, "embedding": [0.1, 0.2]},
+                    {"index": 1, "embedding": [0.9, 0.8]},
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut cfg = embed_cfg(&server.uri());
+        cfg.query_prefix = Some("Instruct: 检索相关记忆\nQuery: ".into());
+        let out = EmbedClient::new(&cfg)
+            .unwrap()
+            .embed_queries(&["甲查询", "乙查询"])
+            .await
+            .unwrap();
+        assert_eq!(out, vec![vec![0.1, 0.2], vec![0.9, 0.8]]);
+    }
+
+    /// M67 R-M67-2：prefix 缺省 None 时 embed_queries 与 embed 逐字节同
+    /// 请求（零漂移）——旧行为 wire 断言锁。
+    #[tokio::test]
+    async fn embed_queries_without_prefix_is_passthrough() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .and(body_json(json!({
+                "model": "test-embed-model",
+                "input": ["裸查询"],
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"index": 0, "embedding": [0.5]}],
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let out = EmbedClient::new(&embed_cfg(&server.uri()))
+            .unwrap()
+            .embed_queries(&["裸查询"])
+            .await
+            .unwrap();
+        assert_eq!(out, vec![vec![0.5]]);
     }
 
     #[tokio::test]

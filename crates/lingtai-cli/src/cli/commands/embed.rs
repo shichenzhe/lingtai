@@ -146,6 +146,7 @@ mod tests {
                 model: "test-embed-model".into(),
                 api_key: None,
                 dims: None,
+                query_prefix: None,
             })
             .unwrap(),
         ));
