@@ -1749,6 +1749,12 @@ impl SqliteStore {
     ///   JSON 上被调起。
     /// - tombstone 在同事务末落（[`EVENT_USER_PURGED`]），payload 十键
     ///   counts 与返回值同源。
+    /// - 缓存/游标族随 owner 清（终审小修 I-1/M-1，**两档均清**、行数不
+    ///   计入 counts——tombstone 十键保持 spec 冻结形态）：gen_cache 的
+    ///   `l0:o=<u>:` 前缀族（L0 摘要 = LLM 派生个人内容）+ dream_state
+    ///   per-owner 键（`enc:o:<u>` 精确 ∪ `:t:` 会话子键前缀 / `pf:o:<u>`
+    ///   / `lk:o:<u>` / `ent:o:<u>` 精确）；非 per-owner 族与 pre-M18
+    ///   遗留键不清（步内注释全列）。
     pub(crate) fn purge_user_data(
         &self,
         username: &str,
@@ -1891,7 +1897,44 @@ impl SqliteStore {
                 params![human_actor, purged],
             )
             .context("purge: anonymize surviving versions")?;
-        // ⑨ tombstone：同事务末落（提交即自证「抹除发生过」）
+        // ⑨ gen_cache L0 摘要缓存（终审小修 I-1/M-1，两档均清——载荷是
+        //    LLM 摘要派生个人内容，缓存未命中下次重算）：`l0:o=<u>:` 前
+        //    缀族整清；substr 等值前缀谓词（PERSONAL_PRED 同形，不走
+        //    LIKE——owner 含 %/_ 亦按字面，`l0:o=u1:` 不误收 `l0:o=u11:`）；
+        //    行数不计入 PurgeCounts（缓存族，tombstone 十键保持 spec
+        //    冻结形态）
+        tx.execute(
+            "DELETE FROM gen_cache
+             WHERE substr(cache_key, 1, length(?1)) = ?1
+               AND substr(cache_key, length(?1) + 1, 1) = ':'",
+            params![format!("l0:o={username}")],
+        )
+        .context("purge: delete gen_cache l0 owner keys")?;
+        // ⑩ dream_state per-owner 水位/游标键（终审小修 M-1，两档均清）：
+        //    enc:o:<u>（行水位精确 ∪ `:t:<m>:<s>` 会话哈希水位冒号边界
+        //    前缀——encode 只按 transcript owner 用户名运行，团队名无 enc
+        //    键，冒号臂只收本人会话子键）∪ pf:o:<u> / lk:o:<u> /
+        //    ent:o:<u>（profile/link/entity 三族现行形态均单键，精确等值
+        //    ——不加冒号臂：防名为 "team" 的用户前缀误收 pf:o:team:<name>
+        //    等团队命名空间键）。非 per-owner 族不清：decay_cursor 全局
+        //    游标、pre-M18 遗留键（encode_watermark / enc:t:<m>:<s> /
+        //    pf:<u>——R-M18-4 迁移「留痕不动」）及 ug:/nm:/mj:/pv:/gv:
+        //    记忆 id 键族；行数同不计入 counts
+        tx.execute(
+            "DELETE FROM dream_state
+             WHERE key = ?1
+                OR (substr(key, 1, length(?1)) = ?1
+                    AND substr(key, length(?1) + 1, 1) = ':')
+                OR key = ?2 OR key = ?3 OR key = ?4",
+            params![
+                format!("enc:o:{username}"),
+                format!("pf:o:{username}"),
+                format!("lk:o:{username}"),
+                format!("ent:o:{username}")
+            ],
+        )
+        .context("purge: delete dream_state owner keys")?;
+        // ⑪ tombstone：同事务末落（提交即自证「抹除发生过」）
         let counts = PurgeCounts {
             memories: cnt(memories)?,
             versions: cnt(versions)?,
@@ -6414,6 +6457,107 @@ mod tests {
         // R-M56-8：users/user_tokens 不动（重跑也不动）
         assert!(s.get_user("u1").unwrap().is_some());
         assert_eq!(s.list_tokens("u1").unwrap().len(), 1);
+    }
+
+    /// （M56 终审小修，I-1/M-1）purge 清 gen_cache L0 摘要缓存与
+    /// dream_state per-owner 水位键（两档均清——L0 摘要与水位都随 owner
+    /// 走，不分档）：u1 键族零残留（enc:o:<u> 精确 + `:t:` 会话子键 +
+    /// pf/lk/ent:o:<u>）；他人（u2 / 前缀边界 u11）与团队命名空间
+    /// （pf:o:team:eng 等）及非 per-owner 族（decay_cursor 全局游标）
+    /// 保留；幂等重跑零残留照旧。与 pg.rs harness 同族用例逐断言等价。
+    #[test]
+    fn purge_user_data_clears_gen_cache_and_dream_state_owner_keys() {
+        let s = tmp_store();
+        // 预置：u1 键族（gen_cache 两参数行 + dream_state 四族五行）+
+        // 他人 u2 / 前缀边界 u11 / 团队 / 全局游标
+        let seed_u1 = || {
+            s.set_gen_cache("l0:o=u1:s=0:l=0", r#"{"summary":"u1 摘要"}"#, "fp-1")
+                .unwrap();
+            s.set_gen_cache("l0:o=u1:s=8:l=15", r#"{"summary":"u1 摘要二"}"#, "fp-2")
+                .unwrap();
+            s.set_dream_state("enc:o:u1", "42").unwrap();
+            s.set_dream_state("enc:o:u1:t:mac-1:s-9", "hash-u1")
+                .unwrap();
+            s.set_dream_state("pf:o:u1", "2026-01-01T00:00:00Z")
+                .unwrap();
+            s.set_dream_state("lk:o:u1", "wm-u1").unwrap();
+            s.set_dream_state("ent:o:u1", "wm-u1").unwrap();
+        };
+        seed_u1();
+        s.set_gen_cache("l0:o=u11:s=0:l=0", r#"{"summary":"u11 摘要"}"#, "fp-3")
+            .unwrap();
+        s.set_gen_cache("l0:o=u2:s=0:l=0", r#"{"summary":"u2 摘要"}"#, "fp-4")
+            .unwrap();
+        s.set_dream_state("enc:o:u2", "7").unwrap();
+        s.set_dream_state("pf:o:u2", "wm-u2").unwrap();
+        s.set_dream_state("lk:o:u2", "wm-u2").unwrap();
+        s.set_dream_state("ent:o:u2", "wm-u2").unwrap();
+        s.set_dream_state("enc:o:u11", "9").unwrap();
+        s.set_dream_state("pf:o:team:eng", "wm-team").unwrap();
+        s.set_dream_state("lk:o:team:eng", "wm-team").unwrap();
+        s.set_dream_state("ent:o:team:eng", "wm-team").unwrap();
+        s.set_dream_state("decay_cursor", "01ABC").unwrap();
+
+        let assert_residue = |stage: &str| {
+            assert!(
+                s.get_gen_cache("l0:o=u1:s=0:l=0").unwrap().is_none()
+                    && s.get_gen_cache("l0:o=u1:s=8:l=15").unwrap().is_none(),
+                "{stage}：u1 的 gen_cache L0 摘要键零残留"
+            );
+            for k in [
+                "enc:o:u1",
+                "enc:o:u1:t:mac-1:s-9",
+                "pf:o:u1",
+                "lk:o:u1",
+                "ent:o:u1",
+            ] {
+                assert!(
+                    s.get_dream_state(k).unwrap().is_none(),
+                    "{stage}：u1 的 dream_state 键 {k} 零残留"
+                );
+            }
+        };
+        let assert_others = || {
+            assert!(s.get_gen_cache("l0:o=u2:s=0:l=0").unwrap().is_some());
+            assert!(
+                s.get_gen_cache("l0:o=u11:s=0:l=0").unwrap().is_some(),
+                "前缀边界 l0:o=u11 不误删"
+            );
+            for (k, v) in [
+                ("enc:o:u2", "7"),
+                ("pf:o:u2", "wm-u2"),
+                ("lk:o:u2", "wm-u2"),
+                ("ent:o:u2", "wm-u2"),
+                ("enc:o:u11", "9"),
+                ("pf:o:team:eng", "wm-team"),
+                ("lk:o:team:eng", "wm-team"),
+                ("ent:o:team:eng", "wm-team"),
+                ("decay_cursor", "01ABC"),
+            ] {
+                assert_eq!(
+                    s.get_dream_state(k).unwrap().as_deref(),
+                    Some(v),
+                    "他人/团队/非 per-owner 键 {k} 保留"
+                );
+            }
+        };
+
+        // memories 档即清（不分档）
+        s.purge_user_data("u1", PurgeScope::Memories, "human:admin")
+            .unwrap();
+        assert_residue("memories 档");
+        assert_others();
+        // full 档同清：重播种后再 purge 验证两档一致
+        seed_u1();
+        s.purge_user_data("u1", PurgeScope::Full, "human:admin")
+            .unwrap();
+        assert_residue("full 档");
+        assert_others();
+        // 幂等重跑：零残留照旧、保留面不动
+        s.purge_user_data("u1", PurgeScope::Memories, "human:admin")
+            .unwrap();
+        assert_residue("幂等重跑");
+        assert_others();
     }
 
     /// （M53）escape_like 单测：`%`/`_`/`\` 前加 `\`，其余（含中文）原样。

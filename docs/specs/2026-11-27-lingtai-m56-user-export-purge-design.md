@@ -39,7 +39,8 @@
   5. `DELETE memories WHERE id IN 集`
   6. 图谱：`DELETE entity_relations WHERE scope = 'personal:<u>'` + `DELETE entities WHERE scope = 'personal:<u>'`
   7. 索引文档清理（§4）
-- **full 档增量**：+ `DELETE transcripts WHERE owner = u`（该表无 FK 被引，独立）+ handoffs：`DELETE handoffs WHERE from_user = u OR to_user = u`（from 是个人署名、to 是个人收件，双向归属全清）。
+- **full 档增量**：+ `DELETE transcripts WHERE owner = u`（该表无 FK 被引，独立）+ handoffs：`DELETE handoffs WHERE from_user = u OR to_user = u`（from 是个人署名、to 是个人收件，双向归属全清）。〔勘误 2026-11-27（R-M56-10）：handoffs 清理**前**先 `UPDATE handoffs SET parent_handoff_id = NULL WHERE parent_handoff_id IN (被抹除单集)`——parent 是审计元数据，置空属悬空容忍家族，幸存交接单（他人单）不受 purge 牵连被 FK 卡死〕
+- 〔勘误 2026-11-27（终审小修 I-1/M-1）：两档均另清随 owner 走的缓存/游标族（行数不计入 counts——tombstone 十键保持冻结形态）：gen_cache 的 `l0:o=<u>:` 前缀族（L0 摘要 = LLM 派生个人内容，缓存未命中重算）+ dream_state per-owner 水位键（`enc:o:<u>` 精确 ∪ `:t:<m>:<s>` 会话子键 / `pf:o:<u>` / `lk:o:<u>` / `ent:o:<u>` 精确）；非 per-owner 族（decay_cursor 全局游标、`ug:`/`nm:`/`mj:`/`pv:`/`gv:` 记忆 id 键）与 pre-M18 遗留键（R-M18-4「留痕不动」）不清〕
 - **匿名化（两档恒做，R-M56-1/5）**：
   - events：`actor = 'human:<u>'` 的行 → `actor = 'human:purged:<sha256(u)[..8]>'`；**payload 白名单改写**：`user.*` 族（created/token_reset/disabled/enabled/deleted/role_changed/token_revoked/token_issued/ldap_login）payload 的 `username` 键值同改（值 = 同款 hash 形态）；`machine label` 等其余键与其余 kind（`memory.*`/`memories.*`）payload **不动**（memory_id/signal 等已是不可关联 ID）
   - 幸存记忆版本链：`memory_versions.actor = 'human:<u>'` 且所属记忆**未被删**（共享 scope）→ 同款匿名化

@@ -2403,6 +2403,12 @@ impl StoreBackend for PgStore {
     ///   username 键，其余键原样）。
     /// - tombstone 同事务末落（[`EVENT_USER_PURGED`]），payload 十键
     ///   counts 与返回值同源。
+    /// - 缓存/游标族随 owner 清（终审小修 I-1/M-1，**两档均清**、行数不
+    ///   计入 counts——tombstone 十键保持 spec 冻结形态）：gen_cache 的
+    ///   `l0:o=<u>:` 前缀族（L0 摘要 = LLM 派生个人内容）+ dream_state
+    ///   per-owner 键（`enc:o:<u>` 精确 ∪ `:t:` 会话子键前缀 / `pf:o:<u>`
+    ///   / `lk:o:<u>` / `ent:o:<u>` 精确）；非 per-owner 族与 pre-M18
+    ///   遗留键不清（步内注释全列）。
     async fn purge_user_data(
         &self,
         username: &str,
@@ -2557,7 +2563,46 @@ impl StoreBackend for PgStore {
         .await
         .context("purge: anonymize surviving versions")?
         .rows_affected();
-        // ⑨ tombstone：同事务末落（提交即自证「抹除发生过」）
+        // ⑨ gen_cache L0 摘要缓存（终审小修 I-1/M-1，两档均清——载荷是
+        //    LLM 摘要派生个人内容，缓存未命中下次重算）：`l0:o=<u>:` 前
+        //    缀族整清；substr 等值前缀谓词（PERSONAL_PRED 同形，不走
+        //    LIKE——owner 含 %/_ 亦按字面，`l0:o=u1:` 不误收 `l0:o=u11:`）；
+        //    行数不计入 PurgeCounts（缓存族，tombstone 十键保持 spec
+        //    冻结形态）
+        sqlx::query(
+            "DELETE FROM gen_cache
+             WHERE substr(cache_key, 1, length($1::text)) = $1::text
+               AND substr(cache_key, length($1::text) + 1, 1) = ':'",
+        )
+        .bind(format!("l0:o={username}"))
+        .execute(&mut *tx)
+        .await
+        .context("purge: delete gen_cache l0 owner keys")?;
+        // ⑩ dream_state per-owner 水位/游标键（终审小修 M-1，两档均清）：
+        //    enc:o:<u>（行水位精确 ∪ `:t:<m>:<s>` 会话哈希水位冒号边界
+        //    前缀——encode 只按 transcript owner 用户名运行，团队名无 enc
+        //    键，冒号臂只收本人会话子键）∪ pf:o:<u> / lk:o:<u> /
+        //    ent:o:<u>（profile/link/entity 三族现行形态均单键，精确等值
+        //    ——不加冒号臂：防名为 "team" 的用户前缀误收 pf:o:team:<name>
+        //    等团队命名空间键）。非 per-owner 族不清：decay_cursor 全局
+        //    游标、pre-M18 遗留键（encode_watermark / enc:t:<m>:<s> /
+        //    pf:<u>——R-M18-4 迁移「留痕不动」）及 ug:/nm:/mj:/pv:/gv:
+        //    记忆 id 键族；行数同不计入 counts
+        sqlx::query(
+            "DELETE FROM dream_state
+             WHERE key = $1::text
+                OR (substr(key, 1, length($1::text)) = $1::text
+                    AND substr(key, length($1::text) + 1, 1) = ':')
+                OR key = $2::text OR key = $3::text OR key = $4::text",
+        )
+        .bind(format!("enc:o:{username}"))
+        .bind(format!("pf:o:{username}"))
+        .bind(format!("lk:o:{username}"))
+        .bind(format!("ent:o:{username}"))
+        .execute(&mut *tx)
+        .await
+        .context("purge: delete dream_state owner keys")?;
+        // ⑪ tombstone：同事务末落（提交即自证「抹除发生过」）
         let counts = PurgeCounts {
             memories,
             versions,
@@ -11205,6 +11250,118 @@ mod dual_tests {
                 1,
                 "[{name}] R-M56-8：user_tokens 行不动"
             );
+        }
+    }
+
+    /// （M56 终审小修，I-1/M-1）purge 清 gen_cache L0 摘要缓存与
+    /// dream_state per-owner 水位键（两档均清——L0 摘要与水位都随 owner
+    /// 走，不分档）：u1 键族零残留（enc:o:<u> 精确 + `:t:` 会话子键 +
+    /// pf/lk/ent:o:<u>）；他人（u2 / 前缀边界 u11）与团队命名空间
+    /// （pf:o:team:eng 等）及非 per-owner 族（decay_cursor 全局游标）
+    /// 保留；幂等重跑零残留照旧。与 sqlite inline 同族用例逐断言等价。
+    #[tokio::test]
+    async fn purge_user_data_clears_gen_cache_and_dream_state_owner_keys_equivalent_across_backends()
+     {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            async fn seed_u1(b: &Arc<dyn StoreBackend>) {
+                b.set_gen_cache("l0:o=u1:s=0:l=0", r#"{"summary":"u1 摘要"}"#, "fp-1")
+                    .await
+                    .unwrap();
+                b.set_gen_cache("l0:o=u1:s=8:l=15", r#"{"summary":"u1 摘要二"}"#, "fp-2")
+                    .await
+                    .unwrap();
+                b.set_dream_state("enc:o:u1", "42").await.unwrap();
+                b.set_dream_state("enc:o:u1:t:mac-1:s-9", "hash-u1")
+                    .await
+                    .unwrap();
+                b.set_dream_state("pf:o:u1", "2026-01-01T00:00:00Z")
+                    .await
+                    .unwrap();
+                b.set_dream_state("lk:o:u1", "wm-u1").await.unwrap();
+                b.set_dream_state("ent:o:u1", "wm-u1").await.unwrap();
+            }
+            async fn assert_residue(b: &Arc<dyn StoreBackend>, name: &str, stage: &str) {
+                assert!(
+                    b.get_gen_cache("l0:o=u1:s=0:l=0").await.unwrap().is_none()
+                        && b.get_gen_cache("l0:o=u1:s=8:l=15").await.unwrap().is_none(),
+                    "[{name}] {stage}：u1 的 gen_cache L0 摘要键零残留"
+                );
+                for k in [
+                    "enc:o:u1",
+                    "enc:o:u1:t:mac-1:s-9",
+                    "pf:o:u1",
+                    "lk:o:u1",
+                    "ent:o:u1",
+                ] {
+                    assert!(
+                        b.get_dream_state(k).await.unwrap().is_none(),
+                        "[{name}] {stage}：u1 的 dream_state 键 {k} 零残留"
+                    );
+                }
+            }
+            async fn assert_others(b: &Arc<dyn StoreBackend>, name: &str) {
+                assert!(b.get_gen_cache("l0:o=u2:s=0:l=0").await.unwrap().is_some());
+                assert!(
+                    b.get_gen_cache("l0:o=u11:s=0:l=0").await.unwrap().is_some(),
+                    "[{name}] 前缀边界 l0:o=u11 不误删"
+                );
+                for (k, v) in [
+                    ("enc:o:u2", "7"),
+                    ("pf:o:u2", "wm-u2"),
+                    ("lk:o:u2", "wm-u2"),
+                    ("ent:o:u2", "wm-u2"),
+                    ("enc:o:u11", "9"),
+                    ("pf:o:team:eng", "wm-team"),
+                    ("lk:o:team:eng", "wm-team"),
+                    ("ent:o:team:eng", "wm-team"),
+                    ("decay_cursor", "01ABC"),
+                ] {
+                    assert_eq!(
+                        b.get_dream_state(k).await.unwrap().as_deref(),
+                        Some(v),
+                        "[{name}] 他人/团队/非 per-owner 键 {k} 保留"
+                    );
+                }
+            }
+            seed_u1(b).await;
+            b.set_gen_cache("l0:o=u11:s=0:l=0", r#"{"summary":"u11 摘要"}"#, "fp-3")
+                .await
+                .unwrap();
+            b.set_gen_cache("l0:o=u2:s=0:l=0", r#"{"summary":"u2 摘要"}"#, "fp-4")
+                .await
+                .unwrap();
+            b.set_dream_state("enc:o:u2", "7").await.unwrap();
+            b.set_dream_state("pf:o:u2", "wm-u2").await.unwrap();
+            b.set_dream_state("lk:o:u2", "wm-u2").await.unwrap();
+            b.set_dream_state("ent:o:u2", "wm-u2").await.unwrap();
+            b.set_dream_state("enc:o:u11", "9").await.unwrap();
+            b.set_dream_state("pf:o:team:eng", "wm-team").await.unwrap();
+            b.set_dream_state("lk:o:team:eng", "wm-team").await.unwrap();
+            b.set_dream_state("ent:o:team:eng", "wm-team")
+                .await
+                .unwrap();
+            b.set_dream_state("decay_cursor", "01ABC").await.unwrap();
+
+            // memories 档即清（不分档）
+            b.purge_user_data("u1", PurgeScope::Memories, "human:admin")
+                .await
+                .unwrap();
+            assert_residue(b, name, "memories 档").await;
+            assert_others(b, name).await;
+            // full 档同清：重播种后再 purge 验证两档一致
+            seed_u1(b).await;
+            b.purge_user_data("u1", PurgeScope::Full, "human:admin")
+                .await
+                .unwrap();
+            assert_residue(b, name, "full 档").await;
+            assert_others(b, name).await;
+            // 幂等重跑：零残留照旧、保留面不动
+            b.purge_user_data("u1", PurgeScope::Memories, "human:admin")
+                .await
+                .unwrap();
+            assert_residue(b, name, "幂等重跑").await;
+            assert_others(b, name).await;
         }
     }
 

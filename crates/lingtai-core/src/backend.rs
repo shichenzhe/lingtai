@@ -1397,6 +1397,12 @@ pub trait StoreBackend: Send + Sync {
     ///   `operator`——调用方传 `human:<admin>` 形态；payload =
     ///   `{scope, counts 十键, username_purged}`）。**幂等重跑再落一条**
     ///   、全计数 0（对空集操作）。
+    /// - 缓存/游标族随 owner 清（终审小修 I-1/M-1，**两档均清**、行数不
+    ///   计入 counts——tombstone 十键保持 spec 冻结形态）：gen_cache 的
+    ///   `l0:o=<u>:` 前缀族（L0 摘要 = LLM 派生个人内容）+ dream_state
+    ///   per-owner 键（`enc:o:<u>` 精确 ∪ `:t:` 会话子键前缀 / `pf:o:<u>`
+    ///   / `lk:o:<u>` / `ent:o:<u>` 精确）；非 per-owner 族（decay_cursor
+    ///   等全局键、记忆 id 键族）与 pre-M18 遗留键不清。
     async fn purge_user_data(
         &self,
         username: &str,
