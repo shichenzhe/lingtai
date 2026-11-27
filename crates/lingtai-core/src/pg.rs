@@ -57,7 +57,7 @@ use crate::model::{
 };
 use crate::sqlite::{
     SnapshotRow, illegal_archived_msg, memory_snapshot_json, monotonic_event_ulid, new_ulid,
-    parse_snapshot_full,
+    parse_snapshot_full, seed_monotonic_event_ulid_db,
 };
 
 /// 当前 schema 版本（`schema_migrations` 最大已应用版本）。v9 为 M16 的
@@ -610,6 +610,11 @@ pub struct PgStore {
     /// （api 角色 / 测试用，经 [`PgStore::connect_with_pool_unguarded`]
     /// 进入），守卫连接与锁的绑定语义不变。
     _guard: Option<Arc<tokio::sync::Mutex<PoolConnection<Postgres>>>>,
+    /// M64 I-2 修复波：events 写序锁——单调 ULID 的 Mutex 只保**生成序**，
+    /// 池上并发 INSERT 下「大 id 已提交、小 id 在飞」窗口会让游标读面
+    /// 越过后漏投。本锁把「生成 + INSERT」封进同一 async 临界域（事件
+    /// 写频率低，争用可忽略）。Arc 共享（Clone 同锁）。
+    event_write_lock: Arc<tokio::sync::Mutex<()>>,
     /// 原始 DSN（pg_dump 快照用）。
     dsn: String,
     /// 向量维度（R-M3-6：connect 固定，v4 建表透传，upsert 校验）。
@@ -816,6 +821,16 @@ impl PgStore {
         } else {
             None
         };
+        // M-6 修复波：跨重启播种单调 ULID（DB max id 进静态——时钟回拨
+        // 重启期间新 id 不低于存量，游标不悬空漏投）
+        seed_monotonic_event_ulid_db(
+            sqlx::query("SELECT max(id) FROM events")
+                .fetch_optional(&pool)
+                .await
+                .context("read max event id for monotonic seed")?
+                .and_then(|r| r.try_get::<Option<String>, _>(0).ok().flatten())
+                .as_deref(),
+        );
         Ok(PgStore {
             pool,
             _guard: guard,
@@ -823,6 +838,7 @@ impl PgStore {
             dims,
             bm25,
             edge_sync: Arc::new(std::sync::RwLock::new(None)),
+            event_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -2905,7 +2921,7 @@ impl StoreBackend for PgStore {
         sqlx::query(
             "INSERT INTO events (id, kind, actor, payload, at) VALUES ($1, $2, $3, $4, $5)",
         )
-        .bind(new_ulid())
+        .bind(monotonic_event_ulid())
         .bind(EVENT_USER_PURGED)
         .bind(operator)
         .bind(Json(tombstone))
@@ -4664,7 +4680,9 @@ impl StoreBackend for PgStore {
 
     /// 追加事件（payload 以 JSONB 落库），返回生成的 ULID id。
     async fn append_event(&self, e: &NewEvent) -> anyhow::Result<String> {
-        // M64 R-M64-8：单调 ULID——拉取游标语义要求 id 字典序 = 插入序
+        // M64 R-M64-8 + I-2 修复波：单调 ULID 且生成与 INSERT 同临界域
+        // （写序锁——池上并发的提交序 == 生成序，游标读面无越后窗口）
+        let _wl = self.event_write_lock.lock().await;
         let id = monotonic_event_ulid();
         sqlx::query(
             "INSERT INTO events (id, kind, actor, payload, at) VALUES ($1, $2, $3, $4, $5)",
@@ -4971,6 +4989,16 @@ impl StoreBackend for PgStore {
                 })
             })
             .collect()
+    }
+
+    /// M64 I-3 修复波：kv 删除（attempts 真清理；幂等）。
+    async fn delete_dream_state(&self, key: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM dream_state WHERE key = $1")
+            .bind(key)
+            .execute(&self.pool)
+            .await
+            .context("delete dream_state")?;
+        Ok(())
     }
 
     /// 导出独立快照（R-M3-5；M6-B2 原子写，R-M6-2：临时名 + rename 两步）：
@@ -15820,6 +15848,7 @@ mod dual_tests {
             dims: 2,
             bm25: Bm25Backend::Tantivy,
             edge_sync: Arc::new(std::sync::RwLock::new(None)),
+            event_write_lock: s.event_write_lock.clone(),
         };
         let dir = tempfile::tempdir().unwrap();
         let argv_path = dir.path().join("capture.argv");

@@ -3820,7 +3820,10 @@ pub(crate) fn user_create_validate(username: &str) -> Result<String, String> {
 
 /// 操作者审计 actor（R-M9-5 同口径）：有身份 → `human:<user>`（token
 /// 解析为准）；无鉴权态 → `x-lingtai-actor` 头 / "human:anonymous"。
-fn user_mgmt_actor(auth: &Option<Extension<AuthContext>>, headers: &HeaderMap) -> String {
+pub(crate) fn user_mgmt_actor(
+    auth: &Option<Extension<AuthContext>>,
+    headers: &HeaderMap,
+) -> String {
     auth.as_ref()
         .map(|Extension(ctx)| format!("human:{}", ctx.user))
         .unwrap_or_else(|| actor_of(headers))

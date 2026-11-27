@@ -7883,6 +7883,10 @@ mod hybrid_tests {
         async fn set_dream_state(&self, key: &str, value: &str) -> anyhow::Result<()> {
             crate::backend::StoreBackend::set_dream_state(self.inner.as_ref(), key, value).await
         }
+        // M64 I-3 修复波：attempts kv 清退口（纯转发）
+        async fn delete_dream_state(&self, key: &str) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::delete_dream_state(self.inner.as_ref(), key).await
+        }
         async fn recent_session_transcripts(
             &self,
             owner: &str,

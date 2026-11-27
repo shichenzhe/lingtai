@@ -95,8 +95,8 @@ async fn tick(
     Ok(())
 }
 
-/// 单订阅投递（失败不阻断兄弟订阅——外层 tick 逐个调用，Err 上抛会停
-/// 整轮；此处内部消化为日志，游标语义自洽）。
+/// 单订阅投递（存储层 Err 上抛停本轮后续订阅——下轮自愈，语义同
+/// ingest「失败不推水位」；投递失败本身在内部消化为日志 + attempts）。
 async fn deliver_one_sub(
     lt: &Arc<lingtai_core::Lingtai>,
     client: &reqwest::Client,
@@ -120,9 +120,9 @@ async fn deliver_one_sub(
         match deliver(client, sub, ev).await {
             Ok(()) => {
                 last_ok = Some(&ev.id);
-                // 重投成功后清 attempts 计数（下次失败从 1 重新计）
-                let key = att_key(&sub.id, &ev.id);
-                let _ = lt.store.set_dream_state(&key, "").await;
+                // 重投成功后删 attempts 计数行（I-3：UPSERT 空串不删行会
+                // 随事件量×订阅数无界累积；删除才是真清理）
+                let _ = lt.store.delete_dream_state(&att_key(&sub.id, &ev.id)).await;
             }
             Err(e) => {
                 let key = att_key(&sub.id, &ev.id);
@@ -146,27 +146,32 @@ async fn deliver_one_sub(
                         .await?;
                     break; // R-M64-5：头阻塞——本订阅后续不投
                 }
-                // 毒丸跳过：可观测 + 清 kv + 游标推进过该条
+                // 毒丸跳过：可观测 + 删 kv + 游标推进过该条。I-4 自反馈
+                // 守卫：被跳过的事件本身就是 webhook.skipped 时不再生成
+                // 新 skip 事件（订阅 webhook.* 且端点宕机会 otherwise
+                // 无限链——每 max_attempts×interval 一条合成事件污染审计账）
                 tracing::warn!(
                     webhook = %sub.id,
                     event = %ev.id,
                     attempts,
-                    "webhook 重投轮数耗尽，跳过该事件（webhook.skipped 落库）"
+                    "webhook 重投轮数耗尽，跳过该事件（可观测落 webhook.skipped）"
                 );
-                let _ = lt.store.set_dream_state(&key, "").await;
-                lt.store
-                    .append_event(&NewEvent {
-                        kind: "webhook.skipped".into(),
-                        actor: "webhook".into(),
-                        payload: serde_json::json!({
-                            "webhook_id": sub.id,
-                            "url": sub.url,
-                            "event_id": ev.id,
-                            "event_kind": ev.kind,
-                            "attempts": attempts,
-                        }),
-                    })
-                    .await?;
+                let _ = lt.store.delete_dream_state(&key).await;
+                if ev.kind != "webhook.skipped" {
+                    lt.store
+                        .append_event(&NewEvent {
+                            kind: "webhook.skipped".into(),
+                            actor: "webhook".into(),
+                            payload: serde_json::json!({
+                                "webhook_id": sub.id,
+                                "url": sub.url,
+                                "event_id": ev.id,
+                                "event_kind": ev.kind,
+                                "attempts": attempts,
+                            }),
+                        })
+                        .await?;
+                }
                 last_ok = Some(&ev.id);
             }
         }

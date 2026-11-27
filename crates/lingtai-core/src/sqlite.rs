@@ -1019,6 +1019,16 @@ impl SqliteStore {
             conn.execute_batch(MIGRATE_V19)
                 .context("self-heal recreate webhooks (v19)")?;
         }
+        // M-6 修复波：跨重启播种单调 ULID（DB max id 抬升静态——时钟回拨
+        // 重启期间新 id 不低于存量，游标不悬空漏投）
+        seed_monotonic_event_ulid_db(
+            conn.query_row("SELECT max(id) FROM events", [], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .ok()
+            .flatten()
+            .as_deref(),
+        );
         let dims = resolve_vec_dims(&conn, dims)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
             .context("set user_version")?;
@@ -2158,7 +2168,7 @@ impl SqliteStore {
         tx.execute(
             "INSERT INTO events (id, kind, actor, payload, at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
-                new_ulid(),
+                monotonic_event_ulid(),
                 EVENT_USER_PURGED,
                 operator,
                 tombstone.to_string(),
@@ -4127,10 +4137,12 @@ impl SqliteStore {
 
     /// 追加事件（payload 序列化为 JSON 字符串），返回生成的 ULID id。
     pub(crate) fn append_event(&self, e: &NewEvent) -> anyhow::Result<String> {
-        // M64 R-M64-8：单调 ULID——拉取游标语义要求 id 字典序 = 插入序
+        // M64 R-M64-8：单调 ULID——拉取游标语义要求 id 字典序 = 插入序。
+        // id 生成在 conn 锁**内**（I-2 修复波：生成序 == 提交序——锁外生成
+        // 时并发臂可在「大 id 已提交、小 id 在飞」窗口被读面越过后漏投）
+        let conn = self.inner.conn.lock().unwrap();
         let id = monotonic_event_ulid();
         let at = now_rfc3339();
-        let conn = self.inner.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO events (id, kind, actor, payload, at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![id, e.kind, e.actor, e.payload.to_string(), at],
@@ -4214,24 +4226,38 @@ impl SqliteStore {
         enabled: Option<bool>,
     ) -> anyhow::Result<Option<crate::backend::WebhookRecord>> {
         let conn = self.inner.conn.lock().unwrap();
-        if let Some(u) = url {
-            conn.execute("UPDATE webhooks SET url = ?2 WHERE id = ?1", params![id, u])
-                .context("update webhook url")?;
-        }
-        if let Some(k) = kinds {
-            let kj = serde_json::to_string(k).context("serialize webhook kinds")?;
-            conn.execute(
-                "UPDATE webhooks SET kinds = ?2 WHERE id = ?1",
-                params![id, kj],
-            )
-            .context("update webhook kinds")?;
-        }
-        if let Some(e) = enabled {
-            conn.execute(
-                "UPDATE webhooks SET enabled = ?2 WHERE id = ?1",
-                params![id, e as i64],
-            )
-            .context("update webhook enabled")?;
+        // M-10 修复波：三段 UPDATE 单事务（崩溃不留部分更新）
+        conn.execute_batch("BEGIN")?;
+        let result = (|| -> anyhow::Result<()> {
+            if let Some(u) = url {
+                conn.execute("UPDATE webhooks SET url = ?2 WHERE id = ?1", params![id, u])
+                    .context("update webhook url")?;
+            }
+            if let Some(k) = kinds {
+                let kj = serde_json::to_string(k).context("serialize webhook kinds")?;
+                conn.execute(
+                    "UPDATE webhooks SET kinds = ?2 WHERE id = ?1",
+                    params![id, kj],
+                )
+                .context("update webhook kinds")?;
+            }
+            if let Some(e) = enabled {
+                conn.execute(
+                    "UPDATE webhooks SET enabled = ?2 WHERE id = ?1",
+                    params![id, e as i64],
+                )
+                .context("update webhook enabled")?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => conn
+                .execute_batch("COMMIT")
+                .context("commit update webhook")?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
         }
         let updated = conn
             .query_row(
@@ -5252,6 +5278,17 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.list_events_since(&after_id, limit)).await
     }
 
+    async fn delete_dream_state(&self, key: &str) -> anyhow::Result<()> {
+        let store = self.clone();
+        let key = key.to_string();
+        on_blocking_pool(move || {
+            let conn = store.inner.conn.lock().unwrap();
+            conn.execute("DELETE FROM dream_state WHERE key = ?1", params![key])?;
+            Ok(())
+        })
+        .await
+    }
+
     /// M23（spec §12.19）：by ids 批查桥接（图谱面节点元数据装配）。
     async fn memories_by_ids(&self, ids: &[String]) -> anyhow::Result<Vec<Memory>> {
         let store = self.clone();
@@ -5749,6 +5786,22 @@ pub(crate) fn monotonic_event_ulid() -> String {
     }
     *last = candidate;
     ulid::Ulid::from(candidate).to_string().to_lowercase()
+}
+
+/// 跨重启播种（M-6 修复波）：open/connect 时以 DB 存量 max(id) 抬升
+/// 单调静态——时钟回拨重启期间新 id 不低于存量（否则游标停高位、新
+/// 事件全漏投直至时钟追平）。坏串（非 ULID）静默跳过——存量脏数据
+/// 不阻断启动。
+pub(crate) fn seed_monotonic_event_ulid_db(db_max: Option<&str>) {
+    let Some(max) = db_max else { return };
+    let Ok(v) = ulid::Ulid::from_string(max) else {
+        return;
+    };
+    let mut last = MONO_EVENT_LAST.lock().unwrap();
+    let db_max: u128 = v.into();
+    if db_max > *last {
+        *last = db_max;
+    }
 }
 
 /// RFC3339 UTC 时间戳（固定 9 位纳秒：字符串定长，字典序即时间序）。
@@ -8674,11 +8727,15 @@ mod tests {
             w1.last_delivered_id, e2,
             "游标初值 = 当时最大 event id（不回放历史）"
         );
-        // list：id 升序（创建序 = ULID 序）、含 disabled 行
+        // list：全量含 disabled 行；行 id 是普通 ULID（随机尾部），序断言
+        // 按 id 定位（不依赖创建序 = 字典序的运气）
         let all = s.list_webhooks().unwrap();
         assert_eq!(all.len(), 2);
-        assert_eq!(all[0].id, w0.id);
-        assert_eq!(all[1].kinds, vec!["handoff.*".to_string()]);
+        assert!(all.iter().all(|w| w.id == w0.id || w.id == w1.id));
+        let got1 = all.iter().find(|w| w.id == w1.id).unwrap();
+        assert_eq!(got1.kinds, vec!["handoff.*".to_string()]);
+        // list 按 id 升序（确定性形态断言）
+        assert!(all[0].id < all[1].id);
         // update：部分字段（None 不动）
         let upd = s
             .update_webhook(&w0.id, None, Some(&["memories.*".into()]), Some(false))

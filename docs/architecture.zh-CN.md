@@ -4,7 +4,7 @@
 
 > **本文档定位**：LingTai 的架构全景——数据模型、Scope 与认证、检索子系统、Dream 离线管道、写入治理、安全面与已知边界，实现现状与当前代码一致（2026-11-27 口径）。API 面见 `docs/api.md`；部署与存储运维见 `docs/deployment.md`；冻结契约（stats 五键 / MCP wire / 零漂移铁则）条款权威在 `docs/frozen-contracts.md`；过程产出记录（历史 spec）在 `docs/specs/`。「为什么」的逐项裁决在 `.superpowers/sdd/<plan>/progress.md`。
 >
-> **快速数字**：6 crate + 1 集成目录；17 张核心表（含边表、实体图谱三表、成员/档位两表与多 token 表；另有向量存储与 PG 侧 bm25 索引在核心表外，migrations v1..v18）；REST 45 route 项（54 个 method handler）+ 29 UI 路由 + MCP 8 工具；CLI 19 个顶层子命令（config 另含 3 个子命令）；dream 十 pass（9 个 pass 函数 + encode 内挂 on-write 审计钩子）；图引擎适配层 3 实现（Relational / AGE / Neo4j）。
+> **快速数字**：6 crate + 1 集成目录；18 张核心表（含边表、实体图谱三表、成员/档位两表与多 token 表；另有向量存储与 PG 侧 bm25 索引在核心表外，migrations v1..v19）；REST 45 route 项（54 个 method handler）+ 29 UI 路由 + MCP 8 工具；CLI 19 个顶层子命令（config 另含 3 个子命令）；dream 十 pass（9 个 pass 函数 + encode 内挂 on-write 审计钩子）；图引擎适配层 3 实现（Relational / AGE / Neo4j）。
 
 ---
 
@@ -268,6 +268,7 @@ entity_aliases (                  -- v18（M57）：实体别名表（三级判�
 | v16 | user_tokens 多 token 表——users.token_hash 单列搬入为首行（label='migrated'）后去列（SQLite 走重建表：内联 UNIQUE 列不可 DROP）；认证等值查改 user_tokens JOIN users（旧 token 升级无感） |
 | v17 | user_tokens 加 `expires_at` 到期列（TEXT RFC3339，NULL = 永久——纯加列 additive ALTER，存量行不动，双后端同形）；认证等值查 JOIN 增 `(expires_at IS NULL OR expires_at > now)`——过期 token 与未知 token 同答 401（M54 SEC-1：TTL 按 login 可选，无全局缺省） |
 | v18 | entity_aliases 实体别名表（M57 Part A）——`UNIQUE(scope, alias)`、alias 存归一形态、canonical_id 外键锚 entities、source 写者标记；纯增量表零回填——缺省世界无别名数据、既有查询路径零变化（零漂移；三级判同语义见 §7 entity 行） |
+| v19 | webhooks 事件外发订阅表（M64）——url/secret（明文行存：HMAC 共享密钥须送达接收方，脱敏边界在管理面）/kinds JSON 数组（空 = 全部，`prefix.*` 通配）/enabled/last_delivered_id 投递游标（create 锚定当时最大 event id——新订阅从创建时刻起不回放历史）；纯增量零回填 |
 
 SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手写迁移）。**自愈教义**：connect/open 时版本账 ≥N 而表/列/索引缺失 → info 日志 + 单事务幂等补建（数据不恢复）：v6/v7/v11/v13/v14/v15 表探针缺失即建表+索引同事务重放（v8 users 空表由 bootstrap 超管重建账号；v11 边表空后由 link pass 重扫重建；v13 交接单不恢复——活跃单丢失即放行失效，受赠人重新要单；v15 成员行/档位行丢失不恢复——重授 / 回缺省 internal，档位行丢失回落 internal 是向开放方向回退，属可接受的自愈语义；v16 user_tokens 表探针缺失或 users.token_hash 列残留 → 重放 v16 迁移步收敛形态，令牌本身不恢复——受影响用户重新 login / 重发 token 即恢复，与 v8 空表重建同族）；v17→v18 库升级无感推进，v18 entity_aliases 表探针缺失即重放 CREATE 自愈（单条幂等语句，双后端——别名映射本身不恢复：实体水位已过，行只能靠后续新抽取重新积累）；v9 pg_search 形态校验 `idx_memories_bm25` 缺失即重建（BM25 通道硬依赖；tantivy 逃生舱不探测）；v10 列探针见 owner 列缺失或两索引任缺即单事务重放（列缺才 ALTER、索引恒跑，防"半愈"态）。前向守卫：user_version > SCHEMA_VERSION 拒绝打开。
 

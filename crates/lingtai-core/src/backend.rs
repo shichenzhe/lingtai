@@ -1574,6 +1574,10 @@ pub trait StoreBackend: Send + Sync {
     /// 写 dream 水位/状态键（UPSERT：同 key 覆盖）。
     async fn set_dream_state(&self, key: &str, value: &str) -> anyhow::Result<()>;
 
+    /// 删 kv 行（M64 I-3 修复波：webhook attempts 计数清退——UPSERT 空串
+    /// 哨兵会无界累积行，删除才是真清理）。键不存在 = 幂等无操作。
+    async fn delete_dream_state(&self, key: &str) -> anyhow::Result<()>;
+
     /// L0 会话摘要的输入窗口（M13-TB，spec §12.9-2）：**该 owner** 的会话按
     /// `(machine, session_id)` 去重后 `at` 降序（同分 id 降序定序）取前
     /// `limit` 条完整转录行（M18 Task 4，R-M18-10：窗口按 owner 过滤——

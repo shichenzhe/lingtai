@@ -126,7 +126,7 @@ LDAP 登录行为（管道/JIT/多 token）见 [docs/architecture.md](architectu
 
 ## 8a. Webhook 事件外发（[webhook]，M64）
 
-只承载调度参数——订阅清单在 `webhooks` 表、经 REST（`/api/webhooks`，users 族超管门）动态管理，建订阅即刻生效无须重启。投递模型：拉取游标调度器（at-least-once；失败事件逐轮重投，`max_attempts` 轮耗尽跳过并落可观测的 `webhook.skipped` 事件——单订阅保序头阻塞）。每投 POST 完整事件 envelope + HMAC-SHA256 签名头（`X-Lingtai-Signature`；secret 建订阅时服务端生成、唯一一次可见）。键：`interval_secs`（缺省 10，钳 ≥1）/ `batch`（缺省 100，单订阅单轮拉取上限）/ `max_attempts`（缺省 5）。
+只承载调度参数——订阅清单在 `webhooks` 表、经 REST（`/api/webhooks`，users 族超管门）动态管理，建订阅即刻生效无须重启。投递模型：拉取游标调度器（at-least-once；失败事件逐轮重投，`max_attempts` 轮耗尽跳过并落可观测的 `webhook.skipped` 事件——单订阅保序头阻塞）。每投 POST 完整事件 envelope + HMAC-SHA256 签名头（`X-Lingtai-Signature`；secret 建订阅时服务端生成、唯一一次可见）。键：`interval_secs`（缺省 10，钳 ≥1）/ `batch`（缺省 100，单订阅单轮拉取上限）/ `max_attempts`（缺省 5）。注意：与 `[ingest]`（`agents` 空 = 不起调度）不同，webhook 调度器在调度器持有角色上**恒起**（R-M64-7——订阅动态增删；`[webhook]` 段缺席 = 缺省值而非关闭；零订阅时每轮 tick 首查即短路、零写入）。订阅 `url` 受超管门（users 族）——SSRF 面（localhost/内网/metadata 端点）在该信任边界内（R-M64-4 口径）。
 
 ## 8. 增量采集（[ingest]）
 

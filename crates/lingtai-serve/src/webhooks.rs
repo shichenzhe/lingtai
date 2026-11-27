@@ -19,7 +19,7 @@ use lingtai_core::backend::WebhookRecord;
 use serde::Deserialize;
 
 use crate::AppState;
-use crate::api::{actor_of, audit_user_event_payload, error_response};
+use crate::api::{audit_user_event_payload, error_response};
 use crate::auth::AuthContext;
 
 pub fn routes() -> Router<Arc<AppState>> {
@@ -94,9 +94,11 @@ fn validate_url(url: &str) -> Result<String, String> {
     if url.is_empty() {
         return Err("url 不能为空".to_string());
     }
-    let ok = url.starts_with("http://") || url.starts_with("https://");
-    if !ok {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(format!("url {url:?} 非法：须以 http:// 或 https:// 开头"));
+    }
+    if url.chars().count() > 2048 {
+        return Err("url 超长（>2048 字符）".to_string());
     }
     Ok(url)
 }
@@ -116,14 +118,6 @@ fn validate_kinds(kinds: &[String]) -> Result<Vec<String>, String> {
         out.push(k.to_string());
     }
     Ok(out)
-}
-
-/// 管理操作 actor（users 族同形：认证身份 human:<user>，无认证退
-/// HeaderMap 机器身份——单 token/无鉴权形态）。
-fn mgmt_actor(auth: &Option<Extension<AuthContext>>, headers: &HeaderMap) -> String {
-    auth.as_ref()
-        .map(|Extension(ctx)| format!("human:{}", ctx.user))
-        .unwrap_or_else(|| actor_of(headers))
 }
 
 /// 审计旁路（payload 不含 secret——事件会经 webhook 外发，泄漏面倍增；
@@ -196,7 +190,7 @@ async fn create(
         Ok(w) => w,
         Err(e) => return error_response(e),
     };
-    let actor = mgmt_actor(&auth, &headers);
+    let actor = crate::api::user_mgmt_actor(&auth, &headers);
     audit(
         &st,
         "webhook.created",
@@ -264,7 +258,7 @@ async fn update(
         }
         Err(e) => return error_response(e),
     };
-    let actor = mgmt_actor(&auth, &headers);
+    let actor = crate::api::user_mgmt_actor(&auth, &headers);
     audit(
         &st,
         "webhook.updated",
@@ -314,7 +308,7 @@ async fn delete(
         }
         Err(e) => return error_response(e),
     }
-    let actor = mgmt_actor(&auth, &headers);
+    let actor = crate::api::user_mgmt_actor(&auth, &headers);
     audit(
         &st,
         "webhook.deleted",
