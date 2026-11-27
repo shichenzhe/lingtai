@@ -3919,9 +3919,9 @@ async fn api_search_scope_prefix_and_pure_star_400() {
     assert_eq!(arr.len(), 2, "{arr:?}");
 }
 
-// ---- M61 Task 2（R-M61-1/2/3）：/api/search type/scope 多值解析 + 多段 ACL ----
+// ---- M62 Task 2（R-M62-1/2/3）：/api/search type/scope 多值解析 + 多段 ACL ----
 
-/// M61 多值语料播种（type 面）：3 条异 type 记忆（episodic/semantic/
+/// M62 多值语料播种（type 面）：3 条异 type 记忆（episodic/semantic/
 /// procedural），正文同含锚点「多值类型锚」。
 async fn seed_m61_types(lt: &Arc<Lingtai>) {
     for (i, t) in [
@@ -3947,7 +3947,7 @@ async fn seed_m61_types(lt: &Arc<Lingtai>) {
     }
 }
 
-/// M61（R-M61-1/2）：type 多值——`?type=episodic,semantic` 命中 = 两单值
+/// M62（R-M62-1/2）：type 多值——`?type=episodic,semantic` 命中 = 两单值
 /// 命中之并（字段内 OR，跨字段 AND 不变）；单值旧形态零漂移锚同测。
 #[tokio::test]
 async fn search_type_multi_value_returns_union() {
@@ -3993,7 +3993,7 @@ async fn search_type_multi_value_returns_union() {
     assert_eq!(body["hits"].as_array().unwrap().len(), 2);
 }
 
-/// M61：type 任一段非法 → 400（沿现 type 错误语义——`from_str` Invalid
+/// M62：type 任一段非法 → 400（沿现 type 错误语义——`from_str` Invalid
 /// 上抛；非法段在前在后同判，不因首段合法短路）。
 #[tokio::test]
 async fn search_type_multi_value_invalid_segment_400() {
@@ -4012,7 +4012,7 @@ async fn search_type_multi_value_invalid_segment_400() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
-/// M61 多值语料播种（scope 面）：4 条跨 scope 记忆——team:a / team:b:c /
+/// M62 多值语料播种（scope 面）：4 条跨 scope 记忆——team:a / team:b:c /
 /// project:x / personal:hjx，正文同含锚点「多值scope锚」。
 async fn seed_m61_scopes(lt: &Arc<Lingtai>) {
     for (i, sc) in ["team:a", "team:b:c", "project:x", "personal:hjx"]
@@ -4034,7 +4034,7 @@ async fn seed_m61_scopes(lt: &Arc<Lingtai>) {
     }
 }
 
-/// M61（R-M61-2）：scope 多段——段级星语法沿用（尾星前缀递归/纯星 400），
+/// M62（R-M62-2）：scope 多段——段级星语法沿用（尾星前缀递归/纯星 400），
 /// 段间 OR：混合 `team:a,org:*` 命中 = 精确段 ∪ 前缀段；单段零漂移锚
 /// 同测（M11 前缀语义不回归）。
 #[tokio::test]
@@ -4086,7 +4086,7 @@ async fn search_scope_multi_value_mixed_star_segments() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
-/// M61（R-M61-1 严格式）：空段 400——中段空（`a,,b`）/ 首逗号 / 尾逗号 /
+/// M62（R-M62-1 严格式）：空段 400——中段空（`a,,b`）/ 首逗号 / 尾逗号 /
 /// 纯空白段（trim 口径）一律拒绝；type 与 scope 两参数同守卫（沿 R-FU-2
 /// 空参数口径：拼错立即暴露而非静默忽略）。
 #[tokio::test]
@@ -4182,7 +4182,7 @@ async fn search_scope_whole_param_empty_400() {
     );
 }
 
-/// M61 ACL 多值语料播种：team:a / team:b 各一条（正文同含锚点
+/// M62 ACL 多值语料播种：team:a / team:b 各一条（正文同含锚点
 /// 「多值ACL锚」）。
 async fn seed_m61_acl(lt: &Arc<Lingtai>) {
     for (i, sc) in ["team:a", "team:b"].into_iter().enumerate() {
@@ -4201,7 +4201,7 @@ async fn seed_m61_acl(lt: &Arc<Lingtai>) {
     }
 }
 
-/// M61（R-M61-3）：多段 ACL——**任一段 denied 即 403**（Denial 回显被拒
+/// M62（R-M62-3）：多段 ACL——**任一段 denied 即 403**（Denial 回显被拒
 /// 段基；段序无关不因首段放行短路）；全授权段 → 200 命中并集；无鉴权
 /// 信任态恒放行。单值 denied 零漂移锚同测。
 #[tokio::test]
@@ -4234,7 +4234,7 @@ async fn search_scope_multi_value_any_denied_403() {
     assert_eq!(scopes, vec!["team:a", "team:b"], "{hits:?}");
 
     // 任一 denied：team:a（reader）+ personal:dave（None）→ 403，回显
-    // 被拒段基（不静默裁剪段——R-M61-3 保守向）
+    // 被拒段基（不静默裁剪段——R-M62-3 保守向）
     let resp = bearer_get(
         &app,
         &carol,

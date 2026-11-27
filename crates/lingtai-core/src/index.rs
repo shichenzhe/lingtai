@@ -147,10 +147,10 @@ pub struct HitExplain {
 /// 门面 hybrid 两路融合前的候选过滤与 knn 下推，[`crate::Lingtai`]）；
 /// 同步 [`crate::Lingtai::search`]（M1 契约）同样不消费（时间过滤只在
 /// hybrid 面，REST-only 参数语义）。None = 无时间谓词。
-/// M61（R-M61-4）：`type_`/`scope` 列表化（诚实 IN 语义）——字段内
+/// M62（R-M62-4）：`type_`/`scope` 列表化（诚实 IN 语义）——字段内
 /// 列表 = OR（任一命中）；跨字段 = AND；`None` = 不过滤。scope 每段
 /// 独立星语法（段级 [`ScopeSel::parse`] 沿用，任一段纯星 → Invalid）；
-/// 单值 `vec![x]` 与旧单值同语义（零漂移，R-M61-5）。
+/// 单值 `vec![x]` 与旧单值同语义（零漂移，R-M62-5）。
 #[derive(Debug, Clone, Default)]
 pub struct MemFilter {
     pub type_: Option<Vec<MemoryType>>,
@@ -166,7 +166,7 @@ impl MemFilter {
     /// 显式 active/pending → 单状态；未指定 → {active, pending}；
     /// conflict/archived → 空集（对任何检索不可见，与 [`Indexer::search`]
     /// 的状态规则同口径，归一在门面 hybrid_search 的 early-return 之后
-    /// 属双保险）。type/scope 原样透传（M61 起为列表形态，OR 语义由
+    /// 属双保险）。type/scope 原样透传（M62 起为列表形态，OR 语义由
     /// 各后端下推消费）。
     pub fn knn_filter(&self) -> crate::backend::KnnFilter {
         let statuses = match &self.status {
@@ -352,7 +352,7 @@ impl Indexer {
         limit: usize,
         lenient: bool,
     ) -> Result<Vec<SearchHit>> {
-        // scope 段前缀归一（M11；M61 起逐段独立解析）：任一段纯星
+        // scope 段前缀归一（M11；M62 起逐段独立解析）：任一段纯星
         // （空前缀）在此拒绝（Invalid → REST 400）
         let scope_sels: Option<Vec<crate::backend::ScopeSel>> = match &f.scope {
             Some(segs) => Some(
@@ -410,8 +410,8 @@ impl Indexer {
         let snippet_gen =
             SnippetGenerator::create(&searcher, text_query.as_ref(), self.body_field)?;
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, text_query)];
-        // type 集合过滤（M61，R-M61-4）：字段内 OR——单值保持裸 TermQuery
-        // （查询树与 M61 前逐字节同构，零漂移）；多值 BooleanQuery Should
+        // type 集合过滤（M62，R-M62-4）：字段内 OR——单值保持裸 TermQuery
+        // （查询树与 M62 前逐字节同构，零漂移）；多值 BooleanQuery Should
         // 任一命中；空列表 = BooleanQuery 无子句 = 零命中（诚实 IN 语义）
         if let Some(types) = &f.type_ {
             let type_query: Box<dyn Query> = match types.as_slice() {
@@ -431,7 +431,7 @@ impl Indexer {
             };
             clauses.push((Occur::Must, type_query));
         }
-        // scope 段列表过滤（M61）：段内语法 M11 沿用（精确 term / 尾星
+        // scope 段列表过滤（M62）：段内语法 M11 沿用（精确 term / 尾星
         // 前缀 RegexQuery）；单段保持裸子查询（零漂移），多段 Should 任一
         // 命中（字段内 OR）
         if let Some(sels) = &scope_sels {
@@ -474,10 +474,10 @@ impl Indexer {
         )
     }
 
-    /// 单个 scope 段 → 子查询（M11 语义单点，M61 起被单段/多段两形态
+    /// 单个 scope 段 → 子查询（M11 语义单点，M62 起被单段/多段两形态
     /// 共用）：精确段 = term 等值；尾星段 = 前缀 RegexQuery（整 term
     /// 匹配 `前缀.*`，与列表 SQL 的 substr 逐字节前缀同语义）。解析错
-    /// 误原样上抛（与 M61 前单段路径同通道）。
+    /// 误原样上抛（与 M62 前单段路径同通道）。
     fn scope_sel_query(&self, sel: &crate::backend::ScopeSel) -> Result<Box<dyn Query>> {
         match sel {
             crate::backend::ScopeSel::Exact(s) => {

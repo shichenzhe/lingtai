@@ -946,10 +946,10 @@ impl PgStore {
     /// M11（R-M11-2）：scope 段可携带尾星前缀（`team:eng*`）——前缀段
     /// `substr(scope, 1, $n::int) = $m::text`（$n = 前缀字符窗宽、$m =
     /// 前缀；与 SQLite 版同式同口径）。
-    /// M61（R-M61-4）：`type_`/`scope` 列表化——`type = ANY` 换
+    /// M62（R-M62-4）：`type_`/`scope` 列表化——`type = ANY` 换
     /// `type IN ($a,…)`、scope 段列表 OR 括号组合（每段独立精确/前缀），
     /// 全参数化占位符；字段内 OR、跨字段 AND、None 不过滤、空列表 =
-    /// 恒假子句。占位符弃用 M61 前的固定 $1..$11 + NULL 中性占位形态，
+    /// 恒假子句。占位符弃用 M62 前的固定 $1..$11 + NULL 中性占位形态，
     /// 改为按子句出现顺序逐个编号（绑定序 = 编号序；可见性/时间参数按
     /// 编号多处复用——PG 扩展协议占位稠密性由顺序分配天然满足）。
     /// 8 参（含 self）见 trait 面 `list_memories_ranged` 的 allow 注记。
@@ -964,7 +964,7 @@ impl PgStore {
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
-        // scope 段逐段归一（M11 语法沿用；M61 列表化——任一段纯星 Invalid）
+        // scope 段逐段归一（M11 语法沿用；M62 列表化——任一段纯星 Invalid）
         let sels: Option<Vec<ScopeSel>> = match scope {
             Some(segs) => Some(
                 segs.iter()
@@ -981,7 +981,7 @@ impl PgStore {
             }};
         }
         let mut parts: Vec<String> = Vec::new();
-        // —— type IN 列表（M61）：空列表 = 空集（恒假），None = 不过滤 ——
+        // —— type IN 列表（M62）：空列表 = 空集（恒假），None = 不过滤 ——
         let type_strs: Vec<String> = type_
             .map(|ts| ts.iter().map(|t| t.as_str().to_string()).collect())
             .unwrap_or_default();
@@ -1002,7 +1002,7 @@ impl PgStore {
             let p = ph!();
             parts.push(format!("status = {p}::text"));
         }
-        // —— scope 段列表 OR（M61）：精确段 `scope = $n`、前缀段
+        // —— scope 段列表 OR（M62）：精确段 `scope = $n`、前缀段
         //    `substr(scope, 1, $w::int) = $p::text`（M11 同口径）——
         let mut scope_exact: Vec<String> = Vec::new();
         let mut scope_prefix: Vec<String> = Vec::new();
@@ -1031,7 +1031,7 @@ impl PgStore {
             }
             None => {}
         }
-        // —— 可见性谓词（M48 四通道；模板与 M61 前逐字同构，仅占位编号
+        // —— 可见性谓词（M48 四通道；模板与 M62 前逐字同构，仅占位编号
         //    动态代入 u/p 两参数）——
         let (vis_part, user_v, personal_v) = match view {
             Some(v) => {
@@ -1987,7 +1987,7 @@ impl StoreBackend for PgStore {
 
     /// 列表查询：`ORDER BY modified_at DESC, id ASC`（timestamptz 排序），
     /// limit/offset 走 SQL 分页窗口；过滤参数 None 时不参与过滤。
-    /// M61（R-M61-4）起 `type_`/`scope` 列表形（IN/OR-of-段，字段内 OR）。
+    /// M62（R-M62-4）起 `type_`/`scope` 列表形（IN/OR-of-段，字段内 OR）。
     async fn list_memories(
         &self,
         type_: Option<&[MemoryType]>,
@@ -4397,7 +4397,7 @@ impl StoreBackend for PgStore {
         // M11（R-M11-2）：scope 段可带尾星前缀——前缀段换
         // `substr(m.scope, 1, $n::int) = $m::text`（字符窗 + 等值，与列表
         // SQL/SQLite 版同口径）；纯星经 ScopeSel::parse 拒绝（Invalid 上抛）。
-        // M61（R-M61-4）：type IN（占位符数随列表）/ scope 段列表 OR 括号
+        // M62（R-M62-4）：type IN（占位符数随列表）/ scope 段列表 OR 括号
         // 组合——字段内 OR、跨字段 AND、空列表 = 恒假子句（诚实 IN 空集）。
         let sels: Option<Vec<ScopeSel>> = match &filter.scope {
             Some(segs) => Some(
@@ -4844,7 +4844,7 @@ impl StoreBackend for PgStore {
             return Ok(Some(Vec::new()));
         }
         // scope 段逐段归一（M11 语法沿用——任一段纯星 → Invalid 上抛，与
-        // tantivy/knn 同 400 语义；M61 列表化）
+        // tantivy/knn 同 400 语义；M62 列表化）
         let sels: Option<Vec<ScopeSel>> = match &filter.scope {
             Some(segs) => Some(
                 segs.iter()
@@ -4857,7 +4857,7 @@ impl StoreBackend for PgStore {
         // $2 = 可见状态集（text[]，已保证非空），type/scope/时间按出现占位；
         // body 列随取（snippet 兜底——pg_search 无 tantivy 式高亮，正文前
         // 100 字纯文本与向量路命中 snippet 兜底同源）。
-        // M61（R-M61-4）：type IN（占位符数随列表）/ scope 段列表 OR 括号
+        // M62（R-M62-4）：type IN（占位符数随列表）/ scope 段列表 OR 括号
         // 组合——字段内 OR、跨字段 AND、空列表 = 恒假子句（诚实 IN 空集）
         let mut sql = String::from(
             "SELECT id, body, pdb.score(id) AS score FROM memories
@@ -6443,7 +6443,7 @@ mod dual_tests {
         Some((store, g))
     }
 
-    /// pg_search 主路径连接的 **harness 窗口内** 形态（M61 R2 修复）：
+    /// pg_search 主路径连接的 **harness 窗口内** 形态（M62 R2 修复）：
     /// 调用方经 [`harness`] 已持 [`PG_GUARD`]（`Harness::_pg_guard` 在场）
     /// 时使用——本函数**不再取进程内锁**（同任务对 tokio Mutex 重入 =
     /// 自死锁，T1 遗留形态），改走 [`PgStore::connect_with_pool_unguarded`]
@@ -12707,7 +12707,7 @@ mod dual_tests {
         }
     }
 
-    // ---- M61（R-M61-4）：type/scope 多值——列表 SQL / knn / tantivy 三面双后端等价 ----
+    // ---- M62（R-M62-4）：type/scope 多值——列表 SQL / knn / tantivy 三面双后端等价 ----
 
     /// 多值语料播种（两库同序，经门面写入同步进 tantivy 索引）：4 条记忆
     /// type/scope 交错——episodic/team:a、semantic/team:b:c、procedural/
@@ -12759,7 +12759,7 @@ mod dual_tests {
         v
     }
 
-    /// M61（R-M61-4）：type 多值 IN——字段内 OR（命中 = 两单值命中集之并，
+    /// M62（R-M62-4）：type 多值 IN——字段内 OR（命中 = 两单值命中集之并，
     /// 不含列表外类型）；跨字段 AND 不变。等价三面：列表 SQL 直查（IN
     /// 下推）/ knn pre-filter / tantivy 逃生舱（harness 两 case 即 sqlite
     /// 全链路与 PG tantivy 逃生舱）；pg_search 主路径段在 harness 持
@@ -12855,7 +12855,7 @@ mod dual_tests {
         }
     }
 
-    /// M61：scope 多段（一精确一尾星前缀）OR 等价——命中 = 精确段命中 ∪
+    /// M62：scope 多段（一精确一尾星前缀）OR 等价——命中 = 精确段命中 ∪
     /// 前缀段命中（段间去重）；三面同测试一（pg_search 段 harness 窗口
     /// 内并存，R2 同因）。
     #[tokio::test]
@@ -12950,7 +12950,7 @@ mod dual_tests {
         }
     }
 
-    /// M61：type 多值 × scope 多段交叉 AND——命中 = 两字段各自并集的
+    /// M62：type 多值 × scope 多段交叉 AND——命中 = 两字段各自并集的
     /// 交集：type=[episodic,semantic]（{team:a,team:b:c}）× scope=
     /// [team:a,project:*]（{team:a,project:x}）→ {team:a}。
     /// 三面同测试一（pg_search 段 harness 窗口内并存，R2 同因）。
@@ -13038,13 +13038,13 @@ mod dual_tests {
         }
     }
 
-    /// M61（T1 审查 minor-1 收口）：**空列表恒假锁测**——`MemFilter`/
+    /// M62（T1 审查 minor-1 收口）：**空列表恒假锁测**——`MemFilter`/
     /// `KnnFilter` 携 `Some(vec![])`（type 或 scope）时三路（列表 SQL 直查
     /// / tantivy / knn）断言零命中，与 `None`（不过滤）的区分被测试锁定。
     /// 公开面（REST/MCP）解析层空段 400 不可达此形态（serve Task 2 起），
     /// 本测锁的是 core 契约本身（诚实 IN 空集语义）。pg_search 主路径段
     /// 在 harness 持 [`PG_GUARD`] 窗口内以 unguarded 副本并存（R2 修复，
-    /// 同前三条 M61/M62 测试）。
+    /// 同前三条 M62/M62 测试）。
     #[tokio::test]
     async fn search_empty_list_filter_matches_nothing_across_backends() {
         let h = harness().await;

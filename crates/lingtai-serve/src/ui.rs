@@ -2701,7 +2701,7 @@ async fn export_download(
         .max_chars
         .unwrap_or(lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS);
 
-    // M61：scope 过滤参数列表形（单值 vec 同旧语义——机械适配）
+    // M62：scope 过滤参数列表形（单值 vec 同旧语义——机械适配）
     let scope_list: Option<Vec<String>> = scope.map(|s| vec![s.to_string()]);
     let mems = match st
         .lt

@@ -278,7 +278,7 @@ pub(crate) async fn guard_of(
         .map_err(error_response)
 }
 
-/// 无 scope 参数操作的门口径（M9-T3 裁定 → M10-TA 收口 → M61 R-M61-3
+/// 无 scope 参数操作的门口径（M9-T3 裁定 → M10-TA 收口 → M62 R-M62-3
 /// 列表化）：跨库检索/stats 不做按行判定的面以"已认证"为门（stats 为聚合
 /// 口径，README 治理节注明）——但无 `scope=` 的列表/检索自 M10-TA 起叠加
 /// **行级可见谓词**（[`ScopeGuard::scope_view`]：普通用户过滤、超管/无鉴权
@@ -286,15 +286,15 @@ pub(crate) async fn guard_of(
 /// denied 即 403）。本函数即"该请求携带的 scope 段列表"的检查点：非空
 /// 列表才逐段判，空列表放行（行过滤在数据面收口，不在此处）。
 ///
-/// 调用点：search 传多段基（M61 多值解析产物，R-M61-1/2）；`GET
+/// 调用点：search 传多段基（M62 多值解析产物，R-M62-1/2）；`GET
 /// /api/memories` 传单段（list 面 wire 扩形只动 `/api/search`，单值语义
-/// 与 M61 前一致）。
+/// 与 M62 前一致）。
 fn require_scope_reader(guard: &ScopeGuard, scopes: &[String]) -> Option<crate::auth::Denial> {
-    // M61（R-M61-3）列表化：逐段基 scope 判 reader，**任一段 denied 即
+    // M62（R-M62-3）列表化：逐段基 scope 判 reader，**任一段 denied 即
     // 返回该 Denial**（403 体回显被拒段基——与单值形态的指认口径同构；
     // 混合授权与未授权段的请求整只拒绝，不静默裁剪段）。空列表 = 无
     // `scope=` 参数 → 放行（行过滤在数据面收口，不在此处）。空串基自
-    // M61 起不可达（search 空段 400 严格式先行；list 的 R-FU-2 五参
+    // M62 起不可达（search 空段 400 严格式先行；list 的 R-FU-2 五参
     // 守卫同拒）。
     scopes.iter().find_map(|s| guard.denied(s, Role::Reader))
 }
@@ -360,7 +360,7 @@ fn explain_enabled(v: Option<&str>) -> Option<bool> {
     }
 }
 
-/// M61（R-M61-1）：`type`/`scope` 多值参数分段——逗号切分、逐段 trim；
+/// M62（R-M62-1）：`type`/`scope` 多值参数分段——逗号切分、逐段 trim；
 /// 空段（中段空/首尾逗号/整段纯空白/整参空串）→ 400 严格式（沿 R-FU-2
 /// 空参数口径：拼错立即暴露而非静默忽略）。段内语义（type 枚举/scope
 /// 星语法）由调用方逐段解析；`Ok(None)` = 参数缺席（不过滤）。单值请求
@@ -422,7 +422,7 @@ async fn search(
         Ok(g) => g,
         Err(resp) => return resp,
     };
-    // scope 语法归一（M11 R-M11-2；M61 R-M61-1/2 多段化）：逗号分段（空段
+    // scope 语法归一（M11 R-M11-2；M62 R-M62-1/2 多段化）：逗号分段（空段
     // 400——[`split_multi_param`]），每段独立星语法——尾星 = 前缀递归；纯星
     // 段 400（M11 语义段级沿用）。段透传 trim 后原形（Exact 即基串、Prefix
     // 回填尾星）——索引/SQL/knn 三面同语义逐段解析。
@@ -440,7 +440,7 @@ async fn search(
         }
         Err(resp) => return *resp,
     };
-    // 带 scope= → 逐段基 scope（星剥离后）判 reader（M61 R-M61-3：多段
+    // 带 scope= → 逐段基 scope（星剥离后）判 reader（M62 R-M62-3：多段
     // 任一段 denied 即 403）；无 scope → 跨库检索叠加行级可见谓词
     // （M10-TA2，见下方 hybrid_search_visible 分流）
     let scope_bases: Vec<String> = scope_segs
@@ -469,7 +469,7 @@ async fn search(
                 .into_response();
         }
     };
-    // M61（R-M61-1）：type 多值——逗号分段（空段 400），逐段
+    // M62（R-M62-1）：type 多值——逗号分段（空段 400），逐段
     // `MemoryType::from_str`（任一段非法 → 400 沿现错误语义）；单段亦走
     // 同路径（vec![one]，单值请求零漂移）。
     let type_list: Option<Vec<MemoryType>> = match split_multi_param(p.r#type.as_deref(), "type") {
@@ -505,7 +505,7 @@ async fn search(
         Ok(r) => r,
         Err(e) => return error_response(anyhow::Error::new(e)),
     };
-    // M61（R-M61-1/2）：MemFilter type_/scope 多值列表（字段内 OR——core
+    // M62（R-M62-1/2）：MemFilter type_/scope 多值列表（字段内 OR——core
     // 三路 OR-of-list 消费，Task 1 产物）；scope 段透传 trim 后原形
     // （Exact 即基串、Prefix 回填尾星——三面同语义逐段解析）。graph_hits
     // 锚定仍吃原始 scope 参数（R-M47 精确 personal 判定——多值形态无锚，
@@ -1191,7 +1191,7 @@ async fn list_memories(
         ScopeSel::Exact(s) => s.clone(),
         ScopeSel::Prefix(pfx) => pfx.clone(),
     });
-    // M61：`require_scope_reader` 列表化——list 面单值形态（wire 扩形只动
+    // M62：`require_scope_reader` 列表化——list 面单值形态（wire 扩形只动
     // /api/search），单段列表与旧单值语义一致（零漂移）
     let scope_bases: Vec<String> = scope_base.into_iter().collect();
     if let Some(d) = require_scope_reader(&guard, &scope_bases) {
@@ -1222,7 +1222,7 @@ async fn list_memories(
     // ——谓词 IN 子句即覆盖路径）。
     let view = guard.scope_view();
     let res: anyhow::Result<Vec<MemoryDto>> = async {
-        // M61：type/scope 列表形（单值 vec 同旧语义——REST 多值解析是
+        // M62：type/scope 列表形（单值 vec 同旧语义——REST 多值解析是
         // Task 2 的事，本处机械适配形态）
         let type_list = type_.map(|t| vec![t]);
         let scope_list = p.scope.clone().map(|s| vec![s]);

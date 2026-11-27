@@ -2242,7 +2242,7 @@ impl Lingtai {
     }
 
     /// MemFilter → 向量路候选记忆（type/scope 过滤 + active|pending 可见性，
-    /// 与 [`Indexer::search`] 的状态语义一致）。M61 起 type/scope 列表原样
+    /// 与 [`Indexer::search`] 的状态语义一致）。M62 起 type/scope 列表原样
     /// 下推（SQL IN / 段列表 OR——字段内 OR 语义与 tantivy/knn 同口径）。
     async fn load_candidates(&self, f: &MemFilter) -> Result<Vec<Memory>> {
         let mems = self

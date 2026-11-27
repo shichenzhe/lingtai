@@ -1188,11 +1188,11 @@ impl SqliteStore {
     /// substr 取字符窗、等值按 BINARY 逐字节，与 [`ScopeSel::matches`]
     /// 同口径）；纯星（空前缀）经 [`ScopeSel::parse`] 拒绝（Invalid）。
     ///
-    /// M61（R-M61-4）：`type_`/`scope` 列表化——`type IN (?,…)`（占位符
+    /// M62（R-M62-4）：`type_`/`scope` 列表化——`type IN (?,…)`（占位符
     /// 数随列表）与 `(scope = ? OR substr(…) = ? OR …)` 段列表 OR 组合，
     /// 全参数化占位符（无值拼接）；字段内列表 = OR、跨字段 = AND、
     /// `None` = 不过滤；空列表 = 诚实 IN 空集（恒假子句 `0`）。占位符
-    /// 弃用 M61 前的固定 ?1..?11 + NULL 中性占位形态，改为按子句出现
+    /// 弃用 M62 前的固定 ?1..?11 + NULL 中性占位形态，改为按子句出现
     /// 顺序逐个编号（绑定序 = 编号序；可见性/时间参数按编号多处复用）。
     ///
     /// M13（spec §12.9-1）：`created_at` 闭区间（[`TimeRange`]，R-M13-1）
@@ -1213,7 +1213,7 @@ impl SqliteStore {
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
         use rusqlite::types::Value as Sv;
-        // scope 段逐段归一（M11 语法沿用；M61 列表化——任一段纯星 Invalid）
+        // scope 段逐段归一（M11 语法沿用；M62 列表化——任一段纯星 Invalid）
         let sels: Option<Vec<ScopeSel>> = match scope {
             Some(segs) => Some(
                 segs.iter()
@@ -1233,7 +1233,7 @@ impl SqliteStore {
         }
         let mut parts: Vec<String> = Vec::new();
         let mut binds: Vec<&dyn rusqlite::ToSql> = Vec::new();
-        // —— type IN 列表（M61）：空列表 = 空集（恒假），None = 不过滤 ——
+        // —— type IN 列表（M62）：空列表 = 空集（恒假），None = 不过滤 ——
         let type_vals: Vec<Sv> = type_
             .map(|ts| {
                 ts.iter()
@@ -1260,7 +1260,7 @@ impl SqliteStore {
             parts.push(format!("status = {p}"));
             binds.push(sv);
         }
-        // —— scope 段列表 OR（M61）：精确段 `scope = ?`、前缀段
+        // —— scope 段列表 OR（M62）：精确段 `scope = ?`、前缀段
         //    `substr(scope, 1, ?窗宽) = ?前缀`（M11 同口径），括号组合 ——
         let mut scope_vals: Vec<Sv> = Vec::new();
         match sels.as_deref() {
@@ -1288,7 +1288,7 @@ impl SqliteStore {
             }
             None => {}
         }
-        // —— 可见性谓词（M48 四通道；模板与 M61 前逐字同构，仅占位编号
+        // —— 可见性谓词（M48 四通道；模板与 M62 前逐字同构，仅占位编号
         //    动态代入 u/p 两参数）——
         let (vis_part, user_v, personal_v) = match view {
             Some(v) => {
@@ -3447,7 +3447,7 @@ impl SqliteStore {
         }
         let conn = self.inner.conn.lock().unwrap();
         // 过滤项判定：memories 行按 id 命中 type/scope/status/时间区间
-        // （M61 前固定 SQL 形状 + NULL 短路；M61 起 type IN / scope 段
+        // （M62 前固定 SQL 形状 + NULL 短路；M62 起 type IN / scope 段
         // 列表 OR 的占位符数随列表伸缩——按子句出现顺序编号，绑定序 =
         // 编号序）；status IN 恒两槽——单状态集重复绑同一值（statuses
         // 已保证非空）。
@@ -3455,7 +3455,7 @@ impl SqliteStore {
         // `substr(scope, 1, ?n) = ?m`（字符窗 + BINARY 等值，与列表 SQL
         // 同口径）。纯星经 ScopeSel::parse 拒绝。
         // M13：时间区间界在场才有子句（None = 无谓词，与旧 NULL 短路
-        // 同行为）。prepare_cached 按最终 SQL 串缓存：单值形态与 M61 前
+        // 同行为）。prepare_cached 按最终 SQL 串缓存：单值形态与 M62 前
         // 语义同构（仅编号伸缩），多值形态按列表伸缩。
         let status1 = filter.statuses[0].as_str();
         let status2 = filter

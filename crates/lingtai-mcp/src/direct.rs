@@ -197,7 +197,7 @@ impl MemoryBackend for DirectBackend {
         scope: Option<String>,
     ) -> Result<MemSearchResponse> {
         let type_ = type_.map(|t| MemoryType::from_str(&t)).transpose()?;
-        // M61（R-M61-5）：MemFilter type_/scope 列表化——MCP wire 冻结单值，
+        // M62（R-M62-5）：MemFilter type_/scope 列表化——MCP wire 冻结单值，
         // 构造点机械 vec 化（vec![单值] 与旧单值同语义，行为零漂移）。
         // graph_hits 锚定仍吃原始 scope 参数（单值 raw 串）。
         let filter = MemFilter {
