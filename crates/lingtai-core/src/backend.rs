@@ -441,7 +441,11 @@ impl TimeRange {
 /// `Invalid`。亚 µs 分量的处置不在本层（见 [`TimeRange::since_dt`] 的
 /// 绑定层取整——归一层保持 ns 精确使「since = 行 created_at 原串」的
 /// 闭区间惯例在 sqlite 亚 µs 行上仍然成立）。
-fn normalize_bound(field: &str, raw: &str) -> Result<String, CoreError> {
+///
+/// `pub`（M57 Part B）：REST `GET /api/memories/{id}?at=` 的归一复用本
+/// 口（`field` 传 `"at"` 使错误文案指向实参）——与 since/until 同一口径
+/// 单点收口，serve 不另立归一实现。
+pub fn normalize_bound(field: &str, raw: &str) -> Result<String, CoreError> {
     let t = chrono::DateTime::parse_from_rfc3339(raw).map_err(|e| {
         CoreError::Invalid(format!(
             "parameter `{field}` must be RFC3339 with a timezone offset \
@@ -860,6 +864,57 @@ pub(crate) fn ensure_entity_input(name: &str, scope: &str) -> Result<(), CoreErr
     Ok(())
 }
 
+/// `get_memory_as_of` 入参校验（M57 Part B，两后端共用等价口径——
+/// [`ensure_scope_input`] 先例）：id 与 at 均非空白。at 的 RFC3339 归一
+/// 在 REST 层做（[`TimeRange::parse_opt`] 的 normalize_bound 口径）——
+/// store 层收已归一定宽串，此处只拒空（空参数严格式与 R-FU-2 同口径）。
+pub(crate) fn ensure_asof_input(id: &str, at: &str) -> Result<(), CoreError> {
+    if id.trim().is_empty() || at.trim().is_empty() {
+        return Err(CoreError::Invalid(
+            "as-of read requires non-empty id and at".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// 别名名值校验（M57 Part A，两后端共用——link/resolve 共用口径）：
+/// 归一后非空白（空别名无解析意义；[`normalize_entity_name`] 不动空白，
+/// trim 判空与 [`ensure_entity_input`] 的 name 面同口径）。
+pub(crate) fn ensure_alias_name(alias: &str) -> Result<(), CoreError> {
+    if alias.trim().is_empty() {
+        return Err(CoreError::Invalid(
+            "entity alias must not be empty (after normalization)".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// `link_entity_alias` 写入入参校验（M57 Part A，R-M57-3，两后端共用——
+/// [`ensure_entity_input`] 惯例）：canonical_id / alias（归一后）/ source
+/// 均非空白 + scope 非空白（[`ensure_scope_input`]）。source 是写者标记
+/// （provenance-on-every-mapping 惯例——v1 唯一写者 dream.entity；空白
+/// 无溯源意义）。
+pub(crate) fn ensure_alias_input(
+    canonical_id: &str,
+    alias: &str,
+    scope: &str,
+    source: &str,
+) -> Result<(), CoreError> {
+    ensure_scope_input(scope)?;
+    ensure_alias_name(alias)?;
+    if canonical_id.trim().is_empty() {
+        return Err(CoreError::Invalid(
+            "canonical entity id must not be empty".to_string(),
+        ));
+    }
+    if source.trim().is_empty() {
+        return Err(CoreError::Invalid(
+            "alias source must not be empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// `insert_relation` 写入入参校验（两后端共用——[`ensure_edge_input`]
 /// 先例）：无自环（src == dst 的自指三元组是抽取伪影，拒绝）、predicate
 /// 非空白（空谓词的三元组无语义）。
@@ -1148,6 +1203,22 @@ pub trait StoreBackend: Send + Sync {
     /// （REST set_status/rollback/versions 的预取不得污染 recency 信号——
     /// `set_status 不触 last_accessed_at` 是检索加权的既有不变量）。
     async fn get_memory_quiet(&self, id: &str) -> anyhow::Result<Option<Memory>>;
+
+    /// （M57 Part B）as-of 历史读：T 时刻的行形态（链上快照按 at 定界
+    /// 直取，不重放）。定界（快照 N 恒为第 N 次变更前状态，rollback 追加
+    /// 不改旧序）：`at >= 末条快照 at` → 当前行（quiet——不触
+    /// `last_accessed_at`）；否则第一条 `at > T` 的快照（严格大于：
+    /// T == at(vK) → v_{K+1} 形态；T < at(v1) → v1 初态），以快照 at 为
+    /// 权威序。返回二元组：快照命中 → `Some((Memory, Some(version_no)))`
+    /// （version_no 供 REST 面 as_of_version 键）；当前行 →
+    /// `Some((Memory, None))`；未知 id → `None`。盲区：confidence 的
+    /// decay 软级直写不进链（R-M7-1）；last_accessed_at 排除出语义
+    /// （快照偶然值如实带回）。
+    async fn get_memory_as_of(
+        &self,
+        id: &str,
+        at: &str,
+    ) -> anyhow::Result<Option<(Memory, Option<i64>)>>;
 
     /// 批量回写 `last_accessed_at = now`（M5-T1：检索命中路径的异步回写，
     /// `UPDATE ... WHERE id IN`；单条读取的刷新仍由 [`StoreBackend::get_memory`]
@@ -1950,6 +2021,53 @@ pub trait StoreBackend: Send + Sync {
         ids: &[String],
         hops: u32,
     ) -> anyhow::Result<Vec<Relation>>;
+
+    // ---- M57 Part A（R-M57-3，spec 2026-11-27）：entity_aliases v18 三法
+    //（形态沿 M46 实体四法先例——写入/单点解析/清单） ----
+
+    /// 实体别名链接（M57 Part A，R-M57-3）：`alias` 经
+    /// [`normalize_entity_name`] 归一后落库（存储即归一形态——与 canonical
+    /// 名同口径，写入与查询两侧共用判定源防漂移）；`source` 为写者标记
+    /// （provenance 惯例，v1 唯一写者 dream.entity）。四步**单事务**
+    ///（sqlite conn 锁天然覆盖 / PG 事务块——校验不过零写入）：
+    /// ① canonical 存在性（同 scope——M18：跨 scope 实体不可作别名目标）；
+    /// ② alias 归一后不撞该 scope 任何 canonical 名（**别名与 canonical 名
+    /// 不相交**——别名指到两个实体的歧义消不掉；含自身目标名，自指同拒）；
+    /// ③ 幂等：同 `(scope, alias)` 已链**同目标** → no-op（不报错不重复
+    /// 行），已链**异目标** → Invalid；④ INSERT（小写 ULID id +
+    /// `now` 时间戳）。`UNIQUE(scope, alias)` 为库级兜底（跨 scope 同名
+    /// 别名是不同行，M18）。入参校验 [`ensure_alias_input`]（四参非空白）。
+    async fn link_entity_alias(
+        &self,
+        canonical_id: &str,
+        alias: &str,
+        scope: &str,
+        source: &str,
+    ) -> anyhow::Result<()>;
+
+    /// 别名解析（M57 Part A，R-M57-3）：`alias` 归一后单点查
+    /// `(scope, alias)` → 命中返回 canonical_id，未命中 None（消费面：
+    /// entity pass 消歧的精确命中级）。入参先归一（与写入同口径）；他
+    /// scope 别名不可见（M18 查询过滤口径）。空白入参 Invalid
+    /// （[`ensure_alias_name`] / [`ensure_scope_input`]）。
+    async fn resolve_entity_alias(
+        &self,
+        alias: &str,
+        scope: &str,
+    ) -> anyhow::Result<Option<String>>;
+
+    /// scope 内别名清单（M57 Part A，R-M57-3）：`(alias, canonical_id)`
+    /// 元组集。`names = None` → 该 scope 全量（search_graph_hits 候选名集
+    /// 扩展面——拉全量别名与现状全量拉实体同量级）；`Some(names)` → 入参
+    /// 归一后命中过滤（与写入同口径）；空名集 → 空集（不触库）。按
+    /// `(alias, canonical_id)` 升序确定性返回（PG `COLLATE "C"` 与 SQLite
+    /// BINARY 序对齐，[`Self::entities_for`] 同先例）；他 scope 别名不可见
+    /// （M18）。
+    async fn list_entity_aliases(
+        &self,
+        scope: &str,
+        names: Option<&[String]>,
+    ) -> anyhow::Result<Vec<(String, String)>>;
 
     /// 导出独立快照到 `dst`（SQLite 为 `VACUUM INTO` 产物；PG 侧为
     /// pg_dump 产物，T2）。M6-B2 起两步原子写：先落 `<dst>.tmp` 再

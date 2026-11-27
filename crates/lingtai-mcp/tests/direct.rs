@@ -911,6 +911,14 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     ) -> anyhow::Result<Option<lingtai_core::model::Memory>> {
         lingtai_core::backend::StoreBackend::get_memory_quiet(self.inner.as_ref(), id).await
     }
+    // M57 as-of 历史读（trait 义务——纯转发，毒针面只覆盖读路径）
+    async fn get_memory_as_of(
+        &self,
+        id: &str,
+        at: &str,
+    ) -> anyhow::Result<Option<(lingtai_core::model::Memory, Option<i64>)>> {
+        lingtai_core::backend::StoreBackend::get_memory_as_of(self.inner.as_ref(), id, at).await
+    }
     // M51 提案三方法（trait 义务——纯转发，毒针面只覆盖读路径）
     async fn propose_memory_edit(
         &self,
@@ -1545,6 +1553,39 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
             hops,
         )
         .await
+    }
+    // M57 Part A：trait 扩口（编译期强制补齐）——转发即可
+    async fn link_entity_alias(
+        &self,
+        canonical_id: &str,
+        alias: &str,
+        scope: &str,
+        source: &str,
+    ) -> anyhow::Result<()> {
+        lingtai_core::backend::StoreBackend::link_entity_alias(
+            self.inner.as_ref(),
+            canonical_id,
+            alias,
+            scope,
+            source,
+        )
+        .await
+    }
+    async fn resolve_entity_alias(
+        &self,
+        alias: &str,
+        scope: &str,
+    ) -> anyhow::Result<Option<String>> {
+        lingtai_core::backend::StoreBackend::resolve_entity_alias(self.inner.as_ref(), alias, scope)
+            .await
+    }
+    async fn list_entity_aliases(
+        &self,
+        scope: &str,
+        names: Option<&[String]>,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        lingtai_core::backend::StoreBackend::list_entity_aliases(self.inner.as_ref(), scope, names)
+            .await
     }
     async fn snapshot_to(&self, dst: &Path) -> anyhow::Result<()> {
         lingtai_core::backend::StoreBackend::snapshot_to(self.inner.as_ref(), dst).await

@@ -1066,13 +1066,18 @@ impl Lingtai {
     /// 2. **查询实体匹配**（起步形态，R-M47-2：查询侧 LLM 抽取递延）：
     ///    查询按空白切 token、逐 token
     ///    [`crate::backend::normalize_entity_name`] 归一（与存储侧同
-    ///    归一源防漂移），与 scope 内实体名**互相包含**判定——
-    ///    token 含实体名（无空格中文整 token 如「怎么部署lingtai」内含
-    ///    实体名）或实体名含 token（「pg」命中「pgbouncer」）。互含
-    ///    双向召回优先，但有**长度门**（M47 C-3）：token 与实体名均须
-    ///    ≥ [`MIN_MATCH_CHARS`] 字符——单字 token（「与」「的」）与
-    ///    单字实体名的互含是宽匹配噪声主源（终审 60 条宽块归因），
-    ///    门后由消费方按 `src_status`/溯源自行裁量，精度读数后再收口径；
+    ///    归一源防漂移），与 scope 内**候选名集**（M57 Part A：canonical
+    ///    名 ∪ 别名——wire 零变化，别名只在匹配过程内消化）**互相包含**
+    ///    判定——token 含名条目（无空格中文整 token 如「怎么部署lingtai」
+    ///    内含实体名）或名条目含 token（「pg」命中「pgbouncer」）。互含
+    ///    双向召回优先，但有**长度门**（M47 C-3）：token 与名条目
+    ///    （canonical 名与别名同口径）均须 ≥ [`MIN_MATCH_CHARS`] 字符
+    ///    ——单字 token（「与」「的」）与单字名的互含是宽匹配噪声主源
+    ///    （终审 60 条宽块归因），门后由消费方按 `src_status`/溯源自行
+    ///    裁量，精度读数后再收口径。**别名命中解析到 canonical_id 进
+    ///    种子**（别名无实体行）；种子去重（同一 canonical 可经名 + 多
+    ///    别名重复命中）。别名拉取 fail-open（沿 M47 A-1：失败只丢扩展
+    ///    候选不丢搜索）；空别名表 = 纯 canonical 现状零漂移；
     /// 3. **子图**：命中实体 id 集为种子，
     ///    [`StoreBackend::relations_from_entities`]（邻接发现无向、返回
     ///    保持有向三元组；hops 钳 `1..=2`）；
@@ -1083,7 +1088,9 @@ impl Lingtai {
     ///    = store 主键确定性序。
     ///
     /// 空 token / 无命中实体 / 无关系 → 空集（合法空态，不出键）。
-    /// 存储/查询失败原样上抛（fail-closed，不静默吞错降级）。
+    /// 存储/查询失败原样上抛（fail-closed，不静默吞错降级）；唯一例外是
+    /// 第 2 步的别名拉取——M57 A-1 裁定 fail-open（失败只丢扩展候选、
+    /// 不丢搜索主路，纯 canonical 形态照常返回）。
     pub async fn search_graph_hits(
         &self,
         q: &str,
@@ -1115,24 +1122,54 @@ impl Lingtai {
         if entities.is_empty() {
             return Ok(Vec::new());
         }
-        // 互含匹配 + 双长度门（M47 C-3）：token 与实体名（存储即归一
+        // M57 Part A：候选名集扩展 = canonical 名 ∪ 别名（wire 零变化——
+        // 别名只在匹配过程内消化，输出三元组仍报 canonical 名）。别名
+        // 拉取 fail-open（沿 M47 A-1 降级铁则：存储抖动只丢扩展候选不丢
+        // 搜索——warn 后按空别名集继续，canonical 路径原样可用）
+        let aliases = match self.store.list_entity_aliases(scope, None).await {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    scope,
+                    "alias pull failed; continuing with canonical names only (fail-open)"
+                );
+                Vec::new()
+            }
+        };
+        // 互含匹配 + 双长度门（M47 C-3）：token 与名条目（存储即归一
         // 形态）均须 ≥ [`MIN_MATCH_CHARS`] 字符——单字 token 与单字
         // 实体名的互含是宽匹配噪声主源（终审 60 条宽块归因），两侧
-        // 同门（只拦一侧拦不住「与」==实体「与」的精确相等形态）
-        let matched: Vec<String> = entities
+        // 同门（只拦一侧拦不住「与」==实体「与」的精确相等形态）；
+        // M57 起长度门同口径覆盖别名条目（单字符别名不参与互含）。
+        // 命中对象从「实体」扩为「名条目」：canonical 条目命中入自身
+        // id，别名条目命中解析到 canonical_id 进种子（别名无实体行，
+        // 种子永远是 canonical 实体 id）；种子 HashSet 去重——同一
+        // canonical 可经名 + 多别名重复命中（种子序无关紧要：
+        // relations_from_entities 输出按主键确定性序）
+        let mut seeds: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let name_entries = entities
             .iter()
-            .filter(|e| {
-                e.name.chars().count() >= MIN_MATCH_CHARS
-                    && tokens.iter().any(|t| {
-                        t.chars().count() >= MIN_MATCH_CHARS
-                            && (e.name.contains(t.as_str()) || t.contains(e.name.as_str()))
-                    })
-            })
-            .map(|e| e.id.clone())
-            .collect();
-        if matched.is_empty() {
+            .map(|e| (e.name.as_str(), e.id.as_str()))
+            .chain(
+                aliases
+                    .iter()
+                    .map(|(alias, canonical_id)| (alias.as_str(), canonical_id.as_str())),
+            );
+        for (name, id) in name_entries {
+            if name.chars().count() >= MIN_MATCH_CHARS
+                && tokens.iter().any(|t| {
+                    t.chars().count() >= MIN_MATCH_CHARS
+                        && (name.contains(t.as_str()) || t.contains(name))
+                })
+            {
+                seeds.insert(id.to_string());
+            }
+        }
+        if seeds.is_empty() {
             return Ok(Vec::new());
         }
+        let matched: Vec<String> = seeds.into_iter().collect();
         let relations = self
             .store
             .relations_from_entities(scope, &matched, hops.clamp(1, 2))
@@ -3936,6 +3973,7 @@ mod hybrid_tests {
                 fail_list: std::sync::atomic::AtomicBool::new(false),
                 knn_ks: Default::default(),
                 vectors_for_ids: Default::default(),
+                fail_aliases: std::sync::atomic::AtomicBool::new(false),
                 get_all_vectors_calls: Default::default(),
             });
             let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
@@ -4228,6 +4266,7 @@ mod hybrid_tests {
             fail_list: std::sync::atomic::AtomicBool::new(false),
             knn_ks: Default::default(),
             vectors_for_ids: Default::default(),
+            fail_aliases: std::sync::atomic::AtomicBool::new(false),
             get_all_vectors_calls: Default::default(),
         });
         let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
@@ -5617,6 +5656,7 @@ mod hybrid_tests {
             fail_list: AtomicBool::new(false),
             knn_ks: Default::default(),
             vectors_for_ids: Default::default(),
+            fail_aliases: std::sync::atomic::AtomicBool::new(false),
             get_all_vectors_calls: Default::default(),
         });
         let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
@@ -5818,6 +5858,7 @@ mod hybrid_tests {
             fail_list: AtomicBool::new(false),
             knn_ks: Default::default(),
             vectors_for_ids: Default::default(),
+            fail_aliases: std::sync::atomic::AtomicBool::new(false),
             get_all_vectors_calls: Default::default(),
         });
         let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
@@ -5925,6 +5966,7 @@ mod hybrid_tests {
                 fail_list: std::sync::atomic::AtomicBool::new(false),
                 knn_ks: Default::default(),
                 vectors_for_ids: Default::default(),
+                fail_aliases: std::sync::atomic::AtomicBool::new(false),
                 get_all_vectors_calls: Default::default(),
             }),
         )
@@ -7182,16 +7224,21 @@ mod hybrid_tests {
     /// 委托包装（失败注入专用）：touch_accessed 恒 Err（M5-T1 回写降级
     /// 铁则测试）；list_memories 受 `fail_list` 开关控制（M6-B1 reweight
     /// 元数据降级测试——开关闭合后恒 Err，闭合前正常以供 open 装配与
-    /// 对照组）。knn_ranged 逐调用记录 k（M27 W1 召回窗测试的观察面——
+    /// 对照组）；list_entity_aliases 受 `fail_aliases` 开关控制（M57 Part A
+    /// search_graph_hits 别名拉取 fail-open 测试，闭合语义同 fail_list）。
+    /// knn_ranged 逐调用记录 k（M27 W1 召回窗测试的观察面——
     /// 融合路 knn 下推的 k 即两路 over-fetch 窗宽）；vectors_for 逐调用
     /// 记录批取 id 集、get_all_vectors 逐调用计数（M45 T1 MMR 段读面
     /// 实证——批口窗读 vs 全表读退役）。其余全量转发 sqlite 后端。
-    struct TouchFail {
-        inner: std::sync::Arc<crate::sqlite::SqliteStore>,
-        fail_list: std::sync::atomic::AtomicBool,
-        knn_ks: std::sync::Mutex<Vec<usize>>,
-        vectors_for_ids: std::sync::Mutex<Vec<Vec<String>>>,
-        get_all_vectors_calls: std::sync::atomic::AtomicUsize,
+    /// M57 起 `pub(super)`（结构体与字段）：graph_hits_tests 借用本夹具
+    /// 做别名拉取失败注入（跨测试模块共享的失败注入专用件）。
+    pub(super) struct TouchFail {
+        pub(super) inner: std::sync::Arc<crate::sqlite::SqliteStore>,
+        pub(super) fail_list: std::sync::atomic::AtomicBool,
+        pub(super) fail_aliases: std::sync::atomic::AtomicBool,
+        pub(super) knn_ks: std::sync::Mutex<Vec<usize>>,
+        pub(super) vectors_for_ids: std::sync::Mutex<Vec<Vec<String>>>,
+        pub(super) get_all_vectors_calls: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -7204,6 +7251,14 @@ mod hybrid_tests {
         }
         async fn get_memory_quiet(&self, id: &str) -> anyhow::Result<Option<Memory>> {
             crate::backend::StoreBackend::get_memory_quiet(self.inner.as_ref(), id).await
+        }
+        // M57 as-of 历史读（trait 义务——纯转发，毒针面只覆盖 touch/list）
+        async fn get_memory_as_of(
+            &self,
+            id: &str,
+            at: &str,
+        ) -> anyhow::Result<Option<(Memory, Option<i64>)>> {
+            crate::backend::StoreBackend::get_memory_as_of(self.inner.as_ref(), id, at).await
         }
         async fn update_memory(
             &self,
@@ -7800,6 +7855,45 @@ mod hybrid_tests {
             )
             .await
         }
+        // M57 Part A：trait 扩口（编译期强制补齐）——转发即可，别名三法
+        // 语义由内层 sqlite 后端承担
+        async fn link_entity_alias(
+            &self,
+            canonical_id: &str,
+            alias: &str,
+            scope: &str,
+            source: &str,
+        ) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::link_entity_alias(
+                self.inner.as_ref(),
+                canonical_id,
+                alias,
+                scope,
+                source,
+            )
+            .await
+        }
+        async fn resolve_entity_alias(
+            &self,
+            alias: &str,
+            scope: &str,
+        ) -> anyhow::Result<Option<String>> {
+            crate::backend::StoreBackend::resolve_entity_alias(self.inner.as_ref(), alias, scope)
+                .await
+        }
+        async fn list_entity_aliases(
+            &self,
+            scope: &str,
+            names: Option<&[String]>,
+        ) -> anyhow::Result<Vec<(String, String)>> {
+            // M57 Part A：别名拉取失败注入（search_graph_hits fail-open
+            // 测试——闭合语义沿 fail_list 先例）
+            if self.fail_aliases.load(std::sync::atomic::Ordering::Relaxed) {
+                anyhow::bail!("list_entity_aliases injected failure (alias pull path)");
+            }
+            crate::backend::StoreBackend::list_entity_aliases(self.inner.as_ref(), scope, names)
+                .await
+        }
         async fn upsert_vector(
             &self,
             memory_id: &str,
@@ -8203,6 +8297,201 @@ mod graph_hits_tests {
                 .unwrap()
                 .is_empty(),
             "单字实体名即便 token 精确相等也不出块"
+        );
+    }
+
+    /// M57 Part A：别名解析进 search_graph_hits（候选名集 = canonical 名
+    /// ∪ 别名，wire 零变化）。锁四件事：
+    /// - ① 别名命中 → 解析到 canonical_id 进种子（别名无实体行），输出
+    ///   三元组仍报 canonical 名——别名只在匹配过程内消化。专设非子串
+    ///   别名 "pgsql"（brief 例 "postgres" 是 "postgresql" 的子串，纯
+    ///   canonical 互含路径即可命中——单独用它断言会假绿，故作双通道
+    ///   旁证不断言主路径）；
+    /// - ② wire 形态：GraphHit 穷举五字段构造（加字段编译期即红）+
+    ///   三元组两端名 = canonical 名（别名不透出）；
+    /// - ③ 种子去重：同一 canonical 经名 + 多别名同时命中 → 单种子 →
+    ///   单三元组（不因命中通道数翻倍）；
+    /// - ④ canonical 直查不因别名数据在场而漂移（无别名数据 = 现状由
+    ///   既有用例全绿锁定，此处锁「有别名数据时 canonical 路径同形」）。
+    #[tokio::test]
+    async fn graph_hits_alias_resolution_dedup_and_wire() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let mem_id = seed_two_node(&lt).await;
+        // postgresql 挂双别名：pgsql（与 canonical 名零互含——别名路径
+        // 的唯一命中通道）+ postgres（brief 例形态，与 canonical 名互含）
+        let mut pg = lt
+            .store
+            .entities_for(SCOPE, Some(&["postgresql".to_string()]))
+            .await
+            .unwrap();
+        let pg_id = pg.remove(0).id;
+        lt.store
+            .link_entity_alias(&pg_id, "pgsql", SCOPE, "dream.entity")
+            .await
+            .unwrap();
+        lt.store
+            .link_entity_alias(&pg_id, "postgres", SCOPE, "dream.entity")
+            .await
+            .unwrap();
+        lt.set_entity_graph_query(true, 1);
+
+        // ① 别名唯一命中通道：token "pgsql" 与 canonical 名零互含
+        //    （postgresql ⊅ pgsql 且 pgsql ⊉ postgresql）——命中只能来自
+        //    别名条目，且产出 canonical 三元组
+        let hits = lt.search_graph_hits("pgsql", SCOPE, 1).await.unwrap();
+        assert_eq!(
+            hits,
+            vec![GraphHit {
+                src_name: "lingtai".into(),
+                predicate: "依赖".into(),
+                dst_name: "postgresql".into(),
+                source_memory_id: mem_id.clone(),
+                src_status: "active".into(),
+            }],
+            "别名命中解析到 canonical：五字段全报 canonical 名（穷举构造锁字段数）"
+        );
+
+        // ② brief 例形态：token "postgres" 同时命中 canonical 名（名⊃token
+        //    侧）与别名条目——双通道同一 canonical，种子去重后仍单三元组
+        let hits = lt.search_graph_hits("postgres", SCOPE, 1).await.unwrap();
+        assert_eq!(hits.len(), 1, "名 + 别名双通道命中同一 canonical：种子去重");
+        assert_eq!(hits[0].dst_name, "postgresql");
+
+        // ③ 三通道（canonical 名 + 双别名）同查询：仍单三元组
+        let hits = lt
+            .search_graph_hits("postgresql postgres pgsql", SCOPE, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.len(),
+            1,
+            "canonical 经名 + 多别名重复命中：种子集单 id"
+        );
+
+        // ④ canonical 直查与无别名现状同形（别名数据不漂移 canonical 路径）
+        let hits = lt.search_graph_hits("postgresql", SCOPE, 1).await.unwrap();
+        assert_eq!(
+            hits,
+            vec![GraphHit {
+                src_name: "lingtai".into(),
+                predicate: "依赖".into(),
+                dst_name: "postgresql".into(),
+                source_memory_id: mem_id,
+                src_status: "active".into(),
+            }],
+            "canonical 直查与既有用例（无别名数据）产出同形"
+        );
+    }
+
+    /// M57 Part A：长度门沿既有 [`MIN_MATCH_CHARS`] = 2 扩到别名条目——
+    /// 单字符别名不参与互含（与既有单字实体名同口径：宽匹配噪声主源）。
+    /// canonical 实体挂边保证断言区分度：空图结论只能来自门，不可能来自
+    /// 「锚定实体无邻接」的合法空态。
+    #[tokio::test]
+    async fn graph_hits_alias_length_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let m = lt.add(sem("alpha 连接 beta。")).await.unwrap();
+        let a = lt.store.upsert_entity("alpha", SCOPE, None).await.unwrap();
+        let b = lt.store.upsert_entity("beta", SCOPE, None).await.unwrap();
+        lt.store
+            .insert_relation(&a, &b, "连接", &m.id, SCOPE)
+            .await
+            .unwrap();
+        // 单字符别名挂 alpha（"z"）：无长度门时 token "zzz" ⊇ "z" 旧口径
+        // 会锚定 alpha 出块
+        lt.store
+            .link_entity_alias(&a, "z", SCOPE, "dream.entity")
+            .await
+            .unwrap();
+        lt.set_entity_graph_query(true, 1);
+
+        // 长 token 内含单字别名：token 侧过门、别名条目侧被拦 → 空图
+        assert!(
+            lt.search_graph_hits("zzz", SCOPE, 1)
+                .await
+                .unwrap()
+                .is_empty(),
+            "单字符别名不参与互含（token⊃alias 侧拦）"
+        );
+        // 单字 token 精确命中单字别名：两侧同门（既有口径——门判两侧）
+        assert!(
+            lt.search_graph_hits("z", SCOPE, 1)
+                .await
+                .unwrap()
+                .is_empty(),
+            "单字 token 即便与别名精确相等也不锚定"
+        );
+        // 对照：canonical 路径不受在场单字别名波及
+        let hits = lt.search_graph_hits("alpha", SCOPE, 1).await.unwrap();
+        assert_eq!(hits.len(), 1, "canonical 匹配不受别名长度门波及");
+        assert_eq!(hits[0].dst_name, "beta");
+    }
+
+    /// M57 Part A：别名拉取 fail-open（沿 M47 A-1 降级铁则）——存储抖动
+    /// 只丢扩展候选不丢搜索：`list_entity_aliases` 注入失败后别名通道退化
+    /// 为空集（Ok 不 Err），canonical 通道照常出块。注入夹具借
+    /// hybrid_tests 的 TouchFail（失败注入专用件，M57 起跨测试模块共享）。
+    #[tokio::test]
+    async fn graph_hits_alias_pull_failure_fail_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner =
+            crate::sqlite::SqliteStore::open_with_dims(&dir.path().join("lingtai.db"), 2).unwrap();
+        let inject = std::sync::Arc::new(crate::hybrid_tests::TouchFail {
+            inner: std::sync::Arc::new(inner),
+            fail_list: std::sync::atomic::AtomicBool::new(false),
+            fail_aliases: std::sync::atomic::AtomicBool::new(false),
+            knn_ks: Default::default(),
+            vectors_for_ids: Default::default(),
+            get_all_vectors_calls: Default::default(),
+        });
+        let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
+            .await
+            .unwrap();
+        // 建图 + 挂别名（fail_aliases 闭合前正常转发——沿 fail_list 先例）
+        let mem_id = seed_two_node(&lt).await;
+        let mut pg = lt
+            .store
+            .entities_for(SCOPE, Some(&["postgresql".to_string()]))
+            .await
+            .unwrap();
+        let pg_id = pg.remove(0).id;
+        lt.store
+            .link_entity_alias(&pg_id, "pgsql", SCOPE, "dream.entity")
+            .await
+            .unwrap();
+        lt.set_entity_graph_query(true, 1);
+
+        // 前置：别名通道正常时 "pgsql" 命中（区别于下方降级空集）
+        assert_eq!(
+            lt.search_graph_hits("pgsql", SCOPE, 1).await.unwrap().len(),
+            1,
+            "前置：别名拉取正常时别名通道命中"
+        );
+
+        // 注入失败：别名拉取 Err → warn 后按空别名集继续（fail-open）
+        inject
+            .fail_aliases
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let hits = lt.search_graph_hits("pgsql", SCOPE, 1).await.unwrap();
+        assert!(
+            hits.is_empty(),
+            "fail-open：丢扩展候选（别名通道退化空集）不 Err"
+        );
+
+        // canonical 通道不受波及：搜索不丢
+        let hits = lt.search_graph_hits("postgresql", SCOPE, 1).await.unwrap();
+        assert_eq!(
+            hits,
+            vec![GraphHit {
+                src_name: "lingtai".into(),
+                predicate: "依赖".into(),
+                dst_name: "postgresql".into(),
+                source_memory_id: mem_id,
+                src_status: "active".into(),
+            }],
+            "fail-open 只丢别名扩展候选：canonical 路径照常出块"
         );
     }
 

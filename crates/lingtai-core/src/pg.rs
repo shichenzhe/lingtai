@@ -42,10 +42,11 @@ use crate::backend::{
     PURGE_PAYLOAD_KINDS, ProjectTeamRow, PurgeCounts, PurgeScope, Relation, ReplaceKind, Role,
     ScopeMetaRow, ScopeSel, ScopeView, StatsCounts, StoreBackend, TeamMemberRow, TimeRange,
     TokenRecord, TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow,
-    Visibility, canonical_edge, ensure_acl_input, ensure_edge_hops, ensure_edge_input,
-    ensure_edge_scopes, ensure_entity_input, ensure_handoff_input, ensure_relation_input,
-    ensure_relation_scopes, ensure_scope_input, ensure_user_exists, escape_like,
-    normalize_entity_name, purged_actor, valid_username_shape,
+    Visibility, canonical_edge, ensure_acl_input, ensure_alias_input, ensure_alias_name,
+    ensure_asof_input, ensure_edge_hops, ensure_edge_input, ensure_edge_scopes,
+    ensure_entity_input, ensure_handoff_input, ensure_relation_input, ensure_relation_scopes,
+    ensure_scope_input, ensure_user_exists, escape_like, normalize_entity_name, purged_actor,
+    valid_username_shape,
 };
 use crate::index::{MemFilter, SearchHit};
 use crate::model::{
@@ -54,7 +55,9 @@ use crate::model::{
     NewTranscript, ProposalKind, ProposalPatch, TranscriptRecord, is_proposal_memory,
     proposal_kind_of,
 };
-use crate::sqlite::{SnapshotRow, illegal_archived_msg, memory_snapshot_json, new_ulid};
+use crate::sqlite::{
+    SnapshotRow, illegal_archived_msg, memory_snapshot_json, new_ulid, parse_snapshot_full,
+};
 
 /// 当前 schema 版本（`schema_migrations` 最大已应用版本）。v9 为 M16 的
 /// PG 专属 pg_search 索引（SQLite user_version 不经过 9）；v10（M18，
@@ -73,8 +76,12 @@ use crate::sqlite::{SnapshotRow, illegal_archived_msg, memory_snapshot_json, new
 /// 同号同形（id 用 BIGSERIAL）；v17（M54，spec §1 SEC-1）user_tokens
 /// 加 expires_at 到期列（TEXT RFC3339，NULL = 永久——`ADD COLUMN IF
 /// NOT EXISTS` 幂等，纯加列存量行不动、零漂移；与 SQLite 同号同形，
-/// 链后专段见 [`migrate`] 的 v17 段）。
-pub const SCHEMA_VERSION: i64 = 17;
+/// 链后专段见 [`migrate`] 的 v17 段）；v18（M57，spec 2026-11-27
+/// R-M57-3）entity_aliases 实体别名表（alias 存归一形态 + source 写者
+/// 标记 + `UNIQUE(scope, alias)`，created_at TIMESTAMPTZ 沿 entities
+/// 同款；别名与 canonical 名不相交的写入路径校验在 link_entity_alias，
+/// 纯增量零回填）。
+pub const SCHEMA_VERSION: i64 = 18;
 
 /// M20（R-M20-3）：serve 单写者守卫的 session advisory lock key。
 /// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用
@@ -494,6 +501,28 @@ async fn migrate_v16_stmts(pool: &PgPool) -> anyhow::Result<Vec<String>> {
 /// `ADD COLUMN IF NOT EXISTS` 天然幂等（迁移链步与自愈重放同语句）。
 const MIGRATE_V17: &str = "ALTER TABLE user_tokens ADD COLUMN IF NOT EXISTS expires_at TEXT";
 
+/// v18（M57 Part A，spec 2026-11-27 R-M57-3，与 SQLite `MIGRATE_V18`
+/// 语义等价）：实体别名表——`(scope, alias)` 唯一（同 scope 同归一别名
+/// 至多一行，跨 scope 同名是不同行——M18 scope 纪律）；`alias` 存归一
+/// 形态（写入前 [`normalize_entity_name`]，与 canonical 名同口径）；
+/// `canonical_id` 外键锚 entities（FK 目标在链序 v14 先建，链步与自愈
+/// 重放两形态下均在场）；`source` 写者标记（provenance 惯例，v1 唯一
+/// 写者 dream.entity）。**别名与 canonical 名不相交**由写入路径
+/// （[`PgStore::link_entity_alias`]）校验，库层不设跨表约束。
+/// `created_at` TIMESTAMPTZ（读面不消费——三法无 created_at 列回读，
+/// 与 entities.created_at 同款仅备审计下钻）。纯增量表 + 零回填：缺省
+/// 世界无别名数据零查询变化（零漂移）。`IF NOT EXISTS` 幂等（迁移链步
+/// 与自愈重放共用，见 [`migrate`]）。
+const MIGRATE_V18: &[&str] = &["CREATE TABLE IF NOT EXISTS entity_aliases (
+      id           TEXT PRIMARY KEY,
+      canonical_id TEXT NOT NULL REFERENCES entities(id),
+      alias        TEXT NOT NULL,
+      source       TEXT NOT NULL,
+      scope        TEXT NOT NULL,
+      created_at   TIMESTAMPTZ NOT NULL,
+      UNIQUE (scope, alias)
+    )"];
+
 /// 迁移步列表：`(版本, 语句集)`，按序逐版套用；每版一个事务
 /// （DDL + INSERT INTO schema_migrations 同事务，中途崩溃可安全重跑）。
 /// v9 语句集随 BM25 模式分叉（tantivy 逃生舱空集但仍记账，R-M16-1）；
@@ -505,7 +534,8 @@ const MIGRATE_V17: &str = "ALTER TABLE user_tokens ADD COLUMN IF NOT EXISTS expi
 /// user_tokens.expires_at **不在本表**：v16 带态语句集（数据搬运按
 /// users.token_hash 探针裁剪），由 [`migrate_v16_stmts`] 在链后专段
 /// 执行；v17 语句幂等但同样走链后专段（探针自愈面统一，[`MIGRATE_V17`]）
-/// ——两者同持「每版一事务 + 记账」纪律。
+/// ——两者同持「每版一事务 + 记账」纪律。v18（M57）entity_aliases
+/// ——与 SQLite 同号同构（纯建表无数据步，回链式登记）。
 fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
     let collect = |stmts: &[&str]| stmts.iter().map(|s| (*s).to_string()).collect();
     // v10 = 列步 + 索引步（常量拆分供自愈按列探针裁剪复用，同版整跑）
@@ -529,6 +559,7 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
         (13, collect(MIGRATE_V13)),
         (14, collect(MIGRATE_V14)),
         (15, collect(MIGRATE_V15)),
+        (18, collect(MIGRATE_V18)),
     ]
 }
 
@@ -869,14 +900,16 @@ impl PgStore {
     /// 污染）。M50：user_tokens 入列（令牌行同属测试数据——不清会跨
     /// 用例残留，list_tokens 的全量与 UNIQUE 兜底断言会被污染；
     /// RESTART IDENTITY 同步归零 BIGSERIAL，issue_token 的 id 升序断言
-    /// 不被上轮残号顶偏）。
+    /// 不被上轮残号顶偏）。M57 Part A：entity_aliases 入列（别名行同属
+    /// 测试数据——不清会跨用例残留，list_entity_aliases 的全量升序与
+    /// 幂等不重复行断言会被污染）。
     #[cfg(test)]
     pub(crate) async fn truncate_for_test(&self) -> anyhow::Result<()> {
         sqlx::query(
             "TRUNCATE memories, memory_versions, transcripts, events, dream_state, \
              memory_vectors, scope_acl, gen_cache, users, memory_edges, project_team, \
-             handoffs, entities, entity_relations, team_members, scope_meta, user_tokens \
-             RESTART IDENTITY CASCADE",
+             handoffs, entities, entity_relations, team_members, scope_meta, user_tokens, \
+             entity_aliases RESTART IDENTITY CASCADE",
         )
         .execute(&self.pool)
         .await
@@ -1516,6 +1549,40 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
                 .context("commit self-heal recreate v15 tables")?;
         }
     }
+    // M57 Part A：entity_aliases 自愈（M10-TA4 教义，v14 实体图谱同房式）：
+    // `schema_migrations` 已记 v18 但 `entity_aliases` 缺失（DROP 后重启
+    // ——误删或手工清理）→ info 日志 + **单事务**重放 v18（表同批——分条
+    // autocommit 中断会让表探针见在场即跳过自愈，v13/v14/v15 先例逐字
+    // 适用）。别名数据不恢复：dream.entity 消歧步可再生（表是结构，映射
+    // 是可再生产物）；三法随即可用。段序在 v14 实体表自愈之后——
+    // entities / entity_aliases 双 DROP 残态下 FK 目标先收敛。
+    if current >= 18 {
+        let aliases: Option<String> = sqlx::query("SELECT to_regclass('entity_aliases')::text")
+            .fetch_one(pool)
+            .await
+            .context("check entity_aliases presence")?
+            .try_get(0)
+            .context("check entity_aliases presence")?;
+        if aliases.is_none() {
+            tracing::info!(
+                "entity_aliases 表缺失（schema_migrations 已记 v18）：\
+                 单事务自愈补建空别名表，既有别名不恢复、消歧步重扫可重建（M57）"
+            );
+            let mut tx = pool
+                .begin()
+                .await
+                .context("begin tx for self-heal recreate entity_aliases (v18)")?;
+            for stmt in MIGRATE_V18 {
+                sqlx::query(stmt)
+                    .execute(&mut *tx)
+                    .await
+                    .context("self-heal recreate entity_aliases (v18)")?;
+            }
+            tx.commit()
+                .await
+                .context("commit self-heal recreate entity_aliases (v18)")?;
+        }
+    }
     // （M50 user_tokens 的表缺失 / users v15 形态自愈在链后 v16 专段
     // 统一收口——见上方 migrate_v16_stmts 注释，不在此重复。）
     // M16（spec §12.12-5）自愈教义扩展：pg_search 模式 connect 时校验
@@ -1683,6 +1750,46 @@ impl StoreBackend for PgStore {
             .await
             .context("fetch memory (quiet)")?;
         row.map(|r| row_to_memory(&r)).transpose()
+    }
+
+    /// （M57 Part B）as-of 历史读（与 sqlite 侧逐语义等价）：快照 at 绑
+    /// `DateTime<Utc>` 原生时刻比较——入参 at 已归一（REST 层
+    /// normalize_bound 口径），sqlx µs 编码对**严格大于**下界是精确口径
+    /// （PG 侧快照 at 恒 µs 对齐：µs 对齐行与 ns 精确比较同判，floor
+    /// 绑定不放松界）。`at > $2 ORDER BY version_no LIMIT 1` 直取第一条
+    /// 合格快照；无合格快照（或空链）→ 当前行（quiet 同款 SELECT）。
+    /// 快照解析复用 [`parse_snapshot_full`]（跨后端逐字一致惯例）。
+    async fn get_memory_as_of(
+        &self,
+        id: &str,
+        at: &str,
+    ) -> anyhow::Result<Option<(Memory, Option<i64>)>> {
+        ensure_asof_input(id, at)?;
+        let t = chrono::DateTime::parse_from_rfc3339(at)
+            .with_context(|| format!("as-of at 参数解析失败：{at}"))?
+            .with_timezone(&Utc);
+        if let Some(r) = sqlx::query(
+            "SELECT snapshot, version_no FROM memory_versions
+             WHERE memory_id = $1 AND at > $2 ORDER BY version_no ASC LIMIT 1",
+        )
+        .bind(id)
+        .bind(t)
+        .fetch_optional(&self.pool)
+        .await
+        .context("fetch as-of version snapshot")?
+        {
+            let snap = r.try_get::<String, _>(0).context("decode as-of snapshot")?;
+            let version_no = r.try_get::<i64, _>(1).context("decode as-of version_no")?;
+            return parse_snapshot_full(&snap).map(|m| Some((m, Some(version_no))));
+        }
+        // 全部快照 at <= T（或空链）→ 当前行（quiet：get_memory_quiet 同款）
+        let row = sqlx::query(&format!("SELECT {MEMORY_COLS} FROM memories WHERE id = $1"))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .context("fetch memory (as-of current)")?;
+        row.map(|r| row_to_memory(&r).map(|m| (m, None)))
+            .transpose()
     }
 
     /// 批量回写 last_accessed_at = now（M5-T1 检索命中路径的异步回写；
@@ -3859,6 +3966,189 @@ impl StoreBackend for PgStore {
             .await
             .context("relations_from_entities (recursive walk)")?;
         rows.iter().map(PgStore::row_to_relation).collect()
+    }
+
+    // ---- M57 Part A（spec 2026-11-27 R-M57-3）：entity_aliases 三法
+    //（trait 面 docs 见 [`StoreBackend::link_entity_alias`] 等三法；与
+    // sqlite.rs 语义等价，dual_tests 参数化锁定） ----
+
+    /// 实体别名链接（M57 Part A）：归一（[`normalize_entity_name`]）→
+    /// 校验 → **事务块**内四步（① canonical 存在性〔同 scope——M18〕
+    /// ② alias 归一后不撞该 scope 任何 canonical 名〔含自身目标名〕
+    /// ③ 幂等：同 (scope, alias) 同目标 no-op / 异目标 Invalid ④ INSERT
+    /// ——校验不过整批回滚零写入；READ COMMITTED 逐语句快照的并发边界
+    /// 与 [`Self::insert_relation`] 同口径：全库无生产 DELETE 路径 + M20
+    /// serve 单写者守卫）。UNIQUE(scope, alias) 为库级兜底。
+    async fn link_entity_alias(
+        &self,
+        canonical_id: &str,
+        alias: &str,
+        scope: &str,
+        source: &str,
+    ) -> anyhow::Result<()> {
+        let alias = normalize_entity_name(alias);
+        ensure_alias_input(canonical_id, &alias, scope, source).map_err(anyhow::Error::new)?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("begin tx for link_entity_alias")?;
+        // ① canonical 存在性（同 scope）：缺行 / 跨 scope 均拒绝
+        let canon_scope: Option<String> = sqlx::query("SELECT scope FROM entities WHERE id = $1")
+            .bind(canonical_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .context("fetch canonical entity scope (link_entity_alias)")?
+            .map(|r| r.try_get(0))
+            .transpose()
+            .context("decode canonical entity scope (link_entity_alias)")?;
+        match canon_scope.as_deref() {
+            None => {
+                return Err(CoreError::Invalid(format!(
+                    "canonical 实体 {canonical_id} 不存在（scope {scope}，M57 link_entity_alias）"
+                ))
+                .into());
+            }
+            Some(s) if s != scope => {
+                return Err(CoreError::Invalid(format!(
+                    "canonical 实体 {canonical_id} 属 scope {s}，与声明的 scope {scope} \
+                     不一致（跨 scope 拒绝，M18 租户口径）"
+                ))
+                .into());
+            }
+            _ => {}
+        }
+        // ② alias 归一后不撞该 scope 任何 canonical 名（别名与 canonical 名
+        // 不相交——别名指到两个实体的歧义消不掉；目标自身名在内，自指同拒）
+        let clash: Option<String> =
+            sqlx::query("SELECT id FROM entities WHERE scope = $1 AND name = $2")
+                .bind(scope)
+                .bind(&alias)
+                .fetch_optional(&mut *tx)
+                .await
+                .context("check alias/canonical name collision (link_entity_alias)")?
+                .map(|r| r.try_get(0))
+                .transpose()
+                .context("decode clash entity id (link_entity_alias)")?;
+        if clash.is_some() {
+            return Err(CoreError::Invalid(format!(
+                "alias \"{alias}\" 归一后与 scope {scope} 既有 canonical 实体名相撞\
+                 （R-M57-3：别名与 canonical 名不相交）"
+            ))
+            .into());
+        }
+        // ③ 幂等：同 (scope, alias) 已链同目标 → no-op；异目标 → Invalid
+        let existing: Option<String> =
+            sqlx::query("SELECT canonical_id FROM entity_aliases WHERE scope = $1 AND alias = $2")
+                .bind(scope)
+                .bind(&alias)
+                .fetch_optional(&mut *tx)
+                .await
+                .context("check existing alias (link_entity_alias)")?
+                .map(|r| r.try_get(0))
+                .transpose()
+                .context("decode existing alias target (link_entity_alias)")?;
+        match existing.as_deref() {
+            Some(c) if c == canonical_id => {
+                tx.commit()
+                    .await
+                    .context("commit link_entity_alias (idempotent no-op)")?;
+                return Ok(());
+            }
+            Some(c) => {
+                return Err(CoreError::Invalid(format!(
+                    "alias \"{alias}\" 已链到 canonical 实体 {c}，异目标重链拒绝\
+                     （R-M57-3 幂等口径）"
+                ))
+                .into());
+            }
+            None => {}
+        }
+        // ④ INSERT（小写 ULID id 沿 entities 口径 + TIMESTAMPTZ now）
+        sqlx::query(
+            "INSERT INTO entity_aliases (id, canonical_id, alias, source, scope, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(new_ulid())
+        .bind(canonical_id)
+        .bind(&alias)
+        .bind(source)
+        .bind(scope)
+        .bind(Utc::now())
+        .execute(&mut *tx)
+        .await
+        .context("insert entity alias (M57)")?;
+        tx.commit().await.context("commit link_entity_alias")?;
+        Ok(())
+    }
+
+    /// 别名单点解析（M57 Part A）：入参归一后 `(scope, alias)` 单点查 →
+    /// canonical_id；未命中 None。他 scope 别名不可见（M18）。
+    async fn resolve_entity_alias(
+        &self,
+        alias: &str,
+        scope: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let alias = normalize_entity_name(alias);
+        ensure_alias_name(&alias).map_err(anyhow::Error::new)?;
+        ensure_scope_input(scope).map_err(anyhow::Error::new)?;
+        let row =
+            sqlx::query("SELECT canonical_id FROM entity_aliases WHERE scope = $1 AND alias = $2")
+                .bind(scope)
+                .bind(&alias)
+                .fetch_optional(&self.pool)
+                .await
+                .context("resolve entity alias (M57)")?;
+        row.map(|r| r.try_get(0))
+            .transpose()
+            .context("decode alias canonical_id")
+    }
+
+    /// scope 内别名清单（M57 Part A）：`names = None` → 全量；`Some` →
+    /// 归一后 `= ANY($2)` 文本数组匹配（[`Self::entities_for`] 同构；入参
+    /// 与写入同归一）；空名集 → 空集（不触库）。`alias COLLATE "C"` 升序
+    /// （与 SQLite BINARY 序对齐——非 ASCII 别名两后端会分歧，
+    /// `entities_for` 同先例），canonical_id 作确定性次序。
+    async fn list_entity_aliases(
+        &self,
+        scope: &str,
+        names: Option<&[String]>,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        ensure_scope_input(scope).map_err(anyhow::Error::new)?;
+        let rows = match names {
+            None => sqlx::query(
+                "SELECT alias, canonical_id FROM entity_aliases
+                 WHERE scope = $1 ORDER BY alias COLLATE \"C\" ASC, canonical_id ASC",
+            )
+            .bind(scope)
+            .fetch_all(&self.pool)
+            .await
+            .context("list entity aliases (all)")?,
+            Some([]) => return Ok(Vec::new()),
+            Some(names) => {
+                let normalized: Vec<String> =
+                    names.iter().map(|n| normalize_entity_name(n)).collect();
+                sqlx::query(
+                    "SELECT alias, canonical_id FROM entity_aliases
+                     WHERE scope = $1 AND alias = ANY($2)
+                     ORDER BY alias COLLATE \"C\" ASC, canonical_id ASC",
+                )
+                .bind(scope)
+                .bind(normalized)
+                .fetch_all(&self.pool)
+                .await
+                .context("list entity aliases (by names)")?
+            }
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            out.push((
+                r.try_get::<String, _>(0).context("decode alias")?,
+                r.try_get::<String, _>(1)
+                    .context("decode alias canonical_id")?,
+            ));
+        }
+        Ok(out)
     }
 
     /// 向量行 UPSERT（同 memory_id 整行覆盖）。dim 与 vec 长度不符拒绝
@@ -7907,6 +8197,186 @@ mod dual_tests {
         }
     }
 
+    /// （M57 Part B）as-of 历史读双后端等价：夹具同 sqlite 内联款
+    /// （add → update 改 body → set_status 归档 → 稳态 update），黑盒以
+    /// `list_versions` 带回的 at 原串为界（±1ns 派生归一串）——区间语义
+    /// （快照 N = 第 N 次变更前状态：`at(vK) <= T < at(vK+1)` → v_{K+1}
+    /// 快照）/ 边界（T == at(vK) → 严格大于 → v_{K+1}）/ version_no 配对 /
+    /// quiet / 未知与空入参 / rollback 追加快照不打扰旧区间，两后端同判。
+    /// 夹具各变更间小睡 2ms：保证链 at 严格递增（区间界前提，前置断言）。
+    #[tokio::test]
+    async fn get_memory_as_of_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let nap = || async { tokio::time::sleep(std::time::Duration::from_millis(2)).await };
+            let m = b.add_memory(&nm("body-v1")).await.unwrap();
+            nap().await;
+            let m2 = b
+                .update_memory(&m.id, &nm("body-v2"), "human:hjx", "第一次改写")
+                .await
+                .unwrap();
+            nap().await;
+            let m3 = b
+                .set_status(&m.id, MemoryStatus::Archived, "human:hjx", "归档")
+                .await
+                .unwrap();
+            let mut u4 = nm("body-v4");
+            u4.status = MemoryStatus::Archived; // 稳态保持：archived→archived 放行
+            nap().await;
+            let m4 = b
+                .update_memory(&m.id, &u4, "human:hjx", "归档后修正")
+                .await
+                .unwrap();
+
+            let vs = b.list_versions(&m.id).await.unwrap();
+            assert_eq!(vs.len(), 3, "[{name}] 三次变更应落三条快照");
+            let at = |i: usize| vs[i].3.clone();
+            // 前提：链 at 严格递增（夹具小睡保证；塌平则区间界失义）
+            assert!(
+                at(0) < at(1) && at(1) < at(2),
+                "[{name}] 夹具 at 须严格递增：{:?}",
+                [at(0), at(1), at(2)]
+            );
+            // 归一串 ±1ns 派生（与 at 原串同定宽形态）
+            let ns = |s: &str, d: i64| {
+                (DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+                    + chrono::TimeDelta::nanoseconds(d))
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+            };
+
+            // 1) T < at(v1) → v1 初态（add 返回原样 12 字段）+ version_no=1
+            let (got, vn) = b
+                .get_memory_as_of(&m.id, &ns(&at(0), -1))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(vn, Some(1), "[{name}]");
+            assert_eq!(got, m, "[{name}] T < at(v1) 应直取 v1 快照");
+
+            // 2) at(v1) < T < at(v2) → v2 快照（第一次变更后、第二次前）
+            let (got, vn) = b
+                .get_memory_as_of(&m.id, &ns(&at(0), 1))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(vn, Some(2), "[{name}]");
+            assert_eq!(got, m2, "[{name}] 区间 (at(v1), at(v2)) 应取 v2 快照");
+
+            // 3) at(v2) < T < at(v3) → v3 快照（第二次变更后、第三次前）
+            let (got, vn) = b
+                .get_memory_as_of(&m.id, &ns(&at(1), 1))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(vn, Some(3), "[{name}]");
+            assert_eq!(got, m3, "[{name}] 区间 (at(v2), at(v3)) 应取 v3 快照");
+
+            // 4) T > at(末条) → 当前行（quiet 形态）+ version_no=None
+            let (got, vn) = b
+                .get_memory_as_of(&m.id, &ns(&at(2), 1))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(vn, None, "[{name}]");
+            assert_eq!(
+                got,
+                b.get_memory_quiet(&m.id).await.unwrap().unwrap(),
+                "[{name}] 当前行路径 = quiet 形态"
+            );
+            assert_eq!(got, m4, "[{name}]");
+
+            // 5) 边界：T == at(vK) 原串 → v_{K+1}（严格大于语义，at 原串回查）
+            let (got, vn) = b.get_memory_as_of(&m.id, &at(0)).await.unwrap().unwrap();
+            assert_eq!(
+                (vn, got == m2),
+                (Some(2), true),
+                "[{name}] T == at(v1) → v2"
+            );
+            let (got, vn) = b.get_memory_as_of(&m.id, &at(1)).await.unwrap().unwrap();
+            assert_eq!(
+                (vn, got == m3),
+                (Some(3), true),
+                "[{name}] T == at(v2) → v3"
+            );
+            let (got, vn) = b.get_memory_as_of(&m.id, &at(2)).await.unwrap().unwrap();
+            assert_eq!(
+                (vn, got == m4),
+                (None, true),
+                "[{name}] T == at(末条) → 当前行"
+            );
+
+            // 7) 未知 id → None；空 id / 空 at / 纯空白 → Invalid
+            assert!(
+                b.get_memory_as_of("nope", &at(0)).await.unwrap().is_none(),
+                "[{name}] 未知 id → None"
+            );
+            for (id, t) in [("", at(0).clone()), (m.id.as_str(), String::new())] {
+                let err = b.get_memory_as_of(id, &t).await.unwrap_err();
+                assert!(
+                    matches!(
+                        err.downcast_ref::<crate::model::CoreError>(),
+                        Some(crate::model::CoreError::Invalid(_))
+                    ),
+                    "[{name}] 空入参应 Invalid（得 {err}）"
+                );
+            }
+
+            // 8) quiet：快照与当前行两路径都不触 last_accessed_at（touch 后比对）
+            b.touch_accessed(std::slice::from_ref(&m.id)).await.unwrap();
+            let before = b.get_memory_quiet(&m.id).await.unwrap().unwrap();
+            assert!(
+                before.last_accessed_at.is_some(),
+                "[{name}] 前置：已置已知值"
+            );
+            let _ = b.get_memory_as_of(&m.id, &at(0)).await.unwrap().unwrap(); // 快照路径
+            let _ = b.get_memory_as_of(&m.id, &at(2)).await.unwrap().unwrap(); // 当前行路径
+            let after = b.get_memory_quiet(&m.id).await.unwrap().unwrap();
+            assert_eq!(
+                before.last_accessed_at, after.last_accessed_at,
+                "[{name}] as-of 两路径均不得触 last_accessed_at"
+            );
+
+            // 6) rollback 追加快照不打扰旧区间：跨回滚 as-of 正确
+            let pre_rollback = b.get_memory_quiet(&m.id).await.unwrap().unwrap();
+            nap().await;
+            let restored = b.rollback_memory(&m.id, 1, "human:hjx").await.unwrap();
+            assert_eq!(restored.body, "body-v1", "[{name}]");
+            assert_eq!(
+                b.list_versions(&m.id).await.unwrap().len(),
+                4,
+                "[{name}] rollback 前置态再快照一条"
+            );
+            let (got, vn) = b
+                .get_memory_as_of(&m.id, &ns(&at(0), -1))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(vn, Some(1), "[{name}] 回滚后旧区间原样");
+            assert_eq!(got, m, "[{name}]");
+            // at(末条旧快照) 与 at(v4)=now 之间 → v4 快照（回滚前置态在链）
+            let (got, vn) = b
+                .get_memory_as_of(&m.id, &ns(&at(2), 1))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(vn, Some(4), "[{name}] 回滚前置态应为 v4 快照");
+            assert_eq!(got, pre_rollback, "[{name}] v4 快照 = 回滚前当前行");
+            // T >= at(v4)（远未来）→ 回滚后当前行
+            let (got, vn) = b
+                .get_memory_as_of(&m.id, "2999-01-01T00:00:00.000000000Z")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(vn, None, "[{name}]");
+            assert_eq!(got.body, "body-v1", "[{name}]");
+            assert_eq!(
+                got.status,
+                MemoryStatus::Pending,
+                "[{name}] 回滚还原 v1 状态"
+            );
+        }
+    }
+
     // ---- dream_state / 向量 ----
 
     #[tokio::test]
@@ -9890,6 +10360,320 @@ mod dual_tests {
         }
     }
 
+    // ---- M57 Part A（R-M57-3，spec 2026-11-27）：entity_aliases v18 三法
+    // 双后端等价（迁移 + UNIQUE 兜底 + 消息面；归一/ensure 纯函数表测在
+    // backend.rs） ----
+
+    /// M57 Part A ① 三法语义（两后端等价）：link 五态——正常落表（alias
+    /// 归一形态）/ 幂等同目标 no-op（不报错不重复行）/ 幂等异目标 Invalid /
+    /// alias 归一后撞既有 canonical 名 Invalid（含自身目标名——自指同拒）/
+    /// canonical 不存在（或跨 scope，M18）Invalid；resolve 三态——命中 /
+    /// 未命中 None / 大小写入参归一命中；list 三态——None 全量
+    /// `(alias, canonical_id)` 升序 / Some(names) 入参归一过滤 / 空名集
+    /// 空集；空白入参四方法 Invalid（ensure 口径）。
+    #[tokio::test]
+    async fn entity_aliases_link_resolve_list_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            // 夹具：三 canonical 实体（personal:hjx）+ 他 scope 对照一枚
+            let pg = b
+                .upsert_entity("PostgreSQL", "personal:hjx", None)
+                .await
+                .unwrap();
+            let zed = b.upsert_entity("Zed", "personal:hjx", None).await.unwrap();
+            let mine = b.upsert_entity("Mine", "personal:hjx", None).await.unwrap();
+            let other = b.upsert_entity("PG", "team:eng", None).await.unwrap();
+
+            // link 正常：alias 归一形态落表（大小写入参 → lowercase 行）；
+            // 幂等同目标：no-op 不报错不重复行（不同大小写形态重链）
+            b.link_entity_alias(&pg, "Postgres", "personal:hjx", "dream.entity")
+                .await
+                .unwrap();
+            b.link_entity_alias(&pg, "POSTGRES", "personal:hjx", "dream.entity")
+                .await
+                .unwrap();
+            // 多别名乱序链接（锚定 list 的确定性排序）
+            b.link_entity_alias(&zed, "ZED-EDITOR", "personal:hjx", "dream.entity")
+                .await
+                .unwrap();
+            b.link_entity_alias(&mine, "alias-of-mine", "personal:hjx", "dream.entity")
+                .await
+                .unwrap();
+
+            // resolve：命中 → canonical_id；大小写入参归一命中；未命中 None
+            assert_eq!(
+                b.resolve_entity_alias("postgres", "personal:hjx")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(pg.as_str()),
+                "[{name}] resolve 命中"
+            );
+            assert_eq!(
+                b.resolve_entity_alias("PostGres", "personal:hjx")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(pg.as_str()),
+                "[{name}] 大小写入参归一命中"
+            );
+            assert_eq!(
+                b.resolve_entity_alias("nope", "personal:hjx")
+                    .await
+                    .unwrap(),
+                None,
+                "[{name}] 未命中 None"
+            );
+            // scope 隔离：别名只在声明 scope 可解析（他 scope 对照）
+            assert_eq!(
+                b.resolve_entity_alias("postgres", "team:eng")
+                    .await
+                    .unwrap(),
+                None,
+                "[{name}] 他 scope 不可解析（UNIQUE(scope, alias) 按 scope 隔离）"
+            );
+
+            // list None 全量：升序 (alias, canonical_id)、幂等不重复行
+            let all = b.list_entity_aliases("personal:hjx", None).await.unwrap();
+            assert_eq!(all.len(), 3, "[{name}] 幂等重链不重复行");
+            assert_eq!(
+                all,
+                vec![
+                    ("alias-of-mine".to_string(), mine.clone()),
+                    ("postgres".to_string(), pg.clone()),
+                    ("zed-editor".to_string(), zed.clone()),
+                ],
+                "[{name}] (alias, canonical_id) 升序确定性"
+            );
+            // list Some：入参归一命中 + 未命中缺席
+            let got = b
+                .list_entity_aliases(
+                    "personal:hjx",
+                    Some(&["PostGRES".to_string(), "nope".to_string()]),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                got,
+                vec![("postgres".to_string(), pg.clone())],
+                "[{name}] Some 过滤（入参归一）"
+            );
+            // list 空名集 → 空集；他 scope → 空集
+            assert!(
+                b.list_entity_aliases("personal:hjx", Some(&[]))
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 空名集空集"
+            );
+            assert!(
+                b.list_entity_aliases("team:eng", None)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] scope 过滤：只见本 scope 别名"
+            );
+
+            // link 幂等异目标 → Invalid（文案点名既有目标）
+            let err = b
+                .link_entity_alias(&zed, "postgres", "personal:hjx", "dream.entity")
+                .await
+                .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("已链") && msg.contains(&pg),
+                "[{name}] 异目标重链拒绝（文案含既有目标）：{msg}"
+            );
+            // link alias 归一后 == 既有 canonical 名（他实体）→ Invalid
+            let err = b
+                .link_entity_alias(&pg, "ZED", "personal:hjx", "dream.entity")
+                .await
+                .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("canonical"),
+                "[{name}] 撞既有 canonical 名拒绝：{msg}"
+            );
+            // link alias == 自身目标 canonical 名 → Invalid（自指无意义）
+            let err = b
+                .link_entity_alias(&pg, "PostgreSQL", "personal:hjx", "dream.entity")
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("canonical"),
+                "[{name}] 自指别名拒绝（撞自身 canonical 名同口径）：{err:#}"
+            );
+            // link canonical 不存在 → Invalid
+            let err = b
+                .link_entity_alias("01NOPE", "ghost-alias", "personal:hjx", "dream.entity")
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("不存在"),
+                "[{name}] canonical 不存在拒绝：{err:#}"
+            );
+            // link canonical 跨 scope → Invalid（M18：文案含两侧 scope）
+            let err = b
+                .link_entity_alias(&other, "cross-scope-alias", "personal:hjx", "dream.entity")
+                .await
+                .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("personal:hjx") && msg.contains("team:eng"),
+                "[{name}] 跨 scope canonical 文案含两侧 scope：{msg}"
+            );
+            // 拒绝后零写入（行数不动 + 被拒名不可解析）
+            assert_eq!(
+                b.list_entity_aliases("personal:hjx", None)
+                    .await
+                    .unwrap()
+                    .len(),
+                3,
+                "[{name}] 全部拒绝后零写入"
+            );
+            assert_eq!(
+                b.resolve_entity_alias("ghost-alias", "personal:hjx")
+                    .await
+                    .unwrap(),
+                None,
+                "[{name}] 被拒别名不可解析"
+            );
+
+            // 空白入参四方法 → Invalid（ensure 口径）
+            let err = b
+                .link_entity_alias("  ", "x", "personal:hjx", "dream.entity")
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("canonical"),
+                "[{name}] 空 canonical_id 拒绝：{err:#}"
+            );
+            let err = b
+                .link_entity_alias(&pg, "  ", "personal:hjx", "dream.entity")
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("alias"),
+                "[{name}] 空 alias 拒绝：{err:#}"
+            );
+            let err = b
+                .link_entity_alias(&pg, "x", "  ", "dream.entity")
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("scope"),
+                "[{name}] 空 scope 拒绝：{err:#}"
+            );
+            let err = b
+                .link_entity_alias(&pg, "x", "personal:hjx", "  ")
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("source"),
+                "[{name}] 空 source 拒绝：{err:#}"
+            );
+            let err = b
+                .resolve_entity_alias("  ", "personal:hjx")
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("alias"),
+                "[{name}] resolve 空 alias 拒绝：{err:#}"
+            );
+            let err = b.resolve_entity_alias("x", "  ").await.unwrap_err();
+            assert!(
+                format!("{err:#}").contains("scope"),
+                "[{name}] resolve 空 scope 拒绝：{err:#}"
+            );
+            let err = b.list_entity_aliases("  ", None).await.unwrap_err();
+            assert!(
+                format!("{err:#}").contains("scope"),
+                "[{name}] list 空 scope 拒绝：{err:#}"
+            );
+        }
+    }
+
+    /// M57 Part A ② PG 迁移面（sqlite 侧见 `entity_aliases_migration_v17_
+    /// to_v18`）：回 v17 形态（版本账抹 18 + DROP 表）→ connect 链式推进
+    /// v18 → schema_migrations 记 18、entity_aliases 在场、三法照常；
+    /// `UNIQUE(scope, alias)` 库级兜底（绕过 DAO 直插重复 → 约束错，
+    /// sqlite 侧 `entity_aliases_unique_constraint_db_backstop` 镜像）。
+    #[tokio::test]
+    async fn entity_aliases_migration_v17_to_v18_pg() {
+        let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，entity_aliases v18 迁移 PG 用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        // 手术连接（不取 M20 守卫——只做 DDL 手术；与正式 connect 串行于
+        // PG_GUARD 之下，无并发面）
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&dsn)
+            .await
+            .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
+        // ① 回 v17 结构：表可在场/缺席（首跑/重跑），版本账抹 18 后由链重放
+        sqlx::query("DROP TABLE IF EXISTS entity_aliases")
+            .execute(&pool)
+            .await
+            .expect("drop entity_aliases for v17 shape");
+        sqlx::query("DELETE FROM schema_migrations WHERE version >= 18")
+            .execute(&pool)
+            .await
+            .expect("roll back schema_migrations to v17");
+        pool.close().await;
+
+        // ② connect 触发 v18（版本账 17 → 链式推进 18：建表 + 记账）
+        let store = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .expect("connect 应推进 v18 迁移");
+        let recorded: i64 =
+            sqlx::query("SELECT COUNT(*) FROM schema_migrations WHERE version = 18")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap()
+                .try_get(0)
+                .unwrap();
+        assert_eq!(recorded, 1, "schema_migrations 应记 v18");
+        let present: Option<String> = sqlx::query("SELECT to_regclass('entity_aliases')::text")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert!(present.is_some(), "entity_aliases 表应在场");
+
+        // ③ 升级后三法照常 + UNIQUE(scope, alias) 库级兜底（直插重复 → 约束错）
+        let e = store
+            .upsert_entity("PostgreSQL", "personal:hjx", None)
+            .await
+            .unwrap();
+        store
+            .link_entity_alias(&e, "pg", "personal:hjx", "dream.entity")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .resolve_entity_alias("PG", "personal:hjx")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(e.as_str()),
+            "大小写入参归一命中（升级后照常）"
+        );
+        let dup = sqlx::query(
+            "INSERT INTO entity_aliases (id, canonical_id, alias, source, scope, created_at)
+             VALUES ('01DUPLICATE', $1, 'pg', 'raw-insert', 'personal:hjx', now())",
+        )
+        .bind(&e)
+        .execute(&store.pool)
+        .await;
+        assert!(
+            dup.is_err(),
+            "直插重复 (scope, alias) 应撞 UNIQUE 约束（PG）"
+        );
+    }
+
     /// ⑦（PG 面镜像，sqlite 侧见 sqlite.rs `edges_cascade_zero_residue_
     /// after_physical_delete`）：物理清理记忆后 `delete_edges_touching`
     /// 触联零残留——返回行数精确、无残留（pg 直查计数锚定）。物理删经
@@ -10102,6 +10886,13 @@ mod dual_tests {
             .await
             .unwrap();
         s.truncate_for_test().await.unwrap();
+        // FK 序齐 DROP（M57 起 entity_aliases.canonical_id 外键锚 entities
+        // ——子表先行，users 自愈用例同房式；entity_aliases 同缺席使重连
+        // 的 v18 自愈段一并受验）
+        sqlx::query("DROP TABLE entity_aliases")
+            .execute(&s.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP TABLE entity_relations")
             .execute(&s.pool)
             .await
@@ -12505,7 +13296,7 @@ mod dual_tests {
     // ---- PG 独有：迁移双轨 / 维度 / pg_dump 恢复 ----
 
     /// schema_migrations 双轨等价：空库（drop schema 模拟）connect 建全链
-    /// v1..v17 并逐版记账；重连幂等（版本不重跑、数据不动）。
+    /// v1..v18 并逐版记账；重连幂等（版本不重跑、数据不动）。
     #[tokio::test]
     async fn pg_migrates_fresh_schema_and_reconnect_idempotent() {
         let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
@@ -12527,7 +13318,7 @@ mod dual_tests {
         }
         let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
             .await
-            .expect("空库 connect 应建全链 v1..v17（v15 = team_members + scope_meta，M48；v16 = user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL 列，M54）");
+            .expect("空库 connect 应建全链 v1..v18（v15 = team_members + scope_meta，M48；v16 = user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL 列，M54；v18 = entity_aliases 实体别名表，M57）");
         let versions: Vec<i64> =
             sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&s.pool)
@@ -12538,14 +13329,17 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+            vec![
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+            ],
             "逐版记账（v7 = gen_cache；v8 = users；v9 = pg_search 索引——\
              tantivy 逃生舱跳过 DDL 但照记 9，R-M16-1；v10 = transcripts \
              owner 列，M18；v11 = memory_edges 边表，M21；v12 = project_team \
              归属表，M44；v13 = handoffs 交接单表，M46-handoff（2026-11-24 \
              合并落地）；v14 = 实体图谱两表，M46；v15 = team_members + \
              scope_meta，M48；v16 = user_tokens 多 token 表，M50；\
-             v17 = user_tokens.expires_at TTL 列，M54）"
+             v17 = user_tokens.expires_at TTL 列，M54；v18 = entity_aliases \
+             实体别名表，M57）"
         );
         let m = s.add_memory(&nm("全链迁移后的首条记忆")).await.unwrap();
         s.upsert_vector(&m.id, 2, &[0.99, 0.1]).await.unwrap();
@@ -13305,10 +14099,12 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+            vec![
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+            ],
             "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
              user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL \
-             列，M54）"
+             列，M54；v18 = entity_aliases 实体别名表，M57）"
         );
     }
 
@@ -13371,10 +14167,12 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+            vec![
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+            ],
             "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
              user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL \
-             列，M54）"
+             列，M54；v18 = entity_aliases 实体别名表，M57）"
         );
     }
 
@@ -13471,7 +14269,9 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+            vec![
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+            ],
             "自愈不得改写版本账"
         );
     }
@@ -13536,7 +14336,9 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+            vec![
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+            ],
             "自愈不得改写版本账"
         );
         drop(s2);

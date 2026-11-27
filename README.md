@@ -9,7 +9,8 @@ Self-hosted Agent memory hub service (Rust workspace): memories and the session 
 ## Features
 
 - **Handoff channel**: cross-user / cross-machine / cross-Agent session handoff notes — self-contained bundle + drillable session transcripts + gen injection
-- **Entity graph**: dream extracts an entity-predicate-entity triple graph from memories; retrieval results attach an independent `graph_hits` context block
+- **Entity graph + disambiguation**: dream extracts an entity-predicate-entity triple graph from memories, with three-level same-judgment (canonical/alias exact hit → one conservative batched LLM disambiguation — a `same` verdict lands an alias, canonical names never rewritten); retrieval results attach an independent `graph_hits` context block (candidate names = canonical ∪ aliases)
+- **As-of reads**: `GET /api/memories/{id}?at=<RFC3339>` returns a memory's row form at time T, rebuilt from the version-chain snapshot (additive `as_of`/`as_of_version` keys, quiet read — M57)
 - **Multi-Agent ingestion**: raw session data import from 10 Agent products (+ 2 stubs), with a common layer for segmentation / redaction / time fidelity
 - **LDAP login + multi-token**: enterprise LDAP/AD authentication — REST / UI form / CLI `lingtai login` self-service onboarding with JIT account creation; one token per machine, individually revocable (v16 `user_tokens`)
 - **Per-user data export & erasure**: the GDPR face — jsonl/md dual-format export (self or super admin) + layered purge (M56: personal data physically deleted, audit stream anonymized, tombstone evidence; shared team assets survive)

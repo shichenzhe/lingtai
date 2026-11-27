@@ -645,3 +645,319 @@ async fn pending_memory_not_scanned_until_active() {
     assert_eq!(rep2.entities_created, 1, "paradedb 新实体");
     assert_eq!(rep2.entities_merged, 1, "lingtai 命中既有行");
 }
+
+// ---- M57 二期：三级判同（精确 canonical ∪ 别名 → 保守 LLM 批量判同 →
+// 别名落表）----
+
+/// 直查 dream_state 表的 `ea:` 判同 memo 键集（events 直查同款先例——
+/// 独立连接只读）。
+fn disambig_memo_keys(data_dir: &Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT key FROM dream_state WHERE key LIKE 'ea:%' ORDER BY key ASC")
+        .unwrap();
+    stmt.query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+}
+
+/// 按序双响应 mock：首个请求回 `first`（抽取），其后回 `rest`（判同）。
+async fn chat_then(first: &str, rest: &str) -> (MockServer, ChatClient) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant", "content": first}}]
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant", "content": rest}}]
+        })))
+        .mount(&server)
+        .await;
+    let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
+    (server, chat)
+}
+
+/// ⑨ 级 2 精确命中别名：预置 link_entity_alias(aliasX → entityA) → 后续
+/// 抽出（归一后）aliasX → 复用 entityA id、不新建行、不重复落别名。
+#[tokio::test]
+async fn alias_exact_hit_reuses_canonical_id_without_new_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // 轮 1：冷启动建 canonical "postgresql"（既有名集空 → 零判同调用）
+    add_mem(&lt, "personal:default", "选型", "lingtai 使用 postgresql。").await;
+    let (server, chat) =
+        chat_returning(r#"{"entities":[{"name":"postgresql","type":"技术"}],"relations":[]}"#)
+            .await;
+    let rep = entity_pass(Arc::clone(&lt), Some(chat), true)
+        .await
+        .unwrap();
+    assert_eq!(rep.entities_created, 1);
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        1,
+        "冷启动（既有名集空）零判同调用"
+    );
+    let pg = lt
+        .store
+        .entities_for("personal:default", None)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    // 手工预置别名（Task 3 面；dream.entity 之外的写者标记）
+    lt.store
+        .link_entity_alias(&pg.id, "postgres db", "personal:default", "test.setup")
+        .await
+        .unwrap();
+
+    // 轮 2：新记忆抽出 "Postgres DB"（归一 "postgres db"）→ 级 2 精确命中
+    add_mem(&lt, "personal:default", "运维", "postgres db 挂了。").await;
+    let (server2, chat2) =
+        chat_returning(r#"{"entities":[{"name":"Postgres DB"}],"relations":[]}"#).await;
+    drop(server);
+    let rep2 = entity_pass(Arc::clone(&lt), Some(chat2), true)
+        .await
+        .unwrap();
+    assert_eq!(rep2.entities_merged, 1, "别名命中 = 复用既有行");
+    assert_eq!(rep2.entities_created, 0);
+    assert_eq!(rep2.aliases_linked, 0, "精确命中不新增别名链接");
+    assert_eq!(rep2.disambiguated, 0, "未送判");
+    assert_eq!(
+        server2.received_requests().await.unwrap().len(),
+        1,
+        "精确命中（canonical ∪ 别名）零 LLM 判同调用"
+    );
+    // 表面：实体行不增、canonical 名不变、别名表仍一条
+    let ents = lt
+        .store
+        .entities_for("personal:default", None)
+        .await
+        .unwrap();
+    assert_eq!(ents.len(), 1);
+    assert_eq!(ents[0].name, "postgresql");
+    assert_eq!(ents[0].id, pg.id);
+    let aliases = lt
+        .store
+        .list_entity_aliases("personal:default", None)
+        .await
+        .unwrap();
+    assert_eq!(aliases, vec![("postgres db".into(), pg.id.clone())]);
+}
+
+/// ⑩ 级 3 LLM 判同命中：新名 "postgres db" vs canonical "postgresql" →
+/// mock 判 same → link_entity_alias 落表（source=dream.entity）+ canonical
+/// 名不变 + 不新建 + 事件 additive 计数键 + 判同输入恒脱敏。
+#[tokio::test]
+async fn llm_disambig_hit_links_alias_canonical_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    add_mem(&lt, "personal:default", "选型", "lingtai 使用 postgresql。").await;
+    let (_s1, chat1) =
+        chat_returning(r#"{"entities":[{"name":"postgresql","type":"技术"}],"relations":[]}"#)
+            .await;
+    entity_pass(Arc::clone(&lt), Some(chat1), true)
+        .await
+        .unwrap();
+    let pg = lt
+        .store
+        .entities_for("personal:default", None)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    // 轮 2：新记忆抽两个新名——"postgres db"（判同 same 命中）与一个含
+    // 密钥形态的名（判同输入须脱敏）
+    add_mem(
+        &lt,
+        "personal:default",
+        "运维",
+        "postgres db 挂了，密钥 sk-live-abcdef1234567890 需轮换。",
+    )
+    .await;
+    let (server, chat) = chat_then(
+        r#"{"entities":[{"name":"postgres db"},{"name":"密钥 sk-live-abcdef1234567890 轮换"}],"relations":[]}"#,
+        r#"{"same":[{"alias":"postgres db","canonical":"postgresql"}],"distinct":["密钥 sk-live-abcdef1234567890 轮换"]}"#,
+    )
+    .await;
+    let rep = entity_pass(Arc::clone(&lt), Some(chat), true)
+        .await
+        .unwrap();
+    assert_eq!(rep.disambiguated, 2, "两待判名均落定结论");
+    assert_eq!(rep.aliases_linked, 1);
+    assert_eq!(rep.entities_merged, 1, "same 复用既有行");
+    assert_eq!(rep.entities_created, 1, "distinct 走新建");
+
+    // 表面：别名落表（source=dream.entity）、canonical 行名不变、不新建
+    // "postgres db" 行
+    let aliases = lt
+        .store
+        .list_entity_aliases("personal:default", None)
+        .await
+        .unwrap();
+    assert_eq!(aliases, vec![("postgres db".into(), pg.id.clone())]);
+    let ents = lt
+        .store
+        .entities_for("personal:default", None)
+        .await
+        .unwrap();
+    let names: Vec<&str> = ents.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names.len(), 2);
+    assert!(names.contains(&"postgresql"), "canonical 名永不改");
+    assert!(!names.contains(&"postgres db"), "判同命中不新建行");
+    // 请求面：判同是第 2 个请求——payload 含双侧名单 + 恒脱敏（M11）
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 2, "一抽取 + 一判同（批量单次）");
+    let body: serde_json::Value = serde_json::from_slice(reqs[1].body.as_slice()).unwrap();
+    let user = body["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        user.contains("postgres db") && user.contains("postgresql"),
+        "{user}"
+    );
+    assert!(!user.contains("sk-live-abcdef1234567890"), "判同输入恒脱敏");
+    // 事件 payload：additive 计数键在场（非全零轮）
+    let payloads = dream_entity_payloads(dir.path());
+    let last = payloads.last().unwrap();
+    assert_eq!(last["disambiguated"], serde_json::json!(2));
+    assert_eq!(last["aliases_linked"], serde_json::json!(1));
+    // 事件全部轮的键面：既有计数键不受扰（additive）
+    assert_eq!(payloads[0]["entities_created"], serde_json::json!(1));
+
+    // 轮 3（稳态收敛）：同一名再现 → 级 2 别名精确命中，零判同调用
+    add_mem(&lt, "personal:default", "再记", "postgres db 又挂了。").await;
+    let (_s3, chat3) =
+        chat_returning(r#"{"entities":[{"name":"postgres db"}],"relations":[]}"#).await;
+    let rep3 = entity_pass(Arc::clone(&lt), Some(chat3), true)
+        .await
+        .unwrap();
+    assert_eq!(rep3.disambiguated, 0, "别名库丰富后稳态零判同");
+    assert_eq!(rep3.entities_merged, 1);
+    assert_eq!(rep3.entities_created, 0);
+}
+
+/// ⑪ 级 3 判同否决：mock 判 distinct → upsert_entity 新建 + memo 落
+/// dream_state（`ea:` 键）；水位回拨重扫同输入 → 零新 LLM 调用。
+#[tokio::test]
+async fn llm_disambig_distinct_creates_and_memo_blocks_rerun() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let a = add_mem(&lt, "personal:default", "选型", "lingtai 使用 postgresql。").await;
+    let (_s1, chat1) =
+        chat_returning(r#"{"entities":[{"name":"postgresql","type":"技术"}],"relations":[]}"#)
+            .await;
+    entity_pass(Arc::clone(&lt), Some(chat1), true)
+        .await
+        .unwrap();
+
+    // 轮 2：新记忆抽 "nginx" → 待判 → 判 distinct → 新建 + memo
+    add_mem(&lt, "personal:default", "新组件", "引入 nginx 做网关。").await;
+    let (server, chat) = chat_then(
+        r#"{"entities":[{"name":"nginx","type":"组件"}],"relations":[]}"#,
+        r#"{"same":[],"distinct":["nginx"]}"#,
+    )
+    .await;
+    let rep = entity_pass(Arc::clone(&lt), Some(chat), true)
+        .await
+        .unwrap();
+    assert_eq!(rep.disambiguated, 1);
+    assert_eq!(rep.aliases_linked, 0);
+    assert_eq!(rep.entities_created, 1, "否决走新建");
+    let ents = lt
+        .store
+        .entities_for("personal:default", Some(&["nginx".into()]))
+        .await
+        .unwrap();
+    assert_eq!(ents.len(), 1, "nginx 落 canonical 行");
+    assert!(
+        lt.store
+            .list_entity_aliases("personal:default", None)
+            .await
+            .unwrap()
+            .is_empty(),
+        "否决不落别名"
+    );
+    // memo 落 dream_state（owner 命名空间键）
+    let keys = disambig_memo_keys(dir.path());
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert!(
+        keys[0].starts_with("ea:default:"),
+        "内容寻址键形态：{}",
+        keys[0]
+    );
+
+    // 水位回拨到 a 与 b 之间强扫同一条记忆 b（同输入）：nginx 已成
+    // canonical → 精确命中，判同零新调用；memo 原位不动
+    lt.store
+        .set_dream_state(&entity_memo_key("default"), &a.created_at)
+        .await
+        .unwrap();
+    let (_s2, chat2) = chat_returning(r#"{"entities":[{"name":"nginx"}],"relations":[]}"#).await;
+    let rep2 = entity_pass(Arc::clone(&lt), Some(chat2), true)
+        .await
+        .unwrap();
+    assert_eq!(rep2.entities_merged, 1, "重扫精确命中");
+    assert_eq!(rep2.disambiguated, 0, "零重送");
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        2,
+        "MockChat 计数不增"
+    );
+    assert_eq!(disambig_memo_keys(dir.path()).len(), 1, "memo 不翻倍");
+}
+
+/// ⑫ 判同失败纪律：LLM 坏 JSON → 计数跳过（待判整批走新建、不丢数据）
+/// + 不写 memo + 水位照常推进（不回退）。
+#[tokio::test]
+async fn llm_disambig_bad_json_falls_back_new_and_advances_watermark() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    add_mem(&lt, "personal:default", "选型", "lingtai 使用 postgresql。").await;
+    let (_s1, chat1) =
+        chat_returning(r#"{"entities":[{"name":"postgresql","type":"技术"}],"relations":[]}"#)
+            .await;
+    entity_pass(Arc::clone(&lt), Some(chat1), true)
+        .await
+        .unwrap();
+
+    // 轮 2：抽取好输出，判同回非 JSON 文本
+    let b = add_mem(&lt, "personal:default", "新组件", "引入 nginx 做网关。").await;
+    let (_s2, chat2) = chat_then(
+        r#"{"entities":[{"name":"nginx"}],"relations":[]}"#,
+        "我觉得这些都是不同的新实体。",
+    )
+    .await;
+    let rep = entity_pass(Arc::clone(&lt), Some(chat2), true)
+        .await
+        .unwrap();
+    assert_eq!(rep.skipped_disambig_parse_fail, 1, "坏 JSON 计数跳过");
+    assert_eq!(rep.disambiguated, 0, "无结论落定");
+    assert_eq!(rep.entities_created, 1, "该批名走新建路径（不丢数据）");
+    assert!(
+        lt.store
+            .entities_for("personal:default", Some(&["nginx".into()]))
+            .await
+            .unwrap()
+            .len()
+            == 1
+    );
+    assert!(
+        disambig_memo_keys(dir.path()).is_empty(),
+        "坏输出不写 memo（下轮重试）"
+    );
+    assert_eq!(
+        lt.store
+            .get_dream_state(&entity_memo_key("default"))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(b.created_at.as_str()),
+        "水位照常推进（不回退）"
+    );
+}
