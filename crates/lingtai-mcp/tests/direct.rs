@@ -1551,7 +1551,11 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         )
         .await
     }
-    async fn resolve_entity_alias(&self, alias: &str, scope: &str) -> anyhow::Result<Option<String>> {
+    async fn resolve_entity_alias(
+        &self,
+        alias: &str,
+        scope: &str,
+    ) -> anyhow::Result<Option<String>> {
         lingtai_core::backend::StoreBackend::resolve_entity_alias(self.inner.as_ref(), alias, scope)
             .await
     }
