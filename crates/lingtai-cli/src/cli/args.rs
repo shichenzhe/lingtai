@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
+use crate::cli::commands::import_mem::parsers::Format;
+
 #[derive(Debug, Parser)]
 #[command(name = "lingtai", version, about = "LingTai M1 记忆服务 CLI", long_about = None)]
 pub struct Cli {
@@ -166,6 +168,30 @@ pub enum Command {
         /// 只打印摘要，不发送任何请求
         #[arg(long)]
         dry_run: bool,
+    },
+    /// 他牌记忆/rules 导入（M58：mirror/cursor-rules/windsurf/clinerules/
+    ///   agents-md 五格式 + auto 嗅探；入库走 upsert-by-source 直 active；
+    ///   R-M58-1 前身 transcripts 采集现为 `ingest`）
+    Import {
+        /// 导入格式（缺省 auto：逐文件嗅探——.mdc 扩展名/路径特征/
+        /// agents-md 节头/mirror frontmatter，混合目录合法）
+        #[arg(long, value_enum, default_value = "auto")]
+        format: Format,
+        /// 导入根（缺省 .；目录递归收集 .md/.mdc，文件则单文件）
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// 显式 scope 覆盖（覆盖该批全部条目；缺省用各格式解析值）
+        #[arg(long)]
+        scope: Option<String>,
+        /// 显式类型覆盖（semantic|procedural|episodic；缺省 semantic）
+        #[arg(long = "type")]
+        r#type: Option<String>,
+        /// 只解析 + 报告，零网络调用
+        #[arg(long)]
+        dry_run: bool,
+        /// 至多导入条数（防误指大目录）
+        #[arg(long)]
+        limit: Option<usize>,
     },
     /// 共享记忆 OKF 文件树拉取（离线检索兜底；--out 缺省 [client]
     ///   shared_cache_dir，再缺省 ~/.lingtai/shared-cache）
@@ -816,11 +842,11 @@ mod tests {
     }
 
     #[test]
-    fn ingest_subcommand_parses_and_old_import_name_is_gone() {
+    fn ingest_subcommand_parses_and_import_rejects_positional_form() {
         // R-M58-1：transcripts 采集子命令 `import` 改名 `ingest`（语义对齐
-        // lingtai-ingest crate；不保留别名）。旧名让位——M58 后续任务以
-        // `import` 承接他牌记忆导入新面（无位置参数），带位置参数的旧调用
-        // 形在本锁定下持续非法。
+        // lingtai-ingest crate；不保留别名）。R-M58-2 起 `import` 承接他牌
+        // 记忆导入新面——**无位置参数**（五格式经 --format 给出），因此旧
+        // transcripts 形 `import <AGENT>` 在新命令形态锁下持续非法。
         let cli = Cli::try_parse_from([
             "lingtai",
             "ingest",
@@ -869,5 +895,67 @@ mod tests {
         }
         // 旧名不保留别名：带位置参数的旧调用形立即失效
         assert!(Cli::try_parse_from(["lingtai", "import", "claude-code"]).is_err());
+    }
+
+    #[test]
+    fn import_subcommand_parses_without_positional_args() {
+        // M58 T2：`import` 承接他牌记忆导入（五格式 + auto 嗅探）——无位置
+        // 参数，全 flag 面（spec §1）。
+        let cli = Cli::try_parse_from([
+            "lingtai",
+            "import",
+            "--format",
+            "cursor-rules",
+            "--path",
+            "/tmp/rules",
+            "--scope",
+            "personal:hjx",
+            "--type",
+            "semantic",
+            "--dry-run",
+            "--limit",
+            "5",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Import {
+                format,
+                path,
+                scope,
+                r#type,
+                dry_run,
+                limit,
+            } => {
+                assert!(matches!(format, Format::CursorRules));
+                assert_eq!(path, Some(PathBuf::from("/tmp/rules")));
+                assert_eq!(scope.as_deref(), Some("personal:hjx"));
+                assert_eq!(r#type.as_deref(), Some("semantic"));
+                assert!(dry_run);
+                assert_eq!(limit, Some(5));
+            }
+            other => panic!("应解析为 Import，实际 {other:?}"),
+        }
+        // 最小缺省形：format=auto，其余全缺省
+        let cli = Cli::try_parse_from(["lingtai", "import"]).unwrap();
+        match cli.command {
+            Command::Import {
+                format,
+                path,
+                scope,
+                r#type,
+                dry_run,
+                limit,
+            } => {
+                assert!(matches!(format, Format::Auto));
+                assert_eq!(path, None);
+                assert_eq!(scope, None);
+                assert_eq!(r#type, None);
+                assert!(!dry_run);
+                assert_eq!(limit, None);
+            }
+            other => panic!("应解析为 Import（缺省 auto），实际 {other:?}"),
+        }
+        // 非法格式值拒绝（ValueEnum 列举合法值）
+        assert!(Cli::try_parse_from(["lingtai", "import", "--format", "yaml"]).is_err());
     }
 }
