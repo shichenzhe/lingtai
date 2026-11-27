@@ -720,11 +720,31 @@ impl PgStore {
                 .acquire()
                 .await
                 .context("acquire serve guard connection (M20)")?;
-            let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            // M61（R-M61-1）：短窗口重试——半开连接残留（测试进程被杀后
+            // colima 代理断开延迟，守卫锁滞留秒级自灭型）在容忍窗口内被
+            // 吸收；R-M20-2 细化 = 「不无限等不自旋」保留：真双调度器
+            // 冲突在窗口耗尽后仍得同样明确的诊断。窗口缺省 2000ms（4 次
+            // 尝试、间隔 window/3），env 注入仅供测试快跑。
+            let window_ms = std::env::var("LINGTAI_TEST_GUARD_RETRY_WINDOW_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(2000);
+            let interval = std::time::Duration::from_millis(window_ms / 3);
+            let mut attempts: u32 = 1;
+            let mut locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
                 .bind(SERVE_GUARD_ADVISORY_KEY)
                 .fetch_one(&mut *guard)
                 .await
                 .context("pg_try_advisory_lock 执行失败（M20 serve 守卫）")?;
+            while !locked && attempts < 4 {
+                tokio::time::sleep(interval).await;
+                attempts += 1;
+                locked = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+                    .bind(SERVE_GUARD_ADVISORY_KEY)
+                    .fetch_one(&mut *guard)
+                    .await
+                    .context("pg_try_advisory_lock 执行失败（M20 serve 守卫）")?;
+            }
             if !locked {
                 // 持锁方诊断（best-effort）：pg_stat_activity 可见性受角色权限
                 // 限制，取不到不影响主错误文案（明确报错铁则优先）。
@@ -766,7 +786,8 @@ impl PgStore {
                      session advisory lock {SERVE_GUARD_ADVISORY_KEY:#x} 被占——另一\
                      调度器持有者（server.role = all/worker）已持有此库；api 副本\
                      不持锁可并存（server.role = \"api\"），如确需多调度器实例，\
-                     请各自使用独立 PG 库{diag}（R-M20-2：明确报错，不重试不自旋）"
+                     请各自使用独立 PG 库{diag}（M61：{window_ms}ms 窗口内已重试\
+                     {attempts} 次仍被占；R-M20-2：明确报错，不无限等不自旋）"
                 );
             }
             Some(Arc::new(tokio::sync::Mutex::new(guard)))
@@ -6195,9 +6216,12 @@ mod dual_tests {
     /// `lingtai-pg17-all` @15436 的 lingtai_test 库，
     /// `LINGTAI_TEST_PGSEARCH_DSN` skip-if-missing 门）。
     struct Harness {
-        cases: Vec<(&'static str, Arc<dyn StoreBackend>)>,
-        _pg_guard: Option<tokio::sync::MutexGuard<'static, ()>>,
         _dir: tempfile::TempDir,
+        _pg_guard: Option<tokio::sync::MutexGuard<'static, ()>>,
+        // M61（R-M61-2）：cases 声明在 guard 之后 = drop 逆序中 **池先于
+        // guard 释放**——半开连接滞留窗口（colima 转发断开延迟）结构上
+        // 被推到 guard 释放之后，下一用例取锁时旧池连接已先行关闭。
+        cases: Vec<(&'static str, Arc<dyn StoreBackend>)>,
     }
 
     async fn harness() -> Harness {
@@ -13750,6 +13774,89 @@ mod dual_tests {
             .await
             .unwrap()
             .unwrap_or_default()
+    }
+
+    /// M61（R-M61-1）：守卫获取短窗口重试——半开连接残留（测试进程被杀
+    /// 后 colima 代理断开延迟，守卫锁滞留秒级自灭型）在容忍窗口内被
+    /// 吸收；真双调度器冲突仍得明确报错（R-M20-2 细化：不无限等不自旋
+    /// 保留——窗口缺省 2000ms，env `LINGTAI_TEST_GUARD_RETRY_WINDOW_MS`
+    /// 注入仅供测试快跑）。瞬态臂：独立连接持锁 800ms 后释放，connect
+    /// 应在窗口内成功（红态 = 既有实现立即 bail）。
+    #[tokio::test]
+    async fn pg_guard_retry_window_absorbs_transient_holder() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，守卫重试瞬态臂跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let holder = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&dsn)
+            .await
+            .unwrap();
+        // 阻塞式 session 锁（连接绑定），800ms 后显式释放 + 池关闭
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(SERVE_GUARD_ADVISORY_KEY)
+            .execute(&holder)
+            .await
+            .unwrap();
+        let h2 = holder.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(SERVE_GUARD_ADVISORY_KEY)
+                .execute(&h2)
+                .await;
+            h2.close().await;
+        });
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy).await;
+        assert!(
+            s.is_ok(),
+            "瞬态持锁（800ms 自灭型）应在重试窗口内被吸收，实际：{:?}",
+            s.err()
+        );
+    }
+
+    /// M61（R-M61-1）超窗臂：窗口注入 400ms、持锁 1.5s（真冲突形态）→
+    /// connect 仍 fail-fast 明确报错，文案含持锁诊断与重试注记。
+    #[tokio::test]
+    async fn pg_guard_retry_window_exhausted_still_fails_fast() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，守卫重试超窗臂跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        // edition 2024 起 set_var/remove_var 为 unsafe：set/remove 都在
+        // PG_GUARD 临界区内（瞬态臂缺省窗口读不受泄漏——并行臂取锁时
+        // env 已清理），无并发 env 竞态。
+        unsafe { std::env::set_var("LINGTAI_TEST_GUARD_RETRY_WINDOW_MS", "400") };
+        let holder = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&dsn)
+            .await
+            .unwrap();
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(SERVE_GUARD_ADVISORY_KEY)
+            .execute(&holder)
+            .await
+            .unwrap();
+        let h2 = holder.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(SERVE_GUARD_ADVISORY_KEY)
+                .execute(&h2)
+                .await;
+            h2.close().await;
+        });
+        let err = match PgStore::connect(&dsn, 2, Bm25Backend::Tantivy).await {
+            Err(e) => e,
+            Ok(_) => panic!("超窗持锁应仍 fail-fast 报错"),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("被占"), "文案含既有明确诊断：{msg}");
+        assert!(msg.contains("已重试"), "文案含 M61 窗口耗尽重试注记：{msg}");
+        unsafe { std::env::remove_var("LINGTAI_TEST_GUARD_RETRY_WINDOW_MS") };
     }
 
     /// M25 ①正常态：1s 周期跑三拍（tokio interval 首拍立即）零回调零
