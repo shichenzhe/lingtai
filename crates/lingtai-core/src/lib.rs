@@ -87,8 +87,12 @@ fn rewriter_sys_prompt(now: &str) -> String {
 /// 大小写敏感、恰一竖线、各段 RFC3339 带时区；任何不合形态或倒挂 →
 /// None（fail-open：弃时间档，关键词照用，检索不因时间解析失败而
 /// 失败——与 M17 改写失败回落同哲学）。`TIME:-` 与失败同形（None）。
+/// R1 修复（I-1，spec §2「多于两行 → 只取前两行」）：次行之后的
+/// 啰嗦内容忽略——行中换行 trim 剥不掉，整串解析会让第三行并进段值
+/// 而静默弃档，故取首个子行（`lines()` 兼容 `\r\n`）。
 fn parse_rewrite_time(line: &str) -> Option<crate::backend::TimeRange> {
     let rest = line.trim().strip_prefix("TIME:")?;
+    let rest = rest.lines().next().unwrap_or("");
     if rest == "-" {
         return None;
     }
@@ -1452,10 +1456,14 @@ impl Lingtai {
     /// ——单次快照，消 explain 标记与执行分两次读槽位的 TOCTOU）；在场
     /// 则调 LLM——产物按首个换行拆两行：首行关键词（[`clean_rewrite`]
     /// 清洗，None 回落原查询）、次行时间协议（[`parse_rewrite_time`]，
-    /// 缺席/形态不符/`TIME:-` → None）。调用失败整体回落
-    /// `(q.to_string(), None)`（检索永不因改写失败而失败，仍返回
-    /// `Some`：改写已发生，带外如实呈现回落串）。max_tokens 64→96
-    /// （M60：时间行占额）；now 锚取服务器本地时区（R-M60-5）。
+    /// 缺席/形态不符/`TIME:-` → None）。R1 修复（I-2，spec §2「首行
+    /// 缺失（LLM 只回了时间行）→ 关键词回落原查询」）：首行即 `TIME:`
+    /// 行时，`TIME:` 原串 clean_rewrite 清不掉，直进会污染 BM25 查询且
+    /// 时间档丢失——关键词回落原查询、首行自身作时间行解析（其后的
+    /// 啰嗦行忽略）。调用失败整体回落 `(q.to_string(), None)`（检索
+    /// 永不因改写失败而失败，仍返回 `Some`：改写已发生，带外如实呈现
+    /// 回落串）。max_tokens 64→96（M60：时间行占额）；now 锚取服务器
+    /// 本地时区（R-M60-5）。
     async fn rewrite_for_bm25(
         &self,
         q: &str,
@@ -1471,8 +1479,19 @@ impl Lingtai {
                     Some((f, rest)) => (f, Some(rest)),
                     None => (raw.as_str(), None),
                 };
-                let kw = clean_rewrite(first).unwrap_or_else(|| q.to_string());
-                let time = second.and_then(parse_rewrite_time);
+                // R1（I-2）：首行即时间行（无关键词行）——判定口径与
+                // [`parse_rewrite_time`] 的 trim+前缀一致
+                let time_first = first.trim().starts_with("TIME:");
+                let kw = if time_first {
+                    q.to_string()
+                } else {
+                    clean_rewrite(first).unwrap_or_else(|| q.to_string())
+                };
+                let time = if time_first {
+                    parse_rewrite_time(first)
+                } else {
+                    second.and_then(parse_rewrite_time)
+                };
                 Some((kw, time))
             }
             Err(e) => {
@@ -3363,7 +3382,8 @@ mod tests {
     // ---- M60：改写次行协议解析（R-M60-1/2）----
 
     /// `TIME:` 协议矩阵：合法双界/显式无时间意图/单界空段×2/前缀不符
-    /// （大小写敏感）/缺竖线/段非法透传拒/倒挂拒/两段皆空弃档。
+    /// （大小写敏感）/缺竖线/段非法透传拒/倒挂拒/两段皆空弃档/
+    /// R1 补——次行后拖第三行（多行容错，段值不被污染）。
     #[test]
     fn parse_rewrite_time_protocol_matrix() {
         use super::parse_rewrite_time;
@@ -3388,6 +3408,16 @@ mod tests {
         assert!(parse_rewrite_time("TIME:2026-11-23T00:00:00Z|2026-11-16T00:00:00Z").is_none());
         // 两段皆空 → None（等价弃档）
         assert!(parse_rewrite_time("TIME:|").is_none());
+        // R1（I-1，spec §2「多于两行 → 只取前两行」）：次行后拖第三行 →
+        // 仍解析成功且段值不被第三行污染（啰嗦容错）
+        let r = parse_rewrite_time(
+            "TIME:2026-11-16T00:00:00Z|2026-11-23T00:00:00Z\n（附言：以上为换算结果，供参考）",
+        )
+        .expect("次行后的啰嗦行应被忽略");
+        assert_eq!(r.since.as_deref(), Some("2026-11-16T00:00:00.000000000Z"));
+        assert_eq!(r.until.as_deref(), Some("2026-11-23T00:00:00.000000000Z"));
+        // `TIME:-` 后拖行同口径：取首子行 → 无时间意图
+        assert!(parse_rewrite_time("TIME:-\n（附言）").is_none());
     }
 
     /// 双产物 system prompt：首行语义指令与 M17 常量逐字保留（只追加
@@ -3516,6 +3546,47 @@ mod tests {
         );
         assert_eq!(out.rewritten_query.as_deref(), Some("关键词"));
         assert!(out.rewritten_time.is_none(), "无次行 → 带外 None");
+    }
+
+    /// R1 修复（I-2，spec §2「首行缺失（LLM 只回了时间行）→ 关键词
+    /// 回落原查询」）：产物只有单行 `TIME:`（无关键词行）→ 关键词回落
+    /// 原查询（`TIME:` 原串不得污染 BM25 查询）+ 时间档照常生效过滤。
+    #[tokio::test]
+    async fn rewrite_time_single_time_line_falls_back_to_original_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let old = lt.add(nm("部署 记录 甲档旧稿")).await.unwrap();
+        let new = lt.add(nm("部署 记录 乙档新稿")).await.unwrap();
+        assert!(old.created_at < new.created_at);
+        let until = (chrono::DateTime::parse_from_rfc3339(&new.created_at).unwrap()
+            + chrono::TimeDelta::hours(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let server = wiremock::MockServer::start().await;
+        // 单行产物：只有时间行，无关键词行
+        rewrite_mock_dynamic(&server, format!("TIME:{}|{}", new.created_at, until)).await;
+        lt.set_query_rewriter(Some(rewriter_for(&server.uri())));
+        let out = lt
+            .hybrid_search_explain("部署 记录", &MemFilter::default(), None, 10)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = out.hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![new.id.as_str()],
+            "关键词回落原查询（两篇均可命中）+ 时间窗滤旧：{ids:?}"
+        );
+        // 回落串 = 原查询逐字（修复前会是 "TIME:…" 原串污染）
+        assert_eq!(
+            out.rewritten_query.as_deref(),
+            Some("部署 记录"),
+            "首行缺失 → 关键词回落原查询，不得是 TIME: 原串"
+        );
+        let t = out
+            .rewritten_time
+            .as_ref()
+            .expect("单行 TIME: 产物 → 时间档仍解析生效");
+        assert_eq!(t.since.as_deref(), Some(new.created_at.as_str()));
+        assert_eq!(t.until.as_deref(), Some(until.as_str()));
     }
 }
 
