@@ -44,7 +44,7 @@
   - events：`actor = 'human:<u>'` 的行 → `actor = 'human:purged:<sha256(u)[..8]>'`；**payload 白名单改写**：`user.*` 族（created/token_reset/disabled/enabled/deleted/role_changed/token_revoked/token_issued/ldap_login）payload 的 `username` 键值同改（值 = 同款 hash 形态）；`machine label` 等其余键与其余 kind（`memory.*`/`memories.*`）payload **不动**（memory_id/signal 等已是不可关联 ID）
   - 幸存记忆版本链：`memory_versions.actor = 'human:<u>'` 且所属记忆**未被删**（共享 scope）→ 同款匿名化
   - 匿名化映射在同一事务内生效，hash 形态幂等（已是 purged 形态不重算）
-- **tombstone**：`user.purged` 事件（actor = 操作超管 `human:<admin>`，payload `{scope, counts: {memories, versions, vectors, edges, entities, entity_relations, transcripts, handoffs, events_anonymized, surviving_versions_anonymized}, at}`）——「抹除发生过」的自证（GDPR 处理记录）。
+- **tombstone**：`user.purged` 事件（actor = 操作超管 `human:<admin>`，payload `{scope, counts: {memories, versions, vectors, edges, entities, entity_relations, transcripts, handoffs, events_anonymized, surviving_versions_anonymized}, username_purged}`）——「抹除发生过」的自证（GDPR 处理记录）。〔勘误 2026-11-27：原 payload 含 `at` 键——时间以事件行 `at` 列为准（与全部 events 行同位），payload 不重复冗余键；username_purged 值为完整 `human:purged:<sha8>` 形态。〕
 - **响应**：200 + 同款 counts JSON（操作者即时可见）。
 
 ## 3. 指针悬空与既有容忍（边界记录）
