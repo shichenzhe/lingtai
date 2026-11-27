@@ -129,7 +129,7 @@ fn main() -> anyhow::Result<()> {
             dry_run,
             cli.config.as_deref(),
         )?,
-        // M58：他牌记忆/rules 导入（五格式 + auto 嗅探 → upsert-by-source
+        // M59：他牌记忆/rules 导入（五格式 + auto 嗅探 → upsert-by-source
         // 直 active；T3 入库编排）
         Command::Import {
             format,

@@ -1059,9 +1059,9 @@ async fn login_ttl_full_chain_e2e() {
     assert_eq!(r.status().as_u16(), 401, "过期后同 token 应 401");
 }
 
-// ---- M58（Task 3）：`lingtai import` 他牌记忆导入全链 e2e ----
+// ---- M59（Task 3）：`lingtai import` 他牌记忆导入全链 e2e ----
 
-/// M58 e2e 辅助：进程内真 serve（sqlite tempdir，无鉴权态）于 127.0.0.1:0，
+/// M59 e2e 辅助：进程内真 serve（sqlite tempdir，无鉴权态）于 127.0.0.1:0，
 /// 返回 (Lingtai 句柄, 根地址, 数据目录)。CLI 是纯远程消费方——子进程只经
 /// REST 落库；数据目录由测试持有（M50/M54 同款）。
 async fn import_spawn_serve() -> (std::sync::Arc<Lingtai>, String, tempfile::TempDir) {
@@ -1089,7 +1089,7 @@ async fn import_spawn_serve() -> (std::sync::Arc<Lingtai>, String, tempfile::Tem
     (lt, format!("http://{addr}"), data)
 }
 
-/// M58 e2e 辅助：真 CLI 子进程跑 `lingtai import`，断言退出码 0 并返回
+/// M59 e2e 辅助：真 CLI 子进程跑 `lingtai import`，断言退出码 0 并返回
 /// (stdout, stderr)。
 async fn import_cli(base: &str, args: &[&str]) -> (String, String) {
     let mut argv = vec!["import"];
@@ -1113,7 +1113,7 @@ async fn import_cli(base: &str, args: &[&str]) -> (String, String) {
     (stdout, stderr)
 }
 
-/// M58 混合 fixture（六文件九条）：mirror / cursor-rules(.mdc) / windsurf /
+/// M59 混合 fixture（六文件九条）：mirror / cursor-rules(.mdc) / windsurf /
 /// clinerules 多 `##` 条 / clinerules 无 `##` 单条 / agents-md（含项目节
 /// 与来源尾注）。
 fn import_mixed_dir() -> tempfile::TempDir {
@@ -1165,7 +1165,7 @@ fn import_mixed_dir() -> tempfile::TempDir {
     dir
 }
 
-/// M58（Task 3）全链：mixed 目录导入 → 检索命中且字段正确（scope/type/
+/// M59（Task 3）全链：mixed 目录导入 → 检索命中且字段正确（scope/type/
 /// tags/source 键 `import:` 前缀）→ **重跑全 unchanged** → `--dry-run`
 /// 零落库（前后 count 不变）。
 #[tokio::test]
@@ -1191,7 +1191,7 @@ async fn import_mixed_dir_roundtrip_e2e() {
         "库内应恰九条（直 active）"
     );
 
-    // source 键形态逐条（R-M58-4：import:<fmt>:<rel>#<n>，跨文件唯一）
+    // source 键形态逐条（R-M59-4：import:<fmt>:<rel>#<n>，跨文件唯一）
     for key in [
         "import:mirror:mirror.md#0",
         "import:cursor-rules:.cursor/rules/rust.mdc#0",
@@ -1227,7 +1227,7 @@ async fn import_mixed_dir_roundtrip_e2e() {
     assert_eq!(
         m.status,
         MemoryStatus::Active,
-        "upsert 直 active（R-M58-3）"
+        "upsert 直 active（R-M59-3）"
     );
     assert!((m.confidence - 0.6).abs() < 1e-9, "confidence 0.6");
 
@@ -1338,7 +1338,7 @@ async fn import_mixed_dir_roundtrip_e2e() {
     );
 }
 
-/// M58（Task 3）：`--type`/`--scope` 显式覆盖（覆盖含解析值——新 source
+/// M59（Task 3）：`--type`/`--scope` 显式覆盖（覆盖含解析值——新 source
 /// 键上生效）+ `--limit` 截断（超出计 skipped）。
 #[tokio::test]
 async fn import_overrides_and_limit_e2e() {

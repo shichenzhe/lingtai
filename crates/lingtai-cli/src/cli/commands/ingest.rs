@@ -1,4 +1,4 @@
-//! ingest 子命令（R-M58-1 前身 `import`；spec §6，多 Agent 采集）：Agent
+//! ingest 子命令（R-M59-1 前身 `import`；spec §6，多 Agent 采集）：Agent
 //! session 历史导入一等命令。CLI 是远程消费方——REST 调 serve 的
 //! `POST /api/capture`
 //! （kind=transcript，payload 带 `at` 时间保真），绝不直连 Store（铁则同

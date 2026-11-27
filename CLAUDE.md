@@ -49,7 +49,7 @@ scripts/accept-m3.sh                           # 唯一活跃验收：PG serve �
 | `lingtai-dream` | L2 离线提炼十 pass：encode（transcripts→episodic，内挂 audit_write 矛盾钩子 M43）/ audit（矛盾审计）/ upgrade / merge / profile / decay / link（记忆边）/ entity（M47 实体三元组抽取 + M57 二期三级判同：canonical/别名精确 → 保守 LLM 判同 same 落别名表 v18、canonical 名永不改）/ promote（M44：personal→project 晋升 / project→team 泛化） |
 | `lingtai-mcp` | MCP 工具八件套 mem_search / mem_get / mem_add / mem_capture / mem_source / mem_edit / mem_deprecate / mem_feedback（mem_edit/mem_deprecate M51 过门禁提案：agent 只产提案，人批经既有 status 面单事务 apply；mem_feedback M52 检索反馈信号：signal 二元 adopted/rejected 落 events additive）；direct（serve 进程内直调 core）与 rest（local 网关转发）两形态同 schema；mem_search 返回 M47 起为包络 `{"hits", "graph_hits"?}`（R-M47-6 breaking，graph_hits 为实体图谱独立上下文块） |
 | `lingtai-serve` | axum：REST `/api` + MCP `/mcp` + Web UI（零 JS）+ 备份 + dream/ingest 调度 + auth（四形态：无鉴权 / bootstrap token / 多用户 users 表 / LDAP 登录〔M50，login 管道三面共用 + 多 token v16 + 按 login 可选 TTL v17（M54）〕）+ governance |
-| `lingtai-cli` | 二进制 `lingtai`：serve / local / save / search / get / index / export / gen / embed / watch / ingest / import / pull / eval / login / config / doctor / install / uninstall（19 子命令；`ingest`=多 Agent 会话采集、`import`=他牌记忆/rules 导入——M58 起两命令分工） |
+| `lingtai-cli` | 二进制 `lingtai`：serve / local / save / search / get / index / export / gen / embed / watch / ingest / import / pull / eval / login / config / doctor / install / uninstall（19 子命令；`ingest`=多 Agent 会话采集、`import`=他牌记忆/rules 导入——M59 起两命令分工） |
 | `lingtai-ingest` | 多 Agent 会话采集适配层（`adapters/`：claude-code / pi / opencode / codex / gemini-cli / cursor / trae 等），切段/脱敏/时间保真公共层 |
 
 ### 关键结构决策

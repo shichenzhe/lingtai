@@ -1,4 +1,4 @@
-//! M58 Task 2：`lingtai import` 的格式解析器族（纯解析无网络——入库
+//! M59 Task 2：`lingtai import` 的格式解析器族（纯解析无网络——入库
 //! 编排归 `commands/import_mem/mod.rs` 的 Task 3）。
 //!
 //! 五格式（spec §2）+ auto 嗅探（spec §1 嗅探序，逐文件独立判定）：
@@ -8,7 +8,7 @@
 //!   `globs`→tags；globs 逗号/空格分隔串或数组两形都吃）；
 //! - **windsurf**：`.windsurf/rules/*.md`（frontmatter `trigger`/
 //!   `description`→tags）；
-//! - **clinerules/自由 md**：按 `## ` 拆条（R-M58-2），`### ` 归并不拆，
+//! - **clinerules/自由 md**：按 `## ` 拆条（R-M59-2），`### ` 归并不拆，
 //!   无 `## ` 整文件一条（title=文件名 stem）；
 //! - **agents-md**：自家 gen 产物往返——头部 `> scope: <s>｜共 N 条` 行
 //!   → scope 缺省；`## 规则（semantic）`/`## 流程（procedural）`/项目节
@@ -17,11 +17,11 @@
 //!   `> 来源: <ULID>` 尾注行剥离记 extra_sources；L0 摘要节与交接单节
 //!   跳过。
 //!
-//! 全族公共尾步（R-M58-6）：body、title 与 tags 过 [`Redactor`] 十条凭据正则
+//! 全族公共尾步（R-M59-6）：body、title 与 tags 过 [`Redactor`] 十条凭据正则
 //! （他牌文件可能含 secret）；mtime 与 source 键构造（`import:<fmt>:<rel>
-//! #<n>`，R-M58-4）归 T3 编排层。
+//! #<n>`，R-M59-4）归 T3 编排层。
 //!
-//! frontmatter 为手写简易解析（R-M58-5 零新依赖）：行级 `key: value`，
+//! frontmatter 为手写简易解析（R-M59-5 零新依赖）：行级 `key: value`，
 //! 支持引号串剥离与 JSON 数组形（serde_json——crate 既有依赖，非新增）；
 //! 嵌套/多行 YAML 不支持，遇不支持形跳过该键不炸（边界）。
 
@@ -52,7 +52,7 @@ pub enum Format {
 }
 
 /// 解析产物：一条待导入记忆（T3 编排消费）。`mtime` 与 source 键不在
-/// 解析层构造——归 T3（R-M58-3/4）；body/title 已过 Redactor（R-M58-6）。
+/// 解析层构造——归 T3（R-M59-3/4）；body/title 已过 Redactor（R-M59-6）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedEntry {
     /// 标题（mirror=frontmatter `title`/首 `# `；cursor/windsurf=首 `# ` 或
@@ -113,7 +113,7 @@ pub fn sniff(path: &Path, content: &str) -> Format {
 }
 
 /// 读文件 + 按格式分派解析（Auto 先嗅探）；全族公共尾步 = body/title/tags
-/// 过 [`Redactor`]（R-M58-6——他牌文件可能含 secret；title/tags 同过是
+/// 过 [`Redactor`]（R-M59-6——他牌文件可能含 secret；title/tags 同过是
 /// 纵深：标题来自 heading/description、tags 来自 frontmatter，同可能夹带
 /// 凭据）。mtime 不在此层（T3）。
 pub fn parse_file(path: &Path, fmt: Format) -> Result<Vec<ParsedEntry>> {
@@ -162,7 +162,7 @@ pub fn fmt_key_name(f: Format) -> &'static str {
     }
 }
 
-// ---- frontmatter 简易解析（R-M58-5） ----
+// ---- frontmatter 简易解析（R-M59-5） ----
 
 /// frontmatter 值：标量（引号已剥离）或字符串列表（JSON 数组形）。
 #[derive(Debug, Clone, PartialEq)]
@@ -215,7 +215,7 @@ fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
     (None, content)
 }
 
-/// 行级 `key: value` 简易解析（R-M58-5）：
+/// 行级 `key: value` 简易解析（R-M59-5）：
 /// - 值支持裸标量 / 引号串（单双引号剥离，不处理转义）/ JSON 数组形
 ///   （serde_json 解析 `Vec<String>`——crate 既有依赖）；
 /// - 缩进行（嵌套 YAML）/ 无 `:` 分隔符行 / 空值 / 数组解析失败 →
@@ -377,7 +377,7 @@ fn parse_windsurf(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
     }])
 }
 
-/// clinerules/自由 md（R-M58-2）：按 `## ` 拆条（title=标题文本、
+/// clinerules/自由 md（R-M59-2）：按 `## ` 拆条（title=标题文本、
 /// body=节内容含下属 `###`）；无 `##` 整文件一条（title=文件名 stem）；
 /// frontmatter 若有则其 tags 并入每条。首个 `## ` 之前的前言丢弃（拆条
 /// 语义面=各 `## ` 节——边界记录）。
@@ -753,7 +753,7 @@ globs: [\"**/*.rs\", \"Cargo.toml\"]\n---\n\n# Rust 约定\n\n正文\n";
         let es = parse_clinerules(Path::new("CLAUDE.md"), md).unwrap();
         assert_eq!(es.len(), 2);
         assert_eq!(es[0].title, "构建规范");
-        // `### ` 归并进节（不单独拆，R-M58-2）
+        // `### ` 归并进节（不单独拆，R-M59-2）
         assert_eq!(es[0].body, "构建正文。\n\n### 子节甲\n\n子节正文。");
         assert_eq!(es[1].title, "测试规范");
         assert_eq!(es[1].body, "测试正文。");
@@ -902,7 +902,7 @@ L0 摘要（跳过）。
         );
     }
 
-    // ---- frontmatter 简易解析边界（R-M58-5） ----
+    // ---- frontmatter 简易解析边界（R-M59-5） ----
 
     #[test]
     fn frontmatter_scalar_quoted_array_and_unsupported_forms() {
@@ -968,7 +968,7 @@ no_colon_line\n";
         assert_eq!(fm_str(&parse_frontmatter(fm_raw), "键07"), Some("中文值"));
     }
 
-    /// Important-2：frontmatter tags 与 body/title 同过 Redactor（R-M58-6
+    /// Important-2：frontmatter tags 与 body/title 同过 Redactor（R-M59-6
     /// 纵深——他牌文件的 tags 同可能夹凭据）。
     #[test]
     fn parse_file_redacts_frontmatter_tags() {
@@ -987,7 +987,7 @@ no_colon_line\n";
     #[test]
     fn parse_file_sniffs_auto_and_redacts_secrets() {
         let dir = tempfile::tempdir().unwrap();
-        // 自由 md 形：`## ` 标题与正文都带 sk- 凭据（R-M58-6：body 与
+        // 自由 md 形：`## ` 标题与正文都带 sk- 凭据（R-M59-6：body 与
         // title 都过 Redactor）
         let md = "## 部署密钥 sk-1234567890abcdef1234\n\n正文含 sk-9876543210abcdef9876。\n";
         let p = dir.path().join("rule.md");
