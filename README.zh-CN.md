@@ -9,7 +9,8 @@
 ## 特性
 
 - **交接通道**：跨用户 / 跨机 / 跨 Agent 的会话交接单——自包含 bundle + 可下钻会话原文 + gen 注入
-- **实体图谱**：dream 从记忆抽「实体-谓词-实体」三元组图，检索结果附 `graph_hits` 独立上下文块
+- **实体图谱 + 消歧**：dream 从记忆抽「实体-谓词-实体」三元组图，三级判同（canonical/别名精确命中 → 一次保守批量 LLM 判同——same 落别名、canonical 名永不改）；检索结果附 `graph_hits` 独立上下文块（候选名集 = canonical ∪ 别名）
+- **as-of 读**：`GET /api/memories/{id}?at=<RFC3339>` 回 T 时刻的行形态，版本链快照直取重建（additive `as_of`/`as_of_version` 双键、quiet 读——M57）
 - **多 Agent 采集**：10 家 Agent 会话原始数据导入（+ 2 stub），切段 / 脱敏 / 时间保真公共层
 - **LDAP 登录 + 多 token**：企业 LDAP/AD 认证——REST / UI 表单 / CLI `lingtai login` 三面自助接入、JIT 建号；一机一枚 token，可单枚吊销（v16 `user_tokens`）
 - **Agent 自编辑（过门禁提案）**：agent 经 `mem_edit` / `mem_deprecate` 产编辑/废弃提案（M51）——提案恒落 pending 人审，批准经既有审核面单事务生效

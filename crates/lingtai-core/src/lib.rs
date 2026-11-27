@@ -1088,7 +1088,9 @@ impl Lingtai {
     ///    = store 主键确定性序。
     ///
     /// 空 token / 无命中实体 / 无关系 → 空集（合法空态，不出键）。
-    /// 存储/查询失败原样上抛（fail-closed，不静默吞错降级）。
+    /// 存储/查询失败原样上抛（fail-closed，不静默吞错降级）；唯一例外是
+    /// 第 2 步的别名拉取——M57 A-1 裁定 fail-open（失败只丢扩展候选、
+    /// 不丢搜索主路，纯 canonical 形态照常返回）。
     pub async fn search_graph_hits(
         &self,
         q: &str,
