@@ -612,6 +612,31 @@ pub struct TokenRecord {
     pub expires_at: Option<String>,
 }
 
+/// `webhooks` 行（M64，spec 2026-11-27，v19 表）——事件外发订阅。与
+/// [`UserRecord`] 的「hash 不出门」不同口径：`secret` 是**须送达接收方**
+/// 的 HMAC 共享密钥（哈希即无法投递），故明文随行——脱敏边界在 serve
+/// 管理面（列表只回尾 4 位）；`kinds` 为订阅过滤（空 = 全部；条目支持
+/// `prefix.*` 通配，匹配在 serve 投递面）。`last_delivered_id` 是投递
+/// 游标（拉取游标调度器 R-M64-1：create 时 = 当时最大 event id，新订阅
+/// 从创建时刻起不回放历史）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookRecord {
+    /// 行 id（ULID）。
+    pub id: String,
+    /// 接收端点（http/https；校验在 serve 写入面收口）。
+    pub url: String,
+    /// HMAC-SHA256 签名密钥（明文行存，R-M64-4）。
+    pub secret: String,
+    /// 订阅过滤（空 = 全部；`prefix.*` 通配）。
+    pub kinds: Vec<String>,
+    /// 启用态（false = 调度器跳过，行保留）。
+    pub enabled: bool,
+    /// 投递游标（最后成功投递的 event id；空串 = 尚无投递）。
+    pub last_delivered_id: String,
+    /// RFC3339 创建时间。
+    pub created_at: String,
+}
+
 /// M14 替换三态（spec §12.10-1，R-M14-1）：同 (machine, session_id)
 /// 重捕获时新旧行内容的纯字节判定，无启发式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1901,6 +1926,46 @@ pub trait StoreBackend: Send + Sync {
     /// 定域（不可跨用户吊销他人令牌）；返回删除行数（幂等：行不存在再删
     /// = 0，REST 204 对称 teams DELETE 先例）。
     async fn revoke_token(&self, username: &str, id: i64) -> anyhow::Result<u64>;
+
+    // ---- M64：webhooks 订阅表（spec 2026-11-27，v19）——事件外发 ----
+
+    /// 建订阅：游标初值 = 当时最大 event id（无历史 = 空串）——新订阅从
+    /// 创建时刻起，不回放历史（R-M64-1）。url/kinds/secret 校验在 serve
+    /// 写入面收口（API 是唯一写者）；返回完整行。
+    async fn create_webhook(
+        &self,
+        url: &str,
+        secret: &str,
+        kinds: &[String],
+    ) -> anyhow::Result<WebhookRecord>;
+
+    /// 全部订阅按 id 升序（确定性，两后端同形；含 disabled——管理面
+    /// 要显示全量，调度器自行过滤 enabled）。
+    async fn list_webhooks(&self) -> anyhow::Result<Vec<WebhookRecord>>;
+
+    /// 部分更新（None 字段不动）：url / kinds / enabled；返回更新后完整
+    /// 行；行不存在 → `None`（REST 404 由调用方映射）。
+    async fn update_webhook(
+        &self,
+        id: &str,
+        url: Option<&str>,
+        kinds: Option<&[String]>,
+        enabled: Option<bool>,
+    ) -> anyhow::Result<Option<WebhookRecord>>;
+
+    /// 删订阅：返回是否删除（false = 行不存在，REST 404）。游标与
+    /// attempts kv 残留无害（键含 sub id，订阅已删即永不触达）。
+    async fn delete_webhook(&self, id: &str) -> anyhow::Result<bool>;
+
+    /// 推进投递游标（调度器批末一次调用——最后成功投递的 event id）。
+    /// 行不存在（并发删除）→ `Ok(())` 静默（订阅已删，投递面随下轮
+    /// list_webhooks 收敛）。
+    async fn set_webhook_cursor(&self, id: &str, last_delivered_id: &str) -> anyhow::Result<()>;
+
+    /// 游标增量读事件（投递面）：`id > after_id ORDER BY id ASC LIMIT n`
+    /// ——ULID 时间有序走 PK 索引免新索引；`after_id` 空串 = 从头（游标
+    /// 初值非空的常态订阅不会走到；空库新建即空串起步）。
+    async fn list_events_since(&self, after_id: &str, limit: u32) -> anyhow::Result<Vec<Event>>;
 
     /// 吊销用户全部令牌（M50）：返回删除行数（无令牌/用户不存在 → 0，
     /// 空集语义；reset_user_token 内部复用）。
