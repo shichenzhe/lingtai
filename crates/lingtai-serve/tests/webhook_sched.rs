@@ -673,3 +673,40 @@ async fn reenabled_subscription_counts_dead_fresh() {
         "webhook.disabled 恰一条（首轮禁用）"
     );
 }
+
+/// M69 终审 M-1：next 键**值损坏**（非数字）→ 回退立即重试（保守向：
+/// 宁可早试不卡投递）——终审指出的零覆盖路径，此处锁行为。
+#[tokio::test]
+async fn backoff_kv_corrupt_value_falls_back_to_immediate_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = test_state(dir.path());
+    let lt = st.lt.clone();
+    let server = MockServer::start().await;
+    let (w, _pre) = anchored_sub(&lt, &server.uri()).await;
+    let e1 = append_event(&lt, 1).await;
+
+    // 人为写坏值（模拟 kv 损坏/旧版本残留非法值）——到期判定解析失败
+    // 应回退「立即试」而非卡投递
+    lt.store
+        .set_dream_state(&format!("webhook:next:{}:{}", w.id, e1), "bogus")
+        .await
+        .unwrap();
+
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    Mock::given(method("POST"))
+        .respond_with(Flaky(counter.clone(), 1)) // 首次 500 之后 200
+        .mount(&server)
+        .await;
+    let c = tick_cfg(5, 10, 3600, 3);
+    let client = no_proxy_client();
+    // t=100：坏值未拦截——立即投递（首投 500）后 next 写入合法值
+    tick(&st, &client, &c, 100).await.unwrap();
+    let reqs = || counter.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(reqs(), 1, "坏值回退立即试——恰一次外发");
+    // t=105：合法 next=110 未到期 → 不重试（反证首投未被坏值卡死/跳过）
+    tick(&st, &client, &c, 105).await.unwrap();
+    assert_eq!(reqs(), 1, "合法 next 生效——退避节奏恢复正常");
+    // t=110：到期重试成功
+    tick(&st, &client, &c, 110).await.unwrap();
+    assert_eq!(reqs(), 2, "到期重试");
+}
