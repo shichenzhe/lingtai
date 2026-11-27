@@ -8751,9 +8751,17 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        // 游标推进 + list 回读
+        // 游标推进 + list 回读（定位式——行 id 随机尾部不依赖序）
         s.set_webhook_cursor(&w1.id, &e2).unwrap();
-        assert_eq!(s.list_webhooks().unwrap()[1].last_delivered_id, e2);
+        assert_eq!(
+            s.list_webhooks()
+                .unwrap()
+                .iter()
+                .find(|w| w.id == w1.id)
+                .unwrap()
+                .last_delivered_id,
+            e2
+        );
         // list_events_since：空 after 从头、ULID 升序、排他、limit
         let since = s.list_events_since("", 10).unwrap();
         assert_eq!(
