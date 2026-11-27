@@ -159,6 +159,8 @@
 
 ## 并行推进建议（2026-11-26 基准）
 
+> ⚠️ **撞号警示（2026-11-27）**：**M61 已被守卫锁重试线占用并合并 main（f7178eb）**——`m61-composite-filter`（T-2 复合过滤）开线在先但合并在后，按「先合并者保号」须**改号 M62**（先例 M58→M59：spec/裁决号/backlog 全链替换，见 `.superpowers/sdd/2026-11-27-lingtai-m59-import-memories/` 改号提交 2956b90）。开线前先查本文件回标防撞号。
+
 - **四线并行基准（2026-11-26，三线已完成）**：M50（LDAP/多 token，**已合并 main** 2026-11-26）‖ GAP-2（M51 自编辑，**已合并 main**）‖ GAP-3（M52 反馈信号，**已合并 main**）——剩 GAP-5（transcripts 检索）无共享面可立即开工。M50 已落 `users` 表迁移 v16，GAP-7 等 per-user 面项的前置已满足。
 - **SEC 节全部小项、与功能线正交可随时插入**：SEC-2/3/4 不动 schema 可即做；SEC-1 排 M50 后（`user_tokens` 同表两轮迁移）——**已全部落地 M54**（2026-11-26 领取并完成，分支 `m54-security-hardening`，四项落点见 SEC 节回标）。
 - **GAP-1（skill 产物化）单独一会话**：交叉面最大（gen/dream/记忆模型），先 brainstorming 裁定工件形态再排实现。
