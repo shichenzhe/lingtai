@@ -1,4 +1,4 @@
-# M61：复合过滤（T-2）——/api/search type/scope 多值 设计 spec
+# M62：复合过滤（T-2）——/api/search type/scope 多值 设计 spec
 
 - **日期**：2026-11-27
 - **领取**：T-2（backlog 第三梯队）；监督会话自领（M60 收口后续领）
@@ -6,16 +6,16 @@
 - **量级**：中小（core 三路过滤 Vec 化 + serve 参数解析 + 双后端等价矩阵）
 - **业界参照**：Mem0 V2 filters（嵌套 AND/OR 谓词树）——本期取其主用件（字段内多值 IN），完整树递延（YAGNI：灵台无真实嵌套树用例驱动）
 
-## §0 裁定表（R-M61-N）
+## §0 裁定表（R-M62-N）
 
 | # | 裁定 | 依据/成本 |
 |---|---|---|
-| R-M61-1 | **wire**：`type`/`scope` 查询参数值支持逗号分隔多值（`type=insight,fact`、`scope=team/a,org/*`）；单值形态零漂移；空段（`a,,b`）→ 400 严格式（沿 R-FU-2 空参数口径）；REST-only（MCP wire 零变化，沿 explain/since 先例） | additive 参数值形态扩展，无新参数名 |
-| R-M61-2 | **语义**：字段内多值 = OR（IN）；跨字段 = AND（现状不变）；scope 每段独立星语法（尾星前缀递归，段级 `ScopeSel::parse` 沿用） | 「复合过滤」的主用件 = 字段内组合；跨字段组合已由多参数并存承载 |
-| R-M61-3 | **ACL**：多 scope 每段判 reader，**任一段 denied 即 403**（可见集 = 授权段并集——未授权段不得进任何召回/过滤） | 安全语义保守向：混合授权+未授权段的请求整只拒绝，不静默裁剪段 |
-| R-M61-4 | **core**：`MemFilter.type_: Option<Vec<MemoryType>>`、`scope: Option<Vec<String>>`（两字段类型直改——诚实 IN 语义；全构造点编译器指路机械 vec 化）；`KnnFilter` 同步；tantivy collector / SQL（sqlite+pg）/ knn pre-filter 三路消费改 OR-of-list；dual_tests 补多值等价 case | 类型直改优于 additive 旁字段（旁字段两套语义并存更贵）；构造点全在 crate 内 |
-| R-M61-5 | **零漂移**：单值请求行为逐字节不变（vec![单值] 与旧单值同语义）；既有全部测试与验收脚本不改照绿；MCP mem_search 构造点 vec 化（wire 不变） | 缺省路径不触多值分支 |
-| R-M61-6 | **递延**：跨字段 OR / NOT / 嵌套谓词树（真需求出现时连同 MemFilter 语义一起全量重设计——届时 wire 形态走 `filter=` JSON 树） | 当前无用例；谓词树的 KNN pre-filter/双后端等价实现价大 |
+| R-M62-1 | **wire**：`type`/`scope` 查询参数值支持逗号分隔多值（`type=insight,fact`、`scope=team/a,org/*`）；单值形态零漂移；空段（`a,,b`）→ 400 严格式（沿 R-FU-2 空参数口径）；REST-only（MCP wire 零变化，沿 explain/since 先例） | additive 参数值形态扩展，无新参数名 |
+| R-M62-2 | **语义**：字段内多值 = OR（IN）；跨字段 = AND（现状不变）；scope 每段独立星语法（尾星前缀递归，段级 `ScopeSel::parse` 沿用） | 「复合过滤」的主用件 = 字段内组合；跨字段组合已由多参数并存承载 |
+| R-M62-3 | **ACL**：多 scope 每段判 reader，**任一段 denied 即 403**（可见集 = 授权段并集——未授权段不得进任何召回/过滤） | 安全语义保守向：混合授权+未授权段的请求整只拒绝，不静默裁剪段 |
+| R-M62-4 | **core**：`MemFilter.type_: Option<Vec<MemoryType>>`、`scope: Option<Vec<String>>`（两字段类型直改——诚实 IN 语义；全构造点编译器指路机械 vec 化）；`KnnFilter` 同步；tantivy collector / SQL（sqlite+pg）/ knn pre-filter 三路消费改 OR-of-list；dual_tests 补多值等价 case | 类型直改优于 additive 旁字段（旁字段两套语义并存更贵）；构造点全在 crate 内 |
+| R-M62-5 | **零漂移**：单值请求行为逐字节不变（vec![单值] 与旧单值同语义）；既有全部测试与验收脚本不改照绿；MCP mem_search 构造点 vec 化（wire 不变） | 缺省路径不触多值分支 |
+| R-M62-6 | **递延**：跨字段 OR / NOT / 嵌套谓词树（真需求出现时连同 MemFilter 语义一起全量重设计——届时 wire 形态走 `filter=` JSON 树） | 当前无用例；谓词树的 KNN pre-filter/双后端等价实现价大 |
 
 ## §1 问题
 
@@ -63,7 +63,7 @@
 
 ## §4 边界与不做
 
-- 跨字段 OR/NOT/嵌套树递延（R-M61-6）。
+- 跨字段 OR/NOT/嵌套树递延（R-M62-6）。
 - scope 值含逗号的场景：文档言明「逗号为分隔符，scope 名不得含逗号」（现状 scope 命名空间无逗号字符）。
 - MCP wire 零变化；time/status 面零变化；CLI/迁移零改动；计数零变化（路由 45/handler 54/CLI 19/MCP 8/表 17）。
 
@@ -73,5 +73,5 @@
 |---|---|
 | MemFilter 类型改动波及面（构造点 N 处） | 编译器指路机械 vec 化；构造点全在 crates 内（grep 确认无外部消费者） |
 | SQL IN 参数化遗漏致拼接 | 实现规约：全参数化占位符；审查点 |
-| scope 多段 ACL 语义误设（并集 vs 交集） | R-M61-3 保守向（任一 denied 即 403）+ ACL 单测锁 |
+| scope 多段 ACL 语义误设（并集 vs 交集） | R-M62-3 保守向（任一 denied 即 403）+ ACL 单测锁 |
 | 星段与精确段混合的 LIKE 构造 | 沿用现有前缀 LIKE 形态列表化（参数化 `LIKE ?` 每段一参） |
