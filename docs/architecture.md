@@ -387,7 +387,8 @@ The membership & tier management surface (all additive, all super-admin, the sam
 ```
 query ──┬─> BM25 分路（单一接线点 Lingtai::bm25_channel）──候选 ids─┐
         │   （可选：LLM 查询改写，[search] query_rewrite 缺省关； │
-        │    query_rewrite_roads="both" 时改写产物同喂向量路）    │
+        │    query_rewrite_roads="both" 时改写产物同喂向量路；    │
+        │    M60 双产物：次行 TIME: 时间档，fail-open，显式优先） │
         │   ├─ bm25_native 后端（pg_search 形态）：tokenize_query │
         │   │    预分词数组 → bm25_search（||| OR + TopK 下推 +   │
         │   │    Rust 侧 (score DESC, id ASC) tiebreak）          │

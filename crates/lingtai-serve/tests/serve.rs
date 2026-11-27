@@ -4354,6 +4354,114 @@ async fn api_search_query_rewrite_without_chat_degrades_to_200() {
     assert!(body.get("rewritten_query").is_none());
 }
 
+/// M60（R-M60-7）：explain 口顶层 `rewritten_time` 带外透出（与
+/// rewritten_query 同面）。双行产物（关键词 + `TIME:` 时间行）→
+/// explain=1 顶层出现 `rewritten_time` 对象（`since`/`until` 归一 UTC
+/// 定宽形态断言——+08:00 偏移进、Z 出锚归一）；时间窗在语料
+/// created_at 之前 → 关键词命中的 hits 被时间档滤空（过滤生效在
+/// serve 面的可见回归）。单行产物（无次行）→ 键缺席（skip-None，
+/// rewritten_query 照在——收窄只对新键）。非 explain 口 → 顶层仅
+/// hits（带外归一丢，面现状零漂移）。
+#[tokio::test]
+async fn api_search_explain_rewritten_time_top_level_and_skip_none() {
+    let dir = DataDir::new();
+    let (lt, app) = state_with_embedder(dir.path(), None);
+    // 语料只含改写后关键词、与原查询零词重叠（沿 M17 测试语料形态）
+    lt.add(NewMemory {
+        type_: MemoryType::Semantic,
+        scope: "personal:hjx".into(),
+        title: Some("时间档锚".into()),
+        body: "部署需要 keyword甲 与 keyword乙 两项前置工作".into(),
+        confidence: 0.9,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+    })
+    .await
+    .unwrap();
+    let q = urlencode("上周生产环境怎么配参数");
+    // 前置：未注入改写器 → 原查询零命中、无 rewritten_time 键
+    let resp = get(&app, &format!("/api/search?q={q}&explain=1")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert!(
+        body["hits"].as_array().unwrap().is_empty(),
+        "前置：{body:?}"
+    );
+    assert!(body.get("rewritten_time").is_none(), "未改写无顶层键");
+
+    // 双行产物：TIME 窗 2026-11-16（+08:00 偏移，锚归一）~ 2026-11-23
+    // 恒在语料 created_at（now）之前 → 关键词命中被时间档滤空，带外键
+    // 仍如实呈现解析产物（呈现态 ≠ 过滤生效态）
+    let server = MockServer::start().await;
+    chat_rewrite_mock(
+        &server,
+        "keyword甲 keyword乙\nTIME:2026-11-16T00:00:00+08:00|2026-11-23T00:00:00Z",
+    )
+    .await;
+    lt.set_query_rewriter(Some(rewriter_for(&server.uri())));
+    let resp = get(&app, &format!("/api/search?q={q}&explain=1")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(
+        body["rewritten_query"].as_str().unwrap(),
+        "keyword甲 keyword乙",
+        "首行关键词照常透出：{body:?}"
+    );
+    let t = body["rewritten_time"]
+        .as_object()
+        .expect("双行产物 → 顶层 rewritten_time");
+    assert_eq!(
+        t["since"].as_str().unwrap(),
+        "2026-11-15T16:00:00.000000000Z",
+        "+08:00 偏移进 → UTC 定宽出：{t:?}"
+    );
+    assert_eq!(
+        t["until"].as_str().unwrap(),
+        "2026-11-23T00:00:00.000000000Z"
+    );
+    assert!(
+        body["hits"].as_array().unwrap().is_empty(),
+        "时间窗在语料 created_at 之前 → 命中被时间档滤空：{body:?}"
+    );
+
+    // 非 explain：带外归一丢——顶层仅 hits 键（形状零变化）
+    let resp = get(&app, &format!("/api/search?q={q}")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body.as_object().unwrap().len(), 1, "顶层仅 hits：{body:?}");
+    assert!(body["hits"].as_array().unwrap().is_empty());
+
+    // 单行产物（无 TIME: 次行）→ skip-None：rewritten_query 照在、
+    // rewritten_time 缺席；无时间过滤 → hits 恢复命中
+    let server2 = MockServer::start().await;
+    chat_rewrite_mock(&server2, "keyword甲 keyword乙").await;
+    lt.set_query_rewriter(Some(rewriter_for(&server2.uri())));
+    let resp = get(&app, &format!("/api/search?q={q}&explain=1")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(
+        body["rewritten_query"].as_str().unwrap(),
+        "keyword甲 keyword乙"
+    );
+    assert!(
+        body.get("rewritten_time").is_none(),
+        "无次行 → skip-None 缺席：{body:?}"
+    );
+    assert_eq!(body["hits"].as_array().unwrap().len(), 1);
+
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        2,
+        "恰两次 chat 改写调用（explain 与非 explain 各一）"
+    );
+    assert_eq!(
+        server2.received_requests().await.unwrap().len(),
+        1,
+        "单行产物路恰一次 chat 调用"
+    );
+}
+
 // ---- M42（Task 1，R-M42-1）：serve run() 接线行为级锚 ----
 //
 // M41 终审 F-2 补漏：run() 内 `owner: dream_owner(&cfg)` 与

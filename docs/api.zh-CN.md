@@ -10,7 +10,7 @@
 
 | 路由 | 方法 | 权限 |
 |---|---|---|
-| `/api/search` | GET | 已认证 reader+（?q/&limit/&offset/&scope=（含尾星）/&status/&since/&until/&explain=1；additive `graph_hits` 键） |
+| `/api/search` | GET | 已认证 reader+（?q/&limit/&offset/&scope=（含尾星）/&status/&since/&until/&explain=1；additive `graph_hits` 键；explain 面另附 `rewritten_query`——改写器关键词产物，注入改写器时才有——与 `rewritten_time`——改写器解析的时间窗 `{since, until}` 归一 UTC 形态，skip-None（无时间意图时缺席）；呈现 ≠ 生效：显式 `since`/`until` 优先） |
 | `/api/memories` | GET/POST | list（全过滤参数）· save（恒 pending） |
 | `/api/memories/upsert-by-source` | POST | writer+（mtime 仲裁，响应含 skipped_stale；新 source 受门禁） |
 | `/api/memories/{id}` | GET/PATCH | 读（additive `?at=` as-of 历史读——见下 as-of 端点注记） · 编辑（版本链） |

@@ -10,7 +10,7 @@ This document is the **panoramic reference** for lingtai's external interfaces: 
 
 | Route | Method | Permission |
 |---|---|---|
-| `/api/search` | GET | Authenticated reader+ (?q/&limit/&offset/&scope= (incl. trailing star)/&status/&since/&until/&explain=1; an additive `graph_hits` key) |
+| `/api/search` | GET | Authenticated reader+ (?q/&limit/&offset/&scope= (incl. trailing star)/&status/&since/&until/&explain=1; an additive `graph_hits` key; on the explain face also `rewritten_query` — the rewriter's keyword output, present only when a rewriter is injected — and `rewritten_time` — the rewriter-parsed time window `{since, until}` in normalized-UTC form, skip-None (absent without a time intent); present ≠ effective: explicit `since`/`until` take precedence) |
 | `/api/memories` | GET/POST | list (all filter params) · save (always pending) |
 | `/api/memories/upsert-by-source` | POST | writer+ (mtime arbitration, response includes skipped_stale; new sources subject to the write gate) |
 | `/api/memories/{id}` | GET/PATCH | read (additive `?at=` as-of historical read — see the as-of note below) · edit (version chain) |

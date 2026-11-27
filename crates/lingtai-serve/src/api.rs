@@ -435,20 +435,28 @@ async fn search(
     // 超管/无鉴权走原路径（零漂移）。M11（R-M11-3）：explain=1 走可解释
     // 口（同管线附分解；MCP wire 不动）。
     // M17：explain 口返回 ExplainOutcome（命中 + 带外 rewritten_query
-    // ——查询改写发生时才有）；非 explain 路归一为 (hits, None)。两分支
-    // 的 Err 统一单点走 error_response（查询语法错误 → 400 语义同源）
+    // ——查询改写发生时才有）；非 explain 路归一为 (hits, None, None)。
+    // M60：带外扩 rewritten_time（改写器时间档解析产物，R-M60-7 同面
+    // 透出）。两分支的 Err 统一单点走 error_response（查询语法错误 →
+    // 400 语义同源）
     let searched = if explain {
         lt.hybrid_search_explain(&q, &filter, guard.scope_view().as_ref(), limit)
             .await
-            .map(|outcome| (outcome.hits, outcome.rewritten_query))
+            .map(|outcome| {
+                (
+                    outcome.hits,
+                    outcome.rewritten_query,
+                    outcome.rewritten_time,
+                )
+            })
     } else {
         let h = match guard.scope_view() {
             Some(v) => lt.hybrid_search_visible(&q, &filter, &v, limit).await,
             None => lt.hybrid_search(&q, &filter, limit).await,
         };
-        h.map(|hits| (hits, None))
+        h.map(|hits| (hits, None, None))
     };
-    let (hits, rewritten_query) = match searched {
+    let (hits, rewritten_query, rewritten_time) = match searched {
         Ok(v) => v,
         Err(e) => return error_response(e),
     };
@@ -542,6 +550,20 @@ async fn search(
                 body.as_object_mut().unwrap().insert(
                     "rewritten_query".into(),
                     serde_json::Value::String(rq.clone()),
+                );
+            }
+            // M60（R-M60-7）：改写时间档带外——与 rewritten_query 同面
+            // （仅 explain 口），skip-None 缺席不出现。TimeRange 无
+            // serde derive，此处手动组装 {"since","until"}（值 = 归一
+            // UTC 定宽串或 null——恒真区间已被 from_rewrite_pair 折叠，
+            // 在场的档至少含一界）
+            if let Some(rt) = &rewritten_time {
+                body.as_object_mut().unwrap().insert(
+                    "rewritten_time".into(),
+                    serde_json::json!({
+                        "since": rt.since,
+                        "until": rt.until,
+                    }),
                 );
             }
             // M47 T3：graph_hits 在 explain 分支同附（additive 键在两响应
