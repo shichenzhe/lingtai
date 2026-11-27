@@ -4113,6 +4113,75 @@ async fn search_multi_value_empty_segment_400() {
     }
 }
 
+/// M62（终审 minor-①）：多值段数上限钳制——type 65 段（每段均合法
+/// episodic）→ 400 且错误文案言明上限 64；段全合法故锁定的是段数守卫
+/// 而非段语法守卫（无钳制时本应 200）。
+#[tokio::test]
+async fn search_multi_value_segment_count_over_limit_400() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+
+    // 65 段合法 type 值（逗号 URL 编码 %2C，沿既有测试口径）
+    let type_65 = vec!["episodic"; 65].join("%2C");
+    let resp = get(&app, &format!("/api/search?q=x&type={type_65}")).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let v = json_body(resp).await;
+    assert!(
+        v["error"].as_str().unwrap().contains("64"),
+        "错误文案言明上限 64：{v}"
+    );
+}
+
+/// M62（终审 minor-①）：段数恰在上限——scope 64 段常量串不受钳制
+/// （断言非 400：查询照常执行，边界值放行不回归）。
+#[tokio::test]
+async fn search_multi_value_segment_count_at_limit_passes() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+
+    let scope_64 = (0..64)
+        .map(|i| format!("team:s{i}"))
+        .collect::<Vec<_>>()
+        .join("%2C");
+    let resp = get(&app, &format!("/api/search?q=x&scope={scope_64}")).await;
+    assert_ne!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "64 段恰在上限，段数钳制不得触发"
+    );
+}
+
+/// M62（终审 minor-②）：`?type=` 整参空串 → 400 锁测——空串经逗号切分
+/// 出唯一空段走空段严格式。现状已 400 但无锁测，本测防回归。
+#[tokio::test]
+async fn search_type_whole_param_empty_400() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+
+    let resp = get(&app, "/api/search?q=x&type=").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let v = json_body(resp).await;
+    assert!(
+        v["error"].as_str().unwrap().contains("empty segments"),
+        "整参空串走空段严格式：{v}"
+    );
+}
+
+/// M62（终审 minor-②）：`?scope=` 整参空串 → 400 锁测（同 type 口径）。
+#[tokio::test]
+async fn search_scope_whole_param_empty_400() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+
+    let resp = get(&app, "/api/search?q=x&scope=").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let v = json_body(resp).await;
+    assert!(
+        v["error"].as_str().unwrap().contains("empty segments"),
+        "整参空串走空段严格式：{v}"
+    );
+}
+
 /// M61 ACL 多值语料播种：team:a / team:b 各一条（正文同含锚点
 /// 「多值ACL锚」）。
 async fn seed_m61_acl(lt: &Arc<Lingtai>) {
