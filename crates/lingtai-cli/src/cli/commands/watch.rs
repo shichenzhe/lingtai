@@ -1301,7 +1301,13 @@ mod tests {
         }
         assert_eq!(
             lt.store
-                .list_memories(None, Some(&MemoryStatus::Active), Some(SCOPE), u32::MAX, 0)
+                .list_memories(
+                    None,
+                    Some(&MemoryStatus::Active),
+                    Some(&[SCOPE.to_string()][..]),
+                    u32::MAX,
+                    0,
+                )
                 .await
                 .unwrap()
                 .len(),

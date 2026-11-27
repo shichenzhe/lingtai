@@ -189,7 +189,7 @@ pub async fn cross_check(
     };
     let knn_filter = KnnFilter {
         type_: None,
-        scope: Some(new.scope.clone()),
+        scope: Some(vec![new.scope.clone()]),
         statuses: vec![MemoryStatus::Active],
     };
     let hits = match lt

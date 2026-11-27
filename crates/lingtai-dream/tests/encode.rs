@@ -142,9 +142,9 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
     let mems = lt
         .store
         .list_memories(
-            Some(&MemoryType::Episodic),
+            Some(std::slice::from_ref(&MemoryType::Episodic)),
             Some(&MemoryStatus::Active),
-            Some("personal:default:lingtai"),
+            Some(&["personal:default:lingtai".to_string()][..]),
             10,
             0,
         )
@@ -235,9 +235,9 @@ async fn encode_emits_user_and_feedback_types() {
     let users = lt
         .store
         .list_memories(
-            Some(&MemoryType::User),
+            Some(std::slice::from_ref(&MemoryType::User)),
             Some(&MemoryStatus::Active),
-            Some("personal:default:lingtai"),
+            Some(&["personal:default:lingtai".to_string()][..]),
             10,
             0,
         )
@@ -249,9 +249,9 @@ async fn encode_emits_user_and_feedback_types() {
     let feedback = lt
         .store
         .list_memories(
-            Some(&MemoryType::Feedback),
+            Some(std::slice::from_ref(&MemoryType::Feedback)),
             Some(&MemoryStatus::Active),
-            Some("personal:default:lingtai"),
+            Some(&["personal:default:lingtai".to_string()][..]),
             10,
             0,
         )
@@ -263,9 +263,9 @@ async fn encode_emits_user_and_feedback_types() {
     let episodic = lt
         .store
         .list_memories(
-            Some(&MemoryType::Episodic),
+            Some(std::slice::from_ref(&MemoryType::Episodic)),
             Some(&MemoryStatus::Active),
-            Some("personal:default:lingtai"),
+            Some(&["personal:default:lingtai".to_string()][..]),
             10,
             0,
         )
@@ -901,7 +901,13 @@ async fn dual_owner_encode_lands_in_own_scope_with_namespaced_watermarks() {
     // 落三段子 scope，upsert_owner 的 project 列固定 "lingtai"）
     let alice_mems = lt
         .store
-        .list_memories(None, None, Some("personal:alice:lingtai"), 10, 0)
+        .list_memories(
+            None,
+            None,
+            Some(&["personal:alice:lingtai".to_string()][..]),
+            10,
+            0,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -915,7 +921,13 @@ async fn dual_owner_encode_lands_in_own_scope_with_namespaced_watermarks() {
     );
     assert_eq!(
         lt.store
-            .list_memories(None, None, Some("personal:bob:lingtai"), 10, 0)
+            .list_memories(
+                None,
+                None,
+                Some(&["personal:bob:lingtai".to_string()][..]),
+                10,
+                0
+            )
             .await
             .unwrap()
             .len(),
@@ -924,7 +936,13 @@ async fn dual_owner_encode_lands_in_own_scope_with_namespaced_watermarks() {
     );
     assert!(
         lt.store
-            .list_memories(None, None, Some("personal:default"), 10, 0)
+            .list_memories(
+                None,
+                None,
+                Some(&["personal:default".to_string()][..]),
+                10,
+                0
+            )
             .await
             .unwrap()
             .is_empty(),
@@ -1025,7 +1043,7 @@ async fn dup_check_filters_to_owner_scope_cross_tenant_same_session() {
             .list_memories(
                 None,
                 None,
-                Some(&format!("personal:{owner}:lingtai")),
+                Some(std::slice::from_ref(&format!("personal:{owner}:lingtai"))),
                 10,
                 0,
             )
@@ -1100,13 +1118,25 @@ async fn lagging_owner_eventually_processes_behind_foreign_row_wall() {
     }
     let alice_n = lt
         .store
-        .list_memories(None, None, Some("personal:alice:lingtai"), 10, 0)
+        .list_memories(
+            None,
+            None,
+            Some(&["personal:alice:lingtai".to_string()][..]),
+            10,
+            0,
+        )
         .await
         .unwrap()
         .len();
     let bob_n = lt
         .store
-        .list_memories(None, None, Some("personal:bob:lingtai"), 10, 0)
+        .list_memories(
+            None,
+            None,
+            Some(&["personal:bob:lingtai".to_string()][..]),
+            10,
+            0,
+        )
         .await
         .unwrap()
         .len();
@@ -1340,7 +1370,13 @@ async fn default_owner_lands_in_configured_default_user_scope() {
     // transcripts 行 project 列段）
     let accept_n = lt
         .store
-        .list_memories(None, None, Some("personal:accept:lingtai"), 10, 0)
+        .list_memories(
+            None,
+            None,
+            Some(&["personal:accept:lingtai".to_string()][..]),
+            10,
+            0,
+        )
         .await
         .unwrap()
         .len();
@@ -1350,7 +1386,13 @@ async fn default_owner_lands_in_configured_default_user_scope() {
     );
     assert!(
         lt.store
-            .list_memories(None, None, Some("personal:default"), 10, 0)
+            .list_memories(
+                None,
+                None,
+                Some(&["personal:default".to_string()][..]),
+                10,
+                0
+            )
             .await
             .unwrap()
             .is_empty(),
@@ -1359,7 +1401,13 @@ async fn default_owner_lands_in_configured_default_user_scope() {
     // 具名 owner 不受 default_user 配置影响
     assert_eq!(
         lt.store
-            .list_memories(None, None, Some("personal:bob:lingtai"), 10, 0)
+            .list_memories(
+                None,
+                None,
+                Some(&["personal:bob:lingtai".to_string()][..]),
+                10,
+                0
+            )
             .await
             .unwrap()
             .len(),
@@ -1478,7 +1526,13 @@ async fn encode_project_output_lands_in_sub_scope_and_dedups_in_owner_tree() {
     // M32: 项目打标（spec §A1-2）——project 产出 → 三段子 scope 落库
     let sub = lt
         .store
-        .list_memories(None, None, Some("personal:default:lingtai"), 10, 0)
+        .list_memories(
+            None,
+            None,
+            Some(&["personal:default:lingtai".to_string()][..]),
+            10,
+            0,
+        )
         .await
         .unwrap();
     assert_eq!(sub.len(), 1, "project 产出落 personal:<owner>:<project>");
@@ -1488,7 +1542,13 @@ async fn encode_project_output_lands_in_sub_scope_and_dedups_in_owner_tree() {
     );
     assert!(
         lt.store
-            .list_memories(None, None, Some("personal:default"), 10, 0)
+            .list_memories(
+                None,
+                None,
+                Some(&["personal:default".to_string()][..]),
+                10,
+                0
+            )
             .await
             .unwrap()
             .is_empty(),
@@ -1576,7 +1636,13 @@ async fn encode_consumes_transcript_project_column_as_dir_fallback() {
     // project 列非空 + LLM 静默 → 三段子 scope（目录名 fallback 生效）
     let sub = lt
         .store
-        .list_memories(None, None, Some("personal:default:lingtai"), 10, 0)
+        .list_memories(
+            None,
+            None,
+            Some(&["personal:default:lingtai".to_string()][..]),
+            10,
+            0,
+        )
         .await
         .unwrap();
     assert_eq!(sub.len(), 1, "目录名 fallback：LLM 静默时落三段子 scope");
@@ -1584,7 +1650,13 @@ async fn encode_consumes_transcript_project_column_as_dir_fallback() {
     // project 列空串 + LLM 静默 → base 两段零漂移（缺省铁则）
     let base = lt
         .store
-        .list_memories(None, None, Some("personal:default"), 10, 0)
+        .list_memories(
+            None,
+            None,
+            Some(&["personal:default".to_string()][..]),
+            10,
+            0,
+        )
         .await
         .unwrap();
     assert_eq!(base.len(), 1, "空 project 列 → base 两段（缺省零漂移）");

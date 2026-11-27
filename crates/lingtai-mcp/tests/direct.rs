@@ -995,9 +995,9 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     }
     async fn list_memories(
         &self,
-        type_: Option<&lingtai_core::model::MemoryType>,
+        type_: Option<&[lingtai_core::model::MemoryType]>,
         status: Option<&lingtai_core::model::MemoryStatus>,
-        scope: Option<&str>,
+        scope: Option<&[String]>,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<lingtai_core::model::Memory>> {
@@ -1013,9 +1013,9 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     }
     async fn list_memories_visible(
         &self,
-        type_: Option<&lingtai_core::model::MemoryType>,
+        type_: Option<&[lingtai_core::model::MemoryType]>,
         status: Option<&lingtai_core::model::MemoryStatus>,
-        scope: Option<&str>,
+        scope: Option<&[String]>,
         view: &lingtai_core::backend::ScopeView,
         limit: u32,
         offset: u32,
@@ -1033,9 +1033,9 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     }
     async fn list_memories_ranged(
         &self,
-        type_: Option<&lingtai_core::model::MemoryType>,
+        type_: Option<&[lingtai_core::model::MemoryType]>,
         status: Option<&lingtai_core::model::MemoryStatus>,
-        scope: Option<&str>,
+        scope: Option<&[String]>,
         view: Option<&lingtai_core::backend::ScopeView>,
         range: Option<&lingtai_core::backend::TimeRange>,
         limit: u32,

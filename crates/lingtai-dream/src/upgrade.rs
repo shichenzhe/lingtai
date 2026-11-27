@@ -475,7 +475,7 @@ async fn cluster_candidates(
             .map(|(i, m)| (m.id.as_str(), i))
             .collect();
         let filter = MemFilter {
-            type_: Some(MemoryType::Episodic),
+            type_: Some(vec![MemoryType::Episodic]),
             status: Some(MemoryStatus::Active),
             scope: None,
             time: None,

@@ -267,7 +267,7 @@ async fn link_owner(
     // ---- 阶段一：候选（纯规则，无 LLM）----
     let knn_filter = KnnFilter {
         type_: None,
-        scope: Some(scope.clone()),
+        scope: Some(vec![scope.clone()]),
         statuses: vec![MemoryStatus::Active, MemoryStatus::Pending],
     };
     let mut cands: Vec<Cand<'_>> = Vec::new();

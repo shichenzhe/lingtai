@@ -147,11 +147,15 @@ pub struct HitExplain {
 /// 门面 hybrid 两路融合前的候选过滤与 knn 下推，[`crate::Lingtai`]）；
 /// 同步 [`crate::Lingtai::search`]（M1 契约）同样不消费（时间过滤只在
 /// hybrid 面，REST-only 参数语义）。None = 无时间谓词。
+/// M61（R-M61-4）：`type_`/`scope` 列表化（诚实 IN 语义）——字段内
+/// 列表 = OR（任一命中）；跨字段 = AND；`None` = 不过滤。scope 每段
+/// 独立星语法（段级 [`ScopeSel::parse`] 沿用，任一段纯星 → Invalid）；
+/// 单值 `vec![x]` 与旧单值同语义（零漂移，R-M61-5）。
 #[derive(Debug, Clone, Default)]
 pub struct MemFilter {
-    pub type_: Option<MemoryType>,
+    pub type_: Option<Vec<MemoryType>>,
     pub status: Option<MemoryStatus>,
-    pub scope: Option<String>,
+    pub scope: Option<Vec<String>>,
     /// created_at 闭区间（M13，R-M13-1）：Some 自带至少一界（空区间由
     /// [`TimeRange::parse_opt`] 折叠为 None）。
     pub time: Option<crate::backend::TimeRange>,
@@ -162,7 +166,8 @@ impl MemFilter {
     /// 显式 active/pending → 单状态；未指定 → {active, pending}；
     /// conflict/archived → 空集（对任何检索不可见，与 [`Indexer::search`]
     /// 的状态规则同口径，归一在门面 hybrid_search 的 early-return 之后
-    /// 属双保险）。type/scope 原样透传。
+    /// 属双保险）。type/scope 原样透传（M61 起为列表形态，OR 语义由
+    /// 各后端下推消费）。
     pub fn knn_filter(&self) -> crate::backend::KnnFilter {
         let statuses = match &self.status {
             Some(s @ (MemoryStatus::Active | MemoryStatus::Pending)) => vec![s.clone()],
@@ -347,8 +352,16 @@ impl Indexer {
         limit: usize,
         lenient: bool,
     ) -> Result<Vec<SearchHit>> {
-        // scope 前缀归一（M11）：纯星（空前缀）在此拒绝（Invalid → REST 400）
-        let scope_sel = crate::backend::ScopeSel::parse_opt(f.scope.as_deref())?;
+        // scope 段前缀归一（M11；M61 起逐段独立解析）：任一段纯星
+        // （空前缀）在此拒绝（Invalid → REST 400）
+        let scope_sels: Option<Vec<crate::backend::ScopeSel>> = match &f.scope {
+            Some(segs) => Some(
+                segs.iter()
+                    .map(|s| crate::backend::ScopeSel::parse(s))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            None => None,
+        };
         // status 规则：conflict/archived 对任何查询不可见（显式过滤也返回空）。
         let status_query: Box<dyn Query> = match &f.status {
             Some(s @ (MemoryStatus::Active | MemoryStatus::Pending)) => {
@@ -397,21 +410,38 @@ impl Indexer {
         let snippet_gen =
             SnippetGenerator::create(&searcher, text_query.as_ref(), self.body_field)?;
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, text_query)];
-        if let Some(type_) = &f.type_ {
-            clauses.push((
-                Occur::Must,
-                Box::new(self.term_query(self.type_field, type_.as_str())),
-            ));
+        // type 集合过滤（M61，R-M61-4）：字段内 OR——单值保持裸 TermQuery
+        // （查询树与 M61 前逐字节同构，零漂移）；多值 BooleanQuery Should
+        // 任一命中；空列表 = BooleanQuery 无子句 = 零命中（诚实 IN 语义）
+        if let Some(types) = &f.type_ {
+            let type_query: Box<dyn Query> = match types.as_slice() {
+                [t] => Box::new(self.term_query(self.type_field, t.as_str())),
+                _ => Box::new(BooleanQuery::new(
+                    types
+                        .iter()
+                        .map(|t| {
+                            (
+                                Occur::Should,
+                                Box::new(self.term_query(self.type_field, t.as_str()))
+                                    as Box<dyn Query>,
+                            )
+                        })
+                        .collect(),
+                )),
+            };
+            clauses.push((Occur::Must, type_query));
         }
-        if let Some(sel) = &scope_sel {
-            let scope_query: Box<dyn Query> = match sel {
-                crate::backend::ScopeSel::Exact(s) => {
-                    Box::new(self.term_query(self.scope_field, s))
-                }
-                crate::backend::ScopeSel::Prefix(p) => Box::new(RegexQuery::from_pattern(
-                    &scope_prefix_pattern(p),
-                    self.scope_field,
-                )?),
+        // scope 段列表过滤（M61）：段内语法 M11 沿用（精确 term / 尾星
+        // 前缀 RegexQuery）；单段保持裸子查询（零漂移），多段 Should 任一
+        // 命中（字段内 OR）
+        if let Some(sels) = &scope_sels {
+            let scope_query: Box<dyn Query> = match sels.as_slice() {
+                [sel] => self.scope_sel_query(sel)?,
+                _ => Box::new(BooleanQuery::new(
+                    sels.iter()
+                        .map(|sel| Ok((Occur::Should, self.scope_sel_query(sel)?)))
+                        .collect::<Result<Vec<_>>>()?,
+                )),
             };
             clauses.push((Occur::Must, scope_query));
         }
@@ -442,6 +472,22 @@ impl Indexer {
             Term::from_field_text(field, value),
             IndexRecordOption::Basic,
         )
+    }
+
+    /// 单个 scope 段 → 子查询（M11 语义单点，M61 起被单段/多段两形态
+    /// 共用）：精确段 = term 等值；尾星段 = 前缀 RegexQuery（整 term
+    /// 匹配 `前缀.*`，与列表 SQL 的 substr 逐字节前缀同语义）。解析错
+    /// 误原样上抛（与 M61 前单段路径同通道）。
+    fn scope_sel_query(&self, sel: &crate::backend::ScopeSel) -> Result<Box<dyn Query>> {
+        match sel {
+            crate::backend::ScopeSel::Exact(s) => {
+                Ok(Box::new(self.term_query(self.scope_field, s)))
+            }
+            crate::backend::ScopeSel::Prefix(p) => Ok(Box::new(RegexQuery::from_pattern(
+                &scope_prefix_pattern(p),
+                self.scope_field,
+            )?)),
+        }
     }
 
     /// 查询预分词 helper（M16，spec §12.12-4，暴露给门面的
@@ -607,7 +653,7 @@ mod tests {
 
         // filter type=Episodic → 只命中 b2。
         let f = MemFilter {
-            type_: Some(MemoryType::Episodic),
+            type_: Some(vec![MemoryType::Episodic]),
             ..MemFilter::default()
         };
         let hits = ix.search("记忆", &f, 10).unwrap();
@@ -634,7 +680,7 @@ mod tests {
 
         // filter scope=team:eng → "部署" 命中 b2/e5，限 scope 后仅 e5。
         let f = MemFilter {
-            scope: Some("team:eng".into()),
+            scope: Some(vec!["team:eng".into()]),
             ..MemFilter::default()
         };
         let hits = ix.search("部署", &f, 10).unwrap();
@@ -720,7 +766,7 @@ mod tests {
 
         // 前缀 `team:eng*`：命中父 + 全部子树，兄弟/global 不命中
         let f = MemFilter {
-            scope: Some("team:eng*".into()),
+            scope: Some(vec!["team:eng*".into()]),
             ..MemFilter::default()
         };
         let hits = ix.search("前缀 锚点", &f, 10).unwrap();
@@ -734,7 +780,7 @@ mod tests {
 
         // 精确（无星）行为零漂移：只命中 team:eng 本身
         let f = MemFilter {
-            scope: Some("team:eng".into()),
+            scope: Some(vec!["team:eng".into()]),
             ..MemFilter::default()
         };
         let hits = ix.search("前缀 锚点", &f, 10).unwrap();
@@ -742,7 +788,7 @@ mod tests {
 
         // 纯星（空前缀）→ Invalid（REST 400 语义源）
         let f = MemFilter {
-            scope: Some("*".into()),
+            scope: Some(vec!["*".into()]),
             ..MemFilter::default()
         };
         let err = ix.search("前缀", &f, 10).unwrap_err();
@@ -753,7 +799,7 @@ mod tests {
 
         // 大小写逐字节（非 LIKE 宽容）：`Team:*` 不命中 team:*
         let f = MemFilter {
-            scope: Some("Team:*".into()),
+            scope: Some(vec!["Team:*".into()]),
             ..MemFilter::default()
         };
         assert!(ix.search("前缀 锚点", &f, 10).unwrap().is_empty());

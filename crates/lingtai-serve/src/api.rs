@@ -419,10 +419,13 @@ async fn search(
         Ok(r) => r,
         Err(e) => return error_response(anyhow::Error::new(e)),
     };
+    // M61（R-M61-5）：MemFilter type_/scope 列表化——REST 单值解析现状
+    // 不变（多值解析是 Task 2 的事），构造点机械 vec 化（vec![单值] 与旧
+    // 单值同语义，行为零漂移）；graph_hits 锚定仍吃原始 scope 参数。
     let filter = MemFilter {
-        type_,
+        type_: type_.map(|t| vec![t]),
         status: None,
-        scope: p.scope.clone(),
+        scope: p.scope.clone().map(|s| vec![s]),
         time,
     };
     let limit = p.limit.unwrap_or(20).max(1); // 缺省 20，钳 ≥1
@@ -1121,12 +1124,16 @@ async fn list_memories(
     // ——谓词 IN 子句即覆盖路径）。
     let view = guard.scope_view();
     let res: anyhow::Result<Vec<MemoryDto>> = async {
+        // M61：type/scope 列表形（单值 vec 同旧语义——REST 多值解析是
+        // Task 2 的事，本处机械适配形态）
+        let type_list = type_.map(|t| vec![t]);
+        let scope_list = p.scope.clone().map(|s| vec![s]);
         let mems = lt
             .store
             .list_memories_ranged(
-                type_.as_ref(),
+                type_list.as_deref(),
                 status.as_ref(),
-                p.scope.as_deref(),
+                scope_list.as_deref(),
                 view.as_ref(),
                 range.as_ref(),
                 limit,
