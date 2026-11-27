@@ -68,7 +68,7 @@
 
 ### GAP-6 实体消歧/别名 + bi-temporal as-of 查询
 
-> **已领取**：M57 · 分支 `m57-entity-alias-asof`（2026-11-27 领取；spec：`docs/specs/2026-11-27-lingtai-m57-entity-alias-asof-design.md`——Part B as-of 快照直取先行 + Part A 别名表 v18/pass 二期三级判同；business-time 递延）
+> **已合并 main**（e9a023c，2026-11-27 FF 本地合并，用户裁定）：M57 · spec：`docs/specs/2026-11-27-lingtai-m57-entity-alias-asof-design.md`——Part B as-of 快照直取（门按命中形态 scope）+ Part A 别名表 v18（source 列）/pass 二期三级判同/查询侧别名解析；business-time 递延——第二梯队首项收口
 
 - **业界背景**：Zep/Graphiti 招牌能力——LLM 实体消歧（模糊合并/别名）、bi-temporal 边（valid_at/invalid_at，失效不删除，可答 point-in-time「当时为真」查询）。
 - **灵台现状**：实体合并精确匹配起步（规范化名），`entity_aliases` 表 additive 远期已列；查询侧实体识别关键词/子串（LLM 抽查询实体递延）；版本链 + conflict 软失效在，但无 as-of 查询 API。自家递延清单共识项，列为「业界已验证方向」。
