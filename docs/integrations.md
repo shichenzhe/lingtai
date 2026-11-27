@@ -66,15 +66,17 @@ Agent usage guidelines to merge into the project `CLAUDE.md` (per the file's cur
 
 ### 4.6 Quick-setup commands (`lingtai install` / `lingtai uninstall`)
 
-`lingtai install <target>` wires a client up in one shot — it writes the client-side integration assets (MCP registration / hooks / memory spec) automatically; `lingtai uninstall <target>` removes exactly what install wrote. Three targets:
+`lingtai install <target>` wires a client up in one shot — it writes the client-side integration assets (MCP registration / hooks / memory spec) automatically; `lingtai uninstall <target>` removes exactly what install wrote. Five targets:
 
 | target | What install writes |
 |---|---|
 | `claude-code` | MCP registration `~/.claude.json` (`mcpServers.lingtai`) + the three hook scripts `~/.lingtai/hooks/` (`session-start.sh` / `session-end.sh` / `precompact.sh`, 0755) + hooks wiring `~/.claude/settings.json` (SessionStart / SessionEnd / PreCompact merge) + memory spec `~/.claude/CLAUDE.md` (marker section) |
 | `codex` | the `[mcp_servers.lingtai]` section in `~/.codex/config.toml` |
 | `cursor` | the `mcpServers.lingtai` key in `~/.cursor/mcp.json` |
+| `gemini-cli` | the `mcpServers.lingtai` key in `~/.gemini/settings.json` (M63) |
+| `opencode` | the `mcp.servers.lingtai` key in `~/.config/opencode/opencode.json` — OpenCode's V2 two-level key path (server names directly under `mcp` are a deprecated V1 form we don't write) with the heterogeneous entry `{"type": "local", "command": ["<exe>", "local"]}` (argv array, M63) |
 
-Form: all three targets register the **stdio gateway** `lingtai local` — `command` is the absolute path of the lingtai binary install runs under (client launch needs no PATH lookup), `args = ["local"]`; nothing credential-bearing is written into the client config — credentials stay converged in `~/.lingtai/config.toml` (read by the `local` gateway and the CLI surface).
+Form: all five targets register the **stdio gateway** `lingtai local` — `command` is the absolute path of the lingtai binary install runs under (client launch needs no PATH lookup), with `args = ["local"]` for the command/args form and the argv-array form for OpenCode; nothing credential-bearing is written into the client config — credentials stay converged in `~/.lingtai/config.toml` (read by the `local` gateway and the CLI surface). Known boundary: the OpenCode path is the fixed `~/.config/opencode/opencode.json` — `XDG_CONFIG_HOME` redirection is not honored (the only XDG-convention consumer among the five targets).
 
 Semantics: re-running install is idempotent (existing sections / keys are replaced in place, hook entries converge to exactly one entry of ours, the memory-spec marker section converges to exactly one block; a corrupt client-config JSON or an unclosed marker section errors out — writes already completed before the error remain in place and converge on the next install, since each step alone is idempotent); uninstall is symmetric and touches nothing beyond install's own writes — nothing installed means an idempotent no-op. After install: restart the client to take effect, then `lingtai doctor` verifies server connectivity (`lingtai config init` + `lingtai config set server_url <serve address>` first if the server address is not configured yet). On an LDAP-enabled server (M50) the credential half-step is also self-service: `lingtai login` (username+password → token written into `[client] auth_token`, skeleton-start if the file is absent) replaces the admin handing out tokens — install wires the client, login supplies the credential.
 
