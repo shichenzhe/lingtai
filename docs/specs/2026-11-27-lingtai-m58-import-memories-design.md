@@ -44,6 +44,7 @@ lingtai import [--format auto|mirror|cursor-rules|windsurf|clinerules|agents-md]
 
 - 逐条 `POST /api/memories/upsert-by-source`（既有端点，body 形态以 `watch.rs` 消费方为准对齐）；命中同 source 且内容同 → no-op 计「unchanged」；新 → 计「imported」。
 - CLI 纯远程消费方铁则不变（`RestBackend`，绝不直连 Store）。
+- 〔勘误 2026-11-27 R-M58-7：`extra_sources`（mirror 原 sources/agents-md 来源 ULID）**不上送**——冻结通道单 source 语义，机器 source 即 `import:` 键（含文件路径，溯源可达）；解析层继续剥离来源行保 body 洁净；真跨库溯源需求出现时再 additive 扩端点。mtime 形态从「RFC3339」让位为 **f64 epoch 秒**（端点契约 + watch 同款）。〕
 
 ## 4. 零漂移论证
 
