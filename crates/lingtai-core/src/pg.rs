@@ -12990,6 +12990,105 @@ mod dual_tests {
         }
     }
 
+    /// M61（T1 审查 minor-1 收口）：**空列表恒假锁测**——`MemFilter`/
+    /// `KnnFilter` 携 `Some(vec![])`（type 或 scope）时三路（列表 SQL 直查
+    /// / tantivy / knn）断言零命中，与 `None`（不过滤）的区分被测试锁定。
+    /// 公开面（REST/MCP）解析层空段 400 不可达此形态（serve Task 2 起），
+    /// 本测锁的是 core 契约本身（诚实 IN 空集语义）。pg_search 主路径段
+    /// 在前（先取先放 [`PG_GUARD`]，同前三条 M61 测试）。
+    #[tokio::test]
+    async fn search_empty_list_filter_matches_nothing_across_backends() {
+        // pg_search 主路径（skip-if-missing）
+        if let Some((pgs, _g)) = pgsearch_only().await {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
+                .await
+                .unwrap();
+            seed_m61_corpus(&lt).await;
+            for (label, f) in [
+                (
+                    "type",
+                    MemFilter {
+                        type_: Some(vec![]),
+                        ..MemFilter::default()
+                    },
+                ),
+                (
+                    "scope",
+                    MemFilter {
+                        scope: Some(vec![]),
+                        ..MemFilter::default()
+                    },
+                ),
+            ] {
+                let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
+                assert!(hits.is_empty(), "pg_search 主路径 {label} 空列表恒假");
+            }
+        }
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+                .await
+                .unwrap();
+            seed_m61_corpus(&lt).await;
+
+            // tantivy 面（无 embedder 的 hybrid = 纯 BM25 → collector 的
+            // 空子句 BooleanQuery = 零命中）
+            for (label, f) in [
+                (
+                    "type",
+                    MemFilter {
+                        type_: Some(vec![]),
+                        ..MemFilter::default()
+                    },
+                ),
+                (
+                    "scope",
+                    MemFilter {
+                        scope: Some(vec![]),
+                        ..MemFilter::default()
+                    },
+                ),
+            ] {
+                let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
+                assert!(hits.is_empty(), "[{name}] tantivy {label} 空列表恒假");
+            }
+
+            // 列表 SQL 直查面（sqlite `0` / pg `false` 恒假子句）
+            for (label, types, scopes) in [
+                ("type", Some(&[][..] as &[MemoryType]), None),
+                ("scope", None, Some(&[][..] as &[String])),
+            ] {
+                let rows = b.list_memories(types, None, scopes, 100, 0).await.unwrap();
+                assert!(rows.is_empty(), "[{name}] 列表 SQL {label} 空列表恒假");
+            }
+
+            // knn pre-filter 面
+            for (label, kf) in [
+                (
+                    "type",
+                    KnnFilter {
+                        type_: Some(vec![]),
+                        scope: None,
+                        statuses: vec![MemoryStatus::Active],
+                    },
+                ),
+                (
+                    "scope",
+                    KnnFilter {
+                        type_: None,
+                        scope: Some(vec![]),
+                        statuses: vec![MemoryStatus::Active],
+                    },
+                ),
+            ] {
+                let hits = b.knn(&[0.1f32, 0.99], 10, &kf).await.unwrap();
+                assert!(hits.is_empty(), "[{name}] knn {label} 空列表恒假");
+            }
+        }
+    }
+
     // ---- M13（spec §12.9-1）：created_at 时间区间（双后端，trait 面） ----
 
     /// 时间语料播种（双后端同序）：按插入序落 5 条——a(team:eng:be/
