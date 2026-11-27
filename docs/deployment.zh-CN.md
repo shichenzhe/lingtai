@@ -41,6 +41,7 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 - **无鉴权启动警告（SEC-2）**：未配置 `auth_token` **且** bind 非回环（缺省 `0.0.0.0:8420` 即命中）时启动打一行 warn 指路 `[server] auth_token`——「内网信任期」定位的显性化：无鉴权亮全网卡就该有提示。配置鉴权（token 或 LDAP 块）或改回环监听即静默；三个已鉴权形态恒不警。
 - **cookie Secure 标记（SEC-3）**：TLS 终结在反代的部署设 `[server] cookie_secure = true`——登录 cookie（`?token=` 换发与 `/login` 表单两流）追加 `Secure`（仅经 HTTPS 发送）。纯 HTTP 勿开（浏览器拒收 Secure cookie，登录失效）。键参考见 [configuration.md](configuration.md) §1。
 - **DSN 安全**：日志/错误链全程 `redact_dsn`；`strip_dsn_password` 用于展示。
+- **静态加密（T-8 裁定：应用层递延，磁盘层兜底为配方）**：自托管同类（开源 mem0/Zep）同样不内置应用层列加密——安全边界下放部署层（磁盘/卷加密），云 KMS 属托管 SaaS 形态。对灵台停在部署层的结构性理由：**检索语料即秘密**——transcripts/memory 正文恰是 BM25 与向量索引必须直视的内容，加密列无法参与任一索引（应用层列加密在灵台适用面近乎空集；凭证已 sha256 哈希不落明文）。SQLCipher 形态的整库加密又只覆盖 SQLite 无 PG 等价物，破双后端等价铁则。配方：宿主开全盘/卷加密（FileVault/LUKS/云卷加密按环境取）+ 收紧 `data_dir` 文件系统权限；传输面 TLS 仍归反向代理（§7）。
 - **doctor**：探测 serve 健康（连通/索引/鉴权三态行；黑洞地址 5s 超时判 FAIL 不挂起）。
 
 ## 6. export 与残留清理
