@@ -613,6 +613,7 @@ async fn encode_spawns_embedding_for_created_memories() {
             model: "test-embed-model".into(),
             api_key: None,
             dims: None,
+            query_prefix: None,
         })
         .unwrap(),
     ));
@@ -1869,6 +1870,7 @@ fn embedder_for(base: &str) -> lingtai_core::vector::Embedder {
         model: "test-embed-model".to_string(),
         api_key: None,
         dims: None,
+        query_prefix: None,
     })
     .unwrap()
 }
