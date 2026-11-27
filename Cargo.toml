@@ -31,6 +31,8 @@ regex = "1"
 # 零新增外部代码）与 sha256(token) hex 存储/查表
 rand = "0.9"
 sha2 = "0.10"
+# M70（spec R-M70-1）：ingest 图片引用占位——base64 解码后算 sha256 内容指纹
+base64 = "0.22"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dirs = "7"
 csv = "1.4"

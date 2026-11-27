@@ -2,8 +2,10 @@
 //!
 //! 源：`~/.claude/projects/<项目目录编码>/*.jsonl`，逐行 JSON 事件流——
 //! 只取 `type` ∈ {user, assistant} 行的 `message.content` 文本（string 直取；
-//! parts 数组只取 `type=="text"` 的 part——thinking/tool_use/tool_result/
-//! mcp_* 剥离）；`timestamp` 必需（RFC3339 原串保真透传）；空文本跳过。
+//! parts 数组取 `type=="text"` 的 part 与 image part 的引用占位行——M70 起顶层
+//! 与 tool_result 内的 image 均产 `[图片 sha256=… mime=…]` 占位，本体留源文件；
+//! thinking/tool_use/mcp_* 及 tool_result 的 text 仍剥离）；`timestamp` 必需
+//! （RFC3339 原串保真透传）；空文本跳过。
 //! project = 文件父目录名（Claude Code 的项目目录即编码后的 cwd）。
 
 use std::path::Path;
@@ -86,23 +88,90 @@ impl AgentAdapter for ClaudeCodeAdapter {
     }
 }
 
-/// `message.content` → 纯文本：string 直取；parts 数组只取 `type=="text"`
-/// 的 `text` 字段（多 part 换行拼接）。
+/// `message.content` → 纯文本：string 直取；parts 数组按 part 形态取
+/// [`part_line`]（多 part 换行拼接）。
 fn extract_text(content: &serde_json::Value) -> String {
     match content {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Array(parts) => parts
             .iter()
-            .filter_map(|p| {
-                if p.get("type").and_then(serde_json::Value::as_str) == Some("text") {
-                    p.get("text").and_then(serde_json::Value::as_str)
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<&str>>()
+            .filter_map(part_line)
+            .collect::<Vec<String>>()
             .join("\n"),
         _ => String::new(),
+    }
+}
+
+/// 单个 part → 文本行：`text` 直取；`image` 产引用占位行（M70 R-M70-1，
+/// 指纹 = 解码后字节的 sha256）；`tool_result` 的 content 为 parts 数组时
+/// 只扫其内 image（text 剥离——M35 契约）；其余（thinking/tool_use/mcp_*）
+/// 剥离。
+fn part_line(p: &serde_json::Value) -> Option<String> {
+    match p.get("type").and_then(serde_json::Value::as_str)? {
+        "text" => p
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        "image" => Some(image_ref_line(p)),
+        "tool_result" => {
+            let lines: Vec<String> = p
+                .get("content")
+                .and_then(serde_json::Value::as_array)
+                .map(|inner| {
+                    inner
+                        .iter()
+                        .filter(|ip| {
+                            ip.get("type").and_then(serde_json::Value::as_str) == Some("image")
+                        })
+                        .map(image_ref_line)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if lines.is_empty() {
+                None
+            } else {
+                Some(lines.join("\n"))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// image part → 引用占位行（M70 R-M70-1/4）：`[图片 sha256=<64hex> mime=<m>
+/// bytes=<n>]`。指纹对 base64 **解码后字节**算（内容指纹语义，跨源可比）；
+/// 解码失败或 source 非 base64 形态 → `sha256=?` 退化（记存在不记指纹，
+/// bytes 同省略）。检索面不解码图片本体（占位行即普通文本）。
+fn image_ref_line(p: &serde_json::Value) -> String {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let src = p.get("source");
+    let mime = || {
+        src.and_then(|s| s.get("media_type"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("?")
+    };
+    let is_b64 = src
+        .and_then(|s| s.get("type"))
+        .and_then(serde_json::Value::as_str)
+        == Some("base64");
+    if !is_b64 {
+        return format!("[图片 sha256=? mime={}]", mime());
+    }
+    let data = src
+        .and_then(|s| s.get("data"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    match base64::engine::general_purpose::STANDARD.decode(data) {
+        Ok(bytes) => {
+            let fp = Sha256::digest(&bytes);
+            format!(
+                "[图片 sha256={:x} mime={} bytes={}]",
+                fp,
+                mime(),
+                bytes.len()
+            )
+        }
+        Err(_) => format!("[图片 sha256=? mime={}]", mime()),
     }
 }
 
@@ -184,6 +253,72 @@ mod tests {
 {"type":"user","message":{"role":"user","content":"缺 timestamp 应跳过"}}
 not-json-at-all
 "#;
+
+    /// 含 image 的行集（M70 R-M70-1/2）：1×1 PNG 已知向量（解码 70 字节，
+    /// sha256=c414cd0e..ce77）——顶层 text+image / tool_result parts 内
+    /// image（text 剥离）/ 坏 base64 退化 / source 非 base64 形态退化。
+    const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const PNG_SHA: &str = "c414cd0e204de974f73753c7e28d7638e7b3691bb8b1a2bab6b25bb7fed7ce77";
+
+    #[test]
+    fn image_parts_yield_reference_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj-img");
+        std::fs::create_dir_all(&proj).unwrap();
+        let p = proj.join("sess-img.jsonl");
+        std::fs::write(
+            &p,
+            format!(
+                r#"{{"type":"user","timestamp":"2026-11-28T01:00:00.000Z","message":{{"role":"user","content":[{{"type":"text","text":"看这张架构图"}},{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{PNG_B64}"}}}}]}}}}
+{{"type":"user","timestamp":"2026-11-28T01:01:00.000Z","message":{{"role":"user","content":[{{"type":"tool_result","content":[{{"type":"text","text":"工具文本不入语料"}},{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{PNG_B64}"}}}}]}}]}}}}"#
+            ),
+        )
+        .unwrap();
+        let ad: Arc<dyn AgentAdapter> = Arc::new(ClaudeCodeAdapter);
+        let files = ad.list_sessions(dir.path(), None).unwrap();
+        let segs = ad.parse(&files[0]).unwrap();
+        assert_eq!(
+            segs[0].messages.len(),
+            2,
+            "两条消息都产出（第二条靠占位行非空）"
+        );
+        assert_eq!(
+            segs[0].messages[0].1,
+            format!("看这张架构图\n[图片 sha256={PNG_SHA} mime=image/png bytes=70]"),
+            "顶层 image part → 占位引用行（指纹=解码字节 sha256）"
+        );
+        assert_eq!(
+            segs[0].messages[1].1,
+            format!("[图片 sha256={PNG_SHA} mime=image/png bytes=70]"),
+            "tool_result 内 image → 占位行；tool_result text 仍剥离（M35 契约）"
+        );
+    }
+
+    #[test]
+    fn bad_base64_and_non_base64_source_degrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj-deg");
+        std::fs::create_dir_all(&proj).unwrap();
+        let p = proj.join("sess-deg.jsonl");
+        std::fs::write(
+            &p,
+            r#"{"type":"user","timestamp":"2026-11-28T02:00:00.000Z","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"!!!"}}]}}
+{"type":"user","timestamp":"2026-11-28T02:01:00.000Z","message":{"role":"user","content":[{"type":"image","source":{"type":"file","file_id":"file-123"}}]}}"#,
+        )
+        .unwrap();
+        let ad: Arc<dyn AgentAdapter> = Arc::new(ClaudeCodeAdapter);
+        let files = ad.list_sessions(dir.path(), None).unwrap();
+        let segs = ad.parse(&files[0]).unwrap();
+        assert_eq!(segs[0].messages.len(), 2, "退化占位行仍非空 → 消息产出");
+        assert_eq!(
+            segs[0].messages[0].1, "[图片 sha256=? mime=image/png]",
+            "坏 base64 → 指纹不可得占位"
+        );
+        assert_eq!(
+            segs[0].messages[1].1, "[图片 sha256=? mime=?]",
+            "source 非 base64 形态 → 同退化（无 media_type）"
+        );
+    }
 
     #[test]
     fn parses_text_only_and_strips_tool_thinking_parts() {
