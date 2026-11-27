@@ -134,7 +134,7 @@ stdio（DirectBackend 进程内直调 core）与 http（RestBackend→REST，被
 | `config` | 客户端配置管理：`init` 建骨架 / `show` 查看 / `set <KEY> <VALUE>`（auth_token 展示尾 4 位脱敏） |
 | `doctor` | 连通性自检：REST /api/index + MCP /mcp initialize 握手，任一失败退出码 1 |
 | `embed` | 向量回填（REST 调 `POST /api/admin/embed-backfill`，服务端持有 embedder；幂等；`--batch` 缺省 32） |
-| `ingest <AGENT>` | Agent session 历史导入（`--path` / `--since` / `--limit` / `--dry-run`；幂等可重放，走 `POST /api/capture`；支持矩阵见 [docs/integrations.md](integrations.md) §3） |
+| `ingest <AGENT>` | Agent session 历史导入（`--path` / `--since` / `--limit` / `--dry-run`；幂等可重放，走 `POST /api/capture`；支持矩阵见 [docs/integrations.md](integrations.md) §3）。M59 由 `import` 改名而来——既有脚本/hooks 须跟改（`lingtai import <agent>` 现在落在新他牌记忆导入命令上且拒绝位置参数） |
 | `import` | 他牌记忆/rules 导入（M59，`gen` 的反向通道）：五格式 + `auto` 逐文件嗅探；经 `POST /api/memories/upsert-by-source` 直 active 入库，source 键 `import:<fmt>:<rel>#<n>`——六 flag 与 source 键纪律见下 import 段；格式明细与双向闭环见 [docs/integrations.md](integrations.md) §5 |
 | `pull` | 共享记忆 OKF 文件树拉取——离线检索兜底（快照视图语义；`--out` 缺省 `[client] shared_cache_dir` → `~/.lingtai/shared-cache`） |
 | `watch` | auto memory 目录跨机双向同步（`--dir` / `--debounce-ms` 缺省 2000 / `--pull-secs` 缺省 30；启动先 pull 后 push） |

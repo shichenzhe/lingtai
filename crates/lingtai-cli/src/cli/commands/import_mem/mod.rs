@@ -353,12 +353,17 @@ pub(crate) async fn run_with(
 }
 
 /// 递归收集 dir 下全部 `.md`/`.mdc` 文件（大小写不敏感——与 sniff 的
-/// `.mdc` 判定同宽）。
+/// `.mdc` 判定同宽）。目录符号链接不跟随（`symlink_metadata` 判真身，
+/// 防 `--path` 下含 symlink 环无限递归；文件 symlink 照常收集——读时
+/// 失败走文件级 skipped 容错）。
 fn collect_md_files(dir: &Path) -> Result<Vec<PathBuf>> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
         for entry in std::fs::read_dir(dir)? {
-            let path = entry?.path();
-            if path.is_dir() {
+            let entry = entry?;
+            let path = entry.path();
+            // entry.file_type() 基于 symlink_metadata——目录 symlink 的
+            // file_type() 是 symlink 而非 dir，is_dir() 恒 false 即不跟随。
+            if entry.file_type()?.is_dir() {
                 walk(&path, out)?;
             } else if path
                 .extension()
