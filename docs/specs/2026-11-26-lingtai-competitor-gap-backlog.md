@@ -108,7 +108,7 @@
 | T-1 | NL 时间解析（「上周的…」） | Mem0 temporal reasoning；mcp-memory-service | search 查询改写已挂 LLM（`[search]` 面零漂移设计），加时间解析档 | 小 |
 | T-2 | 复合过滤 AND/OR | Mem0 V2 filters | `/api/search` 参数扩展（additive） | 小 |
 | T-3 | Webhook/事件外发 | Zep webhooks | events 表外发订阅；与自家远期「交接单主动推送（webhook/IM）」同线 | 中 |
-| T-4 | 他牌记忆/rules 导入 | Claude `/import`、Codex `/import`、`/init` 吸收 `.cursor/rules`/`.windsurf`/`.clinerules` | ingest 家族加 rules/CLAUDE.md/markdown 记忆 adapter（gen 已单向输出，补反向） | 小中 |
+| T-4 | 他牌记忆/rules 导入 | Claude `/import`、Codex `/import`、`/init` 吸收 `.cursor/rules`/`.windsurf`/`.clinerules` | **已领取**：M58 · 分支 `m58-import-memories`（2026-11-27 领取；spec：`docs/specs/2026-11-27-lingtai-m58-import-memories-design.md`——裁定 R-M58-1..6：import 改名 ingest + 新 import 五格式解析器族 / ## 拆条 / upsert 直 active / `import:<fmt>:<rel>#<n>` source 键 / 零新依赖 / Redactor 过导） | 小中 |
 | T-5 | Python/TS SDK | 六家全有 + LangChain/LlamaIndex/CrewAI 等框架生态 | REST 面 SDK；MCP 已覆盖编码客户端，SDK 面向自研 app 嵌入场景 | 视定位 |
 | T-6 | install 目标扩展 | mem0 编辑器插件家族（Claude Code/Cursor/Codex/Kimi/OpenCode/Antigravity） | `lingtai install` 加 opencode/gemini-cli/trae 等（ingest 12 家 vs install 3 家不对称） | 小 |
 | T-7 | 限流/配额 | 托管平台标配 | 中间件 per-user rate limit（团队多用户面） | 低优先 |
