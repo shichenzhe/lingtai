@@ -4019,13 +4019,19 @@ struct UserExportQuery {
     format: Option<String>,
 }
 
-/// format 归一：缺省/白名单值 → Some(jsonl|md 纯旗)，非法 → None。
+/// format 归一：缺省（键缺席）→ jsonl；白名单值 → 纯旗；**显式空串/纯
+/// 空白/未知值 → None**（调用方出 400——Query 惯例「拼错立即可见」，
+/// M5 修复：不得静默折回缺省）。
 fn export_format(raw: Option<&str>) -> Option<&'static str> {
-    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+    match raw {
         None => Some("jsonl"),
-        Some("jsonl") => Some("jsonl"),
-        Some("md") => Some("md"),
-        Some(_) => None,
+        Some(s) => match s.trim() {
+            "jsonl" => Some("jsonl"),
+            "md" => Some("md"),
+            // 显式空串/纯空白/未知值一律 None（400）——trim 后空串与其余
+            // 非白名单值同归（M5：不静默折回缺省）
+            _ => None,
+        },
     }
 }
 
@@ -4076,6 +4082,50 @@ fn memory_jsonl(m: &Memory) -> serde_json::Value {
     })
 }
 
+/// 多用户形态判定（R-M56-12）：export/purge 的 users 前置读（用户不存在
+/// 404）仅在本判定为真时生效。判据两条（形态面，非权限面——权限门各自
+/// 在前）：
+///
+/// - **LDAP 配置在场**：`st.ldap_verifier` 非空——与 login 管道同一判据口
+///   （`crate::login` 的「未配置恒 404」读同槽；JIT 建号可随时产生身份行，
+///   在场即多用户部署）；
+/// - **DB users 表有行**：`list_users()` 非空——users 表是唯一多用户身份
+///   供给路径（`[auth] tokens` 静态表已随 M15 夹具迁移退役，
+///   [`crate::auth::AuthIdentities::db_backed`] 注释在案）。
+///
+/// 两者皆无 = 无鉴权 / 单 token 信任态（无身份库）：u 不过前置读，按
+/// 谓词直取——export default 部署 = 全库、ghost u = 空 bundle 200；purge
+/// 对称可达（空集幂等全 0）。读库失败 → Err(500)（判定面 fail-closed，
+/// 不把存储故障静默折成信任态）。
+async fn multi_user_form(st: &Arc<AppState>) -> Result<bool, Response> {
+    if st.ldap_verifier.is_some() {
+        return Ok(true);
+    }
+    match st.lt.store.list_users().await {
+        Ok(rows) => Ok(!rows.is_empty()),
+        Err(e) => Err(error_response(e)),
+    }
+}
+
+/// users 前置读（R-M56-12）：多用户形态 + 非保留身份 → [`get_target_user`]
+/// （缺行 404）；bootstrap 超管 "default" 是 users 表外的配置身份（M15
+/// 注释在案）——在场性由配置自证，恒过前置读（多用户形态下超管导出/
+/// 抹除自己名下数据不受「config 身份不入表」牵连）；信任态（无鉴权/
+/// 单 token）整段跳过。
+async fn user_row_precheck(
+    st: &Arc<AppState>,
+    username: &str,
+    multi_user: bool,
+) -> Result<(), Response> {
+    if !multi_user || username == crate::auth::SUPER_USER {
+        return Ok(());
+    }
+    match get_target_user(st, username).await {
+        Ok(_) => Ok(()),
+        Err(resp) => Err(resp),
+    }
+}
+
 /// `GET /api/users/{u}/export?format=jsonl|md`（M56，spec §1，R-M56-2/4/6）：
 /// per-user 数据导出（GDPR Art.20）。内容 = [`StoreBackend::export_user_data`]
 /// 投影（`personal:<u>` 全 status + `owner=u` transcripts，他人/共享零混入）。
@@ -4093,16 +4143,18 @@ fn memory_jsonl(m: &Memory) -> serde_json::Value {
 /// **响应是原文**（R-M56-6：不接 redact——本人导本人/超管有权限，脱敏破坏
 /// 用途）。权限门：超管放行；普通用户（`scope_view` Some）强制 `u == 请求者`
 /// ，否则 404 与无行同文案（M53 防探测）；未认证 401（中间件面）；用户不
-/// 存在 404（users 族前置 [`get_user`]——仅鉴权形态读；无鉴权信任态无身份
-/// 库可查、天然放行：owner 恒 default，per-user 自然退化为全库，spec §1）。
+/// 存在 404（users 前置读**仅多用户形态**——R-M56-12：users 表有行或 LDAP
+/// 在场；无鉴权/单 token 信任态无身份库，u 按谓词直取：default 部署 =
+/// 全库、ghost u = 空 bundle 200，spec §1）。
 async fn users_export(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
     Path(username): Path<String>,
     Query(q): Query<UserExportQuery>,
 ) -> Response {
-    // 参数校验先于身份门（list_transcripts 空串守卫同序）：非法 format 对
-    // 任何请求者都是调用方错误，400 指路（Query 面惯例）
+    // format 校验先于 guard 构造：非法参数对任何身份都是调用方错误（省
+    // 一次 ACL 快照）；未认证 401 由鉴权中间件先行——先于本 handler 全部
+    // 逻辑，故本序只对已认证请求有意义。400 指路（Query 面惯例）
     let fmt = match export_format(q.format.as_deref()) {
         Some(f) => f,
         None => {
@@ -4129,13 +4181,15 @@ async fn users_export(
             return user_export_not_found(&username);
         }
     }
-    // users 族前置读（用户不存在 404）——仅鉴权形态（guard.user() None =
-    // 无鉴权信任态）：空 users 表部署下 per-user 导出须可达——owner 恒
-    // default 退化全库，不查身份表
-    if guard.user().is_some() {
-        if let Err(resp) = get_target_user(&st, &username).await {
-            return resp;
-        }
+    // users 前置读（R-M56-12）：仅多用户形态 + 非 SUPER_USER——信任态
+    // （无鉴权/单 token）无身份库，u 按谓词直取（default = 全库、
+    // ghost = 空 bundle 200）
+    let multi = match multi_user_form(&st).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = user_row_precheck(&st, &username, multi).await {
+        return resp;
     }
     let bundle = match st.lt.store.export_user_data(&username).await {
         Ok(b) => b,
@@ -4236,23 +4290,32 @@ async fn users_export(
 /// purge body 的 scope 值域解析结果（REST 值 → core 枚举）。
 ///
 /// 解析规则（spec §2）：**空 body / `{}` / 缺 `scope` 键 → 缺省 memories**；
-/// `"memories"` / `"full"` → 对应档；其余（含 null / 非串）→ Err(文案)（调用
-/// 方组 422 `{"error"}`）。走 `Bytes` + 授权门后显式解析（handoff 动作端点
-/// 先例——Json 提取器会在权限门前拒收，越权者凭 body 形态差异拿到独立
-/// 响应面）。
+/// `"memories"` / `"full"` → 对应档；**键在场但值非串（null/数字/数组）→
+/// Err**（Important-1 修复：`as_str()` 不得折叠 None 静默落缺省——破坏性
+/// 端点的 body 语义不可静默重释）；其余串 → Err(值域指路)。调用方组 422
+/// `{"error"}`。走 `Bytes` + 授权门后显式解析（handoff 动作端点先例——
+/// Json 提取器会在权限门前拒收，越权者凭 body 形态差异拿到独立响应面）。
 fn parse_purge_scope(body: &[u8]) -> Result<PurgeScope, String> {
-    let raw: Option<String> = if body.is_empty() {
-        None
-    } else {
-        match serde_json::from_slice::<serde_json::Value>(body) {
-            Ok(v) => v.get("scope").and_then(|s| s.as_str()).map(String::from),
-            Err(e) => return Err(format!("请求体 JSON 解析失败：{e}")),
-        }
+    if body.is_empty() {
+        return Ok(PurgeScope::Memories);
+    }
+    let v: serde_json::Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return Err(format!("请求体 JSON 解析失败：{e}")),
     };
-    match raw.as_deref() {
-        None | Some("memories") => Ok(PurgeScope::Memories),
-        Some("full") => Ok(PurgeScope::Full),
-        Some(other) => Err(format!("scope {other:?} 非法（memories | full）")),
+    let raw = match v.get("scope") {
+        // 缺键 = 缺省 memories（调用方省略，非错误）
+        None => return Ok(PurgeScope::Memories),
+        // 键在场必须是串——非串形态显式拒收
+        Some(s) => match s.as_str() {
+            Some(s) => s,
+            None => return Err(format!("scope 须为字符串（memories | full），got {s}")),
+        },
+    };
+    match raw {
+        "memories" => Ok(PurgeScope::Memories),
+        "full" => Ok(PurgeScope::Full),
+        other => Err(format!("scope {other:?} 非法（memories | full）")),
     }
 }
 
@@ -4277,10 +4340,13 @@ fn purge_counts_json(c: &PurgeCounts) -> serde_json::Value {
 /// spec §2，R-M56-3/4）：per-user 分层抹除（GDPR 删除权）。**仅超管**
 /// （[`crate::auth::user_management_denied`] 族——不可逆高危 + 离职场景
 /// 本人常失联，无自毁路径；无鉴权放行=trusted）；404 用户不存在（users
-/// 族前置读）；编排见 [`crate::purge`]（core purge 单事务 → tantivy 索引
-/// 清理）；响应 200 + counts 十键。tombstone（`user.purged`）由 core 事务
-/// 末承担（actor = operator = `human:<请求者名>`，身份解析同审计惯例），
-/// serve 层不重复落。**幂等**：重跑对空集操作 = 全计数 0、tombstone 再落。
+/// 前置读**仅多用户形态**——R-M56-12 判定同 export：users 表有行或 LDAP
+/// 在场；信任态对任意 u 对称可达，空集幂等全 0）；body 解析见
+/// [`parse_purge_scope`]（缺省 memories、非串/非法 422）；编排见
+/// [`crate::purge`]（core purge 单事务 → tantivy 索引清理）；响应 200 +
+/// counts 十键。tombstone（`user.purged`）由 core 事务末承担（actor =
+/// operator = `human:<请求者名>`，身份解析同审计惯例），serve 层不重复落。
+/// **幂等**：重跑对空集操作 = 全计数 0、tombstone 再落。
 async fn users_purge(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -4291,7 +4357,12 @@ async fn users_purge(
     if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
         return denied;
     }
-    if let Err(resp) = get_target_user(&st, &username).await {
+    // users 前置读（R-M56-12）：仅多用户形态 + 非 SUPER_USER（同 export）
+    let multi = match multi_user_form(&st).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = user_row_precheck(&st, &username, multi).await {
         return resp;
     }
     // 授权门 + 存在性全过才解析 body（越权者拿 403/404，body 形态差异无

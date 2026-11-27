@@ -35,7 +35,7 @@ use common::authed_test_app;
 /// bootstrap 超管 token（[server] auth_token 的等价入参）。
 const BOOTSTRAP: &str = "tok-m56-t4-bootstrap";
 
-/// 测试数据目录守卫（users.rs / transcripts.rs 同款：tantovy 收尾线程
+/// 测试数据目录守卫（users.rs / transcripts.rs 同款：tantivy 收尾线程
 /// 异步，小步重试清理）。
 struct DataDir {
     inner: Option<tempfile::TempDir>,
@@ -384,12 +384,15 @@ async fn export_permission_matrix_and_validation() {
     assert_eq!(s, StatusCode::OK);
 
     // 普通他人 → 404，且与「用户不存在」同文案同码（M53 防探测同款）。
-    // 同文案对照：另一 app 实例（u1 不存在）超管请求同名用户。
+    // 同文案对照：另一 app 实例（u1 不存在）超管请求同名用户——建一号
+    // 使 users 表有行（R-M56-12：users 前置读仅多用户形态生效，空表 =
+    // 信任态 200）。
     let dir2 = DataDir::new();
     let (app2, _lt2) = authed_test_app(dir2.path(), BOOTSTRAP);
+    let _occupant = create_user_token(&app2, "occupant").await;
     let (s_ghost, _, ghost_bytes) =
         raw_req(&app2, "GET", "/api/users/u1/export", Some(BOOTSTRAP), "").await;
-    assert_eq!(s_ghost, StatusCode::NOT_FOUND, "用户不存在应 404");
+    assert_eq!(s_ghost, StatusCode::NOT_FOUND, "多用户形态用户不存在应 404");
     let (s_probe, _, probe_bytes) =
         raw_req(&app, "GET", "/api/users/u1/export", Some(&u2), "").await;
     assert_eq!(s_probe, StatusCode::NOT_FOUND, "普通他人应 404（防探测）");
@@ -415,6 +418,27 @@ async fn export_permission_matrix_and_validation() {
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "format 非法应 400：{body}");
     assert!(body["error"].as_str().is_some());
+
+    // M5：显式空串 / 纯空白 → 400（沿 Query 惯例「拼错立即可见」——
+    // 不得静默折回缺省 jsonl）
+    let (s, _, _) = raw_req(
+        &app,
+        "GET",
+        "/api/users/u1/export?format=",
+        Some(BOOTSTRAP),
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "format= 空串应 400");
+    let (s, _, _) = raw_req(
+        &app,
+        "GET",
+        "/api/users/u1/export?format=%20%20",
+        Some(BOOTSTRAP),
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "format= 纯空白应 400");
 }
 
 /// 无鉴权形态：owner 恒 default 退化全库（不构造视图、不读 users 表）。
@@ -463,6 +487,104 @@ async fn export_noauth_degenerates_to_default_full_library() {
 fn text_lines_first(bytes: &[u8]) -> Option<serde_json::Value> {
     let text = String::from_utf8_lossy(bytes);
     serde_json::from_str(text.lines().next()?).ok()
+}
+
+/// R-M56-12 单 token 信任态臂：users 前置读不生效（users 表无行且无
+/// LDAP = 非多用户形态）——`GET /api/users/default/export` = 全库（M8 形态
+/// `build_router_with_auth`：单 token 映射超管 "default"，身份不入 users
+/// 表，default 名下即全库）；ghost u = 空 bundle 200。
+#[tokio::test]
+async fn export_single_token_trusted_full_library() {
+    let dir = DataDir::new();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let _m1 = seed_mem(
+        &lt,
+        "personal:default",
+        "单 token 全库行一",
+        MemoryStatus::Active,
+    )
+    .await;
+    let _m2 = seed_mem(
+        &lt,
+        "personal:default",
+        "单 token 全库行二",
+        MemoryStatus::Active,
+    )
+    .await;
+    let _t = seed_transcript(&lt, "default", "s-st", "单 token 原文").await;
+
+    let state = AppState {
+        lt: Arc::clone(&lt),
+        governance: lingtai_serve::governance::GovernanceGate::default(),
+        l0: GenState::default(),
+        ldap: None,
+        ldap_verifier: None,
+        mcp: MemServer {
+            backend: Arc::new(DirectBackend::with_defaults(Arc::clone(&lt))),
+            default_scope: "personal:default".into(),
+        },
+    };
+    let app = lingtai_serve::build_router_with_auth(state, Some("tok-m56-single".into()));
+
+    // default 导出 = 全库（不带 404——单 token 信任态无身份库可查）
+    let (status, _, bytes) = raw_req(
+        &app,
+        "GET",
+        "/api/users/default/export",
+        Some("tok-m56-single"),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "单 token 形态 default 导出应 200");
+    let meta = text_lines_first(&bytes).expect("default 导出应有 meta 首行");
+    assert_eq!(meta["counts"]["memories"], 2, "default 部署 = 全库：{meta}");
+    assert_eq!(meta["counts"]["transcripts"], 1);
+    // ghost u = 空 bundle 200（谓词直取，不过前置读）
+    let (status, _, bytes) = raw_req(
+        &app,
+        "GET",
+        "/api/users/ghost/export",
+        Some("tok-m56-single"),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "单 token 信任态 ghost 不 404");
+    let meta = text_lines_first(&bytes).expect("ghost 导出应有 meta 首行");
+    assert_eq!(meta["counts"]["memories"], 0);
+}
+
+/// R-M56-12 无鉴权信任态 purge 臂：users 表无行且无 LDAP = 非多用户形态
+/// ——purge 对任意 u 对称可达（空集幂等全 0 + tombstone 由 core 落）。
+#[tokio::test]
+async fn purge_noauth_ghost_idempotent_zero_counts() {
+    let dir = DataDir::new();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let noauth = noauth_router(&lt);
+
+    let (s, counts) = json_req(&noauth, "POST", "/api/users/ghost/purge", None, "{}").await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "信任态 ghost purge 应 200（不过前置读）：{counts}"
+    );
+    for key in [
+        "memories",
+        "versions",
+        "vectors",
+        "edges",
+        "entities",
+        "entity_relations",
+        "transcripts",
+        "handoffs",
+        "events_anonymized",
+        "surviving_versions_anonymized",
+    ] {
+        assert_eq!(counts[key], 0, "空集幂等全 0（{key}）：{counts}");
+    }
+    // 重跑仍 200 全 0（幂等）
+    let (s, counts2) = json_req(&noauth, "POST", "/api/users/ghost/purge", None, "{}").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(counts2["memories"], 0, "{counts2}");
 }
 
 // ---- purge ----
@@ -517,6 +639,34 @@ async fn purge_admin_gate_and_404_and_noauth_trusted() {
         s,
         StatusCode::UNPROCESSABLE_ENTITY,
         "scope 非法应 422：{body}"
+    );
+    // 键在场但值非串（null / 数字）→ 422——破坏性端点不静默重释为缺省
+    // （Important-1：原实现 as_str() 折叠 None → 静默落 memories 档）
+    let (s, body) = json_req(
+        &app,
+        "POST",
+        "/api/users/u1/purge",
+        Some(BOOTSTRAP),
+        r#"{"scope":null}"#,
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "scope=null 应 422：{body}"
+    );
+    let (s, body) = json_req(
+        &app,
+        "POST",
+        "/api/users/u1/purge",
+        Some(BOOTSTRAP),
+        r#"{"scope":42}"#,
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "scope=42 应 422：{body}"
     );
 
     // 无鉴权信任态：放行（同 users 族管理门口径——本地单机是信任边界）

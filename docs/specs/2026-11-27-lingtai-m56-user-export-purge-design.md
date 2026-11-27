@@ -24,13 +24,13 @@
 - **内容口径**：`personal:<u>` scope 全部记忆行（**全 status**——含 conflict/archived，数据主体有权拿到全部）+ `owner=u` transcripts（含指针消费面所需的 id/machine/session_id 元数据）。
 - **jsonl 形态**：每行一个 JSON 对象；首行 meta（`{"kind":"export.meta", username, generated_at, counts}`），随后 `{"kind":"memory", ...全字段}` / `{"kind":"transcript", ...}`。
 - **md 形态**：单流拼接——导出头部 + 逐记忆 `memory_md` frontmatter 块 + transcripts `transcript_md` 块。
-- **权限**：超管放行；普通用户强制 `u == 请求者`（scope_view Some 分支，M53 owner 硬门同款语义）否则 404（防探测，与 M53 同文案）；无鉴权/单 token：owner 恒 default，per-user 自然退化为全库（现状语义）。
+- **权限**：超管放行；普通用户强制 `u == 请求者`（scope_view Some 分支，M53 owner 硬门同款语义）否则 404（防探测，与 M53 同文案）；无鉴权/单 token：owner 恒 default，per-user 自然退化为全库（现状语义）。〔勘误 2026-11-27（R-M56-12）：下方「用户不存在 → 404」的 users 前置读**仅多用户形态生效**（判定 = DB users 表有行或 LDAP 配置在场）；无鉴权与单 token 信任态 u 不过前置读——export 按谓词直取（default 部署 = 全库、ghost u = 空 bundle 200）；bootstrap 超管 "default" 是 users 表外配置身份，在场性由配置自证恒过前置读〕
 - **响应**：`Content-Type: application/x-ndjson`（jsonl）/ `text/markdown`（md）+ `Content-Disposition: attachment; filename="lingtai-export-<u>.<ext>"`。
 - 用户不存在 → 404（与 users 族同款）。
 
 ## 2. Purge（删路径）
 
-- `POST /api/users/{u}/purge`，body `{"scope": "memories"|"full"}`（缺省 memories；非法值 422）。**仅超管**（user_management_denied 族）。用户不存在 → 404。**幂等**：重跑对空集操作 = 各计数 0、tombstone 再落一条。
+- `POST /api/users/{u}/purge`，body `{"scope": "memories"|"full"}`（缺省 memories；非法值 422）。**仅超管**（user_management_denied 族）。用户不存在 → 404。**幂等**：重跑对空集操作 = 各计数 0、tombstone 再落一条。〔勘误 2026-11-27（R-M56-12）：「用户不存在 → 404」判定同 §1 勘误——users 前置读仅多用户形态（users 表有行或 LDAP 在场）；信任态（无鉴权/单 token）purge 对任意 u 对称可达（谓词直取，空集幂等全 0）〕
 - **memories 档清理序**（FK 硬约束——memory_versions/memory_vectors 先于 memories）：
   1. 定位：`personal:<u>` scope 全部 memories id 集（全 status）
   2. `DELETE memory_versions WHERE memory_id IN 集`

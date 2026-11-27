@@ -1691,12 +1691,13 @@ impl SqliteStore {
     pub(crate) fn export_user_data(&self, username: &str) -> anyhow::Result<ExportBundle> {
         let personal = format!("personal:{username}");
         let conn = self.inner.conn.lock().unwrap();
+        // 判主谓词走 [`Self::PERSONAL_PRED`] 单点（M4 修复：purge 侧同常量
+        // ——消除双份物理拷贝的漂移面）
         let mut stmt = conn.prepare(&format!(
             "SELECT {MEMORY_COLS} FROM memories
-             WHERE (scope = ?1
-                    OR (substr(scope, 1, length(?1)) = ?1
-                        AND substr(scope, length(?1) + 1, 1) = ':'))
-             ORDER BY modified_at DESC, id ASC"
+             WHERE {}
+             ORDER BY modified_at DESC, id ASC",
+            Self::PERSONAL_PRED
         ))?;
         let memories = stmt
             .query_map(params![personal], row_to_memory)?
@@ -1717,11 +1718,12 @@ impl SqliteStore {
     }
 
     /// （M56 Task 2，spec §2）`personal:<u>` 判主谓词（T1
-    /// [`SqliteStore::export_user_data`] 同式，R-M56-9：两段精确 ∪ 冒号
-    /// 后继子树——substr 字节序等值不走 LIKE，`personal:u1` 不误收
-    /// `personal:u11`；M32 三段子 scope 归首段 owner）。`?1` 绑
-    /// `personal:<username>` 全形；多表复用（memories 子查询/直删、
-    /// entities、entity_relations）。
+    /// [`SqliteStore::export_user_data`] 与 T2 [`SqliteStore::purge_user_data`]
+    /// **共用本常量单点**——M4 修复：消除双份物理拷贝漂移面；R-M56-9：
+    /// 两段精确 ∪ 冒号后继子树——substr 字节序等值不走 LIKE，
+    /// `personal:u1` 不误收 `personal:u11`；M32 三段子 scope 归首段
+    /// owner）。`?1` 绑 `personal:<username>` 全形；多表复用（memories
+    /// 子查询/直删、entities、entity_relations）。
     const PERSONAL_PRED: &str = "(scope = ?1
         OR (substr(scope, 1, length(?1)) = ?1
             AND substr(scope, length(?1) + 1, 1) = ':'))";

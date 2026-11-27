@@ -1564,7 +1564,8 @@ fn extversion_at_least(ver: &str, want_ma: u32, want_mi: u32) -> bool {
 
 impl PgStore {
     /// （M56 Task 2，spec §2）`personal:<u>` 判主谓词（T1
-    /// [`PgStore::export_user_data`] 同式，与 SQLite 版**逐字对齐**——
+    /// [`PgStore::export_user_data`] 与 T2 purge **共用本常量单点**——M4
+    /// 修复：消除双份物理拷贝漂移面；与 SQLite 版**逐字对齐**——
     /// `$1::text` 绑 `personal:<username>` 全形，substr 字节序等值不走
     /// ILIKE）。多表复用（memories 子查询/直删、entities、
     /// entity_relations）；[`Self::purge_user_data`] 消费。
@@ -2347,12 +2348,13 @@ impl StoreBackend for PgStore {
     /// RFC3339 定长串（[`row_to_transcript`] 既有口径）。
     async fn export_user_data(&self, username: &str) -> anyhow::Result<ExportBundle> {
         let personal = format!("personal:{username}");
+        // 判主谓词走 [`Self::PERSONAL_PRED`] 单点（M4 修复：purge 侧同常量
+        // ——消除双份物理拷贝的漂移面）
         let memory_rows = sqlx::query(&format!(
             "SELECT {MEMORY_COLS} FROM memories
-             WHERE (scope = $1::text
-                    OR (substr(scope, 1, length($1::text)) = $1::text
-                        AND substr(scope, length($1::text) + 1, 1) = ':'))
-             ORDER BY modified_at DESC, id ASC"
+             WHERE {}
+             ORDER BY modified_at DESC, id ASC",
+            Self::PERSONAL_PRED
         ))
         .bind(&personal)
         .fetch_all(&self.pool)
