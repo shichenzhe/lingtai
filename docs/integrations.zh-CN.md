@@ -74,9 +74,9 @@ Claude Code 是集成最深的客户端：提供**完整集成物**（MCP settin
 | `codex` | `~/.codex/config.toml` 的 `[mcp_servers.lingtai]` 段 |
 | `cursor` | `~/.cursor/mcp.json` 的 `mcpServers.lingtai` 键 |
 | `gemini-cli` | `~/.gemini/settings.json` 的 `mcpServers.lingtai` 键（M63） |
-| `opencode` | `~/.config/opencode/opencode.json` 的 `mcp.lingtai` 键——OpenCode 异构形态 `{"type": "local", "command": ["<exe>", "local"]}`（argv 数组，M63） |
+| `opencode` | `~/.config/opencode/opencode.json` 的 `mcp.servers.lingtai` 键——OpenCode V2 两级键路径（`mcp` 下直挂服务器名的 V1 扁平形已废弃，不写），条目为异构形态 `{"type": "local", "command": ["<exe>", "local"]}`（argv 数组，M63） |
 
-形态：五 target 注册的都是 **stdio 网关** `lingtai local`——`command` 为 install 运行时 lingtai 二进制的绝对路径（客户端拉起不依赖 PATH），command/args 两键形 `args = ["local"]`、OpenCode argv 数组形同列；写入的客户端配置不含任何凭证，凭证收敛在 `~/.lingtai/config.toml`（由 `local` 网关与 CLI 面读取）。
+形态：五 target 注册的都是 **stdio 网关** `lingtai local`——`command` 为 install 运行时 lingtai 二进制的绝对路径（客户端拉起不依赖 PATH），command/args 两键形 `args = ["local"]`、OpenCode argv 数组形同列；写入的客户端配置不含任何凭证，凭证收敛在 `~/.lingtai/config.toml`（由 `local` 网关与 CLI 面读取）。已知边界：OpenCode 落点固定 `~/.config/opencode/opencode.json`，不读 `XDG_CONFIG_HOME` 重定向（五 target 中唯一 XDG 规范消费者）。
 
 语义：install 重跑幂等（同段/键整体替换、hooks 条目收敛为恰一组、记忆规范 marker 段恒恰一段；客户端配置 JSON 损坏或 marker 段未闭合时报错——报错前已完成的部分写入就地保留，单步各自幂等，重跑收敛）；uninstall 对称移除 install 写入物——不动用户其他配置，无已安装内容即幂等无操作。装完重启客户端生效，`lingtai doctor` 验证服务端连通（未配置服务端地址先 `lingtai config init` + `lingtai config set server_url <serve 地址>`）。服务端开了 LDAP（M50）时凭证半步同样自助：`lingtai login`（用户名+密码 → token 写入 `[client] auth_token`，文件不存在骨架起步）替代管理员发 token——install 接线，login 递凭证。
 

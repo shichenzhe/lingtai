@@ -156,10 +156,11 @@ fn write_json_pretty(path: &Path, v: &serde_json::Value) -> Result<()> {
     write_text(path, &out)
 }
 
-/// 删 JSON 配置的 <container>.lingtai 键（JSON 目标 uninstall 共用）：
-/// 文件缺失/键不存在 = 幂等无操作不重写；容器删空保留空对象。返回动作
-/// 描述行（空 vec = 无操作）。
-fn uninstall_json_mcp_entry(path: &Path, container: &str) -> Result<Vec<String>> {
+/// 删 JSON 配置的 <键路径>.lingtai 键（JSON 目标 uninstall 共用；键路径
+/// 一级如 ["mcpServers"]、两级如 ["mcp", "servers"]）：文件缺失/键不存
+/// 在 = 幂等无操作不重写；容器删空保留空对象。返回动作描述行（空 vec =
+/// 无操作）。
+fn uninstall_json_mcp_entry(path: &Path, keys: &[&str]) -> Result<Vec<String>> {
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -173,17 +174,25 @@ fn uninstall_json_mcp_entry(path: &Path, container: &str) -> Result<Vec<String>>
             path.display()
         )
     })?;
-    let removed = v
-        .get_mut(container)
-        .and_then(serde_json::Value::as_object_mut)
-        .is_some_and(|servers| servers.remove("lingtai").is_some());
-    if !removed {
+    // 沿键路径下钻到最后一级容器（中间/末端非对象或缺失 = 键不存在，幂等）
+    let mut cursor: &mut serde_json::Value = &mut v;
+    for key in keys {
+        cursor = match cursor.get_mut(key) {
+            Some(next) if next.is_object() => next,
+            _ => return Ok(vec![]),
+        };
+    }
+    let Some(container) = cursor.as_object_mut() else {
+        return Ok(vec![]);
+    };
+    if container.remove("lingtai").is_none() {
         return Ok(vec![]);
     }
     write_json_pretty(path, &v)?;
     Ok(vec![format!(
-        "  − MCP 注销 ← {} ({container}.lingtai)",
-        path.display()
+        "  − MCP 注销 ← {} ({}.lingtai)",
+        path.display(),
+        keys.join(".")
     )])
 }
 
@@ -329,20 +338,26 @@ pub(crate) fn install_gemini_cli(home: &Path, exe_path: &Path) -> Result<Vec<Str
     )])
 }
 
-/// 写 ~/.config/opencode/opencode.json 的 mcp.lingtai（M63；JSON merge，
-/// opencode 异构形态：type=local + command 为 argv 数组〔exe 与子命令
-/// 同列〕，非 command/args 两键形）。返回动作描述行。
+/// 写 ~/.config/opencode/opencode.json 的 mcp.servers.lingtai（M63；JSON
+/// merge。opencode 两条异构：键路径两级〔V2 规范——mcp 下直挂服务器名
+/// 的 V1 扁平形官方 schema 已标 deprecated，不写〕+ 条目为 type=local 与
+/// command argv 数组〔exe 与子命令同列〕，非 command/args 两键形）。
+/// 返回动作描述行。
 pub(crate) fn install_opencode(home: &Path, exe_path: &Path) -> Result<Vec<String>> {
     let path = opencode_config_path(home);
     let mut v = read_json_for_merge(&path)?;
     ensure_object_key(&v, "mcp", &path)?;
-    v["mcp"]["lingtai"] = serde_json::json!({
+    if let Some(mcp) = v.get("mcp") {
+        ensure_object_key(mcp, "servers", &path)?;
+    }
+    // mcp 缺失时索引赋值自动建容器；servers 已守卫为对象或缺失
+    v["mcp"]["servers"]["lingtai"] = serde_json::json!({
         "type": "local",
         "command": [exe_path.display().to_string(), "local"],
     });
     write_json_pretty(&path, &v)?;
     Ok(vec![format!(
-        "  ✓ MCP 注册 → {} (mcp.lingtai, local: lingtai local)",
+        "  ✓ MCP 注册 → {} (mcp.servers.lingtai, local: lingtai local)",
         path.display()
     )])
 }
@@ -373,19 +388,19 @@ pub(crate) fn uninstall_codex(home: &Path) -> Result<Vec<String>> {
 /// 删 ~/.cursor/mcp.json 的 mcpServers.lingtai 键（键不存在 = 幂等无操作；
 /// mcpServers 删空后保留空对象）。返回动作描述行。
 pub(crate) fn uninstall_cursor(home: &Path) -> Result<Vec<String>> {
-    uninstall_json_mcp_entry(&cursor_mcp_path(home), "mcpServers")
+    uninstall_json_mcp_entry(&cursor_mcp_path(home), &["mcpServers"])
 }
 
 /// 删 ~/.gemini/settings.json 的 mcpServers.lingtai 键（M63；幂等语义同
 /// cursor——键不存在不重写、容器保留）。
 pub(crate) fn uninstall_gemini_cli(home: &Path) -> Result<Vec<String>> {
-    uninstall_json_mcp_entry(&gemini_settings_path(home), "mcpServers")
+    uninstall_json_mcp_entry(&gemini_settings_path(home), &["mcpServers"])
 }
 
-/// 删 ~/.config/opencode/opencode.json 的 mcp.lingtai 键（M63；幂等语义同
-/// 上，容器键名为 mcp）。
+/// 删 ~/.config/opencode/opencode.json 的 mcp.servers.lingtai 键（M63；
+/// V2 两级键路径，幂等语义同上）。
 pub(crate) fn uninstall_opencode(home: &Path) -> Result<Vec<String>> {
-    uninstall_json_mcp_entry(&opencode_config_path(home), "mcp")
+    uninstall_json_mcp_entry(&opencode_config_path(home), &["mcp", "servers"])
 }
 
 // ---- claude-code：hooks 内嵌 + MCP/hooks 配置 merge + 记忆规范段 ----
@@ -635,36 +650,15 @@ pub(crate) fn install_claude_code(home: &Path, exe_path: &Path) -> Result<Vec<St
 /// 删 ~/.claude.json 的 mcpServers.lingtai 键。文件缺失/键缺失/mcpServers
 /// 非对象 = 幂等无操作（不重写文件）；JSON 解析失败报错带路径上下文。
 fn uninstall_claude_mcp(home: &Path) -> Result<Option<String>> {
-    let path = claude_json_path(home);
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(anyhow::Error::new(e).context(format!("读取 {} 失败", path.display())));
+    // M63 收口进 uninstall_json_mcp_entry（行为/文案零漂移），Option 形仅
+    // 适配四件套聚合（[].is_empty() → None，取首行动作行）
+    uninstall_json_mcp_entry(&claude_json_path(home), &["mcpServers"]).map(|mut lines| {
+        if lines.is_empty() {
+            None
+        } else {
+            Some(lines.remove(0))
         }
-    };
-    let mut v: serde_json::Value = serde_json::from_str(&raw).with_context(|| {
-        format!(
-            "解析 {} 失败（JSON 损坏，请手工修复后重试）",
-            path.display()
-        )
-    })?;
-    // 仅删键不删容器：mcpServers 删空后保留空对象
-    let removed = v
-        .get_mut("mcpServers")
-        .and_then(serde_json::Value::as_object_mut)
-        .is_some_and(|servers| servers.remove("lingtai").is_some());
-    if !removed {
-        return Ok(None);
-    }
-    let mut out = serde_json::to_string_pretty(&v)
-        .with_context(|| format!("序列化 {} 失败", path.display()))?;
-    out.push('\n');
-    write_text(&path, &out)?;
-    Ok(Some(format!(
-        "  − MCP 注销 ← {} (mcpServers.lingtai)",
-        path.display()
-    )))
+    })
 }
 
 /// 过滤 ~/.claude/settings.json hooks 三事件中我们的内层条目（与 install
@@ -1034,7 +1028,8 @@ mod tests {
     }
 
     // ---- opencode：JSON merge 异构（~/.config/opencode/opencode.json 的
-    // mcp.lingtai = {type:"local", command:[exe,"local"]}，M63） ----
+    // mcp.servers.lingtai = {type:"local", command:[exe,"local"]}，M63——
+    // V2 两级键路径：mcp 下直挂服务器名的 V1 扁平形官方已标 deprecated） ----
 
     #[test]
     fn opencode_install_creates_config_when_absent() {
@@ -1044,9 +1039,9 @@ mod tests {
             &fs::read_to_string(home.join(".config/opencode/opencode.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(v["mcp"]["lingtai"]["type"], "local");
-        assert_eq!(v["mcp"]["lingtai"]["command"][0], EXE);
-        assert_eq!(v["mcp"]["lingtai"]["command"][1], "local");
+        assert_eq!(v["mcp"]["servers"]["lingtai"]["type"], "local");
+        assert_eq!(v["mcp"]["servers"]["lingtai"]["command"][0], EXE);
+        assert_eq!(v["mcp"]["servers"]["lingtai"]["command"][1], "local");
         assert!(!lines.is_empty());
     }
 
@@ -1057,15 +1052,18 @@ mod tests {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(
             &p,
-            r#"{"theme": "dark", "mcp": {"other": {"type": "local", "command": ["foo"]}}}"#,
+            r#"{"theme": "dark", "mcp": {"servers": {"other": {"type": "local", "command": ["foo"]}}}}"#,
         )
         .unwrap();
         install_opencode(&home, Path::new(EXE)).unwrap();
         let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(v["theme"], "dark", "用户顶层配置保留");
-        assert_eq!(v["mcp"]["other"]["command"][0], "foo", "既有 server 保留");
-        assert_eq!(v["mcp"]["lingtai"]["type"], "local");
-        assert_eq!(v["mcp"]["lingtai"]["command"][0], EXE);
+        assert_eq!(
+            v["mcp"]["servers"]["other"]["command"][0], "foo",
+            "既有 server 保留"
+        );
+        assert_eq!(v["mcp"]["servers"]["lingtai"]["type"], "local");
+        assert_eq!(v["mcp"]["servers"]["lingtai"]["command"][0], EXE);
     }
 
     #[test]
@@ -1083,7 +1081,7 @@ mod tests {
 
     #[test]
     fn opencode_install_rejects_non_object_forms() {
-        // 顶层非对象 / mcp 非对象：拒绝写入且不重写文件
+        // 顶层 / mcp / mcp.servers 三级任一非对象：拒绝写入且不重写文件
         let (_d, home) = td();
         let p = home.join(".config/opencode/opencode.json");
         fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -1093,9 +1091,12 @@ mod tests {
         fs::write(&p, r#"{"mcp": [1]}"#).unwrap();
         let err = install_opencode(&home, Path::new(EXE)).unwrap_err();
         assert!(err.to_string().contains("mcp 不是 JSON 对象"), "{err}");
+        fs::write(&p, r#"{"mcp": {"servers": "x"}}"#).unwrap();
+        let err = install_opencode(&home, Path::new(EXE)).unwrap_err();
+        assert!(err.to_string().contains("servers 不是 JSON 对象"), "{err}");
         assert_eq!(
             fs::read_to_string(&p).unwrap(),
-            r#"{"mcp": [1]}"#,
+            r#"{"mcp": {"servers": "x"}}"#,
             "拒绝时不重写文件"
         );
     }
@@ -1107,13 +1108,29 @@ mod tests {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(
             &p,
-            r#"{"mcp": {"lingtai": {"type": "local", "command": ["x"]}, "other": {"type": "local", "command": ["foo"]}}}"#,
+            r#"{"mcp": {"servers": {"lingtai": {"type": "local", "command": ["x"]}, "other": {"type": "local", "command": ["foo"]}}}}"#,
         )
         .unwrap();
         let lines = uninstall_opencode(&home).unwrap();
         let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
-        assert!(v["mcp"].get("lingtai").is_none());
-        assert_eq!(v["mcp"]["other"]["command"][0], "foo", "其他 server 保留");
+        assert!(v["mcp"]["servers"].get("lingtai").is_none());
+        assert_eq!(
+            v["mcp"]["servers"]["other"]["command"][0], "foo",
+            "其他 server 保留"
+        );
+        // 容器删空后保留空对象（键删除不删容器——与其他 JSON 目标同语义）
+        let (_d2, home2) = td();
+        let p2 = home2.join(".config/opencode/opencode.json");
+        fs::create_dir_all(p2.parent().unwrap()).unwrap();
+        fs::write(
+            &p2,
+            r#"{"mcp": {"servers": {"lingtai": {"command": ["x"]}}}}"#,
+        )
+        .unwrap();
+        uninstall_opencode(&home2).unwrap();
+        let v2: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&p2).unwrap()).unwrap();
+        assert!(v2["mcp"]["servers"].is_object(), "容器保留空对象: {v2}");
         assert!(!lines.is_empty());
         // 键不存在 = 幂等无操作不重写文件
         let raw = fs::read_to_string(&p).unwrap();
@@ -1520,7 +1537,7 @@ mod tests {
                     &fs::read_to_string(home.join(".config/opencode/opencode.json")).unwrap(),
                 )
                 .unwrap();
-                v["mcp"].get("lingtai").is_none()
+                v["mcp"]["servers"].get("lingtai").is_none()
             }
         );
         assert!(!home.join(".lingtai/hooks").exists());
