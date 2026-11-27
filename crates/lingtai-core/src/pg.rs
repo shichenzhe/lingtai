@@ -6442,7 +6442,7 @@ mod dual_tests {
     }
 
     /// PG 独有用例宿主（M65，R-M65-1）：字段序裁定 = store 在前、guard 在
-    /// 后——Rust drop 逆序使 store（sqlx 池 = M20 守卫会话持有者）**先于**
+    /// 后——struct 字段按声明序 drop，使 store（sqlx 池 = M20 守卫会话持有者）**先于**
     /// PG_GUARD 释放，半开连接滞后窗口（colima 转发断开延迟）结构上被推出
     /// 互斥区外（M61 Harness 字段序同手法；M62 终审 IMP-1 收口）。
     struct PgCase {
