@@ -12715,7 +12715,7 @@ mod dual_tests {
     /// created_at 行间 2ms 错开备用），逐条挂 2 维贴近查询的向量（knn 面
     /// 全候选可达）。scope 是跨后端可比键（两库各自生成 ULID），返回
     /// id → scope 映射。
-    async fn seed_m61_corpus(lt: &Lingtai) -> std::collections::HashMap<String, String> {
+    async fn seed_m62_corpus(lt: &Lingtai) -> std::collections::HashMap<String, String> {
         let plan = [
             (MemoryType::Episodic, "team:a"),
             (MemoryType::Semantic, "team:b:c"),
@@ -12746,7 +12746,7 @@ mod dual_tests {
 
     /// 命中 id 集 → scope 键集（升序去重）——跨后端/跨面只比集合，
     /// 不比 BM25 分数与顺序（R-M16-3 集合级口径沿袭）。
-    fn m61_scope_keys<I: IntoIterator<Item = String>>(
+    fn m62_scope_keys<I: IntoIterator<Item = String>>(
         id2scope: &std::collections::HashMap<String, String>,
         ids: I,
     ) -> Vec<String> {
@@ -12772,7 +12772,7 @@ mod dual_tests {
             let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
                 .await
                 .unwrap();
-            let id2scope = seed_m61_corpus(&lt).await;
+            let id2scope = seed_m62_corpus(&lt).await;
             let types_multi = [MemoryType::Episodic, MemoryType::Semantic];
             let expect = vec!["team:a".to_string(), "team:b:c".to_string()];
 
@@ -12789,7 +12789,7 @@ mod dual_tests {
                 };
                 let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
                 assert_eq!(
-                    m61_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
+                    m62_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
                     want,
                     "[{name}] tantivy type 过滤命中集"
                 );
@@ -12801,7 +12801,7 @@ mod dual_tests {
                 .await
                 .unwrap();
             assert_eq!(
-                m61_scope_keys(&id2scope, rows.into_iter().map(|m| m.id)),
+                m62_scope_keys(&id2scope, rows.into_iter().map(|m| m.id)),
                 expect,
                 "[{name}] 列表 SQL type IN 命中集"
             );
@@ -12820,7 +12820,7 @@ mod dual_tests {
                 .await
                 .unwrap();
             assert_eq!(
-                m61_scope_keys(&id2scope, hits.into_iter().map(|(id, _)| id)),
+                m62_scope_keys(&id2scope, hits.into_iter().map(|(id, _)| id)),
                 expect,
                 "[{name}] knn type 多值命中集"
             );
@@ -12841,14 +12841,14 @@ mod dual_tests {
             let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
                 .await
                 .unwrap();
-            let id2scope = seed_m61_corpus(&lt).await;
+            let id2scope = seed_m62_corpus(&lt).await;
             let f = MemFilter {
                 type_: Some(vec![MemoryType::Episodic, MemoryType::Semantic]),
                 ..MemFilter::default()
             };
             let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
             assert_eq!(
-                m61_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
+                m62_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
                 vec!["team:a".to_string(), "team:b:c".to_string()],
                 "pg_search 主路径 type 多值命中集"
             );
@@ -12866,7 +12866,7 @@ mod dual_tests {
             let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
                 .await
                 .unwrap();
-            let id2scope = seed_m61_corpus(&lt).await;
+            let id2scope = seed_m62_corpus(&lt).await;
             // [team:a, team:*]：精确段 {team:a} ∪ 前缀段 {team:a, team:b:c}
             // = {team:a, team:b:c}（team:a 双段命中只计一次）
             let segs_multi = vec!["team:a".to_string(), "team:*".to_string()];
@@ -12887,7 +12887,7 @@ mod dual_tests {
                 };
                 let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
                 assert_eq!(
-                    m61_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
+                    m62_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
                     want,
                     "[{name}] tantivy scope 多段命中集"
                 );
@@ -12899,7 +12899,7 @@ mod dual_tests {
                 .await
                 .unwrap();
             assert_eq!(
-                m61_scope_keys(&id2scope, rows.into_iter().map(|m| m.id)),
+                m62_scope_keys(&id2scope, rows.into_iter().map(|m| m.id)),
                 expect,
                 "[{name}] 列表 SQL scope 多段命中集"
             );
@@ -12918,7 +12918,7 @@ mod dual_tests {
                 .await
                 .unwrap();
             assert_eq!(
-                m61_scope_keys(&id2scope, hits.into_iter().map(|(id, _)| id)),
+                m62_scope_keys(&id2scope, hits.into_iter().map(|(id, _)| id)),
                 expect,
                 "[{name}] knn scope 多段命中集"
             );
@@ -12936,14 +12936,14 @@ mod dual_tests {
             let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
                 .await
                 .unwrap();
-            let id2scope = seed_m61_corpus(&lt).await;
+            let id2scope = seed_m62_corpus(&lt).await;
             let f = MemFilter {
                 scope: Some(vec!["team:a".to_string(), "team:*".to_string()]),
                 ..MemFilter::default()
             };
             let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
             assert_eq!(
-                m61_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
+                m62_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
                 vec!["team:a".to_string(), "team:b:c".to_string()],
                 "pg_search 主路径 scope 多段命中集"
             );
@@ -12962,7 +12962,7 @@ mod dual_tests {
             let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
                 .await
                 .unwrap();
-            let id2scope = seed_m61_corpus(&lt).await;
+            let id2scope = seed_m62_corpus(&lt).await;
             let types_multi = [MemoryType::Episodic, MemoryType::Semantic];
             let segs_multi = vec!["team:a".to_string(), "project:*".to_string()];
             let expect = vec!["team:a".to_string()];
@@ -12975,7 +12975,7 @@ mod dual_tests {
             };
             let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
             assert_eq!(
-                m61_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
+                m62_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
                 expect,
                 "[{name}] tantivy 交叉 AND 命中集"
             );
@@ -12986,7 +12986,7 @@ mod dual_tests {
                 .await
                 .unwrap();
             assert_eq!(
-                m61_scope_keys(&id2scope, rows.into_iter().map(|m| m.id)),
+                m62_scope_keys(&id2scope, rows.into_iter().map(|m| m.id)),
                 expect,
                 "[{name}] 列表 SQL 交叉 AND 命中集"
             );
@@ -13005,7 +13005,7 @@ mod dual_tests {
                 .await
                 .unwrap();
             assert_eq!(
-                m61_scope_keys(&id2scope, hits.into_iter().map(|(id, _)| id)),
+                m62_scope_keys(&id2scope, hits.into_iter().map(|(id, _)| id)),
                 expect,
                 "[{name}] knn 交叉 AND 命中集"
             );
@@ -13023,7 +13023,7 @@ mod dual_tests {
             let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
                 .await
                 .unwrap();
-            let id2scope = seed_m61_corpus(&lt).await;
+            let id2scope = seed_m62_corpus(&lt).await;
             let f = MemFilter {
                 type_: Some(vec![MemoryType::Episodic, MemoryType::Semantic]),
                 scope: Some(vec!["team:a".to_string(), "project:*".to_string()]),
@@ -13031,7 +13031,7 @@ mod dual_tests {
             };
             let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
             assert_eq!(
-                m61_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
+                m62_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
                 vec!["team:a".to_string()],
                 "pg_search 主路径交叉 AND 命中集"
             );
@@ -13044,7 +13044,7 @@ mod dual_tests {
     /// 公开面（REST/MCP）解析层空段 400 不可达此形态（serve Task 2 起），
     /// 本测锁的是 core 契约本身（诚实 IN 空集语义）。pg_search 主路径段
     /// 在 harness 持 [`PG_GUARD`] 窗口内以 unguarded 副本并存（R2 修复，
-    /// 同前三条 M62/M62 测试）。
+    /// 同前三条 M62 测试）。
     #[tokio::test]
     async fn search_empty_list_filter_matches_nothing_across_backends() {
         let h = harness().await;
@@ -13053,7 +13053,7 @@ mod dual_tests {
             let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
                 .await
                 .unwrap();
-            seed_m61_corpus(&lt).await;
+            seed_m62_corpus(&lt).await;
 
             // tantivy 面（无 embedder 的 hybrid = 纯 BM25 → collector 的
             // 空子句 BooleanQuery = 零命中）
@@ -13122,7 +13122,7 @@ mod dual_tests {
             let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
                 .await
                 .unwrap();
-            seed_m61_corpus(&lt).await;
+            seed_m62_corpus(&lt).await;
             for (label, f) in [
                 (
                     "type",

@@ -3923,7 +3923,7 @@ async fn api_search_scope_prefix_and_pure_star_400() {
 
 /// M62 多值语料播种（type 面）：3 条异 type 记忆（episodic/semantic/
 /// procedural），正文同含锚点「多值类型锚」。
-async fn seed_m61_types(lt: &Arc<Lingtai>) {
+async fn seed_m62_types(lt: &Arc<Lingtai>) {
     for (i, t) in [
         MemoryType::Episodic,
         MemoryType::Semantic,
@@ -3953,7 +3953,7 @@ async fn seed_m61_types(lt: &Arc<Lingtai>) {
 async fn search_type_multi_value_returns_union() {
     let dir = DataDir::new();
     let st = test_state(dir.path());
-    seed_m61_types(&st.lt).await;
+    seed_m62_types(&st.lt).await;
     let app = build_router(st);
 
     // 多值：episodic ∪ semantic → 2（procedural 不混入）
@@ -4014,7 +4014,7 @@ async fn search_type_multi_value_invalid_segment_400() {
 
 /// M62 多值语料播种（scope 面）：4 条跨 scope 记忆——team:a / team:b:c /
 /// project:x / personal:hjx，正文同含锚点「多值scope锚」。
-async fn seed_m61_scopes(lt: &Arc<Lingtai>) {
+async fn seed_m62_scopes(lt: &Arc<Lingtai>) {
     for (i, sc) in ["team:a", "team:b:c", "project:x", "personal:hjx"]
         .into_iter()
         .enumerate()
@@ -4041,7 +4041,7 @@ async fn seed_m61_scopes(lt: &Arc<Lingtai>) {
 async fn search_scope_multi_value_mixed_star_segments() {
     let dir = DataDir::new();
     let st = test_state(dir.path());
-    seed_m61_scopes(&st.lt).await;
+    seed_m62_scopes(&st.lt).await;
     let app = build_router(st);
 
     // 混合星段：team:a（精确）∪ project:*（前缀）→ {team:a, project:x}
@@ -4184,7 +4184,7 @@ async fn search_scope_whole_param_empty_400() {
 
 /// M62 ACL 多值语料播种：team:a / team:b 各一条（正文同含锚点
 /// 「多值ACL锚」）。
-async fn seed_m61_acl(lt: &Arc<Lingtai>) {
+async fn seed_m62_acl(lt: &Arc<Lingtai>) {
     for (i, sc) in ["team:a", "team:b"].into_iter().enumerate() {
         lt.add(NewMemory {
             type_: MemoryType::Semantic,
@@ -4209,7 +4209,7 @@ async fn search_scope_multi_value_any_denied_403() {
     let dir = DataDir::new();
     // bootstrap token 沿 create_user_token 内置常量（tok-m18-bootstrap）
     let (app, lt) = authed_test_app(dir.path(), "tok-m18-bootstrap");
-    seed_m61_acl(&lt).await;
+    seed_m62_acl(&lt).await;
     // carol：team:a / team:b 显式 reader（全授权态不依赖共享 scope 的
     // 已认证兜底 reader）；personal:dave 无行 → 默认 None（M48 personal
     // 私有层）= 段 denied 面
@@ -4268,7 +4268,7 @@ async fn search_scope_multi_value_any_denied_403() {
     // 无鉴权信任态：同多段请求恒放行 → 200（ScopeGuard::trusted）
     let dir2 = DataDir::new();
     let st2 = test_state(dir2.path());
-    seed_m61_acl(&st2.lt).await;
+    seed_m62_acl(&st2.lt).await;
     let app2 = build_router(st2);
     let resp = get(
         &app2,

@@ -360,18 +360,17 @@ fn explain_enabled(v: Option<&str>) -> Option<bool> {
     }
 }
 
+/// 多值参数分段数上限（M62 终审 minor-①）：防畸形超长参数把 SQL
+/// 参数化 IN 的占位符推爆（无钳制会撞 PG 参数上限报 500，非优雅）。
+const MULTI_PARAM_MAX_SEGMENTS: usize = 64;
+
 /// M62（R-M62-1）：`type`/`scope` 多值参数分段——逗号切分、逐段 trim；
 /// 空段（中段空/首尾逗号/整段纯空白/整参空串）→ 400 严格式（沿 R-FU-2
 /// 空参数口径：拼错立即暴露而非静默忽略）。段内语义（type 枚举/scope
 /// 星语法）由调用方逐段解析；`Ok(None)` = 参数缺席（不过滤）。单值请求
 /// 同路径（切分出一段）——行为零漂移。Err 装箱：[`Response`] ≥128 字节
 /// 而 Ok 侧窄（clippy result_large_err；调用方 `*resp` 解箱即返）。
-///
-/// M62（终审 minor-①）：分段数超 [`MULTI_PARAM_MAX_SEGMENTS`]（64）→
-/// 400——防畸形超长参数把 SQL 参数化 IN 的占位符推爆（现状会撞 PG 参数
-/// 上限报 500，非优雅）。
-const MULTI_PARAM_MAX_SEGMENTS: usize = 64;
-
+/// 分段数超 [`MULTI_PARAM_MAX_SEGMENTS`]（64）→ 400。
 fn split_multi_param(raw: Option<&str>, name: &str) -> Result<Option<Vec<String>>, Box<Response>> {
     let Some(raw) = raw else { return Ok(None) };
     let mut segs = Vec::new();
