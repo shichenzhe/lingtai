@@ -403,7 +403,7 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
         let actives = lt
             .store
             .list_memories(
-                Some(&MemoryType::Semantic),
+                Some(std::slice::from_ref(&MemoryType::Semantic)),
                 Some(&MemoryStatus::Active),
                 None,
                 10,
@@ -726,7 +726,7 @@ async fn dream_scheduler_runs_profile_after_merge() {
         let rows = lt
             .store
             .list_memories(
-                Some(&MemoryType::User),
+                Some(std::slice::from_ref(&MemoryType::User)),
                 // M30: 政策——profile 自动批准（spec §B1，推翻 R-M12-3）
                 Some(&MemoryStatus::Active),
                 None,
@@ -816,7 +816,13 @@ async fn dream_scheduler_profile_off_skips() {
     tokio::time::sleep(Duration::from_millis(2500)).await; // ≥2 轮调度
     let profile_rows = lt
         .store
-        .list_memories(Some(&MemoryType::User), None, None, 100, 0)
+        .list_memories(
+            Some(std::slice::from_ref(&MemoryType::User)),
+            None,
+            None,
+            100,
+            0,
+        )
         .await
         .unwrap()
         .into_iter()

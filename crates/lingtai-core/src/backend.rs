@@ -511,13 +511,16 @@ fn ceil_to_microsecond(t: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chr
 /// （k→3k→9k 上限，窗内过滤后仍不足即真不足）。
 ///
 /// M11 起持 [`ScopeSel`]：`scope` 字段可携带尾星前缀语法（`team:eng*`），
-/// 由各后端 knn 下推同语义（R-M11-2）。
+/// 由各后端 knn 下推同语义（R-M11-2）。M62（R-M62-4）起 `type_`/`scope`
+/// 列表化（诚实 IN 语义）：字段内列表 = OR（任一命中），跨字段 = AND，
+/// `None` = 不过滤；scope 每段独立星语法（段级 [`ScopeSel::parse`]
+/// 沿用），单值 `vec![x]` 与旧单值同语义（零漂移，R-M62-5）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KnnFilter {
-    pub type_: Option<MemoryType>,
-    /// 原样透传的 scope 串——可携带尾星（`team:eng*` = 前缀匹配），
-    /// 语义由 [`ScopeSel::parse`] 归一（R-M11-2）。
-    pub scope: Option<String>,
+    pub type_: Option<Vec<MemoryType>>,
+    /// 原样透传的 scope 段列表——每段可携带尾星（`team:eng*` = 前缀
+    /// 匹配），语义由 [`ScopeSel::parse`] 逐段归一（R-M11-2；M62 列表化）。
+    pub scope: Option<Vec<String>>,
     /// 可见状态集；空集 = 无可见行（conflict/archived 归一结果）。
     pub statuses: Vec<MemoryStatus>,
 }
@@ -1271,12 +1274,14 @@ pub trait StoreBackend: Send + Sync {
     ) -> anyhow::Result<Memory>;
 
     /// 列表查询：`ORDER BY modified_at DESC, id ASC`，limit/offset 走 SQL
-    /// 分页窗口；三个过滤参数为 None 时不参与过滤。
+    /// 分页窗口；三个过滤参数为 None 时不参与过滤。M62（R-M62-4）起
+    /// `type_`/`scope` 为**列表形**（诚实 IN 语义：字段内 OR / 跨字段
+    /// AND；scope 每段独立星语法）——单值 `&[x]` 与旧单值同语义（零漂移）。
     async fn list_memories(
         &self,
-        type_: Option<&MemoryType>,
+        type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
-        scope: Option<&str>,
+        scope: Option<&[String]>,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>>;
@@ -1294,9 +1299,9 @@ pub trait StoreBackend: Send + Sync {
     /// 对超管/无鉴权走 [`Self::list_memories`]（全可见，不构造视图）。
     async fn list_memories_visible(
         &self,
-        type_: Option<&MemoryType>,
+        type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
-        scope: Option<&str>,
+        scope: Option<&[String]>,
         view: &ScopeView,
         limit: u32,
         offset: u32,
@@ -1315,9 +1320,9 @@ pub trait StoreBackend: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     async fn list_memories_ranged(
         &self,
-        type_: Option<&MemoryType>,
+        type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
-        scope: Option<&str>,
+        scope: Option<&[String]>,
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         limit: u32,

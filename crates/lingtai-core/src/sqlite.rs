@@ -1128,12 +1128,12 @@ impl SqliteStore {
     /// 列表查询（裁定 R2）：`ORDER BY modified_at DESC, id ASC`（确定性
     /// ——id 作并列次序键），limit 用 SQL LIMIT、offset 用 SQL OFFSET
     /// （分页窗口，T-B1 为 gen/watch 拉全量铺路；offset 缺省语义 = 0）；
-    /// 三个过滤参数为 None 时不参与过滤。
+    /// 过滤参数为 None 时不参与过滤。
     pub(crate) fn list_memories(
         &self,
-        type_: Option<&MemoryType>,
+        type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
-        scope: Option<&str>,
+        scope: Option<&[String]>,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
@@ -1144,9 +1144,9 @@ impl SqliteStore {
     /// [`ScopeView`] 可见性谓词下推进 WHERE（分页窗口在过滤后行集上取）。
     pub(crate) fn list_memories_visible(
         &self,
-        type_: Option<&MemoryType>,
+        type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
-        scope: Option<&str>,
+        scope: Option<&[String]>,
         view: &ScopeView,
         limit: u32,
         offset: u32,
@@ -1158,8 +1158,8 @@ impl SqliteStore {
     /// trait `list_memories_ranged`）。
     ///
     /// 可见性谓词（view = Some 时）拼进 WHERE（M48 四通道，spec §2.2，
-    /// 与内存版 [`ScopeView::is_visible`] 同语义）——`?6` = username、
-    /// `?7` = `personal:<username>`（本人库判主：精确命中两段，或
+    /// 与内存版 [`ScopeView::is_visible`] 同语义）——可见性参数（编号 u=
+    /// username、p= `personal:<username>`；本人库判主：精确命中两段，或
     /// `personal:<me>:` 冒号后继 = M32 三段项目子 scope 归首段 owner，
     /// spec §A1-2）。四通道：① 本人 personal 精确/子树；② 显式 ACL 行
     /// 精确命中（行 > 档位，R-M9-6）；③ 成员通道（team_members 子查询，
@@ -1173,7 +1173,7 @@ impl SqliteStore {
     /// 通道 M10-B 同口径）——根白名单 `_` 合法（valid_username 放行），若
     /// 走 LIKE 则 `_` 单字符通配会过匹配异团队根（fail-open 越权可见），
     /// substr 等值下通配符语义整体不适用；`%` 与冒号被白名单禁除
-    ///（team_members.team / scope_meta.scope 写入面契约，serve 写入面收口；
+    /// （team_members.team / scope_meta.scope 写入面契约，serve 写入面收口；
     /// 行契约见 [`TeamMemberRow`] / [`ScopeMetaRow`]：均为两段根全形——档位
     /// 行的两段根形态同时保证 SQL 子树判定与内存版 `two_seg_root` 判定
     /// 同构）。personal 通道判主
@@ -1181,119 +1181,186 @@ impl SqliteStore {
     /// 大小写不敏感，`NOT LIKE 'personal:%'` 会把 `Personal:alice` 等混合
     /// 大小写 scope 误判为私有过度收口；substr 等值在两后端同为逐字节
     /// 精确比较，双后端语料测试锁定。全程参数化（谓词零新绑定参数——
-    /// 两条 EXISTS 子查询全走 ?6），无注入面（preflight A1）。
+    /// 两条 EXISTS 子查询全走可见性两参数），无注入面（preflight A1）。
     ///
-    /// M11（R-M11-2）：scope 可携带尾星前缀语法（`team:eng*`）——前缀分支
-    /// 走 `substr(scope, 1, ?8) = ?9`（?8 = 前缀字符窗宽、?9 = 前缀；
+    /// M11（R-M11-2）：scope 段可携带尾星前缀语法（`team:eng*`）——前缀
+    /// 段走 `substr(scope, 1, ?n) = ?m`（?n = 前缀字符窗宽、?m = 前缀；
     /// substr 取字符窗、等值按 BINARY 逐字节，与 [`ScopeSel::matches`]
     /// 同口径）；纯星（空前缀）经 [`ScopeSel::parse`] 拒绝（Invalid）。
-    /// SQL 恒引用 ?1..?11（rusqlite 参数数 = 最大占位序号，逐变体伸缩会
-    /// 错配）：无Vis/无前缀/无时间界的槽以 `?n IS NULL` 中性子句占位
-    /// （绑 NULL 恒真，规划器可消解）。
+    ///
+    /// M62（R-M62-4）：`type_`/`scope` 列表化——`type IN (?,…)`（占位符
+    /// 数随列表）与 `(scope = ? OR substr(…) = ? OR …)` 段列表 OR 组合，
+    /// 全参数化占位符（无值拼接）；字段内列表 = OR、跨字段 = AND、
+    /// `None` = 不过滤；空列表 = 诚实 IN 空集（恒假子句 `0`）。占位符
+    /// 弃用 M62 前的固定 ?1..?11 + NULL 中性占位形态，改为按子句出现
+    /// 顺序逐个编号（绑定序 = 编号序；可见性/时间参数按编号多处复用）。
     ///
     /// M13（spec §12.9-1）：`created_at` 闭区间（[`TimeRange`]，R-M13-1）
-    /// 下推进 WHERE（`?10`/`?11`，中性占位同款）——TEXT 列按库内规范形态
-    /// （定宽纳秒 + Z）字典序比较 = 时间序，界值由 [`TimeRange`] 归一成
-    /// 同形态后传入（+08:00 与 Z 同时刻同谓词）；与既有过滤栈 AND 组合，
-    /// 分页窗口在全部谓词过滤后的行集上取（分页精确，R-M10-1 同裁定）。
-    /// range = None 时该谓词不参与（零漂移）。8 参（含 self）见 trait 面
-    /// 同名方法的 allow 注记。
+    /// 下推进 WHERE——TEXT 列按库内规范形态（定宽纳秒 + Z）字典序比较
+    /// = 时间序，界值由 [`TimeRange`] 归一成同形态后传入（+08:00 与 Z
+    /// 同时刻同谓词）；与既有过滤栈 AND 组合，分页窗口在全部谓词过滤后
+    /// 的行集上取（分页精确，R-M10-1 同裁定）。range = None 时该谓词不
+    /// 参与（零漂移）。8 参（含 self）见 trait 面同名方法的 allow 注记。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn list_memories_ranged(
         &self,
-        type_: Option<&MemoryType>,
+        type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
-        scope: Option<&str>,
+        scope: Option<&[String]>,
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
-        let sel = ScopeSel::parse_opt(scope)?;
-        // scope 片段恒引用 ?3；前缀分支另占 ?8（窗宽）?9（前缀），
-        // 精确分支以 `?8 IS NULL AND ?9 IS NULL` 占位（绑 NULL 恒真）
-        let scope_frag = match &sel {
-            Some(ScopeSel::Prefix(_)) => "(?3 IS NULL AND substr(scope, 1, ?8) = ?9)",
-            _ => "(?3 IS NULL OR scope = ?3) AND (?8 IS NULL AND ?9 IS NULL)",
-        };
-        // 可见性片段恒引用 ?6（user）/ ?7（personal:<me>）；无视图时
-        // 中性占位（绑 NULL 恒真）。M48 四通道（spec §2.2，与内存版
-        // [`ScopeView::is_visible`] 同语义）：① 本人 personal 精确/子树
-        // （M32 三段子 scope 归首段 owner——substr 等值逐字节，
-        // `personal:bob2` 不误命中 `personal:bob`，分隔符必须是冒号）；
-        // ② 显式 ACL 行精确命中（行 > 档位）；③ 成员通道（team_members
-        // 子查询，成员根精确 ∪ 冒号子树）；④ 档位收紧（scope_meta private
-        // 反连接，personal 豁免）。零新绑定参数：两条 EXISTS 子查询全走
-        // ?6/?7，?1..?11 恒定绑定序不变。④ 的外层列必须限定
-        // `memories.scope`——brief 原稿的裸 `scope` 在子查询内被 m.scope
-        // 遮蔽（SQL 名字解析最内层优先），令 `scope = m.scope` 恒真、通道
-        // 死效（等价测试红锁定）；team_members 无 scope 列不受遮蔽，照
-        // brief 裸写
-        let (vis_frag, user_v, personal_v) = match view {
-            Some(v) => (
-                " AND (scope = ?7 \
-                   OR (substr(scope, 1, length(?7)) = ?7 \
-                       AND substr(scope, length(?7) + 1, 1) = ':') \
-                   OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = ?6) \
-                   OR EXISTS (SELECT 1 FROM team_members t WHERE t.\"user\" = ?6 \
-                              AND (scope = t.team \
-                                   OR (substr(scope, 1, length(t.team)) = t.team \
-                                       AND substr(scope, length(t.team) + 1, 1) = ':'))) \
-                   OR (substr(scope, 1, 9) <> 'personal:' \
-                       AND NOT EXISTS (SELECT 1 FROM scope_meta m WHERE m.visibility = 'private' \
-                                       AND (memories.scope = m.scope \
-                                            OR (substr(memories.scope, 1, length(m.scope)) = m.scope \
-                                                AND substr(memories.scope, length(m.scope) + 1, 1) = ':')))))",
-                Some(v.user.clone()),
-                Some(format!("personal:{}", v.user)),
+        use rusqlite::types::Value as Sv;
+        // scope 段逐段归一（M11 语法沿用；M62 列表化——任一段纯星 Invalid）
+        let sels: Option<Vec<ScopeSel>> = match scope {
+            Some(segs) => Some(
+                segs.iter()
+                    .map(|s| ScopeSel::parse(s))
+                    .collect::<Result<Vec<_>, _>>()?,
             ),
-            None => (" AND (?6 IS NULL AND ?7 IS NULL)", None, None),
+            None => None,
         };
-        // 时间片段恒引用 ?10/?11（M13）：中性占位同款（绑 NULL 恒真，
-        // 无区间时 SQL 形状不变——谓词可被规划器消解）
-        let time_frag = " AND (?10 IS NULL OR created_at >= ?10) \
-                        AND (?11 IS NULL OR created_at <= ?11)";
-        let sql = format!(
-            "SELECT {MEMORY_COLS} FROM memories
-             WHERE (?1 IS NULL OR type = ?1)
-               AND (?2 IS NULL OR status = ?2)
-               AND {scope_frag}{vis_frag}{time_frag}
-             ORDER BY modified_at DESC, id ASC LIMIT ?4 OFFSET ?5"
-        );
-        // 参数恒 ?1..?11 逐序绑定：前缀分支 ?3 绑 NULL（`?3 IS NULL` 短路
-        // 成真，条件落到 substr 前缀等值）；精确分支 ?8/?9 绑 NULL；
-        // 时间界绑归一形态串（None 绑 NULL 恒真）
-        let type_v = type_.map(|t| t.as_str());
-        let status_v = status.map(|s| s.as_str());
-        let scope_v: Option<String> = match &sel {
-            Some(ScopeSel::Exact(s)) => Some(s.clone()),
-            _ => None,
+        // 动态占位符：按子句出现顺序编号，绑定序 = 编号序（可见性/时间
+        // 参数被 SQL 多处引用，按编号复用即同一绑定值）
+        let mut n = 0usize;
+        macro_rules! ph {
+            () => {{
+                n += 1;
+                format!("?{n}")
+            }};
+        }
+        let mut parts: Vec<String> = Vec::new();
+        let mut binds: Vec<&dyn rusqlite::ToSql> = Vec::new();
+        // —— type IN 列表（M62）：空列表 = 空集（恒假），None = 不过滤 ——
+        let type_vals: Vec<Sv> = type_
+            .map(|ts| {
+                ts.iter()
+                    .map(|t| Sv::Text(t.as_str().to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        match type_ {
+            Some([]) => parts.push("0".to_string()),
+            Some(_) => {
+                let mut phs = Vec::with_capacity(type_vals.len());
+                for _ in &type_vals {
+                    phs.push(ph!());
+                }
+                parts.push(format!("type IN ({})", phs.join(", ")));
+                binds.extend(type_vals.iter().map(|v| v as &dyn rusqlite::ToSql));
+            }
+            None => {}
+        }
+        // —— status 等值（在场才有子句）——
+        let status_v: Option<String> = status.map(|s| s.as_str().to_string());
+        if let Some(sv) = &status_v {
+            let p = ph!();
+            parts.push(format!("status = {p}"));
+            binds.push(sv);
+        }
+        // —— scope 段列表 OR（M62）：精确段 `scope = ?`、前缀段
+        //    `substr(scope, 1, ?窗宽) = ?前缀`（M11 同口径），括号组合 ——
+        let mut scope_vals: Vec<Sv> = Vec::new();
+        match sels.as_deref() {
+            Some([]) => parts.push("0".to_string()),
+            Some(segs) => {
+                let mut frags = Vec::with_capacity(segs.len());
+                for sel in segs {
+                    match sel {
+                        ScopeSel::Exact(e) => {
+                            let p = ph!();
+                            frags.push(format!("scope = {p}"));
+                            scope_vals.push(Sv::Text(e.clone()));
+                        }
+                        ScopeSel::Prefix(pfx) => {
+                            let w = ph!();
+                            let p = ph!();
+                            frags.push(format!("substr(scope, 1, {w}) = {p}"));
+                            scope_vals.push(Sv::Integer(ScopeSel::prefix_window_chars(pfx)));
+                            scope_vals.push(Sv::Text(pfx.clone()));
+                        }
+                    }
+                }
+                parts.push(format!("({})", frags.join(" OR ")));
+                binds.extend(scope_vals.iter().map(|v| v as &dyn rusqlite::ToSql));
+            }
+            None => {}
+        }
+        // —— 可见性谓词（M48 四通道；模板与 M62 前逐字同构，仅占位编号
+        //    动态代入 u/p 两参数）——
+        let (vis_part, user_v, personal_v) = match view {
+            Some(v) => {
+                let u = ph!();
+                let p = ph!();
+                (
+                    format!(
+                        " AND (scope = {p} \
+                           OR (substr(scope, 1, length({p})) = {p} \
+                               AND substr(scope, length({p}) + 1, 1) = ':') \
+                           OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = {u}) \
+                           OR EXISTS (SELECT 1 FROM team_members t WHERE t.\"user\" = {u} \
+                                      AND (scope = t.team \
+                                           OR (substr(scope, 1, length(t.team)) = t.team \
+                                               AND substr(scope, length(t.team) + 1, 1) = ':'))) \
+                           OR (substr(scope, 1, 9) <> 'personal:' \
+                               AND NOT EXISTS (SELECT 1 FROM scope_meta m WHERE m.visibility = 'private' \
+                                               AND (memories.scope = m.scope \
+                                                    OR (substr(memories.scope, 1, length(m.scope)) = m.scope \
+                                                        AND substr(memories.scope, length(m.scope) + 1, 1) = ':')))))"
+                    ),
+                    Some(v.user.clone()),
+                    Some(format!("personal:{}", v.user)),
+                )
+            }
+            None => (String::new(), None, None),
         };
-        let (win, prefix_v): (Option<i64>, Option<String>) = match &sel {
-            Some(ScopeSel::Prefix(p)) => (Some(ScopeSel::prefix_window_chars(p)), Some(p.clone())),
-            _ => (None, None),
-        };
+        if let (Some(uv), Some(pv)) = (&user_v, &personal_v) {
+            binds.push(uv as &dyn rusqlite::ToSql);
+            binds.push(pv as &dyn rusqlite::ToSql);
+        }
+        // —— created_at 闭区间（M13；在场才有子句）——
         let (since_v, until_v) = match range {
             Some(r) => (r.since.clone(), r.until.clone()),
             None => (None, None),
         };
-        let params: Vec<&dyn rusqlite::ToSql> = vec![
-            &type_v,
-            &status_v,
-            &scope_v,
-            &limit,
-            &offset,
-            &user_v,
-            &personal_v,
-            &win,
-            &prefix_v,
-            &since_v,
-            &until_v,
-        ];
+        let mut time_part = String::new();
+        if let Some(sv) = &since_v {
+            let p = ph!();
+            time_part.push_str(&format!(" AND created_at >= {p}"));
+            binds.push(sv);
+        }
+        if let Some(uv) = &until_v {
+            let p = ph!();
+            time_part.push_str(&format!(" AND created_at <= {p}"));
+            binds.push(uv);
+        }
+        // —— 分页窗口（恒在场）——
+        let lim = ph!();
+        let off = ph!();
+        // vis/time 片段以 " AND" 起头：全空 = 无 WHERE；过滤栈空而谓词
+        // 在场时以 `WHERE 1=1` 承接（语义不变，纯承接形态）
+        let tail = format!("{vis_part}{time_part}");
+        let where_clause = if parts.is_empty() {
+            if tail.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE 1=1{tail}")
+            }
+        } else {
+            format!(" WHERE {}{tail}", parts.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT {MEMORY_COLS} FROM memories{where_clause}
+             ORDER BY modified_at DESC, id ASC LIMIT {lim} OFFSET {off}"
+        );
+        binds.push(&limit);
+        binds.push(&offset);
         let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(params.as_slice(), row_to_memory)?
+            .query_map(binds.as_slice(), row_to_memory)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -3380,50 +3447,100 @@ impl SqliteStore {
         }
         let conn = self.inner.conn.lock().unwrap();
         // 过滤项判定：memories 行按 id 命中 type/scope/status/时间区间
-        // （可选参数绑 NULL 短路对应条件，SQL 形状固定）；status IN 恒两槽
-        // ——单状态集重复绑同一值（statuses 已保证非空）。
-        // M11（R-M11-2）：scope 可带尾星前缀——前缀分支换
-        // `substr(scope, 1, ?6) = ?7`（字符窗 + BINARY 等值，与列表 SQL
-        // 同口径），?3 恒 NULL 短路。纯星经 ScopeSel::parse 拒绝。
-        // M13：时间区间走 `?8`/`?9`（前缀分支）或 `?6`/`?7`（精确分支，
-        // 该两槽在精确分支本就空闲）——中性占位同款，None 绑 NULL 恒真。
+        // （M62 前固定 SQL 形状 + NULL 短路；M62 起 type IN / scope 段
+        // 列表 OR 的占位符数随列表伸缩——按子句出现顺序编号，绑定序 =
+        // 编号序）；status IN 恒两槽——单状态集重复绑同一值（statuses
+        // 已保证非空）。
+        // M11（R-M11-2）：scope 段可带尾星前缀——前缀段换
+        // `substr(scope, 1, ?n) = ?m`（字符窗 + BINARY 等值，与列表 SQL
+        // 同口径）。纯星经 ScopeSel::parse 拒绝。
+        // M13：时间区间界在场才有子句（None = 无谓词，与旧 NULL 短路
+        // 同行为）。prepare_cached 按最终 SQL 串缓存：单值形态与 M62 前
+        // 语义同构（仅编号伸缩），多值形态按列表伸缩。
+        let status1 = filter.statuses[0].as_str();
         let status2 = filter
             .statuses
             .get(1)
             .unwrap_or(&filter.statuses[0])
             .as_str();
-        let sel = ScopeSel::parse_opt(filter.scope.as_deref())?;
-        let scope_exact: Option<&str> = match &sel {
-            Some(ScopeSel::Exact(s)) => Some(s.as_str()),
-            _ => None,
+        let sels: Option<Vec<ScopeSel>> = match &filter.scope {
+            Some(segs) => Some(
+                segs.iter()
+                    .map(|s| ScopeSel::parse(s))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            None => None,
         };
-        let (win, prefix_owned) = match &sel {
-            Some(ScopeSel::Prefix(p)) => (ScopeSel::prefix_window_chars(p), p.clone()),
-            _ => (0, String::new()),
-        };
-        let is_prefix = matches!(&sel, Some(ScopeSel::Prefix(_)));
+        use rusqlite::types::Value as Sv;
+        let mut n = 0usize;
+        macro_rules! ph {
+            () => {{
+                n += 1;
+                format!("?{n}")
+            }};
+        }
+        let mut parts: Vec<String> = vec![format!("id = {}", ph!())];
+        let type_vals: Vec<Sv> = filter
+            .type_
+            .as_ref()
+            .map(|ts| {
+                ts.iter()
+                    .map(|t| Sv::Text(t.as_str().to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        match filter.type_.as_deref() {
+            None => {}
+            Some([]) => parts.push("0".to_string()), // 空列表 = 空集（诚实 IN）
+            Some(_) => {
+                let mut phs = Vec::with_capacity(type_vals.len());
+                for _ in &type_vals {
+                    phs.push(ph!());
+                }
+                parts.push(format!("type IN ({})", phs.join(", ")));
+            }
+        }
+        let mut scope_vals: Vec<Sv> = Vec::new();
+        match sels.as_deref() {
+            None => {}
+            Some([]) => parts.push("0".to_string()),
+            Some(segs) => {
+                let mut frags = Vec::with_capacity(segs.len());
+                for sel in segs {
+                    match sel {
+                        ScopeSel::Exact(e) => {
+                            let p = ph!();
+                            frags.push(format!("scope = {p}"));
+                            scope_vals.push(Sv::Text(e.clone()));
+                        }
+                        ScopeSel::Prefix(pfx) => {
+                            let w = ph!();
+                            let p = ph!();
+                            frags.push(format!("substr(scope, 1, {w}) = {p}"));
+                            scope_vals.push(Sv::Integer(ScopeSel::prefix_window_chars(pfx)));
+                            scope_vals.push(Sv::Text(pfx.clone()));
+                        }
+                    }
+                }
+                parts.push(format!("({})", frags.join(" OR ")));
+            }
+        }
+        let s1 = ph!();
+        let s2 = ph!();
+        parts.push(format!("status IN ({s1}, {s2})"));
         let (since_v, until_v) = match range {
             Some(r) => (r.since.clone(), r.until.clone()),
             None => (None, None),
         };
+        if since_v.is_some() {
+            parts.push(format!("created_at >= {}", ph!()));
+        }
+        if until_v.is_some() {
+            parts.push(format!("created_at <= {}", ph!()));
+        }
+        let check_sql = format!("SELECT 1 FROM memories WHERE {}", parts.join(" AND "));
         let mut stmt_check = conn
-            .prepare_cached(if is_prefix {
-                "SELECT 1 FROM memories
-                 WHERE id = ?1
-                   AND (?2 IS NULL OR type = ?2)
-                   AND (?3 IS NULL AND substr(scope, 1, ?6) = ?7)
-                   AND status IN (?4, ?5)
-                   AND (?8 IS NULL OR created_at >= ?8)
-                   AND (?9 IS NULL OR created_at <= ?9)"
-            } else {
-                "SELECT 1 FROM memories
-                 WHERE id = ?1
-                   AND (?2 IS NULL OR type = ?2)
-                   AND (?3 IS NULL OR scope = ?3)
-                   AND status IN (?4, ?5)
-                   AND (?6 IS NULL OR created_at >= ?6)
-                   AND (?7 IS NULL OR created_at <= ?7)"
-            })
+            .prepare_cached(&check_sql)
             .context("prepare knn filter check")?;
         let mut out: Vec<(String, f32)> = Vec::new();
         let mut window = k;
@@ -3444,29 +3561,20 @@ impl SqliteStore {
             for row in rows {
                 let (id, dist) = row?;
                 raw += 1;
-                let pass = if is_prefix {
-                    stmt_check.exists(params![
-                        id,
-                        filter.type_.as_ref().map(|t| t.as_str()),
-                        scope_exact,
-                        filter.statuses[0].as_str(),
-                        status2,
-                        win,
-                        prefix_owned,
-                        since_v,
-                        until_v,
-                    ])?
-                } else {
-                    stmt_check.exists(params![
-                        id,
-                        filter.type_.as_ref().map(|t| t.as_str()),
-                        scope_exact,
-                        filter.statuses[0].as_str(),
-                        status2,
-                        since_v,
-                        until_v,
-                    ])?
-                };
+                // 逐行绑定：id 槽逐行换值，其余槽复用构造期 owned 池
+                let mut binds: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(n);
+                binds.push(&id);
+                binds.extend(type_vals.iter().map(|v| v as &dyn rusqlite::ToSql));
+                binds.extend(scope_vals.iter().map(|v| v as &dyn rusqlite::ToSql));
+                binds.push(&status1);
+                binds.push(&status2);
+                if let Some(sv) = &since_v {
+                    binds.push(sv);
+                }
+                if let Some(uv) = &until_v {
+                    binds.push(uv);
+                }
+                let pass = stmt_check.exists(binds.as_slice())?;
                 if pass {
                     let score = match dist {
                         Some(d) => 1.0 - d,
@@ -4205,9 +4313,9 @@ impl StoreBackend for SqliteStore {
 
     async fn list_memories(
         &self,
-        type_: Option<&MemoryType>,
+        type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
-        scope: Option<&str>,
+        scope: Option<&[String]>,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
@@ -4217,21 +4325,21 @@ impl StoreBackend for SqliteStore {
 
     async fn list_memories_visible(
         &self,
-        type_: Option<&MemoryType>,
+        type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
-        scope: Option<&str>,
+        scope: Option<&[String]>,
         view: &ScopeView,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
         let store = self.clone();
-        let type_ = type_.cloned();
+        let type_ = type_.map(|t| t.to_vec());
         let status = status.cloned();
-        let scope = scope.map(str::to_string);
+        let scope = scope.map(|s| s.to_vec());
         let view = view.clone();
         on_blocking_pool(move || {
             store.list_memories_visible(
-                type_.as_ref(),
+                type_.as_deref(),
                 status.as_ref(),
                 scope.as_deref(),
                 &view,
@@ -4247,23 +4355,23 @@ impl StoreBackend for SqliteStore {
     /// 的语义契约）；view/range 为 None 时对应谓词不参与。
     async fn list_memories_ranged(
         &self,
-        type_: Option<&MemoryType>,
+        type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
-        scope: Option<&str>,
+        scope: Option<&[String]>,
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
         let store = self.clone();
-        let type_ = type_.cloned();
+        let type_ = type_.map(|t| t.to_vec());
         let status = status.cloned();
-        let scope = scope.map(str::to_string);
+        let scope = scope.map(|s| s.to_vec());
         let view = view.cloned();
         let range = range.cloned();
         on_blocking_pool(move || {
             store.list_memories_ranged(
-                type_.as_ref(),
+                type_.as_deref(),
                 status.as_ref(),
                 scope.as_deref(),
                 view.as_ref(),
@@ -8627,7 +8735,7 @@ mod tests {
         let a = s.add_memory(&nm("first")).unwrap();
         let b = s.add_memory(&nm("second")).unwrap();
         let list = s
-            .list_memories(None, None, Some("personal:hjx"), 10, 0)
+            .list_memories(None, None, Some(&["personal:hjx".to_string()][..]), 10, 0)
             .unwrap();
         assert_eq!(list[0].id, b.id); // 新的在前
         assert_eq!(list.len(), 2);
@@ -9171,9 +9279,9 @@ mod tests {
 
         let sem = s
             .list_memories(
-                Some(&MemoryType::Semantic),
+                Some(std::slice::from_ref(&MemoryType::Semantic)),
                 Some(&MemoryStatus::Active),
-                Some("team:eng"),
+                Some(&["team:eng".to_string()][..]),
                 10,
                 0,
             )
@@ -9588,7 +9696,7 @@ mod tests {
         s.upsert_vector(&qualified.id, 2, &[0.1, 0.99]).unwrap();
 
         let f = crate::backend::KnnFilter {
-            scope: Some("personal:hjx".into()),
+            scope: Some(vec!["personal:hjx".into()]),
             ..crate::backend::KnnFilter::visible()
         };
         // k=1：1→3→9 三轮扩窗内全为过滤项 → 停在 9k 上限返回空集
@@ -9656,16 +9764,18 @@ mod tests {
 
         // 前缀：父 + 两子 = 3
         let got = s
-            .list_memories(None, None, Some("team:eng*"), 100, 0)
+            .list_memories(None, None, Some(&["team:eng*".to_string()][..]), 100, 0)
             .unwrap();
         assert_eq!(ids_of(got), 3, "team:eng* = 父 + 子树");
         // 精确（无星）行为零漂移
         let got = s
-            .list_memories(None, None, Some("team:eng"), 100, 0)
+            .list_memories(None, None, Some(&["team:eng".to_string()][..]), 100, 0)
             .unwrap();
         assert_eq!(ids_of(got), 1);
         // 纯星 → Invalid
-        let err = s.list_memories(None, None, Some("*"), 100, 0).unwrap_err();
+        let err = s
+            .list_memories(None, None, Some(&["*".to_string()][..]), 100, 0)
+            .unwrap_err();
         assert!(
             err.downcast_ref::<CoreError>().is_some(),
             "纯星应为 CoreError：{err:#}"
@@ -9675,14 +9785,28 @@ mod tests {
         // personal，行级谓词逐行照判 → 只见 personal:bob
         let view = ScopeView::new("bob", vec![], Vec::new(), Vec::new());
         let got = s
-            .list_memories_visible(None, None, Some("personal:*"), &view, 100, 0)
+            .list_memories_visible(
+                None,
+                None,
+                Some(&["personal:*".to_string()][..]),
+                &view,
+                100,
+                0,
+            )
             .unwrap();
         let scopes: Vec<&str> = got.iter().map(|m| m.scope.as_str()).collect();
         assert_eq!(scopes, vec!["personal:bob"], "前缀扩候选 + ACL 逐行照判");
 
         // bob 视角 `team:eng*`：非 personal 全可见（行级不收口）
         let got = s
-            .list_memories_visible(None, None, Some("team:eng*"), &view, 100, 0)
+            .list_memories_visible(
+                None,
+                None,
+                Some(&["team:eng*".to_string()][..]),
+                &view,
+                100,
+                0,
+            )
             .unwrap();
         assert_eq!(ids_of(got), 3);
     }
@@ -9708,7 +9832,7 @@ mod tests {
         let query = [0.9f32, 0.2];
         let f = crate::backend::KnnFilter {
             type_: None,
-            scope: Some("team:eng*".into()),
+            scope: Some(vec!["team:eng*".into()]),
             statuses: vec![MemoryStatus::Active],
         };
         let hits = s.knn(&query, 3, &f).unwrap();
@@ -9721,7 +9845,7 @@ mod tests {
         // 纯星 → Invalid（knn 面同 400 语义）
         let f = crate::backend::KnnFilter {
             type_: None,
-            scope: Some("*".into()),
+            scope: Some(vec!["*".into()]),
             statuses: vec![MemoryStatus::Active],
         };
         assert!(s.knn(&query, 3, &f).is_err());
@@ -9849,7 +9973,15 @@ mod tests {
 
         // scope 前缀 + since：team:eng* 子树内 ≥b → 只剩e（a在界外）
         let got = s
-            .list_memories_ranged(None, None, Some("team:eng*"), None, Some(&r), 100, 0)
+            .list_memories_ranged(
+                None,
+                None,
+                Some(&["team:eng*".to_string()][..]),
+                None,
+                Some(&r),
+                100,
+                0,
+            )
             .unwrap();
         assert_eq!(tags_of(&got), vec!["e"]);
 
@@ -9858,7 +9990,7 @@ mod tests {
             .list_memories_ranged(
                 None,
                 Some(&MemoryStatus::Active),
-                Some("team:eng*"),
+                Some(&["team:eng*".to_string()][..]),
                 None,
                 Some(&r),
                 100,

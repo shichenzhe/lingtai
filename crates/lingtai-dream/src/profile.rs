@@ -309,7 +309,13 @@ async fn profile_owner(
     for t in [MemoryType::User, MemoryType::Feedback] {
         let rows = lt
             .store
-            .list_memories(Some(&t), None, Some(&scope_sel), u32::MAX, 0)
+            .list_memories(
+                Some(std::slice::from_ref(&t)),
+                None,
+                Some(std::slice::from_ref(&scope_sel)),
+                u32::MAX,
+                0,
+            )
             .await?;
         watermark_rows.extend(rows.into_iter().filter(|m| {
             (!team || in_team_tree(&m.scope, &scope)) && !m.sources.iter().any(|s| s == &source)

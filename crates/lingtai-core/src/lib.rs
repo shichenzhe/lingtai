@@ -2242,11 +2242,12 @@ impl Lingtai {
     }
 
     /// MemFilter → 向量路候选记忆（type/scope 过滤 + active|pending 可见性，
-    /// 与 [`Indexer::search`] 的状态语义一致）。
+    /// 与 [`Indexer::search`] 的状态语义一致）。M62 起 type/scope 列表原样
+    /// 下推（SQL IN / 段列表 OR——字段内 OR 语义与 tantivy/knn 同口径）。
     async fn load_candidates(&self, f: &MemFilter) -> Result<Vec<Memory>> {
         let mems = self
             .store
-            .list_memories(f.type_.as_ref(), None, f.scope.as_deref(), u32::MAX, 0)
+            .list_memories(f.type_.as_deref(), None, f.scope.as_deref(), u32::MAX, 0)
             .await?;
         Ok(mems
             .into_iter()
@@ -2312,12 +2313,12 @@ impl Lingtai {
         Ok(dst)
     }
 
-    /// scope 内记忆的 MEMORY.md 视图：按 modified 降序，至多 `max_lines` 行。
+    /// scope 内记忆的 Memory.md 视图：按 modified 降序，至多 `max_lines` 行。
     pub async fn index_view(&self, scope: &str, max_lines: usize) -> Result<String> {
         let limit = u32::try_from(max_lines).unwrap_or(u32::MAX);
         let mems = self
             .store
-            .list_memories(None, None, Some(scope), limit, 0)
+            .list_memories(None, None, Some(&[scope.to_string()][..]), limit, 0)
             .await?;
         let mut out = String::new();
         for m in &mems {
@@ -4850,7 +4851,7 @@ mod hybrid_tests {
 
         // scope 过滤：A 在 personal:hjx，filter scope=team:eng → 向量路不得浮现 A
         let f = MemFilter {
-            scope: Some("team:eng".into()),
+            scope: Some(vec!["team:eng".into()]),
             ..MemFilter::default()
         };
         let hits = lt.hybrid_search(QUERY, &f, 10).await.unwrap();
@@ -4861,7 +4862,7 @@ mod hybrid_tests {
 
         // type 过滤：A 是 semantic，filter type=episodic → 不浮现
         let f = MemFilter {
-            type_: Some(MemoryType::Episodic),
+            type_: Some(vec![MemoryType::Episodic]),
             ..MemFilter::default()
         };
         let hits = lt.hybrid_search(QUERY, &f, 10).await.unwrap();
@@ -4914,7 +4915,7 @@ mod hybrid_tests {
             .unwrap();
 
         let f = MemFilter {
-            scope: Some("personal:hjx".into()),
+            scope: Some(vec!["personal:hjx".into()]),
             ..MemFilter::default()
         };
         // 前置：BM25 路（scope 过滤后）对查询零命中——命中只能来自向量路
@@ -6711,7 +6712,7 @@ mod hybrid_tests {
 
         // 前缀 team:eng*：BM25 命中 + 向量路都只收口子树（兄弟/他人不含）
         let f = MemFilter {
-            scope: Some("team:eng*".into()),
+            scope: Some(vec!["team:eng*".into()]),
             ..MemFilter::default()
         };
         let hits = lt.hybrid_search("连接 耗尽", &f, 10).await.unwrap();
@@ -6728,7 +6729,7 @@ mod hybrid_tests {
 
         // 纯星 → Invalid（400 语义）
         let f = MemFilter {
-            scope: Some("*".into()),
+            scope: Some(vec!["*".into()]),
             ..MemFilter::default()
         };
         let err = lt.hybrid_search("连接", &f, 10).await.unwrap_err();
@@ -6741,7 +6742,7 @@ mod hybrid_tests {
         // 全数返回（前缀扩候选 + 非 personal 逐行放行）
         let view = crate::backend::ScopeView::new("bob", Vec::new(), Vec::new(), Vec::new());
         let f = MemFilter {
-            scope: Some("team:*".into()),
+            scope: Some(vec!["team:*".into()]),
             ..MemFilter::default()
         };
         let hits = lt
@@ -7612,9 +7613,9 @@ mod hybrid_tests {
         }
         async fn list_memories(
             &self,
-            type_: Option<&MemoryType>,
+            type_: Option<&[MemoryType]>,
             status: Option<&MemoryStatus>,
-            scope: Option<&str>,
+            scope: Option<&[String]>,
             limit: u32,
             offset: u32,
         ) -> anyhow::Result<Vec<Memory>> {
@@ -7633,9 +7634,9 @@ mod hybrid_tests {
         }
         async fn list_memories_visible(
             &self,
-            type_: Option<&MemoryType>,
+            type_: Option<&[MemoryType]>,
             status: Option<&MemoryStatus>,
-            scope: Option<&str>,
+            scope: Option<&[String]>,
             view: &crate::backend::ScopeView,
             limit: u32,
             offset: u32,
@@ -7658,9 +7659,9 @@ mod hybrid_tests {
         // sqlite 后端承担（本 mock 只注入 touch/list 两类失败）
         async fn list_memories_ranged(
             &self,
-            type_: Option<&MemoryType>,
+            type_: Option<&[MemoryType]>,
             status: Option<&MemoryStatus>,
-            scope: Option<&str>,
+            scope: Option<&[String]>,
             view: Option<&crate::backend::ScopeView>,
             range: Option<&crate::backend::TimeRange>,
             limit: u32,
@@ -8928,7 +8929,7 @@ mod graph_hits_tests {
 
     async fn mem_id_of(lt: &Lingtai, scope: &str) -> String {
         lt.store
-            .list_memories(None, None, Some(scope), 10, 0)
+            .list_memories(None, None, Some(&[scope.to_string()][..]), 10, 0)
             .await
             .unwrap()
             .first()

@@ -579,7 +579,7 @@ pub async fn promote_pass(
                         1,
                         &KnnFilter {
                             type_: None,
-                            scope: Some(target.clone()),
+                            scope: Some(vec![target.clone()]),
                             statuses: vec![MemoryStatus::Active],
                         },
                     )
@@ -744,7 +744,7 @@ pub async fn promote_pass(
                         1,
                         &KnnFilter {
                             type_: None,
-                            scope: Some(team.clone()),
+                            scope: Some(vec![team.clone()]),
                             statuses: vec![MemoryStatus::Active],
                         },
                     )

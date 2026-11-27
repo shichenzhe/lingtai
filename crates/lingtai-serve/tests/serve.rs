@@ -12,6 +12,7 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{StatusCode, header};
 use lingtai_core::Lingtai;
+use lingtai_core::backend::Role;
 use lingtai_core::index::MemFilter;
 use lingtai_core::llm::EmbedCfg;
 use lingtai_core::model::{MemoryStatus, MemoryType, NewEvent, NewMemory};
@@ -392,6 +393,20 @@ async fn bearer_json(
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+/// Bearer token 的 GET（authed 夹具面；无鉴权 GET 走 [`get`]）。
+async fn bearer_get(app: &axum::Router, token: &str, uri: &str) -> axum::http::Response<Body> {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
                 .unwrap(),
         )
         .await
@@ -3902,6 +3917,365 @@ async fn api_search_scope_prefix_and_pure_star_400() {
     let body = json_body(resp).await;
     let arr = body.as_array().unwrap();
     assert_eq!(arr.len(), 2, "{arr:?}");
+}
+
+// ---- M62 Task 2（R-M62-1/2/3）：/api/search type/scope 多值解析 + 多段 ACL ----
+
+/// M62 多值语料播种（type 面）：3 条异 type 记忆（episodic/semantic/
+/// procedural），正文同含锚点「多值类型锚」。
+async fn seed_m62_types(lt: &Arc<Lingtai>) {
+    for (i, t) in [
+        MemoryType::Episodic,
+        MemoryType::Semantic,
+        MemoryType::Procedural,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        lt.add(NewMemory {
+            type_: t,
+            scope: "personal:hjx".to_string(),
+            title: Some(format!("多值类型标题{i}")),
+            body: format!("多值类型锚 正文编号{i}，内容互异"),
+            confidence: 0.9,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    }
+}
+
+/// M62（R-M62-1/2）：type 多值——`?type=episodic,semantic` 命中 = 两单值
+/// 命中之并（字段内 OR，跨字段 AND 不变）；单值旧形态零漂移锚同测。
+#[tokio::test]
+async fn search_type_multi_value_returns_union() {
+    let dir = DataDir::new();
+    let st = test_state(dir.path());
+    seed_m62_types(&st.lt).await;
+    let app = build_router(st);
+
+    // 多值：episodic ∪ semantic → 2（procedural 不混入）
+    let resp = get(
+        &app,
+        "/api/search?q=%E5%A4%9A%E5%80%BC%E7%B1%BB%E5%9E%8B%E9%94%9A&type=episodic%2Csemantic",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    let hits = body["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    let mut types: Vec<&str> = hits.iter().map(|h| h["type"].as_str().unwrap()).collect();
+    types.sort_unstable();
+    assert_eq!(types, vec!["episodic", "semantic"], "{hits:?}");
+
+    // 单值旧形态锚：episodic → 1（零漂移）
+    let resp = get(
+        &app,
+        "/api/search?q=%E5%A4%9A%E5%80%BC%E7%B1%BB%E5%9E%8B%E9%94%9A&type=episodic",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    let hits = body["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0]["type"], "episodic");
+
+    // 段间空白容忍（trim 口径）：“episodic , semantic” 同 2
+    let resp = get(
+        &app,
+        "/api/search?q=%E5%A4%9A%E5%80%BC%E7%B1%BB%E5%9E%8B%E9%94%9A&type=episodic%20%2C%20semantic",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["hits"].as_array().unwrap().len(), 2);
+}
+
+/// M62：type 任一段非法 → 400（沿现 type 错误语义——`from_str` Invalid
+/// 上抛；非法段在前在后同判，不因首段合法短路）。
+#[tokio::test]
+async fn search_type_multi_value_invalid_segment_400() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+
+    let resp = get(&app, "/api/search?q=x&type=episodic%2Cbogus").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let v = json_body(resp).await;
+    assert!(
+        v["error"].as_str().unwrap().contains("unknown memory type"),
+        "错误文案沿现语义：{v}"
+    );
+    // 非法段在前同 400
+    let resp = get(&app, "/api/search?q=x&type=bogus%2Cepisodic").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+/// M62 多值语料播种（scope 面）：4 条跨 scope 记忆——team:a / team:b:c /
+/// project:x / personal:hjx，正文同含锚点「多值scope锚」。
+async fn seed_m62_scopes(lt: &Arc<Lingtai>) {
+    for (i, sc) in ["team:a", "team:b:c", "project:x", "personal:hjx"]
+        .into_iter()
+        .enumerate()
+    {
+        lt.add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: sc.to_string(),
+            title: Some(format!("多值scope标题{i}")),
+            body: format!("多值scope锚 正文编号{i}，内容互异"),
+            confidence: 0.9,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    }
+}
+
+/// M62（R-M62-2）：scope 多段——段级星语法沿用（尾星前缀递归/纯星 400），
+/// 段间 OR：混合 `team:a,org:*` 命中 = 精确段 ∪ 前缀段；单段零漂移锚
+/// 同测（M11 前缀语义不回归）。
+#[tokio::test]
+async fn search_scope_multi_value_mixed_star_segments() {
+    let dir = DataDir::new();
+    let st = test_state(dir.path());
+    seed_m62_scopes(&st.lt).await;
+    let app = build_router(st);
+
+    // 混合星段：team:a（精确）∪ project:*（前缀）→ {team:a, project:x}
+    let resp = get(
+        &app,
+        "/api/search?q=%E5%A4%9A%E5%80%BCscope%E9%94%9A&scope=team%3Aa%2Cproject%3A*",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    let hits = body["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    let mut scopes: Vec<&str> = hits.iter().map(|h| h["scope"].as_str().unwrap()).collect();
+    scopes.sort_unstable();
+    assert_eq!(scopes, vec!["project:x", "team:a"], "{hits:?}");
+
+    // 双精确段并集：team:a,team:b:c → 2
+    let resp = get(
+        &app,
+        "/api/search?q=%E5%A4%9A%E5%80%BCscope%E9%94%9A&scope=team%3Aa%2Cteam%3Ab%3Ac",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["hits"].as_array().unwrap().len(), 2);
+
+    // 单段尾星锚（M11 语义不回归）：team:* → {team:a, team:b:c}
+    let resp = get(
+        &app,
+        "/api/search?q=%E5%A4%9A%E5%80%BCscope%E9%94%9A&scope=team%3A*",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    let hits = body["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    let scopes: Vec<&str> = hits.iter().map(|h| h["scope"].as_str().unwrap()).collect();
+    assert!(scopes.contains(&"team:a") && scopes.contains(&"team:b:c"));
+
+    // 多段中的纯星段 → 400（段级语法沿用，任一段纯星即拒）
+    let resp = get(&app, "/api/search?q=x&scope=team%3Aa%2C*").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+/// M62（R-M62-1 严格式）：空段 400——中段空（`a,,b`）/ 首逗号 / 尾逗号 /
+/// 纯空白段（trim 口径）一律拒绝；type 与 scope 两参数同守卫（沿 R-FU-2
+/// 空参数口径：拼错立即暴露而非静默忽略）。
+#[tokio::test]
+async fn search_multi_value_empty_segment_400() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+
+    for uri in [
+        // type：中段空 / 首段纯空白
+        "/api/search?q=x&type=episodic%2C%2Csemantic",
+        "/api/search?q=x&type=%20%2Cepisodic",
+        // scope：尾逗号 / 首逗号 / 尾段纯空白
+        "/api/search?q=x&scope=team%3Aa%2C",
+        "/api/search?q=x&scope=%2Cteam%3Aa",
+        "/api/search?q=x&scope=team%3Aa%2C%20",
+    ] {
+        let resp = get(&app, uri).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let v = json_body(resp).await;
+        assert!(
+            v["error"].as_str().unwrap().contains("empty segments"),
+            "{uri} 错误文案直指空段：{v}"
+        );
+    }
+}
+
+/// M62（终审 minor-①）：多值段数上限钳制——type 65 段（每段均合法
+/// episodic）→ 400 且错误文案言明上限 64；段全合法故锁定的是段数守卫
+/// 而非段语法守卫（无钳制时本应 200）。
+#[tokio::test]
+async fn search_multi_value_segment_count_over_limit_400() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+
+    // 65 段合法 type 值（逗号 URL 编码 %2C，沿既有测试口径）
+    let type_65 = vec!["episodic"; 65].join("%2C");
+    let resp = get(&app, &format!("/api/search?q=x&type={type_65}")).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let v = json_body(resp).await;
+    assert!(
+        v["error"].as_str().unwrap().contains("64"),
+        "错误文案言明上限 64：{v}"
+    );
+}
+
+/// M62（终审 minor-①）：段数恰在上限——scope 64 段常量串不受钳制
+/// （断言非 400：查询照常执行，边界值放行不回归）。
+#[tokio::test]
+async fn search_multi_value_segment_count_at_limit_passes() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+
+    let scope_64 = (0..64)
+        .map(|i| format!("team:s{i}"))
+        .collect::<Vec<_>>()
+        .join("%2C");
+    let resp = get(&app, &format!("/api/search?q=x&scope={scope_64}")).await;
+    assert_ne!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "64 段恰在上限，段数钳制不得触发"
+    );
+}
+
+/// M62（终审 minor-②）：`?type=` 整参空串 → 400 锁测——空串经逗号切分
+/// 出唯一空段走空段严格式。现状已 400 但无锁测，本测防回归。
+#[tokio::test]
+async fn search_type_whole_param_empty_400() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+
+    let resp = get(&app, "/api/search?q=x&type=").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let v = json_body(resp).await;
+    assert!(
+        v["error"].as_str().unwrap().contains("empty segments"),
+        "整参空串走空段严格式：{v}"
+    );
+}
+
+/// M62（终审 minor-②）：`?scope=` 整参空串 → 400 锁测（同 type 口径）。
+#[tokio::test]
+async fn search_scope_whole_param_empty_400() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+
+    let resp = get(&app, "/api/search?q=x&scope=").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let v = json_body(resp).await;
+    assert!(
+        v["error"].as_str().unwrap().contains("empty segments"),
+        "整参空串走空段严格式：{v}"
+    );
+}
+
+/// M62 ACL 多值语料播种：team:a / team:b 各一条（正文同含锚点
+/// 「多值ACL锚」）。
+async fn seed_m62_acl(lt: &Arc<Lingtai>) {
+    for (i, sc) in ["team:a", "team:b"].into_iter().enumerate() {
+        lt.add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: sc.to_string(),
+            title: Some(format!("多值ACL标题{i}")),
+            body: format!("多值ACL锚 正文编号{i}，内容互异"),
+            confidence: 0.9,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    }
+}
+
+/// M62（R-M62-3）：多段 ACL——**任一段 denied 即 403**（Denial 回显被拒
+/// 段基；段序无关不因首段放行短路）；全授权段 → 200 命中并集；无鉴权
+/// 信任态恒放行。单值 denied 零漂移锚同测。
+#[tokio::test]
+async fn search_scope_multi_value_any_denied_403() {
+    let dir = DataDir::new();
+    // bootstrap token 沿 create_user_token 内置常量（tok-m18-bootstrap）
+    let (app, lt) = authed_test_app(dir.path(), "tok-m18-bootstrap");
+    seed_m62_acl(&lt).await;
+    // carol：team:a / team:b 显式 reader（全授权态不依赖共享 scope 的
+    // 已认证兜底 reader）；personal:dave 无行 → 默认 None（M48 personal
+    // 私有层）= 段 denied 面
+    for sc in ["team:a", "team:b"] {
+        lt.store.set_acl(sc, "carol", Role::Reader).await.unwrap();
+    }
+    let carol = create_user_token(&app, "carol").await;
+
+    // 全授权：两段 reader → 200，命中并集 2
+    let resp = bearer_get(
+        &app,
+        &carol,
+        "/api/search?q=%E5%A4%9A%E5%80%BCACL%E9%94%9A&scope=team%3Aa%2Cteam%3Ab",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "全授权段应放行");
+    let body = json_body(resp).await;
+    let hits = body["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    let mut scopes: Vec<&str> = hits.iter().map(|h| h["scope"].as_str().unwrap()).collect();
+    scopes.sort_unstable();
+    assert_eq!(scopes, vec!["team:a", "team:b"], "{hits:?}");
+
+    // 任一 denied：team:a（reader）+ personal:dave（None）→ 403，回显
+    // 被拒段基（不静默裁剪段——R-M62-3 保守向）
+    let resp = bearer_get(
+        &app,
+        &carol,
+        "/api/search?q=%E5%A4%9A%E5%80%BCACL%E9%94%9A&scope=team%3Aa%2Cpersonal%3Adave",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "任一段 denied 即 403");
+    let v = json_body(resp).await;
+    assert_eq!(
+        v["error"], "forbidden for scope personal:dave as reader",
+        "403 体回显被拒段基：{v}"
+    );
+    // denied 段在前同 403（段序无关）
+    let resp = bearer_get(
+        &app,
+        &carol,
+        "/api/search?q=%E5%A4%9A%E5%80%BCACL%E9%94%9A&scope=personal%3Adave%2Cteam%3Aa",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "denied 段在前同 403");
+
+    // 单值 denied 零漂移锚：仅 personal:dave → 403（M9 既有门形态）
+    let resp = bearer_get(
+        &app,
+        &carol,
+        "/api/search?q=%E5%A4%9A%E5%80%BCACL%E9%94%9A&scope=personal%3Adave",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "单值越权现状 403");
+
+    // 无鉴权信任态：同多段请求恒放行 → 200（ScopeGuard::trusted）
+    let dir2 = DataDir::new();
+    let st2 = test_state(dir2.path());
+    seed_m62_acl(&st2.lt).await;
+    let app2 = build_router(st2);
+    let resp = get(
+        &app2,
+        "/api/search?q=%E5%A4%9A%E5%80%BCACL%E9%94%9A&scope=team%3Aa%2Cpersonal%3Adave",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "无鉴权信任态恒放行");
 }
 
 /// `?explain=1`：每条命中附 explain 分解（恒等式 + 降级路字段缺失形态）；

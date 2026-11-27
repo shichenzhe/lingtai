@@ -408,14 +408,14 @@ async fn neighbor_pairs(lt: &Lingtai, window: &[Memory]) -> anyhow::Result<Vec<(
         let type_ = members[0].type_.clone();
         let by_id: HashMap<&str, &Memory> = members.iter().map(|m| (m.id.as_str(), *m)).collect();
         let knn_filter = KnnFilter {
-            type_: Some(type_.clone()),
-            scope: Some(scope.clone()),
+            type_: Some(vec![type_.clone()]),
+            scope: Some(vec![scope.clone()]),
             statuses: vec![MemoryStatus::Active],
         };
         let mem_filter = MemFilter {
-            type_: Some(type_),
+            type_: Some(vec![type_]),
             status: Some(MemoryStatus::Active),
-            scope: Some(scope.clone()),
+            scope: Some(vec![scope.clone()]),
             time: None,
         };
 

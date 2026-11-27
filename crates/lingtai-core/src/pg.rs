@@ -939,8 +939,8 @@ impl PgStore {
     }
 
     /// 列表实现（trait 两入口共用）：可见性谓词（Some 时）拼进 WHERE
-    /// （M48 四通道，spec §2.2，与 SQLite 版同式同语义）——`$8` =
-    /// username、`$9` = `personal:<username>`（本人库判主：精确命中两段，
+    /// （M48 四通道，spec §2.2，与 SQLite 版同式同语义）——可见性参数 u=
+    /// username、p= `personal:<username>`（本人库判主：精确命中两段，
     /// 或 `personal:<me>:` 冒号后继 = M32 三段项目子 scope 归首段 owner，
     /// spec §A1-2）。四通道：① 本人 personal 精确/子树；② 显式 ACL 行
     /// 精确命中（行 > 档位，R-M9-6）；③ 成员通道（team_members 子查询，
@@ -951,8 +951,8 @@ impl PgStore {
     /// 等值比较（M10-B，与 SQLite 版同式）：统一 substr 等值使两后端谓词
     /// 文本逐字对齐（逐字节精确比较——与内存版 `strip_prefix` 同口径，
     /// 双后端语料测试锁定）；全程参数化（谓词零新绑定参数——两条 EXISTS
-    /// 子查询全走 $8），无注入面（preflight A1）；分页窗口在过滤后的行集
-    /// 上取（分页精确，R-M10-1）。
+    /// 子查询全走可见性两参数），无注入面（preflight A1）；分页窗口在
+    /// 过滤后的行集上取（分页精确，R-M10-1）。
     ///
     /// 子树匹配安全前提（M48；R-M48 审查裁定 fix-1）：③④ 的子树匹配用
     /// substr 字节序等值（根前缀等值 + 后随分隔符 `:` 单字符，与 personal
@@ -964,107 +964,196 @@ impl PgStore {
     /// 行的两段根形态同时保证 SQL 子树判定与内存版 `two_seg_root` 判定
     /// 同构，sqlite 侧同式）。personal 通道判主
     ///
-    /// M11（R-M11-2）：scope 可携带尾星前缀（`team:eng*`）——前缀分支
-    /// `substr(scope, 1, $6::int) = $7::text`（$6 = 前缀字符窗宽、$7 =
-    /// 前缀；与 SQLite 版同式同口径）。PG 扩展协议要求占位稠密（引用 $N
-    /// 即须供 ≥N 个绑定值）：SQL 恒引用 $1..$9，未用槽以 `$n IS NULL`
-    /// 中性子句占位（绑 NULL 恒真），绑定序恒按编号推。
+    /// M11（R-M11-2）：scope 段可携带尾星前缀（`team:eng*`）——前缀段
+    /// `substr(scope, 1, $n::int) = $m::text`（$n = 前缀字符窗宽、$m =
+    /// 前缀；与 SQLite 版同式同口径）。
+    /// M62（R-M62-4）：`type_`/`scope` 列表化——`type = ANY` 换
+    /// `type IN ($a,…)`、scope 段列表 OR 括号组合（每段独立精确/前缀），
+    /// 全参数化占位符；字段内 OR、跨字段 AND、None 不过滤、空列表 =
+    /// 恒假子句。占位符弃用 M62 前的固定 $1..$11 + NULL 中性占位形态，
+    /// 改为按子句出现顺序逐个编号（绑定序 = 编号序；可见性/时间参数按
+    /// 编号多处复用——PG 扩展协议占位稠密性由顺序分配天然满足）。
     /// 8 参（含 self）见 trait 面 `list_memories_ranged` 的 allow 注记。
     #[allow(clippy::too_many_arguments)]
     async fn list_memories_inner(
         &self,
-        type_: Option<&MemoryType>,
+        type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
-        scope: Option<&str>,
+        scope: Option<&[String]>,
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
-        let sel = ScopeSel::parse_opt(scope)?;
-        // scope 片段恒引用 $3；前缀分支另占 $6（窗宽）$7（前缀），
-        // 精确分支以 NULL 中性占位（恒真）
-        let scope_frag = match &sel {
-            Some(ScopeSel::Prefix(_)) => {
-                " AND ($3::text IS NULL AND substr(scope, 1, $6::int) = $7::text)"
-            }
-            _ => {
-                " AND ($3::text IS NULL OR scope = $3::text) \
-                  AND ($6::int IS NULL AND $7::text IS NULL)"
-            }
-        };
-        // 可见性片段恒引用 $8（user）/ $9（personal:<me>）；无视图中性占位。
-        // M48 四通道（spec §2.2，与 SQLite 版逐子句对齐）：① 本人 personal
-        // 精确/子树（M32 三段子 scope 归首段 owner——substr 等值逐字节，
-        // `personal:bob2` 不误命中 `personal:bob`，分隔符必须是冒号）；
-        // ② 显式 ACL 行精确命中（行 > 档位）；③ 成员通道（team_members
-        // 子查询，成员根精确 ∪ 冒号子树）；④ 档位收紧（scope_meta private
-        // 反连接，personal 豁免）。零新绑定参数：两条 EXISTS 子查询全走
-        // $8/$9，$1..$11 恒定绑定序不变。④ 的外层列必须限定
-        // `memories.scope`——brief 原稿的裸 `scope` 在子查询内被 m.scope
-        // 遮蔽（SQL 名字解析最内层优先），令 `scope = m.scope` 恒真、通道
-        // 死效（等价测试红锁定）；team_members 无 scope 列不受遮蔽，照
-        // brief 裸写
-        let (vis_frag, user_v, personal_v) = match view {
-            Some(v) => (
-                " AND (scope = $9::text \
-                   OR (substr(scope, 1, length($9::text)) = $9::text \
-                       AND substr(scope, length($9::text) + 1, 1) = ':') \
-                   OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = $8::text) \
-                   OR EXISTS (SELECT 1 FROM team_members t WHERE t.\"user\" = $8::text \
-                              AND (scope = t.team \
-                                   OR (substr(scope, 1, length(t.team)) = t.team \
-                                       AND substr(scope, length(t.team) + 1, 1) = ':'))) \
-                   OR (substr(scope, 1, 9) <> 'personal:' \
-                       AND NOT EXISTS (SELECT 1 FROM scope_meta m WHERE m.visibility = 'private' \
-                                       AND (memories.scope = m.scope \
-                                            OR (substr(memories.scope, 1, length(m.scope)) = m.scope \
-                                                AND substr(memories.scope, length(m.scope) + 1, 1) = ':')))))",
-                Some(v.user.clone()),
-                Some(format!("personal:{}", v.user)),
+        // scope 段逐段归一（M11 语法沿用；M62 列表化——任一段纯星 Invalid）
+        let sels: Option<Vec<ScopeSel>> = match scope {
+            Some(segs) => Some(
+                segs.iter()
+                    .map(|s| ScopeSel::parse(s))
+                    .collect::<Result<Vec<_>, _>>()?,
             ),
-            None => (" AND ($8::text IS NULL AND $9::text IS NULL)", None, None),
+            None => None,
         };
-        // M13（spec §12.9-1）：时间片段恒引用 $10/$11——TIMESTAMPTZ 列绑
-        // `DateTime<Utc>` **原生时刻比较**（归一见 [`TimeRange`]：+08:00
-        // 与 Z 同一时刻同谓词）；中性占位绑 NULL 恒真（无区间时谓词不参与）
-        let time_frag = " AND ($10::timestamptz IS NULL OR created_at >= $10::timestamptz) \
-                        AND ($11::timestamptz IS NULL OR created_at <= $11::timestamptz)";
-        let sql = format!(
-            "SELECT {MEMORY_COLS} FROM memories
-                     WHERE ($1::text IS NULL OR type = $1::text)
-                       AND ($2::text IS NULL OR status = $2::text){scope_frag}{vis_frag}{time_frag}
-                     ORDER BY modified_at DESC, id ASC LIMIT $4 OFFSET $5"
-        );
-        // 绑定序 = 占位编号序（恒十一值）：前缀分支 $3 绑 NULL（`$3 IS NULL`
-        // 短路成真，条件落到 substr 前缀等值）；精确分支 $6/$7 绑 NULL；
-        // 时间界绑归一时刻（None 绑 NULL 恒真）
-        let type_v = type_.map(|t| t.as_str().to_string());
-        let status_v = status.map(|s| s.as_str().to_string());
-        let scope_v: Option<String> = match &sel {
-            Some(ScopeSel::Exact(s)) => Some(s.clone()),
-            _ => None,
+        let mut n = 0usize;
+        macro_rules! ph {
+            () => {{
+                n += 1;
+                format!("${n}")
+            }};
+        }
+        let mut parts: Vec<String> = Vec::new();
+        // —— type IN 列表（M62）：空列表 = 空集（恒假），None = 不过滤 ——
+        let type_strs: Vec<String> = type_
+            .map(|ts| ts.iter().map(|t| t.as_str().to_string()).collect())
+            .unwrap_or_default();
+        match type_ {
+            Some([]) => parts.push("false".to_string()),
+            Some(_) => {
+                let mut phs = Vec::with_capacity(type_strs.len());
+                for _ in &type_strs {
+                    phs.push(format!("{}::text", ph!()));
+                }
+                parts.push(format!("type IN ({})", phs.join(", ")));
+            }
+            None => {}
+        }
+        // —— status 等值（在场才有子句）——
+        let status_v: Option<String> = status.map(|s| s.as_str().to_string());
+        if status_v.is_some() {
+            let p = ph!();
+            parts.push(format!("status = {p}::text"));
+        }
+        // —— scope 段列表 OR（M62）：精确段 `scope = $n`、前缀段
+        //    `substr(scope, 1, $w::int) = $p::text`（M11 同口径）——
+        let mut scope_exact: Vec<String> = Vec::new();
+        let mut scope_prefix: Vec<String> = Vec::new();
+        let mut scope_win: Vec<i64> = Vec::new();
+        match sels.as_deref() {
+            Some([]) => parts.push("false".to_string()),
+            Some(segs) => {
+                let mut frags = Vec::with_capacity(segs.len());
+                for sel in segs {
+                    match sel {
+                        ScopeSel::Exact(e) => {
+                            let p = ph!();
+                            frags.push(format!("scope = {p}::text"));
+                            scope_exact.push(e.clone());
+                        }
+                        ScopeSel::Prefix(pfx) => {
+                            let w = ph!();
+                            let p = ph!();
+                            frags.push(format!("substr(scope, 1, {w}::int) = {p}::text"));
+                            scope_win.push(ScopeSel::prefix_window_chars(pfx));
+                            scope_prefix.push(pfx.clone());
+                        }
+                    }
+                }
+                parts.push(format!("({})", frags.join(" OR ")));
+            }
+            None => {}
+        }
+        // —— 可见性谓词（M48 四通道；模板与 M62 前逐字同构，仅占位编号
+        //    动态代入 u/p 两参数）——
+        let (vis_part, user_v, personal_v) = match view {
+            Some(v) => {
+                let u = ph!();
+                let p = ph!();
+                (
+                    format!(
+                        " AND (scope = {p}::text \
+                           OR (substr(scope, 1, length({p}::text)) = {p}::text \
+                               AND substr(scope, length({p}::text) + 1, 1) = ':') \
+                           OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = {u}::text) \
+                           OR EXISTS (SELECT 1 FROM team_members t WHERE t.\"user\" = {u}::text \
+                                      AND (scope = t.team \
+                                           OR (substr(scope, 1, length(t.team)) = t.team \
+                                               AND substr(scope, length(t.team) + 1, 1) = ':'))) \
+                           OR (substr(scope, 1, 9) <> 'personal:' \
+                               AND NOT EXISTS (SELECT 1 FROM scope_meta m WHERE m.visibility = 'private' \
+                                               AND (memories.scope = m.scope \
+                                                    OR (substr(memories.scope, 1, length(m.scope)) = m.scope \
+                                                        AND substr(memories.scope, length(m.scope) + 1, 1) = ':')))))"
+                    ),
+                    Some(v.user.clone()),
+                    Some(format!("personal:{}", v.user)),
+                )
+            }
+            None => (String::new(), None, None),
         };
-        let (win, prefix_v): (Option<i64>, Option<String>) = match &sel {
-            Some(ScopeSel::Prefix(p)) => (Some(ScopeSel::prefix_window_chars(p)), Some(p.clone())),
-            _ => (None, None),
-        };
+        // —— created_at 闭区间（M13；TIMESTAMPTZ 原生时刻比较；界在场
+        //    才有子句）——
         let (since_v, until_v) = match range {
             Some(r) => (r.since_dt(), r.until_dt()),
             None => (None, None),
         };
-        let rows = sqlx::query(&sql)
-            .bind(type_v)
-            .bind(status_v)
-            .bind(scope_v)
+        let mut time_part = String::new();
+        if since_v.is_some() {
+            let p = ph!();
+            time_part.push_str(&format!(" AND created_at >= {p}::timestamptz"));
+        }
+        if until_v.is_some() {
+            let p = ph!();
+            time_part.push_str(&format!(" AND created_at <= {p}::timestamptz"));
+        }
+        // —— 分页窗口（恒在场）——
+        let lim = ph!();
+        let off = ph!();
+        // vis/time 片段以 " AND" 起头：全空 = 无 WHERE；过滤栈空而谓词
+        // 在场时以 `WHERE true` 承接（语义不变，纯承接形态）
+        let tail = format!("{vis_part}{time_part}");
+        let where_clause = if parts.is_empty() {
+            if tail.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE true{tail}")
+            }
+        } else {
+            format!(" WHERE {}{tail}", parts.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT {MEMORY_COLS} FROM memories{where_clause}
+                     ORDER BY modified_at DESC, id ASC LIMIT {lim} OFFSET {off}"
+        );
+        // 绑定序 = 占位编号序（scope 段按段序：精确串池与前缀 (窗宽,串)
+        // 池按占位分配序交错展开）
+        let mut q = sqlx::query(&sql);
+        for s in &type_strs {
+            q = q.bind(s.clone());
+        }
+        if let Some(sv) = &status_v {
+            q = q.bind(sv.clone());
+        }
+        // scope 段绑定值按占位分配序展开（Exact → 串；Prefix → 窗宽+前缀）
+        {
+            let mut exact_i = 0usize;
+            let mut pref_i = 0usize;
+            if let Some(segs) = &sels {
+                for sel in segs {
+                    match sel {
+                        ScopeSel::Exact(_) => {
+                            q = q.bind(scope_exact[exact_i].clone());
+                            exact_i += 1;
+                        }
+                        ScopeSel::Prefix(_) => {
+                            q = q.bind(scope_win[pref_i]).bind(scope_prefix[pref_i].clone());
+                            pref_i += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if let (Some(uv), Some(pv)) = (&user_v, &personal_v) {
+            q = q.bind(uv.clone()).bind(pv.clone());
+        }
+        if since_v.is_some() {
+            q = q.bind(since_v);
+        }
+        if until_v.is_some() {
+            q = q.bind(until_v);
+        }
+        let rows = q
             .bind(limit as i64)
             .bind(offset as i64)
-            .bind(win)
-            .bind(prefix_v)
-            .bind(user_v)
-            .bind(personal_v)
-            .bind(since_v)
-            .bind(until_v)
             .fetch_all(&self.pool)
             .await
             .context("list memories")?;
@@ -1919,11 +2008,12 @@ impl StoreBackend for PgStore {
 
     /// 列表查询：`ORDER BY modified_at DESC, id ASC`（timestamptz 排序），
     /// limit/offset 走 SQL 分页窗口；过滤参数 None 时不参与过滤。
+    /// M62（R-M62-4）起 `type_`/`scope` 列表形（IN/OR-of-段，字段内 OR）。
     async fn list_memories(
         &self,
-        type_: Option<&MemoryType>,
+        type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
-        scope: Option<&str>,
+        scope: Option<&[String]>,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
@@ -1932,13 +2022,13 @@ impl StoreBackend for PgStore {
     }
 
     /// 行级可见列表（M10-TA1，与 SQLite 侧同谓词同语义）：可见性谓词
-    /// 下推进 WHERE（`$6` 参数化；`personal:%` 固定字面量——无注入面），
+    /// 下推进 WHERE（参数化；`personal:%` 固定字面量——无注入面），
     /// 分页窗口在过滤后行集上取（分页精确，R-M10-1）。
     async fn list_memories_visible(
         &self,
-        type_: Option<&MemoryType>,
+        type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
-        scope: Option<&str>,
+        scope: Option<&[String]>,
         view: &ScopeView,
         limit: u32,
         offset: u32,
@@ -1952,9 +2042,9 @@ impl StoreBackend for PgStore {
     /// 比较——+08:00 与 Z 同一时刻同谓词，归一见 [`TimeRange`]）。
     async fn list_memories_ranged(
         &self,
-        type_: Option<&MemoryType>,
+        type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
-        scope: Option<&str>,
+        scope: Option<&[String]>,
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         limit: u32,
@@ -4325,10 +4415,19 @@ impl StoreBackend for PgStore {
         if k == 0 || filter.statuses.is_empty() {
             return Ok(Vec::new()); // 空状态集 = 无可见行（conflict/archived 归一）
         }
-        // M11（R-M11-2）：scope 可带尾星前缀——前缀分支换
-        // `substr(m.scope, 1, $n) = $n+1`（字符窗 + 等值，与列表 SQL/SQLite
-        // 版同口径）；纯星经 ScopeSel::parse 拒绝（Invalid 上抛）。
-        let sel = ScopeSel::parse_opt(filter.scope.as_deref())?;
+        // M11（R-M11-2）：scope 段可带尾星前缀——前缀段换
+        // `substr(m.scope, 1, $n::int) = $m::text`（字符窗 + 等值，与列表
+        // SQL/SQLite 版同口径）；纯星经 ScopeSel::parse 拒绝（Invalid 上抛）。
+        // M62（R-M62-4）：type IN（占位符数随列表）/ scope 段列表 OR 括号
+        // 组合——字段内 OR、跨字段 AND、空列表 = 恒假子句（诚实 IN 空集）。
+        let sels: Option<Vec<ScopeSel>> = match &filter.scope {
+            Some(segs) => Some(
+                segs.iter()
+                    .map(|s| ScopeSel::parse(s))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            None => None,
+        };
         // 动态 WHERE：$1 = 查询向量（text→vector），$2 = 状态集（text[]，
         // statuses 已保证非空），type/scope 按出现占位，LIMIT 收尾占位
         let mut sql = String::from(
@@ -4338,22 +4437,51 @@ impl StoreBackend for PgStore {
              WHERE m.status = ANY($2::text[])",
         );
         let mut idx = 3;
-        if filter.type_.is_some() {
-            sql.push_str(&format!(" AND m.type = ${idx}"));
-            idx += 1;
-        }
-        let scope_is_prefix = matches!(&sel, Some(ScopeSel::Prefix(_)));
-        if sel.is_some() {
-            if scope_is_prefix {
-                sql.push_str(&format!(
-                    " AND substr(m.scope, 1, ${idx}::int) = ${}",
-                    idx + 1
-                ));
-                idx += 2;
-            } else {
-                sql.push_str(&format!(" AND m.scope = ${idx}"));
-                idx += 1;
+        let type_strs: Vec<String> = filter
+            .type_
+            .as_ref()
+            .map(|ts| ts.iter().map(|t| t.as_str().to_string()).collect())
+            .unwrap_or_default();
+        match filter.type_.as_deref() {
+            Some([]) => sql.push_str(" AND false"),
+            Some(_) => {
+                let phs: Vec<String> = type_strs
+                    .iter()
+                    .map(|_| {
+                        let p = format!("${idx}::text");
+                        idx += 1;
+                        p
+                    })
+                    .collect();
+                sql.push_str(&format!(" AND m.type IN ({})", phs.join(", ")));
             }
+            None => {}
+        }
+        let mut scope_exact: Vec<String> = Vec::new();
+        let mut scope_prefix: Vec<String> = Vec::new();
+        let mut scope_win: Vec<i64> = Vec::new();
+        match sels.as_deref() {
+            Some([]) => sql.push_str(" AND false"),
+            Some(segs) => {
+                let mut frags = Vec::with_capacity(segs.len());
+                for sel in segs {
+                    match sel {
+                        ScopeSel::Exact(e) => {
+                            frags.push(format!("m.scope = ${idx}"));
+                            scope_exact.push(e.clone());
+                            idx += 1;
+                        }
+                        ScopeSel::Prefix(pfx) => {
+                            frags.push(format!("substr(m.scope, 1, ${idx}::int) = ${}", idx + 1));
+                            scope_win.push(ScopeSel::prefix_window_chars(pfx));
+                            scope_prefix.push(pfx.clone());
+                            idx += 2;
+                        }
+                    }
+                }
+                sql.push_str(&format!(" AND ({})", frags.join(" OR ")));
+            }
+            None => {}
         }
         // M13（spec §12.9-1）：created_at 闭区间下推（timestamptz 原生时刻
         // 比较；双界在场收成单句 BETWEEN——闭区间语义 = >= 下界 AND <= 上界，
@@ -4391,15 +4519,27 @@ impl StoreBackend for PgStore {
                 .map(|s| s.as_str())
                 .collect::<Vec<_>>(),
         );
-        if let Some(t) = &filter.type_ {
-            q = q.bind(t.as_str());
+        for s in &type_strs {
+            q = q.bind(s.clone());
         }
-        match &sel {
-            Some(ScopeSel::Exact(s)) => q = q.bind(s.clone()),
-            Some(ScopeSel::Prefix(p)) => {
-                q = q.bind(ScopeSel::prefix_window_chars(p)).bind(p.clone());
+        // scope 段绑定值按占位分配序展开（Exact → 串；Prefix → 窗宽+前缀）
+        {
+            let mut exact_i = 0usize;
+            let mut pref_i = 0usize;
+            if let Some(segs) = &sels {
+                for sel in segs {
+                    match sel {
+                        ScopeSel::Exact(_) => {
+                            q = q.bind(scope_exact[exact_i].clone());
+                            exact_i += 1;
+                        }
+                        ScopeSel::Prefix(_) => {
+                            q = q.bind(scope_win[pref_i]).bind(scope_prefix[pref_i].clone());
+                            pref_i += 1;
+                        }
+                    }
+                }
             }
-            None => {}
         }
         if since_v.is_some() {
             q = q.bind(since_v);
@@ -4724,33 +4864,71 @@ impl StoreBackend for PgStore {
         if knn_filter.statuses.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        // scope 尾星前缀归一（纯星 → Invalid 上抛，与 tantivy/knn 同 400 语义）
-        let sel = ScopeSel::parse_opt(filter.scope.as_deref())?;
+        // scope 段逐段归一（M11 语法沿用——任一段纯星 → Invalid 上抛，与
+        // tantivy/knn 同 400 语义；M62 列表化）
+        let sels: Option<Vec<ScopeSel>> = match &filter.scope {
+            Some(segs) => Some(
+                segs.iter()
+                    .map(|s| ScopeSel::parse(s))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            None => None,
+        };
         // 动态 WHERE（knn_ranged 同款拼法）：$1 = token 数组（text[]），
         // $2 = 可见状态集（text[]，已保证非空），type/scope/时间按出现占位；
         // body 列随取（snippet 兜底——pg_search 无 tantivy 式高亮，正文前
-        // 100 字纯文本与向量路命中 snippet 兜底同源）
+        // 100 字纯文本与向量路命中 snippet 兜底同源）。
+        // M62（R-M62-4）：type IN（占位符数随列表）/ scope 段列表 OR 括号
+        // 组合——字段内 OR、跨字段 AND、空列表 = 恒假子句（诚实 IN 空集）
         let mut sql = String::from(
             "SELECT id, body, pdb.score(id) AS score FROM memories
              WHERE (title ||| $1::text[] OR body ||| $1::text[])
                AND status = ANY($2::text[])",
         );
         let mut idx = 3;
-        if filter.type_.is_some() {
-            sql.push_str(&format!(" AND type = ${idx}"));
-            idx += 1;
-        }
-        match &sel {
-            Some(ScopeSel::Exact(_)) => {
-                sql.push_str(&format!(" AND scope = ${idx}"));
-                idx += 1;
+        let type_strs: Vec<String> = filter
+            .type_
+            .as_ref()
+            .map(|ts| ts.iter().map(|t| t.as_str().to_string()).collect())
+            .unwrap_or_default();
+        match filter.type_.as_deref() {
+            Some([]) => sql.push_str(" AND false"),
+            Some(_) => {
+                let phs: Vec<String> = type_strs
+                    .iter()
+                    .map(|_| {
+                        let p = format!("${idx}::text");
+                        idx += 1;
+                        p
+                    })
+                    .collect();
+                sql.push_str(&format!(" AND type IN ({})", phs.join(", ")));
             }
-            Some(ScopeSel::Prefix(_)) => {
-                sql.push_str(&format!(
-                    " AND substr(scope, 1, ${idx}::int) = ${}",
-                    idx + 1
-                ));
-                idx += 2;
+            None => {}
+        }
+        let mut scope_exact: Vec<String> = Vec::new();
+        let mut scope_prefix: Vec<String> = Vec::new();
+        let mut scope_win: Vec<i64> = Vec::new();
+        match sels.as_deref() {
+            Some([]) => sql.push_str(" AND false"),
+            Some(segs) => {
+                let mut frags = Vec::with_capacity(segs.len());
+                for sel in segs {
+                    match sel {
+                        ScopeSel::Exact(e) => {
+                            frags.push(format!("scope = ${idx}"));
+                            scope_exact.push(e.clone());
+                            idx += 1;
+                        }
+                        ScopeSel::Prefix(pfx) => {
+                            frags.push(format!("substr(scope, 1, ${idx}::int) = ${}", idx + 1));
+                            scope_win.push(ScopeSel::prefix_window_chars(pfx));
+                            scope_prefix.push(pfx.clone());
+                            idx += 2;
+                        }
+                    }
+                }
+                sql.push_str(&format!(" AND ({})", frags.join(" OR ")));
             }
             None => {}
         }
@@ -4790,15 +4968,27 @@ impl StoreBackend for PgStore {
                 .map(|s| s.as_str())
                 .collect::<Vec<_>>(),
         );
-        if let Some(t) = &filter.type_ {
-            q = q.bind(t.as_str());
+        for s in &type_strs {
+            q = q.bind(s.clone());
         }
-        match &sel {
-            Some(ScopeSel::Exact(s)) => q = q.bind(s.clone()),
-            Some(ScopeSel::Prefix(p)) => {
-                q = q.bind(ScopeSel::prefix_window_chars(p)).bind(p.clone());
+        // scope 段绑定值按占位分配序展开（Exact → 串；Prefix → 窗宽+前缀）
+        {
+            let mut exact_i = 0usize;
+            let mut pref_i = 0usize;
+            if let Some(segs) = &sels {
+                for sel in segs {
+                    match sel {
+                        ScopeSel::Exact(_) => {
+                            q = q.bind(scope_exact[exact_i].clone());
+                            exact_i += 1;
+                        }
+                        ScopeSel::Prefix(_) => {
+                            q = q.bind(scope_win[pref_i]).bind(scope_prefix[pref_i].clone());
+                            pref_i += 1;
+                        }
+                    }
+                }
             }
-            None => {}
         }
         if since_v.is_some() {
             q = q.bind(since_v);
@@ -6277,6 +6467,30 @@ mod dual_tests {
         Some((store, g))
     }
 
+    /// pg_search 主路径连接的 **harness 窗口内** 形态（M62 R2 修复）：
+    /// 调用方经 [`harness`] 已持 [`PG_GUARD`]（`Harness::_pg_guard` 在场）
+    /// 时使用——本函数**不再取进程内锁**（同任务对 tokio Mutex 重入 =
+    /// 自死锁，T1 遗留形态），改走 [`PgStore::connect_with_pool_unguarded`]
+    /// （M49 api 副本形态：不取实例级 advisory lock，可与 harness 持锁
+    /// store 同实例并存）。
+    ///
+    /// 根因背景（R2，三轮全量并发定锤）：M20 session advisory lock 键固定
+    /// 且**实例级**（跨库互斥，「换库隔离」不成立）；且 `drop(PgStore)` 后
+    /// 守卫会话经 sqlx 池**异步**关闭——锁释放滞后于 store 生命周期。T1 的
+    /// 「pgsearch 先行段（自带锁）→ 释放 → harness 再取锁连接」结构每测
+    /// 两次持锁生命周期，第二段连接常撞上第一段（或他测）滞后释放的守卫
+    /// 会话 → M20 fail-fast 假红。收口：单测试单 PG_GUARD 窗口 + 单
+    /// advisory lock 生命周期（harness store 独占持锁），pgsearch 段以
+    /// unguarded 副本并存。
+    async fn pgsearch_under_guard() -> Option<PgStore> {
+        let dsn = std::env::var("LINGTAI_TEST_PGSEARCH_DSN").ok()?;
+        let store = PgStore::connect_with_pool_unguarded(&dsn, 2, 4, Bm25Backend::PgSearch)
+            .await
+            .expect("LINGTAI_TEST_PGSEARCH_DSN 已设但连接失败");
+        store.truncate_for_test().await.expect("truncate PG 测试表");
+        Some(store)
+    }
+
     fn nm(body: &str) -> NewMemory {
         NewMemory {
             type_: MemoryType::Episodic,
@@ -7551,7 +7765,7 @@ mod dual_tests {
             let a = b.add_memory(&nm("first")).await.unwrap();
             let b2 = b.add_memory(&nm("second")).await.unwrap();
             let list = b
-                .list_memories(None, None, Some("personal:hjx"), 10, 0)
+                .list_memories(None, None, Some(&["personal:hjx".to_string()][..]), 10, 0)
                 .await
                 .unwrap();
             assert_eq!(list[0].id, b2.id, "[{name}] 新的在前");
@@ -7581,9 +7795,9 @@ mod dual_tests {
 
             let sem = b
                 .list_memories(
-                    Some(&MemoryType::Semantic),
+                    Some(std::slice::from_ref(&MemoryType::Semantic)),
                     Some(&MemoryStatus::Active),
-                    Some("team:eng"),
+                    Some(&["team:eng".to_string()][..]),
                     10,
                     0,
                 )
@@ -12335,7 +12549,7 @@ mod dual_tests {
 
             // scope 参数与谓词正交组合（team 精确 + bob 可见）
             let team = b
-                .list_memories_visible(None, None, Some("team:x"), &view, 10, 0)
+                .list_memories_visible(None, None, Some(&["team:x".to_string()][..]), &view, 10, 0)
                 .await
                 .unwrap();
             assert_eq!(team.len(), 1, "[{name}] scope+谓词组合");
@@ -12417,7 +12631,7 @@ mod dual_tests {
 
             // 列表前缀：team:eng* = 父 + 两子（兄弟/中文/其他不命中）
             let got = b
-                .list_memories(None, None, Some("team:eng*"), 100, 0)
+                .list_memories(None, None, Some(&["team:eng*".to_string()][..]), 100, 0)
                 .await
                 .unwrap();
             let mut scopes: Vec<&str> = got.iter().map(|m| m.scope.as_str()).collect();
@@ -12441,7 +12655,7 @@ mod dual_tests {
 
             // 精确（无星）零漂移
             let got = b
-                .list_memories(None, None, Some("team:eng"), 100, 0)
+                .list_memories(None, None, Some(&["team:eng".to_string()][..]), 100, 0)
                 .await
                 .unwrap();
             assert_eq!(got.len(), 1, "[{name}] 无星精确等值");
@@ -12450,7 +12664,14 @@ mod dual_tests {
             // ——前缀扩候选到 alice+bob，行级照判只见本人
             let view = ScopeView::new("bob", b.list_acl().await.unwrap(), Vec::new(), Vec::new());
             let got = b
-                .list_memories_visible(None, None, Some("personal:*"), &view, 100, 0)
+                .list_memories_visible(
+                    None,
+                    None,
+                    Some(&["personal:*".to_string()][..]),
+                    &view,
+                    100,
+                    0,
+                )
                 .await
                 .unwrap();
             let scopes: Vec<&str> = got.iter().map(|m| m.scope.as_str()).collect();
@@ -12460,7 +12681,7 @@ mod dual_tests {
             // team:eng 三条（合格子树）
             let f = KnnFilter {
                 type_: None,
-                scope: Some("team:eng*".into()),
+                scope: Some(vec!["team:eng*".into()]),
                 statuses: vec![MemoryStatus::Active],
             };
             let hits = b.knn(&[0.9f32, 0.2], 5, &f).await.unwrap();
@@ -12484,7 +12705,7 @@ mod dual_tests {
 
             // 纯星 → Invalid（两后端同 400 语义）
             let err = b
-                .list_memories(None, None, Some("*"), 10, 0)
+                .list_memories(None, None, Some(&["*".to_string()][..]), 10, 0)
                 .await
                 .unwrap_err();
             assert!(
@@ -12497,7 +12718,7 @@ mod dual_tests {
                     3,
                     &KnnFilter {
                         type_: None,
-                        scope: Some("*".into()),
+                        scope: Some(vec!["*".into()]),
                         statuses: vec![MemoryStatus::Active],
                     },
                 )
@@ -12507,6 +12728,444 @@ mod dual_tests {
                 matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
                 "[{name}] knn 纯星应 Invalid：{err:#}"
             );
+        }
+    }
+
+    // ---- M62（R-M62-4）：type/scope 多值——列表 SQL / knn / tantivy 三面双后端等价 ----
+
+    /// 多值语料播种（两库同序，经门面写入同步进 tantivy 索引）：4 条记忆
+    /// type/scope 交错——episodic/team:a、semantic/team:b:c、procedural/
+    /// project:x、feedback/personal:hjx（全 Active、正文同含锚点词「连接」，
+    /// created_at 行间 2ms 错开备用），逐条挂 2 维贴近查询的向量（knn 面
+    /// 全候选可达）。scope 是跨后端可比键（两库各自生成 ULID），返回
+    /// id → scope 映射。
+    async fn seed_m62_corpus(lt: &Lingtai) -> std::collections::HashMap<String, String> {
+        let plan = [
+            (MemoryType::Episodic, "team:a"),
+            (MemoryType::Semantic, "team:b:c"),
+            (MemoryType::Procedural, "project:x"),
+            (MemoryType::Feedback, "personal:hjx"),
+        ];
+        let mut id2scope = std::collections::HashMap::new();
+        for (i, (t, sc)) in plan.iter().enumerate() {
+            let mem = lt
+                .add(m16m(
+                    &format!("多值过滤连接正文编号{i:02}，内容互异"),
+                    t.clone(),
+                    MemoryStatus::Active,
+                    sc,
+                    None,
+                ))
+                .await
+                .unwrap();
+            lt.store
+                .upsert_vector(&mem.id, 2, &[0.1, 0.99])
+                .await
+                .unwrap();
+            id2scope.insert(mem.id, (*sc).to_string());
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        id2scope
+    }
+
+    /// 命中 id 集 → scope 键集（升序去重）——跨后端/跨面只比集合，
+    /// 不比 BM25 分数与顺序（R-M16-3 集合级口径沿袭）。
+    fn m62_scope_keys<I: IntoIterator<Item = String>>(
+        id2scope: &std::collections::HashMap<String, String>,
+        ids: I,
+    ) -> Vec<String> {
+        let mut v: Vec<String> = ids
+            .into_iter()
+            .map(|id| id2scope.get(&id).cloned().unwrap_or_default())
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// M62（R-M62-4）：type 多值 IN——字段内 OR（命中 = 两单值命中集之并，
+    /// 不含列表外类型）；跨字段 AND 不变。等价三面：列表 SQL 直查（IN
+    /// 下推）/ knn pre-filter / tantivy 逃生舱（harness 两 case 即 sqlite
+    /// 全链路与 PG tantivy 逃生舱）；pg_search 主路径段在 harness 持
+    /// [`PG_GUARD`] 窗口内以 unguarded 副本并存（R2 修复，单锁生命周期）。
+    #[tokio::test]
+    async fn search_type_multi_value_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+                .await
+                .unwrap();
+            let id2scope = seed_m62_corpus(&lt).await;
+            let types_multi = [MemoryType::Episodic, MemoryType::Semantic];
+            let expect = vec!["team:a".to_string(), "team:b:c".to_string()];
+
+            // tantivy 面（无 embedder 的 hybrid = 纯 BM25 → 本地 tantivy
+            // collector 的 OR-of-list）+ 单值零漂移锚（多值 = 两单值之并）
+            for (types, want) in [
+                (types_multi.to_vec(), expect.clone()),
+                (vec![MemoryType::Episodic], vec!["team:a".to_string()]),
+                (vec![MemoryType::Semantic], vec!["team:b:c".to_string()]),
+            ] {
+                let f = MemFilter {
+                    type_: Some(types),
+                    ..MemFilter::default()
+                };
+                let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
+                assert_eq!(
+                    m62_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
+                    want,
+                    "[{name}] tantivy type 过滤命中集"
+                );
+            }
+
+            // 列表 SQL 直查面（type IN 下推，与 tantivy 同集合）
+            let rows = b
+                .list_memories(Some(&types_multi[..]), None, None, 100, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                m62_scope_keys(&id2scope, rows.into_iter().map(|m| m.id)),
+                expect,
+                "[{name}] 列表 SQL type IN 命中集"
+            );
+
+            // knn pre-filter 面（KnnFilter type 集合成员）
+            let hits = b
+                .knn(
+                    &[0.1f32, 0.99],
+                    10,
+                    &KnnFilter {
+                        type_: Some(types_multi.to_vec()),
+                        scope: None,
+                        statuses: vec![MemoryStatus::Active],
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                m62_scope_keys(&id2scope, hits.into_iter().map(|(id, _)| id)),
+                expect,
+                "[{name}] knn type 多值命中集"
+            );
+        }
+        // pg_search 主路径（skip-if-missing）：同语料同过滤，命中集与
+        // tantivy 面一致。R2 修复——harness 持 PG_GUARD 窗口内 unguarded
+        // 副本连接（不二次取锁不自死锁、不取实例级 advisory lock，与持锁
+        // harness store 同实例并存 = 单锁生命周期）；PG_DSN 未设的
+        // pgsearch-only 形态本测试未持锁，回落自带锁的 pgsearch_only。
+        let pgsearch: Option<(PgStore, Option<tokio::sync::MutexGuard<'static, ()>>)> =
+            if h._pg_guard.is_some() {
+                pgsearch_under_guard().await.map(|s| (s, None))
+            } else {
+                pgsearch_only().await.map(|(s, g)| (s, Some(g)))
+            };
+        if let Some((pgs, _g)) = pgsearch {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
+                .await
+                .unwrap();
+            let id2scope = seed_m62_corpus(&lt).await;
+            let f = MemFilter {
+                type_: Some(vec![MemoryType::Episodic, MemoryType::Semantic]),
+                ..MemFilter::default()
+            };
+            let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
+            assert_eq!(
+                m62_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
+                vec!["team:a".to_string(), "team:b:c".to_string()],
+                "pg_search 主路径 type 多值命中集"
+            );
+        }
+    }
+
+    /// M62：scope 多段（一精确一尾星前缀）OR 等价——命中 = 精确段命中 ∪
+    /// 前缀段命中（段间去重）；三面同测试一（pg_search 段 harness 窗口
+    /// 内并存，R2 同因）。
+    #[tokio::test]
+    async fn search_scope_multi_segment_or_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+                .await
+                .unwrap();
+            let id2scope = seed_m62_corpus(&lt).await;
+            // [team:a, team:*]：精确段 {team:a} ∪ 前缀段 {team:a, team:b:c}
+            // = {team:a, team:b:c}（team:a 双段命中只计一次）
+            let segs_multi = vec!["team:a".to_string(), "team:*".to_string()];
+            let expect = vec!["team:a".to_string(), "team:b:c".to_string()];
+
+            // tantivy 面 + 单段零漂移锚（多段 = 两单段之并）
+            for (segs, want) in [
+                (segs_multi.clone(), expect.clone()),
+                (vec!["team:a".to_string()], vec!["team:a".to_string()]),
+                (
+                    vec!["team:*".to_string()],
+                    vec!["team:a".to_string(), "team:b:c".to_string()],
+                ),
+            ] {
+                let f = MemFilter {
+                    scope: Some(segs),
+                    ..MemFilter::default()
+                };
+                let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
+                assert_eq!(
+                    m62_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
+                    want,
+                    "[{name}] tantivy scope 多段命中集"
+                );
+            }
+
+            // 列表 SQL 直查面（OR-of-段 下推）
+            let rows = b
+                .list_memories(None, None, Some(&segs_multi[..]), 100, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                m62_scope_keys(&id2scope, rows.into_iter().map(|m| m.id)),
+                expect,
+                "[{name}] 列表 SQL scope 多段命中集"
+            );
+
+            // knn pre-filter 面
+            let hits = b
+                .knn(
+                    &[0.1f32, 0.99],
+                    10,
+                    &KnnFilter {
+                        type_: None,
+                        scope: Some(segs_multi.clone()),
+                        statuses: vec![MemoryStatus::Active],
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                m62_scope_keys(&id2scope, hits.into_iter().map(|(id, _)| id)),
+                expect,
+                "[{name}] knn scope 多段命中集"
+            );
+        }
+        // pg_search 主路径（skip-if-missing，R2：harness 窗口内 unguarded
+        // 副本并存；pgsearch-only 形态回落自带锁——同测试一注记）
+        let pgsearch: Option<(PgStore, Option<tokio::sync::MutexGuard<'static, ()>>)> =
+            if h._pg_guard.is_some() {
+                pgsearch_under_guard().await.map(|s| (s, None))
+            } else {
+                pgsearch_only().await.map(|(s, g)| (s, Some(g)))
+            };
+        if let Some((pgs, _g)) = pgsearch {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
+                .await
+                .unwrap();
+            let id2scope = seed_m62_corpus(&lt).await;
+            let f = MemFilter {
+                scope: Some(vec!["team:a".to_string(), "team:*".to_string()]),
+                ..MemFilter::default()
+            };
+            let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
+            assert_eq!(
+                m62_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
+                vec!["team:a".to_string(), "team:b:c".to_string()],
+                "pg_search 主路径 scope 多段命中集"
+            );
+        }
+    }
+
+    /// M62：type 多值 × scope 多段交叉 AND——命中 = 两字段各自并集的
+    /// 交集：type=[episodic,semantic]（{team:a,team:b:c}）× scope=
+    /// [team:a,project:*]（{team:a,project:x}）→ {team:a}。
+    /// 三面同测试一（pg_search 段 harness 窗口内并存，R2 同因）。
+    #[tokio::test]
+    async fn search_type_and_scope_multi_value_cross_and() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+                .await
+                .unwrap();
+            let id2scope = seed_m62_corpus(&lt).await;
+            let types_multi = [MemoryType::Episodic, MemoryType::Semantic];
+            let segs_multi = vec!["team:a".to_string(), "project:*".to_string()];
+            let expect = vec!["team:a".to_string()];
+
+            // tantivy 面（字段内 OR × 跨字段 AND）
+            let f = MemFilter {
+                type_: Some(types_multi.to_vec()),
+                scope: Some(segs_multi.clone()),
+                ..MemFilter::default()
+            };
+            let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
+            assert_eq!(
+                m62_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
+                expect,
+                "[{name}] tantivy 交叉 AND 命中集"
+            );
+
+            // 列表 SQL 直查面
+            let rows = b
+                .list_memories(Some(&types_multi[..]), None, Some(&segs_multi[..]), 100, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                m62_scope_keys(&id2scope, rows.into_iter().map(|m| m.id)),
+                expect,
+                "[{name}] 列表 SQL 交叉 AND 命中集"
+            );
+
+            // knn pre-filter 面
+            let hits = b
+                .knn(
+                    &[0.1f32, 0.99],
+                    10,
+                    &KnnFilter {
+                        type_: Some(types_multi.to_vec()),
+                        scope: Some(segs_multi.clone()),
+                        statuses: vec![MemoryStatus::Active],
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                m62_scope_keys(&id2scope, hits.into_iter().map(|(id, _)| id)),
+                expect,
+                "[{name}] knn 交叉 AND 命中集"
+            );
+        }
+        // pg_search 主路径（skip-if-missing，R2：harness 窗口内 unguarded
+        // 副本并存；pgsearch-only 形态回落自带锁——同测试一注记）
+        let pgsearch: Option<(PgStore, Option<tokio::sync::MutexGuard<'static, ()>>)> =
+            if h._pg_guard.is_some() {
+                pgsearch_under_guard().await.map(|s| (s, None))
+            } else {
+                pgsearch_only().await.map(|(s, g)| (s, Some(g)))
+            };
+        if let Some((pgs, _g)) = pgsearch {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
+                .await
+                .unwrap();
+            let id2scope = seed_m62_corpus(&lt).await;
+            let f = MemFilter {
+                type_: Some(vec![MemoryType::Episodic, MemoryType::Semantic]),
+                scope: Some(vec!["team:a".to_string(), "project:*".to_string()]),
+                ..MemFilter::default()
+            };
+            let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
+            assert_eq!(
+                m62_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
+                vec!["team:a".to_string()],
+                "pg_search 主路径交叉 AND 命中集"
+            );
+        }
+    }
+
+    /// M62（T1 审查 minor-1 收口）：**空列表恒假锁测**——`MemFilter`/
+    /// `KnnFilter` 携 `Some(vec![])`（type 或 scope）时三路（列表 SQL 直查
+    /// / tantivy / knn）断言零命中，与 `None`（不过滤）的区分被测试锁定。
+    /// 公开面（REST/MCP）解析层空段 400 不可达此形态（serve Task 2 起），
+    /// 本测锁的是 core 契约本身（诚实 IN 空集语义）。pg_search 主路径段
+    /// 在 harness 持 [`PG_GUARD`] 窗口内以 unguarded 副本并存（R2 修复，
+    /// 同前三条 M62 测试）。
+    #[tokio::test]
+    async fn search_empty_list_filter_matches_nothing_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+                .await
+                .unwrap();
+            seed_m62_corpus(&lt).await;
+
+            // tantivy 面（无 embedder 的 hybrid = 纯 BM25 → collector 的
+            // 空子句 BooleanQuery = 零命中）
+            for (label, f) in [
+                (
+                    "type",
+                    MemFilter {
+                        type_: Some(vec![]),
+                        ..MemFilter::default()
+                    },
+                ),
+                (
+                    "scope",
+                    MemFilter {
+                        scope: Some(vec![]),
+                        ..MemFilter::default()
+                    },
+                ),
+            ] {
+                let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
+                assert!(hits.is_empty(), "[{name}] tantivy {label} 空列表恒假");
+            }
+
+            // 列表 SQL 直查面（sqlite `0` / pg `false` 恒假子句）
+            for (label, types, scopes) in [
+                ("type", Some(&[][..] as &[MemoryType]), None),
+                ("scope", None, Some(&[][..] as &[String])),
+            ] {
+                let rows = b.list_memories(types, None, scopes, 100, 0).await.unwrap();
+                assert!(rows.is_empty(), "[{name}] 列表 SQL {label} 空列表恒假");
+            }
+
+            // knn pre-filter 面
+            for (label, kf) in [
+                (
+                    "type",
+                    KnnFilter {
+                        type_: Some(vec![]),
+                        scope: None,
+                        statuses: vec![MemoryStatus::Active],
+                    },
+                ),
+                (
+                    "scope",
+                    KnnFilter {
+                        type_: None,
+                        scope: Some(vec![]),
+                        statuses: vec![MemoryStatus::Active],
+                    },
+                ),
+            ] {
+                let hits = b.knn(&[0.1f32, 0.99], 10, &kf).await.unwrap();
+                assert!(hits.is_empty(), "[{name}] knn {label} 空列表恒假");
+            }
+        }
+        // pg_search 主路径（skip-if-missing，R2：harness 窗口内 unguarded
+        // 副本并存；pgsearch-only 形态回落自带锁——同测试一注记）
+        let pgsearch: Option<(PgStore, Option<tokio::sync::MutexGuard<'static, ()>>)> =
+            if h._pg_guard.is_some() {
+                pgsearch_under_guard().await.map(|s| (s, None))
+            } else {
+                pgsearch_only().await.map(|(s, g)| (s, Some(g)))
+            };
+        if let Some((pgs, _g)) = pgsearch {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
+                .await
+                .unwrap();
+            seed_m62_corpus(&lt).await;
+            for (label, f) in [
+                (
+                    "type",
+                    MemFilter {
+                        type_: Some(vec![]),
+                        ..MemFilter::default()
+                    },
+                ),
+                (
+                    "scope",
+                    MemFilter {
+                        scope: Some(vec![]),
+                        ..MemFilter::default()
+                    },
+                ),
+            ] {
+                let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
+                assert!(hits.is_empty(), "pg_search 主路径 {label} 空列表恒假");
+            }
         }
     }
 
@@ -12627,7 +13286,15 @@ mod dual_tests {
 
             // 组合：scope 前缀 + since（team:eng* 子树内 ≥b 只剩 e）
             let got = b
-                .list_memories_ranged(None, None, Some("team:eng*"), None, Some(&r), 100, 0)
+                .list_memories_ranged(
+                    None,
+                    None,
+                    Some(&["team:eng*".to_string()][..]),
+                    None,
+                    Some(&r),
+                    100,
+                    0,
+                )
                 .await
                 .unwrap();
             assert_eq!(tags_of(&got), vec!['e'], "[{name}] 前缀 + 时间 AND");
@@ -12636,7 +13303,7 @@ mod dual_tests {
                 .list_memories_ranged(
                     None,
                     Some(&MemoryStatus::Active),
-                    Some("team:eng*"),
+                    Some(&["team:eng*".to_string()][..]),
                     None,
                     Some(&r),
                     100,
@@ -13258,7 +13925,7 @@ mod dual_tests {
 
             // scope 过滤（缺省可见集 active|pending）：合格项必须召回
             let f = KnnFilter {
-                scope: Some("personal:hjx".into()),
+                scope: Some(vec!["personal:hjx".into()]),
                 ..KnnFilter::visible()
             };
             let hits = b.knn(&query, 30, &f).await.unwrap();
@@ -13279,7 +13946,7 @@ mod dual_tests {
 
             // 对照：过滤与目标集一致（scope=team:eng）→ top-30 照常取满
             let f = KnnFilter {
-                scope: Some("team:eng".into()),
+                scope: Some(vec!["team:eng".into()]),
                 ..KnnFilter::visible()
             };
             let hits = b.knn(&query, 30, &f).await.unwrap();
@@ -15243,7 +15910,7 @@ mod dual_tests {
         );
         // scope 精确 / 前缀
         let f = MemFilter {
-            scope: Some("team:eng".into()),
+            scope: Some(vec!["team:eng".into()]),
             ..MemFilter::default()
         };
         assert_eq!(
@@ -15252,7 +15919,7 @@ mod dual_tests {
             "scope 精确等值"
         );
         let f = MemFilter {
-            scope: Some("team:eng*".into()),
+            scope: Some(vec!["team:eng*".into()]),
             ..MemFilter::default()
         };
         assert_eq!(
@@ -15262,7 +15929,7 @@ mod dual_tests {
         );
         // type
         let f = MemFilter {
-            type_: Some(MemoryType::Procedural),
+            type_: Some(vec![MemoryType::Procedural]),
             ..MemFilter::default()
         };
         assert_eq!(ids_of(&pgs, &tokens, &f).await, expect(&[&s3]), "type 等值");
@@ -15293,7 +15960,7 @@ mod dual_tests {
         );
         // 纯星 → Invalid（与 tantivy/knn 同 400 语义）
         let f = MemFilter {
-            scope: Some("*".into()),
+            scope: Some(vec!["*".into()]),
             ..MemFilter::default()
         };
         let err = pgs.bm25_search(&tokens, &f, 10).await.unwrap_err();

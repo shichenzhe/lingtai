@@ -1076,7 +1076,13 @@ async fn audit_resolves_configured_default_user_scope_to_default_owner() {
     assert_eq!(erep.memories_created, 1);
     let mems = lt
         .store
-        .list_memories(None, None, Some("personal:accept:lingtai"), 10, 0)
+        .list_memories(
+            None,
+            None,
+            Some(&["personal:accept:lingtai".to_string()][..]),
+            10,
+            0,
+        )
         .await
         .unwrap();
     assert_eq!(

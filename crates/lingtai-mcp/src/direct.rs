@@ -197,10 +197,13 @@ impl MemoryBackend for DirectBackend {
         scope: Option<String>,
     ) -> Result<MemSearchResponse> {
         let type_ = type_.map(|t| MemoryType::from_str(&t)).transpose()?;
+        // M62（R-M62-5）：MemFilter type_/scope 列表化——MCP wire 冻结单值，
+        // 构造点机械 vec 化（vec![单值] 与旧单值同语义，行为零漂移）。
+        // graph_hits 锚定仍吃原始 scope 参数（单值 raw 串）。
         let filter = MemFilter {
-            type_,
+            type_: type_.map(|t| vec![t]),
             status: None,
-            scope,
+            scope: scope.clone().map(|s| vec![s]),
             // MCP wire 冻结（M13，沿 explain 的 REST-only 先例）：
             // mem_search 不加时间参数，恒 None
             time: None,
@@ -220,9 +223,7 @@ impl MemoryBackend for DirectBackend {
         // REST `/api/search` 同口径）→ 门面 `search_graph_hits`（enabled
         // 门 + personal 门 + hops 在门面内收口；配置槽 serve 启动注入，
         // 本面不持副本）。独立上下文块，不融合不重排（R-M47-2）。
-        let graph_hits: Vec<GraphHitDto> = match lingtai_core::graph_hits_anchor(
-            filter.scope.as_deref(),
-        ) {
+        let graph_hits: Vec<GraphHitDto> = match lingtai_core::graph_hits_anchor(scope.as_deref()) {
             Some(scope) => match self
                 .lt
                 .search_graph_hits(query, &scope, self.lt.entity_graph_hops())

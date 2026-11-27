@@ -127,7 +127,13 @@ fn versions_of(data_dir: &std::path::Path, memory_id: &str) -> Vec<(i64, String,
 
 async fn semantics_of(lt: &Lingtai, status: MemoryStatus) -> Vec<Memory> {
     lt.store
-        .list_memories(Some(&MemoryType::Semantic), Some(&status), None, 100, 0)
+        .list_memories(
+            Some(std::slice::from_ref(&MemoryType::Semantic)),
+            Some(&status),
+            None,
+            100,
+            0,
+        )
         .await
         .unwrap()
 }
