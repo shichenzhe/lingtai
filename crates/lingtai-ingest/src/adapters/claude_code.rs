@@ -69,12 +69,13 @@ impl AgentAdapter for ClaudeCodeAdapter {
             let Some(ts) = v.get("timestamp").and_then(serde_json::Value::as_str) else {
                 continue; // 缺 timestamp：时间保真链断，跳过不猜
             };
-            let content = v
+            // 引用直传（快审 Minor-3）：免整行 content Value 克隆——图片重的
+            // 会话里 base64 串可达 MB 级，克隆按行翻倍纯浪费。
+            let text = v
                 .get("message")
                 .and_then(|m| m.get("content"))
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
-            let text = extract_text(&content);
+                .map(extract_text)
+                .unwrap_or_default();
             if text.trim().is_empty() {
                 continue;
             }
@@ -157,10 +158,12 @@ fn image_ref_line(p: &serde_json::Value) -> String {
     if !is_b64 {
         return format!("[图片 sha256=? mime={}]", mime());
     }
-    let data = src
+    let Some(data) = src
         .and_then(|s| s.get("data"))
         .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
+    else {
+        return format!("[图片 sha256=? mime={}]", mime());
+    };
     match base64::engine::general_purpose::STANDARD.decode(data) {
         Ok(bytes) => {
             let fp = Sha256::digest(&bytes);
@@ -303,13 +306,14 @@ not-json-at-all
         std::fs::write(
             &p,
             r#"{"type":"user","timestamp":"2026-11-28T02:00:00.000Z","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"!!!"}}]}}
-{"type":"user","timestamp":"2026-11-28T02:01:00.000Z","message":{"role":"user","content":[{"type":"image","source":{"type":"file","file_id":"file-123"}}]}}"#,
+{"type":"user","timestamp":"2026-11-28T02:01:00.000Z","message":{"role":"user","content":[{"type":"image","source":{"type":"file","file_id":"file-123"}}]}}
+{"type":"user","timestamp":"2026-11-28T02:02:00.000Z","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png"}}]}}"#,
         )
         .unwrap();
         let ad: Arc<dyn AgentAdapter> = Arc::new(ClaudeCodeAdapter);
         let files = ad.list_sessions(dir.path(), None).unwrap();
         let segs = ad.parse(&files[0]).unwrap();
-        assert_eq!(segs[0].messages.len(), 2, "退化占位行仍非空 → 消息产出");
+        assert_eq!(segs[0].messages.len(), 3, "退化占位行仍非空 → 消息产出");
         assert_eq!(
             segs[0].messages[0].1, "[图片 sha256=? mime=image/png]",
             "坏 base64 → 指纹不可得占位"
@@ -317,6 +321,10 @@ not-json-at-all
         assert_eq!(
             segs[0].messages[1].1, "[图片 sha256=? mime=?]",
             "source 非 base64 形态 → 同退化（无 media_type）"
+        );
+        assert_eq!(
+            segs[0].messages[2].1, "[图片 sha256=? mime=image/png]",
+            "base64 形态但 data 缺失 → 同退化（不得产空输入摘要指纹）"
         );
     }
 
