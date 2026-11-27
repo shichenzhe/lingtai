@@ -327,7 +327,7 @@ pub enum Command {
     /// 一键接入 AI Agent 客户端（写 MCP 注册/hooks/记忆规范；stdio 形态，
     /// 凭证收敛在 ~/.lingtai/config.toml 不落第三方配置）
     Install {
-        /// 目标客户端（claude-code 全套 / codex / cursor）
+        /// 目标客户端（claude-code 全套 / codex / cursor / gemini-cli / opencode）
         #[arg(value_enum)]
         target: InstallTarget,
     },
@@ -386,6 +386,12 @@ pub enum InstallTarget {
     /// Cursor：MCP（~/.cursor/mcp.json）
     #[value(name = "cursor")]
     Cursor,
+    /// Gemini CLI：MCP（~/.gemini/settings.json 的 mcpServers.lingtai，M63）
+    #[value(name = "gemini-cli")]
+    GeminiCli,
+    /// OpenCode：MCP（~/.config/opencode/opencode.json 的 mcp.lingtai，M63）
+    #[value(name = "opencode")]
+    Opencode,
 }
 
 /// eval 的外部数据集装载格式（M58 `--dataset-format`）：auto = 读文件
@@ -876,6 +882,8 @@ mod tests {
                 ("claude-code", InstallTarget::ClaudeCode),
                 ("codex", InstallTarget::Codex),
                 ("cursor", InstallTarget::Cursor),
+                ("gemini-cli", InstallTarget::GeminiCli),
+                ("opencode", InstallTarget::Opencode),
             ] {
                 let cli = Cli::try_parse_from(["lingtai", verb, name]).unwrap();
                 match cli.command {
@@ -893,8 +901,9 @@ mod tests {
                 }
             }
         }
-        // 未知 target 拒绝（ValueEnum 列举合法值）
-        assert!(Cli::try_parse_from(["lingtai", "install", "gemini-cli"]).is_err());
+        // 未知 target 拒绝（ValueEnum 列举合法值；trae 落点零证据递延未
+        // 收录——M63 短设计裁定，用它作未知值样例）
+        assert!(Cli::try_parse_from(["lingtai", "install", "trae"]).is_err());
         // target 缺失拒绝
         assert!(Cli::try_parse_from(["lingtai", "install"]).is_err());
     }

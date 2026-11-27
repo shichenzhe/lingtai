@@ -112,7 +112,7 @@
 | T-3 | Webhook/事件外发 | Zep webhooks | events 表外发订阅；与自家远期「交接单主动推送（webhook/IM）」同线 | 中 |
 | T-4 | 他牌记忆/rules 导入 | Claude `/import`、Codex `/import`、`/init` 吸收 `.cursor/rules`/`.windsurf`/`.clinerules` | **已领取并完成，已合并 main（424f909，2026-11-27 用户授权直接合并）**：M59 · 分支 `m59-import-memories`（spec：`docs/specs/2026-11-27-lingtai-m59-import-memories-design.md`——裁定 R-M59-1..7；SDD 账本 `.superpowers/sdd/2026-11-27-lingtai-m59-import-memories/`）。落点：T1 `3e1f1be`+`d7b1bf0`（ingest 改名 + devlog-bootstrap 跟改）/ T2 `28c9c0c`（五格式解析器族）/ T3 `4be1f5c`（入库编排 + e2e + dry-run）/ T4 `cbdc820`+`b082908`（文档滚动 + 冒烟）/ 改号 `2956b90`（撞号让先 M58→M59）/ 终审小修 `9c186b6`。终验：整分支终审 Ready to merge: Yes + test-all 四段 rc=0（1554 passed；首跑 rc=1 = M20 守卫锁滞留假红〔占锁 pid 自灭后单跑绿〕）；与 M58 评测线零冲突合并（CLI 计数滚动方唯一 = 19） | 小中 |
 | T-5 | Python/TS SDK | 六家全有 + LangChain/LlamaIndex/CrewAI 等框架生态 | REST 面 SDK；MCP 已覆盖编码客户端，SDK 面向自研 app 嵌入场景 | 视定位 |
-| T-6 | install 目标扩展 | mem0 编辑器插件家族（Claude Code/Cursor/Codex/Kimi/OpenCode/Antigravity） | `lingtai install` 加 opencode/gemini-cli/trae 等（ingest 12 家 vs install 3 家不对称） | 小 |
+| T-6 | install 目标扩展 | mem0 编辑器插件家族（Claude Code/Cursor/Codex/Kimi/OpenCode/Antigravity） | **已领取，实现完成待合并**：M63 · 分支 `m63-install-targets`（2026-11-27）——v1 收两家：gemini-cli（`~/.gemini/settings.json` mcpServers merge）+ opencode（`~/.config/opencode/opencode.json` 的 `mcp.lingtai` 异构 argv 形态）；顺手 DRY：JSON merge 守卫四助手收口 install 侧三处重复块；**trae 递延**（落点零证据——trae 无公开 MCP 配置文件路径实证，样本到手再收） | 小 |
 | T-7 | 限流/配额 | 托管平台标配 | 中间件 per-user rate limit（团队多用户面） | 低优先 |
 | T-8 | 静态加密 | Cognee 传输/静态加密 | transcripts 原文未脱敏是已知边界；自托管可磁盘加密兜底，列加密列/SQLCipher 需先裁定 | 低优先 |
 | T-9 | MCP OAuth（远程托管 MCP） | mcp.mem0.ai（OAuth+API key）、supermemory MCP（OAuth 按空间授权） | `/mcp` 远程面 OAuth 流（当前 bearer token） | 低优先（内网场景） |
