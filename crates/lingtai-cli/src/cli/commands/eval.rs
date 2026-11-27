@@ -163,7 +163,9 @@ Output nothing else - no explanation, no punctuation.";
 /// 的 subset 字段缺省 [`SUBSET_DEFAULT`]（单子集）。
 const SUBSET_LEXICAL: &str = "lexical";
 const SUBSET_PARAPHRASE: &str = "paraphrase";
-const SUBSET_DEFAULT: &str = "all";
+/// M58 起开 `pub(crate)`：eval_datasets 终映射的 subset 缺省与装载器
+/// 共用同一哨兵（单一定义点，语义零改动）。
+pub(crate) const SUBSET_DEFAULT: &str = "all";
 
 /// 词法簇独占关键词池（≥ suite 上限 1000 所需簇数；耗尽后带序号后缀保唯一）。
 const LEX_TOPICS: &[&str] = &[
@@ -413,39 +415,41 @@ impl Rng {
 /// 待播种记忆（gold 关系经各查询 `gold` 的下标保持）。type_ 固定字面量：
 /// synth 生成器给 semantic/episodic；外部数据集恒 episodic（NewMemory 对
 /// 其无 ≥10 字符下限——外部短正文不因选型误伤，且评测查询不带 type
-/// 过滤，type 对指标惰性）。
+/// 过滤，type 对指标惰性）。M58：可见性开 `pub(crate)` 供 eval_datasets
+/// 终映射构造（字段语义零改动）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct MemSeed {
-    type_: &'static str,
-    title: Option<String>,
-    body: String,
+pub(crate) struct MemSeed {
+    pub(crate) type_: &'static str,
+    pub(crate) title: Option<String>,
+    pub(crate) body: String,
     /// 标签（synth 恒空；外部数据集透传 "tags?" 字段，缺省空）
-    tags: Vec<String>,
+    pub(crate) tags: Vec<String>,
 }
 
 /// 一条评测查询（gold = 语料下标集；synth 路径由生成器构造——
 /// R-M11-5，外部数据集由 loader 从 memory id 映射）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CaseSeed {
-    query: String,
+pub(crate) struct CaseSeed {
+    pub(crate) query: String,
     /// 子集名：synth 恒 [`SUBSET_LEXICAL`]/[`SUBSET_PARAPHRASE`]；外部
     /// 数据集取 "subset?" 字段（缺省 [`SUBSET_DEFAULT`]）。
-    subset: String,
-    gold: Vec<usize>,
+    pub(crate) subset: String,
+    pub(crate) gold: Vec<usize>,
     /// 参考答案（M29 --qa-judge 判分锚）：外部数据集 "answer?" 字段
     /// 透传（convert_bench 已产，整数形态归一为字符串）；synth 恒 None
     /// （有效 answer 为 0 → 旗标开整体报错；外部部分缺失 → 按查询
     /// skip，见 [`qa_answer_of`]）。
-    answer: Option<String>,
+    pub(crate) answer: Option<String>,
 }
 
 /// 数据集：语料 + 查询（synth 同 `(n, seed)` 逐字节确定；外部数据集同
 /// 文件逐字节确定——加载即校验，非法数据不进管线）。`pub(crate)` 仅为
-/// 匹配 [`parse_dataset_file`] 的可见性（字段仍私有，仅 eval 模块内构造）。
+/// 匹配 [`parse_dataset_file`] 的可见性；M58 起字段一并开 `pub(crate)`
+/// （eval_datasets 终映射构造——字段语义零改动）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Dataset {
-    memories: Vec<MemSeed>,
-    cases: Vec<CaseSeed>,
+    pub(crate) memories: Vec<MemSeed>,
+    pub(crate) cases: Vec<CaseSeed>,
 }
 
 /// 报告的数据集来源回填（M19 正式化）：synth → suite 名 + seed（既有
