@@ -25,11 +25,6 @@
 //! 支持引号串剥离与 JSON 数组形（serde_json——crate 既有依赖，非新增）；
 //! 嵌套/多行 YAML 不支持，遇不支持形跳过该键不炸（边界）。
 
-// T2 过渡态：本模块的命令面消费方（mod.rs `run` 的 T3 编排）未接，
-// 当前消费面 = 解析器族单测；非测试构建整模块免死代码告警（ingest.rs
-// `run_import` 的 cfg_attr 同款豁免口径）。T3 接 run→parse_file 后收窄。
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -117,10 +112,18 @@ pub fn sniff(path: &Path, content: &str) -> Format {
     Format::Clinerules
 }
 
-/// 读文件 + 按格式分派解析（Auto 先嗅探）；全族公共尾步 = body/title 过
-/// [`Redactor`]（R-M58-6——他牌文件可能含 secret；title 同过是纵深：
-/// 标题来自 heading/description，同可能夹带凭据）。mtime 不在此层（T3）。
+/// 读文件 + 按格式分派解析（Auto 先嗅探）；全族公共尾步 = body/title/tags
+/// 过 [`Redactor`]（R-M58-6——他牌文件可能含 secret；title/tags 同过是
+/// 纵深：标题来自 heading/description、tags 来自 frontmatter，同可能夹带
+/// 凭据）。mtime 不在此层（T3）。
 pub fn parse_file(path: &Path, fmt: Format) -> Result<Vec<ParsedEntry>> {
+    parse_file_with_format(path, fmt).map(|(_, es)| es)
+}
+
+/// [`parse_file`] 的解析格式回传形（T3 编排消费：source 键
+/// `import:<fmt>:<rel>#<n>` 需要逐文件**实际命中**的格式名——auto 嗅探
+/// 逐文件独立判定）。显式格式下原样回传。
+pub fn parse_file_with_format(path: &Path, fmt: Format) -> Result<(Format, Vec<ParsedEntry>)> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("读取导入文件 {} 失败", path.display()))?;
     // Auto 先嗅探（逐文件独立判定——混合目录合法）
@@ -141,8 +144,22 @@ pub fn parse_file(path: &Path, fmt: Format) -> Result<Vec<ParsedEntry>> {
     for e in &mut entries {
         e.body = redactor.scrub(&e.body);
         e.title = redactor.scrub(&e.title);
+        e.tags = e.tags.iter().map(|t| redactor.scrub(t)).collect();
     }
-    Ok(entries)
+    Ok((fmt, entries))
+}
+
+/// Format → source 键用的 kebab 名（与 `--format` flag 值同形：小写中划线）。
+pub fn fmt_key_name(f: Format) -> &'static str {
+    match f {
+        Format::Mirror => "mirror",
+        Format::CursorRules => "cursor-rules",
+        Format::Windsurf => "windsurf",
+        Format::Clinerules => "clinerules",
+        Format::AgentsMd => "agents-md",
+        // 键名只在嗅探归一后的实际格式上取用
+        Format::Auto => "auto",
+    }
 }
 
 // ---- frontmatter 简易解析（R-M58-5） ----
@@ -157,23 +174,42 @@ enum FmValue {
 /// 拆 frontmatter 围栏：文件首行为 `---` 才视为有；返回 (围栏内文本,
 /// 围栏后正文)。无围栏或围栏未闭合 → (None, 原文)（未闭合不视为
 /// frontmatter——防把正文误截）。
+///
+/// 行推进按**实际字节宽度**（行内容 + 真实行尾 `\n`/`\r\n`/EOF）精确前进：
+/// `str::lines()` 剥 `\r` 而 LF 计宽会让 off 每 CRLF 行漂 1 字节——偏移
+/// 错位（正文吃进围栏残字）乃至非字符边界 slice panic（T3 第 0 步
+/// Important-1 修复）。CRLF 文件的围栏内文本保留 `\r` 行尾，由
+/// [`parse_frontmatter`] 的 `lines()` 天然剥离。
 fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let mut lines = content.lines();
     // 首行必须是纯围栏 `---`（"----" 等不误判）
-    if !matches!(lines.next(), Some(f) if f.trim() == "---") {
+    if !matches!(content.lines().next(), Some(f) if f.trim() == "---") {
         return (None, content);
     }
-    // 逐行推进字节偏移找闭合围栏（LF 换行口径——CRLF 文件未支持，边界）
-    let mut off = content.find('\n').map_or(content.len(), |i| i + 1);
-    let fm_start = off;
-    for line in content[off..].lines() {
+    let bytes = content.as_bytes();
+    // 首行后无换行 = 单行文件（只有围栏行，无闭合）→ 不视为 frontmatter
+    let Some(nl) = bytes.iter().position(|&b| b == b'\n') else {
+        return (None, content);
+    };
+    let fm_start = nl + 1;
+    let mut off = fm_start;
+    while off < bytes.len() {
+        // 当前行实际字节区间 [off, line_end)：\n 或 EOF 截止（\r 归入行内容）
+        let line_end = bytes[off..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |i| off + i);
+        let line = &content[off..line_end];
         if line.trim() == "---" {
             let fm = &content[fm_start..off];
-            let body = &content[(off + line.len() + 1).min(content.len())..];
+            let body = if line_end < bytes.len() {
+                &content[line_end + 1..]
+            } else {
+                ""
+            };
             return (Some(fm), body);
         }
-        off += line.len() + 1;
+        off = (line_end + 1).min(bytes.len());
     }
     // 未闭合围栏：不视为 frontmatter，整文当正文（防误截内容）
     (None, content)
@@ -897,6 +933,53 @@ no_colon_line\n";
         let (fm, body) = split_frontmatter("---\ntype: semantic\n正文被围栏吞了\n");
         assert_eq!(fm, None);
         assert_eq!(body, "---\ntype: semantic\n正文被围栏吞了\n");
+    }
+
+    // ---- T3 第 0 步修复锁（T2 审查两 Important） ----
+
+    /// Important-1：CRLF frontmatter 字节漂移。旧实现 `off += line.len() + 1`
+    /// 按 LF 计宽推进，而 `str::lines()` 已剥 `\r`——每个 CRLF 行漂 1 字节，
+    /// 闭合围栏处正文偏移错位（吃进围栏残字）。3 行中文样例锁基础正确性。
+    #[test]
+    fn frontmatter_crlf_three_lines_with_chinese_tail_parses_correctly() {
+        let md = "---\r\ntype: semantic\r\nscope: personal:hjx\r\n标签: 中文值\r\n---\r\nCRLF 正文段。\r\n";
+        let es = parse_mirror(Path::new("crlf.md"), md).unwrap();
+        assert_eq!(es[0].mtype.as_deref(), Some("semantic"));
+        assert_eq!(es[0].scope.as_deref(), Some("personal:hjx"));
+        assert_eq!(es[0].body, "CRLF 正文段。", "CRLF 围栏后正文偏移须精确");
+        // 围栏内键值也须完好（漂移会啃掉 frontmatter 尾字节）
+        let (fm_raw, _) = split_frontmatter(md);
+        let fm = parse_frontmatter(fm_raw.unwrap());
+        assert_eq!(fm_str(&fm, "标签"), Some("中文值"));
+    }
+
+    /// Important-1 续：漂移随行数累积，多字节结尾行上 off 可落进字符内部 →
+    /// 非字符边界 slice panic（修复前 14 行中文 CRLF frontmatter 实测 panic）。
+    #[test]
+    fn frontmatter_crlf_many_multibyte_lines_do_not_panic() {
+        let mut md = String::from("---\r\n");
+        for i in 0..14 {
+            md.push_str(&format!("键{i:02}: 中文值\r\n"));
+        }
+        md.push_str("---\r\n尾段正文。\r\n");
+        let (fm_raw, body) = split_frontmatter(&md);
+        let fm_raw = fm_raw.expect("闭合围栏应识别");
+        assert_eq!(body, "尾段正文。\r\n");
+        assert_eq!(fm_str(&parse_frontmatter(fm_raw), "键07"), Some("中文值"));
+    }
+
+    /// Important-2：frontmatter tags 与 body/title 同过 Redactor（R-M58-6
+    /// 纵深——他牌文件的 tags 同可能夹凭据）。
+    #[test]
+    fn parse_file_redacts_frontmatter_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let md =
+            "---\ntags: [\"sk-1234567890abcdef1234\", \"正常标签\"]\n---\n\n## 甲\n\n正文一段。\n";
+        let p = dir.path().join("tagged.md");
+        std::fs::write(&p, md).unwrap();
+        let es = parse_file(&p, Format::Auto).unwrap();
+        assert_eq!(es.len(), 1);
+        assert_eq!(es[0].tags, vec!["sk-***", "正常标签"], "tags 须已脱敏");
     }
 
     // ---- parse_file（盘上文件 + Auto 嗅探 + Redactor 公共尾步） ----

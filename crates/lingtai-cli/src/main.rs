@@ -129,8 +129,8 @@ fn main() -> anyhow::Result<()> {
             dry_run,
             cli.config.as_deref(),
         )?,
-        // M58：他牌记忆/rules 导入（T2 解析器族已就位；run 当前为 stub，
-        // 入库编排在 Task 3 接管）
+        // M58：他牌记忆/rules 导入（五格式 + auto 嗅探 → upsert-by-source
+        // 直 active；T3 入库编排）
         Command::Import {
             format,
             path,
@@ -138,7 +138,15 @@ fn main() -> anyhow::Result<()> {
             r#type,
             dry_run,
             limit,
-        } => cli::commands::import_mem::run(format, path, scope, r#type, dry_run, limit)?,
+        } => cli::commands::import_mem::run(
+            format,
+            path,
+            scope,
+            r#type,
+            dry_run,
+            limit,
+            cli.config.as_deref(),
+        )?,
         Command::Watch {
             dir,
             debounce_ms,

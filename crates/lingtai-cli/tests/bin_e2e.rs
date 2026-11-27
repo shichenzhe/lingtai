@@ -1058,3 +1058,356 @@ async fn login_ttl_full_chain_e2e() {
         .unwrap();
     assert_eq!(r.status().as_u16(), 401, "过期后同 token 应 401");
 }
+
+// ---- M58（Task 3）：`lingtai import` 他牌记忆导入全链 e2e ----
+
+/// M58 e2e 辅助：进程内真 serve（sqlite tempdir，无鉴权态）于 127.0.0.1:0，
+/// 返回 (Lingtai 句柄, 根地址, 数据目录)。CLI 是纯远程消费方——子进程只经
+/// REST 落库；数据目录由测试持有（M50/M54 同款）。
+async fn import_spawn_serve() -> (std::sync::Arc<Lingtai>, String, tempfile::TempDir) {
+    use lingtai_mcp::{DirectBackend, MemServer};
+    use lingtai_serve::{AppState, build_router};
+    use std::sync::Arc;
+
+    let data = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+    let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
+    let app = build_router(AppState {
+        lt: Arc::clone(&lt),
+        governance: lingtai_serve::governance::GovernanceGate::default(),
+        l0: lingtai_serve::l0::GenState::default(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:default".into(),
+        },
+        ldap: None,
+        ldap_verifier: None,
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (lt, format!("http://{addr}"), data)
+}
+
+/// M58 e2e 辅助：真 CLI 子进程跑 `lingtai import`，断言退出码 0 并返回
+/// (stdout, stderr)。
+async fn import_cli(base: &str, args: &[&str]) -> (String, String) {
+    let mut argv = vec!["import"];
+    argv.extend_from_slice(args);
+    let out = tokio::time::timeout(
+        Duration::from_secs(60),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_lingtai"))
+            .args(&argv)
+            .env("LINGTAI_URL", base)
+            .output(),
+    )
+    .await
+    .expect("lingtai import 60s 内未完成（防挂死）")
+    .expect("spawn lingtai import");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        out.status.success(),
+        "import 应退出码 0；argv={argv:?}；stdout：{stdout}；stderr：{stderr}"
+    );
+    (stdout, stderr)
+}
+
+/// M58 混合 fixture（六文件九条）：mirror / cursor-rules(.mdc) / windsurf /
+/// clinerules 多 `##` 条 / clinerules 无 `##` 单条 / agents-md（含项目节
+/// 与来源尾注）。
+fn import_mixed_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("mirror.md"),
+        "---\ntype: semantic\nscope: personal:hjx\ntags: [\"镜像\", \"rust\"]\n\
+         sources: [\"lt:t:01MIXMIRRORSOURCE00000000\"]\n---\n\n# 镜像条目标题\n\n镜像正文足够长，覆盖 frontmatter 全字段。\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join(".cursor/rules")).unwrap();
+    std::fs::write(
+        root.join(".cursor/rules/rust.mdc"),
+        "---\ndescription: Rust 工程约定\nglobs: [\"**/*.rs\", \"Cargo.toml\"]\n---\n\n\
+         # Rust 约定\n\ncursor 规则正文足够长，含 globs 转 tags。\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join(".windsurf/rules")).unwrap();
+    std::fs::write(
+        root.join(".windsurf/rules/deploy.md"),
+        "---\ntrigger: always_on\ndescription: 部署守则\n---\n\n# 部署守则标题\n\n\
+         windsurf 规则正文足够长，trigger 与 description 转 tags。\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("CLAUDE.md"),
+        "# 项目规约\n\n前言不进条目。\n\n## 构建规范\n\n构建正文足够长，可过校验。\n\n\
+         ### 子节\n\n子节归并。\n\n## 测试规范\n\n测试正文足够长，可过校验。\n",
+    )
+    .unwrap();
+    std::fs::create_dir(root.join("notes")).unwrap();
+    std::fs::write(
+        root.join("notes/single.md"),
+        "无二级标题的整文件单条正文足够长。\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("AGENTS.md"),
+        "# LingTai Agent Memories\n> scope: personal:hjx ｜ 共 3 条\n\n\
+         ## 规则（semantic）\n\n### 往返规则甲\n\n规则往返正文足够长，可过校验。\n\n\
+         > 来源: 01AGENTSRULESOURCE0000000000\n\n\
+         ## 项目：demo\n\n### 项目内条目\n\n项目往返正文足够长，可过校验。\n\n\
+         > 来源: 01AGENTSPROJSOURCE0000000000\n\n\
+         ## 流程（procedural）\n\n### 往返流程乙\n\n流程往返正文足够长，可过校验。\n\n\
+         > 来源: 01AGENTSPROCSOURCE0000000000\n",
+    )
+    .unwrap();
+    dir
+}
+
+/// M58（Task 3）全链：mixed 目录导入 → 检索命中且字段正确（scope/type/
+/// tags/source 键 `import:` 前缀）→ **重跑全 unchanged** → `--dry-run`
+/// 零落库（前后 count 不变）。
+#[tokio::test]
+async fn import_mixed_dir_roundtrip_e2e() {
+    use lingtai_core::backend::StoreBackend;
+
+    let (lt, base, _data) = import_spawn_serve().await;
+    let dir = import_mixed_dir();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // ① 首跑：九条全 imported
+    let (stdout, stderr) = import_cli(&base, &["--path", &dir.path().to_string_lossy()]).await;
+    assert!(
+        stdout.contains("imported 9"),
+        "汇总行应 imported 9（实际 stdout：{stdout}；stderr：{stderr}）"
+    );
+    assert_eq!(
+        StoreBackend::list_memories(&*lt.store, None, None, None, u32::MAX, 0)
+            .await
+            .unwrap()
+            .len(),
+        9,
+        "库内应恰九条（直 active）"
+    );
+
+    // source 键形态逐条（R-M58-4：import:<fmt>:<rel>#<n>，跨文件唯一）
+    for key in [
+        "import:mirror:mirror.md#0",
+        "import:cursor-rules:.cursor/rules/rust.mdc#0",
+        "import:windsurf:.windsurf/rules/deploy.md#0",
+        "import:clinerules:CLAUDE.md#0",
+        "import:clinerules:CLAUDE.md#1",
+        "import:clinerules:notes/single.md#0",
+        "import:agents-md:AGENTS.md#0",
+        "import:agents-md:AGENTS.md#1",
+        "import:agents-md:AGENTS.md#2",
+    ] {
+        assert_eq!(
+            StoreBackend::memories_by_source(&*lt.store, key)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "source 键应恰命中一条：{key}"
+        );
+    }
+
+    // 字段面：mirror（解析 scope/tags 全保）+ agents-md 项目节（scope 映射
+    // + mtype 沿父节）+ cursor（globs→tags、无 scope 落服务端缺省、type
+    // 缺省 semantic）
+    let ids = StoreBackend::memories_by_source(&*lt.store, "import:mirror:mirror.md#0")
+        .await
+        .unwrap();
+    let m = lt.get(&ids[0]).await.unwrap().unwrap();
+    assert_eq!(m.scope, "personal:hjx");
+    assert_eq!(m.type_, MemoryType::Semantic);
+    assert_eq!(m.tags, vec!["镜像".to_string(), "rust".to_string()]);
+    assert_eq!(m.title.as_deref(), Some("镜像条目标题"));
+    assert_eq!(
+        m.status,
+        MemoryStatus::Active,
+        "upsert 直 active（R-M58-3）"
+    );
+    assert!((m.confidence - 0.6).abs() < 1e-9, "confidence 0.6");
+
+    let ids = StoreBackend::memories_by_source(&*lt.store, "import:agents-md:AGENTS.md#1")
+        .await
+        .unwrap();
+    let proj = lt.get(&ids[0]).await.unwrap().unwrap();
+    assert_eq!(proj.scope, "project:demo", "项目节 scope 映射");
+    assert_eq!(proj.type_, MemoryType::Semantic, "无后缀节 mtype 沿父节");
+    assert!(!proj.body.contains("来源"), "来源尾注行已剥离");
+
+    let ids = StoreBackend::memories_by_source(
+        &*lt.store,
+        "import:cursor-rules:.cursor/rules/rust.mdc#0",
+    )
+    .await
+    .unwrap();
+    let cur = lt.get(&ids[0]).await.unwrap().unwrap();
+    assert_eq!(
+        cur.tags,
+        vec!["**/*.rs".to_string(), "Cargo.toml".to_string()]
+    );
+    assert_eq!(cur.scope, "personal:default", "无解析 scope 落服务端缺省");
+    assert_eq!(cur.type_, MemoryType::Semantic, "type 缺省 semantic");
+
+    // 检索命中：REST /api/search 命中导入条目（索引已同步；M47 起响应为
+    // {"hits": [...]} 包络）
+    let r = http
+        .get(format!("{base}/api/search?q=镜像正文"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let hits: serde_json::Value = r.json().await.unwrap();
+    let hit_ids: Vec<String> = hits["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["id"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        hit_ids.contains(&m.id),
+        "检索应命中 mirror 条目 {}：{hits}",
+        m.id
+    );
+
+    // ② 重跑：source 键幂等 → 全 unchanged、库内仍九条
+    let (stdout, _) = import_cli(&base, &["--path", &dir.path().to_string_lossy()]).await;
+    assert!(
+        stdout.contains("unchanged 9"),
+        "重跑应全 unchanged（实际 stdout：{stdout}）"
+    );
+    assert!(
+        stdout.contains("imported 0"),
+        "重跑应零 imported（实际 stdout：{stdout}）"
+    );
+    assert_eq!(
+        StoreBackend::list_memories(&*lt.store, None, None, None, u32::MAX, 0)
+            .await
+            .unwrap()
+            .len(),
+        9
+    );
+
+    // ③ dry-run 零落库：新文件（未导入过）dry-run 前后 count 不变
+    std::fs::write(
+        dir.path().join("fresh.md"),
+        "## 新段\n\n尚未入库的正文足够长。\n",
+    )
+    .unwrap();
+    let before = StoreBackend::list_memories(&*lt.store, None, None, None, u32::MAX, 0)
+        .await
+        .unwrap()
+        .len();
+    let (stdout, _) = import_cli(
+        &base,
+        &[
+            "--path",
+            &dir.path().join("fresh.md").to_string_lossy(),
+            "--dry-run",
+        ],
+    )
+    .await;
+    assert!(stdout.contains("dry-run"), "dry-run 汇总行：{stdout}");
+    assert_eq!(
+        StoreBackend::list_memories(&*lt.store, None, None, None, u32::MAX, 0)
+            .await
+            .unwrap()
+            .len(),
+        before,
+        "dry-run 零网络零落库"
+    );
+
+    // ④ 单文件根真导入：source 键取文件名（rel 相对单文件根），不带绝对路径
+    let (stdout, _) = import_cli(
+        &base,
+        &["--path", &dir.path().join("fresh.md").to_string_lossy()],
+    )
+    .await;
+    assert!(stdout.contains("imported 1"), "单文件导入一条：{stdout}");
+    assert_eq!(
+        StoreBackend::memories_by_source(&*lt.store, "import:clinerules:fresh.md#0")
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "单文件根 source 键应为文件名直下形（无绝对路径）"
+    );
+}
+
+/// M58（Task 3）：`--type`/`--scope` 显式覆盖（覆盖含解析值——新 source
+/// 键上生效）+ `--limit` 截断（超出计 skipped）。
+#[tokio::test]
+async fn import_overrides_and_limit_e2e() {
+    use lingtai_core::backend::StoreBackend;
+
+    let (lt, base, _data) = import_spawn_serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // 覆盖面：agents-md 副本（解析值 semantic / personal:hjx / project:demo
+    // → --type procedural / --scope team:e2e 全覆盖）
+    std::fs::create_dir(root.join("a")).unwrap();
+    std::fs::write(
+        root.join("a/AGENTS.md"),
+        "# LingTai Agent Memories\n> scope: personal:hjx ｜ 共 2 条\n\n\
+         ## 规则（semantic）\n\n### 覆盖规则\n\n覆盖正文足够长，可过校验。\n\n\
+         ## 项目：demo\n\n### 覆盖项目条\n\n覆盖项目正文足够长，可过校验。\n",
+    )
+    .unwrap();
+    let (stdout, _) = import_cli(
+        &base,
+        &[
+            "--path",
+            &root.join("a").to_string_lossy(),
+            "--type",
+            "procedural",
+            "--scope",
+            "team:e2e",
+        ],
+    )
+    .await;
+    assert!(stdout.contains("imported 2"), "应导入两条：{stdout}");
+    // rel 相对 --path 根（此处即 a/ 目录）→ 键为 AGENTS.md 直下形
+    for key in [
+        "import:agents-md:AGENTS.md#0",
+        "import:agents-md:AGENTS.md#1",
+    ] {
+        let ids = StoreBackend::memories_by_source(&*lt.store, key)
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 1, "source 键 {key}");
+        let m = lt.get(&ids[0]).await.unwrap().unwrap();
+        assert_eq!(m.type_, MemoryType::Procedural, "--type 覆盖含解析值");
+        assert_eq!(m.scope, "team:e2e", "--scope 覆盖含解析值");
+    }
+
+    // limit 面：三 `##` 条文件 --limit 2 → 2 imported + 1 skipped
+    std::fs::create_dir(root.join("b")).unwrap();
+    std::fs::write(
+        root.join("b/many.md"),
+        "## 甲段\n\n甲段正文足够长，可过校验。\n\n## 乙段\n\n乙段正文足够长，可过校验。\n\n## 丙段\n\n丙段正文足够长，可过校验。\n",
+    )
+    .unwrap();
+    let (stdout, _) = import_cli(
+        &base,
+        &["--path", &root.join("b").to_string_lossy(), "--limit", "2"],
+    )
+    .await;
+    assert!(
+        stdout.contains("imported 2"),
+        "--limit 2 应只导两条：{stdout}"
+    );
+    assert!(
+        stdout.contains("skipped 1"),
+        "超 limit 一条计 skipped：{stdout}"
+    );
+    let n = StoreBackend::memories_by_source(&*lt.store, "import:clinerules:many.md")
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(n, 2, "库内只落 limit 窗内两条（实际 {n}）");
+}
