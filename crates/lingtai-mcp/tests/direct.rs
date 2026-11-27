@@ -890,6 +890,58 @@ struct TraceFail {
 
 #[async_trait::async_trait]
 impl lingtai_core::backend::StoreBackend for TraceFail {
+    // M64：webhooks 六法 + kv 删除口（trait 义务——纯转发，毒针面只
+    // 覆盖 transcript/memory 读）
+    async fn create_webhook(
+        &self,
+        url: &str,
+        secret: &str,
+        kinds: &[String],
+    ) -> anyhow::Result<lingtai_core::backend::WebhookRecord> {
+        lingtai_core::backend::StoreBackend::create_webhook(self.inner.as_ref(), url, secret, kinds)
+            .await
+    }
+    async fn list_webhooks(&self) -> anyhow::Result<Vec<lingtai_core::backend::WebhookRecord>> {
+        lingtai_core::backend::StoreBackend::list_webhooks(self.inner.as_ref()).await
+    }
+    async fn update_webhook(
+        &self,
+        id: &str,
+        url: Option<&str>,
+        kinds: Option<&[String]>,
+        enabled: Option<bool>,
+    ) -> anyhow::Result<Option<lingtai_core::backend::WebhookRecord>> {
+        lingtai_core::backend::StoreBackend::update_webhook(
+            self.inner.as_ref(),
+            id,
+            url,
+            kinds,
+            enabled,
+        )
+        .await
+    }
+    async fn delete_webhook(&self, id: &str) -> anyhow::Result<bool> {
+        lingtai_core::backend::StoreBackend::delete_webhook(self.inner.as_ref(), id).await
+    }
+    async fn set_webhook_cursor(&self, id: &str, last_delivered_id: &str) -> anyhow::Result<()> {
+        lingtai_core::backend::StoreBackend::set_webhook_cursor(
+            self.inner.as_ref(),
+            id,
+            last_delivered_id,
+        )
+        .await
+    }
+    async fn list_events_since(
+        &self,
+        after_id: &str,
+        limit: u32,
+    ) -> anyhow::Result<Vec<lingtai_core::backend::Event>> {
+        lingtai_core::backend::StoreBackend::list_events_since(self.inner.as_ref(), after_id, limit)
+            .await
+    }
+    async fn delete_dream_state(&self, key: &str) -> anyhow::Result<()> {
+        lingtai_core::backend::StoreBackend::delete_dream_state(self.inner.as_ref(), key).await
+    }
     async fn add_memory(
         &self,
         m: &lingtai_core::model::NewMemory,

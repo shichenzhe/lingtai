@@ -1,0 +1,320 @@
+//! M64 webhook 订阅管理面（spec 2026-11-27 §3）：REST 动态管理（用户
+//! 裁定 R-M64-2——订阅进表动态增删即刻生效，配置文件只承载调度参数）。
+//! 四路由：POST/GET `/api/webhooks` + PATCH/DELETE `/api/webhooks/{id}`；
+//! 门沿 users 族（`user_management_denied`——多用户形态超管门，单
+//! token/无鉴权自然放行）。secret 是**须送达接收方**的 HMAC 共享密钥
+//! （R-M64-4：明文行存哈希即无法投递），创建响应唯一一次可见、列表
+//! 脱敏尾 4 位（token_hash「hash 不出门」同精神，脱敏边界在管理面）；
+//! audit 事件 payload 永不含 secret。
+
+use std::sync::Arc;
+
+use axum::Extension;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, patch};
+use axum::{Json, Router};
+use lingtai_core::backend::WebhookRecord;
+use serde::Deserialize;
+
+use crate::AppState;
+use crate::api::{audit_user_event_payload, error_response};
+use crate::auth::AuthContext;
+
+pub fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/webhooks", get(list).post(create))
+        .route("/api/webhooks/{id}", patch(update).delete(delete))
+}
+
+/// 列表/更新响应（secret 脱敏——只回尾 4 位，与 token_hash 不出门同
+/// 精神：管理面可见性以「辨认既有订阅」为限，不外泄可签名全量）。
+#[derive(serde::Serialize)]
+struct WebhookDto {
+    id: String,
+    url: String,
+    kinds: Vec<String>,
+    enabled: bool,
+    last_delivered_id: String,
+    created_at: String,
+    secret_tail: String,
+}
+
+impl WebhookDto {
+    fn of(w: &WebhookRecord) -> Self {
+        let tail_len = w.secret.chars().count().min(4);
+        let secret_tail: String = w
+            .secret
+            .chars()
+            .skip(w.secret.chars().count() - tail_len)
+            .collect();
+        Self {
+            id: w.id.clone(),
+            url: w.url.clone(),
+            kinds: w.kinds.clone(),
+            enabled: w.enabled,
+            last_delivered_id: w.last_delivered_id.clone(),
+            created_at: w.created_at.clone(),
+            secret_tail,
+        }
+    }
+}
+
+/// 创建响应（+secret 全量——**唯一一次可见**，R-M64-4 沿 UserTokenDto
+/// 先例：管理面再次读取只剩尾 4 位）。
+#[derive(serde::Serialize)]
+struct WebhookCreatedDto {
+    #[serde(flatten)]
+    base: WebhookDto,
+    secret: String,
+}
+
+#[derive(Deserialize, Default)]
+struct CreateWebhookRequest {
+    url: String,
+    #[serde(default)]
+    kinds: Vec<String>,
+    /// 缺省 = 服务端生成 32 字节 CSPRNG hex；显式给则 ≥16 字符（弱密钥
+    /// 拒收——HMAC 安全下限）。
+    secret: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct UpdateWebhookRequest {
+    url: Option<String>,
+    kinds: Option<Vec<String>>,
+    enabled: Option<bool>,
+}
+
+/// url 校验：http/https scheme + 非空 host（拒绝 file:/ftp: 等——投递
+/// 面只认 HTTP(S) 端点）。
+fn validate_url(url: &str) -> Result<String, String> {
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        return Err("url 不能为空".to_string());
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(format!("url {url:?} 非法：须以 http:// 或 https:// 开头"));
+    }
+    if url.chars().count() > 2048 {
+        return Err("url 超长（>2048 字符）".to_string());
+    }
+    Ok(url)
+}
+
+/// kinds 校验：每条 trim 非空、至多 128 字符（`prefix.*` 通配条目同限）。
+fn validate_kinds(kinds: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(kinds.len());
+    for k in kinds {
+        let k = k.trim();
+        if k.is_empty() {
+            return Err("kinds 含空条目（每条须为事件 kind 或 prefix.* 通配）".to_string());
+        }
+        if k.chars().count() > 128 {
+            let head: String = k.chars().take(32).collect();
+            return Err(format!("kinds 条目超长（>128 字符）: {head:?}…"));
+        }
+        out.push(k.to_string());
+    }
+    Ok(out)
+}
+
+/// 审计旁路（payload 不含 secret——事件会经 webhook 外发，泄漏面倍增；
+/// 失败仅 warn 不阻断，users 族同口径）。
+async fn audit(st: &Arc<AppState>, kind: &str, actor: &str, payload: serde_json::Value) {
+    audit_user_event_payload(st, kind, actor, payload).await;
+}
+
+/// GET /api/webhooks：全量订阅（id 升序，含 disabled——管理面全量可见，
+/// 调度器自行过滤 enabled）。
+async fn list(State(st): State<Arc<AppState>>, auth: Option<Extension<AuthContext>>) -> Response {
+    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    match st.lt.store.list_webhooks().await {
+        Ok(rows) => {
+            let dtos: Vec<WebhookDto> = rows.iter().map(WebhookDto::of).collect();
+            (StatusCode::OK, Json(dtos)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// POST /api/webhooks `{url, kinds?, secret?}`：建订阅（游标初值 = 当时
+/// 最大 event id——从创建时刻起不回放历史）；secret 缺省服务端生成；
+/// 201 + 全字段（secret 唯一一次可见）；audit `webhook.created`。
+async fn create(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateWebhookRequest>,
+) -> Response {
+    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let url = match validate_url(&req.url) {
+        Ok(u) => u,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
+    let kinds = match validate_kinds(&req.kinds) {
+        Ok(k) => k,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
+    let secret = match &req.secret {
+        Some(s) if s.chars().count() < 16 => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "secret 显式提供时至少 16 字符（HMAC 安全下限）；省略则服务端生成"
+                })),
+            )
+                .into_response();
+        }
+        Some(s) => s.clone(),
+        None => crate::auth::generate_user_token(),
+    };
+    let w = match st.lt.store.create_webhook(&url, &secret, &kinds).await {
+        Ok(w) => w,
+        Err(e) => return error_response(e),
+    };
+    let actor = crate::api::user_mgmt_actor(&auth, &headers);
+    audit(
+        &st,
+        "webhook.created",
+        &actor,
+        serde_json::json!({ "id": w.id, "url": w.url, "kinds": w.kinds }),
+    )
+    .await;
+    (
+        StatusCode::CREATED,
+        Json(WebhookCreatedDto {
+            base: WebhookDto::of(&w),
+            secret: w.secret,
+        }),
+    )
+        .into_response()
+}
+
+/// PATCH /api/webhooks/{id} `{url?, kinds?, enabled?}`：部分更新（None
+/// 不动）；404 行不存在；audit `webhook.updated`（payload 只含变更面）。
+async fn update(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateWebhookRequest>,
+) -> Response {
+    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let url = match req.url.as_deref().map(validate_url) {
+        Some(Ok(u)) => Some(u),
+        Some(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+        None => None,
+    };
+    let kinds = match req.kinds.as_deref().map(validate_kinds) {
+        Some(Ok(k)) => Some(k),
+        Some(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+        None => None,
+    };
+    let updated = match st
+        .lt
+        .store
+        .update_webhook(&id, url.as_deref(), kinds.as_deref(), req.enabled)
+        .await
+    {
+        Ok(Some(w)) => w,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("webhook {id:?} 不存在") })),
+            )
+                .into_response();
+        }
+        Err(e) => return error_response(e),
+    };
+    let actor = crate::api::user_mgmt_actor(&auth, &headers);
+    audit(
+        &st,
+        "webhook.updated",
+        &actor,
+        serde_json::json!({
+            "id": updated.id,
+            "url": updated.url,
+            "kinds": updated.kinds,
+            "enabled": updated.enabled,
+        }),
+    )
+    .await;
+    (StatusCode::OK, Json(WebhookDto::of(&updated))).into_response()
+}
+
+/// DELETE /api/webhooks/{id}：删订阅（游标与 attempts kv 残留无害——键含
+/// sub id，订阅已删即永不触达）；404 行不存在；audit `webhook.deleted`。
+async fn delete(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    // 前置读只负责 404 与 audit payload（删除以返回值为准）
+    let existing = match st.lt.store.list_webhooks().await {
+        Ok(rows) => rows.into_iter().find(|w| w.id == id),
+        Err(e) => return error_response(e),
+    };
+    let Some(existing) = existing else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("webhook {id:?} 不存在") })),
+        )
+            .into_response();
+    };
+    match st.lt.store.delete_webhook(&id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("webhook {id:?} 不存在") })),
+            )
+                .into_response();
+        }
+        Err(e) => return error_response(e),
+    }
+    let actor = crate::api::user_mgmt_actor(&auth, &headers);
+    audit(
+        &st,
+        "webhook.deleted",
+        &actor,
+        serde_json::json!({ "id": existing.id, "url": existing.url }),
+    )
+    .await;
+    StatusCode::NO_CONTENT.into_response()
+}

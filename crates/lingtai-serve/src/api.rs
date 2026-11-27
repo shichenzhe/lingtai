@@ -198,6 +198,9 @@ pub fn router() -> Router<Arc<AppState>> {
         // M52（spec §2）：反馈面子路由（/api/feedback + summary）——进 api
         // 子路由树，storage 头中间件与既有 /api/* 同覆盖
         .merge(crate::feedback::routes())
+        // M64（spec §3）：webhook 订阅管理面四路由（users 族管理门）——
+        // 同覆盖 storage 头
+        .merge(crate::webhooks::routes())
 }
 
 /// M4-B3 中间件本体（挂在 [`crate::build_router`] 的 api 子路由上）：
@@ -3817,7 +3820,10 @@ pub(crate) fn user_create_validate(username: &str) -> Result<String, String> {
 
 /// 操作者审计 actor（R-M9-5 同口径）：有身份 → `human:<user>`（token
 /// 解析为准）；无鉴权态 → `x-lingtai-actor` 头 / "human:anonymous"。
-fn user_mgmt_actor(auth: &Option<Extension<AuthContext>>, headers: &HeaderMap) -> String {
+pub(crate) fn user_mgmt_actor(
+    auth: &Option<Extension<AuthContext>>,
+    headers: &HeaderMap,
+) -> String {
     auth.as_ref()
         .map(|Extension(ctx)| format!("human:{}", ctx.user))
         .unwrap_or_else(|| actor_of(headers))

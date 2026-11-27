@@ -4,7 +4,7 @@
 
 > **本文档定位**：LingTai 的架构全景——数据模型、Scope 与认证、检索子系统、Dream 离线管道、写入治理、安全面与已知边界，实现现状与当前代码一致（2026-11-27 口径）。API 面见 `docs/api.md`；部署与存储运维见 `docs/deployment.md`；冻结契约（stats 五键 / MCP wire / 零漂移铁则）条款权威在 `docs/frozen-contracts.md`；过程产出记录（历史 spec）在 `docs/specs/`。「为什么」的逐项裁决在 `.superpowers/sdd/<plan>/progress.md`。
 >
-> **快速数字**：6 crate + 1 集成目录；17 张核心表（含边表、实体图谱三表、成员/档位两表与多 token 表；另有向量存储与 PG 侧 bm25 索引在核心表外，migrations v1..v18）；REST 45 route 项（54 个 method handler）+ 29 UI 路由 + MCP 8 工具；CLI 19 个顶层子命令（config 另含 3 个子命令）；dream 十 pass（9 个 pass 函数 + encode 内挂 on-write 审计钩子）；图引擎适配层 3 实现（Relational / AGE / Neo4j）。
+> **快速数字**：6 crate + 1 集成目录；18 张核心表（含边表、实体图谱三表、成员/档位两表与多 token 表；另有向量存储与 PG 侧 bm25 索引在核心表外，migrations v1..v19）；REST 45 route 项（54 个 method handler）+ 29 UI 路由 + MCP 8 工具；CLI 19 个顶层子命令（config 另含 3 个子命令）；dream 十 pass（9 个 pass 函数 + encode 内挂 on-write 审计钩子）；图引擎适配层 3 实现（Relational / AGE / Neo4j）。
 
 ---
 
@@ -268,6 +268,7 @@ entity_aliases (                  -- v18（M57）：实体别名表（三级判�
 | v16 | user_tokens 多 token 表——users.token_hash 单列搬入为首行（label='migrated'）后去列（SQLite 走重建表：内联 UNIQUE 列不可 DROP）；认证等值查改 user_tokens JOIN users（旧 token 升级无感） |
 | v17 | user_tokens 加 `expires_at` 到期列（TEXT RFC3339，NULL = 永久——纯加列 additive ALTER，存量行不动，双后端同形）；认证等值查 JOIN 增 `(expires_at IS NULL OR expires_at > now)`——过期 token 与未知 token 同答 401（M54 SEC-1：TTL 按 login 可选，无全局缺省） |
 | v18 | entity_aliases 实体别名表（M57 Part A）——`UNIQUE(scope, alias)`、alias 存归一形态、canonical_id 外键锚 entities、source 写者标记；纯增量表零回填——缺省世界无别名数据、既有查询路径零变化（零漂移；三级判同语义见 §7 entity 行） |
+| v19 | webhooks 事件外发订阅表（M64）——url/secret（明文行存：HMAC 共享密钥须送达接收方，脱敏边界在管理面）/kinds JSON 数组（空 = 全部，`prefix.*` 通配）/enabled/last_delivered_id 投递游标（create 锚定当时最大 event id——新订阅从创建时刻起不回放历史）；纯增量零回填 |
 
 SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手写迁移）。**自愈教义**：connect/open 时版本账 ≥N 而表/列/索引缺失 → info 日志 + 单事务幂等补建（数据不恢复）：v6/v7/v11/v13/v14/v15 表探针缺失即建表+索引同事务重放（v8 users 空表由 bootstrap 超管重建账号；v11 边表空后由 link pass 重扫重建；v13 交接单不恢复——活跃单丢失即放行失效，受赠人重新要单；v15 成员行/档位行丢失不恢复——重授 / 回缺省 internal，档位行丢失回落 internal 是向开放方向回退，属可接受的自愈语义；v16 user_tokens 表探针缺失或 users.token_hash 列残留 → 重放 v16 迁移步收敛形态，令牌本身不恢复——受影响用户重新 login / 重发 token 即恢复，与 v8 空表重建同族）；v17→v18 库升级无感推进，v18 entity_aliases 表探针缺失即重放 CREATE 自愈（单条幂等语句，双后端——别名映射本身不恢复：实体水位已过，行只能靠后续新抽取重新积累）；v9 pg_search 形态校验 `idx_memories_bm25` 缺失即重建（BM25 通道硬依赖；tantivy 逃生舱不探测）；v10 列探针见 owner 列缺失或两索引任缺即单事务重放（列缺才 ALTER、索引恒跑，防"半愈"态）。前向守卫：user_version > SCHEMA_VERSION 拒绝打开。
 
@@ -556,7 +557,7 @@ CLI gen 经 REST 拉取生成（agents-md 缺省 `./AGENTS.md`；cursor-rules �
 - 交接单：通知被动性——接收方不开会话不知有单（主动推送是独立子系统）；跨库/跨服务器交接不适用（库内实体）；co-from / 多接收人不做（一对多 = 多张单）；原文未脱敏责任边界 = 交接双方信任 + from 对所交接内容负全责。
 - per-user purge 指针悬空（M56，spec §3）：**幸存**行携带的 `lt:t:` / `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:edit:` / `lt:deprecate:` 指针（及无 FK 的 `entity_relations.source_memory_id`）可能指向已抹除行——既有消费面容忍（M51 开提案检查只读幸存行 sources 不回查目标存在性；encode/mem_source 指针消费对已删行与无行同答 404）；v1 不做联动清理——边界如实记档，不静默吸收。唯一由 purge 主动改写而非容忍的面：幸存交接单指向被抹除父单的 `parent_handoff_id` 在 DELETE 前置空（R-M56-10——parent 是审计元数据，置空同属悬空容忍家族；他人交接单不因别人的 purge 被 FK 卡死）。另一接受边界：匿名化白名单外的 events payload 键（`memory.feedback` 的 `query`、登录对的 `machine` 标签）原样保留——actor 链路已被 `human:purged:<sha8>` 改写切断，且这些 payload 无 DB 之外的读面。
 
-**远期候选**：多模态记忆；MCP 会话层每工具身份；stats UI 下钻；gen --all-scopes；迁移外套 pg_advisory_lock 根除并发首连竞态；更强嵌入模型选型（A 组实证缺失 gold 双路 top-100 都进不了——嵌入模型召回极限是 r@20 天花板本质路径；GAP-9 第二步：M58 公共基准 runner 已落地，LoCoMo/LongMemEval 读数直接联动选型——见 docs/testing.md §1.1）；交接单主动推送（webhook/IM）；图引擎镜像（读数后议）；typed `kind` 记忆边；实体 REST 管理面（别名手工增删与误合纠错）；business-time valid_at 进记忆体。
+**远期候选**：多模态记忆；MCP 会话层每工具身份；stats UI 下钻；gen --all-scopes；迁移外套 pg_advisory_lock 根除并发首连竞态；更强嵌入模型选型（A 组实证缺失 gold 双路 top-100 都进不了——嵌入模型召回极限是 r@20 天花板本质路径；GAP-9 第二步：M58 公共基准 runner 已落地，LoCoMo/LongMemEval 读数直接联动选型——见 docs/testing.md §1.1）；交接单主动推送 IM 半边（webhook 半边已随 M64 落地——events 表外发订阅 HTTP 端点，拉取游标 + HMAC 签名 at-least-once，见 docs/api.md /api/webhooks）；图引擎镜像（读数后议）；typed `kind` 记忆边；实体 REST 管理面（别名手工增删与误合纠错）；business-time valid_at 进记忆体。
 
 ---
 

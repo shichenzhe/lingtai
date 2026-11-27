@@ -31,6 +31,11 @@ sha2.workspace = true
 # （rustls 栈；feature 裁定见根 Cargo.toml 注释）
 async-trait.workspace = true
 ldap3.workspace = true
+# M64：webhook 投递面 HTTP 客户端（生产消费——此前仅测试消费提级；
+# 外部端点保留系统代理 + 10s 超时，见 webhook_sched.rs）
+reqwest.workspace = true
+# M64：投递 ULID（X-Lingtai-Delivery 对账去重键；进程内单调）
+ulid.workspace = true
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

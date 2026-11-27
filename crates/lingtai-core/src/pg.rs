@@ -56,7 +56,8 @@ use crate::model::{
     proposal_kind_of,
 };
 use crate::sqlite::{
-    SnapshotRow, illegal_archived_msg, memory_snapshot_json, new_ulid, parse_snapshot_full,
+    SnapshotRow, illegal_archived_msg, memory_snapshot_json, monotonic_event_ulid, new_ulid,
+    parse_snapshot_full, seed_monotonic_event_ulid_db,
 };
 
 /// 当前 schema 版本（`schema_migrations` 最大已应用版本）。v9 为 M16 的
@@ -80,8 +81,11 @@ use crate::sqlite::{
 /// R-M57-3）entity_aliases 实体别名表（alias 存归一形态 + source 写者
 /// 标记 + `UNIQUE(scope, alias)`，created_at TIMESTAMPTZ 沿 entities
 /// 同款；别名与 canonical 名不相交的写入路径校验在 link_entity_alias，
-/// 纯增量零回填）。
-pub const SCHEMA_VERSION: i64 = 18;
+/// 纯增量零回填）；v19（M64，spec 2026-11-27）webhooks 事件外发订阅表
+/// （拉取游标调度器 R-M64-1：last_delivered_id 游标 + kinds JSONB +
+/// secret 明文行存 R-M64-4——须送达接收方的 HMAC 共享密钥，纯增量
+/// 零回填，与 SQLite 同号同形）。
+pub const SCHEMA_VERSION: i64 = 19;
 
 /// M20（R-M20-3）：serve 单写者守卫的 session advisory lock key。
 /// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用
@@ -523,6 +527,23 @@ const MIGRATE_V18: &[&str] = &["CREATE TABLE IF NOT EXISTS entity_aliases (
       UNIQUE (scope, alias)
     )"];
 
+/// v19（M64 Part A，spec 2026-11-27，与 SQLite `MIGRATE_V19` 语义等价）：
+/// webhooks 事件外发订阅表。`kinds` JSONB（空数组 = 订阅全部，条目
+/// `prefix.*` 通配匹配在 serve 投递面）；`secret` 明文行存（R-M64-4：
+/// HMAC 共享密钥须送达接收方，哈希即无法投递——脱敏边界在 serve 管理
+/// 面）；`last_delivered_id` 投递游标（create 时 = 当时最大 event id）。
+/// 纯增量表 + 零回填（零漂移）。`IF NOT EXISTS` 幂等（迁移链步与自愈
+/// 重放共用）。
+const MIGRATE_V19: &[&str] = &["CREATE TABLE IF NOT EXISTS webhooks (
+      id                TEXT PRIMARY KEY,
+      url               TEXT NOT NULL,
+      secret            TEXT NOT NULL,
+      kinds             JSONB NOT NULL DEFAULT '[]'::jsonb,
+      enabled           BOOLEAN NOT NULL DEFAULT TRUE,
+      last_delivered_id TEXT NOT NULL DEFAULT '',
+      created_at        TIMESTAMPTZ NOT NULL
+    )"];
+
 /// 迁移步列表：`(版本, 语句集)`，按序逐版套用；每版一个事务
 /// （DDL + INSERT INTO schema_migrations 同事务，中途崩溃可安全重跑）。
 /// v9 语句集随 BM25 模式分叉（tantivy 逃生舱空集但仍记账，R-M16-1）；
@@ -560,6 +581,7 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
         (14, collect(MIGRATE_V14)),
         (15, collect(MIGRATE_V15)),
         (18, collect(MIGRATE_V18)),
+        (19, collect(MIGRATE_V19)),
     ]
 }
 
@@ -588,6 +610,11 @@ pub struct PgStore {
     /// （api 角色 / 测试用，经 [`PgStore::connect_with_pool_unguarded`]
     /// 进入），守卫连接与锁的绑定语义不变。
     _guard: Option<Arc<tokio::sync::Mutex<PoolConnection<Postgres>>>>,
+    /// M64 I-2 修复波：events 写序锁——单调 ULID 的 Mutex 只保**生成序**，
+    /// 池上并发 INSERT 下「大 id 已提交、小 id 在飞」窗口会让游标读面
+    /// 越过后漏投。本锁把「生成 + INSERT」封进同一 async 临界域（事件
+    /// 写频率低，争用可忽略）。Arc 共享（Clone 同锁）。
+    event_write_lock: Arc<tokio::sync::Mutex<()>>,
     /// 原始 DSN（pg_dump 快照用）。
     dsn: String,
     /// 向量维度（R-M3-6：connect 固定，v4 建表透传，upsert 校验）。
@@ -794,6 +821,16 @@ impl PgStore {
         } else {
             None
         };
+        // M-6 修复波：跨重启播种单调 ULID（DB max id 进静态——时钟回拨
+        // 重启期间新 id 不低于存量，游标不悬空漏投）
+        seed_monotonic_event_ulid_db(
+            sqlx::query("SELECT max(id) FROM events")
+                .fetch_optional(&pool)
+                .await
+                .context("read max event id for monotonic seed")?
+                .and_then(|r| r.try_get::<Option<String>, _>(0).ok().flatten())
+                .as_deref(),
+        );
         Ok(PgStore {
             pool,
             _guard: guard,
@@ -801,6 +838,7 @@ impl PgStore {
             dims,
             bm25,
             edge_sync: Arc::new(std::sync::RwLock::new(None)),
+            event_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -1691,6 +1729,37 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
             tx.commit()
                 .await
                 .context("commit self-heal recreate entity_aliases (v18)")?;
+        }
+    }
+    // M64：webhooks 自愈（M10-TA4 教义，v18 同房式）：`schema_migrations`
+    // 已记 v19 但 `webhooks` 缺失（DROP 后重启）→ info + 单事务重放 v19。
+    // 订阅数据不恢复（接收方配置在用户侧，重新 POST 创建即恢复——表是
+    // 结构，订阅行是用户侧配置）。
+    if current >= 19 {
+        let hooks: Option<String> = sqlx::query("SELECT to_regclass('webhooks')::text")
+            .fetch_one(pool)
+            .await
+            .context("check webhooks presence")?
+            .try_get(0)
+            .context("check webhooks presence")?;
+        if hooks.is_none() {
+            tracing::info!(
+                "webhooks 表缺失（schema_migrations 已记 v19）：\
+                 单事务自愈补建空订阅表，既有订阅不恢复、重新创建即恢复（M64）"
+            );
+            let mut tx = pool
+                .begin()
+                .await
+                .context("begin tx for self-heal recreate webhooks (v19)")?;
+            for stmt in MIGRATE_V19 {
+                sqlx::query(stmt)
+                    .execute(&mut *tx)
+                    .await
+                    .context("self-heal recreate webhooks (v19)")?;
+            }
+            tx.commit()
+                .await
+                .context("commit self-heal recreate webhooks (v19)")?;
         }
     }
     // （M50 user_tokens 的表缺失 / users v15 形态自愈在链后 v16 专段
@@ -2852,7 +2921,7 @@ impl StoreBackend for PgStore {
         sqlx::query(
             "INSERT INTO events (id, kind, actor, payload, at) VALUES ($1, $2, $3, $4, $5)",
         )
-        .bind(new_ulid())
+        .bind(monotonic_event_ulid())
         .bind(EVENT_USER_PURGED)
         .bind(operator)
         .bind(Json(tombstone))
@@ -4611,7 +4680,10 @@ impl StoreBackend for PgStore {
 
     /// 追加事件（payload 以 JSONB 落库），返回生成的 ULID id。
     async fn append_event(&self, e: &NewEvent) -> anyhow::Result<String> {
-        let id = new_ulid();
+        // M64 R-M64-8 + I-2 修复波：单调 ULID 且生成与 INSERT 同临界域
+        // （写序锁——池上并发的提交序 == 生成序，游标读面无越后窗口）
+        let _wl = self.event_write_lock.lock().await;
+        let id = monotonic_event_ulid();
         sqlx::query(
             "INSERT INTO events (id, kind, actor, payload, at) VALUES ($1, $2, $3, $4, $5)",
         )
@@ -4766,6 +4838,167 @@ impl StoreBackend for PgStore {
                 })
             })
             .collect()
+    }
+
+    // ---- M64：webhooks 六法（spec 2026-11-27，v19）——与 SQLite 逐语义
+    // 等价（kinds JSONB ↔ TEXT JSON 串；enabled BOOLEAN ↔ INTEGER；行
+    // 解码 kinds 损坏 fail-open 空集同款） ----
+
+    async fn create_webhook(
+        &self,
+        url: &str,
+        secret: &str,
+        kinds: &[String],
+    ) -> anyhow::Result<crate::backend::WebhookRecord> {
+        let id = new_ulid();
+        let created_at = Utc::now();
+        // 游标初值 = 当时最大 event id（ULID 时间序 DESC LIMIT 1；无历史 NULL）
+        let cursor: Option<String> = sqlx::query("SELECT id FROM events ORDER BY id DESC LIMIT 1")
+            .fetch_optional(&self.pool)
+            .await
+            .context("read max event id for webhook cursor")?
+            .map(|r| r.try_get(0))
+            .transpose()
+            .context("decode max event id")?;
+        sqlx::query(
+            "INSERT INTO webhooks (id, url, secret, kinds, enabled, last_delivered_id, created_at)
+             VALUES ($1, $2, $3, $4::jsonb, TRUE, $5, $6)",
+        )
+        .bind(&id)
+        .bind(url)
+        .bind(secret)
+        .bind(serde_json::to_string(kinds).context("serialize webhook kinds")?)
+        .bind(cursor.clone().unwrap_or_default())
+        .bind(created_at)
+        .execute(&self.pool)
+        .await
+        .context("insert webhook")?;
+        Ok(crate::backend::WebhookRecord {
+            id,
+            url: url.to_string(),
+            secret: secret.to_string(),
+            kinds: kinds.to_vec(),
+            enabled: true,
+            last_delivered_id: cursor.unwrap_or_default(),
+            created_at: ts_str(&created_at),
+        })
+    }
+
+    async fn list_webhooks(&self) -> anyhow::Result<Vec<crate::backend::WebhookRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, url, secret, kinds::text, enabled, last_delivered_id, created_at
+             FROM webhooks ORDER BY id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("list webhooks")?;
+        rows.iter().map(pg_webhook_row).collect()
+    }
+
+    async fn update_webhook(
+        &self,
+        id: &str,
+        url: Option<&str>,
+        kinds: Option<&[String]>,
+        enabled: Option<bool>,
+    ) -> anyhow::Result<Option<crate::backend::WebhookRecord>> {
+        // 三段独立 UPDATE（None 跳过；参数化无拼接面）
+        if let Some(u) = url {
+            sqlx::query("UPDATE webhooks SET url = $2 WHERE id = $1")
+                .bind(id)
+                .bind(u)
+                .execute(&self.pool)
+                .await
+                .context("update webhook url")?;
+        }
+        if let Some(k) = kinds {
+            sqlx::query("UPDATE webhooks SET kinds = $2::jsonb WHERE id = $1")
+                .bind(id)
+                .bind(serde_json::to_string(k).context("serialize webhook kinds")?)
+                .execute(&self.pool)
+                .await
+                .context("update webhook kinds")?;
+        }
+        if let Some(e) = enabled {
+            sqlx::query("UPDATE webhooks SET enabled = $2 WHERE id = $1")
+                .bind(id)
+                .bind(e)
+                .execute(&self.pool)
+                .await
+                .context("update webhook enabled")?;
+        }
+        let row = sqlx::query(
+            "SELECT id, url, secret, kinds::text, enabled, last_delivered_id, created_at
+             FROM webhooks WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("read updated webhook")?;
+        row.map(|r| pg_webhook_row(&r)).transpose()
+    }
+
+    async fn delete_webhook(&self, id: &str) -> anyhow::Result<bool> {
+        let res = sqlx::query("DELETE FROM webhooks WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .context("delete webhook")?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn set_webhook_cursor(&self, id: &str, last_delivered_id: &str) -> anyhow::Result<()> {
+        sqlx::query("UPDATE webhooks SET last_delivered_id = $2 WHERE id = $1")
+            .bind(id)
+            .bind(last_delivered_id)
+            .execute(&self.pool)
+            .await
+            .context("update webhook cursor")?;
+        Ok(())
+    }
+
+    async fn list_events_since(
+        &self,
+        after_id: &str,
+        limit: u32,
+    ) -> anyhow::Result<Vec<crate::backend::Event>> {
+        let rows = sqlx::query(
+            "SELECT id, kind, actor, payload::text, at FROM events
+             WHERE id > $1 ORDER BY id ASC LIMIT $2",
+        )
+        .bind(after_id)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .context("list events since")?;
+        rows.iter()
+            .map(|r| {
+                let id: String = r.try_get(0).context("decode id")?;
+                let payload_text: Option<String> = r.try_get(3).context("decode payload")?;
+                let payload = match payload_text {
+                    Some(s) => serde_json::from_str(&s)
+                        .with_context(|| format!("decode event payload for id {id}"))?,
+                    None => serde_json::Value::Null,
+                };
+                Ok(crate::backend::Event {
+                    id,
+                    kind: r.try_get(1).context("decode kind")?,
+                    actor: r.try_get(2).context("decode actor")?,
+                    payload,
+                    at: ts_str(&r.try_get::<DateTime<Utc>, _>(4).context("decode at")?),
+                })
+            })
+            .collect()
+    }
+
+    /// M64 I-3 修复波：kv 删除（attempts 真清理；幂等）。
+    async fn delete_dream_state(&self, key: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM dream_state WHERE key = $1")
+            .bind(key)
+            .execute(&self.pool)
+            .await
+            .context("delete dream_state")?;
+        Ok(())
     }
 
     /// 导出独立快照（R-M3-5；M6-B2 原子写，R-M6-2：临时名 + rename 两步）：
@@ -5604,6 +5837,28 @@ fn row_to_transcript(r: &sqlx::postgres::PgRow) -> anyhow::Result<TranscriptReco
 /// 与 SQLite 侧同形——字符串定长，字典序 = 时间序）。
 fn ts_str(dt: &DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
+/// webhooks 行解码（M64，模块级公共：list/update 共用；kinds JSONB
+/// `::text` 读出后解析回 Vec，损坏 = 空集 fail-open——行由本 DAO 写入，
+/// 损坏即外部手工改库，投递面退化为「订阅全部」可观测不炸调度器）。
+fn pg_webhook_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<crate::backend::WebhookRecord> {
+    let kinds_text: Option<String> = r.try_get(3).context("decode webhook kinds")?;
+    let kinds = kinds_text
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default();
+    Ok(crate::backend::WebhookRecord {
+        id: r.try_get(0).context("decode webhook id")?,
+        url: r.try_get(1).context("decode webhook url")?,
+        secret: r.try_get(2).context("decode webhook secret")?,
+        kinds,
+        enabled: r.try_get(4).context("decode webhook enabled")?,
+        last_delivered_id: r.try_get(5).context("decode webhook cursor")?,
+        created_at: ts_str(
+            &r.try_get::<DateTime<Utc>, _>(6)
+                .context("decode created_at")?,
+        ),
+    })
 }
 
 /// f32 切片 → pgvector 文本形 `'[0.1,0.2]'`。
@@ -10912,6 +11167,198 @@ mod dual_tests {
         );
     }
 
+    /// M64 PG 面镜像（sqlite 侧见 sqlite.rs `webhooks_crud_and_cursor_
+    /// semantics`）：CRUD 六法 + 游标/增量读语义逐断言等价——create 游标
+    /// 初值 = 当时最大 event id、list id 升序含 disabled、update 部分字段、
+    /// delete 幂等、list_events_since ULID 升序排他。
+    #[tokio::test]
+    async fn webhooks_crud_and_events_since_pg() {
+        let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，webhooks PG 用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let store = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
+        // 清场（重跑幂等；events 为共享库历史行不清——游标断言自适应口径）
+        sqlx::query("DELETE FROM webhooks")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let pre_max: Option<String> = sqlx::query("SELECT max(id) FROM events")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+
+        let w0 = store
+            .create_webhook("http://a.example/hook", "s0", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            w0.last_delivered_id,
+            pre_max.unwrap_or_default(),
+            "空库（或共享库现状）游标 = 当时最大 event id"
+        );
+        assert!(w0.enabled);
+        let e1 = store
+            .append_event(&NewEvent {
+                kind: "handoff.created".into(),
+                actor: "u1".into(),
+                payload: serde_json::json!({"x": 1}),
+            })
+            .await
+            .unwrap();
+        let e2 = store
+            .append_event(&NewEvent {
+                kind: "memories.approved".into(),
+                actor: "dream".into(),
+                payload: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+        let w1 = store
+            .create_webhook("http://b.example/hook", "s1", &["handoff.*".into()])
+            .await
+            .unwrap();
+        assert_eq!(w1.last_delivered_id, e2, "游标初值 = 当时最大 event id");
+
+        let all = store.list_webhooks().await.unwrap();
+        assert_eq!(all.len(), 2, "幂等清场后恰两行");
+        assert_eq!(all[0].id, w0.id, "id 升序");
+        assert_eq!(
+            all[1].kinds,
+            vec!["handoff.*".to_string()],
+            "kinds JSONB 解码"
+        );
+
+        let upd = store
+            .update_webhook(&w0.id, None, Some(&["memories.*".into()]), Some(false))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(upd.url, "http://a.example/hook", "None 字段不动");
+        assert_eq!(upd.kinds, vec!["memories.*".to_string()]);
+        assert!(!upd.enabled);
+        assert!(
+            store
+                .update_webhook("01NOPE", Some("http://c.example"), None, None)
+                .await
+                .unwrap()
+                .is_none(),
+            "不存在行 → None"
+        );
+        store.set_webhook_cursor(&w1.id, &e2).await.unwrap();
+        assert_eq!(
+            store.list_webhooks().await.unwrap()[1].last_delivered_id,
+            e2
+        );
+
+        // 共享测试库含历史 events 行——since 全量读按「定位 e1」断言
+        let since = store.list_events_since("", 1000).await.unwrap();
+        let pos1 = since.iter().position(|ev| ev.id == e1).expect("e1 应在列");
+        assert_eq!(
+            since[pos1 + 1].id,
+            e2,
+            "插入序即 id 字典序（单调 ULID，ULID 升序）"
+        );
+        assert_eq!(since[pos1].payload["x"], 1, "payload JSONB 解码回 JSON 值");
+        let after1 = store.list_events_since(&e1, 10).await.unwrap();
+        assert!(
+            after1.iter().all(|ev| ev.id != e1),
+            "after_id 排他（不含边界）"
+        );
+        assert!(after1.iter().any(|ev| ev.id == e2), "e2 在 e1 之后");
+        assert_eq!(
+            store.list_events_since("", 1).await.unwrap().len(),
+            1,
+            "limit"
+        );
+
+        assert!(store.delete_webhook(&w0.id).await.unwrap());
+        assert!(
+            !store.delete_webhook(&w0.id).await.unwrap(),
+            "再删幂等 false"
+        );
+        assert_eq!(store.list_webhooks().await.unwrap().len(), 1);
+    }
+
+    /// M64 ② PG 迁移面（sqlite 侧见 `webhooks_migration_v18_to_v19_and_
+    /// self_heal`）：回 v18 形态（版本账抹 19 + DROP 表）→ connect 链式
+    /// 推进 v19（建表 + 记账）；已记 v19 + DROP → reconnect 自愈补建。
+    #[tokio::test]
+    async fn webhooks_migration_v18_to_v19_and_self_heal_pg() {
+        let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，webhooks v19 迁移 PG 用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&dsn)
+            .await
+            .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
+        sqlx::query("DROP TABLE IF EXISTS webhooks")
+            .execute(&pool)
+            .await
+            .expect("drop webhooks for v18 shape");
+        sqlx::query("DELETE FROM schema_migrations WHERE version >= 19")
+            .execute(&pool)
+            .await
+            .expect("roll back schema_migrations to v18");
+        pool.close().await;
+
+        // connect 触发 v19（链式推进：建表 + 记账）
+        let store = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .expect("connect 应推进 v19 迁移");
+        let recorded: i64 =
+            sqlx::query("SELECT COUNT(*) FROM schema_migrations WHERE version = 19")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap()
+                .try_get(0)
+                .unwrap();
+        assert_eq!(recorded, 1, "schema_migrations 应记 v19");
+        let present: Option<String> = sqlx::query("SELECT to_regclass('webhooks')::text")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert!(present.is_some(), "webhooks 表应在场");
+        assert!(
+            store.list_webhooks().await.unwrap().is_empty(),
+            "零回填（空表起步）"
+        );
+        // DAO 随即可用
+        let w = store
+            .create_webhook("http://m.example/h", "sec", &[])
+            .await
+            .unwrap();
+        assert!(store.delete_webhook(&w.id).await.unwrap());
+
+        // 自愈：已记 v19 + DROP → reconnect 补建空表
+        sqlx::query("DROP TABLE webhooks")
+            .execute(&store.pool)
+            .await
+            .expect("drop webhooks for self-heal shape");
+        drop(store);
+        let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .expect("reconnect 应自愈补建 webhooks");
+        let healed: Option<String> = sqlx::query("SELECT to_regclass('webhooks')::text")
+            .fetch_one(&s2.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert!(healed.is_some(), "自愈补建订阅表");
+        assert!(s2.list_webhooks().await.unwrap().is_empty(), "空表起步");
+    }
+
     /// ⑦（PG 面镜像，sqlite 侧见 sqlite.rs `edges_cascade_zero_residue_
     /// after_physical_delete`）：物理清理记忆后 `delete_edges_touching`
     /// 触联零残留——返回行数精确、无残留（pg 直查计数锚定）。物理删经
@@ -14009,7 +14456,7 @@ mod dual_tests {
         }
         let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
             .await
-            .expect("空库 connect 应建全链 v1..v18（v15 = team_members + scope_meta，M48；v16 = user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL 列，M54；v18 = entity_aliases 实体别名表，M57）");
+            .expect("空库 connect 应建全链 v1..v19（v15 = team_members + scope_meta，M48；v16 = user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL 列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64）");
         let versions: Vec<i64> =
             sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&s.pool)
@@ -14021,7 +14468,7 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
             ],
             "逐版记账（v7 = gen_cache；v8 = users；v9 = pg_search 索引——\
              tantivy 逃生舱跳过 DDL 但照记 9，R-M16-1；v10 = transcripts \
@@ -14874,11 +15321,11 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
             ],
             "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
              user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL \
-             列，M54；v18 = entity_aliases 实体别名表，M57）"
+             列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64）"
         );
     }
 
@@ -14942,11 +15389,11 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
             ],
             "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
              user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL \
-             列，M54；v18 = entity_aliases 实体别名表，M57）"
+             列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64）"
         );
     }
 
@@ -15044,7 +15491,7 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
             ],
             "自愈不得改写版本账"
         );
@@ -15111,7 +15558,7 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
             ],
             "自愈不得改写版本账"
         );
@@ -15401,6 +15848,7 @@ mod dual_tests {
             dims: 2,
             bm25: Bm25Backend::Tantivy,
             edge_sync: Arc::new(std::sync::RwLock::new(None)),
+            event_write_lock: s.event_write_lock.clone(),
         };
         let dir = tempfile::tempdir().unwrap();
         let argv_path = dir.path().join("capture.argv");

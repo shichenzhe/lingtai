@@ -23,6 +23,8 @@ pub mod ldap;
 pub mod login;
 pub mod purge;
 pub mod ui;
+pub mod webhook_sched;
+pub mod webhooks;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -59,6 +61,10 @@ pub struct ServeConfig {
     pub r#gen: GenCfg,
     /// 增量采集配置（`[ingest]`，spec 2026-11-23 §7；整段可缺省 = 缺省值）。
     pub ingest: IngestCfg,
+    /// webhook 投递调度参数（`[webhook]`，M64 spec 2026-11-27；整段可
+    /// 缺省 = 缺省值——订阅本身在 webhooks 表动态管理，此处只承载调度
+    /// 参数，R-M64-2）。
+    pub webhook: WebhookCfg,
 }
 
 /// 增量采集配置（`[ingest]`，spec 2026-11-23 §7）：定时扫描各 Agent 的
@@ -81,6 +87,31 @@ impl Default for IngestCfg {
             agents: vec![],
             interval_secs: 300,
             quiet_secs: 120,
+        }
+    }
+}
+
+/// `[webhook]` 段（M64 spec 2026-11-27 §5）：投递调度参数——订阅清单
+/// 在 webhooks 表（REST 动态管理），本段只承载节奏与护栏；`interval_secs`
+/// 钳 ≥1、`batch`/`max_attempts` 钳 ≥1。
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct WebhookCfg {
+    /// 投递轮询间隔（秒）；缺省 10。
+    pub interval_secs: u64,
+    /// 单订阅单轮最大拉取事件数；缺省 100。
+    pub batch: u32,
+    /// 单事件重投轮数上限（at-least-once；耗尽跳过 + `webhook.skipped`
+    /// 事件可观测，R-M64-3）；缺省 5。
+    pub max_attempts: u64,
+}
+
+impl Default for WebhookCfg {
+    fn default() -> Self {
+        Self {
+            interval_secs: 10,
+            batch: 100,
+            max_attempts: 5,
         }
     }
 }
@@ -1940,6 +1971,9 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
     if cfg.server.role.runs_schedulers() {
         dream_sched::spawn_dream_scheduler(state.clone(), &cfg);
         ingest_sched::spawn_ingest_scheduler(state.clone(), &cfg);
+        // M64：webhook 投递调度器同块（订阅动态增删——恒 spawn，零订阅
+        // tick 首查短路，R-M64-7）
+        webhook_sched::spawn_webhook_scheduler(state.clone(), &cfg);
         // backup 循环同归本块：lt clone 只在跑调度器时发生（api 路径不
         // clone）——spawn 必须在 state 移入 build_router 之前，故从原
         // listener bind 之后上移至此。
