@@ -6443,6 +6443,30 @@ mod dual_tests {
         Some((store, g))
     }
 
+    /// pg_search 主路径连接的 **harness 窗口内** 形态（M61 R2 修复）：
+    /// 调用方经 [`harness`] 已持 [`PG_GUARD`]（`Harness::_pg_guard` 在场）
+    /// 时使用——本函数**不再取进程内锁**（同任务对 tokio Mutex 重入 =
+    /// 自死锁，T1 遗留形态），改走 [`PgStore::connect_with_pool_unguarded`]
+    /// （M49 api 副本形态：不取实例级 advisory lock，可与 harness 持锁
+    /// store 同实例并存）。
+    ///
+    /// 根因背景（R2，三轮全量并发定锤）：M20 session advisory lock 键固定
+    /// 且**实例级**（跨库互斥，「换库隔离」不成立）；且 `drop(PgStore)` 后
+    /// 守卫会话经 sqlx 池**异步**关闭——锁释放滞后于 store 生命周期。T1 的
+    /// 「pgsearch 先行段（自带锁）→ 释放 → harness 再取锁连接」结构每测
+    /// 两次持锁生命周期，第二段连接常撞上第一段（或他测）滞后释放的守卫
+    /// 会话 → M20 fail-fast 假红。收口：单测试单 PG_GUARD 窗口 + 单
+    /// advisory lock 生命周期（harness store 独占持锁），pgsearch 段以
+    /// unguarded 副本并存。
+    async fn pgsearch_under_guard() -> Option<PgStore> {
+        let dsn = std::env::var("LINGTAI_TEST_PGSEARCH_DSN").ok()?;
+        let store = PgStore::connect_with_pool_unguarded(&dsn, 2, 4, Bm25Backend::PgSearch)
+            .await
+            .expect("LINGTAI_TEST_PGSEARCH_DSN 已设但连接失败");
+        store.truncate_for_test().await.expect("truncate PG 测试表");
+        Some(store)
+    }
+
     fn nm(body: &str) -> NewMemory {
         NewMemory {
             type_: MemoryType::Episodic,
@@ -12738,29 +12762,10 @@ mod dual_tests {
     /// M61（R-M61-4）：type 多值 IN——字段内 OR（命中 = 两单值命中集之并，
     /// 不含列表外类型）；跨字段 AND 不变。等价三面：列表 SQL 直查（IN
     /// 下推）/ knn pre-filter / tantivy 逃生舱（harness 两 case 即 sqlite
-    /// 全链路与 PG tantivy 逃生舱）；pg_search 主路径段在前（先取先放
-    /// [`PG_GUARD`]——harness 持锁期间再取会自锁，结构上不可同测持有）。
+    /// 全链路与 PG tantivy 逃生舱）；pg_search 主路径段在 harness 持
+    /// [`PG_GUARD`] 窗口内以 unguarded 副本并存（R2 修复，单锁生命周期）。
     #[tokio::test]
     async fn search_type_multi_value_equivalent_across_backends() {
-        // pg_search 主路径（skip-if-missing）：同语料同过滤，命中集与
-        // tantivy 面一致
-        if let Some((pgs, _g)) = pgsearch_only().await {
-            let dir = tempfile::tempdir().unwrap();
-            let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
-                .await
-                .unwrap();
-            let id2scope = seed_m61_corpus(&lt).await;
-            let f = MemFilter {
-                type_: Some(vec![MemoryType::Episodic, MemoryType::Semantic]),
-                ..MemFilter::default()
-            };
-            let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
-            assert_eq!(
-                m61_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
-                vec!["team:a".to_string(), "team:b:c".to_string()],
-                "pg_search 主路径 type 多值命中集"
-            );
-        }
         let h = harness().await;
         for (name, b) in &h.cases {
             let dir = tempfile::tempdir().unwrap();
@@ -12820,30 +12825,41 @@ mod dual_tests {
                 "[{name}] knn type 多值命中集"
             );
         }
-    }
-
-    /// M61：scope 多段（一精确一尾星前缀）OR 等价——命中 = 精确段命中 ∪
-    /// 前缀段命中（段间去重）；三面同测试一（pg_search 段先行同因）。
-    #[tokio::test]
-    async fn search_scope_multi_segment_or_equivalent_across_backends() {
-        // pg_search 主路径（skip-if-missing）
-        if let Some((pgs, _g)) = pgsearch_only().await {
+        // pg_search 主路径（skip-if-missing）：同语料同过滤，命中集与
+        // tantivy 面一致。R2 修复——harness 持 PG_GUARD 窗口内 unguarded
+        // 副本连接（不二次取锁不自死锁、不取实例级 advisory lock，与持锁
+        // harness store 同实例并存 = 单锁生命周期）；PG_DSN 未设的
+        // pgsearch-only 形态本测试未持锁，回落自带锁的 pgsearch_only。
+        let pgsearch: Option<(PgStore, Option<tokio::sync::MutexGuard<'static, ()>>)> =
+            if h._pg_guard.is_some() {
+                pgsearch_under_guard().await.map(|s| (s, None))
+            } else {
+                pgsearch_only().await.map(|(s, g)| (s, Some(g)))
+            };
+        if let Some((pgs, _g)) = pgsearch {
             let dir = tempfile::tempdir().unwrap();
             let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
                 .await
                 .unwrap();
             let id2scope = seed_m61_corpus(&lt).await;
             let f = MemFilter {
-                scope: Some(vec!["team:a".to_string(), "team:*".to_string()]),
+                type_: Some(vec![MemoryType::Episodic, MemoryType::Semantic]),
                 ..MemFilter::default()
             };
             let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
             assert_eq!(
                 m61_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
                 vec!["team:a".to_string(), "team:b:c".to_string()],
-                "pg_search 主路径 scope 多段命中集"
+                "pg_search 主路径 type 多值命中集"
             );
         }
+    }
+
+    /// M61：scope 多段（一精确一尾星前缀）OR 等价——命中 = 精确段命中 ∪
+    /// 前缀段命中（段间去重）；三面同测试一（pg_search 段 harness 窗口
+    /// 内并存，R2 同因）。
+    #[tokio::test]
+    async fn search_scope_multi_segment_or_equivalent_across_backends() {
         let h = harness().await;
         for (name, b) in &h.cases {
             let dir = tempfile::tempdir().unwrap();
@@ -12907,33 +12923,39 @@ mod dual_tests {
                 "[{name}] knn scope 多段命中集"
             );
         }
-    }
-
-    /// M61：type 多值 × scope 多段交叉 AND——命中 = 两字段各自并集的
-    /// 交集：type=[episodic,semantic]（{team:a,team:b:c}）× scope=
-    /// [team:a,project:*]（{team:a,project:x}）→ {team:a}。
-    /// 三面同测试一（pg_search 段先行同因）。
-    #[tokio::test]
-    async fn search_type_and_scope_multi_value_cross_and() {
-        // pg_search 主路径（skip-if-missing）
-        if let Some((pgs, _g)) = pgsearch_only().await {
+        // pg_search 主路径（skip-if-missing，R2：harness 窗口内 unguarded
+        // 副本并存；pgsearch-only 形态回落自带锁——同测试一注记）
+        let pgsearch: Option<(PgStore, Option<tokio::sync::MutexGuard<'static, ()>>)> =
+            if h._pg_guard.is_some() {
+                pgsearch_under_guard().await.map(|s| (s, None))
+            } else {
+                pgsearch_only().await.map(|(s, g)| (s, Some(g)))
+            };
+        if let Some((pgs, _g)) = pgsearch {
             let dir = tempfile::tempdir().unwrap();
             let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
                 .await
                 .unwrap();
             let id2scope = seed_m61_corpus(&lt).await;
             let f = MemFilter {
-                type_: Some(vec![MemoryType::Episodic, MemoryType::Semantic]),
-                scope: Some(vec!["team:a".to_string(), "project:*".to_string()]),
+                scope: Some(vec!["team:a".to_string(), "team:*".to_string()]),
                 ..MemFilter::default()
             };
             let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
             assert_eq!(
                 m61_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
-                vec!["team:a".to_string()],
-                "pg_search 主路径交叉 AND 命中集"
+                vec!["team:a".to_string(), "team:b:c".to_string()],
+                "pg_search 主路径 scope 多段命中集"
             );
         }
+    }
+
+    /// M61：type 多值 × scope 多段交叉 AND——命中 = 两字段各自并集的
+    /// 交集：type=[episodic,semantic]（{team:a,team:b:c}）× scope=
+    /// [team:a,project:*]（{team:a,project:x}）→ {team:a}。
+    /// 三面同测试一（pg_search 段 harness 窗口内并存，R2 同因）。
+    #[tokio::test]
+    async fn search_type_and_scope_multi_value_cross_and() {
         let h = harness().await;
         for (name, b) in &h.cases {
             let dir = tempfile::tempdir().unwrap();
@@ -12988,6 +13010,32 @@ mod dual_tests {
                 "[{name}] knn 交叉 AND 命中集"
             );
         }
+        // pg_search 主路径（skip-if-missing，R2：harness 窗口内 unguarded
+        // 副本并存；pgsearch-only 形态回落自带锁——同测试一注记）
+        let pgsearch: Option<(PgStore, Option<tokio::sync::MutexGuard<'static, ()>>)> =
+            if h._pg_guard.is_some() {
+                pgsearch_under_guard().await.map(|s| (s, None))
+            } else {
+                pgsearch_only().await.map(|(s, g)| (s, Some(g)))
+            };
+        if let Some((pgs, _g)) = pgsearch {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
+                .await
+                .unwrap();
+            let id2scope = seed_m61_corpus(&lt).await;
+            let f = MemFilter {
+                type_: Some(vec![MemoryType::Episodic, MemoryType::Semantic]),
+                scope: Some(vec!["team:a".to_string(), "project:*".to_string()]),
+                ..MemFilter::default()
+            };
+            let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
+            assert_eq!(
+                m61_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
+                vec!["team:a".to_string()],
+                "pg_search 主路径交叉 AND 命中集"
+            );
+        }
     }
 
     /// M61（T1 审查 minor-1 收口）：**空列表恒假锁测**——`MemFilter`/
@@ -12995,36 +13043,10 @@ mod dual_tests {
     /// / tantivy / knn）断言零命中，与 `None`（不过滤）的区分被测试锁定。
     /// 公开面（REST/MCP）解析层空段 400 不可达此形态（serve Task 2 起），
     /// 本测锁的是 core 契约本身（诚实 IN 空集语义）。pg_search 主路径段
-    /// 在前（先取先放 [`PG_GUARD`]，同前三条 M61 测试）。
+    /// 在 harness 持 [`PG_GUARD`] 窗口内以 unguarded 副本并存（R2 修复，
+    /// 同前三条 M61/M62 测试）。
     #[tokio::test]
     async fn search_empty_list_filter_matches_nothing_across_backends() {
-        // pg_search 主路径（skip-if-missing）
-        if let Some((pgs, _g)) = pgsearch_only().await {
-            let dir = tempfile::tempdir().unwrap();
-            let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
-                .await
-                .unwrap();
-            seed_m61_corpus(&lt).await;
-            for (label, f) in [
-                (
-                    "type",
-                    MemFilter {
-                        type_: Some(vec![]),
-                        ..MemFilter::default()
-                    },
-                ),
-                (
-                    "scope",
-                    MemFilter {
-                        scope: Some(vec![]),
-                        ..MemFilter::default()
-                    },
-                ),
-            ] {
-                let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
-                assert!(hits.is_empty(), "pg_search 主路径 {label} 空列表恒假");
-            }
-        }
         let h = harness().await;
         for (name, b) in &h.cases {
             let dir = tempfile::tempdir().unwrap();
@@ -13085,6 +13107,40 @@ mod dual_tests {
             ] {
                 let hits = b.knn(&[0.1f32, 0.99], 10, &kf).await.unwrap();
                 assert!(hits.is_empty(), "[{name}] knn {label} 空列表恒假");
+            }
+        }
+        // pg_search 主路径（skip-if-missing，R2：harness 窗口内 unguarded
+        // 副本并存；pgsearch-only 形态回落自带锁——同测试一注记）
+        let pgsearch: Option<(PgStore, Option<tokio::sync::MutexGuard<'static, ()>>)> =
+            if h._pg_guard.is_some() {
+                pgsearch_under_guard().await.map(|s| (s, None))
+            } else {
+                pgsearch_only().await.map(|(s, g)| (s, Some(g)))
+            };
+        if let Some((pgs, _g)) = pgsearch {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
+                .await
+                .unwrap();
+            seed_m61_corpus(&lt).await;
+            for (label, f) in [
+                (
+                    "type",
+                    MemFilter {
+                        type_: Some(vec![]),
+                        ..MemFilter::default()
+                    },
+                ),
+                (
+                    "scope",
+                    MemFilter {
+                        scope: Some(vec![]),
+                        ..MemFilter::default()
+                    },
+                ),
+            ] {
+                let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
+                assert!(hits.is_empty(), "pg_search 主路径 {label} 空列表恒假");
             }
         }
     }
