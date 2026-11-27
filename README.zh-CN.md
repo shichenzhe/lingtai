@@ -12,6 +12,7 @@
 - **实体图谱 + 消歧**：dream 从记忆抽「实体-谓词-实体」三元组图，三级判同（canonical/别名精确命中 → 一次保守批量 LLM 判同——same 落别名、canonical 名永不改）；检索结果附 `graph_hits` 独立上下文块（候选名集 = canonical ∪ 别名）
 - **as-of 读**：`GET /api/memories/{id}?at=<RFC3339>` 回 T 时刻的行形态，版本链快照直取重建（additive `as_of`/`as_of_version` 双键、quiet 读——M57）
 - **多 Agent 采集**：10 家 Agent 会话原始数据导入（+ 2 stub），切段 / 脱敏 / 时间保真公共层
+- **他牌记忆/rules 导入**：`lingtai import` 导入 Cursor / Windsurf / `.clinerules` / `CLAUDE.md` 规则与记忆文件（五格式 + auto 嗅探、`import:` source 键、直 active）——与 `gen` 的 agents-md / cursor-rules / skill-md 分发构成双向闭环（M59）
 - **LDAP 登录 + 多 token**：企业 LDAP/AD 认证——REST / UI 表单 / CLI `lingtai login` 三面自助接入、JIT 建号；一机一枚 token，可单枚吊销（v16 `user_tokens`）
 - **per-user 数据导出与抹除**：GDPR 面——jsonl/md 双格式导出（本人或超管）+ 分层抹除（M56：个人数据物理删、审计流匿名化、tombstone 自证；共享团队资产不删）
 - **Agent 自编辑（过门禁提案）**：agent 经 `mem_edit` / `mem_deprecate` 产编辑/废弃提案（M51）——提案恒落 pending 人审，批准经既有审核面单事务生效
@@ -66,10 +67,10 @@ Claude Code / Codex / Cursor 一行接入：`lingtai install claude-code|codex|c
 |---|---|
 | README.zh-CN.md（本文） | 入口：装 / 起 / 接三步 + 特性一览 + 测试入口 |
 | docs/architecture.zh-CN.md | 架构全景：五层 / 数据模型 / 检索管线 / dream 十级 pass / 记忆与实体图谱 / 交接 / 晋升 / 安全治理 / 已知边界 |
-| docs/api.zh-CN.md | REST 45 路由全参考 + MCP wire + CLI 18 子命令全表 + 溯源指针族 |
+| docs/api.zh-CN.md | REST 45 路由全参考 + MCP wire + CLI 19 子命令全表 + 溯源指针族 |
 | docs/configuration.zh-CN.md | 配置全参考（服务端 / 客户端 / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]`） |
 | docs/deployment.zh-CN.md | 部署形态：SQLite / PG 三件套三形态 / 单写者守卫 / 快照灾备 / 图引擎 |
-| docs/integrations.zh-CN.md | 客户端全景（MCP 两形态接入）+ 多 Agent 采集支持矩阵 + Claude Code 深度集成与 hooks + watch / pull 消费面 |
+| docs/integrations.zh-CN.md | 客户端全景（MCP 两形态接入）+ 多 Agent 采集支持矩阵 + 他牌记忆/rules 导入（`lingtai import`，五格式）+ Claude Code 深度集成与 hooks + watch / pull 消费面 |
 | docs/testing.zh-CN.md | 测试体系 / 容器矩阵 / 测试陷阱 / accept 验收 / eval 评测 |
 | docs/frozen-contracts.zh-CN.md | 冻结契约条款全文（accept 脚本冻结 / config 零生效键 / MCP wire 稳定 / 零漂移铁则 / stats 五键） |
 | `docs/specs/`（四件） | 过程产出记录（历史档案）：主 spec 汇总 / 记忆分层与自动批准 / 交接通道 / 实体图谱——不作现行事实源，现行方案见 docs/ 板块 |

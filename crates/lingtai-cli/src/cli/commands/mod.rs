@@ -8,8 +8,9 @@ pub mod eval_datasets;
 pub mod export;
 // `gen` 是 Rust 2024 保留字，模块名用原始标识符（文件仍为 gen.rs）
 pub mod r#gen;
-pub mod import;
+pub mod import_mem;
 pub mod index;
+pub mod ingest;
 pub mod install;
 pub mod local;
 pub mod login;

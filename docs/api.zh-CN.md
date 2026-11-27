@@ -117,7 +117,7 @@ stdio（DirectBackend 进程内直调 core）与 http（RestBackend→REST，被
 
 `/`（home）、`/review`（审核队列——含 promote 低置信 pending 提议 + 「自动批准（dream）」观测段）、`/stats`、`/acl`、`/users`（账号管理，token 一次性显示；每行带设/撤超管表单；per-user 令牌子页 `/users/{username}/tokens`——label/created_at/到期（`—` = 永久，M54）列表 + 行级吊销 + 重置换发（重置发的恒永久 token），超管门）、`/project-team`（项目归属管理，303 PRG）、`/teams`（团队管理——成员名册 + 档位表单 + 天花板 409 明细展示，303 PRG）、`/memories/{id}`（详情）、`/graph`（SVG 邻域页：种子居中两环辐射、边深浅映射 weight、节点点击换种子——种子本体 reader 门）+ `/ui/export` 与 `/ui/export/download`（超管门，逐条口径与 CLI 同源）+ 17 个 POST（edit/status/rollback/acl-set/acl-delete/users-create/users-reset-token/users-set-admin/users-token-revoke/users-disable/users-enable/users-delete/project-team-set/project-team-delete/teams-set/teams-delete/teams-meta）+ `/login`（仅鉴权开启时入路由，不计入 ui::router 的 29 项：配置了 `[auth.ldap]` 时渲染用户名+密码表单、走与 REST 同一 login 管道——成功 Set-Cookie + 302 `/`，失败重渲染带错误消息不回填密码；未配置时逐字节保持提示页，POST 按呈递分岔——无凭证落既有 401（中间件非 GET 臂）、带有效凭证穿到 handler 404（能力不暴露）；无鉴权态 `/login` 整个不挂载；既有 `?token=` 换 cookie 流不变）。管理入口顶部导航仅超管可见（无鉴权信任态同屏）。
 
-## 5. CLI（18 顶层子命令 + config 3 子命令）
+## 5. CLI（19 顶层子命令 + config 3 子命令）
 
 二进制 `lingtai`（`crates/lingtai-cli`）。全局选项：`-l/--log-level <error|warn|info|debug|trace>`（缺省 warn——日志走 stderr，stdout 是数据通道）与 `--config <PATH>`（客户端配置路径覆盖；serve/local 另带同名 `--config` 且语义不同——serve 是服务端 TOML、local 是网关客户端配置，以子命令为准）。
 
@@ -134,7 +134,8 @@ stdio（DirectBackend 进程内直调 core）与 http（RestBackend→REST，被
 | `config` | 客户端配置管理：`init` 建骨架 / `show` 查看 / `set <KEY> <VALUE>`（auth_token 展示尾 4 位脱敏） |
 | `doctor` | 连通性自检：REST /api/index + MCP /mcp initialize 握手，任一失败退出码 1 |
 | `embed` | 向量回填（REST 调 `POST /api/admin/embed-backfill`，服务端持有 embedder；幂等；`--batch` 缺省 32） |
-| `import <AGENT>` | Agent session 历史导入（`--path` / `--since` / `--limit` / `--dry-run`；幂等可重放，走 `POST /api/capture`；支持矩阵见 [docs/integrations.md](integrations.md)） |
+| `ingest <AGENT>` | Agent session 历史导入（`--path` / `--since` / `--limit` / `--dry-run`；幂等可重放，走 `POST /api/capture`；支持矩阵见 [docs/integrations.md](integrations.md) §3）。M59 由 `import` 改名而来——既有脚本/hooks 须跟改（`lingtai import <agent>` 现在落在新他牌记忆导入命令上且拒绝位置参数） |
+| `import` | 他牌记忆/rules 导入（M59，`gen` 的反向通道）：五格式 + `auto` 逐文件嗅探；经 `POST /api/memories/upsert-by-source` 直 active 入库，source 键 `import:<fmt>:<rel>#<n>`——六 flag 与 source 键纪律见下 import 段；格式明细与双向闭环见 [docs/integrations.md](integrations.md) §5 |
 | `pull` | 共享记忆 OKF 文件树拉取——离线检索兜底（快照视图语义；`--out` 缺省 `[client] shared_cache_dir` → `~/.lingtai/shared-cache`） |
 | `watch` | auto memory 目录跨机双向同步（`--dir` / `--debounce-ms` 缺省 2000 / `--pull-secs` 缺省 30；启动先 pull 后 push） |
 | `eval` | 检索质量评测（自起临时 serve 不碰真实库；recall@k / MRR；公共基准官方 JSON 直读 `--dataset-file` + `--dataset-format auto\|lingtai\|locomo\|longmemeval` 缺省 auto 探测——获取指引/judge 口径声明/天花板披露见 [docs/testing.md](testing.md) §1.1；全套旗标亦见该文档） |
@@ -145,3 +146,5 @@ stdio（DirectBackend 进程内直调 core）与 http（RestBackend→REST，被
 `--type` 取值五件：`episodic | semantic | procedural | feedback | user`。`config` 三个子命令见上表行。客户端配置 `~/.lingtai/config.toml`（`[client]` 七键：server_url/gateway_bind/auth_token/memory_dir/shared_cache_dir/watch_scope/default_user——键表见 [docs/configuration.md](configuration.md)）。
 
 `gen --target skill-md`（M55）把 **active procedural 记忆**编译为 agentskills.io 兼容的 skill 目录树——每条记忆一目录 `<out>/lingtai-<id>/SKILL.md`（semantic 不入 skill 面：它是「是什么」不是「怎么做」）。SKILL.md frontmatter 恰规范必填两键——`name` = `lingtai-<id>`（小写 ULID 天然满足 `[a-z0-9-]` 合法域）、`description` = 标题行（title 在场取 title，缺席取 body 首行，空白归一）截 300 字符，过 YAML 引号转义防解析破坏与提示注入；正文沿 gen 条目惯例追加溯源尾注。缺省 `--out` = `./.claude/skills`（项目级 Claude Code skills 目录；用户级分发 `--out ~/.claude/skills`）；`--scope` 省略跨全部 scope。**先清后建**：写前清理 `lingtai-` 前缀旧目录（孤儿回收——非 lingtai 目录与 `lingtai-*.md` 文件不动），产物恒为当前 active 集快照，重跑 gen 即同步记忆变更/删除；0 条时 ghost 照清、零新建（沿 cursor-rules 空集惯例）。已知边界：`--scope` 省略含 personal 记忆落盘项目目录（`.claude/skills` 进 git 即暴露——用户 `--scope` 自限）；拉取上限 LIST_LIMIT=200（命中出 stderr 截断警告）；快照非订阅（记忆更新需重跑 gen）；gen 直投不脱敏（与既有两 target 同口径）。Claude Code 接入用例见 [docs/integrations.md](integrations.md) §4.2。
+
+`lingtai import`（M59）导入他牌记忆/rules 文件——Cursor `.mdc` 规则、Windsurf 规则、`.clinerules`、`CLAUDE.md` 式自由 markdown，以及灵台自家 `memory_md`/OKF 条目与 gen `AGENTS.md` 产物（往返）。六 flag：`--format auto|mirror|cursor-rules|windsurf|clinerules|agents-md`（缺省 `auto`——逐文件嗅探，混合目录合法）、`--path`（缺省 `.`；目录递归收集 `.md`/`.mdc`，文件则单文件）、`--scope` / `--type`（批级覆盖，连各格式解析值一并覆盖；type 缺省 `semantic`）、`--dry-run`（只解析 + 报告，零网络）、`--limit N`（至多导入条数，防误指大目录）。逐条经 `POST /api/memories/upsert-by-source` **直 active** 入库（watch 同族机器 source 语义，confidence 0.6），source 键 `import:<fmt>:<rel>#<n>`——每条唯一（`#<n>` 为文件内拆条序号，整文件条 `#0`；`rel` 相对 `--path` 根、分隔符统一 `/`，幂等以「同根重跑」为前提）：body 全同的重跑逐条计 `unchanged`、零请求发出。title/body/tags 过十条凭据 Redactor（他牌文件可能夹带 secret）。元数据注意：body 未变时 upsert 即 no-op——只改已导入条目的 title/tags/scope/type 须先下线旧条目（source 前缀批量下线）再重导。五格式明细、`##` 拆条语义与 gen/pull 双向闭环见 [docs/integrations.md](integrations.md) §5。

@@ -115,18 +115,36 @@ fn main() -> anyhow::Result<()> {
             cli::commands::doctor::execute(&c.server_url, c.effective_auth_token())?
         }
         Command::Embed { batch } => cli::commands::embed::execute(batch, cli.config.as_deref())?,
+        Command::Ingest {
+            agent,
+            path,
+            since,
+            limit,
+            dry_run,
+        } => cli::commands::ingest::execute(
+            agent,
+            path,
+            since,
+            limit,
+            dry_run,
+            cli.config.as_deref(),
+        )?,
+        // M59：他牌记忆/rules 导入（五格式 + auto 嗅探 → upsert-by-source
+        // 直 active；T3 入库编排）
         Command::Import {
-            agent,
+            format,
             path,
-            since,
-            limit,
+            scope,
+            r#type,
             dry_run,
-        } => cli::commands::import::execute(
-            agent,
+            limit,
+        } => cli::commands::import_mem::run(
+            format,
             path,
-            since,
-            limit,
+            scope,
+            r#type,
             dry_run,
+            limit,
             cli.config.as_deref(),
         )?,
         Command::Watch {

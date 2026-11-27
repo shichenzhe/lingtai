@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # LingTai M35 devpipeline Task 2：devlog 自举落库 + dream 全链跑真。
-# 输入 = Claude Code 会话 jsonl 目录（多 Agent 采集改造：`lingtai import
+# 输入 = Claude Code 会话 jsonl 目录（多 Agent 采集改造：`lingtai ingest
 # claude-code --path` 落库——切段/脱敏/时间保真 at 由 lingtai-ingest 公共层
 # 施加；原 convert_devlog example 已退役），等 dream 五级消化收敛，产出库
 # 快照目录（默认 /tmp/lingtai-devlog-pre）。
@@ -68,7 +68,7 @@ command -v sqlite3 >/dev/null 2>&1 || { echo "FAIL: 缺 sqlite3"; exit 1; }
 [ -d "$JSONL_DIR" ] || { echo "FAIL: jsonl 目录不存在：$JSONL_DIR"; exit 1; }
 
 # 预检：dry-run 拿段数（多 Agent 采集入口；stderr 另有详细 stats）
-DRY=$("$BIN" import claude-code --path "$JSONL_DIR" --dry-run 2>/dev/null) \
+DRY=$("$BIN" ingest claude-code --path "$JSONL_DIR" --dry-run 2>/dev/null) \
   || { echo "FAIL: dry-run 预检失败（上输出）"; exit 1; }
 N=$(printf '%s\n' "$DRY" | grep -o '| 段 [0-9]* |' | grep -o '[0-9]*' | head -1)
 [ -n "$N" ] && [ "$N" -gt 0 ] || { echo "FAIL: 段数为 0（目录非 Claude Code 会话 jsonl？）：$JSONL_DIR"; exit 1; }
@@ -160,9 +160,9 @@ TARGET=$((BASE_SCANNED + N))
 
 # ---- 落库（多 Agent 采集入口：切段/脱敏/at 保真归 lingtai-ingest 公共层；
 # REST /api/capture 与 Claude Code session-end hook 同端点同语义）----
-echo "== lingtai import：$N 段（at 保真）=="
-"$BIN" import claude-code --path "$JSONL_DIR" \
-  || { echo "FAIL: lingtai import 失败（serve 日志尾部：）"; tail -5 "$DATA_DIR/serve.log"; exit 1; }
+echo "== lingtai ingest：$N 段（at 保真）=="
+"$BIN" ingest claude-code --path "$JSONL_DIR" \
+  || { echo "FAIL: lingtai ingest 失败（serve 日志尾部：）"; tail -5 "$DATA_DIR/serve.log"; exit 1; }
 # 落库行数核对：transcripts 行数 == dry-run 段数（fresh 跑）
 ROWS=$(sqlite3 "$DATA_DIR/lingtai.db" 'SELECT count(*) FROM transcripts')
 [ "$ROWS" -eq "$N" ] \
