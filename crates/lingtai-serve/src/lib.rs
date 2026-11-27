@@ -3438,6 +3438,7 @@ mod tests {
             model: "test-embed".into(),
             api_key: None,
             dims: Some(2),
+            query_prefix: None,
         });
         let dir = tempfile::tempdir().unwrap();
         cfg.storage.data_dir = dir.path().display().to_string();
