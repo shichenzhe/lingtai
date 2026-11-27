@@ -68,7 +68,7 @@ command -v sqlite3 >/dev/null 2>&1 || { echo "FAIL: 缺 sqlite3"; exit 1; }
 [ -d "$JSONL_DIR" ] || { echo "FAIL: jsonl 目录不存在：$JSONL_DIR"; exit 1; }
 
 # 预检：dry-run 拿段数（多 Agent 采集入口；stderr 另有详细 stats）
-DRY=$("$BIN" import claude-code --path "$JSONL_DIR" --dry-run 2>/dev/null) \
+DRY=$("$BIN" ingest claude-code --path "$JSONL_DIR" --dry-run 2>/dev/null) \
   || { echo "FAIL: dry-run 预检失败（上输出）"; exit 1; }
 N=$(printf '%s\n' "$DRY" | grep -o '| 段 [0-9]* |' | grep -o '[0-9]*' | head -1)
 [ -n "$N" ] && [ "$N" -gt 0 ] || { echo "FAIL: 段数为 0（目录非 Claude Code 会话 jsonl？）：$JSONL_DIR"; exit 1; }
