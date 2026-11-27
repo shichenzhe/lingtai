@@ -2,7 +2,7 @@
 
 [English](integrations.md) | 简体中文
 
-> **定位**：本文件是 LingTai 同步采集集成面的权威文档——watch 同步、离线共享缓存（`lingtai pull`）、多 Agent 会话采集（`lingtai-ingest`）与 Agent 客户端接入面（MCP 客户端全景 + Claude Code 接入物：hooks 三脚本 / settings 模板 / 记忆规范）。接入物源码在 `integrations/claude-code/`（hooks 在其 `hooks/` 子目录）。
+> **定位**：本文件是 LingTai 同步采集集成面的权威文档——watch 同步、离线共享缓存（`lingtai pull`）、多 Agent 会话采集（`lingtai-ingest`）、他牌记忆/rules 导入（`lingtai import`）与 Agent 客户端接入面（MCP 客户端全景 + Claude Code 接入物：hooks 三脚本 / settings 模板 / 记忆规范）。接入物源码在 `integrations/claude-code/`（hooks 在其 `hooks/` 子目录）。
 
 ## 1. watch 同步
 
@@ -79,3 +79,25 @@ Claude Code 是集成最深的客户端：提供**完整集成物**（MCP settin
 语义：install 重跑幂等（同段/键整体替换、hooks 条目收敛为恰一组、记忆规范 marker 段恒恰一段；客户端配置 JSON 损坏或 marker 段未闭合时报错——报错前已完成的部分写入就地保留，单步各自幂等，重跑收敛）；uninstall 对称移除 install 写入物——不动用户其他配置，无已安装内容即幂等无操作。装完重启客户端生效，`lingtai doctor` 验证服务端连通（未配置服务端地址先 `lingtai config init` + `lingtai config set server_url <serve 地址>`）。服务端开了 LDAP（M50）时凭证半步同样自助：`lingtai login`（用户名+密码 → token 写入 `[client] auth_token`，文件不存在骨架起步）替代管理员发 token——install 接线，login 递凭证。
 
 §4.1–4.2 为手动方式（需要自定义路径 / 只接部分面时选用）。
+
+## 5. 他牌记忆/rules 导入（`lingtai import`，M58）
+
+`lingtai import` 把他牌记忆/rules 文件导入灵台——`gen` 的反向通道，与他牌规则格式闭环（业界参照：Claude `/import`、Codex `/import`、`/init` 吸收 `.cursor/rules`/`.windsurf`/`.clinerules`）。五格式（外加 `auto`）：
+
+| 格式 | 源形态 | 解析 |
+|---|---|---|
+| `mirror` | 灵台自家 `memory_md`/OKF 条目 | frontmatter `type` / `scope` / `tags`（JSON 数组）/ `sources`（JSON）无损映射到条目 + body；`title` = frontmatter 键或首个 `# ` 标题 |
+| `cursor-rules` | `.cursor/rules/*.mdc` | frontmatter `description`（title 参考位：首 `# ` 标题优先，缺席取 description 截 300 字符）/ `globs`（→ tags；数组与逗号/空格分隔串两形都吃）；body 即 content |
+| `windsurf` | `.windsurf/rules/*.md` | frontmatter `trigger` / `description` → tags；body 即 content |
+| `clinerules` | `.clinerules` 与自由 markdown（`CLAUDE.md` 式） | R-M58-2 拆条：每个 `## ` 二级标题一条（title = 标题文本），`### ` 三级子节归并入父条（不单独拆），无 `## ` 的文件整文件一条（title = 文件名 stem） |
+| `agents-md` | 灵台 gen 产物 `AGENTS.md`（往返） | 头部 `> scope: <s>｜共 N 条` 行 → scope 缺省；`## 规则（semantic）` / `## 流程（procedural）` / `## 项目：<p>` 节 → type/scope 映射（项目节条目 scope=`project:<p>`、type 沿所在父节）；节内 `### <title>` 逐条；`> 来源: <ULID>` 尾注行剥离出 body；L0 摘要节与交接单节跳过（非记忆条目） |
+
+`--format auto`（缺省）**逐文件**嗅探（混合目录合法），序：`.mdc` 扩展名 → cursor-rules；路径含 `.windsurf/` → windsurf；路径含 `.clinerules` → clinerules；正文含 agents-md 节头（`## 规则（semantic）` 或 `## 流程（procedural）`）→ agents-md；frontmatter `type:` 值为合法记忆类型 → mirror；其余 → clinerules（自由拆条兜底）。`--path`（缺省 `.`）吃目录（递归收集 `.md`/`.mdc`）或单文件；`--scope` / `--type` 为批级覆盖（连各格式解析值一并覆盖；type 缺省 `semantic`）；`--dry-run` 只解析 + 报告零网络；`--limit N` 至多导入条数（防误指大目录）。frontmatter 为手写简易解析（R-M58-5 零新依赖）：行级标量 `key: value`，支持引号串与 JSON 数组形 tags；嵌套/多行 YAML 不支持（遇不支持形跳过该键不炸）。
+
+**source 键与幂等**：逐条经 `POST /api/memories/upsert-by-source` **直 active** 入库（watch 同族机器 source 语义——不走 REST save / mem_add 的 pending 通道；confidence 0.6），source 键 `import:<fmt>:<rel>#<n>`——每条唯一（`#<n>` = 文件内拆条序号，整文件条 `#0`；`rel` 相对 `--path` 根、分隔符统一 `/`）。同根重跑幂等：body 全同逐条计 `unchanged`（客户端内容比对守门零请求发出）、body 有变走服务端 update 分支（计 `updated`）；报告逐跑汇总 imported / updated / unchanged / skipped。`import:` 前缀刻意非 `lt:` 指针——`memories_by_source_prefix("import:")` 即批量认领口（下线/清理面）。边界：(a) 上送的 `mtime` 为文件 epoch 秒（f64，端点契约、与 watch 推送同形——参与 stale 仲裁）；(b) body 未变时 upsert 即 no-op——**只改已导入条目的 title/tags/scope/type 元数据，须先下线旧条目（source 前缀批量下线）再重导**；(c) `extra_sources`（mirror 条目原 `sources`、agents-md 条目来源 ULID）**不上送**（R-M58-7：冻结通道单 source 语义；溯源留驻源文件——往返溯源在文件侧保真）；(d) title/body/tags 过十条凭据 Redactor（他牌文件可能夹带 secret）；(e) 换 `--path` 根即换 `rel` ⇒ 铸新键新条目（幂等以「同根重跑」为前提）。安全网（R-M58-3）：版本链回滚 + source 前缀批量下线；配置了 governance `require_approval` 的写入仍按需拦。
+
+**双向闭环**（一次沉淀、多格式互通——文字图）：
+
+- **gen → 他牌**：`lingtai gen --target agents-md | cursor-rules | skill-md` 把库内 active 记忆编译为 `AGENTS.md`（通用 Agent 客户端）、`.cursor/rules/*.mdc`（Cursor）、`.claude/skills` 目录树（Claude Code / agentskills 生态）——灵台记忆经他牌原生规则/skill 机制被消费；
+- **他牌 → 灵台**：`lingtai import` 把他牌规则与记忆 markdown（`.cursor/rules`、`.windsurf/rules`、`.clinerules`、`CLAUDE.md` 等）以 `import:` source 键导回库——他牌规则成为可检索、可 dream 固化的记忆；
+- **OKF 树**：`lingtai pull` 把共享记忆 OKF 文件树（mirror 格式 markdown）快照进 `shared_cache_dir` 供离线检索，`md` 导出面产出同款 mirror 格式——该树可在别处 `--format mirror` 重导入。

@@ -17,7 +17,7 @@
 //!   `> 来源: <ULID>` 尾注行剥离记 extra_sources；L0 摘要节与交接单节
 //!   跳过。
 //!
-//! 全族公共尾步（R-M58-6）：body 与 title 过 [`Redactor`] 九条凭据正则
+//! 全族公共尾步（R-M58-6）：body 与 title 过 [`Redactor`] 十条凭据正则
 //! （他牌文件可能含 secret）；mtime 与 source 键构造（`import:<fmt>:<rel>
 //! #<n>`，R-M58-4）归 T3 编排层。
 //!

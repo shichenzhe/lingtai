@@ -12,7 +12,7 @@
 | **R-M58-3** | 入库走 `upsert-by-source` 直 active（watch 同族机器源同步语义）：source 键幂等、重跑 no-op、confidence 0.6；`--dry-run` 预览；安全网 = 版本链回滚 + source 前缀批量下线 + governance require_approval 按需拦 |
 | **R-M58-4** | source 键形态 `import:<format>:<rel-path>#<n>`（每条唯一；`#<n>` 拆条序号，整文件条 `#0`）——非 `lt:` 前缀合法惰性（drilldown 白名单只认 `lt:` 六前缀），`memories_by_source_prefix` 现成认领口 |
 | **R-M58-5** | 零新依赖：frontmatter 手写简易解析（标量 `key: value` 行级，支持引号串与 JSON 数组形 tags；嵌套/多行 YAML 不支持——边界记录） |
-| **R-M58-6** | 安全：导入内容过 `Redactor` 九条凭据正则（他牌文件可能含 secret）；时间用文件 mtime 兜底（vscdb/gemini 先例裁定口） |
+| **R-M58-6** | 安全：导入内容过 `Redactor` 十条凭据正则（他牌文件可能含 secret；ingest `redact_rules()` 实数十条——omlx-key/api-key/bearer/dsn-password/github-pat/slack-token/gitlab-pat/google-key/aws-akid/jwt，旧口径「九条」系漏计）；时间用文件 mtime 兜底（vscdb/gemini 先例裁定口） |
 
 **非目标**：反向清理（prune 删除源侧已删条目——watch 也没做，远期）；skill-md 反向解析（M55 产物 frontmatter 仅 name/description，缺元数据过多，v1 归 clinerules 拆条族）；复杂 YAML 全支持；MCP 面导入（REST-only，CLI 入口）。
 
