@@ -23,6 +23,8 @@ pub mod ldap;
 pub mod login;
 pub mod purge;
 pub mod ui;
+pub mod webhook_sched;
+pub mod webhooks;
 
 use std::path::PathBuf;
 use std::sync::Arc;

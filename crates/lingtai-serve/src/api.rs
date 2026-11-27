@@ -198,6 +198,9 @@ pub fn router() -> Router<Arc<AppState>> {
         // M52（spec §2）：反馈面子路由（/api/feedback + summary）——进 api
         // 子路由树，storage 头中间件与既有 /api/* 同覆盖
         .merge(crate::feedback::routes())
+        // M64（spec §3）：webhook 订阅管理面四路由（users 族管理门）——
+        // 同覆盖 storage 头
+        .merge(crate::webhooks::routes())
 }
 
 /// M4-B3 中间件本体（挂在 [`crate::build_router`] 的 api 子路由上）：
