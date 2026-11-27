@@ -49,15 +49,24 @@ pub(crate) enum DatasetFormat {
     LongMemEval,
 }
 
+impl DatasetFormat {
+    /// 报告溯源标签（`dataset.format` 键取值；M58 接线层消费，见
+    /// eval.rs 的 [`load_external_dataset`]）。
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            DatasetFormat::Lingtai => "lingtai",
+            DatasetFormat::Locomo => "locomo",
+            DatasetFormat::LongMemEval => "longmemeval",
+        }
+    }
+}
+
 /// （M58）三格式 schema 特征探测：顶键 `memories`→Lingtai / 顶键
 /// `samples`→Locomo（HF 包装形态）/ 顶层数组且首元素含 `question_type`
 /// （或必填的 `question_id`）→LongMemEval / 数组首元素含 `conversation`
 /// （或 `sample_id`）→Locomo——官方 locomo10.json 实测即顶层数组。
 /// 无特征命中→Invalid（文案列三格式与获取指引一句，数据源见 [`convert`]
 /// 模块头）。
-// bin crate 无对外库接口，Task 3（eval 接线 --dataset-format）落地前无
-// 生产调用方——allow 锚点同时保活整个调用树；接线后移除
-#[allow(dead_code)]
 pub(crate) fn detect_dataset_format(v: &serde_json::Value) -> Result<DatasetFormat> {
     if v.get("memories").is_some() {
         return Ok(DatasetFormat::Lingtai);
@@ -88,9 +97,6 @@ pub(crate) fn detect_dataset_format(v: &serde_json::Value) -> Result<DatasetForm
 /// locomo/longmemeval → [`convert`] 转换 + [`to_eval_dataset`] 终映射。
 /// 转换统计（跳过计数）在本层返回值中不外露——计数语义在转换器内部
 /// 不静默丢，报表面（stderr 汇总）归 eval 接线层裁量。
-// 同 detect_dataset_format：Task 3 接线前无生产调用方（allow 保活调用
-// 树），接线后移除
-#[allow(dead_code)]
 pub(crate) fn load_dataset_file(path: &Path, format: DatasetFormat) -> Result<Dataset> {
     match format {
         DatasetFormat::Lingtai => parse_dataset_file(path),
@@ -134,7 +140,9 @@ fn unwrap_samples_wrapper(raw: &str, path: &Path) -> Result<String> {
 /// 语料下标、subset 缺省 [`SUBSET_DEFAULT`]、type_ 沿外部装载既有口径
 /// 硬编码 "episodic"、title 恒 None——与 parse_dataset_file 的外部装载
 /// 同构）。守卫与装载严格性同口径（转换器构造性不变量之外的结构意外
-/// 不静默吞）：空 memories/queries、重复 memory id、悬空 gold → 报错。
+/// 不静默吞）：空 memories/queries、重复 memory id、悬空 gold、空 gold、
+/// 显式空白 subset → 报错（前二在入口整批拒，后四逐查询带下标定位——
+/// 与 parse_dataset_file 同构，防空 gold 的 recall 0 分母 NaN 病理路径）。
 fn to_eval_dataset(out: OutDataset) -> Result<Dataset> {
     if out.memories.is_empty() {
         bail!("转换产物 memories 为空——检查输入是否为对应基准的原始 JSON");
@@ -156,7 +164,16 @@ fn to_eval_dataset(out: OutDataset) -> Result<Dataset> {
     }
     // 查询先行（借用 index_of 与 memories 的不可变引用），再消费 memories
     let mut cases = Vec::with_capacity(queries.len());
-    for q in &queries {
+    for (i, q) in queries.iter().enumerate() {
+        // 空 gold 拒绝（parse_dataset_file 同构守卫——recall 分母 0 会
+        // NaN 毒化均值；转换器构造性保证非空，此处防病理直调路径）
+        if q.gold.is_empty() {
+            bail!("转换产物 queries[{i}].gold 为空（无 gold 的查询对 recall/MRR 无意义）");
+        }
+        // 显式空白 subset 拒绝（同构守卫；缺省 None → SUBSET_DEFAULT 哨兵）
+        if q.subset.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            bail!("转换产物 queries[{i}].subset 显式给出时不得为空白");
+        }
         let mut idxs = Vec::with_capacity(q.gold.len());
         for id in &q.gold {
             let Some(&idx) = index_of.get(id.as_str()) else {
@@ -643,6 +660,21 @@ mod tests {
         assert!(
             to_eval_dataset(ds(vec![mem()], vec![query(vec!["nope".to_string()])])).is_err(),
             "悬空 gold 应拒绝"
+        );
+        // 空 gold（M58 T3 顺手项：parse_dataset_file 同构守卫——recall 分母
+        // 0 的 NaN 病理路径）
+        assert!(
+            to_eval_dataset(ds(vec![mem()], vec![query(vec![])])).is_err(),
+            "空 gold 应拒绝"
+        );
+        // 显式空白 subset（同构守卫；缺省 None → SUBSET_DEFAULT 哨兵）
+        let blank_subset = OutQuery {
+            subset: Some("  ".to_string()),
+            ..query(vec!["m1".to_string()])
+        };
+        assert!(
+            to_eval_dataset(ds(vec![mem()], vec![blank_subset])).is_err(),
+            "显式空白 subset 应拒绝"
         );
     }
 

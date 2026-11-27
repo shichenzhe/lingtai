@@ -192,6 +192,21 @@ pub enum Command {
         /// 同给报错，都不给走缺省 synth 套件）
         #[arg(long)]
         dataset_file: Option<PathBuf>,
+        /// 外部数据集装载格式（M58：auto|lingtai|locomo|longmemeval，
+        /// 缺省 auto——读文件特征探测，对既有 lingtai wire 文件行为零
+        /// 漂移；显式三值跳过探测直接按指定格式装载，与文件实况不符时
+        /// 由转换失败路径报错带指引）；格式属 dataset-file 面语义：须与
+        /// --dataset-file 同给（requires），并与 --suite 显式互斥（沿
+        /// --dataset-file 的冲突关系——requires 单挂会被 clap 的冲突豁免
+        /// 静默放过 --suite 组合，故双挂）
+        #[arg(
+            long,
+            value_enum,
+            default_value = "auto",
+            requires = "dataset_file",
+            conflicts_with = "suite"
+        )]
+        dataset_format: EvalDatasetFormat,
         /// 逗号分隔的 k 列表（recall@k 逐 k 分列）
         #[arg(long, value_delimiter = ',', default_value = "5,20")]
         k: Vec<usize>,
@@ -339,6 +354,45 @@ pub enum InstallTarget {
     /// Cursor：MCP（~/.cursor/mcp.json）
     #[value(name = "cursor")]
     Cursor,
+}
+
+/// eval 的外部数据集装载格式（M58 `--dataset-format`）：auto = 读文件
+/// 特征探测（缺省）；三确定值跳过探测直接装载。Auto 无库侧对应（探测
+/// 产物才是格式本态）——[`From`] 只覆盖三确定值，调用点先判 Auto 走
+/// 探测分支再转换（见 commands/eval.rs 的 [`load_external_dataset`]）。
+#[derive(Debug, clap::ValueEnum, Clone, Copy, PartialEq, Eq)]
+pub enum EvalDatasetFormat {
+    /// 自动探测：lingtai=顶键 memories / locomo=顶键 samples 或样本数组 /
+    /// longmemeval=数组含 question_type|question_id
+    #[value(name = "auto")]
+    Auto,
+    /// 既有 lingtai wire schema（{"memories":[…],"queries":[…]}）
+    #[value(name = "lingtai")]
+    Lingtai,
+    /// snap-research locomo10.json（顶层数组或 {"samples":[…]} 包装）
+    #[value(name = "locomo")]
+    Locomo,
+    /// HF xiaowu0162/longmemeval-cleaned（顶层实例数组）
+    #[value(name = "longmemeval")]
+    LongMemEval,
+}
+
+impl From<EvalDatasetFormat> for crate::cli::commands::eval_datasets::DatasetFormat {
+    /// 三确定值 → 库侧装载格式；Auto 无对应（探测是过程不是本态）——
+    /// 到达即调用方契约违反（调用点须先判 Auto），显式 panic 带指引
+    /// 而非静默映射任一格式。
+    fn from(f: EvalDatasetFormat) -> Self {
+        match f {
+            EvalDatasetFormat::Lingtai => Self::Lingtai,
+            EvalDatasetFormat::Locomo => Self::Locomo,
+            EvalDatasetFormat::LongMemEval => Self::LongMemEval,
+            EvalDatasetFormat::Auto => {
+                unreachable!(
+                    "Auto 在调用点先判探测分支（load_external_dataset），不应进入 From 转换"
+                )
+            }
+        }
+    }
 }
 
 impl From<LogLevel> for tracing::Level {
@@ -627,6 +681,7 @@ mod tests {
             Command::Eval {
                 suite,
                 dataset_file,
+                dataset_format,
                 k,
                 embedding_url,
                 embedding_model,
@@ -643,6 +698,8 @@ mod tests {
             } => {
                 assert_eq!(suite, "synth-zh-100");
                 assert_eq!(dataset_file, None);
+                // M58：--dataset-format 缺省 auto（不传 = 探测路径零漂移）
+                assert_eq!(dataset_format, EvalDatasetFormat::Auto);
                 assert_eq!(k, vec![5, 20]);
                 assert_eq!(embedding_url, None);
                 assert_eq!(embedding_model, None);
@@ -694,6 +751,7 @@ mod tests {
             Command::Eval {
                 suite,
                 dataset_file,
+                dataset_format: _, // M58 显式解析面归 eval_dataset_format_flag_parses_and_requires_dataset_file
                 k,
                 embedding_url,
                 embedding_model,
