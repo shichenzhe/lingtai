@@ -7,7 +7,7 @@
 ## 1. 检索质量评测（`lingtai eval`）
 
 - 自起**临时 serve**（tempdir + 随机端口 + 子进程，退出全清）跑确定性数据集 `synth-zh-100`（seed 固定）：词法簇（共享关键词）+ 改写簇（同义表述、词法零重叠），配比 **词法:改写 = 3:2**，跨 scope 播种。指标：recall@k（--k）与 MRR，**分列词法/改写子集**——改写子集差值 = 混合增益；纯 BM25 态改写子集 recall≈0 是框架自检。
-- **外部基准**：`--dataset-file <path>`（与 `--suite` 互斥）加载单 JSON 数据集 `{memories, queries}`——确定性校验（重复 id / 悬空 gold / 空 gold / 坏 JSON 带定位报错）；报告 additive `dataset` 溯源块；scope-prefix sanity 拆信号（外部集探针零命中报 n/a 不误报）。转换脚本 = `cargo run -p lingtai-cli --example convert_bench`（LOCOMO/LongMemEval → loader schema，单测经 `cargo test -p lingtai-cli --examples` 进门）。
+- **外部基准**：`--dataset-file <path>`（与 `--suite` 互斥）加载单 JSON 数据集 `{memories, queries}`——确定性校验（重复 id / 悬空 gold / 空 gold / 坏 JSON 带定位报错）；报告 additive `dataset` 溯源块；scope-prefix sanity 拆信号（外部集探针零命中报 n/a 不误报）。转换脚本 = `cargo run -p lingtai-cli --example convert_bench`（LOCOMO/LongMemEval → loader schema；M58 起转换逻辑提库至 crate 内模块 `src/cli/commands/eval_datasets.rs`，example 退化为薄壳，单测随 `cargo test -p lingtai-cli` 常规进门——不再有 `--examples` 特例）。
 - 注入面：`--embedding-url/--embedding-model`、`LINGTAI_EVAL_EXTRA_TOML` 注入任意配置段（A/B 权重/rrf_k/type_weights 的官方途径）、`--json` 机读、`--seed/--adopt`。
 - **执行效率**：①`--data-dir <PATH>` 预热库跨臂复用（目录含 `eval-seed-map.json` 语料指纹；双守卫明确报错；**铁律：多臂每臂 `cp -r` 副本**——检索命中触 `touch_accessed` 回写，共路径互污 recency 底账）②`--warmup-secs <N>` 图边集收敛等待（8 样本轮询 `/api/graph`，连续两间隔三读数持平 = converged；配 `[llm.chat]` 让 link pass 产边后才有意义）③播种/异质化并发 8，**打分保持串行**——recency 回写时序是跨臂可比性前提。LLM 臂提速另见 `[llm.chat] enable_thinking`。
 - **QA-judge**：`--qa-judge` 在检索打分之上加 LLM-as-judge 读数（业界 Mem0/Zep QA 口径）——每查询检索 top-5 命中作上下文 → chat 生成简答 → judge 严格 0/1（非法输出按 0 计 + `judge_parse_fail` 计数不剔分母）→ 报告 additive `qa_judge{score,n,judge_parse_fail,judge_model}` 块（旗标关 = 键不出现）。QA 链嵌在逐查询循环内串行执行；两类查询不进 QA 分母——HTTP 400 语法类 skip 与缺 answer。数据集 queries 可带 `answer`（参考答案）；chat 配置与 serve 同源（eval 进程内解析 `LINGTAI_EVAL_EXTRA_TOML` 的 `[llm.chat]` 段）。**同模型局限**：生成器与 judge 共用同一端点（自评偏差已知，`judge_model` 键留溯源）。
@@ -15,6 +15,14 @@
 - 这是检索校准缺省与后续调参的实证基座（读数口径与日期标注如上；历史全量实测读数台账见 `.superpowers/sdd/` 账本与 `docs/specs/` 主 spec §12——过程产出记录）。
 - **检索图路 A/B 判负（2026-11-25）**：v4 devlog 冻结库（1342 记忆、8565 link 边、混合形态带嵌入、219 条 LLM 派生查询）上 `graph_weight=0.1` 与 `0.3` 均**劣于关闭**：MRR 0.8531→0.6880/0.6888（-19.4%）、r@5 0.9725→0.9450——与权重无关 = 第三路 RRF 本身污染排序（link 边是「同主题」弱共识非「同 gold」等价；其联想价值已被基线 r@20 召回并集 0.99 覆盖）。与 A 组召回窗扩大判负同失败模式（弱共识挤强命中）。检索图路同日**移除**；graph_hits 块刻意在排序之外消费图——正是本判负的设计教训。伴随记档两坑：图路只在完整混合形态生效（纯 BM25 降级路在图路段之前 early-return）；devqa 数据集跨库再生复用须核对 corpus∩library id 重叠（`--resume` 再消化会整体换 ULID）。
 - **实体图谱 QA 对照（上图路判负的反向读数）**：同一 `--qa-judge` 口径，devqa 数据集两臂（218 条查询；实体库 2978 实体 / 2695 关系）——对照臂（检索 top-5 正文作上下文）0.5275 vs 图谱臂（同 hits + `graph_hits` 三元组文本进上下文）0.5596——**+3.2pp（相对 +6.1%）**；`graph_hits` 覆盖 211/218 条（96.3%）。两读数并置：检索图路（已废止）把图放进排序（RRF 第三路）测得 -19.4% MRR；实体图谱把图放在排序之外（独立上下文块）QA 测得 +3.2pp——「图的价值在排序外消费」。统计诚实：n=218，点估计为正不构成强显著（+7 题 ≈ 0.94σ）；生成与判分同模型（上文同模型局限）；强化路径（多 seed / 异模型 judge / 分 subset 归因）待做。
+
+### 1.1 公共基准口径（LoCoMo / LongMemEval 直读，M58）
+
+- **直读接线**：`--dataset-file <官方JSON>` + `--dataset-format auto|lingtai|locomo|longmemeval`（缺省 auto 按 schema 特征探测：lingtai = 顶键 `memories` / locomo = 顶键 `samples`〔HF 包装形态〕或顶层数组元素含 `conversation` / longmemeval = 数组元素含 `question_type`〔或 `question_id`〕；无特征命中报错并附三格式与获取指引——显式指定跳过探测）。既有 lingtai 格式零漂移（auto 命中或显式 `lingtai` 即走原 parse_dataset_file 全套校验）。LongMemEval 的 `answer` 补格透传（QA judge 链的参考答案锚；无 answer 题不跳过如实计——gold 缺失才是跳过因）。报告 additive 键：`dataset.format`（"lingtai"/"locomo"/"longmemeval"）、`qa_judge.judge_form`（恒 `"strict_0_1"`）、`qa_judge.token_usage`（answerer 逐题累计 prompt/completion——judge 判分不计量）。
+- **获取指引（数据集不内置不下载——缺省路径零网络全本地确定性铁则；许可证使用前自查）**：LoCoMo（ACL 2024）= github.com/snap-research/locomo 的 `data/locomo10.json`；LongMemEval（ICLR 2025）= HF `xiaowu0162/longmemeval-cleaned`（oracle/s/m 三变体，建议 `longmemeval_oracle.json` 起步）；HF 直连不可达设 `HF_ENDPOINT=https://hf-mirror.com` 走镜像。许可证**均未核实**（LoCoMo 疑 CC BY-NC、LongMemEval 疑 CC BY 4.0）——使用前自行核查官方仓库/数据卡，本仓不分发不背书。
+- **运行样例**：`lingtai eval --dataset-file locomo10.json --k 5,20 --json --embedding-url <url> --embedding-model bge-m3`；QA 面沿既有旗标与注入（`--qa-judge`〔+细化旗标〕+ `LINGTAI_EVAL_EXTRA_TOML` 注入 `[llm.chat]` 段——参考答案判分锚即上文 answer 补格）。
+- **judge 口径声明（跨系统数字不可直接比）**：灵台 QA judge 是严格 0/1（报告 `qa_judge.judge_form: "strict_0_1"` 键自证）；Mem0 memory-benchmarks 是数值分 ≥0.5 计对——两口径数字**不可直接比**。QA 上下文窗灵台 top-5 vs Mem0 top-200：扩窗负收益已本仓 A 组实验实证（弱共识挤强命中）——窗宽差异是实测裁定非缺陷。
+- **天花板披露（如实）**：bge-m3 下 r@20 ≈ 0.716 是检索面硬上限（A 组实证 gold 双路 top-100 都进不了——见 architecture.md §12 远期候选「更强嵌入模型」），公共基准 answer 准确率被此封顶；嵌入模型选型是 GAP-9 第二步（本质路径——M58 runner 已落地，读数直接联动选型）。
 
 ## 2. 全量测试口径
 

@@ -95,6 +95,15 @@
 //! 裁定授权，缺省报告回到 M37 前形态）；收集链不动（恒收集），构造门按
 //! 旗标置 Some/None + skip_serializing_if；单独给 --qa-per-query 而无
 //! --qa-judge = 明确报错（R-M38-2：per_query 语义依赖 QA 链）。
+//!
+//! M58（公共基准直读接线，GAP-9）：`--dataset-format
+//! auto|lingtai|locomo|longmemeval`（缺省 auto——读文件特征探测，对既有
+//! lingtai wire 文件行为零漂移；探测/转换在 [`eval_datasets`]，装载分派
+//! 见 [`load_external_dataset`]）；报告 additive 键 `dataset.format`
+//!（suite 路径键不出现）。QA 链 answerer 生成切
+//! `complete_with_usage`——usage 逐题累计进 `qa_judge.token_usage`
+//!（judge 判分沿 complete 不计量）+ `qa_judge.judge_form`（恒
+//! "strict_0_1"）；无 QA 旗标的报告逐字节不变（skip_serializing_if）。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -104,6 +113,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use lingtai_core::tpointer::{owner_of_scope, rfc3339_date_face};
 use lingtai_mcp::{AddMemoryRequest, MemoryBackend, MemoryDto, RestBackend, SearchError};
 
+use super::eval_datasets;
+use crate::cli::args::EvalDatasetFormat;
 use crate::output::formatter::format_table;
 
 /// 跨 scope 播种槽（personal/team 混合，成员全局四槽轮转——保证每簇
@@ -163,7 +174,9 @@ Output nothing else - no explanation, no punctuation.";
 /// 的 subset 字段缺省 [`SUBSET_DEFAULT`]（单子集）。
 const SUBSET_LEXICAL: &str = "lexical";
 const SUBSET_PARAPHRASE: &str = "paraphrase";
-const SUBSET_DEFAULT: &str = "all";
+/// M58 起开 `pub(crate)`：eval_datasets 终映射的 subset 缺省与装载器
+/// 共用同一哨兵（单一定义点，语义零改动）。
+pub(crate) const SUBSET_DEFAULT: &str = "all";
 
 /// 词法簇独占关键词池（≥ suite 上限 1000 所需簇数；耗尽后带序号后缀保唯一）。
 const LEX_TOPICS: &[&str] = &[
@@ -258,11 +271,12 @@ const FILLERS: &[&str] = &[
 /// eval 子命令入口：数据集来源二选一（--dataset-file 外部文件 / 缺省
 /// synth 套件；clap 已保证互斥与缺省零漂移）→ 校验参数 → 自建 tokio
 /// Runtime 跑 [`run_eval`] → 表格 / JSON 输出（stdout 数据通道）。
-/// 平参签名与 main.rs 的 clap 变体解构一一对应（14 参，见 allow）。
+/// 平参签名与 main.rs 的 clap 变体解构一一对应（16 参，见 allow）。
 #[allow(clippy::too_many_arguments)]
 pub fn execute(
     suite: String,
     dataset_file: Option<PathBuf>,
+    dataset_format: EvalDatasetFormat,
     ks: Vec<usize>,
     embedding_url: Option<String>,
     embedding_model: Option<String>,
@@ -286,14 +300,20 @@ pub fn execute(
     // --dataset-file 时跳过 gen_dataset（suite 定为 clap 缺省值，不解析）；
     // 都不给 → suite 缺省 synth-zh-100，与 M11 行为零漂移。报告溯源：
     // synth → suite 名 + seed；外部 → dataset.source = 路径、suite 置
-    // "external"、seed 置 0（见 ReportOrigin）
+    // "external"、seed 置 0（见 ReportOrigin）。M58 --dataset-format：
+    // 装载走 [`load_external_dataset`] 分派（auto 探测 / 显式直载），
+    // 格式串随 origin 进报告 dataset.format
     let (dataset, origin) = match &dataset_file {
-        Some(path) => (
-            parse_dataset_file(path)?,
-            ReportOrigin::External {
-                path: path.display().to_string(),
-            },
-        ),
+        Some(path) => {
+            let (ds, format) = load_external_dataset(path, dataset_format)?;
+            (
+                ds,
+                ReportOrigin::External {
+                    path: path.display().to_string(),
+                    format: Some(format),
+                },
+            )
+        }
         None => {
             let n = parse_suite(&suite)?;
             (
@@ -413,39 +433,41 @@ impl Rng {
 /// 待播种记忆（gold 关系经各查询 `gold` 的下标保持）。type_ 固定字面量：
 /// synth 生成器给 semantic/episodic；外部数据集恒 episodic（NewMemory 对
 /// 其无 ≥10 字符下限——外部短正文不因选型误伤，且评测查询不带 type
-/// 过滤，type 对指标惰性）。
+/// 过滤，type 对指标惰性）。M58：可见性开 `pub(crate)` 供 eval_datasets
+/// 终映射构造（字段语义零改动）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct MemSeed {
-    type_: &'static str,
-    title: Option<String>,
-    body: String,
+pub(crate) struct MemSeed {
+    pub(crate) type_: &'static str,
+    pub(crate) title: Option<String>,
+    pub(crate) body: String,
     /// 标签（synth 恒空；外部数据集透传 "tags?" 字段，缺省空）
-    tags: Vec<String>,
+    pub(crate) tags: Vec<String>,
 }
 
 /// 一条评测查询（gold = 语料下标集；synth 路径由生成器构造——
 /// R-M11-5，外部数据集由 loader 从 memory id 映射）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CaseSeed {
-    query: String,
+pub(crate) struct CaseSeed {
+    pub(crate) query: String,
     /// 子集名：synth 恒 [`SUBSET_LEXICAL`]/[`SUBSET_PARAPHRASE`]；外部
     /// 数据集取 "subset?" 字段（缺省 [`SUBSET_DEFAULT`]）。
-    subset: String,
-    gold: Vec<usize>,
+    pub(crate) subset: String,
+    pub(crate) gold: Vec<usize>,
     /// 参考答案（M29 --qa-judge 判分锚）：外部数据集 "answer?" 字段
     /// 透传（convert_bench 已产，整数形态归一为字符串）；synth 恒 None
     /// （有效 answer 为 0 → 旗标开整体报错；外部部分缺失 → 按查询
     /// skip，见 [`qa_answer_of`]）。
-    answer: Option<String>,
+    pub(crate) answer: Option<String>,
 }
 
 /// 数据集：语料 + 查询（synth 同 `(n, seed)` 逐字节确定；外部数据集同
 /// 文件逐字节确定——加载即校验，非法数据不进管线）。`pub(crate)` 仅为
-/// 匹配 [`parse_dataset_file`] 的可见性（字段仍私有，仅 eval 模块内构造）。
+/// 匹配 [`parse_dataset_file`] 的可见性；M58 起字段一并开 `pub(crate)`
+/// （eval_datasets 终映射构造——字段语义零改动）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Dataset {
-    memories: Vec<MemSeed>,
-    cases: Vec<CaseSeed>,
+    pub(crate) memories: Vec<MemSeed>,
+    pub(crate) cases: Vec<CaseSeed>,
 }
 
 /// 报告的数据集来源回填（M19 正式化）：synth → suite 名 + seed（既有
@@ -454,8 +476,17 @@ pub(crate) struct Dataset {
 /// 不是套件）、`seed` 置 0（外部文件逐字节确定，不适用 seed）。
 /// `--json` 既有键全保留（suite/seed 位置不动，仅外部路径取值收编）。
 enum ReportOrigin {
-    Synth { suite: String, seed: u64 },
-    External { path: String },
+    Synth {
+        suite: String,
+        seed: u64,
+    },
+    /// format（M58 `--dataset-format` / auto 探测产物）：装载格式串 →
+    /// 报告 `dataset.format` 溯源键；Option 仅为测试直调路径留缺省面
+    /// （None → 键不出现，与既有断言零漂移）。
+    External {
+        path: String,
+        format: Option<String>,
+    },
 }
 
 /// 数据集中实际出现的子集名（首见序去重——同数据集恒同列表，确定
@@ -741,6 +772,28 @@ pub(crate) fn parse_dataset_file(path: &Path) -> Result<Dataset> {
     Ok(Dataset { memories, cases })
 }
 
+/// M58 `--dataset-format` 装载分派（纯函数，供测试直锁）：Auto = 读文件
+/// 为 serde_json::Value → [`eval_datasets::detect_dataset_format`] 按特征
+/// 探测 → 按探测产物装载；显式格式直接装载（与文件实况不符时由转换器
+/// 解析失败路径确定性报错——文案自带数据源指引）。返回 `(Dataset,
+/// 格式串)`——格式串（"lingtai"/"locomo"/"longmemeval"）进报告
+/// `dataset.format` 溯源键。探测与装载各读一次文件（小文件面，保
+/// detect/load 单一职责零改动）。
+fn load_external_dataset(path: &Path, format: EvalDatasetFormat) -> Result<(Dataset, String)> {
+    let fmt = match format {
+        EvalDatasetFormat::Auto => {
+            let raw = std::fs::read_to_string(path)
+                .with_context(|| format!("读取数据集文件失败：{}", path.display()))?;
+            let v: serde_json::Value = serde_json::from_str(&raw)
+                .with_context(|| format!("解析数据集文件失败（{}）", path.display()))?;
+            eval_datasets::detect_dataset_format(&v)?
+        }
+        f => f.into(),
+    };
+    let label = fmt.as_str().to_string();
+    Ok((eval_datasets::load_dataset_file(path, fmt)?, label))
+}
+
 // ---- 指标（recall@k / MRR，两子集分列） ----
 
 /// 单 k 的 recall 值（JSON 形状 {"k": 5, "recall": 1.0}）。
@@ -842,6 +895,12 @@ struct EvalReport {
 #[derive(Debug, serde::Serialize)]
 struct DatasetInfo {
     source: String,
+    /// 装载格式（M58 `--dataset-format` / auto 探测产物）："lingtai" /
+    /// "locomo" / "longmemeval"——dataset-file 路径恒有值；suite 路径无
+    /// 文件语义 → None 键不出现（skip 缺省；由 run 层按 ReportOrigin
+    /// 回填，eval_body 本身无格式上下文恒置 None）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<String>,
     memories: usize,
     queries: usize,
     subsets: Vec<String>,
@@ -891,6 +950,25 @@ struct QaJudgeMetrics {
     /// 旗标关 = [`Option::is_none`] → 键不出现（报告逐字节零漂移）。
     #[serde(skip_serializing_if = "Option::is_none")]
     bootstrap_context: Option<bool>,
+    /// M58 判分形态溯源：恒 "strict_0_1"（judge 严格 0/1 打分口径——qa
+    /// 开即出；后续引入其他判分形态时在此区分）；qa 关 = 随 qa_judge 键
+    /// 整体缺席。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    judge_form: Option<&'static str>,
+    /// M58 answerer token 计量：生成调用（complete_with_usage）逐题累计
+    /// 的 usage——judge 的 8-token 判分调用沿 complete 不计量（口径对齐
+    /// Mem0 memory-benchmarks 的 answerer 生成 token 面）；qa 关 = 随
+    /// qa_judge 键整体缺席。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token_usage: Option<TokenUsage>,
+}
+
+/// M58 `qa_judge.token_usage` 块：answerer 生成调用的 usage 逐题累计
+/// （prompt/completion 两计数，u64）。
+#[derive(Debug, serde::Serialize, PartialEq)]
+struct TokenUsage {
+    prompt_tokens: u64,
+    completion_tokens: u64,
 }
 
 /// QA 子集读数（M33 `by_subset` 桶）：`score` = 桶内 judge 均值、
@@ -1485,6 +1563,10 @@ async fn eval_body(
     let mut qa_n = 0usize;
     let mut qa_fail = 0u32;
     let mut qa_no_answer = 0usize;
+    // M58：answerer 生成的 usage 逐题累计（complete_with_usage；judge 沿
+    // complete 不计量）——qa=None 时零累计不动（零漂移）
+    let mut qa_prompt_tokens = 0u64;
+    let mut qa_completion_tokens = 0u64;
     // M33（R-M33-5）：per-subset QA 分桶累计器（(sum, n)）——随 qa 恒出
     //（--qa-judge 开即 Some：分层是报告面 additive 键，base/rerank 臂无
     // 日期前缀也拿得到 cat2 对照；日期前缀才归 --qa-context-date 控）
@@ -1548,15 +1630,21 @@ async fn eval_body(
                     Vec::new()
                 };
                 let ctx = qa_context(window, chat.context_date, &dates);
-                let generated = chat
+                // M58 answerer 计量：生成切 complete_with_usage（judge 沿
+                // complete——8-token 判分不进计量口径）；usage 逐题累计进
+                // 报告 qa_judge.token_usage
+                let completion = chat
                     .client
-                    .complete(
+                    .complete_with_usage(
                         QA_SYSTEM_PROMPT,
                         &qa_gen_user(&ctx, &c.query),
                         QA_GEN_MAX_TOKENS,
                     )
                     .await
                     .with_context(|| format!("QA 生成失败（query {:?}）", c.query))?;
+                qa_prompt_tokens += completion.prompt_tokens;
+                qa_completion_tokens += completion.completion_tokens;
+                let generated = completion.content;
                 let verdict = chat
                     .client
                     .complete(
@@ -1704,6 +1792,9 @@ async fn eval_body(
         probe_hits,
         dataset: DatasetInfo {
             source: source.to_string(),
+            // M58：格式溯源由 run 层按 ReportOrigin 回填（本层无格式上下文；
+            // suite 与直调路径保持 None → 键不出现，缺省报告零漂移）
+            format: None,
             memories: dataset.memories.len(),
             queries: dataset.cases.len(),
             subsets: subset_names(dataset),
@@ -1740,6 +1831,14 @@ async fn eval_body(
                     .collect()
             }),
             bootstrap_context: chat.bootstrap_context.then_some(true),
+            // M58 两 additive 键：judge_form 恒 strict_0_1（qa 开即出——
+            // 判分形态溯源）；token_usage = answerer 生成累计（judge 判分
+            // 沿 complete 不计量）
+            judge_form: qa.map(|_| "strict_0_1"),
+            token_usage: qa.map(|_| TokenUsage {
+                prompt_tokens: qa_prompt_tokens,
+                completion_tokens: qa_completion_tokens,
+            }),
         }),
     })
 }
@@ -2099,7 +2198,7 @@ async fn run_eval_with_bin(
     };
     let source = match origin {
         ReportOrigin::Synth { .. } => "synth",
-        ReportOrigin::External { path } => path.as_str(),
+        ReportOrigin::External { path, .. } => path.as_str(),
     };
     let res = eval_body(
         &backend,
@@ -2125,6 +2224,11 @@ async fn run_eval_with_bin(
             report.suite = "external".to_string();
             report.seed = 0;
         }
+    }
+    // M58：dataset.format 溯源键回填（装载格式串；suite 路径 None 键不
+    // 出现）——与 suite/seed 同点的 ReportOrigin 回填面
+    if let ReportOrigin::External { format, .. } = origin {
+        report.dataset.format = format.clone();
     }
     Ok(report)
 }
@@ -2917,6 +3021,7 @@ mod tests {
                 &dataset,
                 &ReportOrigin::External {
                     path: label.clone(),
+                    format: None,
                 },
                 &[1, 3],
                 None,
@@ -3054,6 +3159,7 @@ mod tests {
                 &dataset,
                 &ReportOrigin::External {
                     path: p.display().to_string(),
+                    format: None,
                 },
                 &[1, 3],
                 None,
@@ -5365,6 +5471,7 @@ mod tests {
         let err = execute(
             "synth-zh-100".to_string(),
             None,
+            EvalDatasetFormat::Auto,
             vec![5, 20],
             None,
             None,
@@ -5389,5 +5496,384 @@ mod tests {
             msg.contains("per_query 是 QA 链逐查询分数"),
             "带原因指引：{msg}"
         );
+    }
+
+    // ---- M58 Task 3：--dataset-format 接线（装载分支 / 报告 additive 三键 / answerer 计量） ----
+
+    /// LOCOMO 官方数组形态最小样本（eval_datasets 测试同款口径缩样：
+    /// 1 会话 2 轮含 1 空白轮 → 1 memory；2 QA 分属 category 1/2 →
+    /// subset multi-hop / cat2；evidence 引用 D1:1；answer 透传）。
+    const M58_LOCOMO_MINI: &str = r#"[
+      {
+        "sample_id": "conv-m58",
+        "conversation": {
+          "session_1": [
+            {"speaker": "Janet", "dia_id": "D1:1", "text": "The stained glass lampshade sold."},
+            {"speaker": "Peter", "dia_id": "D1:2", "text": "   "}
+          ],
+          "session_1_date_time": "2:00 pm on 3 March, 2024"
+        },
+        "qa": [
+          {"question": "What sold?", "answer": "lampshade", "evidence": ["D1:1"], "category": 1},
+          {"question": "Who spoke first?", "answer": "Janet", "evidence": ["D1:1"], "category": 2}
+        ]
+      }
+    ]"#;
+
+    /// LongMemEval 最小样本（单实例：轮级 has_answer gold + M58 answer
+    /// 补格透传）。
+    const M58_LME_MINI: &str = r#"[
+      {
+        "question_id": "q_1",
+        "question_type": "multi-session",
+        "question": "What did I cook?",
+        "answer": "risotto",
+        "haystack_session_ids": [3],
+        "haystack_dates": ["2024-01-02"],
+        "haystack_sessions": [
+          [{"role": "user", "content": "I made mushroom risotto tonight.", "has_answer": true}]
+        ],
+        "answer_session_ids": []
+      }
+    ]"#;
+
+    /// 旗标解析（M58）：四值 ValueEnum；缺省 auto（不传 = 旧行为零漂移）；
+    /// 非法值 clap 拒绝；--dataset-format 须与 --dataset-file 同给（格式
+    /// 属 dataset-file 面语义——无文件单给即配置性错误）；--suite 互斥经
+    /// requires 传导（--dataset-file 与 --suite 的既有互斥不动）。
+    #[test]
+    fn eval_dataset_format_flag_parses_and_requires_dataset_file() {
+        use clap::Parser;
+
+        use crate::cli::args::{Cli, Command};
+        // 缺省 auto：--dataset-file 单给不传格式 = 探测路径
+        let cli =
+            Cli::try_parse_from(["lingtai", "eval", "--dataset-file", "/tmp/ds.json"]).unwrap();
+        match cli.command {
+            Command::Eval { dataset_format, .. } => {
+                assert_eq!(dataset_format, EvalDatasetFormat::Auto)
+            }
+            other => panic!("应解析为 Eval，实际 {other:?}"),
+        }
+        // 四值逐一解析
+        for (s, expect) in [
+            ("auto", EvalDatasetFormat::Auto),
+            ("lingtai", EvalDatasetFormat::Lingtai),
+            ("locomo", EvalDatasetFormat::Locomo),
+            ("longmemeval", EvalDatasetFormat::LongMemEval),
+        ] {
+            let cli = Cli::try_parse_from([
+                "lingtai",
+                "eval",
+                "--dataset-file",
+                "/tmp/ds.json",
+                "--dataset-format",
+                s,
+            ])
+            .unwrap();
+            match cli.command {
+                Command::Eval { dataset_format, .. } => {
+                    assert_eq!(dataset_format, expect, "--dataset-format {s}")
+                }
+                other => panic!("应解析为 Eval，实际 {other:?}"),
+            }
+        }
+        // 非法值 → clap 拒绝（ValueEnum 列举合法值）
+        assert!(
+            Cli::try_parse_from([
+                "lingtai",
+                "eval",
+                "--dataset-file",
+                "/tmp/ds.json",
+                "--dataset-format",
+                "mystery"
+            ])
+            .is_err()
+        );
+        // 无 --dataset-file 单给 --dataset-format → 报错
+        assert!(Cli::try_parse_from(["lingtai", "eval", "--dataset-format", "locomo"]).is_err());
+        // 与 --suite 同给（无文件）→ 同样报错（requires 未满足）
+        assert!(
+            Cli::try_parse_from([
+                "lingtai",
+                "eval",
+                "--suite",
+                "synth-zh-10",
+                "--dataset-format",
+                "locomo"
+            ])
+            .is_err()
+        );
+    }
+
+    /// 断言 1：--dataset-format lingtai 与缺省 auto 对同一 lingtai 文件等价
+    /// ——显式 = load_dataset_file(Lingtai) 委托 parse_dataset_file 原路径；
+    /// auto = 探测顶键 memories 命中后同路。既有 dataset_file 测试不改照绿
+    /// 是另一半零漂移证据。
+    #[test]
+    fn dataset_format_lingtai_explicit_equals_auto_equals_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = fixture(&dir, "lingtai.json", BENCH_DATASET_FIXTURE);
+        let legacy = parse_dataset_file(&p).unwrap();
+        let (via_auto, fmt_auto) = load_external_dataset(&p, EvalDatasetFormat::Auto).unwrap();
+        let (via_explicit, fmt_explicit) =
+            load_external_dataset(&p, EvalDatasetFormat::Lingtai).unwrap();
+        assert_eq!(via_auto, legacy, "auto 探测命中 lingtai → 同结果");
+        assert_eq!(via_explicit, legacy, "显式 lingtai → 同结果（零漂移）");
+        assert_eq!(fmt_auto, "lingtai");
+        assert_eq!(fmt_explicit, "lingtai");
+    }
+
+    /// 断言 3：auto 探测（不传 format）命中 locomo / longmemeval——官方
+    /// 数组特征识别 + 装载产物形态（查询数 / gold 折算 / subset / answer）。
+    #[test]
+    fn dataset_format_auto_detects_locomo_and_longmemeval() {
+        let dir = tempfile::tempdir().unwrap();
+        let p_loc = fixture(&dir, "locomo.json", M58_LOCOMO_MINI);
+        let (ds_loc, fmt_loc) = load_external_dataset(&p_loc, EvalDatasetFormat::Auto).unwrap();
+        assert_eq!(fmt_loc, "locomo");
+        // 空白轮剔除：2 轮中 1 轮空白 → 1 memory
+        assert_eq!(ds_loc.memories.len(), 1);
+        assert_eq!(ds_loc.cases.len(), 2);
+        assert_eq!(ds_loc.cases[0].gold, vec![0], "evidence D1:1 → 语料下标 0");
+        assert_eq!(ds_loc.cases[0].subset, "multi-hop");
+        assert_eq!(ds_loc.cases[1].subset, "cat2");
+        assert_eq!(ds_loc.cases[0].answer.as_deref(), Some("lampshade"));
+
+        let p_lme = fixture(&dir, "lme.json", M58_LME_MINI);
+        let (ds_lme, fmt_lme) = load_external_dataset(&p_lme, EvalDatasetFormat::Auto).unwrap();
+        assert_eq!(fmt_lme, "longmemeval");
+        assert_eq!(ds_lme.memories.len(), 1);
+        assert_eq!(ds_lme.cases.len(), 1);
+        // 轮级 has_answer → gold 恰该轮；answer 补格透传
+        assert_eq!(ds_lme.cases[0].gold, vec![0]);
+        assert_eq!(ds_lme.cases[0].answer.as_deref(), Some("risotto"));
+        assert_eq!(ds_lme.cases[0].subset, "multi-session");
+    }
+
+    /// 断言 7：显式格式与文件实况不符（lingtai 文件传 locomo）→ 报错含
+    /// 指引（convert 解析失败路径的文案兜底——数据源指引在转换器文案里）。
+    #[test]
+    fn dataset_format_explicit_mismatch_errors_with_guidance() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = fixture(&dir, "lingtai.json", BENCH_DATASET_FIXTURE);
+        let err = load_external_dataset(&p, EvalDatasetFormat::Locomo).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("LOCOMO"), "转换器语境化报错：{msg}");
+        assert!(msg.contains("数据源"), "带数据源指引：{msg}");
+    }
+
+    /// 断言 2：--dataset-format locomo 小样本 → 报告 dataset.format ==
+    /// "locomo" + 查询数 / gold 断言（沿 Task 2 测试同款小样本口径）。
+    /// e2e：装载 → 临时 serve 播种打分全流程 → 溯源键落地。
+    #[test]
+    fn locomo_dataset_reports_format_key_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = fixture(&dir, "locomo.json", M58_LOCOMO_MINI);
+        let (dataset, fmt) = load_external_dataset(&p, EvalDatasetFormat::Locomo).unwrap();
+        assert_eq!(fmt, "locomo");
+        assert_eq!(
+            dataset
+                .cases
+                .iter()
+                .map(|c| c.gold.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![0], vec![0]]
+        );
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let report = rt
+            .block_on(run_eval_with_bin(
+                &cli_exe(),
+                &dataset,
+                &ReportOrigin::External {
+                    path: p.display().to_string(),
+                    format: Some(fmt.clone()),
+                },
+                &[5],
+                None,
+                0,
+                None,
+                0,
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(report.dataset.format.as_deref(), Some("locomo"));
+        assert_eq!(report.dataset.memories, 1, "空白轮剔除后 1 条语料");
+        assert_eq!(report.dataset.queries, 2);
+        assert_eq!(
+            report.dataset.subsets,
+            vec!["multi-hop".to_string(), "cat2".to_string()],
+            "category 1/2 → subset 名（首见序）"
+        );
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(
+            json.contains("\"format\":\"locomo\""),
+            "dataset.format 键在场：{json}"
+        );
+    }
+
+    /// 断言 4（dataset-file 半）：lingtai 文件 → format == "lingtai"。
+    /// suite 半（键不出现）由 m58_report_additive_keys_absent_without_flags 锁。
+    #[test]
+    fn lingtai_dataset_reports_format_key_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = fixture(&dir, "bench-fixture.json", BENCH_DATASET_FIXTURE);
+        let dataset = parse_dataset_file(&p).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let report = rt
+            .block_on(run_eval_with_bin(
+                &cli_exe(),
+                &dataset,
+                &ReportOrigin::External {
+                    path: p.display().to_string(),
+                    format: Some("lingtai".to_string()),
+                },
+                &[3],
+                None,
+                0,
+                None,
+                0,
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(report.dataset.format.as_deref(), Some("lingtai"));
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(
+            json.contains("\"format\":\"lingtai\""),
+            "dataset.format 键在场：{json}"
+        );
+    }
+
+    /// 断言 4（suite 半）+ 断言 5（无 QA 半）：无 --dataset-file（synth
+    /// 路径）且无 QA 旗标 → 报告 JSON 无 format / qa_judge / token_usage /
+    /// judge_form 键——缺省报告逐字节不变（skip_serializing_if 铁则，
+    /// qa_judge_flag_off_report_json_has_no_key 锁的 M58 延续面）。
+    #[test]
+    fn m58_report_additive_keys_absent_without_flags() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_with_answers(4);
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 0).await;
+            let report = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(report.dataset.format.is_none(), "suite 路径无格式语义");
+            let json = serde_json::to_string(&report).unwrap();
+            assert!(!json.contains("\"format\""), "format 键不出现：{json}");
+            assert!(!json.contains("qa_judge"), "qa_judge 键不出现：{json}");
+            assert!(
+                !json.contains("token_usage"),
+                "token_usage 键不出现：{json}"
+            );
+            assert!(!json.contains("judge_form"), "judge_form 键不出现：{json}");
+        });
+    }
+
+    /// QA 计量 mock（M58）：mount_chat_qa 的 usage 携带形态——生成与 judge
+    /// 响应各带固定 usage；judge 响应带 usage 但判分调用沿 complete 不读
+    /// （反证「judge 不计量」：若误计会污染累计值）。
+    async fn mount_chat_qa_with_usage(
+        server: &MockServer,
+        gen_out: &str,
+        judge_out: &str,
+        gen_usage: (u64, u64),
+        judge_usage: (u64, u64),
+    ) {
+        let gen_out = gen_out.to_string();
+        let judge_out = judge_out.to_string();
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |req: &MockRequest| {
+                let v: serde_json::Value = req.body_json().unwrap_or(serde_json::Value::Null);
+                let system = v["messages"][0]["content"].as_str().unwrap_or("");
+                let (out, usage) = if system == QA_SYSTEM_PROMPT {
+                    (gen_out.clone(), gen_usage)
+                } else if system == JUDGE_SYSTEM_PROMPT {
+                    (judge_out.clone(), judge_usage)
+                } else {
+                    return ResponseTemplate::new(400).set_body_string("unexpected system prompt");
+                };
+                let (pt, ct) = usage;
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": out}}],
+                    "usage": {"prompt_tokens": pt, "completion_tokens": ct}
+                }))
+            })
+            .mount(server)
+            .await;
+    }
+
+    /// 断言 5（--qa-judge 半）+ 断言 6：--qa-judge → token_usage 在场且与
+    /// mock 记的 usage 累计一致（2 查询 × 生成 usage (11,4) = (22,8)；judge
+    /// 响应虽带 (2,1) 但判分不计量——若误计会得 (26,10)）；judge_form 恒
+    /// "strict_0_1"。
+    #[test]
+    fn qa_judge_token_usage_accumulates_and_judge_form_constant() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_with_answers(4); // 2 查询
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 0).await;
+            mount_chat_qa_with_usage(&server, "ans", "1", (11, 4), (2, 1)).await;
+            let report = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                None,
+                Some(&qa_chat(&server)),
+            )
+            .await
+            .unwrap();
+            let q = report.qa_judge.as_ref().expect("qa_judge 块应在");
+            assert_eq!(q.n, 2, "两查询都进 QA 链");
+            assert_eq!(
+                q.token_usage.as_ref(),
+                Some(&TokenUsage {
+                    prompt_tokens: 22,
+                    completion_tokens: 8
+                }),
+                "生成 usage 逐题累计（2 × (11,4)）；judge 的 (2,1) 不计：{q:?}"
+            );
+            assert_eq!(q.judge_form, Some("strict_0_1"));
+            let json = serde_json::to_string(&report).unwrap();
+            assert!(json.contains("\"token_usage\""), "token_usage 键在：{json}");
+            assert!(
+                json.contains("\"judge_form\":\"strict_0_1\""),
+                "judge_form 键恒 strict_0_1：{json}"
+            );
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let tu = &v["qa_judge"]["token_usage"];
+            assert_eq!(tu["prompt_tokens"], serde_json::json!(22));
+            assert_eq!(tu["completion_tokens"], serde_json::json!(8));
+        });
     }
 }

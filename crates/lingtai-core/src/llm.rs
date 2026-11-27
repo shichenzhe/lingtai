@@ -98,6 +98,16 @@ pub struct ChatClient {
     cfg: ChatCfg,
 }
 
+/// （M58）complete 的 usage 携带形态——eval token 计量用。既有
+/// [`ChatClient::complete`] 零改动；usage 字段缺失/缺键容错为 0
+/// （非 OpenAI 兼容端不炸——数字缺失而非行为缺失）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatCompletion {
+    pub content: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
 impl ChatClient {
     pub fn new(cfg: &ChatCfg) -> Result<Self> {
         reqwest::Url::parse(&cfg.base_url)
@@ -195,6 +205,97 @@ impl ChatClient {
                  reasoning_content 而非 content"
             ),
         }
+    }
+
+    /// complete 同请求形态，响应连 usage 一起返回（M58：公共基准 token
+    /// 计量——对齐 Mem0 memory-benchmarks 的 answerer 生成 token 口径）。
+    pub async fn complete_with_usage(
+        &self,
+        system: &str,
+        user: &str,
+        max_tokens: u32,
+    ) -> Result<ChatCompletion> {
+        // 请求体与 complete 逐字同款（复制其构造——抽公共函数会动既有
+        // complete 的形状，v1 不动）；响应 JSON 解析处改为同时抽
+        // usage.prompt_tokens / usage.completion_tokens（get 链路缺省 0）。
+        let url = endpoint(&self.cfg.base_url, "chat/completions");
+        let mut body = serde_json::json!({
+            "model": self.cfg.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "max_tokens": max_tokens,
+            "temperature": 0.2,
+        });
+        if let Some(t) = self.cfg.enable_thinking {
+            body.as_object_mut().expect("json! object literal").insert(
+                "chat_template_kwargs".into(),
+                serde_json::json!({"enable_thinking": t}),
+            );
+        }
+        let mut req = self.http.post(&url).json(&body);
+        if let Some(key) = &self.cfg.api_key {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().await.with_context(|| format!("POST {url}"))?;
+        if !resp.status().is_success() {
+            let (status, body) = err_detail(resp).await;
+            bail!("chat completions failed: {status}: body {body}");
+        }
+        #[derive(serde::Deserialize)]
+        struct ChatResp {
+            choices: Vec<Choice>,
+            // usage 可缺失（M58）：非 OpenAI 兼容端可能不回该字段
+            usage: Option<Usage>,
+        }
+        // 单侧键可缺失/为 null → None → 0（数字缺失而非行为缺失）
+        #[derive(serde::Deserialize)]
+        struct Usage {
+            prompt_tokens: Option<u64>,
+            completion_tokens: Option<u64>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Choice {
+            message: Msg,
+        }
+        // content 可缺失/为 null（M28）：thinking 模型把正文放进
+        // reasoning_content 而 content 留空——decode 不再炸在 String 上，
+        // 改为显式 bail 带配置指引
+        #[derive(serde::Deserialize)]
+        struct Msg {
+            content: Option<String>,
+        }
+        let parsed: ChatResp = resp
+            .json()
+            .await
+            .with_context(|| format!("decode {url} response"))?;
+        let (prompt_tokens, completion_tokens) = parsed
+            .usage
+            .map(|u| {
+                (
+                    u.prompt_tokens.unwrap_or(0),
+                    u.completion_tokens.unwrap_or(0),
+                )
+            })
+            .unwrap_or((0, 0));
+        // 空 choices 显式报错（T3-M2）：服务端 200 但零选择是畸形响应
+        let Some(first) = parsed.choices.into_iter().next() else {
+            bail!("{url} response has empty choices array");
+        };
+        let content = match first.message.content {
+            Some(c) if !c.is_empty() => c,
+            _ => bail!(
+                "{url} response has empty content — thinking 模型需配 \
+                 enable_thinking = false（[llm.chat]），否则正文留在 \
+                 reasoning_content 而非 content"
+            ),
+        };
+        Ok(ChatCompletion {
+            content,
+            prompt_tokens,
+            completion_tokens,
+        })
     }
 }
 
@@ -590,6 +691,96 @@ mod tests {
             format!("{err:#}").contains("enable_thinking"),
             "空串同判：{err:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn chat_complete_with_usage_extracts_tokens_and_content() {
+        // M58 断言 1：响应含 usage{prompt_tokens, completion_tokens} →
+        // 两值正确抽取 + content 一致（total_tokens 等多余键不碍事）；
+        // 请求体形状与 complete 逐字同款（body_json 锁定）
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_json(json!({
+                "model": "test-chat-model",
+                "messages": [
+                    {"role": "system", "content": "你是基准答题器"},
+                    {"role": "user", "content": "回答问题"},
+                ],
+                "max_tokens": 64,
+                "temperature": 0.2,
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [
+                    {"message": {"role": "assistant", "content": "基准答案"}}
+                ],
+                "usage": {
+                    "prompt_tokens": 42,
+                    "completion_tokens": 17,
+                    "total_tokens": 59,
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let out = ChatClient::new(&chat_cfg(&server.uri()))
+            .unwrap()
+            .complete_with_usage("你是基准答题器", "回答问题", 64)
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            ChatCompletion {
+                content: "基准答案".to_string(),
+                prompt_tokens: 42,
+                completion_tokens: 17,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_complete_with_usage_missing_usage_field_defaults_zero() {
+        // M58 断言 2：响应无 usage 字段 → 两值缺省 0（容错不炸——非
+        // OpenAI 兼容端是数字缺失而非行为缺失）
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"role": "assistant", "content": "答案"}}]
+            })))
+            .mount(&server)
+            .await;
+
+        let out = ChatClient::new(&chat_cfg(&server.uri()))
+            .unwrap()
+            .complete_with_usage("s", "u", 8)
+            .await
+            .unwrap();
+        assert_eq!(out.content, "答案");
+        assert_eq!((out.prompt_tokens, out.completion_tokens), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn chat_complete_with_usage_partial_usage_keys_default_zero() {
+        // M58 断言 3：usage 缺单侧键（只有 prompt_tokens）→ 缺侧 0
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"role": "assistant", "content": "答案"}}],
+                "usage": {"prompt_tokens": 9}
+            })))
+            .mount(&server)
+            .await;
+
+        let out = ChatClient::new(&chat_cfg(&server.uri()))
+            .unwrap()
+            .complete_with_usage("s", "u", 8)
+            .await
+            .unwrap();
+        assert_eq!(out.prompt_tokens, 9);
+        assert_eq!(out.completion_tokens, 0);
     }
 
     #[tokio::test]

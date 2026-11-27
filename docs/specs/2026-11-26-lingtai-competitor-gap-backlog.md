@@ -93,6 +93,8 @@
 
 ### GAP-9 公共评测基准口径
 
+> **已领取**：M58 · 分支 `m58-public-bench`（2026-11-27 监督会话自领——GAP-8 因定位裁定让位；spec：`docs/specs/2026-11-27-lingtai-m58-public-bench-design.md`——第一步 LoCoMo/LongMemEval runner〔官方 JSON 直读/judge 沿严格 0/1 口径声明/token 计量〕，第二步嵌入模型选型递延）
+
 - **业界背景**：Mem0 开源 **memory-benchmarks**（LoCoMo/LongMemEval/BEAM 三 runner、LLM judge、token 效率、web UI 逐题比对）并发布 v3 数字（LoCoMo 91.6 / LongMemEval 93.4）；Supermemory 自建 **MemoryBench**（开源）+ 发布 SWE-ContextBench（2026-02，编码场景 FAIL_TO_PASS 55.95% 综合第一）；Honcho 自报 LoCoMo 89.9。评测数字已成该品类的营销/可信度通货。
 - **灵台现状**：`lingtai eval` 自有口径（recall@k / MRR，自起临时 serve）——工程等价物在，无公共基准对齐、无对外可比数字；且自家已知嵌入模型召回天花板（A 组实证 gold 双路 top-100 不进——r@20 天花板本质路径，远期已列「更强嵌入模型选型」）。
 - **价值论证**：对外可比 = 传播面与选型可信度；对内 = 换嵌入模型/dream 改动时的回归护栏（比自有口径更硬）。

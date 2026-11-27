@@ -143,6 +143,7 @@ fn main() -> anyhow::Result<()> {
         Command::Eval {
             suite,
             dataset_file,
+            dataset_format,
             k,
             embedding_url,
             embedding_model,
@@ -159,6 +160,7 @@ fn main() -> anyhow::Result<()> {
         } => cli::commands::eval::execute(
             suite,
             dataset_file,
+            dataset_format,
             k,
             embedding_url,
             embedding_model,
