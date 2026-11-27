@@ -14,7 +14,7 @@
 
 ## 3. 多 Agent 会话采集（`lingtai-ingest`）
 
-- **多 Agent 会话采集（`lingtai-ingest`）**：registry 10 家可解析 agent（claude-code / codex / gemini-cli / opencode / pi / cursor / trae 同文件双实例 / workbuddy / deepseek-harness / qoder）+ 2 个 stub 等格式样本（qwen-office / doubao-work——registry 报错指路）。公共层 extract.rs：30min 窗/20 消息切段、24k 截断、凭据脱敏必过滤、at 时间保真、machine=`hostname -s`。三个消费面同键幂等收敛 `(owner, machine, session_id)`：
+- **多 Agent 会话采集（`lingtai-ingest`）**：registry 10 家可解析 agent（claude-code / codex / gemini-cli / opencode / pi / cursor / trae 同文件双实例 / workbuddy / deepseek-harness / qoder）+ 2 个 stub 等格式样本（qwen-office / doubao-work——registry 报错指路）。公共层 extract.rs：30min 窗/20 消息切段、24k 截断、凭据脱敏必过滤、at 时间保真、machine=`hostname -s`。**会话图片引用占位（M70）**：claude-code adapter 对 message content 顶层与 tool_result 内的 image part 产占位行 `[图片 sha256=<64hex> mime=<m> bytes=<n>]`（指纹 = base64 解码后字节的 sha256；坏 base64/非 base64 形态退化 `sha256=?`），图片本体留源 JSONL（session_key+指纹可重扫定位），检索面不解码；tool_result 的 text 仍剥离（M35 契约不变）。三个消费面同键幂等收敛 `(owner, machine, session_id)`：
   - `lingtai ingest`：存量历史一次性导入（--since/--limit/--dry-run）；
   - serve `ingest_sched`：增量调度（`[ingest]` agents/interval_secs=300/quiet_secs=120；`agents` 空 = 不 spawn；水位复用 dream_state `ingest:<agent>:<path>` 键；事件 `ingest.scan`）；
   - session-end hook：Claude Code 会话结束上报（见本文 §4）。

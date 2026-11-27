@@ -14,6 +14,9 @@ serde_json.workspace = true
 rusqlite.workspace = true
 dirs.workspace = true
 ruzstd.workspace = true
+# M70：会话图片引用占位（解码算指纹）
+base64.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
