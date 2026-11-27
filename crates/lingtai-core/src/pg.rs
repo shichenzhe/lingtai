@@ -6662,11 +6662,13 @@ mod dual_tests {
     /// `LINGTAI_TEST_PGSEARCH_DSN` skip-if-missing 门）。
     struct Harness {
         _dir: tempfile::TempDir,
-        _pg_guard: Option<tokio::sync::MutexGuard<'static, ()>>,
-        // M61（R-M61-2）：cases 声明在 guard 之后 = drop 逆序中 **池先于
-        // guard 释放**——半开连接滞留窗口（colima 转发断开延迟）结构上
-        // 被推到 guard 释放之后，下一用例取锁时旧池连接已先行关闭。
+        // M66（修正 M61 R-M61-2 注释语义反）：struct 字段**按声明序** drop
+        // （M61 原注释误用局部变量逆序规则）——cases（含 PG 池 = M20 守卫
+        // 会话持有者）声明在 _pg_guard **之前**，drop 时池先关、guard 后放
+        // （与 M65 PgCase 同向）：半开连接滞留窗口推出互斥区外，下一用例
+        // 取锁时旧池连接已先行关闭。
         cases: Vec<(&'static str, Arc<dyn StoreBackend>)>,
+        _pg_guard: Option<tokio::sync::MutexGuard<'static, ()>>,
     }
 
     async fn harness() -> Harness {
