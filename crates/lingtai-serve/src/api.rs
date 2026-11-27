@@ -203,7 +203,7 @@ pub fn router(rate_limiter: Option<Arc<crate::rate_limit::RateLimiter>>) -> Rout
         // 子路由树，storage 头中间件与既有 /api/* 同覆盖
         .merge(crate::feedback::routes())
         // M64（spec §3）：webhook 订阅管理面四路由（users 族管理门）——
-        // 同覆盖 storage 头
+        // 同覆盖 storage 头；M72 增第五路由 replay（游标回拨补历史）
         .merge(crate::webhooks::routes());
     // M68（T-7）：尾层挂限流（None 态短路不挂——挂载面见函数文档；
     // lib.rs 的 storage 头层叠在本层之外，429 响应同样携带

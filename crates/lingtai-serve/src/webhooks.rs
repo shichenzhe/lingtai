@@ -1,6 +1,7 @@
 //! M64 webhook 订阅管理面（spec 2026-11-27 §3）：REST 动态管理（用户
 //! 裁定 R-M64-2——订阅进表动态增删即刻生效，配置文件只承载调度参数）。
 //! 四路由：POST/GET `/api/webhooks` + PATCH/DELETE `/api/webhooks/{id}`；
+//! M72 增第五路由 POST `/api/webhooks/{id}/replay`（游标回拨补历史）；
 //! 门沿 users 族（`user_management_denied`——多用户形态超管门，单
 //! token/无鉴权自然放行）。secret 是**须送达接收方**的 HMAC 共享密钥
 //! （R-M64-4：明文行存哈希即无法投递），创建响应唯一一次可见、列表
@@ -13,7 +14,7 @@ use axum::Extension;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use lingtai_core::backend::WebhookRecord;
 use serde::Deserialize;
@@ -26,6 +27,7 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/webhooks", get(list).post(create))
         .route("/api/webhooks/{id}", patch(update).delete(delete))
+        .route("/api/webhooks/{id}/replay", post(replay))
 }
 
 /// 列表/更新响应（secret 脱敏——只回尾 4 位，与 token_hash 不出门同
@@ -85,6 +87,14 @@ struct UpdateWebhookRequest {
     url: Option<String>,
     kinds: Option<Vec<String>>,
     enabled: Option<bool>,
+}
+
+/// 回放请求（M72，R-M72-1）：`after` = events 表既有 ULID——回拨到该
+/// 事件**之后**重投；缺省/空 = 回拨到最早（全量回放）。
+#[derive(Deserialize, Default)]
+struct ReplayRequest {
+    #[serde(default)]
+    after: Option<String>,
 }
 
 /// url 校验：http/https scheme + 非空 host（拒绝 file:/ftp: 等——投递
@@ -317,4 +327,93 @@ async fn delete(
     )
     .await;
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// POST /api/webhooks/{id}/replay `{after?}`（M72，spec §2）：游标回拨补
+/// 历史——新订阅游标锚定建订阅时刻、故障窗口漏投，均经本端点回拨让既有
+/// 调度器下个 tick 起补投（R-M72-1 游标回拨：`set_webhook_cursor` 一调用，
+/// 零新投递逻辑；缺省回拨到最早 = 全量回放）。门/404 沿既有四路由；禁用
+/// 订阅 409（R-M72-2——禁用态回放与死信裁定矛盾，错误体言明先 PATCH
+/// enabled=true）；`after` 存在性择最小探测：backend 无单事件 get 方法，
+/// [`StoreBackend::list_events_since`] `(after, 1)` 非空即判「after 在场
+/// 或其后有事件」（语义 = 非法 after 400；合法但即最新的事件同样 400
+/// ——其后无事件可补，回放本无事可做）。重投即 at-least-once 重复
+/// （R-M72-3——接收方按 `X-Lingtai-Delivery`/`X-Lingtai-Event` 信封头
+/// 去重，退避/死信语义全继承 M69）。audit `webhook.replayed`
+/// （payload: webhook_id/url/after——沿 M64 审计族，永不含 secret）。
+async fn replay(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ReplayRequest>,
+) -> Response {
+    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    // 前置读只负责 404/409 与 audit payload（回拨以 set_webhook_cursor
+    // 为准；并发删除下 set 对缺失行静默 no-op——delete 前置读同形态）
+    let existing = match st.lt.store.list_webhooks().await {
+        Ok(rows) => rows.into_iter().find(|w| w.id == id),
+        Err(e) => return error_response(e),
+    };
+    let Some(existing) = existing else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("webhook {id:?} 不存在") })),
+        )
+            .into_response();
+    };
+    if !existing.enabled {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!(
+                    "webhook {id:?} 已禁用——回放前先 PATCH enabled=true 重启用"
+                )
+            })),
+        )
+            .into_response();
+    }
+    let after = req.after.unwrap_or_default().trim().to_string();
+    if !after.is_empty() {
+        let probe = match st.lt.store.list_events_since(&after, 1).await {
+            Ok(v) => v,
+            Err(e) => return error_response(e),
+        };
+        if probe.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "after {after:?} 不存在（events 查无该 ULID，或其后已无事件）"
+                    )
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Err(e) = st.lt.store.set_webhook_cursor(&id, &after).await {
+        return error_response(e);
+    }
+    let actor = crate::api::user_mgmt_actor(&auth, &headers);
+    audit(
+        &st,
+        "webhook.replayed",
+        &actor,
+        serde_json::json!({
+            "webhook_id": existing.id,
+            "url": existing.url,
+            "after": after,
+        }),
+    )
+    .await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "replayed_from": after,
+            "note": "调度器下个 tick 起补投",
+        })),
+    )
+        .into_response()
 }

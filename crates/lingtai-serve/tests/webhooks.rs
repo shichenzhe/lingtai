@@ -290,3 +290,330 @@ async fn webhook_empty_list_on_fresh_deploy() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(json_body(resp).await, serde_json::json!([]));
 }
+
+// ---- M72（spec 2026-11-28 §3）：POST /api/webhooks/{id}/replay 四组 ----
+// 夹具：生产形态 AppState + 带鉴权 router 同源共享（REST 回放面与
+// `webhook_sched::tick` 直调投递面一套状态——common::authed_test_app 与
+// tests/webhook_sched.rs test_state 的合体）；client 一律 .no_proxy()
+//（watch daemon flaky 教义：系统代理劫持回环测试流量）。
+
+use lingtai_core::model::NewEvent;
+use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_serve::AppState;
+use lingtai_serve::auth::AuthIdentities;
+use lingtai_serve::webhook_sched::tick;
+use lingtai_serve::{WebhookCfg, build_router_with_identities};
+use std::time::Duration;
+use wiremock::matchers::method;
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// 回放测试夹具：router（REST 面）与 AppState（tick 面）共享同一 lt。
+fn replay_app(dir: &std::path::Path) -> (axum::Router, AppState, Arc<Lingtai>) {
+    let lt = Arc::new(Lingtai::open(dir).unwrap());
+    let backend = Arc::new(DirectBackend::with_defaults(lt.clone()));
+    let state = AppState {
+        lt: lt.clone(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:default".into(),
+        },
+        governance: lingtai_serve::governance::GovernanceGate::default(),
+        l0: lingtai_serve::l0::GenState::default(),
+        ldap: None,
+        ldap_verifier: None,
+        rate_limiter: None,
+    };
+    let ids = AuthIdentities::db_backed(Some(BOOTSTRAP.into()), lt.clone());
+    (
+        build_router_with_identities(state.clone(), Some(ids)),
+        state,
+        lt,
+    )
+}
+
+/// tick 直调形态配置（interval 不参与；batch 放大一轮吃满历史）。
+fn replay_cfg() -> WebhookCfg {
+    WebhookCfg {
+        interval_secs: 1,
+        batch: 50,
+        max_attempts: 3,
+        backoff_base_secs: 1,
+        backoff_cap_secs: 3600,
+        disable_after_skips: 3,
+    }
+}
+
+fn no_proxy_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap()
+}
+
+/// 落一条 `memories.approved` 事件（kinds 收窄 memories.*——合成
+/// webhook.* 审计事件被 kind 过滤，投递断言只对真实事件计）。
+async fn append_history(lt: &Arc<Lingtai>, n: u8) -> String {
+    lt.store
+        .append_event(&NewEvent {
+            kind: "memories.approved".into(),
+            actor: "dream".into(),
+            payload: serde_json::json!({ "n": n }),
+        })
+        .await
+        .unwrap()
+}
+
+/// 读订阅当前游标（tests/webhook_sched.rs 同款）。
+async fn cursor_of(lt: &Arc<Lingtai>, id: &str) -> String {
+    lt.store
+        .list_webhooks()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|w| w.id == id)
+        .map(|w| w.last_delivered_id)
+        .unwrap_or_default()
+}
+
+/// 建订阅 helper（kinds memories.*），返回订阅 id。
+async fn create_sub(app: &axum::Router, url: &str) -> String {
+    let resp = bearer(
+        app,
+        BOOTSTRAP,
+        "POST",
+        "/api/webhooks",
+        &format!(r#"{{"url":"{url}","kinds":["memories.*"]}}"#),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED, "建订阅应 201");
+    json_body(resp).await["id"].as_str().unwrap().to_string()
+}
+
+/// 端点收到的 envelope id 序列（按到达序）。
+async fn received_ids(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+/// 组 1（spec §3-1）：`after` 缺省回拨最早——建订阅前的历史事件在下一
+/// tick 补投（假端点收满）；补投后游标越过全部历史（稳态不再重投）。
+#[tokio::test]
+async fn replay_default_rewinds_to_earliest_and_backfills_history() {
+    let dir = DataDir::new();
+    let (app, st, lt) = replay_app(dir.path());
+    let server = MockServer::start().await;
+
+    // 三条历史事件先落，再建订阅（游标锚定 h3——历史按 M64 不可达）
+    let h1 = append_history(&lt, 1).await;
+    let h2 = append_history(&lt, 2).await;
+    let h3 = append_history(&lt, 3).await;
+    let id = create_sub(&app, &server.uri()).await;
+    assert_eq!(cursor_of(&lt, &id).await, h3, "建订阅游标锚定当时末位");
+
+    // 回放（缺省 after）：200 + replayed_from 空（= 最早）
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/webhooks/{id}/replay"),
+        "{}",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "缺省回放应 200");
+    let body = json_body(resp).await;
+    assert_eq!(body["replayed_from"], "", "缺省 = 回拨到最早");
+    assert!(
+        body["note"].as_str().is_some_and(|n| n.contains("补投")),
+        "note 言明调度器补投: {body}"
+    );
+    assert_eq!(cursor_of(&lt, &id).await, "", "游标回拨到空串（从头）");
+
+    // 下一 tick：假端点收满三条历史（时序 = id 升序）
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let client = no_proxy_client();
+    tick(&st, &client, &replay_cfg(), 1000).await.unwrap();
+    assert_eq!(
+        received_ids(&server).await,
+        vec![h1.clone(), h2.clone(), h3.clone()]
+    );
+
+    // 游标已越过全部历史（含被 kind 过滤的 webhook.* 审计事件）；稳态
+    // 第二轮零新投（at-least-once 补投一次收口）
+    let cursor = cursor_of(&lt, &id).await;
+    assert!(cursor > h3, "游标越过末位历史（含过滤事件照推）: {cursor}");
+    tick(&st, &client, &replay_cfg(), 1100).await.unwrap();
+    assert_eq!(received_ids(&server).await.len(), 3, "稳态第二轮零新投");
+}
+
+/// 组 2（spec §3-2）：指定 `after`——只补投该事件**之后**的事件（h1 本身
+/// 不重投）。
+#[tokio::test]
+async fn replay_after_delivers_only_events_after_anchor() {
+    let dir = DataDir::new();
+    let (app, st, lt) = replay_app(dir.path());
+    let server = MockServer::start().await;
+
+    let h1 = append_history(&lt, 1).await;
+    let h2 = append_history(&lt, 2).await;
+    let h3 = append_history(&lt, 3).await;
+    let id = create_sub(&app, &server.uri()).await;
+
+    // 回放锚定 h1：replayed_from 回显 + 游标 = h1
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/webhooks/{id}/replay"),
+        &format!(r#"{{"after":"{h1}"}}"#),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["replayed_from"], h1.as_str());
+    assert_eq!(cursor_of(&lt, &id).await, h1, "游标回拨到锚点");
+
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    tick(&st, &no_proxy_client(), &replay_cfg(), 1000)
+        .await
+        .unwrap();
+    // 恰补 h2/h3——h1 本身不重投，webhook.* 审计被 kinds 过滤
+    assert_eq!(received_ids(&server).await, vec![h2, h3]);
+}
+
+/// 组 3（spec §3-3）：非法 after（不存在的 ULID）400；禁用订阅 409；门
+/// 403（users 族同门）；404 沿既有面。
+#[tokio::test]
+async fn replay_rejects_unknown_after_disabled_sub_and_non_admin() {
+    let dir = DataDir::new();
+    let (app, _st, lt) = replay_app(dir.path());
+
+    // 404 沿既有面（行不存在）
+    let resp = bearer(&app, BOOTSTRAP, "POST", "/api/webhooks/01NOPE/replay", "{}").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "未知 id 404");
+
+    let id = create_sub(&app, "http://hooks.example/lingtai").await;
+
+    // 非法 after：不存在（且其后无事件）→ 400，错误体言明 after
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/webhooks/{id}/replay"),
+        r#"{"after":"7ZZZZZZZZZZZZZZZZZZZZZZZZZ"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "非法 after 400");
+    let err = json_body(resp).await["error"].as_str().unwrap().to_string();
+    assert!(err.contains("after"), "错误体言明 after: {err}");
+
+    // 合法 after（在场且其后有事件）放行 200——反证 400 是存在性判定
+    // 而非一律拒（探测语义：after 在场**或其后有事件**即过）
+    let e1 = append_history(&lt, 1).await;
+    let _e2 = append_history(&lt, 2).await;
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/webhooks/{id}/replay"),
+        &format!(r#"{{"after":"{e1}"}}"#),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "在场 after 放行");
+
+    // 禁用订阅 → 409，错误体言明先 PATCH enabled=true
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PATCH",
+        &format!("/api/webhooks/{id}"),
+        r#"{"enabled":false}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/webhooks/{id}/replay"),
+        "{}",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "禁用订阅 409");
+    let err = json_body(resp).await["error"].as_str().unwrap().to_string();
+    assert!(
+        err.contains("enabled=true"),
+        "错误体言明先 PATCH enabled=true: {err}"
+    );
+
+    // 门：多用户形态普通用户 403（users 族同门，先于 404/409）
+    let pleb = create_user_via_api(&app, "m72pleb", false).await;
+    let resp = bearer(
+        &app,
+        &pleb,
+        "POST",
+        &format!("/api/webhooks/{id}/replay"),
+        "{}",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "普通用户 replay 403");
+}
+
+/// 组 4（spec §3-4）：审计 `webhook.replayed` payload 三键
+/// （webhook_id/url/after），永不含 secret（M64 审计族铁则）。
+#[tokio::test]
+async fn replay_audits_webhook_replayed_event() {
+    let dir = DataDir::new();
+    let (app, _st, lt) = replay_app(dir.path());
+
+    let h1 = append_history(&lt, 1).await;
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        "/api/webhooks",
+        r#"{"url":"http://hooks.example/lingtai","kinds":["memories.*"]}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created = json_body(resp).await;
+    let id = created["id"].as_str().unwrap().to_string();
+    let secret = created["secret"].as_str().unwrap().to_string();
+
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/webhooks/{id}/replay"),
+        &format!(r#"{{"after":"{h1}"}}"#),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let events = lt
+        .store
+        .list_events_by_kind("webhook.replayed", 10)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1, "webhook.replayed 恰一条");
+    assert_eq!(events[0].payload["webhook_id"], id.as_str());
+    assert_eq!(events[0].payload["url"], "http://hooks.example/lingtai");
+    assert_eq!(events[0].payload["after"], h1.as_str());
+    let raw = events[0].payload.to_string();
+    assert!(!raw.contains(&secret), "payload 永不含 secret: {raw}");
+}
