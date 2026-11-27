@@ -2484,7 +2484,11 @@ impl StoreBackend for PgStore {
         .context("purge: delete entities")?
         .rows_affected();
         // ⑥ Full 档增量：transcripts（owner 等值）+ handoffs（from/to
-        //    双向归属全清）；Memories 档两表不动（R-M56-3）
+        //    双向归属全清）；Memories 档两表不动（R-M56-3）。
+        //    R-M56-10：先置空幸存交接单对被抹除父单的引用（parent 是
+        //    审计元数据，置空属悬空容忍家族——他人交接单不受 purge 牵连
+        //    被 FK 卡死）；IN 子查询同事务取集；置空不计入 handoffs
+        //    计数（只计 DELETE 行数）。
         let (transcripts, handoffs) = match scope {
             PurgeScope::Memories => (0u64, 0u64),
             PurgeScope::Full => {
@@ -2494,6 +2498,15 @@ impl StoreBackend for PgStore {
                     .await
                     .context("purge: delete transcripts (full)")?
                     .rows_affected();
+                sqlx::query(
+                    "UPDATE handoffs SET parent_handoff_id = NULL
+                     WHERE parent_handoff_id IN (
+                       SELECT id FROM handoffs WHERE from_user = $1::text OR to_user = $1::text)",
+                )
+                .bind(username)
+                .execute(&mut *tx)
+                .await
+                .context("purge: clear dangling parent handoff refs (R-M56-10)")?;
                 let h = sqlx::query(
                     "DELETE FROM handoffs WHERE from_user = $1::text OR to_user = $1::text",
                 )
@@ -11080,9 +11093,13 @@ mod dual_tests {
             b.upsert_transcript(&nt_owner("u2", "s-u2", "u2 会话"))
                 .await
                 .unwrap();
-            b.create_handoff(&purge_handoff("u1", "u2")).await.unwrap();
+            let a1 = b.create_handoff(&purge_handoff("u1", "u2")).await.unwrap();
             b.create_handoff(&purge_handoff("u2", "u1")).await.unwrap();
-            b.create_handoff(&purge_handoff("u2", "u3")).await.unwrap();
+            // R-M56-10：纯他人交接单 b 以被 u1 抹除的 a1 为父（parent 是
+            // 审计元数据引用）→ purge 须置空 b 的父引用而非被 FK 卡死
+            let mut b_new = purge_handoff("u2", "u3");
+            b_new.parent_handoff_id = Some(a1.id.clone());
+            let hb = b.create_handoff(&b_new).await.unwrap();
             b.append_event(&NewEvent {
                 kind: "user.created".into(),
                 actor: "human:u1".into(),
@@ -11125,6 +11142,14 @@ mod dual_tests {
             assert_eq!(
                 (all[0].from_user.as_str(), all[0].to_user.as_str()),
                 ("u2", "u3")
+            );
+            assert_eq!(
+                all[0].id, hb.id,
+                "[{name}] 幸存交接单 = 引用了被抹除父单的 b（R-M56-10 场景）"
+            );
+            assert_eq!(
+                all[0].parent_handoff_id, None,
+                "[{name}] R-M56-10：幸存交接单的父引用置空（悬空容忍家族），purge 不被 FK 卡死"
             );
             assert!(
                 b.list_handoffs("u1", "all", &[]).await.unwrap().is_empty(),

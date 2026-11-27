@@ -1826,7 +1826,11 @@ impl SqliteStore {
             )
             .context("purge: delete entities")?;
         // ⑥ Full 档增量：transcripts（owner 等值）+ handoffs（from/to
-        //    双向归属全清）；Memories 档两表不动（R-M56-3）
+        //    双向归属全清）；Memories 档两表不动（R-M56-3）。
+        //    R-M56-10：先置空幸存交接单对被抹除父单的引用（parent 是
+        //    审计元数据，置空属悬空容忍家族——他人交接单不受 purge 牵连
+        //    被 FK 卡死）；IN 子查询同事务取集（免动态占位上限）；置空
+        //    不计入 handoffs 计数（只计 DELETE 行数）。
         let (transcripts, handoffs) = match scope {
             PurgeScope::Memories => (0usize, 0usize),
             PurgeScope::Full => {
@@ -1836,6 +1840,13 @@ impl SqliteStore {
                         params![username],
                     )
                     .context("purge: delete transcripts (full)")?;
+                tx.execute(
+                    "UPDATE handoffs SET parent_handoff_id = NULL
+                     WHERE parent_handoff_id IN (
+                       SELECT id FROM handoffs WHERE from_user = ?1 OR to_user = ?1)",
+                    params![username],
+                )
+                .context("purge: clear dangling parent handoff refs (R-M56-10)")?;
                 let h = tx
                     .execute(
                         "DELETE FROM handoffs WHERE from_user = ?1 OR to_user = ?1",
@@ -6304,9 +6315,13 @@ mod tests {
             .unwrap();
         s.upsert_transcript(&nt_owner("u2", "s-u2", "u2 会话"))
             .unwrap();
-        s.create_handoff(&purge_handoff("u1", "u2")).unwrap();
+        let a1 = s.create_handoff(&purge_handoff("u1", "u2")).unwrap();
         s.create_handoff(&purge_handoff("u2", "u1")).unwrap();
-        s.create_handoff(&purge_handoff("u2", "u3")).unwrap();
+        // R-M56-10：纯他人交接单 b 以被 u1 抹除的 a1 为父（parent 是审计
+        // 元数据引用）→ purge 须置空 b 的父引用而非被 FK 卡死
+        let mut b_new = purge_handoff("u2", "u3");
+        b_new.parent_handoff_id = Some(a1.id.clone());
+        let b = s.create_handoff(&b_new).unwrap();
         s.append_event(&NewEvent {
             kind: "user.created".into(),
             actor: "human:u1".into(),
@@ -6345,6 +6360,14 @@ mod tests {
         assert_eq!(
             (all[0].from_user.as_str(), all[0].to_user.as_str()),
             ("u2", "u3")
+        );
+        assert_eq!(
+            all[0].id, b.id,
+            "幸存交接单 = 引用了被抹除父单的 b（R-M56-10 场景）"
+        );
+        assert_eq!(
+            all[0].parent_handoff_id, None,
+            "R-M56-10：幸存交接单的父引用置空（悬空容忍家族），purge 不被 FK 卡死"
         );
         assert!(
             s.list_handoffs("u1", "all", &[]).unwrap().is_empty(),
