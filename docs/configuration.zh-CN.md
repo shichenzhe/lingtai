@@ -126,9 +126,9 @@ LDAP 登录行为（管道/JIT/多 token）见 [docs/architecture.md](architectu
 | `gen.l0_sessions` | 8 | 输入窗口 |
 | `gen.l0_lines` | 15 | 产出行数上限 |
 
-## 8a. Webhook 事件外发（[webhook]，M64）
+## 8a. Webhook 事件外发（[webhook]，M64 + M69）
 
-只承载调度参数——订阅清单在 `webhooks` 表、经 REST（`/api/webhooks`，users 族超管门）动态管理，建订阅即刻生效无须重启。投递模型：拉取游标调度器（at-least-once；失败事件逐轮重投，`max_attempts` 轮耗尽跳过并落可观测的 `webhook.skipped` 事件——单订阅保序头阻塞）。每投 POST 完整事件 envelope + HMAC-SHA256 签名头（`X-Lingtai-Signature`；secret 建订阅时服务端生成、唯一一次可见）。键：`interval_secs`（缺省 10，钳 ≥1）/ `batch`（缺省 100，单订阅单轮拉取上限）/ `max_attempts`（缺省 5）。注意：与 `[ingest]`（`agents` 空 = 不起调度）不同，webhook 调度器在调度器持有角色上**恒起**（R-M64-7——订阅动态增删；`[webhook]` 段缺席 = 缺省值而非关闭；零订阅时每轮 tick 首查即短路、零写入）。订阅 `url` 受超管门（users 族）——SSRF 面（localhost/内网/metadata 端点）在该信任边界内（R-M64-4 口径）。
+只承载调度参数——订阅清单在 `webhooks` 表、经 REST（`/api/webhooks`，users 族超管门）动态管理，建订阅即刻生效无须重启。投递模型：拉取游标调度器（at-least-once；失败事件按**指数退避**重投（M69）——下次可试时刻 = now + min(base×2^(attempts-1), cap)，逐事件持久 kv、跨重启不丢——`max_attempts` 轮耗尽跳过并落可观测的 `webhook.skipped` 事件；单订阅保序头阻塞）。死信自动禁用（M69）：每次跳过对订阅级连续 skip 计数 +1（任一成功投递清零）；达 `disable_after_skips` 即置订阅 `enabled=false` 并落 `webhook.disabled` 审计事件（payload：webhook_id/url/consecutive_skips/threshold）——`PATCH enabled=true` 重启用后从零重新计数。每投 POST 完整事件 envelope + HMAC-SHA256 签名头（`X-Lingtai-Signature`；secret 建订阅时服务端生成、唯一一次可见）。键：`interval_secs`（缺省 10，钳 ≥1）/ `batch`（缺省 100，单订阅单轮拉取上限）/ `max_attempts`（缺省 5）/ `backoff_base_secs`（缺省 10，钳 ≥1）/ `backoff_cap_secs`（缺省 3600）/ `disable_after_skips`（缺省 3；**0 = 关自动禁用**）。退避与死信禁用缺省即启用（安全默认——Stripe/GitHub 惯例）；旧配置缺新键经 serde 缺省兼容，仅重投节奏升级。注意：与 `[ingest]`（`agents` 空 = 不起调度）不同，webhook 调度器在调度器持有角色上**恒起**（R-M64-7——订阅动态增删；`[webhook]` 段缺席 = 缺省值而非关闭；零订阅时每轮 tick 首查即短路、零写入）。订阅 `url` 受超管门（users 族）——SSRF 面（localhost/内网/metadata 端点）在该信任边界内（R-M64-4 口径）。
 
 ## 8. 增量采集（[ingest]）
 

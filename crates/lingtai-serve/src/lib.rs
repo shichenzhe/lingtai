@@ -92,9 +92,10 @@ impl Default for IngestCfg {
     }
 }
 
-/// `[webhook]` 段（M64 spec 2026-11-27 §5）：投递调度参数——订阅清单
-/// 在 webhooks 表（REST 动态管理），本段只承载节奏与护栏；`interval_secs`
-/// 钳 ≥1、`batch`/`max_attempts` 钳 ≥1。
+/// `[webhook]` 段（M64 spec 2026-11-27 §5 + M69 退避/死信）：投递调度
+/// 参数——订阅清单在 webhooks 表（REST 动态管理），本段只承载节奏与
+/// 护栏；`interval_secs` 钳 ≥1、`batch`/`max_attempts` 钳 ≥1、
+/// `backoff_base_secs` 钳 ≥1（M69）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default)]
 pub struct WebhookCfg {
@@ -105,6 +106,17 @@ pub struct WebhookCfg {
     /// 单事件重投轮数上限（at-least-once；耗尽跳过 + `webhook.skipped`
     /// 事件可观测，R-M64-3）；缺省 5。
     pub max_attempts: u64,
+    /// 指数退避基间隔（秒，M69 R-M69-1）：失败后下次可试时刻 =
+    /// now + min(base × 2^(attempts-1), cap)——等距重投改指数，接收方
+    /// 喘息；钳 ≥1；缺省 10。
+    pub backoff_base_secs: u64,
+    /// 指数退避封顶（秒，M69）；缺省 3600。
+    pub backoff_cap_secs: u64,
+    /// 连续 skip 死信阈值（M69 R-M69-2）：达此值自动禁用订阅
+    /// （enabled=false + `webhook.disabled` 审计事件 + dead 键清理，
+    /// PATCH enabled=true 重启用即重新计数）；**0 = 关自动禁用**；
+    /// 缺省 3。
+    pub disable_after_skips: u64,
 }
 
 impl Default for WebhookCfg {
@@ -113,6 +125,9 @@ impl Default for WebhookCfg {
             interval_secs: 10,
             batch: 100,
             max_attempts: 5,
+            backoff_base_secs: 10,
+            backoff_cap_secs: 3600,
+            disable_after_skips: 3,
         }
     }
 }

@@ -179,14 +179,21 @@ keep = 24
 #                           #   0/负/超1/NaN 启动校验拒；读数与全文注释
 #                           #   见 config.example.toml [search] 同键
 
-# Webhook 事件外发（M64）：调度参数——订阅清单在 webhooks 表（REST
-# /api/webhooks 动态增删，管理门同 users 族）。投递语义：拉取游标 +
-# at-least-once（失败重投，轮数耗尽跳过并落 webhook.skipped 事件）；
+# Webhook 事件外发（M64 + M69 可靠性对）：调度参数——订阅清单在
+# webhooks 表（REST /api/webhooks 动态增删，管理门同 users 族）。投递
+# 语义：拉取游标 + at-least-once（失败按指数退避重投，轮数耗尽跳过并
+# 落 webhook.skipped 事件；连续 skip 达死信阈值自动禁用订阅并落
+# webhook.disabled 审计——PATCH enabled=true 重启用即重新计数）；
 # HMAC-SHA256 签名头 X-Lingtai-Signature（secret 建订阅时服务端生成）。
 [webhook]
 interval_secs = 10   # 投递轮询间隔（秒；钳 ≥1）
 batch = 100          # 单订阅单轮最大拉取事件数
 max_attempts = 5     # 单事件重投轮数上限（耗尽跳过 + webhook.skipped）
+backoff_base_secs = 10    # 指数退避基间隔（秒，M69）：失败后按
+                          #   base×2^(n-1) 间隔重投（钳 ≥1）
+backoff_cap_secs = 3600   # 退避封顶（秒，M69）
+disable_after_skips = 3   # 连续 skip 死信阈值（M69）：达此值自动禁用
+                          #   订阅（webhook.disabled 审计）；0 = 关自动禁用
 
 # 嵌入查询面前缀（M67）：instruction-aware 嵌入模型（如 Qwen3-Embedding）
 # 的 query 侧指令前缀——只作用于检索/查询嵌入，文档面恒裸文本（官方
