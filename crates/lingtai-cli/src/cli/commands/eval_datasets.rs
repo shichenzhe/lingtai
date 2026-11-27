@@ -545,6 +545,34 @@ mod tests {
         }
     }
 
+    /// 并存优先级锁（终审 minor-2）：顶键 `memories` 与 `samples` 双键并存
+    /// → 依现行代码序 memories 先命中判 Lingtai——锁住探测优先级，防未来
+    /// 重构重排特征序时静默改变并存样本的判定。
+    #[test]
+    fn detect_prefers_memories_when_coexisting_with_samples() {
+        assert_eq!(
+            detect_dataset_format(&serde_json::json!({"memories": [], "samples": []})).unwrap(),
+            DatasetFormat::Lingtai,
+            "双键并存依代码序 memories 优先于 samples"
+        );
+    }
+
+    /// 并存优先级锁（终审 minor-2）：顶层数组首元素 `question_id` 与
+    /// `conversation` 同现 → 依现行代码序 longmemeval 特征先命中（先查
+    /// question_type/question_id 再查 conversation/sample_id）判 LongMemEval
+    /// ——锁住探测优先级，防未来重构重排特征序时静默改变并存样本的判定。
+    #[test]
+    fn detect_array_prefers_question_id_over_conversation() {
+        assert_eq!(
+            detect_dataset_format(&serde_json::json!([
+                {"question_id": "q_1", "conversation": {}}
+            ]))
+            .unwrap(),
+            DatasetFormat::LongMemEval,
+            "同现依代码序 question_id 先于 conversation"
+        );
+    }
+
     /// 断言清单 3：LongMemEval answer 补格两态——在场 → 终 Dataset 的
     /// CaseSeed.answer == 官方值；缺失 → None 且**不**触发跳过（跳过计数
     /// 不增——answer 缺失不是跳过因，gold 缺失才是）。
