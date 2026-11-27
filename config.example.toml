@@ -18,6 +18,14 @@ bind = "0.0.0.0:8420"
 # 拒收 Secure cookie 导致登录失效。详见 docs/deployment.md。
 # cookie_secure = true
 
+# per-user 限流（M68，整键可选——冻结契约：本文件零新增生效键，只注释
+# 示例）：60s 固定窗内每 token 指纹的最大请求数，覆盖 /api/* 与 /mcp
+#（一层中间件；超限 429 + Retry-After + X-RateLimit-Limit/Remaining 头）。
+# 缺省不写 = 0 = 关（不挂中间件零头零行为——既有行为零漂移）；无鉴权
+# 部署无 token 可分 = 恒放行。推荐值：hooks/watch 轮询形态 ≥300（每
+# token 每分钟）；键与配额说明见 docs/configuration.md §1。
+# rate_limit_per_min = 300
+
 # 多用户账号（M9 起曾以 [auth] tokens/admins 配置段承载——**M15 已移除**：
 # 任何 [auth] 段（含空段）都会让 serve 启动报错）。账号现入库（users 表，
 # 迁移 v8），由 bootstrap 超管经管理接口统一创建与分配：

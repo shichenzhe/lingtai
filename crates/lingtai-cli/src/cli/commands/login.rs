@@ -548,6 +548,7 @@ mod tests {
                     ..LdapCfg::default()
                 }),
                 ldap_verifier: Some(verifier as Arc<dyn LdapVerifier>),
+                rate_limiter: None,
             };
             let ids =
                 AuthIdentities::db_backed(Some("boot-tok".into()), lt_for_ids).with_ldap_login();

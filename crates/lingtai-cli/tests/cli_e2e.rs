@@ -22,6 +22,7 @@ fn test_state(dir: &std::path::Path) -> AppState {
         },
         ldap: None,
         ldap_verifier: None,
+        rate_limiter: None,
     }
 }
 

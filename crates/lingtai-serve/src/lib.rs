@@ -22,6 +22,7 @@ pub mod l0;
 pub mod ldap;
 pub mod login;
 pub mod purge;
+pub mod rate_limit;
 pub mod ui;
 pub mod webhook_sched;
 pub mod webhooks;
@@ -428,6 +429,11 @@ pub struct ServerCfg {
     /// 容副本，不跑后台调度）| `"worker"`；`LINGTAI_ROLE` env 覆盖之
     /// （优先级 env > toml，沿客户端 LINGTAI_URL 同序惯例）。
     pub role: ServerRole,
+    /// per-user 固定窗限流配额（M68，T-7，R-M68-3）：60s 窗内每 token
+    /// 指纹的最大请求数。缺省 `0` = 关——不挂限流层零头零行为（零漂移
+    /// 铁则）；`>0` 启用（超限 429 + Retry-After + X-RateLimit-* 头，
+    /// `/api/*` 与 `/mcp` 一层覆盖）。
+    pub rate_limit_per_min: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -860,6 +866,8 @@ impl Default for ServerCfg {
             auth_token: None,
             cookie_secure: false,
             role: ServerRole::All,
+            // M68：0 = 限流关（零漂移缺省）
+            rate_limit_per_min: 0,
         }
     }
 }
@@ -975,6 +983,10 @@ pub struct AppState {
     /// 构造；测试注入口子——Task 4 认证管道单测填
     /// [`ldap::MockVerifier`]）。`None` = 未配 `[auth.ldap]`。
     pub ldap_verifier: Option<Arc<dyn ldap::LdapVerifier>>,
+    /// per-user 限流器（M68，T-7）：`[server] rate_limit_per_min > 0` 时
+    /// `run()` 装配；`None` = 关——api `/api/*` 与 `/mcp` 两面都不挂
+    /// 限流层（零头零行为，零漂移铁则）。见 [`rate_limit`]。
+    pub rate_limiter: Option<Arc<rate_limit::RateLimiter>>,
 }
 
 impl Clone for AppState {
@@ -989,6 +1001,7 @@ impl Clone for AppState {
             l0: self.l0.clone(),
             ldap: self.ldap.clone(),
             ldap_verifier: self.ldap_verifier.clone(),
+            rate_limiter: self.rate_limiter.clone(),
         }
     }
 }
@@ -1025,6 +1038,9 @@ pub fn build_router_with_identities(
     identities: Option<auth::AuthIdentities>,
 ) -> axum::Router {
     let st = Arc::new(state);
+    // M68（T-7）：限流器在场性快照——api `/api/*` 尾层与下方 `/mcp`
+    // 同层两处消费；None（缺省 0）= 两面都不挂层（零漂移）
+    let rate_limiter = st.rate_limiter.clone();
     // MCP：每会话一个 MemServer 实例（backend 共享同一 Arc）
     let mcp = {
         let backend = Arc::clone(&st.mcp.backend);
@@ -1040,7 +1056,19 @@ pub fn build_router_with_identities(
             StreamableHttpServerConfig::default(),
         )
     };
-    let router = api::router()
+    // M68：/mcp 同层覆盖（R-M68-4）——独立子 router 挂层再并入（UI 面
+    // 不入限流；HTTP 层 429 是传输防护，MCP wire 零变化）；None 态
+    // 短路不挂
+    let mcp_router = match rate_limiter.clone() {
+        Some(rl) => axum::Router::<Arc<AppState>>::new()
+            .route_service("/mcp", mcp)
+            .layer(axum::middleware::from_fn_with_state(
+                rl,
+                rate_limit::rate_limit_mw,
+            )),
+        None => axum::Router::<Arc<AppState>>::new().route_service("/mcp", mcp),
+    };
+    let router = api::router(rate_limiter)
         // M4-B3（R-M4-2）：/api/* 统一注入只读响应头 x-lingtai-storage
         // （sqlite|postgres，doctor 后端探测）；只挂 api 子路由——UI 与
         // /mcp 不带，只增不改向后兼容
@@ -1049,7 +1077,7 @@ pub fn build_router_with_identities(
             api::storage_header_mw,
         ))
         .merge(ui::router())
-        .route_service("/mcp", mcp);
+        .merge(mcp_router);
     match identities {
         Some(ids) => {
             // M54 Task 3（SEC-3）：cookie_secure 随身份表走（`run()` 装配，
@@ -1955,6 +1983,16 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
     // choke point `auth::set_auth_cookie`，配置随身份表走）。缺省
     // false = cookie 串逐字节不变（零漂移）。
     let identities = identities.map(|ids| ids.with_cookie_secure(cfg.server.cookie_secure));
+    // M68（T-7）：[server] rate_limit_per_min > 0 → 构造 per-user 固定窗
+    // 限流器挂 AppState（api /api/* 与 /mcp 两面中间件消费）；缺省 0 =
+    // None——两面都不挂层，零头零行为（零漂移铁则，R-M68-3）
+    let rate_limiter = (cfg.server.rate_limit_per_min > 0).then(|| {
+        tracing::info!(
+            per_min = cfg.server.rate_limit_per_min,
+            "rate limit enabled (per-user fixed window)"
+        );
+        Arc::new(rate_limit::RateLimiter::new(cfg.server.rate_limit_per_min))
+    });
     let state = AppState {
         lt,
         governance,
@@ -1965,6 +2003,7 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
         },
         ldap: ldap_cfg,
         ldap_verifier,
+        rate_limiter,
     };
     // M49(spec §1)：三调度器归调度器持有者(all/worker)；api 副本零后台
     // 任务(真·无状态,dream/ingest/backup 全收口 worker)
@@ -3462,6 +3501,7 @@ mod tests {
                 },
                 ldap: None,
                 ldap_verifier: None,
+                rate_limiter: None,
             });
             let resp = app
                 .oneshot(

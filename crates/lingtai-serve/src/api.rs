@@ -90,8 +90,12 @@ use crate::auth::{
 /// `/api/*` 响应头名（M4-B3 / R-M4-2）：`x-lingtai-storage: sqlite|postgres`。
 pub(crate) const STORAGE_HEADER: &str = "x-lingtai-storage";
 
-pub fn router() -> Router<Arc<AppState>> {
-    Router::new()
+/// `/api/*` 路由树（M1 形态）。`rate_limiter`（M68，T-7，R-M68-4）：
+/// `Some` → 尾层挂 per-user 限流中间件（一层覆盖本树全部路由；token
+/// 提取在中间件内独立做，不依赖 handler 的 guard）；`None`（缺省
+/// `rate_limit_per_min = 0`）→ 短路不挂——零头零行为零漂移。
+pub fn router(rate_limiter: Option<Arc<crate::rate_limit::RateLimiter>>) -> Router<Arc<AppState>> {
+    let routes = Router::new()
         .route("/api/search", get(search))
         .route("/api/memories", post(add_memory).get(list_memories))
         .route("/api/memories/upsert-by-source", post(upsert_by_source))
@@ -200,7 +204,17 @@ pub fn router() -> Router<Arc<AppState>> {
         .merge(crate::feedback::routes())
         // M64（spec §3）：webhook 订阅管理面四路由（users 族管理门）——
         // 同覆盖 storage 头
-        .merge(crate::webhooks::routes())
+        .merge(crate::webhooks::routes());
+    // M68（T-7）：尾层挂限流（None 态短路不挂——挂载面见函数文档；
+    // lib.rs 的 storage 头层叠在本层之外，429 响应同样携带
+    // x-lingtai-storage，与该层「错误响应同样携带」语义一致）
+    match rate_limiter {
+        Some(rl) => routes.layer(axum::middleware::from_fn_with_state(
+            rl,
+            crate::rate_limit::rate_limit_mw,
+        )),
+        None => routes,
+    }
 }
 
 /// M4-B3 中间件本体（挂在 [`crate::build_router`] 的 api 子路由上）：

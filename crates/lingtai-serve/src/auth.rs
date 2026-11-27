@@ -829,7 +829,8 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 // ---- 三通道凭证提取（缺失/不可解析 → ""，与空串凭证同拒） ----
 
 /// `Authorization: Bearer <t>` → t（scheme 大小写不敏感，RFC 7235）。
-fn bearer_token(headers: &HeaderMap) -> &str {
+///（pub(crate)：M68 限流中间件同源消费——三通道提取不复制口径。）
+pub(crate) fn bearer_token(headers: &HeaderMap) -> &str {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -840,7 +841,7 @@ fn bearer_token(headers: &HeaderMap) -> &str {
 }
 
 /// `X-Lingtai-Token: <t>` → t。
-fn x_lingtai_token(headers: &HeaderMap) -> &str {
+pub(crate) fn x_lingtai_token(headers: &HeaderMap) -> &str {
     headers
         .get("x-lingtai-token")
         .and_then(|v| v.to_str().ok())
@@ -849,7 +850,7 @@ fn x_lingtai_token(headers: &HeaderMap) -> &str {
 }
 
 /// cookie `lingtai_auth=<t>` → t（多条 Cookie 头、多对 cookie 中找首个）。
-fn cookie_token(headers: &HeaderMap) -> &str {
+pub(crate) fn cookie_token(headers: &HeaderMap) -> &str {
     for value in headers.get_all(header::COOKIE) {
         let Ok(v) = value.to_str() else { continue };
         for pair in v.split(';') {

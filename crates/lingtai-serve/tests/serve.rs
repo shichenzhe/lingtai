@@ -73,6 +73,7 @@ fn test_state(dir: &Path) -> AppState {
         },
         ldap: None,
         ldap_verifier: None,
+        rate_limiter: None,
     }
 }
 
@@ -1901,6 +1902,7 @@ fn ui_state(dir: &Path) -> (Arc<Lingtai>, axum::Router) {
         },
         ldap: None,
         ldap_verifier: None,
+        rate_limiter: None,
     });
     (lt, app)
 }
@@ -2624,6 +2626,7 @@ fn state_with_embedder(dir: &Path, embedder: Option<Embedder>) -> (Arc<Lingtai>,
         },
         ldap: None,
         ldap_verifier: None,
+        rate_limiter: None,
     });
     (lt, app)
 }
@@ -3455,6 +3458,7 @@ async fn patch_and_status_guard_archived_atomically() {
         },
         ldap: None,
         ldap_verifier: None,
+        rate_limiter: None,
     });
 
     let resp = post_json(
@@ -5515,6 +5519,7 @@ async fn search_graph_hits_wire_three_states() {
         },
         ldap: None,
         ldap_verifier: None,
+        rate_limiter: None,
     });
 
     // 态一：disabled（缺省）——图在库中键也不出现（响应形状零漂移）
@@ -5671,6 +5676,7 @@ async fn search_graph_hits_storage_error_fails_open() {
         },
         ldap: None,
         ldap_verifier: None,
+        rate_limiter: None,
     });
 
     // 对照组：库完好时键在场（锚定 setup 真出块）
@@ -5718,5 +5724,266 @@ async fn search_graph_hits_storage_error_fails_open() {
     assert!(
         out.contains("no such table"),
         "{{e:#}} 因果链尾根因在场：{out}"
+    );
+}
+
+// ---- M68（T-7）：per-user 限流——固定窗/429+头/两 token 隔离/无鉴权透
+// ---- 过/缺省零漂移锚/mcp 覆盖（spec §3；R-M68-1..5） ----
+
+/// M68 e2e 夹具：生产形态 DB 双源身份（bootstrap 超管 + users 表，与
+/// `common::authed_test_app` 同构）+ 限流器入参化（`per_min = 0` → None，
+/// 零漂移锚形态）。`bootstrap = None` = 无鉴权直通（`build_router`）。
+/// 返回 app 与同源 `Arc<Lingtai>`（两 token 隔离用例建二号用户走 API 面）。
+fn rate_limited_app(
+    dir: &Path,
+    per_min: u64,
+    bootstrap: Option<&str>,
+) -> (axum::Router, Arc<Lingtai>) {
+    let lt = Arc::new(Lingtai::open(dir).unwrap());
+    let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
+    let state = AppState {
+        lt: Arc::clone(&lt),
+        governance: lingtai_serve::governance::GovernanceGate::default(),
+        l0: lingtai_serve::l0::GenState::default(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:default".into(),
+        },
+        ldap: None,
+        ldap_verifier: None,
+        rate_limiter: (per_min > 0)
+            .then(|| Arc::new(lingtai_serve::rate_limit::RateLimiter::new(per_min))),
+    };
+    match bootstrap {
+        Some(t) => {
+            let ids = lingtai_serve::auth::AuthIdentities::db_backed(
+                Some(t.to_string()),
+                Arc::clone(&lt),
+            );
+            (
+                lingtai_serve::build_router_with_identities(state, Some(ids)),
+                lt,
+            )
+        }
+        None => (build_router(state), lt),
+    }
+}
+
+/// 带 Bearer 头的 GET（限流键 = token 指纹——请求必须呈递 token）。
+async fn get_bearer(app: &axum::Router, uri: &str, token: &str) -> axum::http::Response<Body> {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+/// 2/min：前两请求放行且恒挂 Limit/Remaining 两头（R-M68-5 可观测性），
+/// 第三请求 429 + Retry-After（窗剩余秒）+ Remaining: 0。
+#[tokio::test]
+async fn rate_limit_denies_third_request_with_headers() {
+    let dir = DataDir::new();
+    let (app, _lt) = rate_limited_app(dir.path(), 2, Some("m68-tok-a"));
+
+    // 前两请求：200 + 两头（余量递减 1 → 0）
+    for expect_remaining in ["1", "0"] {
+        let resp = get_bearer(&app, "/api/search?q=x", "m68-tok-a").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-ratelimit-limit")
+                .and_then(|v| v.to_str().ok()),
+            Some("2"),
+            "启用时恒挂 X-RateLimit-Limit（R-M68-5）"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok()),
+            Some(expect_remaining)
+        );
+    }
+
+    // 第三请求：429 + Retry-After（窗剩余秒 1..=60）+ Remaining: 0
+    let resp = get_bearer(&app, "/api/search?q=x", "m68-tok-a").await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_after = resp
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .expect("429 应带 Retry-After");
+    let retry_after: u64 = retry_after.parse().expect("Retry-After 应为秒整数");
+    assert!(
+        (1..=60).contains(&retry_after),
+        "Retry-After 应为窗剩余秒（1..=60）：{retry_after}"
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-ratelimit-limit")
+            .and_then(|v| v.to_str().ok()),
+        Some("2")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+}
+
+/// 两 token 隔离（R-M68-2 键 = token 指纹）：二号用户打满配额只拒自己，
+/// bootstrap 计数不受牵连。
+#[tokio::test]
+async fn rate_limit_keys_isolate_tokens() {
+    let dir = DataDir::new();
+    let (app, _lt) = rate_limited_app(dir.path(), 2, Some("m68-bootstrap"));
+
+    // bootstrap 建二号用户（生产同一条链路；bootstrap 本键计 1 次）
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/users")
+                .header(header::AUTHORIZATION, "Bearer m68-bootstrap")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"username":"m68alice","is_admin":false}"#.to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED, "bootstrap 建号应 201");
+    let v = json_body(resp).await;
+    let tok_b = v["token"].as_str().expect("建号响应应含 token").to_string();
+
+    // tok_b 打满 2/min → 第三次 429
+    for _ in 0..2 {
+        let resp = get_bearer(&app, "/api/search?q=x", &tok_b).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    let resp = get_bearer(&app, "/api/search?q=x", &tok_b).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "tok_b 应被限");
+
+    // bootstrap 才计 1 次（建号）——隔离，仍放行
+    let resp = get_bearer(&app, "/api/search?q=x", "m68-bootstrap").await;
+    assert_eq!(resp.status(), StatusCode::OK, "他键耗尽不应牵连 bootstrap");
+}
+
+/// 无鉴权态（限流器在场但请求无 token）：恒放行、不计数不挂头
+/// （R-M68-2：无键可分纯透传——控制器裁定）。
+#[tokio::test]
+async fn rate_limit_no_token_passes_through_without_headers() {
+    let dir = DataDir::new();
+    let (app, _lt) = rate_limited_app(dir.path(), 1, None);
+
+    // 配额 1 也拦不住：无 token 请求超限次数全放行、零限流头
+    for _ in 0..3 {
+        let resp = get(&app, "/api/search?q=x").await;
+        assert_eq!(resp.status(), StatusCode::OK, "无 token 恒放行");
+        assert!(
+            resp.headers().get("x-ratelimit-limit").is_none(),
+            "无键透传不挂 X-RateLimit-Limit"
+        );
+        assert!(
+            resp.headers().get("x-ratelimit-remaining").is_none(),
+            "无键透传不挂 X-RateLimit-Remaining"
+        );
+        assert!(
+            resp.headers().get(header::RETRY_AFTER).is_none(),
+            "无键透传不挂 Retry-After"
+        );
+    }
+}
+
+/// 缺省零漂移锚（R-M68-3）：`rate_limit_per_min = 0` → 不挂层——带 token
+/// 连打也零 429 零头（既有行为逐字节不变的显式锚点）。
+#[tokio::test]
+async fn rate_limit_default_off_zero_drift() {
+    let dir = DataDir::new();
+    let (app, _lt) = rate_limited_app(dir.path(), 0, Some("m68-tok-z"));
+
+    for _ in 0..3 {
+        let resp = get_bearer(&app, "/api/search?q=x", "m68-tok-z").await;
+        assert_eq!(resp.status(), StatusCode::OK, "缺省关：恒放行");
+        assert!(
+            resp.headers().get("x-ratelimit-limit").is_none(),
+            "缺省关：零限流头"
+        );
+        assert!(resp.headers().get(header::RETRY_AFTER).is_none());
+    }
+}
+
+/// /mcp 同层覆盖（R-M68-4）：HTTP 层 429——前两请求穿到 MCP 服务（非
+/// 429 即证未拦），第三请求中间件直拒 429 + Retry-After（wire 零变化，
+/// 传输层防护）。
+#[tokio::test]
+async fn rate_limit_covers_mcp_endpoint() {
+    let dir = DataDir::new();
+    let (app, _lt) = rate_limited_app(dir.path(), 2, Some("m68-tok-m"));
+
+    async fn post_mcp(app: &axum::Router) -> axum::http::Response<Body> {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::AUTHORIZATION, "Bearer m68-tok-m")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, "application/json, text/event-stream")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                            "params": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": {},
+                                "clientInfo": {"name": "m68-rate-limit-test", "version": "0"}
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    // 前两请求：穿到 MCP 服务（应答 initialize，非 429）+ 恒挂两头
+    for expect_remaining in ["1", "0"] {
+        let resp = post_mcp(&app).await;
+        assert_ne!(
+            resp.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "配额内不应拦 MCP"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-ratelimit-limit")
+                .and_then(|v| v.to_str().ok()),
+            Some("2")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok()),
+            Some(expect_remaining)
+        );
+    }
+
+    // 第三请求：429 + Retry-After（HTTP 层传输防护，wire 不动）
+    let resp = post_mcp(&app).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(resp.headers().get(header::RETRY_AFTER).is_some());
+    assert_eq!(
+        resp.headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
     );
 }

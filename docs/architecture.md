@@ -540,6 +540,7 @@ Connection strings (postgres/mysql/redis etc. user:pass@), the api_key assignmen
 ### 11.2 Others
 
 - Secrets never enter logs/argv (pg_dump, DSNs — see docs/deployment.md); the LLM api_key enters only the client constructor.
+- Per-user rate limiting (M68): `[server] rate_limit_per_min > 0` mounts a 60s fixed-window counter keyed by **token fingerprint** (first 16 hex of sha256(token); extraction shares the auth three channels, no identity-table resolution; super-admin not exempt) as one middleware layer over `/api/*` + `/mcp` — over-quota answers HTTP 429 + `Retry-After` + `X-RateLimit-Limit`/`X-RateLimit-Remaining` (transport-level guard, MCP wire unchanged); default 0 = not mounted (zero drift); token-less requests pass through uncounted. Key in [docs/configuration.md](configuration.md) §1.
 - The LLM-input-side redact of L0/dream is the sole defense line of the ledger chain (L0 metadata machine/session_id/agent is not filtered — the same gauge as dream, non-credential class).
 - UI html_escape covers everything; SQL is parameterized throughout (including the time-filter boundary-normalized strings).
 - transcripts raw text is not redacted; tenant isolation (the owner gate + the handoff-note narrow-release invariant owner==from_user) is its security boundary.

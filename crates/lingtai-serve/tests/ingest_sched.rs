@@ -28,6 +28,7 @@ fn test_state(dir: &std::path::Path) -> AppState {
         l0: lingtai_serve::l0::GenState::default(),
         ldap: None,
         ldap_verifier: None,
+        rate_limiter: None,
     }
 }
 

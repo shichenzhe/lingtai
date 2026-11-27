@@ -48,6 +48,7 @@ fn spawn_authed_serve(rt: &tokio::runtime::Runtime, data: &Path) -> String {
                 },
                 ldap: None,
                 ldap_verifier: None,
+                rate_limiter: None,
             },
             Some(TOK.into()),
         );

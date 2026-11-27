@@ -17,6 +17,7 @@
 | `server.auth_token` | 无 | bootstrap 超管（可选；users 表多用户的管理通道） |
 | `server.role` | `all` | 集群角色：`all`（缺省，零漂移）/ `api`（无状态读扩容副本——不持守卫锁、不 spawn 调度器）/ `worker`（调度器持有者，行为同 all）；`LINGTAI_ROLE` env 覆盖（env > toml；未设/空串不覆盖，未知值启动报错）；集群角色仅 PG，`api` 拒绝 `bm25_backend="tantivy"`。见 [docs/deployment.md](deployment.md) §7 形态 C |
 | `server.cookie_secure` | false | 登录 cookie Secure 标记（M54 SEC-3）：`true` 时登录 cookie（`?token=` 换发与 `/login` 表单两流）追加 `Secure`——HTTPS（TLS 终结/反代）部署用；纯 HTTP 勿开（浏览器拒收 Secure cookie，登录失效）。见 [docs/deployment.md](deployment.md) §5 |
+| `server.rate_limit_per_min` | 0（关） | per-user 限流（M68）：**60s 固定窗内每 token 指纹**的最大请求数（键 = sha256(token) 前 16 hex；提取与鉴权三通道 Bearer / X-Lingtai-Token / cookie 同源，不查身份表；不豁免超管）。一层中间件覆盖 `/api/*` + `/mcp`（HTTP 层 429 传输防护——MCP wire 零变化）。超限 → `429` + `Retry-After: <窗剩余秒>` + `X-RateLimit-Limit`/`X-RateLimit-Remaining: 0`；启用期间每个被计数的响应恒挂 Limit/Remaining 两头。**0 = 关——不挂中间件、零头、零行为漂移**；无 token 请求恒透传（无键不计数不挂头）。hooks/watch 轮询形态推荐 ≥ 300/min |
 | `[auth]`（tokens/admins 等旧键） | — | **已移除（M15）**：TOML **解析层**即拒、报错指名键；账号走 users 表 |
 | `[auth]` 空段（无 ldap 子键） | — | **已移除（M15）**：唯一能走到启动检查的形态——启动报错附迁移指引 |
 | `[auth.ldap]` | 段缺失 = 关（零漂移） | **LDAP 身份源（M50）**——键表见下；绑定形态二选一 |

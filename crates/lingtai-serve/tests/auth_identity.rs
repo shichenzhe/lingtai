@@ -71,6 +71,7 @@ fn test_state(dir: &Path) -> AppState {
         },
         ldap: None,
         ldap_verifier: None,
+        rate_limiter: None,
     }
 }
 
