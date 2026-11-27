@@ -86,7 +86,7 @@
 
 ### GAP-8 文档/多模态摄取（会话外知识源）
 
-> **多模态子面已领取（2026-11-28）**：M70 · 分支 `m70-media-refs` · 领用会话 = 主推进会话（M67 线延续）——会话图片引用占位行（`[图片 sha256=<指纹> mime=…]`，本体留源 JSONL；覆盖顶层 + tool_result 内 image）；spec `docs/specs/2026-11-28-lingtai-m70-media-refs-design.md`。**文档摄取子面维持递延**（定位张力成立，未领）。
+> **多模态子面已完成，M70 已合并 main（no-ff 87e6e6a，2026-11-28 协调会话串行合并）**：M70 · 分支 `m70-media-refs` · 领用会话 = 主推进会话（M67 线延续）——会话图片引用占位行（`[图片 sha256=<指纹> mime=…]`，本体留源 JSONL；覆盖顶层 + tool_result 内 image）；五提交（回标 `9fde1c2` → 实现 `8f9bad9` → 文档双语 `a97c0a4` → spec 补落 `490711a`〔首写假成功快审实证后补〕→ 快审修复 `a600d88`）；spec `docs/specs/2026-11-28-lingtai-m70-media-refs-design.md` R-M70-1..5；快审 READY_WITH_MINOR 三项全收口；test-all rc=0 1629 passed（含 M69/M71 并流增量）；树指纹 `71a3002` 终验 + 文件交集零代码交汇（代码树恒等免复跑）。**文档摄取子面维持递延**（定位张力成立，未领）。
 
 - **业界背景**：Supermemory `/v3/add` 多模态（PDF/网页/图片/音频）+ 连接器（Notion/GDrive/S3/Gmail/GitHub/Crawler）；Mem0 图片/PDF；Zep v4 企业连接器矩阵（Drive/Slack/Notion/Gmail/Teams/SharePoint/Snowflake/Databricks）；Basic Memory 是 markdown 知识库形态。
 - **灵台现状**：只吃 agent 会话日志（ingest 10+2 家）+ 手工 save。**多模态是真实损失**：Claude Code 会话含大量截图，采集时全部丢弃（自家远期已列「多模态记忆」）。文档摄取则与「记忆底账 ≠ RAG 知识库」的定位有张力——**需先裁定边界再动工**。
