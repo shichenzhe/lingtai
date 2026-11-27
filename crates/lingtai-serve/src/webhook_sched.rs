@@ -1,8 +1,9 @@
-//! M64 webhook 投递调度器（spec 2026-11-27 §4）：拉取游标模型（用户
-//! 裁定 R-M64-1——零侵入不动 append_event 写点、崩溃安全：游标与
-//! attempts 全持久）。周期 tick 读 enabled 订阅 → `list_events_since`
-//! 游标增量拉取 → kinds 过滤（空 = 全部；`prefix.*` 通配 + 精确，容
-//! 未知 kind——kind 命名空间对 MCP capture 开放）→ 逐条 POST 外发。
+//! M64 webhook 投递调度器（spec 2026-11-27 §4）+ M69 指数退避/死信
+//! 自动禁用（spec 2026-11-27 §2）：拉取游标模型（用户裁定 R-M64-1
+//! ——零侵入不动 append_event 写点、崩溃安全：游标与 attempts 全持
+//! 久）。周期 tick 读 enabled 订阅 → `list_events_since` 游标增量拉
+//! 取 → kinds 过滤（空 = 全部；`prefix.*` 通配 + 精确，容未知
+//! kind——kind 命名空间对 MCP capture 开放）→ 逐条 POST 外发。
 //!
 //! 投递形态：envelope = Event 全字段 JSON；头 `X-Lingtai-Event` /
 //! `X-Lingtai-Delivery`（投递 ULID，接收方对账去重）/ `X-Lingtai-
@@ -17,6 +18,16 @@
 //! `webhook.skipped` 事件（可观测）+ 删 kv + 游标推进过该条（毒丸不卡）。
 //! 成功批末一次 `set_webhook_cursor`（最后成功 event id）。
 //!
+//! M69 可靠性对（R-M69-1/2，缺省即启用——安全默认）：
+//! - **指数退避**：失败写 `webhook:next:{sub}:{event}` = now +
+//!   min(base×2^(attempts-1), cap)（unix 秒）；tick 扫到事件且 next >
+//!   now → 本轮不试（游标停/attempts 不增，保序头阻塞不变）；成功或
+//!   跳过（≥max）删 next。旧数据键缺席 → 立即可试（零漂移兼容）。
+//! - **死信自动禁用**：`webhook:dead:{sub}` 计连续 skip（每次 ≥max
+//!   跳过 +1，任一成功清零）；≥ `disable_after_skips`（0 = 关）→ 订阅
+//!   enabled=false + `webhook.disabled` 审计事件 + 删 dead/att/next
+//!   （PATCH enabled=true 重启用即重新计数）。
+//!
 //! 稳态安静（ingest 同口径）：零事件零投递不落 events；零订阅 tick 首查
 //! 即短路（R-M64-7：调度器恒 spawn——订阅动态增删，REST 创建即刻生效，
 //! 无配置开关；零漂移 = 空转不写库不落事件）。
@@ -29,7 +40,7 @@ use lingtai_core::backend::WebhookRecord;
 use lingtai_core::model::NewEvent;
 use sha2::Digest as _;
 
-use crate::{AppState, ServeConfig};
+use crate::{AppState, ServeConfig, WebhookCfg};
 
 /// 投递请求超时（webhook 惯例：秒级——慢端点不得拖垮整轮 tick）。
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -48,8 +59,7 @@ pub fn spawn_with_client(
     client: Option<reqwest::Client>,
 ) -> tokio::task::JoinHandle<()> {
     let interval = cfg.interval_secs.max(1);
-    let batch = cfg.batch.max(1);
-    let max_attempts = cfg.max_attempts.max(1);
+    let cfg = cfg.clone();
     let state = Arc::new(state);
     let client = client.unwrap_or_else(|| {
         reqwest::Client::builder()
@@ -63,19 +73,29 @@ pub fn spawn_with_client(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            if let Err(e) = tick(&state, &client, batch, max_attempts).await {
+            if let Err(e) = tick(&state, &client, &cfg, unix_now_secs()).await {
                 tracing::warn!(error = %e, "webhook: 本轮失败（游标不动，下轮重试）");
             }
         }
     })
 }
 
-/// 单轮投递：逐订阅拉取→过滤→外发→推游标。
-async fn tick(
-    state: &Arc<AppState>,
+/// 系统时钟 unix 秒——退避基准用壁钟而非单调钟：next: kv 跨重启持久，
+/// 两时钟在同进程内才可比（崩溃重启后 monotonic 归零会令退避立即失效）。
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 单轮投递：逐订阅拉取→过滤→外发→推游标。`now_secs` 显式注入（时钟
+/// 注入面：集成测试直调控制退避节奏——spawn 循环传系统时钟现算值）。
+pub async fn tick(
+    state: &AppState,
     client: &reqwest::Client,
-    batch: u32,
-    max_attempts: u64,
+    cfg: &WebhookCfg,
+    now_secs: u64,
 ) -> anyhow::Result<()> {
     let lt = &state.lt;
     // 零订阅短路（R-M64-7：空转零成本——一次 SELECT 即返回）
@@ -90,20 +110,25 @@ async fn tick(
         return Ok(());
     }
     for sub in subs {
-        deliver_one_sub(lt, client, &sub, batch, max_attempts).await?;
+        deliver_one_sub(lt, client, &sub, cfg, now_secs).await?;
     }
     Ok(())
 }
 
 /// 单订阅投递（存储层 Err 上抛停本轮后续订阅——下轮自愈，语义同
-/// ingest「失败不推水位」；投递失败本身在内部消化为日志 + attempts）。
+/// ingest「失败不推水位」；投递失败本身在内部消化为日志 + kv 计数）。
 async fn deliver_one_sub(
     lt: &Arc<lingtai_core::Lingtai>,
     client: &reqwest::Client,
     sub: &WebhookRecord,
-    batch: u32,
-    max_attempts: u64,
+    cfg: &WebhookCfg,
+    now: u64,
 ) -> anyhow::Result<()> {
+    let batch = cfg.batch.max(1);
+    let max_attempts = cfg.max_attempts.max(1);
+    let base = cfg.backoff_base_secs.max(1);
+    let cap = cfg.backoff_cap_secs;
+    let threshold = cfg.disable_after_skips;
     let events = lt
         .store
         .list_events_since(&sub.last_delivered_id, batch)
@@ -117,12 +142,37 @@ async fn deliver_one_sub(
             last_ok = Some(&ev.id); // 过滤掉的事件 = 无需投递，游标照推
             continue;
         }
+        // M69 R-M69-1：退避未到期 → 本轮不试（游标停/attempts 不增；
+        // 保序头阻塞同款 break——后续事件不得越过）。键缺席/值损坏 =
+        // 立即可试（旧数据零漂移兼容）。
+        if let Some(next) = lt
+            .store
+            .get_dream_state(&next_key(&sub.id, &ev.id))
+            .await?
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            if next > now {
+                tracing::debug!(
+                    webhook = %sub.id,
+                    event = %ev.id,
+                    next,
+                    "webhook 退避未到期，本轮不试（游标停）"
+                );
+                break;
+            }
+        }
         match deliver(client, sub, ev).await {
             Ok(()) => {
                 last_ok = Some(&ev.id);
-                // 重投成功后删 attempts 计数行（I-3：UPSERT 空串不删行会
-                // 随事件量×订阅数无界累积；删除才是真清理）
+                // 重投成功后删 attempts/next 计数键（I-3：UPSERT 空串不
+                // 删行会随事件量×订阅数无界累积；删除才是真清理）+ 死信
+                // 计数清零（M69 R-M69-2：任一成功即清——缺键 = 0）
                 let _ = lt.store.delete_dream_state(&att_key(&sub.id, &ev.id)).await;
+                let _ = lt
+                    .store
+                    .delete_dream_state(&next_key(&sub.id, &ev.id))
+                    .await;
+                let _ = lt.store.delete_dream_state(&dead_key(&sub.id)).await;
             }
             Err(e) => {
                 let key = att_key(&sub.id, &ev.id);
@@ -139,10 +189,18 @@ async fn deliver_one_sub(
                         event = %ev.id,
                         attempts,
                         error = %e,
-                        "webhook 投递失败（游标停，保序头阻塞，下轮重投）"
+                        "webhook 投递失败（游标停，保序头阻塞，退避后重投）"
                     );
                     lt.store
                         .set_dream_state(&key, &attempts.to_string())
+                        .await?;
+                    // M69 R-M69-1：写下次可试时刻（unix 秒，kv 持久——
+                    // 崩溃重启后退避不丢，同 attempts 语义）
+                    lt.store
+                        .set_dream_state(
+                            &next_key(&sub.id, &ev.id),
+                            &(now + backoff_secs(base, cap, attempts)).to_string(),
+                        )
                         .await?;
                     break; // R-M64-5：头阻塞——本订阅后续不投
                 }
@@ -157,6 +215,10 @@ async fn deliver_one_sub(
                     "webhook 重投轮数耗尽，跳过该事件（可观测落 webhook.skipped）"
                 );
                 let _ = lt.store.delete_dream_state(&key).await;
+                let _ = lt
+                    .store
+                    .delete_dream_state(&next_key(&sub.id, &ev.id))
+                    .await;
                 if ev.kind != "webhook.skipped" {
                     lt.store
                         .append_event(&NewEvent {
@@ -173,6 +235,46 @@ async fn deliver_one_sub(
                         .await?;
                 }
                 last_ok = Some(&ev.id);
+                // M69 R-M69-2：死信计数（连续 skip；键缺席 = 0 起步）。
+                // 阈值 0 = 关自动禁用（计数照走，可观测面保留）。
+                let dkey = dead_key(&sub.id);
+                let dead: u64 = lt
+                    .store
+                    .get_dream_state(&dkey)
+                    .await?
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0)
+                    + 1;
+                if threshold > 0 && dead >= threshold {
+                    tracing::warn!(
+                        webhook = %sub.id,
+                        consecutive_skips = dead,
+                        threshold,
+                        "webhook 死信阈值达限，自动禁用订阅（webhook.disabled 审计；PATCH enabled=true 重启用重新计数）"
+                    );
+                    // set enabled=false（core 既有 CRUD 复用；行不存在
+                    // = 并发删除，None 静默）→ 审计事件 → 清键
+                    lt.store
+                        .update_webhook(&sub.id, None, None, Some(false))
+                        .await?;
+                    lt.store
+                        .append_event(&NewEvent {
+                            kind: "webhook.disabled".into(),
+                            actor: "webhook".into(),
+                            payload: serde_json::json!({
+                                "webhook_id": sub.id,
+                                "url": sub.url,
+                                "consecutive_skips": dead,
+                                "threshold": threshold,
+                            }),
+                        })
+                        .await?;
+                    let _ = lt.store.delete_dream_state(&dkey).await;
+                    // 已禁用：本订阅本轮后续不再尝试（游标已过毒丸——
+                    // 未投的后续事件在重启用后自续，at-least-once 不破）
+                    break;
+                }
+                lt.store.set_dream_state(&dkey, &dead.to_string()).await?;
             }
         }
     }
@@ -200,6 +302,25 @@ fn kind_matches(kinds: &[String], kind: &str) -> bool {
 /// attempts kv 键（dream_state 命名空间，ingest: 前缀同族隔离）。
 fn att_key(sub_id: &str, event_id: &str) -> String {
     format!("webhook:att:{sub_id}:{event_id}")
+}
+
+/// 退避到期时刻 kv 键（M69 R-M69-1，与 att 同族同生命周期）。
+fn next_key(sub_id: &str, event_id: &str) -> String {
+    format!("webhook:next:{sub_id}:{event_id}")
+}
+
+/// 死信计数 kv 键（M69 R-M69-2，订阅级——跨事件连续 skip）。
+fn dead_key(sub_id: &str) -> String {
+    format!("webhook:dead:{sub_id}")
+}
+
+/// 指数退避间隔（M69 R-M69-1）：`min(base × 2^(attempts-1), cap)`，
+/// attempts 为失败后的新值（≥1：1→base、2→2b、3→4b…）。位移钳 30 +
+/// saturating_mul 双保险防 u64 溢出（base=10 时 2^9 已触 cap，钳位只
+/// 对极端 base 生效）；base 钳 ≥1（0 配置不退化成零退避）。
+fn backoff_secs(base: u64, cap: u64, attempts: u64) -> u64 {
+    let shift = attempts.saturating_sub(1).min(30);
+    base.max(1).saturating_mul(1u64 << shift).min(cap)
 }
 
 /// 单条投递：POST envelope + 三头（Event/Delivery/Signature）。
@@ -336,5 +457,23 @@ mod tests {
             &s(&["memory.feedback"]),
             "memory.edit_proposed"
         ));
+    }
+
+    /// M69 退避曲线：几何增长（1→base、2→2b、3→4b）+ cap 封顶 + base
+    /// 钳 ≥1 + 溢出安全（位移 30 钳 + saturating_mul）。
+    #[test]
+    fn backoff_curve_geometric_and_capped() {
+        assert_eq!(backoff_secs(10, 3600, 1), 10);
+        assert_eq!(backoff_secs(10, 3600, 2), 20);
+        assert_eq!(backoff_secs(10, 3600, 3), 40);
+        assert_eq!(backoff_secs(10, 3600, 9), 2560);
+        assert_eq!(backoff_secs(10, 3600, 10), 3600, "5120 触 cap 封顶");
+        assert_eq!(backoff_secs(10, 3600, 1000), 3600, "attempts 再大恒 cap");
+        // base 钳 ≥1：0 配置按 1 起算，不产生零退避
+        assert_eq!(backoff_secs(0, 3600, 3), 4);
+        // 溢出安全：极端 base 位移后 saturating 不 panic
+        assert_eq!(backoff_secs(u64::MAX, u64::MAX, 40), u64::MAX);
+        // cap < base：min 直取 cap（显式收紧合法）
+        assert_eq!(backoff_secs(10, 5, 1), 5);
     }
 }
