@@ -15,11 +15,11 @@
 ## 3. 多 Agent 会话采集（`lingtai-ingest`）
 
 - **多 Agent 会话采集（`lingtai-ingest`）**：registry 10 家可解析 agent（claude-code / codex / gemini-cli / opencode / pi / cursor / trae 同文件双实例 / workbuddy / deepseek-harness / qoder）+ 2 个 stub 等格式样本（qwen-office / doubao-work——registry 报错指路）。公共层 extract.rs：30min 窗/20 消息切段、24k 截断、凭据脱敏必过滤、at 时间保真、machine=`hostname -s`。三个消费面同键幂等收敛 `(owner, machine, session_id)`：
-  - `lingtai import`：存量历史一次性导入（--since/--limit/--dry-run）；
+  - `lingtai ingest`：存量历史一次性导入（--since/--limit/--dry-run）；
   - serve `ingest_sched`：增量调度（`[ingest]` agents/interval_secs=300/quiet_secs=120；`agents` 空 = 不 spawn；水位复用 dream_state `ingest:<agent>:<path>` 键；事件 `ingest.scan`）；
   - session-end hook：Claude Code 会话结束上报（见本文 §4）。
 
-  各家 adapter 带实测**默认扫描根**（`default_roots()`，缺省用存在者；全缺时 `import` 报错列出默认根，用 `--path <root>` 指定）；SQLite 形态源一律**只读打开**（缺表/缺库 = 空扫描非错误）。
+  各家 adapter 带实测**默认扫描根**（`default_roots()`，缺省用存在者；全缺时 `ingest` 报错列出默认根，用 `--path <root>` 指定）；SQLite 形态源一律**只读打开**（缺表/缺库 = 空扫描非错误）。
 
 ## 4. Agent 客户端接入（MCP）
 

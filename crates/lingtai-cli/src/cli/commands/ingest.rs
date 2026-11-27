@@ -1,5 +1,6 @@
-//! import 子命令（spec §6，多 Agent 采集）：Agent session 历史导入一等
-//! 命令。CLI 是远程消费方——REST 调 serve 的 `POST /api/capture`
+//! ingest 子命令（R-M58-1 前身 `import`；spec §6，多 Agent 采集）：Agent
+//! session 历史导入一等命令。CLI 是远程消费方——REST 调 serve 的
+//! `POST /api/capture`
 //! （kind=transcript，payload 带 `at` 时间保真），绝不直连 Store（铁则同
 //! embed/watch）。幂等可重放：同键 (owner, machine, session_id) DELETE+
 //! INSERT，内容一致判 exact 无版本污染（重复导入安全，不做前置去重查询）。
@@ -37,7 +38,7 @@ pub struct ImportReport {
     pub at_last: Option<String>,
 }
 
-/// import 子命令入口：解析服务端地址后走 [`run_import`]，stdout 打一行摘要。
+/// ingest 子命令入口：解析服务端地址后走 [`run_import`]，stdout 打一行摘要。
 pub fn execute(
     agent: String,
     path: Option<PathBuf>,
@@ -197,7 +198,7 @@ pub(crate) async fn run_import_with(
                 }
             }
             Err(e) => {
-                tracing::warn!(error = %e, file = %f.path.display(), "import: 解析失败跳过");
+                tracing::warn!(error = %e, file = %f.path.display(), "ingest: 解析失败跳过");
                 st.skipped_files += 1;
             }
         }

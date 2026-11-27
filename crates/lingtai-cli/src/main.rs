@@ -115,13 +115,13 @@ fn main() -> anyhow::Result<()> {
             cli::commands::doctor::execute(&c.server_url, c.effective_auth_token())?
         }
         Command::Embed { batch } => cli::commands::embed::execute(batch, cli.config.as_deref())?,
-        Command::Import {
+        Command::Ingest {
             agent,
             path,
             since,
             limit,
             dry_run,
-        } => cli::commands::import::execute(
+        } => cli::commands::ingest::execute(
             agent,
             path,
             since,

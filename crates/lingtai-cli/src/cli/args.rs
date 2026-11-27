@@ -148,8 +148,9 @@ pub enum Command {
         #[arg(long, default_value_t = 32)]
         batch: usize,
     },
-    /// Agent session 历史导入（多 Agent 采集，spec 2026-11-23；--dry-run 只打印摘要）
-    Import {
+    /// Agent session 历史导入（多 Agent 采集，spec 2026-11-23；--dry-run 只打印摘要；
+    ///   R-M58-1 前身子命令名 import）
+    Ingest {
         /// Agent 名（claude-code / pi / opencode / codex / gemini-cli / cursor / trae /
         ///   qoder 等已实现面；仍为 stub 的注册名报"暂未支持"——支持矩阵见 README）
         agent: String,
@@ -812,5 +813,61 @@ mod tests {
         assert!(Cli::try_parse_from(["lingtai", "install", "gemini-cli"]).is_err());
         // target 缺失拒绝
         assert!(Cli::try_parse_from(["lingtai", "install"]).is_err());
+    }
+
+    #[test]
+    fn ingest_subcommand_parses_and_old_import_name_is_gone() {
+        // R-M58-1：transcripts 采集子命令 `import` 改名 `ingest`（语义对齐
+        // lingtai-ingest crate；不保留别名）。旧名让位——M58 后续任务以
+        // `import` 承接他牌记忆导入新面（无位置参数），带位置参数的旧调用
+        // 形在本锁定下持续非法。
+        let cli = Cli::try_parse_from([
+            "lingtai",
+            "ingest",
+            "claude-code",
+            "--path",
+            "/tmp/sessions",
+            "--since",
+            "2026-01-01T00:00:00Z",
+            "--limit",
+            "5",
+            "--dry-run",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Ingest {
+                agent,
+                path,
+                since,
+                limit,
+                dry_run,
+            } => {
+                assert_eq!(agent, "claude-code");
+                assert_eq!(path, Some(PathBuf::from("/tmp/sessions")));
+                assert_eq!(since.as_deref(), Some("2026-01-01T00:00:00Z"));
+                assert_eq!(limit, Some(5));
+                assert!(dry_run);
+            }
+            other => panic!("应解析为 Ingest，实际 {other:?}"),
+        }
+        // 最小缺省形：仅必填 agent，其余 flag 全缺省
+        let cli = Cli::try_parse_from(["lingtai", "ingest", "claude-code"]).unwrap();
+        match cli.command {
+            Command::Ingest {
+                path,
+                since,
+                limit,
+                dry_run,
+                ..
+            } => {
+                assert_eq!(path, None);
+                assert_eq!(since, None);
+                assert_eq!(limit, None);
+                assert!(!dry_run);
+            }
+            other => panic!("应解析为 Ingest，实际 {other:?}"),
+        }
+        // 旧名不保留别名：带位置参数的旧调用形立即失效
+        assert!(Cli::try_parse_from(["lingtai", "import", "claude-code"]).is_err());
     }
 }

@@ -1,7 +1,7 @@
 //! 增量采集调度器（spec 2026-11-23 §7）：定时扫描启用的各 Agent session
 //! 存储，会话文件**静默后**（mtime 距今 > `quiet_secs` 且 (mtime,size) 与
 //! 水位不同）采集入库——`Lingtai::capture_transcript_timed`（`at` 时间
-//! 保真）进程内直连，与 CLI `lingtai import` / Claude Code session-end
+//! 保真）进程内直连，与 CLI `lingtai ingest` / Claude Code session-end
 //! hook 同键幂等收敛（(owner, machine, session_id) upsert，exact 替换无
 //! 版本污染）。
 //!

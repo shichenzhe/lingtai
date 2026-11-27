@@ -134,7 +134,7 @@ Binary `lingtai` (`crates/lingtai-cli`). Global options: `-l/--log-level <error|
 | `config` | Client config management: `init` creates the skeleton / `show` displays it / `set <KEY> <VALUE>` (auth_token shows only the last 4 digits, redacted) |
 | `doctor` | Connectivity self-check: REST /api/index + MCP /mcp initialize handshake; any failure exits with code 1 |
 | `embed` | Vector backfill (calls `POST /api/admin/embed-backfill` over REST, the server holds the embedder; idempotent; `--batch` default 32) |
-| `import <AGENT>` | Agent session history import (`--path` / `--since` / `--limit` / `--dry-run`; idempotent and replayable, goes through `POST /api/capture`; support matrix in [docs/integrations.md](integrations.md)) |
+| `ingest <AGENT>` | Agent session history import (`--path` / `--since` / `--limit` / `--dry-run`; idempotent and replayable, goes through `POST /api/capture`; support matrix in [docs/integrations.md](integrations.md)) |
 | `pull` | Pulls the shared-memory OKF file tree — offline retrieval fallback (snapshot-view semantics; `--out` defaults to `[client] shared_cache_dir` → `~/.lingtai/shared-cache`) |
 | `watch` | Cross-machine bidirectional sync of the auto memory directory (`--dir` / `--debounce-ms` default 2000 / `--pull-secs` default 30; on startup pull first, then push) |
 | `eval` | Retrieval quality evaluation (spawns a temporary serve without touching the real store; recall@k / MRR; full flag set in [docs/testing.md](testing.md)) |

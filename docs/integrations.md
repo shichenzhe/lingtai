@@ -15,11 +15,11 @@ English | [简体中文](integrations.zh-CN.md)
 ## 3. Multi-Agent session ingestion (`lingtai-ingest`)
 
 - **Multi-Agent session ingestion (`lingtai-ingest`)**: the registry carries 10 resolvable agents (claude-code / codex / gemini-cli / opencode / pi / cursor / trae with two instances in one file / workbuddy / deepseek-harness / qoder) + 2 stubs awaiting format samples (qwen-office / doubao-work — the registry's error points the way). Shared layer extract.rs: segmentation at 30-min windows / 20 messages, 24k truncation, credential redaction as a mandatory filter, at-timestamp fidelity, machine=`hostname -s`. Three consumption surfaces converge idempotently on the same key `(owner, machine, session_id)`:
-  - `lingtai import`: one-shot import of stock history (--since/--limit/--dry-run);
+  - `lingtai ingest`: one-shot import of stock history (--since/--limit/--dry-run);
   - serve `ingest_sched`: incremental scheduling (`[ingest]` agents/interval_secs=300/quiet_secs=120; empty `agents` = no spawn; the watermark reuses the dream_state key `ingest:<agent>:<path>`; event `ingest.scan`);
   - session-end hook: reported when a Claude Code session ends (see §4 of this file).
 
-  Each adapter ships measured **default scan roots** (`default_roots()`, defaulting to whichever exist; when none exist, `import` errors out and lists the default roots — specify one with `--path <root>`); SQLite-shaped sources are always opened **read-only** (missing table / missing database = an empty scan, not an error).
+  Each adapter ships measured **default scan roots** (`default_roots()`, defaulting to whichever exist; when none exist, `ingest` errors out and lists the default roots — specify one with `--path <root>`); SQLite-shaped sources are always opened **read-only** (missing table / missing database = an empty scan, not an error).
 
 ## 4. Agent client access (MCP)
 
