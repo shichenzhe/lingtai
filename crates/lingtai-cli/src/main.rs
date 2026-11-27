@@ -73,12 +73,14 @@ fn main() -> anyhow::Result<()> {
             data_dir,
             with_transcripts,
             transcript_max_chars,
+            owner,
         } => {
             let root = cli::commands::export::export_cmd(
                 out.as_deref(),
                 data_dir.as_deref(),
                 with_transcripts,
                 transcript_max_chars,
+                owner.as_deref(),
             )?;
             println!("{}", root.display());
         }

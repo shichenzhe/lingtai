@@ -4292,9 +4292,12 @@ async fn users_export(
 /// 解析规则（spec §2）：**空 body / `{}` / 缺 `scope` 键 → 缺省 memories**；
 /// `"memories"` / `"full"` → 对应档；**键在场但值非串（null/数字/数组）→
 /// Err**（Important-1 修复：`as_str()` 不得折叠 None 静默落缺省——破坏性
-/// 端点的 body 语义不可静默重释）；其余串 → Err(值域指路)。调用方组 422
-/// `{"error"}`。走 `Bytes` + 授权门后显式解析（handoff 动作端点先例——
-/// Json 提取器会在权限门前拒收，越权者凭 body 形态差异拿到独立响应面）。
+/// 端点的 body 语义不可静默重释）；**整 body 非对象（数组/数字/字符串/
+/// `null`）→ Err**（T4 复审 Minor：同一裁定面——scope 键只在对象 body 上
+/// 有语义，非对象 body 折叠缺省同样是无声重释）；其余串 → Err(值域指路)。
+/// 调用方组 422 `{"error"}`。走 `Bytes` + 授权门后显式解析（handoff 动作
+/// 端点先例——Json 提取器会在权限门前拒收，越权者凭 body 形态差异拿到
+/// 独立响应面）。
 fn parse_purge_scope(body: &[u8]) -> Result<PurgeScope, String> {
     if body.is_empty() {
         return Ok(PurgeScope::Memories);
@@ -4303,6 +4306,11 @@ fn parse_purge_scope(body: &[u8]) -> Result<PurgeScope, String> {
         Ok(v) => v,
         Err(e) => return Err(format!("请求体 JSON 解析失败：{e}")),
     };
+    // 非对象 body 显式拒收（v.is_object() 否则 Err）——与「键在场值非串
+    // 拒收」同一语义面：破坏性端点的 body 不可静默重释为缺省档
+    if !v.is_object() {
+        return Err(format!("请求体须为 JSON 对象（{{\"scope\": …}}），got {v}"));
+    }
     let raw = match v.get("scope") {
         // 缺键 = 缺省 memories（调用方省略，非错误）
         None => return Ok(PurgeScope::Memories),

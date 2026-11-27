@@ -45,8 +45,18 @@ max_pool = 8                   # bm25_backend defaults to pg_search; "tantivy" =
 
 ## 6. export and residue cleanup
 
-- **export**: the Markdown escape hatch (exports the memory tier by scope/status; `--with-transcripts` opts in to appending T0 originals — `--transcript-max-chars` defaults to 24000 following the dream 24k convention, 0 means no truncation, and truncated lines are marked with `truncated`/`chars_total` rather than silently cut; local direct read = filesystem permission is the authorization). UI side: the `/ui/export` page + `/ui/export/download` single-file download (per-item semantics shared with and reused from the CLI).
+- **export**: the Markdown escape hatch (exports the memory tier by scope/status; `--with-transcripts` opts in to appending T0 originals — `--transcript-max-chars` defaults to 24000 following the dream 24k convention, 0 means no truncation, and truncated lines are marked with `truncated`/`chars_total` rather than silently cut; `--owner <u>` (M56) filters the export to that user's `personal:<u>` memories in all statuses + owner=u transcripts — the same projection DAO as the REST export endpoint; local direct read = filesystem permission is the authorization). UI side: the `/ui/export` page + `/ui/export/download` single-file download (per-item semantics shared with and reused from the CLI).
 - **cleanup-tmp.sh** (archived under `scripts/archive/` per the two-round script-consolidation rulings): residue cleanup (dry-run by default; `--yes <path>` + a `--count N` lock + 24h age protection).
+
+### Per-user GDPR / offboarding runbook (M56)
+
+The per-user face is `GET /api/users/{u}/export` (super admin or the user themselves; jsonl|md) + `POST /api/users/{u}/purge` (super admin only; body `{"scope":"memories"|"full"}`, default memories); the CLI `lingtai export --owner <u>` is the local sqlite direct-read twin of the export. Recommended order:
+
+1. **Export first** (Art.20 portability, an export filed before any deletion): `?format=jsonl` is the machine-readable full-field form, `md` the human-readable one; the bundle covers all statuses — pending/conflict/archived included.
+2. **Purge**: `memories` tier = the `personal:<u>` subtree (memories + version chain + vectors + touching edges + personal entity graph); `full` adds transcripts (owner=u) + handoffs (from/to). Shared project/team assets survive by design; the events audit stream is anonymized, never deleted. Idempotent — a re-run answers all-zero counts plus one more tombstone.
+3. **Offboarding end state** = purge **then** the existing `DELETE /api/users/{u}` (the DELETE cascades user_tokens/scope_acl; purge alone leaves the account row in place — "reset" semantics, R-M56-8).
+4. **Tombstone verification**: every purge lands a `user.purged` events row in the same transaction (actor = the operating super admin; payload = scope + ten counts + `username_purged` = `human:purged:<sha8>`) — the processing record for compliance; query the events table on either backend, e.g. `sqlite3 data/lingtai.db "select at, actor, payload from events where kind='user.purged'"` (PG: the same predicate on the events table).
+5. **Index compensation**: the DB commit is the truth. If the serve log carries the purge index-cleanup warn (tantivy), probe with a search for a formerly-hit keyword — stale documents are wiped by the next serve restart (startup rebuilds the tantivy index from the memories table); pg_search deployments need no action (BM25 rows are inline with the table rows and die with the DELETE).
 
 ## 7. Deployment topologies
 

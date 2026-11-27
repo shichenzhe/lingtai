@@ -668,6 +668,18 @@ async fn purge_admin_gate_and_404_and_noauth_trusted() {
         StatusCode::UNPROCESSABLE_ENTITY,
         "scope=42 应 422：{body}"
     );
+    // 非对象 JSON body（数组/数字/字符串/整 body null）→ 422——scope 键只在
+    // 对象 body 上有语义，折叠成缺省 memories 档会静默重释破坏性端点
+    // （T4 复审 Minor：与 Important-1「值非串不折叠」同裁定面，body 整体
+    // 非对象同理拒收）
+    for bad in [r#"[1,2]"#, "42", r#""hi""#, "null"] {
+        let (s, body) = json_req(&app, "POST", "/api/users/u1/purge", Some(BOOTSTRAP), bad).await;
+        assert_eq!(
+            s,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "非对象 body {bad} 应 422：{body}"
+        );
+    }
 
     // 无鉴权信任态：放行（同 users 族管理门口径——本地单机是信任边界）
     let noauth = noauth_router(&lt);

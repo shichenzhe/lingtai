@@ -102,6 +102,11 @@ pub enum Command {
         /// transcripts 单行导出截断上限（chars；缺省 24000，0 = 不截断；仅 --with-transcripts 时生效）
         #[arg(long, default_value_t = lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS)]
         transcript_max_chars: usize,
+        /// 只导出该用户的 per-user 数据（M56：`personal:<u>` 全 status 记忆 +
+        /// owner=u transcripts——REST 导出端点同款投影，他人/共享 scope 不
+        /// 混入；缺省不传 = 既有全库导出路径零漂移）
+        #[arg(long)]
+        owner: Option<String>,
     },
     /// 从 active 记忆生成 Agent 规则文件（AGENTS.md / Cursor rules；REST 拉取）
     Gen {
@@ -760,6 +765,23 @@ mod tests {
         assert!(Cli::try_parse_from(["lingtai", "login", "--ttl-secs", "abc"]).is_err());
         // 密码不做命令行参数（三不进之 argv 面）：带位置参数应拒绝
         assert!(Cli::try_parse_from(["lingtai", "login", "pw"]).is_err());
+    }
+
+    #[test]
+    fn export_owner_flag_parses() {
+        // M56：--owner <u> per-user 过滤（缺省 None = 既有全库导出零漂移）
+        let cli = Cli::try_parse_from(["lingtai", "export", "--owner", "u1"]).unwrap();
+        match cli.command {
+            Command::Export { owner, .. } => assert_eq!(owner.as_deref(), Some("u1")),
+            other => panic!("应解析为 Export，实际 {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["lingtai", "export"]).unwrap();
+        match cli.command {
+            Command::Export { owner, .. } => assert_eq!(owner, None),
+            other => panic!("应解析为 Export，实际 {other:?}"),
+        }
+        // 缺值 → 解析失败
+        assert!(Cli::try_parse_from(["lingtai", "export", "--owner"]).is_err());
     }
 
     #[test]

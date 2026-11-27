@@ -9,16 +9,21 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 /// export 子命令：直连 `data_dir` 只开底账库（`SqliteStore` 装箱为
-/// `Arc<dyn StoreBackend>`）后 `export_all(out)`，返回导出根目录。导出只需要
-/// 底账——绝不开 `Lingtai` 门面：门面会开 tantivy 索引，与运行中的 serve 抢
+/// `Arc<dyn StoreBackend>`）后导出，返回导出根目录。导出只需要底账——
+/// 绝不开 `Lingtai` 门面：门面会开 tantivy 索引，与运行中的 serve 抢
 /// writer 锁（此前还会触发误清索引，见 F1）。M3-1 起 store 数据面经 async
 /// trait（阻塞池在实现内部），本命令自建 Runtime（main 是同步的，与
 /// serve_cmd 同款）。
+///
+/// `--owner <u>`（M56）：走 per-user 投影（core `export_user_data` ——
+/// REST 导出端点同款 DAO）进同一目录树渲染口径，他人/共享 scope 与他人
+/// transcripts 零混入；缺省 `None` = 既有全库导出路径逐字节不变。
 pub fn export_cmd(
     out: Option<&Path>,
     data_dir: Option<&Path>,
     with_transcripts: bool,
     transcript_max_chars: usize,
+    owner: Option<&str>,
 ) -> Result<PathBuf> {
     let data_dir = data_dir.unwrap_or_else(|| Path::new("./data"));
     let out = out.unwrap_or_else(|| Path::new("./export"));
@@ -37,18 +42,39 @@ pub fn export_cmd(
             .with_context(|| format!("open lingtai data dir {}", data_dir.display()))?,
     );
     let rt = tokio::runtime::Runtime::new()?;
-    let root = rt.block_on(lingtai_core::export::export_all(store.as_ref(), out))?;
-    if with_transcripts {
-        let n = rt.block_on(lingtai_core::export::export_transcripts(
-            store.as_ref(),
-            out,
-            transcript_max_chars,
-        ))?;
-        eprintln!(
-            "transcripts: {n} rows exported under {}",
-            out.join("transcripts").display()
-        );
-    }
+    let root = match owner {
+        Some(u) => {
+            let (root, n) = rt.block_on(lingtai_core::export::export_user(
+                store.as_ref(),
+                u,
+                out,
+                with_transcripts,
+                transcript_max_chars,
+            ))?;
+            if with_transcripts {
+                eprintln!(
+                    "transcripts: {n} rows exported under {}",
+                    out.join("transcripts").display()
+                );
+            }
+            root
+        }
+        None => {
+            let root = rt.block_on(lingtai_core::export::export_all(store.as_ref(), out))?;
+            if with_transcripts {
+                let n = rt.block_on(lingtai_core::export::export_transcripts(
+                    store.as_ref(),
+                    out,
+                    transcript_max_chars,
+                ))?;
+                eprintln!(
+                    "transcripts: {n} rows exported under {}",
+                    out.join("transcripts").display()
+                );
+            }
+            root
+        }
+    };
     Ok(root)
 }
 
@@ -67,6 +93,7 @@ mod tests {
             Some(dir.path()),
             false,
             lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS,
+            None,
         )
         .expect_err("缺 lingtai.db 必须报错");
         let msg = format!("{err:#}");
@@ -134,6 +161,7 @@ mod tests {
             Some(dir.path()),
             false,
             lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS,
+            None,
         )
         .unwrap();
         assert!(root.join("INDEX.md").exists());
@@ -186,12 +214,122 @@ mod tests {
         };
 
         let out = tempfile::tempdir().unwrap();
-        let root = export_cmd(Some(out.path()), Some(dir.path()), true, 24_000).unwrap();
+        let root = export_cmd(Some(out.path()), Some(dir.path()), true, 24_000, None).unwrap();
         assert!(root.join("INDEX.md").exists());
         assert!(root.join("personal/hjx/memories").exists());
         let tf = root.join("transcripts/default").join(format!("{tid}.md"));
         let s = std::fs::read_to_string(&tf).unwrap();
         assert!(s.contains("owner: default"));
         assert!(s.contains("CLI 集成路径的原文"));
+    }
+
+    /// M56 `--owner <u>`：per-user 投影过滤——u1 的 `personal:<u1>` 记忆树
+    /// 独占（他人 personal / 共享 team 零混入），INDEX 行数对齐 bundle；
+    /// `--with-transcripts` 同过滤（仅 owner=u1 的 transcripts/<u1>/）。
+    /// REST `GET /api/users/{u}/export` 同款投影 DAO（export_user_data），
+    /// CLI 是 sqlite 直读形态的本地对齐面。注意非 async 测试（同上惯例）。
+    #[test]
+    fn export_cmd_owner_filters_to_personal_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = tokio::runtime::Runtime::new().unwrap();
+        let u1_id = seed.block_on(async {
+            let lt = lingtai_core::Lingtai::open(dir.path()).unwrap();
+            let nm = |scope: &str, body: &str| lingtai_core::model::NewMemory {
+                type_: lingtai_core::model::MemoryType::Semantic,
+                scope: scope.into(),
+                title: None,
+                body: body.into(),
+                confidence: 0.9,
+                status: lingtai_core::model::MemoryStatus::Active,
+                tags: vec![],
+                sources: vec![],
+            };
+            let u1 = lt
+                .add(nm("personal:u1", "u1 的个人记忆正文内容"))
+                .await
+                .unwrap();
+            let _u2 = lt
+                .add(nm("personal:u2", "u2 的个人记忆正文内容"))
+                .await
+                .unwrap();
+            let _team = lt
+                .add(nm("team:eng", "团队共享记忆的正文内容"))
+                .await
+                .unwrap();
+            u1.id
+        });
+        // transcripts：u1/u2 各一（SqliteStore 直写，门面无必要）
+        {
+            let store =
+                lingtai_core::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                for (owner, session) in [("u1", "s1"), ("u2", "s2")] {
+                    lingtai_core::backend::StoreBackend::upsert_transcript(
+                        &store,
+                        &lingtai_core::model::NewTranscript {
+                            owner: owner.into(),
+                            machine: "m1".into(),
+                            project: "demo".into(),
+                            session_id: session.into(),
+                            agent: "claude".into(),
+                            content: format!("{owner} 的会话原文"),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+            });
+        }
+
+        let out = tempfile::tempdir().unwrap();
+        let root =
+            export_cmd(Some(out.path()), Some(dir.path()), true, 24_000, Some("u1")).unwrap();
+        // 记忆树：恰 u1 一行（他人/共享零混入）
+        assert!(
+            root.join("personal/u1/memories")
+                .join(format!("{u1_id}.md"))
+                .exists()
+        );
+        assert!(!root.join("personal/u2").exists(), "他人 personal 不得混入");
+        assert!(!root.join("team").exists(), "共享 scope 不得混入");
+        let idx = std::fs::read_to_string(root.join("INDEX.md")).unwrap();
+        assert_eq!(idx.lines().count(), 1, "INDEX 恰一行：{idx}");
+        assert!(idx.contains(&u1_id));
+        // transcripts 同过滤：仅 transcripts/u1/
+        assert!(root.join("transcripts/u1").exists());
+        assert!(
+            !root.join("transcripts/u2").exists(),
+            "他人 transcripts 不得混入"
+        );
+        let owners: Vec<_> = std::fs::read_dir(root.join("transcripts"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            owners,
+            vec!["u1".to_string()],
+            "transcripts 目录恰 u1：{owners:?}"
+        );
+
+        // ghost 用户：谓词空集是合法形态——空 INDEX 不报错（与全库导出的
+        // 空库形态同款：INDEX.md 空文件、无记忆目录）
+        let out2 = tempfile::tempdir().unwrap();
+        let root2 = export_cmd(
+            Some(out2.path()),
+            Some(dir.path()),
+            false,
+            24_000,
+            Some("ghost"),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root2.join("INDEX.md"))
+                .unwrap()
+                .lines()
+                .count(),
+            0
+        );
+        assert!(!root2.join("personal").exists());
     }
 }

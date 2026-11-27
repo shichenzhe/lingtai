@@ -4,7 +4,7 @@
 
 > **本文档定位**：LingTai 的架构全景——数据模型、Scope 与认证、检索子系统、Dream 离线管道、写入治理、安全面与已知边界，实现现状与当前代码一致（2026-11-25 口径）。API 面见 `docs/api.md`；部署与存储运维见 `docs/deployment.md`；冻结契约（stats 五键 / MCP wire / 零漂移铁则）条款权威在 `docs/frozen-contracts.md`；过程产出记录（历史 spec）在 `docs/specs/`。「为什么」的逐项裁决在 `.superpowers/sdd/<plan>/progress.md`。
 >
-> **快速数字**：6 crate + 1 集成目录；16 张核心表（含边表、实体图谱两表、成员/档位两表与多 token 表；另有向量存储与 PG 侧 bm25 索引在核心表外，migrations v1..v17）；REST 43 route 项（52 个 method handler）+ 29 UI 路由 + MCP 8 工具；CLI 18 个顶层子命令（config 另含 3 个子命令）；dream 十 pass（9 个 pass 函数 + encode 内挂 on-write 审计钩子）；图引擎适配层 3 实现（Relational / AGE / Neo4j）。
+> **快速数字**：6 crate + 1 集成目录；16 张核心表（含边表、实体图谱两表、成员/档位两表与多 token 表；另有向量存储与 PG 侧 bm25 索引在核心表外，migrations v1..v17）；REST 45 route 项（54 个 method handler）+ 29 UI 路由 + MCP 8 工具；CLI 18 个顶层子命令（config 另含 3 个子命令）；dream 十 pass（9 个 pass 函数 + encode 内挂 on-write 审计钩子）；图引擎适配层 3 实现（Relational / AGE / Neo4j）。
 
 ---
 
@@ -134,7 +134,10 @@ transcripts (                     -- Agent 会话原文（dream encode 的原料
   -- 读面（M53）：GET /api/transcripts 列表/检索——owner 硬门 + 等值×4 +
   -- q 子串 + 时间窗 + 摘要投影（content 不出库），全文经 {id} 端点下钻
 );
-events (                          -- 审计流（append-only）
+events (                          -- 审计流（append-only；唯一 UPDATE 例外 = M56 purge 的
+                                  --   匿名化改写：actor / 白名单 user.* payload.username →
+                                  --   human:purged:<sha8(u)>——行不删、append-only 语义保持，
+                                  --   见 §5 per-user 生命周期与 §8.3）
   id TEXT PRIMARY KEY, kind TEXT, actor TEXT, payload TEXT, at TEXT NOT NULL
 );
 scope_acl (                       -- v6：显式 ACL 行
@@ -359,6 +362,7 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 - 密码处理（LDAP 面）：不进日志、不进 argv、不进审计 payload 与错误体（503 通用文案）；**失败登录不记审计事件**——暴力破解审计归 LDAP 服务器日志（边界如实记录）；每登录新建一条 LDAP 连接用后即弃（无池化），超时缺省 5s。
 - 管理面：`/api/users` 九个 method 端点（list/create/reset-token/disable/enable/delete/PATCH is_admin/tokens 列表/单枚吊销）+ UI `/users` 页，仅超管；建/重置/login 的 token 一次性返回或 cookie 落地（明文不落库/日志/事件）；最后超管行 disable/delete 单语句条件拒绝（409，enable 例外恒放行；PATCH 把含自己在内的最后超管降级 → 409，同款单语句锁）；九类 `user.*` 审计事件——created/token_reset/disabled/enabled/deleted/role_changed/token_revoked 携目标 username（role_changed 附 is_admin、token_revoked 附行 id），登录对 ldap_login/token_issued 携 username + 机器 label（绝不含密码），token_issued 在登录带 TTL 时另携 `expires_in_secs`（钳后生效值，M54；永久 token 不带该键）。
 - **/mcp 直连**：多用户模式下**仅超管**（普通用户直连 /mcp 会以超管身份绕过 ACL——封死，403）；普通用户 Agent 走 local 网关（8421，持该用户 token 的 REST 身份）或 REST。
+- **per-user 生命周期：导出 / 分层抹除（M56）**——`GET /api/users/{u}/export?format=jsonl|md`（超管或本人——普通用户强制 `u == 请求者`，M53 owner 硬门同款；信任态按谓词直取，R-M56-12）+ `POST /api/users/{u}/purge`（仅超管；scope `memories` 缺省 / `full`）构成 GDPR/离职清理面。抹除是**分层**的（R-M56-1，GDPR 通行形态）：个人数据本体**物理删**（`personal:<u>` 子树：记忆 + 版本链 + 向量 + 触碰边 + personal 实体图谱；full 档加 transcripts + handoffs）；**共享资产不删**（R-M56-5：project/team scope 保持——即使源自该用户，晋升后是团队资产）；events 审计流**恒不删、只匿名化**——`actor` 与白名单 `user.*` 族 payload 的 username 键改写为 `human:purged:<sha256(username)[..8]>`（同人同标识、不可逆、可区分）；该匿名化 UPDATE 是 **append-only events 表上唯一的 UPDATE 面**，§3.1/§8.3 如实记档（GDPR Art.30 处理记录是义务——删审计反而违约）。幸存共享 scope 版本链的 actor 同款匿名化。事务末落 `user.purged` **tombstone** 事件（actor = 操作超管；payload = scope + 十键 counts + username_purged）——「抹除发生过」的自证；purge 幂等（空集重跑 = 全 0 计数 + 再落一条 tombstone）且**与删号正交**（不动 users/user_tokens 行——「重置」语义；离职终态 = purge + 既有 `DELETE /api/users/{u}`；runbook 见 [docs/deployment.md](deployment.md) §6）。已知边界：幸存行指针在 purge 后可能悬空——容忍口径记档在 §12。
 
 ## 6. 检索子系统（hybrid）
 
@@ -482,7 +486,7 @@ require_approval = ["team:*"]   # scope 前缀列表；缺省空 = 现状直通�
 
 ### 8.3 审计
 
-events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦截、用户生命周期与登录事件等全量记录（kind/actor/payload/at）；`/api/stats` 与 UI `/stats`、`/review` 消费。用户面九类 `user.*`（created / token_reset / disabled / enabled / deleted / role_changed / token_revoked / ldap_login / token_issued——后四类 M50 新增；payload = 目标 username，role_changed 附 is_admin、token_revoked 附行 id、登录对附机器 label；**失败登录不落事件**——暴力破解审计归 LDAP 服务器，见 §5）；token 本身任何 payload 不出现。
+events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦截、用户生命周期与登录事件等全量记录（kind/actor/payload/at）；`/api/stats` 与 UI `/stats`、`/review` 消费。用户面九类 `user.*`（created / token_reset / disabled / enabled / deleted / role_changed / token_revoked / ldap_login / token_issued——后四类 M50 新增；payload = 目标 username，role_changed 附 is_admin、token_revoked 附行 id、登录对附机器 label；**失败登录不落事件**——暴力破解审计归 LDAP 服务器，见 §5）；token 本身任何 payload 不出现。一处如实记档的 UPDATE 例外（M56）：purge 路径的匿名化改写——`actor` 与白名单 `user.*` 族 payload 的 username → `human:purged:<sha8>`——是 events 行**唯一**被 UPDATE 的面；行不删、其余 kind 的 payload 不动、改写幂等（已是 purged 形态不重算）；除此以外 append-only 契约逐字保持。第十类 kind `user.purged` 作为 purge 的 tombstone 落行（actor = 操作超管，payload = scope + 十键 counts + username_purged）。
 
 **反馈信号流（M52）**：检索质量闭环落在 events 流上——采集面 = `POST /api/feedback` / MCP `mem_feedback`，**additive** 落 `memory.feedback` 事件行（payload `{memory_id, signal: adopted|rejected, query?}`——零迁移，`/api/stats` 五键冻结不动）；下钻面 = `GET /api/feedback/summary`（per-memory 净负优先聚合）。消费侧递延二期（spec §0 R-M52-7）：decay/merge 暂不读反馈权重——采集零数据时联动无意义（先攒数）；二期草图是在 `last_accessed_at`/`confidence` 旁加 `feedback_net = adopted − rejected` 衰减因子输入。
 
@@ -532,6 +536,7 @@ CLI gen 经 REST 拉取生成（agents-md 缺省 `./AGENTS.md`；cursor-rules �
 - 记忆边图谱（memory_edges 表 + 图引擎适配层面）：边 `weight` 缩放贡献随检索图路废弃失去消费面（§6.1——真实语料 A/B 判负）；类型化边（`kind` 列）递延；link pass 无向量屏障期已处理行每轮重扫（运维：先 embed backfill）；检索融合路不做结果注入的边界保持（显式图查询走 `/api/graph` 独立面）。
 - 实体图谱：实体合并起步精确匹配（规范化名），别名/模糊合并递延（`entity_aliases` 表 additive 远期——质量读数后再议）；查询侧实体识别起步用关键词/规范化名子串匹配（LLM 抽查询实体递延）；实体图不进检索排序（graph_hits 是独立上下文块——形态纪律）；AGE/Neo4j 镜像递延（起步 SQLite/PG 邻接表为事实源）；验收门：人审实体准确率 ≥80% 起步。
 - 交接单：通知被动性——接收方不开会话不知有单（主动推送是独立子系统）；跨库/跨服务器交接不适用（库内实体）；co-from / 多接收人不做（一对多 = 多张单）；原文未脱敏责任边界 = 交接双方信任 + from 对所交接内容负全责。
+- per-user purge 指针悬空（M56，spec §3）：**幸存**行携带的 `lt:t:` / `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:edit:` / `lt:deprecate:` 指针（及无 FK 的 `entity_relations.source_memory_id`）可能指向已抹除行——既有消费面容忍（M51 开提案检查只读幸存行 sources 不回查目标存在性；encode/mem_source 指针消费对已删行与无行同答 404）；v1 不做联动清理——边界如实记档，不静默吸收。
 
 **远期候选**：多模态记忆；MCP 会话层每工具身份；stats UI 下钻；gen --all-scopes；迁移外套 pg_advisory_lock 根除并发首连竞态；更强嵌入模型选型（A 组实证缺失 gold 双路 top-100 都进不了——嵌入模型召回极限是 r@20 天花板本质路径）；交接单主动推送（webhook/IM）；实体别名/模糊合并与图引擎镜像（读数后议）；typed `kind` 记忆边。
 
