@@ -66,7 +66,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use lingtai_core::Lingtai;
-use lingtai_core::backend::{Role, ScopeSel, ScopeView, TimeRange, TranscriptFilter, Visibility};
+use lingtai_core::backend::{
+    PurgeCounts, PurgeScope, Role, ScopeSel, ScopeView, TimeRange, TranscriptFilter, Visibility,
+};
 use lingtai_core::graph::SubGraph;
 use lingtai_core::index::MemFilter;
 use lingtai_core::model::{
@@ -182,6 +184,11 @@ pub fn router() -> Router<Arc<AppState>> {
             "/api/users/{username}/tokens/{id}",
             axum::routing::delete(users_token_revoke),
         )
+        // M56（spec §1/§2）：per-user 导出/抹除——export 双格式（超管或
+        // 本人，M53 owner 硬门同款防探测）/ purge 仅超管（users 族门）+
+        // 分层抹除编排（core purge 单事务 + tantivy 索引清理，crate::purge）
+        .route("/api/users/{username}/export", get(users_export))
+        .route("/api/users/{username}/purge", post(users_purge))
         // M50 Task 4：LDAP login 免鉴权公开端点——管道在 [`crate::login`]
         // 一处实现（REST 本壳 / UI 表单 Task 7 / CLI Task 8 经 REST 三面
         // 共用）；未配置 [auth.ldap] 恒 404（中间件放行位与 handler 双面
@@ -3997,6 +4004,312 @@ async fn users_token_revoke(
         .await;
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+// ---- M56（spec §1/§2）：per-user 导出/抹除端点 ----
+
+/// `GET /api/users/{u}/export` 查询参数。
+#[derive(Deserialize)]
+struct UserExportQuery {
+    /// `jsonl`（缺省，机器可读全字段——Art.20 可携带权）/ `md`（人类可读，
+    /// core `memory_md`/`transcript_md` 渲染）；非法值 → 422（body 的 scope
+    /// 校验同码——M56 两校验面统一 422）。
+    #[serde(default)]
+    format: Option<String>,
+}
+
+/// format 归一：缺省/白名单值 → Some(jsonl|md 纯旗)，非法 → None。
+fn export_format(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Some("jsonl"),
+        Some("jsonl") => Some("jsonl"),
+        Some("md") => Some("md"),
+        Some(_) => None,
+    }
+}
+
+/// 导出 404（用户不存在 / 普通用户探他人——两因同文案同码，M53 防探测
+/// 同款）：与 [`get_target_user`] 缺行 NotFound 的 `{"error": "user <u>"}` 逐字
+/// 一致，不区分不泄漏。
+fn user_export_not_found(username: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({ "error": format!("user {username}") })),
+    )
+        .into_response()
+}
+
+/// Content-Disposition 的 filename 段防御：鉴权形态 `u` 经 users 白名单
+/// 恒原样；无鉴权信任态的任意 `u` 只保留用户名字符集（其余折叠 `_`）——
+/// 引号串不受注入/截断（头部构造不再有失败面）。
+fn export_filename_safe(username: &str) -> String {
+    username
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// memory 行 → jsonl JSON 对象（`kind` + [`Memory`] 全字段；`type_`/`title`
+/// 等 wire 名沿模型 snake_case，`last_accessed_at` null 直出）。
+fn memory_jsonl(m: &Memory) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "memory",
+        "id": m.id,
+        "type": m.type_.as_str(),
+        "scope": m.scope,
+        "title": m.title,
+        "body": m.body,
+        "confidence": m.confidence,
+        "status": m.status.as_str(),
+        "tags": m.tags,
+        "sources": m.sources,
+        "created_at": m.created_at,
+        "modified_at": m.modified_at,
+        "last_accessed_at": m.last_accessed_at,
+    })
+}
+
+/// `GET /api/users/{u}/export?format=jsonl|md`（M56，spec §1，R-M56-2/4/6）：
+/// per-user 数据导出（GDPR Art.20）。内容 = [`StoreBackend::export_user_data`]
+/// 投影（`personal:<u>` 全 status + `owner=u` transcripts，他人/共享零混入）。
+///
+/// - **jsonl**（缺省）：首行 meta（`kind=export.meta` + username/
+///   generated_at/counts），随后每 memory/transcript 一行（全字段）；
+///   `Content-Type: application/x-ndjson`；
+/// - **md**：头部（用户名/时间/计数）+ 逐记忆 [`memory_md`] + 逐转录
+///   [`transcript_md`]（`max_chars = 0` 不截断——导出是全量快照，与 UI
+///   导出的 24k 截断口径不同，单点在案）；`text/markdown; charset=utf-8`
+///   （UI 导出同款 charset 后缀）；
+/// - 两形态均 `Content-Disposition: attachment;
+///   filename="lingtai-export-<u>.<ext>"`（`u` 经 [`export_filename_safe`]）。
+///
+/// **响应是原文**（R-M56-6：不接 redact——本人导本人/超管有权限，脱敏破坏
+/// 用途）。权限门：超管放行；普通用户（`scope_view` Some）强制 `u == 请求者`
+/// ，否则 404 与无行同文案（M53 防探测）；未认证 401（中间件面）；用户不
+/// 存在 404（users 族前置 [`get_user`]——仅鉴权形态读；无鉴权信任态无身份
+/// 库可查、天然放行：owner 恒 default，per-user 自然退化为全库，spec §1）。
+async fn users_export(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path(username): Path<String>,
+    Query(q): Query<UserExportQuery>,
+) -> Response {
+    // 参数校验先于身份门（list_transcripts 空串守卫同序）：非法 format 对
+    // 任何请求者都是调用方错误，422 指路
+    let fmt = match export_format(q.format.as_deref()) {
+        Some(f) => f,
+        None => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "parameter `format` accepts `jsonl` or `md`; got {:?}",
+                        q.format.as_deref().unwrap_or_default()
+                    )
+                })),
+            )
+                .into_response();
+        }
+    };
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    // 普通用户（scope_view Some）：强制 u == 请求者——他人 404 与无行同
+    // 文案（M53 owner 硬门同款语义）；超管 scope_view None 旁路
+    if let Some(view) = guard.scope_view() {
+        if username != view.user {
+            return user_export_not_found(&username);
+        }
+    }
+    // users 族前置读（用户不存在 404）——仅鉴权形态（guard.user() None =
+    // 无鉴权信任态）：空 users 表部署下 per-user 导出须可达——owner 恒
+    // default 退化全库，不查身份表
+    if guard.user().is_some() {
+        if let Err(resp) = get_target_user(&st, &username).await {
+            return resp;
+        }
+    }
+    let bundle = match st.lt.store.export_user_data(&username).await {
+        Ok(b) => b,
+        Err(e) => return error_response(e),
+    };
+    let generated_at = chrono::Utc::now().to_rfc3339();
+    let safe = export_filename_safe(&username);
+    let (content_type, filename_ext, body) = match fmt {
+        "md" => {
+            let mut md = format!(
+                "# lingtai user export\n\n\
+                 - user: {username}\n\
+                 - generated: {generated_at}\n\
+                 - memories: {} rows（全 status）\n\
+                 - transcripts: {} rows\n\n\
+                 ## memories\n\n",
+                bundle.memories.len(),
+                bundle.transcripts.len()
+            );
+            for m in &bundle.memories {
+                // 标题行防换行破坏结构（text/markdown 无 XSS 面——UI 导出
+                // 同款处理）
+                let title = lingtai_core::export::label(m).replace(['\n', '\r'], " ");
+                md.push_str(&format!(
+                    "### {} · {}\n\n{}\n\n---\n\n",
+                    m.id,
+                    title,
+                    lingtai_core::export::memory_md(m)
+                ));
+            }
+            md.push_str("## transcripts\n\n");
+            for t in &bundle.transcripts {
+                md.push_str(&format!(
+                    "### {} · owner={}\n\n{}\n\n---\n\n",
+                    t.id,
+                    t.owner,
+                    lingtai_core::export::transcript_md(t, 0)
+                ));
+            }
+            (
+                "text/markdown; charset=utf-8",
+                "md",
+                axum::body::Body::from(md),
+            )
+        }
+        _ => {
+            let mut jsonl = String::new();
+            let meta = serde_json::json!({
+                "kind": "export.meta",
+                "username": username,
+                "generated_at": generated_at,
+                "counts": {
+                    "memories": bundle.memories.len(),
+                    "transcripts": bundle.transcripts.len(),
+                },
+            });
+            jsonl.push_str(&meta.to_string());
+            jsonl.push('\n');
+            for m in &bundle.memories {
+                jsonl.push_str(&memory_jsonl(m).to_string());
+                jsonl.push('\n');
+            }
+            for t in &bundle.transcripts {
+                jsonl.push_str(
+                    &serde_json::json!({
+                        "kind": "transcript",
+                        "id": t.id,
+                        "at": t.at,
+                        "owner": t.owner,
+                        "machine": t.machine,
+                        "project": t.project,
+                        "session_id": t.session_id,
+                        "agent": t.agent,
+                        "content": t.content,
+                    })
+                    .to_string(),
+                );
+                jsonl.push('\n');
+            }
+            (
+                "application/x-ndjson",
+                "jsonl",
+                axum::body::Body::from(jsonl),
+            )
+        }
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"lingtai-export-{safe}.{filename_ext}\""),
+        )
+        .body(body)
+        .unwrap()
+}
+
+/// purge body 的 scope 值域解析结果（REST 值 → core 枚举）。
+///
+/// 解析规则（spec §2）：**空 body / `{}` / 缺 `scope` 键 → 缺省 memories**；
+/// `"memories"` / `"full"` → 对应档；其余（含 null / 非串）→ Err(文案)（调用
+/// 方组 422 `{"error"}`）。走 `Bytes` + 授权门后显式解析（handoff 动作端点
+/// 先例——Json 提取器会在权限门前拒收，越权者凭 body 形态差异拿到独立
+/// 响应面）。
+fn parse_purge_scope(body: &[u8]) -> Result<PurgeScope, String> {
+    let raw: Option<String> = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<serde_json::Value>(body) {
+            Ok(v) => v.get("scope").and_then(|s| s.as_str()).map(String::from),
+            Err(e) => return Err(format!("请求体 JSON 解析失败：{e}")),
+        }
+    };
+    match raw.as_deref() {
+        None | Some("memories") => Ok(PurgeScope::Memories),
+        Some("full") => Ok(PurgeScope::Full),
+        Some(other) => Err(format!("scope {other:?} 非法（memories | full）")),
+    }
+}
+
+/// `PurgeCounts` → 响应 JSON（十键 snake_case，与 tombstone payload 的
+/// counts 同源数值——操作者即时可见）。
+fn purge_counts_json(c: &PurgeCounts) -> serde_json::Value {
+    serde_json::json!({
+        "memories": c.memories,
+        "versions": c.versions,
+        "vectors": c.vectors,
+        "edges": c.edges,
+        "entities": c.entities,
+        "entity_relations": c.entity_relations,
+        "transcripts": c.transcripts,
+        "handoffs": c.handoffs,
+        "events_anonymized": c.events_anonymized,
+        "surviving_versions_anonymized": c.surviving_versions_anonymized,
+    })
+}
+
+/// `POST /api/users/{u}/purge` body `{"scope":"memories"|"full"}`（M56，
+/// spec §2，R-M56-3/4）：per-user 分层抹除（GDPR 删除权）。**仅超管**
+/// （[`crate::auth::user_management_denied`] 族——不可逆高危 + 离职场景
+/// 本人常失联，无自毁路径；无鉴权放行=trusted）；404 用户不存在（users
+/// 族前置读）；编排见 [`crate::purge`]（core purge 单事务 → tantivy 索引
+/// 清理）；响应 200 + counts 十键。tombstone（`user.purged`）由 core 事务
+/// 末承担（actor = operator = `human:<请求者名>`，身份解析同审计惯例），
+/// serve 层不重复落。**幂等**：重跑对空集操作 = 全计数 0、tombstone 再落。
+async fn users_purge(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    if let Err(resp) = get_target_user(&st, &username).await {
+        return resp;
+    }
+    // 授权门 + 存在性全过才解析 body（越权者拿 403/404，body 形态差异无
+    // 独立响应面——handoff 动作端点同款门序）
+    let scope = match parse_purge_scope(&body) {
+        Ok(s) => s,
+        Err(msg) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
+    let operator = user_mgmt_actor(&auth, &headers);
+    match crate::purge::purge_and_reindex(&st, &username, scope, &operator).await {
+        Ok(counts) => (StatusCode::OK, Json(purge_counts_json(&counts))).into_response(),
+        Err(e) => error_response(e),
+    }
 }
 
 /// `core::Memory` → 跨边界 DTO（与 lingtai-mcp DirectBackend 的投影一致）。

@@ -21,6 +21,7 @@ pub mod ingest_sched;
 pub mod l0;
 pub mod ldap;
 pub mod login;
+pub mod purge;
 pub mod ui;
 
 use std::path::PathBuf;

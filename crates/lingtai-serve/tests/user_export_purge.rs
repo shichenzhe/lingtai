@@ -1,0 +1,961 @@
+//! M56 Task 4（spec §1/§2/§6）：per-user 导出/抹除 REST 端点行为测试。
+//!
+//! - `GET /api/users/{u}/export?format=jsonl|md`：双格式内容（jsonl 逐 kind
+//!   计数与字段 / md frontmatter）+ 全 status 行 + 权限矩阵（本人✓/超管✓/
+//!   普通他人 404 与无行同文案防探测（M53 同款）/未认证 401）+ 404 用户不
+//!   存在 + format 非法 422 + 无鉴权形态退化全库（owner=default）；
+//! - `POST /api/users/{u}/purge`：仅超管（普通 403 / 无鉴权放行=trusted）+
+//!   404 + 两档 counts（memories/full）+ 幂等重跑全 0 + **索引探针**
+//!   （sqlite+tantivy：purge 前能搜到的 u1 记忆 purge 后不命中、他人照旧
+//!   ——多 id 集 ≥2 批量删，T3 移交；幂等重跑覆盖索引一致性，选此注明）；
+//! - T2 移交：匿名化后 M52 feedback summary 计数不变（feedback 落在幸存
+//!   共享记忆上——payload.memory_id 保留故）；
+//! - e2e：真 `run(cfg)` 起服——多用户装配 → 落数据 → 超管 export 核对 →
+//!   purge full → 404 复验/残留断言/tombstone 在场（tests/serve.rs
+//!   spawn_run_serve 惯例）。
+
+mod common;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{HeaderMap, StatusCode, header};
+use lingtai_core::Lingtai;
+use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory, NewTranscript};
+use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_serve::l0::GenState;
+use lingtai_serve::{AppState, ServeConfig, build_router, run};
+use tower::ServiceExt;
+
+use common::authed_test_app;
+
+/// bootstrap 超管 token（[server] auth_token 的等价入参）。
+const BOOTSTRAP: &str = "tok-m56-t4-bootstrap";
+
+/// 测试数据目录守卫（users.rs / transcripts.rs 同款：tantovy 收尾线程
+/// 异步，小步重试清理）。
+struct DataDir {
+    inner: Option<tempfile::TempDir>,
+}
+
+impl DataDir {
+    fn new() -> DataDir {
+        DataDir {
+            inner: Some(tempfile::tempdir().unwrap()),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.inner.as_ref().unwrap().path()
+    }
+}
+
+impl Drop for DataDir {
+    fn drop(&mut self) {
+        let p = self.inner.take().unwrap().keep();
+        for attempt in 0..40 {
+            match std::fs::remove_dir_all(&p) {
+                Ok(()) => return,
+                Err(e) if attempt == 39 => {
+                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(25)),
+            }
+        }
+    }
+}
+
+/// 无鉴权模式 router（transcripts_list.rs 同款：与 authed_test_app 共享
+/// 同一 `Arc<Lingtai>`，鉴权形态独立——不挂中间件 = ScopeGuard 信任态）。
+fn noauth_router(lt: &Arc<Lingtai>) -> axum::Router {
+    let state = AppState {
+        lt: Arc::clone(lt),
+        governance: lingtai_serve::governance::GovernanceGate::default(),
+        l0: GenState::default(),
+        ldap: None,
+        ldap_verifier: None,
+        mcp: MemServer {
+            backend: Arc::new(DirectBackend::with_defaults(Arc::clone(lt))),
+            default_scope: "personal:default".into(),
+        },
+    };
+    build_router(state)
+}
+
+/// 经 bootstrap 超管建号取 token（users.rs 生产链路同款：POST /api/users
+/// → 201 + token 一次性返回）。
+async fn create_user_token(app: &axum::Router, username: &str) -> String {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/users")
+                .header("authorization", format!("Bearer {BOOTSTRAP}"))
+                .header("content-type", "application/json")
+                .body(Body::from(format!(r#"{{"username":"{username}"}}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "bootstrap 建号 {username} 应 201"
+    );
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// 任意 method + 可选 Bearer + body 的请求，返回 (status, headers, body)。
+async fn raw_req(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    bearer: Option<&str>,
+    body: &str,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(t) = bearer {
+        b = b.header("authorization", format!("Bearer {t}"));
+    }
+    if !body.is_empty() {
+        b = b.header("content-type", "application/json");
+    }
+    let resp = app
+        .clone()
+        .oneshot(b.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec();
+    (status, headers, bytes)
+}
+
+/// JSON 响应（断言面是 JSON 的请求）。
+async fn json_req(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    bearer: Option<&str>,
+    body: &str,
+) -> (StatusCode, serde_json::Value) {
+    let (status, _h, bytes) = raw_req(app, method, uri, bearer, body).await;
+    let v = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())
+        })
+    };
+    (status, v)
+}
+
+/// 落一条记忆（全字段可控——status 含 conflict/archived 供导出面断言）。
+async fn seed_mem(lt: &Lingtai, scope: &str, body: &str, status: MemoryStatus) -> String {
+    let m = lt
+        .add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: scope.into(),
+            title: None,
+            body: body.into(),
+            confidence: 0.5,
+            status,
+            tags: vec!["m56".into()],
+            sources: vec![],
+        })
+        .await
+        .unwrap();
+    m.id
+}
+
+/// 落一条转录（owner 直控——store 面播种，不经 token 解析）。
+async fn seed_transcript(lt: &Lingtai, owner: &str, session_id: &str, content: &str) -> String {
+    let t = lt
+        .store
+        .upsert_transcript(&NewTranscript {
+            owner: owner.into(),
+            machine: "m56-box".into(),
+            project: "lingtai".into(),
+            session_id: session_id.into(),
+            agent: "claude-code".into(),
+            content: content.into(),
+        })
+        .await
+        .unwrap();
+    t.id
+}
+
+// ---- export ----
+
+/// jsonl 双 kind 计数与字段 + 响应头 + 过滤口径（他人/共享 scope 不混入）。
+#[tokio::test]
+async fn export_jsonl_kinds_fields_and_headers() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let _u1 = create_user_token(&app, "u1").await;
+    let _u2 = create_user_token(&app, "u2").await;
+
+    // u1：personal:u1 全 status 四行 + 三段子 scope 一行（判主子树）
+    let id_active = seed_mem(
+        &lt,
+        "personal:u1",
+        "capybara 会议记要",
+        MemoryStatus::Active,
+    )
+    .await;
+    let _id_pending = seed_mem(&lt, "personal:u1", "待确认事项", MemoryStatus::Pending).await;
+    let _id_conflict = seed_mem(&lt, "personal:u1", "冲突行", MemoryStatus::Conflict).await;
+    let _id_archived = seed_mem(&lt, "personal:u1", "归档行", MemoryStatus::Archived).await;
+    let _id_sub = seed_mem(&lt, "personal:u1:proj", "子树行", MemoryStatus::Active).await;
+    // 混入面：共享 scope 与他人 personal（不得进 u1 导出）
+    let _team = seed_mem(&lt, "team:eng", "团队共享约定", MemoryStatus::Active).await;
+    let _other = seed_mem(&lt, "personal:u2", "他人记忆", MemoryStatus::Active).await;
+    let _t1 = seed_transcript(&lt, "u1", "s-u1", "u1 的会话原文").await;
+    let _t2 = seed_transcript(&lt, "u2", "s-u2", "u2 的会话原文").await;
+
+    let (status, headers, bytes) =
+        raw_req(&app, "GET", "/api/users/u1/export", Some(BOOTSTRAP), "").await;
+    assert_eq!(status, StatusCode::OK, "超管导出 u1 应 200");
+    assert_eq!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+        "application/x-ndjson",
+        "jsonl 缺省形态的 Content-Type"
+    );
+    let cd = headers
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert_eq!(cd, "attachment; filename=\"lingtai-export-u1.jsonl\"");
+
+    let text = String::from_utf8(bytes).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines.len(),
+        7,
+        "meta 1 + memory 5 + transcript 1（实际：{text}）"
+    );
+
+    // 首行 meta：kind/username/generated_at/counts
+    let meta: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(meta["kind"], "export.meta");
+    assert_eq!(meta["username"], "u1");
+    assert!(
+        meta["generated_at"]
+            .as_str()
+            .is_some_and(|s| s.contains('T')),
+        "generated_at 应是 RFC3339 形态：{}",
+        meta["generated_at"]
+    );
+    assert_eq!(
+        meta["counts"]["memories"], 5,
+        "personal:u1 全 status + 子树"
+    );
+    assert_eq!(meta["counts"]["transcripts"], 1);
+
+    // memory 行：kind + 全字段；全 status 在；scope 过滤口径
+    let mut statuses: Vec<String> = Vec::new();
+    let mut ids: Vec<String> = Vec::new();
+    for line in &lines[1..] {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        match v["kind"].as_str() {
+            Some("memory") => {
+                assert!(v["id"].as_str().is_some_and(|s| !s.is_empty()));
+                assert_eq!(v["type"], "episodic");
+                assert!(v["scope"].as_str().unwrap().starts_with("personal:u1"));
+                assert!(v["title"].is_null());
+                assert!(v["body"].as_str().is_some_and(|s| !s.is_empty()));
+                assert_eq!(v["confidence"], 0.5);
+                assert!(v["tags"].is_array());
+                assert!(v["sources"].is_array());
+                assert!(v["created_at"].as_str().is_some());
+                assert!(v["modified_at"].as_str().is_some());
+                assert!(v["last_accessed_at"].is_null());
+                statuses.push(v["status"].as_str().unwrap().to_string());
+                ids.push(v["id"].as_str().unwrap().to_string());
+            }
+            Some("transcript") => {
+                assert_eq!(v["owner"], "u1");
+                assert_eq!(v["machine"], "m56-box");
+                assert_eq!(v["session_id"], "s-u1");
+                assert_eq!(v["agent"], "claude-code");
+                assert_eq!(v["content"], "u1 的会话原文");
+                assert!(v["at"].as_str().is_some());
+                assert!(v["project"].as_str().is_some());
+            }
+            other => panic!("未知 kind：{other:?}（行：{line}）"),
+        }
+    }
+    let mut want: Vec<&str> = vec!["active", "pending", "conflict", "archived", "active"];
+    statuses.sort_unstable();
+    want.sort_unstable();
+    let want: Vec<String> = want.into_iter().map(String::from).collect();
+    assert_eq!(statuses, want, "全 status 行都在（spec §1）");
+    assert!(ids.contains(&id_active));
+    // 他人/共享零混入（R-M56-5 导出面）
+    assert!(!text.contains("团队共享约定"));
+    assert!(!text.contains("他人记忆"));
+    assert!(!text.contains("u2 的会话原文"));
+}
+
+/// md 形态：头部（用户名/时间/计数）+ memory_md/transcript_md 逐条拼接。
+#[tokio::test]
+async fn export_md_frontmatter_and_content() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let u1 = create_user_token(&app, "u1").await;
+
+    let _a = seed_mem(
+        &lt,
+        "personal:u1",
+        "capybara 会议记要",
+        MemoryStatus::Active,
+    )
+    .await;
+    let _c = seed_mem(&lt, "personal:u1", "冲突行内容", MemoryStatus::Conflict).await;
+    let _t = seed_transcript(&lt, "u1", "s-u1", "u1 的会话原文全文").await;
+
+    // 本人导出本人（R-M56-4 权限面的正向臂）
+    let (status, headers, bytes) =
+        raw_req(&app, "GET", "/api/users/u1/export?format=md", Some(&u1), "").await;
+    assert_eq!(status, StatusCode::OK, "本人导本人应 200");
+    assert!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .starts_with("text/markdown"),
+        "md 形态 Content-Type"
+    );
+    let cd = headers
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert_eq!(cd, "attachment; filename=\"lingtai-export-u1.md\"");
+
+    let md = String::from_utf8(bytes).unwrap();
+    // 导出头部（用户名/时间/计数）
+    assert!(md.contains("user: u1"), "头部应含用户名：{md}");
+    assert!(md.contains("generated: "));
+    assert!(md.contains("memories: 2"));
+    assert!(md.contains("transcripts: 1"));
+    // memory_md frontmatter（core export.rs 同款口径）
+    assert!(md.contains("---\ntype: episodic"));
+    assert!(md.contains("scope: personal:u1"));
+    assert!(md.contains("status: conflict"), "全 status 可辨别");
+    assert!(md.contains("capybara 会议记要"));
+    // transcript_md frontmatter + 原文
+    assert!(md.contains("## transcripts"));
+    assert!(md.contains("owner: u1"));
+    assert!(md.contains("session_id: s-u1"));
+    assert!(md.contains("u1 的会话原文全文"));
+}
+
+/// 权限矩阵（spec §6）：本人✓ / 超管✓ / 普通他人 404 与无行同文案 /
+/// 未认证 401 / 用户不存在 404 / format 非法 422。
+#[tokio::test]
+async fn export_permission_matrix_and_validation() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let u1 = create_user_token(&app, "u1").await;
+    let u2 = create_user_token(&app, "u2").await;
+    let _ = seed_mem(&lt, "personal:u1", "矩阵用记忆", MemoryStatus::Active).await;
+
+    // 本人 ✓（正向臂在 md 测试覆盖，这里补 jsonl）
+    let (s, _, _) = raw_req(&app, "GET", "/api/users/u1/export", Some(&u1), "").await;
+    assert_eq!(s, StatusCode::OK);
+    // 超管 ✓
+    let (s, _, _) = raw_req(&app, "GET", "/api/users/u1/export", Some(BOOTSTRAP), "").await;
+    assert_eq!(s, StatusCode::OK);
+
+    // 普通他人 → 404，且与「用户不存在」同文案同码（M53 防探测同款）。
+    // 同文案对照：另一 app 实例（u1 不存在）超管请求同名用户。
+    let dir2 = DataDir::new();
+    let (app2, _lt2) = authed_test_app(dir2.path(), BOOTSTRAP);
+    let (s_ghost, _, ghost_bytes) =
+        raw_req(&app2, "GET", "/api/users/u1/export", Some(BOOTSTRAP), "").await;
+    assert_eq!(s_ghost, StatusCode::NOT_FOUND, "用户不存在应 404");
+    let (s_probe, _, probe_bytes) =
+        raw_req(&app, "GET", "/api/users/u1/export", Some(&u2), "").await;
+    assert_eq!(s_probe, StatusCode::NOT_FOUND, "普通他人应 404（防探测）");
+    assert_eq!(
+        String::from_utf8_lossy(&probe_bytes),
+        String::from_utf8_lossy(&ghost_bytes),
+        "越权 404 与无行 404 必须同文案（不泄漏存在性）"
+    );
+
+    // 未认证（带身份表但无 token）→ 401
+    let (s, _, _) = raw_req(&app, "GET", "/api/users/u1/export", None, "").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // format 非法 → 422
+    let (s, body) = json_req(
+        &app,
+        "GET",
+        "/api/users/u1/export?format=csv",
+        Some(BOOTSTRAP),
+        "",
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "format 非法应 422：{body}"
+    );
+    assert!(body["error"].as_str().is_some());
+}
+
+/// 无鉴权形态：owner 恒 default 退化全库（不构造视图、不读 users 表）。
+#[tokio::test]
+async fn export_noauth_degenerates_to_default_full_library() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let _ = app; // 建号不必要：无鉴权形态本就不查 users 表
+    let _m1 = seed_mem(&lt, "personal:default", "全库行一", MemoryStatus::Active).await;
+    let _m2 = seed_mem(&lt, "personal:default", "全库行二", MemoryStatus::Pending).await;
+    let _m3 = seed_mem(&lt, "personal:other", "他人行", MemoryStatus::Active).await;
+    let _t = seed_transcript(&lt, "default", "s-d", "default 的原文").await;
+
+    let noauth = noauth_router(&lt);
+    let (status, headers, bytes) =
+        raw_req(&noauth, "GET", "/api/users/default/export", None, "").await;
+    assert_eq!(status, StatusCode::OK, "无鉴权形态 default 导出应放行");
+    assert_eq!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+        "application/x-ndjson"
+    );
+    let text = String::from_utf8(bytes).unwrap();
+    let meta: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        meta["counts"]["memories"], 2,
+        "per-user 退化 = default 名下全库"
+    );
+    assert_eq!(meta["counts"]["transcripts"], 1);
+    assert!(text.contains("全库行一") && text.contains("全库行二"));
+    assert!(
+        !text.contains("他人行"),
+        "他人 personal 仍不混入（口径是 per-user）"
+    );
+
+    // 信任态无 users 表前置读：任意 u 可达（空 bundle 200，不 404）
+    let (status, _, bytes) = raw_req(&noauth, "GET", "/api/users/ghost/export", None, "").await;
+    assert_eq!(status, StatusCode::OK, "无鉴权信任态不查 users 表");
+    let meta = text_lines_first(&bytes).expect("ghost 导出应有 meta 首行");
+    assert_eq!(meta["counts"]["memories"], 0);
+}
+
+/// 首行 JSON 解析 helper（noauth ghost 用例）。
+fn text_lines_first(bytes: &[u8]) -> Option<serde_json::Value> {
+    let text = String::from_utf8_lossy(bytes);
+    serde_json::from_str(text.lines().next()?).ok()
+}
+
+// ---- purge ----
+
+/// 权限面：普通用户 403（门先于 body 解析）；404 用户不存在；无鉴权
+/// 信任态放行（user_management_denied 族 None 分支）。
+#[tokio::test]
+async fn purge_admin_gate_and_404_and_noauth_trusted() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let u1 = create_user_token(&app, "u1").await;
+    let _u2 = create_user_token(&app, "u2").await;
+    let _ = seed_mem(&lt, "personal:u1", "门测记忆", MemoryStatus::Active).await;
+
+    // 普通用户 purge 自己 → 403
+    let (s, body) = json_req(&app, "POST", "/api/users/u1/purge", Some(&u1), "{}").await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "普通用户不可自毁（R-M56-4）：{body}"
+    );
+    // 普通用户 purge 他人 → 403；坏 body 仍 403（门先于 body 面）
+    let (s, _) = json_req(
+        &app,
+        "POST",
+        "/api/users/u2/purge",
+        Some(&u1),
+        "{\"scope\":\"bogus\"}",
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    // 超管 + 用户不存在 → 404
+    let (s, _) = json_req(
+        &app,
+        "POST",
+        "/api/users/ghost/purge",
+        Some(BOOTSTRAP),
+        "{}",
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    // scope 非法 → 422（缺省 memories、值域 memories|full）
+    let (s, body) = json_req(
+        &app,
+        "POST",
+        "/api/users/u1/purge",
+        Some(BOOTSTRAP),
+        r#"{"scope":"bogus"}"#,
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "scope 非法应 422：{body}"
+    );
+
+    // 无鉴权信任态：放行（同 users 族管理门口径——本地单机是信任边界）
+    let noauth = noauth_router(&lt);
+    let (s, body) = json_req(&noauth, "POST", "/api/users/u1/purge", None, "").await;
+    assert_eq!(s, StatusCode::OK, "无鉴权信任态放行：{body}");
+    assert_eq!(body["memories"], 1, "空 body 缺省 memories 档：{body}");
+}
+
+/// memories 档行为 + 索引探针（T3 移交：≥2 条批量删 + 幂等重跑覆盖索引
+/// 一致性——选幂等重跑形态断言并注明）+ T2 移交（feedback summary 不变）。
+#[tokio::test]
+async fn purge_memories_tier_counts_index_probe_and_feedback_invariant() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let u1 = create_user_token(&app, "u1").await;
+    let _u2 = create_user_token(&app, "u2").await;
+
+    // u1 personal ×3（两条 active 带独有关键词供索引探针）+ 共享 + 他人
+    let _a = seed_mem(
+        &lt,
+        "personal:u1",
+        "capybara unique kw alpha",
+        MemoryStatus::Active,
+    )
+    .await;
+    let _b = seed_mem(
+        &lt,
+        "personal:u1",
+        "narwhal unique kw beta",
+        MemoryStatus::Active,
+    )
+    .await;
+    let _c = seed_mem(&lt, "personal:u1", "conflict 行", MemoryStatus::Conflict).await;
+    let team_id = seed_mem(
+        &lt,
+        "team:eng",
+        "okapi team shared row",
+        MemoryStatus::Active,
+    )
+    .await;
+    let _other = seed_mem(
+        &lt,
+        "personal:u2",
+        "kangaroo other user row",
+        MemoryStatus::Active,
+    )
+    .await;
+    let _t1 = seed_transcript(&lt, "u1", "s-u1", "u1 会话").await;
+    let _t2 = seed_transcript(&lt, "u2", "s-u2", "u2 会话").await;
+
+    // T2 移交前置：u1 对**幸存共享记忆**落一条 feedback（计数不变断言用）
+    let (s, body) = json_req(
+        &app,
+        "POST",
+        "/api/feedback",
+        Some(&u1),
+        &format!(r#"{{"memory_id":"{team_id}","signal":"adopted"}}"#),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "feedback 落库应 200：{body}");
+    let (_, summary_before) =
+        json_req(&app, "GET", "/api/feedback/summary", Some(BOOTSTRAP), "").await;
+    assert_eq!(
+        summary_before["total"], 1,
+        "前置：一条 adopted：{summary_before}"
+    );
+
+    // 索引探针前置：purge 前能搜到（sqlite+tantivy 形态）
+    let (_, pre_a) = json_req(&app, "GET", "/api/search?q=capybara", Some(BOOTSTRAP), "").await;
+    assert_eq!(
+        pre_a["hits"].as_array().map(Vec::len),
+        Some(1),
+        "purge 前 u1 记忆可搜到"
+    );
+    let (_, pre_b) = json_req(&app, "GET", "/api/search?q=narwhal", Some(BOOTSTRAP), "").await;
+    assert_eq!(pre_b["hits"].as_array().map(Vec::len), Some(1));
+
+    // purge memories 档（缺省 body）
+    let (s, counts) = json_req(&app, "POST", "/api/users/u1/purge", Some(BOOTSTRAP), "{}").await;
+    assert_eq!(s, StatusCode::OK, "超管 purge 应 200：{counts}");
+    // 十键全在 + 关键计数（events_anonymized：user.created 的 payload 键
+    // 判主改写 + memory.feedback 的 actor 改写 = 2）
+    for key in [
+        "memories",
+        "versions",
+        "vectors",
+        "edges",
+        "entities",
+        "entity_relations",
+        "transcripts",
+        "handoffs",
+        "events_anonymized",
+        "surviving_versions_anonymized",
+    ] {
+        assert!(counts[key].is_u64(), "counts 应含十键 {key}：{counts}");
+    }
+    assert_eq!(
+        counts["memories"], 3,
+        "personal:u1 三行（含 conflict）：{counts}"
+    );
+    assert_eq!(
+        counts["transcripts"], 0,
+        "memories 档不动 transcripts：{counts}"
+    );
+    assert_eq!(
+        counts["events_anonymized"], 2,
+        "user.created payload + feedback actor：{counts}"
+    );
+
+    // 残留断言：u1 personal 零残留；共享/他人不动（R-M56-5）；transcripts 不动
+    let bundle = lt.store.export_user_data("u1").await.unwrap();
+    assert!(bundle.memories.is_empty(), "u1 personal 零残留");
+    assert_eq!(bundle.transcripts.len(), 1, "memories 档 transcripts 不动");
+    assert!(
+        lt.store.get_memory(&team_id).await.unwrap().is_some(),
+        "共享记忆不动"
+    );
+    let u2b = lt.store.export_user_data("u2").await.unwrap();
+    assert_eq!(u2b.memories.len(), 1, "他人 personal 不动");
+
+    // 索引探针：purge 后 u1 两关键词均不命中（多 id 集批量删——T3 移交），
+    // 他人记忆照旧命中
+    let (_, post_a) = json_req(&app, "GET", "/api/search?q=capybara", Some(BOOTSTRAP), "").await;
+    assert_eq!(
+        post_a["hits"].as_array().map(Vec::len),
+        Some(0),
+        "purge 后索引不命中"
+    );
+    let (_, post_b) = json_req(&app, "GET", "/api/search?q=narwhal", Some(BOOTSTRAP), "").await;
+    assert_eq!(post_b["hits"].as_array().map(Vec::len), Some(0));
+    let (_, post_o) = json_req(&app, "GET", "/api/search?q=kangaroo", Some(BOOTSTRAP), "").await;
+    assert_eq!(
+        post_o["hits"].as_array().map(Vec::len),
+        Some(1),
+        "他人记忆照旧命中"
+    );
+
+    // T2 移交：匿名化后 feedback summary 计数不变（memory 幸存共享 scope、
+    // payload.memory_id 保留——聚合按 memory_id 回查计数，actor 改写无感）
+    let (_, summary_after) =
+        json_req(&app, "GET", "/api/feedback/summary", Some(BOOTSTRAP), "").await;
+    assert_eq!(
+        summary_after["total"], 1,
+        "匿名化不破坏 M52 计数：{summary_after}"
+    );
+    assert_eq!(summary_after["memories"][0]["memory_id"], team_id);
+
+    // 幂等重跑：200 全 0 + 索引一致性复验（T3 移交选定形态——重复 delete
+    // 同空 id 集 no-op 由幂等重跑覆盖）
+    let (s, counts2) = json_req(&app, "POST", "/api/users/u1/purge", Some(BOOTSTRAP), "{}").await;
+    assert_eq!(s, StatusCode::OK);
+    for key in [
+        "memories",
+        "versions",
+        "vectors",
+        "edges",
+        "entities",
+        "entity_relations",
+        "transcripts",
+        "handoffs",
+        "events_anonymized",
+        "surviving_versions_anonymized",
+    ] {
+        assert_eq!(counts2[key], 0, "幂等重跑全 0（{key}）：{counts2}");
+    }
+    let (_, recheck) = json_req(&app, "GET", "/api/search?q=capybara", Some(BOOTSTRAP), "").await;
+    assert_eq!(
+        recheck["hits"].as_array().map(Vec::len),
+        Some(0),
+        "重跑后索引仍干净"
+    );
+}
+
+/// full 档增量：transcripts（owner 过滤）+ handoffs（from/to 双向）。
+#[tokio::test]
+async fn purge_full_tier_transcripts_and_handoffs() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let u1 = create_user_token(&app, "u1").await;
+    let _u2 = create_user_token(&app, "u2").await;
+
+    let _m = seed_mem(&lt, "personal:u1", "full 档记忆", MemoryStatus::Active).await;
+    let _t1 = seed_transcript(&lt, "u1", "s-u1", "u1 会话").await;
+    let _t2 = seed_transcript(&lt, "u2", "s-u2", "u2 会话").await;
+    // u1 → u2 交接单（REST 建单：from 强制 = 请求者；note 四键对象形态）
+    let (s, body) = json_req(
+        &app,
+        "POST",
+        "/api/handoffs",
+        Some(&u1),
+        r#"{"to_user":"u2","note":{"state":"m56 full 档验单","decisions":[],"next_steps":[],"pitfalls":[]},"session_refs":[{"machine":"m56-box","session_id":"s-u1"}],"docs":[]}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "建交接单应 201：{body}");
+    let handoff_id = body["id"].as_str().unwrap().to_string();
+
+    let (s, counts) = json_req(
+        &app,
+        "POST",
+        "/api/users/u1/purge",
+        Some(BOOTSTRAP),
+        r#"{"scope":"full"}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "full 档应 200：{counts}");
+    assert_eq!(counts["memories"], 1, "{counts}");
+    assert_eq!(counts["transcripts"], 1, "full 档清 owner=u1：{counts}");
+    assert_eq!(counts["handoffs"], 1, "from/to 任一 = u1 即清：{counts}");
+
+    // 残留：u1 transcripts 清空、u2 不动；交接单下钻 404
+    let b1 = lt.store.export_user_data("u1").await.unwrap();
+    assert!(b1.memories.is_empty() && b1.transcripts.is_empty());
+    let b2 = lt.store.export_user_data("u2").await.unwrap();
+    assert_eq!(b2.transcripts.len(), 1, "他人 transcripts 不动");
+    let (s, _) = json_req(
+        &app,
+        "GET",
+        &format!("/api/handoffs/{handoff_id}"),
+        Some(BOOTSTRAP),
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "被抹除交接单下钻 404");
+}
+
+// ---- e2e：真 serve 起（tests/serve.rs spawn_run_serve 惯例）----
+
+/// 真 `run(cfg)` 起服（随机端口 + sqlite 临时目录 + bootstrap token 鉴权），
+/// 就绪探测同源（/api/index 轮询 + 快败通道）。
+async fn spawn_serve(dir: DataDir) -> (String, DataDir) {
+    let port = {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut cfg = ServeConfig::default();
+    cfg.server.bind = format!("127.0.0.1:{port}");
+    cfg.storage.data_dir = dir.path().display().to_string();
+    cfg.server.auth_token = Some(BOOTSTRAP.into());
+    let (err_tx, mut err_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let res = run(cfg).await;
+        let _ = err_tx.send(res.map(|()| String::new()).map_err(|e| e.to_string()));
+    });
+    let base = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::new();
+    for _ in 0..100 {
+        if let Ok(r) = client
+            .get(format!("{base}/api/index"))
+            .header("authorization", format!("Bearer {BOOTSTRAP}"))
+            .send()
+            .await
+        {
+            if r.status().as_u16() == 200 {
+                return (base, dir);
+            }
+        }
+        if let Ok(msg) = err_rx.try_recv() {
+            panic!("run() 提前退出（未就绪即返回）：{msg:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    panic!("serve 20s 内未就绪：{base}");
+}
+
+/// e2e 全链：多用户装配 → 落数据 → 超管 export 核对 → purge full →
+/// 404 复验 / 残留断言 / tombstone 在场。
+#[tokio::test]
+async fn real_serve_export_then_purge_full_e2e() {
+    let (base, dir) = spawn_serve(DataDir::new()).await;
+    let client = reqwest::Client::new();
+    let auth = |t: &str| ("authorization", format!("Bearer {t}"));
+
+    // 建号 u1（bootstrap 生产链路，token 一次性可见）
+    let resp = client
+        .post(format!("{base}/api/users"))
+        .header(auth(BOOTSTRAP).0, auth(BOOTSTRAP).1)
+        .json(&serde_json::json!({"username": "u1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 201);
+    let u1 = resp.json::<serde_json::Value>().await.unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // u1 落数据：两条记忆（REST add，无 scope → personal:u1）+ 一条转录
+    let mut ids = Vec::new();
+    for body in ["e2e capybara row one", "e2e narwhal row two"] {
+        let resp = client
+            .post(format!("{base}/api/memories"))
+            .header(auth(&u1).0, auth(&u1).1)
+            .json(&serde_json::json!({"type": "episodic", "body": body}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 201, "u1 建记忆应 201");
+        ids.push(
+            resp.json::<serde_json::Value>().await.unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    let resp = client
+        .post(format!("{base}/api/capture"))
+        .header(auth(&u1).0, auth(&u1).1)
+        .json(&serde_json::json!({
+            "kind": "transcript",
+            "payload": {
+                "machine": "e2e-box", "project": "lingtai",
+                "session_id": "s-e2e", "agent": "claude-code",
+                "content": "e2e 会话原文"
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 204, "u1 捕获转录应 204");
+
+    // 超管 export 核对内容（jsonl）
+    let resp = client
+        .get(format!("{base}/api/users/u1/export"))
+        .header(auth(BOOTSTRAP).0, auth(BOOTSTRAP).1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(
+        resp.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+        "application/x-ndjson"
+    );
+    assert_eq!(
+        resp.headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+        "attachment; filename=\"lingtai-export-u1.jsonl\""
+    );
+    let text = resp.text().await.unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "meta 1 + memory 2 + transcript 1");
+    let meta: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(meta["kind"], "export.meta");
+    assert_eq!(meta["counts"]["memories"], 2);
+    assert_eq!(meta["counts"]["transcripts"], 1);
+    assert!(text.contains("e2e capybara row one"));
+    assert!(text.contains("e2e 会话原文"));
+
+    // purge full（超管）
+    let resp = client
+        .post(format!("{base}/api/users/u1/purge"))
+        .header(auth(BOOTSTRAP).0, auth(BOOTSTRAP).1)
+        .json(&serde_json::json!({"scope": "full"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let counts = resp.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(counts["memories"], 2, "{counts}");
+    assert_eq!(counts["transcripts"], 1, "{counts}");
+
+    // 404 复验：原导出的记忆 id 下钻 404
+    for id in &ids {
+        let resp = client
+            .get(format!("{base}/api/memories/{id}"))
+            .header(auth(BOOTSTRAP).0, auth(BOOTSTRAP).1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 404, "purge 后记忆下钻 404");
+    }
+    // 残留：检索不命中 + transcripts owner=u1 空
+    let resp = client
+        .get(format!("{base}/api/search?q=capybara"))
+        .header(auth(BOOTSTRAP).0, auth(BOOTSTRAP).1)
+        .send()
+        .await
+        .unwrap();
+    let hits = resp.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(
+        hits["hits"].as_array().map(Vec::len),
+        Some(0),
+        "索引探针不命中"
+    );
+    let resp = client
+        .get(format!("{base}/api/transcripts?owner=u1"))
+        .header(auth(BOOTSTRAP).0, auth(BOOTSTRAP).1)
+        .send()
+        .await
+        .unwrap();
+    let rows = resp.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(
+        rows.as_array().map(Vec::len),
+        Some(0),
+        "transcripts 残留为零"
+    );
+    // 导出退化：用户行仍在（R-M56-8 purge 与删号正交）→ 200 空计数
+    let resp = client
+        .get(format!("{base}/api/users/u1/export"))
+        .header(auth(BOOTSTRAP).0, auth(BOOTSTRAP).1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200, "purge 不删号——导出仍可达");
+    let meta: serde_json::Value =
+        serde_json::from_str(resp.text().await.unwrap().lines().next().unwrap()).unwrap();
+    assert_eq!(meta["counts"]["memories"], 0);
+
+    // tombstone 在场（直查 events 表——actor=操作超管、counts 与响应一致）
+    let conn = rusqlite::Connection::open_with_flags(
+        dir.path().join("lingtai.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (actor, payload): (String, String) = conn
+        .query_row(
+            "SELECT actor, payload FROM events WHERE kind = 'user.purged'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        actor, "human:default",
+        "tombstone actor = 操作超管（bootstrap）"
+    );
+    let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(payload["scope"], "full");
+    assert_eq!(
+        payload["username_purged"], "human:purged:bb82030d",
+        "sha256(\"u1\")[..8] 硬编码锁形态（T2 同源）"
+    );
+    assert_eq!(payload["counts"]["memories"], 2);
+    assert_eq!(payload["counts"]["transcripts"], 1);
+}
