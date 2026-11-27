@@ -69,8 +69,36 @@ const RERANK_TOP: usize = 20;
 /// 在场）的两路 over-fetch recall 同以本上限钳——两路 recall 与纯 BM25
 /// 降级路候选窗同口径。
 const BM25_WEIGHT_WINDOW_CAP: usize = 200;
-/// BM25 查询改写 system prompt（M17 常量，中文；沿 L0/dream 常量风格）。
-const REWRITE_SYS_PROMPT: &str = "你是中文全文检索的查询改写器。把用户的自然语言问题改写为最适合 BM25 检索的关键词查询：提炼实体、术语与同义关键词，用空格分隔；保留专有名词原文；不解释、不回答问题；至多 20 个词。";
+/// M17 关键词改写指令（首行语义，逐字冻结——R-M60-3：只在其后追加
+/// 时间协议段，本段不动）。
+const REWRITE_SYS_PROMPT_BASE: &str = "你是中文全文检索的查询改写器。把用户的自然语言问题改写为最适合 BM25 检索的关键词查询：提炼实体、术语与同义关键词，用空格分隔；保留专有名词原文；不解释、不回答问题；至多 20 个词。";
+
+/// M60（R-M60-1）：改写器双产物协议 system prompt——首行关键词（语义
+/// 与 M17 逐字同），次行时间协议：`TIME:下界|上界`（RFC3339 带时区
+/// 偏移，闭区间；单界留空段）或 `TIME:-`（无时间意图）。now 为服务器
+/// 本地时区锚（R-M60-5），LLM 按自然语言惯用语义换算绝对区间。
+fn rewriter_sys_prompt(now: &str) -> String {
+    format!(
+        "{REWRITE_SYS_PROMPT_BASE}\n若问题含时间限定（如「上周」「三天前」「上个月」），在第二行输出换算后的绝对时间区间，格式恰为 TIME:下界|上界——两段均为 RFC3339 带时区偏移、闭区间，单界留空段（如 TIME:2026-11-16T00:00:00+08:00|）；问题无时间限定则第二行恰为 TIME:-。时间表达模糊时宁可放宽区间。当前时刻：{now}。"
+    )
+}
+
+/// M60（R-M60-1/2）：解析改写产物次行 `TIME:` 协议。严格形态：前缀
+/// 大小写敏感、恰一竖线、各段 RFC3339 带时区；任何不合形态或倒挂 →
+/// None（fail-open：弃时间档，关键词照用，检索不因时间解析失败而
+/// 失败——与 M17 改写失败回落同哲学）。`TIME:-` 与失败同形（None）。
+fn parse_rewrite_time(line: &str) -> Option<crate::backend::TimeRange> {
+    let rest = line.trim().strip_prefix("TIME:")?;
+    if rest == "-" {
+        return None;
+    }
+    let (since, until) = rest.split_once('|')?;
+    let since = since.trim();
+    let until = until.trim();
+    let since = (!since.is_empty()).then_some(since);
+    let until = (!until.is_empty()).then_some(until);
+    crate::backend::TimeRange::from_rewrite_pair(since, until)
+}
 
 /// M14 软失效联动的审计事件 kind（spec §12.10-2）：沿 events 表既有
 /// `<域>.<动作>` 命名风格（dream.encode / dream.audit / … / transcript）。
@@ -106,10 +134,15 @@ pub struct BackfillReport {
 
 /// explain 检索结果（M17）：命中 + 带外信息（`rewritten_query` 仅在
 /// 改写器在场时 Some——REST `/api/search?explain=1` 顶层字段后端）。
+/// M60 带外：`rewritten_time` = 改写器产出的时间窗解析产物；None =
+/// 改写器缺席/无时间意图（`TIME:-`）/解析失败（fail-open 弃时间档）；
+/// **呈现态 ≠ 过滤生效态**——显式 since/until 在场时改写时间不覆盖
+/// （R-M60-4 显式优先），带外仍如实呈现解析产物而过滤未生效。
 #[derive(Debug, Clone)]
 pub struct ExplainOutcome {
     pub hits: Vec<SearchHit>,
     pub rewritten_query: Option<String>,
+    pub rewritten_time: Option<crate::backend::TimeRange>,
 }
 
 // ---- M47 T3（spec 2026-11-24 实体图谱）：graph_hits 消费面 ----
@@ -1369,7 +1402,8 @@ impl Lingtai {
     /// 的后端；MCP wire 零变化——DirectBackend 不走本口）。`view` 语义同
     /// [`Self::hybrid_search_visible`]（`None` = 全可见原路径）。M17 起带外
     /// 返回 [`ExplainOutcome`]：`rewritten_query` 在改写器在场时 Some
-    /// （BM25 路实际吃到的查询；改写失败回落时等于原查询）。
+    /// （BM25 路实际吃到的查询；改写失败回落时等于原查询）；M60 起附
+    /// `rewritten_time`（改写器时间档解析产物）。
     pub async fn hybrid_search_explain(
         &self,
         q: &str,
@@ -1377,10 +1411,12 @@ impl Lingtai {
         view: Option<&ScopeView>,
         limit: usize,
     ) -> Result<ExplainOutcome> {
-        let (hits, rewritten_query) = self.hybrid_search_inner(q, f, view, limit, true).await?;
+        let (hits, rewritten_query, rewritten_time) =
+            self.hybrid_search_inner(q, f, view, limit, true).await?;
         Ok(ExplainOutcome {
             hits,
             rewritten_query,
+            rewritten_time,
         })
     }
 
@@ -1411,18 +1447,37 @@ impl Lingtai {
             .0)
     }
 
-    /// BM25 路查询改写（M17）：改写器缺席 → `None`（带外 rewritten_query
-    /// 的 Some/None 判据与实际执行**同源**——单次快照，消 explain 标记与
-    /// 执行分两次读槽位的 TOCTOU）；在场则调 LLM——调用失败/清洗后为空
-    /// 回落原查询（检索永不因改写失败而失败，仍返回 `Some`：改写已发生，
-    /// 带外如实呈现回落串）。
-    async fn rewrite_for_bm25(&self, q: &str) -> Option<String> {
+    /// BM25 路查询改写（M17；M60 起双产物）：改写器缺席 → `None`（带外
+    /// rewritten_query/rewritten_time 的 Some/None 判据与实际执行**同源**
+    /// ——单次快照，消 explain 标记与执行分两次读槽位的 TOCTOU）；在场
+    /// 则调 LLM——产物按首个换行拆两行：首行关键词（[`clean_rewrite`]
+    /// 清洗，None 回落原查询）、次行时间协议（[`parse_rewrite_time`]，
+    /// 缺席/形态不符/`TIME:-` → None）。调用失败整体回落
+    /// `(q.to_string(), None)`（检索永不因改写失败而失败，仍返回
+    /// `Some`：改写已发生，带外如实呈现回落串）。max_tokens 64→96
+    /// （M60：时间行占额）；now 锚取服务器本地时区（R-M60-5）。
+    async fn rewrite_for_bm25(
+        &self,
+        q: &str,
+    ) -> Option<(String, Option<crate::backend::TimeRange>)> {
         let rewriter = self.query_rewriter.read().unwrap().clone()?;
-        match rewriter.complete(REWRITE_SYS_PROMPT, q, 64).await {
-            Ok(raw) => Some(clean_rewrite(&raw).unwrap_or_else(|| q.to_string())),
+        let now = chrono::Local::now().to_rfc3339();
+        match rewriter.complete(&rewriter_sys_prompt(&now), q, 96).await {
+            Ok(raw) => {
+                // M60：先按首个换行拆两行再清洗首行——clean_rewrite 的空白
+                // 折叠会把换行并进关键词串，拆序不可颠倒；无次行 → 时间档
+                // None（行为同 M17 单产物）
+                let (first, second) = match raw.split_once('\n') {
+                    Some((f, rest)) => (f, Some(rest)),
+                    None => (raw.as_str(), None),
+                };
+                let kw = clean_rewrite(first).unwrap_or_else(|| q.to_string());
+                let time = second.and_then(parse_rewrite_time);
+                Some((kw, time))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "query rewrite failed; using original query");
-                Some(q.to_string())
+                Some((q.to_string(), None))
             }
         }
     }
@@ -1434,8 +1489,54 @@ impl Lingtai {
         view: Option<&ScopeView>,
         limit: usize,
         explain: bool,
-    ) -> Result<(Vec<SearchHit>, Option<String>)> {
+    ) -> Result<(
+        Vec<SearchHit>,
+        Option<String>,
+        Option<crate::backend::TimeRange>,
+    )> {
         let limit = limit.max(1);
+        // conflict/archived 显式过滤 → 同步语义即空结果，无需嵌入查询。
+        // R-M17-7：本早退上提到 embedder 判定与查询改写之前（原顺序为
+        // embedder-None 先退）——空结果不得烧 LLM 调用；pure 路径对
+        // conflict/archived 过滤同样返回空，行为等价。改写未发生 → 带外
+        // rewritten_query 恒 None。M60（R-M60-9）：改写调用前移到本早退
+        // 之后、prefilter 判定之前，本块相应上提到 prefilter 计算之前
+        // （该计算无副作用，纯次序换位）——R-M17-7 不破。
+        if matches!(
+            f.status,
+            Some(MemoryStatus::Conflict) | Some(MemoryStatus::Archived)
+        ) {
+            return Ok((Vec::new(), None, None));
+        }
+        // M17 带外 rewritten_query 的 Some/None 判据与实际执行同源
+        //（[`Self::rewrite_for_bm25`] 返回 None = 改写器缺席；Some = 改写
+        // 已发生——失败/清洗为空回落时等于原查询），无二次读槽位。
+        // M60（R-M60-9）：改写调用前移——conflict/archived 早退之后、
+        // `let time` prefilter 判定之前，一次调用双路共用（原 embedder-None
+        // 早退路 / BM25 主路两处调用点删并），时间档并入 f 后才判
+        // over-fetch（享受 M13 过滤预留窗口）。改写器缺席（外层 None）摊平
+        // 为 `(None, None)`——下游 `rewritten` 的 None 语义与 M17 逐字同。
+        let (rewritten_kw, rewritten_time) = match self.rewrite_for_bm25(q).await {
+            Some((kw, t)) => (Some(kw), t),
+            None => (None, None),
+        };
+        // M60（R-M60-4 显式优先）：改写时间档仅在 f.time 缺席时回填——REST
+        // 显式 since/until 在场（handler 已填 f.time）即自动优先。merge 后再
+        // 判 prefilter（R-M60-9）：时间档享受 M13 over-fetch 窗口。
+        // rewritten_time 本体保留 merge 前 LLM 产物供带外返回（呈现解析
+        // 产物，与过滤生效态可区分——显式在场时带外仍呈现解析产物而
+        // 过滤未生效）。
+        let f_owned;
+        let f: &MemFilter = match &rewritten_time {
+            Some(t) if f.time.is_none() => {
+                f_owned = MemFilter {
+                    time: Some(t.clone()),
+                    ..f.clone()
+                };
+                &f_owned
+            }
+            _ => f,
+        };
         // 融合前过滤在场标记（M13）：行级 ACL（M10-TA2）或时间区间
         // （spec §12.9-1）任一在场即 over-fetch——两路召回条数取
         // `min(BM25_WEIGHT_WINDOW_CAP, max(召回槽位, 3×limit))`——为
@@ -1460,27 +1561,14 @@ impl Lingtai {
             hybrid_recall
         };
         let reranker = self.reranker.read().unwrap().clone();
-        // conflict/archived 显式过滤 → 同步语义即空结果，无需嵌入查询。
-        // R-M17-7：本早退上提到 embedder 判定与查询改写之前（原顺序为
-        // embedder-None 先退）——空结果不得烧 LLM 调用；pure 路径对
-        // conflict/archived 过滤同样返回空，行为等价。改写未发生 → 带外
-        // rewritten_query 恒 None。
-        if matches!(
-            f.status,
-            Some(MemoryStatus::Conflict) | Some(MemoryStatus::Archived)
-        ) {
-            return Ok((Vec::new(), None));
-        }
-        // M17 带外 rewritten_query 的 Some/None 判据与实际执行同源
-        //（[`Self::rewrite_for_bm25`] 返回 None = 改写器缺席；Some = 改写
-        // 已发生——失败/清洗为空回落时等于原查询），无二次读槽位
         let Some(embedder) = self.embedder.read().unwrap().clone() else {
             // 向量召回关闭：等价纯 BM25 + 同样加权（M5-T1 一致性；候选窗
             // 对称 + 钳制 M6-B1，两降级态共用同一实现）——M17 起 BM25 路
-            // 先经改写器（None = 改写器缺席，原查询直通零 LLM 调用）；
+            // 先经改写器（None = 改写器缺席，原查询直通零 LLM 调用；
+            // M60 起复用前移的单次改写调用）；
             // M45 ticket：真改写产物对 BM25 通道开 lenient（判据
             // [`llm_rewrite_salvage`]），用户原始查询字面仍严格
-            let rewritten = self.rewrite_for_bm25(q).await;
+            let rewritten = rewritten_kw.clone();
             let qb = rewritten.clone().unwrap_or_else(|| q.to_string());
             let hits = self
                 .pure_bm25_weighted(
@@ -1492,17 +1580,17 @@ impl Lingtai {
                     llm_rewrite_salvage(&rewritten, q),
                 )
                 .await?;
-            return Ok((hits, rewritten));
+            return Ok((hits, rewritten, rewritten_time));
         };
 
         // BM25 路（M16 起先问 backend 引擎内置通道（pg_search），None 回落
         // 本地 tantivy——[`Self::bm25_channel`]：sqlite 全链路 / PG tantivy
         // 逃生舱零漂移；M17 起本路吃 LLM 改写产物
-        // （[`Self::rewrite_for_bm25`]））：M45 ticket——产物是机器输出
-        // （无 UX 契约），DSL 炸字符走 lenient 挽救不 Err；用户原始查询
-        // 字面（改写器缺席/改写失败回落）仍严格 → API 层 400 语义不变
-        // （判据 [`llm_rewrite_salvage`]）
-        let rewritten = self.rewrite_for_bm25(q).await;
+        // （[`Self::rewrite_for_bm25`]；M60 起复用前移的单次改写调用））：
+        // M45 ticket——产物是机器输出（无 UX 契约），DSL 炸字符走 lenient
+        // 挽救不 Err；用户原始查询字面（改写器缺席/改写失败回落）仍严格
+        // → API 层 400 语义不变（判据 [`llm_rewrite_salvage`]）
+        let rewritten = rewritten_kw.clone();
         let q_bm25 = rewritten.clone().unwrap_or_else(|| q.to_string());
         let bm25_salvage = llm_rewrite_salvage(&rewritten, q);
         let mut bm25 = self.bm25_channel(&q_bm25, f, recall, bm25_salvage).await?;
@@ -1536,7 +1624,7 @@ impl Lingtai {
                 let hits = self
                     .pure_bm25_weighted(&q_bm25, f, view, limit, explain, bm25_salvage)
                     .await?;
-                return Ok((hits, rewritten));
+                return Ok((hits, rewritten, rewritten_time));
             }
         };
 
@@ -1873,7 +1961,7 @@ impl Lingtai {
         // MCP mem_search / UI 均经 hybrid_search，回写只此一处；失败仅
         // warn，见 [`Self::touch_hits_async`]）
         self.touch_hits_async(&hits);
-        Ok((hits, rewritten))
+        Ok((hits, rewritten, rewritten_time))
     }
 
     /// 纯 BM25 加权路径（M6-B1 候选窗对称）：embedder 缺失与查询嵌入
@@ -2944,6 +3032,19 @@ mod tests {
             .await;
     }
 
+    /// M60：动态回包改写 mock——reply 含运行期构造的 `TIME:` 时间行
+    /// （非 `'static`），形状与 [`rewrite_mock`] 同。
+    async fn rewrite_mock_dynamic(server: &wiremock::MockServer, reply: String) {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": reply}}]
+            })))
+            .mount(server)
+            .await;
+    }
+
     fn rewriter_for(base: &str) -> crate::llm::ChatClient {
         crate::llm::ChatClient::new(&crate::llm::ChatCfg {
             base_url: base.to_string(),
@@ -3257,6 +3358,164 @@ mod tests {
             server.received_requests().await.unwrap().is_empty(),
             "空结果早退不得烧 LLM 调用"
         );
+    }
+
+    // ---- M60：改写次行协议解析（R-M60-1/2）----
+
+    /// `TIME:` 协议矩阵：合法双界/显式无时间意图/单界空段×2/前缀不符
+    /// （大小写敏感）/缺竖线/段非法透传拒/倒挂拒/两段皆空弃档。
+    #[test]
+    fn parse_rewrite_time_protocol_matrix() {
+        use super::parse_rewrite_time;
+        // 合法双界
+        assert!(
+            parse_rewrite_time("TIME:2026-11-16T00:00:00+08:00|2026-11-23T00:00:00+08:00")
+                .is_some()
+        );
+        // 显式无时间意图
+        assert!(parse_rewrite_time("TIME:-").is_none());
+        // 单界空段×2
+        assert!(parse_rewrite_time("TIME:|2026-11-23T00:00:00Z").is_some());
+        assert!(parse_rewrite_time("TIME:2026-11-16T00:00:00Z|").is_some());
+        // 前缀不符（大小写敏感）
+        assert!(parse_rewrite_time("time:2026-11-16T00:00:00Z|2026-11-23T00:00:00Z").is_none());
+        assert!(parse_rewrite_time("2026-11-16|2026-11-23").is_none());
+        // 缺竖线
+        assert!(parse_rewrite_time("TIME:2026-11-16T00:00:00Z").is_none());
+        // 段非法 → 透传 from_rewrite_pair 拒
+        assert!(parse_rewrite_time("TIME:bogus|2026-11-23T00:00:00Z").is_none());
+        // 倒挂 → 拒
+        assert!(parse_rewrite_time("TIME:2026-11-23T00:00:00Z|2026-11-16T00:00:00Z").is_none());
+        // 两段皆空 → None（等价弃档）
+        assert!(parse_rewrite_time("TIME:|").is_none());
+    }
+
+    /// 双产物 system prompt：首行语义指令与 M17 常量逐字保留（只追加
+    /// 时间协议段）；now 锚与 `TIME:` 协议段在场（R-M60-3/§5）。
+    #[test]
+    fn rewriter_sys_prompt_keeps_first_line_semantics_and_anchors_now() {
+        // R-M60-3/§5：首行语义指令与 M17 常量逐字保留（只追加时间协议段）
+        let p = super::rewriter_sys_prompt("2026-11-27T12:00:00+08:00");
+        assert!(p.contains("你是中文全文检索的查询改写器。把用户的自然语言问题改写为最适合 BM25 检索的关键词查询：提炼实体、术语与同义关键词，用空格分隔；保留专有名词原文；不解释、不回答问题；至多 20 个词。"));
+        assert!(p.contains("当前时刻：2026-11-27T12:00:00+08:00"));
+        assert!(p.contains("TIME:"));
+    }
+
+    // ---- M60：改写时间档 e2e（mock 改写器双产物）----
+
+    /// 改写次行 `TIME:` 窗过滤旧记忆：两条同关键词记忆一旧一新，改写器
+    /// 返回的关键词两都能命中，时间窗只含新 → 命中只含新 + 带外
+    /// rewritten_time Some 且归一形态正确（embedder 缺席纯 BM25 路）。
+    #[tokio::test]
+    async fn rewrite_time_filters_old_memories() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let old = lt.add(nm("部署 记录 甲档旧稿")).await.unwrap();
+        let new = lt.add(nm("部署 记录 乙档新稿")).await.unwrap();
+        assert!(
+            old.created_at < new.created_at,
+            "前置失败：插入序未给出严格递增 created_at"
+        );
+        // 时间窗：since = 新记忆 created_at（闭下界恰好含新）、until = +1h
+        // ——只含新记忆（旧记忆 strictly 界外）
+        let until = (chrono::DateTime::parse_from_rfc3339(&new.created_at).unwrap()
+            + chrono::TimeDelta::hours(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let server = wiremock::MockServer::start().await;
+        rewrite_mock_dynamic(
+            &server,
+            format!("部署 记录\nTIME:{}|{}", new.created_at, until),
+        )
+        .await;
+        lt.set_query_rewriter(Some(rewriter_for(&server.uri())));
+        let out = lt
+            .hybrid_search_explain("部署 记录", &MemFilter::default(), None, 10)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = out.hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, vec![new.id.as_str()], "时间窗外的旧记忆不得浮现");
+        assert_eq!(out.rewritten_query.as_deref(), Some("部署 记录"));
+        let t = out
+            .rewritten_time
+            .as_ref()
+            .expect("改写器产时间行 → 带外 rewritten_time Some");
+        assert_eq!(t.since.as_deref(), Some(new.created_at.as_str()));
+        assert_eq!(t.until.as_deref(), Some(until.as_str()));
+    }
+
+    /// 显式过滤优先（R-M60-4）：调用方 MemFilter.time 预填宽窗（含旧
+    /// 记忆）→ 命中含旧记忆（改写时间未覆盖）+ 带外仍呈现解析产物
+    /// （呈现态 ≠ 过滤生效态）。
+    #[tokio::test]
+    async fn rewrite_time_explicit_filter_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let old = lt.add(nm("部署 记录 甲档旧稿")).await.unwrap();
+        let new = lt.add(nm("部署 记录 乙档新稿")).await.unwrap();
+        assert!(old.created_at < new.created_at);
+        // 改写器时间窗同前（只含新）——不得覆盖下方显式宽窗
+        let narrow_until = (chrono::DateTime::parse_from_rfc3339(&new.created_at).unwrap()
+            + chrono::TimeDelta::hours(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let server = wiremock::MockServer::start().await;
+        rewrite_mock_dynamic(
+            &server,
+            format!("部署 记录\nTIME:{}|{}", new.created_at, narrow_until),
+        )
+        .await;
+        lt.set_query_rewriter(Some(rewriter_for(&server.uri())));
+        // 显式宽窗：since = 旧记忆 created_at、until = 新 +2h——新旧皆含
+        let wide_until = (chrono::DateTime::parse_from_rfc3339(&new.created_at).unwrap()
+            + chrono::TimeDelta::hours(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let f = MemFilter {
+            time: crate::backend::TimeRange::parse_opt(
+                Some(old.created_at.as_str()),
+                Some(wide_until.as_str()),
+            )
+            .unwrap(),
+            ..MemFilter::default()
+        };
+        let out = lt
+            .hybrid_search_explain("部署 记录", &f, None, 10)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = out.hits.iter().map(|h| h.id.as_str()).collect();
+        assert!(
+            ids.contains(&old.id.as_str()) && ids.contains(&new.id.as_str()),
+            "显式宽窗优先，改写窄窗不得覆盖：{ids:?}"
+        );
+        // 带外仍呈现改写解析产物（= 窄窗），与过滤生效态（宽窗）可区分
+        let t = out
+            .rewritten_time
+            .as_ref()
+            .expect("显式在场时带外仍如实呈现解析产物");
+        assert_eq!(t.since.as_deref(), Some(new.created_at.as_str()));
+        assert_eq!(t.until.as_deref(), Some(narrow_until.as_str()));
+    }
+
+    /// 无次行 → 行为同 M17 旧单产物：全时段命中 + 带外 rewritten_time
+    /// None（无时间意图/形态不符同形）。
+    #[tokio::test]
+    async fn rewrite_time_none_when_no_time_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let a = lt.add(nm("关键词 甲档长文正文")).await.unwrap();
+        let b = lt.add(nm("关键词 乙档长文正文")).await.unwrap();
+        let server = wiremock::MockServer::start().await;
+        rewrite_mock(&server, "关键词").await;
+        lt.set_query_rewriter(Some(rewriter_for(&server.uri())));
+        let out = lt
+            .hybrid_search_explain("关键词", &MemFilter::default(), None, 10)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = out.hits.iter().map(|h| h.id.as_str()).collect();
+        assert!(
+            ids.contains(&a.id.as_str()) && ids.contains(&b.id.as_str()),
+            "无时间行 = 全时段命中：{ids:?}"
+        );
+        assert_eq!(out.rewritten_query.as_deref(), Some("关键词"));
+        assert!(out.rewritten_time.is_none(), "无次行 → 带外 None");
     }
 }
 

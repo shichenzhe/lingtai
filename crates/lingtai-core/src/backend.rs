@@ -392,6 +392,31 @@ impl TimeRange {
         Ok(Some(Self { since, until }))
     }
 
+    /// M60（R-M60-1/2）：改写产物时间构造器——LLM 改写次行 `TIME:` 协议的
+    /// 两段（已剥前缀与竖线）。各段过 [`normalize_bound`]（RFC3339 带时区
+    /// 强制 + UTC 定宽归一）；任一段非法 → None；两段皆缺 → None（恒真
+    /// 区间对过滤无意义，等价弃档）；倒挂（since > until）→ None（不可信
+    /// 弃用，fail-open 由调用方回落无时间过滤）。
+    pub fn from_rewrite_pair(since: Option<&str>, until: Option<&str>) -> Option<Self> {
+        let since = since
+            .map(|s| normalize_bound("since", s))
+            .transpose()
+            .ok()?;
+        let until = until
+            .map(|s| normalize_bound("until", s))
+            .transpose()
+            .ok()?;
+        if since.is_none() && until.is_none() {
+            return None;
+        }
+        if let (Some(s), Some(u)) = (&since, &until) {
+            if s > u {
+                return None;
+            }
+        }
+        Some(Self { since, until })
+    }
+
     /// 两界均缺（恒真区间）——防御性判定用（[`Self::parse_opt`] 的 None
     /// 折叠已使 `Some` 自带至少一界，此口供独立构造的区间兜底）。
     pub fn is_empty(&self) -> bool {
@@ -2594,6 +2619,53 @@ mod tests {
         // until 侧同口径
         let err = TimeRange::parse_opt(None, Some("nope")).unwrap_err();
         assert!(matches!(err, CoreError::Invalid(_)), "{err:?}");
+    }
+
+    // ---- M60：改写产物时间构造器（R-M60-1/2）----
+
+    /// 改写次行两段 → TimeRange：合法双界归一 UTC 定宽（带时区偏移
+    /// 输入）、单界×2、两界皆缺 → None、倒挂 → None（不可信弃用）、
+    /// 非法 RFC3339/缺时区 → None（normalize_bound 同口径）、等界合法。
+    /// 注：归一期望值以 `normalize_bound` 实际输出为准（纳秒恒 9 位
+    /// 定宽 + `Z`，与既有 `time_range_parse_normalizes_and_validates`
+    /// 同款形态）。
+    #[test]
+    fn time_range_from_rewrite_pair_matrix() {
+        use super::TimeRange;
+        // 合法双界：归一 UTC 定宽（带时区偏移输入）
+        let r = TimeRange::from_rewrite_pair(
+            Some("2026-11-16T00:00:00+08:00"),
+            Some("2026-11-23T00:00:00+08:00"),
+        )
+        .unwrap();
+        assert_eq!(r.since.as_deref(), Some("2026-11-15T16:00:00.000000000Z"));
+        assert_eq!(r.until.as_deref(), Some("2026-11-22T16:00:00.000000000Z"));
+        // 单界×2：空段/缺席段 → None 界
+        let r = TimeRange::from_rewrite_pair(None, Some("2026-11-23T00:00:00Z")).unwrap();
+        assert_eq!(r.since, None);
+        let r = TimeRange::from_rewrite_pair(Some("2026-11-16T00:00:00Z"), None).unwrap();
+        assert_eq!(r.until, None);
+        // 两界皆 None → None（恒真区间无意义）
+        assert!(TimeRange::from_rewrite_pair(None, None).is_none());
+        // 倒挂 → None（R-M60-2：不可信弃用）
+        assert!(
+            TimeRange::from_rewrite_pair(
+                Some("2026-11-23T00:00:00Z"),
+                Some("2026-11-16T00:00:00Z")
+            )
+            .is_none()
+        );
+        // 非法 RFC3339 / 缺时区 → None（normalize_bound 同口径）
+        assert!(TimeRange::from_rewrite_pair(Some("not-a-time"), None).is_none());
+        assert!(TimeRange::from_rewrite_pair(Some("2026-11-16T00:00:00"), None).is_none());
+        // 等界合法（闭区间 since==until）
+        assert!(
+            TimeRange::from_rewrite_pair(
+                Some("2026-11-16T00:00:00Z"),
+                Some("2026-11-16T00:00:00Z")
+            )
+            .is_some()
+        );
     }
 
     /// contains_created：闭区间（两端 = 界值恰好命中）、界外剔除；
