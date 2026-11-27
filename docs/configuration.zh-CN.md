@@ -124,6 +124,10 @@ LDAP 登录行为（管道/JIT/多 token）见 [docs/architecture.md](architectu
 | `gen.l0_sessions` | 8 | 输入窗口 |
 | `gen.l0_lines` | 15 | 产出行数上限 |
 
+## 8a. Webhook 事件外发（[webhook]，M64）
+
+只承载调度参数——订阅清单在 `webhooks` 表、经 REST（`/api/webhooks`，users 族超管门）动态管理，建订阅即刻生效无须重启。投递模型：拉取游标调度器（at-least-once；失败事件逐轮重投，`max_attempts` 轮耗尽跳过并落可观测的 `webhook.skipped` 事件——单订阅保序头阻塞）。每投 POST 完整事件 envelope + HMAC-SHA256 签名头（`X-Lingtai-Signature`；secret 建订阅时服务端生成、唯一一次可见）。键：`interval_secs`（缺省 10，钳 ≥1）/ `batch`（缺省 100，单订阅单轮拉取上限）/ `max_attempts`（缺省 5）。
+
 ## 8. 增量采集（[ingest]）
 
 | 节.键 | 缺省 | 说明 |

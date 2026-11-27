@@ -124,6 +124,10 @@ LDAP login behavior (pipeline, JIT, multi-token) is in [docs/architecture.md](ar
 | `gen.l0_sessions` | 8 | Input window |
 | `gen.l0_lines` | 15 | Output line cap |
 
+## 8a. Webhook delivery ([webhook], M64)
+
+Scheduling parameters only — the subscription list itself lives in the `webhooks` table and is managed dynamically over REST (`/api/webhooks`, users-family admin gate); subscriptions created there take effect immediately, no restart. Delivery model: pull-cursor scheduler (at-least-once; a failed event retries next ticks and is skipped with an observable `webhook.skipped` event after `max_attempts` rounds — head-of-line blocking per subscription preserves order). Each delivery POSTs the full event envelope with an HMAC-SHA256 signature header (`X-Lingtai-Signature`; the secret is server-generated at subscription creation and visible exactly once). Keys: `interval_secs` (default 10, clamped ≥1) / `batch` (default 100, per-subscription per-tick fetch cap) / `max_attempts` (default 5).
+
 ## 8. Incremental ingestion ([ingest])
 
 | Section.key | Default | Description |

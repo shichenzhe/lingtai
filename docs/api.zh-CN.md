@@ -43,6 +43,7 @@
 | `/api/users/{u}/purge` | POST | **仅超管**（无鉴权信任态放行——users 管理族门口径；见下 per-user 导出/抹除端点注记） |
 | `/api/feedback` | POST | 目标记忆 scope 的 reader（检索反馈信号采集——见下反馈两端点注记） |
 | `/api/feedback/summary` | GET | 已认证（聚合下钻；普通用户按行级可见性过滤、超管/无鉴权全量——`/api/search` 同款 ScopeView 口径） |
+| `/api/webhooks`, `/api/webhooks/{id}` | GET/POST · PATCH/DELETE | **仅超管**（M64 webhook 订阅管理——users 族门；`POST {url, kinds?, secret?}` 建订阅（url 须 http/https、kinds 条目为事件 kind 或 `prefix.*` 通配、显式 secret 须 ≥16 字符——缺省服务端生成 32 字节 hex，201 响应**唯一一次**可见）；`GET` 列表 secret 脱敏 `secret_tail` 尾 4 位；`PATCH {url?, kinds?, enabled?}` 部分更新（None 不动）；`DELETE` 删除——未知 id 404；审计 `webhook.created/updated/deleted`，payload 永不含 secret） |
 | `/api/auth/login` | POST | **免鉴权公开端点**——LDAP 登录（M50）：body `{username, password, label?}` → JIT 建号（恒非超管，审计 `user.created`）或既有同名号 → 发一枚 token 入 `user_tokens`（审计 `user.ldap_login` + `user.token_issued`）；200 `{username, token, created}`。M54 增 additive body 键 `expires_in_secs`（u64；0/缺省 = 永久，服务端钳 60..31_536_000 不回 400）——签出 token（含 JIT 建号首枚）的到期落 `user_tokens.expires_at`（v17），认证时强制——过期与未知 token 同答 401。错误码语义（管道序）：未配置 `[auth.ldap]` → **404**（能力不暴露、零漂移——畸形 body 也恒 404）；缺 username/password 或坏 body → **422**；username 不过白名单/保留名 → **400**（先于 LDAP 外呼）；凭据错 → **401**；LDAP 上游不可达/超时 → **503**（通用文案，细节只进服务端日志）；账号禁用 → **403**（拒登不自动恢复——LDAP 验证通过后才查禁用） |
 | `/mcp` | POST | streamable-http MCP（多用户模式仅超管直连；非 `/api` REST 面，不计入 45 route 项——lib.rs `route_service` 挂载） |
 

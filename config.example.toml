@@ -378,3 +378,11 @@ keep = 24
 # procedural = 1.0          # procedural 行权重（1 = identity）
 # feedback = 1.0            # feedback 行权重（1 = identity）
 # user = 1.0                # user 行权重（1 = identity）
+
+# Webhook 事件外发（M64，团队面——本地单机一般用不到；生效示例见
+# config.server.example.toml）：调度参数（订阅清单走 REST /api/webhooks
+# 动态管理）。
+# [webhook]
+# interval_secs = 10   # 投递轮询间隔（秒；钳 ≥1）
+# batch = 100          # 单订阅单轮最大拉取事件数
+# max_attempts = 5     # 单事件重投轮数上限（耗尽跳过 + webhook.skipped）

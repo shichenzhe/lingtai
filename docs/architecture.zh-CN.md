@@ -556,7 +556,7 @@ CLI gen 经 REST 拉取生成（agents-md 缺省 `./AGENTS.md`；cursor-rules �
 - 交接单：通知被动性——接收方不开会话不知有单（主动推送是独立子系统）；跨库/跨服务器交接不适用（库内实体）；co-from / 多接收人不做（一对多 = 多张单）；原文未脱敏责任边界 = 交接双方信任 + from 对所交接内容负全责。
 - per-user purge 指针悬空（M56，spec §3）：**幸存**行携带的 `lt:t:` / `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:edit:` / `lt:deprecate:` 指针（及无 FK 的 `entity_relations.source_memory_id`）可能指向已抹除行——既有消费面容忍（M51 开提案检查只读幸存行 sources 不回查目标存在性；encode/mem_source 指针消费对已删行与无行同答 404）；v1 不做联动清理——边界如实记档，不静默吸收。唯一由 purge 主动改写而非容忍的面：幸存交接单指向被抹除父单的 `parent_handoff_id` 在 DELETE 前置空（R-M56-10——parent 是审计元数据，置空同属悬空容忍家族；他人交接单不因别人的 purge 被 FK 卡死）。另一接受边界：匿名化白名单外的 events payload 键（`memory.feedback` 的 `query`、登录对的 `machine` 标签）原样保留——actor 链路已被 `human:purged:<sha8>` 改写切断，且这些 payload 无 DB 之外的读面。
 
-**远期候选**：多模态记忆；MCP 会话层每工具身份；stats UI 下钻；gen --all-scopes；迁移外套 pg_advisory_lock 根除并发首连竞态；更强嵌入模型选型（A 组实证缺失 gold 双路 top-100 都进不了——嵌入模型召回极限是 r@20 天花板本质路径；GAP-9 第二步：M58 公共基准 runner 已落地，LoCoMo/LongMemEval 读数直接联动选型——见 docs/testing.md §1.1）；交接单主动推送（webhook/IM）；图引擎镜像（读数后议）；typed `kind` 记忆边；实体 REST 管理面（别名手工增删与误合纠错）；business-time valid_at 进记忆体。
+**远期候选**：多模态记忆；MCP 会话层每工具身份；stats UI 下钻；gen --all-scopes；迁移外套 pg_advisory_lock 根除并发首连竞态；更强嵌入模型选型（A 组实证缺失 gold 双路 top-100 都进不了——嵌入模型召回极限是 r@20 天花板本质路径；GAP-9 第二步：M58 公共基准 runner 已落地，LoCoMo/LongMemEval 读数直接联动选型——见 docs/testing.md §1.1）；交接单主动推送 IM 半边（webhook 半边已随 M64 落地——events 表外发订阅 HTTP 端点，拉取游标 + HMAC 签名 at-least-once，见 docs/api.md /api/webhooks）；图引擎镜像（读数后议）；typed `kind` 记忆边；实体 REST 管理面（别名手工增删与误合纠错）；business-time valid_at 进记忆体。
 
 ---
 
