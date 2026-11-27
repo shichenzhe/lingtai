@@ -550,7 +550,7 @@ CLI gen 经 REST 拉取生成（agents-md 缺省 `./AGENTS.md`；cursor-rules �
 - 实体图谱：实体合并即 §7 三级判同（canonical 精确 → 别名精确 → 保守批量 LLM 判同；别名已落地 entity_aliases v18，canonical 名永不改）；判同误合 **v1 无手工纠错面**（经 `dream.entity` 事件的 `aliases_linked`/`disambiguated` 计数可观测；REST 别名管理面递延）；判同质量依赖 LLM 保守口径（`ea:` memo 防抖动）；`ea:` memo 命中率随实体集增长衰减（待判名集 × 全量 canonical 集内容寻址——canonical 集增长即换 hash，新实体到来后的重判是自然行为非缺陷）；别名只在 entity pass enabled（缺省 false）时积累；查询侧实体识别仍为关键词/规范化名子串匹配（canonical ∪ 别名口径；LLM 抽查询实体递延）；实体图不进检索排序（graph_hits 是独立上下文块——形态纪律）；AGE/Neo4j 镜像递延（起步 SQLite/PG 邻接表为事实源）；验收门：人审实体准确率 ≥80% 起步。
 - 交接单：通知被动性——接收方不开会话不知有单（主动推送是独立子系统）；跨库/跨服务器交接不适用（库内实体）；co-from / 多接收人不做（一对多 = 多张单）；原文未脱敏责任边界 = 交接双方信任 + from 对所交接内容负全责。
 
-**远期候选**：多模态记忆；MCP 会话层每工具身份；stats UI 下钻；gen --all-scopes；迁移外套 pg_advisory_lock 根除并发首连竞态；更强嵌入模型选型（A 组实证缺失 gold 双路 top-100 都进不了——嵌入模型召回极限是 r@20 天花板本质路径）；交接单主动推送（webhook/IM）；图引擎镜像（读数后议）；typed `kind` 记忆边；实体 REST 管理面（别名手工增删与误合纠错）；business-time valid_at 进记忆体。
+**远期候选**：多模态记忆；MCP 会话层每工具身份；stats UI 下钻；gen --all-scopes；迁移外套 pg_advisory_lock 根除并发首连竞态；更强嵌入模型选型（A 组实证缺失 gold 双路 top-100 都进不了——嵌入模型召回极限是 r@20 天花板本质路径；GAP-9 第二步：M58 公共基准 runner 已落地，LoCoMo/LongMemEval 读数直接联动选型——见 docs/testing.md §1.1）；交接单主动推送（webhook/IM）；图引擎镜像（读数后议）；typed `kind` 记忆边；实体 REST 管理面（别名手工增删与误合纠错）；business-time valid_at 进记忆体。
 
 ---
 
