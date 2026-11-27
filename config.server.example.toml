@@ -29,6 +29,13 @@ bind = "0.0.0.0:8420"
 # Secure cookie 导致登录失效。详见 docs/deployment.md。
 # cookie_secure = true
 
+# per-user 限流（M68，整键可选——团队多用户部署的目标场景）：60s 固定窗
+# 内每 token 指纹的最大请求数，覆盖 /api/* 与 /mcp（一层中间件；超限
+# 429 + Retry-After + X-RateLimit-Limit/Remaining 头）。缺省不写 = 0 = 关
+#（不挂中间件零头零行为）。推荐值：hooks/watch 轮询形态 ≥300（每 token
+# 每分钟）；键与配额说明见 docs/configuration.md §1。
+# rate_limit_per_min = 300
+
 [storage]
 backend = "postgres"
 data_dir = "./data"        # 库在 PG；pg_search 模式下 data_dir 只承载快照目录
