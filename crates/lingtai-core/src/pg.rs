@@ -6441,15 +6441,24 @@ mod dual_tests {
         }
     }
 
+    /// PG 独有用例宿主（M65，R-M65-1）：字段序裁定 = store 在前、guard 在
+    /// 后——Rust drop 逆序使 store（sqlx 池 = M20 守卫会话持有者）**先于**
+    /// PG_GUARD 释放，半开连接滞后窗口（colima 转发断开延迟）结构上被推出
+    /// 互斥区外（M61 Harness 字段序同手法；M62 终审 IMP-1 收口）。
+    struct PgCase {
+        store: PgStore,
+        _guard: tokio::sync::MutexGuard<'static, ()>,
+    }
+
     /// PG 独有用例的 setup：同上，但只返回 PG store + 串行锁守卫。
-    async fn pg_only() -> Option<(PgStore, tokio::sync::MutexGuard<'static, ()>)> {
+    async fn pg_only() -> Option<PgCase> {
         let dsn = std::env::var("LINGTAI_TEST_PG_DSN").ok()?;
         let g = PG_GUARD.lock().await;
         let store = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
             .await
             .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
         store.truncate_for_test().await.expect("truncate PG 测试表");
-        Some((store, g))
+        Some(PgCase { store, _guard: g })
     }
 
     /// pg_search 主路径用例的 setup（M16，spec §12.12-7）：`LINGTAI_TEST_PGSEARCH_DSN`
@@ -6457,14 +6466,14 @@ mod dual_tests {
     /// `Bm25Backend::PgSearch`（缺省主路径）。串行锁取 [`PG_GUARD`]
     /// （与 tantivy 套同一把）——2026-11-25 单容器三库合并后 connect 所取
     /// M20 守卫 key 跨库可见，独立锁并发会令 M20 守卫断言假红。
-    async fn pgsearch_only() -> Option<(PgStore, tokio::sync::MutexGuard<'static, ()>)> {
+    async fn pgsearch_only() -> Option<PgCase> {
         let dsn = std::env::var("LINGTAI_TEST_PGSEARCH_DSN").ok()?;
         let g = PG_GUARD.lock().await;
         let store = PgStore::connect(&dsn, 2, Bm25Backend::PgSearch)
             .await
             .expect("LINGTAI_TEST_PGSEARCH_DSN 已设但连接失败");
         store.truncate_for_test().await.expect("truncate PG 测试表");
-        Some((store, g))
+        Some(PgCase { store, _guard: g })
     }
 
     /// pg_search 主路径连接的 **harness 窗口内** 形态（M62 R2 修复）：
@@ -8205,11 +8214,12 @@ mod dual_tests {
     /// 覆盖，不重复建例。
     #[tokio::test]
     async fn propose_concurrent_dual_connection_single_winner() {
-        let Some((store, _g)) = pg_only().await else {
+        let Some(case) = pg_only().await else {
             eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，并发双提案用例跳过");
             return;
         };
-        let t = active_memory(&store, "personal:u1").await;
+        let store = &case.store;
+        let t = active_memory(store, "personal:u1").await;
         // patch 先落局部：join! 臂内的 &临时 会 E0716（future 借用跨 await）
         let pa = patch_of("并发提案甲正文十个字以上");
         let pb = patch_of("并发提案乙正文十个字以上");
@@ -10918,10 +10928,11 @@ mod dual_tests {
     /// SQL（DAO 无记忆删除口，pg_search 可见性用例同款形态）。
     #[tokio::test]
     async fn pg_edges_cascade_zero_residue_after_physical_delete() {
-        let Some((pgs, _g)) = pg_only().await else {
+        let Some(case) = pg_only().await else {
             eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，边级联零残留用例跳过");
             return;
         };
+        let pgs = &case.store;
         let a = pgs.add_memory(&nm("pg 级联甲")).await.unwrap();
         let b = pgs.add_memory(&nm("pg 级联乙")).await.unwrap();
         let c = pgs.add_memory(&nm("pg 级联丙")).await.unwrap();
@@ -12858,7 +12869,7 @@ mod dual_tests {
             if h._pg_guard.is_some() {
                 pgsearch_under_guard().await.map(|s| (s, None))
             } else {
-                pgsearch_only().await.map(|(s, g)| (s, Some(g)))
+                pgsearch_only().await.map(|c| (c.store, Some(c._guard)))
             };
         if let Some((pgs, _g)) = pgsearch {
             let dir = tempfile::tempdir().unwrap();
@@ -12953,7 +12964,7 @@ mod dual_tests {
             if h._pg_guard.is_some() {
                 pgsearch_under_guard().await.map(|s| (s, None))
             } else {
-                pgsearch_only().await.map(|(s, g)| (s, Some(g)))
+                pgsearch_only().await.map(|c| (c.store, Some(c._guard)))
             };
         if let Some((pgs, _g)) = pgsearch {
             let dir = tempfile::tempdir().unwrap();
@@ -13040,7 +13051,7 @@ mod dual_tests {
             if h._pg_guard.is_some() {
                 pgsearch_under_guard().await.map(|s| (s, None))
             } else {
-                pgsearch_only().await.map(|(s, g)| (s, Some(g)))
+                pgsearch_only().await.map(|c| (c.store, Some(c._guard)))
             };
         if let Some((pgs, _g)) = pgsearch {
             let dir = tempfile::tempdir().unwrap();
@@ -13139,7 +13150,7 @@ mod dual_tests {
             if h._pg_guard.is_some() {
                 pgsearch_under_guard().await.map(|s| (s, None))
             } else {
-                pgsearch_only().await.map(|(s, g)| (s, Some(g)))
+                pgsearch_only().await.map(|c| (c.store, Some(c._guard)))
             };
         if let Some((pgs, _g)) = pgsearch {
             let dir = tempfile::tempdir().unwrap();
@@ -13390,7 +13401,8 @@ mod dual_tests {
         }
 
         // pg：pg_only（未设 DSN → 本用例跳过 PG 侧，sqlite 侧已断言）
-        if let Some((pg, _g)) = pg_only().await {
+        if let Some(case) = pg_only().await {
+            let pg = &case.store;
             let mut ids: Vec<(char, String)> = Vec::new();
             for (tag, _) in pins {
                 let mut m = nm(&format!("严格等价正文{tag}"));
@@ -13409,7 +13421,7 @@ mod dual_tests {
                     .await
                     .unwrap();
             }
-            let b = std::sync::Arc::new(pg) as std::sync::Arc<dyn StoreBackend>;
+            let b = std::sync::Arc::new(pg.clone()) as std::sync::Arc<dyn StoreBackend>;
             // 同参数（Z 形态）
             let r = TimeRange::parse_opt(
                 Some("2026-11-11T12:00:00.000000000Z"),
@@ -13549,7 +13561,8 @@ mod dual_tests {
             .await;
         }
         // pg：pg_only + 同钉值同向量
-        if let Some((pg, _g)) = pg_only().await {
+        if let Some(case) = pg_only().await {
+            let pg = &case.store;
             let mut m = nm("亚微秒等价正文甲");
             m.status = MemoryStatus::Active;
             let row = pg.add_memory(&m).await.unwrap();
@@ -13563,7 +13576,7 @@ mod dual_tests {
             .unwrap();
             pg.upsert_vector(&row.id, 2, &[0.1, 0.99]).await.unwrap();
             sub_us_checks(
-                &(std::sync::Arc::new(pg) as Arc<dyn StoreBackend>),
+                &(std::sync::Arc::new(pg.clone()) as Arc<dyn StoreBackend>),
                 &row.id,
                 "pg",
             )
@@ -14689,10 +14702,11 @@ mod dual_tests {
     /// 与 sqlite.rs 白盒版 + 内存版 `ScopeView` 三面同判。
     #[tokio::test]
     async fn pg_list_memories_visible_mixed_case_scope_is_not_personal() {
-        let Some((s, _g)) = pg_only().await else {
+        let Some(case) = pg_only().await else {
             eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，混合大小写用例跳过");
             return;
         };
+        let s = &case.store;
         let mut lower = nm("大小写两态锚点：小写正门写入");
         lower.scope = "personal:alice".into();
         let lower = s.add_memory(&lower).await.unwrap();
@@ -14741,10 +14755,11 @@ mod dual_tests {
     /// （SQLite 版 dim 逐行可变是单文件实现细节，PG 侧由建表 typmod 收口）。
     #[tokio::test]
     async fn pg_upsert_vector_rejects_dim_mismatch() {
-        let Some((s, _g)) = pg_only().await else {
+        let Some(case) = pg_only().await else {
             eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，维度用例跳过");
             return;
         };
+        let s = &case.store;
         let m = s.add_memory(&nm("维度不符拒绝写入的记忆")).await.unwrap();
         s.upsert_vector(&m.id, 2, &[0.5, 0.5]).await.unwrap();
         let err = s
@@ -15351,10 +15366,11 @@ mod dual_tests {
     /// skip-warn，两态皆合法）。
     #[tokio::test]
     async fn pg_facade_snapshot_names_dump_suffix() {
-        let Some((s, _g)) = pg_only().await else {
+        let Some(case) = pg_only().await else {
             eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，门面快照用例跳过");
             return;
         };
+        let s = &case.store;
         if !tool_runs(&dump_bin()) {
             eprintln!(
                 "skip-warn [pg]: pg_dump（{}）不可用，门面快照用例跳过",
@@ -15363,7 +15379,7 @@ mod dual_tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let lt = crate::Lingtai::open_with_backend(dir.path(), Arc::new(s))
+        let lt = crate::Lingtai::open_with_backend(dir.path(), Arc::new(s.clone()))
             .await
             .unwrap();
         let p = lt.snapshot().await.unwrap();
@@ -15387,10 +15403,11 @@ mod dual_tests {
     /// 捕获脚本实采子进程 argv+env 后断言（不真跑 pg_dump）。
     #[tokio::test]
     async fn pg_snapshot_dump_argv_hides_password() {
-        let Some((s, _g)) = pg_only().await else {
+        let Some(case) = pg_only().await else {
             eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，快照 argv 用例跳过");
             return;
         };
+        let s = &case.store;
         // 合成带独特密码假值的 DSN（仅用于 snapshot_to 的 argv 拼装；
         // pool 字段复用已连句柄，DSN 本身不发起连接；guard 同样共享——
         // fake 不 connect，守卫语义不参与本用例）
@@ -15462,10 +15479,11 @@ mod dual_tests {
     /// 覆盖 + 启动清扫），恢复侧只认正式名即天然安全。
     #[tokio::test]
     async fn pg_snapshot_failure_leaves_no_official_file() {
-        let Some((s, _g)) = pg_only().await else {
+        let Some(case) = pg_only().await else {
             eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，pg 快照失败原子性用例跳过");
             return;
         };
+        let s = &case.store;
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("pg-dump-fail.sh");
         std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
@@ -15635,7 +15653,8 @@ mod dual_tests {
             "trait 默认实现返回 None（不覆写 = 回落）"
         );
         // 15432：tantivy 逃生舱 → false + None（= M16 前现状）
-        if let Some((pg, _g)) = pg_only().await {
+        if let Some(case) = pg_only().await {
+            let pg = &case.store;
             assert!(!pg.bm25_native(), "tantivy 逃生舱不承担内置 BM25");
             assert!(
                 pg.bm25_search(&["连接".to_string()], &MemFilter::default(), 10)
@@ -15648,7 +15667,8 @@ mod dual_tests {
             eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，tantivy 逃生舱断言跳过");
         }
         // 15433：pg_search 主路径 → true + Some
-        if let Some((pgs, _g)) = pgsearch_only().await {
+        if let Some(case) = pgsearch_only().await {
+            let pgs = &case.store;
             assert!(pgs.bm25_native(), "pg_search 模式承担内置 BM25");
             let hits = pgs
                 .bm25_search(&["连接".to_string()], &MemFilter::default(), 10)
@@ -15745,9 +15765,10 @@ mod dual_tests {
             .await
             .unwrap();
         // pg（pg_search）
-        if let Some((pgs, _g)) = pgsearch_only().await {
+        if let Some(case) = pgsearch_only().await {
+            let pgs = &case.store;
             let dir2 = tempfile::tempdir().unwrap();
-            let lt_pg = Lingtai::open_with_backend(dir2.path(), Arc::new(pgs))
+            let lt_pg = Lingtai::open_with_backend(dir2.path(), Arc::new(pgs.clone()))
                 .await
                 .unwrap();
             for (sc, body, st) in &corpus {
@@ -15808,10 +15829,11 @@ mod dual_tests {
     /// 两端恰好命中、纯星 Invalid。
     #[tokio::test]
     async fn pgsearch_bm25_filter_pushdown_matrix() {
-        let Some((pgs, _g)) = pgsearch_only().await else {
+        let Some(case) = pgsearch_only().await else {
             eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，过滤下推矩阵跳过");
             return;
         };
+        let pgs = &case.store;
         // 插入序 = created_at 严格升序（行间 2ms，PG µs 精度确定性分隔）
         let s1 = pgs
             .add_memory(&m16m(
@@ -15877,7 +15899,7 @@ mod dual_tests {
 
         // 默认：active|pending 可见（s4 conflict 不可见）
         assert_eq!(
-            ids_of(&pgs, &tokens, &MemFilter::default()).await,
+            ids_of(pgs, &tokens, &MemFilter::default()).await,
             expect(&[&s1, &s2, &s3]),
             "默认过滤：conflict 不可见"
         );
@@ -15887,7 +15909,7 @@ mod dual_tests {
             ..MemFilter::default()
         };
         assert_eq!(
-            ids_of(&pgs, &tokens, &f).await,
+            ids_of(pgs, &tokens, &f).await,
             expect(&[&s1, &s3]),
             "status=Active"
         );
@@ -15896,7 +15918,7 @@ mod dual_tests {
             ..MemFilter::default()
         };
         assert_eq!(
-            ids_of(&pgs, &tokens, &f).await,
+            ids_of(pgs, &tokens, &f).await,
             expect(&[&s2]),
             "status=Pending"
         );
@@ -15905,7 +15927,7 @@ mod dual_tests {
             ..MemFilter::default()
         };
         assert!(
-            ids_of(&pgs, &tokens, &f).await.is_empty(),
+            ids_of(pgs, &tokens, &f).await.is_empty(),
             "conflict 空集 → 0 命中"
         );
         // scope 精确 / 前缀
@@ -15914,7 +15936,7 @@ mod dual_tests {
             ..MemFilter::default()
         };
         assert_eq!(
-            ids_of(&pgs, &tokens, &f).await,
+            ids_of(pgs, &tokens, &f).await,
             expect(&[&s1]),
             "scope 精确等值"
         );
@@ -15923,7 +15945,7 @@ mod dual_tests {
             ..MemFilter::default()
         };
         assert_eq!(
-            ids_of(&pgs, &tokens, &f).await,
+            ids_of(pgs, &tokens, &f).await,
             expect(&[&s1, &s2]),
             "scope 前缀命中子树"
         );
@@ -15932,7 +15954,7 @@ mod dual_tests {
             type_: Some(vec![MemoryType::Procedural]),
             ..MemFilter::default()
         };
-        assert_eq!(ids_of(&pgs, &tokens, &f).await, expect(&[&s3]), "type 等值");
+        assert_eq!(ids_of(pgs, &tokens, &f).await, expect(&[&s3]), "type 等值");
         // created_at 闭区间：两端恰好命中（since=s2 → {s2,s3}；until=s2 → {s1,s2}）
         let r = crate::backend::TimeRange::parse_opt(Some(s2.created_at.as_str()), None)
             .unwrap()
@@ -15942,7 +15964,7 @@ mod dual_tests {
             ..MemFilter::default()
         };
         assert_eq!(
-            ids_of(&pgs, &tokens, &f).await,
+            ids_of(pgs, &tokens, &f).await,
             expect(&[&s2, &s3]),
             "since 闭下界恰好命中"
         );
@@ -15954,7 +15976,7 @@ mod dual_tests {
             ..MemFilter::default()
         };
         assert_eq!(
-            ids_of(&pgs, &tokens, &f).await,
+            ids_of(pgs, &tokens, &f).await,
             expect(&[&s1, &s2]),
             "until 闭上界恰好命中"
         );
@@ -15977,10 +15999,11 @@ mod dual_tests {
     /// 恒 Ok（空或字面命中），防未来换 `|||` 形态时引入解析面而回归。
     #[tokio::test]
     async fn pgsearch_bm25_dsl_bearing_tokens_never_error() {
-        let Some((pgs, _g)) = pgsearch_only().await else {
+        let Some(case) = pgsearch_only().await else {
             eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，DSL token 字面量锁跳过");
             return;
         };
+        let pgs = &case.store;
         let anchor = pgs
             .add_memory(&m16m(
                 "连接耗尽时的排查与重试手册",
@@ -16033,10 +16056,11 @@ mod dual_tests {
     /// 语义对齐）；有行有词时非空对照。
     #[tokio::test]
     async fn pgsearch_bm25_empty_tokens_short_circuit() {
-        let Some((pgs, _g)) = pgsearch_only().await else {
+        let Some(case) = pgsearch_only().await else {
             eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，空 token 短路跳过");
             return;
         };
+        let pgs = &case.store;
         pgs.add_memory(&m16m(
             "空token短路正文锚点连接",
             MemoryType::Semantic,
@@ -16066,10 +16090,11 @@ mod dual_tests {
     /// 零改动——pg_search 索引随语句即时维护，容器实证的测试锚定）。
     #[tokio::test]
     async fn pgsearch_bm25_update_delete_immediate_visibility() {
-        let Some((pgs, _g)) = pgsearch_only().await else {
+        let Some(case) = pgsearch_only().await else {
             eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，UPDATE/DELETE 可见性跳过");
             return;
         };
+        let pgs = &case.store;
         let m = pgs
             .add_memory(&m16m(
                 "状态流转可见性正文锚点连接",
@@ -16129,10 +16154,11 @@ mod dual_tests {
     /// 三条完全同构正文（等长同词频 → BM25 精确同分）必须按 id 升序返回。
     #[tokio::test]
     async fn pgsearch_bm25_tiebreak_same_score_id_asc() {
-        let Some((pgs, _g)) = pgsearch_only().await else {
+        let Some(case) = pgsearch_only().await else {
             eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，tiebreak 确定性跳过");
             return;
         };
+        let pgs = &case.store;
         let mut ids = Vec::new();
         for i in 0..3 {
             let m = pgs
@@ -16194,10 +16220,11 @@ mod dual_tests {
     /// 仅 title 含词的查询不误伤 NULL 行。
     #[tokio::test]
     async fn pgsearch_bm25_null_title_rows() {
-        let Some((pgs, _g)) = pgsearch_only().await else {
+        let Some(case) = pgsearch_only().await else {
             eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，NULL title 行为跳过");
             return;
         };
+        let pgs = &case.store;
         let null_title = pgs
             .add_memory(&m16m(
                 "空标题正文包含连接锚点",
@@ -16344,12 +16371,13 @@ mod dual_tests {
     /// tantivy）在 pg_search 形态返回空（契约面文档化锚定）。
     #[tokio::test]
     async fn pgsearch_facade_search_via_engine_tantivy_untouched() {
-        let Some((pgs, _g)) = pgsearch_only().await else {
+        let Some(case) = pgsearch_only().await else {
             eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，门面 e2e 跳过");
             return;
         };
+        let pgs = &case.store;
         let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
+        let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs.clone()))
             .await
             .unwrap();
         assert!(
@@ -16405,12 +16433,13 @@ mod dual_tests {
     /// 侧 `query_rewrite_feeds_bm25_leg_only`（tantivy 通道已证零重叠）。
     #[tokio::test]
     async fn pgsearch_bm25_via_query_rewrite_hits() {
-        let Some((pgs, _g)) = pgsearch_only().await else {
+        let Some(case) = pgsearch_only().await else {
             eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，pg_search×改写组合测试跳过");
             return;
         };
+        let pgs = &case.store;
         let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
+        let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs.clone()))
             .await
             .unwrap();
         let m = lt
