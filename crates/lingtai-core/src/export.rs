@@ -19,6 +19,13 @@
 //!
 //! 本地直读逃生舱 = 文件系统权限即授权（能读 data-dir 的人本就能读
 //! sqlite 原文），不引入新暴露面。
+//!
+//! # per-user 导出（M56）
+//!
+//! [`export_user`] 是 CLI `--owner <u>` 面：`export_user_data` 投影
+//! （`personal:<u>` 全 status + `owner=u` transcripts——REST 导出端点同款
+//! DAO）进上述同一目录树口径；树渲染单点 [`write_memory_tree`] 由
+//! [`export_all`] 与 [`export_user`] 共用（全库/per-user 只是取数口径不同）。
 
 use std::path::{Path, PathBuf};
 
@@ -34,10 +41,18 @@ pub const DEFAULT_TRANSCRIPT_MAX_CHARS: usize = 24_000;
 /// 导出全部记忆到 `out` 目录（不存在则创建），返回该根目录。
 pub async fn export_all(store: &dyn StoreBackend, out: &Path) -> Result<PathBuf> {
     let mems = store.list_memories(None, None, None, u32::MAX, 0).await?;
+    write_memory_tree(&mems, out)?;
+    Ok(out.to_path_buf())
+}
+
+/// 记忆行集 → 目录树（[`export_all`] 与 [`export_user`] 的共用渲染单点：
+/// scope→目录映射、frontmatter 文件、INDEX.md；调用方负责行集的取数口径
+/// ——全库或 per-user 过滤）。
+fn write_memory_tree(mems: &[Memory], out: &Path) -> Result<()> {
     std::fs::create_dir_all(out).with_context(|| format!("create export dir {}", out.display()))?;
 
     let mut index_lines: Vec<String> = Vec::with_capacity(mems.len());
-    for m in &mems {
+    for m in mems {
         let Some(rel) = scope_dir(&m.scope) else {
             tracing::warn!(memory_id = %m.id, scope = %m.scope, "skip export: unmappable scope");
             continue;
@@ -58,7 +73,42 @@ pub async fn export_all(store: &dyn StoreBackend, out: &Path) -> Result<PathBuf>
         index_lines.join("\n") + "\n"
     };
     std::fs::write(&index_path, body).with_context(|| format!("write {}", index_path.display()))?;
-    Ok(out.to_path_buf())
+    Ok(())
+}
+
+/// （M56，Task 5）CLI `--owner <u>` 的直读导出面：复用 per-user 投影
+/// （[`StoreBackend::export_user_data`]——`personal:<u>` 全 status 记忆 +
+/// `owner = u` transcripts，REST 导出端点同款 DAO）进现有目录树口径
+/// （[`write_memory_tree`] 同一渲染单点，他人/共享 scope 零混入）；
+/// `with_transcripts` 时追加 `transcripts/<owner>/<id>.md`（bundle 内已按
+/// owner 过滤，不扫全表；截断口径同 [`export_transcripts`]）。返回
+/// （导出根目录, transcripts 实际写出行数）。
+pub async fn export_user(
+    store: &dyn StoreBackend,
+    username: &str,
+    out: &Path,
+    with_transcripts: bool,
+    transcript_max_chars: usize,
+) -> Result<(PathBuf, u64)> {
+    let bundle = store.export_user_data(username).await?;
+    write_memory_tree(&bundle.memories, out)?;
+    let mut written: u64 = 0;
+    if with_transcripts {
+        for t in &bundle.transcripts {
+            let Some(owner_dir) = transcript_owner_dir(&t.owner) else {
+                tracing::warn!(transcript_id = %t.id, owner = %t.owner, "skip export: unmappable owner");
+                continue;
+            };
+            let dir = out.join("transcripts").join(&owner_dir);
+            std::fs::create_dir_all(&dir)
+                .with_context(|| format!("create transcript dir {}", dir.display()))?;
+            let path = dir.join(format!("{}.md", t.id));
+            std::fs::write(&path, transcript_md(t, transcript_max_chars))
+                .with_context(|| format!("write {}", path.display()))?;
+            written += 1;
+        }
+    }
+    Ok((out.to_path_buf(), written))
 }
 
 /// opt-in 导出全部 transcripts（T0 原文）到 `out/transcripts/<owner>/<id>.md`，

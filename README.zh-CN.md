@@ -13,6 +13,7 @@
 - **as-of 读**：`GET /api/memories/{id}?at=<RFC3339>` 回 T 时刻的行形态，版本链快照直取重建（additive `as_of`/`as_of_version` 双键、quiet 读——M57）
 - **多 Agent 采集**：10 家 Agent 会话原始数据导入（+ 2 stub），切段 / 脱敏 / 时间保真公共层
 - **LDAP 登录 + 多 token**：企业 LDAP/AD 认证——REST / UI 表单 / CLI `lingtai login` 三面自助接入、JIT 建号；一机一枚 token，可单枚吊销（v16 `user_tokens`）
+- **per-user 数据导出与抹除**：GDPR 面——jsonl/md 双格式导出（本人或超管）+ 分层抹除（M56：个人数据物理删、审计流匿名化、tombstone 自证；共享团队资产不删）
 - **Agent 自编辑（过门禁提案）**：agent 经 `mem_edit` / `mem_deprecate` 产编辑/废弃提案（M51）——提案恒落 pending 人审，批准经既有审核面单事务生效
 - **反馈信号**：`mem_feedback` / `POST /api/feedback` 采集逐条采纳/否决信号（M52）；聚合净负优先排序，闭环检索质量
 - **记忆分层**：dream 十级 pass 离线固化（encode / audit / upgrade / merge / profile / decay / link / entity / promote），LLM 产出自动批准生效
@@ -65,7 +66,7 @@ Claude Code / Codex / Cursor 一行接入：`lingtai install claude-code|codex|c
 |---|---|
 | README.zh-CN.md（本文） | 入口：装 / 起 / 接三步 + 特性一览 + 测试入口 |
 | docs/architecture.zh-CN.md | 架构全景：五层 / 数据模型 / 检索管线 / dream 十级 pass / 记忆与实体图谱 / 交接 / 晋升 / 安全治理 / 已知边界 |
-| docs/api.zh-CN.md | REST 43 路由全参考 + MCP wire + CLI 18 子命令全表 + 溯源指针族 |
+| docs/api.zh-CN.md | REST 45 路由全参考 + MCP wire + CLI 18 子命令全表 + 溯源指针族 |
 | docs/configuration.zh-CN.md | 配置全参考（服务端 / 客户端 / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]`） |
 | docs/deployment.zh-CN.md | 部署形态：SQLite / PG 三件套三形态 / 单写者守卫 / 快照灾备 / 图引擎 |
 | docs/integrations.zh-CN.md | 客户端全景（MCP 两形态接入）+ 多 Agent 采集支持矩阵 + Claude Code 深度集成与 hooks + watch / pull 消费面 |

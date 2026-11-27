@@ -13,6 +13,7 @@ Self-hosted Agent memory hub service (Rust workspace): memories and the session 
 - **As-of reads**: `GET /api/memories/{id}?at=<RFC3339>` returns a memory's row form at time T, rebuilt from the version-chain snapshot (additive `as_of`/`as_of_version` keys, quiet read — M57)
 - **Multi-Agent ingestion**: raw session data import from 10 Agent products (+ 2 stubs), with a common layer for segmentation / redaction / time fidelity
 - **LDAP login + multi-token**: enterprise LDAP/AD authentication — REST / UI form / CLI `lingtai login` self-service onboarding with JIT account creation; one token per machine, individually revocable (v16 `user_tokens`)
+- **Per-user data export & erasure**: the GDPR face — jsonl/md dual-format export (self or super admin) + layered purge (M56: personal data physically deleted, audit stream anonymized, tombstone evidence; shared team assets survive)
 - **Agent self-edit (proposal-gated)**: agents draft memory edits/deprecations via `mem_edit` / `mem_deprecate` (M51) — proposals always land pending for human approval, applied in one transaction through the existing review face
 - **Feedback signals**: `mem_feedback` / `POST /api/feedback` collect per-hit adopted/rejected signals (M52); the summary aggregates net-negative-first, closing the retrieval-quality loop
 - **Memory tiering**: dream's ten-pass offline consolidation (encode / audit / upgrade / merge / profile / decay / link / entity / promote), with LLM output taking effect via auto-approval
@@ -65,7 +66,7 @@ Documentation authority order: the docs/ section (factual authority — the code
 |---|---|
 | README.md (this file) | Entry point: install / run / connect in three steps + feature overview + testing entry |
 | docs/architecture.md | Architecture panorama: five layers / data model / retrieval pipeline / dream ten passes / memory & entity graph / handoff / promotion / security governance / known boundaries |
-| docs/api.md | Full reference of all 43 REST routes + MCP wire + full table of 18 CLI subcommands + provenance pointer family |
+| docs/api.md | Full reference of all 45 REST routes + MCP wire + full table of 18 CLI subcommands + provenance pointer family |
 | docs/configuration.md | Full configuration reference (server / client / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]`) |
 | docs/deployment.md | Deployment topologies: SQLite / PG trio in three forms / single-writer guard / snapshot disaster recovery / graph engine |
 | docs/integrations.md | Client panorama (MCP access, two forms) + multi-Agent ingestion support matrix + Claude Code deep integration and hooks + watch / pull consumption surface |

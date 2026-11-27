@@ -282,6 +282,30 @@ impl Indexer {
         Ok(())
     }
 
+    /// 按 memory id 集批量删除索引文档并 commit（M56，spec §4 索引一致性）：
+    /// purge 面的删文档原语——本层此前只有 add/replace/全量重建，无「按 id
+    /// 只删不补」的路径。删除语义与 [`Self::replace`] 内嵌的 delete 同款
+    /// （`delete_term` on id 字段——STRING 精确项，`from_field_text` 形态），
+    /// 每 id 一 term 全部入队后**单次 commit** 生效（一次段合并点，批删
+    /// 不逐条 commit）。
+    ///
+    /// id 形态：ULID 字符串（`model::Memory.id`；sqlite/PG `memories.id`
+    /// 均 TEXT）——与存储层 purge 定位的 id 集（`Vec<String>`）同币种。
+    /// **空 id 集直接 `Ok(())`**（幂等空转：本层无既有空集惯例，跳过
+    /// commit 即零副作用）。集成形态（serve purge 编排 = core purge →
+    /// 本口 → 响应 counts）归 M56 T4。
+    pub fn delete_memory_documents(&self, ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut writer = self.lock_writer()?;
+        for id in ids {
+            writer.delete_term(Term::from_field_text(self.id_field, id));
+        }
+        writer.commit()?;
+        Ok(())
+    }
+
     /// BM25 检索：`q` 经 jieba 分词后查询 title（×2 权重）与 body，
     /// 与 filter 相交（type/scope 精确 term；scope 带尾星时换前缀匹配
     /// （M11，R-M11-2：RegexQuery 整 term 匹配 `前缀.*`——与列表 SQL 的
@@ -767,6 +791,90 @@ mod tests {
         let hits = ix.search("bun", &MemFilter::default(), 10).unwrap();
         assert_eq!(hits.len(), 1, "新文档恰好一条（不得重复）");
         assert_eq!(hits[0].id, "01");
+    }
+
+    // ---- M56（spec §4）：按 id 删索引文档 delete_memory_documents ----
+
+    /// purge 索引一致性原语（M56，spec §4）：按 memory id 集删除 tantivy
+    /// 文档——目标 id 的原 body 关键词不再命中，其余文档命中照旧。
+    /// id 是 ULID 字符串（`model::Memory.id`，与 [`Indexer::replace`] 的
+    /// `delete_term` 同一字段同一 `from_field_text` 形态）。
+    #[test]
+    fn delete_memory_documents_removes_only_target_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let ix = Indexer::create(dir.path()).unwrap();
+        for mem in [
+            m(
+                "01",
+                "正文包含 alpha 关键词",
+                MemoryType::Semantic,
+                MemoryStatus::Active,
+            ),
+            m(
+                "02",
+                "正文包含 beta 关键词",
+                MemoryType::Semantic,
+                MemoryStatus::Active,
+            ),
+            m(
+                "03",
+                "正文包含 gamma 关键词",
+                MemoryType::Semantic,
+                MemoryStatus::Active,
+            ),
+        ] {
+            ix.add(&mem).unwrap();
+        }
+        // 前置锚：删除前三关键词各自恰命中一条（样本有效性）
+        for kw in ["alpha", "beta", "gamma"] {
+            assert_eq!(
+                ix.search(kw, &MemFilter::default(), 10).unwrap().len(),
+                1,
+                "删除前 {kw} 应恰命中一条"
+            );
+        }
+
+        ix.delete_memory_documents(&["02".to_string()]).unwrap();
+
+        assert!(
+            ix.search("beta", &MemFilter::default(), 10)
+                .unwrap()
+                .is_empty(),
+            "已删 id 的原关键词不得再命中"
+        );
+        assert_eq!(
+            ix.search("alpha", &MemFilter::default(), 10).unwrap().len(),
+            1,
+            "未删文档命中照旧"
+        );
+        assert_eq!(
+            ix.search("gamma", &MemFilter::default(), 10).unwrap().len(),
+            1,
+            "未删文档命中照旧"
+        );
+    }
+
+    /// 空 id 集：幂等空转——不炸、索引状态不变（本层无既有空集惯例，
+    /// 裁定 = 空 set 直接 `Ok(())` 跳过 commit）。
+    #[test]
+    fn delete_memory_documents_empty_ids_is_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        let ix = Indexer::create(dir.path()).unwrap();
+        ix.add(&m(
+            "01",
+            "正文包含 alpha 关键词",
+            MemoryType::Semantic,
+            MemoryStatus::Active,
+        ))
+        .unwrap();
+
+        ix.delete_memory_documents(&[]).unwrap();
+
+        assert_eq!(
+            ix.search("alpha", &MemFilter::default(), 10).unwrap().len(),
+            1,
+            "空 id 集调用后索引状态不变"
+        );
     }
 
     // ---- M16（spec §12.12-4）：查询预分词（pg_search 通道的 token 数组源） ----
