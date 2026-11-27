@@ -403,7 +403,8 @@ async fn export_permission_matrix_and_validation() {
     let (s, _, _) = raw_req(&app, "GET", "/api/users/u1/export", None, "").await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 
-    // format 非法 → 422
+    // format 非法 → 400（R-① 修复回合裁定：沿 serve Query 面惯例——
+    // explain/direction/status 同款；purge body 面 422 各随其面）
     let (s, body) = json_req(
         &app,
         "GET",
@@ -412,11 +413,7 @@ async fn export_permission_matrix_and_validation() {
         "",
     )
     .await;
-    assert_eq!(
-        s,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "format 非法应 422：{body}"
-    );
+    assert_eq!(s, StatusCode::BAD_REQUEST, "format 非法应 400：{body}");
     assert!(body["error"].as_str().is_some());
 }
 

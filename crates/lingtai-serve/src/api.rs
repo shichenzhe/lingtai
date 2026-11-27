@@ -4012,8 +4012,9 @@ async fn users_token_revoke(
 #[derive(Deserialize)]
 struct UserExportQuery {
     /// `jsonl`（缺省，机器可读全字段——Art.20 可携带权）/ `md`（人类可读，
-    /// core `memory_md`/`transcript_md` 渲染）；非法值 → 422（body 的 scope
-    /// 校验同码——M56 两校验面统一 422）。
+    /// core `memory_md`/`transcript_md` 渲染）；非法值 → 400（serve Query
+    /// 面惯例——explain/direction/status 同款；R-① 修复回合：原 422 裁定
+    /// 改 400，query 面 400 与 purge body 面 422 各随其面）。
     #[serde(default)]
     format: Option<String>,
 }
@@ -4101,12 +4102,12 @@ async fn users_export(
     Query(q): Query<UserExportQuery>,
 ) -> Response {
     // 参数校验先于身份门（list_transcripts 空串守卫同序）：非法 format 对
-    // 任何请求者都是调用方错误，422 指路
+    // 任何请求者都是调用方错误，400 指路（Query 面惯例）
     let fmt = match export_format(q.format.as_deref()) {
         Some(f) => f,
         None => {
             return (
-                StatusCode::UNPROCESSABLE_ENTITY,
+                StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
                     "error": format!(
                         "parameter `format` accepts `jsonl` or `md`; got {:?}",

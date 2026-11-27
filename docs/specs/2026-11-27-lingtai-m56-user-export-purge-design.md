@@ -20,7 +20,7 @@
 
 ## 1. Export（读路径）
 
-- `GET /api/users/{u}/export?format=jsonl|md`（缺省 jsonl）。
+- `GET /api/users/{u}/export?format=jsonl|md`（缺省 jsonl；format 非法值 400——沿 serve Query 面惯例。〔勘误 2026-11-27：任务口径原 422，修复回合裁定改 400——query 面 400 与 purge body 面 422 各随其面（explain/direction/status 先例）〕）。
 - **内容口径**：`personal:<u>` scope 全部记忆行（**全 status**——含 conflict/archived，数据主体有权拿到全部）+ `owner=u` transcripts（含指针消费面所需的 id/machine/session_id 元数据）。
 - **jsonl 形态**：每行一个 JSON 对象；首行 meta（`{"kind":"export.meta", username, generated_at, counts}`），随后 `{"kind":"memory", ...全字段}` / `{"kind":"transcript", ...}`。
 - **md 形态**：单流拼接——导出头部 + 逐记忆 `memory_md` frontmatter 块 + transcripts `transcript_md` 块。
