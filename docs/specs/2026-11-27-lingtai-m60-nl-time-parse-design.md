@@ -16,8 +16,9 @@
 | R-M60-4 | **显式优先**：解析出的 TimeRange 仅在 `f.time` 为 None 时回填（`hybrid_search_inner` 内部 merge）——REST 显式 `since`/`until` 在场即自动优先 | 用户显式参数是强意图；实现点上无需分支判断 |
 | R-M60-5 | **时区锚 = 服务器本地时区 now**：改写调用点构造 `now`（RFC3339 带偏移）注入 prompt；产物按 RFC3339 带时区输出，归一复用 `normalize_bound`（UTC 定宽） | 灵台无用户时区概念；归一与 TimeRange 既有通道同源 |
 | R-M60-6 | 时间窗生效面 = filter 行级（`MemFilter.time`）：M13/M48 over-fetch 触发面（`time.is_some()`）自动吃；纯 BM25 降级路同 filter；`query_rewrite_roads=both` 时首行文本照喂两路、时间窗只进行级过滤 | 零新参数零新路径 |
-| R-M60-7 | **带外呈现 additive**：`ExplainOutcome` 加 `rewritten_time: Option<TimeRange>`；REST explain 口与普通 search 口顶层同透 `rewritten_time`（缺席不出现，与 `rewritten_query` 同款 skip）；**MCP mem_search 响应不加键**（面现状：不透 rewritten_query，保持零变化）——时间档在 MCP 面静默生效于过滤行为 | MCP wire additive-only（此处完全不动）；REST additive 键自由 |
+| R-M60-7 | **带外呈现 additive（与 rewritten_query 同面）**：`ExplainOutcome` 加 `rewritten_time: Option<TimeRange>`；仅 REST explain 口顶层透 `rewritten_time`（缺席不出现，与 `rewritten_query` 同款 skip——非 explain 口现状归一丢带外，维持）；**MCP mem_search 响应不加键**（面现状：不透 rewritten_query，保持零变化）——时间档在 MCP 面静默生效于过滤行为 | MCP wire additive-only（此处完全不动）；REST additive 键自由 |
 | R-M60-8 | 不设新配置键：`query_rewrite` 开 = 新协议生效（时间档随改写开） | 服务端内部件；独立键徒增配置面 |
+| R-M60-9 | **改写点前移**：`rewrite_for_bm25` 从两路各自调用（embedder-None 早退路/主路）合并为一处，提前至 status 早退之后、prefilter/recall 窗口判定之前；时间档 merge 进 filter 后再判 over-fetch——时间档享受 M13 窗口（否则时间过滤后候选不足 limit） | status 早退仍先行（R-M17-7 空结果不烧 LLM 不破）；前移后两路共享一次改写，无新增 LLM 烧点（prefilter 判定纯计算无 Err 面）；带外 Some 判据同源不变 |
 
 ## §1 问题
 
@@ -40,9 +41,9 @@
 
 | 文件 | 改动 |
 |---|---|
-| `crates/lingtai-core/src/lib.rs` | `REWRITE_SYS_PROMPT` 升级（双产物协议+now 锚）；`rewrite_for_bm25` 返回 `(Option<String>, Option<TimeRange>)`（内部结构，签名私有）；新增 `parse_rewrite_time`（严格解析+倒挂拒绝）；`hybrid_search_inner` merge 时间窗（仅 f.time None 时）；`ExplainOutcome` 加 `rewritten_time` |
-| `crates/lingtai-core/src/backend.rs` | `normalize_bound` 提 pub（crates 内复用，或经 `TimeRange` 新 pub 构造器包一层——实现时取后者更收敛：`TimeRange::from_rewrite_pair`） |
-| `crates/lingtai-serve/src/api.rs` | explain 口与 search 口顶层 `rewritten_time` 透出（skip-None，rewritten_query 同款） |
+| `crates/lingtai-core/src/lib.rs` | `REWRITE_SYS_PROMPT` 升级为 `rewriter_sys_prompt(now)` 函数（首行语义逐字保留，尾部追加时间协议段+now 锚）；`rewrite_for_bm25` 前移合并（R-M60-9）返回 `(Option<String>, Option<TimeRange>)`；新增 `parse_rewrite_time`（严格解析+倒挂拒绝）；`hybrid_search_inner` 返回三元组（+`Option<TimeRange>`）、时间档 merge（仅 f.time None 时）先于 prefilter 判定；`ExplainOutcome` 加 `rewritten_time`；改写 max_tokens 64→96（时间行占额） |
+| `crates/lingtai-core/src/backend.rs` | `TimeRange::from_rewrite_pair(Option<&str>, Option<&str>) -> Option<Self>` pub 构造器（normalize_bound 不裸提；归一+倒挂拒绝） |
+| `crates/lingtai-serve/src/api.rs` | explain 口透出顶层 `rewritten_time`（skip-None，rewritten_query 同款） |
 
 ### 协议细节（实现与测试的权威口径）
 
@@ -58,7 +59,7 @@
 2. **merge 优先级单测**（core）：f.time 已有（显式）→ 改写时间不覆盖；f.time None → 回填。
 3. **mock 改写器 e2e**（core 集成测试，沿既有 mock rewriter 形态）：产时间行 → 旧时间外记忆被过滤 + 带外 `rewritten_time` 呈现；产 `TIME:-` → 无过滤 + 带外 None。
 4. **零漂移**：query_rewrite 关 → 既有全部测试不改照绿（缺省路径不触新协议）。
-5. **REST 带外**（serve 测试）：explain/search 口改写发生且时间档在场 → 顶层 `rewritten_time` 两键；时间档缺席 → 键不出现。
+5. **REST 带外**（serve 测试）：explain 口改写发生且时间档在场 → 顶层 `rewritten_time`；时间档缺席 → 键不出现（skip-None）。
 
 ## §4 边界与不做
 
