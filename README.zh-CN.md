@@ -13,6 +13,7 @@
 - **as-of 读**：`GET /api/memories/{id}?at=<RFC3339>` 回 T 时刻的行形态，版本链快照直取重建（additive `as_of`/`as_of_version` 双键、quiet 读——M57）
 - **Transcripts 保留（M83）**：原始会话层自动过期——默认启用 30 天（`[transcripts] retention_days`，业界对齐 Claude Code 本地转录清理口径），tombstone 式（content 清空、元数据与 `lt:t:` 指针链保留），被 active 引用与 dream 未提炼豁免；`0` 恢复永续
 - **记忆 TTL（M85）**：逐条可选过期时刻——REST save / MCP `mem_add` 收可选绝对 `expires_at`（RFC3339，缺省永续），过期行读面动态隐身（列表/检索缺省滤、`include_expired=true` 可见、get 带字段直取），数据不动可逆（无清理 pass、版本链可回滚）
+- **治理包（M86）**：矛盾裁决 REST 面（`GET /api/conflicts` 审阅队列 + `POST /api/conflicts/{id}/resolve` 人工终态——四分支状态机、版本链可回滚）；dream run 审计资源（`run_id` 调度轮贯穿 + `GET /api/dream/runs` 聚合/明细只读面）；TTL 后的 untrusted 隔离（capture 可选 `untrusted` 标记——行照常落库、提炼跳过防污染）；布尔 NOT 检索（`not_type`/`not_scope` 排除段）；命中级引用 sources（`SearchHit.sources` 溯源指针）
 - **多 Agent 采集**：10 家 Agent 会话原始数据导入（+ 2 stub），切段 / 脱敏 / 时间保真公共层
 - **他牌记忆/rules 导入**：`lingtai import` 导入 Cursor / Windsurf / `.clinerules` / `CLAUDE.md` 规则与记忆文件（五格式 + auto 嗅探、`import:` source 键、直 active）——与 `gen` 的 agents-md / cursor-rules / skill-md 分发构成双向闭环（M59）
 - **LDAP 登录 + 多 token**：企业 LDAP/AD 认证——REST / UI 表单 / CLI `lingtai login` 三面自助接入、JIT 建号；一机一枚 token，可单枚吊销（v16 `user_tokens`）
@@ -73,7 +74,7 @@ Claude Code / Codex / Cursor / Gemini CLI / OpenCode 一行接入：`lingtai ins
 |---|---|
 | README.zh-CN.md（本文） | 入口：装 / 起 / 接三步 + 特性一览 + 测试入口 |
 | docs/architecture.zh-CN.md | 架构全景：五层 / 数据模型 / 检索管线 / dream 十级 pass / 记忆与实体图谱 / 交接 / 晋升 / 安全治理 / 已知边界 |
-| docs/api.zh-CN.md | REST 48 路由全参考 + MCP wire + CLI 19 子命令全表 + 溯源指针族 |
+| docs/api.zh-CN.md | REST 52 路由全参考 + MCP wire + CLI 19 子命令全表 + 溯源指针族 |
 | docs/configuration.zh-CN.md | 配置全参考（服务端 / 客户端 / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]`） |
 | docs/deployment.zh-CN.md | 部署形态：SQLite / PG 三件套三形态 / 单写者守卫 / 快照灾备 / 图引擎 |
 | docs/integrations.zh-CN.md | 客户端全景（MCP 两形态接入）+ 多 Agent 采集支持矩阵 + 他牌记忆/rules 导入（`lingtai import`，五格式）+ Claude Code 深度集成与 hooks + watch / pull 消费面 |
