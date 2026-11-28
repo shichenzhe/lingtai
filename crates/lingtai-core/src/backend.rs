@@ -1856,6 +1856,22 @@ pub trait StoreBackend: Send + Sync {
     /// payload 解码失败（历史脏行）按错误上抛（fail-closed，不静默截断）。
     async fn list_events_by_kind(&self, kind: &str, limit: u32) -> anyhow::Result<Vec<Event>>;
 
+    /// （M86 A4，spec 2026-11-28）dream runs 观测面的读取口：`dream.`
+    /// 前缀事件的最近行（完整 [`Event`] 含 payload），确定性次序
+    /// `at DESC, id ASC`（同 [`Self::list_events_by_kind`]），至多
+    /// `limit` 条。`run_id = Some(id)` 时只取 payload `run_id` 键等于
+    /// 该值的事件（sqlite `json_extract` / PG `payload->>'run_id'`——
+    /// 无键与非对象 payload 的行不命中）；`None` = 全前缀（含无
+    /// run_id 的 legacy 行——聚合调用方负责省略，不在此滤）。payload
+    /// 解码失败按错误上抛（fail-closed，同 [`Self::list_events_by_kind`]）。
+    /// 前缀等值判定沿 M74 先例（sqlite `substr` 等值 / PG
+    /// `starts_with`，逐字节精确无 LIKE 大小写宽容）。
+    async fn list_dream_run_events(
+        &self,
+        run_id: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<Event>>;
+
     // ---- M46：handoffs 交接单 DAO（跨用户会话交接通道；两后端同形） ----
 
     /// 建交接单（M46）：id（小写 ULID）与 `created_at` 服务端生成；初态

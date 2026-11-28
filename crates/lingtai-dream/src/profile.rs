@@ -440,8 +440,7 @@ async fn profile_owner(
             // upgrade）。事件失败不阻断 profile 主链：warn 即可（沿 dream
             // 容错惯例，与 spawn 嵌入失败同款处置）
             if let Err(e) = lt
-                .store
-                .append_event(&NewEvent {
+                .append_event(NewEvent {
                     kind: APPROVED_EVENT_KIND.to_string(),
                     actor: "dream".to_string(),
                     payload: serde_json::json!({
@@ -524,13 +523,12 @@ async fn finish_with_event(
         "redacted": report.redacted,
         "source": source,
     });
-    lt.store
-        .append_event(&NewEvent {
-            kind: "dream.profile".into(),
-            actor: "dream".into(),
-            payload,
-        })
-        .await?;
+    lt.append_event(NewEvent {
+        kind: "dream.profile".into(),
+        actor: "dream".into(),
+        payload,
+    })
+    .await?;
     Ok(())
 }
 

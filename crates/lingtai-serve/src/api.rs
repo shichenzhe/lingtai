@@ -67,8 +67,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use lingtai_core::Lingtai;
 use lingtai_core::backend::{
-    PurgeCounts, PurgeScope, Role, ScopeSel, ScopeView, TimeRange, TranscriptFilter, Visibility,
-    normalize_bound,
+    Event, PurgeCounts, PurgeScope, Role, ScopeSel, ScopeView, TimeRange, TranscriptFilter,
+    Visibility, normalize_bound,
 };
 use lingtai_core::graph::SubGraph;
 use lingtai_core::index::MemFilter;
@@ -150,6 +150,12 @@ pub fn router(rate_limiter: Option<Arc<crate::rate_limit::RateLimiter>>) -> Rout
         // conflicts.resolved 审计事件）。
         .route("/api/conflicts", get(conflicts_list))
         .route("/api/conflicts/{id}/resolve", post(conflict_resolve))
+        // M86（spec 2026-11-28 A4，T5）：dream runs 只读观测面——run 聚合
+        // 列表（events 按 dream.* 倒序按 payload run_id 聚合）+ 单 run
+        // 明细（未知 404）；门沿 /api/stats 形态（M9-T3 已认证全局门，
+        // reader 可见——治理观测面内网口径，中间件 401 已拒未认证）
+        .route("/api/dream/runs", get(dream_runs_list))
+        .route("/api/dream/runs/{id}", get(dream_run_detail))
         // M9-T2：scope ACL 管理端点（仅超管，v1 简化裁定）
         .route("/api/acl", get(acl_list))
         .route(
@@ -3153,6 +3159,107 @@ async fn conflict_resolve(
     match st.lt.resolve_conflict(&id, action, keep, &actor).await {
         Ok(rec) => (StatusCode::OK, Json(conflict_dto(&rec))).into_response(),
         Err(e) => conflict_action_err(e),
+    }
+}
+
+// ---- M86 A4：dream runs 只读观测端点（spec 2026-11-28，T5）----
+
+/// 每 run 聚合的事件预算（列表路由取回窗口 = limit × 本值）：一轮 ≤
+/// 九个 dream.* kind 各一（多 owner 轮 encode 逐 owner 分事件），16
+/// 覆盖常规轮；超预算的深 run 在窗口内截尾（按 run_id 聚合不分裂，
+/// 尾段 pass 缺席——低频形态，记 T5 报告）。
+const DREAM_RUN_EVENT_BUDGET: u32 = 16;
+
+/// 明细路由的单 run 取回上限（run 事件数为个位数量级，防御性上限）。
+const DREAM_RUN_DETAIL_LIMIT: u32 = 512;
+
+/// `GET /api/dream/runs` 查询参数。
+#[derive(Deserialize)]
+struct DreamRunsQuery {
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+/// 按 run_id 聚合（保持首见序 = 最新 run 在前——输入为 `at DESC` 流，
+/// [`StoreBackend::list_dream_run_events`] 确定性序）；**无 run_id 的行
+/// 省略**（A4 前历史事件——legacy 桶裁定：不造伪 run，明细路由同不
+/// 可达，记 T5 报告）。
+fn group_dream_runs(evs: Vec<Event>) -> Vec<(String, Vec<Event>)> {
+    let mut runs: Vec<(String, Vec<Event>)> = Vec::new();
+    for e in evs {
+        let Some(rid) = e.payload.get("run_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        match runs.iter_mut().find(|(r, _)| r == rid) {
+            Some((_, group)) => group.push(e),
+            None => runs.push((rid.to_string(), vec![e])),
+        }
+    }
+    runs
+}
+
+/// run 行组装（列表与明细同构）：passes 时间升序（`at ASC, id ASC`——
+/// 取回流为 `at DESC`，组内重排）、全 payload 透出、started_at /
+/// ended_at 取首尾、pass_count 计数。
+fn dream_run_row(run_id: &str, mut evs: Vec<Event>) -> serde_json::Value {
+    evs.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.id.cmp(&b.id)));
+    let passes: Vec<serde_json::Value> = evs
+        .iter()
+        .map(|e| serde_json::json!({"kind": e.kind, "at": e.at, "payload": e.payload}))
+        .collect();
+    serde_json::json!({
+        "run_id": run_id,
+        "started_at": evs.first().map(|e| e.at.clone()),
+        "ended_at": evs.last().map(|e| e.at.clone()),
+        "pass_count": passes.len(),
+        "passes": passes,
+    })
+}
+
+/// `GET /api/dream/runs?limit=`（M86 A4）：dream run 聚合列表——events
+/// 按 dream.* 倒序按 payload `run_id` 聚合，`limit` = 返回 run 行数上限
+/// （缺省 20，钳 1..=100——conflicts 面同款）。裸数组响应
+/// （`conflicts_list` 先例），最新 run 在前。**门形态沿 `/api/stats`**
+/// （M9-T3 已认证全局门：跨 owner 只读观测聚合，reader 可见——内网
+/// 口径；中间件 401 已拒未认证，handler 无逐 scope 判定）。
+async fn dream_runs_list(
+    State(st): State<Arc<AppState>>,
+    Query(p): Query<DreamRunsQuery>,
+) -> Response {
+    let limit = p.limit.unwrap_or(20).clamp(1, 100);
+    let fetch = limit.saturating_mul(DREAM_RUN_EVENT_BUDGET);
+    match st.lt.store.list_dream_run_events(None, fetch).await {
+        Ok(evs) => {
+            let rows: Vec<serde_json::Value> = group_dream_runs(evs)
+                .into_iter()
+                .take(limit as usize)
+                .map(|(rid, group)| dream_run_row(&rid, group))
+                .collect();
+            (StatusCode::OK, Json(rows)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// `GET /api/dream/runs/{id}`（M86 A4）：单 run 全明细——run_id 精确
+/// 过滤直取（SQL 侧 payload 键过滤，不受列表取回窗口深度限制）；
+/// 未知 id / A4 前历史事件（无 run_id）→ 404。
+async fn dream_run_detail(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    match st
+        .lt
+        .store
+        .list_dream_run_events(Some(&id), DREAM_RUN_DETAIL_LIMIT)
+        .await
+    {
+        Ok(evs) if evs.is_empty() => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!("dream run {id} 不存在（未知 id，或 A4 前历史事件无 run_id）")
+            })),
+        )
+            .into_response(),
+        Ok(evs) => (StatusCode::OK, Json(dream_run_row(&id, evs))).into_response(),
+        Err(e) => error_response(e),
     }
 }
 

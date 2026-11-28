@@ -2328,3 +2328,87 @@ async fn encode_skips_untrusted_transcripts_watermark_frozen() {
     );
     assert!(got.untrusted, "读面回 untrusted 位");
 }
+
+/// A4（M86 T5，spec 2026-11-28）：run 上下文贯穿——set 后 encode 一轮
+/// 的 dream.encode 与 memories.approved（自动批准）事件同带 run_id；
+/// 未 set（CLI 直跑路径语义）与 clear 后无键。十 pass 事件经
+/// [`Lingtai::append_event`] 门面单点收编（本测试即锁该接线）。
+#[tokio::test]
+async fn encode_events_carry_run_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let mem = r#"[{"title":"run 上下文","body":"调度轮内事件按 run 聚合，正文至少十个字符。","tags":["治理"],"type":"episodic"}]"#;
+    let (_server, chat) = chat_returning(mem).await;
+
+    // 三轮：缺省（直跑语义）→ set → clear；每轮一条新 transcript
+    upsert(
+        &lt,
+        "s-run-a",
+        r#"[{"role":"user","content":"第一轮定下用 pnpm"}]"#,
+    )
+    .await;
+    encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
+        .await
+        .unwrap();
+    let run_id = "01jdreamrun0000000000000000";
+    lt.set_dream_run_context(run_id);
+    upsert(
+        &lt,
+        "s-run-b",
+        r#"[{"role":"user","content":"第二轮改用 uv 管理工具链"}]"#,
+    )
+    .await;
+    encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
+        .await
+        .unwrap();
+    lt.clear_dream_run_context();
+    upsert(
+        &lt,
+        "s-run-c",
+        r#"[{"role":"user","content":"第三轮回归 cargo workspace"}]"#,
+    )
+    .await;
+    encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
+        .await
+        .unwrap();
+
+    // dream.encode：三条（每轮一条），只有 set 轮带 run_id
+    let enc = lt
+        .store
+        .list_events_by_kind("dream.encode", 10)
+        .await
+        .unwrap();
+    assert_eq!(enc.len(), 3, "三轮各一条 dream.encode");
+    let with_run: Vec<&serde_json::Value> = enc
+        .iter()
+        .map(|e| &e.payload)
+        .filter(|p| p.get("run_id").is_some())
+        .collect();
+    assert_eq!(with_run.len(), 1, "只有 set 轮带 run_id");
+    assert_eq!(with_run[0]["run_id"], json!(run_id));
+    assert_eq!(
+        with_run[0]["transcripts_scanned"],
+        json!(1),
+        "注入不动其余键"
+    );
+
+    // memories.approved（encode 自动批准）同经门面：set 轮那条带 run_id
+    let appr = lt
+        .store
+        .list_events_by_kind("memories.approved", 10)
+        .await
+        .unwrap();
+    assert_eq!(appr.len(), 3, "三轮各一条 approved");
+    let appr_with_run: Vec<&serde_json::Value> = appr
+        .iter()
+        .map(|e| &e.payload)
+        .filter(|p| p.get("run_id").is_some())
+        .collect();
+    assert_eq!(
+        appr_with_run.len(),
+        1,
+        "approved 事件同带轮 run_id（门面收编）"
+    );
+    assert_eq!(appr_with_run[0]["run_id"], json!(run_id));
+    assert_eq!(appr_with_run[0]["pipeline"], json!("encode"));
+}

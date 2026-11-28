@@ -1422,6 +1422,19 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         lingtai_core::backend::StoreBackend::list_events_by_kind(self.inner.as_ref(), kind, limit)
             .await
     }
+    // M86 A4：trait 扩口（编译期强制补齐）——转发即可
+    async fn list_dream_run_events(
+        &self,
+        run_id: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<lingtai_core::backend::Event>> {
+        lingtai_core::backend::StoreBackend::list_dream_run_events(
+            self.inner.as_ref(),
+            run_id,
+            limit,
+        )
+        .await
+    }
     // M86 A3：conflicts 三法（trait 义务——纯转发，毒针面只覆盖
     // transcript/memory 读）
     async fn insert_conflict(

@@ -1059,3 +1059,68 @@ async fn dream_scheduler_encode_log_carries_parse_retried() {
     }
     task.abort();
 }
+
+/// A4（M86 T5）：scheduler 轮生命周期——轮首 set run 上下文（轮内事件
+/// 自动带 run_id）、轮尾 clear（tick 间隙无 run 语义；CLI 直跑路径
+/// 缺省 None 同口径）。
+#[tokio::test]
+async fn dream_scheduler_round_sets_and_clears_run_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let _ = upsert_transcript(&state.lt).await;
+
+    // 假 chat：LLM 说“没有值得记的”→ 本轮 0 记忆但水位推进 + 落
+    // dream.encode 事件（窗非空即落）
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant", "content": "[]"}}]
+        })))
+        .mount(&server)
+        .await;
+
+    let mut cfg = ServeConfig::default();
+    cfg.dream.schedule_secs = 1;
+    cfg.llm.chat = Some(ChatCfg {
+        base_url: server.uri(),
+        model: "test-chat-model".into(),
+        api_key: None,
+        enable_thinking: None,
+    });
+    let task = spawn_dream_scheduler(state.clone(), &cfg);
+
+    // 轮内观察：dream.encode 事件带非空 run_id
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let run_id = loop {
+        let evs = state
+            .lt
+            .store
+            .list_events_by_kind("dream.encode", 1)
+            .await
+            .unwrap();
+        if let Some(e) = evs.first() {
+            let rid = e.payload["run_id"].as_str().unwrap_or_default().to_string();
+            assert!(!rid.is_empty(), "轮内事件必须带 run_id：{}", e.payload);
+            break rid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "10s 内 dream.encode 事件应出现（tick=1s）"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(run_id.len(), 26, "run_id 为小写 ULID（26 字符）：{run_id}");
+
+    // 轮尾观察：run 上下文被 clear（tick=1s，轮间隙远长于轮本体；
+    // 采样命中间隙即证明 clear 生效）
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if state.lt.dream_run_context().is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "10s 内 run 上下文应被轮尾 clear");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    task.abort();
+}

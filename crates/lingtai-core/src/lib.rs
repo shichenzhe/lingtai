@@ -307,6 +307,12 @@ pub struct Lingtai {
     /// T1 `ensure_edge_hops` / serve `DreamCfg::entity_graph_hops` 同
     /// 口径）。读取时克隆快照，不跨 await 持锁。
     entity_graph: RwLock<(bool, u32)>,
+    /// dream run 上下文（M86 A4，spec 2026-11-28）：scheduler 轮内在位
+    /// 的 run_id（小写 ULID）——轮首 set / 轮尾 clear；缺省 None = 无
+    /// run 语义（CLI 直跑路径与历史事件同态）。事件门面
+    /// [`Self::append_event`] 读本槽向 payload 注 `run_id` additive 键。
+    /// 读取克隆快照，不跨 await 持锁（embedder 同款纪律）。
+    run_context: Arc<RwLock<Option<String>>>,
 }
 
 impl Lingtai {
@@ -439,6 +445,9 @@ impl Lingtai {
             // M47 T3：实体图谱查询面缺省关（enabled=false——[dream.entity_graph]
             // 缺省一致的零漂移态；serve 启动按配置注入）
             entity_graph: RwLock::new((false, 1)),
+            // M86 A4：dream run 上下文缺省 None（无 run 语义——scheduler
+            // 轮首 set / 轮尾 clear；CLI 直跑路径恒走缺省态）
+            run_context: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -629,6 +638,45 @@ impl Lingtai {
             })
             .await?;
         Ok(())
+    }
+
+    /// （M86 A4）设置 dream run 上下文（scheduler 轮首调用）：此后经
+    /// [`Self::append_event`] 门面写入的事件 payload 自动附 `run_id`
+    /// additive 键（payload 已含显式 `run_id` 时不覆盖——or_insert 语义）。
+    pub fn set_dream_run_context(&self, run_id: &str) {
+        *self.run_context.write().unwrap() = Some(run_id.to_string());
+    }
+
+    /// （M86 A4）清除 dream run 上下文（scheduler 轮尾调用）：清除后
+    /// 门面事件回到无 `run_id` 键（与 CLI 直跑路径 / 历史事件同态——
+    /// tick 间隙的调度器外事件不归属任何 run）。
+    pub fn clear_dream_run_context(&self) {
+        *self.run_context.write().unwrap() = None;
+    }
+
+    /// （M86 A4）run 上下文读数快照（观测/测试面；克隆不持锁）。
+    pub fn dream_run_context(&self) -> Option<String> {
+        self.run_context.read().unwrap().clone()
+    }
+
+    /// （M86 A4，spec 2026-11-28）事件门面：
+    /// [`StoreBackend::append_event`] 的 `run_id` 注入单点。dream 十
+    /// pass 事件（含 pass 内的 conflicts.opened / memories.approved 等
+    /// 追加事件）经本方法写入——[`Self::dream_run_context`] 在位时自动
+    /// 向 payload 注 `run_id` additive 键；None（缺省 / 已 clear）或
+    /// payload 已含显式键 → 原样透传（零漂移）。**门面外直写 store 的
+    /// 既有路径**（login / ingest / retention / webhook / mem_feedback
+    /// 等用户触发面）不经本方法——不带 run 键，与历史行为逐字节一致。
+    /// 非对象 payload 直通不注入（dream 事件 payload 恒为对象，现无
+    /// 此形态调用方——防御口径记 T5 报告）。
+    pub async fn append_event(&self, ev: NewEvent) -> Result<String> {
+        let mut ev = ev;
+        if let Some(run_id) = self.dream_run_context() {
+            if let Some(obj) = ev.payload.as_object_mut() {
+                obj.entry("run_id").or_insert(serde_json::json!(run_id));
+            }
+        }
+        self.store.append_event(&ev).await
     }
 
     /// （M86 A3，T4）矛盾裁决门面：人工裁决终态**单点**（REST
@@ -8704,6 +8752,16 @@ mod hybrid_tests {
             limit: u32,
         ) -> anyhow::Result<Vec<crate::backend::Event>> {
             crate::backend::StoreBackend::list_events_by_kind(self.inner.as_ref(), kind, limit)
+                .await
+        }
+        // M86 A4：trait 扩口（编译期强制补齐）——转发即可（毒针面无
+        // dream runs 注入）
+        async fn list_dream_run_events(
+            &self,
+            run_id: Option<&str>,
+            limit: u32,
+        ) -> anyhow::Result<Vec<crate::backend::Event>> {
+            crate::backend::StoreBackend::list_dream_run_events(self.inner.as_ref(), run_id, limit)
                 .await
         }
         // M86 A3：trait 扩口（编译期强制补齐）——转发即可（毒针面只覆盖

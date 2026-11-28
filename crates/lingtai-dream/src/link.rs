@@ -413,13 +413,12 @@ async fn link_owner(
             "rejected": report.rejected,
             "rule_fallback": report.rule_fallback,
         });
-        lt.store
-            .append_event(&NewEvent {
-                kind: "dream.link".into(),
-                actor: "dream".into(),
-                payload,
-            })
-            .await?;
+        lt.append_event(NewEvent {
+            kind: "dream.link".into(),
+            actor: "dream".into(),
+            payload,
+        })
+        .await?;
     }
     Ok(report)
 }

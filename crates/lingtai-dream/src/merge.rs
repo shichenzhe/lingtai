@@ -355,13 +355,12 @@ pub async fn merge_pass(
             "redacted": report.redacted,
             "near_miss_pairs": near_miss_pairs,
         });
-        lt.store
-            .append_event(&NewEvent {
-                kind: "dream.merge".into(),
-                actor: "dream".into(),
-                payload,
-            })
-            .await?;
+        lt.append_event(NewEvent {
+            kind: "dream.merge".into(),
+            actor: "dream".into(),
+            payload,
+        })
+        .await?;
     }
     Ok(report)
 }

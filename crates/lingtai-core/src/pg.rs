@@ -5252,6 +5252,54 @@ impl StoreBackend for PgStore {
             .collect()
     }
 
+    /// M86 A4：dream runs 读取口（契约源 = backend.rs trait 文档；sqlite
+    /// 同形）：前缀 `starts_with`（M74 先例）+ 可选 `payload->>'run_id'`
+    /// 过滤（条件 bind 免 `$1::text` 空值定型，`list_conflicts` 同款）；
+    /// `payload->>` 对无键 / 非对象 JSONB 恒 NULL → 过滤态不命中。
+    async fn list_dream_run_events(
+        &self,
+        run_id: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<crate::backend::Event>> {
+        let (filter, limit_k) = if run_id.is_some() {
+            (" AND payload->>'run_id' = $1", 2)
+        } else {
+            ("", 1)
+        };
+        let sql = format!(
+            "SELECT id, kind, actor, payload::text, at FROM events
+             WHERE starts_with(kind, 'dream.'){filter}
+             ORDER BY at DESC, id ASC LIMIT ${limit_k}"
+        );
+        let mut q = sqlx::query(&sql);
+        if let Some(r) = run_id {
+            q = q.bind(r);
+        }
+        q = q.bind(limit as i64);
+        let rows = q
+            .fetch_all(&self.pool)
+            .await
+            .context("list dream run events")?;
+        rows.iter()
+            .map(|r| {
+                let id: String = r.try_get(0).context("decode id")?;
+                let payload_text: Option<String> = r.try_get(3).context("decode payload")?;
+                let payload = match payload_text {
+                    Some(s) => serde_json::from_str(&s)
+                        .with_context(|| format!("decode event payload for id {id}"))?,
+                    None => serde_json::Value::Null,
+                };
+                Ok(crate::backend::Event {
+                    id,
+                    kind: r.try_get(1).context("decode kind")?,
+                    actor: r.try_get(2).context("decode actor")?,
+                    payload,
+                    at: ts_str(&r.try_get::<DateTime<Utc>, _>(4).context("decode at")?),
+                })
+            })
+            .collect()
+    }
+
     // ---- M64：webhooks 六法（spec 2026-11-27，v19）——与 SQLite 逐语义
     // 等价（kinds JSONB ↔ TEXT JSON 串；enabled BOOLEAN ↔ INTEGER；行
     // 解码 kinds 损坏 fail-open 空集同款） ----
@@ -8916,6 +8964,68 @@ mod dual_tests {
                     .is_empty(),
                 "[{name}] 无该 kind → 空集"
             );
+        }
+    }
+
+    /// M86 A4：`list_dream_run_events` 双后端等价——`dream.` 前缀过滤
+    /// （异前缀 kind 不串）/ run_id 过滤（payload 键提取：sqlite
+    /// json_extract / PG `->>`，无键与非对象 payload 行只在无过滤面
+    /// 出现）/ `at DESC, id ASC` 倒序 / limit 截断 / 未知 run 空集。
+    #[tokio::test]
+    async fn dream_run_events_filter_order_limit_dual() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            // 语料（隔 2ms 保证 at 严格递增——期望不依赖平手次序）：
+            // run-a 两条（先）→ legacy 无键一条 → run-b 一条（最新）；
+            // 另一条非 dream kind 带 run-a（前缀过滤语料）
+            let mk = |kind: &str, run: Option<&str>, marker: i64| {
+                let mut payload = serde_json::json!({"marker": marker});
+                if let Some(r) = run {
+                    payload["run_id"] = serde_json::json!(r);
+                }
+                NewEvent {
+                    kind: kind.into(),
+                    actor: "dream".into(),
+                    payload,
+                }
+            };
+            let run_a = "01jdreamrunaaaaaaaaaaaaaaaa0";
+            let run_b = "01jdreamrunbbbbbbbbbbbbbbbb0";
+            for (kind, run, marker) in [
+                ("dream.encode", Some(run_a), 1),
+                ("dream.decay", Some(run_a), 2),
+                ("dream.link", None, 3),
+                ("dream.encode", Some(run_b), 4),
+                ("memories.approved", Some(run_a), 5),
+            ] {
+                b.append_event(&mk(kind, run, marker)).await.unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let markers = |evs: &[crate::backend::Event]| {
+                evs.iter()
+                    .map(|e| e.payload["marker"].as_i64().unwrap())
+                    .collect::<Vec<_>>()
+            };
+            // 无过滤：只 dream.* 四条、倒序（marker 4..1），legacy 无键行在场
+            let all = b.list_dream_run_events(None, 10).await.unwrap();
+            assert_eq!(markers(&all), vec![4, 3, 2, 1], "[{name}] 前缀过滤 + 倒序");
+            assert_eq!(all[0].kind, "dream.encode", "[{name}] 行带 kind");
+            assert_eq!(all[0].actor, "dream", "[{name}] 行带 actor");
+            assert!(all[0].at.ends_with('Z'), "[{name}] at 归一 RFC3339 UTC 串");
+            // run 过滤：只 run-a 的两条（倒序），legacy / run-b / 异 kind 不串
+            let a = b.list_dream_run_events(Some(run_a), 10).await.unwrap();
+            assert_eq!(markers(&a), vec![2, 1], "[{name}] run_id 过滤");
+            // 未知 run → 空集
+            assert!(
+                b.list_dream_run_events(Some("01jnosuchrun00000000000000"), 10)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 未知 run → 空集"
+            );
+            // limit 截断（取最新 1 条）
+            let one = b.list_dream_run_events(None, 1).await.unwrap();
+            assert_eq!(markers(&one), vec![4], "[{name}] limit 截断");
         }
     }
 

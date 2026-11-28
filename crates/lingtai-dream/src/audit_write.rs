@@ -322,8 +322,7 @@ pub async fn cross_check(
             // 详情页版本历史即回滚导航），reason 带 successor id。事件
             // 失败不阻断（沿 dream 容错惯例）
             if let Err(e) = lt
-                .store
-                .append_event(&NewEvent {
+                .append_event(NewEvent {
                     kind: APPROVED_EVENT_KIND.to_string(),
                     actor: "dream".to_string(),
                     payload: serde_json::json!({
@@ -380,8 +379,7 @@ pub async fn cross_check(
             {
                 Ok(row) => {
                     if let Err(e) = lt
-                        .store
-                        .append_event(&NewEvent {
+                        .append_event(NewEvent {
                             kind: CONFLICT_OPENED_EVENT_KIND.to_string(),
                             actor: "dream".to_string(),
                             payload: serde_json::json!({

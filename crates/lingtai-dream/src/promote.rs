@@ -670,8 +670,7 @@ pub async fn promote_pass(
         if promoted_active {
             // M30 §B1 自动批准审计事件（encode 同形态）：事件失败不阻断
             if let Err(e) = lt
-                .store
-                .append_event(&NewEvent {
+                .append_event(NewEvent {
                     kind: APPROVED_EVENT_KIND.to_string(),
                     actor: "dream".to_string(),
                     payload: serde_json::json!({
@@ -863,8 +862,7 @@ pub async fn promote_pass(
         if generalized_active {
             // M30 §B1 自动批准审计事件（pipeline=generalize）；失败不阻断
             if let Err(e) = lt
-                .store
-                .append_event(&NewEvent {
+                .append_event(NewEvent {
                     kind: APPROVED_EVENT_KIND.to_string(),
                     actor: "dream".to_string(),
                     payload: serde_json::json!({
@@ -923,13 +921,12 @@ pub async fn promote_pass(
             "l1": l1_payload(&report.l1),
             "l2": l2_payload(&report.l2),
         });
-        lt.store
-            .append_event(&NewEvent {
-                kind: "dream.promote".into(),
-                actor: "dream".into(),
-                payload,
-            })
-            .await?;
+        lt.append_event(NewEvent {
+            kind: "dream.promote".into(),
+            actor: "dream".into(),
+            payload,
+        })
+        .await?;
     }
     Ok(report)
 }

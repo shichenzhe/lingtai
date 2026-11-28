@@ -277,8 +277,7 @@ pub async fn upgrade_pass(
                 // 范式同 encode）。事件失败不阻断升级主链：warn 即可
                 // （沿 dream 容错惯例，与 spawn 嵌入失败同款处置）
                 if let Err(e) = lt
-                    .store
-                    .append_event(&NewEvent {
+                    .append_event(NewEvent {
                         kind: APPROVED_EVENT_KIND.to_string(),
                         actor: "dream".to_string(),
                         payload: serde_json::json!({
@@ -341,13 +340,12 @@ pub async fn upgrade_pass(
             "skipped_parse_fail": report.skipped_parse_fail,
             "redacted": report.redacted,
         });
-        lt.store
-            .append_event(&NewEvent {
-                kind: "dream.upgrade".into(),
-                actor: "dream".into(),
-                payload,
-            })
-            .await?;
+        lt.append_event(NewEvent {
+            kind: "dream.upgrade".into(),
+            actor: "dream".into(),
+            payload,
+        })
+        .await?;
     }
     Ok(report)
 }

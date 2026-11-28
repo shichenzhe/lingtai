@@ -4985,6 +4985,52 @@ impl SqliteStore {
         Ok(out)
     }
 
+    /// （M86 A4）dream runs 读取口（契约源 = backend.rs trait 文档）：
+    /// `dream.` 前缀 + 可选 payload `run_id` 过滤（`?1 IS NULL` 短路
+    /// 全前缀；`json_extract` 对无键 / 非 JSON 对象 / NULL payload 恒
+    /// NULL → 过滤态不命中），`at DESC, id ASC`，至多 `limit` 条；
+    /// payload 解码 fail-closed。前缀等值 `substr`（M74 先例，无 LIKE
+    /// 大小写宽容）。
+    pub(crate) fn list_dream_run_events(
+        &self,
+        run_id: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<crate::backend::Event>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, actor, payload, at FROM events
+             WHERE substr(kind, 1, 6) = 'dream.'
+               AND (?1 IS NULL OR json_extract(payload, '$.run_id') = ?1)
+             ORDER BY at DESC, id ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![run_id, limit], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, kind, actor, payload, at) = row?;
+            let payload = match payload {
+                Some(s) => serde_json::from_str(&s)
+                    .with_context(|| format!("decode event payload for id {id}"))?,
+                None => serde_json::Value::Null,
+            };
+            out.push(crate::backend::Event {
+                id,
+                kind,
+                actor,
+                payload,
+                at,
+            });
+        }
+        Ok(out)
+    }
+
     /// `/api/stats` 计数聚合（M7-T2）：**单条语句**——标量子查询收拢三个
     /// COUNT 与两个 `json_group_object` 动态 pivot（分布 = GROUP BY 后
     /// 聚成 JSON 对象；空表聚合为 NULL，COALESCE 回 `'{}'`）。分布键序
@@ -5874,6 +5920,17 @@ impl StoreBackend for SqliteStore {
         let store = self.clone();
         let kind = kind.to_string();
         on_blocking_pool(move || store.list_events_by_kind(&kind, limit)).await
+    }
+
+    /// M86 A4：dream runs 读取口桥接（`GET /api/dream/runs` 两路由）。
+    async fn list_dream_run_events(
+        &self,
+        run_id: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<crate::backend::Event>> {
+        let store = self.clone();
+        let run_id = run_id.map(str::to_string);
+        on_blocking_pool(move || store.list_dream_run_events(run_id.as_deref(), limit)).await
     }
 
     // ---- M64：webhooks 六法桥接（spec 2026-11-27，v19）----

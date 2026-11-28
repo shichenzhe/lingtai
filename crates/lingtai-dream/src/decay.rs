@@ -198,13 +198,12 @@ pub async fn decay_pass(
     // 地板条不得让每 tick 落事件，M6 稳态安静教义）
     if report.soft_decayed > 0 || report.hard_proposed > 0 {
         let payload = decay_payload(&report, &soft_ids, &hard_ids);
-        lt.store
-            .append_event(&NewEvent {
-                kind: "dream.decay".into(),
-                actor: "dream".into(),
-                payload,
-            })
-            .await?;
+        lt.append_event(NewEvent {
+            kind: "dream.decay".into(),
+            actor: "dream".into(),
+            payload,
+        })
+        .await?;
     }
     Ok(report)
 }

@@ -252,8 +252,7 @@ pub async fn audit_pass(
                             // 人工批准；范式同 encode/upgrade）。事件失败不
                             // 阻断 audit 主链：warn 即可（沿 dream 容错惯例）
                             if let Err(e) = lt
-                                .store
-                                .append_event(&NewEvent {
+                                .append_event(NewEvent {
                                     kind: lingtai_core::APPROVED_EVENT_KIND.to_string(),
                                     actor: "dream".to_string(),
                                     payload: serde_json::json!({
@@ -354,8 +353,7 @@ pub async fn audit_pass(
                         {
                             Ok(row) => {
                                 if let Err(e) = lt
-                                    .store
-                                    .append_event(&NewEvent {
+                                    .append_event(NewEvent {
                                         kind: lingtai_core::CONFLICT_OPENED_EVENT_KIND.to_string(),
                                         actor: "dream".to_string(),
                                         payload: serde_json::json!({
@@ -405,13 +403,12 @@ pub async fn audit_pass(
         "errors": report.errors,
         "redacted": report.redacted,
     });
-    lt.store
-        .append_event(&NewEvent {
-            kind: "dream.audit".into(),
-            actor: "dream".into(),
-            payload,
-        })
-        .await?;
+    lt.append_event(NewEvent {
+        kind: "dream.audit".into(),
+        actor: "dream".into(),
+        payload,
+    })
+    .await?;
     Ok(report)
 }
 

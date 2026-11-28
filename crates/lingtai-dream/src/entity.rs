@@ -460,13 +460,12 @@ async fn entity_owner(
             "disambiguated": report.disambiguated,
             "aliases_linked": report.aliases_linked,
         });
-        lt.store
-            .append_event(&NewEvent {
-                kind: "dream.entity".into(),
-                actor: "dream".into(),
-                payload,
-            })
-            .await?;
+        lt.append_event(NewEvent {
+            kind: "dream.entity".into(),
+            actor: "dream".into(),
+            payload,
+        })
+        .await?;
     }
     Ok(report)
 }
