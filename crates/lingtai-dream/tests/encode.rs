@@ -114,7 +114,7 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
     )
     .await;
 
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(
@@ -194,7 +194,7 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
 
     // 再跑一轮：水位之后无新 transcript → scanned=0（无 LLM 调用）
     let (_server2, chat2) = chat_returning("[]").await;
-    let rep2 = encode_pass(Arc::clone(&lt), &chat2, "default", 20, false, false)
+    let rep2 = encode_pass(Arc::clone(&lt), &chat2, &chat2, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep2.transcripts_scanned, 0);
@@ -225,7 +225,7 @@ async fn encode_emits_user_and_feedback_types() {
     )
     .await;
 
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep.memories_created, 3);
@@ -285,7 +285,7 @@ async fn encode_is_idempotent_by_transcript_source() {
         r#"[{"title":"部署方式","body":"服务用 systemd 托管。","tags":["运维"],"type":"episodic"}]"#,
     )
     .await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep.memories_created, 1);
@@ -299,7 +299,7 @@ async fn encode_is_idempotent_by_transcript_source() {
         r#"[{"title":"部署方式","body":"服务用 systemd 托管。","tags":["运维"],"type":"episodic"}]"#,
     )
     .await;
-    let rep2 = encode_pass(Arc::clone(&lt), &chat2, "default", 20, false, false)
+    let rep2 = encode_pass(Arc::clone(&lt), &chat2, &chat2, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(
@@ -339,7 +339,7 @@ async fn bad_json_counts_parse_fail_and_advances() {
     let t = upsert(&lt, "s-1", "内容").await;
 
     let (_s, chat) = chat_returning("这不是 JSON 数组（坏输出演示）").await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep.transcripts_scanned, 1);
@@ -405,7 +405,7 @@ async fn parse_fail_warn_carries_raw_head() {
         .finish();
     let _guard = tracing::subscriber::set_default(sub);
 
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     drop(_guard);
@@ -440,7 +440,7 @@ async fn success_path_logs_no_raw_head() {
         .finish();
     let _guard = tracing::subscriber::set_default(sub);
 
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     drop(_guard);
@@ -469,7 +469,7 @@ async fn llm_5xx_advances_but_unreachable_aborts_round() {
         .mount(&server)
         .await;
     let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep.skipped_llm_error, 1);
@@ -480,7 +480,7 @@ async fn llm_5xx_advances_but_unreachable_aborts_round() {
     std::thread::sleep(Duration::from_millis(2)); // 确保 ULID 时间戳递增
     let t2 = upsert(&lt, "s-2", "第二条内容").await;
     let dead = dead_chat();
-    let err = encode_pass(Arc::clone(&lt), &dead, "default", 20, false, false)
+    let err = encode_pass(Arc::clone(&lt), &dead, &dead, "default", 20, false, false)
         .await
         .unwrap_err();
     assert!(
@@ -506,7 +506,7 @@ async fn fenced_llm_json_is_ingested_not_dropped() {
         "```json\n[\n  {\"title\":\"围栏输出\",\"body\":\"模型把 JSON 包在围栏里，也要能入库。\",\"tags\":[\"工程\"],\"type\":\"episodic\"}\n]\n```",
     )
     .await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep.memories_created, 1);
@@ -536,7 +536,7 @@ async fn chitchat_wrapped_llm_json_is_ingested_not_dropped() {
         "好的，以下是提炼出的记忆：\n```json\n[{\"title\":\"闲聊包裹\",\"body\":\"JSON 前后有闲聊文本也要能入库。\",\"tags\":[\"工程\"],\"type\":\"episodic\"}]\n```\n希望对你有帮助。",
     )
     .await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep.memories_created, 1);
@@ -560,7 +560,7 @@ async fn long_content_truncated_to_24k_chars_in_request() {
     upsert(&lt, "s-1", &content).await;
 
     let (server, chat) = chat_returning("[]").await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep.transcripts_scanned, 1);
@@ -618,7 +618,7 @@ async fn encode_spawns_embedding_for_created_memories() {
         .unwrap(),
     ));
 
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep.memories_created, 1);
@@ -655,7 +655,7 @@ async fn encode_same_content_hash_skips_recaptured_transcript() {
         r#"[{"title":"部署方式","body":"服务用 systemd 托管。","tags":["运维"],"type":"episodic"}]"#,
     )
     .await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep.memories_created, 1);
@@ -675,7 +675,7 @@ async fn encode_same_content_hash_skips_recaptured_transcript() {
         .set_dream_state("enc:o:default", "0")
         .await
         .unwrap();
-    let rep2 = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep2 = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep2.transcripts_scanned, 1);
@@ -710,7 +710,7 @@ async fn encode_rewrite_new_hash_creates_new_source_coexists() {
         r#"[{"title":"旧结论","body":"旧分支的结论。","tags":["工程"],"type":"episodic"}]"#,
     )
     .await;
-    let rep1 = encode_pass(Arc::clone(&lt), &chat1, "default", 20, false, false)
+    let rep1 = encode_pass(Arc::clone(&lt), &chat1, &chat1, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep1.memories_created, 1);
@@ -722,7 +722,7 @@ async fn encode_rewrite_new_hash_creates_new_source_coexists() {
         r#"[{"title":"新结论","body":"新分支的结论。","tags":["工程"],"type":"episodic"}]"#,
     )
     .await;
-    let rep2 = encode_pass(Arc::clone(&lt), &chat2, "default", 20, false, false)
+    let rep2 = encode_pass(Arc::clone(&lt), &chat2, &chat2, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(
@@ -766,7 +766,7 @@ async fn encode_growth_reencodes_and_coexists() {
     )
     .await;
     assert_eq!(
-        encode_pass(Arc::clone(&lt), &chat1, "default", 20, false, false)
+        encode_pass(Arc::clone(&lt), &chat1, &chat1, "default", 20, false, false)
             .await
             .unwrap()
             .memories_created,
@@ -781,7 +781,7 @@ async fn encode_growth_reencodes_and_coexists() {
         r#"[{"title":"全量结论","body":"全量会话的结论。","tags":["工程"],"type":"episodic"}]"#,
     )
     .await;
-    let rep2 = encode_pass(Arc::clone(&lt), &chat2, "default", 20, false, false)
+    let rep2 = encode_pass(Arc::clone(&lt), &chat2, &chat2, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(
@@ -809,7 +809,7 @@ async fn encode_dup_fallback_backfills_session_hash_state() {
     let (_s1, chat1) =
         chat_returning(r#"[{"title":"判重","body":"双保险。","tags":["工程"],"type":"episodic"}]"#)
             .await;
-    encode_pass(Arc::clone(&lt), &chat1, "default", 20, false, false)
+    encode_pass(Arc::clone(&lt), &chat1, &chat1, "default", 20, false, false)
         .await
         .unwrap();
 
@@ -821,7 +821,7 @@ async fn encode_dup_fallback_backfills_session_hash_state() {
         .set_dream_state("enc:o:default", "0")
         .await
         .unwrap();
-    let rep2 = encode_pass(Arc::clone(&lt), &chat1, "default", 20, false, false)
+    let rep2 = encode_pass(Arc::clone(&lt), &chat1, &chat1, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep2.skipped_dup, 1, "双保险：memories_by_source 命中");
@@ -892,7 +892,7 @@ async fn dual_owner_encode_lands_in_own_scope_with_namespaced_watermarks() {
         r#"[{"title":"选型","body":"统一包管理器的决策。","tags":["工程"],"type":"episodic"}]"#,
     )
     .await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep.transcripts_scanned, 2, "聚合报告：两 owner 各一条");
@@ -1028,7 +1028,7 @@ async fn dup_check_filters_to_owner_scope_cross_tenant_same_session() {
         r#"[{"title":"共享会话","body":"两位 owner 的同文会话各自编码。","type":"episodic"}]"#,
     )
     .await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep.transcripts_scanned, 2, "两位 owner 各扫本人一条");
@@ -1068,7 +1068,7 @@ async fn mixed_window_advances_watermark_to_own_max_row_only() {
     // batch=2：两个 owner 的扫描窗同为 [a1, b1]（按 id 升序混两 owner）——
     // alice 只处理 a1，水位只推到 a1（b1 > a1 是 bob 的行，不得推高 alice）
     let (_s, chat) = chat_returning(r#"[{"body":"包管理器决策记录。","type":"episodic"}]"#).await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 2, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 2, false, false)
         .await
         .unwrap();
     assert_eq!(rep.transcripts_scanned, 2, "两 owner 各处理本人一条");
@@ -1113,7 +1113,7 @@ async fn lagging_owner_eventually_processes_behind_foreign_row_wall() {
     let (_s, chat) = chat_returning(r#"[{"body":"包管理器决策记录。","type":"episodic"}]"#).await;
     // batch=1：每轮每 owner 窗内只一行；5 轮后 alice 2 条 + bob 1 条全编码
     for _ in 0..5 {
-        encode_pass(Arc::clone(&lt), &chat, "default", 1, false, false)
+        encode_pass(Arc::clone(&lt), &chat, &chat, "default", 1, false, false)
             .await
             .unwrap();
     }
@@ -1166,7 +1166,7 @@ async fn legacy_watermark_migrates_for_default_owner() {
         .unwrap();
 
     let (server, chat) = chat_returning(r#"[{"body":"新会话的决策。","type":"episodic"}]"#).await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(
@@ -1232,7 +1232,7 @@ async fn legacy_session_hash_key_migrates_and_dedups() {
         .unwrap();
 
     let (server, chat) = chat_returning("[]").await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep.skipped_dup, 1, "旧会话哈希键迁移读取 → 同哈希整条 NOOP");
@@ -1278,7 +1278,7 @@ async fn legacy_watermark_does_not_apply_to_non_default_owners() {
         .unwrap();
 
     let (_s, chat) = chat_returning(r#"[{"body":"决策记录。","type":"episodic"}]"#).await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(
@@ -1304,7 +1304,7 @@ async fn no_owners_round_is_quiet_noop() {
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
 
     let (server, chat) = chat_returning("[]").await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep, EncodeReport::default());
@@ -1331,7 +1331,7 @@ async fn empty_owner_rows_do_not_poison_round() {
     let _ = upsert_owner(&lt, "", "s-bad", "畸形空 owner 行").await;
 
     let (server, chat) = chat_returning("[]").await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(
@@ -1361,7 +1361,7 @@ async fn default_owner_lands_in_configured_default_user_scope() {
         r#"[{"title":"选型","body":"统一包管理器的决策。","tags":["工程"],"type":"episodic"}]"#,
     )
     .await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "accept", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "accept", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep.memories_created, 2);
@@ -1467,7 +1467,7 @@ async fn encode_dream_output_auto_approved_event() {
         r#"[{"title":"选型敲定 pnpm","body":"本仓库统一用 pnpm 管理依赖。","tags":["工程"],"type":"episodic"}]"#,
     )
     .await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep.memories_created, 1);
@@ -1519,7 +1519,7 @@ async fn encode_project_output_lands_in_sub_scope_and_dedups_in_owner_tree() {
         r#"[{"title":"选型","body":"lingtai 仓库统一用 pnpm。","tags":["工程"],"type":"episodic","project":"lingtai"}]"#,
     )
     .await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep.memories_created, 1);
@@ -1566,7 +1566,7 @@ async fn encode_project_output_lands_in_sub_scope_and_dedups_in_owner_tree() {
         .set_dream_state(&encode_session_key("default", "mac-1", "s-1"), "")
         .await
         .unwrap();
-    let rep2 = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep2 = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     // M32: 项目打标（spec §A1-2）——三段产物重扫判重按 owner 子树命中
@@ -1629,7 +1629,7 @@ async fn encode_consumes_transcript_project_column_as_dir_fallback() {
         r#"[{"title":"备份","body":"PG 备份须 pg_dump -Fc。","tags":["运维"],"type":"episodic"}]"#,
     )
     .await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep.memories_created, 2);
@@ -1686,7 +1686,7 @@ async fn parse_fail_retry_recovers_and_ingests() {
     )
     .await;
 
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep.memories_created, 1, "重试成功照常入库");
@@ -1741,7 +1741,7 @@ async fn parse_fail_retry_exhausted_skips_and_advances() {
         .finish();
     let _guard = tracing::subscriber::set_default(sub);
 
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     drop(_guard);
@@ -1796,7 +1796,7 @@ async fn good_output_never_retries() {
         r#"[{"title":"选型敲定 pnpm","body":"本仓库统一用 pnpm 管理依赖。","tags":["工程"],"type":"episodic"}]"#,
     )
     .await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep.memories_created, 1);
@@ -1823,7 +1823,7 @@ async fn parse_fail_retry_llm_error_classifies_and_advances() {
         ResponseTemplate::new(500).set_body_string("upstream boom on retry"),
     )
     .await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep.skipped_llm_error, 1, "重试调用 5xx 按 llm_error 分类");
@@ -1929,7 +1929,7 @@ async fn audit_on_write_false_short_circuits_hook_zero_drift() {
         r#"[{"title":"选型 npm","body":"本仓库统一用 npm 管理依赖。","tags":["工程"],"type":"episodic"}]"#,
     )
     .await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, false)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
         .await
         .unwrap();
     assert_eq!(rep.memories_created, 1);
@@ -1991,7 +1991,7 @@ async fn audit_on_write_hook_supersedes_contradicting_old() {
         ),
     )
     .await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, true)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, true)
         .await
         .unwrap();
     assert_eq!(rep.memories_created, 1);
@@ -2080,7 +2080,7 @@ async fn audit_on_write_hook_llm_failure_skips_and_encodes() {
         ResponseTemplate::new(500).set_body_string("cross-check upstream boom"),
     )
     .await;
-    let rep = encode_pass(Arc::clone(&lt), &chat, "default", 20, false, true)
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, true)
         .await
         .unwrap();
     assert_eq!(rep.memories_created, 1, "encode 产出保留（主路优先）");
@@ -2102,4 +2102,108 @@ async fn audit_on_write_hook_llm_failure_skips_and_encodes() {
         "只有 encode 自身事件"
     );
     assert_eq!(server.received_requests().await.expect("captured").len(), 2);
+}
+
+/// M82 R-M82-3：audit_on_write 钩子打 chat_audit 端点、encode 总结主路
+/// 打主 chat 端点——两客户端分离的路由证据。种同 scope 近邻旧条（沿
+/// M43 用例搭法：2 维库 + 假 embeddings + NEAR 向量）保证 cross_check
+/// 必然发起 LLM 裁决；主/审计两 mock server 各 expect(1)，且以互异
+/// model 名 + system prompt 形态断言各自收到的是本路请求、互不串。
+#[tokio::test]
+async fn encode_routes_audit_hook_to_chat_audit_client() {
+    let dir = tempfile::tempdir().unwrap();
+    // 对账走 knn——2 维库 + 假 embeddings + 旧条向量种入（M43 同款）
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let embed_server = embeddings_returning(Q).await;
+    lt.set_embedder(Some(embedder_for(&embed_server.uri())));
+    let old = preset_old(&lt, "本仓库统一用 pnpm 管理依赖。").await;
+    lt.store.upsert_vector(&old.id, 2, &NEAR).await.unwrap();
+    upsert(
+        &lt,
+        "s-1",
+        r#"[{"role":"user","content":"改用 npm 管理依赖"}]"#,
+    )
+    .await;
+
+    // 主端点：encode 总结（ENCODE_SYSTEM_PROMPT + 一条合法 JSON 记忆）
+    let main = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(chat_body(
+            r#"[{"title":"选型 npm","body":"本仓库统一用 npm 管理依赖。","tags":["工程"],"type":"episodic"}]"#,
+        ))
+        .expect(1)
+        .mount(&main)
+        .await;
+    // 审计端点：cross_check 裁决（consistent——Decided 无动作，路由面纯证）
+    let audit = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(chat_body(r#"{"verdict":"consistent","reason":"无矛盾"}"#))
+        .expect(1)
+        .mount(&audit)
+        .await;
+
+    // 两客户端 model 名互异：主路 m82-main-model / 审计 m82-audit-model
+    // ——body 断言的区分键（chat_cfg 固定 model，此处直构 ChatCfg）
+    let chat_main = ChatClient::new(&ChatCfg {
+        base_url: main.uri(),
+        model: "m82-main-model".to_string(),
+        api_key: None,
+        enable_thinking: None,
+    })
+    .unwrap();
+    let chat_audit = ChatClient::new(&ChatCfg {
+        base_url: audit.uri(),
+        model: "m82-audit-model".to_string(),
+        api_key: None,
+        enable_thinking: None,
+    })
+    .unwrap();
+
+    let rep = encode_pass(
+        Arc::clone(&lt),
+        &chat_main,
+        &chat_audit,
+        "default",
+        20,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.memories_created, 1, "encode 主路照常产出");
+    assert_eq!(
+        (rep.on_write_checked, rep.on_write_errors),
+        (1, 0),
+        "对账裁决经 audit 客户端成功送达（Decided consistent）"
+    );
+
+    // 主端点恰一次：总结请求（主 model 名 + ENCODE_SYSTEM_PROMPT）
+    let main_reqs = main.received_requests().await.expect("captured");
+    assert_eq!(main_reqs.len(), 1, "encode 总结主路打主端点");
+    let main_body: serde_json::Value = main_reqs[0].body_json().expect("json body");
+    assert_eq!(main_body["model"], json!("m82-main-model"));
+    assert_eq!(
+        main_body["messages"][0]["content"].as_str(),
+        Some(ENCODE_SYSTEM_PROMPT),
+        "主端点收到的是 encode 总结请求（system 逐字）"
+    );
+
+    // 审计端点恰一次：裁决请求（audit model 名；非 encode 总结形态）
+    let audit_reqs = audit.received_requests().await.expect("captured");
+    assert_eq!(audit_reqs.len(), 1, "对账钩子打 audit 端点");
+    let audit_body: serde_json::Value = audit_reqs[0].body_json().expect("json body");
+    assert_eq!(audit_body["model"], json!("m82-audit-model"));
+    assert_ne!(
+        audit_body["messages"][0]["content"].as_str(),
+        Some(ENCODE_SYSTEM_PROMPT),
+        "audit 端点收到的是裁决请求而非 encode 总结（互不串）"
+    );
+
+    // consistent 无动作：旧条不动
+    assert_eq!(
+        lt.store.get_memory(&old.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
 }

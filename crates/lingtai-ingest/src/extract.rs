@@ -161,6 +161,11 @@ pub struct IngestStats {
     pub segments: usize,
     pub segments_truncated: usize,
     pub redacted: BTreeMap<&'static str, usize>,
+    /// M82：内嵌图片描述成功数（docs agent + llm.vision 在场时的占位行
+    /// 替换，含缓存命中；CLI 汇入 ImportReport）。
+    pub images_described: usize,
+    /// M82：图片描述失败数（fail-open 原行保留——读/解码/VLM 失败各因）。
+    pub images_failed: usize,
 }
 
 impl std::fmt::Display for IngestStats {

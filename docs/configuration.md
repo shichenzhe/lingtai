@@ -98,15 +98,17 @@ token_ttl_secs = 3600                   # optional (this is the default)
 |---|---|---|
 | `backup.strategy/interval_secs/keep` | `snapshot/300/24` | Rolling snapshots |
 
-## 4. LLM capabilities ([llm.chat] / [llm.embedding] / [llm.reranker])
+## 4. LLM capabilities ([llm.chat] / [llm.chat_small] / [llm.embedding] / [llm.reranker] / [llm.vision])
 
 | Section.key | Default | Description |
 |---|---|---|
 | `llm.chat.base_url/model/api_key` | none = capability off | OpenAI-compatible; consumed from the same source by eval `--qa-judge` |
 | `llm.chat.enable_thinking` | not sent | Thinking-mode switch passed through — disabling thinking is measurably much faster; the default request body has zero drift |
+| `llm.chat_small.base_url/model/api_key/enable_thinking` (M82) | none = discriminative passes on the main model (zero drift) | Discriminative/extraction **small model** (Graphiti-style tiering) — a full independent ChatCfg shape. Unconfigured, or configured but invalid (unparseable base_url etc.), degrades with a single startup warn to the main `[llm.chat]` client (the same Arc instance — byte-identical behavior). Routing (see [docs/architecture.md](architecture.md) §7): **small** = audit / audit_write (the on-write hook inside encode) / entity / link / merge / promote; **main** = encode summarization / upgrade / profile. The `dream scheduler started` log carries the additive `chat_small` field |
 | `llm.embedding.base_url/model/api_key/dims` | none = pure BM25 | dims defaults to 1024 |
 | `llm.embedding.query_prefix` (M67) | none = both faces bare text (zero drift) | query-side instruction prefix for instruction-aware embedders (e.g. Qwen3-Embedding `"Instruct: …\nQuery: "`) — applied only to retrieval/query embeddings ([`embed_queries`]); the document face (ingest/backfill) stays bare per the vendors' passage-side convention |
 | `llm.reranker.base_url/api_key/format/model` | none = no re-ranking | Dual forms: `format` defaults `"tei"` / `"cohere"`; `model` is passed through only in the cohere form; an unknown format fails startup with an explicit error |
+| `llm.vision.base_url/model/api_key/enable_thinking` (M82) | none = image references kept verbatim (zero drift) | VLM image description for docs ingestion — an OpenAI-compatible **multimodal** endpoint (image rides the `image_url` data-URL part of the user message). Consumed only by the `docs` agent on the incremental-ingest scheduler; invalid config degrades with a single warn (images stay verbatim, the scheduler is not blocked). Scope: markdown **inline relative-path** references only — `http(s)://` and absolute paths are skipped as-is; PDF ingestion is deferred (ruling: convert to md externally first). Preprocessing (constant, not configurable): proportional downscale when the long edge >1568 + JPEG q85 re-encode; small images pass through byte-identical; GIF takes the first frame. Thinking models need `enable_thinking = false` (otherwise the reply text stays in `reasoning_content` and the call counts as failed — fail-open keeps the original line). Cache: keyed by the **original** image's sha256 under `<data_dir>/imgcache/` — see §10 for the client-side face |
 
 ## 5. dream offline consolidation ([dream] / [dream.link] / [dream.entity_graph])
 
@@ -201,6 +203,7 @@ Client config precedence: `LINGTAI_URL` / `LINGTAI_TOKEN` environment variables 
 | `client.watch_scope` | built-in default | The scope `lingtai watch` syncs |
 | `client.default_user` | `default` | The user segment of the MCP default landing: when the `lingtai local` gateway's mem_add has no scope it lands on `personal:<default_user>` — aligned with the upstream serve `[dream] default_user` |
 | `client.shared_cache_dir` | empty = default path | The shared cache root directory for `lingtai pull` (empty = lands at `~/.lingtai/shared-cache`; **when non-empty, watch overlay refresh is enabled**) |
+| `llm.vision.base_url/model/api_key/enable_thinking` (M82) | section absent = no image recognition | The **client-side** `[llm.vision]` face — consumed only by `lingtai ingest docs` (local markdown image description before the push; same placeholder-line format and preprocessing as the serve face, see §4). Cache lands at `~/.lingtai/imgcache/`, keyed by the original image's sha256 (no key to configure the directory). **`lingtai config set` has no channel for this key — hand-edit the TOML** (set covers only the seven `[client]` keys above; `config init`'s skeleton output stays byte-identical, the section serializes only when present). No env override for this section |
 
 Client HTTP behaviour: requests to lingtai's own face (serve / `lingtai local` gateway / REST — addresses are always loopback or LAN) always connect directly, bypassing the system proxy (a system proxy such as Clash hijacking loopback traffic only adds start-up stalls and link breakage). User-configured external LLM/embedding/reranker endpoints (`[llm.*]`) keep the system proxy (a corporate network may depend on it for outbound access).
 

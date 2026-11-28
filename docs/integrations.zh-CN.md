@@ -19,6 +19,18 @@
   - serve `ingest_sched`：增量调度（`[ingest]` agents/interval_secs=300/quiet_secs=120；`agents` 空 = 不 spawn；水位复用 dream_state `ingest:<agent>:<path>` 键；事件 `ingest.scan`）；
   - session-end hook：Claude Code 会话结束上报（见本文 §4）。
 
+  **docs 内嵌图片识别（M82，可选 `[llm.vision]`）**：给 docs 摄取配一个 VLM 端点，摄取时把 markdown 内嵌图片引用替换为带描述的占位行（沿 M70 占位行先例，此番携带描述文本）：
+
+  ```markdown
+  ![架构图](assets/arch.png)          # 替换前（未配置/失败时也保持此形态）
+  [图片 alt="架构图" path="assets/arch.png" sha256="<16hex>"] 一张三层架构示意图，图中文字为……
+  ```
+
+  - **serve 路**：服务端配置 `[llm.vision]`（base_url/model/api_key——OpenAI 兼容多模态端点）+ M75 `[ingest.roots]` docs 增量调度；描述缓存落 `<data_dir>/imgcache/`。
+  - **CLI 路**：**客户端**配置 `~/.lingtai/config.toml` 同形 `[llm.vision]` 段，`lingtai ingest docs --path <目录>` 消费；缓存落 `~/.lingtai/imgcache/`。**`lingtai config set` 未开此键通道——须手编 TOML**（见 [docs/configuration.zh-CN.md](configuration.zh-CN.md) §10）。
+  - 边界集：仅识别内嵌**相对路径**引用 `![alt](rel)`——`http(s)://` 与绝对路径原样跳过；预处理 = 长边 >1568 等比缩 + JPEG q85（小图透传；GIF 取首帧）；缓存键 = **原图** sha256（图未变不再触发描述）；思考模型须配 `enable_thinking = false`。全链 fail-open：读取/解码/VLM 失败保留原行并计数（CLI 摘要行仅非零时附 `图片描述 X/失败 Y`）——文件摄取永不阻断。
+  - PDF 摄取已裁定递延（内嵌图 + OCR 无成熟 Rust 件）——外部先转 markdown 再落 docs 根。
+
   各家 adapter 带实测**默认扫描根**（`default_roots()`，缺省用存在者；全缺时 `ingest` 报错列出默认根，用 `--path <root>` 指定）；SQLite 形态源一律**只读打开**（缺表/缺库 = 空扫描非错误）。
 
 ## 4. Agent 客户端接入（MCP）

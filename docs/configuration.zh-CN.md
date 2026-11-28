@@ -98,15 +98,17 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 |---|---|---|
 | `backup.strategy/interval_secs/keep` | `snapshot/300/24` | 快照滚动 |
 
-## 4. LLM 能力（[llm.chat] / [llm.embedding] / [llm.reranker]）
+## 4. LLM 能力（[llm.chat] / [llm.chat_small] / [llm.embedding] / [llm.reranker] / [llm.vision]）
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
 | `llm.chat.base_url/model/api_key` | 无=能力关 | OpenAI 兼容；eval `--qa-judge` 同源消费 |
 | `llm.chat.enable_thinking` | 不发送 | 思考模式开关透传——关思考实测大幅提速；缺省请求体零漂移 |
+| `llm.chat_small.base_url/model/api_key/enable_thinking`（M82） | 无=判别 pass 全走主模型（零漂移） | 判别/抽取**小模型**（对齐 Graphiti 分级口径）——独立完整 ChatCfg 形状。缺省或配置无效（base_url 不可解析等）时启动单次 warn 后回落主 `[llm.chat]` 客户端（同一 Arc 实例——行为逐字节一致）。路由表（见 [docs/architecture.zh-CN.md](architecture.zh-CN.md) §7）：**小** = audit / audit_write（encode 内挂 on-write 钩子）/ entity / link / merge / promote；**主** = encode 总结 / upgrade / profile。`dream scheduler started` 日志带 additive `chat_small` 字段 |
 | `llm.embedding.base_url/model/api_key/dims` | 无=纯 BM25 | dims 缺省 1024 |
 | `llm.embedding.query_prefix`（M67） | 缺省不配 = 两面裸文本（零漂移） | instruction-aware 嵌入模型（如 Qwen3-Embedding `"Instruct: …\nQuery: "`）的 query 侧指令前缀——只作用于检索/查询嵌入（`embed_queries`）；文档面（播种/backfill）按官方 passage 侧口径恒裸文本 |
 | `llm.reranker.base_url/api_key/format/model` | 无=不精排 | 双形态：`format` 缺省 `"tei"` / `"cohere"`；`model` 仅 cohere 形态透传；未知 format 启动明确报错 |
+| `llm.vision.base_url/model/api_key/enable_thinking`（M82） | 无=图片引用原样保留（零漂移） | docs 摄取的 VLM 图片描述——OpenAI 兼容**多模态**端点（图片走 user 消息 `image_url` data URL 分量）。仅增量采集调度面的 `docs` agent 消费；配置无效单次 warn 降级（图片原样保留、不阻断调度）。识别面：仅 markdown **内嵌相对路径**引用——`http(s)://` 与绝对路径原样跳过；PDF 摄取已裁定递延（外部先转 md）。预处理口径（常量硬编码不可配）：长边 >1568 等比缩 + JPEG q85 重编码；小图字节级透传；GIF 取首帧。思考模型须配 `enable_thinking = false`（否则正文留在 `reasoning_content`、该次调用按失败计——fail-open 保留原行）。缓存：以**原图** sha256 为键落 `<data_dir>/imgcache/`——客户端面见 §10 |
 
 ## 5. dream 离线固化（[dream] / [dream.link] / [dream.entity_graph]）
 
@@ -201,6 +203,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `client.watch_scope` | 内置默认 | `lingtai watch` 同步的 scope |
 | `client.default_user` | `default` | MCP 缺省落点的用户段：`lingtai local` 网关 mem_add 无 scope 时落 `personal:<default_user>`——与上游 serve `[dream] default_user` 对齐 |
 | `client.shared_cache_dir` | 空=缺省路径 | `lingtai pull` 的共享缓存根目录（空 = 落 `~/.lingtai/shared-cache`；**非空时 watch 叠加刷新启用**） |
+| `llm.vision.base_url/model/api_key/enable_thinking`（M82） | 段缺席 = 不做图片识别 | **客户端面** `[llm.vision]`——仅 `lingtai ingest docs` 消费（推送前本地 markdown 图片描述；占位行格式与预处理口径同 serve 面，见 §4）。缓存落 `~/.lingtai/imgcache/`，键 = 原图 sha256（目录不可配键）。**`lingtai config set` 未开此键通道——须手编 TOML**（set 只覆盖上表七个 `[client]` 键；`config init` 骨架输出逐字节不变，该段仅在配置时才序列化落盘）。本段无 env 覆盖通道 |
 
 客户端网络行为：对 lingtai 自有面（serve / `lingtai local` 网关 / REST，地址恒为本机或内网）的请求恒直连、不走系统代理（Clash 等系统代理劫持回环流量只会带来启动停顿与断链面）；用户配置的外部 LLM/嵌入/重排端点（`[llm.*]`）保留系统代理（公司网络可能依赖代理出公网）。
 

@@ -23,6 +23,26 @@ pub const ENV_AUTH_TOKEN: &str = "LINGTAI_TOKEN";
 pub struct Settings {
     #[serde(default)]
     pub client: ClientSettings,
+    /// M82：客户端 LLM 段（仅 vision——CLI ingest docs 的本地图片描述，
+    /// R-M82-8）。缺省整段缺席 = 不做图片识别（零漂移）；序列化时整段
+    /// skip（toml 不支持 None 值，且保 skeleton 落盘输出逐字节不变——
+    /// `config set`/`init` 既有行为零漂移）。
+    #[serde(default, skip_serializing_if = "CliLlm::is_absent")]
+    pub llm: CliLlm,
+}
+
+/// `[llm]`（客户端段，M82）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CliLlm {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<lingtai_core::llm::ChatCfg>,
+}
+
+impl CliLlm {
+    /// 整段缺席判定（Settings.llm 序列化 skip 用）。
+    fn is_absent(&self) -> bool {
+        self.vision.is_none()
+    }
 }
 
 /// `[client]` 段：服务端定位与本地网关监听。
@@ -298,6 +318,21 @@ fn apply_env(
     client
 }
 
+/// M82：解析 `[llm.vision]`（CLI ingest docs 的本地图片描述配置）。
+/// 缺省语义同 [`resolve_client`]：文件不存在 → None（未配置 = 能力关闭，
+/// 零漂移）；无 env 覆盖（vision 段无 env 通道）。execute 侧在
+/// `resolve_client` 之后调用——文件存在时两读同一文件，可解析性已验证。
+pub fn resolve_vision(path: Option<&Path>) -> Result<Option<lingtai_core::llm::ChatCfg>> {
+    let p = match path {
+        Some(p) => p.to_path_buf(),
+        None => Settings::config_path()?,
+    };
+    if !p.exists() {
+        return Ok(None);
+    }
+    Ok(Settings::load_from(&p)?.llm.vision)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -499,6 +534,72 @@ mod tests {
         // ~/.lingtai/config.toml（目录名是对外契约，README/hooks 文档依赖）
         let p: PathBuf = Settings::config_path().unwrap();
         assert!(p.ends_with(".lingtai/config.toml"));
+    }
+
+    // ---- M82：[llm.vision] —— CLI ingest docs 的图片描述配置 ----
+
+    /// M82：llm.vision 缺省 None；配齐解析逐字段。
+    #[test]
+    fn cli_llm_vision_parse() {
+        let s: Settings = toml::from_str("").unwrap();
+        assert!(s.llm.vision.is_none());
+        let s: Settings = toml::from_str(
+            r#"
+[llm.vision]
+base_url = "http://127.0.0.1:8001/v1"
+model = "qwen2.5-vl-7b"
+"#,
+        )
+        .unwrap();
+        let v = s.llm.vision.unwrap();
+        assert_eq!(v.model, "qwen2.5-vl-7b");
+        assert_eq!(v.base_url, "http://127.0.0.1:8001/v1");
+        assert_eq!(v.api_key, None, "缺省无鉴权");
+        assert_eq!(v.enable_thinking, None);
+    }
+
+    /// M82 零漂移锁：skeleton（无 llm 段）序列化输出不含 "llm"（init/
+    /// config set 落盘逐字节不变）；配了 vision 的 roundtrip 保值、
+    /// api_key/enable_thinking 可选键落盘省略但回读等价。
+    #[test]
+    fn cli_llm_vision_roundtrip_and_skeleton_zero_drift() {
+        let text = toml::to_string_pretty(&Settings::skeleton()).unwrap();
+        assert!(
+            !text.contains("llm"),
+            "skeleton 落盘不得出现 llm 段：{text}"
+        );
+
+        let s: Settings = toml::from_str(
+            r#"
+[llm.vision]
+base_url = "http://127.0.0.1:8001/v1"
+model = "qwen2.5-vl-7b"
+api_key = "sk-vlm"
+enable_thinking = false
+"#,
+        )
+        .unwrap();
+        let back: Settings = toml::from_str(&toml::to_string_pretty(&s).unwrap()).unwrap();
+        assert_eq!(back, s, "roundtrip 保值（含可选键）");
+
+        // config set 后 save 不丢 llm 段（skip 仅对整段缺席生效）
+        let mut s2 = s.clone();
+        s2.set("client", "server_url", "http://x:1").unwrap();
+        let saved = toml::to_string_pretty(&s2).unwrap();
+        assert!(saved.contains("[llm.vision]"), "落盘保留 llm 段：{saved}");
+        let back2: Settings = toml::from_str(&saved).unwrap();
+        assert_eq!(back2.llm.vision.unwrap().model, "qwen2.5-vl-7b");
+
+        // resolve_vision 缺省语义：文件不存在 → None；文件有段 → 透传
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope.toml");
+        assert!(resolve_vision(Some(&missing)).unwrap().is_none());
+        s.save_to(&dir.path().join("cfg.toml")).unwrap();
+        let v = resolve_vision(Some(&dir.path().join("cfg.toml")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(v.model, "qwen2.5-vl-7b");
+        assert_eq!(v.enable_thinking, Some(false));
     }
 
     // ---- M41：[client] default_user —— local 网关 MCP 缺省 scope 用户段 ----

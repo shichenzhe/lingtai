@@ -17,6 +17,14 @@ ruzstd.workspace = true
 # M70：会话图片引用占位（解码算指纹）
 base64.workspace = true
 sha2.workspace = true
+# M82：图片预处理（解码/等比缩放/JPEG 重编码）+ fail-open 警告日志
+image = { workspace = true, features = ["png", "jpeg", "gif", "webp"] }
+tracing.workspace = true
+# M82：ImageDescriber 以 &dyn 注入——原生 async fn in trait 不 dyn 兼容
+# （E0038），沿 workspace 既有 async-trait 惯例
+async-trait.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# M82：vision 模块 describe_md_images 异步面测试（#[tokio::test]）
+tokio.workspace = true

@@ -27,22 +27,66 @@ use lingtai_ingest::extract::{Redactor, machine_name, segment_session};
 
 use crate::{AppState, ServeConfig};
 
+/// M82 R-M82-5：core ChatClient 的描述器包装（孤儿规则——trait 在
+/// lingtai-ingest、ChatClient 在 lingtai-core，serve 消费侧直 impl 不
+/// 合法，newtype 一层桥接；与 CLI 侧各 impl 本地类型合法不冲突；
+/// ingest 仍零 core 依赖）。
+struct VisionChatClient(lingtai_core::llm::ChatClient);
+
+#[async_trait::async_trait]
+impl lingtai_ingest::vision::ImageDescriber for VisionChatClient {
+    async fn describe(&self, image_b64: &str, mime: &str) -> anyhow::Result<String> {
+        self.0
+            .complete_image(
+                "你是图片描述器。用一到两句中文客观描述图片内容（含图中可见文字的转写），不要猜测图中没有的信息。",
+                "描述这张图片。",
+                image_b64,
+                mime,
+                512,
+            )
+            .await
+    }
+}
+
+/// M82：serve 侧 docs 图片描述注入（[`spawn_with_roots`] 参数形态）。
+/// `cfg` = `[llm.vision]`（`ChatCfg`）；`cache_dir` = 描述缓存目录
+/// （生产 = `<data_dir>/imgcache`，R-M82-4 原图 sha256 键；测试注入
+/// tempdir 防真实家目录串扰）。None = 未配置 = 直通零漂移。
+pub struct DocsVisionCfg {
+    pub cfg: lingtai_core::llm::ChatCfg,
+    pub cache_dir: PathBuf,
+}
+
 /// 启动增量采集循环（run() 挂点；返回句柄便于测试 abort）。`agents` 空 =
 /// 不 spawn（控制意图明确，单次 info 后返回——同 dream `schedule_secs=0`
 /// 语义）；非 0 值钳 ≥1；首个 tick 立即（interval 语义）。
 pub fn spawn_ingest_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task::JoinHandle<()> {
     // M75 R-M75-2：[ingest.roots] 配置通道——键存在即完全取代该 agent 的
     // default_roots（空数组 = 显式不扫）；缺键 = 默认根原行为（零漂移）。
-    spawn_with_roots(state, &cfg.ingest, crate::ingest_cfg_roots(&cfg.ingest))
+    // M82 R-M82-8/9：[llm.vision] → docs 图片描述注入（缺省 None = 图片
+    // 行原样保留，零漂移）；缓存挂 <data_dir>/imgcache。
+    let vision = cfg.llm.vision.as_ref().map(|vc| DocsVisionCfg {
+        cfg: vc.clone(),
+        cache_dir: std::path::Path::new(&cfg.storage.data_dir).join("imgcache"),
+    });
+    spawn_with_roots(
+        state,
+        &cfg.ingest,
+        crate::ingest_cfg_roots(&cfg.ingest),
+        vision,
+    )
 }
 
 /// [`spawn_ingest_scheduler`] 的 root 注入形态（集成测试面：tests/ 在
 /// crate 外）：`roots` 键 = agent 名，值 = 覆盖默认根的扫描目录清单
-/// （空 map / 缺键 → 该 agent 的 adapter 默认根中存在者）。
+/// （空 map / 缺键 → 该 agent 的 adapter 默认根中存在者）。`vision`：
+/// M82 docs 图片描述注入（[`DocsVisionCfg`]；None = 直通零漂移——
+/// 既有调用面语义不变）。
 pub fn spawn_with_roots(
     state: AppState,
     cfg: &crate::IngestCfg,
     roots: HashMap<String, Vec<PathBuf>>,
+    vision: Option<DocsVisionCfg>,
 ) -> tokio::task::JoinHandle<()> {
     if cfg.agents.is_empty() {
         return tokio::spawn(async {
@@ -54,6 +98,19 @@ pub fn spawn_with_roots(
     let agents = cfg.agents.clone();
     let roots = Arc::new(roots);
     let state = Arc::new(state);
+    // M82：docs 图片描述器（R-M82-8/9）——进程内建一次；配置无效
+    // （base_url 不可解析等）warn + None 跳过，不阻断调度（降级铁则
+    // 同 LlmCfg 段缺失）。仅 docs agent 消费（tick 内门控）。
+    let docs_vision = vision.and_then(|v| match lingtai_core::llm::ChatClient::new(&v.cfg) {
+        Ok(c) => Some((
+            VisionChatClient(c),
+            lingtai_ingest::vision::ImgDescCache::new(v.cache_dir),
+        )),
+        Err(e) => {
+            tracing::warn!(error = %e, "llm.vision 配置无效，docs 图片识别跳过");
+            None
+        }
+    });
     tokio::spawn(async move {
         tracing::info!(
             interval_secs = interval,
@@ -64,20 +121,22 @@ pub fn spawn_with_roots(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            if let Err(e) = tick(&state, &agents, &roots, quiet).await {
+            if let Err(e) = tick(&state, &agents, &roots, quiet, &docs_vision).await {
                 tracing::warn!(error = %e, "ingest: 本轮失败（水位不动，下轮重试）");
             }
         }
     })
 }
 
-/// 单轮扫描：逐 agent 发现 → 水位/静默判定 → 解析切段脱敏 → 落库 →
-/// 推水位；轮末有动作才落 ingest.scan 事件。
+/// 单轮扫描：逐 agent 发现 → 水位/静默判定 → 解析（docs agent 先过
+/// 图片描述，M82）→ 脱敏切段 → 落库 → 推水位；轮末有动作才落
+/// ingest.scan 事件。
 async fn tick(
     state: &Arc<AppState>,
     agents: &[String],
     roots: &HashMap<String, Vec<PathBuf>>,
     quiet: Duration,
+    docs_vision: &Option<(VisionChatClient, lingtai_ingest::vision::ImgDescCache)>,
 ) -> anyhow::Result<()> {
     let lt = &state.lt;
     let machine = machine_name();
@@ -126,7 +185,7 @@ async fn tick(
                     continue;
                 }
                 // 解析 → 脱敏 → 切段 → 落库；任一失败不推水位（下轮重试）
-                let raws = match ad.parse(&f) {
+                let mut raws = match ad.parse(&f) {
                     Ok(r) => r,
                     Err(e) => {
                         tracing::warn!(file = %f.path.display(), error = %e, "ingest: 解析失败（不推水位）");
@@ -134,6 +193,26 @@ async fn tick(
                         continue;
                     }
                 };
+                // M82 R-M82-9：仅 docs agent 做内嵌图片描述（其他 agent
+                // 的 `![]()` 文本原样直通，零漂移）；parse 后、脱敏切段
+                // 前——描述文本与原文走同一条后续链。全链 fail-open
+                // （R-M82-6，vision 模块内）：失败保留原行不阻断摄取。
+                if ad.agent() == "docs" {
+                    if let Some((vc, cache)) = docs_vision {
+                        for raw in &mut raws {
+                            for (_, text, _) in &mut raw.messages {
+                                let (t2, _ok, _fail) = lingtai_ingest::vision::describe_md_images(
+                                    text,
+                                    f.path.parent().unwrap_or(std::path::Path::new(".")),
+                                    Some(vc),
+                                    Some(cache),
+                                )
+                                .await;
+                                *text = t2;
+                            }
+                        }
+                    }
+                }
                 let mut redactor = Redactor::new();
                 let mut ok = true;
                 for raw in raws {

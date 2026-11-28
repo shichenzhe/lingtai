@@ -15,3 +15,4 @@
 pub mod adapter;
 pub mod adapters;
 pub mod extract;
+pub mod vision;

@@ -30,6 +30,9 @@ lingtai-serve.workspace = true
 lingtai-mcp.workspace = true
 lingtai-core.workspace = true
 lingtai-ingest.workspace = true
+# M82 T5：ImageDescriber impl（async trait——原生 AFIT 不 dyn 兼容，沿
+# workspace 既有 async-trait 惯例）
+async-trait.workspace = true
 tempfile.workspace = true
 # M50 Task 8：login 子命令的密码隐藏读（TTY 无回显；非交互走
 # LINGTAI_PASSWORD env，密码绝不进 argv）

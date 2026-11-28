@@ -263,9 +263,17 @@ impl Default for LdapCfg {
 #[serde(default)]
 pub struct LlmCfg {
     pub chat: Option<ChatCfg>,
+    /// 判别/抽取小模型（M82，R-M82-1/2）：缺省 None → 判别 pass 走主
+    /// chat（零漂移）；dream_sched 建 fallback。
+    #[serde(default)]
+    pub chat_small: Option<ChatCfg>,
     pub embedding: Option<EmbedCfg>,
     /// 精排（M2-9，TEI `/rerank` 形状）；仅配置该段时启用。
     pub reranker: Option<RerankerCfg>,
+    /// VLM 图片描述（M82，R-M82-8）：docs 摄取内嵌图片引用识别；
+    /// 缺省 None → 图片行原样保留（零漂移）。
+    #[serde(default)]
+    pub vision: Option<ChatCfg>,
 }
 
 /// 生成物配置（`[gen]`，M13-TB，spec §12.9-2；整段可缺省 = 缺省值，
@@ -3516,6 +3524,33 @@ mod tests {
         // 反序列化到 ServeConfig 也走通：缺省 backend=sqlite（M1 行为不变）
         let cfg: ServeConfig = toml::from_str(&raw).unwrap();
         assert_eq!(cfg.storage.backend, "sqlite");
+    }
+
+    /// M82：chat_small/vision 缺省 None（零漂移）；配齐时逐字段解析。
+    /// （配齐侧经 parse_cfg 走 ServeConfig：`[llm]` 是根表键，直接
+    /// `from_str::<LlmCfg>` 会被 serde 当未知键忽略而全 None——同 mod
+    /// 既有 llm 段用例同口径经 `cfg.llm` 断言。）
+    #[test]
+    fn llm_cfg_small_and_vision_parse() {
+        let none: LlmCfg = toml::from_str("").unwrap();
+        assert!(none.chat_small.is_none() && none.vision.is_none());
+        let cfg = parse_cfg(
+            r#"
+[llm]
+[llm.chat]
+base_url = "http://m:1/v1"
+model = "main"
+[llm.chat_small]
+base_url = "http://s:2/v1"
+model = "small"
+api_key = "k"
+[llm.vision]
+base_url = "http://v:3/v1"
+model = "vlm"
+"#,
+        );
+        assert_eq!(cfg.llm.chat_small.as_ref().unwrap().model, "small");
+        assert_eq!(cfg.llm.vision.as_ref().unwrap().model, "vlm");
     }
 
     /// PG 部署模板（M3-4 交付物）：占位 dsn 可解析，backend/max_pool 就位。

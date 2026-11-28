@@ -69,7 +69,7 @@ async fn quiet_file_imports_once_advances_watermark_then_silent() {
         quiet_secs: 0,
         roots: Default::default(),
     };
-    let h = spawn_with_roots(st.clone(), &cfg, roots.clone());
+    let h = spawn_with_roots(st.clone(), &cfg, roots.clone(), None);
 
     // 两轮窗口（interval 1s + 首 tick 立即）
     tokio::time::sleep(Duration::from_millis(1600)).await;
@@ -104,7 +104,7 @@ async fn quiet_file_imports_once_advances_watermark_then_silent() {
 
     // 第二轮全零（水位命中）→ 事件数不增：重新起 1 轮验证
     let before = ingest_events(&st.lt).await;
-    let h2 = spawn_with_roots(st.clone(), &cfg, roots);
+    let h2 = spawn_with_roots(st.clone(), &cfg, roots, None);
     tokio::time::sleep(Duration::from_millis(1300)).await;
     h2.abort();
     let after = ingest_events(&st.lt).await;
@@ -131,7 +131,7 @@ async fn fresh_file_waits_for_quiet() {
         quiet_secs: 3600,
         roots: Default::default(),
     };
-    let h = spawn_with_roots(st.clone(), &cfg, roots);
+    let h = spawn_with_roots(st.clone(), &cfg, roots, None);
     tokio::time::sleep(Duration::from_millis(1600)).await;
     h.abort();
 
@@ -155,7 +155,7 @@ async fn empty_agents_never_spawns() {
     let data = tempfile::tempdir().unwrap();
     let st = test_state(data.path());
     let cfg = IngestCfg::default();
-    let h = spawn_with_roots(st.clone(), &cfg, HashMap::new());
+    let h = spawn_with_roots(st.clone(), &cfg, HashMap::new(), None);
     // trivial 任务立即完成（不进循环）
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(h.is_finished(), "agents 空 = 不进入循环");
@@ -238,7 +238,7 @@ async fn docs_agent_schedules_via_roots() {
         quiet_secs: 0,
         roots: Default::default(),
     };
-    let h = spawn_with_roots(st.clone(), &cfg, roots);
+    let h = spawn_with_roots(st.clone(), &cfg, roots, None);
     tokio::time::sleep(Duration::from_millis(1600)).await;
     h.abort();
 

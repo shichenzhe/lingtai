@@ -55,6 +55,54 @@ use crate::{AppState, ServeConfig};
 /// 每 tick 的编码批量（水位扫描 limit）。
 pub const ENCODE_BATCH: usize = 20;
 
+/// M82：dream 双客户端（R-M82-2）。路由表（R-M82-3，对齐 Graphiti 口径）：
+/// small = audit/audit_write/entity/link/merge/promote（判别/抽取）；
+/// main = encode 总结/upgrade 纠错/profile 画像（生成记忆正文）。
+struct DreamChats {
+    main: Option<Arc<ChatClient>>,
+    small: Option<Arc<ChatClient>>,
+}
+
+impl DreamChats {
+    /// small 缺省/无效 → `main.clone()`（零漂移：不配时判别 pass 打主
+    /// 端点，与既有行为一致）；两字段同 Some 同 None（无主模型 = 无
+    /// dream）。
+    fn build(llm: &crate::LlmCfg) -> Self {
+        let main: Option<Arc<ChatClient>> = llm.chat.as_ref().and_then(|c| {
+            match ChatClient::new(c) {
+                Ok(client) => Some(Arc::new(client)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "dream 关闭：llm.chat 配置无效（单次提示，不进入循环）");
+                    None
+                }
+            }
+        });
+        // small：缺省/无效 → 主模型 clone（零漂移：不配时判别 pass
+        // 打主端点，与既有行为一致）
+        let small = match (&main, llm.chat_small.as_ref()) {
+            (Some(m), Some(c)) => match ChatClient::new(c) {
+                Ok(s) => {
+                    tracing::info!(
+                        model = %c.model, base_url = %c.base_url,
+                        "dream chat_small ready（判别/抽取六 pass 走小模型）"
+                    );
+                    Some(Arc::new(s))
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "chat_small 配置无效，判别 pass 回落主模型（单次提示）"
+                    );
+                    Some(Arc::clone(m))
+                }
+            },
+            (Some(m), None) => Some(Arc::clone(m)),
+            (None, _) => None,
+        };
+        Self { main, small }
+    }
+}
+
 /// 启动 dream 调度循环（`tokio::spawn`，返回句柄便于测试 abort）。
 /// `schedule_secs = 0` = **关闭调度**（M35 终审 F-1：单次 info 后不
 /// spawn 循环——此前 `.max(1)` 把 0 钳成 1 秒一 tick，「关 dream」的
@@ -100,17 +148,19 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
     // 值，实际恒原样——零漂移）
     let schedule_secs = cfg.dream.schedule_secs.max(1);
     // 配置在进程生命周期内不变：客户端建一次复用；建不出来按"能力关闭"处理
-    let chat: Option<Arc<ChatClient>> = cfg.llm.chat.as_ref().and_then(|c| {
-        match ChatClient::new(c) {
-            Ok(client) => Some(Arc::new(client)),
-            Err(e) => {
-                tracing::warn!(error = %e, "dream 关闭：llm.chat 配置无效（单次提示，不进入循环）");
-                None
-            }
-        }
-    });
+    // （M82 T3：单客户端 → DreamChats 双客户端——判别/抽取面走
+    // chat_small，缺省/无效 fallback 主模型同一 Arc 实例，零漂移）
+    let chats = DreamChats::build(&cfg.llm);
+    // 启动 info 日志字段（M82，additive）：chat_small 是否显式配置
+    let chat_small_configured = cfg.llm.chat_small.is_some();
     tokio::spawn(async move {
-        let chat = match chat {
+        // M82 T3：解构双客户端——None 分支沿用原逻辑仅判 main（build
+        // 恒等式：small 与 main 同 Some 同 None，无主模型 = 双 None）
+        let DreamChats {
+            main: chat_main,
+            small: chat_small,
+        } = chats;
+        let chat_main = match chat_main {
             Some(chat) => Some(chat),
             None => {
                 if decay_soft_days == 0 && decay_hard_days == 0 {
@@ -148,13 +198,19 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
             promote_confidence_floor,
             generalize_confidence_floor,
             promote_dedup_sim,
+            // M82（additive）：判别小模型是否显式配置（在场即六 pass
+            // 走 chat_small，缺省 fallback 主模型）
+            chat_small = chat_small_configured,
             "dream scheduler started"
         );
         let mut ticker = tokio::time::interval(Duration::from_secs(schedule_secs));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip); // 慢轮不补跑
         loop {
             ticker.tick().await;
-            if let Some(chat) = chat.as_ref() {
+            // 门恒等式（M82）：DreamChats 恒 small 与 main 同 Some 同 None
+            //（缺省/无效已 fallback 主模型 clone）——双参门与原单参门行为
+            // 恒等；门内 small = 判别/抽取客户端（R-M82-3 路由表）
+            if let (Some(chat), Some(small)) = (chat_main.as_ref(), chat_small.as_ref()) {
                 // 编码级（M18 起逐 owner）：owners 集 = transcripts DISTINCT
                 // owner；各 owner 各自水位（enc:o:<owner>）扫描推进；
                 // owner="default" 行的产物落 personal:<default_user>
@@ -162,6 +218,9 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                 match lingtai_dream::encode_pass(
                     Arc::clone(&lt),
                     chat,
+                    // M82 T3（R-M82-3）：audit_on_write 钩子走 chat_small
+                    //（判别面）；缺省/无效态与 chat 同 Arc 实例——零漂移
+                    small,
                     &default_user,
                     ENCODE_BATCH,
                     redact,
@@ -192,9 +251,10 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                     ),
                 }
                 // 纠错级：编码后同轮抽查（audit_sample=0 时 audit_pass 直接空转返回）
+                // M82（R-M82-3）：判别面走 chat_small
                 match lingtai_dream::audit_pass(
                     Arc::clone(&lt),
-                    chat,
+                    small,
                     &default_user,
                     audit_sample,
                     redact,
@@ -243,7 +303,8 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                 // 归并级：升级后同轮（近邻对 → LLM 等价裁决 → M30 政策
                 // spec §B1：等价即并——早入者自动归档、后入者保留；
                 // merge_scan=0 时 merge_pass 直接全零返回）
-                match lingtai_dream::merge_pass(Arc::clone(&lt), chat, merge_scan, redact).await {
+                // M82（R-M82-3）：等价裁决（判别面）走 chat_small
+                match lingtai_dream::merge_pass(Arc::clone(&lt), small, merge_scan, redact).await {
                     Ok(rep) if merge_touched(rep) => tracing::info!(
                         pairs_scanned = rep.pairs_scanned,
                         merged = rep.merged, // M30: 原 conflicts_flagged 更名（自动归并计数）
@@ -305,9 +366,11 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
             // 记忆集，不与 encode 竞争同轮新行；spec §12.17）。无 chat 也照跑
             //（降级纯规则边）；无 embedder 整体 skip（pass 内单次 warn）；
             // 稳态轮（水位后无新记忆）/ skip 态安静（skipped_reason 不出日志）
+            // M82（R-M82-3）：LLM 判别走 chat_small（缺省 = 主模型同一
+            // Arc，行为零漂移）
             match lingtai_dream::link_pass(
                 Arc::clone(&lt),
-                chat.as_ref().map(|c| (**c).clone()),
+                chat_small.as_ref().map(|c| (**c).clone()),
                 link_top_n,
                 link_sim_floor,
             )
@@ -335,9 +398,10 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
             // 报错不出 info 日志——稳态安静，promote 同款）；缺省关 =
             // 逐记忆 LLM 成本闸门须显式开启。稳态轮（水位后无新 active
             // 记忆）安静。
+            // M82（R-M82-3）：三元组抽取（判别面）走 chat_small
             match lingtai_dream::entity_pass(
                 Arc::clone(&lt),
-                chat.as_ref().map(|c| (**c).clone()),
+                chat_small.as_ref().map(|c| (**c).clone()),
                 entity_graph_enabled,
             )
             .await
@@ -365,10 +429,11 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
             // `if let Some(chat)` 门外——chat 缺席 pass 内部自 skip
             //（skipped_reason="no chat"，零写入零报错不出 info 日志——
             // 稳态安静）；promote=false / promote_scan=0 / 无候选轮安静。
+            // M82（R-M82-3）：晋升资格判别走 chat_small
             if promote {
                 match lingtai_dream::promote_pass(
                     Arc::clone(&lt),
-                    chat.as_ref().map(|c| (**c).clone()),
+                    chat_small.as_ref().map(|c| (**c).clone()),
                     promote_scan,
                     promote_confidence_floor,
                     generalize_confidence_floor,
@@ -566,5 +631,69 @@ mod tests {
         assert!(l2_touched(|r| r.skipped_promoted += 1));
         assert!(l2_touched(|r| r.skipped_llm_error += 1));
         assert!(l2_touched(|r| r.skipped_parse_fail += 1));
+    }
+}
+
+#[cfg(test)]
+mod m82_tests {
+    use super::*;
+    use lingtai_core::llm::ChatCfg;
+
+    fn cfg(model: Option<&str>) -> crate::ServeConfig {
+        let mut c = crate::ServeConfig::default();
+        if let Some(m) = model {
+            c.llm.chat = Some(ChatCfg {
+                base_url: "http://127.0.0.1:9/v1".into(),
+                model: m.into(),
+                api_key: None,
+                enable_thinking: None,
+            });
+        }
+        c
+    }
+
+    /// R-M82-2：缺省无 chat_small → small = main（同 Arc 指针）。
+    #[test]
+    fn dream_chats_fallback_to_main_when_small_absent() {
+        let c = cfg(Some("main"));
+        let dc = DreamChats::build(&c.llm);
+        assert!(dc.main.is_some() && dc.small.is_some());
+        let (m, s) = (dc.main.unwrap(), dc.small.unwrap());
+        assert!(Arc::ptr_eq(&m, &s), "缺省 small 应 fallback 主模型同一实例");
+    }
+
+    /// 配置 chat_small → 两客户端独立（不同 base_url 可证）。
+    #[test]
+    fn dream_chats_independent_when_small_configured() {
+        let mut c = cfg(Some("main"));
+        c.llm.chat_small = Some(ChatCfg {
+            base_url: "http://127.0.0.1:8/v1".into(),
+            model: "small".into(),
+            api_key: None,
+            enable_thinking: None,
+        });
+        let dc = DreamChats::build(&c.llm);
+        assert!(!Arc::ptr_eq(&dc.main.unwrap(), &dc.small.unwrap()));
+    }
+
+    /// chat_small 配置无效（坏 URL）→ fallback 主模型 + 不 panic。
+    #[test]
+    fn dream_chats_invalid_small_falls_back() {
+        let mut c = cfg(Some("main"));
+        c.llm.chat_small = Some(ChatCfg {
+            base_url: "::::bad url".into(),
+            model: "small".into(),
+            api_key: None,
+            enable_thinking: None,
+        });
+        let dc = DreamChats::build(&c.llm);
+        assert!(Arc::ptr_eq(&dc.main.unwrap(), &dc.small.unwrap()));
+    }
+
+    /// 无主模型 → 双 None（无 dream 语义不变）。
+    #[test]
+    fn dream_chats_none_when_no_main() {
+        let dc = DreamChats::build(&cfg(None).llm);
+        assert!(dc.main.is_none() && dc.small.is_none());
     }
 }

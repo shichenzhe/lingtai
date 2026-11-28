@@ -52,7 +52,9 @@ lingtai/
 │   ├── lingtai-ingest   # 多 Agent 会话采集适配层：adapters/ 11 家 registry（M74 增 docs 文档形态）
 │   │                    #   （claude-code/codex/gemini-cli/opencode/pi/cursor/
 │   │                    #   trae/workbuddy/deepseek-harness/qoder/docs）+ extract.rs
-│   │                    #   公共层（切段/24k 截断/凭据脱敏/at 保真）
+│   │                    #   公共层（切段/24k 截断/凭据脱敏/at 保真）+ vision.rs
+│   │                    #   （M82 docs 内嵌图片 VLM 描述：占位行替换沿 M70 先例、
+│   │                    #   原图 sha256 缓存/1568 缩放 + JPEG q85/全链 fail-open）
 │   ├── lingtai-dream    # L2 离线提炼十 pass：encode（内挂 audit_write on-write
 │   │                    #   钩子）/audit/upgrade/merge/profile/decay/link/entity/
 │   │                    #   promote（enc:o:/ug:/nm:/mj:/pf:o:/lk:o:/ent:o:/pv:/gv:/
@@ -63,7 +65,9 @@ lingtai/
 │   │                    #   （mem_edit/mem_deprecate 过门禁提案；mem_feedback 反馈信号）
 │   │                    #   + 工具层身份钳制（M76：MemIdentity/resolve_scope/行级门）
 │   ├── lingtai-serve    # axum：REST + /mcp streamable-http + 零 JS UI + auth +
-│   │                    #   备份调度 + dream_sched（十 pass）/ ingest_sched（增量采集）
+│   │                    #   备份调度 + dream_sched（十 pass；M82 判别/生成双客户端
+│   │                    #   路由 [llm.chat_small]）/ ingest_sched（增量采集；M82
+│   │                    #   [llm.vision] → docs 图片描述，缓存 <data_dir>/imgcache）
 │   │                    #   + governance + l0；集群角色分派：role=api 无状态副本
 │   │                    #   ×N + worker 调度器持有者（守卫降位「一库一调度器
 │   │                    #   持有者」，api 不持锁可与持锁 worker 并存）
@@ -467,6 +471,23 @@ query ──┬─> BM25 分路（单一接线点 Lingtai::bm25_channel）──
 
 调度（`dream_sched`，`[dream] schedule_secs = 3600` 缺省）同轮顺序：encode → audit → upgrade → merge → profile → decay → link → entity → promote（9 个 pass 函数 + **audit_write**：encode 内挂 on-write 钩子，非独立 pass 位）。无 `[llm.chat]` 时 LLM 级自动跳过（启动单次 warn 不刷屏）；decay 纯规则照常；link 无 chat 降级规则边照跑（需 embedder）；promote/entity 无 chat 时 pass 内部自 skip。**redact 默认开**（`[dream] redact = true`）：LLM 输入侧 + 产出 body 双重过滤；false=直通——link 对 LLM 输入恒脱敏不受此开关（保守偏差）；promote 判定输入过本开关（先脱敏后截断 120/480 chars）。
 
+**LLM 路由——小/主两列（M82 `[llm.chat_small]`）**：`dream_sched` 建双客户端 `DreamChats`（判别/抽取与生成分级，对齐 Graphiti 口径——判别类 pass 是短裁决调用、便宜模型即可胜任；撰写记忆正文的 pass 保主模型质量）。恒等式：**small 与 main 同 Some 同 None**——缺省或配置无效（单次 warn）时 small 回落主客户端同一 Arc 实例（零漂移：不配置与现状逐字节一致）；无 `[llm.chat]` 时双 None = 无 dream。
+
+| pass | 客户端 |
+|---|---|
+| encode——总结正文 | 主 `[llm.chat]` |
+| encode → **audit_write** 钩子（on-write 矛盾对账） | 小 `[llm.chat_small]` |
+| audit（抽查对账） | 小 |
+| upgrade（语义蒸馏） | 主 |
+| merge（等价裁决） | 小 |
+| profile（画像归纳） | 主 |
+| decay | 无 LLM（纯规则） |
+| link——LLM 确认段（无 chat → 规则边） | 小 |
+| entity（三元组抽取 + 消歧） | 小 |
+| promote（L1/L2 资格判别） | 小 |
+
+调度启动 info 日志带 additive `chat_small` 字段（是否显式配置）；`[llm.chat]` 的检索侧消费面（查询改写、L0）不受本分线影响。
+
 **自动批准政策（裁定溯源记 SDD 账本）**：四管道产出**零人工直接生效**——encode/upgrade/profile 产新条直接 active + 逐条 `memories.approved` 审计事件（payload 带 pipeline / `auto:` 前缀 reason；`/review` 页「自动批准（dream）」段回放最近 20 条）；merge 等价即并（早入者软删归档、不产新批准）；audit 三分支仲裁。人工质控收窄至 DELETE 类（decay 硬提议）与 unverifiable 兜底——安全网 = 版本链可回滚 + 事件可回放；`/review` 队列 = decay 硬提议 + unverifiable + 存量未裁行。confidence 降为遥测字段；REST save / MCP mem_add 恒 pending 不动。
 
 **实体图谱为什么（价值叙事）**：向量检索回答的是"什么与 X 相似"——但用户常问的是关系型问题（"A 和 B 什么关系""谁参与过 X 的决策"），相似度排序恰好答不好这一类。dream entity pass 补的就是这个缺口：从记忆中抽取「实体-谓词-实体」三元组（每条关系带 `source_memory_id` 溯源），检索命中时附 `graph_hits` 独立上下文块——命中实体 1-2 跳关系子图的线性化文本——Agent 无需多轮检索即可把**关系网络**整体带进 prompt。与记忆边图谱（memory_edges 表 + 图引擎适配层）分工：记忆边回答"哪条记忆相似"，实体图谱回答"实体周围的关系网"。M57 起 dream 侧走**三级判同**（别名/消歧——见下 entity 行），查询侧（`search_graph_hits`）token 匹配的候选名集 = **canonical 名 ∪ 别名**（别名命中解析到 canonical id 进种子——`graph_hits` wire 零变化，别名在匹配过程内消化；别名拉取 fail-open）。`[dream.entity_graph] enabled` 缺省 **false**——成本闸门（逐记忆一次 LLM 调用），显式开启。
@@ -579,7 +600,7 @@ CLI gen 经 REST 拉取生成（agents-md 缺省 `./AGENTS.md`；cursor-rules �
 - 交接单：通知被动性——接收方不开会话不知有单（主动推送是独立子系统）；跨库/跨服务器交接不适用（库内实体）；co-from / 多接收人不做（一对多 = 多张单）；原文未脱敏责任边界 = 交接双方信任 + from 对所交接内容负全责。
 - per-user purge 指针悬空（M56，spec §3）：**幸存**行携带的 `lt:t:` / `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:edit:` / `lt:deprecate:` 指针（及无 FK 的 `entity_relations.source_memory_id`）可能指向已抹除行——既有消费面容忍（M51 开提案检查只读幸存行 sources 不回查目标存在性；encode/mem_source 指针消费对已删行与无行同答 404）；v1 不做联动清理——边界如实记档，不静默吸收。唯一由 purge 主动改写而非容忍的面：幸存交接单指向被抹除父单的 `parent_handoff_id` 在 DELETE 前置空（R-M56-10——parent 是审计元数据，置空同属悬空容忍家族；他人交接单不因别人的 purge 被 FK 卡死）。另一接受边界：匿名化白名单外的 events payload 键（`memory.feedback` 的 `query`、登录对的 `machine` 标签）原样保留——actor 链路已被 `human:purged:<sha8>` 改写切断，且这些 payload 无 DB 之外的读面。
 
-**远期候选**：多模态记忆（第一步已落 M70：claude-code 会话图片引用占位行——指纹引用本体留源，见 docs/integrations.md §3；caption/vision 后补为剩余路径）；MCP 会话层每工具身份；stats UI 下钻；gen --all-scopes；迁移外套 pg_advisory_lock 根除并发首连竞态；更强嵌入模型选型（A 组实证缺失 gold 双路 top-100 都进不了——嵌入模型召回极限是 r@20 天花板本质路径；GAP-9 第二步：M58 公共基准 runner 已落地，LoCoMo/LongMemEval 读数直接联动选型——见 docs/testing.md §1.1）；交接单主动推送 IM 半边（webhook 半边已随 M64 落地——events 表外发订阅 HTTP 端点，拉取游标 + HMAC 签名 at-least-once，见 docs/api.md /api/webhooks）；图引擎镜像（读数后议）；typed `kind` 记忆边；实体 REST 管理面（别名手工增删与误合纠错）；business-time valid_at 进记忆体。
+**远期候选**：多模态记忆（第一步已落 M70：claude-code 会话图片引用占位行——指纹引用本体留源，见 docs/integrations.md §3；第二步已落 M82 **docs 面**：`[llm.vision]` 摄取时把 markdown 内嵌图片描述为占位行——见 docs/integrations.md §3；剩余路径是会话 JSONL 面的 caption/vision 后补）；MCP 会话层每工具身份；stats UI 下钻；gen --all-scopes；迁移外套 pg_advisory_lock 根除并发首连竞态；更强嵌入模型选型（A 组实证缺失 gold 双路 top-100 都进不了——嵌入模型召回极限是 r@20 天花板本质路径；GAP-9 第二步：M58 公共基准 runner 已落地，LoCoMo/LongMemEval 读数直接联动选型——见 docs/testing.md §1.1）；交接单主动推送 IM 半边（webhook 半边已随 M64 落地——events 表外发订阅 HTTP 端点，拉取游标 + HMAC 签名 at-least-once，见 docs/api.md /api/webhooks）；图引擎镜像（读数后议）；typed `kind` 记忆边；实体 REST 管理面（别名手工增删与误合纠错）；business-time valid_at 进记忆体。
 
 ---
 

@@ -275,9 +275,12 @@ fn item_type(raw: Option<&str>) -> MemoryType {
 /// `audit_on_write`（M43，R-M43-3）：true = 每条新记忆入库后同轮横向
 /// 对账（[`crate::audit_write::cross_check`]——同 scope 近邻矛盾发现）；
 /// false = 钩子整体短路，encode 路径逐字节零漂移。
+/// `chat_audit`（M82，R-M82-3）：audit_on_write 钩子的独立 LLM 客户端位
+/// （小模型路由）——cross_check 裁决打此客户端；`chat` 仍只管总结主路。
 pub async fn encode_pass(
     lt: Arc<Lingtai>,
     chat: &ChatClient,
+    chat_audit: &ChatClient,
     default_user: &str,
     batch: usize,
     redact: bool,
@@ -309,6 +312,7 @@ pub async fn encode_pass(
         let rep = encode_owner(
             &lt,
             chat,
+            chat_audit,
             owner,
             default_user,
             limit,
@@ -357,10 +361,11 @@ fn warn_no_owners_once() {
 /// 不变式保持；不推进则本人新行会被高频 owner 的行墙挡在窗外——batch
 /// 窗被他人行占满时本人行永远不落窗内，语义性饿死）。纯游标推进：
 /// 不落事件、不计报告（稳态安静）。
-#[allow(clippy::too_many_arguments)] // M43 起第 8 参（audit_on_write）——参数面沿既有位置风格
+#[allow(clippy::too_many_arguments)] // M43 起第 8 参（audit_on_write）、M82 起第 9 参（chat_audit）——参数面沿既有位置风格
 async fn encode_owner(
     lt: &Arc<Lingtai>,
     chat: &ChatClient,
+    chat_audit: &ChatClient,
     owner: &str,
     default_user: &str,
     limit: u32,
@@ -598,7 +603,7 @@ async fn encode_owner(
                 if audit_on_write {
                     match crate::audit_write::cross_check(
                         lt,
-                        chat,
+                        chat_audit,
                         &mem,
                         redact,
                         &mut report.redacted,
