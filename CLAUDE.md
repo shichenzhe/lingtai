@@ -50,7 +50,7 @@ scripts/accept-m3.sh                           # 唯一活跃验收：PG serve �
 | `lingtai-mcp` | MCP 工具八件套 mem_search / mem_get / mem_add / mem_capture / mem_source / mem_edit / mem_deprecate / mem_feedback（mem_edit/mem_deprecate M51 过门禁提案：agent 只产提案，人批经既有 status 面单事务 apply；mem_feedback M52 检索反馈信号：signal 二元 adopted/rejected 落 events additive）；direct（serve 进程内直调 core）与 rest（local 网关转发）两形态同 schema；mem_search 返回 M47 起为包络 `{"hits", "graph_hits"?}`（R-M47-6 breaking，graph_hits 为实体图谱独立上下文块）；M76 工具层身份钳制（非超管 scope 恒 personal:<sub>/owner 强制/行级门，M9-T4 直连门退役——普通用户直连 /mcp 被钳制可用，wire 参数不变） |
 | `lingtai-serve` | axum：REST `/api` + MCP `/mcp` + Web UI（零 JS）+ 备份 + dream/ingest 调度 + auth（五形态：无鉴权 / bootstrap token / 多用户 users 表 / LDAP 登录〔M50，login 管道三面共用 + 多 token v16 + 按 login 可选 TTL v17（M54）〕/ MCP OAuth〔M73：内置轻量 AS 授权码+PKCE + JWT HS256 第五通道，super claim 跟随授权者〕）+ governance |
 | `lingtai-cli` | 二进制 `lingtai`：serve / local / save / search / get / index / export / gen / embed / watch / ingest / import / pull / eval / login / config / doctor / install / uninstall（19 子命令；`ingest`=多 Agent 会话采集、`import`=他牌记忆/rules 导入——M59 起两命令分工） |
-| `lingtai-ingest` | 多 Agent 会话采集适配层（`adapters/` 13 家：claude-code / pi / opencode / codex / gemini-cli / cursor / trae / workbuddy / deepseek-harness / qoder / **docs**〔M74 本地目录 markdown 摄取——`lingtai ingest docs --path`，serve 经 `[ingest.roots]` 增量调度（M75）〕等），切段/脱敏/时间保真公共层 |
+| `lingtai-ingest` | 多 Agent 会话采集适配层（`adapters/` 13 家：claude-code / pi / opencode / codex / gemini-cli / cursor / trae / workbuddy / deepseek-harness / qoder / **docs**〔M74 本地目录文档摄取 md+pdf——`lingtai ingest docs --path`，serve 经 `[ingest.roots]` 增量调度（M75）；M87 扩 `.pdf`（pdf-extract 分块多段）〕等），切段/脱敏/时间保真公共层 |
 
 ### 关键结构决策
 

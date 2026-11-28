@@ -20,6 +20,7 @@
 - **嵌入微调数据管线**：`lingtai gen --target finetune-data`——LLM 生成查询 + 检索挖 hard negatives 产 FlagEmbedding 契约 JSONL，附训练/验收/切生产配方（M77）
 - **判别小模型分级**：`[llm.chat_small]` 把 dream 判别/抽取类 pass（audit / audit_write / entity / link / merge / promote）路由到更便宜的 OpenAI 兼容端点，encode/upgrade/profile 留主 `[llm.chat]`——不配置 = 全走主模型零漂移（M82）
 - **文档图片识别**：`[llm.vision]` 给 docs 摄取配 OpenAI 兼容多模态端点——markdown 内嵌相对路径图片引用替换为描述占位行（`[图片 alt=… path=… sha256=…] <描述>`，沿 M70 占位行先例），原图 sha256 键缓存、长边 1568 + JPEG q85 预处理、失败 fail-open（M82）
+- **PDF 摄取（M87）**：docs 通道直吃 `.pdf`——`lingtai ingest docs --path` 与 serve `[ingest.roots]` 同通道 md/pdf 混合递归，pdf-extract 纯 Rust 文本抽取（零外部二进制），抽取失败文件级跳过；pdf 键域独立（rel_path 保扩展）防与 md 同名互覆
 - **per-user 数据导出与抹除**：GDPR 面——jsonl/md 双格式导出（本人或超管）+ 分层抹除（M56：个人数据物理删、审计流匿名化、tombstone 自证；共享团队资产不删）
 - **Agent 自编辑（过门禁提案）**：agent 经 `mem_edit` / `mem_deprecate` 产编辑/废弃提案（M51）——提案恒落 pending 人审，批准经既有审核面单事务生效
 - **反馈信号**：`mem_feedback` / `POST /api/feedback` 采集逐条采纳/否决信号（M52）；聚合净负优先排序，闭环检索质量
