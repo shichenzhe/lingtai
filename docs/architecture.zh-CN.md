@@ -51,7 +51,7 @@ lingtai/
 │   │   └── export.rs    #   Markdown 逃生舱导出
 │   ├── lingtai-ingest   # 多 Agent 会话采集适配层：adapters/ 11 家 registry（M74 增 docs 文档形态）
 │   │                    #   （claude-code/codex/gemini-cli/opencode/pi/cursor/
-│   │                    #   trae/workbuddy/deepseek-harness/qoder）+ extract.rs
+│   │                    #   trae/workbuddy/deepseek-harness/qoder/docs）+ extract.rs
 │   │                    #   公共层（切段/24k 截断/凭据脱敏/at 保真）
 │   ├── lingtai-dream    # L2 离线提炼十 pass：encode（内挂 audit_write on-write
 │   │                    #   钩子）/audit/upgrade/merge/profile/decay/link/entity/
