@@ -60,6 +60,7 @@ impl AgentAdapter for OpencodeAdapter {
             }
         }
         Ok(vec![SessionFile {
+            rel_path: None,
             path: db,
             project: None,
             mtime_secs: mtime,

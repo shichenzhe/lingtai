@@ -62,6 +62,7 @@ impl AgentAdapter for GeminiCliAdapter {
                 }
             }
             out.push(SessionFile {
+                rel_path: None,
                 path: chat,
                 project: None, // hash 目录无项目信息，parse 兜底 "gemini-cli"
                 mtime_secs: mtime,

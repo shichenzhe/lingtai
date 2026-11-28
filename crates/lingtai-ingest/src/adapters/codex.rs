@@ -68,6 +68,7 @@ impl AgentAdapter for CodexAdapter {
                         }
                     }
                     out.push(SessionFile {
+                        rel_path: None,
                         path: p,
                         project: None,
                         mtime_secs: mtime,

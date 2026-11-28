@@ -232,6 +232,7 @@ fn jsonl_entry(
         }
     }
     Some(SessionFile {
+        rel_path: None,
         path: p.to_path_buf(),
         project: project_dir.map(|n| n.to_string_lossy().into_owned()),
         mtime_secs: mtime,

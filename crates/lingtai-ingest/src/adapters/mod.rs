@@ -4,6 +4,7 @@
 pub mod claude_code;
 pub mod codex;
 pub mod deepseek_harness;
+pub mod docs;
 pub mod gemini_cli;
 pub mod opencode;
 pub mod pi;
