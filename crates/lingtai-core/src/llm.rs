@@ -304,6 +304,78 @@ impl ChatClient {
             completion_tokens,
         })
     }
+
+    /// （M82）多模态变体：user 消息 content 为 OpenAI 多模态数组——
+    /// `[{type:"text",text},{type:"image_url",image_url:{url:"data:<mime>;base64,<b64>"}}]`；
+    /// system 仍为字符串。请求体其余（model/max_tokens/temperature/
+    /// enable_thinking/api_key）与 [`Self::complete`] 逐字同款。空 content
+    /// 判定同 complete（thinking 模型指引文案）。
+    pub async fn complete_image(
+        &self,
+        system: &str,
+        user: &str,
+        image_b64: &str,
+        mime: &str,
+        max_tokens: u32,
+    ) -> Result<String> {
+        let url = endpoint(&self.cfg.base_url, "chat/completions");
+        let mut body = serde_json::json!({
+            "model": self.cfg.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": [
+                    {"type": "text", "text": user},
+                    {"type": "image_url", "image_url": {
+                        "url": format!("data:{mime};base64,{image_b64}")
+                    }},
+                ]},
+            ],
+            "max_tokens": max_tokens,
+            "temperature": 0.2,
+        });
+        if let Some(t) = self.cfg.enable_thinking {
+            body.as_object_mut().expect("json! object literal").insert(
+                "chat_template_kwargs".into(),
+                serde_json::json!({"enable_thinking": t}),
+            );
+        }
+        let mut req = self.http.post(&url).json(&body);
+        if let Some(key) = &self.cfg.api_key {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().await.with_context(|| format!("POST {url}"))?;
+        if !resp.status().is_success() {
+            let (status, body) = err_detail(resp).await;
+            bail!("chat completions failed: {status}: body {body}");
+        }
+        #[derive(serde::Deserialize)]
+        struct ChatResp {
+            choices: Vec<Choice>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Choice {
+            message: Msg,
+        }
+        #[derive(serde::Deserialize)]
+        struct Msg {
+            content: Option<String>,
+        }
+        let parsed: ChatResp = resp
+            .json()
+            .await
+            .with_context(|| format!("decode {url} response"))?;
+        let Some(first) = parsed.choices.into_iter().next() else {
+            bail!("{url} response has empty choices array");
+        };
+        match first.message.content {
+            Some(c) if !c.is_empty() => Ok(c),
+            _ => bail!(
+                "{url} response has empty content — thinking 模型需配 \
+                 enable_thinking = false（[llm.vision]），否则正文留在 \
+                 reasoning_content 而非 content"
+            ),
+        }
+    }
 }
 
 /// OpenAI 兼容 embedding 客户端（`Clone` 供门面快照：RwLock 读锁内克隆后
@@ -908,5 +980,60 @@ mod tests {
                 .is_some_and(reqwest::Error::is_timeout)),
             "应为超时错误：{err:#}"
         );
+    }
+
+    /// M82：complete_image 请求形状锁——user 消息 content 为多模态数组
+    /// （text + image_url data URL），system 仍字符串；enable_thinking 透传
+    /// 与 complete 同款（此处锁不配态逐字节不含 chat_template_kwargs）。
+    #[tokio::test]
+    async fn complete_image_locks_multimodal_request_shape() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_json(json!({
+                "model": "test-chat-model",
+                "messages": [
+                    {"role": "system", "content": "你是图片描述器"},
+                    {"role": "user", "content": [
+                        {"type": "text", "text": "描述这张图"},
+                        {"type": "image_url", "image_url": {
+                            "url": "data:image/png;base64,QUJD"
+                        }},
+                    ]},
+                ],
+                "max_tokens": 512,
+                "temperature": 0.2,
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"role": "assistant", "content": "一张示意图"}}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let out = ChatClient::new(&chat_cfg(&server.uri()))
+            .unwrap()
+            .complete_image("你是图片描述器", "描述这张图", "QUJD", "image/png", 512)
+            .await
+            .unwrap();
+        assert_eq!(out, "一张示意图");
+    }
+
+    /// M82：complete_image 的 content 数组 text 元素键名用 "text" 而非
+    /// "content"（OpenAI 多模态口径），4xx 错误同 complete 带状态码。
+    #[tokio::test]
+    async fn complete_image_4xx_carries_status() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(500).set_body_string(r#"{"error":"boom"}"#))
+            .mount(&server)
+            .await;
+        let err = ChatClient::new(&chat_cfg(&server.uri()))
+            .unwrap()
+            .complete_image("s", "u", "QUJD", "image/png", 8)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("500"), "应含状态码：{err:#}");
     }
 }
