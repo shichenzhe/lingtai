@@ -24,6 +24,14 @@
 //!   通道）。bootstrap 静态表比较恒时（手写 XOR fold，不引依赖；对全表
 //!   逐枚比较，不提前退出）；users 表路径是 sha256 哈希等值查表（高熵
 //!   token 的标准安全查表，R-M15-1）。
+//! - **JWT 第五通道**（M73，R-M73-4）：三通道未命中后，`Authorization:
+//!   Bearer <JWT>` 三段形态（heuristic：值含两个 `.`）且 `[auth.oauth]`
+//!   在场（[`AuthIdentities::jwt_key`] 在场性同源）→ HS256 验签
+//!   （[`crate::oauth::verify_jwt`]）注入身份（super claim 缺省 false
+//!   fail-closed）；`/mcp` 门零改动自然分流（超管 JWT 过门/普通 403）。
+//!   验签失败 401 带 `error="invalid_token"`；`/mcp` 无凭证且 oauth 在场
+//!   的 401 带 `resource_metadata` 发现锚（R-M73-5）。oauth 未配 = 通道
+//!   不激活（三段 Bearer 照旧 401，零漂移）。
 //! - **身份源**（M15，R-M15-2）：`[server] auth_token` = bootstrap 超管
 //!   （恒映射超管 "default"）+ users 表（`sha256(token)` 等值查，
 //!   `disabled_at IS NULL` 过滤——禁用即凭证失效；`is_admin` = 超管旁路
@@ -101,6 +109,13 @@ pub struct AuthIdentities {
     /// 闭包经 [`Self::cookie_secure`] 捕获）同吃。缺省 false = cookie
     /// 串逐字节不变（零漂移）。
     cookie_secure: bool,
+    /// JWT 验签密钥（M73 Task 3 第五通道）：`[auth.oauth]` 在场时由装配面
+    /// （`build_router_with_identities`）填 `signing_key` 字节——**在场性
+    /// = oauth 在场性**（auth_mw 的 Bearer JWT 判定与 `/mcp` 无凭证挑战
+    /// 头两处同源消费该语义）。None = oauth 未配（JWT 通道不激活，三段
+    /// Bearer 落回既有 401，零漂移）。密钥值不进 Debug 输出（凭证卫生，
+    /// 同 entries 脱敏口径）。
+    pub(crate) jwt_key: Option<Vec<u8>>,
 }
 
 /// 手写 Debug（R-M15-1 凭证卫生）：token 值**不进 Debug 输出**（旧 derive
@@ -153,6 +168,7 @@ impl AuthIdentities {
                 store: None,
                 ldap_login_open: false,
                 cookie_secure: false,
+                jwt_key: None,
             };
         }
         Self {
@@ -160,6 +176,7 @@ impl AuthIdentities {
             store: None,
             ldap_login_open: false,
             cookie_secure: false,
+            jwt_key: None,
         }
     }
 
@@ -177,6 +194,7 @@ impl AuthIdentities {
                 store: None,
                 ldap_login_open: false,
                 cookie_secure: false,
+                jwt_key: None,
             },
             Self::single_super,
         );
@@ -482,10 +500,14 @@ pub(crate) fn login_route(
 /// 判定顺序：GET `?token=` 换 cookie 优先（命中身份表即 302+Set-Cookie，
 /// cookie 值 = 呈递的那枚 token）；随后三通道并列恒时比较（每通道对全表
 /// 逐枚比较，三通道全部算完才取首个命中——Bearer > X-Lingtai-Token >
-/// cookie，无优先级短路）；通过即注入 [`AuthContext`] 进 request
+/// cookie，无优先级短路）；三通道未命中后 JWT 第五通道（M73 Task 3：
+/// Bearer 三段 heuristic + oauth 在场 → HS256 验签注入）；通过即注入
+/// [`AuthContext`] 进 request
 /// extensions 再放行——唯一例外：`/mcp` 且身份非超管直接 403（M9-T4
 /// 直挂面=超管专用，见模块文档）。未通过按面分流——`/api/*`、`/mcp`
-/// 与一切非 GET → 401，UI GET → 302 `/login`（GET `/login` 本身放行）。
+/// 与一切非 GET → 401（三段 Bearer 验签失败带 `invalid_token`；`/mcp`
+/// 无凭证且 oauth 在场带 `resource_metadata` 发现锚），UI GET → 302
+/// `/login`（GET `/login` 本身放行）。
 /// M50 Task 4 起 ldap 已配置时 POST `/api/auth/login` / POST `/login`
 /// 免鉴权放行（登录前无身份；未配置时 `/api/auth/login` 恒 404、
 /// `/login` 无凭证 401——带有效凭证穿到 handler 亦 404，能力不暴露）。
@@ -533,6 +555,57 @@ pub(crate) async fn auth_mw(
         return next.run(req).await;
     }
 
+    // M73 Task 3：JWT 第五通道（R-M73-4——`/oauth/token` 签发的 access
+    // token）。三通道未命中后判定：Bearer 值**三段 heuristic**（含两个
+    // `.`）且 `jwt_key` 在场（= oauth 在场）才进 HS256 验签；oauth 未配
+    // 时三段 Bearer 不进本判定，落回既有 401（无效 Bearer 现状零漂移）。
+    // now 用系统时钟——auth_mw 无注入面（exp 边界的注入时钟测试在
+    // oauth_flow 的 token 签发侧做）。
+    let bearer_raw = bearer_token(req.headers()).to_string();
+    let jwt_presented = bearer_raw.split('.').count() == 3;
+    if jwt_presented && ids.jwt_key.is_some() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("系统时钟早于 UNIX_EPOCH（不应发生）")
+            .as_secs();
+        match ids
+            .jwt_key
+            .as_deref()
+            .and_then(|key| crate::oauth::verify_jwt(&bearer_raw, key, now))
+            .and_then(|claims| {
+                // sub 是身份凭证的主体：缺失/非字符串/空串即无主体，
+                // fail-closed 按验签失败收口（`?` 出 None）。super 缺省
+                // false——无 claim 即不提权（fail-closed）
+                Some(AuthContext {
+                    user: claims
+                        .get("sub")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())?
+                        .to_string(),
+                    is_super: claims
+                        .get("super")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                })
+            }) {
+            Some(ctx) => {
+                // /mcp 门零改动自然分流（M9-T4）：门判定与三通道路径共用
+                // ——超管 JWT 过门、普通用户 JWT 403（R-M73-4 裁定：JWT
+                // 跟随授权者身份级别，不因通道改变 /mcp 语义；普通用户
+                // 的合法 MCP 消费走 local 网关，REST 面全矩阵可用）
+                if path == "/mcp" && !ctx.is_super {
+                    return forbidden("mcp", "admin");
+                }
+                let mut req = req;
+                req.extensions_mut().insert(ctx);
+                return next.run(req).await;
+            }
+            // 三段在场 + jwt_key 在场但验签/形态失败 → 401 invalid_token
+            //（RFC 6750 §3 错误挑战形态——区别于无凭证的发现锚挑战头）
+            None => return invalid_token_response(),
+        }
+    }
+
     // M50 Task 4：login 免鉴权公开端点——登录前无身份可言（spec §3，
     // 同 GET /login 提示页公开先例）。ldap 已配置（`ldap_login_open`）时
     // POST `/api/auth/login`（REST，管道在 [`crate::login`]）与 POST
@@ -552,8 +625,8 @@ pub(crate) async fn auth_mw(
 
     // M73 Task 2：oauth 端点组公开免鉴权放行（沿 M50 Task 4 login 放行
     // 先例的判定段）——well-known×2 元数据发现、register 开放注册
-    //（R-M73-3：public client 无认证）与 token 换发（Task 3 端点，先
-    // 放行占位）恒公开（AS 面自带校验语义，无登录前置）；GET/POST
+    //（R-M73-3：public client 无认证）、token 换发（Task 3 落地——
+    // PKCE/client 绑定校验自带语义）与 GET/POST
     // `/oauth/authorize` 亦公开——handler 自判登录态：匿名 302
     // `/login?next=` 回跳是设计行为，中间件不得先拦成 401/通用跳转。
     // 这些路由仅在 `[auth.oauth]` 在场时挂载——不在场时判定落不到
@@ -576,6 +649,15 @@ pub(crate) async fn auth_mw(
         return next.run(req).await;
     }
     if path.starts_with("/api") || path == "/mcp" || method != Method::GET {
+        // M73 Task 3（R-M73-5）：/mcp 无凭证 + oauth 在场 → 401 带
+        // resource_metadata 发现锚（MCP client 经此取 RS 元数据
+        // `/.well-known/oauth-protected-resource` 找 AS）。三段 Bearer
+        // 形态已在上方 JWT 判定收口（失败早退 invalid_token），落到这里
+        // 的 /mcp 必是无任何凭证形态（Bearer 非三段按无凭证论）。oauth
+        // 不在场（jwt_key None）= 既有 unauthorized_response 原样零漂移。
+        if path == "/mcp" && ids.jwt_key.is_some() && !jwt_presented {
+            return mcp_challenge_response();
+        }
         return unauthorized_response();
     }
     found_redirect("/login")
@@ -979,6 +1061,35 @@ fn unauthorized_response() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         [(header::WWW_AUTHENTICATE, "Bearer")],
+        Json(serde_json::json!({ "error": "unauthorized" })),
+    )
+        .into_response()
+}
+
+/// 401 + `WWW-Authenticate: Bearer error="invalid_token"`（M73 Task 3：
+/// 三段 Bearer 进了 JWT 判定但验签/claims 形态失败——RFC 6750 §3 的
+/// 错误挑战形态；响应体与 [`unauthorized_response`] 同形）。
+fn invalid_token_response() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Bearer error=\"invalid_token\"")],
+        Json(serde_json::json!({ "error": "unauthorized" })),
+    )
+        .into_response()
+}
+
+/// 401 + `WWW-Authenticate: Bearer resource_metadata=…, error="invalid_token"`
+/// （M73 Task 3，R-M73-5：`/mcp` 无凭证且 oauth 在场的发现锚挑战头——
+/// MCP client 由此取 `/.well-known/oauth-protected-resource` 元数据找
+/// AS 走授权流；resource 相对路径 = 同源发现，RFC 9728 形态）。
+fn mcp_challenge_response() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(
+            header::WWW_AUTHENTICATE,
+            "Bearer resource_metadata=\"/.well-known/oauth-protected-resource\", \
+             error=\"invalid_token\"",
+        )],
         Json(serde_json::json!({ "error": "unauthorized" })),
     )
         .into_response()

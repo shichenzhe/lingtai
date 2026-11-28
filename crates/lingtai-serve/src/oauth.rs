@@ -11,7 +11,9 @@
 //! 发现）、`/oauth/register`（public client 动态注册，kv 持久
 //! R-M73-3）、`/oauth/authorize`（GET 同意页 / POST 发码，校验序 +
 //! 登录态自判）。`[auth.oauth]` 缺席 = 全部新面不挂载（零漂移
-//! R-M73-7）。`/oauth/token` 签发 JWT 与 auth_mw 第五通道归 Task 3。
+//! R-M73-7）。Task 3 交付：`/oauth/token` 授权码 + PKCE 换 JWT
+//! （[`token`]，本文件）与 auth_mw Bearer JWT 第五通道（auth.rs 消费
+//! [`verify_jwt`]）。
 //!
 //! 手写纪律（R-M8-2「手写不引依赖」/ R-M64-6 同源）：base64url（RFC
 //! 4648 §5 无 padding）与 JWT 签发/验签手写；HMAC 复用
@@ -41,8 +43,8 @@ const B64URL_ALPHABET: &[u8; 64] =
 /// base64url 编码（无 padding）：3 字节 → 4 字符组；尾部残组 2 字节 →
 /// 3 字符、1 字节 → 2 字符（残组低位补零位后截断，不补 `=`）。
 /// JWT 签发消费（sign_jwt 内联调用）；authorize 的 PKCE challenge
-/// 字符集校验走解码侧 [`b64url_decode`]。
-#[cfg_attr(not(test), allow(dead_code))] // Task 3 接线前测试消费（sign_jwt 同款豁免）
+/// 字符集校验走解码侧 [`b64url_decode`]；token 端点的 PKCE 重算比对
+/// （sha256 摘要 → 编码 → 恒时比较）同源消费。
 pub(crate) fn b64url_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
@@ -111,9 +113,7 @@ pub(crate) fn b64url_decode(s: &str) -> Option<Vec<u8>> {
 /// `b64url(header_json) + "." + b64url(claims_json) + "." +
 /// b64url(hmac_sha256(key, signing_input))`，其中 signing_input =
 /// `header_b64 + "." + claims_b64` 的 UTF-8 字节（JWS 签名输入是前两段
-/// 的 wire 形态，非解码重组）。Task 3 接线（AS `/oauth/token` 签发）——
-/// 接线前非测试构建免死代码告警。
-#[cfg_attr(not(test), allow(dead_code))] // Task 3 接线前测试消费
+/// 的 wire 形态，非解码重组）。生产消费：[`token`] 端点签发。
 pub(crate) fn sign_jwt(claims: &serde_json::Value, key: &[u8]) -> String {
     let header = serde_json::json!({"alg": "HS256", "typ": "JWT"});
     // Value 序列化不会失败（无非法 UTF-8/非字符串键面），unwrap 直取
@@ -138,8 +138,8 @@ pub(crate) fn sign_jwt(claims: &serde_json::Value, key: &[u8]) -> String {
 ///    exp 缺失/非 u64 → `None`（fail-closed：无期限的 token 不放行）；
 /// 6. 全过 → `Some(claims)`。
 ///
-/// Task 3 接线（auth_mw 第五通道）——接线前非测试构建免死代码告警。
-#[cfg_attr(not(test), allow(dead_code))] // Task 3 接线前测试消费
+/// 生产消费：auth_mw 第五通道（auth.rs，Bearer 三段 heuristic 命中后
+/// 验签注入身份）。
 pub(crate) fn verify_jwt(token: &str, key: &[u8], now_secs: u64) -> Option<serde_json::Value> {
     // 1. 恰三段
     let mut parts = token.split('.');
@@ -187,7 +187,7 @@ pub struct OAuthState {
     /// `AuthIdentities` 浅 Clone 共享 `Arc<Lingtai>` 与 bootstrap 表）。
     pub identities: Arc<crate::auth::AuthIdentities>,
     /// 授权码：一次性拿即删 + 60s TTL（HashMap 单锁内 remove-then-check，
-    /// spec §5；**消费归 Task 3** `/oauth/token`——T2 只入表发码）。
+    /// spec §5；消费面 = Task 3 [`token`] 端点）。
     pub codes: Mutex<HashMap<String, PendingCode>>,
     /// 测试时钟注入（0 = 系统时钟；沿 M69 tick 注入精神）。
     pub now: Arc<AtomicU64>,
@@ -205,6 +205,10 @@ pub struct PendingCode {
     /// 授权者身份级别（super claim 源，R-M73-4：JWT 跟随授权者——超管
     /// 授权的 client 得超管 JWT，普通用户授权得普通 JWT）。
     pub is_super: bool,
+    /// resource indicator（RFC 8707，authorize 表单透传——同意页隐藏域
+    /// 回传）：aud claim 源（R-M73-4「aud=resource 或 lingtai-mcp」）。
+    /// 空串归一 None（authorize 入表侧收口——aud 永不落空串）。
+    pub resource: Option<String>,
     /// 过期时刻（now + 60，epoch 秒）。
     pub exp: u64,
 }
@@ -703,6 +707,13 @@ pub(crate) async fn authorize_post(
                     .expect("校验序已保证 code_challenge 在场"),
                 sub: ctx.user.clone(),
                 is_super: ctx.is_super,
+                // resource 透传（同意页隐藏域回传值）；空串归一 None
+                //（aud 源不落空串）
+                resource: p
+                    .resource
+                    .as_deref()
+                    .filter(|r| !r.is_empty())
+                    .map(str::to_string),
                 exp: oa.now_secs() + CODE_TTL_SECS,
             };
             oa.codes
@@ -720,6 +731,119 @@ pub(crate) async fn authorize_post(
             "decision 无效（须 approve 或 deny）",
         ),
     }
+}
+
+// ---- POST /oauth/token：授权码 + PKCE 换 JWT（M73 Task 3） ----
+
+/// `POST /oauth/token` 请求参数（form-urlencoded，RFC 6749 §4.1.3 的
+/// authorization_code 形态）：缺键容缺省空串——空值由校验序收口（空
+/// code 查无此码、空 verifier 重算比对自然拒），不依赖表单必填位。
+#[derive(Deserialize, Default)]
+pub(crate) struct TokenRequest {
+    #[serde(default)]
+    grant_type: String,
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    code_verifier: String,
+    #[serde(default)]
+    client_id: String,
+    #[serde(default)]
+    redirect_uri: String,
+}
+
+/// token 端点错误响应（全 400 JSON `{"error": "<oauth 错误码>"}`）。
+/// 与 [`oauth_error`] 的中文文案域刻意分离：消费方是 MCP client 程序
+/// 而非浏览器用户，错误码走 RFC 6749 §5.2 标准值域
+/// （`invalid_grant` / `unsupported_grant_type` / `invalid_request`）。
+fn token_error(code: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": code })),
+    )
+        .into_response()
+}
+
+/// `POST /oauth/token`（form-urlencoded）：授权码一次性消费 + PKCE S256
+/// 重算比对 → 签发 JWT（super claim 跟随授权者，R-M73-4）。
+///
+/// 校验序（错误全 400 `invalid_grant`——**不存在/已用/过期/参数不符/
+/// PKCE 失败同码不区分错误细节**，防探测）：
+/// 1. `grant_type != "authorization_code"` → `unsupported_grant_type`；
+/// 2. **remove-then-check 单锁**：`codes` 锁内 `remove`（一次性拿即删
+///    ——并发重放第二发自然落 None）→ None 即 `invalid_grant`；
+///    Some(pc) 且 `pc.exp <= now` → `invalid_grant`（码已删，直接拒）；
+/// 3. `client_id`/`redirect_uri` 与发码时绑定值精确比对（防码挪用）；
+/// 4. PKCE：`b64url(sha256(code_verifier))` 与 `pc.challenge` **恒时
+///    比较**（复用 [`crate::auth::constant_time_eq`]——T1 审查确认的
+///    复用形态）；空 verifier 走比较自然拒；
+/// 5. 签发 claims `{iss, aud, sub, super, iat, exp, jti}`（issuer 同
+///    well-known 的 Host 推导——[`issuer_from_headers`] 单一权威）；
+/// 6. 200 `{access_token, token_type: "Bearer", expires_in: ttl}`。
+///
+/// **aud 校验裁定（递延记录）**：[`verify_jwt`] 验签面不校 aud（T1
+/// 形态保持）——本服务单 issuer 单 RS，跨 audience 攻击面不存在；aud
+/// claim 签发面带上（resource 或缺省 "lingtai-mcp"）备未来多 RS 形态。
+/// 多 audience 严格校验递延（届时 token 端点带 aud 白名单 + 验签比对）。
+pub(crate) async fn token(
+    State(st): State<Arc<crate::AppState>>,
+    headers: HeaderMap,
+    form: Result<Form<TokenRequest>, FormRejection>,
+) -> Response {
+    let Some(oa) = st.oauth.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // 表单畸形（非 form-urlencoded 等）→ invalid_request（标准码值域）
+    let Ok(Form(p)) = form else {
+        return token_error("invalid_request");
+    };
+    // 1. grant_type 白名单
+    if p.grant_type != "authorization_code" {
+        return token_error("unsupported_grant_type");
+    }
+    // 2. remove-then-check 单锁（一次性：锁内删除，None = 不存在/已用）
+    let Some(pc) = oa
+        .codes
+        .lock()
+        .expect("OAuthState.codes 锁中毒（进程内不应发生）")
+        .remove(&p.code)
+    else {
+        return token_error("invalid_grant");
+    };
+    if pc.exp <= oa.now_secs() {
+        return token_error("invalid_grant");
+    }
+    // 3. 发码绑定值精确比对
+    if pc.client_id != p.client_id || pc.redirect_uri != p.redirect_uri {
+        return token_error("invalid_grant");
+    }
+    // 4. PKCE S256：verifier 重算与 challenge 恒时比较（challenge 长度
+    //    43-128 公开，长度差折叠进累加器不损恒时纪律）
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(p.code_verifier.as_bytes());
+    if !crate::auth::constant_time_eq(b64url_encode(&digest).as_bytes(), pc.challenge.as_bytes()) {
+        return token_error("invalid_grant");
+    }
+    // 5. 签发（aud = resource 或缺省 lingtai-mcp；jti = ULID 26 字符）
+    let now = oa.now_secs();
+    let ttl = oa.cfg.token_ttl_secs;
+    let claims = serde_json::json!({
+        "iss": issuer_from_headers(&headers),
+        "aud": pc.resource.clone().unwrap_or_else(|| "lingtai-mcp".to_string()),
+        "sub": pc.sub,
+        "super": pc.is_super,
+        "iat": now,
+        "exp": now + ttl,
+        "jti": ulid::Ulid::new().to_string(),
+    });
+    let jwt = sign_jwt(&claims, oa.cfg.signing_key.as_bytes());
+    // 6. token 响应（RFC 6749 §5.1）
+    Json(serde_json::json!({
+        "access_token": jwt,
+        "token_type": "Bearer",
+        "expires_in": ttl,
+    }))
+    .into_response()
 }
 
 // ---- [auth.oauth] 配置段（M73 Task 1 配置面；validate_oauth 挂 effective_

@@ -1111,6 +1111,7 @@ pub fn build_router_with_identities(
                 axum::routing::get(oauth::well_known_rs),
             )
             .route("/oauth/register", axum::routing::post(oauth::register))
+            .route("/oauth/token", axum::routing::post(oauth::token))
             .route(
                 "/oauth/authorize",
                 axum::routing::get(oauth::authorize_get).post(oauth::authorize_post),
@@ -1137,7 +1138,16 @@ pub fn build_router_with_identities(
         .merge(ui::router())
         .merge(mcp_router);
     match identities {
-        Some(ids) => {
+        Some(mut ids) => {
+            // M73 Task 3：oauth 在场 → JWT 验签密钥随身份表走（**装配面
+            // 唯一填充点**——jwt_key 在场性 = oauth 在场性，auth_mw 第五
+            // 通道与 /mcp 无凭证挑战头同源消费该位）。run() 装配序里
+            // OAuthState 内嵌的身份表 clone 发生在本填充之前（不含
+            // jwt_key）——该副本只服务 authorize 登录态判别（resolve
+            // 面，无 JWT 语义），行为等价不受影响。
+            if let Some(oa) = st.oauth.as_ref() {
+                ids.jwt_key = Some(oa.cfg.signing_key.clone().into_bytes());
+            }
             // M54 Task 3（SEC-3）：cookie_secure 随身份表走（`run()` 装配，
             // 测试经 `with_cookie_secure` 同源注入）——/login 表单流经
             // [`auth::login_route`] 闭包捕获（表单 handler 状态面是
@@ -1415,8 +1425,9 @@ async fn effective_auth_identities(
             anyhow::bail!(
                 "[auth.oauth] 需要鉴权开启：OAuth 授权流以登录态为前提\
                  （authorize 判登录 → 同意页发码）。请配置 [server] auth_token\
-                 （bootstrap 超管，openssl rand -hex 32）或改用 LDAP 登录形态\
-                 后重启；不需要 OAuth 请删除 [auth.oauth] 段"
+                 （bootstrap 超管，openssl rand -hex 32；LDAP 表单登录〔[auth.ldap]〕\
+                 同样以该 token 在场为前提——可搭配使用供普通用户登录）后\
+                 重启；不需要 OAuth 请删除 [auth.oauth] 段"
             );
         }
         return Ok(None);
@@ -2091,7 +2102,7 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
         .map(|oauth_cfg| {
             tracing::info!(
                 token_ttl_secs = oauth_cfg.token_ttl_secs,
-                "oauth AS enabled (M73): well-known x2 + /oauth/register + /oauth/authorize mounted"
+                "oauth AS enabled (M73): well-known x2 + /oauth/register + /oauth/authorize + /oauth/token mounted"
             );
             Arc::new(oauth::OAuthState::new(
                 oauth_cfg.clone(),
