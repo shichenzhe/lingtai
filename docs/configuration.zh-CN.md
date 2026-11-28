@@ -160,6 +160,15 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `ingest.interval_secs` | 300 | 扫描间隔（钳 ≥1） |
 | `ingest.quiet_secs` | 120 | 会话静默判定（mtime 距今超过才算写完） |
 
+## 8b. Transcripts 保留策略（[transcripts]，M83）
+
+原始会话层保留策略——**硬默认启用**（R-M83-1 用户裁定；业界锚点：Claude Code 本地转录 `cleanupPeriodDays` 30 天默认/云端 30 天）。段缺失 = 缺省值生效而非关闭；`retention_days = 0` 是显式关闭。过期是 **tombstone 化而非物理删**：`content` 置空、`purged_at` 落清理时刻，行与元数据留驻（id/machine/project/session_id/agent/at/owner）——`lt:t:` 行 id 指针消费面回 `purged` 占位（200），不断链 404。两档豁免保活：**被引用**（active 记忆 `sources` 含指向该行的 `lt:t:` 行 id 指针；新代内容寻址指针清后落 changed→purged 降级路径，同样不断链）与 **dream 未提炼**（行 id 超该 owner 水位 `enc:o:<owner>`，或无水位）。调度器只在持调度角色跑，单轮批 ≤500（最老先清），首轮清理前 warn 存量预警（旧库命运可见；需要保留的原文先经 `lingtai export`/per-user export 导出），有清理轮落一条 `transcripts.purged` 事件。
+
+| 配置键 | 缺省 | 说明 |
+|---|---|---|
+| `transcripts.retention_days` | 30 | `at` 距今超过该天数即清理（两档豁免后）；**0 = 关闭**（回到旧的永续行为） |
+| `transcripts.interval_secs` | 3600 | 清理循环间隔（秒；钳 ≥60） |
+
 ## 9. 检索参数（[search] / [search.type_weights]）
 
 | 节.键 | 缺省 | 说明 |

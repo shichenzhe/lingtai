@@ -443,13 +443,24 @@ impl MemoryBackend for DirectBackend {
                 match owner {
                     Some(owner) => match resolve_pointer(&*self.lt.store, ptr, owner).await {
                         Ok(PointerResolution::Exact(row)) if row.owner == owner => {
-                            SourceEntry::exact(ptr, &row.content, false)
+                            // M83（R-M83-6）：tombstone 行 → purged 占位
+                            //（指针链有效、原文已清——与 missing 分层）
+                            if let Some(p) = &row.purged_at {
+                                SourceEntry::purged(ptr, p)
+                            } else {
+                                SourceEntry::exact(ptr, &row.content, false)
+                            }
                         }
                         Ok(PointerResolution::Changed {
                             current,
                             pointer_hash,
                         }) if current.owner == owner => {
-                            SourceEntry::changed(ptr, &current.content, false, pointer_hash)
+                            // M83：Changed 分支同样可能命中 tombstone 当前行
+                            if let Some(p) = &current.purged_at {
+                                SourceEntry::purged(ptr, p)
+                            } else {
+                                SourceEntry::changed(ptr, &current.content, false, pointer_hash)
+                            }
                         }
                         // 行级门拦截（他人 owner 行）：与解析无行同 note——
                         // 不区分不泄漏（越权 ≠ 不存在）

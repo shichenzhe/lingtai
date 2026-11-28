@@ -96,6 +96,10 @@ db（paradedb 镜像——PG 三件套自包含）+ neo4j（可选服务，--pro
 
 **形态 D——远程托管 MCP（OAuth 授权层，M73）**：把 `/mcp` 暴露给信任边界外的 MCP client（其他机器上的 agent 直连，而非经每机 `lingtai local` 网关）。叠在形态 B/C 之上——启用配方是三段配置齐备：`[server] auth_token`（前提——鉴权须开启；鉴权关闭 + `[auth.oauth]` 在场启动报错）、`[auth.ldap]`（表单登录——浏览器流完整支持面；bootstrap-token-only 部署无表单，但**换发流通路实测可用**〔联调 2026-11-28〕：浏览器打开授权 URL 时直接附 `&token=<bootstrap>` ——`?token=` 换发分支 302 剥 token 回 authorize + Set-Cookie，登录态即成；表单 UX 仍限 LDAP 形态）、`[auth.oauth]`（键表见 [configuration.md](configuration.md) §1b；整段缺席 = 全部 OAuth 面 404 零漂移）。MCP client 接入（Claude Code 直连形态）走 [architecture.md](architecture.md) §5 的七步流：client 发现（无凭证 /mcp → 401 挑战头 → protected-resource 元数据 → AS 元数据）→ 动态注册 → 浏览器授权（同意页）→ token → `Bearer <JWT>` 连 /mcp。**超管授权 = 超管权限 client**（同意页对管理员身份带警示横幅）——最小权限实践：为 MCP 用途建专用普通账号则 client 权限受限，且 M76 起其 /mcp 直连在工具层身份钳制下可用（scope 锁 `personal:<账号>`、capture owner 强制、行级门；[architecture.md](architecture.md) §5）——team/project 共享库作业仍走 local 网关 / REST（JWT 过 REST 完整 ACL 不受影响）。反代注意：`issuer` 从请求 **Host** 头推导——反代须透传 Host（不支持 `X-Forwarded-Host`；v1 请按真实 Host 配置反代）。**匿名注册限流边界**：`POST /oauth/register` 开放无认证（RFC 7591），且 M68 限流中间件对匿名流量空转（无 token 即无键）——公网暴露形态须在反代配 `limit_req` 收口注册面（灵台定位内网信任期，程序性匿名限流递延）。递延：无 refresh token——60min TTL 到期后 client 重走授权流（R-M73-8）。
 
+## 7a. Transcripts 保留运维（M83）
+
+原始会话层自动过期**默认启用**（`[transcripts] retention_days = 30`，R-M83-1；业界对齐——Claude Code 本地 `cleanupPeriodDays` 30/云端 30）。运维要点：① **需要活得比保留期长的内容**走 `lingtai export`/per-user export（逃生舱）——过期行留元数据与指针链占位但内容不可恢复；② 调度器首轮清理前会以 `warn` 打存量计数（旧库命运可见——先看日志再判断是否丢数据）；③ 两档豁免全自动（active `lt:t:` 引用、dream 未提炼行），无需运维介入；④ 要恢复旧的永续行为设 `retention_days = 0`（调度器完全不 spawn）；⑤ 清理可观测面 = `transcripts.purged` 事件（payload：purged/retention_days/batch）；⑥ M56 `full` 档抹除仍物理删 transcripts（含 tombstone 行）——两机制正交。
+
 ## 8. 待人工验收清单
 
 **待人工验收**（需真实环境；本清单为权威完整面，README 验收速览链接至此）：

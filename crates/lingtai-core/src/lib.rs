@@ -2830,6 +2830,7 @@ mod tests {
             session_id: "s-1".into(),
             agent: "claude-code".into(),
             content: "旧分支内容（已不存在于 transcripts 表——联动只按 old 记录构造查询键）".into(),
+            purged_at: None,
         };
         for i in 0..105 {
             let mut m = nm(&format!("失效面条目 {i:03}：内容各异"));
@@ -7838,6 +7839,32 @@ mod hybrid_tests {
         }
         async fn transcript_owners(&self) -> anyhow::Result<Vec<String>> {
             crate::backend::StoreBackend::transcript_owners(self.inner.as_ref()).await
+        }
+        async fn purge_expired_transcripts(
+            &self,
+            retention_days: u32,
+            batch: u32,
+            now_rfc3339: &str,
+        ) -> anyhow::Result<u64> {
+            crate::backend::StoreBackend::purge_expired_transcripts(
+                self.inner.as_ref(),
+                retention_days,
+                batch,
+                now_rfc3339,
+            )
+            .await
+        }
+        async fn count_expired_transcripts(
+            &self,
+            retention_days: u32,
+            now_rfc3339: &str,
+        ) -> anyhow::Result<u64> {
+            crate::backend::StoreBackend::count_expired_transcripts(
+                self.inner.as_ref(),
+                retention_days,
+                now_rfc3339,
+            )
+            .await
         }
         async fn export_user_data(
             &self,

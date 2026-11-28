@@ -325,6 +325,7 @@ mod tests {
             session_id: "s".into(),
             agent: "claude-code".into(),
             content: content.into(),
+            purged_at: None,
         }
     }
 

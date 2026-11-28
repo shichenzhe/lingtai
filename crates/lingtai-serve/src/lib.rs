@@ -24,6 +24,7 @@ pub mod login;
 pub mod oauth;
 pub mod purge;
 pub mod rate_limit;
+pub mod retention_sched;
 pub mod ui;
 pub mod webhook_sched;
 pub mod webhooks;
@@ -67,6 +68,36 @@ pub struct ServeConfig {
     /// 缺省 = 缺省值——订阅本身在 webhooks 表动态管理，此处只承载调度
     /// 参数，R-M64-2）。
     pub webhook: WebhookCfg,
+    /// transcripts 保留策略（`[transcripts]`，M83 spec 2026-11-28；整段
+    /// 可缺省 = 缺省值——**硬默认启用**，R-M83-1 用户裁定）。
+    pub transcripts: TranscriptsCfg,
+}
+
+/// transcripts 保留策略配置（`[transcripts]`，M83，spec 2026-11-28）：
+/// 原始会话层自动过期（tombstone 化——内容清、行留驻保 `lt:t:` 指针
+/// 链；两档豁免见 [`crate::retention_sched`]）。
+///
+/// **R-M83-1（硬默认）**：`retention_days` 缺省 30（业界锚点：Claude
+/// Code 本地转录 `cleanupPeriodDays` 30 天默认/云端 30 天；Codex
+/// Chronicle 帧 >6h；Copilot 记忆 90 天分层）——段缺失即生效，旧库升级
+/// 后首轮清理即清 30 天前存量（首轮前启动日志打存量预警；M56 export
+/// 是逃生舱）。`retention_days = 0` = 显式关闭（不 spawn 清理循环）。
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct TranscriptsCfg {
+    /// 保留天数（at 距今超此值且过两档豁免 → 清理）；0 = 关闭。
+    pub retention_days: u32,
+    /// 清理循环间隔（秒）；钳 ≥60（清理非紧急面，频次过高无收益）。
+    pub interval_secs: u64,
+}
+
+impl Default for TranscriptsCfg {
+    fn default() -> Self {
+        Self {
+            retention_days: 30,
+            interval_secs: 3600,
+        }
+    }
 }
 
 /// 增量采集配置（`[ingest]`，spec 2026-11-23 §7）：定时扫描各 Agent 的
@@ -2162,6 +2193,9 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
         // M64：webhook 投递调度器同块（订阅动态增删——恒 spawn，零订阅
         // tick 首查短路，R-M64-7）
         webhook_sched::spawn_webhook_scheduler(state.clone(), &cfg);
+        // M83：transcripts 保留清理调度器同块（retention_days=0 在
+        // spawn 内自短路；硬默认 30 天生效，R-M83-1）
+        retention_sched::spawn_retention_scheduler(state.clone(), &cfg.transcripts);
         // backup 循环同归本块：lt clone 只在跑调度器时发生（api 路径不
         // clone）——spawn 必须在 state 移入 build_router 之前，故从原
         // listener bind 之后上移至此。
@@ -2280,6 +2314,30 @@ mod tests {
 
     fn parse_cfg(toml: &str) -> ServeConfig {
         toml::from_str(toml).unwrap()
+    }
+
+    // ---- M83：[transcripts] 保留策略配置面 ----
+
+    /// （M83，R-M83-1 硬默认）段缺失 = 30 天生效（用户裁定——业界锚点
+    /// Claude Code cleanupPeriodDays 同款）；显式 0 = 关闭；interval 钳
+    /// 制在调度器（≥60）。
+    #[test]
+    fn transcripts_cfg_hard_default_and_overrides() {
+        let d = TranscriptsCfg::default();
+        assert_eq!(d.retention_days, 30, "缺省 30 天硬默认（R-M83-1）");
+        assert_eq!(d.interval_secs, 3600);
+        // 整段缺失 = 缺省值（serde(default)）
+        let c = parse_cfg("");
+        assert_eq!(c.transcripts, d);
+        // 显式关闭
+        let c = parse_cfg("[transcripts]\nretention_days = 0\n");
+        assert_eq!(c.transcripts.retention_days, 0);
+        // 显式覆盖
+        let c = parse_cfg("[transcripts]\nretention_days = 90\ninterval_secs = 120\n");
+        assert_eq!(
+            (c.transcripts.retention_days, c.transcripts.interval_secs),
+            (90, 120)
+        );
     }
 
     // ---- 配置面：backend 三态 + [storage.postgres] + [llm.embedding] dims ----

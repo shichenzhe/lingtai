@@ -1187,6 +1187,32 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     async fn transcript_owners(&self) -> anyhow::Result<Vec<String>> {
         lingtai_core::backend::StoreBackend::transcript_owners(self.inner.as_ref()).await
     }
+    async fn purge_expired_transcripts(
+        &self,
+        retention_days: u32,
+        batch: u32,
+        now_rfc3339: &str,
+    ) -> anyhow::Result<u64> {
+        lingtai_core::backend::StoreBackend::purge_expired_transcripts(
+            self.inner.as_ref(),
+            retention_days,
+            batch,
+            now_rfc3339,
+        )
+        .await
+    }
+    async fn count_expired_transcripts(
+        &self,
+        retention_days: u32,
+        now_rfc3339: &str,
+    ) -> anyhow::Result<u64> {
+        lingtai_core::backend::StoreBackend::count_expired_transcripts(
+            self.inner.as_ref(),
+            retention_days,
+            now_rfc3339,
+        )
+        .await
+    }
     async fn export_user_data(
         &self,
         username: &str,

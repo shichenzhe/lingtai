@@ -160,6 +160,15 @@ Scheduling parameters only — the subscription list itself lives in the `webhoo
 | `ingest.interval_secs` | 300 | Scan interval (clamped ≥1) |
 | `ingest.quiet_secs` | 120 | Session quiet-period determination (mtime must be this far in the past before a session counts as finished writing) |
 
+## 8b. Transcripts retention ([transcripts], M83)
+
+Raw-session retention policy — **on by default** (R-M83-1, user ruling; industry anchor: Claude Code local transcripts `cleanupPeriodDays` 30-day default, Anthropic cloud 30 days). An absent section means the defaults, not off; `retention_days = 0` is the explicit off. Expiry is **tombstone, not delete**: `content` is blanked and `purged_at` stamped, the row and its metadata stay (id/machine/project/session_id/agent/at/owner) — `lt:t:` row-id pointers resolve to a `purged` placeholder (200), never a broken 404. Two exemptions keep rows alive: **referenced** (an active memory's `sources` carries an `lt:t:` pointer naming the row id — content-addressed second-generation pointers degrade to the changed→purged path instead) and **not-yet-encoded** (row id beyond the owner's dream watermark `enc:o:<owner>`, or no watermark at all). The scheduler runs only on scheduler-holding roles, batches ≤500 rows per tick (oldest first), warns with the pending count before the first cleanup (legacy-library visibility; `lingtai export`/per-user export is the escape hatch for content you need to keep), and appends one `transcripts.purged` event per productive round.
+
+| Section.key | Default | Description |
+|---|---|---|
+| `transcripts.retention_days` | 30 | Days of `at` age past which a row is purged (both exemptions applied); **0 = off** (the old keep-forever behavior) |
+| `transcripts.interval_secs` | 3600 | Cleanup loop interval (clamped ≥60) |
+
 ## 9. Retrieval parameters ([search] / [search.type_weights])
 
 | Section.key | Default | Description |

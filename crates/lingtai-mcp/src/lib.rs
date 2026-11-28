@@ -379,6 +379,31 @@ impl SourceEntry {
         }
     }
 
+    /// M83（R-M83-6）tombstone 占位构造：行在场但内容已过保留期清理
+    /// （status=purged，`lt:t:` 指针链不断——与 missing 的行不在库语义
+    /// 分层）；note 说明清理时刻语义。direct 面专用（REST 面在
+    /// TranscriptDto::of_row 收口同口径）。
+    pub(crate) fn purged(pointer: &str, purged_at: &str) -> Self {
+        Self {
+            kind: "transcript".to_string(),
+            pointer: pointer.to_string(),
+            status: "purged".to_string(),
+            content: None,
+            truncated: Some(false),
+            pointer_hash: None,
+            note: Some(format!(
+                "会话内容已过保留期自动清理（清理时刻 {purged_at}）；\
+                 行元数据保留、指针链有效，原文不可回溯——\
+                 与 missing（行不在库）语义不同"
+            )),
+            id: None,
+            type_: None,
+            title: None,
+            excerpt: None,
+            error: None,
+        }
+    }
+
     /// kind="memory"（记忆指针族——`lt:e:`/`lt:promote:`/`lt:generalize:`，
     /// M44 起三前缀）命中构造：入参为原件行 DTO（direct 面
     /// `get_memory` / REST 面 `GET /api/memories/{id}` 的应答行——两形态

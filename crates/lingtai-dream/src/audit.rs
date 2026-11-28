@@ -134,7 +134,7 @@ pub async fn audit_pass(
         // sources 里的首个 transcript 指针 → 原文；指针缺失/查无原文 → 跳过
         // （M14 起两代指针分径 + M18 起 owner 反解，见 [`resolve_transcript`]）
         let t = match resolve_transcript(&lt, m, default_user).await? {
-            Resolved::Row(t) => t,
+            Resolved::Row(t) => *t,
             Resolved::NonPersonalScope => {
                 tracing::debug!(memory_id = %m.id,
                     "dream audit: non-personal scope behind lt:t pointer; skip");
@@ -415,8 +415,10 @@ pub(crate) fn owner_of_scope(m: &Memory, default_user: &str) -> Option<String> {
 /// 抽中记忆的对照原文解析结果（[`resolve_transcript`] 的三态：区分
 /// "非 personal scope 的跳过"与"查无原文的跳过"，R-M18-5 计数分桶）。
 enum Resolved {
-    /// 对照原文（新格式路径：原文逐字节在场）
-    Row(TranscriptRecord),
+    /// 对照原文（新格式路径：原文逐字节在场）。M83 起 Box 化——
+    /// TranscriptRecord 加 `purged_at` 后超 clippy large_enum_variant
+    /// 阈值（另两变体零载荷，按最大变体分配浪费）。
+    Row(Box<TranscriptRecord>),
     /// 非 personal scope 的新格式指针——无从归属捕获者（skipped_non_personal）
     NonPersonalScope,
     /// 查无原文/哈希不等/无指针/畸形（skipped_no_transcript）
@@ -459,14 +461,18 @@ async fn resolve_transcript(
         // 哈希门控：原文逐字节在场才可对照（内容寻址 = 原文身份证明）
         return Ok(row
             .filter(|r| content_hash16(&r.content) == hash)
-            .map_or(Resolved::NoTranscript, Resolved::Row));
+            .map_or(Resolved::NoTranscript, |r| Resolved::Row(Box::new(r))));
     }
     match transcript_id_of(&m.sources) {
         Some(id) => Ok(lt
             .store
             .get_transcript(&id)
             .await?
-            .map_or(Resolved::NoTranscript, Resolved::Row)),
+            // M83 快审修复：tombstone 行（content 已置空）不作对照原文
+            // ——与新格式哈希门同向降级 NoTranscript（拿空串送 LLM 会产
+            // 伪矛盾/误挂 human review；purged 行只作占位读面，audit 跳过）。
+            .filter(|r| r.purged_at.is_none())
+            .map_or(Resolved::NoTranscript, |r| Resolved::Row(Box::new(r)))),
         None => Ok(Resolved::NoTranscript),
     }
 }
@@ -667,6 +673,7 @@ mod tests {
             session_id: "s".into(),
             agent: "claude-code".into(),
             content: "c".into(),
+            purged_at: None,
         };
         let mut m = mem_with_sources(&[]);
         m.sources = vec![format!(
