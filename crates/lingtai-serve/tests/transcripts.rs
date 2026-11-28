@@ -949,7 +949,11 @@ async fn capture_with_at_persists_event_time() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    let rows = lt.store.unprocessed_transcripts(None, 10).await.unwrap();
+    let rows = lt
+        .store
+        .unprocessed_transcripts(None, 10, false)
+        .await
+        .unwrap();
     assert_eq!(rows.len(), 1, "capture 落一行");
     assert_eq!(rows[0].session_id, "s-wire");
     assert_eq!(
@@ -980,7 +984,11 @@ async fn capture_with_malformed_at_is_rejected_400() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let rows = lt.store.unprocessed_transcripts(None, 10).await.unwrap();
+    let rows = lt
+        .store
+        .unprocessed_transcripts(None, 10, false)
+        .await
+        .unwrap();
     assert!(rows.is_empty(), "拒绝路径零写入：{rows:?}");
 }
 
@@ -1030,7 +1038,11 @@ async fn capture_untrusted_param_echoes_and_gates() {
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 
     // encode 门：untrusted 行不进扫描窗，可信行照常
-    let un = lt.store.unprocessed_transcripts(None, 10).await.unwrap();
+    let un = lt
+        .store
+        .unprocessed_transcripts(None, 10, false)
+        .await
+        .unwrap();
     assert_eq!(un.len(), 1, "门只回可信行");
     assert_eq!(un[0].session_id, "s-ok");
 

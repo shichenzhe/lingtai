@@ -1203,11 +1203,13 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         &self,
         after_id: Option<&str>,
         limit: u32,
+        include_untrusted: bool,
     ) -> anyhow::Result<Vec<lingtai_core::model::TranscriptRecord>> {
         lingtai_core::backend::StoreBackend::unprocessed_transcripts(
             self.inner.as_ref(),
             after_id,
             limit,
+            include_untrusted,
         )
         .await
     }

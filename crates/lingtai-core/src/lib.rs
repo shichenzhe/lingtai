@@ -3377,7 +3377,7 @@ mod tests {
         }
         assert!(
             lt.store
-                .unprocessed_transcripts(None, 10)
+                .unprocessed_transcripts(None, 10, false)
                 .await
                 .unwrap()
                 .is_empty(),
@@ -3478,7 +3478,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(up2.record.at, "2026-11-16T00:00:00.000000000Z");
-        let rows = lt.store.unprocessed_transcripts(None, 10).await.unwrap();
+        let rows = lt
+            .store
+            .unprocessed_transcripts(None, 10, false)
+            .await
+            .unwrap();
         assert_eq!(rows.len(), 1, "同 (owner,machine,session) upsert 只留一行");
         assert_eq!(rows[0].at, up2.record.at);
 
@@ -3491,7 +3495,11 @@ mod tests {
             err.to_string().to_lowercase().contains("at"),
             "错误消息应点名 at：{err:#}"
         );
-        let rows = lt.store.unprocessed_transcripts(None, 10).await.unwrap();
+        let rows = lt
+            .store
+            .unprocessed_transcripts(None, 10, false)
+            .await
+            .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].at, up2.record.at, "拒绝路径不写库");
     }
@@ -8395,11 +8403,13 @@ mod hybrid_tests {
             &self,
             after_id: Option<&str>,
             limit: u32,
+            include_untrusted: bool,
         ) -> anyhow::Result<Vec<TranscriptRecord>> {
             crate::backend::StoreBackend::unprocessed_transcripts(
                 self.inner.as_ref(),
                 after_id,
                 limit,
+                include_untrusted,
             )
             .await
         }

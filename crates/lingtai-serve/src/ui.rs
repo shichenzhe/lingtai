@@ -2718,7 +2718,12 @@ async fn export_download(
         Err(e) => return crate::api::error_response(e),
     };
     let transcripts = if with_t0 {
-        match st.lt.store.unprocessed_transcripts(None, u32::MAX).await {
+        match st
+            .lt
+            .store
+            .unprocessed_transcripts(None, u32::MAX, true)
+            .await
+        {
             Ok(t) => t,
             Err(e) => return crate::api::error_response(e),
         }

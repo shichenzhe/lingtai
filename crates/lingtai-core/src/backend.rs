@@ -1569,13 +1569,17 @@ pub trait StoreBackend: Send + Sync {
     /// `limit` 条；`after_id` 为 None 时从头扫。**M18（R-M18-3）：全局
     /// 扫描跨 owner**——owner 过滤在 dream 侧（encode 逐 owner 处理），
     /// 本口签名不动（避免 backend 面膨胀）。**M86（A6）：untrusted 行
-    /// SQL 下推排除**（`untrusted = 0` / `NOT untrusted`——不可信会话
-    /// 不进提炼，隔离在源头；读面不受影响）。排除后空窗 = 水位不动
-    /// （encode_owner 两推进分支都不触发）。
+    /// 按 `include_untrusted` 分流**——encode 门传 `false`（`untrusted = 0`
+    /// / `NOT untrusted` SQL 下推，不可信会话不进提炼，隔离在源头）；导出
+    /// 逃生舱两口传 `true`（全量扫表语义——**M86 Minor-1 清偿**：untrusted
+    /// 隔离的是提炼不是删除，export_transcripts/UI with_t0 与 GDPR 面同口径
+    /// 含 untrusted 行）。排除后空窗 = 水位不动（encode_owner 两推进分支
+    /// 都不触发）。
     async fn unprocessed_transcripts(
         &self,
         after_id: Option<&str>,
         limit: u32,
+        include_untrusted: bool,
     ) -> anyhow::Result<Vec<TranscriptRecord>>;
 
     /// （M18，R-M18-3）transcripts 表的 DISTINCT owner 集，按 owner 字典序

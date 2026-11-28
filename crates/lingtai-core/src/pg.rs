@@ -2936,14 +2936,21 @@ impl StoreBackend for PgStore {
         &self,
         after_id: Option<&str>,
         limit: u32,
+        include_untrusted: bool,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
-        let rows = sqlx::query(
+        // M86 Minor-1：untrusted 谓词按调用面分流（encode false / 导出 true）
+        let untrusted_pred = if include_untrusted {
+            ""
+        } else {
+            " AND NOT untrusted"
+        };
+        let rows = sqlx::query(&format!(
             "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
              untrusted
              FROM transcripts
-             WHERE ($1::text IS NULL OR id > $1::text) AND purged_at IS NULL AND NOT untrusted
+             WHERE ($1::text IS NULL OR id > $1::text) AND purged_at IS NULL{untrusted_pred}
              ORDER BY id ASC LIMIT $2",
-        )
+        ))
         .bind(after_id.map(str::to_string))
         .bind(limit as i64)
         .fetch_all(&self.pool)
@@ -7759,7 +7766,7 @@ mod dual_tests {
             assert_eq!(t1.id.len(), 26, "[{name}]");
             assert_ne!(t1.id, t2.id, "[{name}] 重传应生成新 ULID");
             let count = b
-                .unprocessed_transcripts(None, u32::MAX)
+                .unprocessed_transcripts(None, u32::MAX, false)
                 .await
                 .unwrap()
                 .len();
@@ -7780,7 +7787,7 @@ mod dual_tests {
             b.upsert_transcript(&nt("s1", "a")).await.unwrap();
             b.upsert_transcript(&nt("s2", "b")).await.unwrap();
             let count = b
-                .unprocessed_transcripts(None, u32::MAX)
+                .unprocessed_transcripts(None, u32::MAX, false)
                 .await
                 .unwrap()
                 .len();
@@ -7868,7 +7875,7 @@ mod dual_tests {
                     .untrusted,
                 "[{name}] 读面回 true 位"
             );
-            let un = b.unprocessed_transcripts(None, 10).await.unwrap();
+            let un = b.unprocessed_transcripts(None, 10, false).await.unwrap();
             assert!(
                 un.iter().all(|t| !t.untrusted),
                 "[{name}] 门排除 untrusted 行"
@@ -8017,7 +8024,7 @@ mod dual_tests {
                 .await
                 .unwrap();
             let count = b
-                .unprocessed_transcripts(None, u32::MAX)
+                .unprocessed_transcripts(None, u32::MAX, false)
                 .await
                 .unwrap()
                 .len();
@@ -8034,7 +8041,7 @@ mod dual_tests {
                 .await
                 .unwrap();
             let count = b
-                .unprocessed_transcripts(None, u32::MAX)
+                .unprocessed_transcripts(None, u32::MAX, false)
                 .await
                 .unwrap()
                 .len();
@@ -8398,7 +8405,7 @@ mod dual_tests {
         let listed = b.list_transcripts(&f, 10, 0).await.unwrap();
         assert_eq!(listed.len(), 4);
         // unprocessed 排除 purged
-        let un = b.unprocessed_transcripts(None, 100).await.unwrap();
+        let un = b.unprocessed_transcripts(None, 100, false).await.unwrap();
         assert!(un.iter().all(|t| t.id != ids[0]));
     }
 
@@ -8420,26 +8427,32 @@ mod dual_tests {
             }
             let sids: Vec<&str> = ids.iter().map(String::as_str).collect();
 
-            let all = b.unprocessed_transcripts(None, 10).await.unwrap();
+            let all = b.unprocessed_transcripts(None, 10, false).await.unwrap();
             assert_eq!(
                 all.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
                 sids,
                 "[{name}] ULID 字典序 = 时间序"
             );
 
-            let rest = b.unprocessed_transcripts(Some(sids[0]), 10).await.unwrap();
+            let rest = b
+                .unprocessed_transcripts(Some(sids[0]), 10, false)
+                .await
+                .unwrap();
             assert_eq!(
                 rest.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
                 &sids[1..],
                 "[{name}] 水位 = 第一条 → 剩余两条"
             );
 
-            let one = b.unprocessed_transcripts(Some(sids[0]), 1).await.unwrap();
+            let one = b
+                .unprocessed_transcripts(Some(sids[0]), 1, false)
+                .await
+                .unwrap();
             assert_eq!(one.len(), 1, "[{name}] limit 生效");
             assert_eq!(one[0].id, sids[1], "[{name}]");
 
             assert!(
-                b.unprocessed_transcripts(Some(sids[2]), 10)
+                b.unprocessed_transcripts(Some(sids[2]), 10, false)
                     .await
                     .unwrap()
                     .is_empty(),
@@ -17619,7 +17632,7 @@ mod dual_tests {
             .unwrap();
         assert_eq!(max_ver, 22, "版本账推进 v22");
         // 存量行 FALSE（零回填）+ 门不误排（旧行照常进扫描窗）
-        let un = s2.unprocessed_transcripts(None, 10).await.unwrap();
+        let un = s2.unprocessed_transcripts(None, 10, false).await.unwrap();
         assert_eq!(un.len(), 1, "旧行不进排除面（零漂移）");
         assert!(!un[0].untrusted);
         // conflicts 表在场 + CHECK 枚举兜库级（合法行落表 / 非法 kind 拒收）
@@ -17686,7 +17699,7 @@ mod dual_tests {
             .unwrap();
         assert_eq!(max_ver, 22, "自愈不动版本账");
         // 行数据不动（存量行 FALSE）+ 门/读面照常
-        let un = s2.unprocessed_transcripts(None, 10).await.unwrap();
+        let un = s2.unprocessed_transcripts(None, 10, false).await.unwrap();
         assert_eq!(un.len(), 1);
         assert!(!un[0].untrusted, "自愈不触行数据");
         let conflicts: Option<String> = sqlx::query("SELECT to_regclass('conflicts')::text")

@@ -116,8 +116,10 @@ pub async fn export_user(
 /// opt-in 导出全部 transcripts（T0 原文）到 `out/transcripts/<owner>/<id>.md`，
 /// 返回实际写出的行数（被 owner 路径防御跳过的行不计）。
 ///
-/// - 全量扫表（`unprocessed_transcripts(None, u32::MAX)`——该口无状态过滤，
-///   `after_id = None` 即全表按 id/ULID 时间序；导出与 dream 水位无关）。
+/// - 全量扫表（`unprocessed_transcripts(None, u32::MAX, true)`——该口无
+///   状态过滤〔含 untrusted 行，M86 Minor-1 清偿：隔离的是提炼不是删除，
+///   与 GDPR 导出面同口径〕，`after_id = None` 即全表按 id/ULID 时间序；
+///   导出与 dream 水位无关）。
 /// - owner 防御同 [`scope_dir`] 口径：空、含 `/` 或 `\` → 跳过并 warn
 ///   （防越出导出根；transcripts 行的 owner 来自捕获侧 token 解析，正常
 ///   形态是身份字符串）。
@@ -130,7 +132,7 @@ pub async fn export_transcripts(
     out: &Path,
     max_chars: usize,
 ) -> Result<u64> {
-    let rows = store.unprocessed_transcripts(None, u32::MAX).await?;
+    let rows = store.unprocessed_transcripts(None, u32::MAX, true).await?;
     let mut written: u64 = 0;
     for t in &rows {
         let Some(owner_dir) = transcript_owner_dir(&t.owner) else {
@@ -246,6 +248,46 @@ pub fn memory_md(m: &Memory) -> String {
 mod tests {
     use crate::Lingtai;
     use crate::model::{MemoryStatus, MemoryType, NewMemory};
+
+    /// M86 Minor-1 清偿：export_transcripts 含 untrusted 行（全量导出语义——
+    /// 「隔离的是提炼不是删除」，导出逃生舱与 GDPR 面同口径；encode 门仍滤）。
+    #[tokio::test]
+    async fn export_transcripts_includes_untrusted_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
+        for (sid, untrusted, content) in [
+            ("s-trusted", false, "可信会话"),
+            ("s-untrusted", true, "不可信会话"),
+        ] {
+            crate::backend::StoreBackend::upsert_transcript(
+                &store,
+                &crate::model::NewTranscript {
+                    owner: "default".into(),
+                    machine: "m1".into(),
+                    project: "p1".into(),
+                    session_id: sid.into(),
+                    agent: "claude".into(),
+                    content: content.into(),
+                    untrusted,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let out = tempfile::tempdir().unwrap();
+        let n = super::export_transcripts(&store, out.path(), 0)
+            .await
+            .unwrap();
+        assert_eq!(n, 2, "导出须含 untrusted 行（全量扫表语义）");
+        let bodies: Vec<String> = std::fs::read_dir(out.path().join("transcripts/default"))
+            .unwrap()
+            .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap_or_default())
+            .collect();
+        assert!(
+            bodies.iter().any(|b| b.contains("不可信会话")),
+            "untrusted 行内容须落导出（按 id 命名的文件群）"
+        );
+    }
 
     /// transcripts 导出缺省不进 export_all：现有树无 transcripts 目录（零漂移锁定）。
     #[tokio::test]

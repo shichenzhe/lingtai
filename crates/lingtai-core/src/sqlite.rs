@@ -2102,15 +2102,22 @@ impl SqliteStore {
         &self,
         after_id: Option<&str>,
         limit: u32,
+        include_untrusted: bool,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let conn = self.inner.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        // M86 Minor-1：untrusted 谓词按调用面分流（encode false / 导出 true）
+        let untrusted_pred = if include_untrusted {
+            ""
+        } else {
+            " AND untrusted = 0"
+        };
+        let mut stmt = conn.prepare(&format!(
             "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
              untrusted
              FROM transcripts
-             WHERE (?1 IS NULL OR id > ?1) AND purged_at IS NULL AND untrusted = 0
+             WHERE (?1 IS NULL OR id > ?1) AND purged_at IS NULL{untrusted_pred}
              ORDER BY id ASC LIMIT ?2",
-        )?;
+        ))?;
         let rows = stmt.query_map(params![after_id, limit], row_to_transcript)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -5413,10 +5420,14 @@ impl StoreBackend for SqliteStore {
         &self,
         after_id: Option<&str>,
         limit: u32,
+        include_untrusted: bool,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let store = self.clone();
         let after_id = after_id.map(str::to_string);
-        on_blocking_pool(move || store.unprocessed_transcripts(after_id.as_deref(), limit)).await
+        on_blocking_pool(move || {
+            store.unprocessed_transcripts(after_id.as_deref(), limit, include_untrusted)
+        })
+        .await
     }
 
     async fn transcript_owners(&self) -> anyhow::Result<Vec<String>> {
@@ -6807,7 +6818,7 @@ mod tests {
         .unwrap();
         drop(conn);
         // 升级后行为零漂移：旧行读面照常（untrusted=false）
-        let rows = s2.unprocessed_transcripts(None, 10).unwrap();
+        let rows = s2.unprocessed_transcripts(None, 10, false).unwrap();
         assert_eq!(rows.len(), 1, "旧行不进排除面（零漂移）");
         assert!(!rows[0].untrusted);
     }
@@ -6864,7 +6875,7 @@ mod tests {
         let t_ext = s.upsert_transcript(&ext).unwrap();
         let t_ok = s.upsert_transcript(&ok).unwrap();
         // encode 门：untrusted 行不进扫描窗
-        let un = s.unprocessed_transcripts(None, 10).unwrap();
+        let un = s.unprocessed_transcripts(None, 10, false).unwrap();
         assert_eq!(
             un.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
             vec![t_ok.id.as_str()],
@@ -8256,7 +8267,7 @@ mod tests {
         );
 
         // unprocessed 排除 purged（dream 不再提炼过期行，R-M83-7）
-        let un = s.unprocessed_transcripts(None, 100).unwrap();
+        let un = s.unprocessed_transcripts(None, 100, false).unwrap();
         assert!(
             un.iter().all(|t| t.id != r_normal.id),
             "purged 行不得再入 encode 候选"
@@ -10078,7 +10089,7 @@ mod tests {
         let sids: Vec<&str> = ids.iter().map(String::as_str).collect();
 
         // 无水位：全量，按 id 升序
-        let all = s.unprocessed_transcripts(None, 10).unwrap();
+        let all = s.unprocessed_transcripts(None, 10, false).unwrap();
         assert_eq!(
             all.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
             sids,
@@ -10086,20 +10097,20 @@ mod tests {
         );
 
         // 水位 = 第一条 → 剩余两条
-        let rest = s.unprocessed_transcripts(Some(sids[0]), 10).unwrap();
+        let rest = s.unprocessed_transcripts(Some(sids[0]), 10, false).unwrap();
         assert_eq!(
             rest.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
             &sids[1..]
         );
 
         // limit 生效
-        let one = s.unprocessed_transcripts(Some(sids[0]), 1).unwrap();
+        let one = s.unprocessed_transcripts(Some(sids[0]), 1, false).unwrap();
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].id, sids[1]);
 
         // 水位 = 最后一条 → 空
         assert!(
-            s.unprocessed_transcripts(Some(sids[2]), 10)
+            s.unprocessed_transcripts(Some(sids[2]), 10, false)
                 .unwrap()
                 .is_empty()
         );

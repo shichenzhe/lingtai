@@ -387,7 +387,7 @@ async fn encode_owner(
     // 全局扫描（M3-1 起 store 经 async trait，阻塞池在实现内部）
     let transcripts = lt
         .store
-        .unprocessed_transcripts(wm.as_deref(), limit)
+        .unprocessed_transcripts(wm.as_deref(), limit, false)
         .await?;
     // R-M18-3：全局扫描跨 owner——只取本人行；跨 owner 行不处理，其行 id
     // 也不得推高本人水位（推进规则见函数尾）
