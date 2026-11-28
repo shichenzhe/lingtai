@@ -162,6 +162,9 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                 match lingtai_dream::encode_pass(
                     Arc::clone(&lt),
                     chat,
+                    // M82 T2 机械适配：audit 钩子暂传同一 chat（Task 3 换
+                    // 独立小模型客户端位）
+                    chat,
                     &default_user,
                     ENCODE_BATCH,
                     redact,
