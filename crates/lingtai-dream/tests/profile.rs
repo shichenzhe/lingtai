@@ -125,6 +125,8 @@ async fn profile_rows(lt: &Lingtai) -> Vec<Memory> {
             Some(std::slice::from_ref(&MemoryType::User)),
             None,
             None,
+            None,
+            None,
             100,
             0,
         )
@@ -184,7 +186,7 @@ fn profile_event_payloads(data_dir: &std::path::Path) -> Vec<serde_json::Value> 
 async fn team_profile_rows(lt: &Lingtai, team: &str) -> Vec<Memory> {
     let source = profile_source(team);
     lt.store
-        .list_memories(None, None, Some(&[team.to_string()][..]), 10, 0)
+        .list_memories(None, None, Some(&[team.to_string()][..]), None, None, 10, 0)
         .await
         .unwrap()
         .into_iter()
@@ -651,6 +653,8 @@ async fn profile_dual_owner_each_distills_own_library() {
             None,
             None,
             Some(&["personal:default".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -669,7 +673,15 @@ async fn profile_dual_owner_each_distills_own_library() {
     assert_eq!(default_rows[0].status, MemoryStatus::Active);
     let bob_rows = lt
         .store
-        .list_memories(None, None, Some(&["personal:bob".to_string()][..]), 10, 0)
+        .list_memories(
+            None,
+            None,
+            Some(&["personal:bob".to_string()][..]),
+            None,
+            None,
+            10,
+            0,
+        )
         .await
         .unwrap()
         .into_iter()
@@ -681,7 +693,15 @@ async fn profile_dual_owner_each_distills_own_library() {
     assert_eq!(bob_rows[0].status, MemoryStatus::Active);
     assert_eq!(
         lt.store
-            .list_memories(None, None, Some(&["team:proj".to_string()][..]), 10, 0)
+            .list_memories(
+                None,
+                None,
+                Some(&["team:proj".to_string()][..]),
+                None,
+                None,
+                10,
+                0
+            )
             .await
             .unwrap()
             .into_iter()
@@ -798,7 +818,15 @@ async fn profile_legacy_pf_watermark_migrates_for_default_owner_only() {
     // hjx 库不得产画像（静默轮）；bob 库一件
     assert!(
         lt.store
-            .list_memories(None, None, Some(&["personal:hjx".to_string()][..]), 10, 0)
+            .list_memories(
+                None,
+                None,
+                Some(&["personal:hjx".to_string()][..]),
+                None,
+                None,
+                10,
+                0
+            )
             .await
             .unwrap()
             .into_iter()
@@ -809,7 +837,15 @@ async fn profile_legacy_pf_watermark_migrates_for_default_owner_only() {
     );
     assert_eq!(
         lt.store
-            .list_memories(None, None, Some(&["personal:bob".to_string()][..]), 10, 0)
+            .list_memories(
+                None,
+                None,
+                Some(&["personal:bob".to_string()][..]),
+                None,
+                None,
+                10,
+                0
+            )
             .await
             .unwrap()
             .into_iter()
@@ -945,7 +981,7 @@ async fn profile_no_team_memories_leaves_personal_path_untouched() {
     // 无任何 team 形态画像件
     assert_eq!(
         lt.store
-            .list_memories(None, None, None, 100, 0)
+            .list_memories(None, None, None, None, None, 100, 0)
             .await
             .unwrap()
             .into_iter()
@@ -1056,7 +1092,15 @@ async fn profile_team_input_excludes_derived_and_personal_libraries() {
     // carol 自轮画像落本人库（personal 路径不受 team 扩展扰动）
     assert_eq!(
         lt.store
-            .list_memories(None, None, Some(&["personal:carol".to_string()][..]), 10, 0)
+            .list_memories(
+                None,
+                None,
+                Some(&["personal:carol".to_string()][..]),
+                None,
+                None,
+                10,
+                0
+            )
             .await
             .unwrap()
             .into_iter()
@@ -1143,7 +1187,15 @@ async fn profile_team_subscopes_aggregate_into_team_owner() {
     assert_eq!(rows[0].sources, vec![profile_source("team:eng")]);
     assert_eq!(
         lt.store
-            .list_memories(None, None, Some(&["team:eng:proj".to_string()][..]), 10, 0)
+            .list_memories(
+                None,
+                None,
+                Some(&["team:eng:proj".to_string()][..]),
+                None,
+                None,
+                10,
+                0
+            )
             .await
             .unwrap()
             .into_iter()

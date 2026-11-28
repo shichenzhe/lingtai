@@ -352,6 +352,13 @@ struct SearchQuery {
     q: String,
     r#type: Option<String>,
     scope: Option<String>,
+    /// M86 A7：`not_type`/`not_scope` NOT 排除（REST-only——MCP wire
+    /// 冻结，沿 explain/since 先例）——与 type/scope 对称的多值逗号段
+    ///（复用 [`split_multi_param`] 全规则：空段 400 / >64 段 400 /
+    /// scope 纯星段沿正面规则）；语义 `NOT (匹配任一排除值)`，与正面
+    /// 过滤跨字段 AND。
+    not_type: Option<String>,
+    not_scope: Option<String>,
     limit: Option<usize>,
     /// M11（R-M11-3）：`?explain=1`（或 `true`）附每条命中的分路贡献分解
     /// （REST-only 可选参——MCP wire 零变化；无参数响应形状零变化）。
@@ -506,6 +513,43 @@ async fn search(
         }
         Err(resp) => return *resp,
     };
+    // M86 A7：not_type 多值——与 type 对称（空段/超段 400、逐段枚举
+    // 解析任一段非法 400）；None = 不排除。
+    let not_type_list: Option<Vec<MemoryType>> =
+        match split_multi_param(p.not_type.as_deref(), "not_type") {
+            Ok(None) => None,
+            Ok(Some(segs)) => {
+                let mut out = Vec::with_capacity(segs.len());
+                for seg in &segs {
+                    match MemoryType::from_str(seg) {
+                        Ok(t) => out.push(t),
+                        Err(e) => return error_response(anyhow::Error::new(e)),
+                    }
+                }
+                Some(out)
+            }
+            Err(resp) => return *resp,
+        };
+    // M86 A7：not_scope 多段——段语法与正面 scope 完全一致（逐段
+    // [`ScopeSel::parse`]，尾星前缀 / 纯星段 400 沿正面规则）。**不进
+    // ACL 判定**（scope_bases 只吃正面 scope 段）：排除只收窄结果集，
+    // 不引入新的检索锚——无 scope= 参数时普通用户的行级可见谓词
+    // （scope_view，M10-TA2）照常叠加，排除面无越权通道。
+    let not_scope_segs: Option<Vec<ScopeSel>> =
+        match split_multi_param(p.not_scope.as_deref(), "not_scope") {
+            Ok(None) => None,
+            Ok(Some(segs)) => {
+                let mut out = Vec::with_capacity(segs.len());
+                for seg in &segs {
+                    match ScopeSel::parse(seg) {
+                        Ok(sel) => out.push(sel),
+                        Err(e) => return error_response(anyhow::Error::new(e)),
+                    }
+                }
+                Some(out)
+            }
+            Err(resp) => return *resp,
+        };
     // M13：since/until 时间区间解析（REST-only）——非法/无时区/空串 →
     // CoreError::Invalid → 400（空串守卫与 type/status/scope 同口径）
     for (name, v) in [("since", &p.since), ("until", &p.until)] {
@@ -529,11 +573,21 @@ async fn search(
     // 三路 OR-of-list 消费，Task 1 产物）；scope 段透传 trim 后原形
     // （Exact 即基串、Prefix 回填尾星——三面同语义逐段解析）。graph_hits
     // 锚定仍吃原始 scope 参数（R-M47 精确 personal 判定——多值形态无锚，
-    // 单值形态行为不变）。
+    // 单值形态行为不变）。M86 A7：not_type/not_scope 同构透传（NOT 排除
+    // 在 core 双后端 SQL + 融合管线候选面消费）。
     let filter = MemFilter {
         type_: type_list,
         status: None,
         scope: scope_segs.map(|segs| {
+            segs.into_iter()
+                .map(|sel| match sel {
+                    ScopeSel::Exact(s) => s,
+                    ScopeSel::Prefix(pfx) => format!("{pfx}*"),
+                })
+                .collect()
+        }),
+        not_type: not_type_list,
+        not_scope: not_scope_segs.map(|segs| {
             segs.into_iter()
                 .map(|sel| match sel {
                     ScopeSel::Exact(s) => s,
@@ -1263,7 +1317,8 @@ async fn list_memories(
     let view = guard.scope_view();
     let res: anyhow::Result<Vec<MemoryDto>> = async {
         // M62：type/scope 列表形（单值 vec 同旧语义——REST 多值解析是
-        // Task 2 的事，本处机械适配形态）
+        // Task 2 的事，本处机械适配形态）。M86 A7：list 面 wire 不扩
+        // （沿 M62 先例只动 /api/search），not_* 恒 None（零漂移）。
         let type_list = type_.map(|t| vec![t]);
         let scope_list = p.scope.clone().map(|s| vec![s]);
         let mems = lt
@@ -1272,6 +1327,8 @@ async fn list_memories(
                 type_list.as_deref(),
                 status.as_ref(),
                 scope_list.as_deref(),
+                None,
+                None,
                 view.as_ref(),
                 range.as_ref(),
                 // M85（R-M85-2）：缺省滤 TTL 过期行；include_expired=true

@@ -204,7 +204,15 @@ pub async fn merge_pass(
     let limit = u32::try_from(scan).unwrap_or(u32::MAX);
     let window = lt
         .store
-        .list_memories(None, Some(&MemoryStatus::Active), None, limit, 0)
+        .list_memories(
+            None,
+            Some(&MemoryStatus::Active),
+            None,
+            None,
+            None,
+            limit,
+            0,
+        )
         .await?;
 
     // 2. 同 scope 同 type 分组 → knn(3)/BM25 近邻对（去重、序确定）→
@@ -416,6 +424,8 @@ async fn neighbor_pairs(lt: &Lingtai, window: &[Memory]) -> anyhow::Result<Vec<(
             type_: Some(vec![type_]),
             status: Some(MemoryStatus::Active),
             scope: Some(vec![scope.clone()]),
+            not_type: None,
+            not_scope: None,
             time: None,
             // M85（快审 F6 改口）：bm25_search 路径不消费 include_expired
             // （索引检索不载元数据——dream 面天然含过期行 = 治理全量，

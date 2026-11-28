@@ -367,7 +367,7 @@ pub async fn upgrade_pass(
 async fn reconcile_archived(lt: &Lingtai) -> anyhow::Result<usize> {
     let all = lt
         .store
-        .list_memories(None, None, None, u32::MAX, 0)
+        .list_memories(None, None, None, None, None, u32::MAX, 0)
         .await?;
     let mut status_by_id: HashMap<String, (MemoryStatus, MemoryType)> = all
         .iter()
@@ -478,6 +478,8 @@ async fn cluster_candidates(
             type_: Some(vec![MemoryType::Episodic]),
             status: Some(MemoryStatus::Active),
             scope: None,
+            not_type: None,
+            not_scope: None,
             time: None,
             // M85（快审 F6 改口）：bm25_search 路径不消费 include_expired
             // （索引检索不载元数据——dream 面天然含过期行 = 治理全量，

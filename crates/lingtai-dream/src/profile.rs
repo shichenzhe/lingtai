@@ -219,7 +219,7 @@ pub async fn profile_pass(
         .collect();
     for m in lt
         .store
-        .list_memories(None, None, None, u32::MAX, 0)
+        .list_memories(None, None, None, None, None, u32::MAX, 0)
         .await?
     {
         if let Some(owner) = owner_of_scope_str(&m.scope, default_user) {
@@ -313,6 +313,8 @@ async fn profile_owner(
                 Some(std::slice::from_ref(&t)),
                 None,
                 Some(std::slice::from_ref(&scope_sel)),
+                None,
+                None,
                 u32::MAX,
                 0,
             )

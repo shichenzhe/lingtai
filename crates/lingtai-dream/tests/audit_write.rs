@@ -395,7 +395,7 @@ async fn new_suspect_flags_new_conflict_visible_in_review() {
     // /review 可见面 = conflict 状态列表含新条
     let conflicts = lt
         .store
-        .list_memories(None, Some(&MemoryStatus::Conflict), None, 10, 0)
+        .list_memories(None, Some(&MemoryStatus::Conflict), None, None, None, 10, 0)
         .await
         .unwrap();
     assert_eq!(conflicts.len(), 1);

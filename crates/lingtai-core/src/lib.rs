@@ -315,7 +315,7 @@ impl Lingtai {
         std::fs::create_dir_all(data_dir)
             .with_context(|| format!("create data dir {}", data_dir.display()))?;
         let store = SqliteStore::open_with_dims(&data_dir.join("lingtai.db"), dims)?;
-        let mems = store.list_memories(None, None, None, u32::MAX, 0)?;
+        let mems = store.list_memories(None, None, None, None, None, u32::MAX, 0)?;
         Self::assemble(data_dir, Arc::new(store), mems)
     }
 
@@ -337,7 +337,9 @@ impl Lingtai {
         let mems = if store.bm25_native() {
             Vec::new()
         } else {
-            store.list_memories(None, None, None, u32::MAX, 0).await?
+            store
+                .list_memories(None, None, None, None, None, u32::MAX, 0)
+                .await?
         };
         Self::assemble(data_dir, store, mems)
     }
@@ -1601,9 +1603,13 @@ impl Lingtai {
         // 读证：view 在场（M10-TA2 行级 ACL）本就覆盖本条件——子句为
         // 触发面自明的恒等并入（行为零变化），并使触发面对 M48 语义
         // grep 可见。
+        // M86 A7：NOT 排除在场同触发面（候选超采记档倍率 = 同款 3×/CAP
+        // ——排除项占召回槽位不补拉，倍率为 limit 窗预留存活候选）。
         let time = f.time.as_ref().filter(|t| !t.is_empty());
         let private_in_flight = view.is_some_and(|v| v.private_roots_in_flight());
-        let prefilter = view.is_some() || private_in_flight || time.is_some();
+        let not_filter = f.not_type.as_ref().is_some_and(|v| !v.is_empty())
+            || f.not_scope.as_ref().is_some_and(|v| !v.is_empty());
+        let prefilter = view.is_some() || private_in_flight || time.is_some() || not_filter;
         let hybrid_recall = *self.hybrid_recall.read().unwrap();
         let recall = if prefilter {
             BM25_WEIGHT_WINDOW_CAP.min(hybrid_recall.max(limit.saturating_mul(3)))
@@ -1706,6 +1712,20 @@ impl Lingtai {
                     .is_some_and(|m| range.contains_created(&m.created_at))
             });
         }
+        // M86 A7：NOT 排除（BM25 路，融合前——M13 时间过滤同点位同
+        // 口径）：候选元数据集（load_candidates 经 SQL NOT 下推）已不含
+        // 排除行，BM25 命中按成员资格滤除（tantivy/pg_search 两轨的 BM25
+        // 面不感知 NOT——排除在此收口；候选缺项按 fail-closed 同判）。
+        // 向量路候选在下方 knn 结果的 by_id 成员滤除点同源后滤（KnnFilter
+        // 不扩展——排除项占召回槽位不补拉，极端全排场景结果为空属
+        // 预期语义，spec 记档）。
+        if not_filter {
+            bm25.retain(|h| by_id.contains_key(h.id.as_str()));
+        }
+        // by_id 交集保留作防御网（向量行悬空/索引与底账瞬时不一致时不
+        // 浮现）；M86 A7 起本点兼为向量路的 NOT 后滤点——by_id 经
+        // load_candidates 的 SQL NOT 下推已不含排除行，knn 返回的排除项
+        // 在此滤除（KnnFilter 不扩展，融合后后滤口径——见上方 A7 注记）
         let mut scored: Vec<(f32, String)> = self
             .store
             .knn_ranged(&qvec, recall, &f.knn_filter(), time)
@@ -2067,9 +2087,13 @@ impl Lingtai {
         // 槽位（M27 W1）缺省 30 = 改前逐字节零漂移。M48 §3 扩窗缓解
         // （R-M48-5 deferred 的过渡方案）：private 根在飞视同过滤在飞，
         // 同款倍率/上限——view 在场本就覆盖（恒等子句，触发面自明）。
+        // M86 A7：NOT 排除在场同触发面（候选超采记档倍率 = 同款 3×/CAP，
+        // 与融合路 prefilter 对称——排除项占召回槽位不补拉）。
         let time = f.time.as_ref().filter(|t| !t.is_empty());
         let private_in_flight = view.is_some_and(|v| v.private_roots_in_flight());
-        let mult = if view.is_some() || private_in_flight || time.is_some() {
+        let not_filter = f.not_type.as_ref().is_some_and(|v| !v.is_empty())
+            || f.not_scope.as_ref().is_some_and(|v| !v.is_empty());
+        let mult = if view.is_some() || private_in_flight || time.is_some() || not_filter {
             3
         } else {
             1
@@ -2096,15 +2120,17 @@ impl Lingtai {
         // O(1)）先行：库内无 TTL 行时纯 BM25 降级路不付全量候选加载
         // 成本（无 TTL 世界回到零额外加载，行为零漂移）。**加载失败
         // 分流**：view/time 在场 → 上抛（fail-closed 原语义，权限/时间
-        // 面不得放行未过滤结果）；仅 TTL 面在场 → 降级不滤（元数据不可
-        // 得 = 无法判过期，与缺项保活同款 fail-open——可用性面不阻断
-        // 检索，TouchFail 注入面回归锁定）。
+        // 面不得放行未过滤结果）；NOT 在场 → 同上抛（M86 A7 rebase 裁定：
+        // 排除语义要求候选集完整才能判「非排除」，放行未过滤结果=可能
+        // 泄漏被排除行——与 view/time 同为正确性面 fail-closed）；仅
+        // TTL 面在场 → 降级不滤（元数据不可得 = 无法判过期，与缺项保活
+        // 同款 fail-open——可用性面不阻断检索，TouchFail 注入面回归锁定）。
         let ttl_gate = !f.include_expired && self.store.has_ttl_memories().await.unwrap_or(true);
-        if view.is_some() || time.is_some() || ttl_gate {
+        if view.is_some() || time.is_some() || ttl_gate || not_filter {
             let candidates = match self.load_candidates(f).await {
                 Ok(c) => c,
                 Err(e) => {
-                    if view.is_some() || time.is_some() {
+                    if view.is_some() || time.is_some() || not_filter {
                         return Err(e);
                     }
                     tracing::warn!(
@@ -2139,6 +2165,12 @@ impl Lingtai {
                     None => true,
                     Some(m) => m.expires_at.as_deref().is_none_or(|e| e > now.as_str()),
                 });
+            }
+            // M86 A7：NOT 排除——候选集（SQL NOT 下推）已不含排除行，
+            // 按成员资格滤除（BM25 面不感知 NOT，排除在此收口；缺项
+            // fail-closed 同判——与融合路同口径）
+            if not_filter {
+                hits.retain(|h| by_id.contains_key(h.id.as_str()));
             }
         }
         let mut hits = self.reweight_hits(hits, f, &pure_ctx, explain).await;
@@ -2320,10 +2352,24 @@ impl Lingtai {
     /// MemFilter → 向量路候选记忆（type/scope 过滤 + active|pending 可见性，
     /// 与 [`Indexer::search`] 的状态语义一致）。M62 起 type/scope 列表原样
     /// 下推（SQL IN / 段列表 OR——字段内 OR 语义与 tantivy/knn 同口径）。
+    /// M86 A7：not_type/not_scope 同随 SQL 下推——候选集（= 两路融合管线
+    /// 的 by_id 元数据面）**不含排除行**：向量路候选在下方 knn 结果的
+    /// by_id 成员滤除点后滤（KnnFilter 不扩展，融合后后滤口径），BM25 路
+    /// 命中按 by_id 成员资格滤除（M13 时间过滤同点位）。召回窗口固定、
+    /// 排除项占槽不补拉（候选超采由 prefilter 触发面 3× 倍率承载——
+    /// 记档倍率同 M10/M13）。
     async fn load_candidates(&self, f: &MemFilter) -> Result<Vec<Memory>> {
         let mems = self
             .store
-            .list_memories(f.type_.as_deref(), None, f.scope.as_deref(), u32::MAX, 0)
+            .list_memories(
+                f.type_.as_deref(),
+                None,
+                f.scope.as_deref(),
+                f.not_type.as_deref(),
+                f.not_scope.as_deref(),
+                u32::MAX,
+                0,
+            )
             .await?;
         Ok(mems
             .into_iter()
@@ -2401,6 +2447,8 @@ impl Lingtai {
                 None,
                 None,
                 Some(&[scope.to_string()][..]),
+                None,
+                None,
                 None,
                 None,
                 true,
@@ -2668,7 +2716,12 @@ mod tests {
         assert!(meta.is_file() && meta.len() > 0);
         // 快照自包含：可直接作为新库打开并读出记忆
         let s2 = crate::sqlite::SqliteStore::open(&p).unwrap();
-        assert_eq!(s2.list_memories(None, None, None, 10, 0).unwrap().len(), 1);
+        assert_eq!(
+            s2.list_memories(None, None, None, None, None, 10, 0)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     /// M6-B2：启动清扫 backups 目录的快照 `.tmp` 残留（上一进程强退的
@@ -2945,7 +2998,15 @@ mod tests {
         // 库内终态不受截断影响：105 条全数 conflict
         let conflicts = lt
             .store
-            .list_memories(None, Some(&MemoryStatus::Conflict), None, u32::MAX, 0)
+            .list_memories(
+                None,
+                Some(&MemoryStatus::Conflict),
+                None,
+                None,
+                None,
+                u32::MAX,
+                0,
+            )
             .await
             .unwrap()
             .len();
@@ -5579,7 +5640,7 @@ mod hybrid_tests {
     async fn accessed_map(lt: &Lingtai, ids: &[String]) -> Vec<bool> {
         let mems = lt
             .store
-            .list_memories(None, None, None, u32::MAX, 0)
+            .list_memories(None, None, None, None, None, u32::MAX, 0)
             .await
             .unwrap();
         ids.iter()
@@ -7765,6 +7826,8 @@ mod hybrid_tests {
             type_: Option<&[MemoryType]>,
             status: Option<&MemoryStatus>,
             scope: Option<&[String]>,
+            not_type: Option<&[MemoryType]>,
+            not_scope: Option<&[String]>,
             limit: u32,
             offset: u32,
         ) -> anyhow::Result<Vec<Memory>> {
@@ -7776,6 +7839,8 @@ mod hybrid_tests {
                 type_,
                 status,
                 scope,
+                not_type,
+                not_scope,
                 limit,
                 offset,
             )
@@ -7786,6 +7851,8 @@ mod hybrid_tests {
             type_: Option<&[MemoryType]>,
             status: Option<&MemoryStatus>,
             scope: Option<&[String]>,
+            not_type: Option<&[MemoryType]>,
+            not_scope: Option<&[String]>,
             view: &crate::backend::ScopeView,
             limit: u32,
             offset: u32,
@@ -7798,6 +7865,8 @@ mod hybrid_tests {
                 type_,
                 status,
                 scope,
+                not_type,
+                not_scope,
                 view,
                 limit,
                 offset,
@@ -7811,6 +7880,8 @@ mod hybrid_tests {
             type_: Option<&[MemoryType]>,
             status: Option<&MemoryStatus>,
             scope: Option<&[String]>,
+            not_type: Option<&[MemoryType]>,
+            not_scope: Option<&[String]>,
             view: Option<&crate::backend::ScopeView>,
             range: Option<&crate::backend::TimeRange>,
             exclude_expired: bool,
@@ -7825,6 +7896,8 @@ mod hybrid_tests {
                 type_,
                 status,
                 scope,
+                not_type,
+                not_scope,
                 view,
                 range,
                 exclude_expired,
@@ -9114,7 +9187,15 @@ mod graph_hits_tests {
 
     async fn mem_id_of(lt: &Lingtai, scope: &str) -> String {
         lt.store
-            .list_memories(None, None, Some(&[scope.to_string()][..]), 10, 0)
+            .list_memories(
+                None,
+                None,
+                Some(&[scope.to_string()][..]),
+                None,
+                None,
+                10,
+                0,
+            )
             .await
             .unwrap()
             .first()

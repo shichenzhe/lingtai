@@ -189,7 +189,15 @@ fn user_json_of(req: &wiremock::Request) -> serde_json::Value {
 
 async fn memories_in(lt: &Lingtai, scope: &str, status: &MemoryStatus) -> Vec<Memory> {
     lt.store
-        .list_memories(None, Some(status), Some(&[scope.to_string()][..]), 10, 0)
+        .list_memories(
+            None,
+            Some(status),
+            Some(&[scope.to_string()][..]),
+            None,
+            None,
+            10,
+            0,
+        )
         .await
         .unwrap()
 }
@@ -1079,7 +1087,15 @@ async fn l2_no_team_mapping_skips_without_llm() {
     );
     assert!(
         lt.store
-            .list_memories(None, None, Some(&["team:*".to_string()][..]), 10, 0)
+            .list_memories(
+                None,
+                None,
+                Some(&["team:*".to_string()][..]),
+                None,
+                None,
+                10,
+                0
+            )
             .await
             .unwrap()
             .is_empty(),
@@ -1204,6 +1220,8 @@ async fn l2_low_conf_proposes_pending_without_approved_event() {
             None,
             Some(&MemoryStatus::Active),
             Some(&["project:lingtai".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )

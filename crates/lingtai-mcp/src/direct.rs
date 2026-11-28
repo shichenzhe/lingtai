@@ -215,6 +215,10 @@ impl MemoryBackend for DirectBackend {
             type_: type_.map(|t| vec![t]),
             status: None,
             scope: scope.clone().map(|s| vec![s]),
+            // M86 A7：MCP wire 冻结——mem_search 不加 not 参数（REST-only，
+            // 沿 explain/since 先例），恒 None
+            not_type: None,
+            not_scope: None,
             // MCP wire 冻结（M13，沿 explain 的 REST-only 先例）：
             // mem_search 不加时间参数，恒 None
             time: None,

@@ -274,7 +274,7 @@ async fn dream_scheduler_runs_audit_after_encode_same_tick() {
     let all = state
         .lt
         .store
-        .list_memories(None, None, None, 10, 0)
+        .list_memories(None, None, None, None, None, 10, 0)
         .await
         .unwrap();
     assert_eq!(all.len(), 1, "无 correction 的仲裁不产新条");
@@ -410,6 +410,8 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
             .list_memories(
                 Some(std::slice::from_ref(&MemoryType::Semantic)),
                 Some(&MemoryStatus::Active),
+                None,
+                None,
                 None,
                 10,
                 0,
@@ -647,7 +649,7 @@ async fn dream_scheduler_runs_decay_without_chat() {
     loop {
         let conf = lt
             .store
-            .list_memories(None, None, None, 10, 0)
+            .list_memories(None, None, None, None, None, 10, 0)
             .await
             .unwrap()
             .into_iter()
@@ -738,6 +740,8 @@ async fn dream_scheduler_runs_profile_after_merge() {
                 // M30: 政策——profile 自动批准（spec §B1，推翻 R-M12-3）
                 Some(&MemoryStatus::Active),
                 None,
+                None,
+                None,
                 10,
                 0,
             )
@@ -827,6 +831,8 @@ async fn dream_scheduler_profile_off_skips() {
         .store
         .list_memories(
             Some(std::slice::from_ref(&MemoryType::User)),
+            None,
+            None,
             None,
             None,
             100,

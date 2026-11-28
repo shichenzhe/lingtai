@@ -151,11 +151,25 @@ pub struct HitExplain {
 /// 列表 = OR（任一命中）；跨字段 = AND；`None` = 不过滤。scope 每段
 /// 独立星语法（段级 [`ScopeSel::parse`] 沿用，任一段纯星 → Invalid）；
 /// 单值 `vec![x]` 与旧单值同语义（零漂移，R-M62-5）。
+/// M86 A7：`not_type`/`not_scope` 布尔 NOT 排除——`NOT (匹配任一排除
+/// 值)`，与正面过滤跨字段 AND；`not_scope` 段语法与正面 scope 完全
+/// 一致（含段级星前缀，任一段纯星 → Invalid）。消费面：列表 SQL 双
+/// 后端下推（NOT IN / 否定外裹）+ 检索管线的候选面后滤（knn 前置
+/// [`crate::backend::KnnFilter`] **不扩展**——向量候选融合管线内后滤，
+/// REST-only 入参，MCP wire 不加）。本 tantivy 索引不消费 NOT 字段
+/// （排除在门面候选面收口）；`None`/空列表 = 不排除（否定空集恒真）。
 #[derive(Debug, Clone, Default)]
 pub struct MemFilter {
     pub type_: Option<Vec<MemoryType>>,
     pub status: Option<MemoryStatus>,
     pub scope: Option<Vec<String>>,
+    /// A7（M86）：type 排除列表——`NOT (type 匹配任一)`，与正面过滤
+    /// 跨字段 AND；None/空列表 = 不排除。
+    pub not_type: Option<Vec<MemoryType>>,
+    /// A7（M86）：scope 排除段列表（段语法与正面 [`MemFilter::scope`]
+    /// 完全一致，含段级星前缀）——`NOT (任一段命中)`；None/空列表 =
+    /// 不排除。
+    pub not_scope: Option<Vec<String>>,
     /// created_at 闭区间（M13，R-M13-1）：Some 自带至少一界（空区间由
     /// [`TimeRange::parse_opt`] 折叠为 None）。
     pub time: Option<crate::backend::TimeRange>,
@@ -172,7 +186,10 @@ impl MemFilter {
     /// conflict/archived → 空集（对任何检索不可见，与 [`Indexer::search`]
     /// 的状态规则同口径，归一在门面 hybrid_search 的 early-return 之后
     /// 属双保险）。type/scope 原样透传（M62 起为列表形态，OR 语义由
-    /// 各后端下推消费）。
+    /// 各后端下推消费）。M86 A7 裁定：`not_type`/`not_scope` **不进本
+    /// 面**（KnnFilter 维持现状）——向量候选的 NOT 排除由门面在融合
+    /// 管线候选面后滤承担（召回窗口固定，排除项占槽不补拉——利用率
+    /// 降记档于 spec 递延池）。
     pub fn knn_filter(&self) -> crate::backend::KnnFilter {
         let statuses = match &self.status {
             Some(s @ (MemoryStatus::Active | MemoryStatus::Pending)) => vec![s.clone()],

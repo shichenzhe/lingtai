@@ -4210,6 +4210,187 @@ async fn search_scope_whole_param_empty_400() {
     );
 }
 
+// ---- M86 A7（M62 复合过滤补排除）：not_type/not_scope REST-only 排除参数 ----
+
+/// M86 A7：not_type/not_scope 排除——命中集 = 正面过滤结果减去排除值
+/// 命中（NOT 与正面跨字段 AND）；not_scope 段级星语法沿用（尾星前缀
+/// 递归排除子树）；无 not 参数零漂移（既有全量行为不回归）。
+#[tokio::test]
+async fn search_not_type_and_not_scope_exclude_hits() {
+    let dir = DataDir::new();
+    let st = test_state(dir.path());
+    seed_m62_scopes(&st.lt).await;
+    let app = build_router(st);
+
+    // 基线锚（无 not 参数零漂移）：全量 4 条
+    let resp = get(&app, "/api/search?q=%E5%A4%9A%E5%80%BCscope%E9%94%9A").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["hits"].as_array().unwrap().len(), 4, "{body:?}");
+
+    // not_scope 前缀段：排除 team:* 子树 {team:a, team:b:c} → {project:x, personal:hjx}
+    let resp = get(
+        &app,
+        "/api/search?q=%E5%A4%9A%E5%80%BCscope%E9%94%9A&not_scope=team%3A*",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    let hits = body["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    let mut scopes: Vec<&str> = hits.iter().map(|h| h["scope"].as_str().unwrap()).collect();
+    scopes.sort_unstable();
+    assert_eq!(scopes, vec!["personal:hjx", "project:x"], "{hits:?}");
+
+    // 正面 scope × not_scope 跨字段 AND：scope=team:* ∩ 排除 team:b* → {team:a}
+    let resp = get(
+        &app,
+        "/api/search?q=%E5%A4%9A%E5%80%BCscope%E9%94%9A&scope=team%3A*&not_scope=team%3Ab*",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    let hits = body["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0]["scope"], "team:a");
+
+    // not_scope 精确段排除单点：personal:hjx 排除 → 3 条
+    let resp = get(
+        &app,
+        "/api/search?q=%E5%A4%9A%E5%80%BCscope%E9%94%9A&not_scope=personal%3Ahjx",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["hits"].as_array().unwrap().len(), 3, "{body:?}");
+}
+
+/// M86 A7：not_type 排除（type 面）——`?not_type=episodic,semantic`
+/// 排除两 type → 只剩 procedural；与正面 type 组合 = 正面并集内再排除。
+#[tokio::test]
+async fn search_not_type_excludes_hits() {
+    let dir = DataDir::new();
+    let st = test_state(dir.path());
+    seed_m62_types(&st.lt).await;
+    let app = build_router(st);
+
+    // 排除 episodic+semantic → 1（procedural）
+    let resp = get(
+        &app,
+        "/api/search?q=%E5%A4%9A%E5%80%BC%E7%B1%BB%E5%9E%8B%E9%94%9A&not_type=episodic%2Csemantic",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    let hits = body["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0]["type"], "procedural");
+
+    // 正面 type 并集内再排除：type=episodic,semantic × not_type=semantic → 1（episodic）
+    let resp = get(
+        &app,
+        "/api/search?q=%E5%A4%9A%E5%80%BC%E7%B1%BB%E5%9E%8B%E9%94%9A&type=episodic%2Csemantic&not_type=semantic",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    let hits = body["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0]["type"], "episodic");
+
+    // 全排 → 空（spec 记档：极端全排场景结果为空属预期语义）
+    let resp = get(
+        &app,
+        "/api/search?q=%E5%A4%9A%E5%80%BC%E7%B1%BB%E5%9E%8B%E9%94%9A&not_type=episodic%2Csemantic%2Cprocedural",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["hits"].as_array().unwrap().len(), 0, "{body:?}");
+}
+
+/// M86 A7：not_* 空段 400——复用 `split_multi_param` 全规则（中段空/
+/// 首尾逗号/纯空白段一律拒；文案直指空段）。
+#[tokio::test]
+async fn search_not_params_empty_segment_400() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+
+    for uri in [
+        // not_type：中段空 / 尾逗号
+        "/api/search?q=x&not_type=episodic%2C%2Csemantic",
+        "/api/search?q=x&not_type=episodic%2C",
+        // not_scope：首逗号 / 尾段纯空白
+        "/api/search?q=x&not_scope=%2Cteam%3Aa",
+        "/api/search?q=x&not_scope=team%3Aa%2C%20",
+    ] {
+        let resp = get(&app, uri).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let v = json_body(resp).await;
+        assert!(
+            v["error"].as_str().unwrap().contains("empty segments"),
+            "{uri} 错误文案直指空段：{v}"
+        );
+    }
+}
+
+/// M86 A7：not_* 段数上限钳制——65 段 → 400 且文案言明上限 64（沿
+/// `MULTI_PARAM_MAX_SEGMENTS` 正面口径）。
+#[tokio::test]
+async fn search_not_params_segment_count_over_limit_400() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+
+    let not_type_65 = vec!["episodic"; 65].join("%2C");
+    let resp = get(&app, &format!("/api/search?q=x&not_type={not_type_65}")).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let v = json_body(resp).await;
+    assert!(
+        v["error"].as_str().unwrap().contains("64"),
+        "错误文案言明上限 64：{v}"
+    );
+
+    let not_scope_65 = (0..65)
+        .map(|i| format!("team:s{i}"))
+        .collect::<Vec<_>>()
+        .join("%2C");
+    let resp = get(&app, &format!("/api/search?q=x&not_scope={not_scope_65}")).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+/// M86 A7：not_scope 纯星段 400——段级语法沿正面规则（任一段纯星即拒，
+/// 前缀空 = 排除一切无意义）。
+#[tokio::test]
+async fn search_not_scope_pure_star_segment_400() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+
+    // 整参纯星 / 混合段中的纯星段 → 同 400
+    for uri in [
+        "/api/search?q=x&not_scope=*",
+        "/api/search?q=x&not_scope=team%3Aa%2C*",
+    ] {
+        let resp = get(&app, uri).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+    }
+}
+
+/// M86 A7：not_type 非法枚举段 → 400（沿现 type 错误语义——`from_str`
+/// Invalid 上抛，不静默忽略）。
+#[tokio::test]
+async fn search_not_type_invalid_segment_400() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+
+    let resp = get(&app, "/api/search?q=x&not_type=bogus").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let v = json_body(resp).await;
+    assert!(
+        v["error"].as_str().unwrap().contains("unknown memory type"),
+        "错误文案沿现语义：{v}"
+    );
+}
+
 /// M62 ACL 多值语料播种：team:a / team:b 各一条（正文同含锚点
 /// 「多值ACL锚」）。
 async fn seed_m62_acl(lt: &Arc<Lingtai>) {
@@ -4418,7 +4599,7 @@ async fn api_memories_since_until_time_filter() {
     assert_eq!(arr.len(), 5, "无参数零漂移：全量 5 行");
     let all = lt
         .store
-        .list_memories(None, None, None, 100, 0)
+        .list_memories(None, None, None, None, None, 100, 0)
         .await
         .unwrap();
     assert_eq!(all.len(), 5);
@@ -4524,7 +4705,7 @@ async fn api_search_since_until_time_filter() {
     assert_eq!(arr.len(), 5, "无参数零漂移：全量 5 命中");
     let all = lt
         .store
-        .list_memories(None, None, None, 100, 0)
+        .list_memories(None, None, None, None, None, 100, 0)
         .await
         .unwrap();
     let created_of = |tag: char| -> String {

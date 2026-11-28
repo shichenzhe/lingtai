@@ -145,6 +145,8 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
             Some(std::slice::from_ref(&MemoryType::Episodic)),
             Some(&MemoryStatus::Active),
             Some(&["personal:default:lingtai".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -238,6 +240,8 @@ async fn encode_emits_user_and_feedback_types() {
             Some(std::slice::from_ref(&MemoryType::User)),
             Some(&MemoryStatus::Active),
             Some(&["personal:default:lingtai".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -252,6 +256,8 @@ async fn encode_emits_user_and_feedback_types() {
             Some(std::slice::from_ref(&MemoryType::Feedback)),
             Some(&MemoryStatus::Active),
             Some(&["personal:default:lingtai".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -266,6 +272,8 @@ async fn encode_emits_user_and_feedback_types() {
             Some(std::slice::from_ref(&MemoryType::Episodic)),
             Some(&MemoryStatus::Active),
             Some(&["personal:default:lingtai".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -320,7 +328,7 @@ async fn encode_is_idempotent_by_transcript_source() {
     );
     let n = lt
         .store
-        .list_memories(None, None, None, u32::MAX, 0)
+        .list_memories(None, None, None, None, None, u32::MAX, 0)
         .await
         .unwrap()
         .len();
@@ -352,7 +360,7 @@ async fn bad_json_counts_parse_fail_and_advances() {
     );
     assert!(
         lt.store
-            .list_memories(None, None, None, 10, 0)
+            .list_memories(None, None, None, None, None, 10, 0)
             .await
             .unwrap()
             .is_empty()
@@ -514,7 +522,7 @@ async fn fenced_llm_json_is_ingested_not_dropped() {
 
     let mems = lt
         .store
-        .list_memories(None, None, None, 10, 0)
+        .list_memories(None, None, None, None, None, 10, 0)
         .await
         .unwrap();
     assert_eq!(mems.len(), 1);
@@ -544,7 +552,7 @@ async fn chitchat_wrapped_llm_json_is_ingested_not_dropped() {
 
     let mems = lt
         .store
-        .list_memories(None, None, None, 10, 0)
+        .list_memories(None, None, None, None, None, 10, 0)
         .await
         .unwrap();
     assert_eq!(mems.len(), 1);
@@ -688,7 +696,7 @@ async fn encode_same_content_hash_skips_recaptured_transcript() {
     );
     let n = lt
         .store
-        .list_memories(None, None, None, u32::MAX, 0)
+        .list_memories(None, None, None, None, None, u32::MAX, 0)
         .await
         .unwrap()
         .len();
@@ -733,7 +741,7 @@ async fn encode_rewrite_new_hash_creates_new_source_coexists() {
     // 新旧 source 并存（各自内容寻址），水位推进为新哈希
     let mems = lt
         .store
-        .list_memories(None, None, None, u32::MAX, 0)
+        .list_memories(None, None, None, None, None, u32::MAX, 0)
         .await
         .unwrap();
     let sources: Vec<String> = mems.iter().map(|m| m.sources[0].clone()).collect();
@@ -792,7 +800,7 @@ async fn encode_growth_reencodes_and_coexists() {
 
     let mems = lt
         .store
-        .list_memories(None, None, None, u32::MAX, 0)
+        .list_memories(None, None, None, None, None, u32::MAX, 0)
         .await
         .unwrap();
     assert_eq!(mems.len(), 2, "增长前后条目并存");
@@ -906,6 +914,8 @@ async fn dual_owner_encode_lands_in_own_scope_with_namespaced_watermarks() {
             None,
             None,
             Some(&["personal:alice:lingtai".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -926,6 +936,8 @@ async fn dual_owner_encode_lands_in_own_scope_with_namespaced_watermarks() {
                 None,
                 None,
                 Some(&["personal:bob:lingtai".to_string()][..]),
+                None,
+                None,
                 10,
                 0
             )
@@ -941,6 +953,8 @@ async fn dual_owner_encode_lands_in_own_scope_with_namespaced_watermarks() {
                 None,
                 None,
                 Some(&["personal:default".to_string()][..]),
+                None,
+                None,
                 10,
                 0
             )
@@ -1045,6 +1059,8 @@ async fn dup_check_filters_to_owner_scope_cross_tenant_same_session() {
                 None,
                 None,
                 Some(std::slice::from_ref(&format!("personal:{owner}:lingtai"))),
+                None,
+                None,
                 10,
                 0,
             )
@@ -1123,6 +1139,8 @@ async fn lagging_owner_eventually_processes_behind_foreign_row_wall() {
             None,
             None,
             Some(&["personal:alice:lingtai".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -1135,6 +1153,8 @@ async fn lagging_owner_eventually_processes_behind_foreign_row_wall() {
             None,
             None,
             Some(&["personal:bob:lingtai".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -1375,6 +1395,8 @@ async fn default_owner_lands_in_configured_default_user_scope() {
             None,
             None,
             Some(&["personal:accept:lingtai".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -1391,6 +1413,8 @@ async fn default_owner_lands_in_configured_default_user_scope() {
                 None,
                 None,
                 Some(&["personal:default".to_string()][..]),
+                None,
+                None,
                 10,
                 0
             )
@@ -1406,6 +1430,8 @@ async fn default_owner_lands_in_configured_default_user_scope() {
                 None,
                 None,
                 Some(&["personal:bob:lingtai".to_string()][..]),
+                None,
+                None,
                 10,
                 0
             )
@@ -1475,7 +1501,7 @@ async fn encode_dream_output_auto_approved_event() {
     // M30: 政策——encode 产出直接 active（spec §B1）
     let mems = lt
         .store
-        .list_memories(None, Some(&MemoryStatus::Active), None, 10, 0)
+        .list_memories(None, Some(&MemoryStatus::Active), None, None, None, 10, 0)
         .await
         .unwrap();
     assert_eq!(mems.len(), 1, "自动批准：新条即 active");
@@ -1531,6 +1557,8 @@ async fn encode_project_output_lands_in_sub_scope_and_dedups_in_owner_tree() {
             None,
             None,
             Some(&["personal:default:lingtai".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -1547,6 +1575,8 @@ async fn encode_project_output_lands_in_sub_scope_and_dedups_in_owner_tree() {
                 None,
                 None,
                 Some(&["personal:default".to_string()][..]),
+                None,
+                None,
                 10,
                 0
             )
@@ -1574,7 +1604,7 @@ async fn encode_project_output_lands_in_sub_scope_and_dedups_in_owner_tree() {
     assert_eq!(rep2.memories_created, 0);
     assert_eq!(
         lt.store
-            .list_memories(None, None, None, u32::MAX, 0)
+            .list_memories(None, None, None, None, None, u32::MAX, 0)
             .await
             .unwrap()
             .len(),
@@ -1641,6 +1671,8 @@ async fn encode_consumes_transcript_project_column_as_dir_fallback() {
             None,
             None,
             Some(&["personal:default:lingtai".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -1655,6 +1687,8 @@ async fn encode_consumes_transcript_project_column_as_dir_fallback() {
             None,
             None,
             Some(&["personal:default".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -1695,7 +1729,7 @@ async fn parse_fail_retry_recovers_and_ingests() {
 
     let mems = lt
         .store
-        .list_memories(None, None, None, 10, 0)
+        .list_memories(None, None, None, None, None, 10, 0)
         .await
         .unwrap();
     assert_eq!(mems.len(), 1);
@@ -1755,7 +1789,7 @@ async fn parse_fail_retry_exhausted_skips_and_advances() {
     );
     assert!(
         lt.store
-            .list_memories(None, None, None, 10, 0)
+            .list_memories(None, None, None, None, None, 10, 0)
             .await
             .unwrap()
             .is_empty()
@@ -2007,7 +2041,7 @@ async fn audit_on_write_hook_supersedes_contradicting_old() {
     // 新条（唯一 active）：对账后仍 active
     let active = lt
         .store
-        .list_memories(None, Some(&MemoryStatus::Active), None, 10, 0)
+        .list_memories(None, Some(&MemoryStatus::Active), None, None, None, 10, 0)
         .await
         .unwrap();
     assert_eq!(active.len(), 1);

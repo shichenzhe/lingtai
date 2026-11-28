@@ -1188,7 +1188,7 @@ async fn import_mixed_dir_roundtrip_e2e() {
         "汇总行应 imported 9（实际 stdout：{stdout}；stderr：{stderr}）"
     );
     assert_eq!(
-        StoreBackend::list_memories(&*lt.store, None, None, None, u32::MAX, 0)
+        StoreBackend::list_memories(&*lt.store, None, None, None, None, None, u32::MAX, 0)
             .await
             .unwrap()
             .len(),
@@ -1290,7 +1290,7 @@ async fn import_mixed_dir_roundtrip_e2e() {
         "重跑应零 imported（实际 stdout：{stdout}）"
     );
     assert_eq!(
-        StoreBackend::list_memories(&*lt.store, None, None, None, u32::MAX, 0)
+        StoreBackend::list_memories(&*lt.store, None, None, None, None, None, u32::MAX, 0)
             .await
             .unwrap()
             .len(),
@@ -1303,7 +1303,7 @@ async fn import_mixed_dir_roundtrip_e2e() {
         "## 新段\n\n尚未入库的正文足够长。\n",
     )
     .unwrap();
-    let before = StoreBackend::list_memories(&*lt.store, None, None, None, u32::MAX, 0)
+    let before = StoreBackend::list_memories(&*lt.store, None, None, None, None, None, u32::MAX, 0)
         .await
         .unwrap()
         .len();
@@ -1318,7 +1318,7 @@ async fn import_mixed_dir_roundtrip_e2e() {
     .await;
     assert!(stdout.contains("dry-run"), "dry-run 汇总行：{stdout}");
     assert_eq!(
-        StoreBackend::list_memories(&*lt.store, None, None, None, u32::MAX, 0)
+        StoreBackend::list_memories(&*lt.store, None, None, None, None, None, u32::MAX, 0)
             .await
             .unwrap()
             .len(),

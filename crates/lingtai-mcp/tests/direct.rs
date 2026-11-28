@@ -237,7 +237,7 @@ async fn direct_search_uses_hybrid_vector_recall() {
     {
         let mems = lt
             .store
-            .list_memories(None, None, None, 10, 0)
+            .list_memories(None, None, None, None, None, 10, 0)
             .await
             .unwrap();
         let b = mems.iter().find(|m| m.id != a.id).unwrap();
@@ -1061,6 +1061,8 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         type_: Option<&[lingtai_core::model::MemoryType]>,
         status: Option<&lingtai_core::model::MemoryStatus>,
         scope: Option<&[String]>,
+        not_type: Option<&[lingtai_core::model::MemoryType]>,
+        not_scope: Option<&[String]>,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<lingtai_core::model::Memory>> {
@@ -1069,6 +1071,8 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
             type_,
             status,
             scope,
+            not_type,
+            not_scope,
             limit,
             offset,
         )
@@ -1079,6 +1083,8 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         type_: Option<&[lingtai_core::model::MemoryType]>,
         status: Option<&lingtai_core::model::MemoryStatus>,
         scope: Option<&[String]>,
+        not_type: Option<&[lingtai_core::model::MemoryType]>,
+        not_scope: Option<&[String]>,
         view: &lingtai_core::backend::ScopeView,
         limit: u32,
         offset: u32,
@@ -1088,6 +1094,8 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
             type_,
             status,
             scope,
+            not_type,
+            not_scope,
             view,
             limit,
             offset,
@@ -1099,6 +1107,8 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         type_: Option<&[lingtai_core::model::MemoryType]>,
         status: Option<&lingtai_core::model::MemoryStatus>,
         scope: Option<&[String]>,
+        not_type: Option<&[lingtai_core::model::MemoryType]>,
+        not_scope: Option<&[String]>,
         view: Option<&lingtai_core::backend::ScopeView>,
         range: Option<&lingtai_core::backend::TimeRange>,
         exclude_expired: bool,
@@ -1110,6 +1120,8 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
             type_,
             status,
             scope,
+            not_type,
+            not_scope,
             view,
             range,
             exclude_expired,

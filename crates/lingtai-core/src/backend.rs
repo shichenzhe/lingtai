@@ -1339,11 +1339,18 @@ pub trait StoreBackend: Send + Sync {
     /// 分页窗口；三个过滤参数为 None 时不参与过滤。M62（R-M62-4）起
     /// `type_`/`scope` 为**列表形**（诚实 IN 语义：字段内 OR / 跨字段
     /// AND；scope 每段独立星语法）——单值 `&[x]` 与旧单值同语义（零漂移）。
+    /// M86 A7：`not_type`/`not_scope` 布尔 NOT 排除下推（`type NOT IN` /
+    /// scope 段列表 OR 的否定外裹 `NOT (…)`）——`NOT (匹配任一排除值)`，
+    /// 与正面过滤跨字段 AND；None/空列表 = 不排除（否定空集恒真，
+    /// 与正面空列表恒假互为镜像）。
+    #[allow(clippy::too_many_arguments)]
     async fn list_memories(
         &self,
         type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
         scope: Option<&[String]>,
+        not_type: Option<&[MemoryType]>,
+        not_scope: Option<&[String]>,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>>;
@@ -1359,11 +1366,16 @@ pub trait StoreBackend: Send + Sync {
     /// 通配会过匹配异团队根 fail-open，substr 等值下通配符语义整体不适用；
     /// `%` 与冒号被白名单禁除，写入面收口见 [`TeamMemberRow`]）。调用方
     /// 对超管/无鉴权走 [`Self::list_memories`]（全可见，不构造视图）。
+    /// M86 A7：`not_type`/`not_scope` NOT 排除同 [`Self::list_memories`]
+    /// 下推（语义见彼处注记）。
+    #[allow(clippy::too_many_arguments)]
     async fn list_memories_visible(
         &self,
         type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
         scope: Option<&[String]>,
+        not_type: Option<&[MemoryType]>,
+        not_scope: Option<&[String]>,
         view: &ScopeView,
         limit: u32,
         offset: u32,
@@ -1377,17 +1389,21 @@ pub trait StoreBackend: Send + Sync {
     /// 取（分页精确）。`view`/`range` 为 None 时对应谓词不参与——两参均
     /// None 时与 [`Self::list_memories`] 同语义（零漂移）。既有两口为签名
     /// 兼容保留（REST 列表端点 M13 起走本口）。
-    /// 9 参（含 self）为既有过滤栈 + view + range + TTL 全参数化的诚实
-    /// 形态，聚参 struct 反而模糊调用点（allow 有意）。exclude_expired
-    /// （M85，R-M85-2）：true = 滤 `expires_at` 过期行（SQL 下推，分页
-    /// 窗口在过滤后行集上取）；缺省调用面（dream/watch/gen 全量拉取）
-    /// 传 false 零漂移——仅 REST 列表/检索端点经查询参数显式开启。
+    /// 11 参（含 self）为既有过滤栈 + NOT 排除（M86 A7：`not_type`/
+    /// `not_scope` 同栈 AND 组合下推，语义见 [`Self::list_memories`] 注记）
+    /// + view + range + TTL 全参数化的诚实形态，聚参 struct 反而模糊调用点
+    /// （allow 有意）。exclude_expired（M85，R-M85-2）：true = 滤
+    /// `expires_at` 过期行（SQL 下推，分页窗口在过滤后行集上取）；缺省
+    /// 调用面（dream/watch/gen 全量拉取）传 false 零漂移——仅 REST 列表/
+    /// 检索端点经查询参数显式开启。
     #[allow(clippy::too_many_arguments)]
     async fn list_memories_ranged(
         &self,
         type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
         scope: Option<&[String]>,
+        not_type: Option<&[MemoryType]>,
+        not_scope: Option<&[String]>,
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,

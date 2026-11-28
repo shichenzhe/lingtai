@@ -1062,21 +1062,35 @@ impl PgStore {
     /// 恒假子句。占位符弃用 M62 前的固定 $1..$11 + NULL 中性占位形态，
     /// 改为按子句出现顺序逐个编号（绑定序 = 编号序；可见性/时间参数按
     /// 编号多处复用——PG 扩展协议占位稠密性由顺序分配天然满足）。
-    /// 8 参（含 self）见 trait 面 `list_memories_ranged` 的 allow 注记。
+    /// M86 A7：`not_type`/`not_scope` NOT 排除下推——`type NOT IN ($a,…)`
+    /// 与 scope 段列表 OR 的否定外裹 `NOT (…)`（段语法与正面完全一致）；
+    /// None/空列表 = 不排除（否定空集恒真，子句省略）。10 参（含 self）
+    /// 见 trait 面 `list_memories_ranged` 的 allow 注记。
     #[allow(clippy::too_many_arguments)]
     async fn list_memories_inner(
         &self,
         type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
         scope: Option<&[String]>,
+        not_type: Option<&[MemoryType]>,
+        not_scope: Option<&[String]>,
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
-        // scope 段逐段归一（M11 语法沿用；M62 列表化——任一段纯星 Invalid）
+        // scope 段逐段归一（M11 语法沿用；M62 列表化——任一段纯星 Invalid；
+        // A7 not_scope 同归一）
         let sels: Option<Vec<ScopeSel>> = match scope {
+            Some(segs) => Some(
+                segs.iter()
+                    .map(|s| ScopeSel::parse(s))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            None => None,
+        };
+        let not_sels: Option<Vec<ScopeSel>> = match not_scope {
             Some(segs) => Some(
                 segs.iter()
                     .map(|s| ScopeSel::parse(s))
@@ -1106,6 +1120,19 @@ impl PgStore {
                 parts.push(format!("type IN ({})", phs.join(", ")));
             }
             None => {}
+        }
+        // —— A7 not_type NOT IN（M86）：空列表 = 否定空集恒真 → 子句
+        //    省略（与正面空列表恒假互为镜像）——
+        let not_type_strs: Vec<String> = not_type
+            .filter(|ts| !ts.is_empty())
+            .map(|ts| ts.iter().map(|t| t.as_str().to_string()).collect())
+            .unwrap_or_default();
+        if !not_type_strs.is_empty() {
+            let mut phs = Vec::with_capacity(not_type_strs.len());
+            for _ in &not_type_strs {
+                phs.push(format!("{}::text", ph!()));
+            }
+            parts.push(format!("type NOT IN ({})", phs.join(", ")));
         }
         // —— status 等值（在场才有子句）——
         let status_v: Option<String> = status.map(|s| s.as_str().to_string());
@@ -1155,6 +1182,32 @@ impl PgStore {
         } else {
             None
         };
+        // —— A7 not_scope 否定外裹（M86）：段列表 OR 组合外裹 NOT (…)
+        //    （段语法与正面完全一致——精确段等值 / 前缀段 substr 字符窗
+        //    等值）；空列表 = 恒真省略 ——
+        let mut not_scope_exact: Vec<String> = Vec::new();
+        let mut not_scope_prefix: Vec<String> = Vec::new();
+        let mut not_scope_win: Vec<i64> = Vec::new();
+        if let Some(segs) = not_sels.as_deref().filter(|s| !s.is_empty()) {
+            let mut frags = Vec::with_capacity(segs.len());
+            for sel in segs {
+                match sel {
+                    ScopeSel::Exact(e) => {
+                        let p = ph!();
+                        frags.push(format!("scope = {p}::text"));
+                        not_scope_exact.push(e.clone());
+                    }
+                    ScopeSel::Prefix(pfx) => {
+                        let w = ph!();
+                        let p = ph!();
+                        frags.push(format!("substr(scope, 1, {w}::int) = {p}::text"));
+                        not_scope_win.push(ScopeSel::prefix_window_chars(pfx));
+                        not_scope_prefix.push(pfx.clone());
+                    }
+                }
+            }
+            parts.push(format!("NOT ({})", frags.join(" OR ")));
+        }
         // —— 可见性谓词（M48 四通道；模板与 M62 前逐字同构，仅占位编号
         //    动态代入 u/p 两参数）——
         let (vis_part, user_v, personal_v) = match view {
@@ -1217,10 +1270,14 @@ impl PgStore {
             "SELECT {MEMORY_COLS} FROM memories{where_clause}
                      ORDER BY modified_at DESC, id ASC LIMIT {lim} OFFSET {off}"
         );
-        // 绑定序 = 占位编号序（scope 段按段序：精确串池与前缀 (窗宽,串)
-        // 池按占位分配序交错展开）
+        // 绑定序 = 占位编号序（type → not_type → status → scope 段 →
+        // not_scope 段 → 可见性/时间；scope 段按段序：精确串池与前缀
+        // (窗宽,串) 池按占位分配序交错展开）
         let mut q = sqlx::query(&sql);
         for s in &type_strs {
+            q = q.bind(s.clone());
+        }
+        for s in &not_type_strs {
             q = q.bind(s.clone());
         }
         if let Some(sv) = &status_v {
@@ -1247,6 +1304,27 @@ impl PgStore {
         }
         if let Some(tn) = ttl_now {
             q = q.bind(tn);
+        }
+        // A7 not_scope 段绑定（同上交错展开）
+        {
+            let mut exact_i = 0usize;
+            let mut pref_i = 0usize;
+            if let Some(segs) = not_sels.as_deref().filter(|s| !s.is_empty()) {
+                for sel in segs {
+                    match sel {
+                        ScopeSel::Exact(_) => {
+                            q = q.bind(not_scope_exact[exact_i].clone());
+                            exact_i += 1;
+                        }
+                        ScopeSel::Prefix(_) => {
+                            q = q
+                                .bind(not_scope_win[pref_i])
+                                .bind(not_scope_prefix[pref_i].clone());
+                            pref_i += 1;
+                        }
+                    }
+                }
+            }
         }
         if let (Some(uv), Some(pv)) = (&user_v, &personal_v) {
             q = q.bind(uv.clone()).bind(pv.clone());
@@ -2211,42 +2289,63 @@ impl StoreBackend for PgStore {
     /// 列表查询：`ORDER BY modified_at DESC, id ASC`（timestamptz 排序），
     /// limit/offset 走 SQL 分页窗口；过滤参数 None 时不参与过滤。
     /// M62（R-M62-4）起 `type_`/`scope` 列表形（IN/OR-of-段，字段内 OR）。
+    /// M86 A7：not_type/not_scope NOT 排除下推（语义见 trait 面注记）。
     async fn list_memories(
         &self,
         type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
         scope: Option<&[String]>,
+        not_type: Option<&[MemoryType]>,
+        not_scope: Option<&[String]>,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
-        self.list_memories_ranged(type_, status, scope, None, None, false, limit, offset)
-            .await
+        self.list_memories_ranged(
+            type_, status, scope, not_type, not_scope, None, None, false, limit, offset,
+        )
+        .await
     }
 
     /// 行级可见列表（M10-TA1，与 SQLite 侧同谓词同语义）：可见性谓词
     /// 下推进 WHERE（参数化；`personal:%` 固定字面量——无注入面），
-    /// 分页窗口在过滤后行集上取（分页精确，R-M10-1）。
+    /// 分页窗口在过滤后行集上取（分页精确，R-M10-1 同裁定）。
     async fn list_memories_visible(
         &self,
         type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
         scope: Option<&[String]>,
+        not_type: Option<&[MemoryType]>,
+        not_scope: Option<&[String]>,
         view: &ScopeView,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
-        self.list_memories_ranged(type_, status, scope, Some(view), None, false, limit, offset)
-            .await
+        self.list_memories_ranged(
+            type_,
+            status,
+            scope,
+            not_type,
+            not_scope,
+            Some(view),
+            None,
+            false,
+            limit,
+            offset,
+        )
+        .await
     }
 
     /// 时间区间列表（M13，trait 面）：既有过滤栈与 created_at 闭区间的
     /// AND 组合下推进 WHERE（TIMESTAMPTZ 绑 `DateTime<Utc>` 原生时刻
     /// 比较——+08:00 与 Z 同一时刻同谓词，归一见 [`TimeRange`]）。
+    /// M86 A7：not_type/not_scope NOT 排除同栈下推。
     async fn list_memories_ranged(
         &self,
         type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
         scope: Option<&[String]>,
+        not_type: Option<&[MemoryType]>,
+        not_scope: Option<&[String]>,
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
@@ -2257,6 +2356,8 @@ impl StoreBackend for PgStore {
             type_,
             status,
             scope,
+            not_type,
+            not_scope,
             view,
             range,
             exclude_expired,
@@ -7047,14 +7148,14 @@ mod dual_tests {
         );
         // 列表 exclude 面隐身 / 全量面可见
         let vis = s
-            .list_memories_ranged(None, None, None, None, None, true, 100, 0)
+            .list_memories_ranged(None, None, None, None, None, None, None, true, 100, 0)
             .await
             .unwrap();
         let ids: Vec<&str> = vis.iter().map(|m| m.id.as_str()).collect();
         assert!(!ids.contains(&e.id.as_str()), "过期行 exclude 面隐身");
         assert!(ids.contains(&l.id.as_str()) && ids.contains(&f.id.as_str()));
         let all = s
-            .list_memories_ranged(None, None, None, None, None, false, 100, 0)
+            .list_memories_ranged(None, None, None, None, None, None, None, false, 100, 0)
             .await
             .unwrap();
         assert_eq!(all.len(), 3, "全量面不过滤");
@@ -7121,7 +7222,10 @@ mod dual_tests {
 
             // 空切片 → Ok 空转
             b.touch_accessed(&[]).await.unwrap();
-            let mems = b.list_memories(None, None, None, 10, 0).await.unwrap();
+            let mems = b
+                .list_memories(None, None, None, None, None, 10, 0)
+                .await
+                .unwrap();
             assert!(
                 mems.iter().all(|m| m.last_accessed_at.is_none()),
                 "[{name}] 空切片不得回写任何行"
@@ -7131,7 +7235,10 @@ mod dual_tests {
             b.touch_accessed(&[m1.id.clone(), "01NOPE".into(), m2.id.clone()])
                 .await
                 .unwrap();
-            let mems = b.list_memories(None, None, None, 10, 0).await.unwrap();
+            let mems = b
+                .list_memories(None, None, None, None, None, 10, 0)
+                .await
+                .unwrap();
             let accessed_of = |id: &str| {
                 mems.iter()
                     .find(|m| m.id == id)
@@ -8162,7 +8269,7 @@ mod dual_tests {
             m.status = MemoryStatus::Active;
             let m = b.add_memory(&m).await.unwrap();
             let modified_before = b
-                .list_memories(None, None, None, 10, 0)
+                .list_memories(None, None, None, None, None, 10, 0)
                 .await
                 .unwrap()
                 .into_iter()
@@ -8403,7 +8510,15 @@ mod dual_tests {
             let a = b.add_memory(&nm("first")).await.unwrap();
             let b2 = b.add_memory(&nm("second")).await.unwrap();
             let list = b
-                .list_memories(None, None, Some(&["personal:hjx".to_string()][..]), 10, 0)
+                .list_memories(
+                    None,
+                    None,
+                    Some(&["personal:hjx".to_string()][..]),
+                    None,
+                    None,
+                    10,
+                    0,
+                )
                 .await
                 .unwrap();
             assert_eq!(list[0].id, b2.id, "[{name}] 新的在前");
@@ -8437,6 +8552,8 @@ mod dual_tests {
                     Some(std::slice::from_ref(&MemoryType::Semantic)),
                     Some(&MemoryStatus::Active),
                     Some(&["team:eng".to_string()][..]),
+                    None,
+                    None,
                     10,
                     0,
                 )
@@ -8446,7 +8563,7 @@ mod dual_tests {
             assert_eq!(sem[0].type_, MemoryType::Semantic, "[{name}]");
 
             let pending = b
-                .list_memories(None, Some(&MemoryStatus::Pending), None, 10, 0)
+                .list_memories(None, Some(&MemoryStatus::Pending), None, None, None, 10, 0)
                 .await
                 .unwrap();
             assert_eq!(pending.len(), 2, "[{name}]");
@@ -8455,7 +8572,10 @@ mod dual_tests {
                 "[{name}]"
             );
 
-            let limited = b.list_memories(None, None, None, 1, 0).await.unwrap();
+            let limited = b
+                .list_memories(None, None, None, None, None, 1, 0)
+                .await
+                .unwrap();
             assert_eq!(limited.len(), 1, "[{name}] SQL LIMIT 生效");
         }
     }
@@ -9472,7 +9592,18 @@ mod dual_tests {
         view: &ScopeView,
     ) -> (Vec<String>, Vec<String>) {
         let mut sql_ids: Vec<String> = b
-            .list_memories_ranged(None, None, None, Some(view), None, false, 100, 0)
+            .list_memories_ranged(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(view),
+                None,
+                false,
+                100,
+                0,
+            )
             .await
             .unwrap()
             .into_iter()
@@ -13323,7 +13454,7 @@ mod dual_tests {
             // → 不可见
             let view = ScopeView::new("bob", b.list_acl().await.unwrap(), Vec::new(), Vec::new());
             let all = b
-                .list_memories_visible(None, None, None, &view, 100, 0)
+                .list_memories_visible(None, None, None, None, None, &view, 100, 0)
                 .await
                 .unwrap();
             let got: Vec<&str> = all.iter().map(|m| m.scope.as_str()).collect();
@@ -13364,7 +13495,7 @@ mod dual_tests {
             let mut paged: Vec<String> = Vec::new();
             for off in [0u32, 2, 4, 6] {
                 let page = b
-                    .list_memories_visible(None, None, None, &view, 2, off)
+                    .list_memories_visible(None, None, None, None, None, &view, 2, off)
                     .await
                     .unwrap();
                 assert!(page.len() <= 2, "[{name}] 页宽不超 limit");
@@ -13374,7 +13505,10 @@ mod dual_tests {
             assert_eq!(paged, full, "[{name}] 分页窗口 = 过滤后行集的连续切片");
 
             // SQL 谓词 vs 内存版逐行一致（R-M10-1 语义统一）
-            let everything = b.list_memories(None, None, None, 100, 0).await.unwrap();
+            let everything = b
+                .list_memories(None, None, None, None, None, 100, 0)
+                .await
+                .unwrap();
             // M32: 语料入 personal:alice:lingtai（I1 裁定锁行）与
             // personal:bob2 → 全量 10 行（bob 可见集不变：alice 子树行被
             // base ACL 行的精确口径挡在外面）
@@ -13390,7 +13524,16 @@ mod dual_tests {
 
             // scope 参数与谓词正交组合（team 精确 + bob 可见）
             let team = b
-                .list_memories_visible(None, None, Some(&["team:x".to_string()][..]), &view, 10, 0)
+                .list_memories_visible(
+                    None,
+                    None,
+                    Some(&["team:x".to_string()][..]),
+                    None,
+                    None,
+                    &view,
+                    10,
+                    0,
+                )
                 .await
                 .unwrap();
             assert_eq!(team.len(), 1, "[{name}] scope+谓词组合");
@@ -13401,7 +13544,7 @@ mod dual_tests {
             let alice_view =
                 ScopeView::new("alice", b.list_acl().await.unwrap(), Vec::new(), Vec::new());
             let a_all = b
-                .list_memories_visible(None, None, None, &alice_view, 100, 0)
+                .list_memories_visible(None, None, None, None, None, &alice_view, 100, 0)
                 .await
                 .unwrap();
             assert_eq!(a_all.len(), 5, "[{name}] alice 视角可见行数");
@@ -13421,7 +13564,16 @@ mod dual_tests {
             // 状态过滤与谓词组合（nm 缺省 Pending；Active 集合下仅 team/global
             // 的 Active 播种……此处用 Pending 全量核对：10 行全 Pending）
             let pending = b
-                .list_memories_visible(None, Some(&MemoryStatus::Pending), None, &view, 100, 0)
+                .list_memories_visible(
+                    None,
+                    Some(&MemoryStatus::Pending),
+                    None,
+                    None,
+                    None,
+                    &view,
+                    100,
+                    0,
+                )
                 .await
                 .unwrap();
             assert_eq!(pending.len(), 6, "[{name}] 状态+可见谓词组合");
@@ -13472,7 +13624,15 @@ mod dual_tests {
 
             // 列表前缀：team:eng* = 父 + 两子（兄弟/中文/其他不命中）
             let got = b
-                .list_memories(None, None, Some(&["team:eng*".to_string()][..]), 100, 0)
+                .list_memories(
+                    None,
+                    None,
+                    Some(&["team:eng*".to_string()][..]),
+                    None,
+                    None,
+                    100,
+                    0,
+                )
                 .await
                 .unwrap();
             let mut scopes: Vec<&str> = got.iter().map(|m| m.scope.as_str()).collect();
@@ -13496,7 +13656,15 @@ mod dual_tests {
 
             // 精确（无星）零漂移
             let got = b
-                .list_memories(None, None, Some(&["team:eng".to_string()][..]), 100, 0)
+                .list_memories(
+                    None,
+                    None,
+                    Some(&["team:eng".to_string()][..]),
+                    None,
+                    None,
+                    100,
+                    0,
+                )
                 .await
                 .unwrap();
             assert_eq!(got.len(), 1, "[{name}] 无星精确等值");
@@ -13509,6 +13677,8 @@ mod dual_tests {
                     None,
                     None,
                     Some(&["personal:*".to_string()][..]),
+                    None,
+                    None,
                     &view,
                     100,
                     0,
@@ -13546,7 +13716,7 @@ mod dual_tests {
 
             // 纯星 → Invalid（两后端同 400 语义）
             let err = b
-                .list_memories(None, None, Some(&["*".to_string()][..]), 10, 0)
+                .list_memories(None, None, Some(&["*".to_string()][..]), None, None, 10, 0)
                 .await
                 .unwrap_err();
             assert!(
@@ -13662,7 +13832,7 @@ mod dual_tests {
 
             // 列表 SQL 直查面（type IN 下推，与 tantivy 同集合）
             let rows = b
-                .list_memories(Some(&types_multi[..]), None, None, 100, 0)
+                .list_memories(Some(&types_multi[..]), None, None, None, None, 100, 0)
                 .await
                 .unwrap();
             assert_eq!(
@@ -13760,7 +13930,7 @@ mod dual_tests {
 
             // 列表 SQL 直查面（OR-of-段 下推）
             let rows = b
-                .list_memories(None, None, Some(&segs_multi[..]), 100, 0)
+                .list_memories(None, None, Some(&segs_multi[..]), None, None, 100, 0)
                 .await
                 .unwrap();
             assert_eq!(
@@ -13847,7 +14017,15 @@ mod dual_tests {
 
             // 列表 SQL 直查面
             let rows = b
-                .list_memories(Some(&types_multi[..]), None, Some(&segs_multi[..]), 100, 0)
+                .list_memories(
+                    Some(&types_multi[..]),
+                    None,
+                    Some(&segs_multi[..]),
+                    None,
+                    None,
+                    100,
+                    0,
+                )
                 .await
                 .unwrap();
             assert_eq!(
@@ -13947,7 +14125,10 @@ mod dual_tests {
                 ("type", Some(&[][..] as &[MemoryType]), None),
                 ("scope", None, Some(&[][..] as &[String])),
             ] {
-                let rows = b.list_memories(types, None, scopes, 100, 0).await.unwrap();
+                let rows = b
+                    .list_memories(types, None, scopes, None, None, 100, 0)
+                    .await
+                    .unwrap();
                 assert!(rows.is_empty(), "[{name}] 列表 SQL {label} 空列表恒假");
             }
 
@@ -14010,6 +14191,394 @@ mod dual_tests {
         }
     }
 
+    // ---- M86 A7（M62 复合过滤补排除）：not_type/not_scope 布尔 NOT——
+    //      双后端等价（语料与集合级口径沿 M62 形态；knn 前置不扩展
+    //      KnnFilter，向量候选经融合管线候选面后滤，故无 knn 直查段）----
+
+    /// A7：not_type 排除——命中集 = 无 NOT 基线减去排除 type 的命中
+    /// （排除后命中集缩）；`Some(vec![])` 否定空集 = 恒不排除（与正面
+    /// 空列表恒假互为镜像的诚实语义锚）。三面沿 M62 形态：tantivy 面
+    /// （无 embedder 的 hybrid = 纯 BM25）+ 列表 SQL 直查面（NOT IN
+    /// 下推）；pg_search 主路径段在 harness 持 [`PG_GUARD`] 窗口内以
+    /// unguarded 副本并存（R2 同因）。
+    #[tokio::test]
+    async fn search_not_type_exclusion_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+                .await
+                .unwrap();
+            let id2scope = seed_m62_corpus(&lt).await;
+            let not_types = [MemoryType::Episodic];
+            // 排除 episodic → {team:b:c, project:x, personal:hjx}
+            let expect = vec![
+                "personal:hjx".to_string(),
+                "project:x".to_string(),
+                "team:b:c".to_string(),
+            ];
+
+            // tantivy 面 + 否定空集恒不排除锚（= 无 NOT 基线全量 4 条）
+            for (not_types, want) in [
+                (Some(not_types.to_vec()), expect.clone()),
+                (
+                    None,
+                    vec![
+                        "personal:hjx".to_string(),
+                        "project:x".to_string(),
+                        "team:a".to_string(),
+                        "team:b:c".to_string(),
+                    ],
+                ),
+                (
+                    Some(vec![]),
+                    vec![
+                        "personal:hjx".to_string(),
+                        "project:x".to_string(),
+                        "team:a".to_string(),
+                        "team:b:c".to_string(),
+                    ],
+                ),
+            ] {
+                let f = MemFilter {
+                    not_type: not_types.clone(),
+                    ..MemFilter::default()
+                };
+                let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
+                assert_eq!(
+                    m62_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
+                    want,
+                    "[{name}] tantivy not_type 排除命中集（not_type={not_types:?}）"
+                );
+            }
+
+            // 列表 SQL 直查面（type NOT IN 下推，与 tantivy 同集合）
+            let rows = b
+                .list_memories_ranged(
+                    None,
+                    None,
+                    None,
+                    Some(&not_types[..]),
+                    None,
+                    None,
+                    None,
+                    false,
+                    100,
+                    0,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                m62_scope_keys(&id2scope, rows.into_iter().map(|m| m.id)),
+                expect,
+                "[{name}] 列表 SQL type NOT IN 命中集"
+            );
+        }
+        // pg_search 主路径（skip-if-missing，R2：harness 窗口内 unguarded
+        // 副本并存；pgsearch-only 形态回落自带锁——同 M62 注记）
+        let pgsearch: Option<(PgStore, Option<tokio::sync::MutexGuard<'static, ()>>)> =
+            if h._pg_guard.is_some() {
+                pgsearch_under_guard().await.map(|s| (s, None))
+            } else {
+                pgsearch_only().await.map(|c| (c.store, Some(c._guard)))
+            };
+        if let Some((pgs, _g)) = pgsearch {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
+                .await
+                .unwrap();
+            let id2scope = seed_m62_corpus(&lt).await;
+            let f = MemFilter {
+                not_type: Some(vec![MemoryType::Episodic]),
+                ..MemFilter::default()
+            };
+            let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
+            assert_eq!(
+                m62_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
+                vec![
+                    "personal:hjx".to_string(),
+                    "project:x".to_string(),
+                    "team:b:c".to_string(),
+                ],
+                "pg_search 主路径 not_type 排除命中集"
+            );
+        }
+    }
+
+    /// A7：not_scope 段星排除——段语法与正面 scope 完全一致（尾星前缀
+    /// 递归排除子树 / 精确段排除单点）；三面同测试一。
+    #[tokio::test]
+    async fn search_not_scope_star_segment_exclusion_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+                .await
+                .unwrap();
+            let id2scope = seed_m62_corpus(&lt).await;
+            // 前缀段 team:* 排除整个 team 子树；精确段 personal:hjx 排除单点
+            let star_segs = vec!["team:*".to_string()];
+            let star_expect = vec!["personal:hjx".to_string(), "project:x".to_string()];
+            let exact_segs = vec!["personal:hjx".to_string()];
+            let exact_expect = vec![
+                "project:x".to_string(),
+                "team:a".to_string(),
+                "team:b:c".to_string(),
+            ];
+
+            // tantivy 面
+            for (segs, want) in [
+                (star_segs.clone(), star_expect.clone()),
+                (exact_segs.clone(), exact_expect.clone()),
+            ] {
+                let f = MemFilter {
+                    not_scope: Some(segs),
+                    ..MemFilter::default()
+                };
+                let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
+                assert_eq!(
+                    m62_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
+                    want,
+                    "[{name}] tantivy not_scope 段星排除命中集"
+                );
+            }
+
+            // 列表 SQL 直查面（NOT (scope = ? OR substr(…) = ? …) 下推）
+            let rows = b
+                .list_memories_ranged(
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&star_segs[..]),
+                    None,
+                    None,
+                    false,
+                    100,
+                    0,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                m62_scope_keys(&id2scope, rows.into_iter().map(|m| m.id)),
+                star_expect,
+                "[{name}] 列表 SQL not_scope 前缀段排除命中集"
+            );
+        }
+        // pg_search 主路径（skip-if-missing，R2 同因）
+        let pgsearch: Option<(PgStore, Option<tokio::sync::MutexGuard<'static, ()>>)> =
+            if h._pg_guard.is_some() {
+                pgsearch_under_guard().await.map(|s| (s, None))
+            } else {
+                pgsearch_only().await.map(|c| (c.store, Some(c._guard)))
+            };
+        if let Some((pgs, _g)) = pgsearch {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
+                .await
+                .unwrap();
+            let id2scope = seed_m62_corpus(&lt).await;
+            let f = MemFilter {
+                not_scope: Some(vec!["team:*".to_string()]),
+                ..MemFilter::default()
+            };
+            let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
+            assert_eq!(
+                m62_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
+                vec!["personal:hjx".to_string(), "project:x".to_string(),],
+                "pg_search 主路径 not_scope 段星排除命中集"
+            );
+        }
+    }
+
+    /// A7：正面 + 负面组合——NOT 与正面过滤跨字段 AND：type=[episodic,
+    /// semantic]（{team:a,team:b:c}）× not_scope=[team:b*] → {team:a}；
+    /// type=[episodic,semantic,procedural] × not_type=[procedural] →
+    /// {team:a,team:b:c}（负面 type 排除不掉正面 type 未含的行——组合
+    /// 是先正面后否定的交集语义）。三面同测试一。
+    #[tokio::test]
+    async fn search_positive_and_not_filters_combined_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+                .await
+                .unwrap();
+            let id2scope = seed_m62_corpus(&lt).await;
+            let types_pos = [MemoryType::Episodic, MemoryType::Semantic];
+            let not_scope_segs = vec!["team:b*".to_string()];
+            let expect = vec!["team:a".to_string()];
+
+            // tantivy 面（正面 type 字段内 OR × NOT 跨字段 AND）
+            let f = MemFilter {
+                type_: Some(types_pos.to_vec()),
+                not_scope: Some(not_scope_segs.clone()),
+                ..MemFilter::default()
+            };
+            let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
+            assert_eq!(
+                m62_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
+                expect,
+                "[{name}] tantivy 正面×NOT 组合命中集"
+            );
+
+            // 列表 SQL 直查面
+            let rows = b
+                .list_memories_ranged(
+                    Some(&types_pos[..]),
+                    None,
+                    None,
+                    None,
+                    Some(&not_scope_segs[..]),
+                    None,
+                    None,
+                    false,
+                    100,
+                    0,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                m62_scope_keys(&id2scope, rows.into_iter().map(|m| m.id)),
+                expect,
+                "[{name}] 列表 SQL 正面×NOT 组合命中集"
+            );
+
+            // 正面 type 多值 × not_type（负面只作用于正面并集内）
+            let f = MemFilter {
+                type_: Some(vec![
+                    MemoryType::Episodic,
+                    MemoryType::Semantic,
+                    MemoryType::Procedural,
+                ]),
+                not_type: Some(vec![MemoryType::Procedural]),
+                ..MemFilter::default()
+            };
+            let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
+            assert_eq!(
+                m62_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
+                vec!["team:a".to_string(), "team:b:c".to_string()],
+                "[{name}] tantivy 正面 type × not_type 组合命中集"
+            );
+        }
+        // pg_search 主路径（skip-if-missing，R2 同因）
+        let pgsearch: Option<(PgStore, Option<tokio::sync::MutexGuard<'static, ()>>)> =
+            if h._pg_guard.is_some() {
+                pgsearch_under_guard().await.map(|s| (s, None))
+            } else {
+                pgsearch_only().await.map(|c| (c.store, Some(c._guard)))
+            };
+        if let Some((pgs, _g)) = pgsearch {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
+                .await
+                .unwrap();
+            let id2scope = seed_m62_corpus(&lt).await;
+            let f = MemFilter {
+                type_: Some(vec![MemoryType::Episodic, MemoryType::Semantic]),
+                not_scope: Some(vec!["team:b*".to_string()]),
+                ..MemFilter::default()
+            };
+            let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
+            assert_eq!(
+                m62_scope_keys(&id2scope, hits.iter().map(|h| h.id.clone())),
+                vec!["team:a".to_string()],
+                "pg_search 主路径正面×NOT 组合命中集"
+            );
+        }
+    }
+
+    /// A7：全排空结果——not_type 覆盖语料全部 type / not_scope 段覆盖
+    /// 全部 scope 子树 → 两面（tantivy / 列表 SQL）皆空（spec 记档：
+    /// 极端全排场景结果为空属预期语义）。三面同测试一（knn 面不扩展，
+    /// 无 knn 段）。
+    #[tokio::test]
+    async fn search_not_filter_excluding_all_yields_empty_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+                .await
+                .unwrap();
+            seed_m62_corpus(&lt).await;
+            let all_types = [
+                MemoryType::Episodic,
+                MemoryType::Semantic,
+                MemoryType::Procedural,
+                MemoryType::Feedback,
+            ];
+            let all_scope_segs = vec![
+                "team:*".to_string(),
+                "project:*".to_string(),
+                "personal:*".to_string(),
+            ];
+
+            // tantivy 面（两路全排形态）
+            for (label, f) in [
+                (
+                    "not_type 全排",
+                    MemFilter {
+                        not_type: Some(all_types.to_vec()),
+                        ..MemFilter::default()
+                    },
+                ),
+                (
+                    "not_scope 全排",
+                    MemFilter {
+                        not_scope: Some(all_scope_segs.clone()),
+                        ..MemFilter::default()
+                    },
+                ),
+            ] {
+                let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
+                assert!(hits.is_empty(), "[{name}] tantivy {label}应空结果");
+            }
+
+            // 列表 SQL 直查面
+            for (label, not_types, not_scopes) in [
+                ("not_type 全排", Some(&all_types[..] as &[MemoryType]), None),
+                (
+                    "not_scope 全排",
+                    None,
+                    Some(&all_scope_segs[..] as &[String]),
+                ),
+            ] {
+                let rows = b
+                    .list_memories_ranged(
+                        None, None, None, not_types, not_scopes, None, None, false, 100, 0,
+                    )
+                    .await
+                    .unwrap();
+                assert!(rows.is_empty(), "[{name}] 列表 SQL {label}应空结果");
+            }
+        }
+        // pg_search 主路径（skip-if-missing，R2 同因）
+        let pgsearch: Option<(PgStore, Option<tokio::sync::MutexGuard<'static, ()>>)> =
+            if h._pg_guard.is_some() {
+                pgsearch_under_guard().await.map(|s| (s, None))
+            } else {
+                pgsearch_only().await.map(|c| (c.store, Some(c._guard)))
+            };
+        if let Some((pgs, _g)) = pgsearch {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
+                .await
+                .unwrap();
+            seed_m62_corpus(&lt).await;
+            let f = MemFilter {
+                not_type: Some(vec![
+                    MemoryType::Episodic,
+                    MemoryType::Semantic,
+                    MemoryType::Procedural,
+                    MemoryType::Feedback,
+                ]),
+                ..MemFilter::default()
+            };
+            let hits = lt.hybrid_search("连接", &f, 10).await.unwrap();
+            assert!(hits.is_empty(), "pg_search 主路径 not_type 全排应空结果");
+        }
+    }
+
     // ---- M13（spec §12.9-1）：created_at 时间区间（双后端，trait 面） ----
 
     /// 时间语料播种（双后端同序）：按插入序落 5 条——a(team:eng:be/
@@ -14067,7 +14636,7 @@ mod dual_tests {
                 .unwrap()
                 .unwrap();
             let got = b
-                .list_memories_ranged(None, None, None, None, Some(&r), false, 100, 0)
+                .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 100, 0)
                 .await
                 .unwrap();
             assert_eq!(
@@ -14081,7 +14650,18 @@ mod dual_tests {
                 .unwrap()
                 .unwrap();
             let got = b
-                .list_memories_ranged(None, None, None, None, Some(&r_until), false, 100, 0)
+                .list_memories_ranged(
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&r_until),
+                    false,
+                    100,
+                    0,
+                )
                 .await
                 .unwrap();
             assert_eq!(
@@ -14100,11 +14680,22 @@ mod dual_tests {
                 .unwrap()
                 .unwrap();
             let got_cst = b
-                .list_memories_ranged(None, None, None, None, Some(&r_cst), false, 100, 0)
+                .list_memories_ranged(
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&r_cst),
+                    false,
+                    100,
+                    0,
+                )
                 .await
                 .unwrap();
             let got_z = b
-                .list_memories_ranged(None, None, None, None, Some(&r), false, 100, 0)
+                .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 100, 0)
                 .await
                 .unwrap();
             assert_eq!(
@@ -14116,7 +14707,7 @@ mod dual_tests {
             // 分页精确：since=b 行集按 modified_at DESC = [e,d,c,b]，
             // limit=2 offset=1 → {c,d}
             let got = b
-                .list_memories_ranged(None, None, None, None, Some(&r), false, 2, 1)
+                .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 2, 1)
                 .await
                 .unwrap();
             assert_eq!(
@@ -14131,6 +14722,8 @@ mod dual_tests {
                     None,
                     None,
                     Some(&["team:eng*".to_string()][..]),
+                    None,
+                    None,
                     None,
                     Some(&r),
                     false,
@@ -14147,6 +14740,8 @@ mod dual_tests {
                     Some(&MemoryStatus::Active),
                     Some(&["team:eng*".to_string()][..]),
                     None,
+                    None,
+                    None,
                     Some(&r),
                     false,
                     100,
@@ -14158,7 +14753,18 @@ mod dual_tests {
             // 组合：行级 ACL（bob 视角）+ since → c(personal:alice) 不可见
             let view = ScopeView::new("bob", b.list_acl().await.unwrap(), Vec::new(), Vec::new());
             let got = b
-                .list_memories_ranged(None, None, None, Some(&view), Some(&r), false, 100, 0)
+                .list_memories_ranged(
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&view),
+                    Some(&r),
+                    false,
+                    100,
+                    0,
+                )
                 .await
                 .unwrap();
             assert_eq!(
@@ -14218,7 +14824,7 @@ mod dual_tests {
             .unwrap()
             .unwrap();
             let got = b
-                .list_memories_ranged(None, None, None, None, Some(&r), false, 10, 0)
+                .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 10, 0)
                 .await
                 .unwrap();
             let seq: Vec<String> = got.iter().map(|m| m.id.clone()).collect();
@@ -14262,7 +14868,7 @@ mod dual_tests {
             .unwrap()
             .unwrap();
             let got = b
-                .list_memories_ranged(None, None, None, None, Some(&r), false, 10, 0)
+                .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 10, 0)
                 .await
                 .unwrap();
             let seq: Vec<String> = got.iter().map(|m| m.id.clone()).collect();
@@ -14280,7 +14886,18 @@ mod dual_tests {
             .unwrap()
             .unwrap();
             let got_cst = b
-                .list_memories_ranged(None, None, None, None, Some(&r_cst), false, 10, 0)
+                .list_memories_ranged(
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&r_cst),
+                    false,
+                    10,
+                    0,
+                )
                 .await
                 .unwrap();
             assert_eq!(
@@ -14310,7 +14927,7 @@ mod dual_tests {
             .unwrap()
             .unwrap();
         let got = b
-            .list_memories_ranged(None, None, None, None, Some(&r), false, 10, 0)
+            .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 10, 0)
             .await
             .unwrap();
         assert!(got.is_empty(), "[{name}] since=行+789ns 应排除：{got:?}");
@@ -14320,7 +14937,7 @@ mod dual_tests {
             .unwrap()
             .unwrap();
         let got = b
-            .list_memories_ranged(None, None, None, None, Some(&r), false, 10, 0)
+            .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 10, 0)
             .await
             .unwrap();
         assert!(got.is_empty(), "[{name}] +08:00 形态同判排除");
@@ -14328,7 +14945,7 @@ mod dual_tests {
         // 对照：since = 行原值（µs 对齐）→ 闭区间恰好命中
         let r = TimeRange::parse_opt(Some(PIN), None).unwrap().unwrap();
         let got = b
-            .list_memories_ranged(None, None, None, None, Some(&r), false, 10, 0)
+            .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 10, 0)
             .await
             .unwrap();
         assert_eq!(got.len(), 1, "[{name}] µs 对齐闭下界恰好命中");
@@ -14362,7 +14979,7 @@ mod dual_tests {
             .unwrap()
             .unwrap();
         let got = b
-            .list_memories_ranged(None, None, None, None, Some(&r), false, 10, 0)
+            .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 10, 0)
             .await
             .unwrap();
         assert!(got.is_empty(), "[{name}] until=行-789ns 同判排除");
@@ -14889,7 +15506,7 @@ mod dual_tests {
             .await
             .unwrap();
         assert_eq!(
-            s2.list_memories(None, None, None, 10, 0)
+            s2.list_memories(None, None, None, None, None, 10, 0)
                 .await
                 .unwrap()
                 .len(),
@@ -15143,7 +15760,7 @@ mod dual_tests {
         let anchor = nm("M20 守卫持有期间的并发写锚点");
         let (w, r) = tokio::join!(
             s.add_memory(&anchor),
-            s.list_memories(None, None, None, 10, 0),
+            s.list_memories(None, None, None, None, None, 10, 0),
         );
         w.unwrap();
         assert_eq!(r.unwrap().len(), 1, "守卫持有期间池照常借还");
@@ -15553,7 +16170,7 @@ mod dual_tests {
 
         let view = crate::backend::ScopeView::new("bob", Vec::new(), Vec::new(), Vec::new());
         let vis = s
-            .list_memories_visible(None, None, None, &view, 10, 0)
+            .list_memories_visible(None, None, None, None, None, &view, 10, 0)
             .await
             .unwrap();
         let got: Vec<&str> = vis.iter().map(|m| m.scope.as_str()).collect();
@@ -15566,7 +16183,11 @@ mod dual_tests {
             "小写 personal:alice 无行不可见"
         );
         // SQL 谓词 vs 内存版逐行一致
-        for m in &s.list_memories(None, None, None, 10, 0).await.unwrap() {
+        for m in &s
+            .list_memories(None, None, None, None, None, 10, 0)
+            .await
+            .unwrap()
+        {
             assert_eq!(
                 vis.iter().any(|v| v.id == m.id),
                 view.is_visible(&m.scope),
@@ -15577,7 +16198,7 @@ mod dual_tests {
         // 对照：小写态本人可见（alice 视角，无 ACL 行）
         let alice = crate::backend::ScopeView::new("alice", Vec::new(), Vec::new(), Vec::new());
         let a_vis = s
-            .list_memories_visible(None, None, None, &alice, 10, 0)
+            .list_memories_visible(None, None, None, None, None, &alice, 10, 0)
             .await
             .unwrap();
         assert!(a_vis.iter().any(|m| m.id == lower.id), "本人 personal 可见");
@@ -16185,7 +16806,10 @@ mod dual_tests {
         let s2 = PgStore::connect(&restore_dsn, 2, Bm25Backend::Tantivy)
             .await
             .unwrap();
-        let mems = s2.list_memories(None, None, None, 10, 0).await.unwrap();
+        let mems = s2
+            .list_memories(None, None, None, None, None, 10, 0)
+            .await
+            .unwrap();
         assert_eq!(mems.len(), 2, "恢复库应读回快照前的两条记忆");
         assert!(
             mems.iter().any(|m| m.body == "快照恢复记忆甲"),
@@ -16588,7 +17212,7 @@ mod dual_tests {
         }
         let sqlite_by_id: std::collections::HashMap<String, String> = lt_sqlite
             .store
-            .list_memories(None, None, None, u32::MAX, 0)
+            .list_memories(None, None, None, None, None, u32::MAX, 0)
             .await
             .unwrap()
             .into_iter()
@@ -16613,7 +17237,7 @@ mod dual_tests {
             }
             let pg_by_id: std::collections::HashMap<String, String> = lt_pg
                 .store
-                .list_memories(None, None, None, u32::MAX, 0)
+                .list_memories(None, None, None, None, None, u32::MAX, 0)
                 .await
                 .unwrap()
                 .into_iter()

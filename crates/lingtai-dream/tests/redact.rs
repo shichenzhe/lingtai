@@ -106,7 +106,7 @@ async fn encode_redacts_input_and_output_and_counts() {
 
     let mems = lt
         .store
-        .list_memories(None, None, None, u32::MAX, 0)
+        .list_memories(None, None, None, None, None, u32::MAX, 0)
         .await
         .unwrap();
     assert_eq!(mems.len(), 1);
@@ -147,7 +147,7 @@ async fn encode_redact_off_passes_through() {
     assert!(body.contains("hunter2"));
     let mems = lt
         .store
-        .list_memories(None, None, None, u32::MAX, 0)
+        .list_memories(None, None, None, None, None, u32::MAX, 0)
         .await
         .unwrap();
     assert!(
@@ -274,7 +274,7 @@ async fn upgrade_redacts_cluster_input_and_proposal_body() {
     // 提议（semantic）body 已脱敏；原件 episodic 保持 2 条
     let all = lt
         .store
-        .list_memories(None, None, None, u32::MAX, 0)
+        .list_memories(None, None, None, None, None, u32::MAX, 0)
         .await
         .unwrap();
     let semantic: Vec<_> = all
@@ -350,7 +350,7 @@ async fn encode_redacts_output_title() {
     assert!(rep.redacted >= 1, "title 命中计入报告：{rep:?}");
     let mems = lt
         .store
-        .list_memories(None, None, None, u32::MAX, 0)
+        .list_memories(None, None, None, None, None, u32::MAX, 0)
         .await
         .unwrap();
     assert_eq!(mems.len(), 1);
@@ -411,7 +411,7 @@ async fn upgrade_redacts_proposal_title() {
     assert!(rep.redacted >= 1, "title 命中计入报告：{rep:?}");
     let all = lt
         .store
-        .list_memories(None, None, None, u32::MAX, 0)
+        .list_memories(None, None, None, None, None, u32::MAX, 0)
         .await
         .unwrap();
     let semantic: Vec<_> = all
@@ -472,7 +472,7 @@ async fn audit_redacts_correction_in_new_entry_body() {
     );
     let active = lt
         .store
-        .list_memories(None, Some(&MemoryStatus::Active), None, 10, 0)
+        .list_memories(None, Some(&MemoryStatus::Active), None, None, None, 10, 0)
         .await
         .unwrap();
     assert_eq!(active.len(), 1, "新代旧：新条是唯一 active");

@@ -255,7 +255,7 @@ pub async fn entity_pass(
     let mut owners: BTreeSet<String> = BTreeSet::new();
     let all = lt
         .store
-        .list_memories(None, None, None, u32::MAX, 0)
+        .list_memories(None, None, None, None, None, u32::MAX, 0)
         .await?;
     for m in &all {
         if let Some(owner) = owner_of_scope_str(&m.scope, DEFAULT_OWNER) {

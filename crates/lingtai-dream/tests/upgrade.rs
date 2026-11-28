@@ -132,6 +132,8 @@ async fn semantics_of(lt: &Lingtai, status: MemoryStatus) -> Vec<Memory> {
             Some(std::slice::from_ref(&MemoryType::Semantic)),
             Some(&status),
             None,
+            None,
+            None,
             100,
             0,
         )

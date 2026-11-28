@@ -178,7 +178,7 @@ pub async fn link_pass(
     let mut mem_by_id: HashMap<String, Memory> = HashMap::new();
     for m in lt
         .store
-        .list_memories(None, None, None, u32::MAX, 0)
+        .list_memories(None, None, None, None, None, u32::MAX, 0)
         .await?
     {
         if let Some(owner) = owner_of_scope_str(&m.scope, DEFAULT_OWNER) {

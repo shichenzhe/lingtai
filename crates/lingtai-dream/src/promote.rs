@@ -524,7 +524,15 @@ pub async fn promote_pass(
     // 近窗候选快照（modified_at DESC，scan 条）+ 向量全量
     let recent = lt
         .store
-        .list_memories(None, Some(&MemoryStatus::Active), None, scan as u32, 0)
+        .list_memories(
+            None,
+            Some(&MemoryStatus::Active),
+            None,
+            None,
+            None,
+            scan as u32,
+            0,
+        )
         .await?;
     let vectors = lt.store.get_all_vectors().await?;
     let vec_by_id: HashMap<String, Vec<f32>> =

@@ -186,7 +186,7 @@ async fn contradictory_without_correction_archives_old_no_successor() {
     // 不产新条：全库仍只此一条
     let all = lt
         .store
-        .list_memories(None, None, None, 10, 0)
+        .list_memories(None, None, None, None, None, 10, 0)
         .await
         .unwrap();
     assert_eq!(all.len(), 1, "无 correction 不产新条");
@@ -286,7 +286,7 @@ async fn contradictory_with_correction_supersedes_old_with_new_active() {
     // 新条：active、body=correction、type/scope/tags/sources/confidence 沿旧条
     let active = lt
         .store
-        .list_memories(None, Some(&MemoryStatus::Active), None, 10, 0)
+        .list_memories(None, Some(&MemoryStatus::Active), None, None, None, 10, 0)
         .await
         .unwrap();
     assert_eq!(active.len(), 1, "新条是唯一 active（旧条已归档）");
@@ -433,7 +433,7 @@ async fn rollback_after_supersede_restores_old_active() {
     // 新条不受扰：仍 active（人工翻案后双 active，由人接管）
     let active = lt
         .store
-        .list_memories(None, Some(&MemoryStatus::Active), None, 10, 0)
+        .list_memories(None, Some(&MemoryStatus::Active), None, None, None, 10, 0)
         .await
         .unwrap();
     assert_eq!(active.len(), 2, "旧条复活 + 新条保留 = 双 active");
@@ -1094,6 +1094,8 @@ async fn audit_resolves_configured_default_user_scope_to_default_owner() {
             None,
             None,
             Some(&["personal:accept:lingtai".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
