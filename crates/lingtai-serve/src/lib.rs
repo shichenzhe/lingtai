@@ -21,6 +21,7 @@ pub mod ingest_sched;
 pub mod l0;
 pub mod ldap;
 pub mod login;
+pub mod oauth;
 pub mod purge;
 pub mod rate_limit;
 pub mod ui;
@@ -132,7 +133,8 @@ impl Default for WebhookCfg {
     }
 }
 
-/// `[auth]` 段（M50，R-M50-I1 裁定：窄结构）：仅允许 `ldap` 子键——
+/// `[auth]` 段（M50，R-M50-I1 裁定：窄结构）：仅允许 `ldap`（M73 起增
+/// `oauth`）子键——
 /// `deny_unknown_fields` 使旧键（tokens/admins 等）与任何未知键在 TOML
 /// 解析层即报错（M15 前为解析吞下 + 启动报错，报错时机前移且指名键）；
 /// 段出现而无 ldap 子键（唯一到达形态 = 空段）仍走 M15 启动报错路径
@@ -144,6 +146,9 @@ impl Default for WebhookCfg {
 pub struct AuthSection {
     /// LDAP 身份源（M50 Task 2 配置面；认证逻辑后续 task 接线）。
     pub ldap: Option<LdapCfg>,
+    /// 内置 OAuth AS 配置（M73 Task 1 配置面——JWT HS256 签发密钥与
+    /// TTL；端点组/通道接线归后续 task，缺段 = 能力关闭零漂移）。
+    pub oauth: Option<oauth::OAuthCfg>,
 }
 
 /// LDAP 认证配置（`[auth.ldap]`，M50 Task 2）：两种绑定形态二选一——
@@ -3621,7 +3626,10 @@ mod tests {
         let cfg = parse_cfg("[auth]\n");
         assert_eq!(
             cfg.auth,
-            Some(AuthSection { ldap: None }),
+            Some(AuthSection {
+                ldap: None,
+                oauth: None
+            }),
             "空段 = 段出现（ldap 未配 → M15 路径）"
         );
         // 旧形态：未知键 TOML 解析层即拒（R-M50-I1 窄结构）
@@ -3647,7 +3655,10 @@ mod tests {
             reject_removed_auth_section(&cfg).is_ok(),
             "段缺失 = 现状兼容"
         );
-        cfg.auth = Some(AuthSection { ldap: None });
+        cfg.auth = Some(AuthSection {
+            ldap: None,
+            oauth: None,
+        });
         let msg = format!("{:#}", reject_removed_auth_section(&cfg).unwrap_err());
         for kw in [
             "[auth]",
@@ -3662,6 +3673,7 @@ mod tests {
         // [auth.ldap] 在场 → M15 检查放行（ldap 合法性归 validate_ldap）
         cfg.auth = Some(AuthSection {
             ldap: Some(LdapCfg::default()),
+            oauth: None,
         });
         assert!(
             reject_removed_auth_section(&cfg).is_ok(),
