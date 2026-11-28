@@ -21,7 +21,7 @@ use lingtai_ingest::extract::{
     IngestSegment, IngestStats, Redactor, machine_name, segment_session,
 };
 
-use crate::config::settings::resolve_client;
+use crate::config::settings::{resolve_client, resolve_vision};
 
 /// 单请求整体超时（与 watch 同额；transcript 单段 ≤24k chars，够用）。
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -36,6 +36,41 @@ pub struct ImportReport {
     pub redacted: BTreeMap<String, usize>,
     pub at_first: Option<String>,
     pub at_last: Option<String>,
+    /// M82：内嵌图片描述成功数（additive——docs agent + `llm.vision` 在场
+    /// 才非零，含缓存命中）。
+    pub images_described: usize,
+    /// M82：图片描述失败数（fail-open 原行保留）。
+    pub images_failed: usize,
+}
+
+/// M82 R-M82-5：core ChatClient 的描述器包装（孤儿规则——trait 在
+/// lingtai-ingest、ChatClient 在 lingtai-core，消费侧直 impl 不合法，
+/// newtype 一层桥接；ingest 仍零 core 依赖）。
+struct VisionChatClient(lingtai_core::llm::ChatClient);
+
+#[async_trait::async_trait]
+impl lingtai_ingest::vision::ImageDescriber for VisionChatClient {
+    async fn describe(&self, image_b64: &str, mime: &str) -> anyhow::Result<String> {
+        self.0
+            .complete_image(
+                "你是图片描述器。用一到两句中文客观描述图片内容（含图中可见文字的转写），不要猜测图中没有的信息。",
+                "描述这张图片。",
+                image_b64,
+                mime,
+                512,
+            )
+            .await
+    }
+}
+
+/// M82：ingest docs 图片描述注入（`run_import_with` 参数形态）。
+/// `cfg` = `[llm.vision]`；`cache_dir` None → 缺省 `~/.lingtai/imgcache`
+/// （R-M82-4：原图 sha256 键，跨轮去重）。独立参数而非函数内读配置：
+/// 测试注入 mock 端点 + tempdir 缓存（防真实家目录串扰），execute 侧
+/// 经 [`crate::config::settings::resolve_vision`] 解析后传入。
+pub(crate) struct VisionCtx<'a> {
+    pub cfg: &'a lingtai_core::llm::ChatCfg,
+    pub cache_dir: Option<&'a Path>,
 }
 
 /// ingest 子命令入口：解析服务端地址后走 [`run_import`]，stdout 打一行摘要。
@@ -52,6 +87,8 @@ pub fn execute(
     let base = reqwest::Url::parse(&client.server_url)
         .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", client.server_url))?;
     let auth = client.effective_auth_token().map(str::to_string);
+    // M82：[llm.vision]（文件不存在/无段 → None = 不做图片识别，零漂移）
+    let vision = resolve_vision(settings_path)?;
     let rt = tokio::runtime::Runtime::new()?;
     let rep = rt.block_on(run_import_with(
         ad,
@@ -61,13 +98,17 @@ pub fn execute(
         dry_run,
         &base,
         auth.as_deref(),
+        vision.as_ref().map(|cfg| VisionCtx {
+            cfg,
+            cache_dir: None,
+        }),
     ))?;
     let red: Vec<String> = rep
         .redacted
         .iter()
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
-    println!(
+    let mut summary = format!(
         "导入{}完成：agent {} | 会话 {} | 段 {} | 请求 {} | 跳过文件 {} | 时间 {} .. {} | redacted: {}",
         if dry_run { "（dry-run）" } else { "" },
         agent,
@@ -79,6 +120,14 @@ pub fn execute(
         rep.at_last.as_deref().unwrap_or("-"),
         red.join(" ")
     );
+    // M82：图片描述计数仅非零时拼入（未配置 vision 的既有输出逐字节不变）
+    if rep.images_described > 0 || rep.images_failed > 0 {
+        summary.push_str(&format!(
+            ", 图片描述 {}/失败 {}",
+            rep.images_described, rep.images_failed
+        ));
+    }
+    println!("{summary}");
     Ok(())
 }
 
@@ -95,11 +144,13 @@ pub(crate) async fn run_import(
     base: &reqwest::Url,
 ) -> Result<ImportReport> {
     let ad = registry(agent)?;
-    run_import_with(ad, path, since, limit, dry_run, base, None).await
+    run_import_with(ad, path, since, limit, dry_run, base, None, None).await
 }
 
 /// [`run_import`] 的 adapter 注入形态（execute 与测试共用；测试直接给
-/// fixture root，不依赖默认根存在性）。
+/// fixture root，不依赖默认根存在性）。`vision`：M82 图片描述注入
+/// （[`VisionCtx`]；None = 直通零漂移——既有调用面不变）。
+#[allow(clippy::too_many_arguments)] // M82 增 vision 一参超 7 上限（仓库既有口径）
 pub(crate) async fn run_import_with(
     ad: std::sync::Arc<dyn AgentAdapter>,
     path: Option<PathBuf>,
@@ -108,6 +159,7 @@ pub(crate) async fn run_import_with(
     dry_run: bool,
     base: &reqwest::Url,
     auth: Option<&str>,
+    vision: Option<VisionCtx<'_>>,
 ) -> Result<ImportReport> {
     // root 解析：--path（显式给的不存在 = 报错指路）> 默认根中存在者
     let roots: Vec<PathBuf> = match &path {
@@ -148,6 +200,33 @@ pub(crate) async fn run_import_with(
             + std::time::Duration::from_secs(t.timestamp().max(0) as u64)
     });
 
+    // M82：docs agent 的本地图片描述器（R-M82-8/9）——仅 docs agent、仅
+    // 配置 `llm.vision` 时在场（其他 agent / 未配置 → None，行为零漂移）；
+    // 配置无效（base_url 不可解析等）warn 后跳过不阻断。缓存缺省
+    // ~/.lingtai/imgcache（R-M82-4：原图 sha256 键）。
+    let docs_vision: Option<(VisionChatClient, lingtai_ingest::vision::ImgDescCache)> =
+        if ad.agent() == "docs" {
+            vision.and_then(|v| match lingtai_core::llm::ChatClient::new(v.cfg) {
+                Ok(c) => {
+                    let dir = v.cache_dir.map(Path::to_path_buf).unwrap_or_else(|| {
+                        dirs::home_dir()
+                            .map(|h| h.join(".lingtai").join("imgcache"))
+                            .unwrap_or_else(|| PathBuf::from(".lingtai/imgcache"))
+                    });
+                    Some((
+                        VisionChatClient(c),
+                        lingtai_ingest::vision::ImgDescCache::new(dir),
+                    ))
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "llm.vision 配置无效，图片识别跳过");
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
     // 发现 + 解析 + 切段（文件级失败计 skipped 不阻断整轮）
     let mut files: Vec<SessionFile> = Vec::new();
     for r in &roots {
@@ -163,7 +242,25 @@ pub(crate) async fn run_import_with(
         match ad.parse(f) {
             Ok(raws) => {
                 st.files += 1;
-                for raw in raws {
+                for mut raw in raws {
+                    // M82：docs 消息先过图片描述（占位行替换，fail-open 计数），
+                    // 再进时间过滤/脱敏/切段——描述文本与原文走同一条后续链
+                    if let Some((vc, cache)) = &docs_vision {
+                        let mut msgs = Vec::with_capacity(raw.messages.len());
+                        for (role, text, ts) in raw.messages.drain(..) {
+                            let (t2, ok, fail) = lingtai_ingest::vision::describe_md_images(
+                                &text,
+                                f.path.parent().unwrap_or(Path::new("")),
+                                Some(vc),
+                                Some(cache),
+                            )
+                            .await;
+                            st.images_described += ok;
+                            st.images_failed += fail;
+                            msgs.push((role, t2, ts));
+                        }
+                        raw.messages = msgs;
+                    }
                     // (role, text, ts_raw) → (user, ts_raw, ts, text)；ts 非法/缺失的消息跳过
                     // （时间保真链断——不猜，与 claude-code adapter 的 timestamp 必需口径一致）
                     let msgs: Vec<_> = raw
@@ -217,6 +314,8 @@ pub(crate) async fn run_import_with(
             .collect(),
         at_first: all_segments.first().map(|s| s.at.clone()),
         at_last: all_segments.last().map(|s| s.at.clone()),
+        images_described: st.images_described,
+        images_failed: st.images_failed,
     };
 
     if dry_run {
@@ -380,5 +479,151 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("--path"), "指路文案：{err}");
+    }
+
+    // ---- M82：docs agent 图片描述（llm.vision 注入 + 占位行替换全链） ----
+
+    /// 1×1 红色 PNG（最小合法图——长边 1 ≤ 1568 原样透传，mime image/png）。
+    const RED_PNG_1X1: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2,
+        0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 0,
+        3, 1, 1, 0, 201, 254, 146, 239, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+
+    /// docs fixture：mydocs/doc.md（给定文本）+ 同目录 pic.png（1×1 红）。
+    fn docs_fixture(md_text: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("mydocs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("doc.md"), md_text).unwrap();
+        std::fs::write(docs.join("pic.png"), RED_PNG_1X1).unwrap();
+        dir
+    }
+
+    /// 跑 docs ingest（vision mock 返回固定描述；缓存 tempdir 隔离，不触
+    /// 真实 ~/.lingtai/imgcache）。返回 (rep, capture 收到的 content)。
+    async fn run_docs_with_vision(
+        root: &tempfile::TempDir,
+        capture: &MockServer,
+        vision: &MockServer,
+    ) -> (ImportReport, String) {
+        let cache = tempfile::tempdir().unwrap();
+        let vcfg = lingtai_core::llm::ChatCfg {
+            base_url: vision.uri(),
+            model: "test-vlm".to_string(),
+            ..Default::default()
+        };
+        let rep = run_import_with(
+            registry("docs").unwrap(),
+            Some(root.path().join("mydocs")),
+            None,
+            None,
+            false,
+            &reqwest::Url::parse(&capture.uri()).unwrap(),
+            None,
+            Some(VisionCtx {
+                cfg: &vcfg,
+                cache_dir: Some(cache.path()),
+            }),
+        )
+        .await
+        .unwrap();
+        let reqs = capture.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1, "docs 单文件单段单请求");
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        let content = body["payload"]["content"].as_str().unwrap().to_string();
+        (rep, content)
+    }
+
+    /// M82：docs ingest 全链——md 含本地图片引用，mock vision 端点收
+    /// data URL、capture 收到占位行替换后文本；报表计数正确。
+    #[tokio::test]
+    async fn ingest_docs_describes_images_via_vision() {
+        let root = docs_fixture("文档开头\n\n![logo](pic.png)\n\n文档结尾");
+
+        let vision = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"role": "assistant", "content": "一个红色方块"}}]
+            })))
+            .expect(1)
+            .mount(&vision)
+            .await;
+        let capture = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .and(body_partial_json(json!({"kind": "transcript"})))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&capture)
+            .await;
+
+        let (rep, content) = run_docs_with_vision(&root, &capture, &vision).await;
+        assert_eq!(rep.images_described, 1);
+        assert_eq!(rep.images_failed, 0);
+        assert_eq!(rep.requests, 1);
+        assert!(
+            content.contains("[图片 alt=\"logo\" path=\"pic.png\" sha256=\""),
+            "占位行应在：{content}"
+        );
+        assert!(
+            content.contains("] 一个红色方块"),
+            "描述文本拼接：{content}"
+        );
+        assert!(
+            !content.contains("![logo](pic.png)"),
+            "原引用应被替换：{content}"
+        );
+        // vision 请求形状：多模态 data URL（image/png，原图 1×1 透传）
+        let vreqs = vision.received_requests().await.unwrap();
+        let vbody: serde_json::Value = serde_json::from_slice(&vreqs[0].body).unwrap();
+        let url = vbody["messages"][1]["content"][1]["image_url"]["url"]
+            .as_str()
+            .unwrap();
+        assert!(url.starts_with("data:image/png;base64,"), "{url}");
+    }
+
+    /// M82（T4 审查跟进项）：describer 在场 + URL/绝对路径混排——URL 与
+    /// 绝对路径引用原样保留（过滤发生在文件读取前，不产 fail 计数），
+    /// 本地图被替换，describer 恰一次（vision mock expect(1) 锁）。
+    #[tokio::test]
+    async fn ingest_docs_vision_keeps_urls_and_absolute_paths_verbatim() {
+        let root = docs_fixture("![a](https://x/p.png)\n![b](/abs/p.png)\n![logo](pic.png)");
+
+        let vision = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"role": "assistant", "content": "一个红色方块"}}]
+            })))
+            .expect(1)
+            .mount(&vision)
+            .await;
+        let capture = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .and(body_partial_json(json!({"kind": "transcript"})))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&capture)
+            .await;
+
+        let (rep, content) = run_docs_with_vision(&root, &capture, &vision).await;
+        assert!(
+            content.contains("![a](https://x/p.png)"),
+            "URL 行原样保留：{content}"
+        );
+        assert!(
+            content.contains("![b](/abs/p.png)"),
+            "绝对路径行原样保留：{content}"
+        );
+        assert!(
+            content.contains("[图片 alt=\"logo\" path=\"pic.png\" sha256=\""),
+            "本地图占位行应在：{content}"
+        );
+        assert!(!content.contains("![logo](pic.png)"), "{content}");
+        assert_eq!(rep.images_described, 1, "仅本地图一次");
+        assert_eq!(rep.images_failed, 0, "URL/绝对路径不计失败");
     }
 }

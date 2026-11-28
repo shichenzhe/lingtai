@@ -12,17 +12,20 @@ use anyhow::{Context, Result, bail};
 
 /// chat 配置（`[llm.chat]`）；`base_url` 是 OpenAI 兼容根（含 `/v1` 前缀，
 /// 由部署方拼好），`api_key` 可缺省（无鉴权服务）。
-#[derive(serde::Deserialize, Clone, Debug, Default, PartialEq)]
+/// M82 T5 起补 `Serialize`：CLI `[llm.vision]`（Settings）内嵌本结构落盘
+/// 需要；两 Option 键 `skip_serializing_if`（toml 不支持 None 值，缺键
+/// 序列化省略——deserialize 侧 `default` 兜底，roundtrip 无损）。
+#[derive(serde::Deserialize, serde::Serialize, Clone, Debug, Default, PartialEq)]
 pub struct ChatCfg {
     pub base_url: String,
     pub model: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
     /// 思考模式开关透传（M28）：`Some(t)` 时请求体追加
     /// `"chat_template_kwargs": {"enable_thinking": t}`；缺省 None →
     /// 请求体逐字节不含该键（未配键的既有部署零漂移）。omlx 网关的
     /// Qwen3 系思考模型需 `enable_thinking = false` 关闭思考模式。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_thinking: Option<bool>,
 }
 
