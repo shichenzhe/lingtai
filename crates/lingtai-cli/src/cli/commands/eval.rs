@@ -1296,17 +1296,22 @@ fn serve_toml(
         "[server]\nbind = \"127.0.0.1:{port}\"\n\n{storage}\n\
          [backup]\nstrategy = \"snapshot\"\ninterval_secs = 86400\nkeep = 2\n"
     );
+    // EXTRA 里的 [llm.embedding] 段全量接管时参数段让位（GAP-9 二轮修）：
+    // 文本拼接下重复表头是 TOML 非法（duplicate key），而 EXTRA 面可携带
+    // dims/query_prefix 等参数面没有的键——两源并给时以 EXTRA 为准。
+    let extra = std::env::var("LINGTAI_EVAL_EXTRA_TOML").unwrap_or_default();
+    let extra_owns_embedding = extra.contains("[llm.embedding]");
     if let Some((url, model)) = embedding {
-        s.push_str(&format!(
-            "\n[llm.embedding]\nbase_url = {}\nmodel = {}\n",
-            toml_str(url),
-            toml_str(model)
-        ));
-    }
-    if let Ok(extra) = std::env::var("LINGTAI_EVAL_EXTRA_TOML") {
-        if !extra.trim().is_empty() {
-            s.push_str(&format!("\n{extra}\n"));
+        if !extra_owns_embedding {
+            s.push_str(&format!(
+                "\n[llm.embedding]\nbase_url = {}\nmodel = {}\n",
+                toml_str(url),
+                toml_str(model)
+            ));
         }
+    }
+    if !extra.trim().is_empty() {
+        s.push_str(&format!("\n{extra}\n"));
     }
     s
 }
@@ -2513,6 +2518,31 @@ mod tests {
         unsafe { std::env::set_var("LINGTAI_EVAL_EXTRA_TOML", "   ") };
         let blank = serve_toml(Path::new("/tmp/d"), 4, None, None);
         assert_eq!(blank.matches("[search]").count(), 0, "纯空白不追加");
+        // GAP-9 二轮（M74 段）：EXTRA 含 [llm.embedding] 时参数段让位——
+        // 文本拼接下重复表头是 TOML 非法（duplicate key），EXTRA 面携带
+        // dims/query_prefix 等参数面没有的键，须由 EXTRA 全量接管。
+        unsafe {
+            std::env::set_var(
+                "LINGTAI_EVAL_EXTRA_TOML",
+                "[llm.embedding]\nbase_url = \"http://127.0.0.1:8002/v1\"\nmodel = \"q8b\"\ndims = 4096\nquery_prefix = \"Instruct: x\\nQuery: \"\n",
+            )
+        };
+        let extra_wins = serve_toml(
+            Path::new("/tmp/d"),
+            5,
+            Some(("http://127.0.0.1:9999/v1", "bge-m3")),
+            None,
+        );
+        assert_eq!(
+            extra_wins.matches("[llm.embedding]").count(),
+            1,
+            "EXTRA 已给 embedding 段时参数段不重复生成"
+        );
+        assert!(
+            !extra_wins.contains("base_url = \"http://127.0.0.1:9999/v1\""),
+            "参数段（url 形态）让位"
+        );
+        assert!(extra_wins.contains("dims = 4096"), "EXTRA 段完整保留");
     }
 
     /// 守卫的 panic 语义（M12）：用例中途断言炸掉（catch_unwind 模拟），
