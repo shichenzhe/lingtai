@@ -134,7 +134,7 @@ LDAP 登录行为（管道/JIT/多 token）见 [docs/architecture.md](architectu
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
-| `ingest.agents` | `[]` | 启用的 adapter 名（空 = 不 spawn 采集调度） |
+| `ingest.agents` | `[]` | 启用的 adapter 名（空 = 不 spawn 采集调度；M74 增 `docs` 形态——本地目录 markdown 摄取 **仅 CLI**（必填 `--path`，无默认根；serve 调度对 docs 静默 no-op——递延）） |
 | `ingest.interval_secs` | 300 | 扫描间隔（钳 ≥1） |
 | `ingest.quiet_secs` | 120 | 会话静默判定（mtime 距今超过才算写完） |
 

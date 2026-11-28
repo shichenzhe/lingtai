@@ -80,6 +80,7 @@ impl AgentAdapter for VscdbAdapter {
                         .unwrap_or_else(|| "vscdb".to_string())
                 });
             out.push(SessionFile {
+                rel_path: None,
                 path: db,
                 project: Some(project),
                 mtime_secs: mtime,
@@ -286,6 +287,7 @@ mod tests {
 
     fn sf(path: std::path::PathBuf, project: Option<String>) -> SessionFile {
         SessionFile {
+            rel_path: None,
             path,
             project,
             mtime_secs: 1_789_000_000,

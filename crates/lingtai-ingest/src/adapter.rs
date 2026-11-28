@@ -25,6 +25,9 @@ pub struct SessionFile {
     pub path: PathBuf,
     /// 项目名（adapter 就源取；缺省由 parse 兜底）。
     pub project: Option<String>,
+    /// 相对扫描根的路径标识（M74 R-M74-6：list→parse 传递通道；strip_prefix
+    /// (root) 去扩展名，`/` 原样保唯一。仅 docs 形态填；既有家恒 None）。
+    pub rel_path: Option<String>,
     pub mtime_secs: u64,
     pub size: u64,
 }
@@ -60,7 +63,7 @@ pub trait AgentAdapter: Send + Sync {
 /// stub 家（等格式样本）的统一报错文案。
 pub const UNSUPPORTED_MSG: &str = "该 Agent 暂未支持，等待格式样本";
 
-/// 已知 agent 名清单（实现 + stub 全量 12 家，spec §8 命名）。
+/// 已知 agent 名清单（实现 + stub 全量 13 家〔M74 增 docs〕，spec §8 命名）。
 pub fn supported_agents() -> Vec<&'static str> {
     vec![
         "claude-code",
@@ -75,6 +78,7 @@ pub fn supported_agents() -> Vec<&'static str> {
         "doubao-work",
         "workbuddy",
         "deepseek-harness",
+        "docs",
     ]
 }
 
@@ -94,6 +98,7 @@ pub fn registry(name: &str) -> anyhow::Result<Arc<dyn AgentAdapter>> {
             crate::adapters::deepseek_harness::DeepseekHarnessAdapter,
         )),
         "qoder" => Ok(Arc::new(crate::adapters::qoder::QoderAdapter::default())),
+        "docs" => Ok(Arc::new(crate::adapters::docs::DocsAdapter)),
         other if supported_agents().contains(&other) => {
             anyhow::bail!("{UNSUPPORTED_MSG}：{other}（spec §5.4，等格式样本后补 adapter）")
         }
@@ -139,6 +144,6 @@ mod tests {
         // 其余实现家入表后逐家在此翻转
         assert!(registry("claude-code").is_ok());
         assert!(registry("qoder").is_ok());
-        assert_eq!(supported_agents().len(), 12);
+        assert_eq!(supported_agents().len(), 13);
     }
 }

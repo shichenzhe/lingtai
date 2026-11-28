@@ -134,7 +134,7 @@ Scheduling parameters only — the subscription list itself lives in the `webhoo
 
 | Section.key | Default | Description |
 |---|---|---|
-| `ingest.agents` | `[]` | Enabled adapter names (empty = no ingestion scheduler spawned) |
+| `ingest.agents` | `[]` | Enabled adapter names (empty = no ingestion scheduler spawned; M74 adds the `docs` shape — local-directory markdown ingestion via CLI only (`--path` mandatory, no default roots; serve scheduling no-ops for docs — deferred)) |
 | `ingest.interval_secs` | 300 | Scan interval (clamped ≥1) |
 | `ingest.quiet_secs` | 120 | Session quiet-period determination (mtime must be this far in the past before a session counts as finished writing) |
 

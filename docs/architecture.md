@@ -49,7 +49,7 @@ lingtai/
 │   │   │                #   HandoffRecord/HandoffStatus + validate
 │   │   ├── tpointer.rs  #   `lt:t:` 等指针解析原语（dream/MCP/REST 同源消费）
 │   │   └── export.rs    #   Markdown 逃生舱导出
-│   ├── lingtai-ingest   # 多 Agent 会话采集适配层：adapters/ 10 家 registry
+│   ├── lingtai-ingest   # 多 Agent 会话采集适配层：adapters/ 11 家 registry（M74 增 docs 文档形态）
 │   │                    #   （claude-code/codex/gemini-cli/opencode/pi/cursor/
 │   │                    #   trae/workbuddy/deepseek-harness/qoder）+ extract.rs
 │   │                    #   公共层（切段/24k 截断/凭据脱敏/at 保真）

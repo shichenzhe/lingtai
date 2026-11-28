@@ -92,6 +92,7 @@ impl AgentAdapter for DeepseekHarnessAdapter {
                         }
                     }
                     out.push(SessionFile {
+                        rel_path: None,
                         project: Some(fold.file_name().to_string_lossy().into_owned()),
                         path: p,
                         mtime_secs,
