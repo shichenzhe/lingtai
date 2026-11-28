@@ -2183,8 +2183,16 @@ impl SqliteStore {
                 params![personal],
             )
             .context("purge: delete memories")?;
-        // ⑤ 图谱：关系先行再实体（两表间无 SQL FK，序为清理纪律）；
-        //    判主同谓词（子树同删），共享 scope 不动（R-M56-5）
+        // ⑤ 图谱：别名→关系→实体（引用方先行：entity_aliases 对
+        //    entities(id) 有 FK 无 CASCADE——不清别名会卡死 entities 的
+        //    DELETE 使整个抹除事务失败，M89 快审 F1 根因修复）；判主同
+        //    谓词（子树同删），共享 scope 不动（R-M56-5）
+        let entity_aliases = tx
+            .execute(
+                &format!("DELETE FROM entity_aliases WHERE {}", Self::PERSONAL_PRED),
+                params![personal],
+            )
+            .context("purge: delete entity_aliases")?;
         let entity_relations = tx
             .execute(
                 &format!("DELETE FROM entity_relations WHERE {}", Self::PERSONAL_PRED),
@@ -2306,6 +2314,7 @@ impl SqliteStore {
             edges: cnt(edges)?,
             entities: cnt(entities)?,
             entity_relations: cnt(entity_relations)?,
+            entity_aliases: cnt(entity_aliases)?,
             transcripts: cnt(transcripts)?,
             handoffs: cnt(handoffs)?,
             events_anonymized: cnt(events_anonymized)?,
@@ -2320,6 +2329,7 @@ impl SqliteStore {
                 "edges": counts.edges,
                 "entities": counts.entities,
                 "entity_relations": counts.entity_relations,
+                "entity_aliases": counts.entity_aliases,
                 "transcripts": counts.transcripts,
                 "handoffs": counts.handoffs,
                 "events_anonymized": counts.events_anonymized,
@@ -7277,6 +7287,7 @@ mod tests {
                 edges: 1,
                 entities: 2,
                 entity_relations: 1,
+                entity_aliases: 0,
                 transcripts: 0,
                 handoffs: 0,
                 events_anonymized: 3,
@@ -7423,11 +7434,11 @@ mod tests {
             ts[0].payload.get("counts"),
             Some(&serde_json::json!({
                 "memories": 3, "versions": 1, "vectors": 2, "edges": 1,
-                "entities": 2, "entity_relations": 1,
+                "entities": 2, "entity_relations": 1, "entity_aliases": 0,
                 "transcripts": 0, "handoffs": 0,
                 "events_anonymized": 3, "surviving_versions_anonymized": 1,
             })),
-            "tombstone counts 十键与实删数一致"
+            "tombstone counts 十一键与实删数一致（entity_aliases M89 增）"
         );
         // FK 序验证：purge 后常规读写不炸（issue_token/find_user_by_token_hash
         // 照常 + 新记忆/版本快照照常）
