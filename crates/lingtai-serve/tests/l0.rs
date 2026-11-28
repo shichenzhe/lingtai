@@ -112,6 +112,7 @@ async fn upsert_owner(lt: &Lingtai, owner: &str, machine: &str, session: &str, c
             session_id: session.into(),
             agent: "claude-code".into(),
             content: content.into(),
+            untrusted: false,
         })
         .await
         .unwrap();

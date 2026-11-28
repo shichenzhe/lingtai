@@ -2970,6 +2970,7 @@ mod tests {
             agent: "claude-code".into(),
             content: "旧分支内容（已不存在于 transcripts 表——联动只按 old 记录构造查询键）".into(),
             purged_at: None,
+            untrusted: false,
         };
         for i in 0..105 {
             let mut m = nm(&format!("失效面条目 {i:03}：内容各异"));
@@ -3031,6 +3032,7 @@ mod tests {
                     session_id: "s-e".into(),
                     agent: "claude".into(),
                     content: "内容".into(),
+                    untrusted: false,
                 })
                 .await
                 .unwrap_err();
@@ -3073,6 +3075,7 @@ mod tests {
             session_id: "s-iso".into(),
             agent: "claude".into(),
             content: content.into(),
+            untrusted: false,
         };
         // alice 首归档（无旧行不联动）+ 回退分叉（Rewrite）：只软失效本人库
         lt.capture_transcript(&cap("alice", "分支甲的会话流水"))
@@ -3125,6 +3128,7 @@ mod tests {
             session_id: "s-m35".into(),
             agent: "claude-code".into(),
             content: "窗内消息拼接".into(),
+            untrusted: false,
         };
         // 非 UTC 偏移输入 → 既有行同款 UTC Z 形（Nanos）
         let up = lt
@@ -3171,6 +3175,7 @@ mod tests {
             session_id: "s-m35b".into(),
             agent: "claude-code".into(),
             content: "内容".into(),
+            untrusted: false,
         };
         let before = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -4066,6 +4071,7 @@ mod hybrid_tests {
                     session_id: format!("s-{i}"),
                     agent: "claude-code".into(),
                     content: format!("会话原文 {i}"),
+                    untrusted: false,
                 })
                 .await
                 .unwrap();
@@ -4248,6 +4254,7 @@ mod hybrid_tests {
                 session_id: "s-1".into(),
                 agent: "claude-code".into(),
                 content: content.into(),
+                untrusted: false,
             })
             .await
             .unwrap();

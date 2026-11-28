@@ -591,6 +591,7 @@ async fn profile_dual_owner_each_distills_own_library() {
             session_id: "s-d".into(),
             agent: "claude-code".into(),
             content: "default 的会话。".into(),
+            untrusted: false,
         })
         .await
         .unwrap();

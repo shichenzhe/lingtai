@@ -1360,6 +1360,9 @@ async fn list_memories(
 /// content 同级信任锚（事件时刻只有客户端知道，墙钟只知捕获时刻）；当前
 /// 单用户 localhost 自举形态 client == owner 无伪造面，多租户开放前应
 /// 钳制远未来值（递延记档，见 direct.rs TranscriptPayload 注释）。
+/// M86（A6，spec 2026-11-28）：transcript payload 可选 `untrusted`
+/// （bool，缺省 false 零漂移）= 外部上下文标记——行照常落库（读面/
+/// `lt:t:` 溯源照常），encode 门下推排除（不可信会话不进提炼）。
 async fn capture(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -4747,6 +4750,7 @@ mod tests {
             agent: "claude-code".into(),
             content: String::new(),
             purged_at: Some("2026-11-28T12:00:00.000000000Z".into()),
+            untrusted: false,
         };
         let dto = TranscriptDto::of_row("exact", &row, 100);
         let v = serde_json::to_value(&dto).unwrap();

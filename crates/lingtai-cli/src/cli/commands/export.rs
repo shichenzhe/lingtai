@@ -151,6 +151,7 @@ mod tests {
                     session_id: "s1".into(),
                     agent: "claude".into(),
                     content: "CLI 集成路径的原文".into(),
+                    untrusted: false,
                 },
             ))
             .unwrap();
@@ -209,6 +210,7 @@ mod tests {
                     session_id: "s1".into(),
                     agent: "claude".into(),
                     content: "CLI 集成路径的原文".into(),
+                    untrusted: false,
                 },
             ))
             .unwrap()
@@ -277,6 +279,7 @@ mod tests {
                             session_id: session.into(),
                             agent: "claude".into(),
                             content: format!("{owner} 的会话原文"),
+                            untrusted: false,
                         },
                     )
                     .await

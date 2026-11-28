@@ -326,6 +326,7 @@ mod tests {
             agent: "claude-code".into(),
             content: content.into(),
             purged_at: None,
+            untrusted: false,
         }
     }
 

@@ -676,6 +676,7 @@ mod tests {
             agent: "claude-code".into(),
             content: "c".into(),
             purged_at: None,
+            untrusted: false,
         };
         let mut m = mem_with_sources(&[]);
         m.sources = vec![format!(

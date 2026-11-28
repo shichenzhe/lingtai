@@ -1335,6 +1335,7 @@ mod tests {
             agent: "claude-code".into(),
             content: "c".into(),
             purged_at: None,
+            untrusted: false,
         };
         assert_eq!(
             transcript_source(&t),

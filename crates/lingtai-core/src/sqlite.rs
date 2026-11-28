@@ -71,7 +71,8 @@ CREATE TABLE IF NOT EXISTS transcripts (
   agent TEXT,
   content TEXT NOT NULL,
   at TEXT NOT NULL,
-  purged_at TEXT
+  purged_at TEXT,
+  untrusted INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS events (
   id TEXT PRIMARY KEY,
@@ -119,8 +120,13 @@ const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tag
 /// v21（M85，spec 2026-11-28 R-M85-1，A1 记忆级 TTL）memories 加
 /// `expires_at TEXT`（RFC3339 UTC 归一串，NULL = 永续；读面动态隐身
 /// R-M85-2——`expires_at < now` 从检索/列表隐身、`include_expired`
-/// 可见，数据不动可逆；纯加列零回填）。
-pub const SCHEMA_VERSION: i64 = 21;
+/// 可见，数据不动可逆；纯加列零回填）；
+/// v22（M86，spec 2026-11-28 A6/A3，A 组治理包）transcripts 加
+/// `untrusted INTEGER NOT NULL DEFAULT 0`（A6 外部上下文标记——encode
+/// 门 `untrusted = 0` 下推排除，读面/溯源照常）+ conflicts 矛盾裁决
+/// 表（A3——本批**只建表不接线**，落表与裁决面归 T3/T4；kind/status
+/// CHECK 枚举兜底 DAO 之外的直写）。纯加列/建表零回填。
+pub const SCHEMA_VERSION: i64 = 22;
 
 /// 缺省向量维度（R-M3-6：bge-m3 口径 1024）。sqlite-vec vec0 表按
 /// open 时的 dims 建（[`SqliteStore::open_with_dims`]）；既有表的维度
@@ -519,6 +525,31 @@ CREATE TABLE IF NOT EXISTS webhooks (
   created_at        TEXT NOT NULL
 );
 ";
+/// v22 迁移的 conflicts 建表步（M86 A3，spec 2026-11-28，与 PG
+/// `MIGRATE_V22` 建表语句语义等价）：矛盾裁决队列底座——`kind` 两源
+/// 枚举（on_write_suspect = audit_write 新条嫌疑 / audit_unverifiable =
+/// audit pass 不可验证）；`status` 三态（open → resolved/dismissed，
+/// 单次裁决终态）；`left_id`/`right_id` 记矛盾对（on_write：左旧右新；
+/// unverifiable：左 = 记忆 id，右 NULL）；`evidence` 存脱敏后的 LLM
+/// 裁决理由摘要（redact 通道）；裁决人/时刻/结论留审计面。CHECK 枚举
+/// 兜库级（DAO 之外的直写拒收）。纯增量表 + 零回填（本批只建表不接线，
+/// 写入面归 T3）；`IF NOT EXISTS` 幂等（迁移链步与自愈重放共用；单语句
+/// 原子，v18/v19 同房式无须事务包裹）。
+const MIGRATE_V22_CONFLICTS: &str = "
+CREATE TABLE IF NOT EXISTS conflicts (
+  id          TEXT PRIMARY KEY,
+  owner       TEXT NOT NULL,
+  kind        TEXT NOT NULL CHECK (kind IN ('on_write_suspect','audit_unverifiable')),
+  left_id     TEXT NOT NULL,
+  right_id    TEXT,
+  status      TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','resolved','dismissed')),
+  evidence    TEXT,
+  resolution  TEXT,
+  resolved_by TEXT,
+  resolved_at TEXT,
+  created_at  TEXT NOT NULL
+);
+";
 
 /// v20 迁移（M83，spec 2026-11-28 R-M83-2）：transcripts 加 tombstone 列
 /// `purged_at TEXT`（NULL = 活行）。单语句原子、幂等（`ADD COLUMN` 缺列
@@ -548,6 +579,25 @@ fn migrate_v21(conn: &Connection) -> anyhow::Result<()> {
         [],
     )
     .context("create idx_memories_ttl (v21)")?;
+    Ok(())
+}
+
+/// v22 迁移（M86，spec 2026-11-28 A6/A3）：transcripts 加
+/// `untrusted INTEGER NOT NULL DEFAULT 0`（外部上下文标记——encode 门
+/// 下推排除，读面照常）+ 建 conflicts 矛盾裁决表（A3 裁决队列底座——
+/// 本批只建表不接线，trait 法与落表归 T3/T4）。与 v20/v21 同房式：幂等
+/// （column_exists / IF NOT EXISTS 守卫）、纯加列/建表不触行、零回填；
+/// 建表单语句原子，无须事务包裹（v18/v19 同款）。
+fn migrate_v22(conn: &Connection) -> anyhow::Result<()> {
+    if !column_exists(conn, "transcripts", "untrusted")? {
+        conn.execute(
+            "ALTER TABLE transcripts ADD COLUMN untrusted INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .context("add transcripts.untrusted (v22)")?;
+    }
+    conn.execute_batch(MIGRATE_V22_CONFLICTS)
+        .context("create conflicts table (v22)")?;
     Ok(())
 }
 
@@ -1088,6 +1138,23 @@ impl SqliteStore {
                  自愈补列,行数据不动(M85)"
             );
             migrate_v21(&conn).context("self-heal add memories.expires_at (v21)")?;
+        }
+        if version < 22 {
+            // M86(spec 2026-11-28 A6/A3):transcripts untrusted 列 +
+            // conflicts 表(纯加列/建表零回填;幂等守卫在 migrate_v22 内)
+            migrate_v22(&conn).context("migrate to v22 (transcripts.untrusted + conflicts)")?;
+        } else if !column_exists(&conn, "transcripts", "untrusted")?
+            || !table_exists(&conn, "conflicts")?
+        {
+            // M86 自愈(M10-TA4 教义):user_version=22 已记账但列或表缺失
+            //(DROP COLUMN/DROP TABLE 残态)→ info + 重放 v22(幂等守卫)。
+            // 纯结构自愈,行数据不动(与 v17 TTL 列/v20 tombstone 列自愈
+            // 同族;conflicts 行是 T3 落表后的可再生审计面)。
+            tracing::info!(
+                "transcripts.untrusted 列或 conflicts 表缺失(user_version=22 已记账):\
+                 自愈重放 v22 补齐,行数据不动(M86)"
+            );
+            migrate_v22(&conn).context("self-heal v22 (transcripts.untrusted + conflicts)")?;
         }
         // M-6 修复波：跨重启播种单调 ULID（DB max id 抬升静态——时钟回拨
         // 重启期间新 id 不低于存量，游标不悬空漏投）
@@ -1944,7 +2011,8 @@ impl SqliteStore {
         let tx = conn.transaction()?;
         let old = tx
             .prepare(
-                "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at
+                "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
+                 untrusted
                  FROM transcripts
                  WHERE owner = ?1 AND machine = ?2 AND session_id = ?3",
             )?
@@ -1956,8 +2024,9 @@ impl SqliteStore {
             params![t.owner, t.machine, t.session_id],
         )?;
         tx.execute(
-            "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at, owner)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO transcripts \
+             (id, machine, project, session_id, agent, content, at, owner, untrusted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 id,
                 t.machine,
@@ -1966,7 +2035,8 @@ impl SqliteStore {
                 t.agent,
                 t.content,
                 at,
-                t.owner
+                t.owner,
+                t.untrusted
             ],
         )?;
         tx.commit()?;
@@ -1980,6 +2050,7 @@ impl SqliteStore {
             agent: t.agent.clone(),
             content: t.content.clone(),
             purged_at: None,
+            untrusted: t.untrusted,
         };
         let replaced = old.map(|o| {
             let kind = ReplaceKind::classify(&o.content, &t.content);
@@ -1992,7 +2063,8 @@ impl SqliteStore {
     pub(crate) fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>> {
         let conn = self.inner.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
+             untrusted
              FROM transcripts WHERE id = ?1",
             params![id],
             row_to_transcript,
@@ -2012,7 +2084,8 @@ impl SqliteStore {
     ) -> anyhow::Result<Option<TranscriptRecord>> {
         let conn = self.inner.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
+             untrusted
              FROM transcripts
              WHERE owner = ?1 AND machine = ?2 AND session_id = ?3",
             params![owner, machine, session_id],
@@ -2032,9 +2105,10 @@ impl SqliteStore {
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
+             untrusted
              FROM transcripts
-             WHERE (?1 IS NULL OR id > ?1) AND purged_at IS NULL
+             WHERE (?1 IS NULL OR id > ?1) AND purged_at IS NULL AND untrusted = 0
              ORDER BY id ASC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![after_id, limit], row_to_transcript)?;
@@ -2147,7 +2221,8 @@ impl SqliteStore {
             .query_map(params![personal], row_to_memory)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut stmt = conn.prepare(
-            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
+             untrusted
              FROM transcripts
              WHERE owner = ?1
              ORDER BY at DESC, id ASC",
@@ -2553,7 +2628,7 @@ impl SqliteStore {
         let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, machine, project, session_id, agent, content, MAX(at) AS at, owner, \
-             purged_at
+             purged_at, untrusted
              FROM transcripts
              WHERE owner = ?1 AND purged_at IS NULL
              GROUP BY owner, machine, session_id
@@ -2578,7 +2653,7 @@ impl SqliteStore {
         let conn = self.inner.conn.lock().unwrap();
         let mut sql = String::from(
             "SELECT id, owner, machine, project, session_id, agent, at, \
-             substr(content, 1, 200), length(content), purged_at \
+             substr(content, 1, 200), length(content), purged_at, untrusted \
              FROM transcripts WHERE 1=1",
         );
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -2637,6 +2712,8 @@ impl SqliteStore {
                     excerpt: r.get(7)?,
                     content_len: r.get(8)?,
                     purged_at: r.get(9)?,
+                    // M86（A6）：INTEGER 0/1 → bool（列 NOT NULL DEFAULT 0）
+                    untrusted: r.get::<_, i64>(10)? != 0,
                 })
             },
         )?;
@@ -6061,7 +6138,7 @@ fn row_to_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
 }
 
 /// 行 → TranscriptRecord（owner 位列尾，M18 v10 起所有 transcripts
-/// SELECT 统一附带；M83 v20 起 purged_at 再列尾）。
+/// SELECT 统一附带；M83 v20 起 purged_at、M86 v22 起 untrusted 再列尾）。
 fn row_to_transcript(r: &rusqlite::Row<'_>) -> rusqlite::Result<TranscriptRecord> {
     Ok(TranscriptRecord {
         id: r.get(0)?,
@@ -6073,6 +6150,8 @@ fn row_to_transcript(r: &rusqlite::Row<'_>) -> rusqlite::Result<TranscriptRecord
         at: r.get(6)?,
         owner: r.get(7)?,
         purged_at: r.get(8)?,
+        // M86：INTEGER 0/1 → bool（列 NOT NULL DEFAULT 0，无 NULL 面）
+        untrusted: r.get::<_, i64>(9)? != 0,
     })
 }
 
@@ -6265,12 +6344,163 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 21, "重开升 v21");
+        // 链终值随 SCHEMA_VERSION 滚动（M86 v22 起 = 22——v20 库直升链尾，
+        // 行为断言不受影响：旧行 expires_at 仍 NULL 恒过）
+        assert_eq!(ver, 22, "重开升到链尾（M86 起 v22）");
         let all = s2
             .list_memories_ranged(None, None, None, None, None, None, None, true, 100, 0)
             .unwrap();
         assert_eq!(all.len(), 1, "旧行 NULL 恒过（零漂移）");
         assert!(all[0].expires_at.is_none());
+    }
+
+    /// M86（A6/A3）：v21 形态旧库升 v22 迁移路径——transcripts.untrusted
+    /// 列与 conflicts 表出现、版本推进 22、存量行 untrusted=0（零回填
+    /// 零漂移）、conflicts 的 kind/status CHECK 枚举兜库级。
+    #[tokio::test]
+    async fn untrusted_conflicts_v21_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lingtai.db");
+        // 手建 v21 形态库：现基线建全表（含 v22 增量）→ 拆除 v22 增量
+        // （DROP COLUMN + DROP TABLE）还原 M85 时代形态 → 降 user_version
+        // 到 21，重开走迁移链（migrate_v22 真跑 ALTER + CREATE）。
+        {
+            let s = SqliteStore::open_with_dims(&path, 2).unwrap();
+            s.upsert_transcript(&nt("s-v21", "v21 时代的会话")).unwrap();
+            let conn = s.inner.conn.lock().unwrap();
+            conn.execute_batch(
+                "ALTER TABLE transcripts DROP COLUMN untrusted;
+                 DROP TABLE conflicts;",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 21).unwrap();
+        }
+        let s2 = SqliteStore::open_with_dims(&path, 2).unwrap();
+        let conn = s2.inner.conn.lock().unwrap();
+        let ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 22, "重开升 v22");
+        // 列出现 + 存量行回填 0（零漂移：旧行不进 encode 排除面）
+        let (flag,): (i64,) = conn
+            .query_row("SELECT untrusted FROM transcripts", [], |r| {
+                Ok((r.get(0)?,))
+            })
+            .unwrap();
+        assert_eq!(flag, 0, "存量行 untrusted=0（零回填）");
+        // 表出现 + CHECK 枚举兜底（DAO 之外直写拒收）
+        assert!(
+            table_exists(&conn, "conflicts").unwrap(),
+            "conflicts 表已建"
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO conflicts (id, owner, kind, left_id, created_at)
+                 VALUES ('01T', 'default', 'bogus_kind', '01L', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .is_err(),
+            "kind CHECK 应拒非法枚举"
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO conflicts (id, owner, kind, left_id, status, created_at)
+                 VALUES ('01T', 'default', 'on_write_suspect', '01L', 'closed', \
+                         '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .is_err(),
+            "status CHECK 应拒非法枚举"
+        );
+        // 合法行落表无阻（本批只建表不接线——直写验证通道）
+        conn.execute(
+            "INSERT INTO conflicts (id, owner, kind, left_id, right_id, created_at)
+             VALUES ('01T2', 'default', 'audit_unverifiable', '01L', NULL, \
+                     '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        // 升级后行为零漂移：旧行读面照常（untrusted=false）
+        let rows = s2.unprocessed_transcripts(None, 10).unwrap();
+        assert_eq!(rows.len(), 1, "旧行不进排除面（零漂移）");
+        assert!(!rows[0].untrusted);
+    }
+
+    /// M86：v22 结构自愈——`user_version=22` 已记账但 untrusted 列被
+    /// DROP / conflicts 表被 DROP（DBA 残态）→ 重开自愈重放 v22 补齐
+    /// （版本账不动，行数据不动）。
+    #[tokio::test]
+    async fn untrusted_conflicts_self_heal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lingtai.db");
+        {
+            let s = SqliteStore::open_with_dims(&path, 2).unwrap();
+            s.upsert_transcript(&nt("s-heal", "自愈前的会话")).unwrap();
+            let conn = s.inner.conn.lock().unwrap();
+            conn.execute_batch(
+                "ALTER TABLE transcripts DROP COLUMN untrusted;
+                 DROP TABLE conflicts;",
+            )
+            .unwrap();
+            // user_version 保持 22（已记账残态——自愈面，非迁移面）
+        }
+        let s2 = SqliteStore::open_with_dims(&path, 2).unwrap();
+        let conn = s2.inner.conn.lock().unwrap();
+        let ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 22, "自愈不动版本账");
+        assert!(
+            column_exists(&conn, "transcripts", "untrusted").unwrap(),
+            "自愈补回 untrusted 列"
+        );
+        assert!(
+            table_exists(&conn, "conflicts").unwrap(),
+            "自愈补回 conflicts 表"
+        );
+        let (flag,): (i64,) = conn
+            .query_row("SELECT untrusted FROM transcripts", [], |r| {
+                Ok((r.get(0)?,))
+            })
+            .unwrap();
+        assert_eq!(flag, 0, "自愈不触行数据");
+    }
+
+    /// M86（A6）：untrusted 行的隔离与读面——encode 门排除
+    /// （unprocessed_transcripts 不回 untrusted 行）、单条/列表/溯源读面
+    /// 照常、列表投影回 untrusted 位。
+    #[tokio::test]
+    async fn untrusted_gate_and_read_faces() {
+        let s = tmp_store();
+        let mut ext = nt("s-ext", "粘贴的外部网文长文");
+        ext.untrusted = true;
+        let ok = nt("s-ok", "正常会话");
+        let t_ext = s.upsert_transcript(&ext).unwrap();
+        let t_ok = s.upsert_transcript(&ok).unwrap();
+        // encode 门：untrusted 行不进扫描窗
+        let un = s.unprocessed_transcripts(None, 10).unwrap();
+        assert_eq!(
+            un.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec![t_ok.id.as_str()],
+            "门只回可信行"
+        );
+        // 读面照常：单条 / 最新行 / upsert 回显位
+        assert!(s.get_transcript(&t_ext.id).unwrap().unwrap().untrusted);
+        assert!(
+            s.latest_transcript_for("default", "mac1", "s-ext")
+                .unwrap()
+                .unwrap()
+                .untrusted
+        );
+        assert!(!s.get_transcript(&t_ok.id).unwrap().unwrap().untrusted);
+        // 列表投影回 untrusted 位（additive 键）
+        let list = s
+            .list_transcripts(&TranscriptFilter::default(), 10, 0)
+            .unwrap();
+        let by_id = |id: &str| list.iter().find(|r| r.id == id).unwrap();
+        assert!(by_id(&t_ext.id).untrusted, "列表回 true 位");
+        assert!(!by_id(&t_ok.id).untrusted, "可信行 false 位");
     }
 
     /// M5-T1：批量回写命中时间——只动传入 id、空切片空转、未知 id 静默。
@@ -6343,6 +6573,7 @@ mod tests {
                 session_id: "s1".into(),
                 agent: "claude-code".into(),
                 content: "[{\"role\":\"user\"}]".into(),
+                untrusted: false,
             })
             .unwrap();
         assert_eq!(t.id.len(), 26);
@@ -6360,6 +6591,7 @@ mod tests {
             session_id: session_id.into(),
             agent: "claude-code".into(),
             content: content.into(),
+            untrusted: false,
         }
     }
 
@@ -6790,6 +7022,7 @@ mod tests {
                     session_id: "s1".into(),
                     agent: "claude-code".into(),
                     content: "另一机器同会话".into(),
+                    untrusted: false,
                 },
                 None,
             )
@@ -6845,6 +7078,7 @@ mod tests {
             session_id: "s1".into(),
             agent: "claude-code".into(),
             content: "另一机器同会话".into(),
+            untrusted: false,
         })
         .unwrap();
         assert_eq!(
@@ -6886,6 +7120,7 @@ mod tests {
             session_id: session_id.into(),
             agent: "claude-code".into(),
             content: content.into(),
+            untrusted: false,
         }
     }
 

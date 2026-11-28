@@ -146,6 +146,14 @@ struct TranscriptPayload {
     /// 存在理由）——递延记档，不在 M35 范围。
     #[serde(default)]
     at: Option<String>,
+    /// （M86 A6，spec 2026-11-28）外部上下文标记（additive 键）：true =
+    /// 不可信会话（粘贴的网文/他源材料）——行照常落库（`lt:t:` 溯源与
+    /// 读面不受影响），encode 门下推排除（不进提炼——污染隔离在源头）。
+    /// 缺键 = false（既有调用面 wire 形状与行为零漂移）。REST `/api/capture`
+    /// 与 MCP mem_capture 共经本 payload 形状（payload 本就是自由 JSON，
+    /// 可选键 additive——MCP 工具签名零触碰）。
+    #[serde(default)]
+    untrusted: bool,
 }
 
 /// capture 本体（M9-T3 起 actor 参数化）：REST `/api/capture`（有身份模式
@@ -185,6 +193,8 @@ pub async fn capture_event(lt: &Lingtai, ev: CaptureEvent, actor: &str, owner: &
             session_id: t.session_id,
             agent: t.agent,
             content: t.content,
+            // M86（A6）：外部上下文标记透传（缺省 false 零漂移）
+            untrusted: t.untrusted,
         };
         // 服务端去重（M2-2）+ M14 软失效联动（Rewrite 时，capture 两面同径）
         lt.capture_transcript_timed(&nt, at.as_deref()).await?;

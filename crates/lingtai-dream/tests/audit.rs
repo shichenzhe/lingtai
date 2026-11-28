@@ -62,6 +62,7 @@ async fn upsert_transcript(lt: &Lingtai, content: &str) -> lingtai_core::model::
             session_id: "s-1".into(),
             agent: "claude-code".into(),
             content: content.into(),
+            untrusted: false,
         })
         .await
         .unwrap()
@@ -698,6 +699,7 @@ async fn upsert_session_transcript(
             session_id: session_id.into(),
             agent: "claude-code".into(),
             content: content.into(),
+            untrusted: false,
         })
         .await
         .unwrap()
@@ -920,6 +922,7 @@ async fn upsert_owner_session(
             session_id: session_id.into(),
             agent: "claude-code".into(),
             content: content.into(),
+            untrusted: false,
         })
         .await
         .unwrap()

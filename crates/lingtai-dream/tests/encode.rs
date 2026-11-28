@@ -91,6 +91,7 @@ async fn upsert(
             session_id: session.into(),
             agent: "claude-code".into(),
             content: content.into(),
+            untrusted: false,
         })
         .await
         .unwrap()
@@ -860,6 +861,7 @@ async fn upsert_owner(
             session_id: session.into(),
             agent: "claude-code".into(),
             content: content.into(),
+            untrusted: false,
         })
         .await
         .unwrap()
@@ -1636,6 +1638,7 @@ async fn upsert_with_project(
             session_id: session.into(),
             agent: "claude-code".into(),
             content: content.into(),
+            untrusted: false,
         })
         .await
         .unwrap()
@@ -2241,4 +2244,87 @@ async fn encode_routes_audit_hook_to_chat_audit_client() {
         lt.store.get_memory(&old.id).await.unwrap().unwrap().status,
         MemoryStatus::Active
     );
+}
+
+/// M86（A6，spec 2026-11-28）外部上下文隔离：untrusted 播种会话跑
+/// encode_pass——零产出、零事件、水位不动（排除后空窗，encode_owner
+/// 两推进分支都不触发）；LLM 零触达（wiremock mock 未挂 → 真打即炸）。
+/// 混窗补验：untrusted 行与可信行并存时，可信行照常提炼、水位只推到
+/// 可信行 id（untrusted 行的 id 不推高水位——隔离的是提炼不是删除，
+/// untrusted 行读面照常）。
+#[tokio::test]
+async fn encode_skips_untrusted_transcripts_watermark_frozen() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // untrusted 播种（外部粘贴面——capture payload untrusted:true 的落库形）
+    let ext = lt
+        .store
+        .upsert_transcript(&NewTranscript {
+            owner: "default".into(),
+            machine: "mac-1".into(),
+            project: "lingtai".into(),
+            session_id: "s-ext".into(),
+            agent: "claude-code".into(),
+            content: r#"[{"role":"user","content":"粘贴的网文长文……"}]"#.into(),
+            untrusted: true,
+        })
+        .await
+        .unwrap();
+
+    // 假 chat 挂严格单次期望：纯 untrusted 轮若有任何 LLM 触达即 verify 炸
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(chat_body("[]"))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
+
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
+        .await
+        .unwrap();
+    assert_eq!(rep, EncodeReport::default(), "纯 untrusted 轮零产出");
+    assert_eq!(watermark(&lt).await, None, "水位不动（空窗两分支都不触发）");
+    server.verify().await; // LLM 零触达
+    let mems = lt
+        .store
+        .list_memories(None, None, None, None, None, 100, 0)
+        .await
+        .unwrap();
+    assert!(mems.is_empty(), "无记忆落库");
+
+    // 混窗：补一条可信行 → 只有可信行被提炼，水位推到可信行 id
+    // （混窗轮换新假 chat：严格 expect(0) 的 server 留给纯 untrusted 轮
+    // 在 drop 时核零触达，混窗触达不算它的账）
+    let ok = upsert(
+        &lt,
+        "s-ok",
+        r#"[{"role":"user","content":"定下来用 pnpm"}]"#,
+    )
+    .await;
+    let (_server2, chat2) = chat_returning(
+        r#"[{"title":"选型敲定 pnpm","body":"本仓库统一用 pnpm。","tags":["工程"],"type":"episodic"}]"#,
+    )
+    .await;
+    let rep2 = encode_pass(Arc::clone(&lt), &chat2, &chat2, "default", 20, false, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        (rep2.transcripts_scanned, rep2.memories_created),
+        (1, 1),
+        "混窗只提炼可信行"
+    );
+    assert_eq!(
+        watermark(&lt).await.as_deref(),
+        Some(ok.id.as_str()),
+        "水位推到可信行 id"
+    );
+    // untrusted 行读面照常（隔离的是提炼不是删除）
+    let got = lt.store.get_transcript(&ext.id).await.unwrap().unwrap();
+    assert_eq!(
+        got.content,
+        r#"[{"role":"user","content":"粘贴的网文长文……"}]"#
+    );
+    assert!(got.untrusted, "读面回 untrusted 位");
 }

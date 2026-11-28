@@ -55,6 +55,7 @@ async fn upsert_transcript(lt: &Lingtai, session: &str, content: &str) {
             session_id: session.into(),
             agent: "claude-code".into(),
             content: content.into(),
+            untrusted: false,
         })
         .await
         .unwrap();
@@ -183,6 +184,7 @@ async fn audit_redacts_memory_and_transcript_input() {
         content: format!(
             "日志：token ghp_16C7e42F292c6912E7710c838347Ae178B4a 泄露。{SECRET_CONTENT}"
         ),
+        untrusted: false,
     };
     let tr = lt.store.upsert_transcript(&t).await.unwrap();
     // sources 换成 transcript 指针
@@ -234,6 +236,7 @@ async fn upgrade_redacts_cluster_input_and_proposal_body() {
             session_id: (*s).into(),
             agent: "claude-code".into(),
             content: "内容".into(),
+            untrusted: false,
         };
         let tr = lt.store.upsert_transcript(&t).await.unwrap();
         let m = lingtai_core::model::NewMemory {
@@ -380,6 +383,7 @@ async fn upgrade_redacts_proposal_title() {
             session_id: (*s).into(),
             agent: "claude-code".into(),
             content: "内容".into(),
+            untrusted: false,
         };
         let tr = lt.store.upsert_transcript(&t).await.unwrap();
         let m = lingtai_core::model::NewMemory {
@@ -441,6 +445,7 @@ async fn audit_redacts_correction_in_new_entry_body() {
         session_id: "s1".into(),
         agent: "claude-code".into(),
         content: "流水内容：部署完成，配置无误。".into(),
+        untrusted: false,
     };
     let tr = lt.store.upsert_transcript(&t).await.unwrap();
     let m = lingtai_core::model::NewMemory {

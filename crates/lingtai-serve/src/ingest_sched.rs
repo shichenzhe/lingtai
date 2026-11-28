@@ -248,6 +248,7 @@ async fn tick(
                             session_id: seg.session_id.clone(),
                             agent: seg.agent.clone(),
                             content: seg.content.clone(),
+                            untrusted: false,
                         };
                         match lt.capture_transcript_timed(&nt, Some(&seg.at)).await {
                             Ok(_) => {

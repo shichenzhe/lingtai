@@ -179,6 +179,10 @@ impl NewMemory {
 /// 待写入的 agent 转录。`owner`（M18，spec §12.14）= 捕获者身份——
 /// 服务端由呈递 token 解析填充（未鉴权 / 单 token 部署恒 `"default"`），
 /// 客户端不可声明（capture payload 的外来 owner 字段被忽略，R-M18-1）。
+/// `untrusted`（M86 A6，spec 2026-11-28）= 外部上下文标记——粘贴的
+/// 网文/他源材料等不可信内容：行照常落库（`lt:t:` 溯源与读面不受
+/// 影响），但 encode 门下推排除（不可信会话不进提炼——污染隔离在
+/// 源头）。缺省 false = 既有调用面零漂移。
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewTranscript {
     pub owner: String,
@@ -187,6 +191,7 @@ pub struct NewTranscript {
     pub session_id: String,
     pub agent: String,
     pub content: String,
+    pub untrusted: bool,
 }
 
 /// 已持久化的 agent 转录（id 与 at 由存储层生成；owner 同
@@ -205,6 +210,10 @@ pub struct TranscriptRecord {
     /// 已过保留期清理（content 已置空，元数据留行保 `lt:t:` 指针链）；
     /// `None` = 活行。读面（REST/MCP）据此回「已过期」占位而非 404。
     pub purged_at: Option<String>,
+    /// （M86 A6，spec 2026-11-28）外部上下文标记位：true = 不可信会话
+    /// （encode 门排除，不进提炼）；读面/溯源照常——隔离的是提炼不是
+    /// 删除。迁移 v22 前存量行回填 false。
+    pub untrusted: bool,
 }
 
 /// 旧格式 transcript source 指针：`lt:t:<machine>:<date(at)>:<id>`

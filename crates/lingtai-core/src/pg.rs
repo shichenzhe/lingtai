@@ -86,8 +86,15 @@ use crate::sqlite::{
 /// secret 明文行存 R-M64-4——须送达接收方的 HMAC 共享密钥，纯增量
 /// 零回填，与 SQLite 同号同形）；v20（M83，spec 2026-11-28 R-M83-2）
 /// transcripts tombstone 列 `purged_at TIMESTAMPTZ`（NULL = 活行；与
-/// SQLite 同号同义——content 置空 + 本列落清理时刻，行不物理删）。
-pub const SCHEMA_VERSION: i64 = 21;
+/// SQLite 同号同义——content 置空 + 本列落清理时刻，行不物理删）；
+/// v21（M85，spec 2026-11-28 R-M85-1）memories TTL 列
+/// `expires_at TIMESTAMPTZ` + `idx_memories_ttl` 部分索引（与 SQLite
+/// 同号同义）；v22（M86，spec 2026-11-28 A6/A3，A 组治理包）
+/// transcripts 加 `untrusted BOOLEAN NOT NULL DEFAULT FALSE`（A6 外部
+/// 上下文标记——encode 门 `NOT untrusted` 下推排除，读面照常）+
+/// conflicts 矛盾裁决表（A3——本批只建表不接线，落表与裁决面归
+/// T3/T4；时间列 TIMESTAMPTZ，与 SQLite 同号同义）。
+pub const SCHEMA_VERSION: i64 = 22;
 
 /// M20（R-M20-3）：serve 单写者守卫的 session advisory lock key。
 /// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用
@@ -570,6 +577,32 @@ const MIGRATE_V21: &[&str] = &[
      WHERE expires_at IS NOT NULL",
 ];
 
+/// v22（M86，spec 2026-11-28 A6/A3，与 SQLite `migrate_v22` 语义等价）：
+/// transcripts 加 `untrusted BOOLEAN NOT NULL DEFAULT FALSE`（A6 外部
+/// 上下文标记——encode 门 `NOT untrusted` 下推，读面照常；纯加列存量
+/// 行不动、零回填）+ conflicts 矛盾裁决表（A3 裁决队列底座——本批
+/// **只建表不接线**，落表与裁决面归 T3/T4；kind 两源枚举 + status 三态
+/// CHECK 兜库级；时间列 TIMESTAMPTZ 沿 handoffs 同款，与 SQLite TEXT
+/// 同号同义）。幂等（`IF NOT EXISTS`；列步由版本账守卫，自愈探针重放
+/// 见 [`migrate`]）。
+const MIGRATE_V22: &[&str] = &[
+    "ALTER TABLE transcripts ADD COLUMN IF NOT EXISTS untrusted \
+     BOOLEAN NOT NULL DEFAULT FALSE",
+    "CREATE TABLE IF NOT EXISTS conflicts (
+      id          TEXT PRIMARY KEY,
+      owner       TEXT NOT NULL,
+      kind        TEXT NOT NULL CHECK (kind IN ('on_write_suspect','audit_unverifiable')),
+      left_id     TEXT NOT NULL,
+      right_id    TEXT,
+      status      TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','resolved','dismissed')),
+      evidence    TEXT,
+      resolution  TEXT,
+      resolved_by TEXT,
+      resolved_at TIMESTAMPTZ,
+      created_at  TIMESTAMPTZ NOT NULL
+    )",
+];
+
 /// （M83，R-M83-3/4，M83 快审修复单点化）transcripts 保留候选谓词的
 /// 共享 WHERE 段——purge 与 count 两语句**单点共用**（防「首轮预警计数
 /// 与实际清理」语义漂移，对齐 SQLite `RETENTION_CANDIDATES` 的同款
@@ -633,6 +666,7 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
         (19, collect(MIGRATE_V19)),
         (20, vec![MIGRATE_V20_COLUMN.to_string()]),
         (21, MIGRATE_V21.iter().map(|s| (*s).to_string()).collect()),
+        (22, MIGRATE_V22.iter().map(|s| (*s).to_string()).collect()),
     ]
 }
 
@@ -1012,14 +1046,15 @@ impl PgStore {
     /// RESTART IDENTITY 同步归零 BIGSERIAL，issue_token 的 id 升序断言
     /// 不被上轮残号顶偏）。M57 Part A：entity_aliases 入列（别名行同属
     /// 测试数据——不清会跨用例残留，list_entity_aliases 的全量升序与
-    /// 幂等不重复行断言会被污染）。
+    /// 幂等不重复行断言会被污染）。M86：conflicts 入列（矛盾对行同属
+    /// 测试数据——本批建表面先行入列，T3 落表后队列断言同理需要）。
     #[cfg(test)]
     pub(crate) async fn truncate_for_test(&self) -> anyhow::Result<()> {
         sqlx::query(
             "TRUNCATE memories, memory_versions, transcripts, events, dream_state, \
              memory_vectors, scope_acl, gen_cache, users, memory_edges, project_team, \
              handoffs, entities, entity_relations, team_members, scope_meta, user_tokens, \
-             entity_aliases RESTART IDENTITY CASCADE",
+             entity_aliases, conflicts RESTART IDENTITY CASCADE",
         )
         .execute(&self.pool)
         .await
@@ -1954,6 +1989,46 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
                     .context("self-heal memories TTL column/index (v21)")?;
             }
         }
+        // M86 自愈：v22 已记账但 transcripts.untrusted 列缺失（DBA DROP
+        // COLUMN 残态）或 conflicts 表缺失（DROP TABLE 残态）→ 单事务重放
+        // v22（列步与建表同批提交——M4-C 先例：分句 autocommit 中断会让
+        // 下次 connect 的探针见列在场即跳过、表永不补建；语句本身幂等，
+        // 探针只驱动日志）。纯结构自愈，行数据不动（与 v20/v21 列自愈
+        // 同族；conflicts 行是 T3 落表后的可再生审计面）。
+        let has_untrusted: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT 1 FROM pg_attribute
+               WHERE attrelid = to_regclass('transcripts') AND attname = 'untrusted')",
+        )
+        .fetch_one(pool)
+        .await
+        .context("check transcripts.untrusted presence")?;
+        let conflicts_present: Option<String> =
+            sqlx::query("SELECT to_regclass('conflicts')::text")
+                .fetch_one(pool)
+                .await
+                .context("check conflicts presence")?
+                .try_get(0)
+                .context("check conflicts presence")?;
+        if !has_untrusted || conflicts_present.is_none() {
+            tracing::info!(
+                "transcripts.untrusted 列或 conflicts 表缺失（schema_migrations 已记 v22）：\
+                 单事务自愈重放 v22 补齐，行数据不动（M86）"
+            );
+            let mut tx = pool
+                .begin()
+                .await
+                .context("begin tx for self-heal v22 (transcripts.untrusted + conflicts)")?;
+            for stmt in MIGRATE_V22 {
+                sqlx::query(stmt)
+                    .execute(&mut *tx)
+                    .await
+                    .context("self-heal v22 (transcripts.untrusted + conflicts)")?;
+            }
+            tx.commit()
+                .await
+                .context("commit self-heal v22 (transcripts.untrusted + conflicts)")?;
+        }
     }
     // （M50 user_tokens 的表缺失 / users v15 形态自愈在链后 v16 专段
     // 统一收口——见上方 migrate_v16_stmts 注释，不在此重复。）
@@ -2763,7 +2838,8 @@ impl StoreBackend for PgStore {
             .await
             .context("begin tx for upsert_transcript_tristate")?;
         let old = sqlx::query(
-            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
+             untrusted
              FROM transcripts
              WHERE owner = $1 AND machine = $2 AND session_id = $3",
         )
@@ -2786,9 +2862,11 @@ impl StoreBackend for PgStore {
         .await
         .context("dedup transcripts by session")?;
         let row = sqlx::query(
-            "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at, owner)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             RETURNING id, machine, project, session_id, agent, content, at, owner, purged_at",
+            "INSERT INTO transcripts \
+             (id, machine, project, session_id, agent, content, at, owner, untrusted)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             RETURNING id, machine, project, session_id, agent, content, at, owner, purged_at, \
+             untrusted",
         )
         .bind(new_ulid())
         .bind(&t.machine)
@@ -2798,6 +2876,7 @@ impl StoreBackend for PgStore {
         .bind(&t.content)
         .bind(at_dt)
         .bind(&t.owner)
+        .bind(t.untrusted)
         .fetch_one(&mut *tx)
         .await
         .context("insert transcript")?;
@@ -2816,7 +2895,8 @@ impl StoreBackend for PgStore {
     /// 按 id 读取转录记录。
     async fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>> {
         let row = sqlx::query(
-            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
+             untrusted
              FROM transcripts WHERE id = $1",
         )
         .bind(id)
@@ -2836,7 +2916,8 @@ impl StoreBackend for PgStore {
         session_id: &str,
     ) -> anyhow::Result<Option<TranscriptRecord>> {
         let row = sqlx::query(
-            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
+             untrusted
              FROM transcripts
              WHERE owner = $1 AND machine = $2 AND session_id = $3",
         )
@@ -2857,9 +2938,10 @@ impl StoreBackend for PgStore {
         limit: u32,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let rows = sqlx::query(
-            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
+             untrusted
              FROM transcripts
-             WHERE ($1::text IS NULL OR id > $1::text) AND purged_at IS NULL
+             WHERE ($1::text IS NULL OR id > $1::text) AND purged_at IS NULL AND NOT untrusted
              ORDER BY id ASC LIMIT $2",
         )
         .bind(after_id.map(str::to_string))
@@ -2971,7 +3053,8 @@ impl StoreBackend for PgStore {
             .map(row_to_memory)
             .collect::<anyhow::Result<Vec<_>>>()?;
         let transcript_rows = sqlx::query(
-            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
+             untrusted
              FROM transcripts
              WHERE owner = $1::text
              ORDER BY at DESC, id ASC",
@@ -3376,9 +3459,10 @@ impl StoreBackend for PgStore {
         limit: u32,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let rows = sqlx::query(
-            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at FROM (
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
+             untrusted FROM (
                SELECT DISTINCT ON (owner, machine, session_id)
-                 id, machine, project, session_id, agent, content, at, owner, purged_at
+                 id, machine, project, session_id, agent, content, at, owner, purged_at, untrusted
                FROM transcripts
                WHERE owner = $1 AND purged_at IS NULL
                ORDER BY owner, machine, session_id, at DESC, id DESC
@@ -3422,7 +3506,7 @@ impl StoreBackend for PgStore {
         };
         let rows = sqlx::query(
             "SELECT id, owner, machine, project, session_id, agent, at, \
-             substring(content from 1 for 200), length(content), purged_at
+             substring(content from 1 for 200), length(content), purged_at, untrusted
              FROM transcripts
              WHERE ($1::text IS NULL OR owner = $1::text)
                AND ($2::text IS NULL OR machine = $2::text)
@@ -3469,6 +3553,9 @@ impl StoreBackend for PgStore {
                         .try_get::<Option<DateTime<Utc>>, _>(9)
                         .context("decode transcripts.purged_at")?
                         .map(|dt| ts_str(&dt)),
+                    untrusted: r
+                        .try_get::<bool, _>(10)
+                        .context("decode transcripts untrusted")?,
                 })
             })
             .collect()
@@ -6152,7 +6239,7 @@ fn row_to_memory(r: &sqlx::postgres::PgRow) -> anyhow::Result<Memory> {
 }
 
 /// 行 → TranscriptRecord（owner 列 M18 v10 起所有 transcripts SELECT
-/// 统一附带；M83 v20 起 purged_at 再列尾）。
+/// 统一附带；M83 v20 起 purged_at、M86 v22 起 untrusted 再列尾）。
 fn row_to_transcript(r: &sqlx::postgres::PgRow) -> anyhow::Result<TranscriptRecord> {
     Ok(TranscriptRecord {
         id: r.try_get("id").context("decode transcripts.id")?,
@@ -6172,6 +6259,9 @@ fn row_to_transcript(r: &sqlx::postgres::PgRow) -> anyhow::Result<TranscriptReco
             .try_get::<Option<DateTime<Utc>>, _>("purged_at")
             .context("decode transcripts.purged_at")?
             .map(|dt| ts_str(&dt)),
+        untrusted: r
+            .try_get::<bool, _>("untrusted")
+            .context("decode transcripts.untrusted")?,
     })
 }
 
@@ -7169,6 +7259,7 @@ mod dual_tests {
             session_id: session_id.into(),
             agent: "claude-code".into(),
             content: content.into(),
+            untrusted: false,
         }
     }
 
@@ -7397,6 +7488,30 @@ mod dual_tests {
             };
             let other = b.upsert_transcript_tristate(&other_machine).await.unwrap();
             assert!(other.replaced.is_none(), "[{name}] 联合键含 machine");
+
+            // M86（A6）：untrusted 位写读回显 + encode 门排除——两后端
+            // 同断言（列尾投影与 NOT 谓词的等价面）
+            let mut ext = nt("s-ext", "粘贴的外部网文");
+            ext.untrusted = true;
+            let ext_row = b.upsert_transcript_tristate(&ext).await.unwrap();
+            assert!(ext_row.record.untrusted, "[{name}] upsert 回显 true 位");
+            assert!(
+                b.get_transcript(&ext_row.record.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .untrusted,
+                "[{name}] 读面回 true 位"
+            );
+            let un = b.unprocessed_transcripts(None, 10).await.unwrap();
+            assert!(
+                un.iter().all(|t| !t.untrusted),
+                "[{name}] 门排除 untrusted 行"
+            );
+            assert!(
+                un.iter().any(|t| t.session_id == "s1"),
+                "[{name}] 可信行照常进门"
+            );
         }
     }
 
@@ -12336,6 +12451,7 @@ mod dual_tests {
             session_id: session_id.into(),
             agent: "claude-code".into(),
             content: content.into(),
+            untrusted: false,
         }
     }
 
@@ -12599,12 +12715,18 @@ mod dual_tests {
             up("s-en", long_en, "2026-03-01T00:00:00Z").await;
             up("s-zh", long_zh, "2026-03-02T00:00:00Z").await;
             up("s-short", "短内容".into(), "2026-03-03T00:00:00Z").await;
+            // M86（A6）：untrusted 行的列表位投影（读面照常 + additive 位）
+            let mut ext = nt_full("default", "m1", "p", "s-ext", "粘贴的外部网文");
+            ext.untrusted = true;
+            b.upsert_transcript_tristate_timed(&ext, Some("2026-03-04T00:00:00Z"))
+                .await
+                .unwrap();
 
             let rows = b
                 .list_transcripts(&TranscriptFilter::default(), 10, 0)
                 .await
                 .unwrap();
-            assert_eq!(rows.len(), 3, "[{name}] 三行");
+            assert_eq!(rows.len(), 4, "[{name}] 四行");
             let by = |session: &str| {
                 rows.iter()
                     .find(|r| r.session_id == session)
@@ -12632,6 +12754,12 @@ mod dual_tests {
             let short = by("s-short");
             assert_eq!(short.excerpt, "短内容", "[{name}] 短内容 excerpt 原样");
             assert_eq!(short.content_len, 3, "[{name}] 短内容 content_len = 字符数");
+            // M86（A6）：untrusted 位——untrusted 行 true、缺省行 false
+            assert!(by("s-ext").untrusted, "[{name}] untrusted 行回 true 位");
+            assert!(
+                rows.iter().all(|r| !r.untrusted || r.session_id == "s-ext"),
+                "[{name}] 其余行 false 位（缺省零漂移）"
+            );
         }
     }
 
@@ -15471,7 +15599,7 @@ mod dual_tests {
         }
         let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
             .await
-            .expect("空库 connect 应建全链 v1..v20（v15 = team_members + scope_meta，M48；v16 = user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL 列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83；v21 = memories.expires_at TTL 列，M85）");
+            .expect("空库 connect 应建全链 v1..v20（v15 = team_members + scope_meta，M48；v16 = user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL 列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83；v21 = memories.expires_at TTL 列，M85；v22 = transcripts.untrusted 列 + conflicts 矛盾裁决表，M86");
         let versions: Vec<i64> =
             sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&s.pool)
@@ -15483,7 +15611,7 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22
             ],
             "逐版记账（v7 = gen_cache；v8 = users；v9 = pg_search 索引——\
              tantivy 逃生舱跳过 DDL 但照记 9，R-M16-1；v10 = transcripts \
@@ -16342,11 +16470,11 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22
             ],
             "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
              user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL \
-             列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83；v21 = memories.expires_at TTL 列，M85）"
+             列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83；v21 = memories.expires_at TTL 列，M85；v22 = transcripts.untrusted 列 + conflicts 矛盾裁决表，M86"
         );
     }
 
@@ -16410,11 +16538,11 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22
             ],
             "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
              user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL \
-             列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83；v21 = memories.expires_at TTL 列，M85）"
+             列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83；v21 = memories.expires_at TTL 列，M85；v22 = transcripts.untrusted 列 + conflicts 矛盾裁决表，M86"
         );
     }
 
@@ -16512,7 +16640,7 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22
             ],
             "自愈不得改写版本账"
         );
@@ -16579,10 +16707,136 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22
             ],
             "自愈不得改写版本账"
         );
+        drop(s2);
+    }
+
+    /// M86（A6/A3）：v21 库升级到 v22 迁移路径（PG 臂，与 sqlite
+    /// `untrusted_conflicts_v21_upgrade` 同口径）——拆除 v22 增量（DROP
+    /// COLUMN + DROP TABLE + 删版本账 22 行）还原 M85 时代形态 → 重连走
+    /// 迁移链：列+表出现、版本账推进 22、存量行 untrusted=FALSE（零回填
+    /// 零漂移）、encode 门不误排旧行。
+    #[tokio::test]
+    async fn pg_untrusted_conflicts_v21_upgrade() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，M86 v22 升级 PG 用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        {
+            let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+                .await
+                .unwrap();
+            s.truncate_for_test().await.expect("truncate PG 测试表");
+            s.upsert_transcript(&nt("s-v21", "v21 时代的会话"))
+                .await
+                .unwrap();
+            // 还原 v21 形态：拆 v22 增量 + 删版本账 22 行
+            sqlx::query("ALTER TABLE transcripts DROP COLUMN untrusted")
+                .execute(&s.pool)
+                .await
+                .unwrap();
+            sqlx::query("DROP TABLE conflicts")
+                .execute(&s.pool)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM schema_migrations WHERE version = 22")
+                .execute(&s.pool)
+                .await
+                .unwrap();
+        }
+        // 重连：current=21 < 22 → 迁移链套用 v22（ALTER + CREATE + 记账）
+        let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .expect("v21 形态库重连应走 v22 迁移链而非报错");
+        let max_ver: i64 = sqlx::query("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
+            .fetch_one(&s2.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert_eq!(max_ver, 22, "版本账推进 v22");
+        // 存量行 FALSE（零回填）+ 门不误排（旧行照常进扫描窗）
+        let un = s2.unprocessed_transcripts(None, 10).await.unwrap();
+        assert_eq!(un.len(), 1, "旧行不进排除面（零漂移）");
+        assert!(!un[0].untrusted);
+        // conflicts 表在场 + CHECK 枚举兜库级（合法行落表 / 非法 kind 拒收）
+        let n: i64 = sqlx::query("SELECT count(*) FROM conflicts")
+            .fetch_one(&s2.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert_eq!(n, 0, "空表在位");
+        sqlx::query(
+            "INSERT INTO conflicts (id, owner, kind, left_id, created_at)
+             VALUES ('01T', 'default', 'on_write_suspect', '01L', now())",
+        )
+        .execute(&s2.pool)
+        .await
+        .unwrap();
+        let bad = sqlx::query(
+            "INSERT INTO conflicts (id, owner, kind, left_id, created_at)
+             VALUES ('01T2', 'default', 'bogus_kind', '01L', now())",
+        )
+        .execute(&s2.pool)
+        .await;
+        assert!(bad.is_err(), "kind CHECK 应拒非法枚举");
+        drop(s2);
+    }
+
+    /// M86：v22 结构自愈（PG 臂，与 sqlite `untrusted_conflicts_self_heal`
+    /// 同口径）——版本账已记 22 但列/表被 DROP（DBA 残态）→ 重连探针
+    /// 单事务重放 v22 补齐；版本账不动、行数据不动。
+    #[tokio::test]
+    async fn pg_untrusted_conflicts_self_heal() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，M86 v22 自愈 PG 用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        {
+            let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+                .await
+                .unwrap();
+            s.truncate_for_test().await.expect("truncate PG 测试表");
+            s.upsert_transcript(&nt("s-heal", "自愈前的会话"))
+                .await
+                .unwrap();
+            // 拆 v22 增量但**不动版本账**（已记账残态——自愈面）
+            sqlx::query("ALTER TABLE transcripts DROP COLUMN untrusted")
+                .execute(&s.pool)
+                .await
+                .unwrap();
+            sqlx::query("DROP TABLE conflicts")
+                .execute(&s.pool)
+                .await
+                .unwrap();
+        }
+        let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .expect("v22 残态库重连应走探针自愈而非报错");
+        let max_ver: i64 = sqlx::query("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
+            .fetch_one(&s2.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert_eq!(max_ver, 22, "自愈不动版本账");
+        // 行数据不动（存量行 FALSE）+ 门/读面照常
+        let un = s2.unprocessed_transcripts(None, 10).await.unwrap();
+        assert_eq!(un.len(), 1);
+        assert!(!un[0].untrusted, "自愈不触行数据");
+        let conflicts: Option<String> = sqlx::query("SELECT to_regclass('conflicts')::text")
+            .fetch_one(&s2.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert!(conflicts.is_some(), "自愈补回 conflicts 表");
         drop(s2);
     }
 

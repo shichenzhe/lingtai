@@ -195,6 +195,7 @@ async fn seed_transcript(lt: &Lingtai, owner: &str, session_id: &str, content: &
             session_id: session_id.into(),
             agent: "claude-code".into(),
             content: content.into(),
+            untrusted: false,
         })
         .await
         .unwrap();

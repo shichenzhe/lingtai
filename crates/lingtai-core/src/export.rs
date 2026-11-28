@@ -261,6 +261,7 @@ mod tests {
                 session_id: "s1".into(),
                 agent: "claude".into(),
                 content: "原始对话".into(),
+                untrusted: false,
             },
         )
         .await
@@ -283,6 +284,7 @@ mod tests {
             session_id: session_id.into(),
             agent: "claude".into(),
             content: content.into(),
+            untrusted: false,
         }
     }
 

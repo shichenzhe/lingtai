@@ -733,7 +733,8 @@ pub struct TranscriptFilter {
 ///
 /// `Serialize`（M53 Task 2）：serve `GET /api/transcripts` 的裸数组响应
 /// 直投本投影（字段名原样——id/owner/machine/project/session_id/agent/
-/// at/excerpt/content_len）。
+/// at/excerpt/content_len；M83 purged 行附 purged_at；M86 起恒附
+/// untrusted 位——additive）。
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct TranscriptSummary {
     pub id: String,
@@ -749,6 +750,9 @@ pub struct TranscriptSummary {
     /// None：M53 裸数组九键 wire 形状零漂移，活行不带 `purged_at: null`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purged_at: Option<String>,
+    /// M86（A6，spec 2026-11-28）：外部上下文标记位（additive 键——十键
+    /// wire 形状；true = 不可信会话，encode 门排除但读面照常）。
+    pub untrusted: bool,
 }
 
 /// （M53）LIKE 子串匹配的字面转义（单一事实源，sqlite `LIKE` / pg
@@ -1528,7 +1532,10 @@ pub trait StoreBackend: Send + Sync {
     /// 水位之后未处理的转录，按 id（ULID 字典序 = 时间序）升序、至多
     /// `limit` 条；`after_id` 为 None 时从头扫。**M18（R-M18-3）：全局
     /// 扫描跨 owner**——owner 过滤在 dream 侧（encode 逐 owner 处理），
-    /// 本口签名不动（避免 backend 面膨胀）。
+    /// 本口签名不动（避免 backend 面膨胀）。**M86（A6）：untrusted 行
+    /// SQL 下推排除**（`untrusted = 0` / `NOT untrusted`——不可信会话
+    /// 不进提炼，隔离在源头；读面不受影响）。排除后空窗 = 水位不动
+    /// （encode_owner 两推进分支都不触发）。
     async fn unprocessed_transcripts(
         &self,
         after_id: Option<&str>,

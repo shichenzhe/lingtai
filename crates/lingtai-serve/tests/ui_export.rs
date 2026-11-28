@@ -121,6 +121,7 @@ async fn seed_transcript(lt: &lingtai_core::Lingtai) {
             session_id: "s1".into(),
             agent: "claude".into(),
             content: "字".repeat(120),
+            untrusted: false,
         },
     )
     .await

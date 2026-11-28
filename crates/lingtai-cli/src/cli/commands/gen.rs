@@ -2128,6 +2128,7 @@ mod tests {
                 session_id: session.into(),
                 agent: "claude-code".into(),
                 content: content.into(),
+                untrusted: false,
             })
             .await
             .unwrap();
