@@ -94,7 +94,7 @@
 | D2 | 推理型查询 API | Smart Query 式多跳 agentic 检索 / Honcho .chat() 分档推理 | Zep / Honcho | 记档 |
 | D3 | 图导航/子图 API | 实体图谱补 `list_neighbors`/degree 排序/k 跳子图/hyperedges（现仅检索面 graph_hits） | Zep v4 | **待领取** |
 | D4 | User Profiles API | dream profile pass 已有，缺对外 get/generate 结构化画像 API | Mem0 | 记档 |
-| D5 | 多模态摄取 | **PDF 先行**（文本抽取通道，可复用 M74 docs 摄取架构）；音频转录/视频后续 | Supermemory / Basic Memory / Cognee | **PDF → M87 实施中**（2026-11-28 领取：docs 通道扩展 + pdf-extract）；音视频记档 |
+| D5 | 多模态摄取 | **PDF 先行**（文本抽取通道，可复用 M74 docs 摄取架构）；音频转录/视频后续 | Supermemory / Basic Memory / Cognee | **PDF → M87 已合并 main（7b0ef50，2026-11-28）**（docs 通道扩展 + pdf-extract 分块多段 `-pNNN`；终审 C1 修复回合闭环）；音视频记档 |
 | D6 | SaaS 连接器生态 | Slack/Notion/OneDrive/Telegram 等 | Supermemory(500) / Cognee(12+) | 记档 |
 | D7 | 代码图谱 | 源码符号 + docstring 链接 | Cognee | 记档 |
 | D8 | 群聊多主体记忆 | 按人归属/冲突消解/「该不该说」 | 2611.04867 / Reload | 记档 |
@@ -112,7 +112,7 @@
 - [x] **A8 transcripts 保留策略** → M83（2026-11-28 已合并 main 4b1b399：v20 tombstone + 硬默认 30 天 + 两档豁免 + 快审五修一论证，终审 READY_WITH_MINOR 两 Minor 留跟进池）
 - [ ] **D1 编码双向回注**
 - [ ] **D3 图导航/子图 API**
-- [~] **D5-PDF 多模态第一步** → M87（2026-11-28 领取，实施中）
+- [x] **D5-PDF 多模态第一步** → M87（2026-11-28 已合并 main 7b0ef50：pdf-extract 分块多段，终审 BLOCKED→C1 清偿→复核 READY）
 
 **记档不领取**：A5、B1、B2、C1–C4、D2、D4、D5（音视频）、D6–D9、D11、D12；D10 归既有递延池。
 
