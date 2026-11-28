@@ -81,13 +81,23 @@ impl DirectBackend {
     }
 
     /// owner 自查门（R-M51-7，镜像 mem_source T2 门）：personal:* 目标
-    /// owner 段须等于配置 owner；team/project 放行（trusted-operator——
-    /// direct 面操作者身份来自部署配置，M41 同源语义）。拒绝经
-    /// [`CoreError::Invalid`]（err_data 映射 invalid_params——对 agent 是
-    /// 入参问题），不区分在场性不泄漏行内容。
-    fn ensure_operator_scope(&self, target_id: &str, scope: &str) -> Result<()> {
-        if let Some(owner) = owner_of_scope(scope) {
-            if owner != self.owner {
+    /// owner 段须等于 effective owner——M78（R-M78-2）起 `identity_owner`
+    /// 在场时身份优先（非超管会话身份，工具层经 `*_as` 覆写传递——
+    /// effective_owner = `identity_owner.unwrap_or(self.owner)`，F-1 缺口
+    /// 闭合），缺省回落配置 owner（现状零漂移）；team/project 放行
+    /// （trusted-operator——direct 面操作者身份来自部署配置/会话身份，
+    /// M41 同源语义）。拒绝经 [`CoreError::Invalid`]（err_data 映射
+    /// invalid_params——对 agent 是入参问题），不区分在场性不泄漏行
+    /// 内容。
+    fn ensure_operator_scope(
+        &self,
+        target_id: &str,
+        scope: &str,
+        identity_owner: Option<&str>,
+    ) -> Result<()> {
+        let effective_owner = identity_owner.unwrap_or(&self.owner);
+        if let Some(scope_owner) = owner_of_scope(scope) {
+            if scope_owner != effective_owner {
                 return Err(CoreError::Invalid(format!(
                     "memory {target_id} is outside operator scope"
                 ))
@@ -304,12 +314,29 @@ impl MemoryBackend for DirectBackend {
     /// invalid_params，对 agent 是入参问题）→ owner 自查门 → 门面
     /// [`Lingtai::propose_edit`] 单点落提案行（actor="agent"，reason 固定
     /// ——提案动因由 MCP 工具语义自明）。目标行校验链（active / 非提案行
-    /// / 单开互斥）在 store 层单事务内。
+    /// / 单开互斥）在 store 层单事务内。M78 起 DRY 委托
+    /// [`Self::propose_edit_as`] 的 `None` 形态——配置 owner 现状语义
+    /// 单点收口在 `*_as` 覆写，两法不异化。
     async fn propose_edit(&self, target_id: &str, patch: ProposalPatch) -> Result<MemoryDto> {
+        self.propose_edit_as(target_id, patch, None).await
+    }
+
+    /// （M78 R-M78-2）身份感知 edit 提案覆写：`operator = Some(会话
+    /// 身份)` 时 owner 门按会话身份判（effective_owner——非超管本人库
+    /// 提案可用，F-1 缺口闭合）；`None` = 配置 owner 现状。门序同 M51
+    /// （取目标 → not found → owner 门）→ 门面 [`Lingtai::propose_edit`]
+    /// （actor 恒 "agent"——身份联动递延 R-M76-7，本线只动门判定不动
+    /// 审计链）。
+    async fn propose_edit_as(
+        &self,
+        target_id: &str,
+        patch: ProposalPatch,
+        operator: Option<&str>,
+    ) -> Result<MemoryDto> {
         let target = self.lt.get(target_id).await?;
         let target =
             target.ok_or_else(|| CoreError::Invalid(format!("memory {target_id} not found")))?;
-        self.ensure_operator_scope(target_id, &target.scope)?;
+        self.ensure_operator_scope(target_id, &target.scope, operator)?;
         let m = self
             .lt
             .propose_edit(target_id, &patch, "agent", "edit proposal via MCP")
@@ -319,12 +346,24 @@ impl MemoryBackend for DirectBackend {
 
     /// （M51）deprecate 提案：同 [`MemoryBackend::propose_edit`] 的门序
     /// （取目标 → not found → owner 门）→ 门面
-    /// [`Lingtai::propose_deprecate`]——reason 兼提案 body。
+    /// [`Lingtai::propose_deprecate`]——reason 兼提案 body。M78 起 DRY
+    /// 委托 [`Self::propose_deprecate_as`] 的 `None` 形态（同 edit 收口）。
     async fn propose_deprecate(&self, target_id: &str, reason: &str) -> Result<MemoryDto> {
+        self.propose_deprecate_as(target_id, reason, None).await
+    }
+
+    /// （M78 R-M78-2）身份感知 deprecate 提案覆写：operator 语义同
+    /// [`Self::propose_edit_as`]（effective_owner 门；actor 恒 "agent"）。
+    async fn propose_deprecate_as(
+        &self,
+        target_id: &str,
+        reason: &str,
+        operator: Option<&str>,
+    ) -> Result<MemoryDto> {
         let target = self.lt.get(target_id).await?;
         let target =
             target.ok_or_else(|| CoreError::Invalid(format!("memory {target_id} not found")))?;
-        self.ensure_operator_scope(target_id, &target.scope)?;
+        self.ensure_operator_scope(target_id, &target.scope, operator)?;
         let m = self
             .lt
             .propose_deprecate(target_id, reason, "agent")
@@ -336,11 +375,25 @@ impl MemoryBackend for DirectBackend {
     /// 门——复用 [`Self::ensure_operator_scope`]，feedback 是信号非内容写
     /// 但同照 owner 门防跨库探测）→ 门面 [`Lingtai::feedback`] 单点落
     /// events（actor="agent"——MCP 面 actor 恒 agent；枚举校验/在场兜底
-    /// 在门面）。
+    /// 在门面）。M78 起 DRY 委托 [`Self::feedback_as`] 的 `None` 形态
+    /// （同 edit 收口）。
     async fn feedback(&self, memory_id: &str, signal: &str, query: Option<&str>) -> Result<()> {
+        self.feedback_as(memory_id, signal, query, None).await
+    }
+
+    /// （M78 R-M78-2）身份感知检索反馈覆写：operator 语义同
+    /// [`Self::propose_edit_as`]（effective_owner 门——非超管本人库反馈
+    /// 可用，F-1 缺口闭合含 mem_feedback；actor 恒 "agent"）。
+    async fn feedback_as(
+        &self,
+        memory_id: &str,
+        signal: &str,
+        query: Option<&str>,
+        operator: Option<&str>,
+    ) -> Result<()> {
         let m = self.lt.get(memory_id).await?;
         let m = m.ok_or_else(|| CoreError::Invalid(format!("memory {memory_id} not found")))?;
-        self.ensure_operator_scope(memory_id, &m.scope)?;
+        self.ensure_operator_scope(memory_id, &m.scope, operator)?;
         self.lt.feedback(memory_id, signal, query, "agent").await
     }
 

@@ -14,10 +14,9 @@
 //! 3. 超管 token → 跨 scope 搜索自由（现状对照）；
 //! 4. 无鉴权 router → 全工具自由（零漂移锚）；
 //! 5. 普通用户 mem_capture → transcripts owner 强制会话 sub（配置
-//!    owner 被覆盖；超管对照臂走配置 owner）。
-//!
-//! T2 顾虑 2 消费注意：mem_edit 提案不测（direct 面提案 owner 自查门
-//! 与会话身份门正交，交互递延 R-M76-7）——本矩阵测 search/add/capture。
+//!    owner 被覆盖；超管对照臂走配置 owner）；
+//! 6. （M78）普通用户 mem_edit 本人库目标行提案成功——M51 配置 owner
+//!    自查门身份感知（F-1 缺口闭合：default_user 未对齐不再阻断）。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -666,5 +665,79 @@ async fn capture_owner_forced_e2e() {
         transcript_owner(fxt._dir.path(), "m76-capture", "s-super").as_deref(),
         Some("alice"),
         "超管 capture owner = 配置 alice（现状零漂移）"
+    );
+}
+
+// ---- 6.（M78）普通用户 mem_edit 本人库提案：F-1 缺口闭合 ----
+
+/// 普通用户 JWT 直连 /mcp → mem_edit **本人库**目标行提案成功（工具
+/// 响应非 error，pending + `lt:edit:` 指针）——M76 终审 F-1 根治锚：
+/// F-1 部署形态（配置 owner="default"，`[dream] default_user` 未与账号
+/// bob 对齐）下，M51 配置 owner 自查门 M78 起身份感知（非超管按会话
+/// 身份判 owner 域），本人库提案不再被 "outside operator scope" 阻断
+/// （M76 T2 顾虑 2 的递延交互在此收口；actor 身份联动仍递延 R-M76-7）。
+#[tokio::test]
+async fn normal_user_mem_edit_own_row_proposes() {
+    let fxt = authed_fixture("default");
+    let bob_token = create_user(&fxt.app, "bob").await;
+    let jwt = user_jwt(&fxt.app, &bob_token).await;
+
+    // 超管播种 personal:bob 目标行（显式 scope——自由臂放行原值）
+    let body = mcp_tools_call(
+        &fxt.app,
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        "mem_add",
+        serde_json::json!({
+            "type": "episodic", "scope": "personal:bob",
+            "body": format!("{SEED_KW} m78 本人库目标行样本正文")
+        }),
+    )
+    .await;
+    let msg = sse_rpc_json(&body);
+    assert!(msg.get("error").is_none(), "超管播种应成功：{msg}");
+    let target_id = tool_payload(&msg)["id"]
+        .as_str()
+        .expect("mem_add 产物应含 id")
+        .to_string();
+
+    // 播种行 pending（mem_add 恒 pending）——提案校验链要求目标 active，
+    // 经既有 REST status 面激活（人批语义的生产同一条链路，超管呈递）
+    let resp = req(
+        &fxt.app,
+        "POST",
+        &format!("/api/memories/{target_id}/status"),
+        &[
+            ("authorization".to_string(), format!("Bearer {ADMIN_TOKEN}")),
+            ("content-type".to_string(), "application/json".to_string()),
+        ],
+        r#"{"status":"active"}"#,
+    )
+    .await;
+    assert!(
+        resp.status().is_success(),
+        "播种行激活应成功：{}",
+        resp.status()
+    );
+
+    // bob（非超管）mem_edit 本人行 → 提案成功（F-1：M78 前此处被配置
+    // owner 自查门拒 "outside operator scope"）
+    let body = mcp_tools_call(
+        &fxt.app,
+        Some(&format!("Bearer {jwt}")),
+        "mem_edit",
+        serde_json::json!({ "id": target_id, "body": "M78 身份感知提案正文。" }),
+    )
+    .await;
+    let msg = sse_rpc_json(&body);
+    assert!(
+        msg.get("error").is_none(),
+        "非超管本人库 mem_edit 应可用：{msg}"
+    );
+    let prop = tool_payload(&msg);
+    assert_eq!(prop["status"], serde_json::json!("pending"));
+    assert_eq!(
+        prop["sources"],
+        serde_json::json!([format!("lt:edit:{target_id}")]),
+        "提案经 lt:edit: 指针锚定目标行"
     );
 }
