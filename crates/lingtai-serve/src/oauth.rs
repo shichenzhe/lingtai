@@ -15,6 +15,13 @@
 //! （[`token`]，本文件）与 auth_mw Bearer JWT 第五通道（auth.rs 消费
 //! [`verify_jwt`]）。
 //!
+//! M81（refresh_token，R-M73-8 递延项）：token 端点第二 grant 分支
+//! `refresh_token`（RFC 6749 §6）——签发面 authorization_code 200 加
+//! `refresh_token` 键（32 字节 hex，kv `oauth:refresh:{token}` 持久
+//! `{sub, is_super, client_id, resource, exp}`，TTL 30 天固定）；刷新
+//! rotate-on-use（旧删新发防重放）；client 绑定校验。60min access 过期
+//! 后 MCP client 免重走浏览器授权。
+//!
 //! 手写纪律（R-M8-2「手写不引依赖」/ R-M64-6 同源）：base64url（RFC
 //! 4648 §5 无 padding）与 JWT 签发/验签手写；HMAC 复用
 //! [`crate::webhook_sched::hmac_sha256`] 字节核心（单一构造权威）——
@@ -263,6 +270,33 @@ async fn load_client(lt: &Arc<Lingtai>, id: &str) -> anyhow::Result<Option<Clien
         .get_dream_state(&client_key(id))
         .await?
         .and_then(|v| serde_json::from_str(&v).ok()))
+}
+
+// ---- M81 refresh_token：kv 持久记录（R-M81-1/2） ----
+
+/// refresh token TTL（秒）：**30 天固定**（R-M81-1——v1 不加配置键：
+/// config.example.toml 零生效铁则 + 单值不值得配置面；可配 TTL 递延
+/// R-M81-5）。refresh 是长期凭证须跨重启，与授权码的 60s 内存态裁定
+/// 相反——kv 持久 + 30d 窗口。
+const REFRESH_TTL_SECS: u64 = 30 * 24 * 3600;
+
+/// refresh token 持久记录（kv `oauth:refresh:{token}` 的 JSON 值形态，
+/// R-M81-1：`{sub, is_super, client_id, resource, exp}`——刷新时按此
+/// 重签同身份 access 并校验 client 绑定；resource 记入沿用（刷新请求
+/// 不带 resource——绑定不变，R-M81-3）。
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RefreshRecord {
+    sub: String,
+    is_super: bool,
+    client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resource: Option<String>,
+    exp: u64,
+}
+
+/// refresh token kv 键。
+fn refresh_key(token: &str) -> String {
+    format!("oauth:refresh:{token}")
 }
 
 /// issuer 从请求 Host 头推导 `http://{host}`（Host 缺失/非法 →
@@ -741,9 +775,10 @@ pub(crate) async fn authorize_post(
 
 // ---- POST /oauth/token：授权码 + PKCE 换 JWT（M73 Task 3） ----
 
-/// `POST /oauth/token` 请求参数（form-urlencoded，RFC 6749 §4.1.3 的
-/// authorization_code 形态）：缺键容缺省空串——空值由校验序收口（空
-/// code 查无此码、空 verifier 重算比对自然拒），不依赖表单必填位。
+/// `POST /oauth/token` 请求参数（form-urlencoded）：authorization_code
+/// 形态（RFC 6749 §4.1.3）与 refresh_token 形态（§6，M81）共用——缺键
+/// 容缺省空串：空值由校验序收口（空 code 查无此码、空 verifier 重算
+/// 比对自然拒、空 refresh kv 查无自然拒），不依赖表单必填位。
 #[derive(Deserialize, Default)]
 pub(crate) struct TokenRequest {
     #[serde(default)]
@@ -756,6 +791,8 @@ pub(crate) struct TokenRequest {
     client_id: String,
     #[serde(default)]
     redirect_uri: String,
+    #[serde(default)]
+    refresh_token: String,
 }
 
 /// token 端点错误响应（全 400 JSON `{"error": "<oauth 错误码>"}`）。
@@ -770,27 +807,107 @@ fn token_error(code: &str) -> Response {
         .into_response()
 }
 
-/// `POST /oauth/token`（form-urlencoded）：授权码一次性消费 + PKCE S256
-/// 重算比对 → 签发 JWT（super claim 跟随授权者，R-M73-4）。
+/// token 端点存储故障响应（500 `server_error`——RFC 6749 §5.2 服务端
+/// 错误码值域；机器消费面同 [`token_error`] 与中文文案域分离）。M81
+/// 起 refresh 落/读/删 kv 引入的故障面。
+fn token_server_error() -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({ "error": "server_error" })),
+    )
+        .into_response()
+}
+
+/// 签发收口（两 grant 共用，M81 抽取）：签 access JWT（super 跟随
+/// 授权者，R-M73-4；aud = resource 或缺省 lingtai-mcp）+ 生成 refresh
+/// token（32 字节 CSPRNG → 64 hex，同 [`crate::auth::generate_user_token`]
+/// 形态）落 kv（TTL 30 天固定）→ 200 响应 `{access_token, token_type,
+/// expires_in, refresh_token}`（RFC 6749 §5.1；refresh_token 键 M81 起
+/// additive，R-M81-4 既有断言不破）。kv 写失败 → `Err(500
+/// server_error)`（fail-closed：凭证不落盘不得呈递）。
+async fn issue_tokens(
+    lt: &Arc<Lingtai>,
+    oa: &OAuthState,
+    headers: &HeaderMap,
+    sub: &str,
+    is_super: bool,
+    client_id: &str,
+    resource: Option<&str>,
+) -> Result<Response, Response> {
+    let now = oa.now_secs();
+    let ttl = oa.cfg.token_ttl_secs;
+    // aud = resource 或缺省 lingtai-mcp；jti = ULID 26 字符
+    let claims = serde_json::json!({
+        "iss": issuer_from_headers(headers),
+        "aud": resource.unwrap_or("lingtai-mcp"),
+        "sub": sub,
+        "super": is_super,
+        "iat": now,
+        "exp": now + ttl,
+        "jti": ulid::Ulid::new().to_string(),
+    });
+    let jwt = sign_jwt(&claims, oa.cfg.signing_key.as_bytes());
+    // refresh：32 字节 CSPRNG → 64 hex（服务端生成，同 user token 形态
+    // ——R-M81-1；与 user token 撞值理论不可达 2^256，不特殊处理）
+    let refresh = crate::auth::generate_user_token();
+    let rec = RefreshRecord {
+        sub: sub.to_string(),
+        is_super,
+        client_id: client_id.to_string(),
+        resource: resource.map(str::to_string),
+        exp: now + REFRESH_TTL_SECS,
+    };
+    let value = serde_json::to_string(&rec).expect("RefreshRecord 序列化不会失败");
+    if let Err(e) = lt
+        .store
+        .set_dream_state(&refresh_key(&refresh), &value)
+        .await
+    {
+        tracing::error!(error = %e, client_id = client_id, "oauth refresh 落 kv 失败");
+        return Err(token_server_error());
+    }
+    Ok(Json(serde_json::json!({
+        "access_token": jwt,
+        "token_type": "Bearer",
+        "expires_in": ttl,
+        "refresh_token": refresh,
+    }))
+    .into_response())
+}
+
+/// `POST /oauth/token`（form-urlencoded）：授权码 + PKCE 一次性消费换
+/// JWT（M73 Task 3），M81 起第二 grant 分支 refresh_token（旋转换发）。
 ///
-/// 校验序（错误全 400 `invalid_grant`——**不存在/已用/过期/参数不符/
-/// PKCE 失败同码不区分错误细节**，防探测）：
-/// 1. `grant_type != "authorization_code"` → `unsupported_grant_type`；
-/// 2. **remove-then-check 单锁**：`codes` 锁内 `remove`（一次性拿即删
+/// **authorization_code 分支**校验序（错误全 400 `invalid_grant`——
+/// **不存在/已用/过期/参数不符/PKCE 失败同码不区分错误细节**，防探测）：
+/// 1. **remove-then-check 单锁**：`codes` 锁内 `remove`（一次性拿即删
 ///    ——并发重放第二发自然落 None）→ None 即 `invalid_grant`；
 ///    Some(pc) 且 `pc.exp <= now` → `invalid_grant`（码已删，直接拒）；
-/// 3. `client_id`/`redirect_uri` 与发码时绑定值精确比对（防码挪用）；
-/// 4. PKCE：`b64url(sha256(code_verifier))` 与 `pc.challenge` **恒时
+/// 2. `client_id`/`redirect_uri` 与发码时绑定值精确比对（防码挪用）；
+/// 3. PKCE：`b64url(sha256(code_verifier))` 与 `pc.challenge` **恒时
 ///    比较**（复用 [`crate::auth::constant_time_eq`]——T1 审查确认的
 ///    复用形态）；空 verifier 走比较自然拒；
-/// 5. 签发 claims `{iss, aud, sub, super, iat, exp, jti}`（issuer 同
-///    well-known 的 Host 推导——[`issuer_from_headers`] 单一权威）；
-/// 6. 200 `{access_token, token_type: "Bearer", expires_in: ttl}`。
+/// 4. [`issue_tokens`] 签发（签发时记入 refresh——R-M81-1）。
+///
+/// **refresh_token 分支**（M81，R-M81-2/3——错误面同不区分细节防探测）：
+/// 1. refresh 在场：kv `oauth:refresh:{token}` 查（空值/未知/坏值同
+///    `invalid_grant`——坏值 fail-closed 沿 [`load_client`] 口径）；
+/// 2. `rec.exp <= now` → `invalid_grant`（严格大于，等于即过期——与
+///    [`verify_jwt`] 同界）；
+/// 3. client 绑定：`rec.client_id != p.client_id` → `invalid_grant`
+///    （防跨 client 盗用；resource 沿用记录值，刷新请求不带 resource）；
+/// 4. rotate-on-use：旧 refresh 即删（复用自然落 kv 查无——防重放；
+///    删除先于签发，fail-closed：签发失败旧凭证已焚毁，不放大重放窗）
+///    → [`issue_tokens`] 发新 access+新 refresh → 200。
 ///
 /// **aud 校验裁定（递延记录）**：[`verify_jwt`] 验签面不校 aud（T1
 /// 形态保持）——本服务单 issuer 单 RS，跨 audience 攻击面不存在；aud
 /// claim 签发面带上（resource 或缺省 "lingtai-mcp"）备未来多 RS 形态。
 /// 多 audience 严格校验递延（届时 token 端点带 aud 白名单 + 验签比对）。
+///
+/// **refresh 记录清退递延**：过期未再刷的 refresh 行滞留 kv 至 30d
+/// 过期后成死行（正常旋转每次删旧，累积仅限弃用会话——低频面）；
+/// 撤销 API/清退与可配 TTL 同 R-M81-5 递延线。
 pub(crate) async fn token(
     State(st): State<Arc<crate::AppState>>,
     headers: HeaderMap,
@@ -803,11 +920,23 @@ pub(crate) async fn token(
     let Ok(Form(p)) = form else {
         return token_error("invalid_request");
     };
-    // 1. grant_type 白名单
-    if p.grant_type != "authorization_code" {
-        return token_error("unsupported_grant_type");
+    // grant 白名单分派（两形态共用端点，R-M81-2）
+    match p.grant_type.as_str() {
+        "authorization_code" => token_authorization_code(&st, &oa, &headers, &p).await,
+        "refresh_token" => token_refresh(&st, &oa, &headers, &p).await,
+        _ => token_error("unsupported_grant_type"),
     }
-    // 2. remove-then-check 单锁（一次性：锁内删除，None = 不存在/已用）
+}
+
+/// authorization_code grant 分支（M73 Task 3 既有校验序原样，签发收口
+/// 换 [`issue_tokens`]——响应多 refresh_token 键 additive）。
+async fn token_authorization_code(
+    st: &Arc<crate::AppState>,
+    oa: &OAuthState,
+    headers: &HeaderMap,
+    p: &TokenRequest,
+) -> Response {
+    // 1. remove-then-check 单锁（一次性：锁内删除，None = 不存在/已用）
     let Some(pc) = oa
         .codes
         .lock()
@@ -819,37 +948,92 @@ pub(crate) async fn token(
     if pc.exp <= oa.now_secs() {
         return token_error("invalid_grant");
     }
-    // 3. 发码绑定值精确比对
+    // 2. 发码绑定值精确比对
     if pc.client_id != p.client_id || pc.redirect_uri != p.redirect_uri {
         return token_error("invalid_grant");
     }
-    // 4. PKCE S256：verifier 重算与 challenge 恒时比较（challenge 长度
+    // 3. PKCE S256：verifier 重算与 challenge 恒时比较（challenge 长度
     //    43-128 公开，长度差折叠进累加器不损恒时纪律）
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(p.code_verifier.as_bytes());
     if !crate::auth::constant_time_eq(b64url_encode(&digest).as_bytes(), pc.challenge.as_bytes()) {
         return token_error("invalid_grant");
     }
-    // 5. 签发（aud = resource 或缺省 lingtai-mcp；jti = ULID 26 字符）
-    let now = oa.now_secs();
-    let ttl = oa.cfg.token_ttl_secs;
-    let claims = serde_json::json!({
-        "iss": issuer_from_headers(&headers),
-        "aud": pc.resource.clone().unwrap_or_else(|| "lingtai-mcp".to_string()),
-        "sub": pc.sub,
-        "super": pc.is_super,
-        "iat": now,
-        "exp": now + ttl,
-        "jti": ulid::Ulid::new().to_string(),
-    });
-    let jwt = sign_jwt(&claims, oa.cfg.signing_key.as_bytes());
-    // 6. token 响应（RFC 6749 §5.1）
-    Json(serde_json::json!({
-        "access_token": jwt,
-        "token_type": "Bearer",
-        "expires_in": ttl,
-    }))
-    .into_response()
+    // 4. 签发（client 绑定值取发码侧 pc——与请求侧已比对等价）
+    match issue_tokens(
+        &st.lt,
+        oa,
+        headers,
+        &pc.sub,
+        pc.is_super,
+        &pc.client_id,
+        pc.resource.as_deref(),
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(resp) => resp,
+    }
+}
+
+/// refresh_token grant 分支（M81，R-M81-2/3）：kv 验在场 + 未过期 +
+/// client 绑定 → rotate（旧删新发）→ 200。
+async fn token_refresh(
+    st: &Arc<crate::AppState>,
+    oa: &OAuthState,
+    headers: &HeaderMap,
+    p: &TokenRequest,
+) -> Response {
+    // 1. refresh 在场（kv 查；空值/未知/坏值同 invalid_grant 防探测）
+    let rec = match st
+        .lt
+        .store
+        .get_dream_state(&refresh_key(&p.refresh_token))
+        .await
+    {
+        Ok(Some(v)) => match serde_json::from_str::<RefreshRecord>(&v) {
+            Ok(rec) => rec,
+            Err(_) => return token_error("invalid_grant"),
+        },
+        Ok(None) => return token_error("invalid_grant"),
+        Err(e) => {
+            tracing::error!(error = %e, "oauth refresh kv 读取失败");
+            return token_server_error();
+        }
+    };
+    // 2. 未过期（严格大于——与 verify_jwt 同界）
+    if rec.exp <= oa.now_secs() {
+        return token_error("invalid_grant");
+    }
+    // 3. client 绑定（R-M81-3：不匹配 400；resource 沿用记录值）
+    if rec.client_id != p.client_id {
+        return token_error("invalid_grant");
+    }
+    // 4. rotate：旧 refresh 即删（防重放）→ 发新（身份/sub/super/resource
+    //    全沿用记录——刷新不改授权语义）
+    if let Err(e) = st
+        .lt
+        .store
+        .delete_dream_state(&refresh_key(&p.refresh_token))
+        .await
+    {
+        tracing::error!(error = %e, "oauth refresh 旧值删除失败");
+        return token_server_error();
+    }
+    match issue_tokens(
+        &st.lt,
+        oa,
+        headers,
+        &rec.sub,
+        rec.is_super,
+        &rec.client_id,
+        rec.resource.as_deref(),
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(resp) => resp,
+    }
 }
 
 // ---- [auth.oauth] 配置段（M73 Task 1 配置面；validate_oauth 挂 effective_
