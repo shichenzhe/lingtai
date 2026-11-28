@@ -14,6 +14,8 @@
 - **多 Agent 采集**：10 家 Agent 会话原始数据导入（+ 2 stub），切段 / 脱敏 / 时间保真公共层
 - **他牌记忆/rules 导入**：`lingtai import` 导入 Cursor / Windsurf / `.clinerules` / `CLAUDE.md` 规则与记忆文件（五格式 + auto 嗅探、`import:` source 键、直 active）——与 `gen` 的 agents-md / cursor-rules / skill-md 分发构成双向闭环（M59）
 - **LDAP 登录 + 多 token**：企业 LDAP/AD 认证——REST / UI 表单 / CLI `lingtai login` 三面自助接入、JIT 建号；一机一枚 token，可单枚吊销（v16 `user_tokens`）
+- **MCP OAuth（远程托管形态）**：内置轻量 AS——授权码 + PKCE S256、public client 动态注册、零 JS 同意页；JWT（HS256，super claim 跟随授权者）走第五认证通道（M73）。非超管直连会话在工具层被服务端钳制——scope 锁 `personal:<sub>`、owner 强制、行级门；/mcp 超管专用门退役（M76–M78）
+- **嵌入微调数据管线**：`lingtai gen --target finetune-data`——LLM 生成查询 + 检索挖 hard negatives 产 FlagEmbedding 契约 JSONL，附训练/验收/切生产配方（M77）
 - **per-user 数据导出与抹除**：GDPR 面——jsonl/md 双格式导出（本人或超管）+ 分层抹除（M56：个人数据物理删、审计流匿名化、tombstone 自证；共享团队资产不删）
 - **Agent 自编辑（过门禁提案）**：agent 经 `mem_edit` / `mem_deprecate` 产编辑/废弃提案（M51）——提案恒落 pending 人审，批准经既有审核面单事务生效
 - **反馈信号**：`mem_feedback` / `POST /api/feedback` 采集逐条采纳/否决信号（M52）；聚合净负优先排序，闭环检索质量
