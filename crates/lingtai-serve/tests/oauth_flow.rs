@@ -602,9 +602,15 @@ async fn no_credential_mcp_challenge() {
     let resp = mcp_initialize(&fxt.app, None).await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "无凭证应 401");
     let www = www_authenticate(&resp);
+    // 完整值锁定（T3 审查 Finding 2 加固）：手拼头字面量未来改动须过
+    // 此断言网——error 参数与分隔形态一并锁（Rust 续行剥除后生产端
+    // 形态 = "Bearer resource_metadata=..., error=..."，逗号+单空格）
     assert!(
-        www.contains("resource_metadata=\"/.well-known/oauth-protected-resource\""),
-        "挑战头应带发现锚：{www}"
+        www.starts_with("Bearer ")
+            && www.contains("resource_metadata=\"/.well-known/oauth-protected-resource\"")
+            && www.contains("error=\"invalid_token\"")
+            && www.matches('"').count() == 4,
+        "挑战头完整形态锚：{www}"
     );
 
     // oauth None 态对照：同请求 401 但无发现锚头（既有 unauthorized 形态）
