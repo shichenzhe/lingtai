@@ -67,6 +67,7 @@ async fn quiet_file_imports_once_advances_watermark_then_silent() {
         agents: vec!["claude-code".into()],
         interval_secs: 1,
         quiet_secs: 0,
+        roots: Default::default(),
     };
     let h = spawn_with_roots(st.clone(), &cfg, roots.clone());
 
@@ -128,6 +129,7 @@ async fn fresh_file_waits_for_quiet() {
         agents: vec!["claude-code".into()],
         interval_secs: 1,
         quiet_secs: 3600,
+        roots: Default::default(),
     };
     let h = spawn_with_roots(st.clone(), &cfg, roots);
     tokio::time::sleep(Duration::from_millis(1600)).await;
@@ -182,4 +184,77 @@ fn ingest_cfg_defaults_and_toml_parse() {
     let sc: lingtai_serve::ServeConfig =
         toml::from_str("[server]\nbind = \"0.0.0.0:8420\"\n").unwrap();
     assert!(sc.ingest.agents.is_empty());
+}
+
+/// M75 R-M75-1：`[ingest.roots]` 段解析 + 提取（缺键 = 默认根原行为，
+/// 键存在 = 完全取代）。
+#[test]
+fn ingest_cfg_roots_parses_and_extracts() {
+    let cfg: IngestCfg = toml::from_str(
+        // 注：from_str::<IngestCfg> 的顶层视角（生产配置文件里嵌在
+        // [ingest] 下时等价形态为 [ingest.roots]）
+        r#"agents = ["docs"]
+interval_secs = 30
+[roots]
+docs = ["/tmp/notes-one", "/tmp/notes-two"]
+"#,
+    )
+    .unwrap();
+    let m = lingtai_serve::ingest_cfg_roots(&cfg);
+    assert_eq!(
+        m.get("docs").map(|v| v.len()),
+        Some(2),
+        "roots 段键值数组完整提取"
+    );
+}
+
+/// M75 零漂移：不配 roots 段 → 空 map（挂点注入空 = default_roots 原行为）。
+#[test]
+fn ingest_cfg_without_roots_is_empty_map() {
+    let cfg: IngestCfg = toml::from_str("agents = [\"claude-code\"]\n").unwrap();
+    assert!(lingtai_serve::ingest_cfg_roots(&cfg).is_empty());
+}
+
+/// M75 集成：docs agent 经 roots 注入被调度扫描（M74 CLI-only 转 serve
+/// 增量形态首证）——mydocs/a.md → transcripts "mydocs/a-w001" + 水位键。
+#[tokio::test]
+async fn docs_agent_schedules_via_roots() {
+    let data = tempfile::tempdir().unwrap();
+    let st = test_state(data.path());
+    let outer = tempfile::tempdir().unwrap();
+    let mydocs = outer.path().join("mydocs");
+    std::fs::create_dir_all(&mydocs).unwrap();
+    std::fs::write(mydocs.join("a.md"), "# 甲\n文档正文").unwrap();
+    age_file(&mydocs.join("a.md"));
+
+    let mut roots = HashMap::new();
+    roots.insert("docs".to_string(), vec![mydocs.clone()]);
+    let cfg = IngestCfg {
+        agents: vec!["docs".into()],
+        interval_secs: 1,
+        quiet_secs: 0,
+        roots: Default::default(),
+    };
+    let h = spawn_with_roots(st.clone(), &cfg, roots);
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    h.abort();
+
+    let rows = st
+        .lt
+        .store
+        .recent_session_transcripts("default", 10)
+        .await
+        .unwrap();
+    let hit = rows
+        .iter()
+        .find(|r| r.session_id == "mydocs/a-w001")
+        .expect("段 mydocs/a-w001 应已入库（root 前缀键）");
+    assert_eq!(hit.agent, "docs");
+    let wm = st
+        .lt
+        .store
+        .get_dream_state(&format!("ingest:docs:{}", mydocs.join("a.md").display()))
+        .await
+        .unwrap();
+    assert!(wm.is_some(), "docs 水位键已写");
 }

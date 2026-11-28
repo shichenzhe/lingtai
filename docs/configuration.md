@@ -155,7 +155,8 @@ Scheduling parameters only — the subscription list itself lives in the `webhoo
 
 | Section.key | Default | Description |
 |---|---|---|
-| `ingest.agents` | `[]` | Enabled adapter names (empty = no ingestion scheduler spawned; M74 adds the `docs` shape — local-directory markdown ingestion via CLI only (`--path` mandatory, no default roots; serve scheduling no-ops for docs — deferred)) |
+| `ingest.agents` | `[]` | Enabled adapter names (empty = no ingestion scheduler spawned; M74 adds the `docs` shape — local-directory markdown ingestion, `--path` mandatory on CLI, no default roots) |
+| `ingest.roots.<agent>` | _(absent)_ | Per-agent scan-root override (M75 `[ingest.roots]` table: key = agent wire name, value = path array). A present key (even an empty array) **fully replaces** that agent's default roots (empty = deliberately scan nothing); an absent key keeps the default-roots behavior — the zero-drift path for the existing 13 agents. Missing directories warn once at startup and scan as empty |
 | `ingest.interval_secs` | 300 | Scan interval (clamped ≥1) |
 | `ingest.quiet_secs` | 120 | Session quiet-period determination (mtime must be this far in the past before a session counts as finished writing) |
 
