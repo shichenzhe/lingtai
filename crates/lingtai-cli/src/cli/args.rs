@@ -136,13 +136,13 @@ pub enum Command {
         /// to_agent
         #[arg(long)]
         agent: Option<String>,
-        /// 每条记忆生成的查询数（M76；仅 finetune-data 生效，缺省 2）
+        /// 每条记忆生成的查询数（M77；仅 finetune-data 生效，缺省 2）
         #[arg(long)]
         per_memory: Option<usize>,
-        /// 每查询 hard negative 数上限（M76；仅 finetune-data 生效，缺省 7）
+        /// 每查询 hard negative 数上限（M77；仅 finetune-data 生效，缺省 7）
         #[arg(long)]
         negatives: Option<usize>,
-        /// 记忆条数上限（M76；仅 finetune-data 生效，缺省不限）
+        /// 记忆条数上限（M77；仅 finetune-data 生效，缺省不限）
         #[arg(long)]
         limit: Option<usize>,
     },
@@ -382,7 +382,7 @@ pub enum GenTarget {
     #[value(name = "skill-md")]
     SkillMd,
     /// 微调数据集 JSONL（每条 active 记忆 LLM 生成 N 查询 + 检索取 hard
-    /// negatives，FlagEmbedding 格式；M76 GAP-9 终章数据管线）
+    /// negatives，FlagEmbedding 格式；M77 GAP-9 终章数据管线）
     #[value(name = "finetune-data")]
     FinetuneData,
 }

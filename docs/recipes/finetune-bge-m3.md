@@ -1,4 +1,4 @@
-# bge-m3 领域微调配方（GAP-9 终章 · M76 数据管线消费方）
+# bge-m3 领域微调配方（GAP-9 终章 · M77 数据管线消费方）
 
 灵台侧只产出训练数据与验收回环；训练本体用任意外部栈（本配方以 FlagEmbedding 为例）。
 
@@ -45,7 +45,7 @@ lingtai eval --dataset-file ~/work/lingtai-eval-assets/devqa-v4.json \
 2. 存量库重嵌入：`lingtai embed --batch 32`（幂等回填）；
 3. 复跑一轮 eval 确认线上形态读数。
 
-## 口径记档（M76 快审裁定）
+## 口径记档（M77 快审裁定）
 
 - **负例池口径**：hard negatives 与部署检索同分布（`/api/search` 不过滤 type/status——负例可含 episodic/非 active 形态）；gold 面恒 semantic/procedural+active。同分布是有意选择（负例应反映真实检索干扰面），非对称为已知口径。
 - **训练前人工抽审**：查询由 LLM 对记忆正文生成，记忆内容可诱导生成面——上线训练数据前建议抽样审查（低危：产物仅训练数据，无执行面）。

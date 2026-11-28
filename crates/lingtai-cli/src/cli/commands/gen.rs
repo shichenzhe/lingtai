@@ -65,7 +65,7 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const TRUST_MODE_ME: &str = "default";
 
 /// gen 子命令入口：解析服务端地址后走 [`run`]。
-/// 10 参系 run() 的 M44/M76 additive 尾扩同款（聚合 struct 只挪测试调用
+/// 10 参系 run() 的 M44/M77 additive 尾扩同款（聚合 struct 只挪测试调用
 /// 点无行为收益——allow 就地记因，先例见 run()）。
 #[allow(clippy::too_many_arguments)]
 pub fn execute(
@@ -102,7 +102,7 @@ pub fn execute(
     ))
 }
 
-/// finetune-data 生成参数（M76 R-M76-1：CLI 旗标在 execute 层归一默认值；
+/// finetune-data 生成参数（M77 R-M77-1：CLI 旗标在 execute 层归一默认值；
 /// 尾参 additive——测试面块尾一行即可）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct FinetuneOpts {
@@ -152,7 +152,7 @@ pub(crate) async fn run(
     // 路由键空白同 scope 口径归一（显式空串 = 不限定）
     let machine = machine.map(str::trim).filter(|s| !s.is_empty());
     let agent = agent.map(str::trim).filter(|s| !s.is_empty());
-    // M76 finetune-data：env 前置读取（Minor-7 校验次序——配置问题先报）
+    // M77 finetune-data：env 前置读取（Minor-7 校验次序——配置问题先报）
     let chat_toml = if matches!(target, GenTarget::FinetuneData) {
         Some(std::env::var("LINGTAI_FINETUNE_CHAT_TOML").map_err(|_| {
             anyhow::anyhow!(
@@ -245,7 +245,7 @@ pub(crate) async fn run(
             );
         }
         GenTarget::FinetuneData => {
-            // R-M76-3：LLM 配置经 LINGTAI_FINETUNE_CHAT_TOML 注入（客户端
+            // R-M77-3：LLM 配置经 LINGTAI_FINETUNE_CHAT_TOML 注入（客户端
             // 配置无 LLM 面；LINGTAI_EVAL_EXTRA_TOML 同款先例）。校验前移
             // 到 fetch_active 之前（快审 Minor-7：serve 不可达 + env 未设时
             // 先见配置指路而非连接错误）——env 在 run 头部已读。
@@ -292,7 +292,7 @@ pub(crate) async fn run(
     Ok(())
 }
 
-/// `LINGTAI_FINETUNE_CHAT_TOML` → ChatCfg（M76 快审 Critical-1 修复：
+/// `LINGTAI_FINETUNE_CHAT_TOML` → ChatCfg（M77 快审 Critical-1 修复：
 /// eval `qa_chat_cfg` 同款包装解析——`[llm.chat]` 段形态（文档口径）与
 /// 平底根形态（base_url/model 直接在根层）双兼容；两者都无 base_url
 /// 时报错指路）。
@@ -318,7 +318,7 @@ pub(crate) fn finetune_chat_cfg(toml_str: &str) -> Result<lingtai_core::llm::Cha
         .with_context(|| "LINGTAI_FINETUNE_CHAT_TOML 无 [llm.chat] 段且根层缺 base_url/model")
 }
 
-/// finetune-data 生成本体（M76 R-M76-2）：逐记忆 LLM 生成 N 查询 → 每查询
+/// finetune-data 生成本体（M77 R-M77-2）：逐记忆 LLM 生成 N 查询 → 每查询
 /// 检索取 hard negatives（去 gold 前 K）→ FlagEmbedding JSONL 落盘。
 /// 返回写入行数。
 #[allow(clippy::too_many_arguments)]
@@ -1449,7 +1449,7 @@ mod tests {
         }
     }
 
-    /// M76 快审 Important-2：env→ChatCfg 缝三测（段形态/平底/非法）。
+    /// M77 快审 Important-2：env→ChatCfg 缝三测（段形态/平底/非法）。
     #[test]
     fn finetune_chat_cfg_parses_section_and_flat_forms() {
         let sec =
@@ -1467,7 +1467,7 @@ mod tests {
         );
     }
 
-    /// M76：finetune-data 全链（LLM 生成 + 检索取负例 + gold 剔除 + JSONL）。
+    /// M77：finetune-data 全链（LLM 生成 + 检索取负例 + gold 剔除 + JSONL）。
     #[tokio::test]
     async fn finetune_data_generates_jsonl_with_hard_negatives() {
         use wiremock::matchers::{method, path, query_param};
