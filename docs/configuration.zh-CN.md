@@ -69,7 +69,7 @@ LDAP 登录行为（管道/JIT/多 token）见 [docs/architecture.md](architectu
 | `auth.oauth.signing_key` | `""`（空串） | JWT HS256 签发密钥——**事实必填**：不足 32 字节启动报错（RFC 7518 对 HS256 的密钥强度下限）；用 `openssl rand -base64 48` 生成 |
 | `auth.oauth.token_ttl_secs` | 3600 | access token 有效期秒（60 分钟）；低于 60 启动报错（过短 TTL 令客户端拿到 token 即过期） |
 
-最小启用配置（远程托管 MCP 配方——见 [docs/deployment.md](deployment.md) §7；建议另配 LDAP 表单登录供普通用户走浏览器流）：
+最小启用配置（远程托管 MCP 配方——见 [docs/deployment.md](deployment.md) §7；建议另配 LDAP 表单登录供普通用户；bootstrap 单管理员部署可不经表单——授权 URL 直接附 `&token=<bootstrap>` 走换发流〔见形态 D 实测注记〕走浏览器流）：
 
 ```toml
 [server]
