@@ -52,6 +52,11 @@ ruzstd = "0.7"
 # tls-rustls 必须搭配 provider feature，故用 tls-rustls-ring（含
 # tls-rustls）；关 default = 去 sync + native-tls
 ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-ring"] }
+# M82（spec R-M82-7）：ingest docs 图片预处理——解码/长边 1568 等比缩/
+# JPEG q85 重编码（消费侧 VLM 描述前的本地压缩）；default-features=false
+# 定在根（cargo 禁止成员覆盖 workspace 依赖的 default-features），格式
+# feature 由消费成员自带
+image = { version = "0.25", default-features = false }
 lingtai-core = { path = "crates/lingtai-core" }
 lingtai-dream = { path = "crates/lingtai-dream" }
 lingtai-mcp = { path = "crates/lingtai-mcp" }
