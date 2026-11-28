@@ -287,19 +287,29 @@ mod tests {
 
     /// 篡改：签名末字符替换（仍合法 b64url 编码，走 MAC 比较失败路径）
     /// 与 claims 段替换（合法 JSON，MAC 对不上）均 None。
+    /// b64url 字母表内按值异或 0x10（翻高 2 位；结果仍在字母表内——
+    /// A-P↔Q-Z、a-p↔q-z、0-9 越界折返 2-9，取模内安全候选）。
+    fn alphabet_flip(c: char) -> char {
+        const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let idx = ALPHA.iter().position(|&b| b as char == c).expect("字母表内字符");
+        ALPHA[(idx ^ 0x10) % ALPHA.len()] as char
+    }
+
     #[test]
     fn jwt_tampered() {
         let now = 1_000_000_000u64;
         let key = b"0123456789abcdef0123456789abcdef";
         let token = sign_jwt(&serde_json::json!({"sub": "alice", "exp": now + 600}), key);
         let parts: Vec<&str> = token.split('.').collect();
-        // 签名末字符替换：换字母表内另一字符（保持可解码）
+        // 签名末字符替换：按字母表值异或 0x10 翻转高 2 位（32 字节签名
+        // 编码 43 字符时末字符仅高 2 位有效，低 4 位是丢弃的填充位——
+        // 换固定字符可能解码字节不变致断言误红；翻高 2 位必改有效位）
         let sig = parts[2];
         let last = sig.as_bytes()[sig.len() - 1] as char;
-        let diff = if last == 'A' { 'B' } else { 'A' };
+        let flipped = alphabet_flip(last);
         let mut tampered_sig = sig.to_string();
         tampered_sig.pop();
-        tampered_sig.push(diff);
+        tampered_sig.push(flipped);
         let tampered = format!("{}.{}.{}", parts[0], parts[1], tampered_sig);
         assert!(
             verify_jwt(&tampered, key, now).is_none(),
