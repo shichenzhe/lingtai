@@ -65,6 +65,9 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const TRUST_MODE_ME: &str = "default";
 
 /// gen 子命令入口：解析服务端地址后走 [`run`]。
+/// 10 参系 run() 的 M44/M76 additive 尾扩同款（聚合 struct 只挪测试调用
+/// 点无行为收益——allow 就地记因，先例见 run()）。
+#[allow(clippy::too_many_arguments)]
 pub fn execute(
     target: GenTarget,
     out: Option<PathBuf>,
