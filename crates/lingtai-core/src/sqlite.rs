@@ -33,10 +33,10 @@ use crate::backend::{
     normalize_entity_name, purged_actor, valid_username_shape,
 };
 use crate::model::{
-    ConflictKind, ConflictRecord, ConflictStatus, CoreError, DEPRECATE_PROPOSAL_POINTER_PREFIX,
-    EDIT_PROPOSAL_POINTER_PREFIX, HandoffRecord, HandoffStatus, Memory, MemoryStatus, MemoryType,
-    NewConflict, NewEvent, NewHandoff, NewMemory, NewTranscript, ProposalKind, ProposalPatch,
-    TranscriptRecord, is_proposal_memory, proposal_kind_of,
+    ConflictKind, ConflictRecord, ConflictResolution, ConflictStatus, CoreError,
+    DEPRECATE_PROPOSAL_POINTER_PREFIX, EDIT_PROPOSAL_POINTER_PREFIX, HandoffRecord, HandoffStatus,
+    Memory, MemoryStatus, MemoryType, NewConflict, NewEvent, NewHandoff, NewMemory, NewTranscript,
+    ProposalKind, ProposalPatch, TranscriptRecord, is_proposal_memory, proposal_kind_of,
 };
 
 /// 建表 DDL（spec §5.1 原文）。
@@ -4763,6 +4763,134 @@ impl SqliteStore {
         .map_err(anyhow::Error::from)
     }
 
+    /// 裁决矛盾记录（M86 A3 T4，契约源 = backend.rs trait 文档）：单事务
+    /// ——行 open 守卫 + 记忆态迁移（[`snapshot_old_version`] 快照 + 守卫
+    /// UPDATE）+ 行终态条件写入（`apply_memory_proposal` 写链形态）。
+    /// 连接互斥下条件 UPDATE 的 0 行臂是防御纵深（进程内无并发写面）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_conflict(
+        &self,
+        id: &str,
+        to: ConflictStatus,
+        resolution: &str,
+        actor: &str,
+        abandon: &[String],
+        restore: &[String],
+        reason: &str,
+    ) -> anyhow::Result<ConflictResolution> {
+        if to == ConflictStatus::Open {
+            return Err(anyhow::Error::new(CoreError::Invalid(
+                "resolve_conflict 目标态不可为 open（调用方 bug）".to_string(),
+            )));
+        }
+        let now = now_rfc3339();
+        let mut conn = self.inner.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let row = tx
+            .query_row(
+                &format!(
+                    "SELECT {} FROM conflicts WHERE id = ?1",
+                    Self::CONFLICT_COLS
+                ),
+                params![id],
+                Self::row_to_conflict,
+            )
+            .optional()
+            .map_err(anyhow::Error::from)?
+            .ok_or_else(|| CoreError::NotFound(format!("conflict {id}")))?;
+        if row.status != ConflictStatus::Open {
+            return Err(anyhow::Error::new(CoreError::IllegalTransition(format!(
+                "conflict {id} 已裁决终态（{}），不可再裁",
+                row.status.as_str()
+            ))));
+        }
+        let mut migrated: Vec<Memory> = Vec::new();
+        // ② 被弃侧：Conflict/Active → 快照 + archived；其余态拒（409 形态二）
+        for mid in abandon {
+            let m = fetch_memory(&tx, mid)?
+                .ok_or_else(|| CoreError::NotFound(format!("memory {mid}")))?;
+            if !matches!(m.status, MemoryStatus::Conflict | MemoryStatus::Active) {
+                return Err(anyhow::Error::new(CoreError::IllegalTransition(format!(
+                    "conflict {id} 目标记忆态不符：memory {mid} 为 {}（须 conflict/active）",
+                    m.status.as_str()
+                ))));
+            }
+            snapshot_old_version(&tx, mid, actor, reason, &now)?;
+            let n = tx.execute(
+                "UPDATE memories SET status = 'archived', modified_at = ?1 \
+                 WHERE id = ?2 AND status IN ('conflict','active')",
+                params![now, mid],
+            )?;
+            if n == 0 {
+                return Err(anyhow::Error::new(CoreError::IllegalTransition(format!(
+                    "memory {mid} 已被并发变更，弃置未生效"
+                ))));
+            }
+            migrated.push(
+                fetch_memory(&tx, mid)?
+                    .ok_or_else(|| CoreError::NotFound(format!("memory {mid}")))?,
+            );
+        }
+        // ③ 恢复侧：Conflict → 快照 + active；Active 幂等跳过（不落无谓
+        // 快照，当前行原样入返回集）；其余态拒
+        for mid in restore {
+            let m = fetch_memory(&tx, mid)?
+                .ok_or_else(|| CoreError::NotFound(format!("memory {mid}")))?;
+            match m.status {
+                MemoryStatus::Active => migrated.push(m),
+                MemoryStatus::Conflict => {
+                    snapshot_old_version(&tx, mid, actor, reason, &now)?;
+                    let n = tx.execute(
+                        "UPDATE memories SET status = 'active', modified_at = ?1 \
+                         WHERE id = ?2 AND status = 'conflict'",
+                        params![now, mid],
+                    )?;
+                    if n == 0 {
+                        return Err(anyhow::Error::new(CoreError::IllegalTransition(format!(
+                            "memory {mid} 已被并发变更，恢复未生效"
+                        ))));
+                    }
+                    migrated.push(
+                        fetch_memory(&tx, mid)?
+                            .ok_or_else(|| CoreError::NotFound(format!("memory {mid}")))?,
+                    );
+                }
+                s => {
+                    return Err(anyhow::Error::new(CoreError::IllegalTransition(format!(
+                        "conflict {id} 目标记忆态不符：memory {mid} 为 {}（须 conflict/active）",
+                        s.as_str()
+                    ))));
+                }
+            }
+        }
+        // ④ 行终态：open 条件写入（并发再裁原子拒）
+        let n = tx.execute(
+            "UPDATE conflicts SET status = ?1, resolution = ?2, resolved_by = ?3, \
+             resolved_at = ?4 WHERE id = ?5 AND status = 'open'",
+            params![to.as_str(), resolution, actor, now, id],
+        )?;
+        if n == 0 {
+            return Err(anyhow::Error::new(CoreError::IllegalTransition(format!(
+                "conflict {id} 已被并发裁决，本次未生效"
+            ))));
+        }
+        let final_row = tx
+            .query_row(
+                &format!(
+                    "SELECT {} FROM conflicts WHERE id = ?1",
+                    Self::CONFLICT_COLS
+                ),
+                params![id],
+                Self::row_to_conflict,
+            )
+            .map_err(anyhow::Error::from)?;
+        tx.commit()?;
+        Ok(ConflictResolution {
+            conflict: final_row,
+            migrated,
+        })
+    }
+
     /// 游标增量读事件（M64 投递面）：`id > after_id ORDER BY id ASC LIMIT n`
     /// ——ULID 时间有序走 PK 索引；空串 after_id = 从头。payload TEXT 解码
     /// 回 JSON 值（同 [`Self::list_events_by_kind`]；NULL 行 fail-open 空对象）。
@@ -5822,6 +5950,29 @@ impl StoreBackend for SqliteStore {
         let store = self.clone();
         let id = id.to_string();
         on_blocking_pool(move || store.get_conflict(&id)).await
+    }
+
+    async fn resolve_conflict(
+        &self,
+        id: &str,
+        to: ConflictStatus,
+        resolution: &str,
+        actor: &str,
+        abandon: &[String],
+        restore: &[String],
+        reason: &str,
+    ) -> anyhow::Result<ConflictResolution> {
+        let store = self.clone();
+        let id = id.to_string();
+        let resolution = resolution.to_string();
+        let actor = actor.to_string();
+        let abandon = abandon.to_vec();
+        let restore = restore.to_vec();
+        let reason = reason.to_string();
+        on_blocking_pool(move || {
+            store.resolve_conflict(&id, to, &resolution, &actor, &abandon, &restore, &reason)
+        })
+        .await
     }
 
     async fn list_events_since(

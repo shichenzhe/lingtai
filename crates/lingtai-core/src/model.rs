@@ -497,6 +497,79 @@ pub struct ConflictRecord {
     pub created_at: String,
 }
 
+/// 裁决动作（M86 A3，T4）：REST `POST /api/conflicts/{id}/resolve` body
+/// 的 `action` 键 Rust 面——confirm = 确认矛盾成立（双侧形态必配
+/// [`ConflictSide`] 择留；单侧形态 = 裁决对象恢复 active）；dismiss =
+/// 误报驳回（在场记忆恢复 active）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictAction {
+    /// 确认矛盾成立：被弃侧归档（版本链可回滚），kept/裁决对象恢复
+    /// active。
+    Confirm,
+    /// 误报：Conflict 态记忆恢复 active，行 → dismissed。
+    Dismiss,
+}
+
+impl ConflictAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ConflictAction::Confirm => "confirm",
+            ConflictAction::Dismiss => "dismiss",
+        }
+    }
+
+    /// 精确等值两态解析（配对 [`ConflictAction::as_str`]，沿
+    /// [`HandoffStatus::parse`] 形态）；未知值 → `None`（serve 400）。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "confirm" => Some(ConflictAction::Confirm),
+            "dismiss" => Some(ConflictAction::Dismiss),
+            _ => None,
+        }
+    }
+}
+
+/// 矛盾对择留侧（M86 A3，T4）：body `keep` 键 Rust 面——keep=left 弃
+/// right / keep=right 弃 left。仅双侧形态（`right_id` 在场）的 confirm
+/// 消费；单侧与 dismiss 携带均被门面拒收（`Invalid`——静默忽略会掩盖
+/// 调用方把单侧当双侧的建模错误）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictSide {
+    /// 留左（on_write 双侧 = 旧条）弃右。
+    Left,
+    /// 留右（on_write 双侧 = 新条）弃左。
+    Right,
+}
+
+impl ConflictSide {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ConflictSide::Left => "left",
+            ConflictSide::Right => "right",
+        }
+    }
+
+    /// 精确等值两态解析（配对 [`ConflictSide::as_str`]）；未知值 → `None`
+    /// （serve 400）。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "left" => Some(ConflictSide::Left),
+            "right" => Some(ConflictSide::Right),
+            _ => None,
+        }
+    }
+}
+
+/// 裁决产物（M86 A3，T4）：终态行 + 记忆态迁移后的行集（含 restore
+/// 幂等跳过侧的当前行）——门面 [`crate::Lingtai::resolve_conflict`] 以
+/// `migrated` 逐行同步检索索引（archived/conflict 即时对检索不可见，
+/// R-M2-4）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConflictResolution {
+    pub conflict: ConflictRecord,
+    pub migrated: Vec<Memory>,
+}
+
 /// lingtai-core 统一错误类型。
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {

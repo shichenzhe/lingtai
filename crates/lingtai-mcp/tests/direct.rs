@@ -1450,6 +1450,29 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     ) -> anyhow::Result<Option<lingtai_core::model::ConflictRecord>> {
         lingtai_core::backend::StoreBackend::get_conflict(self.inner.as_ref(), id).await
     }
+    // M86 T4：裁决终态法（trait 义务——纯转发）
+    async fn resolve_conflict(
+        &self,
+        id: &str,
+        to: lingtai_core::model::ConflictStatus,
+        resolution: &str,
+        actor: &str,
+        abandon: &[String],
+        restore: &[String],
+        reason: &str,
+    ) -> anyhow::Result<lingtai_core::model::ConflictResolution> {
+        lingtai_core::backend::StoreBackend::resolve_conflict(
+            self.inner.as_ref(),
+            id,
+            to,
+            resolution,
+            actor,
+            abandon,
+            restore,
+            reason,
+        )
+        .await
+    }
     async fn list_acl(&self) -> anyhow::Result<Vec<lingtai_core::backend::AclRow>> {
         lingtai_core::backend::StoreBackend::list_acl(self.inner.as_ref()).await
     }

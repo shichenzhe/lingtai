@@ -50,10 +50,10 @@ use crate::backend::{
 };
 use crate::index::{MemFilter, SearchHit};
 use crate::model::{
-    ConflictKind, ConflictRecord, ConflictStatus, CoreError, DEPRECATE_PROPOSAL_POINTER_PREFIX,
-    EDIT_PROPOSAL_POINTER_PREFIX, HandoffRecord, HandoffStatus, Memory, MemoryStatus, MemoryType,
-    NewConflict, NewEvent, NewHandoff, NewMemory, NewTranscript, ProposalKind, ProposalPatch,
-    TranscriptRecord, is_proposal_memory, proposal_kind_of,
+    ConflictKind, ConflictRecord, ConflictResolution, ConflictStatus, CoreError,
+    DEPRECATE_PROPOSAL_POINTER_PREFIX, EDIT_PROPOSAL_POINTER_PREFIX, HandoffRecord, HandoffStatus,
+    Memory, MemoryStatus, MemoryType, NewConflict, NewEvent, NewHandoff, NewMemory, NewTranscript,
+    ProposalKind, ProposalPatch, TranscriptRecord, is_proposal_memory, proposal_kind_of,
 };
 use crate::sqlite::{
     SnapshotRow, illegal_archived_msg, memory_snapshot_json, monotonic_event_ulid, new_ulid,
@@ -5889,6 +5889,155 @@ impl StoreBackend for PgStore {
         row.map(|r| row_to_conflict(&r)).transpose()
     }
 
+    /// PG 裁决矛盾记录（sqlite 同形，契约源 = backend.rs trait 文档）：
+    /// 单事务——行 open 守卫 + 记忆态迁移（[`snapshot_old_version`] 的
+    /// `FOR UPDATE` 快照 + 守卫 UPDATE）+ 行终态条件写入（`WHERE status
+    /// = 'open'` 并发再裁原子拒；READ COMMITTED 下守卫判负 = 池化连接间
+    /// 的 TOCTOU 被原子拦下）。resolved_at 为 TIMESTAMPTZ（v22 DDL），
+    /// 终态行经库内读回归一（`ts_str`——与 created_at 同口径，无 bind/读
+    /// 回往返漂移面）。
+    async fn resolve_conflict(
+        &self,
+        id: &str,
+        to: ConflictStatus,
+        resolution: &str,
+        actor: &str,
+        abandon: &[String],
+        restore: &[String],
+        reason: &str,
+    ) -> anyhow::Result<ConflictResolution> {
+        if to == ConflictStatus::Open {
+            return Err(anyhow::Error::new(CoreError::Invalid(
+                "resolve_conflict 目标态不可为 open（调用方 bug）".to_string(),
+            )));
+        }
+        let now = Utc::now();
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("begin tx for resolve_conflict")?;
+        let row = sqlx::query(&format!(
+            "SELECT {CONFLICT_COLS} FROM conflicts WHERE id = $1"
+        ))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("read conflict for resolve")?
+        .ok_or_else(|| CoreError::NotFound(format!("conflict {id}")))?;
+        let row = row_to_conflict(&row)?;
+        if row.status != ConflictStatus::Open {
+            return Err(anyhow::Error::new(CoreError::IllegalTransition(format!(
+                "conflict {id} 已裁决终态（{}），不可再裁",
+                row.status.as_str()
+            ))));
+        }
+        let mut migrated: Vec<Memory> = Vec::new();
+        // ② 被弃侧：Conflict/Active → 快照 + archived；其余态拒（409 形态二）
+        for mid in abandon {
+            let m = fetch_memory_tx(&mut tx, mid)
+                .await?
+                .ok_or_else(|| CoreError::NotFound(format!("memory {mid}")))?;
+            if !matches!(m.status, MemoryStatus::Conflict | MemoryStatus::Active) {
+                return Err(anyhow::Error::new(CoreError::IllegalTransition(format!(
+                    "conflict {id} 目标记忆态不符：memory {mid} 为 {}（须 conflict/active）",
+                    m.status.as_str()
+                ))));
+            }
+            snapshot_old_version(&mut tx, mid, actor, reason, now).await?;
+            let n = sqlx::query(
+                "UPDATE memories SET status = 'archived', modified_at = $1 \
+                 WHERE id = $2 AND status IN ('conflict','active')",
+            )
+            .bind(now)
+            .bind(mid)
+            .execute(&mut *tx)
+            .await
+            .context("guarded abandon in resolve_conflict")?
+            .rows_affected();
+            if n == 0 {
+                return Err(anyhow::Error::new(CoreError::IllegalTransition(format!(
+                    "memory {mid} 已被并发变更，弃置未生效"
+                ))));
+            }
+            migrated.push(
+                fetch_memory_tx(&mut tx, mid)
+                    .await?
+                    .ok_or_else(|| CoreError::NotFound(format!("memory {mid}")))?,
+            );
+        }
+        // ③ 恢复侧：Conflict → 快照 + active；Active 幂等跳过；其余态拒
+        for mid in restore {
+            let m = fetch_memory_tx(&mut tx, mid)
+                .await?
+                .ok_or_else(|| CoreError::NotFound(format!("memory {mid}")))?;
+            match m.status {
+                MemoryStatus::Active => migrated.push(m),
+                MemoryStatus::Conflict => {
+                    snapshot_old_version(&mut tx, mid, actor, reason, now).await?;
+                    let n = sqlx::query(
+                        "UPDATE memories SET status = 'active', modified_at = $1 \
+                         WHERE id = $2 AND status = 'conflict'",
+                    )
+                    .bind(now)
+                    .bind(mid)
+                    .execute(&mut *tx)
+                    .await
+                    .context("guarded restore in resolve_conflict")?
+                    .rows_affected();
+                    if n == 0 {
+                        return Err(anyhow::Error::new(CoreError::IllegalTransition(format!(
+                            "memory {mid} 已被并发变更，恢复未生效"
+                        ))));
+                    }
+                    migrated.push(
+                        fetch_memory_tx(&mut tx, mid)
+                            .await?
+                            .ok_or_else(|| CoreError::NotFound(format!("memory {mid}")))?,
+                    );
+                }
+                s => {
+                    return Err(anyhow::Error::new(CoreError::IllegalTransition(format!(
+                        "conflict {id} 目标记忆态不符：memory {mid} 为 {}（须 conflict/active）",
+                        s.as_str()
+                    ))));
+                }
+            }
+        }
+        // ④ 行终态：open 条件写入（并发再裁原子拒）
+        let n = sqlx::query(
+            "UPDATE conflicts SET status = $1, resolution = $2, resolved_by = $3, \
+             resolved_at = $4 WHERE id = $5 AND status = 'open'",
+        )
+        .bind(to.as_str())
+        .bind(resolution)
+        .bind(actor)
+        .bind(now)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .context("guarded conflict resolve update")?
+        .rows_affected();
+        if n == 0 {
+            return Err(anyhow::Error::new(CoreError::IllegalTransition(format!(
+                "conflict {id} 已被并发裁决，本次未生效"
+            ))));
+        }
+        let final_row = sqlx::query(&format!(
+            "SELECT {CONFLICT_COLS} FROM conflicts WHERE id = $1"
+        ))
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .context("read resolved conflict")?;
+        let final_row = row_to_conflict(&final_row)?;
+        tx.commit().await.context("commit resolve_conflict")?;
+        Ok(ConflictResolution {
+            conflict: final_row,
+            migrated,
+        })
+    }
+
     /// PG 状态机转移（sqlite 同形）：先读现态（缺行 → `CoreError::NotFound`），
     /// 非法转移 → `CoreError::Invalid`（serve 转 409）；再条件 UPDATE
     /// （`WHERE status = 转移前值`）原子判定并发侧写，accepted 封
@@ -8780,7 +8929,8 @@ mod dual_tests {
     async fn conflicts_dao_three_methods_dual() {
         let h = harness().await;
         for (name, b) in &h.cases {
-            // 入参校验：空白 owner / 空白 left_id → Invalid（两后端同语义）
+            // 入参校验：空白 owner / 空白 left_id / 空白 right_id（N2，
+            // T4 清偿——Some("") 与 None 不同义，显式空串拒收）→ Invalid
             for bad in [
                 NewConflict {
                     owner: "   ".into(),
@@ -8794,6 +8944,13 @@ mod dual_tests {
                     kind: ConflictKind::AuditUnverifiable,
                     left_id: "".into(),
                     right_id: None,
+                    evidence: None,
+                },
+                NewConflict {
+                    owner: "alice".into(),
+                    kind: ConflictKind::OnWriteSuspect,
+                    left_id: "01l".into(),
+                    right_id: Some("  ".into()),
                     evidence: None,
                 },
             ] {
@@ -8894,6 +9051,301 @@ mod dual_tests {
             assert!(
                 b.get_conflict("01nonexistent").await.unwrap().is_none(),
                 "[{name}] 未命中 None"
+            );
+        }
+    }
+
+    /// M86 T4：`resolve_conflict` 状态机双后端等价——四分支迁移（双侧
+    /// confirm 弃置/恢复 + 单侧 confirm + dismiss）+ 版本链 reason + 两
+    /// 形态拒绝（已裁决再裁 / 目标记忆态不符）+ to=Open 入参拒 + 无行
+    /// NotFound。
+    #[tokio::test]
+    async fn conflicts_resolve_state_machine_dual() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            // 记忆对：old active + new conflict（dream 置 Conflict 同形）
+            let old = b
+                .add_memory(&NewMemory {
+                    status: MemoryStatus::Active,
+                    ..nm("旧条：X 方案")
+                })
+                .await
+                .unwrap();
+            let new = b
+                .add_memory(&NewMemory {
+                    status: MemoryStatus::Active,
+                    ..nm("新条：Y 方案")
+                })
+                .await
+                .unwrap();
+            b.set_status(
+                &new.id,
+                MemoryStatus::Conflict,
+                "dream",
+                "audit_write: suspect",
+            )
+            .await
+            .unwrap();
+            let cf = b
+                .insert_conflict(&NewConflict {
+                    owner: "hjx".into(),
+                    kind: ConflictKind::OnWriteSuspect,
+                    left_id: old.id.clone(),
+                    right_id: Some(new.id.clone()),
+                    evidence: None,
+                })
+                .await
+                .unwrap();
+
+            // to=Open 入参（调用方 bug）→ Invalid
+            let err = b
+                .resolve_conflict(
+                    &cf.id,
+                    ConflictStatus::Open,
+                    "keep x",
+                    "human:hjx",
+                    &[],
+                    &[],
+                    "r",
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().to_lowercase().contains("invalid"),
+                "[{name}] to=Open 拒 Invalid：{err:#}"
+            );
+
+            // confirm-keep-left：right 归档 + 版本链 reason；old 保持 active
+            let reason = format!("conflict resolved by human:hjx: keep {}", old.id);
+            let out = b
+                .resolve_conflict(
+                    &cf.id,
+                    ConflictStatus::Resolved,
+                    &format!("keep {}", old.id),
+                    "human:hjx",
+                    std::slice::from_ref(&new.id),
+                    std::slice::from_ref(&old.id),
+                    &reason,
+                )
+                .await
+                .unwrap();
+            assert_eq!(out.conflict.status, ConflictStatus::Resolved, "[{name}]");
+            assert_eq!(
+                out.conflict.resolution.as_deref(),
+                Some(format!("keep {}", old.id).as_str()),
+                "[{name}]"
+            );
+            assert_eq!(
+                out.conflict.resolved_by.as_deref(),
+                Some("human:hjx"),
+                "[{name}]"
+            );
+            assert!(out.conflict.resolved_at.is_some(), "[{name}]");
+            assert_eq!(out.migrated.len(), 2, "[{name}] 迁移行集含双侧");
+            assert_eq!(
+                b.get_memory_quiet(&new.id).await.unwrap().unwrap().status,
+                MemoryStatus::Archived,
+                "[{name}] 被弃侧归档"
+            );
+            assert_eq!(
+                b.get_memory_quiet(&old.id).await.unwrap().unwrap().status,
+                MemoryStatus::Active,
+                "[{name}] kept 侧保持 active"
+            );
+            let vs = b.list_versions(&new.id).await.unwrap();
+            assert_eq!(
+                vs.last().and_then(|(_, _, r, _)| r.clone()),
+                Some(reason.clone()),
+                "[{name}] 被弃侧版本链 reason：{vs:?}"
+            );
+            // kept 侧（active）幂等跳过：无版本快照
+            assert!(
+                b.list_versions(&old.id).await.unwrap().is_empty(),
+                "[{name}] active 侧跳过不落快照"
+            );
+
+            // 已裁决再裁 → IllegalTransition（409 形态一）
+            let err = b
+                .resolve_conflict(
+                    &cf.id,
+                    ConflictStatus::Dismissed,
+                    "dismiss false positive",
+                    "human:hjx",
+                    &[],
+                    std::slice::from_ref(&old.id),
+                    "r",
+                )
+                .await
+                .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("illegal transition") || msg.contains("不可再裁"),
+                "[{name}] 已裁决再裁拒 IllegalTransition：{msg}"
+            );
+
+            // 单侧 confirm：裁决对象即 left，恢复 active
+            let m3 = b
+                .add_memory(&NewMemory {
+                    status: MemoryStatus::Active,
+                    ..nm("孤证")
+                })
+                .await
+                .unwrap();
+            b.set_status(
+                &m3.id,
+                MemoryStatus::Conflict,
+                "dream",
+                "audit: unverifiable",
+            )
+            .await
+            .unwrap();
+            let cf2 = b
+                .insert_conflict(&NewConflict {
+                    owner: "hjx".into(),
+                    kind: ConflictKind::AuditUnverifiable,
+                    left_id: m3.id.clone(),
+                    right_id: None,
+                    evidence: None,
+                })
+                .await
+                .unwrap();
+            let out = b
+                .resolve_conflict(
+                    &cf2.id,
+                    ConflictStatus::Resolved,
+                    &format!("keep {}", m3.id),
+                    "human:hjx",
+                    &[],
+                    std::slice::from_ref(&m3.id),
+                    &format!("conflict resolved by human:hjx: keep {}", m3.id),
+                )
+                .await
+                .unwrap();
+            assert_eq!(out.conflict.status, ConflictStatus::Resolved, "[{name}]");
+            assert_eq!(
+                b.get_memory_quiet(&m3.id).await.unwrap().unwrap().status,
+                MemoryStatus::Active,
+                "[{name}] 单侧 confirm 恢复 active"
+            );
+
+            // dismiss：Conflict 侧恢复 active、active 侧跳过
+            let old4 = b
+                .add_memory(&NewMemory {
+                    status: MemoryStatus::Active,
+                    ..nm("dismiss 旧")
+                })
+                .await
+                .unwrap();
+            let new4 = b
+                .add_memory(&NewMemory {
+                    status: MemoryStatus::Active,
+                    ..nm("dismiss 新")
+                })
+                .await
+                .unwrap();
+            b.set_status(
+                &new4.id,
+                MemoryStatus::Conflict,
+                "dream",
+                "audit_write: suspect",
+            )
+            .await
+            .unwrap();
+            let cf3 = b
+                .insert_conflict(&NewConflict {
+                    owner: "hjx".into(),
+                    kind: ConflictKind::OnWriteSuspect,
+                    left_id: old4.id.clone(),
+                    right_id: Some(new4.id.clone()),
+                    evidence: None,
+                })
+                .await
+                .unwrap();
+            let dismiss_reason = "conflict dismissed by human:hjx: false positive".to_string();
+            let out = b
+                .resolve_conflict(
+                    &cf3.id,
+                    ConflictStatus::Dismissed,
+                    "dismiss false positive",
+                    "human:hjx",
+                    &[],
+                    &[old4.id.clone(), new4.id.clone()],
+                    &dismiss_reason,
+                )
+                .await
+                .unwrap();
+            assert_eq!(out.conflict.status, ConflictStatus::Dismissed, "[{name}]");
+            assert_eq!(
+                b.get_memory_quiet(&new4.id).await.unwrap().unwrap().status,
+                MemoryStatus::Active,
+                "[{name}] dismiss 恢复 Conflict 侧"
+            );
+            assert!(
+                b.list_versions(&old4.id).await.unwrap().is_empty(),
+                "[{name}] dismiss 的 active 侧不落快照"
+            );
+            let vs = b.list_versions(&new4.id).await.unwrap();
+            assert_eq!(
+                vs.last().and_then(|(_, _, r, _)| r.clone()),
+                Some(dismiss_reason),
+                "[{name}] dismiss 恢复快照 reason：{vs:?}"
+            );
+
+            // 目标记忆态不符（409 形态二）：被弃侧已被外部归档
+            let old5 = b
+                .add_memory(&NewMemory {
+                    status: MemoryStatus::Active,
+                    ..nm("外部归档")
+                })
+                .await
+                .unwrap();
+            b.set_status(&old5.id, MemoryStatus::Archived, "human:hjx", "external")
+                .await
+                .unwrap();
+            let cf4 = b
+                .insert_conflict(&NewConflict {
+                    owner: "hjx".into(),
+                    kind: ConflictKind::OnWriteSuspect,
+                    left_id: old5.id.clone(),
+                    right_id: Some(new4.id.clone()),
+                    evidence: None,
+                })
+                .await
+                .unwrap();
+            let err = b
+                .resolve_conflict(
+                    &cf4.id,
+                    ConflictStatus::Resolved,
+                    "keep x",
+                    "human:hjx",
+                    std::slice::from_ref(&old5.id),
+                    std::slice::from_ref(&new4.id),
+                    "r",
+                )
+                .await
+                .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("illegal transition") || msg.contains("目标记忆态不符"),
+                "[{name}] 归档目标拒 IllegalTransition：{msg}"
+            );
+
+            // 无行 → NotFound
+            let err = b
+                .resolve_conflict(
+                    "01nonexistent",
+                    ConflictStatus::Dismissed,
+                    "d",
+                    "human:hjx",
+                    &[],
+                    &[],
+                    "r",
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().to_lowercase().contains("not found"),
+                "[{name}] 无行 NotFound：{err:#}"
             );
         }
     }

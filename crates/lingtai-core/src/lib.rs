@@ -39,8 +39,9 @@ use anyhow::{Context, Result, anyhow};
 use crate::backend::{NewEdge, ReplaceKind, ScopeView, StoreBackend, TranscriptUpsert, VersionRow};
 use crate::index::{HitExplain, Indexer, MemFilter, SearchHit};
 use crate::model::{
-    CoreError, Memory, MemoryStatus, NewEvent, NewMemory, NewTranscript, ProposalKind,
-    ProposalPatch, TranscriptRecord, proposal_kind_of,
+    ConflictAction, ConflictRecord, ConflictSide, ConflictStatus, CoreError, Memory, MemoryStatus,
+    NewEvent, NewMemory, NewTranscript, ProposalKind, ProposalPatch, TranscriptRecord,
+    proposal_kind_of,
 };
 use crate::sqlite::SqliteStore;
 use crate::vector::{Embedder, Reranker, SearchWeights, TypeWeights, recency_boost, rrf_fuse};
@@ -127,6 +128,13 @@ pub const EVENT_MEMORY_FEEDBACK: &str = "memory.feedback";
 /// （additive 四键；right 单侧形态显式 null）。沿 events 表既有
 /// `<域>.<动作>` 命名风格（dream.encode / memories.approved / …）。
 pub const CONFLICT_OPENED_EVENT_KIND: &str = "conflicts.opened";
+/// （M86 A3，T4）矛盾裁决终态事件 kind：门面 [`Lingtai::resolve_conflict`]
+/// 单点落（REST `POST /api/conflicts/{id}/resolve` 的后端），payload 四键
+/// additive：`conflict_id`/`action`（confirm|dismiss）/`keep`
+/// （left|right；单侧 confirm 与 dismiss 显式 null）/`actor`（M80 口径
+/// `human:<user>`，无鉴权回落既有 fallback）。失败仅 warn 不炸响应——
+/// 行与记忆迁移已事务提交，事件是审计旁路（conflicts.opened 同款容错）。
+pub const CONFLICT_RESOLVED_EVENT_KIND: &str = "conflicts.resolved";
 /// 联动失效的系统身份（R-M14-2）：沿 human:/dream/sync: 惯例的 actor
 /// 常量——重捕获是 capture 子系统的机器行为，非人工编辑。
 const INVALIDATE_ACTOR: &str = "capture";
@@ -621,6 +629,129 @@ impl Lingtai {
             })
             .await?;
         Ok(())
+    }
+
+    /// （M86 A3，T4）矛盾裁决门面：人工裁决终态**单点**（REST
+    /// `POST /api/conflicts/{id}/resolve` 的后端；未来 CLI/UI 同走此口）。
+    /// 四分支状态机（`action` × 矛盾对形态）：
+    /// - **双侧 confirm**（`right_id` 在场，必带 `keep`）：keep=left 弃
+    ///   right / keep=right 弃 left——被弃侧走既有 archived 链（旧行快照
+    ///   入版本链，reason = `conflict resolved by <actor>: keep <kept_id>`
+    ///   ——可回滚），kept 侧 Conflict 态恢复 active（本就 active 幂等
+    ///   跳过，DAO 判定）；
+    /// - **单侧 confirm**（right NULL）：裁决对象即 left（T3 审查背书的
+    ///   `right.unwrap_or(left)` 统一式）——恢复 active，无弃置；
+    /// - **dismiss**：误报——在场两侧 Conflict 态恢复 active，行 →
+    ///   dismissed。
+    ///
+    /// keep 形态对合（`Invalid` → 400）：双侧 confirm 缺 keep / 单侧
+    /// confirm 带 keep / dismiss 带 keep 均拒——**keep 在场 ⟺ confirm ∧
+    /// 双侧**（静默忽略会掩盖调用方把单侧当双侧的建模错误，T4 设计
+    /// 裁定）。行与记忆态由 DAO 单事务落定（已裁决再裁 / 目标记忆态
+    /// 不符 → `IllegalTransition`，serve 409 两形态）；成功后逐行同步
+    /// 检索索引（archived/conflict 即时对检索不可见，R-M2-4）+ 落
+    /// [`CONFLICT_RESOLVED_EVENT_KIND`] 审计事件（warn-not-fail）。
+    /// 返回终态行（serve 原样透出）。
+    pub async fn resolve_conflict(
+        &self,
+        id: &str,
+        action: ConflictAction,
+        keep: Option<ConflictSide>,
+        actor: &str,
+    ) -> Result<ConflictRecord> {
+        let row = self
+            .store
+            .get_conflict(id)
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("conflict {id}")))?;
+        // keep 形态对合（Invalid → 400）
+        match action {
+            ConflictAction::Confirm => match (row.right_id.is_some(), keep) {
+                (true, None) => {
+                    return Err(CoreError::Invalid(
+                        "双侧矛盾对 confirm 必带 keep（left|right）".to_string(),
+                    )
+                    .into());
+                }
+                (false, Some(_)) => {
+                    return Err(CoreError::Invalid(
+                        "单侧矛盾对（right 缺席）confirm 不收 keep——裁决对象即 left，\
+                         confirm = 恢复 active"
+                            .to_string(),
+                    )
+                    .into());
+                }
+                _ => {}
+            },
+            ConflictAction::Dismiss => {
+                if keep.is_some() {
+                    return Err(CoreError::Invalid(
+                        "dismiss 不收 keep（keep 仅 confirm 消费）".to_string(),
+                    )
+                    .into());
+                }
+            }
+        }
+        // 迁移决定（DAO 单事务执行；restore 的 active 侧由 DAO 幂等跳过）
+        let to = match action {
+            ConflictAction::Confirm => ConflictStatus::Resolved,
+            ConflictAction::Dismiss => ConflictStatus::Dismissed,
+        };
+        let (abandon, restore): (Vec<String>, Vec<String>) = match (action, keep) {
+            (ConflictAction::Confirm, Some(ConflictSide::Left)) => (
+                vec![row.right_id.clone().expect("双侧形态已由前置对合担保")],
+                vec![row.left_id.clone()],
+            ),
+            (ConflictAction::Confirm, Some(ConflictSide::Right)) => (
+                vec![row.left_id.clone()],
+                vec![row.right_id.clone().expect("双侧形态已由前置对合担保")],
+            ),
+            // 单侧 confirm：裁决对象即 left（right.unwrap_or(left) 统一式）
+            (ConflictAction::Confirm, None) => (Vec::new(), vec![row.left_id.clone()]),
+            // dismiss：双侧在场则两侧都送恢复（active 侧 DAO 幂等跳过）
+            (ConflictAction::Dismiss, _) => {
+                let mut restore = vec![row.left_id.clone()];
+                if let Some(r) = row.right_id.clone() {
+                    restore.push(r);
+                }
+                (Vec::new(), restore)
+            }
+        };
+        let kept = match keep {
+            Some(ConflictSide::Left) => row.left_id.clone(),
+            Some(ConflictSide::Right) => row.right_id.clone().expect("双侧形态已由前置对合担保"),
+            // 单侧 confirm 的 kept = 裁决对象（统一式）
+            None => row.right_id.clone().unwrap_or_else(|| row.left_id.clone()),
+        };
+        let (resolution, reason) = match action {
+            ConflictAction::Confirm => (
+                format!("keep {kept}"),
+                format!("conflict resolved by {actor}: keep {kept}"),
+            ),
+            ConflictAction::Dismiss => (
+                "dismiss false positive".to_string(),
+                format!("conflict dismissed by {actor}: false positive"),
+            ),
+        };
+        let outcome = self
+            .store
+            .resolve_conflict(id, to, &resolution, actor, &abandon, &restore, &reason)
+            .await?;
+        for m in &outcome.migrated {
+            self.sync_index(m);
+        }
+        self.audit_event(
+            CONFLICT_RESOLVED_EVENT_KIND,
+            actor,
+            serde_json::json!({
+                "conflict_id": id,
+                "action": action.as_str(),
+                "keep": keep.map(|s| s.as_str()),
+                "actor": actor,
+            }),
+        )
+        .await;
+        Ok(outcome.conflict)
     }
 
     /// 审计事件写（失败仅 warn——提案/apply 已持久，审计是安全网非门闩；
@@ -8602,6 +8733,30 @@ mod hybrid_tests {
             id: &str,
         ) -> anyhow::Result<Option<crate::model::ConflictRecord>> {
             crate::backend::StoreBackend::get_conflict(self.inner.as_ref(), id).await
+        }
+        // M86 T4：trait 扩口（编译期强制补齐）——纯转发（毒针面无矛盾
+        // 裁决注入面）
+        async fn resolve_conflict(
+            &self,
+            id: &str,
+            to: crate::model::ConflictStatus,
+            resolution: &str,
+            actor: &str,
+            abandon: &[String],
+            restore: &[String],
+            reason: &str,
+        ) -> anyhow::Result<crate::model::ConflictResolution> {
+            crate::backend::StoreBackend::resolve_conflict(
+                self.inner.as_ref(),
+                id,
+                to,
+                resolution,
+                actor,
+                abandon,
+                restore,
+                reason,
+            )
+            .await
         }
         async fn snapshot_to(&self, dst: &std::path::Path) -> anyhow::Result<()> {
             crate::backend::StoreBackend::snapshot_to(self.inner.as_ref(), dst).await

@@ -1184,9 +1184,11 @@ pub(crate) fn ensure_handoff_input(h: &NewHandoff) -> Result<(), CoreError> {
 
 /// `insert_conflict` 写入入参校验（两后端共用——[`ensure_handoff_input`]
 /// 先例）：owner / left_id 非空白（owner 是队列 owner 门的键；left_id
-/// 是裁决对象或矛盾对侧，空串行无意义）；双侧形态时 right_id 不得与
-/// left_id 相同（自指矛盾对是写入面伪影）。kind 为枚举类型，编译期
-/// 即锁定两源取值，无须运行时校验。
+/// 是裁决对象或矛盾对侧，空串行无意义）；right_id 显式空串/纯空白拒收
+/// （N2，T3 审查留档 T4 清偿——`Some("")` 与 `None` 不同义：None = 单侧
+/// 形态，空串是无意义行）；双侧形态时 right_id 不得与 left_id 相同
+/// （自指矛盾对是写入面伪影）。kind 为枚举类型，编译期即锁定两源取值，
+/// 无须运行时校验。
 pub(crate) fn ensure_conflict_input(c: &NewConflict) -> Result<(), CoreError> {
     if c.owner.trim().is_empty() {
         return Err(CoreError::Invalid(
@@ -1196,6 +1198,11 @@ pub(crate) fn ensure_conflict_input(c: &NewConflict) -> Result<(), CoreError> {
     if c.left_id.trim().is_empty() {
         return Err(CoreError::Invalid(
             "conflict left_id must not be empty".to_string(),
+        ));
+    }
+    if c.right_id.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        return Err(CoreError::Invalid(
+            "conflict right_id must not be empty; use null for the single-sided form".to_string(),
         ));
     }
     if c.right_id.as_deref() == Some(c.left_id.as_str()) {
@@ -2322,6 +2329,37 @@ pub trait StoreBackend: Send + Sync {
     /// 手工改库绕过 CHECK 的理论残态）→ 数据损坏 `CoreError::Invalid`
     /// （tags/sources JSON、handoff status 同先例）。
     async fn get_conflict(&self, id: &str) -> anyhow::Result<Option<ConflictRecord>>;
+
+    /// 裁决矛盾记录（M86 A3，T4 终态写入面）：**单事务**内完成行终态 +
+    /// 记忆态迁移（[`crate::sqlite::SqliteStore::apply_memory_proposal`]
+    /// 的写链形态——快照与状态变更同事务，拒写连同快照回滚）。入参
+    /// `to` 只收 Resolved/Dismissed（Open 是调用方 bug → `Invalid`）；
+    /// `abandon`/`restore` 为迁移决定（门面按 action/keep/矛盾对形态
+    /// 算好传入，DAO 不重复推导）。事务内序：
+    /// ① 读行：缺 → `NotFound`；非 open → `IllegalTransition`（已
+    ///    resolved/dismissed 再裁——serve 409 形态一）；
+    /// ② `abandon` 逐条：现态 Conflict/Active → 旧行快照入版本链
+    ///    （reason 入参）+ 置 archived（守卫下沉 WHERE，T-C4）；其余态
+    ///    （archived/pending）→ `IllegalTransition`（目标记忆态不符
+    ///    ——serve 409 形态二）；
+    /// ③ `restore` 逐条：Conflict → 快照 + 置 active；Active → 幂等
+    ///    跳过不落版本快照（kept 侧本就 active 的典型态——on_write
+    ///    双侧的旧条；当前行原样入返回集）；其余态同②拒；
+    /// ④ 行终态条件 UPDATE（`WHERE status = 'open'` 原子判定并发再裁，
+    ///    0 行 → `IllegalTransition`）。
+    /// 返回 [`crate::model::ConflictResolution`]（终态行 + 迁移后行集
+    /// ——门面以此同步检索索引）。
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_conflict(
+        &self,
+        id: &str,
+        to: ConflictStatus,
+        resolution: &str,
+        actor: &str,
+        abandon: &[String],
+        restore: &[String],
+        reason: &str,
+    ) -> anyhow::Result<crate::model::ConflictResolution>;
 
     /// 导出独立快照到 `dst`（SQLite 为 `VACUUM INTO` 产物；PG 侧为
     /// pg_dump 产物，T2）。M6-B2 起两步原子写：先落 `<dst>.tmp` 再
