@@ -25,8 +25,10 @@ pub struct SessionFile {
     pub path: PathBuf,
     /// 项目名（adapter 就源取；缺省由 parse 兜底）。
     pub project: Option<String>,
-    /// 相对扫描根的路径标识（M74 R-M74-6：list→parse 传递通道；strip_prefix
-    /// (root) 去扩展名，`/` 原样保唯一。仅 docs 形态填；既有家恒 None）。
+    /// 相对扫描根的路径标识（M74 R-M74-6：list→parse 传递通道；`/` 原样
+    /// 保唯一。**扩展名形态是 adapter 级裁定**：docs 的 `.md` 去扩展
+    ///（M74 既有）、`.pdf` 保留扩展（M87 R-M87-3 键域独立——同 stem 的
+    /// md/pdf 不互覆 upsert 键）。仅 docs 形态填；既有家恒 None）。
     pub rel_path: Option<String>,
     pub mtime_secs: u64,
     pub size: u64,

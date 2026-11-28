@@ -1,10 +1,21 @@
 //! 本地目录文档摄取 adapter（M74，GAP-8 薄做：spec
-//! docs/specs/2026-11-28-lingtai-m74-docs-ingest-design.md）。
+//! docs/specs/2026-11-28-lingtai-m74-docs-ingest-design.md；
+//! M87 D5-PDF 先行扩 `.pdf`——spec
+//! docs/specs/2026-11-28-lingtai-m87-pdf-ingest.md）。
 //!
-//! 递归只吃 `.md`（其他扩展递延）；每文件一 RawSegment（整文件一条
-//! Role::User 消息 + mtime RFC3339）；`session_key` = 相对 root 路径去扩展名
-//! （[`SessionFile::rel_path`]，`/` 原样保唯一——跨目录同名不互覆）；
-//! `project` = root 目录名；无默认根（必填 `--path`）。
+//! 递归吃 `.md` + `.pdf`（M87，扩展名大小写不敏感——快审 F6：.PDF/
+//! .Md 常见于扫描件与跨平台）；`.md` 整文件一 RawSegment（一条
+//! Role::User 消息 + mtime RFC3339）；`.pdf` 经 pdf-extract 抽取后
+//! **按块多 RawSegment**（快审 F1：PDF 动辄数百 k 字符，公共层段上限
+//! 24k——单消息硬截断会只吃到开头几页；分块各成独立段，`-wNNN` 后缀
+//! 防互吃——长文档全量进库）。`session_key` = 相对 root 路径：`.md`
+//! 去扩展名（M74 既有零漂移；**`.pdf.md` 双扩展例外保留全名**——快审
+//! F2：x.pdf.md 去扩展得 "x.pdf" 会与同目录 x.pdf 的键相撞）、`.pdf`
+//! 保留扩展（R-M87-3 键域独立）；`/` 原样保唯一——跨目录同名不互覆；
+//! `project` = root 目录名；无默认根（必填 `--path`）。PDF 抽取失败 =
+//! **Err 上抛**（快审 F3：消费面〔CLI/serve 调度〕的文件级 skip 契约
+//! ——计 skipped 不推进该文件水位，下轮可重试）；纯 Rust 零二进制
+//! （pdf-extract——自托管单机零配置铁则）。
 
 use std::path::Path;
 
@@ -12,8 +23,45 @@ use anyhow::Result;
 
 use crate::adapter::{AgentAdapter, RawSegment, Role, SessionFile};
 
+/// PDF 分块目标（字符数，`char` 边界切——快审 F1）：公共层段上限
+/// [`crate::extract::MAX_SEGMENT_CHARS`] = 24k，留头部缀（`[U] ` 标记
+/// 与换行）余量取 20k；每块独立 RawSegment → 各成 `-wNNN` 段，不触
+/// 段截断（长 PDF 全量进库）。
+const PDF_CHUNK_CHARS: usize = 20_000;
+
 /// 本地目录文档摄取适配器（agent wire 值 `docs`，R-M74-1）。
 pub struct DocsAdapter;
+
+/// 文档种类（快审 F4：扩展分派单点——walk 与 parse 共用，防两处判定
+/// 漂移；新扩展接入只改本函数 + parse 分支）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DocKind {
+    Md,
+    Pdf,
+}
+
+/// 路径 → 文档种类（大小写不敏感；未知扩展 None = 不收）。
+/// `md_rel_keep_full`：md 的 rel_path 是否保留完整文件名——仅
+/// `*.pdf.md` 双扩展形态为 true（快审 F2 撞键例外，见模块注释）。
+fn doc_kind(p: &Path) -> Option<(DocKind, bool)> {
+    let ext = p.extension().and_then(|x| x.to_str())?;
+    if ext.eq_ignore_ascii_case("md") {
+        // 双扩展例外：stem 以 .pdf 结尾（x.pdf.md）→ rel 保留全名
+        //（去扩展得 "x.pdf" 会与同目录 x.pdf 的键相撞——R-M87-3 要防的
+        // 正是互覆；该形态无既有消费者，键变更零漂移）。
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let stem_ext = Path::new(stem)
+            .extension()
+            .and_then(|x| x.to_str())
+            .unwrap_or("");
+        let keep = stem_ext.eq_ignore_ascii_case("pdf");
+        Some((DocKind::Md, keep))
+    } else if ext.eq_ignore_ascii_case("pdf") {
+        Some((DocKind::Pdf, true)) // R-M87-3：pdf rel 保留扩展
+    } else {
+        None
+    }
+}
 
 impl AgentAdapter for DocsAdapter {
     fn agent(&self) -> &'static str {
@@ -34,18 +82,19 @@ impl AgentAdapter for DocsAdapter {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "docs".to_string());
         let mut out = Vec::new();
-        walk_md(root, root, &project, since, &mut out);
+        walk_docs(root, root, &project, since, &mut out);
         out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path)); // 路径字典序 = 确定性会话序
         Ok(out)
     }
 
     fn parse(&self, file: &SessionFile) -> Result<Vec<RawSegment>> {
-        let text = std::fs::read_to_string(&file.path)?;
-        if text.trim().is_empty() {
-            return Ok(Vec::new()); // 空文档跳过（与空文本跳过口径一致）
-        }
-        let ts = mtime_rfc3339(&file.path)?;
-        // 快审 Important-3：session_key 带 root 名前缀——upsert 键
+        let Some((kind, _keep_ext)) = doc_kind(&file.path) else {
+            // 不可达（list_sessions 只收 md/pdf）；防御性空段。keep_ext
+            // 不消费——parse 的 rel_path 直接用 SessionFile 既成键（doc_kind
+            // 的 keep 判定在 walk 层已作用于 rel_path 生成）。
+            return Ok(Vec::new());
+        };
+        // 快审 Important-3（M74）：session_key 带 root 名前缀——upsert 键
         // (owner, machine, session_id) 不含 agent/project，跨 root 同名
         // 文件（GitHub 形态 readme.md 标配）互覆会触发 Rewrite 软失效联动。
         let root_name = file.project.clone().unwrap_or_else(|| "docs".to_string());
@@ -53,16 +102,68 @@ impl AgentAdapter for DocsAdapter {
             .rel_path
             .clone()
             .unwrap_or_else(|| file.path.to_string_lossy().into_owned());
-        Ok(vec![RawSegment {
-            session_key: format!("{root_name}/{rel}"),
-            project: root_name,
-            messages: vec![(Role::User, text, ts)],
-        }])
+        let ts = mtime_rfc3339(&file.path)?;
+        let key = format!("{root_name}/{rel}");
+        match kind {
+            DocKind::Md => {
+                let text = std::fs::read_to_string(&file.path)?;
+                if text.trim().is_empty() {
+                    return Ok(Vec::new()); // 空文档跳过（与空文本跳过口径一致）
+                }
+                Ok(vec![RawSegment {
+                    session_key: key,
+                    project: root_name,
+                    messages: vec![(Role::User, text, ts)],
+                }])
+            }
+            DocKind::Pdf => {
+                // 快审 F3：抽取失败 Err 上抛——消费面文件级 skip 契约
+                //（CLI 计 skipped / serve 不推进该文件水位，下轮重试）。
+                let text = pdf_extract::extract_text(&file.path).map_err(|e| {
+                    anyhow::anyhow!("PDF 文本抽取失败 {}: {e}", file.path.display())
+                })?;
+                if text.trim().is_empty() {
+                    return Ok(Vec::new()); // 无文本层 PDF（纯扫描件）跳过
+                }
+                // 快审 F1：按块多 RawSegment——各成独立 `-wNNN` 段
+                //（segment_session 每块一窗），不触公共层 24k 段截断。
+                Ok(chunk_chars(&text, PDF_CHUNK_CHARS)
+                    .into_iter()
+                    .map(|chunk| RawSegment {
+                        session_key: key.clone(),
+                        project: root_name.clone(),
+                        messages: vec![(Role::User, chunk, ts.clone())],
+                    })
+                    .collect())
+            }
+        }
     }
 }
 
-/// 递归收集 `.md` 文件（R-M74-2：其他扩展递延）。`rel` = 相对 root 去扩展名。
-fn walk_md(
+/// 按 `char` 边界分块（UTF-8 安全——中文 PDF 不切半个字）。
+fn chunk_chars(s: &str, chunk: usize) -> Vec<String> {
+    if s.chars().count() <= chunk {
+        return vec![s.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut buf = String::with_capacity(chunk * 2);
+    for c in s.chars() {
+        buf.push(c);
+        if buf.chars().count() >= chunk {
+            out.push(std::mem::take(&mut buf));
+        }
+    }
+    if !buf.is_empty() {
+        out.push(buf);
+    }
+    out
+}
+
+/// 递归收集 `.md` + `.pdf` 文件（R-M74-2 其他扩展仍递延；M87 扩 pdf，
+/// 大小写不敏感——快审 F6）。`rel`：`.md` 去扩展名（M74 既有零漂移，
+/// `*.pdf.md` 双扩展例外保全名——快审 F2）、`.pdf` 保留扩展（R-M87-3
+/// 键域独立——同目录 a.md/a.pdf 不互覆）。
+fn walk_docs(
     root: &Path,
     dir: &Path,
     project: &str,
@@ -78,21 +179,24 @@ fn walk_md(
         // symlink（防自指环无限递归栈溢出 + 防越 root 扫描）；文件
         // symlink 仍按目标读（读不坏口径同既有文件级失败）。
         if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            walk_md(root, &p, project, since, out);
-        } else if p.extension().and_then(|x| x.to_str()) == Some("md") {
-            if let Some(f) = md_entry(root, &p, project, since) {
+            walk_docs(root, &p, project, since, out);
+        } else if let Some((_, keep_ext)) = doc_kind(&p) {
+            if let Some(f) = doc_entry(root, &p, project, since, keep_ext) {
                 out.push(f);
             }
         }
     }
 }
 
-/// 单 .md → SessionFile（mtime/size 就绪 + since 过滤 + rel_path 键）。
-fn md_entry(
+/// 单文档文件 → SessionFile（mtime/size 就绪 + since 过滤 + rel_path 键）。
+/// `keep_ext`：rel_path 是否保留扩展（md=false 既有口径 / pdf=true R-M87-3；
+/// `*.pdf.md` 双扩展 true——快审 F2 撞键例外）。
+fn doc_entry(
     root: &Path,
     p: &Path,
     project: &str,
     since: Option<std::time::SystemTime>,
+    keep_ext: bool,
 ) -> Option<SessionFile> {
     let md = std::fs::metadata(p).ok()?;
     let mtime = md
@@ -107,12 +211,13 @@ fn md_entry(
             return None;
         }
     }
-    let rel_path = p
-        .strip_prefix(root)
-        .ok()?
-        .with_extension("")
-        .to_string_lossy()
-        .replace(std::path::MAIN_SEPARATOR, "/");
+    let stripped = p.strip_prefix(root).ok()?;
+    let rel_path = if keep_ext {
+        stripped.to_string_lossy().into_owned()
+    } else {
+        stripped.with_extension("").to_string_lossy().into_owned()
+    }
+    .replace(std::path::MAIN_SEPARATOR, "/");
     Some(SessionFile {
         path: p.to_path_buf(),
         project: Some(project.to_string()),
@@ -266,5 +371,155 @@ mod tests {
             .list_sessions(std::path::Path::new("/nonexistent/docs"), None)
             .unwrap();
         assert!(files.is_empty());
+    }
+
+    // ---- M87（D5-PDF 先行）----
+
+    /// 最小合法单页 PDF（Helvetica "Hello PDF MingTai"，592 字节，xref
+    /// 偏移程序化算准）——pdf-extract 真读 fixture。
+    const MIN_PDF: &[u8] = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n\
+4 0 obj\n<< /Length 48 >>\nstream\nBT /F1 24 Tf 72 700 Td (Hello PDF MingTai) Tj ET\nendstream\nendobj\n\
+5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n\
+xref\n0 6\n\
+0000000000 65535 f \n\
+0000000009 00000 n \n\
+0000000058 00000 n \n\
+0000000115 00000 n \n\
+0000000241 00000 n \n\
+0000000339 00000 n \n\
+trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n409\n%%EOF\n";
+
+    /// M87（R-M87-1/2/4）：PDF 真读——pdf-extract 抽出文本进 RawSegment。
+    #[test]
+    fn pdf_file_yields_extracted_text_segment() {
+        let root = tempfile::tempdir().unwrap();
+        let mydocs = root.path().join("mydocs");
+        std::fs::create_dir_all(&mydocs).unwrap();
+        std::fs::write(mydocs.join("spec.pdf"), MIN_PDF).unwrap();
+
+        let ad: Arc<dyn AgentAdapter> = Arc::new(DocsAdapter);
+        let files = ad.list_sessions(&mydocs, None).unwrap();
+        let keys: Vec<&str> = files
+            .iter()
+            .map(|f| f.rel_path.as_deref().unwrap())
+            .collect();
+        assert_eq!(keys, vec!["spec.pdf"], "pdf rel 保留扩展（R-M87-3）");
+
+        let segs = ad.parse(&files[0]).unwrap();
+        assert_eq!(segs.len(), 1, "短 PDF 单块单段");
+        assert_eq!(segs[0].session_key, "mydocs/spec.pdf");
+        let (_, text, ts) = &segs[0].messages[0];
+        assert!(
+            text.contains("Hello PDF MingTai"),
+            "pdf-extract 抽出正文：{text:?}"
+        );
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(ts).is_ok(),
+            "mtime RFC3339"
+        );
+    }
+
+    /// M87（R-M87-3 键域独立）：同目录 a.md + a.pdf 不互覆（md 去扩展、
+    /// pdf 保扩展——session_key 分离）；快审 F2：a.pdf.md 双扩展保留全名
+    /// 不与 a.pdf 撞键。
+    #[test]
+    fn md_and_pdf_same_stem_do_not_collide() {
+        let root = tempfile::tempdir().unwrap();
+        let mydocs = root.path().join("mydocs");
+        std::fs::create_dir_all(&mydocs).unwrap();
+        std::fs::write(mydocs.join("a.md"), "markdown 版").unwrap();
+        std::fs::write(mydocs.join("a.pdf"), MIN_PDF).unwrap();
+        std::fs::write(mydocs.join("a.pdf.md"), "关于 PDF 的笔记（双扩展）").unwrap();
+
+        let ad: Arc<dyn AgentAdapter> = Arc::new(DocsAdapter);
+        let files = ad.list_sessions(&mydocs, None).unwrap();
+        assert_eq!(files.len(), 3, "三文件全收");
+        let keys: Vec<String> = files
+            .iter()
+            .map(|f| {
+                ad.parse(f)
+                    .unwrap()
+                    .into_iter()
+                    .map(|s| s.session_key)
+                    .next()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            vec!["mydocs/a", "mydocs/a.pdf", "mydocs/a.pdf.md"],
+            "三键域互不碰撞（双扩展保全名——快审 F2）"
+        );
+    }
+
+    /// 快审 F3：坏 PDF 抽取失败 = Err 上抛（消费面文件级 skip 契约——
+    /// CLI 计 skipped / serve 不推进水位）。
+    #[test]
+    fn corrupt_pdf_errs_for_file_level_skip() {
+        let root = tempfile::tempdir().unwrap();
+        let mydocs = root.path().join("mydocs");
+        std::fs::create_dir_all(&mydocs).unwrap();
+        std::fs::write(mydocs.join("good.md"), "好文档").unwrap();
+        std::fs::write(mydocs.join("bad.pdf"), b"not a pdf at all").unwrap();
+
+        let ad: Arc<dyn AgentAdapter> = Arc::new(DocsAdapter);
+        let files = ad.list_sessions(&mydocs, None).unwrap();
+        assert_eq!(files.len(), 2, "扫描面两文件都收（跳过在 parse 层）");
+        let bad = files
+            .iter()
+            .find(|f| f.rel_path.as_deref() == Some("bad.pdf"))
+            .unwrap();
+        assert!(
+            ad.parse(bad).is_err(),
+            "坏 PDF Err 上抛（文件级 skip 由消费面计）"
+        );
+        let good = files
+            .iter()
+            .find(|f| f.rel_path.as_deref() == Some("good"))
+            .unwrap();
+        assert_eq!(ad.parse(good).unwrap().len(), 1, "md 照常进库");
+    }
+
+    /// 快审 F1：长 PDF 分块多 RawSegment——每块 ≤ PDF_CHUNK_CHARS 字符、
+    /// 同 session_key 各成独立段（`-wNNN` 防互吃、不触公共层 24k 段截断）。
+    #[test]
+    fn long_pdf_chunks_into_multiple_segments() {
+        // chunk_chars 纯函数面验证（PDF 真读的百 k fixture 不便内嵌——
+        // 分块逻辑单点在此锁，PDF→块管道由 pdf_file_yields 断言）
+        let text = "灵".repeat(PDF_CHUNK_CHARS * 2 + 100); // 2.05 块中文
+        let chunks = chunk_chars(&text, PDF_CHUNK_CHARS);
+        assert_eq!(chunks.len(), 3, "2.05 块 → 3 块");
+        assert!(
+            chunks.iter().all(|c| c.chars().count() <= PDF_CHUNK_CHARS),
+            "每块不超上限（char 边界——中文不切半个字）"
+        );
+        assert_eq!(chunks.concat(), text, "块拼接无损");
+        // 短文本单块
+        assert_eq!(chunk_chars("短文本", PDF_CHUNK_CHARS).len(), 1);
+    }
+
+    /// 快审 F6：扩展名大小写不敏感——.PDF/.Md 照收。
+    #[test]
+    fn extension_match_is_case_insensitive() {
+        let root = tempfile::tempdir().unwrap();
+        let mydocs = root.path().join("mydocs");
+        std::fs::create_dir_all(&mydocs).unwrap();
+        std::fs::write(mydocs.join("REPORT.PDF"), MIN_PDF).unwrap();
+        std::fs::write(mydocs.join("Notes.Md"), "大写扩展 md").unwrap();
+
+        let ad: Arc<dyn AgentAdapter> = Arc::new(DocsAdapter);
+        let files = ad.list_sessions(&mydocs, None).unwrap();
+        let keys: Vec<&str> = files
+            .iter()
+            .map(|f| f.rel_path.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            keys,
+            vec!["Notes", "REPORT.PDF"],
+            ".PDF/.Md 照收（原扩展名形态入键）"
+        );
     }
 }
