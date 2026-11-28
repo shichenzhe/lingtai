@@ -1197,12 +1197,14 @@ mod tests {
             "# 守护标题\n守护正文内容。\n",
         );
 
-        // deadline 60s（2026-11-26 二次宽容化：本机 fseventsd 流注册延迟
+        // deadline 120s（2026-11-29 三次宽容化：M86+M88 合并树全量并发下
+        // 观测超 60s〔I/O 风暴×谓词栈叠加负载〕——沿本族 24→60 先例再翻倍；
+        // 测的是收敛性非竞速，宽容不弱化断言语义。二次宽容化（2026-11-26）：本机 fseventsd 流注册延迟
         // 环境漂移——空目录实测 ~8s〔M44 时低载基线 2s〕，全量并行下
         // tantivy/tmpfile I/O 风暴进一步放大至 ~18-25s，24s 旧值必击穿；
         // 观测最差 25.9s × 2 余量定 60s。测的是收敛性非竞速，宽容不弱化
         // 断言语义）
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
         loop {
             let ids = lt
                 .store
@@ -1251,10 +1253,11 @@ mod tests {
             run_daemon_with(http(), base_buf, &dir_buf, SCOPE, 300, 1, None).await
         });
 
-        // deadline 60s（2026-11-26 二次宽容化，同 daemon_smoke：fseventsd
+        // deadline 120s（2026-11-29 三次宽容化，同 daemon_smoke——合并树全量
+        // 并发下观测超 60s。二次宽容化（2026-11-26），同 daemon_smoke：fseventsd
         // 流注册延迟环境漂移——全量并行下观测最差 25.9s，24s 旧值必击穿，
         // 60s = 观测最差 × 2 余量；测的是收敛性非竞速，宽容不弱化断言语义）
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
         loop {
             if read_file(memdir.path(), "memories/stale.md").contains("服务端新内容") {
                 break;
