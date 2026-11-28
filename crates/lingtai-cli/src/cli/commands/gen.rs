@@ -47,6 +47,53 @@ use crate::config::settings::resolve_client;
 
 /// agents-md 缺省输出文件（cwd 下）。
 pub const DEFAULT_AGENTS_MD: &str = "AGENTS.md";
+/// claude-md 缺省输出文件（cwd 下——M88 D1 回注：Claude Code 天然装载
+/// CLAUDE.md；渲染与 agents-md 同构，仅缺省文件名不同，用户裁定 2026-11-28）。
+pub const DEFAULT_CLAUDE_MD: &str = "CLAUDE.md";
+/// claude-md 的记忆清单 marker 段对（快审 F1 修复：CLAUDE.md 生态位是
+/// 「人机共写文件」——install 的记忆规范段同款合并语义，gen 只收敛替换
+/// 本 marker 段，段外用户手写内容原样保留；与 install 的
+/// `lingtai:memory-spec` 段对刻意不同名，install/gen 互不删对方段）。
+pub const MEM_MD_MARKER_START: &str = "<!-- lingtai:memories -->";
+pub const MEM_MD_MARKER_END: &str = "<!-- /lingtai:memories -->";
+
+/// 单文件两 target 的缺省输出文件名分派（快审 F5：抽纯函数直测——
+/// 这是 claude-md 与 agents-md 间唯一的新行为分支）。
+fn default_single_file_out(target: &GenTarget) -> &'static str {
+    match target {
+        GenTarget::ClaudeMd => DEFAULT_CLAUDE_MD,
+        _ => DEFAULT_AGENTS_MD,
+    }
+}
+
+/// claude-md 落盘（marker 段合并，install 记忆规范段同款收敛算法）：
+/// 含 marker 先清空全部旧段（未闭合报错），未含则原文件为 base；
+/// 尾部空行归一后追加恰一段 `\n{START}\n{render 产物}\n{END}\n`。
+/// 用户手写内容永不触碰——重跑 = 段内容重同步（clean-then-build 的
+/// 区块版）。
+fn write_claude_md(path: &Path, rendered: &str) -> Result<()> {
+    use crate::cli::commands::install::{read_or_empty, strip_marker_sections};
+    let existing = read_or_empty(path)?;
+    let base = if existing.contains(MEM_MD_MARKER_START) {
+        strip_marker_sections(&existing, MEM_MD_MARKER_START, MEM_MD_MARKER_END, path)?.0
+    } else {
+        existing
+    };
+    let mut new_md = base;
+    while new_md.ends_with("\n\n") {
+        new_md.pop();
+    }
+    if !new_md.is_empty() {
+        if !new_md.ends_with('\n') {
+            new_md.push('\n');
+        }
+        new_md.push('\n');
+    }
+    new_md.push_str(&format!(
+        "{MEM_MD_MARKER_START}\n{rendered}{MEM_MD_MARKER_END}\n"
+    ));
+    std::fs::write(path, new_md).with_context(|| format!("写 {} 失败", path.display()))
+}
 /// cursor-rules 缺省输出目录（cwd 下）。
 pub const DEFAULT_CURSOR_RULES_DIR: &str = ".cursor/rules";
 /// skill-md 缺省输出目录（cwd 下项目级 Claude Code skills 目录；
@@ -178,7 +225,10 @@ pub(crate) async fn run(
     }
 
     match target {
-        GenTarget::AgentsMd => {
+        // M88（D1 回注）：claude-md 与 agents-md 同构合并臂——L0/项目
+        // 共享/交接单三 best-effort 段与渲染完全复用（用户裁定「与
+        // AGENTS.md 同构」），仅缺省输出文件名不同。
+        GenTarget::AgentsMd | GenTarget::ClaudeMd => {
             // L0 段（M13-TB）：best-effort 拉取——失败（含 404 开关关 /
             // 503 LLM 失败 / 网络错）降级省段，绝不阻塞其余段（spec
             // §12.9-2 降级路径；端点语义见 serve l0 模块）
@@ -210,25 +260,30 @@ pub(crate) async fn run(
                     Vec::new()
                 }
             };
-            let path = out.unwrap_or_else(|| PathBuf::from(DEFAULT_AGENTS_MD));
-            std::fs::write(
-                &path,
-                render_agents_md(
-                    &semantic,
-                    &procedural,
-                    scope,
-                    l0.as_ref(),
-                    project.as_ref().map(|p| {
-                        (
-                            p.slug.as_str(),
-                            p.semantic.as_slice(),
-                            p.procedural.as_slice(),
-                        )
-                    }),
-                    &handoffs,
-                ),
-            )
-            .with_context(|| format!("写 {} 失败", path.display()))?;
+            let path = out.unwrap_or_else(|| PathBuf::from(default_single_file_out(&target)));
+            let rendered = render_agents_md(
+                &semantic,
+                &procedural,
+                scope,
+                l0.as_ref(),
+                project.as_ref().map(|p| {
+                    (
+                        p.slug.as_str(),
+                        p.semantic.as_slice(),
+                        p.procedural.as_slice(),
+                    )
+                }),
+                &handoffs,
+            );
+            // M88（快审 F1）：两 target 落盘语义分派——agents-md 是纯产物
+            // 文件（M59 往返设计背书，整文件覆写零漂移）；claude-md 走
+            // marker 段合并（CLAUDE.md 生态位是人机共写文件，段外用户
+            // 内容原样保留——install 记忆规范段同款收敛算法）。
+            match target {
+                GenTarget::ClaudeMd => write_claude_md(&path, &rendered)?,
+                _ => std::fs::write(&path, rendered)
+                    .with_context(|| format!("写 {} 失败", path.display()))?,
+            }
             println!("已生成 {}（{} 条 active 记忆）", path.display(), total);
         }
         GenTarget::CursorRules => {
@@ -1280,6 +1335,140 @@ mod tests {
         );
         assert!(!md.contains(&s_pending.id), "pending id 不得出现：\n{md}");
         assert!(!md.contains(&p_pending.id), "pending id 不得出现：\n{md}");
+    }
+
+    #[tokio::test]
+    async fn claude_md_marker_section_matches_agents_md_bytes() {
+        // M88（D1 回注）：用户裁定「与 AGENTS.md 同构」——render 层最强锁法
+        // 是同一库态下 claude-md 的 marker 段内产物与 agents-md 整文件产出
+        // 逐字节相等（渲染/段拼装全复用的回归防线：任何后续只改一边的漂移
+        // 在此当场红）。快审 F1 后 claude-md 文件级多了 marker 壳（用户
+        // 内容保留语义），同构面收敛到段内。
+        let data = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        seed(&lt).await;
+        let base = spawn_serve(lt).await;
+
+        let agents = data.path().join("AGENTS.md");
+        run(
+            GenTarget::AgentsMd,
+            Some(agents.clone()),
+            None,
+            None,
+            None,
+            None,
+            &base,
+            None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+        let claude = data.path().join("CLAUDE.md");
+        run(
+            GenTarget::ClaudeMd,
+            Some(claude.clone()),
+            None,
+            None,
+            None,
+            None,
+            &base,
+            None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let a = std::fs::read_to_string(&agents).unwrap();
+        assert!(!a.is_empty(), "agents-md 产出不应为空");
+        let c = std::fs::read_to_string(&claude).unwrap();
+        // 新文件场景：整个文件 = 恰一段 marker（无区外用户内容）
+        assert_eq!(
+            c,
+            format!("{MEM_MD_MARKER_START}\n{a}{MEM_MD_MARKER_END}\n"),
+            "新文件应恰为 marker 段包裹的同构产物"
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_md_preserves_user_content_and_converges() {
+        // 快审 F1 修复锁：CLAUDE.md 是人机共写文件——①段外用户手写内容
+        // 原样保留（绝不被覆写清空）②重跑收敛为恰一段（幂等重同步，
+        // 记忆变化经 marker 段更新，install 记忆规范段同款语义）。
+        let data = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        seed(&lt).await;
+        let base = spawn_serve(lt).await;
+
+        let claude = data.path().join("CLAUDE.md");
+        std::fs::write(
+            &claude,
+            "# 项目指令\n\n本文件承载用户手写指令，gen 不得触碰。\n",
+        )
+        .unwrap();
+        let run_gen = || async {
+            run(
+                GenTarget::ClaudeMd,
+                Some(claude.clone()),
+                None,
+                None,
+                None,
+                None,
+                &base,
+                None,
+                &FinetuneOpts {
+                    per_memory: 2,
+                    negatives: 7,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        };
+        run_gen().await;
+        let first = std::fs::read_to_string(&claude).unwrap();
+        // ① 用户内容原样保留在前
+        assert!(
+            first.starts_with("# 项目指令\n\n本文件承载用户手写指令，gen 不得触碰。\n"),
+            "用户手写内容应原样保留：\n{first}"
+        );
+        // ② 段在，且含 active 记忆
+        assert!(first.contains(MEM_MD_MARKER_START), "{first}");
+        assert!(first.contains("包管理器统一用 pnpm"), "{first}");
+        // ③ 重跑收敛：恰一段、用户内容仍在
+        run_gen().await;
+        let second = std::fs::read_to_string(&claude).unwrap();
+        assert_eq!(
+            second.matches(MEM_MD_MARKER_START).count(),
+            1,
+            "重跑应收敛为恰一段：\n{second}"
+        );
+        assert!(
+            second.starts_with("# 项目指令\n\n本文件承载用户手写指令，gen 不得触碰。\n"),
+            "重跑后用户内容仍应保留：\n{second}"
+        );
+        // ④ 段内产物两轮一致（库态未变）
+        let extract = |t: &str| -> String {
+            let s = t.find(MEM_MD_MARKER_START).unwrap() + MEM_MD_MARKER_START.len() + 1;
+            let e = t.rfind(MEM_MD_MARKER_END).unwrap();
+            t[s..e].to_string()
+        };
+        assert_eq!(extract(&first), extract(&second), "库态未变段内容应一致");
+    }
+
+    #[test]
+    fn default_single_file_out_dispatches_by_target() {
+        // 快审 F5：两 target 间唯一的新行为分支（缺省文件名分派）直测——
+        // 写反（ClaudeMd → AGENTS.md）在此当场红，不依赖端到端显式 out 路径。
+        assert_eq!(default_single_file_out(&GenTarget::ClaudeMd), "CLAUDE.md");
+        assert_eq!(default_single_file_out(&GenTarget::AgentsMd), "AGENTS.md");
     }
 
     #[tokio::test]

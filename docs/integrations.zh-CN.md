@@ -112,6 +112,6 @@ Claude Code 是集成最深的客户端：提供**完整集成物**（MCP settin
 
 **双向闭环**（一次沉淀、多格式互通——文字图）：
 
-- **gen → 他牌**：`lingtai gen --target agents-md | cursor-rules | skill-md` 把库内 active 记忆编译为 `AGENTS.md`（通用 Agent 客户端）、`.cursor/rules/*.mdc`（Cursor）、`.claude/skills` 目录树（Claude Code / agentskills 生态）——灵台记忆经他牌原生规则/skill 机制被消费；
+- **gen → 他牌**：`lingtai gen --target agents-md | claude-md | cursor-rules | skill-md` 把库内 active 记忆编译为 `AGENTS.md`（通用 Agent 客户端）、`CLAUDE.md`（M88 D1 回注——渲染与 agents-md 同构，marker 段合并不覆写用户手写内容；Claude Code 从项目根天然装载）、`.cursor/rules/*.mdc`（Cursor）、`.claude/skills` 目录树（Claude Code / agentskills 生态）——灵台记忆经他牌原生规则/skill 机制被消费；
 - **他牌 → 灵台**：`lingtai import` 把他牌规则与记忆 markdown（`.cursor/rules`、`.windsurf/rules`、`.clinerules`、`CLAUDE.md` 等）以 `import:` source 键导回库——他牌规则成为可检索、可 dream 固化的记忆；
 - **OKF 树**：`lingtai pull` 把共享记忆 OKF 文件树（mirror 格式 markdown）快照进 `shared_cache_dir` 供离线检索，`md` 导出面产出同款 mirror 格式——该树可在别处 `--format mirror` 重导入。

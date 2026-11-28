@@ -110,25 +110,29 @@ pub enum Command {
         #[arg(long)]
         owner: Option<String>,
     },
-    /// 从 active 记忆生成 Agent 规则文件（AGENTS.md / Cursor rules；REST 拉取）
+    /// 从 active 记忆生成 Agent 规则/产物文件（AGENTS.md / CLAUDE.md /
+    /// Cursor rules / skills / 微调 JSONL；REST 拉取）
     Gen {
-        /// 生成目标：agents-md | cursor-rules
+        /// 生成目标：agents-md | claude-md | cursor-rules | skill-md | finetune-data
         #[arg(long, value_enum)]
         target: GenTarget,
-        /// 输出路径（agents-md 是文件，缺省 ./AGENTS.md；cursor-rules 是目录，缺省 ./.cursor/rules）
+        /// 输出路径（agents-md / claude-md 是文件，缺省 ./AGENTS.md 与
+        /// ./CLAUDE.md；cursor-rules 是目录，缺省 ./.cursor/rules；skill-md
+        /// 缺省 ./.claude/skills；finetune-data 缺省 ./finetune-data.jsonl）
         #[arg(long)]
         out: Option<PathBuf>,
         /// scope 过滤（缺省跨全部 scope）
         #[arg(long)]
         scope: Option<String>,
-        /// 项目共享段 slug（M44 spec Part D-1；仅 agents-md 生效——拉
-        /// `scope=project:<slug>` 的 semantic/procedural 追加项目共享两节；
-        /// 缺省 basename $PWD，与 hooks session-end 的 project 列同口径）
+        /// 项目共享段 slug（M44 spec Part D-1；仅 agents-md / claude-md
+        /// 生效——拉 `scope=project:<slug>` 的 semantic/procedural 追加
+        /// 项目共享两节；缺省 basename $PWD，与 hooks session-end 的
+        /// project 列同口径）
         #[arg(long)]
         project: Option<String>,
-        /// 交接单注入路由键 machine（M46 spec §5；仅 agents-md 生效）：
-        /// 交接单段只注入 to_machine 为 NULL（单未限定=恒匹配）或等于
-        /// 本值的单；缺省 None=不限定路由（不做隐式 hostname 探测——
+        /// 交接单注入路由键 machine（M46 spec §5；仅 agents-md / claude-md
+        /// 生效）：交接单段只注入 to_machine 为 NULL（单未限定=恒匹配）
+        /// 或等于本值的单；缺省 None=不限定路由（不做隐式 hostname 探测——
         /// 避免 hostname 漂移破坏路由可复现性）
         #[arg(long)]
         machine: Option<String>,
@@ -374,6 +378,10 @@ pub enum GenTarget {
     /// 单文件 AGENTS.md（规则/流程两分节）
     #[value(name = "agents-md")]
     AgentsMd,
+    /// 单文件 CLAUDE.md（M88 D1 回注——与 agents-md 同构，Claude Code
+    /// 天然装载；仅缺省输出文件名不同）
+    #[value(name = "claude-md")]
+    ClaudeMd,
     /// Cursor rules 目录（每条 active 记忆一文件 lingtai-<id>.md）
     #[value(name = "cursor-rules")]
     CursorRules,
@@ -587,6 +595,17 @@ mod tests {
         let cli = Cli::try_parse_from(["lingtai", "gen", "--target", "skill-md"]).unwrap();
         match cli.command {
             Command::Gen { target, .. } => assert!(matches!(target, GenTarget::SkillMd)),
+            other => panic!("应解析为 Gen，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gen_target_claude_md_parses() {
+        // M88（D1 回注）：第五 target claude-md（flag 值是对外契约）——
+        // 构造 argv → parse → 断言 target（M55 skill-md 同款先例）
+        let cli = Cli::try_parse_from(["lingtai", "gen", "--target", "claude-md"]).unwrap();
+        match cli.command {
+            Command::Gen { target, .. } => assert!(matches!(target, GenTarget::ClaudeMd)),
             other => panic!("应解析为 Gen，实际 {other:?}"),
         }
     }

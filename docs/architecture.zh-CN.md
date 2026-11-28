@@ -564,9 +564,10 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 ## 10. 生成物（`lingtai gen`）
 
-CLI gen 经 REST 拉取生成（agents-md 缺省 `./AGENTS.md`；cursor-rules 缺省 `./.cursor/rules/`；skill-md 缺省 `./.claude/skills`——一次沉淀多端分发：agents-md 供通用 Agent 客户端、cursor-rules 供 Cursor、skill-md 供 Claude Code 及 agentskills.io 兼容生态）：
+CLI gen 经 REST 拉取生成（agents-md 缺省 `./AGENTS.md`；claude-md 缺省 `./CLAUDE.md`；cursor-rules 缺省 `./.cursor/rules/`；skill-md 缺省 `./.claude/skills`——一次沉淀多端分发：agents-md 供通用 Agent 客户端、claude-md 供 Claude Code 天然装载的项目指令、cursor-rules 供 Cursor、skill-md 供 Claude Code 及 agentskills.io 兼容生态）：
 
 - **agents-md**：元信息 + `## 最近会话摘要（L0·未经审核）` 段（L0 可用时）+ 语义/流程记忆清单（拉 `/api/memories?type=semantic|procedural&scope=`）+ **项目共享两节**：`--project <slug>` 拉 `scope=project:<slug>` 的 semantic/procedural 追加项目共享段（缺省 basename $PWD，与 hooks session-end 的 project 列同口径）+ **`## 发给我的活跃交接单` 段**：拉 `GET /api/handoffs?direction=in&status=pending,accepted` 收件箱，按**注入路由键**过滤——`to_machine` 为 NULL 或 == `--machine` 且 `to_agent` 为 NULL 或 == `--agent` 才注入（NULL = 不限定；`--machine`/`--agent` 缺省 None = 不限定路由，**不做隐式 hostname 探测**——hostname 漂移会破坏路由可复现性）；每单列 from 工作位标注 / note 四字段摘要 / docs 名单 / 可下钻会话数 / 单据 id。
+- **claude-md**（M88 D1 回注）：渲染与 agents-md 逐字节同构（同段结构、同 L0/项目/交接单 best-effort 拉取——段内容字节级相等测试锁定）；但文件级写盘为 **marker 段合并**语义：gen 恒收敛恰一段 `<!-- lingtai:memories -->…<!-- /lingtai:memories -->`，段外内容绝不触碰——CLAUDE.md 生态位是人机共写文件，用户手写内容逐字保留（与 install 的 `~/.claude/CLAUDE.md` 记忆规范段同款收敛算法，marker 刻意不同名——install/gen 互不删对方段）；agents-md 保持整文件覆写（其生态位是纯产物文件，M59 往返设计背书）。
 - **cursor-rules**：每条 active 记忆一个 `.cursor/rules/` 文件（不含 L0/项目共享/交接单段，连请求都不发）。
 - **skill-md**（M55）：每条 active **procedural** 记忆一个 skill 目录 `<out>/lingtai-<id>/SKILL.md`（semantic 不入 skill 面——是「是什么」不是「怎么做」）；frontmatter 恰 agentskills.io 开放标准必填两键 `name`（`lingtai-<id>`）/ `description`（标题行截 300 字符，YAML 引号转义防注入）。治理全复用记忆流：只拉 active（审批 = 既有 pending→active 门）、内容修订 = M51 提案流、版本化 = memory_versions。先清后建——`lingtai-` 前缀旧目录写前回收，产物恒为当前 active 集快照（重跑 gen 即同步；快照非订阅）；已知边界与 Claude Code 接入形态见 [docs/api.md](api.md) §5 与 [docs/integrations.md](integrations.md) §4.2。
 **finetune-data**（M77，GAP-9 终章数据管线）：`lingtai gen --target finetune-data` 从 active 记忆导出 FlagEmbedding 格式训练 JSONL（LLM 生成查询经 `LINGTAI_FINETUNE_CHAT_TOML` + 检索挖掘 hard negatives）；训练本体外部——配方见 [recipes/finetune-bge-m3.md](recipes/finetune-bge-m3.md)。

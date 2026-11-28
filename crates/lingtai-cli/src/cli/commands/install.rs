@@ -96,7 +96,7 @@ fn toml_escape_basic(s: &str) -> String {
 }
 
 /// 读文本文件；不存在返回空串（其余 IO 错误带路径上下文上抛）。
-fn read_or_empty(path: &Path) -> Result<String> {
+pub(crate) fn read_or_empty(path: &Path) -> Result<String> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
@@ -492,16 +492,24 @@ fn strip_ours_from_hook_wrappers(arr: &mut Vec<serde_json::Value>, hooks_dir_pre
 
 /// 在 text[start..] 中定位结束标记；缺失则报"标记段未闭合"错（带文件路径
 /// 上下文）——静默跳过会让 install 追加双段、uninstall 永不收敛。
-fn find_marker_end(text: &str, start: usize, path: &Path) -> Result<usize> {
+/// M88 参数化：end_marker 由调用方传入（install 记忆规范段与 gen claude-md
+/// 记忆清单段两套 marker 共用此定位算法）。
+pub(crate) fn find_marker_end(
+    text: &str,
+    start: usize,
+    end_marker: &str,
+    start_marker: &str,
+    path: &Path,
+) -> Result<usize> {
     text[start..]
-        .find(MEMORY_SPEC_MARKER_END)
+        .find(end_marker)
         .map(|rel| start + rel)
         .with_context(|| {
             format!(
                 "{} 的 {} 标记段未闭合（缺 {}），请手工修复后重试",
                 path.display(),
-                MEMORY_SPEC_MARKER_START,
-                MEMORY_SPEC_MARKER_END
+                start_marker,
+                end_marker
             )
         })
 }
@@ -511,18 +519,24 @@ fn find_marker_end(text: &str, start: usize, path: &Path) -> Result<usize> {
 /// 存在未闭合起始标记时报错。返回 (新文本, 是否删过段)。install 的
 /// "清空旧段再追加一段"与 uninstall 的"删段"共用——install 恒收敛为恰一段，
 /// 不做逐段替换（多段旧文件会残留多段输出）。
-fn strip_marker_sections(text: &str, path: &Path) -> Result<(String, bool)> {
+/// M88 参数化：marker 对由调用方传入（gen claude-md 复用，行为同构）。
+pub(crate) fn strip_marker_sections(
+    text: &str,
+    start_marker: &str,
+    end_marker: &str,
+    path: &Path,
+) -> Result<(String, bool)> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     let mut removed = false;
     loop {
-        let Some(s) = rest.find(MEMORY_SPEC_MARKER_START) else {
+        let Some(s) = rest.find(start_marker) else {
             out.push_str(rest);
             break;
         };
         out.push_str(&rest[..s]);
-        let e = find_marker_end(rest, s, path)?;
-        let mut e = e + MEMORY_SPEC_MARKER_END.len();
+        let e = find_marker_end(rest, s, end_marker, start_marker, path)?;
+        let mut e = e + end_marker.len();
         if rest[e..].starts_with('\n') {
             e += 1; // 段尾紧随换行一并删除
         }
@@ -623,7 +637,13 @@ pub(crate) fn install_claude_code(home: &Path, exe_path: &Path) -> Result<Vec<St
     let md_path = claude_md_path(home);
     let existing = read_or_empty(&md_path)?;
     let base = if existing.contains(MEMORY_SPEC_MARKER_START) {
-        strip_marker_sections(&existing, &md_path)?.0
+        strip_marker_sections(
+            &existing,
+            MEMORY_SPEC_MARKER_START,
+            MEMORY_SPEC_MARKER_END,
+            &md_path,
+        )?
+        .0
     } else {
         existing
     };
@@ -707,7 +727,12 @@ fn uninstall_claude_hooks_settings(home: &Path) -> Result<Option<String>> {
 fn uninstall_claude_md(home: &Path) -> Result<Option<String>> {
     let path = claude_md_path(home);
     let existing = read_or_empty(&path)?;
-    let (out, removed) = strip_marker_sections(&existing, &path)?;
+    let (out, removed) = strip_marker_sections(
+        &existing,
+        MEMORY_SPEC_MARKER_START,
+        MEMORY_SPEC_MARKER_END,
+        &path,
+    )?;
     if !removed {
         return Ok(None);
     }
