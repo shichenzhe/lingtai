@@ -499,6 +499,19 @@ pub(crate) fn retention_cutoff(now_rfc3339: &str, retention_days: u32) -> anyhow
     Ok(cutoff.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
 }
 
+/// （M85，R-M85-3，A1 记忆级 TTL）写入面 expires_at 归一：RFC3339 解析
+/// → UTC Z 纳秒定长串（与库内 created_at/modified_at 同形——sqlite TEXT
+/// 字典序即时间序、谓词直比）。非法形态 `Invalid`（REST 400 / MCP 工具
+/// 错——fail-fast 不静默落永续）。两后端共用（归一与后端无关，单点防
+/// 口径漂移——[`retention_cutoff`] 同族）。PG 侧绑定时由
+/// `parse_from_rfc3339` 再转 TIMESTAMPTZ（自产物解析必成）。
+pub fn normalize_expires_at(raw: &str) -> anyhow::Result<String> {
+    let t = chrono::DateTime::parse_from_rfc3339(raw)
+        .map_err(|e| CoreError::Invalid(format!("expires_at must be RFC3339: {e}")))?;
+    Ok(t.with_timezone(&chrono::Utc)
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+}
+
 /// 归一串 → `DateTime<Utc>`（PG 绑定用；自产物解析必成，expect 防未来
 /// 形态漂移——炸在测试而非静默错序）。
 fn bound_dt(s: &str) -> chrono::DateTime<chrono::Utc> {
@@ -1364,8 +1377,11 @@ pub trait StoreBackend: Send + Sync {
     /// 取（分页精确）。`view`/`range` 为 None 时对应谓词不参与——两参均
     /// None 时与 [`Self::list_memories`] 同语义（零漂移）。既有两口为签名
     /// 兼容保留（REST 列表端点 M13 起走本口）。
-    /// 8 参（含 self）为既有过滤栈 + view + range 全参数化的诚实形态，
-    /// 聚参 struct 反而模糊调用点（allow 有意）。
+    /// 9 参（含 self）为既有过滤栈 + view + range + TTL 全参数化的诚实
+    /// 形态，聚参 struct 反而模糊调用点（allow 有意）。exclude_expired
+    /// （M85，R-M85-2）：true = 滤 `expires_at` 过期行（SQL 下推，分页
+    /// 窗口在过滤后行集上取）；缺省调用面（dream/watch/gen 全量拉取）
+    /// 传 false 零漂移——仅 REST 列表/检索端点经查询参数显式开启。
     #[allow(clippy::too_many_arguments)]
     async fn list_memories_ranged(
         &self,
@@ -1374,6 +1390,7 @@ pub trait StoreBackend: Send + Sync {
         scope: Option<&[String]>,
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
+        exclude_expired: bool,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>>;
@@ -1381,6 +1398,12 @@ pub trait StoreBackend: Send + Sync {
     /// 版本链（version_no, actor, reason, at），按 version_no 升序；
     /// 该记忆尚无快照时返回空（不报 NotFound）。
     async fn list_versions(&self, id: &str) -> anyhow::Result<Vec<VersionRow>>;
+
+    /// （M85，快审 F5）库内是否存在带 TTL 的记忆行——检索面 TTL 过滤门：
+    /// pure BM25 降级路仅在 `true` 时才付全量候选元数据加载的成本（无
+    /// TTL 世界回到零额外加载，行为零漂移）。EXISTS 谓词走 v21 部分索引
+    /// `idx_memories_ttl`（O(1)；两后端同形谓词）。
+    async fn has_ttl_memories(&self) -> anyhow::Result<bool>;
 
     /// by ids 批量取记忆行（M23，图谱查询面用——[`crate::graph`] 的节点
     /// 元数据装配：单查询防 N+1；按 id 升序确定性返回；不在场的 id 静默

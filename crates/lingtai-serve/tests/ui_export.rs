@@ -97,6 +97,7 @@ fn nm(body: &str, scope: &str) -> lingtai_core::model::NewMemory {
         status: lingtai_core::model::MemoryStatus::Active,
         tags: vec![],
         sources: vec![],
+        expires_at: None,
     }
 }
 

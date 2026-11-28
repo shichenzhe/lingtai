@@ -1187,8 +1187,11 @@ struct EditForm {
 }
 
 /// POST /ui/memories/{id}/edit：编辑 title/body/tags/confidence，
-/// 其余字段（type/scope/status/sources）保留旧值；版本链 +1。
+/// 其余字段（type/scope/status/sources/expires_at）保留旧值；版本链 +1。
 /// M9-T3：写 = writer，按条目 scope 精确判（403 HTML 页）。
+/// 终审 I-1（M85）：表单无 TTL 字段——expires_at 恒保旧（与 REST
+/// PATCH/upsert 的「不传 = 保旧」语义对齐），防 UI 改错别字静默清空
+/// TTL 变永续。
 async fn ui_edit(
     State(st): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -1244,6 +1247,8 @@ async fn ui_edit(
                 .map(str::to_string)
                 .collect(),
             sources: old.sources.clone(),
+            // 终审 I-1：UI 表单无 TTL 字段——恒保旧值（防静默清空变永续）
+            expires_at: old.expires_at.clone(),
         };
         match lt
             .update(&job_id, &next, &actor, lingtai_core::reasons::EDIT_VIA_UI)

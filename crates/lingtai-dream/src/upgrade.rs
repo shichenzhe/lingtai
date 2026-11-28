@@ -479,6 +479,10 @@ async fn cluster_candidates(
             status: Some(MemoryStatus::Active),
             scope: None,
             time: None,
+            // M85（快审 F6 改口）：bm25_search 路径不消费 include_expired
+            // （索引检索不载元数据——dream 面天然含过期行 = 治理全量，
+            // 「提炼层长」共识；不设字段免误导），缺省 false 即本义。
+            include_expired: false,
         };
         let mut tops: Vec<Vec<(usize, f32)>> = Vec::with_capacity(n);
         for m in candidates {
@@ -587,6 +591,7 @@ fn build_proposal(cluster: &[Memory], raw: &str) -> anyhow::Result<Option<NewMem
         status: MemoryStatus::Active,
         tags: p.tags,
         sources: cluster.iter().map(|m| format!("lt:e:{}", m.id)).collect(),
+        expires_at: None,
     };
     m.validate()
         .context("LLM upgrade proposal failed validation")?;
@@ -699,6 +704,7 @@ mod tests {
             created_at: "2026-11-15T00:00:00.000000000Z".into(),
             modified_at: "2026-11-15T00:00:00.000000000Z".into(),
             last_accessed_at: None,
+            expires_at: None,
         }
     }
 

@@ -87,7 +87,7 @@ use crate::sqlite::{
 /// 零回填，与 SQLite 同号同形）；v20（M83，spec 2026-11-28 R-M83-2）
 /// transcripts tombstone 列 `purged_at TIMESTAMPTZ`（NULL = 活行；与
 /// SQLite 同号同义——content 置空 + 本列落清理时刻，行不物理删）。
-pub const SCHEMA_VERSION: i64 = 20;
+pub const SCHEMA_VERSION: i64 = 21;
 
 /// M20（R-M20-3）：serve 单写者守卫的 session advisory lock key。
 /// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用
@@ -141,7 +141,7 @@ impl Bm25Backend {
 
 /// memories 表查询列（与 [`row_to_memory`] 的列名对应）。
 const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
-                           created_at, modified_at, last_accessed_at";
+                           created_at, modified_at, last_accessed_at, expires_at";
 
 /// v1 基础表（spec §5.1 的 PG 形态）：tags/sources 用 JSONB、ULID TEXT 主键、
 /// 时间列 timestamptz；memory_versions.id 为内部 BIGSERIAL（不参与语义）。
@@ -159,8 +159,11 @@ const MIGRATE_V1: &[&str] = &[
       sources     JSONB NOT NULL DEFAULT '[]'::jsonb,
       created_at  TIMESTAMPTZ NOT NULL,
       modified_at TIMESTAMPTZ NOT NULL,
-      last_accessed_at TIMESTAMPTZ
+      last_accessed_at TIMESTAMPTZ,
+      expires_at TIMESTAMPTZ
     )",
+    "CREATE INDEX IF NOT EXISTS idx_memories_ttl ON memories (id) \
+     WHERE expires_at IS NOT NULL",
     "CREATE TABLE IF NOT EXISTS memory_versions (
       id BIGSERIAL PRIMARY KEY,
       memory_id TEXT NOT NULL REFERENCES memories(id),
@@ -555,6 +558,18 @@ const MIGRATE_V19: &[&str] = &["CREATE TABLE IF NOT EXISTS webhooks (
 const MIGRATE_V20_COLUMN: &str =
     "ALTER TABLE transcripts ADD COLUMN IF NOT EXISTS purged_at TIMESTAMPTZ";
 
+/// v21（M85，spec 2026-11-28 R-M85-1，与 SQLite `migrate_v21` 语义等价）：
+/// memories 加 TTL 列 `expires_at TIMESTAMPTZ`（NULL = 永续；读面动态
+/// 隐身 R-M85-2——过期行从检索/列表隐身、`include_expired` 可见，数据
+/// 不动可逆）+ TTL 部分索引（快审 F5：has_ttl 门 EXISTS 谓词 O(1)——
+/// 无 TTL 世界零额外扫描）。幂等（列步由版本账守卫；自愈列探针重放
+/// 见 [`migrate`]）。
+const MIGRATE_V21: &[&str] = &[
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ",
+    "CREATE INDEX IF NOT EXISTS idx_memories_ttl ON memories (id) \
+     WHERE expires_at IS NOT NULL",
+];
+
 /// （M83，R-M83-3/4，M83 快审修复单点化）transcripts 保留候选谓词的
 /// 共享 WHERE 段——purge 与 count 两语句**单点共用**（防「首轮预警计数
 /// 与实际清理」语义漂移，对齐 SQLite `RETENTION_CANDIDATES` 的同款
@@ -617,6 +632,7 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
         (18, collect(MIGRATE_V18)),
         (19, collect(MIGRATE_V19)),
         (20, vec![MIGRATE_V20_COLUMN.to_string()]),
+        (21, MIGRATE_V21.iter().map(|s| (*s).to_string()).collect()),
     ]
 }
 
@@ -1055,6 +1071,7 @@ impl PgStore {
         scope: Option<&[String]>,
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
+        exclude_expired: bool,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
@@ -1125,6 +1142,19 @@ impl PgStore {
             }
             None => {}
         }
+        // —— TTL 谓词（M85，R-M85-2/4）：exclude_expired = true 时滤过期行
+        //    （NULL = 永续恒过；TIMESTAMPTZ 原生时刻比较）。缺省 false =
+        //    不过滤（dream/watch/gen 全量拉取面零漂移）——仅 REST 端点
+        //    经查询参数显式开启。——
+        let ttl_now: Option<DateTime<Utc>> = if exclude_expired {
+            let p = ph!();
+            parts.push(format!(
+                "(expires_at IS NULL OR expires_at > {p}::timestamptz)"
+            ));
+            Some(Utc::now())
+        } else {
+            None
+        };
         // —— 可见性谓词（M48 四通道；模板与 M62 前逐字同构，仅占位编号
         //    动态代入 u/p 两参数）——
         let (vis_part, user_v, personal_v) = match view {
@@ -1214,6 +1244,9 @@ impl PgStore {
                     }
                 }
             }
+        }
+        if let Some(tn) = ttl_now {
+            q = q.bind(tn);
         }
         if let (Some(uv), Some(pv)) = (&user_v, &personal_v) {
             q = q.bind(uv.clone()).bind(pv.clone());
@@ -1821,6 +1854,28 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
                 .await
                 .context("self-heal add transcripts.purged_at (v20)")?;
         }
+        // M85 自愈：v21 已记账但 expires_at 列缺失（DBA DROP COLUMN 残态）
+        // → 单语句幂等补列（与 v20 同族：纯结构自愈，行数据不动）。
+        let has_exp: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT 1 FROM pg_attribute
+               WHERE attrelid = to_regclass('memories') AND attname = 'expires_at')",
+        )
+        .fetch_one(pool)
+        .await
+        .context("check memories.expires_at presence")?;
+        if !has_exp {
+            tracing::info!(
+                "memories.expires_at 列缺失（schema_migrations 已记 v21）：\
+                 自愈补列，行数据不动（M85）"
+            );
+            for stmt in MIGRATE_V21 {
+                sqlx::query(stmt)
+                    .execute(pool)
+                    .await
+                    .context("self-heal memories TTL column/index (v21)")?;
+            }
+        }
     }
     // （M50 user_tokens 的表缺失 / users v15 形态自愈在链后 v16 专段
     // 统一收口——见上方 migrate_v16_stmts 注释，不在此重复。）
@@ -1945,8 +2000,8 @@ impl StoreBackend for PgStore {
         let now = Utc::now();
         let row = sqlx::query(&format!(
             "INSERT INTO memories (id, type, scope, title, body, confidence, status, tags, \
-             sources, created_at, modified_at, last_accessed_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL)
+             sources, created_at, modified_at, last_accessed_at, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, $12)
              RETURNING {MEMORY_COLS}"
         ))
         .bind(new_ulid())
@@ -1960,6 +2015,15 @@ impl StoreBackend for PgStore {
         .bind(Json(m.sources.clone()))
         .bind(now)
         .bind(now)
+        .bind(
+            // M85（快审 F4）：入参经 Lingtai::add 单点归一（自产物解析
+            // 必成）——防御性 ok() 仅在绕过门面的残态下落 NULL（永续），
+            // 不静默换形态；与 sqlite 落库串同形（双后端铁则）。
+            m.expires_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc)),
+        )
         .fetch_one(&self.pool)
         .await
         .context("insert memory")?;
@@ -2065,8 +2129,9 @@ impl StoreBackend for PgStore {
         snapshot_old_version(&mut tx, id, actor, reason, now).await?;
         let row = sqlx::query(&format!(
             "UPDATE memories SET type = $1, scope = $2, title = $3, body = $4, \
-             confidence = $5, status = $6, tags = $7, sources = $8, modified_at = $9 \
-             WHERE id = $10 AND NOT (status = 'archived' AND $6::text != 'archived') \
+             confidence = $5, status = $6, tags = $7, sources = $8, modified_at = $9, \
+             expires_at = $10 \
+             WHERE id = $11 AND NOT (status = 'archived' AND $6::text != 'archived') \
              RETURNING {MEMORY_COLS}"
         ))
         .bind(m.type_.as_str())
@@ -2078,6 +2143,14 @@ impl StoreBackend for PgStore {
         .bind(Json(m.tags.clone()))
         .bind(Json(m.sources.clone()))
         .bind(now)
+        // M85（快审 F1）：expires_at 随 edit 面可改（入参经 Lingtai 层
+        // 归一——自产物解析必成，防御性 ok() 同 insert 口径）。
+        .bind(
+            m.expires_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc)),
+        )
         .bind(id)
         .fetch_optional(&mut *tx)
         .await
@@ -2146,7 +2219,7 @@ impl StoreBackend for PgStore {
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
-        self.list_memories_ranged(type_, status, scope, None, None, limit, offset)
+        self.list_memories_ranged(type_, status, scope, None, None, false, limit, offset)
             .await
     }
 
@@ -2162,7 +2235,7 @@ impl StoreBackend for PgStore {
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
-        self.list_memories_ranged(type_, status, scope, Some(view), None, limit, offset)
+        self.list_memories_ranged(type_, status, scope, Some(view), None, false, limit, offset)
             .await
     }
 
@@ -2176,11 +2249,21 @@ impl StoreBackend for PgStore {
         scope: Option<&[String]>,
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
+        exclude_expired: bool,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
-        self.list_memories_inner(type_, status, scope, view, range, limit, offset)
-            .await
+        self.list_memories_inner(
+            type_,
+            status,
+            scope,
+            view,
+            range,
+            exclude_expired,
+            limit,
+            offset,
+        )
+        .await
     }
 
     /// 版本链（version_no, actor, reason, at），按 version_no 升序。
@@ -2203,6 +2286,17 @@ impl StoreBackend for PgStore {
                 ))
             })
             .collect()
+    }
+
+    /// （M85，快审 F5）TTL 门：EXISTS 走 v21 部分索引（O(1)）。
+    async fn has_ttl_memories(&self) -> anyhow::Result<bool> {
+        let v: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM memories WHERE expires_at IS NOT NULL)",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .context("check ttl memories presence")?;
+        Ok(v)
     }
 
     /// 回滚到指定版本：先读目标快照（缺失 → NotFound），再快照当前行，
@@ -2328,6 +2422,7 @@ impl StoreBackend for PgStore {
             status: MemoryStatus::Pending,
             tags: patch.tags.clone().unwrap_or_else(|| target.tags.clone()),
             sources: vec![edit_ptr],
+            expires_at: None,
         };
         proposal.validate()?;
         let row = insert_memory_tx(&mut tx, &proposal).await?;
@@ -2393,6 +2488,7 @@ impl StoreBackend for PgStore {
             status: MemoryStatus::Pending,
             tags: vec![],
             sources: vec![dep_ptr],
+            expires_at: None,
         };
         proposal.validate()?;
         let row = insert_memory_tx(&mut tx, &proposal).await?;
@@ -5832,8 +5928,8 @@ async fn insert_memory_tx(
 ) -> anyhow::Result<Memory> {
     let row = sqlx::query(&format!(
         "INSERT INTO memories (id, type, scope, title, body, confidence, status, tags, \
-         sources, created_at, modified_at, last_accessed_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL)
+         sources, created_at, modified_at, last_accessed_at, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, $12)
          RETURNING {MEMORY_COLS}"
     ))
     .bind(new_ulid())
@@ -5847,6 +5943,15 @@ async fn insert_memory_tx(
     .bind(Json(m.sources.clone()))
     .bind(Utc::now())
     .bind(Utc::now())
+    // M85（快审 F4）：入参经 Lingtai::add 单点归一（自产物解析必成）
+    // ——防御性 ok() 仅在绕过门面的残态下落 NULL（永续），与 sqlite
+    // 落库串同形（双后端铁则）。
+    .bind(
+        m.expires_at
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc)),
+    )
     .fetch_one(&mut **tx)
     .await
     .context("insert memory in tx")?;
@@ -5937,6 +6042,10 @@ fn row_to_memory(r: &sqlx::postgres::PgRow) -> anyhow::Result<Memory> {
         last_accessed_at: r
             .try_get::<Option<DateTime<Utc>>, _>("last_accessed_at")
             .context("decode memories.last_accessed_at")?
+            .map(|dt| ts_str(&dt)),
+        expires_at: r
+            .try_get::<Option<DateTime<Utc>>, _>("expires_at")
+            .context("decode memories.expires_at")?
             .map(|dt| ts_str(&dt)),
     })
 }
@@ -6899,7 +7008,56 @@ mod dual_tests {
             status: MemoryStatus::Pending,
             tags: vec!["proj".into()],
             sources: vec![],
+            expires_at: None,
         }
+    }
+
+    /// M85（R-M85-1..4，A1 记忆级 TTL）PG 等价测：与 sqlite
+    /// `memory_ttl_semantics` 逐语义等价——TTL 过期行列表 exclude 面隐身 /
+    /// 全量面可见、永续零漂移、get 带字段直取、归一落库（PG 绑
+    /// TIMESTAMPTZ 经 parse 转换，RETURNING 归一串与 sqlite 同形）。
+    #[tokio::test]
+    async fn memory_ttl_semantics_pg() {
+        let Some(case) = pg_only().await else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，M85 TTL PG 用例跳过");
+            return;
+        };
+        let s = &case.store;
+        let mut expired = nm("过期临时偏好");
+        expired.expires_at =
+            Some(crate::backend::normalize_expires_at("2020-01-01T00:00:00Z").unwrap());
+        let mut live = nm("未到期临时偏好");
+        live.expires_at =
+            Some(crate::backend::normalize_expires_at("2099-01-01T00:00:00Z").unwrap());
+        let forever = nm("永续记忆");
+        let e = s.add_memory(&expired).await.unwrap();
+        let l = s.add_memory(&live).await.unwrap();
+        let f = s.add_memory(&forever).await.unwrap();
+        // 归一同形（RETURNING ts_str 归一——两后端字符串同形铁则）
+        assert_eq!(
+            l.expires_at.as_deref(),
+            Some("2099-01-01T00:00:00.000000000Z"),
+            "PG 归一串与 sqlite 同形"
+        );
+        // get 单条带字段直取
+        let got = s.get_memory(&e.id).await.unwrap().unwrap();
+        assert_eq!(
+            got.expires_at.as_deref(),
+            Some("2020-01-01T00:00:00.000000000Z")
+        );
+        // 列表 exclude 面隐身 / 全量面可见
+        let vis = s
+            .list_memories_ranged(None, None, None, None, None, true, 100, 0)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = vis.iter().map(|m| m.id.as_str()).collect();
+        assert!(!ids.contains(&e.id.as_str()), "过期行 exclude 面隐身");
+        assert!(ids.contains(&l.id.as_str()) && ids.contains(&f.id.as_str()));
+        let all = s
+            .list_memories_ranged(None, None, None, None, None, false, 100, 0)
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 3, "全量面不过滤");
     }
 
     fn nt(session_id: &str, content: &str) -> NewTranscript {
@@ -8267,6 +8425,7 @@ mod dual_tests {
                 status: MemoryStatus::Active,
                 tags: vec![],
                 sources: vec![],
+                expires_at: None,
             })
             .await
             .unwrap();
@@ -8484,6 +8643,7 @@ mod dual_tests {
             status: MemoryStatus::Active,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         })
         .await
         .unwrap()
@@ -8505,6 +8665,7 @@ mod dual_tests {
                     status: MemoryStatus::Active,
                     tags: vec!["a".into()],
                     sources: vec![],
+                    expires_at: None,
                 })
                 .await
                 .unwrap();
@@ -8557,6 +8718,7 @@ mod dual_tests {
                     status: MemoryStatus::Pending,
                     tags: vec![],
                     sources: vec![],
+                    expires_at: None,
                 })
                 .await
                 .unwrap();
@@ -8746,6 +8908,7 @@ mod dual_tests {
                     status: MemoryStatus::Active,
                     tags: vec!["old".into()],
                     sources: vec!["lt:file:x.md".into()],
+                    expires_at: None,
                 })
                 .await
                 .unwrap();
@@ -9309,7 +9472,7 @@ mod dual_tests {
         view: &ScopeView,
     ) -> (Vec<String>, Vec<String>) {
         let mut sql_ids: Vec<String> = b
-            .list_memories_ranged(None, None, None, Some(view), None, 100, 0)
+            .list_memories_ranged(None, None, None, Some(view), None, false, 100, 0)
             .await
             .unwrap()
             .into_iter()
@@ -13904,7 +14067,7 @@ mod dual_tests {
                 .unwrap()
                 .unwrap();
             let got = b
-                .list_memories_ranged(None, None, None, None, Some(&r), 100, 0)
+                .list_memories_ranged(None, None, None, None, Some(&r), false, 100, 0)
                 .await
                 .unwrap();
             assert_eq!(
@@ -13918,7 +14081,7 @@ mod dual_tests {
                 .unwrap()
                 .unwrap();
             let got = b
-                .list_memories_ranged(None, None, None, None, Some(&r_until), 100, 0)
+                .list_memories_ranged(None, None, None, None, Some(&r_until), false, 100, 0)
                 .await
                 .unwrap();
             assert_eq!(
@@ -13937,11 +14100,11 @@ mod dual_tests {
                 .unwrap()
                 .unwrap();
             let got_cst = b
-                .list_memories_ranged(None, None, None, None, Some(&r_cst), 100, 0)
+                .list_memories_ranged(None, None, None, None, Some(&r_cst), false, 100, 0)
                 .await
                 .unwrap();
             let got_z = b
-                .list_memories_ranged(None, None, None, None, Some(&r), 100, 0)
+                .list_memories_ranged(None, None, None, None, Some(&r), false, 100, 0)
                 .await
                 .unwrap();
             assert_eq!(
@@ -13953,7 +14116,7 @@ mod dual_tests {
             // 分页精确：since=b 行集按 modified_at DESC = [e,d,c,b]，
             // limit=2 offset=1 → {c,d}
             let got = b
-                .list_memories_ranged(None, None, None, None, Some(&r), 2, 1)
+                .list_memories_ranged(None, None, None, None, Some(&r), false, 2, 1)
                 .await
                 .unwrap();
             assert_eq!(
@@ -13970,6 +14133,7 @@ mod dual_tests {
                     Some(&["team:eng*".to_string()][..]),
                     None,
                     Some(&r),
+                    false,
                     100,
                     0,
                 )
@@ -13984,6 +14148,7 @@ mod dual_tests {
                     Some(&["team:eng*".to_string()][..]),
                     None,
                     Some(&r),
+                    false,
                     100,
                     0,
                 )
@@ -13993,7 +14158,7 @@ mod dual_tests {
             // 组合：行级 ACL（bob 视角）+ since → c(personal:alice) 不可见
             let view = ScopeView::new("bob", b.list_acl().await.unwrap(), Vec::new(), Vec::new());
             let got = b
-                .list_memories_ranged(None, None, None, Some(&view), Some(&r), 100, 0)
+                .list_memories_ranged(None, None, None, Some(&view), Some(&r), false, 100, 0)
                 .await
                 .unwrap();
             assert_eq!(
@@ -14053,7 +14218,7 @@ mod dual_tests {
             .unwrap()
             .unwrap();
             let got = b
-                .list_memories_ranged(None, None, None, None, Some(&r), 10, 0)
+                .list_memories_ranged(None, None, None, None, Some(&r), false, 10, 0)
                 .await
                 .unwrap();
             let seq: Vec<String> = got.iter().map(|m| m.id.clone()).collect();
@@ -14097,7 +14262,7 @@ mod dual_tests {
             .unwrap()
             .unwrap();
             let got = b
-                .list_memories_ranged(None, None, None, None, Some(&r), 10, 0)
+                .list_memories_ranged(None, None, None, None, Some(&r), false, 10, 0)
                 .await
                 .unwrap();
             let seq: Vec<String> = got.iter().map(|m| m.id.clone()).collect();
@@ -14115,7 +14280,7 @@ mod dual_tests {
             .unwrap()
             .unwrap();
             let got_cst = b
-                .list_memories_ranged(None, None, None, None, Some(&r_cst), 10, 0)
+                .list_memories_ranged(None, None, None, None, Some(&r_cst), false, 10, 0)
                 .await
                 .unwrap();
             assert_eq!(
@@ -14145,7 +14310,7 @@ mod dual_tests {
             .unwrap()
             .unwrap();
         let got = b
-            .list_memories_ranged(None, None, None, None, Some(&r), 10, 0)
+            .list_memories_ranged(None, None, None, None, Some(&r), false, 10, 0)
             .await
             .unwrap();
         assert!(got.is_empty(), "[{name}] since=行+789ns 应排除：{got:?}");
@@ -14155,7 +14320,7 @@ mod dual_tests {
             .unwrap()
             .unwrap();
         let got = b
-            .list_memories_ranged(None, None, None, None, Some(&r), 10, 0)
+            .list_memories_ranged(None, None, None, None, Some(&r), false, 10, 0)
             .await
             .unwrap();
         assert!(got.is_empty(), "[{name}] +08:00 形态同判排除");
@@ -14163,7 +14328,7 @@ mod dual_tests {
         // 对照：since = 行原值（µs 对齐）→ 闭区间恰好命中
         let r = TimeRange::parse_opt(Some(PIN), None).unwrap().unwrap();
         let got = b
-            .list_memories_ranged(None, None, None, None, Some(&r), 10, 0)
+            .list_memories_ranged(None, None, None, None, Some(&r), false, 10, 0)
             .await
             .unwrap();
         assert_eq!(got.len(), 1, "[{name}] µs 对齐闭下界恰好命中");
@@ -14197,7 +14362,7 @@ mod dual_tests {
             .unwrap()
             .unwrap();
         let got = b
-            .list_memories_ranged(None, None, None, None, Some(&r), 10, 0)
+            .list_memories_ranged(None, None, None, None, Some(&r), false, 10, 0)
             .await
             .unwrap();
         assert!(got.is_empty(), "[{name}] until=行-789ns 同判排除");
@@ -14689,7 +14854,7 @@ mod dual_tests {
         }
         let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
             .await
-            .expect("空库 connect 应建全链 v1..v20（v15 = team_members + scope_meta，M48；v16 = user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL 列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83）");
+            .expect("空库 connect 应建全链 v1..v20（v15 = team_members + scope_meta，M48；v16 = user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL 列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83；v21 = memories.expires_at TTL 列，M85）");
         let versions: Vec<i64> =
             sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&s.pool)
@@ -14701,7 +14866,7 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
             ],
             "逐版记账（v7 = gen_cache；v8 = users；v9 = pg_search 索引——\
              tantivy 逃生舱跳过 DDL 但照记 9，R-M16-1；v10 = transcripts \
@@ -15556,11 +15721,11 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
             ],
             "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
              user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL \
-             列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83）"
+             列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83；v21 = memories.expires_at TTL 列，M85）"
         );
     }
 
@@ -15624,11 +15789,11 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
             ],
             "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
              user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL \
-             列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83）"
+             列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83；v21 = memories.expires_at TTL 列，M85）"
         );
     }
 
@@ -15726,7 +15891,7 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
             ],
             "自愈不得改写版本账"
         );
@@ -15793,7 +15958,7 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
             ],
             "自愈不得改写版本账"
         );
@@ -16300,6 +16465,7 @@ mod dual_tests {
             status,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         }
     }
 

@@ -10,8 +10,8 @@
 
 | 路由 | 方法 | 权限 |
 |---|---|---|
-| `/api/search` | GET | 已认证 reader+（?q/&type/&limit/&offset/&scope=（含尾星）/&status/&since/&until/&explain=1；additive `graph_hits` 键；explain 面另附 `rewritten_query`——改写器关键词产物，注入改写器时才有——与 `rewritten_time`——改写器解析的时间窗 `{since, until}` 归一 UTC 形态，skip-None（无时间意图时缺席）；呈现 ≠ 生效：显式 `since`/`until` 优先；M62：`type`/`scope` 收**逗号分隔多值**（`type=episodic,semantic`、`scope=team:a,project:*`）——字段内 OR（IN；跨字段 AND 不变）、scope 逐段沿用尾星语法、空段（含纯空白/整参空串）→ 400 严格式、每参至多 64 段（超限 → 400）、多段时 reader 门逐段判星剥基——**任一段 denied 即 403**，不静默裁剪段；逗号即分隔符，scope 命名不含逗号——单值请求行为逐字节不变） |
-| `/api/memories` | GET/POST | list（全过滤参数）· save（恒 pending） |
+| `/api/search` | GET | 已认证 reader+（?q/&type/&limit/&offset/&scope=（含尾星）/&status/&since/&until/&explain=1；additive `graph_hits` 键；explain 面另附 `rewritten_query`——改写器关键词产物，注入改写器时才有——与 `rewritten_time`——改写器解析的时间窗 `{since, until}` 归一 UTC 形态，skip-None（无时间意图时缺席）；呈现 ≠ 生效：显式 `since`/`until` 优先；M62：`type`/`scope` 收**逗号分隔多值**（`type=episodic,semantic`、`scope=team:a,project:*`）——字段内 OR（IN；跨字段 AND 不变）、scope 逐段沿用尾星语法、空段（含纯空白/整参空串）→ 400 严格式、每参至多 64 段（超限 → 400）、多段时 reader 门逐段判星剥基——**任一段 denied 即 403**，不静默裁剪段；逗号即分隔符，scope 命名不含逗号——；M85 增 `include_expired`（缺省 false——TTL 过期行检索面隐身，`true` 显式含过期；与列表端点同参数名同语义） |
+| `/api/memories` | GET/POST | list（全过滤参数）· save（恒 pending；M85 增可选 body 键 `expires_at`——绝对 RFC3339，落库归一 UTC，非法 400，不传 = 永续，wire additive；记忆 DTO 带 `expires_at` skip-None——永续行不长 null 键；列表面增 `include_expired` 缺省 false：过期行缺省从列表与检索隐身，`include_expired=true` 显式可见，`GET /api/memories/{id}` 照常带字段直取——TTL = 检索不可见而非不存在） |
 | `/api/memories/upsert-by-source` | POST | writer+（mtime 仲裁，响应含 skipped_stale；新 source 受门禁） |
 | `/api/memories/{id}` | GET/PATCH | 读（additive `?at=` as-of 历史读——见下 as-of 端点注记） · 编辑（版本链） |
 | `/api/memories/{id}/status` | POST | admin+（审核裁决） |

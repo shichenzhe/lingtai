@@ -277,6 +277,9 @@ pub(crate) async fn run_with(
                     "scope": scope,
                     "tags": e.tags,
                     "mtime": mtime,
+                    // M85（快审 F3）：本家 mirror 的 TTL 读回透传（None →
+                    // null 与缺席等价——端点保旧值/永续，watch 客户端零漂移）
+                    "expires_at": e.expires_at,
                 }))
                 .send()
                 .await

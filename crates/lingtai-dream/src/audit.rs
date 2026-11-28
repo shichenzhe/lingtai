@@ -239,6 +239,7 @@ pub async fn audit_pass(
                                     status: MemoryStatus::Active,
                                     tags: m.tags.clone(),
                                     sources: m.sources.clone(),
+                                    expires_at: None,
                                 })
                                 .await?;
                             // M30（spec §B1）：自动批准审计事件——新条逐条
@@ -516,6 +517,7 @@ mod tests {
             created_at: "2026-11-15T00:00:00.000000000Z".into(),
             modified_at: "2026-11-15T00:00:00.000000000Z".into(),
             last_accessed_at: None,
+            expires_at: None,
         }
     }
 

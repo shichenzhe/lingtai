@@ -1882,6 +1882,7 @@ async fn seed_store(backend: &RestBackend, dataset: &Dataset) -> Result<Vec<Stri
                 scope: Some(SCOPES[spawned % SCOPES.len()].to_string()),
                 tags: m.tags.clone(),
                 sources: vec![],
+                expires_at: None,
             };
             let idx = spawned;
             set.spawn(async move {
@@ -4524,6 +4525,7 @@ mod tests {
             tags: vec![],
             sources: vec![],
             modified_at: "2026-11-21T00:00:00Z".to_string(),
+            expires_at: None,
         };
         let two = vec![mk("a", Some("T"), "B1"), mk("b", None, "B2")];
         assert_eq!(qa_context(&two, false, &[]), "T\nB1\n---\nB2");

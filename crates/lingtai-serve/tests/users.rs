@@ -820,6 +820,7 @@ async fn users_delete_cascades_scope_acl_only_same_user_rows() {
             status: lingtai_core::model::MemoryStatus::Active,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         },
     )
     .await

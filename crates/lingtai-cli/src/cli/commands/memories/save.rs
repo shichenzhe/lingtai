@@ -24,6 +24,7 @@ pub fn execute(
         scope,
         tags,
         sources: vec![],
+        expires_at: None,
     }))?;
     // 末行只打印 ULID
     println!("{}", dto.id);

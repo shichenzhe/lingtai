@@ -41,6 +41,12 @@ pub struct MemoryDto {
     pub tags: Vec<String>,
     pub sources: Vec<String>,
     pub modified_at: String,
+    /// M85（R-M85-6，A1 记忆级 TTL）：过期时刻（RFC3339 UTC 归一串）——
+    /// **仅带 TTL 的行序列化该键**（skip None：既有 wire 形状零漂移，
+    /// 永续行不带 `expires_at: null`）。读面动态隐身（R-M85-2）：过期
+    /// 行从检索/列表缺省隐身，get 单条带字段直取。
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub expires_at: Option<String>,
 }
 
 // ---- M47 T3（spec 2026-11-24 实体图谱）：mem_search 的 graph_hits 块 ----
@@ -115,6 +121,12 @@ pub struct AddMemoryRequest {
     pub tags: Vec<String>,
     #[serde(default)]
     pub sources: Vec<String>,
+    /// M85（R-M85-3，A1 记忆级 TTL）：可选绝对过期时刻（RFC3339）——
+    /// additive 键（不传 = 既有行为零漂移 = 永续）。落库前归一（非法
+    /// 形态 400/Invalid）。**skip None**：请求 wire 不带 null 键——与
+    /// 既有 wire 形态逐字节一致（rest 网关精确 mock 匹配回归锁定）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 /// 采集事件（`mem_capture` 工具与 `MemoryBackend::capture` 的入参契约）。
@@ -786,6 +798,11 @@ struct MemAddParams {
     tags: Option<Vec<String>>,
     #[serde(default)]
     sources: Option<Vec<String>>,
+    /// M85（R-M85-3，A1 记忆级 TTL）：可选绝对过期时刻（RFC3339）——
+    /// additive 键（不传 = 永续，既有行为零漂移）；落库前归一（非法
+    /// 形态 invalid_params）。
+    #[serde(default)]
+    expires_at: Option<String>,
 }
 
 /// mem_edit 入参（M51）：PATCH 式四字段全 Option，至少一项（工具层校验
@@ -989,6 +1006,7 @@ impl MemServer {
             scope: Some(scope),
             tags: p.tags.unwrap_or_default(),
             sources: p.sources.unwrap_or_default(),
+            expires_at: p.expires_at,
         };
         self.backend.add(req).await.map(Json).map_err(err_data)
     }
@@ -1321,6 +1339,7 @@ mod tests {
             tags: vec![],
             sources: srcs(&["lt:t:mac:s:0123456789abcdef"]),
             modified_at: "2026-11-22T08:00:00Z".into(),
+            expires_at: None,
         };
         let v = serde_json::to_value(MemGetResponse {
             sources_readable: true,
@@ -1594,6 +1613,7 @@ mod m76_direct_clamp_tests {
             status: MemoryStatus::Active,
             tags: vec![],
             sources,
+            expires_at: None,
         })
         .await
         .unwrap()
@@ -1607,6 +1627,7 @@ mod m76_direct_clamp_tests {
             scope: scope.map(Into::into),
             tags: None,
             sources: None,
+            expires_at: None,
         })
     }
 
@@ -2091,6 +2112,7 @@ mod m78_operator_gate_tests {
             status: MemoryStatus::Active,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         })
         .await
         .unwrap()

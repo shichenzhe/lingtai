@@ -130,6 +130,7 @@ mod tests {
                 status: lingtai_core::model::MemoryStatus::Active,
                 tags: vec![],
                 sources: vec![],
+                expires_at: None,
             })
             .await
             .unwrap();
@@ -190,6 +191,7 @@ mod tests {
                 status: lingtai_core::model::MemoryStatus::Active,
                 tags: vec![],
                 sources: vec![],
+                expires_at: None,
             })
             .await
             .unwrap();
@@ -243,6 +245,7 @@ mod tests {
                 status: lingtai_core::model::MemoryStatus::Active,
                 tags: vec![],
                 sources: vec![],
+                expires_at: None,
             };
             let u1 = lt
                 .add(nm("personal:u1", "u1 的个人记忆正文内容"))

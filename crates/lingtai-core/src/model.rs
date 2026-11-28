@@ -87,6 +87,11 @@ pub struct Memory {
     pub created_at: String,
     pub modified_at: String,
     pub last_accessed_at: Option<String>,
+    /// M85（R-M85-1，A1 记忆级 TTL）：过期时刻（RFC3339 UTC 归一 Z 串，
+    /// NULL = 永续）。读面动态隐身（R-M85-2）：`expires_at < now` 从检索
+    /// 与列表隐身（`include_expired=true` 可见、get 单条带字段直取）——
+    /// 数据不动、可逆；dream 不清理（R-M85-7）。
+    pub expires_at: Option<String>,
 }
 
 /// 待写入的记忆（id 与时间戳由存储层补充）。
@@ -100,6 +105,9 @@ pub struct NewMemory {
     pub status: MemoryStatus,
     pub tags: Vec<String>,
     pub sources: Vec<String>,
+    /// M85（R-M85-3）：写入面可选 TTL（REST save body / MCP mem_add
+    /// additive 键，绝对 RFC3339 串，存储层归一落库）；缺省 None = 永续。
+    pub expires_at: Option<String>,
 }
 
 impl Default for NewMemory {
@@ -113,6 +121,7 @@ impl Default for NewMemory {
             status: MemoryStatus::Pending,
             tags: Vec::new(),
             sources: Vec::new(),
+            expires_at: None,
         }
     }
 }
@@ -419,6 +428,7 @@ mod tests {
             status: MemoryStatus::Pending,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         };
         assert!(matches!(m.validate(), Err(CoreError::Invalid(_))));
     }
@@ -434,6 +444,7 @@ mod tests {
             status: MemoryStatus::Pending,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         };
         assert!(matches!(m.validate(), Err(CoreError::Invalid(_)))); // scope 必须是 personal:<u> / team:<t> / project:<p>，非空
     }
@@ -451,6 +462,7 @@ mod tests {
             status: MemoryStatus::Active,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         };
         assert!(base("project:lingtai").validate().is_ok());
         assert!(
@@ -472,6 +484,7 @@ mod tests {
             status: MemoryStatus::Pending,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         };
         assert!(m.validate().is_err()); // 仅接受 0.0..=1.0
     }
@@ -513,6 +526,7 @@ mod tests {
             status: MemoryStatus::Pending,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         };
         assert!(m.validate().is_ok());
     }
@@ -528,6 +542,7 @@ mod tests {
             status: MemoryStatus::Pending,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         };
         assert!(matches!(short.validate(), Err(CoreError::Invalid(_))));
 
@@ -540,6 +555,7 @@ mod tests {
             status: MemoryStatus::Pending,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         };
         assert!(ten.validate().is_ok());
     }

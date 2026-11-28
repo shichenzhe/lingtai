@@ -61,7 +61,7 @@
 
 | # | 项 | 实质 | 来源 | 状态 |
 |---|---|---|---|---|
-| A1 | 记忆级 TTL | `memories` 加 `expiration_date` 列（additive）+ 读路径过滤 + dream 清理 pass；`showExpired` 查询开关 | Mem0（2026-06-27） | **待领取** |
+| A1 | 记忆级 TTL | `memories` 加 `expiration_date` 列（additive）+ 读路径过滤 + dream 清理 pass；`showExpired` 查询开关 | Mem0（2026-06-27） | **M85 实施中**（领取裁定：列名落 `expires_at`；读面动态隐身替代 dream 清理 pass——用户裁定 2026-11-28） |
 | A2 | 结论级引用 | `SearchHit` 现 only id/score/snippet（`index.rs:86`）——加 `sources` 指针字段（additive），消费方免二次 `mem_source` | Honcho v3.5.0 | **待领取** |
 | A3 | 冲突裁决面 | 矛盾审计（dream audit pass）结果对外 REST API/审阅队列，人工裁决终态 | Cognee v1.6.6 | **待领取** |
 | A4 | dream 审计资源 | dream run 历史/变更表 REST 化（现仅 `dream_state` 水位 + events 流水） | Honcho | **待领取** |
@@ -108,7 +108,7 @@
 ## 四、领取状态汇总
 
 **待领取（第一梯队，2026-11-28 裁定）**：
-- [ ] **A 组治理包**：A1 / A2 / A3 / A4 / A6 / A7（可整包一里程碑或拆条）
+- [~] **A 组治理包**：A1 / A2 / A3 / A4 / A6 / A7（拆条领取：**A1 → M85 实施中** 2026-11-28，余 A2/A3/A4/A6/A7 待领取）
 - [x] **A8 transcripts 保留策略** → M83（2026-11-28 已合并 main 4b1b399：v20 tombstone + 硬默认 30 天 + 两档豁免 + 快审五修一论证，终审 READY_WITH_MINOR 两 Minor 留跟进池）
 - [ ] **D1 编码双向回注**
 - [ ] **D3 图导航/子图 API**

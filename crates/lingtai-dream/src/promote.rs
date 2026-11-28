@@ -647,6 +647,7 @@ pub async fn promote_pass(
             status,
             tags: m.tags.clone(),
             sources: vec![format!("lt:promote:{}", m.id)],
+            expires_at: None,
         };
         let mem = lt.add(new).await?;
         // 后台嵌入（fire-and-forget，R-M2-7 同款：embedder 未配置时空转）
@@ -830,6 +831,7 @@ pub async fn promote_pass(
             status,
             tags: m.tags.clone(),
             sources,
+            expires_at: None,
         };
         let mem = lt.add(new).await?;
         // 后台嵌入（fire-and-forget，同 L1：embedder 未配置时空转）
@@ -925,6 +927,7 @@ mod tests {
             created_at: "2026-11-23T00:00:00.000000000Z".into(),
             modified_at: "2026-11-23T00:00:00.000000000Z".into(),
             last_accessed_at: None,
+            expires_at: None,
         }
     }
 

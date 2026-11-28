@@ -253,6 +253,8 @@ entity_aliases (                  -- v18（M57）：实体别名表（三级判�
 
 **v20 transcripts tombstone（M83）**——原始会话层加 `purged_at` 列（NULL = 活行；SQLite TEXT / PG TIMESTAMPTZ）。保留策略**默认启用**：`[transcripts] retention_days = 30`（R-M83-1 用户裁定，业界锚点——Claude Code 本地 `cleanupPeriodDays` 30/云端 30/Codex Chronicle >6h/Copilot 90 天分层；提炼层长寿命不动，只有原始层短）。过期是 tombstone 化而非物理删：单语句 `content` 置空 + `purged_at` 落时刻，行与全部元数据列留驻——`lt:t:` 行 id 指针消费面（`GET /api/transcripts/{id}`、MCP `mem_source`）回 200 + `status=purged` 而非断链 404；新代内容寻址指针经 changed→purged 降级路径（同样不断）。两档豁免保内容：**被引用**（active 记忆 `sources` 的 `lt:t:` 指针含行 id——非 active 引用不豁免）与 **未提炼**（行 id 超 owner dream 水位 `enc:o:<owner>`，或无水位——从未提炼）。调度器（retention_sched.rs，持调度角色）单轮批 ≤500 最老先清、首轮前 warn 存量预警（旧库命运可见；export 是逃生舱）、有清理轮落 `transcripts.purged` 事件、tombstone 退出 dream encode 候选集。
 
+**v21 记忆 TTL（M85）**——`memories` 加 `expires_at` 列（NULL = 永续；SQLite TEXT / PG TIMESTAMPTZ）。过期是**读面动态隐身**而非状态变更：`expires_at` 已过的行缺省退出列表与检索（`include_expired=true` 显式可见；`GET /api/memories/{id}` 照常带字段直取——TTL = 检索不可见而非不存在）。写入面收可选绝对 RFC3339 键（REST save body / MCP `mem_add` additive 键；落库归一 UTC，非法 400）。无 dream 清理 pass、不动状态机（业界「提炼层长」共识 + 软失效铁则：版本链可回滚、events 可审计；大头的原始层量级治理已归 M83）。过滤落点：列表面 SQL 下推、检索面融合后 retain（M10-TA2 行过滤同点位——候选元数据在场零额外查询；元数据缺项保活，可用性面 fail-open 保「无 TTL 数据世界逐字节零漂移」）。
+
 ### 3.2 迁移账 v1..v18
 
 | 版本 | 内容 |

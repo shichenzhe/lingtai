@@ -63,6 +63,7 @@ fn new_mem(type_: MemoryType, scope: &str, body: &str, status: MemoryStatus) -> 
         status,
         tags: vec![],
         sources: vec![],
+        expires_at: None,
     }
 }
 
@@ -371,6 +372,7 @@ async fn profile_updates_existing_via_version_chain() {
             status: MemoryStatus::Active,
             tags: vec![],
             sources: vec![profile_source("default")],
+            expires_at: None,
         })
         .await
         .unwrap();
@@ -992,6 +994,7 @@ async fn profile_team_input_excludes_derived_and_personal_libraries() {
             status: MemoryStatus::Active,
             tags: vec![],
             sources: vec![profile_source("team:eng")],
+            expires_at: None,
         })
         .await
         .unwrap();

@@ -420,6 +420,7 @@ async fn profile_owner(
         status: MemoryStatus::Active,
         tags: distilled.tags,
         sources: vec![source.clone()],
+        expires_at: None,
     };
     new.validate()
         .context("LLM profile proposal failed validation")?;

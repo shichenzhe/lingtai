@@ -52,6 +52,7 @@ async fn save_then_search_hits_via_real_serve() {
         scope: None,
         tags: vec!["e2e".into()],
         sources: vec![],
+        expires_at: None,
     };
     let req_v = serde_json::to_value(&request).unwrap();
     assert_eq!(req_v["type"], "episodic");
