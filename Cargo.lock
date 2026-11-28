@@ -1914,6 +1914,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "http",
  "lingtai-core",
  "reqwest",
  "rmcp",

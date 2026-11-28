@@ -9,6 +9,8 @@
 //!   工具名与参数名是跨任务契约，禁止变更。
 //! - 工具错误一律返回 `Err`（JSON-RPC error），不允许 panic；输入反序列化失败由
 //!   rmcp 层转 `invalid_params`。
+//! - M76 起工具层身份贯穿：[`IdentityPart`] 容缺提取（无身份=现状自由）、
+//!   [`resolve_scope`] 钳制单点（非超管 scope 恒 `personal:<sub>`）。
 
 pub mod direct;
 pub mod rest;
@@ -16,6 +18,8 @@ pub mod rest;
 pub use direct::{DirectBackend, capture_event};
 pub use rest::{RestBackend, SearchError, auth_headers};
 
+use rmcp::handler::server::common::{AsRequestContext, FromContextPart};
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{ErrorData, Implementation, ServerCapabilities, ServerInfo};
 use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
@@ -519,6 +523,73 @@ fn err_data(e: anyhow::Error) -> ErrorData {
     }
 }
 
+// ---- M76（spec 2026-11-28 工具层身份贯穿）：身份类型 + 容缺提取器 + 钳制单点 ----
+
+/// MCP 工具层身份（M76 R-M76-1）：serve 的 auth_mw 从 AuthContext 映射
+/// 并插 extensions（与 AuthContext 并存——工具层取 mcp 类型，serve
+/// 内部继续用 serve 类型；依赖方向 serve→mcp 不变）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemIdentity {
+    /// 用户名（scope/owner 钳制的锚）。
+    pub user: String,
+    /// 超管标志（true=现状自由语义）。
+    pub is_super: bool,
+}
+
+/// 身份提取器（R-M76-2）：rmcp 无 Option<Extension<T>> 支持（Extension
+/// 缺失=invalid_params 直接报错——direct 单测/rest 网关/无鉴权形态全崩），
+/// 故手写容缺形态：恒 Ok，缺失=自由（现状语义）。
+///
+/// 已鉴权形态 auth_mw 401 早退保证 MemIdentity 必在场——「已鉴权但无
+/// 身份」路径不存在，None=自由 仅覆盖合法自由面。
+pub struct IdentityPart(pub Option<MemIdentity>);
+
+impl<S> FromContextPart<ToolCallContext<'_, S>> for IdentityPart {
+    fn from_context_part(context: &mut ToolCallContext<'_, S>) -> Result<Self, rmcp::ErrorData> {
+        // 提取链：RequestContext.extensions → http::request::Parts（rmcp
+        // tower 注入）→ Parts.extensions → MemIdentity（serve auth_mw 插入）
+        let got = context
+            .as_request_context()
+            .extensions
+            .get::<http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<MemIdentity>())
+            .cloned();
+        Ok(IdentityPart(got))
+    }
+}
+
+/// scope 身份钳制（R-M76-3）：非超管身份下 scope 恒 personal:<sub>——
+/// 显式传其他 scope（含缺省 default 非 personal 形态）→ Err（文案明确
+/// 被拒值与钳制语义，不静默改写防语义欺骗）；超管/无身份 → 现状
+/// requested.or(default) 自由。
+///
+/// 匹配规则：`== personal:<sub>` 精确，或 `starts_with("personal:<sub>:")`
+/// ——三段 `personal:<sub>:<project>` 是本人项目库（M32 项目打标同款
+/// 分段；冒号终结前缀防近名用户误放，如 alice/alex）。
+pub fn resolve_scope(
+    requested: Option<String>,
+    default_scope: &str,
+    identity: &IdentityPart,
+) -> Result<String, String> {
+    match &identity.0 {
+        // 非超管：缺省回填本人库——default 一并不看（非超管会话的
+        // default 不可信）；显式本人库/本人项目库放行原值；其余一律 Err
+        Some(m) if !m.is_super => {
+            let own = format!("personal:{}", m.user);
+            match requested {
+                None => Ok(own),
+                Some(v) if v == own || v.starts_with(&format!("{own}:")) => Ok(v),
+                Some(v) => Err(format!(
+                    "身份钳制：当前身份 {sub} 仅可访问 personal:{sub}，请求的 scope {v} 被拒",
+                    sub = m.user
+                )),
+            }
+        }
+        // 超管/无身份（R-M76-2 None=自由）：现状自由——requested.or(default)
+        _ => Ok(requested.unwrap_or_else(|| default_scope.to_string())),
+    }
+}
+
 /// MCP 工具服务器：把 [`MemoryBackend`] 暴露为八个固定工具（M31 起含
 /// mem_source；M51 起含提案两件 mem_edit/mem_deprecate；M52 起含
 /// mem_feedback）。默认 scope 由 `default_scope` 字段承担（mem_add 未传
@@ -621,6 +692,8 @@ struct MemCaptureParams {
 impl MemServer {
     /// 全文检索记忆（BM25 + 中文分词），至多 20 条，可按 type/scope 过滤。
     /// M47 T3 起响应为 `{hits, graph_hits?}` 包络（见 [`MemSearchResponse`]）。
+    /// M76 起非超管身份下 scope 被钳制为本人库 `personal:<sub>`（显式
+    /// 越界 → invalid_params，不静默改写）。
     #[tool(
         name = "mem_search",
         description = "Full-text search over memories (BM25 + Chinese tokenization). Optional type (episodic|semantic|procedural|feedback|user) and scope filters. Returns {hits: [up to 20 memories], graph_hits?}: graph_hits is an independent entity-graph context block — linearized triples {src_name, predicate, dst_name, source_memory_id, src_status} from the subgraph anchored on entities whose names match query tokens (exact personal scope only; src_status is the source memory's current status — archived/conflict included for your judgment). Present only when the entity graph is enabled and matched; drill into source_memory_id with mem_get/mem_source."
@@ -628,10 +701,25 @@ impl MemServer {
     async fn mem_search(
         &self,
         params: Parameters<MemSearchParams>,
+        identity: IdentityPart,
     ) -> Result<Json<MemSearchResponse>, ErrorData> {
         let p = params.0;
+        // M76（R-M76-3）钳制 PoC 接线：非超管身份 → resolve_scope 单点
+        // 收口（缺省回填 personal:<sub>、显式越界 invalid_params——不
+        // 静默改写防语义欺骗）；自由路径（超管/无身份）沿现状 Option
+        // 透传（None=无过滤）——不走 resolve_scope 的缺省回填：free+None
+        // 若喂 Some(default_scope) 会吞跨 scope 命中（hit 面漂移，既有
+        // 「无 scope 全量」断言锁死；R-M76-6 零漂移禁）。
+        let scope = if identity.0.as_ref().is_some_and(|m| !m.is_super) {
+            Some(
+                resolve_scope(p.scope, &self.default_scope, &identity)
+                    .map_err(|msg| ErrorData::invalid_params(msg, None))?,
+            )
+        } else {
+            p.scope
+        };
         self.backend
-            .search(&p.query, p.type_, p.scope)
+            .search(&p.query, p.type_, scope)
             .await
             .map(Json)
             .map_err(err_data)
@@ -993,5 +1081,156 @@ mod tests {
         assert_eq!(v["status"], "missing");
         assert!(v.get("content").is_none());
         assert_eq!(v["truncated"], false);
+    }
+}
+
+// ---- M76：身份/提取器/钳制单点测试（T1） ----
+
+#[cfg(test)]
+mod m76_identity_tests {
+    use super::*;
+
+    fn id(user: &str, is_super: bool) -> IdentityPart {
+        IdentityPart(Some(MemIdentity {
+            user: user.into(),
+            is_super,
+        }))
+    }
+
+    /// R-M76-3 语义表全矩阵（15 臂 + 第 16 臂）：三身份（非超管
+    /// sub=alice / 超管 / None=自由）× 五 requested 态（缺省 /
+    /// personal:alice / personal:bob / team:eng / project:x）。
+    #[test]
+    fn resolve_scope_matrix() {
+        const DEFAULT: &str = "personal:default";
+        const EXPLICIT: [&str; 4] = ["personal:alice", "personal:bob", "team:eng", "project:x"];
+
+        // ---- 非超管 alice：恒 personal:alice ----
+        let alice = id("alice", false);
+        // 缺省 → 回填本人库；default 一并不看（非超管会话的 default
+        // 不可信——非 personal 形态亦不回填 default）
+        assert_eq!(
+            resolve_scope(None, DEFAULT, &alice).unwrap(),
+            "personal:alice"
+        );
+        assert_eq!(
+            resolve_scope(None, "team:eng", &alice).unwrap(),
+            "personal:alice",
+            "缺省臂不看 default 值"
+        );
+        // 本人库精确 → 原值放行
+        assert_eq!(
+            resolve_scope(Some("personal:alice".into()), DEFAULT, &alice).unwrap(),
+            "personal:alice"
+        );
+        // 他人 personal / team / project → Err：文案含钳制语义、身份与被拒值
+        for v in EXPLICIT.iter().skip(1) {
+            let err = resolve_scope(Some((*v).to_string()), DEFAULT, &alice).unwrap_err();
+            assert!(err.contains("身份钳制"), "钳制语义文案：{err}");
+            assert!(
+                err.contains("alice") && err.contains(v),
+                "身份与被拒值：{err}"
+            );
+        }
+        // 第 16 臂：本人项目库三段 personal:alice:<proj> → 放行原值
+        // （前缀 personal:{sub}: 是本人库，M32 项目打标同款分段）
+        assert_eq!(
+            resolve_scope(Some("personal:alice:lingtai".into()), DEFAULT, &alice).unwrap(),
+            "personal:alice:lingtai"
+        );
+        // 近名负例：personal:alex 非 alice 库（冒号终结前缀防串）
+        assert!(resolve_scope(Some("personal:alex".into()), DEFAULT, &alice).is_err());
+
+        // ---- 超管：五态全自由（requested.unwrap_or(default)——现状）----
+        let super_user = id("root", true);
+        assert_eq!(resolve_scope(None, DEFAULT, &super_user).unwrap(), DEFAULT);
+        for v in EXPLICIT {
+            assert_eq!(
+                resolve_scope(Some(v.into()), DEFAULT, &super_user).unwrap(),
+                v
+            );
+        }
+
+        // ---- None（R-M76-2 无身份=自由）：五态同超管 ----
+        let free = IdentityPart(None);
+        assert_eq!(resolve_scope(None, DEFAULT, &free).unwrap(), DEFAULT);
+        for v in EXPLICIT {
+            assert_eq!(resolve_scope(Some(v.into()), DEFAULT, &free).unwrap(), v);
+        }
+    }
+
+    /// R-M76-2 容缺提取器——缺席=自由（恒 Ok）的运行时验证：经 duplex
+    /// 双流真分发（与 stdio 同构，无 HTTP 面 → extensions 恒无 Parts）
+    /// 调探针工具，断言提取结果 None（不报错——rmcp 原生 Extension 缺失
+    /// 即 invalid_params 的对照面）。
+    ///
+    /// **在场臂进程内不可构造**（brief 授权按可测性裁定）：
+    /// `RequestContext` 的 peer 字段无公开构造（rmcp `Peer::new` 为
+    /// pub(crate)），带 `http::request::Parts` 的请求上下文只能经 HTTP
+    /// 塔层真请求产生——由 T3 serve e2e 盖（auth_mw 插 MemIdentity →
+    /// 工具层读得 Some）。
+    #[derive(Clone)]
+    struct ProbeServer;
+
+    #[tool_router(router = probe_router)]
+    impl ProbeServer {
+        /// 探针：回显提取到的身份在场性（缺席 → "absent"）。
+        #[tool(name = "probe", description = "identity presence probe")]
+        async fn probe(&self, identity: IdentityPart) -> Result<String, ErrorData> {
+            match identity.0 {
+                Some(m) => Ok(format!("{}:{}", m.user, m.is_super)),
+                None => Ok("absent".to_string()),
+            }
+        }
+    }
+
+    #[tool_handler(router = Self::probe_router())]
+    impl ServerHandler for ProbeServer {
+        fn get_info(&self) -> ServerInfo {
+            ServerInfo {
+                protocol_version: Default::default(),
+                capabilities: ServerCapabilities::builder().enable_tools().build(),
+                server_info: Implementation {
+                    name: "lingtai-identity-probe".into(),
+                    title: None,
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    icons: None,
+                    website_url: None,
+                },
+                instructions: None,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn identity_part_absent_is_none() -> anyhow::Result<()> {
+        use rmcp::ServiceExt;
+        use rmcp::model::CallToolRequestParam;
+
+        let (server_transport, client_transport) = tokio::io::duplex(4096);
+        let server_handle = tokio::spawn(async move {
+            ProbeServer.serve(server_transport).await?.waiting().await?;
+            anyhow::Ok(())
+        });
+        let client = ().serve(client_transport).await?;
+
+        let got = client
+            .call_tool(CallToolRequestParam {
+                name: "probe".into(),
+                arguments: None,
+            })
+            .await?;
+        assert_ne!(got.is_error, Some(true));
+        let text = got
+            .content
+            .first()
+            .and_then(|c| c.raw.as_text())
+            .map(|t| t.text.as_str())
+            .unwrap();
+        assert_eq!(text, "absent", "无 HTTP 面 → 提取恒 Ok(None)=自由");
+
+        client.cancel().await?;
+        server_handle.await??;
+        Ok(())
     }
 }
