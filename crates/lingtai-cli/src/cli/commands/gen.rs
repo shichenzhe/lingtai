@@ -72,8 +72,8 @@ fn default_single_file_out(target: &GenTarget) -> &'static str {
 /// 用户手写内容永不触碰——重跑 = 段内容重同步（clean-then-build 的
 /// 区块版）。
 fn write_claude_md(path: &Path, rendered: &str) -> Result<()> {
-    use crate::cli::commands::install::strip_marker_sections;
-    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    use crate::cli::commands::install::{read_or_empty, strip_marker_sections};
+    let existing = read_or_empty(path)?;
     let base = if existing.contains(MEM_MD_MARKER_START) {
         strip_marker_sections(&existing, MEM_MD_MARKER_START, MEM_MD_MARKER_END, path)?.0
     } else {

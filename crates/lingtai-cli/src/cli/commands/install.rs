@@ -96,7 +96,7 @@ fn toml_escape_basic(s: &str) -> String {
 }
 
 /// 读文本文件；不存在返回空串（其余 IO 错误带路径上下文上抛）。
-fn read_or_empty(path: &Path) -> Result<String> {
+pub(crate) fn read_or_empty(path: &Path) -> Result<String> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
