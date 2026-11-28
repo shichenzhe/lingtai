@@ -482,6 +482,20 @@ pub trait MemoryBackend: Send + Sync {
     async fn get(&self, id: &str) -> anyhow::Result<Option<MemoryDto>>;
     async fn add(&self, req: AddMemoryRequest) -> anyhow::Result<MemoryDto>;
     async fn capture(&self, ev: CaptureEvent) -> anyhow::Result<()>;
+    /// （M76 D 分面，R-M76-5）身份感知 capture：`owner` 为工具层身份
+    /// 钳制产物——`Some(sub)` = 非超管会话身份强制 transcript 归属
+    /// （配置/客户端声明值被覆盖；审计记原值递延 R-M76-7）；`None` =
+    /// 现状缺省。缺省实现弃 owner 回落 [`MemoryBackend::capture`]——
+    /// rest 形态 owner 由 serve 端按呈递 token 解析（客户端不可声明
+    /// 租户，M18 铁则），本面无额外动作；additive 缺省法零破坏既有
+    /// 实现与调用方。
+    async fn capture_with_owner(
+        &self,
+        ev: CaptureEvent,
+        _owner: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.capture(ev).await
+    }
     /// （M31 spec §A4-2；M34 扩 lt:e:；M44 扩 lt:promote:/lt:generalize:）
     /// 回溯记忆 sources 里的两类指针：`lt:t:` transcript 指针（两代指针
     /// 分径在 core/端点单点）与记忆指针族——`lt:e:` 簇指针 / `lt:promote:`
@@ -542,6 +556,7 @@ pub struct MemIdentity {
 ///
 /// 已鉴权形态 auth_mw 401 早退保证 MemIdentity 必在场——「已鉴权但无
 /// 身份」路径不存在，None=自由 仅覆盖合法自由面。
+#[derive(Debug, Clone)]
 pub struct IdentityPart(pub Option<MemIdentity>);
 
 impl<S> FromContextPart<ToolCallContext<'_, S>> for IdentityPart {
@@ -565,7 +580,12 @@ impl<S> FromContextPart<ToolCallContext<'_, S>> for IdentityPart {
 ///
 /// 匹配规则：`== personal:<sub>` 精确，或 `starts_with("personal:<sub>:")`
 /// ——三段 `personal:<sub>:<project>` 是本人项目库（M32 项目打标同款
-/// 分段；冒号终结前缀防近名用户误放，如 alice/alex）。
+/// 分段；冒号终结前缀防近名用户误放，如 alice/alex）。第 17 臂（T1
+/// 审查移交 info 1）：尾星通配——scope 段支持尾星前缀语法（M11
+/// R-M11-2；smoke_stdio 既有 `team:eng*` 用法），`personal:<sub>*` 是
+/// 本人库内前缀搜索，恰一枚尾星结尾且**星前部分**满足本人库匹配规则
+/// → Ok 放行原值（本人子树，语义安全；近名 `personal:ale*` 星前非本人
+/// 库仍拒——通配虽可前缀命中他人库，钳制按星前判定不放松）。
 pub fn resolve_scope(
     requested: Option<String>,
     default_scope: &str,
@@ -579,6 +599,15 @@ pub fn resolve_scope(
             match requested {
                 None => Ok(own),
                 Some(v) if v == own || v.starts_with(&format!("{own}:")) => Ok(v),
+                // 第 17 臂：尾星通配（见函数注）——星前须满足本人库规则
+                Some(v)
+                    if v.ends_with('*') && {
+                        let stem = &v[..v.len() - 1];
+                        stem == own || stem.starts_with(&format!("{own}:"))
+                    } =>
+                {
+                    Ok(v)
+                }
                 Some(v) => Err(format!(
                     "身份钳制：当前身份 {sub} 仅可访问 personal:{sub}，请求的 scope {v} 被拒",
                     sub = m.user
@@ -588,6 +617,37 @@ pub fn resolve_scope(
         // 超管/无身份（R-M76-2 None=自由）：现状自由——requested.or(default)
         _ => Ok(requested.unwrap_or_else(|| default_scope.to_string())),
     }
+}
+
+/// scope 是否本人库（M76 B/C 分面行级门判定）：`personal:<sub>` 精确或
+/// `personal:<sub>:` 前缀——与 [`resolve_scope`] 匹配规则同源（冒号终结
+/// 前缀防 alice/alex 近名误放）。存储行 scope 是落库值不含尾星（星是
+/// 查询段语法，M11），故无第 17 臂。
+fn scope_is_own(scope: &str, user: &str) -> bool {
+    let own = format!("personal:{user}");
+    scope == own || scope.starts_with(&format!("{own}:"))
+}
+
+/// 行级身份钳制（M76）：非超管身份下，按 id 直取类消费面的行 scope 须
+/// 为本人库——mem_get/mem_source 的**持有记忆行**（B/C 分面）、
+/// mem_edit/mem_deprecate/mem_feedback 的**目标行**（A 分面）。越界 →
+/// invalid_params「身份钳制」文案（与 [`resolve_scope`] 同口径——显式
+/// 拒绝防语义欺骗）。team/project 等共享 scope 一并拒：v1 personal
+/// 锁定（R-M76-7——MCP 面 team ACL 递延，共享库读写走 REST 面 M48
+/// reader/writer 门）。超管/无身份 → Ok（现状自由）。
+fn ensure_row_scope(identity: &IdentityPart, id: &str, scope: &str) -> Result<(), ErrorData> {
+    if let Some(m) = identity.0.as_ref().filter(|m| !m.is_super) {
+        if !scope_is_own(scope, &m.user) {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "身份钳制：当前身份 {sub} 仅可访问 personal:{sub}，记忆 {id}（scope {scope}）不在可访问范围",
+                    sub = m.user
+                ),
+                None,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// MCP 工具服务器：把 [`MemoryBackend`] 暴露为八个固定工具（M31 起含
@@ -608,6 +668,24 @@ impl MemServer {
             backend,
             default_scope: default_scope.into(),
         }
+    }
+
+    /// 目标/持有行身份预检（M76 A/B/C 分面共用）：非超管身份下先经
+    /// backend 取行核 scope（[`ensure_row_scope`]）；行不在场 → 直过
+    /// （not-found 语义由 backend 既有契约承担：get → None / 提案 →
+    /// Invalid not found，身份面不重复不泄漏在场性）。超管/无身份零
+    /// 后端调用直过（现状自由零漂移——非超管才有额外回表）。
+    async fn ensure_identity_row(
+        &self,
+        identity: &IdentityPart,
+        id: &str,
+    ) -> Result<(), ErrorData> {
+        if identity.0.as_ref().is_some_and(|m| !m.is_super) {
+            if let Some(row) = self.backend.get(id).await.map_err(err_data)? {
+                ensure_row_scope(identity, id, &row.scope)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -693,7 +771,8 @@ impl MemServer {
     /// 全文检索记忆（BM25 + 中文分词），至多 20 条，可按 type/scope 过滤。
     /// M47 T3 起响应为 `{hits, graph_hits?}` 包络（见 [`MemSearchResponse`]）。
     /// M76 起非超管身份下 scope 被钳制为本人库 `personal:<sub>`（显式
-    /// 越界 → invalid_params，不静默改写）。
+    /// 越界 → invalid_params，不静默改写；尾星 `personal:<sub>*` 本人
+    /// 子树前缀搜索放行——resolve_scope 第 17 臂）。
     #[tool(
         name = "mem_search",
         description = "Full-text search over memories (BM25 + Chinese tokenization). Optional type (episodic|semantic|procedural|feedback|user) and scope filters. Returns {hits: [up to 20 memories], graph_hits?}: graph_hits is an independent entity-graph context block — linearized triples {src_name, predicate, dst_name, source_memory_id, src_status} from the subgraph anchored on entities whose names match query tokens (exact personal scope only; src_status is the source memory's current status — archived/conflict included for your judgment). Present only when the entity graph is enabled and matched; drill into source_memory_id with mem_get/mem_source."
@@ -728,7 +807,9 @@ impl MemServer {
     /// 按 id 读取单条记忆；未命中返回 null。M31 起响应附 `sources_readable`
     /// （存在可下钻指针 → true——`lt:t:` transcript 与记忆指针族
     /// `lt:e:`/`lt:promote:`/`lt:generalize:` 任一，M34 两类 R-M34-5、
-    /// M44 起三前缀族；配 mem_source 回溯，additive）。
+    /// M44 起三前缀族；配 mem_source 回溯，additive）。M76（B 分面）起
+    /// 非超管身份下行 scope 非本人库 → invalid_params「身份钳制」（direct
+    /// 面 get 原无行级门——rest 面由 serve reader ACL 承担）。
     #[tool(
         name = "mem_get",
         description = "Get a memory by id. Returns null when not found. The response carries sources_readable: true when the memory has drill-down pointers (`lt:t:` transcript pointers, or memory pointers — `lt:e:` cluster entries, `lt:promote:` promotion originals, `lt:generalize:` generalization originals) — trace them with mem_source."
@@ -736,8 +817,16 @@ impl MemServer {
     async fn mem_get(
         &self,
         params: Parameters<MemGetParams>,
+        identity: IdentityPart,
     ) -> Result<Json<Option<MemGetResponse>>, ErrorData> {
         let got = self.backend.get(&params.0.id).await.map_err(err_data)?;
+        // M76（B 分面核实处置）：direct 面 get 无行级门（rest 面由 serve
+        // reader ACL 承担）——工具层补钳制：非超管 + 行 scope 非本人库 →
+        // invalid_params；行不在场 → Ok(None) 现状（身份门不改变 not-found
+        // 契约、不泄漏在场性）。
+        if let Some(memory) = &got {
+            ensure_row_scope(&identity, &params.0.id, &memory.scope)?;
+        }
         Ok(Json(got.map(|memory| MemGetResponse {
             sources_readable: has_drilldown_pointer(&memory.sources),
             memory,
@@ -749,7 +838,9 @@ impl MemServer {
     /// 指针 / `lt:promote:` L1 晋升件→个人库原件 / `lt:generalize:` L2
     /// 泛化件→项目库原件——R-M44-8）关联记忆概要（archived 原件亦可
     /// 下钻，不递归）；changed/missing 附防误读 note；单指针回溯基础设施
-    /// 失败（M41 起）折 kind=error entry 不炸聚合。
+    /// 失败（M41 起）折 kind=error entry 不炸聚合。M76（C 分面）起非超管
+    /// 身份下持有记忆行/记忆指针族条目非本人库 → invalid_params「身份
+    /// 钳制」。
     #[tool(
         name = "mem_source",
         description = "Trace a memory's source pointers. Two pointer kinds: `lt:t:` transcript pointers resolve to source transcript text (both pointer generations); `lt:e:` cluster pointers — and `lt:promote:`/`lt:generalize:` promotion pointers (M44: promoted project/team rows trace back to their personal/project originals) — resolve to the linked memory rows (for `lt:e:` upgrade archives originals in the same round; `lt:promote:`/`lt:generalize:` originals are never modified — promote copies, never moves) as summaries {id, type, title?, status, excerpt (first 200 chars)} you can drill into with mem_get/mem_source. Input is a memory id. Returns {memory: {id, title?, type, scope}, sources: [{kind, pointer, ...}]}. kind=transcript entries carry {status: exact = verbatim original | changed = hash mismatch, current row returned (see note) | missing = no row behind the pointer (see note; not an error), content?, truncated, pointer_hash?, note?}; kind=memory entries carry {id, type, title?, status = the row status (pending|active|conflict|archived) or missing (no row; see note), excerpt}; kind=error entries carry {error} — that pointer's trace failed at the infrastructure level (transport / 5xx / decode drift) and is isolated per pointer; other entries are unaffected. Returns null when the memory id is not found."
@@ -757,15 +848,47 @@ impl MemServer {
     async fn mem_source(
         &self,
         params: Parameters<MemSourceParams>,
+        identity: IdentityPart,
     ) -> Result<Json<Option<MemorySourceResponse>>, ErrorData> {
-        self.backend
+        // M76（C 分面核实处置）：`lt:t:` 指针 owner 门**已在**——direct 面
+        // 解析 owner 取自持有记忆行 scope（owner_of_scope），resolve_pointer
+        // 按 owner 域取行 + 行级门（row.owner != owner → missing 同文案，
+        // 不区分不泄漏）；rest 面 T2 端点 404 口径同构——跨租户原文直读
+        // 本就不开放。缺的是**持有记忆行**的门（direct 面与 B 分面同缺口）
+        // ——先钳制持有行（非本人库 → invalid_params）；持有行为本人库
+        // 则指针解析 owner 恒为本人 sub，lt:t: 指针族随持有行收口。
+        self.ensure_identity_row(&identity, &params.0.id).await?;
+        let resp = self
+            .backend
             .source(&params.0.id)
             .await
             .map(Json)
-            .map_err(err_data)
+            .map_err(err_data)?;
+        // 记忆指针族（lt:e:/lt:promote:/lt:generalize:/lt:edit:/
+        // lt:deprecate:）聚合条目按 id 回表在 direct 面无身份门——非超管
+        // 逐条核行 scope（防 mem_add sources 手工植入他人指针后经聚合
+        // 下钻泄漏；rest 面由 serve reader ACL 403 硬 Err 同构）。超管/
+        // 无身份零额外回表（现状零漂移）。
+        if identity.0.as_ref().is_some_and(|m| !m.is_super) {
+            if let Some(r) = resp.0.as_ref() {
+                for e in &r.sources {
+                    if e.kind != "memory" {
+                        continue;
+                    }
+                    if let Some(tid) = e.id.as_deref() {
+                        if let Some(row) = self.backend.get(tid).await.map_err(err_data)? {
+                            ensure_row_scope(&identity, tid, &row.scope)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(resp)
     }
 
     /// 新增记忆：status=pending、confidence=0.5；scope 缺省用服务器默认 scope。
+    /// M76（A 分面）起非超管身份下 scope 被 [`resolve_scope`] 单点钳制
+    /// （缺省回填 `personal:<sub>`、显式越界 invalid_params——不静默改写）。
     #[tool(
         name = "mem_add",
         description = "Add a memory. type is one of episodic|semantic|procedural|feedback|user; semantic/procedural bodies need >=10 chars. Returns the created memory (status=pending)."
@@ -773,13 +896,21 @@ impl MemServer {
     async fn mem_add(
         &self,
         params: Parameters<MemAddParams>,
+        identity: IdentityPart,
     ) -> Result<Json<MemoryDto>, ErrorData> {
         let p = params.0;
+        // M76（A 分面）：scope 回填语义（None=default）——resolve_scope
+        // 全臂单点收口：非超管缺省回填 personal:<sub>（default 一并不看
+        // ——非超管会话的 default 不可信）、显式越界 invalid_params、
+        // 尾星本人子树放行（第 17 臂）；超管/None 臂 = requested.
+        // unwrap_or(default) 与现状回填逐字节等价（零漂移）。
+        let scope = resolve_scope(p.scope, &self.default_scope, &identity)
+            .map_err(|msg| ErrorData::invalid_params(msg, None))?;
         let req = AddMemoryRequest {
             type_: p.r#type,
             body: p.body,
             title: p.title,
-            scope: p.scope.or_else(|| Some(self.default_scope.clone())),
+            scope: Some(scope),
             tags: p.tags.unwrap_or_default(),
             sources: p.sources.unwrap_or_default(),
         };
@@ -787,6 +918,9 @@ impl MemServer {
     }
 
     /// 提案编辑（M51）：产 pending 提案行，目标不动；人批后生效。
+    /// M76（A 分面）起非超管身份下目标行 scope 非本人库 → invalid_params
+    /// 「身份钳制」（direct 面提案门是配置 owner 自查——会话身份门在此
+    /// 补位；actor 身份联动细化递延 R-M76-7）。
     #[tool(
         name = "mem_edit",
         description = "Propose an edit to an existing memory (gated: the memory is NOT modified until a human reviewer approves). Provide at least one of body/title/tags/confidence — they replace the memory's current values, omitted fields stay. Returns the created proposal (status=pending) linked to the target via an `lt:edit:` source pointer; trace with mem_source. Do not propose on pending/archived/conflict memories or on other proposals."
@@ -794,6 +928,7 @@ impl MemServer {
     async fn mem_edit(
         &self,
         params: Parameters<MemEditParams>,
+        identity: IdentityPart,
     ) -> Result<Json<MemoryDto>, ErrorData> {
         let p = params.0;
         if p.body.is_none() && p.title.is_none() && p.tags.is_none() && p.confidence.is_none() {
@@ -802,6 +937,9 @@ impl MemServer {
                 None,
             ));
         }
+        // M76（A 分面）：提案无 scope 参数——钳制落目标行（非超管 + 目标
+        // 非本人库 → invalid_params；入参校验先于身份门，畸形输入零回表）。
+        self.ensure_identity_row(&identity, &p.id).await?;
         self.backend
             .propose_edit(
                 &p.id,
@@ -818,6 +956,7 @@ impl MemServer {
     }
 
     /// 提案废弃（M51）：产 pending 提案行；人批后目标置 conflict 软失效。
+    /// M76（A 分面）目标行钳制同 mem_edit。
     #[tool(
         name = "mem_deprecate",
         description = "Propose deprecating an existing memory as outdated/wrong (gated: takes effect only after human approval; the memory then becomes conflict — excluded from search but traceable). reason is required and becomes the proposal text a human reads. Returns the created proposal (status=pending) linked via an `lt:deprecate:` source pointer."
@@ -825,8 +964,11 @@ impl MemServer {
     async fn mem_deprecate(
         &self,
         params: Parameters<MemDeprecateParams>,
+        identity: IdentityPart,
     ) -> Result<Json<MemoryDto>, ErrorData> {
         let p = params.0;
+        // M76（A 分面）：目标行身份钳制（同 mem_edit）。
+        self.ensure_identity_row(&identity, &p.id).await?;
         self.backend
             .propose_deprecate(&p.id, &p.reason)
             .await
@@ -835,6 +977,7 @@ impl MemServer {
     }
 
     /// 反馈检索信号（M52）：adopted=该命中被采纳/rejected=无用。
+    /// M76（A 分面）目标行钳制同 mem_edit（同照 owner 门防跨库探测）。
     #[tool(
         name = "mem_feedback",
         description = "Report whether a memory hit was useful for your task: signal \"adopted\" (you used/trusted it) or \"rejected\" (it was useless or wrong). Pass the original query when available — it powers retrieval-quality analytics. Input is the memory id from mem_search/mem_get. Returns \"ok\"."
@@ -842,8 +985,11 @@ impl MemServer {
     async fn mem_feedback(
         &self,
         params: Parameters<MemFeedbackParams>,
+        identity: IdentityPart,
     ) -> Result<String, ErrorData> {
         let p = params.0;
+        // M76（A 分面）：目标行身份钳制（同 mem_edit）。
+        self.ensure_identity_row(&identity, &p.memory_id).await?;
         self.backend
             .feedback(&p.memory_id, &p.signal, p.query.as_deref())
             .await
@@ -852,18 +998,31 @@ impl MemServer {
     }
 
     /// 采集事件；kind="transcript" 时 payload 须含 machine/project/session_id/agent/content。
+    /// M76（D 分面，R-M76-5）起非超管身份下 transcript owner 强制 `sub`
+    /// （配置/客户端声明值被覆盖；审计记原值递延 R-M76-7）。
     #[tool(
         name = "mem_capture",
         description = "Capture an event or transcript. kind=\"transcript\" requires payload {machine, project, session_id, agent, content}; any other kind stores payload as an event. Returns \"ok\"."
     )]
-    async fn mem_capture(&self, params: Parameters<MemCaptureParams>) -> Result<String, ErrorData> {
+    async fn mem_capture(
+        &self,
+        params: Parameters<MemCaptureParams>,
+        identity: IdentityPart,
+    ) -> Result<String, ErrorData> {
         let p = params.0;
         let ev = CaptureEvent {
             kind: p.kind,
             payload: p.payload.unwrap_or(serde_json::Value::Null),
         };
+        // M76（D 分面）：非超管 → owner 强制会话身份 sub；超管/无身份 →
+        // None（现状：direct 面配置 owner / rest 面 serve 端 token 解析）
+        let forced = identity
+            .0
+            .as_ref()
+            .filter(|m| !m.is_super)
+            .map(|m| m.user.clone());
         self.backend
-            .capture(ev)
+            .capture_with_owner(ev, forced.as_deref())
             .await
             .map(|_| "ok".to_string())
             .map_err(err_data)
@@ -1159,6 +1318,50 @@ mod m76_identity_tests {
         }
     }
 
+    /// 第 17 臂（T1 审查移交 info 1）：尾星通配——scope 段实际支持尾星
+    /// 前缀语法（M11 R-M11-2；smoke_stdio 既有 `team:eng*` 用法），
+    /// `personal:{sub}*` 是本人库内前缀搜索。恰一枚尾星结尾且**星前
+    /// 部分**满足本人库匹配规则 → 放行原值（本人子树，语义安全）；近名
+    /// 负例 `personal:ale*`（星前非本人库）仍拒——通配虽可前缀命中他人
+    /// 库，钳制按星前判定不放松。超管/None 星形原样自由（现状透传）。
+    #[test]
+    fn resolve_scope_tail_star_arm() {
+        const DEFAULT: &str = "personal:default";
+        let alice = id("alice", false);
+        // 放行：本人库尾星 / 本人项目库尾星 / 本人项目子树尾星
+        //（`personal:alice:*` 星前=personal:alice: 是本人项目前缀）
+        for ok in [
+            "personal:alice*",
+            "personal:alice:lingtai*",
+            "personal:alice:*",
+        ] {
+            assert_eq!(
+                resolve_scope(Some(ok.into()), DEFAULT, &alice).unwrap(),
+                ok,
+                "{ok} 星前=本人前缀 → 原值放行"
+            );
+        }
+        // 近名负例：星前 personal:ale 非本人库
+        let err = resolve_scope(Some("personal:ale*".into()), DEFAULT, &alice).unwrap_err();
+        assert!(err.contains("身份钳制"), "近名尾星须拒：{err}");
+        // 其余拒形：team 星 / 纯星 / 双星（星前含星非本人前缀）/ 中置星
+        for v in ["team:eng*", "*", "personal:alice**", "personal:ali*ce"] {
+            assert!(
+                resolve_scope(Some(v.into()), DEFAULT, &alice).is_err(),
+                "{v} 须拒"
+            );
+        }
+        // 超管/None：星形原样自由（现状透传）
+        assert_eq!(
+            resolve_scope(Some("team:eng*".into()), DEFAULT, &id("root", true)).unwrap(),
+            "team:eng*"
+        );
+        assert_eq!(
+            resolve_scope(Some("personal:bob*".into()), DEFAULT, &IdentityPart(None)).unwrap(),
+            "personal:bob*"
+        );
+    }
+
     /// R-M76-2 容缺提取器——缺席=自由（恒 Ok）的运行时验证：经 duplex
     /// 双流真分发（与 stdio 同构，无 HTTP 面 → extensions 恒无 Parts）
     /// 调探针工具，断言提取结果 None（不报错——rmcp 原生 Extension 缺失
@@ -1232,5 +1435,480 @@ mod m76_identity_tests {
         client.cancel().await?;
         server_handle.await??;
         Ok(())
+    }
+}
+
+// ---- M76 T2：八工具身份接线 direct 集成钳制矩阵 ----
+
+/// direct 集成钳制矩阵（brief 法 2）：MemServer + DirectBackend（真实
+/// sqlite 底账）**直调工具方法消费面**（`Parameters` + `IdentityPart`
+/// 手工构造——测「工具签名 → 钳制 → backend → 底账行」完整消费链）。
+/// 法 1（duplex 真分发 + extensions 预插 MemIdentity）不可行系 T1 定案：
+/// `RequestContext` 构造依赖 rmcp `Peer::new`（pub(crate)），带 Parts 的
+/// 请求上下文只能经 HTTP 塔层真请求产生——在场臂真分发由 T3 serve e2e
+/// 盖（auth_mw 插 MemIdentity → /mcp 直连）；缺席臂真分发已由 T1
+/// `identity_part_absent_is_none` + smoke_stdio 三件套盖。矩阵每工具
+/// 至少钳制（非超管越界 → invalid_params「身份钳制」）+ 自由（超管/
+/// 无身份 → 现状行为）两臂。
+#[cfg(test)]
+mod m76_direct_clamp_tests {
+    use super::*;
+    use crate::direct::DirectBackend;
+    use lingtai_core::Lingtai;
+    use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
+    use rmcp::model::ErrorCode;
+    use std::sync::Arc;
+
+    fn id(user: &str, is_super: bool) -> IdentityPart {
+        IdentityPart(Some(MemIdentity {
+            user: user.into(),
+            is_super,
+        }))
+    }
+
+    /// 装配（缺省形态）：MemServer + DirectBackend（default_scope 与配置
+    /// owner 均 "default"——serve 未配 `[dream] default_user` 的部署恒等
+    /// 形态）。TempDir 随元组返回保活（底账库文件的生存期锚）。
+    async fn server() -> (MemServer, Arc<Lingtai>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        let srv = MemServer::new(
+            Arc::new(DirectBackend::with_defaults(lt.clone())),
+            "personal:default",
+        );
+        (srv, lt, dir)
+    }
+
+    /// 底账直造 active 行（种子不经被测工具面——矩阵的被测对象是工具层
+    /// 钳制，种子走 `lt.add` 单一路径）。
+    async fn seed(lt: &Lingtai, scope: &str, body: &str, sources: Vec<String>) -> Memory {
+        lt.add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: scope.to_string(),
+            title: None,
+            body: body.to_string(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources,
+        })
+        .await
+        .unwrap()
+    }
+
+    fn add_params(scope: Option<&str>) -> Parameters<MemAddParams> {
+        Parameters(MemAddParams {
+            r#type: "episodic".into(),
+            body: "钳制矩阵写入的正文样本。".into(),
+            title: None,
+            scope: scope.map(Into::into),
+            tags: None,
+            sources: None,
+        })
+    }
+
+    /// 越界拒绝断言共用：invalid_params + 「身份钳制」文案（不静默改写）。
+    /// Ok 型走 `.err()`（免 Debug 约束——rmcp::Json 无 Debug 实现）。
+    fn assert_clamped<T>(res: Result<T, ErrorData>, ctx: &str) {
+        let err = res
+            .err()
+            .unwrap_or_else(|| panic!("{ctx} 须被身份钳制拒绝"));
+        assert_eq!(
+            err.code,
+            ErrorCode::INVALID_PARAMS,
+            "{ctx} 须 invalid_params"
+        );
+        assert!(
+            err.message.contains("身份钳制"),
+            "{ctx} 文案：{}",
+            err.message
+        );
+    }
+
+    /// 矩阵 1（A 分面）：mem_add 非超管显式越界 → invalid_params；缺省
+    /// → 回填本人库 `personal:<sub>`（default 不回填——非超管会话的
+    /// default 不可信）；底账行 scope 落本人库。
+    #[tokio::test]
+    async fn mem_add_identity_clamps_scope() {
+        let (srv, lt, _dir) = server().await;
+        let bob = id("bob", false);
+        // 显式越界：team / 他人 personal 两形
+        assert_clamped(
+            srv.mem_add(add_params(Some("team:x")), bob.clone()).await,
+            "team scope",
+        );
+        assert_clamped(
+            srv.mem_add(add_params(Some("personal:alice")), bob.clone())
+                .await,
+            "他人 personal scope",
+        );
+        // 缺省 → 回填 personal:bob（default_scope=personal:default 不回填）
+        let dto = srv.mem_add(add_params(None), bob).await.unwrap().0;
+        assert_eq!(dto.scope, "personal:bob");
+        let row = lt.get(&dto.id).await.unwrap().expect("mem_add 落行");
+        assert_eq!(row.scope, "personal:bob", "底账行 scope 落本人库");
+    }
+
+    /// 矩阵 8：mem_search 钳制接线（含第 17 臂尾星）——非超管缺省回填
+    /// `personal:<sub>` 精确过滤；尾星 `personal:<sub>*` 放行（本人子树
+    /// 前缀搜索命中本人+本人项目库）；近名尾星/显式 team → invalid_params。
+    #[tokio::test]
+    async fn mem_search_clamp_and_tail_star_wiring() {
+        let (srv, lt, _dir) = server().await;
+        seed(&lt, "personal:bob", "clampstar 本人库样本", vec![]).await;
+        seed(&lt, "personal:bob:proj", "clampstar 本人项目库样本", vec![]).await;
+        seed(&lt, "personal:alice", "clampstar 他人库样本", vec![]).await;
+        let bob = id("bob", false);
+        let search = |scope: Option<&str>| {
+            Parameters(MemSearchParams {
+                query: "clampstar".into(),
+                type_: None,
+                scope: scope.map(Into::into),
+            })
+        };
+        // 缺省 → personal:bob 精确（项目库不计——缺省回填语义）
+        let out = srv.mem_search(search(None), bob.clone()).await.unwrap().0;
+        assert_eq!(out.hits.len(), 1, "缺省回填 personal:bob 精确过滤");
+        // 尾星（第 17 臂）→ 本人子树前缀（本人 + 本人项目库）
+        let out = srv
+            .mem_search(search(Some("personal:bob*")), bob.clone())
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(out.hits.len(), 2, "尾星前缀命中本人两库");
+        // 近名尾星 / 显式 team → invalid_params
+        assert_clamped(
+            srv.mem_search(search(Some("personal:bo*")), bob.clone())
+                .await,
+            "近名尾星",
+        );
+        assert_clamped(
+            srv.mem_search(search(Some("team:x")), bob).await,
+            "team scope",
+        );
+    }
+
+    /// 矩阵 2（D 分面，R-M76-5）：mem_capture 非超管身份 → transcripts
+    /// owner 强制 sub（配置 owner 被覆盖）；无身份 → 配置 owner（现状零
+    /// 漂移锚）；超管 → 配置 owner 原样。
+    #[tokio::test]
+    async fn mem_capture_owner_forced_to_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        // 配置 owner=alice（M41 trusted-operator）——非超管会话身份覆盖之
+        let srv = MemServer::new(
+            Arc::new(DirectBackend::new(lt.clone(), "personal:default", "alice")),
+            "personal:default",
+        );
+        let tr = |sid: &str| {
+            Parameters(MemCaptureParams {
+                kind: "transcript".into(),
+                payload: Some(serde_json::json!({
+                    "machine": "mac-1", "project": "p", "session_id": sid,
+                    "agent": "claude", "content": "钳制矩阵采集正文"
+                })),
+            })
+        };
+        // 非超管 bob → 行 owner=bob（不落配置 owner alice 名下）
+        srv.mem_capture(tr("s-1"), id("bob", false)).await.unwrap();
+        assert!(
+            lt.store
+                .latest_transcript_for("bob", "mac-1", "s-1")
+                .await
+                .unwrap()
+                .is_some(),
+            "owner 强制为会话身份 bob"
+        );
+        assert!(
+            lt.store
+                .latest_transcript_for("alice", "mac-1", "s-1")
+                .await
+                .unwrap()
+                .is_none(),
+            "不落配置 owner alice 名下"
+        );
+        // 无身份 → 配置 owner alice（现状零漂移锚）
+        srv.mem_capture(tr("s-2"), IdentityPart(None))
+            .await
+            .unwrap();
+        assert!(
+            lt.store
+                .latest_transcript_for("alice", "mac-1", "s-2")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // 超管 → 配置 owner 原样（自由）
+        srv.mem_capture(tr("s-3"), id("root", true)).await.unwrap();
+        assert!(
+            lt.store
+                .latest_transcript_for("alice", "mac-1", "s-3")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// 矩阵 3+4（B/C 分面）：mem_get/mem_source 非超管取他人记忆 → 拒
+    /// （direct 面 get/source 原无持有行门——B 核实结论：门缺，工具层补；
+    /// C 核实结论：lt:t: 指针 owner 门已在〔解析 owner 取自持有行 scope +
+    /// 行级门 missing 同文案〕，缺的是持有行门，随本钳制收口）。行不在场
+    /// → mem_get Ok(None) 现状（不泄漏在场性）；本人行正常读/聚合。
+    #[tokio::test]
+    async fn mem_get_and_source_cross_owner_denied() {
+        let (srv, lt, _dir) = server().await;
+        let alice_mem = seed(&lt, "personal:alice", "alice 的记忆原文。", vec![]).await;
+        // 本人行带两类指针：lt:t:（本人域解析）+ 无行残指针
+        let mine = seed(
+            &lt,
+            "personal:bob",
+            "bob 的记忆原文。",
+            vec!["lt:t:mac-1:s-1:0123456789abcdef".into()],
+        )
+        .await;
+        let bob = id("bob", false);
+
+        // B 分面：他人行 → 拒；不存在 id → Ok(None)（not-found 契约不变）
+        assert_clamped(
+            srv.mem_get(
+                Parameters(MemGetParams {
+                    id: alice_mem.id.clone(),
+                }),
+                bob.clone(),
+            )
+            .await,
+            "mem_get 他人行",
+        );
+        assert!(
+            srv.mem_get(
+                Parameters(MemGetParams {
+                    id: "01NOPE".into()
+                }),
+                bob.clone()
+            )
+            .await
+            .unwrap()
+            .0
+            .is_none(),
+            "not-found → null 现状"
+        );
+        // 本人行 → 正常读
+        let got = srv
+            .mem_get(
+                Parameters(MemGetParams {
+                    id: mine.id.clone(),
+                }),
+                bob.clone(),
+            )
+            .await
+            .unwrap()
+            .0
+            .expect("本人行可读");
+        assert_eq!(got.memory.scope, "personal:bob");
+
+        // C 分面：他人持有行 → 拒（放行即以持有行 scope 反解 owner=alice
+        // 域解析 lt:t: 原文——跨租户直读）
+        assert_clamped(
+            srv.mem_source(
+                Parameters(MemSourceParams {
+                    id: alice_mem.id.clone(),
+                }),
+                bob.clone(),
+            )
+            .await,
+            "mem_source 他人持有行",
+        );
+        // 本人持有行 → 聚合正常：lt:t: 指针按 owner=bob 域解析（会话无行
+        // → missing entry——指针门语义现状，不因身份接线漂移）
+        let r = srv
+            .mem_source(
+                Parameters(MemSourceParams {
+                    id: mine.id.clone(),
+                }),
+                bob.clone(),
+            )
+            .await
+            .unwrap()
+            .0
+            .expect("本人行聚合");
+        assert_eq!(r.sources.len(), 1);
+        assert_eq!(r.sources[0].status, "missing", "本人域指针解析现状语义");
+
+        // 记忆指针族防植入：本人行 sources 手工带 lt:e:<他人行 id> →
+        // 聚合下钻核行拒（direct 面按 id 回表原无身份门——rest 面由 serve
+        // reader ACL 403 硬 Err 同构）
+        let crafted = seed(
+            &lt,
+            "personal:bob",
+            "植入指针的记忆。",
+            vec![format!("lt:e:{}", alice_mem.id)],
+        )
+        .await;
+        assert_clamped(
+            srv.mem_source(Parameters(MemSourceParams { id: crafted.id }), bob)
+                .await,
+            "lt:e: 植入他人指针",
+        );
+    }
+
+    /// 矩阵 5（对照臂）：超管身份 → 现状自由——mem_add 任意 scope 原样
+    /// 落、缺省回填 default、mem_get/mem_source 他人行自由读。
+    #[tokio::test]
+    async fn super_identity_free_path() {
+        let (srv, lt, _dir) = server().await;
+        let root = id("root", true);
+        let dto = srv
+            .mem_add(add_params(Some("team:eng")), root.clone())
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(dto.scope, "team:eng", "超管显式 scope 原样落");
+        let dto = srv.mem_add(add_params(None), root.clone()).await.unwrap().0;
+        assert_eq!(
+            dto.scope, "personal:default",
+            "超管缺省回填 default（现状）"
+        );
+        let alice_mem = seed(&lt, "personal:alice", "alice 的记忆原文。", vec![]).await;
+        assert!(
+            srv.mem_get(
+                Parameters(MemGetParams {
+                    id: alice_mem.id.clone()
+                }),
+                root.clone()
+            )
+            .await
+            .unwrap()
+            .0
+            .is_some(),
+            "超管 mem_get 他人行自由"
+        );
+        assert!(
+            srv.mem_source(Parameters(MemSourceParams { id: alice_mem.id }), root)
+                .await
+                .unwrap()
+                .0
+                .is_some(),
+            "超管 mem_source 他人行自由"
+        );
+    }
+
+    /// 矩阵 6（零漂移锚）：IdentityPart(None) → 现状——mem_add 任意 scope
+    /// 自由声明、缺省回填 default、mem_get 任意 id 自由（无鉴权/direct
+    /// 单测形态全走本臂，R-M76-6）。
+    #[tokio::test]
+    async fn no_identity_free_zero_drift() {
+        let (srv, _lt, _dir) = server().await;
+        let free = IdentityPart(None);
+        let dto = srv
+            .mem_add(add_params(Some("team:x")), free.clone())
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(dto.scope, "team:x", "无身份显式 scope 自由（现状）");
+        let dto = srv.mem_add(add_params(None), free.clone()).await.unwrap().0;
+        assert_eq!(
+            dto.scope, "personal:default",
+            "无身份缺省回填 default（现状）"
+        );
+        assert!(
+            srv.mem_get(Parameters(MemGetParams { id: dto.id }), free)
+                .await
+                .unwrap()
+                .0
+                .is_some(),
+            "无身份 mem_get 自由"
+        );
+    }
+
+    /// 矩阵 7（A 分面目标行钳制）：mem_edit/mem_deprecate/mem_feedback
+    /// 三工具非超管 + 他人目标行 → invalid_params「身份钳制」；本人目标
+    /// 行 → 提案落行/反馈落 events 正常（配置 owner 对齐会话身份的部署
+    /// 形态——direct 面 ensure_operator_scope 是配置 owner 自查，与身份
+    /// 门正交；超管/None 对配置 owner 域行为不变，既有 tests/direct.rs
+    /// M51 组照绿承担）。
+    #[tokio::test]
+    async fn propose_and_feedback_target_clamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        // 配置 owner=bob（对齐会话身份——本人目标行的正臂走通两道门）
+        let srv = MemServer::new(
+            Arc::new(DirectBackend::new(lt.clone(), "personal:default", "bob")),
+            "personal:default",
+        );
+        let alice_mem = seed(&lt, "personal:alice", "alice 目标行。", vec![]).await;
+        let mine = seed(&lt, "personal:bob", "bob 目标行。", vec![]).await;
+        let bob = id("bob", false);
+
+        // 三工具各一臂：他人目标 → 拒
+        assert_clamped(
+            srv.mem_edit(
+                Parameters(MemEditParams {
+                    id: alice_mem.id.clone(),
+                    body: Some("越权修正。".into()),
+                    title: None,
+                    tags: None,
+                    confidence: None,
+                }),
+                bob.clone(),
+            )
+            .await,
+            "mem_edit 他人目标",
+        );
+        assert_clamped(
+            srv.mem_deprecate(
+                Parameters(MemDeprecateParams {
+                    id: alice_mem.id.clone(),
+                    reason: "越权废弃。".into(),
+                }),
+                bob.clone(),
+            )
+            .await,
+            "mem_deprecate 他人目标",
+        );
+        assert_clamped(
+            srv.mem_feedback(
+                Parameters(MemFeedbackParams {
+                    memory_id: alice_mem.id.clone(),
+                    signal: "adopted".into(),
+                    query: None,
+                }),
+                bob.clone(),
+            )
+            .await,
+            "mem_feedback 他人目标",
+        );
+
+        // 正臂：本人目标 → 提案 pending + lt:edit: 指针；反馈落 events
+        let prop = srv
+            .mem_edit(
+                Parameters(MemEditParams {
+                    id: mine.id.clone(),
+                    body: Some("本人修正正文。".into()),
+                    title: None,
+                    tags: None,
+                    confidence: None,
+                }),
+                bob.clone(),
+            )
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(prop.status, "pending");
+        assert_eq!(prop.sources, vec![format!("lt:edit:{}", mine.id)]);
+        srv.mem_feedback(
+            Parameters(MemFeedbackParams {
+                memory_id: mine.id.clone(),
+                signal: "adopted".into(),
+                query: Some("钳制矩阵查询".into()),
+            }),
+            bob,
+        )
+        .await
+        .unwrap();
+        let events = lt.store.list_recent_events(10).await.unwrap();
+        assert!(
+            events.iter().any(|e| e.1 == "memory.feedback"),
+            "反馈信号落 events：{events:?}"
+        );
     }
 }
