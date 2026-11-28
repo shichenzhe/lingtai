@@ -524,6 +524,41 @@ pub trait MemoryBackend: Send + Sync {
         signal: &str,
         query: Option<&str>,
     ) -> anyhow::Result<()>;
+    /// （M78 R-M78-1）身份感知 edit 提案：`operator = Some(会话用户名)`
+    /// = 非超管会话身份（M51 owner 自查门按会话身份判——本人库可用，
+    /// F-1 缺口闭合）；`None` = 配置 owner 现状。缺省实现弃 operator
+    /// 委托既有 [`MemoryBackend::propose_edit`]——RestBackend 零改动
+    /// 零漂移（T2 `capture_with_owner` 同款先例；rest 面治理由 serve
+    /// 端 reader/writer ACL 承担，本面无额外动作）。
+    async fn propose_edit_as(
+        &self,
+        target_id: &str,
+        patch: ProposalPatch,
+        _operator: Option<&str>,
+    ) -> anyhow::Result<MemoryDto> {
+        self.propose_edit(target_id, patch).await
+    }
+    /// （M78 R-M78-1）身份感知 deprecate 提案：缺省弃 operator 委托
+    /// [`MemoryBackend::propose_deprecate`]——RestBackend 零改动零漂移。
+    async fn propose_deprecate_as(
+        &self,
+        target_id: &str,
+        reason: &str,
+        _operator: Option<&str>,
+    ) -> anyhow::Result<MemoryDto> {
+        self.propose_deprecate(target_id, reason).await
+    }
+    /// （M78 R-M78-1）身份感知检索反馈：缺省弃 operator 委托
+    /// [`MemoryBackend::feedback`]——RestBackend 零改动零漂移。
+    async fn feedback_as(
+        &self,
+        memory_id: &str,
+        signal: &str,
+        query: Option<&str>,
+        _operator: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.feedback(memory_id, signal, query).await
+    }
 }
 
 /// anyhow 错误 → MCP 错误：core 的校验错误（CoreError::Invalid）映射为 invalid_params
@@ -935,8 +970,9 @@ impl MemServer {
 
     /// 提案编辑（M51）：产 pending 提案行，目标不动；人批后生效。
     /// M76（A 分面）起非超管身份下目标行 scope 非本人库 → invalid_params
-    /// 「身份钳制」（direct 面提案门是配置 owner 自查——会话身份门在此
-    /// 补位；actor 身份联动细化递延 R-M76-7）。
+    /// 「身份钳制」；M78 起身后 M51 配置 owner 自查门身份感知——非超管
+    /// 按会话身份判 owner 域，本人库目标行可用（default_user 未与账号
+    /// 对齐不再阻断；actor 恒 "agent"，身份联动递延 R-M76-7）。
     #[tool(
         name = "mem_edit",
         description = "Propose an edit to an existing memory (gated: the memory is NOT modified until a human reviewer approves). Provide at least one of body/title/tags/confidence — they replace the memory's current values, omitted fields stay. Returns the created proposal (status=pending) linked to the target via an `lt:edit:` source pointer; trace with mem_source. Do not propose on pending/archived/conflict memories or on other proposals."
@@ -956,8 +992,17 @@ impl MemServer {
         // M76（A 分面）：提案无 scope 参数——钳制落目标行（非超管 + 目标
         // 非本人库 → invalid_params；入参校验先于身份门，畸形输入零回表）。
         self.ensure_identity_row(&identity, &p.id).await?;
+        // M78（R-M78-3）：非超管身份 → operator=会话用户名（身份感知
+        // operator 门——DirectBackend 覆写按会话身份判 owner 域，本人库
+        // 提案可用，F-1 缺口闭合）；超管/None → None（配置 owner 现状）。
+        // actor 仍恒 "agent"（身份联动递延 R-M76-7）。
+        let operator = identity
+            .0
+            .as_ref()
+            .filter(|m| !m.is_super)
+            .map(|m| m.user.as_str());
         self.backend
-            .propose_edit(
+            .propose_edit_as(
                 &p.id,
                 ProposalPatch {
                     title: p.title,
@@ -965,6 +1010,7 @@ impl MemServer {
                     tags: p.tags,
                     confidence: p.confidence,
                 },
+                operator,
             )
             .await
             .map(Json)
@@ -972,7 +1018,8 @@ impl MemServer {
     }
 
     /// 提案废弃（M51）：产 pending 提案行；人批后目标置 conflict 软失效。
-    /// M76（A 分面）目标行钳制同 mem_edit。
+    /// M76（A 分面）目标行钳制同 mem_edit；M78 operator 门身份感知同
+    /// mem_edit（非超管本人库可用）。
     #[tool(
         name = "mem_deprecate",
         description = "Propose deprecating an existing memory as outdated/wrong (gated: takes effect only after human approval; the memory then becomes conflict — excluded from search but traceable). reason is required and becomes the proposal text a human reads. Returns the created proposal (status=pending) linked via an `lt:deprecate:` source pointer."
@@ -985,15 +1032,23 @@ impl MemServer {
         let p = params.0;
         // M76（A 分面）：目标行身份钳制（同 mem_edit）。
         self.ensure_identity_row(&identity, &p.id).await?;
+        // M78（R-M78-3）：operator 接线同 mem_edit（非超管 → 会话用户名；
+        // 超管/None → None 配置 owner 现状；actor 恒 "agent"）。
+        let operator = identity
+            .0
+            .as_ref()
+            .filter(|m| !m.is_super)
+            .map(|m| m.user.as_str());
         self.backend
-            .propose_deprecate(&p.id, &p.reason)
+            .propose_deprecate_as(&p.id, &p.reason, operator)
             .await
             .map(Json)
             .map_err(err_data)
     }
 
     /// 反馈检索信号（M52）：adopted=该命中被采纳/rejected=无用。
-    /// M76（A 分面）目标行钳制同 mem_edit（同照 owner 门防跨库探测）。
+    /// M76（A 分面）目标行钳制同 mem_edit（同照 owner 门防跨库探测）；
+    /// M78 operator 门身份感知同 mem_edit（非超管本人库可用）。
     #[tool(
         name = "mem_feedback",
         description = "Report whether a memory hit was useful for your task: signal \"adopted\" (you used/trusted it) or \"rejected\" (it was useless or wrong). Pass the original query when available — it powers retrieval-quality analytics. Input is the memory id from mem_search/mem_get. Returns \"ok\"."
@@ -1006,8 +1061,15 @@ impl MemServer {
         let p = params.0;
         // M76（A 分面）：目标行身份钳制（同 mem_edit）。
         self.ensure_identity_row(&identity, &p.memory_id).await?;
+        // M78（R-M78-3）：operator 接线同 mem_edit（非超管 → 会话用户名；
+        // 超管/None → None 配置 owner 现状；actor 恒 "agent"）。
+        let operator = identity
+            .0
+            .as_ref()
+            .filter(|m| !m.is_super)
+            .map(|m| m.user.as_str());
         self.backend
-            .feedback(&p.memory_id, &p.signal, p.query.as_deref())
+            .feedback_as(&p.memory_id, &p.signal, p.query.as_deref(), operator)
             .await
             .map(|()| "ok".to_string())
             .map_err(err_data)
@@ -1941,6 +2003,282 @@ mod m76_direct_clamp_tests {
         assert!(
             events.iter().any(|e| e.1 == "memory.feedback"),
             "反馈信号落 events：{events:?}"
+        );
+    }
+}
+
+// ---- M78（spec 2026-11-28）：operator 门身份感知——F-1 缺口闭合矩阵 ----
+
+/// M78 direct 集成矩阵（形态同 [`m76_direct_clamp_tests`]：直调工具方法
+/// 消费面）：F-1 部署形态（配置 owner="default"——`[dream] default_user`
+/// 缺省未与账号对齐）下，非超管会话身份对**本人库**目标行的
+/// mem_edit/mem_deprecate/mem_feedback 三工具可用（M76 终审 F-1：此前被
+/// M51 配置 owner 自查门拒 "outside operator scope"，「被钳制可用」对
+/// 3/8 工具不成立）；他人库仍拒（M76 A 分面行级门不变）。现状锚：无
+/// 身份/超管仍按配置 owner 域判（配置门原样零漂移——超管只免身份钳制
+/// 面，operator 门语义不变）。
+#[cfg(test)]
+mod m78_operator_gate_tests {
+    use super::*;
+    use crate::direct::DirectBackend;
+    use lingtai_core::Lingtai;
+    use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
+    use rmcp::model::ErrorCode;
+    use std::sync::Arc;
+
+    fn id(user: &str, is_super: bool) -> IdentityPart {
+        IdentityPart(Some(MemIdentity {
+            user: user.into(),
+            is_super,
+        }))
+    }
+
+    /// 装配（F-1 部署形态）：`with_defaults`——配置 owner="default"
+    /// （serve 未配 `[dream] default_user` 的部署恒等形态，与账号 bob
+    /// 不对齐——F-1 缺口正是在该形态下被触发）。
+    async fn server() -> (MemServer, Arc<Lingtai>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        let srv = MemServer::new(
+            Arc::new(DirectBackend::with_defaults(lt.clone())),
+            "personal:default",
+        );
+        (srv, lt, dir)
+    }
+
+    /// 底账直造 active 目标行（种子不经被测工具面——被测对象是工具层
+    /// 接线 + backend operator 门）。
+    async fn seed(lt: &Lingtai, scope: &str, body: &str) -> Memory {
+        lt.add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: scope.to_string(),
+            title: None,
+            body: body.to_string(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+        })
+        .await
+        .unwrap()
+    }
+
+    /// 越界拒绝断言共用（同 m76 形态）：invalid_params + 「身份钳制」
+    /// 文案。Ok 型走 `.err()`（免 Debug 约束——rmcp::Json 无 Debug 实现）。
+    fn assert_clamped<T>(res: Result<T, ErrorData>, ctx: &str) {
+        let err = res
+            .err()
+            .unwrap_or_else(|| panic!("{ctx} 须被身份钳制拒绝"));
+        assert_eq!(
+            err.code,
+            ErrorCode::INVALID_PARAMS,
+            "{ctx} 须 invalid_params"
+        );
+        assert!(
+            err.message.contains("身份钳制"),
+            "{ctx} 文案：{}",
+            err.message
+        );
+    }
+
+    /// 配置 owner 门拒绝断言共用：invalid_params + "outside operator
+    /// scope"（backend 面 M51 门文案——现状锚臂用）。
+    fn assert_operator_refused<T>(res: Result<T, ErrorData>, ctx: &str) {
+        let err = res
+            .err()
+            .unwrap_or_else(|| panic!("{ctx} 须被配置 owner 门拒绝"));
+        assert_eq!(
+            err.code,
+            ErrorCode::INVALID_PARAMS,
+            "{ctx} 须 invalid_params"
+        );
+        assert!(
+            err.message.contains("outside operator scope"),
+            "{ctx} 文案：{}",
+            err.message
+        );
+    }
+
+    /// F-1 缺口闭合锚（R-M78-2/3）：配置 owner="default" 未对齐部署下，
+    /// 非超管 bob 会话身份对本人库 personal:bob 目标行三工具全 ✓
+    /// （operator 门身份感知——effective_owner=会话 bob，不再被配置
+    /// owner 自查门拒）；他人库 personal:alice 三工具全拒（工具层行级
+    /// 门先于 backend，M76 A 分面不变）。
+    #[tokio::test]
+    async fn operator_gate_identity_aware() {
+        let (srv, lt, _dir) = server().await;
+        // 三条本人行：edit/deprecate 各一（提案单开互斥，一目标一行）；
+        // feedback 不产提案，独立行保持清晰
+        let edit_row = seed(&lt, "personal:bob", "m78 本人 edit 目标行。").await;
+        let dep_row = seed(&lt, "personal:bob", "m78 本人 deprecate 目标行。").await;
+        let fb_row = seed(&lt, "personal:bob", "m78 本人 feedback 目标行。").await;
+        let alice_row = seed(&lt, "personal:alice", "m78 他人目标行。").await;
+        let bob = id("bob", false);
+
+        // edit：本人库提案落行（F-1——M78 前此处 "outside operator scope"）
+        let prop = srv
+            .mem_edit(
+                Parameters(MemEditParams {
+                    id: edit_row.id.clone(),
+                    body: Some("m78 身份感知修正正文。".into()),
+                    title: None,
+                    tags: None,
+                    confidence: None,
+                }),
+                bob.clone(),
+            )
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(prop.status, "pending");
+        assert_eq!(prop.sources, vec![format!("lt:edit:{}", edit_row.id)]);
+
+        // deprecate：本人库提案落行（lt:deprecate: 指针）
+        let prop = srv
+            .mem_deprecate(
+                Parameters(MemDeprecateParams {
+                    id: dep_row.id.clone(),
+                    reason: "m78 身份感知废弃理由。".into(),
+                }),
+                bob.clone(),
+            )
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(prop.status, "pending");
+        assert_eq!(prop.sources, vec![format!("lt:deprecate:{}", dep_row.id)]);
+
+        // feedback：本人库反馈落 events
+        srv.mem_feedback(
+            Parameters(MemFeedbackParams {
+                memory_id: fb_row.id.clone(),
+                signal: "adopted".into(),
+                query: Some("m78 身份感知查询".into()),
+            }),
+            bob.clone(),
+        )
+        .await
+        .unwrap();
+        let events = lt.store.list_recent_events(10).await.unwrap();
+        assert!(
+            events.iter().any(|e| e.1 == "memory.feedback"),
+            "反馈信号落 events：{events:?}"
+        );
+
+        // 他人库三工具全拒（M76 A 分面行级门——身份钳制文案不变）
+        assert_clamped(
+            srv.mem_edit(
+                Parameters(MemEditParams {
+                    id: alice_row.id.clone(),
+                    body: Some("越权修正。".into()),
+                    title: None,
+                    tags: None,
+                    confidence: None,
+                }),
+                bob.clone(),
+            )
+            .await,
+            "mem_edit 他人目标",
+        );
+        assert_clamped(
+            srv.mem_deprecate(
+                Parameters(MemDeprecateParams {
+                    id: alice_row.id.clone(),
+                    reason: "越权废弃。".into(),
+                }),
+                bob.clone(),
+            )
+            .await,
+            "mem_deprecate 他人目标",
+        );
+        assert_clamped(
+            srv.mem_feedback(
+                Parameters(MemFeedbackParams {
+                    memory_id: alice_row.id.clone(),
+                    signal: "adopted".into(),
+                    query: None,
+                }),
+                bob,
+            )
+            .await,
+            "mem_feedback 他人目标",
+        );
+    }
+
+    /// 现状锚（R-M78-4 零漂移）：无身份（None）与超管仍按配置 owner
+    /// （"default"）域判——配置域内 personal:default 提案 ✓；域外
+    /// personal:bob 拒（配置门原样 "outside operator scope"）。超管只免
+    /// 身份钳制面（行级门不触发直过），operator 门语义与 None 同（不传
+    /// operator——R-M78-3 超管 → None）。
+    #[tokio::test]
+    async fn operator_gate_none_and_super_config_owner_unchanged() {
+        let (srv, lt, _dir) = server().await;
+        // 配置域两条（None/超管各一——提案单开互斥）+ 域外一条（拒绝不
+        // 落提案，两臂共用）
+        let none_row = seed(&lt, "personal:default", "m78 配置域 None 臂目标行。").await;
+        let super_row = seed(&lt, "personal:default", "m78 配置域超管臂目标行。").await;
+        let bob_row = seed(&lt, "personal:bob", "m78 域外目标行。").await;
+
+        // 无身份：配置域内 ✓（现状）；域外拒（配置门原样）
+        let prop = srv
+            .mem_edit(
+                Parameters(MemEditParams {
+                    id: none_row.id.clone(),
+                    body: Some("配置域修正正文。".into()),
+                    title: None,
+                    tags: None,
+                    confidence: None,
+                }),
+                IdentityPart(None),
+            )
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(prop.status, "pending", "无身份配置域提案现状可用");
+        assert_operator_refused(
+            srv.mem_edit(
+                Parameters(MemEditParams {
+                    id: bob_row.id.clone(),
+                    body: Some("越权修正。".into()),
+                    title: None,
+                    tags: None,
+                    confidence: None,
+                }),
+                IdentityPart(None),
+            )
+            .await,
+            "无身份域外目标",
+        );
+
+        // 超管：身份面自由（不经行级钳制），配置 owner 门语义同 None
+        let prop = srv
+            .mem_edit(
+                Parameters(MemEditParams {
+                    id: super_row.id.clone(),
+                    body: Some("超管配置域修正正文。".into()),
+                    title: None,
+                    tags: None,
+                    confidence: None,
+                }),
+                id("root", true),
+            )
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(prop.status, "pending", "超管配置域提案现状可用");
+        assert_operator_refused(
+            srv.mem_edit(
+                Parameters(MemEditParams {
+                    id: bob_row.id.clone(),
+                    body: Some("越权修正。".into()),
+                    title: None,
+                    tags: None,
+                    confidence: None,
+                }),
+                id("root", true),
+            )
+            .await,
+            "超管域外目标（配置门原样）",
         );
     }
 }
