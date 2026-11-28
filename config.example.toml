@@ -44,7 +44,7 @@ bind = "0.0.0.0:8420"
 # 节的用户管理小节。
 
 # LDAP 身份源（M50，整段可选——冻结契约：本文件零生效键，只注释示例；
-# 段内仅允许 ldap 子键，其余键 TOML 解析即拒）：两种绑定形态二选一——
+# 段内仅允许 ldap/oauth 子键，其余键 TOML 解析即拒）：两种绑定形态二选一——
 #   直绑：只配 dn_template（{login} 占位，匿名免服务账号）；
 #   搜索：删 dn_template，配 user_base/user_filter（必备）+
 #         service_dn/service_password（可选服务账号，配则两键同配；
@@ -70,6 +70,16 @@ bind = "0.0.0.0:8420"
 # user_base = "ou=people,dc=example,dc=com"
 #                                        # 用户搜索基 DN
 # user_filter = "(uid={login})"          # 用户搜索过滤器（{login} 占位）
+
+# [auth.oauth]（M73，可选——MCP OAuth 远程托管授权层）
+# 整段缺席 = 全部 OAuth 端点不挂载 + JWT 通道不激活（零漂移）。
+# 启用前提：[server] auth_token 在场（鉴权关闭时该段触发启动报错）。
+# signing_key：JWT HS256 密钥，≥32 字节，建议 openssl rand -base64 48 生成。
+# token_ttl_secs：JWT 有效期秒，缺省 3600（<60 启动报错）。
+# 示例（去掉注释启用）：
+# [auth.oauth]
+# signing_key = "<openssl rand -base64 48 产物>"
+# token_ttl_secs = 3600
 
 [storage]
 data_dir = "./data"

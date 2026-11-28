@@ -19,8 +19,9 @@ This document is the **authoritative reference for every section/key/default** o
 | `server.cookie_secure` | false | Login-cookie Secure flag (M54 SEC-3): `true` appends `Secure` to the login cookie (`?token=` exchange and `/login` form, both flows) — for HTTPS (TLS-terminated / reverse-proxied) deployments; plain HTTP must not enable it (browsers reject Secure cookies and login breaks). See [docs/deployment.md](deployment.md) §5 |
 | `server.rate_limit_per_min` | 0 (off) | Per-user rate limit (M68): max requests per **60s fixed window per token fingerprint** (key = first 16 hex of sha256(token); extraction shares the auth three channels Bearer / X-Lingtai-Token / cookie, no identity-table lookup; super-admin not exempt). One middleware layer covers `/api/*` + `/mcp` (HTTP-level 429 transport guard — MCP wire unchanged). Over quota → `429` + `Retry-After: <seconds to window end>` + `X-RateLimit-Limit`/`X-RateLimit-Remaining: 0`; while enabled the Limit/Remaining pair is attached to every counted response. **0 = off — no middleware mounted, zero headers, zero behavior drift**; requests carrying no token always pass through (no key to count, no headers). Recommended ≥ 300/min for hooks/watch polling shapes |
 | `[auth]` (legacy keys such as tokens/admins) | — | **Removed (M15)**: rejected at the TOML **parse layer** with the offending key named; accounts live in the users table |
-| `[auth]` empty section (no ldap sub-key) | — | **Removed (M15)**: the only form that still reaches startup — fails startup with migration guidance attached |
+| `[auth]` empty section (neither the ldap nor the oauth sub-key) | — | **Removed (M15)**: the only form that still reaches startup — fails startup with migration guidance attached |
 | `[auth.ldap]` | section absent = off (zero drift) | **LDAP identity source (M50)** — key table below; two binding forms, pick exactly one |
+| `[auth.oauth]` | section absent = off (zero drift) | **OAuth authorization layer (M73)** — the built-in lightweight AS for remote-hosted MCP; subsection 1b below |
 
 Minimal customization example (for the full commented dictionary see the frozen `config.example.toml` — that file has zero effective keys):
 
@@ -33,7 +34,7 @@ bind = "0.0.0.0:8420"
 
 ### 1a. LDAP identity source ([auth.ldap], M50)
 
-The whole section is optional — absent = the LDAP login capability is off, existing behavior byte-for-byte (zero drift: `/api/auth/login` stays 404; `/login` stays the notice page — POST gets the existing 401 without credentials, 404 with valid credentials). Only the `ldap` sub-key is legal inside `[auth]` (anything else is rejected at the TOML parse layer). The example file keeps this entire block commented (zero-effective-key invariant). Two binding forms, exactly one: **direct bind** (`dn_template` only) or **search** (`user_base`+`user_filter` mandatory, service account optional).
+The whole section is optional — absent = the LDAP login capability is off, existing behavior byte-for-byte (zero drift: `/api/auth/login` stays 404; `/login` stays the notice page — POST gets the existing 401 without credentials, 404 with valid credentials). Only the `ldap` and `oauth` sub-keys are legal inside `[auth]` (anything else is rejected at the TOML parse layer). The example file keeps this entire block commented (zero-effective-key invariant). Two binding forms, exactly one: **direct bind** (`dn_template` only) or **search** (`user_base`+`user_filter` mandatory, service account optional).
 
 | Section.key | Default | Description |
 |---|---|---|
@@ -58,6 +59,26 @@ The whole section is optional — absent = the LDAP login capability is off, exi
 LDAP login behavior (pipeline, JIT, multi-token) is in [docs/architecture.md](architecture.md) §5; the login surfaces in [docs/api.md](api.md).
 
 **Token TTL (M54 SEC-1) — optional per login, no global default**: `POST /api/auth/login` takes an additive body key `expires_in_secs` (u64; 0/absent = permanent) and the CLI passes it through as `lingtai login --ttl-secs <N>`; values are clamped server-side to 60..31_536_000 (1 minute..365 days) without a 400. The issued token's expiry lands in `user_tokens.expires_at` (migration v17) and is enforced at authentication — an expired token answers 401 the same as an unknown one; JIT account creation honors the TTL too (the first token carries the requested expiry). Long-lived credentials such as the watch daemon's stay permanent by default — the deliberately absent global TTL default prevents auto-expiring them (spec ruling R-M54-2). The `reset-token` management action keeps issuing a permanent token (reset = fresh start).
+
+### 1b. OAuth authorization layer ([auth.oauth], M73)
+
+The whole section is optional — absent = every OAuth endpoint stays unmounted (404) and the JWT credential channel stays inert, existing behavior byte-for-byte (**zero drift**; the five routes and the channel semantics are in [docs/api.md](api.md) §1). **Prerequisite**: `[server] auth_token` must be present — OAuth without an identity face is a dead end (the authorize flow presupposes a login state), so auth off + this section present **fails startup** with guidance in the error. The example file keeps this entire block commented (zero-effective-key invariant).
+
+| Section.key | Default | Description |
+|---|---|---|
+| `auth.oauth.signing_key` | `""` (empty) | JWT HS256 signing secret — **effectively required**: a shorter-than-32-bytes value fails startup (RFC 7518 strength floor for HS256); generate with `openssl rand -base64 48` |
+| `auth.oauth.token_ttl_secs` | 3600 | access-token TTL in seconds (60min); values below 60 fail startup (a too-short TTL means the token expires as the client receives it) |
+
+Minimal enabling configuration (the remote-hosted-MCP recipe — see [docs/deployment.md](deployment.md) §7; LDAP form login additionally recommended so normal users can complete the browser flow):
+
+```toml
+[server]
+auth_token = "<openssl rand -hex 32>"   # prerequisite: auth must be on
+
+[auth.oauth]
+signing_key = "<openssl rand -base64 48>" # ≥32 bytes enforced
+token_ttl_secs = 3600                   # optional (this is the default)
+```
 
 ## 2. Storage ([storage] / [storage.postgres] / [storage.graph])
 
