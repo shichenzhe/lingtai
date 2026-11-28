@@ -69,7 +69,7 @@ The whole section is optional — absent = every OAuth endpoint stays unmounted 
 | `auth.oauth.signing_key` | `""` (empty) | JWT HS256 signing secret — **effectively required**: a shorter-than-32-bytes value fails startup (RFC 7518 strength floor for HS256); generate with `openssl rand -base64 48` |
 | `auth.oauth.token_ttl_secs` | 3600 | access-token TTL in seconds (60min); values below 60 fail startup (a too-short TTL means the token expires as the client receives it) |
 
-Minimal enabling configuration (the remote-hosted-MCP recipe — see [docs/deployment.md](deployment.md) §7; LDAP form login additionally recommended so normal users can complete the browser flow):
+Minimal enabling configuration (the remote-hosted-MCP recipe — see [docs/deployment.md](deployment.md) §7; LDAP form login additionally recommended so normal users can complete the browser flow; a bootstrap single-admin deployment can skip the form — append `&token=<bootstrap>` to the authorization URL for the exchange path, see the live-check note in Topology D):
 
 ```toml
 [server]
