@@ -716,10 +716,16 @@ pub(crate) async fn authorize_post(
                     .map(str::to_string),
                 exp: oa.now_secs() + CODE_TTL_SECS,
             };
-            oa.codes
+            // 过期清扫（终审 I-1）：入表前先清掉逻辑过期滞留的未消费码
+            // ——token 端点 remove-then-check 只删被消费的码，未消费码
+            // 60s 后须由此处回收，防进程生命周期内无界增长（内存 DoS 面）
+            let now = oa.now_secs();
+            let mut codes = oa
+                .codes
                 .lock()
-                .expect("OAuthState.codes 锁中毒（进程内不应发生）")
-                .insert(code.clone(), pending);
+                .expect("OAuthState.codes 锁中毒（进程内不应发生）");
+            codes.retain(|_, pc| pc.exp > now);
+            codes.insert(code.clone(), pending);
             crate::auth::found_redirect(&redirect_with_params(
                 &p.redirect_uri,
                 &[("code", &code)],

@@ -715,6 +715,72 @@ async fn consent_approve_issues_code() {
     assert!(pc.exp > 0, "exp = now + 60");
 }
 
+/// 过期清扫（终审 I-1）：发码① → 时钟注入推到①逻辑过期后 → 发码②
+/// 触发入表前 retain —— ①被清扫（未消费码不滞留，内存 DoS 面封），
+/// ②在场。每测试独立 fixture，注入不复位无跨用例泄漏。
+#[tokio::test]
+async fn expired_codes_swept_on_next_issue() {
+    let fxt = oauth_fixture();
+    let client_id = register_client(&fxt.app, None, &[REDIRECT_URI]).await;
+
+    let approve_form = |cid: String| {
+        qs(&[
+            ("client_id", cid.as_str()),
+            ("redirect_uri", REDIRECT_URI),
+            ("response_type", "code"),
+            ("code_challenge", CHALLENGE),
+            ("code_challenge_method", "S256"),
+            ("decision", "approve"),
+        ])
+    };
+    let send = |cid: String| async {
+        let resp = req(
+            &fxt.app,
+            "POST",
+            "/oauth/authorize",
+            &[
+                (
+                    "content-type".to_string(),
+                    "application/x-www-form-urlencoded".to_string(),
+                ),
+                admin_cookie(),
+            ],
+            &approve_form(cid),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FOUND, "approve 应 302");
+        let loc = location(&resp);
+        let query = loc
+            .strip_prefix(&format!("{REDIRECT_URI}?"))
+            .unwrap_or_else(|| panic!("Location 应以 redirect_uri? 开头：{loc}"));
+        form_urlencoded::parse(query.as_bytes())
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.into_owned())
+            .expect("应带 code")
+    };
+
+    let code1 = send(client_id.clone()).await;
+    assert!(
+        fxt.oauth.codes.lock().unwrap().contains_key(&code1),
+        "码①入表"
+    );
+
+    // 时钟推到码① exp 之后（exp = 注入前真实 now + 60；推 10^10 秒
+    // 必然越过），再发码②触发清扫
+    fxt.oauth
+        .now
+        .store(10_000_000_000u64, std::sync::atomic::Ordering::Relaxed);
+    let code2 = send(client_id).await;
+
+    let codes = fxt.oauth.codes.lock().unwrap();
+    assert!(
+        !codes.contains_key(&code1),
+        "过期未消费码①应被清扫（无界增长面封）"
+    );
+    assert!(codes.contains_key(&code2), "新码②在场");
+    assert_ne!(code1, code2);
+}
+
 // ---- 11. deny 拒绝 ----
 
 /// POST deny → 302 `error=access_denied`（state 透传；state 缺省省略）。

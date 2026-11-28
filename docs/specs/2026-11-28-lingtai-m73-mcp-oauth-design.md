@@ -70,4 +70,4 @@ R-M73-8 全清单；迁移零新增（client 用 kv）；CLI 零变化；MCP wir
 | JWT 手写实现缺陷（编码/时序） | base64url/JWT 向量锁测（RFC 7515 测试向量）；HMAC 恒时比较；终审安全重点 |
 | code 并发竞态（同 code 双请求） | HashMap 单锁内 remove-then-check（拿即删） |
 | 同意页 CSRF/会话固定 | 复用 /login 会话 Cookie 既有防护；同意 POST 校验登录态 |
-| client kv 无限增长 | 注册无认证（RFC 7591 开放）——限流中间件已覆盖 /oauth/*（M68 面）；文档言明内网信任定位 |
+| client kv 无限增长 | 注册无认证（RFC 7591 开放）——**终审 I-2 纠错**：M68 限流中间件对匿名流量空转（无 token = 无键 = 纯透传），匿名 register 无程序性限流；v1 边界 = 内网信任定位 + 反代 `limit_req` 兜底（deployment 形态 D 明文）；匿名 IP 指纹限流递延（动 M68 语义须独立裁定） |
