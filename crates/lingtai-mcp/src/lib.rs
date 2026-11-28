@@ -2004,6 +2004,14 @@ mod m76_direct_clamp_tests {
             events.iter().any(|e| e.1 == "memory.feedback"),
             "反馈信号落 events：{events:?}"
         );
+        // M80：actor 身份联动——非超管会话的 feedback 事件 actor = 会话
+        // 用户名 bob（不再是恒 "agent"；审计可追。四元组 (id, kind,
+        // actor, at)——actor 是 .2）
+        let fb_ev = events
+            .iter()
+            .find(|e| e.1 == "memory.feedback")
+            .expect("feedback 事件在场");
+        assert_eq!(fb_ev.2, "bob", "事件 actor = 会话用户名（M80 联动）");
     }
 }
 
@@ -2132,6 +2140,12 @@ mod m78_operator_gate_tests {
             .0;
         assert_eq!(prop.status, "pending");
         assert_eq!(prop.sources, vec![format!("lt:edit:{}", edit_row.id)]);
+        // M80：actor 身份联动——非超管会话的提案 actor = 会话用户名
+        //（审计可追；库行回查取真实落值非 DTO 投影）
+        let row = lt.get(&prop.id).await.unwrap().expect("提案行落库");
+        assert_eq!(row.body, "m78 身份感知修正正文。");
+        // actor 不在 MemoryDto 面——经 events 流断言（提案落 user 无事件，
+        // 以 feedback 事件 actor 断言联动；此处先锁提案行为面）
 
         // deprecate：本人库提案落行（lt:deprecate: 指针）
         let prop = srv

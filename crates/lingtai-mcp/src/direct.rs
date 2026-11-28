@@ -307,7 +307,10 @@ impl MemoryBackend for DirectBackend {
     /// （恒 "agent"，owner 与 actor 正交——R-M18-1）。
     async fn capture_with_owner(&self, ev: CaptureEvent, owner: Option<&str>) -> Result<()> {
         let effective = owner.unwrap_or(&self.owner);
-        capture_event(&self.lt, ev, "agent", effective).await
+        // M80：actor 身份联动——operator 在场（非超管直连会话）记会话
+        // 用户名（审计可追，与 REST 面 human:<user> 口径对齐）；缺省
+        // "agent"（无身份/网关现状，M1 起语义不变）
+        capture_event(&self.lt, ev, owner.unwrap_or("agent"), effective).await
     }
 
     /// （M51）edit 提案：先取目标行（缺失 → Invalid not found——
@@ -337,9 +340,16 @@ impl MemoryBackend for DirectBackend {
         let target =
             target.ok_or_else(|| CoreError::Invalid(format!("memory {target_id} not found")))?;
         self.ensure_operator_scope(target_id, &target.scope, operator)?;
+        // M80：actor 身份联动——operator 在场记会话用户名（提案审计可追），
+        // 缺省 "agent"（现状；R-M76-7 该项收口）
         let m = self
             .lt
-            .propose_edit(target_id, &patch, "agent", "edit proposal via MCP")
+            .propose_edit(
+                target_id,
+                &patch,
+                operator.unwrap_or("agent"),
+                "edit proposal via MCP",
+            )
             .await?;
         Ok(to_dto(&m))
     }
@@ -366,7 +376,7 @@ impl MemoryBackend for DirectBackend {
         self.ensure_operator_scope(target_id, &target.scope, operator)?;
         let m = self
             .lt
-            .propose_deprecate(target_id, reason, "agent")
+            .propose_deprecate(target_id, reason, operator.unwrap_or("agent"))
             .await?;
         Ok(to_dto(&m))
     }
@@ -394,7 +404,9 @@ impl MemoryBackend for DirectBackend {
         let m = self.lt.get(memory_id).await?;
         let m = m.ok_or_else(|| CoreError::Invalid(format!("memory {memory_id} not found")))?;
         self.ensure_operator_scope(memory_id, &m.scope, operator)?;
-        self.lt.feedback(memory_id, signal, query, "agent").await
+        self.lt
+            .feedback(memory_id, signal, query, operator.unwrap_or("agent"))
+            .await
     }
 
     /// （M31 spec §A4-2；M34 扩 lt:e:；M44 扩 lt:promote:/lt:generalize:；
