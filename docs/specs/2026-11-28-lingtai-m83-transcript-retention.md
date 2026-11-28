@@ -41,3 +41,10 @@
 - 设计复核补记：新代内容寻址指针清后走 changed→purged 降级（不断链，不豁免——豁免判定按行 id 指针 LIKE 锚定，R-M83-3 口径）；性能边界（NOT EXISTS LIKE per-row，单机量级毫秒级）。
 - **快审修复回合**（六发现，五修一论证）：①audit `resolve_transcript` 旧格式 `lt:t:` 行 id 路径补 purged 防护（`.filter(purged_at.is_none())` 降级 NoTranscript——与新格式哈希门同向，防空 content 送 LLM 产伪矛盾；新格式路径哈希门天然免疫）；②`TranscriptSummary.purged_at` 加 `skip_serializing_if`（M53 裸数组九键 wire 零漂移——活行不带 `purged_at: null`）；③`retention_cutoff` 巨值防 panic（`checked_sub_signed` 越界回退 epoch = 保留期视为无穷，附单测 `retention_cutoff_huge_days_no_panic`）；④PG purge/count 谓词提取共享 const `RETENTION_CANDIDATES_WHERE`（对齐 sqlite 单点收口，防预警计数与实际清理漂移）；⑤PG v20 探针 `'transcripts'::regclass` → `to_regclass`（NULL 安全，v15/v18/v19 同式）；⑥**不修**：候选谓词 NOT EXISTS LIKE per-row 的量级论证——批 500 钳单轮 UPDATE 候选面 + 个人/小团队库量级（transcripts 万级 × memories 千级），100k×50k 压力场景超出产品定位，本条已记性能边界。
 - **改号**（撞号协调）：原 M82 → M83，详见开头「改号」条。
+
+## 四、合并与终审（2026-11-28 收尾记录）
+
+- **合并**：merge commit **4b1b399**（双父 a4f37a5 + 9f55286，协调会话串行代执行）；零交集双面树恒等免复跑判定（本线 28 文件面 = 分支树恒等，对方 docs/convert.rs 面 = main 侧恒等）。
+- **终审 READY_WITH_MINOR**：九裁定全落点；PG v20 幂等+自愈探针亲测；溯源链保护（audit 旧格式防空 content 送 LLM + 新代 changed→purged 降级不断链）；四调度共存；cutoff 巨值越界回退；PG 等价真库亲测绿。
+- **两 Minor 留跟进池**：①豁免谓词双后端形态微差（sqlite 整列 LIKE 偏宽 = 保守安全侧 vs PG 元素级精确）——**收尾回标已补双侧谓词注释**；②MCP direct purged 占位两分支无行为级集成测（低风险，下次 mcp 面触碰顺手补）。
+- Info：改动面第 7 条「integrations 四板块」实为 deployment（实施按 deployment 滚动，回标如实记）。

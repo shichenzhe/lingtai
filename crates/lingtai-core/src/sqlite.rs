@@ -1923,6 +1923,11 @@ impl SqliteStore {
     /// - **被引用豁免**（R-M83-3）：NOT EXISTS active 记忆 sources 含
     ///   `lt:t:` 行 id 指针（LIKE 锚定：`%"lt:t:%<id>%`——26 位 ULID
     ///   与内容寻址 16 位 hex 域不同不误收；非 active 引用不豁免）。
+    ///   **双后端形态微差**（终审 Minor-1）：sqlite 整列 LIKE（sources
+    ///   为 TEXT）理论上可跨 JSON 相邻元素边界误配（id 恰被切断分布在
+    ///   两元素间）——后果 = 多豁免一行不清，**保守安全侧**；PG 侧
+    ///   `RETENTION_CANDIDATES_WHERE` 走 `jsonb_array_elements_text`
+    ///   元素级精确匹配。语义同为「宁多留勿误清」。
     const RETENTION_CANDIDATES: &str = "
       SELECT t.id FROM transcripts t
       WHERE t.purged_at IS NULL AND t.at < ?1
