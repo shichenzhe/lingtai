@@ -92,6 +92,9 @@ fn main() -> anyhow::Result<()> {
             project,
             machine,
             agent,
+            per_memory,
+            negatives,
+            limit,
         } => {
             // M44 spec Part D-1：--project slug（缺省 basename $PWD）→ agents-md 项目共享段
             // M46 spec §5：--machine/--agent 注入路由键 → agents-md 交接单段
@@ -102,6 +105,9 @@ fn main() -> anyhow::Result<()> {
                 project,
                 machine,
                 agent,
+                per_memory,
+                negatives,
+                limit,
                 cli.config.as_deref(),
             )?
         }
