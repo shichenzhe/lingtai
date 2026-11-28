@@ -202,9 +202,12 @@ docs = ["/tmp/notes-one", "/tmp/notes-two"]
     .unwrap();
     let m = lingtai_serve::ingest_cfg_roots(&cfg);
     assert_eq!(
-        m.get("docs").map(|v| v.len()),
-        Some(2),
-        "roots 段键值数组完整提取"
+        m.get("docs"),
+        Some(&vec![
+            std::path::PathBuf::from("/tmp/notes-one"),
+            std::path::PathBuf::from("/tmp/notes-two")
+        ]),
+        "roots 段键值数组完整提取（全路径等值）"
     );
 }
 
@@ -257,4 +260,55 @@ async fn docs_agent_schedules_via_roots() {
         .await
         .unwrap();
     assert!(wm.is_some(), "docs 水位键已写");
+}
+
+/// M75 快审 Important-1 护栏：`spawn_ingest_scheduler → ingest_cfg_roots`
+/// 注入线是 M74 Important-1 静默 no-op 的病灶——本用例经全量 `ServeConfig`
+/// TOML（`[ingest]` + `[ingest.roots]` 文档形态）驱动生产挂点，挂点若回退
+/// `HashMap::new()` 本测试即红（回退 = docs 静默 no-op 复发）。
+#[tokio::test]
+async fn production_hook_wires_ingest_roots_config() {
+    let data = tempfile::tempdir().unwrap();
+    let st = test_state(data.path());
+    let outer = tempfile::tempdir().unwrap();
+    let mydocs = outer.path().join("mydocs");
+    std::fs::create_dir_all(&mydocs).unwrap();
+    std::fs::write(mydocs.join("b.md"), "# 乙\n护栏文档").unwrap();
+    age_file(&mydocs.join("b.md"));
+
+    let cfg: lingtai_serve::ServeConfig = toml::from_str(&format!(
+        r#"[server]
+bind = "127.0.0.1:0"
+
+[storage]
+
+[ingest]
+agents = ["docs"]
+interval_secs = 1
+quiet_secs = 0
+
+[ingest.roots]
+docs = ["{}"]
+"#,
+        mydocs.display().to_string().replace('\\', "/")
+    ))
+    .unwrap();
+    let h = lingtai_serve::ingest_sched::spawn_ingest_scheduler(st.clone(), &cfg);
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    h.abort();
+
+    let rows = st
+        .lt
+        .store
+        .recent_session_transcripts("default", 10)
+        .await
+        .unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r.session_id == "mydocs/b-w001" && r.agent == "docs"),
+        "生产挂点透传 [ingest.roots]：docs 段应经 spawn_ingest_scheduler 入库（回退 HashMap::new() 即红）——实际 {:?}",
+        rows.iter()
+            .map(|r| r.session_id.clone())
+            .collect::<Vec<_>>()
+    );
 }
