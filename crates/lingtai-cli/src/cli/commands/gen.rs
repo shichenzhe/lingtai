@@ -149,6 +149,18 @@ pub(crate) async fn run(
     // 路由键空白同 scope 口径归一（显式空串 = 不限定）
     let machine = machine.map(str::trim).filter(|s| !s.is_empty());
     let agent = agent.map(str::trim).filter(|s| !s.is_empty());
+    // M76 finetune-data：env 前置读取（Minor-7 校验次序——配置问题先报）
+    let chat_toml = if matches!(target, GenTarget::FinetuneData) {
+        Some(std::env::var("LINGTAI_FINETUNE_CHAT_TOML").map_err(|_| {
+            anyhow::anyhow!(
+                "需设 LINGTAI_FINETUNE_CHAT_TOML（[llm.chat] 段或平底 TOML，\
+                 例：base_url/model/api_key/enable_thinking）——\
+                 客户端配置无 LLM 段，查询生成须显式给 chat 端点"
+            )
+        })?)
+    } else {
+        None
+    };
     let http = lingtai_core::http::lingtai_client()
         .timeout(HTTP_TIMEOUT)
         .default_headers(lingtai_mcp::auth_headers(auth))
@@ -231,26 +243,30 @@ pub(crate) async fn run(
         }
         GenTarget::FinetuneData => {
             // R-M76-3：LLM 配置经 LINGTAI_FINETUNE_CHAT_TOML 注入（客户端
-            // 配置无 LLM 面；LINGTAI_EVAL_EXTRA_TOML 同款先例）
-            let chat_toml = std::env::var("LINGTAI_FINETUNE_CHAT_TOML").map_err(|_| {
-                anyhow::anyhow!(
-                    "需设 LINGTAI_FINETUNE_CHAT_TOML（[llm.chat] 段 TOML，\
-                     例：base_url/model/api_key/enable_thinking）——\
-                     客户端配置无 LLM 段，查询生成须显式给 chat 端点"
-                )
-            })?;
-            let chat_cfg: lingtai_core::llm::ChatCfg = toml::from_str(&chat_toml)
-                .context("LINGTAI_FINETUNE_CHAT_TOML 解析失败（须 [llm.chat] 段）")?;
+            // 配置无 LLM 面；LINGTAI_EVAL_EXTRA_TOML 同款先例）。校验前移
+            // 到 fetch_active 之前（快审 Minor-7：serve 不可达 + env 未设时
+            // 先见配置指路而非连接错误）——env 在 run 头部已读。
+            let chat_cfg = finetune_chat_cfg(
+                chat_toml
+                    .as_deref()
+                    .expect("FinetuneData 臂内 env 必已被读"),
+            )?;
             let chat = lingtai_core::llm::ChatClient::new(&chat_cfg)?;
             let mut memories = semantic;
             memories.extend(procedural);
             let path = out.unwrap_or_else(|| PathBuf::from("finetune-data.jsonl"));
             let n = gen_finetune_data(&http, base, &chat, &memories, finetune, &path).await?;
+            let used = finetune.limit.unwrap_or(memories.len());
             println!(
-                "已生成 {}（{} 行训练对，{} 条 active 记忆）",
+                "已生成 {}（{} 行训练对，{} 条 active 记忆{}）",
                 path.display(),
                 n,
-                memories.len()
+                used,
+                if finetune.limit.is_some() {
+                    format!("（--limit 截断，库内共 {} 条）", memories.len())
+                } else {
+                    String::new()
+                }
             );
         }
         GenTarget::SkillMd => {
@@ -271,6 +287,32 @@ pub(crate) async fn run(
         }
     }
     Ok(())
+}
+
+/// `LINGTAI_FINETUNE_CHAT_TOML` → ChatCfg（M76 快审 Critical-1 修复：
+/// eval `qa_chat_cfg` 同款包装解析——`[llm.chat]` 段形态（文档口径）与
+/// 平底根形态（base_url/model 直接在根层）双兼容；两者都无 base_url
+/// 时报错指路）。
+pub(crate) fn finetune_chat_cfg(toml_str: &str) -> Result<lingtai_core::llm::ChatCfg> {
+    #[derive(serde::Deserialize, Default)]
+    struct Wrapper {
+        #[serde(default)]
+        llm: LlmSec,
+    }
+    #[derive(serde::Deserialize, Default)]
+    struct LlmSec {
+        #[serde(default)]
+        chat: Option<lingtai_core::llm::ChatCfg>,
+    }
+    // 段形态优先
+    let w: Wrapper = toml::from_str(toml_str)
+        .with_context(|| "LINGTAI_FINETUNE_CHAT_TOML 解析失败（[llm.chat] 段或平底 TOML）")?;
+    if let Some(cfg) = w.llm.chat {
+        return Ok(cfg);
+    }
+    // 平底回退（根层直给 base_url/model）
+    toml::from_str(toml_str)
+        .with_context(|| "LINGTAI_FINETUNE_CHAT_TOML 无 [llm.chat] 段且根层缺 base_url/model")
 }
 
 /// finetune-data 生成本体（M76 R-M76-2）：逐记忆 LLM 生成 N 查询 → 每查询
@@ -306,7 +348,14 @@ pub(crate) async fn gen_finetune_data(
                 continue;
             }
         };
-        let queries: Vec<String> = match serde_json::from_str(&resp) {
+        // 快审 Minor-8：剥 ```json 围栏（Qwen 系常见），剥后再解析
+        let trimmed = resp
+            .trim()
+            .trim_start_matches("```json")
+            .trim_start_matches("```")
+            .trim_end_matches("```")
+            .trim();
+        let queries: Vec<String> = match serde_json::from_str(trimmed) {
             Ok(q) => q,
             Err(e) => {
                 eprintln!("提示：记忆 {} 生成结果非 JSON 数组（{e}），跳过", m.id);
@@ -315,7 +364,7 @@ pub(crate) async fn gen_finetune_data(
             }
         };
         for q in queries.into_iter().take(opts.per_memory) {
-            let hits = match search_hits(http, base, &q).await {
+            let hits = match search_hits(http, base, &q, opts.negatives).await {
                 Ok(h) => h,
                 Err(e) => {
                     eprintln!("提示：查询 {:?} 检索失败（{e:#}），跳过", q);
@@ -360,9 +409,14 @@ async fn search_hits(
     http: &reqwest::Client,
     base: &reqwest::Url,
     q: &str,
+    want_negatives: usize,
 ) -> Result<Vec<MemoryDto>> {
     let mut url = base.join("/api/search").context("join /api/search")?;
     url.query_pairs_mut().append_pair("q", q);
+    // 快审 Minor-4：serve 缺省 limit=20 封顶——显式放宽到 negatives+gold+5
+    // 荞余（K=7 时 13，高 K 不再静默截断）。
+    url.query_pairs_mut()
+        .append_pair("limit", &(want_negatives + 6).to_string());
     let resp = http.get(url).send().await.context("GET /api/search")?;
     let status = resp.status();
     if !status.is_success() {
@@ -1390,6 +1444,24 @@ mod tests {
             sources: vec![],
             modified_at: "2026-11-15T00:00:00Z".into(),
         }
+    }
+
+    /// M76 快审 Important-2：env→ChatCfg 缝三测（段形态/平底/非法）。
+    #[test]
+    fn finetune_chat_cfg_parses_section_and_flat_forms() {
+        let sec =
+            finetune_chat_cfg("[llm.chat]\nbase_url = \"http://x/v1\"\nmodel = \"m\"\n").unwrap();
+        assert_eq!(sec.base_url, "http://x/v1");
+        let flat = finetune_chat_cfg("base_url = \"http://y/v1\"\nmodel = \"m2\"\n").unwrap();
+        assert_eq!(flat.base_url, "http://y/v1");
+        assert!(
+            finetune_chat_cfg("not toml at all {{{").is_err(),
+            "非法 TOML 报错"
+        );
+        assert!(
+            finetune_chat_cfg("[other]\nx = 1\n").is_err(),
+            "两形态均无 base_url → 报错指路"
+        );
     }
 
     /// M76：finetune-data 全链（LLM 生成 + 检索取负例 + gold 剔除 + JSONL）。

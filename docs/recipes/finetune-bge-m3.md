@@ -44,3 +44,8 @@ lingtai eval --dataset-file ~/work/lingtai-eval-assets/devqa-v4.json \
 1. serve 配置 `[llm.embedding]` 指向微调端点（model 名换微调名，dims 仍 1024）；
 2. 存量库重嵌入：`lingtai embed --batch 32`（幂等回填）；
 3. 复跑一轮 eval 确认线上形态读数。
+
+## 口径记档（M76 快审裁定）
+
+- **负例池口径**：hard negatives 与部署检索同分布（`/api/search` 不过滤 type/status——负例可含 episodic/非 active 形态）；gold 面恒 semantic/procedural+active。同分布是有意选择（负例应反映真实检索干扰面），非对称为已知口径。
+- **训练前人工抽审**：查询由 LLM 对记忆正文生成，记忆内容可诱导生成面——上线训练数据前建议抽样审查（低危：产物仅训练数据，无执行面）。
