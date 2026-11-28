@@ -901,11 +901,27 @@ impl MemServer {
         let p = params.0;
         // M76（A 分面）：scope 回填语义（None=default）——resolve_scope
         // 全臂单点收口：非超管缺省回填 personal:<sub>（default 一并不看
-        // ——非超管会话的 default 不可信）、显式越界 invalid_params、
-        // 尾星本人子树放行（第 17 臂）；超管/None 臂 = requested.
-        // unwrap_or(default) 与现状回填逐字节等价（零漂移）。
+        // ——非超管会话的 default 不可信）、显式越界 invalid_params；
+        // 超管/None 臂 = requested.unwrap_or(default) 与现状回填逐字节
+        // 等价（零漂移）。
         let scope = resolve_scope(p.scope, &self.default_scope, &identity)
             .map_err(|msg| ErrorData::invalid_params(msg, None))?;
+        // 存储语义拒尾星（T2 审查 Nit-1）：第 17 臂（`personal:{sub}*`
+        // 通配）是查询语义——存储面放行会落尾星字面 scope 行，而
+        // scope_is_own（行级门）不认尾星 → 本人后续 get/source/edit/
+        // deprecate 全拒的自锁裂缝。非超管身份下存储值含 `*` 即拒
+        //（文案指路查询面）；超管/None 是现状自由（行门不走
+        // scope_is_own，无自锁面），不动（零漂移）。
+        if matches!(identity.0.as_ref(), Some(id) if !id.is_super) && scope.contains('*') {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "身份钳制：scope 不能以通配值存储（含 *，仅 mem_search 查询面支持通配）——\
+                     存储请用明确 scope 如 personal:{}",
+                    identity.0.as_ref().map(|i| i.user.as_str()).unwrap_or("")
+                ),
+                None,
+            ));
+        }
         let req = AddMemoryRequest {
             type_: p.r#type,
             body: p.body,
@@ -1543,10 +1559,26 @@ mod m76_direct_clamp_tests {
             "他人 personal scope",
         );
         // 缺省 → 回填 personal:bob（default_scope=personal:default 不回填）
-        let dto = srv.mem_add(add_params(None), bob).await.unwrap().0;
+        let dto = srv.mem_add(add_params(None), bob.clone()).await.unwrap().0;
         assert_eq!(dto.scope, "personal:bob");
         let row = lt.get(&dto.id).await.unwrap().expect("mem_add 落行");
         assert_eq!(row.scope, "personal:bob", "底账行 scope 落本人库");
+        // 尾星存储拒（T2 审查 Nit-1）：第 17 臂是查询语义——存储面放行
+        // 会落尾星字面 scope 行，行级门 scope_is_own 不认尾星 → 本人后续
+        // get/source/edit/deprecate 全拒的自锁裂缝
+        assert_clamped(
+            srv.mem_add(add_params(Some("personal:bob*")), bob.clone())
+                .await,
+            "通配值存储",
+        );
+        // 超管尾星存储=现状自由（无自锁面——超管行门不走 scope_is_own）
+        let sup = id("boss", true);
+        let dto = srv
+            .mem_add(add_params(Some("personal:boss*")), sup)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(dto.scope, "personal:boss*");
     }
 
     /// 矩阵 8：mem_search 钳制接线（含第 17 臂尾星）——非超管缺省回填
