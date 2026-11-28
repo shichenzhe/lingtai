@@ -90,7 +90,7 @@
 
 | # | 项 | 实质 | 来源 | 状态 |
 |---|---|---|---|---|
-| D1 | 编码双向回注 | 记忆/skill 产物 → 消费方 CLAUDE.md/AGENTS.md/skills 目录落盘通道（M55 skill-md + M63 install 零件在；插件战卡位：Mem0/Zep/Supermemory 四家全下场） | Mem0 / Zep / Supermemory | **待领取** |
+| D1 | 编码双向回注 | 记忆/skill 产物 → 消费方 CLAUDE.md/AGENTS.md/skills 目录落盘通道（M55 skill-md + M63 install 零件在；插件战卡位：Mem0/Zep/Supermemory 四家全下场） | Mem0 / Zep / Supermemory | **M88 实施中 2026-11-28**（用户裁定：只加 claude-md target 最小增量 + 与 AGENTS.md 同构复用；自动化通道递延） |
 | D2 | 推理型查询 API | Smart Query 式多跳 agentic 检索 / Honcho .chat() 分档推理 | Zep / Honcho | 记档 |
 | D3 | 图导航/子图 API | 实体图谱补 `list_neighbors`/degree 排序/k 跳子图/hyperedges（现仅检索面 graph_hits） | Zep v4 | **待领取** |
 | D4 | User Profiles API | dream profile pass 已有，缺对外 get/generate 结构化画像 API | Mem0 | 记档 |
@@ -110,7 +110,7 @@
 **待领取（第一梯队，2026-11-28 裁定）**：
 - [~] **A 组治理包**：A1 / A2 / A3 / A4 / A6 / A7（拆条领取：A1 已由 M85 收口〔f0b9101〕，余 **A2/A3/A4/A6/A7 → M86 协调线实施中** 2026-11-28）
 - [x] **A8 transcripts 保留策略** → M83（2026-11-28 已合并 main 4b1b399：v20 tombstone + 硬默认 30 天 + 两档豁免 + 快审五修一论证，终审 READY_WITH_MINOR 两 Minor 留跟进池）
-- [ ] **D1 编码双向回注**
+- [~] **D1 编码双向回注** → M88 实施中（2026-11-28 领取，claude-md target 同构复用）
 - [ ] **D3 图导航/子图 API**
 - [x] **D5-PDF 多模态第一步** → M87（2026-11-28 已合并 main 7b0ef50：pdf-extract 分块多段，终审 BLOCKED→C1 清偿→复核 READY）
 

@@ -47,6 +47,9 @@ use crate::config::settings::resolve_client;
 
 /// agents-md 缺省输出文件（cwd 下）。
 pub const DEFAULT_AGENTS_MD: &str = "AGENTS.md";
+/// claude-md 缺省输出文件（cwd 下——M88 D1 回注：Claude Code 天然装载
+/// CLAUDE.md；渲染与 agents-md 同构，仅缺省文件名不同，用户裁定 2026-11-28）。
+pub const DEFAULT_CLAUDE_MD: &str = "CLAUDE.md";
 /// cursor-rules 缺省输出目录（cwd 下）。
 pub const DEFAULT_CURSOR_RULES_DIR: &str = ".cursor/rules";
 /// skill-md 缺省输出目录（cwd 下项目级 Claude Code skills 目录；
@@ -178,7 +181,10 @@ pub(crate) async fn run(
     }
 
     match target {
-        GenTarget::AgentsMd => {
+        // M88（D1 回注）：claude-md 与 agents-md 同构合并臂——L0/项目
+        // 共享/交接单三 best-effort 段与渲染完全复用（用户裁定「与
+        // AGENTS.md 同构」），仅缺省输出文件名不同。
+        GenTarget::AgentsMd | GenTarget::ClaudeMd => {
             // L0 段（M13-TB）：best-effort 拉取——失败（含 404 开关关 /
             // 503 LLM 失败 / 网络错）降级省段，绝不阻塞其余段（spec
             // §12.9-2 降级路径；端点语义见 serve l0 模块）
@@ -210,7 +216,10 @@ pub(crate) async fn run(
                     Vec::new()
                 }
             };
-            let path = out.unwrap_or_else(|| PathBuf::from(DEFAULT_AGENTS_MD));
+            let path = out.unwrap_or_else(|| match target {
+                GenTarget::ClaudeMd => PathBuf::from(DEFAULT_CLAUDE_MD),
+                _ => PathBuf::from(DEFAULT_AGENTS_MD),
+            });
             std::fs::write(
                 &path,
                 render_agents_md(
@@ -1280,6 +1289,62 @@ mod tests {
         );
         assert!(!md.contains(&s_pending.id), "pending id 不得出现：\n{md}");
         assert!(!md.contains(&p_pending.id), "pending id 不得出现：\n{md}");
+    }
+
+    #[tokio::test]
+    async fn claude_md_is_byte_identical_to_agents_md() {
+        // M88（D1 回注）：用户裁定「与 AGENTS.md 同构」——最强锁法是同
+        // 一库态下两 target 产出逐字节相等（渲染/段拼装全复用的回归防
+        // 线：任何后续只改一边的漂移在此当场红）。
+        let data = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        seed(&lt).await;
+        let base = spawn_serve(lt).await;
+
+        let agents = data.path().join("AGENTS.md");
+        run(
+            GenTarget::AgentsMd,
+            Some(agents.clone()),
+            None,
+            None,
+            None,
+            None,
+            &base,
+            None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+        let claude = data.path().join("CLAUDE.md");
+        run(
+            GenTarget::ClaudeMd,
+            Some(claude.clone()),
+            None,
+            None,
+            None,
+            None,
+            &base,
+            None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let a = std::fs::read_to_string(&agents).unwrap();
+        let c = std::fs::read_to_string(&claude).unwrap();
+        assert!(!a.is_empty(), "agents-md 产出不应为空");
+        assert_eq!(a, c, "claude-md 应与 agents-md 逐字节同构");
+        // 缺省文件名契约（不落盘断言常量，无 chdir 面）：与 agents-md 同
+        // 款单文件形态，仅此一处差异。
+        assert_eq!(DEFAULT_CLAUDE_MD, "CLAUDE.md");
     }
 
     #[tokio::test]

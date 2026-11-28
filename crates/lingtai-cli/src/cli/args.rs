@@ -374,6 +374,10 @@ pub enum GenTarget {
     /// 单文件 AGENTS.md（规则/流程两分节）
     #[value(name = "agents-md")]
     AgentsMd,
+    /// 单文件 CLAUDE.md（M88 D1 回注——与 agents-md 同构，Claude Code
+    /// 天然装载；仅缺省输出文件名不同）
+    #[value(name = "claude-md")]
+    ClaudeMd,
     /// Cursor rules 目录（每条 active 记忆一文件 lingtai-<id>.md）
     #[value(name = "cursor-rules")]
     CursorRules,
@@ -587,6 +591,17 @@ mod tests {
         let cli = Cli::try_parse_from(["lingtai", "gen", "--target", "skill-md"]).unwrap();
         match cli.command {
             Command::Gen { target, .. } => assert!(matches!(target, GenTarget::SkillMd)),
+            other => panic!("应解析为 Gen，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gen_target_claude_md_parses() {
+        // M88（D1 回注）：第五 target claude-md（flag 值是对外契约）——
+        // 构造 argv → parse → 断言 target（M55 skill-md 同款先例）
+        let cli = Cli::try_parse_from(["lingtai", "gen", "--target", "claude-md"]).unwrap();
+        match cli.command {
+            Command::Gen { target, .. } => assert!(matches!(target, GenTarget::ClaudeMd)),
             other => panic!("应解析为 Gen，实际 {other:?}"),
         }
     }
