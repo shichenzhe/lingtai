@@ -1062,7 +1062,9 @@ async fn bootstrap_channel_still_super_and_multitenancy_via_db() {
             .status(),
         StatusCode::OK
     );
-    // /mcp 多用户仅超管：普通用户 403（M9-T4 语义经 DB 身份源不变）
+    // /mcp 普通用户直连可用（M76 R-M76-4：M9-T4 门退役——工具层身份
+    // 钳制护持，DB 身份源语义不变；accept 头为 streamable http 协议
+    // 必需——原 403 门在协议层之前拦截故此前不需要）
     let tok = create_user_via_api(&app, "alice", false).await;
     let mcp_init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
     let resp = req(
@@ -1072,14 +1074,18 @@ async fn bootstrap_channel_still_super_and_multitenancy_via_db() {
         &[
             ("authorization".to_string(), format!("Bearer {tok}")),
             ("content-type".to_string(), "application/json".to_string()),
+            (
+                "accept".to_string(),
+                "application/json, text/event-stream".to_string(),
+            ),
         ],
         mcp_init,
     )
     .await;
     assert_eq!(
         resp.status(),
-        StatusCode::FORBIDDEN,
-        "普通用户直挂 /mcp 403"
+        StatusCode::OK,
+        "普通用户直挂 /mcp 可用（M9-T4 门退役，被钳制）"
     );
     // bootstrap 直挂 /mcp 过身份门（超管）
     let resp = req(
@@ -1089,6 +1095,10 @@ async fn bootstrap_channel_still_super_and_multitenancy_via_db() {
         &[
             ("authorization".to_string(), format!("Bearer {BOOTSTRAP}")),
             ("content-type".to_string(), "application/json".to_string()),
+            (
+                "accept".to_string(),
+                "application/json, text/event-stream".to_string(),
+            ),
         ],
         mcp_init,
     )
