@@ -41,7 +41,7 @@
 | `/api/scope-meta`、`/api/scope-meta/{scope}` | GET / PUT·DELETE | **仅超管**（403 face `scope-meta`；档位行 `{scope, visibility}` 升序 / PUT body `{visibility}` UPSERT 回 `{scope, visibility}`——天花板校验，违例 409 列明细 / DELETE 删行 = 回缺省 internal，project 侧视同调档 internal 校验，幂等 204；审计 `scope_meta.visibility_changed`） |
 | `/api/users`、`/api/users/{u}/…` | GET/POST · POST reset-token/disable/enable · PATCH is_admin · DELETE · GET tokens · DELETE tokens/{id} | **仅超管**（建/重置/login 的 token 一次性返回或 cookie 落地；`PATCH {is_admin}` 翻超管位——把含自己在内的最后超管降级 → 409，单语句条件判定，审计 `user.role_changed`；`GET …/tokens` 列 `[{id, label, created_at}]` 升序——库里本就无 hash 可泄；`DELETE …/tokens/{id}` 单枚吊销，幂等 204，审计 `user.token_revoked`——仅实际删行时落；reset-token **吊销该用户全部 token 并发一枚新**（多 token 下「重置 = 核弹」心智保持成立，v16；新枚恒永久——M54 起 reset 仍不吃任何 TTL）；最后超管行禁删——单语句条件判定） |
 | `/api/users/{u}/export` | GET | 超管或本人（M56 per-user 数据导出，GDPR Art.20——见下 per-user 导出/抹除端点注记） |
-| `/api/users/{u}/purge` | POST | **仅超管**（无鉴权信任态放行——users 管理族门口径；见下 per-user 导出/抹除端点注记） |
+| `/api/users/{u}/purge` | POST | **仅超管**（无鉴权信任态放行——users 管理族门口径；见下 per-user export/purge 注；M89 起图谱档在两后端先清 `entity_aliases` 再清 `entities`〔第十一计数键〕——修复挂过别名的用户 purge 被 FK 卡死整个事务的缺陷） |
 | `/api/feedback` | POST | 目标记忆 scope 的 reader（检索反馈信号采集——见下反馈两端点注记） |
 | `/api/feedback/summary` | GET | 已认证（聚合下钻；普通用户按行级可见性过滤、超管/无鉴权全量——`/api/search` 同款 ScopeView 口径） |
 | `/api/webhooks`, `/api/webhooks/{id}` | GET/POST · PATCH/DELETE | **仅超管**（M64 webhook 订阅管理——users 族门；`POST {url, kinds?, secret?}` 建订阅（url 须 http/https、kinds 条目为事件 kind 或 `prefix.*` 通配、显式 secret 须 ≥16 字符——缺省服务端生成 32 字节 hex，201 响应**唯一一次**可见）；`GET` 列表 secret 脱敏 `secret_tail` 尾 4 位；`PATCH {url?, kinds?, enabled?}` 部分更新（None 不动）；`DELETE` 删除——未知 id 404；审计 `webhook.created/updated/deleted`，payload 永不含 secret） |

@@ -1685,6 +1685,8 @@ struct GraphEdgeDto {
     reason: String,
 }
 
+// 查询形态复用面：/api/graph（M23，seed=记忆 id）与 /api/graph/entities
+//（M89，seed=实体名——归一匹配）两 handler 共用本 struct（字段全同）。
 #[derive(Deserialize)]
 struct GraphQuery {
     seed: String,
@@ -1821,12 +1823,9 @@ struct EntityGraphResponseDto {
     edges: Vec<EntityEdgeDto>,
 }
 
-#[derive(Deserialize)]
-struct EntityGraphQuery {
-    seed: String,
-    hops: Option<u32>,
-    scope: Option<String>,
-}
+// 查询形态复用 [`GraphQuery`]（快审 F5：字段全同 {seed,hops,scope} 的
+// 重复声明会随参数演进而静默漂移）——注意 seed 的**语义**两路不同：
+// /api/graph 是记忆 id、/api/graph/entities 是实体名（归一匹配）。
 
 /// `GET /api/graph/entities?seed=<name>&hops=1|2&scope=`：实体图谱邻域
 /// 查询（M89，D3——REST-only，MCP wire 冻结不变）。
@@ -1843,7 +1842,7 @@ struct EntityGraphQuery {
 async fn entity_graph_view(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
-    Query(p): Query<EntityGraphQuery>,
+    Query(p): Query<GraphQuery>,
 ) -> Response {
     let guard = match guard_of(&st, auth).await {
         Ok(g) => g,
@@ -4709,8 +4708,8 @@ fn parse_purge_scope(body: &[u8]) -> Result<PurgeScope, String> {
     }
 }
 
-/// `PurgeCounts` → 响应 JSON（十键 snake_case，与 tombstone payload 的
-/// counts 同源数值——操作者即时可见）。
+/// `PurgeCounts` → 响应 JSON（十一键 snake_case，与 tombstone payload 的
+/// counts 同源数值——操作者即时可见；entity_aliases M89 增）。
 fn purge_counts_json(c: &PurgeCounts) -> serde_json::Value {
     serde_json::json!({
         "memories": c.memories,
@@ -4719,6 +4718,7 @@ fn purge_counts_json(c: &PurgeCounts) -> serde_json::Value {
         "edges": c.edges,
         "entities": c.entities,
         "entity_relations": c.entity_relations,
+        "entity_aliases": c.entity_aliases,
         "transcripts": c.transcripts,
         "handoffs": c.handoffs,
         "events_anonymized": c.events_anonymized,

@@ -1230,6 +1230,9 @@ pub struct PurgeCounts {
     pub entities: u64,
     /// 删的 entity_relations 行数（personal 子树）。
     pub entity_relations: u64,
+    /// 删的 entity_aliases 行数（personal 子树；M89 快审 F1——不清会
+    /// 被 entities 的 FK 卡死整个抹除事务）。
+    pub entity_aliases: u64,
     /// 删的 transcripts 行数（Full 档；Memories 档恒 0）。
     pub transcripts: u64,
     /// 删的 handoffs 行数（from/to 任一为本用户；Full 档）。

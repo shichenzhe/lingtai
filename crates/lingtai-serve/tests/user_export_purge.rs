@@ -735,6 +735,34 @@ async fn purge_memories_tier_counts_index_probe_and_feedback_invariant() {
     let _t1 = seed_transcript(&lt, "u1", "s-u1", "u1 会话").await;
     let _t2 = seed_transcript(&lt, "u2", "s-u2", "u2 会话").await;
 
+    // M89 快审 F1 回归前置：u1 挂实体 + 别名——purge 若漏清别名表会被
+    // entity_aliases→entities(id) 的 FK 卡死整个事务（修复前此 purge 500）
+    let alias_mem = seed_mem(
+        &lt,
+        "personal:u1",
+        "实体溯源行 unique kw gamma",
+        MemoryStatus::Active,
+    )
+    .await;
+    let e_canon = lt
+        .store
+        .upsert_entity("pg", "personal:u1", None)
+        .await
+        .unwrap();
+    let e_other = lt
+        .store
+        .upsert_entity("pgb", "personal:u1", None)
+        .await
+        .unwrap();
+    lt.store
+        .insert_relation(&e_canon, &e_other, "连接", &alias_mem, "personal:u1")
+        .await
+        .unwrap();
+    lt.store
+        .link_entity_alias(&e_canon, "postgresql", "personal:u1", "dream.entity")
+        .await
+        .unwrap();
+
     // T2 移交前置：u1 对**幸存共享记忆**落一条 feedback（计数不变断言用）
     let (s, body) = json_req(
         &app,
@@ -765,8 +793,8 @@ async fn purge_memories_tier_counts_index_probe_and_feedback_invariant() {
     // purge memories 档（缺省 body）
     let (s, counts) = json_req(&app, "POST", "/api/users/u1/purge", Some(BOOTSTRAP), "{}").await;
     assert_eq!(s, StatusCode::OK, "超管 purge 应 200：{counts}");
-    // 十键全在 + 关键计数（events_anonymized：user.created 的 payload 键
-    // 判主改写 + memory.feedback 的 actor 改写 = 2）
+    // 十一键全在 + 关键计数（events_anonymized：user.created 的 payload 键
+    // 判主改写 + memory.feedback 的 actor 改写 = 2；entity_aliases M89 增）
     for key in [
         "memories",
         "versions",
@@ -774,17 +802,34 @@ async fn purge_memories_tier_counts_index_probe_and_feedback_invariant() {
         "edges",
         "entities",
         "entity_relations",
+        "entity_aliases",
         "transcripts",
         "handoffs",
         "events_anonymized",
         "surviving_versions_anonymized",
     ] {
-        assert!(counts[key].is_u64(), "counts 应含十键 {key}：{counts}");
+        assert!(counts[key].is_u64(), "counts 应含十一键 {key}：{counts}");
     }
     assert_eq!(
-        counts["memories"], 3,
-        "personal:u1 三行（含 conflict）：{counts}"
+        counts["memories"], 4,
+        "personal:u1 四行（含 conflict + 实体溯源行）：{counts}"
     );
+    assert_eq!(counts["entities"], 2, "u1 实体两行（pg/pgb）：{counts}");
+    assert_eq!(counts["entity_relations"], 1, "u1 三元组一条：{counts}");
+    assert_eq!(
+        counts["entity_aliases"], 1,
+        "M89 F1：别名行一并清（不清会被 FK 卡死整个事务）：{counts}"
+    );
+    // 别名零残留：实体面 REST 查 u1 scope 的旧别名 → 404（双 miss）
+    let (s_alias, _) = json_req(
+        &app,
+        "GET",
+        "/api/graph/entities?seed=postgresql&scope=personal:u1",
+        Some(BOOTSTRAP),
+        "",
+    )
+    .await;
+    assert_eq!(s_alias, StatusCode::NOT_FOUND, "别名行零残留");
     assert_eq!(
         counts["transcripts"], 0,
         "memories 档不动 transcripts：{counts}"

@@ -1334,22 +1334,35 @@ impl Lingtai {
         hops: u32,
     ) -> Result<Option<EntitySubGraph>> {
         let norm = crate::backend::normalize_entity_name(name);
-        // scope 全实体单查（建表与匹配共用——graph_hits 同款起步形态）
+        // scope 全实体单查（建表与匹配共用——graph_hits 同款起步形态；
+        // miss 路径全表扫是已知边界，见 spec 实施回标）
         let entities = self.store.entities_for(scope, None).await?;
         let seed_id = match entities.iter().find(|e| e.name == norm) {
             Some(e) => e.id.clone(),
-            // canonical miss → 别名解析（别名表 fail-open？——不：REST seed
-            // 是用户显式输入，别名拉取失败应 fail-closed 上抛（与 graph_hits
-            // 的搜索降级语义不同——查询面错误不该静默变 404）
+            // canonical miss → 别名解析（别名拉取 fail-closed——REST seed
+            // 是用户显式输入，失败上抛而非静默 404，与 graph_hits 的搜索
+            // 降级语义有意相左）。**孤儿别名防御**（快审 F1）：M56 抹除清
+            // entities/entity_relations 但不清 entity_aliases——解析出的
+            // canonical_id 须仍在实体快照内，不在 → 视同双 miss `None`
+            //（404，守住「nodes 恒含 seed」不变量）
             None => match self.store.resolve_entity_alias(&norm, scope).await? {
-                Some(canonical_id) => canonical_id,
-                None => return Ok(None),
+                Some(canonical_id) if entities.iter().any(|e| e.id == canonical_id) => canonical_id,
+                _ => return Ok(None),
             },
         };
         let relations = self
             .store
             .relations_from_entities(scope, std::slice::from_ref(&seed_id), hops)
             .await?;
+        // **边端点在场过滤**（快审 F2）：实体快照（T0）与关系查询（T1）
+        // 非同事务——窗口内新提交的关系其端点可能不在快照（wire 契约
+        // 「每条边两端都出现在 nodes」会被破坏）。两端不全在快照的边
+        // 整条丢弃（graph_hits 的 names.get miss → continue 同款防御）
+        let in_snapshot = |id: &str| entities.iter().any(|e| e.id == id);
+        let relations: Vec<_> = relations
+            .into_iter()
+            .filter(|r| in_snapshot(&r.src_id) && in_snapshot(&r.dst_id))
+            .collect();
         // degree 无向计数（每条边两端各 +1）
         let mut degree: HashMap<&str, u32> = HashMap::new();
         let mut node_ids: std::collections::HashSet<&str> =

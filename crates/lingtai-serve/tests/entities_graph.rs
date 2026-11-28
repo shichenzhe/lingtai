@@ -310,13 +310,13 @@ async fn entity_graph_api_hops_validation() {
     }
 }
 
-// ---- ⑤ACL：多用户 scope denied 403 ----
+// ---- ⑤ACL：denied 403 + 正向显式 scope 200（快审 F7 补）----
 
 #[tokio::test]
-async fn entity_graph_api_acl_denied_403() {
+async fn entity_graph_api_acl_denied_and_positive_explicit_scope() {
     let dir = DataDir::new();
     // common 夹具的多用户 router（bootstrap 超管；graph.rs ④同款）
-    let (app, _lt) = common::authed_test_app(dir.path(), BOOTSTRAP);
+    let (app, lt) = common::authed_test_app(dir.path(), BOOTSTRAP);
     let alice = create_user(&app, "t9-alice").await;
 
     // alice 的 token 查 bob 的 personal scope → denied 403（graph_view
@@ -328,4 +328,60 @@ async fn entity_graph_api_acl_denied_403() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 正向：alice 查**自己的**显式 scope → 200（防 guard 接线过宽回归
+    //——只有 denied 方向的断言盖不住「显式 scope 恒 403」的接线错）
+    let m = add_mem(&lt, "personal:t9-alice", "溯源").await;
+    let e = upsert_entity(&lt, "lingtai", "personal:t9-alice").await;
+    let e2 = upsert_entity(&lt, "pg", "personal:t9-alice").await;
+    lt.store
+        .insert_relation(&e, &e2, "uses", &m, "personal:t9-alice")
+        .await
+        .unwrap();
+    let resp = get_bearer(
+        &app,
+        "/api/graph/entities?seed=lingtai&scope=personal:t9-alice",
+        &alice,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["nodes"].as_array().unwrap().len(), 2, "{v}");
+}
+
+// ---- ⑥别名引用下的实体删除被 FK 拒（快审 F1 收口形态）----
+//
+// 快审 F1 的「孤儿别名 → 200 空子图」在 FK 现实下**不可达**：
+// entity_aliases 对 entities(id) 的 FK（无 CASCADE）拒绝删除被引用的
+// canonical——孤儿别名无法经 DELETE 产生（M56 purge 的真风险是被 FK
+// 卡死整个事务，已由 user_export_purge 的扩测锁定修复）。本测锁住
+// 「FK 拒删」这一数据层不变量本身（门面侧孤儿防御保留为纵深——PG
+// 侧/未来 schema 演进下仍有价值）。
+
+#[tokio::test]
+async fn entity_graph_api_alias_fk_blocks_canonical_delete() {
+    let dir = DataDir::new();
+    let state = entity_state(dir.path());
+    let lt = Arc::clone(&state.lt);
+    let app = build_router(state);
+
+    let e = upsert_entity(&lt, "pg", "personal:default").await;
+    lt.store
+        .link_entity_alias(&e, "postgresql", "personal:default", "dream.entity")
+        .await
+        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+        let r = conn.execute("DELETE FROM entities WHERE id = ?1", rusqlite::params![e]);
+        assert!(
+            r.is_err(),
+            "被别名引用的 canonical 删除应被 FK 拒（无 CASCADE）——孤儿别名不可经此路径产生"
+        );
+    }
+
+    // 别名仍解析正常（canonical 未被删掉）：200 单节点而非 404
+    let resp = get(&app, "/api/graph/entities?seed=postgresql").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["nodes"].as_array().unwrap().len(), 1, "单节点 seed：{v}");
 }

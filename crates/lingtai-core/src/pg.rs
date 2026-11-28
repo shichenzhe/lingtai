@@ -2976,8 +2976,19 @@ impl StoreBackend for PgStore {
         .await
         .context("purge: delete memories")?
         .rows_affected();
-        // ⑤ 图谱：关系先行再实体；判主同谓词（子树同删），共享 scope
-        //    不动（R-M56-5）
+        // ⑤ 图谱：别名→关系→实体（引用方先行：entity_aliases 对
+        //    entities(id) 有 FK 无 CASCADE——不清别名会卡死 entities 的
+        //    DELETE 使整个抹除事务失败，M89 快审 F1 根因修复）；判主同
+        //    谓词（子树同删），共享 scope 不动（R-M56-5）
+        let entity_aliases = sqlx::query(&format!(
+            "DELETE FROM entity_aliases WHERE {}",
+            Self::PERSONAL_PRED
+        ))
+        .bind(&personal)
+        .execute(&mut *tx)
+        .await
+        .context("purge: delete entity_aliases")?
+        .rows_affected();
         let entity_relations = sqlx::query(&format!(
             "DELETE FROM entity_relations WHERE {}",
             Self::PERSONAL_PRED
@@ -3115,6 +3126,7 @@ impl StoreBackend for PgStore {
             edges,
             entities,
             entity_relations,
+            entity_aliases,
             transcripts,
             handoffs,
             events_anonymized,
@@ -3129,6 +3141,7 @@ impl StoreBackend for PgStore {
                 "edges": counts.edges,
                 "entities": counts.entities,
                 "entity_relations": counts.entity_relations,
+                "entity_aliases": counts.entity_aliases,
                 "transcripts": counts.transcripts,
                 "handoffs": counts.handoffs,
                 "events_anonymized": counts.events_anonymized,
@@ -12774,6 +12787,7 @@ mod dual_tests {
                     edges: 1,
                     entities: 2,
                     entity_relations: 1,
+                    entity_aliases: 0,
                     transcripts: 0,
                     handoffs: 0,
                     events_anonymized: 3,
@@ -12940,7 +12954,7 @@ mod dual_tests {
                 ts[0].payload.get("counts"),
                 Some(&serde_json::json!({
                     "memories": 3, "versions": 1, "vectors": 2, "edges": 1,
-                    "entities": 2, "entity_relations": 1,
+                    "entities": 2, "entity_relations": 1, "entity_aliases": 0,
                     "transcripts": 0, "handoffs": 0,
                     "events_anonymized": 3, "surviving_versions_anonymized": 1,
                 })),

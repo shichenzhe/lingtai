@@ -26,8 +26,18 @@
 - serve：路由 `/api/graph/entities` + `EntityNodeDto`/`EntityEdgeDto`/handler（guard/hops/scope 缺省同 graph_view；404 文案含 seed 名与 scope）。e2e 五测 `tests/entities_graph.rs`（邻域+degree 两跳对照/双 miss 404/别名解析 wire 报 canonical/hops 400/ACL 403；含 200 空态单节点）。
 - **双后端等价论证**（M23 先例同款口径）：门面装配层纯 Rust（集合/计数/排序，后端无关）；数据访问全经 `entities_for`/`relations_from_entities`/`resolve_entity_alias`——三 DAO 的 sqlite/PG 逐测等价 M46/M57 已锁。不新增 PG 专属用例。
 - 测试期修正：degree 断言初版误用全图度数语义（pg=2）——R-M89-4 裁定即**子图内**度数（1 跳域 pg=1、2 跳域 pg=2 双断言锁语义）；clippy 两处 from_str 临时 String 改 from_slice。
-- 文档：api.md（路由表+54/66 计数）/api.zh-CN.md（路由行+计数）/architecture.md（§7 实体段补 REST 面一句）。architecture.zh-CN.md 无对应价值段（结构精简），中文面以 api.zh-CN.md 为准。
+- 文档：api.md（路由表+54/66 计数）/api.zh-CN.md（路由行+计数）/architecture.md（§7 实体段补 REST 面一句）+ architecture.zh-CN.md（快审 F3：镜像价值段 495 行确实存在——初版「无对应价值段」论断错误（grep 关键词未中即误判），已补同款 M89 句）。
 - 零漂移面：既有 53 路由与 MCP wire 零触碰；graph_hits 面不动；`/api/graph`（M23 记忆图）不动。
+
+## 三点五、快审七回标（全真命中）
+
+- **F1（Important——深挖升级为 M56 真 bug 修复）**：初判「M56 抹除漏清别名 → 孤儿别名 → 200 空子图」。**测试实证推翻孤儿可达性**：entity_aliases 对 entities(id) 的 FK（无 CASCADE）拒绝删除被引用的 canonical——孤儿不可经 DELETE 产生；真风险是 **purge 删 entities 被 FK 卡死整个事务**（挂过别名的用户无法完成 GDPR 抹除，500）。修复双管：①purge 双后端（sqlite.rs/pg.rs）⑤ 段序改「别名→关系→实体」（引用方先行）+ `PurgeCounts.entity_aliases` additive 字段（tombstone/REST counts 十一键同步）+ purge e2e 扩测（挂别名 → purge 200 + 别名计数 1 + 实体面 REST 404 零残留）②门面孤儿防御保留为纵深（PG 侧/未来 schema 演进下仍有价值）+ FK 拒删不变量测试锁（`entity_graph_api_alias_fk_blocks_canonical_delete`）。
+- **F2（Important）**：实体快照（T0）与关系查询（T1）非同事务——窗口内新提交的边端点可能不在快照。修复：边端点在场过滤（两端不全在快照的边整条丢弃——graph_hits 的 names.get miss continue 同款防御）。
+- **F3**：zh-CN 镜像段漏更（spec 论断错误）——已补（见上）。
+- **F5**：`EntityGraphQuery` 与 `GraphQuery` 字段全同——删重复 struct 复用（双 seed 语义差异在共用 struct 注释标明）。
+- **F7**：正向显式 scope 无测试（只有 denied 方向盖不住 guard 接线过宽回归）——测试⑤扩为 denied 403 + 本人 scope 200 双断言。
+- **F4（记档不修）**：miss 路径全表扫描（devqa 规模 ~3k 行 String clone/请求）——graph_hits 同款「起步形态」已知边界；按 ids 取实体的 DAO 面与按 id 验证在场的查询缺口是后续优化路。
+- **F6（记档不修）**：测试夹具（DataDir/create_user）复制自 graph.rs 未提升 common——机械重构跨文件动既有测试，Minor 记跟进池。
 
 ## 四、递延记档
 
