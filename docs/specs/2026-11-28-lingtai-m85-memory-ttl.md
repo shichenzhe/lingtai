@@ -48,3 +48,10 @@
 - **F5（性能门）**：v21 迁移双后端补部分索引 `idx_memories_ttl`（`WHERE expires_at IS NOT NULL`）；trait `has_ttl_memories()`（EXISTS 走索引 O(1)）；pure BM25 降级路 TTL 过滤门先行——无 TTL 世界回到零额外候选加载。
 - **F6（no-op 字段改口）**：dream merge/upgrade 的 `include_expired: true` 改回 false + 注释改口（bm25_search 路径不消费该 flag——索引检索天然含过期行 = 治理全量本义，不设字段免误导）。
 - 修复回合回归：serve 端到端测扩 PATCH 三断言（续期复见/不传保旧/非法 400）。
+
+## 五、合并与终审（2026-11-28 收尾记录）
+
+- **合并**：no-ff merge commit **f0b9101**（双父 3e7fd3b + 2f9a0be，协调会话代执行；merge-tree 幂等重算树逐位一致硬终验）。全链：四件核验 → 轻量终审 → 两 Important 清偿（2f9a0be）→ accept-m3 分支树全段 PASS 免复跑（零交汇树恒等）。
+- **终审 READY_WITH_MINOR + 两 Important 清偿**（协调派修 2f9a0be，TDD 绿）：I-1 Web UI 编辑面 ui_edit 构造 `expires_at: None` 静默清 TTL → 改 `old.expires_at.clone()` 保旧（与 PATCH 语义对齐——快审 F1 的姊妹漏网）；I-2 `/api/index`（index_view）裸 list_memories 漏滤过期行 → 显式传 exclude（F2 延伸面）。
+- **三 Minor 留跟进池**：①`/api/graph` 邻域查询无 TTL 滤（过期记忆的图谱邻接仍可达）②Web UI 列表无 TTL 指示（治理面可视性）③PG `DROP COLUMN` 残态自愈测缺（v21 列探针无专测）。下次触碰对应面顺手补。
+- **性能边界终态**：v21 部分索引 + has_ttl 门落地后，无 TTL 世界零额外候选加载（快审 F5 收口，原 spec 性能边界的「恒全量加载」顾虑已消）。
