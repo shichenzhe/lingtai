@@ -92,7 +92,7 @@
 |---|---|---|---|---|
 | D1 | 编码双向回注 | 记忆/skill 产物 → 消费方 CLAUDE.md/AGENTS.md/skills 目录落盘通道（M55 skill-md + M63 install 零件在；插件战卡位：Mem0/Zep/Supermemory 四家全下场） | Mem0 / Zep / Supermemory | **M88 已合并 main（62fbe52，2026-11-28）**（用户裁定：只加 claude-md target 最小增量 + render 层与 AGENTS.md 同构；快审 F1 修复后文件级为 marker 段合并——段外用户手写内容保留，R-M88-4；终审 READY_WITH_MINOR，M1 协调清偿、M2+Nit×3 跟进池；watch 自动化/install 联动递延） |
 | D2 | 推理型查询 API | Smart Query 式多跳 agentic 检索 / Honcho .chat() 分档推理 | Zep / Honcho | 记档 |
-| D3 | 图导航/子图 API | 实体图谱补 `list_neighbors`/degree 排序/k 跳子图/hyperedges（现仅检索面 graph_hits） | Zep v4 | **M89 实施中 2026-11-28**（用户裁定：实体邻域+degree——`GET /api/graph/entities` seed+hops+子图内无向 degree；子图导出/hyperedges 递延记档） |
+| D3 | 图导航/子图 API | 实体图谱补 `list_neighbors`/degree 排序/k 跳子图/hyperedges（现仅检索面 graph_hits） | Zep v4 | **M89 已合并 main（5904aa8，2026-11-28）**（用户裁定：实体邻域+degree——`GET /api/graph/entities` 第 54 路由 seed+hops+子图内无向 degree；快审 F1 深挖出 M56 purge 别名 FK 卡死真 bug 一并修复〔十一计数键〕；opus 六维终审 READY_TO_MERGE；子图导出/hyperedges 递延记档） |
 | D4 | User Profiles API | dream profile pass 已有，缺对外 get/generate 结构化画像 API | Mem0 | 记档 |
 | D5 | 多模态摄取 | **PDF 先行**（文本抽取通道，可复用 M74 docs 摄取架构）；音频转录/视频后续 | Supermemory / Basic Memory / Cognee | **PDF → M87 已合并 main（7b0ef50，2026-11-28）**（docs 通道扩展 + pdf-extract 分块多段 `-pNNN`；终审 C1 修复回合闭环）；音视频记档 |
 | D6 | SaaS 连接器生态 | Slack/Notion/OneDrive/Telegram 等 | Supermemory(500) / Cognee(12+) | 记档 |
@@ -111,7 +111,7 @@
 - [~] **A 组治理包**：A1 / A2 / A3 / A4 / A6 / A7（拆条领取：A1 已由 M85 收口〔f0b9101〕，余 **A2/A3/A4/A6/A7 → M86 协调线实施中** 2026-11-28）
 - [x] **A8 transcripts 保留策略** → M83（2026-11-28 已合并 main 4b1b399：v20 tombstone + 硬默认 30 天 + 两档豁免 + 快审五修一论证，终审 READY_WITH_MINOR 两 Minor 留跟进池）
 - [x] **D1 编码双向回注** → M88（2026-11-28 已合并 main 62fbe52：claude-md target + marker 段合并语义，快审五修+终审 M1 协调清偿）
-- [~] **D3 图导航/子图 API** → M89 实施中（2026-11-28 领取，实体邻域+degree）
+- [x] **D3 图导航/子图 API** → M89（2026-11-28 已合并 main 5904aa8：实体邻域+degree + M56 purge FK 修复顺带收口）
 - [x] **D5-PDF 多模态第一步** → M87（2026-11-28 已合并 main 7b0ef50：pdf-extract 分块多段，终审 BLOCKED→C1 清偿→复核 READY）
 
 **记档不领取**：A5、B1、B2、C1–C4、D2、D4、D5（音视频）、D6–D9、D11、D12；D10 归既有递延池。
