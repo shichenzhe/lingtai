@@ -605,6 +605,7 @@ async fn encode_owner(
                         lt,
                         chat_audit,
                         &mem,
+                        owner,
                         redact,
                         &mut report.redacted,
                     )

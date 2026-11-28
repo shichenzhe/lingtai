@@ -688,10 +688,19 @@ pub async fn promote_pass(
             report.l1.promoted += 1;
             // M43 on-write 横向对账钩子（encode 同款——仅 Active 晋升挂：
             // pending 提议未经自动批准，不得以未批准内容触发对账归档；
-            // 钩子失败计数跳过不阻断）
+            // 钩子失败计数跳过不阻断）。owner（M86 A3）= 源记忆 owner
+            // （三段 personal scope 首段——晋升副本矛盾时该 owner 是
+            // project 的 ACL 写者，天然适格裁决人）
             let mut redacted = 0usize;
-            match crate::audit_write::cross_check(lt.as_ref(), &chat, &mem, redact, &mut redacted)
-                .await
+            match crate::audit_write::cross_check(
+                lt.as_ref(),
+                &chat,
+                &mem,
+                &owner,
+                redact,
+                &mut redacted,
+            )
+            .await
             {
                 crate::audit_write::Outcome::Decided(_) | crate::audit_write::Outcome::Gated => {}
                 _ => {
@@ -871,10 +880,19 @@ pub async fn promote_pass(
             }
             report.l2.generalized += 1;
             // M43 on-write 横向对账钩子（仅 Active 泛化挂，同 L1；失败
-            // 计数跳过不阻断）
+            // 计数跳过不阻断）。owner（M86 A3）= DEFAULT_OWNER——L2 候选
+            // 是两段 project scope，无个人归属段；泛化副本（team scope）
+            // 的矛盾记录落恒定 owner，超管面全量可见
             let mut redacted = 0usize;
-            match crate::audit_write::cross_check(lt.as_ref(), &chat, &mem, redact, &mut redacted)
-                .await
+            match crate::audit_write::cross_check(
+                lt.as_ref(),
+                &chat,
+                &mem,
+                crate::encode::DEFAULT_OWNER,
+                redact,
+                &mut redacted,
+            )
+            .await
             {
                 crate::audit_write::Outcome::Decided(_) | crate::audit_write::Outcome::Gated => {}
                 _ => {

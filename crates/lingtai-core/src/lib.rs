@@ -121,6 +121,12 @@ pub const EVENT_MEMORY_DEPRECATE_PROPOSED: &str = "memory.deprecate_proposed";
 pub const EVENT_MEMORY_DEPRECATE_APPLIED: &str = "memory.deprecate_applied";
 /// （M52）检索反馈信号事件 kind（采集面唯一写入门面 `Lingtai::feedback`）。
 pub const EVENT_MEMORY_FEEDBACK: &str = "memory.feedback";
+/// （M86 A3，spec 2026-11-28）矛盾记录落表事件 kind：dream 两分支
+/// （audit_write new_suspect / audit unverifiable）置 Conflict 后追加落
+/// conflicts 行时照落，payload 带 `conflict_id`/`left`/`right`/`kind`
+/// （additive 四键；right 单侧形态显式 null）。沿 events 表既有
+/// `<域>.<动作>` 命名风格（dream.encode / memories.approved / …）。
+pub const CONFLICT_OPENED_EVENT_KIND: &str = "conflicts.opened";
 /// 联动失效的系统身份（R-M14-2）：沿 human:/dream/sync: 惯例的 actor
 /// 常量——重捕获是 capture 子系统的机器行为，非人工编辑。
 const INVALIDATE_ACTOR: &str = "capture";
@@ -8568,6 +8574,34 @@ mod hybrid_tests {
         ) -> anyhow::Result<Vec<crate::backend::Event>> {
             crate::backend::StoreBackend::list_events_by_kind(self.inner.as_ref(), kind, limit)
                 .await
+        }
+        // M86 A3：trait 扩口（编译期强制补齐）——转发即可（毒针面只覆盖
+        // touch/list/aliases/knn/vectors，矛盾裁决表无注入面）
+        async fn insert_conflict(
+            &self,
+            c: &crate::model::NewConflict,
+        ) -> anyhow::Result<crate::model::ConflictRecord> {
+            crate::backend::StoreBackend::insert_conflict(self.inner.as_ref(), c).await
+        }
+        async fn list_conflicts(
+            &self,
+            owner: Option<&str>,
+            statuses: &[crate::model::ConflictStatus],
+            limit: u32,
+        ) -> anyhow::Result<Vec<crate::model::ConflictRecord>> {
+            crate::backend::StoreBackend::list_conflicts(
+                self.inner.as_ref(),
+                owner,
+                statuses,
+                limit,
+            )
+            .await
+        }
+        async fn get_conflict(
+            &self,
+            id: &str,
+        ) -> anyhow::Result<Option<crate::model::ConflictRecord>> {
+            crate::backend::StoreBackend::get_conflict(self.inner.as_ref(), id).await
         }
         async fn snapshot_to(&self, dst: &std::path::Path) -> anyhow::Result<()> {
             crate::backend::StoreBackend::snapshot_to(self.inner.as_ref(), dst).await

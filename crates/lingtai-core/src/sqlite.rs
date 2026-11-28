@@ -27,16 +27,16 @@ use crate::backend::{
     ScopeMetaRow, ScopeSel, ScopeView, StatsCounts, StoreBackend, TeamMemberRow, TimeRange,
     TokenRecord, TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow,
     Visibility, canonical_edge, ensure_acl_input, ensure_alias_input, ensure_alias_name,
-    ensure_asof_input, ensure_edge_hops, ensure_edge_input, ensure_edge_scopes,
-    ensure_entity_input, ensure_handoff_input, ensure_relation_input, ensure_relation_scopes,
-    ensure_scope_input, ensure_user_exists, escape_like, normalize_entity_name, purged_actor,
-    valid_username_shape,
+    ensure_asof_input, ensure_conflict_input, ensure_edge_hops, ensure_edge_input,
+    ensure_edge_scopes, ensure_entity_input, ensure_handoff_input, ensure_relation_input,
+    ensure_relation_scopes, ensure_scope_input, ensure_user_exists, escape_like,
+    normalize_entity_name, purged_actor, valid_username_shape,
 };
 use crate::model::{
-    CoreError, DEPRECATE_PROPOSAL_POINTER_PREFIX, EDIT_PROPOSAL_POINTER_PREFIX, HandoffRecord,
-    HandoffStatus, Memory, MemoryStatus, MemoryType, NewEvent, NewHandoff, NewMemory,
-    NewTranscript, ProposalKind, ProposalPatch, TranscriptRecord, is_proposal_memory,
-    proposal_kind_of,
+    ConflictKind, ConflictRecord, ConflictStatus, CoreError, DEPRECATE_PROPOSAL_POINTER_PREFIX,
+    EDIT_PROPOSAL_POINTER_PREFIX, HandoffRecord, HandoffStatus, Memory, MemoryStatus, MemoryType,
+    NewConflict, NewEvent, NewHandoff, NewMemory, NewTranscript, ProposalKind, ProposalPatch,
+    TranscriptRecord, is_proposal_memory, proposal_kind_of,
 };
 
 /// 建表 DDL（spec §5.1 原文）。
@@ -4622,6 +4622,147 @@ impl SqliteStore {
         Ok(())
     }
 
+    // ---- M86：conflicts 矛盾裁决表 DAO（v22 表；与 PG 实现等价，双后端
+    // 同形——dual_tests 参数化锁定） ----
+
+    /// conflicts 表查询列（顺序与 [`SqliteStore::row_to_conflict`] 对应，
+    /// PG `CONFLICT_COLS` 同形）。
+    const CONFLICT_COLS: &str = "id, owner, kind, left_id, right_id, status, evidence, \
+         resolution, resolved_by, resolved_at, created_at";
+
+    /// 行 → [`ConflictRecord`]：kind/status 坏值（外部手工改库绕 CHECK 的
+    /// 理论残态）→ 数据损坏 `CoreError::Invalid`（handoff status 先例，
+    /// [`from_sql_conv`] 包装）。
+    fn row_to_conflict(r: &rusqlite::Row<'_>) -> rusqlite::Result<ConflictRecord> {
+        let kind_s: String = r.get(2)?;
+        let kind = ConflictKind::parse(&kind_s).ok_or_else(|| {
+            from_sql_conv(
+                2,
+                CoreError::Invalid(format!("bad conflict kind: {kind_s}")),
+            )
+        })?;
+        let status_s: String = r.get(5)?;
+        let status = ConflictStatus::parse(&status_s).ok_or_else(|| {
+            from_sql_conv(
+                5,
+                CoreError::Invalid(format!("bad conflict status: {status_s}")),
+            )
+        })?;
+        Ok(ConflictRecord {
+            id: r.get(0)?,
+            owner: r.get(1)?,
+            kind,
+            left_id: r.get(3)?,
+            right_id: r.get(4)?,
+            status,
+            evidence: r.get(6)?,
+            resolution: r.get(7)?,
+            resolved_by: r.get(8)?,
+            resolved_at: r.get(9)?,
+            created_at: r.get(10)?,
+        })
+    }
+
+    /// 落矛盾记录（M86 A3，契约源 = backend.rs trait 文档）：id 生成在
+    /// conn 锁内（R-M64-8 序化域纪律——conflicts 队列无 id 游标消费面
+    /// 〔读序走 created_at DESC〕，锁内生成仅保持「生成序 == 提交序」
+    /// 的一致性纪律，沿 append_event 同款）；status 恒 open 初态、终态
+    /// 三列 NULL（resolved/dismissed 归 T4 裁决面）。写入校验
+    /// [`ensure_conflict_input`]；**重复落表不合并**（保留全量审计轨迹）。
+    pub(crate) fn insert_conflict(&self, c: &NewConflict) -> anyhow::Result<ConflictRecord> {
+        ensure_conflict_input(c)?;
+        let conn = self.inner.conn.lock().unwrap();
+        let id = new_ulid();
+        let now = now_rfc3339();
+        conn.execute(
+            "INSERT INTO conflicts (id, owner, kind, left_id, right_id, status, evidence, \
+                 resolution, resolved_by, resolved_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, NULL, NULL, NULL, ?7)",
+            params![
+                id,
+                c.owner,
+                c.kind.as_str(),
+                c.left_id,
+                c.right_id,
+                c.evidence,
+                now
+            ],
+        )
+        .context("insert conflict")?;
+        Ok(ConflictRecord {
+            id,
+            owner: c.owner.clone(),
+            kind: c.kind,
+            left_id: c.left_id.clone(),
+            right_id: c.right_id.clone(),
+            status: ConflictStatus::Open,
+            evidence: c.evidence.clone(),
+            resolution: None,
+            resolved_by: None,
+            resolved_at: None,
+            created_at: now,
+        })
+    }
+
+    /// 矛盾记录列表（M86 A3，契约源 = backend.rs trait 文档）：owner
+    /// 过滤（None = 全量——门在 serve 层，DAO 不判权限）+ 状态过滤
+    /// （空切片 = 不过滤）+ limit；WHERE 片段动态拼装（占位从 ?1 起按
+    /// 绑定序连续铺开，[`rusqlite::params_from_iter`] 同构——handoff
+    /// 方向/状态双过滤的手法推广）；确定性排序 `created_at DESC, id ASC`。
+    pub(crate) fn list_conflicts(
+        &self,
+        owner: Option<&str>,
+        statuses: &[ConflictStatus],
+        limit: u32,
+    ) -> anyhow::Result<Vec<ConflictRecord>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut sql = format!("SELECT {} FROM conflicts", Self::CONFLICT_COLS);
+        // 异质参数（TEXT 过滤值 + INTEGER limit）——Value 形态统一承载，
+        // limit 以真整数绑定（不依赖 SQLite 对 TEXT 占位的数值语境转换）
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        let mut clauses: Vec<String> = Vec::new();
+        if let Some(o) = owner {
+            clauses.push(format!("owner = ?{}", args.len() + 1));
+            args.push(rusqlite::types::Value::from(o.to_string()));
+        }
+        if !statuses.is_empty() {
+            let placeholders = (0..statuses.len())
+                .map(|i| format!("?{}", args.len() + i + 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            clauses.push(format!("status IN ({placeholders})"));
+            args.extend(
+                statuses
+                    .iter()
+                    .map(|s| rusqlite::types::Value::from(s.as_str().to_string())),
+            );
+        }
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        sql.push_str(" ORDER BY created_at DESC, id ASC LIMIT ?");
+        args.push(rusqlite::types::Value::from(limit as i64));
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), Self::row_to_conflict)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 按 id 原样读矛盾记录；未命中 → None。
+    pub(crate) fn get_conflict(&self, id: &str) -> anyhow::Result<Option<ConflictRecord>> {
+        let conn = self.inner.conn.lock().unwrap();
+        conn.query_row(
+            &format!(
+                "SELECT {} FROM conflicts WHERE id = ?1",
+                Self::CONFLICT_COLS
+            ),
+            params![id],
+            Self::row_to_conflict,
+        )
+        .optional()
+        .map_err(anyhow::Error::from)
+    }
+
     /// 游标增量读事件（M64 投递面）：`id > after_id ORDER BY id ASC LIMIT n`
     /// ——ULID 时间有序走 PK 索引；空串 after_id = 从头。payload TEXT 解码
     /// 回 JSON 值（同 [`Self::list_events_by_kind`]；NULL 行 fail-open 空对象）。
@@ -5655,6 +5796,32 @@ impl StoreBackend for SqliteStore {
         let id = id.to_string();
         let cursor = last_delivered_id.to_string();
         on_blocking_pool(move || store.set_webhook_cursor(&id, &cursor)).await
+    }
+
+    // ---- M86：conflicts 矛盾裁决表三法桥接（v22 表） ----
+
+    async fn insert_conflict(&self, c: &NewConflict) -> anyhow::Result<ConflictRecord> {
+        let store = self.clone();
+        let c = c.clone();
+        on_blocking_pool(move || store.insert_conflict(&c)).await
+    }
+
+    async fn list_conflicts(
+        &self,
+        owner: Option<&str>,
+        statuses: &[ConflictStatus],
+        limit: u32,
+    ) -> anyhow::Result<Vec<ConflictRecord>> {
+        let store = self.clone();
+        let owner = owner.map(str::to_string);
+        let statuses = statuses.to_vec();
+        on_blocking_pool(move || store.list_conflicts(owner.as_deref(), &statuses, limit)).await
+    }
+
+    async fn get_conflict(&self, id: &str) -> anyhow::Result<Option<ConflictRecord>> {
+        let store = self.clone();
+        let id = id.to_string();
+        on_blocking_pool(move || store.get_conflict(&id)).await
     }
 
     async fn list_events_since(

@@ -13,15 +13,24 @@
 //! Err 的差异锚）。另锁：近邻排除新条自身、knn 限同 scope（异 scope
 //! 向量恒等也不串检）、查询向量 embed_text 同域、请求形状（prompt
 //! 逐字 + user JSON）。
+//! M86（A3，spec 2026-11-28）：③ 扩展——new_suspect 追加落 conflicts
+//! 行（kind=on_write_suspect / 左旧右新 / open / evidence 脱敏摘要）+
+//! `conflicts.opened` 事件（payload conflict_id/left/right/kind additive）
+//! ；非触发分支（supersede/coexist/consistent/unverifiable）零落行。
 
+use lingtai_core::CONFLICT_OPENED_EVENT_KIND;
 use lingtai_core::Lingtai;
 use lingtai_core::llm::{ChatCfg, ChatClient, EmbedCfg};
-use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+use lingtai_core::model::{ConflictKind, ConflictStatus, MemoryStatus, MemoryType, NewMemory};
 use lingtai_core::vector::Embedder;
 use lingtai_dream::audit_write::{CROSS_CHECK_SYSTEM_PROMPT, Outcome, Verdict, cross_check};
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// 对账落表的 conflicts 行归属 owner（与 SCOPE `personal:hjx` 的记忆归属
+/// 一致——调用方显式传入，M86 A3 的 cross_check owner 参数）。
+const OWNER: &str = "hjx";
 
 /// 对账查询向量（假 embeddings 对任意输入恒回）——2 维平面第一象限。
 const Q: [f32; 2] = [0.95, 0.15];
@@ -165,6 +174,26 @@ fn user_json_of(req: &wiremock::Request) -> serde_json::Value {
     serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap()
 }
 
+/// M86 A3 非触发面共用断言：零 conflicts 行 + 零 `conflicts.opened` 事件。
+async fn assert_conflicts_empty(lt: &Lingtai, ctx: &str) {
+    assert!(
+        lt.store
+            .list_conflicts(None, &[], 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "{ctx}：不落矛盾行"
+    );
+    assert!(
+        lt.store
+            .list_events_by_kind(CONFLICT_OPENED_EVENT_KIND, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "{ctx}：不落 conflicts.opened 事件"
+    );
+}
+
 const SCOPE: &str = "personal:hjx";
 
 /// ① 矛盾对（同 scope 新旧矛盾）→ SupersedeOld：旧条 archived（落款
@@ -192,7 +221,7 @@ async fn contradiction_supersedes_old_archives_and_appends_event() {
     )
     .await;
 
-    let outcome = cross_check(&lt, &chat, &new, false, &mut 0).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await;
     assert_eq!(
         outcome,
         Outcome::Decided(Verdict::SupersedeOld {
@@ -266,6 +295,9 @@ async fn contradiction_supersedes_old_archives_and_appends_event() {
         user["neighbors"][0]["body"],
         json!("本仓库统一用 pnpm 管理依赖。")
     );
+
+    // M86 A3：supersede 非触发面——零 conflicts 行、零 opened 事件
+    assert_conflicts_empty(&lt, "supersede 正常路不落矛盾行").await;
 }
 
 /// ① 伴生：新条向量已落库时（encode 的后台嵌入与对账并发——竞态窗）
@@ -285,7 +317,7 @@ async fn neighbor_retrieval_excludes_the_new_memory_itself() {
         r#"{"verdict":"supersede","reason":"pnpm 与 npm 矛盾，新记忆正确","old":1}"#,
     )
     .await;
-    let outcome = cross_check(&lt, &chat, &new, false, &mut 0).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await;
     assert_eq!(
         outcome,
         Outcome::Decided(Verdict::SupersedeOld {
@@ -318,7 +350,7 @@ async fn coexist_and_consistent_leave_both_active_no_action() {
 
         let (server, chat) =
             chat_returning(&format!(r#"{{"verdict":"{verdict}","reason":"依据"}}"#)).await;
-        let outcome = cross_check(&lt, &chat, &new, false, &mut 0).await;
+        let outcome = cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await;
         assert_eq!(
             outcome,
             Outcome::Decided(match verdict {
@@ -345,6 +377,7 @@ async fn coexist_and_consistent_leave_both_active_no_action() {
             approved_payloads(dir.path()).is_empty(),
             "{verdict}：不落 approved 事件"
         );
+        assert_conflicts_empty(&lt, &format!("{verdict}：不落矛盾行")).await;
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 }
@@ -363,7 +396,7 @@ async fn new_suspect_flags_new_conflict_visible_in_review() {
     let (_s, chat) =
         chat_returning(r#"{"verdict":"new_suspect","reason":"旧记忆更可信，新记忆可疑","old":1}"#)
             .await;
-    let outcome = cross_check(&lt, &chat, &new, false, &mut 0).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await;
     assert_eq!(
         outcome,
         Outcome::Decided(Verdict::NewSuspect {
@@ -402,6 +435,177 @@ async fn new_suspect_flags_new_conflict_visible_in_review() {
     assert_eq!(conflicts[0].id, new.id);
 }
 
+/// ③ M86（A3，spec 2026-11-28）：new_suspect 追加落 conflicts 行——
+/// kind=on_write_suspect、left=矛盾旧条、right=嫌疑新条（左旧右新）、
+/// status=open、owner=调用方传入的新记忆归属、evidence=LLM 一句依据
+/// （redact 通道产物；关态直通原文）——**既有置 Conflict 行为不变**
+/// （纯追加）。事件 `conflicts.opened`（actor=dream，payload 四键
+/// conflict_id/left/right/kind additive；conflict_id 与行 id 互证）。
+#[tokio::test]
+async fn new_suspect_inserts_conflict_row_and_opened_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lt, _embed_server) = knn_harness(dir.path(), Q).await;
+    let old = active_memory(&lt, SCOPE, "选型 pnpm", "本仓库统一用 pnpm 管理依赖。").await;
+    seed_vector(&lt, &old.id, NEAR).await;
+    let new = active_memory(&lt, SCOPE, "选型 npm", "本仓库统一用 npm 管理依赖。").await;
+
+    let (_s, chat) =
+        chat_returning(r#"{"verdict":"new_suspect","reason":"旧记忆更可信，新记忆可疑","old":1}"#)
+            .await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await;
+    assert_eq!(
+        outcome,
+        Outcome::Decided(Verdict::NewSuspect {
+            old_id: Some(old.id.clone())
+        })
+    );
+
+    // conflicts 行：恰一行，矛盾对左旧右新、初态 open、裁决面字段全空
+    let rows = lt.store.list_conflicts(None, &[], 10).await.unwrap();
+    assert_eq!(rows.len(), 1, "new_suspect 恰落一行矛盾记录");
+    let row = &rows[0];
+    assert_eq!(row.kind, ConflictKind::OnWriteSuspect, "两源枚举之一");
+    assert_eq!(row.left_id, old.id, "left = 矛盾旧条");
+    assert_eq!(
+        row.right_id.as_deref(),
+        Some(new.id.as_str()),
+        "right = 嫌疑新条"
+    );
+    assert_eq!(row.status, ConflictStatus::Open, "初态 open");
+    assert_eq!(row.owner, OWNER, "owner 与新记忆归属一致");
+    assert_eq!(
+        row.evidence.as_deref(),
+        Some("旧记忆更可信，新记忆可疑"),
+        "evidence = LLM 依据（关态直通）"
+    );
+    assert_eq!(row.resolution, None, "裁决结论留空（待人工）");
+    assert_eq!(row.resolved_by, None);
+    assert_eq!(row.resolved_at, None);
+    assert!(!row.created_at.is_empty(), "created_at 服务端生成");
+    // get_conflict 按 id 直取同形（与 list 读回一致）
+    assert_eq!(
+        lt.store.get_conflict(&row.id).await.unwrap().as_ref(),
+        Some(row),
+        "get_conflict 命中同形"
+    );
+    assert!(
+        lt.store
+            .get_conflict("01nonexistent")
+            .await
+            .unwrap()
+            .is_none(),
+        "未命中 None"
+    );
+
+    // conflicts.opened 事件：actor=dream、payload 四键（right 显式非 null）
+    let evs = lt
+        .store
+        .list_events_by_kind(CONFLICT_OPENED_EVENT_KIND, 10)
+        .await
+        .unwrap();
+    assert_eq!(evs.len(), 1, "恰一条 opened 事件");
+    assert_eq!(evs[0].actor, "dream");
+    assert_eq!(evs[0].kind, CONFLICT_OPENED_EVENT_KIND);
+    assert_eq!(
+        evs[0].payload,
+        json!({
+            "conflict_id": row.id,
+            "left": old.id,
+            "right": new.id,
+            "kind": "on_write_suspect",
+        }),
+        "payload 键面：conflict_id/left/right/kind（additive，id 与行互证）"
+    );
+
+    // 既有行为不变锚：新条 Conflict 进 /review、旧条不动
+    assert_eq!(
+        lt.store.get_memory(&new.id).await.unwrap().unwrap().status,
+        MemoryStatus::Conflict
+    );
+    assert_eq!(
+        lt.store.get_memory(&old.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
+}
+
+/// ③ 伴生（M86 A3）：new_suspect 无 old 字段（LLM 指不出矛盾对象）→
+/// 仍落行——退化**单侧形态** left=新条、right=NULL（right NULL = 裁决
+/// 对象即 left，与 unverifiable 单侧同构；队列不漏 flagged 记忆），
+/// 事件 payload right=null。
+#[tokio::test]
+async fn new_suspect_without_old_inserts_single_sided_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lt, _embed_server) = knn_harness(dir.path(), Q).await;
+    let old = active_memory(&lt, SCOPE, "选型 pnpm", "本仓库统一用 pnpm 管理依赖。").await;
+    seed_vector(&lt, &old.id, NEAR).await;
+    let new = active_memory(&lt, SCOPE, "选型 npm", "本仓库统一用 npm 管理依赖。").await;
+
+    let (_s, chat) = chat_returning(r#"{"verdict":"new_suspect","reason":"可疑"}"#).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await;
+    assert_eq!(
+        outcome,
+        Outcome::Decided(Verdict::NewSuspect { old_id: None })
+    );
+
+    let rows = lt.store.list_conflicts(None, &[], 10).await.unwrap();
+    assert_eq!(rows.len(), 1, "无 old 也落行（队列完整）");
+    assert_eq!(rows[0].kind, ConflictKind::OnWriteSuspect);
+    assert_eq!(rows[0].left_id, new.id, "单侧形态：left = 嫌疑新条自身");
+    assert_eq!(rows[0].right_id, None, "right NULL（无矛盾对侧）");
+    assert_eq!(rows[0].status, ConflictStatus::Open);
+    let evs = lt
+        .store
+        .list_events_by_kind(CONFLICT_OPENED_EVENT_KIND, 10)
+        .await
+        .unwrap();
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].payload["conflict_id"], json!(rows[0].id));
+    assert_eq!(evs[0].payload["left"], json!(new.id));
+    assert_eq!(
+        evs[0].payload["right"],
+        serde_json::Value::Null,
+        "right=null"
+    );
+    assert_eq!(evs[0].payload["kind"], json!("on_write_suspect"));
+}
+
+/// ③ 伴生（M86 A3）：evidence 经 redact 通道——开态下 LLM 依据中的凭据
+/// 形态替换为 `[REDACTED:*]` 后入表（脱敏摘要），命中计入 redacted 出参
+/// （并入 encode 报告面）。
+#[tokio::test]
+async fn new_suspect_evidence_redacted_when_redact_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lt, _embed_server) = knn_harness(dir.path(), Q).await;
+    let old = active_memory(&lt, SCOPE, "选型 pnpm", "本仓库统一用 pnpm 管理依赖。").await;
+    seed_vector(&lt, &old.id, NEAR).await;
+    let new = active_memory(&lt, SCOPE, "选型 npm", "本仓库统一用 npm 管理依赖。").await;
+
+    let (_s, chat) = chat_returning(
+        r#"{"verdict":"new_suspect","reason":"新条回显了密钥 sk-abcdefghijklmnopqrst 与旧条矛盾","old":1}"#,
+    )
+    .await;
+    let mut redacted = 0usize;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, true, &mut redacted).await;
+    assert_eq!(
+        outcome,
+        Outcome::Decided(Verdict::NewSuspect {
+            old_id: Some(old.id.clone())
+        })
+    );
+    let rows = lt.store.list_conflicts(None, &[], 10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let evidence = rows[0].evidence.as_deref().unwrap_or_default();
+    assert!(
+        evidence.contains("[REDACTED:api_key]"),
+        "凭据形态替换后入表：{evidence}"
+    );
+    assert!(
+        !evidence.contains("sk-abcdefghijklmnopqrst"),
+        "原凭据不得入表：{evidence}"
+    );
+    assert!(redacted >= 1, "命中计入 redacted 出参（实测 {redacted}）");
+}
+
 /// ③ 伴生：new_suspect 无 old 字段（LLM 指不出矛盾对象）→ 仍置 conflict，
 /// 落款退通用文案（安全阀不依赖 LLM 给全字段）。
 #[tokio::test]
@@ -413,7 +617,7 @@ async fn new_suspect_without_old_still_flags_generic_reason() {
     let new = active_memory(&lt, SCOPE, "选型 npm", "本仓库统一用 npm 管理依赖。").await;
 
     let (_s, chat) = chat_returning(r#"{"verdict":"new_suspect","reason":"可疑"}"#).await;
-    let outcome = cross_check(&lt, &chat, &new, false, &mut 0).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await;
     assert_eq!(
         outcome,
         Outcome::Decided(Verdict::NewSuspect { old_id: None })
@@ -447,7 +651,7 @@ async fn no_neighbors_gates_without_llm_call() {
     let new = active_memory(&lt, SCOPE, "无关", "周一站会改到下午三点。").await;
 
     let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
-    let outcome = cross_check(&lt, &chat, &new, false, &mut 0).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await;
     assert_eq!(outcome, Outcome::Gated, "无近邻 → 门下（零 LLM 调用）");
     assert!(server.received_requests().await.unwrap().is_empty());
     assert_eq!(
@@ -474,7 +678,7 @@ async fn low_similarity_top1_gates_without_llm_call() {
     let new = active_memory(&lt, SCOPE, "选型", "本仓库统一用 npm 管理依赖。").await;
 
     let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
-    let outcome = cross_check(&lt, &chat, &new, false, &mut 0).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await;
     assert_eq!(
         outcome,
         Outcome::Gated,
@@ -538,7 +742,7 @@ async fn pending_crowd_does_not_push_active_out_of_recall_window() {
         r#"{"verdict":"supersede","reason":"旧记忆称 pnpm，新记忆纠正为 npm","old":1}"#,
     )
     .await;
-    let outcome = cross_check(&lt, &chat, &new, false, &mut 0).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await;
     assert_eq!(
         outcome,
         Outcome::Decided(Verdict::SupersedeOld {
@@ -567,7 +771,7 @@ async fn no_embedder_gates_without_llm_call() {
     let new = active_memory(&lt, SCOPE, "选型 npm", "本仓库统一用 npm 管理依赖。").await;
 
     let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
-    let outcome = cross_check(&lt, &chat, &new, false, &mut 0).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await;
     assert_eq!(
         outcome,
         Outcome::Gated,
@@ -605,7 +809,7 @@ async fn embed_http_5xx_counts_retrieval_error() {
     let (chat_server, chat) =
         chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
     assert_eq!(
-        cross_check(&lt, &chat, &new, false, &mut 0).await,
+        cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await,
         Outcome::RetrievalError,
         "嵌入失败 = 检索前提失败（归既有 RetrievalError 分类）"
     );
@@ -643,7 +847,7 @@ async fn failure_classes_skip_without_blocking_or_actions() {
         .await;
     let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
     assert_eq!(
-        cross_check(&lt, &chat, &new, false, &mut 0).await,
+        cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await,
         Outcome::LlmError
     );
     assert_eq!(
@@ -654,7 +858,7 @@ async fn failure_classes_skip_without_blocking_or_actions() {
     // 不可达（连接被拒）→ 同 LlmError skip（不是 Err）
     let dead = dead_chat();
     assert_eq!(
-        cross_check(&lt, &dead, &new, false, &mut 0).await,
+        cross_check(&lt, &dead, &new, OWNER, false, &mut 0).await,
         Outcome::LlmError,
         "不可达在 on-write 钩子是单条 skip（encode 主路优先）"
     );
@@ -662,7 +866,7 @@ async fn failure_classes_skip_without_blocking_or_actions() {
     // 坏 JSON → ParseFail
     let (_s, chat) = chat_returning("这不是 JSON 对象（坏输出演示）").await;
     assert_eq!(
-        cross_check(&lt, &chat, &new, false, &mut 0).await,
+        cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await,
         Outcome::ParseFail
     );
 
@@ -674,7 +878,7 @@ async fn failure_classes_skip_without_blocking_or_actions() {
     ] {
         let (_s, chat) = chat_returning(raw).await;
         assert_eq!(
-            cross_check(&lt, &chat, &new, false, &mut 0).await,
+            cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await,
             Outcome::ParseFail,
             "坏 old 序号按解析失败计：{raw}"
         );
@@ -690,7 +894,8 @@ async fn failure_classes_skip_without_blocking_or_actions() {
 }
 
 /// unverifiable：依据不足 → 不动作（仅计数——横向对账的"诚实不裁"，
-/// conflict 安全阀保留给 new_suspect）。
+/// conflict 安全阀保留给 new_suspect；conflicts 表同不落——那是 audit
+/// 纵向对账 unverifiable 分支的矛盾面，横向两造俱在不占裁决队列）。
 #[tokio::test]
 async fn unverifiable_takes_no_action() {
     let dir = tempfile::tempdir().unwrap();
@@ -701,7 +906,7 @@ async fn unverifiable_takes_no_action() {
 
     let (_s, chat) = chat_returning(r#"{"verdict":"unverifiable","reason":"依据不足"}"#).await;
     assert_eq!(
-        cross_check(&lt, &chat, &new, false, &mut 0).await,
+        cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await,
         Outcome::Decided(Verdict::Unverifiable)
     );
     for id in [&old.id, &new.id] {
@@ -711,4 +916,5 @@ async fn unverifiable_takes_no_action() {
         );
         assert!(versions_of(dir.path(), id).is_empty());
     }
+    assert_conflicts_empty(&lt, "横向 unverifiable 不落矛盾行").await;
 }

@@ -11,8 +11,9 @@
 use std::path::Path;
 
 use crate::model::{
-    CoreError, HandoffRecord, HandoffStatus, Memory, MemoryStatus, MemoryType, NewEvent,
-    NewHandoff, NewMemory, NewTranscript, ProposalPatch, TranscriptRecord,
+    ConflictRecord, ConflictStatus, CoreError, HandoffRecord, HandoffStatus, Memory, MemoryStatus,
+    MemoryType, NewConflict, NewEvent, NewHandoff, NewMemory, NewTranscript, ProposalPatch,
+    TranscriptRecord,
 };
 
 /// 版本链行：`(version_no, actor, reason, at)`（reason 可空）。
@@ -1181,6 +1182,31 @@ pub(crate) fn ensure_handoff_input(h: &NewHandoff) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// `insert_conflict` 写入入参校验（两后端共用——[`ensure_handoff_input`]
+/// 先例）：owner / left_id 非空白（owner 是队列 owner 门的键；left_id
+/// 是裁决对象或矛盾对侧，空串行无意义）；双侧形态时 right_id 不得与
+/// left_id 相同（自指矛盾对是写入面伪影）。kind 为枚举类型，编译期
+/// 即锁定两源取值，无须运行时校验。
+pub(crate) fn ensure_conflict_input(c: &NewConflict) -> Result<(), CoreError> {
+    if c.owner.trim().is_empty() {
+        return Err(CoreError::Invalid(
+            "conflict owner must not be empty".to_string(),
+        ));
+    }
+    if c.left_id.trim().is_empty() {
+        return Err(CoreError::Invalid(
+            "conflict left_id must not be empty".to_string(),
+        ));
+    }
+    if c.right_id.as_deref() == Some(c.left_id.as_str()) {
+        return Err(CoreError::Invalid(format!(
+            "conflict 矛盾对自指拒绝：left/right 均为 {:?}",
+            c.left_id
+        )));
+    }
+    Ok(())
+}
+
 /// （M56，spec §1）per-user 导出投影的结果束：`personal:<username>`
 /// scope 的全部记忆行 + `owner = username` 的全部 transcripts。行类型
 /// 复用既有 DAO 读面（[`crate::model::Memory`] / [`crate::model::TranscriptRecord`]
@@ -2264,6 +2290,38 @@ pub trait StoreBackend: Send + Sync {
         scope: &str,
         names: Option<&[String]>,
     ) -> anyhow::Result<Vec<(String, String)>>;
+
+    // ---- M86（spec 2026-11-28 A3）：conflicts 矛盾裁决表三法（v22 表；
+    // 形态沿 handoffs DAO 先例——写入/单点/清单） ----
+
+    /// 落矛盾记录（M86 A3）：id（小写 ULID）与 `created_at`（RFC3339
+    /// 纳秒定宽）服务端生成、`status` 恒 `open` 初态（resolved/dismissed
+    /// 终态归 T4 裁决面）；`evidence` 为调用方过 redact 通道后的 LLM
+    /// 裁决理由摘要（DAO 不再滤）。写入校验 [`ensure_conflict_input`]
+    /// （owner/left_id 非空白、双侧不自指，`CoreError::Invalid`）。矛盾对
+    /// 形态见 [`crate::model::NewConflict`]（right NULL = 裁决对象即
+    /// left）。**重复落表不合并**——同一记忆多次 flagged 各自成行
+    /// （版本链 reason 已防重；队列去重是 T4 读面裁量，写面保留全量
+    /// 审计轨迹）。返回完整行（id 供调用方落 `conflicts.opened` 事件）。
+    async fn insert_conflict(&self, c: &NewConflict) -> anyhow::Result<ConflictRecord>;
+
+    /// 矛盾记录列表（M86 A3，T4 审阅队列的读取口）：`owner = None` =
+    /// 全量（**门在 serve 层做**——本人库 owner 过滤 / 超管全量，沿
+    /// transcripts 列表 M53 门形态；DAO 不判权限）；`statuses` 为状态
+    /// 过滤集（空切片 = 不过滤）；至多 `limit` 条。确定性排序
+    /// `created_at DESC, id ASC`（最新在前，`list_recent_events` 同先例
+    /// ——PG 侧 `COLLATE "C"` 与 SQLite BINARY 序对齐）。
+    async fn list_conflicts(
+        &self,
+        owner: Option<&str>,
+        statuses: &[ConflictStatus],
+        limit: u32,
+    ) -> anyhow::Result<Vec<ConflictRecord>>;
+
+    /// 按 id 原样读矛盾记录；未命中 → `None`。kind/status 坏值（外部
+    /// 手工改库绕过 CHECK 的理论残态）→ 数据损坏 `CoreError::Invalid`
+    /// （tags/sources JSON、handoff status 同先例）。
+    async fn get_conflict(&self, id: &str) -> anyhow::Result<Option<ConflictRecord>>;
 
     /// 导出独立快照到 `dst`（SQLite 为 `VACUUM INTO` 产物；PG 侧为
     /// pg_dump 产物，T2）。M6-B2 起两步原子写：先落 `<dst>.tmp` 再

@@ -392,6 +392,111 @@ pub struct HandoffRecord {
     pub closed_at: Option<String>,
 }
 
+// ---- M86（spec 2026-11-28 A3）：conflicts 矛盾裁决表 ----
+
+/// 矛盾来源两源枚举（M86 A3，v22 表 `kind` CHECK 的 Rust 面）：
+/// [`StoreBackend::insert_conflict`] 写入与 conflicts.opened 事件 payload
+/// 共用 [`ConflictKind::as_str`] 单点，防两侧字面量漂移。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictKind {
+    /// audit_write 横向对账 new_suspect——新条嫌疑（左旧右新双侧；
+    /// LLM 指不出矛盾对象时退单侧 left=新条 right=NULL）。
+    OnWriteSuspect,
+    /// audit 纵向对账 unverifiable——证据链断裂（单侧：left=记忆 id，
+    /// right NULL）。
+    AuditUnverifiable,
+}
+
+impl ConflictKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ConflictKind::OnWriteSuspect => "on_write_suspect",
+            ConflictKind::AuditUnverifiable => "audit_unverifiable",
+        }
+    }
+
+    /// 精确等值两态解析（配对 [`ConflictKind::as_str`]，沿
+    /// [`HandoffStatus::parse`] 形态）；未知值 → `None`（DAO 读面把
+    /// `None` 映射为数据损坏 `Invalid`——CHECK 约束下仅外部手工改库
+    /// 可达）。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "on_write_suspect" => Some(ConflictKind::OnWriteSuspect),
+            "audit_unverifiable" => Some(ConflictKind::AuditUnverifiable),
+            _ => None,
+        }
+    }
+}
+
+/// 矛盾裁决三态（M86 A3，v22 表 `status` CHECK 的 Rust 面）：open 为
+/// 落表初态；resolved/dismissed 为单次裁决终态（T4 REST 裁决面写入，
+/// 本批只读面）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictStatus {
+    /// 待人工裁决（初态）。
+    Open,
+    /// 已裁决确认（confirm）。
+    Resolved,
+    /// 已驳回（dismiss）。
+    Dismissed,
+}
+
+impl ConflictStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ConflictStatus::Open => "open",
+            ConflictStatus::Resolved => "resolved",
+            ConflictStatus::Dismissed => "dismissed",
+        }
+    }
+
+    /// 精确等值三态解析（配对 [`ConflictStatus::as_str`]，沿
+    /// [`HandoffStatus::parse`] 形态）；未知值 → `None`（DAO 读面
+    /// `Invalid`）。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "open" => Some(ConflictStatus::Open),
+            "resolved" => Some(ConflictStatus::Resolved),
+            "dismissed" => Some(ConflictStatus::Dismissed),
+            _ => None,
+        }
+    }
+}
+
+/// 待写入的矛盾记录（M86 A3）。id / status（恒 open）/ created_at 由
+/// 存储层生成；`evidence` 为 **redact 通道产物**（LLM 裁决理由摘要——
+/// 开态替换凭据形态后入表，关态直通；调用方负责过通道，DAO 不再滤）。
+/// 矛盾对形态：on_write 双侧左旧右新 / LLM 指不出对侧时单侧 left=新条；
+/// unverifiable 单侧 left=记忆 id——**right NULL = 裁决对象即 left**
+/// （T4 confirm 恢复 active 的目标记忆判据）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewConflict {
+    /// 归属 owner（队列 owner 门的键——与新记忆/被标记记忆的归属一致，
+    /// 调用方从上下文传入）。
+    pub owner: String,
+    pub kind: ConflictKind,
+    pub left_id: String,
+    pub right_id: Option<String>,
+    pub evidence: Option<String>,
+}
+
+/// 已持久化的矛盾记录（M86 A3）。`resolution`/`resolved_by`/
+/// `resolved_at` 为裁决终态面（T4 写入；本批恒 None）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictRecord {
+    pub id: String,
+    pub owner: String,
+    pub kind: ConflictKind,
+    pub left_id: String,
+    pub right_id: Option<String>,
+    pub status: ConflictStatus,
+    pub evidence: Option<String>,
+    pub resolution: Option<String>,
+    pub resolved_by: Option<String>,
+    pub resolved_at: Option<String>,
+    pub created_at: String,
+}
+
 /// lingtai-core 统一错误类型。
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {

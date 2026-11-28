@@ -1422,6 +1422,34 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         lingtai_core::backend::StoreBackend::list_events_by_kind(self.inner.as_ref(), kind, limit)
             .await
     }
+    // M86 A3：conflicts 三法（trait 义务——纯转发，毒针面只覆盖
+    // transcript/memory 读）
+    async fn insert_conflict(
+        &self,
+        c: &lingtai_core::model::NewConflict,
+    ) -> anyhow::Result<lingtai_core::model::ConflictRecord> {
+        lingtai_core::backend::StoreBackend::insert_conflict(self.inner.as_ref(), c).await
+    }
+    async fn list_conflicts(
+        &self,
+        owner: Option<&str>,
+        statuses: &[lingtai_core::model::ConflictStatus],
+        limit: u32,
+    ) -> anyhow::Result<Vec<lingtai_core::model::ConflictRecord>> {
+        lingtai_core::backend::StoreBackend::list_conflicts(
+            self.inner.as_ref(),
+            owner,
+            statuses,
+            limit,
+        )
+        .await
+    }
+    async fn get_conflict(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<lingtai_core::model::ConflictRecord>> {
+        lingtai_core::backend::StoreBackend::get_conflict(self.inner.as_ref(), id).await
+    }
     async fn list_acl(&self) -> anyhow::Result<Vec<lingtai_core::backend::AclRow>> {
         lingtai_core::backend::StoreBackend::list_acl(self.inner.as_ref()).await
     }

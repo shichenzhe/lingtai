@@ -10,9 +10,12 @@
 
 use std::sync::Arc;
 
+use lingtai_core::CONFLICT_OPENED_EVENT_KIND;
 use lingtai_core::Lingtai;
 use lingtai_core::llm::{ChatCfg, ChatClient};
-use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory, NewTranscript};
+use lingtai_core::model::{
+    ConflictKind, ConflictStatus, MemoryStatus, MemoryType, NewMemory, NewTranscript,
+};
 use lingtai_dream::audit::AUDIT_SYSTEM_PROMPT;
 use lingtai_dream::{AuditReport, audit_pass};
 use serde_json::json;
@@ -129,6 +132,26 @@ fn approved_payloads(data_dir: &std::path::Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// M86 A3 非触发面共用断言：零 conflicts 行 + 零 `conflicts.opened` 事件。
+async fn assert_conflicts_empty(lt: &Lingtai) {
+    assert!(
+        lt.store
+            .list_conflicts(None, &[], 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "非触发分支不落矛盾行"
+    );
+    assert!(
+        lt.store
+            .list_events_by_kind(CONFLICT_OPENED_EVENT_KIND, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "非触发分支不落 conflicts.opened 事件"
+    );
+}
+
 /// （M30，spec §B2）分支 ②：contradictory 无 correction——audit 自身无新
 /// 内容不产新条，只作废旧条（archived + no successor 落款，版本链快照
 /// 可回滚）；全库不增条。保留请求形状断言（prompt 逐字 + user JSON）。
@@ -204,6 +227,8 @@ async fn contradictory_without_correction_archives_old_no_successor() {
         approved_payloads(dir.path()).is_empty(),
         "无新条不落 memories.approved"
     );
+    // M86 A3：非触发面零矛盾行/零 opened 事件
+    assert_conflicts_empty(&lt).await;
 
     // 请求形状：system=AUDIT_SYSTEM_PROMPT（逐字）；user=JSON {memory:{title,body}, transcript_content}
     let reqs = server.received_requests().await.expect("captured requests");
@@ -355,6 +380,10 @@ async fn coexist_leaves_both_active_no_action() {
 
 /// （M30，spec §B2）分支 ④：unverifiable——证据链断裂不硬裁，conflict
 /// 兜底进 /review（conflict 状态保留给 unverifiable 与 decay 硬提议）。
+/// M86（A3，spec 2026-11-28）追加：落 conflicts 行（kind=
+/// audit_unverifiable、left=记忆 id、right=NULL 单侧、status=open、
+/// owner=记忆 scope 反解、evidence=LLM 依据脱敏摘要）+ `conflicts.opened`
+/// 事件（payload 四键，right=null）——既有置 Conflict 行为不变（纯追加）。
 #[tokio::test]
 async fn unverifiable_marks_conflict_for_human_review() {
     let dir = tempfile::tempdir().unwrap();
@@ -382,6 +411,53 @@ async fn unverifiable_marks_conflict_for_human_review() {
     assert_eq!(
         versions[0].2, "audit: unverifiable, needs human review",
         "固定落款（人工排查可 grep）"
+    );
+
+    // M86 A3：conflicts 行（单侧——right NULL，裁决对象即 left）
+    let rows = lt.store.list_conflicts(None, &[], 10).await.unwrap();
+    assert_eq!(rows.len(), 1, "unverifiable 恰落一行矛盾记录");
+    let row = &rows[0];
+    assert_eq!(row.kind, ConflictKind::AuditUnverifiable, "两源枚举之二");
+    assert_eq!(row.left_id, m.id, "left = 被标记记忆");
+    assert_eq!(row.right_id, None, "单侧形态：right NULL");
+    assert_eq!(row.status, ConflictStatus::Open, "初态 open");
+    assert_eq!(
+        row.owner, "hjx",
+        "owner = 记忆 scope personal:hjx 反解（default_user=default 下具名自映射）"
+    );
+    assert_eq!(
+        row.evidence.as_deref(),
+        Some("流水中找不到依据"),
+        "evidence = LLM 依据（关态直通）"
+    );
+    assert_eq!(row.resolution, None);
+    assert_eq!(row.resolved_by, None);
+    assert_eq!(row.resolved_at, None);
+    assert!(!row.created_at.is_empty());
+    assert_eq!(
+        lt.store.get_conflict(&row.id).await.unwrap().as_ref(),
+        Some(row),
+        "get_conflict 命中同形"
+    );
+
+    // conflicts.opened 事件：actor=dream、payload 四键（right 显式 null）
+    let evs = lt
+        .store
+        .list_events_by_kind(CONFLICT_OPENED_EVENT_KIND, 10)
+        .await
+        .unwrap();
+    assert_eq!(evs.len(), 1, "恰一条 opened 事件");
+    assert_eq!(evs[0].actor, "dream");
+    assert_eq!(evs[0].kind, CONFLICT_OPENED_EVENT_KIND);
+    assert_eq!(
+        evs[0].payload,
+        json!({
+            "conflict_id": row.id,
+            "left": m.id,
+            "right": null,
+            "kind": "audit_unverifiable",
+        }),
+        "payload 键面：conflict_id/left/right/kind（additive）"
     );
 }
 
@@ -459,6 +535,39 @@ async fn consistent_leaves_memory_untouched() {
     assert!(
         versions_of(dir.path(), &m.id).is_empty(),
         "consistent 不落版本快照"
+    );
+    assert_conflicts_empty(&lt).await;
+}
+
+/// M86（A3）伴生：audit 侧 evidence 同经 redact 通道——开态下 LLM 依据
+/// 中的凭据形态替换为 `[REDACTED:*]` 后入表，命中计入报告 redacted。
+#[tokio::test]
+async fn unverifiable_evidence_redacted_when_redact_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t = upsert_transcript(&lt, "会话内容与记忆陈述无关").await;
+    let m = active_memory(&lt, "选型", "本仓库统一用 pnpm 管理依赖。", Some(&t)).await;
+
+    let (_s, chat) = chat_returning(
+        r#"{"verdict":"unverifiable","reason":"流水无依据，回显 token ghp_abcdefghijklmnopqrst 无从对照"}"#,
+    )
+    .await;
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, true)
+        .await
+        .unwrap();
+    assert_eq!(rep.unverifiable, 1);
+    assert!(rep.redacted >= 1, "命中计入报告（实测 {}）", rep.redacted);
+    let rows = lt.store.list_conflicts(None, &[], 10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].left_id, m.id, "单侧行指向被标记记忆");
+    let evidence = rows[0].evidence.as_deref().unwrap_or_default();
+    assert!(
+        evidence.contains("[REDACTED:github_token]"),
+        "凭据形态替换后入表：{evidence}"
+    );
+    assert!(
+        !evidence.contains("ghp_abcdefghijklmnopqrst"),
+        "原凭据不得入表：{evidence}"
     );
 }
 

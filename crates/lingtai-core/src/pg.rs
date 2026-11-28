@@ -43,17 +43,17 @@ use crate::backend::{
     ScopeMetaRow, ScopeSel, ScopeView, StatsCounts, StoreBackend, TeamMemberRow, TimeRange,
     TokenRecord, TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow,
     Visibility, canonical_edge, ensure_acl_input, ensure_alias_input, ensure_alias_name,
-    ensure_asof_input, ensure_edge_hops, ensure_edge_input, ensure_edge_scopes,
-    ensure_entity_input, ensure_handoff_input, ensure_relation_input, ensure_relation_scopes,
-    ensure_scope_input, ensure_user_exists, escape_like, normalize_entity_name, purged_actor,
-    valid_username_shape,
+    ensure_asof_input, ensure_conflict_input, ensure_edge_hops, ensure_edge_input,
+    ensure_edge_scopes, ensure_entity_input, ensure_handoff_input, ensure_relation_input,
+    ensure_relation_scopes, ensure_scope_input, ensure_user_exists, escape_like,
+    normalize_entity_name, purged_actor, valid_username_shape,
 };
 use crate::index::{MemFilter, SearchHit};
 use crate::model::{
-    CoreError, DEPRECATE_PROPOSAL_POINTER_PREFIX, EDIT_PROPOSAL_POINTER_PREFIX, HandoffRecord,
-    HandoffStatus, Memory, MemoryStatus, MemoryType, NewEvent, NewHandoff, NewMemory,
-    NewTranscript, ProposalKind, ProposalPatch, TranscriptRecord, is_proposal_memory,
-    proposal_kind_of,
+    ConflictKind, ConflictRecord, ConflictStatus, CoreError, DEPRECATE_PROPOSAL_POINTER_PREFIX,
+    EDIT_PROPOSAL_POINTER_PREFIX, HandoffRecord, HandoffStatus, Memory, MemoryStatus, MemoryType,
+    NewConflict, NewEvent, NewHandoff, NewMemory, NewTranscript, ProposalKind, ProposalPatch,
+    TranscriptRecord, is_proposal_memory, proposal_kind_of,
 };
 use crate::sqlite::{
     SnapshotRow, illegal_archived_msg, memory_snapshot_json, monotonic_event_ulid, new_ulid,
@@ -5802,6 +5802,90 @@ impl StoreBackend for PgStore {
         rows.iter().map(row_to_handoff).collect()
     }
 
+    // ---- M86：conflicts 矛盾裁决表三法（v22 表；sqlite 同形，双后端
+    // 等价——契约源 = backend.rs trait 文档） ----
+
+    /// PG 落矛盾记录（sqlite 同形）：id（小写 ULID）与 `created_at`
+    /// 服务端生成、status 恒 `open` 初态、终态三列 NULL（T4 裁决面）。
+    /// 写入校验 [`ensure_conflict_input`]（两后端共用）；重复落表不合并。
+    /// kind CHECK 兜库级（DAO 之外的直写拒收——v22 迁移批已锁）。
+    async fn insert_conflict(&self, c: &NewConflict) -> anyhow::Result<ConflictRecord> {
+        ensure_conflict_input(c)?;
+        let id = new_ulid();
+        let now = Utc::now();
+        sqlx::query(
+            "INSERT INTO conflicts (id, owner, kind, left_id, right_id, status, evidence, \
+                 resolution, resolved_by, resolved_at, created_at)
+             VALUES ($1, $2, $3, $4, $5, 'open', $6, NULL, NULL, NULL, $7)",
+        )
+        .bind(&id)
+        .bind(&c.owner)
+        .bind(c.kind.as_str())
+        .bind(&c.left_id)
+        .bind(&c.right_id)
+        .bind(&c.evidence)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .context("insert conflict")?;
+        Ok(ConflictRecord {
+            id,
+            owner: c.owner.clone(),
+            kind: c.kind,
+            left_id: c.left_id.clone(),
+            right_id: c.right_id.clone(),
+            status: ConflictStatus::Open,
+            evidence: c.evidence.clone(),
+            resolution: None,
+            resolved_by: None,
+            resolved_at: None,
+            created_at: ts_str(&now),
+        })
+    }
+
+    /// PG 矛盾记录列表（sqlite 同形）：owner 过滤（None = 全量——门在
+    /// serve 层）+ 状态过滤（空切片 = 不过滤）+ limit；确定性排序
+    /// `created_at DESC, id ASC`——created_at 为 TIMESTAMPTZ（v22 DDL），
+    /// 类型自带时序无 locale 面（与 sqlite TEXT 定长 RFC3339 的字典序
+    /// 同为时间序）；id 为 TEXT，显式 `COLLATE "C"` 字节序（list_handoffs
+    /// 同先例：PG 缺省排序随库 locale 走，显式 C 序使两后端对同一行集
+    /// 给同一顺序，与 SQLite BINARY 同口径）。
+    async fn list_conflicts(
+        &self,
+        owner: Option<&str>,
+        statuses: &[ConflictStatus],
+        limit: u32,
+    ) -> anyhow::Result<Vec<ConflictRecord>> {
+        let (where_sql, limit_k) = conflict_list_sql(owner, statuses);
+        let sql = format!(
+            "SELECT {CONFLICT_COLS} FROM conflicts{where_sql} \
+             ORDER BY created_at DESC, id COLLATE \"C\" ASC LIMIT ${limit_k}"
+        );
+        let mut q = sqlx::query(&sql);
+        if let Some(o) = owner {
+            q = q.bind(o);
+        }
+        for s in statuses {
+            q = q.bind(s.as_str());
+        }
+        q = q.bind(limit as i64);
+        let rows = q.fetch_all(&self.pool).await.context("list conflicts")?;
+        rows.iter().map(row_to_conflict).collect()
+    }
+
+    /// PG 按 id 原样读矛盾记录（sqlite 同形）：kind/status 坏值 → 数据
+    /// 损坏 `CoreError::Invalid`；未命中 → None。
+    async fn get_conflict(&self, id: &str) -> anyhow::Result<Option<ConflictRecord>> {
+        let row = sqlx::query(&format!(
+            "SELECT {CONFLICT_COLS} FROM conflicts WHERE id = $1"
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("get conflict")?;
+        row.map(|r| row_to_conflict(&r)).transpose()
+    }
+
     /// PG 状态机转移（sqlite 同形）：先读现态（缺行 → `CoreError::NotFound`），
     /// 非法转移 → `CoreError::Invalid`（serve 转 409）；再条件 UPDATE
     /// （`WHERE status = 转移前值`）原子判定并发侧写，accepted 封
@@ -6055,6 +6139,71 @@ fn handoff_direction_sql(direction: &str) -> anyhow::Result<&'static str> {
         ))
         .into()),
     }
+}
+
+// ---- M86：conflicts 矛盾裁决表（v22 表；sqlite 同形，双后端等价） ----
+
+/// conflicts 表查询列（顺序与 [`row_to_conflict`] 取列对应，sqlite
+/// `CONFLICT_COLS` 同形）。
+const CONFLICT_COLS: &str = "id, owner, kind, left_id, right_id, status, evidence, \
+     resolution, resolved_by, resolved_at, created_at";
+
+/// 行 → [`ConflictRecord`]（sqlite 同名 fn 同形）：kind/status 坏值（外部
+/// 手工改库绕 CHECK 的理论残态）→ 数据损坏 `CoreError::Invalid`
+/// （handoff status 先例）；created_at/resolved_at TIMESTAMPTZ 经
+/// [`ts_str`] 归一为 RFC3339 UTC 定长串（与 SQLite TEXT 同形铁则）。
+fn row_to_conflict(r: &sqlx::postgres::PgRow) -> anyhow::Result<ConflictRecord> {
+    let kind_s: String = r.try_get(2).context("decode conflicts.kind")?;
+    let kind = ConflictKind::parse(&kind_s)
+        .ok_or_else(|| CoreError::Invalid(format!("bad conflict kind: {kind_s}")))?;
+    let status_s: String = r.try_get(5).context("decode conflicts.status")?;
+    let status = ConflictStatus::parse(&status_s)
+        .ok_or_else(|| CoreError::Invalid(format!("bad conflict status: {status_s}")))?;
+    let created: chrono::DateTime<chrono::Utc> =
+        r.try_get(10).context("decode conflicts.created_at")?;
+    let resolved_at: Option<chrono::DateTime<chrono::Utc>> =
+        r.try_get(9).context("decode conflicts.resolved_at")?;
+    Ok(ConflictRecord {
+        id: r.try_get(0).context("decode conflicts.id")?,
+        owner: r.try_get(1).context("decode conflicts.owner")?,
+        kind,
+        left_id: r.try_get(3).context("decode conflicts.left_id")?,
+        right_id: r.try_get(4).context("decode conflicts.right_id")?,
+        status,
+        evidence: r.try_get(6).context("decode conflicts.evidence")?,
+        resolution: r.try_get(7).context("decode conflicts.resolution")?,
+        resolved_by: r.try_get(8).context("decode conflicts.resolved_by")?,
+        resolved_at: resolved_at.map(|dt| ts_str(&dt)),
+        created_at: ts_str(&created),
+    })
+}
+
+/// conflicts 列表 WHERE 片段动态拼装（sqlite `list_conflicts` 同形，占位
+/// 换 PG `$k`）：owner（恒占 $1，None = 通配）+ 状态集（空切片 = 不过滤
+/// ）连续铺开；占位与绑定序严格同构（PG 扩展协议占位稠密要求，
+/// [`handoff_status_pg_sql`] 同注记——值的绑定在调用方，本函数只产
+/// 片段与下一个可用占位号）。LIMIT 恒占末位。
+fn conflict_list_sql(owner: Option<&str>, statuses: &[ConflictStatus]) -> (String, usize) {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut next = 1usize;
+    if owner.is_some() {
+        clauses.push(format!("owner = ${next}"));
+        next += 1;
+    }
+    if !statuses.is_empty() {
+        let placeholders = (0..statuses.len())
+            .map(|i| format!("${}", next + i))
+            .collect::<Vec<_>>()
+            .join(", ");
+        clauses.push(format!("status IN ({placeholders})"));
+        next += statuses.len();
+    }
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    (where_sql, next)
 }
 
 /// 状态过滤片段（sqlite `handoff_status_sql` 同形，占位换 PG `$k`）：
@@ -8614,6 +8763,134 @@ mod dual_tests {
                     .unwrap()
                     .is_empty(),
                 "[{name}] 无该 kind → 空集"
+            );
+        }
+    }
+
+    /// M86（A3，spec 2026-11-28）conflicts 三法双后端等价：insert（服务端
+    /// 生成 id/created_at、初态 open、入参校验空白拒 Invalid）→ list
+    /// （owner 过滤 / status 过滤 / limit / 全量、`created_at DESC, id ASC`
+    /// 确定性序）→ get（命中同形 / 未命中 None）。行为面由 dream 两分支
+    /// 集成测试（tests/audit_write.rs、tests/audit.rs）锁定；本用例锁
+    /// DAO 语义两后端逐测试等价。
+    #[tokio::test]
+    async fn conflicts_dao_three_methods_dual() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            // 入参校验：空白 owner / 空白 left_id → Invalid（两后端同语义）
+            for bad in [
+                NewConflict {
+                    owner: "   ".into(),
+                    kind: ConflictKind::OnWriteSuspect,
+                    left_id: "01l".into(),
+                    right_id: None,
+                    evidence: None,
+                },
+                NewConflict {
+                    owner: "alice".into(),
+                    kind: ConflictKind::AuditUnverifiable,
+                    left_id: "".into(),
+                    right_id: None,
+                    evidence: None,
+                },
+            ] {
+                let err = b.insert_conflict(&bad).await.unwrap_err();
+                assert!(
+                    err.to_string().to_lowercase().contains("invalid"),
+                    "[{name}] 空白入参拒 Invalid：{err:#}"
+                );
+            }
+
+            let a = b
+                .insert_conflict(&NewConflict {
+                    owner: "alice".into(),
+                    kind: ConflictKind::OnWriteSuspect,
+                    left_id: "01old".into(),
+                    right_id: Some("01new".into()),
+                    evidence: Some("旧条更可信，新条可疑".into()),
+                })
+                .await
+                .unwrap();
+            assert_eq!(a.status, ConflictStatus::Open, "[{name}] 初态 open");
+            assert!(!a.id.is_empty(), "[{name}] 服务端生成 id");
+            assert_eq!(a.resolution, None, "[{name}] 裁决面字段留空");
+            assert_eq!(a.resolved_by, None, "[{name}]");
+            assert_eq!(a.resolved_at, None, "[{name}]");
+            assert!(
+                a.created_at.ends_with('Z'),
+                "[{name}] created_at 归一 RFC3339 UTC 串"
+            );
+
+            // 隔 2ms 保证 created_at 严格递增（events 用例同手法）
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let bb = b
+                .insert_conflict(&NewConflict {
+                    owner: "bob".into(),
+                    kind: ConflictKind::AuditUnverifiable,
+                    left_id: "01m".into(),
+                    right_id: None,
+                    evidence: None,
+                })
+                .await
+                .unwrap();
+            assert!(bb.created_at > a.created_at, "[{name}] 时间戳推进");
+
+            // 全量：两行俱在、确定性序 created_at DESC（后插入在前）
+            let all = b.list_conflicts(None, &[], 10).await.unwrap();
+            assert_eq!(all.len(), 2, "[{name}] 全量");
+            assert_eq!(all[0].id, bb.id, "[{name}] 最新在前（created_at DESC）");
+            assert_eq!(all[1].id, a.id, "[{name}]");
+            // list 读回与 insert 返回同形（逐字段等价）
+            assert_eq!(&all[1], &a, "[{name}] list 与 insert 返回同形");
+            assert_eq!(&all[0], &bb, "[{name}]");
+
+            // owner 过滤：本人库可见 / 他人库不可见
+            let mine = b.list_conflicts(Some("alice"), &[], 10).await.unwrap();
+            assert_eq!(mine.len(), 1, "[{name}] owner 过滤");
+            assert_eq!(mine[0].owner, "alice");
+            assert!(
+                b.list_conflicts(Some("carol"), &[], 10)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 他人 owner 零可见"
+            );
+
+            // status 过滤：open 全量 / 终态（resolved|dismissed）空集
+            assert_eq!(
+                b.list_conflicts(None, &[ConflictStatus::Open], 10)
+                    .await
+                    .unwrap()
+                    .len(),
+                2,
+                "[{name}] open 过滤全量"
+            );
+            assert!(
+                b.list_conflicts(
+                    None,
+                    &[ConflictStatus::Resolved, ConflictStatus::Dismissed],
+                    10
+                )
+                .await
+                .unwrap()
+                .is_empty(),
+                "[{name}] 终态过滤空集"
+            );
+
+            // limit 截断（最新在前——截掉旧行）
+            let top1 = b.list_conflicts(None, &[], 1).await.unwrap();
+            assert_eq!(top1.len(), 1, "[{name}] limit 截断");
+            assert_eq!(top1[0].id, bb.id, "[{name}] 截窗保最新");
+
+            // get：命中同形 / 未命中 None
+            assert_eq!(
+                b.get_conflict(&a.id).await.unwrap().as_ref(),
+                Some(&a),
+                "[{name}] get 命中同形"
+            );
+            assert!(
+                b.get_conflict("01nonexistent").await.unwrap().is_none(),
+                "[{name}] 未命中 None"
             );
         }
     }
