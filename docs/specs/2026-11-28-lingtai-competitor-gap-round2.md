@@ -50,6 +50,7 @@
 | token 成本计量（DolphinBench 三件套之 token） | M58 eval 报告 additive 三键（延迟见 B1 记档） |
 | Web UI 基础面 | `ui.rs` 零 JS Web UI 已有（富面=图谱可视化/dream 审阅，M64 递延池既有项） |
 | 注入预算/JIT 路径注入/Team Rules/model_decision 注入/prompt-audit | 消费方（编码 agent）prompt 工程职责，灵台定位（记忆服务）之外 |
+| 结论级引用消费面（Honcho 式 hit 内引用，A2 立项核验点复核） | **A2 消费面 REST `/api/search`（explain/非 explain 两路）与 MCP `mem_search` 均逐命中回 MemoryDto（含 `sources`，`lingtai-mcp` DTO 早已有）——消费方本无二次 `mem_source` 之需**；立项核验点只看了 core `SearchHit` 结构体（M86 A2 已补齐 `SearchHit.sources`，内外一致——防后续重复立项放大） |
 | 会话分叉/决策模型/agent 运行时（Letta） | 品类差异（agent runtime vs 记忆服务），不适用 |
 | BEAM 基准 | 一手公开数据面未核实（仅 Basic Memory release 佐证集成存在）；DolphinBench 有 leaderboard 可对标，取 B1 弃 BEAM |
 

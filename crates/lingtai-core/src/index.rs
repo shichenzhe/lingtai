@@ -82,14 +82,23 @@ impl TokenStream for JiebaTokenStream {
 // ---- 检索接口类型 ----
 
 /// 检索命中条目。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct SearchHit {
     pub id: String,
     pub score: f32,
     pub snippet: String,
     /// 分路贡献分解（M11，R-M11-3：`/api/search?explain=1` 时填充；
     /// 缺省 `None` = wire 不带该字段——现有消费者零破坏）。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub explain: Option<HitExplain>,
+    /// 溯源指针列表（M86 A2，结论级引用）：命中记忆 `memories.sources`
+    /// 的直投——消费方免二次 `mem_source`/逐 id get。空 = 行无指针或
+    /// 回填降级（键不出现，wire additive 零漂移）。REST/MCP 消费面仍回
+    /// MemoryDto（sources 早在），本字段服务直接消费 SearchHit 的面。
+    /// 两回填点（门面 [`crate::Lingtai`] 检索路收口）：融合路组装自候选
+    /// 元数据（零额外查询）；纯 BM25 降级路截断后按命中 id 批取。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
 }
 
 /// 单条命中的检索可解释分解（spec §12.7-4）：BM25/向量两路各路排名、
@@ -484,6 +493,9 @@ impl Indexer {
                 score,
                 snippet,
                 explain: None,
+                // M86 A2：tantivy schema 无 sources 字段（底账列不进索引）
+                // ——留空，由门面检索路回填（融合路 by_id / 纯 BM25 路批取）
+                sources: Vec::new(),
             });
         }
         Ok(hits)
@@ -1103,5 +1115,45 @@ mod tests {
                 "样本本身应有命中（锁样本有效性）：{q:?}"
             );
         }
+    }
+
+    /// A2（M86 T6）：`SearchHit.sources` 序列化形状——空数组键不出现
+    /// （additive 零漂移铁则）、非空呈现指针列表；`explain` None 同构
+    /// 键不出现（R-M11-3 的 wire 语义在 SearchHit 原生序列化面成立）。
+    #[test]
+    fn search_hit_sources_serde_shape() {
+        let hit = SearchHit {
+            id: "01".into(),
+            score: 1.5,
+            snippet: "高亮".into(),
+            explain: None,
+            sources: vec![],
+        };
+        let v = serde_json::to_value(&hit).unwrap();
+        assert_eq!(v["id"], "01", "基础键恒在场");
+        assert!(v.get("sources").is_none(), "空 sources 键不出现（零漂移）");
+        assert!(v.get("explain").is_none(), "explain None 键不出现");
+
+        let hit = SearchHit {
+            sources: vec!["lt:t:m1/sess/0001".into(), "lt:e:8f2c".into()],
+            explain: Some(HitExplain {
+                bm25_rank: Some(1),
+                vec_rank: None,
+                rrf: 0.5,
+                recency_boost: None,
+                confidence_w: 0.0,
+                type_w: None,
+                pre_mmr_rank: None,
+                final_score: 0.5,
+            }),
+            ..hit
+        };
+        let v = serde_json::to_value(&hit).unwrap();
+        assert_eq!(
+            v["sources"],
+            serde_json::json!(["lt:t:m1/sess/0001", "lt:e:8f2c"]),
+            "非空 sources 呈现指针列表"
+        );
+        assert!(v["explain"].is_object(), "explain 在场时呈现分解");
     }
 }

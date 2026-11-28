@@ -5704,6 +5704,9 @@ impl StoreBackend for PgStore {
                     ),
                     score: r.try_get::<f32, _>(2).context("bm25 decode score")?,
                     explain: None,
+                    // M86 A2：引擎内置轨 SELECT 不带 sources——门面检索路
+                    // 回填收口（与 tantivy 轨同口径，两轨行为等价）
+                    sources: Vec::new(),
                 })
             })
             .collect::<anyhow::Result<_>>()?;

@@ -1035,7 +1035,8 @@ impl Lingtai {
     /// M1 契约面：恒本地 tantivy [`Indexer::search`]——M16 起 hybrid 面
     /// （[`Self::hybrid_search`] 系）才分路引擎内置 BM25（见
     /// [`Self::bm25_channel`]）；pg_search 形态下本同步口不再是有服务的
-    /// 检索路径（tantivy 为空索引），行为上返回空命中。
+    /// 检索路径（tantivy 为空索引），行为上返回空命中。M86 A2：本口
+    /// 不经门面回填，`sources` 恒空——溯源指针消费走 hybrid 检索面。
     pub fn search(&self, q: &str, f: &MemFilter, limit: usize) -> Result<Vec<SearchHit>> {
         self.index.search(q, f, limit.max(1))
     }
@@ -1053,6 +1054,8 @@ impl Lingtai {
     /// 实证 209 次 `neighbor retrieval failed` 的同类根因（merge 退化路 /
     /// upgrade 主路）单点关死。REST 检索面（hybrid/pure）与同步契约口
     /// [`Self::search`] 不受波及（用户键入查询的严格 400 语义不动）。
+    /// M86 A2：dream 相似检索消费本口，`sources` 恒空不回填（无溯源
+    /// 消费面，回填只上 hybrid 检索路）。
     pub async fn bm25_search(
         &self,
         q: &str,
@@ -2199,7 +2202,9 @@ impl Lingtai {
         // 分路贡献分解（M11，R-M11-3——恒等式 final = rrf×(1+boost?+cw)×
         // type_w?，权重关/候选缺项时因子按缺失/0/1 形态如实呈现——M40
         // 起 type 项入分解，未开/identity 时键不出现零漂移；M45 起
-        // pre_mmr_rank 述 MMR 序位移，选择段执行时在场，不进恒等式）
+        // pre_mmr_rank 述 MMR 序位移，选择段执行时在场，不进恒等式）；
+        // M86 A2 起 sources 自候选元数据回带（by_id 已在场零额外查询，
+        // 候选缺项的瞬时漂移防御路径回空）
         let bm25_by_id: HashMap<&str, &SearchHit> =
             bm25.iter().map(|h| (h.id.as_str(), h)).collect();
         let mut hits = Vec::with_capacity(order.len());
@@ -2227,6 +2232,10 @@ impl Lingtai {
                 score,
                 snippet,
                 explain: explanation,
+                sources: by_id
+                    .get(id.as_str())
+                    .map(|m| m.sources.clone())
+                    .unwrap_or_default(),
             });
         }
         // M5-T1：命中 id 异步回写 last_accessed_at（收口点——REST search /
@@ -2360,8 +2369,40 @@ impl Lingtai {
         }
         let mut hits = self.reweight_hits(hits, f, &pure_ctx, explain).await;
         hits.truncate(limit);
+        // M86 A2：溯源指针回填（纯 BM25 降级路）——BM25 通道产物不带底账
+        // sources 列（tantivy schema / pg_search SELECT 均无），截断后按命中
+        // id 批取（≤limit 行主键查，单次小查询）；失败仅 warn 留空
+        //（可用性面，检索结果不受损——降级铁则）
+        self.backfill_hit_sources(&mut hits).await;
         self.touch_hits_async(&hits);
         Ok(hits)
+    }
+
+    /// 纯 BM25 降级路的 `SearchHit.sources` 回填单点（M86 A2）：按命中 id
+    /// 批取底账行回带溯源指针（消费方免二次 `mem_source`）。融合路不走
+    /// 本口——组装点候选元数据已在场（by_id，零额外查询）。批取失败仅
+    /// warn 留空：sources 是可用性增益件非正确性路径（命中集本身不受
+    /// 影响，与 rerank/MMR 失败保序同款铁则）。
+    async fn backfill_hit_sources(&self, hits: &mut [SearchHit]) {
+        if hits.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
+        match self.store.memories_by_ids(&ids).await {
+            Ok(rows) => {
+                let by_id: HashMap<&str, &Memory> =
+                    rows.iter().map(|m| (m.id.as_str(), m)).collect();
+                for h in hits.iter_mut() {
+                    if let Some(m) = by_id.get(h.id.as_str()) {
+                        h.sources = m.sources.clone();
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(
+                error = %e,
+                "hit sources backfill failed; hits stay without sources (search unaffected)"
+            ),
+        }
     }
 
     /// 单条加权因子分解（M5-T1 公式 `base * (1 + recency_boost + w_c·conf)`
@@ -4045,6 +4086,62 @@ mod hybrid_tests {
         // 查询嵌入恰好一次（BM25 零命中时不得重复嵌入）
         let reqs = server.received_requests().await.expect("captured requests");
         assert_eq!(reqs.len(), 1);
+    }
+
+    /// A2（M86 T6）：检索命中带回 sources 溯源指针——纯 BM25 降级路
+    /// （embedder 缺席 = 缺省零注入形态，最常见部署面）：播种带双指针行，
+    /// hybrid_search 命中后 `hit.sources` 逐指针回带（消费方免二次
+    /// `mem_source`）。
+    #[tokio::test]
+    async fn search_hit_sources_pure_bm25_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let mut nm = sem(None, "A2溯源锚 带指针的正文", "personal:hjx");
+        nm.sources = vec!["lt:t:m1/sess/0001".into(), "lt:e:8f2c".into()];
+        let added = lt.add(nm).await.unwrap();
+
+        let hits = lt
+            .hybrid_search("A2溯源锚", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        let h = hits.iter().find(|h| h.id == added.id).expect("应命中");
+        assert_eq!(
+            h.sources,
+            vec!["lt:t:m1/sess/0001".to_string(), "lt:e:8f2c".to_string()],
+            "纯 BM25 路 hit.sources 回指针列表"
+        );
+    }
+
+    /// A2（M86 T6）：融合路（embedder 在场）同口径——组装点自候选元数据
+    /// （by_id，load_candidates 已在场零额外查询）回填；向量路带进的
+    /// 命中（与 BM25 零词重叠）同样回指针，锁回填不挑路。
+    #[tokio::test]
+    async fn search_hit_sources_hybrid_fusion_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let mut nm = sem(None, A_BODY, "personal:hjx");
+        nm.sources = vec!["lt:t:m1/sess/0002".into()];
+        let a = lt.add(nm).await.unwrap();
+        lt.store
+            .upsert_vector(&a.id, 2, &[0.99, 0.1])
+            .await
+            .unwrap();
+        let server = query_embedding_server().await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        let h = hits
+            .iter()
+            .find(|h| h.id == a.id)
+            .expect("向量路应带进命中（前置同 hybrid 铁证测试）");
+        assert_eq!(
+            h.sources,
+            vec!["lt:t:m1/sess/0002".to_string()],
+            "融合路 hit.sources 回指针列表"
+        );
     }
 
     /// RRF 融合常数 k 注入（M12，`[search] rrf_k` 贯通）：缺省 [`RRF_K`]=60，

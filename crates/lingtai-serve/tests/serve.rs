@@ -4544,6 +4544,75 @@ async fn api_search_explain_param_shape_and_identity() {
     );
 }
 
+/// A2 消费面核验（M86 T6）：`/api/search` 两路（explain / 非 explain）命中
+/// 条目均为 **MemoryDto 投影**（SearchHit 原生键不进 REST 响应——id/score/
+/// snippet 无一在场），`sources` 经 MemoryDto 呈现且 explain 分支同附不丢。
+/// 锁定该可见性（消费方免二次 mem_source）防后续重复立项放大（backlog
+/// §二防误报复核表同行记档）。
+#[tokio::test]
+async fn api_search_sources_visible_on_both_faces() {
+    let dir = DataDir::new();
+    let st = test_state(dir.path());
+    lt_seed_a2_sources_row(&st.lt).await;
+    let app = build_router(st);
+
+    // explain=1：逐条附分解的同时 sources 键在场（MemoryDto 投影）
+    let resp = get(
+        &app,
+        "/api/search?q=A2%E6%BA%AF%E6%BA%90%E9%94%9A&explain=1",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    let hits = body["hits"].as_array().unwrap();
+    assert!(!hits.is_empty(), "样本本身应命中（锁样本有效性）");
+    for h in hits {
+        assert_eq!(
+            h["sources"],
+            serde_json::json!(["lt:t:m1/sess/0003"]),
+            "explain 面 sources 经 MemoryDto 在场"
+        );
+        assert!(h.get("explain").is_some(), "explain=1 每条附分解");
+        assert!(
+            h.get("snippet").is_none() && h.get("score").is_none(),
+            "SearchHit 原生键不进 REST 响应（MemoryDto 投影面）"
+        );
+    }
+
+    // 非 explain 路：MemoryDto 直出，sources 同在场（现状锁定，零改动）
+    let resp = get(&app, "/api/search?q=A2%E6%BA%AF%E6%BA%90%E9%94%9A").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    let hits = body["hits"].as_array().unwrap();
+    assert!(!hits.is_empty());
+    for h in hits {
+        assert_eq!(
+            h["sources"],
+            serde_json::json!(["lt:t:m1/sess/0003"]),
+            "非 explain 面 sources 同在场"
+        );
+        assert!(h.get("explain").is_none(), "无参数不带 explain 键");
+    }
+}
+
+/// A2 消费面测试的播种：单行带 sources 指针（active），正文含锚点
+/// 「A2溯源锚」。
+async fn lt_seed_a2_sources_row(lt: &Arc<Lingtai>) {
+    lt.add(NewMemory {
+        type_: MemoryType::Semantic,
+        scope: "personal:hjx".to_string(),
+        title: Some("A2 消费面样本".into()),
+        body: "A2溯源锚 REST 消费面核验正文".into(),
+        confidence: 0.9,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec!["lt:t:m1/sess/0003".into()],
+        expires_at: None,
+    })
+    .await
+    .unwrap();
+}
+
 // ---- M13 Task A：since/until 时间区间过滤（REST 面） ----
 
 /// 时间语料播种：按插入序 5 行（行间 5ms 确定性分隔）——a(team:eng/active)、
