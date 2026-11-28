@@ -4,8 +4,10 @@
 //! tests/oauth_as.rs 的 build_app——测试文件独立惯例，不 import 其它
 //! 测试文件）。
 //!
-//! 语义锚：
-//! - /mcp 门零改动自然分流（M9-T4）：超管 JWT 过门、普通用户 JWT 403；
+//! 语义锚（M76 R-M76-4 起）：
+//! - /mcp 门退役：普通用户 JWT 直连可用且被工具层钳制（scope 恒
+//!   `personal:<sub>`、显式越界 → invalid_params「身份钳制」）；超管
+//!   JWT 自由（既有断言不动）；
 //! - REST ACL 完整可用：普通用户 JWT 走 `/api/*` 非 403/401；
 //! - 零漂移锚：oauth None 态 JWT 通道不激活（三段 Bearer 照旧 401）+
 //!   `/mcp` 无凭证 401 无 resource_metadata 发现锚头。
@@ -313,6 +315,99 @@ async fn mcp_initialize(app: &axum::Router, auth: Option<&str>) -> axum::http::R
         .unwrap()
 }
 
+/// MCP 三步会话（initialize → notifications/initialized → tools/call），
+/// 全程带 Authorization 头（auth_mw 逐请求判定——extensions 不跨请求，
+/// 会话只承载协议态）。返回 tools/call 的 SSE 响应体文本（步骤序列复制
+/// tests/serve.rs 的 mcp_oneshot_tools_call 先例：oneshot 克隆共享
+/// StreamableHttpService 会话态，勿自造）。
+async fn mcp_tools_call_auth(
+    app: &axum::Router,
+    auth: &str,
+    name: &str,
+    arguments: serde_json::Value,
+) -> String {
+    let resp = mcp_initialize(app, Some(auth)).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "initialize 应 200（MCP 协议响应）"
+    );
+    let sid = resp
+        .headers()
+        .get("mcp-session-id")
+        .expect("initialize 应下发会话 id")
+        .to_str()
+        .expect("会话 id 应为 ASCII")
+        .to_string();
+    let mut last = String::new();
+    for body in [
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        })
+        .to_string(),
+    ] {
+        let resp = req(
+            app,
+            "POST",
+            "/mcp",
+            &[
+                ("authorization".to_string(), auth.to_string()),
+                ("content-type".to_string(), "application/json".to_string()),
+                (
+                    "accept".to_string(),
+                    "application/json, text/event-stream".to_string(),
+                ),
+                ("mcp-session-id".to_string(), sid.clone()),
+            ],
+            &body,
+        )
+        .await;
+        assert!(
+            resp.status().is_success(),
+            "MCP 会话步骤失败：{}",
+            resp.status()
+        );
+        last = text_body(resp).await;
+    }
+    last
+}
+
+/// 响应体文本（SSE 面断言用）。
+async fn text_body(resp: axum::http::Response<Body>) -> String {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).expect("响应体应为 UTF-8")
+}
+
+/// SSE 体 → tools/call 的 JSON-RPC 响应 JSON（`data:` 行逐行解析，取含
+/// `result` 或 `error` 键的首个——通知行无响应负载不匹配；工具层
+/// `Err(ErrorData)` 在 rmcp 分发层折 JSON-RPC error 对象，两形态都收）。
+fn sse_rpc_json(body: &str) -> serde_json::Value {
+    body.lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("data 行应为合法 JSON"))
+        .find(|v| v.get("result").is_some() || v.get("error").is_some())
+        .unwrap_or_else(|| panic!("SSE 体应含 JSON-RPC 响应：{body}"))
+}
+
+/// tools/call 成功结果 → 工具产物 JSON（`structuredContent` 在场取之，
+/// 否则 `content[0].text` 再解析——rmcp `Json<T>` 包装两落点同源）。
+fn tool_payload(msg: &serde_json::Value) -> serde_json::Value {
+    let result = msg
+        .get("result")
+        .unwrap_or_else(|| panic!("成功响应应有 result：{msg}"));
+    if let Some(sc) = result.get("structuredContent") {
+        return sc.clone();
+    }
+    let text = result["content"][0]["text"]
+        .as_str()
+        .expect("应有 text content");
+    serde_json::from_str(text).expect("text content 应为工具产物 JSON")
+}
+
 /// 手工 base64url 解码（测试断言面——crate 内 b64url_decode 是
 /// pub(crate)，集成测试不可见；6bit 流式拼装简版，输入已由签发面
 /// 保证合法字符集）。
@@ -442,14 +537,22 @@ async fn full_flow_super() {
     );
 }
 
-// ---- 2. 普通用户全链：/mcp 403 + REST 200 ----
+// ---- 2. 普通用户全链：/mcp 可用且被钳制 + REST 200 ----
+
+/// 检索播种共用关键字（两库各一正文同含——查询双命中，钳制只回本人；
+/// ASCII 词嵌中文正文，jieba 分词与既有 clampstar 测试同形态）。
+const CLAMP_KW: &str = "m76clamp";
 
 /// users 表建普通用户（超管 POST /api/users——生产同一条链路）→ 用户
-/// token 设 cookie authorize → JWT super=false → 该 JWT 上 /mcp
-/// initialize 403（M9-T4 语义锚）→ 同 JWT GET /api/memories 200（REST
-/// ACL 完整可用）。
+/// token 设 cookie authorize → JWT super=false → 该 JWT 直连 `/mcp`
+/// （R-M76-4：M9-T4 门退役——普通用户从 403 变可用被工具层钳制）：
+/// initialize 非 403（MCP 协议响应）；同 JWT `mem_search`（JSON-RPC
+/// tools/call）scope 缺省 → 命中恒 personal:bob 库（预播种本人+他人
+/// 记忆，断言只回本人）；scope=team:x → JSON-RPC error invalid_params
+/// 文案含「身份钳制」；同 JWT GET /api/memories 200（REST ACL 完整
+/// 可用）。
 #[tokio::test]
-async fn full_flow_normal_user_403_on_mcp() {
+async fn full_flow_normal_user_mcp_clamped() {
     let fxt = oauth_fixture();
     let resp = req(
         &fxt.app,
@@ -500,11 +603,75 @@ async fn full_flow_normal_user_403_on_mcp() {
         "resource 缺省 aud = lingtai-mcp"
     );
 
-    // /mcp：403（非超管 JWT 不进门——与三通道普通 token 同门）
-    let resp = mcp_initialize(&fxt.app, Some(&format!("Bearer {jwt}"))).await;
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "普通用户 JWT 应 403");
+    // 预播种：超管静态 token 经 MCP mem_add 落 bob 本人库 + carol 他人库
+    // 各一（两正文同含 CLAMP_KW——查询双命中，钳制只回本人）
+    for scope in ["personal:bob", "personal:carol"] {
+        let body = mcp_tools_call_auth(
+            &fxt.app,
+            &format!("Bearer {ADMIN_TOKEN}"),
+            "mem_add",
+            serde_json::json!({
+                "type": "episodic", "scope": scope,
+                "body": format!("{CLAMP_KW} {scope} 播种样本正文")
+            }),
+        )
+        .await;
+        let msg = sse_rpc_json(&body);
+        assert!(msg.get("error").is_none(), "超管播种应成功：{msg}");
+    }
 
-    // REST ACL 完整可用：同 JWT 走 /api/*（空库列表 200——非 403/401）
+    // /mcp initialize：非 403——M9-T4 门退役后是 MCP 协议响应（200 建会话）
+    let resp = mcp_initialize(&fxt.app, Some(&format!("Bearer {jwt}"))).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "普通用户 JWT 应得 MCP 协议响应（M9-T4 门退役，非 403）"
+    );
+
+    // 同 JWT mem_search scope 缺省 → 钳制回填 personal:bob：双命中查询
+    // 只回本人库一行
+    let body = mcp_tools_call_auth(
+        &fxt.app,
+        &format!("Bearer {jwt}"),
+        "mem_search",
+        serde_json::json!({ "query": CLAMP_KW }),
+    )
+    .await;
+    let hits = tool_payload(&sse_rpc_json(&body))["hits"]
+        .as_array()
+        .cloned()
+        .expect("mem_search 应有 hits");
+    assert_eq!(
+        hits.len(),
+        1,
+        "缺省 scope 钳制 personal:bob——他人库不得命中"
+    );
+    assert_eq!(hits[0]["scope"], serde_json::json!("personal:bob"));
+
+    // 同 JWT mem_search scope=team:x → invalid_params「身份钳制」（显式
+    // 越界不静默改写——R-M76-3 文案锚）
+    let body = mcp_tools_call_auth(
+        &fxt.app,
+        &format!("Bearer {jwt}"),
+        "mem_search",
+        serde_json::json!({ "query": CLAMP_KW, "scope": "team:x" }),
+    )
+    .await;
+    let msg = sse_rpc_json(&body);
+    assert_eq!(
+        msg["error"]["code"],
+        serde_json::json!(-32602),
+        "越界 scope 须 invalid_params：{msg}"
+    );
+    assert!(
+        msg["error"]["message"]
+            .as_str()
+            .expect("error 应有 message")
+            .contains("身份钳制"),
+        "钳制文案锚：{msg}"
+    );
+
+    // REST ACL 完整可用：同 JWT 走 /api/*（列表 200——非 403/401）
     let resp = get(
         &fxt.app,
         "/api/memories",
@@ -516,8 +683,8 @@ async fn full_flow_normal_user_403_on_mcp() {
 
 // ---- 3. 超管 JWT 过 /mcp 门 ----
 
-/// 超管 JWT POST /mcp initialize → 非 403（门零改动自然分流——超管
-/// JWT 与静态 token 同过 M9-T4 门）。
+/// 超管 JWT POST /mcp initialize → 非 403（M9-T4 门退役后语义不变——
+/// 超管 JWT 自由直连；R-M76-4 改造中本断言保留，注释更新背景）。
 #[tokio::test]
 async fn super_jwt_passes_mcp_gate() {
     let fxt = oauth_fixture();

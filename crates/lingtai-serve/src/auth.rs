@@ -28,7 +28,8 @@
 //!   Bearer <JWT>` 三段形态（heuristic：值含两个 `.`）且 `[auth.oauth]`
 //!   在场（[`AuthIdentities::jwt_key`] 在场性同源）→ HS256 验签
 //!   （[`crate::oauth::verify_jwt`]）注入身份（super claim 缺省 false
-//!   fail-closed）；`/mcp` 门零改动自然分流（超管 JWT 过门/普通 403）。
+//!   fail-closed）；普通用户 JWT 直连 `/mcp` 由工具层钳制（M76 门退役，
+//!   R-M76-4）。
 //!   验签失败 401 带 `error="invalid_token"`；`/mcp` 无凭证且 oauth 在场
 //!   的 401 带 `resource_metadata` 发现锚（R-M73-5）。oauth 未配 = 通道
 //!   不激活（三段 Bearer 照旧 401，零漂移）。
@@ -39,6 +40,8 @@
 //!   报错附迁移指引，R-M15-3）。校验通过即把
 //!   [`AuthContext{user, is_super}`](AuthContext) 注入 request
 //!   extensions（T2/T3 消费——scope ACL 判定与 actor 审计的输入）；
+//!   M76 起同插 [`lingtai_mcp::MemIdentity`]（MCP 工具层钳制锚——两
+//!   类型并存，依赖方向 serve→mcp 不变）；
 //!   单 token 模式同样注入（user "default"，恒超管——现状行为零漂移）。
 //!   username 白名单（[`valid_username`]）沿用；[`role_for`] 按 R-M9-3
 //!   矩阵 + M48 五层序判 scope 角色（T3 执行面消费）；M9-T3 起
@@ -49,9 +52,9 @@
 //!   （Bearer/X-Lingtai-Token，cookie 不适用）；cookie 是 UI 专属。
 //! - **403 语义**（M9-T1 定义，T3 落矩阵执行）：已认证但身份不具所需
 //!   角色 → [`forbidden`]（仅多用户模式可达——单 token 恒超管无 403 面）。
-//!   M9-T4 起直挂 `/mcp` 收敛为超管专用（T3 评审 Important 1 最小硬化）：
-//!   多用户模式非超管对 `/mcp` 一律 403（rmcp 会话层不逐请求判角）；
-//!   单 token 恒超管照旧全通（零漂移）。
+//!   M9-T4 的「直挂 `/mcp` 非超管一律 403」门已随 M76 退役（R-M76-4）
+//!   ——工具层身份钳制（lingtai-mcp resolve_scope/owner/行级门）护持下
+//!   普通用户直连可用（scope 恒 `personal:<sub>`）。
 //! - **关闭态**：中间件不挂（[`crate::build_router`] 直通），与 M1 起的
 //!   现状逐字节一致。
 
@@ -503,8 +506,9 @@ pub(crate) fn login_route(
 /// cookie，无优先级短路）；三通道未命中后 JWT 第五通道（M73 Task 3：
 /// Bearer 三段 heuristic + oauth 在场 → HS256 验签注入）；通过即注入
 /// [`AuthContext`] 进 request
-/// extensions 再放行——唯一例外：`/mcp` 且身份非超管直接 403（M9-T4
-/// 直挂面=超管专用，见模块文档）。未通过按面分流——`/api/*`、`/mcp`
+/// extensions（M76 起同插 [`lingtai_mcp::MemIdentity`]——MCP 工具层
+/// 钳制锚）再放行（`/mcp` 非超管 403 门已随 M76 退役——R-M76-4，工具
+/// 层身份钳制护持）。未通过按面分流——`/api/*`、`/mcp`
 /// 与一切非 GET → 401（三段 Bearer 验签失败带 `invalid_token`；`/mcp`
 /// 无凭证且 oauth 在场带 `resource_metadata` 发现锚），UI GET → 302
 /// `/login`（GET `/login` 本身放行）。
@@ -542,15 +546,19 @@ pub(crate) async fn auth_mw(
         )
     };
     if let Some(ctx) = bearer_hit.or(x_hit).or(cookie_hit) {
-        // 直挂 /mcp 收敛为超管专用（M9-T4，T3 评审 Important 1 最小硬化）：
-        // rmcp 会话层不逐请求携带身份、工具层不判 scope 角色（实测普通
-        // token 可跨 scope 越权）——多用户模式非超管在此 403。单 token
-        // 恒超管、无鉴关态中间件不挂，两模式均不受影响（零漂移）；合法
-        // MCP 消费走 `lingtai local` 网关 / CLI 直连 REST（全矩阵路径）。
-        if path == "/mcp" && !ctx.is_super {
-            return forbidden("mcp", "admin");
-        }
+        // M9-T4 门退役（M76 R-M76-4）：/mcp 非超管 403 门移除——工具层身份
+        // 钳制（lingtai-mcp resolve_scope/owner/行级门）护持下普通用户可入
+        // （scope 恒 personal:<sub>）；M73 OAuth 普通用户 JWT 与旧通道非超管
+        // token 直连同权（被钳制）。门的存在理由（MemServer 无逐请求身份、
+        // scope 客户端声明可越权）已被 M76 身份贯穿根除。
         let mut req = req;
+        // M76（T3）双插身份：AuthContext（serve 内部消费）+ MemIdentity
+        // （MCP 工具层钳制锚，lingtai-mcp 类型——extensions 顺流进 rmcp
+        // 会话）。先插 MemIdentity 再 move AuthContext（单次 clone）。
+        req.extensions_mut().insert(lingtai_mcp::MemIdentity {
+            user: ctx.user.clone(),
+            is_super: ctx.is_super,
+        });
         req.extensions_mut().insert(ctx);
         return next.run(req).await;
     }
@@ -589,14 +597,20 @@ pub(crate) async fn auth_mw(
                 })
             }) {
             Some(ctx) => {
-                // /mcp 门零改动自然分流（M9-T4）：门判定与三通道路径共用
-                // ——超管 JWT 过门、普通用户 JWT 403（R-M73-4 裁定：JWT
-                // 跟随授权者身份级别，不因通道改变 /mcp 语义；普通用户
-                // 的合法 MCP 消费走 local 网关，REST 面全矩阵可用）
-                if path == "/mcp" && !ctx.is_super {
-                    return forbidden("mcp", "admin");
-                }
+                // M9-T4 门退役（M76 R-M76-4）：/mcp 非超管 403 门移除——工具层身份
+                // 钳制（lingtai-mcp resolve_scope/owner/行级门）护持下普通用户可入
+                // （scope 恒 personal:<sub>）；M73 OAuth 普通用户 JWT 与旧通道非超管
+                // token 直连同权（被钳制）。门的存在理由（MemServer 无逐请求身份、
+                // scope 客户端声明可越权）已被 M76 身份贯穿根除。
                 let mut req = req;
+                // M76（T3）双插身份：AuthContext（serve 内部消费）+
+                // MemIdentity（MCP 工具层钳制锚，lingtai-mcp 类型——
+                // extensions 顺流进 rmcp 会话）。先插 MemIdentity 再 move
+                // AuthContext（单次 clone）。
+                req.extensions_mut().insert(lingtai_mcp::MemIdentity {
+                    user: ctx.user.clone(),
+                    is_super: ctx.is_super,
+                });
                 req.extensions_mut().insert(ctx);
                 return next.run(req).await;
             }

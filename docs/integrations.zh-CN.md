@@ -30,7 +30,7 @@ lingtai 经 MCP 可接入**任意支持 MCP 的 Agent 客户端**——Claude Co
 两种接入形态覆盖一切 MCP 客户端（按客户端配置形态任选）：
 
 - **stdio 网关形态**：JSON 形客户端注册 `mcpServers.lingtai` 条目 / TOML 形客户端注册 `[mcp_servers.lingtai]` 段，启动命令为 `lingtai local`——每台机器的 stdio MCP 网关（缺省 `127.0.0.1:8421`），统一转发 serve；
-- **http 形态**：指向 serve 端点 `http://<host>:8420/mcp`（streamable-http MCP；多用户模式直连 `/mcp` 仅超管——普通用户走持本人 token 的 local 网关，见 [architecture.md](architecture.md) §5）。
+- **http 形态**：指向 serve 端点 `http://<host>:8420/mcp`（streamable-http MCP；多用户模式普通用户直连 `/mcp` 自 M76 起被工具层身份钳制下可用——scope 锁 `personal:<sub>`、capture owner 强制、行级门；team/project 共享库作业的完整形态仍是持本人 token 的 local 网关，见 [architecture.md](architecture.md) §5）。
 
 ### 4.2 Claude Code 深度集成（`integrations/claude-code/`）
 

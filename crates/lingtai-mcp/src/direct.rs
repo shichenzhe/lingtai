@@ -288,6 +288,18 @@ impl MemoryBackend for DirectBackend {
         capture_event(&self.lt, ev, "agent", &self.owner).await
     }
 
+    /// （M76 D 分面，R-M76-5）direct 面覆写：非超管会话身份强制
+    /// transcript **owner 位**（`Some(sub)` 覆盖配置声明的
+    /// trusted-operator——M41 配置身份是部署级单值，会话身份更细粒度
+    /// 且不可由客户端声明〔M18 铁则：payload 携带的外来 owner 字段仍被
+    /// `TranscriptPayload` 天然忽略〕；审计记原值递延 R-M76-7，本线只
+    /// 钳制不审计）；`None`/超管 → 配置 owner 现状零漂移。actor 位不动
+    /// （恒 "agent"，owner 与 actor 正交——R-M18-1）。
+    async fn capture_with_owner(&self, ev: CaptureEvent, owner: Option<&str>) -> Result<()> {
+        let effective = owner.unwrap_or(&self.owner);
+        capture_event(&self.lt, ev, "agent", effective).await
+    }
+
     /// （M51）edit 提案：先取目标行（缺失 → Invalid not found——
     /// invalid_params，对 agent 是入参问题）→ owner 自查门 → 门面
     /// [`Lingtai::propose_edit`] 单点落提案行（actor="agent"，reason 固定

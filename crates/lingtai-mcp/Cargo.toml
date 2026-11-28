@@ -10,6 +10,10 @@ async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rmcp.workspace = true
+# M76（R-M76-2）：IdentityPart 提取链经 rmcp tower 注入的
+# http::request::Parts 读身份——http 是 workspace 依赖树底层既有
+# （rmcp/axum 同源，Cargo.lock 既有 1.5.0），非新第三方。
+http = "1"
 thiserror.workspace = true
 lingtai-core.workspace = true
 anyhow.workspace = true
