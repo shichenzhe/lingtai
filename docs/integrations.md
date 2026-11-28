@@ -15,9 +15,22 @@ English | [简体中文](integrations.zh-CN.md)
 ## 3. Multi-Agent session ingestion (`lingtai-ingest`)
 
 - **Multi-Agent session ingestion (`lingtai-ingest`)**: the registry carries 11 resolvable agents (claude-code / codex / gemini-cli / opencode / pi / cursor / trae with two instances in one file / workbuddy / deepseek-harness / qoder + **docs = local-directory document ingestion [M74, GAP-8 thin slice]**) + 2 stubs awaiting format samples (qwen-office / doubao-work — the registry's error points the way). **docs shape**: `lingtai ingest docs --path <dir>` walks recursively for `.md` only; each file is one independent segment (session_key = extension-stripped relative path, same-name files in different dirs never collide; ts = mtime; the whole file is one message); markdown image/link references survive as plain text (M70 spirit); no default roots (`--path` mandatory on CLI); **serve incremental scheduling now works via the `[ingest.roots]` channel** (M75: `[ingest.roots] docs = ["<dir>"]` plus `"docs"` in `agents` enables incremental ingestion; a present key fully replaces default roots). Shared layer extract.rs: segmentation at 30-min windows / 20 messages, 24k truncation, credential redaction as a mandatory filter, at-timestamp fidelity, machine=`hostname -s`. **Session image reference placeholders (M70)**: the claude-code adapter emits a placeholder line `[图片 sha256=<64hex> mime=<m> bytes=<n>]` for image parts at message-content top level and inside tool_result (fingerprint = sha256 over the base64-decoded bytes; bad base64 / non-base64 shapes degrade to `sha256=?`). The image payload itself stays in the source JSONL (session_key + fingerprint can re-locate it); the retrieval side never decodes. tool_result text is still stripped (M35 contract unchanged). Three consumption surfaces converge idempotently on the same key `(owner, machine, session_id)`:
+
   - `lingtai ingest`: one-shot import of stock history (--since/--limit/--dry-run);
   - serve `ingest_sched`: incremental scheduling (`[ingest]` agents/interval_secs=300/quiet_secs=120; empty `agents` = no spawn; the watermark reuses the dream_state key `ingest:<agent>:<path>`; event `ingest.scan`);
   - session-end hook: reported when a Claude Code session ends (see §4 of this file).
+
+  **docs embedded-image recognition (M82, optional `[llm.vision]`)**: pointing a VLM at docs ingestion turns markdown inline image references into description placeholder lines at ingest time (the M70 placeholder precedent, now carrying the description text):
+
+  ```markdown
+  ![架构图](assets/arch.png)          # before (or when unconfigured / on failure)
+  [图片 alt="架构图" path="assets/arch.png" sha256="<16hex>"] 一张三层架构示意图，图中文字为……
+  ```
+
+  - **serve route**: `[llm.vision]` in the server config (base_url/model/api_key — an OpenAI-compatible multimodal endpoint) + the M75 `[ingest.roots]` docs scheduling; the description cache lands at `<data_dir>/imgcache/`.
+  - **CLI route**: the same `[llm.vision]` shape in the **client** config `~/.lingtai/config.toml`, consumed by `lingtai ingest docs --path <dir>`; the cache lands at `~/.lingtai/imgcache/`. **`lingtai config set` has no channel for this key — hand-edit the TOML** (see [docs/configuration.md](configuration.md) §10).
+  - Boundary set: only inline **relative-path** refs `![alt](rel)` are recognized — `http(s)://` and absolute paths are skipped verbatim; preprocessing = proportional downscale when the long edge >1568 + JPEG q85 (small images pass through; GIF takes the first frame); the cache is keyed by the **original** image's sha256 (a re-describe never fires for an unchanged image); thinking models need `enable_thinking = false`. Fail-open everywhere: read/decode/VLM failures keep the original line and count (`图片描述 X/失败 Y` appended to the CLI summary only when non-zero) — file ingestion is never blocked.
+  - PDF ingestion is deferred by ruling (no mature Rust path for embedded images + OCR) — convert to markdown externally and drop it into the docs root instead.
 
   Each adapter ships measured **default scan roots** (`default_roots()`, defaulting to whichever exist; when none exist, `ingest` errors out and lists the default roots — specify one with `--path <root>`); SQLite-shaped sources are always opened **read-only** (missing table / missing database = an empty scan, not an error).
 

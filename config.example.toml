@@ -155,6 +155,12 @@ keep = 24
 #                                           # Qwen3 系思考模型关思考模式提速）；缺省不发送
 #                                           # 该键，未配键的既有部署请求形状零漂移
 
+# [llm.chat_small]                          # 判别/抽取小模型（M82，可选）——
+# base_url = "http://127.0.0.1:11434/v1"    # audit/entity/link/merge/promote 等
+# model = "qwen2.5:7b"                      # 判别类 pass 走此端点；encode 总结/
+# api_key = "sk-..."                        # upgrade/profile 走主 [llm.chat]。
+#                                           # 缺省 = 全部走主模型（现状零漂移）
+
 # [llm.embedding]
 # base_url = "http://127.0.0.1:11434/v1"
 # model = "bge-m3"
@@ -178,6 +184,11 @@ keep = 24
 # model = "bge-reranker-v2-m3"               # 可选，仅 cohere 形态：请求透传 model 字段；
 #                                           # 未配则请求省略该字段（端点要求 model 的
 #                                           # 部署须显式配置）
+
+# [llm.vision]                              # VLM 图片描述（M82，可选）——docs
+# base_url = "http://127.0.0.1:8001/v1"     # 摄取 markdown 内嵌图片识别
+# model = "qwen2.5-vl-7b"                   # （OpenAI 兼容多模态端点）。
+# api_key = "sk-..."                        # 缺省 = 图片引用原样保留
 
 # dream 离线固化（M2，整段可选）：周期把 transcripts 编码为 episodic 记忆，
 # 并随机抽查既有记忆对照底账纠错；未配置 [llm.chat] 时 LLM 五级自动跳过

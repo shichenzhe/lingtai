@@ -52,7 +52,9 @@ lingtai/
 │   ├── lingtai-ingest   # 多 Agent 会话采集适配层：adapters/ 11 家 registry（M74 增 docs 文档形态）
 │   │                    #   （claude-code/codex/gemini-cli/opencode/pi/cursor/
 │   │                    #   trae/workbuddy/deepseek-harness/qoder/docs）+ extract.rs
-│   │                    #   公共层（切段/24k 截断/凭据脱敏/at 保真）
+│   │                    #   公共层（切段/24k 截断/凭据脱敏/at 保真）+ vision.rs
+│   │                    #   （M82 docs 内嵌图片 VLM 描述：占位行替换沿 M70 先例，
+│   │                    #   原图 sha256 缓存/1568 缩放 + JPEG q85/全链 fail-open）
 │   ├── lingtai-dream    # L2 离线提炼十 pass：encode（内挂 audit_write on-write
 │   │                    #   钩子）/audit/upgrade/merge/profile/decay/link/entity/
 │   │                    #   promote（enc:o:/ug:/nm:/mj:/pf:o:/lk:o:/ent:o:/pv:/gv:/
@@ -63,7 +65,9 @@ lingtai/
 │   │                    #   （mem_edit/mem_deprecate 过门禁提案；mem_feedback 反馈信号）
 │   │                    #   + 工具层身份钳制（M76：MemIdentity/resolve_scope/行级门）
 │   ├── lingtai-serve    # axum：REST + /mcp streamable-http + 零 JS UI + auth +
-│   │                    #   备份调度 + dream_sched（十 pass）/ ingest_sched（增量采集）
+│   │                    #   备份调度 + dream_sched（十 pass；M82 判别/生成双客户端
+│   │                    #   路由 [llm.chat_small]）/ ingest_sched（增量采集；M82
+│   │                    #   [llm.vision] → docs 图片描述，缓存 <data_dir>/imgcache）
 │   │                    #   + governance + l0；集群角色分派：role=api 无状态副本
 │   │                    #   ×N + worker 调度器持有者（守卫降位「一库一调度器
 │   │                    #   持有者」，api 不持锁可与持锁 worker 并存）
@@ -465,6 +469,23 @@ Calibration conclusions (synth-zh-100 / seed 42 measured + the group-A LOCOMO ex
 
 Scheduling (`dream_sched`, `[dream] schedule_secs = 3600` default) runs one round in the order: encode → audit → upgrade → merge → profile → decay → link → entity → promote (9 pass functions + **audit_write**: an on-write hook built into encode, not an independent pass slot). Without `[llm.chat]`, LLM-level stages auto-skip (one startup warn, not a flood); decay is pure rules and runs as usual; link without chat degrades to rule edges and still runs (needs an embedder); promote/entity self-skip inside the pass when chat is absent. **redact defaults on** (`[dream] redact = true`): double filtering on the LLM input side and the produced body; false = pass-through — link always redacts LLM input regardless of this switch (conservative bias); promote's judgment input goes through this switch (redact first, then truncate at 120/480 chars).
 
+**LLM routing — small vs main (M82 `[llm.chat_small]`)**: `dream_sched` builds a two-client `DreamChats` (discriminative/extraction vs generative tiering, the Graphiti convention — discriminative passes are short-verdict calls that a cheap model serves; the passes that author memory bodies keep the main model's quality). Invariant: **small is Some iff main is Some** — unconfigured, or configured but invalid (single warn), small falls back to the main client's same Arc instance (zero drift: not configuring it is byte-identical to today). Both None without `[llm.chat]` = no dream.
+
+| pass | client |
+|---|---|
+| encode — summarization body | main `[llm.chat]` |
+| encode → **audit_write** hook (on-write contradiction adjudication) | small `[llm.chat_small]` |
+| audit (sampling cross-check) | small |
+| upgrade (semantic distillation) | main |
+| merge (equivalence adjudication) | small |
+| profile (user/portrait summarization) | main |
+| decay | no LLM (pure rules) |
+| link — LLM confirm stage (no chat → rule edges) | small |
+| entity (triple extraction + disambiguation) | small |
+| promote (L1/L2 eligibility judgment) | small |
+
+The scheduler-started info log carries the additive `chat_small` field (whether explicitly configured); retrieval-side consumers of `[llm.chat]` (query rewrite, L0) are untouched by this split.
+
 **Auto-approval policy (ruling provenance recorded in the SDD ledger)**: the four pipelines' outputs take effect **with zero human touch** — encode/upgrade/profile produce new entries directly active + per-entry `memories.approved` audit events (the payload carries the pipeline / an `auto:`-prefixed reason; the `/review` page's "Auto-approved (dream)" section replays the latest 20); merge merges on equivalence (the earlier entry is soft-deleted to archive, no new approval produced); audit arbitrates via three branches. Human quality control narrows to DELETE-class (decay hard proposals) and the unverifiable fallback — the safety net = the rollback-able version chain + replayable events; the `/review` queue = decay hard proposals + unverifiable + legacy unadjudicated rows. confidence becomes a telemetry field; REST save / MCP mem_add stay always-pending, unchanged.
 
 **Why an entity graph (the value story)**: vector retrieval answers "what is similar to X" — but the relational questions users actually ask ("how do A and B relate", "who was involved in deciding X") are precisely what similarity ranking answers poorly. The dream entity pass fills that gap: it extracts "entity-predicate-entity" triples from memories (every relation carrying its `source_memory_id` provenance), and retrieval hits attach `graph_hits` as an independent context block — the linearized text of the matched entities' 1-2 hop relation subgraph — so an Agent can bring the whole relation network into the prompt without multi-round retrieval. Division of labor with the memory-edge graph (the `memory_edges` table + graph-engine adapter): memory edges answer "which memories are similar"; the entity graph answers "what relation network surrounds the entities". Since M57 the dream side runs **three-level same-judgment** (alias/disambiguation — see the entity row below) and the query side (`search_graph_hits`) matches tokens against the candidate name set = **canonical names ∪ aliases** (an alias hit resolves to its canonical id into the seed — the `graph_hits` wire is unchanged, aliases are consumed inside the matching process; the alias pull is fail-open). `[dream.entity_graph] enabled` defaults **false** — a cost gate (one LLM call per memory), switched on explicitly.
@@ -577,7 +598,7 @@ Connection strings (postgres/mysql/redis etc. user:pass@), the api_key assignmen
 - Handoff notes: notification passivity — a recipient who never opens a session does not know a note exists (active push is a separate subsystem); cross-ledger/cross-server handoffs not applicable (in-ledger entities); co-from / multiple recipients not supported (one-to-many = multiple notes); raw text is not redacted — the responsibility boundary = mutual trust between the two parties + the sender bears full responsibility for what is handed off.
 - per-user purge pointer dangling (M56, spec §3): `lt:t:` / `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:edit:` / `lt:deprecate:` pointers carried by **surviving** rows (and `entity_relations.source_memory_id`, which has no FK) may target purged rows — tolerated by the existing faces (the M51 open-proposal check reads surviving-row sources only and never resolves targets back; encode/mem_source pointer consumption answers a deleted row with the same 404 as a missing one); no cascade cleanup ships with v1 — the boundary is recorded, not silently absorbed. The one face the purge rewrites instead of tolerating: a surviving handoff note's `parent_handoff_id` pointing at a purged note is nulled before the DELETE (R-M56-10 — parent is audit metadata, nulling belongs to this same dangling-tolerance family; a third party's note is never FK-blocked by someone else's purge). Also an accepted boundary: event payload keys outside the anonymization whitelist (`memory.feedback`'s `query`, the login pair's `machine` label) are retained as-is — the actor link is already severed by the `human:purged:<sha8>` rewrite and these payloads have no read face beyond the DB itself.
 
-**Long-term candidates**: multimodal memory (step one landed in M70: claude-code session-image reference placeholders — fingerprint references with payloads left in the source, see docs/integrations.md §3; caption/vision backfill is the remaining path); per-tool identity at the MCP session layer; stats UI drill-down; gen --all-scopes; wrapping migrations in pg_advisory_lock to eradicate the concurrent first-connect race; stronger embedding-model selection (the group-A evidence gap: gold items do not make the top-100 on either road — the embedding model's recall ceiling is the essential path behind the r@20 cap; GAP-9 step two: the M58 public-benchmark runner is in place, with LoCoMo/LongMemEval readings feeding the selection directly — see docs/testing.md §1.1); handoff-note active push over IM (the webhook half landed in M64 — events-table fan-out to subscribed HTTP endpoints, pull-cursor + HMAC-signed at-least-once; see docs/api.md /api/webhooks); graph-engine mirroring (revisit after readings); typed `kind` memory edges; an entity REST management face (alias manual add/remove and mis-merge correction); business-time valid_at inside the memory body.
+**Long-term candidates**: multimodal memory (step one landed in M70: claude-code session-image reference placeholders — fingerprint references with payloads left in the source, see docs/integrations.md §3; step two landed in M82 for the **docs face**: `[llm.vision]` describes markdown inline images into placeholder lines at ingest time — see docs/integrations.md §3; the remaining path is caption/vision backfill for the session-JSONL face); per-tool identity at the MCP session layer; stats UI drill-down; gen --all-scopes; wrapping migrations in pg_advisory_lock to eradicate the concurrent first-connect race; stronger embedding-model selection (the group-A evidence gap: gold items do not make the top-100 on either road — the embedding model's recall ceiling is the essential path behind the r@20 cap; GAP-9 step two: the M58 public-benchmark runner is in place, with LoCoMo/LongMemEval readings feeding the selection directly — see docs/testing.md §1.1); handoff-note active push over IM (the webhook half landed in M64 — events-table fan-out to subscribed HTTP endpoints, pull-cursor + HMAC-signed at-least-once; see docs/api.md /api/webhooks); graph-engine mirroring (revisit after readings); typed `kind` memory edges; an entity REST management face (alias manual add/remove and mis-merge correction); business-time valid_at inside the memory body.
 
 ---
 
