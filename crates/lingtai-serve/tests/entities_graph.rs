@@ -1,0 +1,331 @@
+//! M89（D3，spec 2026-11-28-lingtai-m89-entity-graph）集成测试：
+//! `GET /api/graph/entities` 实体图谱邻域查询面（TDD——实现与测试同步，
+//! 夹具沿 tests/graph.rs M23 先例精简）。
+//!
+//! 计划五项：①正常邻域 + degree 无向计数（nodes/edges 形态、有向边
+//! 不折叠、hops 缺省 1）②seed 双 miss（canonical + 别名）→ 404
+//! （R-M89-3：判定源在 core `Option` 返回）③别名 seed 解析到 canonical
+//! ④hops 越界 400（resolve_graph_hops 复用）⑤ACL——多用户 scope
+//! denied 403（graph_view guard 同款）。命中无关系 → 200 单节点
+//! degree=0 空态并入①。
+
+mod common;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{StatusCode, header};
+use lingtai_core::Lingtai;
+use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_serve::{AppState, build_router};
+use tower::ServiceExt;
+
+/// 测试⑤多用户 router 的 bootstrap 超管 token（common 夹具入参）。
+const BOOTSTRAP: &str = "tok-t9-entities-bootstrap";
+
+/// 测试数据目录守卫（同 tests/graph.rs：tantivy 收尾线程异步，小步重试清理）。
+struct DataDir {
+    inner: Option<tempfile::TempDir>,
+}
+
+impl DataDir {
+    fn new() -> DataDir {
+        DataDir {
+            inner: Some(tempfile::tempdir().unwrap()),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.inner.as_ref().unwrap().path()
+    }
+}
+
+impl Drop for DataDir {
+    fn drop(&mut self) {
+        let p = self.inner.take().unwrap().keep();
+        for attempt in 0..40 {
+            match std::fs::remove_dir_all(&p) {
+                Ok(()) => return,
+                Err(e) if attempt == 39 => {
+                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            }
+        }
+    }
+}
+
+/// 无鉴权起服（scope 归一回退 `personal:default`——graph_view 同款缺省）。
+fn entity_state(dir: &Path) -> AppState {
+    let lt = Arc::new(Lingtai::open(dir).unwrap());
+    let backend = Arc::new(DirectBackend::with_defaults(lt.clone()));
+    AppState {
+        lt,
+        governance: lingtai_serve::governance::GovernanceGate::default(),
+        l0: lingtai_serve::l0::GenState::default(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:default".into(),
+        },
+        ldap: None,
+        ldap_verifier: None,
+        rate_limiter: None,
+        oauth: None,
+    }
+}
+
+/// 直落一条 active 语义记忆（溯源行——insert_relation 三方 scope 校验要求
+/// 溯源记忆在场且同 scope），返回 id。
+async fn add_mem(lt: &Lingtai, scope: &str, title: &str) -> String {
+    lt.add(NewMemory {
+        type_: MemoryType::Semantic,
+        scope: scope.into(),
+        title: Some(title.into()),
+        body: format!("{title} 的正文（语义条目至少十个字符）"),
+        confidence: 0.7,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+        expires_at: None,
+    })
+    .await
+    .unwrap()
+    .id
+}
+
+/// 建实体（归一名返回 id 由调用方经 entities_for 查——upsert_entity 返回
+/// id 直用）。
+async fn upsert_entity(lt: &Lingtai, name: &str, scope: &str) -> String {
+    lt.store.upsert_entity(name, scope, None).await.unwrap()
+}
+
+async fn get(app: &axum::Router, uri: &str) -> axum::http::Response<Body> {
+    app.clone()
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn get_bearer(app: &axum::Router, uri: &str, token: &str) -> axum::http::Response<Body> {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// 以 bootstrap 超管经 `POST /api/users` 建号取 token（生产链路，
+/// tests/graph.rs 同款）。
+async fn create_user(app: &axum::Router, username: &str) -> String {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/users")
+                .header("authorization", format!("Bearer {BOOTSTRAP}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"username":"{username}","is_admin":false}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED, "bootstrap 建号应 201");
+    let v = json_body(resp).await;
+    v["token"].as_str().expect("建号响应含 token").to_string()
+}
+
+// ---- ①正常邻域 + degree 无向计数 + 空态单节点 ----
+
+#[tokio::test]
+async fn entity_graph_api_neighborhood_degree_and_empty_state() {
+    let dir = DataDir::new();
+    let state = entity_state(dir.path());
+    let lt = Arc::clone(&state.lt);
+    let app = build_router(state);
+
+    let m1 = add_mem(&lt, "personal:default", "溯源一").await;
+    let m2 = add_mem(&lt, "personal:default", "溯源二").await;
+    let e_lingtai = upsert_entity(&lt, "lingtai", "personal:default").await;
+    let e_pg = upsert_entity(&lt, "pg", "personal:default").await;
+    let e_deploy = upsert_entity(&lt, "deployment", "personal:default").await;
+    // 有向两条：lingtai --uses--> pg；deployment --depends_on--> pg
+    lt.store
+        .insert_relation(&e_lingtai, &e_pg, "uses", &m1, "personal:default")
+        .await
+        .unwrap();
+    lt.store
+        .insert_relation(&e_deploy, &e_pg, "depends_on", &m2, "personal:default")
+        .await
+        .unwrap();
+
+    // 缺省 hops=1，seed=lingtai：域内 lingtai+pg（deployment 是 pg 的
+    // 对端、lingtai 的 2 跳点不在）；degree = **子图内**无向度数（R-M89-4）
+    // ——1 跳子图只有 uses 一条边，两节点各 1（depends_on 属 2 跳域）
+    let resp = get(&app, "/api/graph/entities?seed=lingtai").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    let nodes = v["nodes"].as_array().expect("nodes 数组");
+    assert_eq!(nodes.len(), 2, "1 跳域 = seed + pg：{v}");
+    for n in nodes {
+        let deg = match n["name"].as_str().unwrap() {
+            "lingtai" | "pg" => 1, // 子图内唯一 uses 边两端
+            other => panic!("意外节点 {other}：{v}"),
+        };
+        assert_eq!(n["degree"].as_u64(), Some(deg), "degree：{v}");
+        assert!(n["id"].is_string() && n["type"].is_null(), "wire 键：{v}");
+    }
+    let edges = v["edges"].as_array().expect("edges 数组");
+    assert_eq!(edges.len(), 1, "1 跳域只有 uses 边：{v}");
+    assert_eq!(edges[0]["predicate"].as_str(), Some("uses"), "{v}");
+    assert_eq!(
+        edges[0]["source_memory_id"].as_str(),
+        Some(m1.as_str()),
+        "{v}"
+    );
+
+    // hops=2：deployment 进域（lingtai→pg→deployment 二跳）——子图两
+    // 条边，pg 子图内 degree 升到 2（uses + depends_on 都在域内）
+    let resp = get(&app, "/api/graph/entities?seed=lingtai&hops=2").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v2 = json_body(resp).await;
+    assert_eq!(v2["nodes"].as_array().unwrap().len(), 3, "2 跳域：{v2}");
+    assert_eq!(v2["edges"].as_array().unwrap().len(), 2, "两 edges：{v2}");
+    let pg_deg = v2["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"].as_str() == Some("pg"))
+        .expect("pg 在 2 跳域")["degree"]
+        .as_u64();
+    assert_eq!(pg_deg, Some(2), "2 跳子图内 pg degree=2：{v2}");
+
+    // 空态：seed 实体存在但无边（deployment 无出边外的 1 跳邻接……
+    // deployment 有 depends_on→pg 一条边，改用孤立实体验证）
+    add_mem(&lt, "personal:default", "溯源三").await;
+    upsert_entity(&lt, "orphan", "personal:default").await;
+    let resp = get(&app, "/api/graph/entities?seed=orphan").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v3 = json_body(resp).await;
+    let nodes = v3["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 1, "孤立实体单节点：{v3}");
+    assert_eq!(nodes[0]["name"].as_str(), Some("orphan"), "{v3}");
+    assert_eq!(nodes[0]["degree"].as_u64(), Some(0), "孤立 degree=0：{v3}");
+    assert_eq!(v3["edges"].as_array().unwrap().len(), 0, "无 edges：{v3}");
+}
+
+// ---- ②seed 双 miss → 404 ----
+
+#[tokio::test]
+async fn entity_graph_api_seed_double_miss_404() {
+    let dir = DataDir::new();
+    let state = entity_state(dir.path());
+    let app = build_router(state);
+
+    // 空实体库：canonical 与别名双 miss
+    let resp = get(&app, "/api/graph/entities?seed=nosuch").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let v = json_body(resp).await;
+    assert!(
+        v["error"].as_str().unwrap().contains("nosuch"),
+        "错误文案含 seed 名：{v}"
+    );
+}
+
+// ---- ③别名 seed 解析到 canonical ----
+
+#[tokio::test]
+async fn entity_graph_api_alias_seed_resolves_canonical() {
+    let dir = DataDir::new();
+    let state = entity_state(dir.path());
+    let lt = Arc::clone(&state.lt);
+    let app = build_router(state);
+
+    let m = add_mem(&lt, "personal:default", "溯源").await;
+    let e_pg = upsert_entity(&lt, "pg", "personal:default").await;
+    let e_lingtai = upsert_entity(&lt, "lingtai", "personal:default").await;
+    lt.store
+        .insert_relation(&e_lingtai, &e_pg, "uses", &m, "personal:default")
+        .await
+        .unwrap();
+    // 别名：postgresql → pg（canonical）
+    lt.store
+        .link_entity_alias(&e_pg, "postgresql", "personal:default", "dream.entity")
+        .await
+        .unwrap();
+
+    // seed=别名 → 解析 canonical pg → 邻域（pg+lingtai，uses 边）
+    let resp = get(&app, "/api/graph/entities?seed=postgresql").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    let names: Vec<&str> = v["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"pg"), "canonical pg 在域内：{v}");
+    assert!(
+        !names.contains(&"postgresql"),
+        "别名不作为节点名出现（wire 报 canonical）：{v}"
+    );
+}
+
+// ---- ④hops 越界 400 ----
+
+#[tokio::test]
+async fn entity_graph_api_hops_validation() {
+    let dir = DataDir::new();
+    let state = entity_state(dir.path());
+    let lt = Arc::clone(&state.lt);
+    let app = build_router(state);
+    upsert_entity(&lt, "lingtai", "personal:default").await;
+
+    for bad in [0u32, 3] {
+        let resp = get(
+            &app,
+            &format!("/api/graph/entities?seed=lingtai&hops={bad}"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "hops={bad}");
+        let v = json_body(resp).await;
+        assert!(v["error"].as_str().unwrap().contains("hops"), "{v}");
+    }
+}
+
+// ---- ⑤ACL：多用户 scope denied 403 ----
+
+#[tokio::test]
+async fn entity_graph_api_acl_denied_403() {
+    let dir = DataDir::new();
+    // common 夹具的多用户 router（bootstrap 超管；graph.rs ④同款）
+    let (app, _lt) = common::authed_test_app(dir.path(), BOOTSTRAP);
+    let alice = create_user(&app, "t9-alice").await;
+
+    // alice 的 token 查 bob 的 personal scope → denied 403（graph_view
+    // guard 同款；无鉴权面回退 personal:default 不受影响——①已覆盖）
+    let resp = get_bearer(
+        &app,
+        "/api/graph/entities?seed=lingtai&scope=personal:bob",
+        &alice,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}

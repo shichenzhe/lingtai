@@ -6,7 +6,7 @@
 
 **接口契约地位**：权限矩阵与错误码语义（401/403/404/409/422 严格区分——401 未认证 / 403 越权 / 404 存在性不泄露 / 409 状态机冲突 / 422 请求体不合法）是接口契约，逐行如下表，不得凭记忆改写。
 
-## 1. REST（53 route 项 / 65 个 method handler，role 矩阵在 api.rs + feedback.rs + webhooks.rs；OAuth AS 端点组为公开面——门是 `[auth.oauth]` 在场性，handler 在 oauth.rs）
+## 1. REST（54 route 项 / 66 个 method handler，role 矩阵在 api.rs + feedback.rs + webhooks.rs；OAuth AS 端点组为公开面——门是 `[auth.oauth]` 在场性，handler 在 oauth.rs）
 
 | 路由 | 方法 | 权限 |
 |---|---|---|
@@ -22,6 +22,7 @@
 | `/api/capture` | POST | writer+（transcripts/事件；transcripts 落请求者名下 owner——未鉴权/单 token 恒 "default"，payload owner 字段忽略） |
 | `/api/index` | GET | 读（索引视图） |
 | `/api/graph` | GET | 读（图谱邻域查询 ?seed=&hops=1\|2&scope=——ACL 同 index_view + 行级 fail-closed 两道；seed 悬空 404 / hops 越界或非数字 400；additive REST-only） |
+| `/api/graph/entities` | GET | 读（M89 实体图谱邻域 ?seed=<名>&hops=1\|2&scope=——实体名 seed，归一后精确匹配 canonical 再过别名表解析，双 miss 404；节点带**子图内**无向 `degree`；边保持有向三元组 + 溯源 `source_memory_id`（底账口径不滤状态）；命中无关系 200 单节点 degree=0；hops 越界 400；additive REST-only，MCP wire 不动） |
 | `/api/admin/embed-backfill` | POST | 超管（向量回填） |
 | `/api/stats` | GET | 已认证 |
 | `/api/l0` | GET | 已认证（[gen] l0=false → 404） |

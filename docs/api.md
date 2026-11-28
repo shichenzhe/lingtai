@@ -6,7 +6,7 @@ This document is the **panoramic reference** for lingtai's external interfaces: 
 
 **Interface-contract status**: The permission matrix and error-code semantics (401/403/404/409/422 strictly distinguished — 401 unauthenticated / 403 unauthorized access / 404 no existence leak / 409 state-machine conflict / 422 invalid request body) are an interface contract, line by line in the table below; do not rewrite it from memory.
 
-## 1. REST (53 route entries / 65 method handlers, role matrix in api.rs + feedback.rs + webhooks.rs; the OAuth AS group is public — its gate is the presence of `[auth.oauth]`, handlers in oauth.rs)
+## 1. REST (54 route entries / 66 method handlers, role matrix in api.rs + feedback.rs + webhooks.rs; the OAuth AS group is public — its gate is the presence of `[auth.oauth]`, handlers in oauth.rs)
 
 | Route | Method | Permission |
 |---|---|---|
@@ -22,6 +22,7 @@ This document is the **panoramic reference** for lingtai's external interfaces: 
 | `/api/capture` | POST | writer+ (transcripts/events; transcripts land under the requester's owner — unauthenticated/single-token is always "default", the payload owner field is ignored) |
 | `/api/index` | GET | read (index view) |
 | `/api/graph` | GET | read (graph neighborhood query ?seed=&hops=1\|2&scope= — ACL same as index_view plus row-level fail-closed, two gates; dangling seed 404 / hops out of range or non-numeric 400; additive REST-only) |
+| `/api/graph/entities` | GET | read (M89 entity-graph neighborhood ?seed=<name>&hops=1\|2&scope= — entity name seed, normalized exact match on canonical then alias-table resolution, double miss 404; nodes carry in-subgraph undirected `degree`; edges stay directed triples with provenance `source_memory_id`, ledger-fact gauge no status filtering; hit-with-no-relations 200 single node degree=0; hops out of range 400; additive REST-only, MCP wire untouched) |
 | `/api/admin/embed-backfill` | POST | Super admin (vector backfill) |
 | `/api/stats` | GET | Authenticated |
 | `/api/l0` | GET | Authenticated ([gen] l0=false → 404) |

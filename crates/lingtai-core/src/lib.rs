@@ -181,6 +181,27 @@ pub struct GraphHit {
     pub src_status: String,
 }
 
+/// 实体图谱邻域子图节点（M89，R-M89-4）：实体行 + **子图内无向度数**
+/// （该实体在返回关系集中的入边+出边计数——有向语义留给边本身的
+/// 方向载荷；装配层计算，无 SQL 新面）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntityNode {
+    pub id: String,
+    pub name: String,
+    pub type_: Option<String>,
+    pub degree: u32,
+}
+
+/// 实体图谱邻域子图（M89，`GET /api/graph/entities` 的核心面）：nodes +
+/// edges（**有向三元组不折叠**——底账事实口径，方向语义载荷；溯源记忆
+/// 的逻辑状态不过滤不标注，消费面按 source_memory_id 自行下钻——与
+/// [`StoreBackend::relations_from_entities`] 同口径）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntitySubGraph {
+    pub nodes: Vec<EntityNode>,
+    pub edges: Vec<crate::backend::Relation>,
+}
+
 /// graph_hits 的 scope 锚定判定（M47 T3，REST/MCP 两消费面共用单点）：
 /// 入参 = 检索请求的原始 scope 参数（`Option`，可携带尾星前缀语法）。
 /// **仅精确 scope 锚定**——尾星前缀（`personal:hjx*` 跨多 scope，实体
@@ -1281,6 +1302,80 @@ impl Lingtai {
             });
         }
         Ok(hits)
+    }
+
+    /// 实体图谱邻域查询（M89，D3——`GET /api/graph/entities` 的核心面，
+    /// spec 2026-11-28-lingtai-m89-entity-graph）：
+    ///
+    /// 1. **seed 匹配**：`name` 经 [`crate::backend::normalize_entity_name`]
+    ///    归一后在 scope 内**精确**匹配 canonical 名（REST seed 是精确
+    ///    名——与 graph_hits 的互含宽匹配有意相左）；canonical miss 再过
+    ///    别名表（`resolve_entity_alias`——graph_hits 同口径；别名命中
+    ///    解析到 canonical_id）。**双 miss → `Ok(None)`**（消费面出 404，
+    ///    M23 seed 悬空同款与图后端解耦的判定源）；
+    /// 2. **邻接子图**：canonical id 为种子，
+    ///    [`StoreBackend::relations_from_entities`]（邻接发现无向、返回
+    ///    保持有向三元组；`hops ∈ 1..=2` 越界明确报错——直连调用方与
+    ///    REST handler 双侧同 `ensure_edge_hops` 域）；
+    /// 3. **装配**：子图内出现的全部实体（seed + 边两端——seed 无边时
+    ///    nodes 含 seed 自身，degree=0）经 scope 全实体单查建表取名/type
+    ///    （graph_hits 同款有界集起步形态），degree 按无向计数（每条边
+    ///    两端各 +1）；nodes 按 `(name, id)` 升序确定性返回（对齐
+    ///    `entities_for` 先例），edges 按存储主键确定性序。
+    ///
+    /// 命中但无关系 → `Some(空 edges + seed 单节点)`（合法空态）。scope
+    /// 入参与 graph_hits 不同**不做 personal 前缀门**（REST 面由 handler
+    /// 的 guard 先行收口；core 门面信任调用方 scope——`entities_for`/
+    /// `relations_from_entities` 的 scope 过滤天然收口 M18 租户口径）。
+    pub async fn entity_neighborhood(
+        &self,
+        name: &str,
+        scope: &str,
+        hops: u32,
+    ) -> Result<Option<EntitySubGraph>> {
+        let norm = crate::backend::normalize_entity_name(name);
+        // scope 全实体单查（建表与匹配共用——graph_hits 同款起步形态）
+        let entities = self.store.entities_for(scope, None).await?;
+        let seed_id = match entities.iter().find(|e| e.name == norm) {
+            Some(e) => e.id.clone(),
+            // canonical miss → 别名解析（别名表 fail-open？——不：REST seed
+            // 是用户显式输入，别名拉取失败应 fail-closed 上抛（与 graph_hits
+            // 的搜索降级语义不同——查询面错误不该静默变 404）
+            None => match self.store.resolve_entity_alias(&norm, scope).await? {
+                Some(canonical_id) => canonical_id,
+                None => return Ok(None),
+            },
+        };
+        let relations = self
+            .store
+            .relations_from_entities(scope, std::slice::from_ref(&seed_id), hops)
+            .await?;
+        // degree 无向计数（每条边两端各 +1）
+        let mut degree: HashMap<&str, u32> = HashMap::new();
+        let mut node_ids: std::collections::HashSet<&str> =
+            std::collections::HashSet::from([seed_id.as_str()]);
+        for rel in &relations {
+            node_ids.insert(rel.src_id.as_str());
+            node_ids.insert(rel.dst_id.as_str());
+            *degree.entry(rel.src_id.as_str()).or_insert(0) += 1;
+            *degree.entry(rel.dst_id.as_str()).or_insert(0) += 1;
+        }
+        // nodes：(name, id) 升序确定性（entities_for 先例）
+        let mut nodes: Vec<EntityNode> = entities
+            .iter()
+            .filter(|e| node_ids.contains(e.id.as_str()))
+            .map(|e| EntityNode {
+                id: e.id.clone(),
+                name: e.name.clone(),
+                type_: e.type_.clone(),
+                degree: degree.get(e.id.as_str()).copied().unwrap_or(0),
+            })
+            .collect();
+        nodes.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+        Ok(Some(EntitySubGraph {
+            nodes,
+            edges: relations,
+        }))
     }
 
     /// 记忆的嵌入文本：title + 空行 + body（无标题即 body）。
@@ -8943,6 +9038,53 @@ mod graph_hits_tests {
         let hits = lt.search_graph_hits("alpha", SCOPE, 1).await.unwrap();
         assert_eq!(hits.len(), 1, "canonical 匹配不受别名长度门波及");
         assert_eq!(hits[0].dst_name, "beta");
+    }
+
+    /// M89（D3）：`entity_neighborhood` 门面三断言——双 miss `None` /
+    /// 别名 seed 解析 canonical（wire 报 canonical 名）/ degree 子图内
+    /// 无向计数 + `(name,id)` 确定性序。REST e2e 已细测 handler 面
+    /// （404/400/403），此处锁 core 直连面（eval/测试臂的调用路径）。
+    #[tokio::test]
+    async fn entity_neighborhood_core_facade() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let m = lt.add(sem("alpha 连接 beta。")).await.unwrap();
+        let a = lt.store.upsert_entity("alpha", SCOPE, None).await.unwrap();
+        let b = lt.store.upsert_entity("beta", SCOPE, None).await.unwrap();
+        lt.store
+            .insert_relation(&a, &b, "连接", &m.id, SCOPE)
+            .await
+            .unwrap();
+        lt.store
+            .link_entity_alias(&b, "pgbeta", SCOPE, "dream.entity")
+            .await
+            .unwrap();
+
+        // 双 miss → None（canonical 与别名都不在）
+        assert!(
+            lt.entity_neighborhood("nosuch", SCOPE, 1)
+                .await
+                .unwrap()
+                .is_none(),
+            "双 miss → None"
+        );
+        // 别名 seed → 解析 canonical beta；节点报 canonical 名、degree=1
+        let sub = lt
+            .entity_neighborhood("pgbeta", SCOPE, 1)
+            .await
+            .unwrap()
+            .expect("别名解析命中");
+        assert_eq!(sub.nodes.len(), 2, "alpha+beta 都在 1 跳域");
+        assert_eq!(sub.nodes[0].name, "alpha", "(name,id) 升序首节点");
+        assert_eq!(sub.nodes.iter().map(|n| n.degree).sum::<u32>(), 2);
+        assert_eq!(sub.edges.len(), 1);
+        assert_eq!(sub.edges[0].predicate, "连接");
+        assert_eq!(sub.edges[0].source_memory_id, m.id);
+        // hops 越界上抛（ensure_edge_hops 域，与 relations_from_entities 同）
+        assert!(
+            lt.entity_neighborhood("alpha", SCOPE, 3).await.is_err(),
+            "hops 越界明确报错"
+        );
     }
 
     /// M57 Part A：别名拉取 fail-open（沿 M47 A-1 降级铁则）——存储抖动

@@ -116,6 +116,9 @@ pub fn router(rate_limiter: Option<Arc<crate::rate_limit::RateLimiter>>) -> Rout
         // M23（spec §12.19，R-M23-3）：图谱邻域查询面（additive——既有路由
         // 与 MCP wire 零触碰；UI 的 /graph SVG 页见 ui.rs）
         .route("/api/graph", get(graph_view))
+        // M89（D3）：实体图谱邻域查询面（REST-only——MCP wire 冻结不变；
+        // seed=实体名 + degree 装配，spec 2026-11-28-lingtai-m89-entity-graph）
+        .route("/api/graph/entities", get(entity_graph_view))
         // M7-T2：只读统计端点（wire 唯一授权扩展，M1 契约不动）
         .route("/api/stats", get(stats))
         // M13-TB：L0 会话摘要端点（spec §12.9-2；已认证全局门——stats
@@ -1784,6 +1787,122 @@ async fn graph_view(
 struct GraphResponseDto {
     nodes: Vec<GraphNodeDto>,
     edges: Vec<GraphEdgeDto>,
+}
+
+// ---- M89（D3，spec 2026-11-28-lingtai-m89-entity-graph）：
+// GET /api/graph/entities 实体图谱邻域查询面 ----
+
+/// 实体邻域节点 wire 形态（R-M89-6）：`{id,name,type,degree}`——键序即
+/// 裁定文案原序；`type` 可空 null（`Entity.type_` Option，GraphNodeDto 的
+/// rename 先例）。
+#[derive(serde::Serialize)]
+struct EntityNodeDto {
+    id: String,
+    name: String,
+    #[serde(rename = "type")]
+    type_: Option<String>,
+    degree: u32,
+}
+
+/// 实体邻域边 wire 形态（R-M89-6）：`{src,dst,predicate,source_memory_id}`
+/// ——有向三元组不折叠（底账事实，方向语义载荷）；溯源 id 供消费方
+/// 下钻（mem_get/mem_source），逻辑状态不标注（实体面不滤状态，T1 口径）。
+#[derive(serde::Serialize)]
+struct EntityEdgeDto {
+    src: String,
+    dst: String,
+    predicate: String,
+    source_memory_id: String,
+}
+
+#[derive(serde::Serialize)]
+struct EntityGraphResponseDto {
+    nodes: Vec<EntityNodeDto>,
+    edges: Vec<EntityEdgeDto>,
+}
+
+#[derive(Deserialize)]
+struct EntityGraphQuery {
+    seed: String,
+    hops: Option<u32>,
+    scope: Option<String>,
+}
+
+/// `GET /api/graph/entities?seed=<name>&hops=1|2&scope=`：实体图谱邻域
+/// 查询（M89，D3——REST-only，MCP wire 冻结不变）。
+///
+/// - seed 为**实体名**（core 门面归一后精确匹配 canonical，miss 过别名
+///   表解析——双 miss → 404，判定源在 core `Option` 返回与查询面解耦）；
+/// - hops 解析复用 [`resolve_graph_hops`]（缺省 1，`0`/越界 → 400）；
+/// - ACL 同 graph_view guard 模式：scope 缺省 `guard.personal_default()`
+///   （无鉴权态回退 `personal:default`），denied → 403；实体数据的
+///   scope 过滤由 `entities_for`/`relations_from_entities` 天然收口
+///   （M18——不做 graph_hits 的 personal 前缀门：显式查询面语义）；
+/// - degree = 子图内无向度数（core 装配）；命中但无关系 → 200 空态
+///   （nodes 含 seed 单节点 degree=0）。
+async fn entity_graph_view(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Query(p): Query<EntityGraphQuery>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let hops = match resolve_graph_hops(p.hops) {
+        Ok(h) => h,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
+    // scope 归一 + Reader 门（graph_view 同款）
+    let scope = p
+        .scope
+        .or_else(|| guard.personal_default())
+        .unwrap_or_else(|| "personal:default".into());
+    if let Some(d) = guard.denied(&scope, Role::Reader) {
+        return d.rest();
+    }
+    match st.lt.entity_neighborhood(&p.seed, &scope, hops).await {
+        // 双 miss（canonical + 别名）→ 404（R-M89-3；判定源在 core）
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!("entity {:?} not found in scope {}", p.seed, scope)
+            })),
+        )
+            .into_response(),
+        Ok(Some(sub)) => {
+            let dto = EntityGraphResponseDto {
+                nodes: sub
+                    .nodes
+                    .iter()
+                    .map(|n| EntityNodeDto {
+                        id: n.id.clone(),
+                        name: n.name.clone(),
+                        type_: n.type_.clone(),
+                        degree: n.degree,
+                    })
+                    .collect(),
+                edges: sub
+                    .edges
+                    .iter()
+                    .map(|e| EntityEdgeDto {
+                        src: e.src_id.clone(),
+                        dst: e.dst_id.clone(),
+                        predicate: e.predicate.clone(),
+                        source_memory_id: e.source_memory_id.clone(),
+                    })
+                    .collect(),
+            };
+            (StatusCode::OK, Json(dto)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
 }
 
 // ---- M53（spec §13）：GET /api/transcripts 底账列表/检索端点 ----
