@@ -4,7 +4,7 @@
 
 ## 接入形态
 
-ingest adapter 家族新成员 `"docs"`（`DocsAdapter`）——`lingtai ingest docs --path <目录>` 直接通；serve `[ingest] agents` 加 `"docs"` 即增量调度（水位键 `ingest:docs:<path>` 复用）。CLI 入口/切段/脱敏/幂等 upsert 链零改动，全部搭既有管道。
+ingest adapter 家族新成员 `"docs"`（`DocsAdapter`）——`lingtai ingest docs --path <目录>` 直接通。CLI 入口/切段/脱敏/幂等 upsert 链零改动，全部搭既有管道。**CLI-only**：serve `[ingest] agents` 加 "docs" 无效（`ingest_sched` 生产挂点 roots 注入为空 + docs 无默认根 → 静默 no-op）——per-agent root 配置通道缺失，**serve 增量调度递延**（R-M74-9，记 backlog）。
 
 ## 裁决链
 
@@ -22,6 +22,17 @@ ingest adapter 家族新成员 `"docs"`（`DocsAdapter`）——`lingtai ingest 
 3. 既有 ~7 处 SessionFile 构造点补 `rel_path: None`（--all-targets 全编译面收口）。
 4. 测试：目录树 fixture（嵌套/同名不同目录/非 .md 排除/mtime 透传）+ registry + 无默认根 + 既有 12 家零漂移。
 5. 文档：integrations 双语采集节 + configuration agents 注释 + backlog 回标（含 T-5 终态行）。
+
+## 快审（首轮 BLOCKED）三项 Important 收口
+
+- **Important-1 serve 调度假宣称**：`ingest_sched` roots 注入仅测试面、生产 `default_roots()` 空 → 静默 no-op——spec 与双语文档全部改口 CLI-only，serve 增量调度递延（R-M74-9）。
+- **Important-2 symlink 环栈溢出**：`walk_md` 改 `e.file_type()`（DirEntry 元数据不跟随 symlink）判目录——目录 symlink 不递归（防环 + 防越 root），文件 symlink 按目标读（R-M74-7；RED 测试活捉 16 层 `loop/` 嵌套后修复）。
+- **Important-3 跨 root 同名互覆**：session_key 加 root 名前缀 `<root>/<rel_path>`（upsert 键不含 agent/project，跨 root `readme.md` 互覆会触发 Rewrite 软失效联动；R-M74-8）。
+- Minor：计数五处滚动（adapter.rs 注释/integrations §4/architecture 双语）；walk 范围裁定（R-M74-10）——不排除隐藏目录/`node_modules`/`target`（`--path` 指文档目录即自担），`.MD` 大写与字面名 `.md` dotfile 因 `extension()` 语义不吃。
+
+## 追加裁决（快审轮）
+
+- **R-M74-7** 符号链接目录不跟随（环防）；**R-M74-8** session_key = `<root 名>/<相对路径去扩展名>`；**R-M74-9** serve docs 增量调度递延（root 通道缺失，CLI-only）；**R-M74-10** walk 范围不排除依赖目录（自担口径）。
 
 ## 零漂移声明
 

@@ -63,7 +63,7 @@ pub trait AgentAdapter: Send + Sync {
 /// stub 家（等格式样本）的统一报错文案。
 pub const UNSUPPORTED_MSG: &str = "该 Agent 暂未支持，等待格式样本";
 
-/// 已知 agent 名清单（实现 + stub 全量 12 家，spec §8 命名）。
+/// 已知 agent 名清单（实现 + stub 全量 13 家〔M74 增 docs〕，spec §8 命名）。
 pub fn supported_agents() -> Vec<&'static str> {
     vec![
         "claude-code",

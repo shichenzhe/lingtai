@@ -87,6 +87,7 @@
 ### GAP-8 文档/多模态摄取（会话外知识源）
 
 > **文档子面已领取（2026-11-28）**：M74 · 分支 `m74-docs-ingest` · 领用会话 = 主推进会话——**薄做**（用户裁定）：本地目录 markdown 摄取走 ingest adapter 新形态（`docs`），云连接器不做；spec `docs/specs/2026-11-28-lingtai-m74-docs-ingest-design.md`。
+> **递延项（M74 快审 R-M74-9）**：serve `[ingest]` 对 docs 的增量调度——per-agent root 配置通道缺失（生产挂点 roots 注入空 + docs 无默认根 = 静默 no-op），当前 CLI-only；做时补 `[ingest]` roots 通道（如 `roots.docs = [...]`）+ sched 消费。
 
 > **多模态子面已完成，M70 已合并 main（no-ff 87e6e6a，2026-11-28 协调会话串行合并）**：M70 · 分支 `m70-media-refs` · 领用会话 = 主推进会话（M67 线延续）——会话图片引用占位行（`[图片 sha256=<指纹> mime=…]`，本体留源 JSONL；覆盖顶层 + tool_result 内 image）；五提交（回标 `9fde1c2` → 实现 `8f9bad9` → 文档双语 `a97c0a4` → spec 补落 `490711a`〔首写假成功快审实证后补〕→ 快审修复 `a600d88`）；spec `docs/specs/2026-11-28-lingtai-m70-media-refs-design.md` R-M70-1..5；快审 READY_WITH_MINOR 三项全收口；test-all rc=0 1629 passed（含 M69/M71 并流增量）；树指纹 `71a3002` 终验 + 文件交集零代码交汇（代码树恒等免复跑）。**文档摄取子面维持递延**（定位张力成立，未领）。
 

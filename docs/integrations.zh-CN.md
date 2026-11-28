@@ -14,7 +14,7 @@
 
 ## 3. 多 Agent 会话采集（`lingtai-ingest`）
 
-- **多 Agent 会话采集（`lingtai-ingest`）**：registry 11 家可解析 agent（claude-code / codex / gemini-cli / opencode / pi / cursor / trae 同文件双实例 / workbuddy / deepseek-harness / qoder + **docs = 本地目录文档摄取〔M74，GAP-8 薄做〕**）+ 2 个 stub 等格式样本（qwen-office / doubao-work——registry 报错指路）。**docs 形态**：`lingtai ingest docs --path <目录>` 递归只吃 `.md`，每文件独立段（session_key = 相对路径去扩展名，跨目录同名不互覆；ts = mtime；整文件一条消息），markdown 内图片/链接引用纯文本天然保留（M70 精神）；无默认根必填 `--path`；serve `[ingest] agents` 加 `"docs"` 即增量调度。公共层 extract.rs：30min 窗/20 消息切段、24k 截断、凭据脱敏必过滤、at 时间保真、machine=`hostname -s`。**会话图片引用占位（M70）**：claude-code adapter 对 message content 顶层与 tool_result 内的 image part 产占位行 `[图片 sha256=<64hex> mime=<m> bytes=<n>]`（指纹 = base64 解码后字节的 sha256；坏 base64/非 base64 形态退化 `sha256=?`），图片本体留源 JSONL（session_key+指纹可重扫定位），检索面不解码；tool_result 的 text 仍剥离（M35 契约不变）。三个消费面同键幂等收敛 `(owner, machine, session_id)`：
+- **多 Agent 会话采集（`lingtai-ingest`）**：registry 11 家可解析 agent（claude-code / codex / gemini-cli / opencode / pi / cursor / trae 同文件双实例 / workbuddy / deepseek-harness / qoder + **docs = 本地目录文档摄取〔M74，GAP-8 薄做〕**）+ 2 个 stub 等格式样本（qwen-office / doubao-work——registry 报错指路）。**docs 形态**：`lingtai ingest docs --path <目录>` 递归只吃 `.md`，每文件独立段（session_key = 相对路径去扩展名，跨目录同名不互覆；ts = mtime；整文件一条消息），markdown 内图片/链接引用纯文本天然保留（M70 精神）；无默认根必填 `--path`；**CLI-only**（serve 调度对 docs 静默 no-op——root 通道缺失，增量调度递延）。公共层 extract.rs：30min 窗/20 消息切段、24k 截断、凭据脱敏必过滤、at 时间保真、machine=`hostname -s`。**会话图片引用占位（M70）**：claude-code adapter 对 message content 顶层与 tool_result 内的 image part 产占位行 `[图片 sha256=<64hex> mime=<m> bytes=<n>]`（指纹 = base64 解码后字节的 sha256；坏 base64/非 base64 形态退化 `sha256=?`），图片本体留源 JSONL（session_key+指纹可重扫定位），检索面不解码；tool_result 的 text 仍剥离（M35 契约不变）。三个消费面同键幂等收敛 `(owner, machine, session_id)`：
   - `lingtai ingest`：存量历史一次性导入（--since/--limit/--dry-run）；
   - serve `ingest_sched`：增量调度（`[ingest]` agents/interval_secs=300/quiet_secs=120；`agents` 空 = 不 spawn；水位复用 dream_state `ingest:<agent>:<path>` 键；事件 `ingest.scan`）；
   - session-end hook：Claude Code 会话结束上报（见本文 §4）。
@@ -23,7 +23,7 @@
 
 ## 4. Agent 客户端接入（MCP）
 
-lingtai 经 MCP 可接入**任意支持 MCP 的 Agent 客户端**——Claude Code、Codex CLI、Cursor、OpenCode、Gemini CLI、Windsurf、VS Code 等。MCP 之外，采集面另支持 12 家 Agent 会话历史导入（10 家实现 adapter + 2 stub——见 §3）。
+lingtai 经 MCP 可接入**任意支持 MCP 的 Agent 客户端**——Claude Code、Codex CLI、Cursor、OpenCode、Gemini CLI、Windsurf、VS Code 等。MCP 之外，采集面另支持 13 家会话/文档源导入（11 家实现 adapter〔含 M74 docs 文档形态〕+ 2 stub——见 §3）。
 
 ### 4.1 通用 MCP 接入（任意客户端）
 

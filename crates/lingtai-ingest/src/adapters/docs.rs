@@ -45,12 +45,17 @@ impl AgentAdapter for DocsAdapter {
             return Ok(Vec::new()); // 空文档跳过（与空文本跳过口径一致）
         }
         let ts = mtime_rfc3339(&file.path)?;
+        // 快审 Important-3：session_key 带 root 名前缀——upsert 键
+        // (owner, machine, session_id) 不含 agent/project，跨 root 同名
+        // 文件（GitHub 形态 readme.md 标配）互覆会触发 Rewrite 软失效联动。
+        let root_name = file.project.clone().unwrap_or_else(|| "docs".to_string());
+        let rel = file
+            .rel_path
+            .clone()
+            .unwrap_or_else(|| file.path.to_string_lossy().into_owned());
         Ok(vec![RawSegment {
-            session_key: file
-                .rel_path
-                .clone()
-                .unwrap_or_else(|| file.path.to_string_lossy().into_owned()),
-            project: file.project.clone().unwrap_or_else(|| "docs".to_string()),
+            session_key: format!("{root_name}/{rel}"),
+            project: root_name,
             messages: vec![(Role::User, text, ts)],
         }])
     }
@@ -69,7 +74,10 @@ fn walk_md(
     };
     for e in rd.filter_map(|e| e.ok()) {
         let p = e.path();
-        if p.is_dir() {
+        // 快审 Important-2：file_type() 不跟随符号链接——目录判定不追
+        // symlink（防自指环无限递归栈溢出 + 防越 root 扫描）；文件
+        // symlink 仍按目标读（读不坏口径同既有文件级失败）。
+        if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             walk_md(root, &p, project, since, out);
         } else if p.extension().and_then(|x| x.to_str()) == Some("md") {
             if let Some(f) = md_entry(root, &p, project, since) {
@@ -163,7 +171,8 @@ mod tests {
             .unwrap();
         let segs = ad.parse(sub_a).unwrap();
         assert_eq!(segs.len(), 1, "一文件一 RawSegment");
-        assert_eq!(segs[0].session_key, "sub/a");
+        // R-M74-8（快审 Important-3 修）：session_key 带 root 名前缀
+        assert_eq!(segs[0].session_key, "mydocs/sub/a");
         assert_eq!(segs[0].project, "mydocs");
         assert_eq!(segs[0].messages.len(), 1);
         let (role, text, ts_raw) = &segs[0].messages[0];
@@ -196,6 +205,57 @@ mod tests {
         let ad = registry("docs").unwrap();
         assert_eq!(ad.agent(), "docs");
         assert!(ad.default_roots().is_empty(), "无默认根：必填 --path");
+    }
+
+    /// 快审 Important-2：符号链接目录不跟随（防环栈溢出 + 防越 root 扫描）。
+    #[test]
+    fn symlinked_dirs_are_not_followed() {
+        let root = tempfile::tempdir().unwrap();
+        let mydocs = root.path().join("mydocs");
+        std::fs::create_dir_all(mydocs.join("real")).unwrap();
+        std::fs::write(mydocs.join("real").join("inside.md"), "真目录内").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&mydocs, mydocs.join("loop")).unwrap(); // 自指环
+        let ad: Arc<dyn AgentAdapter> = Arc::new(DocsAdapter);
+        let files = ad.list_sessions(&mydocs, None).unwrap();
+        let keys: Vec<&str> = files
+            .iter()
+            .map(|f| f.rel_path.as_deref().unwrap())
+            .collect();
+        assert_eq!(keys, vec!["real/inside"], "symlink（含自指环）不递归");
+    }
+
+    /// 快审 Important-3：session_key 带 root 名前缀——跨 root 同名文件不互覆
+    /// upsert 键（owner, machine, session_id）。
+    #[test]
+    fn session_key_carries_root_prefix_across_roots() {
+        let ad: Arc<dyn AgentAdapter> = Arc::new(DocsAdapter);
+        let mut keys = Vec::new();
+        for name in ["proj1", "proj2"] {
+            let root = tempfile::tempdir().unwrap();
+            let proj = root.path().join(name);
+            std::fs::create_dir_all(&proj).unwrap();
+            std::fs::write(proj.join("readme.md"), format!("{name} 的说明")).unwrap();
+            let files = ad.list_sessions(&proj, None).unwrap();
+            let segs = ad.parse(&files[0]).unwrap();
+            keys.push(segs[0].session_key.clone());
+        }
+        assert_eq!(
+            keys,
+            vec!["proj1/readme", "proj2/readme"],
+            "跨 root 同名不互覆"
+        );
+    }
+
+    /// 空文档跳过（与空文本跳过口径一致）。
+    #[test]
+    fn empty_document_yields_no_segment() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("blank.md"), "   \n\t").unwrap();
+        let ad: Arc<dyn AgentAdapter> = Arc::new(DocsAdapter);
+        let files = ad.list_sessions(root.path(), None).unwrap();
+        let segs = ad.parse(&files[0]).unwrap();
+        assert!(segs.is_empty(), "纯空白文档不产段");
     }
 
     /// 缺目录 = 空扫描非错误（root 候选逐个试的既有宽容口径）。
