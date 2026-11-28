@@ -561,7 +561,9 @@ const MIGRATE_V20_COLUMN: &str =
 /// 收口；$1 = cutoff）。两档豁免内嵌：dream 水位 `enc:o:<owner>`
 /// （COALESCE 空串 = 无水位全豁免）；active 记忆 sources 的 `lt:t:`
 /// 行 id 指针——sources 是 JSONB，LIKE 直打列上无 `jsonb ~~ text`
-/// 操作符，须经 `jsonb_array_elements_text` 元素级匹配（M51 先例）。
+/// 操作符，须经 `jsonb_array_elements_text` 元素级匹配（M51 先例；
+/// 元素级精确 vs sqlite 整列 LIKE 的形态微差见 sqlite 侧注——终审
+/// Minor-1，语义同为「宁多留勿误清」）。
 const RETENTION_CANDIDATES_WHERE: &str = "t.purged_at IS NULL AND t.at < $1
    AND t.id <= COALESCE(
      (SELECT s.value FROM dream_state s

@@ -68,7 +68,7 @@
 | A5 | 记忆投毒防线 | 写入侧投毒检测/隔离/来源信誉标记 | Zep 六控制 / MemoryDojo / MemForm | 记档（中重，观察基准成熟度） |
 | A6 | 外部上下文隔离 | 不可信会话/文档标记位 → 提炼跳过防污染（对应 Codex `disable_on_external_context`） | Codex | **待领取** |
 | A7 | 布尔 NOT 检索 | 复合过滤（M62）现仅 OR-of-list，补排除语法 | Basic Memory v1.0 | **待领取** |
-| A8 | transcripts 保留策略 | 原始会话自动过期：`retention_days` 配置 + 过期 tombstone（内容清除留元数据+指针活性位，`lt:t:` 消费面回「已过期」占位防断链）+ **被引用豁免**（仍被 active 记忆 sources 指针引用、或 dream encode 水位未追的会话不清理——对应业界「被使用不删」）；M56 抹除/export 零件复用。**用户裁定：缺省 30 天、默认启用意向**（领取时须裁零漂移面：缺省配置行为变化与既有冻结测试的关系） | 业界共识（2026-11-28 补充调研：Claude Code 本地转录 30 天默认 `cleanupPeriodDays` 可调+Desktop 豁免/Anthropic 云端商业 30 天/Codex Chronicle 帧 >6h 删/Copilot 记忆 90 天分层过期；**业界原始层短（30 天主流锚点）、提炼层长（Devin Git 永久），灵台是唯一永续例外**——且溯源链硬依赖是灵台特有约束，须 tombstone 化而非硬删） | **M83 实施中** |
+| A8 | transcripts 保留策略 | 原始会话自动过期：`retention_days` 配置 + 过期 tombstone（内容清除留元数据+指针活性位，`lt:t:` 消费面回「已过期」占位防断链）+ **被引用豁免**（仍被 active 记忆 sources 指针引用、或 dream encode 水位未追的会话不清理——对应业界「被使用不删」）；M56 抹除/export 零件复用。**用户裁定：缺省 30 天、默认启用意向**（领取时须裁零漂移面：缺省配置行为变化与既有冻结测试的关系） | 业界共识（2026-11-28 补充调研：Claude Code 本地转录 30 天默认 `cleanupPeriodDays` 可调+Desktop 豁免/Anthropic 云端商业 30 天/Codex Chronicle 帧 >6h 删/Copilot 记忆 90 天分层过期；**业界原始层短（30 天主流锚点）、提炼层长（Devin Git 永久），灵台是唯一永续例外**——且溯源链硬依赖是灵台特有约束，须 tombstone 化而非硬删） | **M83 已合并 main（4b1b399，2026-11-28）** |
 
 ### B 档：评测面
 
@@ -109,7 +109,7 @@
 
 **待领取（第一梯队，2026-11-28 裁定）**：
 - [ ] **A 组治理包**：A1 / A2 / A3 / A4 / A6 / A7（可整包一里程碑或拆条）
-- [~] **A8 transcripts 保留策略** → M83（2026-11-28 领取，实施中）
+- [x] **A8 transcripts 保留策略** → M83（2026-11-28 已合并 main 4b1b399：v20 tombstone + 硬默认 30 天 + 两档豁免 + 快审五修一论证，终审 READY_WITH_MINOR 两 Minor 留跟进池）
 - [ ] **D1 编码双向回注**
 - [ ] **D3 图导航/子图 API**
 - [ ] **D5-PDF 多模态第一步**
