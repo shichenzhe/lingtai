@@ -2390,11 +2390,23 @@ impl Lingtai {
     }
 
     /// scope 内记忆的 Memory.md 视图：按 modified 降序，至多 `max_lines` 行。
+    /// 终审 I-2（M85，R-M85-2）：走 [`StoreBackend::list_memories_ranged`]
+    /// 显式滤 TTL 过期行（与 REST 列表/检索缺省同口径——SQL 下推，分页
+    /// 窗口在过滤后行集上取）。
     pub async fn index_view(&self, scope: &str, max_lines: usize) -> Result<String> {
         let limit = u32::try_from(max_lines).unwrap_or(u32::MAX);
         let mems = self
             .store
-            .list_memories(None, None, Some(&[scope.to_string()][..]), limit, 0)
+            .list_memories_ranged(
+                None,
+                None,
+                Some(&[scope.to_string()][..]),
+                None,
+                None,
+                true,
+                limit,
+                0,
+            )
             .await?;
         let mut out = String::new();
         for m in &mems {
