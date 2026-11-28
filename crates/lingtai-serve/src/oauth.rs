@@ -1,17 +1,35 @@
-//! M73（MCP OAuth，T-9）Task 1：JWT HS256 原语层 + `[auth.oauth]` 配置段。
+//! M73（MCP OAuth，T-9）：内置轻量 AS——JWT 原语层 + `[auth.oauth]`
+//! 配置段（Task 1）与 AS 端点组（Task 2）。
 //!
 //! M73 定位（spec：docs/specs/2026-11-28-lingtai-m73-mcp-oauth-design.md）：
 //! 内置轻量 AS（R-M73-1——`/.well-known/oauth-authorization-server` 等端点
 //! 组）+ 授权码 + PKCE S256 强制（R-M73-2），token 签发走 JWT HS256
-//! （R-M73-4），`/mcp` 面经 auth_mw 识别 `Bearer <JWT>` 第五通道。本模块
-//! 只交**密码学原语与配置面**——不挂任何路由、不改任何行为（缺省零漂移
-//! R-M73-7：`[auth.oauth]` 段缺席 = 行为逐字节不变；端点接线归 Task 2、
-//! 通道接线归 Task 3）。
+//! （R-M73-4），`/mcp` 面经 auth_mw 识别 `Bearer <JWT>` 第五通道。
+//!
+//! Task 2 交付：[`OAuthState`] 运行态（配置快照 + 身份表 + 授权码
+//! 内存态 + 测试时钟注入）与四端点——well-known×2（AS/RS 元数据
+//! 发现）、`/oauth/register`（public client 动态注册，kv 持久
+//! R-M73-3）、`/oauth/authorize`（GET 同意页 / POST 发码，校验序 +
+//! 登录态自判）。`[auth.oauth]` 缺席 = 全部新面不挂载（零漂移
+//! R-M73-7）。`/oauth/token` 签发 JWT 与 auth_mw 第五通道归 Task 3。
 //!
 //! 手写纪律（R-M8-2「手写不引依赖」/ R-M64-6 同源）：base64url（RFC
 //! 4648 §5 无 padding）与 JWT 签发/验签手写；HMAC 复用
 //! [`crate::webhook_sched::hmac_sha256`] 字节核心（单一构造权威）——
 //! 零新依赖。
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use axum::Json;
+use axum::extract::rejection::{FormRejection, JsonRejection, QueryRejection};
+use axum::extract::{Form, OriginalUri, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{Html, IntoResponse, Response};
+use lingtai_core::Lingtai;
+use serde::Deserialize;
 
 // ---- base64url（RFC 4648 §5：字母表 A-Za-z0-9-_，无 padding） ----
 
@@ -22,9 +40,9 @@ const B64URL_ALPHABET: &[u8; 64] =
 
 /// base64url 编码（无 padding）：3 字节 → 4 字符组；尾部残组 2 字节 →
 /// 3 字符、1 字节 → 2 字符（残组低位补零位后截断，不补 `=`）。
-/// Task 1 仅测试消费（PKCE S256 challenge 编码等归 Task 2 接线）——
-/// 非测试构建免死代码告警（lingtai-cli ingest.rs 同款豁免）。
-#[cfg_attr(not(test), allow(dead_code))]
+/// JWT 签发消费（sign_jwt 内联调用）；authorize 的 PKCE challenge
+/// 字符集校验走解码侧 [`b64url_decode`]。
+#[cfg_attr(not(test), allow(dead_code))] // Task 3 接线前测试消费（sign_jwt 同款豁免）
 pub(crate) fn b64url_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
@@ -52,8 +70,8 @@ pub(crate) fn b64url_encode(data: &[u8]) -> String {
 /// `+`/`/` 与 padding `=`，及任何字母表外字符）→ `None`；长度残 1 字符
 /// （%4==1，不可能来自任何字节组编码）→ `None`。残组的低位填充位
 /// （非 canonical 输入）不校验——只守字符集与长度两道硬界。
-/// Task 1 仅测试消费（同 [`b64url_encode`] 豁免事由）。
-#[cfg_attr(not(test), allow(dead_code))]
+/// Task 2 起生产消费：authorize 的 code_challenge 字符集校验
+/// （[`valid_challenge`]）经此拒字母表外输入。
 pub(crate) fn b64url_decode(s: &str) -> Option<Vec<u8>> {
     // %4==1 无合法来源：3 字节→4 字符、2→3、1→2、0→0，残数只可能是
     // 0/2/3
@@ -93,9 +111,9 @@ pub(crate) fn b64url_decode(s: &str) -> Option<Vec<u8>> {
 /// `b64url(header_json) + "." + b64url(claims_json) + "." +
 /// b64url(hmac_sha256(key, signing_input))`，其中 signing_input =
 /// `header_b64 + "." + claims_b64` 的 UTF-8 字节（JWS 签名输入是前两段
-/// 的 wire 形态，非解码重组）。Task 1 仅测试消费（AS `/oauth/token`
-/// 签发归 Task 2 接线）——同 [`b64url_encode`] 豁免事由。
-#[cfg_attr(not(test), allow(dead_code))]
+/// 的 wire 形态，非解码重组）。Task 3 接线（AS `/oauth/token` 签发）——
+/// 接线前非测试构建免死代码告警。
+#[cfg_attr(not(test), allow(dead_code))] // Task 3 接线前测试消费
 pub(crate) fn sign_jwt(claims: &serde_json::Value, key: &[u8]) -> String {
     let header = serde_json::json!({"alg": "HS256", "typ": "JWT"});
     // Value 序列化不会失败（无非法 UTF-8/非字符串键面），unwrap 直取
@@ -120,9 +138,8 @@ pub(crate) fn sign_jwt(claims: &serde_json::Value, key: &[u8]) -> String {
 ///    exp 缺失/非 u64 → `None`（fail-closed：无期限的 token 不放行）；
 /// 6. 全过 → `Some(claims)`。
 ///
-/// Task 1 仅测试消费（auth_mw 第五通道归 Task 3 接线）——同
-/// [`b64url_encode`] 豁免事由。
-#[cfg_attr(not(test), allow(dead_code))]
+/// Task 3 接线（auth_mw 第五通道）——接线前非测试构建免死代码告警。
+#[cfg_attr(not(test), allow(dead_code))] // Task 3 接线前测试消费
 pub(crate) fn verify_jwt(token: &str, key: &[u8], now_secs: u64) -> Option<serde_json::Value> {
     // 1. 恰三段
     let mut parts = token.split('.');
@@ -155,7 +172,558 @@ pub(crate) fn verify_jwt(token: &str, key: &[u8], now_secs: u64) -> Option<serde
     Some(claims)
 }
 
-// ---- [auth.oauth] 配置段（M73 Task 1 配置面；校验接线归 Task 2） ----
+// ---- OAuth 运行态 + AS 端点组（M73 Task 2） ----
+
+/// OAuth 运行态（M73 T2）：配置快照 + 身份表（authorize 判登录态）+
+/// 授权码内存态 + 测试时钟注入。client 注册持久在 dream_state kv
+/// （`oauth:client:{id}` → JSON），不走内存缓存（注册频度极低，简单优先）。
+///
+/// 挂 [`crate::AppState::oauth`]（`Option<Arc<..>>`——None = `[auth.oauth]`
+/// 缺席，新面零漂移 R-M73-7）；端点组装在 `build_router_with_identities`
+/// 按在场性并入。
+pub struct OAuthState {
+    pub cfg: OAuthCfg,
+    /// 身份表共享（authorize 判登录态与 auth_mw 挂载实例等价——
+    /// `AuthIdentities` 浅 Clone 共享 `Arc<Lingtai>` 与 bootstrap 表）。
+    pub identities: Arc<crate::auth::AuthIdentities>,
+    /// 授权码：一次性拿即删 + 60s TTL（HashMap 单锁内 remove-then-check，
+    /// spec §5；**消费归 Task 3** `/oauth/token`——T2 只入表发码）。
+    pub codes: Mutex<HashMap<String, PendingCode>>,
+    /// 测试时钟注入（0 = 系统时钟；沿 M69 tick 注入精神）。
+    pub now: Arc<AtomicU64>,
+}
+
+/// 授权码挂账（spec §5：一次性短凭证）。
+pub struct PendingCode {
+    pub client_id: String,
+    pub redirect_uri: String,
+    /// S256 code_challenge（`b64url(sha256(verifier))`——Task 3 token
+    /// 端点对 verifier 重算比对）。
+    pub challenge: String,
+    /// 授权者用户名（sub claim 源）。
+    pub sub: String,
+    /// 授权者身份级别（super claim 源，R-M73-4：JWT 跟随授权者——超管
+    /// 授权的 client 得超管 JWT，普通用户授权得普通 JWT）。
+    pub is_super: bool,
+    /// 过期时刻（now + 60，epoch 秒）。
+    pub exp: u64,
+}
+
+/// 授权码 TTL（秒）：60——浏览器跳转往返的宽裕窗口，短凭证面收窄。
+const CODE_TTL_SECS: u64 = 60;
+
+impl OAuthState {
+    /// 构造（`run()` 装配与测试注入同源）：时钟注入 0 = 系统时钟。
+    pub fn new(cfg: OAuthCfg, identities: Arc<crate::auth::AuthIdentities>) -> Self {
+        Self {
+            cfg,
+            identities,
+            codes: Mutex::new(HashMap::new()),
+            now: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// 当前时刻（epoch 秒）：注入时钟非 0 值优先（测试确定性），0 =
+    /// 系统时钟。
+    pub(crate) fn now_secs(&self) -> u64 {
+        match self.now.load(Ordering::Relaxed) {
+            0 => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("系统时钟早于 UNIX_EPOCH（不应发生）")
+                .as_secs(),
+            n => n,
+        }
+    }
+}
+
+/// client 注册记录（kv `oauth:client:{id}` 的 JSON 值形态）。
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ClientRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_name: Option<String>,
+    #[serde(default)]
+    redirect_uris: Vec<String>,
+}
+
+/// client 注册 kv 键。
+fn client_key(id: &str) -> String {
+    format!("oauth:client:{id}")
+}
+
+/// 读取 client 注册（kv 持久，无内存缓存——注册频度极低）。坏值
+/// （JSON 解析失败）按未注册处理（fail-closed，沿 webhook 退避键先例：
+/// 键缺席/值损坏同不放大行为）。
+async fn load_client(lt: &Arc<Lingtai>, id: &str) -> anyhow::Result<Option<ClientRecord>> {
+    Ok(lt
+        .store
+        .get_dream_state(&client_key(id))
+        .await?
+        .and_then(|v| serde_json::from_str(&v).ok()))
+}
+
+/// issuer 从请求 Host 头推导 `http://{host}`（Host 缺失/非法 →
+/// `http://lingtai` 字面量——测试确定性；Host 含端口原样保留）。
+///
+/// 形态裁定 http 而非 https：自托管内网部署主流形态是反代终结 TLS、
+/// 后端明文——从 Host 推不出真实 scheme，统一 http 字面量让 client
+/// 侧按自身发现链路处理（issuer 的消费面是端点发现，非传输安全）。
+fn issuer_from_headers(headers: &HeaderMap) -> String {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .filter(|h| !h.is_empty())
+        .unwrap_or("lingtai");
+    format!("http://{host}")
+}
+
+/// `GET /.well-known/oauth-authorization-server`：AS 元数据（MCP
+/// Authorization 规范的发现锚，R-M73-1 七键）。
+pub(crate) async fn well_known_as(
+    State(st): State<Arc<crate::AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if st.oauth.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let issuer = issuer_from_headers(&headers);
+    Json(serde_json::json!({
+        "issuer": issuer,
+        "authorization_endpoint": format!("{issuer}/oauth/authorize"),
+        "token_endpoint": format!("{issuer}/oauth/token"),
+        "registration_endpoint": format!("{issuer}/oauth/register"),
+        "grant_types": ["authorization_code"],
+        "response_types": ["code"],
+        "code_challenge_methods": ["S256"],
+    }))
+    .into_response()
+}
+
+/// `GET /.well-known/oauth-protected-resource`：RS 元数据（authorization_
+/// servers 单元素自指——MCP client 无凭证撞 `/mcp` 401 时的发现锚，
+/// Task 3 中间件响应头消费）。
+pub(crate) async fn well_known_rs(
+    State(st): State<Arc<crate::AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if st.oauth.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Json(serde_json::json!({
+        "authorization_servers": [issuer_from_headers(&headers)],
+    }))
+    .into_response()
+}
+
+/// `POST /oauth/register` 请求体。
+#[derive(Deserialize)]
+pub(crate) struct RegisterRequest {
+    #[serde(default)]
+    client_name: Option<String>,
+    #[serde(default)]
+    redirect_uris: Vec<String>,
+}
+
+/// redirect_uri 注册校验（开放重定向防线的注册侧半边——授权侧是
+/// 精确字符串匹配）：绝对 http(s) URL 且 host 非空——涵盖 MCP client
+/// 本地回环回调（`http://127.0.0.1:*` / `http://[::1]:*` /
+/// `http://localhost:*`，公开客户端 PKCE 护持的标准形态）与远程托管
+/// 形态（`https://…`）；拒绝相对路径、其它 scheme、空白/反斜杠与
+/// fragment（RFC 6749 §3.1.2 禁 fragment——追加 query 参数会断裂）。
+fn valid_redirect_uri(uri: &str) -> bool {
+    let Some(rest) = uri
+        .strip_prefix("https://")
+        .or_else(|| uri.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    if uri
+        .chars()
+        .any(|c| c.is_whitespace() || c == '\\' || c == '#')
+    {
+        return false;
+    }
+    // authority（首个 / ? # 前）非空且含 host（IPv6 方括号字面量或
+    // 冒号前的 host 段）
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    if let Some(inner) = authority.strip_prefix('[') {
+        return inner.split(']').next().is_some_and(|h| !h.is_empty());
+    }
+    match authority.rsplit_once(':') {
+        Some((host, _port)) => !host.is_empty(),
+        None => true,
+    }
+}
+
+/// `POST /oauth/register`：public client 动态注册（R-M73-3——RFC 7591
+/// 简化形态，无 client_secret：MCP client 皆公开客户端，PKCE 护持）。
+/// 201 回 `{client_id, client_name?, redirect_uris}`；注册落 kv（跨重启
+/// 持久）；畸形 body / 空 uris / 非法 uri → 400 中文错误 JSON。
+pub(crate) async fn register(
+    State(st): State<Arc<crate::AppState>>,
+    body: Result<Json<RegisterRequest>, JsonRejection>,
+) -> Response {
+    if st.oauth.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(Json(req)) = body else {
+        return oauth_error(StatusCode::BAD_REQUEST, "请求体不是合法的注册 JSON");
+    };
+    if req.redirect_uris.is_empty() {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "redirect_uris 不能为空（至少注册一条回调）",
+        );
+    }
+    for uri in &req.redirect_uris {
+        if !valid_redirect_uri(uri) {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                &format!("redirect_uri 非法（须绝对 http(s) URL，含 host、无 fragment）：{uri}"),
+            );
+        }
+    }
+    // client_name：空白归一为 None（kv 与响应一致省键；同意页回退
+    // client_id 前 8 字符展示）
+    let client_name = req.client_name.filter(|s| !s.trim().is_empty());
+    // client_id：26 字符小写 ULID（沿 webhook 投递 ULID 精神——全局
+    // 唯一且 URL 安全）
+    let client_id = ulid::Ulid::new().to_string().to_lowercase();
+    let rec = ClientRecord {
+        client_name: client_name.clone(),
+        redirect_uris: req.redirect_uris.clone(),
+    };
+    let value = serde_json::to_string(&rec).expect("ClientRecord 序列化不会失败");
+    if let Err(e) = st
+        .lt
+        .store
+        .set_dream_state(&client_key(&client_id), &value)
+        .await
+    {
+        tracing::error!(error = %e, client_id = %client_id, "oauth client 注册落 kv 失败");
+        return oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "注册持久化失败（存储暂不可用）",
+        );
+    }
+    let mut resp = serde_json::json!({
+        "client_id": client_id,
+        "redirect_uris": req.redirect_uris,
+    });
+    if let Some(name) = client_name {
+        resp["client_name"] = serde_json::json!(name);
+    }
+    (StatusCode::CREATED, Json(resp)).into_response()
+}
+
+/// authorize 请求参数（GET 查询 / POST 表单同一形态——POST 重跑 GET
+/// 全部校验防篡改；`decision` 仅 POST 表单携带，GET 查询恒 None）。
+#[derive(Deserialize, Default, Clone)]
+pub(crate) struct AuthorizeRequest {
+    #[serde(default)]
+    client_id: String,
+    #[serde(default)]
+    redirect_uri: String,
+    #[serde(default)]
+    response_type: String,
+    #[serde(default)]
+    code_challenge: Option<String>,
+    #[serde(default)]
+    code_challenge_method: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    /// resource indicator（RFC 8707）——可选透传，同意页展示 + 隐藏域
+    /// 回传（aud claim 的候选源，Task 3 消费）。
+    #[serde(default)]
+    resource: Option<String>,
+    #[serde(default)]
+    decision: Option<String>,
+}
+
+/// code_challenge 校验：43-128 字符（RFC 7636 §4.2 的 verifier 长度域
+/// ——S256 challenge 恒 43，上界沿用协议域）且全部为 base64url 字符
+/// （经 [`b64url_decode`] 拒字母表外与残 1 字符形态——fail-closed）。
+fn valid_challenge(s: &str) -> bool {
+    (43..=128).contains(&s.len()) && b64url_decode(s).is_some()
+}
+
+/// AS 错误响应（400/500 族统一 JSON `{"error": 中文文案}`——与 REST
+/// 错误面同形）。
+fn oauth_error(status: StatusCode, msg: &str) -> Response {
+    (status, Json(serde_json::json!({ "error": msg }))).into_response()
+}
+
+/// authorize 校验序（brief 契约；全 400 中文错误 JSON）：
+/// 1. client_id 未知（kv 查无）；
+/// 2. redirect_uri 不在白名单（**精确字符串匹配**——开放重定向防线）；
+/// 3. response_type ≠ "code"；
+/// 4. code_challenge_method ≠ "S256"（plain 拒，R-M73-2）；
+/// 5. code_challenge 缺失或非 43-128 base64url 字符。
+///
+/// 通过 → `Ok(client_name)`（同意页展示用）。
+async fn validate_authorize(
+    lt: &Arc<Lingtai>,
+    p: &AuthorizeRequest,
+) -> Result<Option<String>, Response> {
+    let rec = match load_client(lt, &p.client_id).await {
+        Ok(Some(rec)) => rec,
+        Ok(None) => {
+            return Err(oauth_error(
+                StatusCode::BAD_REQUEST,
+                "client_id 未知或未注册",
+            ));
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "oauth client kv 读取失败");
+            return Err(oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "存储访问失败，请稍后重试",
+            ));
+        }
+    };
+    if !rec.redirect_uris.iter().any(|u| u == &p.redirect_uri) {
+        return Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "redirect_uri 未在客户端注册白名单内",
+        ));
+    }
+    if p.response_type != "code" {
+        return Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "response_type 仅支持 code",
+        ));
+    }
+    if p.code_challenge_method.as_deref() != Some("S256") {
+        return Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "code_challenge_method 仅支持 S256（plain 被拒）",
+        ));
+    }
+    match p.code_challenge.as_deref() {
+        Some(c) if valid_challenge(c) => {}
+        _ => {
+            return Err(oauth_error(
+                StatusCode::BAD_REQUEST,
+                "code_challenge 缺失或非 43-128 base64url 字符",
+            ));
+        }
+    }
+    Ok(rec.client_name)
+}
+
+/// authorize 判登录态（handler 自判——中间件对端点公开放行）：cookie
+/// 三通道同源提取 → 身份表 resolve。未登录是 302 `/login?next=` 的
+/// 设计行为（不是 401）。
+async fn resolve_login(oa: &OAuthState, headers: &HeaderMap) -> Option<crate::auth::AuthContext> {
+    oa.identities
+        .resolve(crate::auth::cookie_token(headers))
+        .await
+}
+
+/// 表单键值序列化（percent-编码——`next` 跳回与表单隐藏域两用）。
+fn form_pair(key: &str, value: &str) -> String {
+    let mut ser = form_urlencoded::Serializer::new(String::new());
+    ser.append_pair(key, value);
+    ser.finish()
+}
+
+/// authorize 全参数重建查询串（POST 匿名跳回 login 的 next 目标——
+/// GET 用原始 URI 原样，POST 从表单域重建）。
+fn rebuild_authorize_query(p: &AuthorizeRequest) -> String {
+    let mut ser = form_urlencoded::Serializer::new(String::new());
+    ser.append_pair("client_id", &p.client_id);
+    ser.append_pair("redirect_uri", &p.redirect_uri);
+    ser.append_pair("response_type", &p.response_type);
+    if let Some(v) = &p.code_challenge {
+        ser.append_pair("code_challenge", v);
+    }
+    if let Some(v) = &p.code_challenge_method {
+        ser.append_pair("code_challenge_method", v);
+    }
+    if let Some(v) = &p.state {
+        ser.append_pair("state", v);
+    }
+    if let Some(v) = &p.resource {
+        ser.append_pair("resource", v);
+    }
+    ser.finish()
+}
+
+/// 同意页展示名：client_name 或 client_id 前 8 字符。
+fn client_display(client_name: Option<&str>, client_id: &str) -> String {
+    client_name
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| client_id.chars().take(8).collect())
+}
+
+/// 同意页正文（零 JS，沿 login_form_body 模板风格）：client 名 + 请求
+/// 资源 + 授权范围说明 + 超管警示横幅（ctx.is_super 时）+ 表单 POST 回
+/// `/oauth/authorize`（hidden 域回传全部校验过的参数 + decision 两枚
+/// submit 按钮）。
+fn consent_body(client_name: Option<&str>, p: &AuthorizeRequest, is_super: bool) -> String {
+    use crate::ui::html_escape;
+    let banner = if is_super {
+        "<p class=\"error\">注意：你的账号是管理员——同意将授予该应用管理员级权限</p>\n"
+    } else {
+        ""
+    };
+    let name = client_display(client_name, &p.client_id);
+    let resource = p
+        .resource
+        .as_deref()
+        .filter(|r| !r.is_empty())
+        .unwrap_or("灵台记忆服务");
+    // 隐藏域回传全部校验过的参数（防 GET 校验后表单缺参）
+    let mut hidden = String::new();
+    for (k, v) in [
+        ("client_id", Some(p.client_id.as_str())),
+        ("redirect_uri", Some(p.redirect_uri.as_str())),
+        ("response_type", Some(p.response_type.as_str())),
+        ("code_challenge", p.code_challenge.as_deref()),
+        ("code_challenge_method", p.code_challenge_method.as_deref()),
+        ("state", p.state.as_deref()),
+        ("resource", p.resource.as_deref()),
+    ] {
+        if let Some(v) = v {
+            hidden.push_str(&format!(
+                "<input type=\"hidden\" name=\"{k}\" value=\"{}\">\n",
+                html_escape(v)
+            ));
+        }
+    }
+    format!(
+        "{banner}\
+         <h1>授权 · 灵台</h1>\n\
+         <p>应用 <b>{}</b> 请求访问 <b>{}</b>。</p>\n\
+         <p>授权范围：读写该账号可访问的记忆（检索、写入、编辑与来源回溯）。</p>\n\
+         <form class=\"edit\" method=\"post\" action=\"/oauth/authorize\">\n\
+         {hidden}\
+         <button type=\"submit\" name=\"decision\" value=\"approve\">同意</button>\n\
+         <button type=\"submit\" name=\"decision\" value=\"deny\">拒绝</button>\n\
+         </form>\n",
+        html_escape(&name),
+        html_escape(resource),
+    )
+}
+
+/// `GET /oauth/authorize`：校验序 → 判登录态——匿名 302
+/// `/login?next=<authorize 完整 URL>`（复用既有登录面，R-M73-2 三形态
+/// 全通）；已登录 200 同意页。
+pub(crate) async fn authorize_get(
+    State(st): State<Arc<crate::AppState>>,
+    uri: OriginalUri,
+    headers: HeaderMap,
+    query: Result<Query<AuthorizeRequest>, QueryRejection>,
+) -> Response {
+    let Some(oa) = st.oauth.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(Query(p)) = query else {
+        return oauth_error(StatusCode::BAD_REQUEST, "authorize 查询参数解析失败");
+    };
+    let client_name = match validate_authorize(&st.lt, &p).await {
+        Ok(name) => name,
+        Err(resp) => return resp,
+    };
+    match resolve_login(&oa, &headers).await {
+        None => {
+            // 完整 URL 取原始 URI（查询串原样——next 回跳后 authorize
+            // 重放同参数）
+            let target = match uri.query() {
+                Some(q) => format!("/oauth/authorize?{q}"),
+                None => "/oauth/authorize".to_string(),
+            };
+            crate::auth::found_redirect(&format!("/login?{}", form_pair("next", &target)))
+        }
+        Some(ctx) => Html(crate::ui::page(
+            "授权 · 灵台",
+            &consent_body(client_name.as_deref(), &p, ctx.is_super),
+        ))
+        .into_response(),
+    }
+}
+
+/// 授权重定向组装：`{redirect_uri}?{pairs…}&state=`（已含 query 的
+/// redirect_uri 用 `&` 续接；state 缺省省略参数）。
+fn redirect_with_params(uri: &str, pairs: &[(&str, &str)], state: Option<&str>) -> String {
+    let mut ser = form_urlencoded::Serializer::new(String::new());
+    for (k, v) in pairs {
+        ser.append_pair(k, v);
+    }
+    if let Some(s) = state {
+        ser.append_pair("state", s);
+    }
+    let sep = if uri.contains('?') { '&' } else { '?' };
+    format!("{uri}{sep}{}", ser.finish())
+}
+
+/// `POST /oauth/authorize`（form-urlencoded）：**重跑 GET 全部校验**
+/// （参数来自表单域，防篡改）+ 判登录态 → decision=deny → 302
+/// `{redirect_uri}?error=access_denied&state=`；decision=approve →
+/// code = ULID 入 [`OAuthState::codes`]（exp=now+60，一次性拿即删归
+/// Task 3 token 端点）→ 302 `{redirect_uri}?code&state=`；decision
+/// 缺失/未知 → 400（fail-closed：非用户动作不落到任何授权语义）。
+pub(crate) async fn authorize_post(
+    State(st): State<Arc<crate::AppState>>,
+    headers: HeaderMap,
+    form: Result<Form<AuthorizeRequest>, FormRejection>,
+) -> Response {
+    let Some(oa) = st.oauth.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(Form(p)) = form else {
+        return oauth_error(StatusCode::BAD_REQUEST, "authorize 表单参数解析失败");
+    };
+    if let Err(resp) = validate_authorize(&st.lt, &p).await {
+        return resp;
+    }
+    let Some(ctx) = resolve_login(&oa, &headers).await else {
+        // 未登录（表单直发等形态）：与 GET 同语义跳登录——表单域重建
+        // 查询串（决策未记录，重登后重新同意）
+        let target = format!("/oauth/authorize?{}", rebuild_authorize_query(&p));
+        return crate::auth::found_redirect(&format!("/login?{}", form_pair("next", &target)));
+    };
+    match p.decision.as_deref() {
+        Some("deny") => crate::auth::found_redirect(&redirect_with_params(
+            &p.redirect_uri,
+            &[("error", "access_denied")],
+            p.state.as_deref(),
+        )),
+        Some("approve") => {
+            let code = ulid::Ulid::new().to_string().to_lowercase();
+            let pending = PendingCode {
+                client_id: p.client_id.clone(),
+                redirect_uri: p.redirect_uri.clone(),
+                challenge: p
+                    .code_challenge
+                    .clone()
+                    .expect("校验序已保证 code_challenge 在场"),
+                sub: ctx.user.clone(),
+                is_super: ctx.is_super,
+                exp: oa.now_secs() + CODE_TTL_SECS,
+            };
+            oa.codes
+                .lock()
+                .expect("OAuthState.codes 锁中毒（进程内不应发生）")
+                .insert(code.clone(), pending);
+            crate::auth::found_redirect(&redirect_with_params(
+                &p.redirect_uri,
+                &[("code", &code)],
+                p.state.as_deref(),
+            ))
+        }
+        _ => oauth_error(
+            StatusCode::BAD_REQUEST,
+            "decision 无效（须 approve 或 deny）",
+        ),
+    }
+}
+
+// ---- [auth.oauth] 配置段（M73 Task 1 配置面；validate_oauth 挂 effective_
+// auth_identities 装配序——Task 2 接线） ----
 
 /// `[auth.oauth]` 配置段（M73 Task 1）：内置轻量 AS 的 JWT 签发参数。
 /// 全部键可缺省（沿 [`crate::LdapCfg`] 形态：`serde(default)` +
@@ -180,7 +748,8 @@ impl Default for OAuthCfg {
     }
 }
 
-/// `[auth.oauth]` 启动校验（Task 2 挂 `validate_ldap` 同位）：
+/// `[auth.oauth]` 启动校验（Task 2 起挂 `effective_auth_identities` 的
+/// validate_ldap 同位）：
 /// - `signing_key` 字节长 < 32 → 拒（HS256 密钥须与 SHA-256 输出等强，
 ///   报错附 `openssl rand -base64 48` 生成建议）；
 /// - `token_ttl_secs` < 60 → **拒**（本实现选 bail 形态而非钳 ≥60：
@@ -291,7 +860,10 @@ mod tests {
     /// A-P↔Q-Z、a-p↔q-z、0-9 越界折返 2-9，取模内安全候选）。
     fn alphabet_flip(c: char) -> char {
         const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        let idx = ALPHA.iter().position(|&b| b as char == c).expect("字母表内字符");
+        let idx = ALPHA
+            .iter()
+            .position(|&b| b as char == c)
+            .expect("字母表内字符");
         ALPHA[(idx ^ 0x10) % ALPHA.len()] as char
     }
 

@@ -289,23 +289,53 @@ const LOGIN_BODY: &str = "\
 /// 静态 [`LOGIN_BODY`] 提示页（**逐字节零漂移**——M8 起形态不动，
 /// golden 快照在 tests/ldap_login.rs 钉死）；已配置 → 登录表单
 /// （POST 回 `/login`，见 [`login_submit`]）。
-pub(crate) async fn login_page(State(st): State<Arc<crate::AppState>>) -> Response {
+///
+/// M73 Task 2 起 GET 查询可选 `next`：过 [`sanitize_next`] 白名单 →
+/// 表单加 hidden 域回传（登录成功后回跳——OAuth authorize 的 302 回跳
+/// 链）；无 next / 白名单拒 / 静态提示页形态 → 表单零 next 域（现状
+/// 逐字节不变）。查询串解析失败按无 next 处理（畸形 query 不改变
+/// 既有 200 行为——零漂移）。
+pub(crate) async fn login_page(
+    State(st): State<Arc<crate::AppState>>,
+    query: Result<axum::extract::Query<LoginPageQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let raw_next = match query {
+        Ok(axum::extract::Query(q)) => q.next,
+        Err(_) => None,
+    };
+    let next = raw_next.as_deref().and_then(sanitize_next);
     let body = if st.ldap_verifier.is_some() {
-        login_form_body(None)
+        login_form_body(None, next)
     } else {
         LOGIN_BODY.to_string()
     };
     Html(crate::ui::page(LOGIN_TITLE, &body)).into_response()
 }
 
+/// `GET /login` 查询参数（M73 Task 2）：仅 `next`（可选）。
+#[derive(Deserialize, Default)]
+pub(crate) struct LoginPageQuery {
+    #[serde(default)]
+    next: Option<String>,
+}
+
 /// ldap 表单态正文（M50 Task 7）：表单 POST 回 `/login`；`err` = 失败
 /// 横幅文案（动态文本经 [`crate::ui::html_escape`]）。失败重渲染**不回填**
 /// ——密码绝不回显（凭证卫生），username 一并不回填（减少回显面）。
-fn login_form_body(err: Option<&str>) -> String {
+/// M73 Task 2 起 `next` = Some 时表单加 hidden 域（值经 html_escape）；
+/// None 时表单零 next 域（既有字节形态不变——零漂移）。
+fn login_form_body(err: Option<&str>, next: Option<&str>) -> String {
     let banner = match err {
         Some(msg) => format!(
             "<p class=\"error\">登录失败：{}</p>\n",
             crate::ui::html_escape(msg)
+        ),
+        None => String::new(),
+    };
+    let next_field = match next {
+        Some(n) => format!(
+            "<input type=\"hidden\" name=\"next\" value=\"{}\">\n",
+            crate::ui::html_escape(n)
         ),
         None => String::new(),
     };
@@ -319,14 +349,31 @@ fn login_form_body(err: Option<&str>) -> String {
          <input type=\"text\" name=\"username\" required autocomplete=\"username\"></label>\n\
          <label>password\n\
          <input type=\"password\" name=\"password\" required autocomplete=\"current-password\"></label>\n\
+         {next_field}\
          <button type=\"submit\">登录</button>\n</form>\n\
          <p class=\"meta\">程序化访问（REST / MCP）不走表单：请求头携带 Bearer / \
          X-Lingtai-Token，或经 <code>/api/auth/login</code> 换发。</p>\n"
     )
 }
 
+/// 登录后回跳地址白名单（M73 Task 2，防开放重定向）：非空 && 以 `/`
+/// 开头 && 不以 `//` 开头 && 不含 `\` && 不含控制字符 → `Some(原值)`。
+/// 协议相对 `//evil.com`、反斜杠 `\evil.com`（部分浏览器把 `\` 当 `/`
+/// 解析成协议相对跳转）、绝对 URL `https://evil.com`、空串全拒——只放
+/// 行站内相对路径。
+fn sanitize_next(n: &str) -> Option<&str> {
+    let ok = !n.is_empty()
+        && n.starts_with('/')
+        && !n.starts_with("//")
+        && !n.contains('\\')
+        && !n.chars().any(|c| c.is_control());
+    ok.then_some(n)
+}
+
 /// `POST /login` 表单入参（M50 Task 7）：缺键容缺省空串——空值由管道
 /// 收口（username 白名单 400 / 空密码早拒 401），不依赖表单必填位。
+/// M73 Task 2 增 `next`（缺省空串——回跳地址白名单由 [`sanitize_next`]
+/// 收口，空串 = 无回跳落 `/` 现状）。
 ///（pub(crate)：handler [`login_submit`] 经 lib.rs 挂路由，签名可见性
 /// 同步——[`crate::login::LoginRequest`] 先例。）
 #[derive(Deserialize, Default)]
@@ -335,6 +382,8 @@ pub(crate) struct LoginForm {
     username: String,
     #[serde(default)]
     password: String,
+    #[serde(default)]
+    next: String,
 }
 
 /// `POST /login`（form-urlencoded；中间件 ldap 配置态放行）：表单壳——
@@ -367,7 +416,13 @@ pub(crate) async fn login_submit(
     // 表单无 TTL 输入位 → 恒 0 = 永久（M54 Task 2：TTL 只做 REST/CLI
     // 按次可选——R-M54-2）
     match crate::login::login_core(&st, &username, &f.password, "web", 0).await {
-        Ok((token, _created)) => login_success_response(&token, cookie_secure),
+        Ok((token, _created)) => {
+            // M73 Task 2：表单携带 next 且过白名单 → 登录后回跳该值
+            //（OAuth authorize 回跳链）；无 next / 白名单拒 → 302 /
+            //（现状零漂移）
+            let next = sanitize_next(&f.next);
+            login_success_response(&token, cookie_secure, next)
+        }
         Err(crate::login::LoginDenied::NotConfigured) => StatusCode::NOT_FOUND.into_response(),
         Err(crate::login::LoginDenied::BadRequest(msg)) => {
             login_denied_page(StatusCode::BAD_REQUEST, &msg)
@@ -385,19 +440,24 @@ pub(crate) async fn login_submit(
     }
 }
 
-/// 登录失败重渲染：表单页 + 错误横幅（状态码随拒绝原因；不回填凭证）。
+/// 登录失败重渲染：表单页 + 错误横幅（状态码随拒绝原因；不回填凭证；
+/// next 不回显——失败重试沿无 next 现状）。
 fn login_denied_page(code: StatusCode, msg: &str) -> Response {
     (
         code,
-        Html(crate::ui::page(LOGIN_TITLE, &login_form_body(Some(msg)))),
+        Html(crate::ui::page(
+            LOGIN_TITLE,
+            &login_form_body(Some(msg), None),
+        )),
     )
         .into_response()
 }
 
-/// 登录成功：Set-Cookie + 302 `/`（cookie 参数与 `?token=` 换发流同款
-/// ——单一格式权威 [`set_auth_cookie`]）。
-fn login_success_response(token: &str, cookie_secure: bool) -> Response {
-    let mut resp = found_redirect("/");
+/// 登录成功：Set-Cookie + 302（M73 Task 2 起 `next` 过白名单回跳该值，
+/// 否则 `/` 现状——cookie 参数与 `?token=` 换发流同款，单一格式权威
+/// [`set_auth_cookie`]）。
+fn login_success_response(token: &str, cookie_secure: bool, next: Option<&str>) -> Response {
+    let mut resp = found_redirect(next.unwrap_or("/"));
     set_auth_cookie(&mut resp, token, cookie_secure);
     resp
 }
@@ -488,6 +548,26 @@ pub(crate) async fn auth_mw(
         if path == "/api/auth/login" {
             return StatusCode::NOT_FOUND.into_response();
         }
+    }
+
+    // M73 Task 2：oauth 端点组公开免鉴权放行（沿 M50 Task 4 login 放行
+    // 先例的判定段）——well-known×2 元数据发现、register 开放注册
+    //（R-M73-3：public client 无认证）与 token 换发（Task 3 端点，先
+    // 放行占位）恒公开（AS 面自带校验语义，无登录前置）；GET/POST
+    // `/oauth/authorize` 亦公开——handler 自判登录态：匿名 302
+    // `/login?next=` 回跳是设计行为，中间件不得先拦成 401/通用跳转。
+    // 这些路由仅在 `[auth.oauth]` 在场时挂载——不在场时判定落不到
+    // handler 也无害（404 由 router 自然出）。
+    if matches!(
+        (method.as_str(), path.as_str()),
+        ("GET", "/.well-known/oauth-authorization-server")
+            | ("GET", "/.well-known/oauth-protected-resource")
+            | ("POST", "/oauth/register")
+            | ("POST", "/oauth/token")
+            | ("GET", "/oauth/authorize")
+            | ("POST", "/oauth/authorize")
+    ) {
+        return next.run(req).await;
     }
 
     // 未通过：/login 提示页公开（GET 且零数据）；/api/*、/mcp 与非 GET → 401；
@@ -905,7 +985,9 @@ fn unauthorized_response() -> Response {
 }
 
 /// 302 Found（计划指定语义；axum `Redirect` 无 302 变体，手工组装）。
-fn found_redirect(location: &str) -> Response {
+///（pub(crate)：M73 Task 2 起 oauth.rs 的 authorize 跳转同源消费，不
+/// 复制组装口径。）
+pub(crate) fn found_redirect(location: &str) -> Response {
     let mut resp = StatusCode::FOUND.into_response();
     // Location 值来自请求 URI 的百分号转义 ASCII——from_str 仅剩防御位
     if let Ok(v) = axum::http::HeaderValue::from_str(location) {
@@ -1051,6 +1133,27 @@ mod tests {
     }
 
     // ---- 查询串拆解 ----
+
+    /// 登录回跳白名单（M73 Task 2）：站内相对路径放行；协议相对 /
+    /// 反斜杠 / 绝对 URL / 空串 / 控制字符全拒（防开放重定向）。
+    #[test]
+    fn sanitize_next_whitelist() {
+        // 放行：站内相对路径（含查询串与多段路径）
+        assert_eq!(sanitize_next("/"), Some("/"));
+        assert_eq!(
+            sanitize_next("/oauth/authorize?client_id=abc"),
+            Some("/oauth/authorize?client_id=abc")
+        );
+        assert_eq!(sanitize_next("/review?a=1&b=2"), Some("/review?a=1&b=2"));
+        // 拒：空串 / 协议相对 / 绝对 URL / 反斜杠开头与含反斜杠 /
+        // 控制字符
+        assert_eq!(sanitize_next(""), None);
+        assert_eq!(sanitize_next("//evil.com"), None);
+        assert_eq!(sanitize_next("https://evil.com"), None);
+        assert_eq!(sanitize_next("\\evil.com"), None);
+        assert_eq!(sanitize_next("/ok\\path"), None);
+        assert_eq!(sanitize_next("/a\u{0}b"), None);
+    }
 
     #[test]
     fn split_token_query_variants() {

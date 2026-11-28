@@ -949,6 +949,7 @@ async fn login_ttl_full_chain_e2e() {
         }),
         ldap_verifier: Some(verifier as Arc<dyn LdapVerifier>),
         rate_limiter: None,
+        oauth: None,
     };
     let ids = AuthIdentities::db_backed(Some(BOOT.into()), Arc::clone(&lt)).with_ldap_login();
     let app = build_router_with_identities(state, Some(ids));
@@ -1084,6 +1085,7 @@ async fn import_spawn_serve() -> (std::sync::Arc<Lingtai>, String, tempfile::Tem
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,
+        oauth: None,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
