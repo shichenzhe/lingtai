@@ -11,6 +11,11 @@
 //! - REST ACL 完整可用：普通用户 JWT 走 `/api/*` 非 403/401；
 //! - 零漂移锚：oauth None 态 JWT 通道不激活（三段 Bearer 照旧 401）+
 //!   `/mcp` 无凭证 401 无 resource_metadata 发现锚头。
+//!
+//! M81（refresh_token）追加 §10 五组：authorization_code 签发面带
+//! refresh_token（kv 持久）/ refresh grant 旋转（rotate-on-use 防
+//! 重放）/ client 绑定与过期 / 既有流照绿（additive 新键）/ refresh
+//! 不过 auth_mw。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -443,8 +448,10 @@ fn jwt_claims(jwt: &str) -> serde_json::Value {
     serde_json::from_slice(&bytes).expect("claims 应为合法 JSON")
 }
 
-/// 超管走完整授权链拿 JWT（register → approve → token；resource 缺省）。
-async fn admin_jwt(app: &axum::Router) -> String {
+/// 超管走完整授权链拿 (client_id, access_token, refresh_token)（register →
+/// approve → token；resource 缺省——aud 断言 lingtai-mcp）。M81 起 token
+/// 响应含 refresh_token（R-M81-1 签发面）。
+async fn admin_tokens(app: &axum::Router) -> (String, String, String) {
     let client_id = register_client(app, None, &[REDIRECT_URI]).await;
     let code = approve_code(
         app,
@@ -464,10 +471,24 @@ async fn admin_jwt(app: &axum::Router) -> String {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK, "token 交换应 200");
-    json_body(resp).await["access_token"]
-        .as_str()
-        .expect("应含 access_token")
-        .to_string()
+    let v = json_body(resp).await;
+    (
+        client_id,
+        v["access_token"]
+            .as_str()
+            .expect("应含 access_token")
+            .to_string(),
+        v["refresh_token"]
+            .as_str()
+            .expect("应含 refresh_token（M81 R-M81-1）")
+            .to_string(),
+    )
+}
+
+/// 超管走完整授权链拿 JWT（register → approve → token；resource 缺省）。
+/// M81 起复用 [`admin_tokens`] 三元组（只取 access）。
+async fn admin_jwt(app: &axum::Router) -> String {
+    admin_tokens(app).await.1
 }
 
 // ---- 1. 全链超管 ----
@@ -979,4 +1000,257 @@ async fn jwt_when_oauth_disabled() {
     );
     let www = www_authenticate(&resp);
     assert_eq!(www, "Bearer", "既有裸挑战头形态不变");
+}
+
+// ---- 10. M81 refresh_token（spec §2 五组：签发/旋转/绑定过期/既有流/零漂移） ----
+
+/// POST /oauth/token refresh grant（form-urlencoded）——grant_type 显式
+/// 参数化（失败矩阵复用：未知 grant 走 unsupported 分支）。
+async fn refresh_exchange_raw(
+    app: &axum::Router,
+    refresh_token: &str,
+    client_id: &str,
+    grant_type: &str,
+) -> axum::http::Response<Body> {
+    req(
+        app,
+        "POST",
+        "/oauth/token",
+        &[(
+            "content-type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        )],
+        &qs(&[
+            ("grant_type", grant_type),
+            ("refresh_token", refresh_token),
+            ("client_id", client_id),
+        ]),
+    )
+    .await
+}
+
+/// 组 1（签发，R-M81-1）：authorization_code 200 响应含 refresh_token
+/// ——64 字符小写 hex（32 字节 CSPRNG，同 user token 形态）；kv
+/// `oauth:refresh:{token}` 落盘 JSON `{sub, is_super, client_id, resource,
+/// exp}`（exp = now+30d 固定）；**另一 OAuthState 实例**（codes 内存态
+/// 全新——服务重启形态）同库 refresh 换发 200（持久证：refresh 态在 kv
+/// 不在内存，与授权码的内存态裁定相反）。
+#[tokio::test]
+async fn refresh_issued_and_persisted() {
+    let dir = DataDir::new();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let (app, _) = build_app(&lt, true);
+    let client_id = register_client(&app, None, &[REDIRECT_URI]).await;
+    let code = approve_code(
+        &app,
+        &format!("lingtai_auth={ADMIN_TOKEN}"),
+        &client_id,
+        Some("lingtai-res-m81"),
+    )
+    .await;
+    let resp = token_exchange_raw(
+        &app,
+        None,
+        &code,
+        VERIFIER,
+        &client_id,
+        REDIRECT_URI,
+        "authorization_code",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "token 交换应 200");
+    let v = json_body(resp).await;
+    let rt = v["refresh_token"]
+        .as_str()
+        .expect("authorization_code 200 应含 refresh_token（R-M81-1）")
+        .to_string();
+    assert_eq!(rt.len(), 64, "32 字节 hex = 64 字符：{rt}");
+    assert!(
+        rt.chars()
+            .all(|c| c.is_ascii_digit() || (c.is_ascii_lowercase() && c.is_ascii_hexdigit())),
+        "小写 hex 字符集：{rt}"
+    );
+
+    // kv 落盘形状（直接读 store——持久层断言，非仅响应面）
+    let raw = lt
+        .store
+        .get_dream_state(&format!("oauth:refresh:{rt}"))
+        .await
+        .unwrap()
+        .expect("refresh 应落 kv（跨重启持久，R-M81-1）");
+    let rec: serde_json::Value = serde_json::from_str(&raw).expect("kv 值应为合法 JSON");
+    assert_eq!(rec["sub"], serde_json::json!("default"), "授权者 sub");
+    assert_eq!(rec["is_super"], serde_json::json!(true), "super 跟随授权者");
+    assert_eq!(
+        rec["client_id"],
+        serde_json::json!(client_id),
+        "client 绑定"
+    );
+    assert_eq!(
+        rec["resource"],
+        serde_json::json!("lingtai-res-m81"),
+        "resource 记入（刷新时沿用）"
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let exp = rec["exp"].as_u64().expect("exp 应为 u64");
+    assert!(
+        exp > now + 29 * 24 * 3600 && exp <= now + 30 * 24 * 3600,
+        "TTL 30 天固定（exp={exp} now={now}）"
+    );
+
+    // 跨实例持久证：全新 OAuthState（codes 空）同库换发 200
+    let (app2, _) = build_app(&lt, true);
+    let resp = refresh_exchange_raw(&app2, &rt, &client_id, "refresh_token").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "另一 OAuthState 实例 refresh 换发应 200（kv 持久非内存）"
+    );
+}
+
+/// 组 2（刷新旋转，R-M81-2）：refresh grant → 200 同 authorization_code
+/// 响应形态（access_token 三段 JWT——sub/super/aud 断言 + auth_mw 可用
+/// 性；expires_in = access TTL）；**新 refresh ≠ 旧**（rotate-on-use）；
+/// 旧 refresh 复用 → 400 invalid_grant（已删自然拒——防重放）；新
+/// refresh 可续链（再刷 200——60min 后免重授权的长期形态）。
+#[tokio::test]
+async fn refresh_grant_rotates() {
+    let fxt = oauth_fixture();
+    let (client_id, _access, old_refresh) = admin_tokens(&fxt.app).await;
+    let resp = refresh_exchange_raw(&fxt.app, &old_refresh, &client_id, "refresh_token").await;
+    assert_eq!(resp.status(), StatusCode::OK, "refresh 换发应 200");
+    let v = json_body(resp).await;
+    assert_eq!(v["token_type"], serde_json::json!("Bearer"));
+    assert_eq!(
+        v["expires_in"],
+        serde_json::json!(3600),
+        "expires_in = access TTL（cfg.token_ttl_secs）"
+    );
+    let new_access = v["access_token"]
+        .as_str()
+        .expect("应含 access_token")
+        .to_string();
+    let new_refresh = v["refresh_token"]
+        .as_str()
+        .expect("refresh grant 应含新 refresh_token（rotate）")
+        .to_string();
+    assert_ne!(new_refresh, old_refresh, "rotate：新旧 refresh 不同");
+    assert_eq!(new_access.split('.').count(), 3, "新 access 三段式");
+    let claims = jwt_claims(&new_access);
+    assert_eq!(claims["sub"], serde_json::json!("default"), "sub 沿签发时");
+    assert_eq!(claims["super"], serde_json::json!(true), "super 沿签发时");
+    assert_eq!(
+        claims["aud"],
+        serde_json::json!("lingtai-mcp"),
+        "resource 沿用签发时的（缺省 lingtai-mcp）"
+    );
+    // 新 access 经 auth_mw 可用（REST 200——换发的 JWT 是真凭证）
+    let resp = get(
+        &fxt.app,
+        "/api/memories",
+        &[("authorization".to_string(), format!("Bearer {new_access}"))],
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "刷新出的 access 应过 auth_mw"
+    );
+    // 旧 refresh 复用 → 400 invalid_grant（rotate 已删，防重放）
+    let resp = refresh_exchange_raw(&fxt.app, &old_refresh, &client_id, "refresh_token").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "旧 refresh 复用应 400"
+    );
+    assert_eq!(
+        json_body(resp).await["error"],
+        serde_json::json!("invalid_grant")
+    );
+    // 新 refresh 续链（再刷 200——旋转不断链）
+    let resp = refresh_exchange_raw(&fxt.app, &new_refresh, &client_id, "refresh_token").await;
+    assert_eq!(resp.status(), StatusCode::OK, "旋转后的 refresh 应可续刷");
+}
+
+/// 组 3（绑定与过期，R-M81-3）：client_id 不匹配 → 400 invalid_grant
+/// （防跨 client 盗用）；未知/空 refresh（kv 查无）→ 400；过期（now
+/// 注入签发后 +31d——refresh exp = 签发时 +30d）→ 400。
+#[tokio::test]
+async fn refresh_grant_binding_and_expiry() {
+    let fxt = oauth_fixture();
+    let (client_id, _access, refresh) = admin_tokens(&fxt.app).await;
+
+    // client 绑定：换用另一注册 client 的 id → 400
+    let other_id = register_client(&fxt.app, None, &[REDIRECT_URI]).await;
+    let resp = refresh_exchange_raw(&fxt.app, &refresh, &other_id, "refresh_token").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "client 不匹配应 400"
+    );
+    assert_eq!(
+        json_body(resp).await["error"],
+        serde_json::json!("invalid_grant")
+    );
+
+    // 未知 refresh（kv 查无）与空值 → 400 invalid_grant
+    for unknown in [
+        "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        "",
+    ] {
+        let resp = refresh_exchange_raw(&fxt.app, unknown, &client_id, "refresh_token").await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "未知/空 refresh 应 400（{unknown:?}）"
+        );
+        assert_eq!(
+            json_body(resp).await["error"],
+            serde_json::json!("invalid_grant")
+        );
+    }
+
+    // 过期：注入 now=1 签发（refresh exp = 1+30d）→ 注入 1+31d → 400
+    fxt.oauth.now.store(1, std::sync::atomic::Ordering::Relaxed);
+    let (stale_client, _a, stale_refresh) = admin_tokens(&fxt.app).await;
+    fxt.oauth
+        .now
+        .store(1 + 31 * 24 * 3600, std::sync::atomic::Ordering::Relaxed);
+    let resp = refresh_exchange_raw(&fxt.app, &stale_refresh, &stale_client, "refresh_token").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "过期 refresh 应 400"
+    );
+    assert_eq!(
+        json_body(resp).await["error"],
+        serde_json::json!("invalid_grant")
+    );
+    // 还原系统时钟（后续断言不受注入影响）
+    fxt.oauth.now.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 组 4（零漂移补充锚，R-M81-4）：refresh token 直接作 Bearer 过
+/// auth_mw → 401——refresh 只进 token 端点换 JWT 不直接用（64 hex 无
+/// 点，不落三段 heuristic，按无效静态 token 401）。既有流照绿由本文件
+/// §1-§9 全套承担（authorization_code 断言不破——refresh_token 新键
+/// additive）；oauth None 态锚 = 既有 jwt_when_oauth_disabled。
+#[tokio::test]
+async fn refresh_token_not_accepted_by_auth_mw() {
+    let fxt = oauth_fixture();
+    let (_client_id, _access, refresh) = admin_tokens(&fxt.app).await;
+    let resp = get(
+        &fxt.app,
+        "/api/memories",
+        &[("authorization".to_string(), format!("Bearer {refresh}"))],
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "refresh 不得过 auth_mw（只进 token 端点换 JWT）"
+    );
 }
