@@ -31,7 +31,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::types::Json;
@@ -5812,7 +5812,10 @@ impl StoreBackend for PgStore {
     async fn insert_conflict(&self, c: &NewConflict) -> anyhow::Result<ConflictRecord> {
         ensure_conflict_input(c)?;
         let id = new_ulid();
-        let now = Utc::now();
+        // TIMESTAMPTZ 库内截断至微秒——bind 前先对齐，返回串与库内读回
+        // 逐字节一致（纳秒形态在非对齐时钟的 Linux 上会致全字段等价
+        // 断言必红；审查 N1）
+        let now = Utc::now().round_subsecs(6);
         sqlx::query(
             "INSERT INTO conflicts (id, owner, kind, left_id, right_id, status, evidence, \
                  resolution, resolved_by, resolved_at, created_at)
