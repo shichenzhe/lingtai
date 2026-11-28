@@ -94,6 +94,8 @@ db（paradedb 镜像——PG 三件套自包含）+ neo4j（可选服务，--pro
 - **成员接入零变化**：`server_url` 指 nginx 地址，watch / `lingtai local` 网关照旧（见 [integrations.md](integrations.md)）。
 - nginx 加固注记：MCP streamable-http 长连接（SSE）如遇 60s 空闲断（nginx 缺省 `proxy_read_timeout` 60s），按需设 `proxy_read_timeout`；随仓 `environments/cluster/nginx.conf` 另带 M54 access log 配方（query string 不落日志——见本文 §5）。
 
+**形态 D——远程托管 MCP（OAuth 授权层，M73）**：把 `/mcp` 暴露给信任边界外的 MCP client（其他机器上的 agent 直连，而非经每机 `lingtai local` 网关）。叠在形态 B/C 之上——启用配方是三段配置齐备：`[server] auth_token`（前提——鉴权须开启；鉴权关闭 + `[auth.oauth]` 在场启动报错）、`[auth.ldap]`（表单登录——浏览器流完整支持面；bootstrap-token-only 部署无表单，OAuth 浏览器流断链是已知边界）、`[auth.oauth]`（键表见 [configuration.md](configuration.md) §1b；整段缺席 = 全部 OAuth 面 404 零漂移）。MCP client 接入（Claude Code 直连形态）走 [architecture.md](architecture.md) §5 的七步流：client 发现（无凭证 /mcp → 401 挑战头 → protected-resource 元数据 → AS 元数据）→ 动态注册 → 浏览器授权（同意页）→ token → `Bearer <JWT>` 连 /mcp。**超管授权 = 超管权限 client**（同意页对管理员身份带警示横幅）——最小权限实践：为 MCP 用途建专用普通账号则 client 权限受限，但 /mcp 直连 403（普通用户 MCP 走 local 网关——JWT 过 REST 完整 ACL 不受影响）。反代注意：`issuer` 从请求 **Host** 头推导——反代须透传 Host（不支持 `X-Forwarded-Host`；v1 请按真实 Host 配置反代）。**匿名注册限流边界**：`POST /oauth/register` 开放无认证（RFC 7591），且 M68 限流中间件对匿名流量空转（无 token 即无键）——公网暴露形态须在反代配 `limit_req` 收口注册面（灵台定位内网信任期，程序性匿名限流递延）。递延：无 refresh token——60min TTL 到期后 client 重走授权流（R-M73-8）。
+
 ## 8. 待人工验收清单
 
 **待人工验收**（需真实环境；本清单为权威完整面，README 验收速览链接至此）：

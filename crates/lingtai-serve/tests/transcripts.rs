@@ -72,6 +72,7 @@ fn state_with(dir: &Path) -> AppState {
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,
+        oauth: None,
     }
 }
 

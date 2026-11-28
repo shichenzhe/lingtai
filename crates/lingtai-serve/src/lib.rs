@@ -21,6 +21,7 @@ pub mod ingest_sched;
 pub mod l0;
 pub mod ldap;
 pub mod login;
+pub mod oauth;
 pub mod purge;
 pub mod rate_limit;
 pub mod ui;
@@ -132,7 +133,8 @@ impl Default for WebhookCfg {
     }
 }
 
-/// `[auth]` 段（M50，R-M50-I1 裁定：窄结构）：仅允许 `ldap` 子键——
+/// `[auth]` 段（M50，R-M50-I1 裁定：窄结构）：仅允许 `ldap`（M73 起增
+/// `oauth`）子键——
 /// `deny_unknown_fields` 使旧键（tokens/admins 等）与任何未知键在 TOML
 /// 解析层即报错（M15 前为解析吞下 + 启动报错，报错时机前移且指名键）；
 /// 段出现而无 ldap 子键（唯一到达形态 = 空段）仍走 M15 启动报错路径
@@ -144,6 +146,9 @@ impl Default for WebhookCfg {
 pub struct AuthSection {
     /// LDAP 身份源（M50 Task 2 配置面；认证逻辑后续 task 接线）。
     pub ldap: Option<LdapCfg>,
+    /// 内置 OAuth AS 配置（M73 Task 1 配置面——JWT HS256 签发密钥与
+    /// TTL；端点组/通道接线归后续 task，缺段 = 能力关闭零漂移）。
+    pub oauth: Option<oauth::OAuthCfg>,
 }
 
 /// LDAP 认证配置（`[auth.ldap]`，M50 Task 2）：两种绑定形态二选一——
@@ -1002,6 +1007,10 @@ pub struct AppState {
     /// `run()` 装配；`None` = 关——api `/api/*` 与 `/mcp` 两面都不挂
     /// 限流层（零头零行为，零漂移铁则）。见 [`rate_limit`]。
     pub rate_limiter: Option<Arc<rate_limit::RateLimiter>>,
+    /// OAuth 运行态（M73 Task 2）：`[auth.oauth]` 在场时 `run()` 装配
+    /// （配置快照 + 身份表共享 + 授权码内存态，见 [`oauth::OAuthState`]）；
+    /// `None` = 段缺席——AS 端点组整体不挂载（零漂移，R-M73-7）。
+    pub oauth: Option<Arc<oauth::OAuthState>>,
 }
 
 impl Clone for AppState {
@@ -1017,6 +1026,7 @@ impl Clone for AppState {
             ldap: self.ldap.clone(),
             ldap_verifier: self.ldap_verifier.clone(),
             rate_limiter: self.rate_limiter.clone(),
+            oauth: self.oauth.clone(),
         }
     }
 }
@@ -1083,6 +1093,39 @@ pub fn build_router_with_identities(
             )),
         None => axum::Router::<Arc<AppState>>::new().route_service("/mcp", mcp),
     };
+    // M73 Task 2（实现裁定，brief 装配节）：oauth 端点组独立子 router +
+    // 自挂 rate_limit_mw（from_fn_with_state(rl, ...) 与 M68 的 /api、
+    // /mcp 面同款）后 merge 进主 router——限流覆盖语义与 M68 一致
+    //（register 是无认证开放注册面，spec §5 风险表明示靠限流窗兜），
+    // 不动 api.rs 的 router 构造。oauth 缺席（None）＝空子 router，
+    // 零路由零漂移（R-M73-7）；auth_mw 对这些路径的公开放行判定在
+    // auth.rs（路由不在场时判定落空无害，404 由 router 自然出）。
+    let oauth_router = if st.oauth.is_some() {
+        let routes = axum::Router::<Arc<AppState>>::new()
+            .route(
+                "/.well-known/oauth-authorization-server",
+                axum::routing::get(oauth::well_known_as),
+            )
+            .route(
+                "/.well-known/oauth-protected-resource",
+                axum::routing::get(oauth::well_known_rs),
+            )
+            .route("/oauth/register", axum::routing::post(oauth::register))
+            .route("/oauth/token", axum::routing::post(oauth::token))
+            .route(
+                "/oauth/authorize",
+                axum::routing::get(oauth::authorize_get).post(oauth::authorize_post),
+            );
+        match rate_limiter.clone() {
+            Some(rl) => routes.layer(axum::middleware::from_fn_with_state(
+                rl,
+                rate_limit::rate_limit_mw,
+            )),
+            None => routes,
+        }
+    } else {
+        axum::Router::new()
+    };
     let router = api::router(rate_limiter)
         // M4-B3（R-M4-2）：/api/* 统一注入只读响应头 x-lingtai-storage
         // （sqlite|postgres，doctor 后端探测）；只挂 api 子路由——UI 与
@@ -1091,10 +1134,20 @@ pub fn build_router_with_identities(
             Arc::clone(&st),
             api::storage_header_mw,
         ))
+        .merge(oauth_router)
         .merge(ui::router())
         .merge(mcp_router);
     match identities {
-        Some(ids) => {
+        Some(mut ids) => {
+            // M73 Task 3：oauth 在场 → JWT 验签密钥随身份表走（**装配面
+            // 唯一填充点**——jwt_key 在场性 = oauth 在场性，auth_mw 第五
+            // 通道与 /mcp 无凭证挑战头同源消费该位）。run() 装配序里
+            // OAuthState 内嵌的身份表 clone 发生在本填充之前（不含
+            // jwt_key）——该副本只服务 authorize 登录态判别（resolve
+            // 面，无 JWT 语义），行为等价不受影响。
+            if let Some(oa) = st.oauth.as_ref() {
+                ids.jwt_key = Some(oa.cfg.signing_key.clone().into_bytes());
+            }
             // M54 Task 3（SEC-3）：cookie_secure 随身份表走（`run()` 装配，
             // 测试经 `with_cookie_secure` 同源注入）——/login 表单流经
             // [`auth::login_route`] 闭包捕获（表单 handler 状态面是
@@ -1311,9 +1364,15 @@ fn validate_ldap(cfg: &LdapCfg) -> Result<(), String> {
 /// [`AuthSection`]）即拒——文案附迁移指引不弱化（显式破坏经用户批准
 /// 在案，R-M14-5 同类程序；不做自动导入：账号由 bootstrap 超管显式
 /// 重建）。`[auth.ldap]` 在场 = M50 合法新形态，本检查放行（合法性归
-/// [`validate_ldap`] 六条）。
+/// [`validate_ldap`] 六条）；M73 起 `[auth.oauth]` 单配（ldap 缺席）同为
+/// 合法形态（T1 接线点 1——合法性归 [`oauth::validate_oauth`]）——仅
+/// 两子段皆缺（真空段）保持 M15 报错路径不动。
 fn reject_removed_auth_section(cfg: &ServeConfig) -> anyhow::Result<()> {
-    if cfg.auth.as_ref().is_some_and(|a| a.ldap.is_none()) {
+    if cfg
+        .auth
+        .as_ref()
+        .is_some_and(|a| a.ldap.is_none() && a.oauth.is_none())
+    {
         anyhow::bail!(
             "[auth] 配置段已移除（M15）：用户账号迁入数据库 users 表，由管理员统一创建\
              与分配权限。请先以 [server] auth_token 的 bootstrap 超管登录，经 \
@@ -1327,12 +1386,16 @@ fn reject_removed_auth_section(cfg: &ServeConfig) -> anyhow::Result<()> {
 /// M15 身份源装配（`run()` 启动消费）：`[server] auth_token` = bootstrap
 /// 超管（[`auth::SUPER_USER`]，常量时间比较照旧——R-M15-2）+ users 表
 /// DB 身份源（sha256 等值查）——
-/// - `[auth]` 段出现而无 ldap 子段（空段）→ **启动明确报错**
-///   （[`reject_removed_auth_section`]，R-M15-3；含迁移指引，不做自动
-///   导入）；旧 tokens/admins 等键 TOML 解析层即拒（M50，R-M50-I1）；
+/// - `[auth]` 段出现而 ldap/oauth 两子段皆缺（真空段）→ **启动明确
+///   报错**（[`reject_removed_auth_section`]，R-M15-3；含迁移指引，
+///   不做自动导入）；旧 tokens/admins 等键 TOML 解析层即拒（M50，
+///   R-M50-I1）；M73 起单配 `[auth.oauth]` 是合法形态，放行；
 /// - `[auth.ldap]` 在场 → [`validate_ldap`] 六条启动校验（挂
 ///   `effective_auth_token` 先例旁——配置错误不得静默；认证逻辑后续
 ///   task 接线，本面只收配置）；
+/// - `[auth.oauth]` 在场 → [`oauth::validate_oauth`] 启动校验（M73
+///   Task 2，同位挂）+ **鉴权须开启**（oauth 授权流以登录态为前提，
+///   鉴权关闭即报错——配置错误不得静默）；
 /// - `auth_token = None` → `None`（鉴权关闭，现状兼容——无鉴权模式零漂移）；
 /// - `auth_token = Some(非空)` → DB 双源形态；同 token 双源撞值（bootstrap
 ///   token 的 sha256 与某用户 token_hash 相同）→ **启动不炸**：warn 一行，
@@ -1347,9 +1410,26 @@ async fn effective_auth_identities(
     if let Some(ldap) = cfg.auth.as_ref().and_then(|a| a.ldap.as_ref()) {
         validate_ldap(ldap).map_err(anyhow::Error::msg)?;
     }
+    // M73 Task 2：[auth.oauth] 启动校验（validate_ldap 同位挂——
+    // signing_key ≥32 字节 / token_ttl_secs ≥60，Err 即启动失败）
+    if let Some(oauth) = cfg.auth.as_ref().and_then(|a| a.oauth.as_ref()) {
+        oauth::validate_oauth(oauth)?;
+    }
     // M8 半边原样复用：空串/字符集校验与单 token 能力日志行
     let bootstrap = effective_auth_token(cfg)?;
     if bootstrap.is_none() {
+        // M73 Task 2：oauth 在场却鉴权关闭——authorize 的登录态判别
+        // 无从谈起（无 bootstrap token = 无身份表，`/login` 面也不在），
+        // 明确报错不静默（配置错误不得静默铁则）
+        if cfg.auth.as_ref().is_some_and(|a| a.oauth.is_some()) {
+            anyhow::bail!(
+                "[auth.oauth] 需要鉴权开启：OAuth 授权流以登录态为前提\
+                 （authorize 判登录 → 同意页发码）。请配置 [server] auth_token\
+                 （bootstrap 超管，openssl rand -hex 32；LDAP 表单登录〔[auth.ldap]〕\
+                 同样以该 token 在场为前提——可搭配使用供普通用户登录）后\
+                 重启；不需要 OAuth 请删除 [auth.oauth] 段"
+            );
+        }
         return Ok(None);
     }
     let bootstrap = bootstrap.expect("上方已判 None 分支返回");
@@ -2008,6 +2088,31 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
         );
         Arc::new(rate_limit::RateLimiter::new(cfg.server.rate_limit_per_min))
     });
+    // M73 Task 2：[auth.oauth] 在场 → OAuthState 运行态挂 AppState（端点
+    // 组装在 build_router_with_identities 按 oauth 在场性并入）。身份表
+    // 经 clone 后 Arc 化共享：AuthIdentities 是浅 Clone（store/Lingtai
+    // 与 bootstrap 表随 clone 共享），authorize 的登录态判别与 auth_mw
+    // 挂载实例行为等价；此处取终态（with_ldap_login/with_cookie_secure
+    // 之后的 shaping 全量同源）。鉴权关闭 + oauth 在场的组合已在
+    // effective_auth_identities 明确报错——这里 identities 必在场。
+    let oauth_state = cfg
+        .auth
+        .as_ref()
+        .and_then(|a| a.oauth.as_ref())
+        .map(|oauth_cfg| {
+            tracing::info!(
+                token_ttl_secs = oauth_cfg.token_ttl_secs,
+                "oauth AS enabled (M73): well-known x2 + /oauth/register + /oauth/authorize + /oauth/token mounted"
+            );
+            Arc::new(oauth::OAuthState::new(
+                oauth_cfg.clone(),
+                Arc::new(
+                    identities
+                        .clone()
+                        .expect("鉴权关闭 + oauth 在场已在装配序报错"),
+                ),
+            ))
+        });
     let state = AppState {
         lt,
         governance,
@@ -2019,6 +2124,7 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
         ldap: ldap_cfg,
         ldap_verifier,
         rate_limiter,
+        oauth: oauth_state,
     };
     // M49(spec §1)：三调度器归调度器持有者(all/worker)；api 副本零后台
     // 任务(真·无状态,dream/ingest/backup 全收口 worker)
@@ -3518,6 +3624,7 @@ mod tests {
                 ldap: None,
                 ldap_verifier: None,
                 rate_limiter: None,
+                oauth: None,
             });
             let resp = app
                 .oneshot(
@@ -3621,7 +3728,10 @@ mod tests {
         let cfg = parse_cfg("[auth]\n");
         assert_eq!(
             cfg.auth,
-            Some(AuthSection { ldap: None }),
+            Some(AuthSection {
+                ldap: None,
+                oauth: None
+            }),
             "空段 = 段出现（ldap 未配 → M15 路径）"
         );
         // 旧形态：未知键 TOML 解析层即拒（R-M50-I1 窄结构）
@@ -3647,7 +3757,10 @@ mod tests {
             reject_removed_auth_section(&cfg).is_ok(),
             "段缺失 = 现状兼容"
         );
-        cfg.auth = Some(AuthSection { ldap: None });
+        cfg.auth = Some(AuthSection {
+            ldap: None,
+            oauth: None,
+        });
         let msg = format!("{:#}", reject_removed_auth_section(&cfg).unwrap_err());
         for kw in [
             "[auth]",
@@ -3662,6 +3775,7 @@ mod tests {
         // [auth.ldap] 在场 → M15 检查放行（ldap 合法性归 validate_ldap）
         cfg.auth = Some(AuthSection {
             ldap: Some(LdapCfg::default()),
+            oauth: None,
         });
         assert!(
             reject_removed_auth_section(&cfg).is_ok(),

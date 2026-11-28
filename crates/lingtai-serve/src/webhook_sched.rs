@@ -373,10 +373,12 @@ fn new_delivery_id() -> String {
     ulid::Ulid::from(candidate).to_string().to_lowercase()
 }
 
-/// HMAC-SHA256（R-M64-6 手写：ipad/opad 两轮 SHA-256，块长 64——SHA-2
-/// 家族标准构造；RFC 4231 测试向量锁定。不引 hmac crate 沿 R-M8-2
-/// 「手写不引依赖」精神）。
-pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+/// HMAC-SHA256 字节核心（R-M64-6 手写：ipad/opad 两轮 SHA-256，块长
+/// 64——SHA-2 家族标准构造；RFC 4231 测试向量双测试锁定。不引 hmac
+/// crate 沿 R-M8-2「手写不引依赖」精神。M73 T1 从 hex 版提取字节核心
+/// ——JWT HS256 签名需要字节输出；构造零改动，hex 壳与字节核心同源
+/// 单一构造权威）。
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     // 密钥长于块（64B）先压缩；短于块右填零
     let key_block: [u8; 64] = if key.len() > 64 {
         let digested = sha2::Sha256::digest(key);
@@ -401,12 +403,19 @@ pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
     let mut outer = sha2::Sha256::new();
     outer.update(opad);
     outer.update(inner_digest);
-    let out = outer.finalize();
-    out.iter().fold(String::with_capacity(64), |mut s, b| {
-        use std::fmt::Write as _;
-        let _ = write!(s, "{b:02x}");
-        s
-    })
+    outer.finalize().into()
+}
+
+/// HMAC-SHA256 hex 壳（R-M64-6 手写原语；M73 T1 起调字节核心格式化——
+/// 单一构造权威，webhook 签名比较面沿用小写 hex 形态不变）。
+pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    hmac_sha256(key, message)
+        .iter()
+        .fold(String::with_capacity(64), |mut s, b| {
+            use std::fmt::Write as _;
+            let _ = write!(s, "{b:02x}");
+            s
+        })
 }
 
 #[cfg(test)]
@@ -419,6 +428,21 @@ mod tests {
         assert_eq!(
             hmac_sha256_hex(&[0x0b; 20], b"Hi There"),
             "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+    }
+
+    /// RFC 4231 Test Case 1 字节形态（M73 T1）：字节核心 `hmac_sha256`
+    /// 输出与 hex 向量逐字节一致——JWT 签名消费字节输出，此测试锁
+    /// 「字节核心与 hex 壳同源」。
+    #[test]
+    fn hmac_sha256_rfc4231_tc1_bytes() {
+        assert_eq!(
+            hmac_sha256(&[0x0b; 20], b"Hi There"),
+            [
+                0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b,
+                0xf1, 0x2b, 0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9, 0x37, 0x6c,
+                0x2e, 0x32, 0xcf, 0xf7,
+            ]
         );
     }
 

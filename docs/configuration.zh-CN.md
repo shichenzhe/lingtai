@@ -19,8 +19,9 @@
 | `server.cookie_secure` | false | 登录 cookie Secure 标记（M54 SEC-3）：`true` 时登录 cookie（`?token=` 换发与 `/login` 表单两流）追加 `Secure`——HTTPS（TLS 终结/反代）部署用；纯 HTTP 勿开（浏览器拒收 Secure cookie，登录失效）。见 [docs/deployment.md](deployment.md) §5 |
 | `server.rate_limit_per_min` | 0（关） | per-user 限流（M68）：**60s 固定窗内每 token 指纹**的最大请求数（键 = sha256(token) 前 16 hex；提取与鉴权三通道 Bearer / X-Lingtai-Token / cookie 同源，不查身份表；不豁免超管）。一层中间件覆盖 `/api/*` + `/mcp`（HTTP 层 429 传输防护——MCP wire 零变化）。超限 → `429` + `Retry-After: <窗剩余秒>` + `X-RateLimit-Limit`/`X-RateLimit-Remaining: 0`；启用期间每个被计数的响应恒挂 Limit/Remaining 两头。**0 = 关——不挂中间件、零头、零行为漂移**；无 token 请求恒透传（无键不计数不挂头）。hooks/watch 轮询形态推荐 ≥ 300/min |
 | `[auth]`（tokens/admins 等旧键） | — | **已移除（M15）**：TOML **解析层**即拒、报错指名键；账号走 users 表 |
-| `[auth]` 空段（无 ldap 子键） | — | **已移除（M15）**：唯一能走到启动检查的形态——启动报错附迁移指引 |
+| `[auth]` 空段（ldap/oauth 两子键皆缺） | — | **已移除（M15）**：唯一能走到启动检查的形态——启动报错附迁移指引 |
 | `[auth.ldap]` | 段缺失 = 关（零漂移） | **LDAP 身份源（M50）**——键表见下；绑定形态二选一 |
+| `[auth.oauth]` | 段缺失 = 关（零漂移） | **OAuth 授权层（M73）**——远程托管 MCP 的内置轻量 AS；见下 1b 小节 |
 
 最小定制示例（完整注释字典见冻结的 `config.example.toml`——该文件零生效键）：
 
@@ -33,7 +34,7 @@ bind = "0.0.0.0:8420"
 
 ### 1a. LDAP 身份源（[auth.ldap]，M50）
 
-整段可选——段缺失 = LDAP 登录能力关闭、既有行为逐字节不变（零漂移：`/api/auth/login` 恒 404；`/login` 保持提示页，POST 无凭证落既有 401、带有效凭证 404）。`[auth]` 段内仅 `ldap` 子键合法（其余键 TOML 解析层即拒）。示例文件整段保持注释形态（零生效键铁则）。绑定形态二选一：**直绑**（只配 `dn_template`）或**搜索**（`user_base`+`user_filter` 必备，服务账号可选）。
+整段可选——段缺失 = LDAP 登录能力关闭、既有行为逐字节不变（零漂移：`/api/auth/login` 恒 404；`/login` 保持提示页，POST 无凭证落既有 401、带有效凭证 404）。`[auth]` 段内仅 `ldap` 与 `oauth` 两个子键合法（其余键 TOML 解析层即拒）。示例文件整段保持注释形态（零生效键铁则）。绑定形态二选一：**直绑**（只配 `dn_template`）或**搜索**（`user_base`+`user_filter` 必备，服务账号可选）。
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
@@ -58,6 +59,26 @@ bind = "0.0.0.0:8420"
 LDAP 登录行为（管道/JIT/多 token）见 [docs/architecture.md](architecture.md) §5；登录三面见 [docs/api.md](api.md)。
 
 **token TTL（M54 SEC-1）——按次登录可选，无全局缺省**：`POST /api/auth/login` 带 additive body 键 `expires_in_secs`（u64；0/缺省 = 永久），CLI 以 `lingtai login --ttl-secs <N>` 透传；取值服务端钳 60..31_536_000（1 分钟..365 天），不回 400。签出 token 的到期落 `user_tokens.expires_at`（迁移 v17），认证时强制——过期 token 与未知 token 同答 401；JIT 建号首枚同样尊重 TTL（带请求的到期）。watch 守护进程这类长寿命凭证缺省恒永久——**刻意不做全局 TTL 缺省**，避免自动过期它们（spec 裁定 R-M54-2）；管理动作 `reset-token` 恒发永久 token（重置 = 重新开始）。
+
+### 1b. OAuth 授权层（[auth.oauth]，M73）
+
+整段可选——段缺失 = 全部 OAuth 端点不挂载（404）、JWT 凭证通道不激活，既有行为逐字节不变（**零漂移**；五条路由与通道语义见 [docs/api.md](api.md) §1）。**启用前提**：`[server] auth_token` 必须在场——OAuth 没有身份面即是死路（authorize 流以登录态为前提），故鉴权关闭 + 本段在场**启动报错**（错误文案附指引）。示例文件整段保持注释形态（零生效键铁则）。
+
+| 节.键 | 缺省 | 说明 |
+|---|---|---|
+| `auth.oauth.signing_key` | `""`（空串） | JWT HS256 签发密钥——**事实必填**：不足 32 字节启动报错（RFC 7518 对 HS256 的密钥强度下限）；用 `openssl rand -base64 48` 生成 |
+| `auth.oauth.token_ttl_secs` | 3600 | access token 有效期秒（60 分钟）；低于 60 启动报错（过短 TTL 令客户端拿到 token 即过期） |
+
+最小启用配置（远程托管 MCP 配方——见 [docs/deployment.md](deployment.md) §7；建议另配 LDAP 表单登录供普通用户走浏览器流）：
+
+```toml
+[server]
+auth_token = "<openssl rand -hex 32>"   # 前提：鉴权须开启
+
+[auth.oauth]
+signing_key = "<openssl rand -base64 48>" # 强制 ≥32 字节
+token_ttl_secs = 3600                   # 可选（本即缺省值）
+```
 
 ## 2. 存储（[storage] / [storage.postgres] / [storage.graph]）
 

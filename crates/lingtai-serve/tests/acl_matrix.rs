@@ -95,6 +95,7 @@ async fn seeded_state(dir: &Path) -> AppState {
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,
+        oauth: None,
     }
 }
 
@@ -985,6 +986,7 @@ async fn matrix_m48_private_tightening_and_row_override() {
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,
+        oauth: None,
     };
     let app2 = build_router(state);
     let resp = req(&app2, "GET", "/api/memories?limit=100", &[], "").await;
@@ -1384,6 +1386,7 @@ async fn actor_header_still_effective_in_no_auth_mode() {
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,
+        oauth: None,
     });
 
     // 带头 → 头生效；无头 → 既有缺省 human:anonymous；upsert → watch；
