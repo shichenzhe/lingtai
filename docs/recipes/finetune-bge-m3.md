@@ -1,0 +1,46 @@
+# bge-m3 领域微调配方（GAP-9 终章 · M76 数据管线消费方）
+
+灵台侧只产出训练数据与验收回环；训练本体用任意外部栈（本配方以 FlagEmbedding 为例）。
+
+## 1. 生成训练数据
+
+```bash
+# serve 在跑且已配 [llm.chat]（查询生成用）
+export LINGTAI_FINETUNE_CHAT_TOML='[llm.chat]
+base_url = "http://127.0.0.1:8002/v1"
+model = "Qwen3.6-35B-A3B-4bit"
+api_key = "..."
+enable_thinking = false
+'
+lingtai gen --target finetune-data --out train.jsonl --per-memory 2 --negatives 7
+```
+
+产出 FlagEmbedding 官方格式：每行 `{"query", "positive", "negatives": [...]}`——
+positive/negatives 均为 title+body passage；negatives 由检索 top-K 去 gold 挖掘
+（hard negative）。LLM 生成/检索失败逐条 warn 跳过（不阻断整轮）。
+
+## 2. 训练（外部，FlagEmbedding 例）
+
+```bash
+pip install -U FlagEmbedding
+torchrun --nproc_per_node 1 -m FlagEmbedding.finetune.embedder.encoder.only.base   --model_name_or_path BAAI/bge-m3   --data_path train.jsonl   --output_dir bge-m3-ft   --learning_rate 2e-5   --num_train_epochs 2   --query_max_len 64 --passage_max_len 512   --negatives_cross_device False --pooling_method cls --trusted_remote_code
+```
+
+（GPU 面参数按硬件调整；mac 本机可考虑 MLX 社区配方，效果自担。）
+
+## 3. 验收回环（不达标不切生产）
+
+```bash
+# 微调权重上推理端点（如 omlx/TEI/vllm，OpenAI 兼容 /v1/embeddings）
+# 用 lingtai eval 对照（devqa-v4 数据集，同 judge 同 chat）：
+# 基线 A′ bge-m3 = R@5/R@20/MRR/QA 0.9312/0.9702/0.8388/0.8394
+lingtai eval --dataset-file ~/work/lingtai-eval-assets/devqa-v4.json \
+  --data-dir /tmp/ft-arm --embedding-url <微调端点> --embedding-model <名> \
+  --k 5,20 --qa-judge --json
+```
+
+## 4. 切生产（达标后）
+
+1. serve 配置 `[llm.embedding]` 指向微调端点（model 名换微调名，dims 仍 1024）；
+2. 存量库重嵌入：`lingtai embed --batch 32`（幂等回填）；
+3. 复跑一轮 eval 确认线上形态读数。

@@ -72,6 +72,9 @@ pub fn execute(
     project: Option<String>,
     machine: Option<String>,
     agent: Option<String>,
+    per_memory: Option<usize>,
+    negatives: Option<usize>,
+    limit: Option<usize>,
     settings_path: Option<&Path>,
 ) -> Result<()> {
     let client = resolve_client(settings_path)?;
@@ -88,7 +91,21 @@ pub fn execute(
         agent.as_deref(),
         &base,
         auth.as_deref(),
+        &FinetuneOpts {
+            per_memory: per_memory.unwrap_or(2),
+            negatives: negatives.unwrap_or(7),
+            limit,
+        },
     ))
+}
+
+/// finetune-data 生成参数（M76 R-M76-1：CLI 旗标在 execute 层归一默认值；
+/// 尾参 additive——测试面块尾一行即可）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FinetuneOpts {
+    pub per_memory: usize,
+    pub negatives: usize,
+    pub limit: Option<usize>,
 }
 
 /// T-B4（T8-M1）：语义/流程两类列表是否命中 LIST_LIMIT 上限 → 截断警告
@@ -125,6 +142,7 @@ pub(crate) async fn run(
     agent: Option<&str>,
     base: &reqwest::Url,
     auth: Option<&str>,
+    finetune: &FinetuneOpts,
 ) -> Result<()> {
     // 空白 scope 视为省略（跨全部 scope）——绝不把空串发给端点（400 语义）
     let scope = scope.map(str::trim).filter(|s| !s.is_empty());
@@ -211,6 +229,30 @@ pub(crate) async fn run(
                 scope.unwrap_or("all scopes")
             );
         }
+        GenTarget::FinetuneData => {
+            // R-M76-3：LLM 配置经 LINGTAI_FINETUNE_CHAT_TOML 注入（客户端
+            // 配置无 LLM 面；LINGTAI_EVAL_EXTRA_TOML 同款先例）
+            let chat_toml = std::env::var("LINGTAI_FINETUNE_CHAT_TOML").map_err(|_| {
+                anyhow::anyhow!(
+                    "需设 LINGTAI_FINETUNE_CHAT_TOML（[llm.chat] 段 TOML，\
+                     例：base_url/model/api_key/enable_thinking）——\
+                     客户端配置无 LLM 段，查询生成须显式给 chat 端点"
+                )
+            })?;
+            let chat_cfg: lingtai_core::llm::ChatCfg = toml::from_str(&chat_toml)
+                .context("LINGTAI_FINETUNE_CHAT_TOML 解析失败（须 [llm.chat] 段）")?;
+            let chat = lingtai_core::llm::ChatClient::new(&chat_cfg)?;
+            let mut memories = semantic;
+            memories.extend(procedural);
+            let path = out.unwrap_or_else(|| PathBuf::from("finetune-data.jsonl"));
+            let n = gen_finetune_data(&http, base, &chat, &memories, finetune, &path).await?;
+            println!(
+                "已生成 {}（{} 行训练对，{} 条 active 记忆）",
+                path.display(),
+                n,
+                memories.len()
+            );
+        }
         GenTarget::SkillMd => {
             // skill-md 只消费 procedural（semantic 是「是什么」不是「怎么做」，
             // 不入 skill 面——spec R-M55-1）；拉取已在前（fetch_active 复用）
@@ -229,6 +271,110 @@ pub(crate) async fn run(
         }
     }
     Ok(())
+}
+
+/// finetune-data 生成本体（M76 R-M76-2）：逐记忆 LLM 生成 N 查询 → 每查询
+/// 检索取 hard negatives（去 gold 前 K）→ FlagEmbedding JSONL 落盘。
+/// 返回写入行数。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn gen_finetune_data(
+    http: &reqwest::Client,
+    base: &reqwest::Url,
+    chat: &lingtai_core::llm::ChatClient,
+    memories: &[MemoryDto],
+    opts: &FinetuneOpts,
+    out: &Path,
+) -> Result<usize> {
+    let take = opts.limit.unwrap_or(usize::MAX);
+    let mut lines = Vec::new();
+    let mut skipped_llm = 0usize;
+    let mut skipped_search = 0usize;
+    let total = memories.len().min(take);
+    for (idx, m) in memories.iter().take(take).enumerate() {
+        let passage = passage_of(m);
+        let system = "你是检索查询生成器：为给定的记忆正文生成真实用户视角的中文检索查询。\
+            只输出一个 JSON 字符串数组（不要任何解释文字），每个元素是一条查询。";
+        let user = format!(
+            "为以下记忆生成 {} 条不同的检索查询：\n\n{}",
+            opts.per_memory, passage
+        );
+        let resp = match chat.complete(system, &user, 512).await {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("提示：记忆 {} 查询生成失败（{e:#}），跳过", m.id);
+                skipped_llm += 1;
+                continue;
+            }
+        };
+        let queries: Vec<String> = match serde_json::from_str(&resp) {
+            Ok(q) => q,
+            Err(e) => {
+                eprintln!("提示：记忆 {} 生成结果非 JSON 数组（{e}），跳过", m.id);
+                skipped_llm += 1;
+                continue;
+            }
+        };
+        for q in queries.into_iter().take(opts.per_memory) {
+            let hits = match search_hits(http, base, &q).await {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("提示：查询 {:?} 检索失败（{e:#}），跳过", q);
+                    skipped_search += 1;
+                    continue;
+                }
+            };
+            let negatives: Vec<String> = hits
+                .iter()
+                .filter(|h| h.id != m.id)
+                .take(opts.negatives)
+                .map(passage_of)
+                .collect();
+            lines.push(
+                serde_json::json!({"query": q, "positive": passage, "negatives": negatives})
+                    .to_string(),
+            );
+        }
+        eprintln!("finetune-data：{}/{} 记忆已处理", idx + 1, total);
+    }
+    let body = lines.join("\n");
+    std::fs::write(out, &body).with_context(|| format!("写 {} 失败", out.display()))?;
+    if skipped_llm + skipped_search > 0 {
+        eprintln!(
+            "提示：跳过 LLM 失败 {} 条 / 检索失败 {} 条",
+            skipped_llm, skipped_search
+        );
+    }
+    Ok(lines.len())
+}
+
+/// 记忆 → passage（title 与 body 换行拼接；positive 与 negatives 同口径）。
+fn passage_of(m: &MemoryDto) -> String {
+    match &m.title {
+        Some(t) => format!("{t}\n{}", m.body),
+        None => m.body.clone(),
+    }
+}
+
+/// `GET /api/search?q=` → 命中 Dto 列表（负例挖掘的检索面）。
+async fn search_hits(
+    http: &reqwest::Client,
+    base: &reqwest::Url,
+    q: &str,
+) -> Result<Vec<MemoryDto>> {
+    let mut url = base.join("/api/search").context("join /api/search")?;
+    url.query_pairs_mut().append_pair("q", q);
+    let resp = http.get(url).send().await.context("GET /api/search")?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!("GET /api/search failed: {status}: {body}");
+    }
+    #[derive(serde::Deserialize)]
+    struct SearchBody {
+        hits: Vec<MemoryDto>,
+    }
+    let b: SearchBody = resp.json().await.context("decode /api/search response")?;
+    Ok(b.hits)
 }
 
 /// `GET /api/memories?type=<t>&status=active[&scope=<s>]&limit=200` → Dto 列表。
@@ -1023,6 +1169,11 @@ mod tests {
             None,
             &base,
             None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
         )
         .await
         .unwrap();
@@ -1083,6 +1234,11 @@ mod tests {
             None,
             &base,
             None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
         )
         .await
         .unwrap();
@@ -1138,6 +1294,11 @@ mod tests {
             None,
             &base,
             None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
         )
         .await
         .unwrap();
@@ -1174,6 +1335,11 @@ mod tests {
             None,
             &base,
             None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
         )
         .await
         .unwrap();
@@ -1198,6 +1364,11 @@ mod tests {
             None,
             &base,
             None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
         )
         .await
         .unwrap();
@@ -1219,6 +1390,120 @@ mod tests {
             sources: vec![],
             modified_at: "2026-11-15T00:00:00Z".into(),
         }
+    }
+
+    /// M76：finetune-data 全链（LLM 生成 + 检索取负例 + gold 剔除 + JSONL）。
+    #[tokio::test]
+    async fn finetune_data_generates_jsonl_with_hard_negatives() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let m1 = dto("01AAAAAAAAAAAAAAAAAAAAAAAA", Some("语义甲"), "甲正文");
+        let m2 = dto("01BBBBBBBBBBBBBBBBBBBBBBBB", None, "流程乙正文");
+        let m3 = dto("01CCCCCCCCCCCCCCCCCCCCCCCC", Some("干扰丙"), "丙干扰正文");
+
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/memories"))
+            .and(query_param("type", "semantic"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([&m1])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/memories"))
+            .and(query_param("type", "procedural"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([&m2])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/search"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"hits": [&m1, &m3, &m2]})),
+            )
+            .mount(&server)
+            .await;
+        let base = reqwest::Url::parse(&server.uri()).unwrap();
+
+        let llm = wiremock::MockServer::start().await;
+        use wiremock::matchers::body_string_contains;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_string_contains("甲正文"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"choices": [{"message": {"content": "[\"甲的查询一\", \"甲的查询二\"]"}}]}),
+            ))
+            .mount(&llm)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_string_contains("流程乙正文"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"choices": [{"message": {"content": "[\"乙的查询一\", \"乙的查询二\"]"}}]}),
+            ))
+            .mount(&llm)
+            .await;
+        let chat = lingtai_core::llm::ChatClient::new(&lingtai_core::llm::ChatCfg {
+            base_url: llm.uri(),
+            model: "mock".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let out = tempfile::tempdir().unwrap();
+        let path = out.path().join("train.jsonl");
+        let http = lingtai_core::http::lingtai_client().build().unwrap();
+        let n = gen_finetune_data(
+            &http,
+            &base,
+            &chat,
+            &[m1.clone(), m2.clone()],
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
+            &path,
+        )
+        .await
+        .unwrap();
+        assert_eq!(n, 4, "2 记忆 × 2 查询 = 4 行");
+
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 4);
+        // 每行：自己的 gold 不在 negatives（行按查询主体区分），丙干扰在
+        let gold_free: Vec<(&str, &str)> = vec![
+            ("甲", "甲正文"), // m1 的行：m1 剔除，m2 合法可入
+            ("乙", "乙正文"), // m2 的行：m2 剔除，m1 合法可入
+        ];
+        for v in &lines {
+            let q = v["query"].as_str().unwrap();
+            let negs: Vec<&str> = v["negatives"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_str().unwrap())
+                .collect();
+            let (_, gold_body) = gold_free
+                .iter()
+                .find(|(k, _)| q.contains(k))
+                .expect("查询主体可判");
+            assert!(
+                !negs.iter().any(|n| n.contains(gold_body)),
+                "gold（{gold_body}）不在 negatives：{q}"
+            );
+            assert!(
+                negs.iter().any(|n| n.contains("丙干扰正文")),
+                "干扰项作 hard negative：{q}"
+            );
+        }
+        assert!(lines[0]["positive"].as_str().unwrap().contains("语义甲"));
+        assert!(lines[0]["positive"].as_str().unwrap().contains("甲正文"));
     }
 
     /// scope 可控的 dto 变体（M32 项目分组测试用——其余字段同 [`dto`]）。
@@ -1531,6 +1816,11 @@ mod tests {
             None,
             &base,
             None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
         )
         .await
         .unwrap();
@@ -1581,6 +1871,11 @@ mod tests {
             None,
             &base,
             None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
         )
         .await
         .unwrap();
@@ -1799,6 +2094,11 @@ mod tests {
             None,
             &base,
             None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
         )
         .await
         .unwrap();
@@ -1824,6 +2124,11 @@ mod tests {
             None,
             &base,
             None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
         )
         .await
         .unwrap();
@@ -1875,6 +2180,11 @@ mod tests {
             None,
             &base,
             None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
         )
         .await
         .unwrap();
@@ -1901,6 +2211,11 @@ mod tests {
             None,
             &base_off,
             None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
         )
         .await
         .unwrap();
@@ -1927,6 +2242,11 @@ mod tests {
             None,
             &base,
             None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
         )
         .await
         .unwrap();
@@ -2175,6 +2495,11 @@ mod tests {
             None,
             &base,
             None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
         )
         .await
         .unwrap();
@@ -2208,6 +2533,11 @@ mod tests {
             None,
             &base,
             None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
         )
         .await
         .unwrap();
@@ -2230,6 +2560,11 @@ mod tests {
             None,
             &base,
             None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
         )
         .await
         .unwrap();
@@ -2253,6 +2588,11 @@ mod tests {
             Some("codex"),
             &base,
             None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
         )
         .await
         .unwrap();
@@ -2275,6 +2615,11 @@ mod tests {
             Some("codex"),
             &base,
             None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
         )
         .await
         .unwrap();
@@ -2319,6 +2664,11 @@ mod tests {
             None,
             &base,
             None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
         )
         .await
         .unwrap();
@@ -2535,6 +2885,11 @@ mod tests {
             None,
             &base,
             None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
         )
         .await
         .unwrap();
@@ -2618,6 +2973,11 @@ mod tests {
             None,
             &base,
             None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
         )
         .await
         .unwrap();
@@ -2668,6 +3028,11 @@ mod tests {
             None,
             &base,
             None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
         )
         .await
         .unwrap();
@@ -2706,6 +3071,11 @@ mod tests {
             None,
             &base,
             None,
+            &FinetuneOpts {
+                per_memory: 2,
+                negatives: 7,
+                limit: None,
+            },
         )
         .await
         .unwrap();

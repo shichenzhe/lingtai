@@ -139,7 +139,7 @@ stdio（DirectBackend 进程内直调 core）与 http（RestBackend→REST，被
 | `get <ID>` | 按 ULID 读单条记忆，打印 JSON；未命中退出码 1 |
 | `index` | 打印 scope 索引视图（MEMORY.md 列表文本；`--scope` 缺省 `personal:default`、`--max-lines` 缺省 200） |
 | `export` | Markdown 逃生舱：直连数据目录导出、不走 REST（sqlite 专属——PG 逃生舱 = pg_dump；`--with-transcripts` 追加 T0 原文；`--owner <u>`（M56）过滤为该用户的 `personal:<u>` 全 status 记忆 + owner=u transcripts——与 REST 导出端点同款投影 DAO，`GET /api/users/{u}/export` 的本地直读对齐面） |
-| `gen` | 生成物：`--target agents-md \| cursor-rules \| skill-md` 必填（语义见 [docs/architecture.md](architecture.md) 生成物节）；`--out` 覆盖各 target 缺省输出路径（agents-md `./AGENTS.md` / cursor-rules `./.cursor/rules/` / skill-md `./.claude/skills`）；`--project` / `--machine` / `--agent` 注入路由 |
+| `gen` | 生成物：`--target agents-md \| cursor-rules \| skill-md \| finetune-data` 必填（语义见 [docs/architecture.md](architecture.md) 生成物节）；`--out` 覆盖各 target 缺省输出路径（agents-md `./AGENTS.md` / cursor-rules `./.cursor/rules/` / skill-md `./.claude/skills` / finetune-data `./finetune-data.jsonl`）；`--project` / `--machine` / `--agent` 注入路由；**finetune-data**（M76 GAP-9 终章）：active 记忆 → LLM 生成查询（`--per-memory` 缺省 2）+ 检索取 hard negatives（`--negatives` 缺省 7，`--limit` 限记忆数），FlagEmbedding JSONL；LLM 配置经 `LINGTAI_FINETUNE_CHAT_TOML`（[llm.chat] 段）——训练与验收回环见 [docs/recipes/finetune-bge-m3.md](recipes/finetune-bge-m3.md) |
 | `config` | 客户端配置管理：`init` 建骨架 / `show` 查看 / `set <KEY> <VALUE>`（auth_token 展示尾 4 位脱敏） |
 | `doctor` | 连通性自检：REST /api/index + MCP /mcp initialize 握手，任一失败退出码 1 |
 | `embed` | 向量回填（REST 调 `POST /api/admin/embed-backfill`，服务端持有 embedder；幂等；`--batch` 缺省 32） |

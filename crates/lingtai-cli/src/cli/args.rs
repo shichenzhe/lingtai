@@ -136,6 +136,15 @@ pub enum Command {
         /// to_agent
         #[arg(long)]
         agent: Option<String>,
+        /// 每条记忆生成的查询数（M76；仅 finetune-data 生效，缺省 2）
+        #[arg(long)]
+        per_memory: Option<usize>,
+        /// 每查询 hard negative 数上限（M76；仅 finetune-data 生效，缺省 7）
+        #[arg(long)]
+        negatives: Option<usize>,
+        /// 记忆条数上限（M76；仅 finetune-data 生效，缺省不限）
+        #[arg(long)]
+        limit: Option<usize>,
     },
     /// 客户端配置管理（写 ~/.lingtai/config.toml 的 [client] section）
     Config {
@@ -372,6 +381,10 @@ pub enum GenTarget {
     /// M55——agentskills.io 开放标准，Claude Code 等客户端直接装载）
     #[value(name = "skill-md")]
     SkillMd,
+    /// 微调数据集 JSONL（每条 active 记忆 LLM 生成 N 查询 + 检索取 hard
+    /// negatives，FlagEmbedding 格式；M76 GAP-9 终章数据管线）
+    #[value(name = "finetune-data")]
+    FinetuneData,
 }
 
 /// install/uninstall 的目标客户端（flag 值是对外契约）。
@@ -530,6 +543,9 @@ mod tests {
                 project,
                 machine,
                 agent,
+                per_memory: _,
+                negatives: _,
+                limit: _,
             } => {
                 assert!(matches!(target, GenTarget::CursorRules));
                 assert_eq!(out, Some(PathBuf::from("/tmp/rules")));
