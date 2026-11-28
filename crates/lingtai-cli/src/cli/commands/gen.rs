@@ -259,7 +259,7 @@ pub(crate) async fn run(
             memories.extend(procedural);
             let path = out.unwrap_or_else(|| PathBuf::from("finetune-data.jsonl"));
             let n = gen_finetune_data(&http, base, &chat, &memories, finetune, &path).await?;
-            let used = finetune.limit.unwrap_or(memories.len());
+            let used = memories.len().min(finetune.limit.unwrap_or(usize::MAX));
             println!(
                 "已生成 {}（{} 行训练对，{} 条 active 记忆{}）",
                 path.display(),
@@ -381,9 +381,16 @@ pub(crate) async fn gen_finetune_data(
                 .take(opts.negatives)
                 .map(passage_of)
                 .collect();
+            // FlagEmbedding 官方 AbsDataset 契约（终审 Critical 勘误：早前
+            // positive/negatives 键名是 sentence-transformers 俗称，官方加载
+            // 器断言 pos: List[str] 直取 neg——照官方契约出数）
             lines.push(
-                serde_json::json!({"query": q, "positive": passage, "negatives": negatives})
-                    .to_string(),
+                serde_json::json!({
+                    "query": q,
+                    "pos": [passage],
+                    "neg": negatives,
+                })
+                .to_string(),
             );
         }
         eprintln!("finetune-data：{}/{} 记忆已处理", idx + 1, total);
@@ -1558,7 +1565,7 @@ mod tests {
         ];
         for v in &lines {
             let q = v["query"].as_str().unwrap();
-            let negs: Vec<&str> = v["negatives"]
+            let negs: Vec<&str> = v["neg"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -1577,8 +1584,12 @@ mod tests {
                 "干扰项作 hard negative：{q}"
             );
         }
-        assert!(lines[0]["positive"].as_str().unwrap().contains("语义甲"));
-        assert!(lines[0]["positive"].as_str().unwrap().contains("甲正文"));
+        // FlagEmbedding 官方 AbsDataset 契约（终审 Critical 勘误）：pos 是
+        // List[str]（单 passage 单元素数组），neg 同
+        let pos0 = lines[0]["pos"].as_array().unwrap();
+        assert_eq!(pos0.len(), 1);
+        assert!(pos0[0].as_str().unwrap().contains("语义甲"));
+        assert!(pos0[0].as_str().unwrap().contains("甲正文"));
     }
 
     /// scope 可控的 dto 变体（M32 项目分组测试用——其余字段同 [`dto`]）。

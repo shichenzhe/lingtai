@@ -15,15 +15,15 @@ enable_thinking = false
 lingtai gen --target finetune-data --out train.jsonl --per-memory 2 --negatives 7
 ```
 
-产出 FlagEmbedding 官方格式：每行 `{"query", "positive", "negatives": [...]}`——
-positive/negatives 均为 title+body passage；negatives 由检索 top-K 去 gold 挖掘
+产出 FlagEmbedding 官方 AbsDataset 契约：每行 `{"query", "pos": [<passage>], "neg": [...]}`——
+pos/neg 均为 title+body passage；neg 由检索 top-K 去 gold 挖掘
 （hard negative）。LLM 生成/检索失败逐条 warn 跳过（不阻断整轮）。
 
 ## 2. 训练（外部，FlagEmbedding 例）
 
 ```bash
 pip install -U FlagEmbedding
-torchrun --nproc_per_node 1 -m FlagEmbedding.finetune.embedder.encoder.only.base   --model_name_or_path BAAI/bge-m3   --data_path train.jsonl   --output_dir bge-m3-ft   --learning_rate 2e-5   --num_train_epochs 2   --query_max_len 64 --passage_max_len 512   --negatives_cross_device False --pooling_method cls --trusted_remote_code
+torchrun --nproc_per_node 1 -m FlagEmbedding.finetune.embedder.encoder_only.base   --model_name_or_path BAAI/bge-m3   --train_data train.jsonl   --output_dir bge-m3-ft   --learning_rate 2e-5   --num_train_epochs 2   --query_max_len 64 --passage_max_len 512   --negatives_cross_device False --sentence_pooling_method cls --trusted_remote_code
 ```
 
 （GPU 面参数按硬件调整；mac 本机可考虑 MLX 社区配方，效果自担。）
