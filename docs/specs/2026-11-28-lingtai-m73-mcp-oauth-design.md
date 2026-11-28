@@ -15,7 +15,7 @@
 | R-M73-5 | **JWT 通道**：auth_mw 扩第五通道——`Authorization: Bearer <JWT 三段式>` 识别（heuristic：两 `.` 分三段）→ HS256 验签+exp/iss/aud → `AuthContext{user: sub, is_super: super claim}`；无效 JWT → 401 + `WWW-Authenticate: Bearer error="invalid_token"`；无任何凭证且 oauth 在场 → 401 + `WWW-Authenticate: Bearer resource_metadata="/.well-known/oauth-protected-resource"`（MCP client 发现锚）。**/mcp 门 M9-T4 零改动**：超管 JWT 过门直连（消除长期 token 分发面）；普通用户 JWT 403——**普通用户 MCP 接入走 `lingtai local` 网关**（stdio→REST 转发，REST 面已有完整 scope ACL）。探查结论：MemServer 无逐请求身份（scope 客户端声明），放行普通用户直连=提权；工具层身份贯穿+scope 钳制是跨 crate 架构项 → R-M73-8 递延 | 五通道并存零漂移（无 oauth 段时 JWT 识别不激活）；user_tokens 表不记 JWT（无状态，审计靠 MCP 层） |
 | R-M73-6 | **scope**：v1 单 scope `mcp`（token 带/不带均放行——**不裁权限粒度**，用户身份即 ACL 面）；细粒度递延 | 灵台无 scope 体系；MCP 八件套已有 owner/scope ACL |
 | R-M73-7 | **缺省零漂移**：`[auth.oauth]` 段缺席 = 全部新路由不挂载/JWT 通道不激活/行为逐字节不变；既有测试不改照绿 | 配置门控铁则 |
-| R-M73-8 | **递延**：refresh_token、外部 AS 对接（issuer 外指）、client 凭证轮换、scope 细粒度、token 撤销名单（jti 黑名单）、按空间授权（supermemory 形态）、**MCP 工具层身份贯穿+scope 钳制**（普通用户直连 /mcp——rmcp 0.6.4 `RequestContext.extensions` 有 http `Parts` 透传通路可实现，但八工具签名×direct/rest 两形态是跨 crate 架构改造，配独立里程碑） | v1 完整授权码流已满足 MCP client 接入（超管直连+普通用户网关） |
+| R-M73-8 | **递延**：refresh_token、外部 AS 对接（issuer 外指）、client 凭证轮换、scope 细粒度、token 撤销名单（jti 黑名单）、按空间授权（supermemory 形态）、**MCP 工具层身份贯穿+scope 钳制**（~~普通用户直连 /mcp~~ **已落 M76/M78**）、~~匿名限流~~、~~team ACL~~ | v1 完整授权码流已满足 MCP client 接入（超管直连+普通用户网关）。**2026-11-28 用户三裁定终态：refresh_token 不做（access 长效+过期重授权流程短够用）/ 匿名限流不做（内网信任定位+反代 limit_req 兜底口径成立）/ team ACL 不做（M48 三档+is_member 门现状够用）**——余外部 AS/client 轮换/scope 细粒度/jti/按空间授权维持远期递延（无重启需求） |
 
 ## §1 问题
 `/mcp` 现仅 bearer token（三通道）——远程托管形态（公网 MCP client 接入）需标准 OAuth：client 经浏览器授权拿短期 token，无长期静态 token 泄露面。
