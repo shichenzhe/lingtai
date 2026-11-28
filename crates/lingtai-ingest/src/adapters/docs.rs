@@ -7,8 +7,10 @@
 //! .Md 常见于扫描件与跨平台）；`.md` 整文件一 RawSegment（一条
 //! Role::User 消息 + mtime RFC3339）；`.pdf` 经 pdf-extract 抽取后
 //! **按块多 RawSegment**（快审 F1：PDF 动辄数百 k 字符，公共层段上限
-//! 24k——单消息硬截断会只吃到开头几页；分块各成独立段，`-wNNN` 后缀
-//! 防互吃——长文档全量进库）。`session_key` = 相对 root 路径：`.md`
+//! 24k——单消息硬截断会只吃到开头几页；终审 C1：多块时**块序入键**
+//! `-pNNN`——消费面逐 RawSegment 独立切段，`-wNNN` 是 per-调用局部
+//! 计数，同 key 多块会互撞只剩最后一块；块序入键后各成独立段——
+//! 长文档全量进库）。`session_key` = 相对 root 路径：`.md`
 //! 去扩展名（M74 既有零漂移；**`.pdf.md` 双扩展例外保留全名**——快审
 //! F2：x.pdf.md 去扩展得 "x.pdf" 会与同目录 x.pdf 的键相撞）、`.pdf`
 //! 保留扩展（R-M87-3 键域独立）；`/` 原样保唯一——跨目录同名不互覆；
@@ -125,12 +127,24 @@ impl AgentAdapter for DocsAdapter {
                 if text.trim().is_empty() {
                     return Ok(Vec::new()); // 无文本层 PDF（纯扫描件）跳过
                 }
-                // 快审 F1：按块多 RawSegment——各成独立 `-wNNN` 段
-                //（segment_session 每块一窗），不触公共层 24k 段截断。
-                Ok(chunk_chars(&text, PDF_CHUNK_CHARS)
+                // 快审 F1：按块多 RawSegment，不触公共层 24k 段截断。终审
+                // C1：**多块时块序入键**（`-pNNN`）——消费面（CLI/serve）
+                // `for raw in raws` 逐 RawSegment 独立调 segment_session，
+                // 窗编号 `-wNNN` 是 per-调用局部计数；同 key 多块会各产
+                // `{key}-w001` 在 transcripts upsert 同键互撞（只剩最后一
+                // 块）。块序入键是 adapter 单点修复（CLI/serve 零改动）；
+                // 单块保持原键零漂移（既有 `-w001` 形态不变）。
+                let chunks = chunk_chars(&text, PDF_CHUNK_CHARS);
+                let multi = chunks.len() > 1;
+                Ok(chunks
                     .into_iter()
-                    .map(|chunk| RawSegment {
-                        session_key: key.clone(),
+                    .enumerate()
+                    .map(|(i, chunk)| RawSegment {
+                        session_key: if multi {
+                            format!("{key}-p{:03}", i + 1)
+                        } else {
+                            key.clone()
+                        },
                         project: root_name.clone(),
                         messages: vec![(Role::User, chunk, ts.clone())],
                     })
@@ -140,17 +154,25 @@ impl AgentAdapter for DocsAdapter {
     }
 }
 
-/// 按 `char` 边界分块（UTF-8 安全——中文 PDF 不切半个字）。
+/// 按 `char` 边界分块（UTF-8 安全——中文 PDF 不切半个字）。终审 I1：
+/// char 计数器 O(1) 判满——修前每 push 一个 char 就 `buf.chars().count()`
+/// 全量重数（O(n·chunk)：200k char PDF ≈ 40 亿次迭代，serve 调度同步
+/// 执行会阻塞 worker）；满块时以**当前 capacity** 预备下一块缓冲
+/// （`mem::take` 换空串会丢 capacity 反复重分配）。
 fn chunk_chars(s: &str, chunk: usize) -> Vec<String> {
     if s.chars().count() <= chunk {
         return vec![s.to_string()];
     }
     let mut out = Vec::new();
     let mut buf = String::with_capacity(chunk * 2);
+    let mut n = 0; // buf 内 char 计数（与 push 同步，O(1) 判满）
     for c in s.chars() {
         buf.push(c);
-        if buf.chars().count() >= chunk {
-            out.push(std::mem::take(&mut buf));
+        n += 1;
+        if n >= chunk {
+            n = 0;
+            let cap = buf.capacity();
+            out.push(std::mem::replace(&mut buf, String::with_capacity(cap)));
         }
     }
     if !buf.is_empty() {
@@ -239,6 +261,7 @@ fn mtime_rfc3339(p: &Path) -> Result<String> {
 mod tests {
     use super::*;
     use crate::adapter::{Role, registry};
+    use crate::extract::{IngestSegment, IngestStats, RawMsg, segment_session};
     use std::sync::Arc;
 
     /// 目录树 fixture：a.md / sub/a.md（跨目录同名）/ readme.md / b.txt（非
@@ -521,5 +544,105 @@ trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n409\n%%EOF\n";
             vec!["Notes", "REPORT.PDF"],
             ".PDF/.Md 照收（原扩展名形态入键）"
         );
+    }
+
+    /// 多块 PDF fixture：`lines` 行 × 100 个 'A'（T* 换行——常规排版
+    /// 形态），xref 偏移程序化算准（同 MIN_PDF 结构，单页多行文本）。
+    fn big_pdf(lines: usize) -> Vec<u8> {
+        let mut stream = String::from("BT\n/F1 12 Tf\n72 720 Td\n14 TL\n");
+        for _ in 0..lines {
+            stream.push_str(&format!("({}) Tj\nT*\n", "A".repeat(100)));
+        }
+        stream.push_str("ET");
+        let objs: Vec<String> = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".into(),
+            format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        ];
+        let mut out = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for (i, body) in objs.iter().enumerate() {
+            offsets.push(out.len());
+            out.push_str(&format!("{} 0 obj\n{body}\nendobj\n", i + 1));
+        }
+        let startxref = out.len();
+        out.push_str("xref\n0 6\n0000000000 65535 f \n");
+        for off in offsets {
+            out.push_str(&format!("{off:010} 00000 n \n"));
+        }
+        out.push_str(&format!(
+            "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{startxref}\n%%EOF"
+        ));
+        out.into_bytes()
+    }
+
+    /// 终审 C1：长 PDF 的 N 个同文件 RawSegment 经消费面同款循环
+    /// （`for raw in raws` 逐段独立调 segment_session——CLI ingest.rs 与
+    /// serve ingest_sched.rs 两面共用形态）后，session_id 全唯一 + 全块
+    /// 留库。修复前 N 块共享 session_key 各产 `{key}-w001`，transcripts
+    /// upsert 同键 (owner, machine, session_id) DELETE+INSERT 互撞——
+    /// 60k char PDF 只剩最后 20k 进库。
+    #[test]
+    fn multi_block_pdf_segments_have_unique_session_ids() {
+        let root = tempfile::tempdir().unwrap();
+        let mydocs = root.path().join("mydocs");
+        std::fs::create_dir_all(&mydocs).unwrap();
+        std::fs::write(mydocs.join("big.pdf"), big_pdf(450)).unwrap(); // 450 行 × 100 'A' = 45k
+
+        let ad: Arc<dyn AgentAdapter> = Arc::new(DocsAdapter);
+        let files = ad.list_sessions(&mydocs, None).unwrap();
+        let raws = ad.parse(&files[0]).unwrap();
+        assert!(
+            raws.len() >= 3,
+            "45k 字符 ≥ PDF_CHUNK_CHARS 分块 ≥3 块：{}",
+            raws.len()
+        );
+
+        // adapter 键面：多块 session_key 互异（块序入键，单点修复面）
+        let keys: std::collections::HashSet<&str> =
+            raws.iter().map(|r| r.session_key.as_str()).collect();
+        assert_eq!(keys.len(), raws.len(), "多块 session_key 互异");
+
+        // 消费面同款循环：逐 raw 独立切段（rs/ts 转换同 CLI/serve 编排）
+        let mut st = IngestStats::default();
+        let mut all: Vec<IngestSegment> = Vec::new();
+        for raw in raws {
+            let msgs: Vec<RawMsg> = raw
+                .messages
+                .into_iter()
+                .map(|(role, text, ts_raw)| RawMsg {
+                    user: matches!(role, Role::User),
+                    ts: chrono::DateTime::parse_from_rfc3339(&ts_raw)
+                        .unwrap()
+                        .with_timezone(&chrono::Utc),
+                    ts_raw,
+                    text,
+                })
+                .collect();
+            all.extend(segment_session(
+                "docs",
+                &raw.project,
+                &raw.session_key,
+                msgs,
+                &mut st,
+            ));
+        }
+
+        // session_id 全唯一（修复前 N 块全部互撞 `{key}-w001`）
+        let ids: Vec<&str> = all.iter().map(|s| s.session_id.as_str()).collect();
+        let uniq: std::collections::HashSet<&str> = ids.iter().copied().collect();
+        assert_eq!(
+            uniq.len(),
+            ids.len(),
+            "session_id 全唯一（upsert 键互异——修复前互撞只剩最后一块）：{ids:?}"
+        );
+
+        // 全块留库：45k 个 'A' 一个不少（互撞/截断/丢块都会少）+ 不触
+        // 24k 段截断（每块 20k 是块上限）
+        let a_count: usize = all.iter().map(|s| s.content.matches('A').count()).sum();
+        assert_eq!(a_count, 45_000, "全块进库无丢失");
+        assert_eq!(st.segments_truncated, 0, "每块 ≤20k 不触公共层段截断");
     }
 }
