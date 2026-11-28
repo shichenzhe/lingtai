@@ -481,6 +481,24 @@ pub fn normalize_bound(field: &str, raw: &str) -> Result<String, CoreError> {
         .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
 }
 
+/// （M83，R-M83-1）保留期截止串：`now`（RFC3339 归一串）减
+/// `retention_days` 天再归一 Z 纳秒形态——与 `transcripts.at` 同形，
+/// 字典序即时间序（候选谓词 `at < cutoff` 直比）。两后端共用（cutoff
+/// 计算与后端无关，单点防口径漂移）。
+pub(crate) fn retention_cutoff(now_rfc3339: &str, retention_days: u32) -> anyhow::Result<String> {
+    let t = chrono::DateTime::parse_from_rfc3339(now_rfc3339)
+        .map_err(|e| CoreError::Invalid(format!("now must be RFC3339: {e}")))?;
+    // M83 快审修复：retention_days 未钳上界（u32 全域收）——巨值（≳95M
+    // 天）chrono Sub 越界 panic，而调度任务 JoinHandle 被弃、静默死。改
+    // checked：越界（保留期超出可表达范围）回退 epoch——cutoff 取 1970
+    // 后现实库无 `at < 1970` 行 → 恒零候选，语义 = 保留期视为无穷不清。
+    let cutoff = t
+        .with_timezone(&chrono::Utc)
+        .checked_sub_signed(chrono::Duration::days(i64::from(retention_days)))
+        .unwrap_or_else(|| chrono::DateTime::from_timestamp(0, 0).unwrap());
+    Ok(cutoff.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+}
+
 /// 归一串 → `DateTime<Utc>`（PG 绑定用；自产物解析必成，expect 防未来
 /// 形态漂移——炸在测试而非静默错序）。
 fn bound_dt(s: &str) -> chrono::DateTime<chrono::Utc> {
@@ -690,6 +708,8 @@ pub struct TranscriptFilter {
     pub project: Option<String>,
     pub query: Option<String>,
     pub range: Option<TimeRange>,
+    /// M83（R-M83-7）：tombstone 行默认缺席；`true` 显式可见（治理巡检面）。
+    pub include_purged: bool,
 }
 
 /// （M53，spec §13）transcripts 摘要投影行——content 不出库：`excerpt`
@@ -712,6 +732,10 @@ pub struct TranscriptSummary {
     pub at: String,
     pub excerpt: String,
     pub content_len: i64,
+    /// M83（R-M83-2）：tombstone 时刻——**仅 purged 行序列化该键**（skip
+    /// None：M53 裸数组九键 wire 形状零漂移，活行不带 `purged_at: null`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purged_at: Option<String>,
 }
 
 /// （M53）LIKE 子串匹配的字面转义（单一事实源，sqlite `LIKE` / pg
@@ -1480,6 +1504,33 @@ pub trait StoreBackend: Send + Sync {
     /// 方单次 warn 后空转）。
     async fn transcript_owners(&self) -> anyhow::Result<Vec<String>>;
 
+    /// （M83，spec 2026-11-28 R-M83-2..5）保留期过期清理（tombstone 化，
+    /// 非物理删）：单事务批量把过期行 `content` 置空 + `purged_at` 落清理
+    /// 时刻，行与元数据留驻（`lt:t:` 行 id 指针消费面回「已过期」占位而
+    /// 非断链 404）。两档豁免内嵌候选谓词：
+    /// - **被引用豁免**（R-M83-3）：存在 `status='active'` 且 `sources` 含
+    ///   指向该行的 `lt:t:` 行 id 指针 → 跳过（非 active 引用不豁免）；
+    /// - **dream 水位豁免**（R-M83-4）：行 id > 该 owner 行水位
+    ///   `enc:o:<owner>`（或无水位）→ 未提炼，跳过。
+    /// 候选序 `at ASC, id ASC`（最老先清）至多 `batch` 条/轮；返回受影响
+    /// 行数（幂等：tombstone 行不再入候选，重跑恒 0）。`retention_days`
+    /// 由调用方钳正（serve 配置面缺省 30，R-M83-1 硬默认）。
+    async fn purge_expired_transcripts(
+        &self,
+        retention_days: u32,
+        batch: u32,
+        now_rfc3339: &str,
+    ) -> anyhow::Result<u64>;
+
+    /// （M83，R-M83-8）首轮存量预警计数：与 [`Self::purge_expired_transcripts`]
+    /// 同候选谓词的 COUNT（同豁免口径——预警只报真会被清的量），供 serve
+    /// 启动日志打「将清 N 条存量」。
+    async fn count_expired_transcripts(
+        &self,
+        retention_days: u32,
+        now_rfc3339: &str,
+    ) -> anyhow::Result<u64>;
+
     /// （M56，spec §1）per-user 导出投影（GDPR Art.20 可携带权的数据面
     /// 底座，见 [`ExportBundle`]）：memories = `personal:<username>` 的
     /// **全部 status** 行（含 conflict/archived/pending——数据主体有权
@@ -2224,6 +2275,22 @@ pub trait StoreBackend: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// （M83 快审修复防回归）retention_days 巨值不 panic：chrono 直减
+    /// 越界（≳95M 天）曾 panic 且调度任务静默死；checked 回退 epoch 后
+    /// cutoff = 1970——现实库无 `at < 1970` 行 → 恒零候选（保留期视为
+    /// 无穷不清）。正常量级路径同测锁定（30 天 = 减法正确性）。
+    #[test]
+    fn retention_cutoff_huge_days_no_panic() {
+        let now = "2026-11-28T00:00:00Z";
+        let huge = retention_cutoff(now, u32::MAX).expect("巨值不 panic");
+        assert_eq!(
+            huge, "1970-01-01T00:00:00.000000000Z",
+            "越界回退 epoch（语义 = 无候选）"
+        );
+        let normal = retention_cutoff(now, 30).expect("正常量级");
+        assert_eq!(normal, "2026-10-29T00:00:00.000000000Z", "30 天减法正确");
+    }
 
     // ---- M21（spec §12.17，R-M21-1）：无向边 canonical 存储序 ----
 

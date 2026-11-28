@@ -71,6 +71,9 @@ struct TranscriptView {
     pointer_hash: Option<String>,
     #[serde(default)]
     at: Option<String>,
+    /// M83（R-M83-6）：status=purged 时的清理时刻（服务端 tombstone 占位）。
+    #[serde(default)]
+    purged_at: Option<String>,
 }
 
 /// 客户端鉴权头统一收口（M8-T2，CLI 各命令共用）：token 非空（trim 后）→
@@ -263,6 +266,13 @@ impl RestBackend {
                         SourceEntry::changed(pointer, &content, v.truncated, hash)
                     }
                     ("missing", _) => SourceEntry::missing(pointer, NOTE_MISSING),
+                    // M83（R-M83-6）：tombstone 占位（行在场、原文已清——
+                    // purged_at 缺席按解码漂移不成立：服务端契约必带，但
+                    // 缺席时仍给占位（时刻文案缺省）而非炸聚合）
+                    ("purged", _) => {
+                        let at = v.purged_at.as_deref().unwrap_or("unknown");
+                        SourceEntry::purged(pointer, at)
+                    }
                     (status, content) => {
                         // 解码漂移（契约破裂）→ 基础设施失败类
                         return Err(PointerFailure::Infra(anyhow::anyhow!(

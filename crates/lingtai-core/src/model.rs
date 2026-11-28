@@ -192,6 +192,10 @@ pub struct TranscriptRecord {
     pub session_id: String,
     pub agent: String,
     pub content: String,
+    /// （M83，spec 2026-11-28 R-M83-2）tombstone 位：`Some(purged_at)` =
+    /// 已过保留期清理（content 已置空，元数据留行保 `lt:t:` 指针链）；
+    /// `None` = 活行。读面（REST/MCP）据此回「已过期」占位而非 404。
+    pub purged_at: Option<String>,
 }
 
 /// 旧格式 transcript source 指针：`lt:t:<machine>:<date(at)>:<id>`

@@ -247,6 +247,8 @@ entity_aliases (                  -- v18（M57）：实体别名表（三级判�
 
 向量存储（不在核心表内）：SQLite 侧 `mem_vec` vec0 虚表（v5 迁移建，维度=open 时锁定的 DEFAULT_DIMS=1024，bge-m3 口径）；PG 侧 `memory_vectors`（v4）+ HNSW 索引。PG 侧另有全文索引（v9，pg_search 专属）：`idx_memories_bm25 ON memories USING bm25 ((id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba), type, scope, status, created_at)`——`id::pdb.literal` 为 tiebreaker，过滤列一次配齐（paradedb 每表仅一个 bm25 索引）；tantivy 逃生舱模式跳过 DDL 但版本账照记 9（中途切 pg_search 由 connect 自愈补建）。
 
+**v20 transcripts tombstone（M83）**——原始会话层加 `purged_at` 列（NULL = 活行；SQLite TEXT / PG TIMESTAMPTZ）。保留策略**默认启用**：`[transcripts] retention_days = 30`（R-M83-1 用户裁定，业界锚点——Claude Code 本地 `cleanupPeriodDays` 30/云端 30/Codex Chronicle >6h/Copilot 90 天分层；提炼层长寿命不动，只有原始层短）。过期是 tombstone 化而非物理删：单语句 `content` 置空 + `purged_at` 落时刻，行与全部元数据列留驻——`lt:t:` 行 id 指针消费面（`GET /api/transcripts/{id}`、MCP `mem_source`）回 200 + `status=purged` 而非断链 404；新代内容寻址指针经 changed→purged 降级路径（同样不断）。两档豁免保内容：**被引用**（active 记忆 `sources` 的 `lt:t:` 指针含行 id——非 active 引用不豁免）与 **未提炼**（行 id 超 owner dream 水位 `enc:o:<owner>`，或无水位——从未提炼）。调度器（retention_sched.rs，持调度角色）单轮批 ≤500 最老先清、首轮前 warn 存量预警（旧库命运可见；export 是逃生舱）、有清理轮落 `transcripts.purged` 事件、tombstone 退出 dream encode 候选集。
+
 ### 3.2 迁移账 v1..v18
 
 | 版本 | 内容 |

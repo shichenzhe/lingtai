@@ -1772,6 +1772,10 @@ struct TranscriptListQuery {
     limit: Option<u32>,
     #[serde(default)]
     offset: Option<u32>,
+    /// M83（R-M83-7）：tombstone 行默认缺席；`true` 显式可见（治理巡检
+    /// 面——purged_at 时刻随摘要投影返回）。
+    #[serde(default)]
+    include_purged: bool,
 }
 
 /// `GET /api/transcripts`（M53，spec §13）：底账列表/检索——`q` 缺省纯
@@ -1837,6 +1841,7 @@ async fn list_transcripts(
         project: p.project,
         query: p.q,
         range,
+        include_purged: p.include_purged,
     };
     let limit = p.limit.unwrap_or(20).clamp(1, 100);
     let offset = p.offset.unwrap_or(0);
@@ -1887,13 +1892,22 @@ struct TranscriptDto {
     truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pointer_hash: Option<String>,
+    /// M83（R-M83-6）：tombstone 清理时刻（仅 status=purged 附带；
+    /// exact/changed/missing 无此键）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    purged_at: Option<String>,
 }
 
 impl TranscriptDto {
     /// 在场行（exact/changed 共用）：元信息全量 + 截断后的 content
     /// （`truncated` = 截断是否实际发生——按字符数计，不切碎 UTF-8）。
+    /// M83（R-M83-6）：行是 tombstone（`purged_at` 在场）→ status 覆盖
+    /// 为 `"purged"`、content 恒 None（已清空，截断位无意义）——200 占
+    /// 位而非 404，`lt:t:` 指针消费面不断链。
     fn of_row(status: &'static str, row: &TranscriptRecord, max_chars: usize) -> Self {
         let truncated = row.content.chars().count() > max_chars;
+        let purged = row.purged_at.clone();
+        let status = if purged.is_some() { "purged" } else { status };
         Self {
             status,
             id: Some(row.id.clone()),
@@ -1903,9 +1917,14 @@ impl TranscriptDto {
             session_id: Some(row.session_id.clone()),
             agent: Some(row.agent.clone()),
             at: Some(row.at.clone()),
-            content: Some(truncate_chars(&row.content, max_chars).to_string()),
-            truncated,
+            content: if purged.is_some() {
+                None
+            } else {
+                Some(truncate_chars(&row.content, max_chars).to_string())
+            },
+            truncated: if purged.is_some() { false } else { truncated },
             pointer_hash: None,
+            purged_at: purged,
         }
     }
 
@@ -1923,6 +1942,7 @@ impl TranscriptDto {
             content: None,
             truncated: false,
             pointer_hash: None,
+            purged_at: None,
         }
     }
 }
@@ -4616,6 +4636,41 @@ fn to_dto(m: &Memory) -> MemoryDto {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// （M83，R-M83-6）tombstone 行的 DTO 形态：status=purged、content
+    /// None、truncated false、purged_at 附带；活行无 purged_at 键。
+    #[test]
+    fn transcript_dto_purged_placeholder_shape() {
+        let row = TranscriptRecord {
+            id: "01T".into(),
+            at: "2026-10-01T00:00:00.000000000Z".into(),
+            owner: "default".into(),
+            machine: "mac".into(),
+            project: "p".into(),
+            session_id: "s".into(),
+            agent: "claude-code".into(),
+            content: String::new(),
+            purged_at: Some("2026-11-28T12:00:00.000000000Z".into()),
+        };
+        let dto = TranscriptDto::of_row("exact", &row, 100);
+        let v = serde_json::to_value(&dto).unwrap();
+        assert_eq!(v["status"], "purged", "tombstone 覆盖 status");
+        assert!(v["content"].is_null(), "content 不出");
+        assert_eq!(v["truncated"], false);
+        assert_eq!(v["purged_at"], "2026-11-28T12:00:00.000000000Z");
+        assert_eq!(v["machine"], "mac", "元数据留驻（指针链可见性）");
+
+        // 活行：无 purged_at 键（skip 序列化）
+        let live = TranscriptRecord {
+            purged_at: None,
+            content: "正文".into(),
+            ..row
+        };
+        let v = serde_json::to_value(TranscriptDto::of_row("exact", &live, 100)).unwrap();
+        assert_eq!(v["status"], "exact");
+        assert_eq!(v["content"], "正文");
+        assert!(v.get("purged_at").is_none(), "活行无 purged_at 键");
+    }
 
     /// 构造仅 scope 不同的最小 Memory（预取判定只消费 scope）。
     fn mem_in(scope: &str) -> Memory {

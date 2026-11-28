@@ -1328,6 +1328,7 @@ mod tests {
             session_id: "s".into(),
             agent: "claude-code".into(),
             content: "c".into(),
+            purged_at: None,
         };
         assert_eq!(
             transcript_source(&t),

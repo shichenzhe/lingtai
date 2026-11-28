@@ -69,7 +69,8 @@ CREATE TABLE IF NOT EXISTS transcripts (
   machine TEXT, project TEXT, session_id TEXT,
   agent TEXT,
   content TEXT NOT NULL,
-  at TEXT NOT NULL
+  at TEXT NOT NULL,
+  purged_at TEXT
 );
 CREATE TABLE IF NOT EXISTS events (
   id TEXT PRIMARY KEY,
@@ -107,8 +108,11 @@ const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tag
 /// canonical 名不相交的写入路径校验在 link_entity_alias，纯增量零回填）；
 /// v19（M64，spec 2026-11-27）webhooks 事件外发订阅表（拉取游标调度器
 /// R-M64-1：last_delivered_id 游标 + kinds JSON 数组串 + secret 明文行存
-/// R-M64-4——须送达接收方的 HMAC 共享密钥，纯增量零回填）。
-pub const SCHEMA_VERSION: i64 = 19;
+/// R-M64-4——须送达接收方的 HMAC 共享密钥，纯增量零回填）；
+/// v20（M83，spec 2026-11-28 R-M83-2）transcripts tombstone 列
+/// `purged_at TEXT`（NULL = 活行；过期 = content 置空 + 本列落清理时刻，
+/// 行不物理删——元数据留行保 `lt:t:` 指针链不断，纯加列零回填）。
+pub const SCHEMA_VERSION: i64 = 20;
 
 /// 缺省向量维度（R-M3-6：bge-m3 口径 1024）。sqlite-vec vec0 表按
 /// open 时的 dims 建（[`SqliteStore::open_with_dims`]）；既有表的维度
@@ -507,6 +511,18 @@ CREATE TABLE IF NOT EXISTS webhooks (
   created_at        TEXT NOT NULL
 );
 ";
+
+/// v20 迁移（M83，spec 2026-11-28 R-M83-2）：transcripts 加 tombstone 列
+/// `purged_at TEXT`（NULL = 活行）。单语句原子、幂等（`ADD COLUMN` 缺列
+/// 才执行——v10 的 column_exists 守卫同款；纯加列不触行，v18/v19 同房式
+/// 无须事务包裹）。
+fn migrate_v20(conn: &Connection) -> anyhow::Result<()> {
+    if !column_exists(conn, "transcripts", "purged_at")? {
+        conn.execute("ALTER TABLE transcripts ADD COLUMN purged_at TEXT", [])
+            .context("add transcripts.purged_at (v20)")?;
+    }
+    Ok(())
+}
 
 /// SQLite 底账（[`StoreBackend`] 实现）。单连接 + Mutex 串行化访问；
 /// 句柄可廉价克隆（[`Arc`] 共享同一连接），trait 桥接以此把工作移进
@@ -1018,6 +1034,20 @@ impl SqliteStore {
             );
             conn.execute_batch(MIGRATE_V19)
                 .context("self-heal recreate webhooks (v19)")?;
+        }
+        if version < 20 {
+            // M83(spec 2026-11-28 R-M83-2):transcripts tombstone 列(纯加列
+            // 零回填;幂等守卫在 migrate_v20 内)
+            migrate_v20(&conn).context("migrate to v20 (transcripts.purged_at)")?;
+        } else if !column_exists(&conn, "transcripts", "purged_at")? {
+            // M83 自愈(M10-TA4 教义):user_version=20 已记账但列缺失
+            //(SQLite 3.35+ DROP COLUMN 残态)→ info + 补列(migrate_v20
+            // 幂等)。纯结构自愈,行数据不动(与 v17 的 TTL 列自愈同族)。
+            tracing::info!(
+                "transcripts.purged_at 列缺失(user_version=20 已记账):\
+                 自愈补列,行数据不动(M83)"
+            );
+            migrate_v20(&conn).context("self-heal add transcripts.purged_at (v20)")?;
         }
         // M-6 修复波：跨重启播种单调 ULID（DB max id 抬升静态——时钟回拨
         // 重启期间新 id 不低于存量，游标不悬空漏投）
@@ -1775,7 +1805,7 @@ impl SqliteStore {
         let tx = conn.transaction()?;
         let old = tx
             .prepare(
-                "SELECT id, machine, project, session_id, agent, content, at, owner
+                "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at
                  FROM transcripts
                  WHERE owner = ?1 AND machine = ?2 AND session_id = ?3",
             )?
@@ -1810,6 +1840,7 @@ impl SqliteStore {
             session_id: t.session_id.clone(),
             agent: t.agent.clone(),
             content: t.content.clone(),
+            purged_at: None,
         };
         let replaced = old.map(|o| {
             let kind = ReplaceKind::classify(&o.content, &t.content);
@@ -1822,7 +1853,7 @@ impl SqliteStore {
     pub(crate) fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>> {
         let conn = self.inner.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, machine, project, session_id, agent, content, at, owner
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at
              FROM transcripts WHERE id = ?1",
             params![id],
             row_to_transcript,
@@ -1842,7 +1873,7 @@ impl SqliteStore {
     ) -> anyhow::Result<Option<TranscriptRecord>> {
         let conn = self.inner.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, machine, project, session_id, agent, content, at, owner
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at
              FROM transcripts
              WHERE owner = ?1 AND machine = ?2 AND session_id = ?3",
             params![owner, machine, session_id],
@@ -1862,9 +1893,9 @@ impl SqliteStore {
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, machine, project, session_id, agent, content, at, owner
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at
              FROM transcripts
-             WHERE (?1 IS NULL OR id > ?1)
+             WHERE (?1 IS NULL OR id > ?1) AND purged_at IS NULL
              ORDER BY id ASC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![after_id, limit], row_to_transcript)?;
@@ -1878,6 +1909,73 @@ impl SqliteStore {
         let mut stmt = conn.prepare("SELECT DISTINCT owner FROM transcripts ORDER BY owner ASC")?;
         let rows = stmt.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// （M83，spec 2026-11-28 R-M83-2..5）保留期候选谓词（两档豁免内嵌，
+    /// [`SqliteStore::purge_expired_transcripts`] 与
+    /// [`SqliteStore::count_expired_transcripts`] 共用单点）：
+    /// - `purged_at IS NULL`：tombstone 行不再入候选（幂等）；
+    /// - `at < ?cutoff`：保留期外（cutoff 归一 Z 纳秒串字典序直比）；
+    /// - **dream 水位豁免**（R-M83-4）：`id <= COALESCE((SELECT value
+    ///   FROM dream_state WHERE key='enc:o:'||owner), '')`——行 id 超
+    ///   该 owner 行水位（或无水位 → COALESCE 空串，非空 ULID 恒 `>`
+    ///   空串 → 谓词 false）即未提炼不清理；
+    /// - **被引用豁免**（R-M83-3）：NOT EXISTS active 记忆 sources 含
+    ///   `lt:t:` 行 id 指针（LIKE 锚定：`%"lt:t:%<id>%`——26 位 ULID
+    ///   与内容寻址 16 位 hex 域不同不误收；非 active 引用不豁免）。
+    const RETENTION_CANDIDATES: &str = "
+      SELECT t.id FROM transcripts t
+      WHERE t.purged_at IS NULL AND t.at < ?1
+        AND t.id <= COALESCE(
+          (SELECT s.value FROM dream_state s WHERE s.key = 'enc:o:' || t.owner),
+          '')
+        AND NOT EXISTS (
+          SELECT 1 FROM memories m
+          WHERE m.status = 'active'
+            AND m.sources LIKE '%\"lt:t:%' || t.id || '%'
+        )";
+
+    /// （M83）trait [`StoreBackend::purge_expired_transcripts`] 的 SQLite
+    /// 实现：单语句 UPDATE-IN-SELECT（子查询 ORDER BY at,id + LIMIT batch
+    /// 最老先清防长事务）；受影响行数 = 返回值（幂等重跑恒 0）。
+    pub(crate) fn purge_expired_transcripts(
+        &self,
+        retention_days: u32,
+        batch: u32,
+        now_rfc3339: &str,
+    ) -> anyhow::Result<u64> {
+        let cutoff = crate::backend::retention_cutoff(now_rfc3339, retention_days)?;
+        let conn = self.inner.conn.lock().unwrap();
+        let n = conn
+            .execute(
+                &format!(
+                    "UPDATE transcripts SET content = '', purged_at = ?2
+                 WHERE id IN ({} ORDER BY t.at ASC, t.id ASC LIMIT ?3)",
+                    Self::RETENTION_CANDIDATES
+                ),
+                params![cutoff, now_rfc3339, batch],
+            )
+            .context("purge expired transcripts (M83)")?;
+        u64::try_from(n).context("purge 行数计数溢出")
+    }
+
+    /// （M83，R-M83-8）首轮存量预警计数：同候选谓词 COUNT（无 LIMIT——
+    /// 预警报全量而非首批）。
+    pub(crate) fn count_expired_transcripts(
+        &self,
+        retention_days: u32,
+        now_rfc3339: &str,
+    ) -> anyhow::Result<u64> {
+        let cutoff = crate::backend::retention_cutoff(now_rfc3339, retention_days)?;
+        let conn = self.inner.conn.lock().unwrap();
+        let n: i64 = conn
+            .query_row(
+                &format!("SELECT count(*) FROM ({})", Self::RETENTION_CANDIDATES),
+                params![cutoff],
+                |r| r.get(0),
+            )
+            .context("count expired transcripts (M83)")?;
+        u64::try_from(n).context("count 溢出")
     }
 
     /// （M56，spec §1）per-user 导出投影（trait 文档同语义）：memories =
@@ -1905,7 +2003,7 @@ impl SqliteStore {
             .query_map(params![personal], row_to_memory)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut stmt = conn.prepare(
-            "SELECT id, machine, project, session_id, agent, content, at, owner
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at
              FROM transcripts
              WHERE owner = ?1
              ORDER BY at DESC, id ASC",
@@ -2310,9 +2408,10 @@ impl SqliteStore {
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, machine, project, session_id, agent, content, MAX(at) AS at, owner
+            "SELECT id, machine, project, session_id, agent, content, MAX(at) AS at, owner, \
+             purged_at
              FROM transcripts
-             WHERE owner = ?1
+             WHERE owner = ?1 AND purged_at IS NULL
              GROUP BY owner, machine, session_id
              ORDER BY at DESC, id DESC LIMIT ?2",
         )?;
@@ -2335,7 +2434,8 @@ impl SqliteStore {
         let conn = self.inner.conn.lock().unwrap();
         let mut sql = String::from(
             "SELECT id, owner, machine, project, session_id, agent, at, \
-             substr(content, 1, 200), length(content) FROM transcripts WHERE 1=1",
+             substr(content, 1, 200), length(content), purged_at \
+             FROM transcripts WHERE 1=1",
         );
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         fn eq(
@@ -2355,6 +2455,11 @@ impl SqliteStore {
         eq(&mut sql, &mut args, "machine", &f.machine);
         eq(&mut sql, &mut args, "session_id", &f.session_id);
         eq(&mut sql, &mut args, "project", &f.project);
+        // M83（R-M83-7）：tombstone 行默认缺席（列表是会话浏览面，purged
+        // 行无信息量）；`include_purged` 显式开启才可见（治理巡检面）。
+        if !f.include_purged {
+            sql.push_str(" AND purged_at IS NULL");
+        }
         // 空串 query 视同缺省（不参与过滤）
         if let Some(q) = f.query.as_deref().filter(|q| !q.is_empty()) {
             sql.push_str(" AND content LIKE ? ESCAPE '\\'");
@@ -2387,6 +2492,7 @@ impl SqliteStore {
                     at: r.get(6)?,
                     excerpt: r.get(7)?,
                     content_len: r.get(8)?,
+                    purged_at: r.get(9)?,
                 })
             },
         )?;
@@ -4733,6 +4839,29 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.transcript_owners()).await
     }
 
+    /// （M83）trait [`StoreBackend::purge_expired_transcripts`] 桥接。
+    async fn purge_expired_transcripts(
+        &self,
+        retention_days: u32,
+        batch: u32,
+        now_rfc3339: &str,
+    ) -> anyhow::Result<u64> {
+        let store = self.clone();
+        let (days, batch, now) = (retention_days, batch, now_rfc3339.to_string());
+        on_blocking_pool(move || store.purge_expired_transcripts(days, batch, &now)).await
+    }
+
+    /// （M83）trait [`StoreBackend::count_expired_transcripts`] 桥接。
+    async fn count_expired_transcripts(
+        &self,
+        retention_days: u32,
+        now_rfc3339: &str,
+    ) -> anyhow::Result<u64> {
+        let store = self.clone();
+        let (days, now) = (retention_days, now_rfc3339.to_string());
+        on_blocking_pool(move || store.count_expired_transcripts(days, &now)).await
+    }
+
     /// （M56，spec §1）per-user 导出投影：同步实现
     /// [`SqliteStore::export_user_data`] 的语义契约（trait 文档同语义）。
     async fn export_user_data(&self, username: &str) -> anyhow::Result<ExportBundle> {
@@ -5745,7 +5874,7 @@ fn row_to_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
 }
 
 /// 行 → TranscriptRecord（owner 位列尾，M18 v10 起所有 transcripts
-/// SELECT 统一附带）。
+/// SELECT 统一附带；M83 v20 起 purged_at 再列尾）。
 fn row_to_transcript(r: &rusqlite::Row<'_>) -> rusqlite::Result<TranscriptRecord> {
     Ok(TranscriptRecord {
         id: r.get(0)?,
@@ -5756,6 +5885,7 @@ fn row_to_transcript(r: &rusqlite::Row<'_>) -> rusqlite::Result<TranscriptRecord
         content: r.get(5)?,
         at: r.get(6)?,
         owner: r.get(7)?,
+        purged_at: r.get(8)?,
     })
 }
 
@@ -6547,6 +6677,7 @@ mod tests {
             project: project.map(Into::into),
             query: query.map(Into::into),
             range: None,
+            include_purged: false,
         };
 
         // ⑦ 空集：无命中 owner → 空 vec
@@ -6643,6 +6774,7 @@ mod tests {
             .unwrap();
         let rows = call(&TranscriptFilter {
             range: Some(win),
+            include_purged: false,
             ..base()
         });
         assert_eq!(
@@ -6656,6 +6788,7 @@ mod tests {
         assert_eq!(
             ids(&call(&TranscriptFilter {
                 range: Some(since_only),
+                include_purged: false,
                 ..base()
             }))
             .len(),
@@ -6668,6 +6801,7 @@ mod tests {
         assert_eq!(
             ids(&call(&TranscriptFilter {
                 range: Some(until_only),
+                include_purged: false,
                 ..base()
             })),
             vec![r1.id.as_str()],
@@ -7144,11 +7278,146 @@ mod tests {
         );
     }
 
+    // ---- M83：transcripts 保留清理（tombstone 化 + 两档豁免）----
+
+    /// 测试夹具：直改 transcripts.at（存储层墙钟不可注入，测试经直 SQL
+    /// 写目标时刻——Z 纳秒归一形态与生产同形）。
+    fn set_transcript_at(s: &SqliteStore, id: &str, at: &str) {
+        let c = s.inner.conn.lock().unwrap();
+        c.execute(
+            "UPDATE transcripts SET at = ?1 WHERE id = ?2",
+            rusqlite::params![at, id],
+        )
+        .unwrap();
+    }
+
+    /// （M83，R-M83-2..5/7）清理语义总测：过期行 tombstone 化（content
+    /// 清空、元数据留驻、purged_at 落时刻）；被 active 记忆 `lt:t:` 行
+    /// id 指针引用豁免；dream 水位未追豁免；未到期不动；幂等重跑恒 0；
+    /// list 默认滤 purged / include_purged 可见；unprocessed 排除。
+    #[test]
+    fn purge_expired_transcripts_semantics() {
+        let s = tmp_store();
+        // 造行序 = ULID 单调序：normal → refd → unenc → recent
+        // 造行序 = ULID 时序：2ms 间隔确保时间戳递增（同毫秒内字典序
+        // 非确定——水位比较依赖 id 序 = 生成序，PG 版同款 sleep）
+        let r_normal = s.upsert_transcript(&nt("s-normal", "正常过期")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let r_refd = s.upsert_transcript(&nt("s-refd", "被引用豁免")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let r_unenc = s.upsert_transcript(&nt("s-unenc", "未提炼豁免")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let r_recent = s.upsert_transcript(&nt("s-recent", "未到期")).unwrap();
+        let old = "2026-10-19T00:00:00.000000000Z"; // now-40d（< cutoff）
+        let fresh = "2026-11-25T00:00:00.000000000Z"; // now-3d（> cutoff）
+        for (r, at) in [
+            (&r_normal, old),
+            (&r_refd, old),
+            (&r_unenc, old),
+            (&r_recent, fresh),
+        ] {
+            set_transcript_at(&s, &r.id, at);
+        }
+        // 水位 = r_refd.id：normal/refd 已提炼；unenc/recent 未提炼（豁免）
+        s.set_dream_state("enc:o:default", &r_refd.id).unwrap();
+        // active 记忆引用 r_refd（旧代行 id 指针——LIKE 锚定可判定面；
+        // 新代内容寻址指针清后落 Changed→purged 占位不断链，不豁免）
+        let mut m = purge_mem("引用宿主", MemoryStatus::Active, "personal:default");
+        m.sources = vec![format!("lt:t:mac1:20261019:{}", r_refd.id)];
+        s.add_memory(&m).unwrap();
+
+        let now = "2026-11-28T12:00:00.000000000Z";
+        let n = s.purge_expired_transcripts(30, 100, now).unwrap();
+        assert_eq!(n, 1, "仅 normal 过期且无豁免");
+
+        let purged = s.get_transcript(&r_normal.id).unwrap().unwrap();
+        assert_eq!(purged.content, "", "content 清空");
+        assert!(purged.purged_at.is_some(), "purged_at 落时刻");
+        assert_eq!(purged.machine, "mac1", "元数据留驻");
+        assert_eq!(purged.owner, "default");
+        for r in [&r_refd, &r_unenc, &r_recent] {
+            let row = s.get_transcript(&r.id).unwrap().unwrap();
+            assert!(row.purged_at.is_none(), "{} 不应被清理", r.id);
+            assert!(!row.content.is_empty(), "{} 原文应保留", r.id);
+        }
+        // 幂等：tombstone 行不再入候选
+        assert_eq!(s.purge_expired_transcripts(30, 100, now).unwrap(), 0);
+
+        // list 默认滤 purged；include_purged 可见（摘要带 purged_at）
+        let listed = s
+            .list_transcripts(&TranscriptFilter::default(), 10, 0)
+            .unwrap();
+        assert_eq!(listed.len(), 3);
+        assert!(listed.iter().all(|t| t.id != r_normal.id));
+        let f = TranscriptFilter {
+            include_purged: true,
+            ..TranscriptFilter::default()
+        };
+        let listed = s.list_transcripts(&f, 10, 0).unwrap();
+        assert_eq!(listed.len(), 4);
+        assert!(
+            listed
+                .iter()
+                .any(|t| t.id == r_normal.id && t.purged_at.is_some()),
+            "include_purged 面应见 tombstone 行及 purged_at"
+        );
+
+        // unprocessed 排除 purged（dream 不再提炼过期行，R-M83-7）
+        let un = s.unprocessed_transcripts(None, 100).unwrap();
+        assert!(
+            un.iter().all(|t| t.id != r_normal.id),
+            "purged 行不得再入 encode 候选"
+        );
+
+        // count 与 purge 同口径（预警面）：此刻仅剩 0（已清）
+        assert_eq!(s.count_expired_transcripts(30, now).unwrap(), 0);
+    }
+
+    /// （M83，R-M83-3/4 边界）非 active 引用不豁免（deprecated 记忆的
+    /// 溯源断链可接受——占位仍在）；无水位 owner 全豁免（从未提炼）；
+    /// count 与 purge 同口径；batch 分轮收敛。
+    #[test]
+    fn purge_expired_transcripts_exemptions_and_batching() {
+        let s = tmp_store();
+        // owner=bob 无水位：过期也不清（未提炼——水位豁免的 owner 维度）
+        let r_bob = s
+            .upsert_transcript(&nt_owner("bob", "s-bob", "他人未提炼"))
+            .unwrap();
+        // default 的过期行：被 archived（非 active）记忆引用（不豁免）
+        let r_dep = s.upsert_transcript(&nt("s-dep", "非 active 引用")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let r_bare = s.upsert_transcript(&nt("s-bare", "无引用")).unwrap();
+        let old = "2026-10-19T00:00:00.000000000Z";
+        for r in [&r_bob, &r_dep, &r_bare] {
+            set_transcript_at(&s, &r.id, old);
+        }
+        // 水位盖过 default 全部行（已提炼——排除水位豁免干扰）
+        s.set_dream_state("enc:o:default", &r_bare.id).unwrap();
+        let mut m = purge_mem("弃用引用", MemoryStatus::Archived, "personal:default");
+        m.sources = vec![format!("lt:t:mac1:20261019:{}", r_dep.id)];
+        s.add_memory(&m).unwrap();
+
+        let now = "2026-11-28T12:00:00.000000000Z";
+        // 预警口径：bob 豁免不计；dep/bare 各计 1
+        assert_eq!(s.count_expired_transcripts(30, now).unwrap(), 2);
+        // batch=1 分轮：两轮各清 1，第三轮 0（收敛）
+        assert_eq!(s.purge_expired_transcripts(30, 1, now).unwrap(), 1);
+        assert_eq!(s.purge_expired_transcripts(30, 1, now).unwrap(), 1);
+        assert_eq!(s.purge_expired_transcripts(30, 1, now).unwrap(), 0);
+        // bob 行未动（无水位全豁免）
+        let row = s.get_transcript(&r_bob.id).unwrap().unwrap();
+        assert!(row.purged_at.is_none() && !row.content.is_empty());
+        // dep 被清（非 active 引用不豁免）
+        let row = s.get_transcript(&r_dep.id).unwrap().unwrap();
+        assert!(row.purged_at.is_some(), "archived（非 active）引用不豁免");
+    }
+
     /// （M56 Task 2，spec §2/§6）full 档增量：transcripts 恰 owner=u1 清
     /// （u2 不动）+ handoffs 双向清（from/to=u1；纯他人交接保留）；幂等
     /// 重跑全计数 0、tombstone 再落、已是 purged 形态不重算（值稳定）。
     /// 与 pg.rs harness 同族用例逐断言等价。
     #[test]
+
     fn purge_user_data_full_scope_transcripts_handoffs_and_idempotent() {
         let s = tmp_store();
         let _m1 = s

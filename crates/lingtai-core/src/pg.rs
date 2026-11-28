@@ -84,8 +84,10 @@ use crate::sqlite::{
 /// 纯增量零回填）；v19（M64，spec 2026-11-27）webhooks 事件外发订阅表
 /// （拉取游标调度器 R-M64-1：last_delivered_id 游标 + kinds JSONB +
 /// secret 明文行存 R-M64-4——须送达接收方的 HMAC 共享密钥，纯增量
-/// 零回填，与 SQLite 同号同形）。
-pub const SCHEMA_VERSION: i64 = 19;
+/// 零回填，与 SQLite 同号同形）；v20（M83，spec 2026-11-28 R-M83-2）
+/// transcripts tombstone 列 `purged_at TIMESTAMPTZ`（NULL = 活行；与
+/// SQLite 同号同义——content 置空 + 本列落清理时刻，行不物理删）。
+pub const SCHEMA_VERSION: i64 = 20;
 
 /// M20（R-M20-3）：serve 单写者守卫的 session advisory lock key。
 /// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用
@@ -173,7 +175,8 @@ const MIGRATE_V1: &[&str] = &[
       machine TEXT, project TEXT, session_id TEXT,
       agent TEXT,
       content TEXT NOT NULL,
-      at TIMESTAMPTZ NOT NULL
+      at TIMESTAMPTZ NOT NULL,
+      purged_at TIMESTAMPTZ
     )",
     "CREATE TABLE IF NOT EXISTS events (
       id TEXT PRIMARY KEY,
@@ -544,6 +547,35 @@ const MIGRATE_V19: &[&str] = &["CREATE TABLE IF NOT EXISTS webhooks (
       created_at        TIMESTAMPTZ NOT NULL
     )"];
 
+/// v20（M83，spec 2026-11-28 R-M83-2，与 SQLite `migrate_v20` 语义等价）：
+/// transcripts 加 tombstone 列 `purged_at TIMESTAMPTZ`（NULL = 活行；
+/// 过期 = content 置空 + 本列落清理时刻，行不物理删——`lt:t:` 指针链
+/// 不断）。纯加列零回填、幂等（`IF NOT EXISTS` 不适用列——列步由版本
+/// 账守卫；自愈列探针重放见 [`migrate`]）。
+const MIGRATE_V20_COLUMN: &str =
+    "ALTER TABLE transcripts ADD COLUMN IF NOT EXISTS purged_at TIMESTAMPTZ";
+
+/// （M83，R-M83-3/4，M83 快审修复单点化）transcripts 保留候选谓词的
+/// 共享 WHERE 段——purge 与 count 两语句**单点共用**（防「首轮预警计数
+/// 与实际清理」语义漂移，对齐 SQLite `RETENTION_CANDIDATES` 的同款
+/// 收口；$1 = cutoff）。两档豁免内嵌：dream 水位 `enc:o:<owner>`
+/// （COALESCE 空串 = 无水位全豁免）；active 记忆 sources 的 `lt:t:`
+/// 行 id 指针——sources 是 JSONB，LIKE 直打列上无 `jsonb ~~ text`
+/// 操作符，须经 `jsonb_array_elements_text` 元素级匹配（M51 先例）。
+const RETENTION_CANDIDATES_WHERE: &str = "t.purged_at IS NULL AND t.at < $1
+   AND t.id <= COALESCE(
+     (SELECT s.value FROM dream_state s
+      WHERE s.key = 'enc:o:' || t.owner),
+     '')
+   AND NOT EXISTS (
+     SELECT 1 FROM memories m
+     WHERE m.status = 'active'
+       AND EXISTS (
+         SELECT 1 FROM jsonb_array_elements_text(m.sources) AS je(val)
+         WHERE je.val LIKE 'lt:t:%' AND je.val LIKE '%' || t.id || '%'
+       )
+   )";
+
 /// 迁移步列表：`(版本, 语句集)`，按序逐版套用；每版一个事务
 /// （DDL + INSERT INTO schema_migrations 同事务，中途崩溃可安全重跑）。
 /// v9 语句集随 BM25 模式分叉（tantivy 逃生舱空集但仍记账，R-M16-1）；
@@ -582,6 +614,7 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
         (15, collect(MIGRATE_V15)),
         (18, collect(MIGRATE_V18)),
         (19, collect(MIGRATE_V19)),
+        (20, vec![MIGRATE_V20_COLUMN.to_string()]),
     ]
 }
 
@@ -1761,6 +1794,31 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
                 .await
                 .context("commit self-heal recreate webhooks (v19)")?;
         }
+        // M83 自愈：v20 已记账但 purged_at 列缺失（DBA DROP COLUMN 残态）
+        // → 单语句幂等补列（IF NOT EXISTS 空转无害，行数据不动——与 v17
+        // TTL 列同族：纯结构自愈）。pg_attribute 探针只驱动日志，重放
+        // 语句本身幂等。
+        let has_purged: bool = sqlx::query_scalar(
+            // M83 快审修复：to_regclass NULL 安全（v15/v18/v19 探针同式）
+            // ——表整体缺席的极端残态（DBA DROP）不击穿连接，探针判
+            // 无列走自愈、由自愈语句报出指向明确的错。
+            "SELECT EXISTS (
+               SELECT 1 FROM pg_attribute
+               WHERE attrelid = to_regclass('transcripts') AND attname = 'purged_at')",
+        )
+        .fetch_one(pool)
+        .await
+        .context("check transcripts.purged_at presence")?;
+        if !has_purged {
+            tracing::info!(
+                "transcripts.purged_at 列缺失（schema_migrations 已记 v20）：\
+                 自愈补列，行数据不动（M83）"
+            );
+            sqlx::query(MIGRATE_V20_COLUMN)
+                .execute(pool)
+                .await
+                .context("self-heal add transcripts.purged_at (v20)")?;
+        }
     }
     // （M50 user_tokens 的表缺失 / users v15 形态自愈在链后 v16 专段
     // 统一收口——见上方 migrate_v16_stmts 注释，不在此重复。）
@@ -2506,7 +2564,7 @@ impl StoreBackend for PgStore {
             .await
             .context("begin tx for upsert_transcript_tristate")?;
         let old = sqlx::query(
-            "SELECT id, machine, project, session_id, agent, content, at, owner
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at
              FROM transcripts
              WHERE owner = $1 AND machine = $2 AND session_id = $3",
         )
@@ -2531,7 +2589,7 @@ impl StoreBackend for PgStore {
         let row = sqlx::query(
             "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at, owner)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             RETURNING id, machine, project, session_id, agent, content, at, owner",
+             RETURNING id, machine, project, session_id, agent, content, at, owner, purged_at",
         )
         .bind(new_ulid())
         .bind(&t.machine)
@@ -2559,7 +2617,7 @@ impl StoreBackend for PgStore {
     /// 按 id 读取转录记录。
     async fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>> {
         let row = sqlx::query(
-            "SELECT id, machine, project, session_id, agent, content, at, owner
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at
              FROM transcripts WHERE id = $1",
         )
         .bind(id)
@@ -2579,7 +2637,7 @@ impl StoreBackend for PgStore {
         session_id: &str,
     ) -> anyhow::Result<Option<TranscriptRecord>> {
         let row = sqlx::query(
-            "SELECT id, machine, project, session_id, agent, content, at, owner
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at
              FROM transcripts
              WHERE owner = $1 AND machine = $2 AND session_id = $3",
         )
@@ -2600,9 +2658,9 @@ impl StoreBackend for PgStore {
         limit: u32,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let rows = sqlx::query(
-            "SELECT id, machine, project, session_id, agent, content, at, owner
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at
              FROM transcripts
-             WHERE ($1::text IS NULL OR id > $1::text)
+             WHERE ($1::text IS NULL OR id > $1::text) AND purged_at IS NULL
              ORDER BY id ASC LIMIT $2",
         )
         .bind(after_id.map(str::to_string))
@@ -2623,6 +2681,68 @@ impl StoreBackend for PgStore {
         rows.iter()
             .map(|r| r.try_get("owner").context("decode transcripts.owner"))
             .collect()
+    }
+
+    /// （M83，spec 2026-11-28 R-M83-2..5）trait
+    /// [`StoreBackend::purge_expired_transcripts`] 的 PG 实现：单语句
+    /// UPDATE-IN-SELECT（候选谓词与 SQLite `RETENTION_CANDIDATES` 同语义
+    /// ——两档豁免内嵌：dream 水位 `enc:o:<owner>` COALESCE 空串即全豁
+    /// 免；active 记忆 sources 的 `lt:t:` 行 id 指针，sources 是 JSONB
+    /// 须经 `jsonb_array_elements_text` 元素级匹配——LIKE 直打列上无
+    /// `jsonb ~~ text` 操作符）。cutoff/now 绑 TIMESTAMPTZ（列型）；
+    /// 受影响行数 = 返回值（幂等重跑恒 0）。
+    async fn purge_expired_transcripts(
+        &self,
+        retention_days: u32,
+        batch: u32,
+        now_rfc3339: &str,
+    ) -> anyhow::Result<u64> {
+        let cutoff = crate::backend::retention_cutoff(now_rfc3339, retention_days)?;
+        let cutoff_dt = chrono::DateTime::parse_from_rfc3339(&cutoff)
+            .context("parse cutoff (M83)")?
+            .with_timezone(&Utc);
+        let now_dt = chrono::DateTime::parse_from_rfc3339(now_rfc3339)
+            .context("parse now (M83)")?
+            .with_timezone(&Utc);
+        let n = sqlx::query(&format!(
+            "UPDATE transcripts SET content = '', purged_at = $2
+             WHERE id IN (
+               SELECT t.id FROM transcripts t
+               WHERE {RETENTION_CANDIDATES_WHERE}
+               ORDER BY t.at ASC, t.id ASC LIMIT $3
+             )",
+        ))
+        .bind(cutoff_dt)
+        .bind(now_dt)
+        .bind(i64::from(batch))
+        .execute(&self.pool)
+        .await
+        .context("purge expired transcripts (M83)")?
+        .rows_affected();
+        Ok(n)
+    }
+
+    /// （M83，R-M83-8）首轮存量预警计数：同候选谓词 COUNT（无 LIMIT）。
+    async fn count_expired_transcripts(
+        &self,
+        retention_days: u32,
+        now_rfc3339: &str,
+    ) -> anyhow::Result<u64> {
+        let cutoff = crate::backend::retention_cutoff(now_rfc3339, retention_days)?;
+        let cutoff_dt = chrono::DateTime::parse_from_rfc3339(&cutoff)
+            .context("parse cutoff (M83)")?
+            .with_timezone(&Utc);
+        let n: i64 = sqlx::query_scalar(&format!(
+            "SELECT count(*) FROM (
+               SELECT t.id FROM transcripts t
+               WHERE {RETENTION_CANDIDATES_WHERE}
+             ) sub",
+        ))
+        .bind(cutoff_dt)
+        .fetch_one(&self.pool)
+        .await
+        .context("count expired transcripts (M83)")?;
+        u64::try_from(n).context("count 溢出")
     }
 
     /// （M56，spec §1）per-user 导出投影（trait 文档同语义）：memories =
@@ -2652,7 +2772,7 @@ impl StoreBackend for PgStore {
             .map(row_to_memory)
             .collect::<anyhow::Result<Vec<_>>>()?;
         let transcript_rows = sqlx::query(
-            "SELECT id, machine, project, session_id, agent, content, at, owner
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at
              FROM transcripts
              WHERE owner = $1::text
              ORDER BY at DESC, id ASC",
@@ -3057,11 +3177,11 @@ impl StoreBackend for PgStore {
         limit: u32,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let rows = sqlx::query(
-            "SELECT id, machine, project, session_id, agent, content, at, owner FROM (
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at FROM (
                SELECT DISTINCT ON (owner, machine, session_id)
-                 id, machine, project, session_id, agent, content, at, owner
+                 id, machine, project, session_id, agent, content, at, owner, purged_at
                FROM transcripts
-               WHERE owner = $1
+               WHERE owner = $1 AND purged_at IS NULL
                ORDER BY owner, machine, session_id, at DESC, id DESC
              ) recent
              ORDER BY at DESC, id DESC LIMIT $2",
@@ -3103,7 +3223,7 @@ impl StoreBackend for PgStore {
         };
         let rows = sqlx::query(
             "SELECT id, owner, machine, project, session_id, agent, at, \
-             substring(content from 1 for 200), length(content)
+             substring(content from 1 for 200), length(content), purged_at
              FROM transcripts
              WHERE ($1::text IS NULL OR owner = $1::text)
                AND ($2::text IS NULL OR machine = $2::text)
@@ -3112,6 +3232,7 @@ impl StoreBackend for PgStore {
                AND ($5::text IS NULL OR content ILIKE $5::text ESCAPE '\\')
                AND ($6::timestamptz IS NULL OR at >= $6::timestamptz)
                AND ($7::timestamptz IS NULL OR at <= $7::timestamptz)
+               AND ($10::bool OR purged_at IS NULL)
              ORDER BY at DESC, id ASC LIMIT $8 OFFSET $9",
         )
         .bind(filter.owner.clone())
@@ -3123,6 +3244,7 @@ impl StoreBackend for PgStore {
         .bind(until_v)
         .bind(limit as i64)
         .bind(offset as i64)
+        .bind(filter.include_purged)
         .fetch_all(&self.pool)
         .await
         .context("list transcripts")?;
@@ -3144,6 +3266,10 @@ impl StoreBackend for PgStore {
                         r.try_get::<i32, _>(8)
                             .context("decode transcripts content_len")?,
                     ),
+                    purged_at: r
+                        .try_get::<Option<DateTime<Utc>>, _>(9)
+                        .context("decode transcripts.purged_at")?
+                        .map(|dt| ts_str(&dt)),
                 })
             })
             .collect()
@@ -5814,7 +5940,7 @@ fn row_to_memory(r: &sqlx::postgres::PgRow) -> anyhow::Result<Memory> {
 }
 
 /// 行 → TranscriptRecord（owner 列 M18 v10 起所有 transcripts SELECT
-/// 统一附带）。
+/// 统一附带；M83 v20 起 purged_at 再列尾）。
 fn row_to_transcript(r: &sqlx::postgres::PgRow) -> anyhow::Result<TranscriptRecord> {
     Ok(TranscriptRecord {
         id: r.try_get("id").context("decode transcripts.id")?,
@@ -5830,6 +5956,10 @@ fn row_to_transcript(r: &sqlx::postgres::PgRow) -> anyhow::Result<TranscriptReco
             .context("decode transcripts.session_id")?,
         agent: r.try_get("agent").context("decode transcripts.agent")?,
         content: r.try_get("content").context("decode transcripts.content")?,
+        purged_at: r
+            .try_get::<Option<DateTime<Utc>>, _>("purged_at")
+            .context("decode transcripts.purged_at")?
+            .map(|dt| ts_str(&dt)),
     })
 }
 
@@ -7443,8 +7573,90 @@ mod dual_tests {
             assert_eq!(count, 1, "[{name}] 幂等轮不落第二条事件");
         }
     }
+    /// （M83，spec 2026-11-28；与 sqlite.rs
+    /// `purge_expired_transcripts_semantics` 逐断言等价——PG 独用宿主：
+    /// at 直改需 sqlx〔harness 的 dyn trait 面〕无同步 conn 口）：
+    /// 过期 tombstone 化 + active 引用豁免 + 水位豁免 + 未到期不动 +
+    /// 幂等 + list 过滤/unprocessed 排除 + count 同口径。
+    #[tokio::test]
+    async fn purge_expired_transcripts_semantics_pg() {
+        let Some(c) = pg_only().await else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，M83 保留清理 PG 用例跳过");
+            return;
+        };
+        let b = &c.store;
+        let mut ids = Vec::new();
+        for (i, sess) in ["s-normal", "s-refd", "s-unenc", "s-recent"]
+            .iter()
+            .enumerate()
+        {
+            ids.push(
+                b.upsert_transcript(&nt(sess, &format!("内容{i}")))
+                    .await
+                    .unwrap()
+                    .id,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // at 直改（TIMESTAMPTZ）
+        let old = "2026-10-19T00:00:00Z";
+        let fresh = "2026-11-25T00:00:00Z";
+        for (i, id) in ids.iter().enumerate() {
+            let at = if i == 3 { fresh } else { old };
+            sqlx::query("UPDATE transcripts SET at = $1::timestamptz WHERE id = $2")
+                .bind(at)
+                .bind(id)
+                .execute(&b.pool)
+                .await
+                .unwrap();
+        }
+        // 水位 = 第二条（normal/refd 已提炼；unenc/recent 未）
+        b.set_dream_state("enc:o:default", &ids[1]).await.unwrap();
+        // active 记忆引用第二条（旧代行 id 指针）
+        let mut m = nm("引用宿主");
+        m.status = MemoryStatus::Active;
+        m.scope = "personal:default".into();
+        m.sources = vec![format!("lt:t:mac1:20261019:{}", ids[1])];
+        b.add_memory(&m).await.unwrap();
+
+        let now = "2026-11-28T12:00:00.000000000Z";
+        assert_eq!(
+            b.count_expired_transcripts(30, now).await.unwrap(),
+            1,
+            "预警口径：仅 normal 会清"
+        );
+        assert_eq!(b.purge_expired_transcripts(30, 100, now).await.unwrap(), 1);
+
+        let purged = b.get_transcript(&ids[0]).await.unwrap().unwrap();
+        assert_eq!(purged.content, "");
+        assert!(purged.purged_at.is_some());
+        assert_eq!(purged.machine, "mac1", "元数据留驻");
+        for id in &ids[1..] {
+            let row = b.get_transcript(id).await.unwrap().unwrap();
+            assert!(row.purged_at.is_none(), "{id} 不应被清理");
+        }
+        // 幂等
+        assert_eq!(b.purge_expired_transcripts(30, 100, now).await.unwrap(), 0);
+        // list 默认滤 / include 可见
+        let listed = b
+            .list_transcripts(&TranscriptFilter::default(), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 3);
+        assert!(listed.iter().all(|t| t.id != ids[0]));
+        let f = TranscriptFilter {
+            include_purged: true,
+            ..TranscriptFilter::default()
+        };
+        let listed = b.list_transcripts(&f, 10, 0).await.unwrap();
+        assert_eq!(listed.len(), 4);
+        // unprocessed 排除 purged
+        let un = b.unprocessed_transcripts(None, 100).await.unwrap();
+        assert!(un.iter().all(|t| t.id != ids[0]));
+    }
 
     #[tokio::test]
+
     async fn unprocessed_transcripts_scans_by_ulid_order() {
         let h = harness().await;
         for (name, b) in &h.cases {
@@ -11917,6 +12129,7 @@ mod dual_tests {
                 project: project.map(Into::into),
                 query: query.map(Into::into),
                 range: None,
+                include_purged: false,
             };
 
             // ⑦ 空集：无命中 owner → 空 vec
@@ -12018,6 +12231,7 @@ mod dual_tests {
                     .unwrap();
             let rows = call(TranscriptFilter {
                 range: Some(win),
+                include_purged: false,
                 ..Default::default()
             })
             .await;
@@ -12032,6 +12246,7 @@ mod dual_tests {
             assert_eq!(
                 ids(&call(TranscriptFilter {
                     range: Some(since_only),
+                    include_purged: false,
                     ..Default::default()
                 })
                 .await)
@@ -12045,6 +12260,7 @@ mod dual_tests {
             assert_eq!(
                 ids(&call(TranscriptFilter {
                     range: Some(until_only),
+                    include_purged: false,
                     ..Default::default()
                 })
                 .await),
@@ -14471,7 +14687,7 @@ mod dual_tests {
         }
         let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
             .await
-            .expect("空库 connect 应建全链 v1..v19（v15 = team_members + scope_meta，M48；v16 = user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL 列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64）");
+            .expect("空库 connect 应建全链 v1..v20（v15 = team_members + scope_meta，M48；v16 = user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL 列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83）");
         let versions: Vec<i64> =
             sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&s.pool)
@@ -14483,7 +14699,7 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20
             ],
             "逐版记账（v7 = gen_cache；v8 = users；v9 = pg_search 索引——\
              tantivy 逃生舱跳过 DDL 但照记 9，R-M16-1；v10 = transcripts \
@@ -15338,11 +15554,11 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20
             ],
             "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
              user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL \
-             列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64）"
+             列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83）"
         );
     }
 
@@ -15406,11 +15622,11 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20
             ],
             "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
              user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL \
-             列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64）"
+             列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83）"
         );
     }
 
@@ -15508,7 +15724,7 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20
             ],
             "自愈不得改写版本账"
         );
@@ -15575,7 +15791,7 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20
             ],
             "自愈不得改写版本账"
         );

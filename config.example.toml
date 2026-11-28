@@ -417,3 +417,12 @@ keep = 24
 # 作用于检索查询嵌入；缺省不配 = 零漂移。
 # [llm.embedding]
 # query_prefix = "Instruct: ...\nQuery: "
+
+# Transcripts 保留策略（M83，注意：**硬默认启用**——不配置该段 = 缺省
+# retention_days = 30 生效，与业界锚点一致〔Claude Code 本地转录
+# cleanupPeriodDays 30 天默认/云端 30 天〕；过期会话 content 清空、
+# 元数据留行保 lt:t: 溯源指针链；被 active 记忆引用或 dream 未提炼的
+# 行豁免；首轮清理前启动日志打存量预警。需要原文先经 export 导出）：
+# [transcripts]
+# retention_days = 30  # 保留天数；0 = 显式关闭（永续旧行为）
+# interval_secs = 3600 # 清理循环间隔（秒；钳 ≥60）
