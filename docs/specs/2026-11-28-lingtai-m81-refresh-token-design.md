@@ -12,7 +12,7 @@
 | R-M81-2 | **刷新**：token 端点 `grant_type=refresh_token` 分支——验 refresh 在场（kv 查）+未过期+client_id 匹配 → **rotate**（旧 refresh 即删、发新 refresh+新 access）→ 200 同 authorization_code 响应形态。旧 refresh 复用 → 400 `invalid_grant`（已删自然拒——防重放） | RFC §6 旋转推荐 |
 | R-M81-3 | **scope/client 绑定**：刷新时 client_id 必须与签发时一致（不匹配 400）；resource 沿用签发时的（刷新请求不带 resource——绑定不变） | client 绑定防跨 client 盗用 |
 | R-M81-4 | **零漂移**：oauth None 态不变；既有 authorization_code 流测试照绿（响应多一个键是 additive——`refresh_token` 新键不破坏既有断言）；refresh token 不过 auth_mw（它只进 token 端点换 JWT，不直接用） | additive 铁则 |
-| R-M81-5 | **递延**：refresh 撤销 API（按 client/user 吊销清单）、refresh_token 轮换可配置 TTL、PKCE on refresh（RFC 7636 §4.5 可选形态） | v1 旋转+30d 已消除重授权痛点 |
+| R-M81-5 | **递延**：refresh 撤销 API（按 client/user 吊销清单）、refresh_token 轮换可配置 TTL、PKCE on refresh（RFC 7636 §4.5 可选形态）；**审查追加备注（2026-11-29）**：rotate 的 kv get→delete 并发窗（并发双发理论可双双成功——终态=两条活链，前置是攻击者已持 token；低成本收口形态=OAuthState 内 Mutex 串行化 codes/refresh 同款，不值得为此扩 backend trait） | v1 旋转+30d 已消除重授权痛点 |
 
 ## §1 问题
 
