@@ -196,8 +196,9 @@ struct LmeItem {
     question: String,
     /// 参考答案（M58 补格：官方 cleaned 版该字段在场——QA 链判分锚；
     /// serde 缺省容错，缺失 = None 且**不是跳过因**——gold 缺失才是。
-    /// **M82 实数据修正**：原「官方形态恒字符串」假设被 longmemeval_
-    /// oracle 实测推翻（实例 60 answer=3 整数等）——接 LOCOMO 同款
+    /// **实数据修正（2026-11-28 业界集联调）**：原「官方形态恒字符串」
+    /// 假设被 longmemeval_oracle 实测推翻（实例 60 answer=3 整数等）
+    /// ——接 LOCOMO 同款
     /// `de_answer_string` 归一（数字答案转字符串透传，判分锚不丢）
     #[serde(default, deserialize_with = "de_answer_string")]
     answer: Option<String>,
