@@ -179,6 +179,10 @@ impl NewMemory {
 /// 待写入的 agent 转录。`owner`（M18，spec §12.14）= 捕获者身份——
 /// 服务端由呈递 token 解析填充（未鉴权 / 单 token 部署恒 `"default"`），
 /// 客户端不可声明（capture payload 的外来 owner 字段被忽略，R-M18-1）。
+/// `untrusted`（M86 A6，spec 2026-11-28）= 外部上下文标记——粘贴的
+/// 网文/他源材料等不可信内容：行照常落库（`lt:t:` 溯源与读面不受
+/// 影响），但 encode 门下推排除（不可信会话不进提炼——污染隔离在
+/// 源头）。缺省 false = 既有调用面零漂移。
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewTranscript {
     pub owner: String,
@@ -187,6 +191,7 @@ pub struct NewTranscript {
     pub session_id: String,
     pub agent: String,
     pub content: String,
+    pub untrusted: bool,
 }
 
 /// 已持久化的 agent 转录（id 与 at 由存储层生成；owner 同
@@ -205,6 +210,10 @@ pub struct TranscriptRecord {
     /// 已过保留期清理（content 已置空，元数据留行保 `lt:t:` 指针链）；
     /// `None` = 活行。读面（REST/MCP）据此回「已过期」占位而非 404。
     pub purged_at: Option<String>,
+    /// （M86 A6，spec 2026-11-28）外部上下文标记位：true = 不可信会话
+    /// （encode 门排除，不进提炼）；读面/溯源照常——隔离的是提炼不是
+    /// 删除。迁移 v22 前存量行回填 false。
+    pub untrusted: bool,
 }
 
 /// 旧格式 transcript source 指针：`lt:t:<machine>:<date(at)>:<id>`
@@ -381,6 +390,184 @@ pub struct HandoffRecord {
     pub created_at: String,
     pub accepted_at: Option<String>,
     pub closed_at: Option<String>,
+}
+
+// ---- M86（spec 2026-11-28 A3）：conflicts 矛盾裁决表 ----
+
+/// 矛盾来源两源枚举（M86 A3，v22 表 `kind` CHECK 的 Rust 面）：
+/// [`StoreBackend::insert_conflict`] 写入与 conflicts.opened 事件 payload
+/// 共用 [`ConflictKind::as_str`] 单点，防两侧字面量漂移。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictKind {
+    /// audit_write 横向对账 new_suspect——新条嫌疑（左旧右新双侧；
+    /// LLM 指不出矛盾对象时退单侧 left=新条 right=NULL）。
+    OnWriteSuspect,
+    /// audit 纵向对账 unverifiable——证据链断裂（单侧：left=记忆 id，
+    /// right NULL）。
+    AuditUnverifiable,
+}
+
+impl ConflictKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ConflictKind::OnWriteSuspect => "on_write_suspect",
+            ConflictKind::AuditUnverifiable => "audit_unverifiable",
+        }
+    }
+
+    /// 精确等值两态解析（配对 [`ConflictKind::as_str`]，沿
+    /// [`HandoffStatus::parse`] 形态）；未知值 → `None`（DAO 读面把
+    /// `None` 映射为数据损坏 `Invalid`——CHECK 约束下仅外部手工改库
+    /// 可达）。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "on_write_suspect" => Some(ConflictKind::OnWriteSuspect),
+            "audit_unverifiable" => Some(ConflictKind::AuditUnverifiable),
+            _ => None,
+        }
+    }
+}
+
+/// 矛盾裁决三态（M86 A3，v22 表 `status` CHECK 的 Rust 面）：open 为
+/// 落表初态；resolved/dismissed 为单次裁决终态（T4 REST 裁决面写入，
+/// 本批只读面）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictStatus {
+    /// 待人工裁决（初态）。
+    Open,
+    /// 已裁决确认（confirm）。
+    Resolved,
+    /// 已驳回（dismiss）。
+    Dismissed,
+}
+
+impl ConflictStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ConflictStatus::Open => "open",
+            ConflictStatus::Resolved => "resolved",
+            ConflictStatus::Dismissed => "dismissed",
+        }
+    }
+
+    /// 精确等值三态解析（配对 [`ConflictStatus::as_str`]，沿
+    /// [`HandoffStatus::parse`] 形态）；未知值 → `None`（DAO 读面
+    /// `Invalid`）。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "open" => Some(ConflictStatus::Open),
+            "resolved" => Some(ConflictStatus::Resolved),
+            "dismissed" => Some(ConflictStatus::Dismissed),
+            _ => None,
+        }
+    }
+}
+
+/// 待写入的矛盾记录（M86 A3）。id / status（恒 open）/ created_at 由
+/// 存储层生成；`evidence` 为 **redact 通道产物**（LLM 裁决理由摘要——
+/// 开态替换凭据形态后入表，关态直通；调用方负责过通道，DAO 不再滤）。
+/// 矛盾对形态：on_write 双侧左旧右新 / LLM 指不出对侧时单侧 left=新条；
+/// unverifiable 单侧 left=记忆 id——**right NULL = 裁决对象即 left**
+/// （T4 confirm 恢复 active 的目标记忆判据）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewConflict {
+    /// 归属 owner（队列 owner 门的键——与新记忆/被标记记忆的归属一致，
+    /// 调用方从上下文传入）。
+    pub owner: String,
+    pub kind: ConflictKind,
+    pub left_id: String,
+    pub right_id: Option<String>,
+    pub evidence: Option<String>,
+}
+
+/// 已持久化的矛盾记录（M86 A3）。`resolution`/`resolved_by`/
+/// `resolved_at` 为裁决终态面（T4 写入；本批恒 None）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictRecord {
+    pub id: String,
+    pub owner: String,
+    pub kind: ConflictKind,
+    pub left_id: String,
+    pub right_id: Option<String>,
+    pub status: ConflictStatus,
+    pub evidence: Option<String>,
+    pub resolution: Option<String>,
+    pub resolved_by: Option<String>,
+    pub resolved_at: Option<String>,
+    pub created_at: String,
+}
+
+/// 裁决动作（M86 A3，T4）：REST `POST /api/conflicts/{id}/resolve` body
+/// 的 `action` 键 Rust 面——confirm = 确认矛盾成立（双侧形态必配
+/// [`ConflictSide`] 择留；单侧形态 = 裁决对象恢复 active）；dismiss =
+/// 误报驳回（在场记忆恢复 active）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictAction {
+    /// 确认矛盾成立：被弃侧归档（版本链可回滚），kept/裁决对象恢复
+    /// active。
+    Confirm,
+    /// 误报：Conflict 态记忆恢复 active，行 → dismissed。
+    Dismiss,
+}
+
+impl ConflictAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ConflictAction::Confirm => "confirm",
+            ConflictAction::Dismiss => "dismiss",
+        }
+    }
+
+    /// 精确等值两态解析（配对 [`ConflictAction::as_str`]，沿
+    /// [`HandoffStatus::parse`] 形态）；未知值 → `None`（serve 400）。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "confirm" => Some(ConflictAction::Confirm),
+            "dismiss" => Some(ConflictAction::Dismiss),
+            _ => None,
+        }
+    }
+}
+
+/// 矛盾对择留侧（M86 A3，T4）：body `keep` 键 Rust 面——keep=left 弃
+/// right / keep=right 弃 left。仅双侧形态（`right_id` 在场）的 confirm
+/// 消费；单侧与 dismiss 携带均被门面拒收（`Invalid`——静默忽略会掩盖
+/// 调用方把单侧当双侧的建模错误）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictSide {
+    /// 留左（on_write 双侧 = 旧条）弃右。
+    Left,
+    /// 留右（on_write 双侧 = 新条）弃左。
+    Right,
+}
+
+impl ConflictSide {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ConflictSide::Left => "left",
+            ConflictSide::Right => "right",
+        }
+    }
+
+    /// 精确等值两态解析（配对 [`ConflictSide::as_str`]）；未知值 → `None`
+    /// （serve 400）。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "left" => Some(ConflictSide::Left),
+            "right" => Some(ConflictSide::Right),
+            _ => None,
+        }
+    }
+}
+
+/// 裁决产物（M86 A3，T4）：终态行 + 记忆态迁移后的行集（含 restore
+/// 幂等跳过侧的当前行）——门面 [`crate::Lingtai::resolve_conflict`] 以
+/// `migrated` 逐行同步检索索引（archived/conflict 即时对检索不可见，
+/// R-M2-4）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConflictResolution {
+    pub conflict: ConflictRecord,
+    pub migrated: Vec<Memory>,
 }
 
 /// lingtai-core 统一错误类型。

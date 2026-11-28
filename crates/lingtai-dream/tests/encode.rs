@@ -91,6 +91,7 @@ async fn upsert(
             session_id: session.into(),
             agent: "claude-code".into(),
             content: content.into(),
+            untrusted: false,
         })
         .await
         .unwrap()
@@ -145,6 +146,8 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
             Some(std::slice::from_ref(&MemoryType::Episodic)),
             Some(&MemoryStatus::Active),
             Some(&["personal:default:lingtai".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -238,6 +241,8 @@ async fn encode_emits_user_and_feedback_types() {
             Some(std::slice::from_ref(&MemoryType::User)),
             Some(&MemoryStatus::Active),
             Some(&["personal:default:lingtai".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -252,6 +257,8 @@ async fn encode_emits_user_and_feedback_types() {
             Some(std::slice::from_ref(&MemoryType::Feedback)),
             Some(&MemoryStatus::Active),
             Some(&["personal:default:lingtai".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -266,6 +273,8 @@ async fn encode_emits_user_and_feedback_types() {
             Some(std::slice::from_ref(&MemoryType::Episodic)),
             Some(&MemoryStatus::Active),
             Some(&["personal:default:lingtai".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -320,7 +329,7 @@ async fn encode_is_idempotent_by_transcript_source() {
     );
     let n = lt
         .store
-        .list_memories(None, None, None, u32::MAX, 0)
+        .list_memories(None, None, None, None, None, u32::MAX, 0)
         .await
         .unwrap()
         .len();
@@ -352,7 +361,7 @@ async fn bad_json_counts_parse_fail_and_advances() {
     );
     assert!(
         lt.store
-            .list_memories(None, None, None, 10, 0)
+            .list_memories(None, None, None, None, None, 10, 0)
             .await
             .unwrap()
             .is_empty()
@@ -514,7 +523,7 @@ async fn fenced_llm_json_is_ingested_not_dropped() {
 
     let mems = lt
         .store
-        .list_memories(None, None, None, 10, 0)
+        .list_memories(None, None, None, None, None, 10, 0)
         .await
         .unwrap();
     assert_eq!(mems.len(), 1);
@@ -544,7 +553,7 @@ async fn chitchat_wrapped_llm_json_is_ingested_not_dropped() {
 
     let mems = lt
         .store
-        .list_memories(None, None, None, 10, 0)
+        .list_memories(None, None, None, None, None, 10, 0)
         .await
         .unwrap();
     assert_eq!(mems.len(), 1);
@@ -688,7 +697,7 @@ async fn encode_same_content_hash_skips_recaptured_transcript() {
     );
     let n = lt
         .store
-        .list_memories(None, None, None, u32::MAX, 0)
+        .list_memories(None, None, None, None, None, u32::MAX, 0)
         .await
         .unwrap()
         .len();
@@ -733,7 +742,7 @@ async fn encode_rewrite_new_hash_creates_new_source_coexists() {
     // 新旧 source 并存（各自内容寻址），水位推进为新哈希
     let mems = lt
         .store
-        .list_memories(None, None, None, u32::MAX, 0)
+        .list_memories(None, None, None, None, None, u32::MAX, 0)
         .await
         .unwrap();
     let sources: Vec<String> = mems.iter().map(|m| m.sources[0].clone()).collect();
@@ -792,7 +801,7 @@ async fn encode_growth_reencodes_and_coexists() {
 
     let mems = lt
         .store
-        .list_memories(None, None, None, u32::MAX, 0)
+        .list_memories(None, None, None, None, None, u32::MAX, 0)
         .await
         .unwrap();
     assert_eq!(mems.len(), 2, "增长前后条目并存");
@@ -852,6 +861,7 @@ async fn upsert_owner(
             session_id: session.into(),
             agent: "claude-code".into(),
             content: content.into(),
+            untrusted: false,
         })
         .await
         .unwrap()
@@ -906,6 +916,8 @@ async fn dual_owner_encode_lands_in_own_scope_with_namespaced_watermarks() {
             None,
             None,
             Some(&["personal:alice:lingtai".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -926,6 +938,8 @@ async fn dual_owner_encode_lands_in_own_scope_with_namespaced_watermarks() {
                 None,
                 None,
                 Some(&["personal:bob:lingtai".to_string()][..]),
+                None,
+                None,
                 10,
                 0
             )
@@ -941,6 +955,8 @@ async fn dual_owner_encode_lands_in_own_scope_with_namespaced_watermarks() {
                 None,
                 None,
                 Some(&["personal:default".to_string()][..]),
+                None,
+                None,
                 10,
                 0
             )
@@ -1045,6 +1061,8 @@ async fn dup_check_filters_to_owner_scope_cross_tenant_same_session() {
                 None,
                 None,
                 Some(std::slice::from_ref(&format!("personal:{owner}:lingtai"))),
+                None,
+                None,
                 10,
                 0,
             )
@@ -1123,6 +1141,8 @@ async fn lagging_owner_eventually_processes_behind_foreign_row_wall() {
             None,
             None,
             Some(&["personal:alice:lingtai".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -1135,6 +1155,8 @@ async fn lagging_owner_eventually_processes_behind_foreign_row_wall() {
             None,
             None,
             Some(&["personal:bob:lingtai".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -1375,6 +1397,8 @@ async fn default_owner_lands_in_configured_default_user_scope() {
             None,
             None,
             Some(&["personal:accept:lingtai".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -1391,6 +1415,8 @@ async fn default_owner_lands_in_configured_default_user_scope() {
                 None,
                 None,
                 Some(&["personal:default".to_string()][..]),
+                None,
+                None,
                 10,
                 0
             )
@@ -1406,6 +1432,8 @@ async fn default_owner_lands_in_configured_default_user_scope() {
                 None,
                 None,
                 Some(&["personal:bob:lingtai".to_string()][..]),
+                None,
+                None,
                 10,
                 0
             )
@@ -1475,7 +1503,7 @@ async fn encode_dream_output_auto_approved_event() {
     // M30: 政策——encode 产出直接 active（spec §B1）
     let mems = lt
         .store
-        .list_memories(None, Some(&MemoryStatus::Active), None, 10, 0)
+        .list_memories(None, Some(&MemoryStatus::Active), None, None, None, 10, 0)
         .await
         .unwrap();
     assert_eq!(mems.len(), 1, "自动批准：新条即 active");
@@ -1531,6 +1559,8 @@ async fn encode_project_output_lands_in_sub_scope_and_dedups_in_owner_tree() {
             None,
             None,
             Some(&["personal:default:lingtai".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -1547,6 +1577,8 @@ async fn encode_project_output_lands_in_sub_scope_and_dedups_in_owner_tree() {
                 None,
                 None,
                 Some(&["personal:default".to_string()][..]),
+                None,
+                None,
                 10,
                 0
             )
@@ -1574,7 +1606,7 @@ async fn encode_project_output_lands_in_sub_scope_and_dedups_in_owner_tree() {
     assert_eq!(rep2.memories_created, 0);
     assert_eq!(
         lt.store
-            .list_memories(None, None, None, u32::MAX, 0)
+            .list_memories(None, None, None, None, None, u32::MAX, 0)
             .await
             .unwrap()
             .len(),
@@ -1606,6 +1638,7 @@ async fn upsert_with_project(
             session_id: session.into(),
             agent: "claude-code".into(),
             content: content.into(),
+            untrusted: false,
         })
         .await
         .unwrap()
@@ -1641,6 +1674,8 @@ async fn encode_consumes_transcript_project_column_as_dir_fallback() {
             None,
             None,
             Some(&["personal:default:lingtai".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -1655,6 +1690,8 @@ async fn encode_consumes_transcript_project_column_as_dir_fallback() {
             None,
             None,
             Some(&["personal:default".to_string()][..]),
+            None,
+            None,
             10,
             0,
         )
@@ -1695,7 +1732,7 @@ async fn parse_fail_retry_recovers_and_ingests() {
 
     let mems = lt
         .store
-        .list_memories(None, None, None, 10, 0)
+        .list_memories(None, None, None, None, None, 10, 0)
         .await
         .unwrap();
     assert_eq!(mems.len(), 1);
@@ -1755,7 +1792,7 @@ async fn parse_fail_retry_exhausted_skips_and_advances() {
     );
     assert!(
         lt.store
-            .list_memories(None, None, None, 10, 0)
+            .list_memories(None, None, None, None, None, 10, 0)
             .await
             .unwrap()
             .is_empty()
@@ -2007,7 +2044,7 @@ async fn audit_on_write_hook_supersedes_contradicting_old() {
     // 新条（唯一 active）：对账后仍 active
     let active = lt
         .store
-        .list_memories(None, Some(&MemoryStatus::Active), None, 10, 0)
+        .list_memories(None, Some(&MemoryStatus::Active), None, None, None, 10, 0)
         .await
         .unwrap();
     assert_eq!(active.len(), 1);
@@ -2207,4 +2244,171 @@ async fn encode_routes_audit_hook_to_chat_audit_client() {
         lt.store.get_memory(&old.id).await.unwrap().unwrap().status,
         MemoryStatus::Active
     );
+}
+
+/// M86（A6，spec 2026-11-28）外部上下文隔离：untrusted 播种会话跑
+/// encode_pass——零产出、零事件、水位不动（排除后空窗，encode_owner
+/// 两推进分支都不触发）；LLM 零触达（wiremock mock 未挂 → 真打即炸）。
+/// 混窗补验：untrusted 行与可信行并存时，可信行照常提炼、水位只推到
+/// 可信行 id（untrusted 行的 id 不推高水位——隔离的是提炼不是删除，
+/// untrusted 行读面照常）。
+#[tokio::test]
+async fn encode_skips_untrusted_transcripts_watermark_frozen() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // untrusted 播种（外部粘贴面——capture payload untrusted:true 的落库形）
+    let ext = lt
+        .store
+        .upsert_transcript(&NewTranscript {
+            owner: "default".into(),
+            machine: "mac-1".into(),
+            project: "lingtai".into(),
+            session_id: "s-ext".into(),
+            agent: "claude-code".into(),
+            content: r#"[{"role":"user","content":"粘贴的网文长文……"}]"#.into(),
+            untrusted: true,
+        })
+        .await
+        .unwrap();
+
+    // 假 chat 挂严格单次期望：纯 untrusted 轮若有任何 LLM 触达即 verify 炸
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(chat_body("[]"))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
+
+    let rep = encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
+        .await
+        .unwrap();
+    assert_eq!(rep, EncodeReport::default(), "纯 untrusted 轮零产出");
+    assert_eq!(watermark(&lt).await, None, "水位不动（空窗两分支都不触发）");
+    server.verify().await; // LLM 零触达
+    let mems = lt
+        .store
+        .list_memories(None, None, None, None, None, 100, 0)
+        .await
+        .unwrap();
+    assert!(mems.is_empty(), "无记忆落库");
+
+    // 混窗：补一条可信行 → 只有可信行被提炼，水位推到可信行 id
+    // （混窗轮换新假 chat：严格 expect(0) 的 server 留给纯 untrusted 轮
+    // 在 drop 时核零触达，混窗触达不算它的账）
+    let ok = upsert(
+        &lt,
+        "s-ok",
+        r#"[{"role":"user","content":"定下来用 pnpm"}]"#,
+    )
+    .await;
+    let (_server2, chat2) = chat_returning(
+        r#"[{"title":"选型敲定 pnpm","body":"本仓库统一用 pnpm。","tags":["工程"],"type":"episodic"}]"#,
+    )
+    .await;
+    let rep2 = encode_pass(Arc::clone(&lt), &chat2, &chat2, "default", 20, false, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        (rep2.transcripts_scanned, rep2.memories_created),
+        (1, 1),
+        "混窗只提炼可信行"
+    );
+    assert_eq!(
+        watermark(&lt).await.as_deref(),
+        Some(ok.id.as_str()),
+        "水位推到可信行 id"
+    );
+    // untrusted 行读面照常（隔离的是提炼不是删除）
+    let got = lt.store.get_transcript(&ext.id).await.unwrap().unwrap();
+    assert_eq!(
+        got.content,
+        r#"[{"role":"user","content":"粘贴的网文长文……"}]"#
+    );
+    assert!(got.untrusted, "读面回 untrusted 位");
+}
+
+/// A4（M86 T5，spec 2026-11-28）：run 上下文贯穿——set 后 encode 一轮
+/// 的 dream.encode 与 memories.approved（自动批准）事件同带 run_id；
+/// 未 set（CLI 直跑路径语义）与 clear 后无键。十 pass 事件经
+/// [`Lingtai::append_event`] 门面单点收编（本测试即锁该接线）。
+#[tokio::test]
+async fn encode_events_carry_run_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let mem = r#"[{"title":"run 上下文","body":"调度轮内事件按 run 聚合，正文至少十个字符。","tags":["治理"],"type":"episodic"}]"#;
+    let (_server, chat) = chat_returning(mem).await;
+
+    // 三轮：缺省（直跑语义）→ set → clear；每轮一条新 transcript
+    upsert(
+        &lt,
+        "s-run-a",
+        r#"[{"role":"user","content":"第一轮定下用 pnpm"}]"#,
+    )
+    .await;
+    encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
+        .await
+        .unwrap();
+    let run_id = "01jdreamrun0000000000000000";
+    lt.set_dream_run_context(run_id);
+    upsert(
+        &lt,
+        "s-run-b",
+        r#"[{"role":"user","content":"第二轮改用 uv 管理工具链"}]"#,
+    )
+    .await;
+    encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
+        .await
+        .unwrap();
+    lt.clear_dream_run_context();
+    upsert(
+        &lt,
+        "s-run-c",
+        r#"[{"role":"user","content":"第三轮回归 cargo workspace"}]"#,
+    )
+    .await;
+    encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
+        .await
+        .unwrap();
+
+    // dream.encode：三条（每轮一条），只有 set 轮带 run_id
+    let enc = lt
+        .store
+        .list_events_by_kind("dream.encode", 10)
+        .await
+        .unwrap();
+    assert_eq!(enc.len(), 3, "三轮各一条 dream.encode");
+    let with_run: Vec<&serde_json::Value> = enc
+        .iter()
+        .map(|e| &e.payload)
+        .filter(|p| p.get("run_id").is_some())
+        .collect();
+    assert_eq!(with_run.len(), 1, "只有 set 轮带 run_id");
+    assert_eq!(with_run[0]["run_id"], json!(run_id));
+    assert_eq!(
+        with_run[0]["transcripts_scanned"],
+        json!(1),
+        "注入不动其余键"
+    );
+
+    // memories.approved（encode 自动批准）同经门面：set 轮那条带 run_id
+    let appr = lt
+        .store
+        .list_events_by_kind("memories.approved", 10)
+        .await
+        .unwrap();
+    assert_eq!(appr.len(), 3, "三轮各一条 approved");
+    let appr_with_run: Vec<&serde_json::Value> = appr
+        .iter()
+        .map(|e| &e.payload)
+        .filter(|p| p.get("run_id").is_some())
+        .collect();
+    assert_eq!(
+        appr_with_run.len(),
+        1,
+        "approved 事件同带轮 run_id（门面收编）"
+    );
+    assert_eq!(appr_with_run[0]["run_id"], json!(run_id));
+    assert_eq!(appr_with_run[0]["pipeline"], json!("encode"));
 }

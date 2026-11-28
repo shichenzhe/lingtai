@@ -2059,7 +2059,7 @@ async fn m13_time_filter_ands_with_row_level_acl() {
     let all = state
         .lt
         .store
-        .list_memories(None, None, None, 10, 0)
+        .list_memories(None, None, None, None, None, 10, 0)
         .await
         .unwrap();
     let since = urlencode_rfc3339(&all.iter().find(|m| m.id == marks[0].1).unwrap().created_at);

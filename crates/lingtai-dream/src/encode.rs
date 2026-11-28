@@ -564,8 +564,7 @@ async fn encode_owner(
                 // 不阻断 encode 主链：warn 即可（沿 dream 容错惯例，与
                 // spawn 嵌入失败同款处置）
                 if let Err(e) = lt
-                    .store
-                    .append_event(&NewEvent {
+                    .append_event(NewEvent {
                         kind: APPROVED_EVENT_KIND.to_string(),
                         actor: "dream".to_string(),
                         payload: serde_json::json!({
@@ -605,6 +604,7 @@ async fn encode_owner(
                         lt,
                         chat_audit,
                         &mem,
+                        owner,
                         redact,
                         &mut report.redacted,
                     )
@@ -655,13 +655,12 @@ async fn encode_owner(
             "on_write_flagged": report.on_write_flagged,
             "on_write_errors": report.on_write_errors,
         });
-        lt.store
-            .append_event(&NewEvent {
-                kind: "dream.encode".into(),
-                actor: "dream".into(),
-                payload,
-            })
-            .await?;
+        lt.append_event(NewEvent {
+            kind: "dream.encode".into(),
+            actor: "dream".into(),
+            payload,
+        })
+        .await?;
     } else if let Some(last) = transcripts.last() {
         // 本窗零本人行：游标推进到窗尾（防饥饿，见函数文档）。稳态安静：
         // 不落事件、不计报告。
@@ -1335,6 +1334,7 @@ mod tests {
             agent: "claude-code".into(),
             content: "c".into(),
             purged_at: None,
+            untrusted: false,
         };
         assert_eq!(
             transcript_source(&t),

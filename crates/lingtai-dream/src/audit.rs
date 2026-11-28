@@ -18,6 +18,8 @@
 //! - **coexist**：LLM 判两者皆真（视角/时间尺度不同）→ 双 active 不动作；
 //! - **unverifiable**：证据链断裂不硬裁 → conflict 兜底进 `/review`
 //!   （`audit: unverifiable, needs human review`，安全阀保持人工可见）；
+//!   M86（A3）起追加落 conflicts 矛盾裁决表行（单侧）+ `conflicts.opened`
+//!   事件——既有置 Conflict 行为不变（纯追加）；
 //! - **consistent**：不动。
 //!
 //! 四种 verdict 均计入 checked。失败分类与编码级（encode.rs）一致：单条
@@ -47,7 +49,9 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use lingtai_core::Lingtai;
 use lingtai_core::llm::ChatClient;
-use lingtai_core::model::{Memory, MemoryStatus, NewEvent, NewMemory, TranscriptRecord};
+use lingtai_core::model::{
+    ConflictKind, Memory, MemoryStatus, NewConflict, NewEvent, NewMemory, TranscriptRecord,
+};
 use lingtai_core::redact::redact_text;
 use lingtai_core::tpointer::{content_hash16, content_pointer_of, transcript_id_of};
 
@@ -248,8 +252,7 @@ pub async fn audit_pass(
                             // 人工批准；范式同 encode/upgrade）。事件失败不
                             // 阻断 audit 主链：warn 即可（沿 dream 容错惯例）
                             if let Err(e) = lt
-                                .store
-                                .append_event(&NewEvent {
+                                .append_event(NewEvent {
                                     kind: lingtai_core::APPROVED_EVENT_KIND.to_string(),
                                     actor: "dream".to_string(),
                                     payload: serde_json::json!({
@@ -319,6 +322,60 @@ pub async fn audit_pass(
                         let reason = format!("{REASON_PREFIX}unverifiable, needs human review");
                         lt.set_status(&m.id, MemoryStatus::Conflict, "dream", &reason)
                             .await?;
+                        // M86（A3，spec 2026-11-28）：追加落 conflicts 行
+                        // （单侧：left=记忆、right NULL——right NULL = 裁决
+                        // 对象即 left）+ conflicts.opened 事件——纯追加
+                        // （既有置 Conflict 行为不变），行/事件失败 warn
+                        // 不中断轮（沿 append memories.approved 容错惯例）
+                        // 。owner 从记忆 scope 反解（personal:<user> 逆映射
+                        // ，与记忆归属一致；旧格式指针的 team: 等非 personal
+                        // 残留形态无个人归属 → DEFAULT_OWNER 兜底，超管面
+                        // 全量可见）。evidence = LLM 依据脱敏摘要（开态过滤
+                        // 命中入报告，关态直通——B 批②产出侧口径）。
+                        let (llm_reason, rn) = if redact {
+                            redact_text(&v.reason)
+                        } else {
+                            (v.reason.clone(), 0)
+                        };
+                        report.redacted += rn;
+                        let owner = owner_of_scope(m, default_user)
+                            .unwrap_or_else(|| crate::encode::DEFAULT_OWNER.to_string());
+                        match lt
+                            .store
+                            .insert_conflict(&NewConflict {
+                                owner,
+                                kind: ConflictKind::AuditUnverifiable,
+                                left_id: m.id.clone(),
+                                right_id: None,
+                                evidence: Some(llm_reason),
+                            })
+                            .await
+                        {
+                            Ok(row) => {
+                                if let Err(e) = lt
+                                    .append_event(NewEvent {
+                                        kind: lingtai_core::CONFLICT_OPENED_EVENT_KIND.to_string(),
+                                        actor: "dream".to_string(),
+                                        payload: serde_json::json!({
+                                            "conflict_id": row.id,
+                                            "left": row.left_id,
+                                            "right": row.right_id,
+                                            "kind": row.kind.as_str(),
+                                        }),
+                                    })
+                                    .await
+                                {
+                                    tracing::warn!(memory_id = %m.id, conflict_id = %row.id,
+                                        error = %e,
+                                        "dream audit: append conflicts.opened failed; \
+                                         audit continues");
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(memory_id = %m.id, error = %e,
+                                    "dream audit: insert conflict row failed; audit continues");
+                            }
+                        }
                         tracing::debug!(memory_id = %m.id,
                             "dream audit: unverifiable; marked conflict for human review");
                         report.unverifiable += 1;
@@ -346,13 +403,12 @@ pub async fn audit_pass(
         "errors": report.errors,
         "redacted": report.redacted,
     });
-    lt.store
-        .append_event(&NewEvent {
-            kind: "dream.audit".into(),
-            actor: "dream".into(),
-            payload,
-        })
-        .await?;
+    lt.append_event(NewEvent {
+        kind: "dream.audit".into(),
+        actor: "dream".into(),
+        payload,
+    })
+    .await?;
     Ok(report)
 }
 
@@ -676,6 +732,7 @@ mod tests {
             agent: "claude-code".into(),
             content: "c".into(),
             purged_at: None,
+            untrusted: false,
         };
         let mut m = mem_with_sources(&[]);
         m.sources = vec![format!(

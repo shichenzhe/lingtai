@@ -39,8 +39,9 @@ use anyhow::{Context, Result, anyhow};
 use crate::backend::{NewEdge, ReplaceKind, ScopeView, StoreBackend, TranscriptUpsert, VersionRow};
 use crate::index::{HitExplain, Indexer, MemFilter, SearchHit};
 use crate::model::{
-    CoreError, Memory, MemoryStatus, NewEvent, NewMemory, NewTranscript, ProposalKind,
-    ProposalPatch, TranscriptRecord, proposal_kind_of,
+    ConflictAction, ConflictRecord, ConflictSide, ConflictStatus, CoreError, Memory, MemoryStatus,
+    NewEvent, NewMemory, NewTranscript, ProposalKind, ProposalPatch, TranscriptRecord,
+    proposal_kind_of,
 };
 use crate::sqlite::SqliteStore;
 use crate::vector::{Embedder, Reranker, SearchWeights, TypeWeights, recency_boost, rrf_fuse};
@@ -121,6 +122,19 @@ pub const EVENT_MEMORY_DEPRECATE_PROPOSED: &str = "memory.deprecate_proposed";
 pub const EVENT_MEMORY_DEPRECATE_APPLIED: &str = "memory.deprecate_applied";
 /// （M52）检索反馈信号事件 kind（采集面唯一写入门面 `Lingtai::feedback`）。
 pub const EVENT_MEMORY_FEEDBACK: &str = "memory.feedback";
+/// （M86 A3，spec 2026-11-28）矛盾记录落表事件 kind：dream 两分支
+/// （audit_write new_suspect / audit unverifiable）置 Conflict 后追加落
+/// conflicts 行时照落，payload 带 `conflict_id`/`left`/`right`/`kind`
+/// （additive 四键；right 单侧形态显式 null）。沿 events 表既有
+/// `<域>.<动作>` 命名风格（dream.encode / memories.approved / …）。
+pub const CONFLICT_OPENED_EVENT_KIND: &str = "conflicts.opened";
+/// （M86 A3，T4）矛盾裁决终态事件 kind：门面 [`Lingtai::resolve_conflict`]
+/// 单点落（REST `POST /api/conflicts/{id}/resolve` 的后端），payload 四键
+/// additive：`conflict_id`/`action`（confirm|dismiss）/`keep`
+/// （left|right；单侧 confirm 与 dismiss 显式 null）/`actor`（M80 口径
+/// `human:<user>`，无鉴权回落既有 fallback）。失败仅 warn 不炸响应——
+/// 行与记忆迁移已事务提交，事件是审计旁路（conflicts.opened 同款容错）。
+pub const CONFLICT_RESOLVED_EVENT_KIND: &str = "conflicts.resolved";
 /// 联动失效的系统身份（R-M14-2）：沿 human:/dream/sync: 惯例的 actor
 /// 常量——重捕获是 capture 子系统的机器行为，非人工编辑。
 const INVALIDATE_ACTOR: &str = "capture";
@@ -314,6 +328,12 @@ pub struct Lingtai {
     /// T1 `ensure_edge_hops` / serve `DreamCfg::entity_graph_hops` 同
     /// 口径）。读取时克隆快照，不跨 await 持锁。
     entity_graph: RwLock<(bool, u32)>,
+    /// dream run 上下文（M86 A4，spec 2026-11-28）：scheduler 轮内在位
+    /// 的 run_id（小写 ULID）——轮首 set / 轮尾 clear；缺省 None = 无
+    /// run 语义（CLI 直跑路径与历史事件同态）。事件门面
+    /// [`Self::append_event`] 读本槽向 payload 注 `run_id` additive 键。
+    /// 读取克隆快照，不跨 await 持锁（embedder 同款纪律）。
+    run_context: Arc<RwLock<Option<String>>>,
 }
 
 impl Lingtai {
@@ -336,7 +356,7 @@ impl Lingtai {
         std::fs::create_dir_all(data_dir)
             .with_context(|| format!("create data dir {}", data_dir.display()))?;
         let store = SqliteStore::open_with_dims(&data_dir.join("lingtai.db"), dims)?;
-        let mems = store.list_memories(None, None, None, u32::MAX, 0)?;
+        let mems = store.list_memories(None, None, None, None, None, u32::MAX, 0)?;
         Self::assemble(data_dir, Arc::new(store), mems)
     }
 
@@ -358,7 +378,9 @@ impl Lingtai {
         let mems = if store.bm25_native() {
             Vec::new()
         } else {
-            store.list_memories(None, None, None, u32::MAX, 0).await?
+            store
+                .list_memories(None, None, None, None, None, u32::MAX, 0)
+                .await?
         };
         Self::assemble(data_dir, store, mems)
     }
@@ -444,6 +466,9 @@ impl Lingtai {
             // M47 T3：实体图谱查询面缺省关（enabled=false——[dream.entity_graph]
             // 缺省一致的零漂移态；serve 启动按配置注入）
             entity_graph: RwLock::new((false, 1)),
+            // M86 A4：dream run 上下文缺省 None（无 run 语义——scheduler
+            // 轮首 set / 轮尾 clear；CLI 直跑路径恒走缺省态）
+            run_context: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -634,6 +659,168 @@ impl Lingtai {
             })
             .await?;
         Ok(())
+    }
+
+    /// （M86 A4）设置 dream run 上下文（scheduler 轮首调用）：此后经
+    /// [`Self::append_event`] 门面写入的事件 payload 自动附 `run_id`
+    /// additive 键（payload 已含显式 `run_id` 时不覆盖——or_insert 语义）。
+    pub fn set_dream_run_context(&self, run_id: &str) {
+        *self.run_context.write().unwrap() = Some(run_id.to_string());
+    }
+
+    /// （M86 A4）清除 dream run 上下文（scheduler 轮尾调用）：清除后
+    /// 门面事件回到无 `run_id` 键（与 CLI 直跑路径 / 历史事件同态——
+    /// tick 间隙的调度器外事件不归属任何 run）。
+    pub fn clear_dream_run_context(&self) {
+        *self.run_context.write().unwrap() = None;
+    }
+
+    /// （M86 A4）run 上下文读数快照（观测/测试面；克隆不持锁）。
+    pub fn dream_run_context(&self) -> Option<String> {
+        self.run_context.read().unwrap().clone()
+    }
+
+    /// （M86 A4，spec 2026-11-28）事件门面：
+    /// [`StoreBackend::append_event`] 的 `run_id` 注入单点。dream 十
+    /// pass 事件（含 pass 内的 conflicts.opened / memories.approved 等
+    /// 追加事件）经本方法写入——[`Self::dream_run_context`] 在位时自动
+    /// 向 payload 注 `run_id` additive 键；None（缺省 / 已 clear）或
+    /// payload 已含显式键 → 原样透传（零漂移）。**门面外直写 store 的
+    /// 既有路径**（login / ingest / retention / webhook / mem_feedback
+    /// 等用户触发面）不经本方法——不带 run 键，与历史行为逐字节一致。
+    /// 非对象 payload 直通不注入（dream 事件 payload 恒为对象，现无
+    /// 此形态调用方——防御口径记 T5 报告）。
+    pub async fn append_event(&self, ev: NewEvent) -> Result<String> {
+        let mut ev = ev;
+        if let Some(run_id) = self.dream_run_context() {
+            if let Some(obj) = ev.payload.as_object_mut() {
+                obj.entry("run_id").or_insert(serde_json::json!(run_id));
+            }
+        }
+        self.store.append_event(&ev).await
+    }
+
+    /// （M86 A3，T4）矛盾裁决门面：人工裁决终态**单点**（REST
+    /// `POST /api/conflicts/{id}/resolve` 的后端；未来 CLI/UI 同走此口）。
+    /// 四分支状态机（`action` × 矛盾对形态）：
+    /// - **双侧 confirm**（`right_id` 在场，必带 `keep`）：keep=left 弃
+    ///   right / keep=right 弃 left——被弃侧走既有 archived 链（旧行快照
+    ///   入版本链，reason = `conflict resolved by <actor>: keep <kept_id>`
+    ///   ——可回滚），kept 侧 Conflict 态恢复 active（本就 active 幂等
+    ///   跳过，DAO 判定）；
+    /// - **单侧 confirm**（right NULL）：裁决对象即 left（T3 审查背书的
+    ///   `right.unwrap_or(left)` 统一式）——恢复 active，无弃置；
+    /// - **dismiss**：误报——在场两侧 Conflict 态恢复 active，行 →
+    ///   dismissed。
+    ///
+    /// keep 形态对合（`Invalid` → 400）：双侧 confirm 缺 keep / 单侧
+    /// confirm 带 keep / dismiss 带 keep 均拒——**keep 在场 ⟺ confirm ∧
+    /// 双侧**（静默忽略会掩盖调用方把单侧当双侧的建模错误，T4 设计
+    /// 裁定）。行与记忆态由 DAO 单事务落定（已裁决再裁 / 目标记忆态
+    /// 不符 → `IllegalTransition`，serve 409 两形态）；成功后逐行同步
+    /// 检索索引（archived/conflict 即时对检索不可见，R-M2-4）+ 落
+    /// [`CONFLICT_RESOLVED_EVENT_KIND`] 审计事件（warn-not-fail）。
+    /// 返回终态行（serve 原样透出）。
+    pub async fn resolve_conflict(
+        &self,
+        id: &str,
+        action: ConflictAction,
+        keep: Option<ConflictSide>,
+        actor: &str,
+    ) -> Result<ConflictRecord> {
+        let row = self
+            .store
+            .get_conflict(id)
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("conflict {id}")))?;
+        // keep 形态对合（Invalid → 400）
+        match action {
+            ConflictAction::Confirm => match (row.right_id.is_some(), keep) {
+                (true, None) => {
+                    return Err(CoreError::Invalid(
+                        "双侧矛盾对 confirm 必带 keep（left|right）".to_string(),
+                    )
+                    .into());
+                }
+                (false, Some(_)) => {
+                    return Err(CoreError::Invalid(
+                        "单侧矛盾对（right 缺席）confirm 不收 keep——裁决对象即 left，\
+                         confirm = 恢复 active"
+                            .to_string(),
+                    )
+                    .into());
+                }
+                _ => {}
+            },
+            ConflictAction::Dismiss => {
+                if keep.is_some() {
+                    return Err(CoreError::Invalid(
+                        "dismiss 不收 keep（keep 仅 confirm 消费）".to_string(),
+                    )
+                    .into());
+                }
+            }
+        }
+        // 迁移决定（DAO 单事务执行；restore 的 active 侧由 DAO 幂等跳过）
+        let to = match action {
+            ConflictAction::Confirm => ConflictStatus::Resolved,
+            ConflictAction::Dismiss => ConflictStatus::Dismissed,
+        };
+        let (abandon, restore): (Vec<String>, Vec<String>) = match (action, keep) {
+            (ConflictAction::Confirm, Some(ConflictSide::Left)) => (
+                vec![row.right_id.clone().expect("双侧形态已由前置对合担保")],
+                vec![row.left_id.clone()],
+            ),
+            (ConflictAction::Confirm, Some(ConflictSide::Right)) => (
+                vec![row.left_id.clone()],
+                vec![row.right_id.clone().expect("双侧形态已由前置对合担保")],
+            ),
+            // 单侧 confirm：裁决对象即 left（right.unwrap_or(left) 统一式）
+            (ConflictAction::Confirm, None) => (Vec::new(), vec![row.left_id.clone()]),
+            // dismiss：双侧在场则两侧都送恢复（active 侧 DAO 幂等跳过）
+            (ConflictAction::Dismiss, _) => {
+                let mut restore = vec![row.left_id.clone()];
+                if let Some(r) = row.right_id.clone() {
+                    restore.push(r);
+                }
+                (Vec::new(), restore)
+            }
+        };
+        let kept = match keep {
+            Some(ConflictSide::Left) => row.left_id.clone(),
+            Some(ConflictSide::Right) => row.right_id.clone().expect("双侧形态已由前置对合担保"),
+            // 单侧 confirm 的 kept = 裁决对象（统一式）
+            None => row.right_id.clone().unwrap_or_else(|| row.left_id.clone()),
+        };
+        let (resolution, reason) = match action {
+            ConflictAction::Confirm => (
+                format!("keep {kept}"),
+                format!("conflict resolved by {actor}: keep {kept}"),
+            ),
+            ConflictAction::Dismiss => (
+                "dismiss false positive".to_string(),
+                format!("conflict dismissed by {actor}: false positive"),
+            ),
+        };
+        let outcome = self
+            .store
+            .resolve_conflict(id, to, &resolution, actor, &abandon, &restore, &reason)
+            .await?;
+        for m in &outcome.migrated {
+            self.sync_index(m);
+        }
+        self.audit_event(
+            CONFLICT_RESOLVED_EVENT_KIND,
+            actor,
+            serde_json::json!({
+                "conflict_id": id,
+                "action": action.as_str(),
+                "keep": keep.map(|s| s.as_str()),
+                "actor": actor,
+            }),
+        )
+        .await;
+        Ok(outcome.conflict)
     }
 
     /// 审计事件写（失败仅 warn——提案/apply 已持久，审计是安全网非门闩；
@@ -869,7 +1056,8 @@ impl Lingtai {
     /// M1 契约面：恒本地 tantivy [`Indexer::search`]——M16 起 hybrid 面
     /// （[`Self::hybrid_search`] 系）才分路引擎内置 BM25（见
     /// [`Self::bm25_channel`]）；pg_search 形态下本同步口不再是有服务的
-    /// 检索路径（tantivy 为空索引），行为上返回空命中。
+    /// 检索路径（tantivy 为空索引），行为上返回空命中。M86 A2：本口
+    /// 不经门面回填，`sources` 恒空——溯源指针消费走 hybrid 检索面。
     pub fn search(&self, q: &str, f: &MemFilter, limit: usize) -> Result<Vec<SearchHit>> {
         self.index.search(q, f, limit.max(1))
     }
@@ -887,6 +1075,8 @@ impl Lingtai {
     /// 实证 209 次 `neighbor retrieval failed` 的同类根因（merge 退化路 /
     /// upgrade 主路）单点关死。REST 检索面（hybrid/pure）与同步契约口
     /// [`Self::search`] 不受波及（用户键入查询的严格 400 语义不动）。
+    /// M86 A2：dream 相似检索消费本口，`sources` 恒空不回填（无溯源
+    /// 消费面，回填只上 hybrid 检索路）。
     pub async fn bm25_search(
         &self,
         q: &str,
@@ -1709,9 +1899,13 @@ impl Lingtai {
         // 读证：view 在场（M10-TA2 行级 ACL）本就覆盖本条件——子句为
         // 触发面自明的恒等并入（行为零变化），并使触发面对 M48 语义
         // grep 可见。
+        // M86 A7：NOT 排除在场同触发面（候选超采记档倍率 = 同款 3×/CAP
+        // ——排除项占召回槽位不补拉，倍率为 limit 窗预留存活候选）。
         let time = f.time.as_ref().filter(|t| !t.is_empty());
         let private_in_flight = view.is_some_and(|v| v.private_roots_in_flight());
-        let prefilter = view.is_some() || private_in_flight || time.is_some();
+        let not_filter = f.not_type.as_ref().is_some_and(|v| !v.is_empty())
+            || f.not_scope.as_ref().is_some_and(|v| !v.is_empty());
+        let prefilter = view.is_some() || private_in_flight || time.is_some() || not_filter;
         let hybrid_recall = *self.hybrid_recall.read().unwrap();
         let recall = if prefilter {
             BM25_WEIGHT_WINDOW_CAP.min(hybrid_recall.max(limit.saturating_mul(3)))
@@ -1814,6 +2008,20 @@ impl Lingtai {
                     .is_some_and(|m| range.contains_created(&m.created_at))
             });
         }
+        // M86 A7：NOT 排除（BM25 路，融合前——M13 时间过滤同点位同
+        // 口径）：候选元数据集（load_candidates 经 SQL NOT 下推）已不含
+        // 排除行，BM25 命中按成员资格滤除（tantivy/pg_search 两轨的 BM25
+        // 面不感知 NOT——排除在此收口；候选缺项按 fail-closed 同判）。
+        // 向量路候选在下方 knn 结果的 by_id 成员滤除点同源后滤（KnnFilter
+        // 不扩展——排除项占召回槽位不补拉，极端全排场景结果为空属
+        // 预期语义，spec 记档）。
+        if not_filter {
+            bm25.retain(|h| by_id.contains_key(h.id.as_str()));
+        }
+        // by_id 交集保留作防御网（向量行悬空/索引与底账瞬时不一致时不
+        // 浮现）；M86 A7 起本点兼为向量路的 NOT 后滤点——by_id 经
+        // load_candidates 的 SQL NOT 下推已不含排除行，knn 返回的排除项
+        // 在此滤除（KnnFilter 不扩展，融合后后滤口径——见上方 A7 注记）
         let mut scored: Vec<(f32, String)> = self
             .store
             .knn_ranged(&qvec, recall, &f.knn_filter(), time)
@@ -2102,7 +2310,9 @@ impl Lingtai {
         // 分路贡献分解（M11，R-M11-3——恒等式 final = rrf×(1+boost?+cw)×
         // type_w?，权重关/候选缺项时因子按缺失/0/1 形态如实呈现——M40
         // 起 type 项入分解，未开/identity 时键不出现零漂移；M45 起
-        // pre_mmr_rank 述 MMR 序位移，选择段执行时在场，不进恒等式）
+        // pre_mmr_rank 述 MMR 序位移，选择段执行时在场，不进恒等式）；
+        // M86 A2 起 sources 自候选元数据回带（by_id 已在场零额外查询，
+        // 候选缺项的瞬时漂移防御路径回空）
         let bm25_by_id: HashMap<&str, &SearchHit> =
             bm25.iter().map(|h| (h.id.as_str(), h)).collect();
         let mut hits = Vec::with_capacity(order.len());
@@ -2130,6 +2340,10 @@ impl Lingtai {
                 score,
                 snippet,
                 explain: explanation,
+                sources: by_id
+                    .get(id.as_str())
+                    .map(|m| m.sources.clone())
+                    .unwrap_or_default(),
             });
         }
         // M5-T1：命中 id 异步回写 last_accessed_at（收口点——REST search /
@@ -2175,9 +2389,13 @@ impl Lingtai {
         // 槽位（M27 W1）缺省 30 = 改前逐字节零漂移。M48 §3 扩窗缓解
         // （R-M48-5 deferred 的过渡方案）：private 根在飞视同过滤在飞，
         // 同款倍率/上限——view 在场本就覆盖（恒等子句，触发面自明）。
+        // M86 A7：NOT 排除在场同触发面（候选超采记档倍率 = 同款 3×/CAP，
+        // 与融合路 prefilter 对称——排除项占召回槽位不补拉）。
         let time = f.time.as_ref().filter(|t| !t.is_empty());
         let private_in_flight = view.is_some_and(|v| v.private_roots_in_flight());
-        let mult = if view.is_some() || private_in_flight || time.is_some() {
+        let not_filter = f.not_type.as_ref().is_some_and(|v| !v.is_empty())
+            || f.not_scope.as_ref().is_some_and(|v| !v.is_empty());
+        let mult = if view.is_some() || private_in_flight || time.is_some() || not_filter {
             3
         } else {
             1
@@ -2204,15 +2422,17 @@ impl Lingtai {
         // O(1)）先行：库内无 TTL 行时纯 BM25 降级路不付全量候选加载
         // 成本（无 TTL 世界回到零额外加载，行为零漂移）。**加载失败
         // 分流**：view/time 在场 → 上抛（fail-closed 原语义，权限/时间
-        // 面不得放行未过滤结果）；仅 TTL 面在场 → 降级不滤（元数据不可
-        // 得 = 无法判过期，与缺项保活同款 fail-open——可用性面不阻断
-        // 检索，TouchFail 注入面回归锁定）。
+        // 面不得放行未过滤结果）；NOT 在场 → 同上抛（M86 A7 rebase 裁定：
+        // 排除语义要求候选集完整才能判「非排除」，放行未过滤结果=可能
+        // 泄漏被排除行——与 view/time 同为正确性面 fail-closed）；仅
+        // TTL 面在场 → 降级不滤（元数据不可得 = 无法判过期，与缺项保活
+        // 同款 fail-open——可用性面不阻断检索，TouchFail 注入面回归锁定）。
         let ttl_gate = !f.include_expired && self.store.has_ttl_memories().await.unwrap_or(true);
-        if view.is_some() || time.is_some() || ttl_gate {
+        if view.is_some() || time.is_some() || ttl_gate || not_filter {
             let candidates = match self.load_candidates(f).await {
                 Ok(c) => c,
                 Err(e) => {
-                    if view.is_some() || time.is_some() {
+                    if view.is_some() || time.is_some() || not_filter {
                         return Err(e);
                     }
                     tracing::warn!(
@@ -2248,11 +2468,49 @@ impl Lingtai {
                     Some(m) => m.expires_at.as_deref().is_none_or(|e| e > now.as_str()),
                 });
             }
+            // M86 A7：NOT 排除——候选集（SQL NOT 下推）已不含排除行，
+            // 按成员资格滤除（BM25 面不感知 NOT，排除在此收口；缺项
+            // fail-closed 同判——与融合路同口径）
+            if not_filter {
+                hits.retain(|h| by_id.contains_key(h.id.as_str()));
+            }
         }
         let mut hits = self.reweight_hits(hits, f, &pure_ctx, explain).await;
         hits.truncate(limit);
+        // M86 A2：溯源指针回填（纯 BM25 降级路）——BM25 通道产物不带底账
+        // sources 列（tantivy schema / pg_search SELECT 均无），截断后按命中
+        // id 批取（≤limit 行主键查，单次小查询）；失败仅 warn 留空
+        //（可用性面，检索结果不受损——降级铁则）
+        self.backfill_hit_sources(&mut hits).await;
         self.touch_hits_async(&hits);
         Ok(hits)
+    }
+
+    /// 纯 BM25 降级路的 `SearchHit.sources` 回填单点（M86 A2）：按命中 id
+    /// 批取底账行回带溯源指针（消费方免二次 `mem_source`）。融合路不走
+    /// 本口——组装点候选元数据已在场（by_id，零额外查询）。批取失败仅
+    /// warn 留空：sources 是可用性增益件非正确性路径（命中集本身不受
+    /// 影响，与 rerank/MMR 失败保序同款铁则）。
+    async fn backfill_hit_sources(&self, hits: &mut [SearchHit]) {
+        if hits.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
+        match self.store.memories_by_ids(&ids).await {
+            Ok(rows) => {
+                let by_id: HashMap<&str, &Memory> =
+                    rows.iter().map(|m| (m.id.as_str(), m)).collect();
+                for h in hits.iter_mut() {
+                    if let Some(m) = by_id.get(h.id.as_str()) {
+                        h.sources = m.sources.clone();
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(
+                error = %e,
+                "hit sources backfill failed; hits stay without sources (search unaffected)"
+            ),
+        }
     }
 
     /// 单条加权因子分解（M5-T1 公式 `base * (1 + recency_boost + w_c·conf)`
@@ -2428,10 +2686,24 @@ impl Lingtai {
     /// MemFilter → 向量路候选记忆（type/scope 过滤 + active|pending 可见性，
     /// 与 [`Indexer::search`] 的状态语义一致）。M62 起 type/scope 列表原样
     /// 下推（SQL IN / 段列表 OR——字段内 OR 语义与 tantivy/knn 同口径）。
+    /// M86 A7：not_type/not_scope 同随 SQL 下推——候选集（= 两路融合管线
+    /// 的 by_id 元数据面）**不含排除行**：向量路候选在下方 knn 结果的
+    /// by_id 成员滤除点后滤（KnnFilter 不扩展，融合后后滤口径），BM25 路
+    /// 命中按 by_id 成员资格滤除（M13 时间过滤同点位）。召回窗口固定、
+    /// 排除项占槽不补拉（候选超采由 prefilter 触发面 3× 倍率承载——
+    /// 记档倍率同 M10/M13）。
     async fn load_candidates(&self, f: &MemFilter) -> Result<Vec<Memory>> {
         let mems = self
             .store
-            .list_memories(f.type_.as_deref(), None, f.scope.as_deref(), u32::MAX, 0)
+            .list_memories(
+                f.type_.as_deref(),
+                None,
+                f.scope.as_deref(),
+                f.not_type.as_deref(),
+                f.not_scope.as_deref(),
+                u32::MAX,
+                0,
+            )
             .await?;
         Ok(mems
             .into_iter()
@@ -2509,6 +2781,8 @@ impl Lingtai {
                 None,
                 None,
                 Some(&[scope.to_string()][..]),
+                None,
+                None,
                 None,
                 None,
                 true,
@@ -2776,7 +3050,12 @@ mod tests {
         assert!(meta.is_file() && meta.len() > 0);
         // 快照自包含：可直接作为新库打开并读出记忆
         let s2 = crate::sqlite::SqliteStore::open(&p).unwrap();
-        assert_eq!(s2.list_memories(None, None, None, 10, 0).unwrap().len(), 1);
+        assert_eq!(
+            s2.list_memories(None, None, None, None, None, 10, 0)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     /// M6-B2：启动清扫 backups 目录的快照 `.tmp` 残留（上一进程强退的
@@ -3025,6 +3304,7 @@ mod tests {
             agent: "claude-code".into(),
             content: "旧分支内容（已不存在于 transcripts 表——联动只按 old 记录构造查询键）".into(),
             purged_at: None,
+            untrusted: false,
         };
         for i in 0..105 {
             let mut m = nm(&format!("失效面条目 {i:03}：内容各异"));
@@ -3053,7 +3333,15 @@ mod tests {
         // 库内终态不受截断影响：105 条全数 conflict
         let conflicts = lt
             .store
-            .list_memories(None, Some(&MemoryStatus::Conflict), None, u32::MAX, 0)
+            .list_memories(
+                None,
+                Some(&MemoryStatus::Conflict),
+                None,
+                None,
+                None,
+                u32::MAX,
+                0,
+            )
             .await
             .unwrap()
             .len();
@@ -3078,6 +3366,7 @@ mod tests {
                     session_id: "s-e".into(),
                     agent: "claude".into(),
                     content: "内容".into(),
+                    untrusted: false,
                 })
                 .await
                 .unwrap_err();
@@ -3120,6 +3409,7 @@ mod tests {
             session_id: "s-iso".into(),
             agent: "claude".into(),
             content: content.into(),
+            untrusted: false,
         };
         // alice 首归档（无旧行不联动）+ 回退分叉（Rewrite）：只软失效本人库
         lt.capture_transcript(&cap("alice", "分支甲的会话流水"))
@@ -3172,6 +3462,7 @@ mod tests {
             session_id: "s-m35".into(),
             agent: "claude-code".into(),
             content: "窗内消息拼接".into(),
+            untrusted: false,
         };
         // 非 UTC 偏移输入 → 既有行同款 UTC Z 形（Nanos）
         let up = lt
@@ -3218,6 +3509,7 @@ mod tests {
             session_id: "s-m35b".into(),
             agent: "claude-code".into(),
             content: "内容".into(),
+            untrusted: false,
         };
         let before = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3904,6 +4196,62 @@ mod hybrid_tests {
         assert_eq!(reqs.len(), 1);
     }
 
+    /// A2（M86 T6）：检索命中带回 sources 溯源指针——纯 BM25 降级路
+    /// （embedder 缺席 = 缺省零注入形态，最常见部署面）：播种带双指针行，
+    /// hybrid_search 命中后 `hit.sources` 逐指针回带（消费方免二次
+    /// `mem_source`）。
+    #[tokio::test]
+    async fn search_hit_sources_pure_bm25_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let mut nm = sem(None, "A2溯源锚 带指针的正文", "personal:hjx");
+        nm.sources = vec!["lt:t:m1/sess/0001".into(), "lt:e:8f2c".into()];
+        let added = lt.add(nm).await.unwrap();
+
+        let hits = lt
+            .hybrid_search("A2溯源锚", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        let h = hits.iter().find(|h| h.id == added.id).expect("应命中");
+        assert_eq!(
+            h.sources,
+            vec!["lt:t:m1/sess/0001".to_string(), "lt:e:8f2c".to_string()],
+            "纯 BM25 路 hit.sources 回指针列表"
+        );
+    }
+
+    /// A2（M86 T6）：融合路（embedder 在场）同口径——组装点自候选元数据
+    /// （by_id，load_candidates 已在场零额外查询）回填；向量路带进的
+    /// 命中（与 BM25 零词重叠）同样回指针，锁回填不挑路。
+    #[tokio::test]
+    async fn search_hit_sources_hybrid_fusion_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let mut nm = sem(None, A_BODY, "personal:hjx");
+        nm.sources = vec!["lt:t:m1/sess/0002".into()];
+        let a = lt.add(nm).await.unwrap();
+        lt.store
+            .upsert_vector(&a.id, 2, &[0.99, 0.1])
+            .await
+            .unwrap();
+        let server = query_embedding_server().await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        let h = hits
+            .iter()
+            .find(|h| h.id == a.id)
+            .expect("向量路应带进命中（前置同 hybrid 铁证测试）");
+        assert_eq!(
+            h.sources,
+            vec!["lt:t:m1/sess/0002".to_string()],
+            "融合路 hit.sources 回指针列表"
+        );
+    }
+
     /// RRF 融合常数 k 注入（M12，`[search] rrf_k` 贯通）：缺省 [`RRF_K`]=60，
     /// `set_rrf_k` 改写融合分值（语料 BM25 零命中 → a 路空，纯向量路
     /// rank1/rank2 → 1/(k+1) / 1/(k+2)，手算锚定）；0 钳 1（退化配置守卫）。
@@ -4113,6 +4461,7 @@ mod hybrid_tests {
                     session_id: format!("s-{i}"),
                     agent: "claude-code".into(),
                     content: format!("会话原文 {i}"),
+                    untrusted: false,
                 })
                 .await
                 .unwrap();
@@ -4295,6 +4644,7 @@ mod hybrid_tests {
                 session_id: "s-1".into(),
                 agent: "claude-code".into(),
                 content: content.into(),
+                untrusted: false,
             })
             .await
             .unwrap();
@@ -5687,7 +6037,7 @@ mod hybrid_tests {
     async fn accessed_map(lt: &Lingtai, ids: &[String]) -> Vec<bool> {
         let mems = lt
             .store
-            .list_memories(None, None, None, u32::MAX, 0)
+            .list_memories(None, None, None, None, None, u32::MAX, 0)
             .await
             .unwrap();
         ids.iter()
@@ -7873,6 +8223,8 @@ mod hybrid_tests {
             type_: Option<&[MemoryType]>,
             status: Option<&MemoryStatus>,
             scope: Option<&[String]>,
+            not_type: Option<&[MemoryType]>,
+            not_scope: Option<&[String]>,
             limit: u32,
             offset: u32,
         ) -> anyhow::Result<Vec<Memory>> {
@@ -7884,6 +8236,8 @@ mod hybrid_tests {
                 type_,
                 status,
                 scope,
+                not_type,
+                not_scope,
                 limit,
                 offset,
             )
@@ -7894,6 +8248,8 @@ mod hybrid_tests {
             type_: Option<&[MemoryType]>,
             status: Option<&MemoryStatus>,
             scope: Option<&[String]>,
+            not_type: Option<&[MemoryType]>,
+            not_scope: Option<&[String]>,
             view: &crate::backend::ScopeView,
             limit: u32,
             offset: u32,
@@ -7906,6 +8262,8 @@ mod hybrid_tests {
                 type_,
                 status,
                 scope,
+                not_type,
+                not_scope,
                 view,
                 limit,
                 offset,
@@ -7919,6 +8277,8 @@ mod hybrid_tests {
             type_: Option<&[MemoryType]>,
             status: Option<&MemoryStatus>,
             scope: Option<&[String]>,
+            not_type: Option<&[MemoryType]>,
+            not_scope: Option<&[String]>,
             view: Option<&crate::backend::ScopeView>,
             range: Option<&crate::backend::TimeRange>,
             exclude_expired: bool,
@@ -7933,6 +8293,8 @@ mod hybrid_tests {
                 type_,
                 status,
                 scope,
+                not_type,
+                not_scope,
                 view,
                 range,
                 exclude_expired,
@@ -8596,6 +8958,68 @@ mod hybrid_tests {
         ) -> anyhow::Result<Vec<crate::backend::Event>> {
             crate::backend::StoreBackend::list_events_by_kind(self.inner.as_ref(), kind, limit)
                 .await
+        }
+        // M86 A4：trait 扩口（编译期强制补齐）——转发即可（毒针面无
+        // dream runs 注入）
+        async fn list_dream_run_events(
+            &self,
+            run_id: Option<&str>,
+            limit: u32,
+        ) -> anyhow::Result<Vec<crate::backend::Event>> {
+            crate::backend::StoreBackend::list_dream_run_events(self.inner.as_ref(), run_id, limit)
+                .await
+        }
+        // M86 A3：trait 扩口（编译期强制补齐）——转发即可（毒针面只覆盖
+        // touch/list/aliases/knn/vectors，矛盾裁决表无注入面）
+        async fn insert_conflict(
+            &self,
+            c: &crate::model::NewConflict,
+        ) -> anyhow::Result<crate::model::ConflictRecord> {
+            crate::backend::StoreBackend::insert_conflict(self.inner.as_ref(), c).await
+        }
+        async fn list_conflicts(
+            &self,
+            owner: Option<&str>,
+            statuses: &[crate::model::ConflictStatus],
+            limit: u32,
+        ) -> anyhow::Result<Vec<crate::model::ConflictRecord>> {
+            crate::backend::StoreBackend::list_conflicts(
+                self.inner.as_ref(),
+                owner,
+                statuses,
+                limit,
+            )
+            .await
+        }
+        async fn get_conflict(
+            &self,
+            id: &str,
+        ) -> anyhow::Result<Option<crate::model::ConflictRecord>> {
+            crate::backend::StoreBackend::get_conflict(self.inner.as_ref(), id).await
+        }
+        // M86 T4：trait 扩口（编译期强制补齐）——纯转发（毒针面无矛盾
+        // 裁决注入面）
+        async fn resolve_conflict(
+            &self,
+            id: &str,
+            to: crate::model::ConflictStatus,
+            resolution: &str,
+            actor: &str,
+            abandon: &[String],
+            restore: &[String],
+            reason: &str,
+        ) -> anyhow::Result<crate::model::ConflictResolution> {
+            crate::backend::StoreBackend::resolve_conflict(
+                self.inner.as_ref(),
+                id,
+                to,
+                resolution,
+                actor,
+                abandon,
+                restore,
+                reason,
+            )
+            .await
         }
         async fn snapshot_to(&self, dst: &std::path::Path) -> anyhow::Result<()> {
             crate::backend::StoreBackend::snapshot_to(self.inner.as_ref(), dst).await
@@ -9269,7 +9693,15 @@ mod graph_hits_tests {
 
     async fn mem_id_of(lt: &Lingtai, scope: &str) -> String {
         lt.store
-            .list_memories(None, None, Some(&[scope.to_string()][..]), 10, 0)
+            .list_memories(
+                None,
+                None,
+                Some(&[scope.to_string()][..]),
+                None,
+                None,
+                10,
+                0,
+            )
             .await
             .unwrap()
             .first()

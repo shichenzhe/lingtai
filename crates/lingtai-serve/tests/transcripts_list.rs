@@ -101,6 +101,7 @@ async fn seed_at(
             session_id: session.into(),
             agent: "claude-code".into(),
             content: content.into(),
+            untrusted: false,
         },
         Some(at),
     )
@@ -119,6 +120,7 @@ async fn seed_bulk(lt: &Lingtai, session: &str) {
             session_id: session.into(),
             agent: "claude-code".into(),
             content: "bulk row".into(),
+            untrusted: false,
         })
         .await
         .unwrap();

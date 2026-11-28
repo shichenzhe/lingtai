@@ -237,7 +237,7 @@ async fn direct_search_uses_hybrid_vector_recall() {
     {
         let mems = lt
             .store
-            .list_memories(None, None, None, 10, 0)
+            .list_memories(None, None, None, None, None, 10, 0)
             .await
             .unwrap();
         let b = mems.iter().find(|m| m.id != a.id).unwrap();
@@ -1061,6 +1061,8 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         type_: Option<&[lingtai_core::model::MemoryType]>,
         status: Option<&lingtai_core::model::MemoryStatus>,
         scope: Option<&[String]>,
+        not_type: Option<&[lingtai_core::model::MemoryType]>,
+        not_scope: Option<&[String]>,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<lingtai_core::model::Memory>> {
@@ -1069,6 +1071,8 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
             type_,
             status,
             scope,
+            not_type,
+            not_scope,
             limit,
             offset,
         )
@@ -1079,6 +1083,8 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         type_: Option<&[lingtai_core::model::MemoryType]>,
         status: Option<&lingtai_core::model::MemoryStatus>,
         scope: Option<&[String]>,
+        not_type: Option<&[lingtai_core::model::MemoryType]>,
+        not_scope: Option<&[String]>,
         view: &lingtai_core::backend::ScopeView,
         limit: u32,
         offset: u32,
@@ -1088,6 +1094,8 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
             type_,
             status,
             scope,
+            not_type,
+            not_scope,
             view,
             limit,
             offset,
@@ -1099,6 +1107,8 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         type_: Option<&[lingtai_core::model::MemoryType]>,
         status: Option<&lingtai_core::model::MemoryStatus>,
         scope: Option<&[String]>,
+        not_type: Option<&[lingtai_core::model::MemoryType]>,
+        not_scope: Option<&[String]>,
         view: Option<&lingtai_core::backend::ScopeView>,
         range: Option<&lingtai_core::backend::TimeRange>,
         exclude_expired: bool,
@@ -1110,6 +1120,8 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
             type_,
             status,
             scope,
+            not_type,
+            not_scope,
             view,
             range,
             exclude_expired,
@@ -1409,6 +1421,70 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     ) -> anyhow::Result<Vec<lingtai_core::backend::Event>> {
         lingtai_core::backend::StoreBackend::list_events_by_kind(self.inner.as_ref(), kind, limit)
             .await
+    }
+    // M86 A4：trait 扩口（编译期强制补齐）——转发即可
+    async fn list_dream_run_events(
+        &self,
+        run_id: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<lingtai_core::backend::Event>> {
+        lingtai_core::backend::StoreBackend::list_dream_run_events(
+            self.inner.as_ref(),
+            run_id,
+            limit,
+        )
+        .await
+    }
+    // M86 A3：conflicts 三法（trait 义务——纯转发，毒针面只覆盖
+    // transcript/memory 读）
+    async fn insert_conflict(
+        &self,
+        c: &lingtai_core::model::NewConflict,
+    ) -> anyhow::Result<lingtai_core::model::ConflictRecord> {
+        lingtai_core::backend::StoreBackend::insert_conflict(self.inner.as_ref(), c).await
+    }
+    async fn list_conflicts(
+        &self,
+        owner: Option<&str>,
+        statuses: &[lingtai_core::model::ConflictStatus],
+        limit: u32,
+    ) -> anyhow::Result<Vec<lingtai_core::model::ConflictRecord>> {
+        lingtai_core::backend::StoreBackend::list_conflicts(
+            self.inner.as_ref(),
+            owner,
+            statuses,
+            limit,
+        )
+        .await
+    }
+    async fn get_conflict(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<lingtai_core::model::ConflictRecord>> {
+        lingtai_core::backend::StoreBackend::get_conflict(self.inner.as_ref(), id).await
+    }
+    // M86 T4：裁决终态法（trait 义务——纯转发）
+    async fn resolve_conflict(
+        &self,
+        id: &str,
+        to: lingtai_core::model::ConflictStatus,
+        resolution: &str,
+        actor: &str,
+        abandon: &[String],
+        restore: &[String],
+        reason: &str,
+    ) -> anyhow::Result<lingtai_core::model::ConflictResolution> {
+        lingtai_core::backend::StoreBackend::resolve_conflict(
+            self.inner.as_ref(),
+            id,
+            to,
+            resolution,
+            actor,
+            abandon,
+            restore,
+            reason,
+        )
+        .await
     }
     async fn list_acl(&self) -> anyhow::Result<Vec<lingtai_core::backend::AclRow>> {
         lingtai_core::backend::StoreBackend::list_acl(self.inner.as_ref()).await

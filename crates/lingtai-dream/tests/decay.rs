@@ -55,7 +55,7 @@ async fn add_active(lt: &Lingtai, type_: MemoryType, body: &str, confidence: f64
 /// last_accessed_at，污染衰减窗口观察）。
 async fn mem_by_id(lt: &Lingtai, id: &str) -> Memory {
     lt.store
-        .list_memories(None, None, None, u32::MAX, 0)
+        .list_memories(None, None, None, None, None, u32::MAX, 0)
         .await
         .unwrap()
         .into_iter()

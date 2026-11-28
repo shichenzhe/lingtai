@@ -353,6 +353,7 @@ mod tests {
                 session_id: "s-1".into(),
                 agent: "claude-code".into(),
                 content: content.into(),
+                untrusted: false,
             })
             .unwrap();
         (store, row, dir)
@@ -384,6 +385,7 @@ mod tests {
                 session_id: "s-1".into(),
                 agent: "claude-code".into(),
                 content: "v2 重写后的更长原文".into(),
+                untrusted: false,
             })
             .unwrap();
         let stale_hash = content_hash16("v1 原文");

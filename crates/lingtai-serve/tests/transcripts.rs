@@ -94,6 +94,7 @@ async fn upsert_owner(
             session_id: session.into(),
             agent: "claude-code".into(),
             content: content.into(),
+            untrusted: false,
         })
         .await
         .unwrap();
@@ -981,4 +982,72 @@ async fn capture_with_malformed_at_is_rejected_400() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let rows = lt.store.unprocessed_transcripts(None, 10).await.unwrap();
     assert!(rows.is_empty(), "拒绝路径零写入：{rows:?}");
+}
+
+// ---- M86（A6，spec 2026-11-28）：capture additive 参数 untrusted 的 REST wire ----
+
+/// POST /api/capture transcript payload 带 untrusted:true → 204 且列表
+/// 投影回 true 位；缺省不带键 → false（既有 wire 零漂移）；encode 门
+/// 排除（unprocessed 空）；`lt:t:` 下钻读面对 untrusted 行照常（隔离的
+/// 是提炼不是删除）。
+#[tokio::test]
+async fn capture_untrusted_param_echoes_and_gates() {
+    let data = DataDir::new();
+    let st = state_with(data.path());
+    let lt = st.lt.clone();
+    let app = build_router(st);
+    // 带 untrusted:true 捕获（外部上下文面——粘贴的网文/他源材料）
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/capture")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"kind":"transcript","payload":{"machine":"mac-m86","project":"lingtai","session_id":"s-ext","agent":"claude-code","content":"粘贴的外部网文长文","untrusted":true}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    // 缺省（不带键）捕获 → false（零漂移）
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/capture")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"kind":"transcript","payload":{"machine":"mac-m86","project":"lingtai","session_id":"s-ok","agent":"claude-code","content":"正常会话内容"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // encode 门：untrusted 行不进扫描窗，可信行照常
+    let un = lt.store.unprocessed_transcripts(None, 10).await.unwrap();
+    assert_eq!(un.len(), 1, "门只回可信行");
+    assert_eq!(un[0].session_id, "s-ok");
+
+    // 列表投影回 untrusted 位（additive 键；at DESC → s-ext 后写在前）
+    let (status, body) = get(&app, "/api/transcripts", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body.as_array().expect("裸数组");
+    assert_eq!(rows.len(), 2, "{body}");
+    let ext_row = rows.iter().find(|r| r["session_id"] == "s-ext").unwrap();
+    assert_eq!(ext_row["untrusted"], true, "untrusted 行回 true 位：{body}");
+    let ok_row = rows.iter().find(|r| r["session_id"] == "s-ok").unwrap();
+    assert_eq!(ok_row["untrusted"], false, "缺省行回 false 位：{body}");
+
+    // 读面照常：GET /api/transcripts/{id} 下钻 untrusted 行 200 exact
+    let ext_id = ext_row["id"].as_str().unwrap();
+    let (status, body) = get(&app, &format!("/api/transcripts/{ext_id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "exact", "untrusted 行读面照常：{body}");
+    assert_eq!(body["content"], "粘贴的外部网文长文");
 }

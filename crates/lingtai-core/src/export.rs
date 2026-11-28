@@ -40,7 +40,9 @@ pub const DEFAULT_TRANSCRIPT_MAX_CHARS: usize = 24_000;
 
 /// 导出全部记忆到 `out` 目录（不存在则创建），返回该根目录。
 pub async fn export_all(store: &dyn StoreBackend, out: &Path) -> Result<PathBuf> {
-    let mems = store.list_memories(None, None, None, u32::MAX, 0).await?;
+    let mems = store
+        .list_memories(None, None, None, None, None, u32::MAX, 0)
+        .await?;
     write_memory_tree(&mems, out)?;
     Ok(out.to_path_buf())
 }
@@ -259,6 +261,7 @@ mod tests {
                 session_id: "s1".into(),
                 agent: "claude".into(),
                 content: "原始对话".into(),
+                untrusted: false,
             },
         )
         .await
@@ -281,6 +284,7 @@ mod tests {
             session_id: session_id.into(),
             agent: "claude".into(),
             content: content.into(),
+            untrusted: false,
         }
     }
 

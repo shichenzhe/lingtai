@@ -58,15 +58,23 @@
 //! M11（R-M11-1）脱敏面：输入侧（新条与近邻的 title/body）+ 产出侧
 //! （reason 只进调试日志）同过滤，命中经 `redacted` 出参计入 encode
 //! 报告（与编码级同一报告面）。
+//!
+//! M86（A3，spec 2026-11-28）：new_suspect 分支在置 Conflict 之外**追加**
+//! 落 conflicts 矛盾裁决表行（kind=on_write_suspect、左旧右新、初态
+//! open、evidence = reason 的 redact 通道产物）+ `conflicts.opened` 事件
+//! （payload conflict_id/left/right/kind additive）——既有置 Conflict 行为
+//! 不变；行/事件失败 warn 跳过（Outcome 不改分类，沿事件容错惯例）。
+//! LLM 指不出矛盾对象（old None）时退单侧形态 left=新条、right=NULL
+//! （right NULL = 裁决对象即 left，与 audit unverifiable 单侧同构）。
 
 use anyhow::Context as _;
 use lingtai_core::Lingtai;
 use lingtai_core::backend::KnnFilter;
 use lingtai_core::llm::ChatClient;
-use lingtai_core::model::{Memory, MemoryStatus, NewEvent};
+use lingtai_core::model::{ConflictKind, Memory, MemoryStatus, NewConflict, NewEvent};
 use lingtai_core::redact::redact_text;
 
-use lingtai_core::APPROVED_EVENT_KIND;
+use lingtai_core::{APPROVED_EVENT_KIND, CONFLICT_OPENED_EVENT_KIND};
 
 use crate::encode::strip_code_fence;
 
@@ -160,10 +168,15 @@ fn warn_no_embedder_once() {
 /// `redact`（M11）：true = 送 LLM 的新旧 title/body 与产出 reason 先
 /// 脱敏，命中数经 `redacted` 出参累计（调用方并入 encode 报告）；false
 /// = 直通。永不返回 `Err`——失败分类见 [`Outcome`]（encode 主路优先）。
+/// `owner`（M86 A3）：新记忆归属 owner（conflicts 裁决行的队列门键）——
+/// encode/promote 调用方从上下文传入（encode = 该 transcript 的 owner；
+/// promote L1 = 源记忆 owner、L2 泛化相 team scope 无个人归属传
+/// DEFAULT_OWNER——跨上下文反解不可靠，显式传入是唯一准确源）。
 pub async fn cross_check(
     lt: &Lingtai,
     chat: &ChatClient,
     new: &Memory,
+    owner: &str,
     redact: bool,
     redacted: &mut usize,
 ) -> Outcome {
@@ -309,8 +322,7 @@ pub async fn cross_check(
             // 详情页版本历史即回滚导航），reason 带 successor id。事件
             // 失败不阻断（沿 dream 容错惯例）
             if let Err(e) = lt
-                .store
-                .append_event(&NewEvent {
+                .append_event(NewEvent {
                     kind: APPROVED_EVENT_KIND.to_string(),
                     actor: "dream".to_string(),
                     payload: serde_json::json!({
@@ -342,6 +354,54 @@ pub async fn cross_check(
                 tracing::warn!(memory_id = %new.id, error = %e,
                     "dream audit_write: conflict flag of suspect new failed; skip");
                 return Outcome::ActionError;
+            }
+            // M86（A3，spec 2026-11-28）：追加落 conflicts 行 +
+            // conflicts.opened 事件——纯追加（既有置 Conflict 行为不变），
+            // 行/事件失败 warn 跳过、Outcome 不改分类（沿 append
+            // memories.approved 容错惯例——队列缺席可 grep 收尸，不折损
+            // 安全阀）。矛盾对左旧右新；old None（LLM 指不出对侧）退单侧
+            // left=新条（right NULL = 裁决对象即 left）。evidence =
+            // llm_reason（redact 通道产物——开态已替换凭据形态，关态直通）
+            let (left_id, right_id) = match old_id.as_deref() {
+                Some(o) => (o.to_string(), Some(new.id.clone())),
+                None => (new.id.clone(), None),
+            };
+            match lt
+                .store
+                .insert_conflict(&NewConflict {
+                    owner: owner.to_string(),
+                    kind: ConflictKind::OnWriteSuspect,
+                    left_id,
+                    right_id,
+                    evidence: Some(llm_reason.clone()),
+                })
+                .await
+            {
+                Ok(row) => {
+                    if let Err(e) = lt
+                        .append_event(NewEvent {
+                            kind: CONFLICT_OPENED_EVENT_KIND.to_string(),
+                            actor: "dream".to_string(),
+                            payload: serde_json::json!({
+                                "conflict_id": row.id,
+                                "left": row.left_id,
+                                "right": row.right_id,
+                                "kind": row.kind.as_str(),
+                            }),
+                        })
+                        .await
+                    {
+                        tracing::warn!(memory_id = %new.id, conflict_id = %row.id,
+                            error = %e,
+                            "dream audit_write: append conflicts.opened failed; \
+                             cross-check continues");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(memory_id = %new.id, error = %e,
+                        "dream audit_write: insert conflict row failed; \
+                         cross-check continues");
+                }
             }
             tracing::debug!(memory_id = %new.id, llm_reason = %llm_reason,
                 "dream audit_write: new suspect; flagged conflict for human review");

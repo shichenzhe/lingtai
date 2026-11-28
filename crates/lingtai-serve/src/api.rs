@@ -67,14 +67,15 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use lingtai_core::Lingtai;
 use lingtai_core::backend::{
-    PurgeCounts, PurgeScope, Role, ScopeSel, ScopeView, TimeRange, TranscriptFilter, Visibility,
-    normalize_bound,
+    Event, PurgeCounts, PurgeScope, Role, ScopeSel, ScopeView, TimeRange, TranscriptFilter,
+    Visibility, normalize_bound,
 };
 use lingtai_core::graph::SubGraph;
 use lingtai_core::index::MemFilter;
 use lingtai_core::model::{
-    CoreError, HandoffRecord, HandoffStatus, Memory, MemoryStatus, MemoryType, NewHandoff,
-    NewMemory, ProposalPatch, TranscriptRecord,
+    ConflictAction, ConflictRecord, ConflictSide, ConflictStatus, CoreError, HandoffRecord,
+    HandoffStatus, Memory, MemoryStatus, MemoryType, NewHandoff, NewMemory, ProposalPatch,
+    TranscriptRecord,
 };
 use lingtai_core::tpointer::{PointerResolution, resolve_pointer};
 use lingtai_dream::encode::{DEFAULT_OWNER, truncate_chars};
@@ -144,6 +145,20 @@ pub fn router(rate_limiter: Option<Arc<crate::rate_limit::RateLimiter>>) -> Rout
         .route("/api/handoffs/{id}/cancel", post(handoff_cancel))
         .route("/api/handoffs/{id}/redirect", post(handoff_redirect))
         .route("/api/handoffs/{id}/decline", post(handoff_decline))
+        // M86（spec 2026-11-28 A3，T4）：矛盾裁决面——审阅队列（owner 门
+        // 沿 M53 transcripts 形态：超管/无鉴权 owner 入参可用缺省全量；
+        // 普通用户本人库，显式 owner=他人 403 指认）+ 人工裁决终态（四
+        // 分支状态机：双侧 confirm 择留弃置/单侧 confirm 恢复/dismiss
+        // 误报恢复；409 两形态：已裁决再裁/目标记忆态不符；
+        // conflicts.resolved 审计事件）。
+        .route("/api/conflicts", get(conflicts_list))
+        .route("/api/conflicts/{id}/resolve", post(conflict_resolve))
+        // M86（spec 2026-11-28 A4，T5）：dream runs 只读观测面——run 聚合
+        // 列表（events 按 dream.* 倒序按 payload run_id 聚合）+ 单 run
+        // 明细（未知 404）；门沿 /api/stats 形态（M9-T3 已认证全局门，
+        // reader 可见——治理观测面内网口径，中间件 401 已拒未认证）
+        .route("/api/dream/runs", get(dream_runs_list))
+        .route("/api/dream/runs/{id}", get(dream_run_detail))
         // M9-T2：scope ACL 管理端点（仅超管，v1 简化裁定）
         .route("/api/acl", get(acl_list))
         .route(
@@ -355,6 +370,13 @@ struct SearchQuery {
     q: String,
     r#type: Option<String>,
     scope: Option<String>,
+    /// M86 A7：`not_type`/`not_scope` NOT 排除（REST-only——MCP wire
+    /// 冻结，沿 explain/since 先例）——与 type/scope 对称的多值逗号段
+    ///（复用 [`split_multi_param`] 全规则：空段 400 / >64 段 400 /
+    /// scope 纯星段沿正面规则）；语义 `NOT (匹配任一排除值)`，与正面
+    /// 过滤跨字段 AND。
+    not_type: Option<String>,
+    not_scope: Option<String>,
     limit: Option<usize>,
     /// M11（R-M11-3）：`?explain=1`（或 `true`）附每条命中的分路贡献分解
     /// （REST-only 可选参——MCP wire 零变化；无参数响应形状零变化）。
@@ -509,6 +531,43 @@ async fn search(
         }
         Err(resp) => return *resp,
     };
+    // M86 A7：not_type 多值——与 type 对称（空段/超段 400、逐段枚举
+    // 解析任一段非法 400）；None = 不排除。
+    let not_type_list: Option<Vec<MemoryType>> =
+        match split_multi_param(p.not_type.as_deref(), "not_type") {
+            Ok(None) => None,
+            Ok(Some(segs)) => {
+                let mut out = Vec::with_capacity(segs.len());
+                for seg in &segs {
+                    match MemoryType::from_str(seg) {
+                        Ok(t) => out.push(t),
+                        Err(e) => return error_response(anyhow::Error::new(e)),
+                    }
+                }
+                Some(out)
+            }
+            Err(resp) => return *resp,
+        };
+    // M86 A7：not_scope 多段——段语法与正面 scope 完全一致（逐段
+    // [`ScopeSel::parse`]，尾星前缀 / 纯星段 400 沿正面规则）。**不进
+    // ACL 判定**（scope_bases 只吃正面 scope 段）：排除只收窄结果集，
+    // 不引入新的检索锚——无 scope= 参数时普通用户的行级可见谓词
+    // （scope_view，M10-TA2）照常叠加，排除面无越权通道。
+    let not_scope_segs: Option<Vec<ScopeSel>> =
+        match split_multi_param(p.not_scope.as_deref(), "not_scope") {
+            Ok(None) => None,
+            Ok(Some(segs)) => {
+                let mut out = Vec::with_capacity(segs.len());
+                for seg in &segs {
+                    match ScopeSel::parse(seg) {
+                        Ok(sel) => out.push(sel),
+                        Err(e) => return error_response(anyhow::Error::new(e)),
+                    }
+                }
+                Some(out)
+            }
+            Err(resp) => return *resp,
+        };
     // M13：since/until 时间区间解析（REST-only）——非法/无时区/空串 →
     // CoreError::Invalid → 400（空串守卫与 type/status/scope 同口径）
     for (name, v) in [("since", &p.since), ("until", &p.until)] {
@@ -532,11 +591,21 @@ async fn search(
     // 三路 OR-of-list 消费，Task 1 产物）；scope 段透传 trim 后原形
     // （Exact 即基串、Prefix 回填尾星——三面同语义逐段解析）。graph_hits
     // 锚定仍吃原始 scope 参数（R-M47 精确 personal 判定——多值形态无锚，
-    // 单值形态行为不变）。
+    // 单值形态行为不变）。M86 A7：not_type/not_scope 同构透传（NOT 排除
+    // 在 core 双后端 SQL + 融合管线候选面消费）。
     let filter = MemFilter {
         type_: type_list,
         status: None,
         scope: scope_segs.map(|segs| {
+            segs.into_iter()
+                .map(|sel| match sel {
+                    ScopeSel::Exact(s) => s,
+                    ScopeSel::Prefix(pfx) => format!("{pfx}*"),
+                })
+                .collect()
+        }),
+        not_type: not_type_list,
+        not_scope: not_scope_segs.map(|segs| {
             segs.into_iter()
                 .map(|sel| match sel {
                     ScopeSel::Exact(s) => s,
@@ -1266,7 +1335,8 @@ async fn list_memories(
     let view = guard.scope_view();
     let res: anyhow::Result<Vec<MemoryDto>> = async {
         // M62：type/scope 列表形（单值 vec 同旧语义——REST 多值解析是
-        // Task 2 的事，本处机械适配形态）
+        // Task 2 的事，本处机械适配形态）。M86 A7：list 面 wire 不扩
+        // （沿 M62 先例只动 /api/search），not_* 恒 None（零漂移）。
         let type_list = type_.map(|t| vec![t]);
         let scope_list = p.scope.clone().map(|s| vec![s]);
         let mems = lt
@@ -1275,6 +1345,8 @@ async fn list_memories(
                 type_list.as_deref(),
                 status.as_ref(),
                 scope_list.as_deref(),
+                None,
+                None,
                 view.as_ref(),
                 range.as_ref(),
                 // M85（R-M85-2）：缺省滤 TTL 过期行；include_expired=true
@@ -1306,6 +1378,9 @@ async fn list_memories(
 /// content 同级信任锚（事件时刻只有客户端知道，墙钟只知捕获时刻）；当前
 /// 单用户 localhost 自举形态 client == owner 无伪造面，多租户开放前应
 /// 钳制远未来值（递延记档，见 direct.rs TranscriptPayload 注释）。
+/// M86（A6，spec 2026-11-28）：transcript payload 可选 `untrusted`
+/// （bool，缺省 false 零漂移）= 外部上下文标记——行照常落库（读面/
+/// `lt:t:` 溯源照常），encode 门下推排除（不可信会话不进提炼）。
 async fn capture(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -2974,6 +3049,335 @@ async fn handoff_decline(
     match lingtai_core::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
         Ok(_) => (StatusCode::OK, Json(HandoffDto::of_record(&rec))).into_response(),
         Err(err) => error_response(err),
+    }
+}
+
+// ---- M86（spec 2026-11-28 A3，T4）：矛盾审阅队列 + 人工裁决终态 ----
+
+/// `GET /api/conflicts` 查询参数：`status`（open 缺省 | resolved |
+/// dismissed | all——brief 三值外补 dismissed：终态两支各自可筛，all
+/// 全量兜底）+ `owner`（超管/无鉴权可用；普通用户硬门）+ `limit`（钳
+/// [1,100] 缺省 20，列表惯例）。
+#[derive(Deserialize)]
+struct ConflictListQuery {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+/// 队列/裁决响应行投影（`HandoffDto` 同款 serve 侧 DTO——core 行不带
+/// serde）：全字段透出（治理审计面；evidence 已是 redact 通道产物）。
+fn conflict_dto(r: &ConflictRecord) -> serde_json::Value {
+    serde_json::json!({
+        "id": r.id,
+        "owner": r.owner,
+        "kind": r.kind.as_str(),
+        "left_id": r.left_id,
+        "right_id": r.right_id,
+        "status": r.status.as_str(),
+        "evidence": r.evidence,
+        "resolution": r.resolution,
+        "resolved_by": r.resolved_by,
+        "resolved_at": r.resolved_at,
+        "created_at": r.created_at,
+    })
+}
+
+/// `GET /api/conflicts`（M86 A3）：审阅队列。**owner 门**（M53
+/// transcripts 列表形态 + 一处有意收严）：超管/无鉴权（`scope_view()`
+/// None）owner 入参可用、缺省全量；普通用户硬门本人库——与 M53 的
+/// 「入参无视」不同，**显式 `owner=他人` → 403 指认**（治理裁决面：
+/// 显式索取他人队列是越权意图，不是拼错过滤参数——裁定记 T4 报告）。
+/// 裸数组响应，`created_at DESC`（DAO 确定性序）。
+async fn conflicts_list(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Query(p): Query<ConflictListQuery>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    // 空串守卫（七参 transcripts 同款文案口径：显式拒绝而非静默忽略）
+    for (name, v) in [("status", &p.status), ("owner", &p.owner)] {
+        if v.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "parameter `{name}` must not be empty; omit it to disable the filter"
+                    )
+                })),
+            )
+                .into_response();
+        }
+    }
+    let statuses = match p.status.as_deref() {
+        None | Some("open") => vec![ConflictStatus::Open],
+        Some("resolved") => vec![ConflictStatus::Resolved],
+        Some("dismissed") => vec![ConflictStatus::Dismissed],
+        Some("all") => Vec::new(),
+        Some(other) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "parameter `status` must be one of open|resolved|dismissed|all, \
+                         got {other:?}"
+                    )
+                })),
+            )
+                .into_response();
+        }
+    };
+    // owner 门三态（见函数文档）
+    let owner = match guard.scope_view() {
+        Some(view) => match p.owner.as_deref() {
+            None => Some(view.user),
+            Some(o) if o == view.user => Some(view.user),
+            Some(_) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "error": "conflicts queue: 普通用户仅可访问本人库（owner=本人）\
+                                  ；显式指定他人 owner 被拒"
+                    })),
+                )
+                    .into_response();
+            }
+        },
+        None => p.owner,
+    };
+    let limit = p.limit.unwrap_or(20).clamp(1, 100);
+    match st
+        .lt
+        .store
+        .list_conflicts(owner.as_deref(), &statuses, limit)
+        .await
+    {
+        Ok(rows) => (
+            StatusCode::OK,
+            Json(rows.iter().map(conflict_dto).collect::<Vec<_>>()),
+        )
+            .into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// `POST /api/conflicts/{id}/resolve` body：`action`（confirm|dismiss，
+/// 必填）+ `keep`（left|right，可选——仅双侧 confirm 消费，形态对合在
+/// 门面 [`lingtai_core::Lingtai::resolve_conflict`]）。
+#[derive(Deserialize)]
+struct ConflictResolveRequest {
+    action: String,
+    #[serde(default)]
+    keep: Option<String>,
+}
+
+/// 403（conflicts 面构造，`handoff_forbidden` 同款：可见性门已过、仅缺
+/// 归属——存在性已暴露无需遮蔽）。
+fn conflict_forbidden(msg: String) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({ "error": msg })),
+    )
+        .into_response()
+}
+
+/// 裁决端点 store/门面错误映射：`NotFound` → 404（无行）；`
+/// IllegalTransition` → **409**（两形态：已裁决再裁 / 目标记忆态不符
+/// ——状态机冲突语义，`handoff_conflict` 同款手动构造，不走
+/// `Invalid`→400 通用表）；`Invalid`（keep 形态对合——资源形态耦合的
+/// 入参）→ 400；其余 [`error_response`] 通用表。
+fn conflict_action_err(e: anyhow::Error) -> Response {
+    match e.downcast_ref::<CoreError>() {
+        Some(CoreError::NotFound(m)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": m })),
+        )
+            .into_response(),
+        Some(CoreError::IllegalTransition(m)) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": m })),
+        )
+            .into_response(),
+        _ => error_response(e),
+    }
+}
+
+/// `POST /api/conflicts/{id}/resolve`（M86 A3）：人工裁决终态。owner 门
+/// （读行 → 普通用户 × 他人行 → 403；无行 → 404）→ body 值域（action/
+/// keep 非 Enum 值 → 400）→ 门面 [`lingtai_core::Lingtai::resolve_conflict`]
+/// （形态对合 400 + 状态机 409 + 事务迁移 + 索引同步 + 审计事件）。
+/// actor 沿 M80 口径：有身份 `human:<user>`，无鉴权回落
+/// `x-lingtai-actor` 头 / `human:anonymous`（[`user_mgmt_actor`]）。
+async fn conflict_resolve(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<ConflictResolveRequest>,
+) -> Response {
+    let guard = match guard_of(&st, auth.clone()).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    // owner 门先于 body 值域（handoff 动作端点同序：越权者拿 403/404，
+    // body 形态差异无泄露面；Json 提取器的 422 形态面在 handler 之前，
+    // 属 axum 固有顺序）
+    let row = match st.lt.store.get_conflict(&id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("conflict {id} not found") })),
+            )
+                .into_response();
+        }
+        Err(e) => return error_response(e),
+    };
+    if let Some(view) = guard.scope_view() {
+        if row.owner != view.user {
+            return conflict_forbidden(format!("conflict {id}: 普通用户仅可裁决本人库的矛盾记录"));
+        }
+    }
+    let action = match ConflictAction::parse(&body.action) {
+        Some(a) => a,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "action must be \"confirm\" or \"dismiss\", got {:?}",
+                        body.action
+                    )
+                })),
+            )
+                .into_response();
+        }
+    };
+    let keep = match body.keep.as_deref() {
+        None => None,
+        Some("left") => Some(ConflictSide::Left),
+        Some("right") => Some(ConflictSide::Right),
+        Some(other) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("keep must be \"left\" or \"right\", got {other:?}")
+                })),
+            )
+                .into_response();
+        }
+    };
+    let actor = user_mgmt_actor(&auth, &headers);
+    match st.lt.resolve_conflict(&id, action, keep, &actor).await {
+        Ok(rec) => (StatusCode::OK, Json(conflict_dto(&rec))).into_response(),
+        Err(e) => conflict_action_err(e),
+    }
+}
+
+// ---- M86 A4：dream runs 只读观测端点（spec 2026-11-28，T5）----
+
+/// 每 run 聚合的事件预算（列表路由取回窗口 = limit × 本值）：一轮 ≤
+/// 九个 dream.* kind 各一（多 owner 轮 encode 逐 owner 分事件），16
+/// 覆盖常规轮；超预算的深 run 在窗口内截尾（按 run_id 聚合不分裂，
+/// 尾段 pass 缺席——低频形态，记 T5 报告）。
+const DREAM_RUN_EVENT_BUDGET: u32 = 16;
+
+/// 明细路由的单 run 取回上限（run 事件数为个位数量级，防御性上限）。
+const DREAM_RUN_DETAIL_LIMIT: u32 = 512;
+
+/// `GET /api/dream/runs` 查询参数。
+#[derive(Deserialize)]
+struct DreamRunsQuery {
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+/// 按 run_id 聚合（保持首见序 = 最新 run 在前——输入为 `at DESC` 流，
+/// [`StoreBackend::list_dream_run_events`] 确定性序）；**无 run_id 的行
+/// 省略**（A4 前历史事件——legacy 桶裁定：不造伪 run，明细路由同不
+/// 可达，记 T5 报告）。
+fn group_dream_runs(evs: Vec<Event>) -> Vec<(String, Vec<Event>)> {
+    let mut runs: Vec<(String, Vec<Event>)> = Vec::new();
+    for e in evs {
+        let Some(rid) = e.payload.get("run_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        match runs.iter_mut().find(|(r, _)| r == rid) {
+            Some((_, group)) => group.push(e),
+            None => runs.push((rid.to_string(), vec![e])),
+        }
+    }
+    runs
+}
+
+/// run 行组装（列表与明细同构）：passes 时间升序（`at ASC, id ASC`——
+/// 取回流为 `at DESC`，组内重排）、全 payload 透出、started_at /
+/// ended_at 取首尾、pass_count 计数。
+fn dream_run_row(run_id: &str, mut evs: Vec<Event>) -> serde_json::Value {
+    evs.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.id.cmp(&b.id)));
+    let passes: Vec<serde_json::Value> = evs
+        .iter()
+        .map(|e| serde_json::json!({"kind": e.kind, "at": e.at, "payload": e.payload}))
+        .collect();
+    serde_json::json!({
+        "run_id": run_id,
+        "started_at": evs.first().map(|e| e.at.clone()),
+        "ended_at": evs.last().map(|e| e.at.clone()),
+        "pass_count": passes.len(),
+        "passes": passes,
+    })
+}
+
+/// `GET /api/dream/runs?limit=`（M86 A4）：dream run 聚合列表——events
+/// 按 dream.* 倒序按 payload `run_id` 聚合，`limit` = 返回 run 行数上限
+/// （缺省 20，钳 1..=100——conflicts 面同款）。裸数组响应
+/// （`conflicts_list` 先例），最新 run 在前。**门形态沿 `/api/stats`**
+/// （M9-T3 已认证全局门：跨 owner 只读观测聚合，reader 可见——内网
+/// 口径；中间件 401 已拒未认证，handler 无逐 scope 判定）。
+async fn dream_runs_list(
+    State(st): State<Arc<AppState>>,
+    Query(p): Query<DreamRunsQuery>,
+) -> Response {
+    let limit = p.limit.unwrap_or(20).clamp(1, 100);
+    let fetch = limit.saturating_mul(DREAM_RUN_EVENT_BUDGET);
+    match st.lt.store.list_dream_run_events(None, fetch).await {
+        Ok(evs) => {
+            let rows: Vec<serde_json::Value> = group_dream_runs(evs)
+                .into_iter()
+                .take(limit as usize)
+                .map(|(rid, group)| dream_run_row(&rid, group))
+                .collect();
+            (StatusCode::OK, Json(rows)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// `GET /api/dream/runs/{id}`（M86 A4）：单 run 全明细——run_id 精确
+/// 过滤直取（SQL 侧 payload 键过滤，不受列表取回窗口深度限制）；
+/// 未知 id / A4 前历史事件（无 run_id）→ 404。
+async fn dream_run_detail(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    match st
+        .lt
+        .store
+        .list_dream_run_events(Some(&id), DREAM_RUN_DETAIL_LIMIT)
+        .await
+    {
+        Ok(evs) if evs.is_empty() => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!("dream run {id} 不存在（未知 id，或 A4 前历史事件无 run_id）")
+            })),
+        )
+            .into_response(),
+        Ok(evs) => (StatusCode::OK, Json(dream_run_row(&id, evs))).into_response(),
+        Err(e) => error_response(e),
     }
 }
 
@@ -4809,6 +5213,7 @@ mod tests {
             agent: "claude-code".into(),
             content: String::new(),
             purged_at: Some("2026-11-28T12:00:00.000000000Z".into()),
+            untrusted: false,
         };
         let dto = TranscriptDto::of_row("exact", &row, 100);
         let v = serde_json::to_value(&dto).unwrap();

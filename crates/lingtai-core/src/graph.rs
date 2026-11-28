@@ -708,7 +708,7 @@ impl GraphBackend for Neo4jGraph {
         // 的 INNER JOIN 同 fail-closed 口径）
         let mems = self
             .store
-            .list_memories(None, None, None, u32::MAX, 0)
+            .list_memories(None, None, None, None, None, u32::MAX, 0)
             .await
             .context("Neo4j rebuild: list memories")?;
         if mems.is_empty() {

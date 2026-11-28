@@ -413,12 +413,12 @@ async fn review_slice(
     match view {
         Some(v) => {
             lt.store
-                .list_memories_visible(None, Some(&status), None, v, REVIEW_LIMIT, 0)
+                .list_memories_visible(None, Some(&status), None, None, None, v, REVIEW_LIMIT, 0)
                 .await
         }
         None => {
             lt.store
-                .list_memories(None, Some(&status), None, REVIEW_LIMIT, 0)
+                .list_memories(None, Some(&status), None, None, None, REVIEW_LIMIT, 0)
                 .await
         }
     }
@@ -2711,7 +2711,7 @@ async fn export_download(
     let mems = match st
         .lt
         .store
-        .list_memories(None, None, scope_list.as_deref(), u32::MAX, 0)
+        .list_memories(None, None, scope_list.as_deref(), None, None, u32::MAX, 0)
         .await
     {
         Ok(m) => m,

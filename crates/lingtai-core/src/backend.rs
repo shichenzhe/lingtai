@@ -11,8 +11,9 @@
 use std::path::Path;
 
 use crate::model::{
-    CoreError, HandoffRecord, HandoffStatus, Memory, MemoryStatus, MemoryType, NewEvent,
-    NewHandoff, NewMemory, NewTranscript, ProposalPatch, TranscriptRecord,
+    ConflictRecord, ConflictStatus, CoreError, HandoffRecord, HandoffStatus, Memory, MemoryStatus,
+    MemoryType, NewConflict, NewEvent, NewHandoff, NewMemory, NewTranscript, ProposalPatch,
+    TranscriptRecord,
 };
 
 /// 版本链行：`(version_no, actor, reason, at)`（reason 可空）。
@@ -733,7 +734,8 @@ pub struct TranscriptFilter {
 ///
 /// `Serialize`（M53 Task 2）：serve `GET /api/transcripts` 的裸数组响应
 /// 直投本投影（字段名原样——id/owner/machine/project/session_id/agent/
-/// at/excerpt/content_len）。
+/// at/excerpt/content_len；M83 purged 行附 purged_at；M86 起恒附
+/// untrusted 位——additive）。
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct TranscriptSummary {
     pub id: String,
@@ -749,6 +751,9 @@ pub struct TranscriptSummary {
     /// None：M53 裸数组九键 wire 形状零漂移，活行不带 `purged_at: null`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purged_at: Option<String>,
+    /// M86（A6，spec 2026-11-28）：外部上下文标记位（additive 键——十键
+    /// wire 形状；true = 不可信会话，encode 门排除但读面照常）。
+    pub untrusted: bool,
 }
 
 /// （M53）LIKE 子串匹配的字面转义（单一事实源，sqlite `LIKE` / pg
@@ -1177,6 +1182,38 @@ pub(crate) fn ensure_handoff_input(h: &NewHandoff) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// `insert_conflict` 写入入参校验（两后端共用——[`ensure_handoff_input`]
+/// 先例）：owner / left_id 非空白（owner 是队列 owner 门的键；left_id
+/// 是裁决对象或矛盾对侧，空串行无意义）；right_id 显式空串/纯空白拒收
+/// （N2，T3 审查留档 T4 清偿——`Some("")` 与 `None` 不同义：None = 单侧
+/// 形态，空串是无意义行）；双侧形态时 right_id 不得与 left_id 相同
+/// （自指矛盾对是写入面伪影）。kind 为枚举类型，编译期即锁定两源取值，
+/// 无须运行时校验。
+pub(crate) fn ensure_conflict_input(c: &NewConflict) -> Result<(), CoreError> {
+    if c.owner.trim().is_empty() {
+        return Err(CoreError::Invalid(
+            "conflict owner must not be empty".to_string(),
+        ));
+    }
+    if c.left_id.trim().is_empty() {
+        return Err(CoreError::Invalid(
+            "conflict left_id must not be empty".to_string(),
+        ));
+    }
+    if c.right_id.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        return Err(CoreError::Invalid(
+            "conflict right_id must not be empty; use null for the single-sided form".to_string(),
+        ));
+    }
+    if c.right_id.as_deref() == Some(c.left_id.as_str()) {
+        return Err(CoreError::Invalid(format!(
+            "conflict 矛盾对自指拒绝：left/right 均为 {:?}",
+            c.left_id
+        )));
+    }
+    Ok(())
+}
+
 /// （M56，spec §1）per-user 导出投影的结果束：`personal:<username>`
 /// scope 的全部记忆行 + `owner = username` 的全部 transcripts。行类型
 /// 复用既有 DAO 读面（[`crate::model::Memory`] / [`crate::model::TranscriptRecord`]
@@ -1342,11 +1379,18 @@ pub trait StoreBackend: Send + Sync {
     /// 分页窗口；三个过滤参数为 None 时不参与过滤。M62（R-M62-4）起
     /// `type_`/`scope` 为**列表形**（诚实 IN 语义：字段内 OR / 跨字段
     /// AND；scope 每段独立星语法）——单值 `&[x]` 与旧单值同语义（零漂移）。
+    /// M86 A7：`not_type`/`not_scope` 布尔 NOT 排除下推（`type NOT IN` /
+    /// scope 段列表 OR 的否定外裹 `NOT (…)`）——`NOT (匹配任一排除值)`，
+    /// 与正面过滤跨字段 AND；None/空列表 = 不排除（否定空集恒真，
+    /// 与正面空列表恒假互为镜像）。
+    #[allow(clippy::too_many_arguments)]
     async fn list_memories(
         &self,
         type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
         scope: Option<&[String]>,
+        not_type: Option<&[MemoryType]>,
+        not_scope: Option<&[String]>,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>>;
@@ -1362,11 +1406,16 @@ pub trait StoreBackend: Send + Sync {
     /// 通配会过匹配异团队根 fail-open，substr 等值下通配符语义整体不适用；
     /// `%` 与冒号被白名单禁除，写入面收口见 [`TeamMemberRow`]）。调用方
     /// 对超管/无鉴权走 [`Self::list_memories`]（全可见，不构造视图）。
+    /// M86 A7：`not_type`/`not_scope` NOT 排除同 [`Self::list_memories`]
+    /// 下推（语义见彼处注记）。
+    #[allow(clippy::too_many_arguments)]
     async fn list_memories_visible(
         &self,
         type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
         scope: Option<&[String]>,
+        not_type: Option<&[MemoryType]>,
+        not_scope: Option<&[String]>,
         view: &ScopeView,
         limit: u32,
         offset: u32,
@@ -1380,17 +1429,21 @@ pub trait StoreBackend: Send + Sync {
     /// 取（分页精确）。`view`/`range` 为 None 时对应谓词不参与——两参均
     /// None 时与 [`Self::list_memories`] 同语义（零漂移）。既有两口为签名
     /// 兼容保留（REST 列表端点 M13 起走本口）。
-    /// 9 参（含 self）为既有过滤栈 + view + range + TTL 全参数化的诚实
-    /// 形态，聚参 struct 反而模糊调用点（allow 有意）。exclude_expired
-    /// （M85，R-M85-2）：true = 滤 `expires_at` 过期行（SQL 下推，分页
-    /// 窗口在过滤后行集上取）；缺省调用面（dream/watch/gen 全量拉取）
-    /// 传 false 零漂移——仅 REST 列表/检索端点经查询参数显式开启。
+    /// 11 参（含 self）为既有过滤栈 + NOT 排除（M86 A7：`not_type`/
+    /// `not_scope` 同栈 AND 组合下推，语义见 [`Self::list_memories`] 注记）
+    /// + view + range + TTL 全参数化的诚实形态，聚参 struct 反而模糊调用点
+    /// （allow 有意）。exclude_expired（M85，R-M85-2）：true = 滤
+    /// `expires_at` 过期行（SQL 下推，分页窗口在过滤后行集上取）；缺省
+    /// 调用面（dream/watch/gen 全量拉取）传 false 零漂移——仅 REST 列表/
+    /// 检索端点经查询参数显式开启。
     #[allow(clippy::too_many_arguments)]
     async fn list_memories_ranged(
         &self,
         type_: Option<&[MemoryType]>,
         status: Option<&MemoryStatus>,
         scope: Option<&[String]>,
+        not_type: Option<&[MemoryType]>,
+        not_scope: Option<&[String]>,
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
@@ -1515,7 +1568,10 @@ pub trait StoreBackend: Send + Sync {
     /// 水位之后未处理的转录，按 id（ULID 字典序 = 时间序）升序、至多
     /// `limit` 条；`after_id` 为 None 时从头扫。**M18（R-M18-3）：全局
     /// 扫描跨 owner**——owner 过滤在 dream 侧（encode 逐 owner 处理），
-    /// 本口签名不动（避免 backend 面膨胀）。
+    /// 本口签名不动（避免 backend 面膨胀）。**M86（A6）：untrusted 行
+    /// SQL 下推排除**（`untrusted = 0` / `NOT untrusted`——不可信会话
+    /// 不进提炼，隔离在源头；读面不受影响）。排除后空窗 = 水位不动
+    /// （encode_owner 两推进分支都不触发）。
     async fn unprocessed_transcripts(
         &self,
         after_id: Option<&str>,
@@ -1802,6 +1858,22 @@ pub trait StoreBackend: Send + Sync {
     /// 空集。`/review` 自动批准观测段（`memories.approved` 回放）的读取口；
     /// payload 解码失败（历史脏行）按错误上抛（fail-closed，不静默截断）。
     async fn list_events_by_kind(&self, kind: &str, limit: u32) -> anyhow::Result<Vec<Event>>;
+
+    /// （M86 A4，spec 2026-11-28）dream runs 观测面的读取口：`dream.`
+    /// 前缀事件的最近行（完整 [`Event`] 含 payload），确定性次序
+    /// `at DESC, id ASC`（同 [`Self::list_events_by_kind`]），至多
+    /// `limit` 条。`run_id = Some(id)` 时只取 payload `run_id` 键等于
+    /// 该值的事件（sqlite `json_extract` / PG `payload->>'run_id'`——
+    /// 无键与非对象 payload 的行不命中）；`None` = 全前缀（含无
+    /// run_id 的 legacy 行——聚合调用方负责省略，不在此滤）。payload
+    /// 解码失败按错误上抛（fail-closed，同 [`Self::list_events_by_kind`]）。
+    /// 前缀等值判定沿 M74 先例（sqlite `substr` 等值 / PG
+    /// `starts_with`，逐字节精确无 LIKE 大小写宽容）。
+    async fn list_dream_run_events(
+        &self,
+        run_id: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<Event>>;
 
     // ---- M46：handoffs 交接单 DAO（跨用户会话交接通道；两后端同形） ----
 
@@ -2244,6 +2316,69 @@ pub trait StoreBackend: Send + Sync {
         scope: &str,
         names: Option<&[String]>,
     ) -> anyhow::Result<Vec<(String, String)>>;
+
+    // ---- M86（spec 2026-11-28 A3）：conflicts 矛盾裁决表三法（v22 表；
+    // 形态沿 handoffs DAO 先例——写入/单点/清单） ----
+
+    /// 落矛盾记录（M86 A3）：id（小写 ULID）与 `created_at`（RFC3339
+    /// 纳秒定宽）服务端生成、`status` 恒 `open` 初态（resolved/dismissed
+    /// 终态归 T4 裁决面）；`evidence` 为调用方过 redact 通道后的 LLM
+    /// 裁决理由摘要（DAO 不再滤）。写入校验 [`ensure_conflict_input`]
+    /// （owner/left_id 非空白、双侧不自指，`CoreError::Invalid`）。矛盾对
+    /// 形态见 [`crate::model::NewConflict`]（right NULL = 裁决对象即
+    /// left）。**重复落表不合并**——同一记忆多次 flagged 各自成行
+    /// （版本链 reason 已防重；队列去重是 T4 读面裁量，写面保留全量
+    /// 审计轨迹）。返回完整行（id 供调用方落 `conflicts.opened` 事件）。
+    async fn insert_conflict(&self, c: &NewConflict) -> anyhow::Result<ConflictRecord>;
+
+    /// 矛盾记录列表（M86 A3，T4 审阅队列的读取口）：`owner = None` =
+    /// 全量（**门在 serve 层做**——本人库 owner 过滤 / 超管全量，沿
+    /// transcripts 列表 M53 门形态；DAO 不判权限）；`statuses` 为状态
+    /// 过滤集（空切片 = 不过滤）；至多 `limit` 条。确定性排序
+    /// `created_at DESC, id ASC`（最新在前，`list_recent_events` 同先例
+    /// ——PG 侧 `COLLATE "C"` 与 SQLite BINARY 序对齐）。
+    async fn list_conflicts(
+        &self,
+        owner: Option<&str>,
+        statuses: &[ConflictStatus],
+        limit: u32,
+    ) -> anyhow::Result<Vec<ConflictRecord>>;
+
+    /// 按 id 原样读矛盾记录；未命中 → `None`。kind/status 坏值（外部
+    /// 手工改库绕过 CHECK 的理论残态）→ 数据损坏 `CoreError::Invalid`
+    /// （tags/sources JSON、handoff status 同先例）。
+    async fn get_conflict(&self, id: &str) -> anyhow::Result<Option<ConflictRecord>>;
+
+    /// 裁决矛盾记录（M86 A3，T4 终态写入面）：**单事务**内完成行终态 +
+    /// 记忆态迁移（[`crate::sqlite::SqliteStore::apply_memory_proposal`]
+    /// 的写链形态——快照与状态变更同事务，拒写连同快照回滚）。入参
+    /// `to` 只收 Resolved/Dismissed（Open 是调用方 bug → `Invalid`）；
+    /// `abandon`/`restore` 为迁移决定（门面按 action/keep/矛盾对形态
+    /// 算好传入，DAO 不重复推导）。事务内序：
+    /// ① 读行：缺 → `NotFound`；非 open → `IllegalTransition`（已
+    ///    resolved/dismissed 再裁——serve 409 形态一）；
+    /// ② `abandon` 逐条：现态 Conflict/Active → 旧行快照入版本链
+    ///    （reason 入参）+ 置 archived（守卫下沉 WHERE，T-C4）；其余态
+    ///    （archived/pending）→ `IllegalTransition`（目标记忆态不符
+    ///    ——serve 409 形态二）；
+    /// ③ `restore` 逐条：Conflict → 快照 + 置 active；Active → 幂等
+    ///    跳过不落版本快照（kept 侧本就 active 的典型态——on_write
+    ///    双侧的旧条；当前行原样入返回集）；其余态同②拒；
+    /// ④ 行终态条件 UPDATE（`WHERE status = 'open'` 原子判定并发再裁，
+    ///    0 行 → `IllegalTransition`）。
+    /// 返回 [`crate::model::ConflictResolution`]（终态行 + 迁移后行集
+    /// ——门面以此同步检索索引）。
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_conflict(
+        &self,
+        id: &str,
+        to: ConflictStatus,
+        resolution: &str,
+        actor: &str,
+        abandon: &[String],
+        restore: &[String],
+        reason: &str,
+    ) -> anyhow::Result<crate::model::ConflictResolution>;
 
     /// 导出独立快照到 `dst`（SQLite 为 `VACUUM INTO` 产物；PG 侧为
     /// pg_dump 产物，T2）。M6-B2 起两步原子写：先落 `<dst>.tmp` 再

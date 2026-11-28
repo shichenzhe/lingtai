@@ -207,6 +207,13 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip); // 慢轮不补跑
         loop {
             ticker.tick().await;
+            // M86 A4：轮首生成 run_id（小写 ULID）并 set run 上下文——
+            // 整轮 encode→…→promote 经 Lingtai::append_event 门面写入的
+            // 事件（dream.* 报告 + conflicts.opened / memories.approved
+            // 等 pass 内事件）自动附同 run_id，`GET /api/dream/runs` 按
+            // 键聚合成 run 行；轮尾 clear（见循环尾）。
+            let run_id = ulid::Ulid::new().to_string().to_lowercase();
+            lt.set_dream_run_context(&run_id);
             // 门恒等式（M82）：DreamChats 恒 small 与 main 同 Some 同 None
             //（缺省/无效已 fallback 主模型 clone）——双参门与原单参门行为
             // 恒等；门内 small = 判别/抽取客户端（R-M82-3 路由表）
@@ -459,6 +466,11 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                     ),
                 }
             }
+            // M86 A4：轮尾清 run 上下文——tick 间隙与调度器外（REST/MCP
+            // 用户面、login/ingest 等）无 run 语义；下一 tick 生成新
+            // run_id（轮与轮天然隔离）。CLI 直跑路径不经本调度器，恒为
+            // 缺省 None（无 run 键，与历史事件同态）。
+            lt.clear_dream_run_context();
         }
     })
 }

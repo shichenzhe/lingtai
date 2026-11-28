@@ -66,6 +66,7 @@ async fn upsert_transcript(lt: &Lingtai, session: &str, content: &str) -> Transc
             session_id: session.into(),
             agent: "claude-code".into(),
             content: content.into(),
+            untrusted: false,
         })
         .await
         .unwrap()
@@ -131,6 +132,8 @@ async fn semantics_of(lt: &Lingtai, status: MemoryStatus) -> Vec<Memory> {
         .list_memories(
             Some(std::slice::from_ref(&MemoryType::Semantic)),
             Some(&status),
+            None,
+            None,
             None,
             100,
             0,

@@ -50,6 +50,7 @@
 | token 成本计量（DolphinBench 三件套之 token） | M58 eval 报告 additive 三键（延迟见 B1 记档） |
 | Web UI 基础面 | `ui.rs` 零 JS Web UI 已有（富面=图谱可视化/dream 审阅，M64 递延池既有项） |
 | 注入预算/JIT 路径注入/Team Rules/model_decision 注入/prompt-audit | 消费方（编码 agent）prompt 工程职责，灵台定位（记忆服务）之外 |
+| 结论级引用消费面（Honcho 式 hit 内引用，A2 立项核验点复核） | **A2 消费面 REST `/api/search`（explain/非 explain 两路）与 MCP `mem_search` 均逐命中回 MemoryDto（含 `sources`，`lingtai-mcp` DTO 早已有）——消费方本无二次 `mem_source` 之需**；立项核验点只看了 core `SearchHit` 结构体（M86 A2 已补齐 `SearchHit.sources`，内外一致——防后续重复立项放大） |
 | 会话分叉/决策模型/agent 运行时（Letta） | 品类差异（agent runtime vs 记忆服务），不适用 |
 | BEAM 基准 | 一手公开数据面未核实（仅 Basic Memory release 佐证集成存在）；DolphinBench 有 leaderboard 可对标，取 B1 弃 BEAM |
 
@@ -62,12 +63,12 @@
 | # | 项 | 实质 | 来源 | 状态 |
 |---|---|---|---|---|
 | A1 | 记忆级 TTL | `memories` 加 `expiration_date` 列（additive）+ 读路径过滤 + dream 清理 pass；`showExpired` 查询开关 | Mem0（2026-06-27） | **M85 已合并 main（f0b9101，2026-11-28）**（实施裁定：列名落 `expires_at`；读面动态隐身替代 dream 清理 pass——用户裁定；快审六修 + 终审两 Important 清偿） |
-| A2 | 结论级引用 | `SearchHit` 现 only id/score/snippet（`index.rs:86`）——加 `sources` 指针字段（additive），消费方免二次 `mem_source` | Honcho v3.5.0 | **待领取** |
-| A3 | 冲突裁决面 | 矛盾审计（dream audit pass）结果对外 REST API/审阅队列，人工裁决终态 | Cognee v1.6.6 | **待领取** |
-| A4 | dream 审计资源 | dream run 历史/变更表 REST 化（现仅 `dream_state` 水位 + events 流水） | Honcho | **待领取** |
+| A2 | 结论级引用 | `SearchHit` 现 only id/score/snippet（`index.rs:86`）——加 `sources` 指针字段（additive），消费方免二次 `mem_source` | Honcho v3.5.0 | **M86 实施中收口（2026-11-29，T6）**——`SearchHit.sources` 溯源指针列表（serde 空跳过，wire additive 零漂移）+ 门面检索路两回填点（融合路候选元数据 / 纯 BM25 路批取）；REST/MCP 消费面本回 MemoryDto（sources 早已在，§二复核行已记）。待合并 main 后改终态 |
+| A3 | 冲突裁决面 | 矛盾审计（dream audit pass）结果对外 REST API/审阅队列，人工裁决终态 | Cognee v1.6.6 | **M86 实施中收口（2026-11-29，T2-T4）**——conflicts 表 v22 + 落表两分支（audit_write new_suspect / audit unverifiable，`conflicts.opened` 事件）+ REST 两路由（`GET /api/conflicts` 审阅队列 owner 门 M53 形态 + 显式他人 owner 403 收严；`POST /api/conflicts/{id}/resolve` 四分支状态机、409 两形态、`conflicts.resolved` 事件，版本链可回滚）。待合并 main 后改终态 |
+| A4 | dream 审计资源 | dream run 历史/变更表 REST 化（现仅 `dream_state` 水位 + events 流水） | Honcho | **M86 实施中收口（2026-11-29，T5）**——`run_id` 门面单点注入（scheduler 轮首 set/轮尾 clear；CLI 直跑与轮外事件不带键，与历史同态）+ REST 两只读路由（`GET /api/dream/runs` 聚合 / `/{id}` 明细，stats 形态门；不建新表——events 单一事实源按 run_id 聚合）。待合并 main 后改终态 |
 | A5 | 记忆投毒防线 | 写入侧投毒检测/隔离/来源信誉标记 | Zep 六控制 / MemoryDojo / MemForm | 记档（中重，观察基准成熟度） |
-| A6 | 外部上下文隔离 | 不可信会话/文档标记位 → 提炼跳过防污染（对应 Codex `disable_on_external_context`） | Codex | **待领取** |
-| A7 | 布尔 NOT 检索 | 复合过滤（M62）现仅 OR-of-list，补排除语法 | Basic Memory v1.0 | **待领取** |
+| A6 | 外部上下文隔离 | 不可信会话/文档标记位 → 提炼跳过防污染（对应 Codex `disable_on_external_context`） | Codex | **M86 实施中收口（2026-11-29，T2）**——`transcripts.untrusted` 标记列（v22）+ capture 可选 payload 参数（缺省 false 零漂移，请求参数非配置键）+ encode 门 SQL 下推排除（行照常落库、读面/`lt:t:` 溯源不受影响）。待合并 main 后改终态 |
+| A7 | 布尔 NOT 检索 | 复合过滤（M62）现仅 OR-of-list，补排除语法 | Basic Memory v1.0 | **M86 实施中收口（2026-11-29，T1）**——`not_type`/`not_scope` REST-only 多值 NOT 排除（与 type/scope 同套切分规则；双后端 SQL 下推 + 融合管线后滤；not_scope 有意不进 ACL 判定——排除只收窄无越权通道，MCP wire 冻结不动）。待合并 main 后改终态 |
 | A8 | transcripts 保留策略 | 原始会话自动过期：`retention_days` 配置 + 过期 tombstone（内容清除留元数据+指针活性位，`lt:t:` 消费面回「已过期」占位防断链）+ **被引用豁免**（仍被 active 记忆 sources 指针引用、或 dream encode 水位未追的会话不清理——对应业界「被使用不删」）；M56 抹除/export 零件复用。**用户裁定：缺省 30 天、默认启用意向**（领取时须裁零漂移面：缺省配置行为变化与既有冻结测试的关系） | 业界共识（2026-11-28 补充调研：Claude Code 本地转录 30 天默认 `cleanupPeriodDays` 可调+Desktop 豁免/Anthropic 云端商业 30 天/Codex Chronicle 帧 >6h 删/Copilot 记忆 90 天分层过期；**业界原始层短（30 天主流锚点）、提炼层长（Devin Git 永久），灵台是唯一永续例外**——且溯源链硬依赖是灵台特有约束，须 tombstone 化而非硬删） | **M83 已合并 main（4b1b399，2026-11-28）** |
 
 ### B 档：评测面
@@ -108,7 +109,7 @@
 ## 四、领取状态汇总
 
 **待领取（第一梯队，2026-11-28 裁定）**：
-- [~] **A 组治理包**：A1 / A2 / A3 / A4 / A6 / A7（拆条领取：A1 已由 M85 收口〔f0b9101〕，余 **A2/A3/A4/A6/A7 → M86 协调线实施中** 2026-11-28）
+- [~] **A 组治理包**：A1 已由 M85 收口〔f0b9101〕；**A2/A3/A4/A6/A7 → M86 实施中收口**（2026-11-29 分支 m86-a-governance T1-T7 全落——NOT 检索/v22 untrusted+conflicts/落表/裁决面/run_id/sources + T7 docs 双语滚动；待合并 main 后各自行改终态并勾销）
 - [x] **A8 transcripts 保留策略** → M83（2026-11-28 已合并 main 4b1b399：v20 tombstone + 硬默认 30 天 + 两档豁免 + 快审五修一论证，终审 READY_WITH_MINOR 两 Minor 留跟进池）
 - [x] **D1 编码双向回注** → M88（2026-11-28 已合并 main 62fbe52：claude-md target + marker 段合并语义，快审五修+终审 M1 协调清偿）
 - [x] **D3 图导航/子图 API** → M89（2026-11-28 已合并 main 5904aa8：实体邻域+degree + M56 purge FK 修复顺带收口）
