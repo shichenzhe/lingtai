@@ -429,7 +429,22 @@ impl Lingtai {
     /// 新增记忆：先落底账（事实源），再进索引；索引失败仅记 warn，不阻断写入。
     /// M16（spec §12.12-4）：引擎内置 BM25（pg_search）模式下 tantivy 写入
     /// 跳过（`bm25_native` 门控——PG 侧索引随 INSERT 即时可见，写路径零改动）。
+    /// M85（R-M85-3，快审 F4 修复）：expires_at 归一**下沉本单点**——任何
+    /// 调用方（direct/rest 面、dream、未来 import 路径）进 store 前恒经
+    /// [`normalize_expires_at`]（RFC3339 → UTC Z 纳秒定长串，非法 Invalid
+    /// fail-fast 不静默落永续），双后端落库串同形（字典序比较与
+    /// `e > now` retain 的口径前提；PG 侧绑定为自产物解析必成）。
     pub async fn add(&self, m: NewMemory) -> Result<Memory> {
+        let m = match m.expires_at {
+            None => m,
+            Some(raw) => {
+                let normalized = crate::backend::normalize_expires_at(&raw)?;
+                NewMemory {
+                    expires_at: Some(normalized),
+                    ..m
+                }
+            }
+        };
         let mem = self.store.add_memory(&m).await?;
         if self.store.bm25_native() {
             return Ok(mem);
@@ -1218,8 +1233,8 @@ impl Lingtai {
             .iter()
             .map(|e| (e.id.as_str(), e.name.as_str()))
             .collect();
-        // 溯源状态缓存（同源多关系去重回查）
-        let mut status_cache: HashMap<String, String> = HashMap::new();
+        // 溯源状态缓存（同源多关系去重回查；M85 快审 F2：附 expired 位）
+        let mut status_cache: HashMap<String, (String, bool)> = HashMap::new();
         let mut hits = Vec::with_capacity(relations.len());
         for rel in relations {
             // 两端必在 scope 实体集内（邻接逐步下推，T1 口径）——查不
@@ -1230,18 +1245,33 @@ impl Lingtai {
             ) else {
                 continue;
             };
-            let src_status = if let Some(s) = status_cache.get(&rel.source_memory_id) {
-                s.clone()
-            } else {
-                let s = self
-                    .store
-                    .get_memory(&rel.source_memory_id)
-                    .await?
-                    .map(|m| m.status.as_str().to_string())
-                    .unwrap_or_else(|| "missing".to_string());
-                status_cache.insert(rel.source_memory_id.clone(), s.clone());
-                s
-            };
+            let (src_status, expired) =
+                if let Some(cached) = status_cache.get(&rel.source_memory_id) {
+                    cached.clone()
+                } else {
+                    let (s, exp) = self
+                        .store
+                        .get_memory(&rel.source_memory_id)
+                        .await?
+                        .map(|m| {
+                            // M85 快审 F2（R-M85-2 口径延伸）：TTL 过期记忆的
+                            // 三元组从 graph_hits 隐身——TTL = 信息整体隐身
+                            //（hits 主面滤、独立上下文块同滤，不半遮半露）；
+                            // 底账关系保留（dream 面治理全量，expiry 可逆）。
+                            let exp = m.expires_at.as_deref().is_some_and(|e| {
+                                e <= chrono::Utc::now()
+                                    .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+                                    .as_str()
+                            });
+                            (m.status.as_str().to_string(), exp)
+                        })
+                        .unwrap_or_else(|| ("missing".to_string(), false));
+                    status_cache.insert(rel.source_memory_id.clone(), (s.clone(), exp));
+                    (s, exp)
+                };
+            if expired {
+                continue;
+            }
             hits.push(GraphHit {
                 src_name: src_name.to_string(),
                 predicate: rel.predicate.clone(),
@@ -1778,6 +1808,21 @@ impl Lingtai {
             });
         }
 
+        // M85（R-M85-4，A1 记忆级 TTL）：过期行后置隐身——与 view 行过滤
+        // 同点位（融合 → TTL/行过滤 → rerank → 截断），候选元数据已全量
+        // 在场（load_candidates）零额外查询。include_expired=true 显式
+        // 放行（治理/巡检面）。比较串同归一 Z 纳秒定长形态（字典序 =
+        // 时间序）。**缺项（元数据未知的瞬时漂移防御路径）保活不滤**
+        // ——TTL 是可用性面非权限面（fail-open 无外泄后果），且保「无
+        // TTL 数据时行为逐字节零漂移」铁则。
+        if !f.include_expired {
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+            order.retain(|id| match by_id.get(id.as_str()) {
+                None => true,
+                Some(m) => m.expires_at.as_deref().is_none_or(|e| e > now.as_str()),
+            });
+        }
+
         // 条件精排：仅注入 reranker 时对前 RERANK_TOP 条改写顺序。精排
         // 文本分派（M27 W6，`[search] rerank_context`）：缺省 false =
         // [`Self::embed_text`] 形态（现状逐字节零漂移）；true 追加
@@ -2046,9 +2091,29 @@ impl Lingtai {
         };
         // 融合前过滤先于加权与截断（M10-TA2 行级 / M13 时间——两者都需
         // 候选元数据：加载失败即检索失败（fail-closed，不得放行未过滤
-        // 结果）；候选缺项按不合格处理）
-        if view.is_some() || time.is_some() {
-            let candidates = self.load_candidates(f).await?;
+        // 结果）；候选缺项按不合格处理）。M85（R-M85-4，快审 F5 收口）：
+        // TTL 过期隐身同需元数据——**has_ttl 门**（v21 部分索引 EXISTS，
+        // O(1)）先行：库内无 TTL 行时纯 BM25 降级路不付全量候选加载
+        // 成本（无 TTL 世界回到零额外加载，行为零漂移）。**加载失败
+        // 分流**：view/time 在场 → 上抛（fail-closed 原语义，权限/时间
+        // 面不得放行未过滤结果）；仅 TTL 面在场 → 降级不滤（元数据不可
+        // 得 = 无法判过期，与缺项保活同款 fail-open——可用性面不阻断
+        // 检索，TouchFail 注入面回归锁定）。
+        let ttl_gate = !f.include_expired && self.store.has_ttl_memories().await.unwrap_or(true);
+        if view.is_some() || time.is_some() || ttl_gate {
+            let candidates = match self.load_candidates(f).await {
+                Ok(c) => c,
+                Err(e) => {
+                    if view.is_some() || time.is_some() {
+                        return Err(e);
+                    }
+                    tracing::warn!(
+                        error = %e,
+                        "TTL filter metadata load failed; expired rows may surface this round"
+                    );
+                    Vec::new()
+                }
+            };
             let by_id: HashMap<&str, &Memory> =
                 candidates.iter().map(|m| (m.id.as_str(), m)).collect();
             if let Some(view) = view {
@@ -2065,6 +2130,14 @@ impl Lingtai {
                         .get(h.id.as_str())
                         .copied()
                         .is_some_and(|m| range.contains_created(&m.created_at))
+                });
+            }
+            // M85：TTL 过期行隐身（缺项保活——by_id 空 = 全保活，等效不滤）
+            if !f.include_expired {
+                let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+                hits.retain(|h| match by_id.get(h.id.as_str()) {
+                    None => true,
+                    Some(m) => m.expires_at.as_deref().is_none_or(|e| e > now.as_str()),
                 });
             }
         }
@@ -2451,6 +2524,7 @@ mod tests {
             status: MemoryStatus::Active,
             tags: vec!["fe".into()],
             sources: vec![],
+            expires_at: None,
         }
     }
 
@@ -3094,6 +3168,7 @@ mod tests {
             status: MemoryStatus::Active,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         })
         .await
         .unwrap();
@@ -3130,6 +3205,7 @@ mod tests {
             status: MemoryStatus::Active,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         })
         .await
         .unwrap();
@@ -3624,6 +3700,7 @@ mod hybrid_tests {
             status: MemoryStatus::Active,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         }
     }
 
@@ -3831,6 +3908,7 @@ mod hybrid_tests {
             created_at: "2026-11-21T08:00:00Z".into(),
             modified_at: "2026-11-21T08:00:00Z".into(),
             last_accessed_at: None,
+            expires_at: None,
         };
         for m in [mem(Some("构建约定")), mem(None)] {
             assert_eq!(
@@ -3862,6 +3940,7 @@ mod hybrid_tests {
             created_at: created_at.into(),
             modified_at: created_at.into(),
             last_accessed_at: None,
+            expires_at: None,
         };
         assert_eq!(
             Lingtai::rerank_text(
@@ -7722,6 +7801,7 @@ mod hybrid_tests {
             scope: Option<&[String]>,
             view: Option<&crate::backend::ScopeView>,
             range: Option<&crate::backend::TimeRange>,
+            exclude_expired: bool,
             limit: u32,
             offset: u32,
         ) -> anyhow::Result<Vec<Memory>> {
@@ -7735,6 +7815,7 @@ mod hybrid_tests {
                 scope,
                 view,
                 range,
+                exclude_expired,
                 limit,
                 offset,
             )
@@ -7742,6 +7823,9 @@ mod hybrid_tests {
         }
         async fn list_versions(&self, id: &str) -> anyhow::Result<Vec<VersionRow>> {
             crate::backend::StoreBackend::list_versions(self.inner.as_ref(), id).await
+        }
+        async fn has_ttl_memories(&self) -> anyhow::Result<bool> {
+            crate::backend::StoreBackend::has_ttl_memories(self.inner.as_ref()).await
         }
         async fn rollback_memory(
             &self,
@@ -8430,6 +8514,7 @@ mod graph_hits_tests {
             status: MemoryStatus::Active,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         }
     }
 

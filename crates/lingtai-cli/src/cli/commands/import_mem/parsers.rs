@@ -73,6 +73,9 @@ pub struct ParsedEntry {
     /// 附加 sources（mirror frontmatter `sources` / agents-md `> 来源:`
     /// 尾注——保留溯源）
     pub extra_sources: Vec<String>,
+    /// M85（快审 F3）：TTL 过期时刻（**仅本家 mirror 格式**读 frontmatter
+    /// `expires:`——export 逃生舱语义闭环；他牌格式无此概念恒 None=永续）。
+    pub expires_at: Option<String>,
 }
 
 // ---- 嗅探 + 分派（spec §1） ----
@@ -312,6 +315,12 @@ fn parse_mirror(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
         .map(str::to_string)
         .or_else(|| first_h1(body))
         .unwrap_or_else(|| stem_of(path));
+    // M85（快审 F3）：本家导出的 `expires:` 读回（TTL 逃生舱闭环）——
+    // 非空即透传（归一在 Lingtai::add 单点；坏串 fail-fast Invalid）。
+    let expires_at = fm_str(&fm, "expires")
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(str::to_string);
     Ok(vec![ParsedEntry {
         title,
         body: body.trim().to_string(),
@@ -319,6 +328,7 @@ fn parse_mirror(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
         mtype: Some(mtype),
         tags,
         extra_sources,
+        expires_at,
     }])
 }
 
@@ -350,6 +360,7 @@ fn parse_cursor_rules(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
         mtype: None,
         tags,
         extra_sources: Vec::new(),
+        expires_at: None,
     }])
 }
 
@@ -374,6 +385,7 @@ fn parse_windsurf(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
         mtype: None,
         tags,
         extra_sources: Vec::new(),
+        expires_at: None,
     }])
 }
 
@@ -396,6 +408,7 @@ fn parse_clinerules(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
             mtype: None,
             tags: shared_tags,
             extra_sources: Vec::new(),
+            expires_at: None,
         }]);
     }
     Ok(sections
@@ -407,6 +420,7 @@ fn parse_clinerules(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
             mtype: None,
             tags: shared_tags.clone(),
             extra_sources: Vec::new(),
+            expires_at: None,
         })
         .collect())
 }
@@ -446,6 +460,7 @@ fn parse_agents_md(_path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
                 mtype: cur_mtype.clone(),
                 tags: Vec::new(),
                 extra_sources,
+                expires_at: None,
             });
         }
     }

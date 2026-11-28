@@ -23,6 +23,7 @@ async fn active(lt: &Lingtai, scope: &str) -> Memory {
         status: MemoryStatus::Active,
         tags: vec![],
         sources: vec![],
+        expires_at: None,
     })
     .await
     .unwrap()
@@ -47,6 +48,7 @@ fn default_episodic(scope: &str) -> NewMemory {
         status: MemoryStatus::Pending,
         tags: vec![],
         sources: vec![],
+        expires_at: None,
     }
 }
 

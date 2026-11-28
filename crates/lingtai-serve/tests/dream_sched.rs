@@ -222,6 +222,7 @@ async fn dream_scheduler_runs_audit_after_encode_same_tick() {
             status: lingtai_core::model::MemoryStatus::Active,
             tags: vec![],
             sources: vec![format!("lt:t:mac-1:2026-11-15:{t_id}")],
+            expires_at: None,
         })
         .await
         .unwrap();
@@ -351,6 +352,7 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
                 status: MemoryStatus::Active,
                 tags: vec![],
                 sources: vec![format!("lt:t:mac-1:2026-11-16:{ti}")],
+                expires_at: None,
             })
             .await
             .unwrap();
@@ -368,6 +370,7 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
             status: MemoryStatus::Active,
             tags: vec![],
             sources: vec![format!("lt:t:mac-1:2026-11-16:{}", t_ids[0])],
+            expires_at: None,
         })
         .await
         .unwrap();
@@ -515,6 +518,7 @@ async fn dream_scheduler_runs_merge_after_upgrade() {
                 status: MemoryStatus::Active,
                 tags: vec![],
                 sources: vec!["lt:file:notes/x.md".into()],
+                expires_at: None,
             })
             .await
             .unwrap();
@@ -619,6 +623,7 @@ async fn dream_scheduler_runs_decay_without_chat() {
             status: MemoryStatus::Active,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         })
         .await
         .unwrap();
@@ -698,6 +703,7 @@ async fn dream_scheduler_runs_profile_after_merge() {
             status: MemoryStatus::Active,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         })
         .await
         .unwrap();
@@ -791,6 +797,7 @@ async fn dream_scheduler_profile_off_skips() {
         status: MemoryStatus::Active,
         tags: vec![],
         sources: vec![],
+        expires_at: None,
     })
     .await
     .unwrap();
@@ -871,6 +878,7 @@ async fn dream_scheduler_zero_secs_is_off() {
             status: lingtai_core::model::MemoryStatus::Active,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         })
         .await
         .unwrap();

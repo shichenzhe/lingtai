@@ -105,6 +105,7 @@ async fn add_semantic(lt: &Lingtai, scope: &str, title: &str, body: &str) -> Mem
         status: MemoryStatus::Active,
         tags: vec!["主题".into()],
         sources: vec![],
+        expires_at: None,
     })
     .await
     .unwrap()
@@ -1433,6 +1434,7 @@ async fn editing_original_rejudges_after_decline_memo() {
                 status: MemoryStatus::Active,
                 tags: vec![],
                 sources: vec![],
+                expires_at: None,
             },
             "alice",
             "编辑救回：从个人偏好改写为团队流程",

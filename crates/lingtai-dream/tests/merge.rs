@@ -74,6 +74,7 @@ async fn add_active(
         status: MemoryStatus::Active,
         tags: vec![],
         sources: vec!["lt:file:notes/x.md".into()],
+        expires_at: None,
     })
     .await
     .unwrap()
@@ -710,6 +711,7 @@ async fn near_miss_pair_is_memoized_until_member_edited() {
                 status: MemoryStatus::Active,
                 tags: vec![],
                 sources: vec!["lt:file:notes/x.md".into()],
+                expires_at: None,
             },
             "human",
             "补充细节后重新评估",
@@ -788,6 +790,7 @@ async fn flipped_pair_unlocks_on_member_edit_but_not_on_flip() {
             status: MemoryStatus::Active,
             tags: vec![],
             sources: vec!["lt:file:notes/x.md".into()],
+            expires_at: None,
         },
         "human",
         "编辑后内容可能变化，重判",
@@ -862,6 +865,7 @@ async fn unlocked_flipped_pair_memoizes_as_near_miss_when_false() {
             status: MemoryStatus::Active,
             tags: vec![],
             sources: vec!["lt:file:notes/x.md".into()],
+            expires_at: None,
         },
         "human",
         "编辑解锁",
@@ -929,6 +933,7 @@ async fn flipped_pair_unlock_survives_transient_llm_failure() {
             status: MemoryStatus::Active,
             tags: vec![],
             sources: vec!["lt:file:notes/x.md".into()],
+            expires_at: None,
         },
         "human",
         "编辑后内容可能变化，重判",

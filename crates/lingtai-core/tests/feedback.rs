@@ -23,6 +23,7 @@ async fn active(lt: &Lingtai, scope: &str) -> Memory {
         status: MemoryStatus::Active,
         tags: vec![],
         sources: vec![],
+        expires_at: None,
     })
     .await
     .unwrap()

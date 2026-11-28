@@ -1244,6 +1244,7 @@ async fn ui_edit(
                 .map(str::to_string)
                 .collect(),
             sources: old.sources.clone(),
+            expires_at: None,
         };
         match lt
             .update(&job_id, &next, &actor, lingtai_core::reasons::EDIT_VIA_UI)

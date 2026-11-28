@@ -1905,6 +1905,7 @@ async fn preset_old(lt: &Lingtai, body: &str) -> lingtai_core::model::Memory {
         status: MemoryStatus::Active,
         tags: vec![],
         sources: vec!["lt:t:mac-1:s-old:0123456789abcdef".into()],
+        expires_at: None,
     })
     .await
     .unwrap()

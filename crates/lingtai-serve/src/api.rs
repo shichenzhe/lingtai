@@ -361,6 +361,10 @@ struct SearchQuery {
     /// wire 冻结，沿 explain 先例）；非法/无时区 → 400（[`TimeRange`]）。
     since: Option<String>,
     until: Option<String>,
+    /// M85（R-M85-2，A1 记忆级 TTL）：TTL 过期行可见开关——缺省 false
+    /// （检索面滤过期行），true 显式含过期（治理/巡检；REST-only 沿
+    /// explain 先例，与列表端点同参数名）。
+    include_expired: Option<bool>,
 }
 
 /// `?explain=` 取值归一：缺省 = false；`1`/`true`（大小写不敏感）= true；
@@ -538,6 +542,9 @@ async fn search(
                 .collect()
         }),
         time,
+        // M85（R-M85-2）：TTL 过期行检索面缺省隐身；include_expired=true
+        // 显式含过期（治理/巡检——与列表端点同参数名同语义）
+        include_expired: p.include_expired.unwrap_or(false),
     };
     let limit = p.limit.unwrap_or(20).max(1); // 缺省 20，钳 ≥1
     let lt = Arc::clone(&st.lt);
@@ -843,6 +850,12 @@ struct PatchMemoryRequest {
     tags: Option<Vec<String>>,
     #[serde(default)]
     confidence: Option<f64>,
+    /// M85（快审 F1，R-M85-2 配套出口）：可选 `expires_at`——TTL 修正/
+    /// 续期出口（typo 抢救；传合法 RFC3339 = 设值，**不传 = 保留旧值**；
+    /// 显式清空先不做双态〔serde None 语义混叠〕——清 TTL 走设远未来
+    /// 等效或治理面，记档跟进池）。非法形态 400（与 save 面同口径）。
+    #[serde(default)]
+    expires_at: Option<String>,
 }
 
 async fn patch_memory(
@@ -877,6 +890,12 @@ async fn patch_memory(
         return d.rest();
     }
     let res: anyhow::Result<(MemoryDto, bool)> = async {
+        // M85（快审 F1）：expires_at 传入即归一（fail-fast 400），不传保留
+        // 旧值——TTL 写后可改（typo 抢救/续期正门）。
+        let expires_at = match &req.expires_at {
+            Some(raw) => Some(lingtai_core::backend::normalize_expires_at(raw)?),
+            None => old.expires_at.clone(),
+        };
         let merged = NewMemory {
             type_: type_.unwrap_or_else(|| old.type_.clone()),
             scope: old.scope.clone(),
@@ -886,6 +905,7 @@ async fn patch_memory(
             status: old.status.clone(),
             tags: req.tags.clone().unwrap_or_else(|| old.tags.clone()),
             sources: old.sources.clone(),
+            expires_at,
         };
         // 嵌入文本 = title+\n\n+body：两者任一变化都需要重嵌（覆盖向量行）
         let reembed = merged.body != old.body || merged.title != old.title;
@@ -1162,6 +1182,10 @@ struct ListQuery {
     offset: Option<usize>,
     since: Option<String>,
     until: Option<String>,
+    /// M85（R-M85-2）：TTL 过期行可见开关——缺省 false（列表滤过期行），
+    /// true 显式含过期（治理/巡检面）；与 M83 transcripts `include_purged`
+    /// 同款语义形态。
+    include_expired: Option<bool>,
 }
 
 async fn list_memories(
@@ -1250,6 +1274,9 @@ async fn list_memories(
                 scope_list.as_deref(),
                 view.as_ref(),
                 range.as_ref(),
+                // M85（R-M85-2）：缺省滤 TTL 过期行；include_expired=true
+                // 显式含过期（SQL 下推——分页窗口在过滤后行集上取）
+                !p.include_expired.unwrap_or(false),
                 limit,
                 offset,
             )
@@ -1329,6 +1356,11 @@ struct UpsertBySourceRequest {
     #[serde(default)]
     tags: Vec<String>,
     mtime: f64,
+    /// M85（快审 F3）：可选 TTL——import（本家 mirror 格式）逃生舱读回
+    /// 透传（additive 键：watch 客户端不传 = 既有行为零漂移）。语义同
+    /// PATCH：传入即设（归一在 Lingtai 层单点）、不传保旧值。
+    #[serde(default)]
+    expires_at: Option<String>,
 }
 
 /// upsert 的分支结果（created/skipped 两个响应字段 + 是否需要重嵌的单点真源）。
@@ -1442,6 +1474,11 @@ async fn upsert_by_source(
                     status: old.status.clone(),
                     tags: req.tags.clone(),
                     sources,
+                    // M85（快审 F3）：传入即归一设值、不传保旧（PATCH 同款）
+                    expires_at: match &req.expires_at {
+                        Some(raw) => Some(lingtai_core::backend::normalize_expires_at(raw)?),
+                        None => old.expires_at.clone(),
+                    },
                 };
                 let updated = lt
                     .update(
@@ -1476,6 +1513,7 @@ async fn upsert_by_source(
                         status,
                         tags: req.tags.clone(),
                         sources: vec![req.source.clone()],
+                        expires_at: req.expires_at.clone(),
                     })
                     .await?;
                 Ok(UpsertAction::Created(m))
@@ -4630,6 +4668,7 @@ fn to_dto(m: &Memory) -> MemoryDto {
         tags: m.tags.clone(),
         sources: m.sources.clone(),
         modified_at: m.modified_at.clone(),
+        expires_at: m.expires_at.clone(),
     }
 }
 
@@ -4687,6 +4726,7 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".into(),
             modified_at: "2026-01-01T00:00:00Z".into(),
             last_accessed_at: None,
+            expires_at: None,
         }
     }
 

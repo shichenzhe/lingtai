@@ -169,6 +169,7 @@ mod tests {
                 status: MemoryStatus::Active,
                 tags: vec![],
                 sources: vec![],
+                expires_at: None,
             })
             .await
             .unwrap();
@@ -217,6 +218,7 @@ mod tests {
                     status: MemoryStatus::Active,
                     tags: vec![],
                     sources: vec![],
+                    expires_at: None,
                 })
                 .await
                 .unwrap();
@@ -669,6 +671,7 @@ mod tests {
                 status: MemoryStatus::Active,
                 tags: vec![],
                 sources: vec![],
+                expires_at: None,
             })
             .await
             .unwrap();

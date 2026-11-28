@@ -29,6 +29,7 @@ async fn add_mem(lt: &Lingtai, scope: &str, title: &str, body: &str) -> Memory {
             status: MemoryStatus::Active,
             tags: vec![],
             sources: vec!["lt:file:notes/x.md".into()],
+            expires_at: None,
         })
         .await
         .unwrap();
@@ -583,6 +584,7 @@ async fn pending_memory_not_scanned_until_active() {
             status: MemoryStatus::Pending,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         })
         .await
         .unwrap();
@@ -630,6 +632,7 @@ async fn pending_memory_not_scanned_until_active() {
         status: MemoryStatus::Active,
         tags: vec![],
         sources: vec![],
+        expires_at: None,
     };
     lt.update(&p.id, &activated, "human", "test approve")
         .await

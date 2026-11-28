@@ -37,6 +37,7 @@ fn nm(body: &str) -> NewMemory {
         status: MemoryStatus::Active,
         tags: vec![],
         sources: vec![],
+        expires_at: None,
     }
 }
 

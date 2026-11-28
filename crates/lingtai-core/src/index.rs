@@ -159,6 +159,11 @@ pub struct MemFilter {
     /// created_at 闭区间（M13，R-M13-1）：Some 自带至少一界（空区间由
     /// [`TimeRange::parse_opt`] 折叠为 None）。
     pub time: Option<crate::backend::TimeRange>,
+    /// M85（R-M85-2/5，A1 记忆级 TTL）：过期行可见开关——缺省 false =
+    /// 检索面滤 `expires_at` 过期行（融合后置过滤，见
+    /// [`Lingtai::hybrid_search_inner`]）；true 显式含过期（治理/巡检）。
+    /// 既有构造点缺省 false：存量库全 NULL 谓词恒过，行为零漂移。
+    pub include_expired: bool,
 }
 
 impl MemFilter {
@@ -575,6 +580,7 @@ mod tests {
             created_at: "2026-11-15T00:00:00.000000000Z".into(),
             modified_at: "2026-11-15T00:00:00.000000000Z".into(),
             last_accessed_at: None,
+            expires_at: None,
         }
     }
 

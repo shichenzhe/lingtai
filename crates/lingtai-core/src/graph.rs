@@ -769,6 +769,7 @@ mod graph_tests {
             status: MemoryStatus::Pending,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         }
     }
 

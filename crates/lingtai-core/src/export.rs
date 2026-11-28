@@ -203,9 +203,18 @@ fn scope_dir(scope: &str) -> Option<String> {
 
 /// 单条记忆的 Markdown 文件内容：frontmatter + 空行 + body。
 /// （pub 供 serve UI 导出复用——单文件流式下载逐条嵌同款口径。）
+/// M85（快审 F3，R-M85-8 逃生舱语义闭环）：带 TTL 的行附 `expires`
+/// 键（无 TTL 不出键——既有导出形态零漂移）；`lingtai import` 的
+/// 本家 mirror 格式读回该键还原 TTL（他牌格式无此键恒永续）。
 pub fn memory_md(m: &Memory) -> String {
     let tags = serde_json::to_string(&m.tags).unwrap_or_else(|_| "[]".to_string());
     let sources = serde_json::to_string(&m.sources).unwrap_or_else(|_| "[]".to_string());
+    // TTL 行内插（frontmatter 序在 modified 后）
+    let expires_line = m
+        .expires_at
+        .as_deref()
+        .map(|e| format!("expires: {e}\n"))
+        .unwrap_or_default();
     format!(
         "---\n\
          type: {}\n\
@@ -216,6 +225,7 @@ pub fn memory_md(m: &Memory) -> String {
          sources: {}\n\
          created: {}\n\
          modified: {}\n\
+         {}\
          ---\n\n{}\n",
         m.type_.as_str(),
         m.scope,
@@ -225,6 +235,7 @@ pub fn memory_md(m: &Memory) -> String {
         sources,
         m.created_at,
         m.modified_at,
+        expires_line,
         m.body
     )
 }
@@ -447,6 +458,7 @@ mod tests {
             status: MemoryStatus::Active,
             tags: vec!["fe".into()],
             sources: vec![],
+            expires_at: None,
         }
     }
 

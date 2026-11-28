@@ -458,6 +458,7 @@ mod tests {
             created_at: "2026-11-15T00:00:00.000000000Z".into(),
             modified_at: "2026-11-15T00:00:00.000000000Z".into(),
             last_accessed_at: None,
+            expires_at: None,
         }
     }
 

@@ -207,6 +207,7 @@ async fn upsert_update_branch_not_gated() {
             status: MemoryStatus::Active,
             tags: vec![],
             sources: vec!["lt:file:notes/c.md".into()],
+            expires_at: None,
         })
         .await
         .unwrap();
@@ -262,6 +263,7 @@ async fn rest_save_and_mcp_add_land_pending_under_gate() {
             scope: Some("team:eng".into()),
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         })
         .await
         .unwrap();
@@ -327,6 +329,7 @@ async fn patch_not_gated() {
             status: MemoryStatus::Active,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         })
         .await
         .unwrap();

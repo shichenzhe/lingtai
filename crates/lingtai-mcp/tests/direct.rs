@@ -24,6 +24,7 @@ async fn direct_backend_crud() {
             scope: Some("personal:hjx".into()),
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         })
         .await
         .unwrap();
@@ -97,6 +98,7 @@ fn dto_serde_roundtrip() {
         tags: vec!["fe".into()],
         sources: vec!["chat:42".into()],
         modified_at: "2026-11-15T08:00:00Z".into(),
+        expires_at: None,
     };
     let v = serde_json::to_value(&dto).unwrap();
     assert_eq!(v["type"], "semantic");
@@ -182,6 +184,7 @@ async fn direct_add_embeds_after_add() {
             scope: Some("personal:hjx".into()),
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         })
         .await
         .unwrap();
@@ -209,6 +212,7 @@ async fn direct_search_uses_hybrid_vector_recall() {
             status: St::Active,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         })
         .await
         .unwrap();
@@ -221,6 +225,7 @@ async fn direct_search_uses_hybrid_vector_recall() {
         status: St::Active,
         tags: vec![],
         sources: vec![],
+        expires_at: None,
     })
     .await
     .unwrap();
@@ -298,6 +303,7 @@ async fn session_memory(
         status: MemoryStatus::Active,
         tags: vec![],
         sources: vec![format!("lt:t:{machine}:{session_id}:{}", "ab".repeat(8))],
+        expires_at: None,
     })
     .await
     .unwrap()
@@ -442,6 +448,7 @@ async fn memory_with_sources(b: &DirectBackend, scope: &str, sources: Vec<String
         scope: Some(scope.into()),
         tags: vec![],
         sources,
+        expires_at: None,
     })
     .await
     .unwrap()
@@ -677,6 +684,7 @@ async fn original(lt: &Lingtai, body: &str, title: Option<&str>) -> lingtai_core
         status: MemoryStatus::Active,
         tags: vec![],
         sources: vec![],
+        expires_at: None,
     })
     .await
     .unwrap()
@@ -691,6 +699,7 @@ async fn upgraded_semantic(b: &DirectBackend, sources: Vec<String>) -> MemoryDto
         scope: Some("personal:default".into()),
         tags: vec![],
         sources,
+        expires_at: None,
     })
     .await
     .unwrap()
@@ -847,6 +856,7 @@ async fn direct_mem_source_mixed_kinds_return_both_entries() {
             status: MemoryStatus::Active,
             tags: vec![],
             sources: vec![format!("lt:t:mac-m:s-m:{}", content_hash16(content))],
+            expires_at: None,
         })
         .await
         .unwrap();
@@ -1091,6 +1101,7 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         scope: Option<&[String]>,
         view: Option<&lingtai_core::backend::ScopeView>,
         range: Option<&lingtai_core::backend::TimeRange>,
+        exclude_expired: bool,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<lingtai_core::model::Memory>> {
@@ -1101,6 +1112,7 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
             scope,
             view,
             range,
+            exclude_expired,
             limit,
             offset,
         )
@@ -1111,6 +1123,9 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         id: &str,
     ) -> anyhow::Result<Vec<lingtai_core::backend::VersionRow>> {
         lingtai_core::backend::StoreBackend::list_versions(self.inner.as_ref(), id).await
+    }
+    async fn has_ttl_memories(&self) -> anyhow::Result<bool> {
+        lingtai_core::backend::StoreBackend::has_ttl_memories(self.inner.as_ref()).await
     }
     async fn memories_by_ids(
         &self,
@@ -1893,6 +1908,7 @@ async fn shared_semantic(b: &DirectBackend, scope: &str, sources: Vec<String>) -
         scope: Some(scope.into()),
         tags: vec![],
         sources,
+        expires_at: None,
     })
     .await
     .unwrap()
@@ -2139,6 +2155,7 @@ async fn direct_search_graph_hits_three_states() {
             scope: Some("personal:hjx".into()),
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         })
         .await
         .unwrap();
@@ -2241,6 +2258,7 @@ async fn direct_search_graph_hits_storage_error_fails_open() {
             scope: Some("personal:hjx".into()),
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         })
         .await
         .unwrap();
@@ -2335,6 +2353,7 @@ async fn direct_propose_edit_owner_gate_and_provenance() {
         status: MemoryStatus::Active,
         tags: vec![],
         sources: vec![],
+        expires_at: None,
     };
     let other = lt
         .add(mk_target("personal:other", "异主记忆正文。"))
@@ -2478,6 +2497,7 @@ async fn direct_propose_deprecate_owner_gate_and_apply() {
         status: MemoryStatus::Active,
         tags: vec![],
         sources: vec![],
+        expires_at: None,
     };
     let other = lt.add(mk_target("personal:other")).await.unwrap();
     let mine = lt.add(mk_target("personal:op")).await.unwrap();
@@ -2534,6 +2554,7 @@ async fn direct_feedback_owner_gate_and_event() {
         status: MemoryStatus::Active,
         tags: vec![],
         sources: vec![],
+        expires_at: None,
     };
     let other = lt.add(mk_target("personal:other")).await.unwrap();
     let team = lt.add(mk_target("team:eng")).await.unwrap();

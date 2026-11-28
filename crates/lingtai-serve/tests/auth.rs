@@ -114,6 +114,7 @@ async fn authed_app_with_memory(dir: &Path) -> (axum::Router, String) {
             status: MemoryStatus::Active,
             tags: vec![],
             sources: vec![],
+            expires_at: None,
         })
         .await
         .unwrap();

@@ -120,6 +120,7 @@ fn to_dto(m: &Memory) -> MemoryDto {
         tags: m.tags.clone(),
         sources: m.sources.clone(),
         modified_at: m.modified_at.clone(),
+        expires_at: m.expires_at.clone(),
     }
 }
 
@@ -217,6 +218,9 @@ impl MemoryBackend for DirectBackend {
             // MCP wire 冻结（M13，沿 explain 的 REST-only 先例）：
             // mem_search 不加时间参数，恒 None
             time: None,
+            // M85（R-M85-2）：TTL 过期行检索面缺省隐身（false——与 REST
+            // /api/search 缺省同口径；wire 不加开关键，治理面走 REST）
+            include_expired: false,
         };
         // M2-9：mem_search 切 hybrid（向量召回 + RRF + 条件 rerank；未配置
         // embedder 时等价 BM25）。门面内部的同步短调用按 brief 约定内联。
@@ -268,6 +272,9 @@ impl MemoryBackend for DirectBackend {
     }
 
     async fn add(&self, req: AddMemoryRequest) -> Result<MemoryDto> {
+        // M85（R-M85-3，快审 F4）：expires_at 归一收口在 Lingtai::add
+        // 单点（core 层——direct/rest/dream/未来 import 全调用方统一
+        // 覆盖，双后端落库串同形铁则）；本面仅透传原始键。
         let new = NewMemory {
             type_: MemoryType::from_str(&req.type_)?,
             scope: req.scope.unwrap_or_else(|| self.default_scope.clone()),
@@ -277,6 +284,7 @@ impl MemoryBackend for DirectBackend {
             status: MemoryStatus::Pending,
             tags: req.tags,
             sources: req.sources,
+            expires_at: req.expires_at,
         };
         let m = self.lt.add(new).await?;
         // R-M2-7 落点：add 成功后内联 await 嵌入（REST save 与 MCP mem_add
