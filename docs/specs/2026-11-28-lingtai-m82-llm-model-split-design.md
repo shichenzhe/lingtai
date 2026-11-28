@@ -134,6 +134,7 @@
 
 ## 9. 递延项（记档不做）
 
+- **PDF 摄取（用户裁定 2026-11-28：递延不做）**：业界 PDF 确为文档摄取第一频率，但 Rust 生态仅 `pdf-extract`（0.10.0，2025-10）文本层抽取成熟；内嵌图片提取（`pdf` crate 遍历 XObject）与扫描版 OCR 无现成件、量级上一档。裁定 M82 维持两包，PDF 需求用户先用外部工具转 markdown 再进 docs 目录（Graphiti 生态 Docling 外部预处理同款路线）。后续若领取，session_key 注意：PDF rel_path 去扩展名与同名 .md 会互覆（`(owner, machine, session_id)` upsert 键），需保留扩展名或另行区分
 - 独立图片文件摄取（裁-3 边界外）
 - 预处理参数配置键（R-M82-7：常量硬编码）
 - 远程图片 URL（http 下载后识别）——fail-open 保留原文
