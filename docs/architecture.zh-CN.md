@@ -61,6 +61,7 @@ lingtai/
 │   │                    #   工具八件套 mem_search/mem_get/mem_add/mem_capture/
 │   │                    #   mem_source/mem_edit/mem_deprecate/mem_feedback
 │   │                    #   （mem_edit/mem_deprecate 过门禁提案；mem_feedback 反馈信号）
+│   │                    #   + 工具层身份钳制（M76：MemIdentity/resolve_scope/行级门）
 │   ├── lingtai-serve    # axum：REST + /mcp streamable-http + 零 JS UI + auth +
 │   │                    #   备份调度 + dream_sched（十 pass）/ ingest_sched（增量采集）
 │   │                    #   + governance + l0；集群角色分派：role=api 无状态副本
@@ -380,9 +381,9 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 - **login 管道一处实现三面共用**（REST `POST /api/auth/login` / Web UI `/login` 表单 / CLI `lingtai login` 经 REST）：鉴权中间件对这几个登录端点**免鉴权放行**（`[auth.ldap]` 已配置态的门控放行位——登录前本无 token 可呈递；未配置时中间件对 `POST /api/auth/login` 直接 404，而 `POST /login` 无凭证落非 GET 401 臂——404 只对带有效凭证穿到 handler 的请求成立；无鉴权态 `/login` 整个不挂载）；未配置 `[auth.ldap]` → 404（能力不暴露——零漂移）；body 缺字段 422；username 白名单/保留名 400（先于 LDAP 外呼）；凭据错 401；上游不可达/超时 503（上游错如实）；禁用号 403（拒登不自动恢复）；通过 → JIT 建号（审计 `user.created`）或继续；token 32 字节 hex、sha256 入 user_tokens，审计 `user.ldap_login` + `user.token_issued`。配置了 `[auth.ldap]` 时 GET `/login` 渲染用户名+密码表单（零 JS；成功 Set-Cookie + 302 `/`），未配置时该页逐字节为 M8 提示页、POST 按呈递分岔——无凭证落既有 401、带有效凭证穿到 handler 404；既有 `?token=` 换 cookie 流不变（两条 UI 登录路径并存）。CLI `lingtai login [--label]` 隐藏读密码（或 `LINGTAI_PASSWORD` env），token 写 `[client] auth_token`，stdout 只打尾 4 位。
 - 密码处理（LDAP 面）：不进日志、不进 argv、不进审计 payload 与错误体（503 通用文案）；**失败登录不记审计事件**——暴力破解审计归 LDAP 服务器日志（边界如实记录）；每登录新建一条 LDAP 连接用后即弃（无池化），超时缺省 5s。
 - 管理面：`/api/users` 九个 method 端点（list/create/reset-token/disable/enable/delete/PATCH is_admin/tokens 列表/单枚吊销）+ UI `/users` 页，仅超管；建/重置/login 的 token 一次性返回或 cookie 落地（明文不落库/日志/事件）；最后超管行 disable/delete 单语句条件拒绝（409，enable 例外恒放行；PATCH 把含自己在内的最后超管降级 → 409，同款单语句锁）；九类 `user.*` 审计事件——created/token_reset/disabled/enabled/deleted/role_changed/token_revoked 携目标 username（role_changed 附 is_admin、token_revoked 附行 id），登录对 ldap_login/token_issued 携 username + 机器 label（绝不含密码），token_issued 在登录带 TTL 时另携 `expires_in_secs`（钳后生效值，M54；永久 token 不带该键）。
-- **/mcp 直连**：多用户模式下**仅超管**（普通用户直连 /mcp 会以超管身份绕过 ACL——封死，403）；普通用户 Agent 走 local 网关（8421，持该用户 token 的 REST 身份）或 REST。
+- **/mcp 直连**：M9-T4 超管专用门退役（M76，R-M76-4）——工具层身份贯穿（auth_mw 注入 MemIdentity、经 rmcp extensions 提取到工具）+ **scope/owner/行级三级钳制**护持：非超管 scope 恒 `personal:<sub>`（显式越界工具错 invalid_params「身份钳制」——不静默改写）、mem_capture owner 强制会话 sub、按 id 直取类工具行级门封跨库直取。普通用户凭证（JWT/静态 token/cookie）直连**被钳制可用**——旧「以超管身份绕过 ACL」的洞改由工具层封堵而非门口封死；超管直连自由；无鉴权全开（现状零漂移）。普通用户 Agent 仍可走 local 网关（8421，持该用户 token 的 REST 身份——team/project 共享库读写的完整形态）或 REST。递延（R-M76-7）：MCP 面 team/project 精细 ACL、mem_edit 提案门身份联动细化、审计记 owner 原值。
 - **per-user 生命周期：导出 / 分层抹除（M56）**——`GET /api/users/{u}/export?format=jsonl|md`（超管或本人——普通用户强制 `u == 请求者`，M53 owner 硬门同款；信任态按谓词直取，R-M56-12）+ `POST /api/users/{u}/purge`（仅超管；scope `memories` 缺省 / `full`）构成 GDPR/离职清理面。抹除是**分层**的（R-M56-1，GDPR 通行形态）：个人数据本体**物理删**（`personal:<u>` 子树：记忆 + 版本链 + 向量 + 触碰边 + personal 实体图谱；full 档加 transcripts + handoffs）；**共享资产不删**（R-M56-5：project/team scope 保持——即使源自该用户，晋升后是团队资产）；events 审计流**恒不删、只匿名化**——`actor` 与白名单 `user.*` 族 payload 的 username 键改写为 `human:purged:<sha256(username)[..8]>`（同人同标识、不可逆、可区分）；该匿名化 UPDATE 是 **append-only events 表上唯一的 UPDATE 面**，§3.1/§8.3 如实记档（GDPR Art.30 处理记录是义务——删审计反而违约）。幸存共享 scope 版本链的 actor 同款匿名化。事务末落 `user.purged` **tombstone** 事件（actor = 操作超管；payload = scope + 十键 counts + username_purged）——「抹除发生过」的自证；purge 幂等（空集重跑 = 全 0 计数 + 再落一条 tombstone）且**与删号正交**（不动 users/user_tokens 行——「重置」语义；离职终态 = purge + 既有 `DELETE /api/users/{u}`；runbook 见 [docs/deployment.md](deployment.md) §6）。已知边界：幸存行指针在 purge 后可能悬空——容忍口径记档在 §12。
-- **OAuth 授权层（M73）**：`[auth.oauth]` 在场启用内置轻量 AS——授权码 + **PKCE S256**（plain 拒）+ public client 动态注册（dream_state kv `oauth:client:{id}` 持久——无新表）+ 零 JS 同意页复用 /login 会话（LDAP 表单形态是浏览器流完整支持面——bootstrap-token-only 形态无表单，OAuth 浏览器流断链为已知递延边界）。`POST /oauth/token` 签发 **JWT HS256、缺省 60min**（`token_ttl_secs`；<60 启动报错），`super` claim 跟随授权者身份级别；`Bearer <JWT>` 是**第五凭证通道**注入 AuthContext（is_super 来自 super claim，REST 完整 ACL）。**/mcp 直连门零改动**：超管 JWT 过 M9-T4 门（消除 MCP 客户端长期 token 分发面）、普通用户 JWT 403——普通用户 MCP 恒走 local 网关。启用前提：`[server] auth_token` 在场（鉴权关闭 + 该段在场启动报错）；整段缺席 = 全部 OAuth 面 404 / JWT 通道不激活（零漂移）；`issuer` 从 Host 头推导（反代须透传 Host）。无凭证 /mcp 401 带 `WWW-Authenticate` resource_metadata 发现锚。MCP 工具层身份贯穿 + scope 细粒度钳制递延（R-M73-8，独立里程碑候选）。
+- **OAuth 授权层（M73）**：`[auth.oauth]` 在场启用内置轻量 AS——授权码 + **PKCE S256**（plain 拒）+ public client 动态注册（dream_state kv `oauth:client:{id}` 持久——无新表）+ 零 JS 同意页复用 /login 会话（LDAP 表单形态是浏览器流完整支持面——bootstrap-token-only 形态无表单，OAuth 浏览器流断链为已知递延边界）。`POST /oauth/token` 签发 **JWT HS256、缺省 60min**（`token_ttl_secs`；<60 启动报错），`super` claim 跟随授权者身份级别；`Bearer <JWT>` 是**第五凭证通道**注入 AuthContext（is_super 来自 super claim，REST 完整 ACL）。**/mcp 直连门（M76 更张）**：M9-T4 门退役——普通用户 JWT 直连被钳制可用（见上 /mcp 直连条），超管 JWT 直连自由（M73「消除 MCP 客户端长期 token 分发面」的收益保持）。启用前提：`[server] auth_token` 在场（鉴权关闭 + 该段在场启动报错）；整段缺席 = 全部 OAuth 面 404 / JWT 通道不激活（零漂移）；`issuer` 从 Host 头推导（反代须透传 Host）。无凭证 /mcp 401 带 `WWW-Authenticate` resource_metadata 发现锚。scope 细粒度钳制仍递延（R-M73-8）；其中「MCP 工具层身份贯穿」一项已由 M76 落地（见上 /mcp 直连条）。
 - **OAuth 七步数据流（简版；完整版见 docs/specs/2026-11-28-lingtai-m73-mcp-oauth-design.md §2）**：
 
 ```
@@ -394,8 +395,8 @@ MCP client                                          lingtai serve
   ⑤ 浏览器 GET /oauth/authorize?...&code_challenge=S256
        └→ /login（未登录）→ 同意页 → 302 redirect_uri?code&state
   ⑥ POST /oauth/token（code+verifier）──→ JWT access_token（60min，super claim）
-  ⑦ GET /mcp Authorization: Bearer <JWT> → 验签 → 超管 JWT 过 M9-T4 门 → MCP 会话
-       （普通用户 JWT 撞门 403——MCP 接入走 local 网关；JWT 过 REST 完整 ACL）
+  ⑦ GET /mcp Authorization: Bearer <JWT> → 验签 → MCP 会话（M76：M9-T4 门退役——
+       普通用户 JWT 工具层钳制下可用、超管 JWT 自由；JWT 过 REST 完整 ACL）
 ```
 
 ## 6. 检索子系统（hybrid）
@@ -568,7 +569,7 @@ CLI gen 经 REST 拉取生成（agents-md 缺省 `./AGENTS.md`；cursor-rules �
 **已知边界**（均有测试或文档锁定，改动需过对应门槛）：
 
 - over-fetch 截断语义（§6.1——极端同分挤占下界内项仍可能被截）；redact 漏检面（§11.1）；L0 owner 口径与"未经审核"定位（§9）；亚 µs 时间滑窗（§6.3）；reranker 其余形状端点不进管线（tei/cohere 双形态在管）。
-- transcripts 租户隔离固有边界——**default_user 撞名**（配置为具名 owner 同名值时同落 `personal:alice`，audit 反解恒取 default、画像单键后写覆盖——版本链留痕可回滚）与 **/mcp 共享 default 租户**（直挂面无逐请求身份，采集恒落 default，其 rewrite 联动跨库全量命中——直挂面仅超管故撞键面窄）。
+- transcripts 租户隔离固有边界——**default_user 撞名**（配置为具名 owner 同名值时同落 `personal:alice`，audit 反解恒取 default、画像单键后写覆盖——版本链留痕可回滚）与 **/mcp 共享 default 租户**（M76 收窄：直挂面现有逐请求身份——非超管直挂会话的采集 owner 被钳制为本人 sub 落本人账；恒落 default 的只剩超管/无鉴权直挂会话〔不带钳制身份〕，其 rewrite 联动跨库全量命中——撞键面 = 超管/无鉴权面）。
 - pg_search 形态：TopK 两列 (score,id) 下推 0.27.0 不支持（tiebreak 在 Rust 侧）；pdb.jieba 把空格作 token（查询侧必须预分词数组，已内化）；paradedb 每表单 bm25 索引（加列须 DROP+CREATE）；extversion ≥ 0.25 代际门；并发首连迁移/自愈 CREATE INDEX 竞态 fail-closed 可重试（根除留 pg_advisory_lock 候选）；跨后端 BM25 分数/排序不逐位可比（集合级口径——tantivy title×2 boost / pdb.jieba 子词召回面 / snippet 无高亮三项差异，README「跨后端已知差异」节）。
 - 记忆边图谱（memory_edges 表 + 图引擎适配层面）：边 `weight` 缩放贡献随检索图路废弃失去消费面（§6.1——真实语料 A/B 判负）；类型化边（`kind` 列）递延；link pass 无向量屏障期已处理行每轮重扫（运维：先 embed backfill）；检索融合路不做结果注入的边界保持（显式图查询走 `/api/graph` 独立面）。
 - as-of 读（M57）：confidence 的 decay 软级直写不进版本链（R-M7-1 既有裁定——as-of 重建的 confidence = 上次入链变更时的值，审计补偿在 `dream.decay` events）；last_accessed_at 排除出 as-of 语义（不入链——快照值是偶然值，如实返回）；时钟回拨可致链上 `at` 与 version_no 不同序（库内无守卫——as-of 以 `at` 为权威序）；system-time 单轴、非 business-time（Graphiti 语义对齐段见 §3.3）。
