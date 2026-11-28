@@ -155,7 +155,8 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
-| `ingest.agents` | `[]` | 启用的 adapter 名（空 = 不 spawn 采集调度；M74 增 `docs` 形态——本地目录 markdown 摄取 **仅 CLI**（必填 `--path`，无默认根；serve 调度对 docs 静默 no-op——递延）） |
+| `ingest.agents` | `[]` | 启用的 adapter 名（空 = 不 spawn 采集调度；M74 增 `docs` 形态——本地目录 markdown 摄取，CLI 必填 `--path`，无默认根） |
+| `ingest.roots.<agent>` | _(缺省)_ | per-agent 扫描根覆盖（M75 `[ingest.roots]` 表：键 = agent wire 名，值 = 路径数组）。键存在（含空数组）即**完全取代**该 agent 的默认根（空 = 显式不扫）；缺键 = 默认根原行为——既有 13 家零漂移路径。目录缺失启动时 warn 一次、按空扫描 |
 | `ingest.interval_secs` | 300 | 扫描间隔（钳 ≥1） |
 | `ingest.quiet_secs` | 120 | 会话静默判定（mtime 距今超过才算写完） |
 

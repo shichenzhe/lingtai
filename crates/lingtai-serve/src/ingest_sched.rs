@@ -31,7 +31,9 @@ use crate::{AppState, ServeConfig};
 /// 不 spawn（控制意图明确，单次 info 后返回——同 dream `schedule_secs=0`
 /// 语义）；非 0 值钳 ≥1；首个 tick 立即（interval 语义）。
 pub fn spawn_ingest_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task::JoinHandle<()> {
-    spawn_with_roots(state, &cfg.ingest, HashMap::new())
+    // M75 R-M75-2：[ingest.roots] 配置通道——键存在即完全取代该 agent 的
+    // default_roots（空数组 = 显式不扫）；缺键 = 默认根原行为（零漂移）。
+    spawn_with_roots(state, &cfg.ingest, crate::ingest_cfg_roots(&cfg.ingest))
 }
 
 /// [`spawn_ingest_scheduler`] 的 root 注入形态（集成测试面：tests/ 在

@@ -200,3 +200,11 @@ disable_after_skips = 3   # 连续 skip 死信阈值（M69）：达此值自动�
 # 口径 passage 侧不加）；缺省不配 = 两面同裸文本（零漂移）。
 # [llm.embedding]
 # query_prefix = "Instruct: Given a memory retrieval query, retrieve relevant memories\nQuery: "
+
+# [ingest]（可选：多 Agent 会话增量采集调度；agents 空 = 不调度）
+# [ingest]
+# agents = ["claude-code", "docs"]
+# interval_secs = 300
+# quiet_secs = 120
+# [ingest.roots]                       # M75：per-agent 扫描根覆盖（键存在即
+# docs = ["/srv/notes", "/srv/docs"]   # 完全取代默认根；docs 无默认根必配）

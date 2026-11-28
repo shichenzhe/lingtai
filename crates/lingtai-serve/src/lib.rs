@@ -81,6 +81,10 @@ pub struct IngestCfg {
     pub interval_secs: u64,
     /// 会话静默判定（秒）：文件 mtime 距今超过该值才算写完（进行中不采）。
     pub quiet_secs: u64,
+    /// per-agent 扫描根覆盖（M75 R-M75-1：`[ingest.roots]` 段，键 =
+    /// agent 名，值 = 路径数组）。键存在即**完全取代**该 agent 的
+    /// `default_roots()`（空数组 = 显式不扫）；缺键 = 默认根原行为。
+    pub roots: std::collections::BTreeMap<String, Vec<std::path::PathBuf>>,
 }
 
 impl Default for IngestCfg {
@@ -89,8 +93,32 @@ impl Default for IngestCfg {
             agents: vec![],
             interval_secs: 300,
             quiet_secs: 120,
+            roots: std::collections::BTreeMap::new(),
         }
     }
+}
+
+/// `[ingest.roots]` → 调度器注入 map（M75 R-M75-3）：启动面对配置中
+/// 不存在的路径打一次 warn（serve 不因目录缺拒启——tick 面天然宽容，
+/// list_sessions 缺目录 = 空扫描）。
+pub fn ingest_cfg_roots(
+    cfg: &IngestCfg,
+) -> std::collections::HashMap<String, Vec<std::path::PathBuf>> {
+    cfg.roots
+        .iter()
+        .map(|(agent, paths)| {
+            for p in paths {
+                if !p.is_dir() {
+                    tracing::warn!(
+                        agent = %agent,
+                        path = %p.display(),
+                        "[ingest.roots] 配置目录不存在（跳过扫描；目录出现后下轮自动生效）"
+                    );
+                }
+            }
+            (agent.clone(), paths.clone())
+        })
+        .collect()
 }
 
 /// `[webhook]` 段（M64 spec 2026-11-27 §5 + M69 退避/死信）：投递调度
