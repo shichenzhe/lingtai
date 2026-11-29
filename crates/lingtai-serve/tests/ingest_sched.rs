@@ -470,3 +470,78 @@ async fn ingest_sched_tombstones_removed_source_files() {
         "恢复是 Growth 非 Rewrite：不软失效派生记忆"
     );
 }
+
+/// （快修 Important-1）root 本轮不可达（挂载抖动/网络盘/整删同形——
+/// `!root.is_dir()`）→ 该域**不清理**：transcripts 不被 tombstone、行 id
+/// 不翻新、水位保留（宁多留勿误清：walk 对缺失目录宽容返回 Ok(空)，
+/// 若照常入域会被判全域消失，全部行 id 翻新致既存 `lt:t:` 指针集体
+/// 悬空）。可达恢复后文件在场则照常稳态；root 在场而文件真删则清理
+/// 照常发生（门只挡不可达，不挡真删）。
+#[tokio::test]
+async fn unreachable_root_skips_cleanup_for_that_domain() {
+    let data = tempfile::tempdir().unwrap();
+    let st = test_state(data.path());
+    let outer = tempfile::tempdir().unwrap();
+    let mydocs = outer.path().join("mydocs");
+    std::fs::create_dir_all(&mydocs).unwrap();
+    let a = mydocs.join("a.md");
+    std::fs::write(&a, "# 甲\n文档甲正文").unwrap();
+    age_file(&a);
+
+    let mut roots = HashMap::new();
+    roots.insert("docs".to_string(), vec![mydocs.clone()]);
+    let agents = vec!["docs".to_string()];
+    let quiet = Duration::from_secs(0);
+
+    // 轮 1：摄取（水位 v2）
+    lingtai_serve::ingest_sched::tick_once(&st, &agents, &roots, quiet)
+        .await
+        .unwrap();
+    let ra = transcript_row(&st, "mydocs/a-w001").await;
+    assert!(ra.purged_at.is_none(), "前置：活行");
+
+    // root 不可达（临时改名）→ 轮 2：该域跳过清理
+    std::fs::rename(&mydocs, outer.path().join("mydocs-away")).unwrap();
+    lingtai_serve::ingest_sched::tick_once(&st, &agents, &roots, quiet)
+        .await
+        .unwrap();
+    let ra2 = transcript_row(&st, "mydocs/a-w001").await;
+    assert!(ra2.purged_at.is_none(), "root 不可达：行不被 tombstone");
+    assert_eq!(ra2.content, "[U] # 甲\n文档甲正文", "原文保留");
+    assert_eq!(ra2.id, ra.id, "行 id 不翻新（不重摄取不 tombstone）");
+    assert!(
+        st.lt
+            .store
+            .get_dream_state(&docs_wm_key(&a))
+            .await
+            .unwrap()
+            .is_some(),
+        "root 不可达：水位保留"
+    );
+
+    // 可达恢复（文件随目录回来）→ 轮 3：settled 稳态，行原样
+    std::fs::rename(outer.path().join("mydocs-away"), &mydocs).unwrap();
+    lingtai_serve::ingest_sched::tick_once(&st, &agents, &roots, quiet)
+        .await
+        .unwrap();
+    let ra3 = transcript_row(&st, "mydocs/a-w001").await;
+    assert!(ra3.purged_at.is_none() && ra3.id == ra.id, "恢复后稳态原样");
+
+    // root 在场而文件真删 → 轮 4：清理照常（门只挡不可达不挡真删）
+    std::fs::remove_file(&a).unwrap();
+    lingtai_serve::ingest_sched::tick_once(&st, &agents, &roots, quiet)
+        .await
+        .unwrap();
+    let ra4 = transcript_row(&st, "mydocs/a-w001").await;
+    assert!(ra4.purged_at.is_some(), "root 在场文件真删：tombstone 照常");
+    assert_eq!(ra4.content, "", "content 清空");
+    assert!(
+        st.lt
+            .store
+            .get_dream_state(&docs_wm_key(&a))
+            .await
+            .unwrap()
+            .is_none(),
+        "水位抹除照常"
+    );
+}

@@ -195,10 +195,23 @@ async fn tick(
                 }
             };
             if is_docs {
-                docs_scanned.push((
-                    root.display().to_string(),
-                    files.iter().map(|f| f.path.display().to_string()).collect(),
-                ));
+                // 快修 Important-1：root 本轮不可达（挂载抖动/网络盘/整删）
+                // 不入清理域——walk 对缺失目录的宽容口径是 Ok(空)，与扫描
+                // 失败（Err）同判「观测缺失非文件消失」（宁多留勿误清：
+                // 整域 tombstone 会使全部行 id 翻新、既存 `lt:t:` 指针集体
+                // 悬空）。摄入面行为不变：缺失 root 本就扫不出文件。tombstone
+                // 只发生在 root 在场可扫而文件消失时。
+                if !root.is_dir() {
+                    tracing::warn!(
+                        root = %root.display(),
+                        "ingest docs: root 不可达，本轮跳过该域孤儿清理（盘回归/目录恢复后自动续清）"
+                    );
+                } else {
+                    docs_scanned.push((
+                        root.display().to_string(),
+                        files.iter().map(|f| f.path.display().to_string()).collect(),
+                    ));
+                }
             }
             for f in files {
                 scanned += 1;
@@ -208,7 +221,9 @@ async fn tick(
                 // M93 T10：等值判定取水位值的 stamp 段（v2 值后缀是会话
                 // 清单，见 [`split_docs_watermark`]）；docs 还须清单在场
                 // ——v1 旧水位（纯 stamp）fall through 重摄取一次升级值
-                // （同内容 Unchanged 零副作用），此后清理面对该文件生效
+                // （同内容 classify=Unchanged 无 Rewrite 联动；upsert 恒
+                // DELETE+INSERT 换新行 id，同既有 mtime-touch 语义），
+                // 此后清理面对该文件生效
                 let settled = watermark.as_deref().is_some_and(|v| {
                     let (s, sessions) = split_docs_watermark(v);
                     s == stamp && (!is_docs || sessions.is_some())
@@ -389,13 +404,16 @@ fn under_root(abs: &str, root: &str) -> bool {
 /// `purged_at` 落时刻、行与元数据留驻、`lt:t:` 指针消费面回占位）+
 /// 抹水位键。**派生记忆不动**（源文件可放回，重摄取同键 upsert 恢复
 /// ——DELETE+INSERT 新行恒 `purged_at NULL`，且空 content 对新内容判
-/// Growth 非 Rewrite，不触发软失效联动）。不清的两类：
+/// Growth 非 Rewrite，不触发软失效联动）。不清的三类：
 /// - **域外键**（root 移出配置 / 本轮扫描失败 = 观测缺失非文件消失）
 ///   ——兼防「关掉 docs 扫描 = 抹全部 transcripts」的破坏性惊讶；
+/// - **root 本轮不可达**（挂载抖动/网络盘/整删——`!root.is_dir()` 入域
+///   门，快修 Important-1：walk 对缺失目录宽容返回 Ok(空)，若照常入域
+///   会被判全域消失，全部行 id 翻新致既存 `lt:t:` 指针集体悬空）；
 /// - **v1 旧水位**（无会话清单，brief Step 1-① 容缺裁定）。
 ///
-/// root 目录本身消失 = walk 返回 Ok(空) = 扫描成功空集 → 域内全
-/// diff 出 → tombstone（放回可自愈，语义内）。返回清理文件数。
+/// tombstone 只发生在 root 在场可扫而文件消失时（放回可自愈）。返回
+/// 清理文件数。
 async fn cleanup_removed_docs_sources(
     lt: &lingtai_core::Lingtai,
     machine: &str,

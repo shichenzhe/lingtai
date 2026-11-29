@@ -5539,8 +5539,9 @@ impl StoreBackend for PgStore {
     }
 
     /// （M93 T10）trait [`StoreBackend::list_dream_state_prefix`] 的 PG
-    /// 实现：`left(key, length($1)) = $1` 字节前缀等值（同 SQLite substr
-    /// 口径，不走 LIKE——键含文件路径，`%`/`_` 合法文件名）；value 列
+    /// 实现：`left(key, length($1)) = $1` 定长截取等值（left 按字符计数
+    /// ——UTF-8 边界唯一性下与字节前缀等价，同 SQLite substr 口径，
+    /// 不走 LIKE——键含文件路径，`%`/`_` 合法文件名）；value 列
     /// 理论可空（get 面容缺同源），NULL 视同空串（解析侧容缺跳过清理，
     /// 宁多留勿误清）。
     async fn list_dream_state_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
@@ -10484,7 +10485,8 @@ mod dual_tests {
 
     /// （M93 T10）`list_dream_state_prefix` 双后端等价：前缀命中 + key ASC
     /// 确定性序 + 前缀外不收；键含 `%`/`_`（合法文件名字符）不误配——
-    /// substr/left 字节前缀等值，非 LIKE 通配域。
+    /// substr/left 定长截取等值（按字符计数，两后端同口径），非 LIKE
+    /// 通配域。
     #[tokio::test]
     async fn dream_state_prefix_listing_equivalent_across_backends() {
         let h = harness().await;

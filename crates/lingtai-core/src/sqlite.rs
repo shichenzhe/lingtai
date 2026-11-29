@@ -6168,8 +6168,9 @@ impl StoreBackend for SqliteStore {
         let prefix = prefix.to_string();
         on_blocking_pool(move || {
             let conn = store.inner.conn.lock().unwrap();
-            // 字节前缀等值（substr 定长截取比对）——不走 LIKE：键含文件
-            // 路径，`%`/`_` 是合法文件名字符，通配域会误配
+            // 定长截取等值（substr 按字符计数，UTF-8 边界唯一性下与
+            // 字节前缀等价）——不走 LIKE：键含文件路径，`%`/`_` 是合法
+            // 文件名字符，通配域会误配
             let mut stmt = conn.prepare(
                 "SELECT key, value FROM dream_state
                  WHERE substr(key, 1, length(?1)) = ?1

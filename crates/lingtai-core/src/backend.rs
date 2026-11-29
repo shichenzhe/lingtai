@@ -1743,9 +1743,10 @@ pub trait StoreBackend: Send + Sync {
 
     /// （M93 T10）前缀枚举 dream_state 键值对（`key ASC` 确定性序）——
     /// serve docs 孤儿清理的水位键集来源（`ingest:docs:` 前缀）。前缀匹配
-    /// 是**字节前缀等值**（substr/left 定长截取比对，非 LIKE 通配——键含
-    /// 文件路径，`%`/`_` 是合法文件名字符，LIKE 域会误配）。M93 前该表
-    /// 只有逐键 get/set/delete；本口只读不改。
+    /// 是**定长截取等值**（substr/left 按**字符**计数——UTF-8 边界唯一
+    /// 性下与字节前缀等价；非 LIKE 通配——键含文件路径，`%`/`_` 是合法
+    /// 文件名字符，LIKE 域会误配）。M93 前该表只有逐键 get/set/delete；
+    /// 本口只读不改。
     async fn list_dream_state_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>>;
 
     /// L0 会话摘要的输入窗口（M13-TB，spec §12.9-2）：**该 owner** 的会话按
