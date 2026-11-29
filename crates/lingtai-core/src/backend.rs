@@ -1813,6 +1813,50 @@ pub trait StoreBackend: Send + Sync {
         range: Option<&TimeRange>,
     ) -> anyhow::Result<Vec<(String, f32)>>;
 
+    /// （M91 T1，spec 2026-11-29 §1.1）transcripts 段向量行 UPSERT（同
+    /// 段 id 整行覆盖，mem_vec/memory_vectors 同口径）：`transcript_id`
+    /// = ingest 段 id（`-wNNN` 全形），embedding 须与库内固定维度一致
+    /// （R-M3-6，不符明确报错）。
+    ///
+    /// **占位段行**：transcripts 行缺席时补最小占位行（machine/session_id
+    /// NULL、content 空、owner 走列缺省）——PG 侧 FK
+    ///（`REFERENCES transcripts(id)`）强制行在场，SQLite 同构补齐保双
+    /// 后端等价。生产写入路径（索引联动）恒先落真实段行，占位分支只在
+    /// 直连 DAO 面出现；占位行随 [`Self::transcript_delete_vec`] 清理，
+    /// 生命周期封闭在 upsert/delete 对内。
+    async fn transcript_upsert_vec(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<()>;
+
+    /// （M91 T1）批量删段向量行（`ids` 空集不触库）；顺带清理仍为占位
+    /// 形态的段行（machine/session_id NULL——真实段行不动，purge/untrusted
+    /// 联动只出向量不出底账）。
+    async fn transcript_delete_vec(&self, ids: &[&str]) -> anyhow::Result<()>;
+
+    /// （M91 T1）transcripts 段 KNN 余弦近邻：`qvec` 对段向量取 top-k，
+    /// 返回 `(段id, cosine_score)` 按 score 降序（同分 id 升序，确定性，
+    /// 与 [`Self::knn_ranged`] 同序口径）；`owner`/`range`（`at` 闭区间，
+    /// R-M91-6：事件时间取 `TranscriptRecord.at` 不另加列）经 join
+    /// transcripts 逐段判定（join 键 `transcripts.id = 段id`）——返回
+    /// **过滤后**的 top-k（界外/异主段不占槽位，PG 迭代扫描下推 /
+    /// SQLite over-fetch 扩窗，双轨与 R-M4-1 同教义）。
+    ///
+    /// **占位段行**（[`Self::transcript_upsert_vec`] 补的 machine/
+    /// session_id NULL 行）无 owner/at 元数据 → 跳过两谓词（任何 owner
+    /// 可检）；真实段行按 owner 等值 + at 闭区间严格判定。段行缺席的
+    /// 孤儿向量（仅 SQLite 外力残态可达，DAO 面不产生）不命中——
+    /// fail-closed。查询维度与库内固定维度不符明确报错（R-M3-6）；
+    /// 零向量（余弦无定义）score 记 0.0（与 [`Self::knn`] 同语义）。
+    async fn transcript_knn(
+        &self,
+        qvec: &[f32],
+        k: usize,
+        owner: &str,
+        range: Option<&TimeRange>,
+    ) -> anyhow::Result<Vec<(String, f32)>>;
+
     /// 无向量行的记忆 id（按 id 升序、至多 `limit` 条）——backfill 的扫描入口。
     async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>>;
 

@@ -126,7 +126,13 @@ const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tag
 /// 门 `untrusted = 0` 下推排除，读面/溯源照常）+ conflicts 矛盾裁决
 /// 表（A3——本批**只建表不接线**，落表与裁决面归 T3/T4；kind/status
 /// CHECK 枚举兜底 DAO 之外的直写）。纯加列/建表零回填。
-pub const SCHEMA_VERSION: i64 = 22;
+/// v23（M91，spec 2026-11-29 §1.1）transcripts 段向量虚表
+/// `transcript_vec`（sqlite-vec vec0，`transcript_id TEXT PRIMARY KEY,
+/// embedding float[dims] distance_metric=cosine`——mem_vec 同构，dims
+/// 经 [`resolve_vec_dims`] 同源解析）。纯建表零回填（段向量是可重建
+/// 缓存，ingest 索引联动回填兜底）；`IF NOT EXISTS` 幂等（迁移链步与
+/// 自愈重放共用）。
+pub const SCHEMA_VERSION: i64 = 23;
 
 /// 缺省向量维度（R-M3-6：bge-m3 口径 1024）。sqlite-vec vec0 表按
 /// open 时的 dims 建（[`SqliteStore::open_with_dims`]）；既有表的维度
@@ -598,6 +604,24 @@ fn migrate_v22(conn: &Connection) -> anyhow::Result<()> {
     }
     conn.execute_batch(MIGRATE_V22_CONFLICTS)
         .context("create conflicts table (v22)")?;
+    Ok(())
+}
+
+/// v23 迁移（M91，spec 2026-11-29 §1.1，与 PG `migrate_v23_sqls` 语义
+/// 等价）：transcripts 段向量虚表 `transcript_vec`（vec0，`transcript_id
+/// TEXT PRIMARY KEY, embedding float[dims] distance_metric=cosine`——
+/// [`migrate_v5`] 建 mem_vec 同构）。dims 经 [`resolve_vec_dims`] 同源
+/// 解析（mem_vec 表内维度事实源优先——重开换 dims 时两向量表维度一致）；
+/// 纯建表零回填（段向量是可重建缓存，ingest 索引联动回填兜底）；虚表
+/// 无列守卫需要——`IF NOT EXISTS` 不存在即建（单语句原子，幂等守卫供
+/// 迁移链步与自愈重放共用，v18/v19 同房式无须事务包裹）。
+fn migrate_v23(conn: &Connection, open_dims: usize) -> anyhow::Result<()> {
+    let dims = resolve_vec_dims(conn, open_dims)?;
+    conn.execute_batch(&format!(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS transcript_vec USING vec0(\
+         transcript_id TEXT PRIMARY KEY, embedding float[{dims}] distance_metric=cosine)"
+    ))
+    .context("create transcript_vec (vec0)")?;
     Ok(())
 }
 
@@ -1155,6 +1179,22 @@ impl SqliteStore {
                  自愈重放 v22 补齐,行数据不动(M86)"
             );
             migrate_v22(&conn).context("self-heal v22 (transcripts.untrusted + conflicts)")?;
+        }
+        if version < 23 {
+            // M91(spec 2026-11-29 §1.1):transcripts 段向量虚表(纯建表
+            // 零回填;幂等守卫在 migrate_v23 内)
+            migrate_v23(&conn, dims).context("migrate to v23 (transcript_vec)")?;
+        } else if !table_exists(&conn, "transcript_vec")? {
+            // M91 自愈(M10-TA4 教义,mem_vec v5 自愈同房式):
+            // user_version=23 已记账但虚表缺失(DROP 后重启——「换模型重建
+            // 向量表」路径同款)→ info + 按当前事实源 dims 补建**空表**
+            //(复用 migrate_v23 的幂等建表)。段向量不恢复(可重建缓存,
+            // ingest 索引联动重扫回填);三法随即可用。
+            tracing::info!(
+                "transcript_vec 表缺失(user_version=23 已记账):\
+                 自愈补建空段向量表,索引联动可全量回填(M91)"
+            );
+            migrate_v23(&conn, dims).context("self-heal recreate transcript_vec (v23)")?;
         }
         // M-6 修复波：跨重启播种单调 ULID（DB max id 抬升静态——时钟回拨
         // 重启期间新 id 不低于存量，游标不悬空漏投）
@@ -3994,6 +4034,189 @@ impl SqliteStore {
         Ok(out)
     }
 
+    // ---- M91 T1：transcripts 段向量 DAO（vec0 虚表 transcript_vec） ----
+
+    /// 段向量行 UPSERT（同段 id 整行覆盖，[`SqliteStore::upsert_vector`]
+    /// 同口径）：embedding 长度与库内固定维度不符明确报错（R-M3-6）；
+    /// vec0 不支持 INSERT OR REPLACE → UPDATE 命中 0 行再 INSERT（单连接
+    /// Mutex 串行，无竞态窗口）。
+    ///
+    /// **占位段行**：transcripts 行缺席时先补最小占位行（machine/
+    /// session_id NULL、content 空、at=now、owner 走列缺省 'default'——
+    /// 真实行在场则 `INSERT OR IGNORE` 空转不覆写）。占位是「向量先于
+    /// 段行落库」的直连 DAO 形态兜底（PG 侧 FK 强制同构，双后端等价）；
+    /// 生产索引联动恒先落真实段行，占位分支不触发。占位行随
+    /// [`SqliteStore::transcript_delete_vec`] 清理。
+    pub(crate) fn transcript_upsert_vec(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            embedding.len() == self.inner.dims,
+            "embedding dim {} != store dims {} (R-M3-6: dims fixed at open) \
+             for transcript {transcript_id}",
+            embedding.len(),
+            self.inner.dims
+        );
+        let mut blob = Vec::with_capacity(embedding.len() * 4);
+        for f in embedding {
+            blob.extend_from_slice(&f.to_le_bytes());
+        }
+        let conn = self.inner.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO transcripts (id, machine, session_id, content, at)
+             VALUES (?1, NULL, NULL, '', ?2)",
+            params![transcript_id, now_rfc3339()],
+        )
+        .context("insert placeholder transcript row")?;
+        let updated = conn
+            .execute(
+                "UPDATE transcript_vec SET embedding = ?2 WHERE transcript_id = ?1",
+                params![transcript_id, blob],
+            )
+            .context("update transcript vector row")?;
+        if updated == 0 {
+            conn.execute(
+                "INSERT INTO transcript_vec (transcript_id, embedding) VALUES (?1, ?2)",
+                params![transcript_id, blob],
+            )
+            .context("insert transcript vector row")?;
+        }
+        Ok(())
+    }
+
+    /// 批量删段向量行（`ids` 空集不触库）；顺带清理仍为占位形态的段行
+    /// （machine/session_id NULL——真实段行不动：purge/untrusted 联动只
+    /// 出向量不出底账，占位行的生命周期封闭在 upsert/delete 对内）。
+    /// vec0 逐 id 等值删（mem_vec purge 同款）。
+    pub(crate) fn transcript_delete_vec(&self, ids: &[&str]) -> anyhow::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let conn = self.inner.conn.lock().unwrap();
+        {
+            let mut stmt = conn.prepare("DELETE FROM transcript_vec WHERE transcript_id = ?1")?;
+            for id in ids {
+                stmt.execute(params![id])
+                    .context("delete transcript vector row")?;
+            }
+        }
+        let mut stmt = conn.prepare(
+            "DELETE FROM transcripts WHERE id = ?1 AND machine IS NULL AND session_id IS NULL",
+        )?;
+        for id in ids {
+            stmt.execute(params![id])
+                .context("delete placeholder transcript row")?;
+        }
+        Ok(())
+    }
+
+    /// transcripts 段 KNN 余弦近邻（M91 T1）：vec0 `WHERE embedding
+    /// MATCH ? AND k = ?` 下推 + `owner`/`at` 闭区间经 join transcripts
+    /// 逐行 `stmt_check` 判定（join 键 `transcripts.id = 段id`，与
+    /// [`SqliteStore::knn_ranged`] 的 over-fetch 扩窗 k→3k→9k 同教义——
+    /// 界外/异主段不占 top-k 槽位）。占位段行（machine/session_id NULL）
+    /// 无 owner/at 元数据 → 跳过两谓词；段行缺席的孤儿向量不命中
+    /// （fail-closed；DAO 面不产生孤儿，仅外力残态可达）。零向量距离
+    /// NULL → score 0.0；返回按 (score desc, id asc) 重排后 truncate(k)。
+    pub(crate) fn transcript_knn(
+        &self,
+        qvec: &[f32],
+        k: usize,
+        owner: &str,
+        range: Option<&TimeRange>,
+    ) -> anyhow::Result<Vec<(String, f32)>> {
+        anyhow::ensure!(
+            qvec.len() == self.inner.dims,
+            "query vector dim {} != store dims {} (R-M3-6: dims fixed at open)",
+            qvec.len(),
+            self.inner.dims
+        );
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let mut blob = Vec::with_capacity(qvec.len() * 4);
+        for f in qvec {
+            blob.extend_from_slice(&f.to_le_bytes());
+        }
+        let conn = self.inner.conn.lock().unwrap();
+        // 过滤判定：段行按 id 命中后——占位（machine/session NULL）直过，
+        // 真实行按 owner 等值 + at 闭区间（界在场才有子句，None = 无谓词；
+        // at 为 TEXT RFC3339 串比较，与 M13 时间区间同口径）。
+        // prepare_cached 按最终 SQL 串缓存（四形态：无界/仅下/仅上/双界）。
+        let (since_v, until_v) = match range {
+            Some(r) => (r.since.clone(), r.until.clone()),
+            None => (None, None),
+        };
+        let mut check_sql = String::from(
+            "SELECT 1 FROM transcripts WHERE id = ?1 \
+             AND ((machine IS NULL AND session_id IS NULL) OR (owner = ?2",
+        );
+        let mut n = 2usize;
+        if since_v.is_some() {
+            n += 1;
+            check_sql.push_str(&format!(" AND at >= ?{n}"));
+        }
+        if until_v.is_some() {
+            n += 1;
+            check_sql.push_str(&format!(" AND at <= ?{n}"));
+        }
+        check_sql.push_str("))");
+        let mut stmt_check = conn
+            .prepare_cached(&check_sql)
+            .context("prepare transcript knn filter check")?;
+        let mut out: Vec<(String, f32)> = Vec::new();
+        let mut window = k;
+        let cap = 9usize.saturating_mul(k); // R-M4-1：k→3k→9k 上限
+        loop {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT transcript_id, distance FROM transcript_vec \
+                     WHERE embedding MATCH ?1 AND k = ?2",
+                )
+                .context("prepare transcript knn")?;
+            let rows = stmt
+                .query_map(params![blob, window as i64], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?))
+                })
+                .context("run transcript knn")?;
+            let mut raw = 0usize; // 窗口内原始行数（过滤前）
+            out.clear();
+            for row in rows {
+                let (id, dist) = row?;
+                raw += 1;
+                let pass = match (&since_v, &until_v) {
+                    (Some(s), Some(u)) => stmt_check.exists(params![id, owner, s, u]),
+                    (Some(s), None) => stmt_check.exists(params![id, owner, s]),
+                    (None, Some(u)) => stmt_check.exists(params![id, owner, u]),
+                    (None, None) => stmt_check.exists(params![id, owner]),
+                }?;
+                if pass {
+                    let score = match dist {
+                        Some(d) => 1.0 - d,
+                        None => 0.0, // 零向量：余弦无定义 → 0.0 分
+                    };
+                    let score = if score.is_nan() { 0.0 } else { score } as f32;
+                    out.push((id, score));
+                }
+            }
+            drop(stmt);
+            // 合格数已够 / 库内向量取尽 / 到 9k 上限 → 停；否则 3 倍扩窗
+            if out.len() >= k || raw < window || window >= cap {
+                break;
+            }
+            window = window.saturating_mul(3);
+        }
+        out.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        out.truncate(k);
+        Ok(out)
+    }
+
     /// sources 数组中存在以 `prefix` 开头元素的记忆 id 列表（按 id 升序）。
     /// M2-4 幂等判重（裁定 R-M2-3）：以完整 source
     /// `lt:t:<machine>:<date>:<transcript id>` 作 prefix 查是否已编码过。
@@ -5887,6 +6110,42 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.knn_ranged(&query_vec, k, &filter, range.as_ref())).await
     }
 
+    // ---- M91 T1：transcripts 段向量三方法（阻塞池转发，同向量 DAO 先例） ----
+
+    async fn transcript_upsert_vec(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<()> {
+        let store = self.clone();
+        let transcript_id = transcript_id.to_string();
+        let embedding = embedding.to_vec();
+        on_blocking_pool(move || store.transcript_upsert_vec(&transcript_id, &embedding)).await
+    }
+
+    async fn transcript_delete_vec(&self, ids: &[&str]) -> anyhow::Result<()> {
+        let store = self.clone();
+        let ids = ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        on_blocking_pool(move || {
+            store.transcript_delete_vec(&ids.iter().map(String::as_str).collect::<Vec<_>>())
+        })
+        .await
+    }
+
+    async fn transcript_knn(
+        &self,
+        qvec: &[f32],
+        k: usize,
+        owner: &str,
+        range: Option<&TimeRange>,
+    ) -> anyhow::Result<Vec<(String, f32)>> {
+        let store = self.clone();
+        let qvec = qvec.to_vec();
+        let owner = owner.to_string();
+        let range = range.cloned();
+        on_blocking_pool(move || store.transcript_knn(&qvec, k, &owner, range.as_ref())).await
+    }
+
     async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {
         let store = self.clone();
         on_blocking_pool(move || store.memories_without_vector(limit)).await
@@ -6740,9 +6999,9 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        // 链终值随 SCHEMA_VERSION 滚动（M86 v22 起 = 22——v20 库直升链尾，
+        // 链终值随 SCHEMA_VERSION 滚动（M91 v23 起 = 23——v20 库直升链尾，
         // 行为断言不受影响：旧行 expires_at 仍 NULL 恒过）
-        assert_eq!(ver, 22, "重开升到链尾（M86 起 v22）");
+        assert_eq!(ver, 23, "重开升到链尾（M91 起 v23）");
         let all = s2
             .list_memories_ranged(None, None, None, None, None, None, None, true, 100, 0)
             .unwrap();
@@ -6776,7 +7035,7 @@ mod tests {
         let ver: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 22, "重开升 v22");
+        assert_eq!(ver, 23, "重开升到链尾（v22 + v23 均套用）");
         // 列出现 + 存量行回填 0（零漂移：旧行不进 encode 排除面）
         let (flag,): (i64,) = conn
             .query_row("SELECT untrusted FROM transcripts", [], |r| {
@@ -6839,14 +7098,15 @@ mod tests {
                  DROP TABLE conflicts;",
             )
             .unwrap();
-            // user_version 保持 22（已记账残态——自愈面，非迁移面）
+            // user_version 保持链尾（现 v23；已记账残态——自愈面，非
+            // 迁移面）
         }
         let s2 = SqliteStore::open_with_dims(&path, 2).unwrap();
         let conn = s2.inner.conn.lock().unwrap();
         let ver: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 22, "自愈不动版本账");
+        assert_eq!(ver, 23, "自愈不动版本账");
         assert!(
             column_exists(&conn, "transcripts", "untrusted").unwrap(),
             "自愈补回 untrusted 列"

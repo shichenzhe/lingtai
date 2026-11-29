@@ -8936,6 +8936,32 @@ mod hybrid_tests {
             )
             .await
         }
+        // M91 T1 段向量三法（trait 义务——纯转发，毒针面只覆盖 touch/list）
+        async fn transcript_upsert_vec(
+            &self,
+            transcript_id: &str,
+            embedding: &[f32],
+        ) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::transcript_upsert_vec(
+                self.inner.as_ref(),
+                transcript_id,
+                embedding,
+            )
+            .await
+        }
+        async fn transcript_delete_vec(&self, ids: &[&str]) -> anyhow::Result<()> {
+            crate::backend::StoreBackend::transcript_delete_vec(self.inner.as_ref(), ids).await
+        }
+        async fn transcript_knn(
+            &self,
+            qvec: &[f32],
+            k: usize,
+            owner: &str,
+            range: Option<&crate::backend::TimeRange>,
+        ) -> anyhow::Result<Vec<(String, f32)>> {
+            crate::backend::StoreBackend::transcript_knn(self.inner.as_ref(), qvec, k, owner, range)
+                .await
+        }
         async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {
             crate::backend::StoreBackend::memories_without_vector(self.inner.as_ref(), limit).await
         }
