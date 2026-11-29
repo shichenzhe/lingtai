@@ -135,12 +135,27 @@
 //! 溯源块（scoring/segments/回溯计数——13 臂消融账本的读数防混锚），
 //! memory 臂键缺席零漂移。D/H 臂 QA 上下文 = hits 块（H 臂再并入
 //! transcript 渲染 snippet 块——T7 形态不动）。
+//!
+//! M91 T8d（R-M91-17，QA 上下文段全文 join）：pipeline 臂 QA 上下文的
+//! transcript 块不再消费 serve snippet——段是 20 轮拼接长文，snippet 的
+//! 200 字符截断把证据砍到 ~1%（QA 读数灾难性低 0.067 vs 基线 0.4225 的
+//! 根因）。改为按 hit 的 session_id 从 [`PipelineSeed::content_of`]（eval
+//! 切段时已持有的段全文映射）就地 join 段全文，渲染在 eval 侧构造：解析
+//! 同一份 EXTRA_TOML 的 `[search] transcript_render` 键
+//! （[`eval_extra_transcript_render`]，[`eval_extra_transcript_channel`]
+//! 同款先例），full/plain 均走 core [`TranscriptRender::render`] 同一
+//! 函数（与 serve 面逐字一致，非重写）；总量预算
+//! [`QA_TRANSCRIPT_CTX_BUDGET_TOKENS`]（chars/4 近似逐段累计，超限从尾
+//! 裁段、首段保底——serve `transcript_budget_tokens` 同口径）。段不在
+//! content_of（他库/预热库残留）→ 回退 serve snippet（证据不静默丢）；
+//! memory 臂 seed 恒 None → snippet 原样中继，零漂移。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use lingtai_core::timeannot::TranscriptRender;
 use lingtai_core::tpointer::{content_pointer_of, owner_of_scope, rfc3339_date_face};
 use lingtai_ingest::extract::{IngestStats, RawMsg, segment_with_indices};
 use lingtai_mcp::{
@@ -179,6 +194,12 @@ const WARMUP_STABLE_INTERVALS: u32 = 2;
 /// top_k=200（mem0_client.py 源码）——同口径对照臂经 `--qa-context-top`
 /// 覆盖本常量。
 const QA_CONTEXT_TOP: usize = 5;
+
+/// QA 上下文 transcript 段全文预算（M91 T8d，R-M91-17）：chars/4 近似
+/// 逐段累计，超预算从尾裁段（首段保底）——沿 serve `[search]
+/// transcript_budget_tokens` 缺省 16_000 同口径（段全文渲染在 eval 侧
+/// 本地构造，不经 serve 预算面，同值自持）。
+const QA_TRANSCRIPT_CTX_BUDGET_TOKENS: usize = 16_000;
 
 /// M36 `--qa-bootstrap-context` 每路 type 过滤检索的 top-N（A3-1「先读
 /// 高层」的两路窗口：user + semantic 各 top-3，与主路 top-5 合并后窗口
@@ -395,6 +416,10 @@ pub fn execute(
             per_query: qa_per_query,
             // --qa-context-top：缺省 QA_CONTEXT_TOP（零漂移），对照臂覆盖
             context_top: qa_context_top.unwrap_or(QA_CONTEXT_TOP),
+            // M91 T8d（R-M91-17）：QA 上下文段全文渲染模式——同一份
+            // EXTRA_TOML 的 [search] transcript_render（serve 侧同串
+            // 同键），full/plain 与被测 serve 逐字一致
+            transcript_render: eval_extra_transcript_render(&extra),
         })
     } else {
         None
@@ -1137,6 +1162,14 @@ struct QaChat {
     /// 对照臂经 `--qa-context-top 200` 覆盖。只动 QA 上下文与日期回溯
     /// 窗，检索打分（r@k/MRR）不受影响。
     context_top: usize,
+    /// QA 上下文 transcript 段全文渲染模式（M91 T8d，R-M91-17）：
+    /// EXTRA_TOML `[search] transcript_render` 的 eval 侧视图
+    /// （[`eval_extra_transcript_render`]——与 serve 同串同键，渲染天然
+    /// 同 mode）；只消费在 pipeline 臂 QA 上下文的段全文构造
+    /// （[`qa_context_transcripts`]），memory 臂 transcript_hits 恒空
+    /// 不消费。随 QA 链携带（消费面唯一在 QA 上下文构造，env 读取只在
+    /// 生产 [`execute`]）。
+    transcript_render: TranscriptRender,
 }
 
 /// `LINGTAI_EVAL_EXTRA_TOML` 字符串 → QA 链 chat 配置（控制者裁定：
@@ -1894,13 +1927,23 @@ async fn eval_body_sow(
                 } else {
                     Vec::new()
                 };
-                // M91 T7：QA 上下文在 hits 窗后并入 transcript 渲染 snippet
-                //（原文证据层与提炼层并列，R-M91-2 消费面形态——snippet
-                // 已含框架标签/自然日期/相对标注，原样拼接不再渲染）。
-                // pipeline 臂 T 形态下 hits 常空 → 上下文纯 transcript 块；
-                // memory 臂 transcript_hits 恒空 → 与既有逐字节一致
+                // M91 T7：QA 上下文在 hits 窗后并入 transcript 块（原文
+                // 证据层与提炼层并列，R-M91-2 消费面形态）。**T8d
+                // （R-M91-17）起 pipeline 臂正文换段全文**：按 hit 的
+                // session_id 从 PipelineSeed::content_of join（serve
+                // snippet 的 200 字符截断不再进上下文），渲染 eval 侧
+                // 构造（render 与 serve 同 EXTRA_TOML 同 mode，逐字一致）
+                // + 预算尾裁；memory 臂 pipe 恒 None → snippet 原样
+                // 中继（transcript_hits 恒空，路径不可达，零漂移）。
                 let mem_ctx = qa_context(window, chat.context_date, &dates, chat.context_top);
-                let tr_ctx = qa_context_transcripts(&transcript_hits, chat.context_top);
+                let tr_ctx = qa_context_transcripts(
+                    &transcript_hits,
+                    chat.context_top,
+                    pipe.as_ref(),
+                    chat.transcript_render,
+                    chrono::Utc::now(),
+                    QA_TRANSCRIPT_CTX_BUDGET_TOKENS,
+                );
                 let ctx = match (mem_ctx.is_empty(), tr_ctx.is_empty()) {
                     (true, true) => String::new(),
                     (true, false) => tr_ctx,
@@ -2558,6 +2601,11 @@ pub(crate) struct PipelineSeed {
     /// 的可比性受损；报告溯源块取计数不取时刻。保留为管线播种的事实
     /// 数据（段级时序分层读数等未来消费面就绪即用，不删）。
     pub at_of: HashMap<String, String>,
+    /// 段 session_id → 段全文（M91 T8d，R-M91-17：QA 上下文段全文 join
+    /// 的单一事实源——eval 切段时已持有全部段 content，按 hit 的
+    /// session_id 就地取全文，不再消费 serve snippet 的 200 字符截断面；
+    /// 与 `at`/covers 同为播种时刻的事实数据，无 serve 回表依赖）。
+    pub content_of: HashMap<String, String>,
 }
 
 /// 段 gold 集（打分侧单点）：covers[seg] ∩ gold 非空的全部段——预映成
@@ -2630,6 +2678,30 @@ fn eval_extra_transcript_channel(extra: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// `LINGTAI_EVAL_EXTRA_TOML` 的渲染视图（M91 T8d，R-M91-17）：只取
+/// `[search] transcript_render`——serve 侧同字符串同键控制 snippet 渲染
+/// 模式，eval 侧据此分派 QA 上下文段全文的渲染（full = 三件套 / plain =
+/// 裸全文；[`eval_extra_transcript_channel`] 同款先例——纯函数注入字符
+/// 串，env 读取只在生产 [`execute`]）。缺席/坏 TOML → [`TranscriptRender::Full`]
+/// 缺省（serve 侧同串解析未知值会硬失败，eval 侧不重复报错——容忍口径
+/// 与通道视图一致）。
+fn eval_extra_transcript_render(extra: &str) -> TranscriptRender {
+    #[derive(Debug, Default, serde::Deserialize)]
+    #[serde(default)]
+    struct EvalExtraSearch {
+        transcript_render: Option<TranscriptRender>,
+    }
+    #[derive(Debug, Default, serde::Deserialize)]
+    #[serde(default)]
+    struct EvalExtraTomlSearchView {
+        search: EvalExtraSearch,
+    }
+    toml::from_str::<EvalExtraTomlSearchView>(extra)
+        .ok()
+        .and_then(|v| v.search.transcript_render)
+        .unwrap_or_default()
+}
+
 /// 管线化播种（`--sow pipeline`）：语料轮序列（`Dataset.memories` 保序
 /// 即轮序——convert 产物 OutMemory 序列的 eval 侧重放，spec §2.1）→
 /// 按会话键分组（[`turn_session_key`]，全局分组防同键多组撞 `-wNNN`）→
@@ -2677,6 +2749,7 @@ async fn pipeline_seed(
         segments: Vec::new(),
         covers: HashMap::new(),
         at_of: HashMap::new(),
+        content_of: HashMap::new(),
     };
     for key in &order {
         let idxs = &groups[key.as_str()];
@@ -2685,6 +2758,10 @@ async fn pipeline_seed(
             // covers 的轮下标回映全局语料下标（组内子序列 → 全局）
             let cover_global: Vec<usize> = cover.iter().map(|&c| idxs[c]).collect();
             seed.at_of.insert(seg.session_id.clone(), seg.at.clone());
+            // R-M91-17：段全文随播种留存（QA 上下文 join 面——POST 的
+            // content 同值，切段产物单源）
+            seed.content_of
+                .insert(seg.session_id.clone(), seg.content.clone());
             seed.covers.insert(seg.session_id.clone(), cover_global);
             seed.segments.push(seg.session_id.clone());
             post_transcript_segment(backend, &seg.session_id, source, &seg.content, &seg.at)
@@ -2824,18 +2901,47 @@ fn pipeline_hits_line(hits: usize, queries: usize) -> String {
     format!("pipeline: transcript channel {hits} hits over {queries} queries")
 }
 
-/// QA 上下文的 transcript 块（M91 T7）：transcript_hits 渲染 snippet
-///（serve 已含 `<past_conversation>` 框架标签 + 自然日期前缀 + 相对标注
-/// ——timeannot 单点产物）取前 `top` 条直接拼装，**排在 hits 后**（原文
-/// 证据层与提炼层并列，R-M91-2 的消费面形态）；空集 → 空串（memory 播
-/// 种路径不调用，零漂移）。
-fn qa_context_transcripts(transcripts: &[TranscriptHitDto], top: usize) -> String {
-    transcripts
-        .iter()
-        .take(top)
-        .map(|t| t.snippet.as_str())
-        .collect::<Vec<_>>()
-        .join("\n---\n")
+/// QA 上下文的 transcript 块（M91 T7；T8d 重构，R-M91-17）：取前 `top`
+/// 条命中，**排在 hits 后**（原文证据层与提炼层并列，R-M91-2 的消费面
+/// 形态）；空集 → 空串（memory 播种路径不调用，零漂移）。
+///
+/// 段正文来源（T8d 起）：`seed` 给出（pipeline 臂）且 hit 的 session_id
+/// 在 [`PipelineSeed::content_of`] → **段全文**（eval 切段时已持有——
+/// serve snippet 的 200 字符截断面不再进 QA 上下文：段是 20 轮拼接长文，
+/// 截断把证据砍到 ~1% 是 QA 读数灾难性低的根因）；渲染在 eval 侧构造——
+/// `render` full/plain 均走 core [`TranscriptRender::render`] 同一函数
+/// （serve 面逐字一致，`at` = hit 自带 RFC3339 原值、`anchor` = 构造时刻），
+/// 模式解析自同一份 EXTRA_TOML 的 `[search] transcript_render`
+/// （[`eval_extra_transcript_render`]——与 serve 配置天然同 mode）。段
+/// 不在 content_of（他库/预热库残留）或 `seed` 缺席（memory 臂）→ 回退
+/// serve snippet 原样中继（证据不静默丢；memory 臂 transcript_hits 恒空，
+/// 路径不可达仅为防御面）。
+///
+/// 预算（`budget_tokens`）：chars/4 近似逐段累计，超预算**从尾裁段**
+/// （首段保底——serve `transcript_budget_tokens` 同口径；生产传
+/// [`QA_TRANSCRIPT_CTX_BUDGET_TOKENS`]，注入化供测试锁尾裁语义）。
+fn qa_context_transcripts(
+    transcripts: &[TranscriptHitDto],
+    top: usize,
+    seed: Option<&PipelineSeed>,
+    render: TranscriptRender,
+    anchor: chrono::DateTime<chrono::Utc>,
+    budget_tokens: usize,
+) -> String {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for (i, t) in transcripts.iter().take(top).enumerate() {
+        let block = match seed.and_then(|s| s.content_of.get(&t.session_id)) {
+            Some(content) => render.render(i + 1, &t.at, content, anchor),
+            None => t.snippet.clone(),
+        };
+        used += block.chars().count().div_ceil(4);
+        if used > budget_tokens && i > 0 {
+            break;
+        }
+        blocks.push(block);
+    }
+    blocks.join("\n---\n")
 }
 
 /// 全流程：起临时 serve → 评测 → 全清（含失败路径；tempdir 随 work drop）。
@@ -4954,6 +5060,8 @@ mod tests {
             bootstrap_context: bootstrap,
             per_query,
             context_top: QA_CONTEXT_TOP,
+            // M91 T8d：测试缺省 full（plain 臂用例就地覆盖本字段）
+            transcript_render: TranscriptRender::Full,
         }
     }
 
@@ -6731,6 +6839,7 @@ mod tests {
             segments: vec!["k-w001".into(), "k-w002".into()],
             covers: HashMap::from([("k-w001".into(), vec![0, 1]), ("k-w002".into(), vec![2])]),
             at_of: HashMap::new(),
+            content_of: HashMap::new(),
         };
         let hit = |seg: &str, gold: &[usize]| {
             ps.covers
@@ -6804,7 +6913,8 @@ mod tests {
             adopt_pipeline_note(2),
             "note: --adopt 2 skipped on --sow pipeline (adoption is memory-sow only)"
         );
-        // qa_context_transcripts：top 截取 + --- 拼接
+        // qa_context_transcripts：top 截取 + --- 拼接（seed 缺席 = 回退
+        // serve snippet 原样中继——memory 臂路径形态，R-M91-17 零漂移面）
         let mk_thit = |s: &str| TranscriptHitDto {
             id: format!("01J{s}"),
             session_id: format!("k-w00{s}"),
@@ -6817,19 +6927,25 @@ mod tests {
             ),
             adjacent: Vec::new(),
         };
+        let anchor = chrono::DateTime::parse_from_rfc3339("2026-11-29T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
         let thits = vec![mk_thit("1"), mk_thit("2"), mk_thit("3")];
-        let ctx = qa_context_transcripts(&thits, 2);
+        let ctx = qa_context_transcripts(&thits, 2, None, TranscriptRender::Full, anchor, 16_000);
         assert!(
             ctx.contains("段1") && ctx.contains("段2") && !ctx.contains("段3"),
             "{ctx}"
         );
         assert_eq!(ctx.matches("\n---\n").count(), 1);
-        assert!(qa_context_transcripts(&[], 5).is_empty());
+        assert!(
+            qa_context_transcripts(&[], 5, None, TranscriptRender::Full, anchor, 16_000).is_empty()
+        );
         // pipeline_gold_segments：相交判定 + 不相交段不进 gold
         let ps = PipelineSeed {
             segments: vec!["k-w001".into(), "k-w002".into()],
             covers: HashMap::from([("k-w001".into(), vec![0, 1]), ("k-w002".into(), vec![2])]),
             at_of: HashMap::new(),
+            content_of: HashMap::new(),
         };
         // gold 段集 = 相交段全体（HashMap 迭代序不定——集合语义断言；
         // 顺序对 subset_metrics 无意义：命中判定是成员测试）
@@ -7155,17 +7271,20 @@ mod tests {
         });
     }
 
-    /// M91 T7：QA 上下文在 hits 后并入 transcript 渲染 snippet（R-M91-2
-    /// 消费面形态）——生成 prompt 里 memory 块在前、snippet 块在后；
-    /// 判分链照常（judge 1 → score 1.0）。
+    /// M91 T7/T8d：QA 上下文在 hits 后并入 transcript 段全文（R-M91-17：
+    /// 按 hit 的 session_id 从 PipelineSeed::content_of join——serve
+    /// snippet 的 200 字符截断面退役）——生成 prompt 里 memory 块在前、
+    /// 段全文块在后（eval 侧 Full 渲染：框架标签 + hit `at` 的自然日期
+    /// 前缀）；判分链照常（judge 1 → score 1.0）。
     #[test]
-    fn pipeline_qa_context_appends_transcript_snippets_after_hits() {
+    fn pipeline_qa_context_appends_transcript_fulltext_after_hits() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let ds = dataset_with_answers(4); // 2 查询（answer 齐）
             let server = MockServer::start().await;
             // search：hits + transcript_hits 并出（自挂面——mount_eval_surface
-            // 的 search 无 transcript_hits 键，本用例需要双通道并出形态）
+            // 的 search 无 transcript_hits 键，本用例需要双通道并出形态）。
+            // snippet 是 serve 200 截断面的替身——R-M91-17 后不再进上下文
             Mock::given(method("GET"))
                 .and(path("/api/search"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -7213,21 +7332,146 @@ mod tests {
             let q = report.qa_judge.as_ref().expect("qa_judge 块应在");
             assert_eq!(q.n, 2);
             assert!((q.score - 1.0).abs() < 1e-9);
-            // 生成 prompt：memory 块在前、transcript snippet 块在后
+            // 生成 prompt：memory 块在前、transcript 段全文块在后
+            //（4 轮语料单窗一段 → eval-w001 全文 = 轮正文拼接）
             let users = gen_users(&server).await;
             assert_eq!(users.len(), 2);
             for u in &users {
                 let mem_pos = u.find("mock body").expect("memory 命中块在前");
                 let tr_pos = u
-                    .find("原文证据段")
-                    .expect("transcript snippet 块并入");
-                assert!(mem_pos < tr_pos, "hits 后接 snippet：{u}");
+                    .find("m28-body-000")
+                    .expect("transcript 段全文块并入（播种段首轮正文）");
+                assert!(mem_pos < tr_pos, "hits 后接段全文：{u}");
                 assert!(
-                    u.contains("<past_conversation index=\"1\">"),
-                    "渲染 snippet 原样中继：{u}"
+                    u.contains("m28-body-003"),
+                    "段全文完整（末轮正文在场——非 serve 200 截断面）：{u}"
+                );
+                assert!(
+                    u.contains("<past_conversation index=\"1\">[1 June 2026 (Monday)]"),
+                    "eval 侧 Full 渲染（框架标签 + hit at 自然日期前缀）：{u}"
+                );
+                assert!(
+                    !u.contains("原文证据段"),
+                    "serve snippet 不再中继（R-M91-17 退役）：{u}"
                 );
             }
         });
+    }
+
+    // ---- M91 T8d（R-M91-17）：QA 上下文段全文 join + eval 侧渲染 + 预算尾裁 ----
+
+    /// T8d 纯函数面锁：①content_of 命中 → 段全文进上下文（>200 字符
+    /// 不截断——serve snippet 退役）②render full/plain 两态（full =
+    /// 框架标签 + 自然日期前缀 + 相对标注——core 同一函数；plain = 裸
+    /// 全文三剥）③预算尾裁（chars/4 累计超限从尾裁段、首段保底）
+    /// ④段不在 content_of / seed 缺席 → serve snippet 回退原样中继
+    /// （memory 臂零漂移面）⑤`eval_extra_transcript_render` 解析态。
+    #[test]
+    fn pipeline_qa_context_fulltext_join_locks() {
+        let anchor = chrono::DateTime::parse_from_rfc3339("2026-11-29T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        // 段全文 > 200 字符（段是 20 轮拼接长文——R-M91-17 的病理面）
+        let long_tail = "z".repeat(260);
+        let full_seg = format!("we discussed this yesterday. {long_tail}");
+        let ps = PipelineSeed {
+            segments: vec!["k-w001".into(), "k-w002".into()],
+            covers: HashMap::from([("k-w001".into(), vec![0, 1]), ("k-w002".into(), vec![2])]),
+            at_of: HashMap::new(),
+            content_of: HashMap::from([
+                ("k-w001".into(), full_seg.clone()),
+                ("k-w002".into(), "second turn body".to_string()),
+            ]),
+        };
+        let mk = |seg: &str| TranscriptHitDto {
+            id: format!("01J{seg}"),
+            session_id: seg.to_string(),
+            score: 1.0,
+            at: "2026-06-01T08:00:00Z".to_string(),
+            agent: "eval".to_string(),
+            project: "synth".to_string(),
+            snippet: format!(
+                "<past_conversation index=\"1\">[1 June 2026] {seg} serve 截断面</past_conversation>"
+            ),
+            adjacent: Vec::new(),
+        };
+        let hits = vec![mk("k-w001"), mk("k-w002")];
+        // ①②full 态：全文（260 字符尾巴在场）+ 框架标签 + hit at 的
+        // 自然日期前缀 + 相对标注（yesterday → [i.e. 28 November 2026]，
+        // anchor 同款语义）
+        let ctx =
+            qa_context_transcripts(&hits, 5, Some(&ps), TranscriptRender::Full, anchor, 16_000);
+        assert!(ctx.contains(&long_tail), "段全文不截断：{ctx}");
+        assert!(!ctx.contains("serve 截断面"), "serve snippet 退役：{ctx}");
+        assert!(
+            ctx.starts_with(
+                "<past_conversation index=\"1\">[1 June 2026 (Monday)] we discussed this \
+                 yesterday [i.e. 28 November 2026]."
+            ),
+            "full 渲染 = core 三件套同串：{ctx}"
+        );
+        assert!(
+            ctx.contains("<past_conversation index=\"2\">"),
+            "序号 1 起递增：{ctx}"
+        );
+        // ②plain 态：裸全文三剥（无标签/无日期前缀/无相对标注）
+        let ctx =
+            qa_context_transcripts(&hits, 5, Some(&ps), TranscriptRender::Plain, anchor, 16_000);
+        assert!(ctx.starts_with(&full_seg), "plain = 裸段全文：{ctx}");
+        assert!(!ctx.contains("<past_conversation"), "无框架标签：{ctx}");
+        assert!(!ctx.contains("[i.e."), "无相对标注：{ctx}");
+        assert!(ctx.contains("\n---\n") && ctx.contains("second turn body"));
+        // ③预算尾裁：首段 288 chars = 72 token、次段 16 chars = 4 token
+        //——预算 20 下首段已超 → 首段保底，尾段出局（serve 同口径）
+        let ctx = qa_context_transcripts(&hits, 5, Some(&ps), TranscriptRender::Plain, anchor, 20);
+        assert!(
+            ctx.contains(&long_tail) && !ctx.contains("second turn body"),
+            "{ctx}"
+        );
+        // 预算 90：首段 68 + 次段 17/4=5 → 两段全容（不误裁）
+        let ctx = qa_context_transcripts(&hits, 5, Some(&ps), TranscriptRender::Plain, anchor, 90);
+        assert!(ctx.contains("second turn body"), "预算内不裁：{ctx}");
+        // ④回退面：段不在 content_of（他库/预热库残留）→ serve snippet
+        // 原样中继（证据不静默丢）；seed 缺席（memory 臂）→ 全回退
+        let stray = vec![mk("other-w001"), mk("k-w001")];
+        let ctx =
+            qa_context_transcripts(&stray, 5, Some(&ps), TranscriptRender::Full, anchor, 16_000);
+        assert!(
+            ctx.contains("other-w001 serve 截断面"),
+            "未知段回退 snippet：{ctx}"
+        );
+        assert!(ctx.contains(&long_tail), "已知段仍走全文：{ctx}");
+        let ctx = qa_context_transcripts(&hits, 5, None, TranscriptRender::Full, anchor, 16_000);
+        assert!(
+            ctx.contains("k-w001 serve 截断面") && ctx.contains("k-w002 serve 截断面"),
+            "seed 缺席 = snippet 原样中继（memory 臂零漂移）：{ctx}"
+        );
+        // ⑤render 解析：缺席 → full 缺省；plain 键；坏 TOML → full
+        //（容忍口径同通道视图）；他节共存
+        assert_eq!(
+            eval_extra_transcript_render("[search]\ntranscript_enabled = true\n"),
+            TranscriptRender::Full
+        );
+        assert_eq!(
+            eval_extra_transcript_render("[search]\ntranscript_render = \"plain\"\n"),
+            TranscriptRender::Plain
+        );
+        assert_eq!(
+            eval_extra_transcript_render("[search]\ntranscript_render = \"bogus\"\n"),
+            TranscriptRender::Full,
+            "未知值容忍回缺省（serve 侧同串会硬拒绝）"
+        );
+        assert_eq!(
+            eval_extra_transcript_render("not toml {{{"),
+            TranscriptRender::Full
+        );
+        assert_eq!(
+            eval_extra_transcript_render(
+                "[search]\ntranscript_render = \"plain\"\n\n[llm.chat]\nmodel = \"q\"\n"
+            ),
+            TranscriptRender::Plain,
+            "他节共存容忍"
+        );
     }
 
     // ---- M91 T8（R-M91-11）：D 臂 hits 指针回溯 gold + 打分轨自动选择 ----
@@ -7258,6 +7502,7 @@ mod tests {
             segments: vec!["k-w001".into(), "k-w002".into()],
             covers: HashMap::from([("k-w001".into(), vec![0, 1]), ("k-w002".into(), vec![2])]),
             at_of: HashMap::new(),
+            content_of: HashMap::new(),
         };
         // covers 命中：新格式三段直取 session_id，名次保序
         let ranked = pipeline_pointer_ranked(
