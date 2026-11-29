@@ -11,6 +11,10 @@
 //! - PATCH 编辑既有不设门；
 //! - 缺省空门 = 现状直通（零漂移）。
 
+mod common;
+
+use common::DataDir;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -24,38 +28,6 @@ use lingtai_serve::auth::AuthIdentities;
 use lingtai_serve::governance::{GovernanceCfg, GovernanceGate};
 use lingtai_serve::{AppState, build_router, build_router_with_identities};
 use tower::ServiceExt;
-
-/// 测试数据目录守卫（同 tests/auth.rs：tantivy 收尾线程异步，小步重试清理）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> Self {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
-            }
-        }
-    }
-}
 
 /// 指定门禁的测试态（`patterns = &[]` 即缺省空门 = 现状）。
 fn state_with_gate(dir: &Path, patterns: &[&str]) -> AppState {

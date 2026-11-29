@@ -12,6 +12,9 @@
 //! M50 Task 9 加 `ldap_verifier_test_app`（`ldap_test_app` 的泛化底座，
 //! 验证器入参为 `Arc<dyn LdapVerifier>`）：真库用例 tests/ldap_real.rs 经
 //! 此注入生产 `Ldap3Verifier`（Mock 是其同位替身——夹具不关心实现）。
+//!
+//! M93 Task 11 加 `DataDir`（测试数据目录守卫）：原 26 个测试文件各自
+//! 本地定义的同形副本归一上移（M89-F6 跟进，纯重构零行为）。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -114,4 +117,45 @@ pub(crate) fn ldap_verifier_test_app_with(
         .with_ldap_login()
         .with_cookie_secure(cookie_secure);
     (build_router_with_identities(state, Some(ids)), lt)
+}
+
+/// 测试数据目录守卫（M93-T11 上移）：tantivy 收尾线程异步，TempDir 一次
+/// 性 remove_dir_all 会撞 ENOTEMPTY——小步重试清理（40 次 × 25ms；原
+/// 26 处本地副本逐字同形，governance.rs 的 `-> Self` 与 conflicts.rs 系
+/// 的 `Duration` 短名仅为路径限定差异，行为零差异）。
+///
+/// `#[allow(dead_code)]`：共享夹具模块按测试二进制各编译一份，消费是
+/// per-binary subset——同 [`authed_test_app`] 的既有豁免理由。
+#[allow(dead_code)]
+pub(crate) struct DataDir {
+    inner: Option<tempfile::TempDir>,
+}
+
+impl DataDir {
+    #[allow(dead_code)]
+    pub(crate) fn new() -> DataDir {
+        DataDir {
+            inner: Some(tempfile::tempdir().unwrap()),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn path(&self) -> &Path {
+        self.inner.as_ref().unwrap().path()
+    }
+}
+
+impl Drop for DataDir {
+    fn drop(&mut self) {
+        let p = self.inner.take().unwrap().keep();
+        for attempt in 0..40 {
+            match std::fs::remove_dir_all(&p) {
+                Ok(()) => return,
+                Err(e) if attempt == 39 => {
+                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            }
+        }
+    }
 }

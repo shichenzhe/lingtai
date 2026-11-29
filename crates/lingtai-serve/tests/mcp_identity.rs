@@ -18,6 +18,10 @@
 //! 6. （M78）普通用户 mem_edit 本人库目标行提案成功——M51 配置 owner
 //!    自查门身份感知（F-1 缺口闭合：default_user 未对齐不再阻断）。
 
+mod common;
+
+use common::DataDir;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -45,39 +49,6 @@ const REDIRECT_URI: &str = "http://127.0.0.1:8931/callback";
 /// 播种检索共用关键字（两库正文同含——查询双命中，钳制臂只回本人；
 /// ASCII 词嵌中文正文，jieba 分词与 oauth_flow 的 m76clamp 同形态）。
 const SEED_KW: &str = "m76idnt";
-
-/// 测试数据目录守卫（同 tests/oauth_flow.rs：tantivy 收尾线程异步，
-/// TempDir 一次性 remove 撞上会静默失败——小步重试清理）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
-            }
-        }
-    }
-}
 
 /// 夹具：router + 数据目录守卫（目录保活随返回值同寿命）。
 struct Fixture {

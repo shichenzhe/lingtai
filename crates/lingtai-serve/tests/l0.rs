@@ -4,6 +4,10 @@
 //! 输入侧 redact（请求体只见 [REDACTED:*]）与产出侧 redact + 行数钳制、
 //! 零 transcripts 空摘要形态与不足 N 全量返回。
 
+mod common;
+
+use common::DataDir;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,39 +26,6 @@ use serde_json::json;
 use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-/// 测试数据目录守卫（serve.rs 同款：tantivy 异步收尾会让一次性
-/// remove_dir_all 撞 ENOTEMPTY——小步重试清理）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(25)),
-            }
-        }
-    }
-}
 
 /// 起组装态（gen 运行态可注入——缺省 = 开 + 8 会话 + 15 行 + 无 chat）。
 fn state_with(dir: &Path, gen_state: GenState) -> AppState {

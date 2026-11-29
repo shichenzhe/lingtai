@@ -21,7 +21,8 @@
 
 mod common;
 
-use std::path::Path;
+use common::DataDir;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,39 +40,6 @@ use lingtai_serve::{AppState, build_router};
 use tower::ServiceExt;
 
 const BOOTSTRAP: &str = "tok-m86-t4-bootstrap";
-
-/// 测试数据目录守卫（transcripts_list.rs 同款：tantivy 异步收尾会让一次性
-/// remove_dir_all 撞 ENOTEMPTY——小步重试清理）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(25)),
-            }
-        }
-    }
-}
 
 /// 无鉴权模式 router（transcripts_list.rs 同款：不挂身份中间件 =
 /// ScopeGuard 信任态，与 authed 夹具共享同一 `Arc<Lingtai>`）。

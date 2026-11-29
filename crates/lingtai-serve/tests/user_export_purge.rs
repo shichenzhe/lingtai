@@ -16,7 +16,6 @@
 
 mod common;
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,43 +29,10 @@ use lingtai_serve::l0::GenState;
 use lingtai_serve::{AppState, ServeConfig, build_router, run};
 use tower::ServiceExt;
 
-use common::authed_test_app;
+use common::{DataDir, authed_test_app};
 
 /// bootstrap 超管 token（[server] auth_token 的等价入参）。
 const BOOTSTRAP: &str = "tok-m56-t4-bootstrap";
-
-/// 测试数据目录守卫（users.rs / transcripts.rs 同款：tantivy 收尾线程
-/// 异步，小步重试清理）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(25)),
-            }
-        }
-    }
-}
 
 /// 无鉴权模式 router（transcripts_list.rs 同款：与 authed_test_app 共享
 /// 同一 `Arc<Lingtai>`，鉴权形态独立——不挂中间件 = ScopeGuard 信任态）。

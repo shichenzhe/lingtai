@@ -10,6 +10,10 @@
 //! M44 Task 6：UI `/project-team` 页（表格 + set/delete 表单、303 PRG、
 //! XSS 转义、非超管 403、导航门、写路径审计事件）。
 
+mod common;
+
+use common::DataDir;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -25,39 +29,6 @@ use tower::ServiceExt;
 
 /// bootstrap 超管 token（[server] auth_token 的等价入参）。
 const BOOTSTRAP: &str = "tok-m9-bootstrap";
-
-/// 测试数据目录守卫（同 tests/auth_identity.rs：tantivy 收尾线程异步，
-/// 小步重试清理）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
-            }
-        }
-    }
-}
 
 fn test_state(dir: &Path) -> AppState {
     let lt = Arc::new(Lingtai::open(dir).unwrap());

@@ -6,6 +6,10 @@
 //! （truncated 标记）。owner 门 = M18 身份链口径（token 用户名；未鉴权 /
 //! 无鉴权模式恒 "default"）；他人 owner 指针 404（防探测）。
 
+mod common;
+
+use common::DataDir;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,39 +27,6 @@ use lingtai_serve::auth::AuthIdentities;
 use lingtai_serve::l0::GenState;
 use lingtai_serve::{AppState, build_router, build_router_with_identities};
 use tower::ServiceExt;
-
-/// 测试数据目录守卫（l0.rs 同款：tantivy 异步收尾会让一次性
-/// remove_dir_all 撞 ENOTEMPTY——小步重试清理）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(25)),
-            }
-        }
-    }
-}
 
 /// 起组装态（transcripts 端点不依赖 gen 运行态——缺省 GenState 即可）。
 fn state_with(dir: &Path) -> AppState {

@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::authed_test_app;
+use common::{DataDir, authed_test_app};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,42 +23,6 @@ use lingtai_serve::{AppState, DreamCfg, LlmCfg, SearchCfg, ServeConfig, build_ro
 use tower::ServiceExt;
 use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-/// 测试数据目录守卫（T-C3 TMPDIR 泄漏修复）：Lingtai drop 后 tantivy 的
-/// segment-updater/merge 线程池是**异步**关闭的，收尾任务可能仍在 `index/`
-/// 里写/删文件；TempDir 的一次性 remove_dir_all 撞上会静默失败（实测
-/// macOS 并行整跑稳定复现 ENOTEMPTY，整目录每次漏一个到 TMPDIR）。drop
-/// 改为小步重试清理（tantivy 自家测试同样靠等待池线程收尾）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(25)),
-            }
-        }
-    }
-}
 
 fn test_state(dir: &Path) -> AppState {
     let lt = Arc::new(Lingtai::open(dir).unwrap());

@@ -40,8 +40,7 @@
 
 mod common;
 
-use common::authed_test_app;
-use std::path::Path;
+use common::{DataDir, authed_test_app};
 
 use axum::body::Body;
 use axum::extract::Request;
@@ -52,39 +51,6 @@ use tower::ServiceExt;
 /// bootstrap 超管 token（[server] auth_token 的等价入参；映射超管
 /// "default"——审计 actor 断言的期望值）。
 const BOOTSTRAP: &str = "tok-m48-bootstrap";
-
-/// 测试数据目录守卫（tests/users.rs 同款：tantivy 收尾线程异步，小步
-/// 重试清理）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
-            }
-        }
-    }
-}
 
 /// 任意 method + 头（owned，免生命周期纠缠）+ body 的请求（users.rs 同款）。
 async fn req(
