@@ -44,7 +44,7 @@
 //! 轮询，scope 与样本播种槽位对齐，见 [`warmup_converge`]）。
 //!
 //! M29（QA-judge 评测层）：`--qa-judge` 在检索打分之上加 LLM-as-judge
-//! 读数（业界 Mem0/Zep 口径）：每查询检索 top-[`QA_CONTEXT_TOP`] 命中
+//! 读数（QA 上下文窗）：每查询检索 top-[`QA_CONTEXT_TOP`] 命中
 //! 拼上下文 → chat 生成答案 → judge 严格输出 0/1 打分 → 报告 `qa_judge`
 //! 块（score/n/judge_parse_fail/judge_model）。QA 链嵌在既有逐查询循环
 //! 内（串行保持）；两类查询不进 QA 分母：HTTP 400 skip 与缺 answer
@@ -140,8 +140,10 @@ const WARMUP_INTERVAL_SECS: u64 = 5;
 /// 不变」按两个间隔的持平解，边数变更即重置计数）。
 const WARMUP_STABLE_INTERVALS: u32 = 2;
 
-/// QA-judge（M29）生成上下文的检索命中条数（top-5：Mem0/Zep 口径的
-/// 检索→生成上下文窗口）。
+/// QA-judge（M29）生成上下文的检索命中条数。缺省 5 是本仓库有测量依据
+/// 的裁定（检索融合窗加宽实测负收益）；Mem0 官方 benchmark 的 search 缺省
+/// top_k=200（mem0_client.py 源码）——同口径对照臂经 `--qa-context-top`
+/// 覆盖本常量。
 const QA_CONTEXT_TOP: usize = 5;
 
 /// M36 `--qa-bootstrap-context` 每路 type 过滤检索的 top-N（A3-1「先读
@@ -271,7 +273,7 @@ const FILLERS: &[&str] = &[
 /// eval 子命令入口：数据集来源二选一（--dataset-file 外部文件 / 缺省
 /// synth 套件；clap 已保证互斥与缺省零漂移）→ 校验参数 → 自建 tokio
 /// Runtime 跑 [`run_eval`] → 表格 / JSON 输出（stdout 数据通道）。
-/// 平参签名与 main.rs 的 clap 变体解构一一对应（16 参，见 allow）。
+/// 平参签名与 main.rs 的 clap 变体解构一一对应（17 参，见 allow）。
 #[allow(clippy::too_many_arguments)]
 pub fn execute(
     suite: String,
@@ -290,12 +292,17 @@ pub fn execute(
     qa_context_date: bool,
     qa_bootstrap_context: bool,
     qa_per_query: bool,
+    qa_context_top: Option<usize>,
 ) -> Result<()> {
     // M38 R-M38-2 旗标依赖声明：per_query 是 QA 链逐查询 judge 分数，
     // 无 --qa-judge 单独给 = 配置性错误早失败（先于数据集解析/起 serve/
     // 读 env；文案与 --embedding-* 成对校验同族）
     if qa_per_query && !qa_judge {
         bail!("--qa-per-query 需要 --qa-judge（per_query 是 QA 链逐查询分数）");
+    }
+    // --qa-context-top 同族依赖声明：单独给（无 --qa-judge）早失败
+    if qa_context_top.is_some() && !qa_judge {
+        bail!("--qa-context-top 需要 --qa-judge（只动 QA 生成上下文窗口）");
     }
     // --dataset-file 时跳过 gen_dataset（suite 定为 clap 缺省值，不解析）；
     // 都不给 → suite 缺省 synth-zh-100，与 M11 行为零漂移。报告溯源：
@@ -351,6 +358,8 @@ pub fn execute(
             // M38 --qa-per-query：同族随 QA 链携带（qa 关路径到不了——
             // R-M38-2 依赖校验已拦；构造门按它置 per_query Some/None）
             per_query: qa_per_query,
+            // --qa-context-top：缺省 QA_CONTEXT_TOP（零漂移），对照臂覆盖
+            context_top: qa_context_top.unwrap_or(QA_CONTEXT_TOP),
         })
     } else {
         None
@@ -1013,6 +1022,12 @@ struct QaChat {
     /// 数组出场（收集链恒收集，构造门按本旗标置 Some/None——体积面
     /// opt-in，缺省报告回到 M37 前形态）；关 = 无 per_query 键。
     per_query: bool,
+    /// `--qa-context-top N`（口径对照臂）：QA 生成上下文窗口条数。
+    /// 缺省 [`QA_CONTEXT_TOP`]（=5）——本仓库有测量依据的裁定；Mem0
+    /// 官方 benchmark 的 search 缺省 top_k=200（mem0_client.py 源码），
+    /// 对照臂经 `--qa-context-top 200` 覆盖。只动 QA 上下文与日期回溯
+    /// 窗，检索打分（r@k/MRR）不受影响。
+    context_top: usize,
 }
 
 /// `LINGTAI_EVAL_EXTRA_TOML` 字符串 → QA 链 chat 配置（控制者裁定：
@@ -1102,9 +1117,9 @@ fn parse_judge(out: &str) -> (f64, bool) {
 /// 每条证据块前缀 `[YYYY-MM-DD] `——`dates` 与命中窗口平行（M35 起由
 /// [`hit_event_dates`] 顺 `lt:t:` 指针回溯 transcript `at` 产出；None =
 /// 该条无前缀，不猜日期）；关 = 前缀零漂移（`dates` 不参与）。
-fn qa_context(hits: &[MemoryDto], with_date: bool, dates: &[Option<String>]) -> String {
+fn qa_context(hits: &[MemoryDto], with_date: bool, dates: &[Option<String>], top: usize) -> String {
     hits.iter()
-        .take(QA_CONTEXT_TOP)
+        .take(top)
         .enumerate()
         .map(|(i, h)| {
             let text = match h.title.as_deref() {
@@ -1144,9 +1159,10 @@ async fn hit_event_dates(
     backend: &RestBackend,
     hits: &[MemoryDto],
     cache: &mut HashMap<(String, String), Option<String>>,
+    top: usize,
 ) -> Result<Vec<Option<String>>> {
-    let mut out = Vec::with_capacity(hits.len().min(QA_CONTEXT_TOP));
-    for h in hits.iter().take(QA_CONTEXT_TOP) {
+    let mut out = Vec::with_capacity(hits.len().min(top));
+    for h in hits.iter().take(top) {
         let date = match h.sources.iter().find(|s| s.starts_with("lt:t:")) {
             None => None,
             Some(ptr) => match owner_of_scope(&h.scope) {
@@ -1628,13 +1644,13 @@ async fn eval_body(
                 // 回溯 lt:t: 指针的 transcript at（无日期各态计数汇总行在
                 // 循环后；旗标关零回溯调用零漂移）
                 let dates = if chat.context_date {
-                    let ds = hit_event_dates(backend, window, &mut qa_date_cache).await?;
+                    let ds = hit_event_dates(backend, window, &mut qa_date_cache, chat.context_top).await?;
                     qa_date_missing += ds.iter().filter(|d| d.is_none()).count();
                     ds
                 } else {
                     Vec::new()
                 };
-                let ctx = qa_context(window, chat.context_date, &dates);
+                let ctx = qa_context(window, chat.context_date, &dates, chat.context_top);
                 // M58 answerer 计量：生成切 complete_with_usage（judge 沿
                 // complete——8-token 判分不进计量口径）；usage 逐题累计进
                 // 报告 qa_judge.token_usage
@@ -4166,6 +4182,7 @@ mod tests {
             context_date,
             bootstrap_context: bootstrap,
             per_query,
+            context_top: QA_CONTEXT_TOP,
         }
     }
 
@@ -4528,11 +4545,11 @@ mod tests {
             expires_at: None,
         };
         let two = vec![mk("a", Some("T"), "B1"), mk("b", None, "B2")];
-        assert_eq!(qa_context(&two, false, &[]), "T\nB1\n---\nB2");
+        assert_eq!(qa_context(&two, false, &[], QA_CONTEXT_TOP), "T\nB1\n---\nB2");
         let seven: Vec<_> = (0..7)
             .map(|i| mk("x", None, &format!("body-{i}")))
             .collect();
-        let ctx = qa_context(&seven, false, &[]);
+        let ctx = qa_context(&seven, false, &[], QA_CONTEXT_TOP);
         for i in 0..QA_CONTEXT_TOP {
             assert!(ctx.contains(&format!("body-{i}")), "top-5 内：{ctx}");
         }
@@ -4544,18 +4561,18 @@ mod tests {
         // 在整个 title+body 块之前；None = 该条无前缀不猜日期）
         let ds = |a: Option<&str>, b: Option<&str>| [a.map(str::to_string), b.map(str::to_string)];
         assert_eq!(
-            qa_context(&two, true, &ds(Some("2026-03-15"), Some("2026-03-16"))),
+            qa_context(&two, true, &ds(Some("2026-03-15"), Some("2026-03-16")), QA_CONTEXT_TOP),
             "[2026-03-15] T\nB1\n---\n[2026-03-16] B2",
             "逐命中独立日期前缀"
         );
         assert_eq!(
-            qa_context(&two, true, &ds(None, Some("2026-03-16"))),
+            qa_context(&two, true, &ds(None, Some("2026-03-16")), QA_CONTEXT_TOP),
             "T\nB1\n---\n[2026-03-16] B2",
             "无日期命中不加前缀（不猜日期）"
         );
         // 旗标关：dates 不参与（零漂移）
         assert_eq!(
-            qa_context(&two, false, &ds(Some("2026-03-15"), None)),
+            qa_context(&two, false, &ds(Some("2026-03-15"), None), QA_CONTEXT_TOP),
             "T\nB1\n---\nB2"
         );
 
@@ -5517,6 +5534,7 @@ mod tests {
             false,
             false,
             true, // 仅 --qa-per-query
+            None, // --qa-context-top 未给
         )
         .unwrap_err();
         let msg = format!("{err:#}");

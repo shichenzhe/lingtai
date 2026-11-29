@@ -325,6 +325,14 @@ pub enum Command {
         /// --qa-judge 同给（单独给报错——per_query 是 QA 链逐查询分数）
         #[arg(long)]
         qa_per_query: bool,
+        /// QA 生成上下文窗口条数（口径对照臂）：缺省 5——本仓库有测量依据
+        /// 的裁定（检索融合窗加宽实测负收益、弱共识挤强命中）；Mem0 官方
+        /// benchmark 的 search 缺省 top_k=200（mem0_client.py 源码），本旗标
+        /// 供同口径对照臂使用（如 --qa-context-top 200）；仅 --qa-judge 开
+        /// 时生效，缺省 = 既有行为零漂移；只动 QA 上下文与日期回溯窗，
+        /// 检索打分（r@k/MRR）不受影响
+        #[arg(long)]
+        qa_context_top: Option<usize>,
     },
     /// LDAP 登录换发 token 并落盘客户端配置（M50 Task 8：交互读用户名
     ///   （可见）与密码（隐藏）；密码优先 LINGTAI_PASSWORD env 非交互注入）
@@ -768,6 +776,7 @@ mod tests {
                 qa_context_date,
                 qa_bootstrap_context,
                 qa_per_query,
+                qa_context_top,
             } => {
                 assert_eq!(suite, "synth-zh-100");
                 assert_eq!(dataset_file, None);
@@ -790,6 +799,8 @@ mod tests {
                 assert!(!qa_bootstrap_context);
                 // M38：QA 逐查询分数缺省关（报告无 per_query 键）
                 assert!(!qa_per_query);
+                // QA 上下文窗口缺省 5（零漂移）
+                assert_eq!(qa_context_top, None);
             }
             other => panic!("应解析为 Eval，实际 {other:?}"),
         }
@@ -838,6 +849,7 @@ mod tests {
                 qa_context_date,
                 qa_bootstrap_context,
                 qa_per_query,
+                qa_context_top,
             } => {
                 assert_eq!(suite, "synth-zh-10");
                 assert_eq!(dataset_file, None);
@@ -858,6 +870,7 @@ mod tests {
                 assert!(qa_bootstrap_context);
                 // M38：显式 --qa-per-query 开（双开形态）
                 assert!(qa_per_query);
+                assert_eq!(qa_context_top, None);
             }
             other => panic!("应解析为 Eval，实际 {other:?}"),
         }
