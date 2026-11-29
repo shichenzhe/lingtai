@@ -29,13 +29,14 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     });
     let client = ().serve(client_transport).await?;
 
-    // 八个工具名固定（跨任务契约；M31 第五件 mem_source——spec §A4-2；
+    // 工具名固定（跨任务契约；M31 第五件 mem_source——spec §A4-2；
     // M51 第六/七件 mem_edit/mem_deprecate 提案面；M52 第八件 mem_feedback
-    // 检索反馈信号）
+    // 检索反馈信号；M92 第九/十件 skill_list/skill_read 库内直读 skill
+    // 投影面——R-M92-2 授权扩展面记档 frozen-contracts 第 3 条）
     let tools = client.list_tools(Default::default()).await?;
     let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
     names.sort();
-    assert_eq!(tools.tools.len(), 8, "八件套总数锁死：{names:?}");
+    assert_eq!(tools.tools.len(), 10, "十件套总数锁死：{names:?}");
     assert_eq!(
         names,
         vec![
@@ -46,7 +47,9 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
             "mem_feedback",
             "mem_get",
             "mem_search",
-            "mem_source"
+            "mem_source",
+            "skill_list",
+            "skill_read"
         ]
     );
 

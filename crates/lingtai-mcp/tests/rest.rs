@@ -1662,3 +1662,72 @@ async fn rest_backend_feedback_forwards_endpoint() {
 
     server.verify().await;
 }
+
+// ---- M92：list_skills 转发既有列表端点（零新 REST 面）----
+
+fn skill_dto_json(id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "type": "procedural",
+        "scope": "personal:default",
+        "title": "发布流程",
+        "body": "发布前跑 lingtai export 校验",
+        "confidence": 0.8,
+        "status": "active",
+        "tags": [],
+        "sources": [],
+        "modified_at": "2026-11-29T00:00:00Z",
+    })
+}
+
+/// 带 scope：GET /api/memories?type=procedural&status=active&scope=…&limit=…
+/// ——过滤语义在服务端，本面纯中继（DTO 透传不重判）。
+#[tokio::test]
+async fn rest_backend_list_skills_forwards_with_scope() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories"))
+        .and(query_param("type", "procedural"))
+        .and(query_param("status", "active"))
+        .and(query_param("scope", "personal:default"))
+        .and(query_param("limit", "2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!([skill_dto_json("01A"), skill_dto_json("01B")])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let got = b.list_skills(Some("personal:default"), 2).await.unwrap();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].type_, "procedural");
+    assert_eq!(got[0].status, "active");
+}
+
+/// 无 scope：URL 不带 scope 段（自由路径全库列表）。
+#[tokio::test]
+async fn rest_backend_list_skills_forwards_without_scope() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories"))
+        .and(query_param("type", "procedural"))
+        .and(query_param("status", "active"))
+        .and(query_param("limit", "50"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([skill_dto_json("01C")])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let got = b.list_skills(None, 50).await.unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].id, "01C");
+}

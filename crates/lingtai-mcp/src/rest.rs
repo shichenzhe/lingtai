@@ -564,6 +564,33 @@ impl MemoryBackend for RestBackend {
         self.get_graded(id).await.map_err(Into::into)
     }
 
+    /// M92：中继既有列表端点（零新 REST 面）——过滤语义在服务端（type/
+    /// status/exclude_expired 由端点缺省承担），本面纯转发。scope 仅
+    /// Some 时入 query（None = 自由路径全库，不带段）。
+    async fn list_skills(&self, scope: Option<&str>, limit: u32) -> Result<Vec<MemoryDto>> {
+        let mut url = self.base.join("/api/memories").context("join /api/memories")?;
+        url.query_pairs_mut()
+            .append_pair("type", "procedural")
+            .append_pair("status", "active")
+            .append_pair("limit", &limit.to_string());
+        if let Some(s) = scope {
+            url.query_pairs_mut().append_pair("scope", s);
+        }
+        let resp = self
+            .http()
+            .get(url)
+            .send()
+            .await
+            .context("GET /api/memories（list_skills）")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let (status, body) = read_err(resp).await;
+            bail!("GET /api/memories failed: {status}: {body}");
+        }
+        let dtos = resp.text().await.context("read /api/memories body")?;
+        serde_json::from_str(&dtos).context("decode /api/memories response (list_skills)")
+    }
+
     async fn add(&self, req: AddMemoryRequest) -> Result<MemoryDto> {
         let url = self
             .base
