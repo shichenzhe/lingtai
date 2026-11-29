@@ -407,7 +407,7 @@ EXISTS (SELECT 1 FROM handoffs h
 - **场景覆盖**：跨用户接力（单播授权 + 收权完整）；同人跨机器 / 同机跨 agent（无跨人授权，owner==me 恒放行——功能收敛为**起点快照 + 定向注入**，machine/agent 是注入路由键）；跨库/跨服务器不适用（库内实体）。
 - **影子库防线**：handoffs 无版本链、无检索面、不进 dream/检索/export，防止演化成第二记忆库。v1 为 REST-only（无 MCP 工具、无 UI 页，扩展余地保留）。
 
-## 3. MCP 工具（8 个，wire 冻结——additive 键是明示授权的扩展面；已记录的破例见 [docs/frozen-contracts.md](frozen-contracts.zh-CN.md)）
+## 3. MCP 工具（10 个，wire 冻结——新工具与 additive 键是明示授权的扩展面；已记录的破例见 [docs/frozen-contracts.md](frozen-contracts.zh-CN.md)）
 
 | 工具 | 签名 | 概要 |
 |---|---|---|
@@ -419,6 +419,8 @@ EXISTS (SELECT 1 FROM handoffs h
 | `mem_edit` | `(id, body?, title?, tags?, confidence?)` | 门禁编辑提案（批准前目标不动） |
 | `mem_deprecate` | `(id, reason)` | 门禁弃用提案 |
 | `mem_feedback` | `(memory_id, signal, query?)` | 检索反馈信号 |
+| `skill_list` | `(limit?, scope?)` | active procedural 记忆投影的 skill 目录 |
+| `skill_read` | `(name)` | 读 skill 的 SKILL.md 全文——与 `gen --target skill-md` 产物逐字节同源 |
 
 工具语义：
 
@@ -430,6 +432,8 @@ EXISTS (SELECT 1 FROM handoffs h
 - `mem_source(id)`——聚合回溯：`lt:t:` 指针的 T0 原文 + 记忆指针族五前缀按 id 回表——status ∈ exact / changed（+note）/ missing；未命中 → null。purged 指针解析为 `status=purged` 并附说明 note（§1.4）。
 - `mem_edit(id, body?/title?/tags?/confidence?)`——门禁编辑提案：至少一项内容字段，未传字段继承目标现值；返回创建的提案行（status=pending、`sources` 携 `lt:edit:<目标id>`）。
 - `mem_deprecate(id, reason)`——门禁弃用提案：`reason` 必填，即评审人读到的提案文本；批准后目标置 conflict（退出检索但可溯源）；提案行经 `lt:deprecate:<目标id>` 回链目标。
+- `skill_list(limit?, scope?)`——M92 库内直读 skill 通道的目录面：active procedural 记忆投影为 skill（与 `lingtai gen --target skill-md` 落盘同一内容源——库内改即生效，无须重跑）。返回包络 `{skills: [{name (lingtai-<id>), description, title, scope, modified_at}]}`；name+description 是 agentskills.io 的路由触发对。`limit` 缺省 50、钳 [1,200]（gen LIST_LIMIT 契约对齐）；scope 钳制同 mem_search（非超管强制本人 personal 库）。
+- `skill_read(name)`——同通道的直读面：接受 `lingtai-<id>`（skill_list 返回形态）或裸记忆 id；返回 `{name, description, content}`，`content` 与 gen 落盘的 SKILL.md **逐字节同源**（渲染器单源于 lingtai-mcp）。id 非 active procedural 记忆（pending/archived/conflict、TTL 过期、未知——不区分，不泄漏在场性）→ null；非超管会话跨库行 → `invalid_params`。
 - `mem_feedback(memory_id, signal, query?)`——检索反馈信号：`signal` 二元 `"adopted"`（用到/采信）/ `"rejected"`（无用/有误）；`query` 尽量携带原查询（供检索质量分析）。与 `POST /api/feedback` 同一 additive 路径（§1.3）；direct 形态下对 personal 目标带 owner 自查门。返回 `"ok"`——mem_capture 同款极简回执。
 
 **双传输**：stdio（`lingtai local` → 进程内直调 core）与 http（REST 后端 → 被 REST 全部治理语义覆盖）是同一工具面的两种传输形态；指针解析原语单点在 core `tpointer`。local 网关形态的工具层无身份（治理由 REST ACL 承担）。
@@ -438,7 +442,7 @@ EXISTS (SELECT 1 FROM handoffs h
 
 - `mem_search` / `mem_add` 经 `resolve_scope` 单点：缺省 scope 回填 `personal:<sub>`；显式越界 → 工具错 `invalid_params`（「身份钳制」提示），绝不静默改写；`personal:<sub>*` 尾星是查询面语法，存储面拒绝字面星；
 - `mem_capture` 的 owner 强制为会话主体（覆盖配置 owner；payload 中的外来 owner 字段仍被天然忽略）；
-- `mem_get` / `mem_source` / `mem_edit` / `mem_deprecate` / `mem_feedback` 走行级门——目标/持有行不在本人库 → 同款 `invalid_params`；
+- `mem_get` / `mem_source` / `mem_edit` / `mem_deprecate` / `mem_feedback` / `skill_read` 走行级门——目标/持有行不在本人库 → 同款 `invalid_params`；
 - team/project 共享 scope 对非超管一并拒绝——共享库读写走 REST 面（reader/writer 门）；MCP 面的 team ACL 已递延；
 - 超管/无鉴权会话保持自由、零漂移，且**工具 wire（名称/参数形状）零改动**。
 
@@ -499,7 +503,7 @@ POST 动作路由（17）：`edit` / `status` / `rollback`（逐记忆）、`acl
 | `save <TEXT>` | 写入记忆（始终 pending 待审；`--type` / `--title` / `--scope` / `--tags`；成功时末行打印 ULID） |
 | `search <QUERY>` | 检索（`--type` / `--scope` / `--limit` 缺省 20 / `--csv` / `--json`；默认表格输出含 id 列） |
 | `get <ID>` | 按 ULID 读单条记忆，打印 JSON；未命中退出码 1 |
-| `index` | 打印 scope 索引视图（MEMORY.md 列表文本；`--scope` 缺省 `personal:default`、`--max-lines` 缺省 200） |
+| `index` | 打印 scope 索引视图（MEMORY.md 列表文本；`--scope` 缺省 `personal:default`、`--max-lines` 缺省 200）；M92 增 `--skills`——skill 目录面，每条 active procedural 记忆一行 `lingtai-<id>：description`（hooks 会话注入源） |
 | `export` | Markdown 逃生舱：直连数据目录导出、不走 REST（sqlite 专属；`--with-transcripts`、`--owner <u>`——见下 export 段） |
 | `gen` | 生成物：`--target agents-md \| claude-md \| cursor-rules \| skill-md \| finetune-data` 必填；`--out` 覆盖各 target 缺省路径；`--project` / `--machine` / `--agent` 注入路由——明细见下 gen 段 |
 | `config` | 客户端配置管理：`init` 建骨架 / `show` 查看 / `set <KEY> <VALUE>`（auth_token 展示尾 4 位脱敏） |

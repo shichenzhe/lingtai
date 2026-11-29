@@ -13,7 +13,7 @@
    - **已知损失**：全链串联视角（真 serve + 调度器 + stub LLM 的 bash 端到端，如 /review 观测 e2e、管理面 UI）不在日常验证面——需要时复跑归档脚本。
    - 历史修订明细与裁定号：`.superpowers/sdd/<plan>/progress.md`。
 2. **`config.example.toml` 零生效键**：只许注释（`example_config_effective_keys_frozen` 测试锁定）；sed 目标串 `8420` / `./data` / `interval_secs = 300` 不可触碰。
-3. **MCP wire 稳定**：工具签名与参数形状不变；新能力走 REST-only 可选参数（explain、since/until 即此形态）或 additive 键。既有授权扩展面：第五件工具 `mem_source(id)` 与 `mem_get` 的 additive `sources_readable` 键；`mem_search` 返回为对象包络 `{hits, graph_hits?}`（已记档的破例——工具名、参数名、hits 条目形状不动；数组顶层无法 additive 挂键，旧索引式消费者按 `.hits` 适配）。
+3. **MCP wire 稳定**：工具签名与参数形状不变；新能力走新工具、REST-only 可选参数（explain、since/until 即此形态）或 additive 键。既有授权扩展面：第五件工具 `mem_source(id)` 与 `mem_get` 的 additive `sources_readable` 键；第九/十件工具 `skill_list(limit?, scope?)` / `skill_read(name)`（M92，R-M92-2——库内直读 skill 通道；渲染器单源于 lingtai-mcp，与 gen skill-md 落盘逐字节同源）；`mem_search` 返回为对象包络 `{hits, graph_hits?}`（已记档的破例——工具名、参数名、hits 条目形状不动；数组顶层无法 additive 挂键，旧索引式消费者按 `.hits` 适配）。
 4. **基线行为契约**（accept-m1 锁定）：工具语义、save 返回 ULID（stdout 末行）、审核缺省 pending 等。
 5. **兼容铁则**：单 token / 无鉴权 + 缺省配置 = 既有行为**零漂移**；全部既有测试与验收脚本不改照绿是每批门槛。
 6. `/api/stats` dream 段恒五键（accept-m7 冻结断言）。

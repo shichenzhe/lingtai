@@ -65,9 +65,11 @@ fn main() -> anyhow::Result<()> {
             cli.config.as_deref(),
         )?,
         Command::Get { id } => cli::commands::memories::get::execute(id, cli.config.as_deref())?,
-        Command::Index { scope, max_lines } => {
-            cli::commands::index::execute(scope, max_lines, cli.config.as_deref())?
-        }
+        Command::Index {
+            scope,
+            max_lines,
+            skills,
+        } => cli::commands::index::execute(scope, max_lines, skills, cli.config.as_deref())?,
         Command::Export {
             out,
             data_dir,

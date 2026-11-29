@@ -107,7 +107,9 @@ fn skill_name_to_id(name: &str) -> Result<String, ErrorData> {
     if id.is_empty()
         || id.contains(['/', '\\'])
         || id.contains("..")
-        || !id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
     {
         return Err(ErrorData::invalid_params(
             format!("非法 skill name（不能解析为记忆 id）: {name:?}"),
@@ -125,6 +127,17 @@ fn skill_row_expired(m: &MemoryDto) -> bool {
         .as_deref()
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .is_some_and(|t| t.with_timezone(&chrono::Utc) <= chrono::Utc::now())
+}
+
+/// （M92）skill 目录行渲染（hooks 会话注入用）：每条 active procedural
+/// 一行 `lingtai-<id>：<description>`——name+description 与 SKILL.md
+/// frontmatter 同源（路由触发对）；空集 → 空串。末行不带换行（沿 index
+/// 视图原文契约，注入方自行定界）。
+pub fn render_skill_catalog(mems: &[MemoryDto]) -> String {
+    mems.iter()
+        .map(|m| format!("lingtai-{}：{}", m.id, skill_description(m)))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 // ---- M47 T3（spec 2026-11-24 实体图谱）：mem_search 的 graph_hits 块 ----
@@ -602,11 +615,7 @@ pub trait MemoryBackend: Send + Sync {
     /// 透传存储层。direct 面走 core `list_memories_ranged`（serve REST
     /// 列表同口径），rest 面中继既有 `GET /api/memories?type=procedural
     /// &status=active`（零新 REST 面）。
-    async fn list_skills(
-        &self,
-        scope: Option<&str>,
-        limit: u32,
-    ) -> anyhow::Result<Vec<MemoryDto>>;
+    async fn list_skills(&self, scope: Option<&str>, limit: u32) -> anyhow::Result<Vec<MemoryDto>>;
     async fn add(&self, req: AddMemoryRequest) -> anyhow::Result<MemoryDto>;
     async fn capture(&self, ev: CaptureEvent) -> anyhow::Result<()>;
     /// （M76 D 分面，R-M76-5）身份感知 capture：`owner` 为工具层身份
@@ -1319,9 +1328,7 @@ impl MemServer {
         }
         let m = match got {
             Some(m)
-                if m.type_ == "procedural"
-                    && m.status == "active"
-                    && !skill_row_expired(&m) =>
+                if m.type_ == "procedural" && m.status == "active" && !skill_row_expired(&m) =>
             {
                 m
             }
@@ -2562,6 +2569,7 @@ mod m78_operator_gate_tests {
 
 /// M92：skill 面身份钳制 + TTL 镜像语义（M76 A/B 分面同款口径在
 /// skill_list/skill_read 两新工具上的接线锁）。
+#[cfg(test)]
 mod m92_skill_clamp_tests {
     use super::*;
     use crate::direct::DirectBackend;
@@ -2589,12 +2597,7 @@ mod m92_skill_clamp_tests {
 
     /// 底账直造 active procedural 行（种子不经被测工具面——被测对象是
     /// 工具层钳制与投影，种子走 `lt.add` 单一路径；m76 同款口径）。
-    async fn seed_proc(
-        lt: &Lingtai,
-        scope: &str,
-        body: &str,
-        expires_at: Option<&str>,
-    ) -> Memory {
+    async fn seed_proc(lt: &Lingtai, scope: &str, body: &str, expires_at: Option<&str>) -> Memory {
         lt.add(NewMemory {
             type_: MemoryType::Procedural,
             scope: scope.to_string(),
@@ -2647,11 +2650,13 @@ mod m92_skill_clamp_tests {
 
         let bob = id("bob", false);
         assert_clamped(
-            srv.skill_list(list_params(Some("team:eng")), bob.clone()).await,
+            srv.skill_list(list_params(Some("team:eng")), bob.clone())
+                .await,
             "team scope",
         );
         assert_clamped(
-            srv.skill_list(list_params(Some("personal:alice")), bob.clone()).await,
+            srv.skill_list(list_params(Some("personal:alice")), bob.clone())
+                .await,
             "他人 personal scope",
         );
         // 缺省 → 回填 personal:bob：目录恰 bob 本人一行（default_scope
@@ -2671,7 +2676,8 @@ mod m92_skill_clamp_tests {
         let bob_row = seed_proc(&lt, "personal:bob", "bob 的部署流程正文样例。", None).await;
 
         assert_clamped(
-            srv.skill_read(read_params(&alice_row.id), id("bob", false)).await,
+            srv.skill_read(read_params(&alice_row.id), id("bob", false))
+                .await,
             "跨库持有行",
         );
         let ok = srv
@@ -2685,7 +2691,8 @@ mod m92_skill_clamp_tests {
             .expect("本人行可读");
         assert_eq!(ok.name, format!("lingtai-{}", bob_row.id));
         assert!(
-            ok.content.starts_with(&format!("---\nname: lingtai-{}", bob_row.id)),
+            ok.content
+                .starts_with(&format!("---\nname: lingtai-{}", bob_row.id)),
             "content 是 SKILL.md 全文"
         );
     }
@@ -2702,7 +2709,57 @@ mod m92_skill_clamp_tests {
             Some("2020-01-01T00:00:00Z"),
         )
         .await;
-        let got = srv.skill_read(read_params(&exp.id), id("default", true)).await.unwrap().0;
+        let got = srv
+            .skill_read(read_params(&exp.id), id("default", true))
+            .await
+            .unwrap()
+            .0;
         assert!(got.is_none(), "过期行不是可用 skill → null");
+    }
+}
+
+/// M92：skill 目录行渲染（hooks 会话注入的目录面——与 SKILL.md
+/// frontmatter 同源的 name+description 对，每行一条）。
+#[cfg(test)]
+mod m92_skill_catalog_tests {
+    use super::*;
+
+    fn dto(id: &str, title: Option<&str>, body: &str) -> MemoryDto {
+        MemoryDto {
+            id: id.into(),
+            type_: "procedural".into(),
+            scope: "personal:default".into(),
+            title: title.map(String::from),
+            body: body.into(),
+            confidence: 0.8,
+            status: "active".into(),
+            tags: vec![],
+            sources: vec![],
+            modified_at: "2026-11-29T00:00:00Z".into(),
+            expires_at: None,
+        }
+    }
+
+    #[test]
+    fn skill_catalog_lines_are_name_description_pairs() {
+        let cat = render_skill_catalog(&[
+            dto("01a", Some("发布流程"), "发布前跑 export 校验"),
+            dto("01b", None, "部署前先备份再迁移数据"),
+        ]);
+        let lines: Vec<&str> = cat.lines().collect();
+        assert_eq!(lines.len(), 2, "每条 skill 一行：{cat:?}");
+        assert!(
+            lines[0].starts_with("lingtai-01a："),
+            "行首是 skill name：{lines:?}"
+        );
+        assert!(lines[0].contains("发布流程"), "title 优先为 description 源");
+        assert!(lines[1].starts_with("lingtai-01b："));
+        assert!(lines[1].contains("部署前先备份"), "body 首行兜底");
+        assert!(!cat.ends_with('\n'), "末行不带换行（index 原文契约同款）");
+    }
+
+    #[test]
+    fn skill_catalog_empty_is_empty_string() {
+        assert_eq!(render_skill_catalog(&[]), "");
     }
 }

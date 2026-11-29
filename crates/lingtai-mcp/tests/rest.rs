@@ -1691,10 +1691,10 @@ async fn rest_backend_list_skills_forwards_with_scope() {
         .and(query_param("status", "active"))
         .and(query_param("scope", "personal:default"))
         .and(query_param("limit", "2"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!([skill_dto_json("01A"), skill_dto_json("01B")])),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            skill_dto_json("01A"),
+            skill_dto_json("01B")
+        ])))
         .expect(1)
         .mount(&server)
         .await;
@@ -1718,7 +1718,9 @@ async fn rest_backend_list_skills_forwards_without_scope() {
         .and(query_param("type", "procedural"))
         .and(query_param("status", "active"))
         .and(query_param("limit", "50"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([skill_dto_json("01C")])))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([skill_dto_json("01C")])),
+        )
         .expect(1)
         .mount(&server)
         .await;

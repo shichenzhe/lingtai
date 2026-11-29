@@ -40,10 +40,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-// M92：skill 渲染三件自 lingtai-mcp 迁入（gen 落盘与 skill_read
-// 运行时直读两通道逐字节同源的单点）；skill_headline 以 headline
-// 别名导入——display_title 等既有调用点零改动。
-use lingtai_mcp::{MemoryDto, render_skill_md, skill_description, skill_headline as headline};
+// M92：skill 渲染三件（skill_headline/skill_description/render_skill_md）
+// 自本文件迁 lingtai-mcp（gen 落盘与 skill_read 运行时直读两通道逐字节
+// 同源的单点）——gen 面仅消费 render_skill_md，其余两件经其内部调用。
+use lingtai_mcp::{MemoryDto, render_skill_md};
 
 use crate::cli::args::GenTarget;
 use crate::config::settings::resolve_client;

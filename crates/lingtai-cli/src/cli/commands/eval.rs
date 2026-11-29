@@ -356,8 +356,7 @@ pub fn execute(
                 .and_then(|c| c.with_timeout_secs(300))
                 .context("构造 QA-judge chat 客户端（宽上下文 300s 超时）失败")?
         } else {
-            lingtai_core::llm::ChatClient::new(&cfg)
-                .context("构造 QA-judge chat 客户端失败")?
+            lingtai_core::llm::ChatClient::new(&cfg).context("构造 QA-judge chat 客户端失败")?
         };
         Some(QaChat {
             client,

@@ -2501,8 +2501,7 @@ async fn direct_propose_edit_owner_gate_and_provenance() {
     let ms = MemServer::new(b.clone(), "personal:op");
     let (srv_tx, cli_tx) = tokio::io::duplex(4096);
     let srv = tokio::spawn(async move {
-        ms.serve(srv_tx).await?.waiting().await?;
-        anyhow::Ok(())
+        ms.serve(srv_tx).await.unwrap().waiting().await.unwrap();
     });
     let client = ().serve(cli_tx).await.unwrap();
     let got = client
@@ -2701,35 +2700,61 @@ async fn list_skills_active_procedural_only() {
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::with_defaults(lt.clone());
 
-    let mk = |type_: MemoryType, status: MemoryStatus, expires_at: Option<&str>, body: &str| NewMemory {
-        type_,
-        scope: "personal:default".into(),
-        title: None,
-        body: body.into(),
-        confidence: 0.8,
-        status,
-        tags: vec![],
-        sources: vec![],
-        expires_at: expires_at.map(String::from),
-    };
+    let mk =
+        |type_: MemoryType, status: MemoryStatus, expires_at: Option<&str>, body: &str| NewMemory {
+            type_,
+            scope: "personal:default".into(),
+            title: None,
+            body: body.into(),
+            confidence: 0.8,
+            status,
+            tags: vec![],
+            sources: vec![],
+            expires_at: expires_at.map(String::from),
+        };
     let proc_a = lt
-        .add(mk(MemoryType::Procedural, MemoryStatus::Active, None, "发布前跑 export 校验流程"))
+        .add(mk(
+            MemoryType::Procedural,
+            MemoryStatus::Active,
+            None,
+            "发布前跑 export 校验流程",
+        ))
         .await
         .unwrap();
     let sem = lt
-        .add(mk(MemoryType::Semantic, MemoryStatus::Active, None, "语义记忆不应出现在 skill 目录"))
+        .add(mk(
+            MemoryType::Semantic,
+            MemoryStatus::Active,
+            None,
+            "语义记忆不应出现在 skill 目录",
+        ))
         .await
         .unwrap();
     let pending = lt
-        .add(mk(MemoryType::Procedural, MemoryStatus::Pending, None, "待审 procedural 不应出现"))
+        .add(mk(
+            MemoryType::Procedural,
+            MemoryStatus::Pending,
+            None,
+            "待审 procedural 不应出现",
+        ))
         .await
         .unwrap();
     let expired = lt
-        .add(mk(MemoryType::Procedural, MemoryStatus::Active, Some("2020-01-01T00:00:00Z"), "过期 procedural 不应出现"))
+        .add(mk(
+            MemoryType::Procedural,
+            MemoryStatus::Active,
+            Some("2020-01-01T00:00:00Z"),
+            "过期 procedural 不应出现",
+        ))
         .await
         .unwrap();
     let proc_b = lt
-        .add(mk(MemoryType::Procedural, MemoryStatus::Active, None, "会话收尾提交 transcripts"))
+        .add(mk(
+            MemoryType::Procedural,
+            MemoryStatus::Active,
+            None,
+            "会话收尾提交 transcripts",
+        ))
         .await
         .unwrap();
 
@@ -2780,7 +2805,11 @@ async fn list_skills_limit_and_scope_filter() {
     );
 
     let all = b.list_skills(None, 50).await.unwrap();
-    assert_eq!(all.len(), 4, "无 scope 过滤 = 全库 active procedural（自由路径）");
+    assert_eq!(
+        all.len(),
+        4,
+        "无 scope 过滤 = 全库 active procedural（自由路径）"
+    );
 }
 
 // ---- M92：skill_list / skill_read 工具面（in-process duplex wire）----
@@ -2892,7 +2921,8 @@ async fn skill_list_and_read_wire_projection() {
     assert_eq!(v["content"], render_skill_md(&dto), "与 gen 落盘逐字节同源");
 
     // 裸 id 同效（两种引用形态不分裂）
-    let (is_err, text2) = wire_text(&client, "skill_read", serde_json::json!({"name": proc.id})).await;
+    let (is_err, text2) =
+        wire_text(&client, "skill_read", serde_json::json!({"name": proc.id})).await;
     assert!(!is_err);
     let v2: serde_json::Value = serde_json::from_str(&text2).unwrap();
     assert_eq!(v2["content"], render_skill_md(&dto));
@@ -2900,11 +2930,21 @@ async fn skill_list_and_read_wire_projection() {
     // null 路径：semantic → null（非 procedural 不是 skill）；未知 id → null
     let (_, t_sem) = wire_text(&client, "skill_read", serde_json::json!({"name": sem.id})).await;
     assert_eq!(t_sem.trim(), "null", "semantic 非 skill → null");
-    let (_, t_unk) = wire_text(&client, "skill_read", serde_json::json!({"name": "01unknown"})).await;
+    let (_, t_unk) = wire_text(
+        &client,
+        "skill_read",
+        serde_json::json!({"name": "01unknown"}),
+    )
+    .await;
     assert_eq!(t_unk.trim(), "null", "不在场 → null");
 
     // 非法 name（路径穿越/非法域）→ invalid_params 错误
-    let (is_err, _) = wire_text(&client, "skill_read", serde_json::json!({"name": "../etc/passwd"})).await;
+    let (is_err, _) = wire_text(
+        &client,
+        "skill_read",
+        serde_json::json!({"name": "../etc/passwd"}),
+    )
+    .await;
     assert!(is_err, "路径穿越须拒");
 
     client.cancel().await.unwrap();
@@ -2946,7 +2986,11 @@ async fn skill_list_limit_clamp() {
 
     let (_, text) = wire_text(&client, "skill_list", serde_json::json!({"limit": 0})).await;
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(v["skills"].as_array().unwrap().len(), 1, "limit=0 钳到下界 1");
+    assert_eq!(
+        v["skills"].as_array().unwrap().len(),
+        1,
+        "limit=0 钳到下界 1"
+    );
 
     let (_, text) = wire_text(&client, "skill_list", serde_json::json!({"limit": 999})).await;
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();

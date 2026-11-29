@@ -105,6 +105,7 @@ Compiles active procedural memories into agentskills.io-compatible `lingtai-<id>
 - **Two landing forms**: project-level — the default `--out` lands in the project's `./.claude/skills`; user-level — `--out ~/.claude/skills` (a personal skill pool across projects).
 - **Snapshot semantics**: the tree is a snapshot of the current active set — rerun gen to re-sync after memory changes/deletions.
 - **Exposure note**: with `--scope` omitted the pull spans all scopes — personal memories landing in a project directory are exposed once `.claude/skills` enters git, so self-limit via `--scope` (the project-level form suits `team:`/`project:` scope memories; the user-level form suits personal ones).
+- **Runtime read channel (M92)**: the no-landing mirror face — MCP tools `skill_list` (catalog) and `skill_read` (full text, `content` byte-identical to the written tree — renderer single-sourced in lingtai-mcp); store edits take effect immediately with no gen re-run. Suits multi-machine / distribution-free setups and clients without native local-skill loading. Session-start injection is borne by the hooks: `session-start.sh` appends a skill-catalog block after the memory index (`lingtai index --skills`, capped at 30 lines); agents pick by description and fetch via `skill_read`.
 
 Full form and boundaries in [api.md](api.md) §5.
 

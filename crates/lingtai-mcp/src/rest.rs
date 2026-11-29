@@ -568,7 +568,10 @@ impl MemoryBackend for RestBackend {
     /// status/exclude_expired 由端点缺省承担），本面纯转发。scope 仅
     /// Some 时入 query（None = 自由路径全库，不带段）。
     async fn list_skills(&self, scope: Option<&str>, limit: u32) -> Result<Vec<MemoryDto>> {
-        let mut url = self.base.join("/api/memories").context("join /api/memories")?;
+        let mut url = self
+            .base
+            .join("/api/memories")
+            .context("join /api/memories")?;
         url.query_pairs_mut()
             .append_pair("type", "procedural")
             .append_pair("status", "active")
