@@ -402,6 +402,75 @@ async fn rest_mem_source_missing_and_endpoint_404_carry_distinct_notes() {
     }
 }
 
+/// M83（R-M83-6）purged DTO 双分支（trace_pointer 的 `("purged", _)` 匹配
+/// 臂）：①服务端回 `{"status":"purged","purged_at":...}` → 占位 note 含该
+/// 清理时刻；②purged_at 缺席的 purged DTO（服务端契约必带——缺席仍给
+/// 占位不炸聚合）→ 回退 "unknown" 时刻。两分支均 status=purged、无原文。
+#[tokio::test]
+async fn rest_mem_source_purged_dto_carries_time_and_unknown_fallback() {
+    let server = MockServer::start().await;
+    let gone = "lt:t:mac-1:s-1:aaaabbbbccccdddd";
+    let bare = "lt:t:mac-2:2026-11-01:01JDPURGEDPURGED0000P";
+    Mock::given(method("GET"))
+        .and(path("/api/memories/m-p83"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(mem_json(
+            "m-p83",
+            "personal:default",
+            &[gone, bare],
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let purged_at = "2026-01-01T00:00:00Z";
+    let mut with_at = transcript_json("purged", None, None);
+    with_at["purged_at"] = serde_json::json!(purged_at);
+    Mock::given(method("GET"))
+        .and(path(format!("/api/transcripts/{}", enc(gone))))
+        .and(query_param("owner", "default"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(with_at))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // purged_at 缺席的 purged DTO：回退 "unknown"（解码漂移不成立——
+    // 占位而非 Infra 炸聚合）
+    Mock::given(method("GET"))
+        .and(path(format!("/api/transcripts/{}", enc(bare))))
+        .and(query_param("owner", "default"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(transcript_json("purged", None, None)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let r = b.source("m-p83").await.unwrap().expect("记忆在场");
+    assert_eq!(r.sources.len(), 2);
+    for e in &r.sources {
+        assert_eq!(e.status, "purged", "tombstone 占位: {}", e.pointer);
+        assert!(e.content.is_none(), "占位不携带原文: {}", e.pointer);
+    }
+    let v = serde_json::to_value(&r).unwrap();
+    let note_at = v["sources"][0]["note"].as_str().unwrap();
+    assert!(
+        note_at.contains("已过保留期") && note_at.contains(purged_at),
+        "purged_at 在场：note 含保留期语义与清理时刻: {note_at}"
+    );
+    let note_bare = v["sources"][1]["note"].as_str().unwrap();
+    assert!(
+        note_bare.contains("已过保留期") && note_bare.contains("unknown"),
+        "purged_at 缺席：回退 unknown 时刻（不炸聚合）: {note_bare}"
+    );
+    assert_ne!(note_at, note_bare, "两分支文案须可区分");
+    for e in v["sources"].as_array().unwrap() {
+        assert!(e.get("content").is_none(), "purged 的 content 键缺席");
+    }
+    server.verify().await;
+}
+
 /// team scope（R-M31-5）：无 personal owner 可定位会话行——不出回溯 HTTP，
 /// 指针标 missing + 说明文案。
 #[tokio::test]

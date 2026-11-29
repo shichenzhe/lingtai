@@ -671,6 +671,82 @@ async fn direct_mem_source_truncates_long_content() {
     assert_eq!(r.sources[0].truncated, Some(true), "超界必须标 truncated");
 }
 
+// ---- M83-b（M93 T9）：mem_source purged 占位（tombstone 行双分支行为测） ----
+
+/// 测试夹具：直改 transcripts.at（core M83 用例同款手法——存储层墙钟
+/// 不可注入，经直 SQL 写目标时刻；Z 纳秒归一形态与生产同形，与 core
+/// sqlite.rs 的 set_transcript_at 同源语义、独立连接写入）。
+fn set_transcript_at(data_dir: &Path, id: &str, at: &str) {
+    let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();
+    conn.execute(
+        "UPDATE transcripts SET at = ?1 WHERE id = ?2",
+        rusqlite::params![at, id],
+    )
+    .unwrap();
+}
+
+/// M83（R-M83-6）tombstone 占位：mem_capture 落 transcript（at 设远过去，
+/// 手法照 M83 core 用例）→ `purge_expired_transcripts` 触发清理 →
+/// mem_source 两代指针双分支（旧格式行 id 回表 Exact 分支 + 新格式哈希
+/// 不等 Changed 分支——清后内容空、哈希必不等）均回 status=purged 占位：
+/// note 含「已过保留期」与清理时刻、无原文内容（指针链不断——与
+/// missing 的行不在库语义分层）。
+#[tokio::test]
+async fn mem_source_direct_returns_purged_placeholder() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend::with_defaults(lt.clone());
+    let content = "远过去的会话原文：部署脚本讨论。";
+    let row = row_of(&b, "mac-p", "s-p", content).await;
+    let date = row.at.split('T').next().unwrap();
+    // 两代指针（清理前构造：date 取原始 at、哈希取原文哈希——清后必不等）
+    let legacy = format!("lt:t:mac-p:{date}:{}", row.id);
+    let stale = format!("lt:t:mac-p:s-p:{}", content_hash16(content));
+    let m = memory_with_sources(&b, "personal:default", vec![legacy.clone(), stale.clone()]).await;
+
+    // 触发清理（M83 core 用例手法）：水位供体行 2ms 后造（ULID 时序递增）
+    // 盖过目标行 → 目标行不在 dream 水位豁免面；供体 at 未到期不被清。
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let donor = row_of(&b, "mac-w", "s-w", "水位供体行（未到期）").await;
+    lt.store
+        .set_dream_state("enc:o:default", &donor.id)
+        .await
+        .unwrap();
+    // at 设远过去（now-40d < now-30d cutoff）→ 过保留期
+    set_transcript_at(dir.path(), &row.id, "2026-10-19T00:00:00.000000000Z");
+    let now = "2026-11-28T12:00:00.000000000Z";
+    let n = lt
+        .store
+        .purge_expired_transcripts(30, 100, now)
+        .await
+        .unwrap();
+    assert_eq!(n, 1, "恰清目标行（供体未到期）——purge 真触发");
+    // 行级证据：tombstone 在场（content 清空 + purged_at 落清理时刻）
+    let purged_row = lt.store.get_transcript(&row.id).await.unwrap().unwrap();
+    assert_eq!(purged_row.content, "");
+    assert_eq!(purged_row.purged_at.as_deref(), Some(now));
+
+    let r = b.source(&m.id).await.unwrap().expect("记忆在场");
+    assert_eq!(r.sources.len(), 2);
+    for e in &r.sources {
+        assert_eq!(e.status, "purged", "tombstone 行占位: {}", e.pointer);
+        assert!(e.content.is_none(), "占位不携带原文: {}", e.pointer);
+    }
+    assert_eq!(r.sources[0].pointer, legacy, "旧格式走 Exact 分支");
+    assert_eq!(r.sources[1].pointer, stale, "新格式走 Changed 分支");
+    let v = serde_json::to_value(&r).unwrap();
+    for e in v["sources"].as_array().unwrap() {
+        let note = e["note"].as_str().unwrap();
+        assert!(note.contains("已过保留期"), "note 含保留期语义: {note}");
+        assert!(note.contains(now), "note 含清理时刻: {note}");
+        assert!(
+            !note.contains("部署脚本"),
+            "原文内容不得进占位 note: {note}"
+        );
+        assert!(e.get("content").is_none(), "wire 无 content 键");
+    }
+}
+
 // ---- M34（R-M34-1..4）：mem_source 扩 lt:e: 簇指针（T2→T1 下钻） ----
 
 /// 一条 personal:default 的 active episodic 原件（升格簇成员形态）。
