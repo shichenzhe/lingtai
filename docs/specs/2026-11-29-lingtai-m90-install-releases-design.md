@@ -89,9 +89,9 @@
 - 校验：`Get-FileHash -Algorithm SHA256`。
 - 流程与输出对齐 install.sh（探测 → 下载 → 校验 → 解压 → 安装 → PATH → `lingtai --version` 验证 → next steps）。
 
-## 6. 代码改动（唯一代码面）
+## 6. 代码改动：零（验证既有面）
 
-`crates/lingtai-cli/src/main.rs`：clap `#[command(...)]` 加 `version`（自动取 `CARGO_PKG_VERSION`，源头即 workspace version）。装完验证、CI 冒烟、`doctor` 输出共享此面。既有测试若有断言 help/子命令面需跟进（`--version` 是 additive，预期零漂移）。
+设计期探查误判（grep pattern 带括号漏命中）已修正：`--version` **已存在**——`crates/lingtai-cli/src/cli/args.rs:10` 的 `#[command(name = "lingtai", version, ...)]`，输出格式 `lingtai 0.1.0`（clap `{name} {version}`）。版本链三源一线：git tag ↔ `[workspace.package] version`（`lingtai-cli` 经 `version.workspace = true` 继承）↔ 二进制 `--version` 输出。M90 不改任何 Rust 代码——安装验证与 CI 冒烟直接消费既有面（解析 `--version` 输出第二字段比对）。
 
 ## 7. 文档滚动（双语对）
 
@@ -103,7 +103,7 @@
 - **install.sh 本地全流程测**：`python3 -m http.server` 模拟 release 布局（假 tar.gz + checksums.txt），`LINGTAI_DOWNLOAD_BASE=http://127.0.0.1:PORT LINGTAI_VERSION=v0.1.0 bash install.sh --install-dir <tmp>`——真下载、真校验、真安装、真验证；另测 checksums 篡改负例（期望中止）。shellcheck 过一遍。
 - **workflow_dispatch dry-run**：5 target 矩阵 + 冒烟全绿 = 管线验收。
 - **install.ps1**：本机无 PowerShell 无法本地测——首次发布前在 Windows runner 手动验收（已知边界，见 §9）。
-- **`--version` 代码改动**：走常规 cargo 测试面（若有 CLI 断言测试跟进）。
+- **`--version`**：零代码改动（§6），计划内只做输出格式断言（`lingtai 0.1.0`）。
 - **终验**：真打 `v0.1.0` tag → Release 出现 6 资产（5 产物 + checksums）→ 本机 `curl | sh` 装出 `lingtai --version` = 0.1.0。
 
 ## 9. 已知边界
