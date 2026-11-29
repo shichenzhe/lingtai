@@ -48,17 +48,19 @@ This is the overview — full capability, interface, and configuration reference
 
 ## Eval results (public benchmarks)
 
-LoCoMo and LongMemEval (retrieval = hybrid BM25 + vector on local bge-m3-mlx-8bit; QA judge = local Qwen3.6-35B strict 0/1; top-5 QA context; datasets user-supplied, never bundled):
+Models (all local): embedding `bge-m3-mlx-8bit`; reranker `bge-reranker-v2-m3` (enabled only on the "hybrid + rerank" row); QA generation and judging `Qwen3.6-35B-A3B-4bit` (strict 0/1). Top-5 QA context; datasets LoCoMo and LongMemEval oracle, user-supplied.
 
-| Dataset | Retrieval R@5 / R@20 / MRR | QA (strict 0/1) |
-|---|---|---|
-| LoCoMo | 0.5193 / 0.7172 / 0.4287 | **0.4225** |
-| LongMemEval oracle | 0.4981 / 0.7186 / 0.5154 | **0.4262** |
+| Retrieval form | LoCoMo R@5/R@20/MRR | LoCoMo QA | LongMemEval R@5/R@20/MRR | LongMemEval QA |
+|---|---|---|---|---|
+| Pure BM25 (keyword only) | 0.3579 / 0.4891 / 0.2964 | 0.2806 | 0.3965 / 0.5613 / 0.3900 | 0.3429 |
+| Hybrid (BM25 + vector, RRF) | 0.5193 / 0.7172 / 0.4287 | 0.4225 | 0.4981 / 0.7186 / 0.5154 | 0.4262 |
+| Hybrid + rerank | **0.6826** / 0.7172 / **0.6409** | **0.5266** | **0.5513** / 0.7186 / **0.5231** | **0.4452** |
 
-- **Cross-system comparability**: the QA judge here is strict 0/1 (memory-benchmarks of the Mem0 kind score numeric ≥0.5 as correct) — the two methodologies' numbers must not be compared directly. The context window is top-5 (widening measured as a negative gain).
-- **Ceiling, disclosed honestly**: under bge-m3, r@20 ≈ 0.716–0.719 — cross-confirmed on three independent corpora (gold misses the top-100 on both roads), capping public-benchmark QA accuracy.
-- **Embedding selection, final**: two A/B rounds across the Qwen3-Embedding family (0.6B loses 6-7pp on both recall slots; 8B at full strength a wash) — bge-m3 stays the default; the remaining path to lift the ceiling is a domain-tuned embedder.
-- Full readings (six-category stratifications, every selection arm, the graph-road A/B) → **docs/testing.md**.
+- The vector road (BM25 → hybrid) adds ~23pp of R@20 recall on both corpora; rerank gains are asymmetric — LoCoMo (multi-hop heavy) MRR +49.5%, QA +10.4pp; LongMemEval (multi-session/temporal heavy) MRR +1.5%, QA +1.9pp. Rerank reorders within the window only — the recall union (R@20) is unchanged by construction.
+- **Graph augmentation (graph_hits)**: the entity graph attaches as an independent context block (outside ranking). Own-corpus A/B (218 questions; entity library 2978 entities / 2695 relations): QA 0.5275 → 0.5596 (+3.2pp), covering 96.3% of queries — a single run, weakly significant. Contrast: putting the graph into ranking (a third RRF road) once measured MRR -19.4% and was removed — the graph pays off outside ranking.
+- **Cross-system comparability**: the QA judge here is strict 0/1 (Mem0-style benchmarks count numeric ≥0.5 as correct) — the two are not directly comparable; the context window is top-5 (widening measured as a negative gain).
+- **Ceiling, disclosed honestly**: under bge-m3, r@20 ≈ 0.716–0.719 (cross-confirmed on three independent corpora; gold misses the top-100 on both roads) — public-benchmark QA is capped by it; the path up is a domain-tuned embedder.
+- Full readings (six-category stratifications, every embedding-selection arm, the graph-road A/B) → **docs/testing.md**.
 
 ## Quickstart
 

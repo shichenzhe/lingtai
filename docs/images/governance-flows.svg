@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="648" viewBox="0 0 1000 648" font-family="PingFang SC, Hiragino Sans GB, Microsoft YaHei, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#5F6368"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1000" height="648" fill="#FFFFFF"/>
+
+  <!-- 图题 -->
+  <text x="500" y="38" font-size="16" font-weight="bold" fill="#202124" text-anchor="middle">治理流：提案与矛盾</text>
+
+  <!-- 两栏标题 -->
+  <text x="235" y="68" font-size="14" font-weight="bold" fill="#202124" text-anchor="middle">提案流</text>
+  <text x="750" y="68" font-size="14" font-weight="bold" fill="#202124" text-anchor="middle">矛盾流</text>
+
+  <!-- ===== 左半：提案流 ===== -->
+  <g>
+    <rect x="40" y="84" width="190" height="68" rx="10" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="135" y="108" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">agent 产提案</text>
+    <text x="135" y="128" font-size="10" fill="#5F6368" text-anchor="middle">mem_edit / mem_deprecate</text>
+    <text x="135" y="144" font-size="10" fill="#5F6368" text-anchor="middle">只产提案不改库</text>
+  </g>
+  <line x1="135" y1="156" x2="135" y2="172" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="40" y="176" width="190" height="60" rx="10" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="135" y="200" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">审阅队列 /review</text>
+    <text x="135" y="220" font-size="10" fill="#5F6368" text-anchor="middle">人工逐条过目</text>
+  </g>
+  <line x1="135" y1="240" x2="135" y2="258" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="40" y="262" width="190" height="50" rx="10" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="135" y="292" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">人工决定</text>
+  </g>
+  <line x1="100" y1="316" x2="100" y2="334" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <path d="M 234 287 H 340 V 334" fill="none" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="40" y="338" width="190" height="58" rx="10" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="135" y="362" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">apply</text>
+    <text x="135" y="382" font-size="10.5" fill="#5F6368" text-anchor="middle">单事务生效</text>
+  </g>
+  <g>
+    <rect x="250" y="338" width="180" height="58" rx="10" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="340" y="362" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">驳回</text>
+    <text x="340" y="382" font-size="10" fill="#5F6368" text-anchor="middle">提案关闭 · 不改库</text>
+  </g>
+
+  <!-- ===== 右半：矛盾流 ===== -->
+  <g>
+    <rect x="550" y="84" width="200" height="68" rx="10" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="650" y="108" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">dream audit</text>
+    <text x="650" y="128" font-size="10.5" fill="#5F6368" text-anchor="middle">检测矛盾</text>
+    <text x="650" y="144" font-size="10" fill="#5F6368" text-anchor="middle">encode 内挂钩子</text>
+  </g>
+  <line x1="650" y1="156" x2="650" y2="172" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="550" y="176" width="200" height="60" rx="10" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="650" y="200" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">conflicts 队列</text>
+    <text x="650" y="220" font-size="10" fill="#5F6368" text-anchor="middle">GET /api/conflicts</text>
+  </g>
+  <line x1="650" y1="240" x2="650" y2="258" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="550" y="262" width="200" height="50" rx="10" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="650" y="292" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">人工裁决</text>
+  </g>
+
+  <!-- 四分支分叉 -->
+  <line x1="650" y1="316" x2="650" y2="322" stroke="#5F6368" stroke-width="1.4"/>
+  <line x1="597" y1="322" x2="900" y2="322" stroke="#5F6368" stroke-width="1.4"/>
+  <line x1="597" y1="322" x2="597" y2="334" stroke="#5F6368" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <line x1="698" y1="322" x2="698" y2="334" stroke="#5F6368" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <line x1="799" y1="322" x2="799" y2="334" stroke="#5F6368" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <line x1="900" y1="322" x2="900" y2="334" stroke="#5F6368" stroke-width="1.4" marker-end="url(#arrow)"/>
+
+  <g>
+    <rect x="550" y="338" width="95" height="58" rx="9" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="597" y="362" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">keep 甲</text>
+    <text x="597" y="382" font-size="10" fill="#5F6368" text-anchor="middle">保甲侧</text>
+  </g>
+  <g>
+    <rect x="651" y="338" width="95" height="58" rx="9" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="698" y="362" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">keep 乙</text>
+    <text x="698" y="382" font-size="10" fill="#5F6368" text-anchor="middle">保乙侧</text>
+  </g>
+  <g>
+    <rect x="752" y="338" width="95" height="58" rx="9" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="799" y="362" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">merge</text>
+    <text x="799" y="382" font-size="10" fill="#5F6368" text-anchor="middle">合并为一</text>
+  </g>
+  <g>
+    <rect x="853" y="338" width="95" height="58" rx="9" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="900" y="362" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">discard</text>
+    <text x="900" y="382" font-size="10" fill="#5F6368" text-anchor="middle">弃置</text>
+  </g>
+
+  <!-- 四分支汇入终态 -->
+  <line x1="597" y1="396" x2="597" y2="410" stroke="#5F6368" stroke-width="1.4"/>
+  <line x1="698" y1="396" x2="698" y2="410" stroke="#5F6368" stroke-width="1.4"/>
+  <line x1="799" y1="396" x2="799" y2="410" stroke="#5F6368" stroke-width="1.4"/>
+  <line x1="900" y1="396" x2="900" y2="410" stroke="#5F6368" stroke-width="1.4"/>
+  <line x1="597" y1="410" x2="900" y2="410" stroke="#5F6368" stroke-width="1.4"/>
+  <line x1="650" y1="410" x2="650" y2="418" stroke="#5F6368" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="550" y="422" width="200" height="50" rx="10" fill="#E6D4F9" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="650" y="443" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">终态</text>
+    <text x="650" y="463" font-size="10.5" fill="#5F6368" text-anchor="middle">裁决结果落库</text>
+  </g>
+
+  <!-- ===== 中缝共享：版本链竖条 ===== -->
+  <text x="500" y="102" font-size="10.5" fill="#5F6368" text-anchor="middle">共享</text>
+  <g>
+    <rect x="468" y="110" width="64" height="350" rx="10" fill="#E6D4F9" stroke="#A142F4" stroke-width="1.5"/>
+    <text transform="rotate(90 500 285)" x="500" y="285" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">版本链（可回滚）</text>
+  </g>
+  <line x1="434" y1="367" x2="464" y2="367" stroke="#5F6368" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+  <line x1="546" y1="367" x2="536" y2="367" stroke="#5F6368" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+  <line x1="500" y1="464" x2="500" y2="504" stroke="#5F6368" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+
+  <!-- ===== 底部：events 审计流 ===== -->
+  <g>
+    <rect x="100" y="508" width="800" height="50" rx="10" fill="#E6D4F9" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="500" y="538" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">events 全局审计流 —— apply · 驳回 · 矛盾裁决 全记档</text>
+  </g>
+  <line x1="135" y1="400" x2="135" y2="504" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="340" y1="400" x2="340" y2="504" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="650" y1="476" x2="650" y2="504" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- 底部注 -->
+  <rect x="150" y="578" width="700" height="44" rx="10" fill="#F1F3F4"/>
+  <text x="500" y="606" font-size="12.5" fill="#202124" text-anchor="middle">矛盾不入自动化裁决——发现归机器、终态归人</text>
+</svg>

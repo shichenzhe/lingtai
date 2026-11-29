@@ -7,7 +7,7 @@
 - **服务端配置文件**（`config.toml`，`lingtai serve` 消费），与
 - **客户端配置**（`~/.lingtai/config.toml`，`lingtai` CLI 消费）。
 
-写给部署或运行 lingtai 服务端的运维者，以及任何把 CLI 指向一个服务端的用户。读完你会知道：有哪些节与键、每个键的缺省/单位/钳制、某节不配置时会发生什么、哪些旧键会在解析或启动期被拒。
+写给部署或运行 lingtai 服务端的运维者，以及任何把 CLI 指向一个服务端的用户。
 
 阅读顺序：[配置面速览](#配置面速览)是一张全节地图；§1–§13 是逐节参考（键/缺省/语义）；§14 汇总降级铁则、刻意不设的键与已移除键。
 
@@ -88,11 +88,11 @@ bind = "0.0.0.0:8420"
 | `[auth]` 旧键（tokens/admins 等） | TOML **解析层**即拒、报错指名键；账号走 users 表 |
 | `[auth]` 空段（ldap/oauth 两子键皆缺） | 唯一能走到启动检查的形态——启动报错附迁移指引 |
 
-`[auth]` 段内仅 `ldap` 与 `oauth` 两个子键合法；其余键 TOML 解析层即拒。
+`[auth]` 段内仅 `ldap` / `oauth` 合法，其余键解析层即拒。
 
 ### 2.1 LDAP 身份源（[auth.ldap]）
 
-整段可选——段缺失 = LDAP 登录能力关闭，既有行为逐字节不变（`/api/auth/login` 恒 404；`/login` 保持提示页——POST 无凭证落既有 401、带有效凭证 404）。示例文件整段保持注释形态（示例文件冻结契约）。绑定形态二选一：**直绑**（只配 `dn_template`）或**搜索**（`user_base` + `user_filter` 必备，服务账号可选）。
+整段可选——段缺失 = LDAP 登录能力关闭（`/api/auth/login` 恒 404；`/login` 保持提示页——POST 无凭证落 401、带有效凭证 404）。示例文件整段保持注释形态（示例文件冻结契约）。绑定形态二选一：**直绑**（只配 `dn_template`）或**搜索**（`user_base` + `user_filter` 必备，服务账号可选）。
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
@@ -107,11 +107,11 @@ bind = "0.0.0.0:8420"
 
 **启动校验六条（fail-fast——配置错误不得静默放行）**：
 
-1. 段已配置但 `url` 为空 → 报错（配了段却没给服务器地址是最糟状态，不得静默当作关闭）；
+1. 段已配置但 `url` 为空 → 报错（不得静默当作关闭）；
 2. `dn_template` 与任一 service 形态键（`service_dn`/`service_password`/`user_base`/`user_filter`）同配 → 报错（直绑与搜索二选一）；
 3. service 形态缺 `user_base` 或 `user_filter` → 报错（两者是定位用户 DN 的必备键；`service_dn`/`service_password` 可缺省——匿名 bind/search 是有意允许的形态）；
 4. `ldaps://`（大小写不敏感）+ `starttls = true` → 报错（双重 TLS 封装，多数服务器将拒绝）；
-5. 绑定形态一个都没配（只配 `url`）→ 报错（无从定位用户 DN——每次登录恒 Unreachable，启动即拒优于运行期排障）；
+5. 绑定形态一个都没配（只配 `url`）→ 报错（每次登录恒 Unreachable）；
 6. 孤儿 `service_password`（无 `service_dn`）→ 报错（密码只与服务账号 DN 成对使用）。
 
 LDAP 登录行为（管道/JIT 建号/多 token）见 [docs/architecture.zh-CN.md](architecture.zh-CN.md) §5；登录三面见 [docs/api.zh-CN.md](api.zh-CN.md)。
@@ -120,14 +120,13 @@ LDAP 登录行为（管道/JIT 建号/多 token）见 [docs/architecture.zh-CN.m
 
 - `POST /api/auth/login` 带 additive body 键 `expires_in_secs`（u64；0/缺省 = 永久），CLI 以 `lingtai login --ttl-secs <N>` 透传；取值由服务端钳制在 60..31_536_000（1 分钟..365 天），不回 400。
 - 签发 token 的到期写入 `user_tokens.expires_at` 并在认证时强制——过期 token 与未知 token 同答 401；JIT 建号的首枚 token 同样遵循 TTL（携带请求的到期）。
-- watch 守护进程这类长寿命凭证缺省恒永久——刻意不做全局 TTL 缺省，正是为了避免它们被自动过期。
 - 管理动作 `reset-token` 恒发永久 token（重置 = 重新开始）。
 
 ### 2.2 OAuth 授权层（[auth.oauth]）
 
-整段可选——段缺失 = 全部 OAuth 端点不挂载（404）、JWT 凭证通道不激活，既有行为逐字节不变（五条路由与通道语义见 [docs/api.zh-CN.md](api.zh-CN.md) §1）。
+整段可选——段缺失 = 全部 OAuth 端点不挂载（404）、JWT 凭证通道不激活（五条路由与通道语义见 [docs/api.zh-CN.md](api.zh-CN.md) §1）。
 
-**启用前提**：`[server] auth_token` 必须在场——OAuth 没有身份面就是死路（authorize 流以登录态为前提），故鉴权关闭 + 本段在场**启动报错**（错误文案附指引）。示例文件整段保持注释形态（示例文件冻结契约）。
+**启用前提**：`[server] auth_token` 必须在场——authorize 流以登录态为前提，故鉴权关闭 + 本段在场**启动报错**（错误文案附指引）。示例文件整段保持注释形态（示例文件冻结契约）。
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
@@ -268,7 +267,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 ## 11. Transcripts 保留策略（[transcripts]）
 
-原始会话层保留策略——**缺省启用**（30 天；业界锚点：Claude Code 本地转录 `cleanupPeriodDays` 30 天默认、云端 30 天）。段缺失 = 缺省值生效而非关闭；`retention_days = 0` 是显式关闭。
+原始会话层保留策略——**缺省启用**（30 天；业界锚点：Claude Code 本地转录 `cleanupPeriodDays` 30 天默认、云端 30 天）。
 
 - 过期是 **tombstone 化而非物理删除**：`content` 置空、`purged_at` 落清理时刻，行与元数据留驻（id/machine/project/session_id/agent/at/owner）——`lt:t:` 行 id 指针解析为 `purged` 占位（200），不会断链 404。
 - 两档豁免保活：**被引用**（active 记忆的 `sources` 含指向该行的 `lt:t:` 行 id 指针；二代内容寻址指针在清理后落 changed→purged 降级路径，同样不断链）与 **dream 未提炼**（行 id 超出该 owner 水位 `enc:o:<owner>`，或无水位）。
@@ -346,4 +345,4 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 ---
 
-服务端缺省 sqlite；**团队部署模板是 `config.server.example.toml`**。PG 部署的三个前提：服务端安装 pgvector；缺省模式下安装 pg_search（≥ 0.25 + `shared_preload_libraries` 预加载；三种部署形态见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) / README）——缺失则启动报错；部署机 PATH 里有 pg_dump——缺失则 warn。
+**团队部署模板是 `config.server.example.toml`**。PG 部署的三个前提：服务端安装 pgvector；缺省模式下安装 pg_search（≥ 0.25 + `shared_preload_libraries` 预加载；三种部署形态见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) / README）——缺失则启动报错；部署机 PATH 里有 pg_dump——缺失则 warn。

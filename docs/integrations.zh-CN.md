@@ -21,16 +21,16 @@
 
 ## 2. Agent 客户端接入（MCP）
 
-灵台经 MCP 可接入**任意支持 MCP 的 Agent 客户端**——Claude Code、Codex CLI、Cursor、OpenCode、Gemini CLI、Windsurf、VS Code 等。MCP wire 为冻结契约：工具签名与参数形状不变，新能力走 REST-only 可选参数或 additive 键（[frozen-contracts.zh-CN.md](frozen-contracts.zh-CN.md)；工具参考见 [api.zh-CN.md](api.zh-CN.md) §3）。
+灵台经 MCP 可接入**任意支持 MCP 的 Agent 客户端**。MCP wire 为冻结契约：工具签名与参数形状不变，新能力走 REST-only 可选参数或 additive 键（[frozen-contracts.zh-CN.md](frozen-contracts.zh-CN.md)；工具参考见 [api.zh-CN.md](api.zh-CN.md) §3）。
 
 ### 2.1 接入形态
 
 两种形态覆盖一切 MCP 客户端——按客户端配置形态任选：
 
 - **stdio 网关形态**：JSON 形客户端注册 `mcpServers.lingtai` 条目 / TOML 形客户端注册 `[mcp_servers.lingtai]` 段，启动命令为 `lingtai local`——每台机器的 stdio MCP 网关（缺省 `127.0.0.1:8421`），统一转发 serve。凭证由 `~/.lingtai/config.toml` / 环境变量读取，客户端配置里不含任何凭证。
-- **http 形态**：指向 serve 端点 `http://<host>:8420/mcp`（streamable-http MCP）。多用户模式普通用户直连 `/mcp` 在工具层身份钳制下可用——scope 锁 `personal:<sub>`、capture owner 强制、行级门；team/project 共享库作业的完整形态仍是持本人 token 的 local 网关（[architecture.zh-CN.md](architecture.zh-CN.md) §5）。
+- **http 形态**：指向 serve 端点 `http://<host>:8420/mcp`（streamable-http MCP）。多用户模式普通用户直连 `/mcp` 在工具层身份钳制下可用——scope 锁 `personal:<sub>`、capture owner 强制、行级门；team/project 共享库作业的完整形态仍是持本人 token 的 local 网关（[architecture.zh-CN.md](architecture.zh-CN.md) §4.4）。
 
-  可信边界外的 MCP 客户端，服务端可加开 OAuth 授权层（见 [deployment.zh-CN.md](deployment.zh-CN.md) 远程托管 MCP 形态）。边界：OAuth 浏览器流登录表单需 LDAP 模式——bootstrap-token-only 部署无表单，但授权 URL 追加 `&token=<bootstrap>` 可完成换发（记档于 [deployment.zh-CN.md](deployment.zh-CN.md)）。
+  可信边界外的 MCP 客户端，服务端可加开 OAuth 授权层（见 [deployment.zh-CN.md](deployment.zh-CN.md) 远程托管 MCP 形态；bootstrap-token-only 部署在授权 URL 追加 `&token=<bootstrap>` 即可完成换发）。
 
 集群部署时，成员侧 `server_url` / `LINGTAI_URL` 指 nginx 负载均衡地址即可——watch 与 `lingtai local` 网关照旧（见 [deployment.zh-CN.md](deployment.zh-CN.md) 集群形态）。
 
@@ -47,7 +47,7 @@
 | OpenCode | `opencode` | `~/.config/opencode/opencode.json` 的 `mcp.servers.lingtai` 键——OpenCode V2 两级键路径（`mcp` 下直挂服务器名的 V1 扁平形已废弃，不写），条目为异构形态 `{"type": "local", "command": ["<exe>", "local"]}`（argv 数组） |
 | 其他（Windsurf、VS Code 等） | — | 按 §2.1 手动接线 |
 
-- **写入形态**：五 target 注册的都是 **stdio 网关** `lingtai local`——`command` 为 install 运行时 lingtai 二进制的绝对路径（客户端拉起不依赖 PATH），command/args 两键形 `args = ["local"]`、OpenCode argv 数组形同列。写入的客户端配置不含任何凭证，凭证收敛在 `~/.lingtai/config.toml`（由 `local` 网关与 CLI 面读取）。
+- **写入形态**：五 target 注册的都是 **stdio 网关** `lingtai local`——`command` 为 install 运行时 lingtai 二进制的绝对路径（客户端拉起不依赖 PATH），command/args 两键形 `args = ["local"]`、OpenCode argv 数组形同列。写入的客户端配置不含任何凭证——凭证在 `~/.lingtai/config.toml`（§2.1）。
 - **语义**：install 重跑幂等——同段/键整体替换、hooks 条目收敛为恰一组、记忆规范 marker 段恒恰一段。客户端配置 JSON 损坏或 marker 段未闭合时报错；报错前已完成的部分写入就地保留，重跑收敛（单步各自幂等）。uninstall 对称移除 install 写入物——不动用户其他配置，无已安装内容即幂等无操作。
 - **已知边界**：OpenCode 落点固定 `~/.config/opencode/opencode.json`，不读 `XDG_CONFIG_HOME` 重定向（五 target 中唯一 XDG 规范消费者）。
 - **装完之后**：重启客户端生效，`lingtai doctor` 验证服务端连通（未配置服务端地址先 `lingtai config init` + `lingtai config set server_url <serve 地址>`）。服务端开了 LDAP 时凭证半步同样自助：`lingtai login`（用户名+密码 → token 写入 `[client] auth_token`，文件不存在骨架起步）替代管理员发 token——install 接线，login 递凭证。
@@ -56,7 +56,7 @@
 
 ## 3. Claude Code 深度集成（`integrations/claude-code/`）
 
-Claude Code 是集成最深的客户端：提供**完整集成物**——MCP settings 模板 + hooks 三脚本 + 记忆规范。源码在 `integrations/claude-code/`（`hooks/` 子目录 + `settings.example.json` + `CLAUDE-memory.md`）；`lingtai install claude-code`（§2.2）自动接线。手动接线三步（MCP wire 全貌见 [api.zh-CN.md](api.zh-CN.md)）：
+Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/claude-code/`（`hooks/` 子目录 + `settings.example.json` + `CLAUDE-memory.md`）；`lingtai install claude-code`（§2.2）自动接线。手动接线三步（MCP wire 全貌见 [api.zh-CN.md](api.zh-CN.md)）：
 
 1. **MCP**：把 `settings.example.json` 的 `mcpServers.lingtai` 复制进项目（或 `~/.claude/settings.json`）；`env.LINGTAI_URL` 指向 serve 地址。
 2. **Hooks**：把 settings 模板三处 hook 命令中的 `/path/to` 替换为本仓库实际路径；可选 env 见 §3.1 各脚本行（`LINGTAI_USER` / `LINGTAI_URL` / `LINGTAI_TOKEN`）。
@@ -89,7 +89,7 @@ Claude Code 是集成最深的客户端：提供**完整集成物**——MCP set
 
 ### 3.4 skill 分发（`lingtai gen --target skill-md`）
 
-把 active procedural 记忆编译为 agentskills.io 兼容的 `lingtai-<id>/SKILL.md` 目录树，Claude Code（及 agentskills 生态）原生装载——同一批记忆的第三分发形态，与 agents-md（通用 Agent 客户端）/ cursor-rules（Cursor）并列（一次沉淀多端分发）。
+把 active procedural 记忆编译为 agentskills.io 兼容的 `lingtai-<id>/SKILL.md` 目录树，Claude Code（及 agentskills 生态）原生装载——同一批记忆的第三分发形态，与 agents-md（通用 Agent 客户端）/ cursor-rules（Cursor）并列。
 
 - **两种落盘形态**：项目级——缺省 `--out` 落项目 `./.claude/skills`；用户级——`--out ~/.claude/skills`（跨项目的个人 skill 池）。
 - **快照语义**：产物是当前 active 集快照——记忆变更/删除后重跑 gen 即同步。
@@ -180,7 +180,7 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 
 ## 7. 他牌记忆/rules 导入（`lingtai import`）
 
-`lingtai import` 把他牌记忆/rules 文件导入灵台——`gen` 的反向通道，与他牌规则格式闭环（业界参照：Claude `/import`、Codex `/import`、`/init` 吸收 `.cursor/rules` / `.windsurf` / `.clinerules`）。五格式，外加 `auto`：
+`lingtai import` 把他牌记忆/rules 文件导入灵台——`gen` 的反向通道（业界参照：Claude `/import`、Codex `/import`、`/init` 吸收 `.cursor/rules` / `.windsurf` / `.clinerules`）。五格式，外加 `auto`：
 
 | 格式 | 源形态 | 解析 |
 |---|---|---|
@@ -218,11 +218,6 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 
 一次沉淀、多格式互通：
 
-- **gen → 他牌**：`lingtai gen --target agents-md | claude-md | cursor-rules | skill-md` 把库内 active 记忆编译为他牌原生规则/skill 格式——灵台记忆经他牌自有机制被消费：
-  - `AGENTS.md`——通用 Agent 客户端；
-  - `CLAUDE.md`——渲染与 agents-md 字节同构，marker 段合并不覆写用户手写内容；Claude Code 从项目根天然装载；
-  - `.cursor/rules/*.mdc`——Cursor；
-  - `.claude/skills` 目录树——Claude Code / agentskills 生态。
-  （第五 target `finetune-data` 导出训练数据 JSONL——见 [api.zh-CN.md](api.zh-CN.md) §5。）
-- **他牌 → 灵台**：`lingtai import` 把他牌规则与记忆 markdown（`.cursor/rules`、`.windsurf/rules`、`.clinerules`、`CLAUDE.md` 等）以 `import:` source 键导回库——他牌规则成为可检索、可 dream 固化的记忆。
-- **OKF 树**：`lingtai pull` 把共享记忆 OKF 文件树（mirror 格式 markdown）快照进 `shared_cache_dir` 供离线检索，`md` 导出面产出同款 mirror 格式——该树可在别处 `--format mirror` 重导入。
+- **gen → 他牌**：`lingtai gen --target agents-md | claude-md | cursor-rules | skill-md` 把库内 active 记忆编译为他牌原生规则/skill 格式——`AGENTS.md`（通用 Agent 客户端）；`CLAUDE.md`（与 agents-md 字节同构，marker 段合并不覆写用户手写内容，Claude Code 从项目根天然装载）；`.cursor/rules/*.mdc`（Cursor）；`.claude/skills` 目录树（Claude Code / agentskills 生态）。第五 target `finetune-data` 导出训练数据 JSONL（[api.zh-CN.md](api.zh-CN.md) §5）。
+- **他牌 → 灵台**：`lingtai import` 把他牌规则与记忆 markdown 以 `import:` source 键导回库（§7）。
+- **OKF 树**：`lingtai pull` 快照共享记忆 OKF 文件树供离线检索；`md` 导出面产出同款 mirror 格式，可在别处 `--format mirror` 重导入（§5、§7）。

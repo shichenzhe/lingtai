@@ -7,7 +7,7 @@ This document is the authoritative reference for every configuration **section /
 - the **server config file** (`config.toml`, consumed by `lingtai serve`), and
 - the **client config** (`~/.lingtai/config.toml`, consumed by the `lingtai` CLI).
 
-It is written for operators deploying or running a lingtai server and for anyone pointing the CLI at one. After reading it you will know: which sections and keys exist, the default / unit / clamp of each key, what happens when a section is left unconfigured, and which legacy keys are rejected at parse or startup.
+It is written for operators deploying or running a lingtai server and for anyone pointing the CLI at one.
 
 Reading order: the [surface overview](#configuration-surface-at-a-glance) is a one-table map of every section; §1–§13 are the per-section references (keys, defaults, semantics); §14 collects the degradation rules, deliberately-absent keys, and removals.
 
@@ -87,11 +87,9 @@ Removed legacy surface:
 | `[auth]` legacy keys (tokens/admins etc.) | Rejected at the TOML **parse layer** with the offending key named; accounts live in the users table |
 | `[auth]` empty section (neither `ldap` nor `oauth`) | The only form that still reaches startup checks — fails startup with migration guidance attached |
 
-Only the `ldap` and `oauth` sub-keys are legal inside `[auth]`; anything else is rejected at the TOML parse layer.
-
 ### 2.1 LDAP identity source ([auth.ldap])
 
-The whole section is optional — absent = the LDAP login capability is off, existing behavior byte-for-byte (`/api/auth/login` stays 404; `/login` stays the notice page — POST gets the existing 401 without credentials, 404 with valid credentials). The example file keeps this entire block commented (frozen example-file contract). Two binding forms, exactly one: **direct bind** (`dn_template` only) or **search** (`user_base` + `user_filter` mandatory, service account optional).
+The whole section is optional — absent = the LDAP login capability is off (`/api/auth/login` stays 404; `/login` stays the notice page — POST gets 401 without credentials, 404 with valid credentials). The example file keeps this entire block commented (frozen example-file contract). Two binding forms, exactly one: **direct bind** (`dn_template` only) or **search** (`user_base` + `user_filter` mandatory, service account optional).
 
 | Section.key | Default | Description |
 |---|---|---|
@@ -106,11 +104,11 @@ The whole section is optional — absent = the LDAP login capability is off, exi
 
 **Startup validation, six rules (fail-fast — config errors must not be silent)**:
 
-1. Section present but `url` empty → error (configuring the section without a server address is the worst state — must not be silently treated as off);
+1. Section present but `url` empty → error (must not be silently treated as off);
 2. `dn_template` together with any service-form key (`service_dn`/`service_password`/`user_base`/`user_filter`) → error (direct bind and search are mutually exclusive);
 3. Service form missing `user_base` or `user_filter` → error (the two are mandatory for locating the user DN; `service_dn`/`service_password` are optional — anonymous bind/search is a deliberately allowed form);
 4. `ldaps://` (case-insensitive) + `starttls = true` → error (double TLS wrapping; most servers reject it);
-5. No binding form at all (only `url`) → error (no way to locate the user DN — every login would be Unreachable; fail fast at startup);
+5. No binding form at all (only `url`) → error (every login would be Unreachable);
 6. Orphan `service_password` without `service_dn` → error (the password only pairs with a service account DN).
 
 LDAP login behavior (pipeline, JIT provisioning, multi-token) is in [docs/architecture.md](architecture.md) §5; the login surfaces are in [docs/api.md](api.md).
@@ -119,14 +117,13 @@ LDAP login behavior (pipeline, JIT provisioning, multi-token) is in [docs/archit
 
 - `POST /api/auth/login` takes an additive body key `expires_in_secs` (u64; 0/absent = permanent); the CLI passes it through as `lingtai login --ttl-secs <N>`. Values are clamped server-side to 60..31_536_000 (1 minute..365 days) without a 400.
 - The issued token's expiry lands in `user_tokens.expires_at` and is enforced at authentication — an expired token answers 401 the same as an unknown one. JIT account creation honors the TTL too (the first token carries the requested expiry).
-- Long-lived credentials such as the watch daemon's stay permanent by default — the deliberately absent global TTL default prevents auto-expiring them.
 - The `reset-token` management action always issues a permanent token (reset = fresh start).
 
 ### 2.2 OAuth authorization layer ([auth.oauth])
 
-The whole section is optional — absent = every OAuth endpoint stays unmounted (404) and the JWT credential channel stays inert, existing behavior byte-for-byte (the five routes and channel semantics are in [docs/api.md](api.md) §1).
+The whole section is optional — absent = every OAuth endpoint unmounted (404), the JWT credential channel inert (the five routes and channel semantics are in [docs/api.md](api.md) §1).
 
-**Prerequisite**: `[server] auth_token` must be present — OAuth without an identity face is a dead end (the authorize flow presupposes a login state), so auth off + this section present **fails startup** with guidance in the error. The example file keeps this entire block commented (frozen example-file contract).
+**Prerequisite**: `[server] auth_token` must be present — the authorize flow presupposes a login state, so auth off + this section present **fails startup** with guidance in the error. The example file keeps this entire block commented (frozen example-file contract).
 
 | Section.key | Default | Description |
 |---|---|---|
@@ -267,7 +264,7 @@ Delivery model:
 
 ## 11. Transcripts retention ([transcripts])
 
-Raw-session retention policy — **on by default** (30 days; industry anchor: Claude Code local transcripts `cleanupPeriodDays` 30-day default, Anthropic cloud 30 days). An absent section means the defaults, not off; `retention_days = 0` is the explicit off.
+Raw-session retention policy — **on by default** (30 days; industry anchor: Claude Code local transcripts `cleanupPeriodDays` 30-day default, Anthropic cloud 30 days).
 
 - Expiry is a **tombstone, not a delete**: `content` is blanked and `purged_at` stamped, while the row and its metadata stay (id/machine/project/session_id/agent/at/owner) — `lt:t:` row-id pointers resolve to a `purged` placeholder (200), never a broken 404.
 - Two exemptions keep rows alive: **referenced** (an active memory's `sources` carries an `lt:t:` pointer naming the row id — content-addressed second-generation pointers degrade to the changed→purged path instead, equally unbroken) and **not-yet-encoded** (row id beyond the owner's dream watermark `enc:o:<owner>`, or no watermark at all).
@@ -345,4 +342,4 @@ Client HTTP behaviour: requests to lingtai's own face (serve / `lingtai local` g
 
 ---
 
-The server defaults to sqlite; the **team deployment template is `config.server.example.toml`** (PG trio prerequisites: the server has pgvector installed + pg_search in the default schema (≥ 0.25 + `shared_preload_libraries`; the three deployment forms are in [docs/deployment.md](deployment.md) / README) — missing → startup error; the deployment machine's PATH has pg_dump — missing → warn).
+The **team deployment template is `config.server.example.toml`** (PG trio prerequisites: the server has pgvector installed + pg_search in the default schema (≥ 0.25 + `shared_preload_libraries`; the three deployment forms are in [docs/deployment.md](deployment.md) / README) — missing → startup error; the deployment machine's PATH has pg_dump — missing → warn).

@@ -2,7 +2,7 @@
 
 English | [简体中文](testing.zh-CN.md)
 
-> **What this is, and who it is for.** The authoritative reference for LingTai's testing and evaluation surface, written for engineers new to the repository. It answers four questions, in the order a newcomer needs them:
+> **What this is, and who it is for.** The authoritative reference for LingTai's testing and evaluation surface, for engineers new to the repository. Four questions, in newcomer order:
 >
 > 1. **How do I evaluate retrieval quality?** — `lingtai eval`, in three additive layers: the built-in synthetic suite (the first command, zero setup) → external datasets (your own corpus, or public benchmarks read directly) → the QA-judge answer-quality reading (§1).
 > 2. **What have the recorded readings established?** — the readings archive: public-benchmark first readings, the embedding-selection verdicts, and the graph experiments behind the current retrieval design (§2).
@@ -13,7 +13,7 @@ English | [简体中文](testing.zh-CN.md)
 
 ## 1. Running an evaluation (`lingtai eval`)
 
-One command, three additive layers: start with the built-in synthetic suite; add an external dataset file when you need your own corpus or a public benchmark; switch on the QA judge when you need an answer-quality reading on top of retrieval scoring.
+One command, three additive layers — built-in suite, external datasets, QA judge (§1.1 → §1.3).
 
 ### 1.1 Start here — the built-in synthetic suite
 
@@ -62,7 +62,7 @@ Report keys on this face: `dataset.format` ("lingtai"/"locomo"/"longmemeval"), `
 lingtai eval --dataset-file locomo10.json --k 5,20 --json --embedding-url <url> --embedding-model bge-m3
 ```
 
-The QA face rides the same flags and injection (`--qa-judge` [+ refinement flags] + `LINGTAI_EVAL_EXTRA_TOML` injecting the `[llm.chat]` section — the reference-answer scoring anchor is the answer pass-through above).
+The QA face rides the same flags and injection (§1.3).
 
 ### 1.3 QA judge
 
@@ -111,13 +111,19 @@ Live runs: LoCoMo locomo10 + LongMemEval oracle; retrieval = hybrid BM25+vector 
 | Dataset | Task / metric | Reading | Measured |
 |---|---|---|---|
 | LoCoMo (5882-memory corpus, 1973 questions) | retrieval R@5/R@20/MRR (n=1650; 323 skipped by the known rewrite syntax-class path) | 0.5193 / 0.7172 / 0.4287 | 2026-11-28 |
+| LoCoMo, pure-BM25 arm (vector road off) | retrieval + QA (same n) | R@5/R@20/MRR 0.3579 / 0.4891 / 0.2964; QA 0.2806 | 2026-11-29 |
+| LoCoMo, hybrid + rerank arm (bge-reranker-v2-m3, rerank_top=20) | retrieval + QA (same n) | R@5/R@20/MRR 0.6826 / 0.7172 / 0.6409; QA 0.5266 | 2026-11-29 |
 | LoCoMo | QA (n=1297, judge_parse_fail 0) | **0.4225** | 2026-11-28 |
 | LoCoMo, by category | QA | cat4 0.5931 > cat3 0.3377 > multi-hop 0.2143 > cat2-temporal 0.1979 | 2026-11-28 |
 | LongMemEval oracle (10960-memory haystack corpus, 500 questions) | retrieval R@5/R@20/MRR (n=420; 80 abstention-class skipped) | 0.4981 / 0.7186 / 0.5154 | 2026-11-28 |
+| LongMemEval oracle, pure-BM25 arm (vector road off) | retrieval + QA (same n) | R@5/R@20/MRR 0.3965 / 0.5613 / 0.3900; QA 0.3429 | 2026-11-29 |
+| LongMemEval oracle, hybrid + rerank arm (bge-reranker-v2-m3, rerank_top=20) | retrieval + QA (same n) | R@5/R@20/MRR 0.5513 / 0.7186 / 0.5231; QA 0.4452 | 2026-11-29 |
 | LongMemEval oracle | QA (n=420, judge_parse_fail 0) | **0.4262** | 2026-11-28 |
 | LongMemEval oracle, by question_type | QA | single-session-assistant 0.8148 (n=27) > single-session-user 0.746 (n=63) > knowledge-update 0.6267 (n=75) > multi-session 0.252 (n=123) > temporal-reasoning 0.2479 (n=117) > single-session-preference 0.2 (n=15, small sample) | 2026-11-28 |
 
 Both stratifications tell one story: multi-hop/temporal (LoCoMo) and multi-session/temporal (LongMemEval) drag is the known long-horizon pattern, cross-confirmed across the two corpora. End-to-end QA sits almost level across them (0.4262 vs 0.4225) — answer quality is stable across corpora.
+
+The three-arm readings (pure BM25 / hybrid / hybrid + rerank, same seeds and judge): the vector road adds ~23pp of R@20 recall on both corpora; rerank gains are asymmetric — LoCoMo (multi-hop heavy) MRR +49.5% and QA +10.4pp, LongMemEval (multi-session/temporal heavy) MRR +1.5% and QA +1.9pp. R@20 stays constant under rerank by construction (rerank_top=20 reorders within the window, the candidate set is untouched).
 
 The r@20 retrieval ceiling reproduces across three independent corpora:
 
@@ -133,7 +139,7 @@ The bge-m3 gold-not-in-top-100 ceiling disclosed in §2.2 is dataset-independent
 
 - **Judge-methodology declaration (cross-system numbers are not directly comparable)**: LingTai's QA judge is strictly 0/1 (self-evidenced by the report's `qa_judge.judge_form: "strict_0_1"` key); Mem0's memory-benchmarks count a numeric score ≥0.5 as correct — the two methodologies' numbers **must not be compared directly**.
 - **QA context window**: LingTai top-5 vs Mem0 top-200 — window widening was measured as a negative gain in this repository's own experiments (weak consensus crowds out strong hits); the window difference is a measured ruling, not a defect.
-- **Ceiling disclosure (honest)**: under bge-m3, r@20 ≈ 0.716 is the hard retrieval-face ceiling — gold items do not make the top-100 on either road (see the "stronger embedding model" long-term candidate in architecture.md §12). Public-benchmark answer accuracy is capped by it; the embedding-selection readings below are the direct probe of what could lift it.
+- **Ceiling disclosure (honest)**: under bge-m3, r@20 ≈ 0.716 is the hard retrieval-face ceiling — gold items do not make the top-100 on either road (see the "stronger embedding model" long-term candidate in architecture.md §10). Public-benchmark answer accuracy is capped by it; the embedding-selection readings below are the direct probe of what could lift it.
 
 ### 2.3 Embedding-model selection — bge-m3 stays (two-round final)
 
@@ -161,7 +167,7 @@ On the frozen v4 devlog library (1342 memories, 8565 dream-link edges, hybrid fo
 | 0.1 | 0.6880 | 0.9450 | 2026-11-25 |
 | 0.3 | 0.6888 | 0.9450 | 2026-11-25 |
 
-MRR drops -19.4% weight-independently — the third RRF road itself pollutes ranking. Interpretation: link-pass edges are "same-topic" weak consensus, not "same-gold" equivalence; their associative value is already covered by the r@20 recall union at baseline 0.99. Same failure mode as the negative on widening the recall window (weak consensus crowds out strong hits).
+MRR drops -19.4% weight-independently — the third RRF road itself pollutes ranking. Interpretation: link-pass edges are "same-topic" weak consensus, not "same-gold" equivalence; their associative value is already covered by the r@20 recall union at baseline 0.99. Same failure mode as the negative on widening the recall window (§2.2).
 
 The retrieval graph road is **removed**; the `graph_hits` block deliberately consumes graph context outside ranking — the design lesson this reading produced.
 
@@ -179,7 +185,7 @@ The counter-reading to §2.4, same `--qa-judge` methodology, two arms on the dev
 | Control | retrieval top-5 body text as context | 0.5275 |
 | Graph | the same hits plus the `graph_hits` triple text in context | 0.5596 — **+3.2pp (relative +6.1%)**; `graph_hits` covered 211/218 queries (96.3%) |
 
-The two readings side by side: the retrieval graph road (removed) put the graph into ranking (third RRF road) and measured -19.4% MRR; the entity graph keeps the graph outside ranking (independent context block) and measures +3.2pp on QA — the graph's value is consumed outside ranking.
+The two readings side by side: the retrieval graph road (removed) put the graph into ranking (third RRF road) and measured -19.4% MRR; the entity graph keeps the graph outside ranking (independent context block) and measures +3.2pp on QA.
 
 Statistical honesty: n=218, a positive point estimate is not strong significance (+7 questions ≈ 0.94σ); generator and judge share one model (the same-model caveat, §1.3); strengthening paths (multi-seed runs / a different-model judge / per-subset attribution) remain open.
 

@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="540" viewBox="0 0 1040 540" font-family="PingFang SC, Hiragino Sans GB, Microsoft YaHei, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#5F6368"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1040" height="540" fill="#FFFFFF"/>
+
+  <!-- 图题 -->
+  <text x="520" y="38" font-size="16" font-weight="bold" fill="#202124" text-anchor="middle">身份与访问控制</text>
+
+  <!-- 请求 -->
+  <g>
+    <rect x="30" y="155" width="100" height="76" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="1.5"/>
+    <text x="80" y="182" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">请求</text>
+    <text x="80" y="202" font-size="10.5" fill="#5F6368" text-anchor="middle">REST /api</text>
+    <text x="80" y="218" font-size="10.5" fill="#5F6368" text-anchor="middle">MCP /mcp</text>
+  </g>
+
+  <line x1="130" y1="193" x2="156" y2="193" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- 认证形态判定（五选一） -->
+  <g>
+    <rect x="160" y="96" width="180" height="194" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="1.5"/>
+    <text x="250" y="118" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">认证形态判定 · 五选一</text>
+    <rect x="175" y="130" width="150" height="26" rx="7" fill="#FFFFFF" stroke="#34A853" stroke-width="1"/>
+    <text x="250" y="147" font-size="11" fill="#202124" text-anchor="middle">无鉴权</text>
+    <rect x="175" y="161" width="150" height="26" rx="7" fill="#FFFFFF" stroke="#34A853" stroke-width="1"/>
+    <text x="250" y="178" font-size="11" fill="#202124" text-anchor="middle">bootstrap token</text>
+    <rect x="175" y="192" width="150" height="26" rx="7" fill="#FFFFFF" stroke="#34A853" stroke-width="1"/>
+    <text x="250" y="209" font-size="11" fill="#202124" text-anchor="middle">users 表 token</text>
+    <rect x="175" y="223" width="150" height="26" rx="7" fill="#FFFFFF" stroke="#34A853" stroke-width="1"/>
+    <text x="250" y="240" font-size="11" fill="#202124" text-anchor="middle">LDAP 登录</text>
+    <rect x="175" y="254" width="150" height="26" rx="7" fill="#FFFFFF" stroke="#34A853" stroke-width="1"/>
+    <text x="250" y="271" font-size="11" fill="#202124" text-anchor="middle">OAuth JWT</text>
+  </g>
+
+  <line x1="340" y1="193" x2="376" y2="193" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- 身份 -->
+  <g>
+    <rect x="380" y="155" width="120" height="76" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="1.5"/>
+    <text x="440" y="182" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">身份</text>
+    <text x="440" y="204" font-size="10.5" fill="#5F6368" text-anchor="middle">sub + 是否 super</text>
+  </g>
+
+  <line x1="500" y1="193" x2="536" y2="193" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- 通道分流：REST 面 / MCP 工具面 -->
+  <g>
+    <rect x="540" y="130" width="200" height="170" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="1.5"/>
+    <text x="640" y="150" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">通道分流</text>
+    <rect x="555" y="158" width="170" height="32" rx="7" fill="#FFFFFF" stroke="#34A853" stroke-width="1"/>
+    <text x="640" y="179" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">REST 面 /api</text>
+    <rect x="555" y="210" width="170" height="62" rx="7" fill="#FFFFFF" stroke="#34A853" stroke-width="1.5"/>
+    <text x="640" y="232" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">MCP 工具面 /mcp</text>
+    <text x="640" y="254" font-size="10.5" fill="#5F6368" text-anchor="middle">非超管被钳制（见下）</text>
+  </g>
+
+  <line x1="740" y1="193" x2="776" y2="193" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- 行级过滤谓词 -->
+  <g>
+    <rect x="780" y="155" width="120" height="76" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="1.5"/>
+    <text x="840" y="178" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">行级过滤谓词</text>
+    <text x="840" y="200" font-size="10.5" fill="#5F6368" text-anchor="middle">owner 匹配</text>
+    <text x="840" y="218" font-size="10.5" fill="#5F6368" text-anchor="middle">scope 前缀匹配</text>
+  </g>
+
+  <line x1="904" y1="193" x2="936" y2="193" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- 数据 -->
+  <g>
+    <rect x="940" y="167" width="90" height="52" rx="10" fill="#CEEAD6" stroke="#34A853" stroke-width="1.5"/>
+    <text x="985" y="190" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">数据</text>
+    <text x="985" y="208" font-size="10" fill="#5F6368" text-anchor="middle">memories 等</text>
+  </g>
+
+  <!-- 错误出口：401 -->
+  <line x1="250" y1="294" x2="250" y2="336" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="200" y="340" width="100" height="36" rx="8" fill="#FCE8E6" stroke="#EA4335" stroke-width="1.5"/>
+    <text x="250" y="363" font-size="11.5" font-weight="bold" fill="#C5221F" text-anchor="middle">认证失败 401</text>
+  </g>
+
+  <!-- 错误出口：403 -->
+  <line x1="840" y1="235" x2="840" y2="336" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="805" y="340" width="120" height="36" rx="8" fill="#FCE8E6" stroke="#EA4335" stroke-width="1.5"/>
+    <text x="865" y="363" font-size="11.5" font-weight="bold" fill="#C5221F" text-anchor="middle">越权 403</text>
+  </g>
+
+  <!-- MCP 面钳制注记 -->
+  <path d="M 640 300 V 326" fill="none" stroke="#5F6368" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="560" y="330" width="230" height="86" rx="9" fill="#FFFFFF" stroke="#34A853" stroke-width="1.2" stroke-dasharray="7 5"/>
+    <text x="675" y="352" font-size="11" font-weight="bold" fill="#202124" text-anchor="middle">MCP 面钳制（非超管）</text>
+    <text x="675" y="372" font-size="10" fill="#5F6368" text-anchor="middle">scope 锁 personal:&lt;sub&gt;</text>
+    <text x="675" y="390" font-size="10" fill="#5F6368" text-anchor="middle">owner 强制 · 行级门</text>
+  </g>
+
+  <!-- 底部注 -->
+  <rect x="90" y="460" width="860" height="48" rx="10" fill="#F1F3F4"/>
+  <text x="520" y="490" font-size="12.5" fill="#202124" text-anchor="middle">身份逐级增强、向后兼容——单 token 无鉴权 = 既有行为零漂移</text>
+</svg>

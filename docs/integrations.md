@@ -21,16 +21,16 @@ English | [简体中文](integrations.zh-CN.md)
 
 ## 2. Agent client access (MCP)
 
-LingTai connects to **any MCP-capable Agent client** — Claude Code, Codex CLI, Cursor, OpenCode, Gemini CLI, Windsurf, VS Code, and more. The MCP wire is a frozen contract: tool signatures and parameter shapes do not change; new capabilities arrive as REST-only optional parameters or additive keys ([frozen-contracts.md](frozen-contracts.md); tool reference in [api.md](api.md) §3).
+LingTai connects to **any MCP-capable Agent client**. The MCP wire is a frozen contract: tool signatures and parameter shapes do not change; new capabilities arrive as REST-only optional parameters or additive keys ([frozen-contracts.md](frozen-contracts.md); tool reference in [api.md](api.md) §3).
 
 ### 2.1 Connection forms
 
 Two forms cover every MCP client — pick whichever matches the client's config shape:
 
 - **stdio gateway form**: register an `mcpServers.lingtai` entry (JSON-shaped client config) or an `[mcp_servers.lingtai]` section (TOML-shaped) whose launch command is `lingtai local` — the per-machine stdio MCP gateway (default `127.0.0.1:8421`) that forwards uniformly to serve. Credentials are read from `~/.lingtai/config.toml` / environment, so nothing credential-bearing sits in the client config.
-- **http form**: point the client at the serve endpoint `http://<host>:8420/mcp` (streamable-http MCP). In multi-user mode a normal user's direct `/mcp` connection is usable under tool-layer identity clamping — scope locked to `personal:<sub>`, capture owner forced, row-level gate; for team/project shared-library work the full form remains the local gateway holding that user's token ([architecture.md](architecture.md) §5).
+- **http form**: point the client at the serve endpoint `http://<host>:8420/mcp` (streamable-http MCP). In multi-user mode a normal user's direct `/mcp` connection is usable under tool-layer identity clamping — scope locked to `personal:<sub>`, capture owner forced, row-level gate; for team/project shared-library work the full form remains the local gateway holding that user's token ([architecture.md](architecture.md) §4.4).
 
-  For MCP clients outside the trusted perimeter, serve can additionally enable its OAuth authorization layer (see the remotely-hosted-MCP topology in [deployment.md](deployment.md)). Boundary: the OAuth browser-flow login form requires LDAP mode — a bootstrap-token-only deployment has no form, but appending `&token=<bootstrap>` to the authorization URL completes the token exchange (documented in [deployment.md](deployment.md)).
+  For MCP clients outside the trusted perimeter, serve can additionally enable its OAuth authorization layer (remotely-hosted-MCP topology in [deployment.md](deployment.md); bootstrap-token-only deployments complete the token exchange by appending `&token=<bootstrap>` to the authorization URL).
 
 In a cluster deployment, the member-side `server_url` / `LINGTAI_URL` simply points at the nginx load-balancer address — watch and the `lingtai local` gateway work unchanged (see the cluster topology in [deployment.md](deployment.md)).
 
@@ -47,7 +47,7 @@ In a cluster deployment, the member-side `server_url` / `LINGTAI_URL` simply poi
 | OpenCode | `opencode` | the `mcp.servers.lingtai` key in `~/.config/opencode/opencode.json` — OpenCode's V2 two-level key path (server names directly under `mcp` are a deprecated V1 form we don't write), entry shaped `{"type": "local", "command": ["<exe>", "local"]}` (argv array) |
 | Others (Windsurf, VS Code, …) | — | manual wiring per §2.1 |
 
-- **What gets written**: all five targets register the **stdio gateway** `lingtai local` — `command` is the absolute path of the lingtai binary install runs under (client launch needs no PATH lookup), with `args = ["local"]` in the command/args form and the argv-array form for OpenCode. Nothing credential-bearing is written into the client config; credentials stay converged in `~/.lingtai/config.toml` (read by the `local` gateway and the CLI surface).
+- **What gets written**: all five targets register the **stdio gateway** `lingtai local` — `command` is the absolute path of the lingtai binary install runs under (client launch needs no PATH lookup), with `args = ["local"]` in the command/args form and the argv-array form for OpenCode. Nothing credential-bearing is written into the client config — credentials stay in `~/.lingtai/config.toml` (§2.1).
 - **Semantics**: re-running install is idempotent — existing sections/keys are replaced in place, hook entries converge to exactly one of ours, and the memory-spec marker section converges to exactly one block.
   A corrupt client-config JSON or an unclosed marker section errors out; writes already completed before the error remain in place and converge on the next install (each step is independently idempotent).
   Uninstall is symmetric and touches nothing beyond install's own writes — nothing installed means an idempotent no-op.
@@ -60,7 +60,7 @@ In a cluster deployment, the member-side `server_url` / `LINGTAI_URL` simply poi
 
 ## 3. Claude Code deep integration (`integrations/claude-code/`)
 
-Claude Code is the deepest-integrated client: it ships the **complete integration assets** — an MCP settings template, the three hook scripts, and the memory guidelines. They live in `integrations/claude-code/` (`hooks/` subdirectory + `settings.example.json` + `CLAUDE-memory.md`); `lingtai install claude-code` (§2.2) wires them in automatically. Manual wiring is three steps (for the full MCP wire picture see [api.md](api.md)):
+Claude Code is the deepest-integrated client, shipping the **complete integration assets** in `integrations/claude-code/` (`hooks/` subdirectory + `settings.example.json` + `CLAUDE-memory.md`); `lingtai install claude-code` (§2.2) wires them in automatically. Manual wiring is three steps (for the full MCP wire picture see [api.md](api.md)):
 
 1. **MCP**: copy the `mcpServers.lingtai` block from `settings.example.json` into your project (or `~/.claude/settings.json`); point `env.LINGTAI_URL` at the serve address.
 2. **Hooks**: replace `/path/to` in the settings template's three hook commands with this repository's actual path; the optional env vars are listed on each script's line in §3.1 (`LINGTAI_USER` / `LINGTAI_URL` / `LINGTAI_TOKEN`).
@@ -100,7 +100,7 @@ Agent usage guidelines to merge into the project `CLAUDE.md` (per the file's cur
 
 ### 3.4 Skill distribution (`lingtai gen --target skill-md`)
 
-Compiles active procedural memories into agentskills.io-compatible `lingtai-<id>/SKILL.md` trees that Claude Code (and the agentskills ecosystem) loads natively — the same memory set distributed in a third form, alongside agents-md for generic Agent clients and cursor-rules for Cursor (one sedimentation, multi-client distribution).
+Compiles active procedural memories into agentskills.io-compatible `lingtai-<id>/SKILL.md` trees that Claude Code (and the agentskills ecosystem) loads natively — the same memory set distributed in a third form, alongside agents-md (generic Agent clients) and cursor-rules (Cursor).
 
 - **Two landing forms**: project-level — the default `--out` lands in the project's `./.claude/skills`; user-level — `--out ~/.claude/skills` (a personal skill pool across projects).
 - **Snapshot semantics**: the tree is a snapshot of the current active set — rerun gen to re-sync after memory changes/deletions.
@@ -191,7 +191,7 @@ Two mechanisms, one principle — the image payload never enters the store; a fi
 
 ## 7. Third-party memory/rules import (`lingtai import`)
 
-`lingtai import` ingests third-party memory/rules files into the store — the reverse direction of gen, closing the loop with the other tools' rule formats (industry reference points: Claude `/import`, Codex `/import`, and `/init` absorbing `.cursor/rules` / `.windsurf` / `.clinerules`). Five formats, plus `auto`:
+`lingtai import` ingests third-party memory/rules files into the store — the reverse direction of gen (industry reference points: Claude `/import`, Codex `/import`, and `/init` absorbing `.cursor/rules` / `.windsurf` / `.clinerules`). Five formats, plus `auto`:
 
 | Format | Source shape | Parsing |
 |---|---|---|
@@ -229,11 +229,6 @@ Every entry lands through `POST /api/memories/upsert-by-source` **directly activ
 
 One sedimentation, multi-format interop:
 
-- **gen → other tools**: `lingtai gen --target agents-md | claude-md | cursor-rules | skill-md` compiles the store's active memories into the other tools' native rule/skill formats — lingtai memories consumed through their own mechanisms:
-  - `AGENTS.md` — generic Agent clients;
-  - `CLAUDE.md` — renders byte-identical to agents-md, written with marker-section merge so user-authored content is preserved; Claude Code natively loads it from the project root;
-  - `.cursor/rules/*.mdc` — Cursor;
-  - `.claude/skills` trees — Claude Code / the agentskills ecosystem.
-  (A fifth target, `finetune-data`, exports a training-data JSONL — see [api.md](api.md) §5.)
-- **other tools → lingtai**: `lingtai import` ingests the other tools' rules and memory markdown (`.cursor/rules`, `.windsurf/rules`, `.clinerules`, `CLAUDE.md`, …) back into the store under `import:` source keys — third-party rules become searchable, dream-consolidated memories.
-- **OKF tree**: `lingtai pull` snapshots the shared-memory OKF file tree (mirror-format markdown) into `shared_cache_dir` for offline retrieval, and the `md` export face emits the same mirror format — that tree is re-importable elsewhere with `--format mirror`.
+- **gen → other tools**: `lingtai gen --target agents-md | claude-md | cursor-rules | skill-md` compiles active memories into the other tools' native rule/skill formats — `AGENTS.md` (generic Agent clients); `CLAUDE.md` (byte-identical to agents-md, marker-section merge preserves user-authored content, Claude Code loads it natively from the project root); `.cursor/rules/*.mdc` (Cursor); `.claude/skills` trees (Claude Code / the agentskills ecosystem). The fifth target `finetune-data` exports training-data JSONL ([api.md](api.md) §5).
+- **other tools → lingtai**: `lingtai import` ingests the other tools' rules and memory markdown back into the store under `import:` source keys (§7).
+- **OKF tree**: `lingtai pull` snapshots the shared-memory OKF file tree for offline retrieval; the `md` export face emits the same mirror format, re-importable elsewhere with `--format mirror` (§5, §7).
