@@ -203,9 +203,9 @@ db（paradedb 镜像——PG 三件套自包含）+ neo4j（可选服务，--pro
 - `[auth.ldap]`——表单登录，浏览器流的完整支持面。bootstrap-token-only 部署无表单，但换发流通路实测可用：浏览器打开授权 URL 时直接附 `&token=<bootstrap>`——`?token=` 换发分支 302 剥 token 回 authorize + Set-Cookie，登录态即成（表单 UX 仍限 LDAP 形态）；
 - `[auth.oauth]`——键表见 [configuration.md](configuration.zh-CN.md) §1b；整段缺席 = 全部 OAuth 面 404 零漂移。
 
-MCP client 接入（Claude Code 直连形态）走 [architecture.md](architecture.zh-CN.md) §5 的七步流：client 发现（无凭证 /mcp → 401 挑战头 → protected-resource 元数据 → AS 元数据）→ 动态注册 → 浏览器授权（同意页）→ token → `Bearer <JWT>` 连 /mcp。
+MCP client 接入（Claude Code 直连形态）走 [architecture.md](architecture.zh-CN.md) §4.5 的七步流：client 发现（无凭证 /mcp → 401 挑战头 → protected-resource 元数据 → AS 元数据）→ 动态注册 → 浏览器授权（同意页）→ token → `Bearer <JWT>` 连 /mcp。
 
-**超管授权 = 超管权限 client**（同意页对管理员身份带警示横幅）——最小权限实践：为 MCP 用途建专用普通账号则 client 权限受限，且其 /mcp 直连在工具层身份钳制下可用（scope 锁 `personal:<账号>`、capture owner 强制、行级门；[architecture.md](architecture.zh-CN.md) §5）——team/project 共享库作业仍走 local 网关 / REST（JWT 过 REST 完整 ACL 不受影响）。
+**超管授权 = 超管权限 client**（同意页对管理员身份带警示横幅）——最小权限实践：为 MCP 用途建专用普通账号则 client 权限受限，且其 /mcp 直连在工具层身份钳制下可用（scope 锁 `personal:<账号>`、capture owner 强制、行级门；[architecture.md](architecture.zh-CN.md) §4.4）——team/project 共享库作业仍走 local 网关 / REST（JWT 过 REST 完整 ACL 不受影响）。
 
 **refresh token**：token 端点第二 grant 分支 `refresh_token`（RFC 6749 §6；AS 元数据 `grant_types` 同时宣告 `authorization_code` 与 `refresh_token`）。授权码响应附带 `refresh_token`（服务端持久化，固定 30 天 TTL）；刷新 rotate-on-use——旧删新发，防重放——并做 client 绑定校验。60 分钟 access token 到期后，MCP client 可用 refresh token 续期，不必重走浏览器授权流。
 

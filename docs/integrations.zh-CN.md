@@ -28,7 +28,7 @@
 两种形态覆盖一切 MCP 客户端——按客户端配置形态任选：
 
 - **stdio 网关形态**：JSON 形客户端注册 `mcpServers.lingtai` 条目 / TOML 形客户端注册 `[mcp_servers.lingtai]` 段，启动命令为 `lingtai local`——每台机器的 stdio MCP 网关（缺省 `127.0.0.1:8421`），统一转发 serve。凭证由 `~/.lingtai/config.toml` / 环境变量读取，客户端配置里不含任何凭证。
-- **http 形态**：指向 serve 端点 `http://<host>:8420/mcp`（streamable-http MCP）。多用户模式普通用户直连 `/mcp` 在工具层身份钳制下可用——scope 锁 `personal:<sub>`、capture owner 强制、行级门；team/project 共享库作业的完整形态仍是持本人 token 的 local 网关（[architecture.zh-CN.md](architecture.zh-CN.md) §5）。
+- **http 形态**：指向 serve 端点 `http://<host>:8420/mcp`（streamable-http MCP）。多用户模式普通用户直连 `/mcp` 在工具层身份钳制下可用——scope 锁 `personal:<sub>`、capture owner 强制、行级门；team/project 共享库作业的完整形态仍是持本人 token 的 local 网关（[architecture.zh-CN.md](architecture.zh-CN.md) §4.4）。
 
   可信边界外的 MCP 客户端，服务端可加开 OAuth 授权层（见 [deployment.zh-CN.md](deployment.zh-CN.md) 远程托管 MCP 形态；bootstrap-token-only 部署在授权 URL 追加 `&token=<bootstrap>` 即可完成换发）。
 

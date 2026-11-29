@@ -28,7 +28,7 @@ LingTai connects to **any MCP-capable Agent client**. The MCP wire is a frozen c
 Two forms cover every MCP client — pick whichever matches the client's config shape:
 
 - **stdio gateway form**: register an `mcpServers.lingtai` entry (JSON-shaped client config) or an `[mcp_servers.lingtai]` section (TOML-shaped) whose launch command is `lingtai local` — the per-machine stdio MCP gateway (default `127.0.0.1:8421`) that forwards uniformly to serve. Credentials are read from `~/.lingtai/config.toml` / environment, so nothing credential-bearing sits in the client config.
-- **http form**: point the client at the serve endpoint `http://<host>:8420/mcp` (streamable-http MCP). In multi-user mode a normal user's direct `/mcp` connection is usable under tool-layer identity clamping — scope locked to `personal:<sub>`, capture owner forced, row-level gate; for team/project shared-library work the full form remains the local gateway holding that user's token ([architecture.md](architecture.md) §5).
+- **http form**: point the client at the serve endpoint `http://<host>:8420/mcp` (streamable-http MCP). In multi-user mode a normal user's direct `/mcp` connection is usable under tool-layer identity clamping — scope locked to `personal:<sub>`, capture owner forced, row-level gate; for team/project shared-library work the full form remains the local gateway holding that user's token ([architecture.md](architecture.md) §4.4).
 
   For MCP clients outside the trusted perimeter, serve can additionally enable its OAuth authorization layer (remotely-hosted-MCP topology in [deployment.md](deployment.md); bootstrap-token-only deployments complete the token exchange by appending `&token=<bootstrap>` to the authorization URL).
 

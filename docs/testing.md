@@ -133,7 +133,7 @@ The bge-m3 gold-not-in-top-100 ceiling disclosed in §2.2 is dataset-independent
 
 - **Judge-methodology declaration (cross-system numbers are not directly comparable)**: LingTai's QA judge is strictly 0/1 (self-evidenced by the report's `qa_judge.judge_form: "strict_0_1"` key); Mem0's memory-benchmarks count a numeric score ≥0.5 as correct — the two methodologies' numbers **must not be compared directly**.
 - **QA context window**: LingTai top-5 vs Mem0 top-200 — window widening was measured as a negative gain in this repository's own experiments (weak consensus crowds out strong hits); the window difference is a measured ruling, not a defect.
-- **Ceiling disclosure (honest)**: under bge-m3, r@20 ≈ 0.716 is the hard retrieval-face ceiling — gold items do not make the top-100 on either road (see the "stronger embedding model" long-term candidate in architecture.md §12). Public-benchmark answer accuracy is capped by it; the embedding-selection readings below are the direct probe of what could lift it.
+- **Ceiling disclosure (honest)**: under bge-m3, r@20 ≈ 0.716 is the hard retrieval-face ceiling — gold items do not make the top-100 on either road (see the "stronger embedding model" long-term candidate in architecture.md §10). Public-benchmark answer accuracy is capped by it; the embedding-selection readings below are the direct probe of what could lift it.
 
 ### 2.3 Embedding-model selection — bge-m3 stays (two-round final)
 

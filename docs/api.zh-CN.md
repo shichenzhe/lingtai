@@ -321,7 +321,7 @@ HTTP/1.1 409 Conflict
 - 权限 = **仅超管**（不可逆且离职场景本人常失联——无自毁路径；门序 403/404 先于 body，body 不合法也先答 403；无鉴权 = 信任态）；
 - 错误面：`scope` 键存在但值非字符串、未知值、坏 JSON、**整个 body 非对象**（数组/数字/字符串/整 body `null`）→ **422**（破坏性端点不静默重新解释 body）；用户不存在 404 前置检查同导出规则。响应 200 + counts（与 tombstone payload 同源数值）；
 - tantivy 索引在 DB 提交后清理（按 id 删；pg_search 的 BM25 行内联于表行，随 DELETE 自动失效）；索引清理失败仅 warn 不回滚（DB 提交是事实源，索引是可重建缓存——runbook 见 [docs/deployment.md](deployment.zh-CN.md) §6）；
-- purge 与删号相互独立（不动 users/user_tokens 行，「重置」语义；离职终态 = purge + 既有 `DELETE /api/users/{u}`）。分层抹除语义与指针悬空边界见 [docs/architecture.md](architecture.zh-CN.md) §5/§12。
+- purge 与删号相互独立（不动 users/user_tokens 行，「重置」语义；离职终态 = purge + 既有 `DELETE /api/users/{u}`）。分层抹除语义与指针悬空边界见 [docs/architecture.md](architecture.zh-CN.md) §8.3/§10。
 
 **webhooks**：
 

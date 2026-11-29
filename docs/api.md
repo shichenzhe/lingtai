@@ -320,7 +320,7 @@ The invariant: a mapped project's tier must not be more open than its team's (in
 - permission = **super admin only** (irreversible, and the offboardee is often unreachable — no self-destruct path; the gate orders 403/404 ahead of the body face, so a malformed body still answers 403; no-auth = the trusted state);
 - error faces: a present-but-non-string `scope`, an unknown string, malformed JSON, or a **non-object body** (array / number / string / whole-body `null`) → **422** (a destructive endpoint never silently reinterprets the body); the user-missing 404 precheck follows the export rule. The response is 200 + the counts (same values as the tombstone);
 - the tantivy index is cleaned after the DB commit (delete-by-id; pg_search BM25 rows are inline with table rows and invalidate automatically); an index-cleanup failure warns without rolling back (the DB commit is the truth, the index is a rebuildable cache — runbook in [docs/deployment.md](deployment.md) §6);
-- purge is orthogonal to account deletion (it never touches the users/user_tokens rows — "reset" semantics; the offboarding end state = purge + the existing `DELETE /api/users/{u}`). Layered-erasure semantics and the pointer-dangling boundary are in [docs/architecture.md](architecture.md) §5/§12.
+- purge is orthogonal to account deletion (it never touches the users/user_tokens rows — "reset" semantics; the offboarding end state = purge + the existing `DELETE /api/users/{u}`). Layered-erasure semantics and the pointer-dangling boundary are in [docs/architecture.md](architecture.md) §8.3/§10.
 
 **Webhooks**:
 
