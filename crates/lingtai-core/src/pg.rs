@@ -3194,13 +3194,33 @@ impl StoreBackend for PgStore {
     /// 免；active 记忆 sources 的 `lt:t:` 行 id 指针，sources 是 JSONB
     /// 须经 `jsonb_array_elements_text` 元素级匹配——LIKE 直打列上无
     /// `jsonb ~~ text` 操作符）。cutoff/now 绑 TIMESTAMPTZ（列型）；
-    /// 受影响行数 = 返回值（幂等重跑恒 0）。
+    /// 受影响行数 = 返回值（幂等重跑恒 0）。M91 T6 起为
+    /// [`PgStore::purge_expired_transcripts_ids`] 的 len 薄壳
+    /// （`RETURNING t.id` 单语句原子产出——行数语义逐字节不变）。
     async fn purge_expired_transcripts(
         &self,
         retention_days: u32,
         batch: u32,
         now_rfc3339: &str,
     ) -> anyhow::Result<u64> {
+        let n = self
+            .purge_expired_transcripts_ids(retention_days, batch, now_rfc3339)
+            .await?
+            .len();
+        Ok(n as u64)
+    }
+
+    /// （M91 T6）trait [`StoreBackend::purge_expired_transcripts_ids`]
+    /// 的 PG 实现：同候选谓词的单语句 `UPDATE ... RETURNING t.id`（保留
+    /// 清理联动按返回 id 集同步清段向量/段索引文档——PG 段向量 FK
+    /// CASCADE 在物理删时自愈，本形态服务 tombstone 化路径）。返回顺序
+    /// 不保证，消费方按集语义使用；幂等重跑恒空集。
+    async fn purge_expired_transcripts_ids(
+        &self,
+        retention_days: u32,
+        batch: u32,
+        now_rfc3339: &str,
+    ) -> anyhow::Result<Vec<String>> {
         let cutoff = crate::backend::retention_cutoff(now_rfc3339, retention_days)?;
         let cutoff_dt = chrono::DateTime::parse_from_rfc3339(&cutoff)
             .context("parse cutoff (M83)")?
@@ -3208,22 +3228,24 @@ impl StoreBackend for PgStore {
         let now_dt = chrono::DateTime::parse_from_rfc3339(now_rfc3339)
             .context("parse now (M83)")?
             .with_timezone(&Utc);
-        let n = sqlx::query(&format!(
+        let rows = sqlx::query(&format!(
             "UPDATE transcripts SET content = '', purged_at = $2
              WHERE id IN (
                SELECT t.id FROM transcripts t
                WHERE {RETENTION_CANDIDATES_WHERE}
                ORDER BY t.at ASC, t.id ASC LIMIT $3
-             )",
+             )
+             RETURNING id",
         ))
         .bind(cutoff_dt)
         .bind(now_dt)
         .bind(i64::from(batch))
-        .execute(&self.pool)
+        .fetch_all(&self.pool)
         .await
-        .context("purge expired transcripts (M83)")?
-        .rows_affected();
-        Ok(n)
+        .context("purge expired transcripts returning ids (M91)")?;
+        rows.iter()
+            .map(|r| r.try_get("id").context("decode purged transcript id"))
+            .collect()
     }
 
     /// （M83，R-M83-8）首轮存量预警计数：同候选谓词 COUNT（无 LIMIT）。
@@ -8862,6 +8884,129 @@ mod dual_tests {
         // unprocessed 排除 purged
         let un = b.unprocessed_transcripts(None, 100, false).await.unwrap();
         assert!(un.iter().all(|t| t.id != ids[0]));
+    }
+
+    /// （M91 T6；与 sqlite.rs `purge_expired_transcripts_ids_form` 逐断言
+    /// 等价——PG 独用宿主）[`PgStore::purge_expired_transcripts_ids`]：
+    /// `UPDATE ... RETURNING t.id` 单语句——同谓词同批次同豁免，返回实际
+    /// tombstone 化行 id 集（保留清理的索引联动消费面）；行确已清；
+    /// 幂等空集；u64 形态 = len（两形态逐调用等价）。
+    #[tokio::test]
+    async fn purge_expired_transcripts_ids_form_pg() {
+        let Some(c) = pg_only().await else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，M91 ids 形态 PG 用例跳过");
+            return;
+        };
+        let b = &c.store;
+        let mut ids = Vec::new();
+        for (i, sess) in ["s-ids-a", "s-ids-b", "s-ids-new"].iter().enumerate() {
+            ids.push(
+                b.upsert_transcript(&nt(sess, &format!("内容{i}")))
+                    .await
+                    .unwrap()
+                    .id,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // at 直改（TIMESTAMPTZ）：前两条过期、第三条未到期
+        let old = "2026-10-19T00:00:00Z";
+        let fresh = "2026-11-25T00:00:00Z";
+        for (i, id) in ids.iter().enumerate() {
+            let at = if i == 2 { fresh } else { old };
+            sqlx::query("UPDATE transcripts SET at = $1::timestamptz WHERE id = $2")
+                .bind(at)
+                .bind(id)
+                .execute(&b.pool)
+                .await
+                .unwrap();
+        }
+        // 水位 = 第二条（前两条已提炼；第三条未提炼豁免）
+        b.set_dream_state("enc:o:default", &ids[1]).await.unwrap();
+
+        let now = "2026-11-28T12:00:00.000000000Z";
+        let purged = b.purge_expired_transcripts_ids(30, 100, now).await.unwrap();
+        assert_eq!(purged.len(), 2, "仅前两条过期且无豁免：{purged:?}");
+        assert!(
+            purged.contains(&ids[0]) && purged.contains(&ids[1]),
+            "{purged:?}"
+        );
+        assert!(!purged.contains(&ids[2]), "未到期不入 id 集：{purged:?}");
+        for id in &purged {
+            let row = b.get_transcript(id).await.unwrap().unwrap();
+            assert_eq!(row.content, "", "{id} content 清空");
+            assert!(row.purged_at.is_some(), "{id} purged_at 落时刻");
+        }
+        // 幂等空集；u64 形态 = len
+        assert!(
+            b.purge_expired_transcripts_ids(30, 100, now)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(b.purge_expired_transcripts(30, 100, now).await.unwrap(), 0);
+    }
+
+    /// （M91 T6，控制器裁定扩展 2 的 PG 同构对照）GDPR full 档段向量
+    /// CASCADE 免疫面：`transcript_vectors` 对 transcripts(id) FK ON
+    /// DELETE CASCADE——`purge_user_data(Full)` 物理删段行后向量行连带清
+    /// （sqlite 臂 vec0 虚表无 FK 须显式 [`crate::Lingtai::
+    /// deindex_transcript`]，PG 臂 CASCADE 自愈——本用例锁死该免疫面；
+    /// tantivy 段文档是门面层清理，与后端正交，sqlite 臂
+    /// `purge_full_cleans_transcript_vectors_and_segment_index` 锁）。
+    #[tokio::test]
+    async fn purge_user_data_full_cascades_transcript_vectors_pg() {
+        let Some(c) = pg_only().await else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，M91 GDPR 段向量 CASCADE PG 用例跳过");
+            return;
+        };
+        let b = &c.store;
+        let seg = |owner: &str, sess: &str| NewTranscript {
+            owner: owner.into(),
+            machine: "mac1".into(),
+            project: "p".into(),
+            session_id: sess.into(),
+            agent: "claude-code".into(),
+            content: "会话段正文".into(),
+            untrusted: false,
+        };
+        let u1a = b.upsert_transcript(&seg("u1", "s-u1-a")).await.unwrap();
+        let u1b = b.upsert_transcript(&seg("u1", "s-u1-b")).await.unwrap();
+        let u2 = b.upsert_transcript(&seg("u2", "s-u2")).await.unwrap();
+        for id in [&u1a.id, &u1b.id, &u2.id] {
+            b.transcript_upsert_vec(id, &[0.9, 0.1]).await.unwrap();
+        }
+        let pool = b.pool.clone();
+        let vecs = |pred: &'static str| {
+            let q = format!(
+                "SELECT COUNT(*) FROM transcript_vectors v \
+                 JOIN transcripts t ON t.id = v.transcript_id WHERE {pred}"
+            );
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(&q)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(vecs("t.owner = 'u1'").await, 2, "前置：u1 两段向量行");
+
+        b.purge_user_data("u1", PurgeScope::Full, "human:admin")
+            .await
+            .unwrap();
+
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transcripts WHERE owner = 'u1'")
+            .fetch_one(&b.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "u1 段行全清");
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transcript_vectors")
+            .fetch_one(&b.pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 1, "u1 向量行 CASCADE 清、u2 留驻");
+        let row = b.get_transcript(&u2.id).await.unwrap().unwrap();
+        assert_eq!(row.owner, "u2", "u2 段行不动");
     }
 
     #[tokio::test]

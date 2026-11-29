@@ -1169,3 +1169,119 @@ async fn real_serve_export_then_purge_full_e2e() {
     assert_eq!(payload["counts"]["memories"], 2);
     assert_eq!(payload["counts"]["transcripts"], 1);
 }
+
+// ---- M91 T6（R-M91-4，控制器裁定扩展 2）：full 档段索引/段向量清理联动 ----
+
+/// 直查底账段向量总行数（残留探针——serve.rs `count()` 同款只读连接形态）。
+fn transcript_vec_total(data_dir: &Path) -> i64 {
+    let conn = rusqlite::Connection::open_with_flags(
+        data_dir.join("lingtai.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    conn.query_row("SELECT COUNT(*) FROM transcript_vec", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// GDPR full 档零残留（控制器裁定 T1 审查 Important-1 收口）：u1 经
+/// POST /api/transcripts 落段（capture 联动进段索引 + 段向量行——embedder
+/// 挂任意内容 mock）→ 超管 purge full → 段行/段向量行/tantivy 段文档
+/// **三面零残留**；u2 对照段三面全留（无过度删除）。Memories 档联动
+/// 缺席（R-M56-3 transcripts 不动）由 counts 面（transcripts=2）锚定。
+#[tokio::test]
+async fn purge_full_cleans_transcript_vectors_and_segment_index() {
+    use lingtai_core::llm::EmbedCfg;
+    use lingtai_core::vector::Embedder;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    // 任意内容恒应答 1024 维（DEFAULT_DIMS）常量向量——capture 联动落段
+    // 向量行（无 embedder 则向量面无从播种，残留断言失去对象）
+    let embed_server = wiremock::MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"index": 0, "embedding": vec![0.6f32; 1024]}]
+        })))
+        .mount(&embed_server)
+        .await;
+    lt.set_embedder(Some(
+        Embedder::new(&EmbedCfg {
+            base_url: embed_server.uri(),
+            model: "test-embed-model".into(),
+            api_key: None,
+            dims: None,
+            query_prefix: None,
+        })
+        .unwrap(),
+    ));
+
+    let u1 = create_user_token(&app, "u1").await;
+    let u2 = create_user_token(&app, "u2").await;
+    // u1 两段 + u2 对照段（经本任务端点落库——索引联动生产路径）
+    for (tok, sess, content) in [
+        (&u1, "s-u1-a", "u1 讨论蓝绿发布的执行细节"),
+        (&u1, "s-u1-b", "u1 记录金丝雀发布策略"),
+        (&u2, "s-u2", "u2 也在讨论蓝绿发布"),
+    ] {
+        let (s, body) = json_req(
+            &app,
+            "POST",
+            "/api/transcripts",
+            Some(tok),
+            &format!(
+                r#"{{"machine":"mac1","project":"p","session_id":"{sess}","agent":"claude-code","content":"{content}"}}"#
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "段直写应 200：{body}");
+    }
+    // 前置锚定：段索引/段向量行已入场（owner 域内检索命中 + 底账 3 行）
+    assert_eq!(lt.t_index.search("蓝绿", "u1", 5).unwrap().len(), 1);
+    assert_eq!(lt.t_index.search("蓝绿", "u2", 5).unwrap().len(), 1);
+    assert_eq!(transcript_vec_total(dir.path()), 3);
+
+    // 超管 full 抹除
+    let (s, counts) = json_req(
+        &app,
+        "POST",
+        "/api/users/u1/purge",
+        Some(BOOTSTRAP),
+        r#"{"scope":"full"}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{counts}");
+    assert_eq!(counts["transcripts"], 2, "u1 两段计入：{counts}");
+
+    // 零残留三断言（段行 / 段向量行 / tantivy 段文档）+ u2 对照全留
+    let (s, body) = json_req(
+        &app,
+        "GET",
+        "/api/transcripts?owner=u1",
+        Some(BOOTSTRAP),
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(
+        body.as_array().map(Vec::len),
+        Some(0),
+        "u1 段行全清：{body}"
+    );
+    assert_eq!(
+        transcript_vec_total(dir.path()),
+        1,
+        "u1 段向量行全清、u2 留驻"
+    );
+    assert!(
+        lt.t_index.search("蓝绿", "u1", 5).unwrap().is_empty(),
+        "u1 tantivy 段文档全清"
+    );
+    assert_eq!(
+        lt.t_index.search("蓝绿", "u2", 5).unwrap().len(),
+        1,
+        "u2 段文档留驻（无过度删除）"
+    );
+}

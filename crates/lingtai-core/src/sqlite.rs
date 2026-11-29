@@ -2293,26 +2293,48 @@ impl SqliteStore {
 
     /// （M83）trait [`StoreBackend::purge_expired_transcripts`] 的 SQLite
     /// 实现：单语句 UPDATE-IN-SELECT（子查询 ORDER BY at,id + LIMIT batch
-    /// 最老先清防长事务）；受影响行数 = 返回值（幂等重跑恒 0）。
+    /// 最老先清防长事务）；受影响行数 = 返回值（幂等重跑恒 0）。M91 T6
+    /// 起为 [`SqliteStore::purge_expired_transcripts_ids`] 的 len 薄壳
+    /// （`RETURNING id` 单语句原子产出 id 集——行数语义逐字节不变）。
     pub(crate) fn purge_expired_transcripts(
         &self,
         retention_days: u32,
         batch: u32,
         now_rfc3339: &str,
     ) -> anyhow::Result<u64> {
+        let n = self
+            .purge_expired_transcripts_ids(retention_days, batch, now_rfc3339)?
+            .len();
+        u64::try_from(n).context("purge 行数计数溢出")
+    }
+
+    /// （M91 T6）trait [`StoreBackend::purge_expired_transcripts_ids`] 的
+    /// SQLite 实现：同候选谓词的单语句 `UPDATE ... RETURNING id`（SQLite
+    /// 3.35+；谓词/序/批次与 u64 形态共用 [`Self::RETENTION_CANDIDATES`]
+    /// 常量——两形态无分叉面），保留清理联动按返回 id 集同步清段向量/
+    /// 段索引文档（[`crate::Lingtai::deindex_transcript`]）。返回顺序不
+    /// 保证（IN 子查询序不外溢），消费方按集语义使用；幂等重跑恒空集。
+    pub(crate) fn purge_expired_transcripts_ids(
+        &self,
+        retention_days: u32,
+        batch: u32,
+        now_rfc3339: &str,
+    ) -> anyhow::Result<Vec<String>> {
         let cutoff = crate::backend::retention_cutoff(now_rfc3339, retention_days)?;
         let conn = self.inner.conn.lock().unwrap();
-        let n = conn
-            .execute(
-                &format!(
-                    "UPDATE transcripts SET content = '', purged_at = ?2
-                 WHERE id IN ({} ORDER BY t.at ASC, t.id ASC LIMIT ?3)",
-                    Self::RETENTION_CANDIDATES
-                ),
-                params![cutoff, now_rfc3339, batch],
-            )
-            .context("purge expired transcripts (M83)")?;
-        u64::try_from(n).context("purge 行数计数溢出")
+        let mut stmt = conn.prepare(&format!(
+            "UPDATE transcripts SET content = '', purged_at = ?2
+                 WHERE id IN ({} ORDER BY t.at ASC, t.id ASC LIMIT ?3)
+                 RETURNING id",
+            Self::RETENTION_CANDIDATES
+        ))?;
+        let ids = stmt
+            .query_map(params![cutoff, now_rfc3339, batch], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("purge expired transcripts (M91 ids 形态 RETURNING 行回读)")?;
+        Ok(ids)
     }
 
     /// （M83，R-M83-8）首轮存量预警计数：同候选谓词 COUNT（无 LIMIT——
@@ -5761,6 +5783,18 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.purge_expired_transcripts(days, batch, &now)).await
     }
 
+    /// （M91 T6）trait [`StoreBackend::purge_expired_transcripts_ids`] 桥接。
+    async fn purge_expired_transcripts_ids(
+        &self,
+        retention_days: u32,
+        batch: u32,
+        now_rfc3339: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let store = self.clone();
+        let (days, batch, now) = (retention_days, batch, now_rfc3339.to_string());
+        on_blocking_pool(move || store.purge_expired_transcripts_ids(days, batch, &now)).await
+    }
+
     /// （M83）trait [`StoreBackend::count_expired_transcripts`] 桥接。
     async fn count_expired_transcripts(
         &self,
@@ -8690,6 +8724,48 @@ mod tests {
         // dep 被清（非 active 引用不豁免）
         let row = s.get_transcript(&r_dep.id).unwrap().unwrap();
         assert!(row.purged_at.is_some(), "archived（非 active）引用不豁免");
+    }
+
+    /// （M91 T6）[`SqliteStore::purge_expired_transcripts_ids`]：与 u64
+    /// 形态同谓词同批次同豁免——返回实际 tombstone 化的行 id 集（保留
+    /// 清理的索引联动消费面，[`crate::Lingtai::deindex_transcript`]）；
+    /// 行确已清（content 空 + purged_at 落时刻）；幂等重跑空集；u64
+    /// 形态 = len（两形态逐调用等价）。
+    #[test]
+    fn purge_expired_transcripts_ids_form() {
+        let s = tmp_store();
+        // 造行序 = ULID 单调序（2ms 间隔确保 id 序 = 生成序）
+        let r1 = s.upsert_transcript(&nt("s-ids-a", "过期甲")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let r2 = s.upsert_transcript(&nt("s-ids-b", "过期乙")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let r_new = s.upsert_transcript(&nt("s-ids-new", "未到期")).unwrap();
+        let old = "2026-10-19T00:00:00.000000000Z"; // now-40d（< cutoff）
+        let fresh = "2026-11-25T00:00:00.000000000Z"; // now-3d（> cutoff）
+        for (r, at) in [(&r1, old), (&r2, old), (&r_new, fresh)] {
+            set_transcript_at(&s, &r.id, at);
+        }
+        // 水位 = r2.id：r1/r2 已提炼；r_new 未提炼（豁免）
+        s.set_dream_state("enc:o:default", &r2.id).unwrap();
+
+        let now = "2026-11-28T12:00:00.000000000Z";
+        let ids = s.purge_expired_transcripts_ids(30, 100, now).unwrap();
+        assert_eq!(ids.len(), 2, "仅 r1/r2 过期且无豁免：{ids:?}");
+        assert!(ids.contains(&r1.id) && ids.contains(&r2.id), "{ids:?}");
+        assert!(!ids.contains(&r_new.id), "未到期不入 id 集：{ids:?}");
+        // 行确已 tombstone 化（ids 形态与 u64 形态共享同一条 UPDATE）
+        for r in [&r1, &r2] {
+            let row = s.get_transcript(&r.id).unwrap().unwrap();
+            assert_eq!(row.content, "", "{} content 清空", r.id);
+            assert!(row.purged_at.is_some(), "{} purged_at 落时刻", r.id);
+        }
+        // 幂等重跑空集；u64 形态 = len（两形态逐调用等价）
+        assert!(
+            s.purge_expired_transcripts_ids(30, 100, now)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(s.purge_expired_transcripts(30, 100, now).unwrap(), 0);
     }
 
     /// （M56 Task 2，spec §2/§6）full 档增量：transcripts 恰 owner=u1 清

@@ -128,8 +128,13 @@ pub fn router(rate_limiter: Option<Arc<crate::rate_limit::RateLimiter>>) -> Rout
         // M31（spec §A4-1）：T0 回溯读端点——`:id` 双语义（ULID 行 id 直读
         // / URL 编码 `lt:t:` 指针串，owner 门 M18 身份链口径）；M53 起与
         // 列表端点 `/api/transcripts`（摘要 + 过滤栈）共存（静态段与参数
-        // 段不同路径，axum 路由合法并存）
-        .route("/api/transcripts", get(list_transcripts))
+        // 段不同路径，axum 路由合法并存）；M91 T6（R-M91-4）起同路径挂
+        // POST 段直写（eval 回填/自举形态的专用端点——响应面与 capture
+        // 的 204 不同：200 + 落库行回显）
+        .route(
+            "/api/transcripts",
+            post(add_transcript).get(list_transcripts),
+        )
         .route("/api/transcripts/{id}", get(transcript_view))
         // M46（spec handoffs）：交接单 REST 面——建单（from_user 强制 =
         // 请求者）/ 列表（direction + status 过滤，超管全量；direction
@@ -2134,6 +2139,71 @@ async fn list_transcripts(
     let offset = p.offset.unwrap_or(0);
     match st.lt.store.list_transcripts(&filter, limit, offset).await {
         Ok(rows) => (StatusCode::OK, Json(rows)).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+// ---- M91 T6（R-M91-4）：POST /api/transcripts 段直写端点 ----
+
+/// `POST /api/transcripts` 请求体（M91 T6，R-M91-4）：machine/project/
+/// session_id/agent/content 必填 + 可选 `at`（RFC3339 事件时间——M35 时间
+/// 保真透传，缺键 = 服务端墙钟）。**owner 不可客户端声明**（M18
+/// R-M18-1：恒取呈递 token 解析出的用户名，未鉴权 `"default"`——body
+/// 携带的外来 owner 字段被本结构反序列化天然忽略）。
+#[derive(Deserialize)]
+struct NewTranscriptReq {
+    machine: String,
+    project: String,
+    session_id: String,
+    agent: String,
+    content: String,
+    #[serde(default)]
+    at: Option<String>,
+}
+
+/// `POST /api/transcripts`（M91 T6，R-M91-4）：段直写端点——写入语义
+/// 单点 = [`Lingtai::capture_transcript_timed`]（(owner, machine,
+/// session_id) upsert 轮换 + ReplaceKind 三态 + Rewrite 软失效联动 +
+/// M91 段索引/段向量联动，与 POST /api/capture 的 transcript 分支同径；
+/// 坏 `at` → 400 零写入——门面 fail-closed 拒绝，不静默回落墙钟）。
+/// 与 capture 的差异仅在响应面：200 + [`TranscriptDto`]（落库行回显，
+/// `status = "exact"`——行内容与响应一致；复用 `GET /{id}` 的 wire
+/// 形态）。权限沿 transcripts 写面口径：本人 `personal:<user>` 的
+/// writer（[`system_write_denied`]——capture 同门：owner/admin 缺省可
+/// 写，显式降权行可封禁；普通用户恒写本人行——owner 由身份解析强制，
+/// 「超管或 owner 本人」的读面口径在写面由构造保证）。
+async fn add_transcript(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Json(req): Json<NewTranscriptReq>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    if let Some(d) = system_write_denied(&guard) {
+        return d.rest();
+    }
+    let owner = guard.user().unwrap_or("default").to_string();
+    let nt = lingtai_core::model::NewTranscript {
+        owner,
+        machine: req.machine,
+        project: req.project,
+        session_id: req.session_id,
+        agent: req.agent,
+        content: req.content,
+        untrusted: false,
+    };
+    match st.lt.capture_transcript_timed(&nt, req.at.as_deref()).await {
+        Ok(up) => (
+            StatusCode::OK,
+            Json(TranscriptDto::of_row(
+                "exact",
+                &up.record,
+                TRANSCRIPT_MAX_CHARS,
+            )),
+        )
+            .into_response(),
         Err(e) => error_response(e),
     }
 }

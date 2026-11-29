@@ -1667,6 +1667,19 @@ pub trait StoreBackend: Send + Sync {
         now_rfc3339: &str,
     ) -> anyhow::Result<u64>;
 
+    /// （M91 T6）[`Self::purge_expired_transcripts`] 的 ids 形态：同候选
+    /// 谓词同批次同豁免，返回本轮实际 tombstone 化的行 **id 集**（保留
+    /// 清理的索引联动消费面——段向量行/段索引文档须按 id 同步清理，
+    /// [`crate::Lingtai::deindex_transcript`]；u64 形态 = 本返回的 len，
+    /// 两形态逐调用等价）。单语句 `UPDATE ... RETURNING id` 原子产出
+    /// （两后端同形）；幂等：tombstone 行不再入候选，重跑恒空集。
+    async fn purge_expired_transcripts_ids(
+        &self,
+        retention_days: u32,
+        batch: u32,
+        now_rfc3339: &str,
+    ) -> anyhow::Result<Vec<String>>;
+
     /// （M83，R-M83-8）首轮存量预警计数：与 [`Self::purge_expired_transcripts`]
     /// 同候选谓词的 COUNT（同豁免口径——预警只报真会被清的量），供 serve
     /// 启动日志打「将清 N 条存量」。

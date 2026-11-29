@@ -1254,6 +1254,21 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         )
         .await
     }
+    // M91 T6：trait 扩口（编译期强制补齐）——转发即可
+    async fn purge_expired_transcripts_ids(
+        &self,
+        retention_days: u32,
+        batch: u32,
+        now_rfc3339: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        lingtai_core::backend::StoreBackend::purge_expired_transcripts_ids(
+            self.inner.as_ref(),
+            retention_days,
+            batch,
+            now_rfc3339,
+        )
+        .await
+    }
     async fn count_expired_transcripts(
         &self,
         retention_days: u32,

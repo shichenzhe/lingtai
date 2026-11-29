@@ -1173,7 +1173,82 @@ impl Lingtai {
                 );
             }
         }
+        // M91 T6（R-M91-4）：写路径索引联动——单点收口在 capture（REST
+        // /api/capture、MCP mem_capture、ingest 调度、POST /api/transcripts
+        // 全部经此，等价单点）。upsert 是 DELETE+INSERT 每次生成新 ULID：
+        // 旧行（Unchanged/Growth/Rewrite 三态皆然）物理删除后，其段向量行
+        // （sqlite 无 FK 不自愈）与 tantivy 段文档（进程内漂移，重启 rebuild
+        // 才收敛）都会以孤儿形态持续命中检索——先出索引再入新行。失败仅
+        // warn 不阻断（向量/索引是可重建缓存，底账已提交是事实源——
+        // [`Self::sync_index`] 同哲学）。
+        if let Some((old, _)) = &up.replaced {
+            if let Err(e) = self.deindex_transcript(&old.id).await {
+                tracing::warn!(
+                    transcript_id = %old.id,
+                    error = %e,
+                    "capture: rotated-out segment deindex failed (rebuildable cache)"
+                );
+            }
+        }
+        if let Err(e) = self.index_transcript(&up.record).await {
+            tracing::warn!(
+                transcript_id = %up.record.id,
+                error = %e,
+                "capture: segment index failed (rebuildable cache)"
+            );
+        }
         Ok(up)
+    }
+
+    /// （M91 T6，R-M91-4）段入索引：embed content →
+    /// [`StoreBackend::transcript_upsert_vec`] + [`TranscriptIndexer::add`]。
+    /// [`TranscriptIndexer::indexable`] 守卫（R-M91-3/7）内置——非可索引段
+    /// （untrusted / docs 键域 `-p` 分量）向量与文档**双跳过**（隔离的是
+    /// 检索召回：段向量行同样会被 `transcript_knn` 召回，不能只挡文档）。
+    /// embedder 缺席 = 向量路空转（`Ok(())`——纯 BM25 降级，降级铁则）；
+    /// 嵌入/向量写失败上抛 `Err`（调用方 capture 路径 warn 降级）；tantivy
+    /// 段文档写入失败仅 warn（[`Self::sync_index`] 同款——索引是可重建
+    /// 缓存），pg_search 形态（`bm25_native`）整段跳过（内存占位索引，
+    /// 段检索走引擎内置通道）。
+    pub async fn index_transcript(&self, t: &TranscriptRecord) -> anyhow::Result<()> {
+        if !TranscriptIndexer::indexable(t) {
+            return Ok(());
+        }
+        let embedder = self.embedder.read().unwrap().clone();
+        if let Some(embedder) = embedder {
+            let vec = embedder
+                .0
+                .embed(&[t.content.as_str()])
+                .await?
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("embeddings response empty for transcript {}", t.id))?;
+            self.store.transcript_upsert_vec(&t.id, &vec).await?;
+        }
+        if !self.store.bm25_native() {
+            if let Err(e) = self.t_index.add(t) {
+                tracing::warn!(
+                    transcript_id = %t.id,
+                    error = %e,
+                    "segment index doc add failed; index is a cache and will be rebuilt on next open"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// （M91 T6，R-M91-4）段出索引：删段向量行
+    /// ([`StoreBackend::transcript_delete_vec`]) + 删 tantivy 段文档
+    /// ([`TranscriptIndexer::delete`])。三个清理联动点的公共原语：capture
+    /// 轮换旧行 / M83 保留清理（`purged_at` 置位）/ M56 GDPR 抹除。双后端
+    /// 语义一致（PG 段向量 FK CASCADE 下删除为空集 no-op，显式调用保持
+    /// 两后端同序同义——[`PgStore::transcript_delete_vec`] 同注）。向量删除
+    /// 失败上抛 `Err`（调用方 warn 降级）；tantivy 删除 best-effort
+    /// （[`TranscriptIndexer::delete`] 签名无 Result，brief 裁定）。
+    pub async fn deindex_transcript(&self, id: &str) -> anyhow::Result<()> {
+        self.store.transcript_delete_vec(&[id]).await?;
+        self.t_index.delete(&[id]);
+        Ok(())
     }
 
     /// 索引单条同步：replace 失败仅告警（缓存可重建），不影响底账事实。
@@ -5064,6 +5139,170 @@ mod hybrid_tests {
         assert_eq!(k("weave-w02-w007"), "weave-w02");
         assert_eq!(k("x-wiki"), "x-wiki");
         assert_eq!(k("plain"), "plain");
+    }
+
+    // ---- M91 T6（R-M91-4）：写路径索引联动——轮换旧行清理（控制器
+    // 裁定 T1 审查 Important-1 收口） ----
+
+    /// 直查底账段向量行数（M91 T6 残留探针——serve 测试 `count()` 同款
+    /// 只读连接形态）。
+    fn transcript_vec_rows(dir: &std::path::Path, id: &str) -> i64 {
+        let conn = rusqlite::Connection::open_with_flags(
+            dir.join("lingtai.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM transcript_vec WHERE transcript_id = ?1",
+            rusqlite::params![id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// 任意输入恒应答同一条 2 维嵌入的假 embeddings 服务（段内容嵌入用——
+    /// [`query_embedding_server`] 只应答特定查询，本测试家族需要任意
+    /// content 可嵌才能让 capture 联动落向量行）。
+    async fn any_embedding_server() -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"index": 0, "embedding": [0.9, 0.1]}]
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// 轮换旧行清理（控制器裁定扩展 1）：capture 路径索引联动——首写
+    /// 入段索引 + 段向量行；同 (owner, machine, session_id) 再写（Rewrite）
+    /// = DELETE+INSERT 新 ULID，旧行的 tantivy 段文档与 transcript_vec
+    /// 向量行**零残留**（sqlite 向量无 FK 不自愈、文档进程内漂移重启才
+    /// 收敛——孤儿残留会让旧行持续命中检索）；新行双在场；检索面命中集
+    /// 不含旧 id、新词命中新行。
+    #[tokio::test]
+    async fn capture_rotation_deindexes_old_segment_vector_and_doc() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        lt.set_transcript_enabled(true);
+        let server = any_embedding_server().await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        let nt = |content: &str| NewTranscript {
+            owner: "o1".into(),
+            machine: "mac1".into(),
+            project: "p".into(),
+            session_id: "s-w001".into(),
+            agent: "claude-code".into(),
+            content: content.into(),
+            untrusted: false,
+        };
+        let up1 = lt
+            .capture_transcript(&nt("蓝绿发布的第一版正文"))
+            .await
+            .unwrap();
+        assert!(up1.replaced.is_none(), "首写无旧行");
+        // 前置：capture 联动已把首写段送进索引与向量（生产路径本体）
+        let hits = lt.t_index.search("蓝绿", "o1", 5).unwrap();
+        assert_eq!(hits.len(), 1, "首写段应入段索引");
+        assert_eq!(hits[0].0, up1.record.id);
+        assert_eq!(
+            transcript_vec_rows(dir.path(), &up1.record.id),
+            1,
+            "首写段应有向量行"
+        );
+
+        // 轮换（Rewrite）：旧行物理删除（DELETE+INSERT 新 ULID）
+        let up2 = lt
+            .capture_transcript(&nt("完全分叉的另一条回退分支"))
+            .await
+            .unwrap();
+        let (old, kind) = up2.replaced.expect("轮换应携带旧行三态");
+        assert_eq!(kind, crate::ReplaceKind::Rewrite);
+
+        // 旧 id 零残留（双面：段文档 + 段向量行）
+        assert!(
+            lt.t_index.search("蓝绿", "o1", 5).unwrap().is_empty(),
+            "轮换后旧段文档须出索引"
+        );
+        assert_eq!(
+            transcript_vec_rows(dir.path(), &old.id),
+            0,
+            "轮换后旧段向量行须删除"
+        );
+        // 新行双在场
+        let hits = lt.t_index.search("回退分支", "o1", 5).unwrap();
+        assert_eq!(hits.len(), 1, "新段应入段索引");
+        assert_eq!(hits[0].0, up2.record.id);
+        assert_eq!(
+            transcript_vec_rows(dir.path(), &up2.record.id),
+            1,
+            "新段应有向量行"
+        );
+        // 检索面：命中集不含旧 id（两路残留已由直查探针各自锁死——段索引
+        // 空 + 向量行 0；此处整通道复核。常量嵌入 mock 下新段可经向量路
+        // 命中任意查询，故断言锚「旧 id 不在命中集」而非空集）
+        let hits = lt
+            .transcript_search("蓝绿发布", "o1", 5, None)
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().all(|h| h.id != old.id),
+            "旧段不得再命中检索：{hits:?}"
+        );
+        let hits = lt
+            .transcript_search("回退分支", "o1", 5, None)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, up2.record.id);
+    }
+
+    /// 索引守卫的向量面（R-M91-3/7 写入收口在 [`Lingtai::index_transcript`]）：
+    /// untrusted 段与 docs 键域段（`-p` 分量）经 capture 落库但**向量行与
+    /// 段文档双跳过**（隔离的是检索召回——段向量行同样会被
+    /// `transcript_knn` 召回，不能只挡文档）。
+    #[tokio::test]
+    async fn capture_guarded_segments_skip_vector_and_doc() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        lt.set_transcript_enabled(true);
+        let server = any_embedding_server().await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        for (sid, untrusted) in [("s-untr", true), ("doc-p001", false)] {
+            let up = lt
+                .capture_transcript(&NewTranscript {
+                    owner: "o1".into(),
+                    machine: "mac1".into(),
+                    project: "p".into(),
+                    session_id: sid.into(),
+                    agent: "claude-code".into(),
+                    content: "守卫段的正文内容".into(),
+                    untrusted,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                transcript_vec_rows(dir.path(), &up.record.id),
+                0,
+                "{sid}：守卫段不应落向量行"
+            );
+        }
+        assert!(
+            lt.t_index.search("守卫段", "o1", 5).unwrap().is_empty(),
+            "守卫段不应入段索引"
+        );
+        // 行照常落库（隔离的是召回不是删除——读面照常）
+        let rows = lt
+            .store
+            .unprocessed_transcripts(None, 10, true)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2, "行照常落底账");
     }
 
     /// RRF 融合常数 k 注入（M12，`[search] rrf_k` 贯通）：缺省 [`RRF_K`]=60，
@@ -9253,6 +9492,22 @@ mod hybrid_tests {
             now_rfc3339: &str,
         ) -> anyhow::Result<u64> {
             crate::backend::StoreBackend::purge_expired_transcripts(
+                self.inner.as_ref(),
+                retention_days,
+                batch,
+                now_rfc3339,
+            )
+            .await
+        }
+        // M91 T6：trait 扩口（编译期强制补齐）——转发即可（毒针面只覆盖
+        // touch/list）
+        async fn purge_expired_transcripts_ids(
+            &self,
+            retention_days: u32,
+            batch: u32,
+            now_rfc3339: &str,
+        ) -> anyhow::Result<Vec<String>> {
+            crate::backend::StoreBackend::purge_expired_transcripts_ids(
                 self.inner.as_ref(),
                 retention_days,
                 batch,

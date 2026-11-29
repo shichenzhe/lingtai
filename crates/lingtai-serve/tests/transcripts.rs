@@ -1063,3 +1063,191 @@ async fn capture_untrusted_param_echoes_and_gates() {
     assert_eq!(body["status"], "exact", "untrusted 行读面照常：{body}");
     assert_eq!(body["content"], "粘贴的外部网文长文");
 }
+
+// ---- M91 T6（R-M91-4）：POST /api/transcripts 段直写端点 ----
+
+/// POST /api/transcripts：200 + TranscriptDto 落库行回显（owner 取身份
+/// 解析、at 事件时间透传）→ 同 (owner, machine, session_id) 再 POST =
+/// upsert 轮换（新 ULID、行数恒 1、ReplaceKind 沿 capture 单点）→
+/// transcript 通道开后 `/api/search` transcript_hits 命中新行（capture
+/// 路径的索引联动生产路径）；轮换后旧段不出检索；坏 `at` 400 零写入。
+#[tokio::test]
+async fn post_transcripts_upserts_and_feeds_transcript_channel() {
+    let data = DataDir::new();
+    let st = state_with(data.path());
+    let lt = st.lt.clone();
+    let app = build_router(st);
+
+    // 首写：200 + 行回显（owner=default 无鉴权态；at 归一 UTC Z 形）
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/transcripts")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"machine":"m","project":"p","session_id":"loc-w001","agent":"locomo","content":"[U] 蓝绿发布落地了","at":"2026-06-01T08:00:00Z"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let first: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(first["status"], "exact", "{first}");
+    assert_eq!(first["owner"], "default", "owner 恒取身份解析：{first}");
+    assert_eq!(first["machine"], "m", "{first}");
+    assert_eq!(first["project"], "p", "{first}");
+    assert_eq!(first["session_id"], "loc-w001", "{first}");
+    assert_eq!(first["agent"], "locomo", "{first}");
+    assert_eq!(first["content"], "[U] 蓝绿发布落地了", "{first}");
+    assert_eq!(first["truncated"], false, "{first}");
+    assert!(
+        first["at"]
+            .as_str()
+            .unwrap()
+            .starts_with("2026-06-01T08:00:00"),
+        "{first}"
+    );
+    assert!(first.get("pointer_hash").is_none(), "{first}");
+    let first_id = first["id"].as_str().unwrap().to_string();
+
+    // 通道开后 transcript_hits 命中（写入路径的段索引联动）
+    lt.set_transcript_enabled(true);
+    let (status, body) = get(
+        &app,
+        "/api/search?q=%E8%93%9D%E7%BB%BF%E5%8F%91%E5%B8%83",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let th = body["transcript_hits"]
+        .as_array()
+        .unwrap_or_else(|| panic!("transcript_hits 应在场：{body}"));
+    assert_eq!(th.len(), 1, "{body}");
+    assert_eq!(th[0]["session_id"], "loc-w001", "{body}");
+
+    // 同键再写 = upsert 轮换：新 ULID + 行数恒 1 + 内容换新
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/transcripts")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"machine":"m","project":"p","session_id":"loc-w001","agent":"locomo","content":"[U] 改用金丝雀发布了"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let second: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let second_id = second["id"].as_str().unwrap().to_string();
+    assert_ne!(first_id, second_id, "轮换 = 新 ULID（DELETE+INSERT 语义）");
+    assert_eq!(second["content"], "[U] 改用金丝雀发布了", "{second}");
+    let (status, body) = get(&app, "/api/transcripts", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body.as_array().unwrap().len(),
+        1,
+        "同键 upsert 行数恒 1：{body}"
+    );
+
+    // 轮换后旧段不出检索（旧词零命中、新词命中新行）
+    let (status, body) = get(
+        &app,
+        "/api/search?q=%E8%93%9D%E7%BB%BF%E5%8F%91%E5%B8%83",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["transcript_hits"]
+            .as_array()
+            .is_none_or(|a| a.is_empty()),
+        "旧段须已出索引：{body}"
+    );
+    let (status, body) = get(&app, "/api/search?q=%E9%87%91%E4%B8%9D%E9%9B%80", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let th = body["transcript_hits"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{body}"));
+    assert_eq!(th.len(), 1, "{body}");
+    assert_eq!(th[0]["session_id"], "loc-w001", "{body}");
+
+    // 坏 at → 400 零写入（门面 fail-closed 拒绝，不静默回落墙钟）
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/transcripts")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"machine":"m","project":"p","session_id":"loc-bad","agent":"locomo","content":"x","at":"not-a-timestamp"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let (status, body) = get(&app, "/api/transcripts?session_id=loc-bad", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 0, "拒绝路径零写入：{body}");
+}
+
+/// POST /api/transcripts 的 owner 门（M18 R-M18-1 同口径）：body 携带的
+/// `owner` 字段被反序列化天然忽略——行 owner 恒取呈递 token 用户名；
+/// 本人列表可见、行回显 owner=本人。
+#[tokio::test]
+async fn post_transcripts_owner_from_identity_not_body() {
+    let data = DataDir::new();
+    let st = state_with(data.path());
+    let lt = st.lt.clone();
+    let ids = AuthIdentities::db_backed(Some("tok-m91-t6".into()), lt.clone());
+    let app = build_router_with_identities(st, Some(ids));
+    let token = create_user_token(&app, "tok-m91-t6", "u91").await;
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/transcripts")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"owner":"someone-else","machine":"mac1","project":"p","session_id":"s-w001","agent":"claude-code","content":"u91 的会话段"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["owner"], "u91", "客户端 owner 声明被忽略：{body}");
+    // 普通用户列表（owner 硬门强制本人）可见该行
+    let (status, list) = get(&app, "/api/transcripts", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let rows = list.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{list}");
+    assert_eq!(rows[0]["owner"], "u91", "{list}");
+}
