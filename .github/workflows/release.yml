@@ -10,7 +10,7 @@ on:
   workflow_dispatch: {}
 
 permissions:
-  contents: write
+  contents: read   # 顶层收紧为只读；仅 release job 局部提权（最小权限，M90 终审 Minor）
 
 jobs:
   build-macos:
@@ -143,6 +143,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')   # dry-run 不建 Release（R-M90-7）
     needs: [build-macos, build-linux-x64, build-linux-arm64, build-windows]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # 建 Release/上传资产需要写；其余 job 保持顶层只读
     steps:
       - uses: actions/checkout@v4
       - name: tag ↔ Cargo.toml 一致性校验（R-M90-8）

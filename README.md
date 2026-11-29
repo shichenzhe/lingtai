@@ -76,7 +76,7 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/shichenzhe/lingtai/main/install.ps1 | iex
 ```
 
-Installs to `~/.local/bin` by default (`%LOCALAPPDATA%\lingtai\bin` on Windows), writing itself into the shell rc automatically when not on PATH; re-running upgrades in place. Pin a version with `--version vX.Y.Z` / `$LINGTAI_VERSION`; mirror base via `$LINGTAI_DOWNLOAD_BASE`; custom directory via `--install-dir`. Linux binaries require glibc ≥ 2.35 + libssl3 (any mainstream distro since 2022); more in docs/deployment.md "Distribution and installation".
+Installs to `~/.local/bin` by default (`%LOCALAPPDATA%\lingtai\bin` on Windows); on Unix, appends to your shell rc automatically when not on PATH (Windows: user PATH via the registry); re-running upgrades in place. Pin a version with `--version vX.Y.Z` / `$LINGTAI_VERSION`; mirror base via `$LINGTAI_DOWNLOAD_BASE`; custom directory via `--install-dir`. Linux binaries require glibc ≥ 2.35 + libssl3 — mainstream distros since 2022 qualify, but RHEL/Alma/Rocky 9 (glibc 2.34) do not; more in docs/deployment.md "Distribution and installation".
 
 Building from source (the fallback): `cargo build --release` (Rust 1.85+, binary at `./target/release/lingtai`).
 

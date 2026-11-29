@@ -8,6 +8,11 @@ param(
     [string]$InstallDir
 )
 $ErrorActionPreference = "Stop"
+# PS 5.1 加固（M90 终审 Important-1）：主力宿主是系统 PowerShell 5.1——
+# 静音进度条 + 强制 TLS 1.2（5.1 缺省协议不含 TLS 1.2，github 下载首步即失败；
+# IE 引擎未初始化的机器另需 -UseBasicParsing，见下方两处下载）。pwsh 7 下无害（等效或被忽略）。
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $Repo = "shichenzhe/lingtai"
 $Base = if ($env:LINGTAI_DOWNLOAD_BASE) { $env:LINGTAI_DOWNLOAD_BASE } else { "https://github.com/$Repo/releases/download" }
@@ -33,8 +38,8 @@ $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 try {
     Write-Host "==> Downloading $Base/$Version/$file"
-    Invoke-WebRequest -Uri "$Base/$Version/$file" -OutFile (Join-Path $tmp $file)
-    Invoke-WebRequest -Uri "$Base/$Version/checksums.txt" -OutFile (Join-Path $tmp "checksums.txt")
+    Invoke-WebRequest -UseBasicParsing -Uri "$Base/$Version/$file" -OutFile (Join-Path $tmp $file)
+    Invoke-WebRequest -UseBasicParsing -Uri "$Base/$Version/checksums.txt" -OutFile (Join-Path $tmp "checksums.txt")
 
     $expected = (Select-String -Path (Join-Path $tmp "checksums.txt") `
         -Pattern ("^([0-9a-f]{64})\s+" + [regex]::Escape($file))).Matches.Groups[1].Value

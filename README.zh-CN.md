@@ -76,7 +76,7 @@ Windows（PowerShell）：
 irm https://raw.githubusercontent.com/shichenzhe/lingtai/main/install.ps1 | iex
 ```
 
-缺省装 `~/.local/bin`（Windows `%LOCALAPPDATA%\lingtai\bin`），不在 PATH 时自动写入 shell rc；重跑即升级。指定版本 `--version vX.Y.Z` / `$LINGTAI_VERSION`；镜像基座 `$LINGTAI_DOWNLOAD_BASE`；自定目录 `--install-dir`。Linux 产物要求 glibc ≥ 2.35 + libssl3（2022 后主流发行版）；更多见 docs/deployment.zh-CN.md「分发与安装」。
+缺省装 `~/.local/bin`（Windows `%LOCALAPPDATA%\lingtai\bin`）；unix 下不在 PATH 时自动追加 shell rc（Windows 经注册表写用户 PATH）；重跑即升级。指定版本 `--version vX.Y.Z` / `$LINGTAI_VERSION`；镜像基座 `$LINGTAI_DOWNLOAD_BASE`；自定目录 `--install-dir`。Linux 产物要求 glibc ≥ 2.35 + libssl3——2022 后主流发行版满足，但 RHEL/Alma/Rocky 9（glibc 2.34）不满足；更多见 docs/deployment.zh-CN.md「分发与安装」。
 
 源码构建（备选）：`cargo build --release`（Rust 1.85+，产物 `./target/release/lingtai`）。
 
