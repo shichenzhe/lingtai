@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="648" viewBox="0 0 1000 648" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#5F6368"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1000" height="648" fill="#FFFFFF"/>
+
+  <!-- Title -->
+  <text x="500" y="38" font-size="16" font-weight="bold" fill="#202124" text-anchor="middle">Governance Flows: Proposals &amp; Conflicts</text>
+
+  <!-- Column titles -->
+  <text x="235" y="68" font-size="14" font-weight="bold" fill="#202124" text-anchor="middle">Proposal flow</text>
+  <text x="750" y="68" font-size="14" font-weight="bold" fill="#202124" text-anchor="middle">Conflict flow</text>
+
+  <!-- ===== Left half: proposal flow ===== -->
+  <g>
+    <rect x="40" y="84" width="190" height="68" rx="10" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="135" y="108" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">agent files proposal</text>
+    <text x="135" y="128" font-size="10" fill="#5F6368" text-anchor="middle">mem_edit / mem_deprecate</text>
+    <text x="135" y="144" font-size="10" fill="#5F6368" text-anchor="middle">proposal only, no DB write</text>
+  </g>
+  <line x1="135" y1="156" x2="135" y2="172" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="40" y="176" width="190" height="60" rx="10" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="135" y="200" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">review queue /review</text>
+    <text x="135" y="220" font-size="10" fill="#5F6368" text-anchor="middle">human reviews each one</text>
+  </g>
+  <line x1="135" y1="240" x2="135" y2="258" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="40" y="262" width="190" height="50" rx="10" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="135" y="292" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">human decision</text>
+  </g>
+  <line x1="100" y1="316" x2="100" y2="334" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <path d="M 234 287 H 340 V 334" fill="none" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="40" y="338" width="190" height="58" rx="10" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="135" y="362" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">apply</text>
+    <text x="135" y="382" font-size="10.5" fill="#5F6368" text-anchor="middle">applied in one transaction</text>
+  </g>
+  <g>
+    <rect x="250" y="338" width="180" height="58" rx="10" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="340" y="362" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">reject</text>
+    <text x="340" y="382" font-size="10" fill="#5F6368" text-anchor="middle">proposal closed · no DB write</text>
+  </g>
+
+  <!-- ===== Right half: conflict flow ===== -->
+  <g>
+    <rect x="550" y="84" width="200" height="68" rx="10" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="650" y="108" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">dream audit</text>
+    <text x="650" y="128" font-size="10.5" fill="#5F6368" text-anchor="middle">detects conflicts</text>
+    <text x="650" y="144" font-size="10" fill="#5F6368" text-anchor="middle">hook inside encode</text>
+  </g>
+  <line x1="650" y1="156" x2="650" y2="172" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="550" y="176" width="200" height="60" rx="10" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="650" y="200" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">conflicts queue</text>
+    <text x="650" y="220" font-size="10" fill="#5F6368" text-anchor="middle">GET /api/conflicts</text>
+  </g>
+  <line x1="650" y1="240" x2="650" y2="258" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="550" y="262" width="200" height="50" rx="10" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="650" y="292" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">human adjudication</text>
+  </g>
+
+  <!-- Four-branch fork -->
+  <line x1="650" y1="316" x2="650" y2="322" stroke="#5F6368" stroke-width="1.4"/>
+  <line x1="597" y1="322" x2="900" y2="322" stroke="#5F6368" stroke-width="1.4"/>
+  <line x1="597" y1="322" x2="597" y2="334" stroke="#5F6368" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <line x1="698" y1="322" x2="698" y2="334" stroke="#5F6368" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <line x1="799" y1="322" x2="799" y2="334" stroke="#5F6368" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <line x1="900" y1="322" x2="900" y2="334" stroke="#5F6368" stroke-width="1.4" marker-end="url(#arrow)"/>
+
+  <g>
+    <rect x="550" y="338" width="95" height="58" rx="9" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="597" y="362" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">keep A</text>
+    <text x="597" y="382" font-size="10" fill="#5F6368" text-anchor="middle">keep side A</text>
+  </g>
+  <g>
+    <rect x="651" y="338" width="95" height="58" rx="9" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="698" y="362" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">keep B</text>
+    <text x="698" y="382" font-size="10" fill="#5F6368" text-anchor="middle">keep side B</text>
+  </g>
+  <g>
+    <rect x="752" y="338" width="95" height="58" rx="9" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="799" y="362" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">merge</text>
+    <text x="799" y="382" font-size="10" fill="#5F6368" text-anchor="middle">merge into one</text>
+  </g>
+  <g>
+    <rect x="853" y="338" width="95" height="58" rx="9" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="900" y="362" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">discard</text>
+    <text x="900" y="382" font-size="10" fill="#5F6368" text-anchor="middle">set aside</text>
+  </g>
+
+  <!-- Four branches converge into final state -->
+  <line x1="597" y1="396" x2="597" y2="410" stroke="#5F6368" stroke-width="1.4"/>
+  <line x1="698" y1="396" x2="698" y2="410" stroke="#5F6368" stroke-width="1.4"/>
+  <line x1="799" y1="396" x2="799" y2="410" stroke="#5F6368" stroke-width="1.4"/>
+  <line x1="900" y1="396" x2="900" y2="410" stroke="#5F6368" stroke-width="1.4"/>
+  <line x1="597" y1="410" x2="900" y2="410" stroke="#5F6368" stroke-width="1.4"/>
+  <line x1="650" y1="410" x2="650" y2="418" stroke="#5F6368" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="550" y="422" width="200" height="50" rx="10" fill="#E6D4F9" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="650" y="443" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">final state</text>
+    <text x="650" y="463" font-size="10.5" fill="#5F6368" text-anchor="middle">decision persisted</text>
+  </g>
+
+  <!-- ===== Shared middle gutter: version chain bar ===== -->
+  <text x="500" y="102" font-size="10.5" fill="#5F6368" text-anchor="middle">shared</text>
+  <g>
+    <rect x="468" y="110" width="64" height="350" rx="10" fill="#E6D4F9" stroke="#A142F4" stroke-width="1.5"/>
+    <text transform="rotate(90 500 285)" x="500" y="285" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">Version chain (rollback)</text>
+  </g>
+  <line x1="434" y1="367" x2="464" y2="367" stroke="#5F6368" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+  <line x1="546" y1="367" x2="536" y2="367" stroke="#5F6368" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+  <line x1="500" y1="464" x2="500" y2="504" stroke="#5F6368" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+
+  <!-- ===== Bottom: events audit stream ===== -->
+  <g>
+    <rect x="100" y="508" width="800" height="50" rx="10" fill="#E6D4F9" stroke="#A142F4" stroke-width="1.5"/>
+    <text x="500" y="538" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">events global audit stream — apply · reject · conflict adjudication, all recorded</text>
+  </g>
+  <line x1="135" y1="400" x2="135" y2="504" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="340" y1="400" x2="340" y2="504" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="650" y1="476" x2="650" y2="504" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- Bottom note -->
+  <rect x="150" y="578" width="700" height="44" rx="10" fill="#F1F3F4"/>
+  <text x="500" y="606" font-size="12.5" fill="#202124" text-anchor="middle">Conflicts never auto-adjudicated — machines detect, humans decide</text>
+</svg>
