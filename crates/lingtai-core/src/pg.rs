@@ -3033,6 +3033,42 @@ impl StoreBackend for PgStore {
         u64::try_from(n).context("count 溢出")
     }
 
+    /// （M93 T10，R-M93-5）trait
+    /// [`StoreBackend::tombstone_transcript_sessions`] 的 PG 实现：与
+    /// SQLite 版逐键 UPDATE 同语义（`purged_at IS NULL` 幂等门）；`now`
+    /// /`purged_at` 绑 TIMESTAMPTZ（列型，同 M83 purge 面）。
+    async fn tombstone_transcript_sessions(
+        &self,
+        owner: &str,
+        machine: &str,
+        session_ids: &[String],
+        now_rfc3339: &str,
+    ) -> anyhow::Result<u64> {
+        if session_ids.is_empty() {
+            return Ok(0);
+        }
+        let now_dt = chrono::DateTime::parse_from_rfc3339(now_rfc3339)
+            .context("parse now (M93 T10)")?
+            .with_timezone(&Utc);
+        let mut n = 0u64;
+        for sid in session_ids {
+            n += sqlx::query(
+                "UPDATE transcripts SET content = '', purged_at = $4
+                 WHERE owner = $1 AND machine = $2 AND session_id = $3
+                   AND purged_at IS NULL",
+            )
+            .bind(owner)
+            .bind(machine)
+            .bind(sid)
+            .bind(now_dt)
+            .execute(&self.pool)
+            .await
+            .context("tombstone transcript sessions (M93 T10)")?
+            .rows_affected();
+        }
+        Ok(n)
+    }
+
     /// （M56，spec §1）per-user 导出投影（trait 文档同语义）：memories =
     /// `personal:<username>` **全 status**；transcripts = owner 等值。判主
     /// 谓词与 SQLite 版**逐字对齐**（M48 personal 通道同式 substr 等值
@@ -5500,6 +5536,33 @@ impl StoreBackend for PgStore {
             .await
             .context("delete dream_state")?;
         Ok(())
+    }
+
+    /// （M93 T10）trait [`StoreBackend::list_dream_state_prefix`] 的 PG
+    /// 实现：`left(key, length($1)) = $1` 字节前缀等值（同 SQLite substr
+    /// 口径，不走 LIKE——键含文件路径，`%`/`_` 合法文件名）；value 列
+    /// 理论可空（get 面容缺同源），NULL 视同空串（解析侧容缺跳过清理，
+    /// 宁多留勿误清）。
+    async fn list_dream_state_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let rows = sqlx::query(
+            "SELECT key, COALESCE(value, '') FROM dream_state
+             WHERE left(key, length($1)) = $1
+             ORDER BY key ASC",
+        )
+        .bind(prefix)
+        .fetch_all(&self.pool)
+        .await
+        .context("list dream_state by prefix (M93 T10)")?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    r.try_get::<String, _>("key")
+                        .context("decode dream_state.key")?,
+                    r.try_get::<String, _>(1)
+                        .context("decode dream_state.value")?,
+                ))
+            })
+            .collect()
     }
 
     /// 导出独立快照（R-M3-5；M6-B2 原子写，R-M6-2：临时名 + rename 两步）：
@@ -10415,6 +10478,180 @@ mod dual_tests {
                 b.get_dream_state("other_key").await.unwrap(),
                 None,
                 "[{name}]"
+            );
+        }
+    }
+
+    /// （M93 T10）`list_dream_state_prefix` 双后端等价：前缀命中 + key ASC
+    /// 确定性序 + 前缀外不收；键含 `%`/`_`（合法文件名字符）不误配——
+    /// substr/left 字节前缀等值，非 LIKE 通配域。
+    #[tokio::test]
+    async fn dream_state_prefix_listing_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            b.set_dream_state("ingest:docs:/r/b%25.md", "1:2;[]")
+                .await
+                .unwrap();
+            b.set_dream_state("ingest:docs:/r/a.md", "3:4;[]")
+                .await
+                .unwrap();
+            b.set_dream_state("ingest:claude-code:/r/a.jsonl", "5:6")
+                .await
+                .unwrap();
+            let kvs = b.list_dream_state_prefix("ingest:docs:").await.unwrap();
+            assert_eq!(
+                kvs,
+                vec![
+                    ("ingest:docs:/r/a.md".to_string(), "3:4;[]".to_string()),
+                    ("ingest:docs:/r/b%25.md".to_string(), "1:2;[]".to_string()),
+                ],
+                "[{name}] 前缀命中 + key ASC；% 键不吞前缀域、前缀外不收"
+            );
+            assert!(
+                b.list_dream_state_prefix("ingest:none:")
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 无命中 = 空"
+            );
+            for (k, _) in &kvs {
+                b.delete_dream_state(k).await.unwrap();
+            }
+            b.delete_dream_state("ingest:claude-code:/r/a.jsonl")
+                .await
+                .unwrap();
+        }
+    }
+
+    /// （M93 T10，R-M93-5）`tombstone_transcript_sessions` 双后端等价：
+    /// 按会话键精确清空（content=''、purged_at 落时刻、行/id/元数据留驻）
+    /// ；幂等（IS NULL 门，重跑 0 且 purged_at 值稳定）；同会话键的他人
+    /// owner 行与他 machine 行不误伤；不存在的会话键 = 0 非错误；空清单
+    /// = 0。**M83 两档豁免不适用**（目标是调用方显式会话键非保留期候选
+    /// ——被 active 记忆引用的行照清，SDD T10 设计分叉）。
+    #[tokio::test]
+    async fn tombstone_transcript_sessions_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let r1 = b
+                .upsert_transcript_tristate(&nt("docs/a-w001", "甲文档全文"))
+                .await
+                .unwrap()
+                .record;
+            let r2 = b
+                .upsert_transcript_tristate(&nt("docs/b-w001", "乙文档全文"))
+                .await
+                .unwrap()
+                .record;
+            // 同会话键他人 owner 行 + 同 owner 他 machine 行：键三元组
+            // 精确匹配的负例
+            let r_other_owner = b
+                .upsert_transcript_tristate(&nt_owner("alice", "docs/a-w001", "他人行"))
+                .await
+                .unwrap()
+                .record;
+            let mut other_machine = nt("docs/a-w001", "他机行");
+            other_machine.machine = "mac9".into();
+            let r_other_machine = b
+                .upsert_transcript_tristate(&other_machine)
+                .await
+                .unwrap()
+                .record;
+            // 被 active 记忆引用 r1（M83 被引用豁免的对照——本面不豁免）
+            let mut m = nm("引用宿主");
+            m.status = MemoryStatus::Active;
+            m.sources = vec![format!("lt:t:mac1:20261130:{}", r1.id)];
+            b.add_memory(&m).await.unwrap();
+
+            assert_eq!(
+                b.tombstone_transcript_sessions(
+                    "default",
+                    "mac1",
+                    &[],
+                    "2026-11-30T00:00:00.000000000Z"
+                )
+                .await
+                .unwrap(),
+                0,
+                "[{name}] 空清单 = 0"
+            );
+            let n = b
+                .tombstone_transcript_sessions(
+                    "default",
+                    "mac1",
+                    &["docs/a-w001".to_string()],
+                    "2026-11-30T00:00:00.000000000Z",
+                )
+                .await
+                .unwrap();
+            assert_eq!(n, 1, "[{name}] 精确命中一行");
+
+            let t1 = b.get_transcript(&r1.id).await.unwrap().unwrap();
+            assert_eq!(t1.content, "", "[{name}] content 清空");
+            assert_eq!(
+                t1.purged_at.as_deref(),
+                Some("2026-11-30T00:00:00.000000000Z"),
+                "[{name}] purged_at 落时刻（RFC3339 串回读）"
+            );
+            assert_eq!(t1.id, r1.id, "[{name}] 行与 id 留驻");
+            assert_eq!(
+                (t1.owner.as_str(), t1.machine.as_str()),
+                ("default", "mac1")
+            );
+            // 负例：同键他人 owner / 同 owner 他 machine 不误伤
+            let t_o = b.get_transcript(&r_other_owner.id).await.unwrap().unwrap();
+            assert!(
+                t_o.purged_at.is_none() && !t_o.content.is_empty(),
+                "[{name}] 他人 owner 不误伤"
+            );
+            let t_m = b
+                .get_transcript(&r_other_machine.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                t_m.purged_at.is_none() && !t_m.content.is_empty(),
+                "[{name}] 他 machine 不误伤"
+            );
+            let t2 = b.get_transcript(&r2.id).await.unwrap().unwrap();
+            assert!(
+                t2.purged_at.is_none() && !t2.content.is_empty(),
+                "[{name}]他会话不误伤"
+            );
+
+            // 幂等：IS NULL 门——重跑 0 且 purged_at 值稳定
+            let n2 = b
+                .tombstone_transcript_sessions(
+                    "default",
+                    "mac1",
+                    &["docs/a-w001".to_string()],
+                    "2026-12-01T00:00:00.000000000Z",
+                )
+                .await
+                .unwrap();
+            assert_eq!(n2, 0, "[{name}] 已 tombstone 行不再触达");
+            assert_eq!(
+                b.get_transcript(&r1.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .purged_at
+                    .as_deref(),
+                Some("2026-11-30T00:00:00.000000000Z"),
+                "[{name}] purged_at 值稳定（不重写）"
+            );
+            // 不存在的会话键 = 0 非错误
+            assert_eq!(
+                b.tombstone_transcript_sessions(
+                    "default",
+                    "mac1",
+                    &["docs/none-w001".to_string()],
+                    "2026-11-30T00:00:00.000000000Z"
+                )
+                .await
+                .unwrap(),
+                0,
+                "[{name}] 缺行 = 0"
             );
         }
     }

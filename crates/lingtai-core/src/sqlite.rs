@@ -2215,6 +2215,39 @@ impl SqliteStore {
         u64::try_from(n).context("count 溢出")
     }
 
+    /// （M93 T10，R-M93-5）trait [`StoreBackend::tombstone_transcript_sessions`]
+    /// 的 SQLite 实现：按 `(owner, machine, session_id)` 逐键 UPDATE
+    /// （docs 孤儿清理是单文件数行的小批量面，非 M83 的批量保留清——
+    /// 免 IN 占位符拼装）；`purged_at IS NULL` 门 = 幂等（已 tombstone 行
+    /// 不重写、`purged_at` 值稳定）。行不存在（清理先于任何成功摄取的
+    /// 竞态）= 0 受影响行，非错误。
+    pub(crate) fn tombstone_transcript_sessions(
+        &self,
+        owner: &str,
+        machine: &str,
+        session_ids: &[String],
+        now_rfc3339: &str,
+    ) -> anyhow::Result<u64> {
+        if session_ids.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.inner.conn.lock().unwrap();
+        let mut n = 0u64;
+        for sid in session_ids {
+            n += u64::try_from(
+                conn.execute(
+                    "UPDATE transcripts SET content = '', purged_at = ?4
+                     WHERE owner = ?1 AND machine = ?2 AND session_id = ?3
+                       AND purged_at IS NULL",
+                    params![owner, machine, sid, now_rfc3339],
+                )
+                .context("tombstone transcript sessions (M93 T10)")?,
+            )
+            .context("tombstone 行数计数溢出")?;
+        }
+        Ok(n)
+    }
+
     /// （M56，spec §1）per-user 导出投影（trait 文档同语义）：memories =
     /// `personal:<username>` **全 status**（不加 status 过滤）；transcripts
     /// = owner 等值。判主谓词与 M48 可见性 personal 通道同式（substr 字节
@@ -5497,6 +5530,22 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.count_expired_transcripts(days, &now)).await
     }
 
+    /// （M93 T10）trait [`StoreBackend::tombstone_transcript_sessions`]
+    /// 桥接（R-M93-5：docs 摄取孤儿清理的行级清空面）。
+    async fn tombstone_transcript_sessions(
+        &self,
+        owner: &str,
+        machine: &str,
+        session_ids: &[String],
+        now_rfc3339: &str,
+    ) -> anyhow::Result<u64> {
+        let store = self.clone();
+        let (owner, machine) = (owner.to_string(), machine.to_string());
+        let (sids, now) = (session_ids.to_vec(), now_rfc3339.to_string());
+        on_blocking_pool(move || store.tombstone_transcript_sessions(&owner, &machine, &sids, &now))
+            .await
+    }
+
     /// （M56，spec §1）per-user 导出投影：同步实现
     /// [`SqliteStore::export_user_data`] 的语义契约（trait 文档同语义）。
     async fn export_user_data(&self, username: &str) -> anyhow::Result<ExportBundle> {
@@ -6109,6 +6158,27 @@ impl StoreBackend for SqliteStore {
             let conn = store.inner.conn.lock().unwrap();
             conn.execute("DELETE FROM dream_state WHERE key = ?1", params![key])?;
             Ok(())
+        })
+        .await
+    }
+
+    /// （M93 T10）trait [`StoreBackend::list_dream_state_prefix`] 桥接。
+    async fn list_dream_state_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let store = self.clone();
+        let prefix = prefix.to_string();
+        on_blocking_pool(move || {
+            let conn = store.inner.conn.lock().unwrap();
+            // 字节前缀等值（substr 定长截取比对）——不走 LIKE：键含文件
+            // 路径，`%`/`_` 是合法文件名字符，通配域会误配
+            let mut stmt = conn.prepare(
+                "SELECT key, value FROM dream_state
+                 WHERE substr(key, 1, length(?1)) = ?1
+                 ORDER BY key ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![prefix], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
         })
         .await
     }

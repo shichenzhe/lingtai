@@ -1051,6 +1051,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 - **transcripts 租户隔离**：
   - **default_user 同名冲突**——配置为具名 owner 同名值时同落 `personal:alice`，audit 反解恒取 default、画像单键后写覆盖（版本链留痕可回滚）；
   - **/mcp 共享 default 租户**——经工具层钳制收窄：非超管直挂会话的采集 owner 被钳制为本人 sub 落本人账；恒落 default 的只剩超管/无鉴权直挂会话〔不带钳制身份〕，其 rewrite 联动跨库全量命中（撞键面 = 超管/无鉴权面）。
+- **docs 摄取孤儿清理**（M93，仅 serve 调度面，语义见 [docs/integrations.md](integrations.zh-CN.md) §6.4）：diff 域收口在本轮成功扫描的 root 内——root 移出配置/扫描失败 = 观测缺失非文件消失，不清（防「关掉 docs 扫描 = 抹全部 transcripts」的破坏性惊讶）；root 目录整体删除视同文件消失（tombstone 后放回可自愈）；升级前旧水位无会话清单容缺跳过（abs → session_id 不可逆，该文件重摄取一次后纳入）；M83 两档豁免（被引用/未提炼）不适用——触发是事实源消失而非保留期，派生记忆不动、`lt:t:` 指针消费面回 purged 占位（M93 T9 面）。
 - **pg_search 形态**：
   - TopK 两列 (score,id) 下推 0.27.0 不支持（tiebreak 在 Rust 侧）；pdb.jieba 把空格作 token（查询侧必须预分词数组，已内化）；
   - paradedb 每表单 bm25 索引（加列须 DROP+CREATE）；extversion ≥ 0.25 代际门；

@@ -312,3 +312,161 @@ docs = ["{}"]
             .collect::<Vec<_>>()
     );
 }
+
+// ---- M93 T10：docs 摄取孤儿清理（R-M93-5，M87-b 跟进）----
+
+/// 行级取回助手：`list_transcripts(include_purged)` 定位（M83 R-M83-7
+/// 治理面——tombstone 行默认缺席）+ `get_transcript` 下钻拿全文与
+/// purged_at。
+async fn transcript_row(st: &AppState, session_id: &str) -> lingtai_core::model::TranscriptRecord {
+    use lingtai_core::backend::TranscriptFilter;
+    let f = TranscriptFilter {
+        session_id: Some(session_id.into()),
+        include_purged: true,
+        ..Default::default()
+    };
+    let listed = st.lt.store.list_transcripts(&f, 10, 0).await.unwrap();
+    let id = listed
+        .iter()
+        .find(|t| t.session_id == session_id)
+        .unwrap_or_else(|| panic!("段 {session_id} 的 transcripts 行应在场（include_purged）"))
+        .id
+        .clone();
+    st.lt.store.get_transcript(&id).await.unwrap().unwrap()
+}
+
+/// 水位键助手：`ingest:docs:<abs>`。
+fn docs_wm_key(p: &std::path::Path) -> String {
+    format!("ingest:docs:{}", p.display())
+}
+
+/// （M93 T10，R-M93-5）docs 源文件孤儿清理全链：两文件摄取 → 删 a →
+/// 轮 2 清理（a 行 tombstone 化〔content 清空、purged_at 落时刻、行与
+/// id 留驻〕+ 水位键抹除；b 行与水位照常；派生记忆不动）→ 放回 a
+/// （mtime 更新）→ 轮 3 重新摄取且 purged_at 清除（DELETE+INSERT 新行，
+/// 双现场核 ②）。
+#[tokio::test]
+async fn ingest_sched_tombstones_removed_source_files() {
+    let data = tempfile::tempdir().unwrap();
+    let st = test_state(data.path());
+    let outer = tempfile::tempdir().unwrap();
+    let mydocs = outer.path().join("mydocs");
+    std::fs::create_dir_all(&mydocs).unwrap();
+    let a = mydocs.join("a.md");
+    let b = mydocs.join("b.md");
+    std::fs::write(&a, "# 甲\n文档甲正文").unwrap();
+    std::fs::write(&b, "# 乙\n文档乙正文").unwrap();
+    age_file(&a);
+    age_file(&b);
+
+    let mut roots = HashMap::new();
+    roots.insert("docs".to_string(), vec![mydocs.clone()]);
+    let agents = vec!["docs".to_string()];
+    let quiet = Duration::from_secs(0);
+
+    // 轮 1：两文件摄取（水位值 v2 携会话清单）
+    lingtai_serve::ingest_sched::tick_once(&st, &agents, &roots, quiet)
+        .await
+        .unwrap();
+    let ra = transcript_row(&st, "mydocs/a-w001").await;
+    let rb = transcript_row(&st, "mydocs/b-w001").await;
+    assert_eq!(ra.content, "[U] # 甲\n文档甲正文");
+    assert_eq!(rb.content, "[U] # 乙\n文档乙正文");
+    assert!(ra.purged_at.is_none() && rb.purged_at.is_none());
+    assert!(
+        st.lt
+            .store
+            .get_dream_state(&docs_wm_key(&a))
+            .await
+            .unwrap()
+            .is_some()
+            && st
+                .lt
+                .store
+                .get_dream_state(&docs_wm_key(&b))
+                .await
+                .unwrap()
+                .is_some(),
+        "两文件水位键已写"
+    );
+
+    // 派生记忆宿主：active 记忆经 `lt:t:` 行 id 指针引用 a 行——R-M93-5
+    //「派生记忆不动」的行为锚
+    let mem_src = lingtai_core::model::NewMemory {
+        title: Some("甲文档派生".into()),
+        body: "从文档甲提炼的语义".into(),
+        status: lingtai_core::model::MemoryStatus::Active,
+        sources: vec![format!("lt:t:{}:{}:{}", ra.machine, "20261130", ra.id)],
+        ..Default::default()
+    };
+    let mem = st.lt.store.add_memory(&mem_src).await.unwrap();
+    assert_eq!(mem.status, lingtai_core::model::MemoryStatus::Active);
+
+    // 删 a → 轮 2：孤儿清理
+    std::fs::remove_file(&a).unwrap();
+    lingtai_serve::ingest_sched::tick_once(&st, &agents, &roots, quiet)
+        .await
+        .unwrap();
+    let ra2 = transcript_row(&st, "mydocs/a-w001").await;
+    assert_eq!(
+        ra2.content, "",
+        "a 源文件消失：content 清空（M83 tombstone 语义）"
+    );
+    assert!(ra2.purged_at.is_some(), "a 行 purged_at 落时刻");
+    assert_eq!(ra2.id, ra.id, "行与 id 留驻（tombstone 非 DELETE）");
+    assert_eq!(ra2.owner, "default", "元数据留驻（owner 口径同摄取）");
+    assert!(
+        st.lt
+            .store
+            .get_dream_state(&docs_wm_key(&a))
+            .await
+            .unwrap()
+            .is_none(),
+        "a 水位键已抹除"
+    );
+    // b 照常：行、水位都不动
+    let rb2 = transcript_row(&st, "mydocs/b-w001").await;
+    assert_eq!(rb2.content, "[U] # 乙\n文档乙正文", "b 原文保留");
+    assert!(rb2.purged_at.is_none(), "b 不被清理");
+    assert!(
+        st.lt
+            .store
+            .get_dream_state(&docs_wm_key(&b))
+            .await
+            .unwrap()
+            .is_some(),
+        "b 水位不动"
+    );
+    // 派生记忆不动：仍 active、body 不变（R-M93-5）
+    let m2 = st.lt.store.get_memory(&mem.id).await.unwrap().unwrap();
+    assert_eq!(m2.status, lingtai_core::model::MemoryStatus::Active);
+    assert_eq!(m2.body, "从文档甲提炼的语义");
+
+    // 放回 a（mtime = 现在，较摄取时更新）→ 轮 3：重新摄取 + purged_at
+    // 清除（双现场核 ②：DELETE+INSERT 新行恒 purged_at NULL）
+    std::fs::write(&a, "# 甲\n文档甲正文").unwrap();
+    lingtai_serve::ingest_sched::tick_once(&st, &agents, &roots, quiet)
+        .await
+        .unwrap();
+    let ra3 = transcript_row(&st, "mydocs/a-w001").await;
+    assert!(ra3.purged_at.is_none(), "放回重摄取清 purged_at（恢复面）");
+    assert_eq!(ra3.content, "[U] # 甲\n文档甲正文", "原文恢复");
+    assert_ne!(ra3.id, ra.id, "重摄取 = 新行（每次新 ULID）");
+    assert!(
+        st.lt
+            .store
+            .get_dream_state(&docs_wm_key(&a))
+            .await
+            .unwrap()
+            .is_some(),
+        "水位键重建"
+    );
+    // 恢复不触发 Rewrite 软失效：classify("", content) = Growth（空串是
+    // 任意串前缀）——invalidate_on_rewrite 缺省 true 下派生记忆仍 active
+    let m3 = st.lt.store.get_memory(&mem.id).await.unwrap().unwrap();
+    assert_eq!(
+        m3.status,
+        lingtai_core::model::MemoryStatus::Active,
+        "恢复是 Growth 非 Rewrite：不软失效派生记忆"
+    );
+}

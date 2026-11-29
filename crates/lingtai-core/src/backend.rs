@@ -1625,6 +1625,24 @@ pub trait StoreBackend: Send + Sync {
         now_rfc3339: &str,
     ) -> anyhow::Result<u64>;
 
+    /// （M93 T10，R-M93-5）按 `(owner, machine, session_id)` 精确 tombstone：
+    /// 命中行 `content` 置空 + `purged_at` 落 `now_rfc3339`，行与元数据留驻
+    /// ——**tombstone 语义与 [`Self::purge_expired_transcripts`] 同源复用**
+    /// （M83 零件：content 清空、`lt:t:` 指针消费面回占位、include_purged
+    /// 治理面可见）。差异面（实现裁定，SDD T10 设计分叉）：目标是调用方
+    /// 显式给出的会话键非保留期候选，故 **M83 两档豁免（被引用/未提炼）
+    /// 不适用**——docs 摄取孤儿清理的触发是事实源消失（源文件已删，原文
+    /// 客观不存在，tombstone 是诚实记录；派生记忆不动由调用方语义保证）。
+    /// 仅触达 `purged_at IS NULL` 行（幂等：已 tombstone 行不重写、值稳定，
+    /// 口径同 M83 候选谓词）；返回新 tombstone 行数（0 = 无命中或均已清）。
+    async fn tombstone_transcript_sessions(
+        &self,
+        owner: &str,
+        machine: &str,
+        session_ids: &[String],
+        now_rfc3339: &str,
+    ) -> anyhow::Result<u64>;
+
     /// （M56，spec §1）per-user 导出投影（GDPR Art.20 可携带权的数据面
     /// 底座，见 [`ExportBundle`]）：memories = `personal:<username>` 的
     /// **全部 status** 行（含 conflict/archived/pending——数据主体有权
@@ -1722,6 +1740,13 @@ pub trait StoreBackend: Send + Sync {
     /// 删 kv 行（M64 I-3 修复波：webhook attempts 计数清退——UPSERT 空串
     /// 哨兵会无界累积行，删除才是真清理）。键不存在 = 幂等无操作。
     async fn delete_dream_state(&self, key: &str) -> anyhow::Result<()>;
+
+    /// （M93 T10）前缀枚举 dream_state 键值对（`key ASC` 确定性序）——
+    /// serve docs 孤儿清理的水位键集来源（`ingest:docs:` 前缀）。前缀匹配
+    /// 是**字节前缀等值**（substr/left 定长截取比对，非 LIKE 通配——键含
+    /// 文件路径，`%`/`_` 是合法文件名字符，LIKE 域会误配）。M93 前该表
+    /// 只有逐键 get/set/delete；本口只读不改。
+    async fn list_dream_state_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>>;
 
     /// L0 会话摘要的输入窗口（M13-TB，spec §12.9-2）：**该 owner** 的会话按
     /// `(machine, session_id)` 去重后 `at` 降序（同分 id 降序定序）取前

@@ -1029,6 +1029,28 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     async fn delete_dream_state(&self, key: &str) -> anyhow::Result<()> {
         lingtai_core::backend::StoreBackend::delete_dream_state(self.inner.as_ref(), key).await
     }
+    // M93 T10（trait 义务——纯转发，毒针面只覆盖 transcript/memory 读）
+    async fn list_dream_state_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
+        lingtai_core::backend::StoreBackend::list_dream_state_prefix(self.inner.as_ref(), prefix)
+            .await
+    }
+    // M93 T10（trait 义务——纯转发）
+    async fn tombstone_transcript_sessions(
+        &self,
+        owner: &str,
+        machine: &str,
+        session_ids: &[String],
+        now_rfc3339: &str,
+    ) -> anyhow::Result<u64> {
+        lingtai_core::backend::StoreBackend::tombstone_transcript_sessions(
+            self.inner.as_ref(),
+            owner,
+            machine,
+            session_ids,
+            now_rfc3339,
+        )
+        .await
+    }
     async fn add_memory(
         &self,
         m: &lingtai_core::model::NewMemory,

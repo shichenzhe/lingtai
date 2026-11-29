@@ -8629,6 +8629,30 @@ mod hybrid_tests {
         async fn delete_dream_state(&self, key: &str) -> anyhow::Result<()> {
             crate::backend::StoreBackend::delete_dream_state(self.inner.as_ref(), key).await
         }
+        // M93 T10（trait 义务——纯转发，毒针面只覆盖 touch/list）
+        async fn list_dream_state_prefix(
+            &self,
+            prefix: &str,
+        ) -> anyhow::Result<Vec<(String, String)>> {
+            crate::backend::StoreBackend::list_dream_state_prefix(self.inner.as_ref(), prefix).await
+        }
+        // M93 T10（trait 义务——纯转发）
+        async fn tombstone_transcript_sessions(
+            &self,
+            owner: &str,
+            machine: &str,
+            session_ids: &[String],
+            now_rfc3339: &str,
+        ) -> anyhow::Result<u64> {
+            crate::backend::StoreBackend::tombstone_transcript_sessions(
+                self.inner.as_ref(),
+                owner,
+                machine,
+                session_ids,
+                now_rfc3339,
+            )
+            .await
+        }
         async fn recent_session_transcripts(
             &self,
             owner: &str,
