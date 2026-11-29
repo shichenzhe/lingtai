@@ -1579,29 +1579,34 @@ pub trait StoreBackend: Send + Sync {
 
     /// （M91 T5，spec 2026-11-29 §1.2）段邻查：`seg_session_id` 形如
     /// `{key}-w{nnn}`（ingest 切段公共层窗编号后缀，解析与 lib.rs
-    /// `session_key_of` 同键域），返回**同 owner+machine+key** 的
+    /// `session_key_of` 同键域），返回**与主段同 owner+machine+key** 的
     /// `w ∈ [nnn-adjacent, nnn+adjacent]` 各段（不含自身），按 w 数值
     /// 升序（`-w9` < `-w10`——字典序不保数值序，排序在解析后数值域）。
     /// `adjacent = 0` / 形态不符（末位 `-w` 分量非纯数字 / 无分量——
     /// 非 ingest 段落不参与邻扩）→ 空 Vec 不触库。
     ///
-    /// 锚定两步：①`session_id` 等值取锚行 `(owner, machine)`——
-    /// `(owner, machine, session_id)` 唯一索引下同 owner 至多一行；
-    /// **跨 owner 同 session_id 碰撞**（生产键域 `<ts>_<uuid>` / root
-    /// 前缀实际唯一，属病态残态）取 `(owner, machine)` 字典序首行
-    /// （确定性——两后端同序，邻段不跨 owner 组混出）；②同 owner+
-    /// machine 前缀收窄（`session_id LIKE '{key}-w%'`——键唯一索引
-    /// `(owner, machine, session_id)` 前缀可用；两后端 LIKE 大小写
-    /// 宽容差异不外溢：key 精确等值与 w 窗在 Rust 侧收口，sqlite
-    /// ASCII 不敏感多收的异键行被 key 精确比较剔除）。tombstone 行
-    /// （`purged_at` 非空——content 已置空无信息量）缺席（读面默认
-    /// 口径，[`Self::list_transcripts`] 一致）；untrusted 行照常
-    /// （M86：隔离的是提炼不是删除，读面照常）。单行 decode 容错
+    /// **owner+machine 锚定形参**（fix-1，R-M91-10 控制器裁定）：原
+    /// brief 签名只带 `seg_session_id`，锚定需自 `session_id` 等值反查
+    /// `(owner, machine)`——跨 owner 同 session_id 碰撞时字典序首组的
+    /// **他用户段**会随附进检索方上下文（M76 身份钳制底线的泄漏路径，
+    /// 回归测试 `adjacent_segments_owner_scoped_under_session_id_
+    /// collision` 锁死）。`owner`/`machine` 由调用方从主段
+    /// [`TranscriptRecord`] 透传（[`crate::Lingtai::transcript_search`]
+    /// 组装点持 `by_id` 行集），SQL 侧 `owner = ? AND machine = ?`
+    /// 等值下推（键唯一索引 `(owner, machine, session_id)` 前缀可用）
+    /// ——锚定与返回段都限定主段身份，碰撞组不混出。前缀收窄
+    /// （`session_id LIKE '{key}-w%'`——[`escape_like`] 按字面；两后端
+    /// LIKE 大小写宽容差异不外溢：key 精确等值与 w 窗在 Rust 侧收口）。
+    /// tombstone 行（`purged_at` 非空——content 已置空无信息量）缺席
+    /// （读面默认口径，[`Self::list_transcripts`] 一致）；untrusted 行
+    /// 照常（M86：隔离的是提炼不是删除，读面照常）。单行 decode 容错
     /// （warn + 跳过，[`Self::get_transcripts_by_ids`] 控制器裁定
     /// 同款）。
     async fn transcript_neighbors(
         &self,
         seg_session_id: &str,
+        owner: &str,
+        machine: &str,
         adjacent: usize,
     ) -> anyhow::Result<Vec<TranscriptRecord>>;
 

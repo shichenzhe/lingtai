@@ -3063,9 +3063,8 @@ impl StoreBackend for PgStore {
     }
 
     /// （M91 T5，spec 2026-11-29 §1.2）段邻查：trait
-    /// [`StoreBackend::transcript_neighbors`] 的 PG 实现——锚行
-    /// `session_id` 等值取 `(owner, machine)`（跨 owner 碰撞取字典序
-    /// 首行，确定性——与 SQLite 侧同序）→ 同 owner+machine 前缀收窄
+    /// [`StoreBackend::transcript_neighbors`] 的 PG 实现——owner+
+    /// machine 等值下推（主段身份锚定，fix-1 R-M91-10）+ 前缀收窄
     /// （LIKE + [`escape_like`] 按字面；PG LIKE 大小写敏感较 sqlite
     /// 更紧，key 精确等值在 Rust 侧收口后两后端结果集等价）→ w 闭窗
     /// 判定与数值升序同在 Rust 侧（两后端共用同一过滤/排序事实源）。
@@ -3074,6 +3073,8 @@ impl StoreBackend for PgStore {
     async fn transcript_neighbors(
         &self,
         seg_session_id: &str,
+        owner: &str,
+        machine: &str,
         adjacent: usize,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let Some((key, w)) = crate::backend::parse_segment_session_id(seg_session_id) else {
@@ -3082,24 +3083,6 @@ impl StoreBackend for PgStore {
         if adjacent == 0 {
             return Ok(Vec::new());
         }
-        let anchor = sqlx::query(
-            "SELECT owner, machine FROM transcripts
-             WHERE session_id = $1 AND purged_at IS NULL
-             ORDER BY owner ASC, machine ASC LIMIT 1",
-        )
-        .bind(seg_session_id)
-        .fetch_optional(&self.pool)
-        .await
-        .context("anchor transcript segment for neighbors")?;
-        let Some(anchor) = anchor else {
-            return Ok(Vec::new());
-        };
-        let owner: String = anchor
-            .try_get(0)
-            .context("decode anchor transcripts.owner")?;
-        let machine: String = anchor
-            .try_get(1)
-            .context("decode anchor transcripts.machine")?;
         let pattern = format!("{}-w%", escape_like(key));
         let rows = sqlx::query(
             "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
@@ -3108,8 +3091,8 @@ impl StoreBackend for PgStore {
              WHERE owner = $1 AND machine = $2 AND session_id LIKE $3 ESCAPE '\\'
                AND purged_at IS NULL",
         )
-        .bind(owner)
-        .bind(machine)
+        .bind(owner.to_string())
+        .bind(machine.to_string())
         .bind(pattern)
         .fetch_all(&self.pool)
         .await
@@ -16719,8 +16702,8 @@ mod dual_tests {
 
     /// M91 T5：transcript_neighbors 双后端等价——±w 闭窗按 **w 数值**升序
     /// （`-w2` < `-w10`，字典序不保数值序）、不含自身、窗界饱和；跨会话
-    /// 键隔离 + 跨 owner 同 session_id 碰撞锚定单组（字典序首 owner——
-    /// 邻段不跨 owner 组混出）；adjacent=0 / 非 ingest 段形态（无 `-w`
+    /// 键隔离 + 跨 owner/异 machine 同 session_id 锚定主段身份（fix-1
+    /// R-M91-10：他组段不混出）；adjacent=0 / 非 ingest 段形态（无 `-w`
     /// 分量 / 末位非数字）→ 空不触库。
     #[tokio::test]
     async fn transcript_neighbors_equivalent_across_backends() {
@@ -16734,13 +16717,16 @@ mod dual_tests {
                     .await
                     .unwrap();
             }
-            let n = store.transcript_neighbors("k-w6", 4).await.unwrap();
+            let n = store
+                .transcript_neighbors("k-w6", "o1", "mac1", 4)
+                .await
+                .unwrap();
             let got: Vec<&str> = n.iter().map(|r| r.session_id.as_str()).collect();
             assert_eq!(got, vec!["k-w2", "k-w10"], "[{name}] ±4 窗按 w 数值升序");
             // 窗内无相邻段（键域唯一段）：空
             assert!(
                 store
-                    .transcript_neighbors("k-w2", 1)
+                    .transcript_neighbors("k-w2", "o1", "mac1", 1)
                     .await
                     .unwrap()
                     .is_empty(),
@@ -16749,7 +16735,7 @@ mod dual_tests {
             // adjacent = 0 / 非 ingest 段形态：空（不触库）
             assert!(
                 store
-                    .transcript_neighbors("k-w6", 0)
+                    .transcript_neighbors("k-w6", "o1", "mac1", 0)
                     .await
                     .unwrap()
                     .is_empty(),
@@ -16758,7 +16744,7 @@ mod dual_tests {
             for plain in ["plain", "x-wiki", "k-"] {
                 assert!(
                     store
-                        .transcript_neighbors(plain, 2)
+                        .transcript_neighbors(plain, "o1", "mac1", 2)
                         .await
                         .unwrap()
                         .is_empty(),
@@ -16770,9 +16756,12 @@ mod dual_tests {
                 .upsert_transcript(&nt_owner("o1", "t-w5", "他会话第五窗"))
                 .await
                 .unwrap();
-            let n = store.transcript_neighbors("k-w6", 1).await.unwrap();
+            let n = store
+                .transcript_neighbors("k-w6", "o1", "mac1", 1)
+                .await
+                .unwrap();
             assert!(n.is_empty(), "[{name}] 跨会话不扩：{n:?}");
-            // 同 owner 异 machine 不混入
+            // 同 owner 异 machine 不混入；异 machine 锚定取本机段
             store
                 .upsert_transcript(&NewTranscript {
                     owner: "o1".into(),
@@ -16781,11 +16770,20 @@ mod dual_tests {
                 })
                 .await
                 .unwrap();
-            let n = store.transcript_neighbors("k-w6", 1).await.unwrap();
+            let n = store
+                .transcript_neighbors("k-w6", "o1", "mac1", 1)
+                .await
+                .unwrap();
             assert!(n.is_empty(), "[{name}] 同 owner 异 machine 不混入：{n:?}");
-            // 跨 owner 同 session_id 碰撞：锚定 (owner, machine) 字典序首组
-            // ——dup-w002 双 owner 各一行（碰撞形态）；o1/mac1 组的
-            // dup-w001 入选、o2/mac1 组的 dup-w003 不混出
+            let n = store
+                .transcript_neighbors("k-w6", "o1", "mac2", 1)
+                .await
+                .unwrap();
+            let got: Vec<&str> = n.iter().map(|r| r.session_id.as_str()).collect();
+            assert_eq!(got, vec!["k-w7"], "[{name}] 异 machine 锚定取本机段");
+            // 跨 owner 同 session_id 碰撞（fix-1 R-M91-10）：锚定主段
+            // (owner, machine)——dup-w002 双 owner 各一行，各自邻查只含
+            // 本 owner 组段，他组不混出
             for (owner, sid) in [
                 ("o1", "dup-w001"),
                 ("o1", "dup-w002"),
@@ -16797,11 +16795,16 @@ mod dual_tests {
                     .await
                     .unwrap();
             }
-            let n = store.transcript_neighbors("dup-w002", 1).await.unwrap();
-            let got: Vec<&str> = n.iter().map(|r| r.session_id.as_str()).collect();
-            let owners: Vec<&str> = n.iter().map(|r| r.owner.as_str()).collect();
-            assert_eq!(got, vec!["dup-w001"], "[{name}] 碰撞锚定单组：{n:?}");
-            assert_eq!(owners, vec!["o1"], "[{name}] 邻段不跨 owner 组混出");
+            for (owner, expect) in [("o1", "dup-w001"), ("o2", "dup-w003")] {
+                let n = store
+                    .transcript_neighbors("dup-w002", owner, "mac1", 1)
+                    .await
+                    .unwrap();
+                let got: Vec<&str> = n.iter().map(|r| r.session_id.as_str()).collect();
+                let owners: Vec<&str> = n.iter().map(|r| r.owner.as_str()).collect();
+                assert_eq!(got, vec![expect], "[{name}] {owner} 锚定取本组段：{n:?}");
+                assert_eq!(owners, vec![owner], "[{name}] 他 owner 段不混出");
+            }
         }
     }
 

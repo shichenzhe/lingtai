@@ -2908,15 +2908,22 @@ impl Lingtai {
         // 名额）；预算余量 = budget - 主段占用（主段已超预算 → 余量 0 →
         // 邻段全裁——「先裁邻段保主段」），余量内邻段按命中序/w 序入场、
         // 超支即停（尾部邻段先出局）。邻段 score 恒 0（非检索命中，随附
-        // 上下文不参与排序）；adjacent 不再嵌套（一层随附）。
+        // 上下文不参与排序）；adjacent 不再嵌套（一层随附）。锚定身份取
+        // 主段行的 (owner, machine)（fix-1 R-M91-10：跨 owner 同
+        // session_id 碰撞下他用户段不随附——M76 身份钳制底线）。
         let adjacent_w = *self.adjacent_w.read().unwrap();
         if adjacent_w > 0 {
             let budget_left = budget.saturating_sub(used);
             let mut used_adj = 0usize;
             'fill: for h in &mut hits {
+                // 组装源 by_id 恒含入选段（hits 由 by_id 组装——防御性
+                // continue，理论不可达）
+                let Some(anchor) = by_id.get(&h.id) else {
+                    continue;
+                };
                 let neighbors = self
                     .store
-                    .transcript_neighbors(&h.session_id, adjacent_w)
+                    .transcript_neighbors(&h.session_id, &anchor.owner, &anchor.machine, adjacent_w)
                     .await?;
                 let mut adj = Vec::with_capacity(neighbors.len());
                 let mut exhausted = false;
@@ -4931,6 +4938,63 @@ mod hybrid_tests {
             .map(|a| a.session_id.as_str())
             .collect();
         assert_eq!(adj, &["s-w001", "s-w003"], "预算内邻段齐全：{hits:?}");
+    }
+
+    /// M91 T5 fix-1（控制器裁定 R-M91-10）：跨 owner 同 session_id 碰撞下
+    /// 邻段**只含本 owner 段**——两 owner 各落同名 key 段（同 machine，
+    /// 碰撞形态；o2 无 w003 制造组形态不对称），各自主场检索断言
+    /// adjacent 的正文归属（snippet 携 owner 标记——错误组即红）。
+    /// 泄漏路径：碰撞时锚定若不限定主段 (owner, machine)，字典序首组的
+    /// 他用户段会随附进 agent 上下文（M76 身份钳制底线）。
+    #[tokio::test]
+    async fn adjacent_segments_owner_scoped_under_session_id_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        for (owner, sid, content) in [
+            ("o1", "dup-w001", "o1 讨论了前置检查清单"),
+            ("o1", "dup-w002", "o1 执行切换动作并观察流量"),
+            ("o1", "dup-w003", "o1 发布完成后回顾指标"),
+            ("o2", "dup-w001", "o2 讨论了前置检查清单"),
+            ("o2", "dup-w002", "o2 执行切换动作并观察流量"),
+        ] {
+            ingest_one_segment(&lt, owner, sid, content).await;
+        }
+        *lt.transcript_enabled.write().unwrap() = true;
+        *lt.adjacent_w.write().unwrap() = 1;
+        // o1 主场：命中 o1 的 dup-w002，邻段 = o1 组 w001/w003（o2 的
+        // w001 同名在场——混入即泄漏）
+        let hits = lt
+            .transcript_search("执行切换", "o1", 5, None)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "owner 隔离下唯一命中：{hits:?}");
+        assert_eq!(hits[0].session_id, "dup-w002");
+        assert!(hits[0].snippet.contains("o1 执行"), "主段归属 o1：{hits:?}");
+        let adj: Vec<&str> = hits[0]
+            .adjacent
+            .iter()
+            .map(|a| a.session_id.as_str())
+            .collect();
+        assert_eq!(adj, &["dup-w001", "dup-w003"], "o1 邻段窗口齐全：{hits:?}");
+        for a in &hits[0].adjacent {
+            assert!(a.snippet.starts_with("o1 "), "邻段只含本 owner 段：{a:?}");
+        }
+        // o2 主场：命中 o2 的 dup-w002，邻段只 o2 组 w001（o2 无 w003——
+        // 若锚定漂到 o1 组则出现三条/o1 正文，双断言皆红）
+        let hits = lt
+            .transcript_search("执行切换", "o2", 5, None)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "owner 隔离下唯一命中：{hits:?}");
+        let adj: Vec<&str> = hits[0]
+            .adjacent
+            .iter()
+            .map(|a| a.session_id.as_str())
+            .collect();
+        assert_eq!(adj, &["dup-w001"], "o2 邻段窗口（无 w003）：{hits:?}");
+        for a in &hits[0].adjacent {
+            assert!(a.snippet.starts_with("o2 "), "邻段只含本 owner 段：{a:?}");
+        }
     }
 
     /// M91 T4（控制器裁定：双改写调用收口）：双通道单次 LLM 改写——
@@ -9138,11 +9202,15 @@ mod hybrid_tests {
         async fn transcript_neighbors(
             &self,
             seg_session_id: &str,
+            owner: &str,
+            machine: &str,
             adjacent: usize,
         ) -> anyhow::Result<Vec<TranscriptRecord>> {
             crate::backend::StoreBackend::transcript_neighbors(
                 self.inner.as_ref(),
                 seg_session_id,
+                owner,
+                machine,
                 adjacent,
             )
             .await

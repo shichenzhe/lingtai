@@ -2151,15 +2151,17 @@ impl SqliteStore {
     }
 
     /// （M91 T5，spec 2026-11-29 §1.2）段邻查：trait
-    /// [`StoreBackend::transcript_neighbors`] 的 SQLite 实现——锚行
-    /// `session_id` 等值取 `(owner, machine)`（跨 owner 碰撞取字典序
-    /// 首行，确定性）→ 同 owner+machine 前缀收窄（LIKE + [`escape_like`]
-    /// 按字面）→ key 精确等值 + w 闭窗在 Rust 侧收口（解析后数值域
-    /// 排序）。tombstone 行缺席；单行 decode 容错 warn 跳过
-    /// （[`SqliteStore::get_transcripts_by_ids`] 裁定同款）。
+    /// [`StoreBackend::transcript_neighbors`] 的 SQLite 实现——owner+
+    /// machine 等值下推（主段身份锚定，fix-1 R-M91-10）+ 前缀收窄
+    /// （LIKE + [`escape_like`] 按字面）→ key 精确等值 + w 闭窗在
+    /// Rust 侧收口（解析后数值域排序）。tombstone 行缺席；单行 decode
+    /// 容错 warn 跳过（[`SqliteStore::get_transcripts_by_ids`] 裁定
+    /// 同款）。
     pub(crate) fn transcript_neighbors(
         &self,
         seg_session_id: &str,
+        owner: &str,
+        machine: &str,
         adjacent: usize,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let Some((key, w)) = crate::backend::parse_segment_session_id(seg_session_id) else {
@@ -2169,18 +2171,6 @@ impl SqliteStore {
             return Ok(Vec::new());
         }
         let conn = self.inner.conn.lock().unwrap();
-        let anchor = conn
-            .query_row(
-                "SELECT owner, machine FROM transcripts
-                 WHERE session_id = ?1 AND purged_at IS NULL
-                 ORDER BY owner ASC, machine ASC LIMIT 1",
-                params![seg_session_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()?;
-        let Some((owner, machine)) = anchor else {
-            return Ok(Vec::new());
-        };
         let pattern = format!("{}-w%", escape_like(key));
         let mut stmt = conn.prepare(
             "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
@@ -6261,11 +6251,15 @@ impl StoreBackend for SqliteStore {
     async fn transcript_neighbors(
         &self,
         seg_session_id: &str,
+        owner: &str,
+        machine: &str,
         adjacent: usize,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let store = self.clone();
         let seg = seg_session_id.to_string();
-        on_blocking_pool(move || store.transcript_neighbors(&seg, adjacent)).await
+        let owner = owner.to_string();
+        let machine = machine.to_string();
+        on_blocking_pool(move || store.transcript_neighbors(&seg, &owner, &machine, adjacent)).await
     }
 
     async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {

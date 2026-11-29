@@ -1189,11 +1189,15 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     async fn transcript_neighbors(
         &self,
         seg_session_id: &str,
+        owner: &str,
+        machine: &str,
         adjacent: usize,
     ) -> anyhow::Result<Vec<lingtai_core::model::TranscriptRecord>> {
         lingtai_core::backend::StoreBackend::transcript_neighbors(
             self.inner.as_ref(),
             seg_session_id,
+            owner,
+            machine,
             adjacent,
         )
         .await
