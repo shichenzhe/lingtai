@@ -64,26 +64,36 @@ LoCoMo and LongMemEval (retrieval = hybrid BM25 + vector on local bge-m3-mlx-8bi
 
 ### 1. Install
 
-System requirements: macOS or Linux; Rust 1.85+. The single-machine form depends only on SQLite (bundled, zero external services); the team form needs PostgreSQL with the pgvector and pg_search extensions (see the deployment doc).
+One-line install (prebuilt binaries from GitHub Releases; macOS arm64/x64 + Linux x64/arm64 + Windows x64):
 
 ```bash
-cargo build --release          # binary at ./target/release/lingtai
+curl -fsSL https://raw.githubusercontent.com/shichenzhe/lingtai/main/install.sh | sh
 ```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/shichenzhe/lingtai/main/install.ps1 | iex
+```
+
+Installs to `~/.local/bin` by default (`%LOCALAPPDATA%\lingtai\bin` on Windows), writing itself into the shell rc automatically when not on PATH; re-running upgrades in place. Pin a version with `--version vX.Y.Z` / `$LINGTAI_VERSION`; mirror base via `$LINGTAI_DOWNLOAD_BASE`; custom directory via `--install-dir`. Linux binaries require glibc ≥ 2.35 + libssl3 (any mainstream distro since 2022); more in docs/deployment.md "Distribution and installation".
+
+Building from source (the fallback): `cargo build --release` (Rust 1.85+, binary at `./target/release/lingtai`).
 
 ### 2. Run (zero-config with SQLite)
 
 ```bash
-./target/release/lingtai serve    # default bind 0.0.0.0:8420, data dir ./data; REST /api + MCP /mcp + Web UI
-./target/release/lingtai doctor   # connectivity self-check; exit code 1 on any failed handshake
+lingtai serve    # default bind 0.0.0.0:8420, data dir ./data; REST /api + MCP /mcp + Web UI
+lingtai doctor   # connectivity self-check; exit code 1 on any failed handshake
 ```
 
 Smoke-test from another terminal:
 
 ```bash
 export LINGTAI_URL=http://127.0.0.1:8420
-./target/release/lingtai save "User prefers TOML config over YAML" --type semantic --title "Config format preference" --tags prefs
-./target/release/lingtai search "config preference"   # save always lands pending; STATUS=pending in results is normal
-./target/release/lingtai get <ULID>                   # ULID from save's last line / the search table's id column
+lingtai save "User prefers TOML config over YAML" --type semantic --title "Config format preference" --tags prefs
+lingtai search "config preference"   # save always lands pending; STATUS=pending in results is normal
+lingtai get <ULID>                   # ULID from save's last line / the search table's id column
 ```
 
 Open `http://127.0.0.1:8420/` for the Web UI (`/` search, `/review`, `/stats`, `/acl`, `/users`, `/graph` — all zero-JS). Persist client addressing to skip the per-shell export: `lingtai config set server_url http://127.0.0.1:8420`. Full REST / MCP / CLI reference → **docs/api.md**; configuration → **docs/configuration.md**; the team PG template and deployment topologies → **docs/deployment.md**.

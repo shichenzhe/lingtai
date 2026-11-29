@@ -64,26 +64,36 @@ LoCoMo 与 LongMemEval（检索 = 本地 bge-m3-mlx-8bit 混合 BM25+向量；QA
 
 ### 1. 装
 
-系统要求：macOS 或 Linux；Rust 1.85+。单机形态仅依赖 SQLite（内置，零外部服务）；团队形态需 PostgreSQL（含 pgvector 与 pg_search 扩展——见部署文档）。
+一键安装（预编译产物，GitHub Releases；macOS arm64/x64 + Linux x64/arm64 + Windows x64）：
 
 ```bash
-cargo build --release          # 产物 ./target/release/lingtai
+curl -fsSL https://raw.githubusercontent.com/shichenzhe/lingtai/main/install.sh | sh
 ```
+
+Windows（PowerShell）：
+
+```powershell
+irm https://raw.githubusercontent.com/shichenzhe/lingtai/main/install.ps1 | iex
+```
+
+缺省装 `~/.local/bin`（Windows `%LOCALAPPDATA%\lingtai\bin`），不在 PATH 时自动写入 shell rc；重跑即升级。指定版本 `--version vX.Y.Z` / `$LINGTAI_VERSION`；镜像基座 `$LINGTAI_DOWNLOAD_BASE`；自定目录 `--install-dir`。Linux 产物要求 glibc ≥ 2.35 + libssl3（2022 后主流发行版）；更多见 docs/deployment.zh-CN.md「分发与安装」。
+
+源码构建（备选）：`cargo build --release`（Rust 1.85+，产物 `./target/release/lingtai`）。
 
 ### 2. 起（SQLite 零配置即用）
 
 ```bash
-./target/release/lingtai serve    # 缺省 bind 0.0.0.0:8420、数据目录 ./data；REST /api + MCP /mcp + Web UI
-./target/release/lingtai doctor   # 连通性自检，任一握手失败退出码 1
+lingtai serve    # 缺省 bind 0.0.0.0:8420、数据目录 ./data；REST /api + MCP /mcp + Web UI
+lingtai doctor   # 连通性自检，任一握手失败退出码 1
 ```
 
 另开终端冒烟：
 
 ```bash
 export LINGTAI_URL=http://127.0.0.1:8420
-./target/release/lingtai save "用户偏好 TOML 配置而非 YAML" --type semantic --title "配置格式偏好" --tags prefs
-./target/release/lingtai search "配置偏好"   # save 恒落 pending，结果 STATUS=pending 属正常
-./target/release/lingtai get <ULID>          # ULID 取自 save 末行 / search 表格 id 列
+lingtai save "用户偏好 TOML 配置而非 YAML" --type semantic --title "配置格式偏好" --tags prefs
+lingtai search "配置偏好"   # save 恒落 pending，结果 STATUS=pending 属正常
+lingtai get <ULID>          # ULID 取自 save 末行 / search 表格 id 列
 ```
 
 浏览器打开 `http://127.0.0.1:8420/` 即 Web UI（`/` 搜索、`/review` 审核、`/stats`、`/acl`、`/users`、`/graph`，全部零 JS）。客户端寻址可落盘免每次 export：`lingtai config set server_url http://127.0.0.1:8420`。REST / MCP / CLI 全参考见 **docs/api.zh-CN.md**，配置全参考见 **docs/configuration.zh-CN.md**，团队 PG 模板与部署形态见 **docs/deployment.zh-CN.md**。

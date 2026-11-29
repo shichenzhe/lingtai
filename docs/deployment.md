@@ -4,6 +4,30 @@ English | [简体中文](deployment.zh-CN.md)
 
 > **What this document is**: the reference for standing up and operating a LingTai service — the deployment topologies (single machine / team / cluster / remotely hosted MCP), the two storage backends (SQLite zero-config and the PostgreSQL trio), and the operations surface: backup and disaster recovery, schema migrations, the single-writer guard, the graph-engine axis, credential/log hygiene, transcripts retention, and per-user export/purge. **Who it is for**: whoever installs and runs the server side. Member-machine setup (watch sync, Claude Code hooks, the `lingtai local` gateway) is in [integrations.md](integrations.md); the full configuration-key reference is in [configuration.md](configuration.md); the test-container environment is in [testing.md](testing.md).
 
+## 0. Distribution and installation (M90)
+
+Prebuilt binaries are distributed via GitHub Releases, installed one-line with `curl | sh` / `irm | iex` (the scripts live at the repo root: `install.sh` / `install.ps1`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/shichenzhe/lingtai/main/install.sh | sh          # macOS / Linux
+# Windows: irm https://raw.githubusercontent.com/shichenzhe/lingtai/main/install.ps1 | iex
+```
+
+| Item | Value |
+|---|---|
+| Artifact matrix | darwin arm64/x64, linux x86_64/aarch64 (glibc), windows x86_64 (msvc) — 5 targets |
+| Artifact naming | `lingtai-v{tag}-{target}.tar.gz` (`.zip` on Windows) + `checksums.txt` (sha256) |
+| Install directory | `~/.local/bin` / `%LOCALAPPDATA%\lingtai\bin` (user-level, no sudo; override with `--install-dir`) |
+| Target-machine deps | Linux: glibc ≥ 2.35 + libssl3 (the build container pins the ubuntu:22.04 baseline); macOS/Windows: no extra deps |
+| Version control | latest by default (GitHub API); pin with `--version` / `$LINGTAI_VERSION`; mirror via `$LINGTAI_DOWNLOAD_BASE` |
+| Release pipeline | `.github/workflows/release.yml`: pushing a `v*` tag triggers build + smoke test + Release creation; `workflow_dispatch` is a dry-run (no upload); tag ↔ Cargo.toml version strictly validated |
+
+Release runbook: bump `[workspace.package] version` → commit → (optionally) a manual Actions dry-run to verify the matrix → `git tag vX.Y.Z && git push origin vX.Y.Z` → the Release carries 6 assets (5 binaries + checksums.txt).
+
+Local testing of install.sh: serve the directory with `python3 -m http.server` to mimic the release layout (`v0.1.0/lingtai-v0.1.0-<target>.tar.gz` + `checksums.txt`), then run `LINGTAI_DOWNLOAD_BASE=http://127.0.0.1:<port> LINGTAI_VERSION=v0.1.0 sh install.sh --install-dir <tmp>` for a full real pass (redirect HOME to keep the real rc clean).
+
+Known boundaries: no musl static binaries yet (the fallback path); Windows compatibility is backstopped by CI smoke tests (the SQLite local form is the supported surface); when anonymous GitHub API rate limiting breaks latest resolution, the error points at `--version` as the way around.
+
 ## 1. Topologies at a glance
 
 ![Deployment topologies](images/deployment-topologies.svg)
