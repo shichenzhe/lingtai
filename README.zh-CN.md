@@ -96,10 +96,10 @@ export LINGTAI_URL=http://127.0.0.1:8420
 | 文档 | 内容 |
 |---|---|
 | README.zh-CN.md（本文） | 入口：装 / 起 / 接三步 + 特性一览 + 测试入口 |
-| docs/architecture.zh-CN.md | 架构全景：五层 / 数据模型（19 表）/ 检索管线 / dream 十级 pass / 记忆与实体图谱 / 交接 / 晋升 / 安全治理 / 已知边界 |
+| docs/architecture.zh-CN.md | 架构全景（含五层架构/检索管线/dream 十 pass 三张 SVG 图）：五层 / 数据模型（19 表）/ 检索管线 / dream 十级 pass / 记忆与实体图谱 / 交接 / 晋升 / 安全治理 / 已知边界 |
 | docs/api.zh-CN.md | 接口全景参考：REST 路由表（58 路由条目 / 70 方法 handler，按功能族分节）+ MCP wire（8 工具）+ Web UI（29 路由）+ CLI（19 子命令）+ 溯源指针族 |
 | docs/configuration.zh-CN.md | 配置全参考：服务端 / 客户端 / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]`——逐键缺省值与零漂移语义 |
-| docs/deployment.zh-CN.md | 部署形态：SQLite / PG 三件套三形态 / 单写者守卫 / 快照灾备 / schema 迁移（v22）/ 图引擎 |
+| docs/deployment.zh-CN.md | 部署形态（含三形态 SVG 拓扑图）：SQLite / PG 三件套三形态 / 单写者守卫 / 快照灾备 / schema 迁移（v22）/ 图引擎 |
 | docs/integrations.zh-CN.md | 客户端全景（MCP 两形态接入）+ 多 Agent 采集支持矩阵（13 适配器）+ 他牌记忆/rules 导入（`lingtai import`，五格式）+ Claude Code 深度集成与 hooks + watch / pull 消费面 |
 | docs/testing.zh-CN.md | 测试体系 / 容器矩阵 / 测试陷阱 / accept 验收 / eval 评测（公共数据集读数） |
 | docs/frozen-contracts.zh-CN.md | 冻结契约条款全文（accept 脚本冻结 / config 零生效键 / MCP wire 稳定 / 零漂移铁则 / stats 五键） |

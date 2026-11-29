@@ -96,10 +96,10 @@ Documentation authority order: the docs/ section (factual authority — the code
 | Document | Content |
 |---|---|
 | README.md (this file) | Entry point: install / run / connect in three steps + feature overview + testing entry |
-| docs/architecture.md | Architecture panorama: five layers / data model (19 tables) / retrieval pipeline / dream ten passes / memory & entity graph / handoff / promotion / security governance / known boundaries |
+| docs/architecture.md | Architecture panorama (with three SVG diagrams: layers / retrieval pipeline / dream passes): five layers / data model (19 tables) / retrieval pipeline / dream ten passes / memory & entity graph / handoff / promotion / security governance / known boundaries |
 | docs/api.md | Full interface reference: REST route table (58 route entries / 70 method handlers, grouped into functional families) + MCP wire (8 tools) + Web UI (29 routes) + CLI (19 subcommands) + provenance pointer family |
 | docs/configuration.md | Full configuration reference: server / client / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]` — every key with default and zero-drift semantics |
-| docs/deployment.md | Deployment topologies: SQLite / PG trio in three forms / single-writer guard / snapshot disaster recovery / schema migration (v22) / graph engine |
+| docs/deployment.md | Deployment topologies (with an SVG topology diagram): SQLite / PG trio in three forms / single-writer guard / snapshot disaster recovery / schema migration (v22) / graph engine |
 | docs/integrations.md | Client panorama (MCP access, two forms) + multi-agent ingestion support matrix (13 adapters) + third-party memory/rules import (`lingtai import`, five formats) + Claude Code deep integration and hooks + watch / pull consumption surface |
 | docs/testing.md | Testing system / container matrix / testing pitfalls / accept acceptance / eval benchmarking (public-dataset readings) |
 | docs/frozen-contracts.md | Frozen contract clauses in full (accept script freeze / config zero-effective keys / MCP wire stability / zero-drift invariant / stats five keys) |

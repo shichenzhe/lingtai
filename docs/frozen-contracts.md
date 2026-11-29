@@ -22,6 +22,7 @@ English | [简体中文](frozen-contracts.zh-CN.md)
    | Configuration | MRR | r@5 |
    |---|---|---|
    | Two-road fusion baseline | 0.8531 | 0.9725 |
-   | Baseline + third graph RRF road | 0.688 (-19.4%) | 0.9450 |
+   | Baseline + graph road (w=0.1) | 0.688 (-19.4%) | 0.9450 |
+   | Baseline + graph road (w=0.3) | 0.6888 | 0.9450 |
 
-   Both `graph_weight` arms (0.1 and 0.3) were hurt equally, weight-independently — the third RRF road itself pollutes ranking (the link pass's "same-topic" weak consensus crowds out strong hits). Accordingly the `[search]` `graph_weight` / `edge_weight_floor` keys, the `graph_rank` explain key, and `rrf_add_road` do not exist in the current code. The edge layer remains shared infrastructure: the `memory_edges` table, the dream link pass, `GET /api/graph`, the AGE/Neo4j graph projections, and the entity graph (independently implemented, zero dependency on the removed code). The `graph_hits` block deliberately consumes the graph **outside** ranking (independent context, no fusion) — the design lesson drawn from this negative result.
+   Both arms were hurt equally, weight-independently — the third RRF road itself pollutes ranking (the link pass's "same-topic" weak consensus crowds out strong hits). Accordingly the `[search]` `graph_weight` / `edge_weight_floor` keys, the `graph_rank` explain key, and `rrf_add_road` do not exist in the current code. The edge layer remains shared infrastructure: the `memory_edges` table, the dream link pass, `GET /api/graph`, the AGE/Neo4j graph projections, and the entity graph (independently implemented, zero dependency on the removed code). The `graph_hits` block deliberately consumes the graph **outside** ranking (independent context, no fusion) — the design lesson drawn from this negative result.

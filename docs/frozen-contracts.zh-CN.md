@@ -22,6 +22,7 @@
    | 配置 | MRR | r@5 |
    |---|---|---|
    | 双路融合基线 | 0.8531 | 0.9725 |
-   | 基线 + 第三路图 RRF | 0.688（-19.4%） | 0.9450 |
+   | 基线 + 图路（w=0.1） | 0.688（-19.4%） | 0.9450 |
+   | 基线 + 图路（w=0.3） | 0.6888 | 0.9450 |
 
-   `graph_weight` 取 0.1 与 0.3 两臂读数同伤、与权重无关——即第三路 RRF 本身污染排序（link 边「同主题」弱共识挤出强命中）。据此，`[search]` 的 `graph_weight` / `edge_weight_floor` 键、explain 的 `graph_rank` 键、`rrf_add_road` 均不存在于现行代码。边层保留为共享设施：`memory_edges` 表、dream link pass、`GET /api/graph`、AGE/Neo4j 图投影、实体图谱（独立实现，零依赖被废代码）。`graph_hits` 块刻意在**排序之外**消费图（独立上下文、不进融合）——正是本判负得出的设计教训。
+   两臂读数同伤、与权重无关——即第三路 RRF 本身污染排序（link 边「同主题」弱共识挤出强命中）。据此，`[search]` 的 `graph_weight` / `edge_weight_floor` 键、explain 的 `graph_rank` 键、`rrf_add_road` 均不存在于现行代码。边层保留为共享设施：`memory_edges` 表、dream link pass、`GET /api/graph`、AGE/Neo4j 图投影、实体图谱（独立实现，零依赖被废代码）。`graph_hits` 块刻意在**排序之外**消费图（独立上下文、不进融合）——正是本判负得出的设计教训。
