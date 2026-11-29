@@ -1645,7 +1645,8 @@ async fn eval_body(
                 // 回溯 lt:t: 指针的 transcript at（无日期各态计数汇总行在
                 // 循环后；旗标关零回溯调用零漂移）
                 let dates = if chat.context_date {
-                    let ds = hit_event_dates(backend, window, &mut qa_date_cache, chat.context_top).await?;
+                    let ds = hit_event_dates(backend, window, &mut qa_date_cache, chat.context_top)
+                        .await?;
                     qa_date_missing += ds.iter().filter(|d| d.is_none()).count();
                     ds
                 } else {
@@ -4546,7 +4547,10 @@ mod tests {
             expires_at: None,
         };
         let two = vec![mk("a", Some("T"), "B1"), mk("b", None, "B2")];
-        assert_eq!(qa_context(&two, false, &[], QA_CONTEXT_TOP), "T\nB1\n---\nB2");
+        assert_eq!(
+            qa_context(&two, false, &[], QA_CONTEXT_TOP),
+            "T\nB1\n---\nB2"
+        );
         let seven: Vec<_> = (0..7)
             .map(|i| mk("x", None, &format!("body-{i}")))
             .collect();
@@ -4562,7 +4566,12 @@ mod tests {
         // 在整个 title+body 块之前；None = 该条无前缀不猜日期）
         let ds = |a: Option<&str>, b: Option<&str>| [a.map(str::to_string), b.map(str::to_string)];
         assert_eq!(
-            qa_context(&two, true, &ds(Some("2026-03-15"), Some("2026-03-16")), QA_CONTEXT_TOP),
+            qa_context(
+                &two,
+                true,
+                &ds(Some("2026-03-15"), Some("2026-03-16")),
+                QA_CONTEXT_TOP
+            ),
             "[2026-03-15] T\nB1\n---\n[2026-03-16] B2",
             "逐命中独立日期前缀"
         );
