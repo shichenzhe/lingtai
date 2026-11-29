@@ -1007,7 +1007,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
   - **共享资产不删**（project/team scope 保持——即使源自该用户，晋升后是团队资产）；
   - events 审计流**恒不删、只匿名化**——`actor` 与白名单 `user.*` 族 payload 的 username 键改写为 `human:purged:<sha256(username)[..8]>`（同人同标识、不可逆、可区分）。
 - 该匿名化 UPDATE 是 **append-only events 表上唯一的 UPDATE 面**，§3.1/§8.1 如实记档（GDPR Art.30 处理记录是义务——删审计反而违约）。幸存共享 scope 版本链的 actor 同款匿名化。
-- 事务末落 `user.purged` **tombstone** 事件（actor = 操作超管；payload = scope + 十键 counts + username_purged）——「抹除发生过」的自证。
+- 事务末落 `user.purged` **tombstone** 事件（actor = 操作超管；payload = scope + 十一键 counts + username_purged）——「抹除发生过」的自证。
 - purge 幂等（空集重跑 = 全 0 计数 + 再落一条 tombstone）且**与删号正交**（不动 users/user_tokens 行——「重置」语义；离职终态 = purge + 既有 `DELETE /api/users/{u}`；runbook 见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §6）。
 - 已知边界：幸存行指针在 purge 后可能悬空——容忍规则记档在 §10。
 
@@ -1051,6 +1051,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 - **transcripts 租户隔离**：
   - **default_user 同名冲突**——配置为具名 owner 同名值时同落 `personal:alice`，audit 反解恒取 default、画像单键后写覆盖（版本链留痕可回滚）；
   - **/mcp 共享 default 租户**——经工具层钳制收窄：非超管直挂会话的采集 owner 被钳制为本人 sub 落本人账；恒落 default 的只剩超管/无鉴权直挂会话〔不带钳制身份〕，其 rewrite 联动跨库全量命中（撞键面 = 超管/无鉴权面）。
+- **docs 摄取孤儿清理**（M93，仅 serve 调度面，语义见 [docs/integrations.md](integrations.zh-CN.md) §6.4）：diff 域收口在本轮成功扫描且目录在场的 root 内——root 移出配置、扫描失败、root 目录本身不在场（挂载抖动/网络盘/整体删除不可分辨）均为观测缺失非文件消失，不清（防「关掉 docs 扫描 = 抹全部 transcripts」与整域 tombstone 致全部行 id 翻新、既存 `lt:t:` 指针集体悬空）；升级前旧水位无会话清单容缺跳过（abs → session_id 不可逆，该文件重摄取一次后纳入）；M83 两档豁免（被引用/未提炼）不适用——触发是事实源消失而非保留期，派生记忆不动、`lt:t:` 指针消费面回 purged 占位（M93 T9 面）。
 - **pg_search 形态**：
   - TopK 两列 (score,id) 下推 0.27.0 不支持（tiebreak 在 Rust 侧）；pdb.jieba 把空格作 token（查询侧必须预分词数组，已内化）；
   - paradedb 每表单 bm25 索引（加列须 DROP+CREATE）；extversion ≥ 0.25 代际门；

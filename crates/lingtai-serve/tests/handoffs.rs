@@ -45,7 +45,7 @@
 
 mod common;
 
-use common::authed_test_app;
+use common::{DataDir, authed_test_app, create_user_via_api};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -62,70 +62,15 @@ use tower::ServiceExt;
 /// bootstrap 超管 token（[server] auth_token 的等价入参）。
 const BOOTSTRAP: &str = "tok-m46-bootstrap";
 
-/// 测试数据目录守卫（tests/users.rs 同款：tantivy 收尾线程异步，小步
-/// 重试清理）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
-            }
-        }
-    }
-}
-
-/// 以 bootstrap 超管经 `POST /api/users` 建号取 token（acl.rs:78 同款
-/// helper——生产链路，token 服务端生成一次性可见）。
-async fn create_user_via_api(app: &axum::Router, username: &str, is_admin: bool) -> String {
-    let resp = bearer(
-        app,
-        BOOTSTRAP,
-        "POST",
-        "/api/users",
-        &format!(r#"{{"username":"{username}","is_admin":{is_admin}}}"#),
-    )
-    .await;
-    assert_eq!(
-        resp.status(),
-        StatusCode::CREATED,
-        "bootstrap 建号 {username} 应 201"
-    );
-    json_body(resp).await["token"]
-        .as_str()
-        .expect("建号响应应含 token")
-        .to_string()
-}
-
 /// 四账号夹具：alice/bob/carol（普通）+ root（is_admin 超管）——交接单
 /// 三方叙事（发起人/受赠人/局外人）+ 超管旁路。
 #[allow(clippy::type_complexity)]
 async fn multi_app(dir: &Path) -> (axum::Router, Arc<Lingtai>, String, String, String, String) {
     let (app, lt) = authed_test_app(dir, BOOTSTRAP);
-    let alice = create_user_via_api(&app, "alice", false).await;
-    let bob = create_user_via_api(&app, "bob", false).await;
-    let carol = create_user_via_api(&app, "carol", false).await;
-    let root = create_user_via_api(&app, "root", true).await;
+    let alice = create_user_via_api(&app, BOOTSTRAP, "alice", false).await;
+    let bob = create_user_via_api(&app, BOOTSTRAP, "bob", false).await;
+    let carol = create_user_via_api(&app, BOOTSTRAP, "carol", false).await;
+    let root = create_user_via_api(&app, BOOTSTRAP, "root", true).await;
     (app, lt, alice, bob, carol, root)
 }
 

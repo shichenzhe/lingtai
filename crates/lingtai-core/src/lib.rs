@@ -36,7 +36,9 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, anyhow};
 
-use crate::backend::{NewEdge, ReplaceKind, ScopeView, StoreBackend, TranscriptUpsert, VersionRow};
+use crate::backend::{
+    Entity, NewEdge, ReplaceKind, ScopeView, StoreBackend, TranscriptUpsert, VersionRow,
+};
 use crate::index::{HitExplain, Indexer, MemFilter, SearchHit};
 use crate::model::{
     ConflictAction, ConflictRecord, ConflictSide, ConflictStatus, CoreError, Memory, MemoryStatus,
@@ -1284,6 +1286,19 @@ impl Lingtai {
     /// 时 AgeGraph——openCypher 变长路径）。`hops ∈ 1..=2` 越界明确报错；
     /// `only_scope` fail-closed 过滤（scope 不符节点剔除、其边不外泄）。
     /// 检索融合路径不经此口（M21 图路 edges_for 直调不变，R-M23-6）。
+    ///
+    /// M93 T5（R-M93-2，M85-a 跟进）：TTL 过期记忆从本面隐身——
+    /// [`graph::GraphEdge`] 无 `source_memory_id` 字段，**两端即记忆**
+    /// （DAO 返回面适配：边源集 = 端点集），任一端过期整条边隐身；
+    /// nodes 随保留边重算（本面既有语义 nodes = 可见边端点——TTL 滤后
+    /// 仍守，不留无边孤点）。**滤边不滤 seed 孤点**（查询正确性优先）
+    /// 在本面映射为：过期记忆为查询种子时其全部触达边被剔、响应回到
+    /// 「无边种子」空态 200 而非 404（handler 存在性判定走 get 直取，
+    /// M85「TTL = 检索不可见而非不存在」口径）。判定口径同 graph_hits
+    /// 的 M85 快审 F2（解析失败 fail-open 不滤）。**在门面单点收口**而
+    /// 非 graph.rs 各装配件内插：三个图后端（relational/AGE/Neo4j）+
+    /// UI `/graph` 页行为一致（AgeGraph 不持 StoreBackend，装配件内插
+    /// 会开后端间口径分叉）。
     pub async fn graph_neighborhood(
         &self,
         seed: &[String],
@@ -1291,7 +1306,27 @@ impl Lingtai {
         only_scope: Option<&str>,
     ) -> Result<graph::SubGraph> {
         let backend = self.graph.read().unwrap().clone();
-        backend.graph_neighborhood(seed, hops, only_scope).await
+        let mut sub = backend.graph_neighborhood(seed, hops, only_scope).await?;
+        let mut endpoint_ids: Vec<String> = Vec::with_capacity(sub.edges.len() * 2);
+        for e in &sub.edges {
+            endpoint_ids.push(e.src_id.clone());
+            endpoint_ids.push(e.dst_id.clone());
+        }
+        // M93 T6：TTL 过期集批取样板收口进 [`Self::expired_ids`]——无边
+        // 早退并入空集判定（memories_by_ids 空集不触库），行为零漂移
+        let expired = self.expired_ids(endpoint_ids).await?;
+        if expired.is_empty() {
+            return Ok(sub);
+        }
+        sub.edges
+            .retain(|e| !expired.contains(&e.src_id) && !expired.contains(&e.dst_id));
+        let visible: std::collections::HashSet<&str> = sub
+            .edges
+            .iter()
+            .flat_map(|e| [e.src_id.as_str(), e.dst_id.as_str()])
+            .collect();
+        sub.nodes.retain(|n| visible.contains(n.id.as_str()));
+        Ok(sub)
     }
 
     /// 实体图谱查询面参数注入（M47 T3，`[dream.entity_graph]`）：serve
@@ -1494,6 +1529,39 @@ impl Lingtai {
         Ok(hits)
     }
 
+    /// TTL 过期判定（M93 T5，R-M93-2——判定口径复用 graph_hits 的 M85
+    /// 快审 F2）：`expires_at` 非空且时刻 ≤ now 即过期；解析失败
+    /// **fail-open 判活不滤**（库内值经 [`Self::add`] 写入单点恒为
+    /// `normalize_expires_at` 归一的 UTC 定长串，解析失败只可能是绕过
+    /// 写入面的脏数据——查询正确性优先，不因脏值误隐身/炸图查询面）。
+    /// 边界取 ≤（与 graph_hits 及检索面 TTL 门同口径）。
+    fn ttl_expired(expires_at: Option<&str>) -> bool {
+        expires_at.is_some_and(|raw| {
+            chrono::DateTime::parse_from_rfc3339(raw)
+                .is_ok_and(|t| t.with_timezone(&chrono::Utc) <= chrono::Utc::now())
+        })
+    }
+
+    /// TTL 过期记忆 id 集（M93 T6——T5 双处样板收口：门面
+    /// [`Self::graph_neighborhood`] 与 [`Self::entity_neighborhood`] 共用
+    /// 同口径）：id 集 sort/dedup 去重 → [`StoreBackend::memories_by_ids`]
+    /// 单查（防 N+1；缺席 id 静默跳过 = 不滤，fail-open）→
+    /// [`Self::ttl_expired`] 滤 → 过期 id 集。空集不触库
+    /// （memories_by_ids 空集口径）→ 空集（调用方的空集早退语义由此
+    /// 天然保形）。
+    async fn expired_ids(&self, mut ids: Vec<String>) -> Result<std::collections::HashSet<String>> {
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(self
+            .store
+            .memories_by_ids(&ids)
+            .await?
+            .into_iter()
+            .filter(|m| Self::ttl_expired(m.expires_at.as_deref()))
+            .map(|m| m.id)
+            .collect())
+    }
+
     /// 实体图谱邻域查询（M89，D3——`GET /api/graph/entities` 的核心面，
     /// spec 2026-11-28-lingtai-m89-entity-graph）：
     ///
@@ -1508,15 +1576,17 @@ impl Lingtai {
     ///    保持有向三元组；`hops ∈ 1..=2` 越界明确报错——直连调用方与
     ///    REST handler 双侧同 `ensure_edge_hops` 域）；
     /// 3. **装配**：子图内出现的全部实体（seed + 边两端——seed 无边时
-    ///    nodes 含 seed 自身，degree=0）经 scope 全实体单查建表取名/type
-    ///    （graph_hits 同款有界集起步形态），degree 按无向计数（每条边
-    ///    两端各 +1）；nodes 按 `(name, id)` 升序确定性返回（对齐
-    ///    `entities_for` 先例），edges 按存储主键确定性序。
+    ///    nodes 含 seed 自身，degree=0）经 [`StoreBackend::entities_by_ids`]
+    ///    按 id 精取建表取名/type（M93 T6 消全表实体加载，M89-F4），
+    ///    degree 按无向计数（每条边两端各 +1）；nodes 按 `(name, id)`
+    ///    升序确定性返回（对齐 `entities_for` 先例），edges 按存储主键
+    ///    确定性序。
     ///
     /// 命中但无关系 → `Some(空 edges + seed 单节点)`（合法空态）。scope
     /// 入参与 graph_hits 不同**不做 personal 前缀门**（REST 面由 handler
     /// 的 guard 先行收口；core 门面信任调用方 scope——`entities_for`/
-    /// `relations_from_entities` 的 scope 过滤天然收口 M18 租户口径）。
+    /// `entities_by_ids`/`relations_from_entities` 的 scope 过滤天然收口
+    /// M18 租户口径）。
     pub async fn entity_neighborhood(
         &self,
         name: &str,
@@ -1524,34 +1594,93 @@ impl Lingtai {
         hops: u32,
     ) -> Result<Option<EntitySubGraph>> {
         let norm = crate::backend::normalize_entity_name(name);
-        // scope 全实体单查（建表与匹配共用——graph_hits 同款起步形态；
-        // miss 路径全表扫是已知边界，见 spec 实施回标）
-        let entities = self.store.entities_for(scope, None).await?;
-        let seed_id = match entities.iter().find(|e| e.name == norm) {
-            Some(e) => e.id.clone(),
-            // canonical miss → 别名解析（别名拉取 fail-closed——REST seed
-            // 是用户显式输入，失败上抛而非静默 404，与 graph_hits 的搜索
-            // 降级语义有意相左）。**孤儿别名防御**（快审 F1）：M56 抹除清
-            // entities/entity_relations 但不清 entity_aliases——解析出的
-            // canonical_id 须仍在实体快照内，不在 → 视同双 miss `None`
-            //（404，守住「nodes 恒含 seed」不变量）
-            None => match self.store.resolve_entity_alias(&norm, scope).await? {
-                Some(canonical_id) if entities.iter().any(|e| e.id == canonical_id) => canonical_id,
-                _ => return Ok(None),
-            },
+        // seed 解析（M93 T6 起按名精查——消 `entities_for(scope, None)` 全表
+        // 实体加载，M89-F4）：canonical 精确命中走 `entities_for` 按名形态
+        //（(scope, name) 唯一 → 至多一行；**行整体保留**——见下 seed 兜底
+        // 合并）；canonical miss 再过别名表（`resolve_entity_alias`——
+        // graph_hits 同口径；别名拉取 fail-closed——REST seed 是用户显式
+        // 输入，失败上抛而非静默 404，与 graph_hits 的搜索降级语义有意
+        // 相左）。**孤儿别名防御**（快审 F1）：M56 抹除清 entities/
+        // entity_relations 但不清 entity_aliases——解析出的 canonical_id
+        // 须经 `entities_by_ids` 单点探针确认仍在实体表内（旧全量快照
+        // `any` 判定的等价精取形态），不在 → 视同双 miss `None`（404，
+        // 守住「nodes 恒含 seed」不变量）
+        let (seed_id, seed_row) = match self
+            .store
+            .entities_for(scope, Some(std::slice::from_ref(&norm)))
+            .await?
+            .into_iter()
+            .next()
+        {
+            Some(e) => (e.id.clone(), e),
+            None => {
+                let canonical_id = match self.store.resolve_entity_alias(&norm, scope).await? {
+                    Some(cid) => cid,
+                    None => return Ok(None),
+                };
+                let probe = [canonical_id.as_str()];
+                let mut hit = self.store.entities_by_ids(scope, &probe).await?;
+                if hit.is_empty() {
+                    return Ok(None);
+                }
+                (canonical_id, hit.remove(0))
+            }
         };
         let relations = self
             .store
             .relations_from_entities(scope, std::slice::from_ref(&seed_id), hops)
             .await?;
-        // **边端点在场过滤**（快审 F2）：实体快照（T0）与关系查询（T1）
-        // 非同事务——窗口内新提交的关系其端点可能不在快照（wire 契约
-        // 「每条边两端都出现在 nodes」会被破坏）。两端不全在快照的边
-        // 整条丢弃（graph_hits 的 names.get miss → continue 同款防御）
-        let in_snapshot = |id: &str| entities.iter().any(|e| e.id == id);
+        // 边两端 id 集收集（借引用零 clone；seed 一并入集——seed 无边时
+        // nodes 含 seed 自身，degree=0）→ `entities_by_ids` 精取（M93 T6，
+        // M89-F4——消全表实体加载；k 跳扩展所需的 relations 仍全取——
+        // 邻接发现面无可下推，见 `relations_from_entities`）
+        let mut ids: Vec<&str> = Vec::with_capacity(relations.len() * 2 + 1);
+        ids.push(seed_id.as_str());
+        for r in &relations {
+            ids.push(r.src_id.as_str());
+            ids.push(r.dst_id.as_str());
+        }
+        let mut entities = self.store.entities_by_ids(scope, &ids).await?;
+        // seed 行兜底合并（按 id 去重）：关系查询与实体精取非同事务——
+        // 窗口内 seed 实体被并发抹除时精取缺席，用 seed 解析时保留的行
+        // 回填（旧「全量快照先取后用」的等价面——「nodes 恒含 seed」
+        // 不变量不被竞态窗破坏）
+        if !entities.iter().any(|e| e.id == seed_id) {
+            entities.push(seed_row);
+        }
+        // **边端点在场过滤**（快审 F2，口径保持）：关系查询与实体精取非
+        // 同事务——端点实体行可能已不在（M56 抹除竞态窗 / 悬空关系），
+        // wire 契约「每条边两端都出现在 nodes」会被破坏。两端不全在
+        // 精取集的边整条丢弃（graph_hits 的 names.get miss → continue
+        // 同款防御）。HashSet 判在场（M93 T6——消 `iter().any` 逐边对
+        // 全量实体的线性扫）
+        let in_snapshot: std::collections::HashSet<&str> =
+            entities.iter().map(|e| e.id.as_str()).collect();
         let relations: Vec<_> = relations
             .into_iter()
-            .filter(|r| in_snapshot(&r.src_id) && in_snapshot(&r.dst_id))
+            .filter(|r| {
+                in_snapshot.contains(r.src_id.as_str()) && in_snapshot.contains(r.dst_id.as_str())
+            })
+            .collect();
+        // **TTL 源隐身**（M93 T5，R-M93-2——M85-a 跟进；M93 T6 起批取
+        // 样板收口进 [`Self::expired_ids`]——门面与本面共用同口径）：溯源
+        // 记忆 TTL 过期（graph_hits 的 M85 快审 F2 同口径，解析失败
+        // fail-open 不滤）的三元组从实体邻域隐身；底账关系保留（dream
+        // 面治理全量，expiry 可逆）。**滤边不滤 seed 孤点**（查询正确性
+        // 优先）：实体无 TTL，seed 节点恒在场——全部邻边被剔时 degree
+        // 归 0，而非 404/整块消失。缺席 id 静默跳过 = 不滤（graph_hits
+        // 的 missing 防御形态一致）。
+        let expired = self
+            .expired_ids(
+                relations
+                    .iter()
+                    .map(|r| r.source_memory_id.clone())
+                    .collect(),
+            )
+            .await?;
+        let relations: Vec<_> = relations
+            .into_iter()
+            .filter(|r| !expired.contains(&r.source_memory_id))
             .collect();
         // degree 无向计数（每条边两端各 +1）
         let mut degree: HashMap<&str, u32> = HashMap::new();
@@ -1563,10 +1692,16 @@ impl Lingtai {
             *degree.entry(rel.src_id.as_str()).or_insert(0) += 1;
             *degree.entry(rel.dst_id.as_str()).or_insert(0) += 1;
         }
-        // nodes：(name, id) 升序确定性（entities_for 先例）
-        let mut nodes: Vec<EntityNode> = entities
+        // nodes：(name, id) 升序确定性（entities_for 先例）——从精取集
+        // 按引用筛/序后统一 to_owned 进 DTO（M93 T6——消全量实体集的
+        // 逐行 String clone）
+        let mut picked: Vec<&Entity> = entities
             .iter()
             .filter(|e| node_ids.contains(e.id.as_str()))
+            .collect();
+        picked.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+        let nodes: Vec<EntityNode> = picked
+            .into_iter()
             .map(|e| EntityNode {
                 id: e.id.clone(),
                 name: e.name.clone(),
@@ -1574,7 +1709,6 @@ impl Lingtai {
                 degree: degree.get(e.id.as_str()).copied().unwrap_or(0),
             })
             .collect();
-        nodes.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         Ok(Some(EntitySubGraph {
             nodes,
             edges: relations,
@@ -8495,6 +8629,30 @@ mod hybrid_tests {
         async fn delete_dream_state(&self, key: &str) -> anyhow::Result<()> {
             crate::backend::StoreBackend::delete_dream_state(self.inner.as_ref(), key).await
         }
+        // M93 T10（trait 义务——纯转发，毒针面只覆盖 touch/list）
+        async fn list_dream_state_prefix(
+            &self,
+            prefix: &str,
+        ) -> anyhow::Result<Vec<(String, String)>> {
+            crate::backend::StoreBackend::list_dream_state_prefix(self.inner.as_ref(), prefix).await
+        }
+        // M93 T10（trait 义务——纯转发）
+        async fn tombstone_transcript_sessions(
+            &self,
+            owner: &str,
+            machine: &str,
+            session_ids: &[String],
+            now_rfc3339: &str,
+        ) -> anyhow::Result<u64> {
+            crate::backend::StoreBackend::tombstone_transcript_sessions(
+                self.inner.as_ref(),
+                owner,
+                machine,
+                session_ids,
+                now_rfc3339,
+            )
+            .await
+        }
         async fn recent_session_transcripts(
             &self,
             owner: &str,
@@ -8817,6 +8975,14 @@ mod hybrid_tests {
             names: Option<&[String]>,
         ) -> anyhow::Result<Vec<crate::backend::Entity>> {
             crate::backend::StoreBackend::entities_for(self.inner.as_ref(), scope, names).await
+        }
+        // M93 T6：trait 扩口（编译期强制补齐）——转发即可
+        async fn entities_by_ids(
+            &self,
+            scope: &str,
+            ids: &[&str],
+        ) -> anyhow::Result<Vec<crate::backend::Entity>> {
+            crate::backend::StoreBackend::entities_by_ids(self.inner.as_ref(), scope, ids).await
         }
         async fn insert_relation(
             &self,

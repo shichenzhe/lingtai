@@ -21,7 +21,8 @@
 
 mod common;
 
-use std::path::Path;
+use common::{DataDir, create_user_token};
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,39 +41,6 @@ use tower::ServiceExt;
 
 const BOOTSTRAP: &str = "tok-m86-t4-bootstrap";
 
-/// 测试数据目录守卫（transcripts_list.rs 同款：tantivy 异步收尾会让一次性
-/// remove_dir_all 撞 ENOTEMPTY——小步重试清理）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(25)),
-            }
-        }
-    }
-}
-
 /// 无鉴权模式 router（transcripts_list.rs 同款：不挂身份中间件 =
 /// ScopeGuard 信任态，与 authed 夹具共享同一 `Arc<Lingtai>`）。
 fn noauth_router(lt: &Arc<Lingtai>) -> axum::Router {
@@ -90,35 +58,6 @@ fn noauth_router(lt: &Arc<Lingtai>) -> axum::Router {
         },
     };
     build_router(state)
-}
-
-/// 经 bootstrap 超管建号取 token（users.rs 建号链路同款）。
-async fn create_user_token(app: &axum::Router, username: &str) -> String {
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/users")
-                .header("authorization", format!("Bearer {BOOTSTRAP}"))
-                .header("content-type", "application/json")
-                .body(Body::from(format!(r#"{{"username":"{username}"}}"#)))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        StatusCode::CREATED,
-        "bootstrap 建号 {username} 应 201"
-    );
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["token"]
-        .as_str()
-        .unwrap()
-        .to_string()
 }
 
 /// 记忆播种（store 直写：status 参数化——Conflict 态走 set_status 落版本
@@ -295,7 +234,7 @@ async fn status_of(lt: &Lingtai, id: &str) -> MemoryStatus {
 async fn queue_status_filter_and_limit_clamp() {
     let data = DataDir::new();
     let (app, lt) = common::authed_test_app(data.path(), BOOTSTRAP);
-    let bob_tok = create_user_token(&app, "bob").await;
+    let bob_tok = create_user_token(&app, BOOTSTRAP, "bob").await;
 
     let (cf1, _old1, _new1) = seed_pair(&lt, "bob").await;
     // 隔 2ms 保证 created_at 严格递增（确定性序断言前提）
@@ -351,8 +290,8 @@ async fn queue_status_filter_and_limit_clamp() {
 async fn queue_owner_gate_three_states() {
     let data = DataDir::new();
     let (app, lt) = common::authed_test_app(data.path(), BOOTSTRAP);
-    let bob_tok = create_user_token(&app, "bob").await;
-    let _alice_tok = create_user_token(&app, "alice").await;
+    let bob_tok = create_user_token(&app, BOOTSTRAP, "bob").await;
+    let _alice_tok = create_user_token(&app, BOOTSTRAP, "alice").await;
 
     let (cf_bob, _o, _n) = seed_pair(&lt, "bob").await;
     std::thread::sleep(Duration::from_millis(2));
@@ -416,7 +355,7 @@ async fn queue_param_validation() {
 async fn resolve_confirm_keep_left_archives_right() {
     let data = DataDir::new();
     let (app, lt) = common::authed_test_app(data.path(), BOOTSTRAP);
-    let bob_tok = create_user_token(&app, "bob").await;
+    let bob_tok = create_user_token(&app, BOOTSTRAP, "bob").await;
     let (cf, old_id, new_id) = seed_pair(&lt, "bob").await;
 
     let (status, body) = resolve(
@@ -476,7 +415,7 @@ async fn resolve_confirm_keep_left_archives_right() {
 async fn resolve_confirm_keep_right_archives_left() {
     let data = DataDir::new();
     let (app, lt) = common::authed_test_app(data.path(), BOOTSTRAP);
-    let bob_tok = create_user_token(&app, "bob").await;
+    let bob_tok = create_user_token(&app, BOOTSTRAP, "bob").await;
     let (cf, old_id, new_id) = seed_pair(&lt, "bob").await;
 
     let (status, body) = resolve(
@@ -515,7 +454,7 @@ async fn resolve_confirm_keep_right_archives_left() {
 async fn resolve_confirm_single_sided_restores_active() {
     let data = DataDir::new();
     let (app, lt) = common::authed_test_app(data.path(), BOOTSTRAP);
-    let bob_tok = create_user_token(&app, "bob").await;
+    let bob_tok = create_user_token(&app, BOOTSTRAP, "bob").await;
     let m = seed_memory(&lt, "证据链断裂的孤证", MemoryStatus::Conflict).await;
     let cf = seed_conflict(&lt, "bob", &m.id, None, ConflictKind::AuditUnverifiable).await;
 
@@ -560,7 +499,7 @@ async fn resolve_confirm_single_sided_restores_active() {
 async fn resolve_dismiss_restores_and_rejects_keep() {
     let data = DataDir::new();
     let (app, lt) = common::authed_test_app(data.path(), BOOTSTRAP);
-    let bob_tok = create_user_token(&app, "bob").await;
+    let bob_tok = create_user_token(&app, BOOTSTRAP, "bob").await;
     let (cf, old_id, new_id) = seed_pair(&lt, "bob").await;
 
     let (status, body) = resolve(
@@ -606,7 +545,7 @@ async fn resolve_dismiss_restores_and_rejects_keep() {
 async fn resolve_409_two_forms() {
     let data = DataDir::new();
     let (app, lt) = common::authed_test_app(data.path(), BOOTSTRAP);
-    let bob_tok = create_user_token(&app, "bob").await;
+    let bob_tok = create_user_token(&app, BOOTSTRAP, "bob").await;
 
     // 形态一：已 resolved 再裁（confirm 后 dismiss / 再 confirm 均 409）
     let (cf, _o, _n) = seed_pair(&lt, "bob").await;
@@ -665,8 +604,8 @@ async fn resolve_409_two_forms() {
 async fn resolve_gates_403_404_and_noauth_actor_fallback() {
     let data = DataDir::new();
     let (app, lt) = common::authed_test_app(data.path(), BOOTSTRAP);
-    let bob_tok = create_user_token(&app, "bob").await;
-    let _alice_tok = create_user_token(&app, "alice").await;
+    let bob_tok = create_user_token(&app, BOOTSTRAP, "bob").await;
+    let _alice_tok = create_user_token(&app, BOOTSTRAP, "alice").await;
     let (cf_alice, _o, _n) = seed_pair(&lt, "alice").await;
 
     // bob 裁 alice 的行 → 403
@@ -718,7 +657,7 @@ async fn resolve_gates_403_404_and_noauth_actor_fallback() {
 async fn resolve_body_validation() {
     let data = DataDir::new();
     let (app, lt) = common::authed_test_app(data.path(), BOOTSTRAP);
-    let bob_tok = create_user_token(&app, "bob").await;
+    let bob_tok = create_user_token(&app, BOOTSTRAP, "bob").await;
     let (cf, _o, _n) = seed_pair(&lt, "bob").await;
 
     for (body, expect) in [

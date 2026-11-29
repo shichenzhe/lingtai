@@ -14,9 +14,9 @@
 
 mod common;
 
-use std::path::Path;
+use common::{DataDir, create_user_token};
+
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::Request;
@@ -29,39 +29,6 @@ use lingtai_serve::{AppState, build_router};
 use tower::ServiceExt;
 
 const BOOTSTRAP: &str = "tok-m53-t2-bootstrap";
-
-/// 测试数据目录守卫（transcripts.rs 同款：tantivy 异步收尾会让一次性
-/// remove_dir_all 撞 ENOTEMPTY——小步重试清理）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(25)),
-            }
-        }
-    }
-}
 
 /// 无鉴权模式 router（与 authed_test_app 同一 `Arc<Lingtai>`——夹具共享，
 /// 鉴权形态独立：不挂中间件 = ScopeGuard 信任态）。
@@ -124,36 +91,6 @@ async fn seed_bulk(lt: &Lingtai, session: &str) {
         })
         .await
         .unwrap();
-}
-
-/// 经 bootstrap 超管建号取 token（M15 生产链路，users.rs 建号链路同款：
-/// POST /api/users → 201 + token 一次性返回）。
-async fn create_user_token(app: &axum::Router, username: &str) -> String {
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/users")
-                .header("authorization", format!("Bearer {BOOTSTRAP}"))
-                .header("content-type", "application/json")
-                .body(Body::from(format!(r#"{{"username":"{username}"}}"#)))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        StatusCode::CREATED,
-        "bootstrap 建号 {username} 应 201"
-    );
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["token"]
-        .as_str()
-        .unwrap()
-        .to_string()
 }
 
 async fn get(
@@ -421,7 +358,7 @@ async fn q_substring_case_insensitive_and_percent_literal() {
 async fn normal_user_owner_hard_gate_ignores_param() {
     let data = DataDir::new();
     let (app, lt) = common::authed_test_app(data.path(), BOOTSTRAP);
-    let bob_tok = create_user_token(&app, "bob").await;
+    let bob_tok = create_user_token(&app, BOOTSTRAP, "bob").await;
     let rb = seed_at(
         &lt,
         "bob",

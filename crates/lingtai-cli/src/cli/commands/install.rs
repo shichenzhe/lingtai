@@ -520,6 +520,11 @@ pub(crate) fn find_marker_end(
 /// "清空旧段再追加一段"与 uninstall 的"删段"共用——install 恒收敛为恰一段，
 /// 不做逐段替换（多段旧文件会残留多段输出）。
 /// M88 参数化：marker 对由调用方传入（gen claude-md 复用，行为同构）。
+/// M93 T3（M88-M2 薄加固）：段删除后顺带清「孤立 END 残行」——历史版本
+/// 算法曾可能留下无 START 配对、恰等于 END 常量的行；那是灵台产物非用户
+/// 手写内容，清之安全且永不增长。逐行 trim 整行比较（行内含 marker 的
+/// 普通行不动）；段内 END 已随段删除不会双重处理；尾空行收口保持在过滤
+/// 之后执行（残行剔除后新暴露的文件尾空行一并收口）。
 pub(crate) fn strip_marker_sections(
     text: &str,
     start_marker: &str,
@@ -543,6 +548,14 @@ pub(crate) fn strip_marker_sections(
         rest = &rest[e..];
         removed = true;
     }
+    let mut filtered = String::with_capacity(out.len());
+    for line in out.split_inclusive('\n') {
+        if line.trim() == end_marker {
+            continue; // 孤立 END 残行剔除（含其行尾换行）
+        }
+        filtered.push_str(line);
+    }
+    out = filtered;
     if removed {
         while out.ends_with("\n\n") {
             out.pop();
@@ -1419,6 +1432,22 @@ mod tests {
             "恒收敛恰一段: {md}"
         );
         assert_eq!(md.matches(MEMORY_SPEC_MARKER_END).count(), 1);
+    }
+
+    #[test]
+    fn strip_removes_orphan_end_marker_lines() {
+        // M93 T3（M88-M2 薄加固）：历史缝隙——旧版本算法曾可能留下无 START
+        // 配对的孤立 END 残行；恰等于 END 常量的行是灵台产物非用户手写内容，
+        // 清之安全且永不增长。段删除主循环只吞 START..END 完整段，段外两处
+        // 孤立 END（段前/段后各一）须由追加的逐行过滤清掉。
+        let start = "<!-- lingtai:memory-spec -->";
+        let end = "<!-- /lingtai:memory-spec -->";
+        let input = format!("用户手写\n{end}\n{start}\n段内\n{end}\n尾随用户内容\n{end}\n");
+        let (out, removed) =
+            strip_marker_sections(&input, start, end, Path::new("CLAUDE.md")).unwrap();
+        assert!(removed, "完整段应报告删过");
+        assert!(!out.contains(end), "孤立 END 残行应全部清除: {out:?}");
+        assert!(out.contains("用户手写") && out.contains("尾随用户内容"));
     }
 
     #[test]

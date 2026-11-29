@@ -117,4 +117,6 @@
 
 **记档不领取**：A5、B1、B2、C1–C4、D2、D4、D5（音视频）、D6–D9、D11、D12；D10 归既有递延池。
 
+**跟进池清偿（2026-11-30 回标，M93 分支 `m93-debt-pack`）**：M83 两 Minor（②MCP purged 占位双形态行为测——rest 面经考古核实亦缺，一并补）/ M85 三 Minor（①图邻域 TTL 滤②UI TTL 指示③PG DROP COLUMN 自愈测）/ M87 Minor×3（依赖钉法 =0.7.12、docs 孤儿清理〔水位 diff + tombstone + root 不可达兜底〕、扩展名大小写〔考古推翻不修——已有实现与测试〕）/ M88 M2（marker 孤立 END 残行薄加固）/ M89 四项（backend.rs 十键注释、PG dual 别名 purge 断言、F4 miss 全表扫→entities_by_ids DAO、F6 夹具上移 common 26+19 处）——**全部由 M93 收口**，另有 T7b 追加（sqlite v21 部分索引基线 DDL 遮蔽自愈 + 真·v20 旧库升级必死，M85 真缺陷修复，R-M93-7）。详见 `docs/specs/2026-11-29-lingtai-m93-debt-pack.md`。
+
 **领取规约**（沿 2026-11-26 前例）：领取后在本文档对应行回标线号/里程碑号；完成合并后勾销并记 `docs/` 板块滚动更新义务。

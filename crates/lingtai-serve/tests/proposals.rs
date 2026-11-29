@@ -9,8 +9,7 @@
 
 mod common;
 
-use common::authed_test_app;
-use std::path::Path;
+use common::{DataDir, authed_test_app, create_user};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -23,38 +22,6 @@ use tower::ServiceExt;
 
 /// bootstrap 超管 token（[server] auth_token 的等价入参；身份恒 "default"）。
 const BOOTSTRAP: &str = "tok-m51-bootstrap";
-
-/// 测试数据目录守卫（同 tests/users.rs：tantivy 收尾线程异步，小步重试清理）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
-            }
-        }
-    }
-}
 
 /// 任意 method + 头（owned）+ body 的请求（tests/users.rs 同款）。
 async fn req(
@@ -101,26 +68,6 @@ async fn body_string(resp: axum::http::Response<Body>) -> String {
         .await
         .unwrap();
     String::from_utf8(bytes.to_vec()).unwrap()
-}
-
-/// bootstrap 超管经 `POST /api/users` 建号拿 token（tests/users.rs:101 同款
-/// 生产链路，token 服务端生成一次性可见）。
-async fn create_user_via_api(app: &axum::Router, username: &str) -> String {
-    let resp = bearer(
-        app,
-        BOOTSTRAP,
-        "POST",
-        "/api/users",
-        &format!(r#"{{"username":"{username}","is_admin":false}}"#),
-    )
-    .await;
-    assert_eq!(
-        resp.status(),
-        StatusCode::CREATED,
-        "bootstrap 建号 {username} 应 201"
-    );
-    let v = json_body(resp).await;
-    v["token"].as_str().expect("建号响应应含 token").to_string()
 }
 
 /// 建 semantic **active** 目标记忆（bootstrap REST 链路；scope 缺省落
@@ -472,7 +419,7 @@ async fn proposal_endpoints_require_writer_on_target_scope() {
     let t = make_target(&app, "越权提案被拒的目标记忆，长度足够通过校验").await;
 
     // tests/users.rs:101 建号链路拿普通用户 token
-    let bob = create_user_via_api(&app, "bob").await;
+    let bob = create_user(&app, BOOTSTRAP, "bob").await;
     // tests/acl.rs 既有 ACL 夹具形态：超管 PUT /api/acl/{scope} 把目标
     // scope 对 bob 限 reader（显式行 > 默认——Writer 判负）
     let resp = bearer(

@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::authed_test_app;
+use common::{DataDir, authed_test_app, create_user_via_api};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -16,37 +16,6 @@ use lingtai_core::Lingtai;
 use tower::ServiceExt;
 
 const BOOTSTRAP: &str = "tok-m64-bootstrap";
-
-/// 数据目录守卫（tests/feedback.rs 同款：tantivy 收尾线程异步，小步重试）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-    fn path(&self) -> &std::path::Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
-            }
-        }
-    }
-}
 
 async fn req(
     app: &axum::Router,
@@ -84,22 +53,6 @@ async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
         .await
         .unwrap();
     serde_json::from_slice(&bytes).unwrap()
-}
-
-async fn create_user_via_api(app: &axum::Router, username: &str, is_admin: bool) -> String {
-    let resp = bearer(
-        app,
-        BOOTSTRAP,
-        "POST",
-        "/api/users",
-        &format!(r#"{{"username":"{username}","is_admin":{is_admin}}}"#),
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    json_body(resp).await["token"]
-        .as_str()
-        .expect("建号响应应含 token")
-        .to_string()
 }
 
 /// CRUD 全链：创建（secret 一次性可见）→ 列表脱敏 → 部分更新 → 删除
@@ -261,7 +214,7 @@ async fn webhook_validation_rejects_bad_inputs() {
 async fn webhook_management_gate_blocks_non_admin() {
     let dir = DataDir::new();
     let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let pleb = create_user_via_api(&app, "m64pleb", false).await;
+    let pleb = create_user_via_api(&app, BOOTSTRAP, "m64pleb", false).await;
 
     for (method, uri, body) in [
         ("GET", "/api/webhooks", ""),
@@ -563,7 +516,7 @@ async fn replay_rejects_unknown_after_disabled_sub_and_non_admin() {
     );
 
     // 门：多用户形态普通用户 403（users 族同门，先于 404/409）
-    let pleb = create_user_via_api(&app, "m72pleb", false).await;
+    let pleb = create_user_via_api(&app, BOOTSTRAP, "m72pleb", false).await;
     let resp = bearer(
         &app,
         &pleb,

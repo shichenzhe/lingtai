@@ -1252,7 +1252,7 @@ impl PurgeScope {
 
 /// （M56，spec §2）抹除计数：各 DELETE/UPDATE 的**实际受影响行数**（幂等
 /// 语义：重跑对空集操作全 0）。tombstone payload 的 `counts` 键与此同源
-/// 十键；serve 响应体直接序列化本结构面。
+/// 十一键；serve 响应体直接序列化本结构面。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PurgeCounts {
     /// 删的 memories 行数（personal 子树全 status）。
@@ -1310,7 +1310,7 @@ pub const PURGE_PAYLOAD_KINDS: [&str; 9] = [
 ];
 
 /// （M56，spec §2）tombstone 事件 kind：purge 完成（事务提交前）落一条
-/// 自证「抹除发生过」（GDPR 处理记录），payload 携 `{scope, counts 十键,
+/// 自证「抹除发生过」（GDPR 处理记录），payload 携 `{scope, counts 十一键,
 /// username_purged}`、actor = 操作超管（调用方注入）。幂等重跑再落一条。
 pub const EVENT_USER_PURGED: &str = "user.purged";
 
@@ -1467,6 +1467,14 @@ pub trait StoreBackend: Send + Sync {
     /// 空（零漂移口径与 [`Self::edges_for`] 一致）。
     async fn memories_by_ids(&self, ids: &[String]) -> anyhow::Result<Vec<Memory>>;
 
+    /// by ids 批量取实体行（M93 T6，M89-F4 跟进——[`crate::Lingtai::
+    /// entity_neighborhood`] 装配消 `entities_for` 全表实体加载）：scope
+    /// 过滤 + id 精取，单查询防 N+1（IN 列表构造同 [`Self::memories_by_ids`]
+    /// 先例）；按 id 升序确定性返回；不在场的 id 静默缺席（他 scope 同
+    /// id 亦缺席——M18 查询过滤口径）；空集不触库返回空（与
+    /// [`Self::memories_by_ids`] / [`Self::entities_for`] 空集口径一致）。
+    async fn entities_by_ids(&self, scope: &str, ids: &[&str]) -> anyhow::Result<Vec<Entity>>;
+
     /// 回滚到指定版本：同一事务内先把当前行快照入版本链，再用该版本快照
     /// 整体覆盖内容字段（含 status 与 created_at）。版本不存在 → NotFound。
     async fn rollback_memory(
@@ -1617,6 +1625,24 @@ pub trait StoreBackend: Send + Sync {
         now_rfc3339: &str,
     ) -> anyhow::Result<u64>;
 
+    /// （M93 T10，R-M93-5）按 `(owner, machine, session_id)` 精确 tombstone：
+    /// 命中行 `content` 置空 + `purged_at` 落 `now_rfc3339`，行与元数据留驻
+    /// ——**tombstone 语义与 [`Self::purge_expired_transcripts`] 同源复用**
+    /// （M83 零件：content 清空、`lt:t:` 指针消费面回占位、include_purged
+    /// 治理面可见）。差异面（实现裁定，SDD T10 设计分叉）：目标是调用方
+    /// 显式给出的会话键非保留期候选，故 **M83 两档豁免（被引用/未提炼）
+    /// 不适用**——docs 摄取孤儿清理的触发是事实源消失（源文件已删，原文
+    /// 客观不存在，tombstone 是诚实记录；派生记忆不动由调用方语义保证）。
+    /// 仅触达 `purged_at IS NULL` 行（幂等：已 tombstone 行不重写、值稳定，
+    /// 口径同 M83 候选谓词）；返回新 tombstone 行数（0 = 无命中或均已清）。
+    async fn tombstone_transcript_sessions(
+        &self,
+        owner: &str,
+        machine: &str,
+        session_ids: &[String],
+        now_rfc3339: &str,
+    ) -> anyhow::Result<u64>;
+
     /// （M56，spec §1）per-user 导出投影（GDPR Art.20 可携带权的数据面
     /// 底座，见 [`ExportBundle`]）：memories = `personal:<username>` 的
     /// **全部 status** 行（含 conflict/archived/pending——数据主体有权
@@ -1658,10 +1684,10 @@ pub trait StoreBackend: Send + Sync {
     ///   不重复计）。
     /// - tombstone：事务末 INSERT 事件 [`EVENT_USER_PURGED`]（actor =
     ///   `operator`——调用方传 `human:<admin>` 形态；payload =
-    ///   `{scope, counts 十键, username_purged}`）。**幂等重跑再落一条**
+    ///   `{scope, counts 十一键, username_purged}`）。**幂等重跑再落一条**
     ///   、全计数 0（对空集操作）。
     /// - 缓存/游标族随 owner 清（终审小修 I-1/M-1，**两档均清**、行数不
-    ///   计入 counts——tombstone 十键保持 spec 冻结形态）：gen_cache 的
+    ///   计入 counts——tombstone 十一键保持 spec 冻结形态）：gen_cache 的
     ///   `l0:o=<u>:` 前缀族（L0 摘要 = LLM 派生个人内容）+ dream_state
     ///   per-owner 键（`enc:o:<u>` 精确 ∪ `:t:` 会话子键前缀 / `pf:o:<u>`
     ///   / `lk:o:<u>` / `ent:o:<u>` 精确）；非 per-owner 族（decay_cursor
@@ -1714,6 +1740,14 @@ pub trait StoreBackend: Send + Sync {
     /// 删 kv 行（M64 I-3 修复波：webhook attempts 计数清退——UPSERT 空串
     /// 哨兵会无界累积行，删除才是真清理）。键不存在 = 幂等无操作。
     async fn delete_dream_state(&self, key: &str) -> anyhow::Result<()>;
+
+    /// （M93 T10）前缀枚举 dream_state 键值对（`key ASC` 确定性序）——
+    /// serve docs 孤儿清理的水位键集来源（`ingest:docs:` 前缀）。前缀匹配
+    /// 是**定长截取等值**（substr/left 按**字符**计数——UTF-8 边界唯一
+    /// 性下与字节前缀等价；非 LIKE 通配——键含文件路径，`%`/`_` 是合法
+    /// 文件名字符，LIKE 域会误配）。M93 前该表只有逐键 get/set/delete；
+    /// 本口只读不改。
+    async fn list_dream_state_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>>;
 
     /// L0 会话摘要的输入窗口（M13-TB，spec §12.9-2）：**该 owner** 的会话按
     /// `(machine, session_id)` 去重后 `at` 降序（同分 id 降序定序）取前

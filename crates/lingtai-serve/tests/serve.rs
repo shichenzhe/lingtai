@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::authed_test_app;
+use common::{DataDir, authed_test_app, create_user_via_api};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,42 +23,6 @@ use lingtai_serve::{AppState, DreamCfg, LlmCfg, SearchCfg, ServeConfig, build_ro
 use tower::ServiceExt;
 use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-/// 测试数据目录守卫（T-C3 TMPDIR 泄漏修复）：Lingtai drop 后 tantivy 的
-/// segment-updater/merge 线程池是**异步**关闭的，收尾任务可能仍在 `index/`
-/// 里写/删文件；TempDir 的一次性 remove_dir_all 撞上会静默失败（实测
-/// macOS 并行整跑稳定复现 ENOTEMPTY，整目录每次漏一个到 TMPDIR）。drop
-/// 改为小步重试清理（tantivy 自家测试同样靠等待池线程收尾）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(25)),
-            }
-        }
-    }
-}
 
 fn test_state(dir: &Path) -> AppState {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
@@ -416,24 +380,6 @@ async fn bearer_get(app: &axum::Router, token: &str, uri: &str) -> axum::http::R
         .unwrap()
 }
 
-/// bootstrap 超管经 `POST /api/users` 建号拿 token（M15 生产链路）。
-async fn create_user_token(app: &axum::Router, username: &str) -> String {
-    let resp = bearer_json(
-        app,
-        "tok-m18-bootstrap",
-        "/api/users",
-        &format!(r#"{{"username":"{username}","is_admin":false}}"#),
-    )
-    .await;
-    assert_eq!(
-        resp.status(),
-        StatusCode::CREATED,
-        "bootstrap 建号 {username} 应 201"
-    );
-    let v = json_body(resp).await;
-    v["token"].as_str().expect("建号响应含 token").to_string()
-}
-
 /// 双用户 capture 隔离（M18 核心用例）：alice/bob 各持 token 对同一
 /// (machine, session_id) capture → transcripts 两行共存（owner 各归各，
 /// upsert 键含 owner——互不替换互不可合并）；alice 的 Rewrite 只软失效
@@ -444,8 +390,8 @@ async fn create_user_token(app: &axum::Router, username: &str) -> String {
 async fn capture_isolated_by_user_token() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), "tok-m18-bootstrap");
-    let alice = create_user_token(&app, "alice").await;
-    let bob = create_user_token(&app, "bob").await;
+    let alice = create_user_via_api(&app, "tok-m18-bootstrap", "alice", false).await;
+    let bob = create_user_via_api(&app, "tok-m18-bootstrap", "bob", false).await;
 
     let cap = |session_id: &str, content: &str| {
         format!(
@@ -1643,7 +1589,7 @@ async fn get_memory_asof_reader_gate() {
         })
         .await
         .unwrap();
-    let mallory = create_user_token(&app, "mallory").await;
+    let mallory = create_user_via_api(&app, "tok-m18-bootstrap", "mallory", false).await;
 
     // 现状锚：无 at 跨 scope → 403（既有门形态）
     let resp = app
@@ -4417,7 +4363,7 @@ async fn seed_m62_acl(lt: &Arc<Lingtai>) {
 #[tokio::test]
 async fn search_scope_multi_value_any_denied_403() {
     let dir = DataDir::new();
-    // bootstrap token 沿 create_user_token 内置常量（tok-m18-bootstrap）
+    // bootstrap token 沿下方 create_user_via_api 显式实参（tok-m18-bootstrap）
     let (app, lt) = authed_test_app(dir.path(), "tok-m18-bootstrap");
     seed_m62_acl(&lt).await;
     // carol：team:a / team:b 显式 reader（全授权态不依赖共享 scope 的
@@ -4426,7 +4372,7 @@ async fn search_scope_multi_value_any_denied_403() {
     for sc in ["team:a", "team:b"] {
         lt.store.set_acl(sc, "carol", Role::Reader).await.unwrap();
     }
-    let carol = create_user_token(&app, "carol").await;
+    let carol = create_user_via_api(&app, "tok-m18-bootstrap", "carol", false).await;
 
     // 全授权：两段 reader → 200，命中并集 2
     let resp = bearer_get(

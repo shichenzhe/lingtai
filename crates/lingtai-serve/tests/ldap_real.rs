@@ -22,8 +22,7 @@
 
 mod common;
 
-use common::ldap_verifier_test_app;
-use std::path::Path;
+use common::{DataDir, ldap_verifier_test_app};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -62,39 +61,6 @@ fn search_cfg(url: &str) -> LdapCfg {
         user_base: Some("ou=people,dc=lingtai,dc=test".into()),
         user_filter: Some("(uid={login})".into()),
         ..LdapCfg::default()
-    }
-}
-
-/// 测试数据目录守卫（同 tests/ldap_login.rs：tantivy 收尾线程异步，
-/// 小步重试清理）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
-            }
-        }
     }
 }
 

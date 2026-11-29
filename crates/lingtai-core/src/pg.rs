@@ -3033,6 +3033,42 @@ impl StoreBackend for PgStore {
         u64::try_from(n).context("count 溢出")
     }
 
+    /// （M93 T10，R-M93-5）trait
+    /// [`StoreBackend::tombstone_transcript_sessions`] 的 PG 实现：与
+    /// SQLite 版逐键 UPDATE 同语义（`purged_at IS NULL` 幂等门）；`now`
+    /// /`purged_at` 绑 TIMESTAMPTZ（列型，同 M83 purge 面）。
+    async fn tombstone_transcript_sessions(
+        &self,
+        owner: &str,
+        machine: &str,
+        session_ids: &[String],
+        now_rfc3339: &str,
+    ) -> anyhow::Result<u64> {
+        if session_ids.is_empty() {
+            return Ok(0);
+        }
+        let now_dt = chrono::DateTime::parse_from_rfc3339(now_rfc3339)
+            .context("parse now (M93 T10)")?
+            .with_timezone(&Utc);
+        let mut n = 0u64;
+        for sid in session_ids {
+            n += sqlx::query(
+                "UPDATE transcripts SET content = '', purged_at = $4
+                 WHERE owner = $1 AND machine = $2 AND session_id = $3
+                   AND purged_at IS NULL",
+            )
+            .bind(owner)
+            .bind(machine)
+            .bind(sid)
+            .bind(now_dt)
+            .execute(&self.pool)
+            .await
+            .context("tombstone transcript sessions (M93 T10)")?
+            .rows_affected();
+        }
+        Ok(n)
+    }
+
     /// （M56，spec §1）per-user 导出投影（trait 文档同语义）：memories =
     /// `personal:<username>` **全 status**；transcripts = owner 等值。判主
     /// 谓词与 SQLite 版**逐字对齐**（M48 personal 通道同式 substr 等值
@@ -3097,10 +3133,10 @@ impl StoreBackend for PgStore {
     ///   `jsonb_typeof = 'object'` 守卫非对象行（数组/标量 `->>` 得
     ///   NULL 不命中，实测无错路径）；改写用 `jsonb_set`（只动
     ///   username 键，其余键原样）。
-    /// - tombstone 同事务末落（[`EVENT_USER_PURGED`]），payload 十键
+    /// - tombstone 同事务末落（[`EVENT_USER_PURGED`]），payload 十一键
     ///   counts 与返回值同源。
     /// - 缓存/游标族随 owner 清（终审小修 I-1/M-1，**两档均清**、行数不
-    ///   计入 counts——tombstone 十键保持 spec 冻结形态）：gen_cache 的
+    ///   计入 counts——tombstone 十一键保持 spec 冻结形态）：gen_cache 的
     ///   `l0:o=<u>:` 前缀族（L0 摘要 = LLM 派生个人内容）+ dream_state
     ///   per-owner 键（`enc:o:<u>` 精确 ∪ `:t:` 会话子键前缀 / `pf:o:<u>`
     ///   / `lk:o:<u>` / `ent:o:<u>` 精确）；非 per-owner 族与 pre-M18
@@ -3274,7 +3310,7 @@ impl StoreBackend for PgStore {
         //    LLM 摘要派生个人内容，缓存未命中下次重算）：`l0:o=<u>:` 前
         //    缀族整清；substr 等值前缀谓词（PERSONAL_PRED 同形，不走
         //    LIKE——owner 含 %/_ 亦按字面，`l0:o=u1:` 不误收 `l0:o=u11:`）；
-        //    行数不计入 PurgeCounts（缓存族，tombstone 十键保持 spec
+        //    行数不计入 PurgeCounts（缓存族，tombstone 十一键保持 spec
         //    冻结形态）
         sqlx::query(
             "DELETE FROM gen_cache
@@ -4461,6 +4497,27 @@ impl StoreBackend for PgStore {
         rows.iter().map(PgStore::row_to_entity).collect()
     }
 
+    /// by ids 批量取实体行（M93 T6，M89-F4）：`id = ANY($2)` 文本数组
+    /// （[`PgStore::memories_by_ids`] 同构），按 id 升序确定性返回；不在场
+    /// 的 id 静默缺席（含他 scope 行——M18 过滤下推）；空集不触库。
+    async fn entities_by_ids(&self, scope: &str, ids: &[&str]) -> anyhow::Result<Vec<Entity>> {
+        ensure_scope_input(scope).map_err(anyhow::Error::new)?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "SELECT id, name, scope, type, created_at FROM entities
+             WHERE scope = $1 AND id = ANY($2)
+             ORDER BY id ASC",
+        )
+        .bind(scope)
+        .bind(ids.to_vec())
+        .fetch_all(&self.pool)
+        .await
+        .context("entities_by_ids")?;
+        rows.iter().map(PgStore::row_to_entity).collect()
+    }
+
     /// 关系写入（M46）：单事务内三方 scope 校验（实体两端 + 溯源记忆——
     /// READ COMMITTED 逐语句快照的并发边界与 [`Self::replace_edges`]
     /// 同口径：全库无生产 DELETE 路径 + M20 serve 单写者守卫）→ INSERT
@@ -5479,6 +5536,34 @@ impl StoreBackend for PgStore {
             .await
             .context("delete dream_state")?;
         Ok(())
+    }
+
+    /// （M93 T10）trait [`StoreBackend::list_dream_state_prefix`] 的 PG
+    /// 实现：`left(key, length($1)) = $1` 定长截取等值（left 按字符计数
+    /// ——UTF-8 边界唯一性下与字节前缀等价，同 SQLite substr 口径，
+    /// 不走 LIKE——键含文件路径，`%`/`_` 合法文件名）；value 列
+    /// 理论可空（get 面容缺同源），NULL 视同空串（解析侧容缺跳过清理，
+    /// 宁多留勿误清）。
+    async fn list_dream_state_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let rows = sqlx::query(
+            "SELECT key, COALESCE(value, '') FROM dream_state
+             WHERE left(key, length($1)) = $1
+             ORDER BY key ASC",
+        )
+        .bind(prefix)
+        .fetch_all(&self.pool)
+        .await
+        .context("list dream_state by prefix (M93 T10)")?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    r.try_get::<String, _>("key")
+                        .context("decode dream_state.key")?,
+                    r.try_get::<String, _>(1)
+                        .context("decode dream_state.value")?,
+                ))
+            })
+            .collect()
     }
 
     /// 导出独立快照（R-M3-5；M6-B2 原子写，R-M6-2：临时名 + rename 两步）：
@@ -10398,6 +10483,181 @@ mod dual_tests {
         }
     }
 
+    /// （M93 T10）`list_dream_state_prefix` 双后端等价：前缀命中 + key ASC
+    /// 确定性序 + 前缀外不收；键含 `%`/`_`（合法文件名字符）不误配——
+    /// substr/left 定长截取等值（按字符计数，两后端同口径），非 LIKE
+    /// 通配域。
+    #[tokio::test]
+    async fn dream_state_prefix_listing_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            b.set_dream_state("ingest:docs:/r/b%25.md", "1:2;[]")
+                .await
+                .unwrap();
+            b.set_dream_state("ingest:docs:/r/a.md", "3:4;[]")
+                .await
+                .unwrap();
+            b.set_dream_state("ingest:claude-code:/r/a.jsonl", "5:6")
+                .await
+                .unwrap();
+            let kvs = b.list_dream_state_prefix("ingest:docs:").await.unwrap();
+            assert_eq!(
+                kvs,
+                vec![
+                    ("ingest:docs:/r/a.md".to_string(), "3:4;[]".to_string()),
+                    ("ingest:docs:/r/b%25.md".to_string(), "1:2;[]".to_string()),
+                ],
+                "[{name}] 前缀命中 + key ASC；% 键不吞前缀域、前缀外不收"
+            );
+            assert!(
+                b.list_dream_state_prefix("ingest:none:")
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 无命中 = 空"
+            );
+            for (k, _) in &kvs {
+                b.delete_dream_state(k).await.unwrap();
+            }
+            b.delete_dream_state("ingest:claude-code:/r/a.jsonl")
+                .await
+                .unwrap();
+        }
+    }
+
+    /// （M93 T10，R-M93-5）`tombstone_transcript_sessions` 双后端等价：
+    /// 按会话键精确清空（content=''、purged_at 落时刻、行/id/元数据留驻）
+    /// ；幂等（IS NULL 门，重跑 0 且 purged_at 值稳定）；同会话键的他人
+    /// owner 行与他 machine 行不误伤；不存在的会话键 = 0 非错误；空清单
+    /// = 0。**M83 两档豁免不适用**（目标是调用方显式会话键非保留期候选
+    /// ——被 active 记忆引用的行照清，SDD T10 设计分叉）。
+    #[tokio::test]
+    async fn tombstone_transcript_sessions_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let r1 = b
+                .upsert_transcript_tristate(&nt("docs/a-w001", "甲文档全文"))
+                .await
+                .unwrap()
+                .record;
+            let r2 = b
+                .upsert_transcript_tristate(&nt("docs/b-w001", "乙文档全文"))
+                .await
+                .unwrap()
+                .record;
+            // 同会话键他人 owner 行 + 同 owner 他 machine 行：键三元组
+            // 精确匹配的负例
+            let r_other_owner = b
+                .upsert_transcript_tristate(&nt_owner("alice", "docs/a-w001", "他人行"))
+                .await
+                .unwrap()
+                .record;
+            let mut other_machine = nt("docs/a-w001", "他机行");
+            other_machine.machine = "mac9".into();
+            let r_other_machine = b
+                .upsert_transcript_tristate(&other_machine)
+                .await
+                .unwrap()
+                .record;
+            // 被 active 记忆引用 r1（M83 被引用豁免的对照——本面不豁免）
+            let mut m = nm("引用宿主");
+            m.status = MemoryStatus::Active;
+            m.sources = vec![format!("lt:t:mac1:20261130:{}", r1.id)];
+            b.add_memory(&m).await.unwrap();
+
+            assert_eq!(
+                b.tombstone_transcript_sessions(
+                    "default",
+                    "mac1",
+                    &[],
+                    "2026-11-30T00:00:00.000000000Z"
+                )
+                .await
+                .unwrap(),
+                0,
+                "[{name}] 空清单 = 0"
+            );
+            let n = b
+                .tombstone_transcript_sessions(
+                    "default",
+                    "mac1",
+                    &["docs/a-w001".to_string()],
+                    "2026-11-30T00:00:00.000000000Z",
+                )
+                .await
+                .unwrap();
+            assert_eq!(n, 1, "[{name}] 精确命中一行");
+
+            let t1 = b.get_transcript(&r1.id).await.unwrap().unwrap();
+            assert_eq!(t1.content, "", "[{name}] content 清空");
+            assert_eq!(
+                t1.purged_at.as_deref(),
+                Some("2026-11-30T00:00:00.000000000Z"),
+                "[{name}] purged_at 落时刻（RFC3339 串回读）"
+            );
+            assert_eq!(t1.id, r1.id, "[{name}] 行与 id 留驻");
+            assert_eq!(
+                (t1.owner.as_str(), t1.machine.as_str()),
+                ("default", "mac1")
+            );
+            // 负例：同键他人 owner / 同 owner 他 machine 不误伤
+            let t_o = b.get_transcript(&r_other_owner.id).await.unwrap().unwrap();
+            assert!(
+                t_o.purged_at.is_none() && !t_o.content.is_empty(),
+                "[{name}] 他人 owner 不误伤"
+            );
+            let t_m = b
+                .get_transcript(&r_other_machine.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                t_m.purged_at.is_none() && !t_m.content.is_empty(),
+                "[{name}] 他 machine 不误伤"
+            );
+            let t2 = b.get_transcript(&r2.id).await.unwrap().unwrap();
+            assert!(
+                t2.purged_at.is_none() && !t2.content.is_empty(),
+                "[{name}]他会话不误伤"
+            );
+
+            // 幂等：IS NULL 门——重跑 0 且 purged_at 值稳定
+            let n2 = b
+                .tombstone_transcript_sessions(
+                    "default",
+                    "mac1",
+                    &["docs/a-w001".to_string()],
+                    "2026-12-01T00:00:00.000000000Z",
+                )
+                .await
+                .unwrap();
+            assert_eq!(n2, 0, "[{name}] 已 tombstone 行不再触达");
+            assert_eq!(
+                b.get_transcript(&r1.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .purged_at
+                    .as_deref(),
+                Some("2026-11-30T00:00:00.000000000Z"),
+                "[{name}] purged_at 值稳定（不重写）"
+            );
+            // 不存在的会话键 = 0 非错误
+            assert_eq!(
+                b.tombstone_transcript_sessions(
+                    "default",
+                    "mac1",
+                    &["docs/none-w001".to_string()],
+                    "2026-11-30T00:00:00.000000000Z"
+                )
+                .await
+                .unwrap(),
+                0,
+                "[{name}] 缺行 = 0"
+            );
+        }
+    }
+
     // ---- M9-T2：scope_acl 双后端等价（迁移 v6 + DAO） ----
 
     /// ACL DAO 双后端等价：list 空 → set → UPSERT 覆盖 → list (scope,user)
@@ -12085,6 +12345,77 @@ mod dual_tests {
             assert!(
                 format!("{err:#}").contains("scope"),
                 "[{name}] 空 scope 拒绝：{err:#}"
+            );
+        }
+    }
+
+    /// M93 T6（M89-F4 跟进）：`entities_by_ids` 双后端等价——精取命中集与
+    /// `entities_for` 全量读按 id 对齐**逐字段相等**（Entity 整体
+    /// PartialEq 锚 id/name/scope/type_/created_at）；恰返命中者、id 升序
+    /// 确定性；含不存在 id → 只返存在者；空 ids → 空集（不触库）；他
+    /// scope 实体不可见（M18 scope 过滤下推）。
+    #[tokio::test]
+    async fn entities_by_ids_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let e1 = b
+                .upsert_entity("甲", "personal:u1", Some("person"))
+                .await
+                .unwrap();
+            let e2 = b.upsert_entity("乙", "personal:u1", None).await.unwrap();
+            let e3 = b
+                .upsert_entity("丙", "personal:u1", Some("technology"))
+                .await
+                .unwrap();
+            // M18：他 scope 同名是不同行——不可经本 scope by ids 外泄
+            let other = b.upsert_entity("甲", "team:t", None).await.unwrap();
+            assert_ne!(e1, other, "[{name}] 跨 scope 同名不同行");
+
+            // 精取 [e1, e3]：恰 2 条（不含 e2），与全量读逐字段相等
+            let got = b
+                .entities_by_ids("personal:u1", &[e1.as_str(), e3.as_str()])
+                .await
+                .unwrap();
+            assert_eq!(got.len(), 2, "[{name}] 恰 2 条");
+            let mut expect: Vec<Entity> = b.entities_for("personal:u1", None).await.unwrap();
+            expect.retain(|e| e.id == e1 || e.id == e3);
+            expect.sort_by(|a, c| a.id.cmp(&c.id));
+            assert_eq!(
+                got, expect,
+                "[{name}] 字段逐项相等（id/name/scope/type_/created_at）"
+            );
+            // id 集等价 + 升序确定性（IN 返回序不可依赖，双后端同形下推）
+            let mut want = vec![e1.clone(), e3.clone()];
+            want.sort_unstable();
+            assert_eq!(
+                got.iter().map(|e| e.id.clone()).collect::<Vec<_>>(),
+                want,
+                "[{name}] id 集等价 + 升序"
+            );
+
+            // 含不存在 id → 只返存在者（缺席静默，fail-closed 由调用方处理）
+            let partial = b
+                .entities_by_ids("personal:u1", &[e2.as_str(), "01nope0nope0nope0nope0nope0"])
+                .await
+                .unwrap();
+            assert_eq!(partial.len(), 1, "[{name}] 不存在 id 静默缺席");
+            assert_eq!(partial[0].id, e2);
+            assert_eq!(partial[0].type_.as_deref(), None, "[{name}] NULL type 保形");
+
+            // 空 ids → 空集（不触库）；他 scope id → scope 过滤不外泄（M18）
+            assert!(
+                b.entities_by_ids("personal:u1", &[])
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 空 ids 空集"
+            );
+            assert!(
+                b.entities_by_ids("personal:u1", &[other.as_str()])
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 他 scope 实体不可见（M18）"
             );
         }
     }
@@ -13845,6 +14176,15 @@ mod dual_tests {
             b.insert_relation(&e1, &e2, "协作", &m1.id, "personal:u1")
                 .await
                 .unwrap();
+            // M89-b（T8）：purge 前在 u1 实体上挂一条别名——purge 后
+            // counts.entity_aliases ≥1 即证明「别名→关系→实体」FK 删除序
+            // 走过（M89 F1 修复前：entity_aliases 对 entities(id) 的 FK
+            // 无 CASCADE，不清别名会卡死 entities 的 DELETE 使整个抹除
+            // 事务 500；sqlite 侧 e2e 先例 tests/user_export_purge.rs
+            // M89 F1 臂）
+            b.link_entity_alias(&e1, "zhang-san", "personal:u1", "dream.entity")
+                .await
+                .unwrap();
             let e3 = b.upsert_entity("王五", "team:t", None).await.unwrap();
             let e4 = b.upsert_entity("赵六", "team:t", None).await.unwrap();
             b.insert_relation(&e3, &e4, "汇报", &t1.id, "team:t")
@@ -13904,7 +14244,9 @@ mod dual_tests {
                     edges: 1,
                     entities: 2,
                     entity_relations: 1,
-                    entity_aliases: 0,
+                    // M89-b（T8）：purge 前挂的别名行一并清——≥1 即 FK
+                    // 删除序证明（修复前此形态卡死整个事务）
+                    entity_aliases: 1,
                     transcripts: 0,
                     handoffs: 0,
                     events_anonymized: 3,
@@ -13997,6 +14339,13 @@ mod dual_tests {
                     .is_empty(),
                 "[{name}] personal:<u1> entity_relations 零残留"
             );
+            assert!(
+                b.list_entity_aliases("personal:u1", None)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] personal:<u1> 别名零残留（M89-b：挂过别名的 purge 后清干净）"
+            );
             assert_eq!(
                 b.entities_for("team:t", None).await.unwrap().len(),
                 2,
@@ -14071,11 +14420,11 @@ mod dual_tests {
                 ts[0].payload.get("counts"),
                 Some(&serde_json::json!({
                     "memories": 3, "versions": 1, "vectors": 2, "edges": 1,
-                    "entities": 2, "entity_relations": 1, "entity_aliases": 0,
+                    "entities": 2, "entity_relations": 1, "entity_aliases": 1,
                     "transcripts": 0, "handoffs": 0,
                     "events_anonymized": 3, "surviving_versions_anonymized": 1,
                 })),
-                "[{name}] tombstone counts 十键与实删数一致"
+                "[{name}] tombstone counts 十一键与实删数一致"
             );
             // FK 序验证：purge 后常规读写不炸
             let _tid = b
@@ -17709,6 +18058,109 @@ mod dual_tests {
             .try_get(0)
             .unwrap();
         assert!(conflicts.is_some(), "自愈补回 conflicts 表");
+        drop(s2);
+    }
+
+    /// M93（T7，M85-c 跟进）：v21 结构自愈——memories TTL 面（PG 臂，v22
+    /// 自愈同房式；sqlite 同语义臂记档未落——其自愈分支被 open 前置的
+    /// 基线 DDL 部分索引遮蔽不可达，M93 T7 报告立案）：版本账
+    /// 已记 21+ 但 memories.expires_at 列与 idx_memories_ttl 被 DROP（DBA
+    /// 残态两件套；PG 的 DROP COLUMN 会连带回收列上索引，故拆序先 DROP
+    /// INDEX 再 DROP COLUMN——两步都真实执行）→ 重连探针重放 MIGRATE_V21
+    /// 补列补部分索引；版本账不动、既有行不动（TTL 位随列去、补列恒
+    /// NULL = 回永续——同 v17 `pg_self_heals_dropped_expires_at` 先例
+    /// 口径：只补结构不触行）；自愈后新写 TTL 记忆照常（归一 + exclude
+    /// 面语义完整）。
+    #[tokio::test]
+    async fn pg_memories_ttl_self_heal() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，M85 v21 自愈 PG 用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        // 探针与生产 migrate 同款（pg_attribute 查列在场）
+        let probe = "SELECT EXISTS (
+           SELECT 1 FROM pg_attribute
+           WHERE attrelid = to_regclass('memories') AND attname = 'expires_at')";
+        let (forever_id, ttl_id) = {
+            let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+                .await
+                .unwrap();
+            s.truncate_for_test().await.expect("truncate PG 测试表");
+            let forever = s.add_memory(&nm("自愈前的永续记忆")).await.unwrap();
+            let mut ttl = nm("自愈前的 TTL 记忆");
+            ttl.expires_at =
+                Some(crate::backend::normalize_expires_at("2099-01-01T00:00:00Z").unwrap());
+            let ttl_row = s.add_memory(&ttl).await.unwrap();
+            // 拆 v21 增量但不动版本账（已记账残态——自愈面，非迁移面）
+            sqlx::query("DROP INDEX idx_memories_ttl")
+                .execute(&s.pool)
+                .await
+                .unwrap();
+            sqlx::query("ALTER TABLE memories DROP COLUMN expires_at")
+                .execute(&s.pool)
+                .await
+                .unwrap();
+            // 前置自证：残态成立（列真缺席——重连后补回才可归因自愈分支）
+            let has: bool = sqlx::query_scalar(probe).fetch_one(&s.pool).await.unwrap();
+            assert!(!has, "前置：DROP 后 memories.expires_at 缺席");
+            (forever.id, ttl_row.id)
+        };
+        // 重连：列缺失但已记账 → pg_attribute 探针重放 MIGRATE_V21 补列补索引
+        let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .expect("v21 残态库重连应走探针自愈而非报错");
+        let has: bool = sqlx::query_scalar(probe).fetch_one(&s2.pool).await.unwrap();
+        assert!(has, "自愈补回 memories.expires_at 列");
+        let idx: Option<String> = sqlx::query("SELECT to_regclass('idx_memories_ttl')::text")
+            .fetch_one(&s2.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert!(idx.is_some(), "自愈补回 idx_memories_ttl 部分索引");
+        // 版本账不动（max 不推进、无重复记账行）
+        let ver_row =
+            sqlx::query("SELECT COALESCE(MAX(version), 0), count(*) FROM schema_migrations")
+                .fetch_one(&s2.pool)
+                .await
+                .unwrap();
+        let max_ver: i64 = ver_row.try_get(0).unwrap();
+        let rows: i64 = ver_row.try_get(1).unwrap();
+        assert_eq!(max_ver, SCHEMA_VERSION, "自愈不动版本账（max）");
+        assert_eq!(rows, SCHEMA_VERSION, "自愈不重复记账（行数 = 版本数）");
+        // 既有行仍在且字段值不丢；TTL 位随列去、补列恒 NULL = 回永续
+        let got = s2.get_memory(&ttl_id).await.unwrap().unwrap();
+        assert_eq!(
+            got.body, "自愈前的 TTL 记忆",
+            "自愈不丢既有行（字段值不丢）"
+        );
+        assert_eq!(got.expires_at, None, "TTL 位随列去、补列恒 NULL = 回永续");
+        // 自愈后新写 TTL 记忆照常：归一落库 + exclude 面语义完整
+        let mut fresh = nm("自愈后的新 TTL 记忆");
+        fresh.expires_at =
+            Some(crate::backend::normalize_expires_at("2099-06-01T00:00:00Z").unwrap());
+        let fr = s2.add_memory(&fresh).await.unwrap();
+        assert_eq!(
+            fr.expires_at.as_deref(),
+            Some("2099-06-01T00:00:00.000000000Z"),
+            "自愈后新写 TTL 归一照常"
+        );
+        let mut gone = nm("自愈后的已过期记忆");
+        gone.expires_at =
+            Some(crate::backend::normalize_expires_at("2020-01-01T00:00:00Z").unwrap());
+        let g = s2.add_memory(&gone).await.unwrap();
+        let vis = s2
+            .list_memories_ranged(None, None, None, None, None, None, None, true, 100, 0)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = vis.iter().map(|m| m.id.as_str()).collect();
+        assert!(
+            ids.contains(&forever_id.as_str()) && ids.contains(&ttl_id.as_str()),
+            "既有行 exclude 面照常可见（补列 NULL = 永续）"
+        );
+        assert!(ids.contains(&fr.id.as_str()), "新 TTL 行照常可见");
+        assert!(!ids.contains(&g.id.as_str()), "新过期行 exclude 面隐身");
         drop(s2);
     }
 

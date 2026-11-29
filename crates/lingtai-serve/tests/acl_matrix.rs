@@ -17,6 +17,8 @@
 // graph.rs 同款消费）。
 mod common;
 
+use common::{DataDir, create_user_via_api};
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -33,38 +35,6 @@ use tower::ServiceExt;
 
 /// bootstrap 超管 token（[server] auth_token 的等价入参；建号用）。
 const BOOTSTRAP: &str = "tok-t3-bootstrap";
-
-/// 测试数据目录守卫（同 tests/acl.rs：tantivy 收尾线程异步，小步重试清理）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
-            }
-        }
-    }
-}
 
 /// 起服态：先落 team:x 三角色 ACL 行（alice=reader / bob=writer /
 /// carol=admin），再组装 AppState（default_scope = team:x——无 scope 请求
@@ -127,29 +97,6 @@ struct Ids {
     root: String,
 }
 
-/// 以 bootstrap 超管经 `POST /api/users` 建号取 token（tests/users.rs
-/// 同款 helper——生产链路，token 服务端生成一次性可见）。
-async fn create_user_via_api(app: &axum::Router, username: &str, is_admin: bool) -> String {
-    let resp = req(
-        app,
-        "POST",
-        "/api/users",
-        &[
-            ("authorization", format!("Bearer {BOOTSTRAP}")),
-            ("content-type", "application/json".to_string()),
-        ],
-        &format!(r#"{{"username":"{username}","is_admin":{is_admin}}}"#),
-    )
-    .await;
-    assert_eq!(
-        resp.status(),
-        StatusCode::CREATED,
-        "bootstrap 建号 {username} 应 201"
-    );
-    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
-    v["token"].as_str().expect("建号响应应含 token").to_string()
-}
-
 /// DB 建号起多用户 router（M15 夹具迁移，替代旧 `multi` 静态表）：
 /// alice/bob/carol/eve（普通）+ root（is_admin）经 `POST /api/users`
 /// 建号——生产同链路；ACL 种子行由调用方先行落库（seeded_state）。
@@ -160,11 +107,11 @@ async fn multi_router(state: AppState) -> (axum::Router, Ids) {
         Some(AuthIdentities::db_backed(Some(BOOTSTRAP.into()), lt)),
     );
     let ids = Ids {
-        alice: create_user_via_api(&app, "alice", false).await,
-        bob: create_user_via_api(&app, "bob", false).await,
-        carol: create_user_via_api(&app, "carol", false).await,
-        eve: create_user_via_api(&app, "eve", false).await,
-        root: create_user_via_api(&app, "root", true).await,
+        alice: create_user_via_api(&app, BOOTSTRAP, "alice", false).await,
+        bob: create_user_via_api(&app, BOOTSTRAP, "bob", false).await,
+        carol: create_user_via_api(&app, BOOTSTRAP, "carol", false).await,
+        eve: create_user_via_api(&app, BOOTSTRAP, "eve", false).await,
+        root: create_user_via_api(&app, BOOTSTRAP, "root", true).await,
     };
     (app, ids)
 }
@@ -614,8 +561,8 @@ async fn matrix_m48_member_subtree_inheritance() {
     .await;
 
     // 建号（生产链路）：carol=成员 / dave=非成员
-    let carol = create_user_via_api(&app, "carol", false).await;
-    let dave = create_user_via_api(&app, "dave", false).await;
+    let carol = create_user_via_api(&app, BOOTSTRAP, "carol", false).await;
+    let dave = create_user_via_api(&app, BOOTSTRAP, "dave", false).await;
 
     // carol（成员通道第 3 层）：根与三段子树均 Writer——读通（≥Reader）
     for scope in ["team:eng", "team:eng:lingtai"] {
@@ -867,8 +814,8 @@ async fn matrix_m48_private_tightening_and_row_override() {
         .unwrap();
     }
 
-    let carol = create_user_via_api(&app, "carol", false).await;
-    let dave = create_user_via_api(&app, "dave", false).await;
+    let carol = create_user_via_api(&app, BOOTSTRAP, "carol", false).await;
+    let dave = create_user_via_api(&app, BOOTSTRAP, "dave", false).await;
 
     // 非成员 dave：跨库列表/检索均不见（空集非 403）；internal 根对照可见
     let resp = req(&app, "GET", "/api/memories?limit=100", &auth(&dave), "").await;

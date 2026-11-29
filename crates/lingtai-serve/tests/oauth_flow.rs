@@ -17,7 +17,10 @@
 //! 重放）/ client 绑定与过期 / 既有流照绿（additive 新键）/ refresh
 //! 不过 auth_mw。
 
-use std::path::Path;
+mod common;
+
+use common::DataDir;
+
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -41,39 +44,6 @@ const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 /// 注册用回调（MCP 本地回环形态：http + 127.0.0.1 + 任意端口）。
 const REDIRECT_URI: &str = "http://127.0.0.1:8931/callback";
-
-/// 测试数据目录守卫（同 tests/oauth_as.rs：tantivy 收尾线程异步，
-/// TempDir 一次性 remove 撞上会静默失败——小步重试清理）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
-            }
-        }
-    }
-}
 
 /// oauth 在场夹具：router + OAuthState 句柄（now 时钟注入面）+ 目录守卫。
 struct Fixture {

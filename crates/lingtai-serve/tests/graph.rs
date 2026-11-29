@@ -18,6 +18,8 @@
 
 mod common;
 
+use common::{DataDir, create_user};
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -34,38 +36,6 @@ use tower::ServiceExt;
 
 /// 测试④多用户 router 的 bootstrap 超管 token（common 夹具入参）。
 const BOOTSTRAP: &str = "tok-t3-graph-bootstrap";
-
-/// 测试数据目录守卫（同 tests/serve.rs：tantivy 收尾线程异步，小步重试清理）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
-            }
-        }
-    }
-}
 
 /// 无鉴权起服（多数用例；scope 归一回退 `personal:default`——index_view
 /// 同款缺省）。
@@ -148,29 +118,6 @@ async fn body_string(resp: axum::http::Response<Body>) -> String {
 
 async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
     serde_json::from_str(&body_string(resp).await).unwrap()
-}
-
-/// 以 bootstrap 超管经 `POST /api/users` 建号取 token（生产链路，
-/// acl_matrix 同款）。
-async fn create_user(app: &axum::Router, username: &str) -> String {
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/users")
-                .header("authorization", format!("Bearer {BOOTSTRAP}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(format!(
-                    r#"{{"username":"{username}","is_admin":false}}"#
-                )))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED, "bootstrap 建号应 201");
-    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
-    v["token"].as_str().expect("建号响应含 token").to_string()
 }
 
 /// 响应节点按 id 索引（断言用）。
@@ -343,7 +290,7 @@ async fn graph_api_seed_missing_404() {
 async fn graph_api_acl_denied_and_row_level_fail_closed() {
     let dir = DataDir::new();
     let (app, lt) = common::authed_test_app(dir.path(), BOOTSTRAP);
-    let bob = create_user(&app, "bob").await;
+    let bob = create_user(&app, BOOTSTRAP, "bob").await;
     let root = {
         // bootstrap 本身即超管 token（身份表入参）
         let resp = get_bearer(&app, "/api/users", BOOTSTRAP).await;

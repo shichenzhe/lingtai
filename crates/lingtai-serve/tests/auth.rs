@@ -7,6 +7,10 @@
 //! ③?token= 换 cookie 流（Set-Cookie 属性断言 + 回跳）
 //! ④错 token 401/302 不换 cookie ⑤恒时比较（等长错串/不等长错串均拒）。
 
+mod common;
+
+use common::DataDir;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -26,38 +30,6 @@ const TOKEN: &str = "sekret-token-m8";
 const WRONG_SAME_LEN: &str = "sekret-token-m9";
 /// 不等长错串（长度差折叠进比较累加器，同样拒绝）。
 const WRONG_SHORT: &str = "sekret";
-
-/// 测试数据目录守卫（同 tests/serve.rs：tantivy 收尾线程异步，小步重试清理）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
-            }
-        }
-    }
-}
 
 fn test_state(dir: &Path) -> AppState {
     let lt = Arc::new(Lingtai::open(dir).unwrap());

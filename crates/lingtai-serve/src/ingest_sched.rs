@@ -15,8 +15,19 @@
 //!
 //! owner 口径（M18）：serve 自采无请求身份，恒 `"default"`（与无鉴权
 //! capture 同源语义）。
+//!
+//! M93 T10（R-M93-5，M87-b 跟进）：docs 源文件孤儿清理——`[ingest.roots]`
+//! 增量调度只扫现存文件，源文件删除后 transcripts 行与水位键永留成
+//! 孤儿。调度轮尾段做「docs 水位键集 vs 本轮扫描集」diff：消失文件的
+//! transcripts 行 tombstone 化（复用 M83 零件——content 清空 + purged_at
+//! 落时刻、行与元数据留驻）并抹水位键；**派生记忆不动**（源文件可放
+//! 回，重摄取同键 upsert 恢复；软失效记忆语义过重且与 M83「被引用豁
+//! 免」哲学相悖）。水位值因此 additive 扩存会话清单（仅 docs agent——
+//! abs path → session_id 映射不可逆：PDF 块数与 root 前缀知识在文件
+//! 删除后不可重建），v1 旧水位无清单容缺跳过。CLI 一次性
+//! `ingest docs` 无增量语义不做清理，仅 serve 调度面。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -128,11 +139,24 @@ pub fn spawn_with_roots(
     })
 }
 
+/// [`tick`] 的单轮直调面（M93 T10 集成测试用——多阶段场景〔摄取 → 删源
+/// → 再轮 → 放回〕须逐轮精确控制轮次边界，spawn + sleep 形态不可判轮）。
+/// docs 图片描述不注入（vision 与孤儿清理面正交——清理只看扫描集与
+/// 水位键，不触消息文本）。
+pub async fn tick_once(
+    state: &AppState,
+    agents: &[String],
+    roots: &HashMap<String, Vec<PathBuf>>,
+    quiet: Duration,
+) -> anyhow::Result<()> {
+    tick(state, agents, roots, quiet, &None).await
+}
+
 /// 单轮扫描：逐 agent 发现 → 水位/静默判定 → 解析（docs agent 先过
 /// 图片描述，M82）→ 脱敏切段 → 落库 → 推水位；轮末有动作才落
 /// ingest.scan 事件。
 async fn tick(
-    state: &Arc<AppState>,
+    state: &AppState,
     agents: &[String],
     roots: &HashMap<String, Vec<PathBuf>>,
     quiet: Duration,
@@ -144,6 +168,9 @@ async fn tick(
     let mut imported = 0usize;
     let mut skipped = 0usize;
     let mut imported_segments = 0usize;
+    // M93 T10：docs 本轮**成功扫描**的 root 域 + 文件 abs 集（孤儿清理
+    // 的 diff 域——扫描失败的 root 不入域，其水位键不参与 diff 防误清）
+    let mut docs_scanned: Vec<(String, HashSet<String>)> = Vec::new();
     for name in agents {
         let ad: Arc<dyn AgentAdapter> = match registry(name) {
             Ok(ad) => ad,
@@ -152,6 +179,7 @@ async fn tick(
                 continue;
             }
         };
+        let is_docs = ad.agent() == "docs";
         let scan_roots: Vec<PathBuf> = roots.get(name.as_str()).cloned().unwrap_or_else(|| {
             ad.default_roots()
                 .into_iter()
@@ -166,12 +194,41 @@ async fn tick(
                     continue;
                 }
             };
+            if is_docs {
+                // 快修 Important-1：root 本轮不可达（挂载抖动/网络盘/整删）
+                // 不入清理域——walk 对缺失目录的宽容口径是 Ok(空)，与扫描
+                // 失败（Err）同判「观测缺失非文件消失」（宁多留勿误清：
+                // 整域 tombstone 会使全部行 id 翻新、既存 `lt:t:` 指针集体
+                // 悬空）。摄入面行为不变：缺失 root 本就扫不出文件。tombstone
+                // 只发生在 root 在场可扫而文件消失时。
+                if !root.is_dir() {
+                    tracing::warn!(
+                        root = %root.display(),
+                        "ingest docs: root 不可达，本轮跳过该域孤儿清理（盘回归/目录恢复后自动续清）"
+                    );
+                } else {
+                    docs_scanned.push((
+                        root.display().to_string(),
+                        files.iter().map(|f| f.path.display().to_string()).collect(),
+                    ));
+                }
+            }
             for f in files {
                 scanned += 1;
                 let key = format!("ingest:{}:{}", ad.agent(), f.path.display());
                 let stamp = format!("{}:{}", f.mtime_secs, f.size);
                 let watermark = lt.store.get_dream_state(&key).await?;
-                if watermark.as_deref() == Some(stamp.as_str()) {
+                // M93 T10：等值判定取水位值的 stamp 段（v2 值后缀是会话
+                // 清单，见 [`split_docs_watermark`]）；docs 还须清单在场
+                // ——v1 旧水位（纯 stamp）fall through 重摄取一次升级值
+                // （同内容 classify=Unchanged 无 Rewrite 联动；upsert 恒
+                // DELETE+INSERT 换新行 id，同既有 mtime-touch 语义），
+                // 此后清理面对该文件生效
+                let settled = watermark.as_deref().is_some_and(|v| {
+                    let (s, sessions) = split_docs_watermark(v);
+                    s == stamp && (!is_docs || sessions.is_some())
+                });
+                if settled {
                     continue; // 已采且未变
                 }
                 // 静默判定：mtime 距今不足 quiet → 会话可能仍在写，下轮再看
@@ -215,6 +272,9 @@ async fn tick(
                 }
                 let mut redactor = Redactor::new();
                 let mut ok = true;
+                // M93 T10：docs 会话清单收集（水位值 v2 后缀——孤儿清理的
+                // 行定位面；PDF 多块文件多清单项）
+                let mut file_sessions: Vec<String> = Vec::new();
                 for raw in raws {
                     let msgs = raw
                         .messages
@@ -260,13 +320,33 @@ async fn tick(
                                 ok = false;
                             }
                         }
+                        if is_docs {
+                            file_sessions.push(seg.session_id.clone());
+                        }
                     }
                 }
                 if ok {
-                    lt.store.set_dream_state(&key, &stamp).await?;
+                    // M93 T10：docs 水位值 v2 = `"<mtime>:<size>;<会话清单
+                    // json>"`（additive——stamp 段与 v1 逐字节同形，旧值
+                    // 容缺语义见 [`split_docs_watermark`]）；非 docs 值形
+                    // 态不变（零漂移）
+                    let value = if is_docs {
+                        let sessions_json = serde_json::to_string(&file_sessions)
+                            .unwrap_or_else(|_| "[]".to_string());
+                        format!("{stamp};{sessions_json}")
+                    } else {
+                        stamp
+                    };
+                    lt.store.set_dream_state(&key, &value).await?;
                 }
             }
         }
+    }
+    // M93 T10（R-M93-5）：docs 摄取孤儿清理（水位键集 vs 扫描集 diff）。
+    // 独立 warn 不向上抛——摄取账（事件/水位）与清理账解耦，清理失败
+    // 下轮重做（幂等：水位未抹的键重入 diff；tombstone IS NULL 门值稳定）
+    if let Err(e) = cleanup_removed_docs_sources(lt, &machine, &docs_scanned).await {
+        tracing::warn!(error = %e, "ingest: docs 孤儿清理失败（下轮重试）");
     }
     // 稳态安静判据 = **无动作**（imported/skipped 皆零）：水位命中的文件
     // 只进 scanned 观测数字、不算动作——否则每轮都落事件，违反安静铁则
@@ -289,4 +369,125 @@ async fn tick(
         .await?;
     tracing::info!(scanned, imported, skipped, "ingest scan");
     Ok(())
+}
+
+/// docs 水位键前缀（M93 T10 孤儿清理的键域；tick 写键形态
+/// `ingest:docs:<abs>` 单点在此锚定）。
+const DOCS_WM_PREFIX: &str = "ingest:docs:";
+
+/// （M93 T10）水位值拆解：v1 = `"<mtime>:<size>"`（无 `;`）→
+/// `(原值, None)`；v2 = `"<mtime>:<size>;<会话清单 json>"` →
+/// `(stamp, Some(清单))`。stamp 段是纯数字对不含 `;`——**首个** `;`
+/// 即分隔（清单 json 内任意 `;` 落在尾段不影响拆分）。坏 json →
+/// `None`（容缺：视同 v1，读侧跳过清理 / 写侧下轮重摄取升级自愈）。
+fn split_docs_watermark(value: &str) -> (&str, Option<Vec<String>>) {
+    match value.split_once(';') {
+        Some((stamp, rest)) => (stamp, serde_json::from_str(rest).ok()),
+        None => (value, None),
+    }
+}
+
+/// （M93 T10）abs 路径是否落在 root 域内：字节前缀 + 分隔符边界
+/// （root `/a` 不误收 `/ab/x.md`）。水位键与扫描集同源
+/// `Path::display` 字符串，词法比较一致。
+fn under_root(abs: &str, root: &str) -> bool {
+    if root.ends_with(std::path::MAIN_SEPARATOR) {
+        abs.starts_with(root)
+    } else {
+        abs == root || abs.starts_with(&format!("{root}{}", std::path::MAIN_SEPARATOR))
+    }
+}
+
+/// （M93 T10，R-M93-5 逐条）docs 摄取孤儿清理：本轮成功扫描的 root
+/// 域内、**水位键有而扫描集没有**的 abs 路径 = 消失文件——其水位值
+/// v2 会话清单逐行 tombstone（复用 M83 零件：content 清空 +
+/// `purged_at` 落时刻、行与元数据留驻、`lt:t:` 指针消费面回占位）+
+/// 抹水位键。**派生记忆不动**（源文件可放回，重摄取同键 upsert 恢复
+/// ——DELETE+INSERT 新行恒 `purged_at NULL`，且空 content 对新内容判
+/// Growth 非 Rewrite，不触发软失效联动）。不清的三类：
+/// - **域外键**（root 移出配置 / 本轮扫描失败 = 观测缺失非文件消失）
+///   ——兼防「关掉 docs 扫描 = 抹全部 transcripts」的破坏性惊讶；
+/// - **root 本轮不可达**（挂载抖动/网络盘/整删——`!root.is_dir()` 入域
+///   门，快修 Important-1：walk 对缺失目录宽容返回 Ok(空)，若照常入域
+///   会被判全域消失，全部行 id 翻新致既存 `lt:t:` 指针集体悬空）；
+/// - **v1 旧水位**（无会话清单，brief Step 1-① 容缺裁定）。
+///
+/// tombstone 只发生在 root 在场可扫而文件消失时（放回可自愈）。返回
+/// 清理文件数。
+async fn cleanup_removed_docs_sources(
+    lt: &lingtai_core::Lingtai,
+    machine: &str,
+    docs_scanned: &[(String, HashSet<String>)],
+) -> anyhow::Result<usize> {
+    let kvs = lt.store.list_dream_state_prefix(DOCS_WM_PREFIX).await?;
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let mut cleaned = 0usize;
+    for (key, value) in kvs {
+        let abs = &key[DOCS_WM_PREFIX.len()..];
+        if !docs_scanned.iter().any(|(r, _)| under_root(abs, r)) {
+            continue; // 域外：本轮无该 root 的可靠观测
+        }
+        if docs_scanned.iter().any(|(_, set)| set.contains(abs)) {
+            continue; // 文件在场（含跨 root 重叠域）
+        }
+        let (_, sessions) = split_docs_watermark(&value);
+        let Some(sessions) = sessions else {
+            continue; // v1 旧水位容缺：无清单不猜（abs → session 不可逆）
+        };
+        let tombstoned = lt
+            .store
+            .tombstone_transcript_sessions("default", machine, &sessions, &now)
+            .await?;
+        lt.store.delete_dream_state(&key).await?;
+        cleaned += 1;
+        tracing::warn!(
+            owner = "default",
+            sessions = ?sessions,
+            file = abs,
+            tombstoned,
+            "ingest docs: 源文件已删除——transcripts 行 tombstone 化并抹水位（派生记忆不动，文件放回重摄取可恢复）"
+        );
+    }
+    Ok(cleaned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 水位值拆解：v1 原样；v2 拆 stamp + 清单；坏 json 容缺；清单含
+    /// `;`/路径字符不破拆分（首个 `;` 分隔 + json 尾段）。
+    #[test]
+    fn split_docs_watermark_forms() {
+        assert_eq!(
+            split_docs_watermark("1700000000:42"),
+            ("1700000000:42", None)
+        );
+        let (s, v) = split_docs_watermark("1700000000:42;[\"mydocs/a-w001\"]");
+        assert_eq!(s, "1700000000:42");
+        assert_eq!(v, Some(vec!["mydocs/a-w001".to_string()]));
+        // 多块 PDF 多清单项
+        let (_, v) = split_docs_watermark("1:2;[\"r/x.pdf-p001-w001\",\"r/x.pdf-p002-w001\"]");
+        assert_eq!(v.map(|x| x.len()), Some(2));
+        // 会话 id 含 `;`（路径合法字符）：json 尾段整体解析不受影响
+        let (_, v) = split_docs_watermark("1:2;[\"a;b-w001\"]");
+        assert_eq!(v, Some(vec!["a;b-w001".to_string()]));
+        // 坏 json 容缺
+        let (s, v) = split_docs_watermark("1:2;not-json");
+        assert_eq!((s, v), ("1:2", None));
+    }
+
+    /// root 域判定：前缀 + 分隔符边界（`/a` 不收 `/ab/x`）；尾分隔符
+    /// root 直-prefix；域内真收。
+    #[test]
+    fn under_root_boundary() {
+        let sep = std::path::MAIN_SEPARATOR;
+        assert!(under_root(&format!("/a{sep}x.md"), "/a"));
+        assert!(!under_root(&format!("/ab{sep}x.md"), "/a"), "前缀碰撞不收");
+        assert!(!under_root("/other/x.md", "/a"));
+        assert!(
+            under_root(&format!("/a{sep}"), &format!("/a{sep}")),
+            "尾分隔 root"
+        );
+    }
 }

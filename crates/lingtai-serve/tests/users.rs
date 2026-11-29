@@ -13,8 +13,7 @@
 
 mod common;
 
-use common::{authed_test_app, ldap_test_app};
-use std::path::Path;
+use common::{DataDir, authed_test_app, create_user_via_api, ldap_test_app};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -28,38 +27,6 @@ use tower::ServiceExt;
 const BOOTSTRAP: &str = "tok-m15-bootstrap";
 /// 既有用户身份探针用的固定端点路径。
 const PROBE: &str = "/api/index";
-
-/// 测试数据目录守卫（同 tests/auth.rs：tantivy 收尾线程异步，小步重试清理）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
-            }
-        }
-    }
-}
 
 // 生产形态 fixture 自 M22（spec §12.18 R-M22-5）公共化：
 // tests/common/mod.rs `authed_test_app`（本文件 bootstrap token = BOOTSTRAP；
@@ -97,31 +64,6 @@ async fn bearer(
         headers.push(("content-type".to_string(), "application/json".to_string()));
     }
     req(app, method, uri, &headers, body).await
-}
-
-/// **M15 多用户测试夹具 helper（控制器裁定：Task B 复用到全部既有夹具
-/// 迁移）**：起 serve（真实 router）后，以 bootstrap 超管 token 调
-/// `POST /api/users` 建号拿 token——生产同一条链路（服务端生成、明文只
-/// 在响应一次性可见）。返回 `(app 同源的) token`。
-async fn create_user_via_api(app: &axum::Router, username: &str, is_admin: bool) -> String {
-    let resp = bearer(
-        app,
-        BOOTSTRAP,
-        "POST",
-        "/api/users",
-        &format!(r#"{{"username":"{username}","is_admin":{is_admin}}}"#),
-    )
-    .await;
-    assert_eq!(
-        resp.status(),
-        StatusCode::CREATED,
-        "bootstrap 建号 {username} 应 201"
-    );
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    v["token"].as_str().expect("建号响应应含 token").to_string()
 }
 
 async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
@@ -279,7 +221,7 @@ async fn users_ui_page_create_reset_and_token_shown_once() {
 async fn users_ui_gate_nav_xss_and_lock_banner() {
     let dir = DataDir::new();
     let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let user_tok = create_user_via_api(&app, "norman", false).await;
+    let user_tok = create_user_via_api(&app, BOOTSTRAP, "norman", false).await;
     let user_cookie = vec![("cookie".to_string(), format!("lingtai_auth={user_tok}"))];
     let user_form = vec![
         ("cookie".to_string(), format!("lingtai_auth={user_tok}")),
@@ -344,7 +286,7 @@ async fn users_ui_gate_nav_xss_and_lock_banner() {
     assert!(html.contains("操作失败"), "校验失败以横幅呈现");
 
     // 最后超管锁死（UI 面）：唯一 is_admin 行禁用 → 409 横幅（非 303）
-    let _root = create_user_via_api(&app, "root", true).await;
+    let _root = create_user_via_api(&app, BOOTSTRAP, "root", true).await;
     let resp = req(&app, "POST", "/ui/users/root/disable", &ui_root_form(), "").await;
     assert_eq!(resp.status(), StatusCode::CONFLICT, "唯一超管禁用 409 横幅");
     let html = body_string(resp).await;
@@ -366,7 +308,7 @@ async fn users_lifecycle_and_plaintext_never_stored() {
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
 
     // 建号：201 + {username, token}（token 一次性）
-    let tok_alice = create_user_via_api(&app, "alice", false).await;
+    let tok_alice = create_user_via_api(&app, BOOTSTRAP, "alice", false).await;
     assert_eq!(tok_alice.len(), 64, "服务端生成 64 位 hex token");
     assert!(
         tok_alice.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -550,7 +492,7 @@ async fn users_lifecycle_and_plaintext_never_stored() {
 async fn user_audit_events_actor_and_payload_shape() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let tok = create_user_via_api(&app, "bob", false).await;
+    let tok = create_user_via_api(&app, BOOTSTRAP, "bob", false).await;
     bearer(&app, BOOTSTRAP, "POST", "/api/users/bob/reset-token", "").await;
     bearer(&app, BOOTSTRAP, "DELETE", "/api/users/bob", "").await;
 
@@ -595,7 +537,7 @@ async fn user_audit_events_actor_and_payload_shape() {
 async fn last_admin_lock_rejects_disable_and_delete() {
     let dir = DataDir::new();
     let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let _admin_tok = create_user_via_api(&app, "root", true).await;
+    let _admin_tok = create_user_via_api(&app, BOOTSTRAP, "root", true).await;
 
     // 唯一超管行：disable / delete 均 409，且不产生副作用
     let resp = bearer(&app, BOOTSTRAP, "POST", "/api/users/root/disable", "").await;
@@ -618,7 +560,7 @@ async fn last_admin_lock_rejects_disable_and_delete() {
     );
 
     // 普通用户不受锁死约束（超管 root 仍在账）
-    let _ = create_user_via_api(&app, "alice", false).await;
+    let _ = create_user_via_api(&app, BOOTSTRAP, "alice", false).await;
     assert_eq!(
         bearer(&app, BOOTSTRAP, "POST", "/api/users/alice/disable", "")
             .await
@@ -629,7 +571,7 @@ async fn last_admin_lock_rejects_disable_and_delete() {
 
     // 第二超管加入：禁 root 放行；删 root2 放行（锁死计数含禁用的超管行
     // ——root 的 is_admin 行仍在账，不因 disabled 出账）
-    let _second = create_user_via_api(&app, "root2", true).await;
+    let _second = create_user_via_api(&app, BOOTSTRAP, "root2", true).await;
     assert_eq!(
         bearer(&app, BOOTSTRAP, "POST", "/api/users/root/disable", "")
             .await
@@ -682,7 +624,7 @@ async fn users_endpoints_gates_non_super_403_and_unauthenticated_401() {
     let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
     // 门判定用户 norman 与路径目标 alice 分离——超管在循环里的 reset 等
     // 操作会轮换目标 token，不得波及持证探针用户
-    let user_tok = create_user_via_api(&app, "norman", false).await;
+    let user_tok = create_user_via_api(&app, BOOTSTRAP, "norman", false).await;
 
     let targets: [(&str, &str, &str); 6] = [
         ("GET", "/api/users", ""),
@@ -721,7 +663,7 @@ async fn users_endpoints_gates_non_super_403_and_unauthenticated_401() {
 async fn users_create_validation_and_missing_user_404() {
     let dir = DataDir::new();
     let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let _ = create_user_via_api(&app, "alice", false).await;
+    let _ = create_user_via_api(&app, BOOTSTRAP, "alice", false).await;
 
     // 同名 → 409
     let resp = bearer(
@@ -790,7 +732,7 @@ async fn users_create_validation_and_missing_user_404() {
 async fn users_delete_cascades_scope_acl_only_same_user_rows() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let _ = create_user_via_api(&app, "alice", false).await;
+    let _ = create_user_via_api(&app, BOOTSTRAP, "alice", false).await;
 
     // alice 两行 + bob 一行 ACL
     for (scope, user, role) in [
@@ -855,8 +797,8 @@ async fn users_delete_cascades_scope_acl_only_same_user_rows() {
 async fn users_patch_is_admin_promote_demote_missing_and_last_admin_lock() {
     let dir = DataDir::new();
     let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let _root_tok = create_user_via_api(&app, "root", true).await;
-    let _alice_tok = create_user_via_api(&app, "alice", false).await;
+    let _root_tok = create_user_via_api(&app, BOOTSTRAP, "root", true).await;
+    let _alice_tok = create_user_via_api(&app, BOOTSTRAP, "alice", false).await;
 
     // 提升：200 + {username, is_admin} 回显（两键之外无余字段）
     let resp = bearer(
@@ -939,7 +881,7 @@ async fn users_patch_is_admin_promote_demote_missing_and_last_admin_lock() {
     );
 
     // 第二超管入账后降 root 放行（锁死解除——enable/disable 同族语义）
-    let _second = create_user_via_api(&app, "root2", true).await;
+    let _second = create_user_via_api(&app, BOOTSTRAP, "root2", true).await;
     assert_eq!(
         bearer(
             &app,
@@ -962,8 +904,8 @@ async fn users_patch_is_admin_promote_demote_missing_and_last_admin_lock() {
 async fn users_patch_is_admin_gates_and_audit_shape() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let _root_tok = create_user_via_api(&app, "root", true).await;
-    let user_tok = create_user_via_api(&app, "norman", false).await;
+    let _root_tok = create_user_via_api(&app, BOOTSTRAP, "root", true).await;
+    let user_tok = create_user_via_api(&app, BOOTSTRAP, "norman", false).await;
 
     // 未认证 → 401（鉴权开态中间件拒）
     assert_eq!(
@@ -1066,7 +1008,7 @@ async fn bootstrap_channel_still_super_and_multitenancy_via_db() {
     // /mcp 普通用户直连可用（M76 R-M76-4：M9-T4 门退役——工具层身份
     // 钳制护持，DB 身份源语义不变；accept 头为 streamable http 协议
     // 必需——原 403 门在协议层之前拦截故此前不需要）
-    let tok = create_user_via_api(&app, "alice", false).await;
+    let tok = create_user_via_api(&app, BOOTSTRAP, "alice", false).await;
     let mcp_init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
     let resp = req(
         &app,
@@ -1131,8 +1073,8 @@ fn sha256_hex_of(s: &str) -> String {
 async fn users_tokens_list_revoke_idempotent_and_reset_semantics() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let tok_a = create_user_via_api(&app, "alice", false).await;
-    let _bob_tok = create_user_via_api(&app, "bob", false).await;
+    let tok_a = create_user_via_api(&app, BOOTSTRAP, "alice", false).await;
+    let _bob_tok = create_user_via_api(&app, BOOTSTRAP, "bob", false).await;
     // 第二枚经 DAO 直发（REST 无签发面——login 管道的签发在 ldap_login.rs 锁）
     let tok_b = "b".repeat(64);
     let id_b = lingtai_core::backend::StoreBackend::issue_token(
@@ -1282,8 +1224,8 @@ async fn users_tokens_list_revoke_idempotent_and_reset_semantics() {
 async fn users_tokens_gates_and_revoked_audit_shape() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let tok_a = create_user_via_api(&app, "alice", false).await;
-    let user_tok = create_user_via_api(&app, "norman", false).await;
+    let tok_a = create_user_via_api(&app, BOOTSTRAP, "alice", false).await;
+    let user_tok = create_user_via_api(&app, BOOTSTRAP, "norman", false).await;
 
     // 未认证 401 / 非超管 403（两端点）
     for (method, uri) in [
@@ -1361,7 +1303,7 @@ async fn login_label_clamped_to_128_chars() {
     // 管理员预建号（首枚 label="created"）→ login 走「既有用户发 token」
     // 分支：请求 label 进 user_tokens 行与审计（JIT 分支首枚 label 固定
     // "created"，不吃请求 label）
-    let _ = create_user_via_api(&app, "alice", false).await;
+    let _ = create_user_via_api(&app, BOOTSTRAP, "alice", false).await;
     let long_label = "L".repeat(200);
     let resp = req(
         &app,
@@ -1411,8 +1353,8 @@ async fn login_label_clamped_to_128_chars() {
 async fn users_ui_set_admin_promote_demote_and_last_admin_lock() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let _root_tok = create_user_via_api(&app, "root", true).await;
-    let _alice_tok = create_user_via_api(&app, "alice", false).await;
+    let _root_tok = create_user_via_api(&app, BOOTSTRAP, "root", true).await;
+    let _alice_tok = create_user_via_api(&app, BOOTSTRAP, "alice", false).await;
 
     // 页面在位：普通行给「设为超管」（is_admin=true 隐藏位）；超管行给
     // 「撤销超管」（is_admin=false）
@@ -1554,7 +1496,7 @@ async fn users_ui_set_admin_promote_demote_and_last_admin_lock() {
 async fn users_ui_tokens_subpage_list_revoke_and_reset() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let tok_a = create_user_via_api(&app, "alice", false).await;
+    let tok_a = create_user_via_api(&app, BOOTSTRAP, "alice", false).await;
     // 第二枚经 DAO 直发（REST 无签发面——login 管道在 ldap_login.rs 锁）
     let tok_b = "b".repeat(64);
     let id_b = lingtai_core::backend::StoreBackend::issue_token(
@@ -1664,7 +1606,7 @@ async fn users_ui_tokens_subpage_shows_expiry_column() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
     // 首枚（建号）永久 + 第二枚带到期（DAO 直发——REST 无签发面）
-    let _tok_a = create_user_via_api(&app, "alice", false).await;
+    let _tok_a = create_user_via_api(&app, BOOTSTRAP, "alice", false).await;
     let _id_b = lingtai_core::backend::StoreBackend::issue_token(
         &*lt.store,
         "alice",
@@ -1693,7 +1635,7 @@ async fn users_ui_tokens_subpage_shows_expiry_column() {
 async fn users_ui_new_admin_faces_gate_non_super_403() {
     let dir = DataDir::new();
     let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let user_tok = create_user_via_api(&app, "norman", false).await;
+    let user_tok = create_user_via_api(&app, BOOTSTRAP, "norman", false).await;
     let user_cookie = vec![("cookie".to_string(), format!("lingtai_auth={user_tok}"))];
     let user_form = vec![
         ("cookie".to_string(), format!("lingtai_auth={user_tok}")),
@@ -1729,8 +1671,8 @@ async fn users_ui_new_admin_faces_gate_non_super_403() {
 async fn users_patch_missing_is_admin_field_422() {
     let dir = DataDir::new();
     let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let _root_tok = create_user_via_api(&app, "root", true).await;
-    let _alice_tok = create_user_via_api(&app, "alice", false).await;
+    let _root_tok = create_user_via_api(&app, BOOTSTRAP, "root", true).await;
+    let _alice_tok = create_user_via_api(&app, BOOTSTRAP, "alice", false).await;
 
     for body in [r#"{}"#, r#"{"username":"alice"}"#] {
         let resp = bearer(&app, BOOTSTRAP, "PATCH", "/api/users/alice", body).await;
@@ -1748,7 +1690,7 @@ async fn users_patch_missing_is_admin_field_422() {
 async fn users_token_revoke_non_numeric_id_400() {
     let dir = DataDir::new();
     let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let _alice_tok = create_user_via_api(&app, "alice", false).await;
+    let _alice_tok = create_user_via_api(&app, BOOTSTRAP, "alice", false).await;
 
     assert_eq!(
         bearer(&app, BOOTSTRAP, "DELETE", "/api/users/alice/tokens/abc", "")

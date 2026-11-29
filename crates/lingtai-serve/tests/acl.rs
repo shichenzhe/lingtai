@@ -10,6 +10,10 @@
 //! M44 Task 6：UI `/project-team` 页（表格 + set/delete 表单、303 PRG、
 //! XSS 转义、非超管 403、导航门、写路径审计事件）。
 
+mod common;
+
+use common::{DataDir, create_user_via_api};
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -25,39 +29,6 @@ use tower::ServiceExt;
 
 /// bootstrap 超管 token（[server] auth_token 的等价入参）。
 const BOOTSTRAP: &str = "tok-m9-bootstrap";
-
-/// 测试数据目录守卫（同 tests/auth_identity.rs：tantivy 收尾线程异步，
-/// 小步重试清理）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
-            }
-        }
-    }
-}
 
 fn test_state(dir: &Path) -> AppState {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
@@ -77,32 +48,6 @@ fn test_state(dir: &Path) -> AppState {
     }
 }
 
-/// 以 bootstrap 超管经 `POST /api/users` 建号取 token（tests/users.rs
-/// 同款 helper——生产链路，token 服务端生成一次性可见）。
-async fn create_user_via_api(app: &axum::Router, username: &str, is_admin: bool) -> String {
-    let resp = req(
-        app,
-        "POST",
-        "/api/users",
-        &[
-            ("authorization", format!("Bearer {BOOTSTRAP}").as_str()),
-            ("content-type", "application/json"),
-        ],
-        &format!(r#"{{"username":"{username}","is_admin":{is_admin}}}"#),
-    )
-    .await;
-    assert_eq!(
-        resp.status(),
-        StatusCode::CREATED,
-        "bootstrap 建号 {username} 应 201"
-    );
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    v["token"].as_str().expect("建号响应应含 token").to_string()
-}
-
 /// DB 建号起多用户 router（M15 夹具迁移）：alice（普通）/ root（is_admin）
 /// 经 `POST /api/users` 建号——生产同链路；返回 (app, alice token, root token)。
 async fn multi_app(dir: &Path) -> (axum::Router, String, String) {
@@ -112,8 +57,8 @@ async fn multi_app(dir: &Path) -> (axum::Router, String, String) {
         state,
         Some(AuthIdentities::db_backed(Some(BOOTSTRAP.into()), lt)),
     );
-    let alice = create_user_via_api(&app, "alice", false).await;
-    let root = create_user_via_api(&app, "root", true).await;
+    let alice = create_user_via_api(&app, BOOTSTRAP, "alice", false).await;
+    let root = create_user_via_api(&app, BOOTSTRAP, "root", true).await;
     (app, alice, root)
 }
 
@@ -504,8 +449,8 @@ async fn multi_app_with_store(dir: &Path) -> (axum::Router, String, String, Arc<
             lt.clone(),
         )),
     );
-    let alice = create_user_via_api(&app, "alice", false).await;
-    let root = create_user_via_api(&app, "root", true).await;
+    let alice = create_user_via_api(&app, BOOTSTRAP, "alice", false).await;
+    let root = create_user_via_api(&app, BOOTSTRAP, "root", true).await;
     (app, alice, root, lt)
 }
 

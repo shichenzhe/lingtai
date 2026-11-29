@@ -16,7 +16,7 @@
 
 mod common;
 
-use common::{authed_test_app, ldap_test_app};
+use common::{DataDir, authed_test_app, create_user_token, ldap_test_app};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -31,38 +31,6 @@ use tower::ServiceExt;
 const BOOTSTRAP: &str = "tok-m50-ldap-test";
 /// 既有用户身份探针用的固定端点路径。
 const PROBE: &str = "/api/index";
-
-/// 测试数据目录守卫（同 tests/users.rs：tantivy 收尾线程异步，小步重试清理）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
-            }
-        }
-    }
-}
 
 /// 任意 method + 头（owned，免生命周期纠缠）+ body 的请求。
 async fn req(
@@ -132,31 +100,6 @@ fn configured_app(dir: &Path) -> (axum::Router, Arc<lingtai_core::Lingtai>, Arc<
     };
     let (app, lt) = ldap_test_app(dir, BOOTSTRAP, ldap, Arc::clone(&mock));
     (app, lt, mock)
-}
-
-/// 以 bootstrap 超管建号拿 token（tests/users.rs 同链路）。
-async fn create_user_via_api(app: &axum::Router, username: &str) -> String {
-    let resp = req(
-        app,
-        "POST",
-        "/api/users",
-        &[
-            ("authorization".to_string(), format!("Bearer {BOOTSTRAP}")),
-            ("content-type".to_string(), "application/json".to_string()),
-        ],
-        &format!(r#"{{"username":"{username}"}}"#),
-    )
-    .await;
-    assert_eq!(
-        resp.status(),
-        StatusCode::CREATED,
-        "bootstrap 建号 {username} 应 201"
-    );
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    v["token"].as_str().expect("建号响应应含 token").to_string()
 }
 
 async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
@@ -237,7 +180,7 @@ async fn existing_user_login_created_false_and_label_recorded() {
     let dir = DataDir::new();
     let (app, lt, _mock) = configured_app(dir.path());
 
-    let admin_tok = create_user_via_api(&app, "bob").await;
+    let admin_tok = create_user_token(&app, BOOTSTRAP, "bob").await;
     let resp = login(
         &app,
         r#"{"username":"bob","password":"pw2","label":"cli@macbook"}"#,
@@ -271,7 +214,7 @@ async fn disabled_user_login_denied_403() {
     let dir = DataDir::new();
     let (app, lt, _mock) = configured_app(dir.path());
 
-    let made_tok = create_user_via_api(&app, "carol").await;
+    let made_tok = create_user_token(&app, BOOTSTRAP, "carol").await;
     let resp = req(
         &app,
         "POST",
@@ -610,7 +553,7 @@ async fn login_form_flow_success_wrong_creds_and_unconfigured_404() {
     // 预建号（首枚 label="created"）——web 登录走「既有用户发 token」分支，
     // 令牌行 label 如实记 "web"
     let (app, lt, mock) = configured_app(dir.path());
-    let _made = create_user_via_api(&app, "zoe").await;
+    let _made = create_user_token(&app, BOOTSTRAP, "zoe").await;
 
     // GET：表单在位（method/action/两输入位/密码型输入；无脚本）
     let resp = req(&app, "GET", "/login", &[], "").await;
@@ -794,7 +737,7 @@ async fn login_ttl_issues_expiring_token_and_default_stays_permanent() {
     let dir = DataDir::new();
     let (app, lt, _mock) = configured_app(dir.path());
     // 既有用户（管理员预建）——走 issue_token 签发面（TTL 接线点）
-    let _first = create_user_via_api(&app, "tina").await;
+    let _first = create_user_token(&app, BOOTSTRAP, "tina").await;
 
     // 带键 3600：行带到期 ≈ now+3600；token 窗口内可用
     let resp = login(
@@ -888,7 +831,7 @@ async fn login_ttl_issues_expiring_token_and_default_stays_permanent() {
 async fn login_ttl_clamped_at_60_secs_min_and_365_days_max() {
     let dir = DataDir::new();
     let (app, lt, _mock) = configured_app(dir.path());
-    let _first = create_user_via_api(&app, "ulla").await;
+    let _first = create_user_token(&app, BOOTSTRAP, "ulla").await;
 
     // < 60 → 钳 60：200（不拒绝），行到期 ≈ now+60，审计记 60
     let resp = login(
@@ -1080,7 +1023,7 @@ async fn login_form_flow_denied_arms_badrequest_unreachable_disabled() {
     let dir = DataDir::new();
     let (app, _lt, mock) = configured_app(dir.path());
     // 预置禁用用户（Disabled 臂素材：LDAP 验证通过仍拒登）
-    let _made = create_user_via_api(&app, "guard").await;
+    let _made = create_user_token(&app, BOOTSTRAP, "guard").await;
     let resp = req(
         &app,
         "POST",

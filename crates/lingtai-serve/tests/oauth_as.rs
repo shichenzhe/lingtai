@@ -7,7 +7,10 @@
 //! 零漂移锚（`well_known_absent_without_oauth`）：oauth None 态新路由
 //! 404——`[auth.oauth]` 缺席 = 新面整体不挂载（R-M73-7）。
 
-use std::path::Path;
+mod common;
+
+use common::DataDir;
+
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -31,39 +34,6 @@ const SIGNING_KEY: &str = "0123456789abcdef0123456789abcdef";
 const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 /// 注册用回调（MCP 本地回环形态：http + 127.0.0.1 + 任意端口）。
 const REDIRECT_URI: &str = "http://127.0.0.1:8931/callback";
-
-/// 测试数据目录守卫（同 tests/ldap_login.rs：tantivy 收尾线程异步，
-/// TempDir 一次性 remove 撞上会静默失败——小步重试清理）。
-struct DataDir {
-    inner: Option<tempfile::TempDir>,
-}
-
-impl DataDir {
-    fn new() -> DataDir {
-        DataDir {
-            inner: Some(tempfile::tempdir().unwrap()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.inner.as_ref().unwrap().path()
-    }
-}
-
-impl Drop for DataDir {
-    fn drop(&mut self) {
-        let p = self.inner.take().unwrap().keep();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&p) {
-                Ok(()) => return,
-                Err(e) if attempt == 39 => {
-                    eprintln!("DataDir 清理 40 次重试后仍失败（{e}）：{p:?}")
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
-            }
-        }
-    }
-}
 
 /// oauth 在场夹具：router + OAuthState 句柄（codes 断言面）+ 共享 Lingtai
 /// （kv 跨实例断言面）+ 目录守卫。

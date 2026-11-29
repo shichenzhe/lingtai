@@ -5138,7 +5138,7 @@ fn purge_counts_json(c: &PurgeCounts) -> serde_json::Value {
 /// 在场；信任态对任意 u 对称可达，空集幂等全 0）；body 解析见
 /// [`parse_purge_scope`]（缺省 memories、非串/非法 422）；编排见
 /// [`crate::purge`]（core purge 单事务 → tantivy 索引清理）；响应 200 +
-/// counts 十键。tombstone（`user.purged`）由 core 事务末承担（actor =
+/// counts 十一键。tombstone（`user.purged`）由 core 事务末承担（actor =
 /// operator = `human:<请求者名>`，身份解析同审计惯例），serve 层不重复落。
 /// **幂等**：重跑对空集操作 = 全计数 0、tombstone 再落。
 async fn users_purge(
