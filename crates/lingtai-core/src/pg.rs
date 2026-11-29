@@ -17804,6 +17804,109 @@ mod dual_tests {
         drop(s2);
     }
 
+    /// M93（T7，M85-c 跟进）：v21 结构自愈——memories TTL 面（PG 臂，v22
+    /// 自愈同房式；sqlite 同语义臂记档未落——其自愈分支被 open 前置的
+    /// 基线 DDL 部分索引遮蔽不可达，M93 T7 报告立案）：版本账
+    /// 已记 21+ 但 memories.expires_at 列与 idx_memories_ttl 被 DROP（DBA
+    /// 残态两件套；PG 的 DROP COLUMN 会连带回收列上索引，故拆序先 DROP
+    /// INDEX 再 DROP COLUMN——两步都真实执行）→ 重连探针重放 MIGRATE_V21
+    /// 补列补部分索引；版本账不动、既有行不动（TTL 位随列去、补列恒
+    /// NULL = 回永续——同 v17 `pg_self_heals_dropped_expires_at` 先例
+    /// 口径：只补结构不触行）；自愈后新写 TTL 记忆照常（归一 + exclude
+    /// 面语义完整）。
+    #[tokio::test]
+    async fn pg_memories_ttl_self_heal() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，M85 v21 自愈 PG 用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        // 探针与生产 migrate 同款（pg_attribute 查列在场）
+        let probe = "SELECT EXISTS (
+           SELECT 1 FROM pg_attribute
+           WHERE attrelid = to_regclass('memories') AND attname = 'expires_at')";
+        let (forever_id, ttl_id) = {
+            let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+                .await
+                .unwrap();
+            s.truncate_for_test().await.expect("truncate PG 测试表");
+            let forever = s.add_memory(&nm("自愈前的永续记忆")).await.unwrap();
+            let mut ttl = nm("自愈前的 TTL 记忆");
+            ttl.expires_at =
+                Some(crate::backend::normalize_expires_at("2099-01-01T00:00:00Z").unwrap());
+            let ttl_row = s.add_memory(&ttl).await.unwrap();
+            // 拆 v21 增量但不动版本账（已记账残态——自愈面，非迁移面）
+            sqlx::query("DROP INDEX idx_memories_ttl")
+                .execute(&s.pool)
+                .await
+                .unwrap();
+            sqlx::query("ALTER TABLE memories DROP COLUMN expires_at")
+                .execute(&s.pool)
+                .await
+                .unwrap();
+            // 前置自证：残态成立（列真缺席——重连后补回才可归因自愈分支）
+            let has: bool = sqlx::query_scalar(probe).fetch_one(&s.pool).await.unwrap();
+            assert!(!has, "前置：DROP 后 memories.expires_at 缺席");
+            (forever.id, ttl_row.id)
+        };
+        // 重连：列缺失但已记账 → pg_attribute 探针重放 MIGRATE_V21 补列补索引
+        let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .expect("v21 残态库重连应走探针自愈而非报错");
+        let has: bool = sqlx::query_scalar(probe).fetch_one(&s2.pool).await.unwrap();
+        assert!(has, "自愈补回 memories.expires_at 列");
+        let idx: Option<String> = sqlx::query("SELECT to_regclass('idx_memories_ttl')::text")
+            .fetch_one(&s2.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert!(idx.is_some(), "自愈补回 idx_memories_ttl 部分索引");
+        // 版本账不动（max 不推进、无重复记账行）
+        let ver_row =
+            sqlx::query("SELECT COALESCE(MAX(version), 0), count(*) FROM schema_migrations")
+                .fetch_one(&s2.pool)
+                .await
+                .unwrap();
+        let max_ver: i64 = ver_row.try_get(0).unwrap();
+        let rows: i64 = ver_row.try_get(1).unwrap();
+        assert_eq!(max_ver, SCHEMA_VERSION, "自愈不动版本账（max）");
+        assert_eq!(rows, SCHEMA_VERSION, "自愈不重复记账（行数 = 版本数）");
+        // 既有行仍在且字段值不丢；TTL 位随列去、补列恒 NULL = 回永续
+        let got = s2.get_memory(&ttl_id).await.unwrap().unwrap();
+        assert_eq!(
+            got.body, "自愈前的 TTL 记忆",
+            "自愈不丢既有行（字段值不丢）"
+        );
+        assert_eq!(got.expires_at, None, "TTL 位随列去、补列恒 NULL = 回永续");
+        // 自愈后新写 TTL 记忆照常：归一落库 + exclude 面语义完整
+        let mut fresh = nm("自愈后的新 TTL 记忆");
+        fresh.expires_at =
+            Some(crate::backend::normalize_expires_at("2099-06-01T00:00:00Z").unwrap());
+        let fr = s2.add_memory(&fresh).await.unwrap();
+        assert_eq!(
+            fr.expires_at.as_deref(),
+            Some("2099-06-01T00:00:00.000000000Z"),
+            "自愈后新写 TTL 归一照常"
+        );
+        let mut gone = nm("自愈后的已过期记忆");
+        gone.expires_at =
+            Some(crate::backend::normalize_expires_at("2020-01-01T00:00:00Z").unwrap());
+        let g = s2.add_memory(&gone).await.unwrap();
+        let vis = s2
+            .list_memories_ranged(None, None, None, None, None, None, None, true, 100, 0)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = vis.iter().map(|m| m.id.as_str()).collect();
+        assert!(
+            ids.contains(&forever_id.as_str()) && ids.contains(&ttl_id.as_str()),
+            "既有行 exclude 面照常可见（补列 NULL = 永续）"
+        );
+        assert!(ids.contains(&fr.id.as_str()), "新 TTL 行照常可见");
+        assert!(!ids.contains(&g.id.as_str()), "新过期行 exclude 面隐身");
+        drop(s2);
+    }
+
     /// M13-TB：gen_cache 自愈（M10-TA4 教义）——`schema_migrations` 已记
     /// v7 但表被 DROP → 重连补建**空表**（缓存行不恢复——下一请求指纹
     /// 未命中即重算补齐）；DAO 随即可用；版本账不动。
