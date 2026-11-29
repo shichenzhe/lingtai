@@ -19,13 +19,13 @@ A 与 B 是基础形态（§2、§3）；C 与 D 在其上扩容或外露（§7�
 
 ## 2. 形态 A——单机（SQLite，零配置）
 
-1. **启动**：`cargo build --release`，然后 `./target/release/lingtai serve`。无配置文件时存储后端缺省 SQLite（缺省 `data_dir`），bind `0.0.0.0:8420`——REST + MCP(http) + Web UI，无需准备任何东西。
+1. **启动**：`cargo build --release`，然后 `./target/release/lingtai serve`。无配置文件时存储后端缺省 SQLite（缺省 `data_dir`），bind `0.0.0.0:8420`——REST + MCP(http) + Web UI。
 2. **接 agent 客户端**：Claude Code hooks 指本机（接入物见 [integrations.md](integrations.zh-CN.md)）；`lingtai local` 网关（127.0.0.1:8421 的 stdio-MCP 反代）在单机形态下可选。
 3. **健康自检**：`lingtai doctor`（§5.6）。
 
 该形态须知的两个行为：
 
-- **无鉴权启动警告**：未配置 `auth_token` **且** bind 非回环（缺省 `0.0.0.0:8420` 即命中）时，启动打一行 warn 指路 `[server] auth_token`。这是「内网信任期」定位的显性化：无鉴权亮全网卡就该有提示。配置鉴权（token 或 LDAP 块）或改回环监听即静默；已鉴权形态恒不警（§5.2）。
+- **无鉴权启动警告**：未配 `auth_token` 且 bind 非回环时，启动打一行 warn 指路 `[server] auth_token`——语义与静默法见 §5.2。
 - **单写者**：SQLite 形态由 tantivy 文件锁串行化——一个 `data_dir` 一个 serve 进程（PG 侧对应物见 §3.3）。
 
 ## 3. 形态 B——团队服务器（PostgreSQL 三件套）
@@ -58,7 +58,7 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 
 ### 3.3 启动——迁移与单写者守卫
 
-`lingtai serve` 连接、自动执行 schema 迁移（§4.3），然后取 PG session advisory lock。**同一 PG 库只跑一个 serve 实例**：connect 成功 = 已取 session advisory lock（专用守卫连接长持）；同库第二个抢锁实例 fail-fast 明确报错——机器级互斥强制。集群角色下互斥语义为**「一库一调度器持有者」**：`role=api` 副本走无守卫连接，可与持锁者并存（§7.1）；守卫恒占 `max_pool` 1 条。
+`lingtai serve` 连接、自动执行 schema 迁移（§4.3），然后取 PG session advisory lock。**同一 PG 库只跑一个 serve 实例**：connect 成功 = 已取锁（专用守卫连接长持）；同库第二个抢锁实例 fail-fast 明确报错。守卫恒占 `max_pool` 1 条；集群角色下语义放宽为**「一库一调度器持有者」**（§7.1）。
 
 **周期探活**：serve 启动时拉起一个周期任务（缺省 30s，`[storage.postgres] guard_probe_secs` 可配，0 = 关闭），经守卫连接自检 `pg_locks` 中的锁持有——既探活又验锁在，探针 10s 超时封顶。失联/失锁/超时 → `error!` + `exit(1)` fail-closed，宁可停服不可双写；成功则静默零日志。部署注记：勿对 lingtai 角色开 `idle_session_timeout`——静默掐掉守卫等于打开 split-brain 窗口。SQLite 形态不受影响（tantivy 文件锁，§2）。
 
@@ -76,7 +76,7 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 
 配置：权威键是 `[storage.graph] graph_backend`（未设时回落 `[storage.postgres] graph_backend`）。`"neo4j"` 与存储正交——sqlite/PG + Neo4j 均合法；sqlite + age 启动拒绝（同库同事务前提）；`[storage.graph.neo4j]` 的 `{uri,user,password}` 三键必填。
 
-**`memory_edges` 表恒为事实源**：图引擎只作查询面镜像，节点元数据实时自 `memories` 表装配，检索融合路径零触碰（换图引擎不改检索行为）。三实现同数据同查询集合一致由真容器用例锁定（容器矩阵见 [testing.md](testing.zh-CN.md)）。
+**`memory_edges` 表恒为事实源**：图引擎只作查询面镜像，节点元数据实时自 `memories` 表装配，检索融合路径零触碰。三实现同数据同查询集合一致由真容器用例锁定（容器矩阵见 [testing.md](testing.zh-CN.md)）。
 
 ### 3.5 成员机
 
@@ -120,7 +120,7 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 
 1. **日志不落 query string**：随仓 `environments/cluster/nginx.conf` 显式声明 `log_format`，以 `$uri`（归一化路径）替代 `$request`（完整请求行）——token 参数不进 access log（样例受静态测试锁定）。自管反代照抄同款配方——log_format 中不得出现 `$request`/`$args`。
 2. **凭证不走 URL**：配置 `[auth.ldap]` 后人类走 `/login` 表单或 CLI `lingtai login`（密码在 POST body / 隐藏读，永不进 URL）；`?token=` 留给程序化/书签用法。
-3. **压缩暴露窗口**：短寿命 login token——REST body 键 `expires_in_secs` / CLI `lingtai login --ttl-secs`，服务端钳 60 秒..365 天，缺省永久（§3.6；[configuration.md](configuration.zh-CN.md) §1a）。
+3. **压缩暴露窗口**：短寿命 login token（机制见 §3.6）。
 
 ### 5.2 无鉴权启动警告
 
@@ -136,7 +136,7 @@ TLS 终结在反代的部署设 `[server] cookie_secure = true`——登录 cook
 
 ### 5.5 静态加密（边界落在部署层）
 
-自托管同类（开源 mem0/Zep）同样不内置应用层列加密——安全边界下放部署层（磁盘/卷加密），云 KMS 属托管 SaaS 形态。灵台停在部署层的结构性理由：**检索语料即秘密**。transcripts/memory 正文恰是 BM25 与向量索引必须直视的内容，加密列无法参与任一索引——应用层列加密在灵台适用面近乎空集；凭证已 sha256 哈希，不落明文。SQLCipher 形态的整库加密又只覆盖 SQLite、无 PG 等价物，破双后端等价铁则。配方：宿主开全盘/卷加密（FileVault/LUKS/云卷加密按环境取）+ 收紧 `data_dir` 文件系统权限；传输面 TLS 仍归反向代理（§7.1）。
+自托管同类（开源 mem0/Zep）同样不内置应用层列加密——安全边界下放部署层，云 KMS 属托管 SaaS 形态。灵台停在部署层的结构性理由：**检索语料即秘密**。transcripts/memory 正文恰是 BM25 与向量索引必须直视的内容，加密列无法参与任一索引；凭证已 sha256 哈希，不落明文。SQLCipher 形态的整库加密又只覆盖 SQLite、无 PG 等价物，破双后端等价铁则。配方：宿主开全盘/卷加密（FileVault/LUKS/云卷加密按环境取）+ 收紧 `data_dir` 文件系统权限；传输面 TLS 仍归反向代理（§7.1）。
 
 ### 5.6 doctor
 
@@ -160,7 +160,7 @@ per-user 面 = `GET /api/users/{u}/export`（超管或本人；jsonl|md）+ `POS
 2. **后 purge**：`memories` 档 = `personal:<u>` 子树（记忆 + 版本链 + 向量 + 触碰边 + personal 实体图谱）；`full` 档加 transcripts（owner=u）+ handoffs（from/to）。共享 project/team 资产按设计不删；events 审计流匿名化、恒不删。幂等——重跑答全 0 计数 + 再落一条 tombstone。
 3. **离职终态** = purge **再** 既有 `DELETE /api/users/{u}`（DELETE 级联 user_tokens/scope_acl；只 purge 不删号 = 账号行保留的「重置」语义）。
 4. **tombstone 查证**：每次 purge 在同事务落一条 `user.purged` 事件行（actor = 操作超管；payload = scope + 十键 counts + `username_purged` = `human:purged:<sha8>`）——合规用的处理记录；双后端查 events 表即得，如 `sqlite3 data/lingtai.db "select at, actor, payload from events where kind='user.purged'"`（PG：events 表同谓词）。
-5. **索引补偿指引**：DB 提交是事实源。serve 日志出现 purge 索引清理 warn（tantivy）时，用原命中关键词做 search 探针——残留文档由下次 serve 重启清除（启动时按 memories 表全量重建 tantivy 索引）；pg_search 部署无须动作（BM25 行内联表行、随 DELETE 同死）。AGE/Neo4j 图引擎形态下另有一条：purge 对 `memory_edges`/entities 的原生 DELETE 不经过边镜像写钩子，镜像侧行可能残留。REST 面自愈（节点元数据从 memories/entities 表实时装配，端点剔除源行已缺席的行）；DB 级镜像残留须重建——现成补偿口是 `rebuild_graph`，AGE 与 Neo4j 均在 serve 启动时全量执行，重启即把镜像收敛回邻接表事实源。
+5. **索引补偿指引**：DB 提交是事实源。serve 日志出现 purge 索引清理 warn（tantivy）时，用原命中关键词做 search 探针——残留文档由下次 serve 重启清除（启动时按 memories 表全量重建 tantivy 索引）；pg_search 部署无须动作（BM25 行内联表行、随 DELETE 同死）。AGE/Neo4j 图引擎形态下另有一条：purge 对 `memory_edges`/entities 的原生 DELETE 不经过边镜像写钩子，镜像侧行可能残留。REST 面自愈（节点元数据从 memories/entities 表实时装配，端点剔除源行已缺席的行）；DB 级镜像残留须重建——现成补偿口是 `rebuild_graph`，AGE 与 Neo4j 均在 serve 启动时全量执行，重启即收敛。
 
 ## 7. 扩容与外露形态
 
@@ -174,7 +174,7 @@ per-user 面 = `GET /api/users/{u}/export`（超管或本人；jsonl|md）+ `POS
 | `api` | ✅ | ❌ 不取锁不占守卫连接 | ❌ 不 spawn |
 | `worker` | ✅ | ✅ 同 all | ✅ 同 all |
 
-`all` 与 `worker` 当前行为等价——双名是语义自文档（单机 vs 集群调度器持有者），并预留将来 worker 分化的枚举空间；worker 保留 HTTP 面（doctor 零改动可探任何角色；LB 只把 api 服务指进 upstream，worker 短暂接流亦无害——它本就是全功能实例）。守卫互斥在集群角色下的语义是**「一库一调度器持有者」**：`api` 走无守卫连接路径（不持锁、不占守卫连接），可与持锁 worker 并存；同库第二个 `worker`/`all` 实例照旧 fail-fast（§3.3）。启动校验（fail-fast）：集群角色仅支持 PG——`api`/`worker` + `backend=sqlite` 拒绝（sqlite 文件多进程共享会锁竞争）；`api` + `bm25_backend="tantivy"` 拒绝、报错文案指路 pg_search——**tantivy 逃生舱（托管 PG 场景）无读扩容能力**（worker 用 tantivy 合法：单例本地索引即现行为）。
+`all` 与 `worker` 当前行为等价——双名是语义自文档（单机 vs 集群调度器持有者）；worker 保留 HTTP 面（doctor 零改动可探任何角色；LB 只把 api 服务指进 upstream，worker 短暂接流亦无害——它本就是全功能实例）。守卫互斥在集群角色下的语义是**「一库一调度器持有者」**：`role=api` 副本走无守卫连接路径（不持锁、不占守卫连接），可与持锁 worker 并存；同库第二个 `worker`/`all` 实例照旧 fail-fast（§3.3）。启动校验（fail-fast）：集群角色仅支持 PG——`api`/`worker` + `backend=sqlite` 拒绝（sqlite 文件多进程共享会锁竞争）；`api` + `bm25_backend="tantivy"` 拒绝、报错文案指路 pg_search——**tantivy 逃生舱（托管 PG 场景）无读扩容能力**（worker 用 tantivy 合法：单例本地索引即现行为）。
 
 参考栈交付于 `environments/cluster/`（docker-compose，与测试容器环境同风格）：
 

@@ -19,13 +19,13 @@ A and B are the base forms (§2, §3). C and D scale or expose them (§7). §4�
 
 ## 2. Topology A — single machine (SQLite, zero config)
 
-1. **Start**: `cargo build --release`, then `./target/release/lingtai serve`. With no configuration file the storage backend defaults to SQLite under the default `data_dir`, binding `0.0.0.0:8420` — REST + MCP(http) + Web UI; there is nothing to provision.
+1. **Start**: `cargo build --release`, then `./target/release/lingtai serve`. With no configuration file the storage backend defaults to SQLite under the default `data_dir`, binding `0.0.0.0:8420` — REST + MCP(http) + Web UI.
 2. **Wire the agent clients**: Claude Code hooks point at the local machine (integration artifacts in [integrations.md](integrations.md)); the `lingtai local` gateway (a stdio-MCP reverse proxy on 127.0.0.1:8421) is optional on a single machine.
 3. **Check health**: `lingtai doctor` (§5.6).
 
 Two behaviors to know on this form:
 
-- **No-auth startup warning**: with no `auth_token` configured **and** a non-loopback bind (the default `0.0.0.0:8420` qualifies), startup logs one warn line pointing at `[server] auth_token` — the "intranet trust period" positioning made visible: no-auth open on all NICs deserves a warning. Silence it by configuring authentication (a token or the LDAP block) or binding loopback; it never fires once authentication is configured (§5.2).
+- **No-auth startup warning**: no `auth_token` + a non-loopback bind logs one startup warn pointing at `[server] auth_token` — semantics and how to silence it in §5.2.
 - **Single writer**: SQLite mode is serialized by the tantivy file lock — one serve process per `data_dir` (the PG-side counterpart is §3.3).
 
 ## 3. Topology B — team server (PostgreSQL trio)
@@ -58,7 +58,7 @@ The full team template is `config.server.example.toml` (key map in [configuratio
 
 ### 3.3 Start — migrations and the single-writer guard
 
-`lingtai serve` connects, runs schema migrations automatically (§4.3), then takes the PG session advisory lock. **One serve instance per PG database**: connect success means the session advisory lock has been taken (held long-term on a dedicated guard connection); a second lock-seeking instance on the same database fail-fasts with an explicit error — enforced at machine level (under the cluster role split the semantics are "one database, one scheduler holder": `role=api` replicas connect unguarded and coexist with the lock holder — §7.1; the guard permanently occupies one of `max_pool`).
+`lingtai serve` connects, runs schema migrations automatically (§4.3), then takes the PG session advisory lock. **One serve instance per PG database**: connect success means the lock has been taken (held long-term on a dedicated guard connection); a second lock-seeking instance on the same database fail-fasts with an explicit error. The guard permanently occupies one of `max_pool`; under the cluster role split the semantics relax to "one database, one scheduler holder" (§7.1).
 
 **Periodic liveness probing**: serve startup spawns a periodic task (default 30s, `[storage.postgres] guard_probe_secs`, 0 = off) that self-checks lock holding in `pg_locks` over the guard connection (probing both liveness and that the lock is held; the probe caps at a 10s timeout). Lost connection / lost lock / timeout → `error!` + `exit(1)` fail-closed — stopping the service beats dual writers; on success it stays silent with zero logs. Deployment note: do not enable `idle_session_timeout` for the lingtai role (silently killing the guard = a split-brain window). SQLite mode is untouched (tantivy file lock, §2).
 
@@ -76,7 +76,7 @@ The graph query surface is a `GraphBackend` trait (three methods: `graph_neighbo
 
 Configuration: the authoritative key is `[storage.graph] graph_backend` (falling back to `[storage.postgres] graph_backend` when unset). `"neo4j"` is orthogonal to storage — sqlite/PG + Neo4j are both legal; sqlite + age is rejected at startup (the same-database same-transaction premise); the three keys `{uri,user,password}` under `[storage.graph.neo4j]` are all required.
 
-**The `memory_edges` table is always the source of truth**: graph engines serve only as a query-surface mirror, node metadata is assembled live from the `memories` table, and the retrieval fusion path is untouched (switching graph engines does not change retrieval behavior). Same-data same-query-set consistency across the three implementations is locked by real-container cases (container matrix in [testing.md](testing.md)).
+**The `memory_edges` table is always the source of truth**: graph engines serve only as a query-surface mirror, node metadata is assembled live from the `memories` table, and the retrieval fusion path is untouched. Same-data same-query-set consistency across the three implementations is locked by real-container cases (container matrix in [testing.md](testing.md)).
 
 ### 3.5 Member machines
 
@@ -120,7 +120,7 @@ Hitting any page with `?token=<t>` once to exchange it for a cookie is the offic
 
 1. **Do not log query strings**: the shipped `environments/cluster/nginx.conf` declares its own `log_format` recording `$uri` (the normalized path) instead of `$request` (the full request line), so the token parameter never reaches the access log (locked by a static test on the sample). A self-managed reverse proxy should copy the same recipe — no `$request`/`$args` in the log_format.
 2. **Credentials out of the URL**: with `[auth.ldap]` configured, humans go through the `/login` web form or CLI `lingtai login` (the password travels in a POST body / hidden read, never a URL); `?token=` remains for programmatic/bookmarked use.
-3. **Bound the exposure window**: short-lived login tokens — REST body key `expires_in_secs` / CLI `lingtai login --ttl-secs`, server-side clamp 60s..365d, default permanent (§3.6; [configuration.md](configuration.md) §1a).
+3. **Bound the exposure window**: short-lived login tokens (mechanics in §3.6).
 
 ### 5.2 No-auth startup warning
 
@@ -136,7 +136,7 @@ Where TLS terminates at the reverse proxy, set `[server] cookie_secure = true` �
 
 ### 5.5 Encryption at rest (the boundary sits at the deployment tier)
 
-Self-hosted memory peers (open-source mem0/Zep) do not ship application-layer column encryption either — the security boundary lives at the deployment tier (disk/volume encryption), cloud KMS being the hosted-SaaS play. The structural reason it stops there for lingtai: **the retrieval corpus is the secret** — transcripts/memory bodies are exactly what BM25 and the vector index must see, and an encrypted column cannot participate in either index (application-layer column encryption has a near-empty applicable surface here; credentials are already sha256-hashed, never stored plaintext). SQLCipher-style per-DB encryption would also cover SQLite only, with no PG equivalent, breaking the dual-backend equivalence iron rule. Recipe: enable full-disk/volume encryption on the host (FileVault/LUKS/cloud volume encryption as fits) and restrict filesystem permissions on `data_dir`; TLS on the wire remains the reverse-proxy's job (§7.1).
+Self-hosted memory peers (open-source mem0/Zep) do not ship application-layer column encryption either — the security boundary lives at the deployment tier; cloud KMS is the hosted-SaaS play. The structural reason for lingtai: **the retrieval corpus is the secret** — transcripts/memory bodies are exactly what BM25 and the vector index must see, and an encrypted column cannot participate in either index (credentials are already sha256-hashed, never stored plaintext). SQLCipher-style per-DB encryption would cover SQLite only, with no PG equivalent, breaking the dual-backend equivalence iron rule. Recipe: full-disk/volume encryption on the host (FileVault/LUKS/cloud volume encryption as fits) + restricted filesystem permissions on `data_dir`; TLS on the wire remains the reverse-proxy's job (§7.1).
 
 ### 5.6 doctor
 
@@ -146,7 +146,7 @@ Self-hosted memory peers (open-source mem0/Zep) do not ship application-layer co
 
 ### 6.1 export — the Markdown escape hatch
 
-`lingtai export` exports the memory tier by scope/status. `--with-transcripts` opts in to appending T0 originals — `--transcript-max-chars` defaults to 24000 following the dream 24k convention, 0 means no truncation, and truncated lines are marked with `truncated`/`chars_total` rather than silently cut. `--owner <u>` filters the export to that user's `personal:<u>` memories in all statuses + owner=u transcripts — the same projection DAO as the REST export endpoint; local direct read = filesystem permission is the authorization. UI side: the `/ui/export` page + `/ui/export/download` single-file download (per-item semantics shared with and reused from the CLI).
+`lingtai export` exports the memory tier by scope/status. `--with-transcripts` opts in to appending T0 originals — `--transcript-max-chars` defaults to 24000 following the dream 24k convention, 0 means no truncation, and truncated lines are marked with `truncated`/`chars_total` rather than silently cut. `--owner <u>` filters the export to that user's `personal:<u>` memories in all statuses + owner=u transcripts — the same projection DAO as the REST export endpoint; local direct read = filesystem permission is the authorization. UI side: the `/ui/export` page + `/ui/export/download` single-file download (per-item semantics shared with the CLI).
 
 ### 6.2 Residue cleanup
 
@@ -160,7 +160,7 @@ The per-user face is `GET /api/users/{u}/export` (super admin or the user themse
 2. **Purge**: `memories` tier = the `personal:<u>` subtree (memories + version chain + vectors + touching edges + personal entity graph); `full` adds transcripts (owner=u) + handoffs (from/to). Shared project/team assets survive by design; the events audit stream is anonymized, never deleted. Idempotent — a re-run answers all-zero counts plus one more tombstone.
 3. **Offboarding end state** = purge **then** the existing `DELETE /api/users/{u}` (the DELETE cascades user_tokens/scope_acl; purge alone leaves the account row in place — "reset" semantics).
 4. **Tombstone verification**: every purge lands a `user.purged` events row in the same transaction (actor = the operating super admin; payload = scope + ten counts + `username_purged` = `human:purged:<sha8>`) — the processing record for compliance; query the events table on either backend, e.g. `sqlite3 data/lingtai.db "select at, actor, payload from events where kind='user.purged'"` (PG: the same predicate on the events table).
-5. **Index compensation**: the DB commit is the truth. If the serve log carries the purge index-cleanup warn (tantivy), probe with a search for a formerly-hit keyword — stale documents are wiped by the next serve restart (startup rebuilds the tantivy index from the memories table); pg_search deployments need no action (BM25 rows are inline with the table rows and die with the DELETE). Under the AGE/Neo4j graph-engine deployment forms, purge's raw `memory_edges`/entities DELETE does not traverse the edge-mirror write hook, so mirror-side rows may linger: the REST face self-heals (node metadata is assembled live from the memories/entities tables and the endpoints prune rows whose source row is gone), but DB-level mirror residue calls for a rebuild — the ready-made compensation port is `rebuild_graph`, which both AGE and Neo4j run in full at serve startup (a restart converges the mirror back to the adjacency-table source of truth).
+5. **Index compensation**: the DB commit is the truth. If the serve log carries the purge index-cleanup warn (tantivy), probe with a search for a formerly-hit keyword — stale documents are wiped by the next serve restart (startup rebuilds the tantivy index from the memories table); pg_search deployments need no action (BM25 rows are inline with the table rows and die with the DELETE). Under the AGE/Neo4j graph-engine deployment forms, purge's raw `memory_edges`/entities DELETE does not traverse the edge-mirror write hook, so mirror-side rows may linger: the REST face self-heals (node metadata is assembled live from the memories/entities tables and the endpoints prune rows whose source row is gone), but DB-level mirror residue calls for a rebuild — the ready-made compensation port is `rebuild_graph`, which both AGE and Neo4j run in full at serve startup (a restart suffices).
 
 ## 7. Scaling and exposure topologies
 
@@ -174,7 +174,7 @@ The "stateless api replicas × N + singleton worker" paradigm (industry-isomorph
 | `api` | yes | no — no lock taken, no guard connection | not spawned |
 | `worker` | yes | yes, same as all | yes, same as all |
 
-`all` and `worker` are behaviorally equivalent today (the two names are semantic self-documentation — single machine vs cluster scheduler holder — reserving room for future worker specialization); the worker keeps its HTTP face (doctor probes any role unchanged; the LB routes only the api services into its upstream, and a worker briefly taking traffic is harmless since it is a full-featured instance). The guard's mutual exclusion under the cluster roles is **"one database, one scheduler holder"**: `api` connects via the unguarded path (no lock, no guard connection) and coexists with the lock-holding worker, while a second `worker`/`all` instance on the same database still fails fast (§3.3). Startup validation (fail-fast): cluster roles are PG-only (`api`/`worker` + `backend=sqlite` is rejected — sqlite files lock under multi-process sharing); `api` + `bm25_backend="tantivy"` is rejected with the error pointing at pg_search — **the tantivy escape hatch (managed-PG scenario) has no read-scaling capability** (worker tantivy is legal: a singleton local index is exactly the current behavior).
+`all` and `worker` are behaviorally equivalent today (the two names are semantic self-documentation — single machine vs cluster scheduler holder); the worker keeps its HTTP face (doctor probes any role unchanged; the LB routes only the api services into its upstream, and a worker briefly taking traffic is harmless since it is a full-featured instance). The guard's mutual exclusion under the cluster roles is **"one database, one scheduler holder"**: `role=api` replicas connect via the unguarded path (no lock, no guard connection) and coexist with the lock-holding worker, while a second `worker`/`all` instance on the same database still fails fast (§3.3). Startup validation (fail-fast): cluster roles are PG-only (`api`/`worker` + `backend=sqlite` is rejected — sqlite files lock under multi-process sharing); `api` + `bm25_backend="tantivy"` is rejected with the error pointing at pg_search — **the tantivy escape hatch (managed-PG scenario) has no read-scaling capability** (worker tantivy is legal: a singleton local index is exactly the current behavior).
 
 The reference stack ships in `environments/cluster/` (docker-compose, same style as the test-container environment):
 

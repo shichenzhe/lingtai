@@ -2,7 +2,7 @@
 
 English | [简体中文](testing.zh-CN.md)
 
-> **What this is, and who it is for.** The authoritative reference for LingTai's testing and evaluation surface, written for engineers new to the repository. It answers four questions, in the order a newcomer needs them:
+> **What this is, and who it is for.** The authoritative reference for LingTai's testing and evaluation surface, for engineers new to the repository. Four questions, in newcomer order:
 >
 > 1. **How do I evaluate retrieval quality?** — `lingtai eval`, in three additive layers: the built-in synthetic suite (the first command, zero setup) → external datasets (your own corpus, or public benchmarks read directly) → the QA-judge answer-quality reading (§1).
 > 2. **What have the recorded readings established?** — the readings archive: public-benchmark first readings, the embedding-selection verdicts, and the graph experiments behind the current retrieval design (§2).
@@ -13,7 +13,7 @@ English | [简体中文](testing.zh-CN.md)
 
 ## 1. Running an evaluation (`lingtai eval`)
 
-One command, three additive layers: start with the built-in synthetic suite; add an external dataset file when you need your own corpus or a public benchmark; switch on the QA judge when you need an answer-quality reading on top of retrieval scoring.
+One command, three additive layers — built-in suite, external datasets, QA judge (§1.1 → §1.3).
 
 ### 1.1 Start here — the built-in synthetic suite
 
@@ -62,7 +62,7 @@ Report keys on this face: `dataset.format` ("lingtai"/"locomo"/"longmemeval"), `
 lingtai eval --dataset-file locomo10.json --k 5,20 --json --embedding-url <url> --embedding-model bge-m3
 ```
 
-The QA face rides the same flags and injection (`--qa-judge` [+ refinement flags] + `LINGTAI_EVAL_EXTRA_TOML` injecting the `[llm.chat]` section — the reference-answer scoring anchor is the answer pass-through above).
+The QA face rides the same flags and injection (§1.3).
 
 ### 1.3 QA judge
 
@@ -161,7 +161,7 @@ On the frozen v4 devlog library (1342 memories, 8565 dream-link edges, hybrid fo
 | 0.1 | 0.6880 | 0.9450 | 2026-11-25 |
 | 0.3 | 0.6888 | 0.9450 | 2026-11-25 |
 
-MRR drops -19.4% weight-independently — the third RRF road itself pollutes ranking. Interpretation: link-pass edges are "same-topic" weak consensus, not "same-gold" equivalence; their associative value is already covered by the r@20 recall union at baseline 0.99. Same failure mode as the negative on widening the recall window (weak consensus crowds out strong hits).
+MRR drops -19.4% weight-independently — the third RRF road itself pollutes ranking. Interpretation: link-pass edges are "same-topic" weak consensus, not "same-gold" equivalence; their associative value is already covered by the r@20 recall union at baseline 0.99. Same failure mode as the negative on widening the recall window (§2.2).
 
 The retrieval graph road is **removed**; the `graph_hits` block deliberately consumes graph context outside ranking — the design lesson this reading produced.
 
@@ -179,7 +179,7 @@ The counter-reading to §2.4, same `--qa-judge` methodology, two arms on the dev
 | Control | retrieval top-5 body text as context | 0.5275 |
 | Graph | the same hits plus the `graph_hits` triple text in context | 0.5596 — **+3.2pp (relative +6.1%)**; `graph_hits` covered 211/218 queries (96.3%) |
 
-The two readings side by side: the retrieval graph road (removed) put the graph into ranking (third RRF road) and measured -19.4% MRR; the entity graph keeps the graph outside ranking (independent context block) and measures +3.2pp on QA — the graph's value is consumed outside ranking.
+The two readings side by side: the retrieval graph road (removed) put the graph into ranking (third RRF road) and measured -19.4% MRR; the entity graph keeps the graph outside ranking (independent context block) and measures +3.2pp on QA.
 
 Statistical honesty: n=218, a positive point estimate is not strong significance (+7 questions ≈ 0.94σ); generator and judge share one model (the same-model caveat, §1.3); strengthening paths (multi-seed runs / a different-model judge / per-subset attribution) remain open.
 
