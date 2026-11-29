@@ -12,45 +12,39 @@ English | [简体中文](README.zh-CN.md)
 
 ### Memory core
 
-- **Tiered memories**: an offline pipeline (`dream`) distills raw transcripts into curated memories through ten passes (encode, audit, upgrade, merge, profile, decay, link, entity, promote); LLM output lands via auto-approval, with version-chain rollback and a full audit trail
-- **Hybrid retrieval**: BM25 and vector roads fused by RRF, with optional rerank / MMR / query rewrite; without a vector endpoint it degrades to pure BM25, silently
-- **As-of reads**: `GET /api/memories/{id}?at=<RFC3339>` rebuilds a memory's form at time T from the version-chain snapshot
-- **Memory TTL**: every memory may carry an absolute `expires_at` (REST save and MCP `mem_add` both accept it; absent = permanent); expired rows vanish from listings and search (`include_expired=true` surfaces them) — data stays put, reversible
-- **Transcripts retention**: the raw-session layer auto-expires, 30 days by default (`[transcripts] retention_days`); tombstone-style (content blanked, metadata and pointer chain preserved), with exemptions for referenced and un-distilled rows; `0` restores keep-forever
+- **Tiered memories**: an offline pipeline distills raw sessions into structured memories — ten passes, rollback-able, fully audited
+- **Hybrid retrieval**: keyword and semantic roads fused, with optional rerank and query rewrite (results below)
+- **Memory TTL**: every memory may carry an expiry; expired rows vanish, data stays reversible
+- **As-of reads**: any memory can be read as it was at any point in time
+- **Transcripts retention**: raw records auto-expire after 30 days by default (tunable, disable-able); distilled memories persist
 
 ### Governance
 
-- **Conflict adjudication**: `GET /api/conflicts` review queue + `POST /api/conflicts/{id}/resolve` human terminal; version-chain rollback
-- **Dream-run audit**: every scheduler round carries a `run_id`; `GET /api/dream/runs` exposes aggregated and per-run read-only views
-- **Untrusted isolation**: capture's optional `untrusted` marker, anti-poisoning — rows land normally, distillation skips them, reads unaffected
-- **Boolean exclusion**: `not_type` / `not_scope` segments on search
-- **Hit-level citations**: `SearchHit.sources` provenance pointers
-- **Data export & erasure (GDPR)**: jsonl/md dual-format export (self or super admin); layered purge — personal data physically deleted, audit stream anonymized, shared team assets survive
-- **Agent self-edit (proposal-gated)**: agents draft edits via `mem_edit` / `mem_deprecate`; proposals always land pending for human approval, applied in one transaction
-- **Feedback signals**: `mem_feedback` collects per-hit adopted/rejected signals; summaries rank net-negative-first
+- **Human gatekeeping**: agent edits and deprecations always await human review; pipeline output auto-lands but rolls back via version chains
+- **Conflict adjudication**: detected memory conflicts queue up for human resolution
+- **Poisoning defense**: suspicious sources store normally but skip distillation
+- **Data rights (GDPR)**: dual-format export, layered erasure
+- **Retrieval feedback**: per-hit adopted/rejected signals feed back into ranking
 
-### Graph, handoff, promotion
+### Graph & collaboration
 
-- **Entity graph + disambiguation**: entity-predicate-entity triples extracted from memories; same-name judgment escalates in three levels — canonical/alias exact hits first, then one conservative batched LLM pass, where a `same` verdict lands an alias and canonical names are never rewritten. Retrieval results attach an independent `graph_hits` context block (outside ranking)
-- **Handoff channel**: cross-user / cross-machine / cross-agent session handoff notes — self-contained bundle + drillable transcripts + gen injection
-- **Project promotion**: two-tier sharing of curated knowledge, personal → project → team; copy, never move — traceable via pointers
+- **Entity graph**: entity relations extracted automatically; retrieval attaches graph context (outside ranking)
+- **Session handoff**: cross-user, cross-machine, cross-agent handoff notes
+- **Knowledge promotion**: personal → project → team, two-tier sharing
 
-### Ingestion & clients
+### Access
 
-- **Multi-agent ingestion**: raw session import from 10 agent products (+2 stubs awaiting format samples), through a shared layer for segmentation, credential redaction, and time fidelity
-- **Docs ingestion**: the `docs` channel walks local `.md` + `.pdf` trees (`lingtai ingest docs --path`, or serve-side `[ingest.roots]` incremental scheduling); PDF text extraction is pure Rust, failed files skip
-- **Third-party import**: `lingtai import` ingests Cursor, Windsurf, `.clinerules`, and `CLAUDE.md` rule/memory files (five formats auto-sniffed, active on landing)
-- **Bidirectional loop**: `gen` distributes five targets back out (agents-md / claude-md / cursor-rules / skill-md / finetune-data); writes into `CLAUDE.md` merge by marker section and never overwrite hand-written content
-- **One-line wiring**: `lingtai install claude-code|codex|cursor|gemini-cli|opencode` (symmetric uninstall); any other MCP client connects via the stdio gateway or the http endpoint
-- **LDAP login + multi-token**: enterprise LDAP/AD auth — REST / UI form / CLI `lingtai login` self-service with JIT account creation; one token per machine, individually revocable
-- **MCP OAuth**: a built-in authorization server — authorization code + PKCE + refresh token, public-client dynamic registration, zero-JS consent page. Non-super direct sessions are clamped at the tool layer: scope pinned to `personal:<sub>`, owner forced, row-level gates
+- **Multi-source ingestion**: sessions from 10 agent products + local document (md/pdf) ingestion
+- **Third-party import**: Cursor, Windsurf, `CLAUDE.md`, and more — a bidirectional loop with five distribution targets
+- **One-line wiring**: `lingtai install` connects five major clients; any MCP client works
+- **Enterprise auth**: LDAP/AD login, one token per machine; remote MCP over OAuth
 
-### Model & eval extras
+### Advanced
 
-- **Small-model tiering**: `[llm.chat_small]` routes dream's discriminative passes (audit, entity, link, merge, promote, …) to a cheaper OpenAI-compatible endpoint while generative passes stay on `[llm.chat]`; unconfigured = everything on the main model
-- **Document image recognition**: `[llm.vision]` points docs ingestion at a multimodal endpoint; inline images become description placeholder lines, cached by original sha256, failures never block
-- **Embedding fine-tune pipeline**: `lingtai gen --target finetune-data` emits FlagEmbedding-contract JSONL (LLM-generated queries + retrieval-mined hard negatives) with a training and swap-back recipe
-- **Public-benchmark eval**: `lingtai eval` runs local retrieval and QA against LoCoMo / LongMemEval (user-supplied) — externally comparable numbers and an internal regression guard
+- **Model tiering**: discriminative tasks route to a small model; document image recognition; embedding fine-tune data generation
+- **Evaluation**: built-in public benchmarks and regression eval (results below)
+
+This is the overview — full capability, interface, and configuration reference in the [documentation map](#documentation).
 
 ## Eval results (public benchmarks)
 

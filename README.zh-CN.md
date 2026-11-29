@@ -12,45 +12,39 @@
 
 ### 记忆核心
 
-- **分层记忆**：离线管线（`dream`）经十级 pass（encode、audit、upgrade、merge、profile、decay、link、entity、promote）把原始转录蒸馏成 curated 记忆；LLM 产出经自动批准生效，版本链可回滚、全程审计
-- **混合检索**：BM25 与向量两路 RRF 融合，可选精排（rerank）/ MMR / 查询改写；未配置向量时自动退化为纯 BM25，不报错
-- **as-of 读**：`GET /api/memories/{id}?at=<RFC3339>` 按版本链快照重建记忆在 T 时刻的形态
-- **记忆 TTL**：每条记忆可设过期时刻（`expires_at`，REST save 与 MCP `mem_add` 均可传，缺省永续）；过期行从列表与检索中隐去（`include_expired=true` 可见），数据保留、可逆
-- **Transcripts 保留**：原始会话层自动过期，缺省 30 天（`[transcripts] retention_days`）；tombstone 式（content 清空、元数据与指针链保留），被引用与未提炼的豁免；`0` 恢复永续
+- **分层记忆**：离线管线自动把会话蒸馏成结构化记忆——十级提炼，产出可回滚、全程审计
+- **混合检索**：关键词与语义双路融合，可选精排与查询改写（效果见下方评测结果）
+- **记忆 TTL**：每条可设过期时刻，过期自动隐去、数据可逆
+- **历史回读**：任意记忆可回到过去任一时刻的形态
+- **会话保留**：原始记录缺省 30 天自动过期（可调、可关），提炼后的记忆长存
 
 ### 治理
 
-- **矛盾裁决**：`GET /api/conflicts` 审阅队列 + `POST /api/conflicts/{id}/resolve` 人工终态；版本链可回滚
-- **dream run 审计**：每轮提炼带 `run_id`，`GET /api/dream/runs` 聚合与明细只读
-- **untrusted 隔离**：capture 可选 `untrusted` 标记，防投毒——行照常落库、提炼跳过，读取不受影响
-- **布尔排除**：检索支持 `not_type` / `not_scope` 排除段
-- **命中级引用**：`SearchHit.sources` 溯源指针
-- **数据导出与抹除（GDPR）**：jsonl/md 双格式导出（本人或超管）；分层抹除——个人数据物理删、审计流匿名化、共享团队资产不删
-- **Agent 自编辑（提案门禁）**：agent 经 `mem_edit` / `mem_deprecate` 产提案，恒落 pending 人审，批准单事务生效
-- **反馈信号**：`mem_feedback` 采集逐条采纳/否决信号，聚合按净负优先排序
+- **人工把关**：agent 的编辑与废弃提案恒待人审；提炼产出自动生效但版本链可回滚
+- **矛盾裁决**：检测到记忆冲突自动进审阅队列，人工终态
+- **防投毒**：可疑来源标记后照常存储、跳过提炼
+- **数据权利（GDPR）**：双格式导出、分层抹除
+- **检索反馈**：逐条采纳/否决信号回流排序
 
-### 图谱、交接、晋升
+### 图谱与协作
 
-- **实体图谱 + 消歧**：从记忆抽取「实体-谓词-实体」三元组；同名判定三级递进——canonical 与别名精确命中优先，未命中走一次保守 LLM 批量判同，判 same 只落别名、canonical 名永不改写。检索结果附加 `graph_hits` 独立上下文块（不参与排序）
-- **交接通道**：跨用户 / 跨机 / 跨 Agent 的会话交接单——自包含 bundle + 可下钻原文 + gen 注入
-- **项目晋升**：curated 知识两级共享，personal → project → team；复制而非移动，指针可溯源
+- **实体图谱**：自动抽取实体关系，检索附加图谱上下文（不干扰排序）
+- **会话交接**：跨用户、跨机、跨 Agent 的交接单
+- **知识晋升**：个人 → 项目 → 团队两级共享
 
-### 采集与客户端
+### 接入
 
-- **多 Agent 采集**：10 家 agent 产品会话导入（另 2 家等格式样本），统一切段、凭证脱敏、时间保真
-- **文档摄取**：`docs` 通道递归本地 `.md` 与 `.pdf` 目录（`lingtai ingest docs --path`，或 serve 端 `[ingest.roots]` 增量调度）；PDF 文本抽取纯 Rust 实现，失败文件跳过
-- **他牌导入**：`lingtai import` 导入 Cursor、Windsurf、`.clinerules`、`CLAUDE.md` 等规则与记忆文件（五格式自动嗅探，落地即 active）
-- **双向回注**：`gen` 反向分发五类 target（agents-md / claude-md / cursor-rules / skill-md / finetune-data）——与他牌导入构成闭环；写入 `CLAUDE.md` 走 marker 段合并，不覆写用户手写内容
-- **一行接入**：`lingtai install claude-code|codex|cursor|gemini-cli|opencode`（对称卸载）；其他 MCP 客户端经 stdio 网关或 http 端点接入
-- **LDAP 登录 + 多 token**：企业 LDAP/AD 认证，REST / UI 表单 / CLI `lingtai login` 三面自助、JIT 建号；一机一枚 token，可单枚吊销
-- **MCP OAuth**：内置授权服务器——授权码 + PKCE + refresh token，public client 动态注册，零 JS 同意页。非超管直连在工具层被钳制：scope 锁 `personal:<sub>`、owner 强制、行级门
+- **多源采集**：10 家 agent 产品会话 + 本地文档（md/pdf）摄取
+- **他牌迁入**：Cursor、Windsurf、`CLAUDE.md` 等规则与记忆导入，与五类分发 target 构成双向闭环
+- **一行接入**：`lingtai install` 直连五大客户端；任意 MCP 客户端均可接入
+- **企业认证**：LDAP/AD 登录、一机一枚 token；远程 MCP 走 OAuth
 
-### 模型与评测
+### 进阶
 
-- **小模型分级**：`[llm.chat_small]` 把 dream 判别/抽取类 pass（audit、entity、link、merge、promote 等）路由到更便宜的 OpenAI 兼容端点，生成类 pass 留主 `[llm.chat]`；不配置则全走主模型
-- **文档图片识别**：`[llm.vision]` 给 docs 摄取配多模态端点，内嵌图片替换为描述占位行；原图 sha256 键缓存，失败不阻塞
-- **嵌入微调管线**：`lingtai gen --target finetune-data` 产 FlagEmbedding 契约 JSONL（LLM 生成查询 + 检索挖 hard negatives），附训练与切生产配方
-- **公共基准评测**：`lingtai eval` 对 LoCoMo / LongMemEval（用户自备）跑本地检索与 QA 评测——对外可比数字，对内回归护栏
+- **模型分级**：判别任务路由小模型；文档图片识别；嵌入微调数据产出
+- **评测**：内置公共基准与回归评测（结果见下）
+
+以上为速览；逐项能力、接口与配置全参考见[文档地图](#文档)。
 
 ## 评测结果（公共基准）
 
