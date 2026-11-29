@@ -2289,23 +2289,43 @@ async fn flag_when(mut rx: tokio::sync::watch::Receiver<bool>) {
 /// = 操作者不愿再等排空。退出码 0（与排空超时强退同口径，"停止"语义
 /// 统一，systemd/脚本的成功判定不受影响）。同一对已注册信号流贯穿
 /// 两段等待，无重装丢号窗口。
+///
+/// Windows 移植（M90 dry-run 首跑发现，R-M90-T5）：无 unix 信号流，
+/// 以 `tokio::signal::ctrl_c`（Ctrl+C / Ctrl+Break）等价两段口径——
+/// 首击置 watch 排空、排空期第二击立即退出；unix 路径字节级零漂移。
 async fn shutdown_sequence(shutdown_tx: tokio::sync::watch::Sender<bool>) {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut sigint = signal(SignalKind::interrupt()).expect("install SIGINT handler");
-    let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-    tokio::select! {
-        _ = sigint.recv() => tracing::info!("received SIGINT, draining in-flight requests"),
-        _ = sigterm.recv() => tracing::info!("received SIGTERM, draining in-flight requests"),
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigint = signal(SignalKind::interrupt()).expect("install SIGINT handler");
+        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = sigint.recv() => tracing::info!("received SIGINT, draining in-flight requests"),
+            _ = sigterm.recv() => tracing::info!("received SIGTERM, draining in-flight requests"),
+        }
+        let _ = shutdown_tx.send(true);
+        tokio::select! {
+            _ = sigint.recv() => {}
+            _ = sigterm.recv() => {}
+        }
+        tracing::warn!(
+            "second SIGINT/SIGTERM during drain; exiting immediately (in-flight connections cut)"
+        );
+        std::process::exit(0);
     }
-    let _ = shutdown_tx.send(true);
-    tokio::select! {
-        _ = sigint.recv() => {}
-        _ = sigterm.recv() => {}
+    #[cfg(windows)]
+    {
+        use tokio::signal::ctrl_c;
+        if ctrl_c().await.is_ok() {
+            tracing::info!("received Ctrl+C, draining in-flight requests");
+        }
+        let _ = shutdown_tx.send(true);
+        let _ = ctrl_c().await;
+        tracing::warn!(
+            "second Ctrl+C during drain; exiting immediately (in-flight connections cut)"
+        );
+        std::process::exit(0);
     }
-    tracing::warn!(
-        "second SIGINT/SIGTERM during drain; exiting immediately (in-flight connections cut)"
-    );
-    std::process::exit(0);
 }
 
 #[cfg(test)]
