@@ -44,6 +44,8 @@
 | `[search]` / `[search.type_weights]` | 检索排序参数 | 校准缺省，无须 LLM |
 | `[client]`（+ 客户端文件内 `[llm.vision]`） | CLI 寻址、本地网关、watch/pull | 内置默认 |
 
+> 可直接抄用的推荐搭配在 `docs/recipes/`：**llm-tiered-config.md**（M82/M90 分级姿态——主模型管生成、小模型管判别/抽取、VLM 管 docs 图片）与 **finetune-bge-m3.md**（嵌入微调数据配方，GAP-9 延续）。
+
 ## 1. 服务器核心（[server]）
 
 | 节.键 | 缺省 | 说明 |

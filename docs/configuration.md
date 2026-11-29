@@ -43,6 +43,8 @@ Reading order: the [surface overview](#configuration-surface-at-a-glance) is a o
 | `[search]` / `[search.type_weights]` | retrieval ranking parameters | tuned defaults, no LLM required |
 | `[client]` (+ `[llm.vision]` in the client file) | CLI addressing, local gateway, watch/pull | built-in defaults |
 
+> Recommended ready-to-copy pairings live in `docs/recipes/`: **llm-tiered-config.md** (M82/M90 tiered posture — main model for generation, small model for discrimination/extraction, VLM for docs images) and **finetune-bge-m3.md** (embedding fine-tuning data recipe, GAP-9 follow-on).
+
 ## 1. Server core ([server])
 
 | Section.key | Default | Description |
