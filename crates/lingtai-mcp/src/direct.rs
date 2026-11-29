@@ -305,7 +305,8 @@ impl MemoryBackend for DirectBackend {
         // transcripts 段检索独立上下文块（原文证据层，不融合不重排，
         // R-M91-2）。改写产物双消费（上取 outcome）；owner = 会话身份
         // 钳制产物回落配置 trusted-operator；渲染走 timeannot 单点
-        // （`transcript_hit_dtos`——与 REST 面同源）。存储错 fail-open
+        // （`transcript_hit_dtos`——与 REST 面同源；M91 T8c 起按
+        // `transcript_render` 配置槽分派 full/plain）。存储错 fail-open
         // 丢块（M47 A-1 同款：独立块的抖动不拖垮主检索，warn 单点
         // grep 双面同文）。
         let pre_rewrite: Option<lingtai_core::RewriteProduct> = outcome
@@ -323,7 +324,9 @@ impl MemoryBackend for DirectBackend {
             )
             .await
         {
-            Ok(th) => crate::transcript_hit_dtos(&th, chrono::Utc::now()),
+            Ok(th) => {
+                crate::transcript_hit_dtos(&th, chrono::Utc::now(), self.lt.transcript_render())
+            }
             Err(e) => {
                 tracing::warn!(
                     error = %format!("{e:#}"),

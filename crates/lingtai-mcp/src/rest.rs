@@ -45,9 +45,10 @@ pub struct RestBackend {
 /// `/api/search` 的响应形状（serve 端固定 `{"hits": [...]}`；M47 T3 起
 /// enabled 且实体锚定命中时 additive 附 `graph_hits`——键缺席 = 空集，
 /// [`serde(default)`] 容忍旧版 serve / disabled / 无匹配三形态）。
-/// M91 T4（spec 2026-11-29 §1.2）扩 additive `transcript_hits`（渲染后
-/// DTO——snippet 已是 `<past_conversation>` 框架文本，本面纯中继不重
-/// 渲染；键缺席 = 空，同款三形态容忍）。
+/// M91 T4（spec 2026-11-29 §1.2）扩 additive `transcript_hits`（serve
+/// 端渲染后 DTO——snippet 形态随 serve `[search] transcript_render`
+/// 配置：full = `<past_conversation>` 框架文本 / plain = 裸正文〔M91
+/// T8c〕，本面纯中继不重渲染；键缺席 = 空，同款三形态容忍）。
 #[derive(serde::Deserialize)]
 struct SearchResponse {
     hits: Vec<MemoryDto>,

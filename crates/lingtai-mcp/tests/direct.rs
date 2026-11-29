@@ -2788,9 +2788,10 @@ async fn ingest_segment(
     rec
 }
 
-/// direct 面三态 + 渲染：disabled（缺省）键缺席 / enabled 有命中出块
-/// （snippet = 渲染产物——`<past_conversation index>` 框架 + 自然日期
-/// 前缀 + 相对标注；at/session_id 等结构化字段原值）/ 无命中键缺席。
+/// direct 面三态 + 渲染（含 M91 T8c plain 模式）：disabled（缺省）键
+/// 缺席 / enabled 有命中出块（snippet = 渲染产物——`<past_conversation
+/// index>` 框架 + 自然日期前缀 + 相对标注；at/session_id 等结构化字段
+/// 原值）/ 无命中键缺席；plain 态主段与邻段 snippet 裸 content 三剥。
 #[tokio::test]
 async fn direct_search_transcript_hits_envelope_and_rendering() {
     let dir = tempfile::tempdir().unwrap();
@@ -2858,6 +2859,31 @@ async fn direct_search_transcript_hits_envelope_and_rendering() {
     assert!(
         a.snippet.contains("第二天复盘了灰度过程"),
         "邻段正文在框架内：{}",
+        a.snippet
+    );
+
+    // 态二追加（M91 T8c，R-M91-15）：transcript_render = plain——snippet
+    // 裸 content 三剥（无框架标签/无日期前缀/无相对标注；主段与邻段
+    // 同剥，键在场性与邻段随附不受渲染模式影响）
+    lt.set_transcript_render(lingtai_core::timeannot::TranscriptRender::Plain);
+    let out = b.search("蓝绿发布", None, None).await.unwrap();
+    let th = out.transcript_hits.as_ref().expect("plain 不改键在场性");
+    let h = th.iter().find(|h| h.session_id == "conv-1-w001").unwrap();
+    assert_eq!(
+        h.snippet, "昨天聊了蓝绿发布的灰度策略",
+        "裸 content 原样：{}",
+        h.snippet
+    );
+    assert!(
+        !h.snippet.contains("<past_conversation"),
+        "剥一：无框架标签"
+    );
+    assert!(!h.snippet.contains("["), "剥二：无日期前缀（无任何括注）");
+    assert!(!h.snippet.contains("[i.e."), "剥三：无相对时间标注");
+    let a = &h.adjacent[0];
+    assert_eq!(
+        a.snippet, "第二天复盘了灰度过程",
+        "邻段同剥（裸 content）：{}",
         a.snippet
     );
 

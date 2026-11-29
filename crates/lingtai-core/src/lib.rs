@@ -378,6 +378,13 @@ pub struct Lingtai {
     /// adjacent 键恒缺席）；serve 启动注入。读取时克隆快照，不跨
     /// await 持锁。
     adjacent_w: RwLock<usize>,
+    /// transcript snippet 渲染模式（M91 T8c，R-M91-15，`[search]
+    /// transcript_render`）：缺省 [`timeannot::TranscriptRender::Full`]
+    /// = 现行三件套渲染（框架标签 + 日期前缀 + 相对标注——零漂移）；
+    /// plain = 裸 snippet 三剥（消融跑数分离渲染增益）。serve 启动
+    /// 注入；REST `/api/search` 与 MCP direct 面拼 `transcript_hits`
+    /// 包络时读本槽（配置单点）。读取时克隆快照，不跨 await 持锁。
+    transcript_render: RwLock<timeannot::TranscriptRender>,
     /// M14（spec §12.10-4）：Rewrite 重捕获的软失效联动开关，缺省 **true**
     /// （serve `[dream] invalidate_on_rewrite` 缺省一致；缺省行为变化经
     /// 用户显式批准，spec §12.10-4）。serve 启动按配置注入；capture 两面
@@ -599,6 +606,9 @@ impl Lingtai {
             // M91 T5：邻段扩展缺省 0 = 不扩（[search] adjacent_w 缺省一致
             // 的零漂移态——opt-in 键）
             adjacent_w: RwLock::new(0),
+            // M91 T8c：渲染模式缺省 full = 现行三件套渲染（[search]
+            // transcript_render 缺省一致的零漂移态）
+            transcript_render: RwLock::new(timeannot::TranscriptRender::default()),
             invalidate_on_rewrite: std::sync::atomic::AtomicBool::new(true),
             // M23：图谱查询面缺省 RelationalGraph（挂本 store——表即图，
             // 零新 SQL 零漂移；age 配置时由 open 链替换）
@@ -1500,6 +1510,22 @@ impl Lingtai {
     /// 同款 opt-in 键口径）。
     pub fn set_adjacent_w(&self, w: usize) {
         *self.adjacent_w.write().unwrap() = w;
+    }
+
+    /// 注入 transcript snippet 渲染模式（M91 T8c，`[search]
+    /// transcript_render`；缺省 full = 现行三件套渲染零漂移，plain =
+    /// 裸 snippet 三剥——R-M91-15 消融分离渲染增益）。枚举无非法值域
+    /// （未知值在 serve 配置解析层已拒——serde lowercase），直通不设
+    /// 钳制。
+    pub fn set_transcript_render(&self, r: timeannot::TranscriptRender) {
+        *self.transcript_render.write().unwrap() = r;
+    }
+
+    /// 读 transcript snippet 渲染模式当前值（M91 T8c：REST `/api/search`
+    /// 与 MCP direct 面拼 `transcript_hits` 包络时的渲染分派实参——
+    /// [`Self::transcript_top_k`] 同款只读 getter）。
+    pub fn transcript_render(&self) -> timeannot::TranscriptRender {
+        *self.transcript_render.read().unwrap()
     }
 
     /// 替换图谱查询面后端（M23，spec §12.19）：serve open 链

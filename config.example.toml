@@ -426,6 +426,14 @@ keep = 24
 #                                 #   会话 ±w 相邻段（adjacent 键，不占
 #                                 #   top_k 名额；超预算先裁邻段）；缺省
 #                                 #   0 = 不扩（键恒缺席）。
+# transcript_render = "full"      # snippet 渲染模式（M91 T8c，R-M91-15）：
+#                                 #   "full"（缺省）= 现行三件套渲染
+#                                 #   （<past_conversation index> 框架 +
+#                                 #   自然日期前缀 + 相对时间标注——零
+#                                 #   漂移）；"plain" = 裸 snippet 三剥
+#                                 #   （无包裹/无前缀/无标注，content 前
+#                                 #   200 字符口径不变——消融跑数分离
+#                                 #   渲染增益）；未知值 TOML 解析即拒。
 # [search.type_weights]     # type 路由权重（M36，spec §A3）：五 type 显式
 #                           #   键，值 = 正浮点——混合排序段（rerank 前）
 #                           #   逐行乘 type_w：final = fused ×

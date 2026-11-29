@@ -133,7 +133,8 @@ pub struct TranscriptHitDto {
     pub at: String,
     pub agent: String,
     pub project: String,
-    /// 渲染产物（框架标签 + 日期标注 + 相对标注——非裸正文）。
+    /// 渲染产物（full：框架标签 + 日期标注 + 相对标注——非裸正文；
+    /// M91 T8c plain：裸正文——[`TranscriptRender`] 模式分派）。
     pub snippet: String,
     /// 邻段（T5 填充；空 → 键缺席）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -141,15 +142,19 @@ pub struct TranscriptHitDto {
 }
 
 /// core [`TranscriptHit`] 集 → [`TranscriptHitDto`] 渲染转换（M91 T4）：
-/// snippet = [`lingtai_core::timeannot::render_past_conversation`] 产物
-/// （`index` 取 1 起序号——消费方按序引用）；`now` = 相对表达解析锚
-/// （调用方取请求时刻）。REST `/api/search` 与 MCP direct 两面共用本口
-/// （rest 面中继 serve 已渲染键，不走本口）。M91 T5 起递归投影
-/// `adjacent`（一层：邻段不再嵌套——core 侧已封口；渲染 `index` 沿
-/// 所属主段序号，同槽补充轮次不占新序）。
+/// snippet = [`lingtai_core::timeannot::TranscriptRender::render`] 产物
+/// （`index` 取 1 起序号——消费方按序引用；**M91 T8c（R-M91-15）起按
+/// `render` 模式分派**：full = 三件套〔框架标签 + 日期前缀 + 相对标注，
+/// 缺省零漂移〕/ plain = 裸 snippet 三剥——消融跑数分离渲染增益）；
+/// `now` = 相对表达解析锚（调用方取请求时刻，plain 臂不消费）。REST
+/// `/api/search` 与 MCP direct 两面共用本口（rest 面中继 serve 已渲染
+/// 键，不走本口）。M91 T5 起递归投影 `adjacent`（一层：邻段不再嵌套
+/// ——core 侧已封口；渲染 `index` 沿所属主段序号，同槽补充轮次不占
+/// 新序）。
 pub fn transcript_hit_dtos(
     hits: &[lingtai_core::TranscriptHit],
     now: chrono::DateTime<chrono::Utc>,
+    render: lingtai_core::timeannot::TranscriptRender,
 ) -> Vec<TranscriptHitDto> {
     hits.iter()
         .enumerate()
@@ -162,9 +167,7 @@ pub fn transcript_hit_dtos(
                 at: h.at.clone(),
                 agent: h.agent.clone(),
                 project: h.project.clone(),
-                snippet: lingtai_core::timeannot::render_past_conversation(
-                    idx, &h.at, &h.snippet, now,
-                ),
+                snippet: render.render(idx, &h.at, &h.snippet, now),
                 adjacent: h
                     .adjacent
                     .iter()
@@ -175,9 +178,7 @@ pub fn transcript_hit_dtos(
                         at: a.at.clone(),
                         agent: a.agent.clone(),
                         project: a.project.clone(),
-                        snippet: lingtai_core::timeannot::render_past_conversation(
-                            idx, &a.at, &a.snippet, now,
-                        ),
+                        snippet: render.render(idx, &a.at, &a.snippet, now),
                         // 一层随附（core 侧 adjacent 恒空——如实投影）
                         adjacent: Vec::new(),
                     })

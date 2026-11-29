@@ -10,7 +10,10 @@
 //!   原文保持）；
 //! - [`render_past_conversation`]：MCP snippet 与 eval QA 上下文构造的
 //!   统一组装单点（框架标签 + 日期前缀 + 相对标注——两消费面零分叉，
-//!   spec §1.3-2「渲染面统一走 timeannot」）。
+//!   spec §1.3-2「渲染面统一走 timeannot」）；
+//! - [`TranscriptRender`]（M91 T8c，R-M91-15）：渲染模式开关——full
+//!   走三件套（缺省零漂移），plain 裸 snippet 三剥（消融跑数分离
+//!   渲染增益）。
 //!
 //! 零漂移边界：纯新增模块（transcript 通道缺省关），不触既有检索路径。
 
@@ -231,6 +234,49 @@ pub fn render_past_conversation(
     )
 }
 
+/// transcript snippet 渲染模式（M91 T8c，R-M91-15，`[search]
+/// transcript_render`）：
+/// - [`TranscriptRender::Full`]（**缺省** = "full"）：现行三件套渲染
+///   （[`render_past_conversation`] 单点——框架标签 + 自然日期前缀 +
+///   相对表达标注，零漂移）；
+/// - [`TranscriptRender::Plain`]（"plain"）：裸 snippet——三渲染全剥
+///   （无 `<past_conversation index>` 包裹、无 `[16 June 2023 (Friday)]`
+///   日期前缀、无 `yesterday [i.e. …]` 相对标注，content 原样透传；
+///   前 200 字符截断在上游 snippet 构造面，口径不变）。消融跑数借此
+///   分离渲染增益（R-M91-15）。
+///
+/// 未知值由 serde 在配置解析层直接拒绝（`rename_all = "lowercase"`，
+/// 沿 [`crate::vector::RerankFormat`] 配置枚举先例——serve `SearchCfg`
+/// 直接消费本类型，不设 serve 侧镜像）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TranscriptRender {
+    /// 现行三件套渲染（缺省，零漂移）。
+    #[default]
+    Full,
+    /// 裸 snippet（三剥）。
+    Plain,
+}
+
+impl TranscriptRender {
+    /// 渲染分派单点（M91 T8c）：full 走 [`render_past_conversation`]
+    /// 三件套；plain 裸 `content` 透传。签名与 full 面对齐（`index`/
+    /// `at`/`anchor` plain 臂不消费）——消费方 [`TranscriptRender::
+    /// render`] 一口进出，不自持 match。
+    pub fn render(
+        self,
+        index: usize,
+        at: &str,
+        content: &str,
+        anchor: chrono::DateTime<chrono::Utc>,
+    ) -> String {
+        match self {
+            Self::Full => render_past_conversation(index, at, content, anchor),
+            Self::Plain => content.to_string(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,5 +370,32 @@ mod tests {
             "<past_conversation index=\"2\">[16 June 2023 (Friday)] \
              we discussed this yesterday [i.e. 21 February 2023]</past_conversation>"
         );
+    }
+
+    /// 渲染模式分派（M91 T8c，R-M91-15）：full = 现行三件套逐字节恒等
+    /// （与 [`render_past_conversation`] 直调同串——零漂移）；plain =
+    /// 裸 content 三剥（无框架标签 / 无日期前缀 / 无相对标注）。
+    /// 缺省 = full（不写键行为不变）。
+    #[test]
+    fn render_mode_full_identity_plain_bare() {
+        let anchor = utc("2023-02-22T10:00:00Z");
+        let content = "we discussed this yesterday";
+        // full：分派 == 现行渲染单点直调（零漂移）
+        assert_eq!(
+            TranscriptRender::Full.render(2, "2023-06-16T05:00:00Z", content, anchor),
+            render_past_conversation(2, "2023-06-16T05:00:00Z", content, anchor),
+            "full 分派 = 现行渲染恒等"
+        );
+        // plain：裸 content 原样——三剥断言
+        let plain = TranscriptRender::Plain.render(2, "2023-06-16T05:00:00Z", content, anchor);
+        assert_eq!(plain, content, "plain = 裸 content 原样（含相对词不标注）");
+        assert!(!plain.contains("<past_conversation"), "剥一：无框架标签");
+        assert!(
+            !plain.contains("[16 June 2023 (Friday)]"),
+            "剥二：无日期前缀"
+        );
+        assert!(!plain.contains("[i.e."), "剥三：无相对时间标注");
+        // 缺省 = full（零漂移铁则）
+        assert_eq!(TranscriptRender::default(), TranscriptRender::Full);
     }
 }

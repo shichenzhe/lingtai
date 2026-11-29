@@ -710,7 +710,8 @@ async fn search(
     // 用户名（无鉴权 `"default"`——与 transcripts 读面 [`transcript_view`]
     // 口径一致）；top_k 独立槽（`transcript_top_k`，不与 memory 通道
     // limit 共享——spec §1.2）；渲染走 timeannot 单点
-    // （[`lingtai_mcp::transcript_hit_dtos`]——MCP/eval 消费面同源）。
+    // （[`lingtai_mcp::transcript_hit_dtos`]——MCP/eval 消费面同源；M91
+    // T8c 起按 `transcript_render` 配置槽分派 full/plain）。
     // 改写产物双消费（控制器裁定「双改写调用收口」）：memories 通道
     // 带外产物喂 `pre_rewrite`（None = 改写器缺席或 conflict/archived
     // 早退未调——transcript 通道内自行判定，无重复调用面）。存储错
@@ -724,7 +725,7 @@ async fn search(
         .transcript_search(&q, &t_owner, lt.transcript_top_k(), pre_rewrite.as_ref())
         .await
     {
-        Ok(th) => lingtai_mcp::transcript_hit_dtos(&th, chrono::Utc::now()),
+        Ok(th) => lingtai_mcp::transcript_hit_dtos(&th, chrono::Utc::now(), lt.transcript_render()),
         Err(e) => {
             tracing::warn!(
                 error = %format!("{e:#}"),

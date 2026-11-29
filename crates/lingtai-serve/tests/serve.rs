@@ -5905,11 +5905,13 @@ async fn search_graph_hits_wire_three_states() {
 
 // ---- M91 T5（控制器裁定：T4 审查 Minor-1 收口）：/api/search 的 transcript_hits additive 块 ----
 
-/// transcript_hits wire 三态（对齐 M47 `search_graph_hits_wire_three_states`
-/// 先例）：disabled（缺省）键不出现（响应形状零漂移）/ enabled 无匹配
-/// 不出现 / enabled 有匹配出现且形态对（snippet = timeannot 渲染产物；
-/// `adjacent_w > 0` 时邻段随附——`adjacent` 键在场、不占 top_k 名额、
-/// score 恒 0）；explain=1 分支同附（additive 键两响应分支一致）。
+/// transcript_hits wire 三态 + plain 渲染（对齐 M47
+/// `search_graph_hits_wire_three_states` 先例）：disabled（缺省）键不
+/// 出现（响应形状零漂移）/ enabled 无匹配不出现 / enabled 有匹配出现
+/// 且形态对（snippet = timeannot 渲染产物；`adjacent_w > 0` 时邻段随附
+/// ——`adjacent` 键在场、不占 top_k 名额、score 恒 0）；explain=1 分支
+/// 同附（additive 键两响应分支一致）。M91 T8c（R-M91-15）第四态：
+/// `transcript_render = plain` 时主段与邻段 snippet 均裸 content 三剥。
 #[tokio::test]
 async fn search_transcript_hits_wire_three_states() {
     let dir = DataDir::new();
@@ -6019,6 +6021,27 @@ async fn search_transcript_hits_wire_three_states() {
             .len(),
         2,
         "{v}"
+    );
+
+    // 态四（M91 T8c，R-M91-15）：transcript_render = plain——snippet 裸
+    // content 三剥（无框架标签/无日期前缀/无相对标注；主段与邻段同剥，
+    // 键在场性与邻段随附不受渲染模式影响）
+    lt.set_transcript_render(lingtai_core::timeannot::TranscriptRender::Plain);
+    let resp = get(&app, "/api/search?q=%E6%89%A7%E8%A1%8C%E5%88%87%E6%8D%A2").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    let th = v["transcript_hits"].as_array().expect("plain 不改键在场性");
+    assert_eq!(th.len(), 1, "{v}");
+    let snip = th[0]["snippet"].as_str().unwrap();
+    assert_eq!(snip, "执行切换动作并观察流量", "裸 content 原样：{v}");
+    assert!(!snip.contains("<past_conversation"), "剥一：无框架标签");
+    assert!(!snip.contains('['), "剥二：无日期前缀（无任何括注）");
+    assert!(!snip.contains("[i.e."), "剥三：无相对时间标注");
+    let adj = th[0]["adjacent"].as_array().expect("邻段随附不受模式影响");
+    assert_eq!(
+        adj[0]["snippet"].as_str().unwrap(),
+        "讨论了蓝绿发布的前置检查清单",
+        "邻段同剥（裸 content）：{v}"
     );
 }
 
