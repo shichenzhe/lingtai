@@ -13,7 +13,7 @@
 
 mod common;
 
-use common::DataDir;
+use common::{DataDir, create_user_via_api};
 
 use std::path::Path;
 use std::sync::Arc;
@@ -65,37 +65,11 @@ async fn multi_app(dir: &Path) -> (axum::Router, Ids) {
         Some(AuthIdentities::db_backed(Some(BOOTSTRAP.into()), lt)),
     );
     let ids = Ids {
-        alice: create_user_via_api(&app, "alice", false).await,
-        bob: create_user_via_api(&app, "bob", false).await,
-        root: create_user_via_api(&app, "root", true).await,
+        alice: create_user_via_api(&app, BOOTSTRAP, "alice", false).await,
+        bob: create_user_via_api(&app, BOOTSTRAP, "bob", false).await,
+        root: create_user_via_api(&app, BOOTSTRAP, "root", true).await,
     };
     (app, ids)
-}
-
-/// 以 bootstrap 超管经 `POST /api/users` 建号取 token（tests/users.rs
-/// 同款 helper——生产链路，token 服务端生成一次性可见）。
-async fn create_user_via_api(app: &axum::Router, username: &str, is_admin: bool) -> String {
-    let resp = req(
-        app,
-        "POST",
-        "/api/users",
-        &[
-            ("authorization", format!("Bearer {BOOTSTRAP}").as_str()),
-            ("content-type", "application/json"),
-        ],
-        &format!(r#"{{"username":"{username}","is_admin":{is_admin}}}"#),
-    )
-    .await;
-    assert_eq!(
-        resp.status(),
-        StatusCode::CREATED,
-        "bootstrap 建号 {username} 应 201"
-    );
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    v["token"].as_str().expect("建号响应应含 token").to_string()
 }
 
 /// 任意 method + 头 + body 的请求。

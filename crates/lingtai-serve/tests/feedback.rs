@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{DataDir, authed_test_app};
+use common::{DataDir, authed_test_app, create_user_via_api};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -66,28 +66,6 @@ async fn body_string(resp: axum::http::Response<Body>) -> String {
         .await
         .unwrap();
     String::from_utf8(bytes.to_vec()).unwrap()
-}
-
-/// bootstrap 超管经 `POST /api/users` 建号拿 token（tests/users.rs:101 同款
-/// 生产链路，token 服务端生成一次性可见）。
-async fn create_user_via_api(app: &axum::Router, username: &str, is_admin: bool) -> String {
-    let resp = bearer(
-        app,
-        BOOTSTRAP,
-        "POST",
-        "/api/users",
-        &format!(r#"{{"username":"{username}","is_admin":{is_admin}}}"#),
-    )
-    .await;
-    assert_eq!(
-        resp.status(),
-        StatusCode::CREATED,
-        "bootstrap 建号 {username} 应 201"
-    );
-    json_body(resp).await["token"]
-        .as_str()
-        .expect("建号响应应含 token")
-        .to_string()
 }
 
 /// 建语义记忆（scope None = 调用者本人 personal 缺省）。反馈门只看在场 +
@@ -276,7 +254,7 @@ async fn collect_reader_gate_denies_normal_user() {
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
 
     // 建号链路（users.rs:101 生产形态）：普通用户 bob，无任何 ACL 行
-    let bob = create_user_via_api(&app, "bob", false).await;
+    let bob = create_user_via_api(&app, BOOTSTRAP, "bob", false).await;
     // bootstrap（身份 default）建的记忆落 personal:default——bob 非本人
     // 无显式行 → Role::None < Reader
     let t = make_memory(&app, BOOTSTRAP, None).await;
@@ -536,7 +514,7 @@ async fn summary_visibility_filter() {
     let dir = DataDir::new();
     let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
 
-    let bob = create_user_via_api(&app, "bob", false).await;
+    let bob = create_user_via_api(&app, BOOTSTRAP, "bob", false).await;
     // bob 本人记忆（无 scope → personal:bob）+ 他人记忆 personal:other
     let mine = make_memory(&app, &bob, None).await;
     let other = make_memory(&app, BOOTSTRAP, Some("personal:other")).await;

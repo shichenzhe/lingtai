@@ -40,7 +40,7 @@
 
 mod common;
 
-use common::{DataDir, authed_test_app};
+use common::{DataDir, authed_test_app, create_user};
 
 use axum::body::Body;
 use axum::extract::Request;
@@ -93,33 +93,13 @@ async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-/// bootstrap 建普通用户拿 token（users.rs `create_user_via_api` 同款链路：
-/// 服务端生成、明文只在响应一次性可见）。
-async fn create_user_via_api(app: &axum::Router, username: &str) -> String {
-    let resp = bearer(
-        app,
-        BOOTSTRAP,
-        "POST",
-        "/api/users",
-        &format!(r#"{{"username":"{username}","is_admin":false}}"#),
-    )
-    .await;
-    assert_eq!(
-        resp.status(),
-        StatusCode::CREATED,
-        "bootstrap 建号 {username} 应 201"
-    );
-    let v = json_body(resp).await;
-    v["token"].as_str().expect("建号响应应含 token").to_string()
-}
-
 // ---- 断言 1：非超管四路由全 403（face=teams 形状） ----
 
 #[tokio::test]
 async fn teams_non_super_forbidden_all_four_routes() {
     let dir = DataDir::new();
     let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let tok = create_user_via_api(&app, "oliver").await;
+    let tok = create_user(&app, BOOTSTRAP, "oliver").await;
 
     // 四路由全 403，同一形状（management_denied 底座 forbidden(face,"admin")）
     for (method, uri, body) in [
@@ -682,7 +662,7 @@ async fn scope_meta_validate_rejects_400() {
 async fn scope_meta_non_super_forbidden_three_routes() {
     let dir = DataDir::new();
     let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let tok = create_user_via_api(&app, "oliver").await;
+    let tok = create_user(&app, BOOTSTRAP, "oliver").await;
 
     // 三路由全 403，同一形状（management_denied 底座 forbidden(face,"admin")）
     for (method, uri, body) in [
@@ -949,7 +929,7 @@ async fn form_post(
 async fn teams_ui_non_super_forbidden_all_four_routes() {
     let dir = DataDir::new();
     let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let tok = create_user_via_api(&app, "oliver").await;
+    let tok = create_user(&app, BOOTSTRAP, "oliver").await;
 
     // GET /teams → 403 HTML 页（非超管直达同样拦下）
     let resp = cookie_get(&app, &tok, "/teams").await;

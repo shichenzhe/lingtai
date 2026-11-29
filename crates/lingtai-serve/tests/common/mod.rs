@@ -13,16 +13,23 @@
 //! 验证器入参为 `Arc<dyn LdapVerifier>`）：真库用例 tests/ldap_real.rs 经
 //! 此注入生产 `Ldap3Verifier`（Mock 是其同位替身——夹具不关心实现）。
 //!
-//! M93 Task 11 加 `DataDir`（测试数据目录守卫）：原 26 个测试文件各自
-//! 本地定义的同形副本归一上移（M89-F6 跟进，纯重构零行为）。
+//! M93 Task 11 加 `DataDir`（测试数据目录守卫）与 `create_user` 族建号
+//! 夹具（`create_user_via_api` / `create_user` / `create_user_token`）：
+//! 原各测试文件本地定义的同形副本归一上移（M89-F6 跟进，纯重构零
+//! 行为——各文件 wire 字节逐调用点保持原样）。
 
 use std::path::Path;
 use std::sync::Arc;
 
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::http::header;
 use lingtai_core::Lingtai;
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_serve::auth::AuthIdentities;
 use lingtai_serve::{AppState, build_router_with_identities};
+use tower::ServiceExt;
 
 /// 带鉴权测试 router（tests/users.rs 同款生产形态）：`bootstrap_token`
 /// 即 serve `[server] auth_token` 的等价入参（建号通道的超管凭证）。
@@ -158,4 +165,91 @@ impl Drop for DataDir {
             }
         }
     }
+}
+
+/// 经 `POST /api/users` 建号并取回 token（唯一一次可见，R-M15-1），
+/// payload 携带 `is_admin` 位（M93-T11 上移）。bootstrap 超管凭证
+/// 入参化——各测试文件的 `BOOTSTRAP` 常量值互不相同，沿 l0.rs /
+/// transcripts.rs 既有三参形态（原 3 参 `create_user_via_api` 七副本、
+/// serve.rs 的 `create_user_token` 内置常量形态与 2 参 is_admin:false
+/// 两副本同归此口）。
+///
+/// `#[allow(dead_code)]`：同 [`DataDir`] 的 per-binary subset 豁免。
+#[allow(dead_code)]
+pub(crate) async fn create_user_via_api(
+    app: &axum::Router,
+    bootstrap: &str,
+    username: &str,
+    is_admin: bool,
+) -> String {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/users")
+                .header("authorization", format!("Bearer {bootstrap}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"username":"{username}","is_admin":{is_admin}}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "bootstrap 建号 {username} 应 201"
+    );
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["token"]
+        .as_str()
+        .expect("建号响应应含 token")
+        .to_string()
+}
+
+/// [`create_user_via_api`] 的普通用户形态（is_admin=false；原
+/// `create_user` 三副本 wire：`{"username","is_admin":false}`）。
+#[allow(dead_code)]
+pub(crate) async fn create_user(app: &axum::Router, bootstrap: &str, username: &str) -> String {
+    create_user_via_api(app, bootstrap, username, false).await
+}
+
+/// [`create_user_via_api`] 的无 `is_admin` 字段形态（wire 恒
+/// `{"username"}`——字段缺席走 `#[serde(default)]` 即 false，服务端
+/// 语义等价；沿 conflicts.rs 系副本的原字节形态，M93-T11 上移）。
+#[allow(dead_code)]
+pub(crate) async fn create_user_token(
+    app: &axum::Router,
+    bootstrap: &str,
+    username: &str,
+) -> String {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/users")
+                .header("authorization", format!("Bearer {bootstrap}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(r#"{{"username":"{username}"}}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "bootstrap 建号 {username} 应 201"
+    );
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["token"]
+        .as_str()
+        .expect("建号响应应含 token")
+        .to_string()
 }

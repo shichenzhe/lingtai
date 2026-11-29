@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{DataDir, authed_test_app};
+use common::{DataDir, authed_test_app, create_user_via_api};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -380,24 +380,6 @@ async fn bearer_get(app: &axum::Router, token: &str, uri: &str) -> axum::http::R
         .unwrap()
 }
 
-/// bootstrap 超管经 `POST /api/users` 建号拿 token（M15 生产链路）。
-async fn create_user_token(app: &axum::Router, username: &str) -> String {
-    let resp = bearer_json(
-        app,
-        "tok-m18-bootstrap",
-        "/api/users",
-        &format!(r#"{{"username":"{username}","is_admin":false}}"#),
-    )
-    .await;
-    assert_eq!(
-        resp.status(),
-        StatusCode::CREATED,
-        "bootstrap 建号 {username} 应 201"
-    );
-    let v = json_body(resp).await;
-    v["token"].as_str().expect("建号响应含 token").to_string()
-}
-
 /// 双用户 capture 隔离（M18 核心用例）：alice/bob 各持 token 对同一
 /// (machine, session_id) capture → transcripts 两行共存（owner 各归各，
 /// upsert 键含 owner——互不替换互不可合并）；alice 的 Rewrite 只软失效
@@ -408,8 +390,8 @@ async fn create_user_token(app: &axum::Router, username: &str) -> String {
 async fn capture_isolated_by_user_token() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), "tok-m18-bootstrap");
-    let alice = create_user_token(&app, "alice").await;
-    let bob = create_user_token(&app, "bob").await;
+    let alice = create_user_via_api(&app, "tok-m18-bootstrap", "alice", false).await;
+    let bob = create_user_via_api(&app, "tok-m18-bootstrap", "bob", false).await;
 
     let cap = |session_id: &str, content: &str| {
         format!(
@@ -1607,7 +1589,7 @@ async fn get_memory_asof_reader_gate() {
         })
         .await
         .unwrap();
-    let mallory = create_user_token(&app, "mallory").await;
+    let mallory = create_user_via_api(&app, "tok-m18-bootstrap", "mallory", false).await;
 
     // 现状锚：无 at 跨 scope → 403（既有门形态）
     let resp = app
@@ -4381,7 +4363,7 @@ async fn seed_m62_acl(lt: &Arc<Lingtai>) {
 #[tokio::test]
 async fn search_scope_multi_value_any_denied_403() {
     let dir = DataDir::new();
-    // bootstrap token 沿 create_user_token 内置常量（tok-m18-bootstrap）
+    // bootstrap token 沿下方 create_user_via_api 显式实参（tok-m18-bootstrap）
     let (app, lt) = authed_test_app(dir.path(), "tok-m18-bootstrap");
     seed_m62_acl(&lt).await;
     // carol：team:a / team:b 显式 reader（全授权态不依赖共享 scope 的
@@ -4390,7 +4372,7 @@ async fn search_scope_multi_value_any_denied_403() {
     for sc in ["team:a", "team:b"] {
         lt.store.set_acl(sc, "carol", Role::Reader).await.unwrap();
     }
-    let carol = create_user_token(&app, "carol").await;
+    let carol = create_user_via_api(&app, "tok-m18-bootstrap", "carol", false).await;
 
     // 全授权：两段 reader → 200，命中并集 2
     let resp = bearer_get(

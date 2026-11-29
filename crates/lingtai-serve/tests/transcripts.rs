@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::DataDir;
+use common::{DataDir, create_user_token};
 
 use std::path::Path;
 use std::sync::Arc;
@@ -71,35 +71,6 @@ async fn upsert_owner(
         .unwrap();
     std::thread::sleep(Duration::from_millis(3));
     row
-}
-
-/// 经 bootstrap 超管建号取 token（M15 生产链路，l0.rs 同款）。
-async fn create_user_token(app: &axum::Router, bootstrap: &str, username: &str) -> String {
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/users")
-                .header("authorization", format!("Bearer {bootstrap}"))
-                .header("content-type", "application/json")
-                .body(Body::from(format!(r#"{{"username":"{username}"}}"#)))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        StatusCode::CREATED,
-        "bootstrap 建号 {username} 应 201"
-    );
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["token"]
-        .as_str()
-        .unwrap()
-        .to_string()
 }
 
 async fn get(

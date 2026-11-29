@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{DataDir, authed_test_app};
+use common::{DataDir, authed_test_app, create_user_via_api};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -53,22 +53,6 @@ async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
         .await
         .unwrap();
     serde_json::from_slice(&bytes).unwrap()
-}
-
-async fn create_user_via_api(app: &axum::Router, username: &str, is_admin: bool) -> String {
-    let resp = bearer(
-        app,
-        BOOTSTRAP,
-        "POST",
-        "/api/users",
-        &format!(r#"{{"username":"{username}","is_admin":{is_admin}}}"#),
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    json_body(resp).await["token"]
-        .as_str()
-        .expect("建号响应应含 token")
-        .to_string()
 }
 
 /// CRUD 全链：创建（secret 一次性可见）→ 列表脱敏 → 部分更新 → 删除
@@ -230,7 +214,7 @@ async fn webhook_validation_rejects_bad_inputs() {
 async fn webhook_management_gate_blocks_non_admin() {
     let dir = DataDir::new();
     let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let pleb = create_user_via_api(&app, "m64pleb", false).await;
+    let pleb = create_user_via_api(&app, BOOTSTRAP, "m64pleb", false).await;
 
     for (method, uri, body) in [
         ("GET", "/api/webhooks", ""),
@@ -532,7 +516,7 @@ async fn replay_rejects_unknown_after_disabled_sub_and_non_admin() {
     );
 
     // 门：多用户形态普通用户 403（users 族同门，先于 404/409）
-    let pleb = create_user_via_api(&app, "m72pleb", false).await;
+    let pleb = create_user_via_api(&app, BOOTSTRAP, "m72pleb", false).await;
     let resp = bearer(
         &app,
         &pleb,

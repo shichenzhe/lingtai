@@ -20,7 +20,7 @@
 
 mod common;
 
-use common::DataDir;
+use common::{DataDir, create_user};
 
 use std::path::Path;
 use std::sync::Arc;
@@ -156,27 +156,6 @@ async fn text_body(resp: axum::http::Response<Body>) -> String {
         .await
         .unwrap();
     String::from_utf8(bytes.to_vec()).expect("响应体应为 UTF-8")
-}
-
-/// 建一个 users 表普通用户（超管 POST /api/users——生产同一条链路），
-/// 返回其静态 token（旧通道直连用；JWT 臂作 authorize cookie）。
-async fn create_user(app: &axum::Router, username: &str) -> String {
-    let resp = req(
-        app,
-        "POST",
-        "/api/users",
-        &[
-            ("authorization".to_string(), format!("Bearer {ADMIN_TOKEN}")),
-            ("content-type".to_string(), "application/json".to_string()),
-        ],
-        &format!(r#"{{"username":"{username}","is_admin":false}}"#),
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::CREATED, "建号应 201");
-    json_body(resp).await["token"]
-        .as_str()
-        .expect("建号响应应含 token")
-        .to_string()
 }
 
 /// 完整授权链拿普通用户 JWT（register → approve〔cookie = 用户静态
@@ -439,7 +418,7 @@ fn transcript_owner(data_dir: &Path, machine: &str, session_id: &str) -> Option<
 #[tokio::test]
 async fn normal_jwt_identity_flows_to_tools() {
     let fxt = authed_fixture("default");
-    let bob_token = create_user(&fxt.app, "bob").await;
+    let bob_token = create_user(&fxt.app, ADMIN_TOKEN, "bob").await;
     let jwt = user_jwt(&fxt.app, &bob_token).await;
     seed_via_mcp(&fxt.app, "personal:bob").await;
     seed_via_mcp(&fxt.app, "personal:carol").await;
@@ -462,7 +441,7 @@ async fn normal_jwt_identity_flows_to_tools() {
 #[tokio::test]
 async fn old_channel_normal_token_clamped() {
     let fxt = authed_fixture("default");
-    let bob_token = create_user(&fxt.app, "bob").await;
+    let bob_token = create_user(&fxt.app, ADMIN_TOKEN, "bob").await;
     seed_via_mcp(&fxt.app, "personal:bob").await;
     seed_via_mcp(&fxt.app, "personal:carol").await;
     let auth = format!("Bearer {bob_token}");
@@ -585,7 +564,7 @@ async fn no_auth_router_free() {
 #[tokio::test]
 async fn capture_owner_forced_e2e() {
     let fxt = authed_fixture("alice");
-    let bob_token = create_user(&fxt.app, "bob").await;
+    let bob_token = create_user(&fxt.app, ADMIN_TOKEN, "bob").await;
 
     // bob（非超管）：owner 强制 bob（配置 alice + payload 外来 owner 双双
     // 被覆盖/忽略）
@@ -650,7 +629,7 @@ async fn capture_owner_forced_e2e() {
 #[tokio::test]
 async fn normal_user_mem_edit_own_row_proposes() {
     let fxt = authed_fixture("default");
-    let bob_token = create_user(&fxt.app, "bob").await;
+    let bob_token = create_user(&fxt.app, ADMIN_TOKEN, "bob").await;
     let jwt = user_jwt(&fxt.app, &bob_token).await;
 
     // 超管播种 personal:bob 目标行（显式 scope——自由臂放行原值）

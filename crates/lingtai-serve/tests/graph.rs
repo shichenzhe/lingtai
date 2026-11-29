@@ -18,7 +18,7 @@
 
 mod common;
 
-use common::DataDir;
+use common::{DataDir, create_user};
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -118,29 +118,6 @@ async fn body_string(resp: axum::http::Response<Body>) -> String {
 
 async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
     serde_json::from_str(&body_string(resp).await).unwrap()
-}
-
-/// 以 bootstrap 超管经 `POST /api/users` 建号取 token（生产链路，
-/// acl_matrix 同款）。
-async fn create_user(app: &axum::Router, username: &str) -> String {
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/users")
-                .header("authorization", format!("Bearer {BOOTSTRAP}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(format!(
-                    r#"{{"username":"{username}","is_admin":false}}"#
-                )))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED, "bootstrap 建号应 201");
-    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
-    v["token"].as_str().expect("建号响应含 token").to_string()
 }
 
 /// 响应节点按 id 索引（断言用）。
@@ -313,7 +290,7 @@ async fn graph_api_seed_missing_404() {
 async fn graph_api_acl_denied_and_row_level_fail_closed() {
     let dir = DataDir::new();
     let (app, lt) = common::authed_test_app(dir.path(), BOOTSTRAP);
-    let bob = create_user(&app, "bob").await;
+    let bob = create_user(&app, BOOTSTRAP, "bob").await;
     let root = {
         // bootstrap 本身即超管 token（身份表入参）
         let resp = get_bearer(&app, "/api/users", BOOTSTRAP).await;

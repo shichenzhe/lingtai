@@ -29,7 +29,7 @@ use lingtai_serve::l0::GenState;
 use lingtai_serve::{AppState, ServeConfig, build_router, run};
 use tower::ServiceExt;
 
-use common::{DataDir, authed_test_app};
+use common::{DataDir, authed_test_app, create_user_token};
 
 /// bootstrap 超管 token（[server] auth_token 的等价入参）。
 const BOOTSTRAP: &str = "tok-m56-t4-bootstrap";
@@ -51,36 +51,6 @@ fn noauth_router(lt: &Arc<Lingtai>) -> axum::Router {
         },
     };
     build_router(state)
-}
-
-/// 经 bootstrap 超管建号取 token（users.rs 生产链路同款：POST /api/users
-/// → 201 + token 一次性返回）。
-async fn create_user_token(app: &axum::Router, username: &str) -> String {
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/users")
-                .header("authorization", format!("Bearer {BOOTSTRAP}"))
-                .header("content-type", "application/json")
-                .body(Body::from(format!(r#"{{"username":"{username}"}}"#)))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        StatusCode::CREATED,
-        "bootstrap 建号 {username} 应 201"
-    );
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["token"]
-        .as_str()
-        .unwrap()
-        .to_string()
 }
 
 /// 任意 method + 可选 Bearer + body 的请求，返回 (status, headers, body)。
@@ -175,8 +145,8 @@ async fn seed_transcript(lt: &Lingtai, owner: &str, session_id: &str, content: &
 async fn export_jsonl_kinds_fields_and_headers() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let _u1 = create_user_token(&app, "u1").await;
-    let _u2 = create_user_token(&app, "u2").await;
+    let _u1 = create_user_token(&app, BOOTSTRAP, "u1").await;
+    let _u2 = create_user_token(&app, BOOTSTRAP, "u2").await;
 
     // u1：personal:u1 全 status 四行 + 三段子 scope 一行（判主子树）
     let id_active = seed_mem(
@@ -288,7 +258,7 @@ async fn export_jsonl_kinds_fields_and_headers() {
 async fn export_md_frontmatter_and_content() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let u1 = create_user_token(&app, "u1").await;
+    let u1 = create_user_token(&app, BOOTSTRAP, "u1").await;
 
     let _a = seed_mem(
         &lt,
@@ -342,8 +312,8 @@ async fn export_md_frontmatter_and_content() {
 async fn export_permission_matrix_and_validation() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let u1 = create_user_token(&app, "u1").await;
-    let u2 = create_user_token(&app, "u2").await;
+    let u1 = create_user_token(&app, BOOTSTRAP, "u1").await;
+    let u2 = create_user_token(&app, BOOTSTRAP, "u2").await;
     let _ = seed_mem(&lt, "personal:u1", "矩阵用记忆", MemoryStatus::Active).await;
 
     // 本人 ✓（正向臂在 md 测试覆盖，这里补 jsonl）
@@ -359,7 +329,7 @@ async fn export_permission_matrix_and_validation() {
     // 信任态 200）。
     let dir2 = DataDir::new();
     let (app2, _lt2) = authed_test_app(dir2.path(), BOOTSTRAP);
-    let _occupant = create_user_token(&app2, "occupant").await;
+    let _occupant = create_user_token(&app2, BOOTSTRAP, "occupant").await;
     let (s_ghost, _, ghost_bytes) =
         raw_req(&app2, "GET", "/api/users/u1/export", Some(BOOTSTRAP), "").await;
     assert_eq!(s_ghost, StatusCode::NOT_FOUND, "多用户形态用户不存在应 404");
@@ -567,8 +537,8 @@ async fn purge_noauth_ghost_idempotent_zero_counts() {
 async fn purge_admin_gate_and_404_and_noauth_trusted() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let u1 = create_user_token(&app, "u1").await;
-    let _u2 = create_user_token(&app, "u2").await;
+    let u1 = create_user_token(&app, BOOTSTRAP, "u1").await;
+    let _u2 = create_user_token(&app, BOOTSTRAP, "u2").await;
     let _ = seed_mem(&lt, "personal:u1", "门测记忆", MemoryStatus::Active).await;
 
     // 普通用户 purge 自己 → 403
@@ -666,8 +636,8 @@ async fn purge_admin_gate_and_404_and_noauth_trusted() {
 async fn purge_memories_tier_counts_index_probe_and_feedback_invariant() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let u1 = create_user_token(&app, "u1").await;
-    let _u2 = create_user_token(&app, "u2").await;
+    let u1 = create_user_token(&app, BOOTSTRAP, "u1").await;
+    let _u2 = create_user_token(&app, BOOTSTRAP, "u2").await;
 
     // u1 personal ×3（两条 active 带独有关键词供索引探针）+ 共享 + 他人
     let _a = seed_mem(
@@ -875,8 +845,8 @@ async fn purge_memories_tier_counts_index_probe_and_feedback_invariant() {
 async fn purge_full_tier_transcripts_and_handoffs() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let u1 = create_user_token(&app, "u1").await;
-    let _u2 = create_user_token(&app, "u2").await;
+    let u1 = create_user_token(&app, BOOTSTRAP, "u1").await;
+    let _u2 = create_user_token(&app, BOOTSTRAP, "u2").await;
 
     let _m = seed_mem(&lt, "personal:u1", "full 档记忆", MemoryStatus::Active).await;
     let _t1 = seed_transcript(&lt, "u1", "s-u1", "u1 会话").await;

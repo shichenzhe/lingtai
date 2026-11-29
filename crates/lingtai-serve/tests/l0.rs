@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::DataDir;
+use common::{DataDir, create_user_token};
 
 use std::path::Path;
 use std::sync::Arc;
@@ -90,35 +90,6 @@ async fn upsert_owner(lt: &Lingtai, owner: &str, machine: &str, session: &str, c
     // at 由存储层生成：间隔 3ms 保证 at 降序的确定性（纳秒/微秒精度下
     // 连续写入可能同拍）
     std::thread::sleep(Duration::from_millis(3));
-}
-
-/// 经 bootstrap 超管建号取 token（M15 生产链路，l0_requires_auth 同款）。
-async fn create_user_token(app: &axum::Router, bootstrap: &str, username: &str) -> String {
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/users")
-                .header("authorization", format!("Bearer {bootstrap}"))
-                .header("content-type", "application/json")
-                .body(Body::from(format!(r#"{{"username":"{username}"}}"#)))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        StatusCode::CREATED,
-        "bootstrap 建号 {username} 应 201"
-    );
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["token"]
-        .as_str()
-        .unwrap()
-        .to_string()
 }
 
 async fn get_l0(app: &axum::Router, bearer: Option<&str>) -> (StatusCode, serde_json::Value) {

@@ -11,14 +11,14 @@
 
 mod common;
 
-use common::DataDir;
+use common::{DataDir, create_user};
 
 use std::path::Path;
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::{StatusCode, header};
+use axum::http::StatusCode;
 use lingtai_core::Lingtai;
 use lingtai_core::backend::NewEdge;
 use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
@@ -122,29 +122,6 @@ async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
         .await
         .unwrap();
     serde_json::from_slice(&bytes).unwrap()
-}
-
-/// 以 bootstrap 超管经 `POST /api/users` 建号取 token（生产链路，
-/// tests/graph.rs 同款）。
-async fn create_user(app: &axum::Router, username: &str) -> String {
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/users")
-                .header("authorization", format!("Bearer {BOOTSTRAP}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(format!(
-                    r#"{{"username":"{username}","is_admin":false}}"#
-                )))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED, "bootstrap 建号应 201");
-    let v = json_body(resp).await;
-    v["token"].as_str().expect("建号响应含 token").to_string()
 }
 
 // ---- ①正常邻域 + degree 无向计数 + 空态单节点 ----
@@ -312,7 +289,7 @@ async fn entity_graph_api_acl_denied_and_positive_explicit_scope() {
     let dir = DataDir::new();
     // common 夹具的多用户 router（bootstrap 超管；graph.rs ④同款）
     let (app, lt) = common::authed_test_app(dir.path(), BOOTSTRAP);
-    let alice = create_user(&app, "t9-alice").await;
+    let alice = create_user(&app, BOOTSTRAP, "t9-alice").await;
 
     // alice 的 token 查 bob 的 personal scope → denied 403（graph_view
     // guard 同款；无鉴权面回退 personal:default 不受影响——①已覆盖）

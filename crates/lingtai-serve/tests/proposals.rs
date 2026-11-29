@@ -9,7 +9,7 @@
 
 mod common;
 
-use common::{DataDir, authed_test_app};
+use common::{DataDir, authed_test_app, create_user};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -68,26 +68,6 @@ async fn body_string(resp: axum::http::Response<Body>) -> String {
         .await
         .unwrap();
     String::from_utf8(bytes.to_vec()).unwrap()
-}
-
-/// bootstrap 超管经 `POST /api/users` 建号拿 token（tests/users.rs:101 同款
-/// 生产链路，token 服务端生成一次性可见）。
-async fn create_user_via_api(app: &axum::Router, username: &str) -> String {
-    let resp = bearer(
-        app,
-        BOOTSTRAP,
-        "POST",
-        "/api/users",
-        &format!(r#"{{"username":"{username}","is_admin":false}}"#),
-    )
-    .await;
-    assert_eq!(
-        resp.status(),
-        StatusCode::CREATED,
-        "bootstrap 建号 {username} 应 201"
-    );
-    let v = json_body(resp).await;
-    v["token"].as_str().expect("建号响应应含 token").to_string()
 }
 
 /// 建 semantic **active** 目标记忆（bootstrap REST 链路；scope 缺省落
@@ -439,7 +419,7 @@ async fn proposal_endpoints_require_writer_on_target_scope() {
     let t = make_target(&app, "越权提案被拒的目标记忆，长度足够通过校验").await;
 
     // tests/users.rs:101 建号链路拿普通用户 token
-    let bob = create_user_via_api(&app, "bob").await;
+    let bob = create_user(&app, BOOTSTRAP, "bob").await;
     // tests/acl.rs 既有 ACL 夹具形态：超管 PUT /api/acl/{scope} 把目标
     // scope 对 bob 限 reader（显式行 > 默认——Writer 判负）
     let resp = bearer(

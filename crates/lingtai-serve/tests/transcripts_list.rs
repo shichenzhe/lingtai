@@ -14,7 +14,7 @@
 
 mod common;
 
-use common::DataDir;
+use common::{DataDir, create_user_token};
 
 use std::sync::Arc;
 
@@ -91,36 +91,6 @@ async fn seed_bulk(lt: &Lingtai, session: &str) {
         })
         .await
         .unwrap();
-}
-
-/// 经 bootstrap 超管建号取 token（M15 生产链路，users.rs 建号链路同款：
-/// POST /api/users → 201 + token 一次性返回）。
-async fn create_user_token(app: &axum::Router, username: &str) -> String {
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/users")
-                .header("authorization", format!("Bearer {BOOTSTRAP}"))
-                .header("content-type", "application/json")
-                .body(Body::from(format!(r#"{{"username":"{username}"}}"#)))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        StatusCode::CREATED,
-        "bootstrap 建号 {username} 应 201"
-    );
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["token"]
-        .as_str()
-        .unwrap()
-        .to_string()
 }
 
 async fn get(
@@ -388,7 +358,7 @@ async fn q_substring_case_insensitive_and_percent_literal() {
 async fn normal_user_owner_hard_gate_ignores_param() {
     let data = DataDir::new();
     let (app, lt) = common::authed_test_app(data.path(), BOOTSTRAP);
-    let bob_tok = create_user_token(&app, "bob").await;
+    let bob_tok = create_user_token(&app, BOOTSTRAP, "bob").await;
     let rb = seed_at(
         &lt,
         "bob",
