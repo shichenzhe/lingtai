@@ -6,6 +6,8 @@
 
 ## 1. 形态速览
 
+![部署三形态](images/deployment-topologies.svg)
+
 | | A——单机 | B——团队服务器 | C——集群 | D——远程 MCP |
 |---|---|---|---|---|
 | 适用 | 一台机器、本机 agent | 一个团队共用一台服务器 | B 需要读/并发扩容 | 信任边界外的 agent 须直连 `/mcp` |
@@ -23,7 +25,7 @@ A 与 B 是基础形态（§2、§3）；C 与 D 在其上扩容或外露（§7�
 
 该形态须知的两个行为：
 
-- **无鉴权启动警告**：未配置 `auth_token` **且** bind 非回环（缺省 `0.0.0.0:8420` 即命中）时，启动打一行 warn 指路 `[server] auth_token`——「内网信任期」定位的显性化：无鉴权亮全网卡就该有提示。配置鉴权（token 或 LDAP 块）或改回环监听即静默；已鉴权形态恒不警（§5.2）。
+- **无鉴权启动警告**：未配置 `auth_token` **且** bind 非回环（缺省 `0.0.0.0:8420` 即命中）时，启动打一行 warn 指路 `[server] auth_token`。这是「内网信任期」定位的显性化：无鉴权亮全网卡就该有提示。配置鉴权（token 或 LDAP 块）或改回环监听即静默；已鉴权形态恒不警（§5.2）。
 - **单写者**：SQLite 形态由 tantivy 文件锁串行化——一个 `data_dir` 一个 serve 进程（PG 侧对应物见 §3.3）。
 
 ## 3. 形态 B——团队服务器（PostgreSQL 三件套）
@@ -56,9 +58,9 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 
 ### 3.3 启动——迁移与单写者守卫
 
-`lingtai serve` 连接、自动跑 schema 迁移（§4.3），然后取 PG session advisory lock。**同一 PG 库只跑一个 serve 实例**：connect 成功 = 已取 session advisory lock（专用守卫连接长持）；同库第二个抢锁实例 fail-fast 明确报错——机器级互斥强制（集群角色拆分将语义自「一库一 serve」降位为「一库一调度器持有者」：`role=api` 副本走无守卫连接、可与持锁者并存——§7.1；守卫恒占 `max_pool` 1 条）。
+`lingtai serve` 连接、自动执行 schema 迁移（§4.3），然后取 PG session advisory lock。**同一 PG 库只跑一个 serve 实例**：connect 成功 = 已取 session advisory lock（专用守卫连接长持）；同库第二个抢锁实例 fail-fast 明确报错——机器级互斥强制。集群角色下互斥语义为**「一库一调度器持有者」**：`role=api` 副本走无守卫连接，可与持锁者并存（§7.1）；守卫恒占 `max_pool` 1 条。
 
-**周期探活**：serve 启动 spawn 周期任务（缺省 30s，`[storage.postgres] guard_probe_secs` 可配，0 = 关闭）经守卫连接自检 `pg_locks` 锁持有（既探活又验锁在，探针 10s 超时封顶），失联/失锁/超时 → `error!` + `exit(1)` fail-closed（宁可停服不可双写）；成功静默零日志。部署注记：勿对 lingtai 角色开 `idle_session_timeout`（静默掐守卫 = split-brain 窗口）。SQLite 形态零触碰（tantivy 文件锁，§2）。
+**周期探活**：serve 启动时拉起一个周期任务（缺省 30s，`[storage.postgres] guard_probe_secs` 可配，0 = 关闭），经守卫连接自检 `pg_locks` 中的锁持有——既探活又验锁在，探针 10s 超时封顶。失联/失锁/超时 → `error!` + `exit(1)` fail-closed，宁可停服不可双写；成功则静默零日志。部署注记：勿对 lingtai 角色开 `idle_session_timeout`——静默掐掉守卫等于打开 split-brain 窗口。SQLite 形态不受影响（tantivy 文件锁，§2）。
 
 用 `lingtai doctor` 经服务器地址验证（§5.6）。
 
@@ -83,11 +85,11 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 ### 3.6 鉴权——token 账号，或 LDAP 自助
 
 - **token 账号**（bootstrap 形态）：管理员建号发 token。token 多枚并存——一机一枚，`/users` 页可单枚吊销。login 可选 TTL——REST body 键 `expires_in_secs` / CLI `lingtai login --ttl-secs`——签短寿命 token（服务端钳 60 秒..365 天；缺省 = 永久，零漂移）。见 [configuration.md](configuration.zh-CN.md) §1a。
-- **企业 LDAP/AD**：服务端配置加 `[auth.ldap]` 段（键表与启动校验六条见 [configuration.md](configuration.zh-CN.md) §1a；直绑 `dn_template` 或服务账号搜索——目录允许哪种形态问目录管理员），账号流随之倒转——成员**自助接入**：每台机器 `lingtai login`（用户名+密码 → JIT 建号，恒非超管，token 落本机 `[client] auth_token`），替代管理员「建号 → 发 token」的逐人循环。超管只能由既有超管在 `/users` 页授予（PATCH is_admin）——LDAP 登录路径本身不提供任何提权。禁用账号（登录 403）与吊销即时生效。
+- **企业 LDAP/AD**：服务端配置加 `[auth.ldap]` 段（键表与启动校验六条见 [configuration.md](configuration.zh-CN.md) §1a；直绑 `dn_template` 或服务账号搜索——目录允许哪种形态问目录管理员）。配置后账号流倒转，成员**自助接入**：每台机器运行 `lingtai login`（用户名+密码 → JIT 建号，恒非超管，token 落本机 `[client] auth_token`），替代管理员「建号 → 发 token」的逐人循环。超管只能由既有超管在 `/users` 页授予（PATCH is_admin）——LDAP 登录路径本身不提供任何提权。禁用账号（登录 403）与吊销即时生效。
 
 ### 3.7 多团队 runbook（按序）
 
-建号 → 成员持本人 token 走 local 网关 → 开门禁（`[governance] require_approval`）→ 落 ACL → project-team 映射。
+建号 → 成员持本人 token 走 local 网关 → 开门禁（`[governance] require_approval`）→ 配置 ACL → project-team 映射。
 
 ## 4. 备份、灾备与 schema 迁移
 
@@ -114,7 +116,7 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 
 ### 5.1 URL 里的 `?token=`——按杠杆排序的缓解
 
-在任意页面带 `?token=<t>` 命中一次换取 cookie 是浏览器登录的官方姿势，而 query string 的旅程远不止地址栏——**服务端 access log**（反向代理缺省 `combined` 格式完整记录请求行）与**浏览器历史/书签**都会留存明文 token；换发后的 redirect 剥参只救地址栏，救不了日志。缓解：
+在任意页面带 `?token=<t>` 命中一次换取 cookie，是浏览器登录的官方方式。但 query string 的旅程远不止地址栏：**服务端 access log**（反向代理缺省 `combined` 格式完整记录请求行）与**浏览器历史/书签**都会留存明文 token。换发后的 redirect 剥参只救地址栏，救不了日志。缓解：
 
 1. **日志不落 query string**：随仓 `environments/cluster/nginx.conf` 显式声明 `log_format`，以 `$uri`（归一化路径）替代 `$request`（完整请求行）——token 参数不进 access log（样例受静态测试锁定）。自管反代照抄同款配方——log_format 中不得出现 `$request`/`$args`。
 2. **凭证不走 URL**：配置 `[auth.ldap]` 后人类走 `/login` 表单或 CLI `lingtai login`（密码在 POST body / 隐藏读，永不进 URL）；`?token=` 留给程序化/书签用法。
@@ -134,7 +136,7 @@ TLS 终结在反代的部署设 `[server] cookie_secure = true`——登录 cook
 
 ### 5.5 静态加密（边界落在部署层）
 
-自托管同类（开源 mem0/Zep）同样不内置应用层列加密——安全边界下放部署层（磁盘/卷加密），云 KMS 属托管 SaaS 形态。对灵台停在部署层的结构性理由：**检索语料即秘密**——transcripts/memory 正文恰是 BM25 与向量索引必须直视的内容，加密列无法参与任一索引（应用层列加密在灵台适用面近乎空集；凭证已 sha256 哈希不落明文）。SQLCipher 形态的整库加密又只覆盖 SQLite、无 PG 等价物，破双后端等价铁则。配方：宿主开全盘/卷加密（FileVault/LUKS/云卷加密按环境取）+ 收紧 `data_dir` 文件系统权限；传输面 TLS 仍归反向代理（§7.1）。
+自托管同类（开源 mem0/Zep）同样不内置应用层列加密——安全边界下放部署层（磁盘/卷加密），云 KMS 属托管 SaaS 形态。灵台停在部署层的结构性理由：**检索语料即秘密**。transcripts/memory 正文恰是 BM25 与向量索引必须直视的内容，加密列无法参与任一索引——应用层列加密在灵台适用面近乎空集；凭证已 sha256 哈希，不落明文。SQLCipher 形态的整库加密又只覆盖 SQLite、无 PG 等价物，破双后端等价铁则。配方：宿主开全盘/卷加密（FileVault/LUKS/云卷加密按环境取）+ 收紧 `data_dir` 文件系统权限；传输面 TLS 仍归反向代理（§7.1）。
 
 ### 5.6 doctor
 
@@ -144,7 +146,7 @@ TLS 终结在反代的部署设 `[server] cookie_secure = true`——登录 cook
 
 ### 6.1 export——Markdown 逃生舱
 
-`lingtai export` 按 scope/status 导出记忆层。`--with-transcripts` opt-in 追加 T0 原文——`--transcript-max-chars` 缺省 24000 沿 dream 24k 口径、0 不截断，截断行标 `truncated`/`chars_total` 不静默。`--owner <u>` 过滤为该用户的 `personal:<u>` 全 status 记忆 + owner=u transcripts——与 REST 导出端点同款投影 DAO；本地直读 = 文件系统权限即授权。UI 侧 `/ui/export` 页 + `/ui/export/download` 单文件下载（逐条口径与 CLI 同源复用）。
+`lingtai export` 按 scope/status 导出记忆层。`--with-transcripts` 选择追加 T0 原文：`--transcript-max-chars` 缺省 24000（沿 dream 24k 惯例），0 表示不截断；截断行标 `truncated`/`chars_total`，不静默截断。`--owner <u>` 把导出过滤为该用户的 `personal:<u>` 全 status 记忆 + owner=u transcripts——与 REST 导出端点同款投影 DAO；本地直读的授权就是文件系统权限。UI 侧 `/ui/export` 页 + `/ui/export/download` 单文件下载（逐条语义与 CLI 同源复用）。
 
 ### 6.2 残留清理
 
@@ -158,13 +160,13 @@ per-user 面 = `GET /api/users/{u}/export`（超管或本人；jsonl|md）+ `POS
 2. **后 purge**：`memories` 档 = `personal:<u>` 子树（记忆 + 版本链 + 向量 + 触碰边 + personal 实体图谱）；`full` 档加 transcripts（owner=u）+ handoffs（from/to）。共享 project/team 资产按设计不删；events 审计流匿名化、恒不删。幂等——重跑答全 0 计数 + 再落一条 tombstone。
 3. **离职终态** = purge **再** 既有 `DELETE /api/users/{u}`（DELETE 级联 user_tokens/scope_acl；只 purge 不删号 = 账号行保留的「重置」语义）。
 4. **tombstone 查证**：每次 purge 在同事务落一条 `user.purged` 事件行（actor = 操作超管；payload = scope + 十键 counts + `username_purged` = `human:purged:<sha8>`）——合规用的处理记录；双后端查 events 表即得，如 `sqlite3 data/lingtai.db "select at, actor, payload from events where kind='user.purged'"`（PG：events 表同谓词）。
-5. **索引补偿指引**：DB 提交是事实源。serve 日志出现 purge 索引清理 warn（tantivy）时，用原命中关键词做 search 探针——残留文档由下次 serve 重启清除（启动时按 memories 表全量重建 tantivy 索引）；pg_search 部署无须动作（BM25 行内联表行、随 DELETE 同死）。AGE/Neo4j 图引擎部署形态下，purge 对 `memory_edges`/entities 的原生 DELETE 不经过边镜像写钩子，镜像侧行可能残留：REST 面自愈（节点元数据从 memories/entities 表侧实时装配、端点剔除源行已缺席的行），但 DB 级镜像残留须重建——现成补偿口是 `rebuild_graph`，AGE 与 Neo4j 均在 serve 启动时全量执行（重启即把镜像收敛回邻接表事实源）。
+5. **索引补偿指引**：DB 提交是事实源。serve 日志出现 purge 索引清理 warn（tantivy）时，用原命中关键词做 search 探针——残留文档由下次 serve 重启清除（启动时按 memories 表全量重建 tantivy 索引）；pg_search 部署无须动作（BM25 行内联表行、随 DELETE 同死）。AGE/Neo4j 图引擎形态下另有一条：purge 对 `memory_edges`/entities 的原生 DELETE 不经过边镜像写钩子，镜像侧行可能残留。REST 面自愈（节点元数据从 memories/entities 表实时装配，端点剔除源行已缺席的行）；DB 级镜像残留须重建——现成补偿口是 `rebuild_graph`，AGE 与 Neo4j 均在 serve 启动时全量执行，重启即把镜像收敛回邻接表事实源。
 
 ## 7. 扩容与外露形态
 
 ### 7.1 形态 C——集群（角色拆分；读/并发扩容）
 
-「无状态 api 副本 × N + 单例 worker」范式（业界同构：GitLab web+Sidekiq / Mastodon / Django+Celery），落在形态 B 的 PG 三件套之上——共享 PG 恒为唯一事实源，后台调度任务收口到唯一 worker。角色键 `[server] role`（`all` / `api` / `worker`，缺省 `all`；`LINGTAI_ROLE` env 按容器覆盖 toml——env > toml，同镜像同配置的唯一分叉点；未知值启动明确报错）：
+「无状态 api 副本 × N + 单例 worker」范式（业界同构：GitLab web+Sidekiq / Mastodon / Django+Celery），落在形态 B 的 PG 三件套之上——共享 PG 恒为唯一事实源，后台调度任务统一由唯一 worker 承载。角色键 `[server] role`（`all` / `api` / `worker`，缺省 `all`；`LINGTAI_ROLE` env 按容器覆盖 toml——env > toml，同镜像同配置的唯一分叉点；未知值启动明确报错）：
 
 | role | HTTP 面（REST/MCP/UI/auth） | 守卫（advisory lock） | 后台调度器（dream / ingest / webhook 投递 / transcripts 保留 / backup） |
 |---|---|---|---|
@@ -172,7 +174,7 @@ per-user 面 = `GET /api/users/{u}/export`（超管或本人；jsonl|md）+ `POS
 | `api` | ✅ | ❌ 不取锁不占守卫连接 | ❌ 不 spawn |
 | `worker` | ✅ | ✅ 同 all | ✅ 同 all |
 
-`all` 与 `worker` 当前行为等价（双名 = 语义自文档——单机 vs 集群调度器持有者——并预留将来 worker 分化枚举空间）；worker 保留 HTTP 面（doctor 零改动可探任何角色；LB 只把 api 服务指进 upstream，worker 短暂接流亦无害——它本就是全功能实例）。守卫互斥随集群角色拆分自「一库一 serve」降位为**「一库一调度器持有者」**：`api` 走无守卫连接路径（不持锁不占守卫连接），可与持锁 worker 并存；同库第二个 `worker`/`all` 实例照旧 fail-fast（§3.3）。启动校验（fail-fast）：集群角色仅支持 PG（`api`/`worker` + `backend=sqlite` 启动拒绝——sqlite 文件多进程共享会锁竞争）；`api` + `bm25_backend="tantivy"` 启动拒绝、报错文案指路 pg_search——**tantivy 逃生舱（托管 PG 场景）无读扩容能力**（worker 用 tantivy 合法：单例本地索引 = 现行为）。
+`all` 与 `worker` 当前行为等价——双名是语义自文档（单机 vs 集群调度器持有者），并预留将来 worker 分化的枚举空间；worker 保留 HTTP 面（doctor 零改动可探任何角色；LB 只把 api 服务指进 upstream，worker 短暂接流亦无害——它本就是全功能实例）。守卫互斥在集群角色下的语义是**「一库一调度器持有者」**：`api` 走无守卫连接路径（不持锁、不占守卫连接），可与持锁 worker 并存；同库第二个 `worker`/`all` 实例照旧 fail-fast（§3.3）。启动校验（fail-fast）：集群角色仅支持 PG——`api`/`worker` + `backend=sqlite` 拒绝（sqlite 文件多进程共享会锁竞争）；`api` + `bm25_backend="tantivy"` 拒绝、报错文案指路 pg_search——**tantivy 逃生舱（托管 PG 场景）无读扩容能力**（worker 用 tantivy 合法：单例本地索引即现行为）。
 
 参考栈交付于 `environments/cluster/`（docker-compose，与测试容器环境同风格）：
 
@@ -205,9 +207,9 @@ MCP client 接入（Claude Code 直连形态）走 [architecture.md](architectur
 
 **超管授权 = 超管权限 client**（同意页对管理员身份带警示横幅）——最小权限实践：为 MCP 用途建专用普通账号则 client 权限受限，且其 /mcp 直连在工具层身份钳制下可用（scope 锁 `personal:<账号>`、capture owner 强制、行级门；[architecture.md](architecture.zh-CN.md) §5）——team/project 共享库作业仍走 local 网关 / REST（JWT 过 REST 完整 ACL 不受影响）。
 
-**refresh token**：token 端点第二 grant 分支 `refresh_token`（RFC 6749 §6；AS 元数据 `grant_types` 同时宣告 `authorization_code` 与 `refresh_token`）——授权码响应附带 `refresh_token`（服务端持久化，固定 30 天 TTL），刷新 rotate-on-use（旧删新发——防重放）并做 client 绑定校验。60 分钟 access token 到期后 MCP client 不再被迫重走浏览器授权流。
+**refresh token**：token 端点第二 grant 分支 `refresh_token`（RFC 6749 §6；AS 元数据 `grant_types` 同时宣告 `authorization_code` 与 `refresh_token`）。授权码响应附带 `refresh_token`（服务端持久化，固定 30 天 TTL）；刷新 rotate-on-use——旧删新发，防重放——并做 client 绑定校验。60 分钟 access token 到期后，MCP client 可用 refresh token 续期，不必重走浏览器授权流。
 
-反代注意：`issuer` 从请求 **Host** 头推导——反代须透传 Host（不支持 `X-Forwarded-Host`；v1 请按真实 Host 配置反代）。**匿名注册限流边界**：`POST /oauth/register` 开放无认证（RFC 7591），且内置限流中间件对匿名流量空转（无 token 即无键）——公网暴露形态须在反代配 `limit_req` 收口注册面（灵台定位内网信任期，程序性匿名限流递延）。
+反代注意：`issuer` 从请求 **Host** 头推导——反代须透传 Host（不支持 `X-Forwarded-Host`，现行版本按真实 Host 配置反代）。**匿名注册限流边界**：`POST /oauth/register` 开放无认证（RFC 7591），内置限流中间件对匿名流量不生效（无 token 即无键）——公网暴露形态须在反代配 `limit_req` 限制注册面（灵台定位内网信任期，未内置程序性匿名限流）。
 
 ## 8. Transcripts 保留运维
 
@@ -233,4 +235,4 @@ MCP client 接入（Claude Code 直连形态）走 [architecture.md](architectur
 - 内网 vLLM/Embedding/Reranker 实探（reranker 形状探测定 `format` 取值——tei/cohere 双形态在管，其余形状仍不进管线）；
 - 图引擎部署实探（AGE 扩展安装 + `graph_backend="age"`，或独立 Neo4j 实例 + `[storage.graph] graph_backend="neo4j"`——三实现同查询面）；
 - LOCOMO/LongMemEval 真基线实跑（转换命令链见 [testing.md](testing.zh-CN.md) eval 外部基准节）；
-- 多 Agent 采集实机矩阵（fixture 落地的 adapter 待真机验证——见 [integrations.md](integrations.zh-CN.md)）。
+- 多 Agent 采集实机矩阵（已具 fixture 的 adapter 待真机验证——见 [integrations.md](integrations.zh-CN.md)）。

@@ -356,11 +356,14 @@ The invariant: a mapped project's tier must not be more open than its team's (in
 - `expires_in_secs` (u64; 0/absent = permanent, clamped server-side to 60..31_536_000 without a 400) puts the expiry in `user_tokens.expires_at`, enforced at authentication as the same 401 as an unknown token;
 - error-code semantics, in pipeline order:
 
-- unconfigured `[auth.ldap]` → **404** (capability not exposed — even a malformed body gets 404);
-- missing username/password or a bad body → **422**;
-- username failing the whitelist/reserved-name check → **400** (before the LDAP call);
-- wrong credentials → **401**; LDAP upstream unreachable/timeout → **503** (generic body, details only in server logs);
-- account disabled → **403** (no auto-reenable — checked after LDAP verification succeeds).
+| Code | Trigger |
+|---|---|
+| 404 | `[auth.ldap]` unconfigured (capability not exposed — even a malformed body gets 404) |
+| 422 | missing username/password or a bad body |
+| 400 | username failing the whitelist/reserved-name check (before the LDAP call) |
+| 401 | wrong credentials |
+| 503 | LDAP upstream unreachable/timeout (generic body, details only in server logs) |
+| 403 | account disabled (no auto-reenable — checked after LDAP verification succeeds) |
 
 **OAuth AS group** — mounted only when `[auth.oauth]` is present **and** `[server] auth_token` is set (auth off + the section present fails startup: the authorization flow presupposes a login state). Absent = 404 for the whole group, zero drift:
 

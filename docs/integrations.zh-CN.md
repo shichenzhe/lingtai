@@ -27,7 +27,7 @@
 
 两种形态覆盖一切 MCP 客户端——按客户端配置形态任选：
 
-- **stdio 网关形态**：JSON 形客户端注册 `mcpServers.lingtai` 条目 / TOML 形客户端注册 `[mcp_servers.lingtai]` 段，启动命令为 `lingtai local`——每台机器的 stdio MCP 网关（缺省 `127.0.0.1:8421`），统一转发 serve。凭证由 `~/.lingtai/config.toml` / 环境变量读取，客户端配置里不落任何凭证。
+- **stdio 网关形态**：JSON 形客户端注册 `mcpServers.lingtai` 条目 / TOML 形客户端注册 `[mcp_servers.lingtai]` 段，启动命令为 `lingtai local`——每台机器的 stdio MCP 网关（缺省 `127.0.0.1:8421`），统一转发 serve。凭证由 `~/.lingtai/config.toml` / 环境变量读取，客户端配置里不含任何凭证。
 - **http 形态**：指向 serve 端点 `http://<host>:8420/mcp`（streamable-http MCP）。多用户模式普通用户直连 `/mcp` 在工具层身份钳制下可用——scope 锁 `personal:<sub>`、capture owner 强制、行级门；team/project 共享库作业的完整形态仍是持本人 token 的 local 网关（[architecture.zh-CN.md](architecture.zh-CN.md) §5）。
 
   可信边界外的 MCP 客户端，服务端可加开 OAuth 授权层（见 [deployment.zh-CN.md](deployment.zh-CN.md) 远程托管 MCP 形态）。边界：OAuth 浏览器流登录表单需 LDAP 模式——bootstrap-token-only 部署无表单，但授权 URL 追加 `&token=<bootstrap>` 可完成换发（记档于 [deployment.zh-CN.md](deployment.zh-CN.md)）。
@@ -77,7 +77,7 @@ Claude Code 是集成最深的客户端：提供**完整集成物**——MCP set
 
 并入项目 `CLAUDE.md` 的 Agent 使用规范（按文件现行内容）：
 
-- **会话启动检索**：直接 `mem_search` 全类型混合检索（type 路由经评测判负淘汰，不按 type 分轮；配置 reranker 时命中自动重排，episodic 与 semantic 同池参与）。需要过程细节/出处时 `mem_source` 顺指针下钻——semantic 的 `lt:e:` 条目到情景原件（可再下钻），episodic 的 `lt:t:` 条目到 transcript 原文。
+- **会话启动检索**：直接 `mem_search` 全类型混合检索，不按 type 分轮；配置 reranker 时命中自动重排，episodic 与 semantic 同池参与。需要过程细节/出处时用 `mem_source` 顺指针下钻：semantic 的 `lt:e:` 条目通向情景原件（可再下钻），episodic 的 `lt:t:` 条目通向 transcript 原文。
 - 涉及既往工作/偏好/教训的问题，先 `mem_search` 检索再回答。用户说「记住这条 / 以后都这样」时调 `mem_add`——type 按 episodic=单次事件、procedural=固定流程、semantic=已验证规律选择；未经两个独立场景验证不得标 semantic。
 - 发现既有记忆有误/过时，不要在其上堆积相矛盾的 `mem_add`——改为提案修正：
   - `mem_edit(id, ...)`：body/title/tags/confidence 至少一项；未传字段继承目标现值。
@@ -85,7 +85,7 @@ Claude Code 是集成最深的客户端：提供**完整集成物**——MCP set
   - 两者只创建 **pending 提案**——提案过门禁靠人审，人工批准前记忆不被改动（批准走既有审核面；deprecate 批准后记忆置 conflict——退出检索但可溯源）。提案进度用 `mem_get` 回查提案行，目标原件经 `mem_source` 顺 `lt:edit:` / `lt:deprecate:` 指针回溯。
 - 检索命中的记忆在任务中实际被采纳（用到/采信）或判定无用/有误时，随手调 `mem_feedback(memory_id, signal, query?)` 上报——`signal` 二元：`"adopted"`（命中被采纳）/ `"rejected"`（无用或不对）。判断即报、无需攒批，`query` 尽量带原查询（供检索质量分析）。
 - 新会话注入的【LingTai 记忆索引】只是目录，细节用 `mem_get` 深读。上下文压缩（/compact 或自动压缩）前会再次注入该索引——压缩后若发现线索丢失，以 `mem_search` 找回而非臆造。
-- 服务端不可达时（MCP 调用失败 / `lingtai doctor` FAIL）fallback 到共享记忆本地副本：先读 `<shared_cache_dir>/MEMORY.md` 总索引，按 scope 定位后读子目录 `MEMORY.md`，或直接 Grep 该树（frontmatter 的 scope/type/tags 均可作 grep 锚点）。副本为 `manifest.toml` 的 `generated_at` 时刻快照，引用时如实标注；离线期间写操作不可用（如实告知用户，不臆造写入成功）。
+- 服务端不可达时（MCP 调用失败 / `lingtai doctor` FAIL），回退到共享记忆本地副本：先读 `<shared_cache_dir>/MEMORY.md` 总索引，按 scope 定位后读子目录 `MEMORY.md`，或直接 Grep 该树（frontmatter 的 scope/type/tags 均可作 grep 锚点）。副本为 `manifest.toml` 的 `generated_at` 时刻快照，引用时如实标注；离线期间写操作不可用（如实告知用户，不臆造写入成功）。
 
 ### 3.4 skill 分发（`lingtai gen --target skill-md`）
 
@@ -153,7 +153,7 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 
 ### 6.4 docs 通道（本地文档）
 
-`lingtai ingest docs --path <目录>` 递归吃 `.md` + `.pdf`（pdf-extract 文本抽取，纯 Rust 零外部二进制；抽取失败文件级跳过——warn 不阻断整批）：
+`lingtai ingest docs --path <目录>` 递归摄取 `.md` + `.pdf`（pdf-extract 文本抽取，纯 Rust 零外部二进制；抽取失败文件级跳过——warn 不阻断整批）：
 
 - **一文件一独立段**：`session_key` = 相对路径（md 去扩展、pdf 保留 `.pdf` 扩展——同茎 `a.md`/`a.pdf` 不互覆，跨目录同名亦不互覆）；`ts` = mtime。
 - **md**：整文件一条消息。**pdf**：按字符边界分块 ≤20k 字符多段——多块时 `session_key` 带 `-pNNN` 块序后缀，块间不撞 transcripts upsert 键，长文档全量进库。
@@ -174,9 +174,9 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 
   - **serve 路**：服务端配置 `[llm.vision]`（base_url / model / api_key——OpenAI 兼容多模态端点）+ §6.4 的 `[ingest.roots]` docs 增量调度；描述缓存落 `<data_dir>/imgcache/`。
   - **CLI 路**：**客户端**配置 `~/.lingtai/config.toml` 同形 `[llm.vision]` 段，`lingtai ingest docs --path <目录>` 消费；缓存落 `~/.lingtai/imgcache/`。`lingtai config set` 未开此键通道——须手编 TOML（见 [configuration.zh-CN.md](configuration.zh-CN.md)）。
-  - **边界集**：仅识别内嵌**相对路径**引用 `![alt](rel)`——`http(s)://` 与绝对路径原样跳过；预处理 = 长边 >1568 等比缩 + JPEG q85（小图透传；GIF 取首帧）；缓存键 = **原图** sha256（图未变不再触发描述）；思考模型须配 `enable_thinking = false`。
+  - **边界集**：仅识别内嵌**相对路径**引用 `![alt](rel)`——`http(s)://` 与绝对路径原样跳过。预处理 = 长边 >1568 等比缩 + JPEG q85（小图透传；GIF 取首帧）。缓存键 = **原图** sha256，图未变不再触发描述。思考模型须配 `enable_thinking = false`。
   - **全链 fail-open**：读取/解码/VLM 失败保留原行并计数（CLI 摘要行仅非零时附 `图片描述 X/失败 Y`）——文件摄取永不阻断。
-  - **PDF 内嵌图递延**（内嵌图 + OCR 无成熟 Rust 件）——外部先转 markdown 再落 docs 根。
+  - **PDF 内嵌图暂不支持**（内嵌图 + OCR 无成熟 Rust 方案）——外部先转 markdown 再落 docs 根。
 
 ## 7. 他牌记忆/rules 导入（`lingtai import`）
 
@@ -200,7 +200,7 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 
 ### 7.2 source 键与幂等
 
-逐条经 `POST /api/memories/upsert-by-source` **直 active** 入库（watch 同族机器 source 语义——不走 REST save / mem_add 的 pending 通道；confidence 0.6），source 键 `import:<fmt>:<rel>#<n>`——每条唯一（`#<n>` = 文件内拆条序号，整文件条 `#0`；`rel` 相对 `--path` 根、分隔符统一 `/`）。
+逐条经 `POST /api/memories/upsert-by-source` **直 active** 入库（watch 同族机器 source 语义，不走 REST save / mem_add 的 pending 通道；confidence 0.6）。source 键 `import:<fmt>:<rel>#<n>` 每条唯一：`#<n>` 为文件内拆条序号（整文件条 `#0`），`rel` 为相对 `--path` 根的路径（分隔符统一 `/`）。
 
 - **幂等**：同根重跑——body 全同逐条计 `unchanged`（客户端内容比对守门零请求发出）、body 有变走服务端 update 分支（计 `updated`）；报告逐跑汇总 imported / updated / unchanged / skipped。
 - `import:` 前缀刻意非 `lt:` 指针——`memories_by_source_prefix("import:")` 即批量认领口（下线/清理面）。
@@ -211,7 +211,7 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 - (b) body 未变时 upsert 即 no-op——**只改已导入条目的 title/tags/scope/type 元数据，须先下线旧条目（source 前缀批量下线）再重导**。
 - (c) `extra_sources`（mirror 条目原 `sources`、agents-md 条目来源 ULID）**不上送**——冻结通道单 source 语义；溯源留驻源文件，往返溯源在文件侧保真。
 - (d) title/body/tags 过十条凭据 Redactor（他牌文件可能夹带 secret）。
-- (e) 换 `--path` 根即换 `rel` ⇒ 铸新键新条目——幂等以「同根重跑」为前提。
+- (e) 换 `--path` 根即换 `rel`，等于铸造新键新条目——幂等以同根重跑为前提。
 - **安全网**：版本链回滚 + source 前缀批量下线；配置了 governance `require_approval` 的写入仍按需拦。
 
 ## 8. 双向闭环

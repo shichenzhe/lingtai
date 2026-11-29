@@ -261,7 +261,7 @@ Delivery model:
 
 - A failed event retries with exponential backoff — next eligible time = now + min(base×2^(attempts-1), cap), persisted per event in kv so it survives restarts. After `max_attempts` rounds the event is skipped with an observable `webhook.skipped` event.
 - Each skip increments a per-subscription consecutive-skip counter (reset by any successful delivery); reaching `disable_after_skips` sets the subscription `enabled=false` and appends a `webhook.disabled` audit event (payload: webhook_id/url/consecutive_skips/threshold). Re-enabling via `PATCH enabled=true` restarts the count from zero.
-- Backoff and dead-letter disable are on by default (safe defaults, Stripe/GitHub convention); configs written before these keys existed keep working via serde defaults with the upgraded retry rhythm.
+- Backoff and dead-letter disable are on by default (safe defaults, Stripe/GitHub convention); configs that do not set these keys keep working via serde defaults.
 
 ## 11. Transcripts retention ([transcripts])
 
@@ -296,7 +296,7 @@ These shape hybrid ranking only — retrieval works fully without any LLM (pure 
 | `search.rerank_context` | `plain` | Re-ranking text context: `plain` (embedded text: title + body) / `meta` (appends `\n[YYYY-MM-DD] tags: …` — the date is the event time backtraced from the `lt:t:` pointer, not the row write time; no pointer → no date line, no fallback); unknown values fail TOML parse |
 | `search.mmr_lambda` | 0.0 | MMR diversity re-ranking λ: 0 = off (default); >0 picks `limit` items by MMR selection from the `min(200, limit×4)` weighted window (cross-topic second themes no longer crowded out). Range [0,1] — 1 = pure semantic-relevance cosine order; <0/>1/NaN fails startup |
 | `search.type_weights.<type>` | no sub-table = all 1 | Type routing weights: five explicit type keys (`episodic`/`semantic`/`procedural`/`feedback`/`user`; unknown type names fail TOML parse), the hybrid ranking segment multiplies each row by its w_type; unset slots = 1 (identity); values must be positive finite floats — ≤0/NaN/inf fail TOML parse (0 is not a legal "off" here; the off state is simply not giving the key) |
-| ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **Removed (2026-11-25)**: the retrieval graph road was repealed after the real-corpus A/B measured a uniform negative gain (MRR −19.4%, weight-independent). Deployments that still set these keys get a TOML unknown-key error on restart — delete the two lines. The edge layer itself is untouched and the `graph_hits` context block still consumes the graph outside ranking |
+| ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **Removed**: the retrieval graph road was repealed after the real-corpus A/B measured a uniform negative gain (MRR −19.4%, weight-independent). Deployments that still set these keys get a TOML unknown-key error on restart — delete the two lines. The edge layer itself is untouched and the `graph_hits` context block still consumes the graph outside ranking |
 
 ## 13. Client (~/.lingtai/config.toml, [client] + [llm.vision])
 

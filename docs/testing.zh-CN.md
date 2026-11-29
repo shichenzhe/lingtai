@@ -44,7 +44,9 @@ lingtai eval
 | locomo | 顶键 `samples`（HF 包装形态），或顶层数组元素含 `conversation` |
 | longmemeval | 数组元素含 `question_type`（或 `question_id`） |
 
-无特征命中 → 报错并附三格式与获取指引；显式指定跳过探测。既有 lingtai 格式零漂移：auto 命中或显式 `lingtai` 即走原 `parse_dataset_file` 全套校验。LongMemEval 的 `answer` 补格透传（QA judge 链的参考答案锚；无 answer 题不跳过如实计——gold 缺失才是跳过因）。
+无特征命中 → 报错并附三格式与获取指引；显式指定跳过探测。
+
+lingtai 格式零漂移：auto 命中或显式 `lingtai` 都走原 `parse_dataset_file` 全套校验。LongMemEval 的 `answer` 字段透传，作 QA judge 链的参考答案锚；答案为数字时经 `de_answer_string` 归一为字符串（与 LoCoMo 路径共用）。无 answer 的题如实计入、不跳过——gold 缺失才是跳过原因。
 
 本面报告 additive 键：`dataset.format`（"lingtai"/"locomo"/"longmemeval"）、`qa_judge.judge_form`（恒 `"strict_0_1"`）、`qa_judge.token_usage`（answerer 逐题累计 prompt/completion——judge 判分不计量）。
 
@@ -62,11 +64,11 @@ lingtai eval
 lingtai eval --dataset-file locomo10.json --k 5,20 --json --embedding-url <url> --embedding-model bge-m3
 ```
 
-QA 面沿既有旗标与注入（`--qa-judge`〔+细化旗标〕+ `LINGTAI_EVAL_EXTRA_TOML` 注入 `[llm.chat]` 段——参考答案判分锚即上文 answer 补格）。
+QA 面复用同一批旗标与注入：`--qa-judge`（加细化旗标）与 `LINGTAI_EVAL_EXTRA_TOML` 注入的 `[llm.chat]` 段；参考答案判分锚即上文透传的 `answer` 字段。
 
 ### 1.3 QA judge
 
-`--qa-judge` 在检索打分之上加 LLM-as-judge 读数（业界 Mem0/Zep QA 口径）。逐查询：
+`--qa-judge` 在检索打分之上加 LLM-as-judge 读数（业界 Mem0/Zep QA 判分规则）。逐查询：
 
 1. 检索 top-5 命中作上下文。
 2. chat 端点生成简答。
@@ -91,103 +93,112 @@ QA 面沿既有旗标与注入（`--qa-judge`〔+细化旗标〕+ `LINGTAI_EVAL_
 
 - `--k`——recall@k 列表；`--json`——机读输出；`--seed` / `--adopt`——播种控制。
 - `--embedding-url` / `--embedding-model`——把向量路指向嵌入端点。
-- `LINGTAI_EVAL_EXTRA_TOML`——注入任意配置段；A/B 权重/rrf_k/type_weights 与 QA judge 所需 `[llm.chat]` 段的官方途径。自带 `[llm.embedding]` 段时该段优先于 `--embedding-url`/`--embedding-model` 参数段（否则文本拼接会产生 duplicate-key TOML 解析错），且是 `dims`/`query_prefix` 的唯一通道。
+- `LINGTAI_EVAL_EXTRA_TOML`——注入任意配置段；A/B 权重/rrf_k/type_weights 与 QA judge 所需 `[llm.chat]` 段的官方途径。当它自带 `[llm.embedding]` 段时，该段优先于 `--embedding-url`/`--embedding-model` 参数段——直接文本拼接会产生 duplicate-key TOML 解析错。`dims`/`query_prefix` 只能经此通道注入。
 
 ### 1.5 执行效率规则
 
-- `--data-dir <PATH>`——预热库跨臂复用。目录含 `eval-seed-map.json` 语料指纹，双守卫明确报错。**铁律：多臂每臂 `cp -r` 副本**——检索命中触 `touch_accessed` 回写，共路径互污 recency 底账。
-- `--warmup-secs <N>`——图边集收敛等待：8 样本轮询 `/api/graph`，连续两间隔三读数持平 = converged；配 `[llm.chat]` 让 link pass 产边后才有意义。
+- `--data-dir <PATH>`——预热库跨臂复用。目录含 `eval-seed-map.json` 语料指纹，双守卫明确报错。**铁律：多臂每臂 `cp -r` 副本**——检索命中触发 `touch_accessed` 回写，共享路径会互相污染 recency 记录。
+- `--warmup-secs <N>`——图边集收敛等待：8 样本轮询 `/api/graph`，连续两间隔三读数持平即收敛；配 `[llm.chat]` 让 link pass 产边后才有意义。
 - 播种/异质化并发 8，**打分保持串行**——recency 回写时序是跨臂可比性前提。
 - LLM 臂提速另见 `[llm.chat] enable_thinking`。
 
 ## 2. 读数与实验结论
 
-本节是读数档案——检索校准缺省与后续调参的实证基座（读数口径与日期标注见 §1）。历史全量实测读数台账见 `.superpowers/sdd/` 账本与 `docs/specs/` 主 spec §12（过程产出记录）。
+本节是读数档案——检索校准缺省与后续调参的实证基座（读数方法见 §1；测量日期在各表的「测于」列，不留在叙事里）。历史全量实测台账见 `.superpowers/sdd/` 归档与 `docs/specs/` 主 spec §12（过程产出记录）。
 
-### 2.1 公共基准首读数（2026-11-28）
+### 2.1 公共基准首读数
 
-实跑：LoCoMo locomo10 + LongMemEval oracle；检索 = 本机 bge-m3-mlx-8bit 混合双路（BM25+向量）；判分 = 本机 Qwen3.6-35B-A3B strict 0/1；QA 上下文 top-5。
+实测配置：LoCoMo locomo10 + LongMemEval oracle；检索 = 本机 bge-m3-mlx-8bit 混合双路（BM25+向量）；判分 = 本机 Qwen3.6-35B-A3B strict 0/1；QA 上下文 top-5。
 
-**LoCoMo**（库 5882 记忆 / 1973 问 / 323 走已知改写 syntax-class 跳过）：
+| 数据集 | 任务 / 指标 | 读数 | 测于 |
+|---|---|---|---|
+| LoCoMo（库 5882 记忆，1973 问） | 检索 R@5/R@20/MRR（n=1650；323 问走已知改写 syntax-class 跳过） | 0.5193 / 0.7172 / 0.4287 | 2026-11-28 |
+| LoCoMo | QA（n=1297，judge_parse_fail 0） | **0.4225** | 2026-11-28 |
+| LoCoMo 分类分层 | QA | cat4 0.5931 > cat3 0.3377 > 多跳 0.2143 > cat2-时序 0.1979 | 2026-11-28 |
+| LongMemEval oracle（干草堆库 10960 记忆，500 问） | 检索 R@5/R@20/MRR（n=420；80 问 abstention 类跳过） | 0.4981 / 0.7186 / 0.5154 | 2026-11-28 |
+| LongMemEval oracle | QA（n=420，judge_parse_fail 0） | **0.4262** | 2026-11-28 |
+| LongMemEval oracle question_type 分层 | QA | single-session-assistant 0.8148（n=27）> single-session-user 0.746（n=63）> knowledge-update 0.6267（n=75）> multi-session 0.252（n=123）> temporal-reasoning 0.2479（n=117）> single-session-preference 0.2（n=15，小样本） | 2026-11-28 |
 
-- R@5/R@20/MRR = 0.5193/0.7172/0.4287（n=1650）。
-- QA = **0.4225**（n=1297，judge_parse_fail 0）。
-- 分类分层：cat4 0.5931 > cat3 0.3377 > 多跳 0.2143 > cat2-时序 0.1979——多跳/时序拖累是长程记忆共性。
+两个分层讲的是同一个故事：LoCoMo 的多跳/时序拖累与 LongMemEval 的多会话/时序拖累同属长程记忆共性，跨语料互为印证。端到端 QA 两语料几乎持平（0.4262 对 0.4225）——答案质量跨语料稳定。
 
-**LongMemEval oracle**（干草堆库 10960 记忆 / 500 问 / 80 abstention 类跳过）：
+r@20 检索天花板在三个独立语料复现：
 
-- R@5/R@20/MRR = 0.4981/0.7186/0.5154（n=420）。
-- QA = **0.4262**（n=420，judge_parse_fail 0）。
-- question_type 分层：single-session-assistant 0.8148（n=27）> single-session-user 0.746（n=63）> knowledge-update 0.6267（n=75）> multi-session 0.252（n=123）> temporal-reasoning 0.2479（n=117）> single-session-preference 0.2（n=15，小样本）——多会话/时序拖累与 LoCoMo 的多跳/时序模式互为跨语料印证，长程短板交叉坐实。
-- 端到端 QA 0.4262 与 LoCoMo 0.4225 几乎持平——端到端质量跨语料稳定。
+| 语料 | gold r@20 | 说明 |
+|---|---|---|
+| 自有 devqa | 0.716 | 自有语料读数（§2.2 天花板披露） |
+| LoCoMo | 0.7172 | 上表公共基准实跑 |
+| LongMemEval | 0.7186 | 上表公共基准实跑 |
 
-**头条**：r@20 检索天花板跨三个独立语料复现（自有 devqa 0.716 / LoCoMo 0.7172 / LongMemEval 0.7186）——§2.2 披示的 bge-m3「gold 不进 top-100」天花板与数据集无关、是系统性的，现已交叉印证。跨系统对比警示（§2.2）仍然成立。
-
-随线工装修复：LongMemEval `answer` 整数归一——真 cleaned 数据带数字答案，「恒字符串」假设被推翻；`de_answer_string` 与 LoCoMo 路径共用。
+§2.2 所披露的 bge-m3「gold 不进 top-100」天花板与数据集无关、是系统性的；跨系统对比警示（§2.2）仍然成立。
 
 ### 2.2 可比性与天花板警示
 
-- **judge 口径声明（跨系统数字不可直接比）**：灵台 QA judge 是严格 0/1（报告 `qa_judge.judge_form: "strict_0_1"` 键自证）；Mem0 memory-benchmarks 是数值分 ≥0.5 计对——两口径数字**不可直接比**。
+- **judge 判分规则声明（跨系统数字不可直接比）**：灵台 QA judge 是严格 0/1（报告 `qa_judge.judge_form: "strict_0_1"` 键自证）；Mem0 memory-benchmarks 是数值分 ≥0.5 计对——两套规则的数字**不可直接比**。
 - **QA 上下文窗**：灵台 top-5 vs Mem0 top-200——扩窗在本仓自有实验中实测为负收益（弱共识挤强命中）；窗宽差异是实测裁定非缺陷。
 - **天花板披露（如实）**：bge-m3 下 r@20 ≈ 0.716 是检索面硬上限——gold 双路 top-100 都进不了（见 architecture.zh-CN.md §12 远期候选「更强嵌入模型」）。公共基准 answer 准确率被此封顶；下文的嵌入选型读数就是对该天花板的直接探查。
 
 ### 2.3 嵌入模型选型——bge-m3 留任（两轮终局）
 
-**一轮，0.6B 档（2026-11-27；devqa-m43，258 查询 × 1325 语料 A/B；同 judge 同 chat，嵌入唯一变量）**：
+两轮 A/B 都在 devqa 语料族上，同 judge 同 chat，嵌入唯一变量。一轮跑 devqa-m43（258 查询 × 1325 语料）；二轮跑 devqa-v4（219 查询 × 1342 语料，A′/D′ 双臂）——二轮换用同生成器族的另一数据集，跨轮读数不可直接比（轮内双臂可比）。
 
-- bge-m3（现行）：R@5/R@20/MRR/QA = 0.8359/0.9416/0.7918/0.7471。
-- Qwen3-Embedding-0.6B-8bit：0.7720/0.8729/0.7477/0.7276——候选双召回档负 6-7pp（分层：cross-topic 候选反超 +10pp，但 profile −26.7pp / temporal −7.7pp 拖垮整体）。
-- **裁定：bge-m3 留任默认（读数背书）。**
-- 口径 caveat：Qwen3-Embedding 是 instruction-aware 模型（query 侧需 `Instruct: … Query: …` 前缀才满发挥），而灵台 Embedder 调用面裸 query 直调——裸 query 臂量的是 0.6B 档的**欠优用法**而非其上限。
-- 公平重测走 per-model instruction 前缀调用面（`query_prefix`，仅查询侧）。同数据集带前缀臂 C：0.7964/0.9030/0.7541/0.7432——前缀较裸 query 臂 B 回升 +2.4/+3.0pp 召回，但仍全面落后 bge-m3 约 4pp（分层 B→C：cross-topic 0.55→0.60、profile 0.60→0.667、temporal 0.662→0.692）。
-- **一轮终局裁定：本负载（中文技术记忆语料）bge-m3 留任默认——0.6B 档满血仍负；「gold 双路 top-100 不进」天花板的剩余路径 = 8B 档（4096 维，维度迁移 + 推理慢，增幅存疑）或领域微调嵌入。**
+| 轮次 | 模型 / 臂 | 读数（R@5/R@20/MRR/QA）与结论 |
+|---|---|---|
+| 一轮（2026-11-27） | bge-m3（现行） | 0.8359 / 0.9416 / 0.7918 / 0.7471——留任默认 |
+| 一轮（2026-11-27） | Qwen3-Embedding-0.6B-8bit（裸 query 臂） | 0.7720 / 0.8729 / 0.7477 / 0.7276——双召回档负 6-7pp；分层：cross-topic 候选反超 +10pp，但 profile −26.7pp / temporal −7.7pp 拖垮整体 |
+| 一轮（2026-11-27） | 同 0.6B + `query_prefix`（前缀臂 C） | 0.7964 / 0.9030 / 0.7541 / 0.7432——前缀较裸 query 臂 B 回升 +2.4/+3.0pp 召回，仍全面落后 bge-m3 约 4pp；分层 B→C：cross-topic 0.55→0.60、profile 0.60→0.667、temporal 0.662→0.692 |
+| 二轮（2026-11-28） | bge-m3（基线） | 0.9312 / 0.9702 / 0.8388 / 0.8394 |
+| 二轮（2026-11-28） | Qwen3-Embedding-8B-4bit-DWQ 满血（官方 `Instruct: … Query: ` 前缀 + dims=4096） | 0.9220 / 0.9817 / 0.8375 / 0.8349 对基线——全面持平：唯一领先档 R@20（+1.1pp 深召回），消费主面 R@5（−0.9pp）与端到端 QA（−0.5pp）均微落后；temporal −5pp（0.847 对 0.898） |
 
-**二轮，8B 档（2026-11-28；devqa-v4，219 查询 × 1342 语料 A′/D′ 双臂重跑；同 judge 同 chat，嵌入唯一变量）**：
+方法学注意：Qwen3-Embedding 是 instruction-aware 模型（query 侧需 `Instruct: … Query: …` 前缀才满发挥），而灵台 Embedder 调用面缺省裸 query 直调——裸 query 臂量的是 0.6B 档的**欠优用法**而非其上限；per-model instruction 前缀经 `query_prefix` 配置（仅查询侧，§1.4）。
 
-- 原 m43 数据集 /tmp 已失，devqa-v4.json 是记忆预备案的正规替代（同生成器族）——两臂内部可比，但**与一轮 m43 读数不可跨集直接比**。
-- Qwen3-Embedding-8B-4bit-DWQ 满血（官方 `Instruct: … Query: ` 前缀 + dims=4096）：R@5/R@20/MRR/QA = 0.9220/0.9817/0.8375/0.8349 对 bge-m3 基线 0.9312/0.9702/0.8388/0.8394——全面持平：8B 唯一领先档 R@20（+1.1pp 深召回），消费主面 R@5（−0.9pp）与端到端 QA（−0.5pp）均微落后；temporal −5pp（0.847 对 0.898）。
-- **裁定：8B 档（4096 维迁移 + 推理慢数倍 + 4bit 量化）在本负载不构成换模理由——与一轮合并（0.6B 满血负 4pp），bge-m3 留任在 Qwen3 嵌入族全线终局坐实；天花板剩余路径仅领域微调嵌入。**
-- 随线工装：`serve_toml` 在 `LINGTAI_EVAL_EXTRA_TOML` 自带 `[llm.embedding]` 段时让出 `--embedding-url`/`--embedding-model` 参数段（§1.4）——此前文本拼接成 duplicate-key TOML 解析错。
+**裁定**：一轮——本负载（中文技术记忆语料）0.6B 档满血仍负；二轮——8B 档（4096 维迁移 + 推理慢数倍 + 4bit 量化）同样不构成换模理由。bge-m3 在 Qwen3 嵌入族全线留任终局；「gold 双路 top-100 不进」天花板（§2.2）的剩余路径只有领域微调嵌入。
 
-### 2.4 检索图路——A/B 判负，已移除（2026-11-25）
+### 2.4 检索图路——A/B 判负，已移除
 
-v4 devlog 冻结库（1342 记忆、8565 link 边、混合形态带嵌入、219 条 LLM 派生查询）上 `graph_weight=0.1` 与 `0.3` 均**劣于关闭**：
+v4 devlog 冻结库（1342 记忆、8565 link 边、混合形态带嵌入、219 条 LLM 派生查询）上，`graph_weight=0.1` 与 `0.3` 均**劣于关闭**：
 
-- MRR 0.8531→0.6880/0.6888（-19.4%）、r@5 0.9725→0.9450——与权重无关 = 第三路 RRF 本身污染排序。
-- 解读：link 边是「同主题」弱共识非「同 gold」等价，其联想价值已被基线 r@20 召回并集 0.99 覆盖；与召回窗扩大判负同失败模式（弱共识挤强命中）。
+| graph_weight | MRR | r@5 | 测于 |
+|---|---|---|---|
+| 关闭 | 0.8531 | 0.9725 | 2026-11-25 |
+| 0.1 | 0.6880 | 0.9450 | 2026-11-25 |
+| 0.3 | 0.6888 | 0.9450 | 2026-11-25 |
 
-检索图路同日**移除**；graph_hits 块刻意在排序之外消费图——正是本判负的设计教训。
+MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读：link 边是「同主题」弱共识非「同 gold」等价，其联想价值已被基线 r@20 召回并集 0.99 覆盖；与召回窗扩大判负同失败模式（弱共识挤强命中）。
 
-伴随记档两坑：
+检索图路已**移除**；`graph_hits` 块刻意在排序之外消费图——正是本判负导出的设计教训。
+
+复现时两个陷阱：
 
 - 图路只在完整混合形态生效（纯 BM25 降级路在图路段之前 early-return）。
 - devqa 数据集跨库再生复用须核对 corpus∩library id 重叠（`--resume` 再消化会整体换 ULID）。
 
 ### 2.5 实体图谱——图的价值在排序外消费（+3.2pp）
 
-§2.4 的反向读数，同一 `--qa-judge` 口径，devqa 数据集两臂（218 条查询；实体库 2978 实体 / 2695 关系）：
+§2.4 的反向读数，同一 `--qa-judge` 判分法，devqa 数据集两臂（218 条查询；实体库 2978 实体 / 2695 关系）：
 
-- 对照臂（检索 top-5 正文作上下文）：0.5275。
-- 图谱臂（同 hits + `graph_hits` 三元组文本进上下文）：0.5596——**+3.2pp（相对 +6.1%）**；`graph_hits` 覆盖 211/218 条（96.3%）。
+| 臂 | 上下文 | QA 读数 |
+|---|---|---|
+| 对照臂 | 检索 top-5 正文作上下文 | 0.5275 |
+| 图谱臂 | 同 hits + `graph_hits` 三元组文本进上下文 | 0.5596——**+3.2pp（相对 +6.1%）**；`graph_hits` 覆盖 211/218 条（96.3%） |
 
 两读数并置：检索图路（已移除）把图放进排序（RRF 第三路）测得 -19.4% MRR；实体图谱把图放在排序之外（独立上下文块）QA 测得 +3.2pp——「图的价值在排序外消费」。
 
-统计诚实：n=218，点估计为正不构成强显著（+7 题 ≈ 0.94σ）；生成与判分同模型（§1.3 同模型局限）；强化路径（多 seed / 异模型 judge / 分 subset 归因）待做。
+统计诚实：n=218，点估计为正不构成强显著（+7 题 ≈ 0.94σ）；生成与判分同模型（§1.3 同模型局限）；强化路径（多 seed / 异模型 judge / 分 subset 归因）仍开放。
 
 ## 3. 全量测试标准
 
-### 3.1 口径与入口
+### 3.1 标准与入口
 
-全量口径（2026-11-24 实跑）：**1085 个测试通过 / 41 suites**——`cargo test --workspace --all-targets`，含 PG 真库参数化等价。
+全量标准：**1085 个测试通过 / 41 suites**——`cargo test --workspace --all-targets`，含 PG 真库参数化等价。
 
 标准入口 `scripts/test-all.sh` 四段：
 
-1. workspace 测试 `--all-targets`——plain `cargo test` 不执行 example 单测（早期教训）。
+1. workspace 测试 `--all-targets`——plain `cargo test` 不执行 example 单测。
 2. `-p lingtai-cli --examples` 独立段。
 3. `clippy -D warnings`。
 4. `fmt --check`。
 
-日志 tee `target/test-all.log`，尾行 `== test-all EXIT rc=N ==` 是完成标记——SIGINT/SIGTERM 也打标记后退出，日志尾无 EXIT 行 = 进程被静默终止，须排查而不是当成功。fail-fast 带段名。
+日志 tee 到 `target/test-all.log`，尾行 `== test-all EXIT rc=N ==` 是完成标记。SIGINT/SIGTERM 也打标记后退出；日志尾没有 EXIT 行 = 进程被静默终止，须排查而非当作成功。fail-fast，带失败段名。
 
 ### 3.2 测试套锁什么
 
@@ -208,7 +219,7 @@ v4 devlog 冻结库（1342 记忆、8565 link 边、混合形态带嵌入、219 
   - MCP wire——tools/list 第八件在列、direct 面 owner 门三态带事件回读、rest 中继 wiremock 契约锁定；
   - 事件写入本身走既有双后端 `append_event` 公共路径——无新 SQL 面。
 - **transcripts 检索族**：
-  - store 层双后端等价矩阵——sqlite inline `list_transcripts_filter_query_range_order_paging` / `list_transcripts_summary_projection` + PG 参数化同名断言组：等值×4 过滤矩阵单独与组合；q 子串命中/不命中含 `%`/`_`/`\` 字面转义与 ASCII 大小写不敏感；时间窗闭区间两界；`at DESC, id ASC` 并列确定性；limit/offset 翻页窗口完整性；摘要投影 excerpt 200 截断/字符数口径含中文；空集；
+  - store 层双后端等价矩阵——sqlite inline `list_transcripts_filter_query_range_order_paging` / `list_transcripts_summary_projection` + PG 参数化同名断言组：等值×4 过滤矩阵单独与组合；q 子串命中/不命中含 `%`/`_`/`\` 字面转义与 ASCII 大小写不敏感；时间窗闭区间两界；`at DESC, id ASC` 并列确定性；limit/offset 翻页窗口完整性；摘要投影 excerpt 200 截断/字符数语义含中文；空集。
   - serve 路由族 `tests/transcripts_list.rs` 九例——超管全量列表+过滤栈；无鉴权全量+owner 入参可用；q 大小写不敏感+% 字面；普通用户 owner 硬门入参无视；空串参数与非法 RFC3339 → 400；limit 钳 1/100+offset 窗口；裸数组摘要投影不出 content；既有行 id 下钻零回归。
 - **as-of 族**：
   - store 层双后端等价矩阵——sqlite inline `get_memory_as_of_intervals_and_boundaries` + PG 参数化 `get_memory_as_of_equivalent_across_backends`，定界矩阵：`T < at(v1)` → v1 初态 / 区间内 → 对应快照 / `at ≥` 末条快照 → 当前行 / `T == at(vK)` 严格大于边界 → vK 之后形态 / 跨回滚链（回滚本身也是变更——as-of 跨回滚正确）/ 未知 id → None / 空 at → Invalid；
@@ -217,11 +228,11 @@ v4 devlog 冻结库（1342 记忆、8565 link 边、混合形态带嵌入、219 
   - v18 迁移双后端——手工构造 v17 形态库升级无感（版本推进表补上）；探针丢表自愈；`UNIQUE(scope, alias)` 库级兜底；
   - store 三方法等价矩阵——同目标重链幂等 no-op / 异目标链 → Invalid / 别名撞任何既有 canonical 名 → Invalid / resolve + list 的 names 过滤与全量两形态；
   - `lingtai-dream` entity pass 三级判同族——别名精确命中复用 canonical id 不新建行；LLM same 落别名且 canonical 名不变 + 事件 additive 计数键 + 判同输入恒脱敏；distinct 否决 → 新建 + `ea:` memo 经水位回拨重扫零 LLM 调用实证；判同失败计数跳过且水位照常推进；
-  - `lingtai-core` 查询侧解析族——别名命中解析进种子且 `graph_hits` wire 不变；MIN_MATCH_CHARS 长度门对别名与 canonical 名同口径；别名拉取失败 **fail-open**（只丢扩展候选，不丢搜索主路）。
+  - `lingtai-core` 查询侧解析族——别名命中解析进种子且 `graph_hits` wire 不变；MIN_MATCH_CHARS 长度门对别名与 canonical 名用同一规则；别名拉取失败 **fail-open**（只丢扩展候选，不丢搜索主路）。
 
 ## 4. 验收脚本体系
 
-里程碑验收端到端锁行为；冻结规约条款本体见 [frozen-contracts.md](frozen-contracts.zh-CN.md)。两轮脚本精简后，活跃验收面收口为单脚本 + 公共骨架，其余归档。
+里程碑验收锁定端到端行为；冻结规约条款本体见 [frozen-contracts.md](frozen-contracts.zh-CN.md)。活跃验收面为单脚本 + 公共骨架，其余归档（§4.2）。
 
 ### 4.1 活跃面
 
@@ -234,7 +245,7 @@ v4 devlog 冻结库（1342 记忆、8565 link 边、混合形态带嵌入、219 
 
 `scripts/archive/` 下归档 11 个验收脚本 + cleanup-tmp.sh：
 
-- accept-m1（基线契约，永冻结身份保留）/ m2 / m5 / m7 / m8 / m9 / m30 / m31 / m32 / m44 / m46——内容零改动，头部有精简裁定标记，复跑直接 bash 路径。
+- accept-m1（基线契约，永冻结身份保留）/ m2 / m5 / m7 / m8 / m9 / m30 / m31 / m32 / m44 / m46——内容零改动，头部带归档标记，复跑直接 bash 路径。
 - cleanup-tmp.sh——残留清理。
 
 归档面的 cargo 覆盖：
@@ -274,9 +285,9 @@ colima dev profile 上：
 - 全量测试跨进程共享 PG 测试库会互 truncate 制造假失败——**全量应排队执行，勿并行**。
 - 中断重跑前先清 `lingtai%` 库的 idle 客户端后端（`pg_terminate_backend`）——测试进程被杀后 colima 代理半开连接会让 PG 守卫锁滞留 40+ 分钟，残留即假红（connect 即拒 / 计数翻倍）。
 - PG 单写者守卫锁是**实例级**：任何 lingtai serve/评测与 test-all 同 15436 实例互斥（评测走 sqlite 副本不冲突，PG 多臂评测撞）。
-- plain `cargo test --workspace` 不执行 example 单测（只编译）——全量口径必须 `--all-targets`。
+- plain `cargo test --workspace` 不执行 example 单测（只编译）——全量标准必须 `--all-targets`。
 - `LINGTAI_TEST_PG_RESTORE_DSN` 勿配只读用户（快照 restore 用例会 42501 红）。
-- lingtai-cli watch daemon deadline 两例为负载敏感用例（高压偶发超时台账在案）。
+- lingtai-cli watch daemon deadline 两例为负载敏感用例（高压下偶发超时）。
 - serve 多用户夹具全部走 DB 建号（生产同链路）。
 
 ## 6. 过程记录

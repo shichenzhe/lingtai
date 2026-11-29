@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540" font-family="PingFang SC, Hiragino Sans GB, Microsoft YaHei, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#5F6368"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="960" height="540" fill="#FFFFFF"/>
+
+  <!-- 图题 -->
+  <text x="480" y="38" font-size="16" font-weight="bold" fill="#202124" text-anchor="middle">混合检索管线</text>
+
+  <!-- 查询 -->
+  <g>
+    <rect x="40" y="120" width="100" height="56" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="1.5"/>
+    <text x="90" y="142" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">查询</text>
+    <text x="90" y="161" font-size="11" fill="#5F6368" text-anchor="middle">query</text>
+  </g>
+
+  <line x1="142" y1="148" x2="176" y2="148" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- LLM 查询改写（可选） -->
+  <g>
+    <rect x="180" y="110" width="180" height="76" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="1.5" stroke-dasharray="7 5"/>
+    <text x="270" y="140" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">LLM 查询改写</text>
+    <text x="270" y="162" font-size="11" fill="#5F6368" text-anchor="middle">未配置 = 直通</text>
+  </g>
+
+  <!-- 分叉 -->
+  <path d="M 360 148 H 372 V 118 H 394" fill="none" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <path d="M 372 148 V 218 H 394" fill="none" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="525" y="68" font-size="11.5" fill="#5F6368" text-anchor="middle">双路召回</text>
+
+  <!-- 上路 BM25 -->
+  <g>
+    <rect x="400" y="80" width="250" height="76" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="1.5"/>
+    <text x="525" y="105" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">BM25 关键词召回</text>
+    <text x="525" y="125" font-size="11" fill="#5F6368" text-anchor="middle">SQLite = tantivy + jieba</text>
+    <text x="525" y="143" font-size="11" fill="#5F6368" text-anchor="middle">PG = pg_search</text>
+  </g>
+
+  <!-- 下路 向量 -->
+  <g>
+    <rect x="400" y="180" width="250" height="76" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="1.5"/>
+    <text x="525" y="205" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">向量召回</text>
+    <text x="525" y="225" font-size="11.5" fill="#202124" text-anchor="middle">pgvector / sqlite-vec</text>
+    <text x="525" y="244" font-size="11" fill="#5F6368" text-anchor="middle">无 embedding 配置 = 此路关闭</text>
+  </g>
+
+  <!-- 汇合 -->
+  <path d="M 650 118 H 668 V 146 H 674" fill="none" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <path d="M 650 218 H 668 V 170 H 674" fill="none" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- RRF 融合 -->
+  <g>
+    <rect x="680" y="130" width="120" height="56" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="1.5"/>
+    <text x="740" y="152" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">RRF 融合</text>
+    <text x="740" y="171" font-size="11" fill="#5F6368" text-anchor="middle">倒数排名合并</text>
+  </g>
+
+  <!-- 折行到第二行 -->
+  <path d="M 740 186 V 328 H 794" fill="none" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- rerank / MMR（可选） -->
+  <g>
+    <rect x="620" y="290" width="180" height="76" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="1.5" stroke-dasharray="7 5"/>
+    <text x="710" y="320" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">rerank 精排 / MMR</text>
+    <text x="710" y="344" font-size="11" fill="#5F6368" text-anchor="middle">未配置 = 跳过</text>
+  </g>
+
+  <line x1="616" y1="328" x2="546" y2="328" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- 截断 Top-K 结果 -->
+  <g>
+    <rect x="380" y="296" width="160" height="64" rx="10" fill="#CEEAD6" stroke="#34A853" stroke-width="1.5"/>
+    <text x="460" y="322" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">截断 Top-K</text>
+    <text x="460" y="344" font-size="11.5" fill="#5F6368" text-anchor="middle">最终结果</text>
+  </g>
+
+  <!-- 旁路 graph_hits -->
+  <path d="M 378 328 H 326" fill="none" stroke="#5F6368" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#arrow)"/>
+  <text x="322" y="300" font-size="11" fill="#5F6368" text-anchor="middle">排序之外，</text>
+  <text x="322" y="314" font-size="11" fill="#5F6368" text-anchor="middle">独立附加上下文</text>
+  <g>
+    <rect x="60" y="283" width="200" height="90" rx="10" fill="#FFFFFF" stroke="#34A853" stroke-width="1.5" stroke-dasharray="7 5"/>
+    <text x="160" y="318" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">graph_hits</text>
+    <text x="160" y="340" font-size="11.5" fill="#5F6368" text-anchor="middle">实体图谱上下文块</text>
+  </g>
+
+  <!-- 底部降级注释条 -->
+  <rect x="40" y="440" width="880" height="58" rx="10" fill="#F1F3F4"/>
+  <text x="480" y="474" font-size="13" fill="#202124" text-anchor="middle">降级铁则：无向量配置 → 纯 BM25；无 reranker → 不精排；检索能力逐级退化不报错</text>
+</svg>
