@@ -1755,7 +1755,10 @@ async fn eval_body_sow(
     //——D/H 臂 encode 蒸馏的等待面；memory 臂沿边集收敛零改动）
     if warmup_secs > 0 {
         match sow {
-            SowMode::Pipeline => warmup_encode_converge(backend, warmup_secs).await?,
+            SowMode::Pipeline => {
+                let target = pipe.as_ref().map(|p| p.segments.len()).unwrap_or(0);
+                warmup_encode_converge(backend, warmup_secs, target).await?
+            }
             SowMode::Memory => warmup_converge(backend, &ids, warmup_secs).await?,
         }
     }
@@ -2736,55 +2739,69 @@ async fn post_transcript_segment(
     Ok(())
 }
 
-/// `GET /api/stats` 的 dream.encode 段扫描数（`transcripts_scanned`——
-/// encode 逐窗累计的本人段处理数）。**三态语义（fix-1）**：payload null /
-/// 缺键 / 非数值（encode 从未跑过——首次非空 pass 前恒 null：零扫 pass
-/// 不落事件，见 encode.rs 的 transcripts_scanned>0 门）→ `Some(0)`
-///（这是 warmup 该桥接的**初态**，不是读数失败——null 经 `as_u64()` 落
-/// None 会被 warmup 的 `.context()?` 炸成硬错误，T 臂首轮询必炸）；读数
-/// 面真失败（连接错 / 非 2xx / 解码错）→ None（warmup 硬中断——对刚起
-/// serve 的健康检查，[`warmup_converge`] 同口径）。
-async fn dream_encode_scanned(backend: &RestBackend) -> Option<u64> {
-    let url = backend.base.join("/api/stats").ok()?;
+/// `GET /api/dream/runs` 的 dream.encode 段扫描**累计**数（M91 T8，
+/// R-M91-5 小样本实测发现后的判据换轨）：对全部 run 的 `dream.encode`
+/// pass 求和 `payload.transcripts_scanned`——事件只在轮末落盘且零扫轮
+/// 不落（encode.rs 的 `transcripts_scanned>0` 门），累计值在轮在飞期间
+/// 恒小于真实进度 ⇒ 天然不伪收敛（旧 /api/stats 读数是**最近一轮**的
+/// 扫描数，LLM 轮耗时秒~分钟级时「两间隔持平」会在飞轮期间伪收敛）。
+/// 三态语义（沿 T7 fix-1 口径）：空 runs / 缺键 / 非数值 → `Some(0)`
+///（encode 从未落事件是初态，不是读数失败）；读数面真失败（连接错 /
+/// 非 2xx / 解码错）→ None（warmup 硬中断——健康检查口径）。
+async fn dream_encode_scanned_cumulative(backend: &RestBackend) -> Option<u64> {
+    let url = backend.base.join("/api/dream/runs?limit=100").ok()?;
     let resp = reqwest::get(url).await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let v: serde_json::Value = resp.json().await.ok()?;
+    let runs: serde_json::Value = resp.json().await.ok()?;
     Some(
-        v["dream"]["encode"]["transcripts_scanned"]
-            .as_u64()
-            .unwrap_or(0),
+        runs.as_array()?
+            .iter()
+            .filter_map(|run| run.get("passes").and_then(|p| p.as_array()))
+            .flat_map(|passes| passes.iter())
+            .filter(|p| p.get("kind").and_then(|k| k.as_str()) == Some("dream.encode"))
+            .map(|p| {
+                p.get("payload")
+                    .and_then(|pl| pl.get("transcripts_scanned"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+            })
+            .sum(),
     )
 }
 
-/// D/H 臂 encode 收敛等待（M91 T7，`--warmup-secs`）：轮询
-/// [`dream_encode_scanned`]，读数连续 [`WARMUP_STABLE_INTERVALS`] 个间隔
-/// 不变且 >0 = converged（0 = encode 未开始不算稳定——边集收敛同款
-/// 教训）；budget 秒上限到 = timeout。两态都继续评测（等待是收敛性
-/// 优化不是正确性前提）。T 臂（无 `[llm.chat]` → encode 不跑）读数恒 0
-/// → 必然 timeout 后继续——该臂本就不需要等待，不传 `--warmup-secs`
-/// 即可。失败（连接错/非 2xx）硬失败：对刚起 serve 的健康检查，静默
-/// 吞掉掩盖 serve 缺陷（[`warmup_converge`] 同口径）。
-async fn warmup_encode_converge(backend: &RestBackend, budget_secs: u64) -> Result<()> {
-    let mut prev: Option<u64> = None;
-    let mut stable_intervals = 0u32;
+/// pipeline 臂 encode 收敛等待（M91 T8 判据：**累计目标制**）——轮询
+/// [`dream_encode_scanned_cumulative`] 至累计 ≥ `target_segments`（=
+/// 管线播种段数；每段恰扫一次〔dup 跳过也计 scanned〕，事件轮末落盘 ⇒
+/// 目标可达且轮在飞时不伪收敛）；`budget_secs` 越界 → timeout 返回 Ok
+/// 继续评测（等待是收敛性优化不是正确性前提；读数失败 None 硬中断——
+/// 对刚起 serve 的健康检查，[`warmup_converge`] 同口径）。T7 的
+/// 「stats 读数两间隔持平」判据被本判据替换（实测伪收敛，见
+/// [`dream_encode_scanned_cumulative`] 文档）。
+async fn warmup_encode_converge(
+    backend: &RestBackend,
+    budget_secs: u64,
+    target_segments: usize,
+) -> Result<()> {
+    let target = u64::try_from(target_segments).unwrap_or(u64::MAX);
     let mut waited = 0u64;
     loop {
-        let scanned = dream_encode_scanned(backend)
+        let scanned = dream_encode_scanned_cumulative(backend)
             .await
-            .context("读 /api/stats dream.encode 段扫描数失败（warmup）")?;
-        stable_intervals = match prev {
-            Some(p) if p == scanned && scanned > 0 => stable_intervals + 1,
-            _ => 0,
-        };
-        prev = Some(scanned);
-        if stable_intervals >= WARMUP_STABLE_INTERVALS {
-            eprintln!("{}", warmup_encode_summary_line(scanned, waited, true));
+            .context("读 /api/dream/runs dream.encode 累计扫描数失败（warmup）")?;
+        if scanned >= target {
+            eprintln!(
+                "{}",
+                warmup_encode_summary_line(scanned, target, waited, true)
+            );
             return Ok(());
         }
         if waited + WARMUP_INTERVAL_SECS > budget_secs {
-            eprintln!("{}", warmup_encode_summary_line(scanned, waited, false));
+            eprintln!(
+                "{}",
+                warmup_encode_summary_line(scanned, target, waited, false)
+            );
             return Ok(());
         }
         tokio::time::sleep(Duration::from_secs(WARMUP_INTERVAL_SECS)).await;
@@ -2794,9 +2811,9 @@ async fn warmup_encode_converge(backend: &RestBackend, budget_secs: u64) -> Resu
 
 /// encode 收敛 stderr 摘要行（纯函数化供测试锁，[`warmup_summary_line`]
 /// 同款先例——stdout 是数据通道，进度语义走 stderr）。
-fn warmup_encode_summary_line(scanned: u64, waited: u64, converged: bool) -> String {
+fn warmup_encode_summary_line(scanned: u64, target: u64, waited: u64, converged: bool) -> String {
     format!(
-        "warmup: encode-scanned={scanned} waited={waited} ({})",
+        "warmup: encode-scanned={scanned}/{target} waited={waited} ({})",
         if converged { "converged" } else { "timeout" }
     )
 }
@@ -6770,8 +6787,12 @@ mod tests {
         assert!(err.contains("轮[3]"), "{err}");
         // 两汇总行格式
         assert_eq!(
-            warmup_encode_summary_line(9, 10, true),
-            "warmup: encode-scanned=9 waited=10 (converged)"
+            warmup_encode_summary_line(21, 21, 30, true),
+            "warmup: encode-scanned=21/21 waited=30 (converged)"
+        );
+        assert_eq!(
+            warmup_encode_summary_line(13, 21, 25, false),
+            "warmup: encode-scanned=13/21 waited=25 (timeout)"
         );
         assert_eq!(
             pipeline_hits_line(12, 30),
@@ -6941,15 +6962,17 @@ mod tests {
         });
     }
 
-    /// M91 T7 fix-1（Important-1）：`warmup_encode_converge` 本体——
-    /// ①**null 初态不中断**（首次非空 encode pass 前 `dream.encode`
-    /// payload 恒 null：零扫 pass 不落事件；旧实现 null 经 `as_u64()` 落
-    /// None → `.context()?` 硬错误，T 臂 `--warmup-secs>0` 首轮询必炸）
-    /// ②null → 0 读数且 0 不算稳定（encode 未开始 ≠ 已稳定）；③非零读数
-    /// 两间隔持平 → converged 通过。状态 mock：前 2 轮 null、其后恒 7 →
-    /// 读数序列 0,0,7,7,7 → 第 5 轮收敛（r3 首见 7、r4/r5 持平两间隔）。
+    /// M91 T8（R-M91-5 小样本实测发现）：warmup encode 收敛判据换
+    /// **累计目标制**——T7 的「/api/stats 读数两间隔持平」在真 LLM 轮下
+    /// 伪收敛：stats 的 `dream.encode.transcripts_scanned` 是**最近一轮**
+    /// 的扫描数（latest_event_payloads 语义，轮结束才落事件），LLM 轮
+    /// 耗时秒~分钟级时在飞轮期间读数恒为上一轮值 → 持平即伪收敛（实测
+    /// 21 段语料在 13/5 两处伪收敛，打分面对空蒸馏库）。新判据：GET
+    /// /api/dream/runs 全量累计 `transcripts_scanned` ≥ 播种段数——每段
+    /// 恰扫一次（dup 跳过也计入），事件轮末落盘 ⇒ 轮在飞时累计 < 目标，
+    /// 确定性不伪收敛。状态 mock：累计 0,0,13,21 → 第 4 轮询收敛。
     #[test]
-    fn warmup_encode_converge_null_then_converges() {
+    fn warmup_encode_converge_reaches_target() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .start_paused(true)
@@ -6959,80 +6982,74 @@ mod tests {
             let server = MockServer::start().await;
             let counter = Arc::new(AtomicUsize::new(0));
             Mock::given(method("GET"))
-                .and(path("/api/stats"))
+                .and(path("/api/dream/runs"))
                 .respond_with(move |_: &MockRequest| {
                     let n = counter.fetch_add(1, Ordering::SeqCst);
-                    let encode = if n < 2 {
-                        serde_json::Value::Null
-                    } else {
-                        serde_json::json!({ "transcripts_scanned": 7 })
-                    };
-                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                        "vectors": 0,
-                        "memories": { "total": 0 },
-                        "transcripts": 5,
-                        "dream": { "encode": encode }
-                    }))
+                    let cumulative = [0u64, 0, 13, 21][n.min(3)];
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                        "run_id": "r1",
+                        "started_at": "2026-01-01T00:00:00Z",
+                        "ended_at": "2026-01-01T00:00:05Z",
+                        "pass_count": 1,
+                        "passes": [
+                            {"kind": "dream.encode", "at": "2026-01-01T00:00:05Z",
+                             "payload": {"transcripts_scanned": cumulative}}
+                        ]
+                    }]))
                 })
                 .mount(&server)
                 .await;
-            // null 首轮询不炸（旧实现此处即 Err）+ 序列推进到收敛
-            warmup_encode_converge(&mock_backend(&server), 30)
+            warmup_encode_converge(&mock_backend(&server), 30, 21)
                 .await
-                .expect("null 初态 → 0 读数继续，非零两间隔持平收敛");
+                .expect("累计 0,0,13,21 → 第 4 轮询达目标收敛");
             let reqs = server.received_requests().await.unwrap();
             assert_eq!(
-                count_requests(&reqs, "GET", "/api/stats"),
-                5,
-                "读数序列 0,0,7,7,7：r1/r2 null（0 不算稳定）、r3 首见 7、r4/r5 持平收敛"
+                count_requests(&reqs, "GET", "/api/dream/runs"),
+                4,
+                "累计 0,0,13（在飞轮，旧判据此处伪收敛）、21 达标"
             );
         });
     }
 
-    /// M91 T7 fix-1 ③：timeout 后继续（budget 0 → 首轮询即越界返回 Ok，
-    /// 读数面单请求；两态都继续评测——等待是收敛性优化不是正确性前提）。
-    /// null payload 全程（T 臂形态：encode 永不启动）。
+    /// M91 T8：累计读数面容错——空 runs（encode 从未落事件，T 臂形态）
+    /// → 累计 0 不炸；多 run 多 pass（含非 encode kind 与缺键 payload）
+    /// 只累计 dream.encode 的 transcripts_scanned；budget 0 → 首轮询即
+    /// timeout 继续评测（等待是收敛性优化不是正确性前提）。
     #[test]
-    fn warmup_encode_converge_null_timeout_continues() {
+    fn warmup_encode_converge_empty_runs_and_timeout_continue() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let server = MockServer::start().await;
             Mock::given(method("GET"))
-                .and(path("/api/stats"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "vectors": 0,
-                    "memories": { "total": 0 },
-                    "transcripts": 5,
-                    "dream": { "encode": null }
-                })))
+                .and(path("/api/dream/runs"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
                 .mount(&server)
                 .await;
-            warmup_encode_converge(&mock_backend(&server), 0)
+            warmup_encode_converge(&mock_backend(&server), 0, 21)
                 .await
-                .expect("timeout 是继续语义（非错误）——null 读数 0");
+                .expect("空 runs → 累计 0 < 21，timeout 是继续语义（非错误）");
             let reqs = server.received_requests().await.unwrap();
-            assert_eq!(count_requests(&reqs, "GET", "/api/stats"), 1);
+            assert_eq!(count_requests(&reqs, "GET", "/api/dream/runs"), 1);
         });
     }
 
-    /// M91 T7 fix-1：`dream_encode_scanned` 读数面真失败（非 2xx）仍硬
-    /// 中断（健康检查口径不因 null 修复放宽）——null 修复只收编「初态」
-    /// 一态，HTTP 失败仍 Err 上抛。
+    /// M91 T8：读数面真失败（非 2xx）仍硬中断（健康检查口径沿 T7 fix-1
+    /// 不放宽）——累计制只换判据不换失败语义。
     #[test]
     fn warmup_encode_converge_http_failure_still_hard_fails() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let server = MockServer::start().await;
             Mock::given(method("GET"))
-                .and(path("/api/stats"))
+                .and(path("/api/dream/runs"))
                 .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
                 .mount(&server)
                 .await;
-            let err = warmup_encode_converge(&mock_backend(&server), 30)
+            let err = warmup_encode_converge(&mock_backend(&server), 30, 21)
                 .await
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("dream.encode"), "{err}");
+            assert!(err.contains("dream/runs"), "{err}");
         });
     }
 
