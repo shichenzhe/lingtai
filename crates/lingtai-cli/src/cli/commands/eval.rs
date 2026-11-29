@@ -399,14 +399,15 @@ fn parse_suite(suite: &str) -> Result<usize> {
     Ok(n)
 }
 
-/// k 列表归一：去重升序，越界值（1..=100 外）**滤除**（非钳制——越界 k
-/// 丢弃不折边界），全滤空则报错。
+/// k 列表归一：去重升序，越界值（1..=1000 外）**滤除**（非钳制——越界 k
+/// 丢弃不折边界），全滤空则报错。上限 1000：深召回读数（R@200+）与宽
+/// QA 上下文臂（--k 抬检索 limit）需要（serve 检索面 limit 无上限钳）。
 fn normalize_ks(ks: Vec<usize>) -> Result<Vec<usize>> {
     if ks.is_empty() {
         bail!("--k 至少给一个值");
     }
     let mut ks = ks;
-    ks.retain(|&k| (1..=100).contains(&k));
+    ks.retain(|&k| (1..=1000).contains(&k));
     ks.sort_unstable();
     ks.dedup();
     if ks.is_empty() {
@@ -2334,7 +2335,7 @@ mod tests {
         assert_eq!(normalize_ks(vec![20, 5, 5]).unwrap(), vec![5, 20]);
         assert_eq!(normalize_ks(vec![5]).unwrap(), vec![5]);
         assert!(normalize_ks(vec![]).is_err());
-        assert!(normalize_ks(vec![0, 101]).is_err(), "越界值全滤后为空");
+        assert!(normalize_ks(vec![0, 1001]).is_err(), "越界值全滤后为空");
     }
 
     #[test]
