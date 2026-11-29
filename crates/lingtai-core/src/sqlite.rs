@@ -39,7 +39,12 @@ use crate::model::{
     ProposalKind, ProposalPatch, TranscriptRecord, is_proposal_memory, proposal_kind_of,
 };
 
-/// 建表 DDL（spec §5.1 原文）。
+/// 建表 DDL（spec §5.1 原文）。注意：`idx_memories_ttl` 部分索引**不在**
+/// 本 DDL——R-M93-7（M93 T7b）把它挪进 [`migrate_v21`]：本 DDL 在 open 的
+/// 版本链/自愈判定之前无条件执行，部分索引的 `WHERE expires_at IS NOT
+/// NULL` 在列缺席时报 no such column，会把真·v20 旧库升级与 DBA DROP
+/// COLUMN 残态自愈都拦死在迁移链之前（T7 发现的 M85 真缺陷）。新建库由
+/// 迁移链 v21 步建索引（`user_version=0` 全链跑，列已由本 DDL 先建）。
 const DDL: &str = "
 CREATE TABLE IF NOT EXISTS memories (
   id          TEXT PRIMARY KEY,
@@ -80,7 +85,6 @@ CREATE TABLE IF NOT EXISTS events (
   payload TEXT,
   at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_memories_ttl ON memories (id) WHERE expires_at IS NOT NULL;
 ";
 
 /// memories 表查询列（顺序与 [`row_to_memory`] 的索引对应；M85 v21 起
@@ -566,8 +570,16 @@ fn migrate_v20(conn: &Connection) -> anyhow::Result<()> {
 /// v21 迁移（M85，spec 2026-11-28 R-M85-1）：memories 加 `expires_at TEXT`
 /// （RFC3339 UTC 归一串，NULL = 永续）+ TTL 部分索引（快审 F5：检索面
 /// TTL 门 `has_ttl_memories` 的 EXISTS 谓词走 `WHERE expires_at IS NOT
-/// NULL` 部分索引 O(1)——无 TTL 世界零额外扫描）。与 v20 同房式：幂等
-/// （column_exists/IF NOT EXISTS 守卫）、纯加列不触行、零回填。
+/// NULL` 部分索引 O(1)——无 TTL 世界零额外扫描）。R-M93-7（M93 T7b）：
+/// 本函数是 idx_memories_ttl 的**唯一创建点**（基线 DDL 不再建——部分
+/// 索引的 WHERE 在列缺席时报错，会把真·v20 旧库升级与 DBA 残态自愈拦死
+/// 在迁移链之前）；索引步恒在 `ADD COLUMN` 之后（列在场才 CREATE，新建
+/// 库 v0 全链跑时列已由 DDL 先建、ADD COLUMN 守卫空转）。与 v20 同房式：
+/// 幂等（column_exists/IF NOT EXISTS 守卫）、纯加列不触行、零回填。
+/// 与 PG `MIGRATE_V21` 语句序等价（ADD COLUMN IF NOT EXISTS → CREATE
+/// INDEX IF NOT EXISTS）；满版本库「索引单缺失而列在场」两后端同口径
+/// **不**自愈（PG 探针同为列单探——幂等损失无碍，索引由迁移/新建路径
+/// 保证存在）。
 fn migrate_v21(conn: &Connection) -> anyhow::Result<()> {
     if !column_exists(conn, "memories", "expires_at")? {
         conn.execute("ALTER TABLE memories ADD COLUMN expires_at TEXT", [])
@@ -6785,6 +6797,199 @@ mod tests {
             .unwrap();
         assert_eq!(all.len(), 1, "旧行 NULL 恒过（零漂移）");
         assert!(all[0].expires_at.is_none());
+    }
+
+    /// M93（T7b，R-M93-7）：真·v20 旧库升级——既有
+    /// `memory_ttl_v20_upgrade` 是「版本回拨」合成形态（schema 满建后仅拨
+    /// user_version=20，expires_at 列从未真缺），从未覆盖真旧 schema。本
+    /// 用例手建真 v20 形态（现基线建全表后拆除 v21/v22 全部增量：TTL 列 +
+    /// 部分索引 + untrusted 列 + conflicts 表）+ `user_version=20` → 重开
+    /// 走迁移链升级：升到链尾、idx_memories_ttl 在场（migrate_v21 建）、
+    /// 既有行零漂移、能写带 TTL 记忆并读回。修复前红于基线 DDL 的
+    /// `no such column: expires_at`（open 到不了迁移链——T7b 根因②）。
+    #[tokio::test]
+    async fn memories_ttl_true_v20_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lingtai.db");
+        {
+            let s = SqliteStore::open_with_dims(&path, 2).unwrap();
+            s.add_memory(&nm("v20 时代的永续记忆")).unwrap();
+            let conn = s.inner.conn.lock().unwrap();
+            // 还原真·v20 形态：v21 增量须先 DROP INDEX 再 DROP COLUMN
+            //（列在部分索引 WHERE 里，sqlite 拒删且失败原子）+ v22 增量
+            conn.execute_batch(
+                "DROP INDEX idx_memories_ttl;
+                 ALTER TABLE memories DROP COLUMN expires_at;
+                 ALTER TABLE transcripts DROP COLUMN untrusted;
+                 DROP TABLE conflicts;",
+            )
+            .unwrap();
+            // 前置自证：真·v20 形态成立（列与索引真缺席——非版本回拨）
+            assert!(
+                !column_exists(&conn, "memories", "expires_at").unwrap(),
+                "前置：真·v20 形态 expires_at 列缺席"
+            );
+            conn.pragma_update(None, "user_version", 20).unwrap();
+        }
+        // 重开：真·v20 旧库 → 迁移链升级（修复前死于基线 DDL）
+        let s2 = SqliteStore::open_with_dims(&path, 2).unwrap();
+        let conn = s2.inner.conn.lock().unwrap();
+        let ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION, "升级到链尾");
+        let idx: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_memories_ttl'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx, 1, "migrate_v21 建 idx_memories_ttl 部分索引");
+        drop(conn);
+        // 既有行零漂移：v20 旧行读面照常、expires_at NULL 恒过（零回填）
+        let all = s2
+            .list_memories_ranged(None, None, None, None, None, None, None, true, 100, 0)
+            .unwrap();
+        assert_eq!(all.len(), 1, "v20 旧行读面照常");
+        assert!(
+            all[0].expires_at.is_none(),
+            "旧行 expires_at NULL（零回填）"
+        );
+        // 升级后能写带 TTL 记忆并读回（归一落库）
+        let mut ttl = nm("v20 升级后写入的 TTL 记忆");
+        ttl.expires_at =
+            Some(crate::backend::normalize_expires_at("2099-01-01T00:00:00Z").unwrap());
+        let t = s2.add_memory(&ttl).unwrap();
+        let got = s2.get_memory(&t.id).unwrap().unwrap();
+        assert_eq!(got.body, "v20 升级后写入的 TTL 记忆");
+        assert_eq!(
+            got.expires_at.as_deref(),
+            Some("2099-01-01T00:00:00.000000000Z"),
+            "升级后 TTL 写入归一照常"
+        );
+    }
+
+    /// M93（T7，M85-c 跟进）：v21 结构自愈——memories TTL 面（与 pg
+    /// `pg_memories_ttl_self_heal` 同口径，v22 自愈同房式）：
+    /// `user_version` 已记账（=链尾）但 memories.expires_at 列与
+    /// idx_memories_ttl 被 DROP（SQLite 3.35+ DROP COLUMN 残态；列在部分
+    /// 索引的 WHERE 里，须**先 DROP INDEX 再 DROP COLUMN**——反序报
+    /// "error in index … after drop column"）→ 重开自愈补列补部分索引
+    /// （migrate_v21 幂等重放）；版本账不动、既有行不动（TTL 位随列去、
+    /// 补列恒 NULL = 回永续）；自愈后新写 TTL 记忆照常（归一 + exclude
+    /// 面语义完整）。
+    #[tokio::test]
+    async fn memories_ttl_self_heal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lingtai.db");
+        let (forever_id, ttl_id) = {
+            let s = SqliteStore::open_with_dims(&path, 2).unwrap();
+            let forever = s.add_memory(&nm("自愈前的永续记忆")).unwrap();
+            let mut ttl = nm("自愈前的 TTL 记忆");
+            ttl.expires_at =
+                Some(crate::backend::normalize_expires_at("2099-01-01T00:00:00Z").unwrap());
+            let ttl_row = s.add_memory(&ttl).unwrap();
+            let conn = s.inner.conn.lock().unwrap();
+            // 环境核验（spec §T7 出口）：DROP COLUMN 需 sqlite ≥3.35
+            //（rusqlite bundled 恒满足）；打印入档测试输出便于追溯
+            let ver: String = conn
+                .query_row("SELECT sqlite_version()", [], |r| r.get(0))
+                .unwrap();
+            eprintln!("info: sqlite {ver}（v21 自愈用例 DROP COLUMN 需 ≥3.35）");
+            conn.execute_batch(
+                "DROP INDEX idx_memories_ttl;
+                 ALTER TABLE memories DROP COLUMN expires_at;",
+            )
+            .unwrap();
+            // user_version 保持链尾（已记账残态——自愈面，非迁移面）。
+            // 前置自证：残态成立（PRAGMA table_info 列真缺席——重开补回
+            // 才可归因自愈分支）
+            assert!(
+                !column_exists(&conn, "memories", "expires_at").unwrap(),
+                "前置：DROP 后 memories.expires_at 缺席"
+            );
+            (forever.id, ttl_row.id)
+        };
+        // 重开：列缺失但已记账 → migrate_v21 自愈补列补索引
+        let s2 = SqliteStore::open_with_dims(&path, 2).unwrap();
+        let conn = s2.inner.conn.lock().unwrap();
+        let ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION, "自愈不动版本账");
+        assert!(
+            column_exists(&conn, "memories", "expires_at").unwrap(),
+            "自愈补回 memories.expires_at 列（PRAGMA table_info）"
+        );
+        let idx: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_memories_ttl'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx, 1, "自愈补回 idx_memories_ttl 部分索引");
+        drop(conn);
+        // 既有行仍在且字段值不丢；TTL 位随列去、补列恒 NULL = 回永续
+        let got = s2.get_memory(&ttl_id).unwrap().unwrap();
+        assert_eq!(
+            got.body, "自愈前的 TTL 记忆",
+            "自愈不丢既有行（字段值不丢）"
+        );
+        assert_eq!(got.expires_at, None, "TTL 位随列去、补列恒 NULL = 回永续");
+        // 自愈后新写 TTL 记忆照常：归一落库 + exclude 面语义完整
+        let mut fresh = nm("自愈后的新 TTL 记忆");
+        fresh.expires_at =
+            Some(crate::backend::normalize_expires_at("2099-06-01T00:00:00Z").unwrap());
+        let fr = s2.add_memory(&fresh).unwrap();
+        assert_eq!(
+            fr.expires_at.as_deref(),
+            Some("2099-06-01T00:00:00.000000000Z"),
+            "自愈后新写 TTL 归一照常"
+        );
+        let mut gone = nm("自愈后的已过期记忆");
+        gone.expires_at =
+            Some(crate::backend::normalize_expires_at("2020-01-01T00:00:00Z").unwrap());
+        let g = s2.add_memory(&gone).unwrap();
+        let vis = s2
+            .list_memories_ranged(None, None, None, None, None, None, None, true, 100, 0)
+            .unwrap();
+        let ids: Vec<&str> = vis.iter().map(|m| m.id.as_str()).collect();
+        assert!(
+            ids.contains(&forever_id.as_str()) && ids.contains(&ttl_id.as_str()),
+            "既有行 exclude 面照常可见（补列 NULL = 永续）"
+        );
+        assert!(ids.contains(&fr.id.as_str()), "新 TTL 行照常可见");
+        assert!(!ids.contains(&g.id.as_str()), "新过期行 exclude 面隐身");
+    }
+
+    /// M93（T7b，R-M93-7）：满版本库索引在场断言——idx_memories_ttl
+    /// 从基线 DDL 挪入 migrate_v21 后：新建库（`user_version=0` 全链跑，
+    /// v21 步建索引）与满版本库重开（自愈探针只看列、不重放索引——已记
+    /// 账库 open 不再重放该 CREATE，幂等损失无碍）都保有该部分索引。
+    /// 锁「索引由迁移/新建路径保证存在」的库级不变量。
+    #[tokio::test]
+    async fn memories_ttl_index_present_fresh_and_full_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lingtai.db");
+        let idx_count = |s: &SqliteStore| -> i64 {
+            let conn = s.inner.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT count(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_memories_ttl'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let s = SqliteStore::open_with_dims(&path, 2).unwrap();
+        assert_eq!(idx_count(&s), 1, "新建库（迁移链 v21 步）建部分索引");
+        drop(s);
+        let s2 = SqliteStore::open_with_dims(&path, 2).unwrap();
+        assert_eq!(idx_count(&s2), 1, "满版本库重开索引仍在场（零漂移）");
     }
 
     /// M86（A6/A3）：v21 形态旧库升 v22 迁移路径——transcripts.untrusted
