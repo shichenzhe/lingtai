@@ -239,8 +239,8 @@
 | `/api/stats` | GET | 已认证 | 只读统计（dream 段恒五键冻结） |
 | `/api/l0` | GET | 已认证 | L0 会话摘要（`[gen] l0=false` → 404） |
 
-- `GET /api/graph?seed=&hops=1|2&scope=`——记忆图谱邻域：ACL 同索引视图**再加**行级 fail-closed 谓词（两道门）；seed 悬空 → 404；hops 越界或非数字 → 400。REST-only、additive。
-- `GET /api/graph/entities?seed=<名>&hops=1|2&scope=`——实体图谱邻域：seed 是实体名，归一化后先精确匹配 canonical 名、再查别名表，两处都未命中 → 404。
+- `GET /api/graph?seed=&hops=1|2&scope=`——记忆图谱邻域：ACL 同索引视图**再加**行级 fail-closed 谓词（两道门）；seed 悬空 → 404；hops 越界或非数字 → 400。TTL 隐身：边所连端点记忆的 `expires_at` 已过期（含 ≤ now 边界）即从图查询隐身——任一端过期该边不返回、过期端点不成节点，全部邻边过期时答 200 空态而非 404（seed 存在性走 get 直取，TTL = 检索不可见而非不存在）；`expires_at` 解析失败 fail-open 不过滤；底账行保留不删。REST-only、additive。
+- `GET /api/graph/entities?seed=<名>&hops=1|2&scope=`——实体图谱邻域：seed 是实体名，归一化后先精确匹配 canonical 名、再查别名表，两处都未命中 → 404。TTL 隐身：边的源记忆 `expires_at` 已过期（含 ≤ now 边界）即从图查询隐身——源记忆过期的三元组不返回，全部邻边均隐身时 seed 以 degree=0 单节点形态 200 返回（与「无关系的 hit」同形态）；`expires_at` 解析失败 fail-open 不过滤；底账行保留不删。
   - 节点携带**子图内**无向 `degree`；边保持有向三元组并携带溯源 `source_memory_id`（底账语义，不按状态过滤）；
   - 命中但无关系时返回 200 单节点、degree=0；hops 越界 → 400；
   - REST-only——MCP wire 不动。
