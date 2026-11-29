@@ -198,6 +198,8 @@ pub fn truncate_chars(s: &str, n: usize) -> String {
 /// `session_key` 来源于 adapter（文件 stem 或库内 id）；`-wNNN` 后缀保每窗
 /// 独立成行（capture upsert 键 = (owner, machine, session_id)，同键多窗
 /// 段会互相 DELETE+INSERT 替换——后缀防互吃）。
+/// M91 T7 起 thin 包装：切段本体在 [`segment_with_indices`]（段 ↔ 消息
+/// 下标映射的公共层辅助，eval 段↔轮 gold 消费），本口签名/行为零改动。
 pub fn segment_session(
     agent: &str,
     project: &str,
@@ -205,15 +207,33 @@ pub fn segment_session(
     msgs: Vec<RawMsg>,
     st: &mut IngestStats,
 ) -> Vec<IngestSegment> {
-    let mut out = Vec::new();
-    let mut win: Vec<&RawMsg> = Vec::with_capacity(WINDOW_MSGS);
+    segment_with_indices(agent, project, session_key, msgs, st)
+        .into_iter()
+        .map(|(seg, _)| seg)
+        .collect()
+}
+
+/// [`segment_session`] 的带下标形态（M91 T7）：每段随附**窗内消息下标集**
+///（输入 `msgs` 的 0 起下标，段序保序）——切段消费方需要「段 ↔ 消息」
+/// 映射时免重放外挂推算（eval 管线化播种的段↔轮 gold 判定：gold 轮 ∈
+/// 段覆盖集即命中）。切段判定/截断/命名与 [`segment_session`] 同一实现
+/// 单点（本函数是本体，后者是薄包装——两口行为由同源保证等价）。
+pub fn segment_with_indices(
+    agent: &str,
+    project: &str,
+    session_key: &str,
+    msgs: Vec<RawMsg>,
+    st: &mut IngestStats,
+) -> Vec<(IngestSegment, Vec<usize>)> {
+    let mut out: Vec<(IngestSegment, Vec<usize>)> = Vec::new();
+    let mut win: Vec<(usize, &RawMsg)> = Vec::with_capacity(WINDOW_MSGS);
     let window = chrono::Duration::minutes(WINDOW_MINS);
     fn flush(
         agent: &str,
         project: &str,
         session_key: &str,
-        win: &mut Vec<&RawMsg>,
-        out: &mut Vec<IngestSegment>,
+        win: &mut Vec<(usize, &RawMsg)>,
+        out: &mut Vec<(IngestSegment, Vec<usize>)>,
         st: &mut IngestStats,
     ) {
         if win.is_empty() {
@@ -221,7 +241,7 @@ pub fn segment_session(
         }
         let mut content = win
             .iter()
-            .map(|m| format!("{} {}", if m.user { "[U]" } else { "[A]" }, m.text))
+            .map(|(_, m)| format!("{} {}", if m.user { "[U]" } else { "[A]" }, m.text))
             .collect::<Vec<_>>()
             .join("\n");
         if content.chars().count() > MAX_SEGMENT_CHARS {
@@ -229,23 +249,27 @@ pub fn segment_session(
             st.segments_truncated += 1;
         }
         let session_id = format!("{session_key}-w{:03}", out.len() + 1);
-        out.push(IngestSegment {
-            session_id,
-            project: project.to_string(),
-            agent: agent.to_string(),
-            at: win[0].ts_raw.clone(),
-            content,
-        });
+        out.push((
+            IngestSegment {
+                session_id,
+                project: project.to_string(),
+                agent: agent.to_string(),
+                at: win[0].1.ts_raw.clone(),
+                content,
+            },
+            // 窗内消息下标集（0 起输入序——段 ↔ 消息映射的事实体）
+            win.iter().map(|(i, _)| *i).collect(),
+        ));
         win.clear();
     }
-    for m in &msgs {
-        if let Some(anchor) = win.first() {
+    for (i, m) in msgs.iter().enumerate() {
+        if let Some((_, anchor)) = win.first() {
             let span = m.ts.signed_duration_since(anchor.ts);
             if span >= window || win.len() >= WINDOW_MSGS {
                 flush(agent, project, session_key, &mut win, &mut out, st);
             }
         }
-        win.push(m);
+        win.push((i, m));
     }
     flush(agent, project, session_key, &mut win, &mut out, st);
     out
@@ -418,5 +442,34 @@ mod tests {
         assert_eq!(segs[0].at, "2026-11-15T02:00:00Z");
         assert_eq!(segs[0].content, "[U] m");
         assert!(!machine_name().is_empty(), "hostname -s 非空兜底");
+    }
+
+    /// M91 T7：带下标形态的段 ↔ 消息映射——三轮两窗切（时间窗），各段
+    /// 随附窗内消息下标集（0 起输入序，段序保序）；与 [`segment_session`]
+    /// 薄包装同源等价（段字段逐一相等）。
+    #[test]
+    fn segment_with_indices_maps_windows_to_message_indices() {
+        let msgs = vec![
+            mk("2026-11-15T02:00:00Z", true, "m0"),
+            mk("2026-11-15T02:10:00Z", false, "m1"),
+            mk("2026-11-15T02:40:00Z", true, "m2"), // 距锚 40min → 新窗
+        ];
+        let mut st = IngestStats::default();
+        let idx_segs = segment_with_indices("eval", "synth", "k", msgs, &mut st);
+        assert_eq!(idx_segs.len(), 2, "40min 跨窗切成两段");
+        assert_eq!(idx_segs[0].1, vec![0, 1], "段 1 覆盖轮 0/1");
+        assert_eq!(idx_segs[1].1, vec![2], "段 2 覆盖轮 2");
+        assert_eq!(idx_segs[0].0.session_id, "k-w001");
+        assert_eq!(idx_segs[1].0.session_id, "k-w002");
+        // 与薄包装同源等价：同输入下段字段逐一相等
+        let msgs2 = vec![
+            mk("2026-11-15T02:00:00Z", true, "m0"),
+            mk("2026-11-15T02:10:00Z", false, "m1"),
+            mk("2026-11-15T02:40:00Z", true, "m2"),
+        ];
+        let mut st2 = IngestStats::default();
+        let plain = segment_session("eval", "synth", "k", msgs2, &mut st2);
+        let idx_plain: Vec<IngestSegment> = idx_segs.into_iter().map(|(seg, _)| seg).collect();
+        assert_eq!(plain, idx_plain, "两口切段行为同源等价");
     }
 }

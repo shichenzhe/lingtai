@@ -474,6 +474,23 @@ impl RestBackend {
             .hits)
     }
 
+    /// M91 T7（eval 管线化播种臂）：`/api/search` 完整响应的失败分级
+    /// 取数——hits 与 additive `transcript_hits` 两键一并透出（serve 端
+    /// 已渲染的 DTO 直通；transcript 通道关 / 旧服务端 / 无匹配 → 空集，
+    /// [`serde(default)`] 三形态容忍）。消费面 = eval `--sow pipeline`
+    /// 打分循环（ranked 段 id 取 transcript_hits，QA 上下文吃渲染
+    /// snippet）——失败分级与 [`search_with_limit_graded`] 同口径。
+    pub async fn search_hits_transcripts_graded(
+        &self,
+        query: &str,
+        type_: Option<&str>,
+        scope: Option<&str>,
+        limit: usize,
+    ) -> std::result::Result<(Vec<MemoryDto>, Vec<TranscriptHitDto>), SearchError> {
+        let resp = self.search_fetch_graded(query, type_, scope, limit).await?;
+        Ok((resp.hits, resp.transcript_hits))
+    }
+
     /// `/api/search` 的取数本体（两 trait/CLI 口共用单点）：GET + 解码
     /// 完整响应（`hits` + M47 T3 additive `graph_hits`——键缺席解码为
     /// 空集，旧服务端零破坏）。

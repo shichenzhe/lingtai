@@ -46,6 +46,10 @@
 //!   LongMemEval = `question_type` 原样（single-session-user /
 //!   multi-session / temporal-reasoning / …）。
 //! - tags：空白 tag 剔除（T1 递延的把关在此：loader 只透传不校验）。
+//! - `at`（M91 T7，`--sow pipeline` 切段事实源）：LOCOMO = 原始轮
+//!   `timestamp` 原串透传（官方形态可能无时区 offset，eval 侧归一解析）；
+//!   LongMemEval 按可得性取会话级 `haystack_dates`（date-only 原串），
+//!   null/缺失 → None **不造**（eval 侧确定性合成时序兜底）。
 //!
 //! 未知字段一律忽略（serde 缺省），保守不炸；字段假设见各结构体注释。
 
@@ -56,12 +60,18 @@ use anyhow::{Context, Result};
 // ---- 输出 DTO（loader schema：eval.rs parse_dataset_file 的 wire 形态） ----
 
 /// 输出 memory（title 不产——原始轮次无自然标题；tags 空则不写键）。
+/// M91 T7 增 `at`（轮级事件时间原串透传：LOCOMO 原始轮 `timestamp` /
+/// LongMemEval 会话级 `haystack_dates` 按可得性；缺失 → None **不造**
+/// ——eval `--sow pipeline` 切段与段直写 `at` 的事实源，缺者由 eval 侧
+/// 确定性合成时序兜底）。键缺省不出现（wire 向后兼容）。
 #[derive(Debug, serde::Serialize, PartialEq)]
 pub struct OutMemory {
     pub(crate) id: String,
     pub(crate) body: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) at: Option<String>,
 }
 
 /// 输出 query（subset 缺失 → loader 侧缺省 "all"；answer 缺失 → 键不
@@ -170,6 +180,8 @@ struct LocomoQa {
 }
 
 /// 单轮（实测键：speaker/dia_id/text；含图轮次的 img_url 等键忽略）。
+/// M91 T7：`timestamp`（原始轮事件时间串——官方数据无时区 offset 的
+/// 形态原样透传，eval 侧归一解析）缺省容错，缺失 → at None 不造。
 #[derive(Debug, serde::Deserialize)]
 struct LocomoTurn {
     #[serde(default)]
@@ -179,6 +191,8 @@ struct LocomoTurn {
     #[serde(default)]
     dia_id: Option<String>,
     text: String,
+    #[serde(default)]
+    timestamp: Option<String>,
 }
 
 // ---- LongMemEval 原始 schema（对照官方 README「Dataset Format」） ----
@@ -307,6 +321,7 @@ pub fn convert_locomo(raw: &str) -> Result<(OutDataset, Stats)> {
                     tags: clean_tags(vec!["locomo".to_string(), format!("session-{n}")]),
                     id,
                     body,
+                    at: t.timestamp.clone(),
                 });
                 st.memories += 1;
             }
@@ -401,6 +416,14 @@ pub fn convert_longmemeval(raw: &str) -> Result<(OutDataset, Stats)> {
                     tags: clean_tags(vec!["longmemeval".to_string(), format!("session-{sid}")]),
                     id: id.clone(),
                     body,
+                    // M91 T7：LME 无轮级 timestamp，按可得性取会话级
+                    // haystack_dates（date-only 原串透传，eval 侧归一）；
+                    // null/缺失 → None 不造
+                    at: if date.is_empty() {
+                        None
+                    } else {
+                        Some(date.to_string())
+                    },
                 });
                 st.memories += 1;
                 ids.push(id);
