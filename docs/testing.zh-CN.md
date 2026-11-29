@@ -138,7 +138,8 @@ QA 面沿既有旗标与注入（`--qa-judge`〔+细化旗标〕+ `LINGTAI_EVAL_
 - bge-m3（现行）：R@5/R@20/MRR/QA = 0.8359/0.9416/0.7918/0.7471。
 - Qwen3-Embedding-0.6B-8bit：0.7720/0.8729/0.7477/0.7276——候选双召回档负 6-7pp（分层：cross-topic 候选反超 +10pp，但 profile −26.7pp / temporal −7.7pp 拖垮整体）。
 - **裁定：bge-m3 留任默认（读数背书）。**
-- 口径 caveat：Qwen3-Embedding 是 instruction-aware 模型（query 侧需 `Instruct: … Query: …` 前缀才满发挥），而灵台 Embedder 调用面裸 query 直调——裸 query 臂量的是 0.6B 档的**欠优用法**而非其上限。公平重测走 per-model instruction 前缀调用面（`query_prefix`，仅查询侧）；同数据集带前缀臂 C：0.7964/0.9030/0.7541/0.7432——前缀较裸 query 臂 B 回升 +2.4/+3.0pp 召回，但仍全面落后 bge-m3 约 4pp（分层 B→C：cross-topic 0.55→0.60、profile 0.60→0.667、temporal 0.662→0.692）。
+- 口径 caveat：Qwen3-Embedding 是 instruction-aware 模型（query 侧需 `Instruct: … Query: …` 前缀才满发挥），而灵台 Embedder 调用面裸 query 直调——裸 query 臂量的是 0.6B 档的**欠优用法**而非其上限。
+- 公平重测走 per-model instruction 前缀调用面（`query_prefix`，仅查询侧）。同数据集带前缀臂 C：0.7964/0.9030/0.7541/0.7432——前缀较裸 query 臂 B 回升 +2.4/+3.0pp 召回，但仍全面落后 bge-m3 约 4pp（分层 B→C：cross-topic 0.55→0.60、profile 0.60→0.667、temporal 0.662→0.692）。
 - **一轮终局裁定：本负载（中文技术记忆语料）bge-m3 留任默认——0.6B 档满血仍负；「gold 双路 top-100 不进」天花板的剩余路径 = 8B 档（4096 维，维度迁移 + 推理慢，增幅存疑）或领域微调嵌入。**
 
 **二轮，8B 档（2026-11-28；devqa-v4，219 查询 × 1342 语料 A′/D′ 双臂重跑；同 judge 同 chat，嵌入唯一变量）**：
@@ -196,11 +197,27 @@ v4 devlog 冻结库（1342 记忆、8565 link 边、混合形态带嵌入、219 
 
 ### 3.3 特性族清单
 
-- **提案族**：PG 真库参数化双后端矩阵同载——propose 校验链（缺目标 / 目标非 active / 提案嵌套提案 / 单开提案互斥 / 成功形态逐字段）、apply 单事务（edit：版本链快照+全量改写+提案归档；deprecate：目标置 conflict）、驳回零副作用、目标 archived 双拒（propose 与 apply 均拒）。
-- **反馈族**：core 门面（枚举校验 / 缺目标 NotFound / 事件行形态——kind、payload 键含缺省 null 的 `query`、actor）+ serve 路由族（采集门与错误码矩阵、reader 门 403、无鉴权 actor 回落 `x-lingtai-actor`、summary 聚合正确性：计票 / 净负排序 / 时间窗 / scope 前缀 / limit 截断 / 可见性过滤）+ MCP wire（tools/list 第八件在列、direct 面 owner 门三态带事件回读、rest 中继 wiremock 契约锁定）；事件写入本身走既有双后端 `append_event` 公共路径——无新 SQL 面。
-- **transcripts 检索族**：store 层双后端等价矩阵（sqlite inline `list_transcripts_filter_query_range_order_paging` / `list_transcripts_summary_projection` + PG 参数化同名断言组——等值×4 过滤矩阵单独与组合、q 子串命中/不命中含 `%`/`_`/`\` 字面转义与 ASCII 大小写不敏感、时间窗闭区间两界、`at DESC, id ASC` 并列确定性、limit/offset 翻页窗口完整性、摘要投影 excerpt 200 截断/字符数口径含中文、空集）+ serve 路由族 `tests/transcripts_list.rs`（九例：超管全量列表+过滤栈、无鉴权全量+owner 入参可用、q 大小写不敏感+% 字面、普通用户 owner 硬门入参无视、空串参数与非法 RFC3339 → 400、limit 钳 1/100+offset 窗口、裸数组摘要投影不出 content、既有行 id 下钻零回归）。
-- **as-of 族**：store 层双后端等价矩阵（sqlite inline `get_memory_as_of_intervals_and_boundaries` + PG 参数化 `get_memory_as_of_equivalent_across_backends`——定界矩阵：`T < at(v1)` → v1 初态 / 区间内 → 对应快照 / `at ≥` 末条快照 → 当前行 / `T == at(vK)` 严格大于边界 → vK 之后形态 / 跨回滚链（回滚本身也是变更——as-of 跨回滚正确）/ 未知 id → None / 空 at → Invalid）+ `tests/serve.rs` serve 路由族（三区间 + T 等于末条快照边界且 `as_of_version` 为 JSON null、`as_of` 回显归一 UTC 串含 `+08:00` 偏移形态、无 at 与未知查询参 → 双键不出现——零漂移、空串/坏格式/缺时区 → 400、未知 id → 404、reader 门按命中形态 scope 判、quiet 断言——`last_accessed_at` 不动而缺省 GET 仍喂 recency）。
-- **别名/消歧族**：v18 迁移双后端（手工构造 v17 形态库升级无感——版本推进表补上、探针丢表自愈、`UNIQUE(scope, alias)` 库级兜底）；store 三方法等价矩阵（同目标重链幂等 no-op / 异目标链 → Invalid / 别名撞任何既有 canonical 名 → Invalid / resolve + list 的 names 过滤与全量两形态）；`lingtai-dream` entity pass 三级判同族（别名精确命中复用 canonical id 不新建行、LLM same 落别名且 canonical 名不变 + 事件 additive 计数键 + 判同输入恒脱敏、distinct 否决 → 新建 + `ea:` memo 经水位回拨重扫零 LLM 调用实证、判同失败计数跳过且水位照常推进）；`lingtai-core` 查询侧解析族（别名命中解析进种子且 `graph_hits` wire 不变、MIN_MATCH_CHARS 长度门对别名与 canonical 名同口径、别名拉取失败 **fail-open**——只丢扩展候选不丢搜索主路）。
+- **提案族**——PG 真库参数化双后端矩阵同载：
+  - propose 校验链：缺目标 / 目标非 active / 提案嵌套提案 / 单开提案互斥 / 成功形态逐字段；
+  - apply 单事务——edit：版本链快照+全量改写+提案归档；deprecate：目标置 conflict；
+  - 驳回零副作用；
+  - 目标 archived 双拒（propose 与 apply 均拒）。
+- **反馈族**：
+  - core 门面——枚举校验 / 缺目标 NotFound / 事件行形态：kind、payload 键含缺省 null 的 `query`、actor；
+  - serve 路由族——采集门与错误码矩阵、reader 门 403、无鉴权 actor 回落 `x-lingtai-actor`、summary 聚合正确性：计票 / 净负排序 / 时间窗 / scope 前缀 / limit 截断 / 可见性过滤；
+  - MCP wire——tools/list 第八件在列、direct 面 owner 门三态带事件回读、rest 中继 wiremock 契约锁定；
+  - 事件写入本身走既有双后端 `append_event` 公共路径——无新 SQL 面。
+- **transcripts 检索族**：
+  - store 层双后端等价矩阵——sqlite inline `list_transcripts_filter_query_range_order_paging` / `list_transcripts_summary_projection` + PG 参数化同名断言组：等值×4 过滤矩阵单独与组合；q 子串命中/不命中含 `%`/`_`/`\` 字面转义与 ASCII 大小写不敏感；时间窗闭区间两界；`at DESC, id ASC` 并列确定性；limit/offset 翻页窗口完整性；摘要投影 excerpt 200 截断/字符数口径含中文；空集；
+  - serve 路由族 `tests/transcripts_list.rs` 九例——超管全量列表+过滤栈；无鉴权全量+owner 入参可用；q 大小写不敏感+% 字面；普通用户 owner 硬门入参无视；空串参数与非法 RFC3339 → 400；limit 钳 1/100+offset 窗口；裸数组摘要投影不出 content；既有行 id 下钻零回归。
+- **as-of 族**：
+  - store 层双后端等价矩阵——sqlite inline `get_memory_as_of_intervals_and_boundaries` + PG 参数化 `get_memory_as_of_equivalent_across_backends`，定界矩阵：`T < at(v1)` → v1 初态 / 区间内 → 对应快照 / `at ≥` 末条快照 → 当前行 / `T == at(vK)` 严格大于边界 → vK 之后形态 / 跨回滚链（回滚本身也是变更——as-of 跨回滚正确）/ 未知 id → None / 空 at → Invalid；
+  - `tests/serve.rs` serve 路由族——三区间 + T 等于末条快照边界且 `as_of_version` 为 JSON null；`as_of` 回显归一 UTC 串含 `+08:00` 偏移形态；无 at 与未知查询参 → 双键不出现（零漂移）；空串/坏格式/缺时区 → 400；未知 id → 404；reader 门按命中形态 scope 判；quiet 断言——`last_accessed_at` 不动而缺省 GET 仍喂 recency。
+- **别名/消歧族**：
+  - v18 迁移双后端——手工构造 v17 形态库升级无感（版本推进表补上）；探针丢表自愈；`UNIQUE(scope, alias)` 库级兜底；
+  - store 三方法等价矩阵——同目标重链幂等 no-op / 异目标链 → Invalid / 别名撞任何既有 canonical 名 → Invalid / resolve + list 的 names 过滤与全量两形态；
+  - `lingtai-dream` entity pass 三级判同族——别名精确命中复用 canonical id 不新建行；LLM same 落别名且 canonical 名不变 + 事件 additive 计数键 + 判同输入恒脱敏；distinct 否决 → 新建 + `ea:` memo 经水位回拨重扫零 LLM 调用实证；判同失败计数跳过且水位照常推进；
+  - `lingtai-core` 查询侧解析族——别名命中解析进种子且 `graph_hits` wire 不变；MIN_MATCH_CHARS 长度门对别名与 canonical 名同口径；别名拉取失败 **fail-open**（只丢扩展候选，不丢搜索主路）。
 
 ## 4. 验收脚本体系
 
@@ -220,7 +237,12 @@ v4 devlog 冻结库（1342 记忆、8565 link 边、混合形态带嵌入、219 
 - accept-m1（基线契约，永冻结身份保留）/ m2 / m5 / m7 / m8 / m9 / m30 / m31 / m32 / m44 / m46——内容零改动，头部有精简裁定标记，复跑直接 bash 路径。
 - cleanup-tmp.sh——残留清理。
 
-归档面的 cargo 覆盖：dream 十 pass 专测 13 文件、MCP wire 三件（direct/rest/smoke_stdio）、`tests/{handoffs,project_team}.rs`、cli real-serve e2e（auth_tests/doctor/embed/pull/watch/local 系列；集群角色拆分带 `bin_e2e.rs` 集群双进程用例 `cluster_roles_two_process_e2e`——同库 api+worker：并存、api 写入落库、第二 worker fail-fast、worker 停后 api 独立存活；依赖 PG 容器，容器未起 skip-warn 降级）。
+归档面的 cargo 覆盖：
+
+- dream 十 pass 专测 13 文件；
+- MCP wire 三件（direct/rest/smoke_stdio）；
+- `tests/{handoffs,project_team}.rs`；
+- cli real-serve e2e——auth_tests/doctor/embed/pull/watch/local 系列；集群角色拆分带 `bin_e2e.rs` 集群双进程用例 `cluster_roles_two_process_e2e`：同库 api+worker——并存、api 写入落库、第二 worker fail-fast、worker 停后 api 独立存活；依赖 PG 容器，容器未起 skip-warn 降级。
 
 **已知缺口** = 全链串联视角（真 serve+调度器+stub LLM 的 bash 端到端，如 /review 观测 e2e、管理面 UI）退出日常验证面——见 frozen-contracts.md 条款 1 脚本精简条。
 
