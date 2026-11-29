@@ -97,7 +97,7 @@ Refinement flags (all effective only while `--qa-judge` is on; default off = zer
 ### 1.5 Execution efficiency rules
 
 - `--data-dir <PATH>` — reuse a pre-warmed store across arms. The directory carries an `eval-seed-map.json` corpus fingerprint, double-guarded with explicit errors. **Iron rule: every arm of a multi-arm run gets its own `cp -r` copy** — retrieval hits trigger `touch_accessed` write-backs, and a shared path cross-contaminates the recency ledger.
-- `--warmup-secs <N>` — wait for the graph edge set to converge: polls `/api/graph` with 8 samples; three consecutive readings flat across two intervals = converged. Only meaningful once `[llm.chat]` is configured so the link pass produces edges.
+- `--warmup-secs <N>` — for the memory-seeded arms, wait for the graph edge set to converge: polls `/api/graph` with 8 samples; three consecutive readings flat across two intervals = converged. Only meaningful once `[llm.chat]` is configured so the link pass produces edges. For `--sow pipeline` the wait switches to the encode target: polls the cumulative `dream.encode` `transcripts_scanned` (summed over `GET /api/dream/runs`) until it reaches the seeded segment count — a deterministic target, not interval flatness (the per-round stats reading stays flat while an LLM round is in flight and false-converges; M91 T8 finding).
 - Seeding/heterogenization run at concurrency 8; **scoring stays serial** — recency write-back ordering is the precondition for cross-arm comparability.
 - For LLM-arm speedups see also `[llm.chat] enable_thinking`.
 

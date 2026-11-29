@@ -99,7 +99,7 @@ QA 面复用同一批旗标与注入（§1.3）。
 ### 1.5 执行效率规则
 
 - `--data-dir <PATH>`——预热库跨臂复用。目录含 `eval-seed-map.json` 语料指纹，双守卫明确报错。**铁律：多臂每臂 `cp -r` 副本**——检索命中触发 `touch_accessed` 回写，共享路径会互相污染 recency 记录。
-- `--warmup-secs <N>`——图边集收敛等待：8 样本轮询 `/api/graph`，连续两间隔三读数持平即收敛；配 `[llm.chat]` 让 link pass 产边后才有意义。
+- `--warmup-secs <N>`——memory 播种臂：图边集收敛等待，8 样本轮询 `/api/graph`，连续两间隔三读数持平即收敛；配 `[llm.chat]` 让 link pass 产边后才有意义。`--sow pipeline` 臂换 encode 目标制：轮询 `GET /api/dream/runs` 全量累计 `dream.encode` 的 `transcripts_scanned` 至播种段数——确定性目标而非间隔持平（stats 的逐轮读数在 LLM 轮在飞期间恒持平会伪收敛；M91 T8 实测发现）。
 - 播种/异质化并发 8，**打分保持串行**——recency 回写时序是跨臂可比性前提。
 - LLM 臂提速另见 `[llm.chat] enable_thinking`。
 
