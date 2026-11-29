@@ -21,6 +21,8 @@ The authoritative clauses of the frozen contracts (stats five keys / MCP wire / 
 - **L3 — the adaptation (`lingtai-mcp` + `integrations/`).** What Agent clients actually touch: the MCP eight-tool surface over stdio or http, the per-machine local gateway (8421), and the Claude Code hooks package (session-start / session-end / precompact).
 - **L4 — the governance.** The human review surfaces and guardrails layered over everything: the `/review` queue, write gates (`require_approval`), TTL and retention, the conflicts adjudication queue, ACL/team/tier management, the append-only events audit, and per-user export/purge.
 
+![Five-layer architecture](images/architecture-layers.svg)
+
 ### Quick numbers
 
 | Face | Count |
@@ -50,6 +52,8 @@ Design principles (derived from early pain points, established at kickoff):
 5. **Dual-backend equivalence** — one set of behavioral semantics, test-by-test equivalent on SQLite and PostgreSQL (retrieval, filtering, and migration included).
 
 ## 2. Overall Architecture
+
+This chapter hands out three maps, top to bottom: the crate topology (§2.1), the runtime modes and ports (§2.2), and the rationale behind the technology choices (§2.3).
 
 ### 2.1 Workspace Topology
 
@@ -155,6 +159,8 @@ serve defaults to port **8420**; the local gateway to **8421**. watch's `interva
 - **tokio fully async**; rusqlite isolated via `on_blocking_pool`.
 
 ## 3. Data Model
+
+The data model spans nineteen core tables: §3.1 gives the inventory and the authoritative DDL, §3.2 the migration ledger v1..v22, §3.3 the memory state machine and lifecycle.
 
 ### 3.1 The Nineteen Core Tables (SQLite DDL authoritative form; PG mirrors the shape)
 
@@ -479,10 +485,12 @@ new write ──> pending ──────────────────
 - **Graphiti semantic alignment (honest)**: against Zep/Graphiti's bi-temporal model —
   - LingTai's as-of answers **"what did this memory look like at T"** on a single **system-time** axis ordered by change (the snapshot-chain row form);
   - a conflict/archived memory's on-chain snapshot `at` plays the role of Graphiti's `invalid_at` (soft invalidation keeps the row — conflict/archived is a status flip, the pre-flip form stays chained);
-  - LingTai does **not** claim business-time "which facts were true at T" — that needs `valid_at` inside the memory body (the directional gap marked 2026-11-15, deferred as an independent line);
+  - LingTai does **not** claim business-time "which facts were true at T" — that needs `valid_at` inside the memory body, a marked directional gap deferred as an independent line;
   - edge-level dual-time columns are likewise deferred (entity_relations carry only created_at — LingTai models change history as row-level snapshot chains, not edge attributes; a shape difference recorded as-is).
 
 ## 4. Scope and Access Control
+
+scope is the first dimension of access control: §4.1 defines the namespaces, §4.2 gives the row-level filter predicate, §4.3 the prefix syntax, §4.4 the ACL and management surface.
 
 ### 4.1 scope Namespaces
 
@@ -672,6 +680,10 @@ MCP client                                          lingtai serve
 
 ## 6. Retrieval Subsystem (hybrid)
 
+Retrieval is a hybrid pipeline: BM25 and vector two-road recall, RRF fusion, then weighting and optional precision passes. §6.1 walks the pipeline, §6.2 gives the parameter defaults and calibration conclusions, §6.3 the time filtering.
+
+![Hybrid retrieval pipeline](images/retrieval-pipeline.svg)
+
 ### 6.1 Pipeline (`Lingtai::hybrid_search`)
 
 ```
@@ -712,7 +724,7 @@ query ──┬─> BM25 road (single wiring point Lingtai::bm25_channel) ──
               truncate to limit and return
 ```
 
-(The retrieval graph road — a third RRF road over memory edges — was removed 2026-11-25: the real-corpus A/B measured a uniform negative gain at both w=0.1/0.3 — MRR 0.8531→0.688 (-19.4%), r@5 0.9725→0.9450 — weight-independent, the third road itself pollutes ranking; `graph_weight`/`edge_weight_floor`/`rrf_add_road`/explain `graph_rank` are gone. The edge layer stays — see the last bullet of this section.)
+(There is no third graph-retrieval road: an RRF road over memory edges once measured negative on real corpus and was abolished — the verdict rationale and the readings live in [docs/frozen-contracts.md](frozen-contracts.md) clause 7; `graph_weight`/`edge_weight_floor`/`rrf_add_road`/explain `graph_rank` do not exist in the current code. The edge layer stays as shared infrastructure — see the last bullet of this section.)
 
 - **BM25 road (single wiring point)**: `StoreBackend` gains `bm25_native() -> bool` and `bm25_search(query_tokens, filter, cap)` —
   - **None = no built-in channel, the facade falls back to local tantivy** (sqlite always false / the PG escape hatch); **Some = backend-owned** (pg_search mode); **Err = error channel**, SQL failures propagate as-is fail-closed, never swallowed into degraded service;
@@ -730,17 +742,33 @@ query ──┬─> BM25 road (single wiring point Lingtai::bm25_channel) ──
   - Backfilled at the two facade choke points: the fusion road assembles from the by-id candidate metadata, zero extra queries; the pure-BM25 degraded road batch-fetches `memories_by_ids` ≤limit after truncation, failure warns and leaves empty — availability-side degradation.
   - The tantivy / pg_search engine roads construct it empty for the facade to fill (both tracks equivalent); the sync-contract face and dream's `bm25_search` keep sources permanently empty (no provenance consumer there).
   - REST/MCP consumer faces still return MemoryDto (which has carried `sources` all along) — this field closes the core-struct completeness gap so direct SearchHit consumers need no second `mem_source`/per-id get (conclusion-level citation, the Honcho form).
-- **The edge layer after the graph road's removal**: `memory_edges`, the dream link pass, `/api/graph`, and the AGE/Neo4j projections are unaffected shared infrastructure — the removal only took the ranking road, never the storage or the explicit query surfaces.
+- **The edge layer today**: `memory_edges`, the dream link pass, `/api/graph`, and the AGE/Neo4j projections are unaffected shared infrastructure — retrieval carries no graph ranking road; storage and the explicit query surfaces were never touched.
 
 ### 6.2 Parameters and Calibrated Defaults
 
-`[search]`: `recency_weight=0.1`, `confidence_weight=0.0`, `recency_tau_days=30`, `rrf_k=60`, `mmr_lambda=0.0` (MMR diversity rerank), `bm25_road_weight=1.0` / `vec_road_weight=1.0`, `rerank_context="plain"`, `query_rewrite=false`, `query_rewrite_roads="bm25"`, `hybrid_recall=30`, `rerank_top=20`, no `[search.type_weights]` sub-table.
+`[search]` parameters and defaults:
 
-Calibration conclusions (synth-zh-100 / seed 42 measured + the group-A LOCOMO experiments; the README tuning guide holds the full tables):
+| Key | Default | Meaning |
+|---|---|---|
+| `recency_weight` | `0.1` | freshness weight w_r in the weighting formula |
+| `confidence_weight` | `0.0` | confidence weight w_c in the weighting formula |
+| `recency_tau_days` | `30` | freshness decay constant τ (days) |
+| `rrf_k` | `60` | RRF fusion constant k |
+| `bm25_road_weight` | `1.0` | BM25 road weight |
+| `vec_road_weight` | `1.0` | vector road weight |
+| `mmr_lambda` | `0.0` | MMR diversity rerank λ (0 = off) |
+| `rerank_context` | `"plain"` | rerank text form (plain / meta) |
+| `rerank_top` | `20` | entries sent to the reranker |
+| `hybrid_recall` | `30` | the two roads' recall slots |
+| `query_rewrite` | `false` | LLM query-rewrite switch |
+| `query_rewrite_roads` | `"bm25"` | roads the rewrite feeds (bm25 / both) |
+| `[search.type_weights]` | no sub-table | type weights w_type (no sub-table = all-1 identity) |
+
+Calibration conclusions (synth-zh-100 / seed 42 measured + the public-benchmark LOCOMO experiments; the README tuning guide holds the full tables):
 
 - All weights off (0/0) is the eval global optimum, but the frozen accept-m5 §1 assertion requires "default recency weighting in place" → take the optimum inside the freeze-compatible domain, **0.1/0**.
 - **w_c is a measured harmful factor** (0.1 alone pushes lexical recall@5 down to ~0.84); k×weight interactions exist (at k=600 + 0.2/0.2, R@5 collapses to ~0.41). Change parameters with same-seed eval A/B (injected via `LINGTAI_EVAL_EXTRA_TOML`).
-- Group-A findings: hybrid_recall 30→100 is a negative gain in both arms (the default 30 is empirically backed); rerank_top 20→50 makes zero difference; MMR λ=0.9 shows a reading but the default stays 0 (production defaults stay untouched until readings land).
+- Public-benchmark (LOCOMO) findings: hybrid_recall 30→100 is a negative gain in both arms (the default 30 is empirically backed); rerank_top 20→50 makes zero difference; MMR λ=0.9 shows a reading but the default stays 0 (production defaults stay untouched until readings land).
 
 ### 6.3 Time Filtering
 
@@ -750,6 +778,10 @@ Calibration conclusions (synth-zh-100 / seed 42 measured + the group-A LOCOMO ex
 - MCP `mem_search` does **not** take time parameters (wire frozen, following the explain REST-only precedent).
 
 ## 7. Dream Offline Consolidation Pipeline (ten passes, `lingtai-dream`)
+
+dream turns raw sessions into layered memory offline: ten passes run in order, every output auto-approved, with the rollback-able version chain and the replayable events audit as the safety net. §7.1 covers scheduling, §7.2 LLM routing, §7.3 the approval policy, §7.4 the pass-by-pass catalog, §7.5–§7.7 the entity-graph story, the empirical readings, and stats/kill switches.
+
+![Dream ten-pass flow](images/dream-passes.svg)
 
 ### 7.1 Scheduling and Round Identity
 
@@ -806,6 +838,24 @@ Summary first; per-pass detail after. All watermarks/memos live in the dream_sta
 | link | memory↔memory edge production | `lk:o:` watermark + no-vector barrier |
 | entity | triple extraction + three-level same-judgment | `ent:o:` watermark + `ea:` memo |
 | promote | L1 personal→project + L2 project→team | `pv:`/`gv:` memos + triple dedup |
+
+Tunable parameters and defaults of the ten passes (kill switches in §7.7):
+
+| Parameter | Default | Role |
+|---|---|---|
+| `[dream] schedule_secs` | `3600` | scheduling period (seconds) |
+| `[dream] redact` | `true` | double redaction of LLM input and output |
+| `[dream] audit_on_write` | `true` | the encode-embedded audit hook switch |
+| `[dream] audit_sample` | `20` | audit's per-round sample size |
+| `[dream] decay_soft_days` | `90` | unvisited-days threshold for soft decay |
+| `[dream] decay_hard_days` | `180` | unvisited-days threshold for hard proposals |
+| `[dream.link] top_n` | `8` | knn rule-candidate neighbor count |
+| `[dream.link] sim_floor` | `0.35` | rule-edge cosine floor |
+| `[dream] promote_scan` | `500` | promotion scan window |
+| `[dream] promote_confidence_floor` | `0.7` | L1 promotion confidence floor |
+| `[dream] generalize_confidence_floor` | `0.8` | L2 generalization confidence floor (stricter than L1) |
+| `[dream] promote_dedup_sim` | `0.6` | target-ledger dedup similarity threshold |
+| `[dream.entity_graph] enabled` | `false` | the entity-graph pass master switch |
 
 **encode** — the entry pass.
 
@@ -901,7 +951,7 @@ The dream entity pass fills that gap: it extracts "entity-predicate-entity" trip
 
 On the devqa dataset (218 queries; entity library 2978 entities / 2695 relations), the two-arm QA-judge reading turns the story into data — the control arm (retrieval top-5 body text as context) scored 0.5275, the graph arm (the same hits plus the `graph_hits` triple text in context) 0.5596 — **+3.2pp (relative +6.1%)**, with `graph_hits` covering 211/218 queries (96.3%).
 
-- Read against the retrieval graph road (removed, §6.1): stuffing the graph **into** ranking (a third RRF road) measured -19.4% MRR and the road was removed; placing the graph **outside** ranking (an independent context block) measures +3.2pp on QA — the graph's value is consumed outside ranking.
+- Read against retrieval's lack of a graph road (§6.1): stuffing the graph **into** ranking (a third RRF road) measured -19.4% MRR, a negative gain; placing the graph **outside** ranking (an independent context block) measures +3.2pp on QA — the graph's value is consumed outside ranking.
 - Honesty notes: n=218, a positive point estimate is not strong significance (+7 questions ≈ 0.94σ); generation and judging share one model (self-eval bias — the known QA-judge limitation, see [docs/testing.md](testing.md)); strengthening paths (multi-seed runs / a different-model judge / per-subset attribution) remain open.
 
 ### 7.7 Stats and Kill Switches
@@ -915,6 +965,8 @@ On the devqa dataset (218 queries; entity library 2978 entities / 2695 relations
   - the three float keys (promote_confidence_floor/generalize_confidence_floor/promote_dedup_sim) clamp to [0,1] at consumption; NaN fails startup validation with an error.
 
 ## 8. Write Paths and Governance
+
+The write paths answer "who writes, landing in which state" (§8.1); the governance surfaces stack on top: the write gate (§8.2), audit and feedback signals (§8.3).
 
 ### 8.1 Write-Surface Panorama (who writes, landing in which state)
 
@@ -1007,6 +1059,8 @@ CLI gen pulls and generates over REST — one sedimentation, multi-client distri
 
 ## 11. Security Posture
 
+The security posture has two parts: the redact pattern library (§11.1) and the other hardening (§11.2).
+
 ### 11.1 The redact Pattern Library (redact.rs, 16+ patterns)
 
 Connection strings (postgres/mysql/redis etc. user:pass@), the api_key assignment family (incl. password=), Bearer, JWT (eyJ...), `sk-`, `AIza[0-9A-Za-z_-]{35}`, `AKIA...`, `gh*`/`glpat`, `xox[abprse]` (Slack), **scheme-less credential pairs** `user:pass@host`, **truncated PEM blocks** (BEGIN without END; line-length guard {1,4096}). Hits are replaced with `[REDACTED:<kind>]` and counted.
@@ -1037,7 +1091,7 @@ Connection strings (postgres/mysql/redis etc. user:pass@), the api_key assignmen
   - concurrent first-connect migration/self-heal CREATE INDEX races fail-closed and are retryable (eradication deferred to a pg_advisory_lock candidate);
   - cross-backend BM25 scores/ordering are not bit-comparable (the set-level criterion — tantivy's title×2 boost / pdb.jieba's subword recall surface / no snippet highlighting, three differences; the README's "cross-backend known differences" section).
 - **Memory-edge graph** (the `memory_edges` table and graph-engine adapter surface):
-  - scaling edge contributions by `weight` has no remaining consumption surface since the retrieval graph road's removal (§6.1 — the real-corpus A/B verdict was negative); typed edges (a `kind` column) deferred;
+  - scaling edge contributions by `weight` has no consumption surface (§6.1 carries no graph ranking road — the real-corpus A/B measured negative); typed edges (a `kind` column) deferred;
   - during the link pass's no-vector barrier period, processed rows are rescanned every round (ops: run the embed backfill first);
   - the retrieval fusion road keeps its no-result-injection boundary (explicit graph queries go through the separate `/api/graph` surface).
 - **As-of reads**:
@@ -1060,7 +1114,7 @@ Connection strings (postgres/mysql/redis etc. user:pass@), the api_key assignmen
 
 **Long-term candidates**:
 
-- **Stronger embedding-model selection** — the group-A evidence gap: gold items do not make the top-100 on either road (the embedding model's recall ceiling is the essential path behind the r@20 cap); the public-benchmark runner is in place, with LoCoMo/LongMemEval readings feeding the selection directly — see [docs/testing.md](testing.md) §1.1.
+- **Stronger embedding-model selection** — the public-benchmark evidence gap: gold items do not make the top-100 on either road (the embedding model's recall ceiling is the essential path behind the r@20 cap); the public-benchmark runner is in place, with LoCoMo/LongMemEval readings feeding the selection directly — see [docs/testing.md](testing.md) §1.1.
 - **Multimodal memory** — step one landed: claude-code session-image reference placeholders (fingerprint references with payloads left in the source, see [docs/integrations.md](integrations.md) §3); step two landed for the **docs face**: `[llm.vision]` describes markdown inline images into placeholder lines at ingest time — see [docs/integrations.md](integrations.md) §3; the remaining path is caption/vision backfill for the session-JSONL face.
 - **Domain fine-tuning** of the embedding model on LingTai's own corpus (the finetune-data pipeline feeds it; recipe in recipes/finetune-bge-m3.md).
 - Handoff-note **active push over IM** (the webhook half landed — events-table fan-out to subscribed HTTP endpoints, pull-cursor + HMAC-signed at-least-once; see [docs/api.md](api.md) /api/webhooks).
