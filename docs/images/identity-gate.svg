@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="540" viewBox="0 0 1040 540" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#5F6368"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1040" height="540" fill="#FFFFFF"/>
+
+  <!-- Title -->
+  <text x="520" y="38" font-size="16" font-weight="bold" fill="#202124" text-anchor="middle">Identity &amp; Access Control</text>
+
+  <!-- Request -->
+  <g>
+    <rect x="30" y="155" width="100" height="76" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="1.5"/>
+    <text x="80" y="182" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">Request</text>
+    <text x="80" y="202" font-size="10.5" fill="#5F6368" text-anchor="middle">REST /api</text>
+    <text x="80" y="218" font-size="10.5" fill="#5F6368" text-anchor="middle">MCP /mcp</text>
+  </g>
+
+  <line x1="130" y1="193" x2="156" y2="193" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- Auth form detection (one of five) -->
+  <g>
+    <rect x="160" y="96" width="180" height="194" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="1.5"/>
+    <text x="250" y="118" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">Auth Form · One of Five</text>
+    <rect x="175" y="130" width="150" height="26" rx="7" fill="#FFFFFF" stroke="#34A853" stroke-width="1"/>
+    <text x="250" y="147" font-size="11" fill="#202124" text-anchor="middle">no auth</text>
+    <rect x="175" y="161" width="150" height="26" rx="7" fill="#FFFFFF" stroke="#34A853" stroke-width="1"/>
+    <text x="250" y="178" font-size="11" fill="#202124" text-anchor="middle">bootstrap token</text>
+    <rect x="175" y="192" width="150" height="26" rx="7" fill="#FFFFFF" stroke="#34A853" stroke-width="1"/>
+    <text x="250" y="209" font-size="11" fill="#202124" text-anchor="middle">users table token</text>
+    <rect x="175" y="223" width="150" height="26" rx="7" fill="#FFFFFF" stroke="#34A853" stroke-width="1"/>
+    <text x="250" y="240" font-size="11" fill="#202124" text-anchor="middle">LDAP login</text>
+    <rect x="175" y="254" width="150" height="26" rx="7" fill="#FFFFFF" stroke="#34A853" stroke-width="1"/>
+    <text x="250" y="271" font-size="11" fill="#202124" text-anchor="middle">OAuth JWT</text>
+  </g>
+
+  <line x1="340" y1="193" x2="376" y2="193" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- Identity -->
+  <g>
+    <rect x="380" y="155" width="120" height="76" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="1.5"/>
+    <text x="440" y="182" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">Identity</text>
+    <text x="440" y="204" font-size="10.5" fill="#5F6368" text-anchor="middle">sub + super flag</text>
+  </g>
+
+  <line x1="500" y1="193" x2="536" y2="193" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- Channel split: REST surface / MCP tool surface -->
+  <g>
+    <rect x="540" y="130" width="200" height="170" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="1.5"/>
+    <text x="640" y="150" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">Channel routing</text>
+    <rect x="555" y="158" width="170" height="32" rx="7" fill="#FFFFFF" stroke="#34A853" stroke-width="1"/>
+    <text x="640" y="179" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">REST surface /api</text>
+    <rect x="555" y="210" width="170" height="62" rx="7" fill="#FFFFFF" stroke="#34A853" stroke-width="1.5"/>
+    <text x="640" y="232" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">MCP tool surface /mcp</text>
+    <text x="640" y="254" font-size="10.5" fill="#5F6368" text-anchor="middle">non-super clamped (below)</text>
+  </g>
+
+  <line x1="740" y1="193" x2="776" y2="193" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- Row-level filter predicate -->
+  <g>
+    <rect x="780" y="155" width="120" height="76" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="1.5"/>
+    <text x="840" y="178" font-size="11.5" font-weight="bold" fill="#202124" text-anchor="middle">Row-level filter</text>
+    <text x="840" y="200" font-size="10.5" fill="#5F6368" text-anchor="middle">owner match</text>
+    <text x="840" y="218" font-size="10.5" fill="#5F6368" text-anchor="middle">scope prefix match</text>
+  </g>
+
+  <line x1="904" y1="193" x2="936" y2="193" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- Data -->
+  <g>
+    <rect x="940" y="167" width="90" height="52" rx="10" fill="#CEEAD6" stroke="#34A853" stroke-width="1.5"/>
+    <text x="985" y="190" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">Data</text>
+    <text x="985" y="208" font-size="10" fill="#5F6368" text-anchor="middle">memories etc.</text>
+  </g>
+
+  <!-- Error exit: 401 -->
+  <line x1="250" y1="294" x2="250" y2="336" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="185" y="340" width="130" height="36" rx="8" fill="#FCE8E6" stroke="#EA4335" stroke-width="1.5"/>
+    <text x="250" y="363" font-size="11.5" font-weight="bold" fill="#C5221F" text-anchor="middle">Auth failed 401</text>
+  </g>
+
+  <!-- Error exit: 403 -->
+  <line x1="840" y1="235" x2="840" y2="336" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="805" y="340" width="120" height="36" rx="8" fill="#FCE8E6" stroke="#EA4335" stroke-width="1.5"/>
+    <text x="865" y="363" font-size="11.5" font-weight="bold" fill="#C5221F" text-anchor="middle">Forbidden 403</text>
+  </g>
+
+  <!-- MCP surface clamp note -->
+  <path d="M 640 300 V 326" fill="none" stroke="#5F6368" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="560" y="330" width="230" height="86" rx="9" fill="#FFFFFF" stroke="#34A853" stroke-width="1.2" stroke-dasharray="7 5"/>
+    <text x="675" y="352" font-size="11" font-weight="bold" fill="#202124" text-anchor="middle">MCP surface clamp (non-super)</text>
+    <text x="675" y="372" font-size="10" fill="#5F6368" text-anchor="middle">scope locked to personal:&lt;sub&gt;</text>
+    <text x="675" y="390" font-size="10" fill="#5F6368" text-anchor="middle">owner forced · row-level gate</text>
+  </g>
+
+  <!-- Bottom note -->
+  <rect x="90" y="460" width="860" height="48" rx="10" fill="#F1F3F4"/>
+  <text x="520" y="490" font-size="12.5" fill="#202124" text-anchor="middle">Identity strengthens step by step, backward compatible — single token / no auth = zero drift from existing behavior</text>
+</svg>
