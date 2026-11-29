@@ -2,7 +2,7 @@
 //!
 //! - [`MemoryBackend`] 是跨边界记忆契约：`DirectBackend`（direct.rs）直连 lingtai-core；
 //!   `RestBackend`（rest.rs）基于同一 trait 走 lingtai-serve 的 HTTP API。
-//! - [`MemServer`] 用 rmcp 把八个固定工具（`mem_search`/`mem_get`/`mem_add`/
+//! - [`MemServer`] 用 rmcp 把十个固定工具（`mem_search`/`mem_get`/`mem_add`/
 //!   `mem_capture`/`mem_source`——M31 起第五件，spec §A4-2；`mem_edit`/
 //!   `mem_deprecate`——M51 起提案两件；`mem_feedback`——M52 起检索反馈
 //!   信号）暴露为 MCP 工具；
@@ -821,9 +821,10 @@ fn ensure_row_scope(identity: &IdentityPart, id: &str, scope: &str) -> Result<()
     Ok(())
 }
 
-/// MCP 工具服务器：把 [`MemoryBackend`] 暴露为八个固定工具（M31 起含
+/// MCP 工具服务器：把 [`MemoryBackend`] 暴露为十个固定工具（M31 起含
 /// mem_source；M51 起含提案两件 mem_edit/mem_deprecate；M52 起含
-/// mem_feedback）。默认 scope 由 `default_scope` 字段承担（mem_add 未传
+/// mem_feedback；M92 起含 skill 投影两件 skill_list/skill_read——R-M92-2
+/// 授权扩展面）。默认 scope 由 `default_scope` 字段承担（mem_add 未传
 /// scope 时在此回填）。
 pub struct MemServer {
     pub backend: std::sync::Arc<dyn MemoryBackend>,

@@ -1,8 +1,9 @@
 //! rmcp 协议层冒烟（in-process，duplex 字节流与 stdio 同构）：
-//! list_tools 8 个固定工具名 + mem_add → mem_search 往返 + 错误路径不 panic。
+//! list_tools 10 个固定工具名 + mem_add → mem_search 往返 + 错误路径不 panic。
 //! M31 起：mem_get 附 sources_readable 键（§A4-3）+ mem_source 五件套在列（§A4-2）。
 //! M51 起：mem_edit / mem_deprecate 提案两件在列。
-//! M52 起：mem_feedback 检索反馈信号在列（八件套）。
+//! M52 起：mem_feedback 检索反馈信号在列；M92 起：skill_list/skill_read
+//! 在列（十件套）。
 
 use std::sync::Arc;
 
