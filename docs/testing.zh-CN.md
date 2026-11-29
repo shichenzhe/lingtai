@@ -93,7 +93,8 @@ QA 面复用同一批旗标与注入（§1.3）。
 
 - `--k`——recall@k 列表；`--json`——机读输出；`--seed` / `--adopt`——播种控制。
 - `--embedding-url` / `--embedding-model`——把向量路指向嵌入端点。
-- `LINGTAI_EVAL_EXTRA_TOML`——注入任意配置段；A/B 权重/rrf_k/type_weights 与 QA judge 所需 `[llm.chat]` 段的官方途径。当它自带 `[llm.embedding]` 段时，该段优先于 `--embedding-url`/`--embedding-model` 参数段——直接文本拼接会产生 duplicate-key TOML 解析错。`dims`/`query_prefix` 只能经此通道注入。
+- `--sow memory|pipeline`（M91，缺省 `memory` = 零漂移）——播种形态：`pipeline` 把语料当会话重放（生产切段器 → 显式事件时间 `POST /api/transcripts`；段↔轮覆盖成为 gold 事实源，打分口径见 §2.1 的 M91 块；T/D/H 三臂只差 `LINGTAI_EVAL_EXTRA_TOML`）。
+- `LINGTAI_EVAL_EXTRA_TOML`——注入任意配置段；A/B 权重/rrf_k/type_weights 与 QA judge 所需 `[llm.chat]` 段的官方途径。当它自带 `[llm.embedding]` 段时，该段优先于 `--embedding-url`/`--embedding-model` 参数段——直接文本拼接会产生 duplicate-key TOML 解析错。`dims`/`query_prefix` 只能经此通道注入。`--sow pipeline` 时 eval 侧另读其 `[search] transcript_enabled` 自动选打分轨（T/H = 段打分，D = 指针回溯，见 §2.1）。
 
 ### 1.5 执行效率规则
 
@@ -146,6 +147,41 @@ r@20 检索天花板在三个独立语料复现：
 | LongMemEval | 0.7186 | 上表公共基准实跑 |
 
 §2.2 所披露的 bge-m3「gold 不进 top-100」天花板与数据集无关、是系统性的；跨系统对比警示（§2.2）仍然成立。
+
+#### M91 transcript 通道消融（T/D/H 三臂——跑数进行中）
+
+M91（spec `2026-11-29-lingtai-m91-transcript-retrieval-design.md`）把原始会话层升为一等检索面；消融回答「蒸馏层在其之上值多少检索分」。跑数口径：
+
+- **管线化播种**（`--sow pipeline`）：语料轮序列经生产切段器切段、带显式事件时间逐段 `POST /api/transcripts`；段↔轮覆盖映射是 gold 唯一事实源。三臂 = **同一 CLI 面 + `LINGTAI_EVAL_EXTRA_TOML` 差异**——T = `[search] transcript_enabled=true`（无 `[llm.chat]` → encode 不跑）、D = 通道关 + `[llm.chat]`（encode 蒸馏，即现行生产行为）、H = 两者皆开（双轨）。
+- **打分口径（段 gold）**：返回段覆盖的轮集命中 gold 轮才算命中。通道开（T/H）`ranked` = `transcript_hits` 段 id；D 臂蒸馏 `hits` 经 sources 首 `lt:t:` 指针回溯进同一段空间（R-M91-11）——无指针/旧格式/指针不在覆盖图的 hit 按未命中计（占名次不进 gold，如实计数）。报告带 additive `pipeline` 溯源块（`scoring: segments|pointers`、段数、回溯计数）——13 臂账本的读数防混锚。
+- **指标**：R@5 / R@20 / MRR（段 gold）+ QA strict 0/1 + 对症分层（LoCoMo cat2-时序/多跳，LongMemEval multi-session/时序——四机制各自的靶子）。
+- **机制臂**全经 `LINGTAI_EVAL_EXTRA_TOML` 的 `[search]` 键（`session_weight`、`adjacent_w`）与 QA 上下文旗标开合；每臂独立库副本（sqlite `cp -r` / PG 独立 database），打分串行。
+- D/H 臂 encode 成本先过单会话小样本预估（R-M91-5；读数落 SDD 账本 `2026-11-29-lingtai-m91-transcript-retrieval/task-8-report.md`）再放全量。
+
+读数表（骨架——**跑数进行中**，由控制器消融批次回填）：
+
+| 臂（LoCoMo） | R@5 | R@20 | MRR | QA | 测于 |
+|---|---|---|---|---|---|
+| T 基线（通道开，机制关） | — | — | — | — | 跑数进行中 |
+| T + 框架标签 | — | — | — | — | 跑数进行中 |
+| T + 日期标注 | — | — | — | — | 跑数进行中 |
+| T + 会话重排（`session_weight`） | — | — | — | — | 跑数进行中 |
+| T + 邻段扩展（`adjacent_w`） | — | — | — | — | 跑数进行中 |
+| T 全开 | — | — | — | — | 跑数进行中 |
+| H 基线（通道 + encode） | — | — | — | — | 跑数进行中 |
+| H 全开 | — | — | — | — | 跑数进行中 |
+| D 基线（仅蒸馏——现行行为，同 run 校准） | — | — | — | — | 跑数进行中 |
+
+| 臂（LongMemEval） | R@5 | R@20 | MRR | QA | 测于 |
+|---|---|---|---|---|---|
+| T 基线 | — | — | — | — | 跑数进行中 |
+| T 全开 | — | — | — | — | 跑数进行中 |
+| H 基线 | — | — | — | — | 跑数进行中 |
+| D 基线 | — | — | — | — | 跑数进行中 |
+
+成功标准（spec §2.3）：任一机制 QA +2pp 或对症分层 +5pp → 转缺省评估；T 对 D 的差 = 蒸馏水位裁定（dream 提炼层值多少检索分——结论回填 architecture.md）。
+
+形态差注记：灵台段粒度（30 分钟/20 条消息拼接）粗于 AML 前三的轮粒度，LoCoMo 单会话常收敛为单段——邻段机制的验证力预期弱于业界消融读数，解释时带粒度 caveat。
 
 ### 2.2 可比性与天花板警示
 
@@ -252,7 +288,7 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 
 ### 4.1 活跃面
 
-- **`scripts/accept-m3.sh`**——双后端存储抽象 serve 端到端；挂 `LINGTAI_ACCEPT_PG_DSN` 指向 15436；段 B 含灾备冒烟。PG serve 面是 cargo e2e 唯一补不上的缺口：cargo 的 serve e2e 全是 sqlite、`dual_tests` 只到 store 层。
+- **`scripts/accept-m3.sh`**——双后端存储抽象 serve 端到端；挂 `LINGTAI_ACCEPT_PG_DSN` 指向 15436；段 B 含灾备冒烟；段 C（M91）另做 transcript 通道集合级 diff（同输入段序列 → `transcript_hits` session_id 集合两后端一致，不比跨后端顺序——M16 集合级口径）。PG serve 面是 cargo e2e 唯一补不上的缺口：cargo 的 serve e2e 全是 sqlite、`dual_tests` 只到 store 层。
 - **`scripts/lib.sh`**——公共骨架（free_port/wait_http/wait_for/hash16/urlencode/fetch/pass/fail）；超时次数经 `WAIT_HTTP_TRIES`/`WAIT_FOR_TRIES` 调，调用点零改动。
 - **`scripts/test-all.sh`**——全量四段（§3）。
 - **`scripts/devlog-bootstrap.sh`**——自举链。

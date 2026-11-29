@@ -33,7 +33,7 @@ The architecture rests on four principles (established at kickoff, derived from 
 |---|---|
 | Crates | 6 (`core` / `dream` / `ingest` / `mcp` / `serve` / `cli`) + 1 integration directory |
 | Core tables | 19 (migrations v1..v22; vector storage and the PG-side bm25 index sit outside the core tables) |
-| REST | 58 route entries (70 method handlers) |
+| REST | 58 route entries (71 method handlers) |
 | Web UI | 29 routes (zero JS) |
 | MCP | 8 tools (wire frozen) |
 | CLI | 19 top-level subcommands (`config` carries 3 subcommands of its own) |
@@ -655,7 +655,7 @@ require_approval = ["team:*"]   # scope prefix list; default empty = status-quo 
 
 ## 6. Retrieval (How It Is Read)
 
-Reading has a core pipeline and two derived consumption faces: §6.1 walks the hybrid pipeline, §6.2 the parameter defaults and calibration conclusions, §6.3 the time filtering; §6.4 (the L0 rolling summary) and §6.5 (the gen artifacts) are the read faces Agent clients actually consume.
+Reading has a core pipeline and two derived consumption faces: §6.1 walks the hybrid pipeline, §6.2 the parameter defaults and calibration conclusions, §6.3 the time filtering; §6.4 (the L0 rolling summary) and §6.5 (the gen artifacts) are the read faces Agent clients actually consume; §6.6 covers the transcript retrieval channel (M91) — the raw-session layer's own hybrid search, off by default.
 
 ![Hybrid retrieval pipeline](images/retrieval-pipeline.svg)
 
@@ -737,6 +737,11 @@ query ──┬─> BM25 road (single wiring point Lingtai::bm25_channel) ──
 | `hybrid_recall` | `30` | the two roads' recall slots |
 | `query_rewrite` | `false` | LLM query-rewrite switch |
 | `query_rewrite_roads` | `"bm25"` | roads the rewrite feeds (bm25 / both) |
+| `transcript_enabled` | `false` | transcript retrieval channel master switch (M91 — §6.6; off = the channel, its additive `transcript_hits` block, and all four mechanisms are absent) |
+| `session_weight` | `0.5` | session-level two-stage rerank weight w within the transcript channel (0 = off; negatives/NaN clamp to 0) |
+| `transcript_top_k` | `20` | the transcript channel's own recall/return window (0 clamps to 1; capped at 200) |
+| `transcript_budget_tokens` | `16000` | `transcript_hits` token budget — snippet chars/4 per segment, tail-trimmed when exceeded |
+| `adjacent_w` | `0` | adjacent-segment expansion window (±w neighbors ride along, not occupying top-k slots; 0 = off) |
 | `[search.type_weights]` | no sub-table | type weights w_type (no sub-table = all-1 identity) |
 
 Calibration conclusions (synth-zh-100 / seed 42 measured + the public-benchmark LOCOMO experiments; the README tuning guide holds the full tables):
@@ -782,6 +787,17 @@ CLI gen pulls and generates over REST — one sedimentation, multi-client distri
 - **finetune-data** (the embedding-selection data pipeline): `lingtai gen --target finetune-data` exports a FlagEmbedding-format training JSONL from active memories (LLM-generated queries via `LINGTAI_FINETUNE_CHAT_TOML` + retrieval-mined hard negatives); the training itself is external — recipe in [recipes/finetune-bge-m3.md](recipes/finetune-bge-m3.md).
 - **Zero-drift hard assertions**: with no active notes, the agents-md output is byte-for-byte unchanged; with gen parameters defaulted, the existing behavior is byte-for-byte unchanged (frozen compatibility threshold).
 - Pulls carry a LIST_LIMIT cap; on a hit, a stderr truncation warning appears (non-blocking). No cache-invalidation concerns: agents-md is generated live; gen_cache is L0-only.
+
+### 6.6 The transcript retrieval channel (M91)
+
+The raw-session layer as a **first-class retrieval citizen** (Zep episode / Letta conversation lineage) — a third searchable surface alongside memories and the entity graph, off by default (`[search] transcript_enabled = false`, zero drift):
+
+- **Retrieval unit = the ingest segment** (`-wNNN`, 30min/20-message windows). Segment content carries a hybrid index on both backends: tantivy + sqlite-vec (sqlite) / pg_search + pgvector (PG); writes ride the capture single point (`index_transcript` / `deindex_transcript` — rotation, M83 purge, and M56 erasure all stay in sync; the index is a rebuildable cache). `untrusted` segments (R-M91-3) and the docs key domain `-pNNN` (R-M91-7) stay out of the index by default.
+- **In-channel fusion only**: the transcript channel runs its own BM25 + vector RRF (k=60 default) and a session-level two-stage rerank — session score = the sum of its top `min(5, segments)` fused scores, each segment adding `session_weight / (60 + session_rank)`; the session key is the native `session_id` minus the `-wNNN` suffix, never pointer backtracking. **No cross-layer RRF with the memory channel** (§7.6's negative reading generalizes: a third road pollutes ranking).
+- **Envelope, not fusion**: `/api/search` and `mem_search` return `transcript_hits` as an independent context block after `hits` — own `transcript_top_k` (default 20) and own token budget (`transcript_budget_tokens`, default 16k, tail-trimmed with the first segment guaranteed; adjacent segments go first when trimming). Storage errors drop the block fail-open (the M47 graph_hits precedent).
+- **Four mechanisms** (AML ablation-inspired, default off/neutral): session-level two-stage rerank (`session_weight`, default 0.5 within the channel), date annotation (natural-date prefix + relative-time annotation, deterministic rules — `timeannot` single source), adjacent-segment expansion (`adjacent_w`, ±w neighbors ride along without occupying top-k slots), framework labels (`<past_conversation index="k">` wrapping — also an injection-defense dividend for consumer models). Ablation readings and the default-on verdicts: testing.md §2.1's M91 block.
+- **The dual-layer on-demand mechanism (R-M91-2)**: the server-side waterfall ("query the raw layer only when distilled hits seem insufficient") was rejected — the sufficiency judgment is unreliable (starwingMem's same-scenario LLM sufficiency check measured 72%/64% false negatives) and the high-confidence-but-incomplete silent miss is exactly the target scenario. What ships instead is **parallel return + layered ordering + independent budgets** on the server, with **agent-side pointer drill-down** (`mem_search` → `mem_source` over the `lt:t:` family, the MemGPT/ReFind lineage) as the complementary second layer — the two recorded as one dual-layer on-demand mechanism.
+- Write face: `POST /api/transcripts` (api.md §1.4) is the additive REST write entry (eval pipeline and bootstrap forms); owner is identity-resolved, never client-declared.
 
 ## 7. Dream Distillation and Evolution (How It Grows)
 

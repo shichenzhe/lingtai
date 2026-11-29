@@ -91,7 +91,8 @@ Refinement flags (all effective only while `--qa-judge` is on; default off = zer
 
 - `--k` — recall@k list; `--json` — machine-readable output; `--seed` / `--adopt` — seeding control.
 - `--embedding-url` / `--embedding-model` — point the vector road at an embedding endpoint.
-- `LINGTAI_EVAL_EXTRA_TOML` — inject arbitrary config sections; the official route for A/B weights/rrf_k/type_weights and for the `[llm.chat]` section the QA judge needs. When it carries its own `[llm.embedding]` section, that section takes precedence over the `--embedding-url`/`--embedding-model` parameter section (plain concatenation otherwise produces a duplicate-key TOML parse error), and it is the only channel for `dims`/`query_prefix`.
+- `--sow memory|pipeline` (M91, default `memory` = zero drift) — seeding form: `pipeline` replays the corpus as a conversation (production segmenter → `POST /api/transcripts` with explicit event times; segment↔turn coverage becomes the gold source, scored per §2.1's M91 block; the three T/D/H arms differ only through `LINGTAI_EVAL_EXTRA_TOML`).
+- `LINGTAI_EVAL_EXTRA_TOML` — inject arbitrary config sections; the official route for A/B weights/rrf_k/type_weights and for the `[llm.chat]` section the QA judge needs. When it carries its own `[llm.embedding]` section, that section takes precedence over the `--embedding-url`/`--embedding-model` parameter section (plain concatenation otherwise produces a duplicate-key TOML parse error), and it is the only channel for `dims`/`query_prefix`. For `--sow pipeline` the eval side also reads its `[search] transcript_enabled` to pick the scoring track (T/H = segment scoring, D = pointer backtracking, §2.1).
 
 ### 1.5 Execution efficiency rules
 
@@ -144,6 +145,41 @@ The r@20 retrieval ceiling reproduces across three independent corpora:
 | LongMemEval | 0.7186 | the public run above |
 
 The bge-m3 gold-not-in-top-100 ceiling disclosed in §2.2 is dataset-independent and systemic; the cross-system comparison caveats (§2.2) still stand.
+
+#### M91 transcript-channel ablation (T/D/H three arms — runs in progress)
+
+M91 (spec `2026-11-29-lingtai-m91-transcript-retrieval-design.md`) makes the raw-session layer a first-class retrieval surface; the ablation measures what the distillation layer is worth on top of it. Caliber of the runs:
+
+- **Pipeline seeding** (`--sow pipeline`): the corpus turn sequence is segmented by the production ingest segmenter and POSTed to `/api/transcripts` with explicit event times; the segment↔turn coverage map is the single gold source. The three arms are **the same CLI face with `LINGTAI_EVAL_EXTRA_TOML` differences only** — T = `[search] transcript_enabled=true` (no `[llm.chat]` → encode never runs), D = channel off + `[llm.chat]` (encode distills; current production behavior), H = both (dual-track).
+- **Scoring caliber (segment gold)**: a hit counts when a gold turn falls inside the covered turn set of the returned segment. `ranked` = `transcript_hits` segment ids when the channel is on (T/H); for D the distilled `hits` are backtracked through their first `lt:t:` source pointer into the same segment space (R-M91-11) — hits with no pointer / an old-format pointer / a pointer outside the coverage map count as misses (they occupy a rank, never enter gold). The report carries an additive `pipeline` provenance block (`scoring: segments|pointers`, segment count, backtrack counters) so the 13-arm ledger cannot mix tracks.
+- **Metrics**: R@5 / R@20 / MRR (segment gold) + QA strict 0/1 + targeted strata (cat2-temporal / multi-hop on LoCoMo, multi-session / temporal on LongMemEval — the four mechanisms' respective targets).
+- **Mechanism arms** all toggle through `LINGTAI_EVAL_EXTRA_TOML` `[search]` keys (`session_weight`, `adjacent_w`) and the QA-context flags; every arm gets its own independent store copy (`cp -r` for sqlite, own database for PG) with serial scoring.
+- D/H encode cost was gated on a one-conversation small-sample estimate before any full run (R-M91-5; the reading sits in the SDD ledger `2026-11-29-lingtai-m91-transcript-retrieval/task-8-report.md`).
+
+Readings table (skeleton — **runs in progress**, to be filled by the controller's ablation batch):
+
+| Arm (LoCoMo) | R@5 | R@20 | MRR | QA | Measured |
+|---|---|---|---|---|---|
+| T baseline (channel on, mechanisms off) | — | — | — | — | runs in progress |
+| T + framework labels | — | — | — | — | runs in progress |
+| T + date annotation | — | — | — | — | runs in progress |
+| T + session rerank (`session_weight`) | — | — | — | — | runs in progress |
+| T + adjacent segments (`adjacent_w`) | — | — | — | — | runs in progress |
+| T all mechanisms on | — | — | — | — | runs in progress |
+| H baseline (channel + encode) | — | — | — | — | runs in progress |
+| H all mechanisms on | — | — | — | — | runs in progress |
+| D baseline (distill only — current behavior, same-run calibration) | — | — | — | — | runs in progress |
+
+| Arm (LongMemEval) | R@5 | R@20 | MRR | QA | Measured |
+|---|---|---|---|---|---|
+| T baseline | — | — | — | — | runs in progress |
+| T all mechanisms on | — | — | — | — | runs in progress |
+| H baseline | — | — | — | — | runs in progress |
+| D baseline | — | — | — | — | runs in progress |
+
+Success criteria (spec §2.3): any mechanism with QA +2pp or a targeted stratum +5pp goes to default-on evaluation; the T-vs-D delta is the distillation-level verdict (what the dream extraction layer is worth in retrieval points — to be written back into architecture.md).
+
+Form-difference note: LingTai's segment granularity (30min/20-message concatenation) is coarser than the turn granularity of the AML top-3 readings; LoCoMo single sessions often collapse into one segment, so the adjacent-segment mechanism is expected to show weaker readings than the industry ablations — interpret with the granularity caveat.
 
 ### 2.2 Comparability and ceiling caveats
 
@@ -256,7 +292,7 @@ Milestone acceptance locks end-to-end behavior; the frozen contract clauses them
 
 ### 4.1 Active surface
 
-- **`scripts/accept-m3.sh`** — dual-backend storage abstraction serve end-to-end; hooks `LINGTAI_ACCEPT_PG_DSN` pointing at 15436; stage B includes a disaster-recovery smoke. The PG serve surface is the one gap cargo e2e cannot cover: cargo's serve e2e are all sqlite, and `dual_tests` only reaches the store layer.
+- **`scripts/accept-m3.sh`** — dual-backend storage abstraction serve end-to-end; hooks `LINGTAI_ACCEPT_PG_DSN` pointing at 15436; stage B includes a disaster-recovery smoke; stage C (M91) also diffs the transcript channel set-level (same segment sequence → `transcript_hits` session-id sets equal across backends, no cross-backend ordering compared — the M16 set-level doctrine). The PG serve surface is the one gap cargo e2e cannot cover: cargo's serve e2e are all sqlite, and `dual_tests` only reaches the store layer.
 - **`scripts/lib.sh`** — shared skeleton (free_port/wait_http/wait_for/hash16/urlencode/fetch/pass/fail); timeout counts are tunable via `WAIT_HTTP_TRIES`/`WAIT_FOR_TRIES` with zero changes at call sites.
 - **`scripts/test-all.sh`** — the full four stages (§3).
 - **`scripts/devlog-bootstrap.sh`** — the bootstrap chain.

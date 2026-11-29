@@ -278,7 +278,7 @@ Raw-session retention policy — **on by default** (30 days; industry anchor: Cl
 
 ## 12. Retrieval parameters ([search] / [search.type_weights])
 
-These shape hybrid ranking only — retrieval works fully without any LLM (pure BM25 when `[llm.embedding]` is absent).
+These shape hybrid ranking (and, since M91, the transcript retrieval channel's own mechanics) — retrieval works fully without any LLM (pure BM25 when `[llm.embedding]` is absent).
 
 | Section.key | Default | Description |
 |---|---|---|
@@ -294,6 +294,11 @@ These shape hybrid ranking only — retrieval works fully without any LLM (pure 
 | `search.rerank_top` | 20 | Re-ranking window (top N of the fused order sent to the reranker; widening raises accuracy ceiling at linear text cost); 0 clamps to 1 |
 | `search.rerank_context` | `plain` | Re-ranking text context: `plain` (embedded text: title + body) / `meta` (appends `\n[YYYY-MM-DD] tags: …` — the date is the event time backtraced from the `lt:t:` pointer, not the row write time; no pointer → no date line, no fallback); unknown values fail TOML parse |
 | `search.mmr_lambda` | 0.0 | MMR diversity re-ranking λ: 0 = off (default); >0 picks `limit` items by MMR selection from the `min(200, limit×4)` weighted window (cross-topic second themes no longer crowded out). Range [0,1] — 1 = pure semantic-relevance cosine order; <0/>1/NaN fails startup |
+| `search.transcript_enabled` | false | transcript retrieval channel master switch (M91): false = the channel, the additive `transcript_hits` block on `/api/search` and `mem_search`, and the four mechanisms are all absent (zero drift); true = the segment hybrid channel is live (BM25+vector in-channel RRF + session-level two-stage rerank + token-budget tail-trim). Channel mechanics: architecture.md §6.6 |
+| `search.session_weight` | 0.5 | session-level two-stage rerank weight w **within the transcript channel** — each segment adds `w/(60 + session_rank)` on top of its fused score (session score = sum of the session's top min(5, segments) fused scores); 0 = off; negatives/NaN clamp to 0 |
+| `search.transcript_top_k` | 20 | the transcript channel's own recall/return window — `transcript_hits` does not share the memory channel's `limit`; 0 clamps to 1; window still capped at 200 |
+| `search.transcript_budget_tokens` | 16000 | `transcript_hits` token budget — snippet chars/4 accumulated per segment, tail-trimmed when exceeded (first segment guaranteed; adjacent segments trimmed first) |
+| `search.adjacent_w` | 0 | adjacent-segment expansion window (M91 T5): each returned segment rides along its same-session ±w neighbors (the `adjacent` key — not occupying top_k slots); 0 = off (key always absent) |
 | `search.type_weights.<type>` | no sub-table = all 1 | Type routing weights: five explicit type keys (`episodic`/`semantic`/`procedural`/`feedback`/`user`; unknown type names fail TOML parse), the hybrid ranking segment multiplies each row by its w_type; unset slots = 1 (identity); values must be positive finite floats — ≤0/NaN/inf fail TOML parse (0 is not a legal "off" here; the off state is simply not giving the key) |
 | ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **Removed**: the retrieval graph road was repealed after the real-corpus A/B measured a uniform negative gain (MRR −19.4%, weight-independent). Deployments that still set these keys get a TOML unknown-key error on restart — delete the two lines. The edge layer itself is untouched and the `graph_hits` context block still consumes the graph outside ranking |
 

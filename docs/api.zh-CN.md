@@ -12,14 +12,14 @@
 
 | 接口面 | 入口 | 数量 | 覆盖面 |
 |---|---|---|---|
-| REST | `http://<host>:8420/api/...` | 58 route 项 / 70 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、graph、治理、users、webhooks、auth/OAuth |
+| REST | `http://<host>:8420/api/...` | 58 route 项 / 71 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、graph、治理、users、webhooks、auth/OAuth |
 | MCP | `POST /mcp`（streamable http）或 `lingtai local`（stdio 网关） | 8 个工具 | wire 冻结；agent 面检索/读取/写入/提案/反馈 |
 | Web UI | `http://<host>:8420/` | 29 条路由 | 零 JS 浏览器控制台：审核、统计、管理面 |
 | CLI | `lingtai <子命令>` | 19 个子命令（+`config` 3 子命令） | 运维与客户端侧入口 |
 
-## 1. REST（58 route 项 / 70 个 method handler）
+## 1. REST（58 route 项 / 71 个 method handler）
 
-计数说明（与代码实核一致）：`api.rs` 48 项 / 57 handler + `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + 配置 `[auth.oauth]` 时由 `lib.rs` 挂载的 OAuth AS 组 5 项 / 6 handler（`/oauth/authorize` 带 GET+POST）。`/mcp` 经 `route_service` 挂载，**不计入**（见 §1.10 末行）。
+计数说明（与代码实核一致）：`api.rs` 48 项 / 58 handler + `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + 配置 `[auth.oauth]` 时由 `lib.rs` 挂载的 OAuth AS 组 5 项 / 6 handler（`/oauth/authorize` 带 GET+POST）。`/mcp` 经 `route_service` 挂载，**不计入**（见 §1.10 末行）。
 
 整个 `/api` 面通用的约定：
 
@@ -120,7 +120,7 @@
 
 响应形状：
 
-- `hits` 数组（条目形状与排序不变）+ 实体图谱命中时的 additive 顶层 `graph_hits` 键（形状见 §1.7 / §3）；
+- `hits` 数组（条目形状与排序不变）+ 实体图谱命中时的 additive 顶层 `graph_hits` 键（形状见 §1.7 / §3）+ transcript 检索通道开且命中时的 additive `transcript_hits` 键（M91——形状见 §1.4 的 transcript 检索面段；`[search] transcript_enabled = false`（缺省）时键缺席）；
 - 普通用户无 `scope=` 走行级可见路径（over-fetch 3× → 融合 → 内存谓词 → 截断）；超管/无鉴权走原路径。
 
 ### 1.3 反馈信号
@@ -151,6 +151,7 @@
 | 路由 | 方法 | 权限 | 概要 |
 |---|---|---|---|
 | `/api/transcripts` | GET | 已认证（owner 硬门） | 会话底账列表/检索，裸数组摘要投影 |
+| `/api/transcripts` | POST | 本人 `personal:<user>` 的 writer（`/api/capture` 同门——比读面更严） | M91 段直写：带显式事件时间 upsert 一条 transcript 段（200 + 落库行回显） |
 | `/api/transcripts/{id}` | GET | 已认证（行 owner 门 + 交接窄放行） | 按 ULID 行 id 或 `lt:t:` 指针回溯 T0 原文 |
 
 **列表**——`GET /api/transcripts?owner=&machine=&session_id=&project=&q=&since=&until=&limit=&offset=&include_purged=`（十个可选参数）：
@@ -161,6 +162,20 @@
 - `q` 匹配 = 子串包含，通配符按字面处理（`%`/`_`/`\` 经 core `escape_like` 单点转义；sqlite `LIKE` / pg `ILIKE`，ASCII 大小写不敏感天然对齐）。
 - 响应是摘要投影行的**裸数组** `{id, owner, machine, project, session_id, agent, at, excerpt, content_len}`——`excerpt` = content 前 200 字符，`content_len` = 字符数（两个后端都按字符而非字节计数，中文同样如此）。**本端点不返回 content**，全文经详情路由下钻。排序 `at DESC, id ASC`。
 - 已知边界：LIKE 子串无相关性排序；content 无索引（带 `q` 的查询是全表扫描，单机底账量级可接受；FTS 升级留待后续）。
+
+**段直写**（`POST /api/transcripts`，M91 R-M91-4）——请求体 `{machine, project, session_id, agent, content, at?}`（前五必填；`at` = RFC3339 事件时间，缺键 = 服务端墙钟）：
+
+- 写入语义 = **capture 单点**：`(owner, machine, session_id)` upsert 轮换 + ReplaceKind 三态 + Rewrite 联动旧 source 记忆软失效 + M91 段索引/段向量联动——与 `POST /api/capture` 的 transcript 分支同径；差异仅在响应面（200 + 落库 `TranscriptDto` 回显、`status = "exact"`、`GET /{id}` 同 wire 形态；capture 是 204）。
+- 坏 `at` → 400 零写入——门面 fail-closed 拒绝，不静默回落墙钟（事件时间保真）。
+- **owner 不可客户端声明**（M18）：恒取 token 解析出的用户名，未鉴权 `"default"`；body 携带的外来 owner 字段被反序列化天然忽略。
+- **写门口径显式记档（M91 T6 审查 Minor-4）**：经 `system_write_denied` 判本人 `personal:<user>` 的 writer——**与 `/api/capture` 同门，比读面更严**（owner/admin 缺省可写、显式降权行可封禁；普通用户恒写本人行——owner 由身份解析强制，构造即保证）。eval 管线（`--sow pipeline`）与自举形态是预期调用方；日常会话采集仍走 capture/ingest 通路。
+
+**transcript 检索面**（M91）——`[search] transcript_enabled = true` 时（缺省 **false**——键缺席，零漂移），`GET /api/search` 增 additive `transcript_hits` 块（见 §1.2）：
+
+- 条目 `{id, session_id, at, score, agent, project, snippet, adjacent?}`——检索单位 = ingest 段；`at` = 事件时间；`snippet` = 渲染产物（框架标签 `<past_conversation index="k">` + 自然日期前缀 + 相对表达标注——`timeannot` 单点）；`adjacent`（`[search] adjacent_w > 0` 时）随附同会话 ±w 邻段同款投影（空 → 键缺席）。
+- 分层排序：`transcript_hits` 排在 `hits`（及 `graph_hits`）之后，是自带 `transcript_top_k`（缺省 20）与 token 预算（超预算尾裁）的独立证据块；不与 memory 排序做跨层 RRF 融合。
+- owner 走身份链（无鉴权 `"default"`）；存储错丢块 fail-open（M47 graph_hits 先例）；MCP `mem_search` 包络同块（§3）。
+- 通道全貌（通道内 RRF、会话重排、四机制、双层按需机制注记）：architecture.zh-CN.md §6.6。
 
 **详情**（`GET /api/transcripts/{id}`）——双语义：`:id` 为 ULID 行 id（行 owner 门下直读）或 URL 编码的 `lt:t:` 指针：
 
@@ -411,7 +426,7 @@ EXISTS (SELECT 1 FROM handoffs h
 
 | 工具 | 签名 | 概要 |
 |---|---|---|
-| `mem_search` | `(query, type?, scope?)` | 混合检索；返回包络 `{hits, graph_hits?}` |
+| `mem_search` | `(query, type?, scope?)` | 混合检索；返回包络 `{hits, graph_hits?, transcript_hits?}` |
 | `mem_get` | `(id)` | 读单条；additive `sources_readable` 键 |
 | `mem_add` | `(type?, title?, body, scope?, tags?, confidence?)` | 写入——始终 pending 待审 |
 | `mem_capture` | `(kind, payload?)` | 会话流水归档（core 门面单点） |
@@ -424,7 +439,8 @@ EXISTS (SELECT 1 FROM handoffs h
 
 - `mem_search(query, type?, scope?)`——`scope` 支持尾星前缀值语法；**无时间参数**（REST 面携带 `since`/`until`/`not_*`/`include_expired`/`explain`）；
   - `graph_hits` 是实体图谱的独立上下文块——命中实体 1-2 跳关系子图的线性化文本，每条 `src_name → predicate → dst_name` + `source_memory_id` 下钻锚 + `src_status`（溯源记忆当前状态）；
-  - 图谱关闭 / scope 无锚 / 实体无匹配时该键缺席。
+  - 图谱关闭 / scope 无锚 / 实体无匹配时该键缺席；
+  - `transcript_hits`（M91）是原文证据块——REST 检索面同款 additive `transcript_hits`（形状与机制见 §1.4 的 transcript 检索面段）；通道关（缺省）或无命中时缺席；存储错丢块 fail-open（graph_hits 先例）。
 - `mem_get(id)`——携带 additive `sources_readable` 键：存在可下钻指针（`lt:t:` 或记忆指针族 `lt:e:`/`lt:promote:`/`lt:generalize:`/`lt:edit:`/`lt:deprecate:` 任一）时为 true。
 - `mem_capture(kind, payload?)`——非超管会话下 owner 强制为会话主体（见下方钳制段）。
 - `mem_source(id)`——聚合回溯：`lt:t:` 指针的 T0 原文 + 记忆指针族五前缀按 id 回表——status ∈ exact / changed（+note）/ missing；未命中 → null。purged 指针解析为 `status=purged` 并附说明 note（§1.4）。
