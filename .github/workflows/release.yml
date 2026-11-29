@@ -1,0 +1,169 @@
+# M90 发布管线：tag push v* → 5 target 构建 + 冒烟 → Release（6 资产）。
+# workflow_dispatch = dry-run（构建+冒烟，不上传）——首次发布与矩阵变更前先手动跑。
+# 设计: docs/specs/2026-11-29-lingtai-m90-install-releases-design.md（R-M90-3/4/5/7/8）
+# 注：新仓库首推后 workflow 需真实文件变更才入 Actions 索引（空提交无效，实测 2026-11-29）。
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch: {}
+
+permissions:
+  contents: read   # 顶层收紧为只读；仅 release job 局部提权（最小权限，M90 终审 Minor）
+
+jobs:
+  build-macos:
+    runs-on: macos-latest   # macos-14 镜像已退役（首跑 annotation: config not supported，2026-11-29）
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          target: ${{ matrix.target }}
+      - name: Rosetta（x86_64 产物在 arm64 runner 执行所需；已装则秒过）
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: sudo softwareupdate --install-rosetta --agree-to-license
+      - run: cargo build --release --target ${{ matrix.target }}
+      - name: package
+        run: |
+          # dry-run（非 tag 触发）无 tag ref → 版本从 Cargo.toml 取（R-M90-8 同源）
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then tag="$GITHUB_REF_NAME"; else tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"; fi
+          file="lingtai-$tag-${{ matrix.target }}.tar.gz"
+          tar -czf "$file" -C "target/${{ matrix.target }}/release" lingtai
+          echo "FILE=$file" >> "$GITHUB_ENV"
+      - name: smoke（产物真实可跑 + 零配置 serve + doctor）
+        run: |
+          bin="target/${{ matrix.target }}/release/lingtai"
+          # x86_64 产物在 arm64 runner 经 Rosetta 执行（Rosetta 由上方装置步保证，不假设镜像预装）
+          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+            arch -x86_64 "$bin" --version | grep -q "^lingtai "
+            arch -x86_64 "$bin" serve &
+          else
+            "$bin" --version | grep -q "^lingtai "
+            "$bin" serve &
+          fi
+          pid=$!
+          sleep 8
+          LINGTAI_URL=http://127.0.0.1:8420 "$bin" doctor
+          kill "$pid"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asset-${{ matrix.target }}
+          path: ${{ env.FILE }}
+          if-no-files-found: error
+
+  build-linux-x64:
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04   # 锁 glibc 2.35 基线（R-M90-3），不随 runner 镜像漂移
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends
+             ca-certificates curl git gzip pkg-config libssl-dev build-essential
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - name: package
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then tag="$GITHUB_REF_NAME"; else tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"; fi
+          tar -czf "lingtai-$tag-x86_64-unknown-linux-gnu.tar.gz" -C target/release lingtai
+      - name: smoke
+        run: |
+          target/release/lingtai --version | grep -q "^lingtai "
+          target/release/lingtai serve &
+          pid=$!
+          sleep 8
+          LINGTAI_URL=http://127.0.0.1:8420 target/release/lingtai doctor
+          kill "$pid"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asset-x86_64-unknown-linux-gnu
+          path: lingtai-*.tar.gz
+          if-no-files-found: error
+
+  build-linux-arm64:
+    runs-on: ubuntu-24.04-arm  # 公共仓库免费 ARM runner，原生构建避 openssl 交叉坑（R-M90-4）
+    container: ubuntu:22.04
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends
+             ca-certificates curl git gzip pkg-config libssl-dev build-essential
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - name: package
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then tag="$GITHUB_REF_NAME"; else tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"; fi
+          tar -czf "lingtai-$tag-aarch64-unknown-linux-gnu.tar.gz" -C target/release lingtai
+      - name: smoke
+        run: |
+          target/release/lingtai --version | grep -q "^lingtai "
+          target/release/lingtai serve &
+          pid=$!
+          sleep 8
+          LINGTAI_URL=http://127.0.0.1:8420 target/release/lingtai doctor
+          kill "$pid"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asset-aarch64-unknown-linux-gnu
+          path: lingtai-*.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - name: package
+        shell: bash
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then tag="$GITHUB_REF_NAME"; else tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"; fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+      - name: package-zip
+        shell: pwsh
+        run: Compress-Archive -Path target/release/lingtai.exe -DestinationPath "lingtai-$env:TAG-x86_64-pc-windows-msvc.zip"
+      - name: smoke
+        shell: pwsh
+        run: |
+          target\release\lingtai.exe --version | Select-String -Pattern '^lingtai '
+          $p = Start-Process -FilePath target\release\lingtai.exe -ArgumentList "serve" -PassThru
+          Start-Sleep -Seconds 10
+          $env:LINGTAI_URL = "http://127.0.0.1:8420"
+          target\release\lingtai.exe doctor
+          if ($LASTEXITCODE -ne 0) { Stop-Process -Force $p; exit 1 }
+          Stop-Process -Force $p
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asset-x86_64-pc-windows-msvc
+          path: lingtai-*.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')   # dry-run 不建 Release（R-M90-7）
+    needs: [build-macos, build-linux-x64, build-linux-arm64, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # 建 Release/上传资产需要写；其余 job 保持顶层只读
+    steps:
+      - uses: actions/checkout@v4
+      - name: tag ↔ Cargo.toml 一致性校验（R-M90-8）
+        run: |
+          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "$GITHUB_REF_NAME" = "v$ver" ] || { echo "tag $GITHUB_REF_NAME != Cargo.toml version $ver"; exit 1; }
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: checksums（单点生成，文件名与资产名一致）
+        run: |
+          cd dist
+          mv */* . && rmdir asset-* 2>/dev/null || true
+          sha256sum lingtai-* > checksums.txt
+          cat checksums.txt
+      - name: create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "lingtai $GITHUB_REF_NAME" \
+            --notes "Prebuilt binaries for $GITHUB_REF_NAME. Install: curl -fsSL https://raw.githubusercontent.com/shichenzhe/lingtai/main/install.sh | sh (unix) / irm https://raw.githubusercontent.com/shichenzhe/lingtai/main/install.ps1 | iex (Windows). Linux builds require glibc >= 2.35 + libssl3."

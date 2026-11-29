@@ -12,7 +12,7 @@
 - 仓库从未打过 tag、无任何 CI workflow——发布流程全新建立，不触碰既有冻结契约（`scripts/` 房冻面不动，install 脚本独立在仓库根）。
 - 版本单一来源：`Cargo.toml [workspace.package] version`（当前 0.1.0）。
 - TLS 链：reqwest 默认 native-tls → Linux 链 openssl-sys（需 libssl-dev 构建、目标机需 libssl3）；macOS 走系统 security-framework、Windows 走 schannel，均零配置。
-- Windows 代码面兼容性良好：全部 unix-only 用法（4 文件）为 `#[cfg(unix)]` 门控的权限位增强或测试面 shell 脚本，生产代码干净；rusqlite bundled。但零 Windows 历史验证，靠 CI 冒烟兜底。
+- Windows 代码面兼容性良好：全部 unix-only 用法（4 文件）为 `#[cfg(unix)]` 门控的权限位增强或测试面 shell 脚本，生产代码干净；rusqlite bundled。但零 Windows 历史验证，靠 CI 冒烟兜底。（终审修正：探测 pattern 盲区漏了 `shutdown_sequence` 函数体内裸 `use tokio::signal::unix`，CI 首跑实证 windows 编译不过（E0432），已由 R-M90-T5 移植闭合，见 §6。）
 
 ## 1. 目标与非目标
 
@@ -81,6 +81,11 @@
 
 依赖：curl、tar、sha 工具（shasum 或 sha256sum 二其一）。缺失时报错指路，不代装。
 
+实施记档（终审补两处）：
+
+- 实际 `set -eu`（pipefail 非 POSIX sh 故未用；下载均 `curl -f` 直落文件，awk 消费前已保证非零传导，无管道链需要 pipefail）。
+- 「旧版先备份」由 `mv -f` 原子替换语义替代——失败不动旧版，备份无意义。
+
 ## 5. install.ps1（仓库根）
 
 - 用法：`irm https://raw.githubusercontent.com/shichenzhe/lingtai/main/install.ps1 | iex`；管道执行不传参 → 版本走 `$env:LINGTAI_VERSION`（也支持下载后 `-Version` 参数调用）。
@@ -89,9 +94,11 @@
 - 校验：`Get-FileHash -Algorithm SHA256`。
 - 流程与输出对齐 install.sh（探测 → 下载 → 校验 → 解压 → 安装 → PATH → `lingtai --version` 验证 → next steps）。
 
-## 6. 代码改动：零（验证既有面）
+## 6. 代码改动：一处必要移植（R-M90-T5）
 
-设计期探查误判（grep pattern 带括号漏命中）已修正：`--version` **已存在**——`crates/lingtai-cli/src/cli/args.rs:10` 的 `#[command(name = "lingtai", version, ...)]`，输出格式 `lingtai 0.1.0`（clap `{name} {version}`）。版本链三源一线：git tag ↔ `[workspace.package] version`（`lingtai-cli` 经 `version.workspace = true` 继承）↔ 二进制 `--version` 输出。M90 不改任何 Rust 代码——安装验证与 CI 冒烟直接消费既有面（解析 `--version` 输出第二字段比对）。
+`--version` 既有面零改动：`crates/lingtai-cli/src/cli/args.rs:10` 的 `#[command(name = "lingtai", version, ...)]`，输出格式 `lingtai 0.1.0`（clap `{name} {version}`）。版本链三源一线：git tag ↔ `[workspace.package] version`（`lingtai-cli` 经 `version.workspace = true` 继承）↔ 二进制 `--version` 输出——安装验证与 CI 冒烟直接消费既有面（解析 `--version` 输出第二字段比对）。
+
+但设计期「零 Rust 代码改动」结论被 CI 首跑推翻：`crates/lingtai-serve/src/lib.rs` `shutdown_sequence` 函数体内有裸 `use tokio::signal::unix::{SignalKind, signal}`（非 `#[cfg(unix)]` 门控形态）——设计期探测的 grep pattern 只查 cfg 门控形态，函数体内裸 use 是盲区，CI dry-run 首跑在 windows target 上 E0432 编译失败实证（R-M90-T5）。修法：`shutdown_sequence` cfg 分流——unix 块为原代码逐行平移（代码生成零漂移），windows 块以 `tokio::signal::ctrl_c` 两段等价（首击置 watch 排空、排空期第二击立即退出码 0，与 unix 口径一致）。验证口径：unix 侧 138 tests + fmt + clippy 三道门全绿、CI dry-run 5/5 全绿。修复链：494f9c7 + 4571fff（审查回合注释修正）。
 
 ## 7. 文档滚动（双语对）
 
@@ -103,7 +110,7 @@
 - **install.sh 本地全流程测**：`python3 -m http.server` 模拟 release 布局（假 tar.gz + checksums.txt），`LINGTAI_DOWNLOAD_BASE=http://127.0.0.1:PORT LINGTAI_VERSION=v0.1.0 bash install.sh --install-dir <tmp>`——真下载、真校验、真安装、真验证；另测 checksums 篡改负例（期望中止）。shellcheck 过一遍。
 - **workflow_dispatch dry-run**：5 target 矩阵 + 冒烟全绿 = 管线验收。
 - **install.ps1**：本机无 PowerShell 无法本地测——首次发布前在 Windows runner 手动验收（已知边界，见 §9）。
-- **`--version`**：零代码改动（§6），计划内只做输出格式断言（`lingtai 0.1.0`）。
+- **`--version`**：既有面零改动（§6 版本链事实），计划内只做输出格式断言（`lingtai 0.1.0`）。
 - **终验**：真打 `v0.1.0` tag → Release 出现 6 资产（5 产物 + checksums）→ 本机 `curl | sh` 装出 `lingtai --version` = 0.1.0。
 
 ## 9. 已知边界

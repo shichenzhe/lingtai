@@ -4,6 +4,30 @@
 
 > **本文档是什么**：把 LingTai 作为服务搭建并运维的参考——四种部署形态（单机/团队/集群/远程托管 MCP）、两套存储后端（SQLite 零配置与 PostgreSQL 三件套），以及运维面：备份与灾备、schema 迁移、单写者守卫、图引擎轴、凭证与日志卫生、transcripts 保留、per-user 导出/抹除。**给谁看**：安装并运行服务端的人。成员机接入（watch 同步、Claude Code hooks、`lingtai local` 网关）见 [integrations.md](integrations.zh-CN.md)；配置键全参考见 [configuration.md](configuration.zh-CN.md)；测试容器环境见 [testing.md](testing.zh-CN.md)。
 
+## 0. 分发与安装（M90）
+
+预编译产物经 GitHub Releases 分发，`curl | sh` / `irm | iex` 一键安装（脚本在仓库根 `install.sh` / `install.ps1`）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/shichenzhe/lingtai/main/install.sh | sh          # macOS / Linux
+# Windows: irm https://raw.githubusercontent.com/shichenzhe/lingtai/main/install.ps1 | iex
+```
+
+| 项 | 值 |
+|---|---|
+| 产物矩阵 | darwin arm64/x64、linux x86_64/aarch64（glibc）、windows x86_64（msvc）——5 target |
+| 产物命名 | `lingtai-v{tag}-{target}.tar.gz`（Windows `.zip`）+ `checksums.txt`（sha256） |
+| 安装目录 | `~/.local/bin` / `%LOCALAPPDATA%\lingtai\bin`（用户级无 sudo；`--install-dir` 可覆盖） |
+| 目标机依赖 | Linux：glibc ≥ 2.35 + libssl3（构建容器锁 ubuntu:22.04 基线）；macOS/Windows 无额外依赖 |
+| 版本控制 | 缺省 latest（GitHub API）；`--version` / `$LINGTAI_VERSION` 指定；镜像 `$LINGTAI_DOWNLOAD_BASE` |
+| 发布管线 | `.github/workflows/release.yml`：tag `v*` push 触发构建+冒烟+建 Release；`workflow_dispatch` 为 dry-run（不上传）；tag ↔ Cargo.toml version 强校验 |
+
+发布 runbook：改 `[workspace.package] version` → commit →（可选）Actions 手动 dry-run 验矩阵 → `git tag vX.Y.Z && git push origin vX.Y.Z` → Release 6 资产（5 产物 + checksums.txt）。
+
+install.sh 本地测试法：`python3 -m http.server` 起目录服务模拟 release 布局（`v0.1.0/lingtai-v0.1.0-<target>.tar.gz` + `checksums.txt`），`LINGTAI_DOWNLOAD_BASE=http://127.0.0.1:<port> LINGTAI_VERSION=v0.1.0 sh install.sh --install-dir <tmp>` 全流程真跑（HOME 重定向防污染真实 rc）。
+
+已知边界：musl 静态产物未做（后备路径）；Windows 兼容性靠 CI 冒烟兜底（SQLite 本地形态为支持面）；GitHub API 匿名限流影响 latest 解析时报错指路 `--version` 绕行。
+
 ## 1. 形态速览
 
 ![部署三形态](images/deployment-topologies.svg)
