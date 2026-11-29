@@ -52,6 +52,20 @@ English | [简体中文](README.zh-CN.md)
 - **Embedding fine-tune pipeline**: `lingtai gen --target finetune-data` emits FlagEmbedding-contract JSONL (LLM-generated queries + retrieval-mined hard negatives) with a training and swap-back recipe
 - **Public-benchmark eval**: `lingtai eval` runs local retrieval and QA against LoCoMo / LongMemEval (user-supplied) — externally comparable numbers and an internal regression guard
 
+## Eval results (public benchmarks)
+
+LoCoMo and LongMemEval (retrieval = hybrid BM25 + vector on local bge-m3-mlx-8bit; QA judge = local Qwen3.6-35B strict 0/1; top-5 QA context; datasets user-supplied, never bundled):
+
+| Dataset | Retrieval R@5 / R@20 / MRR | QA (strict 0/1) |
+|---|---|---|
+| LoCoMo | 0.5193 / 0.7172 / 0.4287 | **0.4225** |
+| LongMemEval oracle | 0.4981 / 0.7186 / 0.5154 | **0.4262** |
+
+- **Cross-system comparability**: the QA judge here is strict 0/1 (memory-benchmarks of the Mem0 kind score numeric ≥0.5 as correct) — the two methodologies' numbers must not be compared directly. The context window is top-5 (widening measured as a negative gain).
+- **Ceiling, disclosed honestly**: under bge-m3, r@20 ≈ 0.716–0.719 — cross-confirmed on three independent corpora (gold misses the top-100 on both roads), capping public-benchmark QA accuracy.
+- **Embedding selection, final**: two A/B rounds across the Qwen3-Embedding family (0.6B loses 6-7pp on both recall slots; 8B at full strength a wash) — bge-m3 stays the default; the remaining path to lift the ceiling is a domain-tuned embedder.
+- Full readings (six-category stratifications, every selection arm, the graph-road A/B) → **docs/testing.md**.
+
 ## Quickstart
 
 ### 1. Install
@@ -96,7 +110,7 @@ Authority order: the docs/ section (code prevails) > this README; `docs/specs/` 
 
 | Document | Content |
 |---|---|
-| README.md (this file) | Entry point: install / run / connect in three steps + feature overview + eval results |
+| README.md (this file) | Entry point: feature overview + eval results + install / run / connect in three steps |
 | docs/architecture.md | Architecture panorama (with three diagrams: layers / retrieval pipeline / dream passes): five layers / data model (19 tables) / retrieval / distillation / graph / handoff / promotion / security / known boundaries |
 | docs/api.md | Interface panorama: REST 58 routes / MCP 8 tools / Web UI 29 routes / CLI 19 subcommands + provenance pointers |
 | docs/configuration.md | Configuration reference: server / client / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]`, key by key |
@@ -116,20 +130,6 @@ scripts/test-all.sh   # standard entry, four fail-fast stages: workspace tests (
 ```
 
 PG / graph-engine real-database cases depend on the container matrix (`lingtai-pg17-all` @15436 + Neo4j @17687); **with the containers down, cases silently degrade to sqlite only — all-green ≠ both backends actually ran**. Pitfalls and acceptance details → **docs/testing.md**.
-
-### Eval results (public benchmarks)
-
-LoCoMo and LongMemEval (retrieval = hybrid BM25 + vector on local bge-m3-mlx-8bit; QA judge = local Qwen3.6-35B strict 0/1; top-5 QA context; datasets user-supplied, never bundled):
-
-| Dataset | Retrieval R@5 / R@20 / MRR | QA (strict 0/1) |
-|---|---|---|
-| LoCoMo | 0.5193 / 0.7172 / 0.4287 | **0.4225** |
-| LongMemEval oracle | 0.4981 / 0.7186 / 0.5154 | **0.4262** |
-
-- **Cross-system comparability**: the QA judge here is strict 0/1 (memory-benchmarks of the Mem0 kind score numeric ≥0.5 as correct) — the two methodologies' numbers must not be compared directly. The context window is top-5 (widening measured as a negative gain).
-- **Ceiling, disclosed honestly**: under bge-m3, r@20 ≈ 0.716–0.719 — cross-confirmed on three independent corpora (gold misses the top-100 on both roads), capping public-benchmark QA accuracy.
-- **Embedding selection, final**: two A/B rounds across the Qwen3-Embedding family (0.6B loses 6-7pp on both recall slots; 8B at full strength a wash) — bge-m3 stays the default; the remaining path to lift the ceiling is a domain-tuned embedder.
-- Full readings (six-category stratifications, every selection arm, the graph-road A/B) → **docs/testing.md**.
 
 ## License
 

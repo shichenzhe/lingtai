@@ -52,6 +52,20 @@
 - **嵌入微调管线**：`lingtai gen --target finetune-data` 产 FlagEmbedding 契约 JSONL（LLM 生成查询 + 检索挖 hard negatives），附训练与切生产配方
 - **公共基准评测**：`lingtai eval` 对 LoCoMo / LongMemEval（用户自备）跑本地检索与 QA 评测——对外可比数字，对内回归护栏
 
+## 评测结果（公共基准）
+
+LoCoMo 与 LongMemEval（检索 = 本地 bge-m3-mlx-8bit 混合 BM25+向量；QA judge = 本地 Qwen3.6-35B 严格 0/1；QA 上下文 top-5；数据集用户自备、永不内置）：
+
+| 数据集 | 检索 R@5 / R@20 / MRR | QA（严格 0/1） |
+|---|---|---|
+| LoCoMo | 0.5193 / 0.7172 / 0.4287 | **0.4225** |
+| LongMemEval oracle | 0.4981 / 0.7186 / 0.5154 | **0.4262** |
+
+- **跨系统可比性**：本 QA judge 严格 0/1（Mem0 类基准按数值 ≥0.5 计正确）——两种口径的数字不可直接对比。QA 上下文窗为 top-5（加窗在本仓库实测为负收益）。
+- **天花板如实披露**：bge-m3 下 r@20 ≈ 0.716–0.719——三独立语料交叉印证（gold 双路 top-100 都不进），公共基准 QA 准确率被此封顶。
+- **嵌入选型终局**：Qwen3-Embedding 族两轮 A/B（0.6B 双召回位负 6-7pp；8B 满血持平判负）——bge-m3 留任默认；抬升天花板的剩余路径是领域微调。
+- 完整读数（六类分层、选型全臂、图路 A/B）→ **docs/testing.zh-CN.md**。
+
 ## Quickstart
 
 ### 1. 装
@@ -96,7 +110,7 @@ export LINGTAI_URL=http://127.0.0.1:8420
 
 | 文档 | 内容 |
 |---|---|
-| README.zh-CN.md（本文） | 入口：装 / 起 / 接三步 + 特性一览 + 评测结果 |
+| README.zh-CN.md（本文） | 入口：特性一览 + 评测结果 + 装 / 起 / 接三步 |
 | docs/architecture.zh-CN.md | 架构全景（含五层架构、检索管线、dream 十 pass 三张图）：五层 / 数据模型（19 表）/ 检索 / 提炼 / 图谱 / 交接 / 晋升 / 安全 / 已知边界 |
 | docs/api.zh-CN.md | 接口全景：REST 58 路由 / MCP 8 工具 / Web UI 29 路由 / CLI 19 子命令 + 溯源指针族 |
 | docs/configuration.zh-CN.md | 配置全参考：服务端 / 客户端 / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]` 逐键说明 |
@@ -116,20 +130,6 @@ scripts/test-all.sh   # 标准入口四段 fail-fast：workspace 测试（--all-
 ```
 
 PG / 图引擎真库用例依赖容器矩阵（`lingtai-pg17-all` @15436 + Neo4j @17687）；**容器未起时静默降级只跑 sqlite——全绿 ≠ 双后端真跑了**。测试陷阱与验收细节 → **docs/testing.zh-CN.md**。
-
-### 评测结果（公共基准）
-
-LoCoMo 与 LongMemEval（检索 = 本地 bge-m3-mlx-8bit 混合 BM25+向量；QA judge = 本地 Qwen3.6-35B 严格 0/1；QA 上下文 top-5；数据集用户自备、永不内置）：
-
-| 数据集 | 检索 R@5 / R@20 / MRR | QA（严格 0/1） |
-|---|---|---|
-| LoCoMo | 0.5193 / 0.7172 / 0.4287 | **0.4225** |
-| LongMemEval oracle | 0.4981 / 0.7186 / 0.5154 | **0.4262** |
-
-- **跨系统可比性**：本 QA judge 严格 0/1（Mem0 类基准按数值 ≥0.5 计正确）——两种口径的数字不可直接对比。QA 上下文窗为 top-5（加窗在本仓库实测为负收益）。
-- **天花板如实披露**：bge-m3 下 r@20 ≈ 0.716–0.719——三独立语料交叉印证（gold 双路 top-100 都不进），公共基准 QA 准确率被此封顶。
-- **嵌入选型终局**：Qwen3-Embedding 族两轮 A/B（0.6B 双召回位负 6-7pp；8B 满血持平判负）——bge-m3 留任默认；抬升天花板的剩余路径是领域微调。
-- 完整读数（六类分层、选型全臂、图路 A/B）→ **docs/testing.zh-CN.md**。
 
 ## 许可
 
