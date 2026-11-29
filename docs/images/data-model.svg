@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1020" height="690" viewBox="0 0 1020 690" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#5F6368"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1020" height="690" fill="#FFFFFF"/>
+
+  <!-- Title -->
+  <text x="510" y="38" font-size="16" font-weight="bold" fill="#202124" text-anchor="middle">Core Data Model (Skeleton)</text>
+
+  <!-- memories: hub -->
+  <g>
+    <rect x="390" y="230" width="250" height="120" rx="12" fill="#D9E4EE" stroke="#5B7C99" stroke-width="1.8"/>
+    <text x="515" y="258" font-size="13.5" font-weight="bold" fill="#202124" text-anchor="middle">memories</text>
+    <text x="515" y="282" font-size="10" fill="#5F6368" text-anchor="middle">id ULID · type · scope</text>
+    <text x="515" y="300" font-size="10" fill="#5F6368" text-anchor="middle">status · sources</text>
+    <text x="515" y="318" font-size="10" fill="#5F6368" text-anchor="middle">version chain (rollbackable)</text>
+  </g>
+
+  <!-- transcripts -->
+  <g>
+    <rect x="60" y="90" width="230" height="80" rx="10" fill="#EDF2F7" stroke="#5B7C99" stroke-width="1.5"/>
+    <text x="175" y="114" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">transcripts</text>
+    <text x="175" y="136" font-size="10" fill="#5F6368" text-anchor="middle">(owner, machine, session_id)</text>
+    <text x="175" y="154" font-size="10" fill="#5F6368" text-anchor="middle">content · tombstone</text>
+  </g>
+
+  <!-- conflicts -->
+  <g>
+    <rect x="60" y="230" width="220" height="90" rx="10" fill="#EDF2F7" stroke="#5B7C99" stroke-width="1.5"/>
+    <text x="170" y="254" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">conflicts</text>
+    <text x="170" y="276" font-size="10" fill="#5F6368" text-anchor="middle">conflict pair (A / B)</text>
+    <text x="170" y="296" font-size="10" fill="#5F6368" text-anchor="middle">resolution state</text>
+  </g>
+
+  <!-- users / user_tokens -->
+  <g>
+    <rect x="240" y="400" width="150" height="70" rx="10" fill="#EDF2F7" stroke="#5B7C99" stroke-width="1.5"/>
+    <text x="315" y="424" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">users</text>
+    <text x="315" y="446" font-size="10.5" fill="#5F6368" text-anchor="middle">sub subject</text>
+  </g>
+  <g>
+    <rect x="260" y="540" width="170" height="60" rx="10" fill="#EDF2F7" stroke="#5B7C99" stroke-width="1.5"/>
+    <text x="345" y="563" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">user_tokens</text>
+    <text x="345" y="583" font-size="10" fill="#5F6368" text-anchor="middle">multiple tokens per user</text>
+  </g>
+  <line x1="315" y1="474" x2="315" y2="536" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="326" y="508" font-size="10.5" fill="#5F6368" text-anchor="start">1 : N</text>
+
+  <!-- entities / entity_aliases -->
+  <g>
+    <rect x="730" y="90" width="230" height="70" rx="10" fill="#EDF2F7" stroke="#5B7C99" stroke-width="1.5"/>
+    <text x="845" y="114" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">entities</text>
+    <text x="845" y="136" font-size="10" fill="#5F6368" text-anchor="middle">canonical name (immutable)</text>
+  </g>
+  <g>
+    <rect x="730" y="230" width="230" height="70" rx="10" fill="#EDF2F7" stroke="#5B7C99" stroke-width="1.5"/>
+    <text x="845" y="254" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">entity_aliases</text>
+    <text x="845" y="276" font-size="10" fill="#5F6368" text-anchor="middle">alias → canonical</text>
+  </g>
+  <line x1="845" y1="164" x2="845" y2="226" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="858" y="200" font-size="10.5" fill="#5F6368" text-anchor="start">1 : N</text>
+
+  <!-- memory_edges -->
+  <g>
+    <rect x="760" y="340" width="180" height="64" rx="10" fill="#EDF2F7" stroke="#5B7C99" stroke-width="1.5"/>
+    <text x="850" y="363" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">memory_edges</text>
+    <text x="850" y="384" font-size="10" fill="#5F6368" text-anchor="middle">link edges (src · dst)</text>
+  </g>
+
+  <!-- webhooks -->
+  <g>
+    <rect x="760" y="440" width="180" height="64" rx="10" fill="#EDF2F7" stroke="#5B7C99" stroke-width="1.5"/>
+    <text x="850" y="463" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">webhooks</text>
+    <text x="850" y="484" font-size="10" fill="#5F6368" text-anchor="middle">event subscriptions</text>
+  </g>
+
+  <!-- events: star-shaped side attachment -->
+  <g>
+    <rect x="440" y="400" width="200" height="76" rx="10" fill="#EDF2F7" stroke="#5B7C99" stroke-width="1.5"/>
+    <text x="540" y="424" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">events</text>
+    <text x="540" y="446" font-size="10.5" fill="#5F6368" text-anchor="middle">global audit stream</text>
+    <text x="540" y="466" font-size="10.5" fill="#5F6368" text-anchor="middle">logged across all tables</text>
+  </g>
+
+  <!-- transcripts —lt:t: pointers→ memories -->
+  <path d="M 175 174 V 205 H 460 V 226" fill="none" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="317" y="197" font-size="11" fill="#5F6368" text-anchor="middle">lt:t: pointers</text>
+
+  <!-- conflicts N—1 memories (both sides) -->
+  <line x1="284" y1="262" x2="386" y2="262" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="284" y1="302" x2="386" y2="302" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="335" y="254" font-size="10.5" fill="#5F6368" text-anchor="middle">N : 1</text>
+  <text x="335" y="290" font-size="10.5" fill="#5F6368" text-anchor="middle">(both sides)</text>
+
+  <!-- memory_edges → memories -->
+  <path d="M 756 372 H 700 V 305 H 644" fill="none" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="708" y="345" font-size="10.5" fill="#5F6368" text-anchor="start">N : 1</text>
+
+  <!-- events star-shaped dashed attachments -->
+  <path d="M 170 324 V 360 H 460 V 396" fill="none" stroke="#5F6368" stroke-width="1.3" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+  <line x1="515" y1="354" x2="515" y2="396" stroke="#5F6368" stroke-width="1.3" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+  <line x1="394" y1="445" x2="436" y2="445" stroke="#5F6368" stroke-width="1.3" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+
+  <!-- webhooks → events (subscription) -->
+  <line x1="756" y1="455" x2="644" y2="455" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="698" y="446" font-size="10.5" fill="#5F6368" text-anchor="middle">subscribes</text>
+
+  <!-- Bottom note -->
+  <rect x="110" y="624" width="800" height="46" rx="10" fill="#F1F3F4"/>
+  <text x="510" y="652" font-size="12" fill="#202124" text-anchor="middle">Skeleton of the 19 core tables — full DDL in docs §Data Model; vector &amp; BM25 indexes live outside them</text>
+</svg>
