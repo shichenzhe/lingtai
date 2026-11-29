@@ -347,9 +347,20 @@ pub fn execute(
         ensure_qa_answers(&dataset)?;
         let extra = std::env::var("LINGTAI_EVAL_EXTRA_TOML").unwrap_or_default();
         let cfg = qa_chat_cfg(&extra)?;
+        // 宽上下文臂的超时放宽：200 条证据块的生成时长可远超缺省 60s
+        // （lme haystack 单条更长，实测 60s 截断）；--qa-context-top > 50
+        // 时挂 300s，缺省 5 不受影响（零漂移）
+        let ctx_top = qa_context_top.unwrap_or(QA_CONTEXT_TOP);
+        let client = if ctx_top > 50 {
+            lingtai_core::llm::ChatClient::new(&cfg)
+                .and_then(|c| c.with_timeout_secs(300))
+                .context("构造 QA-judge chat 客户端（宽上下文 300s 超时）失败")?
+        } else {
+            lingtai_core::llm::ChatClient::new(&cfg)
+                .context("构造 QA-judge chat 客户端失败")?
+        };
         Some(QaChat {
-            client: lingtai_core::llm::ChatClient::new(&cfg)
-                .context("构造 QA-judge chat 客户端失败")?,
+            client,
             judge_model: cfg.model,
             // M33 --qa-context-date：随 QA 链携带（qa 关时旗标闲置无效）
             context_date: qa_context_date,
