@@ -14176,6 +14176,15 @@ mod dual_tests {
             b.insert_relation(&e1, &e2, "协作", &m1.id, "personal:u1")
                 .await
                 .unwrap();
+            // M89-b（T8）：purge 前在 u1 实体上挂一条别名——purge 后
+            // counts.entity_aliases ≥1 即证明「别名→关系→实体」FK 删除序
+            // 走过（M89 F1 修复前：entity_aliases 对 entities(id) 的 FK
+            // 无 CASCADE，不清别名会卡死 entities 的 DELETE 使整个抹除
+            // 事务 500；sqlite 侧 e2e 先例 tests/user_export_purge.rs
+            // M89 F1 臂）
+            b.link_entity_alias(&e1, "zhang-san", "personal:u1", "dream.entity")
+                .await
+                .unwrap();
             let e3 = b.upsert_entity("王五", "team:t", None).await.unwrap();
             let e4 = b.upsert_entity("赵六", "team:t", None).await.unwrap();
             b.insert_relation(&e3, &e4, "汇报", &t1.id, "team:t")
@@ -14235,7 +14244,9 @@ mod dual_tests {
                     edges: 1,
                     entities: 2,
                     entity_relations: 1,
-                    entity_aliases: 0,
+                    // M89-b（T8）：purge 前挂的别名行一并清——≥1 即 FK
+                    // 删除序证明（修复前此形态卡死整个事务）
+                    entity_aliases: 1,
                     transcripts: 0,
                     handoffs: 0,
                     events_anonymized: 3,
@@ -14328,6 +14339,13 @@ mod dual_tests {
                     .is_empty(),
                 "[{name}] personal:<u1> entity_relations 零残留"
             );
+            assert!(
+                b.list_entity_aliases("personal:u1", None)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] personal:<u1> 别名零残留（M89-b：挂过别名的 purge 后清干净）"
+            );
             assert_eq!(
                 b.entities_for("team:t", None).await.unwrap().len(),
                 2,
@@ -14402,7 +14420,7 @@ mod dual_tests {
                 ts[0].payload.get("counts"),
                 Some(&serde_json::json!({
                     "memories": 3, "versions": 1, "vectors": 2, "edges": 1,
-                    "entities": 2, "entity_relations": 1, "entity_aliases": 0,
+                    "entities": 2, "entity_relations": 1, "entity_aliases": 1,
                     "transcripts": 0, "handoffs": 0,
                     "events_anonymized": 3, "surviving_versions_anonymized": 1,
                 })),
