@@ -1420,6 +1420,37 @@ mod tests {
     }
 
     #[test]
+    fn claude_md_write_clears_orphan_end_marker_lines() {
+        // M93 T3（M88-M2 薄加固）：strip_marker_sections 段删除后顺带清孤立
+        // END 残行——单源在 install 侧，此处以 write_claude_md 消费面复验 gen
+        // marker 对同覆盖（段前/段后各一处孤立 END，重同步后仅段尾一处）。
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("CLAUDE.md");
+        std::fs::write(
+            &claude,
+            format!(
+                "# 用户\n{MEM_MD_MARKER_END}\n{MEM_MD_MARKER_START}\n旧清单\n{MEM_MD_MARKER_END}\n尾巴\n{MEM_MD_MARKER_END}\n"
+            ),
+        )
+        .unwrap();
+        write_claude_md(&claude, "新清单\n").unwrap();
+        let md = std::fs::read_to_string(&claude).unwrap();
+        assert_eq!(
+            md.matches(MEM_MD_MARKER_END).count(),
+            1,
+            "孤立 END 残行应清除、仅段尾一处：\n{md}"
+        );
+        assert!(
+            md.contains("# 用户") && md.contains("尾巴"),
+            "段外用户内容保留：\n{md}"
+        );
+        assert!(
+            md.contains("新清单") && !md.contains("旧清单"),
+            "段内容重同步：\n{md}"
+        );
+    }
+
+    #[test]
     fn default_single_file_out_dispatches_by_target() {
         // 快审 F5：两 target 间唯一的新行为分支（缺省文件名分派）直测——
         // 写反（ClaudeMd → AGENTS.md）在此当场红，不依赖端到端显式 out 路径。
