@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
@@ -55,9 +55,21 @@ impl ImgDescCache {
 
 /// 预处理（R-M82-7）：解码 → 长边 >1568 等比缩 → JPEG q85 重编码；
 /// 小图原样透传（防多重压缩伪影）。GIF 取首帧（解码器天然行为）。
+/// M90：解码带 Limits——宽/高上限 16384、解码分配上限 512MB，超限
+/// （如解压炸弹图）按解码失败走 fail-open，不 OOM。
 fn prep_image(bytes: &[u8]) -> Result<(String, String)> {
     let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
-    let img = image::load_from_memory(bytes)?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .with_context(|| "guess image format")?;
+    reader.limits(limits);
+    let img = reader
+        .decode()
+        .with_context(|| "decode image (M90 limits: ≤16384×16384 / alloc ≤512MB)")?;
     let (w, h) = (img.width(), img.height());
     if w.max(h) <= IMG_LONG_EDGE {
         let mime = image_guess_mime(bytes);
@@ -110,6 +122,10 @@ fn img_refs(text: &str) -> Vec<(usize, usize, String, String)> {
                         && !path.starts_with("http://")
                         && !path.starts_with("https://")
                         && !path.starts_with('/')
+                        // M90：路径分量含 `..` 拒绝（`/` 与 `\` 双分隔）——
+                        // `![](../..)` 逃出 md_dir 的遍历面归零；与 URL/
+                        // 绝对路径同款静默直通
+                        && !path.split(['/', '\\']).any(|seg| seg == "..")
                     {
                         out.push((i, path_end + 1, alt.to_string(), path.to_string()));
                     }
@@ -148,13 +164,20 @@ pub async fn describe_md_images(
         cursor = end;
         let resolved = md_dir.join(&path);
         let attempt = async {
-            let bytes = std::fs::read(&resolved)?;
+            // M90：读文件与解码缩放（IO/CPU 密集）丢 blocking 池，防
+            // serve async worker 长停；行为与同步版等价
+            let resolved_io = resolved.clone();
+            let bytes = tokio::task::spawn_blocking(move || std::fs::read(&resolved_io))
+                .await
+                .map_err(|e| anyhow::anyhow!("read join: {e}"))??;
             let digest = Sha256::digest(&bytes);
             let hex = hex_encode(&digest);
             if let Some(desc) = cache.and_then(|c| c.get(&hex)) {
                 return Ok::<_, anyhow::Error>((hex, desc));
             }
-            let (b64, mime) = prep_image(&bytes)?;
+            let (b64, mime) = tokio::task::spawn_blocking(move || prep_image(&bytes))
+                .await
+                .map_err(|e| anyhow::anyhow!("prep join: {e}"))??;
             let desc = describer.describe(&b64, &mime).await?;
             if let Some(c) = cache {
                 c.put(&hex, &desc);
@@ -299,5 +322,49 @@ mod tests {
             .decode(&sb64)
             .unwrap();
         assert_eq!(sbytes, small);
+    }
+
+    /// M90：路径分量含 `..` → 与 URL/绝对路径同款静默直通（不读文件、
+    /// 不计数、describer 不调）——`![](../evil.png)` 逃出 md_dir 的
+    /// 路径遍历面归零。
+    #[tokio::test]
+    async fn parent_dir_components_rejected_silently() {
+        let dir = tempdir();
+        // 父目录真放一张合法图：若守卫失守会被读到（describer 计数>0）
+        std::fs::write(dir.join("evil.png"), png_bytes(1, 1)).unwrap();
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let d = CountingDescriber {
+            hits: Default::default(),
+        };
+        let text = "![](../evil.png)\n![](a/../../evil.png)";
+        let (out, ok, fail) = describe_md_images(text, &sub, Some(&d), None).await;
+        assert_eq!((ok, fail), (0, 0), "守卫拒绝应静默零计数");
+        assert!(out.contains("![](../evil.png)"), "{out}");
+        assert!(out.contains("![](a/../../evil.png)"), "{out}");
+        assert_eq!(
+            d.hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "不得读父目录文件"
+        );
+    }
+
+    /// M90：超宽图（16385×1，超解码上限 16384）触发 Limits 拒解 →
+    /// 走既有 fail-open（保留原行 + fail 计数，describer 不达）。
+    #[tokio::test]
+    async fn oversized_image_rejected_by_limits_fail_open() {
+        let dir = tempdir();
+        std::fs::write(dir.join("huge.png"), png_bytes(16385, 1)).unwrap();
+        let d = CountingDescriber {
+            hits: Default::default(),
+        };
+        let (out, ok, fail) = describe_md_images("![](huge.png)", &dir, Some(&d), None).await;
+        assert_eq!((ok, fail), (0, 1), "Limits 拒解应计 fail 一次");
+        assert_eq!(out, "![](huge.png)");
+        assert_eq!(
+            d.hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "超限图不得达 describer"
+        );
     }
 }

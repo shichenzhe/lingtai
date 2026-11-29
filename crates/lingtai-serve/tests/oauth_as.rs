@@ -279,7 +279,10 @@ async fn well_known_endpoints_present() {
         v["registration_endpoint"],
         serde_json::json!(format!("{issuer}/oauth/register"))
     );
-    assert_eq!(v["grant_types"], serde_json::json!(["authorization_code", "refresh_token"]));
+    assert_eq!(
+        v["grant_types"],
+        serde_json::json!(["authorization_code", "refresh_token"])
+    );
     assert_eq!(v["response_types"], serde_json::json!(["code"]));
     assert_eq!(v["code_challenge_methods"], serde_json::json!(["S256"]));
 
