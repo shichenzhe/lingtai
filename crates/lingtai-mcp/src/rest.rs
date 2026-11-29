@@ -31,7 +31,7 @@ use lingtai_core::model::ProposalPatch;
 use crate::{
     AddMemoryRequest, CaptureEvent, GraphHitDto, MemSearchResponse, MemoryBackend, MemoryBrief,
     MemoryDto, MemorySourceResponse, NOTE_ENDPOINT_404, NOTE_MEMORY_MISSING, NOTE_MISSING,
-    SourceEntry, memory_pointer_id, non_personal_note, owner_of_scope,
+    SourceEntry, TranscriptHitDto, memory_pointer_id, non_personal_note, owner_of_scope,
 };
 
 /// REST 后端：`base` 指向 lingtai-serve 根（如 `http://127.0.0.1:8420`）。
@@ -45,11 +45,16 @@ pub struct RestBackend {
 /// `/api/search` 的响应形状（serve 端固定 `{"hits": [...]}`；M47 T3 起
 /// enabled 且实体锚定命中时 additive 附 `graph_hits`——键缺席 = 空集，
 /// [`serde(default)`] 容忍旧版 serve / disabled / 无匹配三形态）。
+/// M91 T4（spec 2026-11-29 §1.2）扩 additive `transcript_hits`（渲染后
+/// DTO——snippet 已是 `<past_conversation>` 框架文本，本面纯中继不重
+/// 渲染；键缺席 = 空，同款三形态容忍）。
 #[derive(serde::Deserialize)]
 struct SearchResponse {
     hits: Vec<MemoryDto>,
     #[serde(default)]
     graph_hits: Vec<GraphHitDto>,
+    #[serde(default)]
+    transcript_hits: Vec<TranscriptHitDto>,
 }
 
 /// `/api/transcripts/{id}`（T2 端点）的响应形状：wire 以 T2 实现为准
@@ -548,6 +553,8 @@ impl MemoryBackend for RestBackend {
         // REST `/api/search` 的 additive 键——键缺席（旧服务端/disabled/
         // 无锚/无匹配）解码为空集，mem_search wire 同态缺席。空 → None
         // （review Med）：实例键缺席与 outputSchema 非 required 声明一致。
+        // M91 T4：transcript_hits 同款中继（serve 已渲染——snippet 直通
+        // 不重渲染；空集 → 键缺席）。
         let resp = self
             .search_fetch_graded(query, type_.as_deref(), scope.as_deref(), 20)
             .await
@@ -555,6 +562,7 @@ impl MemoryBackend for RestBackend {
         Ok(MemSearchResponse {
             hits: resp.hits,
             graph_hits: (!resp.graph_hits.is_empty()).then_some(resp.graph_hits),
+            transcript_hits: (!resp.transcript_hits.is_empty()).then_some(resp.transcript_hits),
         })
     }
 

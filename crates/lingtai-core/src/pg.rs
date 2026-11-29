@@ -16660,14 +16660,17 @@ mod dual_tests {
             lt.t_index.add(&rec).unwrap();
             // 缺省关：零行为（零漂移铁门）
             assert!(
-                lt.transcript_search("蓝绿发布", "o1", 5)
+                lt.transcript_search("蓝绿发布", "o1", 5, None)
                     .await
                     .unwrap()
                     .is_empty(),
                 "[{name}] 未启用应零行为"
             );
             lt.set_transcript_enabled(true);
-            let hits = lt.transcript_search("蓝绿发布", "o1", 5).await.unwrap();
+            let hits = lt
+                .transcript_search("蓝绿发布", "o1", 5, None)
+                .await
+                .unwrap();
             assert_eq!(hits.len(), 1, "[{name}] 开启后命中");
             assert_eq!(
                 (hits[0].id.as_str(), hits[0].session_id.as_str()),
@@ -16679,7 +16682,7 @@ mod dual_tests {
             );
             // owner 隔离
             assert!(
-                lt.transcript_search("蓝绿发布", "o2", 5)
+                lt.transcript_search("蓝绿发布", "o2", 5, None)
                     .await
                     .unwrap()
                     .is_empty(),
@@ -16706,7 +16709,10 @@ mod dual_tests {
                 .unwrap();
             lt.t_index.add(&rec).unwrap();
             lt.set_transcript_enabled(true);
-            let hits = lt.transcript_search("蓝绿发布", "o1", 5).await.unwrap();
+            let hits = lt
+                .transcript_search("蓝绿发布", "o1", 5, None)
+                .await
+                .unwrap();
             assert_eq!(hits.len(), 1, "pg_search 主路径 native BM25 命中");
             assert_eq!(
                 (hits[0].id.as_str(), hits[0].session_id.as_str()),

@@ -217,6 +217,28 @@ impl MemoryBackend for DirectBackend {
         type_: Option<String>,
         scope: Option<String>,
     ) -> Result<MemSearchResponse> {
+        // M91 T4：DRY 委托 [`Self::search_as`] 的 None 形态（配置 owner
+        // 现状语义单点收口在 search_as 覆写，两法不异化——
+        // propose_edit → propose_edit_as 同款先例）
+        self.search_as(query, type_, scope, None).await
+    }
+
+    /// （M91 T4）direct 面覆写：双通道检索——memories（hybrid）+
+    /// transcripts（transcript_search）两独立上下文块。**单次 LLM 改写
+    /// 双消费**（控制器裁定「双改写调用收口」）：
+    /// [`Lingtai::hybrid_search_outcome`] 带外产出改写产物，喂
+    /// transcript 通道的 `pre_rewrite`——同一次 mem_search 不出现第二次
+    /// rewrite LLM 调用。`owner` = transcript 通道检索锚（`Some(会话
+    /// 用户名)` 工具层身份钳制产物 / `None` 配置 trusted-operator）；
+    /// top_k 取门面独立槽（`transcript_top_k`，不与 memories 的 20 共享
+    /// ——spec §1.2）；disabled 门在门面内收口（恒空 → 键缺席）。
+    async fn search_as(
+        &self,
+        query: &str,
+        type_: Option<String>,
+        scope: Option<String>,
+        owner: Option<&str>,
+    ) -> Result<MemSearchResponse> {
         let type_ = type_.map(|t| MemoryType::from_str(&t)).transpose()?;
         // M62（R-M62-5）：MemFilter type_/scope 列表化——MCP wire 冻结单值，
         // 构造点机械 vec 化（vec![单值] 与旧单值同语义，行为零漂移）。
@@ -238,7 +260,14 @@ impl MemoryBackend for DirectBackend {
         };
         // M2-9：mem_search 切 hybrid（向量召回 + RRF + 条件 rerank；未配置
         // embedder 时等价 BM25）。门面内部的同步短调用按 brief 约定内联。
-        let hits = self.lt.hybrid_search(query, &filter, 20).await?;
+        // M91 T4：取数口换 [`Lingtai::hybrid_search_outcome`]——同管线
+        // 同行为（view=None / explain=false），仅多带出改写产物供双通道
+        // 共享。
+        let outcome = self
+            .lt
+            .hybrid_search_outcome(query, &filter, None, 20)
+            .await?;
+        let hits = outcome.hits;
         // 命中后逐 id 经 get 回填 Dto（顺带刷新 last_accessed_at）
         let mut out = Vec::with_capacity(hits.len());
         for hit in hits {
@@ -272,11 +301,43 @@ impl MemoryBackend for DirectBackend {
             },
             None => Vec::new(),
         };
+        // M91 T4（spec 2026-11-29 §1.2）：transcript_hits additive 块——
+        // transcripts 段检索独立上下文块（原文证据层，不融合不重排，
+        // R-M91-2）。改写产物双消费（上取 outcome）；owner = 会话身份
+        // 钳制产物回落配置 trusted-operator；渲染走 timeannot 单点
+        // （`transcript_hit_dtos`——与 REST 面同源）。存储错 fail-open
+        // 丢块（M47 A-1 同款：独立块的抖动不拖垮主检索，warn 单点
+        // grep 双面同文）。
+        let pre_rewrite: Option<lingtai_core::RewriteProduct> = outcome
+            .rewritten_query
+            .clone()
+            .map(|kw| (kw, outcome.rewritten_time.clone()));
+        let effective_owner = owner.unwrap_or(&self.owner);
+        let transcript_hits = match self
+            .lt
+            .transcript_search(
+                query,
+                effective_owner,
+                self.lt.transcript_top_k(),
+                pre_rewrite.as_ref(),
+            )
+            .await
+        {
+            Ok(th) => crate::transcript_hit_dtos(&th, chrono::Utc::now()),
+            Err(e) => {
+                tracing::warn!(
+                    error = %format!("{e:#}"),
+                    "transcript_hits block dropped on storage error (M91 fail-open); search continues"
+                );
+                Vec::new()
+            }
+        };
         // 空 → None（M47 T3 review Med）：键缺席实例与 outputSchema 的
         // 非 required 声明一致（Option 形态，见 MemSearchResponse 注）
         Ok(MemSearchResponse {
             hits: out,
             graph_hits: (!graph_hits.is_empty()).then_some(graph_hits),
+            transcript_hits: (!transcript_hits.is_empty()).then_some(transcript_hits),
         })
     }
 

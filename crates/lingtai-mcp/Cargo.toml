@@ -21,6 +21,9 @@ tokio.workspace = true
 schemars.workspace = true
 reqwest.workspace = true
 tracing.workspace = true
+# M91 T4：TranscriptHitDto 渲染转换的相对时间锚（chrono 为 workspace
+# 依赖树底层既有——core/serve 同栈）。
+chrono.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

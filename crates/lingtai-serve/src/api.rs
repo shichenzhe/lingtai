@@ -643,11 +643,16 @@ async fn search(
                 )
             })
     } else {
+        // M91 T4（控制器裁定「双改写调用收口」）：非 explain 路改走
+        // [`Lingtai::hybrid_search_outcome`]——与 hybrid_search /
+        // hybrid_search_visible 同管线同行为（view None/Some 两形态），
+        // 仅多带出改写产物供 transcript 通道双消费（同请求单次 LLM
+        // 改写，见下方 transcript_hits 块）。
         let h = match guard.scope_view() {
-            Some(v) => lt.hybrid_search_visible(&q, &filter, &v, limit).await,
-            None => lt.hybrid_search(&q, &filter, limit).await,
+            Some(v) => lt.hybrid_search_outcome(&q, &filter, Some(&v), limit).await,
+            None => lt.hybrid_search_outcome(&q, &filter, None, limit).await,
         };
-        h.map(|hits| (hits, None, None))
+        h.map(|o| (o.hits, o.rewritten_query, o.rewritten_time))
     };
     let (hits, rewritten_query, rewritten_time) = match searched {
         Ok(v) => v,
@@ -692,9 +697,49 @@ async fn search(
             Err(e) => return error_response(e.into()),
         }
     };
+    // M91 T4（spec 2026-11-29 §1.2）：transcript_hits additive 块——
+    // transcripts 段检索独立上下文块（原文证据层，不融合不重排，
+    // R-M91-2；分层排序在 `hits` 之后——包络键序）。`[search]
+    // transcript_enabled` 门在 [`Lingtai::transcript_search`] 门面内收口
+    // （disabled 恒空 → 键缺席，graph_hits 同款空语义）；owner 取身份链
+    // 用户名（无鉴权 `"default"`——与 transcripts 读面 [`transcript_view`]
+    // 口径一致）；top_k 独立槽（`transcript_top_k`，不与 memory 通道
+    // limit 共享——spec §1.2）；渲染走 timeannot 单点
+    // （[`lingtai_mcp::transcript_hit_dtos`]——MCP/eval 消费面同源）。
+    // 改写产物双消费（控制器裁定「双改写调用收口」）：memories 通道
+    // 带外产物喂 `pre_rewrite`（None = 改写器缺席或 conflict/archived
+    // 早退未调——transcript 通道内自行判定，无重复调用面）。存储错
+    // fail-open 丢块（M47 A-1 同款：独立块的抖动不拖垮主检索，warn
+    // 与 MCP direct 面同文——单点 grep 双面）。
+    let pre_rewrite: Option<lingtai_core::RewriteProduct> = rewritten_query
+        .clone()
+        .map(|kw| (kw, rewritten_time.clone()));
+    let t_owner = guard.user().unwrap_or(DEFAULT_OWNER).to_string();
+    let transcript_dtos: Vec<lingtai_mcp::TranscriptHitDto> = match lt
+        .transcript_search(&q, &t_owner, lt.transcript_top_k(), pre_rewrite.as_ref())
+        .await
+    {
+        Ok(th) => lingtai_mcp::transcript_hit_dtos(&th, chrono::Utc::now()),
+        Err(e) => {
+            tracing::warn!(
+                error = %format!("{e:#}"),
+                "transcript_hits block dropped on storage error (M91 fail-open); search continues"
+            );
+            Vec::new()
+        }
+    };
+    let transcript_value = if transcript_dtos.is_empty() {
+        None
+    } else {
+        match serde_json::to_value(&transcript_dtos) {
+            Ok(v) => Some(v),
+            Err(e) => return error_response(e.into()),
+        }
+    };
     if !explain {
         // 无 explain 参数：响应形状零变化（R-M11-3）——与既有路径逐字节
-        // 同构（Dto 直接序列化，不经 Value 转手）
+        // 同构（Dto 直接序列化，不经 Value 转手）；transcript_hits/
+        // graph_hits 两 additive 键仅非空时在场（M91 T4/M47 T3）
         let res: anyhow::Result<Vec<MemoryDto>> = async {
             let mut dtos = Vec::with_capacity(hits.len());
             for h in &hits {
@@ -710,6 +755,11 @@ async fn search(
                 let mut body = serde_json::json!({ "hits": hits });
                 if let Some(v) = graph_value {
                     body.as_object_mut().unwrap().insert("graph_hits".into(), v);
+                }
+                if let Some(v) = transcript_value {
+                    body.as_object_mut()
+                        .unwrap()
+                        .insert("transcript_hits".into(), v);
                 }
                 (StatusCode::OK, Json(body)).into_response()
             }
@@ -760,9 +810,15 @@ async fn search(
                 );
             }
             // M47 T3：graph_hits 在 explain 分支同附（additive 键在两响应
-            // 分支一致——explain 只是命中条目附分解，不改变块语义）
+            // 分支一致——explain 只是命中条目附分解，不改变块语义）；
+            // M91 T4：transcript_hits 同附（同款两分支一致）
             if let Some(v) = graph_value {
                 body.as_object_mut().unwrap().insert("graph_hits".into(), v);
+            }
+            if let Some(v) = transcript_value {
+                body.as_object_mut()
+                    .unwrap()
+                    .insert("transcript_hits".into(), v);
             }
             (StatusCode::OK, Json(body)).into_response()
         }

@@ -26,6 +26,7 @@ pub mod pg;
 pub mod reasons;
 pub mod redact;
 pub mod sqlite;
+pub mod timeannot;
 pub mod tpointer;
 pub mod vector;
 
@@ -263,7 +264,19 @@ pub struct TranscriptHit {
     pub agent: String,
     pub project: String,
     pub snippet: String,
+    /// 邻段扩展占位（M91 T5 `adjacent_w` 填充 ±w 相邻段；T4 恒空——
+    /// wire 投影 skip 空 Vec，键缺席与 additive 语义一致）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub adjacent: Vec<TranscriptHit>,
 }
+
+/// M60 改写双产物（BM25 关键词 + 时间档）的跨通道共享形态（M91 T4
+/// 控制器裁定：**同请求双通道只做一次 LLM 改写、产物双消费**——
+/// memories 通道 [`Lingtai::hybrid_search_outcome`] /
+/// [`Lingtai::hybrid_search_explain`] 产出带外产物，transcript 通道
+/// [`Lingtai::transcript_search`] 的 `pre_rewrite` 形参消费）。`None`
+/// 语义与 [`Lingtai::rewrite_for_bm25`] 同源：改写器缺席 / 早退未调。
+pub type RewriteProduct = (String, Option<crate::backend::TimeRange>);
 
 /// 核心门面。
 pub struct Lingtai {
@@ -1377,6 +1390,14 @@ impl Lingtai {
         *self.transcript_top_k.write().unwrap() = n.max(1);
     }
 
+    /// 读 transcript 通道两路召回窗当前值（M91 T4：REST `/api/search` 与
+    /// MCP direct 面拼包络时的 `top_k` 实参——通道独立窗不与 memory
+    /// 通道 limit 共享，spec §1.2；[`Self::entity_graph_hops`] 同款只读
+    /// getter）。
+    pub fn transcript_top_k(&self) -> usize {
+        *self.transcript_top_k.read().unwrap()
+    }
+
     /// 注入 transcript_hits token 预算（M91 T3，`[search]
     /// transcript_budget_tokens`；缺省 [`TRANSCRIPT_BUDGET_TOKENS`]
     /// = 16_000）。不设下限钳制：0 = 极小预算（尾裁后首段保底——
@@ -1897,6 +1918,32 @@ impl Lingtai {
     ) -> Result<ExplainOutcome> {
         let (hits, rewritten_query, rewritten_time) =
             self.hybrid_search_inner(q, f, view, limit, true).await?;
+        Ok(ExplainOutcome {
+            hits,
+            rewritten_query,
+            rewritten_time,
+        })
+    }
+
+    /// 带**带外改写产物**的混合检索（M91 T4，控制器裁定「双改写调用
+    /// 收口」的取数口）：语义同 [`Self::hybrid_search`] /
+    /// [`Self::hybrid_search_visible`]（`view` None/Some 两形态，explain
+    /// 恒 false——命中不带分解），外加返回改写产物（`rewritten_query` /
+    /// `rewritten_time`，Some/None 判据与 [`Self::rewrite_for_bm25`] 同源
+    /// ——单次快照，见 [`ExplainOutcome`] 注）——供同请求的 transcript
+    /// 通道（[`Self::transcript_search`] 的 `pre_rewrite`）双消费：两通道
+    /// 只做一次 LLM 改写调用。行为与既有两口逐字节一致（仅多返回带外
+    /// 字段）；explain 形态沿用 [`Self::hybrid_search_explain`]（本口不
+    /// 重复 explain 面）。
+    pub async fn hybrid_search_outcome(
+        &self,
+        q: &str,
+        f: &MemFilter,
+        view: Option<&ScopeView>,
+        limit: usize,
+    ) -> Result<ExplainOutcome> {
+        let (hits, rewritten_query, rewritten_time) =
+            self.hybrid_search_inner(q, f, view, limit, false).await?;
         Ok(ExplainOutcome {
             hits,
             rewritten_query,
@@ -2666,13 +2713,17 @@ impl Lingtai {
 
     // ---- M91 T3：transcripts 段混合检索通道（spec 2026-11-29 §1.1/§1.2/§1.3-1） ----
 
-    /// transcripts 段混合检索（M91 T3）：[`Self::hybrid_search_inner`] 的
+    /// transcripts 段混合检索（M91 T3；T4 起 `pre_rewrite` 双通道共享）：
+    /// [`Self::hybrid_search_inner`] 的
     /// 段面同构裁剪——**通道内独立融合**（BM25 + 向量两路 RRF，不与
     /// memory 通道跨层融合，R-M91-1）。管线：守卫
     /// [`Self::transcript_enabled`]（缺省 false → 恒空 Vec——既有行为
     /// 零漂移铁门）→ `limit` 钳 ≥1（控制器裁定：门面统一收口 tantivy/
     /// PG 的 limit=0 分歧，T2 审查 Minor-1）→ [`Self::rewrite_for_bm25`]
-    /// 复用（改写器在场时 BM25 路吃关键词产物、时间档 tuple 下推向量路
+    /// 复用（**`pre_rewrite` 在场时直用共享产物不再调 LLM**——M91 T4
+    /// 控制器裁定「双改写调用收口」：同请求 memories + transcripts 双
+    /// 通道单次改写、产物双消费，[`RewriteProduct`]；改写器在场时
+    /// BM25 路吃关键词产物、时间档 tuple 下推向量路
     /// knn；向量路嵌入输入保持原查询——M17 缺省口径；M45 salvage 判据
     /// 同款：真改写产物对本地 tantivy 严格解析炸时 warn 降级空路不 Err
     /// ——检索不因改写产物失败而失败，用户原始字面仍严格上抛）→ BM25 路
@@ -2705,6 +2756,7 @@ impl Lingtai {
         q: &str,
         owner: &str,
         limit: usize,
+        pre_rewrite: Option<&RewriteProduct>,
     ) -> Result<Vec<TranscriptHit>> {
         if !*self.transcript_enabled.read().unwrap() {
             return Ok(Vec::new());
@@ -2712,10 +2764,17 @@ impl Lingtai {
         let limit = limit.max(1);
         let recall = BM25_WEIGHT_WINDOW_CAP.min(self.transcript_top_k.read().unwrap().max(limit));
         // M60 改写复用（一次调用双产物：关键词喂 BM25 路，时间档下推 knn；
-        // 改写器缺席摊平 (None, None)——下游语义与 M17 同）
-        let (rewritten_kw, time) = match self.rewrite_for_bm25(q).await {
-            Some((kw, t)) => (Some(kw), t),
-            None => (None, None),
+        // 改写器缺席摊平 (None, None)——下游语义与 M17 同）。M91 T4 起
+        // `pre_rewrite` 在场时**直用共享产物不再调 LLM**（控制器裁定：
+        // 同请求双通道单次改写——memories 通道
+        // [`Self::hybrid_search_outcome`] 产出喂入）；缺席时自调（独立
+        // 调用面：T6+ eval / 未来调用方——单通道自身仍单次）。
+        let (rewritten_kw, time) = match pre_rewrite {
+            Some((kw, t)) => (Some(kw.clone()), t.clone()),
+            None => match self.rewrite_for_bm25(q).await {
+                Some((kw, t)) => (Some(kw), t),
+                None => (None, None),
+            },
         };
         let q_bm25 = rewritten_kw.clone().unwrap_or_else(|| q.to_string());
         // BM25 路：引擎内置（pg_search 段全文索引）优先，None 回落本地
@@ -2800,6 +2859,8 @@ impl Lingtai {
                     agent: r.agent.clone(),
                     project: r.project.clone(),
                     snippet: r.content.chars().take(200).collect(),
+                    // T5 邻段占位（恒空——DTO 投影 skip）
+                    adjacent: Vec::new(),
                     id,
                     score,
                 })
@@ -4630,10 +4691,16 @@ mod hybrid_tests {
         let dir = tempfile::tempdir().unwrap();
         let lt = Lingtai::open(dir.path()).unwrap();
         ingest_one_segment(&lt, "o1", "s-w001", "部署采用了蓝绿发布策略").await;
-        let off = lt.transcript_search("蓝绿发布", "o1", 5).await.unwrap();
+        let off = lt
+            .transcript_search("蓝绿发布", "o1", 5, None)
+            .await
+            .unwrap();
         assert!(off.is_empty(), "未启用时应零行为");
         *lt.transcript_enabled.write().unwrap() = true;
-        let on = lt.transcript_search("蓝绿发布", "o1", 5).await.unwrap();
+        let on = lt
+            .transcript_search("蓝绿发布", "o1", 5, None)
+            .await
+            .unwrap();
         assert_eq!(on.len(), 1);
         assert_eq!(on[0].session_id, "s-w001");
         assert!(
@@ -4642,13 +4709,16 @@ mod hybrid_tests {
         );
         // owner 隔离
         assert!(
-            lt.transcript_search("蓝绿发布", "o2", 5)
+            lt.transcript_search("蓝绿发布", "o2", 5, None)
                 .await
                 .unwrap()
                 .is_empty()
         );
         // limit=0 入口钳 ≥1：不 panic（命中 0 或 1 均可）
-        let clamped = lt.transcript_search("蓝绿发布", "o1", 0).await.unwrap();
+        let clamped = lt
+            .transcript_search("蓝绿发布", "o1", 0, None)
+            .await
+            .unwrap();
         assert!(clamped.len() <= 1);
     }
 
@@ -4663,12 +4733,74 @@ mod hybrid_tests {
         ingest_one_segment(&lt, "o1", "a-w001", "蓝绿发布的第一段正文内容甲").await;
         ingest_one_segment(&lt, "o1", "b-w001", "蓝绿发布的第二段正文内容乙").await;
         // 缺省预算 16_000：两段都在
-        let both = lt.transcript_search("蓝绿发布", "o1", 5).await.unwrap();
+        let both = lt
+            .transcript_search("蓝绿发布", "o1", 5, None)
+            .await
+            .unwrap();
         assert_eq!(both.len(), 2, "缺省预算不裁：{both:?}");
         // 预算 1 token：每段估算 >1 → 尾裁至首段（保底）
         *lt.transcript_budget_tokens.write().unwrap() = 1;
-        let cut = lt.transcript_search("蓝绿发布", "o1", 5).await.unwrap();
+        let cut = lt
+            .transcript_search("蓝绿发布", "o1", 5, None)
+            .await
+            .unwrap();
         assert_eq!(cut.len(), 1, "超预算从尾部裁段（首段保底）：{cut:?}");
+    }
+
+    /// M91 T4（控制器裁定：双改写调用收口）：双通道单次 LLM 改写——
+    /// [`Lingtai::hybrid_search_outcome`] 产出的改写双产物喂
+    /// `transcript_search` 的 `pre_rewrite` 时**不再二次调改写器**
+    /// （wiremock `expect(1)` 锁死：两次 POST 即败），且共享产物驱动
+    /// 段命中（段语料只含改写关键词、与原查询零词重叠——命中即证明
+    /// transcript BM25 路吃到的是共享产物）。
+    #[tokio::test]
+    async fn transcript_search_consumes_shared_rewrite_single_llm_call() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, ResponseTemplate};
+
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        *lt.transcript_enabled.write().unwrap() = true;
+        ingest_one_segment(&lt, "o1", "s-w001", "会话里详细聊了 keyword甲 的部署").await;
+        // 改写 mock：恰允许一次调用（双通道共享；第二次即败）
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": "keyword甲 keyword乙"}}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // rewriter_for 在 mod tests（本模块不可达）——同款内联构造
+        lt.set_query_rewriter(Some(
+            ChatClient::new(&ChatCfg {
+                base_url: server.uri(),
+                model: "test-model".into(),
+                api_key: None,
+                enable_thinking: None,
+            })
+            .unwrap(),
+        ));
+
+        // memories 通道取数（无记忆语料——改写仍先行发生，产物照带外）
+        let outcome = lt
+            .hybrid_search_outcome("生产环境怎么配参数", &MemFilter::default(), None, 5)
+            .await
+            .unwrap();
+        let pre: Option<crate::RewriteProduct> = outcome
+            .rewritten_query
+            .clone()
+            .map(|kw| (kw, outcome.rewritten_time.clone()));
+        assert!(pre.is_some(), "改写器在场：产物应在场（含回落形态）");
+
+        // transcript 通道消费共享产物（不再调 LLM）且被产物驱动命中
+        let hits = lt
+            .transcript_search("生产环境怎么配参数", "o1", 5, pre.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "共享产物应驱动段命中：{hits:?}");
+        assert_eq!(hits[0].session_id, "s-w001");
+        // wiremock drop 时校验 expect(1)：任何第二次改写调用都会在此败
     }
 
     /// M91 T3：会话键剥离——只剥末位 `-wNNN` 窗编号（rsplit_once 语义，

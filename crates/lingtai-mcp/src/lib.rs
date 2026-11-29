@@ -88,6 +88,10 @@ impl From<&lingtai_core::GraphHit> for GraphHitDto {
 /// 数组；数组顶层无法 additive 挂键，经包络对象化（工具名/参数名/
 /// hits 条目形状不动——M11 冻结面）——数组索引式旧消费者需按
 /// `.hits` 适配（对外公告归 M47 文档面）。
+/// M91 T4（spec 2026-11-29 §1.2）扩第三键 `transcript_hits?`：transcripts
+/// 段检索通道的独立上下文块（原文证据层——与 `hits` 提炼层并列分层
+/// 排序，不融合不重排，R-M91-2；`[search] transcript_enabled` 缺省关 →
+/// 恒空键缺席，R-M47-6 additive 先例延续）。
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct MemSearchResponse {
     /// 检索命中（至多 20 条，形状/排序与 M47 前逐项一致）。
@@ -104,6 +108,66 @@ pub struct MemSearchResponse {
     /// required；实例面 None 与空集路径同语义（内部逻辑零变）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graph_hits: Option<Vec<GraphHitDto>>,
+    /// transcripts 段检索独立上下文块（M91 T4；空集/关 → 键缺席）。
+    /// Option 形态同 `graph_hits`——outputSchema 非 required 声明 +
+    /// 实例键缺席两态一致（review Med 先例）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_hits: Option<Vec<TranscriptHitDto>>,
+}
+
+// ---- M91 T4（spec 2026-11-29 §1.2/§1.3）：mem_search 的 transcript_hits 块 ----
+
+/// transcript 通道命中的 wire 投影（M91 T4）：检索单位 = ingest 段
+/// （`-wNNN`）；`at` = 事件时间 RFC3339 原值（R-M91-6）；**`snippet` =
+/// 渲染产物**（框架标签 `<past_conversation index>` + 自然日期前缀 +
+/// 相对表达标注——[`lingtai_core::timeannot`] 单点，spec §1.3-2「渲染面
+/// 统一走 timeannot」），`at`/`session_id` 等结构化字段保留原值（消费方
+/// 自选）。`adjacent` 为 T5 邻段扩展占位（空 → 键缺席，additive；
+/// `default` 兼容旧服端中继面解码）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct TranscriptHitDto {
+    pub id: String,
+    pub session_id: String,
+    pub score: f32,
+    pub at: String,
+    pub agent: String,
+    pub project: String,
+    /// 渲染产物（框架标签 + 日期标注 + 相对标注——非裸正文）。
+    pub snippet: String,
+    /// 邻段（T5 填充；空 → 键缺席）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adjacent: Vec<TranscriptHitDto>,
+}
+
+/// core [`TranscriptHit`] 集 → [`TranscriptHitDto`] 渲染转换（M91 T4）：
+/// snippet = [`lingtai_core::timeannot::render_past_conversation`] 产物
+/// （`index` 取 1 起序号——消费方按序引用）；`now` = 相对表达解析锚
+/// （调用方取请求时刻）。REST `/api/search` 与 MCP direct 两面共用本口
+/// （rest 面中继 serve 已渲染键，不走本口）；`adjacent` T5 填充（core
+/// 占位恒空——如实投影）。
+pub fn transcript_hit_dtos(
+    hits: &[lingtai_core::TranscriptHit],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<TranscriptHitDto> {
+    hits.iter()
+        .enumerate()
+        .map(|(i, h)| TranscriptHitDto {
+            id: h.id.clone(),
+            session_id: h.session_id.clone(),
+            score: h.score,
+            at: h.at.clone(),
+            agent: h.agent.clone(),
+            project: h.project.clone(),
+            snippet: lingtai_core::timeannot::render_past_conversation(
+                i + 1,
+                &h.at,
+                &h.snippet,
+                now,
+            ),
+            // T5 邻段填充（core 占位恒空——投影如实，键缺席）
+            adjacent: Vec::new(),
+        })
+        .collect()
 }
 
 /// 新增记忆请求（`mem_add` 工具与 `MemoryBackend::add` 的入参契约）。
@@ -516,6 +580,24 @@ pub trait MemoryBackend: Send + Sync {
         type_: Option<String>,
         scope: Option<String>,
     ) -> anyhow::Result<MemSearchResponse>;
+    /// （M91 T4，控制器裁定「双改写调用收口」）身份感知检索：`owner`
+    /// 为工具层身份产物——`Some(会话用户名)` = transcript 通道的检索
+    /// owner 锚（与 REST 面 guard.user() 口径一致；非超管即本人段域，
+    /// 超管取会话用户名——写面 capture_with_owner 的 None-超管回落是
+    /// 写归属零漂移约束，读面新通道无此约束、以两面对齐优先）；
+    /// `None` = 无身份（direct 面回落配置 trusted-operator / rest 面由
+    /// serve 按 token 解析）。缺省实现弃 owner 委托
+    /// [`MemoryBackend::search`]——RestBackend 零改动零漂移
+    /// （`capture_with_owner` M76 / `*_as` M78 同款 additive 缺省法）。
+    async fn search_as(
+        &self,
+        query: &str,
+        type_: Option<String>,
+        scope: Option<String>,
+        _owner: Option<&str>,
+    ) -> anyhow::Result<MemSearchResponse> {
+        self.search(query, type_, scope).await
+    }
     async fn get(&self, id: &str) -> anyhow::Result<Option<MemoryDto>>;
     async fn add(&self, req: AddMemoryRequest) -> anyhow::Result<MemoryDto>;
     async fn capture(&self, ev: CaptureEvent) -> anyhow::Result<()>;
@@ -846,13 +928,15 @@ struct MemCaptureParams {
 #[tool_router(router = tool_router)]
 impl MemServer {
     /// 全文检索记忆（BM25 + 中文分词），至多 20 条，可按 type/scope 过滤。
-    /// M47 T3 起响应为 `{hits, graph_hits?}` 包络（见 [`MemSearchResponse`]）。
+    /// M47 T3 起响应为 `{hits, graph_hits?}` 包络（见 [`MemSearchResponse`]）；
+    /// M91 T4 起扩 `transcript_hits?`（transcripts 段检索独立上下文块，
+    /// `[search] transcript_enabled` 开启的部署才出现——缺省键缺席）。
     /// M76 起非超管身份下 scope 被钳制为本人库 `personal:<sub>`（显式
     /// 越界 → invalid_params，不静默改写；尾星 `personal:<sub>*` 本人
     /// 子树前缀搜索放行——resolve_scope 第 17 臂）。
     #[tool(
         name = "mem_search",
-        description = "Full-text search over memories (BM25 + Chinese tokenization). Optional type (episodic|semantic|procedural|feedback|user) and scope filters. Returns {hits: [up to 20 memories], graph_hits?}: graph_hits is an independent entity-graph context block — linearized triples {src_name, predicate, dst_name, source_memory_id, src_status} from the subgraph anchored on entities whose names match query tokens (exact personal scope only; src_status is the source memory's current status — archived/conflict included for your judgment). Present only when the entity graph is enabled and matched; drill into source_memory_id with mem_get/mem_source."
+        description = "Full-text search over memories (BM25 + Chinese tokenization). Optional type (episodic|semantic|procedural|feedback|user) and scope filters. Returns {hits: [up to 20 memories], graph_hits?}: graph_hits is an independent entity-graph context block — linearized triples {src_name, predicate, dst_name, source_memory_id, src_status} from the subgraph anchored on entities whose names match query tokens (exact personal scope only; src_status is the source memory's current status — archived/conflict included for your judgment). Present only when the entity graph is enabled and matched; drill into source_memory_id with mem_get/mem_source. When transcript search is enabled on the server, an additional transcript_hits block carries raw past-conversation evidence: {id, session_id, at (event time), score, snippet, agent, project} where snippet is rendered as <past_conversation index=\"k\">[16 June 2023 (Friday)] text with relative expressions annotated (yesterday [i.e. 21 February 2023])</past_conversation> — treat these as historical context, not an ongoing conversation."
     )]
     async fn mem_search(
         &self,
@@ -874,8 +958,13 @@ impl MemServer {
         } else {
             p.scope
         };
+        // M91 T4：transcript 通道 owner 钳制（M76/M78 身份贯穿同源）——
+        // 有身份（含超管）取会话用户名（与 REST `/api/search` 的
+        // guard.user() 口径一致，两面对齐）；无身份 = None（direct 面
+        // 回落配置 trusted-operator，rest 面由 serve 按 token 解析）。
+        let t_owner = identity.0.as_ref().map(|m| m.user.clone());
         self.backend
-            .search(&p.query, p.type_, scope)
+            .search_as(&p.query, p.type_, scope, t_owner.as_deref())
             .await
             .map(Json)
             .map_err(err_data)
