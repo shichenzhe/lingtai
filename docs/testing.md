@@ -86,6 +86,7 @@ Refinement flags (all effective only while `--qa-judge` is on; default off = zer
 - `--qa-context-date` — prefixes the generation context with a date. The date source is the first `lt:t:` pointer among hit sources, traced back to the transcript timestamp; with no pointer, no date is guessed.
 - `--qa-bootstrap-context` — pre-seeds QA context with tiered reads: after main retrieval it appends top-3 each of type=user/semantic as two channels, simulating session-startup tiered reading. Retrieval scoring is unaffected.
 - `--qa-per-query` — adds a per_query array to the report (must be given together with `--qa-judge`).
+- `--qa-context-top N` — overrides the QA context-window hit count (default 5; the Mem0-benchmark window form is `--qa-context-top 200`). Note two prerequisites for a true wide-context arm: the search limit is `max(k)` (give `--k` a matching large value, e.g. `--k 5,20,100,200`), and the fusion window caps the candidate pool (`[search] hybrid_recall` ≥ the window via `LINGTAI_EVAL_EXTRA_TOML`). The window-curve readings sit in §2.1.
 
 ### 1.4 Parameters and injection surface
 

@@ -88,6 +88,7 @@ QA 面复用同一批旗标与注入（§1.3）。
 - `--qa-context-date`——生成上下文日期前缀。日期源 = 命中 sources 首个 `lt:t:` 指针回溯 transcript 时间戳；无指针不猜日期。
 - `--qa-bootstrap-context`——QA 上下文分层前置：主检索后追加 type=user/semantic 两路 top-3，模拟会话启动分层读取；检索打分不受影响。
 - `--qa-per-query`——报告加 per_query 数组（需与 --qa-judge 同给）。
+- `--qa-context-top N`——覆盖 QA 上下文窗口条数（缺省 5；Mem0 基准窗口形态即 `--qa-context-top 200`）。真宽窗臂有两个前置：检索 limit 取 max(k)（`--k` 须含对应大值，如 `--k 5,20,100,200`）；融合窗钳候选池（`LINGTAI_EVAL_EXTRA_TOML` 注入 `[search]` `hybrid_recall` ≥ 窗口值）。窗口曲线读数见 §2.1。
 
 ### 1.4 参数与注入面
 

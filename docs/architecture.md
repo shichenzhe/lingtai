@@ -1112,7 +1112,7 @@ Connection strings (postgres/mysql/redis etc. user:pass@), the api_key assignmen
 
 **Long-term candidates**:
 
-- **Stronger embedding-model selection** — the public-benchmark evidence gap: gold items do not make the top-100 on either road (the embedding model's recall ceiling is the essential path behind the r@20 cap); the public-benchmark runner is in place, with LoCoMo/LongMemEval readings feeding the selection directly — see [docs/testing.md](testing.md) §1.1.
+- **Stronger embedding-model selection** — the deep-tail gap: gold sits outside each road's top-100, and even the wide fusion window (hybrid_recall=240) only reaches R@200 0.9103 — the r@20 ≈ 0.717 plateau is a fusion-window construction limit, not an embedding limit; the embedding-limited share is the tail beyond R@200. The public-benchmark runner is in place, with LoCoMo/LongMemEval readings feeding the selection directly — see [docs/testing.md](testing.md) §1.1 and the §2.1 window curve.
 - **Multimodal memory** — step one landed: claude-code session-image reference placeholders (fingerprint references with payloads left in the source, see [docs/integrations.md](integrations.md) §3); step two landed for the **docs face**: `[llm.vision]` describes markdown inline images into placeholder lines at ingest time — see [docs/integrations.md](integrations.md) §3; the remaining path is caption/vision backfill for the session-JSONL face.
 - **Domain fine-tuning** of the embedding model on LingTai's own corpus (the finetune-data pipeline feeds it; recipe in recipes/finetune-bge-m3.md).
 - Handoff-note **active push over IM** (the webhook half landed — events-table fan-out to subscribed HTTP endpoints, pull-cursor + HMAC-signed at-least-once; see [docs/api.md](api.md) /api/webhooks).

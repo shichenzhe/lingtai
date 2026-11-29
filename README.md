@@ -55,6 +55,7 @@ Models (all local): embedding `bge-m3-mlx-8bit`; reranker `bge-reranker-v2-m3` (
 | Pure BM25 (keyword only) | 0.3579 / 0.4891 / 0.2964 | 0.2806 | 0.3965 / 0.5613 / 0.3900 | 0.3429 |
 | Hybrid (BM25 + vector, RRF) | 0.5193 / 0.7172 / 0.4287 | 0.4225 | 0.4981 / 0.7186 / 0.5154 | 0.4262 |
 | Hybrid + rerank | **0.6826** / 0.7172 / **0.6409** | **0.5266** | **0.5513** / 0.7186 / **0.5231** | **0.4452** |
+| Hybrid + wide context (top-200, fusion window 240) | 0.4928 / 0.6871 / 0.4154 | **0.6199** | — | — |
 
 - The vector road (BM25 → hybrid) adds ~23pp of R@20 recall on both corpora; rerank gains are asymmetric — LoCoMo (multi-hop heavy) MRR +49.5%, QA +10.4pp; LongMemEval (multi-session/temporal heavy) MRR +1.5%, QA +1.9pp. Rerank reorders within the window only — the recall union (R@20) is unchanged by construction.
 - **Own corpus (devqa — production session data from this repository)**: 258 queries × 1325 memories — hybrid retrieval sqlite R@5/MRR 0.8359/0.7918, PG 0.8776/0.8386, PG + rerank 0.9102/0.9057 (R@20 flat across arms at ~0.942); on another frozen library (219 queries × 1342) the hybrid baseline reads R@5/R@20/MRR 0.9312/0.9702/0.8388 with QA 0.8394 — real-distribution recall and QA sit markedly higher than the adversarial public benchmarks.
