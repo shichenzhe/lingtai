@@ -14,7 +14,7 @@
 ## 约定
 
 - **`config.example.toml` 是唯一示例源**（本地单机形态）；团队 PG 部署模板另见 `config.server.example.toml`。
-- **示例文件冻结契约**：`config.example.toml` 里唯二生效的键是冻结基线——`server.bind`、`storage.data_dir` 与 `[backup]` 三键。
+- **示例文件冻结契约**：`config.example.toml` 里生效的键只有冻结基线——`server.bind`、`storage.data_dir` 与 `[backup]` 三键。
   其取值由验收脚本以 sed 改写，故目标串 `8420` / `./data` / `interval_secs = 300` 已冻结、不可触碰。
   其余全部键只以**注释示例**存在；向该文件新增任何生效键都被禁止（`example_config_effective_keys_frozen` 测试锁定——条款本体见 [docs/frozen-contracts.zh-CN.md](frozen-contracts.zh-CN.md)）。
 - 派生可用配置：复制示例文件、改写基线取值、按需解注释，例如：
@@ -23,7 +23,7 @@
   sed 's|8420|9420|; s|\./data|/srv/lingtai/data|' config.example.toml > config.toml
   ```
 
-- **降级铁则**：可选能力未配置时安静降级——绝不报错（全表见 §14）。
+- **降级铁则**：可选能力未配置时静默降级，绝不报错（全表见 §14）。
 - 部署形态与运维背景见 [docs/deployment.zh-CN.md](deployment.zh-CN.md)；架构背景见 [docs/architecture.zh-CN.md](architecture.zh-CN.md)。
 
 ## 配置面速览
@@ -31,7 +31,7 @@
 | 节 | 管什么 | 缺省姿态 |
 |---|---|---|
 | `[server]` | 监听地址、bootstrap token、集群角色、cookie Secure、per-user 限流 | 零配置单机 |
-| `[auth]` → `[auth.ldap]` / `[auth.oauth]` | 身份源：LDAP 登录、OAuth 授权服务器 | 两子段皆缺 = 双关 |
+| `[auth]` → `[auth.ldap]` / `[auth.oauth]` | 身份源：LDAP 登录、OAuth 授权服务器 | 两子段皆缺 = 两者皆关 |
 | `[storage]` / `[storage.postgres]` / `[storage.graph]` | 存储后端、BM25 通道、图引擎、守卫探活 | sqlite + 本地 `./data` |
 | `[backup]` | 快照滚动 | 开（300s 间隔、留 24） |
 | `[llm.chat]` / `[llm.chat_small]` / `[llm.embedding]` / `[llm.reranker]` / `[llm.vision]` | LLM 能力 | 各段缺席 = 该能力关 |
@@ -49,9 +49,9 @@
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
 | `server.bind` | `0.0.0.0:8420` | 监听 |
-| `server.auth_token` | 无 | bootstrap 超管 token（可选；兼作 users 表多用户形态的管理通道）。缺省不写 = 鉴权关；非空值 = 全端点鉴权（REST `/api`、MCP `/mcp`、Web UI）；**空串启动报错**。生成建议 `openssl rand -hex 32`；多用户账号由超管经 `POST /api/users` 建号入库 |
-| `server.role` | `all` | 集群角色：`all`（缺省）/ `api`（无状态读扩容副本——不持守卫锁、不 spawn 调度器）/ `worker`（调度器持有者，行为同 `all`）。`LINGTAI_ROLE` env 覆盖（env > toml；未设/空串不覆盖；未知值启动报错）。集群角色仅 PG；`api` 拒绝 `bm25_backend="tantivy"`。见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §7 形态 C |
-| `server.cookie_secure` | false | 登录 cookie Secure 标记：`true` 时登录 cookie（`?token=` 换发与 `/login` 表单两流）追加 `Secure`——HTTPS（TLS 终结/反代）部署用；纯 HTTP 勿开（浏览器拒收 Secure cookie，登录失效）。见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §5 |
+| `server.auth_token` | 无 | bootstrap 超管 token（可选；兼作 users 表多用户形态的管理通道）。不写 = 鉴权关；非空值 = 全端点鉴权（REST `/api`、MCP `/mcp`、Web UI）；**空串启动报错**。生成建议 `openssl rand -hex 32`；多用户账号由超管经 `POST /api/users` 建号入库 |
+| `server.role` | `all` | 集群角色：`all`（缺省）/ `api`（无状态读扩容副本——不持守卫锁、不 spawn 调度器）/ `worker`（调度器持有者，行为同 `all`）。`LINGTAI_ROLE` env 覆盖（env > toml；未设/空串不覆盖；未知值启动报错）。集群角色仅 PG 形态可用；`api` 拒绝 `bm25_backend="tantivy"`。见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §7 形态 C |
+| `server.cookie_secure` | false | 登录 cookie Secure 标记：`true` 时登录 cookie（`?token=` 换发与 `/login` 表单两流）追加 `Secure`，供 HTTPS（TLS 终结/反代）部署用；纯 HTTP 勿开（浏览器拒收 Secure cookie，登录失效）。见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §5 |
 | `server.rate_limit_per_min` | 0（关） | per-user 限流——机制见 §1.1 |
 
 最小定制示例（完整注释字典见冻结的 `config.example.toml`）：
@@ -59,15 +59,15 @@
 ```toml
 [server]
 bind = "0.0.0.0:8420"
-# auth_token = "<长随机串>"   # Token 鉴权：缺省不写 = 关闭；非空值 = 开启（bootstrap 超管通道）
+# auth_token = "<长随机串>"   # Token 鉴权：不写 = 关闭；非空值 = 开启（bootstrap 超管通道）
 ```
 
 ### 1.1 限流机制详解（`server.rate_limit_per_min`）
 
-- 配额模型：**60s 固定窗内每 token 指纹**的最大请求数（键 = sha256(token) 前 16 hex）。token 提取与鉴权通道同源（Bearer / `X-Lingtai-Token` / cookie）——不查身份表；不豁免超管。
-- 覆盖面：一层中间件覆盖 `/api/*` + `/mcp`（HTTP 层 429 传输防护——MCP wire 本身零变化）。
-- 超限 → `429` + `Retry-After: <窗剩余秒>` + `X-RateLimit-Limit` / `X-RateLimit-Remaining: 0`；启用期间每个被计数的响应恒挂 Limit/Remaining 两头。
-- **0 = 关**——不挂中间件、零头、零行为漂移。无 token 请求恒透传（无键不计数不挂头）。
+- 配额模型：**60s 固定窗内每 token 指纹**的最大请求数（键 = sha256(token) 前 16 hex）。token 提取与鉴权通道同源（Bearer / `X-Lingtai-Token` / cookie），不查身份表，也不豁免超管。
+- 覆盖面：一层中间件覆盖 `/api/*` + `/mcp`（HTTP 层 429 传输防护，MCP wire 本身零变化）。
+- 超限 → `429` + `Retry-After: <窗剩余秒>` + `X-RateLimit-Limit` / `X-RateLimit-Remaining: 0`；启用期间每个被计数的响应都附带 Limit/Remaining 两个响应头。
+- **0 = 关**——不挂中间件、零响应头、零行为漂移。无 token 的请求恒透传（无键可计数，也不挂头）。
 - hooks/watch 轮询形态推荐 ≥ 300/min。
 
 ## 2. 认证（[auth] / [auth.ldap] / [auth.oauth]）
@@ -90,25 +90,25 @@ bind = "0.0.0.0:8420"
 
 ### 2.1 LDAP 身份源（[auth.ldap]）
 
-整段可选——段缺失 = LDAP 登录能力关闭、既有行为逐字节不变（`/api/auth/login` 恒 404；`/login` 保持提示页——POST 无凭证落既有 401、带有效凭证 404）。示例文件整段保持注释形态（示例文件冻结契约）。绑定形态二选一：**直绑**（只配 `dn_template`）或**搜索**（`user_base` + `user_filter` 必备，服务账号可选）。
+整段可选——段缺失 = LDAP 登录能力关闭，既有行为逐字节不变（`/api/auth/login` 恒 404；`/login` 保持提示页——POST 无凭证落既有 401、带有效凭证 404）。示例文件整段保持注释形态（示例文件冻结契约）。绑定形态二选一：**直绑**（只配 `dn_template`）或**搜索**（`user_base` + `user_filter` 必备，服务账号可选）。
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
-| `auth.ldap.url` | `""`（空串） | LDAP 服务器 `ldap://host:389` 或 `ldaps://host:636`（连接即 TLS）；段在场而 url 空启动报错（规则 1） |
+| `auth.ldap.url` | `""`（空串） | LDAP 服务器 `ldap://host:389` 或 `ldaps://host:636`（连接即 TLS）；段已配置而 url 为空 → 启动报错（规则 1） |
 | `auth.ldap.starttls` | false | 明文端口上协商 STARTTLS；与 `ldaps://` 互斥（规则 4） |
 | `auth.ldap.timeout_secs` | 5 | 连接/绑定/搜索超时秒（每登录新建连接，无池化） |
 | `auth.ldap.dn_template` | 无 | 直绑形态：用户 DN 模板，`{login}` 占位（如 `uid={login},ou=people,dc=example,dc=com`）——免服务账号 |
-| `auth.ldap.service_dn` | 无 | 搜索形态：预绑定的服务账号 DN；无 `service_password` 合法（匿名服务 bind），配置时与之间配 |
-| `auth.ldap.service_password` | 无 | 服务账号密码；在场而无 `service_dn` 启动报错（规则 6——孤儿键属配置残迹） |
+| `auth.ldap.service_dn` | 无 | 搜索形态：预绑定的服务账号 DN；无 `service_password` 也合法（匿名服务 bind），配置时与之成对 |
+| `auth.ldap.service_password` | 无 | 服务账号密码；已配置而无 `service_dn` 启动报错（规则 6——孤儿键属配置残留） |
 | `auth.ldap.user_base` | 无 | 用户搜索基 DN（搜索形态必备，规则 3） |
 | `auth.ldap.user_filter` | 无 | 用户搜索过滤器，`{login}` 占位，如 `(&(objectClass=person)(uid={login}))`（搜索形态必备，规则 3） |
 
-**启动校验六条（fail-fast——配置错误不得静默）**：
+**启动校验六条（fail-fast——配置错误不得静默放行）**：
 
-1. 段在场而 `url` 空 → 报错（配了段却没给服务器地址是最糟状态，不得静默当关闭）；
-2. `dn_template` 与 service 形态键（`service_dn`/`service_password`/`user_base`/`user_filter` 任一）同配 → 报错（直绑与搜索二选一）；
-3. service 形态缺 `user_base` 或 `user_filter` → 报错（两者是定位用户 DN 的必备键；`service_dn`/`service_password` 可缺省——匿名 bind/search 形态有意允许）；
-4. `ldaps://`（大小写不敏感）+ `starttls = true` → 报错（双重 TLS 封装，多数服务器将拒）；
+1. 段已配置但 `url` 为空 → 报错（配了段却没给服务器地址是最糟状态，不得静默当作关闭）；
+2. `dn_template` 与任一 service 形态键（`service_dn`/`service_password`/`user_base`/`user_filter`）同配 → 报错（直绑与搜索二选一）；
+3. service 形态缺 `user_base` 或 `user_filter` → 报错（两者是定位用户 DN 的必备键；`service_dn`/`service_password` 可缺省——匿名 bind/search 是有意允许的形态）；
+4. `ldaps://`（大小写不敏感）+ `starttls = true` → 报错（双重 TLS 封装，多数服务器将拒绝）；
 5. 绑定形态一个都没配（只配 `url`）→ 报错（无从定位用户 DN——每次登录恒 Unreachable，启动即拒优于运行期排障）；
 6. 孤儿 `service_password`（无 `service_dn`）→ 报错（密码只与服务账号 DN 成对使用）。
 
@@ -116,23 +116,23 @@ LDAP 登录行为（管道/JIT 建号/多 token）见 [docs/architecture.zh-CN.m
 
 **token TTL——按次登录可选，刻意不设全局缺省键**：
 
-- `POST /api/auth/login` 带 additive body 键 `expires_in_secs`（u64；0/缺省 = 永久），CLI 以 `lingtai login --ttl-secs <N>` 透传；取值服务端钳 60..31_536_000（1 分钟..365 天），不回 400。
-- 签出 token 的到期落 `user_tokens.expires_at`，认证时强制——过期 token 与未知 token 同答 401；JIT 建号首枚同样尊重 TTL（带请求的到期）。
-- watch 守护进程这类长寿命凭证缺省恒永久——刻意不做全局 TTL 缺省即避免自动过期它们。
+- `POST /api/auth/login` 带 additive body 键 `expires_in_secs`（u64；0/缺省 = 永久），CLI 以 `lingtai login --ttl-secs <N>` 透传；取值由服务端钳制在 60..31_536_000（1 分钟..365 天），不回 400。
+- 签发 token 的到期写入 `user_tokens.expires_at` 并在认证时强制——过期 token 与未知 token 同答 401；JIT 建号的首枚 token 同样遵循 TTL（携带请求的到期）。
+- watch 守护进程这类长寿命凭证缺省恒永久——刻意不做全局 TTL 缺省，正是为了避免它们被自动过期。
 - 管理动作 `reset-token` 恒发永久 token（重置 = 重新开始）。
 
 ### 2.2 OAuth 授权层（[auth.oauth]）
 
 整段可选——段缺失 = 全部 OAuth 端点不挂载（404）、JWT 凭证通道不激活，既有行为逐字节不变（五条路由与通道语义见 [docs/api.zh-CN.md](api.zh-CN.md) §1）。
 
-**启用前提**：`[server] auth_token` 必须在场——OAuth 没有身份面即是死路（authorize 流以登录态为前提），故鉴权关闭 + 本段在场**启动报错**（错误文案附指引）。示例文件整段保持注释形态（示例文件冻结契约）。
+**启用前提**：`[server] auth_token` 必须在场——OAuth 没有身份面就是死路（authorize 流以登录态为前提），故鉴权关闭 + 本段在场**启动报错**（错误文案附指引）。示例文件整段保持注释形态（示例文件冻结契约）。
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
 | `auth.oauth.signing_key` | `""`（空串） | JWT HS256 签发密钥——**事实必填**：不足 32 字节启动报错（RFC 7518 对 HS256 的密钥强度下限）；用 `openssl rand -base64 48` 生成 |
 | `auth.oauth.token_ttl_secs` | 3600 | access token 有效期秒（60 分钟）；低于 60 启动报错（过短 TTL 令客户端拿到 token 即过期） |
 
-最小启用配置（远程托管 MCP 配方——见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §7；建议另配 LDAP 表单登录供普通用户走浏览器流；bootstrap 单管理员部署可不经表单——授权 URL 直接附 `&token=<bootstrap>` 走换发流〔见形态 D 实测注记〕）：
+最小启用配置（远程托管 MCP 配方，见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §7）。建议另配 LDAP 表单登录，让普通用户能走浏览器流；bootstrap 单管理员部署可不经表单——授权 URL 直接附 `&token=<bootstrap>` 走换发流（见形态 D 实测注记）：
 
 ```toml
 [server]
@@ -150,12 +150,12 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `storage.data_dir` | `./data` | SQLite 目录/索引/快照 |
 | `storage.backend` | `sqlite` | `sqlite`（单机零配置）/ `postgres`（团队部署）；未知值启动报错，不静默回退 |
 | `storage.postgres.dsn` | 无 | PG 连接 DSN——`backend = "postgres"` 时**必填**；缺失或连不上启动报错、**不回退** sqlite |
-| `storage.postgres.max_pool` | 8 | 连接池上限（钳 ≥2；单写者守卫连接恒占池中 1 条——业务可用 = max_pool − 1） |
-| `storage.postgres.bm25_backend` | `pg_search` | BM25 通道：`pg_search`（BM25 内置 PG，需 ≥ 0.25 + `shared_preload_libraries` preload）/ `tantivy`（装不了 pg_search 的环境的逃生舱——本地 tantivy 索引，不探测扩展不建索引）；未知值启动报错 |
-| `storage.postgres.graph_backend` | `relational` | 图谱查询面引擎（**回落键**——权威键是 `[storage.graph] graph_backend`）：`relational`（递归 CTE）/ `age`（PG 专用，需 `CREATE EXTENSION age`；扩展缺席启动报错不静默回落）/ `neo4j`（参数在 `[storage.graph.neo4j]`）；未知值启动报错。SQLite 部署经 `[storage.graph]` 键选图后端——本键不被消费 |
-| `storage.postgres.guard_probe_secs` | 30 | 守卫连接 split-brain 探活周期秒；失联/失锁/超时 → fail-closed 退出（宁可停服不可双写）；**0 = 关**（split-brain 风险由部署侧自查承担）。`api` 角色不持守卫连接，本键对其不生效。见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) |
-| `storage.graph.graph_backend` | 无（回落 postgres 键） | **权威键**（两键同设以本键为准）：`relational` / `age` / `neo4j`。图谱面与存储后端正交（sqlite/PG + Neo4j 合法；sqlite + age 启动拒绝——age 需同库同事务前提） |
-| `storage.graph.neo4j.uri/user/password` | 无 | `graph_backend = "neo4j"` 时三键必填（缺任一启动指名报错）。uri 形态 `neo4j://host:port`（bolt 端口缺省 7687；uri userinfo 里的凭据不被解析——认证走 user/password 两键） |
+| `storage.postgres.max_pool` | 8 | 连接池上限（钳 ≥2；单写者守卫连接恒占池中 1 条——业务可用连接 = max_pool − 1） |
+| `storage.postgres.bm25_backend` | `pg_search` | BM25 通道：`pg_search`（BM25 内置于 PG，需 ≥ 0.25 + `shared_preload_libraries` 预加载）/ `tantivy`（装不了 pg_search 的环境的逃生舱——本地 tantivy 索引，不探测扩展、不建索引）；未知值启动报错 |
+| `storage.postgres.graph_backend` | `relational` | 图谱查询面引擎（**回退键**——权威键是 `[storage.graph] graph_backend`）：`relational`（递归 CTE）/ `age`（PG 专用，需 `CREATE EXTENSION age`；扩展缺席启动报错、不静默回退）/ `neo4j`（参数在 `[storage.graph.neo4j]`）；未知值启动报错。SQLite 部署经 `[storage.graph]` 键选图后端——本键不被消费 |
+| `storage.postgres.guard_probe_secs` | 30 | 守卫连接 split-brain 探活周期秒；失联/失锁/超时 → fail-closed 退出（宁可停服不可双写）；**0 = 关**（split-brain 风险由部署侧自行承担）。`api` 角色不持守卫连接，本键对其不生效。见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) |
+| `storage.graph.graph_backend` | 无（回退 postgres 键） | **权威键**（两键同设时以本键为准）：`relational` / `age` / `neo4j`。图谱面与存储后端正交（sqlite/PG + Neo4j 合法；sqlite + age 启动拒绝——age 需同库同事务前提） |
+| `storage.graph.neo4j.uri/user/password` | 无 | `graph_backend = "neo4j"` 时三键必填（缺任一启动时指名报错）。uri 形态 `neo4j://host:port`（bolt 端口缺省 7687；uri userinfo 里的凭据不被解析——认证走 user/password 两键） |
 
 ## 4. 备份（[backup]）
 
@@ -173,19 +173,19 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 |---|---|---|
 | `llm.chat.base_url/model/api_key` | 无 = 能力关 | 主 chat 模型；eval `--qa-judge` 同源消费。`api_key` 可缺省（无鉴权服务） |
 | `llm.chat.enable_thinking` | 不发送 | 思考模式开关，以 `chat_template_kwargs.enable_thinking` 透传；关思考实测大幅提速（Qwen3 系思考模型须配 `false`——否则正文留在 `reasoning_content`、该次调用按失败计）。缺键 = 请求体逐字节不变（零漂移） |
-| `llm.chat_small.*`（`base_url/model/api_key/enable_thinking`） | 无 = 判别 pass 全走主模型（零漂移） | 判别/抽取**小模型**（主/辅分级）——独立完整 ChatCfg 形状。缺省或配置无效（base_url 不可解析等）时启动单次 warn 后回落主 `[llm.chat]` 客户端（同一 Arc 实例——行为逐字节一致）。路由见下 |
+| `llm.chat_small.*`（`base_url/model/api_key/enable_thinking`） | 无 = 判别 pass 全走主模型（零漂移） | 判别/抽取**小模型**（主/辅分级）——独立完整的 ChatCfg 形状。未配置或配置无效（base_url 不可解析等）时，启动单次 warn 后回退到主 `[llm.chat]` 客户端（同一 Arc 实例，行为逐字节一致）。路由明细见下 |
 | `llm.embedding.base_url/model/api_key/dims` | 无 = 检索退化纯 BM25 | `dims` 缺省 1024，须与模型实际输出一致——否则嵌入写入被维度守卫拒绝 |
-| `llm.embedding.query_prefix` | 缺省不配 = 两面裸文本（零漂移） | instruction-aware 嵌入模型（如 Qwen3-Embedding `"Instruct: …\nQuery: "`）的 query 侧指令前缀——只作用于检索/查询嵌入（`embed_queries`）；文档面（播种/backfill）按官方 passage 侧口径恒裸文本 |
+| `llm.embedding.query_prefix` | 缺省不配 = 两面裸文本（零漂移） | instruction-aware 嵌入模型（如 Qwen3-Embedding `"Instruct: …\nQuery: "`）的 query 侧指令前缀——只作用于检索/查询嵌入（`embed_queries`）；文档面（播种/backfill）按官方 passage 侧约定恒为裸文本 |
 | `llm.reranker.base_url/api_key/format/model` | 无 = 无精排段 | 双形态：`format` 缺省 `"tei"` / `"cohere"`；`model` 仅 cohere 形态透传（未配则请求省略该字段——TEI 无 model 概念）；未知 format 启动明确报错 |
 | `llm.vision.*`（`base_url/model/api_key/enable_thinking`） | 无 = 图片引用原样保留（零漂移） | docs 摄取的 VLM 图片描述——详见下文 |
 
-**chat_small 路由**（见 [docs/architecture.zh-CN.md](architecture.zh-CN.md) §7）：**小**模型承接 audit / audit_write（encode 内挂 on-write 钩子）/ entity / link / merge / promote；**主**模型承接 encode 总结 / upgrade / profile。`dream scheduler started` 日志带 additive `chat_small` 字段标示当前形态。
+**chat_small 路由**（见 [docs/architecture.zh-CN.md](architecture.zh-CN.md) §7）：**小**模型承接 audit / audit_write（encode 内挂的 on-write 钩子）/ entity / link / merge / promote；**主**模型承接 encode 总结 / upgrade / profile。`dream scheduler started` 日志带 additive `chat_small` 字段标示当前形态。
 
 **vision 详解**：
 
-- 端点形状：OpenAI 兼容**多模态**端点（图片走 user 消息 `image_url` data URL 分量）。仅增量采集调度面的 `docs` agent 消费；配置无效单次 warn 降级（图片原样保留、不阻断调度）。
+- 端点形状：OpenAI 兼容**多模态**端点（图片走 user 消息的 `image_url` data URL 分量）。仅增量采集调度面的 `docs` agent 消费；配置无效时单次 warn 降级（图片原样保留，不阻断调度）。
 - 识别面：仅 markdown **内嵌相对路径**引用——`http(s)://` 与绝对路径原样跳过；PDF 文件只落抽取文本（内嵌图片不抽出）。
-- 预处理口径（常量硬编码不可配）：长边 >1568 等比缩 + JPEG q85 重编码；小图字节级透传；GIF 取首帧。
+- 预处理规则（常量硬编码、不可配）：长边 >1568 等比缩小 + JPEG q85 重编码；小图字节级透传；GIF 取首帧。
 - 思考模型须配 `enable_thinking = false`——否则正文留在 `reasoning_content`、该次调用按失败计（fail-open 保留原行）。
 - 缓存：以**原图** sha256 为键落 `<data_dir>/imgcache/`——客户端面见 §13。
 
@@ -194,27 +194,27 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
 | `dream.schedule_secs` | 3600 | 调度间隔（钳 ≥1）；**0 = dream 调度器关** |
-| `dream.default_user` | `default` | owner=="default" 的 dream 落库映射用户（同源映射三处消费：encode 落点 / audit 反解 / profile 聚合；具名 owner 恒落 `personal:<owner>` 不受此键影响） |
+| `dream.default_user` | `default` | owner=="default" 的 dream 落库映射到的用户（同源映射三处消费：encode 落点 / audit 反解 / profile 聚合；具名 owner 恒落 `personal:<owner>`，不受此键影响） |
 | `dream.audit_sample` | 20 | 每轮随机抽查的 active episodic 条数；0 = 纠错级关 |
 | `dream.upgrade_scan` | 2000 | 每轮扫描的最近 active episodic 窗口条数；0 = 升级级关（含批准对账） |
 | `dream.merge_scan` | 1000 | 每轮扫描的最近 active 记忆窗口条数；0 = 归并级关 |
-| `dream.decay_soft_days` | 90 | 未访问超此天数 → confidence ×0.9（地板 0.1；user/feedback 永不衰减）；0 = 关软级 |
+| `dream.decay_soft_days` | 90 | 未访问超此天数 → confidence ×0.9（地板 0.1；user/feedback 永不衰减）；0 = 软级关 |
 | `dream.decay_hard_days` | 180 | 超此天数**且** conf<0.2 → conflict 提议人工裁决（永不自动归档）；两参全 0 = 整级关（衰减级纯规则——无 `[llm.chat]` 也照常运行） |
 | `dream.redact` | true | LLM 管道双重过滤（输入侧 + 产出 body）；false = 直通 |
 | `dream.audit_on_write` | true | on-write audit 矛盾钩子（encode 每条新记忆的同 scope 横向对账）；false = 钩子整体短路 |
 | `dream.profile` | true | 画像级开关（逐 owner 的 user/feedback 聚合） |
 | `dream.invalidate_on_rewrite` | true | 会话回退软失效联动——Rewrite 重捕获时旧 source 记忆批量置 conflict（软失效不删除，可人工回滚）；false = 三态判定仍返回但不联动 |
-| `dream.promote` | true | 晋升级总开关（false = 整体短路；缺省零漂移由 ACL 资格门保证——无 project ACL 行的部署晋升级全程零动作） |
+| `dream.promote` | true | 晋升级总开关（false = 整体短路；缺省零漂移由 ACL 资格门保证——无 project ACL 行的部署，晋升级全程零动作） |
 | `dream.promote_scan` | 500 | 每轮候选上限（近窗无水位）；0 = 该级关 |
 | `dream.promote_confidence_floor` | 0.7 | L1 晋升低置信人审阈（越界值消费时钳 [0,1]；NaN 启动报错） |
 | `dream.generalize_confidence_floor` | 0.8 | L2 泛化人审阈（比 L1 严——team 广播面更宽，误泛化代价更高） |
 | `dream.promote_dedup_sim` | 0.6 | 目标库前置查重下限（L1/L2 共用——top-1 相似度 ≥ 此值即跳过重写） |
-| `dream.entity_graph.enabled` | **false** | 实体图谱总开关（成本闸门——抽取逐记忆一次 LLM 调用，且无 ACL 式资格门兜底）。false = 整体 skip 不消费水位（重新启用从水位续扫）；开启而无 `[llm.chat]` = pass 内部自 skip 单次 warn |
+| `dream.entity_graph.enabled` | **false** | 实体图谱总开关（成本闸门——抽取逐记忆一次 LLM 调用，且无 ACL 式资格门兜底）。false = 整体 skip 且不消费水位（重新启用后从水位续扫）；开启而无 `[llm.chat]` = pass 内部自 skip、单次 warn |
 | `dream.entity_graph.hops` | 1 | 实体邻接遍历跳数上限（查询面参数；钳 1..=2 防深链爆炸） |
-| `dream.link.top_n` | 8 | 链接级 knn 候选邻居数；0 = 关该级 |
+| `dream.link.top_n` | 8 | 链接级 knn 候选邻居数；0 = 该级关 |
 | `dream.link.sim_floor` | 0.35 | 链接级候选余弦下限（纯规则分阈——候选便宜且确定） |
 
-链接级降级：无 `[llm.chat]` → 候选降级规则边（weight 恒 0.5、reason `rule:knn`）；无 `[llm.embedding]` → 链接级整体 skip（单次 warn、零写入零报错）。
+链接级降级：无 `[llm.chat]` → 候选降级为规则边（weight 恒 0.5、reason `rule:knn`）；无 `[llm.embedding]` → 链接级整体 skip（单次 warn、零写入零报错）。
 
 ## 7. 写入门禁（[governance]）
 
@@ -234,19 +234,19 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
-| `ingest.agents` | `[]` | 启用的 adapter 名（agent wire 值；registry 按名解析——未知名 warn 跳过）。空 = 不 spawn 采集调度。`docs` 形态是本地目录文档摄取（递归 `.md` + `.pdf`，扩展名大小写不敏感）；CLI 面 `--path` 必填（无默认根），serve 面根来自 `[ingest.roots]` |
-| `ingest.roots.<agent>` | _(缺省)_ | per-agent 扫描根覆盖（`[ingest.roots]` 表：键 = agent wire 名，值 = 路径数组）。三态——键**存在（含空数组）即完全取代**该 agent 的默认根（空 = 显式不扫）；**缺键 = 默认根**原行为；配置目录不存在启动 warn 一次、按空扫描（tick 面天然宽容——目录出现后下轮自动生效） |
+| `ingest.agents` | `[]` | 启用的 adapter 名（agent wire 名；registry 按名解析——未知名 warn 后跳过）。空 = 不 spawn 采集调度。`docs` 形态是本地目录文档摄取（递归 `.md` + `.pdf`，扩展名大小写不敏感）；CLI 面 `--path` 必填（无默认根），serve 面的根来自 `[ingest.roots]` |
+| `ingest.roots.<agent>` | _(缺省)_ | per-agent 扫描根覆盖（`[ingest.roots]` 表：键 = agent wire 名，值 = 路径数组）。三态：键**存在（含空数组）即完全取代**该 agent 的默认根（空 = 显式不扫）；**缺键 = 保持默认根**行为；配置目录不存在时启动 warn 一次、按空扫描（tick 面天然宽容——目录出现后下一轮自动生效） |
 | `ingest.interval_secs` | 300 | 扫描间隔（钳 ≥1） |
-| `ingest.quiet_secs` | 120 | 会话静默判定（mtime 距今超过才算写完——进行中不采） |
+| `ingest.quiet_secs` | 120 | 会话静默判定（mtime 距今超过该秒数才算写完——进行中的会话不采集） |
 
 ## 10. Webhook 事件外发（[webhook]）
 
-本段只承载**调度参数**——订阅清单在 `webhooks` 表、经 REST（`/api/webhooks`，users 族超管门）动态管理，建订阅即刻生效无须重启。
+本段只承载**调度参数**——订阅清单在 `webhooks` 表、经 REST（`/api/webhooks`，users 族超管门）动态管理；建订阅即刻生效，无须重启。
 
 投递模型：
 
-- 拉取游标调度器（at-least-once），每投 POST 完整事件 envelope + HMAC-SHA256 签名头（`X-Lingtai-Signature`；secret 建订阅时服务端生成、唯一一次可见）。单订阅保序头阻塞。
-- 与 `[ingest]`（`agents` 空 = 不起调度）不同，webhook 调度器在调度器持有角色上**恒起**——订阅是动态的，`[webhook]` 段缺席 = 缺省值而非关闭；零订阅时每轮 tick 首查即短路、零写入。
+- 拉取游标调度器（at-least-once）对每次投递 POST 完整事件 envelope + HMAC-SHA256 签名头（`X-Lingtai-Signature`；secret 在建订阅时由服务端生成，唯一一次可见）。单订阅内保序（队头阻塞）。
+- 与 `[ingest]`（`agents` 空 = 不起调度）不同，webhook 调度器在持调度角色的实例上**恒起**——订阅是动态的，`[webhook]` 段缺席 = 走缺省值而非关闭；零订阅时每轮 tick 首查即短路、零写入。
 - 订阅 `url` 受超管门（users 族）——SSRF 面（localhost/内网/metadata 端点）在该信任边界内。
 
 | 节.键 | 缺省 | 说明 |
@@ -260,17 +260,17 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 **重投、退避与死信**：
 
-- 失败事件按指数退避重投——下次可试时刻 = now + min(base×2^(attempts-1), cap)，逐事件持久 kv、跨重启不丢。`max_attempts` 轮耗尽即跳过并落可观测的 `webhook.skipped` 事件。
-- 每次跳过对订阅级连续 skip 计数 +1（任一成功投递清零）；达 `disable_after_skips` 即置订阅 `enabled=false` 并落 `webhook.disabled` 审计事件（payload：webhook_id/url/consecutive_skips/threshold）——`PATCH enabled=true` 重启用后从零重新计数。
-- 退避与死信禁用缺省即启用（安全默认——Stripe/GitHub 惯例）；早于这些键存在的旧配置经 serde 缺省兼容，仅重投节奏升级。
+- 失败事件按指数退避重投——下次可试时刻 = now + min(base×2^(attempts-1), cap)，逐事件持久化在 kv、跨重启不丢。`max_attempts` 轮耗尽即跳过，并落可观测的 `webhook.skipped` 事件。
+- 每次跳过使订阅级连续 skip 计数 +1（任一成功投递即清零）；达到 `disable_after_skips` 即置订阅 `enabled=false` 并落 `webhook.disabled` 审计事件（payload：webhook_id/url/consecutive_skips/threshold）。经 `PATCH enabled=true` 重新启用后从零重新计数。
+- 退避与死信禁用缺省即启用（安全默认，Stripe/GitHub 惯例）；未配这些键的旧配置经 serde 缺省兼容，行为不破。
 
 ## 11. Transcripts 保留策略（[transcripts]）
 
 原始会话层保留策略——**缺省启用**（30 天；业界锚点：Claude Code 本地转录 `cleanupPeriodDays` 30 天默认、云端 30 天）。段缺失 = 缺省值生效而非关闭；`retention_days = 0` 是显式关闭。
 
-- 过期是 **tombstone 化而非物理删**：`content` 置空、`purged_at` 落清理时刻，行与元数据留驻（id/machine/project/session_id/agent/at/owner）——`lt:t:` 行 id 指针消费面回 `purged` 占位（200），不断链 404。
-- 两档豁免保活：**被引用**（active 记忆 `sources` 含指向该行的 `lt:t:` 行 id 指针；新代内容寻址指针清后落 changed→purged 降级路径，同样不断链）与 **dream 未提炼**（行 id 超该 owner 水位 `enc:o:<owner>`，或无水位）。
-- 调度器只在持调度角色跑，单轮批 ≤500（最老先清），有清理轮落一条 `transcripts.purged` 事件。
+- 过期是 **tombstone 化而非物理删除**：`content` 置空、`purged_at` 落清理时刻，行与元数据留驻（id/machine/project/session_id/agent/at/owner）——`lt:t:` 行 id 指针解析为 `purged` 占位（200），不会断链 404。
+- 两档豁免保活：**被引用**（active 记忆的 `sources` 含指向该行的 `lt:t:` 行 id 指针；二代内容寻址指针在清理后落 changed→purged 降级路径，同样不断链）与 **dream 未提炼**（行 id 超出该 owner 水位 `enc:o:<owner>`，或无水位）。
+- 调度器只在持调度角色运行，单轮批 ≤500（最老先清），有清理的轮落一条 `transcripts.purged` 事件。
 - 首轮清理前 warn 存量预警（旧库命运可见；需要保留的原文先经 `lingtai export` / per-user export 导出）。
 
 | 节.键 | 缺省 | 说明 |
@@ -290,14 +290,14 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `search.rrf_k` | 60 | RRF 融合常数（`1/(k+rank)` 求和；k 越大位次差越平缓）；0 钳 1；负值/非整数 TOML 解析即拒 |
 | `search.bm25_road_weight` | 1.0 | RRF BM25 路权重（`w_bm25·1/(k+rank_bm25) + w_vec·1/(k+rank_vec)`）；0 = 该路零贡献（条目仍入池）；负值钳 0；NaN 启动报错；inf 合法 |
 | `search.vec_road_weight` | 1.0 | RRF 向量路权重（语义同上） |
-| `search.query_rewrite` | false | BM25 路查询改写（双重闸：需 `[llm.chat]`——未配 chat 恒关单次 warn；改写失败回落原查询） |
+| `search.query_rewrite` | false | BM25 路查询改写（双重闸：需 `[llm.chat]`——未配 chat 恒关、单次 warn；改写失败回退原查询） |
 | `search.query_rewrite_roads` | `bm25` | 改写喂哪几路：`bm25`（向量路吃原查询）/ `both`；未知值 TOML 解析即拒 |
 | `search.hybrid_recall` | 30 | 两路召回条数；0 钳 1；负值/非整数解析即拒；过滤在场时 over-fetch 窗另受 200 钳制 |
 | `search.rerank_top` | 20 | 精排窗口（融合序前 N 条送精排；扩窗抬天花板、文本量线性涨）；0 钳 1 |
-| `search.rerank_context` | `plain` | 精排文本上下文：`plain`（嵌入文本：title + body）/ `meta`（追加 `\n[YYYY-MM-DD] tags: …`——日期是 `lt:t:` 指针回溯的事件时间而非行回写时间；无指针 → 无日期段不回落行时间）；未知值解析即拒 |
-| `search.mmr_lambda` | 0.0 | MMR 多样性重排 λ：0 = 关（缺省）；>0 时对 `min(200, limit×4)` 加权窗做 MMR 选择出 limit 条（跨主题第二主题不再被同簇挤出）。值域 [0,1]——1 = 纯语义相关序 cos 降序；<0/>1/NaN 启动报错 |
+| `search.rerank_context` | `plain` | 精排文本上下文：`plain`（嵌入文本：title + body）/ `meta`（追加 `\n[YYYY-MM-DD] tags: …`——日期是 `lt:t:` 指针回溯的事件时间而非行回写时间；无指针 → 无日期段、不回退行时间）；未知值解析即拒 |
+| `search.mmr_lambda` | 0.0 | MMR 多样性重排 λ：0 = 关（缺省）；>0 时对 `min(200, limit×4)` 加权窗做 MMR 选择出 limit 条（跨主题的第二主题不再被同簇挤出）。值域 [0,1]——1 = 纯语义相关序 cos 降序；<0/>1/NaN 启动报错 |
 | `search.type_weights.<type>` | 无子表 = 全 1 | type 路由权重：五 type 显式键（`episodic`/`semantic`/`procedural`/`feedback`/`user`；非法 type 名解析即拒），混合排序段逐行乘 w_type；未给键槽位 = 1（identity）；值须为正有限浮点——≤0/NaN/inf 解析即拒（0 在此不是合法「关闭」；关闭态 = 不给键） |
-| ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **已移除（2026-11-25）**：检索图路经真实语料 A/B 判负废弃（MRR −19.4%，与权重无关）。仍配此两键的部署重启时 TOML 报 unknown key——删除该两行即可。边层本身未动，`graph_hits` 上下文块仍在排序外消费图 |
+| ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **已移除**：检索图路经真实语料 A/B 判负废弃（MRR −19.4%，与权重无关）。仍配此两键的部署重启时 TOML 报 unknown key——删除该两行即可。边层本身未动，`graph_hits` 上下文块仍在排序外消费图 |
 
 ## 13. 客户端（~/.lingtai/config.toml，[client] + [llm.vision]）
 
@@ -311,12 +311,12 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `client.memory_dir` | 空 = 未启用 | `lingtai watch` 的 auto memory 同步根目录（与 Claude Code 的 autoMemoryDirectory 指向同一目录） |
 | `client.watch_scope` | `personal:default` | `lingtai watch` 同步的 scope |
 | `client.default_user` | `default` | MCP 缺省落点的用户段：`lingtai local` 网关 mem_add 无 scope 时落 `personal:<default_user>`——与上游 serve `[dream] default_user` 保持同值 |
-| `client.shared_cache_dir` | 空 = 缺省路径 | `lingtai pull` 的共享缓存根目录（空 = `~/.lingtai/shared-cache`；**非空时 watch 叠加刷新启用**） |
-| `llm.vision.*`（`base_url/model/api_key/enable_thinking`） | 段缺席 = 不做图片识别 | **客户端面** `[llm.vision]`——仅 `lingtai ingest docs` 消费（推送前本地 markdown 图片描述；占位行格式与预处理口径同 serve 面，见 §5）。缓存落 `~/.lingtai/imgcache/`，键 = 原图 sha256（目录不可配键） |
+| `client.shared_cache_dir` | 空 = 缺省路径 | `lingtai pull` 的共享缓存根目录（空 = `~/.lingtai/shared-cache`；**非空时启用 watch 叠加刷新**） |
+| `llm.vision.*`（`base_url/model/api_key/enable_thinking`） | 段缺席 = 不做图片识别 | **客户端面** `[llm.vision]`——仅 `lingtai ingest docs` 消费（推送前做本地 markdown 图片描述；占位行格式与预处理规则同 serve 面，见 §5）。缓存落 `~/.lingtai/imgcache/`，键 = 原图 sha256（目录不可配） |
 
-客户端 vision 编辑注记：**`lingtai config set` 未开此键通道——须手编 TOML**（set 只覆盖上表七个 `[client]` 键；`config init` 骨架输出逐字节不变，该段仅在配置时才序列化落盘）。本段无 env 覆盖通道。
+客户端 vision 编辑注记：**`lingtai config set` 没有此键的通道——须手编 TOML**（set 只覆盖上表七个 `[client]` 键；`config init` 的骨架输出逐字节不变，该段仅在配置时才序列化落盘）。本段无 env 覆盖通道。
 
-客户端网络行为：对 lingtai 自有面（serve / `lingtai local` 网关 / REST，地址恒为本机或内网）的请求恒直连、不走系统代理（Clash 等系统代理劫持回环流量只会带来启动停顿与断链面）；用户配置的外部 LLM/嵌入/重排端点（`[llm.*]`）保留系统代理（公司网络可能依赖代理出公网）。
+客户端网络行为：对 lingtai 自有面（serve / `lingtai local` 网关 / REST——地址恒为本机或内网）的请求恒直连、不走系统代理（Clash 等系统代理劫持回环流量只会带来启动停顿与断链）；用户配置的外部 LLM/嵌入/重排端点（`[llm.*]`）保留系统代理（公司网络可能依赖代理出公网）。
 
 ## 14. 缺省、降级与已移除键
 
@@ -333,15 +333,15 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `[auth.ldap]` | LDAP 登录关（`/api/auth/login` 404；`/login` 提示页） |
 | `[auth.oauth]` | OAuth 端点不挂载（404）；JWT 通道不激活 |
 | `dream.entity_graph.enabled = false` | pass 跳过且不消费水位 |
-| `server.rate_limit_per_min = 0` | 无限流中间件、零头 |
+| `server.rate_limit_per_min = 0` | 无限流中间件、零响应头 |
 | `ingest.agents = []` | 不起采集调度 |
 | `[webhook]` 段缺席 | 调度器仍按缺省跑（订阅在表侧） |
 | `[transcripts]` 段缺席 | **缺省生效——保留开（30 天）**；`retention_days = 0` 才是显式关闭 |
 
-**刻意不设的键**（设计注记而非遗漏）：**没有全局 token TTL 缺省**——到期按次登录指定（`expires_in_secs` / `--ttl-secs`），watch 守护进程这类长寿命凭证除非显式签发否则恒永久；vision 预处理常量（1568/q85）与 imgcache 目录固定、不可配。
+**刻意不设的键**（设计注记而非遗漏）：**没有全局 token TTL 缺省**——到期按次登录指定（`expires_in_secs` / `--ttl-secs`），watch 守护进程这类长寿命凭证除非显式签发，否则恒永久；vision 预处理常量（1568/q85）与 imgcache 目录固定、不可配。
 
 **已移除键**：`[auth]` 旧键（tokens/admins）与 `[auth]` 空段（§2）；`search.graph_weight` / `search.edge_weight_floor`（§12）。全部快速失败——TOML unknown-key 或启动报错，绝不静默接受。
 
 ---
 
-服务端缺省 sqlite；**团队部署模板 `config.server.example.toml`**（PG 三件套前提：服务端装 pgvector + 缺省模式下 pg_search（≥ 0.25 + `shared_preload_libraries`，三形态部署见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) / README）——缺失启动报错；部署机 PATH 有 pg_dump——缺失 warn）。
+服务端缺省 sqlite；**团队部署模板是 `config.server.example.toml`**。PG 部署的三个前提：服务端安装 pgvector；缺省模式下安装 pg_search（≥ 0.25 + `shared_preload_libraries` 预加载；三种部署形态见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) / README）——缺失则启动报错；部署机 PATH 里有 pg_dump——缺失则 warn。
