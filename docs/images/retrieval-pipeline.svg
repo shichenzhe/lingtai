@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#5F6368"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="960" height="540" fill="#FFFFFF"/>
+
+  <!-- Title -->
+  <text x="480" y="38" font-size="16" font-weight="bold" fill="#202124" text-anchor="middle">Hybrid Retrieval Pipeline</text>
+
+  <!-- Query -->
+  <g>
+    <rect x="40" y="120" width="100" height="56" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="1.5"/>
+    <text x="90" y="142" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">Query</text>
+    <text x="90" y="161" font-size="11" fill="#5F6368" text-anchor="middle">input</text>
+  </g>
+
+  <line x1="142" y1="148" x2="176" y2="148" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- LLM query rewrite (optional) -->
+  <g>
+    <rect x="180" y="110" width="180" height="76" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="1.5" stroke-dasharray="7 5"/>
+    <text x="270" y="140" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">LLM Query Rewrite</text>
+    <text x="270" y="162" font-size="11" fill="#5F6368" text-anchor="middle">unconfigured = pass-through</text>
+  </g>
+
+  <!-- Fork -->
+  <path d="M 360 148 H 372 V 118 H 394" fill="none" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <path d="M 372 148 V 218 H 394" fill="none" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="525" y="68" font-size="11.5" fill="#5F6368" text-anchor="middle">dual-path recall</text>
+
+  <!-- Upper path: BM25 -->
+  <g>
+    <rect x="400" y="80" width="250" height="76" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="1.5"/>
+    <text x="525" y="105" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">BM25 keyword recall</text>
+    <text x="525" y="125" font-size="11" fill="#5F6368" text-anchor="middle">SQLite = tantivy + jieba</text>
+    <text x="525" y="143" font-size="11" fill="#5F6368" text-anchor="middle">PG = pg_search</text>
+  </g>
+
+  <!-- Lower path: vectors -->
+  <g>
+    <rect x="400" y="180" width="250" height="76" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="1.5"/>
+    <text x="525" y="205" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">Vector recall</text>
+    <text x="525" y="225" font-size="11.5" fill="#202124" text-anchor="middle">pgvector / sqlite-vec</text>
+    <text x="525" y="244" font-size="11" fill="#5F6368" text-anchor="middle">no embedding config = path off</text>
+  </g>
+
+  <!-- Merge -->
+  <path d="M 650 118 H 668 V 146 H 674" fill="none" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <path d="M 650 218 H 668 V 170 H 674" fill="none" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- RRF fusion -->
+  <g>
+    <rect x="680" y="130" width="120" height="56" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="1.5"/>
+    <text x="740" y="152" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">RRF fusion</text>
+    <text x="740" y="171" font-size="10" fill="#5F6368" text-anchor="middle">reciprocal rank merge</text>
+  </g>
+
+  <!-- Wrap to the second row -->
+  <path d="M 740 186 V 328 H 794" fill="none" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- rerank / MMR (optional) -->
+  <g>
+    <rect x="620" y="290" width="180" height="76" rx="10" fill="#E6F4EA" stroke="#34A853" stroke-width="1.5" stroke-dasharray="7 5"/>
+    <text x="710" y="320" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">rerank / MMR</text>
+    <text x="710" y="344" font-size="11" fill="#5F6368" text-anchor="middle">unconfigured = skipped</text>
+  </g>
+
+  <line x1="616" y1="328" x2="546" y2="328" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- Truncated Top-K results -->
+  <g>
+    <rect x="380" y="296" width="160" height="64" rx="10" fill="#CEEAD6" stroke="#34A853" stroke-width="1.5"/>
+    <text x="460" y="322" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">Truncate Top-K</text>
+    <text x="460" y="344" font-size="11.5" fill="#5F6368" text-anchor="middle">final results</text>
+  </g>
+
+  <!-- graph_hits side channel -->
+  <path d="M 378 328 H 326" fill="none" stroke="#5F6368" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#arrow)"/>
+  <text x="322" y="300" font-size="11" fill="#5F6368" text-anchor="middle">outside ranking,</text>
+  <text x="322" y="314" font-size="11" fill="#5F6368" text-anchor="middle">standalone context</text>
+  <g>
+    <rect x="60" y="283" width="200" height="90" rx="10" fill="#FFFFFF" stroke="#34A853" stroke-width="1.5" stroke-dasharray="7 5"/>
+    <text x="160" y="318" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">graph_hits</text>
+    <text x="160" y="340" font-size="11.5" fill="#5F6368" text-anchor="middle">entity-graph context block</text>
+  </g>
+
+  <!-- Bottom degradation note -->
+  <rect x="40" y="440" width="880" height="58" rx="10" fill="#F1F3F4"/>
+  <text x="480" y="474" font-size="13" fill="#202124" text-anchor="middle">Degradation rule: no vector config → pure BM25; no reranker → skip rerank; retrieval degrades stepwise, never errors</text>
+</svg>
