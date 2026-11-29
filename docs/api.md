@@ -2,7 +2,7 @@
 
 English | [简体中文](api.zh-CN.md)
 
-> **What this document is**: the panoramic reference for lingtai's external interfaces — the REST route table (58 route entries / 70 method handlers), the MCP toolset (8 tools), the Web UI routes (29), and the CLI subcommands (19). Every route is listed with its method, permission gate, and a one-line summary; parameters, edge cases, and error-code semantics live in the per-family detail sections of §1 (REST) and in §3–§5.
+> **What this document is**: the panoramic reference for lingtai's external interfaces — the REST route table, the MCP toolset, the Web UI routes, and the CLI subcommands. Every route is listed with its method, permission gate, and a one-line summary; parameters, edge cases, and error-code semantics live in the per-family detail sections of §1 (REST) and in §3–§5.
 >
 > **Who it's for**: anyone integrating with a lingtai server — script and service authors calling REST, Agent-client users working through MCP, operators using the Web UI, and anyone driving the `lingtai` CLI. Architecture background (five-layer topology, data model, write governance) is in [docs/architecture.md](architecture.md); the integration handbook is [docs/integrations.md](integrations.md); the MCP wire extension policy is in [docs/frozen-contracts.md](frozen-contracts.md).
 
@@ -72,8 +72,7 @@ Conventions that hold across the whole `/api` surface:
 **Status adjudication** (`POST /api/memories/{id}/status`) — body `{status, reason?}` (`reason` defaults to `"status change via REST"`; empty strings never enter the version chain). Simplified state machine: only `archived → anything` is rejected (revival goes through rollback — 422); every other transition is legal:
 
 - pending→active = approval; →archived = rejection; active→conflict = flagging; conflict→active = resolution;
-- the archived guard is a single-transaction conditional update — a get→act race cannot revive an archived row;
-- this face **is** the approval/rejection surface for edit and deprecation proposals (below).
+- the archived guard is a single-transaction conditional update — a get→act race cannot revive an archived row.
 
 **Versions and rollback** — `GET /api/memories/{id}/versions` lists the chain; `POST .../rollback/{version_no}` restores a snapshot (itself a new chained change). The versions face is a quiet read (does not feed `last_accessed_at`).
 
@@ -85,9 +84,9 @@ Conventions that hold across the whole `/api` surface:
 - error mapping: 400 invalid request (empty patch / missing reason / an open proposal already exists on the target / proposal-on-proposal), 403 denied, 404 unknown id, 422 illegal transition (target not active / proposal not pending);
 - approval and rejection add **no new endpoint**: the status face above acquires the apply semantics through the core-facade branch — approving an edit rewrites the target in one transaction (version-chain snapshot first); approving a deprecation moves the target to conflict; rejecting archives the proposal row only.
 
-**Capture** (`POST /api/capture`) — archives a transcript/event stream; transcripts land under the requester's owner (unauthenticated/single-token is always `"default"` — a payload owner field is ignored):
+**Capture** (`POST /api/capture`) — transcripts land under the requester's owner (unauthenticated/single-token is always `"default"`; a payload owner field is ignored):
 
-- the transcript payload takes an optional `untrusted` boolean (default false): the external-context marker — the row still lands and reads normally, `lt:t:` provenance is unaffected, and the dream encode gate excludes it, so untrusted sessions never enter distillation (anti-poisoning);
+- the transcript payload takes an optional `untrusted` boolean (default false): the external-context marker — landing, reading, and `lt:t:` provenance are unaffected; the dream encode gate excludes it (anti-poisoning);
 - a request-body parameter, not a config key.
 
 **As-of read** — `GET /api/memories/{id}?at=<RFC3339, timezone mandatory>` returns **the row's form at time T** (an additive parameter on the existing GET, not a new route; REST-only):
@@ -105,7 +104,7 @@ Conventions that hold across the whole `/api` surface:
 
 ### 1.2 search
 
-`GET /api/search` — the hybrid retrieval face (BM25 + vector recall + RRF fusion + conditional rerank; without a configured embedder it degrades to pure BM25 with the wire unchanged). Full parameter family:
+`GET /api/search` — without a configured embedder it degrades to pure BM25 with the wire unchanged. Full parameter family:
 
 | Parameter | Semantics |
 |---|---|
@@ -134,7 +133,7 @@ Response shape:
 `POST /api/feedback` body `{memory_id, signal, query?}`:
 
 - `signal` is the binary enum `"adopted" | "rejected"` (anything else, a missing key, or malformed JSON → 400);
-- the gate is **reader on the target memory's scope**: being able to read it qualifies you to rate it — feedback is a signal, not a content write, and without the scope check the endpoint would let anyone probe memory-id existence;
+- the gate is **reader on the target memory's scope** — feedback is a signal, not a content write, and without the scope check the endpoint would let anyone probe memory-id existence;
 - gate order: body 400 → enum 400 → unknown id 404 → reader 403; success answers 200 `{"recorded": true}`; actor = the guard identity falling back to the `x-lingtai-actor` header;
 - deliberately **not idempotent** (signal streams may legitimately repeat — resends are tallied as-is);
 - the signal lands additively as an events row (kind `memory.feedback`, payload `{memory_id, signal, query}` with the absent query serialized as null) — the `/api/stats` five-key freeze is untouched.
@@ -173,7 +172,7 @@ Response shape:
 **Retention** — the raw-session layer auto-expires (raw layer short, distilled layer long):
 
 - `[transcripts] retention_days` defaults to **30 and is on by default**; `0` = explicit off;
-- expiry is a tombstone: `content` blanked, `purged_at` stamped, the row and metadata stay — so the detail route (both paths) answers 200 + `status=purged`, never a broken 404, and purged rows leave the dream encode candidate set;
+- expiry is a tombstone — `content` blanked, the row and metadata stay (API-visible form in the Detail paragraph above); purged rows leave the dream encode candidate set;
 - two exemptions keep content alive: an **active** memory's `sources` naming the row via an `lt:t:` row-id pointer, and rows beyond the owner's dream watermark (not yet encoded);
 - the scheduler batches ≤500/tick (oldest first), warns the pending count before the first round, and appends a `transcripts.purged` event per productive round;
 - MCP `mem_source` mirrors the same placeholder: a purged pointer resolves to `status=purged` with an explanatory note (distinct from `missing` — the row is present, the content is gone).
@@ -190,7 +189,7 @@ Response shape:
 **Review queue** (`GET /api/conflicts?status=&owner=&limit=`):
 
 - `?status=` takes `open` (default) / `resolved` / `dismissed` / `all` (the terminal states filter separately, `all` is the full fallback; an unknown value or an empty/whitespace string → 400); `?limit=` clamps 1..=100, default 20;
-- **owner gate** follows the transcripts-list form with one deliberate tightening: super admin / no-auth may use the owner param (absent = all rows); a normal user is hard-gated to their own library — and an explicit `owner=<someone else>` → **403** (on a governance adjudication face, explicitly requesting another's queue is an intent to overreach, not a mistyped filter);
+- **owner gate** follows the transcripts-list form with one deliberate tightening: super admin / no-auth may use the owner param (absent = all rows); a normal user is hard-gated to their own library — and an explicit `owner=<someone else>` → **403** (explicitly requesting another's queue on an adjudication face is overreach intent, not a mistyped filter);
 - bare-array response, `created_at DESC`; rows expose the full field set (id / owner / kind / left_id / right_id / status / evidence / resolution / resolved_by / resolved_at / created_at — an audit face; evidence is already a redact-channel product);
 - the queue is populated by the dream landing branches — audit-write new-suspect and audit-unverifiable each append a `conflicts.opened` audit event (payload conflict_id/left/right/kind, right explicitly null in the one-sided form) as they land the row.
 
@@ -244,7 +243,7 @@ Gate order and outcomes:
 - `GET /api/graph/entities?seed=<name>&hops=1|2&scope=` — the entity-graph neighborhood: the seed is an entity name, resolved by normalized exact match on the canonical name, then the alias table — a double miss → 404; a hit with no relations answers 200 with a single node, degree=0; hops out of range → 400;
   - nodes carry an in-subgraph **undirected** `degree`; edges stay directed triples with provenance `source_memory_id` (ledger-fact gauge — no status filtering);
   - REST-only — the MCP wire is untouched.
-- `/api/stats` is the read-only statistics face; its dream segment is contract-frozen at five keys. `/api/l0` serves the L0 session digest and answers 404 when `[gen] l0 = false` (capability not exposed).
+- `/api/l0` serves the L0 session digest and answers 404 when `[gen] l0 = false` (capability not exposed).
 
 ### 1.8 governance: ACL, project-team, teams, scope-meta
 
@@ -261,7 +260,7 @@ Gate order and outcomes:
 | `/api/scope-meta/{scope}` | PUT/DELETE | super admin | tier upsert (ceiling-validated) / fall back to internal |
 
 - **project-team** — the target-resolution table for promote L2: `PUT` body `{team}` upserts and returns the row DTO; `DELETE` is idempotent 204. `PUT` carries the GitLab-style ceiling validation (a private target team with a more open project tier → **409**, shape below).
-- **teams** — the member roster is authorization data (it decides who can see a `team:<name>` subtree): a missing tier row reads `internal`; member rows `{team, user, role, created_at, modified_at}` ascending; `PUT` body `{role}` upserts and returns the row DTO — the first member implicitly creates the team; `DELETE` idempotent 204. Audited `team.member_added` / `team.member_role_changed` / `team.member_removed`.
+- **teams** — the member roster is authorization data (it decides who can see a `team:<name>` subtree): a missing tier row reads `internal`; member rows `{team, user, role, created_at, modified_at}` ascending; `PUT` body `{role}` upserts and returns the row DTO; `DELETE` idempotent 204. Audited `team.member_added` / `team.member_role_changed` / `team.member_removed`.
 - **scope-meta** — the visibility-tier write face: `PUT` body `{visibility}` upserts and returns `{scope, visibility}` — ceiling-validated, violations 409 with details; `DELETE` drops the row = back to the default `internal` (the project side validated as a tier-change to internal), idempotent 204. Audited `scope_meta.visibility_changed`.
 
 **Tier-ceiling 409 shape** — shared by all four ceiling write points (`PUT /api/scope-meta/{project:…}` tier change / `PUT /api/scope-meta/{team:…}` tightening / `PUT /api/project-team/{project}` attach / `DELETE /api/scope-meta/{project:…}` falling back to internal; the team side's DELETE is exempt — falling back to internal can never violate):
@@ -297,19 +296,19 @@ The invariant: a mapped project's tier must not be more open than its team's (in
 
 - create/reset return or set the token **once**: the plaintext never lands in the store, logs, or events;
 - `PATCH {is_admin}` flips the super-admin flag — demoting the last super-admin row (including oneself) → 409 (single-statement conditional; audited `user.role_changed`); the last super-admin row likewise cannot be deleted;
-- `GET …/tokens` lists `[{id, label, created_at}]` ascending — no hash exists in the library to leak;
-- `DELETE …/tokens/{id}` revokes one token, idempotent 204, audited `user.token_revoked` only when a row was actually deleted;
-- `reset-token` **revokes all of the user's tokens and issues one new** — the "reset = nuke" model under multi-token, and the new token is permanent (reset keeps bypassing any TTL).
+- `GET …/tokens` lists ascending — no token hash exists in the store to leak;
+- `DELETE …/tokens/{id}` — audited `user.token_revoked` only when a row was actually deleted;
+- `reset-token` revokes all the user's tokens and issues one new **permanent** one (reset bypasses any TTL).
 
 **Export** (`GET /api/users/{u}/export?format=jsonl|md`, default jsonl) — the data subject's data (Art.20 portability):
 
 - content = the `personal:<u>` scope's memories in **all statuses** (pending/conflict/archived included — the subject is entitled to everything) + `owner=u` transcripts with full fields (id/machine/session_id included for pointer consumers); other users' rows and shared scopes never mix in;
 - **jsonl** (`application/x-ndjson`): first line `{"kind":"export.meta", username, generated_at, counts}`, then one line per row — `{"kind":"memory", …}` / `{"kind":"transcript", …}` full fields including content;
 - **md** (`text/markdown; charset=utf-8`): a single stream — header (user/time/counts) + per-memory `memory_md` frontmatter blocks + per-transcript `transcript_md` blocks, **untruncated** (the export is a full snapshot; the UI export's 24k cut is a browsing-window gauge, a deliberate single-point difference);
-- both forms answer `Content-Disposition: attachment; filename="lingtai-export-<u>.<ext>"` (the username folded through a whitelist — header-injection safe). The response is **raw, not redacted** (self-export / super-admin export is authorized — redaction would defeat the purpose);
+- both forms answer `Content-Disposition: attachment; filename="lingtai-export-<u>.<ext>"` (the username folded through a whitelist — header-injection safe). The response is **raw, not redacted** (authorized access — redaction would defeat the purpose);
 - permission: super admin passes; a normal user is server-forced to `u == requester` — someone else's username answers 404 with the same body as a missing row (no existence leak); unauthenticated 401;
 - the **user-missing 404 precheck holds only in the multi-user form** (the users table has rows or LDAP is configured; the bootstrap super-admin "default" is a config identity outside the table and always passes its own precheck): the trusted states read by predicate directly — default deployment = the full library under that name, a ghost username = an empty bundle 200;
-- `format` validation is the Query-face **400** convention (an illegal, explicitly-empty, or whitespace-only value answers 400 with a usage hint; the purge body face is 422 — each face follows its own precedent).
+- `format` validation is the Query-face **400** convention (an illegal, explicitly-empty, or whitespace-only value answers 400 with a usage hint; the purge body face is 422).
 
 **Purge** (`POST /api/users/{u}/purge`, body `{"scope":"memories"|"full"}`):
 
@@ -318,7 +317,7 @@ The invariant: a mapped project's tier must not be more open than its team's (in
 - **shared assets survive** (`project:*`/`team:*` memories and graphs stay even when the user authored them — promoted content is a team asset);
 - personal traces in surviving rows are anonymized to `human:purged:<sha256(username)[..8]>` (same person = same stamp, irreversible, distinguishable): the events audit stream is **never deleted, only anonymized** (actor + the whitelisted `user.*` payload username keys — GDPR Art.30 makes the processing record an obligation; other kinds' payloads stay untouched), and surviving shared-scope version-chain actors likewise;
 - a `user.purged` **tombstone** event lands at the end of the same transaction (actor = the operating super admin; payload = scope + the counts + `username_purged` — the erasure's own evidence). **Idempotent**: a re-run over an empty set = all counts 0 + one more tombstone;
-- permission = **super admin only** (irreversible high-risk + the offboardee is often unreachable — no self-destruct path; a normal user gets 403 even with a malformed body — the gate orders 403/404 ahead of the body face; no-auth passes as the trusted state);
+- permission = **super admin only** (irreversible, and the offboardee is often unreachable — no self-destruct path; the gate orders 403/404 ahead of the body face, so a malformed body still answers 403; no-auth = the trusted state);
 - error faces: a present-but-non-string `scope`, an unknown string, malformed JSON, or a **non-object body** (array / number / string / whole-body `null`) → **422** (a destructive endpoint never silently reinterprets the body); the user-missing 404 precheck follows the export rule. The response is 200 + the counts (same values as the tombstone);
 - the tantivy index is cleaned after the DB commit (delete-by-id; pg_search BM25 rows are inline with table rows and invalidate automatically); an index-cleanup failure warns without rolling back (the DB commit is the truth, the index is a rebuildable cache — runbook in [docs/deployment.md](deployment.md) §6);
 - purge is orthogonal to account deletion (it never touches the users/user_tokens rows — "reset" semantics; the offboarding end state = purge + the existing `DELETE /api/users/{u}`). Layered-erasure semantics and the pointer-dangling boundary are in [docs/architecture.md](architecture.md) §5/§12.
@@ -375,7 +374,7 @@ The invariant: a mapped project's tier must not be more open than its team's (in
   - the code is one-time (consumed on use) with a 60s TTL; **PKCE S256 is mandatory** (plain rejected); `redirect_uri` is strictly matched against the pre-registered list (open-redirect defense);
 - `/oauth/token` — form-urlencoded, two grants:
   - **authorization_code + PKCE verifier** → 200 `{access_token, token_type:"Bearer", expires_in, refresh_token}` — the access token is a JWT (HS256) valid 60min by default (`token_ttl_secs`; a value below 60 fails startup), its `super` claim following the authorizing identity's level;
-  - **refresh_token** — the authorization-code response also carries the additive `refresh_token` key (32-byte random hex, persisted in the kv under `oauth:refresh:{token}` with a fixed 30-day TTL — no config key by design); refresh verifies presence + expiry + client_id binding, then **rotates on use** (the old token is deleted before the new pair is issued — reuse of a burned token → 400 `invalid_grant`; anti-replay); the resource is carried over from issuance;
+  - **refresh_token** — the authorization-code response also carries the additive `refresh_token` key (32-byte random hex, persisted in the kv under `oauth:refresh:{token}` with a fixed 30-day TTL — no config key); refresh verifies presence + expiry + client_id binding, then **rotates on use** (the old token is deleted before the new pair is issued — reuse of a burned token → 400 `invalid_grant`; anti-replay); the resource is carried over from issuance;
   - errors are 400 `invalid_grant` etc. without distinguishing details (anti-probing); the well-known metadata advertises both grant types.
 
 **JWT channel** — with the group mounted, `Authorization: Bearer <JWT>` resolves into the same AuthContext as the other credential channels:
@@ -423,16 +422,14 @@ EXISTS (SELECT 1 FROM handoffs h
 Tool semantics:
 
 - `mem_search(query, type?, scope?)` — `scope` supports the trailing-star prefix-value syntax; there are **no time parameters** (the REST face carries `since`/`until`/`not_*`/`include_expired`/`explain`);
-  - the return is the envelope `{hits, graph_hits?}`: `hits` entry shape and ordering unchanged;
   - `graph_hits` is an independent entity-graph context block — the linearized text of the matched entities' 1-2 hop relation subgraph, each line `src_name → predicate → dst_name` + a `source_memory_id` drill-down anchor + `src_status` for the current status of the source memory;
   - the key is absent when the graph is disabled / the scope has no anchor / no entity matches.
 - `mem_get(id)` — carries the additive `sources_readable` key: true when a drill-down-able pointer exists (`lt:t:` or any of the memory pointer family `lt:e:`/`lt:promote:`/`lt:generalize:`/`lt:edit:`/`lt:deprecate:`).
-- `mem_add` — always pending (same write-governance policy as REST save).
-- `mem_capture(kind, payload?)` — session-stream archiving through the core facade single entry; under a non-super-admin session the owner is forced to the session subject.
+- `mem_capture(kind, payload?)` — under a non-super-admin session the owner is forced to the session subject (see the clamping paragraphs below).
 - `mem_source(id)` — aggregated traceback: the `lt:t:` pointer to the T0 raw transcript + the memory pointer family's five prefixes resolved back by id — status ∈ exact / changed (+note) / missing; no hit → null. A purged pointer resolves to `status=purged` with an explanatory note (§1.4).
-- `mem_edit(id, body?/title?/tags?/confidence?)` — gated edit proposal: at least one content field required, omitted fields keep the target's current values; returns the created proposal row (status=pending, `sources` carrying `lt:edit:<target id>`); the target is not modified until a human approves via the status face.
+- `mem_edit(id, body?/title?/tags?/confidence?)` — gated edit proposal: at least one content field required, omitted fields keep the target's current values; returns the created proposal row (status=pending, `sources` carrying `lt:edit:<target id>`).
 - `mem_deprecate(id, reason)` — gated deprecation proposal: `reason` required — it becomes the proposal text a human reads; on approval the target moves to conflict (excluded from search but traceable); the proposal row links back via `lt:deprecate:<target id>`.
-- `mem_feedback(memory_id, signal, query?)` — retrieval-feedback signal: `signal` binary `"adopted"` (used/trusted) / `"rejected"` (useless or wrong); `query` carries the original query whenever available (it powers retrieval-quality analytics). Lands as a `memory.feedback` events row via the same additive path as `POST /api/feedback`; the direct face is owner-gated on personal targets. Returns `"ok"` — the mem_capture-style minimal reply.
+- `mem_feedback(memory_id, signal, query?)` — retrieval-feedback signal: `signal` binary `"adopted"` (used/trusted) / `"rejected"` (useless or wrong); `query` carries the original query whenever available (it powers retrieval-quality analytics). Same additive landing path as `POST /api/feedback` (§1.3); the direct face is owner-gated on personal targets. Returns `"ok"` — the mem_capture-style minimal reply.
 
 **Transports**: stdio (`lingtai local` → in-process direct call into core) and http (REST backend → covered by all REST governance semantics) are dual transports over the same tool surface; the pointer-resolution primitive is single-sourced in core `tpointer`. The local-gateway form carries no tool-layer identity (governance borne by the REST ACL).
 
@@ -518,9 +515,9 @@ Binary `lingtai` (`crates/lingtai-cli`). Global options: `-l/--log-level <error|
 
 `--type` takes five values: `episodic | semantic | procedural | feedback | user`. The three `config` subcommands are in the table row above. Client config lives at `~/.lingtai/config.toml` (`[client]` seven keys: server_url/gateway_bind/auth_token/memory_dir/shared_cache_dir/watch_scope/default_user — key table in [docs/configuration.md](configuration.md)).
 
-**`lingtai export`** — connects directly to the data directory (sqlite only; the PG escape hatch is pg_dump). `--with-transcripts` appends the T0 raw transcripts. `--owner <u>` filters to that user's `personal:<u>` memories in all statuses + owner=u transcripts — the same projection DAO as the REST export endpoint, the local twin of `GET /api/users/{u}/export`.
+**`lingtai export`** — `--with-transcripts` appends the T0 raw transcripts; `--owner <u>` filters to that user's `personal:<u>` memories in all statuses + owner=u transcripts — the same projection DAO as the REST export endpoint, the local twin of `GET /api/users/{u}/export`.
 
-**`lingtai gen`** — five targets; `--out` overrides the per-target default output path (agents-md `./AGENTS.md` / claude-md `./CLAUDE.md` / cursor-rules `./.cursor/rules/` / skill-md `./.claude/skills` / finetune-data `./finetune-data.jsonl`); `--project` / `--machine` / `--agent` are the injection routing keys:
+**`lingtai gen`** — per-target default `--out` paths: agents-md `./AGENTS.md` / claude-md `./CLAUDE.md` / cursor-rules `./.cursor/rules/` / skill-md `./.claude/skills` / finetune-data `./finetune-data.jsonl`; target-specific semantics:
 
 - **claude-md** renders byte-identical to agents-md but writes with **marker-section merge** semantics — gen converges exactly one `<!-- lingtai:memories -->` section in `CLAUDE.md` (Claude Code natively loads it), user-authored content outside the section is preserved verbatim; agents-md keeps whole-file overwrite. Target semantics in [docs/architecture.md](architecture.md);
 - **finetune-data** — active memories → LLM-generated queries (`--per-memory`, default 2) + retrieval-mined hard negatives (`--negatives`, default 7; `--limit` caps memory count), FlagEmbedding JSONL; LLM config via `LINGTAI_FINETUNE_CHAT_TOML` (an `[llm.chat]` section) — training and acceptance loop in [docs/recipes/finetune-bge-m3.md](recipes/finetune-bge-m3.md);
@@ -540,7 +537,7 @@ Binary `lingtai` (`crates/lingtai-cli`). Global options: `-l/--log-level <error|
 - `--scope` / `--type` (batch-level overrides that also override per-format parsed values; type defaults to `semantic`);
 - `--dry-run` (parse + report, zero network); `--limit N` (imported-entry cap, guarding against a mistyped large directory).
 
-Landing semantics — every entry goes through `POST /api/memories/upsert-by-source` and lands **direct active** (watch-family machine-source semantics, confidence 0.6) under the source key `import:<fmt>:<rel>#<n>`:
+Landing semantics — every entry lands **direct active** (watch-family machine-source semantics, confidence 0.6) under the source key `import:<fmt>:<rel>#<n>`:
 
 - the key is unique per entry: `#<n>` is the split index inside the file (whole-file entries `#0`); `rel` is the path relative to the `--path` root with `/` separators, so idempotence is premised on re-running from the same root — a rerun with identical bodies counts every entry `unchanged` and sends zero requests;
 - title/body/tags pass the ten-rule credential Redactor (third-party files may carry secrets);
@@ -553,7 +550,7 @@ Landing semantics — every entry goes through `POST /api/memories/upsert-by-sou
 - the stdout confirmation prints username/label/token last-4 only (never the full token);
 - any failure (401/403/404/503/network) exits 1 with the existing token untouched.
 
-**`lingtai install <TARGET>`** — one-shot client wiring, stdio `lingtai local` with the binary's absolute path; credentials stay in `~/.lingtai/config.toml`; does not read client config (pure wiring); idempotent. Targets:
+**`lingtai install <TARGET>`** — stdio `lingtai local` with the binary's absolute path; credentials stay in `~/.lingtai/config.toml`; does not read client config (pure wiring). Targets:
 
 - `claude-code` — MCP registration `~/.claude.json` + hook scripts `~/.lingtai/hooks/` + hooks wiring `~/.claude/settings.json` + memory spec `~/.claude/CLAUDE.md` marker section;
 - `codex` — `[mcp_servers.lingtai]` in `~/.codex/config.toml`;

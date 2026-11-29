@@ -2,7 +2,7 @@
 
 [English](api.md) | 简体中文
 
-> **本文是什么**：lingtai 对外接口的全景参考——REST 路由表（58 route 项 / 70 个 method handler）、MCP 工具集（8 件）、Web UI 路由（29 条）与 CLI 子命令（19 个）。每条路由给出方法、权限门与一句话概要；参数族、边界行为与错误码语义在 §1（REST）各功能族分节以及 §3–§5 展开。
+> **本文是什么**：lingtai 对外接口的全景参考——REST 路由表、MCP 工具集、Web UI 路由与 CLI 子命令。每条路由给出方法、权限门与一句话概要；参数族、边界行为与错误码语义在 §1（REST）各功能族分节以及 §3–§5 展开。
 >
 > **给谁看**：对接 lingtai 服务端的所有人——调 REST 的脚本与服务作者、经 MCP 使用记忆的 Agent 客户端用户、用 Web UI 的运维者，以及驱动 `lingtai` CLI 的任何人。架构背景（五层拓扑、数据模型、写入治理）见 [docs/architecture.md](architecture.zh-CN.md)；接入手册见 [docs/integrations.md](integrations.zh-CN.md)；MCP wire 的扩展授权规则见 [docs/frozen-contracts.md](frozen-contracts.zh-CN.md)。
 
@@ -72,8 +72,7 @@
 **状态裁决**（`POST /api/memories/{id}/status`）——body `{status, reason?}`（`reason` 缺省为 `"status change via REST"`；空串永不进入版本链）。简化状态机：仅 `archived → 任意` 被拒（复活须走 rollback，返回 422），其余转换均合法：
 
 - pending→active = 批准；→archived = 驳回；active→conflict = 标记矛盾；conflict→active = 裁决通过；
-- archived 守卫是单事务条件更新，get→act 竞态不能复活归档行；
-- 本面**即是**编辑/弃用提案的批准与驳回面（见下）。
+- archived 守卫是单事务条件更新，get→act 竞态不能复活归档行。
 
 **版本与回滚**——`GET /api/memories/{id}/versions` 列出版本链；`POST .../rollback/{version_no}` 恢复某快照（本身是一次新的链上变更）。versions 面是 quiet 读，不影响 `last_accessed_at`。
 
@@ -85,9 +84,9 @@
 - 错误映射：400 请求不合法（patch 全空 / reason 缺失 / 目标已有 open 提案 / 提案嵌套提案）、403 越权、404 目标不存在、422 非法状态（目标非 active / 提案非 pending）；
 - 批准与驳回**不新增端点**：上方的 status 面经 core 门面分支自动获得 apply 语义。批准 edit 提案 = 单事务改写目标行（先做版本链快照）；批准 deprecate 提案 = 目标置 conflict；驳回只归档提案行，目标不动。
 
-**capture**（`POST /api/capture`）——归档 transcript/事件流。transcripts 归档在请求者名下（未鉴权与单 token 形态下恒为 `"default"`，payload 中的 owner 字段被忽略）：
+**capture**（`POST /api/capture`）——transcripts 归档在请求者名下（未鉴权与单 token 形态下恒为 `"default"`，payload 中的 owner 字段被忽略）：
 
-- transcript payload 可带可选 `untrusted` 布尔（缺省 false），即外部上下文标记：行照常落库、读面照常，`lt:t:` 溯源不受影响；dream encode 门会将其排除，不可信会话不进入提炼（防污染）；
+- transcript payload 可带可选 `untrusted` 布尔（缺省 false），即外部上下文标记：落库、读面与 `lt:t:` 溯源不受影响；dream encode 门将其排除（防污染）；
 - 它是请求体参数，不是配置键。
 
 **as-of 读**——`GET /api/memories/{id}?at=<RFC3339 必须带时区>` 返回**T 时刻的行形态**（既有 GET 上的 additive 参数，不是新路由；REST-only）：
@@ -105,7 +104,7 @@
 
 ### 1.2 search
 
-`GET /api/search`——混合检索面（BM25 + 向量召回 + RRF 融合 + 条件 rerank；未配置 embedder 时等价于纯 BM25，wire 不变）。参数全族：
+`GET /api/search`——未配置 embedder 时等价于纯 BM25，wire 不变。参数全族：
 
 | 参数 | 语义 |
 |---|---|
@@ -134,7 +133,7 @@
 `POST /api/feedback` body `{memory_id, signal, query?}`：
 
 - `signal` 二元枚举 `"adopted" | "rejected"`（他值/缺键/坏 JSON 一律 400）；
-- 门 = **目标记忆 scope 的 reader**：能读即可评。反馈是信号而不是内容写入；若不做 scope 校验，任何人都能借此探测 memory_id 的存在性；
+- 门 = **目标记忆 scope 的 reader**——反馈是信号而不是内容写入，若不做 scope 校验，任何人都能借此探测 memory_id 的存在性；
 - 门序：body 400 → 枚举 400 → 目标不存在 404 → reader 403；成功 200 `{"recorded": true}`；actor = guard 身份，缺失时回退到 `x-lingtai-actor` 头；
 - **非幂等**（信号流天然允许重复，重发如实计票）；
 - 信号以 additive 方式落 events 行（kind `memory.feedback`、payload `{memory_id, signal, query}`，query 缺省序列化为 null）——`/api/stats` 五键冻结不动。
@@ -173,7 +172,7 @@
 **保留策略**——原始会话层自动过期（原始层短、提炼层长）：
 
 - `[transcripts] retention_days` 缺省 **30 且默认启用**；`0` = 显式关闭；
-- 过期是 tombstone 化：`content` 置空、`purged_at` 落清理时刻，行与元数据留驻。因此详情路由（两条路径相同）返回 200 + `status=purged` 而非 404；purged 行同时退出 dream encode 候选集；
+- 过期是 tombstone 化——`content` 置空、行与元数据留驻（API 可见面见上方详情段）；purged 行同时退出 dream encode 候选集；
 - 两档豁免保内容：**active** 记忆的 `sources` 经 `lt:t:` 行 id 指针引用该行；行 id 超出 owner 的 dream 水位（尚未提炼）；
 - 调度器单轮批 ≤500（最老先清）、首轮前 warn 存量预警、有清理轮落一条 `transcripts.purged` 事件；
 - MCP `mem_source` 同款占位：purged 指针解析为 `status=purged` 并附说明 note（与 `missing` 分层：行在场，内容已清）。
@@ -190,7 +189,7 @@
 **审阅队列**（`GET /api/conflicts?status=&owner=&limit=`）：
 
 - `?status=` 取 `open`（缺省）/ `resolved` / `dismissed` / `all`（两个终态各自可筛，`all` 全量兜底；未知取值与空串/纯空白串 → 400）；`?limit=` 钳制 1..=100、缺省 20；
-- **owner 门**沿 transcripts 列表形态，外加一处有意收紧：超管/无鉴权可用 owner 入参（缺省全量）；普通用户硬门本人库——显式 `owner=他人` → **403**（在治理裁决面上显式索取他人队列是越权意图，不是拼错的过滤参数）；
+- **owner 门**沿 transcripts 列表形态，外加一处有意收紧：超管/无鉴权可用 owner 入参（缺省全量）；普通用户硬门本人库——显式 `owner=他人` → **403**（裁决面上显式索取他人队列属越权意图，不是拼错的过滤参数）；
 - 裸数组响应，`created_at DESC`；行透出全字段（id/owner/kind/left_id/right_id/status/evidence/resolution/resolved_by/resolved_at/created_at——治理审计面；evidence 已是 redact 通道产物）；
 - 队列来源 = dream 两分支：audit_write new_suspect 与 audit unverifiable 落行时各追加一条 `conflicts.opened` 审计事件（payload conflict_id/left/right/kind，单侧形态 right 显式 null）。
 
@@ -245,7 +244,7 @@
   - 节点携带**子图内**无向 `degree`；边保持有向三元组并携带溯源 `source_memory_id`（底账语义，不按状态过滤）；
   - 命中但无关系时返回 200 单节点、degree=0；hops 越界 → 400；
   - REST-only——MCP wire 不动。
-- `/api/stats` 是只读统计面，dream 段契约冻结五键。`/api/l0` 服务 L0 会话摘要，`[gen] l0 = false` 时返回 404（能力不暴露）。
+- `/api/l0` 服务 L0 会话摘要，`[gen] l0 = false` 时返回 404（能力不暴露）。
 
 ### 1.8 治理：ACL、project-team、teams、scope-meta
 
@@ -262,7 +261,7 @@
 | `/api/scope-meta/{scope}` | PUT/DELETE | 仅超管 | 档位 UPSERT（天花板校验）/ 回退 internal |
 
 - **project-team**——promote L2 的目标解析表：`PUT` body `{team}` 做 UPSERT 并返回行 DTO；`DELETE` 幂等 204。`PUT` 挂 GitLab 式天花板校验（目标 team 为 private 且 project 档位更开放 → **409**，形状见下）。
-- **teams**——成员名册是授权数据（决定 `team:<name>` 子树的可见主体）：档位缺行时读 `internal`；成员行 `{team, user, role, created_at, modified_at}` 升序；`PUT` body `{role}` 做 UPSERT 并返回行 DTO，首个成员隐式建团；`DELETE` 幂等 204。审计 `team.member_added` / `team.member_role_changed` / `team.member_removed`。
+- **teams**——成员名册是授权数据（决定 `team:<name>` 子树的可见主体）：档位缺行时读 `internal`；成员行 `{team, user, role, created_at, modified_at}` 升序；`PUT` body `{role}` 做 UPSERT 并返回行 DTO；`DELETE` 幂等 204。审计 `team.member_added` / `team.member_role_changed` / `team.member_removed`。
 - **scope-meta**——档位写入面：`PUT` body `{visibility}` 做 UPSERT 并返回 `{scope, visibility}`，天花板校验、违例 409 列明细；`DELETE` 删行 = 回退缺省 `internal`（project 侧视同调档 internal 校验），幂等 204。审计 `scope_meta.visibility_changed`。
 
 **档位天花板 409 形状**——四个天花板写入点共用（`PUT /api/scope-meta/{project:…}` 调档 / `PUT /api/scope-meta/{team:…}` 收紧 / `PUT /api/project-team/{project}` 挂映射 / `DELETE /api/scope-meta/{project:…}` 回退 internal；team 侧 DELETE 豁免——回退 internal 恒不违例）：
@@ -298,19 +297,19 @@ HTTP/1.1 409 Conflict
 
 - 建号/重置时 token 仅返回一次：明文永不写入存储、日志或事件；
 - `PATCH {is_admin}` 翻超管位——把含自己在内的最后超管降级 → 409（单语句条件判定；审计 `user.role_changed`）；最后超管行同理禁删；
-- `GET …/tokens` 列 `[{id, label, created_at}]` 升序——库里本就无 hash 可泄；
-- `DELETE …/tokens/{id}` 单枚吊销，幂等 204，审计 `user.token_revoked`（仅实际删行时落）；
-- `reset-token` **吊销该用户全部 token 并签发一枚新**——多 token 形态下「重置 = 全部吊销」的预期保持成立，且新枚恒永久（reset 不吃任何 TTL）。
+- `GET …/tokens` 升序列出——库里本就无 token hash 可泄；
+- `DELETE …/tokens/{id}`——审计 `user.token_revoked`（仅实际删行时落）；
+- `reset-token` 吊销该用户全部 token 并签发一枚新的**永久** token（reset 不吃任何 TTL）。
 
 **导出**（`GET /api/users/{u}/export?format=jsonl|md`，缺省 jsonl）——数据主体本人的数据（Art.20 可携带权）：
 
 - 内容 = `personal:<u>` scope 的**全 status** 记忆（含 pending/conflict/archived——数据主体有权拿到全部）+ `owner=u` 的 transcripts 全字段（指针消费面所需的 id/machine/session_id 在列）；他人行与共享 scope 完全不混入；
 - **jsonl**（`application/x-ndjson`）：首行 `{"kind":"export.meta", username, generated_at, counts}`，随后每行一条——`{"kind":"memory", …}` / `{"kind":"transcript", …}` 全字段含 content；
 - **md**（`text/markdown; charset=utf-8`）：单流——头部（用户/时间/计数）+ 逐记忆 `memory_md` frontmatter 块 + 逐转录 `transcript_md` 块，**不截断**（导出是全量快照；UI 导出的 24k 截断只作用于浏览面，这是两处唯一的有意差异）；
-- 两种形态都返回 `Content-Disposition: attachment; filename="lingtai-export-<u>.<ext>"`（用户名经白名单折叠，无头注入面）。响应是**原文、不做 redact**（本人导本人/超管导出是授权态，脱敏会破坏用途）；
+- 两种形态都返回 `Content-Disposition: attachment; filename="lingtai-export-<u>.<ext>"`（用户名经白名单折叠，无头注入面）。响应是**原文、不做 redact**（授权态访问，脱敏会破坏用途）；
 - 权限：超管放行；普通用户被服务端强制 `u == 请求者`——他人用户名答 404 且与无行同文案（存在性不泄露）；未认证 401；
 - **用户不存在 404 前置检查仅多用户形态生效**（users 表有行或 LDAP 已配置；bootstrap 超管 "default" 是 users 表外的配置身份，恒过自身前置检查）：信任态按谓词直取——default 部署返回该名下全库，ghost 用户名返回空 bundle 200；
-- `format` 校验走 Query 面 **400** 惯例（非法/显式空串/纯空白值答 400 并附用法指路；purge 的 body 面是 422——两个端点各按自己的规则）。
+- `format` 校验走 Query 面 **400** 惯例（非法/显式空串/纯空白值答 400 并附用法指路；purge 的 body 面是 422）。
 
 **抹除**（`POST /api/users/{u}/purge`，body `{"scope":"memories"|"full"}`）：
 
@@ -319,7 +318,7 @@ HTTP/1.1 409 Conflict
 - **共享资产不删**（`project:*`/`team:*` 记忆与图谱保留——即使源自该用户，晋升后是团队资产）；
 - 幸存行里的个人痕迹匿名化为 `human:purged:<sha256(username)[..8]>`（同人同标识、不可逆、可区分）：events 审计流**永不删除、只匿名化**（actor + 白名单 `user.*` 族 payload 的 username 键——GDPR Art.30 要求保留处理记录；其余 kind 的 payload 不动），幸存共享 scope 版本链的 actor 同款匿名化；
 - 事务末落一条 `user.purged` **tombstone** 事件（actor = 操作超管；payload = scope + counts + `username_purged`，是「抹除发生过」的自证）。**幂等**：对空集重跑 = 全计数 0 + 再落一条 tombstone；
-- 权限 = **仅超管**（不可逆高危，且离职场景本人常失联，故无自毁路径；普通用户即使 body 不合法也先得 403——校验顺序上 403/404 先于 body；无鉴权放行 = 信任态）；
+- 权限 = **仅超管**（不可逆且离职场景本人常失联——无自毁路径；门序 403/404 先于 body，body 不合法也先答 403；无鉴权 = 信任态）；
 - 错误面：`scope` 键存在但值非字符串、未知值、坏 JSON、**整个 body 非对象**（数组/数字/字符串/整 body `null`）→ **422**（破坏性端点不静默重新解释 body）；用户不存在 404 前置检查同导出规则。响应 200 + counts（与 tombstone payload 同源数值）；
 - tantivy 索引在 DB 提交后清理（按 id 删；pg_search 的 BM25 行内联于表行，随 DELETE 自动失效）；索引清理失败仅 warn 不回滚（DB 提交是事实源，索引是可重建缓存——runbook 见 [docs/deployment.md](deployment.zh-CN.md) §6）；
 - purge 与删号相互独立（不动 users/user_tokens 行，「重置」语义；离职终态 = purge + 既有 `DELETE /api/users/{u}`）。分层抹除语义与指针悬空边界见 [docs/architecture.md](architecture.zh-CN.md) §5/§12。
@@ -376,7 +375,7 @@ HTTP/1.1 409 Conflict
   - code 一次性（用后即删）+ 60s TTL；**PKCE S256 强制**（plain 拒绝）；`redirect_uri` 与预注册清单严格匹配（防开放重定向）；
 - `/oauth/token`——form-urlencoded、双 grant：
   - **授权码 + PKCE verifier** 交换 → 200 `{access_token, token_type:"Bearer", expires_in, refresh_token}`——access token 是 JWT（HS256），缺省有效期 60 分钟（`token_ttl_secs`；<60 启动报错），`super` claim 跟随授权者身份级别；
-  - **refresh_token**——授权码响应另带 additive `refresh_token` 键（32 字节随机 hex，持久化在 kv `oauth:refresh:{token}`，固定 30 天 TTL——设计上不加配置键）。refresh 校验存在 + 未过期 + client_id 绑定后**用即旋转**：旧凭证先删再签新对，复用已失效凭证 → 400 `invalid_grant`（防重放）；resource 沿用签发时的取值；
+  - **refresh_token**——授权码响应另带 additive `refresh_token` 键（32 字节随机 hex，持久化在 kv `oauth:refresh:{token}`，固定 30 天 TTL——无配置键）。refresh 校验存在 + 未过期 + client_id 绑定后**用即旋转**：旧凭证先删再签新对，复用已失效凭证 → 400 `invalid_grant`（防重放）；resource 沿用签发时的取值；
   - 错误面 400 `invalid_grant` 等不区分细节（防探测）；well-known 元数据宣告双 grant。
 
 **JWT 通道**——组挂载后，`Authorization: Bearer <JWT>` 与既有凭证通道一样解析为 AuthContext：
@@ -424,16 +423,14 @@ EXISTS (SELECT 1 FROM handoffs h
 工具语义：
 
 - `mem_search(query, type?, scope?)`——`scope` 支持尾星前缀值语法；**无时间参数**（REST 面携带 `since`/`until`/`not_*`/`include_expired`/`explain`）；
-  - 返回是包络 `{hits, graph_hits?}`：`hits` 条目形状与排序不变；
   - `graph_hits` 是实体图谱的独立上下文块——命中实体 1-2 跳关系子图的线性化文本，每条 `src_name → predicate → dst_name` + `source_memory_id` 下钻锚 + `src_status`（溯源记忆当前状态）；
   - 图谱关闭 / scope 无锚 / 实体无匹配时该键缺席。
 - `mem_get(id)`——携带 additive `sources_readable` 键：存在可下钻指针（`lt:t:` 或记忆指针族 `lt:e:`/`lt:promote:`/`lt:generalize:`/`lt:edit:`/`lt:deprecate:` 任一）时为 true。
-- `mem_add`——恒 pending（与 REST save 同一写入治理政策）。
-- `mem_capture(kind, payload?)`——经 core 门面单点归档会话流；非超管会话下 owner 强制为会话主体。
+- `mem_capture(kind, payload?)`——非超管会话下 owner 强制为会话主体（见下方钳制段）。
 - `mem_source(id)`——聚合回溯：`lt:t:` 指针的 T0 原文 + 记忆指针族五前缀按 id 回表——status ∈ exact / changed（+note）/ missing；未命中 → null。purged 指针解析为 `status=purged` 并附说明 note（§1.4）。
-- `mem_edit(id, body?/title?/tags?/confidence?)`——门禁编辑提案：至少一项内容字段，未传字段继承目标现值；返回创建的提案行（status=pending、`sources` 携 `lt:edit:<目标id>`）；人工经 status 面批准前，目标行不被修改。
+- `mem_edit(id, body?/title?/tags?/confidence?)`——门禁编辑提案：至少一项内容字段，未传字段继承目标现值；返回创建的提案行（status=pending、`sources` 携 `lt:edit:<目标id>`）。
 - `mem_deprecate(id, reason)`——门禁弃用提案：`reason` 必填，即评审人读到的提案文本；批准后目标置 conflict（退出检索但可溯源）；提案行经 `lt:deprecate:<目标id>` 回链目标。
-- `mem_feedback(memory_id, signal, query?)`——检索反馈信号：`signal` 二元 `"adopted"`（用到/采信）/ `"rejected"`（无用/有误）；`query` 尽量携带原查询（供检索质量分析）。与 `POST /api/feedback` 走同一 additive 路径落 `memory.feedback` 事件行；direct 形态下对 personal 目标带 owner 自查门。返回 `"ok"`——mem_capture 同款极简回执。
+- `mem_feedback(memory_id, signal, query?)`——检索反馈信号：`signal` 二元 `"adopted"`（用到/采信）/ `"rejected"`（无用/有误）；`query` 尽量携带原查询（供检索质量分析）。与 `POST /api/feedback` 同一 additive 路径（§1.3）；direct 形态下对 personal 目标带 owner 自查门。返回 `"ok"`——mem_capture 同款极简回执。
 
 **双传输**：stdio（`lingtai local` → 进程内直调 core）与 http（REST 后端 → 被 REST 全部治理语义覆盖）是同一工具面的两种传输形态；指针解析原语单点在 core `tpointer`。local 网关形态的工具层无身份（治理由 REST ACL 承担）。
 
@@ -519,9 +516,9 @@ POST 动作路由（17）：`edit` / `status` / `rollback`（逐记忆）、`acl
 
 `--type` 取值五件：`episodic | semantic | procedural | feedback | user`。`config` 三个子命令见上表行。客户端配置在 `~/.lingtai/config.toml`（`[client]` 七键：server_url/gateway_bind/auth_token/memory_dir/shared_cache_dir/watch_scope/default_user——键表见 [docs/configuration.md](configuration.zh-CN.md)）。
 
-**`lingtai export`**——直连数据目录导出（仅 sqlite——PG 形态的逃生舱是 pg_dump）。`--with-transcripts` 追加 T0 原文。`--owner <u>` 过滤为该用户的 `personal:<u>` 全 status 记忆 + owner=u transcripts——与 REST 导出端点同款投影 DAO，是 `GET /api/users/{u}/export` 的本地等价面。
+**`lingtai export`**——`--with-transcripts` 追加 T0 原文；`--owner <u>` 过滤为该用户的 `personal:<u>` 全 status 记忆 + owner=u transcripts——与 REST 导出端点同款投影 DAO，是 `GET /api/users/{u}/export` 的本地等价面。
 
-**`lingtai gen`**——五 target；`--out` 覆盖各 target 缺省输出路径（agents-md `./AGENTS.md` / claude-md `./CLAUDE.md` / cursor-rules `./.cursor/rules/` / skill-md `./.claude/skills` / finetune-data `./finetune-data.jsonl`）；`--project` / `--machine` / `--agent` 是注入路由键：
+**`lingtai gen`**——各 target 缺省 `--out` 路径：agents-md `./AGENTS.md` / claude-md `./CLAUDE.md` / cursor-rules `./.cursor/rules/` / skill-md `./.claude/skills` / finetune-data `./finetune-data.jsonl`；target 专属语义：
 
 - **claude-md** 渲染与 agents-md 逐字节同构，但写入采用 **marker 段合并**语义——gen 在 `CLAUDE.md` 中只收敛恰好一个 `<!-- lingtai:memories -->` 段（Claude Code 原生加载），段外用户手写内容原样保留；agents-md 保持整文件覆写。target 语义见 [docs/architecture.md](architecture.zh-CN.md)；
 - **finetune-data**——active 记忆 → LLM 生成查询（`--per-memory` 缺省 2）+ 检索取 hard negatives（`--negatives` 缺省 7；`--limit` 限记忆数），FlagEmbedding JSONL；LLM 配置经 `LINGTAI_FINETUNE_CHAT_TOML`（一个 `[llm.chat]` 段）——训练与验收回环见 [docs/recipes/finetune-bge-m3.md](recipes/finetune-bge-m3.md)；
@@ -541,7 +538,7 @@ POST 动作路由（17）：`edit` / `status` / `rollback`（逐记忆）、`acl
 - `--scope` / `--type`（批级覆盖，连各格式解析值一并覆盖；type 缺省 `semantic`）；
 - `--dry-run`（只解析 + 报告，零网络）；`--limit N`（至多导入条数，防误指大目录）。
 
-落库语义——逐条经 `POST /api/memories/upsert-by-source` **直 active** 入库（watch 同族的机器 source 语义，confidence 0.6），source 键 `import:<fmt>:<rel>#<n>`：
+落库语义——逐条**直 active** 入库（watch 同族的机器 source 语义，confidence 0.6），source 键 `import:<fmt>:<rel>#<n>`：
 
 - 键每条唯一：`#<n>` 是文件内拆条序号（整文件条 `#0`）；`rel` 是相对 `--path` 根的路径、分隔符统一 `/`。幂等以「同根重跑」为前提：body 全同的重跑逐条计 `unchanged`、零请求发出；
 - title/body/tags 过十条凭据 Redactor（他牌文件可能夹带 secret）；
@@ -554,7 +551,7 @@ POST 动作路由（17）：`edit` / `status` / `rollback`（逐记忆）、`acl
 - stdout 确认行只打 username/label/token 尾 4 位（绝不打完整 token）；
 - 任一失败（401/403/404/503/网络错）退出码 1，既有 token 不动。
 
-**`lingtai install <TARGET>`**——一键接线：stdio `lingtai local`、写入二进制绝对路径，凭证收敛于 `~/.lingtai/config.toml`；不读客户端配置（纯接线动作）；幂等。target：
+**`lingtai install <TARGET>`**——stdio `lingtai local`、写入二进制绝对路径，凭证收敛于 `~/.lingtai/config.toml`；不读客户端配置（纯接线动作）。target：
 
 - `claude-code`——MCP 注册 `~/.claude.json` + hooks 三脚本 `~/.lingtai/hooks/` + hooks 配置 `~/.claude/settings.json` + 记忆规范 `~/.claude/CLAUDE.md` marker 段；
 - `codex`——`~/.codex/config.toml` 的 `[mcp_servers.lingtai]`；
