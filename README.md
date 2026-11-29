@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 > Clarity of mind, order of memory.
 
-**What this is**: a self-hosted memory hub service for AI agents (Rust workspace). It consolidates an agent's long-term memories and raw session transcripts (the ledger) into one pluggable storage backend — **SQLite by default**, zero-config on a single machine; team deployments switch to the PostgreSQL trio (fact tables + pgvector vectors + pg_search BM25) — and serves them over MCP / REST to clients such as Claude Code, Codex, and Cursor. A session injects only a ≤200-line memory index up front; the agent deep-reads details on demand.
+**What this is**: a self-hosted memory hub service for AI agents (Rust workspace). Long-term memories and raw session transcripts consolidate into one pluggable storage backend as the single source of truth — SQLite by default, zero-config on a single machine; team deployments switch to the PostgreSQL trio (fact tables + pgvector vectors + pg_search BM25). Clients such as Claude Code, Codex, and Cursor read and write through MCP / REST. A session injects only a ≤200-line memory index up front; the agent deep-reads details on demand.
 
 **Who it's for**: anyone who wants their coding agents to remember across sessions — solo on one machine with SQLite, or as a team on PostgreSQL with LDAP login. If you are new here, read this page top to bottom, then follow the documentation map at the bottom into the section that answers your next question.
 

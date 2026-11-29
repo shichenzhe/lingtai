@@ -4,7 +4,7 @@
 
 > 灵台清明，万念有序。
 
-**这是什么**：自托管的 Agent 记忆中枢服务（Rust workspace）。把 agent 的长期记忆与会话原始底账（transcripts）沉淀进同一个可插拔存储后端——**缺省 SQLite** 单机零配置，团队部署切 PostgreSQL 三件套（事实表 + pgvector 向量 + pg_search BM25）——再经 MCP / REST 统一供 Claude Code、Codex、Cursor 等客户端检索写入。会话只预先注入 ≤200 行记忆索引，细节由 Agent 按需深读。
+**这是什么**：自托管的 Agent 记忆中枢服务（Rust workspace）。长期记忆与会话原始底账（transcripts）沉淀进同一个可插拔存储后端，作为唯一事实源。缺省 SQLite——单机零配置；团队部署切 PostgreSQL 三件套（事实表 + pgvector 向量 + pg_search BM25）。客户端（Claude Code、Codex、Cursor 等）经 MCP / REST 统一检索与写入。会话只预先注入 ≤200 行记忆索引，细节由 Agent 按需深读。
 
 **给谁看**：想让编码 agent 跨会话记住事情的人——单机 SQLite 自用，或团队 PostgreSQL + LDAP 登录。初次关注本项目：把本页从头读到尾，再按底部文档地图进入能回答你下一个问题的板块。
 
