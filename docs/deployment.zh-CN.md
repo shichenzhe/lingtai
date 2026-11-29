@@ -30,7 +30,7 @@ install.sh 本地测试法：`python3 -m http.server` 起目录服务模拟 rele
 
 ## 1. 形态速览
 
-![部署三形态](images/deployment-topologies.svg)
+![部署三形态](images/deployment-topologies.zh-CN.svg)
 
 | | A——单机 | B——团队服务器 | C——集群 | D——远程 MCP |
 |---|---|---|---|---|

@@ -6,7 +6,7 @@
 
 **一句话主张。** 灵台是一本人人可审计的唯一底账，其余一切——检索、离线提炼、客户端适配、人工治理——都是叠加在这本底账之上的视图：存储是唯一事实源、`lingtai-serve` 是唯一写入点，全部能力遵循四条常设规则——唯一事实源、双后端等价、零漂移降级、治理门（§1）。
 
-![五层架构](images/architecture-layers.svg)
+![五层架构](images/architecture-layers.zh-CN.svg)
 
 **给谁看。**
 
@@ -175,7 +175,7 @@ serve 缺省端口 **8420**；local 网关 **8421**。watch 的 `interval_secs` 
 | 18 | `webhooks` | 事件外发订阅（v19） |
 | 19 | `conflicts` | 矛盾裁决队列（v22） |
 
-![数据模型 ER 骨架](images/data-model.svg)
+![数据模型 ER 骨架](images/data-model.zh-CN.svg)
 
 ```sql
 memories (
@@ -414,7 +414,7 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 
 ### 3.3 记忆生命周期与状态机
 
-![记忆生命周期与状态机](images/memory-lifecycle.svg)
+![记忆生命周期与状态机](images/memory-lifecycle.zh-CN.svg)
 
 状态机一句话：新建写入落 **pending**，经人工批准达 active（被门的 upsert-by-source 分支除外——§5）；dream 产出直接 active；自 active 起，decay 硬提议（180 天未访问且 confidence<0.2）与 audit 不可验证兜底把条目推入 **conflict** 待人裁，merge/upgrade 对账归档被取代的原件，人工归档是终点——每次翻转都留版本链快照，任意历史状态可回滚到达。
 
@@ -436,7 +436,7 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 
 访问控制两半：**你是谁**（认证——五种逐级形态，§4.1–§4.5）与**你能看什么**（scope 命名空间、行级过滤谓词、ACL/档位管理面——§4.6–§4.8）。四种登录形态逐级叠加；OAuth 授权层骑在其上、签发第五凭证通道。每一步升级都是可选的——前一世界的行为逐字节保持。下图承载门链：请求进来到凭证通道、再到 `/mcp` 工具层钳制：
 
-![认证与身份门链](images/identity-gate.svg)
+![认证与身份门链](images/identity-gate.zh-CN.svg)
 
 ### 4.1 五认证形态与凭证通道
 
@@ -596,7 +596,7 @@ OAuth **不是第五登录形态**——是叠在既有形态之上的授权层�
 
 三条入口路径决定一切如何生效，由下图承载：**人/agent 面恒落 pending**（REST save、MCP `mem_add`——达 active 唯经人工批准）；**dream 管道自动批准直 active**（§7.3）；**agent 改既有记忆走提案门**（§8.2——人批准前目标行零改动）。三条路之下的安全网是可回滚的版本链 + 可回放的 events 审计。
 
-![写入三径与落点](images/write-paths.svg)
+![写入三径与落点](images/write-paths.zh-CN.svg)
 
 ### 5.1 写入面全景（谁能写、落什么状态）
 
@@ -631,7 +631,7 @@ require_approval = ["team:*"]   # scope 前缀列表；缺省空 = 现状直通�
 
 读有一个核心管线加两个派生消费面：§6.1 走混合管线，§6.2 给参数缺省与校准结论，§6.3 是时间过滤；§6.4（L0 滚动摘要）与 §6.5（gen 生成物）是 Agent 客户端真正消费的读面。
 
-![混合检索管线](images/retrieval-pipeline.svg)
+![混合检索管线](images/retrieval-pipeline.zh-CN.svg)
 
 ### 6.1 流水线（`Lingtai::hybrid_search`）
 
@@ -757,7 +757,7 @@ CLI gen 经 REST 拉取生成——一次沉淀多端分发：agents-md 供通�
 
 dream（`lingtai-dream`）把原始会话离线加工成分层记忆：十条 pass 顺序执行，产出全部自动批准，安全网是可回滚的版本链与可回放的 events 审计。§7.1 讲调度与轮身份，§7.2 讲 LLM 路由，§7.3 讲批准政策，§7.4 逐条讲 pass，§7.5–§7.7 是实体图谱价值、实证读数与 stats/关停开关；§7.8 收生命周期边界——transcripts 保留、记忆 TTL 与不可信隔离。
 
-![dream 十级 pass 流程](images/dream-passes.svg)
+![dream 十级 pass 流程](images/dream-passes.zh-CN.svg)
 
 ### 7.1 调度与轮身份
 
@@ -965,7 +965,7 @@ devqa 数据集（218 条查询；实体库 2978 实体 / 2695 关系）两臂 Q
 
 治理叠在写入路径之上：append-only events 审计与反馈信号（§8.1）、两条人工裁决流——矛盾裁决与 agent 提案门（§8.2，由下图承载）、per-user 导出/抹除生命周期（§8.3）。
 
-![治理流：矛盾裁决与提案门](images/governance-flows.svg)
+![治理流：矛盾裁决与提案门](images/governance-flows.zh-CN.svg)
 
 ### 8.1 审计与反馈信号
 
@@ -1017,7 +1017,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 两种 serve 形态加每机网关与同步（模式与端口见 §2.3；完整矩阵含置备、runbook 与图引擎轴见 [docs/deployment.zh-CN.md](deployment.zh-CN.md)）：单机 `lingtai serve` 缺省 SQLite；团队 serve 走 PostgreSQL 三件套（事实表 + pgvector + pg_search BM25）与集群角色——无状态 `role=api` 副本 ×N + 持锁单 `worker`（一库一调度器持有者）；`lingtai local` 每机 MCP 网关；`lingtai watch` 双机对账同步。
 
-![部署形态](images/deployment-topologies.svg)
+![部署形态](images/deployment-topologies.zh-CN.svg)
 
 ### 9.2 备份
 
