@@ -145,11 +145,23 @@ The r@20 retrieval ceiling reproduces across three independent corpora:
 
 The bge-m3 gold-not-in-top-100 ceiling disclosed in §2.2 is dataset-independent and systemic; the cross-system comparison caveats (§2.2) still stand.
 
+**QA context-window curve** (LoCoMo, same corpus/seeds/judge, bge-m3 hybrid; context window = hits fed to the generator):
+
+| Context window | QA (strict 0/1) | Prompt tokens/query | Note |
+|---|---|---|---|
+| top-5 (default) | 0.4225 | ~330 | `QA_CONTEXT_TOP` = 5 |
+| top-20 | 0.5405 | ~1105 | capped by search limit = max k |
+| top-200 (`hybrid_recall` = 240) | **0.6199** | ~10442 | the Mem0-benchmark window form |
+
+A wide context window is a **positive** QA gain — the generator exploits evidence beyond rank 5. Two distinct windows must not be conflated: the **fusion window** (`hybrid_recall`) widens the candidate pool and hurts ranking (R@5/MRR drop; weak consensus crowds out strong hits — the archived negative holds), while the **context window** only feeds more already-retrieved hits to the generator. Deep-recall shape under the wide fusion window: R@100 0.8619 / R@200 0.9103 (vs R@20 0.6871) — the r@20 ≈ 0.717 ceiling is a `hybrid_recall` = 30 construction limit, **not** an embedding-model limit. Architecture implication: keep the ranking window tight, read wide at the consumption face (the search API takes any limit).
+
+**Qwen-family arms on the English benchmark (both negative)**: Qwen3-Embedding-0.6B-8bit with the official `Instruct: … Query: ` prefix and dims=1024 — R@5/R@20/MRR/QA 0.5082/0.7029/0.4127/0.4094 (bge-m3 leads by 1.1–1.6pp); Qwen3-Reranker-0.6B-mxfp8 (bge-m3 embedding unchanged) — R@5/MRR/QA 0.6648/0.5703/0.5096 (bge-reranker-v2-m3 leads MRR by 7.1pp). The bge family stays on both languages; the Qwen 0.6B tier loses on the English public benchmarks too.
+
 ### 2.2 Comparability and ceiling caveats
 
 - **Judge-methodology declaration (cross-system numbers are not directly comparable)**: LingTai's QA judge is strictly 0/1 (self-evidenced by the report's `qa_judge.judge_form: "strict_0_1"` key); Mem0's memory-benchmarks count a numeric score ≥0.5 as correct — the two methodologies' numbers **must not be compared directly**.
-- **QA context window**: LingTai top-5 vs Mem0 top-200 — window widening was measured as a negative gain in this repository's own experiments (weak consensus crowds out strong hits); the window difference is a measured ruling, not a defect.
-- **Ceiling disclosure (honest)**: under bge-m3, r@20 ≈ 0.716 is the hard retrieval-face ceiling — gold items do not make the top-100 on either road (see the "stronger embedding model" long-term candidate in architecture.md §10). Public-benchmark answer accuracy is capped by it; the embedding-selection readings below are the direct probe of what could lift it.
+- **QA context window**: default top-5 here vs Mem0's benchmark `search(top_k=200)` (per mem0_client.py source). The same-window comparison arm exists: top-200 reads QA 0.6199 on LoCoMo under the strict 0/1 judge (§2.1 window-curve table) — the window difference is now a measured column, not an untested excuse.
+- **Ceiling disclosure (honest, revised)**: r@20 ≈ 0.716–0.719 across three corpora is the `hybrid_recall` = 30 construction limit — gold misses the top-100 **on each single road**, but the wide fusion window (240) recalls it (R@200 0.9103) at the cost of ranking. The remaining embedding-limited share is what R@200 does not cover; "stronger embedding model" stays a long-term candidate (architecture.md §10), now aimed at the deep tail rather than the r@20 plateau.
 
 ### 2.3 Embedding-model selection — bge-m3 stays (two-round final)
 
