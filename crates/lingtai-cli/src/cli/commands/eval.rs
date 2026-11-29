@@ -1596,7 +1596,9 @@ async fn eval_body_sow(
     let pipe: Option<PipelineSeed> = match sow {
         SowMode::Pipeline => {
             if adopt > 0 {
-                eprintln!("{}", adopt_skip_note(adopt));
+                // fix-1 Minor-2：pipeline 语境专用文案（fresh run 无效——
+                // 非复用库路的数据时序问题，是播种形态不兼容）
+                eprintln!("{}", adopt_pipeline_note(adopt));
             }
             if data_dir.is_some() {
                 eprintln!(
@@ -2245,6 +2247,14 @@ fn adopt_skip_note(adopt: u32) -> String {
     format!("note: --adopt {adopt} skipped on prebuilt store (adoption needs fresh run)")
 }
 
+/// `--sow pipeline` 跳过 --adopt 的 stderr 提示（M91 T7 fix-1 Minor-2）：
+/// 与复用库路不同因——adopt 是 memory 播种的 gold GET 访问历史注入面，
+/// 段播种无 pending/gold-id 语义，**换 fresh run 同样无效**（复用库路的
+/// "needs fresh run" 文案在本语境误导）；纯函数化供测试锁。
+fn adopt_pipeline_note(adopt: u32) -> String {
+    format!("note: --adopt {adopt} skipped on --sow pipeline (adoption is memory-sow only)")
+}
+
 /// 单轮 warmup 读数：ids 均匀 [`WARMUP_SAMPLES`] 样本，逐个
 /// `GET /api/graph?seed=<id>&hops=1&scope=<槽位>`（M23 端点；scope 与样本
 /// 播种槽位对齐——播种 scope = `SCOPES[idx % 4]`，缺省无参查询会回退
@@ -2566,8 +2576,13 @@ async fn post_transcript_segment(
 }
 
 /// `GET /api/stats` 的 dream.encode 段扫描数（`transcripts_scanned`——
-/// encode 逐窗累计的本人段处理数；dream 五键恒在，encode 从未跑过 →
-/// payload null → 0）。失败/无键 → None（warmup 尽力而为读数）。
+/// encode 逐窗累计的本人段处理数）。**三态语义（fix-1）**：payload null /
+/// 缺键 / 非数值（encode 从未跑过——首次非空 pass 前恒 null：零扫 pass
+/// 不落事件，见 encode.rs 的 transcripts_scanned>0 门）→ `Some(0)`
+///（这是 warmup 该桥接的**初态**，不是读数失败——null 经 `as_u64()` 落
+/// None 会被 warmup 的 `.context()?` 炸成硬错误，T 臂首轮询必炸）；读数
+/// 面真失败（连接错 / 非 2xx / 解码错）→ None（warmup 硬中断——对刚起
+/// serve 的健康检查，[`warmup_converge`] 同口径）。
 async fn dream_encode_scanned(backend: &RestBackend) -> Option<u64> {
     let url = backend.base.join("/api/stats").ok()?;
     let resp = reqwest::get(url).await.ok()?;
@@ -2575,7 +2590,11 @@ async fn dream_encode_scanned(backend: &RestBackend) -> Option<u64> {
         return None;
     }
     let v: serde_json::Value = resp.json().await.ok()?;
-    v["dream"]["encode"]["transcripts_scanned"].as_u64()
+    Some(
+        v["dream"]["encode"]["transcripts_scanned"]
+            .as_u64()
+            .unwrap_or(0),
+    )
 }
 
 /// D/H 臂 encode 收敛等待（M91 T7，`--warmup-secs`）：轮询
@@ -6584,6 +6603,12 @@ mod tests {
             pipeline_hits_line(12, 30),
             "pipeline: transcript channel 12 hits over 30 queries"
         );
+        // fix-1 Minor-2：pipeline 语境的 adopt 跳过文案（fresh run 无效——
+        // 播种形态不兼容，非复用库路的数据时序问题）
+        assert_eq!(
+            adopt_pipeline_note(2),
+            "note: --adopt 2 skipped on --sow pipeline (adoption is memory-sow only)"
+        );
         // qa_context_transcripts：top 截取 + --- 拼接
         let mk_thit = |s: &str| TranscriptHitDto {
             id: format!("01J{s}"),
@@ -6738,6 +6763,101 @@ mod tests {
             // 零 POST（守卫先于播种拦截）
             let reqs = server.received_requests().await.unwrap();
             assert_eq!(count_requests(&reqs, "POST", "/api/transcripts"), 0);
+        });
+    }
+
+    /// M91 T7 fix-1（Important-1）：`warmup_encode_converge` 本体——
+    /// ①**null 初态不中断**（首次非空 encode pass 前 `dream.encode`
+    /// payload 恒 null：零扫 pass 不落事件；旧实现 null 经 `as_u64()` 落
+    /// None → `.context()?` 硬错误，T 臂 `--warmup-secs>0` 首轮询必炸）
+    /// ②null → 0 读数且 0 不算稳定（encode 未开始 ≠ 已稳定）；③非零读数
+    /// 两间隔持平 → converged 通过。状态 mock：前 2 轮 null、其后恒 7 →
+    /// 读数序列 0,0,7,7,7 → 第 5 轮收敛（r3 首见 7、r4/r5 持平两间隔）。
+    #[test]
+    fn warmup_encode_converge_null_then_converges() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let server = MockServer::start().await;
+            let counter = Arc::new(AtomicUsize::new(0));
+            Mock::given(method("GET"))
+                .and(path("/api/stats"))
+                .respond_with(move |_: &MockRequest| {
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    let encode = if n < 2 {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::json!({ "transcripts_scanned": 7 })
+                    };
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "vectors": 0,
+                        "memories": { "total": 0 },
+                        "transcripts": 5,
+                        "dream": { "encode": encode }
+                    }))
+                })
+                .mount(&server)
+                .await;
+            // null 首轮询不炸（旧实现此处即 Err）+ 序列推进到收敛
+            warmup_encode_converge(&mock_backend(&server), 30)
+                .await
+                .expect("null 初态 → 0 读数继续，非零两间隔持平收敛");
+            let reqs = server.received_requests().await.unwrap();
+            assert_eq!(
+                count_requests(&reqs, "GET", "/api/stats"),
+                5,
+                "读数序列 0,0,7,7,7：r1/r2 null（0 不算稳定）、r3 首见 7、r4/r5 持平收敛"
+            );
+        });
+    }
+
+    /// M91 T7 fix-1 ③：timeout 后继续（budget 0 → 首轮询即越界返回 Ok，
+    /// 读数面单请求；两态都继续评测——等待是收敛性优化不是正确性前提）。
+    /// null payload 全程（T 臂形态：encode 永不启动）。
+    #[test]
+    fn warmup_encode_converge_null_timeout_continues() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/api/stats"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "vectors": 0,
+                    "memories": { "total": 0 },
+                    "transcripts": 5,
+                    "dream": { "encode": null }
+                })))
+                .mount(&server)
+                .await;
+            warmup_encode_converge(&mock_backend(&server), 0)
+                .await
+                .expect("timeout 是继续语义（非错误）——null 读数 0");
+            let reqs = server.received_requests().await.unwrap();
+            assert_eq!(count_requests(&reqs, "GET", "/api/stats"), 1);
+        });
+    }
+
+    /// M91 T7 fix-1：`dream_encode_scanned` 读数面真失败（非 2xx）仍硬
+    /// 中断（健康检查口径不因 null 修复放宽）——null 修复只收编「初态」
+    /// 一态，HTTP 失败仍 Err 上抛。
+    #[test]
+    fn warmup_encode_converge_http_failure_still_hard_fails() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/api/stats"))
+                .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+                .mount(&server)
+                .await;
+            let err = warmup_encode_converge(&mock_backend(&server), 30)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("dream.encode"), "{err}");
         });
     }
 
