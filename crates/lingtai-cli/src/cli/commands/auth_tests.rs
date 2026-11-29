@@ -94,7 +94,7 @@ fn all_client_commands_pass_with_token_config() {
         Some(&with_tok),
     )
     .unwrap();
-    index::execute(Some("personal:e2e".into()), 10, Some(&with_tok)).unwrap();
+    index::execute(Some("personal:e2e".into()), 10, false, Some(&with_tok)).unwrap();
 
     // get：经同链 backend 取一条命中 id（save 已入库）
     let be = memories::backend(Some(&with_tok)).unwrap();
@@ -152,7 +152,7 @@ fn all_client_commands_rejected_401_without_token() {
     let e = memories::get::execute("01ANYTHING".into(), Some(&no_tok)).unwrap_err();
     assert!(e.to_string().contains("401"), "get: {e}");
 
-    let e = index::execute(None, 10, Some(&no_tok)).unwrap_err();
+    let e = index::execute(None, 10, false, Some(&no_tok)).unwrap_err();
     assert!(e.to_string().contains("401"), "index: {e}");
 
     let e = r#gen::execute(

@@ -101,10 +101,13 @@ lingtai/
 │   │                    #   lk:o: ent:o: pv: gv: lt:e: lt:profile: lt:promote:
 │   │                    #   lt:generalize: - the pointer and watermark keys)
 │   ├── lingtai-mcp      # MCP dual transport: DirectBackend (stdio) / RestBackend (http);
-│   │                    #   the eight tools mem_search/mem_get/mem_add/mem_capture/
+│   │                    #   the ten tools mem_search/mem_get/mem_add/mem_capture/
 │   │                    #   mem_source/mem_edit/mem_deprecate/mem_feedback
 │   │                    #   (mem_edit/mem_deprecate go through the gated proposal form;
 │   │                    #   mem_feedback carries retrieval feedback signals)
+│   │                    #   + skill_list/skill_read (M92: in-store skill channel — active
+│   │                    #   procedural memories projected as SKILL.md, byte-identical to
+│   │                    #   gen skill-md output, renderer single-sourced here)
 │   │                    #   + tool-layer identity clamping (MemIdentity / resolve_scope /
 │   │                    #   row-level gate)
 │   ├── lingtai-serve    # axum: REST + /mcp streamable-http + zero-JS UI + auth + backup

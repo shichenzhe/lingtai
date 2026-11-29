@@ -285,6 +285,31 @@ impl MemoryBackend for DirectBackend {
         Ok(m.as_ref().map(to_dto))
     }
 
+    /// M92：与 serve REST 列表端点同口径（`list_memories_ranged` 全参
+    /// 形态，view/range 恒 None——direct 面可见性由工具层 M76 钳制承担，
+    /// 与 mem_search 自由路径一致）；exclude_expired=true：skill 语义 =
+    /// 可用能力，TTL 过期即不可用（与目录面缺省隐身互为镜像）。
+    async fn list_skills(&self, scope: Option<&str>, limit: u32) -> Result<Vec<MemoryDto>> {
+        let scope_list: Option<Vec<String>> = scope.map(|s| vec![s.to_string()]);
+        let mems = self
+            .lt
+            .store
+            .list_memories_ranged(
+                Some(&[MemoryType::Procedural]),
+                Some(&MemoryStatus::Active),
+                scope_list.as_deref(),
+                None,
+                None,
+                None,
+                None,
+                true,
+                limit,
+                0,
+            )
+            .await?;
+        Ok(mems.iter().map(to_dto).collect())
+    }
+
     async fn add(&self, req: AddMemoryRequest) -> Result<MemoryDto> {
         // M85（R-M85-3，快审 F4）：expires_at 归一收口在 Lingtai::add
         // 单点（core 层——direct/rest/dream/未来 import 全调用方统一

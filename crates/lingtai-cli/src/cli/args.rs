@@ -89,6 +89,11 @@ pub enum Command {
         /// 至多行数
         #[arg(long, default_value_t = 200)]
         max_lines: usize,
+        /// M92：skill 目录面——active procedural 记忆的
+        /// `lingtai-<id>：description` 行目录（hooks 会话注入用；与
+        /// skill_list 工具同源）。缺省 false = 记忆索引视图（零漂移）。
+        #[arg(long, default_value_t = false)]
+        skills: bool,
     },
     /// 直连数据目录导出 Markdown（不走 REST）
     Export {
@@ -595,6 +600,26 @@ mod tests {
             Cli::try_parse_from(["lingtai", "gen", "--target", "bogus"]).is_err(),
             "未知 target 取值应拒绝"
         );
+    }
+
+    #[test]
+    fn index_skills_flag_parses() {
+        // M92：index --skills（bool 旗标是对外契约）——构造 argv → parse → 断言
+        let cli = Cli::try_parse_from(["lingtai", "index", "--skills", "--scope", "personal:hjx"])
+            .unwrap();
+        match cli.command {
+            Command::Index { skills, scope, .. } => {
+                assert!(skills, "--skills 须解析为 true");
+                assert_eq!(scope.as_deref(), Some("personal:hjx"));
+            }
+            other => panic!("应解析为 Index，实际 {other:?}"),
+        }
+        // 缺省 false（零漂移）
+        let cli = Cli::try_parse_from(["lingtai", "index"]).unwrap();
+        match cli.command {
+            Command::Index { skills, .. } => assert!(!skills, "缺省不带 --skills = false"),
+            other => panic!("应解析为 Index，实际 {other:?}"),
+        }
     }
 
     #[test]

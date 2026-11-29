@@ -406,7 +406,7 @@ EXISTS (SELECT 1 FROM handoffs h
 - **Scenario coverage**: cross-user relay (unicast authorization + complete revoke access); same person across machines / same machine across agents (no cross-person authorization, owner==me always allowed — the feature converges to **starting-point snapshot + targeted injection**, with machine/agent as the injection routing keys); cross-database/cross-server not applicable (entities live inside one database).
 - **Shadow-ledger defense**: handoffs have no version chain, no retrieval surface, and never enter dream/retrieval/export — preventing evolution into a second memory store. v1 is REST-only (no MCP tools, no UI pages — options kept in reserve).
 
-## 3. MCP tools (8, wire frozen — additive keys are the explicitly authorized extension surface; recorded exceptions in [docs/frozen-contracts.md](frozen-contracts.md))
+## 3. MCP tools (10, wire frozen — new tools and additive keys are the explicitly authorized extension surface; recorded exceptions in [docs/frozen-contracts.md](frozen-contracts.md))
 
 | Tool | Signature | One-liner |
 |---|---|---|
@@ -418,6 +418,8 @@ EXISTS (SELECT 1 FROM handoffs h
 | `mem_edit` | `(id, body?, title?, tags?, confidence?)` | gated edit proposal (target untouched until approved) |
 | `mem_deprecate` | `(id, reason)` | gated deprecation proposal |
 | `mem_feedback` | `(memory_id, signal, query?)` | retrieval-feedback signal |
+| `skill_list` | `(limit?, scope?)` | skill catalog projected from active procedural memories |
+| `skill_read` | `(name)` | read a skill's SKILL.md — byte-identical to `gen --target skill-md` output |
 
 Tool semantics:
 
@@ -429,6 +431,8 @@ Tool semantics:
 - `mem_source(id)` — aggregated traceback: the `lt:t:` pointer to the T0 raw transcript + the memory pointer family's five prefixes resolved back by id — status ∈ exact / changed (+note) / missing; no hit → null. A purged pointer resolves to `status=purged` with an explanatory note (§1.4).
 - `mem_edit(id, body?/title?/tags?/confidence?)` — gated edit proposal: at least one content field required, omitted fields keep the target's current values; returns the created proposal row (status=pending, `sources` carrying `lt:edit:<target id>`).
 - `mem_deprecate(id, reason)` — gated deprecation proposal: `reason` required — it becomes the proposal text a human reads; on approval the target moves to conflict (excluded from search but traceable); the proposal row links back via `lt:deprecate:<target id>`.
+- `skill_list(limit?, scope?)` — the M92 in-store skill channel's catalog face: active procedural memories projected as skills (the same content source `lingtai gen --target skill-md` writes — edits take effect immediately, no re-run). Returns the envelope `{skills: [{name (lingtai-<id>), description, title, scope, modified_at}]}`; name+description are the agentskills.io routing pair. `limit` defaults to 50, clamped to [1,200] (the gen LIST_LIMIT contract); the scope clamp follows mem_search (non-super-admin forced to own personal scope).
+- `skill_read(name)` — the same channel's read face: accepts `lingtai-<id>` (as returned by skill_list) or the bare memory id; returns `{name, description, content}` with `content` byte-identical to the gen-written SKILL.md (renderer single-sourced in lingtai-mcp). null when the id is not an active procedural memory (pending/archived/conflict, TTL-expired, or unknown — not distinguishable, no existence leak); a cross-owner row under a non-super-admin session → `invalid_params`.
 - `mem_feedback(memory_id, signal, query?)` — retrieval-feedback signal: `signal` binary `"adopted"` (used/trusted) / `"rejected"` (useless or wrong); `query` carries the original query whenever available (it powers retrieval-quality analytics). Same additive landing path as `POST /api/feedback` (§1.3); the direct face is owner-gated on personal targets. Returns `"ok"` — the mem_capture-style minimal reply.
 
 **Transports**: stdio (`lingtai local` → in-process direct call into core) and http (REST backend → covered by all REST governance semantics) are dual transports over the same tool surface; the pointer-resolution primitive is single-sourced in core `tpointer`. The local-gateway form carries no tool-layer identity (governance borne by the REST ACL).
@@ -437,7 +441,7 @@ Tool semantics:
 
 - `mem_search` / `mem_add` go through the `resolve_scope` single point: an absent scope is filled with `personal:<sub>`; an explicitly out-of-bounds scope → tool error `invalid_params` with the "identity clamp" message — never silently rewritten; a trailing-star `personal:<sub>*` is query-face syntax only, the storage face rejects literal stars;
 - `mem_capture` owner is forced to the session subject (overriding the configured owner; a foreign owner field in the payload stays naturally ignored);
-- `mem_get` / `mem_source` / `mem_edit` / `mem_deprecate` / `mem_feedback` sit behind a row-level gate — a target/holding row outside the user's own library → the same `invalid_params`;
+- `mem_get` / `mem_source` / `mem_edit` / `mem_deprecate` / `mem_feedback` / `skill_read` sit behind a row-level gate — a target/holding row outside the user's own library → the same `invalid_params`;
 - team/project shared scopes are rejected wholesale for non-super-admins — shared-library reads/writes go through the REST face (the reader/writer gates); the MCP-face team ACL is deferred;
 - super admin / no-auth sessions stay free — zero drift — and the **tool wire (names/parameter shapes) is unchanged**.
 
@@ -498,7 +502,7 @@ Binary `lingtai` (`crates/lingtai-cli`). Global options: `-l/--log-level <error|
 | `save <TEXT>` | writes a memory (always pending review; `--type` / `--title` / `--scope` / `--tags`; on success prints the ULID on the last line) |
 | `search <QUERY>` | retrieval (`--type` / `--scope` / `--limit` default 20 / `--csv` / `--json`; default table output includes the id column) |
 | `get <ID>` | reads one memory by ULID, prints JSON; a miss exits with code 1 |
-| `index` | prints the scope index view (MEMORY.md list text; `--scope` default `personal:default`, `--max-lines` default 200) |
+| `index` | prints the scope index view (MEMORY.md list text; `--scope` default `personal:default`, `--max-lines` default 200); M92 adds `--skills` — the skill catalog face, one `lingtai-<id>：description` line per active procedural memory (hooks session-start injection source) |
 | `export` | Markdown escape hatch: direct data-directory export, bypassing REST (sqlite only — the PG escape hatch is pg_dump; `--with-transcripts`, `--owner <u>` — see the export paragraph below) |
 | `gen` | generated artifacts: `--target agents-md \| claude-md \| cursor-rules \| skill-md \| finetune-data` required; `--out` overrides the per-target default path; `--project` / `--machine` / `--agent` injection routing — details in the gen paragraph below |
 | `config` | client config management: `init` creates the skeleton / `show` displays it / `set <KEY> <VALUE>` (auth_token shows only the last 4 digits, redacted) |

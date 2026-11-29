@@ -94,6 +94,7 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 - **两种落盘形态**：项目级——缺省 `--out` 落项目 `./.claude/skills`；用户级——`--out ~/.claude/skills`（跨项目的个人 skill 池）。
 - **快照语义**：产物是当前 active 集快照——记忆变更/删除后重跑 gen 即同步。
 - **暴露面提示**：`--scope` 省略时拉取跨全部 scope——personal 记忆落盘项目目录后 `.claude/skills` 一进 git 即暴露，用 `--scope` 自限（项目级形态适合 `team:`/`project:` scope 记忆、用户级形态适合 personal）。
+- **运行时直读通道（M92）**：不落地的镜像面——MCP 工具 `skill_list` 列目录、`skill_read` 读全文（content 与落盘产物**逐字节同源**，渲染器单源于 lingtai-mcp），库内改即生效、无须重跑 gen；适合多机/免分发场景与不支持本地 skill 装载的客户端。会话启动注入由 hooks 承担：`session-start.sh` 在记忆索引后追加 skill 目录段（`lingtai index --skills`，截 30 行），agent 按 description 选用、经 `skill_read` 取全文。
 
 完整形态与边界见 [api.zh-CN.md](api.zh-CN.md) §5。
 

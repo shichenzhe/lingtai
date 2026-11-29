@@ -2,7 +2,7 @@
 //!
 //! - [`MemoryBackend`] 是跨边界记忆契约：`DirectBackend`（direct.rs）直连 lingtai-core；
 //!   `RestBackend`（rest.rs）基于同一 trait 走 lingtai-serve 的 HTTP API。
-//! - [`MemServer`] 用 rmcp 把八个固定工具（`mem_search`/`mem_get`/`mem_add`/
+//! - [`MemServer`] 用 rmcp 把十个固定工具（`mem_search`/`mem_get`/`mem_add`/
 //!   `mem_capture`/`mem_source`——M31 起第五件，spec §A4-2；`mem_edit`/
 //!   `mem_deprecate`——M51 起提案两件；`mem_feedback`——M52 起检索反馈
 //!   信号）暴露为 MCP 工具；
@@ -47,6 +47,97 @@ pub struct MemoryDto {
     /// 行从检索/列表缺省隐身，get 单条带字段直取。
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub expires_at: Option<String>,
+}
+
+// ---- M92：skill 投影渲染（自 lingtai-cli gen.rs 迁入——gen 落盘与
+// skill_read 运行时直读两通道**逐字节同源**的单点，跨 crate 引用即锁）----
+
+/// （M55→M92 迁移）procedural 记忆的标题行来源：title 在场取 title；
+/// 缺席取 body 首行。换行/连续空白归一为单空格（display_title 同款注入
+/// 防御口径）。**不截断**——description 才有 300 字符上限，正文标题保留
+/// 自然长度（spec R-M55-3：截断仅施于 description）。
+pub fn skill_headline(m: &MemoryDto) -> String {
+    let raw = match m.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => t.to_string(),
+        None => m.body.lines().next().unwrap_or("").trim().to_string(),
+    };
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// description 截断上限（字符数）：agentskills.io 规范建议 <500、
+/// frontmatter 总量上限 1024——取 300 留足 name+定界余量（spec R-M55-3）。
+const SKILL_DESCRIPTION_MAX_CHARS: usize = 300;
+
+/// （M55→M92 迁移）SKILL.md description：headline 同源（title 优先/
+/// body 首行兜底）截 300 字符。description 是客户端 skill 路由的触发依据。
+pub fn skill_description(m: &MemoryDto) -> String {
+    let h = skill_headline(m);
+    let mut s: String = h.chars().take(SKILL_DESCRIPTION_MAX_CHARS).collect();
+    if h.chars().count() > SKILL_DESCRIPTION_MAX_CHARS {
+        s.push('…');
+    }
+    s
+}
+
+/// （M55→M92 迁移）单条 procedural 记忆 → SKILL.md 全文。frontmatter 恰
+/// 两键 `name`/`description`（agentskills.io 开放标准必填集，扩展键 v1
+/// 不加）；name = `lingtai-<id>`（小写 ULID 天然满足 [a-z0-9-] 合法域）；
+/// 正文 = 标题 + body + 溯源尾注（沿 gen 条目惯例）。body 在 frontmatter
+/// 之后，内嵌 `---` 行无 YAML 定界语义，不额外转义（消费方只解析首块）。
+pub fn render_skill_md(m: &MemoryDto) -> String {
+    // description 过模板转义（R-M55-3a）：JSON 字符串是 YAML 双引号合法
+    // 子集——render_cursor_rule 同款先例；防原文破解析与提示注入。
+    // body 在 frontmatter 后无定界语义，不转义。
+    let desc = serde_json::to_string(&skill_description(m)).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "---\nname: lingtai-{id}\ndescription: {desc}\n---\n\n# {title}\n\n{body}\n\n> 来源: {id} ｜ scope: {scope} ｜ confidence: {conf}\n",
+        id = m.id,
+        title = skill_headline(m),
+        body = m.body.trim(),
+        scope = m.scope,
+        conf = m.confidence,
+    )
+}
+
+/// （M92）skill 名 → 记忆 id：剥可选 `lingtai-` 前缀后按 id 合法域防御
+/// （与 gen write_skill_dirs 同款口径——空/路径分隔符/相对段/非
+/// [a-z0-9] 一律 invalid_params；服务端异常数据不得借 name 越出）。
+fn skill_name_to_id(name: &str) -> Result<String, ErrorData> {
+    let id = name.strip_prefix("lingtai-").unwrap_or(name);
+    if id.is_empty()
+        || id.contains(['/', '\\'])
+        || id.contains("..")
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    {
+        return Err(ErrorData::invalid_params(
+            format!("非法 skill name（不能解析为记忆 id）: {name:?}"),
+            None,
+        ));
+    }
+    Ok(id.to_string())
+}
+
+/// （M92）TTL 过期判定（skill_read 的行级门——get 单条直取不滤过期，
+/// 与目录面缺省隐身〔R-M85-2〕互为镜像）：expires_at 在场且时刻已过 →
+/// true；畸形串 fail-open（不因坏数据把永续行误判隐身）。
+fn skill_row_expired(m: &MemoryDto) -> bool {
+    m.expires_at
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .is_some_and(|t| t.with_timezone(&chrono::Utc) <= chrono::Utc::now())
+}
+
+/// （M92）skill 目录行渲染（hooks 会话注入用）：每条 active procedural
+/// 一行 `lingtai-<id>：<description>`——name+description 与 SKILL.md
+/// frontmatter 同源（路由触发对）；空集 → 空串。末行不带换行（沿 index
+/// 视图原文契约，注入方自行定界）。
+pub fn render_skill_catalog(mems: &[MemoryDto]) -> String {
+    mems.iter()
+        .map(|m| format!("lingtai-{}：{}", m.id, skill_description(m)))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 // ---- M47 T3（spec 2026-11-24 实体图谱）：mem_search 的 graph_hits 块 ----
@@ -517,6 +608,14 @@ pub trait MemoryBackend: Send + Sync {
         scope: Option<String>,
     ) -> anyhow::Result<MemSearchResponse>;
     async fn get(&self, id: &str) -> anyhow::Result<Option<MemoryDto>>;
+    /// （M92）skill 目录面：active procedural 记忆专属列表——skill_list
+    /// 工具的后端契约。语义固化（type=procedural + status=active + TTL
+    /// 过期行隐身〔R-M85-2 读面口径〕+ offset=0），不做 generic list 防
+    /// 参数面扩散；limit 钳制在工具面。scope 段语法（含尾星前缀）由实现
+    /// 透传存储层。direct 面走 core `list_memories_ranged`（serve REST
+    /// 列表同口径），rest 面中继既有 `GET /api/memories?type=procedural
+    /// &status=active`（零新 REST 面）。
+    async fn list_skills(&self, scope: Option<&str>, limit: u32) -> anyhow::Result<Vec<MemoryDto>>;
     async fn add(&self, req: AddMemoryRequest) -> anyhow::Result<MemoryDto>;
     async fn capture(&self, ev: CaptureEvent) -> anyhow::Result<()>;
     /// （M76 D 分面，R-M76-5）身份感知 capture：`owner` 为工具层身份
@@ -722,9 +821,10 @@ fn ensure_row_scope(identity: &IdentityPart, id: &str, scope: &str) -> Result<()
     Ok(())
 }
 
-/// MCP 工具服务器：把 [`MemoryBackend`] 暴露为八个固定工具（M31 起含
+/// MCP 工具服务器：把 [`MemoryBackend`] 暴露为十个固定工具（M31 起含
 /// mem_source；M51 起含提案两件 mem_edit/mem_deprecate；M52 起含
-/// mem_feedback）。默认 scope 由 `default_scope` 字段承担（mem_add 未传
+/// mem_feedback；M92 起含 skill 投影两件 skill_list/skill_read——R-M92-2
+/// 授权扩展面）。默认 scope 由 `default_scope` 字段承担（mem_add 未传
 /// scope 时在此回填）。
 pub struct MemServer {
     pub backend: std::sync::Arc<dyn MemoryBackend>,
@@ -834,6 +934,49 @@ struct MemFeedbackParams {
     signal: String,
     #[serde(default)]
     query: Option<String>,
+}
+
+/// （M92）skill_list 入参：limit 缺省 50（工具面钳 [1,200]）；scope
+/// 可选过滤（非超管经 resolve_scope 钳制——mem_search 同款）。
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct SkillListParams {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+/// （M92）skill_read 入参：`lingtai-<id>` 全名或裸 id（两形态不分裂）。
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct SkillReadParams {
+    name: String,
+}
+
+/// （M92）skill_list 目录条目：name+description 是 agentskills.io 路由
+/// 对（与 SKILL.md frontmatter 同源）；title/scope/modified_at 供展示
+/// 与新鲜度判断。
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+struct SkillBrief {
+    name: String,
+    description: String,
+    title: String,
+    scope: String,
+    modified_at: String,
+}
+
+/// （M92）skill_list 响应：包络键 `skills`（数组顶不可 additive——
+/// R-M47-6 教训同款先例）。
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+struct SkillListResponse {
+    skills: Vec<SkillBrief>,
+}
+
+/// （M92）skill_read 响应：content 与 gen 落盘逐字节同源。
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+struct SkillReadResponse {
+    name: String,
+    description: String,
+    content: String,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -1116,6 +1259,87 @@ impl MemServer {
             .await
             .map(|()| "ok".to_string())
             .map_err(err_data)
+    }
+
+    /// （M92）skill 目录：active procedural 记忆的投影目录——与
+    /// `lingtai gen --target skill-md` 落盘产物同一内容源（库内改即
+    /// 生效，不落地文件）。scope 钳制同 mem_search（非超管强制本人库，
+    /// resolve_scope 17 臂同款）；limit 钳 [1,200]（gen LIST_LIMIT 契约
+    /// 对齐）。
+    #[tool(
+        name = "skill_list",
+        description = "List available skills projected from your active procedural memories — the same catalog `lingtai gen --target skill-md` writes to .claude/skills, read live from the store (edits take effect immediately, no re-run needed). Returns {skills: [{name (lingtai-<id>), description, title, scope, modified_at}]}; name+description are the routing pair agents use to pick a skill. Optional limit (default 50, clamped to [1,200]) and scope filter (non-superuser sessions are clamped to their own personal scope). Drill into an entry with skill_read."
+    )]
+    async fn skill_list(
+        &self,
+        params: Parameters<SkillListParams>,
+        identity: IdentityPart,
+    ) -> Result<Json<SkillListResponse>, ErrorData> {
+        let p = params.0;
+        // M76 钳制（mem_search 同款双径）：非超管 → resolve_scope 单点
+        // （缺省回填本人库/显式越界 invalid_params）；超管/无身份 →
+        // Option 透传（None = 无过滤全库，自由路径零漂移）。
+        let scope = if identity.0.as_ref().is_some_and(|m| !m.is_super) {
+            Some(
+                resolve_scope(p.scope, &self.default_scope, &identity)
+                    .map_err(|msg| ErrorData::invalid_params(msg, None))?,
+            )
+        } else {
+            p.scope
+        };
+        let limit = p.limit.unwrap_or(50).clamp(1, 200);
+        let mems = self
+            .backend
+            .list_skills(scope.as_deref(), limit as u32)
+            .await
+            .map_err(err_data)?;
+        Ok(Json(SkillListResponse {
+            skills: mems
+                .iter()
+                .map(|m| SkillBrief {
+                    name: format!("lingtai-{}", m.id),
+                    description: skill_description(m),
+                    title: skill_headline(m),
+                    scope: m.scope.clone(),
+                    modified_at: m.modified_at.clone(),
+                })
+                .collect(),
+        }))
+    }
+
+    /// （M92）skill 直读：单条 active procedural 记忆的 SKILL.md 全文，
+    /// 与 gen 落盘**逐字节同源**（render_skill_md 单点）。非 active
+    /// procedural / TTL 过期 / 不在场 → null（不泄漏在场性，沿 mem_get
+    /// 契约）；非超管跨库行 → invalid_params（ensure_row_scope B 分面
+    /// 同款）。
+    #[tool(
+        name = "skill_read",
+        description = "Read a skill's full SKILL.md — byte-identical to what `lingtai gen --target skill-md` writes, served live from the store. Input name accepts `lingtai-<id>` (as returned by skill_list) or the bare memory id. Returns {name, description, content}; null when the id is not an active procedural memory (pending/archived/conflict rows, TTL-expired rows, or unknown ids — not distinguishable, no existence leak)."
+    )]
+    async fn skill_read(
+        &self,
+        params: Parameters<SkillReadParams>,
+        identity: IdentityPart,
+    ) -> Result<Json<Option<SkillReadResponse>>, ErrorData> {
+        let id = skill_name_to_id(&params.0.name)?;
+        let got = self.backend.get(&id).await.map_err(err_data)?;
+        // M76（B 分面同款）：行在场才钳制——not-found 契约不泄漏在场性。
+        if let Some(m) = &got {
+            ensure_row_scope(&identity, &id, &m.scope)?;
+        }
+        let m = match got {
+            Some(m)
+                if m.type_ == "procedural" && m.status == "active" && !skill_row_expired(&m) =>
+            {
+                m
+            }
+            _ => return Ok(Json(None)),
+        };
+        Ok(Json(Some(SkillReadResponse {
+            name: format!("lingtai-{}", m.id),
+            description: skill_description(&m),
+            content: render_skill_md(&m),
+        })))
     }
 
     /// 采集事件；kind="transcript" 时 payload 须含 machine/project/session_id/agent/content。
@@ -2341,5 +2565,202 @@ mod m78_operator_gate_tests {
             .await,
             "超管域外目标（配置门原样）",
         );
+    }
+}
+
+/// M92：skill 面身份钳制 + TTL 镜像语义（M76 A/B 分面同款口径在
+/// skill_list/skill_read 两新工具上的接线锁）。
+#[cfg(test)]
+mod m92_skill_clamp_tests {
+    use super::*;
+    use crate::direct::DirectBackend;
+    use lingtai_core::Lingtai;
+    use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
+    use rmcp::model::ErrorCode;
+    use std::sync::Arc;
+
+    fn id(user: &str, is_super: bool) -> IdentityPart {
+        IdentityPart(Some(MemIdentity {
+            user: user.into(),
+            is_super,
+        }))
+    }
+
+    async fn server() -> (MemServer, Arc<Lingtai>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        let srv = MemServer::new(
+            Arc::new(DirectBackend::with_defaults(lt.clone())),
+            "personal:default",
+        );
+        (srv, lt, dir)
+    }
+
+    /// 底账直造 active procedural 行（种子不经被测工具面——被测对象是
+    /// 工具层钳制与投影，种子走 `lt.add` 单一路径；m76 同款口径）。
+    async fn seed_proc(lt: &Lingtai, scope: &str, body: &str, expires_at: Option<&str>) -> Memory {
+        lt.add(NewMemory {
+            type_: MemoryType::Procedural,
+            scope: scope.to_string(),
+            title: None,
+            body: body.to_string(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+            expires_at: expires_at.map(String::from),
+        })
+        .await
+        .unwrap()
+    }
+
+    fn list_params(scope: Option<&str>) -> Parameters<SkillListParams> {
+        Parameters(SkillListParams {
+            limit: None,
+            scope: scope.map(Into::into),
+        })
+    }
+
+    fn read_params(name: &str) -> Parameters<SkillReadParams> {
+        Parameters(SkillReadParams { name: name.into() })
+    }
+
+    fn assert_clamped<T>(res: Result<T, ErrorData>, ctx: &str) {
+        let err = res
+            .err()
+            .unwrap_or_else(|| panic!("{ctx} 须被身份钳制拒绝"));
+        assert_eq!(
+            err.code,
+            ErrorCode::INVALID_PARAMS,
+            "{ctx} 须 invalid_params"
+        );
+        assert!(
+            err.message.contains("身份钳制"),
+            "{ctx} 文案：{}",
+            err.message
+        );
+    }
+
+    /// 钳制 1（mem_search 同款双径在 skill_list 的接线）：非超管缺省 →
+    /// 回填本人库（目录恰本人行）；显式越界（team/他人库）→ invalid_params。
+    #[tokio::test]
+    async fn skill_list_identity_clamps_scope() {
+        let (srv, lt, _dir) = server().await;
+        seed_proc(&lt, "personal:alice", "alice 的发布流程正文样例。", None).await;
+        let bob_row = seed_proc(&lt, "personal:bob", "bob 的发布流程正文样例。", None).await;
+
+        let bob = id("bob", false);
+        assert_clamped(
+            srv.skill_list(list_params(Some("team:eng")), bob.clone())
+                .await,
+            "team scope",
+        );
+        assert_clamped(
+            srv.skill_list(list_params(Some("personal:alice")), bob.clone())
+                .await,
+            "他人 personal scope",
+        );
+        // 缺省 → 回填 personal:bob：目录恰 bob 本人一行（default_scope
+        // 不回填——非超管会话的 default 不可信，M76 同裁定）
+        let resp = srv.skill_list(list_params(None), bob).await.unwrap().0;
+        assert_eq!(resp.skills.len(), 1, "目录恰本人行");
+        assert_eq!(resp.skills[0].name, format!("lingtai-{}", bob_row.id));
+        assert_eq!(resp.skills[0].scope, "personal:bob");
+    }
+
+    /// 钳制 2（B 分面同款在 skill_read 的接线）：非超管跨库行 →
+    /// invalid_params；本人行 → ok（全前缀名直读成功）。
+    #[tokio::test]
+    async fn skill_read_identity_row_gate() {
+        let (srv, lt, _dir) = server().await;
+        let alice_row = seed_proc(&lt, "personal:alice", "alice 的部署流程正文样例。", None).await;
+        let bob_row = seed_proc(&lt, "personal:bob", "bob 的部署流程正文样例。", None).await;
+
+        assert_clamped(
+            srv.skill_read(read_params(&alice_row.id), id("bob", false))
+                .await,
+            "跨库持有行",
+        );
+        let ok = srv
+            .skill_read(
+                read_params(&format!("lingtai-{}", bob_row.id)),
+                id("bob", false),
+            )
+            .await
+            .unwrap()
+            .0
+            .expect("本人行可读");
+        assert_eq!(ok.name, format!("lingtai-{}", bob_row.id));
+        assert!(
+            ok.content
+                .starts_with(&format!("---\nname: lingtai-{}", bob_row.id)),
+            "content 是 SKILL.md 全文"
+        );
+    }
+
+    /// TTL 镜像：过期 active procedural 行 skill_read → null（get 单条
+    /// 直取不滤过期，本门与目录面缺省隐身〔R-M85-2〕互为镜像）。
+    #[tokio::test]
+    async fn skill_read_expired_row_is_null() {
+        let (srv, lt, _dir) = server().await;
+        let exp = seed_proc(
+            &lt,
+            "personal:default",
+            "已过期的流程正文样例一条。",
+            Some("2020-01-01T00:00:00Z"),
+        )
+        .await;
+        let got = srv
+            .skill_read(read_params(&exp.id), id("default", true))
+            .await
+            .unwrap()
+            .0;
+        assert!(got.is_none(), "过期行不是可用 skill → null");
+    }
+}
+
+/// M92：skill 目录行渲染（hooks 会话注入的目录面——与 SKILL.md
+/// frontmatter 同源的 name+description 对，每行一条）。
+#[cfg(test)]
+mod m92_skill_catalog_tests {
+    use super::*;
+
+    fn dto(id: &str, title: Option<&str>, body: &str) -> MemoryDto {
+        MemoryDto {
+            id: id.into(),
+            type_: "procedural".into(),
+            scope: "personal:default".into(),
+            title: title.map(String::from),
+            body: body.into(),
+            confidence: 0.8,
+            status: "active".into(),
+            tags: vec![],
+            sources: vec![],
+            modified_at: "2026-11-29T00:00:00Z".into(),
+            expires_at: None,
+        }
+    }
+
+    #[test]
+    fn skill_catalog_lines_are_name_description_pairs() {
+        let cat = render_skill_catalog(&[
+            dto("01a", Some("发布流程"), "发布前跑 export 校验"),
+            dto("01b", None, "部署前先备份再迁移数据"),
+        ]);
+        let lines: Vec<&str> = cat.lines().collect();
+        assert_eq!(lines.len(), 2, "每条 skill 一行：{cat:?}");
+        assert!(
+            lines[0].starts_with("lingtai-01a："),
+            "行首是 skill name：{lines:?}"
+        );
+        assert!(lines[0].contains("发布流程"), "title 优先为 description 源");
+        assert!(lines[1].starts_with("lingtai-01b："));
+        assert!(lines[1].contains("部署前先备份"), "body 首行兜底");
+        assert!(!cat.ends_with('\n'), "末行不带换行（index 原文契约同款）");
+    }
+
+    #[test]
+    fn skill_catalog_empty_is_empty_string() {
+        assert_eq!(render_skill_catalog(&[]), "");
     }
 }

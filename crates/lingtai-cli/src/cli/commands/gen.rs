@@ -40,7 +40,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use lingtai_mcp::MemoryDto;
+// M92：skill 渲染三件（skill_headline/skill_description/render_skill_md）
+// 自本文件迁 lingtai-mcp（gen 落盘与 skill_read 运行时直读两通道逐字节
+// 同源的单点）——gen 面仅消费 render_skill_md，其余两件经其内部调用。
+use lingtai_mcp::{MemoryDto, render_skill_md};
 
 use crate::cli::args::GenTarget;
 use crate::config::settings::resolve_client;
@@ -997,53 +1000,6 @@ pub(crate) fn render_cursor_rule(m: &MemoryDto) -> String {
     format!(
         "---\ndescription: {description}\n---\n\n# {title}\n\n{}\n",
         m.body.trim()
-    )
-}
-
-/// （M55）procedural 记忆的标题行来源：title 在场取 title；缺席取 body
-/// 首行。换行/连续空白归一为单空格（display_title 同款注入防御口径）。
-/// **不截断**——description 才有 300 字符上限，正文标题保留自然长度
-/// （spec R-M55-3：截断仅施于 description）。
-fn headline(m: &MemoryDto) -> String {
-    let raw = match m.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        Some(t) => t.to_string(),
-        None => m.body.lines().next().unwrap_or("").trim().to_string(),
-    };
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// description 截断上限（字符数）：agentskills.io 规范建议 <500、
-/// frontmatter 总量上限 1024——取 300 留足 name+定界余量（spec R-M55-3）。
-const SKILL_DESCRIPTION_MAX_CHARS: usize = 300;
-
-/// （M55）SKILL.md description：headline 同源（title 优先/body 首行兜底）
-/// 截 300 字符。description 是客户端 skill 路由的触发依据。
-fn skill_description(m: &MemoryDto) -> String {
-    let h = headline(m);
-    let mut s: String = h.chars().take(SKILL_DESCRIPTION_MAX_CHARS).collect();
-    if h.chars().count() > SKILL_DESCRIPTION_MAX_CHARS {
-        s.push('…');
-    }
-    s
-}
-
-/// （M55）单条 procedural 记忆 → SKILL.md 全文。frontmatter 恰两键
-/// `name`/`description`（agentskills.io 开放标准必填集，扩展键 v1 不加）；
-/// name = `lingtai-<id>`（小写 ULID 天然满足 [a-z0-9-] 合法域）；正文 =
-/// 标题 + body + 溯源尾注（沿 gen 条目惯例）。body 在 frontmatter 之后，
-/// 内嵌 `---` 行无 YAML 定界语义，不额外转义（消费方只解析首块）。
-fn render_skill_md(m: &MemoryDto) -> String {
-    // description 过模板转义（R-M55-3a）：JSON 字符串是 YAML 双引号合法
-    // 子集——render_cursor_rule 同款先例；防原文破解析与提示注入。
-    // body 在 frontmatter 后无定界语义，不转义。
-    let desc = serde_json::to_string(&skill_description(m)).unwrap_or_else(|_| "\"\"".into());
-    format!(
-        "---\nname: lingtai-{id}\ndescription: {desc}\n---\n\n# {title}\n\n{body}\n\n> 来源: {id} ｜ scope: {scope} ｜ confidence: {conf}\n",
-        id = m.id,
-        title = headline(m),
-        body = m.body.trim(),
-        scope = m.scope,
-        conf = m.confidence,
     )
 }
 

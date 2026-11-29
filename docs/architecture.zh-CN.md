@@ -94,10 +94,10 @@ lingtai/
 │   │                    #   gv: lt:e: lt:profile: lt:promote: lt:generalize:
 │   │                    #   指针与水位键）
 │   ├── lingtai-mcp      # MCP 双传输：DirectBackend(stdio) / RestBackend(http)；
-│   │                    #   工具八件套 mem_search/mem_get/mem_add/mem_capture/
+│   │                    #   工具十件套 mem_search/mem_get/mem_add/mem_capture/
 │   │                    #   mem_source/mem_edit/mem_deprecate/mem_feedback
 │   │                    #   （mem_edit/mem_deprecate 过门禁提案；mem_feedback
-│   │                    #   反馈信号）+ 工具层身份钳制（MemIdentity/
+│   │                    #   反馈信号）+ skill_list/skill_read（M92 库内直读 skill 通道：active procedural 记忆投影为 SKILL.md，与 gen skill-md 落盘逐字节同源、渲染器单源在此）+ 工具层身份钳制（MemIdentity/
 │   │                    #   resolve_scope/行级门）
 │   ├── lingtai-serve    # axum：REST + /mcp streamable-http + 零 JS UI + auth +
 │   │                    #   备份调度 + dream_sched（十 pass；判别/生成双客户端
